@@ -74,10 +74,34 @@ func TestBuildWorkRuntimeContractPromptExplicitEmptyWritablePaths(t *testing.T) 
 		TerminateTool:  "sofa_complete_work",
 	})
 
-	assert.Contains(t, prompt, "ordinary workspace files")
+	// An explicitly empty (non-nil) writable_paths set mounts /workspace read-only and
+	// forbids every workspace write unless it is a declared output artifact.
+	assert.Contains(t, prompt, "workspace writes are forbidden")
+	assert.Contains(t, prompt, "do NOT create, modify, or delete any workspace file")
 	assert.Contains(t, prompt, ".git/")
+	assert.Contains(t, prompt, ".sofa/")
+	assert.NotContains(t, prompt, "ordinary workspace files")
 	assert.NotContains(t, prompt, "Allowed writable paths")
 	assert.NotContains(t, prompt, "`internal/**`")
+
+	// Blank globs compact away to an empty set, so they must take the forbidden branch too.
+	blankGlobs := buildWorkRuntimeContractPrompt(workRuntimeContractInput{
+		SandboxRuntime: "podman",
+		WorkingDir:     "/workspace",
+		WritablePaths:  []string{"   ", "\t"},
+		TerminateTool:  "sofa_complete_work",
+	})
+	assert.Contains(t, blankGlobs, "workspace writes are forbidden")
+	assert.NotContains(t, blankGlobs, "ordinary workspace files")
+
+	// A nil (unset) writable_paths set keeps ordinary workspace edits legal.
+	nilGlobs := buildWorkRuntimeContractPrompt(workRuntimeContractInput{
+		SandboxRuntime: "podman",
+		WorkingDir:     "/workspace",
+		TerminateTool:  "sofa_complete_work",
+	})
+	assert.Contains(t, nilGlobs, "ordinary workspace files")
+	assert.NotContains(t, nilGlobs, "workspace writes are forbidden")
 }
 
 func TestBuildWorkRuntimeContractPromptArtifactBooleanFlags(t *testing.T) {
@@ -183,6 +207,36 @@ func TestBuildQCRuntimeContractPromptHostMode(t *testing.T) {
 	assert.Contains(t, prompt, ".sofa/artifacts/summary.md")
 	assert.NotContains(t, prompt, "/.sofa/artifacts")
 	assert.Contains(t, prompt, "sofa_qc_submit_verdict")
+}
+
+func TestBuildQCSystemPromptContainerMode(t *testing.T) {
+	prompt := buildQCSystemPrompt(qcRuntimeContractInput{
+		SandboxRuntime: "podman",
+		WorkingDir:     "/workspace",
+	})
+
+	assert.Contains(t, prompt,
+		"Perform an independent, read-only quality control audit of /workspace and /.sofa/artifacts against all declared criteria.")
+	assert.Contains(t, prompt, "Working directory: /workspace (mounted read-only)")
+	assert.Contains(t, prompt, "Artifacts root: /.sofa/artifacts (read-only)")
+	assert.Contains(t, prompt, "sofa_qc_submit_verdict")
+}
+
+func TestBuildQCSystemPromptHostMode(t *testing.T) {
+	prompt := buildQCSystemPrompt(qcRuntimeContractInput{
+		SandboxRuntime: "host",
+		WorkingDir:     "/tmp/sofa/run/qc-workspace-r1",
+	})
+
+	assert.Contains(t, prompt,
+		"Perform an independent, read-only quality control audit of /tmp/sofa/run/qc-workspace-r1 and .sofa/artifacts against all declared criteria.")
+	assert.Contains(t, prompt, "Working directory: /tmp/sofa/run/qc-workspace-r1 (read-only)")
+	assert.Contains(t, prompt, "Artifacts root: .sofa/artifacts (read-only)")
+	assert.Contains(t, prompt, "sofa_qc_submit_verdict")
+
+	assert.NotContains(t, prompt, "/workspace")
+	assert.NotContains(t, prompt, "/.sofa/artifacts")
+	assert.NotContains(t, prompt, "(mounted read-only)")
 }
 
 func TestBuildWorkRuntimeContractPromptEscalationNamesSortedAndDeduped(t *testing.T) {

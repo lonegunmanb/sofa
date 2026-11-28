@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/lonegunmanb/sofa/internal/artifact"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/session"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
@@ -21,11 +22,17 @@ const (
 	hostImportsRoot   = ".sofa/imports"
 
 	agentEscalatedTrigger = "agent_escalated"
-
-	// qcAuditSystemPrompt is the domain-level QC instruction; the host-owned
-	// read-only runtime contract is appended after it.
-	qcAuditSystemPrompt = "Perform an independent, read-only quality control audit of /workspace and /.sofa/artifacts against all declared criteria."
 )
+
+// qcAuditSystemPrompt is the domain-level QC instruction rendered against the
+// resolved path layout; the host-owned read-only runtime contract is appended
+// after it.
+func qcAuditSystemPrompt(layout promptPathLayout) string {
+	return fmt.Sprintf(
+		"Perform an independent, read-only quality control audit of %s and %s against all declared criteria.",
+		layout.workingDir, layout.artifactsRoot,
+	)
+}
 
 // promptPathLayout resolves the workspace-relative layout an agent observes: the
 // container mount layout (absolute /workspace, /.sofa/...) or the host layout
@@ -53,6 +60,12 @@ func newPromptPathLayout(sandboxRuntime, hostWorkingDir string) promptPathLayout
 		artifactsRoot: workerspec.ContainerArtifactsRoot,
 		importsRoot:   workerspec.ContainerImportsRoot,
 	}
+}
+
+// isHost reports whether the layout targets the host filesystem rather than a
+// container mount.
+func (l promptPathLayout) isHost() bool {
+	return l.artifactsRoot == hostArtifactsRoot
 }
 
 // terminateToolName resolves the tool that ends a Work turn: the configured
@@ -119,16 +132,21 @@ func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
 		"only write ordinary files and let the host capture them.\n")
 
 	b.WriteString("\n### Write boundaries\n")
-	if writable := compactStrings(in.WritablePaths); len(writable) > 0 {
+	switch {
+	case in.WritablePaths == nil:
+		b.WriteString("- You may create or modify ordinary workspace files, but you MUST NOT touch " +
+			"`.git/` or `.sofa/` internal control files.\n")
+	case len(compactStrings(in.WritablePaths)) == 0:
+		b.WriteString("- Workspace writes are forbidden: `writable_paths` is explicitly empty, so " +
+			"do NOT create, modify, or delete any workspace file. Only declared output artifacts " +
+			"may be written. Never touch `.git/` or `.sofa/` control files.\n")
+	default:
 		b.WriteString("- Allowed writable paths (workspace-relative globs; modify nothing else):\n")
-		for _, p := range writable {
+		for _, p := range compactStrings(in.WritablePaths) {
 			fmt.Fprintf(&b, "  - `%s`\n", p)
 		}
 		b.WriteString("- You MUST NOT touch `.git/` or `.sofa/` control files even when they " +
 			"appear to match an allowed glob.\n")
-	} else {
-		b.WriteString("- You may create or modify ordinary workspace files, but you MUST NOT touch " +
-			"`.git/` or `.sofa/` internal control files.\n")
 	}
 
 	if imports := sortedImports(in.Imports); len(imports) > 0 {
@@ -164,14 +182,25 @@ func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+// buildQCSystemPrompt composes the full QC system prompt: the layout-aware lead
+// audit sentence followed by the host-owned read-only environment contract.
+func buildQCSystemPrompt(in qcRuntimeContractInput) string {
+	layout := newPromptPathLayout(in.SandboxRuntime, in.WorkingDir)
+	return appendPromptSection(qcAuditSystemPrompt(layout), buildQCRuntimeContractPrompt(in))
+}
+
 // buildQCRuntimeContractPrompt renders the host-owned read-only audit environment
 // and QC protocol tool contract appended to the QC system prompt.
 func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 	layout := newPromptPathLayout(in.SandboxRuntime, in.WorkingDir)
+	readOnlySuffix := "(mounted read-only)"
+	if layout.isHost() {
+		readOnlySuffix = "(read-only)"
+	}
 
 	var b strings.Builder
 	b.WriteString("## Read-Only Audit Environment\n\n")
-	fmt.Fprintf(&b, "- Working directory: %s (mounted read-only)\n", layout.workingDir)
+	fmt.Fprintf(&b, "- Working directory: %s %s\n", layout.workingDir, readOnlySuffix)
 	fmt.Fprintf(&b, "- Artifacts root: %s (read-only)\n", layout.artifactsRoot)
 	b.WriteString("- Do not modify any workspace or artifact file and never run Git write commands. " +
 		"Use `git status` and `git diff` to inspect the delivered changes.\n")
@@ -213,6 +242,42 @@ func renderArtifactLine(art workerspec.Artifact, artifactPath string) string {
 		line += " — " + desc
 	}
 	return line + "\n"
+}
+
+// mergeImportArtifacts reconciles declared Worker.Imports metadata with the
+// import staging requests resolved for this execution. Declared entries win;
+// staging-only requests are synthesized from Name + RelPath so imports resolved
+// at execution time are still advertised to the agent.
+func mergeImportArtifacts(declared map[string]workerspec.ImportArtifact, staged []artifact.ImportRequest) map[string]workerspec.ImportArtifact {
+	if len(declared) == 0 && len(staged) == 0 {
+		return nil
+	}
+	merged := make(map[string]workerspec.ImportArtifact, len(declared)+len(staged))
+	covered := make(map[string]struct{}, len(declared)*2)
+	for name, imported := range declared {
+		if strings.TrimSpace(imported.Name) == "" {
+			imported.Name = name
+		}
+		merged[name] = imported
+		covered[name] = struct{}{}
+		if n := strings.TrimSpace(imported.Name); n != "" {
+			covered[n] = struct{}{}
+		}
+	}
+	for _, req := range staged {
+		name := strings.TrimSpace(req.Name)
+		if name == "" {
+			name = strings.TrimSpace(req.RelPath)
+		}
+		if name == "" {
+			continue
+		}
+		if _, exists := covered[name]; exists {
+			continue
+		}
+		merged[name] = workerspec.ImportArtifact{Name: name, Path: req.RelPath}
+	}
+	return merged
 }
 
 func sortedArtifacts(arts map[string]workerspec.Artifact) []workerspec.Artifact {
