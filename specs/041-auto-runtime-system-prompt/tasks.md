@@ -26,7 +26,7 @@
 ## Phase 4: QC Round 1 Revision (Contract Compliance)
 
 - [x] T012 [US1] Render every artifact with explicit `required=<bool>, non_empty=<bool>` fields in the frozen contract shape (`- <name> (<type>, required=<bool>, non_empty=<bool>): <path> — <description>`) via the shared `renderArtifactLine` helper, preserving name-sorted ordering (addresses QC-001).
-- [x] T013 [US1] Add focused `prompt_contract_test.go` coverage for `WritablePaths: []string{}` (explicit empty behaves like unset) and all four `required`/`non_empty` boolean combinations asserting the exact contract line format (addresses QC-002).
+- [x] T013 [US1] Add focused `prompt_contract_test.go` coverage for `WritablePaths: []string{}` and all four `required`/`non_empty` boolean combinations asserting the exact contract line format (addresses QC-002). *(Superseded by T018 for the explicit-empty semantics.)*
 ## Phase 5: QC Round 2 Revision (Contract Shape & Edge Coverage)
 
 - [x] T014 [US1] Render the explicit `.git/`/`.sofa/` control-file prohibition inside the configured `writable_paths` branch (previously only in the unset branch), addressing QC-003.
@@ -36,3 +36,24 @@
 ## Phase 6: QC Round 3 Revision (Summary Accuracy)
 
 - [x] T017 [Docs] Correct `/.sofa/artifacts/summary.md` to state all 16 tasks (T001–T016) are complete (previously said 11) and fix the malformed inline backticks on the sample escalation line, addressing QC-006. No production code change; `gofmt`/`go vet ./...`/`go test ./... -count=1` re-verified green.
+
+## Phase 7: Issue #2 Revision — Boundary Defect Fixes (`runtime = "host"` QC prompt, explicit-empty writable paths, staged imports)
+
+**Bug context**: GitHub Issue #2 reports three boundary defects where the rendered prompt diverged from enforced runtime behavior. Red tests MUST fail before the Green edits.
+
+### Red Phase
+
+- [x] T018 [US1] Rewrite `TestBuildWorkRuntimeContractPromptExplicitEmptyWritablePaths` to assert the FORBIDDEN-writes wording (`workspace writes are forbidden`, `do NOT create, modify, or delete`, `.git/`, `.sofa/`), assert it does NOT claim `ordinary workspace files` may be edited, and add a companion assertion contrasting `WritablePaths: nil` (ordinary edits allowed) against `[]string{}` / `[]string{"  "}` (forbidden). Run and confirm it fails.
+- [x] T019 [US2] Add `TestBuildQCSystemPromptHostMode` (plus container counterpart) asserting the full QC system prompt lead sentence uses `<host workdir>` and `.sofa/artifacts`, the environment line says `(read-only)` and never `(mounted read-only)`, and neither `/workspace` nor `/.sofa/artifacts` appears; container mode must still say `(mounted read-only)`. Run and confirm it fails.
+- [x] T020 [US1] Add `TestWorkerRunnerInjectsStagedNodeImportsIntoWorkPrompt` in `internal/worker/runner/runner_test.go` passing `NodeExecutionRequest.Imports` for a name absent from `Worker.Imports`, asserting the staged import path appears in the captured Work `SessionConfig.SystemPrompt`, and that declared `Worker.Imports` metadata is still preferred/unchanged. Run and confirm it fails.
+
+### Green Phase
+
+- [x] T021 [US2] Replace the hardcoded `qcAuditSystemPrompt` constant with a layout-aware lead sentence and a `buildQCSystemPrompt(qcRuntimeContractInput)` composer; make `buildQCRuntimeContractPrompt` render `(mounted read-only)` for containers and `(read-only)` for host; update `runQCRound`'s `SystemPrompt` wiring.
+- [x] T022 [US1] Distinguish all three `WritablePaths` states in `buildWorkRuntimeContractPrompt` (`nil` / non-nil compacted-empty / non-empty), matching `ComputeWorkspaceMounts` and `FindUnauthorizedPaths`.
+- [x] T023 [US1] Add `mergeImportArtifacts(declared map[string]workerspec.ImportArtifact, staged []artifact.ImportRequest)` and pass `mergeImportArtifacts(req.Worker.Imports, req.Imports)` from the Work loop.
+
+### Verification
+
+- [x] T024 Run `gofmt -l .`, `go vet ./...`, and `go test ./... -count=1`; all green, no regression in container-mode prompt tests or `examples/examples_test.go`.
+- [x] T025 Update `spec.md`, `data-model.md`, and `contracts/prompt-contract.md` to freeze the corrected three-state writable semantics, host QC lead-sentence layout, and merged-imports contract.
