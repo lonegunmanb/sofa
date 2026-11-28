@@ -748,6 +748,91 @@ func TestWorkerRunnerAutoInjectsCustomTerminateToolIntoWorkPrompt(t *testing.T) 
 	assert.Contains(t, captured.SystemPrompt, "/.sofa/artifacts/summary.md")
 }
 
+func TestWorkerRunnerInjectsStagedNodeImportsIntoWorkPrompt(t *testing.T) {
+	ctx := context.Background()
+	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	artSvc := artifact.NewService(blobStore, artifact.ServiceOptions{})
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+	require.NoError(t, err)
+	fakeGit := newFakeGitAdapter(shaBase)
+
+	upstreamDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(upstreamDir, "spec.md"), []byte("# spec\n"), 0o644))
+	published, err := artSvc.Publish(ctx, "run-upstream", upstreamDir, []workerspec.Artifact{
+		{Name: "spec", Type: "file", Path: "spec.md", Required: true, NonEmpty: true},
+	})
+	require.NoError(t, err)
+	require.Len(t, published, 1)
+
+	var captured harnessruntime.SessionConfig
+	launcher := &scriptedSessionLauncher{
+		openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+			func(_ string, req runner.SessionLaunchRequest) harnessruntime.Opener {
+				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+					captured = cfg
+					return &scriptedSession{id: "w-staged-imports", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+						require.NoError(t, os.WriteFile(filepath.Join(req.MountLayout.ArtifactsDir, "summary.md"), []byte("ok"), 0o644))
+						invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
+						return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+					}}, nil
+				}}
+			},
+		},
+	}
+
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane:    cp,
+		GitAdapter:      fakeGit,
+		BlobStore:       blobStore,
+		ArtifactSvc:     artSvc,
+		SandboxEngine:   &mockSandboxEngine{},
+		SessionLauncher: launcher,
+	})
+	require.NoError(t, err)
+
+	outcome, err := r.Run(ctx, runner.NodeExecutionRequest{
+		RunID:          "run-staged-imports",
+		NodeAddr:       "worker.impl",
+		Epoch:          1,
+		RepoURL:        "https://github.com/acme/repo.git",
+		BasedSource:    "main",
+		Sandboxes:      testSandboxes(),
+		Harnesses:      testHarnesses(),
+		ModelProviders: testProviders(),
+		// Stage-time imports are what WorkerRunner actually stages; they are not always
+		// mirrored into Worker.Imports, so the prompt must reconcile both sources.
+		Imports: []artifact.ImportRequest{
+			{Name: "declared_bundle", RelPath: "staged/other", Sources: []artifact.ImportSource{{Artifact: published[0]}}},
+			{Name: "staged_only", RelPath: "staged/only", Sources: []artifact.ImportSource{{Artifact: published[0]}}},
+		},
+		Worker: workerspec.Config{
+			Sandbox:       baseSandboxRef("work"),
+			Harness:       baseHarnessRef("copilot"),
+			ModelProvider: baseProviderRef("openai"),
+			Model:         "gpt-5",
+			SystemPrompt:  cty.StringVal("domain guidance only"),
+			Prompt:        cty.StringVal("implement the slice"),
+			Imports: map[string]workerspec.ImportArtifact{
+				"declared_bundle": {Name: "declared_bundle", Path: "declared/path", Desc: "Declared bundle metadata"},
+			},
+			Artifacts: map[string]workerspec.Artifact{
+				"summary": {Name: "summary", Type: "file", Path: "summary.md", Description: "summary", Required: true},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusSucceeded, outcome.Status)
+
+	require.NotEmpty(t, captured.SystemPrompt)
+	assert.Contains(t, captured.SystemPrompt,
+		"- declared_bundle: /.sofa/imports/declared/path — Declared bundle metadata",
+		"declared Worker.Imports metadata must win over the staging request path")
+	assert.Contains(t, captured.SystemPrompt, "- staged_only: /.sofa/imports/staged/only",
+		"imports present only in NodeExecutionRequest.Imports must still be listed")
+	assert.NotContains(t, captured.SystemPrompt, "/.sofa/imports/staged/other")
+}
+
 func TestWorkerRunnerUnauthorizedPathExhaustionHardRollback(t *testing.T) {
 	ctx := context.Background()
 	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))

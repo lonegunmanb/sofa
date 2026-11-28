@@ -356,7 +356,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			WorkingDir:     workspaceDir,
 			WritablePaths:  req.Worker.WritablePaths,
 			Artifacts:      req.Worker.Artifacts,
-			Imports:        req.Worker.Imports,
+			Imports:        mergeImportArtifacts(req.Worker.Imports, req.Imports),
 			TerminateTool:  terminateToolName(workBindings),
 			Fallbacks:      req.Worker.Fallbacks,
 		}))
@@ -998,11 +998,11 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		Model:           qcModel,
 		Profile:         qcProfile,
 		ReasoningEffort: qcEffort,
-		SystemPrompt: appendPromptSection(qcAuditSystemPrompt, buildQCRuntimeContractPrompt(qcRuntimeContractInput{
+		SystemPrompt: buildQCSystemPrompt(qcRuntimeContractInput{
 			SandboxRuntime: qcSandbox.Runtime,
 			WorkingDir:     p.WorkspaceDir,
 			Artifacts:      req.Worker.Artifacts,
-		})),
+		}),
 		WorkingDirectory:      sandboxruntime.DefaultContainerWorkingDir,
 		SessionStoreDirectory: "/.sofa/session-store",
 		PermissionMode:        qcPermission,

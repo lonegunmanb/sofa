@@ -43,17 +43,17 @@
 
 ### Red Phase
 
-- [x] T018 [US1] Rewrite `TestBuildWorkRuntimeContractPromptExplicitEmptyWritablePaths` to assert the FORBIDDEN-writes wording (`workspace writes are forbidden`, `do NOT create, modify, or delete`, `.git/`, `.sofa/`), assert it does NOT claim `ordinary workspace files` may be edited, and add a companion assertion contrasting `WritablePaths: nil` (ordinary edits allowed) against `[]string{}` / `[]string{"  "}` (forbidden). Run and confirm it fails.
-- [x] T019 [US2] Add `TestBuildQCSystemPromptHostMode` (plus container counterpart) asserting the full QC system prompt lead sentence uses `<host workdir>` and `.sofa/artifacts`, the environment line says `(read-only)` and never `(mounted read-only)`, and neither `/workspace` nor `/.sofa/artifacts` appears; container mode must still say `(mounted read-only)`. Run and confirm it fails.
-- [x] T020 [US1] Add `TestWorkerRunnerInjectsStagedNodeImportsIntoWorkPrompt` in `internal/worker/runner/runner_test.go` passing `NodeExecutionRequest.Imports` for a name absent from `Worker.Imports`, asserting the staged import path appears in the captured Work `SessionConfig.SystemPrompt`, and that declared `Worker.Imports` metadata is still preferred/unchanged. Run and confirm it fails.
+- [ ] T018 [US1] Rewrite `TestBuildWorkRuntimeContractPromptExplicitEmptyWritablePaths` to assert the FORBIDDEN-writes wording (`workspace writes are forbidden`, `do NOT create, modify, or delete`, `.git/`, `.sofa/`), assert it does NOT claim `ordinary workspace files` may be edited, and add a companion assertion contrasting `WritablePaths: nil` (ordinary edits allowed) against `[]string{}` / `[]string{"  "}` (forbidden). Run and confirm it fails.
+- [ ] T019 [US2] Add `TestBuildQCSystemPromptHostMode` (plus container counterpart) asserting the full QC system prompt lead sentence uses `<host workdir>` and `.sofa/artifacts`, the environment line says `(read-only)` and never `(mounted read-only)`, and neither `/workspace` nor `/.sofa/artifacts` appears; container mode must still say `(mounted read-only)`. Run and confirm it fails.
+- [ ] T020 [US1] Add `TestWorkerRunnerInjectsStagedNodeImportsIntoWorkPrompt` in `internal/worker/runner/runner_test.go` passing `NodeExecutionRequest.Imports` for a name absent from `Worker.Imports`, asserting the staged import path appears in the captured Work `SessionConfig.SystemPrompt`, and that declared `Worker.Imports` metadata is still preferred/unchanged. Run and confirm it fails.
 
 ### Green Phase
 
-- [x] T021 [US2] Replace the hardcoded `qcAuditSystemPrompt` constant with a layout-aware lead sentence and a `buildQCSystemPrompt(qcRuntimeContractInput)` composer; make `buildQCRuntimeContractPrompt` render `(mounted read-only)` for containers and `(read-only)` for host; update `runQCRound`'s `SystemPrompt` wiring.
-- [x] T022 [US1] Distinguish all three `WritablePaths` states in `buildWorkRuntimeContractPrompt` (`nil` / non-nil compacted-empty / non-empty), matching `ComputeWorkspaceMounts` and `FindUnauthorizedPaths`.
-- [x] T023 [US1] Add `mergeImportArtifacts(declared map[string]workerspec.ImportArtifact, staged []artifact.ImportRequest)` and pass `mergeImportArtifacts(req.Worker.Imports, req.Imports)` from the Work loop.
+- [ ] T021 [US2] Replace the hardcoded `qcAuditSystemPrompt` constant with a layout-aware lead sentence and a `buildQCSystemPrompt(qcRuntimeContractInput)` composer; make `buildQCRuntimeContractPrompt` render `(mounted read-only)` for containers and `(read-only)` for host; update `runQCRound`'s `SystemPrompt` wiring.
+- [ ] T022 [US1] Distinguish all three `WritablePaths` states in `buildWorkRuntimeContractPrompt` (`nil` / non-nil compacted-empty / non-empty), matching `ComputeWorkspaceMounts` and `FindUnauthorizedPaths`.
+- [ ] T023 [US1] Add `mergeImportArtifacts(declared map[string]workerspec.ImportArtifact, staged []artifact.ImportRequest)` and pass `mergeImportArtifacts(req.Worker.Imports, req.Imports)` from the Work loop.
 
 ### Verification
 
-- [x] T024 Run `gofmt -l .`, `go vet ./...`, and `go test ./... -count=1`; all green, no regression in container-mode prompt tests or `examples/examples_test.go`.
-- [x] T025 Update `spec.md`, `data-model.md`, and `contracts/prompt-contract.md` to freeze the corrected three-state writable semantics, host QC lead-sentence layout, and merged-imports contract.
+- [ ] T024 Run `gofmt -l .`, `go vet ./...`, and `go test ./... -count=1`; all green, no regression in container-mode prompt tests or `examples/examples_test.go`.
+- [ ] T025 Update `spec.md`, `data-model.md`, and `contracts/prompt-contract.md` to freeze the corrected three-state writable semantics, host QC lead-sentence layout, and merged-imports contract.
