@@ -78,3 +78,4 @@
 
 - [x] T032 Run `gofmt -l .`, `go vet ./...`, and `go test ./... -count=1`; all green.
 - [x] T033 Update `/.sofa/artifacts/summary.md` with the enforcement-aligned semantics and the new boundary tests.
+- [x] T034 List every delivered Slice 041 file in the summary's "Files changed" inventory (QC-003), matching `git diff --name-only 6bf9c27..HEAD`: both runner files, all five test files incl. `internal/planner/writable_paths_boundary_test.go`, and the four spec artifacts.
