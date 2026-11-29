@@ -1,5 +1,7 @@
 # sofa
 
+> 中文版 | [English](./readme-en.md)
+
 **SOftware FActory**是一个面向软件生产的系统：使用声明式 HCL 定义流程，以 Dapr Actor 分布式执行，支持人工决策，并能从跨机器持久化的检查点恢复。它既可以独立接受人类任务，也可以作为 The Machine 制造软件工具的执行能力。
 
 > **设计状态：** 本 README 描述当前设计概要，不代表所有能力已经实现。具体 HCL 字段、API 路径和状态机细节仍需在实现规范中冻结。
@@ -173,6 +175,198 @@ dynamic_worker "verify_notifications" {
   }
 }
 ```
+
+## 完整的 Copilot + Antigravity 自举示例
+
+仓库在 [`examples/copilot-agy-self-host`](./examples/copilot-agy-self-host) 提供了一套可编译的完整自举流程：Copilot 实现切片、确定性 gatekeeper 检查、独立只读 Antigravity QC，以及人工批准门禁。
+
+### `main.sofa.hcl`
+
+```hcl
+source "repo" {
+  url       = var.repo_url
+  branch    = var.base_branch
+  token_ref = "GITHUB_TOKEN"
+}
+
+sandbox "go_dev" {
+  runtime = "podman"
+  image   = var.sandbox_image
+}
+
+sandbox "qc_audit" {
+  runtime = "podman"
+  image   = var.sandbox_image
+}
+
+harness "copilot" {
+  env_refs = {
+    GITHUB_TOKEN = "COPILOT_GITHUB_TOKEN"
+  }
+}
+
+harness "antigravity" {
+  env_refs = {
+    GEMINI_API_KEY = "GEMINI_API_KEY"
+  }
+}
+
+worker "implement_slice" {
+  based_source   = source.repo.branch
+  sandbox        = sandbox.go_dev
+  harness        = harness.copilot
+  model          = var.work_model
+  writable_paths = var.writable_paths
+  human_approval = var.human_approval
+
+  system_prompt = <<-EOT
+    You are implementing a sofa engineering slice inside a sandboxed container.
+    Follow AGENTS.md and .specify/memory/constitution.md strictly:
+    - Author or update Spec Kit artifacts before modifying code, and follow Red -> Green -> Refactor TDD.
+    - Reuse existing golden and internal package capabilities without duplicating logic.
+    - Ensure gofmt -l . is empty, go vet ./... passes, and go test ./... -count=1 passes before completing work.
+    - Write a concise change summary to ${artifact("summary").path}.
+  EOT
+
+  prompt = var.slice_prompt
+
+  artifact "summary" {
+    type        = "file"
+    path        = "summary.md"
+    description = "Implementation summary, modified files, and verification results."
+    required    = true
+    non_empty   = true
+  }
+
+  qc {
+    sandbox        = sandbox.qc_audit
+    harness        = harness.antigravity
+    model_provider = null
+    model          = var.qc_model
+    max_qc_rounds  = 3
+
+    gatekeeper "go_quality" {
+      command                = ["sh", "-c", "unformatted=$(gofmt -l .); if [ -n \"$unformatted\" ]; then echo \"unformatted files:\"; echo \"$unformatted\"; exit 1; fi && go vet ./... && go test ./... -count=1"]
+      working_dir            = "."
+      timeout                = "10m"
+      expect_exit_code       = 0
+      require_clean_worktree = true
+    }
+
+    criteria = {
+      spec_and_contracts = "Verify every implementation change matches AGENTS.md, the feature spec, and frozen contracts line by line."
+      tdd_and_tests      = "Verify tests cover every new behavior and edge case without skipped assertions or mocked-away invariants."
+      code_quality_scope = "Verify clean, minimal, idiomatic Go code with no duplicated logic, clean formatting, and accurate summary.md artifact."
+    }
+  }
+}
+```
+
+### `variables.sofa.hcl`
+
+```hcl
+variable "repo_url" {
+  type        = string
+  description = "Git repository URL for sofa self-hosting."
+
+  validation {
+    condition     = length(trimspace(var.repo_url)) > 0
+    error_message = "repo_url must not be empty."
+  }
+}
+
+variable "base_branch" {
+  type        = string
+  description = "Base Git branch to branch the worker from."
+  default     = "main"
+
+  validation {
+    condition     = length(trimspace(var.base_branch)) > 0
+    error_message = "base_branch must not be empty."
+  }
+}
+
+variable "sandbox_image" {
+  type        = string
+  description = "Container image used by both Go build/test and read-only QC audit containers."
+  default     = "golang:1.27"
+
+  validation {
+    condition     = length(trimspace(var.sandbox_image)) > 0
+    error_message = "sandbox_image must not be empty."
+  }
+}
+
+variable "work_model" {
+  type        = string
+  description = "Model used by the Copilot implementation worker."
+  default     = "claude-sonnet-4.5"
+
+  validation {
+    condition     = length(trimspace(var.work_model)) > 0
+    error_message = "work_model must not be empty."
+  }
+}
+
+variable "qc_model" {
+  type        = string
+  description = "Model used by the independent Antigravity read-only QC auditor."
+  default     = "gemini-2.5-pro"
+
+  validation {
+    condition     = length(trimspace(var.qc_model)) > 0
+    error_message = "qc_model must not be empty."
+  }
+}
+
+variable "slice_prompt" {
+  type        = string
+  description = "Task prompt describing the slice or feature to implement."
+
+  validation {
+    condition     = length(trimspace(var.slice_prompt)) > 0
+    error_message = "slice_prompt must not be empty."
+  }
+}
+
+variable "writable_paths" {
+  type        = list(string)
+  description = "Workspace-relative glob patterns writable by the implementation worker."
+  default     = ["internal/**", "cmd/**", "specs/**", "examples/**"]
+
+  validation {
+    condition     = length(var.writable_paths) > 0
+    error_message = "writable_paths must contain at least one path pattern."
+  }
+}
+
+variable "human_approval" {
+  type        = string
+  description = "Human approval gate policy after gatekeeper and QC pass (required or optional)."
+  default     = "required"
+
+  validation {
+    condition     = contains(["required", "optional"], var.human_approval)
+    error_message = "human_approval must be \"required\" or \"optional\"."
+  }
+}
+```
+
+### `outputs.sofa.hcl`
+
+```hcl
+output "work_branch" {
+  description = "Managed Git branch containing the approved slice implementation."
+  value       = worker.implement_slice.work_branch
+}
+
+output "commit_sha" {
+  description = "Final Git commit SHA produced by worker.implement_slice."
+  value       = worker.implement_slice.commit_sha
+}
+```
+
+安装与运行命令请参阅 [`examples/copilot-agy-self-host/README.md`](./examples/copilot-agy-self-host/README.md)。
 
 ## 可观测与追溯
 
