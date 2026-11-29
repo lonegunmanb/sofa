@@ -7,10 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
@@ -297,4 +299,204 @@ func runPodmanCLI(ctx context.Context, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "podman", args...)
 	out, err := cmd.CombinedOutput()
 	return string(out), err
+}
+
+// requirePodmanIntegration skips the test when a real podman runtime is unavailable.
+func requirePodmanIntegration(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("podman"); err != nil {
+		t.Skipf("podman is not installed: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if out, err := runPodmanCLI(ctx, "info", "--format", "{{.Host.OS}}"); err != nil {
+		t.Skipf("podman info failed, skipping integration test: %v (%s)", err, strings.TrimSpace(out))
+	}
+}
+
+// requireIntegrationImage skips the test when image cannot be used locally.
+func requireIntegrationImage(t *testing.T, image string) {
+	t.Helper()
+	if _, err := runPodmanCLI(t.Context(), "image", "exists", image); err == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	if out, err := runPodmanCLI(ctx, "pull", image); err != nil {
+		t.Skipf("image %q is not available: %v (%s)", image, err, strings.TrimSpace(out))
+	}
+}
+
+// integrationRuntimeInventory snapshots every container and volume name on the host, keyed by kind
+// so unrelated sessions are never mistaken for this test's resources.
+func integrationRuntimeInventory(t *testing.T) map[string]struct{} {
+	t.Helper()
+	inventory := map[string]struct{}{}
+	for _, probe := range []struct {
+		kind string
+		args []string
+	}{
+		{kind: "container", args: []string{"ps", "-a", "--format", "{{.Names}}"}},
+		{kind: "volume", args: []string{"volume", "ls", "--format", "{{.Name}}"}},
+	} {
+		stdout, err := runPodmanCLI(t.Context(), probe.args...)
+		require.NoError(t, err, "podman %v: %s", probe.args, stdout)
+		for _, line := range strings.Split(stdout, "\n") {
+			if name := strings.TrimSpace(line); name != "" {
+				inventory[probe.kind+":"+name] = struct{}{}
+			}
+		}
+	}
+	return inventory
+}
+
+// integrationRuntimeDelta returns the inventory entries created since baseline.
+func integrationRuntimeDelta(t *testing.T, baseline map[string]struct{}) map[string]struct{} {
+	t.Helper()
+	delta := map[string]struct{}{}
+	for key := range integrationRuntimeInventory(t) {
+		if _, existed := baseline[key]; !existed {
+			delta[key] = struct{}{}
+		}
+	}
+	return delta
+}
+
+// startNestedIntegrationSandbox starts a primary container that runs a Podman remote client against
+// a real nested engine sidecar. The primary image is the nested engine image on purpose: it ships
+// the Podman client required to reach the sidecar socket through CONTAINER_HOST.
+func startNestedIntegrationSandbox(t *testing.T, mainName, workspaceDir string) *runtime.PodmanEngine {
+	t.Helper()
+
+	eng := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{
+		GitAdapter: git.NewCLIAdapter(git.CLIAdapterOptions{}),
+	})
+	// Bounded fallback cleanup is registered before startup so a failed start cannot leak.
+	t.Cleanup(func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
+		defer cancel()
+		_ = eng.RemoveContainer(cleanupCtx, mainName)
+	})
+
+	_, err := eng.StartDetached(t.Context(), runtime.SessionMountLayout{
+		Sandbox: sandboxspec.SandboxConfig{
+			Runtime: "podman",
+			Image:   sandboxspec.DefaultNestedPodmanImage,
+			Network: "bridge",
+			ContainerNesting: &sandboxspec.ContainerNestingSpec{
+				Runtime:        "podman",
+				Image:          sandboxspec.DefaultNestedPodmanImage,
+				Privileged:     true,
+				StartupTimeout: "180s",
+			},
+		},
+		HostOS:           "linux",
+		ContainerName:    mainName,
+		Entrypoint:       "sleep",
+		Args:             []string{"1800"},
+		HostWorkspaceDir: workspaceDir,
+	})
+	require.NoError(t, err)
+	return eng
+}
+
+// TestPodmanIntegrationNestedContainerEngine exercises a real nested container engine: nested
+// container execution through the shared socket, shared /tmp and workspace mounts, and inner port
+// publication through the shared network namespace.
+func TestPodmanIntegrationNestedContainerEngine(t *testing.T) {
+	requirePodmanIntegration(t)
+	requireIntegrationImage(t, sandboxspec.DefaultNestedPodmanImage)
+	requireIntegrationImage(t, integrationAlpineImage)
+
+	ws := initIntegrationGitRepo(t)
+	baseline := integrationRuntimeInventory(t)
+	mainName := "sofa-itest-nested-" + uuid.NewString()[:8]
+	eng := startNestedIntegrationSandbox(t, mainName, ws)
+
+	owned := integrationRuntimeDelta(t, baseline)
+	require.NotEmpty(t, owned, "the sidecar, its volumes, and the primary container must be visible while running")
+
+	t.Run("nested engine runs a container", func(t *testing.T) {
+		cctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		defer cancel()
+		res, err := eng.Exec(cctx, mainName, ".", []string{"podman", "run", "--rm", integrationAlpineImage, "echo", "nested-ok"}, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, 0, res.ExitCode, "nested podman run failed: %s", res.Stderr)
+		assert.Contains(t, res.Stdout, "nested-ok")
+	})
+
+	t.Run("shared tmp volume is visible to a nested run", func(t *testing.T) {
+		cctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		defer cancel()
+		script := strings.Join([]string{
+			"mkdir -p /tmp/sofa-nested-itest",
+			"printf 'hello-from-sandbox' > /tmp/sofa-nested-itest/hello.txt",
+			"podman run --rm -v /tmp/sofa-nested-itest:/data:ro " + integrationAlpineImage + " cat /data/hello.txt",
+		}, " && ")
+		res, err := eng.Exec(cctx, mainName, ".", []string{"sh", "-c", script}, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, 0, res.ExitCode, "shared /tmp nested run failed: %s", res.Stderr)
+		assert.Contains(t, res.Stdout, "hello-from-sandbox")
+	})
+
+	t.Run("workspace mount is visible to a nested run", func(t *testing.T) {
+		cctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		defer cancel()
+		res, err := eng.Exec(cctx, mainName, ".", []string{"podman", "run", "--rm",
+			"-v", "/workspace:/ws:ro", integrationAlpineImage, "cat", "/ws/README.md"}, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, 0, res.ExitCode, "workspace nested run failed: %s", res.Stderr)
+		assert.Contains(t, res.Stdout, "hello")
+	})
+
+	t.Run("inner published port is reachable on the shared loopback", func(t *testing.T) {
+		cctx, cancel := context.WithTimeout(t.Context(), 10*time.Minute)
+		defer cancel()
+		inner := `while true; do { printf "HTTP/1.0 200 OK\r\nContent-Length: 15\r\n\r\nnested-port-ok\n"; } | nc -l -p 18080; done`
+		startScript := "podman run -d --name sofa-nested-web -p 18080:18080 " + integrationAlpineImage + " sh -c " + strconv.Quote(inner)
+		res, err := eng.Exec(cctx, mainName, ".", []string{"sh", "-c", startScript}, nil, nil)
+		require.NoError(t, err)
+		require.Equal(t, 0, res.ExitCode, "inner port publish failed: %s", res.Stderr)
+
+		// Probe from another nested container that shares the sidecar network namespace.
+		var body string
+		for deadline := time.Now().Add(3 * time.Minute); time.Now().Before(deadline); {
+			probe, probeErr := eng.Exec(cctx, mainName, ".", []string{"podman", "run", "--rm", "--network=host",
+				integrationAlpineImage, "wget", "-qO-", "http://127.0.0.1:18080"}, nil, nil)
+			if probeErr == nil && probe.ExitCode == 0 && strings.Contains(probe.Stdout, "nested-port-ok") {
+				body = probe.Stdout
+				break
+			}
+			time.Sleep(3 * time.Second)
+		}
+		assert.Contains(t, body, "nested-port-ok",
+			"an inner published port must be reachable at 127.0.0.1:18080 on the shared network namespace")
+	})
+}
+
+// TestPodmanIntegrationNestedContainerEngineRemoveContainerLeavesNoArtifacts verifies that removing
+// the primary container destroys exactly the resources this test created, including anonymous
+// image-store volumes, while leaving unrelated host resources untouched.
+func TestPodmanIntegrationNestedContainerEngineRemoveContainerLeavesNoArtifacts(t *testing.T) {
+	requirePodmanIntegration(t)
+	requireIntegrationImage(t, sandboxspec.DefaultNestedPodmanImage)
+
+	ws := initIntegrationGitRepo(t)
+	baseline := integrationRuntimeInventory(t)
+	mainName := "sofa-itest-cleanup-" + uuid.NewString()[:8]
+	eng := startNestedIntegrationSandbox(t, mainName, ws)
+
+	owned := integrationRuntimeDelta(t, baseline)
+	require.NotEmpty(t, owned, "the sidecar, its volumes, and the primary container must be visible while running")
+
+	cleanupCtx, cancel := context.WithTimeout(context.Background(), 240*time.Second)
+	defer cancel()
+	require.NoError(t, eng.RemoveContainer(cleanupCtx, mainName))
+
+	remaining := integrationRuntimeInventory(t)
+	for key := range owned {
+		assert.NotContains(t, remaining, key, "leaked nested-container artifact %q after RemoveContainer", key)
+	}
+	// Unrelated host resources must survive: only this test's delta is removed.
+	assert.Subset(t, remaining, baseline, "unrelated containers and volumes must not be removed")
 }

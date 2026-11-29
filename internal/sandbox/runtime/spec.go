@@ -22,6 +22,12 @@ const (
 	DefaultContainerWorkingDir = "/workspace"
 	// ContainerPluginPort is the fixed TCP port listened on inside containers on non-Linux hosts.
 	ContainerPluginPort = 19500
+	// ContainerNestingSocketDir is the directory shared by the sidecar engine and its clients.
+	ContainerNestingSocketDir = "/.sofa/engine"
+	// ContainerNestingSocketPath is the nested engine daemon socket path inside containers.
+	ContainerNestingSocketPath = "/.sofa/engine/engine.sock"
+	// ContainerNestingSocketURI is the nested engine daemon socket URI exposed to clients.
+	ContainerNestingSocketURI = "unix:///.sofa/engine/engine.sock"
 )
 
 // Platform identifies the container engine target Linux OS/architecture pair.
@@ -48,29 +54,30 @@ func (m BindMount) FlagValue() string {
 // secret env map: only fixed non-sensitive variables, validated HandshakeEnv entries, and
 // explicitly supplied Env (KEY=VALUE) entries for non-secret runtime plumbing are forwarded.
 type SessionMountLayout struct {
-	Sandbox           sandboxspec.SandboxConfig
-	HostOS            string
-	ContainerName     string
-	Detached          bool
-	PublishPluginPort bool
-	ForAgentSession   bool
-	Entrypoint        string
-	WorkingDir        string
-	Args              []string
-	HostWorkspaceDir  string
-	ReadOnlyWorkspace bool
-	WritablePaths     []string
-	BundleDir         string
-	SkillsDir         string
-	ImportsDir        string
-	ArtifactsDir      string
-	ReadOnlyArtifacts bool
-	ToolsDir          string
-	HarnessDir        string
-	SessionStoreDir   string
-	PluginSocketDir   string
-	HandshakeEnv      []string
-	Env               []string
+	Sandbox              sandboxspec.SandboxConfig
+	HostOS               string
+	ContainerName        string
+	Detached             bool
+	PublishPluginPort    bool
+	ForAgentSession      bool
+	Entrypoint           string
+	WorkingDir           string
+	Args                 []string
+	HostWorkspaceDir     string
+	ReadOnlyWorkspace    bool
+	WritablePaths        []string
+	BundleDir            string
+	SkillsDir            string
+	ImportsDir           string
+	ArtifactsDir         string
+	ReadOnlyArtifacts    bool
+	ToolsDir             string
+	HarnessDir           string
+	SessionStoreDir      string
+	PluginSocketDir      string
+	NestingStorageVolume string
+	HandshakeEnv         []string
+	Env                  []string
 }
 
 // ExecResult captures the stdout, stderr, and exit code of a container exec invocation.
@@ -82,12 +89,13 @@ type ExecResult struct {
 
 // GatekeeperRunSpec configures the container environment and mounts for RunGatekeepers.
 type GatekeeperRunSpec struct {
-	Sandbox          sandboxspec.SandboxConfig
-	HostWorkspaceDir string
-	BundleDir        string
-	ImportsDir       string
-	ArtifactsDir     string
-	HostOS           string
+	Sandbox              sandboxspec.SandboxConfig
+	HostWorkspaceDir     string
+	BundleDir            string
+	ImportsDir           string
+	ArtifactsDir         string
+	HostOS               string
+	NestingStorageVolume string
 }
 
 // GatekeeperFailure captures deterministic evidence when a gatekeeper command fails, times out,
@@ -108,6 +116,12 @@ type Engine interface {
 	DetectPlatform(ctx context.Context) (Platform, error)
 	Exec(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader) (ExecResult, error)
 	RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []workerspec.GatekeeperConfig) (*GatekeeperFailure, error)
+}
+
+// VolumeManager manages runtime-native named volumes used by nested container sidecars.
+type VolumeManager interface {
+	CreateVolume(ctx context.Context, sandbox sandboxspec.SandboxConfig, name string) error
+	RemoveVolume(ctx context.Context, sandbox sandboxspec.SandboxConfig, name string) error
 }
 
 // ComputeWorkspaceMounts calculates the /workspace and /workspace/.git bind mounts according to
@@ -258,8 +272,27 @@ func ComputeWorkspaceMounts(hostWorkspace string, readOnlyWorkspace bool, writab
 // invariant, verbatim explicit Env forwarding, the Podman --http-proxy=false guard,
 // cross-platform Agent network guard, and trailing /workspace/.git:ro mount protection.
 func BuildRunArgs(layout SessionMountLayout) ([]string, error) {
+	return buildRunArgs(layout, "")
+}
+
+// buildRunArgs renders the primary container arguments. A non-empty sidecarName makes the
+// container join the sidecar network namespace and mount the shared engine/tmp volumes.
+func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, error) {
 	if err := layout.Sandbox.Validate(); err != nil {
 		return nil, err
+	}
+
+	sidecarName = strings.TrimSpace(sidecarName)
+	if sidecarName != "" {
+		if _, err := validateNestingSpec(layout.Sandbox.ContainerNesting); err != nil {
+			return nil, err
+		}
+		if _, err := validateNestingName(sidecarName, "sidecar"); err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(layout.ContainerName) == "" {
+			return nil, errors.New("container name is required when attaching to a sidecar")
+		}
 	}
 
 	hostOS := strings.TrimSpace(layout.HostOS)
@@ -288,17 +321,34 @@ func BuildRunArgs(layout SessionMountLayout) ([]string, error) {
 		"--rm",
 		"--init",
 		"-w", workDir,
-		"--network", layout.Sandbox.Network,
+	}
+	if sidecarName != "" {
+		args = append(args, "--network=container:"+sidecarName)
+	} else {
+		args = append(args, "--network", layout.Sandbox.Network)
+	}
+	args = append(args,
 		"-e", "HOME=/tmp/sofa-home",
 		"-e", "TMPDIR=/tmp",
 		"-e", "GIT_OPTIONAL_LOCKS=0",
-	}
+	)
 
 	// Podman defaults to --http-proxy=true, forwarding host proxy variables rewritten to
 	// http://_gateway:<port>. That address is unreachable inside Linux containers, so implicit
 	// injection would break harness plugins and gatekeepers. Explicit Env entries still apply.
 	if strings.EqualFold(strings.TrimSpace(layout.Sandbox.Runtime), "podman") {
 		args = append(args, "--http-proxy=false")
+	}
+
+	// Nested engine plumbing is injected before HandshakeEnv/Env so explicit entries still win.
+	if sidecarName != "" {
+		envEntries, err := nestingEnvEntries(layout.Sandbox.ContainerNesting)
+		if err != nil {
+			return nil, err
+		}
+		for _, entry := range envEntries {
+			args = append(args, "-e", entry)
+		}
 	}
 
 	for _, entry := range layout.HandshakeEnv {
@@ -330,7 +380,7 @@ func BuildRunArgs(layout SessionMountLayout) ([]string, error) {
 	if layout.Detached {
 		args = append(args, "-d")
 	}
-	if layout.PublishPluginPort {
+	if layout.PublishPluginPort && sidecarName == "" {
 		args = append(args, "-p", fmt.Sprintf("127.0.0.1::%d", ContainerPluginPort))
 	}
 	if ep := strings.TrimSpace(layout.Entrypoint); ep != "" {
@@ -385,6 +435,15 @@ func BuildRunArgs(layout SessionMountLayout) ([]string, error) {
 		if err := appendSystemMount(sm.hostDir, sm.target, sm.readOnly); err != nil {
 			return nil, err
 		}
+	}
+
+	// Shared socket/tmp volumes must precede the workspace mounts so /workspace/.git:ro stays last.
+	if sidecarName != "" {
+		sockVol, tmpVol := nestingVolumeNames(layout.ContainerName)
+		args = append(args,
+			"-v", BindMount{Source: sockVol, Target: ContainerNestingSocketDir, ReadOnly: false}.FlagValue(),
+			"-v", BindMount{Source: tmpVol, Target: "/tmp", ReadOnly: false}.FlagValue(),
+		)
 	}
 
 	// Workspace mounts go last so /workspace/.git:ro is always the final protective mount.

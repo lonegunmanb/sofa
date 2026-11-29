@@ -724,3 +724,615 @@ func runGitCmd(t *testing.T, dir string, args ...string) {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "git %v failed: %s", args, string(out))
 }
+
+func nestingSandboxConfig(outerRuntime, nestedRuntime string) sandboxspec.SandboxConfig {
+	image := sandboxspec.DefaultNestedPodmanImage
+	if nestedRuntime == "docker" {
+		image = sandboxspec.DefaultNestedDockerImage
+	}
+	return sandboxspec.SandboxConfig{
+		Runtime: outerRuntime,
+		Image:   "alpine:latest",
+		Network: "bridge",
+		ContainerNesting: &sandboxspec.ContainerNestingSpec{
+			Runtime:        nestedRuntime,
+			Image:          image,
+			Privileged:     true,
+			StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+		},
+	}
+}
+
+func nestingLayout(cfg sandboxspec.SandboxConfig, ws, mainName string) runtime.SessionMountLayout {
+	return runtime.SessionMountLayout{
+		Sandbox:           cfg,
+		HostOS:            "linux",
+		ContainerName:     mainName,
+		Detached:          true,
+		PublishPluginPort: true,
+		WorkingDir:        ".",
+		HostWorkspaceDir:  ws,
+		ReadOnlyWorkspace: false,
+	}
+}
+
+const (
+	testNestingSidecar = "sofa-sc-0123456789ab"
+	testNestingSockVol = "sofa-sock-0123456789ab"
+	testNestingTmpVol  = "sofa-tmp-0123456789ab"
+)
+
+func TestBuildSidecarRunArgsPodmanMatrix(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cfg := nestingSandboxConfig("podman", "podman")
+	cfg.ContainerNesting.Resources = &sandboxspec.ResourcesSpec{CPUs: "2", Memory: "4g"}
+	layout := nestingLayout(cfg, ws, "sofa-worker-1")
+	layout.NestingStorageVolume = "sofa-store-work"
+
+	args, err := runtime.BuildSidecarRunArgs(layout, testNestingSidecar, testNestingSockVol, testNestingTmpVol)
+	require.NoError(t, err)
+
+	assert.Equal(t, "run", args[0])
+	assert.Contains(t, args, "-d")
+	assertFlagPair(t, args, "--name", testNestingSidecar)
+	assertFlagPair(t, args, "--network", "bridge")
+	assert.Contains(t, args, "--http-proxy=false", "outer podman must disable proxy injection on the sidecar")
+	assert.Contains(t, args, "--privileged")
+	assert.NotContains(t, args, "--security-opt")
+	assert.NotContains(t, args, "--pid=host")
+
+	// The sidecar owns the published plugin port; the primary container shares the netns.
+	assertFlagPair(t, args, "-p", "127.0.0.1::19500")
+
+	assertFlagPair(t, args, "--cpus", "2")
+	assertFlagPair(t, args, "--memory", "4g")
+
+	mounts := collectFlagValues(args, "-v")
+	assert.Contains(t, mounts, testNestingSockVol+":/.sofa/engine:rw")
+	assert.Contains(t, mounts, testNestingTmpVol+":/tmp:rw")
+	assert.Contains(t, mounts, "sofa-store-work:/var/lib/containers:rw")
+	assert.Contains(t, mounts, ws+":/workspace:rw")
+	assert.Contains(t, mounts, filepath.Join(ws, ".git")+":/workspace/.git:ro",
+		"workspace .git protection must be preserved on the sidecar")
+
+	assertFlagPair(t, args, "--entrypoint", "/bin/sh")
+	assert.Contains(t, args, sandboxspec.DefaultNestedPodmanImage)
+
+	script := args[len(args)-3]
+	assert.Contains(t, script, "chmod 0777 /.sofa/engine /tmp")
+	assert.Contains(t, script, "exec podman system service --time=0 unix:///.sofa/engine/engine.sock")
+	assert.Equal(t, "sh", args[len(args)-2])
+	assert.Equal(t, "", args[len(args)-1], "no registry mirror argument when unset")
+}
+
+func TestBuildSidecarRunArgsUnprivilegedAndDocker(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cfg := nestingSandboxConfig("docker", "docker")
+	cfg.ContainerNesting.Privileged = false
+	cfg.ContainerNesting.RegistryMirror = "https://mirror.example.com"
+	layout := nestingLayout(cfg, ws, "sofa-worker-2")
+	layout.NestingStorageVolume = "sofa-store-work"
+
+	args, err := runtime.BuildSidecarRunArgs(layout, testNestingSidecar, testNestingSockVol, testNestingTmpVol)
+	require.NoError(t, err)
+
+	assert.NotContains(t, args, "--privileged")
+	assertFlagPair(t, args, "--security-opt", "seccomp=unconfined")
+	assertFlagPair(t, args, "--security-opt", "apparmor=unconfined")
+	assertFlagPair(t, args, "--security-opt", "label=disable")
+	assertFlagPair(t, args, "--device", "/dev/fuse")
+	assert.NotContains(t, args, "--http-proxy=false", "docker outer runtime does not take podman proxy flags")
+	assert.NotContains(t, args, "--pid=host")
+
+	assert.Contains(t, args, sandboxspec.DefaultNestedDockerImage)
+	script := args[len(args)-3]
+	assert.Contains(t, script, "exec dockerd-rootless.sh --host=unix:///.sofa/engine/engine.sock")
+	assert.Contains(t, script, `--registry-mirror="$1"`,
+		"the mirror must reach the daemon through a quoted positional argument")
+	assert.NotContains(t, script, "mirror.example.com",
+		"the mirror URL must never be interpolated into script source")
+	assert.Contains(t, script, `export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/tmp/sofa-xdg}"`,
+		"the overridden entrypoint must initialize a writable rootless runtime directory")
+	assert.Contains(t, script, `export HOME="${HOME:-/tmp/sofa-home}"`)
+	assert.Contains(t, script, "command -v dockerd-rootless.sh")
+	assert.Equal(t, "https://mirror.example.com", args[len(args)-1])
+
+	// Inner docker stores images under the rootless docker data root.
+	assert.Contains(t, collectFlagValues(args, "-v"), "sofa-store-work:/home/rootless/.local/share/docker:rw")
+}
+
+func TestBuildSidecarRunArgsInnerPodmanStoragePath(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cfg := nestingSandboxConfig("podman", "podman")
+	layout := nestingLayout(cfg, ws, "sofa-worker-3")
+	layout.NestingStorageVolume = "sofa-store-work"
+
+	args, err := runtime.BuildSidecarRunArgs(layout, testNestingSidecar, testNestingSockVol, testNestingTmpVol)
+	require.NoError(t, err)
+	assert.Contains(t, collectFlagValues(args, "-v"), "sofa-store-work:/var/lib/containers:rw")
+	assert.NotContains(t, args, "/home/rootless/.local/share/docker")
+}
+
+func TestBuildSidecarRunArgsRegistryMirrorTOML(t *testing.T) {
+	t.Parallel()
+
+	toml, err := runtime.BuildRegistryMirrorTOML("https://mirror.example.com")
+	require.NoError(t, err)
+	assert.Equal(t,
+		"[[registry]]\nlocation = \"docker.io\"\n\n[[registry.mirror]]\nlocation = \"mirror.example.com\"\n",
+		toml,
+		"the nested engine rejects URI schemes in registry locations",
+	)
+
+	insecureTOML, err := runtime.BuildRegistryMirrorTOML("http://mirror.example.com:5000/ns")
+	require.NoError(t, err)
+	assert.Contains(t, insecureTOML, `location = "mirror.example.com:5000/ns"`)
+	assert.Contains(t, insecureTOML, "insecure = true", "plain HTTP mirrors need the insecure option")
+	assert.NotContains(t, insecureTOML, "http://")
+
+	empty, err := runtime.BuildRegistryMirrorTOML("   ")
+	require.NoError(t, err)
+	assert.Empty(t, empty)
+
+	ws := newFakeGitDir(t)
+	cfg := nestingSandboxConfig("podman", "podman")
+	cfg.ContainerNesting.RegistryMirror = "https://mirror.example.com:8443/ns"
+	layout := nestingLayout(cfg, ws, "sofa-worker-4")
+
+	args, err := runtime.BuildSidecarRunArgs(layout, testNestingSidecar, testNestingSockVol, testNestingTmpVol)
+	require.NoError(t, err)
+	script := args[len(args)-3]
+
+	assert.Contains(t, script, "mkdir -p /etc/containers/registries.conf.d")
+	assert.Contains(t, script, "99-sofa-mirror.conf")
+	assert.Contains(t, script, `printf '%s' "$1"`, "the TOML must be written from the positional argument")
+	assert.NotContains(t, script, "mirror.example.com", "no configuration value may be interpolated into script source")
+	assert.Contains(t, args[len(args)-1], `location = "mirror.example.com:8443/ns"`)
+	assert.NotContains(t, args[len(args)-1], "https://")
+}
+
+func TestBuildSidecarRunArgsValidation(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+
+	cases := []struct {
+		name   string
+		mutate func(cfg *sandboxspec.SandboxConfig)
+	}{
+		{name: "unknown inner runtime", mutate: func(cfg *sandboxspec.SandboxConfig) {
+			cfg.ContainerNesting.Runtime = "nerdctl"
+		}},
+		{name: "blank inner image", mutate: func(cfg *sandboxspec.SandboxConfig) {
+			cfg.ContainerNesting.Image = "   "
+		}},
+		{name: "whitespace inner image", mutate: func(cfg *sandboxspec.SandboxConfig) {
+			cfg.ContainerNesting.Image = "quay.io/podman/stable:v5.4 evil"
+		}},
+		{name: "blank startup timeout", mutate: func(cfg *sandboxspec.SandboxConfig) {
+			cfg.ContainerNesting.StartupTimeout = ""
+		}},
+		{name: "non-positive startup timeout", mutate: func(cfg *sandboxspec.SandboxConfig) {
+			cfg.ContainerNesting.StartupTimeout = "0s"
+		}},
+		{name: "unparsable startup timeout", mutate: func(cfg *sandboxspec.SandboxConfig) {
+			cfg.ContainerNesting.StartupTimeout = "soon"
+		}},
+		{name: "non http mirror", mutate: func(cfg *sandboxspec.SandboxConfig) {
+			cfg.ContainerNesting.RegistryMirror = "ftp://mirror.example.com"
+		}},
+		{name: "credentialed mirror", mutate: func(cfg *sandboxspec.SandboxConfig) {
+			cfg.ContainerNesting.RegistryMirror = "https://user:pass@mirror.example.com"
+		}},
+		{name: "mirror without host", mutate: func(cfg *sandboxspec.SandboxConfig) {
+			cfg.ContainerNesting.RegistryMirror = "https://"
+		}},
+		{name: "host outer runtime", mutate: func(cfg *sandboxspec.SandboxConfig) {
+			cfg.Runtime = sandboxspec.HostRuntime
+			cfg.Image = ""
+			cfg.Network = "host"
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := nestingSandboxConfig("podman", "podman")
+			tc.mutate(&cfg)
+			layout := nestingLayout(cfg, ws, "sofa-worker-5")
+
+			_, err := runtime.BuildSidecarRunArgs(layout, testNestingSidecar, testNestingSockVol, testNestingTmpVol)
+			require.Error(t, err)
+		})
+	}
+
+	t.Run("missing nesting spec", func(t *testing.T) {
+		t.Parallel()
+		_, err := runtime.BuildSidecarRunArgs(runtime.SessionMountLayout{
+			Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+			HostOS:           "linux",
+			HostWorkspaceDir: ws,
+		}, testNestingSidecar, testNestingSockVol, testNestingTmpVol)
+		require.Error(t, err)
+	})
+
+	injectionNames := []struct {
+		name               string
+		sidecar, sock, tmp string
+	}{
+		{name: "blank sidecar", sidecar: "", sock: testNestingSockVol, tmp: testNestingTmpVol},
+		{name: "sidecar with space", sidecar: "sofa sc", sock: testNestingSockVol, tmp: testNestingTmpVol},
+		{name: "sidecar flag injection", sidecar: "--privileged", sock: testNestingSockVol, tmp: testNestingTmpVol},
+		{name: "socket volume shell injection", sidecar: testNestingSidecar, sock: "sock;rm -rf /", tmp: testNestingTmpVol},
+		{name: "tmp volume path", sidecar: testNestingSidecar, sock: testNestingSockVol, tmp: "/tmp/x"},
+	}
+	for _, tc := range injectionNames {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg := nestingSandboxConfig("podman", "podman")
+			layout := nestingLayout(cfg, ws, "sofa-worker-6")
+			_, err := runtime.BuildSidecarRunArgs(layout, tc.sidecar, tc.sock, tc.tmp)
+			require.Error(t, err)
+		})
+	}
+
+	t.Run("injected storage volume name", func(t *testing.T) {
+		t.Parallel()
+		cfg := nestingSandboxConfig("podman", "podman")
+		layout := nestingLayout(cfg, ws, "sofa-worker-7")
+		layout.NestingStorageVolume = "store; rm -rf /"
+		_, err := runtime.BuildSidecarRunArgs(layout, testNestingSidecar, testNestingSockVol, testNestingTmpVol)
+		require.Error(t, err)
+	})
+}
+
+// nestingLifecycleRunner plays back volume, sidecar start and readiness probe behaviour while
+// recording every container CLI invocation.
+func nestingLifecycleRunner(probe func(call int) (string, string, int)) *scriptedCmdRunner {
+	probeCall := 0
+	return &scriptedCmdRunner{handler: func(_ context.Context, _ string, args []string, _ io.Reader) (string, string, int, error) {
+		switch {
+		case len(args) >= 2 && args[0] == "volume":
+			return "", "", 0, nil
+		case len(args) > 0 && args[0] == "exec" && args[len(args)-1] == "info":
+			probeCall++
+			stdout, stderr, exitCode := probe(probeCall)
+			if exitCode != 0 {
+				return stdout, stderr, exitCode, nil
+			}
+			return stdout, stderr, exitCode, nil
+		case len(args) > 0 && args[0] == "run":
+			return "c0ffee\n", "", 0, nil
+		case len(args) > 0 && args[0] == "port":
+			return "127.0.0.1:49153\n", "", 0, nil
+		default:
+			return "", "", 0, nil
+		}
+	}}
+}
+
+func recordedArgs(runner *scriptedCmdRunner) [][]string {
+	out := make([][]string, 0, len(runner.recorded))
+	for _, rec := range runner.recorded {
+		out = append(out, rec.args)
+	}
+	return out
+}
+
+func findRecordedIndex(t *testing.T, runner *scriptedCmdRunner, from int, predicate func([]string) bool) int {
+	t.Helper()
+	for i := from; i < len(runner.recorded); i++ {
+		if predicate(runner.recorded[i].args) {
+			return i
+		}
+	}
+	t.Fatalf("recorded call not found from index %d; recorded=%v", from, recordedArgs(runner))
+	return -1
+}
+
+func isRunArgs(args []string) bool { return len(args) > 0 && args[0] == "run" }
+
+func isVolumeCreateArgs(args []string) bool {
+	return len(args) >= 3 && args[0] == "volume" && args[1] == "create"
+}
+
+func isContainerRemoveArgs(name string) func([]string) bool {
+	return func(args []string) bool {
+		return len(args) >= 4 && args[0] == "rm" && args[len(args)-1] == name
+	}
+}
+
+func nestingVolumeNamesFrom(t *testing.T, runner *scriptedCmdRunner, until int) (sockVol, tmpVol string) {
+	t.Helper()
+	for _, args := range recordedArgs(runner)[:until] {
+		if !isVolumeCreateArgs(args) {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(args[2], "sofa-sock-"):
+			sockVol = args[2]
+		case strings.HasPrefix(args[2], "sofa-tmp-"):
+			tmpVol = args[2]
+		}
+	}
+	require.NotEmpty(t, sockVol, "socket volume must be created")
+	require.NotEmpty(t, tmpVol, "temporary volume must be created")
+	assert.Regexp(t, `^sofa-sock-[0-9a-f]{12}$`, sockVol)
+	assert.Regexp(t, `^sofa-tmp-[0-9a-f]{12}$`, tmpVol)
+	return sockVol, tmpVol
+}
+
+func TestPodmanEngineStartDetachedSidecarLifecycle(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cfg := nestingSandboxConfig("podman", "podman")
+	layout := nestingLayout(cfg, ws, "sofa-worker-1")
+	layout.Env = []string{"DOCKER_HOST=tcp://explicit:2375"}
+
+	// Fail twice before reporting ready so the retry loop is exercised.
+	runner := nestingLifecycleRunner(func(call int) (string, string, int) {
+		if call < 3 {
+			return "", "daemon not ready yet", 125
+		}
+		return "ok", "", 0
+	})
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+	name, err := engine.StartDetached(context.Background(), layout)
+	require.NoError(t, err)
+	assert.Equal(t, "sofa-worker-1", name)
+
+	sockVol, tmpVol := nestingVolumeNamesFrom(t, runner, len(runner.recorded))
+	sidecarName := "sofa-sc-" + strings.TrimPrefix(sockVol, "sofa-sock-")
+
+	sidecarIdx := findRecordedIndex(t, runner, 0, isRunArgs)
+	mainIdx := findRecordedIndex(t, runner, sidecarIdx+1, func(args []string) bool {
+		return isRunArgs(args) && slices.Contains(args, "--network=container:"+sidecarName)
+	})
+	assert.Less(t, sidecarIdx, mainIdx, "the sidecar must start before the primary container")
+	assert.Equal(t, []string{"run", "-d", "--name", sidecarName}, runner.recorded[sidecarIdx].args[:4])
+
+	sidecarArgs := runner.recorded[sidecarIdx].args
+	assertFlagPair(t, sidecarArgs, "-p", "127.0.0.1::19500")
+	assert.Contains(t, collectFlagValues(sidecarArgs, "-v"), sockVol+":/.sofa/engine:rw")
+	assert.Contains(t, collectFlagValues(sidecarArgs, "-v"), tmpVol+":/tmp:rw")
+
+	mainArgs := runner.recorded[mainIdx].args
+	assert.Contains(t, mainArgs, "--network=container:"+sidecarName)
+	assert.Empty(t, collectFlagValues(mainArgs, "-p"), "the primary container must not repeat the published port")
+	assert.Empty(t, collectFlagValues(mainArgs, "--network"), "the primary container joins the sidecar netns instead")
+
+	mainMounts := collectFlagValues(mainArgs, "-v")
+	assert.Contains(t, mainMounts, sockVol+":/.sofa/engine:rw")
+	assert.Contains(t, mainMounts, tmpVol+":/tmp:rw")
+
+	// Injected plumbing precedes explicit env so callers can still override it.
+	assert.Equal(t, []string{
+		"HOME=/tmp/sofa-home",
+		"TMPDIR=/tmp",
+		"GIT_OPTIONAL_LOCKS=0",
+		"CONTAINER_HOST=unix:///.sofa/engine/engine.sock",
+		"DOCKER_HOST=unix:///.sofa/engine/engine.sock",
+		"TESTCONTAINERS_RYUK_DISABLED=true",
+		"DOCKER_HOST=tcp://explicit:2375",
+	}, collectFlagValues(mainArgs, "-e"))
+
+	port, err := engine.Port(context.Background(), name, runtime.ContainerPluginPort)
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1:49153", port)
+	assert.Equal(t, []string{"port", sidecarName, "19500"}, runner.recorded[len(runner.recorded)-1].args,
+		"Port must be redirected to the sidecar that owns the publication")
+
+	// Nothing was cleaned up on the success path.
+	for _, args := range recordedArgs(runner) {
+		isRemove := (len(args) > 0 && args[0] == "rm") || (len(args) > 1 && args[0] == "volume" && args[1] == "rm")
+		assert.False(t, isRemove, "success path must not remove anything: %v", args)
+	}
+}
+
+func TestPodmanEngineStartDetachedSidecarInjectsDockerHostOnly(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cfg := nestingSandboxConfig("docker", "docker")
+	layout := nestingLayout(cfg, ws, "sofa-worker-2")
+
+	runner := nestingLifecycleRunner(func(int) (string, string, int) { return "ok", "", 0 })
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "docker", Runner: runner})
+
+	_, err := engine.StartDetached(context.Background(), layout)
+	require.NoError(t, err)
+
+	mainIdx := findRecordedIndex(t, runner, 0, func(args []string) bool {
+		return isRunArgs(args) && slices.ContainsFunc(args, func(a string) bool {
+			return strings.HasPrefix(a, "--network=container:")
+		})
+	})
+	envEntries := collectFlagValues(runner.recorded[mainIdx].args, "-e")
+	assert.Contains(t, envEntries, "DOCKER_HOST=unix:///.sofa/engine/engine.sock")
+	assert.NotContains(t, envEntries, "CONTAINER_HOST=unix:///.sofa/engine/engine.sock")
+	assert.NotContains(t, envEntries, "TESTCONTAINERS_RYUK_DISABLED=true")
+}
+
+func TestPodmanEngineStartDetachedProbeTimeoutCleansUp(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cfg := nestingSandboxConfig("podman", "podman")
+	cfg.ContainerNesting.StartupTimeout = "300ms"
+	layout := nestingLayout(cfg, ws, "sofa-worker-3")
+
+	runner := nestingLifecycleRunner(func(int) (string, string, int) {
+		return "", "cannot connect to the nested engine socket", 125
+	})
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+	_, err := engine.StartDetached(context.Background(), layout)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "did not become ready")
+	assert.Contains(t, err.Error(), "cannot connect to the nested engine socket")
+
+	sockVol, tmpVol := nestingVolumeNamesFrom(t, runner, len(runner.recorded))
+	sidecarName := "sofa-sc-" + strings.TrimPrefix(sockVol, "sofa-sock-")
+
+	assert.False(t, slices.ContainsFunc(recordedArgs(runner), func(args []string) bool {
+		return slices.Contains(args, "--network=container:"+sidecarName)
+	}), "the primary container must never start after a probe timeout")
+
+	sidecarStartIdx := findRecordedIndex(t, runner, 0, isRunArgs)
+	mainRmIdx := findRecordedIndex(t, runner, sidecarStartIdx, isContainerRemoveArgs("sofa-worker-3"))
+	sidecarRmIdx := findRecordedIndex(t, runner, mainRmIdx, isContainerRemoveArgs(sidecarName))
+	volumeRmIdx := findRecordedIndex(t, runner, sidecarRmIdx, func(args []string) bool {
+		return len(args) > 0 && args[0] == "volume" && args[1] == "rm" &&
+			slices.Contains(args, sockVol) && slices.Contains(args, tmpVol)
+	})
+	assert.Less(t, mainRmIdx, sidecarRmIdx, "main container is removed before the sidecar")
+	assert.Less(t, sidecarRmIdx, volumeRmIdx, "temporary volumes are removed last")
+}
+
+func TestPodmanEngineStartDetachedSidecarHonorsContextCancellation(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cfg := nestingSandboxConfig("podman", "podman")
+	cfg.ContainerNesting.StartupTimeout = "30s"
+	layout := nestingLayout(cfg, ws, "sofa-worker-4")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runner := &scriptedCmdRunner{handler: func(_ context.Context, _ string, args []string, _ io.Reader) (string, string, int, error) {
+		if len(args) > 0 && args[0] == "exec" {
+			cancel()
+			return "", "not ready", 125, nil
+		}
+		return "", "", 0, nil
+	}}
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+	_, err := engine.StartDetached(ctx, layout)
+	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
+func TestPodmanEngineRemoveContainerCascadesSidecar(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cfg := nestingSandboxConfig("podman", "podman")
+	layout := nestingLayout(cfg, ws, "sofa-worker-5")
+	layout.NestingStorageVolume = "sofa-store-work"
+
+	runner := nestingLifecycleRunner(func(int) (string, string, int) { return "ok", "", 0 })
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+	name, err := engine.StartDetached(context.Background(), layout)
+	require.NoError(t, err)
+	startRecorded := len(runner.recorded)
+	sockVol, tmpVol := nestingVolumeNamesFrom(t, runner, startRecorded)
+	sidecarName := "sofa-sc-" + strings.TrimPrefix(sockVol, "sofa-sock-")
+
+	require.NoError(t, engine.RemoveContainer(context.Background(), name))
+
+	after := runner.recorded[startRecorded:]
+	require.Len(t, after, 3)
+	assert.Equal(t, []string{"rm", "-f", "-v", "-t", "2", name}, after[0].args)
+	assert.Equal(t, []string{"rm", "-f", "-v", "-t", "2", sidecarName}, after[1].args)
+	assert.Equal(t, []string{"volume", "rm", "-f", sockVol, tmpVol}, after[2].args)
+
+	for _, rec := range after {
+		assert.NotContains(t, rec.args, "sofa-store-work",
+			"the externally supplied image-store volume must never be removed")
+	}
+
+	// The pair is forgotten, so a second removal must not cascade again.
+	secondStart := len(runner.recorded)
+	require.NoError(t, engine.RemoveContainer(context.Background(), name))
+	second := runner.recorded[secondStart:]
+	require.Len(t, second, 1)
+	assert.Equal(t, []string{"rm", "-f", "-v", "-t", "2", name}, second[0].args)
+}
+
+func TestPodmanEngineRunGatekeepersSidecarLifecycle(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cfg := nestingSandboxConfig("podman", "podman")
+	runner := nestingLifecycleRunner(func(int) (string, string, int) { return "ok", "", 0 })
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+	failure, err := engine.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
+		Sandbox:              cfg,
+		HostWorkspaceDir:     ws,
+		HostOS:               "linux",
+		NestingStorageVolume: "sofa-store-work",
+	}, []workerspec.GatekeeperConfig{{
+		Name:           "unit",
+		Command:        []string{"sh", "-c", "true"},
+		Timeout:        "30s",
+		ExpectExitCode: 0,
+	}})
+	require.NoError(t, err)
+	require.Nil(t, failure)
+
+	sidecarIdx := findRecordedIndex(t, runner, 0, isRunArgs)
+	mainIdx := findRecordedIndex(t, runner, sidecarIdx+1, func(args []string) bool {
+		return isRunArgs(args) && slices.ContainsFunc(args, func(a string) bool {
+			return strings.HasPrefix(a, "--network=container:sofa-sc-")
+		})
+	})
+	assert.Less(t, sidecarIdx, mainIdx, "each gatekeeper sidecar starts before its container")
+
+	sidecarArgs := runner.recorded[sidecarIdx].args
+	sidecarName := collectFlagValues(sidecarArgs, "--name")[0]
+	assert.NotContains(t, sidecarArgs, "/var/lib/containers",
+		"gatekeeper sidecars must use a fresh image store")
+	assert.NotContains(t, collectFlagValues(sidecarArgs, "-v"), "sofa-store-work")
+
+	mainArgs := runner.recorded[mainIdx].args
+	assert.Contains(t, mainArgs, "--network=container:"+sidecarName)
+
+	sockVol, tmpVol := nestingVolumeNamesFrom(t, runner, len(runner.recorded))
+	mainRmIdx := findRecordedIndex(t, runner, mainIdx+1, func(args []string) bool {
+		return len(args) >= 4 && args[0] == "rm" && strings.HasPrefix(args[len(args)-1], "sofa-gk-")
+	})
+	sidecarRmIdx := findRecordedIndex(t, runner, mainRmIdx, isContainerRemoveArgs(sidecarName))
+	volumeRmIdx := findRecordedIndex(t, runner, sidecarRmIdx, func(args []string) bool {
+		return len(args) > 0 && args[0] == "volume" && args[1] == "rm" &&
+			slices.Contains(args, sockVol) && slices.Contains(args, tmpVol)
+	})
+	assert.Less(t, mainRmIdx, sidecarRmIdx, "main container is removed before the sidecar")
+	assert.Less(t, sidecarRmIdx, volumeRmIdx, "temporary volumes are removed last")
+}
+
+func TestPodmanEngineRunGatekeepersWithoutNestingIsUnchanged(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cfg := sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"}
+	runner := nestingLifecycleRunner(func(int) (string, string, int) { return "ok", "", 0 })
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+	failure, err := engine.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
+		Sandbox:          cfg,
+		HostWorkspaceDir: ws,
+		HostOS:           "linux",
+	}, []workerspec.GatekeeperConfig{{
+		Name:           "unit",
+		Command:        []string{"sh", "-c", "true"},
+		Timeout:        "30s",
+		ExpectExitCode: 0,
+	}})
+	require.NoError(t, err)
+	require.Nil(t, failure)
+
+	// Exactly one container run and no sidecar/volume bookkeeping.
+	require.Len(t, runner.recorded, 1)
+	assertFlagPair(t, runner.recorded[0].args, "--network", "bridge")
+	assert.Empty(t, collectFlagValues(runner.recorded[0].args, "volume"))
+}
