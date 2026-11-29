@@ -8,6 +8,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -451,13 +452,19 @@ dynamic_worker "checks" {
 	require.Len(t, discoverRec.advanceCalls, 1)
 	requireRunNodeStatus(t, h, "dynamic_worker.checks", node.StatusPending)
 
+	// Re-expansion after the cascade re-dispatches the same instances, so compare deltas.
+	before := map[string]int{
+		"k1": startCalls(t, h, dynamicInstanceAddr("k1")),
+		"k2": startCalls(t, h, dynamicInstanceAddr("k2")),
+		"k3": startCalls(t, h, dynamicInstanceAddr("k3")),
+	}
 	h.completeNode(t, "worker.discover", discoverBranch, shaW2, nil)
 	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
 	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusRunning)
 	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
-	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k1")))
-	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k2")))
-	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")))
+	assert.Equal(t, before["k1"]+1, startCalls(t, h, dynamicInstanceAddr("k1")))
+	assert.Equal(t, before["k2"]+1, startCalls(t, h, dynamicInstanceAddr("k2")))
+	assert.Equal(t, before["k3"], startCalls(t, h, dynamicInstanceAddr("k3")))
 
 	h.completeNode(t, dynamicInstanceAddr("k2"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k2")), shaW3, nil)
 	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
