@@ -62,50 +62,149 @@ model_provider "qc" {
   api_key_ref = var.qc_api_key_ref
 }
 
-worker "implement_slice" {
-  based_source     = source.repo.branch
-  sandbox          = sandbox.go_dev
-  harness          = harness.copilot
-  model_provider   = model_provider.work
-  model            = var.work_model
-  reasoning_effort = var.work_reasoning_effort
-  writable_paths   = var.writable_paths
-  human_approval   = var.human_approval
+go_tool "submit_slice_plan" {
+  description = "Submit the ordered map of scoped implementation slices for downstream dynamic_worker execution."
+  source      = <<-GO
+    import (
+      "context"
+      "strings"
+    )
+
+    type Input struct {
+      Slices map[string]string `json:"slices"`
+    }
+
+    type Output struct {
+      Slices map[string]string `json:"slices"`
+    }
+
+    func Invoke(_ context.Context, in Input) (ToolResponse[Output], error) {
+      if len(in.Slices) == 0 {
+        return ToolResponse[Output]{
+          Accepted: false,
+          Issues:   []string{"slices must contain at least one non-empty slice entry"},
+        }, nil
+      }
+      cleaned := make(map[string]string, len(in.Slices))
+      for k, v := range in.Slices {
+        key := strings.TrimSpace(k)
+        val := strings.TrimSpace(v)
+        if key == "" || val == "" {
+          return ToolResponse[Output]{
+            Accepted: false,
+            Issues:   []string{"every slice key and prompt must be non-empty"},
+          }, nil
+        }
+        cleaned[key] = val
+      }
+      return ToolResponse[Output]{
+        Accepted: true,
+        Output:   Output{Slices: cleaned},
+      }, nil
+    }
+  GO
+}
+
+worker "plan_slices" {
+  based_source      = source.repo.branch
+  sandbox           = sandbox.go_dev
+  harness           = harness.copilot
+  model_provider    = model_provider.work
+  model             = var.work_model
+  reasoning_effort  = var.work_reasoning_effort
+  writable_paths    = []
+  human_approval    = var.plan_human_approval
+  terminate_tool_id = go_tool.submit_slice_plan.id
 
   system_prompt = <<-EOT
-    Follow AGENTS.md and .specify/memory/constitution.md strictly, and write a concise change summary to ${artifact("summary").path}.
+    You are the architectural slice planner for sofa.
+    Read AGENTS.md, .specify/memory/constitution.md, and any referenced blueprints under docs/ (such as docs/stage4/ or docs/stage5/) in the read-only workspace.
+    Decompose the user's requirement into minimal, single-purpose, independently verifiable slices following AGENTS.md Section 2 (anti-monolith sizing).
+    Use lexicographically sortable keys (e.g. "038-host-sandbox-schema", "039-host-plugin-installer", "040-host-worker-qc") so downstream dynamic_worker executes them in exact order.
+    Each slice prompt MUST specify: exact blueprint/spec files to follow, required Spec-First artifacts under specs/<###-feature>/, strict Red -> Green -> Refactor TDD tests, and verification gates (`gofmt -l .`, `go vet ./...`, `go test ./... -count=1`).
+    Do NOT edit any workspace files; call `submit_slice_plan` with `{"slices": {"<key>": "<detailed slice prompt>"}}` when ready.
   EOT
 
   prompt = var.slice_prompt
+}
 
-  artifact "summary" {
-    type        = "file"
-    path        = "summary.md"
-    description = "Implementation summary, modified files, and verification results."
-    required    = true
-    non_empty   = true
+dynamic_worker "implement_slices" {
+  parallelism = var.parallelism
+
+  dynamic "worker" {
+    for_each = jsondecodewithtype(
+      worker.plan_slices.result,
+      object({ slices = map(string) })
+    ).slices
+    iterator = slice
+
+    content {
+      based_source     = worker.plan_slices.work_branch
+      sandbox          = sandbox.go_dev
+      harness          = harness.copilot
+      model_provider   = model_provider.work
+      model            = var.work_model
+      reasoning_effort = var.work_reasoning_effort
+      writable_paths   = var.writable_paths
+      human_approval   = var.human_approval
+
+      system_prompt = <<-EOT
+        Follow AGENTS.md and .specify/memory/constitution.md strictly, and write a concise change summary to ${artifact("summary").path}.
+      EOT
+
+      prompt = <<-EOT
+        Slice Key: ${slice.key}
+
+        ${slice.value}
+      EOT
+
+      artifact "summary" {
+        type        = "file"
+        path        = "summary.md"
+        description = "Implementation summary, modified files, and verification results."
+        required    = true
+        non_empty   = true
+      }
+
+      qc {
+        sandbox          = sandbox.qc_audit
+        harness          = harness.copilot
+        model_provider   = model_provider.qc
+        model            = var.qc_model
+        reasoning_effort = var.qc_reasoning_effort
+        max_qc_rounds    = 3
+
+        gatekeeper "go_quality" {
+          command                = ["sh", "-c", "case \"$HTTPS_PROXY$http_proxy\" in *_gateway*) unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy;; esac; unformatted=$(gofmt -l .); if [ -n \"$unformatted\" ]; then echo \"unformatted files:\"; echo \"$unformatted\"; exit 1; fi && go vet ./... && go test ./... -count=1"]
+          working_dir            = "."
+          timeout                = "10m"
+          expect_exit_code       = 0
+          require_clean_worktree = true
+        }
+
+        criteria = {
+          spec_and_contracts = "Inspect ${artifact("summary").path} and git status/diff first; verify every change matches AGENTS.md, the active feature spec under specs/, and frozen contracts line by line."
+          tdd_and_tests      = "Verify tests cover every new behavior and edge case without skipped assertions or mocked-away invariants."
+          code_quality_scope = "Verify clean, minimal, idiomatic Go code with no out-of-scope edits, clean formatting, and an accurate ${artifact("summary").path} artifact."
+        }
+      }
+    }
   }
+}
 
-  qc {
-    sandbox          = sandbox.qc_audit
-    harness          = harness.copilot
-    model_provider   = model_provider.qc
-    model            = var.qc_model
-    reasoning_effort = var.qc_reasoning_effort
-    max_qc_rounds    = 3
+merge "integrate" {
+  based_source   = worker.plan_slices.work_branch
+  sandbox        = sandbox.qc_audit
+  sources        = dynamic_worker.implement_slices.work_branches
+  strategy       = "rebase"
+  max_reworks    = 2
+  human_approval = var.human_approval
 
-    gatekeeper "go_quality" {
-      command                = ["sh", "-c", "case \"$HTTPS_PROXY$http_proxy\" in *_gateway*) unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy;; esac; unformatted=$(gofmt -l .); if [ -n \"$unformatted\" ]; then echo \"unformatted files:\"; echo \"$unformatted\"; exit 1; fi && go vet ./... && go test ./... -count=1"]
-      working_dir            = "."
-      timeout                = "10m"
-      expect_exit_code       = 0
-      require_clean_worktree = true
-    }
-
-    criteria = {
-      spec_and_contracts = "Inspect ${artifact("summary").path} and git status/diff first; verify every change matches AGENTS.md, the active feature spec under specs/, and frozen contracts line by line."
-      tdd_and_tests      = "Verify tests cover every new behavior and edge case without skipped assertions or mocked-away invariants."
-      code_quality_scope = "Verify clean, minimal, idiomatic Go code with no out-of-scope edits, clean formatting, and an accurate ${artifact("summary").path} artifact."
-    }
+  gatekeeper "go_quality" {
+    command                = ["sh", "-c", "case \"$HTTPS_PROXY$http_proxy\" in *_gateway*) unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy;; esac; unformatted=$(gofmt -l .); if [ -n \"$unformatted\" ]; then echo \"unformatted files:\"; echo \"$unformatted\"; exit 1; fi && go vet ./... && go test ./... -count=1"]
+    working_dir            = "."
+    timeout                = "10m"
+    expect_exit_code       = 0
+    require_clean_worktree = true
   }
 }

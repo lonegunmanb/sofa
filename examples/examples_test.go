@@ -81,7 +81,10 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	require.NoError(t, err)
 
 	planned := loadedArchive.Plan
-	workerNode := findPlanNode(t, planned, "worker.implement_slice")
+	_ = findPlanNode(t, planned, "go_tool.submit_slice_plan")
+	planNode := findPlanNode(t, planned, "worker.plan_slices")
+	dynNode := findPlanNode(t, planned, "dynamic_worker.implement_slices")
+	mergeNode := findPlanNode(t, planned, "merge.integrate")
 
 	evalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
 		Sources: map[string]applyeval.SourceRuntimeState{
@@ -94,10 +97,45 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	}, applyeval.WithBaseDir(extractDir))
 	require.NoError(t, err)
 
-	workerCfg, err := applyeval.EvalReadyWorker(evalCtx, workerNode, applyeval.WithPlan(planned))
+	planCfg, err := applyeval.EvalReadyWorker(evalCtx, planNode, applyeval.WithPlan(planned))
+	require.NoError(t, err)
+	assert.Equal(t, "main", planCfg.BasedSource.AsString())
+	assert.Equal(t, "sandbox.go_dev", planCfg.Sandbox.GetAttr("address").AsString())
+	assert.Equal(t, "harness.copilot", planCfg.Harness.GetAttr("address").AsString())
+	assert.Equal(t, "model_provider.work", planCfg.ModelProvider.GetAttr("address").AsString())
+	assert.Equal(t, "optional", planCfg.HumanApproval)
+	assert.NotNil(t, planCfg.WritablePaths)
+	assert.Empty(t, planCfg.WritablePaths)
+	assert.Nil(t, planCfg.QC, "worker.plan_slices must not configure qc")
+	assert.NotEmpty(t, planCfg.TerminateToolID, "worker.plan_slices must configure terminate_tool_id")
+
+	planResult := `{"slices":{"038-host-schema":"Implement slice 038 with strict TDD."}}`
+	dynEvalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Sources: map[string]applyeval.SourceRuntimeState{
+			"source.repo": {
+				URL:       "https://github.com/lonegunmanb/sofa.git",
+				Branch:    "main",
+				CommitSHA: "1111111111111111111111111111111111111111",
+			},
+		},
+		Workers: map[string]applyeval.WorkerRuntimeResult{
+			"worker.plan_slices": {
+				WorkBranch: "sofa/work/run-1/plan_slices",
+				CommitSHA:  "1111111111111111111111111111111111111111",
+				Result:     &planResult,
+			},
+		},
+	}, applyeval.WithBaseDir(extractDir))
 	require.NoError(t, err)
 
-	assert.Equal(t, "main", workerCfg.BasedSource.AsString())
+	keys, elems, err := applyeval.EvalDynamicWorkerCollection(dynEvalCtx, dynNode)
+	require.NoError(t, err)
+	require.Equal(t, []string{"038-host-schema"}, keys)
+
+	workerCfg, err := applyeval.ProjectDynamicInstance(dynEvalCtx, dynNode, "038-host-schema", elems["038-host-schema"], applyeval.WithPlan(planned))
+	require.NoError(t, err)
+
+	assert.Equal(t, "sofa/work/run-1/plan_slices", workerCfg.BasedSource.AsString())
 	assert.Equal(t, "sandbox.go_dev", workerCfg.Sandbox.GetAttr("address").AsString())
 	assert.Equal(t, "harness.copilot", workerCfg.Harness.GetAttr("address").AsString())
 	assert.Equal(t, "model_provider.work", workerCfg.ModelProvider.GetAttr("address").AsString())
@@ -110,7 +148,7 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	assert.True(t, summaryArt.Required)
 	assert.True(t, summaryArt.NonEmpty)
 
-	require.NotNil(t, workerCfg.QC, "worker.implement_slice must configure qc")
+	require.NotNil(t, workerCfg.QC, "dynamic_worker.implement_slices must configure qc")
 	assert.Equal(t, "sandbox.qc_audit", workerCfg.QC.Sandbox.GetAttr("address").AsString())
 	assert.Equal(t, "harness.copilot", workerCfg.QC.Harness.GetAttr("address").AsString())
 	assert.True(t, workerCfg.QC.ModelProviderSet)
@@ -126,9 +164,13 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	assert.Contains(t, joinedCmd, "go vet ./...")
 	assert.Contains(t, joinedCmd, "go test ./... -count=1")
 
+	assert.Equal(t, "merge", mergeNode.Kind)
+	assert.Equal(t, "1", dynNode.Config.GetAttr("parallelism").AsBigFloat().Text('f', 0))
+
 	outputs := planned.Outputs()
 	assert.Contains(t, outputs, "work_branch")
 	assert.Contains(t, outputs, "commit_sha")
+	assert.Contains(t, outputs, "slice_branches")
 
 	_ = actorcfg.ExtractPlanEnvRefs(planned)
 }

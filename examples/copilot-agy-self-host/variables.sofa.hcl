@@ -214,13 +214,35 @@ variable "writable_paths" {
   }
 }
 
+variable "parallelism" {
+  type        = number
+  description = "Maximum number of expanded dynamic_worker slice instances executed concurrently (must be >= 1)."
+  default     = 1
+
+  validation {
+    condition     = var.parallelism >= 1 && floor(var.parallelism) == var.parallelism
+    error_message = "parallelism must be an integer >= 1."
+  }
+}
+
+variable "plan_human_approval" {
+  type        = string
+  description = "Human approval gate policy for the initial planning worker before dynamic_worker expansion."
+  default     = "optional"
+
+  validation {
+    condition     = contains(["required", "optional", "disabled"], var.plan_human_approval)
+    error_message = "plan_human_approval must be \"required\", \"optional\", or \"disabled\"."
+  }
+}
+
 variable "human_approval" {
   type        = string
-  description = "Human approval gate policy after gatekeeper and QC pass (required or optional)."
+  description = "Human approval gate policy for slice implementation workers and final merge integration."
   default     = "required"
 
   validation {
-    condition     = contains(["required", "optional"], var.human_approval)
-    error_message = "human_approval must be \"required\" or \"optional\"."
+    condition     = contains(["required", "optional", "disabled"], var.human_approval)
+    error_message = "human_approval must be \"required\", \"optional\", or \"disabled\"."
   }
 }
