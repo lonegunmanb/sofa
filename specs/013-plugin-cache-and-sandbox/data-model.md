@@ -52,6 +52,7 @@
 - `HarnessDir string`
 - `SessionStoreDir string`
 - `PluginSocketDir string`
+- `Env []string` (explicit `KEY=VALUE` entries forwarded verbatim via `-e`, e.g. `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`; never derived from the host process and never used for secrets)
 
 ### `ExecResult`
 - `{Stdout string, Stderr string, ExitCode int}`

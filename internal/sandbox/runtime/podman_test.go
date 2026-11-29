@@ -422,7 +422,7 @@ func TestBuildRunArgsDisablesPodmanHTTPProxyInjection(t *testing.T) {
 	}
 
 	// The Podman-specific flag must not leak into other container runtimes.
-	for _, runtimeName := range []string{"docker", "nerdctl"} {
+	for _, runtimeName := range []string{"docker", "nerdctl", "kirk"} {
 		otherArgs, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
 			Sandbox:          sandboxspec.SandboxConfig{Runtime: runtimeName, Image: "alpine:latest", Network: "bridge"},
 			HostOS:           "linux",
