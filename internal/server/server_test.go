@@ -447,11 +447,19 @@ func (b *memBackend) DeleteRunScope(_ context.Context, runID string) (*config.De
 
 func buildTestSofaplanBytes(t *testing.T, hclBody string) []byte {
 	t.Helper()
+	return buildTestSofaplanBytesWithFiles(t, map[string]string{"main.sofa.hcl": hclBody})
+}
+
+func buildTestSofaplanBytesWithFiles(t *testing.T, files map[string]string) []byte {
+	t.Helper()
 	ctx := context.Background()
 	tmpDir := t.TempDir()
 	cfgDir := filepath.Join(tmpDir, "cfg")
-	require.NoError(t, os.MkdirAll(cfgDir, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(cfgDir, "main.sofa.hcl"), []byte(hclBody), 0o600))
+	for name, body := range files {
+		target := filepath.Join(cfgDir, name)
+		require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))
+		require.NoError(t, os.WriteFile(target, []byte(body), 0o600))
+	}
 
 	loadedCtx, diags, err := appcfg.LoadDirectoryContext(ctx, cfgDir)
 	require.NoError(t, err)
@@ -1260,4 +1268,125 @@ func TestEdgeCases_DirArtifactUIBlockedPathsAndConfigDeletes(t *testing.T) {
 	require.NoError(t, err)
 	_ = r3.Body.Close()
 	assert.Equal(t, http.StatusOK, r3.StatusCode)
+}
+
+func decodeErrorBody(t *testing.T, body []byte) string {
+	t.Helper()
+	var payload struct {
+		Error string `json:"error"`
+	}
+	require.NoError(t, json.Unmarshal(body, &payload))
+	return payload.Error
+}
+
+func testAuthHeader() string {
+	return "Bearer " + "test-secret-token-123"
+}
+
+func TestRuns_HostSandboxGuardRequiresDevMode(t *testing.T) {
+	hostRootPlan := `
+source "repo" {
+  url    = "https://example.com/repo.git"
+  branch = "main"
+}
+sandbox "dev" {
+  runtime = "host"
+}
+model_provider "gemini" {
+  type     = "openai"
+  endpoint = "https://generativelanguage.googleapis.com"
+  api_key  = "literal-token"
+}
+harness "copilot" {}
+worker "step1" {
+  based_source  = source.repo.branch
+  model         = "gemini-2.5-pro"
+  system_prompt = "hi"
+}
+`
+	nestedHostPlanFiles := map[string]string{
+		"main.sofa.hcl": `
+source "repo" {
+  url    = "https://example.com/repo.git"
+  branch = "main"
+}
+sandbox "sb" {
+  runtime = "podman"
+  image   = "alpine:latest"
+}
+model_provider "gemini" {
+  type     = "openai"
+  endpoint = "https://generativelanguage.googleapis.com"
+  api_key  = "literal-token"
+}
+harness "copilot" {}
+worker "step1" {
+  based_source  = source.repo.branch
+  model         = "gemini-2.5-pro"
+  system_prompt = "hi"
+}
+module "audit" {
+  source = "./modules/audit"
+  branch = worker.step1.work_branch
+}
+`,
+		"modules/audit/audit.sofa.hcl": `
+variable "branch" {
+  type = string
+}
+
+sandbox "host_child" {
+  runtime = "host"
+}
+
+worker "check" {
+  based_source  = var.branch
+  model         = "gemini-2.5-pro"
+  system_prompt = "check"
+}
+`,
+	}
+
+	postRun := func(t *testing.T, srv *server.Server, runID string, planBytes []byte) (*http.Response, []byte) {
+		t.Helper()
+		ts := httptest.NewServer(srv.PublicHandler())
+		t.Cleanup(ts.Close)
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs?run_id="+runID, bytes.NewReader(planBytes))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", testAuthHeader())
+		req.Header.Set("Content-Type", "application/octet-stream")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = resp.Body.Close() })
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		return resp, body
+	}
+
+	t.Run("non-dev rejects root host sandbox with 422", func(t *testing.T) {
+		srv, backend, store := newTestServer(t, nil)
+		resp, body := postRun(t, srv, "run-host-root", buildTestSofaplanBytes(t, hostRootPlan))
+		require.Equal(t, http.StatusUnprocessableEntity, resp.StatusCode)
+		require.Contains(t, decodeErrorBody(t, body), `sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`)
+		require.Empty(t, backend.startCalls, "StartRun must NOT be called when the host sandbox guard rejects the plan")
+		_, statErr := store.Stat(context.Background(), "runs/run-host-root/plan/plan.sofaplan")
+		require.ErrorIs(t, statErr, blob.ErrNotFound)
+	})
+
+	t.Run("non-dev rejects nested module host sandbox with 422", func(t *testing.T) {
+		srv, backend, _ := newTestServer(t, nil)
+		resp, body := postRun(t, srv, "run-host-nested", buildTestSofaplanBytesWithFiles(t, nestedHostPlanFiles))
+		require.Equal(t, http.StatusUnprocessableEntity, resp.StatusCode)
+		require.Contains(t, decodeErrorBody(t, body), `sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`)
+		require.Empty(t, backend.startCalls)
+	})
+
+	t.Run("dev mode accepts root host sandbox", func(t *testing.T) {
+		srv, backend, _ := newTestServer(t, func(c *server.Config) {
+			c.DevMode = true
+		})
+		resp, body := postRun(t, srv, "run-host-dev", buildTestSofaplanBytes(t, hostRootPlan))
+		require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+		require.Len(t, backend.startCalls, 1)
+	})
 }

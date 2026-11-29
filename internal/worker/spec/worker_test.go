@@ -1203,6 +1203,224 @@ func TestContainerExternalArtifactAndImportPaths(t *testing.T) {
 	}
 }
 
+func TestHostSandboxRelativeArtifactAndImportPaths(t *testing.T) {
+	hostVars := map[string]cty.Value{
+		"sandbox": cty.ObjectVal(map[string]cty.Value{
+			"host_dev": cty.ObjectVal(map[string]cty.Value{
+				"address": cty.StringVal("sandbox.host_dev"),
+				"kind":    cty.StringVal("sandbox"),
+				"name":    cty.StringVal("host_dev"),
+				"runtime": cty.StringVal("host"),
+				"image":   cty.StringVal(""),
+				"network": cty.StringVal("host"),
+			}),
+		}),
+	}
+	workerHCL := func(sandboxRef string) string {
+		code := fmt.Sprintf(`worker "w" {
+  based_source  = "main"
+  sandbox       = %s
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  prompt        = "$${artifact("design").path}|$${import_artifact.defaulted.path}|$${import_artifact.explicit.path}"
+
+  artifact "design" {
+    type        = "file"
+    path        = "summary.md"
+    description = "Plan"
+  }
+
+  import_artifact "defaulted" {
+    desc    = "defaulted"
+    sources = [worker.up.artifact.spec]
+  }
+
+  import_artifact "explicit" {
+    desc    = "explicit"
+    path    = "in"
+    sources = [worker.up.artifact.spec]
+  }
+}`, sandboxRef)
+		return strings.ReplaceAll(code, "$$", "$")
+	}
+	upstreamVars := map[string]cty.Value{
+		"worker": cty.ObjectVal(map[string]cty.Value{
+			"up": cty.ObjectVal(map[string]cty.Value{
+				"artifact": cty.ObjectVal(map[string]cty.Value{
+					"spec": cty.ObjectVal(map[string]cty.Value{
+						"id":   cty.UnknownVal(cty.String),
+						"name": cty.StringVal("spec"),
+						"kind": cty.StringVal("artifact"),
+					}),
+				}),
+			}),
+		}),
+	}
+	mergeVars := func(extra map[string]cty.Value) map[string]cty.Value {
+		merged := map[string]cty.Value{}
+		for name, value := range upstreamVars {
+			merged[name] = value
+		}
+		for name, value := range extra {
+			merged[name] = value
+		}
+		return merged
+	}
+
+	// Host sandboxes resolve artifact and import paths relative to the workspace root.
+	w, err := decodeWorkerHCL(t, workerHCL("sandbox.host_dev"), mergeVars(hostVars))
+	require.NoError(t, err)
+	require.Equal(t,
+		".sofa/artifacts/summary.md|.sofa/imports/defaulted|.sofa/imports/in",
+		w.WorkerConfig().Prompt.AsString())
+	artVal := w.Values()["artifact"].GetAttr("design")
+	require.Equal(t, ".sofa/artifacts/summary.md", artVal.GetAttr("path").AsString())
+	require.Equal(t, "summary.md", artVal.GetAttr("rel_path").AsString())
+
+	// Container sandboxes keep the container-absolute roots.
+	w, err = decodeWorkerHCL(t, workerHCL("sandbox.go_env"), upstreamVars)
+	require.NoError(t, err)
+	require.Equal(t,
+		"/.sofa/artifacts/summary.md|/.sofa/imports/defaulted|/.sofa/imports/in",
+		w.WorkerConfig().Prompt.AsString())
+	require.Equal(t,
+		"/.sofa/artifacts/summary.md",
+		w.Values()["artifact"].GetAttr("design").GetAttr("path").AsString())
+}
+
+func TestHostSandboxDynamicExpansionUsesHostPaths(t *testing.T) {
+	vars := map[string]cty.Value{
+		"sandbox": cty.ObjectVal(map[string]cty.Value{
+			"host_dev": cty.ObjectVal(map[string]cty.Value{
+				"address": cty.StringVal("sandbox.host_dev"),
+				"kind":    cty.StringVal("sandbox"),
+				"name":    cty.StringVal("host_dev"),
+				"runtime": cty.StringVal("host"),
+				"image":   cty.StringVal(""),
+				"network": cty.StringVal("host"),
+			}),
+			"go_env": cty.ObjectVal(map[string]cty.Value{
+				"address": cty.StringVal("sandbox.go_env"),
+				"kind":    cty.StringVal("sandbox"),
+				"name":    cty.StringVal("go_env"),
+				"runtime": cty.StringVal("podman"),
+				"image":   cty.StringVal("ghcr.io/example/go:1.27"),
+				"network": cty.StringVal("bridge"),
+			}),
+		}),
+		"worker": cty.ObjectVal(map[string]cty.Value{
+			"up": cty.ObjectVal(map[string]cty.Value{
+				"artifact": cty.ObjectVal(map[string]cty.Value{
+					"spec": cty.ObjectVal(map[string]cty.Value{
+						"id":   cty.UnknownVal(cty.String),
+						"name": cty.StringVal("spec"),
+						"kind": cty.StringVal("artifact"),
+					}),
+				}),
+			}),
+		}),
+	}
+	workerHCL := func(sandboxRef string) string {
+		code := fmt.Sprintf(`worker "w" {
+  based_source  = "main"
+  sandbox       = %s
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+
+  artifact "report" {
+    type        = "file"
+    path        = "summary.md"
+    description = "report"
+  }
+
+  import_artifact "spec" {
+    desc    = "spec"
+    path    = "in"
+    sources = [worker.up.artifact.spec]
+  }
+
+  qc {
+    dynamic "gatekeeper" {
+      for_each = toset([artifact("report").path])
+      content "artifact" {
+        command = ["test", "-f", gatekeeper.value]
+      }
+    }
+    dynamic "gatekeeper" {
+      for_each = toset([import_artifact.spec.path])
+      content "import" {
+        command = ["test", "-f", gatekeeper.value]
+      }
+    }
+  }
+}`, sandboxRef)
+		return strings.ReplaceAll(code, "$$", "$")
+	}
+	gatekeeperCommands := func(t *testing.T, w *WorkerBlock) map[string][]string {
+		t.Helper()
+		cfg := w.WorkerConfig()
+		require.NotNil(t, cfg.QC)
+		commands := make(map[string][]string, len(cfg.QC.Gatekeepers))
+		for _, gk := range cfg.QC.Gatekeepers {
+			commands[gk.Name] = gk.Command
+		}
+		return commands
+	}
+
+	w, err := decodeWorkerHCL(t, workerHCL("sandbox.host_dev"), vars)
+	require.NoError(t, err)
+	hostCommands := gatekeeperCommands(t, w)
+	require.Equal(t, []string{"test", "-f", ".sofa/artifacts/summary.md"}, hostCommands["artifact"])
+	require.Equal(t, []string{"test", "-f", ".sofa/imports/in"}, hostCommands["import"])
+
+	w, err = decodeWorkerHCL(t, workerHCL("sandbox.go_env"), vars)
+	require.NoError(t, err)
+	containerCommands := gatekeeperCommands(t, w)
+	require.Equal(t, []string{"test", "-f", "/.sofa/artifacts/summary.md"}, containerCommands["artifact"])
+	require.Equal(t, []string{"test", "-f", "/.sofa/imports/in"}, containerCommands["import"])
+}
+
+func TestHostSandboxFallbackDeclaredArtifactPath(t *testing.T) {
+	hostVars := map[string]cty.Value{
+		"sandbox": cty.ObjectVal(map[string]cty.Value{
+			"host_dev": cty.ObjectVal(map[string]cty.Value{
+				"address": cty.StringVal("sandbox.host_dev"),
+				"kind":    cty.StringVal("sandbox"),
+				"name":    cty.StringVal("host_dev"),
+				"runtime": cty.StringVal("host"),
+			}),
+		}),
+	}
+	hostVars["worker"] = cty.ObjectVal(map[string]cty.Value{
+		"tasks": cty.ObjectVal(map[string]cty.Value{
+			"artifact": cty.EmptyObjectVal,
+		}),
+	})
+	code := `worker "w" {
+  based_source  = "main"
+  sandbox       = sandbox.host_dev
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+
+  artifact "design" {
+    type        = "file"
+    path        = "summary.md"
+    description = "Plan"
+  }
+
+  fallback "retry" {
+    on        = ["qc_exhausted"]
+    target    = worker.tasks
+    artifacts = [artifact("design")]
+  }
+}`
+	_, err := decodeWorkerHCL(t, code, hostVars)
+	require.NoError(t, err, "host-resolved artifact paths MUST be accepted by fallback declarations")
+}
+
 func TestQCNestedGatekeeperAndMaxReworksValidation(t *testing.T) {
 	// 1. Worker-level gatekeeper and dynamic "gatekeeper" MUST fail with migration error pointing to qc.
 	for _, bad := range []string{

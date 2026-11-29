@@ -15,6 +15,9 @@ import (
 
 var memoryPattern = regexp.MustCompile(`(?i)^[1-9][0-9]*(b|k|m|g|kb|mb|gb|kib|mib|gib)?$`)
 
+// HostRuntime is the sandbox runtime that executes workers directly on the host.
+const HostRuntime = "host"
+
 type MountSpec struct {
 	Source   string
 	Target   string
@@ -36,9 +39,23 @@ type SandboxConfig struct {
 
 func (c SandboxConfig) Validate() error {
 	switch c.Runtime {
+	case "host":
+		if c.Image != "" {
+			return fmt.Errorf("sandbox with runtime %q must not set image", c.Runtime)
+		}
+		if len(c.Mounts) > 0 {
+			return fmt.Errorf("sandbox with runtime %q must not declare mount blocks", c.Runtime)
+		}
+		if c.Resources != nil {
+			return fmt.Errorf("sandbox with runtime %q must not declare resources", c.Runtime)
+		}
+		if c.Network != "host" {
+			return fmt.Errorf("sandbox with runtime %q only supports network = %q", c.Runtime, "host")
+		}
+		return nil
 	case "podman", "docker", "nerdctl", "kirk":
 	default:
-		return fmt.Errorf("sandbox runtime must be podman, docker, nerdctl, or kirk")
+		return fmt.Errorf("sandbox runtime must be podman, docker, nerdctl, kirk, or host")
 	}
 	if c.Image == "" {
 		return fmt.Errorf("sandbox image is required")
@@ -103,7 +120,7 @@ type ResourcesBlock struct {
 type SandboxBlock struct {
 	*golden.BaseBlock
 	Runtime        string           `hcl:"runtime"`
-	Image          string           `hcl:"image"`
+	Image          *string          `hcl:"image,optional"`
 	Network        *string          `hcl:"network,optional"`
 	MountBlocks    []MountBlock     `hcl:"mount,block"`
 	ResourceBlocks []ResourcesBlock `hcl:"resources,block"`
@@ -116,14 +133,45 @@ func (b *SandboxBlock) BlockType() string       { return "sandbox" }
 func (b *SandboxBlock) AddressLength() int      { return 2 }
 func (b *SandboxBlock) CanExecutePrePlan() bool { return false }
 
+// image returns the configured image or the empty string when the attribute is absent.
+func (b *SandboxBlock) image() string {
+	if b.Image == nil {
+		return ""
+	}
+	return *b.Image
+}
+
+// defaultNetwork returns the runtime-specific default network.
+func (b *SandboxBlock) defaultNetwork() string {
+	if b.Runtime == HostRuntime {
+		return HostRuntime
+	}
+	return "bridge"
+}
+
+func (b *SandboxBlock) network() string {
+	if b.Network != nil {
+		return *b.Network
+	}
+	return b.defaultNetwork()
+}
+
 func (b *SandboxBlock) ExecuteDuringPlan() error {
+	if b.Runtime == HostRuntime {
+		if b.Image != nil {
+			return fmt.Errorf("sandbox with runtime %q must not set image", b.Runtime)
+		}
+		if len(b.MountBlocks) > 0 {
+			return fmt.Errorf("sandbox with runtime %q must not declare mount blocks", b.Runtime)
+		}
+		if len(b.ResourceBlocks) > 0 {
+			return fmt.Errorf("sandbox with runtime %q must not declare resources", b.Runtime)
+		}
+	}
 	if len(b.ResourceBlocks) > 1 {
 		return fmt.Errorf("sandbox must have at most one resources block")
 	}
-	network := "bridge"
-	if b.Network != nil {
-		network = *b.Network
-	}
+	network := b.network()
 	mounts := make([]MountSpec, len(b.MountBlocks))
 	for index, mount := range b.MountBlocks {
 		readOnly := true
@@ -141,7 +189,7 @@ func (b *SandboxBlock) ExecuteDuringPlan() error {
 	}
 	config := SandboxConfig{
 		Runtime:   b.Runtime,
-		Image:     b.Image,
+		Image:     b.image(),
 		Network:   network,
 		Mounts:    mounts,
 		Resources: resources,
@@ -183,10 +231,7 @@ func (b *SandboxBlock) SandboxConfig() SandboxConfig {
 	if b.plannedConfig != nil {
 		return cloneSandboxConfig(*b.plannedConfig)
 	}
-	network := "bridge"
-	if b.Network != nil {
-		network = *b.Network
-	}
+	network := b.network()
 	mounts := make([]MountSpec, len(b.MountBlocks))
 	for index, mount := range b.MountBlocks {
 		readOnly := true
@@ -200,7 +245,7 @@ func (b *SandboxBlock) SandboxConfig() SandboxConfig {
 		resources = &ResourcesSpec{CPUs: b.ResourceBlocks[0].CPUs, Memory: b.ResourceBlocks[0].Memory}
 	}
 	return SandboxConfig{
-		Runtime: b.Runtime, Image: b.Image,
+		Runtime: b.Runtime, Image: b.image(),
 		Network: network, Mounts: mounts, Resources: resources,
 	}
 }

@@ -1255,3 +1255,379 @@ worker "implement" {
 	require.Len(t, cfg.QC.SkillDirectories, 1)
 	assert.Equal(t, cfg.SkillDirectories[1], cfg.QC.SkillDirectories[0])
 }
+
+func TestEndToEndHostSandboxRelativeArtifactPaths(t *testing.T) {
+	t.Parallel()
+
+	planHCL := func(sandboxBlock, sandboxRef string) string {
+		return `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+` + sandboxBlock + `
+
+harness "copilot" {}
+
+model_provider "main" {
+  type     = "openai"
+  endpoint = "https://api.example.com/v1"
+  api_key  = "sk-test-token"
+}
+
+worker "design" {
+  based_source  = source.project.branch
+  model         = "gpt-5"
+  system_prompt = "Design carefully"
+
+  artifact "spec_doc" {
+    type        = "file"
+    path        = "docs/spec.md"
+    description = "Specification document"
+  }
+}
+
+worker "impl" {
+  based_source  = worker.design.work_branch
+  sandbox       = ` + sandboxRef + `
+  model         = "gpt-5"
+  system_prompt = "Implement carefully"
+  prompt        = "Read ${import_artifact.spec.path} and write ${artifact("log").path}"
+
+  import_artifact "spec" {
+    desc    = "Approved specification"
+    path    = "spec.md"
+    sources = [worker.design.artifact.spec_doc]
+  }
+
+  artifact "log" {
+    type        = "file"
+    path        = "logs/impl.txt"
+    description = "Implementation log"
+  }
+}
+
+dynamic_worker "fan" {
+  dynamic "worker" {
+    for_each = toset(["a"])
+    iterator = item
+
+    content {
+      based_source  = worker.design.work_branch
+      sandbox       = ` + sandboxRef + `
+      model         = "gpt-5"
+      system_prompt = "Fan out"
+      prompt        = "Task ${item.key}: ${import_artifact.spec.path} -> ${artifact("rep").path}"
+
+      import_artifact "spec" {
+        desc    = "Approved specification"
+        path    = "spec.md"
+        sources = [worker.design.artifact.spec_doc]
+      }
+
+      artifact "rep" {
+        type        = "file"
+        path        = "reports/task.json"
+        description = "Task report"
+      }
+    }
+  }
+}
+`
+	}
+
+	cases := []struct {
+		name                string
+		sandboxBlock        string
+		sandboxRef          string
+		importsPath         string
+		artifactPath        string
+		dynamicArtifactPath string
+	}{
+		{
+			name: "host sandbox",
+			sandboxBlock: `sandbox "dev" {
+  runtime = "host"
+}`,
+			sandboxRef:          "sandbox.dev",
+			importsPath:         ".sofa/imports/spec.md",
+			artifactPath:        ".sofa/artifacts/logs/impl.txt",
+			dynamicArtifactPath: ".sofa/artifacts/reports/task.json",
+		},
+		{
+			name: "container sandbox",
+			sandboxBlock: `sandbox "dev" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}`,
+			sandboxRef:          "sandbox.dev",
+			importsPath:         "/.sofa/imports/spec.md",
+			artifactPath:        "/.sofa/artifacts/logs/impl.txt",
+			dynamicArtifactPath: "/.sofa/artifacts/reports/task.json",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rootDir := t.TempDir()
+			archiveDir := t.TempDir()
+			extractDir := t.TempDir()
+			writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), planHCL(tc.sandboxBlock, tc.sandboxRef))
+
+			exported := compileTestPlan(t, rootDir)
+			archivePath := filepath.Join(archiveDir, "run.sofaplan")
+			require.NoError(t, plan.SaveArchive(archivePath, exported, plan.ArchiveSource{ConfigDir: rootDir}))
+			loadedArchive, err := plan.LoadArchive(archivePath, extractDir, plan.LoadArchiveOptions{})
+			require.NoError(t, err)
+			require.NoError(t, os.RemoveAll(rootDir))
+			require.NoError(t, os.Remove(filepath.Join(loadedArchive.ConfigDir, "main.sofa.hcl")))
+
+			planned := loadedArchive.Plan
+
+			// Neither block sets sandbox: the planner must have injected the single root sandbox.
+			assert.Contains(t, nodeByAddress(t, planned, "worker.impl").Dependencies, "sandbox.dev")
+			assert.Contains(t, nodeByAddress(t, planned, "dynamic_worker.fan").Dependencies, "sandbox.dev")
+
+			state := applyeval.RuntimeState{
+				Sources: map[string]applyeval.SourceRuntimeState{
+					"source.project": {CommitSHA: "1111111111111111111111111111111111111111"},
+				},
+				Workers: map[string]applyeval.WorkerRuntimeResult{
+					"worker.design": {
+						WorkBranch: "sofa/run-1/worker.design",
+						CommitSHA:  "2222222222222222222222222222222222222222",
+						Artifacts: map[string]applyeval.ArtifactRuntimeState{
+							"spec_doc": {
+								ID:            "art-spec-doc-001",
+								Name:          "spec_doc",
+								Type:          "file",
+								RelPath:       "docs/spec.md",
+								ContainerPath: "/.sofa/artifacts/docs/spec.md",
+								Description:   "Specification document",
+							},
+						},
+					},
+				},
+				DynamicWorkers: map[string]applyeval.DynamicWorkerRuntimeResult{},
+				Merges:         map[string]applyeval.MergeRuntimeResult{},
+				Modules:        map[string]applyeval.ModuleRuntimeResult{},
+			}
+
+			ctx, err := applyeval.BuildEvalContext(planned, state, applyeval.WithBaseDir(extractDir))
+			require.NoError(t, err)
+
+			implCfg, err := applyeval.EvalReadyWorker(ctx, nodeByAddress(t, planned, "worker.impl"), applyeval.WithPlan(planned))
+			require.NoError(t, err)
+			require.True(t, implCfg.Prompt.IsWhollyKnown())
+			assert.Equal(t,
+				"Read "+tc.importsPath+" and write "+tc.artifactPath,
+				implCfg.Prompt.AsString())
+			require.Contains(t, implCfg.Imports, "spec")
+			assert.Equal(t, "spec.md", implCfg.Imports["spec"].Path)
+			assert.Equal(t, "/.sofa/imports/spec.md", implCfg.Imports["spec"].ContainerPath())
+
+			dynNode := nodeByAddress(t, planned, "dynamic_worker.fan")
+			keys, elemMap, err := applyeval.EvalDynamicWorkerCollection(ctx, dynNode)
+			require.NoError(t, err)
+			require.Equal(t, []string{"a"}, keys)
+
+			instanceCfg, err := applyeval.ProjectDynamicInstance(ctx, dynNode, "a", elemMap["a"], applyeval.WithPlan(planned))
+			require.NoError(t, err)
+			assert.Equal(t,
+				"Task a: "+tc.importsPath+" -> "+tc.dynamicArtifactPath,
+				instanceCfg.Prompt.AsString())
+			require.Contains(t, instanceCfg.Imports, "spec")
+			assert.Equal(t, "spec.md", instanceCfg.Imports["spec"].Path)
+		})
+	}
+}
+
+// TestEndToEndRootSandboxSingletonInheritsRelativePaths proves that a path-bearing
+// worker and a dynamic_worker content block that omit their own sandbox still resolve
+// artifact and import paths against the single root sandbox inherited through the DAG.
+// Everything is evaluated from a reloaded on-disk archive, mirroring apply-time behaviour.
+func TestEndToEndRootSandboxSingletonInheritsRelativePaths(t *testing.T) {
+	t.Parallel()
+
+	planHCL := func(sandboxBlock string) string {
+		return `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+` + sandboxBlock + `
+
+harness "copilot" {}
+
+model_provider "main" {
+  type     = "openai"
+  endpoint = "https://api.example.com/v1"
+  api_key  = "sk-test-token"
+}
+
+worker "design" {
+  based_source  = source.project.branch
+  model         = "gpt-5"
+  system_prompt = "Design carefully"
+
+  artifact "spec_doc" {
+    type        = "file"
+    path        = "docs/spec.md"
+    description = "Specification document"
+  }
+}
+
+worker "impl" {
+  based_source  = worker.design.work_branch
+  model         = "gpt-5"
+  system_prompt = "Implement carefully"
+  prompt        = "Read ${import_artifact.in.path} and write ${artifact("summary").path}"
+
+  import_artifact "in" {
+    desc    = "Approved specification"
+    sources = [worker.design.artifact.spec_doc]
+  }
+
+  artifact "summary" {
+    type        = "file"
+    path        = "summary.md"
+    description = "Implementation summary"
+  }
+}
+
+dynamic_worker "fan" {
+  dynamic "worker" {
+    for_each = toset(["a"])
+    iterator = item
+
+    content {
+      based_source  = worker.design.work_branch
+      model         = "gpt-5"
+      system_prompt = "Fan out"
+      prompt        = "Task ${item.key}: ${import_artifact.in.path} -> ${artifact("report").path}"
+
+      import_artifact "in" {
+        desc    = "Approved specification"
+        sources = [worker.design.artifact.spec_doc]
+      }
+
+      artifact "report" {
+        type        = "file"
+        path        = "reports/summary.md"
+        description = "Task report"
+      }
+    }
+  }
+}
+`
+	}
+
+	cases := []struct {
+		name                string
+		sandboxBlock        string
+		host                bool
+		importsPath         string
+		artifactPath        string
+		dynamicArtifactPath string
+	}{
+		{
+			name: "host singleton inherited",
+			sandboxBlock: `sandbox "dev" {
+  runtime = "host"
+}`,
+			host:                true,
+			importsPath:         ".sofa/imports/in",
+			artifactPath:        ".sofa/artifacts/summary.md",
+			dynamicArtifactPath: ".sofa/artifacts/reports/summary.md",
+		},
+		{
+			name: "container singleton inherited",
+			sandboxBlock: `sandbox "dev" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}`,
+			host:                false,
+			importsPath:         "/.sofa/imports/in",
+			artifactPath:        "/.sofa/artifacts/summary.md",
+			dynamicArtifactPath: "/.sofa/artifacts/reports/summary.md",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rootDir := t.TempDir()
+			archiveDir := t.TempDir()
+			extractDir := t.TempDir()
+			writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), planHCL(tc.sandboxBlock))
+
+			exported := compileTestPlan(t, rootDir)
+			archivePath := filepath.Join(archiveDir, "run.sofaplan")
+			require.NoError(t, plan.SaveArchive(archivePath, exported, plan.ArchiveSource{ConfigDir: rootDir}))
+			loadedArchive, err := plan.LoadArchive(archivePath, extractDir, plan.LoadArchiveOptions{})
+			require.NoError(t, err)
+			require.NoError(t, os.RemoveAll(rootDir))
+			require.NoError(t, os.Remove(filepath.Join(loadedArchive.ConfigDir, "main.sofa.hcl")))
+
+			planned := loadedArchive.Plan
+			state := applyeval.RuntimeState{
+				Sources: map[string]applyeval.SourceRuntimeState{
+					"source.project": {CommitSHA: "1111111111111111111111111111111111111111"},
+				},
+				Workers: map[string]applyeval.WorkerRuntimeResult{
+					"worker.design": {
+						WorkBranch: "sofa/run-1/worker.design",
+						CommitSHA:  "2222222222222222222222222222222222222222",
+						Artifacts: map[string]applyeval.ArtifactRuntimeState{
+							"spec_doc": {
+								ID:            "art-spec-doc-001",
+								Name:          "spec_doc",
+								Type:          "file",
+								RelPath:       "docs/spec.md",
+								ContainerPath: "/.sofa/artifacts/docs/spec.md",
+								Description:   "Specification document",
+							},
+						},
+					},
+				},
+				DynamicWorkers: map[string]applyeval.DynamicWorkerRuntimeResult{},
+				Merges:         map[string]applyeval.MergeRuntimeResult{},
+				Modules:        map[string]applyeval.ModuleRuntimeResult{},
+			}
+
+			ctx, err := applyeval.BuildEvalContext(planned, state, applyeval.WithBaseDir(extractDir))
+			require.NoError(t, err)
+
+			implCfg, err := applyeval.EvalReadyWorker(ctx, nodeByAddress(t, planned, "worker.impl"), applyeval.WithPlan(planned))
+			require.NoError(t, err)
+			require.True(t, implCfg.Prompt.IsWhollyKnown())
+			assert.Equal(t,
+				"Read "+tc.importsPath+" and write "+tc.artifactPath,
+				implCfg.Prompt.AsString())
+			require.Contains(t, implCfg.Artifacts, "summary")
+			assert.Equal(t, tc.artifactPath, implCfg.Artifacts["summary"].ArtifactPath(tc.host))
+			require.Contains(t, implCfg.Imports, "in")
+			assert.Equal(t, tc.importsPath, implCfg.Imports["in"].ImportPath(tc.host))
+
+			dynNode := nodeByAddress(t, planned, "dynamic_worker.fan")
+			keys, elemMap, err := applyeval.EvalDynamicWorkerCollection(ctx, dynNode)
+			require.NoError(t, err)
+			require.Equal(t, []string{"a"}, keys)
+
+			instanceCfg, err := applyeval.ProjectDynamicInstance(ctx, dynNode, "a", elemMap["a"], applyeval.WithPlan(planned))
+			require.NoError(t, err)
+			assert.Equal(t,
+				"Task a: "+tc.importsPath+" -> "+tc.dynamicArtifactPath,
+				instanceCfg.Prompt.AsString())
+			require.Contains(t, instanceCfg.Artifacts, "report")
+			assert.Equal(t, tc.dynamicArtifactPath, instanceCfg.Artifacts["report"].ArtifactPath(tc.host))
+			require.Contains(t, instanceCfg.Imports, "in")
+			assert.Equal(t, tc.importsPath, instanceCfg.Imports["in"].ImportPath(tc.host))
+		})
+	}
+}

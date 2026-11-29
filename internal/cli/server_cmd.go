@@ -82,6 +82,7 @@ func newServerCommand(opts Options) *cobra.Command {
 		stateDir       string
 		maxConcurrency int
 		pluginDir      string
+		tempDir        string
 		runtimeBin     string
 		apiToken       string
 		appAPIToken    string
@@ -127,6 +128,7 @@ func newServerCommand(opts Options) *cobra.Command {
 					StateDir:       stateDir,
 					MaxConcurrency: maxConcurrency,
 					PluginDir:      pluginDir,
+					TempDir:        tempDir,
 					RuntimeBin:     runtimeBin,
 					BlobFlags:      bf,
 				})
@@ -162,11 +164,21 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().IntVar(&maxConcurrency, "max-concurrency", 2, "maximum concurrent node tasks for co-located --dev worker")
 	cmd.Flags().StringVar(&pluginDir, "plugin-dir", "", "local harness plugin discovery directory")
 	cmd.Flags().StringVar(&runtimeBin, "runtime-bin", "podman", "container runtime CLI binary (podman, docker, nerdctl)")
+	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "worker scratch directory for --dev mode (defaults to <state-dir>/worker-tmp)")
 	cmd.Flags().StringVar(&apiToken, "api-token", "", "API Bearer token (env: SOFA_API_TOKEN)")
 	cmd.Flags().StringVar(&appAPIToken, "app-api-token", "", "Dapr internal callback token (env: APP_API_TOKEN)")
 	cmd.Flags().StringVar(&daprGRPCPort, "dapr-grpc-port", "", "external Dapr sidecar gRPC port (env: DAPR_GRPC_PORT)")
 	bindBlobStoreFlags(cmd, &bf)
 	return cmd
+}
+
+// DevWorkerTempDir resolves the worker scratch directory for `sofa server --dev`:
+// an explicit --temp-dir wins, otherwise it defaults under the resolved state dir.
+func DevWorkerTempDir(absStateDir, explicit string) string {
+	if trimmed := strings.TrimSpace(explicit); trimmed != "" {
+		return filepath.Clean(trimmed)
+	}
+	return filepath.Join(absStateDir, "worker-tmp")
 }
 
 type devServerConfig struct {
@@ -176,6 +188,7 @@ type devServerConfig struct {
 	StateDir       string
 	MaxConcurrency int
 	PluginDir      string
+	TempDir        string
 	RuntimeBin     string
 	BlobFlags      blobStoreFlags
 }
@@ -236,7 +249,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		SandboxEngine:  eng,
 		NodeReporter:   adapter,
 		MergeReporter:  adapter,
-		TempDir:        filepath.Join(absStateDir, "worker-tmp"),
+		TempDir:        DevWorkerTempDir(absStateDir, cfg.TempDir),
 		PluginDir:      strings.TrimSpace(cfg.PluginDir),
 		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
 			c := cpClientProvider()

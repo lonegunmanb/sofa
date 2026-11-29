@@ -37,6 +37,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
@@ -380,6 +381,22 @@ func decodeRunBackendError(w http.ResponseWriter, err error) {
 	}
 }
 
+// planHasHostSandbox reports whether the plan, or any nested module plan, declares a host sandbox.
+func planHasHostSandbox(planned *plan.Plan) bool {
+	if planned == nil {
+		return false
+	}
+	for _, node := range planned.Nodes() {
+		if node.Kind == "sandbox" && workerspec.SandboxRuntimeIsHost(node.Config) {
+			return true
+		}
+		if node.Module != nil && planHasHostSandbox(node.Module.Plan) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
@@ -479,6 +496,11 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 	loaded, err := plan.LoadArchive(planPath, filepath.Join(tmpDir, "extract"), plan.LoadArchiveOptions{})
 	if err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid .sofaplan archive: %v", err))
+		return
+	}
+	if !s.cfg.DevMode && planHasHostSandbox(loaded.Plan) {
+		writeJSONError(w, http.StatusUnprocessableEntity,
+			`sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`)
 		return
 	}
 

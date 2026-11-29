@@ -71,7 +71,8 @@ func EvalReadyWorker(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOptio
 	}
 
 	evalCtx := withNodeEachContext(ctx, node)
-	workerCtx := attachWorkerLocals(evalCtx, node.Address, baseCfg.Artifacts, baseCfg.Imports)
+	hostSandbox := workerspec.SandboxRuntimeIsHost(baseCfg.Sandbox)
+	workerCtx := attachWorkerLocals(evalCtx, node.Address, baseCfg.Artifacts, baseCfg.Imports, hostSandbox)
 	evaluated, err := evalHCLObjectExpression(deferredExpr, workerCtx, node.Address)
 	if err != nil {
 		return workerspec.Config{}, err
@@ -251,7 +252,8 @@ func ProjectDynamicInstance(
 		return baseCfg, nil
 	}
 
-	workerCtx := attachWorkerLocals(iterCtx, instanceScope, baseCfg.Artifacts, baseCfg.Imports)
+	hostSandbox := workerspec.SandboxRuntimeIsHost(baseCfg.Sandbox)
+	workerCtx := attachWorkerLocals(iterCtx, instanceScope, baseCfg.Artifacts, baseCfg.Imports, hostSandbox)
 	evaluated, err := evalHCLObjectExpression(contentTemplate, workerCtx, instanceScope)
 	if err != nil {
 		return workerspec.Config{}, err
@@ -677,6 +679,7 @@ func attachWorkerLocals(
 	scope string,
 	artifacts map[string]workerspec.Artifact,
 	imports map[string]workerspec.ImportArtifact,
+	hostSandbox bool,
 ) *hcl.EvalContext {
 	child := ctx.NewChild()
 	child.Functions = maps.Clone(ctx.Functions)
@@ -707,7 +710,7 @@ func attachWorkerLocals(
 				"name":        cty.StringVal(art.Name),
 				"kind":        cty.StringVal("artifact"),
 				"type":        cty.StringVal(art.Type),
-				"path":        cty.StringVal(art.ContainerPath()),
+				"path":        cty.StringVal(art.ArtifactPath(hostSandbox)),
 				"rel_path":    cty.StringVal(art.Path),
 				"description": cty.StringVal(art.Description),
 				"required":    cty.BoolVal(art.Required),
@@ -719,7 +722,7 @@ func attachWorkerLocals(
 	importVars := make(map[string]cty.Value, len(imports))
 	for name, imp := range imports {
 		importVars[name] = cty.ObjectVal(map[string]cty.Value{
-			"path": cty.StringVal(imp.ContainerPath()),
+			"path": cty.StringVal(imp.ImportPath(hostSandbox)),
 			"desc": cty.StringVal(imp.Desc),
 		})
 	}

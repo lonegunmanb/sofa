@@ -8,12 +8,15 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 
 const (
 	ContainerArtifactsRoot = "/.sofa/artifacts"
 	ContainerImportsRoot   = "/.sofa/imports"
+	HostArtifactsRoot      = ".sofa/artifacts"
+	HostImportsRoot        = ".sofa/imports"
 )
 
 var (
@@ -50,6 +53,19 @@ func (a Artifact) ContainerPath() string {
 	return path.Join(ContainerArtifactsRoot, a.Path)
 }
 
+// HostPath returns the workspace-relative artifact path resolved for host sandboxes.
+func (a Artifact) HostPath() string {
+	return path.Join(HostArtifactsRoot, a.Path)
+}
+
+// ArtifactPath resolves the artifact path for the bound sandbox runtime.
+func (a Artifact) ArtifactPath(hostSandbox bool) string {
+	if hostSandbox {
+		return a.HostPath()
+	}
+	return a.ContainerPath()
+}
+
 type ImportArtifact struct {
 	Name    string
 	Desc    string
@@ -61,13 +77,59 @@ func (i ImportArtifact) ContainerPath() string {
 	return path.Join(ContainerImportsRoot, effectiveImportRelPath(i))
 }
 
+// HostPath returns the workspace-relative import path resolved for host sandboxes.
+func (i ImportArtifact) HostPath() string {
+	return path.Join(HostImportsRoot, effectiveImportRelPath(i))
+}
+
+// ImportPath resolves the import path for the bound sandbox runtime.
+func (i ImportArtifact) ImportPath(hostSandbox bool) string {
+	if hostSandbox {
+		return i.HostPath()
+	}
+	return i.ContainerPath()
+}
+
+// SandboxRuntimeIsHost reports whether a planned sandbox value declares runtime "host".
+// It tolerates non-object, map-shaped, absent, null, and unknown runtime inputs, returning false
+// rather than panicking for any value that cannot be interpreted.
+func SandboxRuntimeIsHost(sandbox cty.Value) bool {
+	if sandbox == cty.NilVal {
+		return false
+	}
+	unmarked, _ := sandbox.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() {
+		return false
+	}
+	var runtime cty.Value
+	switch {
+	case unmarked.Type().IsObjectType():
+		if !unmarked.Type().HasAttribute("runtime") {
+			return false
+		}
+		runtime = unmarked.GetAttr("runtime")
+	case unmarked.Type().IsMapType():
+		runtime = unmarked.Index(cty.StringVal("runtime"))
+	default:
+		return false
+	}
+	if runtime == cty.NilVal || runtime.IsNull() || !runtime.IsKnown() || !runtime.Type().Equals(cty.String) {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(runtime.AsString()), sandboxspec.HostRuntime)
+}
+
 func artifactValue(artifact Artifact) cty.Value {
+	return artifactValueForRuntime(artifact, false)
+}
+
+func artifactValueForRuntime(artifact Artifact, hostSandbox bool) cty.Value {
 	return cty.ObjectVal(map[string]cty.Value{
 		"id":          cty.UnknownVal(cty.String),
 		"name":        cty.StringVal(artifact.Name),
 		"kind":        cty.StringVal("artifact"),
 		"type":        cty.StringVal(artifact.Type),
-		"path":        cty.StringVal(artifact.ContainerPath()),
+		"path":        cty.StringVal(artifact.ArtifactPath(hostSandbox)),
 		"rel_path":    cty.StringVal(artifact.Path),
 		"description": cty.StringVal(artifact.Description),
 		"required":    cty.BoolVal(artifact.Required),

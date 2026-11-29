@@ -299,6 +299,101 @@ dynamic_worker "verify" {
 	}
 }
 
+func TestDynamicWorkerRootSandboxDefaultResolvesArtifactPaths(t *testing.T) {
+	tests := []struct {
+		name         string
+		sandbox      string
+		host         bool
+		wantPath     string
+		wantImport   string
+		wantProducer string
+	}{
+		{
+			name: "host singleton inherited",
+			sandbox: `sandbox "host_dev" {
+  runtime = "host"
+  network = "host"
+}
+`,
+			host:         true,
+			wantPath:     ".sofa/artifacts/summary.md",
+			wantImport:   ".sofa/imports/spec",
+			wantProducer: ".sofa/artifacts/docs/spec.md",
+		},
+		{
+			name: "container singleton inherited",
+			sandbox: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+`,
+			host:         false,
+			wantPath:     "/.sofa/artifacts/summary.md",
+			wantImport:   "/.sofa/imports/spec",
+			wantProducer: "/.sofa/artifacts/docs/spec.md",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), tt.sandbox+`
+harness "local" {}
+
+worker "producer" {
+  based_source  = "main"
+  model         = "gpt-5"
+  system_prompt = "produce"
+
+  artifact "spec" {
+    type        = "file"
+    path        = "docs/spec.md"
+    description = "spec"
+  }
+}
+
+dynamic_worker "verify" {
+  dynamic "worker" {
+    for_each = toset(["a"])
+    iterator = check
+    content {
+      based_source  = "main"
+      model         = "gpt-5"
+      system_prompt = "sys ${artifact("report").path} ${import_artifact.spec.path}"
+      prompt        = "write ${artifact("report").path} ${import_artifact.spec.path}"
+
+      import_artifact "spec" {
+        desc    = "spec"
+        sources = [worker.producer.artifact.spec]
+      }
+
+      artifact "report" {
+        type        = "file"
+        path        = "summary.md"
+        description = "report"
+      }
+    }
+  }
+}
+`)
+			cfg := newTestPlanner(t, dir, nil)
+			initPlanner(t, cfg, dir)
+			require.NoError(t, cfg.RunPlan())
+
+			blocks := golden.Blocks[*workerspec.DynamicWorkerBlock](cfg)
+			require.Len(t, blocks, 1)
+			content := blocks[0].DynamicWorkerConfig().Content
+			require.Equal(t, "write "+tt.wantPath+" "+tt.wantImport, content.Prompt.AsString())
+			require.Equal(t, "sys "+tt.wantPath+" "+tt.wantImport, content.SystemPrompt.AsString())
+			require.Contains(t, content.Imports, "spec")
+			require.Equal(t, tt.wantImport, content.Imports["spec"].ImportPath(tt.host))
+
+			workerVars := cfg.EvalContext().Variables["worker"]
+			require.Equal(t, tt.wantProducer, workerVars.GetAttr("producer").
+				GetAttr("artifact").GetAttr("spec").GetAttr("path").AsString())
+		})
+	}
+}
+
 func TestMergeConditionalRootSandboxDefault(t *testing.T) {
 	// With gatekeeper: 0 sandboxes fails, 2 sandboxes fails, 1 sandbox binds.
 	withGK := `

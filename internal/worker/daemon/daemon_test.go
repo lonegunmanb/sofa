@@ -22,6 +22,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/harness"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	"github.com/lonegunmanb/sofa/internal/plan"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
@@ -1425,4 +1426,122 @@ func TestWorkerDaemon_CleanupRun(t *testing.T) {
 	assert.False(t, fastMergeCleanupResp.Busy)
 	_, fastMergeStatErr := os.Stat(filepath.Join(workerTempDir, "bundles", "run-abort-merge-fast"))
 	assert.ErrorIs(t, fastMergeStatErr, os.ErrNotExist)
+}
+
+func TestWorkerDaemon_HostSandboxGuard(t *testing.T) {
+	t.Parallel()
+
+	hostSandbox := sandboxspec.SandboxConfig{Runtime: "host", Network: "host"}
+
+	newHarness := func(t *testing.T, devMode bool) (*fakeService, *fakeNodeReporter, *fakeMergeReporter) {
+		t.Helper()
+		nodeRep := &fakeNodeReporter{}
+		mergeRep := &fakeMergeReporter{}
+		d, err := daemon.New(daemon.Options{
+			ProcessID:     "proc-host-guard",
+			AppID:         "sofa-worker-proc-host-guard",
+			Registry:      &fakeRegistryClient{},
+			NodeReporter:  nodeRep,
+			MergeReporter: mergeRep,
+			DevMode:       devMode,
+			NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			}),
+			MergeExecutor: funcMergeExecutor(func(_ context.Context, _ runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+				return runner.MergeCandidateResult{
+					Status:          runner.MergeStatusSucceeded,
+					TargetBranch:    "main",
+					LatestTargetSHA: strings.Repeat("e", 40),
+					MergedCommitSHA: strings.Repeat("e", 40),
+				}, nil
+			}),
+		})
+		require.NoError(t, err)
+		svc := &fakeService{}
+		require.NoError(t, d.RegisterHandlers(svc))
+		return svc, nodeRep, mergeRep
+	}
+
+	startReq := func() daemon.StartNodeRequest {
+		return daemon.StartNodeRequest{
+			ProcessID: "proc-host-guard",
+			LeaseID:   "lease-host-guard",
+			RunID:     "run-host-guard",
+			NodeAddr:  "worker.a",
+			Epoch:     1,
+			RepoURL:   "https://example.com/repo.git",
+			Sandboxes: map[string]sandboxspec.SandboxConfig{"worker.a": hostSandbox},
+		}
+	}
+
+	mergeReq := func() daemon.RunMergeCandidateRequest {
+		return daemon.RunMergeCandidateRequest{
+			ProcessID:       "proc-host-guard",
+			RequestID:       "mreq-host-guard",
+			LeaseID:         "lease-host-merge",
+			RunID:           "run-host-guard",
+			MergeNodeAddr:   "merge.int",
+			Epoch:           1,
+			RepoURL:         "https://example.com/repo.git",
+			CandidateBranch: "sofa/work/run-host-guard/worker.a",
+			Sandbox:         hostSandbox,
+		}
+	}
+
+	t.Run("start_node rejects host sandbox when not dev mode", func(t *testing.T) {
+		t.Parallel()
+		svc, nodeRep, _ := newHarness(t, false)
+
+		_, err := invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", startReq())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `runtime "host"`)
+		assert.Contains(t, err.Error(), `sofa server --dev`)
+		assert.Empty(t, nodeRep.Reports())
+	})
+
+	t.Run("run_merge_candidate rejects host sandbox when not dev mode", func(t *testing.T) {
+		t.Parallel()
+		svc, _, mergeRep := newHarness(t, false)
+
+		_, err := invokeFakeHandler[daemon.RunMergeCandidateRequest, daemon.RunMergeCandidateResponse](t, svc, "run_merge_candidate", mergeReq())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `runtime "host"`)
+		assert.Contains(t, err.Error(), `sofa server --dev`)
+		assert.Empty(t, mergeRep.Reports())
+	})
+
+	t.Run("start_node rejects host-only qc sandbox when worker sandbox is container", func(t *testing.T) {
+		t.Parallel()
+		svc, nodeRep, _ := newHarness(t, false)
+
+		req := startReq()
+		req.Sandboxes = map[string]sandboxspec.SandboxConfig{
+			"go_env":    {Runtime: "podman", Image: "ghcr.io/example/go:1.27"},
+			"sec_audit": hostSandbox,
+		}
+
+		_, err := invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `"sec_audit"`)
+		assert.Contains(t, err.Error(), `runtime "host"`)
+		assert.Contains(t, err.Error(), `sofa server --dev`)
+		assert.Empty(t, nodeRep.Reports())
+	})
+
+	t.Run("dev mode accepts host sandbox", func(t *testing.T) {
+		t.Parallel()
+		svc, nodeRep, mergeRep := newHarness(t, true)
+
+		startResp, err := invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", startReq())
+		require.NoError(t, err)
+		assert.True(t, startResp.Accepted)
+
+		mergeResp, err := invokeFakeHandler[daemon.RunMergeCandidateRequest, daemon.RunMergeCandidateResponse](t, svc, "run_merge_candidate", mergeReq())
+		require.NoError(t, err)
+		assert.True(t, mergeResp.Accepted)
+
+		require.Eventually(t, func() bool {
+			return len(nodeRep.Reports()) == 1 && len(mergeRep.Reports()) == 1
+		}, 2*time.Second, 15*time.Millisecond)
+	})
 }

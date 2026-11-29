@@ -76,7 +76,7 @@ func ParseFallbackTargetExpr(expr hcl.Expression, exprString string) (string, er
 	return "", fail("fallback target must reference a worker block, not an attribute")
 }
 
-func decodeFallback(block *golden.HclBlock, ctx *hcl.EvalContext, artifacts map[string]Artifact) (FallbackConfig, error) {
+func decodeFallback(block *golden.HclBlock, ctx *hcl.EvalContext, artifacts map[string]Artifact, hostSandbox bool) (FallbackConfig, error) {
 	if len(block.Labels) != 1 {
 		return FallbackConfig{}, fail("worker fallback block must have exactly one name")
 	}
@@ -119,7 +119,7 @@ func decodeFallback(block *golden.HclBlock, ctx *hcl.EvalContext, artifacts map[
 		return FallbackConfig{}, fail("%s max_reworks must be positive", scope)
 	}
 
-	resolvedArtifacts, err := decodeFallbackArtifacts(block, ctx, artifacts, scope)
+	resolvedArtifacts, err := decodeFallbackArtifacts(block, ctx, artifacts, hostSandbox, scope)
 	if err != nil {
 		return FallbackConfig{}, err
 	}
@@ -137,6 +137,7 @@ func decodeFallbackArtifacts(
 	block *golden.HclBlock,
 	ctx *hcl.EvalContext,
 	declared map[string]Artifact,
+	hostSandbox bool,
 	scope string,
 ) ([]string, error) {
 	attr, ok := block.Attributes()["artifacts"]
@@ -191,7 +192,7 @@ func decodeFallbackArtifacts(
 		if !exists {
 			return nil, fail("%s references unknown artifact %q", scope, artName)
 		}
-		if !matchesDeclaredArtifact(elem, art) {
+		if !matchesDeclaredArtifact(elem, art, hostSandbox) {
 			return nil, fail("%s artifacts must reference local artifact(%q) declared in this worker", scope, artName)
 		}
 		if _, dup := seen[artName]; dup {
@@ -203,10 +204,10 @@ func decodeFallbackArtifacts(
 	return result, nil
 }
 
-func matchesDeclaredArtifact(elem cty.Value, art Artifact) bool {
+func matchesDeclaredArtifact(elem cty.Value, art Artifact, hostSandbox bool) bool {
 	if elem.Type().HasAttribute("path") {
 		p := elem.GetAttr("path")
-		if !p.IsKnown() || p.IsNull() || !p.Type().Equals(cty.String) || p.AsString() != art.ContainerPath() {
+		if !p.IsKnown() || p.IsNull() || !p.Type().Equals(cty.String) || p.AsString() != art.ArtifactPath(hostSandbox) {
 			return false
 		}
 	}

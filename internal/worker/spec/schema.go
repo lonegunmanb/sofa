@@ -136,6 +136,7 @@ type WorkerBlock struct {
 	importPaths    map[string]cty.Value
 	expandedBlock  *golden.HclBlock
 	ownerBlockType string
+	hostSandbox    bool
 }
 
 var (
@@ -201,7 +202,7 @@ func (w *WorkerBlock) WorkerConfig() Config {
 func (w *WorkerBlock) Values() map[string]cty.Value {
 	artifacts := make(map[string]cty.Value, len(w.artifacts))
 	for name, artifact := range w.artifacts {
-		artifacts[name] = artifactValue(artifact)
+		artifacts[name] = artifactValueForRuntime(artifact, w.hostSandbox)
 	}
 	artifactMap := cty.EmptyObjectVal
 	if len(artifacts) > 0 {
@@ -266,20 +267,64 @@ func (w *WorkerBlock) addWorkerLocals(ctx *hcl.EvalContext) *hcl.EvalContext {
 			if !ok {
 				return cty.NilVal, function.NewArgError(0, fail("artifact %q is not declared in worker %q", name, w.Name()))
 			}
-			return artifactValue(artifact), nil
+			return artifactValueForRuntime(artifact, w.hostSandbox), nil
 		},
 	})
 	child.Variables = map[string]cty.Value{}
-	imports := make(map[string]cty.Value, len(w.importPaths))
-	for name, value := range w.importPaths {
-		imports[name] = value
-	}
-	if len(imports) == 0 {
-		child.Variables["import_artifact"] = cty.EmptyObjectVal
-	} else {
-		child.Variables["import_artifact"] = cty.ObjectVal(imports)
-	}
+	child.Variables["import_artifact"] = importArtifactsObject(w.importPaths)
 	return child
+}
+
+// importArtifactsObject projects the import locals object for the bound sandbox runtime.
+func importArtifactsObject(importPaths map[string]cty.Value) cty.Value {
+	if len(importPaths) == 0 {
+		return cty.EmptyObjectVal
+	}
+	return cty.ObjectVal(maps.Clone(importPaths))
+}
+
+// resolveHostSandbox reports whether the worker's bound sandbox selects the host
+// runtime. It is used before dynamic expansion; decodeCore re-validates the binding
+// afterwards, so unknown/absent values fall back to container paths here.
+func (w *WorkerBlock) resolveHostSandbox(block *golden.HclBlock, baseCtx *hcl.EvalContext) bool {
+	attr, ok := block.Attributes()["sandbox"]
+	if !ok {
+		return false
+	}
+	ctx := baseCtx
+	if ctx == nil {
+		ctx = &hcl.EvalContext{}
+	}
+	value, diags := attr.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return false
+	}
+	return SandboxRuntimeIsHost(value)
+}
+
+// applySandboxRuntime binds the sandbox runtime to artifact/import path resolution and
+// refreshes the already-built eval context so later decoding sees host-relative paths.
+func (w *WorkerBlock) applySandboxRuntime(ctx *hcl.EvalContext) {
+	w.hostSandbox = SandboxRuntimeIsHost(w.planned.Sandbox)
+	imports := make(map[string]cty.Value, len(w.planned.Imports))
+	for name, imported := range w.planned.Imports {
+		imports[name] = w.importArtifactValue(imported)
+	}
+	w.importPaths = imports
+	if ctx == nil {
+		return
+	}
+	if ctx.Variables == nil {
+		ctx.Variables = map[string]cty.Value{}
+	}
+	ctx.Variables["import_artifact"] = importArtifactsObject(imports)
+}
+
+func (w *WorkerBlock) importArtifactValue(imported ImportArtifact) cty.Value {
+	return cty.ObjectVal(map[string]cty.Value{
+		"path": cty.StringVal(imported.ImportPath(w.hostSandbox)),
+		"desc": cty.StringVal(imported.Desc),
+	})
 }
 
 func (w *WorkerBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) error {
@@ -287,6 +332,7 @@ func (w *WorkerBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) e
 	w.artifacts = map[string]Artifact{}
 	w.importPaths = map[string]cty.Value{}
 	w.expandedBlock = nil
+	w.hostSandbox = false
 
 	if err := validateSafeLabel(w.Name(), "worker", false); err != nil {
 		return err
@@ -294,6 +340,11 @@ func (w *WorkerBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) e
 	if err := w.validateSchema(block); err != nil {
 		return err
 	}
+
+	// Bind the sandbox runtime before native golden dynamic expansion: for_each
+	// expressions may consume artifact()/import_artifact locals, and golden
+	// materialises those paths permanently during expansion.
+	w.hostSandbox = w.resolveHostSandbox(block, baseCtx)
 
 	expanded := block
 	if hasDynamicBlocks(block) {
@@ -808,10 +859,7 @@ func (w *WorkerBlock) decodeNestedDeclarations(block *golden.HclBlock, ctx *hcl.
 				w.planned.Imports = map[string]ImportArtifact{}
 			}
 			w.planned.Imports[imported.Name] = imported
-			w.importPaths[imported.Name] = cty.ObjectVal(map[string]cty.Value{
-				"path": cty.StringVal(imported.ContainerPath()),
-				"desc": cty.StringVal(imported.Desc),
-			})
+			w.importPaths[imported.Name] = w.importArtifactValue(imported)
 		}
 	}
 	return nil
@@ -846,6 +894,7 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 	if w.planned.Sandbox, err = requiredBlockReference(block, ctx, "sandbox", "sandbox", scope); err != nil {
 		return err
 	}
+	w.applySandboxRuntime(ctx)
 	if w.planned.Harness, err = requiredBlockReference(block, ctx, "harness", "harness", scope); err != nil {
 		return err
 	}
@@ -1021,7 +1070,7 @@ func (w *WorkerBlock) decodeNestedExecution(block *golden.HclBlock, ctx *hcl.Eva
 			}
 			w.planned.QC = &qc
 		case "fallback":
-			fb, err := decodeFallback(nested, ctx, w.artifacts)
+			fb, err := decodeFallback(nested, ctx, w.artifacts, w.hostSandbox)
 			if err != nil {
 				return err
 			}

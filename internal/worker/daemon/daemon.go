@@ -13,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -613,6 +614,21 @@ func (d *WorkerDaemon) handlePingInvocation(_ context.Context, in *common.Invoca
 	})
 }
 
+// rejectHostSandboxes enforces that `sandbox { runtime = "host" }` can only be
+// dispatched to single-node dev workers.
+func (d *WorkerDaemon) rejectHostSandboxes(sandboxes map[string]sandboxspec.SandboxConfig) error {
+	if d.opts.DevMode {
+		return nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(sandboxes)) {
+		if strings.TrimSpace(sandboxes[name].Runtime) != sandboxspec.HostRuntime {
+			continue
+		}
+		return fmt.Errorf("daemon: sandbox %q uses runtime %q, which is only allowed in single-node \"sofa server --dev\" mode", name, sandboxspec.HostRuntime)
+	}
+	return nil
+}
+
 func (d *WorkerDaemon) handleStartNodeInvocation(_ context.Context, in *common.InvocationEvent) (*common.Content, error) {
 	if in == nil || len(in.Data) == 0 {
 		return nil, errors.New("daemon: start_node payload is required")
@@ -629,6 +645,9 @@ func (d *WorkerDaemon) handleStartNodeInvocation(_ context.Context, in *common.I
 	}
 	if d.opts.NodeExecutor == nil {
 		return nil, errors.New("daemon: node executor is not configured")
+	}
+	if err := d.rejectHostSandboxes(req.Sandboxes); err != nil {
+		return nil, err
 	}
 
 	key := nodeTaskKey(req.RunID, req.NodeAddr, req.Epoch)
@@ -861,6 +880,11 @@ func (d *WorkerDaemon) handleRunMergeInvocation(_ context.Context, in *common.In
 	}
 	if strings.TrimSpace(req.RepoURL) == "" || strings.TrimSpace(req.CandidateBranch) == "" {
 		return nil, errors.New("daemon: repo_url and candidate_branch are required")
+	}
+	if err := d.rejectHostSandboxes(map[string]sandboxspec.SandboxConfig{
+		req.MergeNodeAddr: req.Sandbox,
+	}); err != nil {
+		return nil, err
 	}
 
 	d.mu.Lock()

@@ -59,7 +59,7 @@ preserve "final_implementation" {
 
 ```hcl
 sandbox "go_env" {
-  runtime = "podman" # "podman" | "docker" | "nerdctl" | "kirk"
+  runtime = "podman" # "podman" | "docker" | "nerdctl" | "kirk" | "host"
   image   = "ghcr.io/lonegunmanb/sofa-go:1.27"
   network = "bridge" # 默认 "bridge"；可配置 "bridge" | "none" | "host"
 
@@ -73,6 +73,13 @@ sandbox "go_env" {
     cpus   = "4"
     memory = "8g"
   }
+}
+
+# 宿主直跑：不启动任何容器运行时，worker 直接在 sofa-worker 进程所在宿主机上执行。
+# 仅允许单节点 `sofa server --dev`；分布式服务端与非 dev worker 会拒绝该配置。
+sandbox "host_dev" {
+  runtime = "host" # 唯一可省略 image 的 runtime
+  network = "host" # 可省略，默认且唯一允许值 "host"
 }
 
 # 对齐 tflint 插件声明机制，基于 hashicorp/go-plugin (gRPC) 接入任意语言 Agent Harness（无内置特例），与 model_provider 完全正交
@@ -91,6 +98,20 @@ harness "antigravity" {
   }
 }
 ```
+
+`runtime = "host"` 契约（宿主直跑）：
+
+| 项 | 规则 |
+| --- | --- |
+| `image` | 必须省略；显式写出（即使 `""`）报错 `sandbox with runtime "host" must not set image` |
+| `mount {}` | 不允许，报错 `sandbox with runtime "host" must not declare mount blocks` |
+| `resources {}` | 不允许，报错 `sandbox with runtime "host" must not declare resources` |
+| `network` | 可省略，默认 `"host"`；显式非 `"host"` 值报错 `sandbox with runtime "host" only supports network = "host"` |
+| 工件路径 | `artifact("<name>").path` 为相对路径 `.sofa/artifacts/<rel_path>`，其中 `<rel_path>` 是 `artifact` 的 `path`（如 `path = "logs/summary.md"` → `.sofa/artifacts/logs/summary.md`）；`import_artifact("<name>").path` 为 `.sofa/imports/<rel_path>`，`<rel_path>` 是 `import_artifact` 的 `path`，省略时默认取导入名 `<name>`（容器 runtime 仍为绝对路径 `/.sofa/artifacts/<rel_path>`、`/.sofa/imports/<rel_path>`） |
+| 允许范围 | 仅单节点 `sofa server --dev`；分布式服务端提交计划返回 `422 sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`，非 dev 的 worker daemon 拒绝 `start_node` / `run_merge_candidate` |
+| 临时目录 | `sofa server --dev --temp-dir <path>` 覆盖 worker 临时根（默认 `<state-dir>/worker-tmp`） |
+
+`runtime` 为容器 runtime（`podman` / `docker` / `nerdctl` / `kirk`）时，`image` 必填、非空且不含空白字符，`network` 默认 `"bridge"`。
 
 #### 3) `worker "<name>"`
 

@@ -289,6 +289,97 @@ output "linux_branch" {
 	require.False(t, matrix.GetAttr("linux").GetAttr("work_branch").IsKnown())
 }
 
+func TestWorkerRootSandboxDefaultResolvesArtifactPaths(t *testing.T) {
+	tests := []struct {
+		name         string
+		sandbox      string
+		wantPath     string
+		wantImport   string
+		wantProducer string
+	}{
+		{
+			name: "host singleton inherited",
+			sandbox: `sandbox "host_dev" {
+  runtime = "host"
+  network = "host"
+}
+`,
+			wantPath:     ".sofa/artifacts/docs/design.md",
+			wantImport:   ".sofa/imports/spec",
+			wantProducer: ".sofa/artifacts/docs/spec.md",
+		},
+		{
+			name: "container singleton inherited",
+			sandbox: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+`,
+			wantPath:     "/.sofa/artifacts/docs/design.md",
+			wantImport:   "/.sofa/imports/spec",
+			wantProducer: "/.sofa/artifacts/docs/spec.md",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), tt.sandbox+`
+harness "local" {}
+
+worker "producer" {
+  based_source  = "main"
+  model         = "test-model"
+  system_prompt = "produce"
+
+  artifact "spec" {
+    type        = "file"
+    path        = "docs/spec.md"
+    description = "spec"
+  }
+}
+
+worker "specify" {
+  based_source  = worker.producer.work_branch
+  model         = "test-model"
+  system_prompt = "sys ${artifact("design").path} ${import_artifact.spec.path}"
+  prompt        = "write ${artifact("design").path} ${import_artifact.spec.path}"
+
+  import_artifact "spec" {
+    desc    = "spec"
+    sources = [worker.producer.artifact.spec]
+  }
+
+  artifact "design" {
+    type        = "file"
+    path        = "docs/design.md"
+    description = "design"
+  }
+}
+`)
+			cfg := newTestPlanner(t, dir, nil)
+			initPlanner(t, cfg, dir)
+			require.NoError(t, cfg.RunPlan())
+
+			var wb *workerspec.WorkerBlock
+			for _, vertex := range cfg.GetVertices() {
+				if candidate, ok := vertex.(*workerspec.WorkerBlock); ok && candidate.Name() == "specify" {
+					wb = candidate
+				}
+			}
+			require.NotNil(t, wb)
+			wc := wb.WorkerConfig()
+			require.Equal(t, "write "+tt.wantPath+" "+tt.wantImport, wc.Prompt.AsString())
+			require.Equal(t, "sys "+tt.wantPath+" "+tt.wantImport, wc.SystemPrompt.AsString())
+
+			workerVars := cfg.EvalContext().Variables["worker"]
+			require.Equal(t, tt.wantPath, workerVars.GetAttr("specify").
+				GetAttr("artifact").GetAttr("design").GetAttr("path").AsString())
+			require.Equal(t, tt.wantProducer, workerVars.GetAttr("producer").
+				GetAttr("artifact").GetAttr("spec").GetAttr("path").AsString())
+		})
+	}
+}
+
 func TestWorkerRootDefaultsAndExplicitNullProvider(t *testing.T) {
 	dir := t.TempDir()
 	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), workerInfrastructure+`

@@ -3,6 +3,7 @@ package spec
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
@@ -732,4 +733,156 @@ dynamic_worker "verify" {
 	_, err = decodeDynamicWorkerHCL(t, invalidHCL, nil)
 	require.Error(t, err)
 	require.ErrorContains(t, err, "qc")
+}
+
+func TestDynamicWorkerHostSandboxDynamicExpansionUsesHostPaths(t *testing.T) {
+	vars := map[string]cty.Value{
+		"sandbox": cty.ObjectVal(map[string]cty.Value{
+			"host_dev": cty.ObjectVal(map[string]cty.Value{
+				"address": cty.StringVal("sandbox.host_dev"),
+				"kind":    cty.StringVal("sandbox"),
+				"name":    cty.StringVal("host_dev"),
+				"runtime": cty.StringVal("host"),
+				"image":   cty.StringVal(""),
+				"network": cty.StringVal("host"),
+			}),
+			"go_env": cty.ObjectVal(map[string]cty.Value{
+				"address": cty.StringVal("sandbox.go_env"),
+				"kind":    cty.StringVal("sandbox"),
+				"name":    cty.StringVal("go_env"),
+				"runtime": cty.StringVal("podman"),
+				"image":   cty.StringVal("ghcr.io/example/go:1.27"),
+				"network": cty.StringVal("bridge"),
+			}),
+		}),
+	}
+	contentHCL := func(sandboxRef string) string {
+		code := fmt.Sprintf(`
+dynamic_worker "verify" {
+  dynamic "worker" {
+    for_each = toset(["a"])
+    iterator = check
+
+    content {
+      based_source  = "main"
+      sandbox       = %s
+      harness       = harness.local
+      model         = "gpt-5"
+      system_prompt = "sys"
+
+      artifact "report" {
+        type        = "file"
+        path        = "summary.md"
+        description = "report"
+      }
+
+      qc {
+        dynamic "gatekeeper" {
+          for_each = toset([artifact("report").path])
+          content "artifact" {
+            command = ["test", "-f", gatekeeper.value]
+          }
+        }
+      }
+    }
+  }
+}
+`, sandboxRef)
+		return strings.ReplaceAll(code, "$$", "$")
+	}
+
+	d, err := decodeDynamicWorkerHCL(t, contentHCL("sandbox.host_dev"), vars)
+	require.NoError(t, err)
+	require.NoError(t, d.ExecuteDuringPlan())
+	cfg := d.DynamicWorkerConfig()
+	require.NotNil(t, cfg.Content.QC)
+	require.Len(t, cfg.Content.QC.Gatekeepers, 1)
+	require.Equal(t, []string{"test", "-f", ".sofa/artifacts/summary.md"}, cfg.Content.QC.Gatekeepers[0].Command)
+
+	d, err = decodeDynamicWorkerHCL(t, contentHCL("sandbox.go_env"), vars)
+	require.NoError(t, err)
+	require.NoError(t, d.ExecuteDuringPlan())
+	cfg = d.DynamicWorkerConfig()
+	require.NotNil(t, cfg.Content.QC)
+	require.Len(t, cfg.Content.QC.Gatekeepers, 1)
+	require.Equal(t, []string{"test", "-f", "/.sofa/artifacts/summary.md"}, cfg.Content.QC.Gatekeepers[0].Command)
+}
+
+func TestDynamicWorkerHostSandboxRelativePaths(t *testing.T) {
+	hostVars := map[string]cty.Value{
+		"sandbox": cty.ObjectVal(map[string]cty.Value{
+			"host_dev": cty.ObjectVal(map[string]cty.Value{
+				"address": cty.StringVal("sandbox.host_dev"),
+				"kind":    cty.StringVal("sandbox"),
+				"name":    cty.StringVal("host_dev"),
+				"runtime": cty.StringVal("host"),
+				"image":   cty.StringVal(""),
+				"network": cty.StringVal("host"),
+			}),
+			"go_env": cty.ObjectVal(map[string]cty.Value{
+				"address": cty.StringVal("sandbox.go_env"),
+				"kind":    cty.StringVal("sandbox"),
+				"name":    cty.StringVal("go_env"),
+				"runtime": cty.StringVal("podman"),
+				"image":   cty.StringVal("ghcr.io/example/go:1.27"),
+				"network": cty.StringVal("bridge"),
+			}),
+		}),
+		"worker": cty.ObjectVal(map[string]cty.Value{
+			"up": cty.ObjectVal(map[string]cty.Value{
+				"artifact": cty.ObjectVal(map[string]cty.Value{
+					"spec": cty.ObjectVal(map[string]cty.Value{
+						"id":   cty.UnknownVal(cty.String),
+						"name": cty.StringVal("spec"),
+						"kind": cty.StringVal("artifact"),
+					}),
+				}),
+			}),
+		}),
+	}
+	contentHCL := func(sandboxRef string) string {
+		code := fmt.Sprintf(`
+dynamic_worker "verify" {
+  dynamic "worker" {
+    for_each = toset(["a"])
+    iterator = check
+
+    content {
+      based_source  = "main"
+      sandbox       = %s
+      harness       = harness.local
+      model         = "gpt-5"
+      system_prompt = "Read $${import_artifact.spec.path} via $${artifact("report").path}"
+      prompt        = "Verify $${check.key}"
+
+      artifact "report" {
+        type        = "file"
+        path        = "summary.md"
+        description = "report"
+      }
+
+      import_artifact "spec" {
+        desc    = "spec"
+        path    = "in"
+        sources = [worker.up.artifact.spec]
+      }
+    }
+  }
+}
+`, sandboxRef)
+		return strings.ReplaceAll(code, "$$", "$")
+	}
+
+	d, err := decodeDynamicWorkerHCL(t, contentHCL("sandbox.host_dev"), hostVars)
+	require.NoError(t, err)
+	require.NoError(t, d.ExecuteDuringPlan())
+	cfg := d.DynamicWorkerConfig()
+	require.Equal(t, "Read .sofa/imports/in via .sofa/artifacts/summary.md", cfg.Content.SystemPrompt.AsString())
+
+	d, err = decodeDynamicWorkerHCL(t, contentHCL("sandbox.go_env"), hostVars)
+	require.NoError(t, err)
+	require.NoError(t, d.ExecuteDuringPlan())
+	require.Equal(t,
+		"Read /.sofa/imports/in via /.sofa/artifacts/summary.md",
+		d.DynamicWorkerConfig().Content.SystemPrompt.AsString())
 }
