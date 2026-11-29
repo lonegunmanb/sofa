@@ -60,6 +60,9 @@ dynamic_worker "checks" {
 func sendNodeStatusEvent(t *testing.T, h *runHarness, canonAddr string, status node.NodeStatus) {
 	t.Helper()
 	rec := h.nodeCtrl.snapshot(h.runID, canonAddr)
+	h.nodeCtrl.mu.Lock()
+	h.nodeCtrl.getOrInit(h.runID, canonAddr).status = status
+	h.nodeCtrl.mu.Unlock()
 	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
 		RunID:      h.runID,
 		NodeAddr:   canonAddr,
@@ -73,6 +76,19 @@ func sendNodeStatusEvent(t *testing.T, h *runHarness, canonAddr string, status n
 func requireNodeStatus(t *testing.T, h *runHarness, key string, want node.NodeStatus) {
 	t.Helper()
 	assert.Equal(t, want, h.nodeCtrl.snapshot(h.runID, dynamicInstanceAddr(key)).status, "unexpected status for %s", key)
+}
+
+func requireRunNodeStatus(t *testing.T, h *runHarness, canonAddr string, want node.NodeStatus) {
+	t.Helper()
+	state, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	for _, n := range state.Nodes {
+		if n.CanonicalAddress == canonAddr {
+			assert.Equal(t, want, n.Status, "unexpected persisted status for %s", canonAddr)
+			return
+		}
+	}
+	t.Fatalf("node %s not found in run state", canonAddr)
 }
 
 func TestRunActor_DynamicWorkerParallelismDispatchesSortedBatchesAndRefills(t *testing.T) {
@@ -110,7 +126,9 @@ func TestRunActor_DynamicWorkerParallelismDispatchesSortedBatchesAndRefills(t *t
 	resume, err := h.runClient.ResumeRun(h.ctx, &run.ResumeRunReq{})
 	require.NoError(t, err)
 	require.True(t, resume.Resumed)
-	requireNodeStatus(t, h, "k1", node.StatusPending)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusPending)
+	assert.NotEqual(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, dynamicInstanceAddr("k1")).status,
+		"k1 must stay parked while k3/k4 occupy both parallelism slots")
 
 	h.completeNode(t, dynamicInstanceAddr("k3"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k3")), shaW3, nil)
 	requireNodeStatus(t, h, "k1", node.StatusRunning)

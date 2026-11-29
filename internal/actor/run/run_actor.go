@@ -100,6 +100,7 @@ type nodeStateRecord struct {
 	DynamicExpanded          bool                         `json:"dynamic_expanded,omitempty"`
 	DynamicKeys              []string                     `json:"dynamic_keys,omitempty"`
 	DynamicElements          map[string]WireValue         `json:"dynamic_elements,omitempty"`
+	Parallelism              *int                         `json:"parallelism,omitempty"`
 	TargetBranch             string                       `json:"target_branch,omitempty"`
 	SharedTargetBranch       bool                         `json:"shared_target_branch,omitempty"`
 	LatestTargetSHA          string                       `json:"latest_target_sha,omitempty"`
@@ -1079,6 +1080,10 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			if !areLocalDepsSucceeded(st, nodeByLocal, modulePrefix, n.Dependencies) {
 				continue
 			}
+			if p := plannedDynamicParallelism(n.Config); p != nil && (rec.Parallelism == nil || *rec.Parallelism != *p) {
+				rec.Parallelism = p
+				res.mutated = true
+			}
 			if !rec.DynamicExpanded {
 				keys, elems, err := applyeval.EvalDynamicWorkerCollection(evalCtx, n)
 				if err != nil {
@@ -1138,7 +1143,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				if inst.Status == node.StatusWaitingHuman {
 					anyInstWaiting = true
 				}
-				if isNodeSlotActive(inst.Status) {
+				if isDynamicSiblingActive(inst.Status) {
 					activeInDyn++
 				}
 			}
@@ -1159,7 +1164,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				res.mutated = true
 			}
 
-			dynLimit := dynamicParallelismLimit(n.Config)
+			dynLimit := dynamicWorkerDispatchLimit(n.Config, rec.Parallelism)
 			for _, k := range rec.DynamicKeys {
 				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
 				if inst == nil || inst.Status != node.StatusPending {
@@ -1602,6 +1607,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		if (st.ManualPaused || st.Status == RunStatusPausing) && !hasInFlightExecution(&st) {
 			st.Status = RunStatusPaused
 		}
+		shouldReconcile = !st.ManualPaused
 
 	case node.StatusSucceeded:
 		rec.Status = node.StatusSucceeded
@@ -3191,6 +3197,12 @@ func isNodeSlotActive(s node.NodeStatus) bool {
 	return s == node.StatusQueuedSlot || s == node.StatusRunning
 }
 
+// isDynamicSiblingActive counts expanded dynamic_worker instances occupying a
+// parallelism slot, including siblings parked in WAITING_HUMAN.
+func isDynamicSiblingActive(s node.NodeStatus) bool {
+	return isNodeSlotActive(s) || s == node.StatusWaitingHuman
+}
+
 func updateDynamicAggregateStatus(st *persistedRunState, dynRec *nodeStateRecord) {
 	if !dynRec.DynamicExpanded {
 		dynRec.Status = node.StatusPending
@@ -3879,11 +3891,24 @@ func inferSingleSourceURL(st *persistedRunState, currentPlan *plan.Plan) string 
 	return ""
 }
 
-func dynamicParallelismLimit(cfg cty.Value) int {
+// plannedDynamicParallelism returns the positive parallelism declared on a dynamic_worker
+// node, or nil when absent/non-positive so unbounded fan-out is preserved.
+func plannedDynamicParallelism(cfg cty.Value) *int {
+	p := readOptionalCtyIntPtr(cfg, "parallelism")
+	if p == nil || *p < 1 {
+		return nil
+	}
+	return p
+}
+
+func dynamicWorkerDispatchLimit(cfg cty.Value, persisted *int) int {
 	if sr := getCtyAttr(cfg, "serial"); sr != cty.NilVal && !sr.IsNull() && sr.IsKnown() && sr.Type().Equals(cty.Bool) && sr.True() {
 		return 1
 	}
-	if p := readOptionalCtyIntPtr(cfg, "parallelism"); p != nil && *p > 0 {
+	if persisted != nil && *persisted >= 1 {
+		return *persisted
+	}
+	if p := plannedDynamicParallelism(cfg); p != nil {
 		return *p
 	}
 	return 0
