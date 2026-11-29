@@ -191,7 +191,7 @@ worker "implement" {
 
 #### 4) `dynamic_worker "<name>"`
 
-运行时按上游确定后的映射展开独立节点与分支（空映射不生成节点或分支）；对外暴露 `.workers` 与 `.work_branches`：
+运行时按上游确定后的映射展开独立节点与分支（空映射不生成节点或分支）；对外暴露 `.workers` 与 `.work_branches`。`parallelism`（正整数）在 `RunActor` 派发期强制执行：同一 `dynamic_worker` 下 `QUEUED_SLOT`、`RUNNING`、`WAITING_HUMAN` 状态的展开实例总数不得超过该值，剩余 `PENDING` 实例按展开键（expansion key）字典序依次派发，任一在途实例进入 `SUCCEEDED`、`PAUSED` 或 `FALLBACK_TRIGGERED` 后立即补位；`serial = true` 等价于 `parallelism = 1`，省略 `parallelism` 时保持无界并发。
 
 ```hcl
 dynamic_worker "verify_notifications" {
