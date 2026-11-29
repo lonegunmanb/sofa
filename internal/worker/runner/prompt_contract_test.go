@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/artifact"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -308,4 +309,195 @@ func TestMergeImportArtifactsStagedEmptyNameFallsBackToRelPath(t *testing.T) {
 	})
 	assert.Contains(t, prompt, "- staged/only: /.sofa/imports/staged/only")
 	assert.Contains(t, prompt, "- staged/blank-name: /.sofa/imports/staged/blank-name")
+}
+
+// goldenWithBackticks expands the "'" stand-in into a backtick so the golden
+// prompt fixtures stay readable inside Go raw string literals. The fixtures must
+// not contain a literal apostrophe.
+func goldenWithBackticks(raw string) string {
+	return strings.ReplaceAll(raw, "'", "`")
+}
+
+func TestBuildWorkRuntimeContractPromptNilContainerNestingByteIdentical(t *testing.T) {
+	prompt := buildWorkRuntimeContractPrompt(workRuntimeContractInput{
+		SandboxRuntime: "podman",
+		WorkingDir:     "/workspace",
+		WritablePaths:  []string{"internal/**"},
+		Artifacts: map[string]workerspec.Artifact{
+			"summary": {Name: "summary", Type: "file", Path: "summary.md", Required: true, NonEmpty: true},
+		},
+		Imports: map[string]workerspec.ImportArtifact{
+			"spec_bundle": {Name: "spec_bundle", Desc: "Spec bundle", Path: "bundle"},
+		},
+		TerminateTool: "sofa_complete_work",
+		Fallbacks: []workerspec.FallbackConfig{
+			{Name: "replan", On: []string{"agent_escalated"}, Target: "worker.plan"},
+		},
+	})
+
+	want := goldenWithBackticks(`## Runtime & Protocol Constraints
+
+### Working directory and Git ownership
+- Working directory: /workspace
+- NEVER run git add, git commit, git push, git checkout, git reset, or git clean. The sofa host manages Git checkpoints, branch creation, and pushes automatically; only write ordinary files and let the host capture them.
+
+### Write boundaries
+- Allowed writable paths (workspace-relative globs; modify nothing else):
+  - 'internal/**'
+- You MUST NOT touch '.git/' or '.sofa/' control files even when they appear to match an allowed glob.
+
+### Imported artifacts (read-only)
+- spec_bundle: /.sofa/imports/bundle — Spec bundle
+
+### Declared output artifacts
+- summary (file, required=true, non_empty=true): /.sofa/artifacts/summary.md
+
+### Protocol tools
+- At key milestones call 'sofa_checkpoint' with a structured progress diary ('completed', 'next_steps').
+- Once all work and declared artifacts are written and self-verified, you MUST call 'sofa_complete_work' to end the turn. Never stop with plain text only.
+- Call 'sofa_request_decision' only when blocked on requirement ambiguity or human sign-off.
+- Escalation fallbacks: 'replan'. Call 'sofa_escalate' with the chosen fallback name when the task exceeds your scope.`)
+
+	require.Equal(t, want, prompt)
+}
+
+func TestBuildQCSystemPromptNilContainerNestingByteIdentical(t *testing.T) {
+	prompt := buildQCSystemPrompt(qcRuntimeContractInput{
+		SandboxRuntime: "podman",
+		WorkingDir:     "/workspace",
+		Artifacts: map[string]workerspec.Artifact{
+			"summary": {Name: "summary", Type: "file", Path: "summary.md", Required: true, NonEmpty: true},
+		},
+	})
+
+	want := goldenWithBackticks(`Perform an independent, read-only quality control audit of /workspace and /.sofa/artifacts against all declared criteria.
+
+## Read-Only Audit Environment
+
+- Working directory: /workspace (mounted read-only)
+- Artifacts root: /.sofa/artifacts (read-only)
+- Do not modify any workspace or artifact file and never run Git write commands. Use 'git status' and 'git diff' to inspect the delivered changes.
+
+### Artifacts under review
+- summary (file, required=true, non_empty=true): /.sofa/artifacts/summary.md
+
+### QC protocol tools
+- Record every problem you find with 'sofa_qc_open_issues'.
+- Re-check repaired problems with 'sofa_qc_resolve_issues'.
+- You MUST call 'sofa_qc_submit_verdict' to end the round: 'pass' requires zero open issues; 'revise' requires at least one open issue.`)
+
+	require.Equal(t, want, prompt)
+}
+
+func TestBuildWorkRuntimeContractPromptContainerNestingPodman(t *testing.T) {
+	prompt := buildWorkRuntimeContractPrompt(workRuntimeContractInput{
+		SandboxRuntime: "podman",
+		WorkingDir:     "/workspace",
+		WritablePaths:  []string{"internal/**"},
+		TerminateTool:  "sofa_complete_work",
+		ContainerNesting: &sandboxspec.ContainerNestingSpec{
+			Runtime:        "podman",
+			Image:          sandboxspec.DefaultNestedPodmanImage,
+			Privileged:     true,
+			StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+		},
+	})
+
+	layout := newPromptPathLayout("podman", "/workspace")
+	assert.Contains(t, prompt, "### Nested Container Engine (container_nesting)")
+	assert.Contains(t, prompt, "`CONTAINER_HOST=unix:///.sofa/engine/engine.sock`")
+	assert.Contains(t, prompt, "`DOCKER_HOST=unix:///.sofa/engine/engine.sock`")
+	assert.Contains(t, prompt, "`podman` and `docker` CLIs are usable")
+	assert.Contains(t, prompt, "`"+layout.workingDir+"` and `/tmp` are shared with the nested engine")
+	assert.Contains(t, prompt, "`127.0.0.1:<port>`")
+	assert.Contains(t, prompt, "do NOT start a long-running background engine daemon yourself")
+
+	// The nested-engine contract belongs to the Work runtime section and must be
+	// emitted before the protocol tool contract.
+	assert.Less(t,
+		strings.Index(prompt, "### Nested Container Engine (container_nesting)"),
+		strings.Index(prompt, "### Protocol tools"))
+}
+
+func TestBuildWorkRuntimeContractPromptContainerNestingDocker(t *testing.T) {
+	prompt := buildWorkRuntimeContractPrompt(workRuntimeContractInput{
+		SandboxRuntime: "docker",
+		WorkingDir:     "/workspace",
+		TerminateTool:  "sofa_complete_work",
+		ContainerNesting: &sandboxspec.ContainerNestingSpec{
+			Runtime:        "docker",
+			Image:          sandboxspec.DefaultNestedDockerImage,
+			Privileged:     true,
+			StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+		},
+	})
+
+	assert.Contains(t, prompt, "### Nested Container Engine (container_nesting)")
+	assert.Contains(t, prompt, "`DOCKER_HOST=unix:///.sofa/engine/engine.sock` is pre-set; the `docker` CLI is usable")
+	assert.NotContains(t, prompt, "CONTAINER_HOST")
+	assert.Contains(t, prompt, "`127.0.0.1:<port>`")
+	assert.Contains(t, prompt, "do NOT start a long-running background engine daemon yourself")
+}
+
+func TestBuildQCRuntimeContractPromptContainerNestingPodman(t *testing.T) {
+	prompt := buildQCSystemPrompt(qcRuntimeContractInput{
+		SandboxRuntime: "podman",
+		WorkingDir:     "/workspace",
+		ContainerNesting: &sandboxspec.ContainerNestingSpec{
+			Runtime:        "podman",
+			Image:          sandboxspec.DefaultNestedPodmanImage,
+			Privileged:     true,
+			StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+		},
+	})
+
+	layout := newPromptPathLayout("podman", "/workspace")
+	assert.Contains(t, prompt, "## Read-Only Audit Environment")
+	assert.Contains(t, prompt, "### Nested Container Engine (container_nesting)")
+	assert.Contains(t, prompt, "`CONTAINER_HOST=unix:///.sofa/engine/engine.sock`")
+	assert.Contains(t, prompt, "`DOCKER_HOST=unix:///.sofa/engine/engine.sock`")
+	assert.Contains(t, prompt, "`"+layout.workingDir+"` and `/tmp` are shared with the nested engine")
+	assert.Contains(t, prompt, "`127.0.0.1:<port>`")
+	assert.Contains(t, prompt, "do NOT start a long-running background engine daemon yourself")
+
+	assert.Less(t,
+		strings.Index(prompt, "## Read-Only Audit Environment"),
+		strings.Index(prompt, "### Nested Container Engine (container_nesting)"))
+	assert.Less(t,
+		strings.Index(prompt, "### Nested Container Engine (container_nesting)"),
+		strings.Index(prompt, "### QC protocol tools"))
+}
+
+func TestBuildQCRuntimeContractPromptContainerNestingDocker(t *testing.T) {
+	prompt := buildQCSystemPrompt(qcRuntimeContractInput{
+		SandboxRuntime: "docker",
+		WorkingDir:     "/workspace",
+		ContainerNesting: &sandboxspec.ContainerNestingSpec{
+			Runtime:        "docker",
+			Image:          sandboxspec.DefaultNestedDockerImage,
+			Privileged:     true,
+			StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+		},
+	})
+
+	assert.Contains(t, prompt, "### Nested Container Engine (container_nesting)")
+	assert.Contains(t, prompt, "`DOCKER_HOST=unix:///.sofa/engine/engine.sock` is pre-set; the `docker` CLI is usable")
+	assert.NotContains(t, prompt, "CONTAINER_HOST")
+	assert.Contains(t, prompt, "`127.0.0.1:<port>`")
+}
+
+func TestBuildWorkRuntimeContractPromptContainerNestingHostLayoutKeepsHostPaths(t *testing.T) {
+	prompt := buildWorkRuntimeContractPrompt(workRuntimeContractInput{
+		SandboxRuntime: "host",
+		WorkingDir:     "/home/runner/work/sofa",
+		TerminateTool:  "sofa_complete_work",
+		ContainerNesting: &sandboxspec.ContainerNestingSpec{
+			Runtime:        "podman",
+			Image:          sandboxspec.DefaultNestedPodmanImage,
+			StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+		},
+	})
+
+	layout := newPromptPathLayout("host", "/home/runner/work/sofa")
+	assert.Contains(t, prompt, "`"+layout.workingDir+"` and `/tmp` are shared with the nested engine")
 }

@@ -385,13 +385,14 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			diaryForPrompt = diaryContext
 		}
 		effectiveSysPrompt = composeWorkSystemPrompt(effectiveSysPrompt, diaryForPrompt, buildWorkRuntimeContractPrompt(workRuntimeContractInput{
-			SandboxRuntime: workSandbox.Runtime,
-			WorkingDir:     workspaceDir,
-			WritablePaths:  req.Worker.WritablePaths,
-			Artifacts:      req.Worker.Artifacts,
-			Imports:        mergeImportArtifacts(req.Worker.Imports, req.Imports),
-			TerminateTool:  terminateToolName(workBindings),
-			Fallbacks:      req.Worker.Fallbacks,
+			SandboxRuntime:   workSandbox.Runtime,
+			WorkingDir:       workspaceDir,
+			WritablePaths:    req.Worker.WritablePaths,
+			Artifacts:        req.Worker.Artifacts,
+			Imports:          mergeImportArtifacts(req.Worker.Imports, req.Imports),
+			TerminateTool:    terminateToolName(workBindings),
+			Fallbacks:        req.Worker.Fallbacks,
+			ContainerNesting: workSandbox.ContainerNesting,
 		}))
 
 		workSkills, skillErr := prepareSessionSkills(sessionSkillsInput{
@@ -1110,9 +1111,10 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		Profile:         qcProfile,
 		ReasoningEffort: qcEffort,
 		SystemPrompt: buildQCSystemPrompt(qcRuntimeContractInput{
-			SandboxRuntime: qcSandbox.Runtime,
-			WorkingDir:     p.WorkspaceDir,
-			Artifacts:      req.Worker.Artifacts,
+			SandboxRuntime:   qcSandbox.Runtime,
+			WorkingDir:       p.WorkspaceDir,
+			Artifacts:        req.Worker.Artifacts,
+			ContainerNesting: qcSandbox.ContainerNesting,
 		}),
 		WorkingDirectory:      qcWorkingDir,
 		SessionStoreDirectory: qcSessionStoreDir,

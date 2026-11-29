@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
@@ -319,4 +320,642 @@ func TestSandboxBlockRejectsEntrypointViaGoldenDecode(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "entrypoint")
 	}
+}
+
+func TestSandboxBlockContainerNestingDefaults(t *testing.T) {
+	tests := []struct {
+		name         string
+		outerRuntime string
+		wantRuntime  string
+		wantImage    string
+	}{
+		{name: "podman defaults to podman nesting", outerRuntime: "podman", wantRuntime: "podman", wantImage: DefaultNestedPodmanImage},
+		{name: "nerdctl defaults to podman nesting", outerRuntime: "nerdctl", wantRuntime: "podman", wantImage: DefaultNestedPodmanImage},
+		{name: "docker defaults to docker nesting", outerRuntime: "docker", wantRuntime: "docker", wantImage: DefaultNestedDockerImage},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			block, err := decodeSandboxBlock(t, fmt.Sprintf(`sandbox "go_env" {
+  runtime = %q
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {}
+}`, tt.outerRuntime))
+			require.NoError(t, err)
+
+			cfg := block.SandboxConfig()
+			require.NotNil(t, cfg.ContainerNesting)
+			require.Equal(t, tt.wantRuntime, cfg.ContainerNesting.Runtime)
+			require.Equal(t, tt.wantImage, cfg.ContainerNesting.Image)
+			require.True(t, cfg.ContainerNesting.Privileged)
+			require.Equal(t, DefaultNestingStartupTimeout, cfg.ContainerNesting.StartupTimeout)
+			require.Empty(t, cfg.ContainerNesting.RegistryMirror)
+			require.Nil(t, cfg.ContainerNesting.Resources)
+		})
+	}
+}
+
+func TestSandboxBlockContainerNestingExplicitOverrides(t *testing.T) {
+	block, err := decodeSandboxBlock(t, `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    runtime         = "docker"
+    image           = "docker:27-dind-rootless-custom"
+    privileged      = false
+    startup_timeout = "1m"
+    registry_mirror = "https://mirror.example.com"
+
+    resources {
+      cpus   = "2"
+      memory = "4g"
+    }
+  }
+}`)
+	require.NoError(t, err)
+
+	cfg := block.SandboxConfig()
+	require.NotNil(t, cfg.ContainerNesting)
+	require.Equal(t, "docker", cfg.ContainerNesting.Runtime)
+	require.Equal(t, "docker:27-dind-rootless-custom", cfg.ContainerNesting.Image)
+	require.False(t, cfg.ContainerNesting.Privileged)
+	require.Equal(t, "1m", cfg.ContainerNesting.StartupTimeout)
+	require.Equal(t, "https://mirror.example.com", cfg.ContainerNesting.RegistryMirror)
+	require.NotNil(t, cfg.ContainerNesting.Resources)
+	require.Equal(t, "2", cfg.ContainerNesting.Resources.CPUs)
+	require.Equal(t, "4g", cfg.ContainerNesting.Resources.Memory)
+}
+
+func TestSandboxBlockContainerNestingAbsent(t *testing.T) {
+	block, err := decodeSandboxBlock(t, `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}`)
+	require.NoError(t, err)
+	require.Nil(t, block.SandboxConfig().ContainerNesting)
+}
+
+func TestSandboxBlockContainerNestingKeepsValueShape(t *testing.T) {
+	block, err := decodeSandboxBlock(t, `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {}
+}`)
+	require.NoError(t, err)
+	require.Equal(t, map[string]cty.Type{
+		"address": cty.String,
+		"kind":    cty.String,
+		"name":    cty.String,
+		"runtime": cty.String,
+		"image":   cty.String,
+		"network": cty.String,
+	}, block.Value().Type().AttributeTypes())
+}
+
+func TestSandboxBlockContainerNestingRejections(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "duplicate nesting blocks",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {}
+
+  container_nesting {}
+}`,
+			want: "sandbox must have at most one container_nesting block",
+		},
+		{
+			name: "duplicate nested resources blocks",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    resources {
+      cpus = "1"
+    }
+
+    resources {
+      cpus = "2"
+    }
+  }
+}`,
+			want: "sandbox container_nesting must have at most one resources block",
+		},
+		{
+			name: "outer kirk runtime",
+			src: `sandbox "go_env" {
+  runtime = "kirk"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {}
+}`,
+			want: `sandbox container_nesting is only supported with runtime podman, docker, or nerdctl (got "kirk")`,
+		},
+		{
+			name: "outer host runtime",
+			src: `sandbox "host_dev" {
+  runtime = "host"
+
+  container_nesting {}
+}`,
+			want: `sandbox container_nesting is only supported with runtime podman, docker, or nerdctl (got "host")`,
+		},
+		{
+			name: "inner nerdctl runtime",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    runtime = "nerdctl"
+  }
+}`,
+			want: "sandbox container_nesting runtime must be podman or docker",
+		},
+		{
+			name: "blank image",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    image = ""
+  }
+}`,
+			want: "sandbox container_nesting image is required",
+		},
+		{
+			name: "whitespace image",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    image = "bad\timage"
+  }
+}`,
+			want: "sandbox container_nesting image must not contain whitespace",
+		},
+		{
+			name: "image with leading whitespace",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    image = " bad-image"
+  }
+}`,
+			want: "sandbox container_nesting image must not contain whitespace",
+		},
+		{
+			name: "image with trailing whitespace",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    image = "bad-image "
+  }
+}`,
+			want: "sandbox container_nesting image must not contain whitespace",
+		},
+		{
+			name: "inner runtime with surrounding whitespace",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    runtime = " podman "
+  }
+}`,
+			want: "sandbox container_nesting runtime must be podman or docker",
+		},
+		{
+			name: "startup_timeout with surrounding whitespace",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    startup_timeout = " 45s "
+  }
+}`,
+			want: "sandbox container_nesting startup_timeout must be a positive duration",
+		},
+		{
+			name: "registry_mirror with leading whitespace",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    registry_mirror = " https://mirror.example.com"
+  }
+}`,
+			want: "sandbox container_nesting registry_mirror must be a valid http(s) URL",
+		},
+		{
+			name: "registry_mirror with trailing whitespace",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    registry_mirror = "https://mirror.example.com "
+  }
+}`,
+			want: "sandbox container_nesting registry_mirror must be a valid http(s) URL",
+		},
+		{
+			name: "unparseable startup_timeout",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    startup_timeout = "soon"
+  }
+}`,
+			want: "sandbox container_nesting startup_timeout must be a positive duration",
+		},
+		{
+			name: "zero startup_timeout",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    startup_timeout = "0s"
+  }
+}`,
+			want: "sandbox container_nesting startup_timeout must be a positive duration",
+		},
+		{
+			name: "negative startup_timeout",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    startup_timeout = "-30s"
+  }
+}`,
+			want: "sandbox container_nesting startup_timeout must be a positive duration",
+		},
+		{
+			name: "non http registry_mirror",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    registry_mirror = "ftp://mirror.example.com"
+  }
+}`,
+			want: "sandbox container_nesting registry_mirror must be a valid http(s) URL",
+		},
+		{
+			name: "registry_mirror without host",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    registry_mirror = "https://"
+  }
+}`,
+			want: "sandbox container_nesting registry_mirror must be a valid http(s) URL",
+		},
+		{
+			name: "registry_mirror with credentials",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    registry_mirror = "https://user:pass@mirror.example.com"
+  }
+}`,
+			want: "sandbox container_nesting registry_mirror must not include credentials",
+		},
+		{
+			name: "invalid nested cpus",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    resources {
+      cpus = "0"
+    }
+  }
+}`,
+			want: "sandbox resources cpus must be a positive number",
+		},
+		{
+			name: "invalid nested memory",
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    resources {
+      memory = "2x"
+    }
+  }
+}`,
+			want: "sandbox resources memory must use a container memory size",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := decodeSandboxBlock(t, tt.src)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tt.want)
+		})
+	}
+}
+
+func TestSandboxConfigValidateContainerNesting(t *testing.T) {
+	valid := SandboxConfig{
+		Runtime: "podman",
+		Image:   "ghcr.io/example/go:1.27",
+		Network: "none",
+		ContainerNesting: &ContainerNestingSpec{
+			Runtime:        "podman",
+			Image:          DefaultNestedPodmanImage,
+			Privileged:     true,
+			StartupTimeout: DefaultNestingStartupTimeout,
+		},
+	}
+	require.NoError(t, valid.Validate())
+
+	for _, runtimeName := range []string{"podman", "docker", "nerdctl"} {
+		cfg := cloneSandboxConfig(valid)
+		cfg.Runtime = runtimeName
+		require.NoError(t, cfg.Validate(), runtimeName)
+	}
+
+	tests := []struct {
+		name   string
+		mutate func(*SandboxConfig)
+		want   string
+	}{
+		{
+			name: "outer host runtime",
+			mutate: func(c *SandboxConfig) {
+				c.Runtime = "host"
+				c.Network = "host"
+				c.Image = ""
+			},
+			want: `sandbox container_nesting is only supported with runtime podman, docker, or nerdctl (got "host")`,
+		},
+		{
+			name:   "outer kirk runtime",
+			mutate: func(c *SandboxConfig) { c.Runtime = "kirk" },
+			want:   `sandbox container_nesting is only supported with runtime podman, docker, or nerdctl (got "kirk")`,
+		},
+		{
+			name:   "inner nerdctl runtime",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.Runtime = "nerdctl" },
+			want:   "sandbox container_nesting runtime must be podman or docker",
+		},
+		{
+			name:   "inner empty runtime",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.Runtime = "" },
+			want:   "sandbox container_nesting runtime must be podman or docker",
+		},
+		{
+			name:   "blank image",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.Image = "" },
+			want:   "sandbox container_nesting image is required",
+		},
+		{
+			name:   "whitespace image",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.Image = "docker:bad image" },
+			want:   "sandbox container_nesting image must not contain whitespace",
+		},
+		{
+			name:   "image with leading whitespace",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.Image = " docker:27-dind-rootless" },
+			want:   "sandbox container_nesting image must not contain whitespace",
+		},
+		{
+			name:   "image with trailing whitespace",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.Image = "docker:27-dind-rootless " },
+			want:   "sandbox container_nesting image must not contain whitespace",
+		},
+		{
+			name:   "unparseable startup_timeout",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.StartupTimeout = "soon" },
+			want:   "sandbox container_nesting startup_timeout must be a positive duration",
+		},
+		{
+			name:   "zero startup_timeout",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.StartupTimeout = "0s" },
+			want:   "sandbox container_nesting startup_timeout must be a positive duration",
+		},
+		{
+			name:   "negative startup_timeout",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.StartupTimeout = "-1m" },
+			want:   "sandbox container_nesting startup_timeout must be a positive duration",
+		},
+		{
+			name:   "non http registry_mirror",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.RegistryMirror = "ftp://mirror.example.com" },
+			want:   "sandbox container_nesting registry_mirror must be a valid http(s) URL",
+		},
+		{
+			name:   "registry_mirror without host",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.RegistryMirror = "https://" },
+			want:   "sandbox container_nesting registry_mirror must be a valid http(s) URL",
+		},
+		{
+			name:   "registry_mirror with whitespace",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.RegistryMirror = "https://mirror example.com" },
+			want:   "sandbox container_nesting registry_mirror must be a valid http(s) URL",
+		},
+		{
+			name:   "registry_mirror with leading whitespace",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.RegistryMirror = " https://mirror.example.com" },
+			want:   "sandbox container_nesting registry_mirror must be a valid http(s) URL",
+		},
+		{
+			name:   "registry_mirror with trailing whitespace",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.RegistryMirror = "https://mirror.example.com " },
+			want:   "sandbox container_nesting registry_mirror must be a valid http(s) URL",
+		},
+		{
+			name:   "registry_mirror with credentials",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.RegistryMirror = "https://user:pass@mirror.example.com" },
+			want:   "sandbox container_nesting registry_mirror must not include credentials",
+		},
+		{
+			name:   "invalid nested cpus",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.Resources = &ResourcesSpec{CPUs: "0"} },
+			want:   "sandbox resources cpus must be a positive number",
+		},
+		{
+			name:   "invalid nested memory",
+			mutate: func(c *SandboxConfig) { c.ContainerNesting.Resources = &ResourcesSpec{Memory: "2x"} },
+			want:   "sandbox resources memory must use a container memory size",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := cloneSandboxConfig(valid)
+			tt.mutate(&cfg)
+			require.ErrorContains(t, cfg.Validate(), tt.want)
+		})
+	}
+}
+
+func TestCloneSandboxConfigDeepCopiesContainerNesting(t *testing.T) {
+	original := SandboxConfig{
+		Runtime: "podman",
+		Image:   "ghcr.io/example/go:1.27",
+		Network: "none",
+		ContainerNesting: &ContainerNestingSpec{
+			Runtime:        "podman",
+			Image:          DefaultNestedPodmanImage,
+			Privileged:     true,
+			StartupTimeout: DefaultNestingStartupTimeout,
+			RegistryMirror: "https://mirror.example.com",
+			Resources:      &ResourcesSpec{CPUs: "1", Memory: "2g"},
+		},
+	}
+
+	cloned := cloneSandboxConfig(original)
+	require.NotSame(t, original.ContainerNesting, cloned.ContainerNesting)
+	require.NotSame(t, original.ContainerNesting.Resources, cloned.ContainerNesting.Resources)
+
+	cloned.ContainerNesting.Runtime = "docker"
+	cloned.ContainerNesting.RegistryMirror = "https://other.example.com"
+	cloned.ContainerNesting.Resources.CPUs = "8"
+
+	require.Equal(t, "podman", original.ContainerNesting.Runtime)
+	require.Equal(t, "https://mirror.example.com", original.ContainerNesting.RegistryMirror)
+	require.Equal(t, "1", original.ContainerNesting.Resources.CPUs)
+}
+
+func TestSandboxBlockContainerNestingRejectsUnknownArgumentsAndBlocks(t *testing.T) {
+	for name, tt := range map[string]struct {
+		src  string
+		want string
+	}{
+		"unknown argument": {
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    bogus = "x"
+  }
+}`,
+			want: `An argument named "bogus" is not expected here`,
+		},
+		"unknown block": {
+			src: `sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    bogus {}
+  }
+}`,
+			want: `Blocks of type "bogus" are not expected here`,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := decodeSandboxBlock(t, tt.src)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), tt.want)
+		})
+	}
+}
+
+// TestSandboxBlockContainerNestingSharedDerivationReachesUnplannedConfig proves
+// that SandboxConfig() (the path used when a block was never planned) resolves
+// the same defaults as ExecuteDuringPlan through the single shared helper.
+func TestSandboxBlockContainerNestingSharedDerivationReachesUnplannedConfig(t *testing.T) {
+	dockerImage := "docker:custom"
+	block := &SandboxBlock{
+		Runtime: "docker",
+		Image:   ptrString("ghcr.io/example/go:1.27"),
+		NestingBlocks: []ContainerNestingBlock{{
+			Image: &dockerImage,
+			ResourceBlocks: []ResourcesBlock{{
+				CPUs:   "3",
+				Memory: "6g",
+			}},
+		}},
+	}
+
+	cfg := block.SandboxConfig()
+	require.NotNil(t, cfg.ContainerNesting)
+	require.Equal(t, "docker", cfg.ContainerNesting.Runtime)
+	require.Equal(t, "docker:custom", cfg.ContainerNesting.Image)
+	require.True(t, cfg.ContainerNesting.Privileged)
+	require.Equal(t, DefaultNestingStartupTimeout, cfg.ContainerNesting.StartupTimeout)
+	require.NotNil(t, cfg.ContainerNesting.Resources)
+	require.Equal(t, "3", cfg.ContainerNesting.Resources.CPUs)
+	require.Equal(t, "6g", cfg.ContainerNesting.Resources.Memory)
+
+	// The unplanned path must not alias the block's own slices/pointers.
+	block.NestingBlocks[0].ResourceBlocks[0].CPUs = "9"
+	require.Equal(t, "3", cfg.ContainerNesting.Resources.CPUs)
+}
+
+// TestSandboxBlockContainerNestingPreservesDeclaredStringsVerbatim proves the
+// shared derivation helper never normalizes explicit container_nesting strings.
+// Whitespace therefore reaches Validate() unchanged and is rejected there
+// instead of being trimmed into an accepted, silently rewritten value.
+func TestSandboxBlockContainerNestingPreservesDeclaredStringsVerbatim(t *testing.T) {
+	image := " bad-image "
+	mirror := " https://mirror.example.com "
+	block := &SandboxBlock{
+		Runtime: "podman",
+		Image:   ptrString("ghcr.io/example/go:1.27"),
+		NestingBlocks: []ContainerNestingBlock{{
+			Image:          &image,
+			RegistryMirror: &mirror,
+		}},
+	}
+
+	derived, err := containerNestingSpec(block)
+	require.NoError(t, err)
+	require.Equal(t, " bad-image ", derived.Image)
+	require.Equal(t, " https://mirror.example.com ", derived.RegistryMirror)
+
+	require.ErrorContains(t, block.ExecuteDuringPlan(), "sandbox container_nesting image must not contain whitespace")
+	require.Nil(t, block.plannedConfig, "a rejected container_nesting must not be persisted")
+	require.Equal(t, cty.NilVal, block.planned)
+
+	runtimeName := " podman "
+	timeout := " 45s "
+	unplanned := &SandboxBlock{
+		Runtime: "podman",
+		Image:   ptrString("ghcr.io/example/go:1.27"),
+		NestingBlocks: []ContainerNestingBlock{{
+			Runtime:        &runtimeName,
+			StartupTimeout: &timeout,
+		}},
+	}
+	derived, err = containerNestingSpec(unplanned)
+	require.NoError(t, err)
+	require.Equal(t, " podman ", derived.Runtime)
+	require.Equal(t, " 45s ", derived.StartupTimeout)
+	require.ErrorContains(t, unplanned.ExecuteDuringPlan(), "sandbox container_nesting runtime must be podman or docker")
+	require.Nil(t, unplanned.plannedConfig)
 }

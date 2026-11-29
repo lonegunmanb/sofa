@@ -471,19 +471,58 @@ func encodeSandboxConfig(cfg sandboxspec.SandboxConfig) cty.Value {
 	if len(mounts) > 0 {
 		mountsVal = cty.ListVal(mounts)
 	}
-	resourcesVal := cty.NullVal(cty.Object(map[string]cty.Type{"cpus": cty.String, "memory": cty.String}))
-	if cfg.Resources != nil {
+	resourcesType := cty.Object(map[string]cty.Type{"cpus": cty.String, "memory": cty.String})
+	resourcesVal := encodeResourcesSpec(cfg.Resources)
+	return cty.ObjectVal(map[string]cty.Value{
+		"runtime":           cty.StringVal(cfg.Runtime),
+		"image":             cty.StringVal(cfg.Image),
+		"network":           cty.StringVal(cfg.Network),
+		"mounts":            mountsVal,
+		"resources":         resourcesVal,
+		"container_nesting": encodeContainerNesting(cfg.ContainerNesting, resourcesType),
+	})
+}
+
+// encodeResourcesSpec renders an optional resource block as a cty object or a
+// typed null so the plan schema stays stable whether resources are declared.
+func encodeResourcesSpec(resources *sandboxspec.ResourcesSpec) cty.Value {
+	nullVal := cty.NullVal(cty.Object(map[string]cty.Type{"cpus": cty.String, "memory": cty.String}))
+	if resources == nil {
+		return nullVal
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"cpus":   cty.StringVal(resources.CPUs),
+		"memory": cty.StringVal(resources.Memory),
+	})
+}
+
+// encodeContainerNesting serialises the resolved nested-engine contract into the
+// .sofaplan node config; a nil contract becomes a typed null.
+func encodeContainerNesting(nesting *sandboxspec.ContainerNestingSpec, resourcesType cty.Type) cty.Value {
+	if nesting == nil {
+		return cty.NullVal(cty.Object(map[string]cty.Type{
+			"runtime":         cty.String,
+			"image":           cty.String,
+			"privileged":      cty.Bool,
+			"startup_timeout": cty.String,
+			"registry_mirror": cty.String,
+			"resources":       resourcesType,
+		}))
+	}
+	resourcesVal := cty.NullVal(resourcesType)
+	if nesting.Resources != nil {
 		resourcesVal = cty.ObjectVal(map[string]cty.Value{
-			"cpus":   cty.StringVal(cfg.Resources.CPUs),
-			"memory": cty.StringVal(cfg.Resources.Memory),
+			"cpus":   cty.StringVal(nesting.Resources.CPUs),
+			"memory": cty.StringVal(nesting.Resources.Memory),
 		})
 	}
 	return cty.ObjectVal(map[string]cty.Value{
-		"runtime":   cty.StringVal(cfg.Runtime),
-		"image":     cty.StringVal(cfg.Image),
-		"network":   cty.StringVal(cfg.Network),
-		"mounts":    mountsVal,
-		"resources": resourcesVal,
+		"runtime":         cty.StringVal(nesting.Runtime),
+		"image":           cty.StringVal(nesting.Image),
+		"privileged":      cty.BoolVal(nesting.Privileged),
+		"startup_timeout": cty.StringVal(nesting.StartupTimeout),
+		"registry_mirror": cty.StringVal(nesting.RegistryMirror),
+		"resources":       resourcesVal,
 	})
 }
 

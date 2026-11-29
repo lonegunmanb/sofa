@@ -596,3 +596,111 @@ func writeExportHCL(t *testing.T, path, content string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(path, []byte(strings.TrimLeft(content, "\n")), 0o600))
 }
+
+func TestExportPlanContainerNestingRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeExportHCL(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+sandbox "nesting_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    runtime         = "docker"
+    image           = "docker:27-dind-rootless-custom"
+    privileged      = false
+    startup_timeout = "1m"
+    registry_mirror = "https://mirror.example.com"
+
+    resources {
+      cpus   = "2"
+      memory = "4g"
+    }
+  }
+}
+`)
+
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{Context: context.Background(), Directory: rootDir})
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	require.NoError(t, cfg.RunPlan())
+
+	exported, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	var sandboxConfig cty.Value
+	found := false
+	for _, n := range restored.Nodes() {
+		if n.Kind == "sandbox" && n.Address == "sandbox.nesting_env" {
+			sandboxConfig = n.Config
+			found = true
+			break
+		}
+	}
+	require.True(t, found, "sandbox.nesting_env must be present in the restored plan")
+
+	nesting := sandboxConfig.GetAttr("container_nesting")
+	require.False(t, nesting.IsNull())
+	require.Equal(t, cty.Object(map[string]cty.Type{
+		"runtime":         cty.String,
+		"image":           cty.String,
+		"privileged":      cty.Bool,
+		"startup_timeout": cty.String,
+		"registry_mirror": cty.String,
+		"resources":       cty.Object(map[string]cty.Type{"cpus": cty.String, "memory": cty.String}),
+	}), nesting.Type())
+	require.Equal(t, "docker", nesting.GetAttr("runtime").AsString())
+	require.Equal(t, "docker:27-dind-rootless-custom", nesting.GetAttr("image").AsString())
+	require.False(t, nesting.GetAttr("privileged").True())
+	require.Equal(t, "1m", nesting.GetAttr("startup_timeout").AsString())
+	require.Equal(t, "https://mirror.example.com", nesting.GetAttr("registry_mirror").AsString())
+	require.Equal(t, "2", nesting.GetAttr("resources").GetAttr("cpus").AsString())
+	require.Equal(t, "4g", nesting.GetAttr("resources").GetAttr("memory").AsString())
+}
+
+func TestExportPlanContainerNestingAbsentIsNull(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeExportHCL(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+sandbox "plain_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+`)
+
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{Context: context.Background(), Directory: rootDir})
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	require.NoError(t, cfg.RunPlan())
+
+	exported, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	for _, n := range restored.Nodes() {
+		if n.Kind != "sandbox" {
+			continue
+		}
+		nesting := n.Config.GetAttr("container_nesting")
+		require.True(t, nesting.IsNull())
+		require.True(t, nesting.Type().IsObjectType())
+		require.True(t, nesting.Type().HasAttribute("startup_timeout"))
+	}
+}

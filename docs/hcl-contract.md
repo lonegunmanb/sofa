@@ -123,6 +123,70 @@ harness "antigravity" {
 
 `runtime` 为容器 runtime（`podman` / `docker` / `nerdctl` / `kirk`）时，`image` 必填、非空且不含空白字符，`network` 默认 `"bridge"`。
 
+##### `sandbox { container_nesting { ... } }` 嵌套容器引擎契约
+
+`sandbox` 块至多声明 1 个可选 `container_nesting` 块，用于为 Workspace 内启动的隔离 Sidecar 声明嵌套容器引擎（sidecar 引擎本体由 Stage 5 后续切片实现，本切片只冻结 HCL 契约、计划序列化与系统提示词）。
+
+```hcl
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/lonegunmanb/sofa-go:1.27"
+
+  container_nesting {
+    runtime         = "docker"                     # 可选："podman"(默认) | "docker"
+    image           = "docker:27-dind-rootless"    # 可选：默认见下表
+    privileged      = false                        # 可选：默认 true
+    startup_timeout = "1m"                         # 可选：默认 "45s"，必须是 > 0 的 Go duration
+    registry_mirror = "https://mirror.example.com" # 可选：必须是绝对 http(s) URL
+
+    resources {
+      cpus   = "2"
+      memory = "4g"
+    }
+  }
+}
+```
+
+确定性的默认值推导（`internal/sandbox/spec` 单一纯函数实现，Plan 期与 `SandboxConfig()` 共用）：
+
+| 字段 | 省略时 | 说明 |
+| --- | --- | --- |
+| `runtime` | 外层 `runtime = "docker"` → `"docker"`；其余容器 runtime → `"podman"` | 内层仅允许 `"podman"` / `"docker"`，`nerdctl` 一律拒绝 |
+| `image` | 有效内层 runtime 为 `docker` → `docker:27-dind-rootless`；否则 `quay.io/podman/stable:v5.4` | 必须非空且不含任何 `unicode.IsSpace` 字符 |
+| `privileged` | `true` | 仅隔离 Sidecar 可 privileged |
+| `startup_timeout` | `"45s"` | `time.ParseDuration` 可解析且 `> 0` |
+
+显式书写的 `runtime` / `image` / `startup_timeout` / `registry_mirror` **按原样使用，不裁剪空白**：前后空白不会被 `TrimSpace` 悄悄规范化，而是由 `SandboxConfig.Validate()` 直接拒绝（例如 `image = " bad-image "` 报 `sandbox container_nesting image must not contain whitespace`，`registry_mirror = " https://mirror.example.com "` 报 `sandbox container_nesting registry_mirror must be a valid http(s) URL`）。只有省略字段才取默认值。
+
+兼容矩阵与 Plan 期拒绝（全部在 `sandbox` 块 `ExecuteDuringPlan` 阶段报错，`plan` 失败）：
+
+| 外层 `runtime` | `container_nesting` | 结果 |
+| --- | --- | --- |
+| `podman` / `docker` / `nerdctl` | 允许 | 通过 |
+| `kirk` | 拒绝 | `sandbox container_nesting is only supported with runtime podman, docker, or nerdctl (got "kirk")` |
+| `host` | 拒绝 | `sandbox container_nesting is only supported with runtime podman, docker, or nerdctl (got "host")` |
+
+即使 `runtime = "host"` 在 `ExecuteDuringPlan` 中先走宿主直跑分支，声明 `container_nesting` 仍以同一条消息拒绝。其余精确报错：
+
+| 场景 | 报错 |
+| --- | --- |
+| 超过 1 个 `container_nesting` 块 | `sandbox must have at most one container_nesting block` |
+| `container_nesting` 内超过 1 个 `resources` 块 | `sandbox container_nesting must have at most one resources block` |
+| 内层 `runtime` 非 `podman` / `docker` | `sandbox container_nesting runtime must be podman or docker` |
+| 内层 `image` 为空 | `sandbox container_nesting image is required` |
+| 内层 `image` 含空白字符 | `sandbox container_nesting image must not contain whitespace` |
+| `startup_timeout` 无法解析或 `<= 0` | `sandbox container_nesting startup_timeout must be a positive duration` |
+| `registry_mirror` 非绝对 http(s) URL | `sandbox container_nesting registry_mirror must be a valid http(s) URL` |
+| `registry_mirror` 含 `user:pass@` 用户信息 | `sandbox container_nesting registry_mirror must not include credentials` |
+
+`registry_mirror` 约束：`net/url.Parse` 必须成功，`Scheme` 仅为 `http` 或 `https`，`Host` 非空，不含空白字符，且**严禁**出现 userinfo（永不支持在 HCL 中明文硬编码镜像仓密码；凭证必须走 `env_refs` 等宿主注入通道）。
+
+嵌套 `resources` 复用与外层 `resources` 完全一致的 `cpus` / `memory` 校验（`cpus` 为正有限浮点数，`memory` 匹配容器内存尺寸模式），报错文本同外层（`sandbox resources cpus must be a positive number` / `sandbox resources memory must use a container memory size`）。
+
+权限不变量：Worker / Gatekeeper / QC 主容器**始终非特权**；只有隔离 Sidecar（承载嵌套 `podman` / `docker` 引擎）可以 `privileged = true`，且该特权边界不向主容器扩散。`container_nesting` 不进入 `sandbox.<name>.Value()` 的 `cty.ObjectVal` 形状（保持 `address` / `kind` / `name` / `runtime` / `image` / `network` 六个属性的稳定兼容），计划序列化通过 `SandboxConfig.ContainerNesting` 的 `container_nesting` 属性无损往返。
+
+`ContainerNesting != nil` 时，Work 与 QC 的系统提示词在运行时契约章节内自动注入确定性的嵌套引擎说明：预连接的 `unix:///.sofa/engine/engine.sock`（`podman` 模式 `CONTAINER_HOST` 与 `DOCKER_HOST` 同时指向；`docker` 模式仅 `DOCKER_HOST`）、`/workspace` 与 `/tmp` 与嵌套引擎共享、以及嵌套引擎内服务可在 `127.0.0.1:<port>` 直通；同时明确禁止 agent 自行启动常驻后台容器引擎守护进程。
+
 #### 3) `worker "<name>"`
 
 支持 `for_each`、`depends_on`、`precondition`。对外只读暴露 `.work_branch`、`.commit_sha`、`.result`（配置终止工具时）、`.artifact.<name>`。

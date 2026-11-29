@@ -3635,12 +3635,31 @@ func decodeSandboxFromPlanConfig(val cty.Value) (sandboxspec.SandboxConfig, erro
 		}
 	}
 	if resVal := getCtyAttr(val, "resources"); resVal != cty.NilVal && !resVal.IsNull() && resVal.IsKnown() && resVal.Type().IsObjectType() {
-		cfg.Resources = &sandboxspec.ResourcesSpec{
-			CPUs:   readCtyStringAttr(resVal, "cpus"),
-			Memory: readCtyStringAttr(resVal, "memory"),
+		cfg.Resources = decodeResourcesFromPlanConfig(resVal)
+	}
+	if nestingVal := getCtyAttr(val, "container_nesting"); nestingVal != cty.NilVal && !nestingVal.IsNull() && nestingVal.IsKnown() && nestingVal.Type().IsObjectType() {
+		nesting := &sandboxspec.ContainerNestingSpec{
+			Runtime:        readCtyStringAttr(nestingVal, "runtime"),
+			Image:          readCtyStringAttr(nestingVal, "image"),
+			StartupTimeout: readCtyStringAttr(nestingVal, "startup_timeout"),
+			RegistryMirror: readCtyStringAttr(nestingVal, "registry_mirror"),
 		}
+		if priv := getCtyAttr(nestingVal, "privileged"); priv != cty.NilVal && !priv.IsNull() && priv.IsKnown() && priv.Type().Equals(cty.Bool) {
+			nesting.Privileged = priv.True()
+		}
+		if resVal := getCtyAttr(nestingVal, "resources"); resVal != cty.NilVal && !resVal.IsNull() && resVal.IsKnown() && resVal.Type().IsObjectType() {
+			nesting.Resources = decodeResourcesFromPlanConfig(resVal)
+		}
+		cfg.ContainerNesting = nesting
 	}
 	return cfg, nil
+}
+
+func decodeResourcesFromPlanConfig(val cty.Value) *sandboxspec.ResourcesSpec {
+	return &sandboxspec.ResourcesSpec{
+		CPUs:   readCtyStringAttr(val, "cpus"),
+		Memory: readCtyStringAttr(val, "memory"),
+	}
 }
 
 func decodeHarnessFromPlanConfig(val cty.Value, fallbackName string) harnessspec.HarnessConfig {

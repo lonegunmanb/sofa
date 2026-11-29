@@ -8,6 +8,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -22,6 +23,10 @@ const (
 	hostImportsRoot   = ".sofa/imports"
 
 	agentEscalatedTrigger = "agent_escalated"
+
+	// nestedEngineSocketPath is the isolated nested container engine endpoint the
+	// isolation sidecar pre-connects before a Work or QC session starts.
+	nestedEngineSocketPath = "unix:///.sofa/engine/engine.sock"
 )
 
 // qcAuditSystemPrompt is the domain-level QC instruction rendered against the
@@ -97,21 +102,23 @@ func (l promptPathLayout) importPath(imported workerspec.ImportArtifact) string 
 // workRuntimeContractInput captures the host-owned runtime facts rendered into
 // each Work session's system prompt.
 type workRuntimeContractInput struct {
-	SandboxRuntime string
-	WorkingDir     string
-	WritablePaths  []string
-	Artifacts      map[string]workerspec.Artifact
-	Imports        map[string]workerspec.ImportArtifact
-	TerminateTool  string
-	Fallbacks      []workerspec.FallbackConfig
+	SandboxRuntime   string
+	WorkingDir       string
+	WritablePaths    []string
+	Artifacts        map[string]workerspec.Artifact
+	Imports          map[string]workerspec.ImportArtifact
+	TerminateTool    string
+	Fallbacks        []workerspec.FallbackConfig
+	ContainerNesting *sandboxspec.ContainerNestingSpec
 }
 
 // qcRuntimeContractInput captures the host-owned runtime facts rendered into
 // each QC session's system prompt.
 type qcRuntimeContractInput struct {
-	SandboxRuntime string
-	WorkingDir     string
-	Artifacts      map[string]workerspec.Artifact
+	SandboxRuntime   string
+	WorkingDir       string
+	Artifacts        map[string]workerspec.Artifact
+	ContainerNesting *sandboxspec.ContainerNestingSpec
 }
 
 // buildWorkRuntimeContractPrompt renders the host-owned runtime environment and
@@ -147,6 +154,11 @@ func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
 		}
 		b.WriteString("- You MUST NOT touch `.git/` or `.sofa/` control files even when they " +
 			"appear to match an allowed glob.\n")
+	}
+
+	if section := renderContainerNestingSection(layout, in.ContainerNesting); section != "" {
+		b.WriteString("\n")
+		b.WriteString(section)
 	}
 
 	if imports := sortedImports(in.Imports); len(imports) > 0 {
@@ -205,6 +217,11 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 	b.WriteString("- Do not modify any workspace or artifact file and never run Git write commands. " +
 		"Use `git status` and `git diff` to inspect the delivered changes.\n")
 
+	if section := renderContainerNestingSection(layout, in.ContainerNesting); section != "" {
+		b.WriteString("\n")
+		b.WriteString(section)
+	}
+
 	if arts := sortedArtifacts(in.Artifacts); len(arts) > 0 {
 		b.WriteString("\n### Artifacts under review\n")
 		for _, art := range arts {
@@ -219,6 +236,30 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 		"`revise` requires at least one open issue.\n", session.ToolSofaQCSubmitVerdict)
 
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// renderContainerNestingSection renders the deterministic nested-engine contract
+// shared by the Work and QC prompts. A nil contract renders nothing so prompts
+// stay byte-identical for sandboxes without container_nesting.
+func renderContainerNestingSection(layout promptPathLayout, nesting *sandboxspec.ContainerNestingSpec) string {
+	if nesting == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString("### Nested Container Engine (container_nesting)\n")
+	fmt.Fprintf(&b, "- An isolated nested container engine (runtime `%s`, image `%s`) is pre-connected; "+
+		"do NOT start a long-running background engine daemon yourself.\n",
+		strings.TrimSpace(nesting.Runtime), strings.TrimSpace(nesting.Image))
+	if strings.TrimSpace(nesting.Runtime) == "docker" {
+		fmt.Fprintf(&b, "- `DOCKER_HOST=%s` is pre-set; the `docker` CLI is usable.\n", nestedEngineSocketPath)
+	} else {
+		fmt.Fprintf(&b, "- `CONTAINER_HOST=%s` and `DOCKER_HOST=%s` are pre-set; "+
+			"the `podman` and `docker` CLIs are usable.\n", nestedEngineSocketPath, nestedEngineSocketPath)
+	}
+	fmt.Fprintf(&b, "- `%s` and `/tmp` are shared with the nested engine, so paths under them resolve "+
+		"identically inside nested containers.\n", layout.workingDir)
+	b.WriteString("- Services started inside the nested engine are reachable at `127.0.0.1:<port>`.\n")
+	return b.String()
 }
 
 // composeWorkSystemPrompt assembles the final Work system prompt in the frozen

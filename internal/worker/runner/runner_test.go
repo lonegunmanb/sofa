@@ -769,6 +769,97 @@ func TestWorkerRunnerAutoInjectsCustomTerminateToolIntoWorkPrompt(t *testing.T) 
 	assert.Contains(t, captured.SystemPrompt, "/.sofa/artifacts/summary.md")
 }
 
+func TestWorkerRunnerInjectsContainerNestingIntoWorkAndQCPrompts(t *testing.T) {
+	ctx := context.Background()
+	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	artSvc := artifact.NewService(blobStore, artifact.ServiceOptions{})
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+	require.NoError(t, err)
+	fakeGit := newFakeGitAdapter(shaBase)
+	fakeGit.nextCommitSHAs = []string{shaCkpt1}
+
+	var workPrompt, qcPrompt string
+	launcher := &scriptedSessionLauncher{
+		openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+			func(_ string, req runner.SessionLaunchRequest) harnessruntime.Opener {
+				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+					workPrompt = cfg.SystemPrompt
+					return &scriptedSession{id: "w-nesting", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+						require.NoError(t, os.WriteFile(filepath.Join(req.MountLayout.ArtifactsDir, "summary.md"), []byte("ok"), 0o644))
+						invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
+						return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+					}}, nil
+				}}
+			},
+			func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+					qcPrompt = cfg.SystemPrompt
+					return &scriptedSession{id: "qc-nesting", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+						invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{"decision": "pass", "summary": "ok"})
+						return harnessruntime.TurnSummary{FinalContent: "ok"}, nil
+					}}, nil
+				}}
+			},
+		},
+	}
+
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane: cp, GitAdapter: fakeGit, BlobStore: blobStore,
+		ArtifactSvc: artSvc, SandboxEngine: &mockSandboxEngine{}, SessionLauncher: launcher,
+	})
+	require.NoError(t, err)
+
+	sandboxes := testSandboxes()
+	workSandbox := sandboxes["sandbox.work"]
+	workSandbox.ContainerNesting = &sandboxspec.ContainerNestingSpec{
+		Runtime:        "podman",
+		Image:          sandboxspec.DefaultNestedPodmanImage,
+		Privileged:     true,
+		StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+	}
+	sandboxes["sandbox.work"] = workSandbox
+	qcSandbox := sandboxes["sandbox.qc"]
+	qcSandbox.ContainerNesting = &sandboxspec.ContainerNestingSpec{
+		Runtime:        "docker",
+		Image:          sandboxspec.DefaultNestedDockerImage,
+		Privileged:     true,
+		StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+	}
+	sandboxes["sandbox.qc"] = qcSandbox
+
+	outcome, err := r.Run(ctx, runner.NodeExecutionRequest{
+		RunID: "run-nesting", NodeAddr: "worker.impl", Epoch: 1,
+		RepoURL: "https://github.com/acme/repo.git", BasedSource: "main", BaseSHA: shaBase,
+		Sandboxes: sandboxes, Harnesses: testHarnesses(), ModelProviders: testProviders(),
+		Worker: workerspec.Config{
+			Sandbox: baseSandboxRef("work"), Harness: baseHarnessRef("copilot"),
+			ModelProvider: baseProviderRef("openai"), Model: "gpt-5",
+			SystemPrompt: cty.StringVal("domain guidance only"), Prompt: cty.StringVal("go"),
+			Artifacts: map[string]workerspec.Artifact{
+				"summary": {Name: "summary", Type: "file", Path: "summary.md", Required: true},
+			},
+			QC: &workerspec.QCConfig{
+				Sandbox:     baseSandboxRef("qc"),
+				Criteria:    cty.MapVal(map[string]cty.Value{"c": cty.StringVal("ok")}),
+				MaxQCRounds: 1,
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusSucceeded, outcome.Status)
+
+	assert.Contains(t, workPrompt, "### Nested Container Engine (container_nesting)")
+	assert.Contains(t, workPrompt, "CONTAINER_HOST=unix:///.sofa/engine/engine.sock")
+	assert.Contains(t, workPrompt, "DOCKER_HOST=unix:///.sofa/engine/engine.sock")
+	assert.Contains(t, workPrompt, "`"+sandboxruntime.DefaultContainerWorkingDir+"` and `/tmp` are shared with the nested engine")
+
+	assert.Contains(t, qcPrompt, "## Read-Only Audit Environment")
+	assert.Contains(t, qcPrompt, "### Nested Container Engine (container_nesting)")
+	assert.Contains(t, qcPrompt, "DOCKER_HOST=unix:///.sofa/engine/engine.sock")
+	assert.NotContains(t, qcPrompt, "CONTAINER_HOST")
+}
+
 func TestWorkerRunnerInjectsStagedNodeImportsIntoWorkPrompt(t *testing.T) {
 	ctx := context.Background()
 	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
