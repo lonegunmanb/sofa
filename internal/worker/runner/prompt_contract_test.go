@@ -76,7 +76,7 @@ func TestBuildWorkRuntimeContractPromptExplicitEmptyWritablePaths(t *testing.T) 
 
 	// An explicitly empty (non-nil) writable_paths set mounts /workspace read-only and
 	// forbids every workspace write unless it is a declared output artifact.
-	assert.Contains(t, prompt, "workspace writes are forbidden")
+	assert.Contains(t, prompt, "Workspace writes are forbidden")
 	assert.Contains(t, prompt, "do NOT create, modify, or delete any workspace file")
 	assert.Contains(t, prompt, ".git/")
 	assert.Contains(t, prompt, ".sofa/")
@@ -91,7 +91,7 @@ func TestBuildWorkRuntimeContractPromptExplicitEmptyWritablePaths(t *testing.T) 
 		WritablePaths:  []string{"   ", "\t"},
 		TerminateTool:  "sofa_complete_work",
 	})
-	assert.Contains(t, blankGlobs, "workspace writes are forbidden")
+	assert.Contains(t, blankGlobs, "Workspace writes are forbidden")
 	assert.NotContains(t, blankGlobs, "ordinary workspace files")
 
 	// A nil (unset) writable_paths set keeps ordinary workspace edits legal.
@@ -101,7 +101,7 @@ func TestBuildWorkRuntimeContractPromptExplicitEmptyWritablePaths(t *testing.T) 
 		TerminateTool:  "sofa_complete_work",
 	})
 	assert.Contains(t, nilGlobs, "ordinary workspace files")
-	assert.NotContains(t, nilGlobs, "workspace writes are forbidden")
+	assert.NotContains(t, nilGlobs, "Workspace writes are forbidden")
 }
 
 func TestBuildWorkRuntimeContractPromptArtifactBooleanFlags(t *testing.T) {
