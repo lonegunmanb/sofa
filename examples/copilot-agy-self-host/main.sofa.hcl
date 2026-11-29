@@ -183,7 +183,7 @@ dynamic_worker "implement_slices" {
         }
 
         criteria = {
-          spec_and_contracts = "Inspect ${artifact("summary").path} and git status/diff first; verify every change matches AGENTS.md, the active feature spec under specs/, and frozen contracts line by line."
+          spec_and_contracts = "Inspect ${artifact("summary").path} and git status/diff first; verify every change matches AGENTS.md, the active feature spec under specs/, and frozen contracts line by line. Note: in sofa self-hosting, the sofa host owns git commits, checkpoint squashing, and remote pushes — do NOT require in-container git commit/push or single-commit history as a QC blocker."
           tdd_and_tests      = "Verify tests cover every new behavior and edge case without skipped assertions or mocked-away invariants."
           code_quality_scope = "Verify clean, minimal, idiomatic Go code with no out-of-scope edits, clean formatting, and an accurate ${artifact("summary").path} artifact."
         }
