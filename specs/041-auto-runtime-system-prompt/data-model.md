@@ -29,7 +29,7 @@ Both the QC lead audit sentence (`Perform an independent, read-only quality cont
 | Input      | Semantics |
 |------------|-----------|
 | `declared` | HCL `import_artifact` metadata (`Name`, `Desc`, `Path`); wins on name collision. |
-| `staged`   | `NodeExecutionRequest.Imports` staging requests; an entry whose `Name` (falling back to `RelPath`) is absent from `declared` is synthesized as `ImportArtifact{Name, Path: RelPath}`. |
+| `staged`   | `NodeExecutionRequest.Imports` staging requests; an entry whose `Name` (falling back to `RelPath`) is absent from `declared` is synthesized as `ImportArtifact{Name, Path: RelPath}`. A blank `Name` MUST fall back to `RelPath` (covered by `TestMergeImportArtifactsStagedEmptyNameFallsBackToRelPath`); only a request with neither is skipped. |
 
 ## `promptPathLayout`
 

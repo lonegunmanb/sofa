@@ -79,3 +79,19 @@
 - [x] T032 Run `gofmt -l .`, `go vet ./...`, and `go test ./... -count=1`; all green.
 - [x] T033 Update `/.sofa/artifacts/summary.md` with the enforcement-aligned semantics and the new boundary tests.
 - [x] T034 List every delivered Slice 041 file in the summary's "Files changed" inventory (QC-003), matching `git diff --name-only 6bf9c27..HEAD`: both runner files, all five test files incl. `internal/planner/writable_paths_boundary_test.go`, and the four spec artifacts.
+
+## Phase 9: QC Round 3 Revision — Regression Coverage for the Staged-Import Name Fallback
+
+**QC context**: QC-004 (`tdd_and_tests`) found the FR-008 fallback from a blank staged `ImportRequest.Name` to `RelPath` had no regression test; runner-package coverage confirmed `prompt_contract.go` line 270 was never executed. Resolution: add focused coverage only — production behavior is already correct and unchanged.
+
+### Red Phase
+
+- [x] T035 [US1] Add `TestMergeImportArtifactsStagedEmptyNameFallsBackToRelPath` in `internal/worker/runner/prompt_contract_test.go` (white-box `package runner`): staged `{Name: "", RelPath: "staged/only"}`, `{Name: "   ", RelPath: "staged/blank-name"}`, and `{Name: "", RelPath: ""}` merge to exactly the two RelPath-keyed entries with `Name == Path == RelPath`, the degenerate request is skipped, and both fallback lines render in the Work contract. Mutation check (replacing the fallback assignment with `_ =`) confirmed the test fails, proving it guards the uncovered branch.
+
+### Green Phase
+
+- [x] T036 [Docs] Record the blank-`Name` → `RelPath` MUST and its regression test in `contracts/prompt-contract.md` and `data-model.md`; update `/.sofa/artifacts/summary.md` and keep the "Files changed" inventory at the exact 11-file `git diff --name-only 6bf9c27..HEAD` set.
+
+### Verification
+
+- [x] T037 Run `gofmt -l .`, `go vet ./...`, `go test ./... -count=1`, and `go test ./examples/... -count=1`; all green. Coverage now reports `prompt_contract.go:270` executed.
