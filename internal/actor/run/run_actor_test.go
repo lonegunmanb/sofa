@@ -1,6 +1,7 @@
 package run_test
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -17,7 +18,15 @@ func dynamicInstanceAddr(key string) string {
 
 func startDynamicWorkerRun(t *testing.T, runID, dynConfig, entries string) *runHarness {
 	t.Helper()
+	return startDynamicWorkerRunWith(t, runID, dynConfig, entries, nil)
+}
+
+func startDynamicWorkerRunWith(t *testing.T, runID, dynConfig, entries string, configure func(*runHarness)) *runHarness {
+	t.Helper()
 	h := newRunHarness(t, runID)
+	if configure != nil {
+		configure(h)
+	}
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
 		"main.sofa.hcl": `
 source "project" {
@@ -216,4 +225,242 @@ func TestRunActor_DynamicWorkerWithoutParallelismKeepsUnboundedFanOut(t *testing
 	for _, k := range []string{"k1", "k2", "k3", "k4", "k5"} {
 		requireNodeStatus(t, h, k, node.StatusRunning)
 	}
+}
+
+const runActorStateKeyForTest = "run_actor_v1"
+
+func persistedRunStateRaw(t *testing.T, h *runHarness) []byte {
+	t.Helper()
+	h.runSM.mu.Lock()
+	defer h.runSM.mu.Unlock()
+	raw, ok := h.runSM.persisted[runActorStateKeyForTest]
+	require.True(t, ok, "run_actor_v1 state must be persisted")
+	return append([]byte(nil), raw...)
+}
+
+func setPersistedRunStateRaw(t *testing.T, h *runHarness, raw []byte) {
+	t.Helper()
+	h.runSM.mu.Lock()
+	defer h.runSM.mu.Unlock()
+	h.runSM.persisted[runActorStateKeyForTest] = append([]byte(nil), raw...)
+}
+
+type persistedNodeSnapshot struct {
+	Kind        string `json:"kind"`
+	Parallelism *int   `json:"parallelism"`
+}
+
+func persistedNodes(t *testing.T, h *runHarness) map[string]persistedNodeSnapshot {
+	t.Helper()
+	var state struct {
+		Nodes map[string]persistedNodeSnapshot `json:"nodes"`
+	}
+	require.NoError(t, json.Unmarshal(persistedRunStateRaw(t, h), &state))
+	return state.Nodes
+}
+
+func startCalls(t *testing.T, h *runHarness, canonAddr string) int {
+	t.Helper()
+	return h.nodeCtrl.snapshot(h.runID, canonAddr).startCalls
+}
+
+func TestRunActor_DynamicWorkerParallelismPersistedAndReacquiredAfterColdActivation(t *testing.T) {
+	t.Parallel()
+	h := startDynamicWorkerRun(t, "run-dyn-par-persist", "  parallelism = 2", `
+    k1 = "1"
+    k2 = "2"
+    k3 = "3"
+  `)
+	parent := "dynamic_worker.checks"
+
+	nodes := persistedNodes(t, h)
+	require.Contains(t, nodes, parent)
+	require.NotNil(t, nodes[parent].Parallelism, "parent dynamic_worker must persist its configured parallelism")
+	assert.Equal(t, 2, *nodes[parent].Parallelism)
+	for _, k := range []string{"k1", "k2", "k3"} {
+		assert.Nil(t, nodes[dynamicInstanceAddr(k)].Parallelism, "instances %s must not persist a parallelism limit", k)
+	}
+
+	// Simulate a record persisted before the parallelism field existed.
+	var doc map[string]any
+	require.NoError(t, json.Unmarshal(persistedRunStateRaw(t, h), &doc))
+	nodesDoc, ok := doc["nodes"].(map[string]any)
+	require.True(t, ok)
+	parentDoc, ok := nodesDoc[parent].(map[string]any)
+	require.True(t, ok)
+	delete(parentDoc, "parallelism")
+	legacyRaw, err := json.Marshal(doc)
+	require.NoError(t, err)
+	setPersistedRunStateRaw(t, h, legacyRaw)
+	assert.Nil(t, persistedNodes(t, h)[parent].Parallelism)
+
+	// Cold activation must re-acquire the planned value and keep enforcing it.
+	h.rebuildColdRunActor(t)
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "cold_activation"})
+	require.NoError(t, err)
+
+	nodes = persistedNodes(t, h)
+	require.NotNil(t, nodes[parent].Parallelism, "reconciliation must re-acquire the planned parallelism")
+	assert.Equal(t, 2, *nodes[parent].Parallelism)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k1")))
+	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k2")))
+	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")))
+}
+
+func TestRunActor_DynamicWorkerSerialPrecedesLargerParallelism(t *testing.T) {
+	t.Parallel()
+	h := startDynamicWorkerRun(t, "run-dyn-serial", "  serial = true\n  parallelism = 3", `
+    k1 = "1"
+    k2 = "2"
+    k3 = "3"
+  `)
+
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusPending)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k1")))
+	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k2")))
+
+	h.completeNode(t, dynamicInstanceAddr("k1"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k1")), shaW1, nil)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k2")))
+	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")))
+}
+
+func TestRunActor_DynamicWorkerQueuedSlotSiblingsHoldSlotsAcrossReconciles(t *testing.T) {
+	t.Parallel()
+	h := startDynamicWorkerRunWith(t, "run-dyn-par-queued", "  parallelism = 2", `
+    k1 = "1"
+    k2 = "2"
+    k3 = "3"
+  `, func(h *runHarness) {
+		h.nodeCtrl.mu.Lock()
+		h.nodeCtrl.startStatus = node.StatusQueuedSlot
+		h.nodeCtrl.mu.Unlock()
+	})
+
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusQueuedSlot)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusQueuedSlot)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k1")))
+	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k2")))
+	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")))
+
+	// QUEUED_SLOT siblings keep occupying both slots across repeated reconciles.
+	for i := 0; i < 2; i++ {
+		_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "queued_slot_probe"})
+		require.NoError(t, err)
+	}
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")), "queued slot siblings must not be oversubscribed")
+
+	// Promoting a sibling to RUNNING does not free a slot.
+	sendNodeStatusEvent(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
+	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "running_probe"})
+	require.NoError(t, err)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")))
+
+	// Completing k2 frees one slot and dispatches k3 exactly once.
+	h.completeNode(t, dynamicInstanceAddr("k2"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k2")), shaW2, nil)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusQueuedSlot)
+	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k3")))
+}
+
+func TestRunActor_DynamicWorkerFallbackTriggeredReappliesLimitAndRefills(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-dyn-par-fallback")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "discover" {
+  based_source  = source.project.branch
+  model         = "gpt-5"
+  system_prompt = "Discover"
+}
+
+dynamic_worker "checks" {
+  parallelism = 2
+
+  dynamic "worker" {
+    for_each = tomap({ k1 = "1", k2 = "2", k3 = "3" })
+    iterator = item
+    content {
+      based_source  = worker.discover.work_branch
+      model         = "gpt-5"
+      system_prompt = "Check ${item.key}"
+
+      fallback "rework" {
+        on          = ["gatekeeper_exhausted"]
+        target      = worker.discover
+        max_reworks = 1
+      }
+    }
+  }
+}
+`,
+	})
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	discoverBranch := git.WorkBranchName(h.runID, "worker.discover")
+	h.completeNode(t, "worker.discover", discoverBranch, shaW1, nil)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+
+	// A sibling fallback must cascade to the ancestor and re-apply the configured limit.
+	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:    h.runID,
+		NodeAddr: dynamicInstanceAddr("k1"),
+		Epoch:    1,
+		Status:   node.StatusFallbackTriggered,
+		Outcome: &runner.NodeOutcome{
+			Status:         runner.StatusFallbackTriggered,
+			FallbackName:   "rework",
+			FallbackTarget: "worker.discover",
+			FallbackReason: "gatekeeper_exhausted",
+		},
+		OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+
+	discoverRec := h.nodeCtrl.snapshot(h.runID, "worker.discover")
+	assert.Equal(t, uint64(2), discoverRec.epoch)
+	assert.Equal(t, node.StatusRunning, discoverRec.status)
+	require.Len(t, discoverRec.advanceCalls, 1)
+	requireRunNodeStatus(t, h, "dynamic_worker.checks", node.StatusPending)
+
+	h.completeNode(t, "worker.discover", discoverBranch, shaW2, nil)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
+	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k1")))
+	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k2")))
+	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")))
+
+	h.completeNode(t, dynamicInstanceAddr("k2"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k2")), shaW3, nil)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
+	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusRunning)
+	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k3")))
 }

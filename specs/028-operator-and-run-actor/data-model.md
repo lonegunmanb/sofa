@@ -33,6 +33,7 @@
   - `Artifacts []artifact.PublishedArtifact`
   - `MergedIntoSharedBranch bool`
   - Dynamic expansion state (persisted once): `DynamicExpanded bool`, `DynamicKeys []string`, `DynamicElements map[string]WireValue` (preserving `golden.SensitiveMark` paths)
+  - Dynamic dispatch limit (parent `dynamic_worker` records only): `Parallelism *int` serialized as `"parallelism"` (`omitempty`). It is set from the planned `.sofaplan` node attribute by reconciliation whenever the persisted value is absent or differs from the planned positive value; absent or non-positive planned values leave it `nil`, which preserves unbounded fan-out. Records persisted before this field existed simply decode with `Parallelism == nil` and re-acquire the planned value on the next reconciliation.
   - Merge tracking state: `TargetBranch`, `SharedTargetBranch`, `LatestTargetSHA`, `ExpectedSources []string`, `SourcesKnown bool`, `EnqueuedSources map[string]string` (source canonAddr -> `"ENQUEUED"`/`"MERGED"`), `ReworkCounts map[string]int`
   - Module tracking state: `BoundInputs map[string]WireValue`, `ModuleOutputs map[string]EvaluatedOutput`
   - Fallback tracking: `FallbackCounts map[string]int`, `PendingFallbackReason string`, `PendingFallbackArtifacts []artifact.PublishedArtifact`
