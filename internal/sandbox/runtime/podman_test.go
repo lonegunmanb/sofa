@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -289,6 +290,147 @@ func TestBuildRunArgsMatrixAndGuards(t *testing.T) {
 			HandshakeEnv:     []string{forbidden},
 		})
 		require.Error(t, err, "expected HandshakeEnv %q to be rejected", forbidden)
+	}
+}
+
+// Issue #4: podman run defaults to --http-proxy=true, forwarding host proxy variables
+// rewritten to http://_gateway:<port>, which is unresolvable inside Linux containers.
+func TestBuildRunArgsDisablesPodmanHTTPProxyInjection(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+
+	modes := []struct {
+		name   string
+		layout runtime.SessionMountLayout
+	}{
+		{
+			name: "work",
+			layout: runtime.SessionMountLayout{
+				Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+				HostOS:           "windows",
+				ForAgentSession:  true,
+				HostWorkspaceDir: ws,
+			},
+		},
+		{
+			name: "qc",
+			layout: runtime.SessionMountLayout{
+				Sandbox:           sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+				HostOS:            "windows",
+				ForAgentSession:   true,
+				HostWorkspaceDir:  ws,
+				ReadOnlyWorkspace: true,
+			},
+		},
+		{
+			name: "gatekeeper",
+			layout: runtime.SessionMountLayout{
+				Sandbox:           sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+				HostOS:            "windows",
+				ForAgentSession:   false,
+				Entrypoint:        "sh",
+				Args:              []string{"-c", "go test ./..."},
+				HostWorkspaceDir:  ws,
+				ReadOnlyArtifacts: true,
+			},
+		},
+		{
+			name: "external_tool",
+			layout: runtime.SessionMountLayout{
+				Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+				HostOS:           "linux",
+				ForAgentSession:  true,
+				Detached:         true,
+				Args:             []string{"sleep", "30"},
+				HostWorkspaceDir: ws,
+			},
+		},
+	}
+
+	for _, mode := range modes {
+		mode := mode
+		t.Run(mode.name, func(t *testing.T) {
+			t.Parallel()
+
+			args, err := runtime.BuildRunArgs(mode.layout)
+			require.NoError(t, err)
+
+			imageIdx := slices.Index(args, "alpine:latest")
+			require.NotEqual(t, -1, imageIdx, "image must be present in %v", args)
+
+			var flagIdx []int
+			for i, arg := range args {
+				if arg == "--http-proxy=false" {
+					flagIdx = append(flagIdx, i)
+				}
+			}
+			require.Len(t, flagIdx, 1, "expected exactly one --http-proxy=false in %v", args)
+			assert.Less(t, flagIdx[0], imageIdx, "--http-proxy=false must precede the image argument")
+		})
+	}
+
+	// Explicit HCL-driven proxy env entries must survive verbatim alongside the injected flag.
+	explicitEnv := []string{
+		"HTTP_PROXY=http://proxy.example:8080",
+		"HTTPS_PROXY=https://proxy.example:8443",
+		"NO_PROXY=localhost,127.0.0.1,.internal",
+		"http_proxy=http://proxy.example:8080",
+	}
+	args, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostOS:           "windows",
+		ForAgentSession:  true,
+		HostWorkspaceDir: ws,
+		Env:              explicitEnv,
+	})
+	require.NoError(t, err)
+	assert.Contains(t, args, "--http-proxy=false")
+	assert.Equal(t, []string{
+		"HOME=/tmp/sofa-home",
+		"TMPDIR=/tmp",
+		"GIT_OPTIONAL_LOCKS=0",
+		"HTTP_PROXY=http://proxy.example:8080",
+		"HTTPS_PROXY=https://proxy.example:8443",
+		"NO_PROXY=localhost,127.0.0.1,.internal",
+		"http_proxy=http://proxy.example:8080",
+	}, collectFlagValues(args, "-e"))
+
+	// BuildRunArgs never synthesizes proxy env vars on its own.
+	bareArgs, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostOS:           "windows",
+		ForAgentSession:  true,
+		HostWorkspaceDir: ws,
+	})
+	require.NoError(t, err)
+	for _, entry := range collectFlagValues(bareArgs, "-e") {
+		key, _, _ := strings.Cut(entry, "=")
+		assert.NotContains(t, strings.ToUpper(key), "PROXY", "unexpected auto-injected proxy env %q", entry)
+	}
+
+	// Malformed explicit env entries are rejected.
+	for _, bad := range []string{"NO_EQUALS", "=empty-key", ""} {
+		_, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
+			Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+			HostOS:           "windows",
+			ForAgentSession:  true,
+			HostWorkspaceDir: ws,
+			Env:              []string{bad},
+		})
+		require.Error(t, err, "expected Env %q to be rejected", bad)
+	}
+
+	// The Podman-specific flag must not leak into other container runtimes.
+	for _, runtimeName := range []string{"docker", "nerdctl"} {
+		otherArgs, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
+			Sandbox:          sandboxspec.SandboxConfig{Runtime: runtimeName, Image: "alpine:latest", Network: "bridge"},
+			HostOS:           "linux",
+			ForAgentSession:  true,
+			HostWorkspaceDir: ws,
+		})
+		require.NoError(t, err)
+		assert.NotContains(t, otherArgs, "--http-proxy=false", runtimeName)
 	}
 }
 
