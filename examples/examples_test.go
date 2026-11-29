@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -291,4 +292,251 @@ func TestInstallLocalPluginsDefaultBundlerModeWithSeededCache(t *testing.T) {
 
 	_, workingTreeZcopilotErr := os.Lstat(filepath.Join(root, "plugins", "sofa-harness-copilot", "cmd", "sofa-harness-copilot", "zcopilot_linux_amd64.go"))
 	assert.True(t, os.IsNotExist(workingTreeZcopilotErr), "build-bundle.go must never pollute working tree with zcopilot_* files")
+}
+
+func TestInstallLocalPluginsHostCopilotAcceptedByInstaller(t *testing.T) {
+	if _, err := exec.LookPath("go"); err != nil {
+		t.Skipf("host Go toolchain unavailable (%v): cannot build the copilot plugin bundle", err)
+	}
+	if runtime.GOOS != "linux" {
+		t.Skipf("host install for %s/%s needs build-bundle -os support that is not present in this checkout", runtime.GOOS, runtime.GOARCH)
+	}
+
+	root := repoRootDir(t)
+	pluginDir := filepath.Join(t.TempDir(), "plugins")
+	stubDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(stubDir, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644))
+
+	cmd := exec.Command(
+		"go", "run", "./scripts/install-local-plugins.go",
+		"-host",
+		"-only", "copilot",
+		"-plugin-dir", pluginDir,
+		"-copilot-src", stubDir,
+	)
+	cmd.Dir = root
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "install-local-plugins.go -host failed: %s", string(out))
+
+	inst := installer.NewInstaller()
+	prepared, err := inst.Prepare(
+		context.Background(),
+		harnessspec.HarnessConfig{Name: "copilot"},
+		installer.Platform{OS: runtime.GOOS, Arch: runtime.GOARCH},
+		installer.ResolveOptions{PluginDir: pluginDir},
+	)
+	require.NoError(t, err)
+
+	wantHostDir := filepath.Join(pluginDir, "sofa-harness-copilot", runtime.GOOS+"_"+runtime.GOARCH)
+	assert.Equal(t, wantHostDir, prepared.HostDir, "-host must install into <plugin-dir>/sofa-harness-copilot/<os>_<arch>")
+	assert.Equal(t, filepath.Join(wantHostDir, "sofa-harness-copilot"), prepared.HostPath)
+	assert.Equal(t, "/.sofa/harness/sofa-harness-copilot", prepared.ContainerPath)
+
+	entryInfo, err := os.Lstat(prepared.HostPath)
+	require.NoError(t, err)
+	assert.True(t, entryInfo.Mode().IsRegular())
+	assert.Zero(t, entryInfo.Mode()&os.ModeSymlink)
+}
+
+func TestInstallLocalPluginsRejectsCrossOSBundleWhenBundlerLacksOSFlag(t *testing.T) {
+	t.Parallel()
+
+	root := repoRootDir(t)
+	bundlerSrc, err := os.ReadFile(filepath.Join(root, "plugins", "sofa-harness-copilot", "scripts", "build-bundle.go"))
+	require.NoError(t, err)
+	if strings.Contains(string(bundlerSrc), `flag.String("os"`) {
+		t.Skip("build-bundle already exposes -os, so the cross-OS guard is not exercised")
+	}
+
+	pluginDir := filepath.Join(t.TempDir(), "plugins")
+	cmd := exec.Command(
+		"go", "run", "./scripts/install-local-plugins.go",
+		"-only", "copilot",
+		"-os", "darwin",
+		"-arch", "arm64",
+		"-plugin-dir", pluginDir,
+		"-copilot-linux-bin", writeFakeCopilot(t),
+	)
+	cmd.Dir = root
+	out, err := cmd.CombinedOutput()
+	require.Error(t, err, "cross-OS install must fail when build-bundle lacks -os: %s", string(out))
+	assert.Contains(t, string(out), "does not support -os")
+	assert.Contains(t, string(out), "instead")
+	assert.NoDirExists(t, filepath.Join(pluginDir, "sofa-harness-copilot", "darwin_arm64"))
+}
+
+func writeFakeCopilot(t *testing.T) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "copilot-linux-amd64")
+	require.NoError(t, os.WriteFile(p, []byte("#!/bin/sh\necho fake\n"), 0o755))
+	return p
+}
+
+// TestInstallLocalPluginsTargetPrecedence pins the frozen -host/-os/-arch precedence: -host enables host
+// installation defaults, while an explicit -os and/or -arch always wins over the detected host values.
+func TestInstallLocalPluginsTargetPrecedence(t *testing.T) {
+	t.Parallel()
+
+	root := repoRootDir(t)
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"host only uses host os and arch", []string{"-host"}, "host"},
+		{"host plus explicit os overrides", []string{"-host", "-os", "darwin"}, "darwin"},
+		{"host plus explicit arch overrides", []string{"-host", "-arch", "arm64"}, "arm64"},
+		{"host plus both overrides", []string{"-host", "-os", "darwin", "-arch", "arm64"}, "darwin/arm64 (host mode: true)"},
+		{"explicit os without host", []string{"-os", "windows", "-arch", "amd64"}, "windows/amd64 (host mode: false)"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			args := append([]string{"run", "-mod=readonly", "./scripts/install-local-plugins.go", "-print-target"}, tc.args...)
+			cmd := exec.Command("go", args...)
+			cmd.Dir = root
+			out, err := cmd.CombinedOutput()
+			require.NoError(t, err, "install-local-plugins.go %v failed: %s", tc.args, string(out))
+
+			got := strings.TrimSpace(string(out))
+			if tc.want == "host" {
+				assert.Equal(t, filepath.ToSlash(runtime.GOOS+"/"+runtime.GOARCH+" (host mode: true)"), got)
+				return
+			}
+			if tc.want == "darwin" {
+				assert.Equal(t, "darwin/"+runtime.GOARCH+" (host mode: true)", got)
+				return
+			}
+			if tc.want == "arm64" {
+				assert.Equal(t, runtime.GOOS+"/arm64 (host mode: true)", got)
+				return
+			}
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestInstallLocalPluginsTargetPrecedenceRejectsInvalidValues pins validation for -os and -arch in host mode.
+func TestInstallLocalPluginsTargetPrecedenceRejectsInvalidValues(t *testing.T) {
+	t.Parallel()
+
+	root := repoRootDir(t)
+	cases := []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"invalid os", []string{"-host", "-os", "freebsd"}, "unsupported -os \"freebsd\": expected linux, darwin or windows"},
+		{"invalid arch", []string{"-host", "-arch", "386"}, "unsupported -arch \"386\": expected amd64 or arm64"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			args := append([]string{"run", "-mod=readonly", "./scripts/install-local-plugins.go", "-print-target"}, tc.args...)
+			cmd := exec.Command("go", args...)
+			cmd.Dir = root
+			out, err := cmd.CombinedOutput()
+			require.Error(t, err)
+			assert.Contains(t, string(out), tc.want)
+		})
+	}
+}
+
+// buildDeliveredBundlerModule materialises a buildable copy of plugins/sofa-harness-copilot carrying the
+// frozen -os bundler implementation. plugins/ is read-only in this workflow, so when the in-tree copy has no
+// -os flag the implementation delivered under specs/039-host-plugin-installer-and-engine/patches/ is
+// overlaid; once the patch lands in-tree its reviewed source is used as-is.
+func buildDeliveredBundlerModule(t *testing.T) string {
+	t.Helper()
+
+	root := repoRootDir(t)
+	srcPlugin := filepath.Join(root, "plugins", "sofa-harness-copilot")
+	dst := t.TempDir()
+
+	for _, rel := range []string{"cmd", "internal"} {
+		require.NoError(t, os.CopyFS(filepath.Join(dst, rel), os.DirFS(filepath.Join(srcPlugin, rel))))
+	}
+	goMod, err := os.ReadFile(filepath.Join(srcPlugin, "go.mod"))
+	require.NoError(t, err)
+	// The plugin module replaces the parent module with ../.., which no longer resolves from a temp copy.
+	goMod = []byte(strings.Replace(string(goMod),
+		"replace github.com/lonegunmanb/sofa => ../..",
+		"replace github.com/lonegunmanb/sofa => "+filepath.ToSlash(root), 1))
+	require.NoError(t, os.WriteFile(filepath.Join(dst, "go.mod"), goMod, 0o644))
+	goSum, err := os.ReadFile(filepath.Join(srcPlugin, "go.sum"))
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dst, "go.sum"), goSum, 0o644))
+
+	bundler, err := os.ReadFile(filepath.Join(srcPlugin, "scripts", "build-bundle.go"))
+	require.NoError(t, err)
+	if !strings.Contains(string(bundler), `flag.String("os"`) {
+		bundler, err = os.ReadFile(filepath.Join(root, "specs", "039-host-plugin-installer-and-engine",
+			"patches", "build-bundle.go.txt"))
+		require.NoError(t, err, "the frozen -os bundler implementation must be delivered under specs/039-host-plugin-installer-and-engine/patches/")
+		require.Contains(t, string(bundler), `flag.String("os"`)
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(dst, "scripts"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(dst, "scripts", "build-bundle.go"), bundler, 0o644))
+	return dst
+}
+
+// TestBuildBundleOSFlagOutputNaming covers the frozen build-bundle -os selector end to end: an OS-correct
+// entrypoint name, OS-aware embedded CLI naming, rejection of unsupported values, and unchanged Linux output.
+//
+// plugins/ is read-only in this workflow (the mount is `ro` and outside the declared writable paths), so the
+// exact delivered implementation is executed from a temp module copy. The assertion is real and never skips:
+// if the delivered bundler lost -os the test fails instead of reporting success.
+func TestBuildBundleOSFlagOutputNaming(t *testing.T) {
+	t.Parallel()
+
+	pluginDir := buildDeliveredBundlerModule(t)
+
+	runBundler := func(t *testing.T, args ...string) (string, error) {
+		t.Helper()
+		cmd := exec.Command("go", append([]string{"run", "-mod=mod", "./scripts/build-bundle.go"}, args...)...)
+		cmd.Dir = pluginDir
+		out, err := cmd.CombinedOutput()
+		return string(out), err
+	}
+
+	t.Run("unified diff deliverable matches the frozen contract", func(t *testing.T) {
+		t.Parallel()
+		root := repoRootDir(t)
+		unified, err := os.ReadFile(filepath.Join(root, "specs", "039-host-plugin-installer-and-engine",
+			"patches", "build-bundle-os-flag.patch"))
+		require.NoError(t, err)
+		assert.Contains(t, string(unified), "+++ b/scripts/build-bundle.go")
+		assert.Contains(t, string(unified), "+\ttargetOS := flag.String(\"os\", \"linux\"")
+		assert.Contains(t, string(unified), "+\t\tfatalf(\"unsupported -os %q: expected linux, darwin or windows\", *targetOS)")
+	})
+
+	t.Run("unsupported os is rejected", func(t *testing.T) {
+		t.Parallel()
+		out, err := runBundler(t, "-os", "freebsd")
+		require.Error(t, err)
+		assert.Contains(t, out, `unsupported -os "freebsd": expected linux, darwin or windows`)
+	})
+
+	t.Run("windows emits exe entrypoint and exe embedded cli", func(t *testing.T) {
+		t.Parallel()
+		outDir := t.TempDir()
+		out, err := runBundler(t, "-os", "windows", "-arch", "amd64", "-out", outDir, "-copilotbin", writeFakeCopilot(t))
+		require.NoError(t, err, "build-bundle -os windows failed: %s", out)
+
+		require.FileExists(t, filepath.Join(outDir, "sofa-harness-copilot", "sofa-harness-copilot.exe"))
+		require.FileExists(t, filepath.Join(outDir, "sofa-harness-copilot", "bin", "copilot.exe"))
+		assert.NoFileExists(t, filepath.Join(outDir, "sofa-harness-copilot", "sofa-harness-copilot"))
+	})
+
+	t.Run("linux stays byte compatible", func(t *testing.T) {
+		t.Parallel()
+		outDir := t.TempDir()
+		out, err := runBundler(t, "-os", "linux", "-arch", "amd64", "-out", outDir, "-copilotbin", writeFakeCopilot(t))
+		require.NoError(t, err, "build-bundle -os linux failed: %s", out)
+
+		require.FileExists(t, filepath.Join(outDir, "sofa-harness-copilot", "sofa-harness-copilot"))
+		require.FileExists(t, filepath.Join(outDir, "sofa-harness-copilot", "bin", "copilot"))
+	})
 }

@@ -61,6 +61,32 @@ func NewLocalSubprocessOpenerWithOptions(binPath string, args []string, opts Ope
 	return NewOpenerFromClientConfig(cfg)
 }
 
+// SanitizeHostBaseEnv strips sofa/git control tokens from a host environment before launching a
+// native subprocess. The canonical strip list lives in internal/sandbox/runtime to avoid an import
+// cycle; this wrapper exposes it alongside the harness opener.
+func SanitizeHostBaseEnv(environ []string) []string {
+	return sandboxruntime.SanitizeHostBaseEnv(environ)
+}
+
+// NewHostSubprocessOpener starts a native harness plugin executable on the host. It runs in workDir
+// with the sanitized base environment and reuses the SkipHostEnv/AutoMTLS client configuration.
+func NewHostSubprocessOpener(binPath, workDir string, baseEnv []string, opts OpenerOptions) (*GRPCClientOpener, error) {
+	if strings.TrimSpace(binPath) == "" {
+		return nil, errors.New("plugin executable path is required")
+	}
+	if baseEnv == nil {
+		baseEnv = os.Environ()
+	}
+	cfg := baseClientConfig(opts)
+	cmd := exec.Command(binPath)
+	if workDir != "" {
+		cmd.Dir = workDir
+	}
+	cmd.Env = SanitizeHostBaseEnv(baseEnv)
+	cfg.Cmd = cmd
+	return NewOpenerFromClientConfig(cfg)
+}
+
 // NewContainerOpener starts a containerized plugin using ContainerRunner with SkipHostEnv and AutoMTLS.
 func NewContainerOpener(layout sandboxruntime.SessionMountLayout, opts OpenerOptions) (*GRPCClientOpener, error) {
 	cfg := baseClientConfig(opts)

@@ -110,6 +110,9 @@ harness "antigravity" {
 | 工件路径 | `artifact("<name>").path` 为相对路径 `.sofa/artifacts/<rel_path>`，其中 `<rel_path>` 是 `artifact` 的 `path`（如 `path = "logs/summary.md"` → `.sofa/artifacts/logs/summary.md`）；`import_artifact("<name>").path` 为 `.sofa/imports/<rel_path>`，`<rel_path>` 是 `import_artifact` 的 `path`，省略时默认取导入名 `<name>`（容器 runtime 仍为绝对路径 `/.sofa/artifacts/<rel_path>`、`/.sofa/imports/<rel_path>`） |
 | 允许范围 | 仅单节点 `sofa server --dev`；分布式服务端提交计划返回 `422 sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`，非 dev 的 worker daemon 拒绝 `start_node` / `run_merge_candidate` |
 | 临时目录 | `sofa server --dev --temp-dir <path>` 覆盖 worker 临时根（默认 `<state-dir>/worker-tmp`） |
+| 执行引擎 | `sandbox.runtime = "host"` 的 `Exec` 与 `gatekeeper` 由宿主引擎执行（无容器、`detect` 返回宿主 `GOOS`/`GOARCH`）；`gatekeeper.working_dir` 相对宿主工作目录解析，绝对路径与 `..` 越界一律拒绝；参数中指向仅存在于 bundle 的 `config/...` / `modules/...` 路径会重写为宿主 bundle 路径 |
+| 宿主环境 | harness 子进程与宿主命令继承净化后的宿主环境：精确剔除 `APP_API_TOKEN`、`SOFA_API_TOKEN`、`SOFA_HARNESS_PLUGIN`、`PLUGIN_*`、`GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_TERMINAL_PROMPT`（键名大小写不敏感），再叠加显式 `env` / `env_refs` / `api_key_ref`；`PATH`、`SYSTEMROOT`、`USERPROFILE`、`HOME` 永不剔除 |
+| Windows 入口 | Windows 宿主插件按 `sofa-harness-<name>.exe` → `.cmd` → 裸名 顺序探测（必须为常规文件，拒绝符号链接）；安装布局为 `<plugin-dir>/sofa-harness-<name>/<os>_<arch>/`，容器路径仍为 `/.sofa/harness/<file>`，宿主路径为解析出的绝对路径 |
 
 `runtime` 为容器 runtime（`podman` / `docker` / `nerdctl` / `kirk`）时，`image` 必填、非空且不含空白字符，`network` 默认 `"bridge"`。
 

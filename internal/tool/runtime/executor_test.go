@@ -134,10 +134,14 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 	}
 	wg.Wait()
 
+	ext := ""
+	if goruntime.GOOS == "windows" {
+		ext = ".exe"
+	}
 	for i := 0; i < workers; i++ {
 		require.NoError(t, errs[i])
 		assert.Equal(t, spec.ID, results[i].ToolID)
-		assert.Equal(t, "/.sofa/tools/"+spec.ID, results[i].ContainerPath)
+		assert.Equal(t, "/.sofa/tools/"+spec.ID+ext, results[i].ContainerPath)
 		assert.FileExists(t, results[i].BinaryPath)
 	}
 	assert.Equal(t, int32(1), buildInvocations.Load(), "concurrent compiles should invoke go build once")
@@ -148,10 +152,10 @@ func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
 	assert.Equal(t, results[0].CacheKey, cached.CacheKey)
 	assert.Equal(t, int32(1), buildInvocations.Load(), "second Compile must hit cache")
 
-	// Stage into tools dir at <destToolsDir>/<toolID>.
+	// Stage into tools dir at <destToolsDir>/<toolID>[.exe].
 	stageDir := filepath.Join(t.TempDir(), "tools")
 	require.NoError(t, toolruntime.StageToolsDir(t.Context(), stageDir, []toolruntime.CompiledTool{cached}))
-	stagedBin := filepath.Join(stageDir, spec.ID)
+	stagedBin := filepath.Join(stageDir, spec.ID+ext)
 	info, err := os.Stat(stagedBin)
 	require.NoError(t, err)
 	assert.True(t, info.Mode().IsRegular())

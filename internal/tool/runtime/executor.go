@@ -10,6 +10,8 @@ import (
 	"maps"
 	"os"
 	"path"
+	"path/filepath"
+	goruntime "runtime"
 	"sort"
 	"strings"
 	"time"
@@ -90,6 +92,12 @@ type ExecutorOptions struct {
 	Exec         ContainerExecFunc
 	LookupEnv    func(string) (string, bool)
 	Functions    map[string]function.Function
+
+	// HostMode executes go_tool/external_tool directly on the host instead of inside a container.
+	// Exec is still the injected ContainerExecFunc; wire it to sandboxruntime.HostEngine.Exec.
+	HostMode bool
+	// HostToolsDir is the absolute host directory holding staged <toolID>[.exe] go_tool binaries.
+	HostToolsDir string
 }
 
 // Executor validates inputs, executes go_tool/external_tool inside containers,
@@ -101,6 +109,8 @@ type Executor struct {
 	execFn       ContainerExecFunc
 	lookupEnv    func(string) (string, bool)
 	functions    map[string]function.Function
+	hostMode     bool
+	hostToolsDir string
 }
 
 // NewExecutor constructs an Executor with defaults for LookupEnv and config.Functions.
@@ -120,6 +130,8 @@ func NewExecutor(opts ExecutorOptions) *Executor {
 		execFn:       opts.Exec,
 		lookupEnv:    lookupEnv,
 		functions:    funcs,
+		hostMode:     opts.HostMode,
+		hostToolsDir: opts.HostToolsDir,
 	}
 }
 
@@ -292,25 +304,41 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 	var validatedOutput cty.Value
 	var outputJSON json.RawMessage
 	var secrets []string
+	var hostToolEnvMap map[string]string
+	if e.hostMode {
+		overrides, envSecrets, envErr := materializeExternalToolEnv(binding.Env, binding.EnvRefs, e.lookupEnv)
+		if envErr != nil {
+			return failureResult(envErr.Error()), nil
+		}
+		secrets = envSecrets
+		hostToolEnvMap = buildHostToolEnv(overrides)
+	}
 
 	switch binding.Spec.Kind {
 	case "go":
 		cmd := []string{containerToolsDir + "/" + binding.Spec.ID}
-		stdout, stderr, exitCode, execErr := e.execFn(execCtx, sandboxruntime.DefaultContainerWorkingDir, cmd, nil, canonicalInputJSON)
+		workDir := sandboxruntime.DefaultContainerWorkingDir
+		var env map[string]string
+		if e.hostMode {
+			cmd = []string{filepath.Join(e.hostToolsDir, binding.Spec.ID+executableSuffix(goruntime.GOOS))}
+			workDir = e.workspaceDir
+			env = hostToolEnvMap
+		}
+		stdout, stderr, exitCode, execErr := e.execFn(execCtx, workDir, cmd, env, canonicalInputJSON)
 		if execErr != nil {
-			return failureResult(fmt.Sprintf("go_tool %s execution error: %v", binding.EffectiveName(), execErr)), nil
+			return failureResult(redactSecrets(fmt.Sprintf("go_tool %s execution error: %v", binding.EffectiveName(), execErr), secrets)), nil
 		}
 		if exitCode != 0 {
 			errMsg := strings.TrimSpace(stderr)
 			if errMsg == "" {
 				errMsg = strings.TrimSpace(stdout)
 			}
-			return failureResult(fmt.Sprintf("go_tool %s exited with code %d: %s", binding.EffectiveName(), exitCode, errMsg)), nil
+			return failureResult(redactSecrets(fmt.Sprintf("go_tool %s exited with code %d: %s", binding.EffectiveName(), exitCode, errMsg), secrets)), nil
 		}
 
 		rawResp, err := parseStrictGoToolResponse(stdout)
 		if err != nil {
-			return failureResult(fmt.Sprintf("go_tool %s invalid response: %v", binding.EffectiveName(), err)), nil
+			return failureResult(redactSecrets(fmt.Sprintf("go_tool %s invalid response: %v", binding.EffectiveName(), err), secrets)), nil
 		}
 		if !*rawResp.Accepted {
 			return modelRejectionResult(binding.Terminate, validatedInput, rawResp.Issues), nil
@@ -318,24 +346,34 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 
 		rawOut, err := ctyjson.Unmarshal(rawResp.Output, outputType)
 		if err != nil {
-			return failureResult(fmt.Sprintf("go_tool %s output type mismatch: %v", binding.EffectiveName(), err)), nil
+			return failureResult(redactSecrets(fmt.Sprintf("go_tool %s output type mismatch: %v", binding.EffectiveName(), err), secrets)), nil
 		}
 		validatedOutput, err = toolspec.NewConstraint(outputType).Apply(rawOut)
 		if err != nil {
-			return failureResult(fmt.Sprintf("go_tool %s output constraint failed: %v", binding.EffectiveName(), err)), nil
+			return failureResult(redactSecrets(fmt.Sprintf("go_tool %s output constraint failed: %v", binding.EffectiveName(), err), secrets)), nil
 		}
 		outputJSON, err = ctyjson.Marshal(validatedOutput, outputType)
 		if err != nil {
-			return failureResult(fmt.Sprintf("go_tool %s marshal output: %v", binding.EffectiveName(), err)), nil
+			return failureResult(redactSecrets(fmt.Sprintf("go_tool %s marshal output: %v", binding.EffectiveName(), err), secrets)), nil
 		}
 
 	case "external":
 		var env map[string]string
-		env, secrets, err = materializeExternalToolEnv(binding.Env, binding.EnvRefs, e.lookupEnv)
-		if err != nil {
-			return failureResult(redactSecrets(err.Error(), secrets)), nil
+		if e.hostMode {
+			env = hostToolEnvMap
+		} else {
+			env, secrets, err = materializeExternalToolEnv(binding.Env, binding.EnvRefs, e.lookupEnv)
+			if err != nil {
+				return failureResult(redactSecrets(err.Error(), secrets)), nil
+			}
 		}
-		workDir, err := sandboxruntime.ResolveContainerWorkDir(binding.Spec.WorkingDir)
+
+		var workDir string
+		if e.hostMode {
+			workDir, err = sandboxruntime.ResolveHostWorkingDir(e.workspaceDir, binding.Spec.WorkingDir)
+		} else {
+			workDir, err = sandboxruntime.ResolveContainerWorkDir(binding.Spec.WorkingDir)
+		}
 		if err != nil {
 			return failureResult(fmt.Sprintf("external_tool %s working_dir: %v", binding.EffectiveName(), err)), nil
 		}
@@ -343,7 +381,12 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 			return failureResult(fmt.Sprintf("external_tool %s program is empty", binding.EffectiveName())), nil
 		}
 
-		cmd := sandboxruntime.RelocateBundleCommandArgs(binding.Spec.Program, e.bundleDir, e.workspaceDir)
+		var cmd []string
+		if e.hostMode {
+			cmd = sandboxruntime.RelocateBundleCommandArgsForHost(binding.Spec.Program, e.bundleDir, e.workspaceDir)
+		} else {
+			cmd = sandboxruntime.RelocateBundleCommandArgs(binding.Spec.Program, e.bundleDir, e.workspaceDir)
+		}
 		stdout, stderr, exitCode, execErr := e.execFn(execCtx, workDir, cmd, env, canonicalInputJSON)
 		if execErr != nil {
 			return failureResult(redactSecrets(fmt.Sprintf("external_tool %s execution error: %v (%s)", binding.EffectiveName(), execErr, strings.TrimSpace(stderr)), secrets)), nil
@@ -559,6 +602,25 @@ func materializeExternalToolEnv(staticEnv, envRefs map[string]string, lookupEnv 
 		return len(secrets[i]) > len(secrets[j])
 	})
 	return out, secrets, nil
+}
+
+// buildHostToolEnv layers tool-specific overrides over the sanitized host base environment so a
+// host-mode tool sees the same variables it would inherit from a host shell, minus secrets and git
+// transaction state.
+func buildHostToolEnv(overrides map[string]string) map[string]string {
+	base := sandboxruntime.SanitizeHostBaseEnv(os.Environ())
+	out := make(map[string]string, len(base)+len(overrides))
+	for _, entry := range base {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok || key == "" {
+			continue
+		}
+		out[key] = value
+	}
+	for key, value := range overrides {
+		out[key] = value
+	}
+	return out
 }
 
 func redactSecrets(text string, secrets []string) string {

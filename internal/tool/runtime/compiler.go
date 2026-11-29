@@ -247,13 +247,10 @@ func (c *Compiler) Compile(ctx context.Context, spec plan.ToolSpec) (CompiledToo
 	keyMu.Lock()
 	defer keyMu.Unlock()
 
-	binName := "tool"
-	if c.targetOS == "windows" {
-		binName = "tool.exe"
-	}
+	binName := "tool" + executableSuffix(c.targetOS)
 	keyDir := filepath.Join(c.cacheDir, cacheKey)
 	finalBinPath := filepath.Join(keyDir, binName)
-	containerPath := containerToolsDir + "/" + spec.ID
+	containerPath := containerToolsDir + "/" + spec.ID + executableSuffix(c.targetOS)
 
 	if isCachedBinaryReady(finalBinPath) {
 		return CompiledTool{
@@ -316,8 +313,17 @@ func (c *Compiler) Compile(ctx context.Context, spec plan.ToolSpec) (CompiledToo
 	}, nil
 }
 
-// StageToolsDir materializes compiled binaries at <destToolsDir>/<toolID> with 0755 permissions
-// so the directory can be mounted read-only at /.sofa/tools inside the container.
+// executableSuffix reports the platform binary suffix: ".exe" for windows targets only.
+func executableSuffix(targetOS string) string {
+	if strings.EqualFold(strings.TrimSpace(targetOS), "windows") {
+		return ".exe"
+	}
+	return ""
+}
+
+// StageToolsDir materializes compiled binaries at <destToolsDir>/<toolID>[.exe] with 0755 permissions
+// so the directory can be mounted read-only at /.sofa/tools inside the container (or used directly when the
+// sandbox runtime is host).
 func StageToolsDir(ctx context.Context, destToolsDir string, compiled []CompiledTool) error {
 	if ctx == nil {
 		ctx = context.Background()
@@ -339,7 +345,7 @@ func StageToolsDir(ctx context.Context, destToolsDir string, compiled []Compiled
 		if strings.TrimSpace(ct.ToolID) == "" || strings.ContainsAny(ct.ToolID, `/\`) || ct.ToolID == "." || ct.ToolID == ".." {
 			return fmt.Errorf("invalid compiled tool id %q", ct.ToolID)
 		}
-		dst := filepath.Join(destToolsDir, ct.ToolID)
+		dst := filepath.Join(destToolsDir, ct.ToolID+executableSuffix(ct.TargetOS))
 		_ = os.Remove(dst)
 		if err := os.Link(ct.BinaryPath, dst); err == nil {
 			_ = os.Chmod(dst, 0o755)

@@ -490,6 +490,23 @@ func validateExplicitEnvEntry(entry string) error {
 // "modules/...") to "/.sofa/bundle/<cleaned>" when present under bundleDir and absent under
 // hostWorkspaceDir, ensuring workspace files are never shadowed.
 func RelocateBundleCommandArgs(args []string, bundleDir, hostWorkspaceDir string) []string {
+	return relocateBundleArgs(args, bundleDir, hostWorkspaceDir, func(cleaned string) string {
+		return "/.sofa/bundle/" + cleaned
+	})
+}
+
+// RelocateBundleCommandArgsForHost behaves like RelocateBundleCommandArgs but rewrites matching
+// arguments to their real host path under bundleDir, for execution without a container mount.
+func RelocateBundleCommandArgsForHost(args []string, bundleDir, hostWorkspaceDir string) []string {
+	trimmedBundle := strings.TrimSpace(bundleDir)
+	return relocateBundleArgs(args, bundleDir, hostWorkspaceDir, func(cleaned string) string {
+		return filepath.Join(trimmedBundle, filepath.FromSlash(cleaned))
+	})
+}
+
+// relocateBundleArgs is the shared selection core for bundle-argument relocation. rewrite maps a
+// cleaned bundle-relative path (e.g. "config/x.sh") to the path form the target runtime uses.
+func relocateBundleArgs(args []string, bundleDir, hostWorkspaceDir string, rewrite func(cleaned string) string) []string {
 	if len(args) == 0 {
 		return nil
 	}
@@ -514,7 +531,7 @@ func RelocateBundleCommandArgs(args []string, bundleDir, hostWorkspaceDir string
 				continue
 			}
 		}
-		out[i] = "/.sofa/bundle/" + cleaned
+		out[i] = rewrite(cleaned)
 	}
 	return out
 }

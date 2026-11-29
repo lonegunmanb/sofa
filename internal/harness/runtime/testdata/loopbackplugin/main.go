@@ -397,6 +397,17 @@ func (s *loopbackServer) ReadMCPResource(_ context.Context, req *harnessv1.ReadM
 			}},
 		}, nil
 	}
+	if req.ServerName == "loopback" && req.Uri == "loopback://cwd" {
+		wd, _ := os.Getwd()
+		raw, _ := json.Marshal(wd)
+		return &harnessv1.ReadMCPResourceResponse{
+			Contents: []*harnessv1.MCPResourceContent{{
+				Uri:      req.Uri,
+				MimeType: "application/json",
+				Text:     string(raw),
+			}},
+		}, nil
+	}
 	if req.ServerName == "loopback" && req.Uri == "loopback://session" {
 		s.mu.Lock()
 		sess := s.sessions[req.SessionId]

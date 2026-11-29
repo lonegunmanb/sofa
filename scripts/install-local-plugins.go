@@ -1,9 +1,10 @@
 //go:build ignore
 
-// Command install-local-plugins cross-builds and atomically installs local Linux
+// Command install-local-plugins cross-builds and atomically installs local
 // sofa-harness-copilot and sofa-harness-antigravity plugin bundles into
-// <plugin-dir>/sofa-harness-<name>/linux_<arch>/ so sofa server --dev and
+// <plugin-dir>/sofa-harness-<name>/<os>_<arch>/ so sofa server --dev and
 // internal/harness/installer discover them directly in local plugin mode.
+// -host installs for the current machine (equivalent to -os runtime.GOOS -arch runtime.GOARCH).
 package main
 
 import (
@@ -37,13 +38,16 @@ func run() error {
 	}
 
 	pluginDirFlag := flag.String("plugin-dir", defaultPluginDir, "destination plugin root directory")
-	archFlag := flag.String("arch", "", "target Linux container architecture (amd64 or arm64; auto-detected when empty)")
+	hostFlag := flag.Bool("host", false, "install for the current host OS/arch (equivalent to -os runtime.GOOS -arch runtime.GOARCH)")
+	targetOSFlag := flag.String("os", "", "target operating system (linux, darwin or windows; defaults to linux)")
+	archFlag := flag.String("arch", "", "target architecture (amd64 or arm64; auto-detected when empty)")
 	runtimeBinFlag := flag.String("runtime-bin", "podman", "container runtime binary for platform detection")
 	copilotBinFlag := flag.String("copilot-linux-bin", "", "path to a pre-downloaded Linux copilot binary (overrides copilot-sdk bundler)")
 	copilotSrcFlag := flag.String("copilot-src", "", "Go package or local stub path to cross-compile as bin/copilot (overrides copilot-sdk bundler)")
 	cacheDirFlag := flag.String("cache-dir", filepath.Join(".sofa", "cache"), "cache directory for copilot-sdk bundler artifacts")
 	skipAntigravitySDKFlag := flag.Bool("skip-antigravity-sdk", false, "pass --skip-sdk to build_linux_bundle.py")
 	onlyFlag := flag.String("only", "", "optional filter: copilot or antigravity (empty installs both)")
+	printTargetFlag := flag.Bool("print-target", false, "print the resolved <os>/<arch> target and exit without building")
 	flag.Parse()
 
 	if strings.TrimSpace(*copilotBinFlag) != "" && strings.TrimSpace(*copilotSrcFlag) != "" {
@@ -55,12 +59,16 @@ func run() error {
 		return fmt.Errorf("unsupported -only %q: expected copilot, antigravity, or empty", *onlyFlag)
 	}
 
-	repoRoot, err := findRepoRoot()
+	targetOS, arch, hostMode, err := resolveTargetPlatform(*hostFlag, strings.TrimSpace(*targetOSFlag), strings.TrimSpace(*archFlag), strings.TrimSpace(*runtimeBinFlag))
 	if err != nil {
 		return err
 	}
+	if *printTargetFlag {
+		fmt.Printf("%s/%s (host mode: %t)\n", targetOS, arch, hostMode)
+		return nil
+	}
 
-	arch, err := resolveTargetArch(strings.TrimSpace(*archFlag), strings.TrimSpace(*runtimeBinFlag))
+	repoRoot, err := findRepoRoot()
 	if err != nil {
 		return err
 	}
@@ -77,19 +85,72 @@ func run() error {
 	}
 	cacheDir = filepath.Clean(cacheDir)
 
-	fmt.Printf("Target platform: linux/%s\nPlugin dir: %s\n", arch, pluginDir)
+	fmt.Printf("Target platform: %s/%s (host mode: %t)\nPlugin dir: %s\n", targetOS, arch, hostMode, pluginDir)
 
 	if only == "" || only == "copilot" {
-		if err := buildAndInstallCopilot(repoRoot, pluginDir, cacheDir, arch, strings.TrimSpace(*copilotBinFlag), strings.TrimSpace(*copilotSrcFlag)); err != nil {
+		if err := buildAndInstallCopilot(repoRoot, pluginDir, cacheDir, targetOS, arch, strings.TrimSpace(*copilotBinFlag), strings.TrimSpace(*copilotSrcFlag)); err != nil {
 			return fmt.Errorf("install sofa-harness-copilot: %w", err)
 		}
 	}
 	if only == "" || only == "antigravity" {
-		if err := buildAndInstallAntigravity(repoRoot, pluginDir, arch, *skipAntigravitySDKFlag); err != nil {
+		if err := buildAndInstallAntigravity(repoRoot, pluginDir, targetOS, arch, hostMode, *skipAntigravitySDKFlag); err != nil {
 			return fmt.Errorf("install sofa-harness-antigravity: %w", err)
 		}
 	}
 	return nil
+}
+
+// resolveTargetPlatform validates -host/-os/-arch into an explicit target OS and architecture. -host
+// enables host installation behaviour and supplies the host OS/arch as defaults, while an explicit -os or
+// -arch always wins over the detected host value.
+func resolveTargetPlatform(hostMode bool, explicitOS, explicitArch, runtimeBin string) (string, string, bool, error) {
+	explicitOS = strings.ToLower(strings.TrimSpace(explicitOS))
+	explicitArch = strings.ToLower(strings.TrimSpace(explicitArch))
+
+	// Validate explicit selectors first so both modes report identical messages.
+	if explicitOS != "" {
+		switch explicitOS {
+		case "linux", "darwin", "windows":
+		default:
+			return "", "", false, fmt.Errorf("unsupported -os %q: expected linux, darwin or windows", explicitOS)
+		}
+	}
+	if explicitArch != "" && explicitArch != "amd64" && explicitArch != "arm64" {
+		return "", "", false, fmt.Errorf("unsupported -arch %q: expected amd64 or arm64", explicitArch)
+	}
+
+	if !hostMode {
+		arch, err := resolveTargetArch(explicitArch, runtimeBin)
+		if err != nil {
+			return "", "", false, err
+		}
+		targetOS := explicitOS
+		if targetOS == "" {
+			targetOS = "linux"
+		}
+		return targetOS, arch, false, nil
+	}
+
+	if runtime.GOARCH != "amd64" && runtime.GOARCH != "arm64" {
+		return "", "", false, fmt.Errorf("unsupported host architecture %q: expected amd64 or arm64", runtime.GOARCH)
+	}
+	targetOS := explicitOS
+	if targetOS == "" {
+		targetOS = runtime.GOOS
+	}
+	arch := explicitArch
+	if arch == "" {
+		arch = runtime.GOARCH
+	}
+	return targetOS, arch, true, nil
+}
+
+// executableSuffix reports the platform executable suffix, ".exe" on windows only.
+func executableSuffix(targetOS string) string {
+	if targetOS == "windows" {
+		return ".exe"
+	}
+	return ""
 }
 
 func findRepoRoot() (string, error) {
@@ -138,8 +199,9 @@ func resolveTargetArch(explicit, runtimeBin string) (string, error) {
 	return "amd64", nil
 }
 
-func buildAndInstallCopilot(repoRoot, pluginDir, cacheDir, arch, copilotBin, copilotSrc string) error {
+func buildAndInstallCopilot(repoRoot, pluginDir, cacheDir, targetOS, arch, copilotBin, copilotSrc string) error {
 	const exeName = "sofa-harness-copilot"
+	entryName := exeName + executableSuffix(targetOS)
 	pluginBase := filepath.Join(pluginDir, exeName)
 	if err := os.MkdirAll(pluginBase, 0o755); err != nil {
 		return fmt.Errorf("create plugin base dir %q: %w", pluginBase, err)
@@ -156,10 +218,17 @@ func buildAndInstallCopilot(repoRoot, pluginDir, cacheDir, arch, copilotBin, cop
 		"-out", stageParent,
 		"-arch", arch,
 	}
+	// build-bundle defaults to linux, so only non-linux targets need the explicit -os selector.
+	if targetOS != "linux" {
+		if !buildBundleSupportsOSFlag(repoRoot) {
+			return fmt.Errorf("plugins/%s/scripts/build-bundle.go does not support -os in this checkout, so a %s/%s bundle cannot be built; run this installer on a %s host with -host instead", exeName, targetOS, arch, targetOS)
+		}
+		buildArgs = append(buildArgs, "-os", targetOS)
+	}
 
 	hasSidecarOverride := copilotSrc != "" || copilotBin != ""
 	if copilotSrc != "" {
-		compiledBin, cleanup, handledLocal, err := tryCompileLocalCopilotStub(repoRoot, stageParent, copilotSrc, arch)
+		compiledBin, cleanup, handledLocal, err := tryCompileLocalCopilotStub(repoRoot, stageParent, copilotSrc, targetOS, arch)
 		if err != nil {
 			return err
 		}
@@ -195,23 +264,32 @@ func buildAndInstallCopilot(repoRoot, pluginDir, cacheDir, arch, copilotBin, cop
 	}
 
 	stagedBundle := filepath.Join(stageParent, exeName)
-	destDir := filepath.Join(pluginBase, "linux_"+arch)
+	destDir := filepath.Join(pluginBase, targetOS+"_"+arch)
 	if err := atomicReplaceDir(stagedBundle, destDir); err != nil {
 		return err
 	}
-	if err := verifyRegularEntrypoint(destDir, exeName); err != nil {
+	if err := verifyRegularEntrypoint(destDir, entryName); err != nil {
 		return err
 	}
 	if hasSidecarOverride {
-		if err := verifyRegularEntrypoint(filepath.Join(destDir, "bin"), "copilot"); err != nil {
+		if err := verifyRegularEntrypoint(filepath.Join(destDir, "bin"), "copilot"+executableSuffix(targetOS)); err != nil {
 			return err
 		}
 	}
-	fmt.Printf("Installed %s -> %s\n", exeName, destDir)
+	fmt.Printf("Installed %s/%s -> %s\n", targetOS, entryName, destDir)
 	return nil
 }
 
-func tryCompileLocalCopilotStub(repoRoot, stageParent, copilotSrc, arch string) (string, func(), bool, error) {
+// buildBundleSupportsOSFlag reports whether the copilot bundler exposes an `-os` selector.
+func buildBundleSupportsOSFlag(repoRoot string) bool {
+	src, err := os.ReadFile(filepath.Join(repoRoot, "plugins", "sofa-harness-copilot", "scripts", "build-bundle.go"))
+	if err != nil {
+		return false
+	}
+	return strings.Contains(string(src), `flag.String("os"`)
+}
+
+func tryCompileLocalCopilotStub(repoRoot, stageParent, copilotSrc, targetOS, arch string) (string, func(), bool, error) {
 	noop := func() {}
 	candidate := copilotSrc
 	if !filepath.IsAbs(candidate) {
@@ -222,7 +300,7 @@ func tryCompileLocalCopilotStub(repoRoot, stageParent, copilotSrc, arch string) 
 		return "", noop, false, nil
 	}
 
-	outBin := filepath.Join(stageParent, "copilot-stub-linux-"+arch)
+	outBin := filepath.Join(stageParent, "copilot-stub-"+targetOS+"-"+arch+executableSuffix(targetOS))
 	var cmd *exec.Cmd
 	if info.IsDir() {
 		if fileExists(filepath.Join(candidate, "go.mod")) {
@@ -250,7 +328,7 @@ func tryCompileLocalCopilotStub(repoRoot, stageParent, copilotSrc, arch string) 
 	if len(cmd.Env) == 0 {
 		cmd.Env = os.Environ()
 	}
-	cmd.Env = append(cmd.Env, "CGO_ENABLED=0", "GOOS=linux", "GOARCH="+arch)
+	cmd.Env = append(cmd.Env, "CGO_ENABLED=0", "GOOS="+targetOS, "GOARCH="+arch)
 	out, buildErr := cmd.CombinedOutput()
 	if buildErr != nil {
 		return "", noop, true, fmt.Errorf("cross-compile -copilot-src %q: %w: %s", copilotSrc, buildErr, strings.TrimSpace(string(out)))
@@ -276,7 +354,7 @@ func validateExplicitCopilotBin(explicitBin string) (string, error) {
 	return abs, nil
 }
 
-func buildAndInstallAntigravity(repoRoot, pluginDir, arch string, skipSDK bool) error {
+func buildAndInstallAntigravity(repoRoot, pluginDir, targetOS, arch string, hostMode, skipSDK bool) error {
 	const exeName = "sofa-harness-antigravity"
 	pluginBase := filepath.Join(pluginDir, exeName)
 	if err := os.MkdirAll(pluginBase, 0o755); err != nil {
@@ -290,6 +368,12 @@ func buildAndInstallAntigravity(repoRoot, pluginDir, arch string, skipSDK bool) 
 	defer func() { _ = removeAllSafe(stageParent) }()
 
 	agDir := filepath.Join(repoRoot, "plugins", exeName)
+	if hostMode {
+		return installHostAntigravityEntrypoint(agDir, pluginBase, stageParent, targetOS, arch, exeName)
+	}
+	if targetOS != "linux" {
+		return fmt.Errorf("container bundles for sofa-harness-antigravity support linux only (requested %s/%s); use -host for a native entrypoint", targetOS, arch)
+	}
 	scriptArgs := []string{"scripts/build_linux_bundle.py", "--out", stageParent, "--arch", arch}
 	if skipSDK {
 		scriptArgs = append(scriptArgs, "--skip-sdk")
@@ -314,15 +398,91 @@ func buildAndInstallAntigravity(repoRoot, pluginDir, arch string, skipSDK bool) 
 	}
 
 	stagedBundle := filepath.Join(stageParent, exeName)
-	destDir := filepath.Join(pluginBase, "linux_"+arch)
+	destDir := filepath.Join(pluginBase, targetOS+"_"+arch)
 	if err := atomicReplaceDir(stagedBundle, destDir); err != nil {
 		return err
 	}
 	if err := verifyRegularEntrypoint(destDir, exeName); err != nil {
 		return err
 	}
-	fmt.Printf("Installed %s -> %s\n", exeName, destDir)
+	fmt.Printf("Installed %s/%s -> %s\n", targetOS, exeName, destDir)
 	return nil
+}
+
+// installHostAntigravityEntrypoint stages a symlink-free launcher that runs the antigravity plugin
+// from the local uv project (or its .venv) instead of a self-contained Linux python bundle.
+func installHostAntigravityEntrypoint(agDir, pluginBase, stageParent, targetOS, arch, exeName string) error {
+	if _, err := os.Stat(filepath.Join(agDir, "pyproject.toml")); err != nil {
+		return fmt.Errorf("antigravity plugin source %q is missing pyproject.toml: %w", agDir, err)
+	}
+
+	entryName := exeName
+	if targetOS == "windows" {
+		entryName = exeName + ".cmd"
+	}
+	stagedBundle := filepath.Join(stageParent, exeName)
+	if err := os.MkdirAll(stagedBundle, 0o755); err != nil {
+		return fmt.Errorf("create staged host entrypoint dir %q: %w", stagedBundle, err)
+	}
+	entryPath := filepath.Join(stagedBundle, entryName)
+	body := hostAntigravityLauncher(targetOS, agDir)
+	if err := os.WriteFile(entryPath, []byte(body), 0o755); err != nil {
+		return fmt.Errorf("write host entrypoint %q: %w", entryPath, err)
+	}
+	if targetOS != "windows" {
+		if err := os.Chmod(entryPath, 0o755); err != nil {
+			return fmt.Errorf("chmod host entrypoint %q: %w", entryPath, err)
+		}
+	}
+
+	destDir := filepath.Join(pluginBase, targetOS+"_"+arch)
+	if err := atomicReplaceDir(stagedBundle, destDir); err != nil {
+		return err
+	}
+	if err := verifyRegularEntrypoint(destDir, entryName); err != nil {
+		return err
+	}
+	fmt.Printf("Installed %s/%s -> %s\n", targetOS, entryName, destDir)
+	return nil
+}
+
+// hostAntigravityLauncher renders the platform launcher body for the host antigravity entrypoint.
+func hostAntigravityLauncher(targetOS, pluginDir string) string {
+	if targetOS == "windows" {
+		return strings.Join([]string{
+			"@echo off",
+			"setlocal",
+			`set "PLUGIN_DIR=` + pluginDir + `"`,
+			`if exist "%PLUGIN_DIR%\.venv\Scripts\python.exe" (`,
+			`  "%PLUGIN_DIR%\.venv\Scripts\python.exe" -m sofa_harness_antigravity %*`,
+			"  exit /b %ERRORLEVEL%",
+			")",
+			"where uv >nul 2>nul",
+			"if %ERRORLEVEL%==0 (",
+			`  uv run --project "%PLUGIN_DIR%" python -m sofa_harness_antigravity %*`,
+			"  exit /b %ERRORLEVEL%",
+			")",
+			`set "PYTHONPATH=%PLUGIN_DIR%\src;%PYTHONPATH%"`,
+			"python -m sofa_harness_antigravity %*",
+			"exit /b %ERRORLEVEL%",
+			"",
+		}, "\r\n")
+	}
+	return strings.Join([]string{
+		"#!/bin/sh",
+		"set -eu",
+		`PLUGIN_DIR="` + pluginDir + `"`,
+		`if [ -x "$PLUGIN_DIR/.venv/bin/python3" ]; then`,
+		`  exec "$PLUGIN_DIR/.venv/bin/python3" -m sofa_harness_antigravity "$@"`,
+		"fi",
+		"if command -v uv >/dev/null 2>&1; then",
+		`  exec uv run --project "$PLUGIN_DIR" python -m sofa_harness_antigravity "$@"`,
+		"fi",
+		`PYTHONPATH="$PLUGIN_DIR/src${PYTHONPATH:+:$PYTHONPATH}"`,
+		"export PYTHONPATH",
+		`exec python3 -m sofa_harness_antigravity "$@"`,
+		"",
+	}, "\n")
 }
 
 func atomicReplaceDir(stagedDir, destDir string) error {

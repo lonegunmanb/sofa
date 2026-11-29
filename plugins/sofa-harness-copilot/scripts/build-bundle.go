@@ -1,8 +1,9 @@
-// Command build-bundle packages a self-contained Linux sofa-harness-copilot bundle.
+// Command build-bundle packages a self-contained sofa-harness-copilot bundle for a target OS.
 // By default it invokes github.com/github/copilot-sdk/go/cmd/bundler inside an
 // isolated temporary staging copy so embeddedcli archives are compiled directly
 // into sofa-harness-copilot without polluting the repository working tree.
 // When -copilotbin or -copilotsrc is provided, it populates bin/copilot instead.
+// -os selects the target GOOS (linux, darwin or windows) and defaults to linux.
 package main
 
 import (
@@ -19,13 +20,19 @@ import (
 
 func main() {
 	outDir := flag.String("out", "./dist", "output parent directory (creates <out>/sofa-harness-copilot)")
-	arch := flag.String("arch", "amd64", "target Linux GOARCH (amd64 or arm64)")
+	arch := flag.String("arch", "amd64", "target GOARCH (amd64 or arm64)")
+	targetOS := flag.String("os", "linux", "target GOOS (linux, darwin or windows)")
 	cacheDir := flag.String("cache-dir", "", "optional cache directory for copilot-sdk bundler artifacts")
 	cliVersion := flag.String("cli-version", "", "optional CLI version passed to copilot-sdk/go cmd/bundler")
 	copilotBin := flag.String("copilotbin", "", "path to prebuilt Linux copilot binary to copy into bin/copilot (skips cmd/bundler)")
 	copilotSrc := flag.String("copilotsrc", "", "path to Go package to cross-compile into bin/copilot (skips cmd/bundler)")
 	flag.Parse()
 
+	switch *targetOS {
+	case "linux", "darwin", "windows":
+	default:
+		fatalf("unsupported -os %q: expected linux, darwin or windows", *targetOS)
+	}
 	if *arch != "amd64" && *arch != "arm64" {
 		fatalf("unsupported -arch %q: expected amd64 or arm64", *arch)
 	}
@@ -37,33 +44,49 @@ func main() {
 
 	bundleRoot := filepath.Join(*outDir, "sofa-harness-copilot")
 	if binFlag != "" || srcFlag != "" {
-		if err := buildOverrideBundle(bundleRoot, *arch, binFlag, srcFlag); err != nil {
+		if err := buildOverrideBundle(bundleRoot, *targetOS, *arch, binFlag, srcFlag); err != nil {
 			fatalf("%v", err)
 		}
-		fmt.Printf("Built self-contained Linux bundle at %s\n", bundleRoot)
+		fmt.Printf("Built self-contained %s bundle at %s\n", *targetOS, bundleRoot)
 		return
 	}
 
-	if err := buildEmbeddedBundlerBundle(bundleRoot, *arch, strings.TrimSpace(*cacheDir), strings.TrimSpace(*cliVersion)); err != nil {
+	if err := buildEmbeddedBundlerBundle(bundleRoot, *targetOS, *arch, strings.TrimSpace(*cacheDir), strings.TrimSpace(*cliVersion)); err != nil {
 		fatalf("%v", err)
 	}
-	fmt.Printf("Built self-contained embeddedcli Linux bundle at %s\n", bundleRoot)
+	fmt.Printf("Built self-contained embeddedcli %s bundle at %s\n", *targetOS, bundleRoot)
 }
 
-func buildOverrideBundle(bundleRoot, arch, copilotBin, copilotSrc string) error {
+// bundleEntryName returns the harness entrypoint file name for targetOS.
+func bundleEntryName(targetOS string) string {
+	if targetOS == "windows" {
+		return "sofa-harness-copilot.exe"
+	}
+	return "sofa-harness-copilot"
+}
+
+// embeddedCLIName returns the bundled copilot CLI file name for targetOS.
+func embeddedCLIName(targetOS string) string {
+	if targetOS == "windows" {
+		return "copilot.exe"
+	}
+	return "copilot"
+}
+
+func buildOverrideBundle(bundleRoot, targetOS, arch, copilotBin, copilotSrc string) error {
 	binDir := filepath.Join(bundleRoot, "bin")
 	if err := os.MkdirAll(binDir, 0o755); err != nil {
 		return fmt.Errorf("create bundle directory %q: %w", binDir, err)
 	}
 
-	pluginDest := filepath.Join(bundleRoot, "sofa-harness-copilot")
-	if err := buildLinuxBinary(".", "./cmd/sofa-harness-copilot", pluginDest, arch, os.Environ()); err != nil {
+	pluginDest := filepath.Join(bundleRoot, bundleEntryName(targetOS))
+	if err := buildTargetBinary(".", "./cmd/sofa-harness-copilot", pluginDest, targetOS, arch, os.Environ()); err != nil {
 		return fmt.Errorf("build sofa-harness-copilot: %w", err)
 	}
 
-	copilotDest := filepath.Join(binDir, "copilot")
+	copilotDest := filepath.Join(binDir, embeddedCLIName(targetOS))
 	if copilotSrc != "" {
-		if err := buildLinuxBinary(".", copilotSrc, copilotDest, arch, os.Environ()); err != nil {
+		if err := buildTargetBinary(".", copilotSrc, copilotDest, targetOS, arch, os.Environ()); err != nil {
 			return fmt.Errorf("build bin/copilot from %q: %w", copilotSrc, err)
 		}
 	} else {
@@ -74,7 +97,7 @@ func buildOverrideBundle(bundleRoot, arch, copilotBin, copilotSrc string) error 
 	return nil
 }
 
-func buildEmbeddedBundlerBundle(bundleRoot, arch, cacheDir, cliVersion string) error {
+func buildEmbeddedBundlerBundle(bundleRoot, targetOS, arch, cacheDir, cliVersion string) error {
 	pluginDir, err := os.Getwd()
 	if err != nil {
 		return fmt.Errorf("getwd: %w", err)
@@ -113,8 +136,8 @@ func buildEmbeddedBundlerBundle(bundleRoot, arch, cacheDir, cliVersion string) e
 		if err != nil {
 			return fmt.Errorf("resolve cache dir %q: %w", cacheDir, err)
 		}
-		bundlerCacheDir = filepath.Join(absCacheDir, "copilot-bundler-linux-"+arch)
-		cachedEntry := filepath.Join(bundlerCacheDir, "zcopilot_linux_"+arch+".go")
+		bundlerCacheDir = filepath.Join(absCacheDir, "copilot-bundler-"+targetOS+"-"+arch)
+		cachedEntry := filepath.Join(bundlerCacheDir, "zcopilot_"+targetOS+"_"+arch+".go")
 		if isBundlerCacheValid(cachedEntry, cliVersion) {
 			if err := copyMatchingFiles(bundlerCacheDir, stagedCmdDir, "zcopilot"); err != nil {
 				return fmt.Errorf("restore cached bundler artifacts from %q: %w", bundlerCacheDir, err)
@@ -127,7 +150,7 @@ func buildEmbeddedBundlerBundle(bundleRoot, arch, cacheDir, cliVersion string) e
 	if !cacheHit {
 		args := []string{
 			"run", "github.com/github/copilot-sdk/go/cmd/bundler",
-			"--platform", "linux/" + arch,
+			"--platform", targetOS + "/" + arch,
 			"--output", stagedCmdDir,
 		}
 		if cliVersion != "" {
@@ -151,8 +174,8 @@ func buildEmbeddedBundlerBundle(bundleRoot, arch, cacheDir, cliVersion string) e
 		}
 	}
 
-	pluginDest := filepath.Join(absBundleRoot, "sofa-harness-copilot")
-	if err := buildLinuxBinary(stageDir, "./cmd/sofa-harness-copilot", pluginDest, arch, childEnv); err != nil {
+	pluginDest := filepath.Join(absBundleRoot, bundleEntryName(targetOS))
+	if err := buildTargetBinary(stageDir, "./cmd/sofa-harness-copilot", pluginDest, targetOS, arch, childEnv); err != nil {
 		return fmt.Errorf("build sofa-harness-copilot: %w", err)
 	}
 	return nil
@@ -325,12 +348,12 @@ func stripGoModFlags(baseEnv []string) []string {
 	return env
 }
 
-func buildLinuxBinary(workDir, pkgPath, outPath, arch string, baseEnv []string) error {
+func buildTargetBinary(workDir, pkgPath, outPath, targetOS, arch string, baseEnv []string) error {
 	cmd := exec.Command("go", "build", "-trimpath", "-o", outPath, pkgPath)
 	cmd.Dir = workDir
 	cmd.Env = append(append([]string{}, baseEnv...),
 		"CGO_ENABLED=0",
-		"GOOS=linux",
+		"GOOS="+targetOS,
 		"GOARCH="+arch,
 	)
 	out, err := cmd.CombinedOutput()

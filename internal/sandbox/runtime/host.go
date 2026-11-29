@@ -1,0 +1,386 @@
+package runtime
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	goruntime "runtime"
+	"slices"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/lonegunmanb/sofa/internal/git"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+)
+
+// hostEnvStripKeys are the exact, case-insensitive environment keys removed before launching a
+// host subprocess (harness plugin, gatekeeper, or tool). They either carry sofa credentials,
+// select plugin binaries, or redirect git away from the workspace repository.
+var hostEnvStripKeys = map[string]struct{}{
+	"APP_API_TOKEN":       {},
+	"SOFA_API_TOKEN":      {},
+	"SOFA_HARNESS_PLUGIN": {},
+	"GIT_DIR":             {},
+	"GIT_WORK_TREE":       {},
+	"GIT_INDEX_FILE":      {},
+	"GIT_TERMINAL_PROMPT": {},
+}
+
+// SanitizeHostBaseEnv returns environ minus sofa/git control tokens, preserving order and values.
+// Keys are compared case-insensitively because Windows environment variables are case-insensitive.
+// PATH, SYSTEMROOT, USERPROFILE, and HOME are never removed. Entries without "=" are preserved.
+func SanitizeHostBaseEnv(environ []string) []string {
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		key, _, hasValue := strings.Cut(entry, "=")
+		if hasValue && shouldStripHostEnvKey(key) {
+			continue
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func shouldStripHostEnvKey(key string) bool {
+	upper := strings.ToUpper(key)
+	if _, found := hostEnvStripKeys[upper]; found {
+		return true
+	}
+	return strings.HasPrefix(upper, "PLUGIN_")
+}
+
+// ResolveHostWorkingDir resolves a gatekeeper/tool working_dir under hostWorkspaceDir. Absolute
+// paths, drive prefixes, backslash separators, and ".." escapes are rejected. An empty value maps
+// to the workspace root.
+func ResolveHostWorkingDir(hostWorkspaceDir, relOrAbs string) (string, error) {
+	root := strings.TrimSpace(hostWorkspaceDir)
+	if root == "" {
+		return "", errors.New("host workspace directory is required")
+	}
+	trimmed := strings.TrimSpace(relOrAbs)
+	if trimmed == "" || trimmed == "." {
+		return filepath.Clean(root), nil
+	}
+	if strings.Contains(trimmed, `\`) {
+		return "", fmt.Errorf("host working_dir %q must use '/' separators", relOrAbs)
+	}
+	if trimmed[0] == '/' {
+		return "", fmt.Errorf("host working_dir %q must be relative to the workspace", relOrAbs)
+	}
+	if len(trimmed) >= 2 && isASCIIAlpha(trimmed[0]) && trimmed[1] == ':' {
+		return "", fmt.Errorf("host working_dir %q must not contain a drive prefix", relOrAbs)
+	}
+	cleaned := path.Clean(trimmed)
+	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
+		return "", fmt.Errorf("host working_dir %q escapes the workspace", relOrAbs)
+	}
+	if cleaned == "." {
+		return filepath.Clean(root), nil
+	}
+	return filepath.Join(root, filepath.FromSlash(cleaned)), nil
+}
+
+// HostEngineOptions configures a HostEngine.
+type HostEngineOptions struct {
+	GitAdapter     git.Adapter
+	BaseEnv        func() []string
+	DefaultTimeout time.Duration
+}
+
+// HostEngine implements Engine by running commands directly on the host without a container.
+type HostEngine struct {
+	GitAdapter     git.Adapter
+	BaseEnv        func() []string
+	DefaultTimeout time.Duration
+}
+
+// NewHostEngine constructs a HostEngine with git CLI default and os.Environ base env defaults.
+func NewHostEngine(opts HostEngineOptions) *HostEngine {
+	ga := opts.GitAdapter
+	if ga == nil {
+		ga = git.NewCLIAdapter(git.CLIAdapterOptions{})
+	}
+	baseEnv := opts.BaseEnv
+	if baseEnv == nil {
+		baseEnv = os.Environ
+	}
+	return &HostEngine{
+		GitAdapter:     ga,
+		BaseEnv:        baseEnv,
+		DefaultTimeout: opts.DefaultTimeout,
+	}
+}
+
+var _ Engine = (*HostEngine)(nil)
+
+func (e *HostEngine) gitAdapter() git.Adapter {
+	if e != nil {
+		return e.GitAdapter
+	}
+	return nil
+}
+
+func (e *HostEngine) baseEnv() []string {
+	if e != nil && e.BaseEnv != nil {
+		return e.BaseEnv()
+	}
+	return os.Environ()
+}
+
+func (e *HostEngine) defaultTimeout() time.Duration {
+	if e == nil {
+		return 0
+	}
+	return e.DefaultTimeout
+}
+
+// DetectPlatform reports the host GOOS/GOARCH without probing any container runtime.
+func (e *HostEngine) DetectPlatform(ctx context.Context) (Platform, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return Platform{}, err
+	}
+	platform := Platform{OS: goruntime.GOOS, Arch: goruntime.GOARCH}
+	if err := platform.Validate(); err != nil {
+		return Platform{}, err
+	}
+	return platform, nil
+}
+
+// Exec runs command on the host in workDir, ignoring containerName. Caller env entries are merged
+// over the sanitized host base environment. Non-zero exit codes are reported in ExecResult with a
+// nil error; spawn failures and caller cancellation return an error.
+func (e *HostEngine) Exec(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader) (ExecResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ExecResult{ExitCode: -1}, err
+	}
+	if len(command) == 0 || strings.TrimSpace(command[0]) == "" {
+		return ExecResult{ExitCode: -1}, errors.New("host engine requires a non-empty command")
+	}
+	_ = containerName // host execution is containerless by design
+
+	dir, err := resolveHostExecDir(workDir)
+	if err != nil {
+		return ExecResult{ExitCode: -1}, err
+	}
+
+	runCtx := ctx
+	if e.defaultTimeout() > 0 {
+		if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+			var cancel context.CancelFunc
+			runCtx, cancel = context.WithTimeout(ctx, e.defaultTimeout())
+			defer cancel()
+		}
+	}
+
+	cmd := exec.CommandContext(runCtx, command[0], command[1:]...)
+	cmd.Dir = dir
+	cmd.Env = mergeHostEnv(SanitizeHostBaseEnv(e.baseEnv()), env)
+	cmd.WaitDelay = 2 * time.Second
+	if stdin != nil {
+		cmd.Stdin = stdin
+	}
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+
+	runErr := cmd.Run()
+	result := ExecResult{Stdout: stdoutBuf.String(), Stderr: stderrBuf.String()}
+	if runErr == nil {
+		return result, nil
+	}
+	if ctx.Err() != nil {
+		result.ExitCode = -1
+		return result, ctx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		result.ExitCode = exitErr.ExitCode()
+		return result, nil
+	}
+	result.ExitCode = -1
+	return result, fmt.Errorf("run host command %q: %w", command[0], runErr)
+}
+
+func resolveHostExecDir(workDir string) (string, error) {
+	trimmed := strings.TrimSpace(workDir)
+	if trimmed == "" {
+		return "", errors.New("host exec working directory is required")
+	}
+	if !filepath.IsAbs(trimmed) {
+		return "", fmt.Errorf("host exec working directory %q must be absolute", workDir)
+	}
+	return filepath.Clean(trimmed), nil
+}
+
+// mergeHostEnv overlays env onto base. Overlay keys replace base entries case-insensitively while
+// preserving base ordering; new keys are appended in sorted order for determinism.
+func mergeHostEnv(base []string, overlay map[string]string) []string {
+	if len(overlay) == 0 {
+		return base
+	}
+	overlayKeyByUpper := make(map[string]string, len(overlay))
+	for key := range overlay {
+		overlayKeyByUpper[strings.ToUpper(key)] = key
+	}
+	applied := make(map[string]struct{}, len(overlay))
+	out := make([]string, 0, len(base)+len(overlay))
+	for _, entry := range base {
+		key, _, hasValue := strings.Cut(entry, "=")
+		if hasValue {
+			if overlayKey, found := overlayKeyByUpper[strings.ToUpper(key)]; found {
+				upper := strings.ToUpper(overlayKey)
+				if _, done := applied[upper]; !done {
+					out = append(out, overlayKey+"="+overlay[overlayKey])
+					applied[upper] = struct{}{}
+				}
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	keys := make([]string, 0, len(overlay))
+	for key := range overlay {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		upper := strings.ToUpper(key)
+		if _, done := applied[upper]; done {
+			continue
+		}
+		out = append(out, key+"="+overlay[key])
+		applied[upper] = struct{}{}
+	}
+	return out
+}
+
+// RunGatekeepers sequentially executes each gatekeeper directly on the host. Semantics mirror
+// PodmanEngine.RunGatekeepers: per-gatekeeper timeout and ExpectExitCode, and for
+// RequireCleanTree a pre/post snapshot that rejects and restores any introduced workspace change.
+func (e *HostEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []workerspec.GatekeeperConfig) (*GatekeeperFailure, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if len(gatekeepers) == 0 {
+		return nil, nil
+	}
+	if err := spec.Sandbox.Validate(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(spec.HostWorkspaceDir) == "" {
+		return nil, errors.New("gatekeeper host workspace directory is required")
+	}
+
+	ga := e.gitAdapter()
+	baseEnv := SanitizeHostBaseEnv(e.baseEnv())
+	for _, gk := range gatekeepers {
+		if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
+			return nil, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)
+		}
+		timeout, err := time.ParseDuration(gk.Timeout)
+		if err != nil || timeout <= 0 {
+			return nil, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
+		}
+		workDir, err := ResolveHostWorkingDir(spec.HostWorkspaceDir, gk.WorkingDir)
+		if err != nil {
+			return nil, fmt.Errorf("gatekeeper %q working_dir: %w", gk.Name, err)
+		}
+
+		cmd := RelocateBundleCommandArgsForHost(gk.Command, spec.BundleDir, spec.HostWorkspaceDir)
+
+		var snap *workspaceSnapshot
+		if gk.RequireCleanTree {
+			if ga == nil {
+				return nil, fmt.Errorf("gatekeeper %q requires a git adapter for require_clean_worktree", gk.Name)
+			}
+			snap, err = captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
+			if err != nil {
+				return nil, fmt.Errorf("snapshot pre-gatekeeper workspace for %q: %w", gk.Name, err)
+			}
+		}
+
+		gkCtx, cancel := context.WithTimeout(ctx, timeout)
+		stdout, stderr, exitCode, runErr := runHostCommand(gkCtx, workDir, cmd, baseEnv)
+		timedOut := errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		cancel()
+
+		if ctx.Err() != nil {
+			if snap != nil {
+				_, _ = snap.reconcileAndRestore(context.Background(), ga)
+				snap.cleanup()
+			}
+			return nil, ctx.Err()
+		}
+
+		if runErr != nil && !timedOut {
+			var exitErr *exec.ExitError
+			if !errors.As(runErr, &exitErr) && exitCode < 0 {
+				if snap != nil {
+					_, _ = snap.reconcileAndRestore(ctx, ga)
+					snap.cleanup()
+				}
+				return nil, fmt.Errorf("run gatekeeper %q: %w", gk.Name, runErr)
+			}
+		}
+
+		var dirtyFiles []string
+		if snap != nil {
+			var snapErr error
+			dirtyFiles, snapErr = snap.reconcileAndRestore(ctx, ga)
+			snap.cleanup()
+			if snapErr != nil {
+				return nil, fmt.Errorf("verify/restore clean worktree after gatekeeper %q: %w", gk.Name, snapErr)
+			}
+		}
+
+		if timedOut || exitCode != gk.ExpectExitCode || len(dirtyFiles) > 0 {
+			return &GatekeeperFailure{
+				Name:             gk.Name,
+				Command:          slices.Clone(cmd),
+				ExitCode:         exitCode,
+				ExpectedExitCode: gk.ExpectExitCode,
+				TimedOut:         timedOut,
+				DirtyFiles:       dirtyFiles,
+				Stdout:           stdout,
+				Stderr:           stderr,
+			}, nil
+		}
+	}
+
+	return nil, nil
+}
+
+func runHostCommand(ctx context.Context, workDir string, command []string, env []string) (string, string, int, error) {
+	cmd := exec.CommandContext(ctx, command[0], command[1:]...)
+	cmd.Dir = workDir
+	cmd.Env = env
+	cmd.WaitDelay = 2 * time.Second
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+
+	runErr := cmd.Run()
+	exitCode := 0
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			exitCode = -1
+		}
+	}
+	return stdoutBuf.String(), stderrBuf.String(), exitCode, runErr
+}
