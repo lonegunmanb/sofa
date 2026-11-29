@@ -22,7 +22,8 @@
 
 ## 3. `internal/sandbox/runtime`
 
-- **Zero secret env var invariant**: `BuildRunArgs` emits only `HOME=/tmp/sofa-home`, `TMPDIR=/tmp`, `GIT_OPTIONAL_LOCKS=0` and exposes no arbitrary env map.
+- **Zero secret env var invariant**: `BuildRunArgs` never reads the host environment and emits only `HOME=/tmp/sofa-home`, `TMPDIR=/tmp`, `GIT_OPTIONAL_LOCKS=0`, validated `HandshakeEnv` entries, and explicitly caller-supplied `SessionMountLayout.Env` `KEY=VALUE` entries forwarded verbatim via `-e` (non-secret runtime plumbing such as `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`).
+- **Podman proxy-injection guard**: when `Sandbox.Runtime == "podman"`, `BuildRunArgs` emits `--http-proxy=false` before the image argument to disable implicit host-proxy forwarding/`_gateway` rewriting; the flag is Podman-only and never suppresses explicit `Env` proxy entries.
 - **`ComputeWorkspaceMounts`**:
   - Rejects `.git`, `.git/**`, absolute paths, backslashes, and `..` segments in `writablePaths`.
   - `readOnlyWorkspace == true`: `[{HostWorkspaceDir, "/workspace", true}]`.

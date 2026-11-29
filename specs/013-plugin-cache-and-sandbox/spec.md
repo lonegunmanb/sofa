@@ -21,7 +21,8 @@ Before starting a Work or QC container for a `harness "<name>"` declaration, the
 ### User Story 2 - Zero-Secret Container Mount Layout & CLI Arg Builder (`internal/sandbox/runtime/spec.go`) (Priority: P1)
 
 `ComputeWorkspaceMounts` and `BuildRunArgs` construct deterministic container CLI arguments implementing the Stage 2 mount matrix and security invariants:
-- **Zero secret environment variables**: `BuildRunArgs` does not accept arbitrary secret env maps; it sets only fixed non-sensitive container variables (`HOME=/tmp/sofa-home`, `TMPDIR=/tmp`, `GIT_OPTIONAL_LOCKS=0`).
+- **Zero secret environment variables & explicit env forwarding**: `BuildRunArgs` never derives environment variables from the host process and never accepts arbitrary secret env maps; it sets only the fixed non-sensitive container variables (`HOME=/tmp/sofa-home`, `TMPDIR=/tmp`, `GIT_OPTIONAL_LOCKS=0`), validated `HandshakeEnv` entries (`SOFA_HARNESS_PLUGIN` / `PLUGIN_*` only), and explicitly caller-supplied `SessionMountLayout.Env` entries. Each `Env` entry MUST be `KEY=VALUE` with a non-empty key and is forwarded verbatim via `-e` (intended for non-secret runtime plumbing such as `HTTP_PROXY` / `HTTPS_PROXY` / `NO_PROXY`); secret material continues to flow through `harness.env_refs` over the OpenSession RPC and `external_tool` `podman exec -e`.
+- **Podman automatic HTTP proxy injection disabled**: When `Sandbox.Runtime` is `podman`, `BuildRunArgs` MUST emit `--http-proxy=false` before the image argument so `podman run` never auto-forwards host proxy variables rewritten to `http://_gateway:<port>` (unresolvable inside Linux containers). This flag MUST NOT suppress or rewrite explicitly configured `SessionMountLayout.Env` proxy entries, which are still emitted verbatim via `-e`. Non-Podman runtimes (`docker`, `nerdctl`, `kirk`) MUST NOT receive the Podman-specific flag.
 - **Workspace & `writable_paths` isolation (`ComputeWorkspaceMounts`)**:
   - Rejects `.git`, `.git/**`, absolute paths, backslashes, and `..` traversal in `writablePaths`.
   - QC mode (`ReadOnlyWorkspace == true`): single `<hostWorkspace>:/workspace:ro` mount.
@@ -47,12 +48,13 @@ Before starting a Work or QC container for a `harness "<name>"` declaration, the
 - On Windows, `os.Rename(stagingDir, cacheDir)` fails if `cacheDir` already exists or if any file/root handle inside `stagingDir` remains open; all handles must be closed and stale `cacheDir` removed under the per-target mutex prior to rename.
 - `RequireCleanTree == true` MUST preserve pre-existing uncommitted Worker changes while detecting and restoring both newly created files and gatekeeper mutations/deletions of pre-existing dirty files (even if a gatekeeper reverts a modified file back to `HEAD`).
 - Gatekeeper timeouts on Windows/WSL2 Podman must force-remove the named container (`rm -f -t 1`) so timed-out containers do not linger.
+- On Windows/WSL2 Podman Machine, `podman run` defaults to `--http-proxy=true` and rewrites host loopback proxies to `http://_gateway:<port>`; `BuildRunArgs` MUST pass `--http-proxy=false` so harness plugins and gatekeepers never inherit unresolvable `_gateway` proxies, while explicit `SessionMountLayout.Env` proxy entries (including `NO_PROXY`) remain effective verbatim.
 
 ## Requirements
 
 - **FR-001**: `internal/harness/lock.go` MUST export `NewDefaultReleaseFetcher() ReleaseFetcher` and reuse it inside `LockPlugins`.
 - **FR-002**: `internal/harness/installer` MUST provide `Platform`, `PreparedPlugin`, `ResolveOptions`, and `Installer.Prepare` implementing 4-tier local plugin discovery and locked remote cache download, SHA-256 verification, `os.OpenRoot`-confined ZIP extraction, and atomic activation.
-- **FR-003**: `internal/sandbox/runtime/spec.go` MUST provide `Platform` (aliased to `installer.Platform`), `BindMount`, `ComputeWorkspaceMounts`, `SessionMountLayout`, `BuildRunArgs`, `ExecResult`, `GatekeeperRunSpec`, `GatekeeperFailure`, and `Engine` with the zero-secret-env invariant and cross-platform `network = "none"` guard.
+- **FR-003**: `internal/sandbox/runtime/spec.go` MUST provide `Platform` (aliased to `installer.Platform`), `BindMount`, `ComputeWorkspaceMounts`, `SessionMountLayout` (including explicit `Env []string` forwarding), `BuildRunArgs`, `ExecResult`, `GatekeeperRunSpec`, `GatekeeperFailure`, and `Engine` with the zero-secret-env invariant, verbatim explicit `Env` forwarding, `--http-proxy=false` emission for Podman runs, and the cross-platform `network = "none"` guard.
 - **FR-004**: `internal/sandbox/runtime/podman.go` MUST implement `PodmanEngine` (`DetectPlatform`, `Exec`, `RunGatekeepers`, plus `StartDetached`/`RemoveContainer`/`Port` helpers) with pre/post `RequireCleanTree` snapshot verification and restoration via `git.Adapter` + `os.OpenRoot`.
 
 ## Success Criteria
