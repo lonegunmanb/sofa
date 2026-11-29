@@ -110,6 +110,16 @@ func TestComputeWorkspaceMounts(t *testing.T) {
 		}
 	})
 
+	t.Run("rejects whitespace-only writable_paths entries", func(t *testing.T) {
+		t.Parallel()
+		ws := newFakeGitDir(t)
+		for _, blank := range []string{"   ", "\t", "\n"} {
+			_, err := runtime.ComputeWorkspaceMounts(ws, false, []string{"docs/**", blank})
+			require.Error(t, err, "expected error for %q", blank)
+			assert.Contains(t, err.Error(), "must not be empty", blank)
+		}
+	})
+
 	t.Run("rejects .git and escaping writable_paths", func(t *testing.T) {
 		t.Parallel()
 		ws := newFakeGitDir(t)
