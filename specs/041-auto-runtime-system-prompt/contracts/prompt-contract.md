@@ -31,7 +31,7 @@ Composes the full QC system prompt: the layout-aware lead sentence (`Perform an 
 
 ## `mergeImportArtifacts(declared map[string]workerspec.ImportArtifact, staged []artifact.ImportRequest) map[string]workerspec.ImportArtifact`
 
-Returns a copy of `declared` plus one synthesized `ImportArtifact` per staging request whose `Name` (else `RelPath`) is not already declared; synthesized entries use `Name` as key and `RelPath` as `Path` so `EffectiveImportRelPath` resolves them. Declared entries are never overwritten.
+Returns a copy of `declared` plus one synthesized `ImportArtifact` per staging request whose `Name` (else `RelPath`) is not already declared; synthesized entries use `Name` as key and `RelPath` as `Path` so `EffectiveImportRelPath` resolves them. Declared entries are never overwritten. A staging request with a blank `Name` MUST fall back to its `RelPath`; only a request with neither is skipped. Regression coverage: `TestMergeImportArtifactsStagedEmptyNameFallsBackToRelPath` in `internal/worker/runner/prompt_contract_test.go`.
 
 ## Path layout mapping
 

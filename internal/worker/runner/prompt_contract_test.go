@@ -4,8 +4,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/lonegunmanb/sofa/internal/artifact"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestBuildWorkRuntimeContractPromptContainerMode(t *testing.T) {
@@ -276,4 +278,34 @@ func TestComposeWorkSystemPromptOrdering(t *testing.T) {
 	assert.True(t, strings.HasPrefix(noDiary, userPrompt))
 	assert.Less(t, strings.Index(noDiary, userPrompt), strings.Index(noDiary, contract))
 	assert.NotContains(t, noDiary, "\n\n\n", "blank diary must not leave an empty section")
+}
+
+// TestMergeImportArtifactsStagedEmptyNameFallsBackToRelPath locks the FR-008
+// staging fallback: a staged ImportRequest without a Name still advertises the
+// import, keyed by its RelPath, and such an entry is rendered by the Work
+// contract instead of being dropped.
+func TestMergeImportArtifactsStagedEmptyNameFallsBackToRelPath(t *testing.T) {
+	merged := mergeImportArtifacts(nil, []artifact.ImportRequest{
+		{Name: "", RelPath: "staged/only"},
+		{Name: "   ", RelPath: "staged/blank-name"},
+		{Name: "", RelPath: ""},
+	})
+
+	require.Len(t, merged, 2, "requests with neither Name nor RelPath must be skipped")
+
+	for _, key := range []string{"staged/only", "staged/blank-name"} {
+		imported, ok := merged[key]
+		require.Truef(t, ok, "staged import with blank Name must fall back to RelPath %q", key)
+		assert.Equal(t, key, imported.Name)
+		assert.Equal(t, key, imported.Path)
+	}
+
+	prompt := buildWorkRuntimeContractPrompt(workRuntimeContractInput{
+		SandboxRuntime: "podman",
+		WorkingDir:     "/workspace",
+		Imports:        merged,
+		TerminateTool:  "sofa_complete_work",
+	})
+	assert.Contains(t, prompt, "- staged/only: /.sofa/imports/staged/only")
+	assert.Contains(t, prompt, "- staged/blank-name: /.sofa/imports/staged/blank-name")
 }
