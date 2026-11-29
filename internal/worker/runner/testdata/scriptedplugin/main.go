@@ -76,15 +76,36 @@ func (s *scriptedServer) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) er
 		return fmt.Errorf("unknown session %q", startReq.SessionId)
 	}
 
+	paths := resolveScriptedPaths(sessReq)
 	if sessReq.Model == "qc-model" {
-		return s.runQC(stream, startReq)
+		return s.runQC(stream, startReq, paths)
 	}
 	if sessReq.Model == "work-skills-model" {
 		if err := verifyContainerSkills(sessReq); err != nil {
 			return err
 		}
 	}
-	return s.runWork(stream, startReq)
+	return s.runWork(stream, startReq, paths)
+}
+
+// scriptedPaths holds the workspace and state roots the scripted turns write to. Container mode
+// keeps the frozen /workspace and /.sofa locations; host mode (SOFA_SCRIPTED_HOST_MODE=1) resolves
+// them from the session working directory so the same plugin runs natively on any OS.
+type scriptedPaths struct {
+	workspace string
+	sofa      string
+	host      bool
+}
+
+func resolveScriptedPaths(req *harnessv1.OpenSessionRequest) scriptedPaths {
+	if os.Getenv("SOFA_SCRIPTED_HOST_MODE") != "1" {
+		return scriptedPaths{workspace: "/workspace", sofa: "/.sofa"}
+	}
+	ws := strings.TrimSpace(req.GetWorkingDirectory())
+	if ws == "" {
+		ws = "."
+	}
+	return scriptedPaths{workspace: ws, sofa: filepath.Join(ws, ".sofa"), host: true}
 }
 
 func verifyContainerSkills(req *harnessv1.OpenSessionRequest) error {
@@ -151,18 +172,22 @@ func invokeHostTool(stream harnessv1.AgentHarness_RunTurnServer, callID, toolNam
 	return resp, nil
 }
 
-func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest) error {
-	if err := os.MkdirAll("/workspace/allowed", 0o755); err != nil {
-		return fmt.Errorf("mkdir /workspace/allowed: %w", err)
+func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, paths scriptedPaths) error {
+	allowedDir := filepath.Join(paths.workspace, "allowed")
+	if err := os.MkdirAll(allowedDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", allowedDir, err)
 	}
-	if err := os.WriteFile("/workspace/allowed/feature.txt", []byte("feature-v1\n"), 0o644); err != nil {
-		return fmt.Errorf("write /workspace/allowed/feature.txt: %w", err)
+	featurePath := filepath.Join(allowedDir, "feature.txt")
+	if err := os.WriteFile(featurePath, []byte("feature-v1\n"), 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", featurePath, err)
 	}
-	if err := os.MkdirAll("/.sofa/artifacts", 0o755); err != nil {
-		return fmt.Errorf("mkdir /.sofa/artifacts: %w", err)
+	artifactsDir := filepath.Join(paths.sofa, "artifacts")
+	if err := os.MkdirAll(artifactsDir, 0o755); err != nil {
+		return fmt.Errorf("mkdir %s: %w", artifactsDir, err)
 	}
-	if err := os.WriteFile("/.sofa/artifacts/report.json", []byte(`{"status":"ok","feature":"v1"}`+"\n"), 0o644); err != nil {
-		return fmt.Errorf("write /.sofa/artifacts/report.json: %w", err)
+	reportPath := filepath.Join(artifactsDir, "report.json")
+	if err := os.WriteFile(reportPath, []byte(`{"status":"ok","feature":"v1"}`+"\n"), 0o644); err != nil {
+		return fmt.Errorf("write %s: %w", reportPath, err)
 	}
 
 	if _, err := invokeHostTool(stream, "call-ckpt-1", "sofa_checkpoint", map[string]any{
@@ -188,35 +213,76 @@ func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, st
 	})
 }
 
-func (s *scriptedServer) runQC(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest) error {
+func (s *scriptedServer) runQC(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, paths scriptedPaths) error {
 	var issues []map[string]any
+	var shallowOK, excludeOK bool
 
-	// 1. Verify /workspace is physically read-only.
-	if err := os.WriteFile("/workspace/allowed/qc_tamper.txt", []byte("bad"), 0o644); err == nil {
-		issues = append(issues, map[string]any{
-			"criterion": "read_only_isolation",
-			"code":      "workspace_writable",
-			"message":   "QC container was unexpectedly able to write to /workspace",
-		})
-	} else if !strings.Contains(strings.ToLower(err.Error()), "read-only") && !strings.Contains(strings.ToLower(err.Error()), "permission") {
-		issues = append(issues, map[string]any{
-			"criterion": "read_only_isolation",
-			"code":      "unexpected_workspace_error",
-			"message":   err.Error(),
-		})
+	tamperPath := filepath.Join(paths.workspace, "allowed", "qc_tamper.txt")
+	reportPath := filepath.Join(paths.sofa, "artifacts", "report.json")
+
+	// 1. Container mode only: verify /workspace is physically read-only. Host mode hands QC an
+	// isolated clone instead, and the runner enforces read-only behaviour via tamper snapshots.
+	if !paths.host {
+		if err := os.WriteFile(tamperPath, []byte("bad"), 0o644); err == nil {
+			issues = append(issues, map[string]any{
+				"criterion": "read_only_isolation",
+				"code":      "workspace_writable",
+				"message":   "QC container was unexpectedly able to write to /workspace",
+			})
+		} else if !strings.Contains(strings.ToLower(err.Error()), "read-only") && !strings.Contains(strings.ToLower(err.Error()), "permission") {
+			issues = append(issues, map[string]any{
+				"criterion": "read_only_isolation",
+				"code":      "unexpected_workspace_error",
+				"message":   err.Error(),
+			})
+		}
+
+		// 2. Container mode only: verify /.sofa/artifacts/report.json is physically read-only.
+		if err := os.WriteFile(reportPath, []byte("tampered"), 0o644); err == nil {
+			issues = append(issues, map[string]any{
+				"criterion": "read_only_isolation",
+				"code":      "artifacts_writable",
+				"message":   "QC container was unexpectedly able to write to /.sofa/artifacts/report.json",
+			})
+		}
 	}
 
-	// 2. Verify /.sofa/artifacts/report.json is physically read-only.
-	if err := os.WriteFile("/.sofa/artifacts/report.json", []byte("tampered"), 0o644); err == nil {
-		issues = append(issues, map[string]any{
-			"criterion": "read_only_isolation",
-			"code":      "artifacts_writable",
-			"message":   "QC container was unexpectedly able to write to /.sofa/artifacts/report.json",
-		})
+	// 2b. Host mode: verify QC really received a disposable `--depth=1 --no-local` clone of the
+	// work branch, never the main workspace.
+	if paths.host {
+		shallowPath := filepath.Join(paths.workspace, ".git", "shallow")
+		shallowBytes, shallowErr := os.ReadFile(shallowPath)
+		if shallowErr != nil || len(strings.TrimSpace(string(shallowBytes))) == 0 {
+			issues = append(issues, map[string]any{
+				"criterion": "clone_isolation",
+				"code":      "qc_clone_not_shallow",
+				"message":   fmt.Sprintf("expected a shallow QC clone: err=%v content=%q", shallowErr, string(shallowBytes)),
+			})
+		} else {
+			shallowOK = true
+		}
+		alternatesPath := filepath.Join(paths.workspace, ".git", "objects", "info", "alternates")
+		if _, altErr := os.Stat(alternatesPath); altErr == nil {
+			issues = append(issues, map[string]any{
+				"criterion": "clone_isolation",
+				"code":      "qc_clone_is_local",
+				"message":   "QC clone must be created with --no-local and must not borrow objects via alternates",
+			})
+		}
+		excludeBytes, excludeErr := os.ReadFile(filepath.Join(paths.workspace, ".git", "info", "exclude"))
+		if excludeErr != nil || !strings.Contains(string(excludeBytes), "/.sofa/") {
+			issues = append(issues, map[string]any{
+				"criterion": "clone_isolation",
+				"code":      "qc_clone_missing_sofa_exclude",
+				"message":   fmt.Sprintf("expected .git/info/exclude to exclude /.sofa/: err=%v content=%q", excludeErr, string(excludeBytes)),
+			})
+		} else {
+			excludeOK = true
+		}
 	}
 
 	// 3. Verify frozen workspace and artifact contents match Work output.
-	featBytes, err := os.ReadFile("/workspace/allowed/feature.txt")
+	featBytes, err := os.ReadFile(filepath.Join(paths.workspace, "allowed", "feature.txt"))
 	if err != nil || strings.TrimSpace(string(featBytes)) != "feature-v1" {
 		issues = append(issues, map[string]any{
 			"criterion": "feature_content",
@@ -224,13 +290,47 @@ func (s *scriptedServer) runQC(stream harnessv1.AgentHarness_RunTurnServer, star
 			"message":   fmt.Sprintf("unexpected feature.txt: err=%v content=%q", err, string(featBytes)),
 		})
 	}
-	repBytes, err := os.ReadFile("/.sofa/artifacts/report.json")
+	repBytes, err := os.ReadFile(reportPath)
 	if err != nil || !strings.Contains(string(repBytes), `"status":"ok"`) {
 		issues = append(issues, map[string]any{
 			"criterion": "feature_content",
 			"code":      "missing_report",
 			"message":   fmt.Sprintf("unexpected report.json: err=%v content=%q", err, string(repBytes)),
 		})
+	}
+
+	// SOFA_SCRIPTED_QC_ESCAPE_WRITE lets an isolation test make the QC turn write through a path
+	// (typically a tracked symlink) that may resolve outside the disposable clone. A successful
+	// write is not reported as an issue: the point is that the runner must catch the resulting
+	// change to the Work workspace itself.
+	if target := strings.TrimSpace(os.Getenv("SOFA_SCRIPTED_QC_ESCAPE_WRITE")); target != "" {
+		escapePath := target
+		if !filepath.IsAbs(escapePath) {
+			escapePath = filepath.Join(paths.workspace, escapePath)
+		}
+		if writeErr := os.WriteFile(escapePath, []byte("qc-tampered\n"), 0o644); writeErr != nil {
+			issues = append(issues, map[string]any{
+				"criterion": "read_only_isolation",
+				"code":      "escape_write_rejected",
+				"message":   writeErr.Error(),
+			})
+		}
+	}
+
+	// SOFA_SCRIPTED_QC_MARKER lets an end-to-end test observe that this QC turn ran and what it
+	// concluded, without depending on how the control plane persists the QC ledger.
+	if marker := os.Getenv("SOFA_SCRIPTED_QC_MARKER"); marker != "" {
+		verdict := "pass"
+		if len(issues) > 0 {
+			verdict = "revise"
+		}
+		codes := make([]string, 0, len(issues))
+		for _, issue := range issues {
+			codes = append(codes, fmt.Sprint(issue["code"]))
+		}
+		summary := fmt.Sprintf("verdict=%s host=%v shallow=%v exclude=%v issues=%s",
+			verdict, paths.host, shallowOK, excludeOK, strings.Join(codes, ","))
+		_ = os.WriteFile(marker, []byte(summary), 0o644)
 	}
 
 	if len(issues) > 0 {

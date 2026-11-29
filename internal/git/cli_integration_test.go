@@ -367,3 +367,81 @@ func TestCLIAdapterPrepareWorkspacePreservesLFUnderGlobalAutoCRLFIntegration(t *
 	require.NotContains(t, string(raw), "\r\n", "PrepareWorkspace must preserve exact LF bytes even when global git config sets core.autocrlf=true")
 	require.Equal(t, "package main\nfunc main() {}\n", string(raw))
 }
+
+// TestCLIAdapterHostWorkspaceCloneSyncAndExcludeIntegration covers the host workspace contract end
+// to end against a real repository: `/.sofa/` exclusion, `--depth=1 --no-local` shallow clones, and
+// worktree change syncing that never leaks `.sofa` or `.git` into the clone.
+func TestCLIAdapterHostWorkspaceCloneSyncAndExcludeIntegration(t *testing.T) {
+	ctx := context.Background()
+	_, seedDir, baseSHA := initBareRepoWithBaseCommit(t)
+
+	root := t.TempDir()
+	workspace := filepath.Join(root, "workspace")
+	runTestGit(t, root, "clone", seedDir, workspace)
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+
+	require.NoError(t, adapter.EnsureSofaExclude(ctx, workspace))
+	require.NoError(t, adapter.EnsureSofaExclude(ctx, workspace), "EnsureSofaExclude must be idempotent")
+	excludeBody, err := os.ReadFile(filepath.Join(workspace, ".git", "info", "exclude"))
+	require.NoError(t, err)
+	require.Equal(t, 1, strings.Count(string(excludeBody), SofaExcludePattern), "the exclude pattern must be written once")
+
+	cloneDir := filepath.Join(root, "qc-workspace-r1")
+	require.NoError(t, adapter.CloneShallowSnapshot(ctx, workspace, cloneDir))
+	shallowInfo, err := os.Stat(filepath.Join(cloneDir, ".git", "shallow"))
+	require.NoError(t, err, "the clone must be shallow")
+	require.False(t, shallowInfo.IsDir())
+	require.Equal(t, baseSHA, runTestGit(t, cloneDir, "rev-parse", "HEAD"))
+
+	// A commit created in the source after the clone must not be reachable from the clone.
+	runTestGit(t, workspace, "config", "user.name", "sofa")
+	runTestGit(t, workspace, "config", "user.email", "sofa@sofa.local")
+	runTestGit(t, workspace, "config", "commit.gpgsign", "false")
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "late.txt"), []byte("late\n"), 0o644))
+	runTestGit(t, workspace, "add", "-A")
+	runTestGit(t, workspace, "commit", "-m", "late commit")
+	lateSHA := runTestGit(t, workspace, "rev-parse", "HEAD")
+	require.NotEqual(t, lateSHA, runTestGit(t, cloneDir, "rev-parse", "HEAD"))
+
+	// Dirty worktree changes (add/modify/delete) must be synced into the clone.
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "README.md"), []byte("mutated readme\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(workspace, "added.txt"), []byte("added\n"), 0o644))
+	require.NoError(t, os.Remove(filepath.Join(workspace, "docs", "old.txt")))
+	sofaDir := filepath.Join(workspace, ".sofa", "artifacts")
+	require.NoError(t, os.MkdirAll(sofaDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(sofaDir, "summary.md"), []byte("# summary\n"), 0o600))
+
+	require.NoError(t, adapter.SyncWorktreeChanges(ctx, workspace, cloneDir))
+
+	readmeBody, err := os.ReadFile(filepath.Join(cloneDir, "README.md"))
+	require.NoError(t, err)
+	require.Equal(t, "mutated readme\n", string(readmeBody))
+	addedBody, err := os.ReadFile(filepath.Join(cloneDir, "added.txt"))
+	require.NoError(t, err)
+	require.Equal(t, "added\n", string(addedBody))
+	_, statErr := os.Stat(filepath.Join(cloneDir, "docs", "old.txt"))
+	require.True(t, os.IsNotExist(statErr), "deleted files must be removed from the clone")
+	_, statErr = os.Stat(filepath.Join(cloneDir, ".sofa"))
+	require.True(t, os.IsNotExist(statErr), ".sofa must never be synced into the clone")
+}
+
+// TestCLIAdapterCloneShallowSnapshotEscapesURLSensitivePathsIntegration covers QC-007: a workspace
+// whose real directory name contains a literal percent sequence must still clone shallowly. Git
+// decodes percent escapes in file:// URLs, so an unescaped "%41" would resolve to "A".
+func TestCLIAdapterCloneShallowSnapshotEscapesURLSensitivePathsIntegration(t *testing.T) {
+	ctx := context.Background()
+	_, seedDir, baseSHA := initBareRepoWithBaseCommit(t)
+
+	root := t.TempDir()
+	parent := filepath.Join(root, "lit%41dir with space")
+	require.NoError(t, os.MkdirAll(parent, 0o755))
+	workspace := filepath.Join(parent, "workspace")
+	runTestGit(t, root, "clone", seedDir, workspace)
+
+	cloneDir := filepath.Join(root, "qc-workspace-r1")
+	require.NoError(t, NewCLIAdapter(CLIAdapterOptions{}).CloneShallowSnapshot(ctx, workspace, cloneDir))
+
+	_, err := os.Stat(filepath.Join(cloneDir, ".git", "shallow"))
+	require.NoError(t, err, "a percent/space-containing source path must still produce a shallow clone")
+	require.Equal(t, baseSHA, runTestGit(t, cloneDir, "rev-parse", "HEAD"))
+}

@@ -23,6 +23,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/spf13/cobra"
@@ -117,8 +118,9 @@ func newWorkerCommand(opts Options) *cobra.Command {
 			if rtBin == "" {
 				rtBin = "podman"
 			}
-			eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: rtBin})
-			platform := detectTargetPlatformBestEffort(ctx, eng)
+			containerEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: rtBin})
+			eng := devSandboxEngine(containerEng)
+			platform := detectTargetPlatformBestEffort(ctx, containerEng)
 
 			adapter := &daprControlPlaneAdapter{provider: cpClientProvider}
 			wd, err := daemon.New(daemon.Options{
@@ -141,20 +143,23 @@ func newWorkerCommand(opts Options) *cobra.Command {
 						return runner.WorkerRunnerDeps{}, cpErr
 					}
 					gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
-					nodeEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-						RuntimeBin: rtBin,
-						GitAdapter: gitAdapter,
+					nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
+						Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
+						Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
+							RuntimeBin: rtBin,
+							GitAdapter: gitAdapter,
+						}),
 					})
+					installer := harnessinstaller.NewInstaller()
 					return runner.WorkerRunnerDeps{
-						ControlPlane:  remoteCP,
-						GitAdapter:    gitAdapter,
-						BlobStore:     blobStore,
-						ArtifactSvc:   artifact.NewService(blobStore, artifact.ServiceOptions{}),
-						SandboxEngine: nodeEng,
-						SessionLauncher: &runner.ContainerSessionLauncher{
-							Installer:    harnessinstaller.NewInstaller(),
-							ToolCacheDir: toolCacheDir,
-							StartTimeout: 60 * time.Second,
+						ControlPlane:    remoteCP,
+						GitAdapter:      gitAdapter,
+						BlobStore:       blobStore,
+						ArtifactSvc:     artifact.NewService(blobStore, artifact.ServiceOptions{}),
+						SandboxEngine:   nodeEng,
+						SessionLauncher: devSessionLauncher(installer, toolCacheDir, 60*time.Second),
+						ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
+							return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
 						},
 					}, nil
 				},

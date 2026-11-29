@@ -21,14 +21,42 @@ type ChangedPath struct {
 //   - writableGlobs != nil && len(writableGlobs) == 0: forbid all paths.
 //   - For renames (OldPath != ""), both OldPath and Path must satisfy writableGlobs.
 func FindUnauthorizedPaths(changed []ChangedPath, writableGlobs []string) []string {
-	if writableGlobs == nil || len(changed) == 0 {
+	return FindUnauthorizedPathsWithForbidden(changed, writableGlobs, nil)
+}
+
+// FindUnauthorizedPathsWithForbidden is FindUnauthorizedPaths plus a hard deny-list: any changed
+// path (or rename OldPath) whose first "/"-segment matches one of forbiddenPrefixes is always
+// unauthorized, even when it matches writableGlobs such as "**". A trailing "/" on a forbidden
+// prefix is ignored, so ".sofa/" and ".sofa" are equivalent.
+func FindUnauthorizedPathsWithForbidden(changed []ChangedPath, writableGlobs, forbiddenPrefixes []string) []string {
+	if len(changed) == 0 {
 		return nil
+	}
+	if writableGlobs == nil && len(forbiddenPrefixes) == 0 {
+		return nil
+	}
+
+	forbidden := make(map[string]struct{}, len(forbiddenPrefixes))
+	for _, prefix := range forbiddenPrefixes {
+		p := strings.Trim(strings.ReplaceAll(strings.TrimSpace(prefix), "\\", "/"), "/")
+		if p == "" {
+			continue
+		}
+		forbidden[p] = struct{}{}
 	}
 
 	unauthorized := make(map[string]struct{})
 	addIfUnauthorized := func(raw string) {
 		p := cleanRelPOSIXPath(raw)
 		if p == "" {
+			return
+		}
+		first, _, _ := strings.Cut(p, "/")
+		if _, denied := forbidden[first]; denied {
+			unauthorized[p] = struct{}{}
+			return
+		}
+		if writableGlobs == nil {
 			return
 		}
 		if len(writableGlobs) == 0 || !matchesAnyGlob(p, writableGlobs) {

@@ -80,6 +80,11 @@ func (r *WorkerRunner) toolExecForContainer(containerID string) toolruntime.Cont
 		return r.deps.ToolExecFactory(containerID)
 	}
 	if strings.TrimSpace(containerID) == "" {
+		if dispatcher, ok := r.deps.SandboxEngine.(*sandboxruntime.DispatchEngine); ok && dispatcher != nil {
+			// A blank container id dispatches to the host engine, so host go_tools and
+			// external_tools never need a direct os/exec call in the runner.
+			return toolruntime.NewPodmanContainerExec(dispatcher, "")
+		}
 		return nil
 	}
 	return toolruntime.NewPodmanContainerExec(r.sandboxEngine(), containerID)
@@ -148,7 +153,19 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
 
-	platform, err := r.resolveTargetPlatform(ctx, req)
+	workIsHost := sandboxspec.HostRuntime == workSandbox.Runtime
+	qcIsHost := sandboxspec.HostRuntime == qcSandbox.Runtime
+	var hostGit hostWorkspaceGit
+	if workIsHost || qcIsHost {
+		hg, hostErr := hostWorkspaceGitFor(r.deps.GitAdapter)
+		if hostErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: hostErr.Error()}, hostErr
+		}
+		hostGit = hg
+	}
+	forbiddenPrefixes := forbiddenPrefixesForPhases(workIsHost)
+
+	workPlatform, qcPlatform, err := r.resolvePhasePlatforms(ctx, req, workIsHost, qcIsHost)
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
@@ -170,8 +187,18 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 	qcStoreDir := filepath.Join(execRoot, "qc-session-store")
 	workToolsDir := filepath.Join(execRoot, "tools", "work")
 	qcToolsDir := filepath.Join(execRoot, "tools", "qc")
+	if workIsHost {
+		importsDir = filepath.Join(workspaceDir, workerspec.HostImportsRoot)
+		artifactsDir = filepath.Join(workspaceDir, workerspec.HostArtifactsRoot)
+	}
 
-	for _, dir := range []string{importsDir, artifactsDir, workStoreDir, qcStoreDir, workToolsDir, qcToolsDir} {
+	execRootDirs := []string{workStoreDir, qcStoreDir, workToolsDir, qcToolsDir}
+	if !workIsHost {
+		execRootDirs = append(execRootDirs, importsDir, artifactsDir)
+	} else {
+		execRootDirs = append(execRootDirs, workspaceDir, importsDir, artifactsDir)
+	}
+	for _, dir := range execRootDirs {
 		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: mkErr.Error()}, fmt.Errorf("create worker temp dir %q: %w", dir, mkErr)
 		}
@@ -279,6 +306,12 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		return NodeOutcome{Status: StatusFailed, FailureReason: recErr.Error()}, recErr
 	}
 
+	if workIsHost {
+		if exclErr := ensureHostWorkspaceExclude(ctx, hostGit, workspaceDir); exclErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: exclErr.Error()}, exclErr
+		}
+	}
+
 	if err := artSvc.StageImports(ctx, importsDir, req.Imports); err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
@@ -370,6 +403,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			ImportsDir:       importsDir,
 			SandboxMounts:    workSandbox.Mounts,
 			StageRootDir:     filepath.Join(execRoot, fmt.Sprintf("work-skills-r%d", workAttempt)),
+			HostMode:         sandboxspec.HostRuntime == workSandbox.Runtime,
 		})
 		if skillErr != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: skillErr.Error()}, skillErr
@@ -393,6 +427,13 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			SessionStoreDir:   workStoreDir,
 		}
 
+		workWorkingDir := sandboxruntime.DefaultContainerWorkingDir
+		workSessionStoreDir := "/.sofa/session-store"
+		if workIsHost {
+			workWorkingDir = workspaceDir
+			workSessionStoreDir = workStoreDir
+		}
+
 		workBaseSession := harnessruntime.SessionConfig{
 			SessionID:             lastWorkSessionID,
 			ResumeSessionID:       resumeID,
@@ -400,8 +441,8 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			Profile:               req.Worker.Profile,
 			ReasoningEffort:       req.Worker.ReasoningEffort,
 			SystemPrompt:          effectiveSysPrompt,
-			WorkingDirectory:      sandboxruntime.DefaultContainerWorkingDir,
-			SessionStoreDirectory: "/.sofa/session-store",
+			WorkingDirectory:      workWorkingDir,
+			SessionStoreDirectory: workSessionStoreDir,
 			PermissionMode:        effectivePermission(req.Worker.Permission),
 			Provider:              matWorkProvider,
 			HarnessEnv:            matWorkHarnessEnv,
@@ -415,28 +456,35 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		}
 
 		workRes, workErr := r.runWorkAttempt(ctx, workAttemptParams{
-			Req:          req,
-			Sandbox:      workSandbox,
-			Harness:      workHarness,
-			MountLayout:  workLayout,
-			GoTools:      workGoTools,
-			Platform:     platform,
-			BaseSession:  workBaseSession,
-			Prompt:       turnPrompt,
-			DiarySummary: diaryContext,
-			ToolBindings: workBindings,
-			MCPResources: workMCPResources,
-			RetryPolicy:  workRetry,
-			WorkspaceDir: workspaceDir,
-			ImportsDir:   importsDir,
-			ArtifactsDir: artifactsDir,
+			Req:               req,
+			Sandbox:           workSandbox,
+			Harness:           workHarness,
+			MountLayout:       workLayout,
+			GoTools:           workGoTools,
+			Platform:          workPlatform,
+			BaseSession:       workBaseSession,
+			Prompt:            turnPrompt,
+			DiarySummary:      diaryContext,
+			ToolBindings:      workBindings,
+			MCPResources:      workMCPResources,
+			RetryPolicy:       workRetry,
+			WorkspaceDir:      workspaceDir,
+			ImportsDir:        importsDir,
+			ArtifactsDir:      artifactsDir,
+			ForbiddenPrefixes: forbiddenPrefixes,
+			HostMode:          workIsHost,
+			HostToolsDir:      workToolsDir,
+			SkillDirs:         absoluteSkillDirs(workSkills.SkillDirectories),
 			CheckpointFn: func(cctx context.Context, d session.DiaryInput) error {
+				if gateErr := r.revertForbiddenPathsIfPresent(cctx, workspaceDir, forbiddenPrefixes); gateErr != nil {
+					return gateErr
+				}
 				_, saveErr := ckptMgr.SaveCheckpoint(cctx, req.Epoch, workspaceDir, artifactsDir, req.Worker.WritablePaths, d)
 				return saveErr
 			},
 		})
 		if workErr != nil {
-			if rbErr := r.rollbackUnauthorizedIfPresent(ctx, workspaceDir, req.Worker.WritablePaths); rbErr != nil {
+			if rbErr := r.rollbackUnauthorizedIfPresent(ctx, workspaceDir, req.Worker.WritablePaths, forbiddenPrefixes); rbErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: rbErr.Error()}, rbErr
 			}
 			if errors.Is(workErr, session.ErrProtocolAttemptsExhausted) {
@@ -459,6 +507,9 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		switch workRes.Outcome.Status {
 		case session.OutcomeWaitingHuman:
 			pauseDiary := effectiveCheckpointDiary(lastDiary, "paused for human input", "resume after human decision")
+			if gateErr := r.revertForbiddenPathsIfPresent(ctx, workspaceDir, forbiddenPrefixes); gateErr != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: gateErr.Error()}, gateErr
+			}
 			if _, ckptErr := ckptMgr.SaveCheckpoint(ctx, req.Epoch, workspaceDir, artifactsDir, req.Worker.WritablePaths, pauseDiary); ckptErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: ckptErr.Error()}, ckptErr
 			}
@@ -480,7 +531,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			if !found {
 				return NodeOutcome{Status: StatusFailed, FailureReason: "agent escalated without matching fallback"}, nil
 			}
-			if rbErr := r.rollbackUnauthorizedIfPresent(ctx, workspaceDir, req.Worker.WritablePaths); rbErr != nil {
+			if rbErr := r.rollbackUnauthorizedIfPresent(ctx, workspaceDir, req.Worker.WritablePaths, forbiddenPrefixes); rbErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: rbErr.Error()}, rbErr
 			}
 			escDiary := effectiveCheckpointDiary(lastDiary, "agent escalated to fallback "+fb.Name, "hand off to "+fb.Target)
@@ -505,7 +556,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		if err != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 		}
-		if unauth := git.FindUnauthorizedPaths(changed, req.Worker.WritablePaths); len(unauth) > 0 {
+		if unauth := git.FindUnauthorizedPathsWithForbidden(changed, req.Worker.WritablePaths, forbiddenPrefixes); len(unauth) > 0 {
 			if rbErr := r.deps.GitAdapter.RevertPaths(ctx, workspaceDir, unauth); rbErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: rbErr.Error()}, rbErr
 			}
@@ -533,16 +584,45 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			}
 		}
 
+		// Step 2b2: Host QC isolation. QC (gatekeepers and the read-only session) must never receive
+		// the main workspace, so it runs against a disposable `git clone --depth=1 --no-local`.
+		var hostQC *hostQCWorkspace
+		if qcIsHost && req.Worker.QC != nil && (len(req.Worker.QC.Gatekeepers) > 0 || len(qcCriteria) > 0) {
+			hostQC, err = r.prepareHostQCWorkspace(ctx, execRoot, workspaceDir, hostQCStateDirs{
+				ArtifactsDir: artifactsDir,
+				ImportsDir:   importsDir,
+			}, qcRound+1)
+			if err != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+			}
+		}
+		qcWorkspaceDir := workspaceDir
+		qcImportsDir := importsDir
+		qcArtifactsDir := artifactsDir
+		if hostQC != nil {
+			qcWorkspaceDir = hostQC.WorkspaceDir
+			qcImportsDir = hostQC.ImportsDir
+			qcArtifactsDir = hostQC.ArtifactsDir
+		}
+
 		// Step 2c: Deterministic gatekeeper containers inside QC phase (using qcSandbox).
-		if req.Worker.QC != nil && len(req.Worker.QC.Gatekeepers) > 0 {
+		hasQCGatekeepers := req.Worker.QC != nil && len(req.Worker.QC.Gatekeepers) > 0
+		if hasQCGatekeepers {
 			gkFail, gkErr := r.sandboxEngine().RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
 				Sandbox:          qcSandbox,
-				HostWorkspaceDir: workspaceDir,
+				HostWorkspaceDir: qcWorkspaceDir,
 				BundleDir:        req.BundleDir,
-				ImportsDir:       importsDir,
-				ArtifactsDir:     artifactsDir,
+				ImportsDir:       qcImportsDir,
+				ArtifactsDir:     qcArtifactsDir,
 				HostOS:           hostOS,
 			}, req.Worker.QC.Gatekeepers)
+			// Step 2c2: verify isolation as soon as the gatekeepers return and before their result is
+			// interpreted. Every gatekeeper exit - error, rework, exhausted-gatekeeper fallback or
+			// plain failure - must observe the pre-gatekeeper state, so a mutating gatekeeper can
+			// never become the state QC audits or the artifacts that get published.
+			if tamperErr := hostQC.verifyIsolation(); tamperErr != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: tamperErr.Error()}, tamperErr
+			}
 			if gkErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: gkErr.Error()}, gkErr
 			}
@@ -572,6 +652,14 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			}
 		}
 
+		// Step 2c3: gatekeeper-free host QC rounds still need the pre-QC isolation check, so the LLM
+		// session never starts against a clone or Work state that has already diverged.
+		if hostQC != nil && !hasQCGatekeepers {
+			if tamperErr := hostQC.verifyIsolation(); tamperErr != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: tamperErr.Error()}, tamperErr
+			}
+		}
+
 		// Step 2d: Independent read-only container QC session (only when criteria present).
 		if req.Worker.QC != nil && len(qcCriteria) > 0 {
 			qcRound++
@@ -579,7 +667,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 				Round:           qcRound,
 				Criteria:        qcCriteria,
 				Ledger:          qcLedger,
-				Platform:        platform,
+				Platform:        qcPlatform,
 				HostOS:          hostOS,
 				LookupEnv:       lookupEnv,
 				QCSandbox:       qcSandbox,
@@ -587,12 +675,13 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 				HasWorkProvider: hasWorkProvider,
 				WorkProvider:    workProvider,
 				WorkRetry:       workRetry,
-				WorkspaceDir:    workspaceDir,
-				ImportsDir:      importsDir,
-				ArtifactsDir:    artifactsDir,
+				WorkspaceDir:    qcWorkspaceDir,
+				ImportsDir:      qcImportsDir,
+				ArtifactsDir:    qcArtifactsDir,
 				ToolsDir:        qcToolsDir,
 				SessionStoreDir: qcStoreDir,
 				ExecRoot:        execRoot,
+				HostQC:          hostQC,
 			})
 			if snapErr := r.persistQCLedger(ctx, req.Epoch, qcLedger); snapErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: snapErr.Error()}, snapErr
@@ -760,22 +849,26 @@ func (r *WorkerRunner) handleApprovalAndPublish(
 }
 
 type workAttemptParams struct {
-	Req          NodeExecutionRequest
-	Sandbox      sandboxspec.SandboxConfig
-	Harness      harnessspec.HarnessConfig
-	MountLayout  sandboxruntime.SessionMountLayout
-	GoTools      []plan.ToolSpec
-	Platform     harnessinstaller.Platform
-	BaseSession  harnessruntime.SessionConfig
-	Prompt       string
-	DiarySummary string
-	ToolBindings []toolruntime.ToolBinding
-	MCPResources []toolruntime.MCPResourceSpec
-	RetryPolicy  provider.RetryPolicy
-	WorkspaceDir string
-	ImportsDir   string
-	ArtifactsDir string
-	CheckpointFn func(context.Context, session.DiaryInput) error
+	Req               NodeExecutionRequest
+	Sandbox           sandboxspec.SandboxConfig
+	Harness           harnessspec.HarnessConfig
+	MountLayout       sandboxruntime.SessionMountLayout
+	GoTools           []plan.ToolSpec
+	Platform          harnessinstaller.Platform
+	BaseSession       harnessruntime.SessionConfig
+	Prompt            string
+	DiarySummary      string
+	ToolBindings      []toolruntime.ToolBinding
+	MCPResources      []toolruntime.MCPResourceSpec
+	RetryPolicy       provider.RetryPolicy
+	WorkspaceDir      string
+	ImportsDir        string
+	ArtifactsDir      string
+	ForbiddenPrefixes []string
+	HostMode          bool
+	HostToolsDir      string
+	SkillDirs         []string
+	CheckpointFn      func(context.Context, session.DiaryInput) error
 }
 
 func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) (session.WorkResult, error) {
@@ -806,6 +899,9 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 			BundleDir:    p.Req.BundleDir,
 			Exec:         r.toolExecForContainer(handle.ContainerID()),
 			LookupEnv:    p.Req.LookupEnv,
+			HostMode:     p.HostMode,
+			HostToolsDir: p.HostToolsDir,
+			SkillDirs:    p.SkillDirs,
 		})
 	}
 
@@ -829,11 +925,12 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		Sleep:                 p.Req.Sleep,
 		Jitter:                p.Req.Jitter,
 		Hooks: &workerControlHooks{
-			cp:            r.deps.ControlPlane,
-			gitAdapter:    r.deps.GitAdapter,
-			workspaceDir:  p.WorkspaceDir,
-			writablePaths: p.Req.Worker.WritablePaths,
-			onCheckpoint:  p.CheckpointFn,
+			cp:                r.deps.ControlPlane,
+			gitAdapter:        r.deps.GitAdapter,
+			workspaceDir:      p.WorkspaceDir,
+			writablePaths:     p.Req.Worker.WritablePaths,
+			forbiddenPrefixes: p.ForbiddenPrefixes,
+			onCheckpoint:      p.CheckpointFn,
 		},
 	})
 
@@ -862,6 +959,9 @@ type qcRoundParams struct {
 	ToolsDir        string
 	SessionStoreDir string
 	ExecRoot        string
+	// HostQC is non-nil when the QC sandbox runs on the host runtime and QC must use the isolated
+	// shallow clone instead of the main workspace.
+	HostQC *hostQCWorkspace
 }
 
 func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest, p qcRoundParams) (session.QCResult, error) {
@@ -940,6 +1040,7 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		ImportsDir:       p.ImportsDir,
 		SandboxMounts:    qcSandbox.Mounts,
 		StageRootDir:     filepath.Join(p.ExecRoot, fmt.Sprintf("qc-skills-r%d", p.Round)),
+		HostMode:         sandboxspec.HostRuntime == qcSandbox.Runtime,
 	})
 	if err != nil {
 		return session.QCResult{}, err
@@ -982,6 +1083,7 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		}
 	}()
 
+	qcIsHost := sandboxspec.HostRuntime == qcSandbox.Runtime
 	var toolExec *toolruntime.Executor
 	if len(qcBindings) > 0 {
 		toolExec = toolruntime.NewExecutor(toolruntime.ExecutorOptions{
@@ -990,9 +1092,18 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 			BundleDir:    req.BundleDir,
 			Exec:         r.toolExecForContainer(handle.ContainerID()),
 			LookupEnv:    p.LookupEnv,
+			HostMode:     qcIsHost,
+			HostToolsDir: p.ToolsDir,
+			SkillDirs:    absoluteSkillDirs(qcSkills.SkillDirectories),
 		})
 	}
 
+	qcWorkingDir := sandboxruntime.DefaultContainerWorkingDir
+	qcSessionStoreDir := "/.sofa/session-store"
+	if qcIsHost {
+		qcWorkingDir = p.WorkspaceDir
+		qcSessionStoreDir = p.SessionStoreDir
+	}
 	qcPrompt := buildQCPrompt(req.QCPrompt, p.Round, p.Criteria, p.Ledger)
 	qcBaseSession := harnessruntime.SessionConfig{
 		Model:           qcModel,
@@ -1003,8 +1114,8 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 			WorkingDir:     p.WorkspaceDir,
 			Artifacts:      req.Worker.Artifacts,
 		}),
-		WorkingDirectory:      sandboxruntime.DefaultContainerWorkingDir,
-		SessionStoreDirectory: "/.sofa/session-store",
+		WorkingDirectory:      qcWorkingDir,
+		SessionStoreDirectory: qcSessionStoreDir,
 		PermissionMode:        qcPermission,
 		Provider:              matQCProvider,
 		HarnessEnv:            matQCHarnessEnv,
@@ -1038,15 +1149,25 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 	if closeErr := handle.Close(); closeErr != nil && qcErr == nil {
 		return qcRes, closeErr
 	}
+	// The baseline captured before the gatekeepers ran is reused here, so neither a mutating
+	// gatekeeper nor the read-only QC session itself can become the reference state. The Work
+	// workspace and the artifact/import directories that will be published are verified as well,
+	// because a tracked symlink inside the clone can resolve back into them.
+	if qcErr == nil {
+		if tamperErr := p.HostQC.verifyIsolation(); tamperErr != nil {
+			return qcRes, tamperErr
+		}
+	}
 	return qcRes, qcErr
 }
 
 type workerControlHooks struct {
-	cp            NodeControlPlane
-	gitAdapter    git.Adapter
-	workspaceDir  string
-	writablePaths []string
-	onCheckpoint  func(context.Context, session.DiaryInput) error
+	cp                NodeControlPlane
+	gitAdapter        git.Adapter
+	workspaceDir      string
+	writablePaths     []string
+	forbiddenPrefixes []string
+	onCheckpoint      func(context.Context, session.DiaryInput) error
 }
 
 func (h *workerControlHooks) DrainInterjections(ctx context.Context) ([]session.HumanInterjection, error) {
@@ -1065,7 +1186,7 @@ func (h *workerControlHooks) ValidateWorkspaceForHandoff(ctx context.Context) ([
 	if err != nil {
 		return nil, err
 	}
-	return git.FindUnauthorizedPaths(changed, h.writablePaths), nil
+	return git.FindUnauthorizedPathsWithForbidden(changed, h.writablePaths, h.forbiddenPrefixes), nil
 }
 
 func (r *WorkerRunner) resolveTargetPlatform(ctx context.Context, req NodeExecutionRequest) (harnessinstaller.Platform, error) {
@@ -1081,8 +1202,34 @@ func (r *WorkerRunner) resolveTargetPlatform(ctx context.Context, req NodeExecut
 	return harnessinstaller.Platform{OS: "linux", Arch: "amd64"}, nil
 }
 
-func (r *WorkerRunner) rollbackUnauthorizedIfPresent(ctx context.Context, workspaceDir string, writablePaths []string) error {
-	if writablePaths == nil {
+// resolvePhasePlatforms computes the target platform for the Work and QC phases independently so a
+// node may mix a host phase with a container phase.
+func (r *WorkerRunner) resolvePhasePlatforms(ctx context.Context, req NodeExecutionRequest, workIsHost, qcIsHost bool) (harnessinstaller.Platform, harnessinstaller.Platform, error) {
+	if !workIsHost && !qcIsHost {
+		p, err := r.resolveTargetPlatform(ctx, req)
+		return p, p, err
+	}
+	hostPlat, err := hostPlatform()
+	if err != nil {
+		return harnessinstaller.Platform{}, harnessinstaller.Platform{}, err
+	}
+	workPlat := hostPlat
+	qcPlat := hostPlat
+	if !workIsHost {
+		if workPlat, err = r.resolveTargetPlatform(ctx, req); err != nil {
+			return harnessinstaller.Platform{}, harnessinstaller.Platform{}, err
+		}
+	}
+	if !qcIsHost {
+		if qcPlat, err = r.resolveTargetPlatform(ctx, req); err != nil {
+			return harnessinstaller.Platform{}, harnessinstaller.Platform{}, err
+		}
+	}
+	return workPlat, qcPlat, nil
+}
+
+func (r *WorkerRunner) rollbackUnauthorizedIfPresent(ctx context.Context, workspaceDir string, writablePaths []string, forbiddenPrefixes []string) error {
+	if writablePaths == nil && len(forbiddenPrefixes) == 0 {
 		return nil
 	}
 	if _, err := os.Stat(workspaceDir); err != nil {
@@ -1092,7 +1239,32 @@ func (r *WorkerRunner) rollbackUnauthorizedIfPresent(ctx context.Context, worksp
 	if err != nil {
 		return err
 	}
-	unauth := git.FindUnauthorizedPaths(changed, writablePaths)
+	unauth := git.FindUnauthorizedPathsWithForbidden(changed, writablePaths, forbiddenPrefixes)
+	if len(unauth) == 0 {
+		return nil
+	}
+	return r.deps.GitAdapter.RevertPaths(ctx, workspaceDir, unauth)
+}
+
+// revertForbiddenPathsIfPresent reverts any changed path under a host forbidden prefix (for
+// example `.sofa/`) before a checkpoint is written. Automatic pause, escalation, and periodic
+// checkpoints therefore can never publish non-committable state, regardless of the configured
+// writable_paths allowlist (including `**`) or a missing allowlist.
+func (r *WorkerRunner) revertForbiddenPathsIfPresent(ctx context.Context, workspaceDir string, forbiddenPrefixes []string) error {
+	if len(forbiddenPrefixes) == 0 {
+		return nil
+	}
+	if _, err := os.Stat(workspaceDir); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	changed, err := r.deps.GitAdapter.StatusPaths(ctx, workspaceDir)
+	if err != nil {
+		return err
+	}
+	unauth := git.FindUnauthorizedPathsWithForbidden(changed, nil, forbiddenPrefixes)
 	if len(unauth) == 0 {
 		return nil
 	}

@@ -11,6 +11,7 @@ import (
 
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 )
 
 type sessionSkillsInput struct {
@@ -22,6 +23,9 @@ type sessionSkillsInput struct {
 	ImportsDir       string
 	SandboxMounts    []sandboxspec.MountSpec
 	StageRootDir     string
+	// HostMode relocates skill directories to absolute host paths and stages disabled skills into
+	// absolute <StageRootDir>/dir-NN directories. Container mode ignores it.
+	HostMode bool
 }
 
 type preparedSessionSkills struct {
@@ -53,7 +57,13 @@ func prepareSessionSkills(in sessionSkillsInput) (preparedSessionSkills, error) 
 		if trimmed == "" {
 			continue
 		}
-		relocated, err := relocateSkillDirectory(trimmed, in.BundleDir)
+		var relocated string
+		var err error
+		if in.HostMode {
+			relocated, err = relocateSkillDirectoryForHost(trimmed, in.BundleDir, in.WorkspaceDir, in.ImportsDir)
+		} else {
+			relocated, err = relocateSkillDirectory(trimmed, in.BundleDir)
+		}
 		if err != nil {
 			return preparedSessionSkills{}, err
 		}
@@ -78,10 +88,33 @@ func prepareSessionSkills(in sessionSkillsInput) (preparedSessionSkills, error) 
 	for i, containerDir := range relocatedDirs {
 		finalDirs[i] = containerDir
 
-		hostDir, mapped := mapContainerSkillDirToHost(containerDir, in.BundleDir, in.WorkspaceDir, in.ImportsDir, in.SandboxMounts)
+		var hostDir string
+		var mapped bool
+		if in.HostMode {
+			hostDir, mapped = underHostSkillRoot(containerDir, in.BundleDir, in.WorkspaceDir, in.ImportsDir)
+		}
 		if !mapped {
+			hostDir, mapped = mapContainerSkillDirToHost(containerDir, in.BundleDir, in.WorkspaceDir, in.ImportsDir, in.SandboxMounts)
+		}
+		if !mapped {
+			// In host mode an absolute directory that escapes every permitted root (bundle,
+			// workspace, imports, sandbox mount sources) is a configuration error: it would
+			// otherwise be handed to the harness as an unvetted path outside the sandbox.
+			if in.HostMode && filepath.IsAbs(containerDir) {
+				return preparedSessionSkills{}, fmt.Errorf(
+					"worker runner: skill_directories entry %q is outside the permitted host roots (bundle, workspace, imports, or a sandbox mount source)", containerDir)
+			}
 			hasUnmappedDir = true
 			continue
+		}
+		if in.HostMode {
+			finalDirs[i] = hostDir
+			// The lexical root check above cannot see a symlinked ancestor that resolves outside
+			// every permitted root, so containment is re-checked on the resolved path before the
+			// directory is read or forwarded to the harness.
+			if err := verifyHostSkillContainment(containerDir, hostDir, hostSkillRoots(in)); err != nil {
+				return preparedSessionSkills{}, err
+			}
 		}
 		info, err := os.Lstat(hostDir)
 		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
@@ -148,7 +181,11 @@ func prepareSessionSkills(in sessionSkillsInput) (preparedSessionSkills, error) 
 				}
 			}
 			stagedAny = true
-			finalDirs[i] = "/.sofa/skills/" + dirSlot
+			if in.HostMode {
+				finalDirs[i] = destRoot
+			} else {
+				finalDirs[i] = "/.sofa/skills/" + dirSlot
+			}
 		}
 	}
 
@@ -243,6 +280,75 @@ func relocateSkillDirectory(raw, bundleDir string) (string, error) {
 	return sandboxruntime.DefaultContainerWorkingDir + "/" + cleaned, nil
 }
 
+// relocateSkillDirectoryForHost maps a skill_directories entry to an absolute host path.
+//
+//   - config/..., modules/..., external_skills/... -> <BundleDir>/...
+//   - .sofa/imports/... (relative or absolute) -> <ImportsDir>/...
+//   - any other relative path -> <WorkspaceDir>/...
+//   - container-shaped absolute paths that are still passed through are returned unchanged and are
+//     later host-mapped by mapContainerSkillDirToHost.
+func relocateSkillDirectoryForHost(raw, bundleDir, workspaceDir, importsDir string) (string, error) {
+	if filepath.IsAbs(raw) && !strings.HasPrefix(raw, "/") {
+		for _, seg := range strings.Split(filepath.ToSlash(raw), "/") {
+			if seg == ".." {
+				return "", fmt.Errorf("worker runner: skill_directories entry %q must not contain '..'", raw)
+			}
+		}
+		return filepath.Clean(raw), nil
+	}
+	if strings.Contains(raw, "\\") {
+		return "", fmt.Errorf("worker runner: skill_directories entry %q must use '/' separators", raw)
+	}
+	if len(raw) >= 2 && isASCIIAlphaByte(raw[0]) && raw[1] == ':' {
+		return "", fmt.Errorf("worker runner: skill_directories entry %q must not contain a drive prefix", raw)
+	}
+	for _, seg := range strings.Split(raw, "/") {
+		if seg == ".." {
+			return "", fmt.Errorf("worker runner: skill_directories entry %q must not contain '..'", raw)
+		}
+	}
+	if strings.HasPrefix(raw, "/") {
+		return path.Clean(raw), nil
+	}
+
+	cleaned := path.Clean(raw)
+	cleaned = strings.TrimPrefix(cleaned, "./")
+	if cleaned == "" || cleaned == "." {
+		return filepath.Clean(workspaceDir), nil
+	}
+
+	if cleaned == workerspec.HostImportsRoot || strings.HasPrefix(cleaned, workerspec.HostImportsRoot+"/") {
+		rel := strings.TrimPrefix(cleaned, workerspec.HostImportsRoot)
+		rel = strings.TrimPrefix(rel, "/")
+		base := filepath.Clean(importsDir)
+		if rel == "" {
+			return base, nil
+		}
+		return filepath.Join(base, filepath.FromSlash(rel)), nil
+	}
+
+	if isBundleSkillRelative(cleaned) {
+		base := filepath.Clean(bundleDir)
+		direct := filepath.Join(base, filepath.FromSlash(cleaned))
+		if _, err := os.Stat(direct); err == nil {
+			return direct, nil
+		}
+		if cleaned == "config" {
+			if info, statErr := os.Stat(base); statErr == nil && info.IsDir() {
+				return base, nil
+			}
+		} else if strings.HasPrefix(cleaned, "config/") {
+			stripped := strings.TrimPrefix(cleaned, "config/")
+			if _, statErr := os.Stat(filepath.Join(base, filepath.FromSlash(stripped))); statErr == nil {
+				return filepath.Join(base, filepath.FromSlash(stripped)), nil
+			}
+		}
+		return direct, nil
+	}
+
+	return filepath.Join(filepath.Clean(workspaceDir), filepath.FromSlash(cleaned)), nil
+}
+
 func isBundleSkillRelative(cleaned string) bool {
 	return cleaned == "config" ||
 		strings.HasPrefix(cleaned, "config/") ||
@@ -293,6 +399,81 @@ func mapContainerSkillDirToHost(containerDir, bundleDir, workspaceDir, importsDi
 			rel := strings.TrimPrefix(containerDir, target+"/")
 			return filepath.Join(src, filepath.FromSlash(rel)), true
 		}
+	}
+	return "", false
+}
+
+// underHostSkillRoot reports whether dir is already an absolute host path inside one of the
+// host-mode skill roots, so host relocation results are used verbatim instead of being treated as
+// container paths.
+// hostSkillRoots returns the host directories a skill directory may live in, in a deterministic
+// order (bundle, workspace, imports, then sandbox mount sources).
+func hostSkillRoots(in sessionSkillsInput) []string {
+	roots := make([]string, 0, 3+len(in.SandboxMounts))
+	for _, root := range []string{in.BundleDir, in.WorkspaceDir, in.ImportsDir} {
+		if trimmed := strings.TrimSpace(root); trimmed != "" {
+			roots = append(roots, filepath.Clean(trimmed))
+		}
+	}
+	for _, m := range in.SandboxMounts {
+		if src := strings.TrimSpace(m.Source); src != "" {
+			roots = append(roots, filepath.Clean(src))
+		}
+	}
+	return roots
+}
+
+// verifyHostSkillContainment rejects a host skill directory whose resolved location escapes every
+// permitted root. A directory such as <bundle>/skills/link/sub passes the lexical check even when
+// link is a symlink to a directory outside the sandbox, so the resolved path must be contained as
+// well before the directory is read or forwarded as a SkillDirectories entry.
+//
+// A path that cannot be resolved (missing, unreadable) stays lenient: it is skipped by the caller
+// exactly like an unmapped skill directory.
+func verifyHostSkillContainment(entry, hostDir string, roots []string) error {
+	resolved, err := filepath.EvalSymlinks(hostDir)
+	if err != nil {
+		return nil
+	}
+	resolved = filepath.Clean(resolved)
+	for _, root := range roots {
+		rootPath := filepath.Clean(root)
+		if resolvedRoot, rootErr := filepath.EvalSymlinks(rootPath); rootErr == nil {
+			rootPath = filepath.Clean(resolvedRoot)
+		}
+		if !filepath.IsAbs(rootPath) {
+			continue
+		}
+		rel, relErr := filepath.Rel(rootPath, resolved)
+		if relErr != nil {
+			continue
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		return nil
+	}
+	return fmt.Errorf("worker runner: skill_directories entry %q is outside the permitted host roots (bundle, workspace, imports, or a sandbox mount source)", entry)
+}
+
+func underHostSkillRoot(dir string, roots ...string) (string, bool) {
+	cleaned := filepath.Clean(dir)
+	if !filepath.IsAbs(cleaned) {
+		return "", false
+	}
+	for _, root := range roots {
+		base := filepath.Clean(strings.TrimSpace(root))
+		if base == "" || !filepath.IsAbs(base) {
+			continue
+		}
+		rel, err := filepath.Rel(base, cleaned)
+		if err != nil {
+			continue
+		}
+		if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		return cleaned, true
 	}
 	return "", false
 }

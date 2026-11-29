@@ -54,6 +54,7 @@ flowchart TB
 
 ### 4.1 物理与凭据隔离边界
 - **宿主机工作进程（`sofa-worker`）**：可信运行时，持有 Git 远端推送凭据、Artifact `BlobStore` 凭据与 Dapr 通信入口；负责从 `BlobStore` 拉取 `.sofaplan` 资源只读挂载为容器的 `${path.module}`，按锁定哈希准备并只读挂载 `/.sofa/harness/` 插件目录，管理项目代码卷以及启动/销毁 Work、Gatekeeper、QC 容器（`sandbox.network` 默认 `"bridge"`，可按需配置 `"bridge"` | `"none"` | `"host"`）。
+- **宿主 phase 的分发与隔离**：`sandbox.runtime = "host"` 的 phase 由 `DispatchEngine` 按 phase 的 `sandbox.runtime` 分发（`Exec`/`gatekeeper` → 宿主引擎，其余 → 容器引擎），`SessionLauncher` 同样按 phase 分发（`HostSessionLauncher` 以 `NewHostSubprocessOpener` 直接起宿主插件子进程，`ContainerSessionLauncher` 不变），并按 phase 计算目标平台（宿主 phase 用宿主 `GOOS`/`GOARCH`，容器 phase 沿用容器平台）；宿主 phase 的 QC 只在 `qc-workspace-r<n>` 的 `--depth=1 --no-local` 克隆内运行，主工作区与 `.sofa/**` 从不进入 QC 或 `sofa/ckpt/*`、`sofa/work/*`。
 - **容器内部**：不可信沙箱边界，按 `writable_paths` 限制项目卷读写范围，其他目录（`/tmp`、`$HOME` 等）容器私有隔离；**绝不持有 Git 推送密钥或 Dapr 访问权，绝不允许调用任何宿主机命令**。
 
 ### 4.2 基于 `hashicorp/go-plugin`（gRPC）的多语言 Agent Harness 架构与 `tflint` 风格安装

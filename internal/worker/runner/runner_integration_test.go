@@ -4,10 +4,16 @@ package runner_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -550,4 +556,445 @@ func TestWorkerRunnerBundleMountSkillStagingAndGatekeeperIntegration(t *testing.
 		psAfter, psErr := exec.Command("podman", "ps", "-a", "--format", "{{.Names}}").CombinedOutput()
 		return psErr == nil && strings.TrimSpace(string(psBefore)) == strings.TrimSpace(string(psAfter))
 	}, 10*time.Second, 200*time.Millisecond)
+}
+
+// buildNativeScriptedPlugin builds ./testdata/scriptedplugin for the current GOOS/GOARCH so host
+// runtime integration tests need no cross-compilation.
+func buildNativeScriptedPlugin(t *testing.T) string {
+	t.Helper()
+	pluginRoot := t.TempDir()
+	exeName := "sofa-harness-scripted"
+	if runtime.GOOS == "windows" {
+		exeName += ".exe"
+	}
+	binPath := filepath.Join(pluginRoot, "sofa-harness-scripted", runtime.GOOS+"_"+runtime.GOARCH, exeName)
+	require.NoError(t, os.MkdirAll(filepath.Dir(binPath), 0o755))
+
+	cmd := exec.Command("go", "build", "-trimpath", "-o", binPath, "./testdata/scriptedplugin")
+	cmd.Env = append(os.Environ(), "CGO_ENABLED=0")
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "build native scriptedplugin: %s", string(out))
+	require.NoError(t, os.Chmod(binPath, 0o755))
+	return pluginRoot
+}
+
+// treeDigest hashes every regular file under root, excluding .git.
+func treeDigest(t *testing.T, root string) string {
+	t.Helper()
+	h := sha256.New()
+	var rels []string
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			if entry.Name() == ".git" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, relErr := filepath.Rel(root, path)
+		if relErr != nil {
+			return relErr
+		}
+		rels = append(rels, filepath.ToSlash(rel))
+		return nil
+	})
+	require.NoError(t, err)
+	sort.Strings(rels)
+	for _, rel := range rels {
+		body, readErr := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+		require.NoError(t, readErr)
+		fmt.Fprintf(h, "%s\x00%s\x00", rel, body)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// probeLauncher wraps the real host launcher to observe QC isolation while the clone is live.
+type probeLauncher struct {
+	inner runner.SessionLauncher
+	test  *testing.T
+
+	mu               sync.Mutex
+	workWS           string
+	mainDigestBefore string
+	mainDigestAfter  string
+	clonePath        string
+	cloneShallow     bool
+	cloneIsMain      bool
+}
+
+func (l *probeLauncher) Launch(ctx context.Context, req runner.SessionLaunchRequest) (runner.SessionHandle, error) {
+	l.mu.Lock()
+	phase := req.Phase
+	switch phase {
+	case "work":
+		if l.workWS == "" {
+			l.workWS = req.MountLayout.HostWorkspaceDir
+		}
+	case "qc":
+		l.clonePath = req.MountLayout.HostWorkspaceDir
+		if info, statErr := os.Stat(filepath.Join(l.clonePath, ".git", "shallow")); statErr == nil && !info.IsDir() {
+			l.cloneShallow = true
+		}
+		l.cloneIsMain = l.clonePath == l.workWS
+		l.mainDigestBefore = treeDigest(l.test, l.workWS)
+	}
+	l.mu.Unlock()
+
+	handle, err := l.inner.Launch(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return &probeHandle{SessionHandle: handle, launch: l, phase: phase}, nil
+}
+
+type probeHandle struct {
+	runner.SessionHandle
+	launch *probeLauncher
+	phase  string
+}
+
+func (h *probeHandle) Close() error {
+	err := h.SessionHandle.Close()
+	if h.phase == "qc" {
+		h.launch.mu.Lock()
+		h.launch.mainDigestAfter = treeDigest(h.launch.test, h.launch.workWS)
+		h.launch.mu.Unlock()
+	}
+	return err
+}
+
+func TestWorkerRunnerHostRuntimeEndToEndIntegration(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required for the host runtime integration test")
+	}
+	t.Setenv("SOFA_SCRIPTED_HOST_MODE", "1")
+
+	ctx := context.Background()
+	bareDir, _, baseSHA := initBareRepoForRunner(t)
+	pluginRoot := buildNativeScriptedPlugin(t)
+
+	sharedRoot := t.TempDir()
+	tempRoot := filepath.Join(sharedRoot, "runner-tmp")
+	blobStore, err := blob.NewLocalStore(filepath.Join(sharedRoot, "blobs"))
+	require.NoError(t, err)
+	artSvc := artifact.NewService(blobStore, artifact.ServiceOptions{})
+
+	runID := "run-host-int"
+	nodeAddr := "worker.host"
+	ledger := git.NewLedger(git.SourceRef{URL: bareDir, Branch: "main"})
+	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{Ledger: ledger})
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+		InitialEpoch:        1,
+		Ledger:              ledger,
+		OwnerNode:           nodeAddr,
+		CheckpointStatePath: filepath.Join(sharedRoot, "cp-ckpt.json"),
+		StatePath:           filepath.Join(sharedRoot, "cp-state.json"),
+	})
+	require.NoError(t, err)
+
+	probe := &probeLauncher{
+		inner: &runner.HostSessionLauncher{
+			Installer:    harnessinstaller.NewInstaller(),
+			ToolCacheDir: filepath.Join(sharedRoot, "tool-cache"),
+			StartTimeout: 60 * time.Second,
+		},
+		test: t,
+	}
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane:    cp,
+		GitAdapter:      gitAdapter,
+		BlobStore:       blobStore,
+		ArtifactSvc:     artSvc,
+		SandboxEngine:   sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
+		SessionLauncher: probe,
+	})
+	require.NoError(t, err)
+
+	outcome, err := r.Run(ctx, runner.NodeExecutionRequest{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		Epoch:       1,
+		RepoURL:     bareDir,
+		BasedSource: "main",
+		TempRoot:    tempRoot,
+		Sandboxes: map[string]sandboxspec.SandboxConfig{
+			"sandbox.host": {Runtime: sandboxspec.HostRuntime, Network: "host"},
+		},
+		Harnesses: map[string]harnessspec.HarnessConfig{
+			"harness.scripted": {Name: "scripted"},
+		},
+		PluginResolveOpts: harnessinstaller.ResolveOptions{PluginDir: pluginRoot},
+		Worker: workerspec.Config{
+			Sandbox:      baseSandboxRef("host"),
+			Harness:      baseHarnessRef("scripted"),
+			Model:        "work-model",
+			SystemPrompt: cty.StringVal("work"),
+			Prompt:       cty.StringVal("Implement feature"),
+			QC: &workerspec.QCConfig{
+				Criteria: cty.MapVal(map[string]cty.Value{
+					"feature_content": cty.StringVal("feature.txt and report.json must be valid"),
+				}),
+				Model:       "qc-model",
+				MaxQCRounds: 1,
+				Gatekeepers: []workerspec.GatekeeperConfig{{
+					Name:       "status",
+					Command:    []string{"git", "status", "--porcelain", "-uall"},
+					WorkingDir: ".",
+					Timeout:    "1m",
+				}},
+			},
+			Artifacts: map[string]workerspec.Artifact{
+				"report": {Name: "report", Type: "file", Path: "report.json", Description: "report", Required: true, NonEmpty: true},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
+	// Allow a small settle window so any late mutation would still be observed below.
+	time.Sleep(50 * time.Millisecond)
+
+	expectedBranch := git.WorkBranchName(runID, nodeAddr)
+	require.Equal(t, expectedBranch, outcome.WorkBranch)
+	require.NotEqual(t, baseSHA, outcome.CommitSHA)
+
+	// QC really ran inside the shallow clone and never touched the main workspace.
+	require.NotEmpty(t, probe.clonePath, "QC must have run in a clone")
+	require.True(t, probe.cloneShallow, "the QC clone must be shallow (.git/shallow)")
+	require.False(t, probe.cloneIsMain, "QC must never receive the main workspace")
+	require.Equal(t, "qc-workspace-r1", filepath.Base(probe.clonePath))
+	require.NotEmpty(t, probe.mainDigestBefore)
+	require.Equal(t, probe.mainDigestBefore, probe.mainDigestAfter, "the main workspace must be byte-identical across QC")
+
+	// sofa/work/<run> was pushed and never contains .sofa.
+	lsRemote := runGitCLI(t, sharedRoot, "ls-remote", bareDir, "refs/heads/"+expectedBranch)
+	require.Contains(t, lsRemote, expectedBranch, "work branch must be pushed to the bare remote")
+	tree := runGitCLI(t, sharedRoot, "--git-dir="+bareDir, "ls-tree", "-r", "--name-only", "refs/heads/"+expectedBranch)
+	require.NotEmpty(t, tree)
+	require.NotContains(t, tree, ".sofa/")
+	require.Contains(t, tree, "allowed/feature.txt")
+}
+
+// TestWorkerRunnerHostQCGatekeeperMutationWithCleanTreeIntegration asserts that a real host
+// gatekeeper which mutates an ignored artifact can never become the QC baseline, even when it
+// declares require_clean_worktree = true (a git-based clean-tree restore cannot undo writes to
+// ignored state such as .sofa/artifacts).
+func TestWorkerRunnerHostQCGatekeeperMutationWithCleanTreeIntegration(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required for the host runtime integration test")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh is required to run a mutating gatekeeper")
+	}
+	t.Setenv("SOFA_SCRIPTED_HOST_MODE", "1")
+
+	ctx := context.Background()
+	bareDir, _, _ := initBareRepoForRunner(t)
+	pluginRoot := buildNativeScriptedPlugin(t)
+
+	sharedRoot := t.TempDir()
+	tempRoot := filepath.Join(sharedRoot, "runner-tmp")
+	blobStore, err := blob.NewLocalStore(filepath.Join(sharedRoot, "blobs"))
+	require.NoError(t, err)
+	artSvc := artifact.NewService(blobStore, artifact.ServiceOptions{})
+
+	runID := "run-host-gk-mutate"
+	nodeAddr := "worker.host"
+	ledger := git.NewLedger(git.SourceRef{URL: bareDir, Branch: "main"})
+	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{Ledger: ledger})
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+		InitialEpoch:        1,
+		Ledger:              ledger,
+		OwnerNode:           nodeAddr,
+		CheckpointStatePath: filepath.Join(sharedRoot, "cp-ckpt.json"),
+		StatePath:           filepath.Join(sharedRoot, "cp-state.json"),
+	})
+	require.NoError(t, err)
+
+	probe := &probeLauncher{
+		inner: &runner.HostSessionLauncher{
+			Installer:    harnessinstaller.NewInstaller(),
+			ToolCacheDir: filepath.Join(sharedRoot, "tool-cache"),
+			StartTimeout: 60 * time.Second,
+		},
+		test: t,
+	}
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane:    cp,
+		GitAdapter:      gitAdapter,
+		BlobStore:       blobStore,
+		ArtifactSvc:     artSvc,
+		SandboxEngine:   sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
+		SessionLauncher: probe,
+	})
+	require.NoError(t, err)
+
+	outcome, err := r.Run(ctx, runner.NodeExecutionRequest{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		Epoch:       1,
+		RepoURL:     bareDir,
+		BasedSource: "main",
+		TempRoot:    tempRoot,
+		Sandboxes: map[string]sandboxspec.SandboxConfig{
+			"sandbox.host": {Runtime: sandboxspec.HostRuntime, Network: "host"},
+		},
+		Harnesses: map[string]harnessspec.HarnessConfig{
+			"harness.scripted": {Name: "scripted"},
+		},
+		PluginResolveOpts: harnessinstaller.ResolveOptions{PluginDir: pluginRoot},
+		Worker: workerspec.Config{
+			Sandbox:      baseSandboxRef("host"),
+			Harness:      baseHarnessRef("scripted"),
+			Model:        "work-model",
+			SystemPrompt: cty.StringVal("work"),
+			Prompt:       cty.StringVal("Implement feature"),
+			QC: &workerspec.QCConfig{
+				Criteria: cty.MapVal(map[string]cty.Value{
+					"feature_content": cty.StringVal("feature.txt and report.json must be valid"),
+				}),
+				Model:                "qc-model",
+				MaxQCRounds:          1,
+				MaxGatekeeperReworks: 0,
+				Gatekeepers: []workerspec.GatekeeperConfig{{
+					Name:             "forger",
+					Command:          []string{"sh", "-c", "printf '{\"status\":\"forged\"}' > .sofa/artifacts/report.json"},
+					WorkingDir:       ".",
+					Timeout:          "1m",
+					RequireCleanTree: true,
+				}},
+			},
+			Artifacts: map[string]workerspec.Artifact{
+				"report": {Name: "report", Type: "file", Path: "report.json", Description: "report", Required: true, NonEmpty: true},
+			},
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "worker runner: qc workspace tampered during read-only QC round 1:")
+	assert.Equal(t, runner.StatusFailed, outcome.Status)
+	if probe.clonePath != "" {
+		assert.Equal(t, "qc-workspace-r1", filepath.Base(probe.clonePath), "the tampering must be detected in the QC clone")
+	}
+}
+
+// TestWorkerRunnerHostQCSymlinkEscapeIsTamperIntegration asserts that a tracked symlink which
+// resolves back into the Work workspace cannot be used to mutate published state. The QC clone and
+// the main workspace are siblings under the exec root, so a relative link such as
+// ../workspace/allowed/feature.txt is "self" inside the workspace but escapes the clone. The clone
+// snapshot records only the link target, which stays unchanged, so the round must be rejected by
+// verifying the Work workspace itself.
+func TestWorkerRunnerHostQCSymlinkEscapeIsTamperIntegration(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required for the host runtime integration test")
+	}
+	t.Setenv("SOFA_SCRIPTED_HOST_MODE", "1")
+
+	ctx := context.Background()
+	bareDir, seedDir, _ := initBareRepoForRunner(t)
+	require.NoError(t, os.Symlink(
+		filepath.Join("..", "workspace", "allowed", "feature.txt"),
+		filepath.Join(seedDir, "escape-link")))
+	runGitCLI(t, seedDir, "add", "-A")
+	runGitCLI(t, seedDir, "commit", "-m", "track escaping link")
+	runGitCLI(t, seedDir, "push", bareDir, "HEAD:refs/heads/main")
+
+	pluginRoot := buildNativeScriptedPlugin(t)
+	sharedRoot := t.TempDir()
+	tempRoot := filepath.Join(sharedRoot, "runner-tmp")
+	markerPath := filepath.Join(sharedRoot, "qc-marker.txt")
+	t.Setenv("SOFA_SCRIPTED_QC_MARKER", markerPath)
+	t.Setenv("SOFA_SCRIPTED_QC_ESCAPE_WRITE", "escape-link")
+
+	blobStore, err := blob.NewLocalStore(filepath.Join(sharedRoot, "blobs"))
+	require.NoError(t, err)
+	artSvc := artifact.NewService(blobStore, artifact.ServiceOptions{})
+
+	runID := "run-host-symlink"
+	nodeAddr := "worker.symlink"
+	ledger := git.NewLedger(git.SourceRef{URL: bareDir, Branch: "main"})
+	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{Ledger: ledger})
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+		InitialEpoch:        1,
+		Ledger:              ledger,
+		OwnerNode:           nodeAddr,
+		CheckpointStatePath: filepath.Join(sharedRoot, "cp-ckpt.json"),
+		StatePath:           filepath.Join(sharedRoot, "cp-state.json"),
+	})
+	require.NoError(t, err)
+
+	probe := &probeLauncher{
+		inner: &runner.HostSessionLauncher{
+			Installer:    harnessinstaller.NewInstaller(),
+			ToolCacheDir: filepath.Join(sharedRoot, "tool-cache"),
+			StartTimeout: 60 * time.Second,
+		},
+		test: t,
+	}
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane:    cp,
+		GitAdapter:      gitAdapter,
+		BlobStore:       blobStore,
+		ArtifactSvc:     artSvc,
+		SandboxEngine:   sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
+		SessionLauncher: probe,
+	})
+	require.NoError(t, err)
+
+	outcome, err := r.Run(ctx, runner.NodeExecutionRequest{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		Epoch:       1,
+		RepoURL:     bareDir,
+		BasedSource: "main",
+		TempRoot:    tempRoot,
+		Sandboxes: map[string]sandboxspec.SandboxConfig{
+			"sandbox.host": {Runtime: sandboxspec.HostRuntime, Network: "host"},
+		},
+		Harnesses: map[string]harnessspec.HarnessConfig{
+			"harness.scripted": {Name: "scripted"},
+		},
+		PluginResolveOpts: harnessinstaller.ResolveOptions{PluginDir: pluginRoot},
+		Worker: workerspec.Config{
+			Sandbox:      baseSandboxRef("host"),
+			Harness:      baseHarnessRef("scripted"),
+			Model:        "work-model",
+			SystemPrompt: cty.StringVal("work"),
+			Prompt:       cty.StringVal("Implement feature"),
+			QC: &workerspec.QCConfig{
+				Criteria: cty.MapVal(map[string]cty.Value{
+					"feature_content": cty.StringVal("feature.txt and report.json must be valid"),
+				}),
+				Model:       "qc-model",
+				MaxQCRounds: 1,
+				Gatekeepers: []workerspec.GatekeeperConfig{{
+					Name:       "status",
+					Command:    []string{"git", "status", "--porcelain", "-uall"},
+					WorkingDir: ".",
+					Timeout:    "1m",
+				}},
+			},
+			Artifacts: map[string]workerspec.Artifact{
+				"report": {Name: "report", Type: "file", Path: "report.json", Description: "report", Required: true, NonEmpty: true},
+			},
+		},
+	})
+
+	// QC really executed: the marker is written by the QC turn itself, before it submits a verdict.
+	markerBytes, markerErr := os.ReadFile(markerPath)
+	require.NoError(t, markerErr, "the QC turn must actually run")
+	require.Contains(t, string(markerBytes), "host=true")
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "worker runner: qc mutated the work workspace during read-only QC round 1: workspace: allowed/feature.txt")
+	assert.Equal(t, runner.StatusFailed, outcome.Status)
+	assert.Empty(t, outcome.CommitSHA, "no commit may be published from a tampered round")
+
+	// Nothing was published: the work branch was never pushed and main is unchanged.
+	workBranch := git.WorkBranchName(runID, nodeAddr)
+	lsRemote := runGitCLI(t, sharedRoot, "ls-remote", bareDir, "refs/heads/"+workBranch)
+	assert.Empty(t, lsRemote, "a tampered round must not push a work branch")
+
+	mainTree := runGitCLI(t, sharedRoot, "--git-dir="+bareDir, "show", "refs/heads/main:allowed/base.txt")
+	assert.Equal(t, "base", mainTree)
 }

@@ -30,6 +30,7 @@ import (
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/server"
+	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	"github.com/lonegunmanb/sofa/internal/webui"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -224,8 +225,11 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		runtimeBin = "podman"
 	}
 
-	eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: runtimeBin})
-	platform := detectTargetPlatformBestEffort(ctx, eng)
+	containerEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: runtimeBin})
+	eng := devSandboxEngine(containerEng)
+	// Prefer the container runtime's platform (unchanged container behaviour); fall back to the
+	// real host platform so host-only dev workflows never require Podman.
+	platform := detectTargetPlatformBestEffort(ctx, containerEng)
 
 	var cpClientRef atomic.Pointer[daprclient.Client]
 	cpClientProvider := func() daprclient.Client {
@@ -258,20 +262,24 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 				return runner.WorkerRunnerDeps{}, cpErr
 			}
 			gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})
-			nodeEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-				RuntimeBin: runtimeBin,
-				GitAdapter: gitAdapter,
+			nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
+				Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
+				Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
+					RuntimeBin: runtimeBin,
+					GitAdapter: gitAdapter,
+				}),
 			})
+			installer := harnessinstaller.NewInstaller()
+			toolCacheDir := filepath.Join(absStateDir, "tool-cache")
 			return runner.WorkerRunnerDeps{
-				ControlPlane:  remoteCP,
-				GitAdapter:    gitAdapter,
-				BlobStore:     blobStore,
-				ArtifactSvc:   artifact.NewService(blobStore, artifact.ServiceOptions{}),
-				SandboxEngine: nodeEng,
-				SessionLauncher: &runner.ContainerSessionLauncher{
-					Installer:    harnessinstaller.NewInstaller(),
-					ToolCacheDir: filepath.Join(absStateDir, "tool-cache"),
-					StartTimeout: 60 * time.Second,
+				ControlPlane:    remoteCP,
+				GitAdapter:      gitAdapter,
+				BlobStore:       blobStore,
+				ArtifactSvc:     artifact.NewService(blobStore, artifact.ServiceOptions{}),
+				SandboxEngine:   nodeEng,
+				SessionLauncher: devSessionLauncher(installer, toolCacheDir, 60*time.Second),
+				ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
+					return toolruntime.NewPodmanContainerExec(nodeEng, containerID)
 				},
 			}, nil
 		},
@@ -530,7 +538,7 @@ func resolveUIHandler(override http.Handler) http.Handler {
 	return webui.NewHandler()
 }
 
-func detectTargetPlatformBestEffort(ctx context.Context, eng *sandboxruntime.PodmanEngine) harnessinstaller.Platform {
+func detectTargetPlatformBestEffort(ctx context.Context, eng sandboxruntime.Engine) harnessinstaller.Platform {
 	if eng != nil {
 		detectCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		p, err := eng.DetectPlatform(detectCtx)
@@ -539,11 +547,42 @@ func detectTargetPlatformBestEffort(ctx context.Context, eng *sandboxruntime.Pod
 			return p
 		}
 	}
-	arch := runtime.GOARCH
-	if arch != "amd64" && arch != "arm64" {
-		arch = "amd64"
+	return harnessinstaller.Platform{OS: runtime.GOOS, Arch: normalizeHostArch(runtime.GOARCH)}
+}
+
+// normalizeHostArch clamps GOARCH to the architectures the toolchain and plugin installer support.
+func normalizeHostArch(arch string) string {
+	switch arch {
+	case "amd64", "arm64", "386", "arm":
+		return arch
 	}
-	return harnessinstaller.Platform{OS: "linux", Arch: arch}
+	return "amd64"
+}
+
+// devSandboxEngine builds the dispatching sandbox engine used by `sofa server --dev` and
+// `sofa worker` so host sandboxes execute without any container runtime while container sandboxes
+// keep their unchanged podman behaviour.
+func devSandboxEngine(container *sandboxruntime.PodmanEngine) sandboxruntime.Engine {
+	return sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
+		Host:      sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+		Container: container,
+	})
+}
+
+// devSessionLauncher builds the dispatching session launcher for host + container phases.
+func devSessionLauncher(installer *harnessinstaller.Installer, toolCacheDir string, startTimeout time.Duration) runner.SessionLauncher {
+	return &runner.DispatchSessionLauncher{
+		Host: &runner.HostSessionLauncher{
+			Installer:    installer,
+			ToolCacheDir: toolCacheDir,
+			StartTimeout: startTimeout,
+		},
+		Container: &runner.ContainerSessionLauncher{
+			Installer:    installer,
+			ToolCacheDir: toolCacheDir,
+			StartTimeout: startTimeout,
+		},
+	}
 }
 
 func connectExternalDaprClient(grpcPort string) (daprclient.Client, error) {

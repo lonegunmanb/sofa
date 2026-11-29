@@ -202,7 +202,13 @@ type mockSandboxEngine struct {
 	mu       sync.Mutex
 	timeline *[]string
 	failures []*sandboxruntime.GatekeeperFailure
-	calls    []sandboxruntime.GatekeeperRunSpec
+	// errs, when non-empty, makes RunGatekeepers return the next error instead of a failure record,
+	// so tests can cover the gatekeeper error exit.
+	errs  []error
+	calls []sandboxruntime.GatekeeperRunSpec
+	// onRun, when set, runs while the gatekeeper phase executes so tests can simulate a
+	// gatekeeper that mutates the workspace.
+	onRun func(sandboxruntime.GatekeeperRunSpec)
 }
 
 func (e *mockSandboxEngine) DetectPlatform(_ context.Context) (sandboxruntime.Platform, error) {
@@ -220,11 +226,26 @@ func (e *mockSandboxEngine) RunGatekeepers(_ context.Context, spec sandboxruntim
 	if e.timeline != nil {
 		*e.timeline = append(*e.timeline, "gatekeeper")
 	}
+	onRun := e.onRun
+	if len(e.errs) > 0 {
+		err := e.errs[0]
+		e.errs = e.errs[1:]
+		if onRun != nil {
+			onRun(spec)
+		}
+		return nil, err
+	}
 	if len(e.failures) == 0 {
+		if onRun != nil {
+			onRun(spec)
+		}
 		return nil, nil
 	}
 	f := e.failures[0]
 	e.failures = e.failures[1:]
+	if onRun != nil {
+		onRun(spec)
+	}
 	return f, nil
 }
 

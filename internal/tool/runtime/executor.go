@@ -98,6 +98,10 @@ type ExecutorOptions struct {
 	HostMode bool
 	// HostToolsDir is the absolute host directory holding staged <toolID>[.exe] go_tool binaries.
 	HostToolsDir string
+	// SkillDirs lists absolute host directories that may contain skills (the bundle skill dirs plus
+	// any absolute <StageRootDir>/dir-NN staged by disabled_skills handling). Only consulted when
+	// HostMode is true: QuotePaths may reference absolute paths contained in one of these dirs.
+	SkillDirs []string
 }
 
 // Executor validates inputs, executes go_tool/external_tool inside containers,
@@ -111,6 +115,7 @@ type Executor struct {
 	functions    map[string]function.Function
 	hostMode     bool
 	hostToolsDir string
+	skillDirs    []string
 }
 
 // NewExecutor constructs an Executor with defaults for LookupEnv and config.Functions.
@@ -132,6 +137,7 @@ func NewExecutor(opts ExecutorOptions) *Executor {
 		functions:    funcs,
 		hostMode:     opts.HostMode,
 		hostToolsDir: opts.HostToolsDir,
+		skillDirs:    opts.SkillDirs,
 	}
 }
 
@@ -803,21 +809,31 @@ func (e *Executor) resolveQuoteRootAndRel(rawPath string) (string, string, error
 
 	var hostRoot string
 	var relCandidate string
-	switch {
-	case strings.HasPrefix(trimmed, "/.sofa/imports/"):
-		hostRoot = e.importsDir
-		relCandidate = strings.TrimPrefix(trimmed, "/.sofa/imports/")
-	case strings.HasPrefix(trimmed, "/.sofa/bundle/"):
-		hostRoot = e.bundleDir
-		relCandidate = strings.TrimPrefix(trimmed, "/.sofa/bundle/")
-	case strings.HasPrefix(trimmed, "/workspace/"):
-		hostRoot = e.workspaceDir
-		relCandidate = strings.TrimPrefix(trimmed, "/workspace/")
-	case strings.HasPrefix(trimmed, "/"):
-		return "", "", fmt.Errorf("quote path %q is outside /workspace, /.sofa/imports, and /.sofa/bundle", rawPath)
-	default:
-		hostRoot = e.workspaceDir
-		relCandidate = trimmed
+	if e.hostMode {
+		hostRoot, relCandidate = e.resolveHostQuoteRoot(trimmed)
+		if hostRoot == "" && relCandidate == "" {
+			if hasContainerQuotePrefix(trimmed) {
+				return "", "", fmt.Errorf("quote path %q uses a container path, which is invalid in host mode", rawPath)
+			}
+			return "", "", fmt.Errorf("quote path %q is not inside the host bundle or a host skill directory", rawPath)
+		}
+	} else {
+		switch {
+		case strings.HasPrefix(trimmed, "/.sofa/imports/"):
+			hostRoot = e.importsDir
+			relCandidate = strings.TrimPrefix(trimmed, "/.sofa/imports/")
+		case strings.HasPrefix(trimmed, "/.sofa/bundle/"):
+			hostRoot = e.bundleDir
+			relCandidate = strings.TrimPrefix(trimmed, "/.sofa/bundle/")
+		case strings.HasPrefix(trimmed, "/workspace/"):
+			hostRoot = e.workspaceDir
+			relCandidate = strings.TrimPrefix(trimmed, "/workspace/")
+		case strings.HasPrefix(trimmed, "/"):
+			return "", "", fmt.Errorf("quote path %q is outside /workspace, /.sofa/imports, and /.sofa/bundle", rawPath)
+		default:
+			hostRoot = e.workspaceDir
+			relCandidate = trimmed
+		}
 	}
 
 	cleaned := path.Clean(relCandidate)
@@ -831,6 +847,88 @@ func (e *Executor) resolveQuoteRootAndRel(rawPath string) (string, string, error
 		}
 	}
 	return hostRoot, cleaned, nil
+}
+
+// hasContainerQuotePrefix reports whether rawPath uses a container-only root that is meaningless on
+// the host.
+func hasContainerQuotePrefix(rawPath string) bool {
+	for _, prefix := range []string{"/workspace/", "/.sofa/imports/", "/.sofa/bundle/"} {
+		if strings.HasPrefix(rawPath, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// resolveHostQuoteRoot maps a host-mode quote path to (rootDir, relCandidate). Both return values are
+// empty when the path is not inside the host workspace, bundle, or a skill directory.
+func (e *Executor) resolveHostQuoteRoot(trimmed string) (string, string) {
+	if isAbsoluteHostPath(trimmed) {
+		for _, root := range e.hostQuoteRoots() {
+			if root == "" {
+				continue
+			}
+			if rel, ok := containedQuoteRel(root, filepath.FromSlash(trimmed)); ok {
+				return root, filepath.ToSlash(rel)
+			}
+		}
+		return "", ""
+	}
+	switch {
+	case strings.HasPrefix(trimmed, ".sofa/imports/"):
+		return e.importsDir, strings.TrimPrefix(trimmed, ".sofa/imports/")
+	case trimmed == ".sofa/imports":
+		return "", ""
+	case strings.HasPrefix(trimmed, ".sofa/artifacts/"):
+		// Resolves workspace-relative to <WorkspaceDir>/.sofa/artifacts/<rel>, which *is* the host
+		// artifacts directory. Kept explicit so the intent is documented (see
+		// specs/040-.../contracts/quote-paths-host.md).
+		return e.workspaceDir, trimmed
+	case trimmed == ".sofa/artifacts":
+		return "", ""
+	default:
+		return e.workspaceDir, trimmed
+	}
+}
+
+func (e *Executor) hostQuoteRoots() []string {
+	roots := make([]string, 0, 2+len(e.skillDirs))
+	roots = append(roots, e.workspaceDir, e.bundleDir)
+	roots = append(roots, e.skillDirs...)
+	return roots
+}
+
+// isAbsoluteHostPath reports whether p is absolute on the host in a cross-platform deterministic
+// way: either a POSIX leading '/' or a Windows drive prefix ("C:").
+func isAbsoluteHostPath(p string) bool {
+	if strings.HasPrefix(p, "/") {
+		return true
+	}
+	return len(p) >= 2 && isASCIIAlpha(p[0]) && p[1] == ':'
+}
+
+func isASCIIAlpha(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// containedQuoteRel returns target relative to root when target is strictly inside root.
+func containedQuoteRel(root, target string) (string, bool) {
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", false
+	}
+	targetAbs, err := filepath.Abs(target)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(rootAbs, targetAbs)
+	if err != nil {
+		return "", false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", false
+	}
+	return rel, true
 }
 
 func modelRejectionResult(terminate bool, validatedInput cty.Value, issues []Issue) InvocationResult {
