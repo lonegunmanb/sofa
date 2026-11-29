@@ -1,0 +1,50 @@
+# 阶段五（Stage 5）开发总纲：`sandbox { container_nesting { ... } }` 隔离嵌套容器引擎
+
+> **面向开发与 QC Agent 的强制阅读说明**：
+> 阶段五包含 **3 个按序递进的单职责微切片（`042`–`044`）**，所有设计分支已通过 `/grill-me` 冻结。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图**，严格按文档给定的包路径、接口签名、安全不变量与 Red → Green TDD 用例落地，**严禁自行发明替代架构或合并多个分片**。
+
+---
+
+## 1. `/grill-me` 冻结的 7 条核心设计契约
+
+1. **显式 `container_nesting {}` 嵌套块与智能默认值**：
+   - 在 `sandbox "<name>"` 内支持至多 1 个可选 `container_nesting` 嵌套块（最简只需写 `container_nesting {}`）：
+     - `runtime`（可选字符串）：`"podman"` 或 `"docker"`；省略时自动跟随外层 `sandbox.runtime`（外层 `"podman"` / `"nerdctl"` → `"podman"`，外层 `"docker"` → `"docker"`）；
+     - `image`（可选字符串）：省略时按有效内层 `runtime` 取官方默认镜像（`"podman"` → `"quay.io/podman/stable:v5.4"`，`"docker"` → `"docker:27-dind-rootless"`）；
+     - `privileged`（可选布尔值，默认 `true`）：仅作用于隔离 Sidecar 容器（`true` 传 `--privileged` 保证跨 WSL2/macOS/Linux 开箱可用；`false` 降级为 `--device /dev/fuse` + 必要 `--security-opt`，供加固 Linux rootful 节点避免暴露宿主机块设备）；**Worker / Gatekeeper / QC 主容器始终保持 100% 无特权**；
+     - `startup_timeout`（可选时长字符串，默认 `"45s"`）：Sidecar 就绪探针最大等待时间；
+     - `registry_mirror`（可选字符串，须为合法 `http://` 或 `https://` URL）：为 Sidecar 配置跨节点镜像拉取代理，不挂载任何宿主机缓存目录；
+     - `resources`（至多 1 个嵌套块 `{ cpus, memory }`）：独立限制 Sidecar 资源。
+2. **外层 `sandbox.runtime` 兼容矩阵与 Plan 期快速失败门禁**：
+   - `container_nesting {}` 当前仅支持外层 `runtime` 为 `"podman"`、`"docker"`、`"nerdctl"`；
+   - 当外层 `runtime == "host"` 或 `runtime == "kirk"` 时，必须在 **Plan 期（`SandboxConfig.Validate()`）直接拦截报错**（`host` 本机已直连宿主 CLI；`kirk` MicroVM 在专用适配器落地前提前暴露不兼容）。
+3. **Kubernetes Pod 模型共享网络命名空间（`localhost:<port>` 零配置直通）**：
+   - 先启动 Sidecar 容器承载外层 `sandbox.network`（以及 Agent 会话所需的 `-p 127.0.0.1::19500` 端口发布），就绪后再以 `--network=container:<sidecar>` 启动主容器（`Work` / `Gatekeeper` / `QC` / `external_tool`）；
+   - 主容器与 Sidecar 共享 `127.0.0.1` 回环网卡（PID、IPC、Mount 命名空间与特权仍严格分离），使 `podman run -p 5432:5432` 与 `testcontainers` 在主容器内直连 `localhost:<port>` 原生跑通，且 `container_nesting` 无需重复声明 `network` 字段。
+4. **原生 Linux 命名卷承载 Socket 与共享 `/tmp`（跨 Windows/macOS/Linux 一致可用）**：
+   - 通过 `<runtime> volume create` 创建两个一次性 Linux 原生命名卷并同时挂载进主容器与 Sidecar：
+     - Socket 卷（挂载于 `/.sofa/engine`）：承载 `unix:///.sofa/engine/engine.sock`，彻底规避 Windows WSL2 `drvfs`/`9p` 与 macOS VirtioFS 宿主机目录无法 `bind()` `AF_UNIX` 套接字的限制，且零 TCP 端口暴露；
+     - 共享临时卷（同路径挂载于 `/tmp`）：保证 `t.TempDir()` 等 `/tmp/...` 路径在主容器与 Sidecar 守护进程中指向同一原生 `ext4` 文件系统；
+   - 当有效内层 `runtime == "podman"` 时，向主容器自动注入 `CONTAINER_HOST=unix:///.sofa/engine/engine.sock`、`DOCKER_HOST=unix:///.sofa/engine/engine.sock` 与 `TESTCONTAINERS_RYUK_DISABLED=true`；当有效内层 `runtime == "docker"` 时，注入 `DOCKER_HOST=unix:///.sofa/engine/engine.sock`。
+5. **按需启用宿主私有 `trusted-repo` + `--no-hardlinks` 独立工作区副本（守住 `.git` 账本与 `-v $(pwd):/app` 全兼容）**：
+   - **未开启 `container_nesting` 时**：保持现有单目录工作区，零额外拷贝开销；
+   - **开启 `container_nesting` 时**：
+     - 宿主维护永不挂入任何容器的私有可信仓 `<execRoot>/trusted-repo`；
+     - 为 Work 与每轮 Gatekeeper/QC 分别使用本地 `--no-local --no-hardlinks` 克隆出带真实完整分支历史（保留 `BaseSHA..HEAD` 提交链，绝不使用截断历史的 `--depth=1`）的 `<execRoot>/work-workspace` 与 `<execRoot>/qc-workspace-r<n>`，并同路径挂载至主容器和 Sidecar 的 `/workspace`（主容器仍带 `.git:ro`）；
+     - 这样主容器、Sidecar 及第 3 层内嵌子容器（`podman run -v $(pwd):/app ...`）均可正常读写 `/workspace` 并执行 `git log`、`git diff <base>..HEAD` 与 `go build`（含 `-buildvcs=auto`）；
+     - 每次 `sofa_checkpoint` 与 `sofa_complete_work` 时，宿主仅将 `work-workspace` 中非 `.git/`、非 `.sofa/` 的工作树文件同步回 `trusted-repo`，在未被任何容器触碰过的 `trusted-repo` 上执行 `FindUnauthorizedPaths` 强校验（违规即回滚双侧目录）与检查点提交，随后将新提交快进同步回 `work-workspace` 以保持其 `git status` 干净。
+6. **Work 跨返工轮次复用镜像存储卷 vs Gatekeeper / QC 每次全新干净 Sidecar**：
+   - 同一节点单次 Epoch 执行期内，为 `Work` 阶段分配一个节点级镜像存储命名卷 `sofa-work-store-<id>`（挂载至 Sidecar 的 `/var/lib/containers` 或 `/home/rootless/.local/share/docker`），使第 2、3 轮返工无需重复 `pull`/`build` 基础镜像，节点执行结束时统一销毁；
+   - 每个 `Gatekeeper` 与每轮 `QC` 均启动**不挂载 `sofa-work-store`** 的全新干净 Sidecar，彻底阻断 Work 通过预埋同名假镜像或残留容器欺骗门禁与独立 QC。
+7. **自动追加运行时系统提示词（承接 `041`）**：
+   - 当会话绑定的 `sandbox` 启用了 `container_nesting` 时，`prompt_contract.go` 自动在 Work 与 QC 的 `SystemPrompt` 中追加嵌套容器环境说明（预连接的 `CONTAINER_HOST`/`DOCKER_HOST`、共享 `/workspace` 与 `/tmp` 挂载语义，以及 `localhost:<port>` 端口直通说明）。
+
+---
+
+## 2. 阶段五微切片索引（`042`–`044`）
+
+| 编号 | 设计文档 | 核心交付物 | 前置依赖 |
+| :--- | :--- | :--- | :--- |
+| **042** | [042-container-nesting-schema-and-prompt.md](./042-container-nesting-schema-and-prompt.md) | `sandbox { container_nesting { ... } }` HCL 解码与校验、`.sofaplan` 序列化、`docs/hcl-contract.md` 更新及 `041` `prompt_contract.go` 自动提示词注入 | `041`（已完成；兼容 `038` `host` 互斥） |
+| **043** | [043-container-nesting-sidecar-engine.md](./043-container-nesting-sidecar-engine.md) | `internal/sandbox/runtime` 命名卷管理、Sidecar 容器参数与 `registry_mirror`/`privileged` 注入、就绪探针、Pod 共享网络 `--network=container:<sidecar>`、无泄漏回收与 Tier 2 真嵌套集成测试 | `042` |
+| **044** | [044-container-nesting-trusted-repo-and-runner.md](./044-container-nesting-trusted-repo-and-runner.md) | `WorkerRunner` 按需 `trusted-repo` + `--no-hardlinks` 副本双目录同步、Work 跨轮镜像存储卷复用 vs Gatekeeper/QC 干净 Sidecar 隔离与端到端集成测试 | `042`, `043` |
