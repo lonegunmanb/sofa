@@ -82,7 +82,7 @@ go_tool "submit_slice_plan" {
       if len(in.Slices) == 0 {
         return ToolResponse[Output]{
           Accepted: false,
-          Issues:   []string{"slices must contain at least one non-empty slice entry"},
+          Issues:   []Issue{{Code: "EMPTY_SLICES", Message: "slices must contain at least one non-empty slice entry"}},
         }, nil
       }
       cleaned := make(map[string]string, len(in.Slices))
@@ -92,14 +92,14 @@ go_tool "submit_slice_plan" {
         if key == "" || val == "" {
           return ToolResponse[Output]{
             Accepted: false,
-            Issues:   []string{"every slice key and prompt must be non-empty"},
+            Issues:   []Issue{{Code: "EMPTY_SLICE_ENTRY", Message: "every slice key and prompt must be non-empty"}},
           }, nil
         }
         cleaned[key] = val
       }
       return ToolResponse[Output]{
         Accepted: true,
-        Output:   Output{Slices: cleaned},
+        Output:   &Output{Slices: cleaned},
       }, nil
     }
   GO

@@ -65,6 +65,7 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 		CliFlagAssignedVariables: []golden.CliFlagAssignedVariables{
 			golden.NewCliFlagAssignedVariable("repo_url", strconv.Quote("https://github.com/lonegunmanb/sofa.git")),
 			golden.NewCliFlagAssignedVariable("slice_prompt", strconv.Quote("Implement Slice 033 with strict TDD.")),
+			golden.NewCliFlagAssignedVariable("human_approval", strconv.Quote("required")),
 		},
 	})
 	require.NoError(t, cfg.Init(loadedDir.Blocks))
