@@ -157,8 +157,9 @@ type fakeNodeRecord struct {
 }
 
 type fakeNodeController struct {
-	mu      sync.Mutex
-	records map[string]*fakeNodeRecord
+	mu          sync.Mutex
+	records     map[string]*fakeNodeRecord
+	startStatus node.NodeStatus
 }
 
 func newFakeNodeController() *fakeNodeController {
@@ -186,13 +187,17 @@ func (f *fakeNodeController) StartOrResume(_ context.Context, runID, canonicalNo
 	if rec.status == node.StatusPaused || rec.status == node.StatusFailed || rec.status == node.StatusWaitingHuman {
 		rec.epoch++
 	}
-	rec.status = node.StatusRunning
+	status := node.StatusRunning
+	if f.startStatus != "" {
+		status = f.startStatus
+	}
+	rec.status = status
 	rec.lastReq = req
 	rec.startCalls++
 	return &node.StartOrResumeResp{
 		Accepted: true,
 		Epoch:    rec.epoch,
-		Status:   node.StatusRunning,
+		Status:   status,
 	}, nil
 }
 
