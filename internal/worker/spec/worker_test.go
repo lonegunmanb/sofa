@@ -1322,3 +1322,33 @@ func TestQCNestedGatekeeperAndMaxReworksValidation(t *testing.T) {
 		require.Error(t, err)
 	}
 }
+
+func TestDecodeWorkerWritablePathsExplicitEmptyAndBlankRejection(t *testing.T) {
+	explicitEmpty, err := decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
+  writable_paths = []
+}`, validWorkerAttrs()), nil)
+	require.NoError(t, err)
+	require.NotNil(t, explicitEmpty.WorkerConfig().WritablePaths)
+	require.Empty(t, explicitEmpty.WorkerConfig().WritablePaths)
+
+	unset, err := decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
+}`, validWorkerAttrs()), nil)
+	require.NoError(t, err)
+	require.Nil(t, unset.WorkerConfig().WritablePaths)
+
+	populated, err := decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
+  writable_paths = ["internal/**"]
+}`, validWorkerAttrs()), nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"internal/**"}, populated.WorkerConfig().WritablePaths)
+
+	// Blank entries are rejected during decoding, so an "all-blank compacts to empty" state can
+	// never reach the prompt renderer or the sandbox mount validator.
+	for _, value := range []string{`[""]`, `["   "]`, `["internal/**", "\t"]`} {
+		_, err := decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
+  writable_paths = %s
+}`, validWorkerAttrs(), value), nil)
+		require.Error(t, err, value)
+		require.Contains(t, err.Error(), "must not contain empty strings", value)
+	}
+}

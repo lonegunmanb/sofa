@@ -74,8 +74,11 @@ func TestBuildWorkRuntimeContractPromptExplicitEmptyWritablePaths(t *testing.T) 
 		TerminateTool:  "sofa_complete_work",
 	})
 
-	// An explicitly empty (non-nil) writable_paths set mounts /workspace read-only and
-	// forbids every workspace write unless it is a declared output artifact.
+	// An explicitly empty (non-nil) writable_paths set is the only reachable read-only-workspace
+	// state: worker HCL decoding rejects blank entries and sandbox mount validation rejects them
+	// again, so blank globs never reach this renderer. Both rejection boundaries are covered by
+	// TestDecodeWorkerWritablePathsExplicitEmptyAndBlankRejection,
+	// TestComputeWorkspaceMounts, and TestPlannedWorkerWritablePathsBoundaryMatchesSandboxMounts.
 	assert.Contains(t, prompt, "Workspace writes are forbidden")
 	assert.Contains(t, prompt, "do NOT create, modify, or delete any workspace file")
 	assert.Contains(t, prompt, ".git/")
@@ -83,16 +86,6 @@ func TestBuildWorkRuntimeContractPromptExplicitEmptyWritablePaths(t *testing.T) 
 	assert.NotContains(t, prompt, "ordinary workspace files")
 	assert.NotContains(t, prompt, "Allowed writable paths")
 	assert.NotContains(t, prompt, "`internal/**`")
-
-	// Blank globs compact away to an empty set, so they must take the forbidden branch too.
-	blankGlobs := buildWorkRuntimeContractPrompt(workRuntimeContractInput{
-		SandboxRuntime: "podman",
-		WorkingDir:     "/workspace",
-		WritablePaths:  []string{"   ", "\t"},
-		TerminateTool:  "sofa_complete_work",
-	})
-	assert.Contains(t, blankGlobs, "Workspace writes are forbidden")
-	assert.NotContains(t, blankGlobs, "ordinary workspace files")
 
 	// A nil (unset) writable_paths set keeps ordinary workspace edits legal.
 	nilGlobs := buildWorkRuntimeContractPrompt(workRuntimeContractInput{
