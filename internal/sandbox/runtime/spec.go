@@ -44,8 +44,9 @@ func (m BindMount) FlagValue() string {
 }
 
 // SessionMountLayout describes all non-secret container runtime flags and bind mounts.
-// By design it exposes no arbitrary environment map so API keys, MCP headers, and Git tokens
-// can never be injected via container environment variables.
+// By design it never derives environment from the host process and exposes no arbitrary
+// secret env map: only fixed non-sensitive variables, validated HandshakeEnv entries, and
+// explicitly supplied Env (KEY=VALUE) entries for non-secret runtime plumbing are forwarded.
 type SessionMountLayout struct {
 	Sandbox           sandboxspec.SandboxConfig
 	HostOS            string
@@ -69,6 +70,7 @@ type SessionMountLayout struct {
 	SessionStoreDir   string
 	PluginSocketDir   string
 	HandshakeEnv      []string
+	Env               []string
 }
 
 // ExecResult captures the stdout, stderr, and exit code of a container exec invocation.
@@ -253,7 +255,8 @@ func ComputeWorkspaceMounts(hostWorkspace string, readOnlyWorkspace bool, writab
 }
 
 // BuildRunArgs builds the container CLI `run` argument list while enforcing the zero-secret-env
-// invariant, cross-platform Agent network guard, and trailing /workspace/.git:ro mount protection.
+// invariant, verbatim explicit Env forwarding, the Podman --http-proxy=false guard,
+// cross-platform Agent network guard, and trailing /workspace/.git:ro mount protection.
 func BuildRunArgs(layout SessionMountLayout) ([]string, error) {
 	if err := layout.Sandbox.Validate(); err != nil {
 		return nil, err
@@ -291,8 +294,22 @@ func BuildRunArgs(layout SessionMountLayout) ([]string, error) {
 		"-e", "GIT_OPTIONAL_LOCKS=0",
 	}
 
+	// Podman defaults to --http-proxy=true, forwarding host proxy variables rewritten to
+	// http://_gateway:<port>. That address is unreachable inside Linux containers, so implicit
+	// injection would break harness plugins and gatekeepers. Explicit Env entries still apply.
+	if strings.EqualFold(strings.TrimSpace(layout.Sandbox.Runtime), "podman") {
+		args = append(args, "--http-proxy=false")
+	}
+
 	for _, entry := range layout.HandshakeEnv {
 		if err := validateHandshakeEnvEntry(entry); err != nil {
+			return nil, err
+		}
+		args = append(args, "-e", entry)
+	}
+
+	for _, entry := range layout.Env {
+		if err := validateExplicitEnvEntry(entry); err != nil {
 			return nil, err
 		}
 		args = append(args, "-e", entry)
@@ -457,6 +474,14 @@ func validateHandshakeEnvEntry(entry string) error {
 	}
 	if key != "SOFA_HARNESS_PLUGIN" && !strings.HasPrefix(key, "PLUGIN_") {
 		return fmt.Errorf("handshake env key %q is forbidden: only SOFA_HARNESS_PLUGIN and PLUGIN_* are permitted", key)
+	}
+	return nil
+}
+
+func validateExplicitEnvEntry(entry string) error {
+	key, _, ok := strings.Cut(entry, "=")
+	if !ok || key == "" {
+		return fmt.Errorf("env entry %q must be in KEY=VALUE format", entry)
 	}
 	return nil
 }

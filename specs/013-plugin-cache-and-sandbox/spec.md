@@ -56,6 +56,7 @@ Before starting a Work or QC container for a `harness "<name>"` declaration, the
 - **FR-002**: `internal/harness/installer` MUST provide `Platform`, `PreparedPlugin`, `ResolveOptions`, and `Installer.Prepare` implementing 4-tier local plugin discovery and locked remote cache download, SHA-256 verification, `os.OpenRoot`-confined ZIP extraction, and atomic activation.
 - **FR-003**: `internal/sandbox/runtime/spec.go` MUST provide `Platform` (aliased to `installer.Platform`), `BindMount`, `ComputeWorkspaceMounts`, `SessionMountLayout` (including explicit `Env []string` forwarding), `BuildRunArgs`, `ExecResult`, `GatekeeperRunSpec`, `GatekeeperFailure`, and `Engine` with the zero-secret-env invariant, verbatim explicit `Env` forwarding, `--http-proxy=false` emission for Podman runs, and the cross-platform `network = "none"` guard.
 - **FR-004**: `internal/sandbox/runtime/podman.go` MUST implement `PodmanEngine` (`DetectPlatform`, `Exec`, `RunGatekeepers`, plus `StartDetached`/`RemoveContainer`/`Port` helpers) with pre/post `RequireCleanTree` snapshot verification and restoration via `git.Adapter` + `os.OpenRoot`.
+- **FR-005** (Issue #4): `BuildRunArgs` MUST emit `--http-proxy=false` before the image argument when `Sandbox.Runtime == "podman"` (suppressing implicit host-proxy/`_gateway` injection) and MUST forward explicit `SessionMountLayout.Env` `KEY=VALUE` entries verbatim via `-e`, while never deriving env from the host process; non-Podman runtimes MUST NOT receive the Podman-specific flag.
 
 ## Success Criteria
 
