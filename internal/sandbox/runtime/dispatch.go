@@ -37,6 +37,19 @@ func NewDispatchEngine(opts DispatchEngineOptions) *DispatchEngine {
 }
 
 var _ Engine = (*DispatchEngine)(nil)
+var _ VolumeManager = (*DispatchEngine)(nil)
+
+// CreateVolume creates a named volume on the container sub-engine. Named volumes are a container
+// concept, so a dispatch engine always forwards to its container engine; a host-only deployment
+// therefore fails closed instead of pretending a volume exists.
+func (d *DispatchEngine) CreateVolume(ctx context.Context, sandbox sandboxspec.SandboxConfig, name string) error {
+	return d.container.CreateVolume(ctx, sandbox, name)
+}
+
+// RemoveVolume removes a named volume through the container sub-engine.
+func (d *DispatchEngine) RemoveVolume(ctx context.Context, sandbox sandboxspec.SandboxConfig, name string) error {
+	return d.container.RemoveVolume(ctx, sandbox, name)
+}
 
 // DetectPlatform returns the host GOOS/GOARCH via the host engine.
 func (d *DispatchEngine) DetectPlatform(ctx context.Context) (Platform, error) {

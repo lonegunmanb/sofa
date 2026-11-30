@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/lonegunmanb/sofa/internal/artifact"
@@ -91,7 +92,7 @@ func (r *WorkerRunner) toolExecForContainer(containerID string) toolruntime.Cont
 }
 
 // Run executes a single static or dynamically-expanded worker node end-to-end.
-func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeOutcome, error) {
+func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (result NodeOutcome, runErr error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -165,6 +166,46 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 	}
 	forbiddenPrefixes := forbiddenPrefixesForPhases(workIsHost)
 
+	// container_nesting requires a privileged nested engine inside the Work sandbox, so the work
+	// directory it sees is corruptible. Every verdict below is therefore taken against the
+	// host-only trusted repo instead (see nesting_workspace.go).
+	nestingActive := workSandbox.ContainerNesting != nil || qcSandbox.ContainerNesting != nil
+	workStoreVolume := ""
+	if workSandbox.ContainerNesting != nil {
+		volumeMgr, ok := r.sandboxEngine().(sandboxruntime.VolumeManager)
+		if !ok {
+			nestingErr := fmt.Errorf("worker runner: sandbox engine %T cannot own the named volume required by container_nesting", r.sandboxEngine())
+			return NodeOutcome{Status: StatusFailed, FailureReason: nestingErr.Error()}, nestingErr
+		}
+		workStoreVolume = nestingVolumeName(req)
+		if createErr := volumeMgr.CreateVolume(ctx, workSandbox, workStoreVolume); createErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: createErr.Error()}, fmt.Errorf("create work image-store volume %q: %w", workStoreVolume, createErr)
+		}
+		// The node-level image store is caller-owned: the engine never removes it, so this defer is
+		// the single place that releases it on success, failure, timeout and cancellation. It runs
+		// under its own timeout so a cancelled or stalled node still releases the volume.
+		defer func() {
+			rmCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			rmErr := volumeMgr.RemoveVolume(rmCtx, workSandbox, workStoreVolume)
+			if rmErr == nil {
+				return
+			}
+			leakErr := fmt.Errorf("remove work image-store volume %q: %w", workStoreVolume, rmErr)
+			if req.OnEvent != nil {
+				req.OnEvent(harnessruntime.Event{
+					TimestampUnixNano: time.Now().UnixNano(),
+					Kind:              harnessruntime.EventSessionWarning,
+					ErrorMessage:      leakErr.Error(),
+				})
+			}
+			// This codebase has no logger, so the returned error is the only reliable surface. It is
+			// joined into the node outcome's ErrMessage without rewriting an already-decided status,
+			// which keeps a leaked named volume from disappearing when no event callback is wired.
+			runErr = errors.Join(runErr, leakErr)
+		}()
+	}
+
 	workPlatform, qcPlatform, err := r.resolvePhasePlatforms(ctx, req, workIsHost, qcIsHost)
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
@@ -181,6 +222,11 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		fmt.Sprintf("%s-e%d-%s", sanitizeNodeDirSegment(req.NodeAddr), req.Epoch, uuid.NewString()[:8]),
 	)
 	workspaceDir := filepath.Join(execRoot, "workspace")
+	if nestingActive {
+		// The single workspace dir becomes the host-only trusted repo: it is prepared from the
+		// remote, never mounted into a container, and it is where every commit is created.
+		workspaceDir = filepath.Join(execRoot, trustedRepoDirName)
+	}
 	importsDir := filepath.Join(execRoot, "imports")
 	artifactsDir := filepath.Join(execRoot, "artifacts")
 	workStoreDir := filepath.Join(execRoot, "work-session-store")
@@ -188,14 +234,27 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 	workToolsDir := filepath.Join(execRoot, "tools", "work")
 	qcToolsDir := filepath.Join(execRoot, "tools", "qc")
 	if workIsHost {
-		importsDir = filepath.Join(workspaceDir, workerspec.HostImportsRoot)
-		artifactsDir = filepath.Join(workspaceDir, workerspec.HostArtifactsRoot)
+		// A host Work phase runs with its working directory set to the Work workspace and addresses
+		// `.sofa/artifacts` and `.sofa/imports` relative to it. With nesting the Work workspace is
+		// the corruptible work clone rather than the trusted repo, so the host bookkeeping roots
+		// follow the directory the host session actually sees; they are created after the clone.
+		hostSofaRoot := workspaceDir
+		if nestingActive {
+			hostSofaRoot = filepath.Join(execRoot, workWorkspaceDirName)
+		}
+		importsDir = filepath.Join(hostSofaRoot, workerspec.HostImportsRoot)
+		artifactsDir = filepath.Join(hostSofaRoot, workerspec.HostArtifactsRoot)
 	}
 
 	execRootDirs := []string{workStoreDir, qcStoreDir, workToolsDir, qcToolsDir}
-	if !workIsHost {
+	switch {
+	case !workIsHost:
 		execRootDirs = append(execRootDirs, importsDir, artifactsDir)
-	} else {
+	case nestingActive:
+		// Only the trusted repo exists yet; the work clone and its `.sofa` bookkeeping follow once
+		// the trusted repo has been prepared and cloned.
+		execRootDirs = append(execRootDirs, workspaceDir)
+	default:
 		execRootDirs = append(execRootDirs, workspaceDir, importsDir, artifactsDir)
 	}
 	for _, dir := range execRootDirs {
@@ -312,6 +371,63 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		}
 	}
 
+	var nesting *nestingWorkspace
+	if nestingActive {
+		nesting, err = newNestingWorkspace(ctx, execRoot, workspaceDir, r.deps.GitAdapter)
+		if err != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+		}
+	}
+	// workWorkspaceDir is the directory the Work container sees. Without nesting it is the single
+	// workspace dir, which keeps the non-nesting path behaviourally identical.
+	workWorkspaceDir := workspaceDir
+	if nesting != nil {
+		workWorkspaceDir = nesting.WorkDir()
+	}
+	if workIsHost && nestingActive {
+		// The work clone directories are created by CloneLocalIsolated, so the host `.sofa`
+		// bookkeeping roots can only be created afterwards. Host prompts read `.sofa/imports` and
+		// write `.sofa/artifacts` relative to workWorkspaceDir, so these must exist there before
+		// staging, validation, and publication read them.
+		for _, dir := range []string{importsDir, artifactsDir} {
+			if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: mkErr.Error()}, fmt.Errorf("create worker temp dir %q: %w", dir, mkErr)
+			}
+		}
+	}
+
+	// saveCheckpoint is the only path that writes checkpoints on the trusted repo. With nesting it
+	// first mirrors the (untrusted) work worktree into the trusted repo and then re-points the work
+	// workspace at the new commit so the next round starts from published state.
+	saveCheckpoint := func(cctx context.Context, diary session.DiaryInput) (checkpoint.CheckpointRecord, error) {
+		if syncErr := nesting.SyncWorktree(cctx); syncErr != nil {
+			return checkpoint.CheckpointRecord{}, syncErr
+		}
+		if gateErr := r.revertForbiddenPathsIfPresent(cctx, workspaceDir, forbiddenPrefixes); gateErr != nil {
+			return checkpoint.CheckpointRecord{}, gateErr
+		}
+		rec, saveErr := ckptMgr.SaveCheckpoint(cctx, req.Epoch, workspaceDir, artifactsDir, req.Worker.WritablePaths, diary)
+		if saveErr != nil {
+			return rec, saveErr
+		}
+		if refreshErr := nesting.Refresh(cctx); refreshErr != nil {
+			return rec, refreshErr
+		}
+		return rec, nil
+	}
+
+	// handoffRecover restores both trees when sofa_checkpoint / sofa_complete_work reject an
+	// unauthorized write. The frozen contract requires a hard reset of BOTH trees to the last
+	// trusted commit, because the mirrored offending write already sits in the trusted repo and
+	// would be published by the next checkpoint. It is nil without nesting so the single-directory
+	// layout keeps its existing behaviour of leaving the offending writes for the model to correct.
+	var handoffRecover func(context.Context, []string) error
+	if nesting != nil {
+		handoffRecover = func(hctx context.Context, _ []string) error {
+			return nesting.ResetToTrusted(hctx)
+		}
+	}
+
 	if err := artSvc.StageImports(ctx, importsDir, req.Imports); err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
@@ -371,9 +487,46 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		workAttempt       int
 	)
 
+	// qcRoundWS is the disposable per-round QC copy owned by the trusted-repo layout. It is closed
+	// as soon as a round ends so repeated QC rounds never accumulate stale checkouts.
+	var (
+		qcRoundWS         *qcWorkspace
+		qcRoundCleanupErr error
+	)
+	// closeQCRoundWS releases the disposable copy. This repository has no logger, so a failed
+	// removal is emitted as a session warning and retained for the node result instead of being
+	// discarded: a disposable workspace that cannot be removed is a violated lifecycle guarantee,
+	// not a no-op.
+	closeQCRoundWS := func() {
+		if qcRoundWS == nil {
+			return
+		}
+		ws := qcRoundWS
+		qcRoundWS = nil
+		closeErr := ws.Close()
+		if closeErr == nil {
+			return
+		}
+		wrapped := fmt.Errorf("remove QC round workspace %q: %w", ws.dir, closeErr)
+		if req.OnEvent != nil {
+			req.OnEvent(harnessruntime.Event{
+				TimestampUnixNano: time.Now().UnixNano(),
+				Kind:              harnessruntime.EventSessionWarning,
+				ErrorMessage:      wrapped.Error(),
+			})
+		}
+		qcRoundCleanupErr = errors.Join(qcRoundCleanupErr, wrapped)
+	}
+	// Deferred so the error survives every `return` below; a later status decision must not erase it.
+	defer func() {
+		closeQCRoundWS()
+		runErr = errors.Join(runErr, qcRoundCleanupErr)
+	}()
+
 	// Step 2: Main Work -> Freeze -> Artifact Validate -> Gatekeeper -> Read-Only QC rework loop.
 	for {
 		workAttempt++
+		closeQCRoundWS()
 		effectiveSysPrompt := systemPrompt
 		turnPrompt := initialPrompt
 		resumeID := ""
@@ -386,7 +539,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		}
 		effectiveSysPrompt = composeWorkSystemPrompt(effectiveSysPrompt, diaryForPrompt, buildWorkRuntimeContractPrompt(workRuntimeContractInput{
 			SandboxRuntime:   workSandbox.Runtime,
-			WorkingDir:       workspaceDir,
+			WorkingDir:       workWorkspaceDir,
 			WritablePaths:    req.Worker.WritablePaths,
 			Artifacts:        req.Worker.Artifacts,
 			Imports:          mergeImportArtifacts(req.Worker.Imports, req.Imports),
@@ -400,7 +553,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			Skills:           req.Worker.Skills,
 			DisabledSkills:   req.Worker.DisabledSkills,
 			BundleDir:        req.BundleDir,
-			WorkspaceDir:     workspaceDir,
+			WorkspaceDir:     workWorkspaceDir,
 			ImportsDir:       importsDir,
 			SandboxMounts:    workSandbox.Mounts,
 			StageRootDir:     filepath.Join(execRoot, fmt.Sprintf("work-skills-r%d", workAttempt)),
@@ -416,7 +569,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			ForAgentSession:   true,
 			Entrypoint:        "/.sofa/harness/sofa-harness-" + workHarness.Name,
 			WorkingDir:        ".",
-			HostWorkspaceDir:  workspaceDir,
+			HostWorkspaceDir:  workWorkspaceDir,
 			ReadOnlyWorkspace: false,
 			WritablePaths:     slices.Clone(req.Worker.WritablePaths),
 			BundleDir:         req.BundleDir,
@@ -431,7 +584,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		workWorkingDir := sandboxruntime.DefaultContainerWorkingDir
 		workSessionStoreDir := "/.sofa/session-store"
 		if workIsHost {
-			workWorkingDir = workspaceDir
+			workWorkingDir = workWorkspaceDir
 			workSessionStoreDir = workStoreDir
 		}
 
@@ -457,35 +610,36 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		}
 
 		workRes, workErr := r.runWorkAttempt(ctx, workAttemptParams{
-			Req:               req,
-			Sandbox:           workSandbox,
-			Harness:           workHarness,
-			MountLayout:       workLayout,
-			GoTools:           workGoTools,
-			Platform:          workPlatform,
-			BaseSession:       workBaseSession,
-			Prompt:            turnPrompt,
-			DiarySummary:      diaryContext,
-			ToolBindings:      workBindings,
-			MCPResources:      workMCPResources,
-			RetryPolicy:       workRetry,
-			WorkspaceDir:      workspaceDir,
-			ImportsDir:        importsDir,
-			ArtifactsDir:      artifactsDir,
-			ForbiddenPrefixes: forbiddenPrefixes,
-			HostMode:          workIsHost,
-			HostToolsDir:      workToolsDir,
-			SkillDirs:         absoluteSkillDirs(workSkills.SkillDirectories),
+			Req:                  req,
+			Sandbox:              workSandbox,
+			Harness:              workHarness,
+			MountLayout:          workLayout,
+			GoTools:              workGoTools,
+			Platform:             workPlatform,
+			BaseSession:          workBaseSession,
+			Prompt:               turnPrompt,
+			DiarySummary:         diaryContext,
+			ToolBindings:         workBindings,
+			MCPResources:         workMCPResources,
+			RetryPolicy:          workRetry,
+			WorkspaceDir:         workWorkspaceDir,
+			VerdictDir:           workspaceDir,
+			SyncVerdictState:     nesting.SyncWorktree,
+			RecoverUnauthorized:  handoffRecover,
+			NestingStorageVolume: workStoreVolume,
+			ImportsDir:           importsDir,
+			ArtifactsDir:         artifactsDir,
+			ForbiddenPrefixes:    forbiddenPrefixes,
+			HostMode:             workIsHost,
+			HostToolsDir:         workToolsDir,
+			SkillDirs:            absoluteSkillDirs(workSkills.SkillDirectories),
 			CheckpointFn: func(cctx context.Context, d session.DiaryInput) error {
-				if gateErr := r.revertForbiddenPathsIfPresent(cctx, workspaceDir, forbiddenPrefixes); gateErr != nil {
-					return gateErr
-				}
-				_, saveErr := ckptMgr.SaveCheckpoint(cctx, req.Epoch, workspaceDir, artifactsDir, req.Worker.WritablePaths, d)
+				_, saveErr := saveCheckpoint(cctx, d)
 				return saveErr
 			},
 		})
 		if workErr != nil {
-			if rbErr := r.rollbackUnauthorizedIfPresent(ctx, workspaceDir, req.Worker.WritablePaths, forbiddenPrefixes); rbErr != nil {
+			if rbErr := r.rollbackUnauthorizedState(ctx, nesting, workspaceDir, req.Worker.WritablePaths, forbiddenPrefixes); rbErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: rbErr.Error()}, rbErr
 			}
 			if errors.Is(workErr, session.ErrProtocolAttemptsExhausted) {
@@ -508,10 +662,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		switch workRes.Outcome.Status {
 		case session.OutcomeWaitingHuman:
 			pauseDiary := effectiveCheckpointDiary(lastDiary, "paused for human input", "resume after human decision")
-			if gateErr := r.revertForbiddenPathsIfPresent(ctx, workspaceDir, forbiddenPrefixes); gateErr != nil {
-				return NodeOutcome{Status: StatusFailed, FailureReason: gateErr.Error()}, gateErr
-			}
-			if _, ckptErr := ckptMgr.SaveCheckpoint(ctx, req.Epoch, workspaceDir, artifactsDir, req.Worker.WritablePaths, pauseDiary); ckptErr != nil {
+			if _, ckptErr := saveCheckpoint(ctx, pauseDiary); ckptErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: ckptErr.Error()}, ckptErr
 			}
 			if err := r.persistQCLedger(ctx, req.Epoch, qcLedger); err != nil {
@@ -532,11 +683,11 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			if !found {
 				return NodeOutcome{Status: StatusFailed, FailureReason: "agent escalated without matching fallback"}, nil
 			}
-			if rbErr := r.rollbackUnauthorizedIfPresent(ctx, workspaceDir, req.Worker.WritablePaths, forbiddenPrefixes); rbErr != nil {
+			if rbErr := r.rollbackUnauthorizedState(ctx, nesting, workspaceDir, req.Worker.WritablePaths, forbiddenPrefixes); rbErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: rbErr.Error()}, rbErr
 			}
 			escDiary := effectiveCheckpointDiary(lastDiary, "agent escalated to fallback "+fb.Name, "hand off to "+fb.Target)
-			if _, ckptErr := ckptMgr.SaveCheckpoint(ctx, req.Epoch, workspaceDir, artifactsDir, req.Worker.WritablePaths, escDiary); ckptErr != nil {
+			if _, ckptErr := saveCheckpoint(ctx, escDiary); ckptErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: ckptErr.Error()}, ckptErr
 			}
 			fbArts, pubErr := r.publishFallbackArtifacts(ctx, artSvc, req.RunID, artifactsDir, req.Worker.Artifacts, fb.Artifacts)
@@ -552,7 +703,12 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			}, nil
 		}
 
-		// Step 2b: Host post-freeze verification (writable_paths + artifact.Validate).
+		// Step 2b: Host post-freeze verification (writable_paths + artifact.Validate). With nesting the
+		// verdict is taken against the trusted repo after mirroring the work worktree into it, because
+		// the work directory itself is writable by privileged inner containers.
+		if syncErr := nesting.SyncWorktree(ctx); syncErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: syncErr.Error()}, syncErr
+		}
 		changed, err := r.deps.GitAdapter.StatusPaths(ctx, workspaceDir)
 		if err != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
@@ -560,6 +716,9 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		if unauth := git.FindUnauthorizedPathsWithForbidden(changed, req.Worker.WritablePaths, forbiddenPrefixes); len(unauth) > 0 {
 			if rbErr := r.deps.GitAdapter.RevertPaths(ctx, workspaceDir, unauth); rbErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: rbErr.Error()}, rbErr
+			}
+			if resetErr := nesting.ResetToTrusted(ctx); resetErr != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: resetErr.Error()}, resetErr
 			}
 			return NodeOutcome{
 				Status:        StatusFailed,
@@ -586,13 +745,22 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		}
 
 		// Step 2b2: Host QC isolation. QC (gatekeepers and the read-only session) must never receive
-		// the main workspace, so it runs against a disposable `git clone --depth=1 --no-local`.
+		// the main workspace. Without nesting it runs against a disposable
+		// `git clone --depth=1 --no-local`; with nesting the copy must keep full history, so it is
+		// cloned from the trusted repo instead.
 		var hostQC *hostQCWorkspace
 		if qcIsHost && req.Worker.QC != nil && (len(req.Worker.QC.Gatekeepers) > 0 || len(qcCriteria) > 0) {
-			hostQC, err = r.prepareHostQCWorkspace(ctx, execRoot, workspaceDir, hostQCStateDirs{
-				ArtifactsDir: artifactsDir,
-				ImportsDir:   importsDir,
-			}, qcRound+1)
+			state := hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}
+			if nesting != nil {
+				hostQC, err = r.prepareNestedHostQCWorkspace(ctx, nesting, state, qcRound+1)
+				if err == nil {
+					// The nested round copy is disposable: remove it at the end of the round
+					// instead of leaving it until the whole exec root is torn down.
+					qcRoundWS = &qcWorkspace{dir: hostQC.WorkspaceDir}
+				}
+			} else {
+				hostQC, err = r.prepareHostQCWorkspace(ctx, execRoot, workspaceDir, state, qcRound+1)
+			}
 			if err != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 			}
@@ -600,6 +768,18 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 		qcWorkspaceDir := workspaceDir
 		qcImportsDir := importsDir
 		qcArtifactsDir := artifactsDir
+		qcRuns := req.Worker.QC != nil && (len(req.Worker.QC.Gatekeepers) > 0 || len(qcCriteria) > 0)
+		if nesting != nil && hostQC == nil && qcRuns {
+			// Gatekeepers and the read-only QC session must audit a disposable copy that is seeded
+			// from the trusted repo plus the uncommitted Work deltas, so a QC write can never reach
+			// either the trusted repo or the privileged work workspace.
+			roundWS, roundErr := nesting.PrepareQCRound(ctx, qcRound+1)
+			if roundErr != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: roundErr.Error()}, roundErr
+			}
+			qcRoundWS = roundWS
+			qcWorkspaceDir = roundWS.Dir(workspaceDir)
+		}
 		if hostQC != nil {
 			qcWorkspaceDir = hostQC.WorkspaceDir
 			qcImportsDir = hostQC.ImportsDir
@@ -616,6 +796,9 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 				ImportsDir:       qcImportsDir,
 				ArtifactsDir:     qcArtifactsDir,
 				HostOS:           hostOS,
+				// Gatekeeper sidecars are always clean: the work image store is never mounted into
+				// anything that produces a verdict.
+				NestingStorageVolume: "",
 			}, req.Worker.QC.Gatekeepers)
 			// Step 2c2: verify isolation as soon as the gatekeepers return and before their result is
 			// interpreted. Every gatekeeper exit - error, rework, exhausted-gatekeeper fallback or
@@ -718,12 +901,14 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (NodeO
 			}
 		}
 
+		closeQCRoundWS()
+
 		break
 	}
 
 	// Step 3: Final verified checkpoint, immutable artifact publication, human_approval gate, and work_branch push.
 	finalDiary := effectiveCheckpointDiary(lastDiary, "verified worker completion", "publish work branch")
-	finalRec, err := ckptMgr.SaveCheckpoint(ctx, req.Epoch, workspaceDir, artifactsDir, req.Worker.WritablePaths, finalDiary)
+	finalRec, err := saveCheckpoint(ctx, finalDiary)
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
@@ -850,26 +1035,36 @@ func (r *WorkerRunner) handleApprovalAndPublish(
 }
 
 type workAttemptParams struct {
-	Req               NodeExecutionRequest
-	Sandbox           sandboxspec.SandboxConfig
-	Harness           harnessspec.HarnessConfig
-	MountLayout       sandboxruntime.SessionMountLayout
-	GoTools           []plan.ToolSpec
-	Platform          harnessinstaller.Platform
-	BaseSession       harnessruntime.SessionConfig
-	Prompt            string
-	DiarySummary      string
-	ToolBindings      []toolruntime.ToolBinding
-	MCPResources      []toolruntime.MCPResourceSpec
-	RetryPolicy       provider.RetryPolicy
-	WorkspaceDir      string
-	ImportsDir        string
-	ArtifactsDir      string
-	ForbiddenPrefixes []string
-	HostMode          bool
-	HostToolsDir      string
-	SkillDirs         []string
-	CheckpointFn      func(context.Context, session.DiaryInput) error
+	Req          NodeExecutionRequest
+	Sandbox      sandboxspec.SandboxConfig
+	Harness      harnessspec.HarnessConfig
+	MountLayout  sandboxruntime.SessionMountLayout
+	GoTools      []plan.ToolSpec
+	Platform     harnessinstaller.Platform
+	BaseSession  harnessruntime.SessionConfig
+	Prompt       string
+	DiarySummary string
+	ToolBindings []toolruntime.ToolBinding
+	MCPResources []toolruntime.MCPResourceSpec
+	RetryPolicy  provider.RetryPolicy
+	// WorkspaceDir is the directory the Work container (and container-hosted tools) operate on.
+	WorkspaceDir string
+	// VerdictDir is the directory handoff verdicts are derived from. It defaults to WorkspaceDir
+	// and is the host-only trusted repo when container_nesting is active.
+	VerdictDir string
+	// SyncVerdictState mirrors the Work worktree into VerdictDir before a verdict runs.
+	SyncVerdictState func(context.Context) error
+	// RecoverUnauthorized restores both trees when a handoff gate rejects an unauthorized write.
+	RecoverUnauthorized func(context.Context, []string) error
+	// NestingStorageVolume is the node-level image store handed to the nesting sidecar.
+	NestingStorageVolume string
+	ImportsDir           string
+	ArtifactsDir         string
+	ForbiddenPrefixes    []string
+	HostMode             bool
+	HostToolsDir         string
+	SkillDirs            []string
+	CheckpointFn         func(context.Context, session.DiaryInput) error
 }
 
 func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) (session.WorkResult, error) {
@@ -881,6 +1076,8 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		GoTools:     p.GoTools,
 		Platform:    p.Platform,
 		ResolveOpts: p.Req.PluginResolveOpts,
+
+		NestingStorageVolume: p.NestingStorageVolume,
 	})
 	if err != nil {
 		return session.WorkResult{}, err
@@ -891,6 +1088,11 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 			_ = handle.Close()
 		}
 	}()
+
+	verdictDir := p.VerdictDir
+	if verdictDir == "" {
+		verdictDir = p.WorkspaceDir
+	}
 
 	var toolExec *toolruntime.Executor
 	if len(p.ToolBindings) > 0 {
@@ -926,12 +1128,14 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		Sleep:                 p.Req.Sleep,
 		Jitter:                p.Req.Jitter,
 		Hooks: &workerControlHooks{
-			cp:                r.deps.ControlPlane,
-			gitAdapter:        r.deps.GitAdapter,
-			workspaceDir:      p.WorkspaceDir,
-			writablePaths:     p.Req.Worker.WritablePaths,
-			forbiddenPrefixes: p.ForbiddenPrefixes,
-			onCheckpoint:      p.CheckpointFn,
+			cp:                  r.deps.ControlPlane,
+			gitAdapter:          r.deps.GitAdapter,
+			workspaceDir:        verdictDir,
+			syncVerdictState:    p.SyncVerdictState,
+			recoverUnauthorized: p.RecoverUnauthorized,
+			writablePaths:       p.Req.Worker.WritablePaths,
+			forbiddenPrefixes:   p.ForbiddenPrefixes,
+			onCheckpoint:        p.CheckpointFn,
 		},
 	})
 
@@ -1063,6 +1267,9 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		ReadOnlyArtifacts: true,
 		ToolsDir:          p.ToolsDir,
 		SessionStoreDir:   p.SessionStoreDir,
+		// QC sidecars are always clean: the per-node work image store must never be mounted into a
+		// session that produces a verdict, so rework-round container image state cannot leak into QC.
+		NestingStorageVolume: "",
 	}
 
 	handle, err := r.sessionLauncher().Launch(ctx, SessionLaunchRequest{
@@ -1170,6 +1377,13 @@ type workerControlHooks struct {
 	writablePaths     []string
 	forbiddenPrefixes []string
 	onCheckpoint      func(context.Context, session.DiaryInput) error
+	// syncVerdictState mirrors the untrusted Work worktree into workspaceDir before a verdict is
+	// derived. It is nil when the trusted-repo dual-directory layout is inactive.
+	syncVerdictState func(context.Context) error
+	// recoverUnauthorized restores both trees after a handoff gate rejects an unauthorized write. It
+	// is nil for the single-directory layout, where the offending writes stay in place so the model
+	// can correct them - the pre-nesting behaviour.
+	recoverUnauthorized func(context.Context, []string) error
 }
 
 func (h *workerControlHooks) DrainInterjections(ctx context.Context) ([]session.HumanInterjection, error) {
@@ -1184,11 +1398,24 @@ func (h *workerControlHooks) OnCheckpointRequested(ctx context.Context, diary se
 }
 
 func (h *workerControlHooks) ValidateWorkspaceForHandoff(ctx context.Context) ([]string, error) {
+	if h.syncVerdictState != nil {
+		if err := h.syncVerdictState(ctx); err != nil {
+			return nil, err
+		}
+	}
 	changed, err := h.gitAdapter.StatusPaths(ctx, h.workspaceDir)
 	if err != nil {
 		return nil, err
 	}
-	return git.FindUnauthorizedPathsWithForbidden(changed, h.writablePaths, h.forbiddenPrefixes), nil
+	unauth := git.FindUnauthorizedPathsWithForbidden(changed, h.writablePaths, h.forbiddenPrefixes)
+	if len(unauth) > 0 && h.recoverUnauthorized != nil {
+		// Rejecting the tool call alone would leave the mirrored write in the trusted repo; the two
+		// trees are restored before the rejection reaches the model.
+		if rbErr := h.recoverUnauthorized(ctx, unauth); rbErr != nil {
+			return nil, rbErr
+		}
+	}
+	return unauth, nil
 }
 
 func (r *WorkerRunner) resolveTargetPlatform(ctx context.Context, req NodeExecutionRequest) (harnessinstaller.Platform, error) {
@@ -1230,7 +1457,14 @@ func (r *WorkerRunner) resolvePhasePlatforms(ctx context.Context, req NodeExecut
 	return workPlat, qcPlat, nil
 }
 
-func (r *WorkerRunner) rollbackUnauthorizedIfPresent(ctx context.Context, workspaceDir string, writablePaths []string, forbiddenPrefixes []string) error {
+// rollbackUnauthorizedState is the single recovery routine shared by the Work error and escalation
+// paths. With nesting it first mirrors the untrusted work tree into the trusted repo, then re-applies
+// the authorization gate there and reverts every offending path in BOTH trees; a privileged
+// container must not be able to leave a rejected write behind in either directory.
+func (r *WorkerRunner) rollbackUnauthorizedState(ctx context.Context, n *nestingWorkspace, workspaceDir string, writablePaths []string, forbiddenPrefixes []string) error {
+	if err := n.SyncWorktree(ctx); err != nil {
+		return err
+	}
 	if writablePaths == nil && len(forbiddenPrefixes) == 0 {
 		return nil
 	}
@@ -1244,6 +1478,11 @@ func (r *WorkerRunner) rollbackUnauthorizedIfPresent(ctx context.Context, worksp
 	unauth := git.FindUnauthorizedPathsWithForbidden(changed, writablePaths, forbiddenPrefixes)
 	if len(unauth) == 0 {
 		return nil
+	}
+	if n != nil {
+		// Both trees go back to the last trusted commit; a partial revert would keep the mirrored
+		// offending write reachable and let the next checkpoint publish it.
+		return n.ResetToTrusted(ctx)
 	}
 	return r.deps.GitAdapter.RevertPaths(ctx, workspaceDir, unauth)
 }

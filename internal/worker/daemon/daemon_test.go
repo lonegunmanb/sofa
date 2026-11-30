@@ -1545,3 +1545,80 @@ func TestWorkerDaemon_HostSandboxGuard(t *testing.T) {
 		}, 2*time.Second, 15*time.Millisecond)
 	})
 }
+
+// TestDaemonPropagatesContainerNestingToNodeRequest pins that `container_nesting` survives the
+// Dapr service-invocation wire form and reaches the node execution request with no dropped fields,
+// so the runner can create the work image store and hand it to the nesting sidecar.
+func TestDaemonPropagatesContainerNestingToNodeRequest(t *testing.T) {
+	t.Parallel()
+
+	reg := &fakeRegistryClient{}
+	nodeRep := &fakeNodeReporter{}
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+
+	reqs := make(chan runner.NodeExecutionRequest, 1)
+	d, err := daemon.New(daemon.Options{
+		ProcessID:    "proc-nesting-1",
+		AppID:        "sofa-worker-proc-nesting-1",
+		Registry:     reg,
+		BlobStore:    store,
+		NodeReporter: nodeRep,
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			select {
+			case reqs <- req:
+			default:
+			}
+			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		}),
+	})
+	require.NoError(t, err)
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	startReq := daemon.StartNodeRequest{
+		LeaseID:  "lease-nesting-1",
+		RunID:    "run-nesting-1",
+		NodeAddr: "worker.nesting",
+		Epoch:    1,
+		RepoURL:  "https://example.com/repo.git",
+		Sandboxes: map[string]sandboxspec.SandboxConfig{
+			"sandbox.work": {
+				Runtime: "podman",
+				Image:   "ghcr.io/lonegunmanb/sofa-work:latest",
+				ContainerNesting: &sandboxspec.ContainerNestingSpec{
+					Runtime:        "podman",
+					Image:          sandboxspec.DefaultNestedPodmanImage,
+					Privileged:     true,
+					StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+				},
+			},
+		},
+	}
+
+	// Round-trip through JSON exactly like a Dapr service invocation so the wire form is covered.
+	raw, err := json.Marshal(startReq)
+	require.NoError(t, err)
+	var wire daemon.StartNodeRequest
+	require.NoError(t, json.Unmarshal(raw, &wire))
+
+	_, err = invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", wire)
+	require.NoError(t, err)
+
+	select {
+	case got := <-reqs:
+		sb, ok := got.Sandboxes["sandbox.work"]
+		require.True(t, ok, "the work sandbox must reach the node request")
+		require.NotNil(t, sb.ContainerNesting, "container_nesting must reach the node execution request")
+		assert.Equal(t, "podman", sb.ContainerNesting.Runtime)
+		assert.Equal(t, sandboxspec.DefaultNestedPodmanImage, sb.ContainerNesting.Image)
+		assert.True(t, sb.ContainerNesting.Privileged)
+		assert.Equal(t, sandboxspec.DefaultNestingStartupTimeout, sb.ContainerNesting.StartupTimeout)
+	case <-time.After(5 * time.Second):
+		t.Fatal("node executor was never invoked")
+	}
+
+	require.Eventually(t, func() bool {
+		return len(nodeRep.Reports()) == 1
+	}, 2*time.Second, 15*time.Millisecond)
+}

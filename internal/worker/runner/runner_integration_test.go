@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -776,6 +777,109 @@ func TestWorkerRunnerHostRuntimeEndToEndIntegration(t *testing.T) {
 	require.Contains(t, tree, "allowed/feature.txt")
 }
 
+// TestWorkerRunnerHostNestedProbeReceivesSessionEnvIntegration proves the container_nesting probe
+// channel itself: probe settings travel in OpenSessionRequest.harness_env, so a probe configured
+// through harness env_refs must run, must select the command for its own phase, and must publish its
+// captured output. It needs no container runtime, which keeps the channel covered where a nested
+// runtime is unavailable.
+func TestWorkerRunnerHostNestedProbeReceivesSessionEnvIntegration(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required for the host runtime integration test")
+	}
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("sh is required to run the nested probe stand-in")
+	}
+	t.Setenv("SOFA_SCRIPTED_HOST_MODE", "1")
+	probeJSON, err := json.Marshal(map[string][]string{
+		"work": {"sh", "-c", "printf 'work-phase-ran\\n'"},
+		"qc":   {"sh", "-c", "printf 'qc-phase-ran\\n'"},
+	})
+	require.NoError(t, err)
+	t.Setenv("SOFA_SCRIPTED_NESTED_COMMAND", string(probeJSON))
+	t.Setenv("SOFA_SCRIPTED_NESTED_OUTPUT", filepath.Join("allowed", "nested-probe.txt"))
+
+	ctx := context.Background()
+	bareDir, _, baseSHA := initBareRepoForRunner(t)
+	pluginRoot := buildNativeScriptedPlugin(t)
+
+	sharedRoot := t.TempDir()
+	blobStore, err := blob.NewLocalStore(filepath.Join(sharedRoot, "blobs"))
+	require.NoError(t, err)
+	artSvc := artifact.NewService(blobStore, artifact.ServiceOptions{})
+
+	runID := "run-host-probe"
+	nodeAddr := "worker.hostprobe"
+	ledger := git.NewLedger(git.SourceRef{URL: bareDir, Branch: "main"})
+	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{Ledger: ledger})
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+		InitialEpoch:        1,
+		Ledger:              ledger,
+		OwnerNode:           nodeAddr,
+		CheckpointStatePath: filepath.Join(sharedRoot, "cp-ckpt.json"),
+		StatePath:           filepath.Join(sharedRoot, "cp-state.json"),
+	})
+	require.NoError(t, err)
+
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane:  cp,
+		GitAdapter:    gitAdapter,
+		BlobStore:     blobStore,
+		ArtifactSvc:   artSvc,
+		SandboxEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
+		SessionLauncher: &runner.HostSessionLauncher{
+			Installer:    harnessinstaller.NewInstaller(),
+			ToolCacheDir: filepath.Join(sharedRoot, "tool-cache"),
+			StartTimeout: 60 * time.Second,
+		},
+	})
+	require.NoError(t, err)
+
+	outcome, err := r.Run(ctx, runner.NodeExecutionRequest{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		Epoch:       1,
+		RepoURL:     bareDir,
+		BasedSource: "main",
+		BaseSHA:     baseSHA,
+		TempRoot:    filepath.Join(sharedRoot, "runner-tmp"),
+		Sandboxes: map[string]sandboxspec.SandboxConfig{
+			"sandbox.host": {Runtime: sandboxspec.HostRuntime, Network: "host"},
+		},
+		Harnesses: map[string]harnessspec.HarnessConfig{
+			"harness.scripted": {
+				Name: "scripted",
+				EnvRefs: map[string]string{
+					"SOFA_SCRIPTED_NESTED_COMMAND": "SOFA_SCRIPTED_NESTED_COMMAND",
+					"SOFA_SCRIPTED_NESTED_OUTPUT":  "SOFA_SCRIPTED_NESTED_OUTPUT",
+				},
+			},
+		},
+		PluginResolveOpts: harnessinstaller.ResolveOptions{PluginDir: pluginRoot},
+		Worker: workerspec.Config{
+			Sandbox:      baseSandboxRef("host"),
+			Harness:      baseHarnessRef("scripted"),
+			Model:        "work-model",
+			SystemPrompt: cty.StringVal("work"),
+			Prompt:       cty.StringVal("Implement feature"),
+			QC: &workerspec.QCConfig{
+				Criteria:    cty.MapVal(map[string]cty.Value{"feature_content": cty.StringVal("feature.txt must be valid")}),
+				Model:       "qc-model",
+				MaxQCRounds: 1,
+			},
+			Artifacts: map[string]workerspec.Artifact{
+				"report": {Name: "report", Type: "file", Path: "report.json", Description: "report", Required: true, NonEmpty: true},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
+
+	branch := git.WorkBranchName(runID, nodeAddr)
+	captured := runGitCLI(t, sharedRoot, "--git-dir="+bareDir, "show", "refs/heads/"+branch+":allowed/nested-probe.txt")
+	assert.Contains(t, captured, "work-phase-ran", "the Work-phase probe must run and publish its output")
+	assert.NotContains(t, captured, "qc-phase-ran", "phase selection must keep the QC command out of the Work phase")
+}
+
 // TestWorkerRunnerHostQCGatekeeperMutationWithCleanTreeIntegration asserts that a real host
 // gatekeeper which mutates an ignored artifact can never become the QC baseline, even when it
 // declares require_clean_worktree = true (a git-based clean-tree restore cannot undo writes to
@@ -997,4 +1101,231 @@ func TestWorkerRunnerHostQCSymlinkEscapeIsTamperIntegration(t *testing.T) {
 
 	mainTree := runGitCLI(t, sharedRoot, "--git-dir="+bareDir, "show", "refs/heads/main:allowed/base.txt")
 	assert.Equal(t, "base", mainTree)
+}
+
+// nestingE2EWorkImage must ship the nested engine client CLI (podman) because the Work turn shells
+// out through the sidecar socket that CONTAINER_HOST/DOCKER_HOST point at.
+const nestingE2EWorkImage = sandboxspec.DefaultNestedPodmanImage
+
+// nestingE2ENestedImage ships git so the nested probe can read /workspace history from inside the
+// nested container; plain alpine has no git CLI.
+const nestingE2ENestedImage = "alpine/git:latest"
+
+// nestingE2EWorkMarker is the image tag the Work probe creates inside the Work image store.
+// Gatekeeper and QC probes assert its absence, which is only observable when the stores really are
+// separate.
+const nestingE2EWorkMarker = "work-store-marker"
+
+// TestWorkerRunnerContainerNestingEndToEnd drives the whole Stage 5 slice against a real nested
+// runtime: the Work sandbox declares `container_nesting {}`, the Work turn shells out through the
+// sidecar socket, Gatekeeper and read-only QC each run nested commands in their own clean sidecar,
+// a clean branch commit is produced, and no container or named volume survives the run.
+//
+// Probe configuration is delivered through OpenSessionRequest.harness_env (the per-session gRPC
+// channel), not the container launch environment, and the Work probe writes its output to a path
+// inside writable_paths so the evidence is published in the branch instead of a temp directory the
+// runner deletes. QC and gatekeeper rounds must be read-only, so their probes only assert (exit
+// code) and never write: a failing nested call fails the turn and therefore the node.
+func TestWorkerRunnerContainerNestingEndToEnd(t *testing.T) {
+	if _, lookErr := exec.LookPath("podman"); lookErr != nil {
+		t.Skip("podman is required for the container_nesting end-to-end test: exec: \"podman\": executable file not found in $PATH")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("the container_nesting end-to-end probe uses `sh -c` inside the Work container and is not exercised on Windows")
+	}
+
+	workProbe := []string{"sh", "-c", `set -e
+podman run --rm -v /workspace:/app:ro ` + nestingE2ENestedImage + ` sh -c 'git -C /app log -n 1 --oneline && ls /app'
+podman tag ` + nestingE2ENestedImage + ` ` + nestingE2EWorkMarker + `:latest
+podman images --format '{{.Repository}}:{{.Tag}}'`}
+	qcProbe := []string{"sh", "-c", `set -e
+if podman images --format '{{.Repository}}:{{.Tag}}' | grep -qx '` + nestingE2EWorkMarker + `:latest'; then
+	echo "the QC image store inherited the Work image store"
+	exit 1
+fi
+podman run --rm -v /workspace:/app:ro ` + nestingE2ENestedImage + ` sh -c 'git -C /app rev-list --count HEAD && ls /app/allowed'`}
+	probeJSON, err := json.Marshal(map[string][]string{"work": workProbe, "qc": qcProbe})
+	require.NoError(t, err)
+	t.Setenv("SOFA_SCRIPTED_NESTED_COMMAND", string(probeJSON))
+	t.Setenv("SOFA_SCRIPTED_NESTED_OUTPUT", filepath.Join("allowed", "nested-probe.txt"))
+
+	ctx := context.Background()
+	// Two commits so the probe's `git -C /app log -n 1` proves the nested container sees real
+	// BaseSHA..HEAD history through the mounted work clone.
+	bareDir, seedDir, baseSHA := initBareRepoForRunner(t)
+	require.NoError(t, os.WriteFile(filepath.Join(seedDir, "shared.txt"), []byte("line1-base\nline2-change\n"), 0o644))
+	runGitCLI(t, seedDir, "add", "-A")
+	runGitCLI(t, seedDir, "commit", "-m", "second commit")
+	runGitCLI(t, seedDir, "push", bareDir, "HEAD:refs/heads/main")
+
+	eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{})
+	platform, err := eng.DetectPlatform(ctx)
+	require.NoError(t, err)
+	pluginRoot := crossCompileScriptedPlugin(t, platform.Arch)
+
+	sharedRoot := t.TempDir()
+	tempRoot := filepath.Join(sharedRoot, "runner-tmp")
+	blobStore, err := blob.NewLocalStore(filepath.Join(sharedRoot, "blobs"))
+	require.NoError(t, err)
+	artSvc := artifact.NewService(blobStore, artifact.ServiceOptions{})
+
+	runID := "run-int-nesting"
+	nodeAddr := "worker.nesting"
+	ledger := git.NewLedger(git.SourceRef{URL: bareDir, Branch: "main"})
+	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{Ledger: ledger})
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+		InitialEpoch:        1,
+		Ledger:              ledger,
+		OwnerNode:           nodeAddr,
+		CheckpointStatePath: filepath.Join(sharedRoot, "cp-ckpt.json"),
+		StatePath:           filepath.Join(sharedRoot, "cp-state.json"),
+	})
+	require.NoError(t, err)
+
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane:  cp,
+		GitAdapter:    gitAdapter,
+		BlobStore:     blobStore,
+		ArtifactSvc:   artSvc,
+		SandboxEngine: eng,
+		SessionLauncher: &runner.ContainerSessionLauncher{
+			Installer:    harnessinstaller.NewInstaller(),
+			ToolCacheDir: filepath.Join(sharedRoot, "tool-cache"),
+			StartTimeout: 60 * time.Second,
+		},
+	})
+	require.NoError(t, err)
+
+	psBefore := podmanContainerNames(t)
+	volumesBefore := podmanVolumeNames(t)
+
+	workSandbox := sandboxspec.SandboxConfig{Runtime: "podman", Image: nestingE2EWorkImage, Network: "bridge"}
+	workSandbox.ContainerNesting = &sandboxspec.ContainerNestingSpec{
+		Runtime:        "podman",
+		Image:          sandboxspec.DefaultNestedPodmanImage,
+		Privileged:     true,
+		StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+	}
+	// Gatekeepers and the read-only QC session run in this sandbox, and both probe the nested
+	// engine, so the image must carry the client CLI as well.
+	qcSandbox := sandboxspec.SandboxConfig{Runtime: "podman", Image: nestingE2EWorkImage, Network: "bridge"}
+	qcSandbox.ContainerNesting = &sandboxspec.ContainerNestingSpec{
+		Runtime:        "podman",
+		Image:          sandboxspec.DefaultNestedPodmanImage,
+		Privileged:     true,
+		StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+	}
+
+	outcome, err := r.Run(ctx, runner.NodeExecutionRequest{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		Epoch:       1,
+		RepoURL:     bareDir,
+		BasedSource: "main",
+		BaseSHA:     baseSHA,
+		TempRoot:    tempRoot,
+		Sandboxes: map[string]sandboxspec.SandboxConfig{
+			"sandbox.work": workSandbox,
+			"sandbox.qc":   qcSandbox,
+		},
+		Harnesses: map[string]harnessspec.HarnessConfig{
+			"harness.scripted": {
+				Name: "scripted",
+				EnvRefs: map[string]string{
+					"SOFA_SCRIPTED_NESTED_COMMAND": "SOFA_SCRIPTED_NESTED_COMMAND",
+					"SOFA_SCRIPTED_NESTED_OUTPUT":  "SOFA_SCRIPTED_NESTED_OUTPUT",
+				},
+			},
+		},
+		PluginResolveOpts: harnessinstaller.ResolveOptions{PluginDir: pluginRoot},
+		Worker: workerspec.Config{
+			Sandbox:       baseSandboxRef("work"),
+			Harness:       baseHarnessRef("scripted"),
+			Model:         "work-model",
+			SystemPrompt:  cty.StringVal("work"),
+			Prompt:        cty.StringVal("Implement feature"),
+			WritablePaths: []string{"allowed/**"},
+			HumanApproval: "optional",
+			Artifacts: map[string]workerspec.Artifact{
+				"report": {Name: "report", Type: "file", Path: "report.json", Description: "report", Required: true, NonEmpty: true},
+			},
+			QC: &workerspec.QCConfig{
+				Sandbox:     baseSandboxRef("qc"),
+				Harness:     baseHarnessRef("scripted"),
+				Criteria:    cty.MapVal(map[string]cty.Value{"feature_content": cty.StringVal("feature.txt must match")}),
+				Model:       "qc-model",
+				MaxQCRounds: 2,
+				Gatekeepers: []workerspec.GatekeeperConfig{
+					{
+						Name:           "verify_feature",
+						Command:        []string{"sh", "-c", `test "$(cat allowed/feature.txt)" = "feature-v1"`},
+						WorkingDir:     ".",
+						Timeout:        "1m",
+						ExpectExitCode: 0,
+					},
+					{
+						// Runs a real nested-engine call inside the gatekeeper container and fails
+						// when the gatekeeper store inherited a Work-created image.
+						Name: "gatekeeper_store_is_clean",
+						Command: []string{"sh", "-c", `if podman images --format '{{.Repository}}:{{.Tag}}' | grep -qx '` +
+							nestingE2EWorkMarker + `:latest'; then echo "the gatekeeper image store inherited the Work image store"; exit 1; fi`},
+						WorkingDir:     ".",
+						Timeout:        "1m",
+						ExpectExitCode: 0,
+					},
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
+	require.Equal(t, git.WorkBranchName(runID, nodeAddr), outcome.WorkBranch)
+	require.NotEqual(t, baseSHA, outcome.CommitSHA)
+
+	// A clean branch commit exists on the bare remote.
+	verifyWs := filepath.Join(t.TempDir(), "verify-nesting")
+	require.NoError(t, gitAdapter.PrepareWorkspace(ctx, bareDir, outcome.WorkBranch, outcome.CommitSHA, verifyWs, git.AuthConfig{}))
+	featBytes, err := os.ReadFile(filepath.Join(verifyWs, "allowed", "feature.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "feature-v1", strings.TrimSpace(strings.ReplaceAll(string(featBytes), "\r\n", "\n")))
+
+	// The Work probe really executed: its output is durable because it was published inside
+	// writable_paths rather than written to a host temp directory.
+	probeBytes, err := os.ReadFile(filepath.Join(verifyWs, "allowed", "nested-probe.txt"))
+	require.NoError(t, err, "the Work nested probe must publish its output under writable_paths")
+	probeOut := string(probeBytes)
+	assert.Contains(t, probeOut, "second commit", "the nested container must see full BaseSHA..HEAD history through /workspace")
+	assert.Contains(t, probeOut, "base.txt", "the nested container must see the /workspace mount")
+	assert.Contains(t, probeOut, nestingE2EWorkMarker+":latest", "the Work image store must hold the probe tag")
+
+	// Every container and named volume created by the run is gone, including the work image store.
+	assert.Equal(t, psBefore, podmanContainerNames(t), "the run must not leak containers")
+	assert.Equal(t, volumesBefore, podmanVolumeNames(t), "the run must not leak the work image-store volume")
+}
+
+// podmanContainerNames lists every container the runtime knows about.
+func podmanContainerNames(t *testing.T) []string {
+	t.Helper()
+	out, err := exec.Command("podman", "ps", "-a", "--format", "{{.Names}}").CombinedOutput()
+	require.NoError(t, err, "podman ps: %s", string(out))
+	return splitNonEmptyLines(string(out))
+}
+
+// podmanVolumeNames lists every named volume the runtime knows about.
+func podmanVolumeNames(t *testing.T) []string {
+	t.Helper()
+	out, err := exec.Command("podman", "volume", "ls", "--format", "{{.Name}}").CombinedOutput()
+	require.NoError(t, err, "podman volume ls: %s", string(out))
+	return splitNonEmptyLines(string(out))
+}
+
+func splitNonEmptyLines(s string) []string {
+	var out []string
+	for _, line := range strings.Split(strings.TrimSpace(s), "\n") {
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			out = append(out, trimmed)
+		}
+	}
+	sort.Strings(out)
+	return out
 }

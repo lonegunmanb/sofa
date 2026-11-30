@@ -445,3 +445,98 @@ func TestCLIAdapterCloneShallowSnapshotEscapesURLSensitivePathsIntegration(t *te
 	require.NoError(t, err, "a percent/space-containing source path must still produce a shallow clone")
 	require.Equal(t, baseSHA, runTestGit(t, cloneDir, "rev-parse", "HEAD"))
 }
+
+// TestCloneLocalIsolatedPreservesFullHistoryAndNoHardlinks proves the trusted-repo work copy is a
+// genuine independent repository: full current-branch history (no shallow marker, no alternates) and
+// object files that share no inode with the source, so mutating the clone cannot corrupt the source.
+func TestCloneLocalIsolatedPreservesFullHistoryAndNoHardlinks(t *testing.T) {
+	_, seedDir, baseSHA := initBareRepoWithBaseCommit(t)
+
+	// Two extra commits so a shallow clone would be observably different from a full one.
+	for i := range 2 {
+		name := "history-" + string(rune('a'+i)) + ".txt"
+		require.NoError(t, os.WriteFile(filepath.Join(seedDir, name), []byte(name+"\n"), 0o644))
+		runTestGit(t, seedDir, "add", "-A")
+		runTestGit(t, seedDir, "commit", "-m", "history commit "+name)
+	}
+	headSHA := runTestGit(t, seedDir, "rev-parse", "HEAD")
+	require.NotEqual(t, baseSHA, headSHA)
+
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	dst := filepath.Join(t.TempDir(), "isolated")
+	require.NoError(t, adapter.CloneLocalIsolated(context.Background(), seedDir, dst))
+
+	// Full history must be present: baseSHA..HEAD.
+	logOut := runTestGit(t, dst, "log", "--oneline", baseSHA+"..HEAD")
+	require.Len(t, strings.Split(strings.TrimSpace(logOut), "\n"), 2, "full baseSHA..HEAD history must survive the clone")
+	require.Equal(t, headSHA, runTestGit(t, dst, "rev-parse", "HEAD"))
+	require.False(t, runTestGit(t, dst, "rev-parse", "--is-shallow-repository") == "true", "the clone must not be shallow")
+
+	// No alternates, and no hardlinked pack/object files.
+	alternatesPath := filepath.Join(dst, ".git", "objects", "info", "alternates")
+	_, altErr := os.Stat(alternatesPath)
+	require.True(t, os.IsNotExist(altErr), "the clone must not borrow objects via alternates")
+
+	srcObjects := filepath.Join(seedDir, ".git", "objects")
+	dstObjects := filepath.Join(dst, ".git", "objects")
+	srcInfos := make([]os.FileInfo, 0, len(objectFiles(t, srcObjects)))
+	for _, srcInfo := range objectFiles(t, srcObjects) {
+		srcInfos = append(srcInfos, srcInfo)
+	}
+	dstInfos := objectFiles(t, dstObjects)
+	require.NotEmpty(t, dstInfos, "the clone must contain its own object files")
+	for dstPath, dstInfo := range dstInfos {
+		for _, srcInfo := range srcInfos {
+			require.False(t, os.SameFile(srcInfo, dstInfo),
+				"clone object %s must not hardlink any source object", dstPath)
+		}
+	}
+
+	// Mutating a pack in the clone must leave the source repository untouched.
+	packs := objectFilesUnder(t, filepath.Join(dstObjects, "pack"))
+	require.NotEmpty(t, packs, "the clone must have a pack to mutate")
+	for _, pack := range packs {
+		require.NoError(t, os.WriteFile(pack, []byte("corrupted-by-test"), 0o644))
+	}
+	require.Equal(t, headSHA, runTestGit(t, seedDir, "rev-parse", "HEAD"), "the source repo must be unaffected")
+	require.Equal(t, "2", runTestGit(t, seedDir, "rev-list", "--count", baseSHA+"..HEAD"), "source history must be intact")
+	require.Empty(t, runTestGit(t, seedDir, "status", "--porcelain"), "the source worktree must stay clean")
+}
+
+// objectFiles indexes every regular file under dir by path.
+func objectFiles(t *testing.T, dir string) map[string]os.FileInfo {
+	t.Helper()
+	info, err := os.Stat(dir)
+	require.NoError(t, err)
+	require.True(t, info.IsDir())
+	out := make(map[string]os.FileInfo)
+	require.NoError(t, filepath.WalkDir(dir, func(path string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		fi, statErr := d.Info()
+		if statErr != nil {
+			return statErr
+		}
+		out[path] = fi
+		return nil
+	}))
+	return out
+}
+
+// objectFilesUnder returns every file under dir, or nil when dir does not exist.
+func objectFilesUnder(t *testing.T, dir string) []string {
+	t.Helper()
+	if _, err := os.Stat(dir); os.IsNotExist(err) {
+		return nil
+	}
+	files := objectFiles(t, dir)
+	out := make([]string, 0, len(files))
+	for path := range files {
+		out = append(out, path)
+	}
+	return out
+}

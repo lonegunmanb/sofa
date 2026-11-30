@@ -75,7 +75,7 @@ type hostWorkspaceSnapshot struct {
 	Entries map[string]hostSnapshotEntry
 }
 
-// prepareHostQCWorkspace builds the isolated QC workspace:
+// prepareHostQCWorkspace builds the isolated QC workspace for a nesting-disabled run:
 //
 //   - <execRoot>/qc-workspace-r<n> is a `git clone --depth=1 --no-local` of the main workspace;
 //   - uncommitted add/modify/delete changes are synced so QC sees exactly what the agent produced;
@@ -83,6 +83,9 @@ type hostWorkspaceSnapshot struct {
 //     will be published, regardless of whether Work ran on the host or in a container;
 //   - `/.sofa/` is appended to the clone's `.git/info/exclude`;
 //   - the read-only baseline snapshot is captured before any QC step runs.
+//
+// When container_nesting is active, prepareNestedHostQCWorkspace is used instead so the round copy
+// keeps the full BaseSHA..HEAD history required by the nesting contract.
 //
 // The Work state itself (workspace, artifacts, imports) is snapshotted before the clone is created
 // so a later verification can prove QC never wrote back into it.
@@ -95,7 +98,7 @@ func (r *WorkerRunner) prepareHostQCWorkspace(ctx context.Context, execRoot, wor
 	if err != nil {
 		return nil, fmt.Errorf("worker runner: prepare host qc workspace round %d: %w", round, err)
 	}
-	qcDir := filepath.Join(execRoot, fmt.Sprintf("qc-workspace-r%d", round))
+	qcDir := filepath.Join(execRoot, fmt.Sprintf(qcWorkspaceDirFormat, round))
 	if err := os.RemoveAll(qcDir); err != nil {
 		return nil, fmt.Errorf("worker runner: prepare host qc workspace round %d: %w", round, err)
 	}
@@ -105,6 +108,37 @@ func (r *WorkerRunner) prepareHostQCWorkspace(ctx context.Context, execRoot, wor
 	if err := gitHelper.SyncWorktreeChanges(ctx, workspaceDir, qcDir); err != nil {
 		return nil, fmt.Errorf("worker runner: prepare host qc workspace round %d: %w", round, err)
 	}
+	return r.finishHostQCWorkspace(ctx, gitHelper, qcDir, state, round, sourceBaseline)
+}
+
+// prepareNestedHostQCWorkspace builds the host QC clone for an active container_nesting run.
+//
+// Host QC must not fall back to the legacy `--depth=1` snapshot: the nesting contract requires every
+// QC and gatekeeper round copy to retain the full BaseSHA..HEAD history and physically independent
+// objects. The copy is seeded from the trusted repo (never from the corruptible work clone) plus the
+// uncommitted Work deltas, and the host QC tamper baselines are preserved.
+func (r *WorkerRunner) prepareNestedHostQCWorkspace(ctx context.Context, n *nestingWorkspace, state hostQCStateDirs, round int) (*hostQCWorkspace, error) {
+	gitHelper, err := hostWorkspaceGitFor(r.deps.GitAdapter)
+	if err != nil {
+		return nil, err
+	}
+	// The verdict-bearing state is the trusted repo plus the Work bookkeeping roots; QC must not be
+	// able to change any of them.
+	sourceBaseline, err := captureHostQCSourceBaseline(n.LedgerDir(), state)
+	if err != nil {
+		return nil, fmt.Errorf("worker runner: prepare host qc workspace round %d: %w", round, err)
+	}
+	roundWS, err := n.PrepareQCRound(ctx, round)
+	if err != nil {
+		return nil, fmt.Errorf("worker runner: prepare host qc workspace round %d: %w", round, err)
+	}
+	return r.finishHostQCWorkspace(ctx, gitHelper, roundWS.Dir(""), state, round, sourceBaseline)
+}
+
+// finishHostQCWorkspace applies the parts of host QC preparation that are identical regardless of
+// which clone strategy produced qcDir: state replication, the `.sofa` exclusion, and the read-only
+// tamper snapshot.
+func (r *WorkerRunner) finishHostQCWorkspace(ctx context.Context, gitHelper hostWorkspaceGit, qcDir string, state hostQCStateDirs, round int, sourceBaseline *hostQCSourceBaseline) (*hostQCWorkspace, error) {
 	qcWS := &hostQCWorkspace{
 		Round:          round,
 		WorkspaceDir:   qcDir,

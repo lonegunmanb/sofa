@@ -77,15 +77,19 @@ func (s *scriptedServer) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) er
 	}
 
 	paths := resolveScriptedPaths(sessReq)
+	probe, probeErr := readNestedProbe(sessReq)
+	if probeErr != nil {
+		return probeErr
+	}
 	if sessReq.Model == "qc-model" {
-		return s.runQC(stream, startReq, paths)
+		return s.runQC(stream, startReq, paths, probe)
 	}
 	if sessReq.Model == "work-skills-model" {
 		if err := verifyContainerSkills(sessReq); err != nil {
 			return err
 		}
 	}
-	return s.runWork(stream, startReq, paths)
+	return s.runWork(stream, startReq, paths, probe)
 }
 
 // scriptedPaths holds the workspace and state roots the scripted turns write to. Container mode
@@ -172,7 +176,76 @@ func invokeHostTool(stream harnessv1.AgentHarness_RunTurnServer, callID, toolNam
 	return resp, nil
 }
 
-func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, paths scriptedPaths) error {
+// nestedProbe is the container_nesting end-to-end probe. Configuration travels in
+// OpenSessionRequest.harness_env, never in the process environment: the harness container's
+// environment is fixed at launch, so per-session probe settings must ride the gRPC request.
+// SOFA_SCRIPTED_NESTED_COMMAND is either a JSON string array (all phases) or a JSON object mapping
+// phase name ("work"|"qc") to a string array. SOFA_SCRIPTED_NESTED_OUTPUT is a workspace-relative
+// path that captures the combined Work-phase output; it is only written for the Work phase because
+// QC and gatekeeper rounds must never modify the tree they audit.
+type nestedProbe struct {
+	commands map[string][]string
+	output   string
+}
+
+func readNestedProbe(req *harnessv1.OpenSessionRequest) (nestedProbe, error) {
+	env := req.GetHarnessEnv()
+	probe := nestedProbe{commands: map[string][]string{}, output: strings.TrimSpace(env["SOFA_SCRIPTED_NESTED_OUTPUT"])}
+	raw := strings.TrimSpace(env["SOFA_SCRIPTED_NESTED_COMMAND"])
+	if raw == "" {
+		return probe, nil
+	}
+	if strings.HasPrefix(raw, "{") {
+		var byPhase map[string][]string
+		if err := json.Unmarshal([]byte(raw), &byPhase); err != nil {
+			return probe, fmt.Errorf("parse SOFA_SCRIPTED_NESTED_COMMAND: %w", err)
+		}
+		for phase, argv := range byPhase {
+			if len(argv) == 0 {
+				return probe, fmt.Errorf("SOFA_SCRIPTED_NESTED_COMMAND phase %q must not be empty", phase)
+			}
+			probe.commands[phase] = argv
+		}
+		return probe, nil
+	}
+	var argv []string
+	if err := json.Unmarshal([]byte(raw), &argv); err != nil {
+		return probe, fmt.Errorf("parse SOFA_SCRIPTED_NESTED_COMMAND: %w", err)
+	}
+	if len(argv) == 0 {
+		return probe, fmt.Errorf("SOFA_SCRIPTED_NESTED_COMMAND must not be empty")
+	}
+	probe.commands["work"] = argv
+	probe.commands["qc"] = argv
+	return probe, nil
+}
+
+// run executes the probe configured for phase against the nested engine reachable through the
+// sidecar socket that CONTAINER_HOST/DOCKER_HOST point at. A non-zero exit fails the turn.
+func (p nestedProbe) run(phase string, paths scriptedPaths) error {
+	argv := p.commands[phase]
+	if len(argv) == 0 {
+		return nil
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = paths.workspace
+	cmd.Env = os.Environ()
+	out, err := cmd.CombinedOutput()
+	if p.output != "" && phase == "work" {
+		if writeErr := os.WriteFile(filepath.Join(paths.workspace, p.output), out, 0o644); writeErr != nil {
+			return fmt.Errorf("write nested probe output %q: %w", p.output, writeErr)
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("%s nested probe %v failed: %w (%s)", phase, argv, err, string(out))
+	}
+	return nil
+}
+
+func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, paths scriptedPaths, probe nestedProbe) error {
+	if err := probe.run("work", paths); err != nil {
+		return err
+	}
 	allowedDir := filepath.Join(paths.workspace, "allowed")
 	if err := os.MkdirAll(allowedDir, 0o755); err != nil {
 		return fmt.Errorf("mkdir %s: %w", allowedDir, err)
@@ -213,9 +286,15 @@ func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, st
 	})
 }
 
-func (s *scriptedServer) runQC(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, paths scriptedPaths) error {
+func (s *scriptedServer) runQC(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, paths scriptedPaths, probe nestedProbe) error {
 	var issues []map[string]any
 	var shallowOK, excludeOK bool
+
+	// The QC round must reach its own nested engine store. Only the Work phase may create images,
+	// so a QC-side probe that lists a Work-only marker proves the stores stayed separate.
+	if err := probe.run("qc", paths); err != nil {
+		return err
+	}
 
 	tamperPath := filepath.Join(paths.workspace, "allowed", "qc_tamper.txt")
 	reportPath := filepath.Join(paths.sofa, "artifacts", "report.json")

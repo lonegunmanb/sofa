@@ -48,6 +48,7 @@ type fakeGitAdapter struct {
 	headSHA        string
 	nextCommitSHAs []string
 	statusPaths    []git.ChangedPath
+	excludeDirs    []string
 	revertedPaths  [][]string
 	pushedCommits  []pushedCommitCall
 	branchTips     map[string]string
@@ -56,6 +57,91 @@ type fakeGitAdapter struct {
 	rebaseErr      error
 	pushErr        error
 	onPrepare      func(destDir string)
+
+	// Nesting surface (044): the trusted-repo dual-directory helpers. Every call records its
+	// directories so tests can prove which directory each verdict targeted.
+	cloneCalls       []dirPair
+	syncCalls        []dirPair
+	fastForwardCalls []dirPair
+	resetCalls       []string
+	statusDirs       []string
+	revertDirs       []string
+	fastForwardErrs  []error
+	// resetHardErrsByBase fails ResetHardClean for a repo whose base name matches, simulating a
+	// work workspace whose .git was destroyed by a privileged inner container.
+	resetHardErrsByBase map[string]error
+}
+
+// dirPair records an operation between two workspace directories.
+type dirPair struct {
+	src string
+	dst string
+}
+
+func (f *fakeGitAdapter) CloneLocalIsolated(_ context.Context, srcRepoDir, dstDir string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.cloneCalls = append(f.cloneCalls, dirPair{src: srcRepoDir, dst: dstDir})
+	if err := os.MkdirAll(filepath.Join(dstDir, ".git"), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dstDir, ".git", "HEAD"), []byte("ref: refs/heads/main\n"), 0o644)
+}
+
+func (f *fakeGitAdapter) SyncWorktreeFiles(_ context.Context, srcWorktree, dstWorktree string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.syncCalls = append(f.syncCalls, dirPair{src: srcWorktree, dst: dstWorktree})
+	return nil
+}
+
+func (f *fakeGitAdapter) FastForwardWorktree(_ context.Context, repoDir, srcRepoDir string) error {
+	f.mu.Lock()
+	f.fastForwardCalls = append(f.fastForwardCalls, dirPair{src: srcRepoDir, dst: repoDir})
+	if len(f.fastForwardErrs) > 0 {
+		err := f.fastForwardErrs[0]
+		f.fastForwardErrs = f.fastForwardErrs[1:]
+		f.mu.Unlock()
+		return err
+	}
+	f.mu.Unlock()
+	if _, err := os.Stat(filepath.Join(repoDir, ".git", "HEAD")); err != nil {
+		return errors.New("git fast-forward: worktree .git is unusable")
+	}
+	return nil
+}
+
+// revertDirSnapshot returns a snapshot of the directories targeted by RevertPaths.
+func (f *fakeGitAdapter) revertDirSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.revertDirs...)
+}
+
+// cloneDirs returns a snapshot of the recorded isolated-clone calls.
+func (f *fakeGitAdapter) cloneDirs() []dirPair {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]dirPair(nil), f.cloneCalls...)
+}
+
+func (f *fakeGitAdapter) ResetHardClean(_ context.Context, repoDir string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.resetCalls = append(f.resetCalls, repoDir)
+	if err, ok := f.resetHardErrsByBase[filepath.Base(repoDir)]; ok {
+		return err
+	}
+	// A hard reset leaves the tree clean, so a rejected handoff does not survive the rollback.
+	f.statusPaths = nil
+	return nil
+}
+
+// resetDirSnapshot returns a snapshot of the directories targeted by ResetHardClean.
+func (f *fakeGitAdapter) resetDirSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.resetCalls...)
 }
 
 type pushedCommitCall struct {
@@ -102,15 +188,33 @@ func (f *fakeGitAdapter) HeadSHA(_ context.Context, _ string) (string, error) {
 	return f.headSHA, nil
 }
 
-func (f *fakeGitAdapter) StatusPaths(_ context.Context, _ string) ([]git.ChangedPath, error) {
+// EnsureSofaExclude records the clone that received the `.sofa` ignore rule.
+func (f *fakeGitAdapter) EnsureSofaExclude(_ context.Context, workspaceDir string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.excludeDirs = append(f.excludeDirs, workspaceDir)
+	return nil
+}
+
+func (f *fakeGitAdapter) StatusPaths(_ context.Context, workspaceDir string) ([]git.ChangedPath, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.statusDirs = append(f.statusDirs, workspaceDir)
 	return slices.Clone(f.statusPaths), nil
 }
 
-func (f *fakeGitAdapter) RevertPaths(_ context.Context, _ string, paths []string) error {
+// setStatusPaths swaps the reported working-tree changes so a test can simulate an untrusted
+// container that mutates the worktree after the harness already signalled completion.
+func (f *fakeGitAdapter) setStatusPaths(paths []git.ChangedPath) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.statusPaths = paths
+}
+
+func (f *fakeGitAdapter) RevertPaths(_ context.Context, workspaceDir string, paths []string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.revertDirs = append(f.revertDirs, workspaceDir)
 	f.revertedPaths = append(f.revertedPaths, slices.Clone(paths))
 	remaining := make([]git.ChangedPath, 0, len(f.statusPaths))
 	for _, cp := range f.statusPaths {
@@ -209,6 +313,12 @@ type mockSandboxEngine struct {
 	// onRun, when set, runs while the gatekeeper phase executes so tests can simulate a
 	// gatekeeper that mutates the workspace.
 	onRun func(sandboxruntime.GatekeeperRunSpec)
+	// Volume lifecycle recorders (044). createVolumeErrs, when non-empty, fails the next create.
+	createdVolumes        []string
+	createVolumeSandboxes []sandboxspec.SandboxConfig
+	removedVolumes        []string
+	removeVolumeErrs      []error
+	createVolumeErrs      []error
 }
 
 func (e *mockSandboxEngine) DetectPlatform(_ context.Context) (sandboxruntime.Platform, error) {
@@ -247,6 +357,49 @@ func (e *mockSandboxEngine) RunGatekeepers(_ context.Context, spec sandboxruntim
 		onRun(spec)
 	}
 	return f, nil
+}
+
+func (e *mockSandboxEngine) CreateVolume(_ context.Context, sandbox sandboxspec.SandboxConfig, name string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.createVolumeSandboxes = append(e.createVolumeSandboxes, sandbox)
+	if len(e.createVolumeErrs) > 0 {
+		err := e.createVolumeErrs[0]
+		e.createVolumeErrs = e.createVolumeErrs[1:]
+		return err
+	}
+	e.createdVolumes = append(e.createdVolumes, name)
+	return nil
+}
+
+func (e *mockSandboxEngine) RemoveVolume(_ context.Context, _ sandboxspec.SandboxConfig, name string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.removedVolumes = append(e.removedVolumes, name)
+	if len(e.removeVolumeErrs) > 0 {
+		err := e.removeVolumeErrs[0]
+		e.removeVolumeErrs = e.removeVolumeErrs[1:]
+		return err
+	}
+	return nil
+}
+
+var _ sandboxruntime.VolumeManager = (*mockSandboxEngine)(nil)
+
+// engineWithoutVolumes is a sandbox engine that does not implement VolumeManager, used to prove
+// the runner fails closed instead of silently dropping nested image storage.
+type engineWithoutVolumes struct{}
+
+func (engineWithoutVolumes) DetectPlatform(_ context.Context) (sandboxruntime.Platform, error) {
+	return harnessinstaller.Platform{OS: "linux", Arch: "amd64"}, nil
+}
+
+func (engineWithoutVolumes) Exec(_ context.Context, _, _ string, _ []string, _ map[string]string, _ io.Reader) (sandboxruntime.ExecResult, error) {
+	return sandboxruntime.ExecResult{}, nil
+}
+
+func (engineWithoutVolumes) RunGatekeepers(_ context.Context, _ sandboxruntime.GatekeeperRunSpec, _ []workerspec.GatekeeperConfig) (*sandboxruntime.GatekeeperFailure, error) {
+	return nil, nil
 }
 
 type scriptedSessionLauncher struct {
@@ -2110,4 +2263,22 @@ func TestWorkerRunnerSkillRelocationFilteringAndStaging(t *testing.T) {
 		assert.Equal(t, []string{"baked-skill"}, workCfg.Skills)
 		assert.Equal(t, []string{"disabled-baked"}, workCfg.DisabledSkills)
 	})
+}
+
+// invokeToolOutcome runs a host tool without asserting success, so a test can inspect a protocol
+// rejection instead of failing on it.
+func invokeToolOutcome(t *testing.T, cfg harnessruntime.SessionConfig, name string, payload any) string {
+	t.Helper()
+	raw, err := json.Marshal(payload)
+	require.NoError(t, err)
+	h := cfg.ToolHandlers[name]
+	require.NotNil(t, h, "expected host tool %q", name)
+	out, err := h(context.Background(), harnessruntime.ToolInvocation{
+		ToolCallID:    "tc-" + name,
+		ToolName:      name,
+		ArgumentsJSON: raw,
+	})
+	require.NoError(t, err)
+	require.Empty(t, out.HandlerError, "tool %s errored: %s", name, out.TextResultForLLM)
+	return out.TextResultForLLM
 }

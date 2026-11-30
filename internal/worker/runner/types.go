@@ -112,6 +112,9 @@ type SessionLaunchRequest struct {
 	Platform     harnessinstaller.Platform
 	ResolveOpts  harnessinstaller.ResolveOptions
 	StartTimeout time.Duration
+	// NestingStorageVolume names the runtime-native volume that persists nested images across
+	// Work rework rounds. It is always empty for Gatekeeper and read-only QC sessions.
+	NestingStorageVolume string
 }
 
 // SessionHandle represents an active launched harness plugin session container.
@@ -153,6 +156,20 @@ func (h *containerSessionHandle) Close() error {
 	return h.opener.Close()
 }
 
+// sessionMountLayoutFor assembles the container mount layout for a launch request. The launcher owns
+// the derived fields (sandbox, harness dir, entrypoint, agent-session marker); everything else is
+// caller-supplied. NestingStorageVolume is forwarded so 043's sidecar path receives the
+// caller-owned work image store unchanged.
+func sessionMountLayoutFor(req SessionLaunchRequest, prepared harnessinstaller.PreparedPlugin) sandboxruntime.SessionMountLayout {
+	layout := req.MountLayout
+	layout.Sandbox = req.Sandbox
+	layout.HarnessDir = prepared.HostDir
+	layout.Entrypoint = prepared.ContainerPath
+	layout.ForAgentSession = true
+	layout.NestingStorageVolume = req.NestingStorageVolume
+	return layout
+}
+
 // Launch prepares the harness plugin, compiles any go_tools, and starts the container opener.
 func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunchRequest) (SessionHandle, error) {
 	if ctx == nil {
@@ -167,11 +184,7 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 		return nil, fmt.Errorf("prepare harness %q: %w", req.Harness.Name, err)
 	}
 
-	layout := req.MountLayout
-	layout.Sandbox = req.Sandbox
-	layout.HarnessDir = prepared.HostDir
-	layout.Entrypoint = prepared.ContainerPath
-	layout.ForAgentSession = true
+	layout := sessionMountLayoutFor(req, prepared)
 
 	if len(req.GoTools) > 0 {
 		comp := l.Compiler
