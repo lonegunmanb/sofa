@@ -53,7 +53,7 @@ export function base64UrlEncode(input: string): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '')
 }
 
-async function apiRequest(path: string, init: RequestInit = {}): Promise<Response> {
+export async function apiRequest(path: string, init: RequestInit = {}): Promise<Response> {
   const headers = new Headers(init.headers ?? {})
   const token = getApiToken()
   if (token) {

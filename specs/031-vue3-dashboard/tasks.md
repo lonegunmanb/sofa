@@ -132,3 +132,19 @@
 ### QC Round 2 — QC-003: nested `runtime.active_phase` wire coverage (Red first)
 - [X] T072 [P] Go `internal/server` handler test: assert `WorkerSession.Runtime.ActivePhase` and `QCSession.Runtime.ActivePhase` plus raw-JSON `worker_session.runtime.active_phase` / `qc_session.runtime.active_phase` (expected last attributed phase); Red-verified by mutating `applySessionRuntime`
 - [X] T073 Re-run every gate (`gofmt`, both `go vet`s, `go test ./...`, runner/session tests, WebUI typecheck + Vitest, `build-webui.go` idempotence) and record the tails in `summaries/007-webui-session-details.md` §9
+
+## Phase 10: Pending WAITING_HUMAN Artifacts, Inline Node Approval & Safe Text Preview (`008-webui-waiting-human-preview-approval`, GitHub issue #8)
+
+### Spec-first (before any production edit)
+- [X] T074 Add User Story 6 (P1) with six acceptance scenarios to `spec.md`, matching FR-014..FR-017 and SC-008..SC-010, restating the unchanged HTML sandbox red-line
+- [X] T075 Document `pending_publication.artifacts`, node-scoped pending decisions, the `ArtifactTextPreview` state machine, and the top-bar count in `data-model.md` §5
+- [X] T076 Author `contracts/pending-artifacts-and-inline-approval.md` (badge semantics, §4 payload parity, preview allowlist, `v-html` prohibition, iframe red-line, top-bar badge)
+
+### Failing tests first (Red)
+- [X] T077 [P] Write `web/src/__tests__/node-pending-artifacts.spec.ts`: pending-only and published+pending badge rendering, inline approval payload + reload, escaped `summary.md` preview with truncation and download links, HTML sandbox red-line, and `App` pending-decisions badge
+- [X] T078 [P] Write `web/src/__tests__/waiting-human-contract.spec.ts` against the **real** API client with `globalThis.fetch` intercepted at the HTTP boundary covering selection fencing (QC-001/QC-011), artifact-identity fencing (QC-002), UTF-8 byte cap (QC-003), badge re-auth & ordering (QC-004/QC-005), non-previewable links (QC-006), and cross-node state reset
+
+### Implementation (Green)
+- [X] T079 Add `web/src/lib/artifactKind.ts`, `web/src/components/ArtifactTextPreview.vue`, `web/src/components/ArtifactLinkActions.vue`, export `apiRequest` from `web/src/api/client.ts`
+- [X] T080 Add **Pending Approval Artifacts**, **Pending Decisions** (with selection-fenced `currentDetail`), and inline respond/reload to `web/src/components/NodeInspectorDrawer.vue`, route text/non-previewable artifacts in `DecisionCardItem.vue`, and add pending-decision count badge + WS refresh to `web/src/App.vue`
+- [X] T081 Run `npm --prefix web run typecheck`, `npm --prefix web test -- --run`, `go run ./scripts/build-webui.go`, `go vet ./...`, `go vet -tags integration ./...`, `go test ./... -count=1`, and write `specs/031-vue3-dashboard/summaries/008-webui-waiting-human-preview-approval.md`

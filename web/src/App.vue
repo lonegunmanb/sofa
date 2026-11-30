@@ -1,6 +1,13 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import { clearApiToken, getApiToken, setApiToken } from './api/client'
+import { onMounted, onUnmounted, ref } from 'vue'
+import {
+  clearApiToken,
+  connectWS,
+  getApiToken,
+  listDecisions,
+  setApiToken,
+  type WSConnectionHandle
+} from './api/client'
 import { currentRoute, navigateTo } from './router'
 import DecisionsView from './views/DecisionsView.vue'
 import RunDetailView from './views/RunDetailView.vue'
@@ -10,11 +17,61 @@ import SettingsView from './views/SettingsView.vue'
 const tokenInput = ref(getApiToken())
 const tokenSaved = ref(Boolean(getApiToken()))
 const showTokenDialog = ref(false)
+const pendingDecisionCount = ref(0)
+
+let wsHandle: WSConnectionHandle | null = null
+// Only the newest pending-count request may publish its result, so a slow
+// response can never resurrect an obsolete badge count.
+let countGeneration = 0
+
+async function loadPendingDecisionCount() {
+  const startedAt = ++countGeneration
+  try {
+    const cards = await listDecisions({ status: 'PENDING' })
+    if (startedAt !== countGeneration) return
+    pendingDecisionCount.value = cards.length
+  } catch {
+    if (startedAt !== countGeneration) return
+    pendingDecisionCount.value = 0
+  }
+}
+
+function startDecisionFeed() {
+  wsHandle?.close()
+  wsHandle = connectWS(undefined, {
+    onEvent: (ev) => {
+      if (ev.topic === 'sofa.run.events') {
+        void loadPendingDecisionCount()
+      }
+    }
+  })
+}
+
+// Credentials changed: invalidate in-flight counts bound to the old token,
+// reset the badge and reconnect the event feed with the current credentials.
+function refreshDecisionFeed() {
+  countGeneration += 1
+  pendingDecisionCount.value = 0
+  startDecisionFeed()
+  void loadPendingDecisionCount()
+}
+
+onMounted(() => {
+  void loadPendingDecisionCount()
+  startDecisionFeed()
+})
+
+onUnmounted(() => {
+  countGeneration += 1
+  wsHandle?.close()
+  wsHandle = null
+})
 
 function saveToken() {
   setApiToken(tokenInput.value)
   tokenSaved.value = Boolean(getApiToken())
   showTokenDialog.value = false
+  refreshDecisionFeed()
 }
 
 function removeToken() {
@@ -22,6 +79,7 @@ function removeToken() {
   tokenInput.value = ''
   tokenSaved.value = false
   showTokenDialog.value = false
+  refreshDecisionFeed()
 }
 </script>
 
@@ -44,6 +102,12 @@ function removeToken() {
             @click="navigateTo('/decisions')"
           >
             Decisions
+            <span
+              v-if="pendingDecisionCount > 0"
+              class="badge pending-decisions-badge"
+              data-testid="pending-decisions-badge"
+              >{{ pendingDecisionCount }}</span
+            >
           </button>
           <button
             type="button"
@@ -123,6 +187,12 @@ function removeToken() {
 .token-dialog {
   margin: 1rem 1.25rem 0;
   border-color: var(--accent);
+}
+
+.pending-decisions-badge {
+  margin-left: 0.35rem;
+  background: #dc2626;
+  color: #ffffff;
 }
 
 .content {

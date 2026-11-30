@@ -3,12 +3,25 @@ import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   getNode,
   getNodeLogs,
+  listDecisions,
   postDiaryMessage,
-  rerunNode
+  rerunNode,
+  respondDecision
 } from '../api/client'
-import type { LogEvent, LogUsage, NodeDetailResponse, PublishedArtifact } from '../api/types'
+import type {
+  DecisionCard,
+  LogEvent,
+  LogUsage,
+  NodeDetailResponse,
+  PublishedArtifact,
+  RespondDecisionPayload
+} from '../api/types'
 import { buildLogLines } from '../lib/logStream'
+import { isHtmlArtifact, isTextPreviewableArtifact } from '../lib/artifactKind'
 import ArtifactSandboxPreview from './ArtifactSandboxPreview.vue'
+import ArtifactTextPreview from './ArtifactTextPreview.vue'
+import ArtifactLinkActions from './ArtifactLinkActions.vue'
+import DecisionCardItem from './DecisionCardItem.vue'
 
 const props = defineProps<{
   runId: string
@@ -48,9 +61,60 @@ const interjectMessage = ref('')
 const waitForConfirmation = ref(false)
 const rerunReason = ref('')
 const previewArtifact = ref<PublishedArtifact | null>(null)
+const textPreviewArtifact = ref<PublishedArtifact | null>(null)
+const linkArtifact = ref<PublishedArtifact | null>(null)
+
+const pendingDecisions = ref<DecisionCard[]>([])
+const decisionError = ref('')
+const submittingDecision = ref(false)
+
+// Every inspector/decision load is fenced to the selection that started it so a
+// slow response for node A can never be rendered or submitted under node B.
+let selectionGeneration = 0
+const detailSelectionKey = ref('')
+
+function currentSelectionKey() {
+  return `${props.runId}::${props.nodeAddr}`
+}
+
+// A detail payload is only renderable while it still belongs to the selection on
+// screen. This makes the previous node's artifacts, previews and prepared links
+// structurally unreachable after a switch, even if a new load fails or returns
+// no artifacts at all.
+const currentDetail = computed(() =>
+  detail.value && detailSelectionKey.value === currentSelectionKey() ? detail.value : null
+)
+
+// Only addresses belonging to the current selection are considered; a stale
+// detail payload must never widen the decision filter.
+const selectedAddresses = computed(() => {
+  const addresses = new Set<string>()
+  if (props.nodeAddr) addresses.add(props.nodeAddr)
+  const current = currentDetail.value
+  if (current) {
+    if (current.node_addr) addresses.add(current.node_addr)
+    if (current.summary?.canonical_address) addresses.add(current.summary.canonical_address)
+  }
+  return addresses
+})
+
+async function loadPendingDecisions(startedAt: number) {
+  decisionError.value = ''
+  try {
+    const cards = await listDecisions({ run_id: props.runId, status: 'PENDING' })
+    if (startedAt !== selectionGeneration) return
+    const addresses = selectedAddresses.value
+    pendingDecisions.value = cards.filter((card) => addresses.has(card.node_addr))
+  } catch (err) {
+    if (startedAt !== selectionGeneration) return
+    pendingDecisions.value = []
+    decisionError.value = err instanceof Error ? err.message : 'Failed to load pending decisions'
+  }
+}
 
 async function loadInspector() {
   if (!props.runId || !props.nodeAddr) return
+  const startedAt = ++selectionGeneration
   loading.value = true
   errorMessage.value = ''
   try {
@@ -58,18 +122,33 @@ async function loadInspector() {
       getNode(props.runId, props.nodeAddr),
       getNodeLogs(props.runId, props.nodeAddr)
     ])
+    if (startedAt !== selectionGeneration) return
     detail.value = nodeResp
+    detailSelectionKey.value = currentSelectionKey()
     historicalLogs.value = logsResp
+    await loadPendingDecisions(startedAt)
   } catch (err) {
+    if (startedAt !== selectionGeneration) return
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load node details'
   } finally {
-    loading.value = false
+    if (startedAt === selectionGeneration) loading.value = false
   }
 }
 
 watch(() => [props.runId, props.nodeAddr], () => {
+  // Drop every piece of review state inherited from the previous selection: a
+  // failed load for the new node must not keep showing the old node's pending
+  // artifacts, previews or prepared download links.
+  detail.value = null
+  historicalLogs.value = []
+  errorMessage.value = ''
   previewArtifact.value = null
+  textPreviewArtifact.value = null
+  linkArtifact.value = null
+  pendingDecisions.value = []
+  decisionError.value = ''
   actionStatus.value = ''
+  detailSelectionKey.value = ''
   loadInspector()
 }, { immediate: true })
 
@@ -139,20 +218,50 @@ watch(logLines, async () => {
 })
 
 const effectiveBranch = computed(
-  () => detail.value?.summary?.work_branch || detail.value?.outcome?.work_branch || ''
+  () =>
+    currentDetail.value?.summary?.work_branch || currentDetail.value?.outcome?.work_branch || ''
 )
 
 const effectiveCommitSHA = computed(
   () =>
-    detail.value?.summary?.commit_sha ||
-    detail.value?.outcome?.commit_sha ||
-    detail.value?.pending_publication?.commit_sha ||
+    currentDetail.value?.summary?.commit_sha ||
+    currentDetail.value?.outcome?.commit_sha ||
+    currentDetail.value?.pending_publication?.commit_sha ||
     ''
 )
 
-function isHtmlArtifact(art: PublishedArtifact): boolean {
-  const lower = (art.rel_path || art.name || '').toLowerCase()
-  return lower.endsWith('.html') || lower.endsWith('.htm') || art.type === 'directory'
+function openArtifactPreview(art: PublishedArtifact) {
+  if (isHtmlArtifact(art)) {
+    previewArtifact.value = art
+    textPreviewArtifact.value = null
+    return
+  }
+  if (isTextPreviewableArtifact(art)) {
+    textPreviewArtifact.value = art
+    previewArtifact.value = null
+  }
+}
+
+function openArtifactDownload(art: PublishedArtifact) {
+  linkArtifact.value = art
+}
+
+async function handleRespondDecision(cardId: string, payload: RespondDecisionPayload) {
+  // Only cards rendered for the current selection may be submitted.
+  if (!pendingDecisions.value.some((card) => card.card_id === cardId)) return
+  const startedAt = selectionGeneration
+  submittingDecision.value = true
+  decisionError.value = ''
+  try {
+    await respondDecision(cardId, payload)
+    emit('mutated')
+    if (startedAt === selectionGeneration) await loadInspector()
+  } catch (err) {
+    if (startedAt !== selectionGeneration) return
+    decisionError.value = err instanceof Error ? err.message : 'Failed to submit decision'
+  } finally {
+    submittingDecision.value = false
+  }
 }
 
 async function handleRerun() {
@@ -202,17 +311,17 @@ async function handleInterject() {
 
     <p v-if="errorMessage" class="error-text">{{ errorMessage }}</p>
     <p v-if="actionStatus" class="ok-text">{{ actionStatus }}</p>
-    <p v-if="loading && !detail" class="muted">Loading node state...</p>
+    <p v-if="loading && !currentDetail" class="muted">Loading node state...</p>
 
-    <template v-if="detail">
+    <template v-if="currentDetail">
       <section class="meta-grid">
         <div>
           <div class="muted">Status</div>
-          <span class="badge" :class="`status-${detail.status}`">{{ detail.status }}</span>
+          <span class="badge" :class="`status-${currentDetail.status}`">{{ currentDetail.status }}</span>
         </div>
         <div>
           <div class="muted">Epoch</div>
-          <span class="badge mono">e{{ detail.current_epoch }}</span>
+          <span class="badge mono">e{{ currentDetail.current_epoch }}</span>
         </div>
         <div v-if="effectiveBranch">
           <div class="muted">Work Branch</div>
@@ -222,14 +331,14 @@ async function handleInterject() {
           <div class="muted">Commit SHA</div>
           <code class="mono">{{ effectiveCommitSHA }}</code>
         </div>
-        <div v-if="detail.worker_process_id">
+        <div v-if="currentDetail.worker_process_id">
           <div class="muted">Worker Process</div>
-          <code class="mono">{{ detail.worker_process_id }}</code>
+          <code class="mono">{{ currentDetail.worker_process_id }}</code>
         </div>
       </section>
 
       <section
-        v-if="detail.worker_session"
+        v-if="currentDetail.worker_session"
         class="section-block session-card"
         data-testid="worker-session-card"
       >
@@ -237,52 +346,52 @@ async function handleInterject() {
         <div class="meta-grid session-grid">
           <div>
             <div class="muted">Model</div>
-            <code class="mono">{{ detail.worker_session.model || '—' }}</code>
+            <code class="mono">{{ currentDetail.worker_session.model || '—' }}</code>
           </div>
           <div>
             <div class="muted">Profile</div>
-            <code class="mono">{{ detail.worker_session.profile || '—' }}</code>
+            <code class="mono">{{ currentDetail.worker_session.profile || '—' }}</code>
           </div>
           <div>
             <div class="muted">Reasoning Effort</div>
-            <code class="mono">{{ detail.worker_session.reasoning_effort || '—' }}</code>
+            <code class="mono">{{ currentDetail.worker_session.reasoning_effort || '—' }}</code>
           </div>
           <div>
             <div class="muted">Model Provider</div>
-            <code class="mono">{{ detail.worker_session.model_provider || '—' }}</code>
+            <code class="mono">{{ currentDetail.worker_session.model_provider || '—' }}</code>
           </div>
           <div>
             <div class="muted">Harness</div>
-            <code class="mono">{{ detail.worker_session.harness || '—' }}</code>
+            <code class="mono">{{ currentDetail.worker_session.harness || '—' }}</code>
           </div>
           <div>
             <div class="muted">Sandbox</div>
-            <code class="mono">{{ detail.worker_session.sandbox || '—' }}</code>
+            <code class="mono">{{ currentDetail.worker_session.sandbox || '—' }}</code>
           </div>
-          <div v-if="detail.active_phase">
+          <div v-if="currentDetail.active_phase">
             <div class="muted">Active Phase</div>
-            <span class="badge mono" data-testid="session-phase">{{ detail.active_phase }}</span>
+            <span class="badge mono" data-testid="session-phase">{{ currentDetail.active_phase }}</span>
           </div>
-          <div v-if="detail.worker_session.runtime?.session_id">
+          <div v-if="currentDetail.worker_session.runtime?.session_id">
             <div class="muted">Session ID</div>
-            <code class="mono">{{ detail.worker_session.runtime?.session_id }}</code>
+            <code class="mono">{{ currentDetail.worker_session.runtime?.session_id }}</code>
           </div>
-          <div v-if="detail.worker_session.runtime?.round">
+          <div v-if="currentDetail.worker_session.runtime?.round">
             <div class="muted">Round</div>
-            <span class="badge mono">#{{ detail.worker_session.runtime?.round }}</span>
+            <span class="badge mono">#{{ currentDetail.worker_session.runtime?.round }}</span>
           </div>
         </div>
         <div
-          v-if="detail.worker_session.runtime?.usage"
+          v-if="currentDetail.worker_session.runtime?.usage"
           class="session-usage mono"
           data-testid="worker-session-usage"
         >
-          {{ usageLine(detail.worker_session.runtime?.usage) }}
+          {{ usageLine(currentDetail.worker_session.runtime?.usage) }}
         </div>
       </section>
 
       <section
-        v-if="detail.qc_session"
+        v-if="currentDetail.qc_session"
         class="section-block session-card"
         data-testid="qc-session-card"
       >
@@ -290,51 +399,51 @@ async function handleInterject() {
         <div class="meta-grid session-grid">
           <div>
             <div class="muted">Model</div>
-            <code class="mono">{{ detail.qc_session.model || '—' }}</code>
+            <code class="mono">{{ currentDetail.qc_session.model || '—' }}</code>
           </div>
           <div>
             <div class="muted">Profile</div>
-            <code class="mono">{{ detail.qc_session.profile || '—' }}</code>
+            <code class="mono">{{ currentDetail.qc_session.profile || '—' }}</code>
           </div>
           <div>
             <div class="muted">Reasoning Effort</div>
-            <code class="mono">{{ detail.qc_session.reasoning_effort || '—' }}</code>
+            <code class="mono">{{ currentDetail.qc_session.reasoning_effort || '—' }}</code>
           </div>
           <div>
             <div class="muted">Model Provider</div>
-            <code class="mono">{{ detail.qc_session.model_provider || '—' }}</code>
+            <code class="mono">{{ currentDetail.qc_session.model_provider || '—' }}</code>
           </div>
           <div>
             <div class="muted">Harness</div>
-            <code class="mono">{{ detail.qc_session.harness || '—' }}</code>
+            <code class="mono">{{ currentDetail.qc_session.harness || '—' }}</code>
           </div>
           <div>
             <div class="muted">Sandbox</div>
-            <code class="mono">{{ detail.qc_session.sandbox || '—' }}</code>
+            <code class="mono">{{ currentDetail.qc_session.sandbox || '—' }}</code>
           </div>
-          <div v-if="detail.qc_session.max_qc_rounds">
+          <div v-if="currentDetail.qc_session.max_qc_rounds">
             <div class="muted">Max QC Rounds</div>
-            <span class="badge mono">{{ detail.qc_session.max_qc_rounds }}</span>
+            <span class="badge mono">{{ currentDetail.qc_session.max_qc_rounds }}</span>
           </div>
-          <div v-if="detail.active_phase">
+          <div v-if="currentDetail.active_phase">
             <div class="muted">Active Phase</div>
-            <span class="badge mono">{{ detail.active_phase }}</span>
+            <span class="badge mono">{{ currentDetail.active_phase }}</span>
           </div>
-          <div v-if="detail.qc_session.runtime?.session_id">
+          <div v-if="currentDetail.qc_session.runtime?.session_id">
             <div class="muted">Session ID</div>
-            <code class="mono">{{ detail.qc_session.runtime?.session_id }}</code>
+            <code class="mono">{{ currentDetail.qc_session.runtime?.session_id }}</code>
           </div>
-          <div v-if="detail.qc_session.runtime?.round">
+          <div v-if="currentDetail.qc_session.runtime?.round">
             <div class="muted">Round</div>
-            <span class="badge mono">#{{ detail.qc_session.runtime?.round }}</span>
+            <span class="badge mono">#{{ currentDetail.qc_session.runtime?.round }}</span>
           </div>
         </div>
         <div
-          v-if="detail.qc_session.runtime?.usage"
+          v-if="currentDetail.qc_session.runtime?.usage"
           class="session-usage mono"
           data-testid="qc-session-usage"
         >
-          {{ usageLine(detail.qc_session.runtime?.usage) }}
+          {{ usageLine(currentDetail.qc_session.runtime?.usage) }}
         </div>
       </section>
 
@@ -368,10 +477,10 @@ async function handleInterject() {
         </form>
       </section>
 
-      <section v-if="detail.interjection_log?.length || detail.pending_interjections?.length" class="section-block">
+      <section v-if="currentDetail.interjection_log?.length || currentDetail.pending_interjections?.length" class="section-block">
         <h4>Interjection Timeline</h4>
         <ul class="plain-list">
-          <li v-for="ij in detail.interjection_log ?? []" :key="ij.id" class="timeline-item">
+          <li v-for="ij in currentDetail.interjection_log ?? []" :key="ij.id" class="timeline-item">
             <span class="badge">{{ ij.status }}</span>
             <span>{{ ij.message }}</span>
             <span v-if="ij.wait_for_confirmation" class="badge">wait_for_confirmation</span>
@@ -380,9 +489,9 @@ async function handleInterject() {
       </section>
 
       <section class="section-block">
-        <h4>Checkpoints &amp; Structured Diary ({{ detail.checkpoints?.length ?? 0 }})</h4>
-        <div v-if="!detail.checkpoints?.length" class="muted">No checkpoints recorded yet.</div>
-        <div v-for="cp in detail.checkpoints ?? []" :key="`${cp.epoch}-${cp.seq}`" class="checkpoint-card">
+        <h4>Checkpoints &amp; Structured Diary ({{ currentDetail.checkpoints?.length ?? 0 }})</h4>
+        <div v-if="!currentDetail.checkpoints?.length" class="muted">No checkpoints recorded yet.</div>
+        <div v-for="cp in currentDetail.checkpoints ?? []" :key="`${cp.epoch}-${cp.seq}`" class="checkpoint-card">
           <div class="row">
             <span class="badge mono">seq #{{ cp.seq }} · e{{ cp.epoch }}</span>
             <span class="badge">{{ cp.status }}</span>
@@ -404,19 +513,32 @@ async function handleInterject() {
       </section>
 
       <section class="section-block">
-        <h4>Artifacts ({{ detail.artifacts?.length ?? 0 }})</h4>
-        <div v-if="!detail.artifacts?.length" class="muted">No published artifacts.</div>
-        <div v-for="art in detail.artifacts ?? []" :key="art.id" class="artifact-row row">
+        <h4>Artifacts ({{ currentDetail.artifacts?.length ?? 0 }})</h4>
+        <div v-if="!currentDetail.artifacts?.length && !currentDetail.pending_publication?.artifacts?.length" class="muted">
+          No published artifacts.
+        </div>
+        <div v-else-if="!currentDetail.artifacts?.length" class="muted">
+          No published artifacts yet — the pending artifacts below are awaiting approval.
+        </div>
+        <div v-for="art in currentDetail.artifacts ?? []" :key="art.id" class="artifact-row row">
           <span class="mono">{{ art.name }} ({{ art.rel_path }})</span>
           <span class="badge mono">{{ art.id }}</span>
           <button
             v-if="isHtmlArtifact(art)"
             type="button"
             class="primary"
-            @click="previewArtifact = art"
+            @click="openArtifactPreview(art)"
           >
             Preview Sandbox HTML
           </button>
+          <button
+            v-else-if="isTextPreviewableArtifact(art)"
+            type="button"
+            @click="openArtifactPreview(art)"
+          >
+            Preview {{ art.rel_path || art.name }}
+          </button>
+          <button v-else type="button" @click="openArtifactDownload(art)">Open / Download</button>
         </div>
 
         <ArtifactSandboxPreview
@@ -424,6 +546,61 @@ async function handleInterject() {
           :run-id="runId"
           :artifact-id="previewArtifact.id"
           :title="previewArtifact.rel_path || previewArtifact.name"
+        />
+        <ArtifactTextPreview
+          v-if="textPreviewArtifact"
+          :run-id="runId"
+          :artifact-id="textPreviewArtifact.id"
+          :title="textPreviewArtifact.rel_path || textPreviewArtifact.name"
+        />
+        <ArtifactLinkActions
+          v-if="linkArtifact"
+          :run-id="runId"
+          :artifact-id="linkArtifact.id"
+          :title="linkArtifact.rel_path || linkArtifact.name"
+        />
+      </section>
+
+      <section v-if="currentDetail.pending_publication?.artifacts?.length" class="section-block">
+        <h4>Pending Approval Artifacts ({{ currentDetail.pending_publication?.artifacts?.length ?? 0 }})</h4>
+        <div
+          v-for="art in currentDetail.pending_publication?.artifacts ?? []"
+          :key="`pending-${art.id}`"
+          class="artifact-row row"
+        >
+          <span class="mono">{{ art.name }} ({{ art.rel_path }})</span>
+          <span class="badge mono">{{ art.id }}</span>
+          <span class="badge pending-approval-badge" data-testid="pending-approval-badge">
+            Pending Approval
+          </span>
+          <button
+            v-if="isHtmlArtifact(art)"
+            type="button"
+            class="primary"
+            @click="openArtifactPreview(art)"
+          >
+            Preview Sandbox HTML
+          </button>
+          <button
+            v-else-if="isTextPreviewableArtifact(art)"
+            type="button"
+            @click="openArtifactPreview(art)"
+          >
+            Preview {{ art.rel_path || art.name }}
+          </button>
+          <button v-else type="button" @click="openArtifactDownload(art)">Open / Download</button>
+        </div>
+      </section>
+
+      <section v-if="pendingDecisions.length || decisionError" class="section-block">
+        <h4>Pending Decisions ({{ pendingDecisions.length }})</h4>
+        <p v-if="decisionError" class="error-text">{{ decisionError }}</p>
+        <DecisionCardItem
+          v-for="card in pendingDecisions"
+          :key="card.card_id"
+          :card="card"
+          :submitting="submittingDecision"
+          @respond="handleRespondDecision"
         />
       </section>
 
@@ -521,6 +698,11 @@ async function handleInterject() {
   flex-direction: column;
   gap: 0.3rem;
   font-size: 0.85rem;
+}
+
+.pending-approval-badge {
+  background: #7c2d12;
+  color: #fdba74;
 }
 
 .artifact-row {

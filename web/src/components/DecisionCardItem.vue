@@ -1,7 +1,10 @@
 <script setup lang="ts">
 import { ref } from 'vue'
 import type { DecisionCard, PublishedArtifact, RespondDecisionPayload } from '../api/types'
+import { isHtmlArtifact, isTextPreviewableArtifact } from '../lib/artifactKind'
 import ArtifactSandboxPreview from './ArtifactSandboxPreview.vue'
+import ArtifactTextPreview from './ArtifactTextPreview.vue'
+import ArtifactLinkActions from './ArtifactLinkActions.vue'
 
 const props = defineProps<{
   card: DecisionCard
@@ -16,10 +19,29 @@ const selectedOption = ref(props.card.recommended || props.card.options?.[0] || 
 const answerText = ref('')
 const returnFallback = ref('')
 const previewArtifact = ref<PublishedArtifact | null>(null)
+const textPreviewArtifact = ref<PublishedArtifact | null>(null)
+const linkArtifact = ref<PublishedArtifact | null>(null)
 
-function isHtmlArtifact(art: PublishedArtifact): boolean {
-  const lower = (art.rel_path || art.name || '').toLowerCase()
-  return lower.endsWith('.html') || lower.endsWith('.htm') || art.type === 'directory'
+function openArtifact(art: PublishedArtifact) {
+  if (isHtmlArtifact(art)) {
+    previewArtifact.value = art
+    textPreviewArtifact.value = null
+    linkArtifact.value = null
+    return
+  }
+  if (isTextPreviewableArtifact(art)) {
+    textPreviewArtifact.value = art
+    previewArtifact.value = null
+    linkArtifact.value = null
+    return
+  }
+  linkArtifact.value = art
+  previewArtifact.value = null
+  textPreviewArtifact.value = null
+}
+
+function openArtifactDownload(art: PublishedArtifact) {
+  openArtifact(art)
 }
 
 function submitChoice() {
@@ -96,14 +118,26 @@ function submitReturnUpstream() {
     </div>
 
     <div v-if="card.artifacts?.length" class="row">
-      <button
-        v-for="art in card.artifacts"
-        :key="art.id"
-        type="button"
-        @click="previewArtifact = isHtmlArtifact(art) ? art : null"
-      >
-        Preview {{ art.rel_path || art.name }}
-      </button>
+      <template v-for="art in card.artifacts" :key="art.id">
+        <button
+          v-if="isHtmlArtifact(art)"
+          type="button"
+          class="primary"
+          @click="openArtifact(art)"
+        >
+          Preview Sandbox HTML
+        </button>
+        <button
+          v-else-if="isTextPreviewableArtifact(art)"
+          type="button"
+          @click="openArtifact(art)"
+        >
+          Preview {{ art.rel_path || art.name }}
+        </button>
+        <button v-else type="button" @click="openArtifactDownload(art)">
+          Open / Download {{ art.rel_path || art.name }}
+        </button>
+      </template>
     </div>
 
     <ArtifactSandboxPreview
@@ -111,6 +145,20 @@ function submitReturnUpstream() {
       :run-id="card.run_id"
       :artifact-id="previewArtifact.id"
       :title="previewArtifact.rel_path || previewArtifact.name"
+    />
+
+    <ArtifactTextPreview
+      v-if="textPreviewArtifact"
+      :run-id="card.run_id"
+      :artifact-id="textPreviewArtifact.id"
+      :title="textPreviewArtifact.rel_path || textPreviewArtifact.name"
+    />
+
+    <ArtifactLinkActions
+      v-if="linkArtifact"
+      :run-id="card.run_id"
+      :artifact-id="linkArtifact.id"
+      :title="linkArtifact.rel_path || linkArtifact.name"
     />
 
     <template v-if="card.status === 'PENDING'">
@@ -220,5 +268,10 @@ function submitReturnUpstream() {
 .fallback-row {
   border-top: 1px dashed var(--border);
   padding-top: 0.55rem;
+}
+
+.error-text {
+  color: #fca5a5;
+  margin: 0;
 }
 </style>
