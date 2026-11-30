@@ -11,8 +11,12 @@ This repository implements **sofa (SOftware FActory)** (`github.com/lonegunmanb/
    - **Stage 1 (Completed)**: `docs/stage1/README.md`, `docs/stage1/001-*.md` through `009-*.md`, and `004b-harness-and-sandbox-bridge.md`.
    - **Stage 2 (Completed)**: `docs/stage2/README.md` and `docs/stage2/010-*.md` through `020-*.md`.
    - **Stage 3 & Post-Stage-3 Refinements (Completed)**: `docs/stage3/README.md`, `docs/stage3/021-*.md` through `032-*.md`, and `specs/033-*` through `specs/037-*`.
-   - **Stage 4 (Detailed Blueprints)**: `docs/stage4/README.md` and `docs/stage4/038-*.md` through `041-*.md` (MUST be read and followed verbatim before running `/speckit-specify` or `/speckit-plan` on any Stage 4 slice; `041` completed).
-   - **Stage 5 (Detailed Blueprints)**: `docs/stage5/README.md` and `docs/stage5/042-*.md` through `044-*.md` (MUST be read and followed verbatim before running `/speckit-specify` or `/speckit-plan` on any Stage 5 `container_nesting` slice).
+   - **Stage 4 (Completed)**: `docs/stage4/README.md` and `docs/stage4/038-*.md` through `041-*.md`.
+   - **Stage 5 (Completed)**: `docs/stage5/README.md` and `docs/stage5/042-*.md` through `044-*.md`.
+   - **Stage 6 (Detailed Blueprints)**: `docs/stage6/README.md` and `docs/stage6/045-*.md` through `047-*.md` (`upstream` block references & `dynamic_worker` `workers = list(object)`; MUST be read and followed verbatim before running `/speckit-specify` or `/speckit-plan` on any Stage 6 slice).
+   - **Stage 7 (Detailed Blueprints)**: `docs/stage7/README.md` and `docs/stage7/048-*.md` through `050-*.md` (two-label addressing, extensible `action` block & `after = [...]` lifecycle chain; MUST be read and followed verbatim before running `/speckit-specify` or `/speckit-plan` on any Stage 7 slice).
+   - **Stage 8 (Detailed Blueprints)**: `docs/stage8/README.md` and `docs/stage8/051-*.md` through `053-*.md` (zero-container polling `trap` gates, `rework` routing & `human_approval` removal; MUST be read and followed verbatim before running `/speckit-specify` or `/speckit-plan` on any Stage 8 slice).
+   - **Stage 9 (Detailed Blueprints)**: `docs/stage9/README.md` and `docs/stage9/054-*.md` through `055-*.md` (`serialized_worker` rolling baseline & self-host per-slice PR pipeline; MUST be read and followed verbatim before running `/speckit-specify` or `/speckit-plan` on any Stage 9 slice).
 5. **Active Feature Contracts**: `specs/<###-feature>/` (`spec.md`, `plan.md`, `data-model.md`, `contracts/`, `tasks.md`).
 
 ## 2. Pre-Task Investigation & Anti-Monolith Sizing (NON-NEGOTIABLE)
