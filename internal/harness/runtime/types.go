@@ -188,17 +188,20 @@ const (
 	EventSubagentFailed
 	EventSessionWarning
 	EventSessionIdle
+	EventGatekeeperStart
+	EventGatekeeperFailure
+	EventGatekeeperResult
 )
 
 // TokenUsage reports model token accounting metrics.
 type TokenUsage struct {
-	Model            string
-	APICallID        string
-	InputTokens      int64
-	OutputTokens     int64
-	ReasoningTokens  int64
-	CacheReadTokens  int64
-	CacheWriteTokens int64
+	Model            string `json:"model,omitempty"`
+	APICallID        string `json:"api_call_id,omitempty"`
+	InputTokens      int64  `json:"input_tokens,omitempty"`
+	OutputTokens     int64  `json:"output_tokens,omitempty"`
+	ReasoningTokens  int64  `json:"reasoning_tokens,omitempty"`
+	CacheReadTokens  int64  `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int64  `json:"cache_write_tokens,omitempty"`
 }
 
 // Event represents a single streaming event from a RunTurn execution.
@@ -216,6 +219,14 @@ type Event struct {
 	ErrorMessage      string
 	Usage             *TokenUsage
 	RawSDKEventJSON   []byte
+
+	// Host-only session attribution. These fields never cross the gRPC harness plugin boundary:
+	// events are converted host-side and forwarded to the daemon log pipeline. Zero values keep
+	// legacy, unattributed event behavior intact.
+	SessionRole string
+	Round       int
+	SessionID   string
+	Model       string
 }
 
 // TurnSummary captures the final response metadata of a completed RunTurn.

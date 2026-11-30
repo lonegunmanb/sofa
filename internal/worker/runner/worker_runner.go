@@ -485,6 +485,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		gatekeeperReworks int
 		qcRound           int
 		workAttempt       int
+		gatekeeperAttempt int
 	)
 
 	// qcRoundWS is the disposable per-round QC copy owned by the trusted-repo layout. It is closed
@@ -493,6 +494,21 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		qcRoundWS         *qcWorkspace
 		qcRoundCleanupErr error
 	)
+	// emitGatekeeper publishes a host-only gatekeeper lifecycle event attributed to the 1-based
+	// gatekeeper attempt so the log stream can attribute every line to its emitter.
+	emitGatekeeper := func(kind harnessruntime.EventKind, round int, text string) {
+		if req.OnEvent == nil {
+			return
+		}
+		req.OnEvent(harnessruntime.Event{
+			TimestampUnixNano: time.Now().UnixNano(),
+			Kind:              kind,
+			SessionRole:       "gatekeeper",
+			Round:             round,
+			Text:              text,
+		})
+	}
+
 	// closeQCRoundWS releases the disposable copy. This repository has no logger, so a failed
 	// removal is emitted as a session warning and retained for the node result instead of being
 	// discarded: a disposable workspace that cannot be removed is a violated lifecycle guarantee,
@@ -633,6 +649,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 			HostMode:             workIsHost,
 			HostToolsDir:         workToolsDir,
 			SkillDirs:            absoluteSkillDirs(workSkills.SkillDirectories),
+			Round:                workAttempt,
 			CheckpointFn: func(cctx context.Context, d session.DiaryInput) error {
 				_, saveErr := saveCheckpoint(cctx, d)
 				return saveErr
@@ -789,6 +806,8 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		// Step 2c: Deterministic gatekeeper containers inside QC phase (using qcSandbox).
 		hasQCGatekeepers := req.Worker.QC != nil && len(req.Worker.QC.Gatekeepers) > 0
 		if hasQCGatekeepers {
+			gatekeeperAttempt++
+			emitGatekeeper(harnessruntime.EventGatekeeperStart, gatekeeperAttempt, fmt.Sprintf("running %d gatekeeper(s)", len(req.Worker.QC.Gatekeepers)))
 			gkFail, gkErr := r.sandboxEngine().RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
 				Sandbox:          qcSandbox,
 				HostWorkspaceDir: qcWorkspaceDir,
@@ -808,9 +827,11 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 				return NodeOutcome{Status: StatusFailed, FailureReason: tamperErr.Error()}, tamperErr
 			}
 			if gkErr != nil {
+				emitGatekeeper(harnessruntime.EventGatekeeperFailure, gatekeeperAttempt, gkErr.Error())
 				return NodeOutcome{Status: StatusFailed, FailureReason: gkErr.Error()}, gkErr
 			}
 			if gkFail != nil {
+				emitGatekeeper(harnessruntime.EventGatekeeperFailure, gatekeeperAttempt, formatGatekeeperFailurePrompt(gkFail))
 				if gatekeeperReworks < maxGKReworks {
 					gatekeeperReworks++
 					reworkPrompt = formatGatekeeperFailurePrompt(gkFail)
@@ -834,6 +855,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 					FailureReason: formatGatekeeperFailurePrompt(gkFail),
 				}, nil
 			}
+			emitGatekeeper(harnessruntime.EventGatekeeperResult, gatekeeperAttempt, "gatekeeper passed")
 		}
 
 		// Step 2c3: gatekeeper-free host QC rounds still need the pre-QC isolation check, so the LLM
@@ -1064,6 +1086,7 @@ type workAttemptParams struct {
 	HostMode             bool
 	HostToolsDir         string
 	SkillDirs            []string
+	Round                int
 	CheckpointFn         func(context.Context, session.DiaryInput) error
 }
 
@@ -1125,6 +1148,9 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		StallTimeout:          p.Req.StallTimeout,
 		WatchdogCheckInterval: p.Req.WatchdogCheckInterval,
 		OnEvent:               p.Req.OnEvent,
+		SessionRole:           "worker",
+		Round:                 p.Round,
+		Model:                 p.Req.Worker.Model,
 		Sleep:                 p.Req.Sleep,
 		Jitter:                p.Req.Jitter,
 		Hooks: &workerControlHooks{
@@ -1350,6 +1376,9 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		StallTimeout:          req.StallTimeout,
 		WatchdogCheckInterval: req.WatchdogCheckInterval,
 		OnEvent:               req.OnEvent,
+		SessionRole:           "qc",
+		Round:                 p.Round,
+		Model:                 qcModel,
 		Sleep:                 req.Sleep,
 		Jitter:                req.Jitter,
 	})

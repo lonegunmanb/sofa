@@ -95,6 +95,9 @@ type publishedRecord struct {
 	PubSub string
 	Topic  string
 	Event  daemon.LogEvent
+	// Raw is the exact JSON payload handed to the publisher, so tests can assert wire shape and
+	// archive parity without losing omitempty behavior.
+	Raw json.RawMessage
 }
 
 type fakePubSub struct {
@@ -117,6 +120,7 @@ func (p *fakePubSub) PublishEvent(_ context.Context, pubsubName, topicName strin
 		PubSub: pubsubName,
 		Topic:  topicName,
 		Event:  ev,
+		Raw:    append(json.RawMessage(nil), raw...),
 	})
 	return nil
 }

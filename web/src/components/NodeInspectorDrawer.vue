@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch } from 'vue'
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   getNode,
   getNodeLogs,
@@ -7,6 +7,7 @@ import {
   rerunNode
 } from '../api/client'
 import type { LogEvent, NodeDetailResponse, PublishedArtifact } from '../api/types'
+import { buildLogLines } from '../lib/logStream'
 import ArtifactSandboxPreview from './ArtifactSandboxPreview.vue'
 
 const props = defineProps<{
@@ -66,6 +67,58 @@ const combinedLogs = computed(() => {
     out.push(ev)
   }
   return out
+})
+
+const logLines = computed(() => buildLogLines(combinedLogs.value))
+
+const logViewer = ref<HTMLElement | null>(null)
+const followLogs = ref(true)
+const LOG_STICKY_THRESHOLD_PX = 24
+let attachedLogViewer: HTMLElement | null = null
+
+function handleLogScroll() {
+  const el = attachedLogViewer
+  if (!el) return
+  const distance = el.scrollHeight - el.scrollTop - el.clientHeight
+  followLogs.value = distance <= LOG_STICKY_THRESHOLD_PX
+}
+
+function attachLogScroll() {
+  detachLogScroll()
+  const el = logViewer.value
+  if (!el) return
+  el.addEventListener('scroll', handleLogScroll, { passive: true })
+  attachedLogViewer = el
+}
+
+function detachLogScroll() {
+  if (!attachedLogViewer) return
+  attachedLogViewer.removeEventListener('scroll', handleLogScroll)
+  attachedLogViewer = null
+}
+
+function scrollLogsToBottom() {
+  const el = logViewer.value
+  if (el) el.scrollTop = el.scrollHeight
+}
+
+onMounted(() => {
+  attachLogScroll()
+})
+
+onUnmounted(() => {
+  detachLogScroll()
+})
+
+watch(logViewer, () => {
+  attachLogScroll()
+  if (followLogs.value) scrollLogsToBottom()
+})
+
+watch(logLines, async () => {
+  if (!followLogs.value) return
+  await nextTick()
+  scrollLogsToBottom()
 })
 
 const effectiveBranch = computed(
@@ -249,12 +302,14 @@ async function handleInterject() {
 
       <section class="section-block">
         <h4>Execution Logs (Live + JSONL)</h4>
-        <div class="log-viewer mono" data-testid="node-log-viewer">
-          <div v-if="combinedLogs.length === 0" class="muted">No log events yet.</div>
-          <div v-for="(ev, idx) in combinedLogs" :key="ev.event_id || idx" class="log-line">
-            <span class="muted">[e{{ ev.epoch }} {{ ev.kind }}]</span>
-            <span v-if="ev.tool_name" class="tool-tag">{{ ev.tool_name }}</span>
-            <span>{{ ev.text || ev.error || '' }}</span>
+        <div ref="logViewer" class="log-viewer mono" data-testid="node-log-viewer">
+          <div v-if="logLines.length === 0" class="muted">No log events yet.</div>
+          <div v-for="line in logLines" :key="line.key" class="log-line">
+            <span class="muted log-prefix" :class="line.role ? `log-role-${line.role}` : undefined">
+              {{ line.prefix }}
+            </span>
+            <span v-if="line.toolName" class="tool-tag">{{ line.toolName }}</span>
+            <span>{{ line.text }}</span>
           </div>
         </div>
       </section>
@@ -358,6 +413,22 @@ async function handleInterject() {
 
 .tool-tag {
   color: #38bdf8;
+}
+
+.log-prefix {
+  flex: none;
+}
+
+.log-role-worker {
+  color: #4ade80;
+}
+
+.log-role-qc {
+  color: #c084fc;
+}
+
+.log-role-gatekeeper {
+  color: #fbbf24;
 }
 
 .error-text {

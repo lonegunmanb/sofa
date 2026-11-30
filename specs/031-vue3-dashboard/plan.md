@@ -57,3 +57,89 @@ sofa/
             ├── run-dag-ws.spec.ts              # WS subprotocol auth, live node status/epoch & log append tests
             └── decisions-and-secrets.spec.ts   # human_approval (commit_sha, artifact_ids), write-only secrets, sessionStorage tests
 ```
+
+## Execution Log Slice Plan (`006-webui-execution-logs`, GitHub issue #6)
+
+Additive sub-plan for Phase 5 of `tasks.md` (T018–T035). It extends the dashboard plan above; no part of Parts 1–3 is replaced.
+
+### Objective and single purpose
+
+Make every Execution Log line attributable to its emitting session (`worker` / `qc` / `gatekeeper`) and render the stream line-buffered, coalesced, and sticky-scrolling. Issues #7 and #8 are explicitly out of scope.
+
+### Contract decisions (authoritative in `contracts/execution-logs.md`)
+
+| Decision | Rule | Contract section |
+| --- | --- | --- |
+| Host-only attribution | `runtime.Event` gains `SessionRole`, `Round`, `SessionID`, `Model`; the struct never crosses the gRPC plugin boundary (converted host-side in `internal/harness/runtime/client.go`), so no proto change is required | §1 |
+| Roles | `session_role ∈ {worker, qc, gatekeeper}`; `round` is an optional positive 1-based integer | §2 |
+| Prefix | `[e<epoch> · <role>[#<round>] · <kind>]`; legacy untagged events degrade to `[e<epoch> · <kind>]` | §3 |
+| Coalescing key | `(epoch, session_role, session_id, kind, tool_call_id)`; deltas append in place and only start a new line on `\n` or key/kind change | §4 |
+| Snapshot reconciliation | A trailing `assistant_message` / `assistant_reasoning` snapshot reconciles only with an **open** same-session/family line: exact duplicates are dropped, an extending snapshot emits only its suffix, a closed line is never mutated | §5 |
+| Buffer lifecycle | Repeated-snapshot suppression is scoped to the current family buffer; an empty snapshot still closes the family buffer and its open line | §5–§6 |
+| Housekeeping | Empty / no-text rows (`assistant_usage` with no tokens, empty snapshots) never render | §6 |
+| Sticky scroll | Follow by default; pause past 24px from the bottom; resume within 24px | §7 |
+| Frontend propagation | `sofa-events` payload fields are mapped into live `LogEvent`s by the pure helper `web/src/lib/liveLog.ts` | §8 |
+
+### Data flow
+
+```text
+harness plugin (gRPC RunTurn events, no metadata)
+  └─ internal/harness/runtime/client.go  → host-side Event (unchanged boundary)
+       ├─ internal/session/runner.go     → stampSessionEvent: SessionRole/Round/Model + SessionID = sess.ID()
+       ├─ internal/worker/runner/worker_runner.go
+       │      worker attempts  → role=worker,  round=attempt (1-based)
+       │      QC attempts      → role=qc,      round=qcRound, model=resolved QC model
+       │      gatekeeper       → role=gatekeeper, round=attempt via gatekeeper_start/failure/result
+       └─ internal/worker/daemon/daemon.go → LogEvent (json:"session_role,omitempty" …)
+              ├─ PubSub "sofa-events" topic          ┐ byte-identical payloads
+              └─ JSONL node log archive (blob key)   ┘
+                   └─ web/src/views/RunDetailView.vue → liveLog.logEventFromWSEvent
+                        └─ NodeInspectorDrawer.vue → logStream.buildLogLines → rendered lines
+```
+
+### Affected files
+
+Backend:
+- `internal/harness/runtime/types.go` — host-only `Event` attribution fields and `EventGatekeeper*` kinds.
+- `internal/session/runner.go` — `SessionRole` / `Round` / `Model` on work & QC configs; `stampSessionEvent` wrapper around `cfg.OnEvent`.
+- `internal/worker/runner/worker_runner.go` — worker/QC round attribution, resolved QC model inheritance, gatekeeper lifecycle events. Gatekeeper exit-code gating is unchanged.
+- `internal/worker/daemon/daemon.go` — `LogEvent` metadata + `nodeLogPipeline.Emit` copying into both sinks. Event ordering, blob keys, size caps, and checkpoint uploads unchanged.
+
+Frontend:
+- `web/src/api/types.ts` — `session_role?`, `round?`, `session_id?`, `model?`, `usage?`.
+- `web/src/lib/logStream.ts` — pure `buildLogLines` (no Vue/DOM dependency).
+- `web/src/lib/liveLog.ts` — pure `logEventFromWSEvent` WS→`LogEvent` mapper used by `RunDetailView.vue`.
+- `web/src/views/RunDetailView.vue` — delegates `sofa-events` mapping to the helper.
+- `web/src/components/NodeInspectorDrawer.vue` — historical + live de-duplication, prefix badge / tool tag rendering, sticky auto-scroll (`nextTick` after updates, listener added on mount, removed on unmount).
+
+### Test plan (TDD: failing test first, then implementation)
+
+| Layer | File | Covers |
+| --- | --- | --- |
+| Session (Go) | `internal/session/session_log_metadata_test.go` | Work and QC events forwarded with role, round, model, non-empty session ID |
+| Worker runner (Go) | `internal/worker/runner/runner_log_metadata_test.go` | Worker round 1, QC round 1 + inherited model, explicit `qc.model` override, rework round 2 for both roles, gatekeeper success/failure/error lifecycle at increasing rounds |
+| Daemon (Go) | `internal/worker/daemon/daemon_log_metadata_test.go` | Metadata present in PubSub **and** JSONL, byte-identical payload parity, snake_case `usage` wire shape, legacy events omit attribution keys |
+| Frontend helper | `web/src/__tests__/execution-logs.spec.ts` | Prefix fallback, per-key coalescing, newline splitting, kind-change flush, snapshot duplicate/suffix/closed-line/empty-snapshot reconciliation, per-buffer dedupe scoping, housekeeping skip |
+| Frontend components | `web/src/__tests__/execution-logs.spec.ts` | `RunDetailView` `sofa-events` metadata mapping, historical + live badges, live de-duplication, sticky-scroll pause/resume |
+
+Tier 1 only: no containers, network, or external processes.
+
+### Verification gates
+
+```
+npm --prefix web ci
+npm --prefix web run typecheck
+npm --prefix web test -- --run
+go run ./scripts/build-webui.go
+gofmt -l .
+go vet ./...
+go test ./... -count=1
+```
+
+### Traceability
+
+- Spec: `spec.md` User Story 4 (P1), FR-007…FR-010, SC-004…SC-005.
+- Data model: `data-model.md` §3.1–§3.3.
+- Contract: `contracts/execution-logs.md` §1–§8.
+- Tasks: `tasks.md` Phase 5 (T018–T035).
+- Summary: `summaries/006-webui-execution-logs.md`.

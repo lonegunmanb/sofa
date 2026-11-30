@@ -37,8 +37,13 @@ type WorkSessionConfig struct {
 	WatchdogCheckInterval time.Duration
 	Hooks                 ControlHooks
 	OnEvent               func(runtime.Event)
-	Sleep                 func(ctx context.Context, d time.Duration) error
-	Jitter                func(d time.Duration) time.Duration
+	// SessionRole/Round/Model attribute every forwarded event to its emitting session. Zero values
+	// preserve legacy unattributed events.
+	SessionRole string
+	Round       int
+	Model       string
+	Sleep       func(ctx context.Context, d time.Duration) error
+	Jitter      func(d time.Duration) time.Duration
 }
 
 // WorkResult summarizes the completed Work phase outcome, diaries, and quota state.
@@ -67,8 +72,13 @@ type QCSessionConfig struct {
 	WatchdogCheckInterval time.Duration
 	Hooks                 ControlHooks
 	OnEvent               func(runtime.Event)
-	Sleep                 func(ctx context.Context, d time.Duration) error
-	Jitter                func(d time.Duration) time.Duration
+	// SessionRole/Round/Model attribute every forwarded event to its emitting session. Zero values
+	// preserve legacy unattributed events.
+	SessionRole string
+	Round       int
+	Model       string
+	Sleep       func(ctx context.Context, d time.Duration) error
+	Jitter      func(d time.Duration) time.Duration
 }
 
 // QCResult summarizes the completed QC phase verdict and ledger state.
@@ -163,7 +173,7 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		MaxTurns:            maxTurns,
 		StallTimeout:        cfg.StallTimeout,
 		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             cfg.OnEvent,
+		OnEvent:             stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model),
 		AllowHumanPause:     true,
 		HasCustomTerminate:  hasTerminate,
 		IsQC:                false,
@@ -267,7 +277,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 		MaxTurns:            maxTurns,
 		StallTimeout:        cfg.StallTimeout,
 		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             cfg.OnEvent,
+		OnEvent:             stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model),
 		AllowHumanPause:     false,
 		IsQC:                true,
 	})
@@ -418,6 +428,25 @@ func driveCheckpointBeforeScheduled(ctx context.Context, p turnLoopParams, turns
 		}
 	}
 	return nil
+}
+
+// stampSessionEvent wraps a forwarded-event callback so every event carries the emitting session's
+// role, round, id, and model. It returns the callback untouched when no attribution is configured so
+// legacy behavior stays byte-identical.
+func stampSessionEvent(fn func(runtime.Event), role string, round int, sessionID, model string) func(runtime.Event) {
+	if fn == nil {
+		return nil
+	}
+	if role == "" && round <= 0 && model == "" {
+		return fn
+	}
+	return func(ev runtime.Event) {
+		ev.SessionRole = role
+		ev.Round = round
+		ev.SessionID = sessionID
+		ev.Model = model
+		fn(ev)
+	}
 }
 
 func runOneTurn(ctx context.Context, p turnLoopParams, prompt string) error {

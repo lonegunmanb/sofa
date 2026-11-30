@@ -42,6 +42,19 @@ Operators safely preview untrusted Agent-generated HTML artifacts inside an isol
 
 **Independent Test**: Vitest + Vue Test Utils specs in `web/src/__tests__/sandbox-preview.spec.ts` and `web/src/__tests__/decisions-and-secrets.spec.ts` asserting the exact `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer">` attributes (without `allow-same-origin`), exact `(commit_sha, artifact_ids)` payload binding on `human_approval` approve and fallback return, write-only secret rendering with `type="password"`, and `sessionStorage`-only token persistence.
 
+### User Story 4 - Session-Attributed, Line-Buffered Execution Logs (Priority: P1)
+
+Operators reading the Node Inspector **Execution Logs** can attribute every line to the session that emitted it (worker / QC / gatekeeper, attempt round, session id, model) and read a clean, coalesced, sticky-scrolling log stream rather than a per-delta flood.
+- **Worker vs QC Prefix Badges**: Each rendered line carries `[e<epoch> · <role>[#<round>] · <kind>]`; when `session_role` is absent (legacy logs) it degrades to `[e<epoch> · <kind>]`.
+- **Per-Stream Coalescing**: Contiguous `assistant_message_delta`, `assistant_reasoning_delta`, `assistant_tool_call_delta`, and `tool_shell_output` chunks sharing `(epoch, session_role, session_id, kind, tool_call_id)` append in place and start a new line only on `\n` or when the key/kind changes.
+- **Snapshot De-Duplication**: Trailing `assistant_message` / `assistant_reasoning` snapshots reconcile with the immediately preceding buffered deltas of the same session: exact duplicates are dropped, extending snapshots emit only the suffix, and the same paragraph is never printed twice.
+- **Empty Housekeeping Suppression**: Blank `assistant_usage` rows and empty snapshot rows never render.
+- **Sticky Auto-Scroll**: The log viewer follows the bottom by default, pauses when the user is more than `24px` above the bottom, and resumes when they return within `24px`.
+
+**Independent Test**: Vitest `web/src/__tests__/execution-logs.spec.ts` covering the pure `buildLogLines` helper (prefix fallback, per-key coalescing, newline splitting, kind-change flush, snapshot duplicate/suffix reconciliation, empty housekeeping skip) and `NodeInspectorDrawer` component tests (historical+live role badges, live dedupe, sticky-scroll pause/resume), plus Tier 1 Go tests in `internal/session`, `internal/worker/runner`, and `internal/worker/daemon`.
+
+---
+
 ## Requirements *(mandatory)*
 
 ### Functional Requirements
@@ -52,9 +65,15 @@ Operators safely preview untrusted Agent-generated HTML artifacts inside an isol
 - **FR-004**: `web/src/api/client.ts` MUST store Bearer tokens strictly in `window.sessionStorage` (never `localStorage` or cookies), authenticate REST calls with `Authorization: Bearer <token>`, negotiate WebSockets via `['sofa.v1', 'sofa.bearer.' + base64UrlEncode(token)]`, and implement `mintPreviewUrl(runId, artifactId)` via `POST /api/v1/runs/{run_id}/artifacts/{artifact_id}/preview-ticket`.
 - **FR-005**: `web/src/components/ArtifactSandboxPreview.vue` MUST render untrusted HTML previews exclusively with `<iframe sandbox="allow-scripts" referrerpolicy="no-referrer" :src="previewUrl">` and MUST NEVER include `allow-same-origin`, `allow-top-navigation`, `allow-popups`, or `allow-forms`.
 - **FR-006**: `web/` MUST provide Top Bar + Token session dialog, Runs List + Run detail DAG topology (`worker`, `dynamic_worker`, `merge`, `module` grouping) + Outputs (`Reveal Sensitive`), Node Inspector Drawer (epoch/git/checkpoints/diary/live+historical JSONL logs/artifacts/rerun/interjection with `wait_for_confirmation`), Decisions Center (`request_decision`, `pause_for_human`, version-bound `human_approval` approve & upstream fallback), and Settings (`Global`/`Namespace` `Env` + write-only `Secret` CRUD).
+- **FR-007**: `internal/harness/runtime` MUST add host-only `Event` fields (`SessionRole`, `Round`, `SessionID`, `Model`) whose zero values preserve existing behavior; `internal/session` MUST stamp role/round/model plus the opened session ID on every forwarded event while `WorkSessionConfig` / `QCSessionConfig` set them; `internal/worker/runner` MUST tag worker events `worker` with the 1-based work attempt, QC events `qc` with the QC round and resolved QC model (inheriting worker settings), and emit `gatekeeper_start` / `gatekeeper_failure` / `gatekeeper_result` lifecycle events tagged `gatekeeper` with the 1-based gatekeeper attempt.
+- **FR-008**: `internal/worker/daemon` `LogEvent` MUST gain `session_role`, `round`, `session_id`, `model` (`omitempty`) and copy them into BOTH the `sofa-events` PubSub payload and the archived JSONL lines without changing ordering, blob keys, size caps, or checkpoint-upload behavior; legacy untagged events MUST still round-trip.
+- **FR-009**: `web/src/api/types.ts` MUST extend `LogEvent` with optional `session_role`, `round`, `session_id`, `model`, and `usage`; `web/src/views/RunDetailView.vue` MUST propagate those (plus `tool_call_id`, `tool_name`, `usage`) from `sofa-events` payloads into live `LogEvent`s.
+- **FR-010**: `web/src/lib/logStream.ts` MUST export a deterministic Vue/DOM-free `buildLogLines(events)` implementing prefix formatting, per-stream coalescing with `\n` splitting, snapshot reconciliation, and empty housekeeping suppression; `web/src/components/NodeInspectorDrawer.vue` MUST render its output with a session prefix badge and tool tag and implement sticky auto-scroll (follow by default, pause beyond `24px`, resume within `24px`, listener added on mount and removed on unmount).
 
 ## Success Criteria *(mandatory)*
 
 - **SC-001**: `npm.cmd --prefix web test -- --run` passes all Vitest specs (sandbox red-line, WS live DAG/logs, version-bound decisions, write-only secrets & `sessionStorage` auth).
 - **SC-002**: `go run ./scripts/build-webui.go` cleanly builds `web/dist` and syncs into `internal/webui/dist/`.
 - **SC-003**: `gofmt -l .` is empty, `go vet ./...` passes, and `go test ./... -count=1` passes all Go packages without requiring `node_modules`.
+- **SC-004**: `npm --prefix web test -- --run` passes `web/src/__tests__/execution-logs.spec.ts`, proving prefix fallback, per-stream coalescing, newline splitting, kind-change flush, snapshot duplicate/suffix reconciliation, empty housekeeping suppression, and sticky auto-scroll.
+- **SC-005**: Tier 1 Go tests prove work/QC events are forwarded with role/round/model/non-empty session ID, gatekeeper lifecycle events are tagged `gatekeeper`, and the identical `LogEvent` metadata lands in both the `sofa-events` payload and the archived JSONL lines.

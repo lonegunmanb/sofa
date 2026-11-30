@@ -251,6 +251,11 @@ type LogEvent struct {
 	Text       string                     `json:"text,omitempty"`
 	Error      string                     `json:"error,omitempty"`
 	Usage      *harnessruntime.TokenUsage `json:"usage,omitempty"`
+	// Host-only session attribution copied into both the sofa-events payload and the JSONL archive.
+	SessionRole string `json:"session_role,omitempty"`
+	Round       int    `json:"round,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	Model       string `json:"model,omitempty"`
 }
 
 // Options configures a WorkerDaemon instance.
@@ -1178,18 +1183,22 @@ func (p *nodeLogPipeline) Emit(ev harnessruntime.Event) {
 		ts = time.Unix(0, ev.TimestampUnixNano).UTC()
 	}
 	logEv := LogEvent{
-		Timestamp:  ts,
-		RunID:      p.cfg.RunID,
-		NodeAddr:   p.cfg.NodeAddr,
-		Epoch:      p.cfg.Epoch,
-		ProcessID:  p.cfg.ProcessID,
-		EventID:    ev.EventID,
-		Kind:       eventKindLabel(ev.Kind),
-		ToolCallID: ev.ToolCallID,
-		ToolName:   ev.ToolName,
-		Text:       ev.Text,
-		Error:      ev.ErrorMessage,
-		Usage:      ev.Usage,
+		Timestamp:   ts,
+		RunID:       p.cfg.RunID,
+		NodeAddr:    p.cfg.NodeAddr,
+		Epoch:       p.cfg.Epoch,
+		ProcessID:   p.cfg.ProcessID,
+		EventID:     ev.EventID,
+		Kind:        eventKindLabel(ev.Kind),
+		ToolCallID:  ev.ToolCallID,
+		ToolName:    ev.ToolName,
+		Text:        ev.Text,
+		Error:       ev.ErrorMessage,
+		Usage:       ev.Usage,
+		SessionRole: ev.SessionRole,
+		Round:       ev.Round,
+		SessionID:   ev.SessionID,
+		Model:       ev.Model,
 	}
 
 	if p.cfg.PubSub != nil {
@@ -1281,6 +1290,12 @@ func eventKindLabel(k harnessruntime.EventKind) string {
 		return "session_warning"
 	case harnessruntime.EventSessionIdle:
 		return "session_idle"
+	case harnessruntime.EventGatekeeperStart:
+		return "gatekeeper_start"
+	case harnessruntime.EventGatekeeperFailure:
+		return "gatekeeper_failure"
+	case harnessruntime.EventGatekeeperResult:
+		return "gatekeeper_result"
 	default:
 		return "unspecified"
 	}

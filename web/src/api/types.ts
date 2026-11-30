@@ -191,6 +191,16 @@ export interface NodeDetailResponse {
   outcome?: NodeOutcome
 }
 
+export interface LogUsage {
+  model?: string
+  api_call_id?: string
+  input_tokens?: number
+  output_tokens?: number
+  reasoning_tokens?: number
+  cache_read_tokens?: number
+  cache_write_tokens?: number
+}
+
 export interface LogEvent {
   timestamp: string
   run_id: string
@@ -203,6 +213,11 @@ export interface LogEvent {
   tool_name?: string
   text?: string
   error?: string
+  session_role?: string
+  round?: number
+  session_id?: string
+  model?: string
+  usage?: LogUsage
 }
 
 export interface WSEvent<T = Record<string, unknown>> {

@@ -9,6 +9,7 @@ import {
   type WSConnectionHandle
 } from '../api/client'
 import type { LogEvent, NodeStatus, RunDetailResponse, RunStatus, WSEvent } from '../api/types'
+import { logEventFromWSEvent } from '../lib/liveLog'
 import DagGraph from '../components/DagGraph.vue'
 import NodeInspectorDrawer from '../components/NodeInspectorDrawer.vue'
 
@@ -47,21 +48,9 @@ async function loadRun() {
 function handleWSEvent(ev: WSEvent) {
   const payload = (ev.payload ?? {}) as Record<string, unknown>
   if (ev.topic === 'sofa-events') {
-    const nodeAddr = String(ev.node_addr || payload.node_addr || '')
-    if (!nodeAddr) return
-    const logEv: LogEvent = {
-      timestamp: String(payload.timestamp || ev.timestamp || new Date().toISOString()),
-      run_id: String(payload.run_id || ev.run_id || props.runId),
-      node_addr: nodeAddr,
-      epoch: Number(payload.epoch ?? ev.epoch ?? 0),
-      process_id: String(payload.process_id || ''),
-      event_id: payload.event_id ? String(payload.event_id) : undefined,
-      kind: String(payload.kind || ev.type || 'log'),
-      tool_call_id: payload.tool_call_id ? String(payload.tool_call_id) : undefined,
-      tool_name: payload.tool_name ? String(payload.tool_name) : undefined,
-      text: payload.text !== undefined ? String(payload.text) : undefined,
-      error: payload.error !== undefined ? String(payload.error) : undefined
-    }
+    const logEv = logEventFromWSEvent(ev, props.runId)
+    if (!logEv) return
+    const nodeAddr = logEv.node_addr
     const existing = liveLogsByNode.value[nodeAddr] ?? []
     liveLogsByNode.value = {
       ...liveLogsByNode.value,
