@@ -206,7 +206,7 @@ variable "slice_prompt" {
 variable "writable_paths" {
   type        = list(string)
   description = "Workspace-relative glob patterns writable by the implementation worker."
-  default     = ["internal/**", "cmd/**", "specs/**", "examples/**", "docs/**", "scripts/**", "plugins/**"]
+  default     = ["internal/**", "cmd/**", "specs/**", "examples/**", "docs/**", "scripts/**", "plugins/**", "web/**"]
 
   validation {
     condition     = length(var.writable_paths) > 0
