@@ -86,3 +86,49 @@
 
 ### Implementation (Green)
 - [X] T047 Route snapshot suffixes and diverged snapshots through a newline-aware `emitSnapshotText` in `web/src/lib/logStream.ts`; document the line-buffering invariants in `contracts/execution-logs.md` §5
+
+## Phase 8: Worker/QC Session Details in Node Inspector (`007-webui-session-details`, GitHub issue #7)
+
+### Spec-first (before any production edit)
+- [X] T048 Add User Story 5 (P1) with acceptance scenarios to `spec.md`, matching FR-011..FR-013 and SC-006..SC-007
+- [X] T049 Document `SessionConfigSummary`, `spec.EffectiveQCSettings`, `SessionRuntimeStatus`, and the `NodeDetailResponse` wire schema in `data-model.md`
+- [X] T050 Author `contracts/node-session-details.md` (wire shape, field sources, inheritance, phase vocabulary, usage aggregation, omission/failure semantics)
+- [X] T051 Add the session-details plan section to `plan.md` for traceability
+
+### Failing tests first (Red)
+- [X] T052 [P] Go `internal/worker/spec` test: `EffectiveQCSettings` table (blank QC model/profile/effort inherit; explicit QC provider/harness/sandbox win; null provider clears; `QC == nil` returns worker values)
+- [X] T053 [P] Go `internal/actor/node` test: `GetState` configured worker summary from a populated `Dispatch`; QC omitted when `QC == nil`; QC inheritance + `max_qc_rounds`; block-ref extraction for null/unknown/non-object values; never-dispatched → both nil
+- [X] T054 [P] Go `internal/worker/runner` parity test: runner-resolved QC model/profile/effort/provider/harness/sandbox equal `spec.EffectiveQCSettings`
+- [X] T055 [P] Go `internal/server` test: reader-injected runtime summarizer (multi-role → active phase, latest session id/round, per-role usage summation, malformed lines skipped, empty reader → nil)
+- [X] T056 [P] Go `internal/server` handler test with fake blob store: `GET /api/v1/runs/{run_id}/nodes/{node_addr}` emits `worker_session`/`qc_session`/`active_phase`, omits `qc_session` when QC is absent, and succeeds when the log blob is missing
+- [X] T057 [P] Vitest `web/src/__tests__/node-session-details.spec.ts`: populated `worker_session`/`qc_session` render both cards (configured fields, phase/round, session id, usage); no QC card when `qc_session` absent; mock `getNode` + `getNodeLogs`
+- [X] T058 Run the new tests and capture the exact Red failure output in `summaries/007-webui-session-details.md`
+
+### Backend implementation (Green)
+- [X] T059 Add `SessionConfigSummary` + additive `WorkerSession`/`QCSession` to `GetNodeStateResp` and populate them in `NodeActor.GetState`
+- [X] T060 Extract `spec.EffectiveQCSettings` and have `runQCRound` consume it (behavior-preserving mechanical refactor)
+- [X] T061 Add `summarizeSessionRuntime(io.Reader)` and extend `NodeDetailResponse`/`handleGetNode` with `worker_session`/`qc_session`/`active_phase` (best-effort blob read)
+
+### Frontend implementation (Green)
+- [X] T062 Extend `web/src/api/types.ts` with `SessionRuntimeStatus` / `NodeSessionDetail` / `NodeDetailResponse` optional fields
+- [X] T063 Add Worker Session and QC Session summary cards (with `data-testid` hooks) to `NodeInspectorDrawer.vue`
+
+### Full verification gates
+- [X] T064 `npm --prefix web run typecheck`, `npm --prefix web test -- --run`, `go run ./scripts/build-webui.go`
+- [X] T065 `gofmt -l .`, `go vet ./...`, `go vet -tags integration ./...`, `go test ./... -count=1`, plus `go test ./internal/worker/runner/... ./internal/session/...`
+- [X] T066 Write `specs/031-vue3-dashboard/summaries/007-webui-session-details.md` with Red/Green evidence, gate tails, and scope/non-claims
+
+## Phase 9: Session Details QC Remediation (QC-001 … QC-003)
+
+### QC Round 1 — QC-001: runtime edge coverage (tests first, then fix)
+- [X] T067 [P] Go `internal/server` test: failing/mid-stream-failing `io.Reader` yields `(nil, err)` with no partial digest; `readSessionRuntime` degrades to `nil` (Red-verified by removing the `scanner.Err()` branch)
+- [X] T068 [P] Go `internal/server` handler test: unreadable current-epoch log still returns `200` with configured `worker_session`/`qc_session` and no `runtime`/`active_phase`
+- [X] T069 [P] Go `internal/server` test: later blank/whitespace `session_id` and `round: 0` must not erase the latest non-empty id or non-zero round
+- [X] T070 Fix `summarizeSessionRuntime` to trim `session_id` before treating it as non-empty (the preservation test caught real whitespace-overwrite behaviour)
+
+### QC Round 2 — QC-002: out-of-scope lockfile churn
+- [X] T071 Restore `web/package-lock.json` to slice base `e49cb3b` (revert npm's 39 metadata-only `libc` deletions); no lockfile change ships with this slice
+
+### QC Round 2 — QC-003: nested `runtime.active_phase` wire coverage (Red first)
+- [X] T072 [P] Go `internal/server` handler test: assert `WorkerSession.Runtime.ActivePhase` and `QCSession.Runtime.ActivePhase` plus raw-JSON `worker_session.runtime.active_phase` / `qc_session.runtime.active_phase` (expected last attributed phase); Red-verified by mutating `applySessionRuntime`
+- [X] T073 Re-run every gate (`gofmt`, both `go vet`s, `go test ./...`, runner/session tests, WebUI typecheck + Vitest, `build-webui.go` idempotence) and record the tails in `summaries/007-webui-session-details.md` §9

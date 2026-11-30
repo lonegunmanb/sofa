@@ -6,7 +6,7 @@ import {
   postDiaryMessage,
   rerunNode
 } from '../api/client'
-import type { LogEvent, NodeDetailResponse, PublishedArtifact } from '../api/types'
+import type { LogEvent, LogUsage, NodeDetailResponse, PublishedArtifact } from '../api/types'
 import { buildLogLines } from '../lib/logStream'
 import ArtifactSandboxPreview from './ArtifactSandboxPreview.vue'
 
@@ -26,6 +26,23 @@ const historicalLogs = ref<LogEvent[]>([])
 const loading = ref(false)
 const errorMessage = ref('')
 const actionStatus = ref('')
+
+function formatTokenCount(value?: number): string {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return '0'
+  return Math.trunc(value)
+    .toString()
+    .replace(/\B(?=(\d{3})+(?!\d))/g, ',')
+}
+
+function usageLine(usage?: LogUsage): string {
+  if (!usage) return ''
+  return [
+    `input ${formatTokenCount(usage.input_tokens)}`,
+    `output ${formatTokenCount(usage.output_tokens)}`,
+    `reasoning ${formatTokenCount(usage.reasoning_tokens)}`,
+    `cache read ${formatTokenCount(usage.cache_read_tokens)}`
+  ].join(' · ')
+}
 
 const interjectMessage = ref('')
 const waitForConfirmation = ref(false)
@@ -211,6 +228,116 @@ async function handleInterject() {
         </div>
       </section>
 
+      <section
+        v-if="detail.worker_session"
+        class="section-block session-card"
+        data-testid="worker-session-card"
+      >
+        <h4>Worker Session</h4>
+        <div class="meta-grid session-grid">
+          <div>
+            <div class="muted">Model</div>
+            <code class="mono">{{ detail.worker_session.model || '—' }}</code>
+          </div>
+          <div>
+            <div class="muted">Profile</div>
+            <code class="mono">{{ detail.worker_session.profile || '—' }}</code>
+          </div>
+          <div>
+            <div class="muted">Reasoning Effort</div>
+            <code class="mono">{{ detail.worker_session.reasoning_effort || '—' }}</code>
+          </div>
+          <div>
+            <div class="muted">Model Provider</div>
+            <code class="mono">{{ detail.worker_session.model_provider || '—' }}</code>
+          </div>
+          <div>
+            <div class="muted">Harness</div>
+            <code class="mono">{{ detail.worker_session.harness || '—' }}</code>
+          </div>
+          <div>
+            <div class="muted">Sandbox</div>
+            <code class="mono">{{ detail.worker_session.sandbox || '—' }}</code>
+          </div>
+          <div v-if="detail.active_phase">
+            <div class="muted">Active Phase</div>
+            <span class="badge mono" data-testid="session-phase">{{ detail.active_phase }}</span>
+          </div>
+          <div v-if="detail.worker_session.runtime?.session_id">
+            <div class="muted">Session ID</div>
+            <code class="mono">{{ detail.worker_session.runtime?.session_id }}</code>
+          </div>
+          <div v-if="detail.worker_session.runtime?.round">
+            <div class="muted">Round</div>
+            <span class="badge mono">#{{ detail.worker_session.runtime?.round }}</span>
+          </div>
+        </div>
+        <div
+          v-if="detail.worker_session.runtime?.usage"
+          class="session-usage mono"
+          data-testid="worker-session-usage"
+        >
+          {{ usageLine(detail.worker_session.runtime?.usage) }}
+        </div>
+      </section>
+
+      <section
+        v-if="detail.qc_session"
+        class="section-block session-card"
+        data-testid="qc-session-card"
+      >
+        <h4>QC Session</h4>
+        <div class="meta-grid session-grid">
+          <div>
+            <div class="muted">Model</div>
+            <code class="mono">{{ detail.qc_session.model || '—' }}</code>
+          </div>
+          <div>
+            <div class="muted">Profile</div>
+            <code class="mono">{{ detail.qc_session.profile || '—' }}</code>
+          </div>
+          <div>
+            <div class="muted">Reasoning Effort</div>
+            <code class="mono">{{ detail.qc_session.reasoning_effort || '—' }}</code>
+          </div>
+          <div>
+            <div class="muted">Model Provider</div>
+            <code class="mono">{{ detail.qc_session.model_provider || '—' }}</code>
+          </div>
+          <div>
+            <div class="muted">Harness</div>
+            <code class="mono">{{ detail.qc_session.harness || '—' }}</code>
+          </div>
+          <div>
+            <div class="muted">Sandbox</div>
+            <code class="mono">{{ detail.qc_session.sandbox || '—' }}</code>
+          </div>
+          <div v-if="detail.qc_session.max_qc_rounds">
+            <div class="muted">Max QC Rounds</div>
+            <span class="badge mono">{{ detail.qc_session.max_qc_rounds }}</span>
+          </div>
+          <div v-if="detail.active_phase">
+            <div class="muted">Active Phase</div>
+            <span class="badge mono">{{ detail.active_phase }}</span>
+          </div>
+          <div v-if="detail.qc_session.runtime?.session_id">
+            <div class="muted">Session ID</div>
+            <code class="mono">{{ detail.qc_session.runtime?.session_id }}</code>
+          </div>
+          <div v-if="detail.qc_session.runtime?.round">
+            <div class="muted">Round</div>
+            <span class="badge mono">#{{ detail.qc_session.runtime?.round }}</span>
+          </div>
+        </div>
+        <div
+          v-if="detail.qc_session.runtime?.usage"
+          class="session-usage mono"
+          data-testid="qc-session-usage"
+        >
+          {{ usageLine(detail.qc_session.runtime?.usage) }}
+        </div>
+      </section>
+
       <section class="section-block">
         <h4>Node Controls &amp; Human Interjection</h4>
         <div class="row">
@@ -373,6 +500,16 @@ async function handleInterject() {
   display: flex;
   gap: 0.5rem;
   align-items: center;
+}
+
+.session-grid {
+  margin-top: 0.5rem;
+}
+
+.session-usage {
+  margin-top: 0.5rem;
+  color: var(--text-muted, #8a8f98);
+  font-size: 0.85rem;
 }
 
 .checkpoint-card {

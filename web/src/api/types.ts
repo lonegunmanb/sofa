@@ -189,6 +189,30 @@ export interface NodeDetailResponse {
   pending_publication?: PendingPublication
   approval?: ApprovalRecord
   outcome?: NodeOutcome
+  worker_session?: NodeSessionDetail
+  qc_session?: NodeSessionDetail
+  active_phase?: SessionPhase
+}
+
+export type SessionPhase = 'work' | 'gatekeeper' | 'qc'
+
+export interface SessionRuntimeStatus {
+  active_phase?: SessionPhase
+  session_id?: string
+  round?: number
+  usage?: LogUsage
+}
+
+export interface NodeSessionDetail {
+  configured?: boolean
+  model?: string
+  profile?: string
+  reasoning_effort?: string
+  model_provider?: string
+  harness?: string
+  sandbox?: string
+  max_qc_rounds?: number
+  runtime?: SessionRuntimeStatus
 }
 
 export interface LogUsage {

@@ -143,3 +143,90 @@ go test ./... -count=1
 - Contract: `contracts/execution-logs.md` §1–§8.
 - Tasks: `tasks.md` Phase 5 (T018–T035).
 - Summary: `summaries/006-webui-execution-logs.md`.
+
+## Session Details Slice Plan (`007-webui-session-details`, GitHub issue #7)
+
+Additive sub-plan for Phase 8 of `tasks.md` (T048–T066). It extends the dashboard plan above; no part
+of Parts 1–3 or the `006` execution-log slice is replaced. Issue #8 is out of scope.
+
+### Objective and single purpose
+
+Show the node's configured Worker and QC session settings (model, profile, reasoning effort, model
+provider, harness, sandbox, and QC `max_qc_rounds`) plus best-effort runtime status (active phase,
+latest session id/round, token usage) in the Node Inspector. Log viewer, sticky scroll, checkpoints,
+diary, and interjection behavior are untouched.
+
+### Contract decisions (authoritative in `contracts/node-session-details.md`)
+
+| Decision | Rule | Contract section |
+| --- | --- | --- |
+| Configured source | Persisted `DispatchSpec` (`Dispatch.Worker` + `Dispatch.Worker.QC`), never re-parsed HCL | §2 |
+| Omission | `Dispatch == nil` → both nil; `QC == nil` → `qc_session` absent (never `{}`) | §2 |
+| Inheritance | One pure `internal/worker/spec.EffectiveQCSettings`, shared by the runner and the summary | §3 |
+| Block refs | Object `{address, kind}` → `address`; null/unknown/non-object → `""` | §2 |
+| Runtime source | Current-epoch JSONL `daemon.LogEvent`; role → phase `work`/`qc`/`gatekeeper`; last attributed event wins `active_phase` | §4 |
+| Usage | Sum `input_tokens`/`output_tokens`/`reasoning_tokens`/`cache_read_tokens` over `assistant_usage` events (`usage != nil`) | §4 |
+| Best effort | Missing/empty/unparseable log → runtime nil, request still `200 OK` | §4 |
+| Frontend | Two cards with stable `data-testid`s; QC card only when present | §5 |
+
+### Data flow
+
+```text
+DispatchSpec (persisted NodeActor state)
+  ├─ Dispatch.Worker           → node.SessionConfigSummary (worker)
+  └─ Dispatch.Worker.QC        → spec.EffectiveQCSettings + MaxQCRounds → node.SessionConfigSummary (qc)
+       └─ NodeActor.GetState → GetNodeStateResp.worker_session / qc_session
+            └─ server.handleGetNode
+                 ├─ configured fields ← GetNodeStateResp summaries
+                 └─ best-effort runtime ← BlobStore.Get(NodeLogBlobKey(...))
+                        └─ summarizeSessionRuntime(io.Reader) → harnessruntime.TokenUsage
+                             └─ NodeDetailResponse.worker_session/qc_session/active_phase
+                                  └─ NodeInspectorDrawer.vue summary cards
+```
+
+### Affected files
+
+Backend:
+- `internal/worker/spec/session_settings.go` — pure `EffectiveQCSettings` (+ address extraction helper).
+- `internal/worker/runner/worker_runner.go` — `runQCRound` consumes the helper (behavior-preserving).
+- `internal/actor/node/types.go` — `SessionConfigSummary`, additive `GetNodeStateResp` fields.
+- `internal/actor/node/actor.go` — build summaries in `GetState` from `state.Dispatch`.
+- `internal/server/handlers.go` — `NodeSessionDetail`/`SessionRuntimeStatus` DTOs, `summarizeSessionRuntime`, `handleGetNode` wiring.
+
+Frontend:
+- `web/src/api/types.ts` — `SessionRuntimeStatus`, `NodeSessionDetail`, optional `NodeDetailResponse` fields.
+- `web/src/components/NodeInspectorDrawer.vue` — Worker/QC summary cards.
+
+### Test plan (TDD: failing test first, then implementation)
+
+| Layer | File | Covers |
+| --- | --- | --- |
+| Worker spec (Go) | `internal/worker/spec/session_settings_test.go` | Inheritance table, explicit overrides, null provider clear, `QC == nil` |
+| Runner parity (Go) | `internal/worker/runner/qc_settings_parity_test.go` | Runner-resolved QC values equal `EffectiveQCSettings` |
+| Node actor (Go) | `internal/actor/node/session_summary_test.go` | Configured summaries, QC omission, inheritance, block-ref edge cases, never-dispatched |
+| Server digest (Go) | `internal/server/session_runtime_test.go` | Active phase, latest id/round, usage summation, malformed lines, empty reader |
+| Server handler (Go) | `internal/server/server_test.go` | Wire `worker_session`/`qc_session`/`active_phase`, QC-absent, missing blob |
+| Frontend (Vitest) | `web/src/__tests__/node-session-details.spec.ts` | Both cards, configured fields, phase/round/session id/usage, no QC card |
+
+Tier 1 only: no containers, network, or external processes.
+
+### Verification gates
+
+```
+npm --prefix web run typecheck
+npm --prefix web test -- --run
+go run ./scripts/build-webui.go
+gofmt -l .
+go vet ./...
+go vet -tags integration ./...
+go test ./... -count=1
+go test ./internal/worker/runner/... ./internal/session/... -count=1
+```
+
+### Traceability
+
+- Spec: `spec.md` User Story 5 (P1), FR-011…FR-013, SC-006…SC-007.
+- Data model: `data-model.md` §4.1–§4.5.
+- Contract: `contracts/node-session-details.md` §1–§5.
+- Tasks: `tasks.md` Phase 8 (T048–T066).
+- Summary: `summaries/007-webui-session-details.md`.

@@ -435,6 +435,18 @@ type SubmitDecisionResp struct {
 type GetNodeStateReq struct{}
 
 // GetNodeStateResp returns a deep-copied snapshot of the NodeActor state for 028/029 APIs.
+// SessionConfigSummary is the configured model/harness/sandbox identity of a worker or QC
+// session, derived from the persisted dispatch spec. It is additive metadata for the Web UI.
+type SessionConfigSummary struct {
+	Model           string `json:"model,omitempty"`
+	Profile         string `json:"profile,omitempty"`
+	ReasoningEffort string `json:"reasoning_effort,omitempty"`
+	ModelProvider   string `json:"model_provider,omitempty"`
+	Harness         string `json:"harness,omitempty"`
+	Sandbox         string `json:"sandbox,omitempty"`
+	MaxQCRounds     int    `json:"max_qc_rounds,omitempty"`
+}
+
 type GetNodeStateResp struct {
 	RunID                string                        `json:"run_id"`
 	NodeAddr             string                        `json:"node_addr"`
@@ -446,6 +458,8 @@ type GetNodeStateResp struct {
 	WorkerProcessID      string                        `json:"worker_process_id,omitempty"`
 	WorkerAppID          string                        `json:"worker_app_id,omitempty"`
 	LastError            string                        `json:"last_error,omitempty"`
+	WorkerSession        *SessionConfigSummary         `json:"worker_session,omitempty"`
+	QCSession            *SessionConfigSummary         `json:"qc_session,omitempty"`
 	Checkpoints          []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
 	PendingInterjections []session.HumanInterjection   `json:"pending_interjections,omitempty"`
 	InterjectionLog      []InterjectionRecord          `json:"interjection_log,omitempty"`

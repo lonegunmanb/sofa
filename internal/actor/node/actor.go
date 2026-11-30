@@ -1032,6 +1032,38 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 	}, nil
 }
 
+// sessionSummariesFromDispatch derives the configured worker/QC session identity from the
+// persisted dispatch spec. Both summaries are nil until the node has been dispatched, and the
+// QC summary is only emitted when the worker config declares a qc block.
+func sessionSummariesFromDispatch(dispatch *DispatchSpec) (*SessionConfigSummary, *SessionConfigSummary) {
+	if dispatch == nil {
+		return nil, nil
+	}
+	worker := dispatch.Worker
+	effective := workerspec.EffectiveQCSettings(worker)
+	workerSession := &SessionConfigSummary{
+		Model:           worker.Model,
+		Profile:         worker.Profile,
+		ReasoningEffort: worker.ReasoningEffort,
+		ModelProvider:   workerspec.BlockAddress(worker.ModelProvider),
+		Harness:         workerspec.BlockAddress(worker.Harness),
+		Sandbox:         workerspec.BlockAddress(worker.Sandbox),
+	}
+	if worker.QC == nil {
+		return workerSession, nil
+	}
+	qcSession := &SessionConfigSummary{
+		Model:           effective.Model,
+		Profile:         effective.Profile,
+		ReasoningEffort: effective.ReasoningEffort,
+		ModelProvider:   effective.ModelProvider,
+		Harness:         effective.Harness,
+		Sandbox:         effective.Sandbox,
+		MaxQCRounds:     worker.QC.MaxQCRounds,
+	}
+	return workerSession, qcSession
+}
+
 // GetState returns a deep copy of the NodeActor's authoritative persisted state.
 func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeStateResp, error) {
 	if ctx == nil {
@@ -1046,6 +1078,7 @@ func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeS
 	}
 	ckpts := cloneCheckpointRecords(state.Checkpoints)
 	sort.Slice(ckpts, func(i, j int) bool { return ckpts[i].Seq > ckpts[j].Seq })
+	workerSession, qcSession := sessionSummariesFromDispatch(state.Dispatch)
 
 	return &GetNodeStateResp{
 		RunID:                state.RunID,
@@ -1058,6 +1091,8 @@ func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeS
 		WorkerProcessID:      state.WorkerProcessID,
 		WorkerAppID:          state.WorkerAppID,
 		LastError:            state.LastError,
+		WorkerSession:        workerSession,
+		QCSession:            qcSession,
 		Checkpoints:          ckpts,
 		PendingInterjections: slices.Clone(state.PendingInterjections),
 		InterjectionLog:      cloneInterjectionLog(state.InterjectionLog),

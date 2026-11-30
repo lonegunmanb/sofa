@@ -55,6 +55,19 @@ Operators reading the Node Inspector **Execution Logs** can attribute every line
 
 ---
 
+### User Story 5 - Worker/QC Session Details in Node Inspector (Priority: P1)
+
+Operators opening the Node Inspector can see which model, profile, reasoning effort, model provider, harness, and sandbox the node's **Worker** session is configured with, plus the same details for the **QC** session when the node declares a `qc` block. When the current-epoch execution log is readable, the inspector also shows the active phase (`work` | `gatekeeper` | `qc`), the latest session id and round, and accumulated token usage per session, without ever failing the node-detail request when that log is absent or malformed.
+
+- **Configured Worker Summary**: Always shown for a worker node that has been dispatched (`Dispatch != nil`); model, profile, reasoning effort, and the referenced `model_provider` / `harness` / `sandbox` block addresses are rendered from the persisted `DispatchSpec`.
+- **Configured QC Summary**: Rendered **only** when the worker declares a `qc` block; QC model/profile/reasoning effort inherit the worker value when blank, and QC `model_provider` / `harness` / `sandbox` references use the QC value when explicitly set (else the worker's). `max_qc_rounds` is shown.
+- **Best-Effort Runtime Status**: The active phase is the role of the chronologically last attributed event in the current-epoch JSONL archive; per-role latest `session_id`, latest `round`, and accumulated `input`/`output`/`reasoning`/`cache_read` tokens are summed from `assistant_usage` events. Missing, empty, or unparseable logs leave runtime status blank and never fail the request.
+- **Clean Omission**: No QC card (and no `{}` payload) is emitted when QC is not configured; no token usage block is rendered when no usage events exist.
+
+**Independent Test**: Tier 1 Go tests in `internal/worker/spec` (effective QC settings table), `internal/actor/node` (configured summaries + QC omission + inheritance + block-reference extraction), and `internal/server` (reader-injected runtime digest + `GET /api/v1/runs/{run_id}/nodes/{node_addr}` with a fake blob store, including the QC-absent case); Vitest `web/src/__tests__/node-session-details.spec.ts` asserting both cards, configured fields, phase/round/session id, token usage, and the no-QC-card case.
+
+---
+
 ## Requirements *(mandatory)*
 
 ### Functional Requirements
@@ -69,6 +82,9 @@ Operators reading the Node Inspector **Execution Logs** can attribute every line
 - **FR-008**: `internal/worker/daemon` `LogEvent` MUST gain `session_role`, `round`, `session_id`, `model` (`omitempty`) and copy them into BOTH the `sofa-events` PubSub payload and the archived JSONL lines without changing ordering, blob keys, size caps, or checkpoint-upload behavior; legacy untagged events MUST still round-trip.
 - **FR-009**: `web/src/api/types.ts` MUST extend `LogEvent` with optional `session_role`, `round`, `session_id`, `model`, and `usage`; `web/src/views/RunDetailView.vue` MUST propagate those (plus `tool_call_id`, `tool_name`, `usage`) from `sofa-events` payloads into live `LogEvent`s.
 - **FR-010**: `web/src/lib/logStream.ts` MUST export a deterministic Vue/DOM-free `buildLogLines(events)` implementing prefix formatting, per-stream coalescing with `\n` splitting, snapshot reconciliation, and empty housekeeping suppression; `web/src/components/NodeInspectorDrawer.vue` MUST render its output with a session prefix badge and tool tag and implement sticky auto-scroll (follow by default, pause beyond `24px`, resume within `24px`, listener added on mount and removed on unmount).
+- **FR-011**: `internal/actor/node` MUST expose additive `worker_session` / `qc_session` summaries on `GetNodeStateResp` derived from the persisted `DispatchSpec` (`model`, `profile`, `reasoning_effort`, `model_provider`, `harness`, `sandbox`, and `max_qc_rounds` for QC only). `worker_session` is nil when the node was never dispatched; `qc_session` is nil unless `Dispatch.Worker.QC != nil`. Block-reference addresses MUST be extracted safely, returning `""` for null/unknown/non-object values.
+- **FR-012**: A single pure `internal/worker/spec.EffectiveQCSettings(worker Config)` helper MUST own the QC inheritance rules (blank `model`/`profile`/`reasoning_effort` inherit the worker; explicit QC `model_provider` / `harness` / `sandbox` references win, otherwise the worker's applies) and MUST be used by both `runQCRound` and the node summary so the two can never diverge.
+- **FR-013**: `internal/server` MUST extend `NodeDetailResponse` with `worker_session`, `qc_session`, and a top-level `active_phase` (`work` | `gatekeeper` | `qc`). Configured fields come from the node state; runtime status (active phase, latest `session_id`, latest `round`, and summed `input`/`output`/`reasoning`/`cache_read` token usage per role) is derived best-effort from the current-epoch JSONL archive via an unexported, `io.Reader`-injected summarizer. Missing/empty/parse-failing logs MUST leave runtime nil and MUST NOT fail the request; `qc_session` MUST be absent (never `{}`) when QC is not configured.
 
 ## Success Criteria *(mandatory)*
 
@@ -77,3 +93,5 @@ Operators reading the Node Inspector **Execution Logs** can attribute every line
 - **SC-003**: `gofmt -l .` is empty, `go vet ./...` passes, and `go test ./... -count=1` passes all Go packages without requiring `node_modules`.
 - **SC-004**: `npm --prefix web test -- --run` passes `web/src/__tests__/execution-logs.spec.ts`, proving prefix fallback, per-stream coalescing, newline splitting, kind-change flush, snapshot duplicate/suffix reconciliation, empty housekeeping suppression, and sticky auto-scroll.
 - **SC-005**: Tier 1 Go tests prove work/QC events are forwarded with role/round/model/non-empty session ID, gatekeeper lifecycle events are tagged `gatekeeper`, and the identical `LogEvent` metadata lands in both the `sofa-events` payload and the archived JSONL lines.
+- **SC-006**: Tier 1 Go tests prove the configured `worker_session` / `qc_session` summaries (including QC inheritance and QC omission), the single `EffectiveQCSettings` parity between the runner and the summary, and the reader-injected runtime digest (active phase, session id, round, per-role token summation, malformed-line skipping, empty input → nil); the node-detail handler test proves `worker_session`, `qc_session`, and `active_phase` on the wire, with `qc_session` absent when QC is not configured and no request failure when the log blob is missing.
+- **SC-007**: `npm --prefix web test -- --run` passes `web/src/__tests__/node-session-details.spec.ts`, proving both session cards render configured model/provider/harness/sandbox, active phase/round/session id, and token usage when present, and that no QC card is rendered when `qc_session` is absent.

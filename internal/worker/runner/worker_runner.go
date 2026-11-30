@@ -135,7 +135,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
 	qcSandbox := workSandbox
-	if req.Worker.QC != nil && extractBlockAddress(req.Worker.QC.Sandbox) != "" {
+	if req.Worker.QC != nil && workerspec.BlockAddress(req.Worker.QC.Sandbox) != "" {
 		qcSandbox, err = lookupSandbox(req.Sandboxes, req.Worker.QC.Sandbox, "qc sandbox")
 		if err != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
@@ -1197,10 +1197,11 @@ type qcRoundParams struct {
 
 func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest, p qcRoundParams) (session.QCResult, error) {
 	qc := req.Worker.QC
+	effective := workerspec.EffectiveQCSettings(req.Worker)
 
 	qcSandbox := p.QCSandbox
 	qcHarness := p.WorkHarness
-	if extractBlockAddress(qc.Harness) != "" {
+	if effective.HarnessOverridden {
 		var err error
 		qcHarness, err = lookupHarness(req.Harnesses, qc.Harness, "qc harness")
 		if err != nil {
@@ -1218,18 +1219,9 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		}
 	}
 
-	qcModel := qc.Model
-	if strings.TrimSpace(qcModel) == "" {
-		qcModel = req.Worker.Model
-	}
-	qcProfile := qc.Profile
-	if strings.TrimSpace(qcProfile) == "" {
-		qcProfile = req.Worker.Profile
-	}
-	qcEffort := qc.ReasoningEffort
-	if strings.TrimSpace(qcEffort) == "" {
-		qcEffort = req.Worker.ReasoningEffort
-	}
+	qcModel := effective.Model
+	qcProfile := effective.Profile
+	qcEffort := effective.ReasoningEffort
 	qcPermission := qc.Permission
 	if strings.TrimSpace(qcPermission) == "" {
 		qcPermission = effectivePermission(req.Worker.Permission)
@@ -1626,20 +1618,7 @@ func resolveOptionalStringOrCty(explicit string, val cty.Value) string {
 }
 
 func extractBlockAddress(val cty.Value) string {
-	if val == cty.NilVal {
-		return ""
-	}
-	unmarked, _ := val.UnmarkDeep()
-	if unmarked.IsNull() || !unmarked.IsWhollyKnown() || !unmarked.Type().IsObjectType() {
-		return ""
-	}
-	if unmarked.Type().HasAttribute("address") {
-		addr := unmarked.GetAttr("address")
-		if !addr.IsNull() && addr.IsKnown() && addr.Type().Equals(cty.String) {
-			return strings.TrimSpace(addr.AsString())
-		}
-	}
-	return ""
+	return workerspec.BlockAddress(val)
 }
 
 func extractBlockName(val cty.Value) string {

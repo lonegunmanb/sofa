@@ -60,3 +60,60 @@ Additive, `omitempty` fields copied into both the `sofa-events` PubSub payload a
 - `LogLine.text: string` — coalesced paragraph text (falls back to `error` when no `text`).
 - `LogLine.toolName?: string` — tool tag rendered beside the prefix.
 - `LogLine.role?`, `LogLine.round?`, `LogLine.epoch`, `LogLine.kind` — retained for badge styling/tests.
+
+## 4. Session Detail Model (`007-webui-session-details`)
+
+### 4.1 `node.SessionConfigSummary` (`internal/actor/node/types.go`)
+
+Configured, dispatch-time session settings derived from the persisted `DispatchSpec`. JSON fields are snake_case with `omitempty`:
+
+- `model?: string`
+- `profile?: string`
+- `reasoning_effort?: string`
+- `model_provider?: string` — the referenced `model_provider` block `address` (empty when unset/null/unknown/non-object)
+- `harness?: string` — the referenced `harness` block `address`
+- `sandbox?: string` — the referenced `sandbox` block `address`
+- `max_qc_rounds?: int` — QC summaries only; absent for the worker summary
+
+`GetNodeStateResp` gains additive `worker_session?: SessionConfigSummary` and `qc_session?: SessionConfigSummary`. Both are `nil`-able and omitted when absent. The snapshot is a deep copy, consistent with the rest of `GetState`.
+
+Derivation (source: `state.Dispatch`):
+
+| Node condition | `worker_session` | `qc_session` |
+|---|---|---|
+| `Dispatch == nil` | `nil` | `nil` |
+| `Dispatch != nil`, `Worker.QC == nil` | populated from `Dispatch.Worker` (+ worker block refs) | `nil` |
+| `Dispatch != nil`, `Worker.QC != nil` | populated from `Dispatch.Worker` | populated via `spec.EffectiveQCSettings` + `QC.MaxQCRounds` |
+
+### 4.2 `spec.EffectiveQCSettings` (`internal/worker/spec`)
+
+Single pure source of truth for QC inheritance, shared by `worker_runner.runQCRound` and the node summary:
+
+- `Model` / `Profile` / `ReasoningEffort`: QC value when non-blank, else the worker value.
+- `ModelProvider`: QC-declared reference when `QC.ModelProviderSet`, else the worker reference (an explicitly null QC reference resolves to `""`).
+- `Harness` / `Sandbox`: QC reference when a non-empty address is declared, else the worker reference.
+- Flags (`ModelProviderScoped`, `HarnessOverridden`, `SandboxOverridden`) let the runner keep its exact catalog-lookup behavior.
+
+### 4.3 `server.SessionRuntimeStatus` (`internal/server` DTO)
+
+Reuses `harnessruntime.TokenUsage` for the wire token shape (no new token struct):
+
+- `active_phase?: SessionPhase` — `work` | `gatekeeper` | `qc`; emitted both top-level on `NodeDetailResponse` and inside each `runtime`, mirroring the last attributed event
+- `session_id?: string` — latest non-empty id for that role
+- `round?: int` — latest/current round for that role
+- `usage?: harnessruntime.TokenUsage` — summed `input_tokens`, `output_tokens`, `reasoning_tokens`, `cache_read_tokens` from `assistant_usage` events with non-nil `usage`
+
+### 4.4 `NodeDetailResponse` wire schema (additive)
+
+- `worker_session?: NodeSessionDetail`
+- `qc_session?: NodeSessionDetail` — absent when the node declares no `qc` block (never `{}`)
+- `active_phase?: string`
+
+`NodeSessionDetail` = `SessionConfigSummary` fields (configured, snake_case) + `runtime?: SessionRuntimeStatus` + `configured?: bool`. All new fields are optional so existing clients are unaffected.
+
+### 4.5 Frontend TypeScript mirror (`web/src/api/types.ts`)
+
+- `SessionPhase`: `'work' | 'gatekeeper' | 'qc'`
+- `SessionRuntimeStatus`: `{ active_phase?: SessionPhase, session_id?, round?, usage?: LogUsage }`
+- `NodeSessionDetail`: `{ model?, profile?, reasoning_effort?, model_provider?, harness?, sandbox?, max_qc_rounds?, runtime?: SessionRuntimeStatus, configured?: boolean }`
+- `NodeDetailResponse` gains `worker_session?`, `qc_session?`, `active_phase?`.

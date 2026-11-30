@@ -348,6 +348,9 @@ type NodeDetailResponse struct {
 	WorkerProcessID      string                        `json:"worker_process_id,omitempty"`
 	WorkerAppID          string                        `json:"worker_app_id,omitempty"`
 	LastError            string                        `json:"last_error,omitempty"`
+	WorkerSession        *NodeSessionDetail            `json:"worker_session,omitempty"`
+	QCSession            *NodeSessionDetail            `json:"qc_session,omitempty"`
+	ActivePhase          SessionPhase                  `json:"active_phase,omitempty"`
 	Checkpoints          []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
 	PendingInterjections []session.HumanInterjection   `json:"pending_interjections,omitempty"`
 	InterjectionLog      []node.InterjectionRecord     `json:"interjection_log,omitempty"`
@@ -896,6 +899,13 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 			detail.PendingPublication = ns.PendingPublication
 			detail.Approval = ns.Approval
 			detail.Outcome = ns.Outcome
+			detail.WorkerSession = sessionDetailFromSummary(ns.WorkerSession)
+			detail.QCSession = sessionDetailFromSummary(ns.QCSession)
+			if digest := s.readSessionRuntime(r.Context(), runID, canonical, detail.CurrentEpoch); digest != nil {
+				detail.ActivePhase = SessionPhase(digest.activePhase)
+				applySessionRuntime(detail.WorkerSession, "worker", digest)
+				applySessionRuntime(detail.QCSession, "qc", digest)
+			}
 			if len(detail.Artifacts) == 0 && ns.Outcome != nil {
 				detail.Artifacts = ns.Outcome.Artifacts
 			}
