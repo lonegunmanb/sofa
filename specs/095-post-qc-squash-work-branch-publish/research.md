@@ -55,3 +55,25 @@ No existing integration test publishes a work branch for a read-only (zero-chang
 container-gated worker integrations all make changes. Tier 1 `TestWorkerRunner_PublishZeroChangeWorkerReturnsBaseSHA`
 covers the passthrough contract; Tier 2 uses `TestCLIAdapter_SquashCommitsSinceBaseIntegration`'s
 net-zero case for real-Git evidence.
+
+### R-8 — Checkpoint-chain observability in Tier 2 (verified during implementation)
+
+Container-free integration scenarios (`TestWorkerRunnerHostRuntimeEndToEndIntegration`,
+`TestWorkerRunnerHostQCGatekeeperMutationWithCleanTreeIntegration`,
+`TestWorkerRunnerNestingCheckpointPublishesFromTrustedRepoIntegration`) each save exactly ONE
+periodic checkpoint plus the final one, so `git rev-list --count baseSHA..sofa/ckpt/.../e<epoch>`
+is `1`, not `> 1`. Asserting `> 1` would therefore encode a false expectation. The Tier 2
+invariant actually provable from the remote is *immutability*: the checkpoint branch is still
+observable, still carries its own commit, and its tip is NOT the published squashed SHA. The
+multi-commit chain (`rev-list --count == 1` on the published branch vs `3` raw checkpoint commits)
+is proven by the Tier 1 harness (`TestWorkerRunner_PublishSquashesCheckpointsBeforePush`, three
+`saveCheckpoint` calls) and by `TestCLIAdapter_SquashCommitsSinceBaseIntegration` (three real
+commits collapse to one).
+
+### R-9 — Zero-change publication push
+
+A zero-change worker leaves `finalCommitSHA == baseSHA`, so `SquashCommitsSinceBase` returns
+`(baseSHA, false, nil)` and no commit is synthesised. The pre-existing publication path is left
+untouched, which means that when the remote branch tip is still unknown the base SHA may still be
+pushed (harmless, and identical to the behaviour before this slice). Tier 1 asserts that no
+synthetic commit is ever published.

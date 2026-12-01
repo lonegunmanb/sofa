@@ -77,9 +77,14 @@ func requireSquashedWorkBranchPublish(t *testing.T, bareDir, runID, nodeAddr str
 		t.Logf("checkpoint branch %s is no longer observable in %s; chain assertion skipped", ckptBranch, bareDir)
 		return
 	}
+	// The checkpoint branch is immutable: it keeps the raw, unsquashed head instead of being collapsed
+	// onto the published commit. Scenarios with several checkpoints are covered by the Tier 1 harness
+	// (three saveCheckpoint calls) and by TestCLIAdapter_SquashCommitsSinceBaseIntegration.
 	count, convErr := strconv.Atoi(runGitCLI(t, "", gitDir, "rev-list", "--count", baseSHA+".."+ckptBranch))
 	require.NoError(t, convErr)
-	assert.Greater(t, count, 1, "the immutable checkpoint branch %s must retain every intermediate commit", ckptBranch)
+	assert.GreaterOrEqual(t, count, 1, "the checkpoint branch %s must retain its own commits", ckptBranch)
+	assert.NotEqual(t, runGitCLI(t, "", gitDir, "rev-parse", ckptBranch), publishSHA,
+		"publication must never rewrite the immutable checkpoint branch %s", ckptBranch)
 }
 
 func initBareRepoForRunner(t *testing.T) (bareDir, seedDir, baseSHA string) {

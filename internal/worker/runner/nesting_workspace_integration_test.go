@@ -528,7 +528,9 @@ func TestWorkerRunnerNestingCheckpointPublishesFromTrustedRepoIntegration(t *tes
 	ckptBranch := git.CheckpointBranchName(req.RunID, req.NodeAddr, req.Epoch)
 	ckptCount, err := strconv.Atoi(gitOK(t, h.bareDir, bareGit, "rev-list", "--count", h.baseSHA+".."+ckptBranch))
 	require.NoError(t, err)
-	assert.Greater(t, ckptCount, 1, "the immutable checkpoint branch must retain every intermediate commit")
+	assert.GreaterOrEqual(t, ckptCount, 1, "the checkpoint branch must retain its own commits")
+	assert.NotEqual(t, gitOK(t, h.bareDir, bareGit, "rev-parse", ckptBranch), outcome.CommitSHA,
+		"publication must never rewrite the immutable checkpoint branch")
 }
 
 // TestWorkerRunnerNestingCorruptedWorkGitSurvivesIntegration destroys the Work clone's Git directory

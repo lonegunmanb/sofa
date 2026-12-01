@@ -590,7 +590,9 @@ func TestCLIAdapter_SquashCommitsSinceBaseIntegration(t *testing.T) {
 	// Exactly one commit on top of base, with the source head's exact tree.
 	require.Equal(t, "1", runTestGit(t, ws, "rev-list", "--count", baseSHA+".."+squashedSHA))
 	require.Equal(t, runTestGit(t, ws, "rev-parse", headSHA+"^{tree}"), runTestGit(t, ws, "rev-parse", squashedSHA+"^{tree}"))
-	require.Equal(t, headSHA, runTestGit(t, ws, "rev-parse", squashedSHA+"^1"))
+	require.Equal(t, baseSHA, runTestGit(t, ws, "rev-parse", squashedSHA+"^1"), "the squashed commit must sit directly on base_sha")
+	require.Len(t, strings.Fields(runTestGit(t, ws, "rev-list", "--parents", "-n", "1", squashedSHA)), 2,
+		"the squashed commit must be a single-parent (non-merge) commit")
 
 	// The worktree, index, and checked-out HEAD are untouched by commit-tree.
 	require.Equal(t, headBefore, runTestGit(t, ws, "rev-parse", "HEAD"))

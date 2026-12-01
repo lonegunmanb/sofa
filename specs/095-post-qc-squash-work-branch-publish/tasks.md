@@ -44,16 +44,18 @@ Legend: **RED → GREEN → REFACTOR**. Every RED task precedes the implementati
 ## Phase C — Tier 2 publication assertions
 
 - [x] **T-C1**: `internal/worker/runner/runner_integration_test.go` —
-  `TestWorkerRunnerEndToEndGitPodmanAndBlobStoreIntegration`: assert
-  `rev-list --count baseSHA..outcome.CommitSHA == 1`, published tree equals the
-  `Source-Head-SHA` tree, checkpoint branch still holds the multi-commit chain.
+  `TestWorkerRunnerEndToEndGitPodmanAndBlobStoreIntegration`: shared helper
+  `requireSquashedWorkBranchPublish` asserts `rev-list --count baseSHA..outcome.CommitSHA == 1`,
+  the published tree equals the `Source-Head-SHA` tree, the message is the deterministic one, and
+  the `sofa/ckpt/...` branch is not rewritten onto the published SHA.
 - [x] **T-C2**: `TestWorkerRunnerHostRuntimeEndToEndIntegration` and
   `TestWorkerRunnerHostQCGatekeeperMutationWithCleanTreeIntegration`: add the single-commit
   work-branch assertion; document the absence of a zero-change integration case.
 - [x] **T-C3**: `internal/worker/runner/nesting_workspace_integration_test.go` —
-  `TestWorkerRunnerNestingCheckpointPublishesFromTrustedRepoIntegration` and
-  `TestWorkerRunnerNestingQCRoundIsFullHistoryCloneIntegration`: assert the published branch is
-  a single squashed commit while the checkpoint chain stays multi-commit.
+  `TestWorkerRunnerNestingCheckpointPublishesFromTrustedRepoIntegration`: assert the published
+  branch is a single squashed commit whose tree equals the trusted checkpoint tree, that the
+  message records `Source-Head-SHA = <checkpoint head>`, and that the checkpoint branch keeps its
+  own (un-rewritten) commit.
 
 ## Phase D — Gates & refactor
 
