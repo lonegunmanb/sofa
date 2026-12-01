@@ -41,7 +41,16 @@
 
 ---
 
-## 2. 阶段五微切片索引（`042`–`044`）
+## 2. 阶段五微切片索引（含 P0 最高优先级 Bugfix 与 `042`–`055`）
+
+> **P0 最高优先级阻塞修复（须在推进 `048b`–`055` 之前优先完成）**：
+
+| 编号 | 设计文档 | 核心交付物 | 前置依赖 |
+| :--- | :--- | :--- | :--- |
+| **bugfix-merge-conflict-retry-ref-alignment** | [bugfix-merge-conflict-retry-ref-alignment.md](./bugfix-merge-conflict-retry-ref-alignment.md) | **P0**：修复增量合并冲突打回重跑（`MergeStatusReworkSource`）时 `prepareWorkerDispatchLocked` 覆写 `BasedSource` 导致 `pinned sha` 与 fetched 分支不匹配的 bug，并建立 `RunActor`/`NodeActor` `(BasedSource, BaseSHA)` 原子对齐与级联清空不变量 | `045`–`048a` |
+| **bugfix-harness-observability-and-hang-prevention** | [bugfix-harness-observability-and-hang-prevention.md](./bugfix-harness-observability-and-hang-prevention.md) | **P0（4 个零冲突并行子任务 A/B/C/D）**：(A) 插件 `stderr`/`hclog` 持久落盘与警告透传；(B) `sofa server` 启用默认 `10m` `StallTimeout`；(C) 宿主 `sess.Close` 硬超时与 `copilot` 插件 `Stop()` 兜底；(D) `StallWatchdog` 在 `Abort` 超时后强制取消单轮 `turnCtx` | `038`–`048a` |
+
+### 常规功能微切片（`042`–`055`）
 
 | 编号 | 设计文档 | 核心交付物 | 前置依赖 |
 | :--- | :--- | :--- | :--- |
