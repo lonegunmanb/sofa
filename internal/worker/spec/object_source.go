@@ -181,7 +181,18 @@ func writeAnonymousBlock(
 		if key == "name" && label != nil {
 			continue
 		}
-		fmt.Fprintf(sb, "%s%s = %s\n", inner, key, binder.bind(unmarked.GetAttr(key)))
+		attrVal := unmarked.GetAttr(key)
+		if blockType == "fallback" && key == "target" {
+			address, ok := workerObjectReferenceAddress(attrVal)
+			if !ok {
+				return fail("fallback target must reference a worker block")
+			}
+			// The target must stay a traversal so the worker decoder can classify the
+			// ancestor; the evaluated object only carries its address, so re-render it.
+			fmt.Fprintf(sb, "%s%s = %s\n", inner, key, address)
+			continue
+		}
+		fmt.Fprintf(sb, "%s%s = %s\n", inner, key, binder.bind(attrVal))
 	}
 	if len(nested) > 0 {
 		for _, key := range sortedValueKeys(nested[0]) {
@@ -199,6 +210,28 @@ func writeAnonymousBlock(
 	}
 	fmt.Fprintf(sb, "%s}\n", indent)
 	return nil
+}
+
+// workerObjectReferenceAddress extracts the block address carried by an evaluated worker
+// reference (e.g. "worker.other" or "worker.matrix[linux]") so it can be re-rendered as the
+// traversal the fallback decoder expects. A plain string is accepted verbatim.
+func workerObjectReferenceAddress(val cty.Value) (string, bool) {
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() {
+		return "", false
+	}
+	if unmarked.Type().Equals(cty.String) {
+		address := strings.TrimSpace(unmarked.AsString())
+		return address, address != ""
+	}
+	if !unmarked.Type().IsObjectType() && !unmarked.Type().IsMapType() {
+		return "", false
+	}
+	address, ok := knownStringAttr(unmarked, "address")
+	if !ok {
+		return "", false
+	}
+	return address, true
 }
 
 func namedObjectLabel(body cty.Value, blockType string, idx int) (string, error) {

@@ -192,7 +192,7 @@ func validateDynamicWorkerSchema(block *golden.HclBlock, scope string) error {
 		return fail("unsupported argument %q in dynamic_worker block", name)
 	}
 	for _, nested := range block.NestedBlocks() {
-		if nested.Type == "dynamic" {
+		if nested.Type == "dynamic" && len(nested.Labels) == 1 && nested.Labels[0] == "worker" {
 			return fail(`%s no longer supports dynamic "worker" blocks; declare workers = [for ... : { ... }] instead`, scope)
 		}
 		if golden.MetaNestedBlockNames.Contains(nested.Type) {
