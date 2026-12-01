@@ -351,7 +351,15 @@ func (c *SofaConfig) LookupWorkerSourceURLs(address string) ([]string, bool) {
 		case *workerspec.WorkerBlock:
 			return []string{b.WorkerConfig().SourceURL}, true
 		case *workerspec.DynamicWorkerBlock:
-			return []string{b.DynamicWorkerConfig().Content.SourceURL}, true
+			cfg := b.DynamicWorkerConfig()
+			urls := make([]string, 0, len(cfg.Items))
+			for _, item := range cfg.Items {
+				if item.Config.SourceURL == "" {
+					continue
+				}
+				urls = append(urls, item.Config.SourceURL)
+			}
+			return urls, true
 		case *mergespec.MergeBlock:
 			return []string{b.MergeConfig().SourceURL}, true
 		}

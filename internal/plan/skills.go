@@ -169,20 +169,12 @@ func (n *skillNormalizer) normalizePlan(p *Plan, defaultBundleBase, moduleSource
 				node.Config = updatedCfg
 			}
 		case "dynamic_worker":
-			if node.Config != cty.NilVal && node.Config.IsKnown() && !node.Config.IsNull() {
-				unmarked, cfgMarks := node.Config.Unmark()
-				if unmarked.Type().IsObjectType() && unmarked.Type().HasAttribute("content") {
-					contentVal := unmarked.GetAttr("content")
-					updatedContent, changed, err := n.normalizeWorkerConfig(node.Address, node.CanonicalAddress, contentVal, base, moduleSourceDir)
-					if err != nil {
-						return nil, err
-					}
-					if changed {
-						attrs := unmarked.AsValueMap()
-						attrs["content"] = updatedContent
-						node.Config = cty.ObjectVal(attrs).WithMarks(cfgMarks)
-					}
-				}
+			updatedCfg, changed, err := n.normalizeDynamicWorkerConfig(node.Address, node.CanonicalAddress, node.Config, base, moduleSourceDir)
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				node.Config = updatedCfg
 			}
 		case "module":
 			if node.Module != nil && node.Module.Plan != nil {
@@ -210,6 +202,55 @@ func (n *skillNormalizer) normalizePlan(p *Plan, defaultBundleBase, moduleSource
 		tools:               cloneTools(p.tools),
 		pluginLock:          clonePluginLock(p.pluginLock),
 	}, nil
+}
+
+// normalizeDynamicWorkerConfig normalizes skill_directories inside every decoded workers
+// element (and each element's qc), preserving list order and value marks.
+func (n *skillNormalizer) normalizeDynamicWorkerConfig(
+	addr, canonicalAddr string,
+	cfg cty.Value,
+	moduleBundlePath, moduleSourceDir string,
+) (cty.Value, bool, error) {
+	if cfg == cty.NilVal || !cfg.IsKnown() || cfg.IsNull() {
+		return cfg, false, nil
+	}
+	unmarked, cfgMarks := cfg.Unmark()
+	if !unmarked.Type().IsObjectType() || !unmarked.Type().HasAttribute("workers") {
+		return cfg, false, nil
+	}
+	workersVal := unmarked.GetAttr("workers")
+	if workersVal == cty.NilVal || !workersVal.IsKnown() || workersVal.IsNull() {
+		return cfg, false, nil
+	}
+	unmarkedWorkers, workersMarks := workersVal.Unmark()
+	if !unmarkedWorkers.CanIterateElements() || unmarkedWorkers.LengthInt() == 0 {
+		return cfg, false, nil
+	}
+	elements := make([]cty.Value, 0, unmarkedWorkers.LengthInt())
+	changed := false
+	for it := unmarkedWorkers.ElementIterator(); it.Next(); {
+		_, element := it.Element()
+		updated, elementChanged, err := n.normalizeWorkerConfig(addr, canonicalAddr, element, moduleBundlePath, moduleSourceDir)
+		if err != nil {
+			return cty.NilVal, false, err
+		}
+		if elementChanged {
+			changed = true
+		}
+		elements = append(elements, updated)
+	}
+	if !changed {
+		return cfg, false, nil
+	}
+	var rebuilt cty.Value
+	if unmarkedWorkers.Type().IsTupleType() {
+		rebuilt = cty.TupleVal(elements)
+	} else {
+		rebuilt = cty.ListVal(elements)
+	}
+	attrs := unmarked.AsValueMap()
+	attrs["workers"] = rebuilt.WithMarks(workersMarks)
+	return cty.ObjectVal(attrs).WithMarks(cfgMarks), true, nil
 }
 
 func (n *skillNormalizer) normalizeWorkerConfig(

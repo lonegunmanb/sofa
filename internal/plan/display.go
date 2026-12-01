@@ -200,6 +200,22 @@ func displayOrigin(origin Origin) Origin {
 	return origin
 }
 
+// stripWorkerElementInternalFields removes plan-internal attributes from each decoded
+// workers element so the display view keeps mirroring the HCL the operator wrote.
+func stripWorkerElementInternalFields(workers any) {
+	elements, ok := workers.([]any)
+	if !ok {
+		return
+	}
+	for _, element := range elements {
+		elementMap, ok := element.(map[string]any)
+		if !ok {
+			continue
+		}
+		delete(elementMap, "deferred_expression")
+	}
+}
+
 func stripInternalExprFields(kind string, view any) {
 	cfgMap, ok := view.(map[string]any)
 	if !ok {
@@ -210,11 +226,8 @@ func stripInternalExprFields(kind string, view any) {
 		delete(cfgMap, "deferred_expression")
 		delete(cfgMap, "upstream_expr")
 	case "dynamic_worker":
-		delete(cfgMap, "content_template")
-		delete(cfgMap, "for_each_expr")
-		if content, ok := cfgMap["content"].(map[string]any); ok {
-			delete(content, "deferred_expression")
-		}
+		delete(cfgMap, "workers_expr")
+		stripWorkerElementInternalFields(cfgMap["workers"])
 	case "module":
 		delete(cfgMap, "input_exprs")
 	case "preserve":
