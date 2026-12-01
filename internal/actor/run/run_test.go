@@ -813,16 +813,15 @@ source "project" {
 }
 
 dynamic_worker "checks" {
-  dynamic "worker" {
-    for_each = jsondecodewithtype(var.tasks_json, object({ checks = map(string) })).checks
-    iterator = item
-    content {
+  workers = [
+    for item_key, item_value in jsondecodewithtype(var.tasks_json, object({ checks = map(string) })).checks : {
+      name          = item_key
       upstream      = { source = source.project, ref = var.base_branch }
       model         = "gpt-5"
-      system_prompt = "Check ${item.key}"
-      prompt        = "Run ${item.value}"
+      system_prompt = "Check ${item_key}"
+      prompt        = "Run ${item_value}"
     }
-  }
+  ]
 }
 
 merge "integrate" {
@@ -1236,14 +1235,14 @@ sandbox "go_env" {
 harness "copilot" {}
 
 dynamic_worker "tasks" {
-  dynamic "worker" {
-    for_each = toset(["a", "b"])
-    content {
+  workers = [
+    for item_key in toset(["a", "b"]) : {
+      name          = item_key
       upstream      = source.project
       model         = "gpt-5"
-      system_prompt = "Do ${worker.key}"
+      system_prompt = "Do ${item_key}"
     }
-  }
+  ]
 }
 
 merge "integrate" {
@@ -1627,14 +1626,14 @@ sandbox "go_env" {
 harness "copilot" {}
 
 dynamic_worker "checks" {
-  dynamic "worker" {
-    for_each = tomap({})
-    content {
+  workers = [
+    for item_key, item_value in tomap({}) : {
+      name          = item_key
       upstream      = source.project
       model         = "gpt-5"
-      system_prompt = "Run ${worker.key}"
+      system_prompt = "Run ${item_key}"
     }
-  }
+  ]
 }
 
 merge "integrate" {
@@ -2168,7 +2167,7 @@ output "integrated" {
 		"candidates must be enqueued in sources declaration order, never lexicographically")
 }
 
-func TestRunActor_MergeCandidateEnqueueExpandsDynamicWorkerInKeysOrder(t *testing.T) {
+func TestRunActor_MergeCandidateEnqueueExpandsDynamicWorkerInIndexOrder(t *testing.T) {
 	t.Parallel()
 	h := newRunHarness(t, "run-merge-dyn-order")
 
@@ -2205,14 +2204,14 @@ worker "z" {
 }
 
 dynamic_worker "impl" {
-  dynamic "worker" {
-    for_each = toset(["two", "one"])
-    content {
+  workers = [
+    for item_key in ["two", "one"] : {
+      name          = item_key
       upstream      = source.project
       model         = "gpt-5"
-      system_prompt = "Do ${worker.key}"
+      system_prompt = "Do ${item_key}"
     }
-  }
+  ]
 }
 
 merge "integrate" {
@@ -2257,6 +2256,6 @@ output "integrated" {
 			order = append(order, e.SourceNodeAddr)
 		}
 	}
-	require.Equal(t, []string{"worker.b", oneAddr, twoAddr, "worker.a"}, order,
-		"a dynamic_worker element must expand in place, in persisted DynamicKeys order")
+	require.Equal(t, []string{"worker.b", twoAddr, oneAddr, "worker.a"}, order,
+		"a dynamic_worker element must expand in place, in workers list index order")
 }

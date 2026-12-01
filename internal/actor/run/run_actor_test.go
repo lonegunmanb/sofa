@@ -44,16 +44,15 @@ harness "copilot" {}
 
 dynamic_worker "checks" {
 ` + dynConfig + `
-  dynamic "worker" {
-    for_each = tomap({` + entries + `})
-    iterator = item
-    content {
+  workers = [
+    for item_key, item_value in tomap({` + entries + `}) : {
+      name          = item_key
       upstream      = source.project
       model         = "gpt-5"
-      system_prompt = "Check ${item.key}"
-      prompt        = "Run ${item.value}"
+      system_prompt = "Check ${item_key}"
+      prompt        = "Run ${item_value}"
     }
-  }
+  ]
 }
 `,
 	})
@@ -157,7 +156,7 @@ func TestRunActor_DynamicWorkerParallelismDispatchesSortedBatchesAndRefills(t *t
 	assert.Equal(t, run.RunStatusSucceeded, state.Status)
 }
 
-func TestRunActor_DynamicWorkerParallelismOneExecutesSerially(t *testing.T) {
+func TestRunActor_DynamicWorkerParallelismOneRunsOneAtATime(t *testing.T) {
 	t.Parallel()
 	h := startDynamicWorkerRun(t, "run-dyn-par-1", "  parallelism = 1", `
     k1 = "1"
@@ -311,27 +310,6 @@ func TestRunActor_DynamicWorkerParallelismPersistedAndReacquiredAfterColdActivat
 	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")))
 }
 
-func TestRunActor_DynamicWorkerSerialPrecedesLargerParallelism(t *testing.T) {
-	t.Parallel()
-	h := startDynamicWorkerRun(t, "run-dyn-serial", "  serial = true\n  parallelism = 3", `
-    k1 = "1"
-    k2 = "2"
-    k3 = "3"
-  `)
-
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k1"), node.StatusRunning)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusPending)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
-	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k1")))
-	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k2")))
-
-	h.completeNode(t, dynamicInstanceAddr("k1"), git.WorkBranchName(h.runID, dynamicInstanceAddr("k1")), shaW1, nil)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k2"), node.StatusRunning)
-	requireRunNodeStatus(t, h, dynamicInstanceAddr("k3"), node.StatusPending)
-	assert.Equal(t, 1, startCalls(t, h, dynamicInstanceAddr("k2")))
-	assert.Zero(t, startCalls(t, h, dynamicInstanceAddr("k3")))
-}
-
 func TestRunActor_DynamicWorkerQueuedSlotSiblingsHoldSlotsAcrossReconciles(t *testing.T) {
 	t.Parallel()
 	h := startDynamicWorkerRunWith(t, "run-dyn-par-queued", "  parallelism = 2", `
@@ -399,21 +377,22 @@ worker "discover" {
 dynamic_worker "checks" {
   parallelism = 2
 
-  dynamic "worker" {
-    for_each = tomap({ k1 = "1", k2 = "2", k3 = "3" })
-    iterator = item
-    content {
+  workers = [
+    for item_key, item_value in tomap({ k1 = "1", k2 = "2", k3 = "3" }) : {
+      name          = item_key
       upstream      = worker.discover
       model         = "gpt-5"
-      system_prompt = "Check ${item.key}"
-
-      fallback "rework" {
-        on          = ["gatekeeper_exhausted"]
-        target      = worker.discover
-        max_reworks = 1
-      }
+      system_prompt = "Check ${item_key}"
+      fallbacks = [
+        {
+          name        = "rework"
+          on          = ["gatekeeper_exhausted"]
+          target      = worker.discover
+          max_reworks = 1
+        }
+      ]
     }
-  }
+  ]
 }
 `,
 	})

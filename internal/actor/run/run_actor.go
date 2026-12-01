@@ -3457,8 +3457,37 @@ func resetWorkerRecordForCascade(rec *nodeStateRecord, clearBase bool) {
 	rec.ErrorMessage = ""
 }
 
-func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string, error) {
-	var found *plan.NodeSpec
+// dynamicWorkerElementWithFallback returns the first workers element whose fallbacks list
+// declares fbName.
+func dynamicWorkerElementWithFallback(workers cty.Value, fbName string) (cty.Value, bool) {
+	if workers == cty.NilVal {
+		return cty.NilVal, false
+	}
+	unmarked, _ := workers.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
+		return cty.NilVal, false
+	}
+	for it := unmarked.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		if elem == cty.NilVal || !elem.Type().IsObjectType() || !elem.Type().HasAttribute("fallbacks") {
+			continue
+		}
+		fbs := elem.GetAttr("fallbacks")
+		fbsUnmarked, _ := fbs.UnmarkDeep()
+		if fbsUnmarked == cty.NilVal || fbsUnmarked.IsNull() || !fbsUnmarked.IsKnown() || !fbsUnmarked.CanIterateElements() {
+			continue
+		}
+		for fbIt := fbsUnmarked.ElementIterator(); fbIt.Next(); {
+			_, fbElem := fbIt.Element()
+			if readCtyStringAttr(fbElem, "name") == fbName {
+				return elem, true
+			}
+		}
+	}
+	return cty.NilVal, false
+}
+
+func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string, error) {	var found *plan.NodeSpec
 	var search func(p *plan.Plan, prefix string)
 	search = func(p *plan.Plan, prefix string) {
 		if p == nil || found != nil {
@@ -3481,8 +3510,14 @@ func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string,
 		return 0, "", fmt.Errorf("worker node %q not found in plan", nodeCanon)
 	}
 	cfgVal := found.Config
-	if found.Kind == "dynamic_worker" && cfgVal.Type().IsObjectType() && cfgVal.Type().HasAttribute("content") {
-		cfgVal = cfgVal.GetAttr("content")
+	if found.Kind == "dynamic_worker" && cfgVal.Type().IsObjectType() && cfgVal.Type().HasAttribute("workers") {
+		// Fallbacks live inside each workers element, so search the element objects; the
+		// first element that declares the requested fallback wins.
+		elem, ok := dynamicWorkerElementWithFallback(cfgVal.GetAttr("workers"), fbName)
+		if !ok {
+			return 0, "", fmt.Errorf("node %q has no fallback %q", nodeCanon, fbName)
+		}
+		cfgVal = elem
 	}
 	if cfgVal == cty.NilVal || !cfgVal.Type().IsObjectType() || !cfgVal.Type().HasAttribute("fallbacks") {
 		return 0, "", fmt.Errorf("node %q has no fallback %q", nodeCanon, fbName)
