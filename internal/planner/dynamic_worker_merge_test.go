@@ -205,10 +205,9 @@ dynamic_worker "verify" {
 harness "local" {}
 `+baseDynamic)
 	cfg0 := newTestPlanner(t, dir0, nil)
-	loaded0, diags0, err := config.LoadDirectoryContext(context.Background(), dir0)
-	require.NoError(t, err)
-	require.False(t, diags0.HasErrors())
-	require.Error(t, cfg0.Init(loaded0.Blocks))
+	initPlanner(t, cfg0, dir0)
+	// Singleton inheritance is resolved per workers element, so it fails during Plan.
+	require.Error(t, cfg0.RunPlan())
 
 	// 2 sandboxes without explicit sandbox fails.
 	dir2 := t.TempDir()
@@ -224,10 +223,8 @@ sandbox "b" {
 harness "local" {}
 `+baseDynamic)
 	cfg2 := newTestPlanner(t, dir2, nil)
-	loaded2, diags2, err := config.LoadDirectoryContext(context.Background(), dir2)
-	require.NoError(t, err)
-	require.False(t, diags2.HasErrors(), diags2.Error())
-	require.Error(t, cfg2.Init(loaded2.Blocks))
+	initPlanner(t, cfg2, dir2)
+	require.Error(t, cfg2.RunPlan())
 
 	// 0 harnesses fails.
 	dirNoHarness := t.TempDir()
@@ -238,10 +235,8 @@ sandbox "a" {
 }
 `+baseDynamic)
 	cfgNH := newTestPlanner(t, dirNoHarness, nil)
-	loadedNH, diagsNH, err := config.LoadDirectoryContext(context.Background(), dirNoHarness)
-	require.NoError(t, err)
-	require.False(t, diagsNH.HasErrors(), diagsNH.Error())
-	require.Error(t, cfgNH.Init(loadedNH.Blocks))
+	initPlanner(t, cfgNH, dirNoHarness)
+	require.Error(t, cfgNH.RunPlan())
 
 	// 2 model_providers without explicit model_provider fails.
 	dir2MP := t.TempDir()
@@ -261,10 +256,8 @@ model_provider "p2" {
 }
 `+baseDynamic)
 	cfg2MP := newTestPlanner(t, dir2MP, nil)
-	loaded2MP, diags2MP, err := config.LoadDirectoryContext(context.Background(), dir2MP)
-	require.NoError(t, err)
-	require.False(t, diags2MP.HasErrors(), diags2MP.Error())
-	require.Error(t, cfg2MP.Init(loaded2MP.Blocks))
+	initPlanner(t, cfg2MP, dir2MP)
+	require.Error(t, cfg2MP.RunPlan())
 
 	// Explicit model_provider = null inside content exempts singleton model_provider injection.
 	dirNullMP := t.TempDir()
@@ -657,9 +650,10 @@ dynamic_worker "verify" {
 }
 `)
 	badFBCfg := newTestPlanner(t, badFBDir, nil)
-	initPlanner(t, badFBCfg, badFBDir)
-	// Fallback ancestor validity is decided during Plan, where the DAG is known.
-	require.Error(t, badFBCfg.RunPlan())
+	loadedFB, diagsFB, err := config.LoadDirectoryContext(context.Background(), badFBDir)
+	require.NoError(t, err)
+	require.False(t, diagsFB.HasErrors(), diagsFB.Error())
+	require.Error(t, badFBCfg.Init(loadedFB.Blocks))
 }
 
 func TestMergeTargetBranchDependsOnPreserveAndSameNameDynamicImport(t *testing.T) {

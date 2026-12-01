@@ -370,7 +370,6 @@ func injectDynamicWorkerModuleDefaults(block *golden.HclBlock, resolver moduleDe
 	// Only singletons declared in this module produce edges: inherited ones are evaluated by
 	// an ancestor module and are therefore already available, and referring to them by their
 	// local address would be an invalid `depends_on` entry.
-	consumerAddr := resolver.canonicalAddr("dynamic_worker." + block.Labels[1])
 	var candidates []hcl.Traversal
 	addCandidate := func(kind string, localNames []string) {
 		if len(localNames) != 1 {
@@ -383,7 +382,8 @@ func injectDynamicWorkerModuleDefaults(block *golden.HclBlock, resolver moduleDe
 			hcl.TraverseAttr{Name: localNames[0], SrcRange: block.TypeRange},
 		})
 	}
-	_ = consumerAddr	addCandidate("sandbox", resolver.local.Sandboxes)	addCandidate("harness", resolver.local.Harnesses)
+	addCandidate("sandbox", resolver.local.Sandboxes)
+	addCandidate("harness", resolver.local.Harnesses)
 	addCandidate("model_provider", resolver.local.ModelProviders)
 	if len(candidates) == 0 {
 		return block, nil

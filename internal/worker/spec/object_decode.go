@@ -247,7 +247,7 @@ func EvalWorkerList(ctx *hcl.EvalContext, expr hcl.Expression, defaults Inherite
 		return nil, raw, nil
 	}
 
-	locals, err := collectWorkerListLocals(list, scope)
+	locals, err := collectWorkerListLocals(list, defaults, scope)
 	if err != nil {
 		return nil, cty.NilVal, err
 	}
@@ -281,7 +281,7 @@ type workerListLocals struct {
 // collectWorkerListLocals reads the artifacts/imports/sandbox members of every element
 // straight from the evaluated list value. The elements are not decoded here, so a prompt
 // that interpolates artifact() paths still resolves before the worker decoder runs.
-func collectWorkerListLocals(listVal cty.Value, scope string) (workerListLocals, error) {
+func collectWorkerListLocals(listVal cty.Value, defaults InheritedWorkerDefaults, scope string) (workerListLocals, error) {
 	locals := workerListLocals{
 		artifacts:   map[string]Artifact{},
 		imports:     map[string]cty.Value{},
@@ -294,7 +294,14 @@ func collectWorkerListLocals(listVal cty.Value, scope string) (workerListLocals,
 			continue
 		}
 		attrs := value.AsValueMap()
-		if sandbox, ok := attrs["sandbox"]; ok && !SandboxRuntimeIsHost(sandbox) {
+		sandbox := defaults.Sandbox
+		if explicit, ok := attrs["sandbox"]; ok {
+			unmarked, _ := explicit.UnmarkDeep()
+			if unmarked != cty.NilVal && !unmarked.IsNull() {
+				sandbox = explicit
+			}
+		}
+		if sandbox != cty.NilVal && !SandboxRuntimeIsHost(sandbox) {
 			locals.hostSandbox = false
 		}
 		if err := collectElementArtifacts(attrs["artifacts"], &locals, scope); err != nil {

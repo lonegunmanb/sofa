@@ -266,20 +266,18 @@ worker "discover" {
 }
 
 dynamic_worker "verify" {
-  dynamic "worker" {
-    for_each = jsondecodewithtype(
+  workers = [
+    for key, prompt in jsondecodewithtype(
       worker.discover.result,
       object({ checks = map(string) })
-    ).checks
-    iterator = check
-
-    content {
-      upstream  = worker.discover
+    ).checks : {
+      name          = key
+      upstream      = worker.discover
       model         = "test-model"
       system_prompt = "verify"
-      prompt        = "Check ${check.key}: ${check.value}"
+      prompt        = "Check ${key}: ${prompt}"
     }
-  }
+  ]
 }
 
 merge "integrate" {

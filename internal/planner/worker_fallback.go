@@ -209,6 +209,14 @@ func staticFallbackTarget(expr hcl.Expression) (string, bool) {
 }
 
 func staticObjectKey(expr hcl.Expression) (string, bool) {
+	if wrapper, ok := expr.(*hclsyntax.ObjectConsKeyExpr); ok {
+		if traversal, isTraversal := wrapper.Wrapped.(*hclsyntax.ScopeTraversalExpr); isTraversal && len(traversal.Traversal) == 1 {
+			if root, isRoot := traversal.Traversal[0].(hcl.TraverseRoot); isRoot {
+				return root.Name, true
+			}
+		}
+		expr = wrapper.Wrapped
+	}
 	literal, ok := expr.(*hclsyntax.LiteralValueExpr)
 	if !ok || !literal.Val.Type().Equals(cty.String) || literal.Val.IsNull() || !literal.Val.IsKnown() {
 		return "", false
