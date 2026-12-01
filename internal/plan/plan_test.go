@@ -135,6 +135,18 @@ func TestPlanInvariantsAndDefensiveCloning(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "declared more than once")
 
+	actionPlan, err := plan.New(plan.Args{
+		Nodes: []plan.NodeSpec{
+			{
+				Address: "action.git_push.push",
+				Kind:    "action",
+				Config:  cty.ObjectVal(map[string]cty.Value{"type": cty.StringVal("git_push")}),
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "action", actionPlan.Nodes()[0].Kind)
+
 	_, err = plan.New(plan.Args{
 		Nodes: []plan.NodeSpec{
 			{Address: "unknown.a", Kind: "bogus", Config: cty.EmptyObjectVal},
@@ -453,6 +465,15 @@ func TestDisplayStripsInternalExprFieldsByKindWithoutDroppingUserAttrs(t *testin
 					},
 				},
 			},
+			{
+				Address: "action.git_push.push",
+				Kind:    "action",
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"type":        cty.StringVal("git_push"),
+					"config_expr": cty.StringVal("config {\n  from = \"leak-action-config\"\n}"),
+					"tool_id":     cty.StringVal("keep-action-attr"),
+				}),
+			},
 		},
 	})
 	require.NoError(t, err)
@@ -461,7 +482,9 @@ func TestDisplayStripsInternalExprFieldsByKindWithoutDroppingUserAttrs(t *testin
 	require.NoError(t, err)
 	assert.Contains(t, displayed, "keep-harness-option")
 	assert.Contains(t, displayed, "keep-module-input")
+	assert.Contains(t, displayed, "keep-action-attr")
 	assert.NotContains(t, displayed, "leak-me")
+	assert.NotContains(t, displayed, "leak-action-config")
 }
 
 func TestSaveAndLoadArchiveDeterministicAndCrossDirectory(t *testing.T) {

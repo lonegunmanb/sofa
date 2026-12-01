@@ -13,6 +13,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
+	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
 	"github.com/lonegunmanb/sofa/internal/harness"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcpspec "github.com/lonegunmanb/sofa/internal/mcp/spec"
@@ -95,6 +96,9 @@ func (c *SofaConfig) exportPlan(opts ExportOptions, deferredValidations map[stri
 				return nil, fmt.Errorf("export %s: %w", addr, err)
 			}
 			tools[ts.ID] = ts
+		case actionspec.PlannedBlock:
+			exportedAddrs[addr] = struct{}{}
+			nodeBlocks = append(nodeBlocks, b)
 		}
 	}
 
@@ -335,6 +339,15 @@ func (c *SofaConfig) exportNode(
 				DeferredValidations: mp.DeferredValidations,
 			},
 			Origin: origin,
+		}, nil
+	case actionspec.PlannedBlock:
+		return plan.NodeSpec{
+			Address:          addr,
+			CanonicalAddress: canonical,
+			Kind:             "action",
+			Dependencies:     deps,
+			Config:           encodeActionConfig(b.ActionConfig(), blockEachValue(b)),
+			Origin:           origin,
 		}, nil
 	default:
 		return plan.NodeSpec{}, fmt.Errorf("unsupported block type %T", block)
@@ -882,6 +895,30 @@ func ctyUpstreamVal(upstream cty.Value) cty.Value {
 		return cty.NullVal(cty.DynamicPseudoType)
 	}
 	return upstream
+}
+
+func encodeActionConfig(cfg actionspec.ActionConfig, eachVal cty.Value) cty.Value {
+	if eachVal == cty.NilVal {
+		eachVal = cty.NullVal(cty.EmptyObject)
+	}
+	sandboxVal := cfg.Sandbox
+	if sandboxVal == cty.NilVal {
+		sandboxVal = cty.NullVal(cty.EmptyObject)
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"type":                cty.StringVal(cfg.Type),
+		"name":                cty.StringVal(cfg.Name),
+		"timeout_nanoseconds": optionalDurationPtrVal(cfg.Timeout),
+		"timeout_raw":         cty.StringVal(cfg.TimeoutRaw),
+		"env_refs":            stringMapVal(cfg.EnvRefs),
+		"tool_id":             cty.StringVal(cfg.ToolID),
+		"sandbox":             sandboxVal,
+		"has_retry":           cty.BoolVal(cfg.HasRetry),
+		"retry":               encodeRetryOverride(cfg.Retry),
+		"has_config":          cty.BoolVal(cfg.HasConfig),
+		"config_expr":         cty.StringVal(cfg.ConfigExpr),
+		"each":                eachVal,
+	})
 }
 
 func encodeMergeConfig(cfg mergespec.Config, eachVal cty.Value) cty.Value {

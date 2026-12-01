@@ -12,6 +12,7 @@ import (
 	"github.com/hashicorp/hcl/v2/ext/typeexpr"
 	"github.com/lonegunmanb/go-defaults"
 	"github.com/lonegunmanb/golden"
+	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
 	"github.com/lonegunmanb/sofa/internal/config"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcpspec "github.com/lonegunmanb/sofa/internal/mcp/spec"
@@ -75,6 +76,7 @@ func RegisterBlocks() {
 		golden.RegisterBlock(&workerspec.DynamicWorkerBlock{})
 		golden.RegisterBlock(&mergespec.MergeBlock{})
 		golden.RegisterBlock(&modulespec.ModuleBlock{})
+		actionspec.Register()
 	})
 }
 
