@@ -15,7 +15,10 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 )
 
-const defaultMaxTurnsSafetyLimit = 1000
+const (
+	defaultMaxTurnsSafetyLimit = 1000
+	defaultSessionCloseTimeout = 10 * time.Second
+)
 
 // WorkSessionConfig configures a single Work session execution loop.
 type WorkSessionConfig struct {
@@ -44,6 +47,9 @@ type WorkSessionConfig struct {
 	Model       string
 	Sleep       func(ctx context.Context, d time.Duration) error
 	Jitter      func(d time.Duration) time.Duration
+	// SessionCloseTimeout bounds the deferred session Close at the end of the phase.
+	// Values <= 0 fall back to defaultSessionCloseTimeout.
+	SessionCloseTimeout time.Duration
 }
 
 // WorkResult summarizes the completed Work phase outcome, diaries, and quota state.
@@ -79,6 +85,9 @@ type QCSessionConfig struct {
 	Model       string
 	Sleep       func(ctx context.Context, d time.Duration) error
 	Jitter      func(d time.Duration) time.Duration
+	// SessionCloseTimeout bounds the deferred session Close at the end of the phase.
+	// Values <= 0 fall back to defaultSessionCloseTimeout.
+	SessionCloseTimeout time.Duration
 }
 
 // QCResult summarizes the completed QC phase verdict and ledger state.
@@ -151,9 +160,8 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 	sessionMu.Lock()
 	activeSession = sess
 	sessionMu.Unlock()
-	defer func() {
-		_ = sess.Close(context.Background())
-	}()
+	emit := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model)
+	defer closeSessionBounded(sess, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
@@ -173,7 +181,7 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		MaxTurns:            maxTurns,
 		StallTimeout:        cfg.StallTimeout,
 		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model),
+		OnEvent:             emit,
 		AllowHumanPause:     true,
 		HasCustomTerminate:  hasTerminate,
 		IsQC:                false,
@@ -255,9 +263,8 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 	sessionMu.Lock()
 	activeSession = sess
 	sessionMu.Unlock()
-	defer func() {
-		_ = sess.Close(context.Background())
-	}()
+	emit := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model)
+	defer closeSessionBounded(sess, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
@@ -277,7 +284,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 		MaxTurns:            maxTurns,
 		StallTimeout:        cfg.StallTimeout,
 		CheckInterval:       cfg.WatchdogCheckInterval,
-		OnEvent:             stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model),
+		OnEvent:             emit,
 		AllowHumanPause:     false,
 		IsQC:                true,
 	})
@@ -447,6 +454,50 @@ func stampSessionEvent(fn func(runtime.Event), role string, round int, sessionID
 		ev.Model = model
 		fn(ev)
 	}
+}
+
+// closeSessionBounded closes sess with a hard deadline so a wedged harness can never block the
+// phase from returning. The Close call runs in its own goroutine because a blocking gRPC client or
+// mock may ignore context cancellation entirely; the caller only waits until the deadline. A
+// timeout or close error is reported through onEvent as a single warning event and never overwrites
+// an already-successful phase result.
+func closeSessionBounded(sess runtime.Session, timeout time.Duration, onEvent func(runtime.Event), role string, round int, model string) {
+	if sess == nil {
+		return
+	}
+	effective := timeout
+	if effective <= 0 {
+		effective = defaultSessionCloseTimeout
+	}
+	closeCtx, cancel := context.WithTimeout(context.Background(), effective)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() {
+		done <- sess.Close(closeCtx)
+	}()
+
+	select {
+	case err := <-done:
+		if err != nil {
+			emitSessionWarning(onEvent, role, round, model, fmt.Sprintf("session close failed: %v", err))
+		}
+	case <-closeCtx.Done():
+		emitSessionWarning(onEvent, role, round, model, fmt.Sprintf("session close timed out after %s: %v", effective, closeCtx.Err()))
+	}
+}
+
+func emitSessionWarning(onEvent func(runtime.Event), role string, round int, model, text string) {
+	if onEvent == nil {
+		return
+	}
+	onEvent(runtime.Event{
+		Kind:        runtime.EventSessionWarning,
+		SessionRole: role,
+		Round:       round,
+		Model:       model,
+		Text:        text,
+	})
 }
 
 func runOneTurn(ctx context.Context, p turnLoopParams, prompt string) error {
