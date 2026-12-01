@@ -405,6 +405,12 @@ func (g *fakeGitAdapter) BranchContainsSHA(_ context.Context, repoURL, remoteBra
 	sha := g.branchSHAs[repoURL+"\x00"+remoteBranch]
 	return sha, sha != "" && sha == targetSHA, nil
 }
+func (g *fakeGitAdapter) SquashCommitsSinceBase(_ context.Context, _, baseSHA, headSHA, _ string) (string, bool, error) {
+	if baseSHA == headSHA {
+		return baseSHA, false, nil
+	}
+	return headSHA, true, nil
+}
 func (g *fakeGitAdapter) DeleteRemoteBranch(_ context.Context, repoURL, remoteBranch string, _ git.AuthConfig) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()

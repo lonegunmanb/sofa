@@ -35,11 +35,12 @@ import (
 )
 
 const (
-	shaBase   = "0000000000000000000000000000000000000001"
-	shaCkpt1  = "1111111111111111111111111111111111111111"
-	shaCkpt2  = "2222222222222222222222222222222222222222"
-	shaCkpt3  = "3333333333333333333333333333333333333333"
-	shaRebase = "4444444444444444444444444444444444444444"
+	shaBase     = "0000000000000000000000000000000000000001"
+	shaCkpt1    = "1111111111111111111111111111111111111111"
+	shaCkpt2    = "2222222222222222222222222222222222222222"
+	shaCkpt3    = "3333333333333333333333333333333333333333"
+	shaRebase   = "4444444444444444444444444444444444444444"
+	shaSquashed = "5555555555555555555555555555555555555555"
 )
 
 type fakeGitAdapter struct {
@@ -56,6 +57,10 @@ type fakeGitAdapter struct {
 	rebaseOutcomes []git.RebaseOutcome
 	rebaseErr      error
 	pushErr        error
+	squashCalls    []squashCall
+	squashSHA      string
+	squashed       bool
+	squashErr      error
 	onPrepare      func(destDir string)
 
 	// Nesting surface (044): the trusted-repo dual-directory helpers. Every call records its
@@ -148,6 +153,21 @@ type pushedCommitCall struct {
 	branch   string
 	sha      string
 	leaseSHA string
+}
+
+// squashCall records one SquashCommitsSinceBase invocation.
+type squashCall struct {
+	workspaceDir string
+	baseSHA      string
+	headSHA      string
+	message      string
+}
+
+// squashSnapshot returns the recorded squash calls under the adapter lock.
+func (f *fakeGitAdapter) squashSnapshot() []squashCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]squashCall(nil), f.squashCalls...)
 }
 
 func newFakeGitAdapter(baseSHA string) *fakeGitAdapter {
@@ -265,6 +285,27 @@ func (f *fakeGitAdapter) PushCommit(_ context.Context, _, _, remoteBranch, commi
 	}
 	f.branchContains[remoteBranch][commitSHA] = true
 	return nil
+}
+
+// SquashCommitsSinceBase records the plumbing squash request. When squashSHA is scripted the
+// adapter returns it; otherwise it echoes headSHA so unrelated publication assertions keep their
+// historical SHAs.
+func (f *fakeGitAdapter) SquashCommitsSinceBase(_ context.Context, workspaceDir, baseSHA, headSHA, message string) (string, bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.squashCalls = append(f.squashCalls, squashCall{
+		workspaceDir: workspaceDir,
+		baseSHA:      baseSHA,
+		headSHA:      headSHA,
+		message:      message,
+	})
+	if f.squashErr != nil {
+		return "", false, f.squashErr
+	}
+	if f.squashSHA != "" {
+		return f.squashSHA, f.squashed, nil
+	}
+	return headSHA, true, nil
 }
 
 func (f *fakeGitAdapter) BranchContainsSHA(_ context.Context, _, remoteBranch, targetSHA string, _ git.AuthConfig) (string, bool, error) {
@@ -1271,6 +1312,8 @@ func TestWorkerRunnerHumanApprovalVersionBindingAndResume(t *testing.T) {
 	require.Empty(t, fakeGit.pushedCommits)
 
 	// (c) Resume at epoch 3 with EXACT matching (CommitSHA, ArtifactIDs) -> publishes without re-running LLM and clears PendingPublication!
+	fakeGit.squashSHA = shaSquashed
+	fakeGit.squashed = true
 	require.NoError(t, cp.AdvanceEpoch(3))
 	require.NoError(t, cp.SetApproval(runner.ApprovalRecord{
 		Approved:    true,
@@ -1282,10 +1325,22 @@ func TestWorkerRunnerHumanApprovalVersionBindingAndResume(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, runner.StatusSucceeded, out3.Status)
 	require.Equal(t, git.WorkBranchName(runID, nodeAddr), out3.WorkBranch)
-	require.Equal(t, shaCkpt1, out3.CommitSHA)
+	// The human approval stays version-bound to the final checkpoint SHA, while only the single
+	// squashed commit is published to work_branch.
+	require.Equal(t, shaSquashed, out3.CommitSHA)
+	require.NotEqual(t, shaCkpt1, out3.CommitSHA)
 	require.Equal(t, 1, launchCount)
 	require.Len(t, fakeGit.pushedCommits, 1)
-	require.Equal(t, shaCkpt1, fakeGit.pushedCommits[0].sha)
+	require.Equal(t, shaSquashed, fakeGit.pushedCommits[0].sha)
+	squashCalls := fakeGit.squashSnapshot()
+	require.Len(t, squashCalls, 1)
+	require.NotEmpty(t, squashCalls[0].workspaceDir)
+	require.Equal(t, shaBase, squashCalls[0].baseSHA)
+	require.Equal(t, shaCkpt1, squashCalls[0].headSHA)
+	require.Equal(t,
+		runner.FormatSquashCommitMessageForTest(runID, nodeAddr, 3, shaBase, shaCkpt1),
+		squashCalls[0].message,
+	)
 	clearedPending, err := cp.LoadPendingPublication(ctx)
 	require.NoError(t, err)
 	require.Nil(t, clearedPending)
@@ -1353,6 +1408,152 @@ func TestWorkerRunnerHumanApprovalVersionBindingAndResume(t *testing.T) {
 	clearedAfterFB, err := cp.LoadPendingPublication(ctx)
 	require.NoError(t, err)
 	require.Nil(t, clearedAfterFB)
+}
+
+func TestFormatSquashCommitMessage(t *testing.T) {
+	got := runner.FormatSquashCommitMessageForTest("run-095", "worker.impl", 7, shaBase, shaCkpt3)
+	want := "sofa: worker.impl\n\n" +
+		"Run-ID: run-095\n" +
+		"Node: worker.impl\n" +
+		"Epoch: 7\n" +
+		"Base-SHA: " + shaBase + "\n" +
+		"Source-Head-SHA: " + shaCkpt3 + "\n"
+	require.Equal(t, want, got)
+	require.True(t, strings.HasSuffix(got, "\n"))
+	require.False(t, strings.HasSuffix(got, "\n\n"))
+	require.Contains(t, got, "Source-Head-SHA: "+shaCkpt3)
+	require.NotContains(t, got, "sofa(ckpt)")
+}
+
+// newCheckpointingPublishRig builds a runner whose single Work turn performs checkpointCount
+// sofa_checkpoint calls before completing, so the final verified checkpoint is the
+// (checkpointCount+1)-th commit consumed from nextCommitSHAs.
+type publishRig struct {
+	r      *runner.WorkerRunner
+	fake   *fakeGitAdapter
+	ledger *git.Ledger
+}
+
+func newCheckpointingPublishRig(t *testing.T, ownerNode string) *publishRig {
+	t.Helper()
+	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	artSvc := artifact.NewService(blobStore, artifact.ServiceOptions{})
+	ledger := git.NewLedger(git.SourceRef{URL: "https://github.com/acme/repo.git", Branch: "main"})
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+		InitialEpoch: 1, Ledger: ledger, OwnerNode: ownerNode,
+	})
+	require.NoError(t, err)
+	fakeGit := newFakeGitAdapter(shaBase)
+	launcher := &scriptedSessionLauncher{
+		openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+			func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+					return &scriptedSession{id: "work-squash", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+						for i := 0; i < 2; i++ {
+							invokeToolMustOK(t, cfg, session.ToolSofaCheckpoint, map[string]any{
+								"completed":  []string{"checkpoint-" + string(rune('a'+i))},
+								"next_steps": []string{"continue-" + string(rune('a'+i))},
+							})
+						}
+						invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
+						return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+					}}, nil
+				}}
+			},
+		},
+	}
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane: cp, GitAdapter: fakeGit, BlobStore: blobStore, ArtifactSvc: artSvc,
+		SandboxEngine: &mockSandboxEngine{}, SessionLauncher: launcher,
+	})
+	require.NoError(t, err)
+	return &publishRig{r: r, fake: fakeGit, ledger: ledger}
+}
+
+func newPublishRequest(runID, nodeAddr string) runner.NodeExecutionRequest {
+	return runner.NodeExecutionRequest{
+		RunID: runID, NodeAddr: nodeAddr, Epoch: 1,
+		RepoURL: "https://github.com/acme/repo.git", BasedSource: "main",
+		Sandboxes: testSandboxes(), Harnesses: testHarnesses(), ModelProviders: testProviders(),
+		Worker: workerspec.Config{
+			Sandbox: baseSandboxRef("work"), Harness: baseHarnessRef("copilot"),
+			Model: "gpt-5", SystemPrompt: cty.StringVal("sys"), Prompt: cty.StringVal("go"),
+		},
+	}
+}
+
+func TestWorkerRunner_PublishSquashesCheckpointsBeforePush(t *testing.T) {
+	ctx := context.Background()
+	const runID, nodeAddr = "run-squash", "worker.impl"
+	rig := newCheckpointingPublishRig(t, nodeAddr)
+	r, fakeGit := rig.r, rig.fake
+	fakeGit.nextCommitSHAs = []string{shaCkpt1, shaCkpt2, shaCkpt3}
+	fakeGit.squashSHA = shaSquashed
+	fakeGit.squashed = true
+
+	out, err := r.Run(ctx, newPublishRequest(runID, nodeAddr))
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusSucceeded, out.Status, out.FailureReason)
+	require.Equal(t, shaSquashed, out.CommitSHA)
+
+	calls := fakeGit.squashSnapshot()
+	require.Len(t, calls, 1)
+	require.NotEmpty(t, calls[0].workspaceDir)
+	require.Equal(t, shaBase, calls[0].baseSHA)
+	require.Equal(t, shaCkpt3, calls[0].headSHA)
+	require.Equal(t, "sofa: worker.impl\n\nRun-ID: run-squash\nNode: worker.impl\nEpoch: 1\nBase-SHA: "+shaBase+"\nSource-Head-SHA: "+shaCkpt3+"\n", calls[0].message)
+
+	require.Len(t, fakeGit.pushedCommits, 1)
+	require.Equal(t, git.WorkBranchName(runID, nodeAddr), fakeGit.pushedCommits[0].branch)
+	require.Equal(t, shaSquashed, fakeGit.pushedCommits[0].sha)
+	require.NotEqual(t, shaCkpt3, fakeGit.pushedCommits[0].sha)
+}
+
+func TestWorkerRunner_PublishZeroChangeWorkerReturnsBaseSHA(t *testing.T) {
+	ctx := context.Background()
+	const runID, nodeAddr = "run-noop", "worker.plan"
+	rig := newCheckpointingPublishRig(t, nodeAddr)
+	r, fakeGit := rig.r, rig.fake
+	// A read-only worker produces no new commits: every checkpoint save echoes baseSHA.
+	fakeGit.nextCommitSHAs = []string{shaBase, shaBase, shaBase}
+	fakeGit.squashSHA = shaBase
+	fakeGit.squashed = false
+
+	out, err := r.Run(ctx, newPublishRequest(runID, nodeAddr))
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusSucceeded, out.Status, out.FailureReason)
+	require.Equal(t, shaBase, out.CommitSHA)
+
+	calls := fakeGit.squashSnapshot()
+	require.Len(t, calls, 1)
+	require.Equal(t, shaBase, calls[0].baseSHA)
+	require.Equal(t, shaBase, calls[0].headSHA)
+	// No synthetic commit: the pre-existing read-only publish path is preserved verbatim, so any
+	// push (when the branch tip is unknown) targets the unchanged base SHA.
+	for _, push := range fakeGit.pushedCommits {
+		require.Equal(t, shaBase, push.sha, "zero-change workers must not publish a synthetic commit")
+	}
+}
+
+func TestWorkerRunner_PublishFailsClosedWhenSquashErrors(t *testing.T) {
+	ctx := context.Background()
+	const runID, nodeAddr = "run-squash-err", "worker.impl"
+	rig := newCheckpointingPublishRig(t, nodeAddr)
+	r, fakeGit, ledger := rig.r, rig.fake, rig.ledger
+	fakeGit.nextCommitSHAs = []string{shaCkpt1, shaCkpt2, shaCkpt3}
+	fakeGit.squashErr = errors.New("commit-tree failed")
+
+	out, err := r.Run(ctx, newPublishRequest(runID, nodeAddr))
+	require.Error(t, err)
+	require.Equal(t, runner.StatusFailed, out.Status)
+	require.Contains(t, out.FailureReason, "commit-tree failed")
+	require.Len(t, fakeGit.squashSnapshot(), 1)
+	require.Empty(t, fakeGit.pushedCommits)
+	require.Empty(t, fakeGit.branchTips[git.WorkBranchName(runID, nodeAddr)])
+	for _, entry := range ledger.Entries() {
+		require.NotEqual(t, git.WorkBranchName(runID, nodeAddr), entry.Branch, "work_branch must not be registered when the squash fails")
+	}
 }
 
 func TestWorkerRunnerFallbacksAndDecisionPause(t *testing.T) {

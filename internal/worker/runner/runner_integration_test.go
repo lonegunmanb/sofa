@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -43,6 +44,47 @@ func runGitCLI(t *testing.T, dir string, args ...string) string {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "git %v failed: %s", args, string(out))
 	return strings.TrimSpace(string(out))
+}
+
+// requireSquashedWorkBranchPublish pins the post-QC publication invariant against a real remote:
+// work_branch carries exactly ONE commit on top of base_sha, whose tree is byte-identical to the raw
+// checkpoint head recorded in the deterministic squash message, while the epoch checkpoint branch
+// keeps the immutable multi-commit chain it was pushed with.
+func requireSquashedWorkBranchPublish(t *testing.T, bareDir, runID, nodeAddr string, epoch uint64, baseSHA, publishSHA string) {
+	t.Helper()
+	gitDir := "--git-dir=" + bareDir
+	require.Equal(t, "1", runGitCLI(t, "", gitDir, "rev-list", "--count", baseSHA+".."+publishSHA),
+		"work_branch must publish exactly one squashed commit on top of base_sha")
+
+	body := runGitCLI(t, "", gitDir, "log", "-1", "--format=%B", publishSHA)
+	assert.Contains(t, body, "sofa: "+nodeAddr, "the published commit must carry the deterministic subject")
+	assert.Contains(t, body, "Base-SHA: "+baseSHA)
+	assert.NotContains(t, body, "sofa(ckpt)", "publication must never reuse the checkpoint message prefix")
+
+	var sourceHead string
+	for _, line := range strings.Split(body, "\n") {
+		if after, ok := strings.CutPrefix(line, "Source-Head-SHA: "); ok {
+			sourceHead = strings.TrimSpace(after)
+		}
+	}
+	require.True(t, git.IsValidCommitSHA(sourceHead), "the published commit must record Source-Head-SHA, body %q", body)
+	require.Equal(t, runGitCLI(t, "", gitDir, "rev-parse", sourceHead+"^{tree}"),
+		runGitCLI(t, "", gitDir, "rev-parse", publishSHA+"^{tree}"),
+		"the squashed tree must equal the final checkpoint tree")
+
+	ckptBranch := git.CheckpointBranchName(runID, nodeAddr, epoch)
+	if runGitCLI(t, "", gitDir, "for-each-ref", "--format=%(refname)", "refs/heads/"+ckptBranch) == "" {
+		t.Logf("checkpoint branch %s is no longer observable in %s; chain assertion skipped", ckptBranch, bareDir)
+		return
+	}
+	// The checkpoint branch is immutable: it keeps the raw, unsquashed head instead of being collapsed
+	// onto the published commit. Scenarios with several checkpoints are covered by the Tier 1 harness
+	// (three saveCheckpoint calls) and by TestCLIAdapter_SquashCommitsSinceBaseIntegration.
+	count, convErr := strconv.Atoi(runGitCLI(t, "", gitDir, "rev-list", "--count", baseSHA+".."+ckptBranch))
+	require.NoError(t, convErr)
+	assert.GreaterOrEqual(t, count, 1, "the checkpoint branch %s must retain its own commits", ckptBranch)
+	assert.NotEqual(t, runGitCLI(t, "", gitDir, "rev-parse", ckptBranch), publishSHA,
+		"publication must never rewrite the immutable checkpoint branch %s", ckptBranch)
 }
 
 func initBareRepoForRunner(t *testing.T) (bareDir, seedDir, baseSHA string) {
@@ -185,6 +227,7 @@ func TestWorkerRunnerEndToEndGitPodmanAndBlobStoreIntegration(t *testing.T) {
 	expectedBranch := git.WorkBranchName(runID, nodeAddr)
 	require.Equal(t, expectedBranch, outcome.WorkBranch)
 	require.NotEqual(t, baseSHA, outcome.CommitSHA)
+	requireSquashedWorkBranchPublish(t, bareDir, runID, nodeAddr, 1, baseSHA, outcome.CommitSHA)
 	require.Len(t, outcome.Artifacts, 1)
 	require.Equal(t, "report", outcome.Artifacts[0].Name)
 
@@ -222,6 +265,9 @@ func TestWorkerRunnerEndToEndGitPodmanAndBlobStoreIntegration(t *testing.T) {
 }
 
 func TestWorkerRunnerCrossEpochDivergedWorkBranchRepublishGitIntegration(t *testing.T) {
+	if _, lookErr := exec.LookPath("podman"); lookErr != nil {
+		t.Skip("podman is required for the diverged work_branch republish test: exec: \"podman\": executable file not found in $PATH")
+	}
 	ctx := context.Background()
 	bareDir, seedDir, baseSHA := initBareRepoForRunner(t)
 
@@ -291,6 +337,9 @@ func TestWorkerRunnerCrossEpochDivergedWorkBranchRepublishGitIntegration(t *test
 	out2 := runEpoch(2, m1SHA)
 	require.Equal(t, out1.WorkBranch, out2.WorkBranch)
 	require.NotEqual(t, out1.CommitSHA, out2.CommitSHA)
+	// Each epoch republishes a single squashed commit on top of that epoch's base.
+	requireSquashedWorkBranchPublish(t, bareDir, runID, nodeAddr, 1, baseSHA, out1.CommitSHA)
+	requireSquashedWorkBranchPublish(t, bareDir, runID, nodeAddr, 2, m1SHA, out2.CommitSHA)
 
 	// Verify real remote branch now points to out2.CommitSHA (descendant of m1SHA, diverged from out1.CommitSHA).
 	remoteTip, containsM1, err := gitAdapter.BranchContainsSHA(ctx, bareDir, out2.WorkBranch, m1SHA, git.AuthConfig{})
@@ -759,6 +808,7 @@ func TestWorkerRunnerHostRuntimeEndToEndIntegration(t *testing.T) {
 	expectedBranch := git.WorkBranchName(runID, nodeAddr)
 	require.Equal(t, expectedBranch, outcome.WorkBranch)
 	require.NotEqual(t, baseSHA, outcome.CommitSHA)
+	requireSquashedWorkBranchPublish(t, bareDir, runID, nodeAddr, 1, baseSHA, outcome.CommitSHA)
 
 	// QC really ran inside the shallow clone and never touched the main workspace.
 	require.NotEmpty(t, probe.clonePath, "QC must have run in a clone")
@@ -1281,6 +1331,7 @@ podman run --rm -v /workspace:/app:ro ` + nestingE2ENestedImage + ` sh -c 'git -
 	require.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
 	require.Equal(t, git.WorkBranchName(runID, nodeAddr), outcome.WorkBranch)
 	require.NotEqual(t, baseSHA, outcome.CommitSHA)
+	requireSquashedWorkBranchPublish(t, bareDir, runID, nodeAddr, 1, baseSHA, outcome.CommitSHA)
 
 	// A clean branch commit exists on the bare remote.
 	verifyWs := filepath.Join(t.TempDir(), "verify-nesting")

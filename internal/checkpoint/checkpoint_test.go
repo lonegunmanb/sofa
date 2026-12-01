@@ -140,6 +140,13 @@ func (f *fakeGitAdapter) BranchContainsSHA(_ context.Context, _, remoteBranch, t
 	return targetSHA, true, nil
 }
 
+func (f *fakeGitAdapter) SquashCommitsSinceBase(_ context.Context, _, baseSHA, headSHA, _ string) (string, bool, error) {
+	if baseSHA == headSHA {
+		return baseSHA, false, nil
+	}
+	return headSHA, true, nil
+}
+
 func (f *fakeGitAdapter) DeleteRemoteBranch(_ context.Context, _, _ string, _ git.AuthConfig) error {
 	return nil
 }

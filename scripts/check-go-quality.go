@@ -4,18 +4,33 @@
 // go test ./... -count=1 across Windows, macOS, and Linux (both host and
 // container sandboxes) without requiring POSIX sh or tripping on Windows
 // core.autocrlf CRLF checkouts or .sofa* runtime directories.
+//
+// The module-source policy (see specs/096-quality-gate-module-proxy-fallback) is
+// implemented in internal/gatequality so that it is covered by `go test ./...`;
+// this file only wires it in. It affects which proxy the child `go` commands use
+// and never their pass/fail verdict.
 package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"go/format"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
+
+	"github.com/lonegunmanb/sofa/internal/gatequality"
 )
+
+// moduleWarmupTimeout bounds one module-download attempt. A reachable mirror
+// needs a few seconds on a cold cache; an endpoint that blackholes connections
+// fails after the dial timeout, well inside this bound.
+const moduleWarmupTimeout = 60 * time.Second
 
 func main() {
 	if err := run(); err != nil {
@@ -90,8 +105,59 @@ func checkGofmt(root string) ([]string, error) {
 	return unformatted, err
 }
 
+// resolveModuleEnv picks the environment for the vet/test children by actually
+// downloading the module graph with each candidate in turn. A probe alone cannot
+// be trusted: an endpoint may answer a health request and still stall on module
+// zips, which would otherwise resurface as a gate failure that looks like a code
+// defect. When no candidate can download, the original env is returned so the
+// real `go` error surfaces instead of being masked.
+func resolveModuleEnv(env []string) []string {
+	configured := gatequality.EffectiveProxy(env, func() (string, error) {
+		cmd := exec.Command("go", "env", "GOPROXY")
+		cmd.Env = env
+		out, err := cmd.Output()
+		return string(out), err
+	})
+	candidates := gatequality.Candidates(gatequality.Config{
+		Configured: configured,
+		Env:        env,
+		Probe:      gatequality.HTTPProbe{}.Reachable,
+	})
+	for _, candidate := range candidates {
+		if candidate.Note != "" {
+			fmt.Fprintf(os.Stderr, "check-go-quality: %s\n", candidate.Note)
+		}
+		if err := warmModules(candidate.Env); err != nil {
+			fmt.Fprintf(os.Stderr, "check-go-quality: module download failed with GOPROXY %q: %v\n",
+				envOr(candidate.Env, "GOPROXY"), err)
+			continue
+		}
+		return candidate.Env
+	}
+	return env
+}
+
+// warmModules downloads the module graph so that the following vet/test run only
+// has to compile.
+func warmModules(env []string) error {
+	ctx, cancel := context.WithTimeout(context.Background(), moduleWarmupTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "go", "mod", "download")
+	cmd.Env = env
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	return cmd.Run()
+}
+
+func envOr(env []string, key string) string {
+	if value, ok := gatequality.Value(env, key); ok {
+		return value
+	}
+	return "<unset>"
+}
+
 func run() error {
-	env := sanitizedEnv()
+	env := resolveModuleEnv(sanitizedEnv())
 
 	unformatted, err := checkGofmt(".")
 	if err != nil {
