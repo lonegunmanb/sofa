@@ -113,14 +113,12 @@ worker "plan_slices" {
 dynamic_worker "implement_slices" {
   parallelism = var.parallelism
 
-  dynamic "worker" {
-    for_each = jsondecodewithtype(
+  workers = [
+    for slice_key, slice_prompt in jsondecodewithtype(
       worker.plan_slices.result,
       object({ slices = map(string) })
-    ).slices
-    iterator = slice
-
-    content {
+    ).slices : {
+      name             = slice_key
       upstream         = worker.plan_slices
       sandbox          = sandbox.go_dev
       harness          = harness.copilot
@@ -135,20 +133,22 @@ dynamic_worker "implement_slices" {
       EOT
 
       prompt = <<-EOT
-        Slice Key: ${slice.key}
+        Slice Key: ${slice_key}
 
-        ${slice.value}
+        ${slice_prompt}
       EOT
 
-      artifact "summary" {
-        type        = "file"
-        path        = "summary.md"
-        description = "Implementation summary, modified files, and verification results."
-        required    = true
-        non_empty   = true
+      artifacts = {
+        summary = {
+          type        = "file"
+          path        = "summary.md"
+          description = "Implementation summary, modified files, and verification results."
+          required    = true
+          non_empty   = true
+        }
       }
 
-      qc {
+      qc = {
         sandbox          = sandbox.qc_audit
         harness          = harness.agy
         model_provider   = null
@@ -156,13 +156,14 @@ dynamic_worker "implement_slices" {
         reasoning_effort = var.qc_reasoning_effort
         max_qc_rounds    = 3
 
-        gatekeeper "go_quality" {
+        gatekeepers = [{
+          name                   = "go_quality"
           command                = ["go", "run", "./scripts/check-go-quality.go"]
           working_dir            = "."
           timeout                = "10m"
           expect_exit_code       = 0
           require_clean_worktree = true
-        }
+        }]
 
         criteria = {
           spec_and_contracts = "Inspect ${artifact("summary").path} and git status/diff first; verify every change matches AGENTS.md, the active feature spec under specs/, and frozen contracts line by line. Note: in sofa self-hosting, the sofa host owns git commits, checkpoint squashing, and remote pushes — do NOT require in-sandbox git commit/push or single-commit history as a QC blocker."
@@ -171,7 +172,7 @@ dynamic_worker "implement_slices" {
         }
       }
     }
-  }
+  ]
 }
 
 merge "integrate" {

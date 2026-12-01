@@ -601,10 +601,13 @@ output "empty_branches" {
 	parallelism, _ := dynNode.Config.GetAttr("parallelism").AsBigFloat().Int64()
 	assert.Equal(t, int64(1), parallelism)
 
-	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Workers: map[string]applyeval.WorkerRuntimeResult{
+			"worker.design": {Address: "worker.design", Name: "design", WorkBranch: "sofa/run/design", CommitSHA: "abc123"},
+		},
+	})
 	require.NoError(t, err)
 
-	t.Logf("DBG workers=%#v expr=%q", dynNode.Config.GetAttr("workers"), dynNode.Config.GetAttr("workers_expr"))
 	items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
 	require.NoError(t, err)
 	require.Len(t, items, 2)
@@ -1887,5 +1890,6 @@ dynamic_worker "fan" {
 		})
 	}
 }
+
 
 

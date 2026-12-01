@@ -155,7 +155,12 @@ func DecodeWorkerObjectWithOptions(val cty.Value, defaults InheritedWorkerDefaul
 	// The synthesized block has no per-element source expression; the dynamic block's own
 	// workers_expr is re-evaluated at apply time instead.
 	worker.planned.UpstreamExpr = ""
-	return NamedWorkerItem{Name: name, Config: worker.WorkerConfig(), Value: val, block: worker}, nil
+	worker.planned.DeferredExpression = ""
+	cfg := worker.WorkerConfig()
+	// Same reason: a deferred template rendered from the synthesized block would only
+	// reference the bind variables used during decoding, which never exist at apply time.
+	cfg.DeferredExpression = ""
+	return NamedWorkerItem{Name: name, Config: cfg, Value: val, block: worker}, nil
 }
 
 func workerObjectName(attrs map[string]cty.Value, scope string) (string, error) {
