@@ -70,14 +70,15 @@
 | **068** | [068-streaming-and-persisted-log-secret-redaction.md](./068-streaming-and-persisted-log-secret-redaction.md) | `ConfigActor` 返回 `SecretKeys`、`internal/redact` 最长匹配优先脱敏器与实时 PubSub/落盘 `.jsonl`/报错回报统一脱敏 | Stage 5（`055`） |
 | **069** | [069-s3-presigner-and-scoped-url-minting.md](./069-s3-presigner-and-scoped-url-minting.md) | 控制面 `blob.Presigner`（S3 SigV4 强绑定 `x-amz-meta-sofa-sha256`）、派发期只读预签与 `NodeActor.MintScopedBlobURL` 轮次/前缀守卫 | Stage 5（`055`） |
 | **070** | [070-worker-presigned-http-blobstore-and-zero-cred-mode.md](./070-worker-presigned-http-blobstore-and-zero-cred-mode.md) | 算力面 `PresignedHTTPBlobStore`（禁枚举删除、流式验签与自动续签）及 `sofa worker` 零全局凭证启动模式 | `069` |
-| **071** | [071-execution-logs-resizable-table-webui.md](./071-execution-logs-resizable-table-webui.md) | WebUI `Execution Logs (Live + JSONL)` 改为固定表头 `<table>`、独立防折行列与可拖拽调整列宽 | Stage 5（`055`） |
+| **071** | [071-execution-logs-resizable-table-webui.md](./071-execution-logs-resizable-table-webui.md) | ~~WebUI `Execution Logs` 表格重构~~（**已过时 / SUPERSEDED — 跳过**，能力已合并入 `078a`） | Stage 5（`055`） |
 | **072** | [072-sofaplan-sofavars-exclusion-and-full-modules.md](./072-sofaplan-sofavars-exclusion-and-full-modules.md) | `.sofaplan` 过滤全部本地 `*.sofavars*` 文件并打包全部 `.sofa.hcl` 静态声明的子模块 | Stage 5（`055`） |
 | **073** | [073-planner-scan-variable-schemas.md](./073-planner-scan-variable-schemas.md) | `internal/planner.ScanVariableSchemas` 顶层 `variable` 类型分类与敏感默认值零线索封锁 | `072` |
 | **074** | [074-config-actor-tiered-input-vars-store.md](./074-config-actor-tiered-input-vars-store.md) | `ConfigActor` 独立 `vars_store_v1` 三级输入变量存储、防降级守卫与只写遮盖保护 | Stage 5（`055`） |
 | **075** | [075-server-vars-and-run-fork-endpoints.md](./075-server-vars-and-run-fork-endpoints.md) | REST `/api/v1/vars`、`/api/v1/runs/{run_id}/vars`、`/fork` 离线重编译与 `068` 敏感变量日志脱敏联动 | `068`, `072`, `073`, `074` |
 | **076** | [076-webui-router-deeplink-and-dag-layout-engine.md](./076-webui-router-deeplink-and-dag-layout-engine.md) | 前端 `router.ts` `?node=` 深链双向同步与纯函数分层防重叠布局引擎 `dagLayout.ts` | Stage 5（`055`） |
 | **077** | [077-webui-dag-infinite-canvas-and-minimap.md](./077-webui-dag-infinite-canvas-and-minimap.md) | `DagCanvas.vue` 无极缩放平移画布、SVG 贝塞尔有向边、语义 LOD、鹰眼图与因果追光 | `076` |
-| **078** | [078-webui-node-inline-terminal-and-beacons.md](./078-webui-node-inline-terminal-and-beacons.md) | `NodeInlinePanel.vue` 图内多卡片三栏终端（复用 `071` 日志表）、全屏工作台顶栏/活跃信标接入 | `071`, `077` |
-| **079** | [079-webui-vars-outputs-drawer-and-fork-flow.md](./079-webui-vars-outputs-drawer-and-fork-flow.md) | `RunSideDrawer.vue` 右侧 `Input Variables \| Run Outputs` 双标签抽屉、零线索遮盖与一键 `fork` 闭环 | `075`, `078` |
+| **078a** | [078a-webui-log-table-and-node-inline-panel.md](./078a-webui-log-table-and-node-inline-panel.md) | `LogTable.vue` 可调列宽防折行日志表（替代过时 `071`）与 `NodeInlinePanel.vue` 图内三栏终端 | `077` |
+| **078b** | [078b-webui-run-workspace-and-active-beacons.md](./078b-webui-run-workspace-and-active-beacons.md) | `App.vue` 全宽工作台、`RunDetailView.vue` 方案 A 顶栏/活跃信标、`?node=` 深链聚焦接入 | `077`, `078a` |
+| **079** | [079-webui-vars-outputs-drawer-and-fork-flow.md](./079-webui-vars-outputs-drawer-and-fork-flow.md) | `RunSideDrawer.vue` 右侧 `Input Variables \| Run Outputs` 双标签抽屉、零线索遮盖与一键 `fork` 闭环 | `075`, `078b` |
 | **080** | [080-decision-card-widget-html-and-structured-questions.md](./080-decision-card-widget-html-and-structured-questions.md) | `sofa_request_decision` 与 `DecisionCard` 新增内联 HTML 概念图 `widget_html` 及多选/多题表单后端协议 | Stage 5（`055`） |
 | **081** | [081-decision-card-widget-html-and-structured-questions-webui.md](./081-decision-card-widget-html-and-structured-questions-webui.md) | `DecisionCardItem.vue` 默认内联零凭证沙盒概念图渲染与多选复选框/多题分组提交控件 | `080` |

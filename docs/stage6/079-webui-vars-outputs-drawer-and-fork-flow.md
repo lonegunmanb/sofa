@@ -9,7 +9,7 @@
    - **Tab 2「Run Outputs」**：通过 `v-show` 保活渲染流水线 `Outputs` 表格与 `Reveal Sensitive` / `Mask Sensitive` 切换按钮。
 3. 同步在 `web/src/views/SettingsView.vue` 提供可选的 `Global / Namespace` 级已存 `Input Variables` 查看与删除管理卡片（或在抽屉内直接支持删除自定义项），并运行 `go run ./scripts/build-webui.go` 重新生成嵌入式前端静态产物 `internal/webui/dist/`。
 
-**前置依赖**：`075`, `078`。
+**前置依赖**：`075`, `078b`。
 
 ---
 

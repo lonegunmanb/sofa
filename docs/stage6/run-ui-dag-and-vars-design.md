@@ -136,5 +136,6 @@
 | **075** | [075-server-vars-and-run-fork-endpoints.md](./075-server-vars-and-run-fork-endpoints.md) | REST `/api/v1/vars`、`/api/v1/runs/{run_id}/vars`、`/fork` 重编译及 `068` 敏感变量日志脱敏联动 | `068`, `072`, `073`, `074` |
 | **076** | [076-webui-router-deeplink-and-dag-layout-engine.md](./076-webui-router-deeplink-and-dag-layout-engine.md) | `router.ts` `?node=` 双向深链同步与 `dagLayout.ts` 防重叠分层布局/复合折叠纯函数 | Stage 5（`055`） |
 | **077** | [077-webui-dag-infinite-canvas-and-minimap.md](./077-webui-dag-infinite-canvas-and-minimap.md) | `DagCanvas.vue` 无极缩放平移画布、SVG 贝塞尔边、LOD、鹰眼图与因果追光 | `076` |
-| **078** | [078-webui-node-inline-terminal-and-beacons.md](./078-webui-node-inline-terminal-and-beacons.md) | `NodeInlinePanel.vue` 图内三栏终端（复用 `071` 日志表）、全屏工作台顶栏/活跃信标与 `RunDetailView` 接入 | `071`, `077` |
-| **079** | [079-webui-vars-outputs-drawer-and-fork-flow.md](./079-webui-vars-outputs-drawer-and-fork-flow.md) | `RunSideDrawer.vue` 右侧 `Input Variables | Run Outputs` 双标签抽屉、零线索遮盖与一键 `fork` 闭环 | `075`, `078` |
+| **078a** | [078a-webui-log-table-and-node-inline-panel.md](./078a-webui-log-table-and-node-inline-panel.md) | `LogTable.vue` 可调列宽日志表（替代过时 `071`）与 `NodeInlinePanel.vue` 图内三栏终端 | `077` |
+| **078b** | [078b-webui-run-workspace-and-beacons.md](./078b-webui-run-workspace-and-beacons.md) | `App.vue` 全宽工作台、`RunDetailView.vue` 顶栏/活跃信标/深链聚焦与 `NodeInlinePanel` 接入 | `077`, `078a` |
+| **079** | [079-webui-vars-outputs-drawer-and-fork-flow.md](./079-webui-vars-outputs-drawer-and-fork-flow.md) | `RunSideDrawer.vue` 右侧 `Input Variables | Run Outputs` 双标签抽屉、零线索遮盖与一键 `fork` 闭环 | `075`, `078b` |

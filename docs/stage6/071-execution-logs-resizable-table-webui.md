@@ -1,4 +1,8 @@
-# 分片 071：WebUI `Execution Logs (Live + JSONL)` 改为可拖拽调列宽的表格视图
+# 分片 071：WebUI `Execution Logs (Live + JSONL)` 改为可拖拽调列宽的表格视图（已过时 / SUPERSEDED — 跳过）
+
+> [!WARNING]
+> **状态：已过时（SUPERSEDED，执行阶段跳过）**
+> 本分片原计划修改的 `web/src/components/NodeInspectorDrawer.vue` 将在后续工作台重构中整体下线移除。其核心需求（固定表头防折行 `<table class="log-table">` 与指针拖拽调列宽）已吸收并拆入 **[078a-webui-log-table-and-node-inline-panel.md](./078a-webui-log-table-and-node-inline-panel.md)** 作为独立复用组件 `LogTable.vue` 实现。开发 Agent **不得实现本分片**。
 
 ## 1. 目标与边界
 
