@@ -8,14 +8,14 @@
 ```
 internal/action/spec/
   registry.go        # ordered, idempotent (sync.Once) type registry: Register/Lookup/Types
-  schema.go          # ActionBlock shared decode pipeline + schema validation helpers
-  builtins.go        # ToolAction, GitPushAction, GitHubPRAction (Type/Decode/Value)
+  schema.go          # ActionConfig + shared decode pipeline and schema validation helpers
+  builtins.go        # ToolAction, GitPushAction, GitHubPRAction (Type/BlockType/AddressLength/
+                     #   CanExecutePrePlan/Decode/ExecuteDuringPlan/Values/ActionConfig)
   schema_test.go     # Red→Green unit tests (offline, no external processes)
-  doc.go             # package documentation
 internal/planner/
   config.go          # RegisterBlocks() also calls actionspec.Register()
   export.go          # exportNode case + encodeActionConfig
-  action_test.go     # planner-level acceptance / address / for_each / round-trip tests
+  action_test.go     # planner-level acceptance / address / for_each / sandbox / round-trip tests
 internal/plan/
   model.go           # validNodeKinds += "action"
   display.go         # stripInternalExprFields case "action" (drop config_expr)
@@ -49,20 +49,27 @@ nested embedding.
 ```go
 type ToolAction struct {
     *golden.BaseBlock
-    planned ActionConfig
-    value   cty.Value
+    planned      ActionConfig
+    plannedValue cty.Value
+    plannedSet   bool
 }
-func (a *ToolAction) Type() string          { return TypeTool }      // "tool"
-func (a *ToolAction) BlockType() string     { return BlockName }     // "action"
-func (a *ToolAction) AddressLength() int    { return 3 }
+func (a *ToolAction) Type() string            { return TypeTool }   // "tool"
+func (a *ToolAction) BlockType() string       { return BlockName }  // "action"
+func (a *ToolAction) AddressLength() int      { return 3 }
 func (a *ToolAction) CanExecutePrePlan() bool { return false }
-func (a *ToolAction) Decode(hb *golden.HclBlock, ctx *hcl.EvalContext) hcl.Diagnostics
-func (a *ToolAction) ExecuteDuringPlan(hb *golden.HclBlock, ctx *hcl.EvalContext) hcl.Diagnostics
-func (a *ToolAction) Value() cty.Value
+func (a *ToolAction) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) error
+func (a *ToolAction) ExecuteDuringPlan() error
+func (a *ToolAction) Values() map[string]cty.Value   // golden.Valuable, not SingleValueBlock
+func (a *ToolAction) ActionConfig() ActionConfig     // defensive Clone() for planner export
 ```
 
-`Decode` produces a bare `golden.DiagnosticsError`/`hcl.Diagnostics` when it fails so golden
-wraps it as `action.<type>.<name> Decode error: ...`.
+`Decode` returns an ordinary `error`; golden wraps it as
+`action.<type>.<name> Decode error: ...`. `ExecuteDuringPlan` builds the published object via
+`newActionValue(address, name, type, extra)` and flips `plannedSet`, so `Values()` returns
+`nil` (golden publishes nothing) before planning and `plannedValue.AsValueMap()` afterwards.
+
+`internal/action/spec` also declares `PlannedBlock` (`Address() string`, `ActionConfig()
+ActionConfig`), the interface the planner uses to enumerate planned action blocks.
 
 Decode steps, in order, shared by all three types (`schema.go`):
 
@@ -75,8 +82,12 @@ Decode steps, in order, shared by all three types (`schema.go`):
 3. **Type gate** — `tool`/`sandbox` are only accepted by `TypeTool`.
 4. **Shared values** — `timeout` (positive duration, raw preserved), `env_refs`
    (regex-validated keys and values).
-5. **Per-type** — `tool` id resolution + sandbox ref; `git_push` / `github_pr` leave the
-   `config {}` body to the placeholder evaluation step.
+5. **Per-type** — `tool` id (string, may stay unknown) and the `sandbox` **block reference**
+   (`sandbox = sandbox.<name>`), validated with
+   `workerspec.ValidateBlockReference(sandbox, "sandbox", "action sandbox")` so a non-object,
+   a non-sandbox kind or a missing `address`/`kind` pair is rejected; the raw reference object
+   is kept in `ActionConfig.Sandbox` for export. `git_push` / `github_pr` leave the `config {}`
+   body to the placeholder evaluation step.
 6. **`config {}` evaluation** — child `hcl.EvalContext` derived from `ctx` via
    `ctx.NewChild()`, variables `{"caller": <unknown placeholder>}`; every attribute of the
    block body is evaluated (forcing static type-checking) and the rendered raw source is
@@ -109,19 +120,24 @@ re-evaluate against a concrete `caller`. Attributes render through
 `HclAttribute.ExprString()`; nested attributes/blocks inside `config {}` keep their original
 tokens.
 
-## 4. `Value()` and `.sofaplan`
+## 4. `Values()` and `.sofaplan`
 
-`Value()` returns the single typed object per `contracts/action-values.md`. All run-time-only
-attributes are `cty.UnknownVal(<type>)`, so downstream references type-check but stay unknown.
+`Values()` returns the address attributes plus the per-type run-time attributes described in
+`spec.md` §5 / `contracts/action-values.md`; golden keys the map by `Type()` then `Name()` and
+merges `BaseValues()` (`id`), so `action.<type>.<name>` (and `action.<type>.<name>[<key>]` under
+`for_each`) resolves at plan time. Run-time-only attributes are `cty.UnknownVal(<type>)` or
+`cty.DynamicVal`, so downstream references type-check but stay unknown.
 
 `internal/plan/codec.go` is fully generic over `cty.Value`, so `.sofaplan` round-trip needs
 only:
 - `validNodeKinds["action"] = true` in `internal/plan/model.go`
-- `exportNode` producing `Kind: "action"` with `encodeActionConfig(...)`
+- `exportNode` producing `Kind: "action"` with `encodeActionConfig(...)` (type, timeout,
+  env_refs, tool id, sandbox reference object, retry, `config_expr`, preconditions, `each`)
 - `stripInternalExprFields` dropping `config_expr` from the display view
 
-`encodeActionConfig` emits every planned field, including `config_expr`, so
-`decode(encode(x)) == x` deep-equals.
+`encodeActionConfig` emits every planned field, including `config_expr` and the `sandbox`
+reference object, so `decode(encode(x)) == x` deep-equals
+(`TestPlanActionRoundTripLossless`, `TestPlanActionToolSandboxReferenceRoundTrip`).
 
 ## 5. Golden-isomorphism notes
 

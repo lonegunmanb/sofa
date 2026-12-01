@@ -97,6 +97,17 @@ Consequences
 | E16 | `sandbox = ...` on `git_push`/`github_pr` | `action type "<type>" does not accept the sandbox argument` |
 | E17 | `caller.nope` in `config {}` | `Unsupported attribute` (HCL) |
 | E18 | `timeout` / `env_refs` not known at plan time | `action timeout must be known during plan` / `action env_refs must be known during plan` |
+| E19 | unknown attribute inside `retry {}` | `unsupported argument "<name>" in retry block` |
+| E20 | nested block inside `retry {}` | `retry block does not allow nested blocks` |
+| E21 | non-integer / non-numeric retry counters | `action retry lifecycle_retries must be a finite whole integer` / `... must be an integer` |
+| E22 | `interval_seconds < 0` | `action retry interval_seconds is out of range` |
+| E23 | retry override rejected by `provider.MergeRetry` | `action retry: <policy error>` (e.g. `lifecycle retries must not be negative`, `retry interval must be positive`, `maximum retry interval must not be less than retry interval`, `compile error message regex "<re>": <detail>`) |
+| E24 | blank `error_message_regex` entry | `action retry error_message_regex must not contain blank entries` |
+| E25 | `sandbox` is not an object (e.g. `sandbox = "sandbox.go_env"`) | `action sandbox must reference a sandbox object` |
+| E26 | `sandbox` object lacks `address`/`kind` | `action sandbox must reference a sandbox block` |
+| E27 | `sandbox` object address blank | `action sandbox reference address must be a non-empty string` |
+| E28 | `sandbox` object kind not a string | `action sandbox reference kind must be "sandbox"` |
+| E29 | `sandbox = sandbox.<other kind>` | `action sandbox must reference a sandbox block (got "<kind>")` |
 
 > Resolving `tool = "<id>"` against the tool registry (and its `OutputType` / IO schema) is
 > deferred to slice **048b**; this slice records `ToolID` verbatim and only falls back to a
@@ -105,7 +116,9 @@ Consequences
 ### 3.1 Diagnostics produced by golden (not re-implemented)
 
 E1 comes from `golden.validateBlockLabels` and E2 from `golden.wrapBlock`. Both are asserted
-by tests to prove isomorphism rather than duplicating the check in this package.
+by tests to prove isomorphism rather than duplicating the check in this package. E25–E29 come
+from the shared `workerspec.ValidateBlockReference` helper (`internal/spec/upstream_ref.go`),
+reused verbatim rather than re-implemented for actions.
 
 ### 3.2 Wrapping
 

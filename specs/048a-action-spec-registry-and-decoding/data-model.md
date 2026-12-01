@@ -35,7 +35,9 @@ type ActionConfig struct {
 Invariants
 - `Type` ∈ registry `Types()`.
 - `Timeout == nil` ⇔ `TimeoutRaw == ""`.
-- `ToolID == ""` and `Sandbox == cty.NilVal` for `git_push` / `github_pr`.
+- `ToolID == ""` and `Sandbox` is null (`cty.NullVal(cty.EmptyObject)`) for `git_push` /
+  `github_pr`; for `tool` `Sandbox` holds the referenced sandbox block value (object with
+  `address`/`kind`/… ) when the attribute is present.
 - `ConfigExpr == ""` ⇔ `HasConfig == false`.
 - `Clone()` deep-copies the map/pointer/cty fields (golden hands out shared values).
 
@@ -114,6 +116,7 @@ type Node struct {
 | key | cty type | notes |
 |-----|----------|-------|
 | `type` | string | action type label |
+| `name` | string | action name label |
 | `timeout_nanoseconds` | number \| null | decoded duration |
 | `timeout_raw` | string | original literal |
 | `env_refs` | map(string) | — |

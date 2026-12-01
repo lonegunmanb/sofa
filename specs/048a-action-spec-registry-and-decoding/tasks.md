@@ -53,3 +53,52 @@
 - [x] T026 `go test ./... -count=1` green
 - [x] T027 `go test ./internal/action/spec/... ./internal/planner/... ./internal/plan/... -count=1 -run Action -v` green
 - [x] T028 Write `.sofa/artifacts/summary.md`
+
+## Phase 5 — QC round 1 remediation
+
+### QC-001 `[spec_and_contracts/SPEC_CONTRACT_DRIFT]`
+
+- [x] T029 `spec.md` §4.1: `sandbox` is a **sandbox block reference**
+      (`sandbox.<name>`), decoded as `cty.Value` and validated through
+      `workerspec.ValidateBlockReference(value, "sandbox", "action sandbox")`.
+- [x] T030 `spec.md` §5 rewritten as "`Values()` contracts": `golden.Valuable`
+      (not `SingleValueBlock`), published tree `action.<type>.<name>` →
+      `Values() ∪ {id}`; per-type shapes aligned with
+      `docs/stage5/048-*.md` §3.2 and `contracts/action-values.md`
+      (`tool` → `address, kind, type, name, result`; `git_push` → `…, url, ref, commit_sha`;
+      `github_pr` → `…, pr_number, pr_url, head_branch, base_branch, head_sha`).
+- [x] T031 `spec.md` §6 error catalogue renumbered to match `contracts/action-block.md`
+      (E1–E17 unchanged, E18 unknown-at-plan, E19–E29 retry internals + sandbox reference).
+- [x] T032 `plan.md` §1 file list corrected (no non-existent `doc.go`; `builtins.go` method
+      set documented; `action_test.go` sandbox coverage noted).
+- [x] T033 `plan.md` §3 struct/method signatures aligned with the implementation
+      (`planned`/`plannedValue`/`plannedSet`, `Decode(...) error`,
+      `ExecuteDuringPlan() error`, `Values() map[string]cty.Value`,
+      `ActionConfig() ActionConfig`, `PlannedBlock`), plus the sandbox
+      block-reference validation step.
+- [x] T034 `plan.md` §4 retitled "`Values()` and `.sofaplan`".
+- [x] T035 `data-model.md` §2 invariant corrected (null sandbox is
+      `cty.NullVal(cty.EmptyObject)`; `tool` publishes a sandbox object) and §5 gained the
+      missing `name` key row.
+- [x] T036 `contracts/action-block.md` gained E19–E29 plus a §3.1 provenance note
+      (E25–E29 originate in `workerspec.ValidateBlockReference`).
+
+### QC-002 `[tdd_and_tests/MISSING_BEHAVIOR_TESTS]`
+
+- [x] T037 Write `internal/action/spec/schema_test.go::TestActionRetryRejectsUnknownArgumentAndNestedBlocks`
+      (`retry { backoff = 2 }`, `retry { nested { } }`, labelled `retry "x" { }`,
+      `retry { } { }`) → assert exact diagnostics.
+- [x] T038 Write `TestActionRetryRejectsInvalidOverrides` (9 subtests: negative lifecycle
+      retries, negative model-call retries, zero `interval_seconds`, negative
+      `interval_seconds` → out of range, `max_interval_seconds` below `interval_seconds`,
+      fractional `lifecycle_retries`, non-numeric `model_call_retries`, invalid
+      `error_message_regex`, blank `error_message_regex` entry).
+- [x] T039 Write `TestActionToolSandboxMustBeSandboxBlockReference` (5 subtests: plain
+      string, object without `address`/`kind`, wrong `kind`, empty `address`, non-string
+      `kind`) → assert the `ValidateBlockReference` ladder.
+- [x] T040 Write `internal/planner/action_test.go::TestPlanActionToolSandboxReferenceRoundTrip`
+      (`sandbox = sandbox.go_env` survives plan → export → `.sofaplan` round-trip).
+- [x] T041 Write `TestPlanActionToolRejectsInvalidSandbox` (`sandbox = "go_env"` fails planning).
+- [x] T042 Run `go test ./internal/action/spec/... ./internal/planner/... -count=1 -run 'Retry|Sandbox' -v`
+      → confirm the new tests fail for the expected reason, then confirm green (the sandbox and
+      retry validation paths already existed in `schema.go`; the tests lock the contract).

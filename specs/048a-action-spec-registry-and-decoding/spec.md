@@ -206,10 +206,27 @@ Assertions: `TestToolActionValueContract`, `TestGitPushValueContract`,
 | E15 | `tool` attribute on `git_push` / `github_pr` | `action type "git_push" does not accept the tool argument` |
 | E16 | `sandbox` attribute on `git_push` / `github_pr` | `action type "git_push" does not accept the sandbox argument` |
 | E17 | `config { from = caller.nope }` | HCL: `Unsupported attribute` / `This object has no attribute named "nope"` |
-| E18 | `config { body = caller.artifact.summary }` type-checks (no diagnostic) | — |
+| E18 | `timeout` / `env_refs` not known at plan time | `action timeout must be known during plan` / `action env_refs must be known during plan` |
+| E19 | unknown attribute inside `retry {}` | `unsupported argument "<name>" in retry block` |
+| E20 | nested block inside `retry {}` | `retry block does not allow nested blocks` |
+| E21 | non-integer / non-numeric retry counters | `action retry lifecycle_retries must be a finite whole integer` / `... must be an integer` |
+| E22 | `interval_seconds = -5` | `action retry interval_seconds is out of range` |
+| E23 | retry override rejected by `provider.MergeRetry` | `action retry: <policy error>` (e.g. `lifecycle retries must not be negative`, `retry interval must be positive`, `maximum retry interval must not be less than retry interval`, `compile error message regex "<re>": <detail>`) |
+| E24 | blank `error_message_regex` entry | `action retry error_message_regex must not contain blank entries` |
+| E25 | `sandbox = "sandbox.go_env"` (not an object) | `action sandbox must reference a sandbox object` |
+| E26 | `sandbox` object without `address`/`kind` | `action sandbox must reference a sandbox block` |
+| E27 | `sandbox` object with blank address | `action sandbox reference address must be a non-empty string` |
+| E28 | `sandbox` object whose `kind` is not a string | `action sandbox reference kind must be "sandbox"` |
+| E29 | `sandbox` referencing another block kind | `action sandbox must reference a sandbox block (got "worker")` |
+
+A `config {}` body that only reads `caller` attributes (`from = caller`,
+`body = caller.artifact.summary`, `summary = caller.name`, `sha = caller.commit_sha`,
+`output = caller.result`, `branch = caller.work_branch`) produces **no** diagnostic: the
+placeholder is unknown but fully typed.
 
 E1 and E2 are produced by golden itself and must not be re-implemented. E17 is produced by
-`hclsyntax` during `config {}` evaluation against the `caller` placeholder object.
+`hclsyntax` during `config {}` evaluation against the `caller` placeholder object. E25–E29 are
+produced by the shared `workerspec.ValidateBlockReference` helper, reused verbatim.
 
 Resolving `tool = "<id>"` against the tool registry, and static validation of tool input/output
 types, are deferred to slice **048b**. This slice records the `tool` id verbatim and only falls
