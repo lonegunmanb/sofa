@@ -540,3 +540,99 @@ func objectFilesUnder(t *testing.T, dir string) []string {
 	}
 	return out
 }
+
+// TestCLIAdapter_SquashCommitsSinceBaseIntegration proves the deterministic plumbing squash used
+// to publish work_branch: three checkpoint commits collapse to exactly one commit whose tree is
+// byte-for-byte identical to the source head, without touching the worktree, index, or HEAD.
+func TestCLIAdapter_SquashCommitsSinceBaseIntegration(t *testing.T) {
+	ctx := context.Background()
+	bareDir, _, baseSHA := initBareRepoWithBaseCommit(t)
+
+	ledger := NewLedger(SourceRef{URL: bareDir, Branch: "main"})
+	adapter := NewCLIAdapter(CLIAdapterOptions{Ledger: ledger})
+
+	ws := filepath.Join(t.TempDir(), "ws")
+	require.NoError(t, adapter.PrepareWorkspace(ctx, bareDir, "main", baseSHA, ws, AuthConfig{}))
+	runTestGit(t, ws, "config", "user.name", "sofa-worker")
+	runTestGit(t, ws, "config", "user.email", "sofa-worker@sofa.local")
+	runTestGit(t, ws, "config", "commit.gpgsign", "false")
+
+	// Commit 1: add a file.
+	require.NoError(t, os.MkdirAll(filepath.Join(ws, "allowed"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "allowed", "feature.txt"), []byte("v1\n"), 0o644))
+	runTestGit(t, ws, "add", "-A")
+	runTestGit(t, ws, "commit", "-m", "ckpt-1")
+
+	// Commit 2: modify it and add a doc.
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "allowed", "feature.txt"), []byte("v2\n"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "docs", "new.txt"), []byte("new\n"), 0o644))
+	runTestGit(t, ws, "add", "-A")
+	runTestGit(t, ws, "commit", "-m", "ckpt-2")
+
+	// Commit 3: delete a file and modify the readme.
+	require.NoError(t, os.Remove(filepath.Join(ws, "docs", "old.txt")))
+	require.NoError(t, os.WriteFile(filepath.Join(ws, "README.md"), []byte("final readme\n"), 0o644))
+	runTestGit(t, ws, "add", "-A")
+	runTestGit(t, ws, "commit", "-m", "ckpt-3")
+
+	headSHA := runTestGit(t, ws, "rev-parse", "HEAD")
+	require.Equal(t, "3", runTestGit(t, ws, "rev-list", "--count", baseSHA+".."+headSHA))
+
+	headBefore := runTestGit(t, ws, "rev-parse", "HEAD")
+	statusBefore := runTestGit(t, ws, "status", "--porcelain")
+	msg := "sofa: worker.impl\n\nRun-ID: run-squash\nNode: worker.impl\nEpoch: 1\nBase-SHA: " + baseSHA + "\nSource-Head-SHA: " + headSHA + "\n"
+
+	squashedSHA, squashed, err := adapter.SquashCommitsSinceBase(ctx, ws, baseSHA, headSHA, msg)
+	require.NoError(t, err)
+	require.True(t, squashed)
+	require.True(t, IsValidCommitSHA(squashedSHA))
+
+	// Exactly one commit on top of base, with the source head's exact tree.
+	require.Equal(t, "1", runTestGit(t, ws, "rev-list", "--count", baseSHA+".."+squashedSHA))
+	require.Equal(t, runTestGit(t, ws, "rev-parse", headSHA+"^{tree}"), runTestGit(t, ws, "rev-parse", squashedSHA+"^{tree}"))
+	require.Equal(t, headSHA, runTestGit(t, ws, "rev-parse", squashedSHA+"^1"))
+
+	// The worktree, index, and checked-out HEAD are untouched by commit-tree.
+	require.Equal(t, headBefore, runTestGit(t, ws, "rev-parse", "HEAD"))
+	require.Equal(t, statusBefore, runTestGit(t, ws, "status", "--porcelain"))
+
+	// Deterministic replay produces byte-identical history.
+	againSHA, againSquashed, err := adapter.SquashCommitsSinceBase(ctx, ws, baseSHA, headSHA, msg)
+	require.NoError(t, err)
+	require.True(t, againSquashed)
+	require.Equal(t, squashedSHA, againSHA)
+
+	// The squashed commit is pushable to a fresh work branch.
+	workBranch := WorkBranchName("run-squash", "worker.impl")
+	require.NoError(t, ledger.Register(bareDir, workBranch, baseSHA, KindWorkBranch, "worker.impl", 1))
+	require.NoError(t, adapter.PushCommit(ctx, ws, bareDir, workBranch, squashedSHA, "", AuthConfig{}))
+	tip, contains, err := adapter.BranchContainsSHA(ctx, bareDir, workBranch, squashedSHA, AuthConfig{})
+	require.NoError(t, err)
+	require.True(t, contains)
+	require.Equal(t, squashedSHA, tip)
+
+	// A net-zero chain (add then delete the same file) returns the base SHA without a commit.
+	wsZero := filepath.Join(t.TempDir(), "ws-zero")
+	require.NoError(t, adapter.PrepareWorkspace(ctx, bareDir, "main", baseSHA, wsZero, AuthConfig{}))
+	runTestGit(t, wsZero, "config", "user.name", "sofa-worker")
+	runTestGit(t, wsZero, "config", "user.email", "sofa-worker@sofa.local")
+	require.NoError(t, os.WriteFile(filepath.Join(wsZero, "scratch.txt"), []byte("scratch\n"), 0o644))
+	runTestGit(t, wsZero, "add", "-A")
+	runTestGit(t, wsZero, "commit", "-m", "add scratch")
+	require.NoError(t, os.Remove(filepath.Join(wsZero, "scratch.txt")))
+	runTestGit(t, wsZero, "add", "-A")
+	runTestGit(t, wsZero, "commit", "-m", "remove scratch")
+	zeroHead := runTestGit(t, wsZero, "rev-parse", "HEAD")
+	zeroSHA, zeroSquashed, err := adapter.SquashCommitsSinceBase(ctx, wsZero, baseSHA, zeroHead, msg)
+	require.NoError(t, err)
+	require.False(t, zeroSquashed)
+	require.Equal(t, baseSHA, zeroSHA)
+
+	// A non-ancestor base fails closed.
+	_, _, err = adapter.SquashCommitsSinceBase(ctx, ws, headSHA, baseSHA, msg)
+	require.Error(t, err)
+
+	// Invalid SHAs fail closed.
+	_, _, err = adapter.SquashCommitsSinceBase(ctx, ws, "not-a-sha", headSHA, msg)
+	require.Error(t, err)
+}
