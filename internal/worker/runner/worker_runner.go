@@ -1108,15 +1108,57 @@ type workAttemptParams struct {
 	CheckpointFn         func(context.Context, session.DiaryInput) error
 }
 
+// newRoundPluginLogSink opens the per-round plugin log outside execRoot so it survives the
+// attempt's deferred os.RemoveAll. Capture is best-effort: a failure is reported once through
+// OnEvent and the caller continues with a nil (safe) sink.
+func newRoundPluginLogSink(req NodeExecutionRequest, phase string, round int) (*pluginLogSink, error) {
+	baseTempRoot := strings.TrimSpace(req.TempRoot)
+	if baseTempRoot == "" {
+		baseTempRoot = os.TempDir()
+	}
+	logPath := filepath.Join(
+		baseTempRoot,
+		"plugin-logs",
+		sanitizePathSegment(req.RunID, "run"),
+		fmt.Sprintf("%s-e%d-%s-r%d.log",
+			sanitizeNodeDirSegment(req.NodeAddr), req.Epoch, phase, round),
+	)
+	emitWarning := func(text string) {
+		if req.OnEvent == nil {
+			return
+		}
+		req.OnEvent(harnessruntime.Event{
+			TimestampUnixNano: time.Now().UnixNano(),
+			Kind:              harnessruntime.EventSessionWarning,
+			SessionRole:       phase,
+			Round:             round,
+			Text:              text,
+		})
+	}
+	sink, err := newPluginLogSink(logPath, emitWarning)
+	if err != nil {
+		emitWarning("plugin log capture disabled: " + err.Error())
+		return nil, err
+	}
+	return sink, nil
+}
+
 func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) (session.WorkResult, error) {
+	sink, _ := newRoundPluginLogSink(p.Req, "work", p.Round)
+	// Deferred before the handle so the plugin client (which drains its stderr readers) closes
+	// first and the final diagnostics still reach the file.
+	defer func() { _ = sink.Close() }()
+
 	handle, err := r.sessionLauncher().Launch(ctx, SessionLaunchRequest{
-		Phase:       "work",
-		Sandbox:     p.Sandbox,
-		Harness:     p.Harness,
-		MountLayout: p.MountLayout,
-		GoTools:     p.GoTools,
-		Platform:    p.Platform,
-		ResolveOpts: p.Req.PluginResolveOpts,
+		Phase:        "work",
+		Sandbox:      p.Sandbox,
+		Harness:      p.Harness,
+		MountLayout:  p.MountLayout,
+		GoTools:      p.GoTools,
+		Platform:     p.Platform,
+		ResolveOpts:  p.Req.PluginResolveOpts,
+		PluginLogger: sink.Logger(),
+		PluginStderr: sink.StderrWriter(),
 
 		NestingStorageVolume: p.NestingStorageVolume,
 	})
@@ -1184,7 +1226,9 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 	})
 
 	closed = true
-	if closeErr := handle.Close(); closeErr != nil && runErr == nil {
+	closeErr := handle.Close()
+	_ = sink.Close()
+	if closeErr != nil && runErr == nil {
 		return res, closeErr
 	}
 	return res, runErr
@@ -1308,14 +1352,20 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		NestingStorageVolume: "",
 	}
 
+	qcSink, _ := newRoundPluginLogSink(req, "qc", p.Round)
+	// Registered before the handle so the plugin client drains its stderr readers before Close.
+	defer func() { _ = qcSink.Close() }()
+
 	handle, err := r.sessionLauncher().Launch(ctx, SessionLaunchRequest{
-		Phase:       "qc",
-		Sandbox:     qcSandbox,
-		Harness:     qcHarness,
-		MountLayout: qcLayout,
-		GoTools:     qcGoTools,
-		Platform:    p.Platform,
-		ResolveOpts: req.PluginResolveOpts,
+		Phase:        "qc",
+		Sandbox:      qcSandbox,
+		Harness:      qcHarness,
+		MountLayout:  qcLayout,
+		GoTools:      qcGoTools,
+		Platform:     p.Platform,
+		ResolveOpts:  req.PluginResolveOpts,
+		PluginLogger: qcSink.Logger(),
+		PluginStderr: qcSink.StderrWriter(),
 	})
 	if err != nil {
 		return session.QCResult{}, err
@@ -1394,7 +1444,9 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 	})
 
 	closed = true
-	if closeErr := handle.Close(); closeErr != nil && qcErr == nil {
+	closeErr := handle.Close()
+	_ = qcSink.Close()
+	if closeErr != nil && qcErr == nil {
 		return qcRes, closeErr
 	}
 	// The baseline captured before the gatekeepers ran is reused here, so neither a mutating

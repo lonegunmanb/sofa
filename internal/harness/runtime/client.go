@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"os"
@@ -27,7 +28,10 @@ import (
 
 // OpenerOptions tunes plugin startup and logging behavior for GRPCClientOpener.
 type OpenerOptions struct {
-	Logger       hclog.Logger
+	Logger hclog.Logger
+	// SyncStderr receives the plugin subprocess' own stderr as well as its synced stderr, so
+	// crash tracebacks and panics are observable instead of silently discarded.
+	SyncStderr   io.Writer
 	StartTimeout time.Duration
 	RuntimeBin   string
 }
@@ -94,6 +98,19 @@ func NewContainerOpener(layout sandboxruntime.SessionMountLayout, opts OpenerOpt
 	return NewOpenerFromClientConfig(cfg)
 }
 
+// NewClientConfig exposes the go-plugin client configuration built from opts. Callers that start a
+// plugin themselves use it to pick up the same logger/stderr wiring as the built-in openers.
+func NewClientConfig(opts OpenerOptions) *plugin.ClientConfig {
+	return baseClientConfig(opts)
+}
+
+// StderrStreams is implemented by diagnostic sinks that keep the raw subprocess stderr and the
+// muxer-synced stdio in separate line-assembly buffers. Implementations must be safe for concurrent
+// use, because go-plugin feeds both channels from different goroutines.
+type StderrStreams interface {
+	SyncStderrWriter() io.Writer
+}
+
 func baseClientConfig(opts OpenerOptions) *plugin.ClientConfig {
 	logger := opts.Logger
 	if logger == nil {
@@ -102,6 +119,21 @@ func baseClientConfig(opts OpenerOptions) *plugin.ClientConfig {
 	startTimeout := opts.StartTimeout
 	if startTimeout <= 0 {
 		startTimeout = 1 * time.Minute
+	}
+	var syncStderr io.Writer
+	var rawStderr io.Writer
+	if opts.SyncStderr != nil {
+		// SyncStderr only carries stdio sync'd through the muxer; the raw subprocess stderr
+		// (where panics and tracebacks surface) is only written to Stderr. Both channels are fed by
+		// independent goroutines, so a sink that implements stderrStreams gets a separate writer for
+		// the muxer channel instead of sharing one line-assembly buffer.
+		syncStderr = opts.SyncStderr
+		rawStderr = opts.SyncStderr
+		if streams, ok := opts.SyncStderr.(StderrStreams); ok {
+			if writer := streams.SyncStderrWriter(); writer != nil {
+				syncStderr = writer
+			}
+		}
 	}
 	return &plugin.ClientConfig{
 		HandshakeConfig: harnessplugin.Handshake,
@@ -112,6 +144,8 @@ func baseClientConfig(opts OpenerOptions) *plugin.ClientConfig {
 		SkipHostEnv:      true,
 		AutoMTLS:         true,
 		Logger:           logger,
+		Stderr:           rawStderr,
+		SyncStderr:       syncStderr,
 		StartTimeout:     startTimeout,
 	}
 }

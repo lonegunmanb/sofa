@@ -249,10 +249,14 @@ func TestWorkerRunnerEndToEndGitPodmanAndBlobStoreIntegration(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(repBytes), `"status":"ok"`)
 
-	// Verify zero leftover host temp directories in tempRoot.
+	// Verify zero leftover host temp directories in tempRoot (`plugin-logs` is the persistent
+	// per-round plugin diagnostics dir added by 097 and is expected to survive).
 	entries, err := os.ReadDir(tempRoot)
 	if err == nil {
 		for _, e := range entries {
+			if e.Name() == "plugin-logs" {
+				continue
+			}
 			sub, _ := os.ReadDir(filepath.Join(tempRoot, e.Name()))
 			assert.Empty(t, sub, "expected zero leftover temp dirs under %s/%s", tempRoot, e.Name())
 		}

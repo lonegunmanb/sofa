@@ -1,15 +1,25 @@
 package runner
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
 	goruntime "runtime"
+	"sync"
 	"testing"
+	"time"
 
+	"github.com/hashicorp/go-hclog"
+	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
+	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-
-	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 )
 
 type recordingLauncher struct {
@@ -112,4 +122,143 @@ func TestHostPlatformMatchesProcess(t *testing.T) {
 	assert.Equal(t, goruntime.GOOS, p.OS)
 	assert.Equal(t, normalizeHostArch(goruntime.GOARCH), p.Arch)
 	require.NoError(t, p.Validate())
+}
+
+const stderrHelperEnv = "SOFA_TEST_STDERR_HELPER"
+
+// TestMain lets the test binary double as a harness plugin executable: when the helper env var is
+// set the process writes a stderr marker and exits before the go-plugin handshake completes.
+func TestMain(m *testing.M) {
+	if os.Getenv(stderrHelperEnv) == "1" {
+		fmt.Fprintln(os.Stderr, "plugin-stderr-marker")
+		os.Exit(1)
+	}
+	os.Exit(m.Run())
+}
+
+// syncBuffer is a mutex-protected buffer safe for go-plugin's stderr reader goroutine.
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (s *syncBuffer) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.Write(p)
+}
+
+func (s *syncBuffer) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.buf.String()
+}
+
+// copyTestExecutable copies the running test binary so it can be launched as a plugin process.
+func copyTestExecutable(t *testing.T, dest string) {
+	t.Helper()
+	self, err := os.Executable()
+	require.NoError(t, err)
+	raw, err := os.ReadFile(self)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(dest, raw, 0o755))
+	require.NoError(t, os.Chmod(dest, 0o755))
+}
+
+func TestHostSessionLauncherForwardsPluginStderrAndLogger(t *testing.T) {
+	pluginDir := t.TempDir()
+	const harnessName = "stderrhelper"
+	exeName := "sofa-harness-" + harnessName
+	if goruntime.GOOS == "windows" {
+		exeName += ".exe"
+	}
+	pluginSubDir := filepath.Join(pluginDir, "sofa-harness-"+harnessName)
+	require.NoError(t, os.MkdirAll(pluginSubDir, 0o700))
+	copyTestExecutable(t, filepath.Join(pluginSubDir, exeName))
+
+	stderrBuf := &syncBuffer{}
+	logBuf := &syncBuffer{}
+	logger := hclog.New(&hclog.LoggerOptions{Name: "plugin-log-test", Output: logBuf, Level: hclog.Trace})
+
+	launcher := &HostSessionLauncher{
+		BaseEnv: func() []string {
+			return append(sandboxruntime.SanitizeHostBaseEnv(os.Environ()), stderrHelperEnv+"=1")
+		},
+		StartTimeout: 20 * time.Second,
+	}
+	handle, err := launcher.Launch(context.Background(), SessionLaunchRequest{
+		Phase:        "work",
+		Harness:      harnessspec.HarnessConfig{Name: harnessName},
+		MountLayout:  sandboxruntime.SessionMountLayout{HostWorkspaceDir: t.TempDir()},
+		ResolveOpts:  harnessinstaller.ResolveOptions{PluginDir: pluginDir},
+		PluginLogger: logger,
+		PluginStderr: stderrBuf,
+	})
+	if handle != nil {
+		_ = handle.Close()
+	}
+	require.Error(t, err, "the helper exits before the handshake, so Launch must fail")
+	assert.Contains(t, stderrBuf.String(), "plugin-stderr-marker",
+		"plugin subprocess stderr must be forwarded to SessionLaunchRequest.PluginStderr")
+	assert.NotEmpty(t, logBuf.String(),
+		"SessionLaunchRequest.PluginLogger must receive go-plugin diagnostics")
+}
+
+func TestContainerSessionLauncherForwardsPluginStderrAndLogger(t *testing.T) {
+	pluginDir := t.TempDir()
+	const harnessName = "containerhelper"
+	exeName := "sofa-harness-" + harnessName
+	if goruntime.GOOS == "windows" {
+		exeName += ".exe"
+	}
+	pluginSubDir := filepath.Join(pluginDir, "sofa-harness-"+harnessName)
+	require.NoError(t, os.MkdirAll(pluginSubDir, 0o700))
+	copyTestExecutable(t, filepath.Join(pluginSubDir, exeName))
+
+	stderrBuf := &syncBuffer{}
+	logBuf := &syncBuffer{}
+	logger := hclog.New(&hclog.LoggerOptions{Name: "container-plugin-log-test", Output: logBuf, Level: hclog.Trace})
+
+	// Narrow opener seam: it observes the exact OpenerOptions the launcher hands to the runtime
+	// boundary, then aborts before any container runtime is touched.
+	var observed harnessruntime.OpenerOptions
+	calls := 0
+	prev := newContainerOpener
+	newContainerOpener = func(_ sandboxruntime.SessionMountLayout, opts harnessruntime.OpenerOptions) (*harnessruntime.GRPCClientOpener, error) {
+		calls++
+		observed = opts
+		return nil, errors.New("opener seam: stop before starting the container")
+	}
+	t.Cleanup(func() { newContainerOpener = prev })
+
+	launcher := &ContainerSessionLauncher{
+		Installer:    harnessinstaller.NewInstaller(),
+		StartTimeout: 5 * time.Second,
+	}
+	handle, err := launcher.Launch(context.Background(), SessionLaunchRequest{
+		Phase:   "work",
+		Harness: harnessspec.HarnessConfig{Name: harnessName},
+		Platform: harnessinstaller.Platform{
+			OS:   goruntime.GOOS,
+			Arch: normalizeHostArch(goruntime.GOARCH),
+		},
+		ResolveOpts: harnessinstaller.ResolveOptions{
+			PluginDir:   pluginDir,
+			UserHomeDir: t.TempDir(),
+			WorkingDir:  t.TempDir(),
+		},
+		PluginLogger: logger,
+		PluginStderr: stderrBuf,
+	})
+	assert.Nil(t, handle)
+	require.Error(t, err, "the seam aborts the launch")
+	require.Equal(t, 1, calls, "the launcher must reach the runtime opener exactly once")
+
+	require.NotNil(t, observed.SyncStderr,
+		"ContainerSessionLauncher must forward SessionLaunchRequest.PluginStderr to OpenerOptions.SyncStderr")
+	assert.Same(t, stderrBuf, observed.SyncStderr,
+		"the launcher must forward the caller's writer unchanged, not a discard sink")
+	require.NotNil(t, observed.Logger,
+		"ContainerSessionLauncher must forward SessionLaunchRequest.PluginLogger to OpenerOptions.Logger")
+	assert.Same(t, logger, observed.Logger)
 }
