@@ -723,7 +723,6 @@ merge "integrate" {
 	ctx, err := applyeval.BuildEvalContext(planned, state)
 	require.NoError(t, err)
 
-
 	merged, err := applyeval.EvalReadyMerge(ctx, integrate)
 	require.NoError(t, err)
 	assert.True(t, merged.SourcesKnown)
@@ -1890,6 +1889,3 @@ dynamic_worker "fan" {
 		})
 	}
 }
-
-
-
