@@ -1368,6 +1368,32 @@ func TestSkillDirectoriesClassificationBundlingAndValidation(t *testing.T) {
 	require.ErrorContains(t, err, "worker.rel_fail")
 	require.ErrorContains(t, err, "./missing-rel-skills")
 
+	// Missing relative in-bundle skill directory inside a workers element fails fast too.
+	missingDynPlan, err := plan.New(plan.Args{
+		Directory:  configDir,
+		BundlePath: "config",
+		Nodes: []plan.NodeSpec{
+			{
+				Address: "dynamic_worker.dyn_rel_fail",
+				Kind:    "dynamic_worker",
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"workers": cty.ListVal([]cty.Value{
+						cty.ObjectVal(map[string]cty.Value{
+							"skill_directories": cty.ListVal([]cty.Value{cty.StringVal("./missing-dyn-skills")}),
+							"qc": cty.ObjectVal(map[string]cty.Value{
+								"skill_directories": cty.ListVal([]cty.Value{cty.StringVal("../missing-dyn-qc")}),
+							}),
+						}),
+					}),
+				}),
+			},
+		},
+	})
+	require.NoError(t, err)
+	err = plan.SaveArchive(filepath.Join(t.TempDir(), "missing-dyn-rel.sofaplan"), missingDynPlan, plan.ArchiveSource{ConfigDir: configDir})
+	require.ErrorContains(t, err, "dynamic_worker.dyn_rel_fail")
+	require.ErrorContains(t, err, "./missing-dyn-skills")
+
 	// plan.NormalizeSkillDirectories does not mutate the caller's input Plan.
 	origWorkerDirs := ctyStringList(t, planned.Nodes()[0].Config.GetAttr("skill_directories"))
 	assert.Equal(t, "./skills", origWorkerDirs[0])
