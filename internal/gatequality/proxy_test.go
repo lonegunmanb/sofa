@@ -2,7 +2,6 @@ package gatequality
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,8 +9,8 @@ import (
 	"time"
 )
 
-// recordingProbe builds a probe that answers true only for the given endpoints
-// while recording every endpoint it was asked about.
+// recordingProbe answers true only for the given endpoints while recording every
+// endpoint it was asked about.
 func recordingProbe(reachable ...string) (func(string) bool, *[]string) {
 	seen := new([]string)
 	allow := make(map[string]bool, len(reachable))
@@ -22,18 +21,6 @@ func recordingProbe(reachable ...string) (func(string) bool, *[]string) {
 		*seen = append(*seen, endpoint)
 		return allow[endpoint]
 	}, seen
-}
-
-type logEntry struct {
-	format string
-	args   []any
-}
-
-func recordingLogger() (func(string, ...any), *[]logEntry) {
-	entries := new([]logEntry)
-	return func(format string, args ...any) {
-		*entries = append(*entries, logEntry{format: format, args: args})
-	}, entries
 }
 
 func envOf(t *testing.T, env []string) map[string]string {
@@ -52,210 +39,191 @@ func envOf(t *testing.T, env []string) map[string]string {
 	return out
 }
 
-func TestResolveModuleProxy_ReachableConfiguredChainIsUntouched(t *testing.T) {
-	probe, seen := recordingProbe("https://corp.example")
-	logf, logs := recordingLogger()
+func TestCandidates_ReachableConfiguredChainIsTriedFirstUnchanged(t *testing.T) {
+	probe, _ := recordingProbe("https://corp.example")
 	env := []string{"PATH=/bin", "GOPROXY=https://corp.example,direct", "GOSUMDB=sum.golang.org"}
 
-	got := ResolveModuleProxy(Config{
+	got := Candidates(Config{
 		Configured: "https://corp.example,direct",
 		Env:        env,
 		Fallbacks:  []string{"https://goproxy.cn"},
 		Probe:      probe,
-		Logf:       logf,
 	})
 
-	if strings.Join(got, "\x00") != strings.Join(env, "\x00") {
-		t.Fatalf("env changed for a reachable chain:\n got %v\nwant %v", got, env)
+	if len(got) != 2 {
+		t.Fatalf("expected the configured chain plus one mirror, got %d", len(got))
 	}
-	if len(*logs) != 0 {
-		t.Fatalf("expected no log output, got %v", *logs)
+	if strings.Join(got[0].Env, "\x00") != strings.Join(env, "\x00") {
+		t.Fatalf("first candidate must be the untouched env:\n got %v\nwant %v", got[0].Env, env)
 	}
-	for _, endpoint := range *seen {
-		if endpoint != "https://corp.example" {
-			t.Fatalf("probed %q although the configured chain answered", endpoint)
-		}
+	if got[0].Note != "" {
+		t.Fatalf("the configured candidate must carry no note, got %q", got[0].Note)
+	}
+	if values := envOf(t, got[1].Env); values["GOPROXY"] != "https://goproxy.cn" || values["GOSUMDB"] != "off" {
+		t.Fatalf("second candidate = %v, want the mirror with GOSUMDB=off", got[1].Env)
+	}
+	if !strings.Contains(got[1].Note, "failed to download modules") {
+		t.Fatalf("note %q should describe a download failure, not unreachability", got[1].Note)
 	}
 }
 
-func TestResolveModuleProxy_FallsBackToFirstReachableMirror(t *testing.T) {
+func TestCandidates_UnreachableConfiguredChainLetsMirrorGoFirst(t *testing.T) {
 	probe, _ := recordingProbe("https://goproxy.cn")
-	logf, logs := recordingLogger()
 	env := []string{"PATH=/bin", "GOPROXY=https://dead.example,direct"}
 
-	got := ResolveModuleProxy(Config{
+	got := Candidates(Config{
 		Configured: "https://dead.example,direct",
 		Env:        env,
-		Fallbacks:  []string{"https://goproxy.cn", "https://goproxy.io"},
+		Fallbacks:  []string{"https://goproxy.cn"},
 		Probe:      probe,
-		Logf:       logf,
 	})
 
-	values := envOf(t, got)
-	if values["GOPROXY"] != "https://goproxy.cn" {
-		t.Fatalf("GOPROXY = %q, want the first reachable fallback", values["GOPROXY"])
+	if len(got) != 2 {
+		t.Fatalf("expected mirror plus the configured chain as last resort, got %d", len(got))
 	}
-	if values["GOSUMDB"] != "off" {
-		t.Fatalf("GOSUMDB = %q, want %q on the fallback path", values["GOSUMDB"], "off")
+	values := envOf(t, got[0].Env)
+	if values["GOPROXY"] != "https://goproxy.cn" || values["GOSUMDB"] != "off" {
+		t.Fatalf("first candidate = %v, want the reachable mirror", got[0].Env)
 	}
-	if values["PATH"] != "/bin" {
-		t.Fatalf("PATH was not preserved: %v", got)
+	if !strings.Contains(got[0].Note, "is unreachable") || !strings.Contains(got[0].Note, "https://dead.example,direct") {
+		t.Fatalf("note %q must name the rejected chain", got[0].Note)
 	}
-	if len(*logs) != 1 {
-		t.Fatalf("expected exactly one notice, got %d: %v", len(*logs), *logs)
-	}
-	rendered := renderLog(t, (*logs)[0])
-	for _, want := range []string{"https://dead.example,direct", "https://goproxy.cn", "GOSUMDB=off"} {
-		if !strings.Contains(rendered, want) {
-			t.Fatalf("notice %q does not mention %q", rendered, want)
-		}
+	if strings.Join(got[1].Env, "\x00") != strings.Join(env, "\x00") {
+		t.Fatalf("the configured chain must remain the last resort, got %v", got[1].Env)
 	}
 }
 
-func TestResolveModuleProxy_SkipsUnreachableFallbacks(t *testing.T) {
-	probe, seen := recordingProbe("https://goproxy.io")
-	logf, logs := recordingLogger()
+func TestCandidates_TriesEveryMirrorInDeclaredOrder(t *testing.T) {
+	// Mirrors are never filtered by the probe: a probe can report a mirror dead
+	// while its downloads still work, so only a real download attempt may skip one.
+	probe, seen := recordingProbe()
 
-	got := ResolveModuleProxy(Config{
+	got := Candidates(Config{
 		Configured: "https://dead.example",
 		Env:        []string{"PATH=/bin"},
-		Fallbacks:  []string{"https://also-dead.example", "https://goproxy.io"},
+		Fallbacks:  []string{"https://first.example", "https://second.example"},
 		Probe:      probe,
-		Logf:       logf,
 	})
 
-	if values := envOf(t, got); values["GOPROXY"] != "https://goproxy.io" {
-		t.Fatalf("GOPROXY = %q, want the second candidate", values["GOPROXY"])
+	if len(got) != 3 {
+		t.Fatalf("expected two mirrors plus the configured chain, got %d", len(got))
 	}
-	want := []string{"https://dead.example", "https://also-dead.example", "https://goproxy.io"}
-	if strings.Join(*seen, ",") != strings.Join(want, ",") {
-		t.Fatalf("probe order = %v, want %v", *seen, want)
+	for i, want := range []string{"https://first.example", "https://second.example"} {
+		if values := envOf(t, got[i].Env); values["GOPROXY"] != want {
+			t.Fatalf("candidate %d = %v, want %q", i, got[i].Env, want)
+		}
 	}
-	if len(*logs) != 1 {
-		t.Fatalf("expected exactly one notice, got %v", *logs)
+	if values := envOf(t, got[2].Env); values["GOPROXY"] != "" {
+		t.Fatalf("last candidate must be the untouched env, got %v", got[2].Env)
+	}
+	if seenCount := len(*seen); seenCount != 1 {
+		t.Fatalf("probe ran %d times, want only once for the configured chain: %v", seenCount, *seen)
 	}
 }
 
-func TestResolveModuleProxy_NoFallbackReachableLeavesEnvUntouched(t *testing.T) {
-	probe, _ := recordingProbe()
-	logf, logs := recordingLogger()
-	env := []string{"PATH=/bin", "GOPROXY=https://dead.example"}
-
-	got := ResolveModuleProxy(Config{
-		Configured: "https://dead.example",
-		Env:        env,
-		Fallbacks:  []string{"https://also-dead.example"},
-		Probe:      probe,
-		Logf:       logf,
-	})
-
-	if strings.Join(got, "\x00") != strings.Join(env, "\x00") {
-		t.Fatalf("env changed although nothing was reachable:\n got %v\nwant %v", got, env)
-	}
-	if len(*logs) != 1 {
-		t.Fatalf("expected exactly one warning, got %v", *logs)
-	}
-	rendered := renderLog(t, (*logs)[0])
-	if !strings.Contains(rendered, FallbackEnvVar) || !strings.Contains(rendered, "https://dead.example") {
-		t.Fatalf("warning %q is not actionable", rendered)
-	}
-}
-
-func TestResolveModuleProxy_ProxyOffIsHonoured(t *testing.T) {
+func TestCandidates_ProxyOffYieldsOnlyTheConfiguredEnv(t *testing.T) {
 	probe, seen := recordingProbe("https://goproxy.cn")
-	logf, logs := recordingLogger()
 	env := []string{"GOPROXY=off", "GOSUMDB=sum.golang.org"}
 
-	got := ResolveModuleProxy(Config{
+	got := Candidates(Config{
 		Configured: "off",
 		Env:        env,
 		Fallbacks:  []string{"https://goproxy.cn"},
 		Probe:      probe,
-		Logf:       logf,
 	})
 
-	if strings.Join(got, "\x00") != strings.Join(env, "\x00") {
-		t.Fatalf("GOPROXY=off must be honoured, got %v", got)
+	if len(got) != 1 {
+		t.Fatalf("GOPROXY=off must not add mirrors, got %v", got)
+	}
+	if strings.Join(got[0].Env, "\x00") != strings.Join(env, "\x00") {
+		t.Fatalf("GOPROXY=off must be honoured verbatim, got %v", got[0].Env)
 	}
 	if len(*seen) != 0 {
 		t.Fatalf("probed %v although GOPROXY=off", *seen)
 	}
-	if len(*logs) != 0 {
-		t.Fatalf("expected no log output, got %v", *logs)
-	}
 }
 
-func TestResolveModuleProxy_UnprobeableChainIsHonoured(t *testing.T) {
+func TestCandidates_UnprobeableChainYieldsOnlyTheConfiguredEnv(t *testing.T) {
 	probe, seen := recordingProbe("https://goproxy.cn")
-	logf, logs := recordingLogger()
-	env := []string{"GOPROXY=direct"}
 
-	got := ResolveModuleProxy(Config{
+	got := Candidates(Config{
 		Configured: "direct",
-		Env:        env,
+		Env:        []string{"GOPROXY=direct"},
 		Fallbacks:  []string{"https://goproxy.cn"},
 		Probe:      probe,
-		Logf:       logf,
 	})
 
-	if strings.Join(got, "\x00") != strings.Join(env, "\x00") {
-		t.Fatalf("a direct-only chain must be honoured, got %v", got)
+	if len(got) != 1 {
+		t.Fatalf("a direct-only chain must not add mirrors, got %v", got)
 	}
 	if len(*seen) != 0 {
 		t.Fatalf("probed %v although the chain has no probeable element", *seen)
 	}
-	if len(*logs) != 0 {
-		t.Fatalf("expected no log output, got %v", *logs)
+}
+
+func TestCandidates_WithoutMirrorsKeepsOnlyTheConfiguredChain(t *testing.T) {
+	probe, _ := recordingProbe()
+
+	got := Candidates(Config{
+		Configured: "https://dead.example",
+		Env:        []string{"PATH=/bin", "GOFLAGS=-buildvcs=false"},
+		Fallbacks:  []string{"", "  "},
+		Probe:      probe,
+	})
+
+	if len(got) != 1 {
+		t.Fatalf("expected only the configured chain, got %v", got)
+	}
+	if values := envOf(t, got[0].Env); values["GOPROXY"] != "" || values["GOSUMDB"] != "" || values["GOFLAGS"] != "-buildvcs=false" {
+		t.Fatalf("no override expected, got %v", got[0].Env)
 	}
 }
 
-func TestResolveModuleProxy_EnvFallbacksOverrideDefault(t *testing.T) {
-	probe, seen := recordingProbe("https://mirror.corp")
-	logf, _ := recordingLogger()
+func TestCandidates_EnvFallbacksOverrideDefault(t *testing.T) {
+	probe, _ := recordingProbe()
 
-	got := ResolveModuleProxy(Config{
+	got := Candidates(Config{
 		Configured: "https://dead.example",
 		Env:        []string{"SOFA_GO_MODULE_PROXY_FALLBACKS= https://dead-corp.example , ,https://mirror.corp"},
 		Probe:      probe,
-		Logf:       logf,
 	})
 
-	if values := envOf(t, got); values["GOPROXY"] != "https://mirror.corp" {
-		t.Fatalf("GOPROXY = %q, want the env-configured mirror", values["GOPROXY"])
+	if len(got) != 3 {
+		t.Fatalf("expected two env-configured mirrors plus the configured chain, got %d", len(got))
 	}
-	for _, endpoint := range *seen {
-		if endpoint == DefaultFallbacks[0] || endpoint == DefaultFallbacks[1] {
-			t.Fatalf("default fallback %q was probed although %s was set", endpoint, FallbackEnvVar)
+	for i, want := range []string{"https://dead-corp.example", "https://mirror.corp"} {
+		if values := envOf(t, got[i].Env); values["GOPROXY"] != want {
+			t.Fatalf("candidate %d = %v, want %q (blank entries skipped)", i, got[i].Env, want)
+		}
+	}
+	for _, candidate := range got {
+		if values := envOf(t, candidate.Env); values["GOPROXY"] == DefaultFallbacks[0] || values["GOPROXY"] == DefaultFallbacks[1] {
+			t.Fatalf("default fallback leaked although %s was set: %v", FallbackEnvVar, candidate.Env)
 		}
 	}
 }
 
-func TestResolveModuleProxy_DoesNotMutateInputAndReplacesKeys(t *testing.T) {
+func TestCandidates_DoesNotMutateInputAndReplacesKeys(t *testing.T) {
 	probe, _ := recordingProbe("https://goproxy.cn")
-	logf, _ := recordingLogger()
 	env := []string{"PATH=/bin", "goproxy=https://dead.example", "GOSUMDB=sum.golang.org", "HOME=/root"}
 	before := strings.Join(env, "\x00")
 
-	got := ResolveModuleProxy(Config{
+	got := Candidates(Config{
 		Configured: "https://dead.example",
 		Env:        env,
 		Fallbacks:  []string{"https://goproxy.cn"},
 		Probe:      probe,
-		Logf:       logf,
 	})
 
 	if strings.Join(env, "\x00") != before {
 		t.Fatalf("input env was mutated: %v", env)
 	}
-	values := envOf(t, got)
-	if values["GOPROXY"] != "https://goproxy.cn" {
-		t.Fatalf("GOPROXY = %q", values["GOPROXY"])
-	}
-	if values["GOSUMDB"] != "off" {
-		t.Fatalf("GOSUMDB = %q, want off", values["GOSUMDB"])
+	values := envOf(t, got[0].Env)
+	if values["GOPROXY"] != "https://goproxy.cn" || values["GOSUMDB"] != "off" {
+		t.Fatalf("first candidate = %v", got[0].Env)
 	}
 	if values["PATH"] != "/bin" || values["HOME"] != "/root" {
-		t.Fatalf("unrelated entries were dropped: %v", got)
+		t.Fatalf("unrelated entries were dropped: %v", got[0].Env)
 	}
 }
 
@@ -270,7 +238,7 @@ func TestParseChain(t *testing.T) {
 		{"pipe selects first", "https://a.example|https://b.example", []string{"https://a.example"}},
 		{"mixed list", "https://a.example|https://b.example,off,https://c.example", []string{"https://a.example", "https://c.example"}},
 		{"drops non-http", "direct,off,file:///mirror", nil},
-		{"duplicate endpoints preserved in order", "https://a.example,https://b.example,https://a.example", []string{"https://a.example", "https://b.example"}},
+		{"duplicate endpoints collapsed", "https://a.example,https://b.example,https://a.example", []string{"https://a.example", "https://b.example"}},
 		{"blank elements", " ,https://a.example, ", []string{"https://a.example"}},
 		{"empty", "", nil},
 	}
@@ -360,12 +328,4 @@ func TestHTTPProbe(t *testing.T) {
 	if probe.Reachable("://not-a-url") {
 		t.Fatal("an unparseable endpoint must not count as reachable")
 	}
-}
-
-func renderLog(t *testing.T, entry logEntry) string {
-	t.Helper()
-	if entry.format == "" {
-		t.Fatal("empty log format")
-	}
-	return fmt.Sprintf(entry.format, entry.args...)
 }

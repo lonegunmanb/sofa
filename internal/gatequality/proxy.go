@@ -9,6 +9,7 @@
 package gatequality
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -49,46 +50,74 @@ type Config struct {
 	Logf func(format string, args ...any)
 }
 
-// ResolveModuleProxy returns cfg.Env, possibly with GOPROXY and GOSUMDB
-// replaced. A slice element-wise identical to cfg.Env is returned whenever no
-// override applies. cfg.Env itself is never mutated.
-func ResolveModuleProxy(cfg Config) []string {
+// Candidate is one environment the gate may attempt, in order.
+type Candidate struct {
+	// Env is the environment for one gate attempt.
+	Env []string
+	// Note describes why this candidate is not the configured chain; empty for
+	// the configured chain itself.
+	Note string
+}
+
+// Candidates returns the environments a gate should attempt, in order.
+//
+// Probing only decides ordering: a probe can succeed while module downloads
+// still stall, so the caller must confirm a candidate by actually downloading
+// with it and move to the next one on failure. The configured chain is always
+// included — first when it is probe-reachable, last otherwise — so a genuine
+// error is reported against the operator's own configuration.
+func Candidates(cfg Config) []Candidate {
 	env := cfg.Env
 	chain := strings.TrimSpace(cfg.Configured)
 	if chain == "" {
 		chain = DefaultProxy
 	}
 	if strings.EqualFold(chain, "off") {
-		return env
+		return []Candidate{{Env: env}}
 	}
 	endpoints := ParseChain(chain)
 	if len(endpoints) == 0 {
 		// Nothing probeable (e.g. a `direct`-only chain): the operator's explicit
 		// choice stands and no outbound request is made.
-		return env
+		return []Candidate{{Env: env}}
 	}
 
 	probe := cfg.Probe
 	if probe == nil {
 		probe = HTTPProbe{}.Reachable
 	}
+	configuredReachable := false
 	for _, endpoint := range endpoints {
 		if probe(endpoint) {
-			return env
+			configuredReachable = true
+			break
 		}
 	}
 
+	mirrors := make([]Candidate, 0, len(cfg.Fallbacks))
 	for _, fallback := range fallbacksFor(cfg) {
 		fallback = strings.TrimSuffix(strings.TrimSpace(fallback), "/")
-		if fallback == "" || !probe(fallback) {
+		if fallback == "" {
 			continue
 		}
-		cfg.Logf("GOPROXY %q is unreachable, using %q with GOSUMDB=off", chain, fallback)
-		return SetValue(SetValue(env, "GOPROXY", fallback), "GOSUMDB", "off")
+		note := fmt.Sprintf("GOPROXY %q is unreachable, using %q with GOSUMDB=off", chain, fallback)
+		if configuredReachable {
+			note = fmt.Sprintf("GOPROXY %q failed to download modules, using %q with GOSUMDB=off", chain, fallback)
+		}
+		mirrors = append(mirrors, Candidate{
+			Env:  SetValue(SetValue(env, "GOPROXY", fallback), "GOSUMDB", "off"),
+			Note: note,
+		})
 	}
 
-	cfg.Logf("warning: no reachable Go module proxy found (configured %q); set GOPROXY or %s", chain, FallbackEnvVar)
-	return env
+	configured := Candidate{Env: env}
+	if configuredReachable {
+		return append([]Candidate{configured}, mirrors...)
+	}
+	if len(mirrors) == 0 {
+		return []Candidate{configured}
+	}
+	return append(mirrors, configured)
 }
 
 // EffectiveProxy resolves the configured chain: an explicit environment value

@@ -11,17 +11,25 @@
 scripts/check-go-quality.go   (//go:build ignore, package main)
   ├─ sanitizedEnv()                      existing: strips _gateway proxies
   ├─ gatequality.EffectiveProxy(...)     configured chain: env → `go env GOPROXY` → default
-  ├─ gatequality.ResolveModuleProxy(...) returns child env (may add GOPROXY/GOSUMDB)
+  ├─ gatequality.Candidates(...)         ordered attempts: mirrors (GOSUMDB=off) + configured chain
+  ├─ for each candidate: `go mod download` (60s bound); first success wins
   └─ gofmt → go vet ./... → go test ./... -count=1     unchanged authority
 
 internal/gatequality/          pure, stdlib-only, no os/exec, no globals
-  ├─ Config{Configured, Env, Fallbacks, Probe, Logf}
-  ├─ ResolveModuleProxy(cfg) []string
+  ├─ Config{Configured, Env, Fallbacks, Probe}
+  ├─ Candidate{Env, Note} / Candidates(cfg) []Candidate
   ├─ EffectiveProxy(env, goEnv func() (string, error)) string
   ├─ ParseChain(chain) []string          element → endpoint (handles `,` list and `|` fallback)
-  ├─ DefaultFallbacks / EnvFallbacksOverride (SOFA_GO_MODULE_PROXY_FALLBACKS)
-  └─ HTTPProbe{Timeout} (bounded GET against @v/list)
+  ├─ DefaultFallbacks / EnvFallbacks (SOFA_GO_MODULE_PROXY_FALLBACKS)
+  ├─ Value/SetValue                      case-insensitive env read/replace
+  └─ HTTPProbe{Timeout, Client}          bounded GET against @v/list
 ```
+
+The probe is used only for **ordering**. An endpoint can answer a health request and still stall on
+module zips (observed in this sandbox: `proxy.golang.org` intermittently answered the probe while
+`go mod download` failed with `dial tcp … i/o timeout`), so a probe alone would silently produce a
+gate failure that looks like a code defect. The script therefore confirms each candidate with a real
+bounded `go mod download` and moves on when it fails.
 
 Why a package instead of inline script code: `scripts/check-go-quality.go` is `//go:build ignore`
 package `main`, so `go test ./...` can never cover it (and `go vet ./...` skips it). Putting the
