@@ -127,6 +127,19 @@ func EvalDynamicWorkerList(
 	return items, nil
 }
 
+// workerObjectValueIsKnown reports whether a workers element was fully evaluated, which
+// makes its decoded config authoritative at apply time.
+func workerObjectValueIsKnown(val cty.Value) bool {
+	if val == cty.NilVal {
+		return false
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() {
+		return false
+	}
+	return unmarked.IsWhollyKnown()
+}
+
 // staticValueExpr exposes an already-evaluated cty value as an hcl.Expression so a plan
 // archive that stored the workers value can be re-decoded without re-parsing source.
 type staticValueExpr struct {
@@ -164,7 +177,14 @@ func materializeDynamicWorkerItem(
 ) (workerspec.Config, error) {
 	scope := fmt.Sprintf("%s[%s]", node.Address, item.Name)
 	cfg := item.Config
-	deferredExpr := strings.TrimSpace(cfg.DeferredExpression)
+	// A wholly known element object was already decoded by the same value-based worker
+	// decoder that re-binds every leaf, so it keeps sensitivity marks and all object-form
+	// members. Re-decoding the deferred template would drop those marks.
+	var deferredExpr string
+	if !workerObjectValueIsKnown(item.Value) {
+		deferredExpr = strings.TrimSpace(cfg.DeferredExpression)
+	}
+
 	if deferredExpr == "" {
 		if err := validateMaterializedWorker(&cfg, scope); err != nil {
 			return workerspec.Config{}, err
@@ -327,7 +347,10 @@ func collectMergeSourceBranches(out []string, val cty.Value, scope string) ([]st
 	case vt.IsObjectType() || vt.IsMapType():
 		return collectMergeSourceElement(out, unmarked, scope)
 	case vt.IsListType(), vt.IsSetType(), vt.IsTupleType():
-		if !unmarked.IsWhollyKnown() {
+		// Element-level knownness decides whether the branches are known: a dynamic_worker
+		// reference carries Apply-time unknowns (such as per-instance URLs) that do not
+		// affect the branch list once that block has completed.
+		if !unmarked.IsKnown() {
 			return out, false, nil
 		}
 		for it := unmarked.ElementIterator(); it.Next(); {
@@ -354,7 +377,7 @@ func collectMergeSourceBranches(out []string, val cty.Value, scope string) ([]st
 func collectMergeSourceElement(out []string, val cty.Value, scope string) ([]string, bool, error) {
 	unmarked, _ := val.UnmarkDeep()
 	vt := unmarked.Type()
-	if vt == cty.DynamicPseudoType || !unmarked.IsWhollyKnown() {
+	if vt == cty.DynamicPseudoType || !unmarked.IsKnown() {
 		return out, false, nil
 	}
 	if !vt.IsObjectType() && !vt.IsMapType() {
@@ -424,7 +447,7 @@ func appendDynamicWorkerSourceBranches(out []string, val cty.Value, scope string
 func mergeSourceWorkBranch(val cty.Value, scope string) (string, bool, error) {
 	unmarked, _ := val.UnmarkDeep()
 	vt := unmarked.Type()
-	if vt == cty.DynamicPseudoType || !unmarked.IsWhollyKnown() {
+	if vt == cty.DynamicPseudoType || !unmarked.IsKnown() {
 		return "", false, nil
 	}
 	if !vt.IsObjectType() && !vt.IsMapType() {

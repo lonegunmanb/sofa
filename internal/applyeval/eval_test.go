@@ -1031,6 +1031,7 @@ output "east_tag" {
 	require.NoError(t, err)
 	require.Len(t, items, 1)
 	assert.Equal(t, "one", items[0].Name)
+
 	assert.True(t, corespec.IsSensitive(items[0].Value))
 
 	instCfg := items[0].Config

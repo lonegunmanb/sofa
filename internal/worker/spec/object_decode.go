@@ -122,7 +122,10 @@ func DecodeWorkerObjectWithOptions(val cty.Value, defaults InheritedWorkerDefaul
 	if !unmarked.Type().IsObjectType() {
 		return NamedWorkerItem{}, fail("%s must be an object", scope)
 	}
-	attrs := unmarked.AsValueMap()
+	// Only the surface mark is removed so per-attribute sensitivity marks survive the
+	// re-bind and the decoded config keeps them.
+	shallow, _ := val.Unmark()
+	attrs := shallow.AsValueMap()
 	name, err := workerObjectName(attrs, scope)
 	if err != nil {
 		return NamedWorkerItem{}, err
