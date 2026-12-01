@@ -11,7 +11,7 @@ import grpc
 import pytest
 
 from sofa.harness.v1 import harness_pb2, harness_pb2_grpc
-from sofa_harness_antigravity.backend import (
+from sofa_harness_agy.backend import (
     AgentBackend,
     AgentSession,
     GoogleAntigravityBackend,
@@ -22,7 +22,7 @@ from sofa_harness_antigravity.backend import (
     TurnOutcome,
     classify_exception,
 )
-from sofa_harness_antigravity.servicer import AgentHarnessServicer
+from sofa_harness_agy.servicer import AgentHarnessServicer
 
 
 class _DummyContext:
@@ -51,7 +51,7 @@ async def _start_inproc_servicer(backend: AgentBackend | None = None):
 async def test_get_capabilities() -> None:
     servicer = AgentHarnessServicer()
     resp = await servicer.GetCapabilities(harness_pb2.GetCapabilitiesRequest(), _DummyContext())
-    assert resp.harness_name == "antigravity"
+    assert resp.harness_name == "agy"
     assert resp.protocol_version == 1
     assert list(resp.supported_provider_types) == []
     assert resp.supports_session_resume is True

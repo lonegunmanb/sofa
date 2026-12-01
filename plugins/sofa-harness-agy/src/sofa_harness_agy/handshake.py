@@ -329,6 +329,39 @@ async def start_grpc_server(
     await health_servicer.set("plugin", health_pb2.HealthCheckResponse.SERVING)
     await health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
 
+    managed_ref: list[ManagedGRPCServer] = []
+
+    async def _shutdown_rpc(_request: bytes, _context: grpc.aio.ServicerContext) -> bytes:
+        close_fn = getattr(servicer, "close_all", None)
+        if callable(close_fn):
+            try:
+                await close_fn()
+            except Exception:
+                pass
+
+        async def _deferred_stop() -> None:
+            await asyncio.sleep(0.05)
+            if managed_ref:
+                await managed_ref[0].stop(grace=0.2)
+
+        asyncio.create_task(_deferred_stop())
+        return b""
+
+    grpc_server.add_generic_rpc_handlers(
+        [
+            grpc.method_handlers_generic_handler(
+                "plugin.GRPCController",
+                {
+                    "Shutdown": grpc.unary_unary_rpc_method_handler(
+                        _shutdown_rpc,
+                        request_deserializer=lambda b: b,
+                        response_serializer=lambda b: b,
+                    )
+                },
+            )
+        ]
+    )
+
     # Enforce strict ECDSA P-256 mTLS on the internal loopback port too (zero plaintext ports).
     in_srv_cert, in_srv_key, _ = _generate_p256_cert_pair("localhost")
     in_cli_cert, in_cli_key, _ = _generate_p256_cert_pair("sofa-internal-proxy")
@@ -347,8 +380,6 @@ async def start_grpc_server(
     if internal_port <= 0:
         raise HandshakeError("failed to bind internal loopback mTLS gRPC port")
     await grpc_server.start()
-
-    managed_ref: list[ManagedGRPCServer] = []
 
     async def _handle_client(client_reader: asyncio.StreamReader, client_writer: asyncio.StreamWriter) -> None:
         upstream_writer: asyncio.StreamWriter | None = None

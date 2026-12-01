@@ -1,4 +1,4 @@
-"""CLI entrypoint for sofa-harness-antigravity gRPC plugin."""
+"""CLI entrypoint for sofa-harness-agy gRPC plugin."""
 
 from __future__ import annotations
 
@@ -6,13 +6,13 @@ import asyncio
 import signal
 import sys
 
-from sofa_harness_antigravity.handshake import (
+from sofa_harness_agy.handshake import (
     HandshakeError,
     configure_stderr_logging,
     prepare_handshake,
     start_grpc_server,
 )
-from sofa_harness_antigravity.servicer import AgentHarnessServicer
+from sofa_harness_agy.servicer import AgentHarnessServicer
 
 
 async def _serve() -> int:

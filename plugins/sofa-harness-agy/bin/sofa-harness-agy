@@ -5,6 +5,6 @@ if [ -d "$SELF_DIR/../src" ]; then
   export PYTHONPATH="$SELF_DIR/../src${PYTHONPATH:+:$PYTHONPATH}"
 fi
 if [ -x "$SELF_DIR/python/bin/python3" ]; then
-  exec "$SELF_DIR/python/bin/python3" -m sofa_harness_antigravity "$@"
+  exec "$SELF_DIR/python/bin/python3" -m sofa_harness_agy "$@"
 fi
-exec python3 -m sofa_harness_antigravity "$@"
+exec python3 -m sofa_harness_agy "$@"

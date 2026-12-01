@@ -103,6 +103,7 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "main", planCfg.UpstreamRef)
 	assert.Equal(t, "sandbox.go_dev", planCfg.Sandbox.GetAttr("address").AsString())
+	assert.Equal(t, "host", planCfg.Sandbox.GetAttr("runtime").AsString())
 	assert.Equal(t, "harness.copilot", planCfg.Harness.GetAttr("address").AsString())
 	assert.Equal(t, "model_provider.work", planCfg.ModelProvider.GetAttr("address").AsString())
 	assert.Equal(t, "optional", planCfg.HumanApproval)
@@ -152,19 +153,18 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 
 	require.NotNil(t, workerCfg.QC, "dynamic_worker.implement_slices must configure qc")
 	assert.Equal(t, "sandbox.qc_audit", workerCfg.QC.Sandbox.GetAttr("address").AsString())
-	assert.Equal(t, "harness.copilot", workerCfg.QC.Harness.GetAttr("address").AsString())
+	assert.Equal(t, "host", workerCfg.QC.Sandbox.GetAttr("runtime").AsString())
+	assert.Equal(t, "harness.agy", workerCfg.QC.Harness.GetAttr("address").AsString())
 	assert.True(t, workerCfg.QC.ModelProviderSet)
-	assert.Equal(t, "model_provider.qc", workerCfg.QC.ModelProvider.GetAttr("address").AsString())
+	assert.True(t, workerCfg.QC.ModelProvider.IsNull(), "agy qc must set model_provider = null to bypass worker provider inheritance")
+	assert.Equal(t, "gemini-4-carbon-medium", workerCfg.QC.Model)
 	assert.Greater(t, workerCfg.QC.Criteria.LengthInt(), 0)
 
 	require.Len(t, workerCfg.QC.Gatekeepers, 1)
 	gk := workerCfg.QC.Gatekeepers[0]
 	assert.Equal(t, "go_quality", gk.Name)
 	assert.True(t, gk.RequireCleanTree)
-	joinedCmd := strings.Join(gk.Command, " ")
-	assert.Contains(t, joinedCmd, "gofmt")
-	assert.Contains(t, joinedCmd, "go vet ./...")
-	assert.Contains(t, joinedCmd, "go test ./... -count=1")
+	assert.Equal(t, []string{"go", "run", "./scripts/check-go-quality.go"}, gk.Command)
 
 	assert.Equal(t, "merge", mergeNode.Kind)
 	assert.Equal(t, "1", dynNode.Config.GetAttr("parallelism").AsBigFloat().Text('f', 0))
@@ -196,10 +196,10 @@ func TestInstallLocalPluginsOutputLayoutMatchesHarnessInstaller(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "install-local-plugins.go failed: %s", string(out))
 
-	// Stage deterministic offline layout for antigravity matching build_linux_bundle.py output.
-	agDir := filepath.Join(pluginDir, "sofa-harness-antigravity", "linux_amd64")
+	// Stage deterministic offline layout for agy matching build_linux_bundle.py output.
+	agDir := filepath.Join(pluginDir, "sofa-harness-agy", "linux_amd64")
 	require.NoError(t, os.MkdirAll(filepath.Join(agDir, "python", "bin"), 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(agDir, "sofa-harness-antigravity"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(agDir, "sofa-harness-agy"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
 	require.NoError(t, os.WriteFile(filepath.Join(agDir, "python", "bin", "python3"), []byte("#!/bin/sh\nexit 0\n"), 0o755))
 
 	inst := installer.NewInstaller()
@@ -238,11 +238,11 @@ func TestInstallLocalPluginsOutputLayoutMatchesHarnessInstaller(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "#!/bin/sh\necho fake-copilot\n", string(replacedBytes))
 
-	agPrepared, err := inst.Prepare(context.Background(), harnessspec.HarnessConfig{Name: "antigravity"}, platform, opts)
+	agPrepared, err := inst.Prepare(context.Background(), harnessspec.HarnessConfig{Name: "agy"}, platform, opts)
 	require.NoError(t, err)
-	assert.Equal(t, "/.sofa/harness/sofa-harness-antigravity", agPrepared.ContainerPath)
+	assert.Equal(t, "/.sofa/harness/sofa-harness-agy", agPrepared.ContainerPath)
 
-	agEntryInfo, err := os.Lstat(filepath.Join(agPrepared.HostDir, "sofa-harness-antigravity"))
+	agEntryInfo, err := os.Lstat(filepath.Join(agPrepared.HostDir, "sofa-harness-agy"))
 	require.NoError(t, err)
 	assert.True(t, agEntryInfo.Mode().IsRegular())
 }

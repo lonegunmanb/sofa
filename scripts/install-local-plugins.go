@@ -1,7 +1,7 @@
 //go:build ignore
 
 // Command install-local-plugins cross-builds and atomically installs local
-// sofa-harness-copilot and sofa-harness-antigravity plugin bundles into
+// sofa-harness-copilot and sofa-harness-agy plugin bundles into
 // <plugin-dir>/sofa-harness-<name>/<os>_<arch>/ so sofa server --dev and
 // internal/harness/installer discover them directly in local plugin mode.
 // -host installs for the current machine (equivalent to -os runtime.GOOS -arch runtime.GOARCH).
@@ -45,8 +45,8 @@ func run() error {
 	copilotBinFlag := flag.String("copilot-linux-bin", "", "path to a pre-downloaded Linux copilot binary (overrides copilot-sdk bundler)")
 	copilotSrcFlag := flag.String("copilot-src", "", "Go package or local stub path to cross-compile as bin/copilot (overrides copilot-sdk bundler)")
 	cacheDirFlag := flag.String("cache-dir", filepath.Join(".sofa", "cache"), "cache directory for copilot-sdk bundler artifacts")
-	skipAntigravitySDKFlag := flag.Bool("skip-antigravity-sdk", false, "pass --skip-sdk to build_linux_bundle.py")
-	onlyFlag := flag.String("only", "", "optional filter: copilot or antigravity (empty installs both)")
+	skipAgySDKFlag := flag.Bool("skip-agy-sdk", false, "pass --skip-sdk to build_linux_bundle.py")
+	onlyFlag := flag.String("only", "", "optional filter: copilot or agy (empty installs both)")
 	printTargetFlag := flag.Bool("print-target", false, "print the resolved <os>/<arch> target and exit without building")
 	flag.Parse()
 
@@ -55,8 +55,8 @@ func run() error {
 	}
 
 	only := strings.TrimSpace(strings.ToLower(*onlyFlag))
-	if only != "" && only != "copilot" && only != "antigravity" {
-		return fmt.Errorf("unsupported -only %q: expected copilot, antigravity, or empty", *onlyFlag)
+	if only != "" && only != "copilot" && only != "agy" {
+		return fmt.Errorf("unsupported -only %q: expected copilot, agy, or empty", *onlyFlag)
 	}
 
 	targetOS, arch, hostMode, err := resolveTargetPlatform(*hostFlag, strings.TrimSpace(*targetOSFlag), strings.TrimSpace(*archFlag), strings.TrimSpace(*runtimeBinFlag))
@@ -92,9 +92,9 @@ func run() error {
 			return fmt.Errorf("install sofa-harness-copilot: %w", err)
 		}
 	}
-	if only == "" || only == "antigravity" {
-		if err := buildAndInstallAntigravity(repoRoot, pluginDir, targetOS, arch, hostMode, *skipAntigravitySDKFlag); err != nil {
-			return fmt.Errorf("install sofa-harness-antigravity: %w", err)
+	if only == "" || only == "agy" {
+		if err := buildAndInstallAgy(repoRoot, pluginDir, targetOS, arch, hostMode, *skipAgySDKFlag); err != nil {
+			return fmt.Errorf("install sofa-harness-agy: %w", err)
 		}
 	}
 	return nil
@@ -161,13 +161,13 @@ func findRepoRoot() (string, error) {
 	dir := filepath.Clean(wd)
 	for {
 		copilotDir := filepath.Join(dir, "plugins", "sofa-harness-copilot", "scripts", "build-bundle.go")
-		agDir := filepath.Join(dir, "plugins", "sofa-harness-antigravity", "scripts", "build_linux_bundle.py")
+		agDir := filepath.Join(dir, "plugins", "sofa-harness-agy", "scripts", "build_linux_bundle.py")
 		if fileExists(copilotDir) && fileExists(agDir) {
 			return dir, nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
-			return "", fmt.Errorf("must run inside sofa repository root (could not locate plugins/sofa-harness-{copilot,antigravity} from %q)", wd)
+			return "", fmt.Errorf("must run inside sofa repository root (could not locate plugins/sofa-harness-{copilot,agy} from %q)", wd)
 		}
 		dir = parent
 	}
@@ -354,8 +354,8 @@ func validateExplicitCopilotBin(explicitBin string) (string, error) {
 	return abs, nil
 }
 
-func buildAndInstallAntigravity(repoRoot, pluginDir, targetOS, arch string, hostMode, skipSDK bool) error {
-	const exeName = "sofa-harness-antigravity"
+func buildAndInstallAgy(repoRoot, pluginDir, targetOS, arch string, hostMode, skipSDK bool) error {
+	const exeName = "sofa-harness-agy"
 	pluginBase := filepath.Join(pluginDir, exeName)
 	if err := os.MkdirAll(pluginBase, 0o755); err != nil {
 		return fmt.Errorf("create plugin base dir %q: %w", pluginBase, err)
@@ -369,10 +369,10 @@ func buildAndInstallAntigravity(repoRoot, pluginDir, targetOS, arch string, host
 
 	agDir := filepath.Join(repoRoot, "plugins", exeName)
 	if hostMode {
-		return installHostAntigravityEntrypoint(agDir, pluginBase, stageParent, targetOS, arch, exeName)
+		return installHostAgyEntrypoint(agDir, pluginBase, stageParent, targetOS, arch, exeName)
 	}
 	if targetOS != "linux" {
-		return fmt.Errorf("container bundles for sofa-harness-antigravity support linux only (requested %s/%s); use -host for a native entrypoint", targetOS, arch)
+		return fmt.Errorf("container bundles for sofa-harness-agy support linux only (requested %s/%s); use -host for a native entrypoint", targetOS, arch)
 	}
 	scriptArgs := []string{"scripts/build_linux_bundle.py", "--out", stageParent, "--arch", arch}
 	if skipSDK {
@@ -409,11 +409,11 @@ func buildAndInstallAntigravity(repoRoot, pluginDir, targetOS, arch string, host
 	return nil
 }
 
-// installHostAntigravityEntrypoint stages a symlink-free launcher that runs the antigravity plugin
+// installHostAgyEntrypoint stages a symlink-free launcher that runs the agy plugin
 // from the local uv project (or its .venv) instead of a self-contained Linux python bundle.
-func installHostAntigravityEntrypoint(agDir, pluginBase, stageParent, targetOS, arch, exeName string) error {
+func installHostAgyEntrypoint(agDir, pluginBase, stageParent, targetOS, arch, exeName string) error {
 	if _, err := os.Stat(filepath.Join(agDir, "pyproject.toml")); err != nil {
-		return fmt.Errorf("antigravity plugin source %q is missing pyproject.toml: %w", agDir, err)
+		return fmt.Errorf("agy plugin source %q is missing pyproject.toml: %w", agDir, err)
 	}
 
 	entryName := exeName
@@ -425,7 +425,7 @@ func installHostAntigravityEntrypoint(agDir, pluginBase, stageParent, targetOS, 
 		return fmt.Errorf("create staged host entrypoint dir %q: %w", stagedBundle, err)
 	}
 	entryPath := filepath.Join(stagedBundle, entryName)
-	body := hostAntigravityLauncher(targetOS, agDir)
+	body := hostAgyLauncher(targetOS, agDir)
 	if err := os.WriteFile(entryPath, []byte(body), 0o755); err != nil {
 		return fmt.Errorf("write host entrypoint %q: %w", entryPath, err)
 	}
@@ -446,24 +446,24 @@ func installHostAntigravityEntrypoint(agDir, pluginBase, stageParent, targetOS, 
 	return nil
 }
 
-// hostAntigravityLauncher renders the platform launcher body for the host antigravity entrypoint.
-func hostAntigravityLauncher(targetOS, pluginDir string) string {
+// hostAgyLauncher renders the platform launcher body for the host agy entrypoint.
+func hostAgyLauncher(targetOS, pluginDir string) string {
 	if targetOS == "windows" {
 		return strings.Join([]string{
 			"@echo off",
 			"setlocal",
 			`set "PLUGIN_DIR=` + pluginDir + `"`,
+			`set "PYTHONPATH=%PLUGIN_DIR%\src;%PLUGIN_DIR%\src\sofa_harness_agy\proto;%PYTHONPATH%"`,
 			`if exist "%PLUGIN_DIR%\.venv\Scripts\python.exe" (`,
-			`  "%PLUGIN_DIR%\.venv\Scripts\python.exe" -m sofa_harness_antigravity %*`,
+			`  "%PLUGIN_DIR%\.venv\Scripts\python.exe" -m sofa_harness_agy %*`,
 			"  exit /b %ERRORLEVEL%",
 			")",
 			"where uv >nul 2>nul",
 			"if %ERRORLEVEL%==0 (",
-			`  uv run --project "%PLUGIN_DIR%" python -m sofa_harness_antigravity %*`,
+			`  uv run --project "%PLUGIN_DIR%" python -m sofa_harness_agy %*`,
 			"  exit /b %ERRORLEVEL%",
 			")",
-			`set "PYTHONPATH=%PLUGIN_DIR%\src;%PYTHONPATH%"`,
-			"python -m sofa_harness_antigravity %*",
+			"python -m sofa_harness_agy %*",
 			"exit /b %ERRORLEVEL%",
 			"",
 		}, "\r\n")
@@ -472,15 +472,15 @@ func hostAntigravityLauncher(targetOS, pluginDir string) string {
 		"#!/bin/sh",
 		"set -eu",
 		`PLUGIN_DIR="` + pluginDir + `"`,
+		`PYTHONPATH="$PLUGIN_DIR/src:$PLUGIN_DIR/src/sofa_harness_agy/proto${PYTHONPATH:+:$PYTHONPATH}"`,
+		"export PYTHONPATH",
 		`if [ -x "$PLUGIN_DIR/.venv/bin/python3" ]; then`,
-		`  exec "$PLUGIN_DIR/.venv/bin/python3" -m sofa_harness_antigravity "$@"`,
+		`  exec "$PLUGIN_DIR/.venv/bin/python3" -m sofa_harness_agy "$@"`,
 		"fi",
 		"if command -v uv >/dev/null 2>&1; then",
-		`  exec uv run --project "$PLUGIN_DIR" python -m sofa_harness_antigravity "$@"`,
+		`  exec uv run --project "$PLUGIN_DIR" python -m sofa_harness_agy "$@"`,
 		"fi",
-		`PYTHONPATH="$PLUGIN_DIR/src${PYTHONPATH:+:$PYTHONPATH}"`,
-		"export PYTHONPATH",
-		`exec python3 -m sofa_harness_antigravity "$@"`,
+		`exec python3 -m sofa_harness_agy "$@"`,
 		"",
 	}, "\n")
 }

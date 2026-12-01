@@ -1,8 +1,8 @@
-"""Build a self-contained, symlink-free Linux bundle for sofa-harness-antigravity.
+"""Build a self-contained, symlink-free Linux bundle for sofa-harness-agy.
 
-Produces `<out>/sofa-harness-antigravity/{sofa-harness-antigravity, python/...}` using
+Produces `<out>/sofa-harness-agy/{sofa-harness-agy, python/...}` using
 `uv` standalone Linux CPython + manylinux wheels so bare containers such as `golang:1.27`
-can launch `--entrypoint /.sofa/harness/sofa-harness-antigravity` without pre-installed Python.
+can launch `--entrypoint /.sofa/harness/sofa-harness-agy` without pre-installed Python.
 """
 
 from __future__ import annotations
@@ -25,9 +25,9 @@ _LAUNCHER_BODY = """#!/bin/sh
 set -eu
 SELF_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 if [ -x "$SELF_DIR/python/bin/python3" ]; then
-  exec "$SELF_DIR/python/bin/python3" -m sofa_harness_antigravity "$@"
+  exec "$SELF_DIR/python/bin/python3" -m sofa_harness_agy "$@"
 fi
-exec python3 -m sofa_harness_antigravity "$@"
+exec python3 -m sofa_harness_agy "$@"
 """
 
 
@@ -82,7 +82,7 @@ def build_bundle(out_dir: Path, arch: str, include_sdk: bool = True) -> Path:
 
     uv_py_name, uv_platform = _ARCH_MAP[arch]
     plugin_root = Path(__file__).resolve().parent.parent
-    bundle_root = out_dir / "sofa-harness-antigravity"
+    bundle_root = out_dir / "sofa-harness-agy"
     if bundle_root.exists():
         shutil.rmtree(bundle_root)
     bundle_root.mkdir(parents=True, exist_ok=True)
@@ -151,19 +151,19 @@ def build_bundle(out_dir: Path, arch: str, include_sdk: bool = True) -> Path:
             ]
         )
 
-        # Install sofa_harness_antigravity package directly into site-packages (no editable links).
-        src_pkg = plugin_root / "src" / "sofa_harness_antigravity"
-        pkg_dest = site_packages / "sofa_harness_antigravity"
+        # Install sofa_harness_agy package directly into site-packages (no editable links).
+        src_pkg = plugin_root / "src" / "sofa_harness_agy"
+        pkg_dest = site_packages / "sofa_harness_agy"
         _strip_symlinks_and_copy(src_pkg, pkg_dest)
 
-    launcher_path = bundle_root / "sofa-harness-antigravity"
+    launcher_path = bundle_root / "sofa-harness-agy"
     launcher_path.write_bytes(_LAUNCHER_BODY.replace("\r\n", "\n").encode("utf-8"))
     os.chmod(launcher_path, stat.S_IRWXU | stat.S_IRGRP | stat.S_IXGRP | stat.S_IROTH | stat.S_IXOTH)
     return bundle_root
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Build self-contained Linux sofa-harness-antigravity bundle")
+    parser = argparse.ArgumentParser(description="Build self-contained Linux sofa-harness-agy bundle")
     parser.add_argument("--out", default="./dist", help="Output parent directory")
     parser.add_argument("--arch", default="amd64", choices=["amd64", "arm64"], help="Target Linux architecture")
     parser.add_argument(

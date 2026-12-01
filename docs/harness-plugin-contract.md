@@ -1,8 +1,8 @@
 # sofa AgentHarness 插件交互协议契约（Frozen Draft）
 
-本文档定义宿主机工作进程（`sofa-worker`）与沙箱容器内多语言 Agent Harness 插件（如 Go 实现的 `sofa-harness-copilot`、Python 实现的 `sofa-harness-antigravity`）之间的完整交互契约。
+本文档定义宿主机工作进程（`sofa-worker`）与沙箱容器/宿主机内多语言 Agent Harness 插件（如 Go 实现的 `sofa-harness-copilot`、Python 实现的 `sofa-harness-agy`）之间的完整交互契约。
 
-本契约基于对 `r42` 生产源码（`internal/copilot/session.go`、`mcp_resource_tool.go`、`internal/cli/runtime.go`、`runtime_workflow_tools.go`）与 `google-antigravity` Python SDK 的逐行核对设计，确保通过统一的 `hashicorp/go-plugin`（gRPC）边界即可 **100% 无损复现 `r42` 操控 `copilot-sdk/go` → `copilot` CLI 的全部会话、钩子、配额回滚、流式事件、卡死恢复与错误分类能力**，同时让非 Go 语言插件保持极简实现。
+本契约基于对 `r42` 生产源码（`internal/copilot/session.go`、`mcp_resource_tool.go`、`internal/cli/runtime.go`、`runtime_workflow_tools.go`）、`agy acp`（Agent Client Protocol v1）与 `google-antigravity` Python SDK 的逐行核对设计，确保通过统一的 `hashicorp/go-plugin`（gRPC）边界即可 **100% 无损复现 `r42` 操控 `copilot-sdk/go` → `copilot` CLI 的全部会话、钩子、配额回滚、流式事件、卡死恢复与错误分类能力**，同时让非 Go 语言插件保持极简实现。
 
 ---
 
@@ -474,11 +474,11 @@ type Opener interface {
 
 ---
 
-## 6. 与 `sofa-harness-copilot`（对比 `r42`）及 `sofa-harness-antigravity` 的 1:1 映射表
+## 6. 与 `sofa-harness-copilot`（对比 `r42`）及 `sofa-harness-agy`（`acp` + `key` 双模式）的 1:1 映射表
 
-| 协议能力点 | `sofa-harness-copilot`（Go + `copilot-sdk/go`）映射方式 | `sofa-harness-antigravity`（Python + `google-antigravity`）映射方式 |
+| 协议能力点 | `sofa-harness-copilot`（Go + `copilot-sdk/go`）映射方式 | `sofa-harness-agy`（Python：`agy acp` + `google-antigravity` SDK 双模式）映射方式 |
 | :--- | :--- | :--- |
-| **底层进程启动** | `sdk.NewClient(&sdk.ClientOptions{Connection: sdk.StdioConnection{Path: cliPath}})`（`harness_env` 仅传给 `copilot` CLI 进程环境） | `async with Agent(LocalAgentConfig(...))`（`harness_env` 注入 SDK 初始化配置，隔离于命令工具环境） |
+| **底层进程启动** | `sdk.NewClient(&sdk.ClientOptions{Connection: sdk.StdioConnection{Path: cliPath}})`（`harness_env` 仅传给 `copilot` CLI 进程环境） | 无 `GEMINI_API_KEY`（或 `options.mode = "acp"`）时拉起 `agy acp`（复用本机 OAuth 登录态或 API Key）；配置 `GEMINI_API_KEY`（或 `options.mode = "key"`）时调 `Agent(LocalAgentConfig(...))` |
 | **`OpenSession` 模型与推理** | `SessionConfig{Model, ReasoningEffort, SystemMessage{Mode: "append"}, WorkingDirectory, ConfigDirectory, Streaming: true}` | `LocalAgentConfig(system_instructions=..., capabilities=CapabilitiesConfig(...))` |
 | **正交 `ProviderConfig`** | 1:1 映射为 `&sdk.ProviderConfig{Type, BaseURL, WireAPI, Transport, Headers, ModelID, WireModel, APIKey/BearerToken}`；未传时为 `nil` | 未传时使用原生认证（如 `GEMINI_API_KEY`）；若传入不支持的第三方 `ProviderConfig.type`，返回 `ERROR_CATEGORY_UNSUPPORTED_CAPABILITY` |
 | **`host_tools` 挂载** | 每个 `HostToolSpec` 构造一个 `sdk.Tool{Name, Description, Parameters, Handler}`，`Handler` 向当前活跃 `RunTurn` 流发 `InvokeHostToolRequest` 并阻塞等待 `InvokeHostToolResponse` | 每个 `HostToolSpec` 动态包装为异步 Python Tool 函数，通过当前 `RunTurn` 的 `asyncio.Queue` 发送 `InvokeHostToolRequest` 并 `await` 对应 `Future` |
@@ -505,14 +505,14 @@ sofa/
     │   ├── go.mod                          # 独立 Go Module: github.com/lonegunmanb/sofa-harness-copilot
     │   │                                   # 孵化期通过 replace github.com/lonegunmanb/sofa => ../.. 引用公开 pkg/harnessplugin
     │   └── cmd/sofa-harness-copilot/
-    └── sofa-harness-antigravity/
-        ├── pyproject.toml                  # 独立 Python 工程: sofa-harness-antigravity (依赖 google-antigravity + grpcio)
-        └── src/sofa_harness_antigravity/
+    └── sofa-harness-agy/
+        ├── pyproject.toml                  # 独立 Python 工程: sofa-harness-agy (支持 agy acp + google-antigravity SDK)
+        └── src/sofa_harness_agy/
 ```
 
 ### 三大工程收益
-1. **单提交原子演进**：修改 `harness.proto` 后，在同一提交内即可同步更新 `pkg/harnessplugin`、`plugins/sofa-harness-copilot` 与 `plugins/sofa-harness-antigravity`，直接跑通双栈集成测试。
+1. **单提交原子演进**：修改 `harness.proto` 后，在同一提交内即可同步更新 `pkg/harnessplugin`、`plugins/sofa-harness-copilot` 与 `plugins/sofa-harness-agy`，直接跑通双栈集成测试。
 2. **编译器级防耦合（零特例不破功）**：
    - `plugins/sofa-harness-copilot/go.mod` 从第一天起就使用最终独立模块名 `github.com/lonegunmanb/sofa-harness-copilot`，Go 编译器从语法层**强制禁止其引用 `sofa/internal/...`**；
-   - 运行与测试时，构建脚本将两个插件输出到 `<plugin_dir>/sofa-harness-copilot` 与 `<plugin_dir>/sofa-harness-antigravity`，`sofa` 100% 走标准本地外部插件目录（省略 `source`/`version`）拉起容器内 `go-plugin` 进程，主程序内无任何特权分支。
-3. **五分钟无损拆仓**：待业务全链路跑通、`harness.proto` 稳定冻结后，直接将 `plugins/sofa-harness-copilot` 与 `plugins/sofa-harness-antigravity` 迁出为独立仓库，仅需删掉 `go.mod` 中的一行 `replace`（及调整 `protoc` 脚本路径）即可直接配置 GitHub Releases 发布流水线，业务代码零改动。
+   - 运行与测试时，构建脚本将两个插件输出到 `<plugin_dir>/sofa-harness-copilot` 与 `<plugin_dir>/sofa-harness-agy`，`sofa` 100% 走标准本地外部插件目录（省略 `source`/`version`）拉起 `go-plugin` 进程，主程序内无任何特权分支。
+3. **五分钟无损拆仓**：待业务全链路跑通、`harness.proto` 稳定冻结后，直接将 `plugins/sofa-harness-copilot` 与 `plugins/sofa-harness-agy` 迁出为独立仓库，仅需删掉 `go.mod` 中的一行 `replace`（及调整 `protoc` 脚本路径）即可直接配置 GitHub Releases 发布流水线，业务代码零改动。

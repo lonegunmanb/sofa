@@ -18,14 +18,14 @@ from cryptography.x509.oid import NameOID
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
 from sofa.harness.v1 import harness_pb2, harness_pb2_grpc
-from sofa_harness_antigravity.handshake import (
+from sofa_harness_agy.handshake import (
     MAGIC_COOKIE_KEY,
     MAGIC_COOKIE_VALUE,
     HandshakeError,
     prepare_handshake,
     start_grpc_server,
 )
-from sofa_harness_antigravity.servicer import AgentHarnessServicer
+from sofa_harness_agy.servicer import AgentHarnessServicer
 
 
 def _generate_client_cert_pair(curve=None) -> tuple[bytes, bytes]:
@@ -152,7 +152,7 @@ async def test_handshake_mtls_server_serves_health_and_rejects_rogue_client(
 
             harness_stub = harness_pb2_grpc.AgentHarnessStub(chan)
             caps = await harness_stub.GetCapabilities(harness_pb2.GetCapabilitiesRequest())
-            assert caps.harness_name == "antigravity"
+            assert caps.harness_name == "agy"
             assert caps.protocol_version == 1
 
         # Rogue client without valid client key/cert MUST fail mTLS handshake.
@@ -235,3 +235,48 @@ async def test_handshake_accepts_p521_client_cert_matching_go_plugin_mtls(
         writer.close()
     finally:
         await server.stop(grace=0.5)
+
+
+async def test_grpc_controller_shutdown_unblocks_wait_for_termination(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    client_cert_pem, client_key_pem = _generate_client_cert_pair()
+    monkeypatch.setenv(MAGIC_COOKIE_KEY, MAGIC_COOKIE_VALUE)
+    monkeypatch.setenv("PLUGIN_CLIENT_CERT", client_cert_pem.decode("utf-8"))
+    monkeypatch.setenv("PLUGIN_MIN_PORT", "0")
+    monkeypatch.delenv("PLUGIN_UNIX_SOCKET_DIR", raising=False)
+
+    stdout_buf = io.StringIO()
+    prepared = prepare_handshake()
+    server, _, bound_addr = await start_grpc_server(
+        servicer=AgentHarnessServicer(),
+        prepared=prepared,
+        stdout=stdout_buf,
+    )
+    b64 = stdout_buf.getvalue().rstrip("\n").split("|")[5]
+    der = base64.b64decode(b64 + "=" * (-len(b64) % 4), validate=True)
+    server_cert_pem = x509.load_der_x509_certificate(der).public_bytes(serialization.Encoding.PEM)
+
+    port = bound_addr.rsplit(":", 1)[1]
+    trusted_creds = grpc.ssl_channel_credentials(
+        root_certificates=server_cert_pem,
+        private_key=client_key_pem,
+        certificate_chain=client_cert_pem,
+    )
+    wait_task = asyncio.create_task(server.wait_for_termination())
+    async with grpc.aio.secure_channel(
+        f"127.0.0.1:{port}",
+        trusted_creds,
+        options=[("grpc.ssl_target_name_override", "localhost")],
+    ) as chan:
+        shutdown_rpc = chan.unary_unary(
+            "/plugin.GRPCController/Shutdown",
+            request_serializer=lambda b: b,
+            response_deserializer=lambda b: b,
+        )
+        resp = await shutdown_rpc(b"")
+        assert resp == b""
+
+    await asyncio.wait_for(wait_task, timeout=2.0)

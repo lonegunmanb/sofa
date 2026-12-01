@@ -29,13 +29,13 @@ import (
 
 const antigravityIntegrationImage = "docker.io/library/golang:1.27"
 
-func buildAntigravityLinuxPluginBundle(t *testing.T, arch string) string {
+func buildAgyLinuxPluginBundle(t *testing.T, arch string) string {
 	t.Helper()
 
 	pluginRoot := t.TempDir()
 	bundleStaging := t.TempDir()
 
-	pluginDir, err := filepath.Abs(filepath.Join("..", "..", "..", "plugins", "sofa-harness-antigravity"))
+	pluginDir, err := filepath.Abs(filepath.Join("..", "..", "..", "plugins", "sofa-harness-agy"))
 	require.NoError(t, err)
 
 	cmd := exec.Command(
@@ -46,25 +46,25 @@ func buildAntigravityLinuxPluginBundle(t *testing.T, arch string) string {
 	)
 	cmd.Dir = pluginDir
 	out, err := cmd.CombinedOutput()
-	require.NoError(t, err, "build antigravity linux bundle: %s", string(out))
+	require.NoError(t, err, "build agy linux bundle: %s", string(out))
 
-	// Stage into <plugin_dir>/sofa-harness-antigravity/linux_<arch>/ so local 013 installer
-	// platform-specific discovery finds {sofa-harness-antigravity, python/...} with zero hardcoded paths.
-	builtDir := filepath.Join(bundleStaging, "sofa-harness-antigravity")
-	platformDir := filepath.Join(pluginRoot, "sofa-harness-antigravity", "linux_"+arch)
+	// Stage into <plugin_dir>/sofa-harness-agy/linux_<arch>/ so local 013 installer
+	// platform-specific discovery finds {sofa-harness-agy, python/...} with zero hardcoded paths.
+	builtDir := filepath.Join(bundleStaging, "sofa-harness-agy")
+	platformDir := filepath.Join(pluginRoot, "sofa-harness-agy", "linux_"+arch)
 	require.NoError(t, os.MkdirAll(filepath.Dir(platformDir), 0o755))
 	require.NoError(t, os.Rename(builtDir, platformDir))
 	return pluginRoot
 }
 
-func TestWorkerRunnerWithExternalAntigravityPluginPodmanIntegration(t *testing.T) {
+func TestWorkerRunnerWithExternalAgyPluginPodmanIntegration(t *testing.T) {
 	ctx := context.Background()
 	bareDir, _, baseSHA := initBareRepoForRunner(t)
 
 	eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{})
 	platform, err := eng.DetectPlatform(ctx)
 	require.NoError(t, err)
-	pluginRoot := buildAntigravityLinuxPluginBundle(t, platform.Arch)
+	pluginRoot := buildAgyLinuxPluginBundle(t, platform.Arch)
 
 	t.Setenv("SOFA_TEST_GEMINI_API_KEY", "gemini-in-mem-secret")
 
@@ -74,8 +74,8 @@ func TestWorkerRunnerWithExternalAntigravityPluginPodmanIntegration(t *testing.T
 	require.NoError(t, err)
 	artSvc := artifact.NewService(blobStore, artifact.ServiceOptions{})
 
-	runID := "run-int-antigravity"
-	nodeAddr := "worker.antigravity"
+	runID := "run-int-agy"
+	nodeAddr := "worker.agy"
 	ledger := git.NewLedger(git.SourceRef{URL: bareDir, Branch: "main"})
 	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{Ledger: ledger})
 	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
@@ -120,8 +120,8 @@ func TestWorkerRunnerWithExternalAntigravityPluginPodmanIntegration(t *testing.T
 			"sandbox.golang": {Runtime: "podman", Image: antigravityIntegrationImage, Network: "bridge"},
 		},
 		Harnesses: map[string]harnessspec.HarnessConfig{
-			"harness.antigravity": {
-				Name: "antigravity",
+			"harness.agy": {
+				Name: "agy",
 				EnvRefs: map[string]string{
 					"GEMINI_API_KEY": "SOFA_TEST_GEMINI_API_KEY",
 				},
@@ -140,7 +140,7 @@ func TestWorkerRunnerWithExternalAntigravityPluginPodmanIntegration(t *testing.T
 		},
 		Worker: workerspec.Config{
 			Sandbox:       baseSandboxRef("golang"),
-			Harness:       baseHarnessRef("antigravity"),
+			Harness:       baseHarnessRef("agy"),
 			Model:         "gemini-2.5-pro",
 			SystemPrompt:  cty.StringVal("work"),
 			Prompt:        cty.StringVal("Implement feature"),

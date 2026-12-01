@@ -9,8 +9,8 @@ from dataclasses import dataclass, field
 from typing import Any, AsyncIterator
 
 from sofa.harness.v1 import harness_pb2, harness_pb2_grpc
-from sofa_harness_antigravity import __version__
-from sofa_harness_antigravity.backend import (
+from sofa_harness_agy import __version__
+from sofa_harness_agy.backend import (
     AgentBackend,
     AgentSession,
     HybridBackend,
@@ -126,7 +126,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         self, request: harness_pb2.GetCapabilitiesRequest, context: Any
     ) -> harness_pb2.GetCapabilitiesResponse:
         return harness_pb2.GetCapabilitiesResponse(
-            harness_name="antigravity",
+            harness_name="agy",
             harness_version=self._version,
             protocol_version=1,
             supported_provider_types=[],
@@ -144,7 +144,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
                 error=harness_pb2.ErrorDetail(
                     category=harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
                     http_status_code=400,
-                    message=f"antigravity harness does not support external provider {request.provider.type!r}",
+                    message=f"agy harness does not support external provider {request.provider.type!r}",
                 )
             )
 
@@ -396,3 +396,13 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
         except Exception as exc:
             return harness_pb2.CloseSessionResponse(error=classify_exception(exc))
         return harness_pb2.CloseSessionResponse()
+
+    async def close_all(self) -> None:
+        """Close all remaining managed sessions during plugin Shutdown."""
+        sessions = list(self._sessions.values())
+        self._sessions.clear()
+        for session in sessions:
+            try:
+                await session.backend_session.close()
+            except Exception:
+                pass

@@ -3,9 +3,9 @@ requires = ["setuptools>=75.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "sofa-harness-antigravity"
+name = "sofa-harness-agy"
 version = "0.1.0"
-description = "External hashicorp/go-plugin gRPC AgentHarness plugin for Google Antigravity SDK"
+description = "External hashicorp/go-plugin gRPC AgentHarness plugin for Google Antigravity (agy ACP + SDK)"
 requires-python = ">=3.12"
 dependencies = [
   "grpcio>=1.70.0",
@@ -28,4 +28,4 @@ where = ["src"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-pythonpath = ["src", "src/sofa_harness_antigravity/proto"]
+pythonpath = ["src", "src/sofa_harness_agy/proto"]

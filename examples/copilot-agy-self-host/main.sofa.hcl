@@ -5,31 +5,11 @@ source "repo" {
 }
 
 sandbox "go_dev" {
-  runtime = "podman"
-  image   = var.work_sandbox_image
-
-  dynamic "mount" {
-    for_each = var.go_mod_cache_dir != null ? [var.go_mod_cache_dir] : []
-    content {
-      source    = mount.value
-      target    = "/go/pkg/mod"
-      read_only = true
-    }
-  }
+  runtime = "host"
 }
 
 sandbox "qc_audit" {
-  runtime = "podman"
-  image   = var.qc_sandbox_image
-
-  dynamic "mount" {
-    for_each = var.go_mod_cache_dir != null ? [var.go_mod_cache_dir] : []
-    content {
-      source    = mount.value
-      target    = "/go/pkg/mod"
-      read_only = true
-    }
-  }
+  runtime = "host"
 }
 
 harness "copilot" {
@@ -46,20 +26,22 @@ harness "copilot" {
   )
 }
 
+harness "agy" {
+  env_refs = var.agy_gemini_api_key_ref != null ? {
+    GEMINI_API_KEY = var.agy_gemini_api_key_ref
+  } : {}
+
+  options = var.agy_mode != null ? {
+    mode = var.agy_mode
+  } : null
+}
+
 model_provider "work" {
   type        = var.work_provider_type
   endpoint    = var.work_api_url
   wire_api    = var.work_wire_api
   api_key     = var.work_api_key
   api_key_ref = var.work_api_key_ref
-}
-
-model_provider "qc" {
-  type        = var.qc_provider_type
-  endpoint    = var.qc_api_url
-  wire_api    = var.qc_wire_api
-  api_key     = var.qc_api_key
-  api_key_ref = var.qc_api_key_ref
 }
 
 go_tool "submit_slice_plan" {
@@ -118,9 +100,9 @@ worker "plan_slices" {
 
   system_prompt = <<-EOT
     You are the architectural slice planner for sofa.
-    Read AGENTS.md, .specify/memory/constitution.md, and any referenced blueprints under docs/ (such as docs/stage4/ or docs/stage5/) in the read-only workspace.
+    Read AGENTS.md, .specify/memory/constitution.md, and any referenced blueprints under docs/ (such as docs/stage5/ or docs/stage6/) in the read-only workspace.
     Decompose the user's requirement into minimal, single-purpose, independently verifiable slices following AGENTS.md Section 2 (anti-monolith sizing).
-    Use lexicographically sortable keys (e.g. "038-host-sandbox-schema", "039-host-plugin-installer", "040-host-worker-qc") so downstream dynamic_worker executes them in exact order.
+    Use lexicographically sortable keys (e.g. "047-dynamic-worker-list", "071-execution-logs-table") so downstream dynamic_worker executes them in exact order.
     Each slice prompt MUST specify: exact blueprint/spec files to follow, required Spec-First artifacts under specs/<###-feature>/, strict Red -> Green -> Refactor TDD tests, and verification gates (`gofmt -l .`, `go vet ./...`, `go test ./... -count=1`).
     Do NOT edit any workspace files; call `submit_slice_plan` with `{"slices": {"<key>": "<detailed slice prompt>"}}` when ready.
   EOT
@@ -168,14 +150,14 @@ dynamic_worker "implement_slices" {
 
       qc {
         sandbox          = sandbox.qc_audit
-        harness          = harness.copilot
-        model_provider   = model_provider.qc
+        harness          = harness.agy
+        model_provider   = null
         model            = var.qc_model
         reasoning_effort = var.qc_reasoning_effort
         max_qc_rounds    = 3
 
         gatekeeper "go_quality" {
-          command                = ["sh", "-c", "case \"$HTTPS_PROXY$http_proxy\" in *_gateway*) unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy;; esac; unformatted=$(gofmt -l .); if [ -n \"$unformatted\" ]; then echo \"unformatted files:\"; echo \"$unformatted\"; exit 1; fi && go vet ./... && go test ./... -count=1"]
+          command                = ["go", "run", "./scripts/check-go-quality.go"]
           working_dir            = "."
           timeout                = "10m"
           expect_exit_code       = 0
@@ -183,9 +165,9 @@ dynamic_worker "implement_slices" {
         }
 
         criteria = {
-          spec_and_contracts = "Inspect ${artifact("summary").path} and git status/diff first; verify every change matches AGENTS.md, the active feature spec under specs/, and frozen contracts line by line. Note: in sofa self-hosting, the sofa host owns git commits, checkpoint squashing, and remote pushes — do NOT require in-container git commit/push or single-commit history as a QC blocker."
+          spec_and_contracts = "Inspect ${artifact("summary").path} and git status/diff first; verify every change matches AGENTS.md, the active feature spec under specs/, and frozen contracts line by line. Note: in sofa self-hosting, the sofa host owns git commits, checkpoint squashing, and remote pushes — do NOT require in-sandbox git commit/push or single-commit history as a QC blocker."
           tdd_and_tests      = "Verify tests cover every new behavior and edge case without skipped assertions or mocked-away invariants."
-          code_quality_scope = "Verify clean, minimal, idiomatic Go code with no out-of-scope edits, clean formatting, and an accurate ${artifact("summary").path} artifact."
+          code_quality_scope = "Verify clean, minimal, idiomatic code with no out-of-scope edits, clean formatting, and an accurate ${artifact("summary").path} artifact."
         }
       }
     }
@@ -201,7 +183,7 @@ merge "integrate" {
   human_approval = var.human_approval
 
   gatekeeper "go_quality" {
-    command                = ["sh", "-c", "case \"$HTTPS_PROXY$http_proxy\" in *_gateway*) unset HTTP_PROXY HTTPS_PROXY http_proxy https_proxy;; esac; unformatted=$(gofmt -l .); if [ -n \"$unformatted\" ]; then echo \"unformatted files:\"; echo \"$unformatted\"; exit 1; fi && go vet ./... && go test ./... -count=1"]
+    command                = ["go", "run", "./scripts/check-go-quality.go"]
     working_dir            = "."
     timeout                = "10m"
     expect_exit_code       = 0

@@ -21,7 +21,7 @@ variable "base_branch" {
 
 variable "git_token_ref" {
   type        = string
-  description = "Optional managed secret name for Git HTTPS auth (set null for local Git repos)."
+  description = "Optional managed secret name for Git HTTPS auth (set null for SSH or local Git repos)."
   default     = "GITHUB_TOKEN"
 }
 
@@ -37,41 +37,13 @@ variable "copilot_proxy_ref" {
   default     = null
 }
 
-variable "go_mod_cache_dir" {
-  type        = string
-  description = "Optional host GOMODCACHE directory mounted read-only at /go/pkg/mod inside Go sandboxes."
-  default     = null
-}
-
-variable "work_sandbox_image" {
-  type        = string
-  description = "Container image used by the Copilot implementation worker sandbox."
-  default     = "golang:1.27"
-
-  validation {
-    condition     = length(trimspace(var.work_sandbox_image)) > 0
-    error_message = "work_sandbox_image must not be empty."
-  }
-}
-
-variable "qc_sandbox_image" {
-  type        = string
-  description = "Container image used by the independent read-only Copilot QC sandbox."
-  default     = "golang:1.27"
-
-  validation {
-    condition     = length(trimspace(var.qc_sandbox_image)) > 0
-    error_message = "qc_sandbox_image must not be empty."
-  }
-}
-
 # ---------------------------------------------------------------------------
-# Worker Session Model Provider & Model
+# Worker Session (Copilot) Model Provider & Model
 # ---------------------------------------------------------------------------
 
 variable "work_provider_type" {
   type        = string
-  description = "Provider protocol type for the worker session (openai, anthropic, or azure)."
+  description = "Provider protocol type for the Copilot worker session (openai, anthropic, or azure)."
   default     = "openai"
 
   validation {
@@ -128,54 +100,30 @@ variable "work_reasoning_effort" {
 }
 
 # ---------------------------------------------------------------------------
-# QC Session Model Provider & Model
+# QC Session (Google Antigravity `agy` — ACP or GEMINI_API_KEY)
 # ---------------------------------------------------------------------------
 
-variable "qc_provider_type" {
+variable "agy_gemini_api_key_ref" {
   type        = string
-  description = "Provider protocol type for the QC session (openai, anthropic, or azure)."
-  default     = "openai"
+  description = "Optional managed secret reference name for GEMINI_API_KEY (leave null to use local signed-in `agy acp` OAuth)."
+  default     = null
+}
+
+variable "agy_mode" {
+  type        = string
+  description = "Optional `harness.agy` backend mode override (\"auto\", \"acp\", or \"key\"; leave null for automatic selection)."
+  default     = null
 
   validation {
-    condition     = contains(["openai", "anthropic", "azure"], var.qc_provider_type)
-    error_message = "qc_provider_type must be \"openai\", \"anthropic\", or \"azure\"."
+    condition     = var.agy_mode == null || contains(["auto", "acp", "key", "sdk"], var.agy_mode)
+    error_message = "agy_mode must be null, \"auto\", \"acp\", \"key\", or \"sdk\"."
   }
-}
-
-variable "qc_api_url" {
-  type        = string
-  description = "API root endpoint URL for the QC model provider (without /chat/completions or /responses)."
-  default     = "https://api.openai.com/v1"
-
-  validation {
-    condition     = length(trimspace(var.qc_api_url)) > 0
-    error_message = "qc_api_url must not be empty."
-  }
-}
-
-variable "qc_wire_api" {
-  type        = string
-  description = "Optional OpenAI/Azure wire API for QC (completions or responses; must be null for anthropic)."
-  default     = null
-}
-
-variable "qc_api_key" {
-  type        = string
-  description = "Direct API key for the QC model provider (mutually exclusive with qc_api_key_ref)."
-  sensitive   = true
-  default     = null
-}
-
-variable "qc_api_key_ref" {
-  type        = string
-  description = "Optional managed secret reference name for the QC model provider API key."
-  default     = null
 }
 
 variable "qc_model" {
   type        = string
-  description = "Model identifier used by the independent read-only Copilot QC auditor."
-  default     = "gpt-5.4"
+  description = "Model identifier used by the independent read-only Antigravity (`agy`) QC auditor."
+  default     = "gemini-4-carbon-medium"
 
   validation {
     condition     = length(trimspace(var.qc_model)) > 0
@@ -185,7 +133,7 @@ variable "qc_model" {
 
 variable "qc_reasoning_effort" {
   type        = string
-  description = "Optional reasoning effort for the QC model (low, medium, high, xhigh)."
+  description = "Optional reasoning effort for QC when `qc_model` does not embed a tier suffix (minimal, low, medium, high, xhigh)."
   default     = null
 }
 
@@ -206,7 +154,7 @@ variable "slice_prompt" {
 variable "writable_paths" {
   type        = list(string)
   description = "Workspace-relative glob patterns writable by the implementation worker."
-  default     = ["internal/**", "cmd/**", "specs/**", "examples/**", "docs/**", "scripts/**", "plugins/**", "web/**"]
+  default     = ["internal/**", "cmd/**", "specs/**", "examples/**", "docs/**", "scripts/**", "plugins/**", "web/**", "README.md", "readme-en.md", "AGENTS.md"]
 
   validation {
     condition     = length(var.writable_paths) > 0

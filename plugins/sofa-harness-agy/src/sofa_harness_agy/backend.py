@@ -678,7 +678,23 @@ class GoogleAntigravityBackend:
             if k not in ("GEMINI_API_KEY", "GOOGLE_API_KEY")
         }
 
-        effective_model = params.profile.strip() or params.model.strip() or None
+        effective_model_name = params.profile.strip() or params.model.strip() or None
+        effort_raw = params.reasoning_effort.strip().lower()
+        effective_model: Any = effective_model_name
+        if effort_raw:
+            try:
+                tlevel = ag_types.ThinkingLevel(effort_raw)
+                effective_model = ag_types.ModelTarget(
+                    name=effective_model_name or "gemini-4-hydrogen",
+                    types=[ag_types.ModelType.TEXT],
+                    endpoint=ag_types.GeminiAPIEndpoint(
+                        api_key=api_key,
+                        options=ag_types.GeminiModelOptions(thinking_level=tlevel),
+                    ),
+                )
+            except ValueError:
+                effective_model = effective_model_name
+
         workspaces = [params.working_directory] if params.working_directory else None
         save_dir = params.session_store_directory or None
         raw_conv_id = params.resume_session_id or params.session_id
@@ -965,13 +981,28 @@ class ScriptedFakeBackend:
 
 
 class HybridBackend:
-    """Selects ScriptedFakeBackend when options['backend'] == 'fake_scripted', else GoogleAntigravityBackend."""
+    """Dual-mode backend supporting both `agy acp` (OAuth/key) and `google-antigravity` SDK (`key` mode)."""
 
     def __init__(self) -> None:
-        self._real = GoogleAntigravityBackend()
+        from sofa_harness_agy.acp_backend import AgyACPBackend
+
+        self._key_sdk = GoogleAntigravityBackend()
+        self._acp = AgyACPBackend()
         self._fake = ScriptedFakeBackend()
 
     async def open_session(self, params: SessionOpenParams) -> tuple[str, bool, AgentSession]:
         if params.harness_options.get("backend") == "fake_scripted":
             return await self._fake.open_session(params)
-        return await self._real.open_session(params)
+
+        mode = str(params.harness_options.get("mode") or "auto").strip().lower()
+        if mode in ("key", "sdk"):
+            return await self._key_sdk.open_session(params)
+        if mode == "acp":
+            return await self._acp.open_session(params)
+
+        has_api_key = bool(
+            params.harness_env.get("GEMINI_API_KEY") or params.harness_env.get("GOOGLE_API_KEY")
+        )
+        if has_api_key:
+            return await self._key_sdk.open_session(params)
+        return await self._acp.open_session(params)
