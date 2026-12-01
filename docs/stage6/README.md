@@ -1,7 +1,7 @@
 # 阶段六（Stage 6）开发总纲：分布式多维资源、GPU 感知调度、单节点共享长驻容器与算力面零信任隔离
 
 > **面向开发与 QC Agent 的强制阅读说明**：
-> 阶段六包含 **15 个按序递进的超小粒度单职责微切片（`056`–`070`）**，所有设计分支已通过 `/grill-me` 及分布式零信任安全补充冻结。为确保自举开发 Agent 在有限上下文内高成功率交付，原 9 大模块已被精细拆解为每个仅涉及单一包层（约 4～6 个文件）的微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
+> 阶段六包含 **16 个按序递进的超小粒度单职责微切片（`056`–`071`）**，所有设计分支已通过 `/grill-me` 及分布式零信任安全补充冻结。为确保自举开发 Agent 在有限上下文内高成功率交付，原 9 大模块已被精细拆解为每个仅涉及单一包层（约 4～6 个文件）的微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
 
 ---
 
@@ -44,7 +44,7 @@
 
 ---
 
-## 2. 阶段六微切片索引（`056`–`070`）
+## 2. 阶段六微切片索引（`056`–`071`）
 
 | 编号 | 设计文档 | 核心交付物（单切片严格控制在 4～6 个核心文件） | 前置依赖 |
 | :--- | :--- | :--- | :--- |
@@ -63,3 +63,4 @@
 | **068** | [068-streaming-and-persisted-log-secret-redaction.md](./068-streaming-and-persisted-log-secret-redaction.md) | `ConfigActor` 返回 `SecretKeys`、`internal/redact` 最长匹配优先脱敏器与实时 PubSub/落盘 `.jsonl`/报错回报统一脱敏 | Stage 5（`055`） |
 | **069** | [069-s3-presigner-and-scoped-url-minting.md](./069-s3-presigner-and-scoped-url-minting.md) | 控制面 `blob.Presigner`（S3 SigV4 强绑定 `x-amz-meta-sofa-sha256`）、派发期只读预签与 `NodeActor.MintScopedBlobURL` 轮次/前缀守卫 | Stage 5（`055`） |
 | **070** | [070-worker-presigned-http-blobstore-and-zero-cred-mode.md](./070-worker-presigned-http-blobstore-and-zero-cred-mode.md) | 算力面 `PresignedHTTPBlobStore`（禁枚举删除、流式验签与自动续签）及 `sofa worker` 零全局凭证启动模式 | `069` |
+| **071** | [071-execution-logs-resizable-table-webui.md](./071-execution-logs-resizable-table-webui.md) | WebUI `Execution Logs (Live + JSONL)` 改为固定表头 `<table>`、独立防折行列与可拖拽调整列宽 | Stage 5（`055`） |
