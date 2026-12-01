@@ -540,6 +540,105 @@ output "worker_map_count" {
 	require.ErrorContains(t, err, "must be a list of objects")
 }
 
+// TestDynamicWorkerListPreservesIndexOrder proves the workers list is dispatched in list
+// index order rather than lexical order, and that parallelism is carried through the plan.
+func TestDynamicWorkerListPreservesIndexOrder(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "host"
+}
+
+harness "copilot" {}
+
+worker "design" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Design."
+}
+
+dynamic_worker "slices" {
+  parallelism = 1
+  workers = [
+    {
+      name          = "2-second"
+      upstream      = worker.design
+      model         = "gpt-5"
+      system_prompt = "Second."
+    },
+    {
+      name          = "10-tenth"
+      upstream      = worker.design
+      model         = "gpt-5"
+      system_prompt = "Tenth."
+    },
+  ]
+}
+
+dynamic_worker "empty" {
+  workers = []
+}
+
+output "slices_branches" {
+  value = dynamic_worker.slices.work_branches
+}
+
+output "empty_branches" {
+  value = dynamic_worker.empty.work_branches
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+
+	dynNode := nodeByAddress(t, planned, "dynamic_worker.slices")
+	parallelism, _ := dynNode.Config.GetAttr("parallelism").AsBigFloat().Int64()
+	assert.Equal(t, int64(1), parallelism)
+
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	t.Logf("DBG workers=%#v expr=%q", dynNode.Config.GetAttr("workers"), dynNode.Config.GetAttr("workers_expr"))
+	items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	assert.Equal(t, []string{"2-second", "10-tenth"}, []string{items[0].Name, items[1].Name})
+
+	emptyNode := nodeByAddress(t, planned, "dynamic_worker.empty")
+	emptyItems, err := applyeval.EvalDynamicWorkerList(ctx, emptyNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.NoError(t, err)
+	assert.Empty(t, emptyItems)
+
+	// A completed empty list publishes an empty branch list so downstream merges resolve.
+	state := applyeval.RuntimeState{
+		DynamicWorkers: map[string]applyeval.DynamicWorkerRuntimeResult{
+			"dynamic_worker.slices": {
+				Keys: []string{"2-second", "10-tenth"},
+				Instances: map[string]applyeval.WorkerRuntimeResult{
+					"2-second": {WorkBranch: "sofa/run/second"},
+					"10-tenth": {WorkBranch: "sofa/run/tenth"},
+				},
+			},
+			"dynamic_worker.empty": {Keys: []string{}, Instances: map[string]applyeval.WorkerRuntimeResult{}},
+		},
+	}
+	doneCtx, err := applyeval.BuildEvalContext(planned, state)
+	require.NoError(t, err)
+	outputs, err := applyeval.EvalPlanOutputs(planned, doneCtx)
+	require.NoError(t, err)
+	branches := outputs["slices_branches"]
+	require.Equal(t, 2, branches.LengthInt())
+	assert.Equal(t, "sofa/run/second", branches.Index(cty.NumberIntVal(0)).AsString())
+	assert.Equal(t, "sofa/run/tenth", branches.Index(cty.NumberIntVal(1)).AsString())
+	assert.Equal(t, 0, outputs["empty_branches"].LengthInt())
+}
+
 func TestEvalMergeSourcesFlattensBlockReferences(t *testing.T) {
 	t.Parallel()
 
@@ -621,10 +720,6 @@ merge "integrate" {
 	ctx, err := applyeval.BuildEvalContext(planned, state)
 	require.NoError(t, err)
 
-	if dv, ok := ctx.Variables["dynamic_worker"]; ok && dv.Type().IsObjectType() {
-		v := dv.GetAttr("impl")
-		t.Logf("DEBUG dyn=%s wholly=%v", v.GoString(), v.IsWhollyKnown())
-	}
 
 	merged, err := applyeval.EvalReadyMerge(ctx, integrate)
 	require.NoError(t, err)
@@ -1792,3 +1887,5 @@ dynamic_worker "fan" {
 		})
 	}
 }
+
+
