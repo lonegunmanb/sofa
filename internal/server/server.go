@@ -18,6 +18,16 @@ import (
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 )
 
+const (
+	// DefaultStallTimeout bounds how long a harness session may stay silent before the
+	// StallWatchdog aborts and resumes it. 10m covers a single non-streaming reasoning window
+	// of slow models while still self-healing a genuine deadlock within ten minutes instead of
+	// hanging the run indefinitely.
+	DefaultStallTimeout = 10 * time.Minute
+	// DefaultWatchdogCheckInterval is how often the StallWatchdog samples session activity.
+	DefaultWatchdogCheckInterval = 1 * time.Second
+)
+
 // RunStartDefaults provides server-level defaults applied when invoking RunActor.StartRun.
 type RunStartDefaults struct {
 	RequiredArch          string
