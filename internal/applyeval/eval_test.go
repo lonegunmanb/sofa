@@ -13,6 +13,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -163,29 +164,31 @@ worker "implement" {
 
 dynamic_worker "coding" {
   parallelism = 2
-  dynamic "worker" {
-    for_each = local.design_payload.tasks
-    iterator = task
-
-    content {
+  workers = [
+    for task_key, task_value in local.design_payload.tasks : {
+      name          = task_key
       upstream      = worker.design
       model         = "gpt-5"
-      system_prompt = "Code task ${task.key}"
-      prompt        = "Task ${task.key}: ${task.value} using ${import_artifact.spec.path} and write ${artifact("task_report").path}"
+      system_prompt = "Code task ${task_key}"
+      prompt        = "Task ${task_key}: ${task_value} using ${import_artifact.spec.path} and write ${artifact("task_report").path}"
 
-      import_artifact "spec" {
-        desc    = "Spec for coding"
-        path    = "spec.md"
-        sources = [worker.design.artifact.spec_doc]
+      imports = {
+        spec = {
+          desc    = "Spec for coding"
+          path    = "spec.md"
+          sources = [worker.design.artifact.spec_doc]
+        }
       }
 
-      artifact "task_report" {
-        type        = "file"
-        path        = "reports/task.json"
-        description = "Task report"
+      artifacts = {
+        task_report = {
+          type        = "file"
+          path        = "reports/task.json"
+          description = "Task report"
+        }
       }
     }
-  }
+  ]
 }
 
 merge "int" {
@@ -296,12 +299,12 @@ output "propagated_secret" {
 
 	// Step 3: Expand dynamic_worker.coding and project instances
 	dynNode := nodeByAddress(t, planned, "dynamic_worker.coding")
-	keys, elemMap, err := applyeval.EvalDynamicWorkerCollection(ctx1, dynNode)
+	items, err := applyeval.EvalDynamicWorkerList(ctx1, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx1), applyeval.WithPlan(planned))
 	require.NoError(t, err)
-	assert.Equal(t, []string{"api", "ui"}, keys)
+	require.Len(t, items, 2)
+	assert.Equal(t, []string{"api", "ui"}, []string{items[0].Name, items[1].Name})
 
-	apiCfg, err := applyeval.ProjectDynamicInstance(ctx1, dynNode, "api", elemMap["api"], applyeval.WithPlan(planned))
-	require.NoError(t, err)
+	apiCfg := items[0].Config
 	assert.Equal(t, "sofa/run-1/worker.design", apiCfg.UpstreamRef)
 	assert.Equal(t, "https://github.com/example/sofa.git", apiCfg.SourceURL)
 	assert.Equal(t, "Code task api", apiCfg.SystemPrompt.AsString())
@@ -420,14 +423,14 @@ worker "discover" {
 }
 
 dynamic_worker "checks" {
-  dynamic "worker" {
-    for_each = jsondecodewithtype(worker.discover.result, object({ checks = map(string) })).checks
-    content {
+  workers = [
+    for key, value in jsondecodewithtype(worker.discover.result, object({ checks = map(string) })).checks : {
+      name          = key
       upstream      = worker.discover
       model         = "gpt-5"
-      system_prompt = "Check ${worker.key}: ${worker.value}"
+      system_prompt = "Check ${key}: ${value}"
     }
-  }
+  ]
 }
 
 merge "integrate" {
@@ -460,10 +463,9 @@ output "worker_map_count" {
 	require.NoError(t, err)
 
 	dynNode := nodeByAddress(t, planned, "dynamic_worker.checks")
-	keys, err := applyeval.EvalDynamicWorkerKeys(ctx, dynNode)
+	items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
 	require.NoError(t, err)
-	assert.Empty(t, keys)
-	assert.NotNil(t, keys)
+	assert.Empty(t, items)
 
 	// Record empty dynamic_worker completion and verify downstream merge & outputs succeed cleanly.
 	state.DynamicWorkers = map[string]applyeval.DynamicWorkerRuntimeResult{

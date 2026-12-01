@@ -208,15 +208,14 @@ worker "after_local" {
 
 dynamic_worker "verify" {
   parallelism = 2
-  dynamic "worker" {
-    for_each = jsondecodewithtype(worker.plan_step.result, object({ checks = map(string) })).checks
-    iterator = item
-    content {
-      upstream  = worker.plan_step
+  workers = [
+    for key, prompt in jsondecodewithtype(worker.plan_step.result, object({ checks = map(string) })).checks : {
+      name          = key
+      upstream      = worker.plan_step
       model         = "gpt-5"
-      system_prompt = "Verify ${item.key}: ${item.value}"
+      system_prompt = "Verify ${key}: ${prompt}"
     }
-  }
+  ]
 }
 
 merge "integrate" {
@@ -498,16 +497,15 @@ worker "deferred_worker" {
 }
 
 dynamic_worker "sweep" {
-  dynamic "worker" {
-    for_each = jsondecodewithtype(worker.upstream.result, object({ checks = map(string) })).checks
-    iterator = item
-    content {
-      upstream  = worker.upstream
+  workers = [
+    for key, check in jsondecodewithtype(worker.upstream.result, object({ checks = map(string) })).checks : {
+      name          = key
+      upstream      = worker.upstream
       model         = "gpt-5"
-      system_prompt = "Check ${item.key}"
+      system_prompt = "Check ${key}"
       prompt        = sensitive("inline-dynamic-secret")
     }
-  }
+  ]
 }
 
 module "child" {
