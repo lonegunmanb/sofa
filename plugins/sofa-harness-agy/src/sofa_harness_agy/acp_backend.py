@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import collections
 import json
 import os
 import secrets
@@ -125,6 +126,8 @@ class AgyACPSession:
         self._host_tool_names = {spec.name for spec in params.host_tools}
         self._proc: asyncio.subprocess.Process | None = None
         self._reader_task: asyncio.Task[None] | None = None
+        self._stderr_task: asyncio.Task[None] | None = None
+        self._stderr_tail: collections.deque[str] = collections.deque(maxlen=32)
         self._bridge_server: asyncio.AbstractServer | None = None
         self._bridge_port = 0
         self._bridge_token = secrets.token_hex(16)
@@ -181,6 +184,7 @@ class AgyACPSession:
             limit=16 * 1024 * 1024,
         )
         self._reader_task = asyncio.create_task(self._stdout_loop())
+        self._stderr_task = asyncio.create_task(self._stderr_loop())
 
         init_res = await self._call_rpc(
             "initialize",
@@ -633,17 +637,29 @@ class AgyACPSession:
                     if fut is not None and not fut.done():
                         fut.set_result(msg)
         finally:
-            stderr_tail = ""
-            if self._proc is not None and self._proc.stderr is not None and not self._closed:
+            if self._stderr_task is not None and not self._closed:
                 try:
-                    raw_err = await asyncio.wait_for(self._proc.stderr.read(), timeout=0.5)
-                    stderr_tail = raw_err.decode("utf-8", errors="replace").strip()
+                    await asyncio.wait_for(self._stderr_task, timeout=0.5)
                 except Exception:
                     pass
+            stderr_tail = "\n".join(self._stderr_tail).strip()
             err_msg = f"agy acp subprocess exited unexpectedly{f': {stderr_tail}' if stderr_tail else ''}"
             for fut in list(self._pending_rpcs.values()):
                 if not fut.done():
                     fut.set_exception(RuntimeError(err_msg))
+
+    async def _stderr_loop(self) -> None:
+        assert self._proc is not None and self._proc.stderr is not None
+        try:
+            while True:
+                line = await self._proc.stderr.readline()
+                if not line:
+                    break
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    self._stderr_tail.append(text)
+        except Exception:
+            pass
 
     async def abort_turn(self) -> None:
         if not self._acp_session_id or self._proc is None:
@@ -735,6 +751,9 @@ class AgyACPSession:
             if self._reader_task is not None and not self._reader_task.done():
                 self._reader_task.cancel()
                 await asyncio.gather(self._reader_task, return_exceptions=True)
+            if self._stderr_task is not None and not self._stderr_task.done():
+                self._stderr_task.cancel()
+                await asyncio.gather(self._stderr_task, return_exceptions=True)
             if self._temp_stage_root:
                 shutil.rmtree(self._temp_stage_root, ignore_errors=True)
                 self._temp_stage_root = None

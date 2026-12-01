@@ -219,6 +219,11 @@ for raw in sys.stdin:
     elif method in ("session/set_model", "session/set_config_option", "session/close"):
         send({"jsonrpc": "2.0", "id": mid, "result": {}})
     elif method == "session/prompt":
+        # Write >128KB to stderr to verify the ACP client drains stderr continuously without OS pipe deadlock.
+        sys.stderr.write(("AGY_STDERR_BURST_" * 200) + "\\n")
+        for _ in range(40):
+            sys.stderr.write(("D" * 4096) + "\\n")
+        sys.stderr.flush()
         prompt_text = params["prompt"][0]["text"]
         if prompt_text == "WAIT_FOR_CANCEL":
             # Block on permission until cancelled
