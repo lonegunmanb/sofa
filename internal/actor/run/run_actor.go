@@ -1086,15 +1086,17 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				res.mutated = true
 			}
 			if !rec.DynamicExpanded {
-				keys, elems, err := applyeval.EvalDynamicWorkerCollection(evalCtx, n)
+				items, err := applyeval.EvalDynamicWorkerList(evalCtx, n, workerspec.ResolveInheritedWorkerDefaults(evalCtx), evalOpts...)
 				if err != nil {
 					return err
 				}
+				keys := make([]string, 0, len(items))
 				rec.DynamicExpanded = true
-				rec.DynamicKeys = slices.Clone(keys)
-				rec.DynamicElements = make(map[string]WireValue, len(keys))
-				for _, k := range keys {
-					wv, wErr := EncodeWireValue(elems[k])
+				rec.DynamicElements = make(map[string]WireValue, len(items))
+				for _, item := range items {
+					k := item.Name
+					keys = append(keys, k)
+					wv, wErr := EncodeWireValue(item.Value)
 					if wErr != nil {
 						return fmt.Errorf("encode dynamic_worker %s[%s]: %w", canon, k, wErr)
 					}
@@ -1113,6 +1115,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 						}
 					}
 				}
+				rec.DynamicKeys = keys
 				if len(keys) == 0 {
 					rec.Status = node.StatusSucceeded
 				} else {
@@ -1166,6 +1169,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			}
 
 			dynLimit := dynamicWorkerDispatchLimit(n.Config, rec.Parallelism)
+			var dynConfigs map[string]workerspec.Config
 			for _, k := range rec.DynamicKeys {
 				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
 				if inst == nil || inst.Status != node.StatusPending {
@@ -1177,13 +1181,19 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				if dynLimit > 0 && activeInDyn >= dynLimit {
 					break
 				}
-				elemVal, dErr := rec.DynamicElements[k].DecodeWireValue()
-				if dErr != nil {
-					return dErr
+				if dynConfigs == nil {
+					items, err := applyeval.EvalDynamicWorkerList(evalCtx, n, workerspec.ResolveInheritedWorkerDefaults(evalCtx), evalOpts...)
+					if err != nil {
+						return err
+					}
+					dynConfigs = make(map[string]workerspec.Config, len(items))
+					for _, item := range items {
+						dynConfigs[item.Name] = item.Config
+					}
 				}
-				mat, err := applyeval.ProjectDynamicInstance(evalCtx, n, k, elemVal, evalOpts...)
-				if err != nil {
-					return err
+				mat, ok := dynConfigs[k]
+				if !ok {
+					return fmt.Errorf("dynamic_worker %s: worker %q is missing from the evaluated workers list", canon, k)
 				}
 				if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, &res.dispatches); err != nil {
 					return err
@@ -3965,9 +3975,6 @@ func plannedDynamicParallelism(cfg cty.Value) *int {
 }
 
 func dynamicWorkerDispatchLimit(cfg cty.Value, persisted *int) int {
-	if sr := getCtyAttr(cfg, "serial"); sr != cty.NilVal && !sr.IsNull() && sr.IsKnown() && sr.Type().Equals(cty.Bool) && sr.True() {
-		return 1
-	}
 	if persisted != nil && *persisted >= 1 {
 		return *persisted
 	}

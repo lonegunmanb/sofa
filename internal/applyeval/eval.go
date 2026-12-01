@@ -135,9 +135,9 @@ type staticValueExpr struct {
 }
 
 func (e staticValueExpr) Value(*hcl.EvalContext) (cty.Value, hcl.Diagnostics) { return e.val, nil }
-func (e staticValueExpr) Range() hcl.Range                                   { return e.rng }
-func (e staticValueExpr) StartRange() hcl.Range                              { return e.rng }
-func (e staticValueExpr) Variables() []hcl.Traversal                         { return nil }
+func (e staticValueExpr) Range() hcl.Range                                    { return e.rng }
+func (e staticValueExpr) StartRange() hcl.Range                               { return e.rng }
+func (e staticValueExpr) Variables() []hcl.Traversal                          { return nil }
 
 func dynamicWorkerListExpr(node plan.NodeSpec) (hcl.Expression, error) {
 	if raw := strings.TrimSpace(readStringAttr(node.Config, "workers_expr")); raw != "" {
@@ -193,7 +193,6 @@ func materializeDynamicWorkerItem(
 	}
 	return mat, nil
 }
-
 
 // EvalMergeBase evaluates a planned merge node's upstream, metadata, and sources.
 // When upstream is wholly known while sources still contains Apply-time unknowns (such as

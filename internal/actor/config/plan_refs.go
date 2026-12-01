@@ -186,8 +186,15 @@ func (idx *planIndex) collectNodeRefs(entry indexedNode, dst map[string]struct{}
 	case "worker":
 		idx.collectWorkerRefs(entry, node.Config, dst)
 	case "dynamic_worker":
-		if contentCfg, ok := ctyObjectAttr(node.Config, "content"); ok {
-			idx.collectWorkerRefs(entry, contentCfg, dst)
+		workersVal, ok := ctyObjectAttr(node.Config, "workers")
+		if ok {
+			unmarked, _ := workersVal.UnmarkDeep()
+			if unmarked != cty.NilVal && !unmarked.IsNull() && unmarked.IsKnown() && unmarked.CanIterateElements() {
+				for it := unmarked.ElementIterator(); it.Next(); {
+					_, elem := it.Element()
+					idx.collectWorkerRefs(entry, elem, dst)
+				}
+			}
 		}
 	case "merge":
 		idx.collectSourceRefsForNode(entry, node.Config, dst)
