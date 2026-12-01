@@ -88,7 +88,7 @@ func ensureReachableModuleProxy(env []string) []string {
 	if moduleProxyChainReachable(chain) {
 		return env
 	}
-	for _, base := range moduleProxyFallbacks {
+	for _, base := range moduleProxyFallbacksFor(env) {
 		base = strings.TrimSpace(base)
 		if base == "" || !moduleProxyReachable(base) {
 			continue
@@ -99,6 +99,15 @@ func ensureReachableModuleProxy(env []string) []string {
 	}
 	fmt.Fprintf(os.Stderr, "check-go-quality: warning: no reachable Go module proxy found (configured %q); set GOPROXY or SOFA_GO_MODULE_PROXY_FALLBACKS\n", chain)
 	return env
+}
+
+// moduleProxyFallbacksFor returns the candidate mirrors, honouring the
+// SOFA_GO_MODULE_PROXY_FALLBACKS comma-separated override.
+func moduleProxyFallbacksFor(env []string) []string {
+	if v, ok := envValue(env, "SOFA_GO_MODULE_PROXY_FALLBACKS"); ok && strings.TrimSpace(v) != "" {
+		return strings.Split(v, ",")
+	}
+	return moduleProxyFallbacks
 }
 
 // configuredGoProxy resolves the effective GOPROXY: an explicit environment
