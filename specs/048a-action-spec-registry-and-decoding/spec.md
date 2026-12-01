@@ -172,7 +172,7 @@ object({ kind = string, name = string, from = string, into = string, head_branch
 | E9 | `retry "x" { }` with labels | `retry block does not accept labels` |
 | E10 | `config "x" { }` with labels | `config block does not accept labels` |
 | E11 | unknown nested block `foo {}` | `unsupported block type "foo" in action block` |
-| E12 | `timeout = "0s"` | `action timeout must be a positive duration` |
+| E12 | `timeout = "0s"` | `action timeout must be a positive duration: "0s" is not positive` |
 | E13 | `timeout = ""` | `action timeout must not be empty` |
 | E14 | `tool` type without `tool` attribute | `action type "tool" requires the tool argument` |
 | E15 | `tool` attribute on `git_push` / `github_pr` | `action type "git_push" does not accept the tool argument` |
@@ -182,6 +182,10 @@ object({ kind = string, name = string, from = string, into = string, head_branch
 
 E1 and E2 are produced by golden itself and must not be re-implemented. E17 is produced by
 `hclsyntax` during `config {}` evaluation against the `caller` placeholder object.
+
+Resolving `tool = "<id>"` against the tool registry, and static validation of tool input/output
+types, are deferred to slice **048b**. This slice records the `tool` id verbatim and only falls
+back to `cty.DynamicVal` for `result` when the referenced tool cannot be resolved at plan time.
 
 ## 7. Out of scope
 

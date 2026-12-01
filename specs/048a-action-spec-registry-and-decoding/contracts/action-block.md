@@ -90,13 +90,17 @@ Consequences
 | E9 | `retry "x" {}` | `retry block does not accept labels` |
 | E10 | `config "x" {}` | `config block does not accept labels` |
 | E11 | `foo {}` | `unsupported block type "foo" in action block` |
-| E12 | `timeout = "0s"` / `"abc"` | `action timeout must be a positive duration` |
+| E12 | `timeout = "0s"` / `"abc"` | `action timeout must be a positive duration: "0s" is not positive` / `... "abc" is not a valid duration` |
 | E13 | `timeout = ""` | `action timeout must not be empty` |
 | E14 | `action "tool" "x" {}` (no `tool`) | `action type "tool" requires the tool argument` |
 | E15 | `tool = ...` on `git_push`/`github_pr` | `action type "<type>" does not accept the tool argument` |
 | E16 | `sandbox = ...` on `git_push`/`github_pr` | `action type "<type>" does not accept the sandbox argument` |
 | E17 | `caller.nope` in `config {}` | `Unsupported attribute` (HCL) |
-| E18 | unknown tool id | `action tool "<id>" is not a registered tool` |
+| E18 | `timeout` / `env_refs` not known at plan time | `action timeout must be known during plan` / `action env_refs must be known during plan` |
+
+> Resolving `tool = "<id>"` against the tool registry (and its `OutputType` / IO schema) is
+> deferred to slice **048b**; this slice records `ToolID` verbatim and only falls back to a
+> dynamic `result` type when the referenced tool cannot be resolved at plan time.
 
 ### 3.1 Diagnostics produced by golden (not re-implemented)
 

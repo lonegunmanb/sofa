@@ -40,7 +40,7 @@
       EvalContext, `config_expr` capture).
 - [x] T019 Implement `internal/action/spec/builtins.go` (`ToolAction`, `GitPushAction`,
       `GitHubPRAction`; `Type`/`BlockType`/`AddressLength`/`CanExecutePrePlan`/`Decode`/
-      `ExecuteDuringPlan`/`Value`).
+      `ExecuteDuringPlan`/`Values`/`ActionConfig`).
 - [x] T020 Wire `actionspec.Register()` into `internal/planner/config.go::RegisterBlocks()`.
 - [x] T021 Add `"action"` to `validNodeKinds` in `internal/plan/model.go`.
 - [x] T022 Add `action` case + `encodeActionConfig` to `internal/planner/export.go`.

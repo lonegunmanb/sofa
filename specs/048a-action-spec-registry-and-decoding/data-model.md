@@ -8,7 +8,7 @@
 // internal/action/spec/registry.go
 type Entry struct {
     Type string             // HCL type label: "tool" | "git_push" | "github_pr"
-    New  func() Block       // constructor for golden.RegisterBlock
+    New  func() golden.Block // constructor for golden.RegisterBlock
 }
 ```
 
@@ -24,20 +24,20 @@ type ActionConfig struct {
     TimeoutRaw string                       // original literal e.g. "30s"
     EnvRefs    map[string]string            // env-var name rewriting
     ToolID     string                       // "tool" type only
-    SandboxRef string                       // "tool" type only
+    Sandbox    cty.Value                    // referenced sandbox block, null object when unset
     Retry      provider.RetryOverride       // from the at-most-one retry {}
-    RetrySet   bool
+    HasRetry   bool                         // retry {} present
     ConfigExpr string                       // raw config {} source for 049 re-evaluation
-    ForEach    bool                         // key present
+    HasConfig  bool                         // config {} present
 }
 ```
 
 Invariants
 - `Type` ∈ registry `Types()`.
 - `Timeout == nil` ⇔ `TimeoutRaw == ""`.
-- `ToolID == ""` for `git_push` / `github_pr`; `SandboxRef` likewise.
-- `ConfigExpr == ""` ⇔ no `config {}` block present.
-- `clone()` deep-copies the map/pointer fields (golden hands out shared values).
+- `ToolID == ""` and `Sandbox == cty.NilVal` for `git_push` / `github_pr`.
+- `ConfigExpr == ""` ⇔ `HasConfig == false`.
+- `Clone()` deep-copies the map/pointer/cty fields (golden hands out shared values).
 
 ## 3. `caller` placeholder type
 
@@ -118,10 +118,12 @@ type Node struct {
 | `timeout_raw` | string | original literal |
 | `env_refs` | map(string) | — |
 | `tool_id` | string | `""` for non-tool |
-| `sandbox_ref` | string | `""` for non-tool |
+| `sandbox` | object \| null | referenced sandbox block value |
+| `has_retry` | bool | `retry {}` present |
 | `retry` | object | `encodeRetryOverride` shape |
+| `has_config` | bool | `config {}` present |
 | `config_expr` | string | internal, stripped by `display.go` |
-| `preconditions` | list(object) | `encodeConditions` shape |
+| `each` | object \| null | `for_each` key map |
 
 `config_expr` is the **only** internal `*_expr` field for kind `action`; `display.go` must
 remove it before rendering.
@@ -130,5 +132,5 @@ remove it before rendering.
 
 - One `action` block → one plan node per `for_each` instance.
 - `depends_on` / implicit references → DAG edges (golden-owned; no new model).
-- `Value()` → `golden.SingleValues` keyed by `Type()`, so `action.tool.foo.result` resolves
+- `Values()` → golden `Valuable` keyed by `Type()` then `Name()`, so `action.tool.foo.result` resolves
   through golden's normal expression evaluation.
