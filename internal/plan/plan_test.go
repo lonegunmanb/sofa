@@ -621,9 +621,11 @@ func TestSaveArchiveRejectsMissingSkillDirectoryInBundle(t *testing.T) {
 				CanonicalAddress: "dynamic_worker.sweep",
 				Kind:             "dynamic_worker",
 				Config: cty.ObjectVal(map[string]cty.Value{
-					"content": cty.ObjectVal(map[string]cty.Value{
-						"qc": cty.ObjectVal(map[string]cty.Value{
-							"skill_directories": cty.ListVal([]cty.Value{cty.StringVal("config/missing_qc_skills")}),
+					"workers": cty.ListVal([]cty.Value{
+						cty.ObjectVal(map[string]cty.Value{
+							"qc": cty.ObjectVal(map[string]cty.Value{
+								"skill_directories": cty.ListVal([]cty.Value{cty.StringVal("config/missing_qc_skills")}),
+							}),
 						}),
 					}),
 				}),
@@ -1220,13 +1222,15 @@ func TestSkillDirectoriesClassificationBundlingAndValidation(t *testing.T) {
 				CanonicalAddress: "dynamic_worker.sweep",
 				Kind:             "dynamic_worker",
 				Config: cty.ObjectVal(map[string]cty.Value{
-					"content": cty.ObjectVal(map[string]cty.Value{
-						"skill_directories": cty.ListVal([]cty.Value{
-							cty.StringVal("skills"),
-						}),
-						"qc": cty.ObjectVal(map[string]cty.Value{
+					"workers": cty.ListVal([]cty.Value{
+						cty.ObjectVal(map[string]cty.Value{
 							"skill_directories": cty.ListVal([]cty.Value{
-								cty.StringVal("../external-skills"),
+								cty.StringVal("skills"),
+							}),
+							"qc": cty.ObjectVal(map[string]cty.Value{
+								"skill_directories": cty.ListVal([]cty.Value{
+									cty.StringVal("../external-skills"),
+								}),
 							}),
 						}),
 					}),
@@ -1276,9 +1280,12 @@ func TestSkillDirectoriesClassificationBundlingAndValidation(t *testing.T) {
 		"/workspace/qc-skills",
 	}, qcDirs)
 
-	dynDirs := ctyStringList(t, byAddr["dynamic_worker.sweep"].Config.GetAttr("content").GetAttr("skill_directories"))
+	dynWorkers := byAddr["dynamic_worker.sweep"].Config.GetAttr("workers")
+	require.Equal(t, 1, dynWorkers.LengthInt())
+	dynWorker := dynWorkers.Index(cty.NumberIntVal(0))
+	dynDirs := ctyStringList(t, dynWorker.GetAttr("skill_directories"))
 	assert.Equal(t, []string{"config/skills"}, dynDirs)
-	dynQCDirs := ctyStringList(t, byAddr["dynamic_worker.sweep"].Config.GetAttr("content").GetAttr("qc").GetAttr("skill_directories"))
+	dynQCDirs := ctyStringList(t, dynWorker.GetAttr("qc").GetAttr("skill_directories"))
 	assert.Equal(t, []string{"external_skills/" + expectedExtHash}, dynQCDirs)
 
 	extMD, err := os.ReadFile(filepath.Join(loaded.ExtractDir, "external_skills", expectedExtHash, "ext-a", "SKILL.md"))

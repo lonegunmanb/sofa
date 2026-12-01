@@ -606,18 +606,17 @@ worker "step2" {
 }
 
 dynamic_worker "dyn" {
-  dynamic "worker" {
-    for_each = jsondecodewithtype(worker.step1.result, object({ checks = map(string) })).checks
-    iterator = item
-    content {
+  workers = [
+    for item_key, item_value in jsondecodewithtype(worker.step1.result, object({ checks = map(string) })).checks : {
+      name           = item_key
       upstream       = worker.step1
       harness        = harness.work_h
       model_provider = model_provider.work_mp
       model          = "gpt-5"
-      system_prompt  = "verify ${item.key}"
+      system_prompt  = "verify ${item_key}"
       mcp_tool_ids   = [mcp_server.tools_stdio.tool_ids["lint"]]
     }
-  }
+  ]
 }
 
 merge "integrate" {
@@ -992,15 +991,14 @@ worker "seed" {
 }
 
 dynamic_worker "dyn_unknown_src" {
-  dynamic "worker" {
-    for_each = jsondecodewithtype(worker.seed.result, object({ branches = map(string) })).branches
-    iterator = item
-    content {
-      upstream      = { source = source.repo, ref = item.value }
+  workers = [
+    for item_key, item_value in jsondecodewithtype(worker.seed.result, object({ branches = map(string) })).branches : {
+      name          = item_key
+      upstream      = { source = source.repo, ref = item_value }
       model         = "gpt-5"
-      system_prompt = "run on ${item.key}"
+      system_prompt = "run on ${item_key}"
     }
-  }
+  ]
 }
 
 module "child" {
