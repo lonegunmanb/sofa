@@ -1,11 +1,11 @@
-# 阶段六（Stage 6）开发总纲：分布式多维资源、GPU 感知调度与单节点共享长驻容器
+# 阶段六（Stage 6）开发总纲：分布式多维资源、GPU 感知调度、单节点共享长驻容器与算力面零信任隔离
 
 > **面向开发与 QC Agent 的强制阅读说明**：
-> 阶段六包含 **12 个按序递进的超小粒度单职责微切片（`056`–`067`）**，所有设计分支已通过 `/grill-me` 冻结。为确保自举开发 Agent 在有限上下文内高成功率交付，原 7 大模块已被精细拆解为每个仅涉及单一包层（约 4～6 个文件）的微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
+> 阶段六包含 **15 个按序递进的超小粒度单职责微切片（`056`–`070`）**，所有设计分支已通过 `/grill-me` 及分布式零信任安全补充冻结。为确保自举开发 Agent 在有限上下文内高成功率交付，原 9 大模块已被精细拆解为每个仅涉及单一包层（约 4～6 个文件）的微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
 
 ---
 
-## 1. `/grill-me` 冻结的 10 条核心设计契约
+## 1. `/grill-me` 与零信任安全冻结的 12 条核心设计契约
 
 1. **内建多维资源账本 + 隔离移植 MPL-2.0 `wontonsched`（排除外部 Nomad 与 BUSL 依赖）**：
    - 不引入外部 Nomad 集群，不依赖 BUSL-1.1 许可证的 `hashicorp/nomad`；
@@ -37,10 +37,14 @@
    - 后台每 30 秒复查显卡健康度随 `Heartbeat` 上报，单卡异常仅将该卡标为 `Healthy = false` 停派新活，不中断同机好卡与 CPU 任务。
 10. **物理设备透传隔离**：
     - 容器模式逐卡注入 `--device nvidia.com/gpu=<allocated_id>`；Linux `host` 模式向子进程环境注入 `CUDA_VISIBLE_DEVICES=<allocated_ids>`；macOS `host` 模式由账本独占 `apple/gpu`。
+11. **实时滚动日志、落盘 JSONL 与失败回报的已知 Secret 出口自动脱敏**：
+    - 控制面在派发请求中附带 `ConfigActor` 解析出的 `SecretKeys`（同步涵盖 Git `TokenRef`/`SSHKeyRef` 与模型供应商 API 密钥）；`WorkerDaemon` 按“最长匹配优先”构建脱敏器（过滤 `< 4` 字节短噪声串，衍生 Git Basic Base64 与多行 PEM 私钥编码形式），在发往 `sofa-events` PubSub 前、写入 `.jsonl` 前及回报失败信息前统一替换为 `[redacted]`。
+12. **算力机零全局 S3 密钥的预签名 URL 隔离（`PresignedHTTPBlobStore`）**：
+    - 控制面基于 `aws-sdk-go-v2/service/s3` 的 `PresignClient` 在下发期预签只读 `GET` URL（`.sofaplan`、`Imports`、检查点快照），并在 `NodeActor.MintScopedBlobURL` 提供强制校验当前有效 `epoch`、严格白名单路径前缀及强绑定 `x-amz-meta-sofa-sha256` 校验头的短效 `PUT`/`GET` 签发能力；独立 `sofa worker` 无需配置任何 `--s3-bucket` 全局账密或 `--blob-dir` 即可安全读写当前任务专属对象，彻底阻断越权遍历与篡改。
 
 ---
 
-## 2. 阶段六微切片索引（`056`–`067`）
+## 2. 阶段六微切片索引（`056`–`070`）
 
 | 编号 | 设计文档 | 核心交付物（单切片严格控制在 4～6 个核心文件） | 前置依赖 |
 | :--- | :--- | :--- | :--- |
@@ -56,3 +60,6 @@
 | **065** | [065-device-isolation-cdi-and-host-env.md](./065-device-isolation-cdi-and-host-env.md) | 容器引擎逐卡追加 `--device nvidia.com/gpu=<id>` 与 Linux `host` 引擎注入 `CUDA_VISIBLE_DEVICES` | `057`, `060` |
 | **066** | [066-registry-multidim-scheduler-and-drain.md](./066-registry-multidim-scheduler-and-drain.md) | `ProcessRegistryActor` 切换多维账本（默认保底扣减、`--scheduler-alg`、GPU 软保护）与队首大任务排空预留防饿死 | `059`, `061`, `064`, `065` |
 | **067** | [067-workers-api-cli-and-webui-observability.md](./067-workers-api-cli-and-webui-observability.md) | `GET /api/v1/workers` 接口、`sofa workers list` 命令与 Vue 3 看板算力节点 CPU/内存/GPU 实时负载视图 | `066` |
+| **068** | [068-streaming-and-persisted-log-secret-redaction.md](./068-streaming-and-persisted-log-secret-redaction.md) | `ConfigActor` 返回 `SecretKeys`、`internal/redact` 最长匹配优先脱敏器与实时 PubSub/落盘 `.jsonl`/报错回报统一脱敏 | Stage 5（`055`） |
+| **069** | [069-s3-presigner-and-scoped-url-minting.md](./069-s3-presigner-and-scoped-url-minting.md) | 控制面 `blob.Presigner`（S3 SigV4 强绑定 `x-amz-meta-sofa-sha256`）、派发期只读预签与 `NodeActor.MintScopedBlobURL` 轮次/前缀守卫 | Stage 5（`055`） |
+| **070** | [070-worker-presigned-http-blobstore-and-zero-cred-mode.md](./070-worker-presigned-http-blobstore-and-zero-cred-mode.md) | 算力面 `PresignedHTTPBlobStore`（禁枚举删除、流式验签与自动续签）及 `sofa worker` 零全局凭证启动模式 | `069` |
