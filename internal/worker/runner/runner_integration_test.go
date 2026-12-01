@@ -265,6 +265,9 @@ func TestWorkerRunnerEndToEndGitPodmanAndBlobStoreIntegration(t *testing.T) {
 }
 
 func TestWorkerRunnerCrossEpochDivergedWorkBranchRepublishGitIntegration(t *testing.T) {
+	if _, lookErr := exec.LookPath("podman"); lookErr != nil {
+		t.Skip("podman is required for the diverged work_branch republish test: exec: \"podman\": executable file not found in $PATH")
+	}
 	ctx := context.Background()
 	bareDir, seedDir, baseSHA := initBareRepoForRunner(t)
 
