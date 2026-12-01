@@ -822,7 +822,11 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 	}
 
 	return cty.ObjectVal(map[string]cty.Value{
-		"based_source":            cfg.BasedSource,
+		"upstream":                ctyUpstreamVal(cfg.Upstream),
+		"upstream_expr":           cty.StringVal(cfg.UpstreamExpr),
+		"upstream_url":            cty.StringVal(cfg.UpstreamURL),
+		"upstream_ref":            cty.StringVal(cfg.UpstreamRef),
+		"upstream_commit_sha":     cty.StringVal(cfg.UpstreamSHA),
 		"source_url":              cty.StringVal(cfg.SourceURL),
 		"sandbox":                 sandboxVal,
 		"harness":                 harnessVal,
@@ -877,6 +881,13 @@ func encodeDynamicWorkerConfig(cfg workerspec.DynamicConfig) cty.Value {
 	})
 }
 
+func ctyUpstreamVal(upstream cty.Value) cty.Value {
+	if upstream == cty.NilVal {
+		return cty.NullVal(cty.DynamicPseudoType)
+	}
+	return upstream
+}
+
 func encodeMergeConfig(cfg mergespec.Config, eachVal cty.Value) cty.Value {
 	if eachVal == cty.NilVal {
 		eachVal = cty.NullVal(cty.EmptyObject)
@@ -886,19 +897,22 @@ func encodeMergeConfig(cfg mergespec.Config, eachVal cty.Value) cty.Value {
 		sandboxVal = cty.NullVal(cty.EmptyObject)
 	}
 	return cty.ObjectVal(map[string]cty.Value{
-		"name":              cty.StringVal(cfg.Name),
-		"based_source":      cfg.BasedSource,
-		"based_source_expr": cty.StringVal(cfg.BasedSourceExpr),
-		"source_url":        cty.StringVal(cfg.SourceURL),
-		"target_branch":     optionalStringPtrVal(cfg.TargetBranch),
-		"sources":           cfg.Sources,
-		"sources_expr":      cty.StringVal(cfg.SourcesExpr),
-		"strategy":          cty.StringVal(cfg.Strategy),
-		"max_reworks":       cty.NumberIntVal(int64(cfg.MaxReworks)),
-		"human_approval":    cty.StringVal(cfg.HumanApproval),
-		"sandbox":           sandboxVal,
-		"gatekeepers":       encodeGatekeepers(cfg.Gatekeepers),
-		"each":              eachVal,
+		"name":                cty.StringVal(cfg.Name),
+		"upstream":            ctyUpstreamVal(cfg.Upstream),
+		"upstream_expr":       cty.StringVal(cfg.UpstreamExpr),
+		"upstream_url":        cty.StringVal(cfg.UpstreamURL),
+		"upstream_ref":        cty.StringVal(cfg.UpstreamRef),
+		"upstream_commit_sha": cty.StringVal(cfg.UpstreamSHA),
+		"source_url":          cty.StringVal(cfg.SourceURL),
+		"target_branch":       optionalStringPtrVal(cfg.TargetBranch),
+		"sources":             cfg.Sources,
+		"sources_expr":        cty.StringVal(cfg.SourcesExpr),
+		"strategy":            cty.StringVal(cfg.Strategy),
+		"max_reworks":         cty.NumberIntVal(int64(cfg.MaxReworks)),
+		"human_approval":      cty.StringVal(cfg.HumanApproval),
+		"sandbox":             sandboxVal,
+		"gatekeepers":         encodeGatekeepers(cfg.Gatekeepers),
+		"each":                eachVal,
 	})
 }
 

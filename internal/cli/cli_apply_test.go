@@ -94,7 +94,7 @@ model_provider "openai" {
 harness "scripted" {}
 
 worker "build" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = var.model
   system_prompt = "tag=${var.env_tag}"
 }
@@ -193,7 +193,7 @@ sandbox "sb" {
 }
 harness "scripted" {}
 worker "build" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "Build"
 }
@@ -266,7 +266,7 @@ sandbox "sb" {
 }
 harness "scripted" {}
 worker "build" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "Build"
 }
@@ -655,7 +655,7 @@ sandbox "sb" {
 }
 harness "local" {}
 worker "build" {
-  based_source      = source.project.branch
+  upstream          = source.project
   model             = "gpt-5"
   system_prompt     = "Build"
   skill_directories = ["../ext-skills"]

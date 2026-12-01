@@ -34,7 +34,7 @@ preserve {
 }
 ```
 
-每个 `worker` 都必须用 `based_source` 指定起始分支，可以引用 `source.project.branch`，也可以引用前序工序的 `work_branch`。运行时将起始版本固定为提交 SHA，为每个实例分配独有的 `work_branch`，而不是在起始分支上直接修改。静态和动态生成的 `worker` 都遵循同一顺序：先在全局登记该 Run 所属的工作分支，登记成功后才从固定提交创建分支。Session 产生候选变更，可信运行时校验并推送。
+每个 `worker` 都必须用 `upstream` 指定上游引用，可以引用 `source.project`、前序工序 `worker.<name>`，或 `merge.<name>`；需要固定分支/标签时写 `upstream = { source = source.project, ref = "release/1.0" }`。运行时将起始版本固定为提交 SHA，为每个实例分配独有的 `work_branch`，而不是在起始分支上直接修改。静态和动态生成的 `worker` 都遵循同一顺序：先在全局登记该 Run 所属的工作分支，登记成功后才从固定提交创建分支。Session 产生候选变更，可信运行时校验并推送。
 
 Run 结束时（无论成功或出错）或任务被删除时，运行时根据登记记录清理本次 Run 创建的中间分支。`source` 分支及匹配任一 `preserve` 的分支不清理；未登记为本次 Run 资源的其他分支不在清理范围内。
 
@@ -123,17 +123,17 @@ Run 结束时（无论成功或出错）或任务被删除时，运行时根据�
 
 下面把 Anil Bapat 的[规格驱动开发工作流](https://www.linkedin.com/pulse/spec-driven-development-smarter-way-build-ai-anil-bapat-ern7c/)映射为四个 `worker`。以“用户可以关闭邮件通知”为例，先确认用户可观察的行为，再决定如何实现。
 
-以下是 HCL 风格的设计示例，字段尚未定稿。规格和任务清单随 Git 提交交接；设计文档不进仓库，作为 Artifact 交接。前三道工序各自等待人类审查当前文档，下游只读取获批版本。`based_source` 指定新工作分支的基线，`import_artifact` 则按上游产物版本导入文件；示例中的 `import_artifact.design.path` 是文件在**消费方**的路径。
+以下是 HCL 风格的设计示例，字段尚未定稿。规格和任务清单随 Git 提交交接；设计文档不进仓库，作为 Artifact 交接。前三道工序各自等待人类审查当前文档，下游只读取获批版本。`upstream` 指向代码生产块（`source` / `worker` / `merge`）或显式的 `{ source = source.<name>, ref = "<分支或标签>" }`，它决定新工作分支的基线；`import_artifact` 则按上游产物版本导入文件；示例中的 `import_artifact.design.path` 是文件在**消费方**的路径。
 
 ```hcl
 worker "specify" {
-  based_source = source.project.branch
+  upstream     = source.project
   prompt       = "根据需求 ${var.requirement}，说明谁可以关闭通知、关闭后哪些邮件不再发送。将规格保存到仓库的 docs/spec.md。"
   output       = { spec_path = "docs/spec.md" }
 }
 
 worker "plan" {
-  based_source = worker.specify.work_branch
+  upstream     = worker.specify
   prompt       = "读取仓库中的 ${worker.specify.output.spec_path}，设计偏好存储、发送前的检查及测试方案，将设计保存到 ${artifact("design").path}。"
 
   artifact "design" {
@@ -143,7 +143,7 @@ worker "plan" {
 }
 
 worker "tasks" {
-  based_source = worker.specify.work_branch
+  upstream     = worker.specify
   import_artifact "design" {
     sources = [worker.plan.artifact.design]
   }
@@ -152,7 +152,7 @@ worker "tasks" {
 }
 
 worker "implement" {
-  based_source = worker.tasks.work_branch
+  upstream     = worker.tasks
   prompt       = "读取仓库中的 ${worker.tasks.output.tasks_path}，按依赖顺序逐项实现。每项交给 QC 验证，测试通过且人类批准该提交后才开始下一项。"
 }
 ```
@@ -169,7 +169,7 @@ dynamic_worker "verify_notifications" {
     for_each = worker.discover.output.checks
     iterator = check
     content {
-      based_source = worker.discover.work_branch
+      upstream     = worker.discover
       prompt       = "验证 ${check.key} 类型的邮件是否满足以下条件：${check.value}。运行对应测试并记录结果。"
     }
   }
@@ -212,7 +212,7 @@ harness "antigravity" {
 }
 
 worker "implement_slice" {
-  based_source   = source.repo.branch
+  upstream       = source.repo
   sandbox        = sandbox.go_dev
   harness        = harness.copilot
   model          = var.work_model

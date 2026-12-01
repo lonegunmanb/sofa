@@ -112,9 +112,10 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		return NodeOutcome{Status: StatusFailed, FailureReason: "repo_url is required"}, errors.New("worker runner: repo_url is required")
 	}
 
-	basedSource, err := resolveStringOrCty(req.BasedSource, req.Worker.BasedSource, "based_source")
-	if err != nil {
-		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+	basedSource := firstNonBlank(req.BasedSource, req.Worker.UpstreamRef, req.Worker.UpstreamSHA)
+	if basedSource == "" {
+		const msg = "the resolved upstream ref is required"
+		return NodeOutcome{Status: StatusFailed, FailureReason: msg}, errors.New("worker runner: " + msg)
 	}
 	systemPrompt, err := resolveStringOrCty(req.SystemPrompt, req.Worker.SystemPrompt, "system_prompt")
 	if err != nil {
@@ -1587,6 +1588,15 @@ func verifyPendingArtifactsInBlobStore(ctx context.Context, store blob.Store, ar
 		}
 	}
 	return true, nil
+}
+
+func firstNonBlank(values ...string) string {
+	for _, v := range values {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func resolveStringOrCty(explicit string, val cty.Value, field string) (string, error) {

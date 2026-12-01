@@ -263,21 +263,21 @@ sandbox "local_env" {
 harness "copilot" {}
 
 worker "step1" {
-  based_source   = source.project.branch
+  upstream       = source.project
   model          = "fake-model"
   system_prompt  = "Step 1"
   writable_paths = ["allowed/**"]
 }
 
 worker "step2" {
-  based_source   = worker.step1.work_branch
+  upstream       = worker.step1
   model          = "fake-model"
   system_prompt  = "Step 2"
   writable_paths = ["allowed/**"]
 }
 
 merge "final" {
-  based_source = source.project.branch
+  upstream     = source.project
   sources      = [worker.step2.work_branch]
 }
 

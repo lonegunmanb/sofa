@@ -196,7 +196,7 @@ model_provider "openai" {
 harness "scripted" {}
 
 worker "build" {
-  based_source   = source.project.branch
+  upstream       = source.project
   model          = "work-model"
   system_prompt  = "Implement feature"
   writable_paths = ["allowed/**"]
@@ -451,7 +451,7 @@ model_provider "openai" {
 harness "scripted" {}
 
 worker "build" {
-  based_source   = source.project.branch
+  upstream       = source.project
   model          = "work-model"
   system_prompt  = "Implement feature"
   writable_paths = ["allowed/**"]

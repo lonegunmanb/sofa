@@ -206,7 +206,7 @@ func TestPlanRoundTripPreservesUnknownsSensitivityAndNestedModules(t *testing.T)
 				CanonicalAddress: "module.audit.worker.audit",
 				Kind:             "worker",
 				Config: cty.ObjectVal(map[string]cty.Value{
-					"based_source": cty.UnknownVal(cty.String),
+					"upstream_url": cty.UnknownVal(cty.String),
 					"prompt":       corespec.MarkSensitive(cty.StringVal("child-secret-prompt")),
 				}),
 			},
@@ -256,7 +256,7 @@ func TestPlanRoundTripPreservesUnknownsSensitivityAndNestedModules(t *testing.T)
 				Kind:             "worker",
 				Dependencies:     []string{"model_provider.primary"},
 				Config: cty.ObjectVal(map[string]cty.Value{
-					"based_source": cty.UnknownVal(cty.String),
+					"upstream_url": cty.UnknownVal(cty.String),
 					"meta": cty.ObjectVal(map[string]cty.Value{
 						"work_branch": cty.UnknownVal(cty.String),
 						"static":      cty.NumberIntVal(7),
@@ -344,8 +344,8 @@ func TestPlanRoundTripPreservesUnknownsSensitivityAndNestedModules(t *testing.T)
 	assert.True(t, prov.GetAttr("whole_secret_obj").HasMark(golden.SensitiveMark))
 
 	impl := restored.Nodes()[1].Config
-	assert.False(t, impl.GetAttr("based_source").IsKnown())
-	assert.True(t, impl.GetAttr("based_source").Type().Equals(cty.String))
+	assert.False(t, impl.GetAttr("upstream_url").IsKnown())
+	assert.True(t, impl.GetAttr("upstream_url").Type().Equals(cty.String))
 	assert.False(t, impl.GetAttr("meta").GetAttr("work_branch").IsKnown())
 
 	mod := restored.Nodes()[2].Module

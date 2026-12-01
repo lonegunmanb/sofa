@@ -123,7 +123,7 @@ CLI、Vue 3 看板与外部系统（如 `The Machine`）共用同一套 API：
   - `DELETE /api/v1/runs/{run_id}`：停止并隔离残留执行，按登记账本清理本 Run 创建的中间 Git 分支与临时 Artifacts（保留 `source` 与 `preserve` 匹配分支）。
 - **节点操作、日记插话与人工决策**：
   - `GET /api/v1/runs/{run_id}/nodes/{node_id}`：获取节点轮次历史、检查点列表、结构化日记、分级日志与产物列表。
-  - `POST /api/v1/runs/{run_id}/nodes/{node_id}/rerun`：推倒当前节点进度从 `based_source` 从头重跑（递增自身及本 Run 内所有传递下游节点 `epoch` 级联作废待重跑；若该节点产物已合入跨 Run 共享目标分支则返回 `409 Conflict` 拒绝重跑）。
+  - `POST /api/v1/runs/{run_id}/nodes/{node_id}/rerun`：推倒当前节点进度从其 `upstream` 基线从头重跑（递增自身及本 Run 内所有传递下游节点 `epoch` 级联作废待重跑；若该节点产物已合入跨 Run 共享目标分支则返回 `409 Conflict` 拒绝重跑）。
   - `POST /api/v1/runs/{run_id}/nodes/{node_id}/diary-messages`：人类向当前工序日记写入插话（可选 `wait_for_confirmation = true`）。
   - `GET /api/v1/decisions` / `POST /api/v1/decisions/{decision_id}/respond`：查询待处理人工决策卡片并提交决定（选项、自定义答案、追问或要求补充探索；先持久化保存回答再通知 Actor 推进；若 Run 处于手动暂停态，提交回答不自动解除暂停）。
   - `GET /api/v1/runs/{run_id}/artifacts/{artifact_id}/content`：只读读取产物内容。

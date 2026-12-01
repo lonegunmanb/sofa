@@ -55,7 +55,11 @@ func (u ToolUse) Clone() ToolUse {
 }
 
 type Config struct {
-	BasedSource         cty.Value
+	Upstream            cty.Value
+	UpstreamExpr        string
+	UpstreamURL         string
+	UpstreamRef         string
+	UpstreamSHA         string
 	SourceURL           string
 	Sandbox             cty.Value
 	Harness             cty.Value
@@ -141,7 +145,7 @@ type WorkerBlock struct {
 
 var (
 	workerAttributes = map[string]struct{}{
-		"based_source":            {},
+		"upstream":                {},
 		"sandbox":                 {},
 		"harness":                 {},
 		"model_provider":          {},
@@ -209,9 +213,21 @@ func (w *WorkerBlock) Values() map[string]cty.Value {
 		artifactMap = cty.ObjectVal(artifacts)
 	}
 	values := map[string]cty.Value{
+		"address":     cty.StringVal(w.Address()),
+		"kind":        cty.StringVal("worker"),
+		"name":        cty.StringVal(w.Name()),
 		"work_branch": cty.UnknownVal(cty.String),
 		"commit_sha":  cty.UnknownVal(cty.String),
 		"artifact":    artifactMap,
+	}
+	url := w.planned.SourceURL
+	if url == "" {
+		url = w.planned.UpstreamURL
+	}
+	if url != "" {
+		values["url"] = cty.StringVal(url)
+	} else {
+		values["url"] = cty.UnknownVal(cty.String)
 	}
 	if w.hasTerminatingTool() {
 		values["result"] = cty.UnknownVal(cty.String)
@@ -410,7 +426,7 @@ func (w *WorkerBlock) ExecuteDuringPlan() error {
 	if err := w.validateModuleToolsAndMCP(reg); err != nil {
 		return err
 	}
-	sourceURL, err := w.resolveBasedSourceURL(reg)
+	sourceURL, err := w.resolveUpstreamSourceURL(reg)
 	if err != nil {
 		return err
 	}
@@ -573,8 +589,11 @@ func validateStrictValueType(val cty.Value, expected cty.Type, path string) erro
 	return nil
 }
 
-func (w *WorkerBlock) resolveBasedSourceURL(reg ModuleRegistry) (string, error) {
-	attr, ok := w.HclBlock().Attributes()["based_source"]
+func (w *WorkerBlock) resolveUpstreamSourceURL(reg ModuleRegistry) (string, error) {
+	if w.planned.UpstreamURL != "" {
+		return w.planned.UpstreamURL, nil
+	}
+	attr, ok := w.HclBlock().Attributes()["upstream"]
 	if !ok {
 		return "", nil
 	}
@@ -675,7 +694,7 @@ func (w *WorkerBlock) resolveBasedSourceURL(reg ModuleRegistry) (string, error) 
 		return "", err
 	}
 	if len(urls) > 1 {
-		return "", fail("worker %q based_source references multiple distinct source repositories", w.Name())
+		return "", fail("worker %q upstream references multiple distinct source repositories", w.Name())
 	}
 	if len(urls) == 1 {
 		for u := range urls {
@@ -690,7 +709,7 @@ func (w *WorkerBlock) resolveBasedSourceURL(reg ModuleRegistry) (string, error) 
 	case 1:
 		return singleURL, nil
 	default:
-		return "", fail("worker %q based_source does not identify a source repository and %d source blocks exist; reference source.<name>.branch or an upstream worker", w.Name(), sourceCount)
+		return "", fail("worker %q upstream does not identify a source repository and %d source blocks exist; reference upstream = source.<name> or upstream = worker.<name>", w.Name(), sourceCount)
 	}
 }
 
@@ -880,14 +899,23 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 	scope := fmt.Sprintf("worker %q", w.Name())
 	var err error
 
-	if w.planned.BasedSource, err = requiredStringAllowUnknown(block, ctx, "based_source", scope); err != nil {
+	upstreamAttr, ok := block.Attributes()["upstream"]
+	if !ok {
+		return fail("%s upstream is required", scope)
+	}
+	upstreamSpec, resolvedUpstream, deferredUpstream, err := corespec.ParseUpstreamExpr(upstreamAttr.Expr, ctx, scope)
+	if err != nil {
 		return err
 	}
-	if knownString(w.planned.BasedSource) {
-		if err := corespec.ValidateBranchName(knownStringValue(w.planned.BasedSource)); err != nil {
-			return fmt.Errorf("%s based_source: %w", scope, err)
-		}
-	} else {
+	w.planned.Upstream = upstreamSpec.Value
+	w.planned.UpstreamExpr = upstreamAttr.ExprString()
+	w.planned.UpstreamURL = resolvedUpstream.URL
+	w.planned.UpstreamRef = resolvedUpstream.Ref
+	w.planned.UpstreamSHA = resolvedUpstream.CommitSHA
+	// An upstream that exposes neither a ref nor a commit SHA yet (for example a
+	// downstream worker whose producing worker still runs) must be re-evaluated at
+	// apply time, when the producing block value is known.
+	if deferredUpstream || (w.planned.UpstreamRef == "" && w.planned.UpstreamSHA == "") {
 		*deferred = true
 	}
 
@@ -1402,31 +1430,7 @@ func ValidateBlockReference(value cty.Value, expectedKind, scope string) error {
 }
 
 func validateBlockReference(value cty.Value, expectedKind, scope string) error {
-	unmarked, _ := value.UnmarkDeep()
-	if unmarked.IsNull() {
-		return fail("%s must not be null", scope)
-	}
-	if !unmarked.IsWhollyKnown() {
-		return fail("%s must be wholly known during plan", scope)
-	}
-	if !unmarked.Type().IsObjectType() {
-		return fail("%s must reference a %s object", scope, expectedKind)
-	}
-	if !unmarked.Type().HasAttribute("address") || !unmarked.Type().HasAttribute("kind") {
-		return fail("%s must reference a %s block", scope, expectedKind)
-	}
-	addr := unmarked.GetAttr("address")
-	if addr.IsNull() || !addr.IsKnown() || !addr.Type().Equals(cty.String) || strings.TrimSpace(addr.AsString()) == "" {
-		return fail("%s reference address must be a non-empty string", scope)
-	}
-	kind := unmarked.GetAttr("kind")
-	if kind.IsNull() || !kind.IsKnown() || !kind.Type().Equals(cty.String) {
-		return fail("%s reference kind must be %q", scope, expectedKind)
-	}
-	if kind.AsString() != expectedKind {
-		return fail("%s must reference a %s block (got %q)", scope, expectedKind, kind.AsString())
-	}
-	return nil
+	return corespec.ValidateBlockReference(value, expectedKind, scope)
 }
 
 func requiredKnownOrderedStringList(block *golden.HclBlock, ctx *hcl.EvalContext, name, scope string, rejectBlank bool) ([]string, error) {

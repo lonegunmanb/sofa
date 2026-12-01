@@ -48,7 +48,7 @@ dynamic_worker "checks" {
     for_each = tomap({` + entries + `})
     iterator = item
     content {
-      based_source  = source.project.branch
+      upstream      = source.project
       model         = "gpt-5"
       system_prompt = "Check ${item.key}"
       prompt        = "Run ${item.value}"
@@ -391,7 +391,7 @@ sandbox "go_env" {
 harness "copilot" {}
 
 worker "discover" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "Discover"
 }
@@ -403,7 +403,7 @@ dynamic_worker "checks" {
     for_each = tomap({ k1 = "1", k2 = "2", k3 = "3" })
     iterator = item
     content {
-      based_source  = worker.discover.work_branch
+      upstream      = worker.discover
       model         = "gpt-5"
       system_prompt = "Check ${item.key}"
 

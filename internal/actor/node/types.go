@@ -265,14 +265,15 @@ type ReminderScheduler interface {
 // DispatchSpec holds the persisted execution configuration used for initial dispatch,
 // reminder retries, worker dead takeover, and post-decision auto-resume.
 type DispatchSpec struct {
-	RunID                 string                                  `json:"run_id"`
-	NodeAddr              string                                  `json:"node_addr"`
-	Namespace             string                                  `json:"namespace,omitempty"`
-	RunOverrides          map[string]string                       `json:"run_overrides,omitempty"`
-	RequiredEnvKeys       []string                                `json:"required_env_keys,omitempty"`
-	TokenRef              *string                                 `json:"token_ref,omitempty"`
-	SSHKeyRef             *string                                 `json:"ssh_key_ref,omitempty"`
-	RepoURL               string                                  `json:"repo_url"`
+	RunID           string            `json:"run_id"`
+	NodeAddr        string            `json:"node_addr"`
+	Namespace       string            `json:"namespace,omitempty"`
+	RunOverrides    map[string]string `json:"run_overrides,omitempty"`
+	RequiredEnvKeys []string          `json:"required_env_keys,omitempty"`
+	TokenRef        *string           `json:"token_ref,omitempty"`
+	SSHKeyRef       *string           `json:"ssh_key_ref,omitempty"`
+	RepoURL         string            `json:"repo_url"`
+	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource           string                                  `json:"based_source,omitempty"`
 	BaseSHA               string                                  `json:"base_sha,omitempty"`
 	RequiredArch          string                                  `json:"required_arch,omitempty"`
@@ -300,15 +301,16 @@ type DispatchSpec struct {
 
 // StartOrResumeReq dispatches or resumes a NodeActor execution.
 type StartOrResumeReq struct {
-	RunID                 string                                  `json:"run_id"`
-	NodeAddr              string                                  `json:"node_addr"`
-	Namespace             string                                  `json:"namespace,omitempty"`
-	RunOverrides          map[string]string                       `json:"run_overrides,omitempty"`
-	RequiredEnvKeys       []string                                `json:"required_env_keys,omitempty"`
-	TokenRef              *string                                 `json:"token_ref,omitempty"`
-	SSHKeyRef             *string                                 `json:"ssh_key_ref,omitempty"`
-	Auth                  git.AuthConfig                          `json:"auth,omitempty"`
-	RepoURL               string                                  `json:"repo_url"`
+	RunID           string            `json:"run_id"`
+	NodeAddr        string            `json:"node_addr"`
+	Namespace       string            `json:"namespace,omitempty"`
+	RunOverrides    map[string]string `json:"run_overrides,omitempty"`
+	RequiredEnvKeys []string          `json:"required_env_keys,omitempty"`
+	TokenRef        *string           `json:"token_ref,omitempty"`
+	SSHKeyRef       *string           `json:"ssh_key_ref,omitempty"`
+	Auth            git.AuthConfig    `json:"auth,omitempty"`
+	RepoURL         string            `json:"repo_url"`
+	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource           string                                  `json:"based_source,omitempty"`
 	BaseSHA               string                                  `json:"base_sha,omitempty"`
 	RequiredArch          string                                  `json:"required_arch,omitempty"`
@@ -369,7 +371,8 @@ type PauseNodeResp struct {
 
 // AdvanceForReworkReq advances epoch for fallback or MergeReworkSource repair.
 type AdvanceForReworkReq struct {
-	BaseSHA           string                       `json:"base_sha,omitempty"`
+	BaseSHA string `json:"base_sha,omitempty"`
+	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource       string                       `json:"based_source,omitempty"`
 	Reason            string                       `json:"reason,omitempty"`
 	FallbackArtifacts []artifact.PublishedArtifact `json:"fallback_artifacts,omitempty"`
@@ -385,7 +388,8 @@ type AdvanceForReworkResp struct {
 
 // ResetForRerunReq resets the node (or cascades downstream invalidation) for fresh rerun.
 type ResetForRerunReq struct {
-	BaseSHA            string `json:"base_sha,omitempty"`
+	BaseSHA string `json:"base_sha,omitempty"`
+	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource        string `json:"based_source,omitempty"`
 	ClearBaseSHA       bool   `json:"clear_base_sha,omitempty"`
 	ClearInterjections bool   `json:"clear_interjections,omitempty"`

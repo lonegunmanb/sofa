@@ -80,7 +80,7 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 			baseSHA = existingTip
 			return baseSHA, nil
 		}
-		return "", errors.New("merge candidate: base_sha or based_source is required to initialize target branch")
+		return "", errors.New("merge candidate: base_sha or the resolved upstream ref is required to initialize target branch")
 	}
 
 	if req.Ledger != nil {
@@ -112,7 +112,7 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 		}()
 		sourceBranch := strings.TrimSpace(req.BasedSource)
 		if sourceBranch == "" {
-			return MergeCandidateResult{}, errors.New("merge candidate: based_source is required to initialize missing target branch")
+			return MergeCandidateResult{}, errors.New("merge candidate: the resolved upstream ref is required to initialize missing target branch")
 		}
 		if err := req.GitAdapter.PrepareWorkspace(ctx, req.RepoURL, sourceBranch, pinBaseSHA, initDir, req.Auth); err != nil {
 			return MergeCandidateResult{}, fmt.Errorf("prepare initial target workspace: %w", err)

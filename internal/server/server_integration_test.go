@@ -197,7 +197,7 @@ model_provider "gemini" {
 harness "copilot" {}
 
 worker "build" {
-  based_source   = source.project.branch
+  upstream       = source.project
   model          = "gemini-2.5-pro"
   system_prompt  = "Generate HTML report"
   writable_paths = ["allowed/**"]

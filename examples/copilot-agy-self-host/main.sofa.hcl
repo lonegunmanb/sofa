@@ -106,7 +106,7 @@ go_tool "submit_slice_plan" {
 }
 
 worker "plan_slices" {
-  based_source      = source.repo.branch
+  upstream          = source.repo
   sandbox           = sandbox.go_dev
   harness           = harness.copilot
   model_provider    = model_provider.work
@@ -139,7 +139,7 @@ dynamic_worker "implement_slices" {
     iterator = slice
 
     content {
-      based_source     = worker.plan_slices.work_branch
+      upstream         = worker.plan_slices
       sandbox          = sandbox.go_dev
       harness          = harness.copilot
       model_provider   = model_provider.work
@@ -193,7 +193,7 @@ dynamic_worker "implement_slices" {
 }
 
 merge "integrate" {
-  based_source   = worker.plan_slices.work_branch
+  upstream       = worker.plan_slices
   sandbox        = sandbox.qc_audit
   sources        = dynamic_worker.implement_slices.work_branches
   strategy       = "rebase"

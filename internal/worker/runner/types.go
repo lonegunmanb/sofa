@@ -233,10 +233,11 @@ type ExternalToolEnvConfig struct {
 
 // NodeExecutionRequest provides all planned inputs and resolved dependencies for running one worker node.
 type NodeExecutionRequest struct {
-	RunID       string
-	NodeAddr    string
-	Epoch       uint64
-	RepoURL     string
+	RunID    string
+	NodeAddr string
+	Epoch    uint64
+	RepoURL  string
+	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource string
 	BaseSHA     string
 	Auth        git.AuthConfig
@@ -291,10 +292,11 @@ const (
 
 // MergeCandidateRequest configures a single deterministic candidate rebase + gatekeeper merge check.
 type MergeCandidateRequest struct {
-	RunID           string
-	MergeNodeAddr   string
-	Epoch           uint64
-	RepoURL         string
+	RunID         string
+	MergeNodeAddr string
+	Epoch         uint64
+	RepoURL       string
+	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource     string
 	BaseSHA         string
 	TargetBranch    *string

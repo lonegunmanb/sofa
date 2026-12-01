@@ -449,7 +449,7 @@ harness "deep_h" {
 }
 
 worker "leaf" {
-  based_source   = source.deep_src.branch
+  upstream       = source.deep_src
   harness        = harness.deep_h
   model_provider = null
   model          = "gpt-5"
@@ -460,6 +460,14 @@ worker "leaf" {
 	writeHCL(t, filepath.Join(childDir, "main.sofa.hcl"), `
 variable "in_branch" {
   type = string
+}
+
+// A child module must reference a source block declared in its own module; the
+// upstream contract no longer inherits a root singleton source implicitly.
+source "child_repo" {
+  url       = "https://github.com/example/primary.git"
+  branch    = "main"
+  token_ref = "HOST_PRIMARY_GIT_TOKEN"
 }
 
 model_provider "child_mp" {
@@ -483,7 +491,7 @@ mcp_server "child_mcp" {
 }
 
 worker "child_work" {
-  based_source   = var.in_branch
+  upstream       = { source = source.child_repo, ref = var.in_branch }
   harness        = harness.child_h
   model_provider = model_provider.child_mp
   model          = "gpt-5"
@@ -573,7 +581,7 @@ go_tool "discover" {
 }
 
 worker "step1" {
-  based_source      = source.primary.branch
+  upstream          = source.primary
   harness           = harness.work_h
   model_provider    = model_provider.work_mp
   model             = "gpt-5"
@@ -590,7 +598,7 @@ worker "step1" {
 }
 
 worker "step2" {
-  based_source   = worker.step1.work_branch
+  upstream       = worker.step1
   harness        = harness.work_h
   model_provider = null
   model          = "gpt-5"
@@ -602,7 +610,7 @@ dynamic_worker "dyn" {
     for_each = jsondecodewithtype(worker.step1.result, object({ checks = map(string) })).checks
     iterator = item
     content {
-      based_source   = worker.step1.work_branch
+      upstream       = worker.step1
       harness        = harness.work_h
       model_provider = model_provider.work_mp
       model          = "gpt-5"
@@ -613,7 +621,7 @@ dynamic_worker "dyn" {
 }
 
 merge "integrate" {
-  based_source = source.primary.branch
+  upstream     = source.primary
   sources      = dynamic_worker.dyn.work_branches
 }
 
@@ -738,8 +746,14 @@ variable "in_branch" {
   type = string
 }
 
+source "repo" {
+  url       = "https://github.com/example/repo.git"
+  branch    = "main"
+  token_ref = "HOST_ROOT_GIT_TOKEN"
+}
+
 worker "inherited" {
-  based_source  = var.in_branch
+  upstream      = { source = source.repo, ref = var.in_branch }
   model         = "gpt-5"
   system_prompt = "uses root singletons"
 }
@@ -860,7 +874,7 @@ func TestExtractPlanAndNodeEnvRefsExternalToolAndEdgeValues(t *testing.T) {
 	assert.Equal(t, []string{"HOST_DB_PASS"}, nodeRefs)
 }
 
-func TestExtractNodeEnvRefsQCToolIDsAndUnknownBasedSource(t *testing.T) {
+func TestExtractNodeEnvRefsQCToolIDsAndUnknownUpstream(t *testing.T) {
 	t.Parallel()
 
 	qcExtToolID := "tool_external_tool_qc_audit_12345678-1234-8234-9234-123456789abc"
@@ -885,7 +899,7 @@ func TestExtractNodeEnvRefsQCToolIDsAndUnknownBasedSource(t *testing.T) {
 					Kind:             "worker",
 					Dependencies:     []string{"external_tool.qc_audit"},
 					Config: cty.ObjectVal(map[string]cty.Value{
-						"based_source": cty.StringVal("main"),
+						"upstream_ref": cty.StringVal("main"),
 						"qc": cty.ObjectVal(map[string]cty.Value{
 							"tool_ids": cty.ListVal([]cty.Value{cty.StringVal(qcExtToolID)}),
 						}),
@@ -910,7 +924,7 @@ func TestExtractNodeEnvRefsQCToolIDsAndUnknownBasedSource(t *testing.T) {
 		assert.NotContains(t, refs, "CONTAINER_QC_TOOL")
 	})
 
-	t.Run("unknown_based_source_on_dynamic_worker_child_worker_and_merge", func(t *testing.T) {
+	t.Run("unknown_upstream_on_dynamic_worker_child_worker_and_merge", func(t *testing.T) {
 		rootDir := t.TempDir()
 		childDir := filepath.Join(rootDir, "modules", "child")
 		require.NoError(t, os.MkdirAll(childDir, 0o700))
@@ -920,14 +934,20 @@ variable "unknown_branch" {
   type = string
 }
 
+source "repo" {
+  url       = "https://github.com/example/repo.git"
+  branch    = "main"
+  token_ref = "HOST_UNKNOWN_SRC_TOKEN"
+}
+
 worker "child_unknown" {
-  based_source  = var.unknown_branch
+  upstream      = { source = source.repo, ref = var.unknown_branch }
   model         = "gpt-5"
-  system_prompt = "child unknown based_source"
+  system_prompt = "child unknown upstream"
 }
 
 merge "child_merge_unknown" {
-  based_source = var.unknown_branch
+  upstream     = { source = source.repo, ref = var.unknown_branch }
   sources      = [worker.child_unknown.work_branch]
 }
 `)
@@ -965,7 +985,7 @@ go_tool "discover" {
 }
 
 worker "seed" {
-  based_source      = source.repo.branch
+  upstream          = source.repo
   model             = "gpt-5"
   system_prompt     = "seed"
   terminate_tool_id = go_tool.discover.id
@@ -976,7 +996,7 @@ dynamic_worker "dyn_unknown_src" {
     for_each = jsondecodewithtype(worker.seed.result, object({ branches = map(string) })).branches
     iterator = item
     content {
-      based_source  = item.value
+      upstream      = { source = source.repo, ref = item.value }
       model         = "gpt-5"
       system_prompt = "run on ${item.key}"
     }
@@ -1016,7 +1036,7 @@ module "child" {
 		assert.Equal(t, []string{"HOST_UNKNOWN_SRC_TOKEN"}, childMergeRefs)
 	})
 
-	t.Run("empty_source_url_with_unknown_based_source_fallback", func(t *testing.T) {
+	t.Run("empty_source_url_with_unknown_upstream_fallback", func(t *testing.T) {
 		childPlan, err := plan.New(plan.Args{
 			Nodes: []plan.NodeSpec{
 				{
@@ -1024,8 +1044,8 @@ module "child" {
 					CanonicalAddress: "module.child.worker.child_w",
 					Kind:             "worker",
 					Config: cty.ObjectVal(map[string]cty.Value{
-						"based_source": cty.UnknownVal(cty.String),
-						"source_url":   cty.StringVal(""),
+						"upstream":   cty.UnknownVal(cty.String),
+						"source_url": cty.StringVal(""),
 					}),
 				},
 			},
@@ -1049,8 +1069,8 @@ module "child" {
 					Kind:             "dynamic_worker",
 					Config: cty.ObjectVal(map[string]cty.Value{
 						"content": cty.ObjectVal(map[string]cty.Value{
-							"based_source": cty.UnknownVal(cty.String),
-							"source_url":   cty.StringVal(""),
+							"upstream":   cty.UnknownVal(cty.String),
+							"source_url": cty.StringVal(""),
 						}),
 					}),
 				},
@@ -1059,8 +1079,8 @@ module "child" {
 					CanonicalAddress: "merge.m",
 					Kind:             "merge",
 					Config: cty.ObjectVal(map[string]cty.Value{
-						"based_source": cty.UnknownVal(cty.String),
-						"source_url":   cty.StringVal(""),
+						"upstream":   cty.UnknownVal(cty.String),
+						"source_url": cty.StringVal(""),
 					}),
 				},
 				{

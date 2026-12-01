@@ -160,7 +160,7 @@ func TestColdStartLoadWorkerBeforeNewSofaConfig(t *testing.T) {
 		loaded, diags, err := config.LoadDirectoryContext(context.Background(), dir)
 		require.NoError(t, err)
 		require.False(t, diags.HasErrors(), diags.Error())
-		require.Len(t, loaded.Blocks, 5)
+		require.Len(t, loaded.Blocks, 6)
 
 		cfg := NewSofaConfig(ConfigArgs{
 			Context:   context.Background(),
@@ -175,6 +175,11 @@ func TestColdStartLoadWorkerBeforeNewSofaConfig(t *testing.T) {
 
 	dir := t.TempDir()
 	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 sandbox "go_env" {
   runtime = "podman"
   image   = "ghcr.io/example/go:1.27"
@@ -183,13 +188,13 @@ sandbox "go_env" {
 harness "local" {}
 
 worker "specify" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "specify"
 }
 
 worker "plan" {
-  based_source  = worker.specify.work_branch
+  upstream  = worker.specify
   model         = "test-model"
   system_prompt = "plan"
 }
@@ -254,7 +259,7 @@ go_tool "discover_checks" {
 }
 
 worker "discover" {
-  based_source      = source.project.branch
+  upstream      = source.project
   model             = "test-model"
   system_prompt     = "discover"
   terminate_tool_id = go_tool.discover_checks.id
@@ -269,7 +274,7 @@ dynamic_worker "verify" {
     iterator = check
 
     content {
-      based_source  = worker.discover.work_branch
+      upstream  = worker.discover
       model         = "test-model"
       system_prompt = "verify"
       prompt        = "Check ${check.key}: ${check.value}"
@@ -278,7 +283,7 @@ dynamic_worker "verify" {
 }
 
 merge "integrate" {
-  based_source = worker.discover.work_branch
+  upstream = worker.discover
   sources      = dynamic_worker.verify.work_branches
   gatekeeper "test" {
     command = ["go", "test", "./..."]
@@ -328,12 +333,17 @@ func TestColdStartLoadModuleBeforeNewSofaConfig(t *testing.T) {
 	childDir := filepath.Join(dir, "audit")
 	require.NoError(t, os.MkdirAll(childDir, 0o755))
 	writePlannerFile(t, filepath.Join(childDir, "audit.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 variable "branch" {
   type = string
 }
 
 worker "review" {
-  based_source  = var.branch
+  upstream  = { source = source.project, ref = var.branch }
   model         = "test-model"
   system_prompt = "review"
 }
@@ -356,7 +366,7 @@ sandbox "go_env" {
 harness "local" {}
 
 worker "specify" {
-  based_source  = source.project.branch
+  upstream  = source.project
   model         = "test-model"
   system_prompt = "specify"
 }

@@ -25,7 +25,7 @@ import (
 // MaterializedMerge holds a resolved merge node configuration ready for MergeActor execution.
 type MaterializedMerge struct {
 	Name          string
-	BasedSource   string
+	Upstream      corespec.ResolvedUpstream
 	SourceURL     string
 	TargetBranch  *string
 	Sources       []string
@@ -305,8 +305,8 @@ func bindDynamicIteratorContext(
 	return child, nil
 }
 
-// EvalMergeBase evaluates a planned merge node's based_source, metadata, and sources.
-// When based_source is wholly known while sources still contains Apply-time unknowns (such as
+// EvalMergeBase evaluates a planned merge node's upstream, metadata, and sources.
+// When upstream is wholly known while sources still contains Apply-time unknowns (such as
 // pending sibling dynamic_worker instances), it returns SourcesKnown = false and Sources = nil
 // without error so streaming RunActor dispatch can enqueue completed candidates immediately.
 func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption) (MaterializedMerge, error) {
@@ -321,21 +321,9 @@ func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption)
 
 	name := nodeSimpleName(node, readStringAttr(node.Config, "name"))
 
-	basedVal, err := evalAttrOrFallback(
-		evalCtx,
-		readStringAttr(node.Config, "based_source_expr"),
-		attrOrNil(node.Config, "based_source"),
-		node.Address+".based_source",
-	)
+	upstream, err := evalApplyUpstream(evalCtx, node.Config, node.Address)
 	if err != nil {
 		return MaterializedMerge{}, err
-	}
-	basedSource, err := requireKnownNonBlankStringVal(basedVal, node.Address+" based_source")
-	if err != nil {
-		return MaterializedMerge{}, err
-	}
-	if err := corespec.ValidateBranchName(basedSource); err != nil {
-		return MaterializedMerge{}, fmt.Errorf("%s based_source: %w", node.Address, err)
 	}
 
 	sourcesVal, err := evalAttrOrFallback(
@@ -389,7 +377,7 @@ func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption)
 
 	return MaterializedMerge{
 		Name:          name,
-		BasedSource:   basedSource,
+		Upstream:      upstream,
 		SourceURL:     sourceURL,
 		TargetBranch:  targetBranch,
 		Sources:       sources,
@@ -402,7 +390,7 @@ func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption)
 	}, nil
 }
 
-// EvalReadyMerge evaluates a planned merge node and requires both based_source and sources
+// EvalReadyMerge evaluates a planned merge node and requires both upstream and sources
 // to be wholly known during apply.
 func EvalReadyMerge(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption) (MaterializedMerge, error) {
 	mat, err := EvalMergeBase(ctx, node, opts...)
@@ -769,11 +757,15 @@ func evalAttrOrFallback(ctx *hcl.EvalContext, rawExpr string, fallback cty.Value
 }
 
 func decodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Config, error) {
-	if !hasAttr(val, "based_source") && !hasAttr(val, "model") {
+	if !hasAttr(val, "upstream") && !hasAttr(val, "model") {
 		return workerspec.Config{}, fmt.Errorf("%s worker config is missing or invalid", scope)
 	}
 	cfg := workerspec.Config{
-		BasedSource:         attrOrNil(val, "based_source"),
+		Upstream:            attrOrNil(val, "upstream"),
+		UpstreamExpr:        readStringAttr(val, "upstream_expr"),
+		UpstreamURL:         readStringAttr(val, "upstream_url"),
+		UpstreamRef:         readStringAttr(val, "upstream_ref"),
+		UpstreamSHA:         readStringAttr(val, "upstream_commit_sha"),
 		SourceURL:           readStringAttr(val, "source_url"),
 		Sandbox:             defaultNullObject(attrOrNil(val, "sandbox")),
 		Harness:             defaultNullObject(attrOrNil(val, "harness")),
@@ -833,7 +825,18 @@ func decodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Conf
 func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Config, scope string) (workerspec.Config, error) {
 	cfg := planned.Clone()
 
-	cfg.BasedSource = attrOrNil(val, "based_source")
+	if hasAttr(val, "upstream") {
+		cfg.Upstream = attrOrNil(val, "upstream")
+		cfg.UpstreamExpr = readStringAttr(val, "upstream_expr")
+		if resolved, rerr := corespec.ParseUpstreamValue(cfg.Upstream, scope+" upstream"); rerr == nil {
+			cfg.UpstreamURL = resolved.URL
+			cfg.UpstreamRef = resolved.Ref
+			cfg.UpstreamSHA = resolved.CommitSHA
+			if resolved.URL != "" && cfg.SourceURL == "" {
+				cfg.SourceURL = resolved.URL
+			}
+		}
+	}
 	cfg.Sandbox = defaultNullObject(attrOrNil(val, "sandbox"))
 	cfg.Harness = defaultNullObject(attrOrNil(val, "harness"))
 	cfg.ModelProvider = defaultNullObject(attrOrNil(val, "model_provider"))
@@ -995,12 +998,19 @@ func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Conf
 }
 
 func validateMaterializedWorker(cfg *workerspec.Config, scope string) error {
-	basedStr, err := requireKnownNonBlankStringVal(cfg.BasedSource, scope+" based_source")
-	if err != nil {
-		return err
+	if cfg.Upstream == cty.NilVal && strings.TrimSpace(cfg.UpstreamExpr) == "" {
+		return fmt.Errorf("%s upstream is required", scope)
 	}
-	if err := corespec.ValidateBranchName(basedStr); err != nil {
-		return fmt.Errorf("%s based_source: %w", scope, err)
+	if cfg.Upstream != cty.NilVal {
+		resolved, uerr := corespec.ParseUpstreamValue(cfg.Upstream, scope+" upstream")
+		if uerr != nil {
+			return uerr
+		}
+		if resolved.CommitSHA == "" {
+			if err := corespec.ValidateBranchName(resolved.Ref); err != nil {
+				return fmt.Errorf("%s upstream: %w", scope, err)
+			}
+		}
 	}
 	if err := validateKnownBlockRef(cfg.Sandbox, "sandbox", scope+" sandbox"); err != nil {
 		return err
@@ -1426,6 +1436,38 @@ func orderByPlannedNames[T any](byName map[string]T, planned []T, keyOf func(T) 
 	return out
 }
 
+// evalApplyUpstream re-validates a planned node's upstream during apply. A plan-time
+// deferred expression (Form C) is re-parsed with the same rules as plan time, so the
+// resolved ref/commit SHA always satisfies the shared UpstreamRef contract.
+func evalApplyUpstream(ctx *hcl.EvalContext, cfg cty.Value, scope string) (corespec.ResolvedUpstream, error) {
+	upstreamVal, err := evalAttrOrFallback(
+		ctx,
+		readStringAttr(cfg, "upstream_expr"),
+		attrOrNil(cfg, "upstream"),
+		scope+".upstream",
+	)
+	if err != nil {
+		return corespec.ResolvedUpstream{}, err
+	}
+	unmarked, _ := upstreamVal.UnmarkDeep()
+	if !unmarked.IsKnown() {
+		return corespec.ResolvedUpstream{}, fmt.Errorf("%s upstream must be wholly known during apply", scope)
+	}
+	resolved, err := corespec.ParseUpstreamValue(upstreamVal, scope+" upstream")
+	if err != nil {
+		return corespec.ResolvedUpstream{}, err
+	}
+	if resolved.Ref == "" && resolved.CommitSHA == "" {
+		return corespec.ResolvedUpstream{}, fmt.Errorf("%s upstream must expose a branch/tag ref or a commit SHA", scope)
+	}
+	if resolved.CommitSHA == "" {
+		if err := corespec.ValidateBranchName(resolved.Ref); err != nil {
+			return corespec.ResolvedUpstream{}, fmt.Errorf("%s upstream: %w", scope, err)
+		}
+	}
+	return resolved, nil
+}
+
 func resolveApplySourceURL(ctx *hcl.EvalContext, opts evalOptions, node plan.NodeSpec, extraExpr string) string {
 	plansToSearch := make([]*plan.Plan, 0, 1+len(opts.parentPlans))
 	if opts.plan != nil {
@@ -1437,8 +1479,8 @@ func resolveApplySourceURL(ctx *hcl.EvalContext, opts evalOptions, node plan.Nod
 
 	// Inspect expressions if available.
 	var exprs []string
-	if bsExpr := readStringAttr(node.Config, "based_source_expr"); bsExpr != "" {
-		exprs = append(exprs, bsExpr)
+	if upstreamExpr := readStringAttr(node.Config, "upstream_expr"); upstreamExpr != "" {
+		exprs = append(exprs, upstreamExpr)
 	}
 	if extraExpr != "" {
 		exprs = append(exprs, extraExpr)

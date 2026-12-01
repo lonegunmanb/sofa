@@ -192,7 +192,7 @@ func (d *DynamicWorkerBlock) ExecuteDuringPlan() error {
 			if err := d.virtualWorker.validateModuleToolsAndMCP(reg); err != nil {
 				return err
 			}
-			sourceURL, err := d.virtualWorker.resolveBasedSourceURL(reg)
+			sourceURL, err := d.virtualWorker.resolveUpstreamSourceURL(reg)
 			if err != nil {
 				return err
 			}
@@ -222,6 +222,7 @@ func (d *DynamicWorkerBlock) ExecuteDuringPlan() error {
 	itemAttrs := map[string]cty.Type{
 		"work_branch": cty.String,
 		"commit_sha":  cty.String,
+		"url":         cty.String,
 		"artifact":    plannedContentArtifactsType,
 	}
 	if d.virtualWorker != nil && d.virtualWorker.hasTerminatingTool() {

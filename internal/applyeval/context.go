@@ -620,6 +620,17 @@ func buildExternalToolValue(node plan.NodeSpec) cty.Value {
 	})
 }
 
+func upstreamURLValue(config cty.Value) cty.Value {
+	if hasAttr(config, "source_url") {
+		value := config.GetAttr("source_url")
+		if unmarked, _ := value.UnmarkDeep(); unmarked != cty.NilVal && unmarked.IsKnown() && !unmarked.IsNull() &&
+			unmarked.Type().Equals(cty.String) && strings.TrimSpace(unmarked.AsString()) != "" {
+			return cty.StringVal(unmarked.AsString())
+		}
+	}
+	return cty.UnknownVal(cty.String)
+}
+
 func buildWorkerValue(node plan.NodeSpec, res WorkerRuntimeResult, completed bool) cty.Value {
 	addr := res.Address
 	if addr == "" {
@@ -640,6 +651,7 @@ func buildWorkerValue(node plan.NodeSpec, res WorkerRuntimeResult, completed boo
 		"address":     cty.StringVal(addr),
 		"kind":        cty.StringVal("worker"),
 		"name":        cty.StringVal(name),
+		"url":         upstreamURLValue(node.Config),
 		"work_branch": workBranchVal,
 		"commit_sha":  commitSHAVal,
 		"artifact":    artifactsObj,
@@ -709,6 +721,7 @@ func buildDynamicWorkerValue(node plan.NodeSpec, res DynamicWorkerRuntimeResult,
 		itemAttrs := map[string]cty.Value{
 			"work_branch": cty.StringVal(inst.WorkBranch),
 			"commit_sha":  cty.StringVal(inst.CommitSHA),
+			"url":         upstreamURLValue(contentCfg),
 			"artifact":    buildWorkerArtifactsObject(contentCfg, inst.Artifacts, true),
 		}
 		if hasResult {
@@ -746,6 +759,7 @@ func buildMergeValue(node plan.NodeSpec, res MergeRuntimeResult, completed bool)
 		"address":     cty.StringVal(addr),
 		"kind":        cty.StringVal("merge"),
 		"name":        cty.StringVal(name),
+		"url":         upstreamURLValue(node.Config),
 		"work_branch": workBranch,
 		"commit_sha":  commitSHA,
 	})
@@ -790,6 +804,7 @@ func dynamicWorkerItemType(contentCfg cty.Value) (cty.Type, bool) {
 	itemAttrs := map[string]cty.Type{
 		"work_branch": cty.String,
 		"commit_sha":  cty.String,
+		"url":         cty.String,
 		"artifact":    artType,
 	}
 	hasResult := workerConfigHasTerminatingTool(contentCfg)

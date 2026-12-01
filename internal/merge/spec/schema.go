@@ -34,7 +34,7 @@ type ModuleRegistry interface {
 
 var (
 	mergeAttributes = map[string]struct{}{
-		"based_source":   {},
+		"upstream":       {},
 		"target_branch":  {},
 		"sources":        {},
 		"strategy":       {},
@@ -48,18 +48,21 @@ var (
 )
 
 type Config struct {
-	Name            string
-	BasedSource     cty.Value
-	BasedSourceExpr string
-	SourceURL       string
-	TargetBranch    *string
-	Sources         cty.Value
-	SourcesExpr     string
-	Strategy        string
-	MaxReworks      int
-	HumanApproval   string
-	Sandbox         cty.Value
-	Gatekeepers     []workerspec.GatekeeperConfig
+	Name          string
+	Upstream      cty.Value
+	UpstreamExpr  string
+	UpstreamURL   string
+	UpstreamRef   string
+	UpstreamSHA   string
+	SourceURL     string
+	TargetBranch  *string
+	Sources       cty.Value
+	SourcesExpr   string
+	Strategy      string
+	MaxReworks    int
+	HumanApproval string
+	Sandbox       cty.Value
+	Gatekeepers   []workerspec.GatekeeperConfig
 }
 
 func (c Config) Clone() Config {
@@ -134,18 +137,19 @@ func (m *MergeBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) er
 		Sandbox:       cty.NullVal(cty.EmptyObject),
 	}
 
-	basedSource, err := workerspec.RequiredStringAllowUnknown(expanded, baseCtx, "based_source", scope)
+	upstreamAttr, ok := expanded.Attributes()["upstream"]
+	if !ok {
+		return fmt.Errorf("%s upstream is required", scope)
+	}
+	upstreamSpec, resolvedUpstream, _, err := corespec.ParseUpstreamExpr(upstreamAttr.Expr, baseCtx, scope)
 	if err != nil {
 		return err
 	}
-	unmarkedBased, _ := basedSource.UnmarkDeep()
-	if unmarkedBased.IsWhollyKnown() {
-		if err := corespec.ValidateBranchName(unmarkedBased.AsString()); err != nil {
-			return fmt.Errorf("%s based_source: %w", scope, err)
-		}
-	}
-	cfg.BasedSource = basedSource
-	cfg.BasedSourceExpr = expanded.Attributes()["based_source"].ExprString()
+	cfg.Upstream = upstreamSpec.Value
+	cfg.UpstreamExpr = upstreamAttr.ExprString()
+	cfg.UpstreamURL = resolvedUpstream.URL
+	cfg.UpstreamRef = resolvedUpstream.Ref
+	cfg.UpstreamSHA = resolvedUpstream.CommitSHA
 
 	if target, set, err := workerspec.OptionalKnownString(expanded, baseCtx, "target_branch", scope); err != nil {
 		return err
@@ -232,7 +236,7 @@ func (m *MergeBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) er
 func (m *MergeBlock) ExecuteDuringPlan() error {
 	if m.BaseBlock != nil && m.Config() != nil {
 		if reg, ok := m.Config().(ModuleRegistry); ok {
-			sourceURL, err := m.resolveSourceURL(reg)
+			sourceURL, err := m.resolveUpstreamSourceURL(reg)
 			if err != nil {
 				return err
 			}
@@ -246,19 +250,34 @@ func (m *MergeBlock) ExecuteDuringPlan() error {
 		}
 	}
 
+	mergeURL := m.planned.SourceURL
+	if mergeURL == "" {
+		mergeURL = m.planned.UpstreamURL
+	}
 	m.plannedValue = cty.ObjectVal(map[string]cty.Value{
 		"address":     cty.StringVal(m.Address()),
 		"kind":        cty.StringVal("merge"),
 		"name":        cty.StringVal(m.Name()),
+		"url":         upstreamSourceURLValue(mergeURL),
 		"work_branch": cty.UnknownVal(cty.String),
 		"commit_sha":  cty.UnknownVal(cty.String),
 	})
 	return nil
 }
 
-func (m *MergeBlock) resolveSourceURL(reg ModuleRegistry) (string, error) {
+func upstreamSourceURLValue(url string) cty.Value {
+	if url == "" {
+		return cty.UnknownVal(cty.String)
+	}
+	return cty.StringVal(url)
+}
+
+func (m *MergeBlock) resolveUpstreamSourceURL(reg ModuleRegistry) (string, error) {
 	urls := map[string]struct{}{}
 	visitedLocals := map[string]struct{}{}
+	if m.planned.UpstreamURL != "" {
+		urls[m.planned.UpstreamURL] = struct{}{}
+	}
 
 	var inspectExpr func(hcl.Expression)
 	inspectExpr = func(expr hcl.Expression) {
@@ -347,15 +366,15 @@ func (m *MergeBlock) resolveSourceURL(reg ModuleRegistry) (string, error) {
 		}
 	}
 
-	if basedAttr, ok := m.HclBlock().Attributes()["based_source"]; ok {
-		inspectExpr(basedAttr.Expr)
+	if upstreamAttr, ok := m.HclBlock().Attributes()["upstream"]; ok {
+		inspectExpr(upstreamAttr.Expr)
 	}
 	if sourcesAttr, ok := m.HclBlock().Attributes()["sources"]; ok {
 		inspectExpr(sourcesAttr.Expr)
 	}
 
 	if len(urls) > 1 {
-		return "", fmt.Errorf("merge %q references multiple distinct source repositories", m.Name())
+		return "", fmt.Errorf("merge %q upstream references multiple distinct source repositories", m.Name())
 	}
 	if len(urls) == 1 {
 		for u := range urls {
@@ -370,7 +389,7 @@ func (m *MergeBlock) resolveSourceURL(reg ModuleRegistry) (string, error) {
 	case 1:
 		return singleURL, nil
 	default:
-		return "", fmt.Errorf("merge %q does not identify a source repository and %d source blocks exist; reference source.<name>.branch or an upstream block", m.Name(), sourceCount)
+		return "", fmt.Errorf("merge %q upstream does not identify a source repository and %d source blocks exist; reference upstream = source.<name> or upstream = worker.<name>", m.Name(), sourceCount)
 	}
 }
 

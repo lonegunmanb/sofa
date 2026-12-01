@@ -27,6 +27,11 @@ func TestExportPlanAllBlockKindsSensitivityLocalsDepsAndRoundTrip(t *testing.T) 
 	require.NoError(t, os.MkdirAll(childDir, 0o700))
 
 	writeExportHCL(t, filepath.Join(childDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 variable "branch_in" {
   type = string
   validation {
@@ -41,7 +46,7 @@ variable "secret_note" {
 }
 
 worker "review" {
-  based_source  = var.branch_in
+  upstream  = { source = source.project, ref = var.branch_in }
   model         = "gpt-5"
   system_prompt = "Review branch with note: ${var.secret_note}"
 }
@@ -152,7 +157,7 @@ external_tool "linter" {
 }
 
 worker "plan_step" {
-  based_source      = source.project.branch
+  upstream      = source.project
   model             = "gpt-5"
   system_prompt     = "Plan changes."
   prompt            = "Use ${var.api_secret} and write ${artifact("plan_doc").path}"
@@ -190,7 +195,7 @@ locals {
 }
 
 worker "after_local" {
-  based_source  = local.plan_branch
+  upstream  = { source = source.project, ref = local.plan_branch }
   model         = "gpt-5"
   system_prompt = "Follow local branch."
 
@@ -207,7 +212,7 @@ dynamic_worker "verify" {
     for_each = jsondecodewithtype(worker.plan_step.result, object({ checks = map(string) })).checks
     iterator = item
     content {
-      based_source  = worker.plan_step.work_branch
+      upstream  = worker.plan_step
       model         = "gpt-5"
       system_prompt = "Verify ${item.key}: ${item.value}"
     }
@@ -215,7 +220,7 @@ dynamic_worker "verify" {
 }
 
 merge "integrate" {
-  based_source = worker.plan_step.work_branch
+  upstream = worker.plan_step
   sources      = dynamic_worker.verify.work_branches
   gatekeeper "unit" {
     command = ["go", "test", "./..."]
@@ -463,7 +468,7 @@ go_tool "discover" {
 }
 
 worker "upstream" {
-  based_source      = source.project.branch
+  upstream      = source.project
   model             = "gpt-5"
   system_prompt     = "Discover"
   prompt            = sensitive("inline-worker-secret")
@@ -471,7 +476,7 @@ worker "upstream" {
 }
 
 worker "deferred_worker" {
-  based_source  = worker.upstream.work_branch
+  upstream  = worker.upstream
   model         = "gpt-5"
   system_prompt = "Run downstream"
   prompt        = sensitive("inline-deferred-worker-secret")
@@ -482,7 +487,7 @@ dynamic_worker "sweep" {
     for_each = jsondecodewithtype(worker.upstream.result, object({ checks = map(string) })).checks
     iterator = item
     content {
-      based_source  = worker.upstream.work_branch
+      upstream  = worker.upstream
       model         = "gpt-5"
       system_prompt = "Check ${item.key}"
       prompt        = sensitive("inline-dynamic-secret")
@@ -539,6 +544,11 @@ func TestExportPlanQCSandboxOverrideRoundTrip(t *testing.T) {
 
 	rootDir := t.TempDir()
 	writeExportHCL(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 sandbox "work_env" {
   runtime = "podman"
   image   = "ghcr.io/example/work:1.27"
@@ -552,7 +562,7 @@ sandbox "sec_audit" {
 harness "local" {}
 
 worker "implement" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   sandbox       = sandbox.work_env
   model         = "gpt-5"
   system_prompt = "Implement"

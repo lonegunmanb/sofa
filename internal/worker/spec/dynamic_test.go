@@ -72,6 +72,7 @@ func decodeDynamicWorkerHCL(t *testing.T, source string, variables map[string]ct
 			"name":    cty.StringVal("openai"),
 		}),
 	})
+	ctx.Variables["source"] = testSourceVariables()
 	for k, v := range variables {
 		ctx.Variables[k] = v
 	}
@@ -105,7 +106,7 @@ dynamic_worker "verify_notifications" {
     iterator = check
 
     content {
-      based_source  = worker.discover.work_branch
+      upstream  = worker.discover
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -147,7 +148,7 @@ dynamic_worker "verify_default" {
     ).checks
 
     content {
-      based_source  = worker.discover.work_branch
+      upstream  = worker.discover
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -171,6 +172,7 @@ dynamic_worker "verify_default" {
 		"worker": cty.ObjectVal(map[string]cty.Value{
 			"key": cty.ObjectVal(map[string]cty.Value{
 				"work_branch": cty.UnknownVal(cty.String),
+				"commit_sha":  cty.UnknownVal(cty.String),
 			}),
 		}),
 	}
@@ -187,7 +189,7 @@ dynamic_worker "checks" {
     iterator = check
 
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -255,7 +257,7 @@ dynamic_worker "verify" {
     iterator = check
 
     content {
-      based_source  = worker.discover.work_branch
+      upstream  = worker.discover
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -295,7 +297,7 @@ dynamic_worker "verify" {
     iterator = %s
 
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -330,7 +332,7 @@ dynamic_worker "verify" {
   dynamic "worker" {
     for_each = {}
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -340,7 +342,7 @@ dynamic_worker "verify" {
   dynamic "worker" {
     for_each = {}
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -357,7 +359,7 @@ dynamic_worker "verify" {
   dynamic "other" {
     for_each = {}
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -374,7 +376,7 @@ dynamic_worker "verify" {
   dynamic "worker" {
     for_each = {}
     content "extra" {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -392,7 +394,7 @@ dynamic_worker "verify" {
   dynamic "worker" {
     for_each = {}
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -410,7 +412,7 @@ dynamic_worker "verify" {
   dynamic "worker" {
     for_each = {}
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -441,7 +443,7 @@ dynamic_worker "verify" {
     iterator = item
 
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -494,7 +496,7 @@ dynamic_worker "verify_term" {
     iterator = item
 
     content {
-      based_source      = "main"
+      upstream      = source.repo
       sandbox           = sandbox.go_env
       harness           = harness.local
       model             = "gpt-5"
@@ -521,7 +523,7 @@ dynamic_worker "verify" {
     iterator = check
 
     content {
-      based_source  = worker.verify.work_branch
+      upstream  = worker.verify
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -540,6 +542,7 @@ dynamic_worker "verify" {
 		"worker": cty.ObjectVal(map[string]cty.Value{
 			"verify": cty.ObjectVal(map[string]cty.Value{
 				"work_branch": cty.UnknownVal(cty.String),
+				"commit_sha":  cty.UnknownVal(cty.String),
 				"artifact": cty.ObjectVal(map[string]cty.Value{
 					"spec": artifactValue(Artifact{
 						Name:        "spec",
@@ -563,7 +566,7 @@ dynamic_worker "verify" {
     iterator = check
 
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -599,7 +602,7 @@ dynamic_worker "bad_capsule" {
     iterator = check
 
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -629,7 +632,7 @@ dynamic_worker "audit" {
     iterator = item
 
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -658,7 +661,7 @@ dynamic_worker "audit" {
   dynamic "worker" {
     for_each = toset(["a"])
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -687,7 +690,7 @@ dynamic_worker "verify" {
     iterator = check
 
     content {
-      based_source  = worker.discover.work_branch
+      upstream  = worker.discover
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -718,7 +721,7 @@ dynamic_worker "verify" {
   dynamic "worker" {
     for_each = toset(["a"])
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = sandbox.go_env
       harness       = harness.local
       model         = "gpt-5"
@@ -764,7 +767,7 @@ dynamic_worker "verify" {
     iterator = check
 
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = %s
       harness       = harness.local
       model         = "gpt-5"
@@ -848,7 +851,7 @@ dynamic_worker "verify" {
     iterator = check
 
     content {
-      based_source  = "main"
+      upstream  = source.repo
       sandbox       = %s
       harness       = harness.local
       model         = "gpt-5"

@@ -131,13 +131,14 @@ type PluginResolveConfig struct {
 
 // StartNodeRequest is the control-plane dispatch payload for worker "start_node".
 type StartNodeRequest struct {
-	ProcessID             string                                  `json:"process_id,omitempty"`
-	LeaseID               string                                  `json:"lease_id"`
-	LeaseKey              string                                  `json:"lease_key,omitempty"`
-	RunID                 string                                  `json:"run_id"`
-	NodeAddr              string                                  `json:"node_addr"`
-	Epoch                 uint64                                  `json:"epoch"`
-	RepoURL               string                                  `json:"repo_url"`
+	ProcessID string `json:"process_id,omitempty"`
+	LeaseID   string `json:"lease_id"`
+	LeaseKey  string `json:"lease_key,omitempty"`
+	RunID     string `json:"run_id"`
+	NodeAddr  string `json:"node_addr"`
+	Epoch     uint64 `json:"epoch"`
+	RepoURL   string `json:"repo_url"`
+	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource           string                                  `json:"based_source,omitempty"`
 	BaseSHA               string                                  `json:"base_sha,omitempty"`
 	Auth                  git.AuthConfig                          `json:"auth,omitempty"`
@@ -196,15 +197,16 @@ type AbortMergeResponse struct {
 
 // RunMergeCandidateRequest is the control-plane dispatch payload for worker "run_merge_candidate".
 type RunMergeCandidateRequest struct {
-	ProcessID       string                        `json:"process_id,omitempty"`
-	MergeActorID    string                        `json:"merge_actor_id,omitempty"`
-	RequestID       string                        `json:"request_id"`
-	LeaseID         string                        `json:"lease_id"`
-	LeaseKey        string                        `json:"lease_key,omitempty"`
-	RunID           string                        `json:"run_id"`
-	MergeNodeAddr   string                        `json:"merge_node_addr"`
-	Epoch           uint64                        `json:"epoch"`
-	RepoURL         string                        `json:"repo_url"`
+	ProcessID     string `json:"process_id,omitempty"`
+	MergeActorID  string `json:"merge_actor_id,omitempty"`
+	RequestID     string `json:"request_id"`
+	LeaseID       string `json:"lease_id"`
+	LeaseKey      string `json:"lease_key,omitempty"`
+	RunID         string `json:"run_id"`
+	MergeNodeAddr string `json:"merge_node_addr"`
+	Epoch         uint64 `json:"epoch"`
+	RepoURL       string `json:"repo_url"`
+	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource     string                        `json:"based_source,omitempty"`
 	BaseSHA         string                        `json:"base_sha,omitempty"`
 	TargetBranch    *string                       `json:"target_branch,omitempty"`

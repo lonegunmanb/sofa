@@ -80,15 +80,16 @@ type sourceRecord struct {
 }
 
 type nodeStateRecord struct {
-	Address                  string                       `json:"address"`
-	CanonicalAddress         string                       `json:"canonical_address"`
-	Kind                     string                       `json:"kind"`
-	ModulePath               string                       `json:"module_path,omitempty"`
-	ParentDynamicAddr        string                       `json:"parent_dynamic_addr,omitempty"`
-	DynamicKey               string                       `json:"dynamic_key,omitempty"`
-	Status                   node.NodeStatus              `json:"status"`
-	CurrentEpoch             uint64                       `json:"current_epoch"`
-	MergeEpoch               uint64                       `json:"merge_epoch,omitempty"`
+	Address           string          `json:"address"`
+	CanonicalAddress  string          `json:"canonical_address"`
+	Kind              string          `json:"kind"`
+	ModulePath        string          `json:"module_path,omitempty"`
+	ParentDynamicAddr string          `json:"parent_dynamic_addr,omitempty"`
+	DynamicKey        string          `json:"dynamic_key,omitempty"`
+	Status            node.NodeStatus `json:"status"`
+	CurrentEpoch      uint64          `json:"current_epoch"`
+	MergeEpoch        uint64          `json:"merge_epoch,omitempty"`
+	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource              string                       `json:"based_source,omitempty"`
 	BaseSHA                  string                       `json:"base_sha,omitempty"`
 	RepoURL                  string                       `json:"repo_url,omitempty"`
@@ -1284,20 +1285,25 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	if err != nil {
 		return err
 	}
-	if rec.RepoURL != repoURL || rec.TargetBranch != effectiveTarget || rec.SharedTargetBranch != sharedTarget || rec.BasedSource != mat.BasedSource {
+	upstreamRef := mat.Upstream.Ref
+	if rec.RepoURL != repoURL || rec.TargetBranch != effectiveTarget || rec.SharedTargetBranch != sharedTarget || rec.BasedSource != upstreamRef {
 		rec.RepoURL = repoURL
 		rec.TargetBranch = effectiveTarget
 		rec.SharedTargetBranch = sharedTarget
-		rec.BasedSource = mat.BasedSource
+		rec.BasedSource = upstreamRef
 		rec.WorkBranch = effectiveTarget
 		res.mutated = true
 	}
 
-	// Pin base SHA from based_source if not yet resolved.
+	// Pin the base SHA from the upstream: a known commit SHA is used directly, otherwise the
+	// upstream ref (branch or tag) is resolved through the Git adapter.
 	if rec.BaseSHA == "" {
-		baseSHA, err := a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, mat.BasedSource)
-		if err != nil {
-			return err
+		baseSHA := strings.TrimSpace(mat.Upstream.CommitSHA)
+		if baseSHA == "" {
+			baseSHA, err = a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, upstreamRef)
+			if err != nil {
+				return err
+			}
 		}
 		rec.BaseSHA = baseSHA
 		res.mutated = true
@@ -1380,7 +1386,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 				SourceNodeAddr:      cand.canonAddr,
 				SourceEpoch:         cand.epoch,
 				RepoURL:             repoURL,
-				BasedSource:         mat.BasedSource,
+				BasedSource:         upstreamRef,
 				BaseSHA:             rec.BaseSHA,
 				TargetBranch:        mat.TargetBranch,
 				BranchPreRegistered: !sharedTarget && rec.BaseSHA != "" && repoURL != "",
@@ -1433,11 +1439,17 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	mat workerspec.Config,
 	out *[]dispatchNodeAction,
 ) error {
-	basedSource, err := requireCtyString(mat.BasedSource, rec.CanonicalAddress+".based_source")
-	if err != nil {
-		return err
+	basedSource := strings.TrimSpace(mat.UpstreamRef)
+	if basedSource == "" {
+		basedSource = strings.TrimSpace(mat.UpstreamSHA)
+	}
+	if basedSource == "" {
+		return fmt.Errorf("%s upstream must resolve to a branch/tag ref or commit SHA", rec.CanonicalAddress)
 	}
 	repoURL := strings.TrimSpace(mat.SourceURL)
+	if repoURL == "" {
+		repoURL = strings.TrimSpace(mat.UpstreamURL)
+	}
 	if repoURL == "" {
 		repoURL = inferSingleSourceURL(st, currentPlan)
 	}
@@ -1445,11 +1457,14 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	var baseSHA string
 	if rec.BaseSHA != "" {
 		baseSHA = rec.BaseSHA
+	} else if pinned := strings.TrimSpace(mat.UpstreamSHA); pinned != "" {
+		baseSHA = pinned
 	} else {
-		baseSHA, err = a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, basedSource)
-		if err != nil {
-			return err
+		resolvedSHA, rerr := a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, basedSource)
+		if rerr != nil {
+			return rerr
 		}
+		baseSHA = resolvedSHA
 	}
 
 	rec.RepoURL = repoURL
@@ -1745,7 +1760,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			}
 		}
 
-		// Re-pin target BaseSHA from based_source if needed and advance target node epoch.
+		// Re-pin target BaseSHA from the upstream if needed and advance target node epoch.
 		targetRec.Status = node.StatusPending
 		targetRec.Result = nil
 		targetRec.Artifacts = nil
@@ -2951,8 +2966,8 @@ func evaluatePlanOutputsMap(p *plan.Plan, evalCtx *hcl.EvalContext) (map[string]
 	return out, nil
 }
 
-// collectMergeBaseExprDeps distinguishes dependencies referenced by merge.based_source
-// from candidate-producing sources so streaming merge starts as soon as based_source is known.
+// areMergeBaseDepsSucceeded distinguishes dependencies referenced by merge.upstream
+// from candidate-producing sources so streaming merge starts as soon as the upstream is known.
 func areMergeBaseDepsSucceeded(
 	st *persistedRunState,
 	currentPlan *plan.Plan,
@@ -2960,9 +2975,9 @@ func areMergeBaseDepsSucceeded(
 	modulePrefix string,
 	mergeNode plan.NodeSpec,
 ) bool {
-	// Collect variable references used ONLY inside based_source_expr (through locals),
+	// Collect variable references used ONLY inside upstream_expr (through locals),
 	// falling back to excluding worker/dynamic_worker refs that appear in sources_expr.
-	basedExpr := readCtyStringAttr(mergeNode.Config, "based_source_expr")
+	basedExpr := readCtyStringAttr(mergeNode.Config, "upstream_expr")
 	sourcesExpr := readCtyStringAttr(mergeNode.Config, "sources_expr")
 	if strings.TrimSpace(basedExpr) != "" && strings.TrimSpace(sourcesExpr) != "" {
 		basedDeps := collectExprBlockRefs(currentPlan, basedExpr)
@@ -2972,7 +2987,7 @@ func areMergeBaseDepsSucceeded(
 			if !ok {
 				continue
 			}
-			// Must wait for based_source dependencies and non-candidate dependencies (explicit depends_on),
+			// Must wait for merge.upstream dependencies and non-candidate dependencies (explicit depends_on),
 			// while NOT blocking on pure candidate-producing sources referenced in sources_expr!
 			_, inBased := basedDeps[dep]
 			_, inSources := sourceDeps[dep]

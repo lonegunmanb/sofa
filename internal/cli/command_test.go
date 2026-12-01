@@ -73,8 +73,13 @@ variable "branch_in" {
   type = string
 }
 
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
 worker "review" {
-  based_source  = var.branch_in
+  upstream      = { source = source.project, ref = var.branch_in }
   model         = "gpt-5"
   system_prompt = "Review changes."
 }
@@ -124,7 +129,7 @@ model_provider "openai" {
 }
 
 worker "implement" {
-  based_source      = source.project.branch
+  upstream          = source.project
   model             = var.model
   system_prompt     = "Implement with ${var.note}"
   skill_directories = ["${path.module}/skills"]
@@ -266,7 +271,7 @@ sandbox "go_env" {
 harness "local" {}
 
 worker "implement" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = var.model
   system_prompt = "Implement cleanly."
 }
@@ -373,7 +378,7 @@ sandbox "sb" {
 harness "local" {}
 
 worker "build" {
-  based_source      = source.project.branch
+  upstream          = source.project
   model             = "gpt-5"
   system_prompt     = "Build"
   skill_directories = ["./skills", "../external-skills", "/workspace/.agents/skills"]

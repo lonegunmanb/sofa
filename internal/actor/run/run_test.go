@@ -360,6 +360,7 @@ type fakeGitAdapter struct {
 	branchSHAs      map[string]string
 	deletedBranches []git.BranchTarget
 	pushedCommits   []string
+	resolvedRefs    []string
 }
 
 func newFakeGitAdapter() *fakeGitAdapter {
@@ -371,6 +372,7 @@ func newFakeGitAdapter() *fakeGitAdapter {
 func (g *fakeGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, branch string, _ git.AuthConfig) (string, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	g.resolvedRefs = append(g.resolvedRefs, repoURL+" "+branch)
 	if sha, ok := g.branchSHAs[repoURL+"\x00"+branch]; ok {
 		return sha, nil
 	}
@@ -411,6 +413,12 @@ func (g *fakeGitAdapter) DeleteRemoteBranch(_ context.Context, repoURL, remoteBr
 }
 func (g *fakeGitAdapter) RebaseCandidate(_ context.Context, _, _, _, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
 	return git.RebaseOutcome{}, nil
+}
+
+func (g *fakeGitAdapter) resolved() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.resolvedRefs)
 }
 
 func (g *fakeGitAdapter) deleted() []git.BranchTarget {
@@ -764,7 +772,7 @@ go_tool "discover_checks" {
 }
 
 worker "discover" {
-  based_source      = source.project.branch
+  upstream          = source.project
   model             = "gpt-5"
   system_prompt     = "Discover"
   terminate_tool_id = go_tool.discover_checks.id
@@ -799,12 +807,17 @@ variable "tasks_json" {
   type = string
 }
 
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
 dynamic_worker "checks" {
   dynamic "worker" {
     for_each = jsondecodewithtype(var.tasks_json, object({ checks = map(string) })).checks
     iterator = item
     content {
-      based_source  = var.base_branch
+      upstream      = { source = source.project, ref = var.base_branch }
       model         = "gpt-5"
       system_prompt = "Check ${item.key}"
       prompt        = "Run ${item.value}"
@@ -813,7 +826,7 @@ dynamic_worker "checks" {
 }
 
 merge "integrate" {
-  based_source = var.base_branch
+  upstream     = { source = source.project, ref = var.base_branch }
   sources      = dynamic_worker.checks.work_branches
 }
 
@@ -949,19 +962,19 @@ sandbox "go_env" {
 harness "copilot" {}
 
 worker "step1" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "Step 1"
 }
 
 worker "step2" {
-  based_source  = worker.step1.work_branch
+  upstream      = worker.step1
   model         = "gpt-5"
   system_prompt = "Step 2"
 }
 
 worker "step3" {
-  based_source  = worker.step2.work_branch
+  upstream      = worker.step2
   model         = "gpt-5"
   system_prompt = "Step 3"
 
@@ -990,9 +1003,18 @@ worker "step3" {
 
 	b1 := git.WorkBranchName(h.runID, "worker.step1")
 	b2 := git.WorkBranchName(h.runID, "worker.step2")
+	// step1's upstream is a source block whose commit_sha is unknown at plan time, so exactly one
+	// branch lookup is expected; step2/step3 inherit a known commit_sha and must be pinned directly.
+	assert.Equal(t, []string{"https://github.com/example/sofa.git main"}, h.gitAdapter.resolved())
 	h.completeNode(t, "worker.step1", b1, shaW1, nil)
 	h.completeNode(t, "worker.step2", b2, shaW2, nil)
 	assert.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.step3").status)
+	// No reverse branch lookup for hops whose upstream already carries a pinned commit SHA.
+	assert.Equal(t, []string{"https://github.com/example/sofa.git main"}, h.gitAdapter.resolved())
+	for _, ref := range h.gitAdapter.resolved() {
+		assert.NotContains(t, ref, b1)
+		assert.NotContains(t, ref, b2)
+	}
 
 	// First fallback from step3 -> step1 (within max_reworks = 1):
 	// step1 must AdvanceForRework to epoch=2 with FallbackArtifacts; step2 & step3 must ResetForRerun to epoch=2.
@@ -1074,7 +1096,7 @@ dynamic_worker "tasks" {
   dynamic "worker" {
     for_each = toset(["a", "b"])
     content {
-      based_source  = source.project.branch
+      upstream      = source.project
       model         = "gpt-5"
       system_prompt = "Do ${worker.key}"
     }
@@ -1082,7 +1104,7 @@ dynamic_worker "tasks" {
 }
 
 merge "integrate" {
-  based_source = source.project.branch
+  upstream     = source.project
   sources      = dynamic_worker.tasks.work_branches
   max_reworks  = 2
 }
@@ -1200,13 +1222,13 @@ sandbox "go_env" {
 harness "copilot" {}
 
 worker "w1" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "W1"
 }
 
 merge "shared_int" {
-  based_source  = source.project.branch
+  upstream      = source.project
   target_branch = "integration/shared"
   sources       = [worker.w1.work_branch]
 }
@@ -1266,13 +1288,13 @@ sandbox "go_env" {
 harness "copilot" {}
 
 worker "w1" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "W1"
 }
 
 merge "local_int" {
-  based_source = source.project.branch
+  upstream     = source.project
   sources      = [worker.w1.work_branch]
 }
 `,
@@ -1335,13 +1357,13 @@ sandbox "go_env" {
 harness "copilot" {}
 
 worker "w1" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "W1"
 }
 
 worker "w2" {
-  based_source  = worker.w1.work_branch
+  upstream      = worker.w1
   model         = "gpt-5"
   system_prompt = "W2"
 }
@@ -1465,7 +1487,7 @@ dynamic_worker "checks" {
   dynamic "worker" {
     for_each = tomap({})
     content {
-      based_source  = source.project.branch
+      upstream      = source.project
       model         = "gpt-5"
       system_prompt = "Run ${worker.key}"
     }
@@ -1473,7 +1495,7 @@ dynamic_worker "checks" {
 }
 
 merge "integrate" {
-  based_source = source.project.branch
+  upstream     = source.project
   sources      = dynamic_worker.checks.work_branches
 }
 
@@ -1515,13 +1537,13 @@ sandbox "go_env" {
 harness "copilot" {}
 
 worker "w1" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "W1"
 }
 
 merge "integrate" {
-  based_source = source.project.branch
+  upstream     = source.project
   sources      = [worker.w1.work_branch]
   max_reworks  = 0
 }
@@ -1714,7 +1736,7 @@ sandbox "go_env" {
 harness "copilot" {}
 
 worker "w1" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "W1"
 }
@@ -1725,7 +1747,7 @@ module "sub" {
 }
 
 merge "final" {
-  based_source = source.project.branch
+  upstream     = source.project
   sources      = [worker.w1.work_branch]
 }
 `,
@@ -1734,14 +1756,19 @@ variable "base_branch" {
   type = string
 }
 
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
 worker "child" {
-  based_source  = var.base_branch
+  upstream      = { source = source.project, ref = var.base_branch }
   model         = "gpt-5"
   system_prompt = "Child"
 }
 
 merge "sub_merge" {
-  based_source = var.base_branch
+  upstream     = { source = source.project, ref = var.base_branch }
   sources      = [worker.child.work_branch]
 }
 
@@ -1848,7 +1875,7 @@ sandbox "go_env" {
 harness "copilot" {}
 
 worker "w1" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "W1"
 }

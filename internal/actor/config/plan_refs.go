@@ -239,7 +239,7 @@ func (idx *planIndex) collectWorkerRefs(entry indexedNode, workerCfg cty.Value, 
 		}
 	}
 
-	if _, hasURL := ctyStringAttr(workerCfg, "source_url"); hasURL || ctyHasNonNullAttr(workerCfg, "based_source") {
+	if _, hasURL := ctyStringAttr(workerCfg, "source_url"); hasURL || ctyHasNonNullAttr(workerCfg, "upstream") {
 		hasExplicitResourceCfg = true
 		idx.collectSourceRefsForNode(entry, workerCfg, dst)
 	}
@@ -283,8 +283,31 @@ func (idx *planIndex) collectWorkerRefs(entry indexedNode, workerCfg cty.Value, 
 	}
 }
 
+// upstreamSourceURL extracts the repository URL carried by a node's upstream reference,
+// covering both a producing block value (Form A) and an explicit fallback object (Form B).
+func upstreamSourceURL(cfg cty.Value) (string, bool) {
+	upstream, ok := ctyObjectAttr(cfg, "upstream")
+	if !ok {
+		return "", false
+	}
+	if url, ok := ctyStringAttr(upstream, "url"); ok && strings.TrimSpace(url) != "" {
+		return url, true
+	}
+	if src, ok := ctyObjectAttr(upstream, "source"); ok {
+		if url, ok := ctyStringAttr(src, "url"); ok && strings.TrimSpace(url) != "" {
+			return url, true
+		}
+	}
+	return "", false
+}
+
 func (idx *planIndex) collectSourceRefsForNode(entry indexedNode, cfg cty.Value, dst map[string]struct{}) {
 	sourceURL, hasURL := ctyStringAttr(cfg, "source_url")
+	if !hasURL || strings.TrimSpace(sourceURL) == "" {
+		if url, ok := upstreamSourceURL(cfg); ok {
+			sourceURL, hasURL = url, true
+		}
+	}
 	localMap := idx.byLocalInPlan[entry.modulePlan]
 
 	matchedDirect := false
@@ -310,7 +333,7 @@ func (idx *planIndex) collectSourceRefsForNode(entry indexedNode, cfg cty.Value,
 			}
 			return
 		}
-		// When source_url is empty (e.g. Apply-time unknown based_source), fall back to
+		// When source_url is empty (e.g. Apply-time unknown upstream), fall back to
 		// candidate sources declared in the node's module, or across the plan tree if the
 		// child module declares no source blocks of its own.
 		if modSources := idx.sourcesByPlan[entry.modulePlan]; len(modSources) > 0 {

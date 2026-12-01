@@ -15,7 +15,7 @@ func planWorkerWithWritablePaths(t *testing.T, writablePathsHCL string) (*SofaCo
 	dir := t.TempDir()
 	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "work" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "do work"
 `+writablePathsHCL+`

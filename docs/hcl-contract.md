@@ -15,7 +15,7 @@
      - **`harness`**（Agent 驱动插件，基于 `hashicorp/go-plugin`，**无任何内置特例**）：与 `sandbox` 规则完全一致——`0` 个在 Plan 期报错（所有 Agent 会话必须绑定显式声明的 `harness` 插件，包括 `sofa-harness-copilot`、`sofa-harness-antigravity` 等全部走统一外部插件机制）；`1` 个自动绑定给省略 `harness` 的消费块；`≥ 2` 个要求显式指定 `harness = harness.<name>`。
      - **`model_provider`**（模型推理端点与凭据）：`0` 个传空（由所选 `harness` 使用其自身默认提供方/认证）；`1` 个自动绑定给省略 `model_provider` 的消费块（**显式写 `model_provider = null` 可豁免继承**，便于同一配置中异构 `harness` 走各自原生认证）；`≥ 2` 个要求显式指定或写 `null`。
      - 凡触发 `1` 个自动绑定的引用，均在 `InitConfig` 阶段自动注入遍历属性以补齐隐式 DAG 依赖边；未覆盖的子 `module` 自动继承 Root 单例。
-   - `worker.based_source` **始终必填**（不参与默认推导，防止漏写静默断开前序工序链路）；`preserve.url` 在 Root 仅有 1 个 `source` 时可省略并自动关联。
+   - `worker.upstream` 与 `merge.upstream` **始终必填**（不参与默认推导，防止漏写静默断开前序工序链路）；`preserve.url` 在 Root 仅有 1 个 `source` 时可省略并自动关联。`upstream` 的取值契约见 §3 第 2.2.3 节「`upstream` 引用契约」。旧属性 `based_source` 已移除，写入即报 `unsupported argument "based_source"`（不提供任何兼容别名）。
 3. **结构化输出与非 Git 产物交接（对齐 `r42`）**：
    - 机械校验与结构化终止输出通过 `go_tool` / `external_tool` + `terminate_tool_id`（或 `tool_use { terminate = true }`）完成，结果暴露在 `worker.<name>.result`（HCL 内消费结构时配合 `jsondecode` 或保类型的 `jsondecodewithtype`）。
    - 跨工序、跨机器供下游读取的非 Git 文件或目录，必须由流程作者通过 `artifact "<name>"` 显式声明，下游通过 `import_artifact "<name>"` 导入授权后读取。
@@ -189,11 +189,11 @@ sandbox "go_env" {
 
 #### 3) `worker "<name>"`
 
-支持 `for_each`、`depends_on`、`precondition`。对外只读暴露 `.work_branch`、`.commit_sha`、`.result`（配置终止工具时）、`.artifact.<name>`。
+支持 `for_each`、`depends_on`、`precondition`。`upstream` 必填（契约见下方「`upstream` 引用契约」）。对外只读暴露 `.address`、`.kind`（恒为 `"worker"`）、`.name`、`.url`、`.work_branch`、`.commit_sha`、`.result`（配置终止工具时）、`.artifact.<name>`。
 
 ```hcl
 worker "implement" {
-  based_source   = worker.tasks.work_branch
+  upstream       = worker.tasks
   sandbox        = sandbox.go_env            # Root 单例时可省略；>=2 个时必填
   harness        = harness.antigravity       # Root 单例时可省略；>=2 个时必填（不可为 null）
   writable_paths = ["cmd/**", "internal/**", "go.mod", "go.sum"]
@@ -278,6 +278,21 @@ worker "implement" {
 }
 ```
 
+**`upstream` 引用契约**：
+`upstream` 是 `worker` / `merge` 的统一上游引用，取值必须是**代码生产块的块引用**或**显式回退对象**，绝不能是裸分支名字符串；Plan 期解析为 `{ URL, Ref, CommitSHA, SourceAddr }`，Apply 期按同一契约二次校验后固定起始 SHA。
+
+| 形态 | 写法 | 语义 |
+| --- | --- | --- |
+| A（块引用） | `upstream = source.repo` / `upstream = worker.plan` / `upstream = merge.integrate` | 读取生产块暴露的 `{ kind, url, branch\|work_branch, commit_sha }`；`commit_sha` 已知时**直接**作为起算 SHA（不再按分支名反查），未知时用块的 `url` + 分支名解析 |
+| B（显式回退） | `upstream = { source = source.repo, ref = "release/1.0" }`（或标签 `ref = "v1.2.0"`） | 对象必须**恰好**包含 `source` 与 `ref` 两个键；`source` 必须是 `source` 块引用，`ref` 必须是合法分支或标签名 |
+| C（Apply 期延迟） | `upstream = module.front.out` / 受控组合（`module.*`、`local.*` 根） | Plan 期不整体已知时保留表达式文本，Apply 期求值后按 A / B 规则重新校验 |
+
+只读暴露契约：`source.<name>` → `{ address, kind = "source", name, url, branch, commit_sha }`；`worker.<name>` → `{ address, kind = "worker", name, url, work_branch, commit_sha, artifact [, result] }`；`merge.<name>` → `{ address, kind = "merge", name, url, work_branch, commit_sha }`；`dynamic_worker.<name>.workers["<key>"]` 元素形如 `{ url, work_branch, commit_sha, artifact [, result] }`（不带 `kind`，按 worker 形态识别）。整块 `dynamic_worker.<name>` 不是合法 upstream，必须下沉到具体实例键。`source` / `harness` / `model_provider` / `preserve` / `tool` 等非代码生产块一律拒绝。
+
+固定报错文本（子串稳定，便于断言）：`unsupported argument "based_source" in worker block`（旧属性无兼容别名）、`upstream is required`、`upstream requires a block reference, not a branch name`（裸字符串，并提示改写为 `upstream = source.<name>`，而不是 `upstream = source.<name>.branch`）、`upstream fallback object must contain exactly "source" and "ref"`（键集不符）、`upstream deferred expression may only reference module or local roots`（Form C 根集合受限）。
+
+计划文件键名：`upstream`、`upstream_expr`、`upstream_url`、`upstream_ref`、`upstream_commit_sha`（`source_url` 保持为最终解析出的仓库 URL）；展示视图隐藏 `upstream_expr`。内部 RPC 载荷字段 `BasedSource` 保持原名，语义已改为承载 `ResolvedUpstream.Ref`（分支溯源日志用），不再对应任何 HCL 属性。
+
 **`skill_directories` 三类路径与 Plan/Archive 期 Fail-Fast 校验**：
 `worker`、`dynamic_worker`（Plan 期已知时）与 `qc` 中的 `skill_directories` 在打包 `.sofaplan` 时按以下规则分类校验并改写：
 1. **容器内路径**：以 `/workspace`（`/workspace` 或 `/workspace/...`）或 `/.sofa/imports/` 开头的路径代表克隆仓库或导入产物中的运行时目录；客户端不打包、不校验是否存在，在导出计划中保持原样。
@@ -301,7 +316,7 @@ dynamic_worker "verify_notifications" {
     iterator = check
 
     content {
-      based_source  = worker.discover.work_branch
+      upstream      = worker.discover
       model         = var.model
       system_prompt = "完成单项邮件通知验证。"
       prompt        = "验证 ${check.key} 满足：${check.value}。"
@@ -320,9 +335,11 @@ dynamic_worker "verify_notifications" {
 
 纯确定性串行集成工序（不内置改业务代码的冲突修复 Agent，采用**严格源头负责制**）：若候选分支 rebase 冲突或未通过 `gatekeeper` 重测，丢弃临时树，将原上游 `worker` 新一轮基线升级至当前集成分支最新 SHA 并附带报错证据精准退回原 `worker` 修复；合入成功后禁止回滚，仅允许向前修复。
 
+`merge` 的 `upstream` 必填并与 `worker` 共用同一套「`upstream` 引用契约」（含 A / B / C 三形态、只读 `{ address, kind = "merge", name, url, work_branch, commit_sha }` 暴露、`unsupported argument "based_source" in merge block` 报错）。`sources` 仍为**分支名字符串列表**（上游分支引用统一为块引用属于后续切片）。
+
 ```hcl
 merge "integrate" {
-  based_source   = worker.discover.work_branch
+  upstream       = worker.discover
   target_branch  = null # 可选：省略时创建本 Run 独占的受管 work_branch；指定时合入对应目标分支
   sources        = dynamic_worker.verify_notifications.work_branches
   strategy       = "rebase"

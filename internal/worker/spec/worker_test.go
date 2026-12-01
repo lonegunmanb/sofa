@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -77,6 +78,7 @@ func decodeWorkerHCL(t *testing.T, source string, variables map[string]cty.Value
 			"name":    cty.StringVal("openai"),
 		}),
 	})
+	ctx.Variables["source"] = testSourceVariables()
 	for k, v := range variables {
 		ctx.Variables[k] = v
 	}
@@ -84,9 +86,30 @@ func decodeWorkerHCL(t *testing.T, source string, variables map[string]cty.Value
 	return w, err
 }
 
+func testSourceVariables() cty.Value {
+	return cty.ObjectVal(map[string]cty.Value{
+		"repo": cty.ObjectVal(map[string]cty.Value{
+			"address":    cty.StringVal("source.repo"),
+			"kind":       cty.StringVal("source"),
+			"name":       cty.StringVal("repo"),
+			"url":        cty.StringVal("https://example.com/acme/repo.git"),
+			"branch":     cty.StringVal("main"),
+			"commit_sha": cty.UnknownVal(cty.String),
+		}),
+		"other": cty.ObjectVal(map[string]cty.Value{
+			"address":    cty.StringVal("source.other"),
+			"kind":       cty.StringVal("source"),
+			"name":       cty.StringVal("other"),
+			"url":        cty.StringVal("https://example.com/acme/other.git"),
+			"branch":     cty.StringVal("main"),
+			"commit_sha": cty.UnknownVal(cty.String),
+		}),
+	})
+}
+
 func validWorkerAttrs() string {
 	return `
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = sandbox.go_env
   harness       = harness.local
   model         = "gpt-5"
@@ -138,7 +161,7 @@ func TestP01EvaluationErrorsNotSwallowed(t *testing.T) {
 		{
 			name: "unknown function in system_prompt",
 			hcl: `worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = sandbox.go_env
   harness       = harness.local
   model         = "gpt-5"
@@ -146,9 +169,9 @@ func TestP01EvaluationErrorsNotSwallowed(t *testing.T) {
 }`,
 		},
 		{
-			name: "missing attribute on known object in based_source",
+			name: "missing attribute on known object in upstream",
 			hcl: `worker "w" {
-  based_source  = sandbox.go_env.missing_attr
+  upstream      = sandbox.go_env.missing_attr
   sandbox       = sandbox.go_env
   harness       = harness.local
   model         = "gpt-5"
@@ -182,6 +205,11 @@ func TestP02StrictScalarTypesNullabilityKnownnessAndWholeIntegers(t *testing.T) 
 			"unknown_str": cty.UnknownVal(cty.String),
 			"unknown_num": cty.UnknownVal(cty.Number),
 		}),
+		"module": cty.ObjectVal(map[string]cty.Value{
+			"front": cty.ObjectVal(map[string]cty.Value{
+				"out": cty.UnknownVal(cty.String),
+			}),
+		}),
 	}
 	invalid := []struct {
 		name string
@@ -190,7 +218,7 @@ func TestP02StrictScalarTypesNullabilityKnownnessAndWholeIntegers(t *testing.T) 
 		{
 			name: "model cannot be number",
 			hcl: `worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = sandbox.go_env
   harness       = harness.local
   model         = 123
@@ -200,7 +228,7 @@ func TestP02StrictScalarTypesNullabilityKnownnessAndWholeIntegers(t *testing.T) 
 		{
 			name: "model cannot be unknown",
 			hcl: `worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = sandbox.go_env
   harness       = harness.local
   model         = var.unknown_str
@@ -210,7 +238,7 @@ func TestP02StrictScalarTypesNullabilityKnownnessAndWholeIntegers(t *testing.T) 
 		{
 			name: "model cannot be blank",
 			hcl: `worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = sandbox.go_env
   harness       = harness.local
   model         = "   "
@@ -260,9 +288,9 @@ func TestP02StrictScalarTypesNullabilityKnownnessAndWholeIntegers(t *testing.T) 
 }`, validWorkerAttrs()),
 		},
 		{
-			name: "based_source cannot be number",
+			name: "upstream cannot be number",
 			hcl: `worker "w" {
-  based_source  = 123
+  upstream      = 123
   sandbox       = sandbox.go_env
   harness       = harness.local
   model         = "gpt-5"
@@ -270,9 +298,9 @@ func TestP02StrictScalarTypesNullabilityKnownnessAndWholeIntegers(t *testing.T) 
 }`,
 		},
 		{
-			name: "based_source cannot be null",
+			name: "upstream cannot be null",
 			hcl: `worker "w" {
-  based_source  = null
+  upstream      = null
   sandbox       = sandbox.go_env
   harness       = harness.local
   model         = "gpt-5"
@@ -282,7 +310,7 @@ func TestP02StrictScalarTypesNullabilityKnownnessAndWholeIntegers(t *testing.T) 
 		{
 			name: "system_prompt cannot be null",
 			hcl: `worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = sandbox.go_env
   harness       = harness.local
   model         = "gpt-5"
@@ -292,7 +320,7 @@ func TestP02StrictScalarTypesNullabilityKnownnessAndWholeIntegers(t *testing.T) 
 		{
 			name: "system_prompt cannot be blank when known",
 			hcl: `worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = sandbox.go_env
   harness       = harness.local
   model         = "gpt-5"
@@ -355,7 +383,7 @@ func TestP02StrictScalarTypesNullabilityKnownnessAndWholeIntegers(t *testing.T) 
 
 	// Valid null optionals and unknown string fields.
 	validHCL := `worker "w" {
-  based_source            = var.unknown_str
+  upstream                = module.front.out
   sandbox                 = sandbox.go_env
   harness                 = harness.local
   model_provider          = null
@@ -633,7 +661,7 @@ func TestP05StrictBlockReferenceKindAndKnownness(t *testing.T) {
 		{
 			name: "sandbox gets harness",
 			hcl: `worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = harness.local
   harness       = harness.local
   model         = "gpt-5"
@@ -643,7 +671,7 @@ func TestP05StrictBlockReferenceKindAndKnownness(t *testing.T) {
 		{
 			name: "sandbox gets for_each map",
 			hcl: `worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = sandbox.multi
   harness       = harness.local
   model         = "gpt-5"
@@ -653,7 +681,7 @@ func TestP05StrictBlockReferenceKindAndKnownness(t *testing.T) {
 		{
 			name: "sandbox gets arbitrary object",
 			hcl: `worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = { foo = "bar" }
   harness       = harness.local
   model         = "gpt-5"
@@ -663,7 +691,7 @@ func TestP05StrictBlockReferenceKindAndKnownness(t *testing.T) {
 		{
 			name: "harness gets sandbox",
 			hcl: `worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = sandbox.go_env
   harness       = sandbox.go_env
   model         = "gpt-5"
@@ -803,7 +831,7 @@ func TestP11DeferredExpressionCompleteness(t *testing.T) {
 		}),
 	}
 
-	// Even when based_source, system_prompt, and prompt are known, unknown import_artifact.sources triggers deferred.
+	// Even when upstream, system_prompt, and prompt are known, unknown import_artifact.sources triggers deferred.
 	hclCode := fmt.Sprintf(`worker "w" { %s
   prompt = "Read ${import_artifact.spec.path}"
   retry {
@@ -997,9 +1025,14 @@ func TestDeferredDynamicGatekeeperEvaluatesWithoutIteratorVar(t *testing.T) {
 		"var": cty.ObjectVal(map[string]cty.Value{
 			"unknown_branch": cty.UnknownVal(cty.String),
 		}),
+		"module": cty.ObjectVal(map[string]cty.Value{
+			"front": cty.ObjectVal(map[string]cty.Value{
+				"out": cty.UnknownVal(cty.String),
+			}),
+		}),
 	}
 	hclCode := `worker "w" {
-  based_source  = var.unknown_branch
+  upstream      = module.front.out
   sandbox       = sandbox.go_env
   harness       = harness.local
   model         = "gpt-5"
@@ -1027,6 +1060,11 @@ func TestDeferredDynamicGatekeeperEvaluatesWithoutIteratorVar(t *testing.T) {
 		Variables: map[string]cty.Value{
 			"var": cty.ObjectVal(map[string]cty.Value{
 				"unknown_branch": cty.StringVal("feature/x"),
+			}),
+			"module": cty.ObjectVal(map[string]cty.Value{
+				"front": cty.ObjectVal(map[string]cty.Value{
+					"out": cty.StringVal("feature/x"),
+				}),
 			}),
 			"sandbox": cty.ObjectVal(map[string]cty.Value{
 				"go_env": cty.ObjectVal(map[string]cty.Value{
@@ -1068,6 +1106,7 @@ func TestFallbackWithDynamicGatekeeperAndQuotedTarget(t *testing.T) {
 			}),
 			"tasks": cty.ObjectVal(map[string]cty.Value{
 				"work_branch": cty.UnknownVal(cty.String),
+				"commit_sha":  cty.UnknownVal(cty.String),
 			}),
 		}),
 	}
@@ -1218,7 +1257,7 @@ func TestHostSandboxRelativeArtifactAndImportPaths(t *testing.T) {
 	}
 	workerHCL := func(sandboxRef string) string {
 		code := fmt.Sprintf(`worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = %s
   harness       = harness.local
   model         = "gpt-5"
@@ -1323,7 +1362,7 @@ func TestHostSandboxDynamicExpansionUsesHostPaths(t *testing.T) {
 	}
 	workerHCL := func(sandboxRef string) string {
 		code := fmt.Sprintf(`worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = %s
   harness       = harness.local
   model         = "gpt-5"
@@ -1399,7 +1438,7 @@ func TestHostSandboxFallbackDeclaredArtifactPath(t *testing.T) {
 		}),
 	})
 	code := `worker "w" {
-  based_source  = "main"
+  upstream  = source.repo
   sandbox       = sandbox.host_dev
   harness       = harness.local
   model         = "gpt-5"
@@ -1569,4 +1608,157 @@ func TestDecodeWorkerWritablePathsExplicitEmptyAndBlankRejection(t *testing.T) {
 		require.Error(t, err, value)
 		require.Contains(t, err.Error(), "must not contain empty strings", value)
 	}
+}
+
+func TestUpstreamAttributeRejectsLegacyBasedSource(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  based_source  = source.repo.branch
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+}`, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `unsupported argument "based_source"`)
+}
+
+func TestUpstreamIsRequired(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+}`, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "upstream is required")
+}
+
+func TestUpstreamRejectsBareBranchName(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = "main"
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+}`, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "not a branch name")
+	require.Contains(t, err.Error(), "upstream = source.<name>")
+}
+
+func TestUpstreamResolvesSourceBlock(t *testing.T) {
+	w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.other
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+}`, nil)
+	require.NoError(t, err)
+	cfg := w.WorkerConfig()
+	require.Equal(t, "https://example.com/acme/other.git", cfg.UpstreamURL)
+	require.Equal(t, "main", cfg.UpstreamRef)
+	require.Empty(t, cfg.UpstreamSHA)
+	require.Contains(t, cfg.UpstreamExpr, "source.other")
+}
+
+func TestUpstreamWorkerBlockPropagatesReference(t *testing.T) {
+	vars := map[string]cty.Value{
+		"worker": cty.ObjectVal(map[string]cty.Value{
+			"plan": cty.ObjectVal(map[string]cty.Value{
+				"work_branch": cty.UnknownVal(cty.String),
+				"commit_sha":  cty.UnknownVal(cty.String),
+			}),
+		}),
+	}
+	w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = worker.plan
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+}`, vars)
+	require.NoError(t, err)
+	cfg := w.WorkerConfig()
+	require.Empty(t, cfg.UpstreamURL)
+	require.Empty(t, cfg.UpstreamRef)
+	require.Empty(t, cfg.UpstreamSHA)
+	require.Equal(t, cty.String, cfg.Upstream.GetAttr("commit_sha").Type())
+}
+
+func TestUpstreamFallbackObjectAccepted(t *testing.T) {
+	w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = { source = source.repo, ref = "release/1.0" }
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+}`, nil)
+	require.NoError(t, err)
+	cfg := w.WorkerConfig()
+	require.Equal(t, "https://example.com/acme/repo.git", cfg.UpstreamURL)
+	require.Equal(t, "release/1.0", cfg.UpstreamRef)
+}
+
+func TestUpstreamModuleOutputDeferredAndRendered(t *testing.T) {
+	vars := map[string]cty.Value{
+		"module": cty.ObjectVal(map[string]cty.Value{
+			"front": cty.ObjectVal(map[string]cty.Value{
+				"out": cty.UnknownVal(cty.DynamicPseudoType),
+			}),
+		}),
+	}
+	w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = module.front.out
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+}`, vars)
+	require.NoError(t, err)
+	cfg := w.WorkerConfig()
+	require.NotEmpty(t, cfg.DeferredExpression)
+	require.Contains(t, cfg.DeferredExpression, "upstream")
+	require.NotContains(t, cfg.DeferredExpression, "based_source")
+	require.Equal(t, "module.front.out", cfg.UpstreamExpr)
+}
+
+func TestWorkerValuesExposeURL(t *testing.T) {
+	w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+}`, nil)
+	require.NoError(t, err)
+	values := w.Values()
+	require.Equal(t, cty.StringVal("https://example.com/acme/repo.git"), values["url"])
+	require.True(t, values["work_branch"].Type().Equals(cty.String))
+}
+
+func TestWorkerConfigJSONRoundTripPreservesUpstream(t *testing.T) {
+	w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = { source = source.repo, ref = "v1.2.0" }
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+}`, nil)
+	require.NoError(t, err)
+	cfg := w.WorkerConfig()
+
+	encoded, err := json.Marshal(cfg)
+	require.NoError(t, err)
+	require.Contains(t, string(encoded), `"Upstream"`)
+	require.NotContains(t, string(encoded), `"BasedSource"`)
+
+	var decoded Config
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.Equal(t, cfg.UpstreamURL, decoded.UpstreamURL)
+	require.Equal(t, cfg.UpstreamRef, decoded.UpstreamRef)
+	require.Equal(t, cfg.UpstreamSHA, decoded.UpstreamSHA)
+	require.Equal(t, cfg.UpstreamExpr, decoded.UpstreamExpr)
+	require.NotNil(t, decoded.Upstream)
+	require.True(t, decoded.Upstream.Type().IsObjectType())
 }

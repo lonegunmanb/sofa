@@ -52,7 +52,7 @@ go_tool "discover_checks" {
 }
 
 worker "discover" {
-  based_source      = source.project.branch
+  upstream      = source.project
   model             = var.model
   system_prompt     = "Discover checks."
   terminate_tool_id = go_tool.discover_checks.id
@@ -70,7 +70,7 @@ dynamic_worker "verify_notifications" {
     iterator = check
 
     content {
-      based_source  = worker.discover.work_branch
+      upstream  = worker.discover
       model         = var.model
       system_prompt = "Verify single notification check."
       prompt        = "Verify ${check.key}: ${check.value.rule}"
@@ -85,7 +85,7 @@ dynamic_worker "verify_notifications" {
 }
 
 merge "integrate" {
-  based_source = worker.discover.work_branch
+  upstream = worker.discover
   sources      = dynamic_worker.verify_notifications.work_branches
 
   gatekeeper "regression" {
@@ -94,7 +94,7 @@ merge "integrate" {
 }
 
 worker "post_merge" {
-  based_source  = merge.integrate.work_branch
+  upstream  = merge.integrate
   model         = var.model
   system_prompt = "Validate integrated branch."
 
@@ -184,12 +184,17 @@ output "final_branch" {
 
 func TestDynamicWorkerOrthogonalRootDefaults(t *testing.T) {
 	baseDynamic := `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 dynamic_worker "verify" {
   dynamic "worker" {
     for_each = toset(["a"])
     iterator = check
     content {
-      based_source  = "main"
+      upstream  = { source = source.project, ref = "main" }
       model         = "gpt-5"
       system_prompt = "Verify ${check.key}"
     }
@@ -266,6 +271,11 @@ model_provider "p2" {
 	// Explicit model_provider = null inside content exempts singleton model_provider injection.
 	dirNullMP := t.TempDir()
 	writePlannerFile(t, filepath.Join(dirNullMP, "workflow.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 sandbox "a" {
   runtime = "podman"
   image   = "img:1"
@@ -281,7 +291,7 @@ dynamic_worker "verify" {
     for_each = toset(["a"])
     iterator = check
     content {
-      based_source   = "main"
+      upstream   = { source = source.project, ref = "main" }
       model_provider = null
       model          = "gpt-5"
       system_prompt  = "Verify ${check.key}"
@@ -337,10 +347,15 @@ func TestDynamicWorkerRootSandboxDefaultResolvesArtifactPaths(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), tt.sandbox+`
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 harness "local" {}
 
 worker "producer" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "gpt-5"
   system_prompt = "produce"
 
@@ -356,7 +371,7 @@ dynamic_worker "verify" {
     for_each = toset(["a"])
     iterator = check
     content {
-      based_source  = "main"
+      upstream  = { source = source.project, ref = "main" }
       model         = "gpt-5"
       system_prompt = "sys ${artifact("report").path} ${import_artifact.spec.path}"
       prompt        = "write ${artifact("report").path} ${import_artifact.spec.path}"
@@ -397,8 +412,13 @@ dynamic_worker "verify" {
 func TestMergeConditionalRootSandboxDefault(t *testing.T) {
 	// With gatekeeper: 0 sandboxes fails, 2 sandboxes fails, 1 sandbox binds.
 	withGK := `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 merge "integrate" {
-  based_source = "main"
+  upstream = { source = source.project, ref = "main" }
   sources      = ["feat/a"]
   gatekeeper "test" {
     command = ["go", "test", "./..."]
@@ -446,8 +466,13 @@ sandbox "only" {
 
 	// Without gatekeeper: 0 or 2 sandboxes both pass without binding sandbox.
 	withoutGK := `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 merge "integrate" {
-  based_source = "main"
+  upstream = { source = source.project, ref = "main" }
   sources      = ["feat/a"]
 }
 `
@@ -488,13 +513,13 @@ sandbox "go_env" {
 harness "local" {}
 
 worker "discover" {
-  based_source  = source.project.branch
+  upstream  = source.project
   model         = "gpt-5"
   system_prompt = "discover"
 }
 
 worker "unrelated" {
-  based_source  = source.project.branch
+  upstream  = source.project
   model         = "gpt-5"
   system_prompt = "unrelated"
 }
@@ -504,7 +529,7 @@ dynamic_worker "verify" {
     for_each = toset(["a"])
     iterator = check
     content {
-      based_source  = worker.discover.work_branch
+      upstream  = worker.discover
       model         = "gpt-5"
       system_prompt = "verify ${check.key}"
 
@@ -526,7 +551,7 @@ dynamic_worker "verify" {
 }
 
 merge "integrate" {
-  based_source  = worker.discover.work_branch
+  upstream  = worker.discover
   target_branch = "main"
   sources       = dynamic_worker.verify.work_branches
   dynamic "gatekeeper" {
@@ -553,7 +578,7 @@ source "project" {
   branch = "main"
 }
 merge "integrate" {
-  based_source  = "dev"
+  upstream  = { source = source.project, ref = "dev" }
   target_branch = "main"
   sources       = ["feat/a"]
 }
@@ -567,18 +592,23 @@ merge "integrate" {
 	// Dynamic worker fallback targeting unrelated worker fails Init.
 	badFBDir := t.TempDir()
 	writePlannerFile(t, filepath.Join(badFBDir, "workflow.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 sandbox "go_env" {
   runtime = "podman"
   image   = "img:1"
 }
 harness "local" {}
 worker "discover" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "gpt-5"
   system_prompt = "discover"
 }
 worker "unrelated" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "gpt-5"
   system_prompt = "unrelated"
 }
@@ -587,7 +617,7 @@ dynamic_worker "verify" {
     for_each = toset(["a"])
     iterator = check
     content {
-      based_source  = worker.discover.work_branch
+      upstream  = worker.discover
       model         = "gpt-5"
       system_prompt = "verify ${check.key}"
       fallback "rework" {
@@ -622,7 +652,7 @@ sandbox "go_env" {
 harness "local" {}
 
 worker "verify" {
-  based_source  = source.project.branch
+  upstream  = source.project
   model         = "gpt-5"
   system_prompt = "produce spec"
 
@@ -639,7 +669,7 @@ dynamic_worker "verify" {
     iterator = check
 
     content {
-      based_source  = worker.verify.work_branch
+      upstream  = worker.verify
       model         = "gpt-5"
       system_prompt = "verify ${check.key}"
       prompt        = "Read ${import_artifact.spec.path}"
@@ -653,7 +683,7 @@ dynamic_worker "verify" {
 }
 
 merge "integrate" {
-  based_source  = worker.verify.work_branch
+  upstream  = worker.verify
   target_branch = "main"
   sources       = dynamic_worker.verify.work_branches
 }
@@ -683,7 +713,7 @@ source "project" {
 }
 
 merge "integrate" {
-  based_source  = "dev"
+  upstream  = { source = source.project, ref = "dev" }
   target_branch = "main"
   sources       = ["feat/a"]
 }

@@ -34,7 +34,7 @@ preserve {
 }
 ```
 
-Every `worker` must use `based_source` to select the starting branch. It may reference `source.project.branch` or a predecessor worker's `work_branch`. The runtime pins the starting version to a commit SHA and assigns each instance a unique `work_branch`; it does not modify the starting branch directly. Static and dynamically generated workers follow the same order: register the work branch in the Run's global registry, and only then create the branch from the pinned commit after registration succeeds. Sessions produce candidate changes; the trusted runtime validates and pushes them.
+Every `worker` must use `upstream` to select its upstream reference. It may reference `source.project`, a predecessor worker `worker.<name>`, or `merge.<name>`; when you need a specific branch or tag, write `upstream = { source = source.project, ref = "release/1.0" }`. The runtime pins the starting version to a commit SHA and assigns each instance a unique `work_branch`; it does not modify the starting branch directly. Static and dynamically generated workers follow the same order: register the work branch in the Run's global registry, and only then create the branch from the pinned commit after registration succeeds. Sessions produce candidate changes; the trusted runtime validates and pushes them.
 
 When a Run ends, whether successfully or with an error, or when a task is deleted, the runtime cleans up intermediate branches created for that Run according to the registry. `source` branches and branches matching a `preserve` block are retained; branches not registered as Run resources are outside the cleanup scope.
 
@@ -123,17 +123,17 @@ Humans may request additional experiments from a decision card. When the Agent f
 
 The following maps Anil Bapat's [specification-driven development workflow](https://www.linkedin.com/pulse/spec-driven-development-smarter-way-build-ai-anil-bapat-ern7c/) to four `worker` blocks. For the requirement "the user can disable email notifications," the workflow first confirms observable behavior, then decides how to implement it.
 
-The HCL below is a design example; fields are not final. Specifications and task lists are transferred through Git commits. Design documents are not added to the repository and are transferred as Artifacts. Each of the first three stages waits for human review of the current document, and downstream nodes read only approved versions. `based_source` selects the baseline for a new work branch, while `import_artifact` imports a file at the upstream Artifact version. In this example, `import_artifact.design.path` is the file path **at the consumer**.
+The HCL below is a design example; fields are not final. Specifications and task lists are transferred through Git commits. Design documents are not added to the repository and are transferred as Artifacts. Each of the first three stages waits for human review of the current document, and downstream nodes read only approved versions. `upstream` points at a code-producing block (`source` / `worker` / `merge`) or an explicit `{ source = source.<name>, ref = "<branch_or_tag>" }` and selects the baseline for a new work branch, while `import_artifact` imports a file at the upstream Artifact version. In this example, `import_artifact.design.path` is the file path **at the consumer**.
 
 ```hcl
 worker "specify" {
-  based_source = source.project.branch
+  upstream     = source.project
   prompt       = "Given the requirement ${var.requirement}, describe who can disable notifications and which emails stop being sent. Save the specification to docs/spec.md."
   output       = { spec_path = "docs/spec.md" }
 }
 
 worker "plan" {
-  based_source = worker.specify.work_branch
+  upstream     = worker.specify
   prompt       = "Read ${worker.specify.output.spec_path} from the repository, design preference storage, pre-send checks, and the test strategy, then save the design to ${artifact("design").path}."
 
   artifact "design" {
@@ -143,7 +143,7 @@ worker "plan" {
 }
 
 worker "tasks" {
-  based_source = worker.specify.work_branch
+  upstream     = worker.specify
   import_artifact "design" {
     sources = [worker.plan.artifact.design]
   }
@@ -152,7 +152,7 @@ worker "tasks" {
 }
 
 worker "implement" {
-  based_source = worker.tasks.work_branch
+  upstream     = worker.tasks
   prompt       = "Read ${worker.tasks.output.tasks_path} from the repository and implement items in dependency order. Send each item to QC, and start the next item only after tests pass and a human approves the commit."
 }
 ```
@@ -169,7 +169,7 @@ dynamic_worker "verify_notifications" {
     for_each = worker.discover.output.checks
     iterator = check
     content {
-      based_source = worker.discover.work_branch
+      upstream     = worker.discover
       prompt       = "Verify that email type ${check.key} satisfies these conditions: ${check.value}. Run the relevant tests and record the result."
     }
   }
@@ -212,7 +212,7 @@ harness "antigravity" {
 }
 
 worker "implement_slice" {
-  based_source   = source.repo.branch
+  upstream       = source.repo
   sandbox        = sandbox.go_dev
   harness        = harness.copilot
   model          = var.work_model

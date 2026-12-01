@@ -208,6 +208,7 @@ func stripInternalExprFields(kind string, view any) {
 	switch kind {
 	case "worker":
 		delete(cfgMap, "deferred_expression")
+		delete(cfgMap, "upstream_expr")
 	case "dynamic_worker":
 		delete(cfgMap, "content_template")
 		delete(cfgMap, "for_each_expr")
@@ -219,7 +220,7 @@ func stripInternalExprFields(kind string, view any) {
 	case "preserve":
 		delete(cfgMap, "branch_expr")
 	case "merge":
-		delete(cfgMap, "based_source_expr")
+		delete(cfgMap, "upstream_expr")
 		delete(cfgMap, "sources_expr")
 	}
 }

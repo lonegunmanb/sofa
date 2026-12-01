@@ -11,6 +11,11 @@ import (
 )
 
 const workerInfrastructure = `
+source "project" {
+  url    = "https://github.com/example/project.git"
+  branch = "main"
+}
+
 sandbox "go_env" {
   runtime = "podman"
   image   = "ghcr.io/example/go:1.27"
@@ -23,7 +28,7 @@ func TestWorkerChainWithArtifactsAndImports(t *testing.T) {
 	dir := t.TempDir()
 	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "specify" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "specify"
 
@@ -35,7 +40,7 @@ worker "specify" {
 }
 
 worker "plan" {
-  based_source  = worker.specify.work_branch
+  upstream  = worker.specify
   model         = "test-model"
   system_prompt = "plan"
   prompt        = "Read ${worker.specify.artifact.spec.path} and write ${artifact("design").path}"
@@ -74,7 +79,7 @@ func TestWorkerArtifactImportPathDefaultsAndConflicts(t *testing.T) {
 	dir := t.TempDir()
 	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "specify" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "specify"
 
@@ -102,7 +107,7 @@ worker "specify" {
 	disjointDir := t.TempDir()
 	writePlannerFile(t, filepath.Join(disjointDir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "specify" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "specify"
 
@@ -131,7 +136,7 @@ worker "specify" {
 			name: "duplicate artifact paths",
 			body: workerInfrastructure + `
 worker "specify" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "specify"
 
@@ -151,7 +156,7 @@ worker "specify" {
 			name: "nested artifact dir and file overlap",
 			body: workerInfrastructure + `
 worker "specify" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "specify"
 
@@ -171,7 +176,7 @@ worker "specify" {
 			name: "nested import_artifact dir and file overlap",
 			body: workerInfrastructure + `
 worker "specify" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "specify"
 
@@ -206,6 +211,11 @@ worker "specify" {
 func TestWorkerQCIndependentSandboxAndProfileDAG(t *testing.T) {
 	dir := t.TempDir()
 	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 sandbox "work_env" {
   runtime = "podman"
   image   = "ghcr.io/example/work:1.27"
@@ -219,7 +229,7 @@ sandbox "sec_audit" {
 harness "local" {}
 
 worker "implement" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   sandbox       = sandbox.work_env
   model         = "gpt-5"
   profile       = "dev-fast"
@@ -236,7 +246,7 @@ dynamic_worker "sweep" {
   dynamic "worker" {
     for_each = toset(["a"])
     content {
-      based_source  = worker.implement.work_branch
+      upstream  = worker.implement
       sandbox       = sandbox.work_env
       model         = "gpt-5"
       system_prompt = "sweep ${worker.key}"
@@ -270,7 +280,7 @@ func TestWorkerStaticForEachUsesGoldenExpansion(t *testing.T) {
 	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "os_matrix" {
   for_each      = toset(["linux", "windows"])
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "test ${each.key}"
 }
@@ -324,10 +334,15 @@ func TestWorkerRootSandboxDefaultResolvesArtifactPaths(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), tt.sandbox+`
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 harness "local" {}
 
 worker "producer" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "produce"
 
@@ -339,7 +354,7 @@ worker "producer" {
 }
 
 worker "specify" {
-  based_source  = worker.producer.work_branch
+  upstream  = worker.producer
   model         = "test-model"
   system_prompt = "sys ${artifact("design").path} ${import_artifact.spec.path}"
   prompt        = "write ${artifact("design").path} ${import_artifact.spec.path}"
@@ -391,7 +406,7 @@ model_provider "openai" {
 harness "alternative" {}
 
 worker "specify" {
-  based_source   = "main"
+  upstream   = { source = source.project, ref = "main" }
   model          = "test-model"
   system_prompt  = "specify"
   harness        = harness.alternative
@@ -455,8 +470,13 @@ model_provider "two" {
 		t.Run(tt.name, func(t *testing.T) {
 			dir := t.TempDir()
 			writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), tt.infra+`
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 worker "specify" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "specify"
 }
@@ -474,7 +494,7 @@ func TestWorkerResultOnlyExposedWithTerminatingTool(t *testing.T) {
 	dir := t.TempDir()
 	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "specify" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "specify"
 }
@@ -505,7 +525,7 @@ go_tool "finish" {
 }
 
 worker "specify" {
-  based_source      = "main"
+  upstream      = { source = source.project, ref = "main" }
   model             = "test-model"
   system_prompt     = "specify"
   terminate_tool_id = go_tool.finish.id
@@ -525,7 +545,7 @@ func TestWorkerGatekeeperAndFallbackValidation(t *testing.T) {
 	invalidGatekeeperDir := t.TempDir()
 	writePlannerFile(t, filepath.Join(invalidGatekeeperDir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "specify" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "specify"
   qc {
@@ -543,13 +563,13 @@ worker "specify" {
 	validFallbackDir := t.TempDir()
 	writePlannerFile(t, filepath.Join(validFallbackDir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "tasks" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "tasks"
 }
 
 worker "implement" {
-  based_source  = worker.tasks.work_branch
+  upstream  = worker.tasks
   model         = "test-model"
   system_prompt = "implement"
   fallback "rework" {
@@ -566,19 +586,19 @@ worker "implement" {
 	unrelatedDir := t.TempDir()
 	writePlannerFile(t, filepath.Join(unrelatedDir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "tasks" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "tasks"
 }
 
 worker "unrelated" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "unrelated"
 }
 
 worker "implement" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "implement"
   fallback "rework" {
@@ -614,7 +634,7 @@ func TestWorkerToolAndMCPRegistrationChecks(t *testing.T) {
 			name: "unregistered tool_ids",
 			hcl: workerInfrastructure + `
 worker "w" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "sys"
   tool_ids      = ["tool_go_tool_missing_123"]
@@ -624,7 +644,7 @@ worker "w" {
 			name: "unregistered terminate_tool_id",
 			hcl: workerInfrastructure + `
 worker "w" {
-  based_source      = "main"
+  upstream      = { source = source.project, ref = "main" }
   model             = "test-model"
   system_prompt     = "sys"
   terminate_tool_id = "tool_go_tool_missing_123"
@@ -634,7 +654,7 @@ worker "w" {
 			name: "unregistered tool_use tool_id",
 			hcl: workerInfrastructure + `
 worker "w" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "sys"
   tool_use "u" {
@@ -646,7 +666,7 @@ worker "w" {
 			name: "unregistered qc tool_ids",
 			hcl: workerInfrastructure + `
 worker "w" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model             = "test-model"
   system_prompt = "sys"
   qc {
@@ -659,7 +679,7 @@ worker "w" {
 			name: "unregistered mcp_tool_ids",
 			hcl: workerInfrastructure + `
 worker "w" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "sys"
   mcp_tool_ids  = ["mcp_tool_missing_123"]
@@ -669,7 +689,7 @@ worker "w" {
 			name: "unregistered mcp_resource_ids",
 			hcl: workerInfrastructure + `
 worker "w" {
-  based_source     = "main"
+  upstream     = { source = source.project, ref = "main" }
   model            = "test-model"
   system_prompt    = "sys"
   mcp_resource_ids = ["mcp_resource_missing_123"]
@@ -686,7 +706,7 @@ external_tool "check" {
 }
 
 worker "w" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "sys"
   tool_use "u" {
@@ -710,7 +730,7 @@ worker "w" {
 	}
 }
 
-func TestWorkerSourceURLResolutionAndMultiSourceAmbiguity(t *testing.T) {
+func TestWorkerUpstreamSourceURLResolution(t *testing.T) {
 	multiDir := t.TempDir()
 	writePlannerFile(t, filepath.Join(multiDir, "workflow.sofa.hcl"), workerInfrastructure+`
 source "one" {
@@ -723,15 +743,20 @@ source "two" {
   branch = "main"
 }
 
-worker "ambiguous" {
-  based_source  = "main"
+worker "explicit" {
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "sys"
 }
 `)
 	cfg := newTestPlanner(t, multiDir, nil)
 	initPlanner(t, cfg, multiDir)
-	require.ErrorContains(t, cfg.RunPlan(), "source")
+	require.NoError(t, cfg.RunPlan())
+	for _, vertex := range cfg.GetVertices() {
+		if wb, ok := vertex.(*workerspec.WorkerBlock); ok {
+			require.Equal(t, "https://github.com/example/project.git", wb.WorkerConfig().SourceURL)
+		}
+	}
 
 	chainDir := t.TempDir()
 	writePlannerFile(t, filepath.Join(chainDir, "workflow.sofa.hcl"), workerInfrastructure+`
@@ -751,13 +776,13 @@ locals {
 }
 
 worker "specify" {
-  based_source  = local.base_branch
+  upstream  = { source = source.project, ref = local.base_branch }
   model         = "test-model"
   system_prompt = "specify"
 }
 
 worker "plan" {
-  based_source  = local.next_branch
+  upstream  = { source = source.project, ref = local.next_branch }
   model         = "test-model"
   system_prompt = "plan"
 }
@@ -767,7 +792,7 @@ worker "plan" {
 	require.NoError(t, cfg.RunPlan())
 	for _, vertex := range cfg.GetVertices() {
 		if wb, ok := vertex.(*workerspec.WorkerBlock); ok {
-			require.Equal(t, "https://github.com/example/two.git", wb.WorkerConfig().SourceURL)
+			require.Equal(t, "https://github.com/example/project.git", wb.WorkerConfig().SourceURL)
 		}
 	}
 }
@@ -777,7 +802,7 @@ func TestWorkerFallbackLocalsTransitivityAndForEachInstances(t *testing.T) {
 	localsDir := t.TempDir()
 	writePlannerFile(t, filepath.Join(localsDir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "tasks" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "tasks"
 }
@@ -787,7 +812,7 @@ locals {
 }
 
 worker "implement" {
-  based_source  = local.tasks_branch
+  upstream  = { source = source.project, ref = local.tasks_branch }
   model         = "test-model"
   system_prompt = "implement"
 
@@ -805,13 +830,13 @@ worker "implement" {
 	attrSuffixDir := t.TempDir()
 	writePlannerFile(t, filepath.Join(attrSuffixDir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "tasks" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "tasks"
 }
 
 worker "implement" {
-  based_source  = worker.tasks.work_branch
+  upstream  = worker.tasks
   model         = "test-model"
   system_prompt = "implement"
 
@@ -836,13 +861,13 @@ worker "implement" {
 	writePlannerFile(t, filepath.Join(forEachOKDir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "matrix" {
   for_each      = toset(["linux", "windows"])
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "matrix ${each.key}"
 }
 
 worker "implement" {
-  based_source  = worker.matrix["linux"].work_branch
+  upstream  = worker.matrix["linux"]
   model         = "test-model"
   system_prompt = "implement"
 
@@ -860,14 +885,14 @@ worker "implement" {
 	dependsOnDir := t.TempDir()
 	writePlannerFile(t, filepath.Join(dependsOnDir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "tasks" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "tasks"
 }
 
 worker "implement" {
   depends_on    = [worker.tasks]
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "implement"
 
@@ -884,13 +909,8 @@ worker "implement" {
 	// Non-worker intermediate block transitive ancestry (worker.tasks -> preserve.checkpoint -> worker.implement) must succeed.
 	nonWorkerTransitiveDir := t.TempDir()
 	writePlannerFile(t, filepath.Join(nonWorkerTransitiveDir, "workflow.sofa.hcl"), workerInfrastructure+`
-source "project" {
-  url    = "https://github.com/example/sofa.git"
-  branch = "main"
-}
-
 worker "tasks" {
-  based_source  = source.project.branch
+  upstream  = source.project
   model         = "test-model"
   system_prompt = "tasks"
 }
@@ -901,7 +921,7 @@ preserve "checkpoint" {
 
 worker "implement" {
   depends_on    = [preserve.checkpoint]
-  based_source  = source.project.branch
+  upstream  = source.project
   model         = "test-model"
   system_prompt = "implement"
 
@@ -920,13 +940,13 @@ worker "implement" {
 	writePlannerFile(t, filepath.Join(forEachBadDir, "workflow.sofa.hcl"), workerInfrastructure+`
 worker "matrix" {
   for_each      = toset(["linux", "windows"])
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "matrix ${each.key}"
 }
 
 worker "implement" {
-  based_source  = worker.matrix["linux"].work_branch
+  upstream  = worker.matrix["linux"]
   model         = "test-model"
   system_prompt = "implement"
 
@@ -992,7 +1012,7 @@ go_tool "verify_done" {
 }
 
 worker "specify" {
-  based_source  = source.project.branch
+  upstream  = source.project
   harness       = harness.copilot
   model         = "gpt-5"
   system_prompt = "Write spec"
@@ -1005,7 +1025,7 @@ worker "specify" {
 }
 
 worker "plan" {
-  based_source  = worker.specify.work_branch
+  upstream  = worker.specify
   harness       = harness.copilot
   model         = "gpt-5"
   system_prompt = "Write plan"
@@ -1024,7 +1044,7 @@ worker "plan" {
 }
 
 worker "tasks" {
-  based_source  = worker.plan.work_branch
+  upstream  = worker.plan
   harness       = harness.copilot
   model         = "gpt-5"
   system_prompt = "Write tasks"
@@ -1037,7 +1057,7 @@ worker "tasks" {
 }
 
 worker "implement" {
-  based_source            = worker.tasks.work_branch
+  upstream            = worker.tasks
   harness                 = harness.antigravity
   model_provider          = null
   model                   = "gemini-2.5-pro"

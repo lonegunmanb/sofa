@@ -111,18 +111,36 @@ func decodeMergeHCL(t *testing.T, source string, variables map[string]cty.Value,
 	ctx.Variables["worker"] = cty.ObjectVal(map[string]cty.Value{
 		"discover": cty.ObjectVal(map[string]cty.Value{
 			"work_branch": cty.UnknownVal(cty.String),
+			"commit_sha":  cty.UnknownVal(cty.String),
 		}),
 		"a": cty.ObjectVal(map[string]cty.Value{
 			"work_branch": cty.UnknownVal(cty.String),
+			"commit_sha":  cty.UnknownVal(cty.String),
 		}),
 		"b": cty.ObjectVal(map[string]cty.Value{
 			"work_branch": cty.UnknownVal(cty.String),
+			"commit_sha":  cty.UnknownVal(cty.String),
 		}),
 	})
 	ctx.Variables["dynamic_worker"] = cty.ObjectVal(map[string]cty.Value{
 		"verify": cty.ObjectVal(map[string]cty.Value{
 			"work_branches": cty.UnknownVal(cty.List(cty.String)),
 		}),
+	})
+	sourceValue := func(name, url string) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{
+			"address":    cty.StringVal("source." + name),
+			"kind":       cty.StringVal("source"),
+			"name":       cty.StringVal(name),
+			"url":        cty.StringVal(url),
+			"branch":     cty.StringVal("main"),
+			"commit_sha": cty.UnknownVal(cty.String),
+		})
+	}
+	ctx.Variables["source"] = cty.ObjectVal(map[string]cty.Value{
+		"repo":    sourceValue("repo", "https://github.com/example/repo.git"),
+		"project": sourceValue("project", "https://github.com/example/repo.git"),
+		"other":   sourceValue("other", "https://github.com/example/other.git"),
 	})
 	for k, v := range variables {
 		ctx.Variables[k] = v
@@ -135,7 +153,7 @@ func TestMergeDefaultsAndValidSources(t *testing.T) {
 	// Without gatekeeper, sandbox may be omitted; defaults apply.
 	src := `
 merge "integrate" {
-  based_source = worker.discover.work_branch
+  upstream = worker.discover
   sources      = dynamic_worker.verify.work_branches
 }
 `
@@ -168,7 +186,7 @@ merge "integrate" {
 		t.Run(sourcesExpr, func(t *testing.T) {
 			s := fmt.Sprintf(`
 merge "integrate" {
-  based_source   = "main"
+  upstream   = source.repo
   target_branch  = "release/v1"
   sources        = %s
   strategy       = "rebase"
@@ -217,7 +235,7 @@ func TestMergeRejectsInvalidSourcesAndUnsupportedLLMFields(t *testing.T) {
 		t.Run("sources_"+expr, func(t *testing.T) {
 			src := fmt.Sprintf(`
 merge "integrate" {
-  based_source = "main"
+  upstream = source.repo
   sources      = %s
 }
 `, expr)
@@ -225,10 +243,12 @@ merge "integrate" {
 				"worker": cty.ObjectVal(map[string]cty.Value{
 					"discover": cty.ObjectVal(map[string]cty.Value{
 						"work_branch": cty.UnknownVal(cty.String),
+						"commit_sha":  cty.UnknownVal(cty.String),
 						"result":      cty.UnknownVal(cty.String),
 					}),
 					"a": cty.ObjectVal(map[string]cty.Value{
 						"work_branch": cty.UnknownVal(cty.String),
+						"commit_sha":  cty.UnknownVal(cty.String),
 					}),
 				}),
 			}, nil)
@@ -255,7 +275,7 @@ merge "integrate" {
 		t.Run("unsupported_"+tc.name, func(t *testing.T) {
 			src := fmt.Sprintf(`
 merge "integrate" {
-  based_source = "main"
+  upstream = source.repo
   sources      = [worker.a.work_branch]
   %s
 }
@@ -278,7 +298,7 @@ func TestMergeGatekeeperSandboxTargetBranchAndPreserveGuard(t *testing.T) {
 	} {
 		src := fmt.Sprintf(`
 merge "integrate" {
-  based_source = "main"
+  upstream = source.repo
   sources      = [worker.a.work_branch]
   %s
 }
@@ -291,7 +311,7 @@ merge "integrate" {
 	for _, tb := range []string{`worker.a.work_branch`, `"bad..branch"`, `""`} {
 		src := fmt.Sprintf(`
 merge "integrate" {
-  based_source  = "main"
+  upstream  = source.repo
   target_branch = %s
   sources       = [worker.a.work_branch]
 }
@@ -309,7 +329,7 @@ merge "integrate" {
 	}
 	srcTargetMain := `
 merge "integrate" {
-  based_source  = "dev"
+  upstream  = source.repo
   target_branch = "main"
   sources       = [worker.a.work_branch]
 }
@@ -337,7 +357,7 @@ merge "integrate" {
 	// Distinct target_branch also passes.
 	srcTargetRelease := `
 merge "integrate" {
-  based_source  = "main"
+  upstream  = source.repo
   target_branch = "integration/next"
   sources       = [worker.a.work_branch]
 }
@@ -345,4 +365,78 @@ merge "integrate" {
 	m3, err := decodeMergeHCL(t, srcTargetRelease, nil, unprotectedReg)
 	require.NoError(t, err)
 	require.NoError(t, m3.ExecuteDuringPlan())
+}
+
+func TestMergeUpstreamRejectsLegacyBasedSource(t *testing.T) {
+	_, err := decodeMergeHCL(t, `
+merge "integrate" {
+  based_source  = worker.discover.work_branch
+  sources       = [worker.a.work_branch]
+}`, nil, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `unsupported argument "based_source"`)
+}
+
+func TestMergeUpstreamIsRequired(t *testing.T) {
+	_, err := decodeMergeHCL(t, `
+merge "integrate" {
+  sources = [worker.a.work_branch]
+}`, nil, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "upstream is required")
+}
+
+func TestMergeUpstreamResolvesSourceBlock(t *testing.T) {
+	m, err := decodeMergeHCL(t, `
+merge "integrate" {
+  upstream = source.repo
+  sources  = [worker.a.work_branch]
+}`, nil, nil)
+	require.NoError(t, err)
+	cfg := m.MergeConfig()
+	require.Equal(t, "https://github.com/example/repo.git", cfg.UpstreamURL)
+	require.Equal(t, "main", cfg.UpstreamRef)
+}
+
+func TestMergeUpstreamFallbackObjectAccepted(t *testing.T) {
+	m, err := decodeMergeHCL(t, `
+merge "integrate" {
+  upstream = { source = source.repo, ref = "v1.0.0" }
+  sources  = [worker.a.work_branch]
+}`, nil, nil)
+	require.NoError(t, err)
+	cfg := m.MergeConfig()
+	require.Equal(t, "https://github.com/example/repo.git", cfg.UpstreamURL)
+	require.Equal(t, "v1.0.0", cfg.UpstreamRef)
+}
+
+func TestMergeValueExposesURL(t *testing.T) {
+	m, err := decodeMergeHCL(t, `
+merge "integrate" {
+  upstream = source.repo
+  sources  = [worker.a.work_branch]
+}`, nil, nil)
+	require.NoError(t, err)
+	require.NoError(t, m.ExecuteDuringPlan())
+	val := m.Value()
+	require.True(t, val.Type().HasAttribute("url"))
+	require.Equal(t, "https://github.com/example/repo.git", val.GetAttr("url").AsString())
+}
+
+func TestMergeMultiRepoAmbiguityMentionsUpstream(t *testing.T) {
+	reg := &stubMergeRegistry{
+		sourceURLs: map[string]string{
+			"project": "https://github.com/example/repo.git",
+			"other":   "https://github.com/example/other.git",
+		},
+	}
+	m, err := decodeMergeHCL(t, `
+merge "integrate" {
+  upstream = source.project
+  sources  = [source.project.branch, source.other.branch]
+}`, nil, reg)
+	require.NoError(t, err)
+	err = m.ExecuteDuringPlan()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "upstream")
 }

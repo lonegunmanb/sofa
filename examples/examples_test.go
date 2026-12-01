@@ -101,7 +101,7 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 
 	planCfg, err := applyeval.EvalReadyWorker(evalCtx, planNode, applyeval.WithPlan(planned))
 	require.NoError(t, err)
-	assert.Equal(t, "main", planCfg.BasedSource.AsString())
+	assert.Equal(t, "main", planCfg.UpstreamRef)
 	assert.Equal(t, "sandbox.go_dev", planCfg.Sandbox.GetAttr("address").AsString())
 	assert.Equal(t, "harness.copilot", planCfg.Harness.GetAttr("address").AsString())
 	assert.Equal(t, "model_provider.work", planCfg.ModelProvider.GetAttr("address").AsString())
@@ -137,7 +137,7 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	workerCfg, err := applyeval.ProjectDynamicInstance(dynEvalCtx, dynNode, "038-host-schema", elems["038-host-schema"], applyeval.WithPlan(planned))
 	require.NoError(t, err)
 
-	assert.Equal(t, "sofa/work/run-1/plan_slices", workerCfg.BasedSource.AsString())
+	assert.Equal(t, "sofa/work/run-1/plan_slices", workerCfg.UpstreamRef)
 	assert.Equal(t, "sandbox.go_dev", workerCfg.Sandbox.GetAttr("address").AsString())
 	assert.Equal(t, "harness.copilot", workerCfg.Harness.GetAttr("address").AsString())
 	assert.Equal(t, "model_provider.work", workerCfg.ModelProvider.GetAttr("address").AsString())

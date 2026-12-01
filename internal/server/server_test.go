@@ -744,7 +744,7 @@ model_provider "gemini" {
 }
 harness "copilot" {}
 worker "step1" {
-  based_source  = source.repo.branch
+  upstream      = source.repo
   model         = "gemini-2.5-pro"
   system_prompt = "hi"
 }
@@ -1299,7 +1299,7 @@ model_provider "gemini" {
 }
 harness "copilot" {}
 worker "step1" {
-  based_source  = source.repo.branch
+  upstream      = source.repo
   model         = "gemini-2.5-pro"
   system_prompt = "hi"
 }
@@ -1321,7 +1321,7 @@ model_provider "gemini" {
 }
 harness "copilot" {}
 worker "step1" {
-  based_source  = source.repo.branch
+  upstream      = source.repo
   model         = "gemini-2.5-pro"
   system_prompt = "hi"
 }
@@ -1339,8 +1339,13 @@ sandbox "host_child" {
   runtime = "host"
 }
 
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
 worker "check" {
-  based_source  = var.branch
+  upstream      = { source = source.project, ref = var.branch }
   model         = "gemini-2.5-pro"
   system_prompt = "check"
 }

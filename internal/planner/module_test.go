@@ -22,6 +22,11 @@ func TestModuleCrossModuleUnknownAndArtifactRelay(t *testing.T) {
 	require.NoError(t, os.MkdirAll(auditDir, 0o755))
 
 	writePlannerFile(t, filepath.Join(auditDir, "audit.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 variable "branch" {
   type = string
 }
@@ -59,7 +64,7 @@ go_tool "discover_checks" {
 }
 
 worker "review" {
-  based_source      = var.branch
+  upstream      = { source = source.project, ref = var.branch }
   model             = "test-model"
   system_prompt     = "Review ${var.label} using ${import_artifact.spec.path}"
   prompt            = var.summary_json
@@ -80,7 +85,7 @@ dynamic_worker "checks" {
     iterator = check
 
     content {
-      based_source  = worker.review.work_branch
+      upstream  = worker.review
       model         = "test-model"
       system_prompt = "Run check ${check.key}"
       prompt        = check.value
@@ -89,7 +94,7 @@ dynamic_worker "checks" {
 }
 
 merge "integrate" {
-  based_source = worker.review.work_branch
+  upstream = worker.review
   sources      = dynamic_worker.checks.work_branches
 
   gatekeeper "unit" {
@@ -126,7 +131,7 @@ go_tool "emit_spec" {
 }
 
 worker "specify" {
-  based_source      = source.project.branch
+  upstream      = source.project
   model             = "test-model"
   system_prompt     = "Specify"
   terminate_tool_id = go_tool.emit_spec.id
@@ -282,6 +287,11 @@ output "out_retries" {
 `)
 
 		writePlannerFile(t, filepath.Join(rootDir, "workflow.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 sandbox "go_env" {
   runtime = "podman"
   image   = "ghcr.io/example/go:1.27"
@@ -296,7 +306,7 @@ variable "root_secret" {
 }
 
 worker "prep" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "prep"
 }
@@ -417,13 +427,18 @@ variable "count_num" {
 }
 `,
 			rootHCL: `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 sandbox "go_env" {
   runtime = "podman"
   image   = "ghcr.io/example/go:1.27"
 }
 harness "local" {}
 worker "w" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "m"
   system_prompt = "s"
 }
@@ -431,7 +446,7 @@ dynamic_worker "dw" {
   dynamic "worker" {
     for_each = toset(["a"])
     content {
-      based_source  = worker.w.work_branch
+      upstream  = worker.w
       model         = "m"
       system_prompt = "s"
     }
@@ -478,13 +493,18 @@ variable "cfg" {
 }
 `,
 			rootHCL: `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 sandbox "go_env" {
   runtime = "podman"
   image   = "ghcr.io/example/go:1.27"
 }
 harness "local" {}
 worker "w" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "m"
   system_prompt = "s"
 }
@@ -523,14 +543,19 @@ func TestModuleOrthogonalSingletonInheritanceMatrix(t *testing.T) {
 		require.NoError(t, os.MkdirAll(childDir, 0o755))
 
 		writePlannerFile(t, filepath.Join(childDir, "child.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 worker "impl" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "impl"
 }
 
 worker "native" {
-  based_source   = "main"
+  upstream   = { source = source.project, ref = "main" }
   model          = "test-model"
   model_provider = null
   system_prompt  = "native"
@@ -540,7 +565,7 @@ dynamic_worker "checks" {
   dynamic "worker" {
     for_each = toset(["a"])
     content {
-      based_source  = worker.impl.work_branch
+      upstream  = worker.impl
       model         = "test-model"
       system_prompt = "check"
     }
@@ -548,7 +573,7 @@ dynamic_worker "checks" {
 }
 
 merge "integrate" {
-  based_source = worker.impl.work_branch
+  upstream = worker.impl
   sources      = dynamic_worker.checks.work_branches
 
   gatekeeper "unit" {
@@ -615,17 +640,27 @@ module "child" {
 		require.NoError(t, os.MkdirAll(innerDir, 0o755))
 
 		writePlannerFile(t, filepath.Join(innerDir, "inner.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 worker "leaf" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "leaf"
 }
 `)
 		writePlannerFile(t, filepath.Join(outerDir, "outer.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 harness "alt" {}
 
 worker "mid" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "test-model"
   system_prompt = "mid"
 }
@@ -686,8 +721,13 @@ harness "h1" {}
 module "audit" { source = "./child" }
 `,
 				childHCL: `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 worker "check" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "m"
   system_prompt = "s"
 }
@@ -706,8 +746,13 @@ harness "h2" {}
 module "audit" { source = "./child" }
 `,
 				childHCL: `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 worker "check" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "m"
   system_prompt = "s"
 }
@@ -735,8 +780,13 @@ model_provider "p2" {
 module "audit" { source = "./child" }
 `,
 				childHCL: `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 worker "check" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "m"
   system_prompt = "s"
 }
@@ -750,8 +800,13 @@ harness "h1" {}
 module "audit" { source = "./child" }
 `,
 				childHCL: `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 worker "check" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "m"
   system_prompt = "s"
 }
@@ -768,8 +823,13 @@ sandbox "s1" {
 module "audit" { source = "./child" }
 `,
 				childHCL: `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 worker "check" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "m"
   system_prompt = "s"
 }
@@ -802,8 +862,13 @@ worker "check" {
 		childDir := filepath.Join(rootDir, "child")
 		require.NoError(t, os.MkdirAll(childDir, 0o755))
 		writePlannerFile(t, filepath.Join(childDir, "child.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 worker "check" {
-  based_source   = "main"
+  upstream   = { source = source.project, ref = "main" }
   model          = "m"
   model_provider = null
   system_prompt  = "s"
@@ -840,12 +905,17 @@ func TestModuleCrossModuleSourceURLLineage(t *testing.T) {
 		require.NoError(t, os.MkdirAll(childDir, 0o755))
 
 		writePlannerFile(t, filepath.Join(childDir, "child.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo-a.git"
+  branch = "main"
+}
+
 variable "in_branch" {
   type = string
 }
 
 worker "review" {
-  based_source  = var.in_branch
+  upstream  = { source = source.project, ref = var.in_branch }
   model         = "m"
   system_prompt = "review"
 }
@@ -872,7 +942,7 @@ sandbox "s" {
 harness "h" {}
 
 worker "a" {
-  based_source  = source.repo_a.branch
+  upstream  = source.repo_a
   model         = "m"
   system_prompt = "a"
 }
@@ -883,7 +953,7 @@ module "audit" {
 }
 
 merge "final" {
-  based_source = source.repo_a.branch
+  upstream = source.repo_a
   sources      = [module.audit.verified_branch]
 }
 `)
@@ -900,12 +970,17 @@ merge "final" {
 		require.NoError(t, os.MkdirAll(childDir, 0o755))
 
 		writePlannerFile(t, filepath.Join(childDir, "child.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo-a.git"
+  branch = "main"
+}
+
 variable "in_branch" {
   type = string
 }
 
 worker "review" {
-  based_source  = var.in_branch
+  upstream  = { source = source.project, ref = var.in_branch }
   model         = "m"
   system_prompt = "review"
 }
@@ -932,7 +1007,7 @@ sandbox "s" {
 harness "h" {}
 
 worker "a" {
-  based_source  = source.repo_a.branch
+  upstream  = source.repo_a
   model         = "m"
   system_prompt = "a"
 }
@@ -943,7 +1018,7 @@ module "audit" {
 }
 
 merge "final" {
-  based_source = source.repo_b.branch
+  upstream = source.repo_b
   sources      = [module.audit.verified_branch]
 }
 `)
@@ -1189,6 +1264,11 @@ func TestModuleForEachDependsOnAndPrecondition(t *testing.T) {
 	require.NoError(t, os.MkdirAll(regionDir, 0o755))
 
 	writePlannerFile(t, filepath.Join(regionDir, "region.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 variable "region_name" {
   type = string
 }
@@ -1204,7 +1284,7 @@ go_tool "check" {
 }
 
 worker "run" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "m"
   system_prompt = "run ${var.region_name}"
   tool_ids      = [go_tool.check.id]
@@ -1220,6 +1300,11 @@ output "tool_id" {
 `)
 
 	writePlannerFile(t, filepath.Join(rootDir, "workflow.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 sandbox "go_env" {
   runtime = "podman"
   image   = "ghcr.io/example/go:1.27"
@@ -1228,7 +1313,7 @@ sandbox "go_env" {
 harness "local" {}
 
 worker "prep" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "m"
   system_prompt = "prep"
 }
@@ -1303,14 +1388,19 @@ output "skipped_count" {
 }
 
 func TestModuleInheritsRootSourceContextAndBranchProtection(t *testing.T) {
-	t.Run("single_root_source_inherited_by_child_literal_based_source", func(t *testing.T) {
+	t.Run("single_root_source_inherited_by_child_upstream", func(t *testing.T) {
 		rootDir := t.TempDir()
 		childDir := filepath.Join(rootDir, "child")
 		require.NoError(t, os.MkdirAll(childDir, 0o755))
 
 		writePlannerFile(t, filepath.Join(childDir, "child.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 worker "review" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "m"
   system_prompt = "review"
 }
@@ -1342,14 +1432,19 @@ module "audit" {
 		require.Equal(t, "https://github.com/example/repo.git", childWorker.SourceURL)
 	})
 
-	t.Run("multiple_root_sources_reject_ambiguous_literal_based_source_in_child", func(t *testing.T) {
+	t.Run("multiple_root_sources_allowed_when_child_declares_its_upstream", func(t *testing.T) {
 		rootDir := t.TempDir()
 		childDir := filepath.Join(rootDir, "child")
 		require.NoError(t, os.MkdirAll(childDir, 0o755))
 
 		writePlannerFile(t, filepath.Join(childDir, "child.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 worker "review" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "m"
   system_prompt = "review"
 }
@@ -1379,8 +1474,11 @@ module "audit" {
 
 		cfg := newTestPlanner(t, rootDir, nil)
 		initPlanner(t, cfg, rootDir)
-		err := cfg.RunPlan()
-		require.ErrorContains(t, err, "source blocks exist")
+		require.NoError(t, cfg.RunPlan())
+
+		childCfg := cfg.PlannedModules()["module.audit"].ChildConfig.(*SofaConfig)
+		childWorker := golden.Blocks[*workerspec.WorkerBlock](childCfg)[0].WorkerConfig()
+		require.Equal(t, "https://github.com/example/repo.git", childWorker.SourceURL)
 	})
 
 	t.Run("child_merge_target_branch_enforces_root_source_protection", func(t *testing.T) {
@@ -1390,18 +1488,23 @@ module "audit" {
 			require.NoError(t, os.MkdirAll(childDir, 0o755))
 
 			writePlannerFile(t, filepath.Join(childDir, "child.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 variable "in_branch" {
   type = string
 }
 
 worker "review" {
-  based_source  = var.in_branch
+  upstream  = { source = source.project, ref = var.in_branch }
   model         = "m"
   system_prompt = "review"
 }
 
 merge "integrate" {
-  based_source  = var.in_branch
+  upstream  = { source = source.project, ref = var.in_branch }
   target_branch = "main"
   sources       = [worker.review.work_branch]
 }
@@ -1429,7 +1532,7 @@ sandbox "s" {
 harness "h" {}
 
 worker "prep" {
-  based_source  = source.project.branch
+  upstream  = source.project
   model         = "m"
   system_prompt = "prep"
 }
@@ -1456,6 +1559,11 @@ func TestModuleChildSandboxAndModelProviderCanonicalAddresses(t *testing.T) {
 	require.NoError(t, os.MkdirAll(childDir, 0o755))
 
 	writePlannerFile(t, filepath.Join(childDir, "child.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 sandbox "child_env" {
   runtime = "podman"
   image   = "img:child"
@@ -1470,7 +1578,7 @@ model_provider "child_llm" {
 }
 
 worker "run" {
-  based_source  = "main"
+  upstream  = { source = source.project, ref = "main" }
   model         = "m"
   system_prompt = "run"
 }
@@ -1525,6 +1633,11 @@ output "branch" {
 `)
 
 		writePlannerFile(t, filepath.Join(rootDir, "workflow.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 sandbox "s" {
   runtime = "podman"
   image   = "img:1"
@@ -1540,7 +1653,7 @@ go_tool "emit" {
   GO
 }
 worker "w" {
-  based_source      = "main"
+  upstream      = { source = source.project, ref = "main" }
   model             = "m"
   system_prompt     = "w"
   terminate_tool_id = go_tool.emit.id
@@ -1557,6 +1670,11 @@ module "bad" {
 		require.ErrorContains(t, err, "jsondecodewithtype")
 
 		writePlannerFile(t, filepath.Join(rootDir, "workflow.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
 sandbox "s" {
   runtime = "podman"
   image   = "img:1"
@@ -1572,7 +1690,7 @@ go_tool "emit" {
   GO
 }
 worker "w" {
-  based_source      = "main"
+  upstream      = { source = source.project, ref = "main" }
   model             = "m"
   system_prompt     = "w"
   terminate_tool_id = go_tool.emit.id

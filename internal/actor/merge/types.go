@@ -83,13 +83,14 @@ const (
 
 // CandidateTicket captures a single idempotent merge candidate request in the persistent FIFO queue.
 type CandidateTicket struct {
-	RequestID          string                        `json:"request_id"`
-	RunID              string                        `json:"run_id"`
-	MergeNodeAddr      string                        `json:"merge_node_addr"`
-	MergeEpoch         uint64                        `json:"merge_epoch"`
-	SourceNodeAddr     string                        `json:"source_node_addr"`
-	SourceEpoch        uint64                        `json:"source_epoch"`
-	RepoURL            string                        `json:"repo_url"`
+	RequestID      string `json:"request_id"`
+	RunID          string `json:"run_id"`
+	MergeNodeAddr  string `json:"merge_node_addr"`
+	MergeEpoch     uint64 `json:"merge_epoch"`
+	SourceNodeAddr string `json:"source_node_addr"`
+	SourceEpoch    uint64 `json:"source_epoch"`
+	RepoURL        string `json:"repo_url"`
+	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource        string                        `json:"based_source,omitempty"`
 	BaseSHA            string                        `json:"base_sha,omitempty"`
 	TargetBranch       string                        `json:"target_branch"`
@@ -182,12 +183,13 @@ type ReminderScheduler interface {
 
 // EnqueueCandidateReq submits a candidate branch for serial integration onto the target branch.
 type EnqueueCandidateReq struct {
-	RunID               string                        `json:"run_id"`
-	MergeNodeAddr       string                        `json:"merge_node_addr"`
-	MergeEpoch          uint64                        `json:"merge_epoch,omitempty"`
-	SourceNodeAddr      string                        `json:"source_node_addr"`
-	SourceEpoch         uint64                        `json:"source_epoch"`
-	RepoURL             string                        `json:"repo_url"`
+	RunID          string `json:"run_id"`
+	MergeNodeAddr  string `json:"merge_node_addr"`
+	MergeEpoch     uint64 `json:"merge_epoch,omitempty"`
+	SourceNodeAddr string `json:"source_node_addr"`
+	SourceEpoch    uint64 `json:"source_epoch"`
+	RepoURL        string `json:"repo_url"`
+	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource         string                        `json:"based_source,omitempty"`
 	BaseSHA             string                        `json:"base_sha,omitempty"`
 	TargetBranch        *string                       `json:"target_branch,omitempty"`

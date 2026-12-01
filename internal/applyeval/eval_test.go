@@ -103,7 +103,7 @@ go_tool "submit" {
 }
 
 worker "design" {
-  based_source      = source.project.branch
+  upstream          = source.project
   model             = "gpt-5"
   system_prompt     = "Design carefully"
   prompt            = "Write ${artifact("spec_doc").path} with ${var.api_secret}"
@@ -130,7 +130,7 @@ locals {
 }
 
 worker "implement" {
-  based_source  = worker.design.work_branch
+  upstream      = worker.design
   model         = "gpt-5"
   system_prompt = "Implement ${local.design_summary}"
   prompt        = "Read ${import_artifact.spec.path}, write ${artifact("impl_log").path}, secret=${var.api_secret}"
@@ -168,7 +168,7 @@ dynamic_worker "coding" {
     iterator = task
 
     content {
-      based_source  = worker.design.work_branch
+      upstream      = worker.design
       model         = "gpt-5"
       system_prompt = "Code task ${task.key}"
       prompt        = "Task ${task.key}: ${task.value} using ${import_artifact.spec.path} and write ${artifact("task_report").path}"
@@ -189,7 +189,7 @@ dynamic_worker "coding" {
 }
 
 merge "int" {
-  based_source = worker.design.work_branch
+  upstream     = worker.design
   sources      = concat([worker.implement.work_branch], dynamic_worker.coding.work_branches)
 
   gatekeeper "unit" {
@@ -243,7 +243,7 @@ output "propagated_secret" {
 	require.NoError(t, err)
 	designCfg, err := applyeval.EvalReadyWorker(ctx0, nodeByAddress(t, planned, "worker.design"), applyeval.WithPlan(planned))
 	require.NoError(t, err)
-	assert.Equal(t, "main", designCfg.BasedSource.AsString())
+	assert.Equal(t, "main", designCfg.UpstreamRef)
 	assert.Equal(t, "https://github.com/example/sofa.git", designCfg.SourceURL)
 	assert.Equal(t, "sandbox.go_env", designCfg.Sandbox.GetAttr("address").AsString())
 	assert.Equal(t, "harness.copilot", designCfg.Harness.GetAttr("address").AsString())
@@ -277,7 +277,7 @@ output "propagated_secret" {
 	require.NoError(t, err)
 	implCfg, err := applyeval.EvalReadyWorker(ctx1, nodeByAddress(t, planned, "worker.implement"), applyeval.WithPlan(planned))
 	require.NoError(t, err)
-	assert.Equal(t, "sofa/run-1/worker.design", implCfg.BasedSource.AsString())
+	assert.Equal(t, "sofa/run-1/worker.design", implCfg.UpstreamRef)
 	assert.Equal(t, "https://github.com/example/sofa.git", implCfg.SourceURL)
 	assert.Equal(t, "Implement Auth overhaul", implCfg.SystemPrompt.AsString())
 	assert.True(t, implCfg.Prompt.HasMark(golden.SensitiveMark))
@@ -302,7 +302,7 @@ output "propagated_secret" {
 
 	apiCfg, err := applyeval.ProjectDynamicInstance(ctx1, dynNode, "api", elemMap["api"], applyeval.WithPlan(planned))
 	require.NoError(t, err)
-	assert.Equal(t, "sofa/run-1/worker.design", apiCfg.BasedSource.AsString())
+	assert.Equal(t, "sofa/run-1/worker.design", apiCfg.UpstreamRef)
 	assert.Equal(t, "https://github.com/example/sofa.git", apiCfg.SourceURL)
 	assert.Equal(t, "Code task api", apiCfg.SystemPrompt.AsString())
 	assert.Equal(t, "Task api: Add JWT using /.sofa/imports/spec.md and write /.sofa/artifacts/reports/task.json", apiCfg.Prompt.AsString())
@@ -327,7 +327,7 @@ output "propagated_secret" {
 	require.NoError(t, err)
 	assert.False(t, streamingMerge.SourcesKnown)
 	assert.Nil(t, streamingMerge.Sources)
-	assert.Equal(t, "sofa/run-1/worker.design", streamingMerge.BasedSource)
+	assert.Equal(t, "sofa/run-1/worker.design", streamingMerge.Upstream.Ref)
 	assert.Equal(t, "https://github.com/example/sofa.git", streamingMerge.SourceURL)
 	_, err = applyeval.EvalReadyMerge(ctxBeforeDyn, mergeNode, applyeval.WithPlan(planned))
 	require.ErrorContains(t, err, "sources must be wholly known")
@@ -351,7 +351,7 @@ output "propagated_secret" {
 	merged, err := applyeval.EvalReadyMerge(ctx2, mergeNode, applyeval.WithPlan(planned))
 	require.NoError(t, err)
 	assert.True(t, merged.SourcesKnown)
-	assert.Equal(t, "sofa/run-1/worker.design", merged.BasedSource)
+	assert.Equal(t, "sofa/run-1/worker.design", merged.Upstream.Ref)
 	assert.Equal(t, "https://github.com/example/sofa.git", merged.SourceURL)
 	assert.Equal(t, []string{"sofa/run-1/worker.implement", "sofa/run-1/dyn.api", "sofa/run-1/dyn.ui"}, merged.Sources)
 	require.Len(t, merged.Gatekeepers, 1)
@@ -413,7 +413,7 @@ go_tool "discover" {
 }
 
 worker "discover" {
-  based_source      = source.project.branch
+  upstream          = source.project
   model             = "gpt-5"
   system_prompt     = "Discover"
   terminate_tool_id = go_tool.discover.id
@@ -423,7 +423,7 @@ dynamic_worker "checks" {
   dynamic "worker" {
     for_each = jsondecodewithtype(worker.discover.result, object({ checks = map(string) })).checks
     content {
-      based_source  = worker.discover.work_branch
+      upstream      = worker.discover
       model         = "gpt-5"
       system_prompt = "Check ${worker.key}: ${worker.value}"
     }
@@ -431,7 +431,7 @@ dynamic_worker "checks" {
 }
 
 merge "integrate" {
-  based_source = worker.discover.work_branch
+  upstream     = worker.discover
   sources      = dynamic_worker.checks.work_branches
 }
 
@@ -545,8 +545,13 @@ variable "secret_note" {
   sensitive = true
 }
 
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
 worker "review" {
-  based_source  = var.branch_in
+  upstream      = { source = source.project, ref = var.branch_in }
   model         = "gpt-5"
   system_prompt = "Review branch"
   prompt        = "Note: ${var.secret_note}"
@@ -575,7 +580,7 @@ sandbox "go_env" {
 harness "copilot" {}
 
 worker "prep" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "Prep"
 }
@@ -638,7 +643,7 @@ output "final_secret" {
 		applyeval.WithParentPlans(planned),
 	)
 	require.NoError(t, err)
-	assert.Equal(t, "sofa/run-1/worker.prep", childWorkerCfg.BasedSource.AsString())
+	assert.Equal(t, "sofa/run-1/worker.prep", childWorkerCfg.UpstreamRef)
 	assert.Equal(t, "https://github.com/example/sofa.git", childWorkerCfg.SourceURL)
 	assert.Equal(t, "sandbox.go_env", childWorkerCfg.Sandbox.GetAttr("address").AsString())
 	assert.Equal(t, "harness.copilot", childWorkerCfg.Harness.GetAttr("address").AsString())
@@ -689,7 +694,7 @@ harness "copilot" {}
 
 worker "matrix" {
   for_each      = toset(["linux", "darwin"])
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "Build ${each.key}"
 }
@@ -705,7 +710,7 @@ dynamic_worker "fanout" {
   dynamic "worker" {
     for_each = local.items
     content {
-      based_source  = local.step1
+      upstream      = { source = source.project, ref = local.step1 }
       model         = "gpt-5"
       system_prompt = "Item ${worker.key}=${worker.value} from ${worker.matrix["darwin"].work_branch}"
     }
@@ -741,7 +746,7 @@ output "chained" {
 
 	alphaCfg, err := applyeval.ProjectDynamicInstance(ctx, dynNode, "alpha", elemMap["alpha"], applyeval.WithPlan(planned))
 	require.NoError(t, err)
-	assert.Equal(t, "sofa/run-1/linux", alphaCfg.BasedSource.AsString())
+	assert.Equal(t, "sofa/run-1/linux", alphaCfg.UpstreamRef)
 	assert.Equal(t, "Item alpha=alpha from sofa/run-1/darwin", alphaCfg.SystemPrompt.AsString())
 
 	outputs, err := applyeval.EvalPlanOutputs(planned, ctx)
@@ -802,7 +807,7 @@ go_tool "emit" {
 }
 
 worker "prep" {
-  based_source      = source.project.branch
+  upstream          = source.project
   model             = "gpt-5"
   system_prompt     = "Prep"
   terminate_tool_id = go_tool.emit.id
@@ -822,7 +827,7 @@ dynamic_worker "secret_fanout" {
     for_each = local.dyn_map
     iterator = item
     content {
-      based_source  = worker.prep.work_branch
+      upstream      = worker.prep
       model         = "gpt-5"
       system_prompt = "Handle ${item.key}"
       prompt        = "Secret: ${item.value.msg}"
@@ -941,14 +946,14 @@ sandbox "go_env" {
 harness "copilot" {}
 
 worker "prep" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "Prep"
 }
 
 worker "matrix" {
   for_each      = { linux = "amd64" }
-  based_source  = worker.prep.work_branch
+  upstream      = worker.prep
   model         = "gpt-5"
   system_prompt = "Build ${each.key}"
   prompt        = "Build ${each.key}/${each.value} on ${worker.prep.work_branch} (${var.region_secret})"
@@ -984,7 +989,7 @@ output "east_tag" {
 
 	matrixCfg, err := applyeval.EvalReadyWorker(ctx, nodeByAddress(t, restored, "worker.matrix[linux]"), applyeval.WithPlan(restored))
 	require.NoError(t, err)
-	assert.Equal(t, "sofa/run-1/prep", matrixCfg.BasedSource.AsString())
+	assert.Equal(t, "sofa/run-1/prep", matrixCfg.UpstreamRef)
 	assert.True(t, matrixCfg.Prompt.HasMark(golden.SensitiveMark))
 	unmarkedPrompt, _ := matrixCfg.Prompt.UnmarkDeep()
 	assert.Equal(t, "Build linux/amd64 on sofa/run-1/prep (us-east-secret)", unmarkedPrompt.AsString())
@@ -1012,7 +1017,7 @@ output "east_tag" {
 				"value": corespec.MarkSensitive(cty.StringVal("secret-arch")),
 			})
 			attrs["deferred_expression"] = cty.StringVal(`{
-  based_source = worker.prep.work_branch
+  upstream     = worker.prep
   sandbox = sandbox.go_env
   harness = harness.copilot
   model = "gpt-5"
@@ -1100,7 +1105,7 @@ go_tool "discover_checks" {
 }
 
 worker "discover" {
-  based_source      = source.project.branch
+  upstream          = source.project
   sandbox           = sandbox.go_env
   harness           = harness.copilot
   model             = "gpt-5"
@@ -1124,7 +1129,7 @@ dynamic_worker "verify" {
     iterator = check
 
     content {
-      based_source  = worker.discover.work_branch
+      upstream      = worker.discover
       sandbox       = sandbox.go_env
       harness       = harness.copilot
       model         = "gpt-5"
@@ -1218,7 +1223,7 @@ sandbox "go_env" {
 }
 harness "copilot" {}
 worker "implement" {
-  based_source      = source.project.branch
+  upstream          = source.project
   model             = "gpt-5"
   system_prompt     = "Implement"
   skill_directories = ["./skills", "../ext-skills", "/workspace/.agents/skills"]
@@ -1277,7 +1282,7 @@ model_provider "main" {
 }
 
 worker "design" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "Design carefully"
 
@@ -1289,7 +1294,7 @@ worker "design" {
 }
 
 worker "impl" {
-  based_source  = worker.design.work_branch
+  upstream      = worker.design
   sandbox       = ` + sandboxRef + `
   model         = "gpt-5"
   system_prompt = "Implement carefully"
@@ -1314,7 +1319,7 @@ dynamic_worker "fan" {
     iterator = item
 
     content {
-      based_source  = worker.design.work_branch
+      upstream      = worker.design
       sandbox       = ` + sandboxRef + `
       model         = "gpt-5"
       system_prompt = "Fan out"
@@ -1470,7 +1475,7 @@ model_provider "main" {
 }
 
 worker "design" {
-  based_source  = source.project.branch
+  upstream      = source.project
   model         = "gpt-5"
   system_prompt = "Design carefully"
 
@@ -1482,7 +1487,7 @@ worker "design" {
 }
 
 worker "impl" {
-  based_source  = worker.design.work_branch
+  upstream      = worker.design
   model         = "gpt-5"
   system_prompt = "Implement carefully"
   prompt        = "Read ${import_artifact.in.path} and write ${artifact("summary").path}"
@@ -1505,7 +1510,7 @@ dynamic_worker "fan" {
     iterator = item
 
     content {
-      based_source  = worker.design.work_branch
+      upstream      = worker.design
       model         = "gpt-5"
       system_prompt = "Fan out"
       prompt        = "Task ${item.key}: ${import_artifact.in.path} -> ${artifact("report").path}"

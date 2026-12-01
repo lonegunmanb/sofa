@@ -194,7 +194,7 @@ func (q *QCConfig) UnmarshalJSON(data []byte) error {
 // MarshalJSON preserves cty.Value fields on Config across Dapr State Store and Service Invocation JSON RPCs.
 func (c Config) MarshalJSON() ([]byte, error) {
 	type alias Config
-	bs, err := encodeCtyValue(c.BasedSource)
+	bs, err := encodeCtyValue(c.Upstream)
 	if err != nil {
 		return nil, err
 	}
@@ -220,7 +220,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 	}
 	return json.Marshal(struct {
 		alias
-		BasedSource   *wireCtyValue `json:"BasedSource,omitempty"`
+		Upstream      *wireCtyValue `json:"Upstream,omitempty"`
 		Sandbox       *wireCtyValue `json:"Sandbox,omitempty"`
 		Harness       *wireCtyValue `json:"Harness,omitempty"`
 		ModelProvider *wireCtyValue `json:"ModelProvider,omitempty"`
@@ -228,7 +228,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		Prompt        *wireCtyValue `json:"Prompt,omitempty"`
 	}{
 		alias:         alias(c),
-		BasedSource:   bs,
+		Upstream:      bs,
 		Sandbox:       sb,
 		Harness:       har,
 		ModelProvider: mp,
@@ -242,7 +242,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	type alias Config
 	var wire struct {
 		alias
-		BasedSource   *wireCtyValue `json:"BasedSource,omitempty"`
+		Upstream      *wireCtyValue `json:"Upstream,omitempty"`
 		Sandbox       *wireCtyValue `json:"Sandbox,omitempty"`
 		Harness       *wireCtyValue `json:"Harness,omitempty"`
 		ModelProvider *wireCtyValue `json:"ModelProvider,omitempty"`
@@ -254,7 +254,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	}
 	*c = Config(wire.alias)
 	var err error
-	if c.BasedSource, err = decodeCtyValue(wire.BasedSource); err != nil {
+	if c.Upstream, err = decodeCtyValue(wire.Upstream); err != nil {
 		return err
 	}
 	if c.Sandbox, err = decodeCtyValue(wire.Sandbox); err != nil {
