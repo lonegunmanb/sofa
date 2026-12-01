@@ -621,6 +621,11 @@ merge "integrate" {
 	ctx, err := applyeval.BuildEvalContext(planned, state)
 	require.NoError(t, err)
 
+	if dv, ok := ctx.Variables["dynamic_worker"]; ok && dv.Type().IsObjectType() {
+		v := dv.GetAttr("impl")
+		t.Logf("DEBUG dyn=%s wholly=%v", v.GoString(), v.IsWhollyKnown())
+	}
+
 	merged, err := applyeval.EvalReadyMerge(ctx, integrate)
 	require.NoError(t, err)
 	assert.True(t, merged.SourcesKnown)
@@ -1460,30 +1465,32 @@ worker "impl" {
 }
 
 dynamic_worker "fan" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    iterator = item
-
-    content {
+  workers = [
+    for item in ["a"] : {
+      name          = item
       upstream      = worker.design
       sandbox       = ` + sandboxRef + `
       model         = "gpt-5"
       system_prompt = "Fan out"
-      prompt        = "Task ${item.key}: ${import_artifact.spec.path} -> ${artifact("rep").path}"
+      prompt        = "Task ${item}: ${import_artifact.spec.path} -> ${artifact("rep").path}"
 
-      import_artifact "spec" {
-        desc    = "Approved specification"
-        path    = "spec.md"
-        sources = [worker.design.artifact.spec_doc]
+      imports = {
+        spec = {
+          desc    = "Approved specification"
+          path    = "spec.md"
+          sources = [worker.design.artifact.spec_doc]
+        }
       }
 
-      artifact "rep" {
-        type        = "file"
-        path        = "reports/task.json"
-        description = "Task report"
+      artifacts = {
+        rep = {
+          type        = "file"
+          path        = "reports/task.json"
+          description = "Task report"
+        }
       }
     }
-  }
+  ]
 }
 `
 	}
@@ -1581,12 +1588,12 @@ dynamic_worker "fan" {
 			assert.Equal(t, "/.sofa/imports/spec.md", implCfg.Imports["spec"].ContainerPath())
 
 			dynNode := nodeByAddress(t, planned, "dynamic_worker.fan")
-			keys, elemMap, err := applyeval.EvalDynamicWorkerCollection(ctx, dynNode)
+			items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx), applyeval.WithPlan(planned))
 			require.NoError(t, err)
-			require.Equal(t, []string{"a"}, keys)
+			require.Len(t, items, 1)
+			require.Equal(t, "a", items[0].Name)
 
-			instanceCfg, err := applyeval.ProjectDynamicInstance(ctx, dynNode, "a", elemMap["a"], applyeval.WithPlan(planned))
-			require.NoError(t, err)
+			instanceCfg := items[0].Config
 			assert.Equal(t,
 				"Task a: "+tc.importsPath+" -> "+tc.dynamicArtifactPath,
 				instanceCfg.Prompt.AsString())
@@ -1651,28 +1658,30 @@ worker "impl" {
 }
 
 dynamic_worker "fan" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    iterator = item
-
-    content {
+  workers = [
+    for item in ["a"] : {
+      name          = item
       upstream      = worker.design
       model         = "gpt-5"
       system_prompt = "Fan out"
-      prompt        = "Task ${item.key}: ${import_artifact.in.path} -> ${artifact("report").path}"
+      prompt        = "Task ${item}: ${import_artifact.in.path} -> ${artifact("report").path}"
 
-      import_artifact "in" {
-        desc    = "Approved specification"
-        sources = [worker.design.artifact.spec_doc]
+      imports = {
+        in = {
+          desc    = "Approved specification"
+          sources = [worker.design.artifact.spec_doc]
+        }
       }
 
-      artifact "report" {
-        type        = "file"
-        path        = "reports/summary.md"
-        description = "Task report"
+      artifacts = {
+        report = {
+          type        = "file"
+          path        = "reports/summary.md"
+          description = "Task report"
+        }
       }
     }
-  }
+  ]
 }
 `
 	}
@@ -1766,12 +1775,12 @@ dynamic_worker "fan" {
 			assert.Equal(t, tc.importsPath, implCfg.Imports["in"].ImportPath(tc.host))
 
 			dynNode := nodeByAddress(t, planned, "dynamic_worker.fan")
-			keys, elemMap, err := applyeval.EvalDynamicWorkerCollection(ctx, dynNode)
+			items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx), applyeval.WithPlan(planned))
 			require.NoError(t, err)
-			require.Equal(t, []string{"a"}, keys)
+			require.Len(t, items, 1)
+			require.Equal(t, "a", items[0].Name)
 
-			instanceCfg, err := applyeval.ProjectDynamicInstance(ctx, dynNode, "a", elemMap["a"], applyeval.WithPlan(planned))
-			require.NoError(t, err)
+			instanceCfg := items[0].Config
 			assert.Equal(t,
 				"Task a: "+tc.importsPath+" -> "+tc.dynamicArtifactPath,
 				instanceCfg.Prompt.AsString())
