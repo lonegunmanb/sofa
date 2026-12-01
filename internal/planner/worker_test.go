@@ -243,21 +243,19 @@ worker "implement" {
 }
 
 dynamic_worker "sweep" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    content {
-      upstream  = worker.implement
-      sandbox       = sandbox.work_env
-      model         = "gpt-5"
-      system_prompt = "sweep ${worker.key}"
+  workers = [{
+    name          = "a"
+    upstream      = worker.implement
+    sandbox       = sandbox.work_env
+    model         = "gpt-5"
+    system_prompt = "sweep a"
 
-      qc {
-        sandbox  = sandbox.sec_audit
-        profile  = "opus-audit"
-        criteria = { audit = "ok" }
-      }
+    qc = {
+      sandbox  = sandbox.sec_audit
+      profile  = "opus-audit"
+      criteria = { audit = "ok" }
     }
-  }
+  }]
 }
 `)
 

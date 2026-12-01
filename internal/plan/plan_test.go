@@ -621,9 +621,11 @@ func TestSaveArchiveRejectsMissingSkillDirectoryInBundle(t *testing.T) {
 				CanonicalAddress: "dynamic_worker.sweep",
 				Kind:             "dynamic_worker",
 				Config: cty.ObjectVal(map[string]cty.Value{
-					"content": cty.ObjectVal(map[string]cty.Value{
-						"qc": cty.ObjectVal(map[string]cty.Value{
-							"skill_directories": cty.ListVal([]cty.Value{cty.StringVal("config/missing_qc_skills")}),
+					"workers": cty.ListVal([]cty.Value{
+						cty.ObjectVal(map[string]cty.Value{
+							"qc": cty.ObjectVal(map[string]cty.Value{
+								"skill_directories": cty.ListVal([]cty.Value{cty.StringVal("config/missing_qc_skills")}),
+							}),
 						}),
 					}),
 				}),
@@ -1220,13 +1222,15 @@ func TestSkillDirectoriesClassificationBundlingAndValidation(t *testing.T) {
 				CanonicalAddress: "dynamic_worker.sweep",
 				Kind:             "dynamic_worker",
 				Config: cty.ObjectVal(map[string]cty.Value{
-					"content": cty.ObjectVal(map[string]cty.Value{
-						"skill_directories": cty.ListVal([]cty.Value{
-							cty.StringVal("skills"),
-						}),
-						"qc": cty.ObjectVal(map[string]cty.Value{
+					"workers": cty.ListVal([]cty.Value{
+						cty.ObjectVal(map[string]cty.Value{
 							"skill_directories": cty.ListVal([]cty.Value{
-								cty.StringVal("../external-skills"),
+								cty.StringVal("skills"),
+							}),
+							"qc": cty.ObjectVal(map[string]cty.Value{
+								"skill_directories": cty.ListVal([]cty.Value{
+									cty.StringVal("../external-skills"),
+								}),
 							}),
 						}),
 					}),
@@ -1276,9 +1280,12 @@ func TestSkillDirectoriesClassificationBundlingAndValidation(t *testing.T) {
 		"/workspace/qc-skills",
 	}, qcDirs)
 
-	dynDirs := ctyStringList(t, byAddr["dynamic_worker.sweep"].Config.GetAttr("content").GetAttr("skill_directories"))
+	dynWorkers := byAddr["dynamic_worker.sweep"].Config.GetAttr("workers")
+	require.Equal(t, 1, dynWorkers.LengthInt())
+	dynWorker := dynWorkers.Index(cty.NumberIntVal(0))
+	dynDirs := ctyStringList(t, dynWorker.GetAttr("skill_directories"))
 	assert.Equal(t, []string{"config/skills"}, dynDirs)
-	dynQCDirs := ctyStringList(t, byAddr["dynamic_worker.sweep"].Config.GetAttr("content").GetAttr("qc").GetAttr("skill_directories"))
+	dynQCDirs := ctyStringList(t, dynWorker.GetAttr("qc").GetAttr("skill_directories"))
 	assert.Equal(t, []string{"external_skills/" + expectedExtHash}, dynQCDirs)
 
 	extMD, err := os.ReadFile(filepath.Join(loaded.ExtractDir, "external_skills", expectedExtHash, "ext-a", "SKILL.md"))
@@ -1360,6 +1367,32 @@ func TestSkillDirectoriesClassificationBundlingAndValidation(t *testing.T) {
 	err = plan.SaveArchive(filepath.Join(t.TempDir(), "missing-rel.sofaplan"), missingRelPlan, plan.ArchiveSource{ConfigDir: configDir})
 	require.ErrorContains(t, err, "worker.rel_fail")
 	require.ErrorContains(t, err, "./missing-rel-skills")
+
+	// Missing relative in-bundle skill directory inside a workers element fails fast too.
+	missingDynPlan, err := plan.New(plan.Args{
+		Directory:  configDir,
+		BundlePath: "config",
+		Nodes: []plan.NodeSpec{
+			{
+				Address: "dynamic_worker.dyn_rel_fail",
+				Kind:    "dynamic_worker",
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"workers": cty.ListVal([]cty.Value{
+						cty.ObjectVal(map[string]cty.Value{
+							"skill_directories": cty.ListVal([]cty.Value{cty.StringVal("./missing-dyn-skills")}),
+							"qc": cty.ObjectVal(map[string]cty.Value{
+								"skill_directories": cty.ListVal([]cty.Value{cty.StringVal("../missing-dyn-qc")}),
+							}),
+						}),
+					}),
+				}),
+			},
+		},
+	})
+	require.NoError(t, err)
+	err = plan.SaveArchive(filepath.Join(t.TempDir(), "missing-dyn-rel.sofaplan"), missingDynPlan, plan.ArchiveSource{ConfigDir: configDir})
+	require.ErrorContains(t, err, "dynamic_worker.dyn_rel_fail")
+	require.ErrorContains(t, err, "./missing-dyn-skills")
 
 	// plan.NormalizeSkillDirectories does not mutate the caller's input Plan.
 	origWorkerDirs := ctyStringList(t, planned.Nodes()[0].Config.GetAttr("skill_directories"))

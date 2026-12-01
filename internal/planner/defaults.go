@@ -364,52 +364,31 @@ func injectWorkerModuleDefaults(block *golden.HclBlock, resolver moduleDefaultRe
 }
 
 func injectDynamicWorkerModuleDefaults(block *golden.HclBlock, resolver moduleDefaultResolver) (*golden.HclBlock, error) {
-	dynIdx := -1
-	dynCount := 0
-	for i, nested := range block.NestedBlocks() {
-		if nested.Type == "dynamic" && len(nested.Labels) == 1 && nested.Labels[0] == "worker" {
-			dynIdx = i
-			dynCount++
+	// Workers elements are expression-generated objects, so the inherited singletons cannot
+	// be rewritten into the block. Order the block after the module-unique singletons it
+	// inherits from instead, so they are always ready before Apply-time list evaluation.
+	// Only singletons declared in this module produce edges: inherited ones are evaluated by
+	// an ancestor module and are therefore already available, and referring to them by their
+	// local address would be an invalid `depends_on` entry.
+	var candidates []hcl.Traversal
+	addCandidate := func(kind string, localNames []string) {
+		if len(localNames) != 1 {
+			// Ambiguity and absence are reported per workers element by the decoder, which
+			// keeps the exact `worker "<name>" ...` error texts.
+			return
 		}
+		candidates = append(candidates, hcl.Traversal{
+			hcl.TraverseRoot{Name: kind, SrcRange: block.TypeRange},
+			hcl.TraverseAttr{Name: localNames[0], SrcRange: block.TypeRange},
+		})
 	}
-	if dynCount != 1 {
+	addCandidate("sandbox", resolver.local.Sandboxes)
+	addCandidate("harness", resolver.local.Harnesses)
+	addCandidate("model_provider", resolver.local.ModelProviders)
+	if len(candidates) == 0 {
 		return block, nil
 	}
-	dynBlock := block.NestedBlocks()[dynIdx]
-	contentIdx := -1
-	contentCount := 0
-	for i, nested := range dynBlock.NestedBlocks() {
-		if nested.Type == "content" && len(nested.Labels) == 0 {
-			contentIdx = i
-			contentCount++
-		}
-	}
-	if contentCount != 1 {
-		return block, nil
-	}
-
-	contentBlock := dynBlock.NestedBlocks()[contentIdx]
-	injections, err := resolveMissingWorkerDefaultTraversals(
-		contentBlock.Body.Attributes,
-		"dynamic_worker."+block.Labels[1],
-		contentBlock.TypeRange,
-		resolver,
-	)
-	if err != nil {
-		return nil, err
-	}
-	if len(injections) == 0 {
-		return block, nil
-	}
-
-	syntaxBlock := golden.CloneHclSyntaxBlock(block.Block)
-	syntaxContent := syntaxBlock.Body.Blocks[dynIdx].Body.Blocks[contentIdx]
-	writeBlock := cloneWriteBlock(block)
-	writeContent := writeBlock.Body().Blocks()[dynIdx].Body().Blocks()[contentIdx]
-	for attrName, traversal := range injections {
-		setSyntaxAndWriteTraversalAttr(syntaxContent, writeContent, attrName, traversal)
-	}
-	return golden.NewHclBlock(syntaxBlock, writeBlock, block.ForEach), nil
+	return addDependsOnTraversals(block, candidates), nil
 }
 
 func injectMergeModuleDefaults(block *golden.HclBlock, resolver moduleDefaultResolver) (*golden.HclBlock, error) {
@@ -472,7 +451,12 @@ func injectModuleSingletonDeps(
 	if len(candidates) == 0 {
 		return block
 	}
+	return addDependsOnTraversals(block, candidates)
+}
 
+// addDependsOnTraversals appends the given block traversals to the block's `depends_on`
+// tuple, preserving any dependencies the operator already declared.
+func addDependsOnTraversals(block *golden.HclBlock, candidates []hcl.Traversal) *golden.HclBlock {
 	var existingExprs []hclsyntax.Expression
 	existingNames := map[string]struct{}{}
 	var existingTokens hclwrite.Tokens

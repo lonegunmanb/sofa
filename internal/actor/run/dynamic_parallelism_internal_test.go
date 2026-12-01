@@ -41,13 +41,8 @@ func TestDynamicWorkerDispatchLimitPrecedenceAndGuards(t *testing.T) {
 	ptr := func(v int) *int { return &v }
 	obj := func(vals map[string]cty.Value) cty.Value { return cty.ObjectVal(vals) }
 
-	assert.Equal(t, 1, dynamicWorkerDispatchLimit(
-		obj(map[string]cty.Value{"serial": cty.BoolVal(true), "parallelism": cty.NumberIntVal(5)}), ptr(4)),
-		"serial = true must win over both planned and persisted parallelism")
-	assert.Equal(t, 1, dynamicWorkerDispatchLimit(
-		obj(map[string]cty.Value{"serial": cty.BoolVal(true)}), nil))
 	assert.Equal(t, 4, dynamicWorkerDispatchLimit(
-		obj(map[string]cty.Value{"serial": cty.BoolVal(false), "parallelism": cty.NumberIntVal(2)}), ptr(4)),
+		obj(map[string]cty.Value{"parallelism": cty.NumberIntVal(2)}), ptr(4)),
 		"positive persisted value takes precedence over the plan fallback")
 	assert.Equal(t, 2, dynamicWorkerDispatchLimit(
 		obj(map[string]cty.Value{"parallelism": cty.NumberIntVal(2)}), nil))

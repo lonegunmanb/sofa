@@ -339,35 +339,53 @@ worker "implement" {
 
 #### 4) `dynamic_worker "<name>"`
 
-运行时按上游确定后的映射展开独立节点与分支（空映射不生成节点或分支）；对外暴露 `.workers` 与 `.work_branches`。`parallelism`（正整数）在 `RunActor` 派发期强制执行：同一 `dynamic_worker` 下 `QUEUED_SLOT`、`RUNNING`、`WAITING_HUMAN` 状态的展开实例总数不得超过该值，剩余 `PENDING` 实例按展开键（expansion key）字典序依次派发，任一在途实例进入 `SUCCEEDED`、`PAUSED` 或 `FALLBACK_TRIGGERED` 后立即补位；`serial = true` 等价于 `parallelism = 1`，省略 `parallelism` 时保持无界并发。
+`dynamic_worker` 的唯一语法是 `workers = list(object)`：`workers` 是列表/元组表达式（静态 `[{ ... }, { ... }]` 或 `[for ... : { ... }]`），每个元素就是一份完整的 `worker` 块体，用显式 `name` 命名，元素在列表中的**索引顺序**即派发顺序（绝不字典序）。Plan 期已知的列表逐元素解码并校验；引用 Apply 期才确定的未知值（如 `worker.<name>.result`）时保留表达式，延迟到 Apply 期按同一索引顺序求值。`parallelism`（正整数）在 `RunActor` 派发期强制执行：同一 `dynamic_worker` 下 `QUEUED_SLOT`、`RUNNING`、`WAITING_HUMAN` 状态的展开实例总数不得超过该值，剩余 `PENDING` 实例按 `workers` 列表索引顺序依次派发，任一在途实例进入 `SUCCEEDED`、`PAUSED` 或 `FALLBACK_TRIGGERED` 后立即补位；省略 `parallelism` 时保持无界并发。零实例（`workers = []`）不生成节点与分支，`RunActor` 立即以 `SUCCEEDED` 收敛。
+
+块级只允许 `workers`、`parallelism` 与 `golden` 元属性（`golden.MetaAttributeNames`），唯一允许的嵌套块是元嵌套块（`golden.MetaNestedBlockNames`，即 `precondition`）。`serial`、`dynamic "worker"`、`iterator`、`content`、`content_template`、`for_each` 均已移除，固定文案为：
+
+- `<scope> no longer supports serial; declare workers = list(object) with parallelism instead`
+- `<scope> no longer supports "for_each"; declare workers = [for ... : { ... }] instead`（`iterator` 同文案）
+- `<scope> no longer supports "content"; every workers element is the worker body`（`content_template` 同文案）
+- `<scope> no longer supports dynamic "worker" blocks; declare workers = [for ... : { ... }] instead`
+
+`workers` 取值校验：缺失 → `<scope> workers is required`；`null` → `<scope> workers must not be null`；原始类型 / `map` / `set` → `<scope> workers must be a list of objects; use [...] or [for ... : { ... }]`；元素非对象 → `<scope> workers element %d must be an object`；`name` 缺失 / 空 / 重复 → `worker %q name is required`（元素未命名时 `<scope> workers element %d must declare a name`）、`<scope> workers element %d name must not be empty`、`<scope> declares duplicate worker name %q`。
+
+每个元素字段与顶层 `worker` 块 1:1 对齐，但结构化成员一律是 OBJECT（或对象列表）而非嵌套块：`artifacts`、`imports`、`retry`、`qc` 为 object（`qc.gatekeepers` 为对象列表、`qc.criteria` 为 `map(string)`），`fallbacks` 为对象列表，`tool_uses` 为 `map(object)`；未知键一律报错。`upstream` 必填且复用顶层 `worker` 的引用语义（禁止引用整个 `dynamic_worker.<name>`）。
+
+`sandbox` / `harness`：省略或 `null` 时取模块内唯一默认块；模块内 0 个候选 → `worker %q sandbox is required`，≥2 个候选未显式声明 → `worker %q must declare sandbox explicitly: the module declares %d sandbox blocks`（`harness` 同构）。`model_provider` 省略时取模块内唯一默认块，显式 `model_provider = null` 表示不使用（与顶层 `worker` 一致）。
+
+`artifact("name")` / `import_artifact.<name>` 局部值仍在本元素作用域内解析（`system_prompt`、`prompt`、`qc.criteria` 等），故 `${artifact("summary").path}` 照旧生效；跨元素同名 `artifact` / `import_artifact` 必须一致，否则报 `<scope> declares conflicting artifact %q across workers elements`。
 
 ```hcl
 dynamic_worker "verify_notifications" {
   parallelism = 4
-  serial      = false
 
-  dynamic "worker" {
-    for_each = jsondecodewithtype(
+  workers = [
+    for check_key, check_value in jsondecodewithtype(
       worker.discover.result,
       object({ checks = map(string) })
-    ).checks
-    iterator = check
-
-    content {
+    ).checks : {
+      name          = check_key
       upstream      = worker.discover
       model         = var.model
-      system_prompt = "完成单项邮件通知验证。"
-      prompt        = "验证 ${check.key} 满足：${check.value}。"
+      system_prompt = "完成单项邮件通知验证，输出 ${artifact(\"report\").path}。"
+      prompt        = "验证 ${check_key} 满足：${check_value}。"
 
-      qc {
-        gatekeeper "test" {
-          command = ["go", "test", "./..."]
-        }
+      artifacts = {
+        report = { type = "file", path = "report.md", description = "验证报告", required = true }
+      }
+
+      qc = {
+        max_qc_rounds = 2
+        gatekeepers   = [{ name = "test", command = ["go", "test", "./..."] }]
+        criteria      = { coverage = "覆盖全部断言" }
       }
     }
-  }
+  ]
 }
 ```
+
+对外只读暴露 `dynamic_worker.<name>.workers`（`map`，键为元素 `name`）与 `.work_branches`（`list`，索引顺序），二者在 Plan 期均为 unknown，Apply 期确定后供 `merge.sources` 等下游按列表顺序消费。
 
 #### 5) `merge "<name>"`
 
@@ -377,7 +395,7 @@ dynamic_worker "verify_notifications" {
 
 `sources` 与 `upstream` 统一为**代码产出块引用**（不再接受分支名字符串）：可写单个 `dynamic_worker` 块引用，或由 `worker` / `merge` / `dynamic_worker` 块引用组成的非空 `list` / `tuple` / `set`；Apply 期未知值（如 `values(worker.matrix)`、`concat(...)`、module 输出）会延迟到 Apply 期展开。
 
-- 顺序语义：`sources` 按声明顺序展开；`dynamic_worker` 元素按其冻结的 `dynamic_keys` 顺序逐实例展开为各自的 `work_branch`；`dynamic_worker` 零实例时立即在 `BaseSHA` 收敛（0 次 `EnqueueCandidate`）。
+- 顺序语义：`sources` 按声明顺序展开；`dynamic_worker` 元素按其 `workers` 列表索引顺序逐实例展开为各自的 `work_branch`；`dynamic_worker` 零实例时立即在 `BaseSHA` 收敛（0 次 `EnqueueCandidate`）。
 - 流式语义：每个候选完成即刻单独入队，绝不等待兄弟实例，也不等待仅出现在 `sources` 中的非 `upstream` 候选。
 - Plan 期拒绝：`null`、空列表 `[]`、裸字符串、字符串列表（`dynamic_worker.x.work_branches`、`[worker.a.work_branch]`）→ `merge %q sources must reference worker, dynamic_worker, or merge blocks directly, not branch strings`。
 - 仓库一致性：`upstream` 与任一已知 `sources` 元素的 `.url` 不同 → `merge %q references multiple distinct source repositories`；`upstream` 内部冲突仍沿用既有 `merge %q upstream references multiple distinct source repositories`。

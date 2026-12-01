@@ -2,8 +2,10 @@ package planner_test
 
 import (
 	"context"
+	"math/big"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
@@ -208,15 +210,14 @@ worker "after_local" {
 
 dynamic_worker "verify" {
   parallelism = 2
-  dynamic "worker" {
-    for_each = jsondecodewithtype(worker.plan_step.result, object({ checks = map(string) })).checks
-    iterator = item
-    content {
-      upstream  = worker.plan_step
+  workers = [
+    for key, prompt in jsondecodewithtype(worker.plan_step.result, object({ checks = map(string) })).checks : {
+      name          = key
+      upstream      = worker.plan_step
       model         = "gpt-5"
-      system_prompt = "Verify ${item.key}: ${item.value}"
+      system_prompt = "Verify ${key}: ${prompt}"
     }
-  }
+  ]
 }
 
 merge "integrate" {
@@ -498,16 +499,15 @@ worker "deferred_worker" {
 }
 
 dynamic_worker "sweep" {
-  dynamic "worker" {
-    for_each = jsondecodewithtype(worker.upstream.result, object({ checks = map(string) })).checks
-    iterator = item
-    content {
-      upstream  = worker.upstream
+  workers = [
+    for key, check in jsondecodewithtype(worker.upstream.result, object({ checks = map(string) })).checks : {
+      name          = key
+      upstream      = worker.upstream
       model         = "gpt-5"
-      system_prompt = "Check ${item.key}"
+      system_prompt = "Check ${key}"
       prompt        = sensitive("inline-dynamic-secret")
     }
-  }
+  ]
 }
 
 module "child" {
@@ -813,4 +813,145 @@ merge "integrate" {
 	}
 	require.NotEqual(t, cty.NilVal, restoredSources)
 	assert.True(t, restoredSources.RawEquals(exportedSources), "merge.sources block reference list must round-trip unchanged")
+}
+
+func TestExportPlanDynamicWorkerWorkersListRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "main.sofa.hcl"), []byte(`source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "generate" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Generate slices."
+  prompt        = "Generate."
+}
+
+dynamic_worker "static_list" {
+  parallelism = 1
+
+  workers = [
+    {
+      name          = "10-tenth"
+      upstream      = worker.generate
+      model         = "gpt-5"
+      system_prompt = "Ten"
+    },
+    {
+      name          = "2-second"
+      upstream      = worker.generate
+      model         = "gpt-5"
+      system_prompt = "Two"
+    },
+  ]
+}
+
+dynamic_worker "deferred_list" {
+  workers = [
+    for key in jsondecode(worker.generate.work_branch) : {
+      name          = key
+      upstream      = worker.generate
+      model         = "gpt-5"
+      system_prompt = "Deferred ${key}"
+    }
+  ]
+}
+`), 0o600))
+
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{
+		Context:   context.Background(),
+		Directory: rootDir,
+	})
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	require.NoError(t, cfg.RunPlan())
+
+	exported, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+
+	byAddr := make(map[string]plan.NodeSpec)
+	for _, n := range exported.Nodes() {
+		byAddr[n.Address] = n
+	}
+
+	staticCfg, ok := byAddr["dynamic_worker.static_list"]
+	require.True(t, ok, "dynamic_worker.static_list must be exported")
+	assert.Equal(t, []string{"name", "parallelism", "workers", "workers_expr"}, sortedAttrNames(staticCfg.Config),
+		"the .sofaplan config must carry only the workers list grammar")
+	assert.Equal(t, "static_list", staticCfg.Config.GetAttr("name").AsString())
+	assert.Equal(t, int64(1), mustInt(t, staticCfg.Config.GetAttr("parallelism")))
+
+	staticWorkers := staticCfg.Config.GetAttr("workers")
+	require.True(t, staticWorkers.IsKnown(), "a fully static workers list must be known at plan time")
+	require.Equal(t, 2, staticWorkers.LengthInt())
+	names := make([]string, 0, 2)
+	for it := staticWorkers.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		names = append(names, elem.GetAttr("name").AsString())
+	}
+	assert.Equal(t, []string{"10-tenth", "2-second"}, names,
+		"workers must keep declaration (index) order, not lexical order")
+	staticExpr := staticCfg.Config.GetAttr("workers_expr").AsString()
+	assert.Contains(t, staticExpr, `"10-tenth"`)
+	assert.Contains(t, staticExpr, `"2-second"`)
+
+	deferredCfg, ok := byAddr["dynamic_worker.deferred_list"]
+	require.True(t, ok, "dynamic_worker.deferred_list must be exported")
+	assert.False(t, deferredCfg.Config.GetAttr("workers").IsKnown(),
+		"a workers list built from Apply-time values must stay unknown at plan time")
+	assert.Contains(t, deferredCfg.Config.GetAttr("workers_expr").AsString(), "for key in")
+
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	restoredByAddr := make(map[string]plan.NodeSpec)
+	for _, n := range restored.Nodes() {
+		restoredByAddr[n.Address] = n
+	}
+	restoredStatic, ok := restoredByAddr["dynamic_worker.static_list"]
+	require.True(t, ok)
+	assert.True(t, restoredStatic.Config.RawEquals(staticCfg.Config),
+		"static workers + workers_expr must round-trip through .sofaplan unchanged")
+	restoredDeferred, ok := restoredByAddr["dynamic_worker.deferred_list"]
+	require.True(t, ok)
+	assert.True(t, restoredDeferred.Config.RawEquals(deferredCfg.Config),
+		"deferred workers_expr must round-trip through .sofaplan unchanged")
+
+	displayed, err := plan.Display(restored)
+	require.NoError(t, err)
+	assert.NotContains(t, displayed, "workers_expr", "display must drop the internal workers_expr view")
+	assert.Contains(t, displayed, `"2-second"`)
+}
+
+func sortedAttrNames(val cty.Value) []string {
+	names := make([]string, 0, len(val.Type().AttributeTypes()))
+	for name := range val.Type().AttributeTypes() {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func mustInt(t *testing.T, val cty.Value) int64 {
+	t.Helper()
+	require.True(t, val.IsKnown() && !val.IsNull(), "expected a known number")
+	out, acc := val.AsBigFloat().Int64()
+	require.Equal(t, big.Exact, acc)
+	return out
 }

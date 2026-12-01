@@ -60,28 +60,26 @@ worker "discover" {
 
 dynamic_worker "verify_notifications" {
   parallelism = 4
-  serial      = false
 
-  dynamic "worker" {
-    for_each = jsondecodewithtype(
+  workers = [
+    for key, check in jsondecodewithtype(
       worker.discover.result,
       object({ checks = map(object({ rule = string })) })
-    ).checks
-    iterator = check
-
-    content {
-      upstream  = worker.discover
+    ).checks : {
+      name          = key
+      upstream      = worker.discover
       model         = var.model
       system_prompt = "Verify single notification check."
-      prompt        = "Verify ${check.key}: ${check.value.rule}"
+      prompt        = "Verify ${key}: ${check.rule}"
 
-      qc {
-        gatekeeper "test" {
+      qc = {
+        gatekeepers = [{
+          name    = "test"
           command = ["go", "test", "./..."]
-        }
+        }]
       }
     }
-  }
+  ]
 }
 
 merge "integrate" {
@@ -170,8 +168,11 @@ output "final_branch" {
 	require.NotNil(t, postBlock)
 
 	dynCfg := dynBlock.DynamicWorkerConfig()
-	require.Equal(t, "https://github.com/example/sofa.git", dynCfg.Content.SourceURL)
-	require.NotEmpty(t, dynCfg.ContentTemplate)
+	// The workers list is generated from worker.discover.result, which is unknown until
+	// apply, so the plan keeps the expression and defers element decoding.
+	require.Empty(t, dynCfg.Items)
+	require.NotEmpty(t, dynCfg.WorkersExpr)
+	require.Equal(t, "sandbox.go_env", dynCfg.Inherited.Sandbox.GetAttr("address").AsString())
 
 	mergeCfg := mergeBlock.MergeConfig()
 	require.Equal(t, "https://github.com/example/sofa.git", mergeCfg.SourceURL)
@@ -190,15 +191,12 @@ source "project" {
 }
 
 dynamic_worker "verify" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    iterator = check
-    content {
-      upstream  = { source = source.project, ref = "main" }
-      model         = "gpt-5"
-      system_prompt = "Verify ${check.key}"
-    }
-  }
+  workers = [{
+    name          = "a"
+    upstream      = { source = source.project, ref = "main" }
+    model         = "gpt-5"
+    system_prompt = "Verify a"
+  }]
 }
 `
 	// 0 sandboxes fails.
@@ -207,10 +205,9 @@ dynamic_worker "verify" {
 harness "local" {}
 `+baseDynamic)
 	cfg0 := newTestPlanner(t, dir0, nil)
-	loaded0, diags0, err := config.LoadDirectoryContext(context.Background(), dir0)
-	require.NoError(t, err)
-	require.False(t, diags0.HasErrors())
-	require.Error(t, cfg0.Init(loaded0.Blocks))
+	initPlanner(t, cfg0, dir0)
+	// Singleton inheritance is resolved per workers element, so it fails during Plan.
+	require.Error(t, cfg0.RunPlan())
 
 	// 2 sandboxes without explicit sandbox fails.
 	dir2 := t.TempDir()
@@ -226,10 +223,8 @@ sandbox "b" {
 harness "local" {}
 `+baseDynamic)
 	cfg2 := newTestPlanner(t, dir2, nil)
-	loaded2, diags2, err := config.LoadDirectoryContext(context.Background(), dir2)
-	require.NoError(t, err)
-	require.False(t, diags2.HasErrors(), diags2.Error())
-	require.Error(t, cfg2.Init(loaded2.Blocks))
+	initPlanner(t, cfg2, dir2)
+	require.Error(t, cfg2.RunPlan())
 
 	// 0 harnesses fails.
 	dirNoHarness := t.TempDir()
@@ -240,10 +235,8 @@ sandbox "a" {
 }
 `+baseDynamic)
 	cfgNH := newTestPlanner(t, dirNoHarness, nil)
-	loadedNH, diagsNH, err := config.LoadDirectoryContext(context.Background(), dirNoHarness)
-	require.NoError(t, err)
-	require.False(t, diagsNH.HasErrors(), diagsNH.Error())
-	require.Error(t, cfgNH.Init(loadedNH.Blocks))
+	initPlanner(t, cfgNH, dirNoHarness)
+	require.Error(t, cfgNH.RunPlan())
 
 	// 2 model_providers without explicit model_provider fails.
 	dir2MP := t.TempDir()
@@ -263,10 +256,8 @@ model_provider "p2" {
 }
 `+baseDynamic)
 	cfg2MP := newTestPlanner(t, dir2MP, nil)
-	loaded2MP, diags2MP, err := config.LoadDirectoryContext(context.Background(), dir2MP)
-	require.NoError(t, err)
-	require.False(t, diags2MP.HasErrors(), diags2MP.Error())
-	require.Error(t, cfg2MP.Init(loaded2MP.Blocks))
+	initPlanner(t, cfg2MP, dir2MP)
+	require.Error(t, cfg2MP.RunPlan())
 
 	// Explicit model_provider = null inside content exempts singleton model_provider injection.
 	dirNullMP := t.TempDir()
@@ -287,25 +278,24 @@ model_provider "openai" {
 }
 
 dynamic_worker "verify" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    iterator = check
-    content {
-      upstream   = { source = source.project, ref = "main" }
-      model_provider = null
-      model          = "gpt-5"
-      system_prompt  = "Verify ${check.key}"
-    }
-  }
+  workers = [{
+    name           = "a"
+    upstream       = { source = source.project, ref = "main" }
+    model_provider = null
+    model          = "gpt-5"
+    system_prompt  = "Verify a"
+  }]
 }
 `)
 	cfgNull := newTestPlanner(t, dirNullMP, nil)
 	initPlanner(t, cfgNull, dirNullMP)
 	require.NoError(t, cfgNull.RunPlan())
 	for _, b := range golden.Blocks[*workerspec.DynamicWorkerBlock](cfgNull) {
-		require.True(t, b.DynamicWorkerConfig().Content.ModelProvider.IsNull())
-		require.Equal(t, "sandbox.a", b.DynamicWorkerConfig().Content.Sandbox.GetAttr("address").AsString())
-		require.Equal(t, "harness.local", b.DynamicWorkerConfig().Content.Harness.GetAttr("address").AsString())
+		items := b.DynamicWorkerConfig().Items
+		require.Len(t, items, 1)
+		require.True(t, items[0].Config.ModelProvider.IsNull())
+		require.Equal(t, "sandbox.a", items[0].Config.Sandbox.GetAttr("address").AsString())
+		require.Equal(t, "harness.local", items[0].Config.Harness.GetAttr("address").AsString())
 	}
 }
 
@@ -367,27 +357,28 @@ worker "producer" {
 }
 
 dynamic_worker "verify" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    iterator = check
-    content {
-      upstream  = { source = source.project, ref = "main" }
-      model         = "gpt-5"
-      system_prompt = "sys ${artifact("report").path} ${import_artifact.spec.path}"
-      prompt        = "write ${artifact("report").path} ${import_artifact.spec.path}"
+  workers = [{
+    name          = "a"
+    upstream      = { source = source.project, ref = "main" }
+    model         = "gpt-5"
+    system_prompt = "sys ${artifact("report").path} ${import_artifact.spec.path}"
+    prompt        = "write ${artifact("report").path} ${import_artifact.spec.path}"
 
-      import_artifact "spec" {
+    imports = {
+      spec = {
         desc    = "spec"
         sources = [worker.producer.artifact.spec]
       }
+    }
 
-      artifact "report" {
+    artifacts = {
+      report = {
         type        = "file"
         path        = "summary.md"
         description = "report"
       }
     }
-  }
+  }]
 }
 `)
 			cfg := newTestPlanner(t, dir, nil)
@@ -396,7 +387,7 @@ dynamic_worker "verify" {
 
 			blocks := golden.Blocks[*workerspec.DynamicWorkerBlock](cfg)
 			require.Len(t, blocks, 1)
-			content := blocks[0].DynamicWorkerConfig().Content
+			content := blocks[0].DynamicWorkerConfig().Items[0].Config
 			require.Equal(t, "write "+tt.wantPath+" "+tt.wantImport, content.Prompt.AsString())
 			require.Equal(t, "sys "+tt.wantPath+" "+tt.wantImport, content.SystemPrompt.AsString())
 			require.Contains(t, content.Imports, "spec")
@@ -547,29 +538,25 @@ worker "unrelated" {
 }
 
 dynamic_worker "verify" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    iterator = check
-    content {
-      upstream  = worker.discover
-      model         = "gpt-5"
-      system_prompt = "verify ${check.key}"
+  workers = [{
+    name          = "a"
+    upstream      = worker.discover
+    model         = "gpt-5"
+    system_prompt = "verify a"
 
-      qc {
-        dynamic "gatekeeper" {
-          for_each = toset(["unit"])
-          content "unit" {
-            command = ["go", "test", "./..."]
-          }
-        }
-      }
-
-      fallback "rework" {
-        on     = ["gatekeeper_exhausted"]
-        target = worker.discover
-      }
+    qc = {
+      gatekeepers = [{
+        name    = "unit"
+        command = ["go", "test", "./..."]
+      }]
     }
-  }
+
+    fallbacks = [{
+      name   = "rework"
+      on     = ["gatekeeper_exhausted"]
+      target = worker.discover
+    }]
+  }]
 }
 
 merge "integrate" {
@@ -648,19 +635,18 @@ worker "unrelated" {
   system_prompt = "unrelated"
 }
 dynamic_worker "verify" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    iterator = check
-    content {
-      upstream  = worker.discover
-      model         = "gpt-5"
-      system_prompt = "verify ${check.key}"
-      fallback "rework" {
-        on     = ["gatekeeper_exhausted"]
-        target = worker.unrelated
-      }
-    }
-  }
+  workers = [{
+    name          = "a"
+    upstream      = worker.discover
+    model         = "gpt-5"
+    system_prompt = "verify a"
+
+    fallbacks = [{
+      name   = "rework"
+      on     = ["gatekeeper_exhausted"]
+      target = worker.unrelated
+    }]
+  }]
 }
 `)
 	badFBCfg := newTestPlanner(t, badFBDir, nil)
@@ -699,22 +685,20 @@ worker "verify" {
 }
 
 dynamic_worker "verify" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    iterator = check
+  workers = [{
+    name          = "a"
+    upstream      = worker.verify
+    model         = "gpt-5"
+    system_prompt = "verify a"
+    prompt        = "Read ${import_artifact.spec.path}"
 
-    content {
-      upstream  = worker.verify
-      model         = "gpt-5"
-      system_prompt = "verify ${check.key}"
-      prompt        = "Read ${import_artifact.spec.path}"
-
-      import_artifact "spec" {
+    imports = {
+      spec = {
         desc    = "spec from static worker with same name"
         sources = [worker.verify.artifact.spec]
       }
     }
-  }
+  }]
 }
 
 merge "integrate" {

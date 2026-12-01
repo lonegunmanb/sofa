@@ -19,6 +19,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/project"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -131,12 +132,12 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	}, applyeval.WithBaseDir(extractDir))
 	require.NoError(t, err)
 
-	keys, elems, err := applyeval.EvalDynamicWorkerCollection(dynEvalCtx, dynNode)
+	items, err := applyeval.EvalDynamicWorkerList(dynEvalCtx, dynNode, workerspec.ResolveInheritedWorkerDefaults(dynEvalCtx), applyeval.WithPlan(planned))
 	require.NoError(t, err)
-	require.Equal(t, []string{"038-host-schema"}, keys)
+	require.Len(t, items, 1)
+	assert.Equal(t, "038-host-schema", items[0].Name)
 
-	workerCfg, err := applyeval.ProjectDynamicInstance(dynEvalCtx, dynNode, "038-host-schema", elems["038-host-schema"], applyeval.WithPlan(planned))
-	require.NoError(t, err)
+	workerCfg := items[0].Config
 
 	assert.Equal(t, "sofa/work/run-1/plan_slices", workerCfg.UpstreamRef)
 	assert.Equal(t, "sandbox.go_dev", workerCfg.Sandbox.GetAttr("address").AsString())

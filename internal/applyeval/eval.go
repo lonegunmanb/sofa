@@ -91,218 +91,127 @@ func EvalReadyWorker(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOptio
 	return mat, nil
 }
 
-// EvalDynamicWorkerKeys evaluates dynamic_worker.for_each and returns sorted expansion keys.
-// Empty collections return []string{} with nil error; null collections/elements and invalid types fail.
-func EvalDynamicWorkerKeys(ctx *hcl.EvalContext, node plan.NodeSpec) ([]string, error) {
-	keys, _, err := EvalDynamicWorkerCollection(ctx, node)
-	return keys, err
-}
-
-// EvalDynamicWorkerCollection evaluates dynamic_worker.for_each and returns deterministically
-// sorted keys alongside each key's element value (preserving sensitivity marks).
-func EvalDynamicWorkerCollection(ctx *hcl.EvalContext, node plan.NodeSpec) ([]string, map[string]cty.Value, error) {
-	if node.Kind != "dynamic_worker" {
-		return nil, nil, fmt.Errorf("applyeval: expected dynamic_worker node, got %q (%s)", node.Kind, node.Address)
-	}
-	if ctx == nil {
-		return nil, nil, fmt.Errorf("applyeval: eval context is nil")
-	}
-
-	var forEachVal cty.Value
-	forEachExpr := strings.TrimSpace(readStringAttr(node.Config, "for_each_expr"))
-	if forEachExpr != "" {
-		expr, diags := hclsyntax.ParseExpression([]byte(forEachExpr), node.Address+".for_each", hcl.InitialPos)
-		if diags.HasErrors() {
-			return nil, nil, fmt.Errorf("%s for_each: %w", node.Address, diags)
-		}
-		val, evalDiags := expr.Value(ctx)
-		if evalDiags.HasErrors() {
-			return nil, nil, fmt.Errorf("%s for_each: %w", node.Address, evalDiags)
-		}
-		forEachVal = val
-	} else if hasAttr(node.Config, "for_each") {
-		forEachVal = node.Config.GetAttr("for_each")
-	} else {
-		return nil, nil, fmt.Errorf("%s dynamic_worker missing for_each", node.Address)
-	}
-
-	return extractForEachCollection(forEachVal, node.Address)
-}
-
-func extractForEachCollection(forEachVal cty.Value, scope string) ([]string, map[string]cty.Value, error) {
-	if forEachVal == cty.NilVal {
-		return nil, nil, fmt.Errorf("%s for_each must not be null", scope)
-	}
-	_, outerMarks := forEachVal.Unmark()
-	unmarked, _ := forEachVal.UnmarkDeep()
-	if unmarked.IsNull() {
-		return nil, nil, fmt.Errorf("%s for_each must not be null", scope)
-	}
-	if !unmarked.IsWhollyKnown() {
-		return nil, nil, fmt.Errorf("%s for_each must be wholly known during apply", scope)
-	}
-
-	t := unmarked.Type()
-	switch {
-	case t.IsMapType(), t.IsObjectType():
-		keys := make([]string, 0, unmarked.LengthInt())
-		elems := make(map[string]cty.Value, unmarked.LengthInt())
-		for k := range unmarked.AsValueMap() {
-			keys = append(keys, k)
-			if t.IsMapType() {
-				elems[k] = forEachVal.Index(cty.StringVal(k))
-			} else {
-				elems[k] = forEachVal.GetAttr(k)
-			}
-		}
-		slices.Sort(keys)
-		return keys, elems, nil
-
-	case t.IsSetType():
-		if !t.ElementType().Equals(cty.String) {
-			return nil, nil, fmt.Errorf("%s for_each must be a map, object, or set of strings", scope)
-		}
-		keys := make([]string, 0, unmarked.LengthInt())
-		elems := make(map[string]cty.Value, unmarked.LengthInt())
-		for it := forEachVal.ElementIterator(); it.Next(); {
-			_, elem := it.Element()
-			unmarkedElem, _ := elem.UnmarkDeep()
-			if unmarkedElem.IsNull() {
-				return nil, nil, fmt.Errorf("%s for_each set must not contain null elements", scope)
-			}
-			k := unmarkedElem.AsString()
-			keys = append(keys, k)
-			elems[k] = elem.WithMarks(outerMarks)
-		}
-		slices.Sort(keys)
-		return keys, elems, nil
-
-	default:
-		return nil, nil, fmt.Errorf("%s for_each must be a map, object, or set of strings, got %s", scope, t.FriendlyName())
-	}
-}
-
-// ProjectDynamicInstance binds the dynamic_worker iterator for key (preserving elemVal
-// sensitivity marks) and materializes ContentTemplate into a wholly-known workerspec.Config.
-func ProjectDynamicInstance(
+// EvalDynamicWorkerList evaluates a dynamic_worker workers list and returns the decoded
+// elements in list index order. An empty list yields zero items and no error.
+func EvalDynamicWorkerList(
 	ctx *hcl.EvalContext,
 	node plan.NodeSpec,
-	key string,
-	elemVal cty.Value,
+	defaults workerspec.InheritedWorkerDefaults,
 	opts ...EvalOption,
-) (workerspec.Config, error) {
+) ([]workerspec.NamedWorkerItem, error) {
 	if node.Kind != "dynamic_worker" {
-		return workerspec.Config{}, fmt.Errorf("applyeval: expected dynamic_worker node, got %q (%s)", node.Kind, node.Address)
+		return nil, fmt.Errorf("applyeval: expected dynamic_worker node, got %q (%s)", node.Kind, node.Address)
 	}
 	if ctx == nil {
-		return workerspec.Config{}, fmt.Errorf("applyeval: eval context is nil")
+		return nil, fmt.Errorf("applyeval: eval context is nil")
 	}
 	evalOpts := resolveEvalOptions(nil, opts)
+	expr, err := dynamicWorkerListExpr(node)
+	if err != nil {
+		return nil, err
+	}
+	if defaults.Ctx == nil {
+		defaults = defaults.WithContext(ctx)
+	}
+	items, _, err := workerspec.EvalWorkerList(ctx, expr, defaults, node.Address)
+	if err != nil {
+		return nil, err
+	}
+	for i := range items {
+		mat, mErr := materializeDynamicWorkerItem(ctx, node, items[i], evalOpts)
+		if mErr != nil {
+			return nil, mErr
+		}
+		items[i].Config = mat
+	}
+	return items, nil
+}
 
-	if elemVal == cty.NilVal {
-		keys, elems, err := EvalDynamicWorkerCollection(ctx, node)
-		if err != nil {
+// workerObjectValueIsKnown reports whether a workers element was fully evaluated, which
+// makes its decoded config authoritative at apply time.
+func workerObjectValueIsKnown(val cty.Value) bool {
+	if val == cty.NilVal {
+		return false
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() {
+		return false
+	}
+	return unmarked.IsWhollyKnown()
+}
+
+// staticValueExpr exposes an already-evaluated cty value as an hcl.Expression so a plan
+// archive that stored the workers value can be re-decoded without re-parsing source.
+type staticValueExpr struct {
+	val cty.Value
+	rng hcl.Range
+}
+
+func (e staticValueExpr) Value(*hcl.EvalContext) (cty.Value, hcl.Diagnostics) { return e.val, nil }
+func (e staticValueExpr) Range() hcl.Range                                    { return e.rng }
+func (e staticValueExpr) StartRange() hcl.Range                               { return e.rng }
+func (e staticValueExpr) Variables() []hcl.Traversal                          { return nil }
+
+func dynamicWorkerListExpr(node plan.NodeSpec) (hcl.Expression, error) {
+	if raw := strings.TrimSpace(readStringAttr(node.Config, "workers_expr")); raw != "" {
+		expr, diags := hclsyntax.ParseExpression([]byte(raw), node.Address+".workers", hcl.InitialPos)
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("%s workers: %w", node.Address, diags)
+		}
+		return expr, nil
+	}
+	if !hasAttr(node.Config, "workers") {
+		return nil, fmt.Errorf("%s dynamic_worker missing workers", node.Address)
+	}
+	return staticValueExpr{
+		val: node.Config.GetAttr("workers"),
+		rng: hcl.Range{Filename: node.Address},
+	}, nil
+}
+
+func materializeDynamicWorkerItem(
+	ctx *hcl.EvalContext,
+	node plan.NodeSpec,
+	item workerspec.NamedWorkerItem,
+	evalOpts evalOptions,
+) (workerspec.Config, error) {
+	scope := fmt.Sprintf("%s[%s]", node.Address, item.Name)
+	cfg := item.Config
+	// A wholly known element object was already decoded by the same value-based worker
+	// decoder that re-binds every leaf, so it keeps sensitivity marks and all object-form
+	// members. Re-decoding the deferred template would drop those marks.
+	var deferredExpr string
+	if !workerObjectValueIsKnown(item.Value) {
+		deferredExpr = strings.TrimSpace(cfg.DeferredExpression)
+	}
+
+	if deferredExpr == "" {
+		if err := validateMaterializedWorker(&cfg, scope); err != nil {
 			return workerspec.Config{}, err
 		}
-		found := false
-		for _, k := range keys {
-			if k == key {
-				elemVal = elems[k]
-				found = true
-				break
-			}
+		if cfg.SourceURL == "" {
+			cfg.SourceURL = resolveApplySourceURL(ctx, evalOpts, node, "")
 		}
-		if !found {
-			return workerspec.Config{}, fmt.Errorf("%s key %q not present in for_each collection", node.Address, key)
-		}
+		return cfg, nil
 	}
 
-	iteratorName := strings.TrimSpace(readStringAttr(node.Config, "iterator"))
-	if iteratorName == "" {
-		iteratorName = "worker"
-	}
-
-	if !hasAttr(node.Config, "content") {
-		return workerspec.Config{}, fmt.Errorf("%s missing content configuration", node.Address)
-	}
-	contentVal := node.Config.GetAttr("content")
-	baseCfg, err := decodeWorkerConfigFromPlanVal(contentVal, fmt.Sprintf("%s[%s]", node.Address, key))
+	hostSandbox := workerspec.SandboxRuntimeIsHost(cfg.Sandbox)
+	workerCtx := attachWorkerLocals(withNodeEachContext(ctx, node), scope, cfg.Artifacts, cfg.Imports, hostSandbox)
+	evaluated, err := evalHCLObjectExpression(deferredExpr, workerCtx, scope)
 	if err != nil {
 		return workerspec.Config{}, err
 	}
-
-	contentTemplate := strings.TrimSpace(readStringAttr(node.Config, "content_template"))
-	if contentTemplate == "" {
-		contentTemplate = strings.TrimSpace(baseCfg.DeferredExpression)
-	}
-
-	iterCtx, err := bindDynamicIteratorContext(ctx, iteratorName, key, elemVal, node.Address)
+	mat, err := decodeWorkerConfigFromDeferredObject(evaluated, cfg, scope)
 	if err != nil {
 		return workerspec.Config{}, err
 	}
-
-	instanceScope := fmt.Sprintf("%s[%s]", node.Address, key)
-	if contentTemplate == "" {
-		if err := validateMaterializedWorker(&baseCfg, instanceScope); err != nil {
-			return workerspec.Config{}, err
-		}
-		if baseCfg.SourceURL == "" {
-			baseCfg.SourceURL = resolveApplySourceURL(ctx, evalOpts, node, "")
-		}
-		return baseCfg, nil
-	}
-
-	hostSandbox := workerspec.SandboxRuntimeIsHost(baseCfg.Sandbox)
-	workerCtx := attachWorkerLocals(iterCtx, instanceScope, baseCfg.Artifacts, baseCfg.Imports, hostSandbox)
-	evaluated, err := evalHCLObjectExpression(contentTemplate, workerCtx, instanceScope)
-	if err != nil {
-		return workerspec.Config{}, err
-	}
-
-	mat, err := decodeWorkerConfigFromDeferredObject(evaluated, baseCfg, instanceScope)
-	if err != nil {
-		return workerspec.Config{}, err
-	}
-	if err := validateMaterializedWorker(&mat, instanceScope); err != nil {
+	if err := validateMaterializedWorker(&mat, scope); err != nil {
 		return workerspec.Config{}, err
 	}
 	if mat.SourceURL == "" {
 		mat.SourceURL = resolveApplySourceURL(ctx, evalOpts, node, "")
 	}
 	return mat, nil
-}
-
-func bindDynamicIteratorContext(
-	ctx *hcl.EvalContext,
-	iteratorName, key string,
-	elemVal cty.Value,
-	scope string,
-) (*hcl.EvalContext, error) {
-	child := ctx.NewChild()
-	child.Variables = make(map[string]cty.Value, 1)
-
-	if iteratorName == "worker" {
-		workerAttrs := make(map[string]cty.Value)
-		if ctx.Variables != nil {
-			if existing, ok := ctx.Variables["worker"]; ok && existing != cty.NilVal &&
-				!existing.IsNull() && existing.IsKnown() && existing.Type().IsObjectType() {
-				if existing.Type().HasAttribute("key") || existing.Type().HasAttribute("value") {
-					return nil, fmt.Errorf(`%s default iterator "worker" conflicts with static worker named "key" or "value"`, scope)
-				}
-				maps.Copy(workerAttrs, existing.AsValueMap())
-			}
-		}
-		workerAttrs["key"] = cty.StringVal(key)
-		workerAttrs["value"] = elemVal
-		child.Variables["worker"] = cty.ObjectVal(workerAttrs)
-		return child, nil
-	}
-
-	child.Variables[iteratorName] = cty.ObjectVal(map[string]cty.Value{
-		"key":   cty.StringVal(key),
-		"value": elemVal,
-	})
-	return child, nil
 }
 
 // EvalMergeBase evaluates a planned merge node's upstream, metadata, and sources.
@@ -438,7 +347,10 @@ func collectMergeSourceBranches(out []string, val cty.Value, scope string) ([]st
 	case vt.IsObjectType() || vt.IsMapType():
 		return collectMergeSourceElement(out, unmarked, scope)
 	case vt.IsListType(), vt.IsSetType(), vt.IsTupleType():
-		if !unmarked.IsWhollyKnown() {
+		// Element-level knownness decides whether the branches are known: a dynamic_worker
+		// reference carries Apply-time unknowns (such as per-instance URLs) that do not
+		// affect the branch list once that block has completed.
+		if !unmarked.IsKnown() {
 			return out, false, nil
 		}
 		for it := unmarked.ElementIterator(); it.Next(); {
@@ -465,7 +377,7 @@ func collectMergeSourceBranches(out []string, val cty.Value, scope string) ([]st
 func collectMergeSourceElement(out []string, val cty.Value, scope string) ([]string, bool, error) {
 	unmarked, _ := val.UnmarkDeep()
 	vt := unmarked.Type()
-	if vt == cty.DynamicPseudoType || !unmarked.IsWhollyKnown() {
+	if vt == cty.DynamicPseudoType || !unmarked.IsKnown() {
 		return out, false, nil
 	}
 	if !vt.IsObjectType() && !vt.IsMapType() {
@@ -535,7 +447,7 @@ func appendDynamicWorkerSourceBranches(out []string, val cty.Value, scope string
 func mergeSourceWorkBranch(val cty.Value, scope string) (string, bool, error) {
 	unmarked, _ := val.UnmarkDeep()
 	vt := unmarked.Type()
-	if vt == cty.DynamicPseudoType || !unmarked.IsWhollyKnown() {
+	if vt == cty.DynamicPseudoType || !unmarked.IsKnown() {
 		return "", false, nil
 	}
 	if !vt.IsObjectType() && !vt.IsMapType() {

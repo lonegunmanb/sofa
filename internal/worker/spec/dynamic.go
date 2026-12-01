@@ -2,76 +2,64 @@ package spec
 
 import (
 	"fmt"
-	"maps"
-	"strings"
 
 	"github.com/hashicorp/hcl/v2"
-	"github.com/hashicorp/hcl/v2/hclsyntax"
-	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/lonegunmanb/golden"
-	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 
 var (
 	dynamicWorkerAttributes = map[string]struct{}{
 		"parallelism": {},
-		"serial":      {},
+		"workers":     {},
 	}
-	dynamicWorkerNestedAttributes = map[string]struct{}{
-		"for_each": {},
-		"iterator": {},
-	}
-	reservedDynamicWorkerIterators = map[string]struct{}{
-		"var":             {},
-		"local":           {},
-		"variable":        {},
-		"locals":          {},
-		"output":          {},
-		"module":          {},
-		"source":          {},
-		"preserve":        {},
-		"sandbox":         {},
-		"harness":         {},
-		"model_provider":  {},
-		"mcp_server":      {},
-		"go_tool":         {},
-		"external_tool":   {},
-		"worker":          {},
-		"dynamic_worker":  {},
-		"merge":           {},
-		"path":            {},
-		"import_artifact": {},
-		"each":            {},
+	// dynamicWorkerRemovedAttributes keeps the pre-047 grammar diagnosable: the removed
+	// arguments are reported with an actionable message instead of a generic rejection.
+	dynamicWorkerRemovedAttributes = map[string]string{
+		"serial":           "serial",
+		"for_each":         "for_each",
+		"iterator":         "iterator",
+		"content":          "content",
+		"content_template": "content_template",
 	}
 )
 
+// DynamicConfig is the planned form of a dynamic_worker block.
 type DynamicConfig struct {
-	Name            string
-	Parallelism     *int
-	Serial          bool
-	ForEach         cty.Value
-	ForEachExpr     string
-	IteratorName    string
-	Content         Config
-	ContentTemplate string
+	Name        string
+	Parallelism *int
+	// Workers is the plan-time evaluated workers value. It may be unknown, in which case
+	// WorkersExpr is re-evaluated at apply time.
+	Workers     cty.Value
+	WorkersExpr string
+	Items       []NamedWorkerItem
+	Inherited   InheritedWorkerDefaults
 }
 
 func (c DynamicConfig) Clone() DynamicConfig {
 	cloned := c
 	if c.Parallelism != nil {
-		p := *c.Parallelism
-		cloned.Parallelism = &p
+		parallelism := *c.Parallelism
+		cloned.Parallelism = &parallelism
 	}
-	cloned.Content = c.Content.Clone()
+	if c.Items != nil {
+		cloned.Items = make([]NamedWorkerItem, len(c.Items))
+		for i, item := range c.Items {
+			cloned.Items[i] = NamedWorkerItem{
+				Name:   item.Name,
+				Config: item.Config.Clone(),
+				Value:  item.Value,
+				block:  item.block,
+			}
+		}
+	}
 	return cloned
 }
 
 type DynamicWorkerBlock struct {
 	*golden.BaseBlock
-	planned       DynamicConfig
-	virtualWorker *WorkerBlock
-	plannedValue  cty.Value
+	planned      DynamicConfig
+	plannedValue cty.Value
 }
 
 func (d *DynamicWorkerBlock) Type() string            { return "" }
@@ -92,7 +80,6 @@ func (d *DynamicWorkerBlock) Value() cty.Value {
 
 func (d *DynamicWorkerBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) error {
 	d.planned = DynamicConfig{}
-	d.virtualWorker = nil
 	d.plannedValue = cty.NilVal
 
 	if len(block.Labels) != 2 {
@@ -103,12 +90,7 @@ func (d *DynamicWorkerBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalCon
 	}
 	scope := fmt.Sprintf("dynamic_worker %q", d.Name())
 
-	dynBlock, err := validateDynamicWorkerSchema(block, scope)
-	if err != nil {
-		return err
-	}
-	contentBlock, err := validateDynamicWorkerNestedBlock(dynBlock, scope)
-	if err != nil {
+	if err := validateDynamicWorkerSchema(block, scope); err != nil {
 		return err
 	}
 
@@ -119,349 +101,189 @@ func (d *DynamicWorkerBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalCon
 	if parallelism != nil && *parallelism <= 0 {
 		return fail("%s parallelism must be positive", scope)
 	}
-	serial, err := optionalBool(block, baseCtx, "serial", false, scope)
-	if err != nil {
-		return err
+
+	workersAttr, ok := block.Attributes()["workers"]
+	if !ok {
+		return fail("%s workers is required", scope)
 	}
 
-	iteratorName, err := extractDynamicWorkerIterator(dynBlock, scope)
-	if err != nil {
-		return err
-	}
-
-	forEachAttr, hasForEach := dynBlock.Attributes()["for_each"]
-	if !hasForEach {
-		return fail(`%s dynamic "worker" requires for_each`, scope)
-	}
-	forEachVal, diags := forEachAttr.Expr.Value(baseCtx)
-	if diags.HasErrors() {
-		return diags
-	}
-	elemVal, err := deriveDynamicWorkerElementVal(forEachVal, scope)
-	if err != nil {
-		return err
-	}
-
-	childCtx, err := buildDynamicWorkerEvalContext(baseCtx, iteratorName, elemVal, scope)
-	if err != nil {
-		return err
-	}
-
-	virtualHclBlock := buildVirtualWorkerBlock(contentBlock, d.Name())
-	var cfg golden.Config
+	defaults := ResolveInheritedWorkerDefaults(baseCtx)
 	if d.BaseBlock != nil {
-		cfg = d.Config()
+		defaults.Cfg = d.Config()
 	}
-	virtualWorker := &WorkerBlock{
-		BaseBlock:      golden.NewBaseBlock(cfg, virtualHclBlock),
-		ownerBlockType: "dynamic_worker",
-	}
-	if err := virtualWorker.Decode(virtualHclBlock, childCtx); err != nil {
+	items, workersVal, err := EvalWorkerList(baseCtx, workersAttr.Expr, defaults, scope)
+	if err != nil {
 		return err
 	}
 
-	contentTemplate := virtualWorker.planned.DeferredExpression
-	if contentTemplate == "" {
-		contentTemplate, err = buildDeferredExpression(
-			virtualWorker.expandedBlock,
-			virtualWorker.planned.Imports,
-			virtualWorker.planned.Fallbacks,
-		)
-		if err != nil {
-			return err
-		}
-	}
-
-	d.virtualWorker = virtualWorker
 	d.planned = DynamicConfig{
-		Name:            d.Name(),
-		Parallelism:     parallelism,
-		Serial:          serial,
-		ForEach:         forEachVal,
-		ForEachExpr:     forEachAttr.ExprString(),
-		IteratorName:    iteratorName,
-		Content:         virtualWorker.WorkerConfig(),
-		ContentTemplate: contentTemplate,
+		Name:        d.Name(),
+		Parallelism: parallelism,
+		Workers:     workersVal,
+		WorkersExpr: workersAttr.ExprString(),
+		Items:       items,
+		Inherited:   defaults,
 	}
 	return nil
 }
 
 func (d *DynamicWorkerBlock) ExecuteDuringPlan() error {
-	if d.virtualWorker != nil && d.BaseBlock != nil && d.Config() != nil {
-		if reg, ok := d.Config().(ModuleRegistry); ok {
-			if err := d.virtualWorker.validateModuleToolsAndMCP(reg); err != nil {
-				return err
-			}
-			sourceURL, err := d.virtualWorker.resolveUpstreamSourceURL(reg)
-			if err != nil {
-				return err
-			}
-			d.planned.Content.SourceURL = sourceURL
-			d.virtualWorker.planned.SourceURL = sourceURL
+	var registry ModuleRegistry
+	if d.BaseBlock != nil {
+		if cfg := d.Config(); cfg != nil {
+			registry, _ = cfg.(ModuleRegistry)
+		}
+	}
 
-			if len(d.virtualWorker.planned.Fallbacks) > 0 {
-				targets := make([]string, len(d.virtualWorker.planned.Fallbacks))
-				for i, fb := range d.virtualWorker.planned.Fallbacks {
-					targets[i] = fb.Target
-				}
-				if err := reg.ValidateWorkerFallbackTargets(d.Address(), targets); err != nil {
-					return err
-				}
+	for i := range d.planned.Items {
+		item := &d.planned.Items[i]
+		if item.block == nil || registry == nil {
+			continue
+		}
+		if err := item.block.validateModuleToolsAndMCP(registry); err != nil {
+			return err
+		}
+		sourceURL, err := item.block.resolveUpstreamSourceURL(registry)
+		if err != nil {
+			return err
+		}
+		item.block.planned.SourceURL = sourceURL
+		item.Config = item.block.WorkerConfig()
+		if len(item.block.planned.Fallbacks) > 0 {
+			targets := make([]string, len(item.block.planned.Fallbacks))
+			for j, fallback := range item.block.planned.Fallbacks {
+				targets[j] = fallback.Target
+			}
+			if err := registry.ValidateWorkerFallbackTargets(d.Address(), targets); err != nil {
+				return err
 			}
 		}
 	}
 
-	plannedContentArtifactsType := cty.EmptyObject
-	if len(d.planned.Content.Artifacts) > 0 {
-		artAttrs := make(map[string]cty.Type, len(d.planned.Content.Artifacts))
-		for artName := range d.planned.Content.Artifacts {
-			artAttrs[artName] = artifactValueType
-		}
-		plannedContentArtifactsType = cty.Object(artAttrs)
-	}
-	itemAttrs := map[string]cty.Type{
-		"work_branch": cty.String,
-		"commit_sha":  cty.String,
-		"url":         cty.String,
-		"artifact":    plannedContentArtifactsType,
-	}
-	if d.virtualWorker != nil && d.virtualWorker.hasTerminatingTool() {
-		itemAttrs["result"] = cty.String
-	}
-	workerItemType := cty.Object(itemAttrs)
-
+	itemType := dynamicWorkerItemType(d.planned.Items, d.planned.Workers)
 	d.plannedValue = cty.ObjectVal(map[string]cty.Value{
 		"address":       cty.StringVal(d.Address()),
 		"kind":          cty.StringVal("dynamic_worker"),
 		"name":          cty.StringVal(d.Name()),
-		"workers":       cty.UnknownVal(cty.Map(workerItemType)),
+		"workers":       cty.UnknownVal(cty.Map(itemType)),
 		"work_branches": cty.UnknownVal(cty.List(cty.String)),
 	})
 	return nil
 }
 
-func validateDynamicWorkerSchema(block *golden.HclBlock, scope string) (*golden.HclBlock, error) {
+func validateDynamicWorkerSchema(block *golden.HclBlock, scope string) error {
 	for name := range block.Attributes() {
-		if _, ok := dynamicWorkerAttributes[name]; ok || golden.MetaAttributeNames.Contains(name) {
+		if _, ok := dynamicWorkerAttributes[name]; ok {
 			continue
 		}
-		return nil, fail("unsupported argument %q in dynamic_worker block", name)
+		if golden.MetaAttributeNames.Contains(name) {
+			continue
+		}
+		if removed, ok := dynamicWorkerRemovedAttributes[name]; ok {
+			switch removed {
+			case "serial":
+				return fail("%s no longer supports serial; declare workers = list(object) with parallelism instead", scope)
+			case "content", "content_template":
+				return fail("%s no longer supports %q; every workers element is the worker body", scope, removed)
+			default:
+				return fail("%s no longer supports %q; declare workers = [for ... : { ... }] instead", scope, removed)
+			}
+		}
+		return fail("unsupported argument %q in dynamic_worker block", name)
 	}
-	var dynBlocks []*golden.HclBlock
 	for _, nested := range block.NestedBlocks() {
-		switch nested.Type {
-		case "dynamic":
-			if len(nested.Labels) != 1 || nested.Labels[0] != "worker" {
-				return nil, fail(`%s only supports dynamic "worker" blocks`, scope)
+		if nested.Type == "dynamic" && len(nested.Labels) == 1 && nested.Labels[0] == "worker" {
+			return fail(`%s no longer supports dynamic "worker" blocks; declare workers = [for ... : { ... }] instead`, scope)
+		}
+		if golden.MetaNestedBlockNames.Contains(nested.Type) {
+			continue
+		}
+		return fail("unsupported block type %q in dynamic_worker block", nested.Type)
+	}
+	return nil
+}
+
+// dynamicWorkerItemType projects the runtime item type of dynamic_worker.<name>.workers.
+// When the plan decoded the elements the union of their declared artifacts is authoritative;
+// otherwise the type of the evaluated (and possibly unknown) workers value is inspected.
+func dynamicWorkerItemType(items []NamedWorkerItem, workers cty.Value) cty.Type {
+	artifactNames := map[string]struct{}{}
+	hasResult := false
+	for _, item := range items {
+		for name := range item.Config.Artifacts {
+			artifactNames[name] = struct{}{}
+		}
+		if item.block != nil && item.block.hasTerminatingTool() {
+			hasResult = true
+		}
+	}
+	if len(items) == 0 {
+		hints, resultHint, ok := dynamicWorkerTypeHints(workers)
+		if ok {
+			for name := range hints {
+				artifactNames[name] = struct{}{}
 			}
-			dynBlocks = append(dynBlocks, nested)
-		case "precondition":
-			continue
-		default:
-			return nil, fail("unsupported block type %q in dynamic_worker block", nested.Type)
+			hasResult = hasResult || resultHint
 		}
 	}
-	if len(dynBlocks) == 0 {
-		return nil, fail(`%s must declare a dynamic "worker" block`, scope)
+
+	artifactType := cty.EmptyObject
+	if len(artifactNames) > 0 {
+		attrs := make(map[string]cty.Type, len(artifactNames))
+		for name := range artifactNames {
+			attrs[name] = artifactValueType
+		}
+		artifactType = cty.Object(attrs)
 	}
-	if len(dynBlocks) > 1 {
-		return nil, fail(`%s supports at most one dynamic "worker" block`, scope)
+	itemAttrs := map[string]cty.Type{
+		"work_branch": cty.String,
+		"commit_sha":  cty.String,
+		"url":         cty.String,
+		"artifact":    artifactType,
 	}
-	return dynBlocks[0], nil
+	if hasResult {
+		itemAttrs["result"] = cty.String
+	}
+	return cty.Object(itemAttrs)
 }
 
-func validateDynamicWorkerNestedBlock(dynBlock *golden.HclBlock, scope string) (*golden.HclBlock, error) {
-	for name := range dynBlock.Attributes() {
-		if _, ok := dynamicWorkerNestedAttributes[name]; ok {
-			continue
-		}
-		return nil, fail(`unsupported argument %q in dynamic "worker" block`, name)
+// dynamicWorkerTypeHints derives artifact names and terminating-tool presence from the type
+// of the evaluated workers value, which stays known even when the list itself is deferred.
+func dynamicWorkerTypeHints(workers cty.Value) (map[string]struct{}, bool, bool) {
+	if workers == cty.NilVal {
+		return nil, false, false
 	}
-	var contentBlocks []*golden.HclBlock
-	for _, nested := range dynBlock.NestedBlocks() {
-		if nested.Type != "content" {
-			return nil, fail(`unsupported block type %q in dynamic "worker" block`, nested.Type)
-		}
-		if len(nested.Labels) != 0 {
-			return nil, fail(`%s dynamic "worker" content block must not have labels`, scope)
-		}
-		contentBlocks = append(contentBlocks, nested)
+	unmarked, _ := workers.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() {
+		return nil, false, false
 	}
-	if len(contentBlocks) == 0 {
-		return nil, fail(`%s dynamic "worker" must declare a content block`, scope)
-	}
-	if len(contentBlocks) > 1 {
-		return nil, fail(`%s dynamic "worker" supports at most one content block`, scope)
-	}
-	return contentBlocks[0], nil
-}
-
-func extractDynamicWorkerIterator(dynBlock *golden.HclBlock, scope string) (string, error) {
-	iterAttr, ok := dynBlock.Attributes()["iterator"]
-	if !ok {
-		return "worker", nil
-	}
-	traversal, diags := hcl.AbsTraversalForExpr(iterAttr.Expr)
-	if diags.HasErrors() || len(traversal) != 1 {
-		return "", fail("%s iterator must be a single unquoted identifier", scope)
-	}
-	candidate := strings.TrimSpace(traversal.RootName())
-	if !hclsyntax.ValidIdentifier(candidate) {
-		return "", fail("%s iterator %q is not a valid identifier", scope, candidate)
-	}
-	if _, reserved := reservedDynamicWorkerIterators[candidate]; reserved {
-		return "", fail("%s iterator %q conflicts with a reserved identifier", scope, candidate)
-	}
-	return candidate, nil
-}
-
-func deriveDynamicWorkerElementVal(forEachVal cty.Value, scope string) (cty.Value, error) {
-	unmarked, _ := forEachVal.UnmarkDeep()
-	if unmarked.IsNull() {
-		return cty.NilVal, fail("%s for_each must not be null", scope)
-	}
-	t := unmarked.Type()
+	var elementTypes []cty.Type
 	switch {
-	case t.IsMapType():
-		elemType := t.ElementType()
-		if elemType == cty.DynamicPseudoType {
-			if unmarked.IsKnown() && unmarked.LengthInt() == 0 {
-				return cty.UnknownVal(cty.String), nil
-			}
-			return cty.NilVal, fail("%s for_each map element type must be known", scope)
-		}
-		if err := corespec.ValidateType(elemType); err != nil {
-			return cty.NilVal, fail("%s for_each: %w", scope, err)
-		}
-		return cty.UnknownVal(elemType), nil
-	case t.IsSetType():
-		if !t.ElementType().Equals(cty.String) {
-			return cty.NilVal, fail("%s for_each must be a map, object, or set of strings", scope)
-		}
-		return cty.UnknownVal(cty.String), nil
-	case t.IsObjectType():
-		attrTypes := t.AttributeTypes()
-		if len(attrTypes) == 0 {
-			if unmarked.IsKnown() {
-				return cty.UnknownVal(cty.String), nil
-			}
-			return cty.DynamicVal, nil
-		}
-		var commonType cty.Type
-		homogeneous := true
-		for _, attrType := range attrTypes {
-			if attrType != cty.DynamicPseudoType && !attrType.HasDynamicTypes() {
-				if err := corespec.ValidateType(attrType); err != nil {
-					return cty.NilVal, fail("%s for_each: %w", scope, err)
-				}
-			} else if hasCapsuleType(attrType) {
-				return cty.NilVal, fail("%s for_each must be a map, object, or set of strings", scope)
-			}
-			if commonType == cty.NilType {
-				commonType = attrType
-				continue
-			}
-			if !attrType.Equals(commonType) {
-				homogeneous = false
-			}
-		}
-		if homogeneous && commonType != cty.NilType {
-			return cty.UnknownVal(commonType), nil
-		}
-		return cty.DynamicVal, nil
+	case unmarked.Type().IsTupleType():
+		elementTypes = unmarked.Type().TupleElementTypes()
+	case unmarked.Type().IsListType():
+		elementTypes = []cty.Type{unmarked.Type().ElementType()}
 	default:
-		return cty.NilVal, fail("%s for_each must be a map, object, or set of strings", scope)
+		return nil, false, false
 	}
-}
-
-func hasCapsuleType(t cty.Type) bool {
-	if t == cty.NilType {
-		return false
-	}
-	if t.IsCapsuleType() {
-		return true
-	}
-	switch {
-	case t.IsListType(), t.IsSetType(), t.IsMapType():
-		return hasCapsuleType(t.ElementType())
-	case t.IsTupleType():
-		for _, elemType := range t.TupleElementTypes() {
-			if hasCapsuleType(elemType) {
-				return true
+	names := map[string]struct{}{}
+	hasResult := false
+	for _, elementType := range elementTypes {
+		if !elementType.IsObjectType() {
+			continue
+		}
+		attributeTypes := elementType.AttributeTypes()
+		if artifactsType, ok := attributeTypes["artifacts"]; ok && artifactsType.IsObjectType() {
+			for name := range artifactsType.AttributeTypes() {
+				names[name] = struct{}{}
 			}
 		}
-	case t.IsObjectType():
-		for _, attrType := range t.AttributeTypes() {
-			if hasCapsuleType(attrType) {
-				return true
-			}
+		if _, ok := attributeTypes["terminate_tool_id"]; ok {
+			hasResult = true
+		}
+		if _, ok := attributeTypes["tool_uses"]; ok {
+			hasResult = true
 		}
 	}
-	return false
+	return names, hasResult, true
 }
-
-func buildDynamicWorkerEvalContext(
-	baseCtx *hcl.EvalContext,
-	iteratorName string,
-	elemVal cty.Value,
-	scope string,
-) (*hcl.EvalContext, error) {
-	if baseCtx == nil {
-		baseCtx = &hcl.EvalContext{}
-	}
-	child := baseCtx.NewChild()
-	child.Variables = map[string]cty.Value{}
-	if iteratorName == "worker" {
-		workerAttrs := map[string]cty.Value{}
-		if baseCtx.Variables != nil {
-			if existing, ok := baseCtx.Variables["worker"]; ok && !existing.IsNull() && existing.IsKnown() && existing.Type().IsObjectType() {
-				if existing.Type().HasAttribute("key") || existing.Type().HasAttribute("value") {
-					return nil, fail(`%s default iterator "worker" conflicts with static worker named "key" or "value"`, scope)
-				}
-				maps.Copy(workerAttrs, existing.AsValueMap())
-			}
-		}
-		workerAttrs["key"] = cty.UnknownVal(cty.String)
-		workerAttrs["value"] = elemVal
-		child.Variables["worker"] = cty.ObjectVal(workerAttrs)
-		return child, nil
-	}
-
-	child.Variables[iteratorName] = cty.ObjectVal(map[string]cty.Value{
-		"key":   cty.UnknownVal(cty.String),
-		"value": elemVal,
-	})
-	return child, nil
-}
-
-func buildVirtualWorkerBlock(content *golden.HclBlock, name string) *golden.HclBlock {
-	syntaxBlock := golden.CloneHclSyntaxBlock(content.Block)
-	syntaxBlock.Type = "worker"
-	syntaxBlock.Labels = []string{"", name}
-	writeBlock := cloneWriteBlockAs(content, "worker", []string{name})
-	return golden.NewHclBlock(syntaxBlock, writeBlock, nil)
-}
-
-func cloneWriteBlockAs(block *golden.HclBlock, blockType string, labels []string) *hclwrite.Block {
-	if blockType == "" {
-		blockType = block.Block.Type
-	}
-	if labels == nil {
-		labels = append([]string(nil), block.Block.Labels...)
-		if len(labels) > 0 && labels[0] == "" {
-			labels = labels[1:]
-		}
-	}
-	writeBlock := hclwrite.NewBlock(blockType, labels)
-	for name, attribute := range block.Attributes() {
-		writeBlock.Body().SetAttributeRaw(name, attribute.ExprTokens())
-	}
-	for _, nested := range block.NestedBlocks() {
-		writeBlock.Body().AppendBlock(cloneWriteBlockAs(nested, "", nil))
-	}
-	return writeBlock
-}
-
-var _ golden.CustomDecode = (*DynamicWorkerBlock)(nil)
-var _ golden.PlanBlock = (*DynamicWorkerBlock)(nil)
-var _ golden.SingleValueBlock = (*DynamicWorkerBlock)(nil)

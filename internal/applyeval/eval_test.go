@@ -13,6 +13,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -163,29 +164,31 @@ worker "implement" {
 
 dynamic_worker "coding" {
   parallelism = 2
-  dynamic "worker" {
-    for_each = local.design_payload.tasks
-    iterator = task
-
-    content {
+  workers = [
+    for task_key, task_value in local.design_payload.tasks : {
+      name          = task_key
       upstream      = worker.design
       model         = "gpt-5"
-      system_prompt = "Code task ${task.key}"
-      prompt        = "Task ${task.key}: ${task.value} using ${import_artifact.spec.path} and write ${artifact("task_report").path}"
+      system_prompt = "Code task ${task_key}"
+      prompt        = "Task ${task_key}: ${task_value} using ${import_artifact.spec.path} and write ${artifact("task_report").path}"
 
-      import_artifact "spec" {
-        desc    = "Spec for coding"
-        path    = "spec.md"
-        sources = [worker.design.artifact.spec_doc]
+      imports = {
+        spec = {
+          desc    = "Spec for coding"
+          path    = "spec.md"
+          sources = [worker.design.artifact.spec_doc]
+        }
       }
 
-      artifact "task_report" {
-        type        = "file"
-        path        = "reports/task.json"
-        description = "Task report"
+      artifacts = {
+        task_report = {
+          type        = "file"
+          path        = "reports/task.json"
+          description = "Task report"
+        }
       }
     }
-  }
+  ]
 }
 
 merge "int" {
@@ -296,12 +299,12 @@ output "propagated_secret" {
 
 	// Step 3: Expand dynamic_worker.coding and project instances
 	dynNode := nodeByAddress(t, planned, "dynamic_worker.coding")
-	keys, elemMap, err := applyeval.EvalDynamicWorkerCollection(ctx1, dynNode)
+	items, err := applyeval.EvalDynamicWorkerList(ctx1, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx1), applyeval.WithPlan(planned))
 	require.NoError(t, err)
-	assert.Equal(t, []string{"api", "ui"}, keys)
+	require.Len(t, items, 2)
+	assert.Equal(t, []string{"api", "ui"}, []string{items[0].Name, items[1].Name})
 
-	apiCfg, err := applyeval.ProjectDynamicInstance(ctx1, dynNode, "api", elemMap["api"], applyeval.WithPlan(planned))
-	require.NoError(t, err)
+	apiCfg := items[0].Config
 	assert.Equal(t, "sofa/run-1/worker.design", apiCfg.UpstreamRef)
 	assert.Equal(t, "https://github.com/example/sofa.git", apiCfg.SourceURL)
 	assert.Equal(t, "Code task api", apiCfg.SystemPrompt.AsString())
@@ -420,14 +423,14 @@ worker "discover" {
 }
 
 dynamic_worker "checks" {
-  dynamic "worker" {
-    for_each = jsondecodewithtype(worker.discover.result, object({ checks = map(string) })).checks
-    content {
+  workers = [
+    for key, value in jsondecodewithtype(worker.discover.result, object({ checks = map(string) })).checks : {
+      name          = key
       upstream      = worker.discover
       model         = "gpt-5"
-      system_prompt = "Check ${worker.key}: ${worker.value}"
+      system_prompt = "Check ${key}: ${value}"
     }
-  }
+  ]
 }
 
 merge "integrate" {
@@ -460,10 +463,9 @@ output "worker_map_count" {
 	require.NoError(t, err)
 
 	dynNode := nodeByAddress(t, planned, "dynamic_worker.checks")
-	keys, err := applyeval.EvalDynamicWorkerKeys(ctx, dynNode)
+	items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
 	require.NoError(t, err)
-	assert.Empty(t, keys)
-	assert.NotNil(t, keys)
+	assert.Empty(t, items)
 
 	// Record empty dynamic_worker completion and verify downstream merge & outputs succeed cleanly.
 	state.DynamicWorkers = map[string]applyeval.DynamicWorkerRuntimeResult{
@@ -485,44 +487,159 @@ output "worker_map_count" {
 	cnt, _ := outputs["worker_map_count"].AsBigFloat().Int64()
 	assert.Equal(t, int64(0), cnt)
 
-	// Null collection rejection
+	// Null workers rejection
 	nullNode := plan.NodeSpec{
 		Address: "dynamic_worker.bad_null",
 		Kind:    "dynamic_worker",
 		Config: cty.ObjectVal(map[string]cty.Value{
-			"name":          cty.StringVal("bad_null"),
-			"for_each_expr": cty.StringVal("null"),
-			"for_each":      cty.NullVal(cty.Map(cty.String)),
+			"name":         cty.StringVal("bad_null"),
+			"workers_expr": cty.StringVal("null"),
+			"workers":      cty.NullVal(cty.List(cty.String)),
 		}),
 	}
-	_, err = applyeval.EvalDynamicWorkerKeys(ctx, nullNode)
-	require.ErrorContains(t, err, "null")
+	_, err = applyeval.EvalDynamicWorkerList(ctx, nullNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.ErrorContains(t, err, "workers must not be null")
 
-	// Null set element rejection
-	nullSetElemNode := plan.NodeSpec{
+	// Set rejection (workers must be a list, not a set)
+	setNode := plan.NodeSpec{
 		Address: "dynamic_worker.bad_set",
 		Kind:    "dynamic_worker",
 		Config: cty.ObjectVal(map[string]cty.Value{
-			"name":          cty.StringVal("bad_set"),
-			"for_each_expr": cty.StringVal(`toset(["a", null])`),
-			"for_each":      cty.UnknownVal(cty.Set(cty.String)),
+			"name":         cty.StringVal("bad_set"),
+			"workers_expr": cty.StringVal(`toset(["a", "b"])`),
+			"workers":      cty.UnknownVal(cty.Set(cty.String)),
 		}),
 	}
-	_, err = applyeval.EvalDynamicWorkerKeys(ctx, nullSetElemNode)
-	require.ErrorContains(t, err, "null")
+	_, err = applyeval.EvalDynamicWorkerList(ctx, setNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.ErrorContains(t, err, "must be a list of objects")
 
-	// Invalid type (list) rejection
+	// Map rejection (workers must be a list, not a map)
+	mapNode := plan.NodeSpec{
+		Address: "dynamic_worker.bad_map",
+		Kind:    "dynamic_worker",
+		Config: cty.ObjectVal(map[string]cty.Value{
+			"name":         cty.StringVal("bad_map"),
+			"workers_expr": cty.StringVal(`{ a = "b" }`),
+			"workers":      cty.UnknownVal(cty.Map(cty.String)),
+		}),
+	}
+	_, err = applyeval.EvalDynamicWorkerList(ctx, mapNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.ErrorContains(t, err, "must be a list of objects")
+
+	// Primitive rejection
 	listNode := plan.NodeSpec{
 		Address: "dynamic_worker.bad_list",
 		Kind:    "dynamic_worker",
 		Config: cty.ObjectVal(map[string]cty.Value{
-			"name":          cty.StringVal("bad_list"),
-			"for_each_expr": cty.StringVal(`["a", "b"]`),
-			"for_each":      cty.UnknownVal(cty.List(cty.String)),
+			"name":         cty.StringVal("bad_list"),
+			"workers_expr": cty.StringVal(`"not a list"`),
+			"workers":      cty.UnknownVal(cty.String),
 		}),
 	}
-	_, err = applyeval.EvalDynamicWorkerKeys(ctx, listNode)
-	require.Error(t, err)
+	_, err = applyeval.EvalDynamicWorkerList(ctx, listNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.ErrorContains(t, err, "must be a list of objects")
+}
+
+// TestDynamicWorkerListPreservesIndexOrder proves the workers list is dispatched in list
+// index order rather than lexical order, and that parallelism is carried through the plan.
+func TestDynamicWorkerListPreservesIndexOrder(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "host"
+}
+
+harness "copilot" {}
+
+worker "design" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Design."
+}
+
+dynamic_worker "slices" {
+  parallelism = 1
+  workers = [
+    {
+      name          = "2-second"
+      upstream      = worker.design
+      model         = "gpt-5"
+      system_prompt = "Second."
+    },
+    {
+      name          = "10-tenth"
+      upstream      = worker.design
+      model         = "gpt-5"
+      system_prompt = "Tenth."
+    },
+  ]
+}
+
+dynamic_worker "empty" {
+  workers = []
+}
+
+output "slices_branches" {
+  value = dynamic_worker.slices.work_branches
+}
+
+output "empty_branches" {
+  value = dynamic_worker.empty.work_branches
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+
+	dynNode := nodeByAddress(t, planned, "dynamic_worker.slices")
+	parallelism, _ := dynNode.Config.GetAttr("parallelism").AsBigFloat().Int64()
+	assert.Equal(t, int64(1), parallelism)
+
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Workers: map[string]applyeval.WorkerRuntimeResult{
+			"worker.design": {Address: "worker.design", Name: "design", WorkBranch: "sofa/run/design", CommitSHA: "abc123"},
+		},
+	})
+	require.NoError(t, err)
+
+	items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	assert.Equal(t, []string{"2-second", "10-tenth"}, []string{items[0].Name, items[1].Name})
+
+	emptyNode := nodeByAddress(t, planned, "dynamic_worker.empty")
+	emptyItems, err := applyeval.EvalDynamicWorkerList(ctx, emptyNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.NoError(t, err)
+	assert.Empty(t, emptyItems)
+
+	// A completed empty list publishes an empty branch list so downstream merges resolve.
+	state := applyeval.RuntimeState{
+		DynamicWorkers: map[string]applyeval.DynamicWorkerRuntimeResult{
+			"dynamic_worker.slices": {
+				Keys: []string{"2-second", "10-tenth"},
+				Instances: map[string]applyeval.WorkerRuntimeResult{
+					"2-second": {WorkBranch: "sofa/run/second"},
+					"10-tenth": {WorkBranch: "sofa/run/tenth"},
+				},
+			},
+			"dynamic_worker.empty": {Keys: []string{}, Instances: map[string]applyeval.WorkerRuntimeResult{}},
+		},
+	}
+	doneCtx, err := applyeval.BuildEvalContext(planned, state)
+	require.NoError(t, err)
+	outputs, err := applyeval.EvalPlanOutputs(planned, doneCtx)
+	require.NoError(t, err)
+	branches := outputs["slices_branches"]
+	require.Equal(t, 2, branches.LengthInt())
+	assert.Equal(t, "sofa/run/second", branches.Index(cty.NumberIntVal(0)).AsString())
+	assert.Equal(t, "sofa/run/tenth", branches.Index(cty.NumberIntVal(1)).AsString())
+	assert.Equal(t, 0, outputs["empty_branches"].LengthInt())
 }
 
 func TestEvalMergeSourcesFlattensBlockReferences(t *testing.T) {
@@ -555,14 +672,20 @@ worker "beta" {
 }
 
 dynamic_worker "impl" {
-  dynamic "worker" {
-    for_each = { one = "1", two = "2" }
-    content {
+  workers = [
+    {
+      name          = "one"
       upstream      = source.project
       model         = "gpt-5"
-      system_prompt = "Implement ${worker.key}."
-    }
-  }
+      system_prompt = "Implement one."
+    },
+    {
+      name          = "two"
+      upstream      = source.project
+      model         = "gpt-5"
+      system_prompt = "Implement two."
+    },
+  ]
 }
 
 merge "pre" {
@@ -828,18 +951,18 @@ locals {
   step1 = worker.matrix["linux"].work_branch
   step2 = "${local.step1}-step2"
   step3 = upper(local.step2)
-  items = toset(["alpha", "beta"])
+  items = ["alpha", "beta"]
 }
 
 dynamic_worker "fanout" {
-  dynamic "worker" {
-    for_each = local.items
-    content {
+  workers = [
+    for item in local.items : {
+      name          = item
       upstream      = { source = source.project, ref = local.step1 }
       model         = "gpt-5"
-      system_prompt = "Item ${worker.key}=${worker.value} from ${worker.matrix["darwin"].work_branch}"
+      system_prompt = "Item ${item}=${item} from ${worker.matrix["darwin"].work_branch}"
     }
-  }
+  ]
 }
 
 output "chained" {
@@ -865,12 +988,12 @@ output "chained" {
 	require.NoError(t, err)
 
 	dynNode := nodeByAddress(t, planned, "dynamic_worker.fanout")
-	keys, elemMap, err := applyeval.EvalDynamicWorkerCollection(ctx, dynNode)
+	items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx), applyeval.WithPlan(planned))
 	require.NoError(t, err)
-	assert.Equal(t, []string{"alpha", "beta"}, keys)
+	require.Len(t, items, 2)
+	assert.Equal(t, []string{"alpha", "beta"}, []string{items[0].Name, items[1].Name})
 
-	alphaCfg, err := applyeval.ProjectDynamicInstance(ctx, dynNode, "alpha", elemMap["alpha"], applyeval.WithPlan(planned))
-	require.NoError(t, err)
+	alphaCfg := items[0].Config
 	assert.Equal(t, "sofa/run-1/linux", alphaCfg.UpstreamRef)
 	assert.Equal(t, "Item alpha=alpha from sofa/run-1/darwin", alphaCfg.SystemPrompt.AsString())
 
@@ -948,16 +1071,15 @@ locals {
 }
 
 dynamic_worker "secret_fanout" {
-  dynamic "worker" {
-    for_each = local.dyn_map
-    iterator = item
-    content {
+  workers = [
+    for key, value in local.dyn_map : {
+      name          = key
       upstream      = worker.prep
       model         = "gpt-5"
-      system_prompt = "Handle ${item.key}"
-      prompt        = "Secret: ${item.value.msg}"
+      system_prompt = "Handle ${key}"
+      prompt        = "Secret: ${value.msg}"
     }
-  }
+  ]
 }
 
 module "region" {
@@ -1002,13 +1124,14 @@ output "east_tag" {
 	require.NoError(t, err)
 
 	dynNode := nodeByAddress(t, planned, "dynamic_worker.secret_fanout")
-	keys, elems, err := applyeval.EvalDynamicWorkerCollection(ctx, dynNode)
+	items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx), applyeval.WithPlan(planned))
 	require.NoError(t, err)
-	assert.Equal(t, []string{"one"}, keys)
-	assert.True(t, corespec.IsSensitive(elems["one"]))
+	require.Len(t, items, 1)
+	assert.Equal(t, "one", items[0].Name)
 
-	instCfg, err := applyeval.ProjectDynamicInstance(ctx, dynNode, "one", elems["one"], applyeval.WithPlan(planned))
-	require.NoError(t, err)
+	assert.True(t, corespec.IsSensitive(items[0].Value))
+
+	instCfg := items[0].Config
 	assert.True(t, instCfg.Prompt.HasMark(golden.SensitiveMark))
 	unmarkedPrompt, _ := instCfg.Prompt.UnmarkDeep()
 	assert.Equal(t, "Secret: dyn-secret-xyz", unmarkedPrompt.AsString())
@@ -1246,29 +1369,30 @@ worker "discover" {
 }
 
 dynamic_worker "verify" {
-  dynamic "worker" {
-    for_each = jsondecodewithtype(
+  workers = [
+    for check_key, check_command in jsondecodewithtype(
       worker.discover.result,
       object({ checks = map(string) })
-    ).checks
-    iterator = check
-
-    content {
+    ).checks : {
+      name          = check_key
       upstream      = worker.discover
       sandbox       = sandbox.go_env
       harness       = harness.copilot
       model         = "gpt-5"
-      system_prompt = "Verify ${check.key}"
+      system_prompt = "Verify ${check_key}"
 
-      qc {
+      qc = {
         sandbox                = sandbox.qc_env
         max_gatekeeper_reworks = 4
-        gatekeeper "unit" {
-          command = ["go", "test", "-run", check.value]
-        }
+        gatekeepers = [
+          {
+            name    = "unit"
+            command = ["go", "test", "-run", check_command]
+          },
+        ]
       }
     }
-  }
+  ]
 }
 `)
 
@@ -1308,12 +1432,12 @@ dynamic_worker "verify" {
 	assert.Equal(t, []string{"go", "vet", "./..."}, discoverCfg.QC.Gatekeepers[0].Command)
 
 	dynNode := nodeByAddress(t, planned, "dynamic_worker.verify")
-	keys, elems, err := applyeval.EvalDynamicWorkerCollection(ctx, dynNode)
+	items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx), applyeval.WithPlan(planned))
 	require.NoError(t, err)
-	assert.Equal(t, []string{"auth"}, keys)
+	require.Len(t, items, 1)
+	assert.Equal(t, "auth", items[0].Name)
 
-	authCfg, err := applyeval.ProjectDynamicInstance(ctx, dynNode, "auth", elems["auth"], applyeval.WithPlan(planned))
-	require.NoError(t, err)
+	authCfg := items[0].Config
 	require.NotNil(t, authCfg.QC)
 	assert.Equal(t, "sandbox.qc_env", authCfg.QC.Sandbox.GetAttr("address").AsString())
 	assert.Equal(t, 4, authCfg.QC.MaxGatekeeperReworks)
@@ -1439,30 +1563,32 @@ worker "impl" {
 }
 
 dynamic_worker "fan" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    iterator = item
-
-    content {
+  workers = [
+    for item in ["a"] : {
+      name          = item
       upstream      = worker.design
       sandbox       = ` + sandboxRef + `
       model         = "gpt-5"
       system_prompt = "Fan out"
-      prompt        = "Task ${item.key}: ${import_artifact.spec.path} -> ${artifact("rep").path}"
+      prompt        = "Task ${item}: ${import_artifact.spec.path} -> ${artifact("rep").path}"
 
-      import_artifact "spec" {
-        desc    = "Approved specification"
-        path    = "spec.md"
-        sources = [worker.design.artifact.spec_doc]
+      imports = {
+        spec = {
+          desc    = "Approved specification"
+          path    = "spec.md"
+          sources = [worker.design.artifact.spec_doc]
+        }
       }
 
-      artifact "rep" {
-        type        = "file"
-        path        = "reports/task.json"
-        description = "Task report"
+      artifacts = {
+        rep = {
+          type        = "file"
+          path        = "reports/task.json"
+          description = "Task report"
+        }
       }
     }
-  }
+  ]
 }
 `
 	}
@@ -1560,12 +1686,12 @@ dynamic_worker "fan" {
 			assert.Equal(t, "/.sofa/imports/spec.md", implCfg.Imports["spec"].ContainerPath())
 
 			dynNode := nodeByAddress(t, planned, "dynamic_worker.fan")
-			keys, elemMap, err := applyeval.EvalDynamicWorkerCollection(ctx, dynNode)
+			items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx), applyeval.WithPlan(planned))
 			require.NoError(t, err)
-			require.Equal(t, []string{"a"}, keys)
+			require.Len(t, items, 1)
+			require.Equal(t, "a", items[0].Name)
 
-			instanceCfg, err := applyeval.ProjectDynamicInstance(ctx, dynNode, "a", elemMap["a"], applyeval.WithPlan(planned))
-			require.NoError(t, err)
+			instanceCfg := items[0].Config
 			assert.Equal(t,
 				"Task a: "+tc.importsPath+" -> "+tc.dynamicArtifactPath,
 				instanceCfg.Prompt.AsString())
@@ -1630,28 +1756,30 @@ worker "impl" {
 }
 
 dynamic_worker "fan" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    iterator = item
-
-    content {
+  workers = [
+    for item in ["a"] : {
+      name          = item
       upstream      = worker.design
       model         = "gpt-5"
       system_prompt = "Fan out"
-      prompt        = "Task ${item.key}: ${import_artifact.in.path} -> ${artifact("report").path}"
+      prompt        = "Task ${item}: ${import_artifact.in.path} -> ${artifact("report").path}"
 
-      import_artifact "in" {
-        desc    = "Approved specification"
-        sources = [worker.design.artifact.spec_doc]
+      imports = {
+        in = {
+          desc    = "Approved specification"
+          sources = [worker.design.artifact.spec_doc]
+        }
       }
 
-      artifact "report" {
-        type        = "file"
-        path        = "reports/summary.md"
-        description = "Task report"
+      artifacts = {
+        report = {
+          type        = "file"
+          path        = "reports/summary.md"
+          description = "Task report"
+        }
       }
     }
-  }
+  ]
 }
 `
 	}
@@ -1745,12 +1873,12 @@ dynamic_worker "fan" {
 			assert.Equal(t, tc.importsPath, implCfg.Imports["in"].ImportPath(tc.host))
 
 			dynNode := nodeByAddress(t, planned, "dynamic_worker.fan")
-			keys, elemMap, err := applyeval.EvalDynamicWorkerCollection(ctx, dynNode)
+			items, err := applyeval.EvalDynamicWorkerList(ctx, dynNode, workerspec.ResolveInheritedWorkerDefaults(ctx), applyeval.WithPlan(planned))
 			require.NoError(t, err)
-			require.Equal(t, []string{"a"}, keys)
+			require.Len(t, items, 1)
+			require.Equal(t, "a", items[0].Name)
 
-			instanceCfg, err := applyeval.ProjectDynamicInstance(ctx, dynNode, "a", elemMap["a"], applyeval.WithPlan(planned))
-			require.NoError(t, err)
+			instanceCfg := items[0].Config
 			assert.Equal(t,
 				"Task a: "+tc.importsPath+" -> "+tc.dynamicArtifactPath,
 				instanceCfg.Prompt.AsString())

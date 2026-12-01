@@ -606,18 +606,17 @@ worker "step2" {
 }
 
 dynamic_worker "dyn" {
-  dynamic "worker" {
-    for_each = jsondecodewithtype(worker.step1.result, object({ checks = map(string) })).checks
-    iterator = item
-    content {
+  workers = [
+    for item_key, item_value in jsondecodewithtype(worker.step1.result, object({ checks = map(string) })).checks : {
+      name           = item_key
       upstream       = worker.step1
       harness        = harness.work_h
       model_provider = model_provider.work_mp
       model          = "gpt-5"
-      system_prompt  = "verify ${item.key}"
+      system_prompt  = "verify ${item_key}"
       mcp_tool_ids   = [mcp_server.tools_stdio.tool_ids["lint"]]
     }
-  }
+  ]
 }
 
 merge "integrate" {
@@ -695,12 +694,17 @@ module "child" {
 		"HOST_WORK_HARNESS_REGION",
 	}, step2Refs)
 
-	// dynamic_worker.dyn (both canonical base and expanded instance address)
+	// dynamic_worker.dyn (both canonical base and expanded instance address).
+	// The workers element and its qc both reference harness/model_provider/MCP blocks, and the
+	// instance container runs that qc, so every referenced secret must be present.
 	dynRefs, err := configactor.ExtractNodeEnvRefs(planned, `dynamic_worker.dyn["check-1"]`)
 	require.NoError(t, err)
 	assert.Equal(t, []string{
+		"HOST_MCP_HTTP_TOKEN",
 		"HOST_MCP_STDIO_PASS",
 		"HOST_PRIMARY_GIT_TOKEN",
+		"HOST_QC_BEARER_TOKEN",
+		"HOST_QC_HARNESS_KEY",
 		"HOST_WORK_HARNESS_KEY",
 		"HOST_WORK_HARNESS_REGION",
 		"HOST_WORK_OPENAI_KEY",
@@ -992,15 +996,14 @@ worker "seed" {
 }
 
 dynamic_worker "dyn_unknown_src" {
-  dynamic "worker" {
-    for_each = jsondecodewithtype(worker.seed.result, object({ branches = map(string) })).branches
-    iterator = item
-    content {
-      upstream      = { source = source.repo, ref = item.value }
+  workers = [
+    for item_key, item_value in jsondecodewithtype(worker.seed.result, object({ branches = map(string) })).branches : {
+      name          = item_key
+      upstream      = { source = source.repo, ref = item_value }
       model         = "gpt-5"
-      system_prompt = "run on ${item.key}"
+      system_prompt = "run on ${item_key}"
     }
-  }
+  ]
 }
 
 module "child" {
@@ -1068,9 +1071,11 @@ module "child" {
 					CanonicalAddress: "dynamic_worker.dyn",
 					Kind:             "dynamic_worker",
 					Config: cty.ObjectVal(map[string]cty.Value{
-						"content": cty.ObjectVal(map[string]cty.Value{
-							"upstream":   cty.UnknownVal(cty.String),
-							"source_url": cty.StringVal(""),
+						"workers": cty.ListVal([]cty.Value{
+							cty.ObjectVal(map[string]cty.Value{
+								"upstream":   cty.UnknownVal(cty.String),
+								"source_url": cty.StringVal(""),
+							}),
 						}),
 					}),
 				},

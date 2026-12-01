@@ -865,19 +865,15 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 }
 
 func encodeDynamicWorkerConfig(cfg workerspec.DynamicConfig) cty.Value {
-	forEachVal := cfg.ForEach
-	if forEachVal == cty.NilVal {
-		forEachVal = cty.DynamicVal
+	workersVal := cfg.Workers
+	if workersVal == cty.NilVal {
+		workersVal = cty.DynamicVal
 	}
 	return cty.ObjectVal(map[string]cty.Value{
-		"name":             cty.StringVal(cfg.Name),
-		"parallelism":      optionalIntPtrVal(cfg.Parallelism),
-		"serial":           cty.BoolVal(cfg.Serial),
-		"for_each":         forEachVal,
-		"for_each_expr":    cty.StringVal(cfg.ForEachExpr),
-		"iterator":         cty.StringVal(cfg.IteratorName),
-		"content":          encodeWorkerConfig(cfg.Content, cty.NullVal(cty.EmptyObject)),
-		"content_template": cty.StringVal(cfg.ContentTemplate),
+		"name":         cty.StringVal(cfg.Name),
+		"parallelism":  optionalIntPtrVal(cfg.Parallelism),
+		"workers":      workersVal,
+		"workers_expr": cty.StringVal(cfg.WorkersExpr),
 	})
 }
 
