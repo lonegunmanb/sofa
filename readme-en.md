@@ -2,7 +2,7 @@
 
 > [中文](./README.md) | English
 
-**SOftware FActory** is a system for software production. It uses declarative HCL to define workflows, Dapr Actors for distributed execution, human decisions for approvals, and persistent checkpoints for recovery across machines. It can accept human tasks directly or provide the execution capability used by The Machine to build software tools.
+**SOftware FActory** is a system for software production. It uses declarative HCL to define workflows, Dapr Actors to maintain a distributed control plane, human decisions for approvals, and persistent checkpoints for recovery across machines. It can accept human tasks directly or provide the execution capability used by The Machine to build software tools.
 
 > **Design status:** This README describes the current design overview. It does not mean every capability is implemented. Concrete HCL fields, API paths, and state-machine details must be finalized in implementation specifications.
 
