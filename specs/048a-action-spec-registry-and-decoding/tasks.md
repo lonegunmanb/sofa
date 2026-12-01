@@ -99,6 +99,20 @@
 - [x] T040 Write `internal/planner/action_test.go::TestPlanActionToolSandboxReferenceRoundTrip`
       (`sandbox = sandbox.go_env` survives plan → export → `.sofaplan` round-trip).
 - [x] T041 Write `TestPlanActionToolRejectsInvalidSandbox` (`sandbox = "go_env"` fails planning).
-- [x] T042 Run `go test ./internal/action/spec/... ./internal/planner/... -count=1 -run 'Retry|Sandbox' -v`
-      → confirm the new tests fail for the expected reason, then confirm green (the sandbox and
-      retry validation paths already existed in `schema.go`; the tests lock the contract).
+- [x] T041b Extend `internal/plan/plan_test.go::TestPlanInvariantsAndDefensiveCloning` with a
+      positive `plan.New` case for `Kind: "action"` (address `action.git_push.push`), asserting
+      `validNodeKinds` accepts it while the existing `unsupported node kind` rejection for
+      `bogus` stays intact.
+- [x] T042 Run `go test ./internal/action/spec/... ./internal/planner/... -count=1 -run 'Retry|Sandbox' -v`.
+      All 13 new subtests passed on the first run: the sandbox block-reference and `retry {}`
+      validation paths already existed in `schema.go`, so these tests are **contract-locking**
+      (they would have failed had the diagnostics drifted) rather than driving new production code.
+
+### Re-verification
+
+- [x] T043 `gofmt -l .` prints nothing
+- [x] T044 `go vet ./...` clean
+- [x] T045 `go test ./... -count=1` green
+- [x] T046 `go test ./internal/action/spec/... ./internal/planner/... ./internal/plan/... -count=1 -run Action -v` green
+      (plus `-run 'TestGitPushValueContract|TestGitHubPRValueContract|TestToolActionValueContract'`)
+- [x] T047 Refresh `.sofa/artifacts/summary.md` with the QC-001/QC-002 resolution and gate output

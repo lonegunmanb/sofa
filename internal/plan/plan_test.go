@@ -135,6 +135,18 @@ func TestPlanInvariantsAndDefensiveCloning(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "declared more than once")
 
+	actionPlan, err := plan.New(plan.Args{
+		Nodes: []plan.NodeSpec{
+			{
+				Address: "action.git_push.push",
+				Kind:    "action",
+				Config:  cty.ObjectVal(map[string]cty.Value{"type": cty.StringVal("git_push")}),
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "action", actionPlan.Nodes()[0].Kind)
+
 	_, err = plan.New(plan.Args{
 		Nodes: []plan.NodeSpec{
 			{Address: "unknown.a", Kind: "bogus", Config: cty.EmptyObjectVal},
