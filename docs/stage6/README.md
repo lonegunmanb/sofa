@@ -1,0 +1,58 @@
+# 阶段六（Stage 6）开发总纲：分布式多维资源、GPU 感知调度与单节点共享长驻容器
+
+> **面向开发与 QC Agent 的强制阅读说明**：
+> 阶段六包含 **12 个按序递进的超小粒度单职责微切片（`056`–`067`）**，所有设计分支已通过 `/grill-me` 冻结。为确保自举开发 Agent 在有限上下文内高成功率交付，原 7 大模块已被精细拆解为每个仅涉及单一包层（约 4～6 个文件）的微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
+
+---
+
+## 1. `/grill-me` 冻结的 10 条核心设计契约
+
+1. **内建多维资源账本 + 隔离移植 MPL-2.0 `wontonsched`（排除外部 Nomad 与 BUSL 依赖）**：
+   - 不引入外部 Nomad 集群，不依赖 BUSL-1.1 许可证的 `hashicorp/nomad`；
+   - 保持 `sofa server`（轻量 Actor 控制面）与 `sofa worker`（沙盒算力面，通过 Dapr Service Invocation 点对点派活）分离架构，在 `ProcessRegistryActor("global")` 内将一维并发槽位升级为 **CPU（毫核）、内存（字节）、物理/切分 GPU 卡租约、机器属性与标签** 多维账本；
+   - 从 MPL-2.0 许可证的 `openwonton/openwonton` 与 `hashicorp/nomad-device-nvidia` 中剥离纯计算与设备记账逻辑，严格隔离存放于 `internal/third_party/wontonsched/`（保留 `SPDX-License-Identifier: MPL-2.0` 头与目录内独立 `LICENSE` 文件，不影响全仓 MIT 协议）。
+2. **Nomad 风格 `sandbox` 资源、设备与约束偏好语法**：
+   - `constraint {}`、`affinity {}` 与 `resources { device "<name>" { ... } }` 统一声明在 `sandbox` 块内；
+   - `attribute` 直接写纯字符串名称（如 `"os"`、`"arch"`、`"meta.pool"`、`"memory"`、`"model"`，**禁止写 `${...}`** 以免与 `golden` 插值冲突）；
+   - 支持操作符：`=`、`!=`、`>`、`>=`、`<`、`<=`（支持数值及 `16g`/`24576m` 容量单位自动按字节比较）、`regexp`、`set_contains`、`version`、`is_set`、`is_not_set`。
+3. **未写 `resources` 时“记账有保底，显式才封顶”**：
+   - 当 `sandbox` 未显式声明 `cpus` / `memory` 时，调度账本按默认保底值（**`500` 毫核 CPU、`1024 MiB` 内存**）扣减容量防止单机被塞爆，但容器启动参数**不加 `--cpus` / `--memory` 硬上限**（避免编译峰值触发 OOM Exit 137）；仅当 HCL 显式声明了 `cpus` 或 `memory` 时才同时在容器引擎侧施加硬限制。
+4. **废除 `qc.sandbox`，单节点单次 Epoch 共享唯一长驻容器**：
+   - 从 `qc` 块（及 `dynamic_worker` / `serialized_worker` 的 `qc` 对象）中彻底移除 `sandbox` 字段；
+   - 单个 `worker` 节点在一次 `epoch` 内只拉起**唯一一个长驻节点容器**（一次性只读挂载 `worker.harness` 与 `qc.harness` 两侧插件与技能目录），`Work`、`Gatekeeper` 与 `QC` 全部通过 `exec` 串行进入同一容器执行，100% 保留 Go/Rust/Node/Python 编译缓存；
+   - 每轮 `exec` 结束后自动清理残留后台子进程；容器模式下 `Gatekeeper` 与 `QC` 前后同样执行宿主机侧工作区 SHA-256 快照防篡改校验；
+   - 单节点账本扣减总额恒等于 `sandbox.resources`（未填取保底）加上可选的 `container_nesting.resources`。
+5. **紧凑装箱（`BinPack`）默认打分 + GPU 软保护**：
+   - 默认采用 `binpack` 打分（支持 `--scheduler-alg=binpack|spread` 切换），优先填满已在运行的机器以空出整机给大任务；
+   - 未请求任何 GPU 设备的纯 CPU 任务在打分时对含健康 GPU 的算力机施加软扣分，优先调度至普通 CPU 机器，仅当普通机器全满时才借用 GPU 机器。
+6. **大规格与多卡任务队首单机排空预留（Drain Reservation 防饿死）**：
+   - 当 `QUEUED_SLOT` 队首任务因当前碎片化余量不足无法立即分配时，按 FIFO 为其锁定 1 台**总可分配容量可容纳且满足硬约束**的在线机器设为排空预留目标，暂停向该机派发会侵占预留额度的冲突小任务，待存量释放后优先上车（若全集群无任何机器总容量能满足，则不阻塞队列并返回明确容量不足原因）。
+7. **双端 `--allow-host-sandbox` 受控开放分布式宿主机模式（含 Apple Silicon Mac）**：
+   - `sofa server` 与 `sofa worker` 均新增 `--allow-host-sandbox`（默认 `false`；`sofa server --dev` 下自动为 `true`）；开启后允许 `runtime = "host"` 在受信任分布式节点（如跑原生 Xcode / MLX `apple/gpu` 的 macOS 算力机）上安全调度运行，同时解禁 `runtime = "host"` 声明 `resources`、`constraint` 与 `affinity`。
+8. **零 CGo 硬件探测与默认系统保命预留**：
+   - 全程保持 `CGO_ENABLED=0` 纯静态编译：用 `runtime.NumCPU()` + `shirou/gopsutil` 采集 CPU/内存，Linux/WSL2 调 `nvidia-smi` 识别物理卡与 MIG 切分实例（支持 `--ignored-gpu-ids`），macOS 调 `sysctl` + `system_profiler` 识别 `apple/gpu`；
+   - 默认扣除 `--memory-reserve 1g`（总内存 `< 10g` 时上限为总内存 10%）与 `--cpu-reserve 0` 作为宿主机保命余量。
+9. **容器 CDI 启动期强自检 + 心跳期单卡故障摘牌隔离**：
+   - Linux/WSL2 探测到可用 NVIDIA GPU 且未传 `--disable-gpu` 时，启动期强制校验容器 CDI 配置（含 `nvidia.com/gpu`），未就绪直接拒绝启动并提示 `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`；仅传 `--disable-gpu` 才降级为纯 CPU 节点；
+   - 后台每 30 秒复查显卡健康度随 `Heartbeat` 上报，单卡异常仅将该卡标为 `Healthy = false` 停派新活，不中断同机好卡与 CPU 任务。
+10. **物理设备透传隔离**：
+    - 容器模式逐卡注入 `--device nvidia.com/gpu=<allocated_id>`；Linux `host` 模式向子进程环境注入 `CUDA_VISIBLE_DEVICES=<allocated_ids>`；macOS `host` 模式由账本独占 `apple/gpu`。
+
+---
+
+## 2. 阶段六微切片索引（`056`–`067`）
+
+| 编号 | 设计文档 | 核心交付物（单切片严格控制在 4～6 个核心文件） | 前置依赖 |
+| :--- | :--- | :--- | :--- |
+| **056** | [056-remove-qc-sandbox-schema.md](./056-remove-qc-sandbox-schema.md) | 从 `worker.qc`（含列表对象解码）、`.sofaplan` 导出与契约文档中彻底移除 `qc.sandbox` | Stage 5（`055`） |
+| **057** | [057-shared-epoch-container-and-exec-runner.md](./057-shared-epoch-container-and-exec-runner.md) | 单节点 Epoch 共享唯一长驻容器、`exec` 串行驱动 `Work`/`Gatekeeper`/`QC`、残留进程清理与容器 QC 快照防篡改 | `056` |
+| **058** | [058-wontonsched-constraints-and-scoring.md](./058-wontonsched-constraints-and-scoring.md) | `internal/third_party/wontonsched`（MPL-2.0）：`CPUSet`、约束/偏好求值器、容量判定与 `BinPack`/`Spread`/GPU 软保护打分 | Stage 5（可与 `056`–`057` 独立演进） |
+| **059** | [059-wontonsched-device-accounter.md](./059-wontonsched-device-accounter.md) | `wontonsched` 设备账本 `DeviceAccounter`：物理卡/MIG 租约防重借、型号/显存过滤打分与坏卡过滤 | `058` |
+| **060** | [060-sandbox-resources-devices-constraints-hcl.md](./060-sandbox-resources-devices-constraints-hcl.md) | `sandbox` 新增 `constraint`、`affinity`、`resources.device` HCL 解析校验，并解禁 `runtime = "host"` 声明资源与约束 | `058`, `059` |
+| **061** | [061-distributed-host-sandbox-dual-guard.md](./061-distributed-host-sandbox-dual-guard.md) | `sofa server` 与 `sofa worker` 新增 `--allow-host-sandbox` 双端显式门禁与节点能力标签同步 | `060` |
+| **062** | [062-host-cpu-memory-probe-and-reserves.md](./062-host-cpu-memory-probe-and-reserves.md) | `internal/sysinfo` 零 CGo CPU/内存探测、`--memory-reserve`（默认 `1g`/10% 封顶）、`--cpu-reserve` 与 `--meta` 标签 | `060` |
+| **063** | [063-gpu-device-probe-nvidia-mig-and-apple.md](./063-gpu-device-probe-nvidia-mig-and-apple.md) | 零 CGo 显卡探测：Linux/WSL2 `nvidia-smi`（整卡 + MIG + `--ignored-gpu-ids`）与 macOS `apple/gpu` 解析器 | `062` |
+| **064** | [064-cdi-startup-check-and-heartbeat-gpu-health.md](./064-cdi-startup-check-and-heartbeat-gpu-health.md) | `sofa worker` 启动期容器 CDI 强自检（配 `--disable-gpu` 降级）与 30 秒周期显卡健康复查心跳同步 | `063` |
+| **065** | [065-device-isolation-cdi-and-host-env.md](./065-device-isolation-cdi-and-host-env.md) | 容器引擎逐卡追加 `--device nvidia.com/gpu=<id>` 与 Linux `host` 引擎注入 `CUDA_VISIBLE_DEVICES` | `057`, `060` |
+| **066** | [066-registry-multidim-scheduler-and-drain.md](./066-registry-multidim-scheduler-and-drain.md) | `ProcessRegistryActor` 切换多维账本（默认保底扣减、`--scheduler-alg`、GPU 软保护）与队首大任务排空预留防饿死 | `059`, `061`, `064`, `065` |
+| **067** | [067-workers-api-cli-and-webui-observability.md](./067-workers-api-cli-and-webui-observability.md) | `GET /api/v1/workers` 接口、`sofa workers list` 命令与 Vue 3 看板算力节点 CPU/内存/GPU 实时负载视图 | `066` |
