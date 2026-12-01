@@ -1312,6 +1312,8 @@ func TestWorkerRunnerHumanApprovalVersionBindingAndResume(t *testing.T) {
 	require.Empty(t, fakeGit.pushedCommits)
 
 	// (c) Resume at epoch 3 with EXACT matching (CommitSHA, ArtifactIDs) -> publishes without re-running LLM and clears PendingPublication!
+	fakeGit.squashSHA = shaSquashed
+	fakeGit.squashed = true
 	require.NoError(t, cp.AdvanceEpoch(3))
 	require.NoError(t, cp.SetApproval(runner.ApprovalRecord{
 		Approved:    true,
@@ -1323,10 +1325,22 @@ func TestWorkerRunnerHumanApprovalVersionBindingAndResume(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, runner.StatusSucceeded, out3.Status)
 	require.Equal(t, git.WorkBranchName(runID, nodeAddr), out3.WorkBranch)
-	require.Equal(t, shaCkpt1, out3.CommitSHA)
+	// The human approval stays version-bound to the final checkpoint SHA, while only the single
+	// squashed commit is published to work_branch.
+	require.Equal(t, shaSquashed, out3.CommitSHA)
+	require.NotEqual(t, shaCkpt1, out3.CommitSHA)
 	require.Equal(t, 1, launchCount)
 	require.Len(t, fakeGit.pushedCommits, 1)
-	require.Equal(t, shaCkpt1, fakeGit.pushedCommits[0].sha)
+	require.Equal(t, shaSquashed, fakeGit.pushedCommits[0].sha)
+	squashCalls := fakeGit.squashSnapshot()
+	require.Len(t, squashCalls, 1)
+	require.NotEmpty(t, squashCalls[0].workspaceDir)
+	require.Equal(t, shaBase, squashCalls[0].baseSHA)
+	require.Equal(t, shaCkpt1, squashCalls[0].headSHA)
+	require.Equal(t,
+		runner.FormatSquashCommitMessageForTest(runID, nodeAddr, 3, shaBase, shaCkpt1),
+		squashCalls[0].message,
+	)
 	clearedPending, err := cp.LoadPendingPublication(ctx)
 	require.NoError(t, err)
 	require.Nil(t, clearedPending)
@@ -1420,13 +1434,15 @@ type publishRig struct {
 	ledger *git.Ledger
 }
 
-func newCheckpointingPublishRig(t *testing.T) *publishRig {
+func newCheckpointingPublishRig(t *testing.T, ownerNode string) *publishRig {
 	t.Helper()
 	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
 	require.NoError(t, err)
 	artSvc := artifact.NewService(blobStore, artifact.ServiceOptions{})
 	ledger := git.NewLedger(git.SourceRef{URL: "https://github.com/acme/repo.git", Branch: "main"})
-	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1, Ledger: ledger})
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+		InitialEpoch: 1, Ledger: ledger, OwnerNode: ownerNode,
+	})
 	require.NoError(t, err)
 	fakeGit := newFakeGitAdapter(shaBase)
 	launcher := &scriptedSessionLauncher{
@@ -1470,7 +1486,7 @@ func newPublishRequest(runID, nodeAddr string) runner.NodeExecutionRequest {
 func TestWorkerRunner_PublishSquashesCheckpointsBeforePush(t *testing.T) {
 	ctx := context.Background()
 	const runID, nodeAddr = "run-squash", "worker.impl"
-	rig := newCheckpointingPublishRig(t)
+	rig := newCheckpointingPublishRig(t, nodeAddr)
 	r, fakeGit := rig.r, rig.fake
 	fakeGit.nextCommitSHAs = []string{shaCkpt1, shaCkpt2, shaCkpt3}
 	fakeGit.squashSHA = shaSquashed
@@ -1497,7 +1513,7 @@ func TestWorkerRunner_PublishSquashesCheckpointsBeforePush(t *testing.T) {
 func TestWorkerRunner_PublishZeroChangeWorkerReturnsBaseSHA(t *testing.T) {
 	ctx := context.Background()
 	const runID, nodeAddr = "run-noop", "worker.plan"
-	rig := newCheckpointingPublishRig(t)
+	rig := newCheckpointingPublishRig(t, nodeAddr)
 	r, fakeGit := rig.r, rig.fake
 	// A read-only worker produces no new commits: every checkpoint save echoes baseSHA.
 	fakeGit.nextCommitSHAs = []string{shaBase, shaBase, shaBase}
@@ -1511,14 +1527,19 @@ func TestWorkerRunner_PublishZeroChangeWorkerReturnsBaseSHA(t *testing.T) {
 
 	calls := fakeGit.squashSnapshot()
 	require.Len(t, calls, 1)
-	require.Equal(t, calls[0].baseSHA, calls[0].headSHA)
-	require.Empty(t, fakeGit.pushedCommits)
+	require.Equal(t, shaBase, calls[0].baseSHA)
+	require.Equal(t, shaBase, calls[0].headSHA)
+	// No synthetic commit: the pre-existing read-only publish path is preserved verbatim, so any
+	// push (when the branch tip is unknown) targets the unchanged base SHA.
+	for _, push := range fakeGit.pushedCommits {
+		require.Equal(t, shaBase, push.sha, "zero-change workers must not publish a synthetic commit")
+	}
 }
 
 func TestWorkerRunner_PublishFailsClosedWhenSquashErrors(t *testing.T) {
 	ctx := context.Background()
 	const runID, nodeAddr = "run-squash-err", "worker.impl"
-	rig := newCheckpointingPublishRig(t)
+	rig := newCheckpointingPublishRig(t, nodeAddr)
 	r, fakeGit, ledger := rig.r, rig.fake, rig.ledger
 	fakeGit.nextCommitSHAs = []string{shaCkpt1, shaCkpt2, shaCkpt3}
 	fakeGit.squashErr = errors.New("commit-tree failed")

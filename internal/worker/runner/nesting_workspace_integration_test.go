@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -509,6 +510,25 @@ func TestWorkerRunnerNestingCheckpointPublishesFromTrustedRepoIntegration(t *tes
 	assert.Equal(t, "feature-v1", published)
 	assert.NotEmpty(t, outcome.CommitSHA)
 	gitOK(t, h.bareDir, "--git-dir="+h.bareDir, "cat-file", "-e", checkpointSHA+"^{commit}")
+
+	// Post-QC publication collapses the checkpoint chain into ONE deterministic squashed commit whose
+	// tree equals the checkpoint head, while the epoch checkpoint branch keeps every intermediate
+	// commit immutable in the bare remote.
+	bareGit := "--git-dir=" + h.bareDir
+	req := h.request
+	require.Equal(t, "1", gitOK(t, h.bareDir, bareGit, "rev-list", "--count", h.baseSHA+".."+outcome.CommitSHA),
+		"work_branch must publish exactly one squashed commit on top of base_sha")
+	require.Equal(t, gitOK(t, h.bareDir, bareGit, "rev-parse", checkpointSHA+"^{tree}"),
+		gitOK(t, h.bareDir, bareGit, "rev-parse", outcome.CommitSHA+"^{tree}"),
+		"the squashed tree must equal the final checkpoint tree")
+	body := gitOK(t, h.bareDir, bareGit, "log", "-1", "--format=%B", outcome.CommitSHA)
+	assert.Contains(t, body, "sofa: "+req.NodeAddr)
+	assert.Contains(t, body, "Base-SHA: "+h.baseSHA)
+	assert.Contains(t, body, "Source-Head-SHA: "+checkpointSHA, "the raw checkpoint head must stay reverse-lookupable")
+	ckptBranch := git.CheckpointBranchName(req.RunID, req.NodeAddr, req.Epoch)
+	ckptCount, err := strconv.Atoi(gitOK(t, h.bareDir, bareGit, "rev-list", "--count", h.baseSHA+".."+ckptBranch))
+	require.NoError(t, err)
+	assert.Greater(t, ckptCount, 1, "the immutable checkpoint branch must retain every intermediate commit")
 }
 
 // TestWorkerRunnerNestingCorruptedWorkGitSurvivesIntegration destroys the Work clone's Git directory
