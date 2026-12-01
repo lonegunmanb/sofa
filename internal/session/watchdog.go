@@ -24,11 +24,23 @@ var (
 
 const defaultContinuationPrompt = "Your previous turn stalled and the session was resumed. Inspect current workspace and continue from where you left off."
 
+const (
+	// defaultAbortGracePeriod is how long a stalled plugin gets to flush its tail and
+	// return after Abort before the host cancels the single-turn context.
+	defaultAbortGracePeriod = 2 * time.Second
+	// maxAbortTimeout caps the Abort RPC regardless of the configured grace period.
+	maxAbortTimeout = 5 * time.Second
+)
+
 // WatchdogTurnOptions configures RunTurnWithRetryAndWatchdog.
 type WatchdogTurnOptions struct {
-	Gates              *GateController
-	StallTimeout       time.Duration
-	CheckInterval      time.Duration
+	Gates         *GateController
+	StallTimeout  time.Duration
+	CheckInterval time.Duration
+	// AbortGracePeriod bounds how long the host waits for a stalled plugin to
+	// flush and return after Abort before cancelling the single-turn context.
+	// Values <= 0 fall back to 2s.
+	AbortGracePeriod   time.Duration
 	ContinuationPrompt string
 	OnEvent            func(runtime.Event)
 }
@@ -199,6 +211,18 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 	stopWatch := make(chan struct{})
 	var watchWg sync.WaitGroup
 
+	abortGrace := opts.AbortGracePeriod
+	if abortGrace <= 0 {
+		abortGrace = defaultAbortGracePeriod
+	}
+
+	// The turn runs on its own child context so the watchdog can break a gRPC stream that
+	// never returns. Cancelling it must stay invisible to the caller: the outer loop only
+	// inspects the parent ctx.
+	turnCtx, cancelTurn := context.WithCancel(ctx)
+	defer cancelTurn()
+	turnFinishedCh := make(chan struct{})
+
 	if opts.StallTimeout > 0 {
 		checkInterval := opts.CheckInterval
 		if checkInterval <= 0 {
@@ -235,15 +259,48 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 						}
 					}
 					if time.Since(time.Unix(0, lastNs)) >= opts.StallTimeout {
+						stallStart := time.Now()
 						abortMu.Lock()
 						if turnFinished.Load() {
 							abortMu.Unlock()
 							return
 						}
 						stalled.Store(true)
-						abortCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+						// Prefer a graceful stop: a healthy plugin flushes its tail on Abort. The RPC
+						// gets at most min(maxAbortTimeout, abortGrace) and what it consumes is charged
+						// to the same post-stall budget, so a blocking Abort cannot extend the watchdog.
+						abortTimeout := maxAbortTimeout
+						if abortGrace < abortTimeout {
+							abortTimeout = abortGrace
+						}
+						abortCtx, cancelAbort := context.WithTimeout(ctx, abortTimeout)
 						_ = sess.Abort(abortCtx)
-						cancel()
+						cancelAbort()
+						abortMu.Unlock()
+
+						// Wait out the remainder of the grace window outside abortMu so the turn
+						// goroutine can publish completion.
+						graceLeft := abortGrace - time.Since(stallStart)
+						if graceLeft < 0 {
+							graceLeft = 0
+						}
+						graceTimer := time.NewTimer(graceLeft)
+						select {
+						case <-turnFinishedCh:
+						case <-stopWatch:
+						case <-ctx.Done():
+						case <-graceTimer.C:
+						}
+						graceTimer.Stop()
+
+						// Completion publication and the hard cancel share abortMu, so a turn that
+						// completed at the boundary is never cancelled and a cancelled turn is never
+						// reported as completed.
+						abortMu.Lock()
+						shouldCancel := ctx.Err() == nil && !turnFinished.Load()
+						if shouldCancel {
+							cancelTurn()
+						}
 						abortMu.Unlock()
 						return
 					}
@@ -258,9 +315,10 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 	}
 	doneCh := make(chan turnResult, 1)
 	go func() {
-		sum, err := sess.RunTurn(ctx, prompt, wrappedEvent)
+		sum, err := sess.RunTurn(turnCtx, prompt, wrappedEvent)
 		abortMu.Lock()
 		turnFinished.Store(true)
+		close(turnFinishedCh)
 		abortMu.Unlock()
 		doneCh <- turnResult{summary: sum, err: err}
 	}()
