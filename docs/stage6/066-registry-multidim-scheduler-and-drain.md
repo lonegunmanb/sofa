@@ -1,0 +1,45 @@
+# 分片 066：`ProcessRegistryActor` 多维资源调度器、GPU 软保护与队首排空预留防饿死
+
+## 1. 目标与边界
+
+1. 升级 `internal/actor/registry`：将原本只看 `ActiveSlots < MaxConcurrency` 的一维分配器全面切换至 `058`–`059` `wontonsched` 多维账本（同时保留 `MaxConcurrency` 作为单进程最大任务数安全上限）。
+2. 为 `sofa server` 新增 `--scheduler-alg` 参数（`"binpack"` 默认 | `"spread"`），在 `ClaimSlot` 中综合执行硬约束过滤、CPU/内存余量判定、`DeviceAccounter` 选卡、亲和度加权、GPU 软保护扣分与装箱/分散打分。
+3. 实现 **FIFO 队首单机排空预留（Head-of-Line Drain Reservation）**：防止高规格或多卡大任务被源源不断的小任务插队饿死。
+
+**前置依赖**：`059`, `061`, `064`, `065`。
+
+---
+
+## 2. 涉及包与文件清单
+
+- `internal/actor/registry/{types.go,actor.go,scheduler.go,registry_test.go}`
+- `internal/actor/node/actor.go`、`internal/actor/merge/actor.go`（从节点绑定的 `SandboxConfig` 构造完整多维 `ClaimSlotReq`）
+- `internal/cli/{server_cmd.go,server_cmd_test.go}`（新增 `--scheduler-alg=binpack|spread`）
+
+---
+
+## 3. 实现细则与防坑约束
+
+1. **单任务多维需求汇总公式（`scheduler.go`）**：
+   - 主沙盒 CPU：显式设置了 `sandbox.resources.cpus` 则按 `ParseMilliCPU` 取值，否则取保底 `DefaultFloorMilliCPU`（`500` 毫核）；
+   - 主沙盒内存：显式设置了 `sandbox.resources.memory` 则按 `ParseMemoryBytes` 取值，否则取保底 `DefaultFloorMemoryBytes`（`1 GiB`）；
+   - 嵌套引擎叠加：若 `sandbox.container_nesting != nil && sandbox.container_nesting.resources != nil`，将其显式声明的 `cpus` / `memory` 累加至上述总额（`container_nesting.resources` 未填项不重复加保底）；
+   - 向后兼容兜底：对于测试或旧调用方未上报 `AllocatableMilliCPU`（值为 `0`）的内存桩 Worker，自动按 `MaxConcurrency * (DefaultFloorMilliCPU, DefaultFloorMemoryBytes)` 折算虚拟容量，保证既有全量单测平滑兼容。
+2. **队首单机排空预留状态机（Drain Reservation 防饿死）**：
+   - 在 `ProcessRegistryActor` 持久状态中维护等待队列 `PendingQueue []PendingClaim`（按首次请求时间 FIFO 排序；`ReleaseSlot` 或超时未续检自动移除）及至多 1 条活跃预留 `ActiveDrain *DrainReservation{ LeaseKey, TargetProcessID, ReservedAt }`：
+     1. 当某请求 `R` 调用 `ClaimSlot` 当前无任何 `HEALTHY` 机器立即可放时：
+        - 检查全集群是否存在至少 1 台 `HEALTHY` 机器在**空载（仅看总可分配容量、全部健康显卡与硬约束）**下能容纳 `R`；
+        - **若全集群无机器总容量能容纳 `R`**：返回 `Granted: false, Reason: "insufficient cluster capacity: no healthy worker can satisfy requested resources/constraints"`，且**不进入排空预留**（绝不阻塞后续能跑的小任务！）；
+        - **若有机器总容量能容纳**：将 `R` 加入 `PendingQueue`；若当前 `ActiveDrain == nil` 且 `R` 位于可满足等待项队首，按最高静态亲和度挑定 1 台目标机器 `W_target` 建立 `ActiveDrain`；
+     2. 当其他新任务 `S`（`S.LeaseKey != ActiveDrain.LeaseKey`）尝试调往 `W_target` 时：仅当分配 `S` 后 `W_target` 剩余空闲资源 + 即将无需占用的设备**不会推迟或破坏** `ActiveDrain`（即扣除在途 + `S` + `ActiveDrain` 仍装得下）时才允许 `S` 上车，否则跳过 `W_target` 派往其他机器或等待；
+     3. 若 `W_target` 变为 `SUSPECT`/`DEAD`、或队首任务已在其他刚释放的机器成功拿到租约、或调用方取消（`ReleaseSlot`）/ 超过 `30s` 未再发起 `ClaimSlot` 重试，立即清除或重新选定 `ActiveDrain`。
+
+---
+
+## 4. 必测 TDD Red → Green 用例清单
+
+- **`internal/actor/registry/registry_test.go`**：
+  - **多维扣减与保底测试**：`8` 核 `16 GiB` 机器跑 2 个 `4` 核 `8 GiB` 任务即满载拒绝第 3 个；未填 `resources` 的任务精确按 `0.5` 核 + `1 GiB` 扣减，且含 `container_nesting.resources { cpus = "2", memory = "4g" }` 时按累加值 `2.5` 核 + `5 GiB` 扣减；
+  - **GPU 软保护与 BinPack/Spread 对比**：验证默认 `binpack` 下小任务紧凑装入同一台纯 CPU 机，避开空闲 4 卡 GPU 机；
+  - **防饿死排空预留端到端测试**：1 台 4 卡机当前跑着 2 个单卡任务（剩 2 卡空闲），此时队首排入 1 个 **4 卡大任务**（暂不可放，触发排空预留），紧接着又涌入 3 个单卡小任务——断言这 3 个后来的单卡小任务全部被拦截不许抢占剩余 2 卡，一旦前 2 个存量单卡任务 `ReleaseSlot`，4 卡大任务立即 `Granted: true` 拿到全部 4 张卡！
+  - **超集群上限不阻塞测试**：排入 1 个 `8` 卡任务（而全集群最大机器只有 `4` 卡），断言其不建立 `ActiveDrain`，后续单卡小任务照常在 4 卡机上顺畅分配。
