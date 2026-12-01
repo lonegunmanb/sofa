@@ -35,9 +35,9 @@ import (
 )
 
 const (
-	shaBase   = "0000000000000000000000000000000000000001"
-	shaCkpt1  = "1111111111111111111111111111111111111111"
-	shaCkpt2  = "2222222222222222222222222222222222222222"
+	shaBase     = "0000000000000000000000000000000000000001"
+	shaCkpt1    = "1111111111111111111111111111111111111111"
+	shaCkpt2    = "2222222222222222222222222222222222222222"
 	shaCkpt3    = "3333333333333333333333333333333333333333"
 	shaRebase   = "4444444444444444444444444444444444444444"
 	shaSquashed = "5555555555555555555555555555555555555555"
@@ -308,7 +308,8 @@ func (f *fakeGitAdapter) SquashCommitsSinceBase(_ context.Context, workspaceDir,
 	return headSHA, true, nil
 }
 
-func (f *fakeGitAdapter) BranchContainsSHA(_ context.Context, _, remoteBranch, targetSHA string, _ git.AuthConfig) (string, bool, error) {	f.mu.Lock()
+func (f *fakeGitAdapter) BranchContainsSHA(_ context.Context, _, remoteBranch, targetSHA string, _ git.AuthConfig) (string, bool, error) {
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	tip := f.branchTips[remoteBranch]
 	if tip == "" {
