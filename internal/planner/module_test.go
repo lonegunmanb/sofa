@@ -77,20 +77,18 @@ worker "review" {
 }
 
 dynamic_worker "checks" {
-  dynamic "worker" {
-    for_each = jsondecodewithtype(
+  workers = [
+    for key, prompt in jsondecodewithtype(
       worker.review.result,
       object({ checks = map(string) })
-    ).checks
-    iterator = check
-
-    content {
-      upstream  = worker.review
+    ).checks : {
+      name          = key
+      upstream      = worker.review
       model         = "test-model"
-      system_prompt = "Run check ${check.key}"
-      prompt        = check.value
+      system_prompt = "Run check ${key}"
+      prompt        = prompt
     }
-  }
+  ]
 }
 
 merge "integrate" {
@@ -443,14 +441,12 @@ worker "w" {
   system_prompt = "s"
 }
 dynamic_worker "dw" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    content {
-      upstream  = worker.w
-      model         = "m"
-      system_prompt = "s"
-    }
-  }
+  workers = [{
+    name          = "a"
+    upstream      = worker.w
+    model         = "m"
+    system_prompt = "s"
+  }]
 }
 module "child" {
   source    = "./child"
@@ -562,14 +558,12 @@ worker "native" {
 }
 
 dynamic_worker "checks" {
-  dynamic "worker" {
-    for_each = toset(["a"])
-    content {
-      upstream  = worker.impl
-      model         = "test-model"
-      system_prompt = "check"
-    }
-  }
+  workers = [{
+    name          = "a"
+    upstream      = worker.impl
+    model         = "test-model"
+    system_prompt = "check"
+  }]
 }
 
 merge "integrate" {
@@ -625,9 +619,11 @@ module "child" {
 		require.True(t, native.ModelProvider.IsNull())
 
 		dw := golden.Blocks[*workerspec.DynamicWorkerBlock](childCfg)[0].DynamicWorkerConfig()
-		require.Equal(t, "sandbox.go_env", dw.Content.Sandbox.GetAttr("address").AsString())
-		require.Equal(t, "harness.copilot", dw.Content.Harness.GetAttr("address").AsString())
-		require.Equal(t, "model_provider.openrouter", dw.Content.ModelProvider.GetAttr("address").AsString())
+		require.Len(t, dw.Items, 1)
+		dwItem := dw.Items[0].Config
+		require.Equal(t, "sandbox.go_env", dwItem.Sandbox.GetAttr("address").AsString())
+		require.Equal(t, "harness.copilot", dwItem.Harness.GetAttr("address").AsString())
+		require.Equal(t, "model_provider.openrouter", dwItem.ModelProvider.GetAttr("address").AsString())
 
 		mg := golden.Blocks[*mergespec.MergeBlock](childCfg)[0].MergeConfig()
 		require.Equal(t, "sandbox.go_env", mg.Sandbox.GetAttr("address").AsString())

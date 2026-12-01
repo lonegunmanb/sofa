@@ -367,23 +367,24 @@ func injectDynamicWorkerModuleDefaults(block *golden.HclBlock, resolver moduleDe
 	// Workers elements are expression-generated objects, so the inherited singletons cannot
 	// be rewritten into the block. Order the block after the module-unique singletons it
 	// inherits from instead, so they are always ready before Apply-time list evaluation.
+	// Only singletons declared in this module produce edges: inherited ones are evaluated by
+	// an ancestor module and are therefore already available, and referring to them by their
+	// local address would be an invalid `depends_on` entry.
 	consumerAddr := resolver.canonicalAddr("dynamic_worker." + block.Labels[1])
 	var candidates []hcl.Traversal
-	addCandidate := func(kind string, localNames []string, inherited InheritedSingleton, required, allowNull bool) {
-		name, err := resolveDimensionDefault(kind, localNames, inherited, resolver.moduleLabel, consumerAddr, required, allowNull)
-		if err != nil || name == "" {
+	addCandidate := func(kind string, localNames []string) {
+		if len(localNames) != 1 {
 			// Ambiguity and absence are reported per workers element by the decoder, which
 			// keeps the exact `worker "<name>" ...` error texts.
 			return
 		}
 		candidates = append(candidates, hcl.Traversal{
 			hcl.TraverseRoot{Name: kind, SrcRange: block.TypeRange},
-			hcl.TraverseAttr{Name: name, SrcRange: block.TypeRange},
+			hcl.TraverseAttr{Name: localNames[0], SrcRange: block.TypeRange},
 		})
 	}
-	addCandidate("sandbox", resolver.local.Sandboxes, resolver.inherited.Sandbox, true, false)
-	addCandidate("harness", resolver.local.Harnesses, resolver.inherited.Harness, true, false)
-	addCandidate("model_provider", resolver.local.ModelProviders, resolver.inherited.ModelProvider, false, true)
+	_ = consumerAddr	addCandidate("sandbox", resolver.local.Sandboxes)	addCandidate("harness", resolver.local.Harnesses)
+	addCandidate("model_provider", resolver.local.ModelProviders)
 	if len(candidates) == 0 {
 		return block, nil
 	}
