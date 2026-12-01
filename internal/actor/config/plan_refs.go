@@ -207,11 +207,12 @@ func (idx *planIndex) collectNodeRefs(entry indexedNode, dst map[string]struct{}
 // collectKnownWorkersRefs extracts refs from a plan-time known workers list and reports
 // whether such a list was available.
 func (idx *planIndex) collectKnownWorkersRefs(entry indexedNode, cfg cty.Value, dst map[string]struct{}) bool {
-	workersVal, ok := ctyObjectAttr(cfg, "workers")
-	if !ok {
+	unmarkedCfg, ok := unmarkKnownValue(cfg)
+	if !ok || !unmarkedCfg.Type().IsObjectType() || !unmarkedCfg.Type().HasAttribute("workers") {
 		return false
 	}
-	unmarked, _ := workersVal.UnmarkDeep()
+	// workers is a list/tuple, so the object/map-only ctyObjectAttr helper cannot read it.
+	unmarked, _ := unmarkedCfg.GetAttr("workers").UnmarkDeep()
 	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
 		return false
 	}
@@ -392,7 +393,6 @@ func upstreamSourceURL(cfg cty.Value) (string, bool) {
 
 func (idx *planIndex) collectSourceRefsForNode(entry indexedNode, cfg cty.Value, dst map[string]struct{}) {
 	sourceURL, hasURL := ctyStringAttr(cfg, "source_url")
-	fmt.Printf("DBG addr=%s url=%q has=%v deps=%v srcByPlan=%d all=%d\n", entry.node.Address, sourceURL, hasURL, entry.node.Dependencies, len(idx.sourcesByPlan[entry.modulePlan]), len(idx.allSources))
 	// An empty source_url means the upstream URL is only known at Apply time, so it must
 	// not short-circuit the candidate-source fallback below.
 	if strings.TrimSpace(sourceURL) == "" {
