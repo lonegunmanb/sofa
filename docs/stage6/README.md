@@ -1,7 +1,7 @@
 # 阶段六（Stage 6）开发总纲：分布式多维资源、GPU 感知调度、单节点共享长驻容器、算力面零信任隔离与并行 DAG 无极工作台
 
 > **面向开发与 QC Agent 的强制阅读说明**：
-> 阶段六包含 **24 个按序递进的超小粒度单职责微切片（`056`–`079`）**，所有设计分支已通过 `/grill-me`、分布式零信任安全补充及可交互原型验证冻结。为确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付，全阶段已被精细拆解为每个仅涉及单一包层或单一组件（约 2～6 个文件）的保姆级微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图（`072`–`079` 同时对照 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md) 与 [prototypes/run-dag-canvas-prototype.html](./prototypes/run-dag-canvas-prototype.html)）**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
+> 阶段六包含 **26 个按序递进的超小粒度单职责微切片（`056`–`081`）**，所有设计分支已通过 `/grill-me`、分布式零信任安全补充及可交互原型验证冻结。为确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付，全阶段已被精细拆解为每个仅涉及单一包层或单一组件（约 2～6 个文件）的保姆级微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图（`072`–`079` 同时对照 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md) 与 [prototypes/run-dag-canvas-prototype.html](./prototypes/run-dag-canvas-prototype.html)）**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
 
 ---
 
@@ -51,7 +51,7 @@
 
 ---
 
-## 2. 阶段六微切片索引（`056`–`079`）
+## 2. 阶段六微切片索引（`056`–`081`）
 
 | 编号 | 设计文档 | 核心交付物（单切片严格控制在 4～6 个核心文件） | 前置依赖 |
 | :--- | :--- | :--- | :--- |
@@ -79,3 +79,5 @@
 | **077** | [077-webui-dag-infinite-canvas-and-minimap.md](./077-webui-dag-infinite-canvas-and-minimap.md) | `DagCanvas.vue` 无极缩放平移画布、SVG 贝塞尔有向边、语义 LOD、鹰眼图与因果追光 | `076` |
 | **078** | [078-webui-node-inline-terminal-and-beacons.md](./078-webui-node-inline-terminal-and-beacons.md) | `NodeInlinePanel.vue` 图内多卡片三栏终端（复用 `071` 日志表）、全屏工作台顶栏/活跃信标接入 | `071`, `077` |
 | **079** | [079-webui-vars-outputs-drawer-and-fork-flow.md](./079-webui-vars-outputs-drawer-and-fork-flow.md) | `RunSideDrawer.vue` 右侧 `Input Variables \| Run Outputs` 双标签抽屉、零线索遮盖与一键 `fork` 闭环 | `075`, `078` |
+| **080** | [080-decision-card-widget-html-and-structured-questions.md](./080-decision-card-widget-html-and-structured-questions.md) | `sofa_request_decision` 与 `DecisionCard` 新增内联 HTML 概念图 `widget_html` 及多选/多题表单后端协议 | Stage 5（`055`） |
+| **081** | [081-decision-card-widget-html-and-structured-questions-webui.md](./081-decision-card-widget-html-and-structured-questions-webui.md) | `DecisionCardItem.vue` 默认内联零凭证沙盒概念图渲染与多选复选框/多题分组提交控件 | `080` |
