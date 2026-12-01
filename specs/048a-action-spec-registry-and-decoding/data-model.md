@@ -55,45 +55,49 @@ var callerObjectType = cty.Object(map[string]cty.Type{
 
 Seeded as `cty.UnknownVal(callerObjectType)` into a child EvalContext.
 
-## 4. cty shapes published by `Value()`
+## 4. cty shapes published by `Values()` (golden `Valuable`)
 
-### 4.1 `tool`
+Golden keys `Values()` by `Type()` then `Name()` and merges `BaseValues()` (`id`), so every
+action publishes one object per address. `address` is the golden-rendered block address
+(`action.<type>.<name>`, or `action.<type>.<name>[<key>]` under `for_each`). `Values()`
+returns `nil` before the block is planned.
+
+### 4.1 attributes common to every action type
 
 | attribute | type | known at plan time |
 |-----------|------|--------------------|
-| `kind` | `cty.String` | yes, `"tool"` |
-| `name` | `cty.String` | yes, name label |
-| `tool_id` | `cty.String` | yes when the attribute is a known literal |
+| `address` | `cty.String` | yes, `<kind>.<type>.<name>` |
+| `kind` | `cty.String` | yes, `"action"` |
+| `type` | `cty.String` | yes, the `<type>` label |
+| `name` | `cty.String` | yes, the `<name>` label |
+| `id` | `cty.String` | added by golden `BaseValues()` |
+
+### 4.2 `tool`
+
+| attribute | type | known at plan time |
+|-----------|------|--------------------|
 | `result` | tool `OutputType` if resolvable, else `cty.DynamicPseudoType` | no |
-| `artifact` | `cty.Map(cty.DynamicPseudoType)` | no |
 
-### 4.2 `git_push`
+### 4.3 `git_push`
 
-| attribute | type | known |
-|-----------|------|-------|
-| `kind` | `cty.String` | `"git_push"` |
-| `name` | `cty.String` | yes |
-| `from` | `cty.String` | no |
-| `into` | `cty.String` | no |
+| attribute | type | known at plan time |
+|-----------|------|--------------------|
+| `url` | `cty.String` | no |
 | `ref` | `cty.String` | no |
 | `commit_sha` | `cty.String` | no |
-| `remote_ref` | `cty.String` | no |
-| `pushed` | `cty.Bool` | no |
 
-### 4.3 `github_pr`
+`from` / `into` / `force_with_lease` live in `config {}` as runtime inputs and are not
+published.
 
-| attribute | type | known |
-|-----------|------|-------|
-| `kind` | `cty.String` | `"github_pr"` |
-| `name` | `cty.String` | yes |
-| `from` | `cty.String` | no |
-| `into` | `cty.String` | no |
+### 4.4 `github_pr`
+
+| attribute | type | known at plan time |
+|-----------|------|--------------------|
+| `pr_number` | `cty.Number` | no |
+| `pr_url` | `cty.String` | no |
 | `head_branch` | `cty.String` | no |
 | `base_branch` | `cty.String` | no |
-| `number` | `cty.Number` | no |
-| `url` | `cty.String` | no |
-| `draft` | `cty.Bool` | no |
-
+| `head_sha` | `cty.String` | no |
 ## 5. Plan node (`internal/plan`)
 
 ```go

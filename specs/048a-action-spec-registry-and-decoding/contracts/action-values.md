@@ -1,90 +1,101 @@
-# Contract — `action` `Value()` cty objects
+# Contract — `action` published cty objects
 
 **Slice**: 048a
 **Authority**: `docs/stage5/048-two-label-addressing-and-action-schema.md` §3.2
 
-An action block implements `golden.SingleValueBlock`, publishing one typed object under its
-`Type()`. Downstream expressions such as `action.git_push.push.result` therefore type-check at
-plan time. Every run-time-only attribute is `cty.UnknownVal(<type>)`.
+An `action "<type>" "<name>"` block has a three-segment address, so it implements
+`golden.Valuable` (`Values() map[string]cty.Value`) instead of `golden.SingleValueBlock`.
+Golden keys the returned attribute map by `Type()` (the `<type>` label) and `Name()` (the
+`<name>` label) and merges in `BaseValues()` (`id`), so the published evaluation tree is
+exactly
+
+```
+action.<type>.<name>            → Values() ∪ { id }
+action.<type>.<name>[<key>]     → same object per `for_each` key
+```
+
+Downstream expressions such as `action.git_push.push.commit_sha` therefore type-check at plan
+time. Every run-time-only attribute is unknown with a concrete static type.
 
 ## 1. Common conventions
 
-- `kind` is always **known** and equals the action type label.
-- `name` is always **known** and equals the block's name label.
-- Every other attribute is unknown.
-- `Value()` returns `cty.DynamicVal` when the block has not been planned yet (mirrors
-  `MergeBlock.Value()`).
+- `address` is always **known** and equals `<kind>.<type>.<name>` (with the `[<key>]` suffix
+  for `for_each`).
+- `kind` is always **known** and equals `"action"`.
+- `type` is always **known** and equals the block type label (`tool` / `git_push` /
+  `github_pr`).
+- `name` is always **known** and equals the block name label.
+- Every other attribute is unknown during plan.
+- `Values()` returns `nil` while the block has not been planned; golden then publishes no
+  attributes for it.
+- `id` is added by golden (`BaseValues()`), not by `Values()`.
 
 ## 2. `tool`
 
-Input references: `tool = <tool id>`; `result` type is the referenced tool's `OutputType`
-when the id resolves at plan time (via the tool registry), otherwise
-`cty.DynamicPseudoType`. Full tool input/output validation belongs to 048b.
-
-`cty.Object`:
-
-| attribute | type |
-|-----------|------|
-| `kind` | `cty.String` |
-| `name` | `cty.String` |
-| `tool_id` | `cty.String` |
-| `result` | `OutputType` or `cty.DynamicPseudoType` |
-| `artifact` | `cty.Map(cty.DynamicPseudoType)` |
-
-Example value for `action "tool" "list_files" { tool = go_tool.list_files.id }`:
+`tool = <tool id>`; `result` is the referenced tool's `OutputType` when the id resolves at
+plan time, otherwise `cty.DynamicPseudoType`. Slice 048a always publishes `cty.DynamicVal`;
+resolving `OutputType` and full tool input/output validation belongs to 048b.
 
 ```go
 cty.ObjectVal(map[string]cty.Value{
-    "kind":     cty.StringVal("tool"),
-    "name":     cty.StringVal("list_files"),
-    "tool_id":  cty.UnknownVal(cty.String),
-    "result":   cty.UnknownVal(outputType),          // or cty.DynamicVal
-    "artifact": cty.UnknownVal(cty.Map(cty.DynamicPseudoType)),
+    "address": cty.StringVal("action.tool.list_files"),
+    "kind":    cty.StringVal("action"),
+    "type":    cty.StringVal("tool"),
+    "name":    cty.StringVal("list_files"),
+    "result":  cty.DynamicVal,
 })
 ```
 
-**Type**: `object({kind=string, name=string, tool_id=string, result=<OutputType|dynamic>, artifact=map(dynamic)})`
+**Type**: `object({address=string, kind=string, type=string, name=string, result=dynamic})`
+(plus golden's `id=string`).
 
 ## 3. `git_push`
 
-`cty.Object`:
+```go
+cty.ObjectVal(map[string]cty.Value{
+    "address":    cty.StringVal("action.git_push.push"),
+    "kind":       cty.StringVal("action"),
+    "type":       cty.StringVal("git_push"),
+    "name":       cty.StringVal("push"),
+    "url":        cty.UnknownVal(cty.String),
+    "ref":        cty.UnknownVal(cty.String),
+    "commit_sha": cty.UnknownVal(cty.String),
+})
+```
 
-| attribute | type |
-|-----------|------|
-| `kind` | `cty.String` |
-| `name` | `cty.String` |
-| `from` | `cty.String` |
-| `into` | `cty.String` |
-| `ref` | `cty.String` |
-| `commit_sha` | `cty.String` |
-| `remote_ref` | `cty.String` |
-| `pushed` | `cty.Bool` |
+**Type**: `object({address=string, kind=string, type=string, name=string, url=string, ref=string, commit_sha=string})`
+(plus golden's `id=string`).
 
-**Type**: `object({kind=string, name=string, from=string, into=string, ref=string, commit_sha=string, remote_ref=string, pushed=bool})`
+`from` / `into` / `force_with_lease` are runtime inputs declared in `config {}` and are not
+part of the published object (see `docs/stage5/049-*.md`).
 
 ## 4. `github_pr`
 
-`cty.Object`:
+```go
+cty.ObjectVal(map[string]cty.Value{
+    "address":     cty.StringVal("action.github_pr.open"),
+    "kind":        cty.StringVal("action"),
+    "type":        cty.StringVal("github_pr"),
+    "name":        cty.StringVal("open"),
+    "pr_number":   cty.UnknownVal(cty.Number),
+    "pr_url":      cty.UnknownVal(cty.String),
+    "head_branch": cty.UnknownVal(cty.String),
+    "base_branch": cty.UnknownVal(cty.String),
+    "head_sha":    cty.UnknownVal(cty.String),
+})
+```
 
-| attribute | type |
-|-----------|------|
-| `kind` | `cty.String` |
-| `name` | `cty.String` |
-| `from` | `cty.String` |
-| `into` | `cty.String` |
-| `head_branch` | `cty.String` |
-| `base_branch` | `cty.String` |
-| `number` | `cty.Number` |
-| `url` | `cty.String` |
-| `draft` | `cty.Bool` |
-
-**Type**: `object({kind=string, name=string, from=string, into=string, head_branch=string, base_branch=string, number=number, url=string, draft=bool})`
+**Type**: `object({address=string, kind=string, type=string, name=string, pr_number=number, pr_url=string, head_branch=string, base_branch=string, head_sha=string})`
+(plus golden's `id=string`).
 
 ## 5. Assertions
 
-`TestToolActionValueContract`, `TestGitPushValueContract` and `TestGitHubPRValueContract`
-assert, per type:
+`TestToolActionValueContract`, `TestGitPushValueContract`, `TestGitHubPRValueContract` and
+`TestActionAllThreeTypesPlanTogether` assert, per type:
 
-1. `Value().Type().IsObjectType()` and that the attribute-type map equals the table above.
-2. `kind` and `name` are known (`IsKnown()`), all other attributes are unknown.
-3. `Value()` on an unplanned block returns `cty.DynamicVal`.
+1. The value resolves through `EvalContext().Variables["action"].GetAttr(<type>).GetAttr(<name>)`.
+2. The attribute-type map equals the table above plus golden's `id`.
+3. `address`, `kind`, `type` and `name` are known; every other attribute is unknown and keeps
+   its declared static type (`pr_number` is `cty.Number`).
+4. `for_each` publishes `action.<type>.<name>[<key>]` (asserted by
+   `TestActionAcceptsGoldenMetaBlocks` and `TestPlanActionForEachIndexAddress`).

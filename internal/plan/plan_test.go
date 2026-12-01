@@ -453,6 +453,15 @@ func TestDisplayStripsInternalExprFieldsByKindWithoutDroppingUserAttrs(t *testin
 					},
 				},
 			},
+			{
+				Address: "action.git_push.push",
+				Kind:    "action",
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"type":        cty.StringVal("git_push"),
+					"config_expr": cty.StringVal("config {\n  from = \"leak-action-config\"\n}"),
+					"tool_id":     cty.StringVal("keep-action-attr"),
+				}),
+			},
 		},
 	})
 	require.NoError(t, err)
@@ -461,7 +470,9 @@ func TestDisplayStripsInternalExprFieldsByKindWithoutDroppingUserAttrs(t *testin
 	require.NoError(t, err)
 	assert.Contains(t, displayed, "keep-harness-option")
 	assert.Contains(t, displayed, "keep-module-input")
+	assert.Contains(t, displayed, "keep-action-attr")
 	assert.NotContains(t, displayed, "leak-me")
+	assert.NotContains(t, displayed, "leak-action-config")
 }
 
 func TestSaveAndLoadArchiveDeterministicAndCrossDirectory(t *testing.T) {
