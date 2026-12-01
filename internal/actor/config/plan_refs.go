@@ -6,6 +6,8 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -186,15 +188,8 @@ func (idx *planIndex) collectNodeRefs(entry indexedNode, dst map[string]struct{}
 	case "worker":
 		idx.collectWorkerRefs(entry, node.Config, dst)
 	case "dynamic_worker":
-		workersVal, ok := ctyObjectAttr(node.Config, "workers")
-		if ok {
-			unmarked, _ := workersVal.UnmarkDeep()
-			if unmarked != cty.NilVal && !unmarked.IsNull() && unmarked.IsKnown() && unmarked.CanIterateElements() {
-				for it := unmarked.ElementIterator(); it.Next(); {
-					_, elem := it.Element()
-					idx.collectWorkerRefs(entry, elem, dst)
-				}
-			}
+		if !idx.collectKnownWorkersRefs(entry, node.Config, dst) {
+			idx.collectDeferredWorkersRefs(entry, node.Config, dst, map[string]struct{}{entry.node.Address: {}})
 		}
 	case "merge":
 		idx.collectSourceRefsForNode(entry, node.Config, dst)
@@ -206,6 +201,93 @@ func (idx *planIndex) collectNodeRefs(entry indexedNode, dst map[string]struct{}
 				}
 			}
 		}
+	}
+}
+
+// collectKnownWorkersRefs extracts refs from a plan-time known workers list and reports
+// whether such a list was available.
+func (idx *planIndex) collectKnownWorkersRefs(entry indexedNode, cfg cty.Value, dst map[string]struct{}) bool {
+	workersVal, ok := ctyObjectAttr(cfg, "workers")
+	if !ok {
+		return false
+	}
+	unmarked, _ := workersVal.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
+		return false
+	}
+	for it := unmarked.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		idx.collectWorkerRefs(entry, elem, dst)
+	}
+	return true
+}
+
+// collectDeferredWorkersRefs resolves refs for an Apply-time deferred workers list by
+// statically walking the saved workers expression: element objects only exist at Apply, so
+// the referenced harness/sandbox/model_provider/tool blocks must be resolved from the AST.
+func (idx *planIndex) collectDeferredWorkersRefs(entry indexedNode, cfg cty.Value, dst map[string]struct{}, seen map[string]struct{}) {
+	raw, ok := ctyStringAttr(cfg, "workers_expr")
+	if !ok {
+		return
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return
+	}
+	expr, diags := hclsyntax.ParseExpression([]byte(raw), entry.node.Address+".workers", hcl.InitialPos)
+	if diags.HasErrors() {
+		return
+	}
+	for _, traversal := range expr.Variables() {
+		addr, ok := referencedBlockAddress(traversal)
+		if !ok {
+			continue
+		}
+		target, exists := idx.resolveRefAddr(entry, addr)
+		if !exists {
+			continue
+		}
+		if _, visited := seen[target.node.Address]; visited {
+			continue
+		}
+		seen[target.node.Address] = struct{}{}
+		idx.collectReferencedBlockRefs(target, dst, seen)
+	}
+}
+
+// referencedBlockAddress converts a static traversal such as harness.work_h.env_refs into
+// the block address harness.work_h, ignoring the leading for-expression iterator locals.
+func referencedBlockAddress(traversal hcl.Traversal) (string, bool) {
+	if len(traversal) < 2 {
+		return "", false
+	}
+	root, ok := traversal[0].(hcl.TraverseRoot)
+	if !ok {
+		return "", false
+	}
+	attr, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return "", false
+	}
+	switch root.Name {
+	case "source", "sandbox", "harness", "model_provider", "go_tool", "mcp_server", "external_tool", "worker", "merge", "dynamic_worker":
+		return root.Name + "." + attr.Name, true
+	}
+	return "", false
+}
+
+func (idx *planIndex) collectReferencedBlockRefs(target indexedNode, dst map[string]struct{}, seen map[string]struct{}) {
+	switch target.node.Kind {
+	case "worker":
+		idx.collectWorkerRefs(target, target.node.Config, dst)
+	case "dynamic_worker":
+		if !idx.collectKnownWorkersRefs(target, target.node.Config, dst) {
+			idx.collectDeferredWorkersRefs(target, target.node.Config, dst, seen)
+		}
+	case "merge":
+		idx.collectSourceRefsForNode(target, target.node.Config, dst)
+	default:
+		extractResourceNodeRefs(target.node, dst)
 	}
 }
 
@@ -310,7 +392,13 @@ func upstreamSourceURL(cfg cty.Value) (string, bool) {
 
 func (idx *planIndex) collectSourceRefsForNode(entry indexedNode, cfg cty.Value, dst map[string]struct{}) {
 	sourceURL, hasURL := ctyStringAttr(cfg, "source_url")
-	if !hasURL || strings.TrimSpace(sourceURL) == "" {
+	fmt.Printf("DBG addr=%s url=%q has=%v deps=%v srcByPlan=%d all=%d\n", entry.node.Address, sourceURL, hasURL, entry.node.Dependencies, len(idx.sourcesByPlan[entry.modulePlan]), len(idx.allSources))
+	// An empty source_url means the upstream URL is only known at Apply time, so it must
+	// not short-circuit the candidate-source fallback below.
+	if strings.TrimSpace(sourceURL) == "" {
+		hasURL = false
+	}
+	if !hasURL {
 		if url, ok := upstreamSourceURL(cfg); ok {
 			sourceURL, hasURL = url, true
 		}

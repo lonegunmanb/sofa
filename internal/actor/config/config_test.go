@@ -694,12 +694,17 @@ module "child" {
 		"HOST_WORK_HARNESS_REGION",
 	}, step2Refs)
 
-	// dynamic_worker.dyn (both canonical base and expanded instance address)
+	// dynamic_worker.dyn (both canonical base and expanded instance address).
+	// The workers element and its qc both reference harness/model_provider/MCP blocks, and the
+	// instance container runs that qc, so every referenced secret must be present.
 	dynRefs, err := configactor.ExtractNodeEnvRefs(planned, `dynamic_worker.dyn["check-1"]`)
 	require.NoError(t, err)
 	assert.Equal(t, []string{
+		"HOST_MCP_HTTP_TOKEN",
 		"HOST_MCP_STDIO_PASS",
 		"HOST_PRIMARY_GIT_TOKEN",
+		"HOST_QC_BEARER_TOKEN",
+		"HOST_QC_HARNESS_KEY",
 		"HOST_WORK_HARNESS_KEY",
 		"HOST_WORK_HARNESS_REGION",
 		"HOST_WORK_OPENAI_KEY",
@@ -1066,9 +1071,11 @@ module "child" {
 					CanonicalAddress: "dynamic_worker.dyn",
 					Kind:             "dynamic_worker",
 					Config: cty.ObjectVal(map[string]cty.Value{
-						"content": cty.ObjectVal(map[string]cty.Value{
-							"upstream":   cty.UnknownVal(cty.String),
-							"source_url": cty.StringVal(""),
+						"workers": cty.ListVal([]cty.Value{
+							cty.ObjectVal(map[string]cty.Value{
+								"upstream":   cty.UnknownVal(cty.String),
+								"source_url": cty.StringVal(""),
+							}),
 						}),
 					}),
 				},
