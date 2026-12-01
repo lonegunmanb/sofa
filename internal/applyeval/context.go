@@ -677,11 +677,7 @@ func buildDynamicWorkerValue(node plan.NodeSpec, res DynamicWorkerRuntimeResult,
 	}
 	name := nodeSimpleName(node, res.Name)
 
-	var contentCfg cty.Value
-	if hasAttr(node.Config, "content") {
-		contentCfg = node.Config.GetAttr("content")
-	}
-	itemType, hasResult := dynamicWorkerItemType(contentCfg)
+	itemType, hasResult := dynamicWorkerItemType(dynamicWorkerElementAt(node, 0))
 
 	if !completed {
 		return cty.ObjectVal(map[string]cty.Value{
@@ -716,13 +712,14 @@ func buildDynamicWorkerValue(node plan.NodeSpec, res DynamicWorkerRuntimeResult,
 	branches := make([]cty.Value, 0, len(keys))
 	for _, k := range keys {
 		inst := res.Instances[k]
+		elemCfg := dynamicWorkerElementByName(node, k)
 		branches = append(branches, cty.StringVal(inst.WorkBranch))
 
 		itemAttrs := map[string]cty.Value{
 			"work_branch": cty.StringVal(inst.WorkBranch),
 			"commit_sha":  cty.StringVal(inst.CommitSHA),
-			"url":         upstreamURLValue(contentCfg),
-			"artifact":    buildWorkerArtifactsObject(contentCfg, inst.Artifacts, true),
+			"url":         upstreamURLValue(elemCfg),
+			"artifact":    buildWorkerArtifactsObject(elemCfg, inst.Artifacts, true),
 		}
 		if hasResult {
 			if inst.Result != nil {
@@ -785,6 +782,45 @@ func buildModuleValue(node plan.NodeSpec, res ModuleRuntimeResult, completed boo
 		outMap[k] = val
 	}
 	return cty.ObjectVal(outMap)
+}
+
+// dynamicWorkerElementAt returns the workers element at index, or cty.NilVal when the
+// workers value is unknown (Apply-time expression) or the index is out of range.
+func dynamicWorkerElementAt(node plan.NodeSpec, index int) cty.Value {
+	list, ok := dynamicWorkerListElements(node)
+	if !ok || index < 0 || index >= len(list) {
+		return cty.NilVal
+	}
+	return list[index]
+}
+
+func dynamicWorkerElementByName(node plan.NodeSpec, name string) cty.Value {
+	list, ok := dynamicWorkerListElements(node)
+	if !ok {
+		return cty.NilVal
+	}
+	for _, elem := range list {
+		if readStringAttr(elem, "name") == name {
+			return elem
+		}
+	}
+	return cty.NilVal
+}
+
+func dynamicWorkerListElements(node plan.NodeSpec) ([]cty.Value, bool) {
+	if !hasAttr(node.Config, "workers") {
+		return nil, false
+	}
+	unmarked, _ := node.Config.GetAttr("workers").UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
+		return nil, false
+	}
+	elems := make([]cty.Value, 0, unmarked.LengthInt())
+	for it := unmarked.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		elems = append(elems, elem)
+	}
+	return elems, true
 }
 
 func dynamicWorkerItemType(contentCfg cty.Value) (cty.Type, bool) {
