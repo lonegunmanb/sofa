@@ -45,11 +45,11 @@ failure.
    and a configured fallback mirror does, when the gate runs, then the child `go` commands use that
    mirror, `GOSUMDB=off` is applied, and one notice line naming both the rejected chain and the
    selected mirror is printed to stderr.
-3. **First fallback unreachable, later fallback reachable** — Then the first reachable candidate in
-   order wins.
-4. **Nothing reachable** — Then the environment is returned unchanged and a warning names the
-   configured chain plus the `SOFA_GO_MODULE_PROXY_FALLBACKS` knob, so the real `go` error surfaces
-   rather than a silent stall.
+3. **First fallback fails, later fallback works** — Then the later one wins, because mirror selection
+   is confirmed by a real download rather than a health probe alone.
+4. **Nothing works** — Then every candidate is attempted in order, each failure is reported with the
+   `GOPROXY` that was tried, and the run finishes against the operator's own configuration so the real
+   `go` error surfaces rather than a silent stall.
 5. **`GOPROXY=off`** — Then the gate never probes and never overrides; an explicitly offline run is
    honoured.
 6. **Chain without probeable elements** — Given a chain of only `direct` (or only `off`), then the
@@ -85,10 +85,10 @@ cannot substitute module bytes.
 - **Fallback mirror also blocked mid-run**: the child `go` command fails loudly with its own error;
   the gate reports `go vet ./...`/`go test ./...` failure. The operator sets
   `SOFA_GO_MODULE_PROXY_FALLBACKS` (or `GOPROXY`) to a reachable mirror.
-- **False override behind a slow corporate proxy**: the probe is bounded (4s by default) but a proxy
-  slower than the bound could be wrongly rejected. Mitigation: an explicit `GOPROXY`/`GOSUMDB` in the
-  environment always wins; operators can set `SOFA_GO_MODULE_PROXY_FALLBACKS` to their own mirror,
-  and the notice line always names what changed.
+- **False override behind a slow corporate proxy**: the probe is bounded (4s by default) and only
+  orders candidates; a working proxy is still attempted (last rather than first) and wins as soon as
+  its download succeeds. An explicit `GOPROXY`/`GOSUMDB` always wins, and every notice line names what
+  changed.
 - **Regression in gate semantics**: `gofmt`, `go vet`, `go test` remain the sole pass/fail authority;
   the resolver may only change `GOPROXY`/`GOSUMDB` in the child environment.
 
