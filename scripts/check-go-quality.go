@@ -3,40 +3,26 @@
 // Command check-go-quality runs a portable gofmt check, go vet ./..., and
 // go test ./... -count=1 across Windows, macOS, and Linux (both host and
 // container sandboxes) without requiring POSIX sh or tripping on Windows
-// core.autocrlf CRLF checkouts or .sofa* runtime directories. It also resolves a
-// reachable Go module proxy so vet/test never hang on a blackholed default proxy.
+// core.autocrlf CRLF checkouts or .sofa* runtime directories.
+//
+// The module-source policy (see specs/096-quality-gate-module-proxy-fallback) is
+// implemented in internal/gatequality so that it is covered by `go test ./...`;
+// this file only wires it in. It affects which proxy the child `go` commands use
+// and never their pass/fail verdict.
 package main
 
 import (
 	"bytes"
 	"fmt"
 	"go/format"
-	"io"
 	"io/fs"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
-	"time"
+
+	"github.com/lonegunmanb/sofa/internal/gatequality"
 )
-
-// defaultGoProxy mirrors the `go` command's built-in GOPROXY default.
-const defaultGoProxy = "https://proxy.golang.org,direct"
-
-// moduleProxyFallbacks is the ordered candidate list probed when the configured
-// GOPROXY chain is unreachable (air-gapped or egress-filtered sandboxes, where
-// the default proxy blackholes connections and `go vet`/`go test` hang until the
-// gate times out). Override with SOFA_GO_MODULE_PROXY_FALLBACKS (comma-separated).
-var moduleProxyFallbacks = []string{"https://goproxy.cn", "https://goproxy.io"}
-
-// moduleProxyProbeTimeout bounds each reachability probe so an unreachable
-// proxy fails fast instead of stalling the quality gate.
-const moduleProxyProbeTimeout = 4 * time.Second
-
-// moduleProxyProbePath is a module every Go proxy can answer, used only to
-// decide whether the endpoint is alive.
-const moduleProxyProbePath = "/github.com/stretchr/testify/@v/list"
 
 func main() {
 	if err := run(); err != nil {
@@ -72,115 +58,6 @@ func sanitizedEnv() []string {
 		out = append(out, kv)
 	}
 	return out
-}
-
-// ensureReachableModuleProxy returns env with a GOPROXY the child `go` commands
-// can actually reach. A working configuration is left untouched; otherwise the
-// first reachable fallback mirror is selected and GOSUMDB is disabled (go.sum
-// hashes still pin every module, but sum.golang.org is typically blocked in the
-// same environments). When nothing is reachable the env is returned unchanged so
-// the real `go` error surfaces instead of a gate timeout.
-func ensureReachableModuleProxy(env []string) []string {
-	chain := configuredGoProxy(env)
-	if strings.TrimSpace(chain) == "off" {
-		return env
-	}
-	if moduleProxyChainReachable(chain) {
-		return env
-	}
-	for _, base := range moduleProxyFallbacksFor(env) {
-		base = strings.TrimSpace(base)
-		if base == "" || !moduleProxyReachable(base) {
-			continue
-		}
-		fmt.Fprintf(os.Stderr, "check-go-quality: GOPROXY %q is unreachable, using %q with GOSUMDB=off\n", chain, base)
-		env = setEnvValue(env, "GOPROXY", base)
-		return setEnvValue(env, "GOSUMDB", "off")
-	}
-	fmt.Fprintf(os.Stderr, "check-go-quality: warning: no reachable Go module proxy found (configured %q); set GOPROXY or SOFA_GO_MODULE_PROXY_FALLBACKS\n", chain)
-	return env
-}
-
-// moduleProxyFallbacksFor returns the candidate mirrors, honouring the
-// SOFA_GO_MODULE_PROXY_FALLBACKS comma-separated override.
-func moduleProxyFallbacksFor(env []string) []string {
-	if v, ok := envValue(env, "SOFA_GO_MODULE_PROXY_FALLBACKS"); ok && strings.TrimSpace(v) != "" {
-		return strings.Split(v, ",")
-	}
-	return moduleProxyFallbacks
-}
-
-// configuredGoProxy resolves the effective GOPROXY: an explicit environment
-// value wins, otherwise the `go env` configuration, otherwise the go default.
-func configuredGoProxy(env []string) string {
-	if v, ok := envValue(env, "GOPROXY"); ok && strings.TrimSpace(v) != "" {
-		return v
-	}
-	cmd := exec.Command("go", "env", "GOPROXY")
-	cmd.Env = env
-	out, err := cmd.Output()
-	if err != nil {
-		return defaultGoProxy
-	}
-	if v := strings.TrimSpace(string(out)); v != "" {
-		return v
-	}
-	return defaultGoProxy
-}
-
-// moduleProxyChainReachable reports whether any mirror in a GOPROXY chain
-// answers. Unprobeable entries (`direct`, `off`) are skipped so that a chain
-// consisting only of them keeps the go command's own semantics.
-func moduleProxyChainReachable(chain string) bool {
-	for _, element := range strings.Split(chain, ",") {
-		element = strings.TrimSpace(strings.SplitN(element, "|", 2)[0])
-		if !strings.HasPrefix(element, "http://") && !strings.HasPrefix(element, "https://") {
-			continue
-		}
-		if moduleProxyReachable(element) {
-			return true
-		}
-	}
-	return false
-}
-
-// moduleProxyReachable performs a bounded probe of a single GOPROXY endpoint.
-func moduleProxyReachable(base string) bool {
-	url := strings.TrimSuffix(base, "/") + moduleProxyProbePath
-	client := &http.Client{Timeout: moduleProxyProbeTimeout}
-	req, err := http.NewRequest(http.MethodGet, url, nil)
-	if err != nil {
-		return false
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return false
-	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, resp.Body)
-	return resp.StatusCode < http.StatusInternalServerError
-}
-
-func envValue(env []string, key string) (string, bool) {
-	for _, kv := range env {
-		k, v, ok := strings.Cut(kv, "=")
-		if ok && strings.EqualFold(k, key) {
-			return v, true
-		}
-	}
-	return "", false
-}
-
-func setEnvValue(env []string, key, value string) []string {
-	out := make([]string, 0, len(env)+1)
-	for _, kv := range env {
-		k, _, ok := strings.Cut(kv, "=")
-		if ok && strings.EqualFold(k, key) {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return append(out, key+"="+value)
 }
 
 func checkGofmt(root string) ([]string, error) {
@@ -220,8 +97,29 @@ func checkGofmt(root string) ([]string, error) {
 	return unformatted, err
 }
 
+// resolveModuleProxy makes sure the child `go` commands can reach a module
+// source. On a cold cache behind blackholed egress the default proxy stalls
+// until the gate's own timeout, which is indistinguishable from a code-quality
+// failure; a reachable mirror turns that into a real verdict.
+func resolveModuleProxy(env []string) []string {
+	configured := gatequality.EffectiveProxy(env, func() (string, error) {
+		cmd := exec.Command("go", "env", "GOPROXY")
+		cmd.Env = env
+		out, err := cmd.Output()
+		return string(out), err
+	})
+	return gatequality.ResolveModuleProxy(gatequality.Config{
+		Configured: configured,
+		Env:        env,
+		Probe:      gatequality.HTTPProbe{}.Reachable,
+		Logf: func(format string, args ...any) {
+			fmt.Fprintf(os.Stderr, "check-go-quality: "+format+"\n", args...)
+		},
+	})
+}
+
 func run() error {
-	env := ensureReachableModuleProxy(sanitizedEnv())
+	env := resolveModuleProxy(sanitizedEnv())
 
 	unformatted, err := checkGofmt(".")
 	if err != nil {
