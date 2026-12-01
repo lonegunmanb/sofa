@@ -827,7 +827,7 @@ dynamic_worker "checks" {
 
 merge "integrate" {
   upstream     = { source = source.project, ref = var.base_branch }
-  sources      = dynamic_worker.checks.work_branches
+  sources      = dynamic_worker.checks
 }
 
 output "merged_branch" {
@@ -941,6 +941,149 @@ output "merged_branch" {
 	assert.Empty(t, h.gitAdapter.deleted())
 	_, err = h.blobStore.Stat(h.ctx, meta.Key)
 	require.NoError(t, err)
+}
+
+func TestRunActor_MergeBlockReferenceSourcesStreamCandidates(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-refs")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+
+merge "pre" {
+  upstream = worker.a
+  sources  = [worker.b]
+}
+
+merge "integrate" {
+  upstream = worker.a
+  sources  = [worker.b, merge.pre]
+}
+
+output "integrated" {
+  value = merge.integrate.work_branch
+}
+`,
+	})
+
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		Namespace:   "default",
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, h.mergeCtrl.enqueuedSnapshots(), "no candidate may be enqueued before it completes")
+
+	// Complete worker.a (the upstream of both merges) while worker.b is still RUNNING: the merge bases
+	// must start without waiting for the candidate-only worker.b reference.
+	aBranch := git.WorkBranchName(h.runID, "worker.a")
+	h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+	assert.Empty(t, h.mergeCtrl.enqueuedSnapshots(), "worker.b is still running so no candidate is ready")
+
+	// worker.b completing streams it as a candidate into BOTH merges, individually.
+	bBranch := git.WorkBranchName(h.runID, "worker.b")
+	h.completeNode(t, "worker.b", bBranch, shaW2, nil)
+
+	enq := h.mergeCtrl.enqueuedSnapshots()
+	require.Len(t, enq, 2, "worker.b must stream into merge.pre and merge.integrate")
+	byMerge := make(map[string]merge.EnqueueCandidateReq, len(enq))
+	for _, e := range enq {
+		byMerge[e.MergeNodeAddr] = e
+		assert.Equal(t, "worker.b", e.SourceNodeAddr)
+		assert.Equal(t, bBranch, e.CandidateBranch)
+		assert.Equal(t, aBranch, e.BasedSource, "base branch must stay worker.a")
+	}
+	require.Contains(t, byMerge, "merge.pre")
+	require.Contains(t, byMerge, "merge.integrate")
+
+	// Completing merge.pre turns it into a candidate for merge.integrate.
+	preBranch := git.WorkBranchName(h.runID, "merge.pre")
+	_, err = h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:              h.runID,
+		MergeNodeAddr:      "merge.pre",
+		MergeEpoch:         1,
+		SourceNodeAddr:     "worker.b",
+		SourceEpoch:        1,
+		CandidateBranch:    bBranch,
+		TargetBranch:       preBranch,
+		SharedTargetBranch: false,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusSucceeded,
+			TargetBranch:    preBranch,
+			LatestTargetSHA: shaMerge,
+			MergedCommitSHA: shaMerge,
+		},
+		OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+
+	enq = h.mergeCtrl.enqueuedSnapshots()
+	require.Len(t, enq, 3, "merge.pre must stream into merge.integrate as a candidate")
+	var preEnqueued bool
+	for _, e := range enq {
+		if e.MergeNodeAddr == "merge.integrate" && e.SourceNodeAddr == "merge.pre" {
+			preEnqueued = true
+			assert.Equal(t, preBranch, e.CandidateBranch)
+		}
+	}
+	require.True(t, preEnqueued, "merge.integrate must enqueue the merge.pre block reference")
+
+	// Deliver merge.integrate results for its two candidates.
+	integrateBranch := git.WorkBranchName(h.runID, "merge.integrate")
+	for _, item := range []struct{ src, cand string }{
+		{"worker.b", bBranch},
+		{"merge.pre", preBranch},
+	} {
+		_, mErr := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+			RunID:              h.runID,
+			MergeNodeAddr:      "merge.integrate",
+			MergeEpoch:         1,
+			SourceNodeAddr:     item.src,
+			SourceEpoch:        1,
+			CandidateBranch:    item.cand,
+			TargetBranch:       integrateBranch,
+			SharedTargetBranch: false,
+			Result: runner.MergeCandidateResult{
+				Status:          runner.MergeStatusSucceeded,
+				TargetBranch:    integrateBranch,
+				LatestTargetSHA: shaMerge,
+				MergedCommitSHA: shaMerge,
+			},
+			OccurredAt: time.Now().UTC(),
+		})
+		require.NoError(t, mErr)
+	}
+
+	stateResp, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	require.Equal(t, run.RunStatusSucceeded, stateResp.Status)
+	outVal, err := stateResp.Outputs["integrated"].DecodeValue()
+	require.NoError(t, err)
+	assert.Equal(t, integrateBranch, outVal.AsString())
 }
 
 func TestRunActor_FallbackCascadeAndMaxCyclesExceeded(t *testing.T) {
@@ -1105,7 +1248,7 @@ dynamic_worker "tasks" {
 
 merge "integrate" {
   upstream     = source.project
-  sources      = dynamic_worker.tasks.work_branches
+  sources      = dynamic_worker.tasks
   max_reworks  = 2
 }
 `,
@@ -1230,7 +1373,7 @@ worker "w1" {
 merge "shared_int" {
   upstream      = source.project
   target_branch = "integration/shared"
-  sources       = [worker.w1.work_branch]
+  sources       = [worker.w1]
 }
 `,
 	})
@@ -1295,7 +1438,7 @@ worker "w1" {
 
 merge "local_int" {
   upstream     = source.project
-  sources      = [worker.w1.work_branch]
+  sources      = [worker.w1]
 }
 `,
 	})
@@ -1496,11 +1639,15 @@ dynamic_worker "checks" {
 
 merge "integrate" {
   upstream     = source.project
-  sources      = dynamic_worker.checks.work_branches
+  sources      = dynamic_worker.checks
 }
 
 output "merged" {
   value = merge.integrate.work_branch
+}
+
+output "merged_sha" {
+  value = merge.integrate.commit_sha
 }
 `,
 	})
@@ -1518,6 +1665,9 @@ output "merged" {
 	outVal, err := stEmpty.Outputs["merged"].DecodeValue()
 	require.NoError(t, err)
 	assert.Equal(t, git.WorkBranchName(hEmpty.runID, "merge.integrate"), outVal.AsString())
+	shaVal, err := stEmpty.Outputs["merged_sha"].DecodeValue()
+	require.NoError(t, err)
+	assert.Equal(t, shaBase, shaVal.AsString(), "zero-candidate merge must converge at BaseSHA")
 
 	// Part 2: RegisterManagedBranch protects source branch, WAITING_HUMAN + ListDecisions,
 	// and merge max_reworks exhaustion transitions Run to FAILED.
@@ -1544,7 +1694,7 @@ worker "w1" {
 
 merge "integrate" {
   upstream     = source.project
-  sources      = [worker.w1.work_branch]
+  sources      = [worker.w1]
   max_reworks  = 0
 }
 `,
@@ -1748,7 +1898,7 @@ module "sub" {
 
 merge "final" {
   upstream     = source.project
-  sources      = [worker.w1.work_branch]
+  sources      = [worker.w1]
 }
 `,
 		"modules/sub/main.sofa.hcl": `
@@ -1769,7 +1919,7 @@ worker "child" {
 
 merge "sub_merge" {
   upstream     = { source = source.project, ref = var.base_branch }
-  sources      = [worker.child.work_branch]
+  sources      = [worker.child]
 }
 
 output "child_branch" {
@@ -1905,3 +2055,208 @@ worker "w1" {
 var _ = golden.SensitiveMark
 var _ = cty.String
 var _ = errors.Is
+
+func TestRunActor_MergeCandidateEnqueueFollowsDeclarationOrder(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-order")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+
+worker "z" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Z"
+}
+
+merge "pre" {
+  upstream = worker.a
+  sources  = [worker.a]
+}
+
+merge "integrate" {
+  upstream = worker.z
+  sources  = [worker.b, worker.a, merge.pre]
+}
+
+output "integrated" {
+  value = merge.integrate.work_branch
+}
+`,
+	})
+
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		Namespace:   "default",
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, h.mergeCtrl.enqueuedSnapshots(), "no candidate may be enqueued before it completes")
+
+	// Complete every candidate of merge.integrate BEFORE its upstream (worker.z) finishes, so the
+	// merge node collects all ready candidates in a single reconcile pass.
+	aBranch := git.WorkBranchName(h.runID, "worker.a")
+	bBranch := git.WorkBranchName(h.runID, "worker.b")
+	zBranch := git.WorkBranchName(h.runID, "worker.z")
+
+	h.completeNode(t, "worker.b", bBranch, shaW1, nil)
+	assert.Empty(t, h.mergeCtrl.enqueuedSnapshots(), "merge.integrate must wait for its upstream worker.z")
+
+	h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+	// merge.pre's upstream is worker.a, so worker.a streams into merge.pre only.
+	enq := h.mergeCtrl.enqueuedSnapshots()
+	require.Len(t, enq, 1)
+	require.Equal(t, "merge.pre", enq[0].MergeNodeAddr)
+	require.Equal(t, "worker.a", enq[0].SourceNodeAddr)
+
+	preBranch := git.WorkBranchName(h.runID, "merge.pre")
+	_, err = h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:              h.runID,
+		MergeNodeAddr:      "merge.pre",
+		MergeEpoch:         1,
+		SourceNodeAddr:     "worker.a",
+		SourceEpoch:        1,
+		CandidateBranch:    aBranch,
+		TargetBranch:       preBranch,
+		SharedTargetBranch: false,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusSucceeded,
+			TargetBranch:    preBranch,
+			LatestTargetSHA: shaMerge,
+			MergedCommitSHA: shaMerge,
+		},
+		OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	assert.Len(t, h.mergeCtrl.enqueuedSnapshots(), 1, "merge.integrate still waits for worker.z")
+
+	// worker.z completing releases merge.integrate: every candidate is already SUCCEEDED, so a single
+	// reconcile pass enqueues them all and the order must follow the declaration order.
+	h.completeNode(t, "worker.z", zBranch, shaW1, nil)
+
+	var integrateOrder []string
+	for _, e := range h.mergeCtrl.enqueuedSnapshots() {
+		if e.MergeNodeAddr == "merge.integrate" {
+			integrateOrder = append(integrateOrder, e.SourceNodeAddr)
+		}
+	}
+	require.Equal(t, []string{"worker.b", "worker.a", "merge.pre"}, integrateOrder,
+		"candidates must be enqueued in sources declaration order, never lexicographically")
+}
+
+func TestRunActor_MergeCandidateEnqueueExpandsDynamicWorkerInKeysOrder(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-dyn-order")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+
+worker "z" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Z"
+}
+
+dynamic_worker "impl" {
+  dynamic "worker" {
+    for_each = toset(["two", "one"])
+    content {
+      upstream      = source.project
+      model         = "gpt-5"
+      system_prompt = "Do ${worker.key}"
+    }
+  }
+}
+
+merge "integrate" {
+  upstream = worker.z
+  sources  = [worker.b, dynamic_worker.impl, worker.a]
+}
+
+output "integrated" {
+  value = merge.integrate.work_branch
+}
+`,
+	})
+
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		Namespace:   "default",
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	twoAddr := "dynamic_worker.impl[two]"
+	oneAddr := "dynamic_worker.impl[one]"
+	aBranch := git.WorkBranchName(h.runID, "worker.a")
+	bBranch := git.WorkBranchName(h.runID, "worker.b")
+	zBranch := git.WorkBranchName(h.runID, "worker.z")
+	twoBranch := git.WorkBranchName(h.runID, twoAddr)
+	oneBranch := git.WorkBranchName(h.runID, oneAddr)
+
+	// Complete every candidate before the merge upstream (worker.z) so one reconcile pass enqueues all.
+	h.completeNode(t, "worker.b", bBranch, shaW1, nil)
+	h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+	h.completeNode(t, twoAddr, twoBranch, shaW1, nil)
+	h.completeNode(t, oneAddr, oneBranch, shaW1, nil)
+	assert.Empty(t, h.mergeCtrl.enqueuedSnapshots(), "merge.integrate must wait for its upstream worker.z")
+
+	h.completeNode(t, "worker.z", zBranch, shaW1, nil)
+
+	var order []string
+	for _, e := range h.mergeCtrl.enqueuedSnapshots() {
+		if e.MergeNodeAddr == "merge.integrate" {
+			order = append(order, e.SourceNodeAddr)
+		}
+	}
+	require.Equal(t, []string{"worker.b", oneAddr, twoAddr, "worker.a"}, order,
+		"a dynamic_worker element must expand in place, in persisted DynamicKeys order")
+}

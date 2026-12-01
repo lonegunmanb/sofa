@@ -622,7 +622,7 @@ dynamic_worker "dyn" {
 
 merge "integrate" {
   upstream     = source.primary
-  sources      = dynamic_worker.dyn.work_branches
+  sources      = dynamic_worker.dyn
 }
 
 module "child" {
@@ -948,7 +948,7 @@ worker "child_unknown" {
 
 merge "child_merge_unknown" {
   upstream     = { source = source.repo, ref = var.unknown_branch }
-  sources      = [worker.child_unknown.work_branch]
+  sources      = [worker.child_unknown]
 }
 `)
 

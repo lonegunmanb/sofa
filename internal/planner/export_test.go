@@ -221,7 +221,7 @@ dynamic_worker "verify" {
 
 merge "integrate" {
   upstream = worker.plan_step
-  sources      = dynamic_worker.verify.work_branches
+  sources      = dynamic_worker.verify
   gatekeeper "unit" {
     command = ["go", "test", "./..."]
   }
@@ -341,6 +341,14 @@ output "secret_out" {
 	assert.NotEmpty(t, modNode.Module.Plan.DeferredValidations()["branch_in"])
 	assert.True(t, modNode.Module.Inputs["secret_note"].HasMark(golden.SensitiveMark))
 
+	// merge.sources round-trips the code-producing block reference (not a branch-string list).
+	mergeConfig := byAddr["merge.integrate"].Config
+	mergeSources := mergeConfig.GetAttr("sources")
+	require.True(t, mergeSources.Type().IsObjectType(), "sources must stay a block reference object, got %s", mergeSources.Type().FriendlyName())
+	assert.Equal(t, "dynamic_worker", mergeSources.GetAttr("kind").AsString())
+	assert.Equal(t, "verify", mergeSources.GetAttr("name").AsString())
+	assert.Equal(t, "dynamic_worker.verify", mergeConfig.GetAttr("sources_expr").AsString())
+
 	// Tools metadata collected with JSON Schema
 	require.Len(t, exported.Tools(), 2)
 	for _, tool := range exported.Tools() {
@@ -363,11 +371,18 @@ output "secret_out" {
 	displayText, err := plan.Display(restored)
 	require.NoError(t, err)
 	assert.False(t, restored.Nodes()[0].Config.Type().HasAttribute("entrypoint"))
+	var restoredMergeSources cty.Value
 	for _, n := range restored.Nodes() {
+		if n.Address == "merge.integrate" {
+			restoredMergeSources = n.Config.GetAttr("sources")
+			assert.Equal(t, "dynamic_worker.verify", n.Config.GetAttr("sources_expr").AsString())
+		}
 		if n.Kind == "sandbox" {
 			assert.False(t, n.Config.Type().HasAttribute("entrypoint"))
 		}
 	}
+	require.NotEqual(t, cty.NilVal, restoredMergeSources, "merge.integrate must survive the .sofaplan round-trip")
+	assert.True(t, restoredMergeSources.RawEquals(mergeSources), "merge.sources block reference must round-trip unchanged")
 	for _, secret := range []string{
 		"sk-root-api-secret",
 		"mcp-hdr-secret",
@@ -713,4 +728,89 @@ sandbox "plain_env" {
 		require.True(t, nesting.Type().IsObjectType())
 		require.True(t, nesting.Type().HasAttribute("startup_timeout"))
 	}
+}
+
+func TestExportPlanMergeSourcesBlockReferenceListRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "main.sofa.hcl"), []byte(`source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+
+merge "pre" {
+  upstream = worker.a
+  sources  = [worker.a]
+}
+
+merge "integrate" {
+  upstream = worker.a
+  sources  = [worker.a, worker.b, merge.pre]
+}
+`), 0o600))
+
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{
+		Context:   context.Background(),
+		Directory: rootDir,
+	})
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	require.NoError(t, cfg.RunPlan())
+
+	exported, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+
+	var exportedSources cty.Value
+	for _, n := range exported.Nodes() {
+		if n.Address == "merge.integrate" {
+			exportedSources = n.Config.GetAttr("sources")
+			assert.Equal(t, "[worker.a, worker.b, merge.pre]", n.Config.GetAttr("sources_expr").AsString())
+		}
+	}
+	require.NotEqual(t, cty.NilVal, exportedSources)
+	require.True(t, exportedSources.Type().IsTupleType(), "mixed block references must export as a tuple, got %s", exportedSources.Type().FriendlyName())
+	require.Equal(t, 3, exportedSources.LengthInt())
+	kinds := make([]string, 0, 3)
+	for it := exportedSources.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		kinds = append(kinds, elem.GetAttr("kind").AsString())
+	}
+	assert.Equal(t, []string{"worker", "worker", "merge"}, kinds)
+
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	var restoredSources cty.Value
+	for _, n := range restored.Nodes() {
+		if n.Address == "merge.integrate" {
+			restoredSources = n.Config.GetAttr("sources")
+		}
+	}
+	require.NotEqual(t, cty.NilVal, restoredSources)
+	assert.True(t, restoredSources.RawEquals(exportedSources), "merge.sources block reference list must round-trip unchanged")
 }

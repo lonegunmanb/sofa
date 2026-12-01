@@ -284,7 +284,7 @@ dynamic_worker "verify" {
 
 merge "integrate" {
   upstream = worker.discover
-  sources      = dynamic_worker.verify.work_branches
+  sources      = dynamic_worker.verify
   gatekeeper "test" {
     command = ["go", "test", "./..."]
   }

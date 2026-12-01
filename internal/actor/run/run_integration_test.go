@@ -278,7 +278,7 @@ worker "step2" {
 
 merge "final" {
   upstream     = source.project
-  sources      = [worker.step2.work_branch]
+  sources      = [worker.step2]
 }
 
 output "final_branch" {

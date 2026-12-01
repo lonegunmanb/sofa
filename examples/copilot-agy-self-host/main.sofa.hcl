@@ -195,7 +195,7 @@ dynamic_worker "implement_slices" {
 merge "integrate" {
   upstream       = worker.plan_slices
   sandbox        = sandbox.qc_audit
-  sources        = dynamic_worker.implement_slices.work_branches
+  sources        = dynamic_worker.implement_slices
   strategy       = "rebase"
   max_reworks    = 2
   human_approval = var.human_approval
@@ -207,4 +207,10 @@ merge "integrate" {
     expect_exit_code       = 0
     require_clean_worktree = true
   }
+}
+
+# `preserve` 保护分支免于清理。推荐直接引用产出该分支的块：`url` 由 upstream 自动推导，
+# 多 source 的 Root 模块也无需重复书写 url（与 `branch = "..."` 字符串形态互斥）。
+preserve "integration_branch" {
+  upstream = merge.integrate
 }

@@ -95,7 +95,7 @@ dynamic_worker "checks" {
 
 merge "integrate" {
   upstream = worker.review
-  sources      = dynamic_worker.checks.work_branches
+  sources      = dynamic_worker.checks
 
   gatekeeper "unit" {
     command = ["go", "test", "./..."]
@@ -574,7 +574,7 @@ dynamic_worker "checks" {
 
 merge "integrate" {
   upstream = worker.impl
-  sources      = dynamic_worker.checks.work_branches
+  sources      = dynamic_worker.checks
 
   gatekeeper "unit" {
     command = ["go", "test", "./..."]
@@ -920,8 +920,8 @@ worker "review" {
   system_prompt = "review"
 }
 
-output "verified_branch" {
-  value = worker.review.work_branch
+output "reviewed" {
+  value = worker.review
 }
 `)
 		writePlannerFile(t, filepath.Join(rootDir, "workflow.sofa.hcl"), `
@@ -954,7 +954,7 @@ module "audit" {
 
 merge "final" {
   upstream = source.repo_a
-  sources      = [module.audit.verified_branch]
+  sources      = [module.audit.reviewed]
 }
 `)
 		cfg := newTestPlanner(t, rootDir, nil)
@@ -985,8 +985,8 @@ worker "review" {
   system_prompt = "review"
 }
 
-output "verified_branch" {
-  value = worker.review.work_branch
+output "reviewed" {
+  value = worker.review
 }
 `)
 		writePlannerFile(t, filepath.Join(rootDir, "workflow.sofa.hcl"), `
@@ -1019,7 +1019,7 @@ module "audit" {
 
 merge "final" {
   upstream = source.repo_b
-  sources      = [module.audit.verified_branch]
+  sources      = [module.audit.reviewed]
 }
 `)
 		cfg := newTestPlanner(t, rootDir, nil)
@@ -1506,7 +1506,7 @@ worker "review" {
 merge "integrate" {
   upstream  = { source = source.project, ref = var.in_branch }
   target_branch = "main"
-  sources       = [worker.review.work_branch]
+  sources       = [worker.review]
 }
 `)
 			preserveBlock := ""

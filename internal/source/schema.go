@@ -185,16 +185,20 @@ var _ golden.SingleValueBlock = (*SourceBlock)(nil)
 var _ golden.BaseDecode = (*SourceBlock)(nil)
 
 type PreserveConfig struct {
-	URL        string
-	Branch     specpkg.BranchRef
-	BranchExpr string
+	URL          string
+	Branch       specpkg.BranchRef
+	BranchExpr   string
+	Upstream     cty.Value
+	UpstreamExpr string
 }
 
 type PreserveBlock struct {
 	*golden.BaseBlock
-	URL     string
-	Branch  specpkg.BranchRef
-	planned cty.Value
+	URL          string
+	Branch       specpkg.BranchRef
+	Upstream     cty.Value
+	UpstreamExpr string
+	planned      cty.Value
 }
 
 func (p *PreserveBlock) Type() string            { return "" }
@@ -205,10 +209,12 @@ func (p *PreserveBlock) CanExecutePrePlan() bool { return false }
 func (p *PreserveBlock) Decode(block *golden.HclBlock, ctx *hcl.EvalContext) error {
 	p.URL = ""
 	p.Branch = specpkg.BranchRef{}
+	p.Upstream = cty.NilVal
+	p.UpstreamExpr = ""
 	p.planned = cty.NilVal
 
 	for name := range block.Body.Attributes {
-		if name != "url" && name != "branch" && !golden.MetaAttributeNames.Contains(name) {
+		if name != "url" && name != "branch" && name != "upstream" && !golden.MetaAttributeNames.Contains(name) {
 			return fmt.Errorf("preserve %q contains unknown attribute %q", p.Name(), name)
 		}
 	}
@@ -218,26 +224,71 @@ func (p *PreserveBlock) Decode(block *golden.HclBlock, ctx *hcl.EvalContext) err
 		}
 	}
 
-	urlAttribute, hasURL := block.Body.Attributes["url"]
-	if !hasURL {
-		return fmt.Errorf("preserve %q MUST declare url or be bound to a single root source", p.Name())
+	branchAttribute, hasBranch := block.Attributes()["branch"]
+	upstreamAttribute, hasUpstream := block.Attributes()["upstream"]
+	if hasBranch && hasUpstream {
+		return fmt.Errorf("preserve %q cannot set both branch and upstream", p.Name())
 	}
-	urlValue, diags := urlAttribute.Expr.Value(ctx)
-	if diags.HasErrors() {
-		return diags
-	}
-	urlValue, _ = urlValue.UnmarkDeep()
-	if !urlValue.IsKnown() || urlValue.IsNull() || !urlValue.Type().Equals(cty.String) {
-		return fmt.Errorf("preserve %q url must be a known non-null string", p.Name())
-	}
-	p.URL = urlValue.AsString()
-	if err := ValidateRepositoryURL(p.URL); err != nil {
-		return fmt.Errorf("preserve %q url: %w", p.Name(), err)
+	if !hasBranch && !hasUpstream {
+		return fmt.Errorf("preserve %q MUST declare branch or upstream", p.Name())
 	}
 
-	branchAttribute, hasBranch := block.Attributes()["branch"]
-	if !hasBranch {
-		return fmt.Errorf("preserve %q MUST declare branch", p.Name())
+	var resolvedUpstream specpkg.ResolvedUpstream
+	if hasUpstream {
+		upstreamValue, diags := upstreamAttribute.Expr.Value(ctx)
+		if diags.HasErrors() {
+			return diags
+		}
+		resolved, err := decodePreserveUpstream(upstreamValue, p.Name())
+		if err != nil {
+			return err
+		}
+		resolvedUpstream = resolved
+		p.Upstream = upstreamValue
+		p.UpstreamExpr = upstreamAttribute.ExprString()
+	}
+
+	urlAttribute, hasURL := block.Body.Attributes["url"]
+	if hasURL {
+		urlValue, diags := urlAttribute.Expr.Value(ctx)
+		if diags.HasErrors() {
+			return diags
+		}
+		urlValue, _ = urlValue.UnmarkDeep()
+		if !urlValue.IsKnown() || urlValue.IsNull() || !urlValue.Type().Equals(cty.String) {
+			return fmt.Errorf("preserve %q url must be a known non-null string", p.Name())
+		}
+		p.URL = urlValue.AsString()
+		if err := ValidateRepositoryURL(p.URL); err != nil {
+			return fmt.Errorf("preserve %q url: %w", p.Name(), err)
+		}
+		if hasUpstream && resolvedUpstream.URL != "" && p.URL != resolvedUpstream.URL {
+			return fmt.Errorf("preserve %q url %q must match upstream url %q", p.Name(), p.URL, resolvedUpstream.URL)
+		}
+	}
+
+	if hasUpstream {
+		unmarked, _ := p.Upstream.UnmarkDeep()
+		workBranch := unmarked.GetAttr("work_branch")
+		branch, err := specpkg.NewBranchRef(workBranch, p.UpstreamExpr+".work_branch")
+		if err != nil {
+			return fmt.Errorf("preserve %q upstream work_branch: %w", p.Name(), err)
+		}
+		p.Branch = branch
+		if p.URL == "" {
+			if resolvedUpstream.URL == "" {
+				return fmt.Errorf("preserve %q omits url and its upstream does not expose a known repository url", p.Name())
+			}
+			p.URL = resolvedUpstream.URL
+			if err := ValidateRepositoryURL(p.URL); err != nil {
+				return fmt.Errorf("preserve %q url: %w", p.Name(), err)
+			}
+		}
+		return nil
+	}
+
+	if !hasURL {
+		return fmt.Errorf("preserve %q MUST declare url, upstream, or be bound to a single root source", p.Name())
 	}
 	branchValue, diags := branchAttribute.Expr.Value(ctx)
 	if diags.HasErrors() {
@@ -249,6 +300,53 @@ func (p *PreserveBlock) Decode(block *golden.HclBlock, ctx *hcl.EvalContext) err
 	}
 	p.Branch = branch
 	return nil
+}
+
+// decodePreserveUpstream restricts the shorthand to code-producing block values
+// whose branch is protected by the block itself (worker/merge), never source
+// blocks or { source, ref } fallback literals.
+func decodePreserveUpstream(val cty.Value, name string) (specpkg.ResolvedUpstream, error) {
+	scope := fmt.Sprintf("preserve %q upstream", name)
+	if val == cty.NilVal {
+		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must not be null", scope)
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked.IsNull() {
+		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must not be null", scope)
+	}
+	if !unmarked.Type().IsObjectType() {
+		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must reference a worker or merge block", scope)
+	}
+	attrTypes := unmarked.Type().AttributeTypes()
+	kind := ""
+	if attrTypes["kind"] != cty.NilType && attrTypes["kind"].Equals(cty.String) {
+		kindVal := unmarked.GetAttr("kind")
+		if kindVal.IsKnown() && !kindVal.IsNull() {
+			kind = strings.TrimSpace(kindVal.AsString())
+		}
+	}
+	switch kind {
+	case "source":
+		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must not reference a source block; source branches are protected by the source block itself", scope)
+	case "dynamic_worker":
+		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must reference a single worker or merge block, not a dynamic_worker block", scope)
+	case "worker", "merge":
+	case "":
+		if _, hasSource := attrTypes["source"]; hasSource {
+			return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must not use a { source, ref } fallback literal; reference worker.<name> or merge.<name> directly", scope)
+		}
+		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must reference a worker or merge block", scope)
+	default:
+		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must reference a worker or merge block, got kind %q", scope, kind)
+	}
+	if _, ok := attrTypes["work_branch"]; !ok {
+		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s %s object is malformed; it must carry work_branch", scope, kind)
+	}
+	resolved, err := specpkg.ParseUpstreamValue(unmarked, scope)
+	if err != nil {
+		return specpkg.ResolvedUpstream{}, err
+	}
+	return resolved, nil
 }
 
 func (p *PreserveBlock) ExecuteDuringPlan() error {
@@ -271,9 +369,11 @@ func (p *PreserveBlock) ExecuteDuringPlan() error {
 
 func (p *PreserveBlock) PreserveConfig() PreserveConfig {
 	return PreserveConfig{
-		URL:        p.URL,
-		Branch:     p.Branch,
-		BranchExpr: p.Branch.Expression,
+		URL:          p.URL,
+		Branch:       p.Branch,
+		BranchExpr:   p.Branch.Expression,
+		Upstream:     p.Upstream,
+		UpstreamExpr: p.UpstreamExpr,
 	}
 }
 

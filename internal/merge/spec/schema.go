@@ -2,9 +2,9 @@ package spec
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/hashicorp/hcl/v2"
-	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -273,108 +273,122 @@ func upstreamSourceURLValue(url string) cty.Value {
 }
 
 func (m *MergeBlock) resolveUpstreamSourceURL(reg ModuleRegistry) (string, error) {
-	urls := map[string]struct{}{}
-	visitedLocals := map[string]struct{}{}
+	upstreamURLs := map[string]struct{}{}
 	if m.planned.UpstreamURL != "" {
-		urls[m.planned.UpstreamURL] = struct{}{}
+		upstreamURLs[m.planned.UpstreamURL] = struct{}{}
 	}
+	sourceURLs := map[string]struct{}{}
 
-	var inspectExpr func(hcl.Expression)
-	inspectExpr = func(expr hcl.Expression) {
+	collect := func(expr hcl.Expression, urls map[string]struct{}) {
 		if expr == nil {
 			return
 		}
-		for _, traversal := range expr.Variables() {
-			switch traversal.RootName() {
-			case "local":
-				if len(traversal) >= 2 {
-					if localAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						if _, seen := visitedLocals[localAttr.Name]; seen {
-							continue
-						}
-						visitedLocals[localAttr.Name] = struct{}{}
-						if localExpr, exists := reg.ResolveLocalExpr(localAttr.Name); exists {
-							inspectExpr(localExpr)
-						}
-					}
-				}
-			case "source":
-				if len(traversal) >= 2 {
-					if srcAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						if u, exists := reg.LookupSourceURL(srcAttr.Name); exists && u != "" {
-							urls[u] = struct{}{}
-						}
-					}
-				}
-			case "worker":
-				if len(traversal) >= 2 {
-					if wAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						addr := "worker." + wAttr.Name
-						if len(traversal) >= 3 {
-							if idx, ok := traversal[2].(hcl.TraverseIndex); ok {
-								k, _ := idx.Key.UnmarkDeep()
-								if k.IsKnown() && !k.IsNull() && (k.Type().Equals(cty.String) || k.Type().Equals(cty.Number)) {
-									addr = fmt.Sprintf("%s[%s]", addr, golden.CtyValueToString(k))
-								}
+		visitedLocals := map[string]struct{}{}
+		var inspectExpr func(hcl.Expression)
+		inspectExpr = func(inner hcl.Expression) {
+			if inner == nil {
+				return
+			}
+			for _, traversal := range inner.Variables() {
+				switch traversal.RootName() {
+				case "local":
+					if len(traversal) >= 2 {
+						if localAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
+							if _, seen := visitedLocals[localAttr.Name]; seen {
+								continue
 							}
-						}
-						if upstreamURLs, exists := reg.LookupUpstreamSourceURLs(addr); exists {
-							for _, u := range upstreamURLs {
-								if u != "" {
-									urls[u] = struct{}{}
-								}
+							visitedLocals[localAttr.Name] = struct{}{}
+							if localExpr, exists := reg.ResolveLocalExpr(localAttr.Name); exists {
+								inspectExpr(localExpr)
 							}
 						}
 					}
-				}
-			case "dynamic_worker", "merge":
-				if len(traversal) >= 2 {
-					if uAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						addr := traversal.RootName() + "." + uAttr.Name
-						if upstreamURLs, exists := reg.LookupUpstreamSourceURLs(addr); exists {
-							for _, u := range upstreamURLs {
-								if u != "" {
-									urls[u] = struct{}{}
-								}
-							}
-						}
-					}
-				}
-			case "var":
-				if len(traversal) >= 2 {
-					if vAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
-						if varURLs, exists := reg.LookupVariableSourceURLs(vAttr.Name); exists {
-							for _, u := range varURLs {
-								if u != "" {
-									urls[u] = struct{}{}
-								}
-							}
-						}
-					}
-				}
-			case "module":
-				if addr, outputName, ok := workerspec.ParseModuleOutputTraversal(traversal); ok {
-					if modURLs, exists := reg.LookupModuleOutputSourceURLs(addr, outputName); exists {
-						for _, u := range modURLs {
-							if u != "" {
+				case "source":
+					if len(traversal) >= 2 {
+						if srcAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
+							if u, exists := reg.LookupSourceURL(srcAttr.Name); exists && u != "" {
 								urls[u] = struct{}{}
+							}
+						}
+					}
+				case "worker", "dynamic_worker", "merge":
+					if len(traversal) >= 2 {
+						if wAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
+							addr := traversal.RootName() + "." + wAttr.Name
+							if len(traversal) >= 3 {
+								if idx, ok := traversal[2].(hcl.TraverseIndex); ok {
+									k, _ := idx.Key.UnmarkDeep()
+									if k.IsKnown() && !k.IsNull() && (k.Type().Equals(cty.String) || k.Type().Equals(cty.Number)) {
+										addr = fmt.Sprintf("%s[%s]", addr, golden.CtyValueToString(k))
+									}
+								}
+							}
+							if found, exists := reg.LookupUpstreamSourceURLs(addr); exists {
+								for _, u := range found {
+									if u != "" {
+										urls[u] = struct{}{}
+									}
+								}
+							}
+						}
+					}
+				case "var":
+					if len(traversal) >= 2 {
+						if vAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
+							if varURLs, exists := reg.LookupVariableSourceURLs(vAttr.Name); exists {
+								for _, u := range varURLs {
+									if u != "" {
+										urls[u] = struct{}{}
+									}
+								}
+							}
+						}
+					}
+				case "module":
+					if addr, outputName, ok := workerspec.ParseModuleOutputTraversal(traversal); ok {
+						if modURLs, exists := reg.LookupModuleOutputSourceURLs(addr, outputName); exists {
+							for _, u := range modURLs {
+								if u != "" {
+									urls[u] = struct{}{}
+								}
 							}
 						}
 					}
 				}
 			}
 		}
+		inspectExpr(expr)
 	}
 
 	if upstreamAttr, ok := m.HclBlock().Attributes()["upstream"]; ok {
-		inspectExpr(upstreamAttr.Expr)
+		collect(upstreamAttr.Expr, upstreamURLs)
 	}
 	if sourcesAttr, ok := m.HclBlock().Attributes()["sources"]; ok {
-		inspectExpr(sourcesAttr.Expr)
+		collect(sourcesAttr.Expr, sourceURLs)
+	}
+
+	if len(upstreamURLs) > 1 {
+		return "", fmt.Errorf("merge %q upstream references multiple distinct source repositories", m.Name())
+	}
+	if len(sourceURLs) > 1 {
+		return "", fmt.Errorf("merge %q references multiple distinct source repositories", m.Name())
+	}
+
+	urls := map[string]struct{}{}
+	for u := range upstreamURLs {
+		urls[u] = struct{}{}
+	}
+	for u := range sourceURLs {
+		if len(upstreamURLs) > 0 {
+			if _, ok := upstreamURLs[u]; !ok {
+				return "", fmt.Errorf("merge %q references multiple distinct source repositories", m.Name())
+			}
+		}
+		urls[u] = struct{}{}
 	}
 
 	if len(urls) > 1 {
-		return "", fmt.Errorf("merge %q upstream references multiple distinct source repositories", m.Name())
+		return "", fmt.Errorf("merge %q references multiple distinct source repositories", m.Name())
 	}
 	if len(urls) == 1 {
 		for u := range urls {
@@ -452,84 +466,150 @@ func decodeMergeSources(block *golden.HclBlock, ctx *hcl.EvalContext, scope stri
 	if !ok {
 		return cty.NilVal, "", fmt.Errorf("%s sources is required", scope)
 	}
-	val, err := validateMergeSourceExpr(attr.Expr, ctx, scope, false)
+	val, err := validateMergeSourceExpr(attr.Expr, ctx, scope)
 	if err != nil {
 		return cty.NilVal, "", err
 	}
 	return val, attr.ExprString(), nil
 }
 
-func validateMergeSourceExpr(
-	expr hcl.Expression,
-	ctx *hcl.EvalContext,
-	scope string,
-	allowEmpty bool,
-) (cty.Value, error) {
+const mergeSourcesBlockRefMessage = "%s sources must reference worker, dynamic_worker, or merge blocks directly, not branch strings"
+
+// rejectMergeBranchStringRefs fails fast on any `.work_branch` / `.work_branches`
+// traversal so branch-string spellings report a single deterministic message even
+// when the surrounding expression cannot be evaluated statically.
+func rejectMergeBranchStringRefs(expr hcl.Expression, scope string) error {
+	if expr == nil {
+		return nil
+	}
+	for _, traversal := range expr.Variables() {
+		for _, step := range traversal {
+			attr, ok := step.(hcl.TraverseAttr)
+			if !ok {
+				continue
+			}
+			if attr.Name == "work_branch" || attr.Name == "work_branches" {
+				return fmt.Errorf(mergeSourcesBlockRefMessage, scope)
+			}
+		}
+	}
+	return nil
+}
+
+func validateMergeSourceExpr(expr hcl.Expression, ctx *hcl.EvalContext, scope string) (cty.Value, error) {
+	if err := rejectMergeBranchStringRefs(expr, scope); err != nil {
+		return cty.NilVal, err
+	}
 	val, diags := expr.Value(ctx)
 	if diags.HasErrors() {
 		return cty.NilVal, diags
 	}
-	unmarked, _ := val.UnmarkDeep()
-	if unmarked.IsNull() {
-		return cty.NilVal, fmt.Errorf("%s sources must not be null", scope)
-	}
-	vt := unmarked.Type()
-	switch {
-	case vt == cty.DynamicPseudoType && !unmarked.IsKnown():
-		call, ok := unwrapParensExpr(expr).(*hclsyntax.FunctionCallExpr)
-		if !ok || call.Name != "concat" || len(call.Args) == 0 {
-			return cty.NilVal, fmt.Errorf("%s sources must be a list or set of strings", scope)
-		}
-		for _, arg := range call.Args {
-			if _, err := validateMergeSourceExpr(arg, ctx, scope, true); err != nil {
-				return cty.NilVal, err
-			}
-		}
-		return val, nil
-	case vt.IsListType(), vt.IsSetType():
-		if vt.ElementType() == cty.DynamicPseudoType && allowEmpty && unmarked.IsKnown() && unmarked.LengthInt() == 0 {
-			return val, nil
-		}
-		if !vt.ElementType().Equals(cty.String) {
-			return cty.NilVal, fmt.Errorf("%s sources must be a list or set of strings", scope)
-		}
-	case vt.IsTupleType():
-		for _, elemType := range vt.TupleElementTypes() {
-			if !elemType.Equals(cty.String) {
-				return cty.NilVal, fmt.Errorf("%s sources must be a list or set of strings", scope)
-			}
-		}
-	default:
-		return cty.NilVal, fmt.Errorf("%s sources must be a list or set of strings", scope)
-	}
-
-	if unmarked.IsKnown() {
-		if !allowEmpty && unmarked.LengthInt() == 0 {
-			return cty.NilVal, fmt.Errorf("%s sources must not be an empty static list", scope)
-		}
-		for it := unmarked.ElementIterator(); it.Next(); {
-			_, elem := it.Element()
-			if elem.IsNull() || !elem.Type().Equals(cty.String) {
-				return cty.NilVal, fmt.Errorf("%s sources elements must be non-null strings", scope)
-			}
-			if elem.IsWhollyKnown() {
-				if err := corespec.ValidateBranchName(elem.AsString()); err != nil {
-					return cty.NilVal, fmt.Errorf("%s sources: %w", scope, err)
-				}
-			}
-		}
+	if err := validateMergeSourcesValue(val, scope); err != nil {
+		return cty.NilVal, err
 	}
 	return val, nil
 }
 
-func unwrapParensExpr(expr hcl.Expression) hcl.Expression {
-	for {
-		paren, ok := expr.(*hclsyntax.ParenthesesExpr)
-		if !ok {
-			return expr
-		}
-		expr = paren.Expression
+func validateMergeSourcesValue(val cty.Value, scope string) error {
+	if val == cty.NilVal {
+		return fmt.Errorf(mergeSourcesBlockRefMessage, scope)
 	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked.IsNull() {
+		return fmt.Errorf(mergeSourcesBlockRefMessage, scope)
+	}
+	vt := unmarked.Type()
+	switch {
+	case vt == cty.String:
+		return fmt.Errorf(mergeSourcesBlockRefMessage, scope)
+	case vt == cty.DynamicPseudoType:
+		// Apply-time unknown value (module output, values(worker.matrix), ...).
+		return nil
+	case vt.IsListType(), vt.IsSetType():
+		if vt.ElementType().Equals(cty.String) {
+			return fmt.Errorf(mergeSourcesBlockRefMessage, scope)
+		}
+		if !unmarked.IsKnown() {
+			return nil
+		}
+		if unmarked.LengthInt() == 0 {
+			return fmt.Errorf(mergeSourcesBlockRefMessage, scope)
+		}
+		return validateMergeSourceElements(unmarked, scope)
+	case vt.IsTupleType():
+		if unmarked.LengthInt() == 0 {
+			return fmt.Errorf(mergeSourcesBlockRefMessage, scope)
+		}
+		return validateMergeSourceElements(unmarked, scope)
+	case vt.IsObjectType():
+		return validateMergeSourceElement(unmarked, scope)
+	default:
+		return fmt.Errorf("%s sources must reference worker, dynamic_worker, or merge blocks directly, not %s", scope, vt.FriendlyName())
+	}
+}
+
+func validateMergeSourceElements(val cty.Value, scope string) error {
+	for it := val.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		if err := validateMergeSourceElement(elem, scope); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateMergeSourceElement(elem cty.Value, scope string) error {
+	if elem == cty.NilVal {
+		return fmt.Errorf("%s sources must not contain null elements", scope)
+	}
+	unmarked, _ := elem.UnmarkDeep()
+	if unmarked.IsNull() {
+		return fmt.Errorf("%s sources must not contain null elements", scope)
+	}
+	vt := unmarked.Type()
+	if vt == cty.String {
+		return fmt.Errorf(mergeSourcesBlockRefMessage, scope)
+	}
+	if vt == cty.DynamicPseudoType {
+		return nil
+	}
+	if !vt.IsObjectType() {
+		return fmt.Errorf("%s sources elements must reference worker, dynamic_worker, or merge blocks directly, not %s", scope, vt.FriendlyName())
+	}
+	kind := mergeSourceKind(unmarked)
+	switch kind {
+	case "worker", "merge", "dynamic_worker":
+		if err := corespec.ValidateBlockReference(unmarked, kind, scope+" sources element"); err != nil {
+			return err
+		}
+		return nil
+	case "source":
+		return fmt.Errorf("%s sources must reference worker, dynamic_worker, or merge blocks directly; a source block cannot be merged", scope)
+	case "":
+		if _, hasSource := vt.AttributeTypes()["source"]; hasSource {
+			return fmt.Errorf("%s sources must reference worker, dynamic_worker, or merge blocks directly; a { source, ref } fallback is not a merge candidate", scope)
+		}
+		if _, hasWorkBranch := vt.AttributeTypes()["work_branch"]; hasWorkBranch {
+			if _, hasSHA := vt.AttributeTypes()["commit_sha"]; hasSHA {
+				// Single dynamic_worker instance object.
+				return nil
+			}
+		}
+		return fmt.Errorf("%s sources elements must reference worker, dynamic_worker, or merge blocks directly", scope)
+	default:
+		return fmt.Errorf("%s sources must reference worker, dynamic_worker, or merge blocks directly, got kind %q", scope, kind)
+	}
+}
+
+func mergeSourceKind(val cty.Value) string {
+	if val == cty.NilVal || val.IsNull() || !val.Type().IsObjectType() || !val.Type().HasAttribute("kind") {
+		return ""
+	}
+	kind := val.GetAttr("kind")
+	if kind.IsNull() || !kind.IsKnown() || !kind.Type().Equals(cty.String) {
+		return ""
+	}
+	return strings.TrimSpace(kind.AsString())
 }
 
 var _ golden.CustomDecode = (*MergeBlock)(nil)

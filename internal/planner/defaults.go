@@ -131,8 +131,9 @@ func applyModuleDefaults(
 
 	result := append([]*golden.HclBlock(nil), blocks...)
 	type omittedPreserve struct {
-		name       string
-		blockIndex int
+		name         string
+		blockIndex   int
+		upstreamExpr hcl.Expression
 	}
 	var preserves []omittedPreserve
 	localSingletons := map[string]*golden.HclBlock{}
@@ -146,39 +147,56 @@ func applyModuleDefaults(
 			localSingletons[block.Type+"."+block.Labels[1]] = block
 		case "preserve":
 			if _, explicitURL := block.Body.Attributes["url"]; !explicitURL {
-				preserves = append(preserves, omittedPreserve{
+				omitted := omittedPreserve{
 					name:       block.Labels[1],
 					blockIndex: index,
-				})
+				}
+				if upstreamAttr, hasUpstream := block.Body.Attributes["upstream"]; hasUpstream {
+					omitted.upstreamExpr = upstreamAttr.Expr
+				}
+				preserves = append(preserves, omitted)
 			}
 		}
 	}
 	if len(preserves) > 0 {
-		switch len(defaults.Sources) {
-		case 0:
-			return nil, InheritedSingletons{}, fmt.Errorf(
-				"preserve %q omits url, but no source block is declared in %s",
-				preserves[0].name,
-				moduleLabel,
-			)
-		case 1:
-		default:
-			return nil, InheritedSingletons{}, fmt.Errorf(
-				"preserve %q omits url, but multiple source blocks are declared in %s (%s); set url explicitly",
-				preserves[0].name,
-				moduleLabel,
-				strings.Join(defaults.Sources, ", "),
-			)
-		}
-		sourceName := defaults.Sources[0]
+		var branchOnly []omittedPreserve
 		for _, preserve := range preserves {
-			original := blocks[preserve.blockIndex]
-			traversal := hcl.Traversal{
-				hcl.TraverseRoot{Name: "source", SrcRange: original.TypeRange},
-				hcl.TraverseAttr{Name: sourceName, SrcRange: original.TypeRange},
-				hcl.TraverseAttr{Name: "url", SrcRange: original.TypeRange},
+			if preserve.upstreamExpr == nil {
+				branchOnly = append(branchOnly, preserve)
+				continue
 			}
-			result[preserve.blockIndex] = cloneBlockWithTraversalAttribute(original, "url", traversal)
+			original := blocks[preserve.blockIndex]
+			if traversal, ok := upstreamURLTraversal(preserve.upstreamExpr, original.TypeRange); ok {
+				result[preserve.blockIndex] = cloneBlockWithTraversalAttribute(original, "url", traversal)
+			}
+		}
+		if len(branchOnly) > 0 {
+			switch len(defaults.Sources) {
+			case 0:
+				return nil, InheritedSingletons{}, fmt.Errorf(
+					"preserve %q omits url, but no source block is declared in %s",
+					branchOnly[0].name,
+					moduleLabel,
+				)
+			case 1:
+			default:
+				return nil, InheritedSingletons{}, fmt.Errorf(
+					"preserve %q omits url, but multiple source blocks are declared in %s (%s); set url explicitly",
+					branchOnly[0].name,
+					moduleLabel,
+					strings.Join(defaults.Sources, ", "),
+				)
+			}
+			sourceName := defaults.Sources[0]
+			for _, preserve := range branchOnly {
+				original := blocks[preserve.blockIndex]
+				traversal := hcl.Traversal{
+					hcl.TraverseRoot{Name: "source", SrcRange: original.TypeRange},
+					hcl.TraverseAttr{Name: sourceName, SrcRange: original.TypeRange},
+					hcl.TraverseAttr{Name: "url", SrcRange: original.TypeRange},
+				}
+				result[preserve.blockIndex] = cloneBlockWithTraversalAttribute(original, "url", traversal)
+			}
 		}
 	}
 
@@ -620,6 +638,23 @@ func cloneBlockWithTraversalAttribute(
 	traversal hcl.Traversal,
 ) *golden.HclBlock {
 	return cloneBlockWithTraversalAttributes(block, map[string]hcl.Traversal{attributeName: traversal})
+}
+
+// upstreamURLTraversal rebuilds `<upstream>.url` from the raw `upstream`
+// expression so a preserve that omits `url` follows the referenced block
+// instance instead of the module's single root source.
+func upstreamURLTraversal(expr hcl.Expression, srcRange hcl.Range) (hcl.Traversal, bool) {
+	if expr == nil {
+		return nil, false
+	}
+	base, diags := hcl.AbsTraversalForExpr(expr)
+	if diags.HasErrors() || len(base) == 0 {
+		return nil, false
+	}
+	traversal := make(hcl.Traversal, 0, len(base)+1)
+	traversal = append(traversal, base...)
+	traversal = append(traversal, hcl.TraverseAttr{Name: "url", SrcRange: srcRange})
+	return traversal, true
 }
 
 func cloneWriteBlock(block *golden.HclBlock) *hclwrite.Block {

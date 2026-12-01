@@ -174,6 +174,184 @@ preserve "delivery" {
 	}
 }
 
+func TestPreserveBlockUpstreamShorthand(t *testing.T) {
+	const repoURL = "https://github.com/example/repo.git"
+
+	t.Run("derives url and branch from worker", func(t *testing.T) {
+		block := decodePreserveBlock(t, `
+preserve "keep" {
+  upstream = worker.impl
+}
+`, preserveUpstreamContext())
+		require.NoError(t, block.ExecuteDuringPlan())
+
+		require.Equal(t, repoURL, block.URL)
+		require.False(t, block.Branch.Value.IsKnown())
+		require.Equal(t, "worker.impl.work_branch", block.Branch.Expression)
+
+		cfg := block.PreserveConfig()
+		require.Equal(t, repoURL, cfg.URL)
+		require.Equal(t, "worker.impl.work_branch", cfg.BranchExpr)
+		require.Equal(t, "worker.impl", cfg.UpstreamExpr)
+		require.False(t, cfg.Upstream.IsNull())
+
+		value := block.Value()
+		require.Equal(t, "preserve.keep", value.GetAttr("address").AsString())
+		require.Equal(t, repoURL, value.GetAttr("url").AsString())
+		require.Equal(t, "worker.impl.work_branch", value.GetAttr("branch_expr").AsString())
+	})
+
+	t.Run("derives from merge block", func(t *testing.T) {
+		block := decodePreserveBlock(t, `
+preserve "keep" {
+  upstream = merge.pre
+}
+`, preserveUpstreamContext())
+		require.NoError(t, block.ExecuteDuringPlan())
+		require.Equal(t, repoURL, block.URL)
+		require.Equal(t, "merge.pre.work_branch", block.Branch.Expression)
+	})
+
+	t.Run("known work branch is validated", func(t *testing.T) {
+		block := decodePreserveBlock(t, `
+preserve "keep" {
+  upstream = worker.fixed
+}
+`, preserveUpstreamContext())
+		require.NoError(t, block.ExecuteDuringPlan())
+		require.True(t, block.Branch.Value.IsKnown())
+		require.Equal(t, "feat/fixed", block.Branch.Value.AsString())
+	})
+
+	t.Run("explicit matching url is accepted", func(t *testing.T) {
+		block := decodePreserveBlock(t, `
+preserve "keep" {
+  url      = "https://github.com/example/repo.git"
+  upstream = worker.impl
+}
+`, preserveUpstreamContext())
+		require.NoError(t, block.ExecuteDuringPlan())
+		require.Equal(t, repoURL, block.URL)
+	})
+}
+
+func TestPreserveBlockUpstreamRejections(t *testing.T) {
+	tests := []struct {
+		name string
+		hcl  string
+		want string
+	}{
+		{
+			name: "branch and upstream together",
+			hcl: `
+preserve "keep" {
+  branch   = "main"
+  upstream = worker.impl
+}`,
+			want: `preserve "keep" cannot set both branch and upstream`,
+		},
+		{
+			name: "neither branch nor upstream",
+			hcl: `
+preserve "keep" {
+  url = "https://github.com/example/repo.git"
+}`,
+			want: "branch",
+		},
+		{
+			name: "source block",
+			hcl: `
+preserve "keep" {
+  upstream = source.repo
+}`,
+			want: "source block",
+		},
+		{
+			name: "fallback literal",
+			hcl: `
+preserve "keep" {
+  upstream = { source = source.repo, ref = "v1.0.0" }
+}`,
+			want: "fallback",
+		},
+		{
+			name: "dynamic_worker block",
+			hcl: `
+preserve "keep" {
+  upstream = dynamic_worker.impl
+}`,
+			want: "dynamic_worker",
+		},
+		{
+			name: "mismatched explicit url",
+			hcl: `
+preserve "keep" {
+  url      = "https://github.com/example/other.git"
+  upstream = worker.impl
+}`,
+			want: "url",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			block, err := parsePreserveBlock(t, tt.hcl)
+			require.NoError(t, err)
+			err = block.Decode(block.HclBlock(), preserveUpstreamContext())
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
+}
+
+func preserveUpstreamContext() *hcl.EvalContext {
+	const repoURL = "https://github.com/example/repo.git"
+	workerValue := func(name string, workBranch cty.Value) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{
+			"address":     cty.StringVal("worker." + name),
+			"kind":        cty.StringVal("worker"),
+			"name":        cty.StringVal(name),
+			"url":         cty.StringVal(repoURL),
+			"work_branch": workBranch,
+			"commit_sha":  cty.UnknownVal(cty.String),
+			"artifact":    cty.UnknownVal(cty.String),
+		})
+	}
+	return &hcl.EvalContext{Variables: map[string]cty.Value{
+		"worker": cty.ObjectVal(map[string]cty.Value{
+			"impl":  workerValue("impl", cty.UnknownVal(cty.String)),
+			"fixed": workerValue("fixed", cty.StringVal("feat/fixed")),
+		}),
+		"merge": cty.ObjectVal(map[string]cty.Value{
+			"pre": cty.ObjectVal(map[string]cty.Value{
+				"address":     cty.StringVal("merge.pre"),
+				"kind":        cty.StringVal("merge"),
+				"name":        cty.StringVal("pre"),
+				"url":         cty.StringVal(repoURL),
+				"work_branch": cty.UnknownVal(cty.String),
+				"commit_sha":  cty.UnknownVal(cty.String),
+			}),
+		}),
+		"dynamic_worker": cty.ObjectVal(map[string]cty.Value{
+			"impl": cty.ObjectVal(map[string]cty.Value{
+				"address":       cty.StringVal("dynamic_worker.impl"),
+				"kind":          cty.StringVal("dynamic_worker"),
+				"name":          cty.StringVal("impl"),
+				"workers":       cty.UnknownVal(cty.DynamicPseudoType),
+				"work_branches": cty.UnknownVal(cty.List(cty.String)),
+			}),
+		}),
+		"source": cty.ObjectVal(map[string]cty.Value{
+			"repo": cty.ObjectVal(map[string]cty.Value{
+				"address":    cty.StringVal("source.repo"),
+				"kind":       cty.StringVal("source"),
+				"name":       cty.StringVal("repo"),
+				"url":        cty.StringVal(repoURL),
+				"branch":     cty.StringVal("main"),
+				"commit_sha": cty.UnknownVal(cty.String),
+			}),
+		}),
+	}}
+}
+
 func decodePreserveBlock(t *testing.T, source string, ctx *hcl.EvalContext) *PreserveBlock {
 	t.Helper()
 	block, err := parsePreserveBlock(t, source)

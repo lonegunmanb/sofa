@@ -190,7 +190,7 @@ dynamic_worker "coding" {
 
 merge "int" {
   upstream     = worker.design
-  sources      = concat([worker.implement.work_branch], dynamic_worker.coding.work_branches)
+  sources      = [worker.implement, dynamic_worker.coding]
 
   gatekeeper "unit" {
     command = ["go", "test", "./...", "-count=1"]
@@ -432,7 +432,7 @@ dynamic_worker "checks" {
 
 merge "integrate" {
   upstream     = worker.discover
-  sources      = dynamic_worker.checks.work_branches
+  sources      = dynamic_worker.checks
 }
 
 output "branches" {
@@ -523,6 +523,131 @@ output "worker_map_count" {
 	}
 	_, err = applyeval.EvalDynamicWorkerKeys(ctx, listNode)
 	require.Error(t, err)
+}
+
+func TestEvalMergeSourcesFlattensBlockReferences(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "alpha" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Alpha."
+}
+
+worker "beta" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Beta."
+}
+
+dynamic_worker "impl" {
+  dynamic "worker" {
+    for_each = { one = "1", two = "2" }
+    content {
+      upstream      = source.project
+      model         = "gpt-5"
+      system_prompt = "Implement ${worker.key}."
+    }
+  }
+}
+
+merge "pre" {
+  upstream = worker.alpha
+  sources  = [worker.alpha]
+}
+
+merge "integrate" {
+  upstream = worker.alpha
+  sources  = [worker.alpha, worker.beta, merge.pre, dynamic_worker.impl]
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+	integrate := nodeByAddress(t, planned, "merge.integrate")
+
+	instances := map[string]applyeval.WorkerRuntimeResult{
+		"two": {WorkBranch: "sofa/run-1/dynamic_worker.impl.two", CommitSHA: "2222222222222222222222222222222222222222"},
+		"one": {WorkBranch: "sofa/run-1/dynamic_worker.impl.one", CommitSHA: "1111111111111111111111111111111111111111"},
+	}
+	state := applyeval.RuntimeState{
+		Workers: map[string]applyeval.WorkerRuntimeResult{
+			"worker.alpha": {WorkBranch: "sofa/run-1/worker.alpha", CommitSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+			"worker.beta":  {WorkBranch: "sofa/run-1/worker.beta", CommitSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+		},
+		Merges: map[string]applyeval.MergeRuntimeResult{
+			"merge.pre": {WorkBranch: "sofa/run-1/merge.pre", CommitSHA: "cccccccccccccccccccccccccccccccccccccccc"},
+		},
+		DynamicWorkers: map[string]applyeval.DynamicWorkerRuntimeResult{
+			// Keys are intentionally not sorted: expansion must follow the frozen dynamic key order.
+			"dynamic_worker.impl": {Keys: []string{"two", "one"}, Instances: instances},
+		},
+	}
+
+	ctx, err := applyeval.BuildEvalContext(planned, state)
+	require.NoError(t, err)
+
+	merged, err := applyeval.EvalReadyMerge(ctx, integrate)
+	require.NoError(t, err)
+	assert.True(t, merged.SourcesKnown)
+	assert.Equal(t, []string{
+		"sofa/run-1/worker.alpha",
+		"sofa/run-1/worker.beta",
+		"sofa/run-1/merge.pre",
+		"sofa/run-1/dynamic_worker.impl.two",
+		"sofa/run-1/dynamic_worker.impl.one",
+	}, merged.Sources)
+
+	t.Run("sibling_unknown_defers_sources", func(t *testing.T) {
+		pending := applyeval.RuntimeState{
+			Workers: state.Workers,
+			Merges:  state.Merges,
+		}
+		pendingCtx, err := applyeval.BuildEvalContext(planned, pending)
+		require.NoError(t, err)
+
+		partial, err := applyeval.EvalMergeBase(pendingCtx, integrate)
+		require.NoError(t, err)
+		assert.False(t, partial.SourcesKnown)
+		assert.Nil(t, partial.Sources)
+
+		_, err = applyeval.EvalReadyMerge(pendingCtx, integrate)
+		require.ErrorContains(t, err, "sources must be wholly known during apply")
+	})
+
+	t.Run("zero_instance_expansion_is_known_empty", func(t *testing.T) {
+		empty := applyeval.RuntimeState{
+			Workers: state.Workers,
+			Merges:  state.Merges,
+			DynamicWorkers: map[string]applyeval.DynamicWorkerRuntimeResult{
+				"dynamic_worker.impl": {Keys: []string{}, Instances: map[string]applyeval.WorkerRuntimeResult{}},
+			},
+		}
+		emptyCtx, err := applyeval.BuildEvalContext(planned, empty)
+		require.NoError(t, err)
+
+		merged, err := applyeval.EvalReadyMerge(emptyCtx, integrate)
+		require.NoError(t, err)
+		assert.True(t, merged.SourcesKnown)
+		assert.Equal(t, []string{
+			"sofa/run-1/worker.alpha",
+			"sofa/run-1/worker.beta",
+			"sofa/run-1/merge.pre",
+		}, merged.Sources)
+	})
 }
 
 func TestChildModuleDeferredValidationAndOutputs(t *testing.T) {

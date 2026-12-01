@@ -2991,7 +2991,8 @@ func areMergeBaseDepsSucceeded(
 			// while NOT blocking on pure candidate-producing sources referenced in sources_expr!
 			_, inBased := basedDeps[dep]
 			_, inSources := sourceDeps[dep]
-			if inSources && !inBased && (depNode.Kind == "worker" || depNode.Kind == "dynamic_worker") {
+			if inSources && !inBased &&
+				(depNode.Kind == "worker" || depNode.Kind == "dynamic_worker" || depNode.Kind == "merge") {
 				continue
 			}
 			if !isLocalDepSucceeded(st, depNode, modulePrefix) {
@@ -3019,12 +3020,24 @@ func areMergeBaseDepsSucceeded(
 }
 
 func collectExprBlockRefs(p *plan.Plan, rawExpr string) map[string]struct{} {
-	out := make(map[string]struct{})
+	refs := collectExprBlockRefsOrdered(p, rawExpr)
+	out := make(map[string]struct{}, len(refs))
+	for _, ref := range refs {
+		out[ref] = struct{}{}
+	}
+	return out
+}
+
+// collectExprBlockRefsOrdered returns block references in first-appearance (declaration) order,
+// expanding local.* references in place so merge candidate streaming preserves the sources order.
+func collectExprBlockRefsOrdered(p *plan.Plan, rawExpr string) []string {
 	if p == nil || strings.TrimSpace(rawExpr) == "" {
-		return out
+		return nil
 	}
 	localExprs := p.LocalExpressions()
 	visitedLocals := make(map[string]bool)
+	seen := make(map[string]bool)
+	var out []string
 	var inspect func(hcl.Expression)
 	inspect = func(expr hcl.Expression) {
 		if expr == nil {
@@ -3045,7 +3058,11 @@ func collectExprBlockRefs(p *plan.Plan, rawExpr string) map[string]struct{} {
 			}
 			if len(tr) >= 2 {
 				if attr, ok := tr[1].(hcl.TraverseAttr); ok {
-					out[root+"."+attr.Name] = struct{}{}
+					ref := root + "." + attr.Name
+					if !seen[ref] {
+						seen[ref] = true
+						out = append(out, ref)
+					}
 				}
 			}
 		}
@@ -3069,27 +3086,29 @@ func collectMergeCandidateSources(
 	mergeNode plan.NodeSpec,
 ) []mergeCandidateSource {
 	sourcesExpr := readCtyStringAttr(mergeNode.Config, "sources_expr")
-	refSet := collectExprBlockRefs(currentPlan, sourcesExpr)
+	refs := collectExprBlockRefsOrdered(currentPlan, sourcesExpr)
 	nodeByLocal := make(map[string]plan.NodeSpec, len(currentPlan.Nodes()))
 	for _, n := range currentPlan.Nodes() {
 		nodeByLocal[n.Address] = n
 	}
 
 	var candidateAddrs []string
-	if len(refSet) > 0 {
-		for ref := range refSet {
-			if n, ok := nodeByLocal[ref]; ok && (n.Kind == "worker" || n.Kind == "dynamic_worker") {
+	isCandidateKind := func(kind string) bool {
+		return kind == "worker" || kind == "dynamic_worker" || kind == "merge"
+	}
+	if len(refs) > 0 {
+		for _, ref := range refs {
+			if n, ok := nodeByLocal[ref]; ok && isCandidateKind(n.Kind) {
 				candidateAddrs = append(candidateAddrs, ref)
 			}
 		}
 	} else {
 		for _, dep := range mergeNode.Dependencies {
-			if n, ok := nodeByLocal[dep]; ok && (n.Kind == "worker" || n.Kind == "dynamic_worker") {
+			if n, ok := nodeByLocal[dep]; ok && isCandidateKind(n.Kind) {
 				candidateAddrs = append(candidateAddrs, dep)
 			}
 		}
 	}
-	sort.Strings(candidateAddrs)
 
 	var out []mergeCandidateSource
 	for _, localAddr := range candidateAddrs {
@@ -3099,6 +3118,16 @@ func collectMergeCandidateSources(
 			continue
 		}
 		if rec.Kind == "worker" {
+			if rec.Status == node.StatusSucceeded && rec.WorkBranch != "" {
+				out = append(out, mergeCandidateSource{
+					canonAddr:  rec.CanonicalAddress,
+					epoch:      rec.CurrentEpoch,
+					workBranch: rec.WorkBranch,
+				})
+			}
+			continue
+		}
+		if rec.Kind == "merge" {
 			if rec.Status == node.StatusSucceeded && rec.WorkBranch != "" {
 				out = append(out, mergeCandidateSource{
 					canonAddr:  rec.CanonicalAddress,

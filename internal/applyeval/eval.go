@@ -411,29 +411,193 @@ func extractMergeSourcesSlice(val cty.Value, scope string) ([]string, bool, erro
 	if unmarked.IsNull() {
 		return nil, false, fmt.Errorf("%s sources must not be null", scope)
 	}
-	vt := unmarked.Type()
-	if !unmarked.IsWhollyKnown() {
-		if vt == cty.DynamicPseudoType || vt.IsListType() || vt.IsSetType() || vt.IsTupleType() {
-			return nil, false, nil
-		}
-		return nil, false, fmt.Errorf("%s sources must be a list or set of strings, got %s", scope, vt.FriendlyName())
+	branches, known, err := collectMergeSourceBranches(nil, unmarked, scope)
+	if err != nil {
+		return nil, false, err
 	}
-	if !vt.IsListType() && !vt.IsSetType() && !vt.IsTupleType() {
-		return nil, false, fmt.Errorf("%s sources must be a list or set of strings, got %s", scope, vt.FriendlyName())
+	if !known {
+		return nil, false, nil
 	}
-	out := make([]string, 0, unmarked.LengthInt())
-	for it := unmarked.ElementIterator(); it.Next(); {
-		_, elem := it.Element()
-		if elem.IsNull() || !elem.Type().Equals(cty.String) {
-			return nil, false, fmt.Errorf("%s sources elements must be non-null strings", scope)
-		}
-		branch := elem.AsString()
+	for _, branch := range branches {
 		if err := corespec.ValidateBranchName(branch); err != nil {
 			return nil, false, fmt.Errorf("%s sources: %w", scope, err)
 		}
-		out = append(out, branch)
 	}
-	return out, true, nil
+	return branches, true, nil
+}
+
+// collectMergeSourceBranches flattens one `sources` value into the ordered list of
+// candidate branch names, walking collections, block references, and dynamic_worker
+// expansions. known=false means the value still carries Apply-time unknown data.
+func collectMergeSourceBranches(out []string, val cty.Value, scope string) ([]string, bool, error) {
+	unmarked, _ := val.UnmarkDeep()
+	vt := unmarked.Type()
+	switch {
+	case vt == cty.DynamicPseudoType:
+		return out, false, nil
+	case vt.IsObjectType() || vt.IsMapType():
+		return collectMergeSourceElement(out, unmarked, scope)
+	case vt.IsListType(), vt.IsSetType(), vt.IsTupleType():
+		if !unmarked.IsWhollyKnown() {
+			return out, false, nil
+		}
+		for it := unmarked.ElementIterator(); it.Next(); {
+			_, elem := it.Element()
+			var (
+				known bool
+				err   error
+			)
+			out, known, err = collectMergeSourceElement(out, elem, scope)
+			if err != nil || !known {
+				return out, known, err
+			}
+		}
+		return out, true, nil
+	default:
+		return out, false, fmt.Errorf(
+			"%s sources must reference worker, dynamic_worker, or merge blocks, got %s",
+			scope,
+			vt.FriendlyName(),
+		)
+	}
+}
+
+func collectMergeSourceElement(out []string, val cty.Value, scope string) ([]string, bool, error) {
+	unmarked, _ := val.UnmarkDeep()
+	vt := unmarked.Type()
+	if vt == cty.DynamicPseudoType || !unmarked.IsWhollyKnown() {
+		return out, false, nil
+	}
+	if !vt.IsObjectType() && !vt.IsMapType() {
+		return out, false, fmt.Errorf(
+			"%s sources elements must be worker, dynamic_worker, or merge blocks, got %s",
+			scope,
+			vt.FriendlyName(),
+		)
+	}
+	if kind, ok := mergeSourceStringAttr(unmarked, "kind"); ok && kind == "dynamic_worker" {
+		return appendDynamicWorkerSourceBranches(out, unmarked, scope)
+	}
+	branch, known, err := mergeSourceWorkBranch(unmarked, scope)
+	if err != nil || !known {
+		return out, known, err
+	}
+	return append(out, branch), true, nil
+}
+
+func appendDynamicWorkerSourceBranches(out []string, val cty.Value, scope string) ([]string, bool, error) {
+	if branchesVal, ok := mergeSourceAttr(val, "work_branches"); ok {
+		branches, _ := branchesVal.UnmarkDeep()
+		if branches.Type().IsListType() || branches.Type().IsSetType() || branches.Type().IsTupleType() {
+			if !branches.IsWhollyKnown() {
+				return out, false, nil
+			}
+			result := out
+			for it := branches.ElementIterator(); it.Next(); {
+				_, elem := it.Element()
+				elem, _ = elem.UnmarkDeep()
+				if elem.IsNull() || !elem.IsKnown() || !elem.Type().Equals(cty.String) {
+					return out, false, nil
+				}
+				result = append(result, elem.AsString())
+			}
+			return result, true, nil
+		}
+	}
+
+	workersVal, ok := mergeSourceAttr(val, "workers")
+	if !ok {
+		return out, false, fmt.Errorf("%s sources dynamic_worker element must expose workers or work_branches", scope)
+	}
+	workers, _ := workersVal.UnmarkDeep()
+	if workers.IsNull() || !workers.IsKnown() || workers.Type() == cty.DynamicPseudoType {
+		return out, false, nil
+	}
+	if !workers.Type().IsObjectType() && !workers.Type().IsMapType() {
+		return out, false, fmt.Errorf(
+			"%s sources dynamic_worker workers must be a map of instances, got %s",
+			scope,
+			workers.Type().FriendlyName(),
+		)
+	}
+	result := out
+	for it := workers.ElementIterator(); it.Next(); {
+		_, instance := it.Element()
+		branch, known, err := mergeSourceWorkBranch(instance, scope)
+		if err != nil || !known {
+			return out, known, err
+		}
+		result = append(result, branch)
+	}
+	return result, true, nil
+}
+
+func mergeSourceWorkBranch(val cty.Value, scope string) (string, bool, error) {
+	unmarked, _ := val.UnmarkDeep()
+	vt := unmarked.Type()
+	if vt == cty.DynamicPseudoType || !unmarked.IsWhollyKnown() {
+		return "", false, nil
+	}
+	if !vt.IsObjectType() && !vt.IsMapType() {
+		return "", false, fmt.Errorf(
+			"%s sources elements must be worker, dynamic_worker, or merge blocks, got %s",
+			scope,
+			vt.FriendlyName(),
+		)
+	}
+	branchVal, ok := mergeSourceAttr(unmarked, "work_branch")
+	if !ok {
+		return "", false, fmt.Errorf(
+			"%s sources elements must be worker, dynamic_worker, or merge blocks exposing work_branch, got kind %q",
+			scope,
+			mergeSourceKindLabel(unmarked),
+		)
+	}
+	branchVal, _ = branchVal.UnmarkDeep()
+	if branchVal.IsNull() || !branchVal.IsKnown() || branchVal.Type() == cty.DynamicPseudoType {
+		return "", false, nil
+	}
+	if !branchVal.Type().Equals(cty.String) {
+		return "", false, fmt.Errorf(
+			"%s sources work_branch must be a string, got %s",
+			scope,
+			branchVal.Type().FriendlyName(),
+		)
+	}
+	return branchVal.AsString(), true, nil
+}
+
+func mergeSourceAttr(val cty.Value, name string) (cty.Value, bool) {
+	if !val.Type().IsObjectType() && !val.Type().IsMapType() {
+		return cty.NilVal, false
+	}
+	if !val.Type().HasAttribute(name) {
+		return cty.NilVal, false
+	}
+	attr := val.GetAttr(name)
+	if attr == cty.NilVal {
+		return cty.NilVal, false
+	}
+	return attr, true
+}
+
+func mergeSourceStringAttr(val cty.Value, name string) (string, bool) {
+	attr, ok := mergeSourceAttr(val, name)
+	if !ok {
+		return "", false
+	}
+	attr, _ = attr.UnmarkDeep()
+	if attr.IsNull() || !attr.IsKnown() || !attr.Type().Equals(cty.String) {
+		return "", false
+	}
+	return attr.AsString(), true
+}
+
+func mergeSourceKindLabel(val cty.Value) string {
+	if kind, ok := mergeSourceStringAttr(val, "kind"); ok {
+		return kind
+	}
+	return ""
 }
 
 // EvalModuleInputsAndValidate evaluates deferred ModuleSpec.InputExprs against parentCtx,

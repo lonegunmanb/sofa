@@ -50,8 +50,45 @@ source "project" {
 }
 
 preserve "final_implementation" {
-  url    = source.project.url # Root 仅有 1 个 source 时可省略
+  # `branch` 与 `upstream` 互斥（必须且只能声明其一）。
   branch = worker.implement.work_branch
+}
+
+# 推荐写法：直接引用产出分支的块，`url` 自动由 `upstream` 推导（多 source 的 Root 模块也无需重复写 url）。
+preserve "reviewed_slice" {
+  upstream = worker.review
+}
+
+preserve "pre_merge" {
+  upstream = merge.pre # 接受的块类型：worker / merge（后续切片扩展 serialized_worker）
+}
+```
+
+`preserve` 的分支来源契约：
+
+- `branch` 与 `upstream` 至多其一：同时声明 → `preserve %q cannot set both branch and upstream`；都不声明 → `preserve %q MUST declare branch or upstream`。
+- `upstream` 只接受 `worker` / `merge` 块对象；`upstream = source.project` → `preserve "x".upstream must not reference a source block; source branches are protected by the source block itself`；`{ source = source.project, ref = "..." }` 回退字面量 → `preserve "x".upstream must not use a { source, ref } fallback literal; reference worker.<name> or merge.<name> directly`。
+- 省略 `url` 时：声明 `upstream` 则自动注入 `<upstream>.url`（**不要求 Root 恰好 1 个 source**）；仅声明 `branch` 时保持旧行为，需 Root 恰好 1 个 `source`，否则报 `preserve %q omits url, but no source block is declared in %s` 或 `preserve %q omits url, but multiple source blocks are declared in %s (%s); set url explicitly`。
+- 显式 `url` 与 `upstream` 的仓库不一致时报 `preserve %q url %q must match upstream url %q`。
+- `branch` 字符串形态的 `branch_expr` 行为完全不变（Apply 期按原表达式重算）。
+
+字符串形态与 `merge.target_branch` 的保护配合如下（字面量与表达式均可，`branch` 形态要求 Root 模块恰好 1 个 `source`，或用 `url` 显式指定仓库）：
+
+```hcl
+merge "integrate" {
+  upstream      = worker.discover
+  target_branch = "main"
+  sources       = [worker.a, worker.b]
+}
+
+# 保护 `target_branch`：字面量形态仍然有效。
+preserve "main" {
+  branch = "main"
+}
+
+# 等价表达式形态：Apply 期按 `worker.review.work_branch` 重算。
+preserve "reviewed" {
+  branch = worker.review.work_branch
 }
 ```
 
@@ -335,13 +372,21 @@ dynamic_worker "verify_notifications" {
 
 纯确定性串行集成工序（不内置改业务代码的冲突修复 Agent，采用**严格源头负责制**）：若候选分支 rebase 冲突或未通过 `gatekeeper` 重测，丢弃临时树，将原上游 `worker` 新一轮基线升级至当前集成分支最新 SHA 并附带报错证据精准退回原 `worker` 修复；合入成功后禁止回滚，仅允许向前修复。
 
-`merge` 的 `upstream` 必填并与 `worker` 共用同一套「`upstream` 引用契约」（含 A / B / C 三形态、只读 `{ address, kind = "merge", name, url, work_branch, commit_sha }` 暴露、`unsupported argument "based_source" in merge block` 报错）。`sources` 仍为**分支名字符串列表**（上游分支引用统一为块引用属于后续切片）。
+`merge` 的 `upstream` 必填并与 `worker` 共用同一套「`upstream` 引用契约」（含 A / B / C 三形态、只读 `{ address, kind = "merge", name, url, work_branch, commit_sha }` 暴露、`unsupported argument "based_source" in merge block` 报错）。
+
+`sources` 与 `upstream` 统一为**代码产出块引用**（不再接受分支名字符串）：可写单个 `dynamic_worker` 块引用，或由 `worker` / `merge` / `dynamic_worker` 块引用组成的非空 `list` / `tuple` / `set`；Apply 期未知值（如 `values(worker.matrix)`、`concat(...)`、module 输出）会延迟到 Apply 期展开。
+
+- 顺序语义：`sources` 按声明顺序展开；`dynamic_worker` 元素按其冻结的 `dynamic_keys` 顺序逐实例展开为各自的 `work_branch`；`dynamic_worker` 零实例时立即在 `BaseSHA` 收敛（0 次 `EnqueueCandidate`）。
+- 流式语义：每个候选完成即刻单独入队，绝不等待兄弟实例，也不等待仅出现在 `sources` 中的非 `upstream` 候选。
+- Plan 期拒绝：`null`、空列表 `[]`、裸字符串、字符串列表（`dynamic_worker.x.work_branches`、`[worker.a.work_branch]`）→ `merge %q sources must reference worker, dynamic_worker, or merge blocks directly, not branch strings`。
+- 仓库一致性：`upstream` 与任一已知 `sources` 元素的 `.url` 不同 → `merge %q references multiple distinct source repositories`；`upstream` 内部冲突仍沿用既有 `merge %q upstream references multiple distinct source repositories`。
 
 ```hcl
 merge "integrate" {
   upstream       = worker.discover
   target_branch  = null # 可选：省略时创建本 Run 独占的受管 work_branch；指定时合入对应目标分支
-  sources        = dynamic_worker.verify_notifications.work_branches
+  sources        = dynamic_worker.verify_notifications # 单个 dynamic_worker 块引用
+  # sources      = [worker.a, worker.b, merge.pre]     # 混合块引用列表（按声明顺序展开）
   strategy       = "rebase"
   max_reworks    = 2
   human_approval = "optional"

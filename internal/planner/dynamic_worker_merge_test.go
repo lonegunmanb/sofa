@@ -86,7 +86,7 @@ dynamic_worker "verify_notifications" {
 
 merge "integrate" {
   upstream = worker.discover
-  sources      = dynamic_worker.verify_notifications.work_branches
+  sources      = dynamic_worker.verify_notifications
 
   gatekeeper "regression" {
     command = ["go", "test", "./...", "-count=1"]
@@ -411,15 +411,25 @@ dynamic_worker "verify" {
 
 func TestMergeConditionalRootSandboxDefault(t *testing.T) {
 	// With gatekeeper: 0 sandboxes fails, 2 sandboxes fails, 1 sandbox binds.
+	// A merge now always references code-producing blocks, so every fixture needs
+	// one worker candidate and therefore at least one sandbox + harness.
 	withGK := `
 source "project" {
   url    = "https://github.com/example/repo.git"
   branch = "main"
 }
 
+harness "local" {}
+
+worker "w" {
+  upstream      = { source = source.project, ref = "main" }
+  model         = "test-model"
+  system_prompt = "w"
+}
+
 merge "integrate" {
   upstream = { source = source.project, ref = "main" }
-  sources      = ["feat/a"]
+  sources      = [worker.w]
   gatekeeper "test" {
     command = ["go", "test", "./..."]
   }
@@ -464,21 +474,33 @@ sandbox "only" {
 		require.Equal(t, "sandbox.only", mb.MergeConfig().Sandbox.GetAttr("address").AsString())
 	}
 
-	// Without gatekeeper: 0 or 2 sandboxes both pass without binding sandbox.
+	// Without gatekeeper: 1 or 2 sandboxes both pass without binding sandbox.
 	withoutGK := `
 source "project" {
   url    = "https://github.com/example/repo.git"
   branch = "main"
 }
 
+harness "local" {}
+
+worker "w" {
+  upstream      = { source = source.project, ref = "main" }
+  sandbox       = sandbox.only
+  model         = "test-model"
+  system_prompt = "w"
+}
+
 merge "integrate" {
   upstream = { source = source.project, ref = "main" }
-  sources      = ["feat/a"]
+  sources      = [worker.w]
 }
 `
 	for _, prefix := range []string{
-		"",
-		`sandbox "a" {
+		`sandbox "only" {
+  runtime = "podman"
+  image   = "img:1"
+}`,
+		`sandbox "only" {
   runtime = "podman"
   image   = "img:1"
 }
@@ -553,7 +575,7 @@ dynamic_worker "verify" {
 merge "integrate" {
   upstream  = worker.discover
   target_branch = "main"
-  sources       = dynamic_worker.verify.work_branches
+  sources       = dynamic_worker.verify
   dynamic "gatekeeper" {
     for_each = toset(["reg"])
     content "reg" {
@@ -577,10 +599,23 @@ source "project" {
   url    = "https://github.com/example/sofa.git"
   branch = "main"
 }
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "img:1"
+}
+harness "local" {}
+
+worker "w" {
+  upstream      = { source = source.project, ref = "main" }
+  model         = "gpt-5"
+  system_prompt = "w"
+}
+
 merge "integrate" {
   upstream  = { source = source.project, ref = "dev" }
   target_branch = "main"
-  sources       = ["feat/a"]
+  sources       = [worker.w]
 }
 `)
 	badMergeCfg := newTestPlanner(t, badMergeDir, nil)
@@ -685,7 +720,7 @@ dynamic_worker "verify" {
 merge "integrate" {
   upstream  = worker.verify
   target_branch = "main"
-  sources       = dynamic_worker.verify.work_branches
+  sources       = dynamic_worker.verify
 }
 
 preserve "keep_main" {
@@ -712,10 +747,22 @@ source "project" {
   branch = "main"
 }
 
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "img:1"
+}
+harness "local" {}
+
+worker "w" {
+  upstream      = { source = source.project, ref = "main" }
+  model         = "gpt-5"
+  system_prompt = "w"
+}
+
 merge "integrate" {
   upstream  = { source = source.project, ref = "dev" }
   target_branch = "main"
-  sources       = ["feat/a"]
+  sources       = [worker.w]
 }
 
 preserve "keep_other" {
