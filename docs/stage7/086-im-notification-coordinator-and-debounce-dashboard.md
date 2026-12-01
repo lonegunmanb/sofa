@@ -1,5 +1,8 @@
 # 分片 086：`IMNotificationCoordinator` 单活通知编排、4 秒防抖主看板与异常脱敏强提醒
 
+> **⚠️ 强制前置门禁（STOP BEFORE `/speckit-specify` OR CODING）**：
+> 本分片开始涉及 **IM 主看板卡、四类 `DecisionCard` 与报错告警卡的文案组装及消息交互 UI**。在启动本分片规格编写或编码前，**若用户尚未就具体 IM 卡片消息交互 UI 完成专项 `/grill-me` 定稿，Agent 必须立即停下并主动提醒用户先过一轮 IM 卡片交互 UI 的 `/grill-me`**，严禁未经确认直接按草稿默认排版固化实现！
+
 ## 1. 目标与边界
 
 1. 新建 `internal/im/coordinator`，统一编排 Run 生命周期事件与节点卡点/报错向已绑定群聊（`IMGroupRoute`）及操作员私聊（可选个人订阅）的出站投递。

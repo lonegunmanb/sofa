@@ -1,5 +1,8 @@
 # 分片 089：国内办公双通道适配器（飞书 / Lark WebSocket + 钉钉 Stream 模式）
 
+> **⚠️ 强制前置门禁（STOP BEFORE `/speckit-specify` OR CODING）**：
+> 本分片直接实现 **飞书交互卡片与钉钉互动卡片的视觉结构、按钮与原位锁卡 UI**。在启动本分片规格编写或编码前，**必须确认已完成针对 IM 卡片消息交互 UI 的专项 `/grill-me` 定稿**；若尚未完成，Agent **必须立即停下并提醒用户先执行 `/grill-me` 对齐卡片交互细节**！
+
 ## 1. 目标与边界
 
 1. 引入 `github.com/larksuite/oapi-sdk-go/v3`（含 `ws` 与 `event/dispatcher/callback` 子包）新建 `internal/im/providers/feishu`：

@@ -1,5 +1,8 @@
 # 分片 090：企业微信智能机器人 WebSocket 长连接与模板卡片适配器
 
+> **⚠️ 强制前置门禁（STOP BEFORE `/speckit-specify` OR CODING）**：
+> 本分片直接实现 **企业微信 `template_card` 模板卡片布局与引用回复交互 UI**。在启动本分片规格编写或编码前，**必须确认已完成针对 IM 卡片消息交互 UI 的专项 `/grill-me` 定稿**；若尚未完成，Agent **必须立即停下并提醒用户先执行 `/grill-me` 对齐卡片交互细节**！
+
 ## 1. 目标与边界
 
 1. 引入 `github.com/wenerme/go-wecom`（或对齐企微智能机器人官方 WSS 帧协议封装无 CGO 客户端）新建 `internal/im/providers/wecom`，支持免公网端口的企业微信智能机器人出站长连接（`aibotid` + `secret` 握手认证与心跳保活）。

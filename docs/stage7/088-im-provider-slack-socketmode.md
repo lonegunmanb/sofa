@@ -1,5 +1,8 @@
 # 分片 088：Slack Socket Mode 免公网长连接与 Block Kit 交互卡片适配器
 
+> **⚠️ 强制前置门禁（STOP BEFORE `/speckit-specify` OR CODING）**：
+> 本分片直接实现 **Slack Block Kit 看板/审批卡片排版与子线程交互 UI**。在启动本分片规格编写或编码前，**必须确认已完成针对 IM 卡片消息交互 UI 的专项 `/grill-me` 定稿**；若尚未完成，Agent **必须立即停下并提醒用户先执行 `/grill-me` 对齐卡片交互细节**！
+
 ## 1. 目标与边界
 
 1. 引入 `github.com/slack-go/slack`（含 `slackevents` 与 `socketmode` 子包）新建 `internal/im/providers/slack`，通过官方 Socket Mode（`xapp-` App-Level Token + `xoxb-` Bot User OAuth Token）建立纯出站 WSS 长连接，无需任何公网 Webhook URL。

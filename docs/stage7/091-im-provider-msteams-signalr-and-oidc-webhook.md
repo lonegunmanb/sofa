@@ -1,5 +1,8 @@
 # 分片 091：Microsoft Teams 双模适配器（SignalR Socket Mode 无缝换连 + OIDC JWKS 强验签 Webhook）
 
+> **⚠️ 强制前置门禁（STOP BEFORE `/speckit-specify` OR CODING）**：
+> 本分片直接实现 **Microsoft Teams Adaptive Cards 卡片排版与 `Action.Execute` 原位更新 UI**。在启动本分片规格编写或编码前，**必须确认已完成针对 IM 卡片消息交互 UI 的专项 `/grill-me` 定稿**；若尚未完成，Agent **必须立即停下并提醒用户先执行 `/grill-me` 对齐卡片交互细节**！
+
 ## 1. 目标与边界
 
 1. 引入 `github.com/philippseith/signalr` 与标准库密码学验签新建 `internal/im/providers/msteams`，同时支持两种接入模式（默认纯出站免公网，按需开启企业 HTTPS 回调兜底）：

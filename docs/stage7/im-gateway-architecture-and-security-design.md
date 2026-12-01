@@ -1,6 +1,6 @@
 # sofa 多平台 IM 零信任交互网关架构与安全设计规范
 
-> **文档状态**：已完成 6 轮 `/grill-me` 架构对齐及代码库 Stage 5/6 契约校准定稿（2026-12-01）
+> **文档状态**：已完成 6 轮 `/grill-me` 底层架构与安全基线定稿（2026-12-01）；**注：具体 IM 卡片消息交互 UI 排版与文案留待开发进入 `086`–`091` 前再专项执行 `/grill-me` 定稿**
 > **覆盖平台**：飞书 / Lark、Slack、Telegram、钉钉、Discord、企业微信、Microsoft Teams（全员支持免公网端口外连长连接）
 > **适用范围**：`internal/im/`、`internal/actor/imregistry/`、`internal/actor/imlease/`、`internal/actor/config/`、`internal/server/`、`internal/cli/` 与 `web/src/views/SettingsView.vue`
 

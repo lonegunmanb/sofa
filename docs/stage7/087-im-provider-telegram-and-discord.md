@@ -1,5 +1,8 @@
 # 分片 087：海外与极客双通道适配器（Telegram Long Polling + Discord Gateway WebSocket）
 
+> **⚠️ 强制前置门禁（STOP BEFORE `/speckit-specify` OR CODING）**：
+> 本分片直接实现 **Telegram 与 Discord 的卡片排版、按钮布局与原位锁卡交互 UI**。在启动本分片规格编写或编码前，**必须确认已完成针对 IM 卡片消息交互 UI 的专项 `/grill-me` 定稿**；若尚未完成，Agent **必须立即停下并提醒用户先执行 `/grill-me` 对齐卡片交互细节**！
+
 ## 1. 目标与边界
 
 1. 引入 `github.com/go-telegram/bot` 实现 `internal/im/providers/telegram`：
