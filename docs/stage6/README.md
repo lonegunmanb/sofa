@@ -1,11 +1,11 @@
-# 阶段六（Stage 6）开发总纲：分布式多维资源、GPU 感知调度、单节点共享长驻容器与算力面零信任隔离
+# 阶段六（Stage 6）开发总纲：分布式多维资源、GPU 感知调度、单节点共享长驻容器、算力面零信任隔离与并行 DAG 无极工作台
 
 > **面向开发与 QC Agent 的强制阅读说明**：
-> 阶段六包含 **16 个按序递进的超小粒度单职责微切片（`056`–`071`）**，所有设计分支已通过 `/grill-me` 及分布式零信任安全补充冻结。为确保自举开发 Agent 在有限上下文内高成功率交付，原 9 大模块已被精细拆解为每个仅涉及单一包层（约 4～6 个文件）的微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
+> 阶段六包含 **24 个按序递进的超小粒度单职责微切片（`056`–`079`）**，所有设计分支已通过 `/grill-me`、分布式零信任安全补充及可交互原型验证冻结。为确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付，全阶段已被精细拆解为每个仅涉及单一包层或单一组件（约 2～6 个文件）的保姆级微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图（`072`–`079` 同时对照 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md) 与 [prototypes/run-dag-canvas-prototype.html](./prototypes/run-dag-canvas-prototype.html)）**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
 
 ---
 
-## 1. `/grill-me` 与零信任安全冻结的 12 条核心设计契约
+## 1. `/grill-me` 与零信任安全冻结的 14 条核心设计契约
 
 1. **内建多维资源账本 + 隔离移植 MPL-2.0 `wontonsched`（排除外部 Nomad 与 BUSL 依赖）**：
    - 不引入外部 Nomad 集群，不依赖 BUSL-1.1 许可证的 `hashicorp/nomad`；
@@ -41,10 +41,17 @@
     - 控制面在派发请求中附带 `ConfigActor` 解析出的 `SecretKeys`（同步涵盖 Git `TokenRef`/`SSHKeyRef` 与模型供应商 API 密钥）；`WorkerDaemon` 按“最长匹配优先”构建脱敏器（过滤 `< 4` 字节短噪声串，衍生 Git Basic Base64 与多行 PEM 私钥编码形式），在发往 `sofa-events` PubSub 前、写入 `.jsonl` 前及回报失败信息前统一替换为 `[redacted]`。
 12. **算力机零全局 S3 密钥的预签名 URL 隔离（`PresignedHTTPBlobStore`）**：
     - 控制面基于 `aws-sdk-go-v2/service/s3` 的 `PresignClient` 在下发期预签只读 `GET` URL（`.sofaplan`、`Imports`、检查点快照），并在 `NodeActor.MintScopedBlobURL` 提供强制校验当前有效 `epoch`、严格白名单路径前缀及强绑定 `x-amz-meta-sofa-sha256` 校验头的短效 `PUT`/`GET` 签发能力；独立 `sofa worker` 无需配置任何 `--s3-bucket` 全局账密或 `--blob-dir` 即可安全读写当前任务专属对象，彻底阻断越权遍历与篡改。
+13. **三级 `Input Variables` 零线索只写遮盖与离线 `fork` 改参重跑闭环**：
+    - `.sofaplan` 归档包自动过滤所有 `*.sofavars` / `*.sofavars.json` 防本地敏感变量泄漏与优先级污染，同时将 `.sofa.hcl` 静态声明的全部已初始化 `module` 子目录打入 `bundle/modules/`；
+    - `ConfigActor` 以独立状态键 `vars_store_v1` 管理 `Global -> Namespace -> Run` 三级 HCL 输入变量（与容器 `Env/Secret` 隔离）；凡 `sensitive = true` 的变量保存后实施零前缀、零长度提示的只写遮盖，且其运行期字符串叶子值自动并入 `068` 算力机日志脱敏词表；
+    - `POST /api/v1/runs/{run_id}/fork` 基于原包 `bundle/` 与服务端生成的 `fork.auto.sofavars.json` 直接复用 `golden` 原生类型与 `validation` 规则离线重编译派生新 Run（仅继承目标 `Namespace`/`Global` 容器 `Env/Secret`，不拷贝旧 Run 一次性临时 Secret）。
+14. **并行 DAG 无极缩放工作台、URL 节点深链与右侧双标签抽屉（方案 A）**：
+    - `RunDetailView` 升级为全宽无极缩放混合变换画布（`DagCanvas.vue`：确定性 Sugiyama 分层防重叠布局、`> 6` 个已完成 `dynamic_worker` 子切片智能复合收拢、固定 `y + 44px` 防甩动贝塞尔连线、`18%`–`185%` 光标滚轮缩放、`< 46%` 语义 LOD、右下角鹰眼小地图、因果追光下 `RUNNING`/`WAITING_HUMAN`/`FAILED` 节点永不暗淡、以及按 `nodeAddr` 隔离的多卡片原地展开三栏终端）；
+    - `router.ts` 双向绑定 `/runs/{run_id}?node={canonical_addr}` 深链平滑居中聚焦；工作台顶栏左侧整合紧凑 `Pause (Planned / Immediate) / Resume / Delete`，右侧配备 `Input Variables | Run Outputs` 双标签可折叠抽屉（详见 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md)）。
 
 ---
 
-## 2. 阶段六微切片索引（`056`–`071`）
+## 2. 阶段六微切片索引（`056`–`079`）
 
 | 编号 | 设计文档 | 核心交付物（单切片严格控制在 4～6 个核心文件） | 前置依赖 |
 | :--- | :--- | :--- | :--- |
@@ -64,3 +71,11 @@
 | **069** | [069-s3-presigner-and-scoped-url-minting.md](./069-s3-presigner-and-scoped-url-minting.md) | 控制面 `blob.Presigner`（S3 SigV4 强绑定 `x-amz-meta-sofa-sha256`）、派发期只读预签与 `NodeActor.MintScopedBlobURL` 轮次/前缀守卫 | Stage 5（`055`） |
 | **070** | [070-worker-presigned-http-blobstore-and-zero-cred-mode.md](./070-worker-presigned-http-blobstore-and-zero-cred-mode.md) | 算力面 `PresignedHTTPBlobStore`（禁枚举删除、流式验签与自动续签）及 `sofa worker` 零全局凭证启动模式 | `069` |
 | **071** | [071-execution-logs-resizable-table-webui.md](./071-execution-logs-resizable-table-webui.md) | WebUI `Execution Logs (Live + JSONL)` 改为固定表头 `<table>`、独立防折行列与可拖拽调整列宽 | Stage 5（`055`） |
+| **072** | [072-sofaplan-sofavars-exclusion-and-full-modules.md](./072-sofaplan-sofavars-exclusion-and-full-modules.md) | `.sofaplan` 过滤全部本地 `*.sofavars*` 文件并打包全部 `.sofa.hcl` 静态声明的子模块 | Stage 5（`055`） |
+| **073** | [073-planner-scan-variable-schemas.md](./073-planner-scan-variable-schemas.md) | `internal/planner.ScanVariableSchemas` 顶层 `variable` 类型分类与敏感默认值零线索封锁 | `072` |
+| **074** | [074-config-actor-tiered-input-vars-store.md](./074-config-actor-tiered-input-vars-store.md) | `ConfigActor` 独立 `vars_store_v1` 三级输入变量存储、防降级守卫与只写遮盖保护 | Stage 5（`055`） |
+| **075** | [075-server-vars-and-run-fork-endpoints.md](./075-server-vars-and-run-fork-endpoints.md) | REST `/api/v1/vars`、`/api/v1/runs/{run_id}/vars`、`/fork` 离线重编译与 `068` 敏感变量日志脱敏联动 | `068`, `072`, `073`, `074` |
+| **076** | [076-webui-router-deeplink-and-dag-layout-engine.md](./076-webui-router-deeplink-and-dag-layout-engine.md) | 前端 `router.ts` `?node=` 深链双向同步与纯函数分层防重叠布局引擎 `dagLayout.ts` | Stage 5（`055`） |
+| **077** | [077-webui-dag-infinite-canvas-and-minimap.md](./077-webui-dag-infinite-canvas-and-minimap.md) | `DagCanvas.vue` 无极缩放平移画布、SVG 贝塞尔有向边、语义 LOD、鹰眼图与因果追光 | `076` |
+| **078** | [078-webui-node-inline-terminal-and-beacons.md](./078-webui-node-inline-terminal-and-beacons.md) | `NodeInlinePanel.vue` 图内多卡片三栏终端（复用 `071` 日志表）、全屏工作台顶栏/活跃信标接入 | `071`, `077` |
+| **079** | [079-webui-vars-outputs-drawer-and-fork-flow.md](./079-webui-vars-outputs-drawer-and-fork-flow.md) | `RunSideDrawer.vue` 右侧 `Input Variables \| Run Outputs` 双标签抽屉、零线索遮盖与一键 `fork` 闭环 | `075`, `078` |

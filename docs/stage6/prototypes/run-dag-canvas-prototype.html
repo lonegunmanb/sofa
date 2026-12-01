@@ -1,0 +1,1069 @@
+<!DOCTYPE html>
+<html lang="zh-CN" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>sofa 并行有向无环图 (DAG) 无极缩放画布与右侧双标签抽屉原型（方案 A 定稿）</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap');
+
+    :root {
+      color-scheme: dark;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: 'Inter', system-ui, -apple-system, sans-serif;
+      background-color: #070b14;
+      color: #f8fafc;
+      user-select: none;
+    }
+
+    .mono {
+      font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .dag-viewport-bg {
+      background-color: #070b14;
+      background-image: radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+
+    @keyframes edgeFlow {
+      from { stroke-dashoffset: 28; }
+      to { stroke-dashoffset: 0; }
+    }
+
+    .edge-running-flow {
+      stroke-dasharray: 8 6;
+      animation: edgeFlow 0.75s linear infinite;
+    }
+
+    @keyframes runningGlow {
+      0%, 100% {
+        box-shadow: 0 0 0 2px rgba(56, 189, 248, 0.85), 0 0 24px rgba(14, 165, 233, 0.45);
+      }
+      50% {
+        box-shadow: 0 0 0 4px rgba(56, 189, 248, 1), 0 0 38px rgba(56, 189, 248, 0.75);
+      }
+    }
+
+    .node-running-glow {
+      animation: runningGlow 1.9s ease-in-out infinite;
+    }
+
+    @keyframes urlFocusPulse {
+      0% { box-shadow: 0 0 0 0 rgba(250, 204, 21, 0.95), 0 0 35px rgba(250, 204, 21, 0.6); }
+      70% { box-shadow: 0 0 0 14px rgba(250, 204, 21, 0), 0 0 25px rgba(250, 204, 21, 0.3); }
+      100% { box-shadow: 0 0 0 0 rgba(250, 204, 21, 0); }
+    }
+
+    .node-url-focused {
+      outline: 2px solid #facc15;
+      outline-offset: 4px;
+      animation: urlFocusPulse 1.6s ease-out 2;
+    }
+
+    .lod-far .node-lod-detail {
+      display: none !important;
+    }
+    .lod-far .node-lod-title {
+      font-size: 16px !important;
+      line-height: 1.25 !important;
+      font-weight: 700 !important;
+    }
+
+    .allow-select {
+      user-select: text;
+    }
+
+    .custom-scroll::-webkit-scrollbar {
+      width: 5px;
+      height: 5px;
+    }
+    .custom-scroll::-webkit-scrollbar-track {
+      background: #090d16;
+    }
+    .custom-scroll::-webkit-scrollbar-thumb {
+      background: #334155;
+      border-radius: 999px;
+    }
+    .custom-scroll::-webkit-scrollbar-thumb:hover {
+      background: #475569;
+    }
+  </style>
+</head>
+<body class="flex flex-col h-screen w-screen">
+
+  <!-- ====================================================================== -->
+  <!-- Global App.vue Shell Topbar                                            -->
+  <!-- ====================================================================== -->
+  <div class="h-10 shrink-0 bg-[#090e1a] border-b border-slate-800/90 px-3 sm:px-4 flex items-center justify-between text-xs z-40">
+    <div class="flex items-center gap-2">
+      <span class="mono font-bold text-sky-400 text-sm mr-1">sofa</span>
+      <button type="button" class="px-2.5 py-1 rounded bg-sky-600 text-white font-medium">Runs</button>
+      <button type="button" class="px-2.5 py-1 rounded text-slate-300 hover:bg-slate-800 flex items-center gap-1">
+        <span>Decisions</span>
+        <span class="px-1.5 py-0.2 rounded-full bg-rose-600 text-[10px] text-white">1</span>
+      </button>
+      <button type="button" class="px-2.5 py-1 rounded text-slate-300 hover:bg-slate-800">Workers</button>
+      <button type="button" class="px-2.5 py-1 rounded text-slate-300 hover:bg-slate-800">Settings</button>
+    </div>
+    <div class="flex items-center gap-2">
+      <span class="px-2 py-0.5 rounded bg-slate-800 border border-slate-700 text-[11px] text-slate-300">Bearer Token (sessionStorage)</span>
+      <button type="button" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-200">API Token</button>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- Run Workspace Bar: Left Run Controls + Center Deep-Link + Right Drawer -->
+  <!-- ====================================================================== -->
+  <header class="h-12 py-1.5 shrink-0 bg-[#0d1322]/95 border-b border-slate-800 px-3 sm:px-4 flex items-center justify-between gap-2.5 z-30 backdrop-blur">
+    <!-- Left: Back + Run ID + Compact Run Lifecycle Controls (Scheme A) -->
+    <div class="flex items-center gap-1.5 shrink-0">
+      <button type="button" onclick="showToast('返回 Runs 列表')" class="px-2 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200">
+        ← All Runs
+      </button>
+      <span id="runIdBadge" class="text-xs font-semibold text-white mono whitespace-nowrap">run-992c</span>
+      <span id="runStatusBadge" class="px-2 py-0.5 text-[10px] font-semibold rounded-full bg-sky-500/15 text-sky-300 border border-sky-400/40 mono whitespace-nowrap">RUNNING</span>
+      <div class="hidden md:flex items-center gap-1 ml-1 pl-2 border-l border-slate-800">
+        <button id="btnPausePlanned" type="button" class="px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-[11px] text-amber-200 whitespace-nowrap" title="计划暂停（当前运行中工序到安全点停机）">
+          Pause (Planned)
+        </button>
+        <button id="btnPauseImmediate" type="button" class="px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 border border-rose-500/40 text-[11px] text-rose-200 whitespace-nowrap" title="立即暂停">
+          Immediate
+        </button>
+        <button id="btnResumeRun" type="button" class="px-2 py-0.5 rounded bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-[11px] text-emerald-200 whitespace-nowrap">
+          Resume
+        </button>
+        <button id="btnDeleteRun" type="button" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-rose-600/30 border border-slate-700 text-[11px] text-slate-300 whitespace-nowrap">
+          Delete
+        </button>
+      </div>
+    </div>
+
+    <!-- Center: Interactive Deep-Link URL Bar (/runs/run-992c?node=<addr>) -->
+    <form id="urlJumpForm" class="flex-1 min-w-0 max-w-lg flex items-center gap-1.5 bg-[#060911] border border-slate-700/90 focus-within:border-sky-400 rounded-lg px-2.5 py-1 transition" title="完整深链地址：https://sofa.internal/runs/run-992c3b9e?node=...">
+      <i data-lucide="link-2" class="w-3.5 h-3.5 text-sky-400 shrink-0"></i>
+      <span class="text-[11px] text-slate-400 mono hidden xl:inline shrink-0">/runs/run-992c?node=</span>
+      <input
+        id="urlNodeInput"
+        type="text"
+        value="module.webui.worker.dag_canvas_view"
+        placeholder="输入节点地址回车直接聚焦..."
+        class="flex-1 min-w-[100px] bg-transparent text-xs text-amber-200 mono focus:outline-none allow-select"
+      />
+      <button type="submit" class="px-2 py-0.5 rounded bg-sky-600 hover:bg-sky-500 text-[11px] font-medium text-white shrink-0 transition whitespace-nowrap">
+        聚焦
+      </button>
+      <button id="btnCopyShareUrl" type="button" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] text-slate-300 shrink-0 transition whitespace-nowrap" title="复制当前聚焦节点的分享链接">
+        复制深链
+      </button>
+    </form>
+
+    <!-- Right: Search + Collapse Cards + Right Dual-Tab Drawer Toggle + Live Stream -->
+    <div class="flex items-center gap-1.5 shrink-0">
+      <div class="relative hidden lg:block">
+        <input
+          id="nodeSearchInput"
+          type="text"
+          placeholder="搜索节点..."
+          class="w-32 bg-slate-900 border border-slate-700 rounded-lg pl-7 pr-6 py-1 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-sky-400"
+        />
+        <i data-lucide="search" class="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+        <button id="btnClearSearch" type="button" class="hidden absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white text-xs">×</button>
+      </div>
+
+      <button id="btnCollapseAllCards" type="button" class="px-2 py-1 rounded-lg bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 transition flex items-center gap-1 whitespace-nowrap" title="收起所有已展开输出的节点卡片">
+        <i data-lucide="minimize-2" class="w-3.5 h-3.5"></i>
+        <span class="hidden 2xl:inline">收起卡片</span>
+      </button>
+
+      <!-- Dual-Tab Right Drawer Toggle Button -->
+      <button id="btnToggleVarsPanel" type="button" class="px-2.5 py-1 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/60 text-indigo-200 text-xs font-medium transition flex items-center gap-1.5 whitespace-nowrap" title="打开或收起右侧 Input Variables / Run Outputs 双标签抽屉">
+        <i data-lucide="sliders-horizontal" class="w-3.5 h-3.5 text-indigo-300"></i>
+        <span>变量 &amp; 输出</span>
+        <span id="varsCountBadge" class="px-1.5 py-0.2 rounded bg-indigo-500/30 text-[10px] mono text-white">10</span>
+        <span id="varsDirtyDot" class="hidden w-2 h-2 rounded-full bg-amber-400"></span>
+      </button>
+
+      <button id="btnToggleStream" type="button" class="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/50 text-emerald-300 text-xs font-medium transition flex items-center gap-1.5 whitespace-nowrap" title="模拟运行中节点实时吐出滚动日志">
+        <span id="streamDot" class="w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
+        <span class="hidden sm:inline">实时流</span>
+      </button>
+    </div>
+  </header>
+
+  <!-- ====================================================================== -->
+  <!-- Sub-Bar: Active Running Beacons (Left Scroll) + Pinned Graph Controls  -->
+  <!-- ====================================================================== -->
+  <div class="h-9 shrink-0 bg-[#0b101d] border-b border-slate-800/90 px-3 sm:px-4 flex items-center justify-between gap-3 z-20">
+    <div class="flex items-center gap-1.5 min-w-0 flex-1 overflow-x-auto custom-scroll py-1">
+      <span class="text-[11px] font-semibold text-sky-400 flex items-center gap-1 shrink-0">
+        <i data-lucide="activity" class="w-3.5 h-3.5"></i>
+        <span>活跃信标：</span>
+      </span>
+      <div id="runningBeaconList" class="flex items-center gap-1.5 shrink-0"></div>
+    </div>
+
+    <div class="flex items-center gap-1.5 shrink-0 text-xs">
+      <button id="btnCycleRunning" type="button" class="px-2.5 py-0.5 rounded bg-sky-500/20 hover:bg-sky-500/30 border border-sky-400/40 text-[11px] text-sky-200 font-medium transition whitespace-nowrap">
+        轮巡运行中 ⇥
+      </button>
+      <button id="btnTogglePassedFanout" type="button" class="px-2.5 py-0.5 rounded border border-slate-700 bg-slate-900 hover:border-sky-400 text-[11px] text-slate-300 transition whitespace-nowrap">
+        摊开 18 路全部分支
+      </button>
+      <button id="btnTogglePathSpotlight" type="button" class="hidden sm:inline-block px-2.5 py-0.5 rounded border border-slate-700 bg-slate-900 hover:border-amber-400 text-[11px] text-slate-300 transition whitespace-nowrap">
+        因果追光：开
+      </button>
+    </div>
+  </div>
+
+  <!-- ====================================================================== -->
+  <!-- Workspace Body: Infinite DAG Canvas + Right Dual-Tab Side Drawer       -->
+  <!-- ====================================================================== -->
+  <div class="flex-1 flex min-h-0 w-full relative overflow-hidden">
+
+    <!-- Left/Main: Infinite Interactive Pan & Zoom DAG Canvas -->
+    <div id="dagViewport" class="relative flex-1 min-w-0 h-full overflow-hidden dag-viewport-bg cursor-grab active:cursor-grabbing">
+
+      <!-- World Transform Container -->
+      <div id="dagWorld" class="absolute top-0 left-0 origin-top-left" style="will-change: transform;">
+        <svg id="dagEdgesSvg" class="absolute top-0 left-0 pointer-events-none overflow-visible">
+          <defs>
+            <marker id="arrow-done" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#10b981" fill-opacity="0.75" />
+            </marker>
+            <marker id="arrow-running" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8" />
+            </marker>
+            <marker id="arrow-focus" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
+              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#facc15" />
+            </marker>
+            <marker id="arrow-pending" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#475569" />
+            </marker>
+          </defs>
+          <g id="dagRankGuides"></g>
+          <g id="dagEdgesGroup"></g>
+        </svg>
+
+        <!-- HTML Node Layer -->
+        <div id="dagNodesLayer" class="relative"></div>
+      </div>
+
+      <!-- Bottom-Left Floating Zoom & Camera HUD -->
+      <div class="absolute bottom-4 left-4 z-20 flex items-center gap-1 bg-[#0f172a]/95 border border-slate-700/90 rounded-xl p-1.5 shadow-2xl backdrop-blur">
+        <button id="btnZoomOut" type="button" class="w-7 h-7 rounded-lg hover:bg-slate-800 flex items-center justify-center text-slate-200" title="缩小 (滚轮向下)">
+          <i data-lucide="minus" class="w-4 h-4"></i>
+        </button>
+        <span id="zoomPctLabel" class="w-14 text-center mono text-xs font-semibold text-sky-300">68%</span>
+        <button id="btnZoomIn" type="button" class="w-7 h-7 rounded-lg hover:bg-slate-800 flex items-center justify-center text-slate-200" title="放大 (滚轮向上)">
+          <i data-lucide="plus" class="w-4 h-4"></i>
+        </button>
+        <div class="w-px h-4 bg-slate-700 mx-0.5"></div>
+        <button id="btnZoomFit" type="button" class="px-2.5 h-7 rounded-lg hover:bg-slate-800 text-xs text-slate-200 font-medium flex items-center gap-1" title="缩放至全图可见">
+          <i data-lucide="maximize" class="w-3.5 h-3.5"></i>
+          <span>全图鸟瞰</span>
+        </button>
+        <button id="btnZoom100" type="button" class="px-2 h-7 rounded-lg hover:bg-slate-800 text-xs mono text-slate-300" title="重置为 100% 比例">
+          1:1
+        </button>
+      </div>
+
+      <!-- Top-Left Compact Legend Pill -->
+      <div class="hidden 2xl:flex absolute top-3 left-4 z-20 items-center gap-3 bg-[#0f172a]/90 border border-slate-800 rounded-lg px-3 py-1.5 text-[11px] text-slate-300 backdrop-blur pointer-events-none">
+        <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-sky-400 shadow-[0_0_8px_#38bdf8]"></span>运行中</span>
+        <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-amber-400"></span>待人工审批</span>
+        <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-rose-500"></span>门禁/质检打回</span>
+        <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-purple-400"></span>等 GPU 槽位</span>
+        <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>已完成</span>
+      </div>
+
+      <!-- Bottom-Right Interactive Minimap Radar -->
+      <div class="absolute bottom-4 right-4 z-20 bg-[#0b1120]/95 border border-slate-700/90 rounded-xl p-2 shadow-2xl backdrop-blur">
+        <div class="flex items-center justify-between text-[10px] text-slate-400 mb-1 px-0.5">
+          <span class="font-medium text-slate-300">全景鹰眼导航 (点击/拖拽瞬移)</span>
+          <span id="minimapStats" class="mono text-sky-400"></span>
+        </div>
+        <svg id="minimapSvg" width="228" height="116" class="rounded-lg bg-[#050811] border border-slate-800 cursor-crosshair block">
+          <g id="minimapEdges"></g>
+          <g id="minimapNodes"></g>
+          <rect id="minimapViewportRect" x="0" y="0" width="60" height="40" fill="rgba(56, 189, 248, 0.12)" stroke="#38bdf8" stroke-width="1.5" rx="3" />
+        </svg>
+      </div>
+    </div>
+
+    <!-- ==================================================================== -->
+    <!-- Right Docked Dual-Tab Drawer: Input Variables | Run Outputs          -->
+    <!-- ==================================================================== -->
+    <aside id="varsDrawer" class="w-full sm:w-[392px] xl:w-[420px] shrink-0 h-full bg-[#0c1221] border-l border-slate-800 flex flex-col z-30 shadow-2xl allow-select">
+      <!-- Drawer Header with Dual Tabs (Scheme A) -->
+      <div class="px-3.5 py-2.5 bg-[#0f172a] border-b border-slate-800 space-y-2 shrink-0">
+        <div class="flex items-center justify-between gap-2">
+          <div class="grid grid-cols-2 gap-1 bg-slate-950 p-0.5 rounded-lg border border-slate-800 flex-1">
+            <button id="btnDrawerTabVars" type="button" class="py-1 px-2 rounded-md text-xs font-semibold bg-indigo-600 text-white transition flex items-center justify-center gap-1.5">
+              <span>Input Variables</span>
+              <span id="varsSavedStatusPill" class="px-1.5 py-0.2 rounded text-[10px] font-medium bg-emerald-500/20 text-emerald-200">同步</span>
+            </button>
+            <button id="btnDrawerTabOutputs" type="button" class="py-1 px-2 rounded-md text-xs font-semibold text-slate-400 hover:text-white transition flex items-center justify-center gap-1.5">
+              <span>Run Outputs</span>
+              <span class="px-1.5 py-0.2 rounded text-[10px] mono bg-slate-800 text-slate-300">3</span>
+            </button>
+          </div>
+          <button id="btnCloseVarsDrawer" type="button" class="w-7 h-7 rounded-lg bg-slate-800/80 hover:bg-slate-700 text-slate-300 flex items-center justify-center shrink-0" title="收起右侧抽屉">
+            <i data-lucide="panel-right-close" class="w-4 h-4"></i>
+          </button>
+        </div>
+      </div>
+
+      <!-- TAB 1: Input Variables Pane -->
+      <div id="drawerPaneVars" class="flex-1 min-h-0 flex flex-col">
+        <div class="px-3.5 py-2.5 bg-[#0a0f1c] border-b border-slate-800/90 space-y-2 shrink-0">
+          <div class="flex items-center justify-between gap-2">
+            <label for="varsScopeSelect" class="text-[11px] text-slate-400 shrink-0">持久化作用域：</label>
+            <select id="varsScopeSelect" class="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1 text-xs text-slate-200 mono focus:outline-none focus:border-indigo-400">
+              <option value="namespace">Namespace: default (推荐预设)</option>
+              <option value="none">None: 仅当次 Fork 覆盖不落盘</option>
+              <option value="global">Global: 全局默认配置</option>
+            </select>
+          </div>
+
+          <div class="flex items-center gap-1.5">
+            <div class="relative flex-1">
+              <input id="varsFilterInput" type="text" placeholder="按变量名或说明过滤..." class="w-full bg-slate-950 border border-slate-700/90 rounded-lg pl-7 pr-2 py-1 text-xs text-slate-200 placeholder-slate-500 focus:outline-none focus:border-indigo-400" />
+              <i data-lucide="search" class="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+            </div>
+            <button id="btnFilterSensitiveOnly" type="button" class="px-2 py-1 rounded-lg border border-slate-700 bg-slate-900 hover:border-amber-400/60 text-[11px] text-slate-300 flex items-center gap-1 shrink-0 transition" title="只看敏感变量 (sensitive = true)">
+              <i data-lucide="eye-off" class="w-3 h-3 text-amber-400"></i>
+              <span>仅敏感</span>
+            </button>
+            <button id="btnShowAddVarForm" type="button" class="px-2 py-1 rounded-lg bg-indigo-600/25 hover:bg-indigo-600/40 border border-indigo-400/50 text-[11px] text-indigo-200 font-medium shrink-0 transition">
+              + 新增
+            </button>
+          </div>
+
+          <div id="addVarFormBox" class="hidden p-2.5 rounded-xl bg-slate-900/95 border border-indigo-400/40 space-y-2 text-xs">
+            <div class="flex items-center justify-between">
+              <span class="font-semibold text-indigo-200 text-[11px]">新增自定义 Input Variable</span>
+              <button id="btnCancelAddVar" type="button" class="text-slate-400 hover:text-white text-[11px]">取消</button>
+            </div>
+            <div class="grid grid-cols-3 gap-1.5">
+              <input id="newVarName" type="text" placeholder="变量名 (如 api_secret)" class="col-span-2 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs mono text-white focus:outline-none focus:border-indigo-400" />
+              <select id="newVarType" class="bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs mono text-slate-200 focus:outline-none">
+                <option value="string">string</option>
+                <option value="number">number</option>
+                <option value="bool">bool</option>
+              </select>
+            </div>
+            <input id="newVarDesc" type="text" placeholder="用途简述 (选填)" class="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs text-slate-200 focus:outline-none" />
+            <div class="flex items-center gap-2">
+              <input id="newVarValue" type="password" placeholder="输入变量初始值..." class="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2 py-1 text-xs mono text-white focus:outline-none focus:border-indigo-400" />
+              <label class="flex items-center gap-1 text-[11px] text-amber-300 cursor-pointer shrink-0 select-none">
+                <input id="newVarSensitive" type="checkbox" checked class="accent-amber-400 rounded" />
+                <span>Sensitive 遮盖</span>
+              </label>
+            </div>
+            <button id="btnConfirmAddVar" type="button" class="w-full py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white font-medium text-xs transition">
+              加入变量表
+            </button>
+          </div>
+        </div>
+
+        <div id="varsListContainer" class="flex-1 overflow-y-auto custom-scroll p-3.5 space-y-2.5"></div>
+
+        <div class="p-3 bg-[#0f172a] border-t border-slate-800 space-y-2 shrink-0">
+          <div class="flex items-center justify-between gap-1.5">
+            <button id="btnExportVarsJson" type="button" class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 flex items-center gap-1.5 transition" title="预览服务端托管的脱敏 .sofavars.json">
+              <i data-lucide="file-json" class="w-3.5 h-3.5 text-sky-400"></i>
+              <span>预览脱敏 JSON</span>
+            </button>
+            <div class="flex items-center gap-1.5">
+              <button id="btnResetVars" type="button" class="px-2.5 py-1.5 rounded-lg bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-xs text-slate-300 transition">
+                还原
+              </button>
+              <button id="btnSaveVars" type="button" class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-indigo-400/50 text-xs font-medium text-indigo-200 flex items-center gap-1.5 transition">
+                <i data-lucide="save" class="w-3.5 h-3.5"></i>
+                <span>保存变量集</span>
+              </button>
+            </div>
+          </div>
+          <button id="btnLaunchNewRunWithVars" type="button" class="w-full py-2 px-3 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-xs font-semibold text-white shadow-lg shadow-indigo-950/50 flex items-center justify-center gap-1.5 transition" title="调用 POST /api/v1/runs/{run_id}/fork 重编译并启动新 Run">
+            <i data-lucide="play" class="w-3.5 h-3.5"></i>
+            <span>保存并用此参数发起新 Run</span>
+          </button>
+        </div>
+      </div>
+
+      <!-- TAB 2: Run Outputs Pane (v-show preserved for zero regression) -->
+      <div id="drawerPaneOutputs" class="hidden flex-1 min-h-0 flex flex-col">
+        <div class="px-3.5 py-2.5 bg-[#0a0f1c] border-b border-slate-800/90 flex items-center justify-between shrink-0">
+          <span class="text-xs text-slate-300 font-medium">流水线输出 (Run Outputs)</span>
+          <button id="btnToggleRevealOutputs" type="button" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-xs text-slate-200 transition">
+            Reveal Sensitive
+          </button>
+        </div>
+        <div id="outputsTableContainer" class="flex-1 overflow-y-auto custom-scroll p-3.5 space-y-2.5"></div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toastBox" class="hidden fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-slate-900 border border-sky-400/70 text-slate-100 px-3.5 py-2 rounded-lg shadow-2xl text-xs flex items-center gap-2">
+    <i data-lucide="sparkles" class="w-4 h-4 text-sky-400"></i>
+    <span id="toastMsg">已定位到目标节点</span>
+  </div>
+
+  <!-- Fullscreen Modal Viewer -->
+  <div id="logModal" class="hidden fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+    <div class="bg-[#0b1120] border border-slate-700 rounded-2xl w-full max-w-4xl max-h-[85vh] flex flex-col shadow-2xl overflow-hidden allow-select">
+      <div class="px-4 py-3 bg-slate-900 border-b border-slate-800 flex items-center justify-between">
+        <div class="flex items-center gap-2 min-w-0">
+          <span class="w-2.5 h-2.5 rounded-full bg-sky-400"></span>
+          <span id="modalNodeTitle" class="mono text-sm font-semibold text-white truncate"></span>
+          <span id="modalNodeMeta" class="text-xs text-slate-400 mono"></span>
+        </div>
+        <button id="btnCloseModal" type="button" class="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs text-slate-200">关闭 (Esc)</button>
+      </div>
+      <div id="modalLogBody" class="p-4 overflow-y-auto custom-scroll mono text-xs space-y-1.5 bg-[#05080f] flex-1"></div>
+    </div>
+  </div>
+
+  <script>
+    const STORAGE_KEY_VARS = 'sofa_dag_input_vars_v2';
+
+    function createDefaultInputVars() {
+      return [
+        { name: 'repo_url', type: 'string', group: '仓库与基线', desc: '自举或目标工程 Git 仓库地址', sensitive: false, value: 'https://github.com/lonegunmanb/sofa.git', sourceTier: 'Namespace', hasSavedSecret: false, updatedAt: '12:00' },
+        { name: 'base_branch', type: 'string', group: '仓库与基线', desc: 'Worker 派生工作分支所基于的目标基线分支', sensitive: false, value: 'main', sourceTier: 'HCL default', hasSavedSecret: false, updatedAt: '12:00' },
+        { name: 'git_https_token', type: 'string', group: '凭据与模型密钥', desc: 'Git 推送及创建 GitHub PR 使用的敏感访问令牌', sensitive: true, value: '', sourceTier: 'Namespace', hasSavedSecret: true, editingSecret: false, revealDraft: false, draftSecret: '', updatedAt: '12:01' },
+        { name: 'work_model', type: 'string', group: '凭据与模型密钥', desc: '编码阶段 (Work Session) 使用的主模型标识', sensitive: false, value: 'claude-sonnet-4.5', sourceTier: 'Global', hasSavedSecret: false, updatedAt: '12:00' },
+        { name: 'work_api_key', type: 'string', group: '凭据与模型密钥', desc: '编码模型提供商直连 API Key (sensitive = true)', sensitive: true, value: '', sourceTier: 'Global', hasSavedSecret: true, editingSecret: false, revealDraft: false, draftSecret: '', updatedAt: '12:02' },
+        { name: 'qc_model', type: 'string', group: '凭据与模型密钥', desc: '独立只读质检阶段 (QC Session) 异构互审模型', sensitive: false, value: 'gpt-5.4', sourceTier: 'Global', hasSavedSecret: false, updatedAt: '12:00' },
+        { name: 'qc_api_key', type: 'string', group: '凭据与模型密钥', desc: '质检模型提供商直连 API Key (sensitive = true)', sensitive: true, value: '', sourceTier: 'Global', hasSavedSecret: true, editingSecret: false, revealDraft: false, draftSecret: '', updatedAt: '12:02' },
+        { name: 'parallelism', type: 'number', group: '调度与门禁策略', desc: 'dynamic_worker 允许同时并发执行的切片上限 (>= 1)', sensitive: false, value: '6', sourceTier: 'Namespace', hasSavedSecret: false, updatedAt: '12:05' },
+        { name: 'enable_pr_delivery', type: 'bool', group: '调度与门禁策略', desc: '启用逐片创建 GitHub PR 并等待合并流水线', sensitive: false, value: 'true', hasSavedSecret: false, updatedAt: '12:05' },
+        { name: 'review_before_pr', type: 'bool', group: '调度与门禁策略', desc: '每个切片通过 QC 后先挂起 trap.human 人工审阅代码', sensitive: false, value: 'true', hasSavedSecret: false, updatedAt: '12:05' }
+      ];
+    }
+
+    function loadInitialVars() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY_VARS);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            return parsed.map((v) => ({
+              ...v,
+              value: v.sensitive ? '' : String(v.value ?? ''),
+              editingSecret: false,
+              revealDraft: false,
+              draftSecret: ''
+            }));
+          }
+        }
+      } catch (_) {}
+      return createDefaultInputVars();
+    }
+
+    function buildDagDataset(expandPassedFanout) {
+      const nodes = [
+        { id: 'source.sofa_monorepo', label: 'sofa_monorepo', kind: 'source', track: 1, rank: 0, status: 'SUCCEEDED', epoch: 1, phase: 'DONE', elapsedSec: 2, worker: 'control-plane', branch: 'main @ 4346fda', deps: [], logs: ['[12:00:01] [source] Resolved upstream repository https://github.com/lonegunmanb/sofa.git', '[12:00:02] [source] Locked base commit SHA 4346fda91c08e21b (branch: main)'], diary: '锁定上游 main 分支基准提交 4346fda。', artifacts: [] },
+        { id: 'worker.audit_control_plane', label: 'audit_control_plane', kind: 'worker', track: 0, rank: 1, status: 'SUCCEEDED', epoch: 1, phase: 'DONE', elapsedSec: 214, worker: 'worker-cpu-01 (4c/8g)', branch: 'sofa/work/run-992c/audit_cp', deps: ['source.sofa_monorepo'], logs: ['[12:01:10] [Work R1] Inspecting internal/actor/registry/actor.go & types.go', '[12:02:45] [Tool] sofa_checkpoint -> seq #1 saved (sha: 91b3e12)', '[12:03:20] [Gatekeeper] go test ./internal/actor/registry/... -> PASS (1.4s)', '[12:03:35] [QC] Workspace SHA-256 verified clean. Verdict: APPROVED'], diary: '梳理完成 ProcessRegistryActor 租约幂等键与三态存活转换边界。', artifacts: ['registry-contract.json'] },
+        { id: 'worker.plan_gpu_slices', label: 'plan_gpu_slices', kind: 'worker', track: 1, rank: 1, status: 'SUCCEEDED', epoch: 1, phase: 'DONE', elapsedSec: 285, worker: 'worker-cpu-02 (4c/8g)', branch: 'sofa/work/run-992c/plan_slices', deps: ['source.sofa_monorepo'], logs: ['[12:01:05] [Work R1] Analyzing Stage 6 requirements & HCL schema constraints', '[12:04:12] [Tool] submit_slice_plan -> emitted 18 ordered slice specs (056..073)', '[12:04:46] [QC] Verified topological order and TDD coverage matrix. APPROVED'], diary: '生成 056 至 073 共 18 个并行与串行微切片定义。', artifacts: ['slice-plan-v6.json', 'dag-preview.md'] },
+        { id: 'worker.audit_webui_perf', label: 'audit_webui_perf', kind: 'worker', track: 2, rank: 1, status: 'SUCCEEDED', epoch: 1, phase: 'DONE', elapsedSec: 178, worker: 'worker-cpu-03 (2c/4g)', branch: 'sofa/work/run-992c/audit_ui', deps: ['source.sofa_monorepo'], logs: ['[12:01:18] [Work R1] Auditing web/src/components/DagGraph.vue & RunDetailView.vue', '[12:03:50] [Gatekeeper] npm run typecheck -> PASS (0 errors)', '[12:04:00] [QC] Confirmed viewport & deep-link URL requirements. APPROVED'], diary: '定位原列式无连线布局痛点，输出 SVG+HTML 混合变换层规格。', artifacts: ['ui-perf-report.md'] },
+        { id: 'module.wonton.worker.port_binpack', label: 'wonton.port_binpack', module: 'module.wonton', kind: 'worker', track: -1.2, rank: 2, status: 'SUCCEEDED', epoch: 1, phase: 'DONE', elapsedSec: 310, worker: 'worker-cpu-01 (4c/8g)', branch: 'sofa/work/run-992c/wonton_binpack', deps: ['worker.audit_control_plane'], logs: ['[12:05:10] [Work R1] Porting ScoreFitBinPack & ScoreFitSpread into internal/third_party/wontonsched/', '[12:08:40] [Gatekeeper] go test -race ./internal/third_party/wontonsched/... -> PASS (28 cases)'], diary: '完成 MPL-2.0 装箱/分散打分公式移植及 GPU 软保护扣分单测。', artifacts: [] },
+        { id: 'module.wonton.worker.port_devices', label: 'wonton.port_devices', module: 'module.wonton', kind: 'worker', track: -0.2, rank: 2, status: 'SUCCEEDED', epoch: 1, phase: 'DONE', elapsedSec: 390, worker: 'worker-cpu-02 (4c/8g)', branch: 'sofa/work/run-992c/wonton_devices', deps: ['worker.audit_control_plane'], logs: ['[12:05:14] [Work R1] Isolating DeviceAccounter & MIG instance allocator without CGo', '[12:10:55] [Gatekeeper] go test -v ./internal/third_party/wontonsched -run TestDevice -> PASS'], diary: '完成 DeviceAccounter 物理卡与 MIG 实例防重借账本移植。', artifacts: [] },
+        { id: 'trap.human.approve_slice_plan', label: 'approve_slice_plan', kind: 'trap.human', track: 1, rank: 2, status: 'SUCCEEDED', epoch: 1, phase: 'DONE', elapsedSec: 45, worker: '零容器挂起门禁', branch: '-', deps: ['worker.plan_gpu_slices'], logs: ['[12:06:00] [Trap] Paused zero-container gate waiting for human review of 18 slices', '[12:06:45] [Human] Approved by @lonegunmanb'], diary: '人工确认 18 片拆分方案通过，解锁下游 dynamic_worker 扇出。', artifacts: [] },
+        { id: 'module.webui.worker.rest_worker_metrics', label: 'webui.rest_metrics', module: 'module.webui', kind: 'worker', track: 2.6, rank: 2, status: 'SUCCEEDED', epoch: 1, phase: 'DONE', elapsedSec: 260, worker: 'worker-cpu-03 (2c/4g)', branch: 'sofa/work/run-992c/webui_metrics_api', deps: ['worker.audit_webui_perf'], logs: ['[12:05:30] [Work R1] Adding GET /api/v1/workers hardware & GPU lease summary handler', '[12:09:20] [Gatekeeper] go test ./internal/server/... -> PASS'], diary: '新增算力机 CPU/内存/GPU 实时占用 REST 端点。', artifacts: ['openapi-workers.json'] },
+        { id: 'module.wonton.worker.scheduler_bench', label: 'wonton.scheduler_bench', module: 'module.wonton', kind: 'worker', track: -0.7, rank: 3, status: 'RUNNING', epoch: 1, phase: 'GATEKEEPER', elapsedSec: 273, worker: 'worker-cpu-01 (4c/8g)', branch: 'sofa/work/run-992c/wonton_bench', deps: ['module.wonton.worker.port_binpack', 'module.wonton.worker.port_devices'], logs: ['[12:14:02] [Work R2] Added 500-node 2000-GPU synthetic contention benchmark', '[12:17:40] [Gatekeeper] Running: go test -bench=BenchmarkSchedule500Workers -race ./internal/third_party/wontonsched/...'], diary: '已完成 500 节点压测用例编写，当前容器内正在执行 Gatekeeper 基准测试。', artifacts: ['bench-prelim.txt'] },
+        { id: 'dynamic_worker.implement_slices', label: 'implement_slices (18 路扇出)', kind: 'dynamic_worker', track: 1, rank: 3, status: 'RUNNING', epoch: 1, phase: 'FANOUT', elapsedSec: 680, worker: 'RunActor 动态派生器', branch: 'fan-out: 18 parallel child NodeActors', deps: ['trap.human.approve_slice_plan', 'module.wonton.worker.port_devices'], logs: ['[12:12:01] [RunActor] Frozen dynamic_worker keys (18 slices: 056..073)', '[12:12:02] [Dispatch] 11 succeeded, 2 RUNNING, 1 WAITING_HUMAN, 1 FAILED(e3), 1 QUEUED_SLOT'], diary: '固化 18 个并行切片子任务并分发至集群算力池。', artifacts: [] },
+        { id: 'module.webui.worker.dag_canvas_view', label: 'webui.dag_canvas_view', module: 'module.webui', kind: 'worker', track: 2.8, rank: 3, status: 'RUNNING', epoch: 1, phase: 'WORK_R4', elapsedSec: 194, worker: 'worker-mac-m4 (8c/32g · host)', gpu: 'apple/gpu (M4 Max)', branch: 'sofa/work/run-992c/webui_dag_canvas', deps: ['module.webui.worker.rest_worker_metrics'], logs: ['[12:15:11] [Work R1] Implementing SVG cubic-bezier edge router + wheel zoom-to-cursor transform', '[12:16:29] [Tool] edit_file web/src/components/DagCanvas.vue (+342 -48 lines)', '[12:17:05] [Work R3] Syncing ?node=<canonical_addr> query deep-link with smooth panToNode()', '[12:18:20] [Tool] bash: npx vitest run src/__tests__/run-dag-ws.spec.ts -> 14 passed (620ms)'], diary: '正在单节点共享容器内开发无极缩放 DAG 画布与 URL 节点聚焦动画。', artifacts: ['dag-shot-preview.png'] },
+        { id: 'dynamic_worker.implement_slices["060-nvidia-probe"]', label: 'slice["060-nvidia-probe"]', kind: 'worker_slice', track: -0.1, rank: 4, status: 'WAITING_HUMAN', epoch: 1, phase: 'AFTER_TRAP', elapsedSec: 591, worker: 'worker-gpu-a100 #1', gpu: 'nvidia/gpu #0 (A100 80GB)', branch: 'sofa/work/run-992c/slice_060_nvidia_probe', decisionPrompt: '检测到 WSL2 环境下 nvidia-smi 首次探测约 1.8s，是否确认将默认探测超时定为 5s 并放行合入？', deps: ['dynamic_worker.implement_slices'], logs: ['[12:13:00] [Work R2] Implemented zero-CGo nvidia-smi CSV + MIG instance parser', '[12:17:02] [QC] Verdict: APPROVED', '[12:17:04] [trap.human] Paused waiting for human decision'], diary: '编码、门禁与质检均已通过，当前停在人工确认门禁。', artifacts: ['mig-sample-parse.json'] },
+        { id: 'dynamic_worker.implement_slices["061-cdi-inject"]', label: 'slice["061-cdi-inject"]', kind: 'worker_slice', track: 0.65, rank: 4, status: 'FAILED', epoch: 3, phase: 'QC_REWORK', elapsedSec: 862, worker: 'worker-gpu-a100 #1', gpu: 'nvidia/gpu #1 (A100 80GB)', branch: 'sofa/work/run-992c/slice_061_cdi_inject', errorMsg: 'QC 第 3 轮打回：HostEngine 在 count=0 的纯 CPU 任务下未显式清空 CUDA_VISIBLE_DEVICES。', deps: ['dynamic_worker.implement_slices'], logs: ['[12:18:01] [QC e3] REJECTED: HostEngine subprocess inherits parent CUDA_VISIBLE_DEVICES!', '[12:18:02] [NodeActor] Max QC reworks (3) reached -> status FAILED'], diary: '宿主机模式无卡环境变量隔离被 QC 拦截，待触发 e4 修复。', artifacts: ['qc-finding-e3.json'] },
+        { id: 'dynamic_worker.implement_slices["062-registry-drain"]', label: 'slice["062-registry-drain"]', kind: 'worker_slice', track: 1.4, rank: 4, status: 'RUNNING', epoch: 1, phase: 'WORK_R3', elapsedSec: 273, worker: 'worker-cpu-02 (4c/8g)', branch: 'sofa/work/run-992c/slice_062_registry_drain', deps: ['dynamic_worker.implement_slices'], logs: ['[12:17:55] [Work R3] Writing table-driven starvation test: 8x 1-CPU tasks vs queued 4-GPU task'], diary: '正在验证队首多卡大任务锁机排空预留逻辑。', artifacts: [] },
+        { id: 'dynamic_worker.implement_slices["063-log-redact"]', label: 'slice["063-log-redact"]', kind: 'worker_slice', track: 2.15, rank: 4, status: 'RUNNING', epoch: 1, phase: 'QC', elapsedSec: 198, worker: 'worker-cpu-03 (2c/4g)', branch: 'sofa/work/run-992c/slice_063_log_redact', deps: ['dynamic_worker.implement_slices'], logs: ['[12:18:10] [QC] Inspecting Basic-Auth Base64 & multi-line PEM key redaction edge cases...'], diary: '门禁测试已全绿，当前共享容器内正在运行 QC 独立只读审查会话。', artifacts: [] },
+        { id: 'dynamic_worker.implement_slices["064-s3-presign"]', label: 'slice["064-s3-presign"]', kind: 'worker_slice', track: 2.9, rank: 4, status: 'QUEUED_SLOT', epoch: 1, phase: 'QUEUED_SLOT', elapsedSec: 54, worker: '排队等待 GPU 槽位 (Drain 预留中)', gpu: '申请 nvidia/gpu x1', branch: 'sofa/work/run-992c/slice_064_s3_presign', deps: ['dynamic_worker.implement_slices'], logs: ['[12:17:36] [Registry] Queued at FIFO #1 awaiting A100 GPU release'], diary: '正在注册表队列队首等待显卡租约释放。', artifacts: [] }
+      ];
+
+      const passedChildIds = [];
+      if (expandPassedFanout) {
+        for (let i = 0; i < 11; i++) {
+          const num = 56 + (i < 4 ? i : i + 5);
+          const id = `dynamic_worker.implement_slices["0${num}-passed-slice"]`;
+          passedChildIds.push(id);
+          nodes.push({ id, label: `slice["0${num}-verified"]`, kind: 'worker_slice', track: -3.2 + i * 0.26, rank: 4, status: 'SUCCEEDED', epoch: i === 3 ? 2 : 1, phase: 'DONE', elapsedSec: 240 + i * 19, worker: `worker-cpu-0${(i % 3) + 1}`, branch: `sofa/work/run-992c/slice_0${num}`, deps: ['dynamic_worker.implement_slices'], logs: [`[12:16:${10 + i}] [QC] APPROVED -> enqueued to MergeActor`], diary: `切片 0${num} 已完成开发与质检并进入合并流。`, artifacts: [] });
+        }
+      } else {
+        const groupId = 'dynamic_worker.implement_slices["+11_succeeded_group"]';
+        passedChildIds.push(groupId);
+        nodes.push({ id: groupId, label: '+ 11 个已完成并行切片 (056..071)', kind: 'compound_group', track: -0.95, rank: 4, status: 'SUCCEEDED', epoch: 1, phase: 'DONE', elapsedSec: 410, worker: '已完成并送入 Merge 队列 (可一键摊开)', branch: '11 branches merged', isGroupToggle: true, deps: ['dynamic_worker.implement_slices'], logs: ['[Summary] 11 parallel worker slices SUCCEEDED'], diary: '默认将已通关的同构并行分支收拢为复合节点。', artifacts: [] });
+      }
+
+      nodes.push(
+        { id: 'merge.integrate_main', label: 'merge.integrate_main', kind: 'merge', track: 1.1, rank: 5, status: 'RUNNING', epoch: 1, phase: 'REBASE_GATE', elapsedSec: 512, worker: 'MergeActor 流式串行队列 (11/18 已合入)', branch: 'target: main', deps: ['module.wonton.worker.scheduler_bench', ...passedChildIds, 'dynamic_worker.implement_slices["060-nvidia-probe"]', 'dynamic_worker.implement_slices["061-cdi-inject"]', 'dynamic_worker.implement_slices["062-registry-drain"]', 'dynamic_worker.implement_slices["063-log-redact"]', 'dynamic_worker.implement_slices["064-s3-presign"]', 'module.webui.worker.dag_canvas_view'], logs: ['[12:18:19] [Gatekeeper] Running integration suite: go test ./internal/...'], diary: '流式持久合并队列：完成的分支即到即测即合。', artifacts: ['merge-ledger.json'] },
+        { id: 'action.github_pr.open_release_pr', label: 'open_release_pr', kind: 'action.github_pr', track: 1.1, rank: 6, status: 'PENDING', epoch: 0, phase: 'WAIT_DEP', elapsedSec: 0, worker: '内建无容器 Action', branch: 'PR: feat/stage6 -> main', deps: ['merge.integrate_main'], logs: ['[Pending] Will create/update GitHub Release PR once merge succeeds.'], diary: '自动创建或幂等更新汇总交付 PR。', artifacts: [] }
+      );
+      return nodes;
+    }
+
+    const state = {
+      expandPassedFanout: false,
+      nodes: buildDagDataset(false),
+      expandedIds: new Set(['module.webui.worker.dag_canvas_view']),
+      nodeActiveTab: {},
+      focusedId: 'module.webui.worker.dag_canvas_view',
+      pathSpotlight: true,
+      searchQuery: '',
+      liveStreaming: true,
+      runningCycleIdx: 0,
+      zoom: 0.68,
+      panX: 40,
+      panY: 36,
+      worldWidth: 3400,
+      worldHeight: 1300,
+      layoutBoxes: new Map(),
+
+      varsPanelOpen: true,
+      drawerTab: 'vars',
+      revealOutputs: false,
+      varsScope: 'namespace',
+      varsFilter: '',
+      varsSensitiveOnly: false,
+      varsDirty: false,
+      inputVars: loadInitialVars(),
+      outputs: [
+        { name: 'integrated_commit_sha', sensitive: false, unknown: false, value: '7f4a209d81c4' },
+        { name: 'release_pr_url', sensitive: false, unknown: true, value: null },
+        { name: 'audit_webhook_hmac', sensitive: true, unknown: false, value: 'hmac-sha256-98fa21e0c4b7' }
+      ]
+    };
+
+    function computeDagLayout() {
+      const CARD_COLLAPSED_W = 258;
+      const CARD_COLLAPSED_H = 88;
+      const CARD_EXPANDED_W = 456;
+      const CARD_EXPANDED_H = 336;
+      const RANK_GAP_X = 96;
+      const NODE_GAP_Y = 22;
+      const PADDING_LEFT = 80;
+      const PADDING_TOP = 76;
+
+      const byRank = new Map();
+      let maxRank = 0;
+      for (const n of state.nodes) {
+        if (!byRank.has(n.rank)) byRank.set(n.rank, []);
+        byRank.get(n.rank).push(n);
+        if (n.rank > maxRank) maxRank = n.rank;
+      }
+      for (const [, list] of byRank) list.sort((a, b) => a.track - b.track);
+
+      const rankX = new Map();
+      const rankMaxW = new Map();
+      let curX = PADDING_LEFT;
+      for (let r = 0; r <= maxRank; r++) {
+        const list = byRank.get(r) || [];
+        let w = CARD_COLLAPSED_W;
+        for (const n of list) if (state.expandedIds.has(n.id)) w = Math.max(w, CARD_EXPANDED_W);
+        rankX.set(r, curX);
+        rankMaxW.set(r, w);
+        curX += w + RANK_GAP_X;
+      }
+
+      let maxColHeight = 620;
+      const colHeights = new Map();
+      for (let r = 0; r <= maxRank; r++) {
+        const list = byRank.get(r) || [];
+        let hSum = 0;
+        for (const n of list) hSum += state.expandedIds.has(n.id) ? CARD_EXPANDED_H : CARD_COLLAPSED_H;
+        hSum += Math.max(0, list.length - 1) * NODE_GAP_Y;
+        colHeights.set(r, hSum);
+        if (hSum > maxColHeight) maxColHeight = hSum;
+      }
+
+      const spineCenterY = PADDING_TOP + maxColHeight / 2;
+      const boxes = new Map();
+      for (let r = 0; r <= maxRank; r++) {
+        const list = byRank.get(r) || [];
+        let yCursor = spineCenterY - (colHeights.get(r) || 0) / 2;
+        const xBase = rankX.get(r) || PADDING_LEFT;
+        for (const n of list) {
+          const isExp = state.expandedIds.has(n.id);
+          const w = isExp ? CARD_EXPANDED_W : CARD_COLLAPSED_W;
+          const h = isExp ? CARD_EXPANDED_H : CARD_COLLAPSED_H;
+          boxes.set(n.id, { x: xBase, y: yCursor, w, h, rank: r });
+          yCursor += h + NODE_GAP_Y;
+        }
+      }
+      state.layoutBoxes = boxes;
+      state.worldWidth = curX + 120;
+      state.worldHeight = maxColHeight + PADDING_TOP * 2;
+      return { rankX, rankMaxW, maxRank };
+    }
+
+    function escapeHtml(str) {
+      return String(str ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function formatDuration(sec) {
+      if (!sec || sec <= 0) return '-';
+      const m = Math.floor(sec / 60);
+      const s = sec % 60;
+      return m > 0 ? `${m}m ${String(s).padStart(2, '0')}s` : `${s}s`;
+    }
+
+    function statusStyle(status) {
+      const styles = {
+        RUNNING: { border: 'border-sky-400 node-running-glow bg-[#0d1829]', dot: 'bg-sky-400 animate-ping', solidDot: '#38bdf8' },
+        WAITING_HUMAN: { border: 'border-amber-400/90 shadow-[0_0_20px_rgba(245,158,11,0.28)] bg-[#19150d]', dot: 'bg-amber-400', solidDot: '#fbbf24' },
+        FAILED: { border: 'border-rose-500/90 shadow-[0_0_22px_rgba(244,63,94,0.3)] bg-[#1c0f14]', dot: 'bg-rose-500', solidDot: '#f43f5e' },
+        QUEUED_SLOT: { border: 'border-purple-400/80 bg-[#141024]', dot: 'bg-purple-400', solidDot: '#c084fc' },
+        SUCCEEDED: { border: 'border-emerald-500/45 hover:border-emerald-400 bg-[#0c1622]', dot: 'bg-emerald-400', solidDot: '#34d399' },
+        PENDING: { border: 'border-slate-700/80 hover:border-slate-500 bg-[#0b111d]', dot: 'bg-slate-500', solidDot: '#475569' }
+      };
+      return styles[status] || styles.PENDING;
+    }
+
+    function computeConnectedSet(focusId) {
+      const connectedNodes = new Set();
+      const connectedEdges = new Set();
+      if (!focusId) return { connectedNodes, connectedEdges };
+      const byId = new Map(state.nodes.map((n) => [n.id, n]));
+      if (!byId.has(focusId)) return { connectedNodes, connectedEdges };
+      connectedNodes.add(focusId);
+      function walkUp(currId) {
+        const node = byId.get(currId);
+        if (!node || !node.deps) return;
+        for (const depId of node.deps) {
+          if (byId.has(depId)) {
+            connectedEdges.add(`${depId}->${currId}`);
+            if (!connectedNodes.has(depId)) { connectedNodes.add(depId); walkUp(depId); }
+          }
+        }
+      }
+      function walkDown(currId) {
+        for (const n of state.nodes) {
+          if (n.deps && n.deps.includes(currId)) {
+            connectedEdges.add(`${currId}->${n.id}`);
+            if (!connectedNodes.has(n.id)) { connectedNodes.add(n.id); walkDown(n.id); }
+          }
+        }
+      }
+      walkUp(focusId);
+      walkDown(focusId);
+      return { connectedNodes, connectedEdges };
+    }
+
+    function markVarsDirty(dirty) {
+      state.varsDirty = dirty;
+      document.getElementById('varsDirtyDot').classList.toggle('hidden', !dirty);
+      const pill = document.getElementById('varsSavedStatusPill');
+      pill.textContent = dirty ? '未保存' : '已同步';
+      pill.className = dirty
+        ? 'px-1.5 py-0.2 rounded text-[10px] font-medium bg-amber-500/20 text-amber-200'
+        : 'px-1.5 py-0.2 rounded text-[10px] font-medium bg-emerald-500/20 text-emerald-200';
+    }
+
+    function renderSideDrawer() {
+      const drawer = document.getElementById('varsDrawer');
+      document.getElementById('varsCountBadge').textContent = String(state.inputVars.length);
+      if (!state.varsPanelOpen) {
+        drawer.classList.add('hidden');
+        return;
+      }
+      drawer.classList.remove('hidden');
+
+      const tabVarsBtn = document.getElementById('btnDrawerTabVars');
+      const tabOutBtn = document.getElementById('btnDrawerTabOutputs');
+      const paneVars = document.getElementById('drawerPaneVars');
+      const paneOut = document.getElementById('drawerPaneOutputs');
+
+      if (state.drawerTab === 'vars') {
+        tabVarsBtn.className = 'py-1 px-2 rounded-md text-xs font-semibold bg-indigo-600 text-white transition flex items-center justify-center gap-1.5';
+        tabOutBtn.className = 'py-1 px-2 rounded-md text-xs font-semibold text-slate-400 hover:text-white transition flex items-center justify-center gap-1.5';
+        paneVars.classList.remove('hidden');
+        paneOut.classList.add('hidden');
+      } else {
+        tabOutBtn.className = 'py-1 px-2 rounded-md text-xs font-semibold bg-indigo-600 text-white transition flex items-center justify-center gap-1.5';
+        tabVarsBtn.className = 'py-1 px-2 rounded-md text-xs font-semibold text-slate-400 hover:text-white transition flex items-center justify-center gap-1.5';
+        paneOut.classList.remove('hidden');
+        paneVars.classList.add('hidden');
+      }
+
+      // Render Outputs Pane
+      document.getElementById('btnToggleRevealOutputs').textContent = state.revealOutputs ? 'Mask Sensitive' : 'Reveal Sensitive';
+      document.getElementById('outputsTableContainer').innerHTML = state.outputs.map((out) => {
+        const valStr = out.unknown
+          ? '(unknown — 等待流水线收口)'
+          : (out.sensitive && !state.revealOutputs ? '<sensitive>' : JSON.stringify(out.value));
+        return `
+          <div class="p-3 rounded-xl border border-slate-800 bg-[#0f1628] space-y-1.5">
+            <div class="flex items-center justify-between">
+              <span class="mono text-xs font-semibold text-white">output.${escapeHtml(out.name)}</span>
+              <span class="px-1.5 py-0.2 rounded text-[10px] mono ${out.sensitive ? 'bg-amber-500/15 text-amber-300 border border-amber-400/40' : 'bg-slate-800 text-slate-300'}">${out.sensitive ? 'sensitive' : 'plain'}</span>
+            </div>
+            <div class="mono text-xs ${out.unknown ? 'text-slate-500 italic' : 'text-emerald-300'} break-all bg-slate-950/90 border border-slate-800 rounded-lg px-2.5 py-1.5">${escapeHtml(valStr)}</div>
+          </div>
+        `;
+      }).join('');
+
+      // Render Input Variables Pane
+      const fq = state.varsFilter.trim().toLowerCase();
+      const filtered = state.inputVars.filter((v) => {
+        if (state.varsSensitiveOnly && !v.sensitive) return false;
+        if (fq && !`${v.name} ${v.desc} ${v.group}`.toLowerCase().includes(fq)) return false;
+        return true;
+      });
+      const listEl = document.getElementById('varsListContainer');
+      listEl.innerHTML = filtered.map((v) => {
+        let controlHtml = '';
+        if (v.sensitive) {
+          if (v.hasSavedSecret && !v.editingSecret) {
+            controlHtml = `
+              <div class="mt-2 flex items-center justify-between gap-2 bg-slate-950/90 border border-amber-500/30 rounded-lg px-2.5 py-1.5">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <i data-lucide="lock" class="w-3.5 h-3.5 text-amber-400 shrink-0"></i>
+                  <span class="mono text-xs text-slate-300 tracking-widest select-none">••••••••••••</span>
+                  <span class="text-[10px] text-amber-300/85 shrink-0">已设置 · 只写保护</span>
+                </div>
+                <button type="button" data-edit-secret="${escapeHtml(v.name)}" class="btn-edit-secret px-2 py-0.5 rounded bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/40 text-[11px] text-amber-200 shrink-0">重新设置</button>
+              </div>`;
+          } else {
+            const inpType = v.revealDraft ? 'text' : 'password';
+            controlHtml = `
+              <div class="mt-2 space-y-1.5">
+                <div class="flex items-center gap-1.5">
+                  <div class="relative flex-1">
+                    <input type="${inpType}" data-var-secret-draft="${escapeHtml(v.name)}" value="${escapeHtml(v.draftSecret || '')}" placeholder="输入新敏感值（保存后立即遮盖）..." autocomplete="off" class="var-secret-input w-full bg-slate-950 border border-amber-400/60 rounded-lg pl-2.5 pr-8 py-1.5 text-xs mono text-amber-100 focus:outline-none" />
+                    <button type="button" data-toggle-reveal="${escapeHtml(v.name)}" class="btn-toggle-reveal absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-amber-200"><i data-lucide="${v.revealDraft ? 'eye-off' : 'eye'}" class="w-3.5 h-3.5"></i></button>
+                  </div>
+                  ${v.hasSavedSecret ? `<button type="button" data-cancel-secret="${escapeHtml(v.name)}" class="btn-cancel-secret px-2 py-1.5 rounded-lg bg-slate-800 text-[11px] text-slate-300 shrink-0">取消</button>` : ''}
+                </div>
+              </div>`;
+          }
+        } else if (v.type === 'bool') {
+          const checked = v.value === 'true';
+          controlHtml = `
+            <div class="mt-2 flex items-center justify-between bg-slate-950/80 border border-slate-800 rounded-lg px-2.5 py-1.5">
+              <span class="mono text-xs ${checked ? 'text-emerald-300 font-semibold' : 'text-slate-400'}">${checked ? 'true (已启用)' : 'false (已关闭)'}</span>
+              <button type="button" data-toggle-bool="${escapeHtml(v.name)}" class="btn-toggle-bool w-10 h-5 rounded-full p-0.5 transition flex items-center ${checked ? 'bg-indigo-600 justify-end' : 'bg-slate-700 justify-start'}"><span class="w-4 h-4 rounded-full bg-white shadow"></span></button>
+            </div>`;
+        } else {
+          controlHtml = `<div class="mt-2"><input type="${v.type === 'number' ? 'number' : 'text'}" data-var-plain="${escapeHtml(v.name)}" value="${escapeHtml(v.value)}" class="var-plain-input w-full bg-slate-950 border border-slate-700/90 focus:border-indigo-400 rounded-lg px-2.5 py-1.5 text-xs mono text-slate-100 focus:outline-none" /></div>`;
+        }
+        return `
+          <div class="p-3 rounded-xl border ${v.sensitive ? 'border-amber-500/30 bg-[#121420]' : 'border-slate-800 bg-[#0f1628]'}">
+            <div class="flex items-center justify-between gap-2">
+              <div class="flex items-center gap-1.5 min-w-0">
+                <span class="mono text-xs font-semibold text-white truncate">var.${escapeHtml(v.name)}</span>
+                <span class="px-1.5 py-0.2 rounded bg-slate-800 border border-slate-700 text-[10px] mono text-slate-400 shrink-0">${escapeHtml(v.type)}</span>
+                ${v.sensitive ? `<span class="px-1.5 py-0.2 rounded bg-amber-500/15 border border-amber-400/40 text-[10px] font-semibold text-amber-300 shrink-0">SENSITIVE</span>` : ''}
+              </div>
+              <span class="text-[10px] text-slate-400 mono shrink-0">${escapeHtml(v.sourceTier || 'Namespace')}</span>
+            </div>
+            ${v.desc ? `<div class="text-[11px] text-slate-400 mt-1">${escapeHtml(v.desc)}</div>` : ''}
+            ${controlHtml}
+          </div>`;
+      }).join('');
+
+      if (window.lucide) window.lucide.createIcons();
+    }
+
+    function renderGraph() {
+      const { rankX, rankMaxW, maxRank } = computeDagLayout();
+      const byId = new Map(state.nodes.map((n) => [n.id, n]));
+      const { connectedNodes, connectedEdges } = computeConnectedSet(state.focusedId);
+      const q = state.searchQuery.trim().toLowerCase();
+
+      const svgEl = document.getElementById('dagEdgesSvg');
+      svgEl.setAttribute('width', state.worldWidth);
+      svgEl.setAttribute('height', state.worldHeight);
+      const nodesLayer = document.getElementById('dagNodesLayer');
+      nodesLayer.style.width = `${state.worldWidth}px`;
+      nodesLayer.style.height = `${state.worldHeight}px`;
+
+      let guidesHtml = '';
+      for (let r = 0; r <= maxRank; r++) {
+        const rx = rankX.get(r) || 0;
+        const rw = rankMaxW.get(r) || 258;
+        guidesHtml += `<rect x="${rx - 14}" y="24" width="${rw + 28}" height="${state.worldHeight - 48}" rx="16" fill="#0f172a" fill-opacity="0.28" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 4" /><text x="${rx + rw / 2}" y="50" text-anchor="middle" fill="#64748b" font-size="12" font-family="JetBrains Mono, monospace">RANK ${r}</text>`;
+      }
+      document.getElementById('dagRankGuides').innerHTML = guidesHtml;
+
+      let edgesHtml = '';
+      let miniEdgesHtml = '';
+      for (const target of state.nodes) {
+        const tBox = state.layoutBoxes.get(target.id);
+        if (!tBox || !target.deps) continue;
+        for (const depId of target.deps) {
+          const sBox = state.layoutBoxes.get(depId);
+          const source = byId.get(depId);
+          if (!sBox || !source) continue;
+          const sx = sBox.x + sBox.w, sy = sBox.y + 44, tx = tBox.x, ty = tBox.y + 44;
+          const dx = Math.max(48, (tx - sx) * 0.5);
+          const dPath = `M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}`;
+          const edgeKey = `${depId}->${target.id}`;
+          const isFocusPath = state.pathSpotlight && state.focusedId && connectedEdges.has(edgeKey);
+          const isRunningEdge = target.status === 'RUNNING' && (source.status === 'SUCCEEDED' || source.status === 'RUNNING');
+          const isDoneEdge = source.status === 'SUCCEEDED' && target.status === 'SUCCEEDED';
+          let stroke = '#334155', width = 1.6, opacity = state.pathSpotlight && state.focusedId && !isFocusPath ? 0.22 : 0.72, marker = 'url(#arrow-pending)', extraCls = '';
+          if (isFocusPath) { stroke = '#facc15'; width = 2.6; opacity = 0.96; marker = 'url(#arrow-focus)'; }
+          else if (isRunningEdge) { stroke = '#38bdf8'; width = 2.4; opacity = 0.92; marker = 'url(#arrow-running)'; extraCls = 'edge-running-flow'; }
+          else if (isDoneEdge) { stroke = '#10b981'; width = 1.8; marker = 'url(#arrow-done)'; }
+          edgesHtml += `<path d="${dPath}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-opacity="${opacity}" marker-end="${marker}" class="${extraCls}" />`;
+          miniEdgesHtml += `<line x1="${sx}" y1="${sy}" x2="${tx}" y2="${ty}" stroke="${isRunningEdge ? '#38bdf8' : '#334155'}" stroke-width="8" stroke-opacity="0.65" />`;
+        }
+      }
+      document.getElementById('dagEdgesGroup').innerHTML = edgesHtml;
+
+      let nodesHtml = '';
+      let miniNodesHtml = '';
+      for (const n of state.nodes) {
+        const box = state.layoutBoxes.get(n.id);
+        if (!box) continue;
+        const st = statusStyle(n.status);
+        const isExpanded = state.expandedIds.has(n.id);
+        const isFocused = state.focusedId === n.id;
+        const isConnected = !state.pathSpotlight || !state.focusedId || connectedNodes.has(n.id);
+        const isHotLive = n.status === 'RUNNING' || n.status === 'WAITING_HUMAN' || n.status === 'FAILED';
+        const matchesSearch = !q || `${n.id} ${n.label} ${n.kind} ${n.worker}`.toLowerCase().includes(q);
+        let dimCls = !matchesSearch ? 'opacity-20 hover:opacity-95' : (!isConnected && !isHotLive ? 'opacity-35 hover:opacity-95' : 'opacity-100');
+        miniNodesHtml += `<rect x="${box.x}" y="${box.y}" width="${box.w}" height="${box.h}" rx="18" fill="${st.solidDot}" fill-opacity="${n.status === 'PENDING' ? '0.45' : '0.95'}" />`;
+
+        const activeTab = state.nodeActiveTab[n.id] || 'logs';
+        let expandedDrawerHtml = '';
+        if (isExpanded) {
+          let tabBody = '';
+          if (activeTab === 'logs') {
+            tabBody = `<div class="bg-[#050811] border border-slate-800 rounded-lg p-2.5 h-[178px] overflow-y-auto custom-scroll mono text-[11px] leading-relaxed space-y-1 allow-select">${(n.logs || []).map((line) => `<div class="text-slate-300 break-all">${escapeHtml(line)}</div>`).join('')}</div>`;
+          } else if (activeTab === 'diary') {
+            tabBody = `<div class="bg-[#070b14] border border-slate-800 rounded-lg p-3 h-[178px] overflow-y-auto custom-scroll text-xs space-y-2 allow-select"><div class="flex items-center justify-between text-[11px] text-slate-400 mono"><span>Epoch: e${n.epoch}</span><span>Branch: ${escapeHtml(n.branch)}</span></div><p class="text-slate-200 leading-relaxed">${escapeHtml(n.diary)}</p></div>`;
+          } else {
+            tabBody = `<div class="bg-[#070b14] border border-slate-800 rounded-lg p-3 h-[178px] flex flex-col justify-between text-xs allow-select"><div class="text-slate-300 font-medium">实时日记插话 / 审批 / 重跑动作面板</div></div>`;
+          }
+          expandedDrawerHtml = `
+            <div class="mt-2.5 pt-2.5 border-t border-slate-700/80 node-lod-detail" data-stop-pan="1">
+              <div class="flex items-center justify-between gap-1 mb-2">
+                <div class="inline-flex rounded-lg bg-slate-950 p-0.5 border border-slate-800 text-[11px]">
+                  <button type="button" data-node-tab="${escapeHtml(n.id)}" data-tab-val="logs" class="btn-node-tab px-2 py-0.5 rounded ${activeTab === 'logs' ? 'bg-slate-800 text-sky-300 font-medium' : 'text-slate-400'}">实时输出 (${(n.logs || []).length})</button>
+                  <button type="button" data-node-tab="${escapeHtml(n.id)}" data-tab-val="diary" class="btn-node-tab px-2 py-0.5 rounded ${activeTab === 'diary' ? 'bg-slate-800 text-sky-300 font-medium' : 'text-slate-400'}">日记与产物</button>
+                  <button type="button" data-node-tab="${escapeHtml(n.id)}" data-tab-val="action" class="btn-node-tab px-2 py-0.5 rounded ${activeTab === 'action' ? 'bg-slate-800 text-amber-300 font-medium' : 'text-slate-400'}">干预 / 决策</button>
+                </div>
+                <button type="button" data-open-modal="${escapeHtml(n.id)}" class="btn-open-modal px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-[11px] text-slate-300">全屏终端</button>
+              </div>
+              ${tabBody}
+            </div>`;
+        }
+
+        nodesHtml += `
+          <div data-node-card="${escapeHtml(n.id)}" data-node-addr="${escapeHtml(n.id)}" style="left: ${box.x}px; top: ${box.y}px; width: ${box.w}px; height: ${box.h}px;" class="dag-node-card absolute rounded-xl border-2 p-3 transition-opacity duration-150 cursor-pointer flex flex-col justify-between ${st.border} ${dimCls} ${isFocused ? 'node-url-focused' : ''}">
+            <div>
+              <div class="flex items-center justify-between gap-1.5">
+                <div class="flex items-center gap-1.5 min-w-0">
+                  <span class="w-2.5 h-2.5 rounded-full shrink-0 ${st.dot}"></span>
+                  <span class="px-1.5 py-0.5 rounded bg-slate-900/90 border border-slate-700 text-[10px] mono text-slate-300 truncate">${escapeHtml(n.kind)}</span>
+                  ${n.epoch > 0 ? `<span class="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px] mono">e${n.epoch}</span>` : ''}
+                </div>
+                <div class="flex items-center gap-1 shrink-0 node-lod-detail" data-stop-pan="1">
+                  <button type="button" data-focus-url="${escapeHtml(n.id)}" class="btn-focus-url px-1.5 py-0.5 rounded bg-slate-800/90 hover:bg-slate-700 text-[10px] text-slate-300 mono">#URL</button>
+                  ${n.isGroupToggle ? `<button type="button" data-unfold-group="1" class="btn-unfold-group px-2 py-0.5 rounded bg-emerald-500/20 border border-emerald-400/50 text-[10px] text-emerald-200 font-medium">展开 11 节点</button>` : `<button type="button" data-toggle-expand="${escapeHtml(n.id)}" class="btn-toggle-expand px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 border border-slate-600 text-slate-200 text-[10px] font-medium">${isExpanded ? '收起 ▲' : '展开输出 ▼'}</button>`}
+                </div>
+              </div>
+              <div class="mt-1.5 flex items-baseline justify-between gap-2">
+                <div class="node-lod-title mono text-xs font-semibold text-white truncate">${escapeHtml(n.label)}</div>
+                <span class="node-lod-detail mono text-[11px] text-slate-400 shrink-0">${formatDuration(n.elapsedSec)}</span>
+              </div>
+              <div class="node-lod-detail mt-1 flex items-center justify-between gap-2 text-[11px] text-slate-400">
+                <span class="truncate">${escapeHtml(n.worker)}</span>
+                <span class="text-[10px] mono text-slate-500 shrink-0">${escapeHtml(n.status)}</span>
+              </div>
+            </div>
+            ${expandedDrawerHtml}
+          </div>`;
+      }
+      nodesLayer.innerHTML = nodesHtml;
+
+      const miniSvg = document.getElementById('minimapSvg');
+      miniSvg.setAttribute('viewBox', `0 0 ${state.worldWidth} ${state.worldHeight}`);
+      document.getElementById('minimapEdges').innerHTML = miniEdgesHtml;
+      document.getElementById('minimapNodes').innerHTML = miniNodesHtml;
+      document.getElementById('minimapStats').textContent = `${state.nodes.length} 节点`;
+
+      const runningNodes = state.nodes.filter((n) => n.status === 'RUNNING' || n.status === 'WAITING_HUMAN' || n.status === 'FAILED');
+      document.getElementById('runningBeaconList').innerHTML = runningNodes.map((rn) => `<button type="button" data-beacon-jump="${escapeHtml(rn.id)}" class="btn-beacon-jump px-2 py-0.5 rounded-full border border-sky-400/50 bg-sky-500/15 text-sky-200 text-[11px] mono flex items-center gap-1.5 shrink-0"><span class="w-1.5 h-1.5 rounded-full bg-sky-400"></span><span>${escapeHtml(rn.label)}</span></button>`).join('');
+
+      applyCameraTransform();
+      if (window.lucide) window.lucide.createIcons();
+    }
+
+    function applyCameraTransform() {
+      const world = document.getElementById('dagWorld');
+      world.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
+      world.classList.toggle('lod-far', state.zoom < 0.46);
+      document.getElementById('zoomPctLabel').textContent = `${Math.round(state.zoom * 100)}%`;
+      const vp = document.getElementById('dagViewport');
+      const rect = document.getElementById('minimapViewportRect');
+      rect.setAttribute('x', -state.panX / state.zoom);
+      rect.setAttribute('y', -state.panY / state.zoom);
+      rect.setAttribute('width', Math.max(120, vp.clientWidth / state.zoom));
+      rect.setAttribute('height', Math.max(80, vp.clientHeight / state.zoom));
+    }
+
+    let cameraAnimId = null;
+    function animateCameraTo(targetPanX, targetPanY, targetZoom) {
+      if (cameraAnimId) cancelAnimationFrame(cameraAnimId);
+      const startX = state.panX, startY = state.panY, startZ = state.zoom, startTime = performance.now();
+      function step(now) {
+        const t = Math.min(1, (now - startTime) / 380);
+        const ease = 1 - Math.pow(1 - t, 3);
+        state.panX = startX + (targetPanX - startX) * ease;
+        state.panY = startY + (targetPanY - startY) * ease;
+        state.zoom = startZ + (targetZoom - startZ) * ease;
+        applyCameraTransform();
+        cameraAnimId = t < 1 ? requestAnimationFrame(step) : null;
+      }
+      cameraAnimId = requestAnimationFrame(step);
+    }
+
+    function focusNodeByUrl(nodeQuery, openExpand = false) {
+      const cleaned = decodeURIComponent(String(nodeQuery || '').trim()).replace(/^.*?\?node=/, '').replace(/^#node=/, '');
+      if (!cleaned) return;
+      const target = state.nodes.find((n) => n.id === cleaned) || state.nodes.find((n) => n.id.toLowerCase().includes(cleaned.toLowerCase()));
+      if (!target) { showToast(`未找到匹配 "${cleaned}" 的节点`); return; }
+      state.focusedId = target.id;
+      if (openExpand && !target.isGroupToggle) state.expandedIds.add(target.id);
+      document.getElementById('urlNodeInput').value = target.id;
+      renderGraph();
+      const box = state.layoutBoxes.get(target.id);
+      if (!box) return;
+      const vp = document.getElementById('dagViewport');
+      const targetZoom = Math.max(state.zoom, 0.78);
+      animateCameraTo(vp.clientWidth / 2 - (box.x + box.w / 2) * targetZoom, vp.clientHeight / 2 - (box.y + box.h / 2) * targetZoom, targetZoom);
+    }
+
+    let toastTimer = null;
+    function showToast(text) {
+      const box = document.getElementById('toastBox');
+      document.getElementById('toastMsg').textContent = text;
+      box.classList.remove('hidden');
+      if (toastTimer) clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => box.classList.add('hidden'), 2500);
+    }
+
+    const viewportEl = document.getElementById('dagViewport');
+    let isPanning = false, panStartX = 0, panStartY = 0, pointerMoved = false;
+    viewportEl.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.target.closest('[data-stop-pan]') || e.target.closest('#minimapSvg') || e.target.closest('button') || e.target.closest('input')) return;
+      isPanning = true; pointerMoved = false; panStartX = e.clientX - state.panX; panStartY = e.clientY - state.panY;
+    });
+    window.addEventListener('mousemove', (e) => {
+      if (!isPanning) return;
+      const nx = e.clientX - panStartX, ny = e.clientY - panStartY;
+      if (Math.abs(nx - state.panX) > 3 || Math.abs(ny - state.panY) > 3) pointerMoved = true;
+      state.panX = nx; state.panY = ny; applyCameraTransform();
+    });
+    window.addEventListener('mouseup', () => { isPanning = false; });
+
+    viewportEl.addEventListener('wheel', (e) => {
+      if (e.target.closest('.custom-scroll') && !e.ctrlKey && !e.metaKey) return;
+      e.preventDefault();
+      const rect = viewportEl.getBoundingClientRect();
+      const mouseX = e.clientX - rect.left, mouseY = e.clientY - rect.top;
+      const worldX = (mouseX - state.panX) / state.zoom, worldY = (mouseY - state.panY) / state.zoom;
+      const nextZoom = Math.min(1.85, Math.max(0.18, state.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
+      state.panX = mouseX - worldX * nextZoom; state.panY = mouseY - worldY * nextZoom; state.zoom = nextZoom;
+      applyCameraTransform();
+    }, { passive: false });
+
+    document.addEventListener('click', (e) => {
+      if (e.target.closest('#btnDrawerTabVars')) { state.drawerTab = 'vars'; renderSideDrawer(); return; }
+      if (e.target.closest('#btnDrawerTabOutputs')) { state.drawerTab = 'outputs'; renderSideDrawer(); return; }
+      if (e.target.closest('#btnToggleRevealOutputs')) { state.revealOutputs = !state.revealOutputs; renderSideDrawer(); return; }
+      if (e.target.closest('#btnPausePlanned')) { document.getElementById('runStatusBadge').textContent = 'PAUSING'; showToast('已发送计划暂停 (Pause Planned)'); return; }
+      if (e.target.closest('#btnPauseImmediate')) { document.getElementById('runStatusBadge').textContent = 'PAUSED'; showToast('已发送立即暂停 (Pause Immediate)'); return; }
+      if (e.target.closest('#btnResumeRun')) { document.getElementById('runStatusBadge').textContent = 'RUNNING'; showToast('已恢复运行 (Resume)'); return; }
+      if (e.target.closest('#btnDeleteRun')) { showToast('演示：删除当前 Run'); return; }
+      if (e.target.closest('#btnToggleVarsPanel') || e.target.closest('#btnCloseVarsDrawer')) { state.varsPanelOpen = !state.varsPanelOpen; renderSideDrawer(); applyCameraTransform(); return; }
+      if (e.target.closest('#btnFilterSensitiveOnly')) { state.varsSensitiveOnly = !state.varsSensitiveOnly; renderSideDrawer(); return; }
+      if (e.target.closest('#btnShowAddVarForm')) { document.getElementById('addVarFormBox').classList.remove('hidden'); return; }
+      if (e.target.closest('#btnCancelAddVar')) { document.getElementById('addVarFormBox').classList.add('hidden'); return; }
+
+      const editSecBtn = e.target.closest('.btn-edit-secret');
+      if (editSecBtn) { const item = state.inputVars.find((x) => x.name === editSecBtn.getAttribute('data-edit-secret')); if (item) { item.editingSecret = true; item.draftSecret = ''; item.revealDraft = false; renderSideDrawer(); } return; }
+      const cancelSecBtn = e.target.closest('.btn-cancel-secret');
+      if (cancelSecBtn) { const item = state.inputVars.find((x) => x.name === cancelSecBtn.getAttribute('data-cancel-secret')); if (item) { item.editingSecret = false; item.draftSecret = ''; item.revealDraft = false; renderSideDrawer(); } return; }
+      const revBtn = e.target.closest('.btn-toggle-reveal');
+      if (revBtn) { const item = state.inputVars.find((x) => x.name === revBtn.getAttribute('data-toggle-reveal')); if (item) { item.revealDraft = !item.revealDraft; renderSideDrawer(); } return; }
+      const boolBtn = e.target.closest('.btn-toggle-bool');
+      if (boolBtn) { const item = state.inputVars.find((x) => x.name === boolBtn.getAttribute('data-toggle-bool')); if (item) { item.value = item.value === 'true' ? 'false' : 'true'; markVarsDirty(true); renderSideDrawer(); } return; }
+
+      if (e.target.closest('#btnSaveVars') || e.target.closest('#btnLaunchNewRunWithVars')) {
+        const launchNew = Boolean(e.target.closest('#btnLaunchNewRunWithVars'));
+        for (const v of state.inputVars) {
+          if (v.sensitive) {
+            if (v.draftSecret && v.draftSecret.length > 0) v.hasSavedSecret = true;
+            v.value = ''; v.draftSecret = ''; v.editingSecret = false; v.revealDraft = false;
+          }
+        }
+        markVarsDirty(false); renderSideDrawer();
+        showToast(launchNew ? '已通过 POST /fork 派生并跳转新任务！' : '已安全保存变量集（敏感字段零线索遮盖）');
+        return;
+      }
+
+      if (e.target.closest('#btnExportVarsJson')) {
+        const exported = {};
+        for (const v of state.inputVars) exported[v.name] = v.sensitive ? '<sensitive>' : v.value;
+        document.getElementById('modalNodeTitle').textContent = 'fork.auto.sofavars.json (脱敏导出预览)';
+        document.getElementById('modalNodeMeta').textContent = '敏感变量固定遮盖为 "<sensitive>"';
+        document.getElementById('modalLogBody').innerHTML = `<pre class="text-emerald-300">${escapeHtml(JSON.stringify(exported, null, 2))}</pre>`;
+        document.getElementById('logModal').classList.remove('hidden');
+        return;
+      }
+
+      if (e.target.closest('#btnCloseModal') || e.target.id === 'logModal') { document.getElementById('logModal').classList.add('hidden'); return; }
+      const expBtn = e.target.closest('.btn-toggle-expand');
+      if (expBtn) { e.stopPropagation(); const id = expBtn.getAttribute('data-toggle-expand'); if (state.expandedIds.has(id)) state.expandedIds.delete(id); else state.expandedIds.add(id); state.focusedId = id; renderGraph(); return; }
+      if (e.target.closest('.btn-unfold-group') || e.target.closest('#btnTogglePassedFanout')) { state.expandPassedFanout = !state.expandPassedFanout; state.nodes = buildDagDataset(state.expandPassedFanout); renderGraph(); return; }
+      const tabBtn = e.target.closest('.btn-node-tab');
+      if (tabBtn) { e.stopPropagation(); state.nodeActiveTab[tabBtn.getAttribute('data-node-tab')] = tabBtn.getAttribute('data-tab-val'); renderGraph(); return; }
+      const beaconBtn = e.target.closest('.btn-beacon-jump');
+      if (beaconBtn) { focusNodeByUrl(beaconBtn.getAttribute('data-beacon-jump'), true); return; }
+      const cardEl = e.target.closest('.dag-node-card');
+      if (cardEl && !pointerMoved) {
+        const id = cardEl.getAttribute('data-node-card');
+        state.focusedId = id;
+        if (!state.expandedIds.has(id)) state.expandedIds.add(id);
+        renderGraph();
+      }
+    });
+
+    document.getElementById('urlJumpForm').addEventListener('submit', (e) => { e.preventDefault(); focusNodeByUrl(document.getElementById('urlNodeInput').value, true); });
+    document.getElementById('btnZoomFit').addEventListener('click', () => {
+      const vp = viewportEl, scale = Math.min((vp.clientWidth - 88) / state.worldWidth, (vp.clientHeight - 88) / state.worldHeight, 1);
+      animateCameraTo((vp.clientWidth - state.worldWidth * scale) / 2, (vp.clientHeight - state.worldHeight * scale) / 2, Math.max(0.2, scale));
+    });
+    document.getElementById('btnZoomIn').addEventListener('click', () => animateCameraTo(state.panX, state.panY, Math.min(1.85, state.zoom * 1.2)));
+    document.getElementById('btnZoomOut').addEventListener('click', () => animateCameraTo(state.panX, state.panY, Math.max(0.18, state.zoom / 1.2)));
+    document.getElementById('btnZoom100').addEventListener('click', () => animateCameraTo(state.panX, state.panY, 1.0));
+    document.getElementById('btnCollapseAllCards').addEventListener('click', () => { state.expandedIds.clear(); renderGraph(); });
+    document.getElementById('btnCycleRunning').addEventListener('click', () => {
+      const r = state.nodes.filter((n) => n.status === 'RUNNING');
+      if (r.length) focusNodeByUrl(r[state.runningCycleIdx++ % r.length].id, true);
+    });
+
+    window.addEventListener('resize', applyCameraTransform);
+    renderSideDrawer();
+    renderGraph();
+  </script>
+</body>
+</html>
