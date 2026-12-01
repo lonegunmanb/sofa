@@ -97,9 +97,13 @@ func TestActionUnknownTypeRejected(t *testing.T) {
 
 func TestActionForbidsEnabledAttribute(t *testing.T) {
 	sources := map[string]string{
-		TypeTool:     `action "tool" "list_files" { tool = "go_tool.list" enabled = true }`,
-		TypeGitPush:  `action "git_push" "push" { enabled = true }`,
-		TypeGitHubPR: `action "github_pr" "open" { enabled = true }`,
+		TypeTool: `
+action "tool" "list_files" {
+  tool    = "go_tool.list"
+  enabled = true
+}`,
+		TypeGitPush:  "action \"git_push\" \"push\" {\n  enabled = true\n}",
+		TypeGitHubPR: "action \"github_pr\" \"open\" {\n  enabled = true\n}",
 	}
 	for actionType, source := range sources {
 		t.Run(actionType, func(t *testing.T) {
@@ -117,17 +121,26 @@ func TestActionRejectsUnknownAttribute(t *testing.T) {
 }
 
 func TestActionRejectsUnknownNestedBlock(t *testing.T) {
-	_, err := initActionConfig(t, `action "git_push" "push" { foo {} }`)
+	_, err := initActionConfig(t, `
+action "git_push" "push" {
+  foo {}
+}`)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), `unsupported block type "foo" in action block`)
 }
 
 func TestActionRejectsLabelledNestedBlocks(t *testing.T) {
-	_, err := initActionConfig(t, `action "git_push" "push" { retry "x" {} }`)
+	_, err := initActionConfig(t, `
+action "git_push" "push" {
+  retry "x" {}
+}`)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "retry block does not accept labels")
 
-	_, err = initActionConfig(t, `action "git_push" "push" { config "x" {} }`)
+	_, err = initActionConfig(t, `
+action "git_push" "push" {
+  config "x" {}
+}`)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "config block does not accept labels")
 }

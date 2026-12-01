@@ -32,6 +32,7 @@ var (
 		"dynamic_worker": {},
 		"merge":          {},
 		"module":         {},
+		"action":         {},
 	}
 )
 

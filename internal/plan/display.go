@@ -235,6 +235,8 @@ func stripInternalExprFields(kind string, view any) {
 	case "merge":
 		delete(cfgMap, "upstream_expr")
 		delete(cfgMap, "sources_expr")
+	case "action":
+		delete(cfgMap, "config_expr")
 	}
 }
 

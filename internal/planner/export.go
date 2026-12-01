@@ -95,6 +95,9 @@ func (c *SofaConfig) exportPlan(opts ExportOptions, deferredValidations map[stri
 				return nil, fmt.Errorf("export %s: %w", addr, err)
 			}
 			tools[ts.ID] = ts
+		case actionspec.PlannedBlock:
+			exportedAddrs[addr] = struct{}{}
+			nodeBlocks = append(nodeBlocks, b)
 		}
 	}
 
@@ -335,6 +338,15 @@ func (c *SofaConfig) exportNode(
 				DeferredValidations: mp.DeferredValidations,
 			},
 			Origin: origin,
+		}, nil
+	case actionspec.PlannedBlock:
+		return plan.NodeSpec{
+			Address:          addr,
+			CanonicalAddress: canonical,
+			Kind:             "action",
+			Dependencies:     deps,
+			Config:           encodeActionConfig(b.ActionConfig(), blockEachValue(b)),
+			Origin:           origin,
 		}, nil
 	default:
 		return plan.NodeSpec{}, fmt.Errorf("unsupported block type %T", block)
@@ -885,7 +897,6 @@ func ctyUpstreamVal(upstream cty.Value) cty.Value {
 }
 
 func encodeMergeConfig(cfg mergespec.Config, eachVal cty.Value) cty.Value {
-	if eachVal == cty.NilVal {
 		eachVal = cty.NullVal(cty.EmptyObject)
 	}
 	sandboxVal := cfg.Sandbox
