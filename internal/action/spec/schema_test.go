@@ -216,6 +216,125 @@ action "git_push" "push" {
 	require.Contains(t, err.Error(), "action block allows at most one config block")
 }
 
+func TestActionRetryRejectsUnknownArgumentAndNestedBlocks(t *testing.T) {
+	_, err := initActionConfig(t, `
+action "git_push" "push" {
+  retry {
+    nope = 1
+  }
+}
+`)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `unsupported argument "nope" in retry block`)
+
+	_, err = initActionConfig(t, `
+action "git_push" "push" {
+  retry {
+    foo {}
+  }
+}
+`)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "retry block does not allow nested blocks")
+}
+
+func TestActionRetryRejectsInvalidOverrides(t *testing.T) {
+	cases := map[string]struct {
+		body    string
+		wantErr string
+	}{
+		"negative lifecycle retries": {
+			body:    "lifecycle_retries = -1",
+			wantErr: "action retry: lifecycle retries must not be negative",
+		},
+		"negative model call retries": {
+			body:    "model_call_retries = -1",
+			wantErr: "action retry: model call retries must not be negative",
+		},
+		"zero interval": {
+			body:    "interval_seconds = 0",
+			wantErr: "action retry: retry interval must be positive",
+		},
+		"negative interval": {
+			body:    "interval_seconds = -5",
+			wantErr: "action retry interval_seconds is out of range",
+		},
+		"max interval below interval": {
+			body:    "interval_seconds = 30\n    max_interval_seconds = 10",
+			wantErr: "action retry: maximum retry interval must not be less than retry interval",
+		},
+		"fractional retries": {
+			body:    "lifecycle_retries = 1.5",
+			wantErr: "action retry lifecycle_retries must be a finite whole integer",
+		},
+		"non numeric retries": {
+			body:    `lifecycle_retries = "3"`,
+			wantErr: "action retry lifecycle_retries must be an integer",
+		},
+		"invalid error message regex": {
+			body:    `error_message_regex = "("`,
+			wantErr: "action retry: compile error message regex",
+		},
+		"blank error message regex": {
+			body:    `error_message_regex = [" "]`,
+			wantErr: "action retry error_message_regex must not contain blank entries",
+		},
+	}
+	for name, testCase := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := initActionConfig(t, `
+action "git_push" "push" {
+  retry {
+    `+testCase.body+`
+  }
+}
+`)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), testCase.wantErr)
+		})
+	}
+}
+
+func TestActionToolSandboxMustBeSandboxBlockReference(t *testing.T) {
+	cases := map[string]struct {
+		sandbox string
+		wantErr string
+	}{
+		"plain string": {
+			sandbox: `"sandbox.go_env"`,
+			wantErr: "action sandbox must reference a sandbox object",
+		},
+		"object without reference attributes": {
+			sandbox: `{ foo = "bar" }`,
+			wantErr: "action sandbox must reference a sandbox block",
+		},
+		"object referencing another kind": {
+			sandbox: `{ address = "worker.review", kind = "worker" }`,
+			wantErr: `action sandbox must reference a sandbox block (got "worker")`,
+		},
+		"object with empty address": {
+			sandbox: `{ address = "  ", kind = "sandbox" }`,
+			wantErr: "action sandbox reference address must be a non-empty string",
+		},
+		"object with non string kind": {
+			sandbox: `{ address = "sandbox.go_env", kind = 1 }`,
+			wantErr: `action sandbox reference kind must be "sandbox"`,
+		},
+	}
+	for name, testCase := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := initActionConfig(t, `
+action "tool" "list_files" {
+  tool    = "go_tool.list"
+  sandbox = `+testCase.sandbox+`
+}
+`)
+			require.Error(t, err)
+			require.Contains(t, err.Error(), testCase.wantErr)
+		})
+	}
+}
+
 func TestActionTimeoutValidation(t *testing.T) {
 	_, err := initActionConfig(t, `action "git_push" "push" { timeout = "" }`)
 	require.Error(t, err)

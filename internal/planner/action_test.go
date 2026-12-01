@@ -132,6 +132,57 @@ action "git_push" "push" {
 	}
 }
 
+func TestPlanActionToolSandboxReferenceRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, `
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+action "tool" "list_files" {
+  tool    = "go_tool.list"
+  sandbox = sandbox.go_env
+}
+`)
+
+	node, ok := actionNodesByAddress(t, exported)["action.tool.list_files"]
+	require.True(t, ok, "missing exported action tool node")
+
+	sandbox := node.Config.GetAttr("sandbox")
+	require.False(t, sandbox.IsNull(), "sandbox reference must be exported")
+	require.Equal(t, "sandbox.go_env", sandbox.GetAttr("address").AsString())
+	require.Equal(t, "sandbox", sandbox.GetAttr("kind").AsString())
+	require.Equal(t, "podman", sandbox.GetAttr("runtime").AsString())
+
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	restoredNode, ok := actionNodesByAddress(t, restored)["action.tool.list_files"]
+	require.True(t, ok, "round-trip dropped action.tool.list_files")
+	assert.True(t, node.Config.RawEquals(restoredNode.Config), "sandbox reference changed during round-trip")
+}
+
+func TestPlanActionToolRejectsInvalidSandbox(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writePlannerFile(t, filepath.Join(dir, "main.sofa.hcl"), `
+action "tool" "list_files" {
+  tool    = "go_tool.list"
+  sandbox = "sandbox.go_env"
+}
+`)
+	cfg := newTestPlanner(t, dir, nil)
+	initPlanner(t, cfg, dir)
+	err := cfg.RunPlan()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "action sandbox must reference a sandbox object")
+}
+
 func TestPlanActionRoundTripLossless(t *testing.T) {
 	t.Parallel()
 

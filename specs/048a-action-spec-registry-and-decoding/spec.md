@@ -115,7 +115,7 @@ action "<type>" "<name>" {
 | `timeout` | string (duration) | no | positive `time.ParseDuration` |
 | `env_refs` | map(string) | no | keys and values must match `^[A-Za-z_][A-Za-z0-9_]*$` |
 | `tool` | string | for `tool` only | resolved against registered tools |
-| `sandbox` | string | no | `tool` type only |
+| `sandbox` | sandbox block reference (`sandbox.<name>`) | no | `tool` type only; validated by `ValidateBlockReference(value, "sandbox", "action sandbox")` |
 | `for_each`, `depends_on` | — | no | delegated to `golden.MetaAttributeNames` |
 
 `enabled` is **explicitly forbidden**: it is rejected as an unsupported argument (there is no
@@ -130,32 +130,60 @@ opt-out mechanism; conditional inclusion must use `for_each` or a conditional `d
 | `precondition` | 0..N | `golden.MetaNestedBlockNames` |
 | `dynamic` | 0..N | `golden.MetaNestedBlockNames` |
 
-## 5. `Value()` contracts
+## 5. `Values()` contracts
 
-An action block is a `golden.SingleValueBlock`: it publishes a typed object under its `Type()`
-so that downstream expressions such as `action.git_push.push.result` type-check at plan time.
-All run-time-only attributes are **unknown**.
-
-`tool` (see `contracts/action-values.md` §2):
+An action block **implements `golden.Valuable`**, not `golden.SingleValueBlock`: the two labels
+make the address three segments long, so a single flattened value under `Type()` is impossible.
+`Values() map[string]cty.Value` returns the block's own attribute map; golden keys that map by
+`Type()` and then by `Name()` and merges in `BaseValues()` (`id`) before publishing, so the
+evaluation tree is exactly
 
 ```
-object({ kind = string, name = string, tool_id = string,
-         result = <tool OutputType or dynamic>, artifact = map(dynamic) })
+action.<type>.<name>         → Values() ∪ { id }
+action.<type>.<name>[<key>]  → the same object, per `for_each` key
 ```
+
+Downstream expressions such as `action.git_push.push.commit_sha` type-check at plan time.
+Every run-time-only attribute is **unknown** but keeps a concrete static type; nothing is
+fabricated. `Values()` returns `nil` before the block is planned.
+
+Every published object carries the addressing attributes `address` (known,
+`action.<type>.<name>`, with the `[<key>]` suffix under `for_each`), `kind` (known,
+`"action"`), `type` (known, the type label) and `name` (known, the name label). `id` is added
+by golden's `BaseValues()`, never by `Values()`.
+
+`tool` (`contracts/action-values.md` §2):
+
+```
+object({ address = string, kind = string, type = string, name = string,
+         result = <referenced tool OutputType or dynamic> })
+```
+
+`result` is the referenced tool's `OutputType` when the tool id resolves at plan time, else
+`cty.DynamicPseudoType`. Slice 048a always publishes `cty.DynamicVal`; tool registry resolution
+and full tool input/output validation belong to 048b.
 
 `git_push` (`contracts/action-values.md` §3):
 
 ```
-object({ kind = string, name = string, from = string, into = string, ref = string,
-         commit_sha = string, remote_ref = string, pushed = bool })
+object({ address = string, kind = string, type = string, name = string,
+         url = string (unknown), ref = string (unknown), commit_sha = string (unknown) })
 ```
+
+`from` / `into` are runtime `config {}` inputs, not published attributes.
 
 `github_pr` (`contracts/action-values.md` §4):
 
 ```
-object({ kind = string, name = string, from = string, into = string, head_branch = string,
-         base_branch = string, number = number, url = string, draft = bool })
+object({ address = string, kind = string, type = string, name = string,
+         pr_number = number (unknown), pr_url = string (unknown),
+         head_branch = string (unknown), base_branch = string (unknown),
+         head_sha = string (unknown) })
 ```
+
+Assertions: `TestToolActionValueContract`, `TestGitPushValueContract`,
+`TestGitHubPRValueContract`, `TestActionAllThreeTypesPlanTogether`,
+`TestActionAcceptsGoldenMetaBlocks` and `TestPlanActionForEachIndexAddress`.
 
 ## 6. Error catalogue (exact messages)
 
