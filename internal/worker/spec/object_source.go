@@ -101,9 +101,9 @@ func writeNamedObjectBlocks(sb *strings.Builder, indent, blockType string, val c
 	if !val.Type().IsObjectType() && !val.Type().IsMapType() {
 		return fail("%s must be an object keyed by name", blockType)
 	}
-	for _, name := range sortedValueKeys(val.AsValueMap()) {
-		body := val.Index(cty.StringVal(name))
-		if err := writeAnonymousBlock(sb, indent, blockType, body, binder, &name); err != nil {
+	bodyMap := val.AsValueMap()
+	for _, name := range sortedValueKeys(bodyMap) {
+		if err := writeAnonymousBlock(sb, indent, blockType, bodyMap[name], binder, &name); err != nil {
 			return err
 		}
 	}
