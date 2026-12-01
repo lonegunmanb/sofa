@@ -3487,7 +3487,8 @@ func dynamicWorkerElementWithFallback(workers cty.Value, fbName string) (cty.Val
 	return cty.NilVal, false
 }
 
-func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string, error) {	var found *plan.NodeSpec
+func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string, error) {
+	var found *plan.NodeSpec
 	var search func(p *plan.Plan, prefix string)
 	search = func(p *plan.Plan, prefix string) {
 		if p == nil || found != nil {

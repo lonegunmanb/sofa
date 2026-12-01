@@ -161,18 +161,17 @@ For example, "save notification preferences" and "check preferences before sendi
 
 ### Generate Workers from Upstream Results
 
-If the number of acceptance items is known only after an upstream worker completes, declare a `dynamic_worker`. For example, `worker.discover` inspects the code and publishes the affected email types and their acceptance conditions as `output.checks`. The `dynamic "worker"` block below iterates over that map: every entry creates an independent worker, while an empty map creates no node or branch.
+If the number of acceptance items is known only after an upstream worker completes, declare a `dynamic_worker`. For example, `worker.discover` inspects the code and publishes the affected email types and their acceptance conditions as `output.checks`. The `workers = [for ... : { ... }]` list below iterates over that map: every entry creates an independent worker whose `name` is the instance key, dispatch follows the list index order, and an empty list creates no node or branch.
 
 ```hcl
 dynamic_worker "verify_notifications" {
-  dynamic "worker" {
-    for_each = worker.discover.output.checks
-    iterator = check
-    content {
-      upstream     = worker.discover
-      prompt       = "Verify that email type ${check.key} satisfies these conditions: ${check.value}. Run the relevant tests and record the result."
+  workers = [
+    for check_key, check_value in worker.discover.output.checks : {
+      name     = check_key
+      upstream = worker.discover
+      prompt   = "Verify that email type ${check_key} satisfies these conditions: ${check_value}. Run the relevant tests and record the result."
     }
-  }
+  ]
 }
 ```
 

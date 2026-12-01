@@ -161,18 +161,17 @@ worker "implement" {
 
 ### 按上游结果生成工序
 
-如果验收项的数量只有在上游完成后才知道，可以声明 `dynamic_worker`。例如，上游 `worker.discover` 检查代码，将受影响的邮件类型及其验收条件作为映射 `output.checks` 发布。下面的 `dynamic "worker"` 用 `for_each` 遍历该映射：每个条目生成一个独立的 `worker`，空映射则不生成任何节点或分支。
+如果验收项的数量只有在上游完成后才知道，可以声明 `dynamic_worker`。例如，上游 `worker.discover` 检查代码，将受影响的邮件类型及其验收条件作为映射 `output.checks` 发布。下面的 `workers = [for ... : { ... }]` 遍历该映射：每个条目在列表中生成一个独立的 `worker`（`name` 即实例键），派发顺序即列表索引顺序，空列表则不生成任何节点或分支。
 
 ```hcl
 dynamic_worker "verify_notifications" {
-  dynamic "worker" {
-    for_each = worker.discover.output.checks
-    iterator = check
-    content {
-      upstream     = worker.discover
-      prompt       = "验证 ${check.key} 类型的邮件是否满足以下条件：${check.value}。运行对应测试并记录结果。"
+  workers = [
+    for check_key, check_value in worker.discover.output.checks : {
+      name     = check_key
+      upstream = worker.discover
+      prompt   = "验证 ${check_key} 类型的邮件是否满足以下条件：${check_value}。运行对应测试并记录结果。"
     }
-  }
+  ]
 }
 ```
 
