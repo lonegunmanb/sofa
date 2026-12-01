@@ -965,6 +965,16 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	)
 }
 
+// formatSquashCommitMessage builds the deterministic publication commit message. It contains no
+// wall-clock time or random data, so replaying the same inputs after a crash recomputes an
+// identical commit SHA. Source-Head-SHA keeps the raw checkpoint chain reverse-lookupable.
+func formatSquashCommitMessage(runID, nodeAddr string, epoch uint64, baseSHA, sourceHeadSHA string) string {
+	return fmt.Sprintf(
+		"sofa: %s\n\nRun-ID: %s\nNode: %s\nEpoch: %d\nBase-SHA: %s\nSource-Head-SHA: %s\n",
+		nodeAddr, runID, nodeAddr, epoch, baseSHA, sourceHeadSHA,
+	)
+}
+
 func (r *WorkerRunner) handleApprovalAndPublish(
 	ctx context.Context,
 	req NodeExecutionRequest,
@@ -1031,15 +1041,22 @@ func (r *WorkerRunner) handleApprovalAndPublish(
 	}
 
 	workBranch := git.WorkBranchName(req.RunID, req.NodeAddr)
-	if err := r.deps.ControlPlane.RegisterWorkBranch(ctx, req.Epoch, req.RepoURL, workBranch, baseSHA); err != nil {
-		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
-	}
-	existingTip, _, err := r.deps.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, workBranch, finalCommitSHA, req.Auth)
+	// Squash strictly after the approval gate and before branch registration/push: the approved
+	// version stays anchored to finalCommitSHA, while only the single squashed commit is published.
+	squashMsg := formatSquashCommitMessage(req.RunID, req.NodeAddr, req.Epoch, baseSHA, finalCommitSHA)
+	publishSHA, _, err := r.deps.GitAdapter.SquashCommitsSinceBase(ctx, workspaceDir, baseSHA, finalCommitSHA, squashMsg)
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
-	if existingTip != finalCommitSHA {
-		if err := r.deps.GitAdapter.PushCommit(ctx, workspaceDir, req.RepoURL, workBranch, finalCommitSHA, existingTip, req.Auth); err != nil {
+	if err := r.deps.ControlPlane.RegisterWorkBranch(ctx, req.Epoch, req.RepoURL, workBranch, baseSHA); err != nil {
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+	}
+	existingTip, _, err := r.deps.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, workBranch, publishSHA, req.Auth)
+	if err != nil {
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+	}
+	if existingTip != publishSHA {
+		if err := r.deps.GitAdapter.PushCommit(ctx, workspaceDir, req.RepoURL, workBranch, publishSHA, existingTip, req.Auth); err != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 		}
 	}
@@ -1051,7 +1068,7 @@ func (r *WorkerRunner) handleApprovalAndPublish(
 	return NodeOutcome{
 		Status:     StatusSucceeded,
 		WorkBranch: workBranch,
-		CommitSHA:  finalCommitSHA,
+		CommitSHA:  publishSHA,
 		ResultJSON: append([]byte(nil), resultJSON...),
 		Artifacts:  slices.Clone(publishedArts),
 	}, nil

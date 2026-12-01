@@ -773,6 +773,104 @@ func (a *CLIAdapter) BranchContainsSHA(ctx context.Context, repoURL, remoteBranc
 	}
 }
 
+// SquashCommitsSinceBase creates a single deterministic commit on top of baseSHA whose tree is
+// byte-for-byte identical to headSHA's tree, without mutating workspaceDir's working tree, index,
+// or checked-out HEAD.
+//
+// It validates both SHAs, requires baseSHA to be an ancestor of headSHA, and short-circuits with
+// (baseSHA, false, nil) when the net tree change is empty. Otherwise it pins the author/committer
+// identity and dates from headSHA before running git commit-tree, so replaying the same
+// (baseSHA, headSHA, message) triple always yields the same commit SHA.
+func (a *CLIAdapter) SquashCommitsSinceBase(
+	ctx context.Context,
+	workspaceDir, baseSHA, headSHA, message string,
+) (string, bool, error) {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return "", false, errors.New("workspace directory is required")
+	}
+	if !IsValidCommitSHA(baseSHA) {
+		return "", false, fmt.Errorf("%w: base_sha %q", ErrInvalidBaseSHA, baseSHA)
+	}
+	if !IsValidCommitSHA(headSHA) {
+		return "", false, fmt.Errorf("%w: commit_sha %q", ErrInvalidBaseSHA, headSHA)
+	}
+	env, secrets, cleanup, err := a.buildAuthEnv(AuthConfig{})
+	if err != nil {
+		return "", false, err
+	}
+	defer cleanup()
+
+	if _, _, _, err := a.runGit(ctx, workspaceDir, env, secrets, "merge-base", "--is-ancestor", baseSHA, headSHA); err != nil {
+		return "", false, fmt.Errorf("squash base %s is not an ancestor of %s: %w", baseSHA, headSHA, err)
+	}
+
+	treeSHA, err := a.commitTreeSHA(ctx, workspaceDir, env, secrets, headSHA)
+	if err != nil {
+		return "", false, err
+	}
+	baseTreeSHA, err := a.commitTreeSHA(ctx, workspaceDir, env, secrets, baseSHA)
+	if err != nil {
+		return "", false, err
+	}
+	if headSHA == baseSHA || treeSHA == baseTreeSHA {
+		return baseSHA, false, nil
+	}
+	if strings.TrimSpace(message) == "" {
+		return "", false, errors.New("squash commit message must not be empty")
+	}
+
+	authorUnix, err := a.commitTimestamp(ctx, workspaceDir, env, secrets, headSHA, "%at")
+	if err != nil {
+		return "", false, err
+	}
+	committerUnix, err := a.commitTimestamp(ctx, workspaceDir, env, secrets, headSHA, "%ct")
+	if err != nil {
+		return "", false, err
+	}
+	commitEnv := append(append([]string(nil), env...),
+		"GIT_AUTHOR_NAME=sofa-worker",
+		"GIT_AUTHOR_EMAIL=sofa-worker@sofa.local",
+		"GIT_COMMITTER_NAME=sofa-worker",
+		"GIT_COMMITTER_EMAIL=sofa-worker@sofa.local",
+		"GIT_AUTHOR_DATE="+authorUnix+" +0000",
+		"GIT_COMMITTER_DATE="+committerUnix+" +0000",
+	)
+
+	out, _, _, err := a.runGit(ctx, workspaceDir, commitEnv, secrets, "commit-tree", treeSHA, "-p", baseSHA, "-m", message)
+	if err != nil {
+		return "", false, err
+	}
+	squashedSHA := strings.TrimSpace(out)
+	if !IsValidCommitSHA(squashedSHA) {
+		return "", false, fmt.Errorf("unexpected squashed sha %q", squashedSHA)
+	}
+	return squashedSHA, true, nil
+}
+
+func (a *CLIAdapter) commitTreeSHA(ctx context.Context, workDir string, env, secrets []string, sha string) (string, error) {
+	out, _, _, err := a.runGit(ctx, workDir, env, secrets, "rev-parse", sha+"^{tree}")
+	if err != nil {
+		return "", err
+	}
+	treeSHA := strings.TrimSpace(out)
+	if !IsValidCommitSHA(treeSHA) {
+		return "", fmt.Errorf("unexpected tree sha %q for commit %s", treeSHA, sha)
+	}
+	return treeSHA, nil
+}
+
+func (a *CLIAdapter) commitTimestamp(ctx context.Context, workDir string, env, secrets []string, sha, format string) (string, error) {
+	out, _, _, err := a.runGit(ctx, workDir, env, secrets, "show", "-s", "--format="+format, sha)
+	if err != nil {
+		return "", err
+	}
+	unix := strings.TrimSpace(out)
+	if unix == "" {
+		return "", fmt.Errorf("commit %s has no %s timestamp", sha, format)
+	}
+	return unix, nil
+}
+
 // DeleteRemoteBranch idempotently deletes remoteBranch from repoURL.
 // When Ledger is configured, remoteBranch must already be registered.
 func (a *CLIAdapter) DeleteRemoteBranch(ctx context.Context, repoURL, remoteBranch string, auth AuthConfig) error {

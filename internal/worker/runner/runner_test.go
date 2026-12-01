@@ -1414,7 +1414,13 @@ func TestFormatSquashCommitMessage(t *testing.T) {
 // newCheckpointingPublishRig builds a runner whose single Work turn performs checkpointCount
 // sofa_checkpoint calls before completing, so the final verified checkpoint is the
 // (checkpointCount+1)-th commit consumed from nextCommitSHAs.
-func newCheckpointingPublishRig(t *testing.T) (*runner.WorkerRunner, *fakeGitAdapter, *git.Ledger) {
+type publishRig struct {
+	r      *runner.WorkerRunner
+	fake   *fakeGitAdapter
+	ledger *git.Ledger
+}
+
+func newCheckpointingPublishRig(t *testing.T) *publishRig {
 	t.Helper()
 	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
 	require.NoError(t, err)
@@ -1446,7 +1452,7 @@ func newCheckpointingPublishRig(t *testing.T) (*runner.WorkerRunner, *fakeGitAda
 		SandboxEngine: &mockSandboxEngine{}, SessionLauncher: launcher,
 	})
 	require.NoError(t, err)
-	return r, fakeGit, ledger
+	return &publishRig{r: r, fake: fakeGit, ledger: ledger}
 }
 
 func newPublishRequest(runID, nodeAddr string) runner.NodeExecutionRequest {
@@ -1464,7 +1470,8 @@ func newPublishRequest(runID, nodeAddr string) runner.NodeExecutionRequest {
 func TestWorkerRunner_PublishSquashesCheckpointsBeforePush(t *testing.T) {
 	ctx := context.Background()
 	const runID, nodeAddr = "run-squash", "worker.impl"
-	r, fakeGit, ledger := newCheckpointingPublishRig(t)
+	rig := newCheckpointingPublishRig(t)
+	r, fakeGit := rig.r, rig.fake
 	fakeGit.nextCommitSHAs = []string{shaCkpt1, shaCkpt2, shaCkpt3}
 	fakeGit.squashSHA = shaSquashed
 	fakeGit.squashed = true
@@ -1490,7 +1497,8 @@ func TestWorkerRunner_PublishSquashesCheckpointsBeforePush(t *testing.T) {
 func TestWorkerRunner_PublishZeroChangeWorkerReturnsBaseSHA(t *testing.T) {
 	ctx := context.Background()
 	const runID, nodeAddr = "run-noop", "worker.plan"
-	r, fakeGit, ledger := newCheckpointingPublishRig(t)
+	rig := newCheckpointingPublishRig(t)
+	r, fakeGit := rig.r, rig.fake
 	// A read-only worker produces no new commits: every checkpoint save echoes baseSHA.
 	fakeGit.nextCommitSHAs = []string{shaBase, shaBase, shaBase}
 	fakeGit.squashSHA = shaBase
@@ -1510,7 +1518,8 @@ func TestWorkerRunner_PublishZeroChangeWorkerReturnsBaseSHA(t *testing.T) {
 func TestWorkerRunner_PublishFailsClosedWhenSquashErrors(t *testing.T) {
 	ctx := context.Background()
 	const runID, nodeAddr = "run-squash-err", "worker.impl"
-	r, fakeGit, ledger := newCheckpointingPublishRig(t)
+	rig := newCheckpointingPublishRig(t)
+	r, fakeGit, ledger := rig.r, rig.fake, rig.ledger
 	fakeGit.nextCommitSHAs = []string{shaCkpt1, shaCkpt2, shaCkpt3}
 	fakeGit.squashErr = errors.New("commit-tree failed")
 
