@@ -166,9 +166,9 @@ dynamic_worker "implement_slices" {
         }]
 
         criteria = {
-          spec_and_contracts = "Inspect ${artifact("summary").path} and git status/diff first; verify every change matches AGENTS.md, the active feature spec under specs/, and frozen contracts line by line. Note: in sofa self-hosting, the sofa host owns git commits, checkpoint squashing, and remote pushes — do NOT require in-sandbox git commit/push or single-commit history as a QC blocker."
-          tdd_and_tests      = "Verify tests cover every new behavior and edge case without skipped assertions or mocked-away invariants."
-          code_quality_scope = "Verify clean, minimal, idiomatic code with no out-of-scope edits, clean formatting, and an accurate ${artifact("summary").path} artifact."
+          spec_and_contracts = "Inspect ${artifact("summary").path} and git status/diff first; verify production code satisfies AGENTS.md, the active feature spec under specs/, and frozen contracts. Raise blockers ONLY for real engineering defects: production logic/contract bugs, security/isolation invariant violations, or failing quality gates. Explicit non-blockers: do NOT reject over minor prose wording, section/line cross-references, checkpoint sequence numbers, or cosmetic phrasing in worker-authored ${artifact("summary").path}, research.md, or specs/ docs when code and tests satisfy the blueprint and pass all gates. Also note: the sofa host owns git commits, checkpoint squashing, and remote pushes — do NOT require in-sandbox git commit/push or single-commit history as a QC blocker."
+          tdd_and_tests      = "Verify tests cover every required behavior, edge case, and failure path without skipped assertions or mocked-away invariants. Raise blockers ONLY for missing or mocked-away tests for required behavior or failing test/quality gates; do NOT reject over cosmetic test naming or doc-table wording."
+          code_quality_scope = "Verify clean, minimal, idiomatic code with no out-of-scope file edits, clean formatting, and a factually accurate ${artifact("summary").path} (non-empty and free of false claims about unrun checks). Raise blockers ONLY for out-of-scope file edits, duplicated/broken production code, or failing quality gates; do NOT reject over cosmetic prose style or cross-reference nitpicks in ${artifact("summary").path} or specs/ docs."
         }
       }
     }
