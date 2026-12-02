@@ -9,6 +9,7 @@ import (
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/lonegunmanb/golden"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
+	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -237,6 +238,12 @@ func applyModuleDefaults(
 				return nil, InheritedSingletons{}, err
 			}
 			result[index] = action
+		case "trap":
+			trap, err := injectTrapModuleDefaults(block, resolver)
+			if err != nil {
+				return nil, InheritedSingletons{}, err
+			}
+			result[index] = trap
 		case "module":
 			result[index] = injectModuleSingletonDeps(block, defaults, localSingletons)
 		}
@@ -249,6 +256,18 @@ type moduleDefaultResolver struct {
 	moduleLabel  string
 	local        RootDefaults
 	inherited    InheritedSingletons
+}
+
+// trapConsumerLabel names a trap in default-injection diagnostics as
+// `trap "<type>" "<name>"`, falling back to the canonical address inside nested
+// modules so the module path is never lost.
+func (r moduleDefaultResolver) trapConsumerLabel(block *golden.HclBlock) string {
+	quoted := fmt.Sprintf("trap %q %q", block.Labels[0], block.Labels[1])
+	raw := "trap." + block.Labels[0] + "." + block.Labels[1]
+	if canonical := r.canonicalAddr(raw); canonical != raw {
+		return canonical
+	}
+	return quoted
 }
 
 func (r moduleDefaultResolver) canonicalAddr(localAddr string) string {
@@ -446,6 +465,34 @@ func injectToolActionModuleDefaults(block *golden.HclBlock, resolver moduleDefau
 		resolver.inherited.Sandbox,
 		resolver.moduleLabel,
 		resolver.canonicalAddr("action."+block.Labels[0]+"."+block.Labels[1]),
+		true,
+		false,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return cloneBlockWithTraversalAttribute(block, "sandbox", hcl.Traversal{
+		hcl.TraverseRoot{Name: "sandbox", SrcRange: block.TypeRange},
+		hcl.TraverseAttr{Name: name, SrcRange: block.TypeRange},
+	}), nil
+}
+
+// injectTrapModuleDefaults binds the orthogonal sandbox singleton to
+// `trap "probe"` blocks. Every other trap type rejects the sandbox argument, so they are
+// left untouched.
+func injectTrapModuleDefaults(block *golden.HclBlock, resolver moduleDefaultResolver) (*golden.HclBlock, error) {
+	if block.Labels[0] != trapspec.TypeProbe {
+		return block, nil
+	}
+	if _, explicit := block.Body.Attributes["sandbox"]; explicit {
+		return block, nil
+	}
+	name, err := resolveDimensionDefault(
+		"sandbox",
+		resolver.local.Sandboxes,
+		resolver.inherited.Sandbox,
+		resolver.moduleLabel,
+		resolver.trapConsumerLabel(block),
 		true,
 		false,
 	)

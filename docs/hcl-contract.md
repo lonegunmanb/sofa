@@ -512,12 +512,13 @@ action "github_pr" "open" {
 
 `worker`、每个 `dynamic_worker` 的 `workers` 元素、以及 `merge` 均可声明可选属性 `after`：
 
-- 取值必须是 **action 块引用的 `list` / `tuple`**；省略或 `null` 等价于没有后置工序，`[]` 表示显式空链。
-- 元素写法是裸块引用 `action.<type>.<name>`；`for_each` 实例可用 `action.<type>.<name>[<key>]`（索引仅用于定位实例，链内顺序判定按三段地址归一）。
-- 元素必须是 `action` 块；其它 kind 报 `<scope> after element <i> must reference an action block`（如 `worker "w" after element 0 must reference an action block`），`<scope>` 为 `worker "<name>"`、`merge "<name>"` 或 `dynamic_worker "<name>" workers element <index>`。
-- 执行语义：整条链在该节点成功之后**串行**执行，第 `i` 个动作只在第 `i-1` 个动作成功后才派发；任一动作失败即终止该链并让节点按失败策略收敛。运行时链执行、`caller` 注入与串行编排属于 050，本契约只冻结 Plan 期的静态校验。
+- 取值必须是 **`action` 或 `trap` 块引用的 `list` / `tuple`**；省略或 `null` 等价于没有后置工序，`[]` 表示显式空链。
+- 元素写法是裸块引用 `action.<type>.<name>` 或 `trap.<type>.<name>`；`for_each` 实例可用 `<kind>.<type>.<name>[<key>]`（索引仅用于定位实例，链内顺序判定按三段地址归一）。两种 kind 可任意混排，例如 `after = [action.github_pr.open, trap.human.review, action.tool.audit]`。
+- 元素必须是 `action` 或 `trap` 块；其它 kind 报 `<scope> after element <i> must reference an action block, got kind "<kind>"; only action and trap block references are accepted`（如 `worker "w" after element 0 must reference an action block, got kind "worker"; only action and trap block references are accepted`），`<scope>` 为 `worker "<name>"`、`merge "<name>"` 或 `dynamic_worker "<name>" workers element <index>`。
+- 取值不是集合时报 `<scope> after must be a list or tuple of action or trap block references, got <type>`；元素不是对象报 `<scope> after element <i> must be an action block reference, got <type>`。
+- 执行语义：整条链在该节点成功之后**串行**执行，第 `i` 个工序只在第 `i-1` 个工序成功后才派发；`action` 工序失败即终止该链并让节点按失败策略收敛，`trap` 工序则按 `pass_on` / `rework` 状态机收敛。运行时链执行、`caller` 注入与串行编排属于 050，本契约只冻结 Plan 期的静态校验。
 
-**Plan 期规则一：同链前驱顺序**。对链中第 `i` 个元素引用的 action 块，其自身所有表达式（外层属性含 `for_each` / `depends_on` / `precondition`，以及嵌套 `config {}` / `retry {}`）中出现的 `action.<x>.<y>(...)` 读取，都视为读取该 action 的运行时输出；被读取的 action 必须出现在**同一条 `after` 列表**中索引 `< i` 的位置。首元素读取任何动作输出（除非自我引用）即缺前驱；向后读取即逆序；读取自身即自引用。精确文案：
+**Plan 期规则一：同链前驱顺序（`action` 与 `trap` 同规则）**。对链中第 `i` 个元素引用的 action 或 trap 块，其自身所有表达式（外层属性含 `for_each` / `depends_on` / `precondition`，以及嵌套 `config {}` / `retry {}` / `option {}` / `rework {}`）中出现的 `action.<x>.<y>(...)` 或 `trap.<x>.<y>(...)` 读取，都视为读取该块的运行时输出；被读取的块必须出现在**同一条 `after` 列表**中索引 `< i` 的位置。首元素读取任何运行时输出（除非自我引用）即缺前驱；向后读取即逆序；读取自身即自引用。精确文案：
 
 ```
 %s after element %d (%s) reads %s output, but %s is declared later at position %d; %s must appear before position %d
@@ -567,12 +568,30 @@ worker "w" {
 # but action.github_pr.open is declared later at position 1; action.github_pr.open must appear before position 0
 ```
 
-**Plan 期规则二：`after` 之外禁止读取动作运行时输出**。同一模块内除 action 块之外的任何块（`worker.prompt` / `worker.system_prompt`、`merge.target_branch`、`output` / `local` / `variable`、嵌套 `qc.criteria`、`dynamic_worker` 元素中 `after` 以外的成员等），凡出现 `action.<type>.<name>.<attr>` 或 `action.<type>.<name>[<key>].<attr>` 形态的读取，一律在 Plan 期失败；`after` 列表内的裸块引用永远合法。精确文案：
+**Plan 期规则二：`after` 之外禁止读取 `action` / `trap` 运行时输出**。同一模块内除 `action` 与 `trap` 块之外的任何块（`worker.prompt` / `worker.system_prompt`、`merge.target_branch`、`output` / `local` / `variable`、嵌套 `qc.criteria`、`dynamic_worker` 元素中 `after` 以外的成员等），凡出现 `action.<type>.<name>.<attr>`、`trap.<type>.<name>.<attr>` 或对应 `[<key>]` 索引形态的读取，一律在 Plan 期失败；`after` 列表内的裸块引用永远合法。`action` 块与 `trap` 块自身内部读取同链前序输出由规则一处理。精确文案：
 
 ```
-%s %s reads %s output outside after; action runtime outputs may only be read by an action listed later in the same after list
+%s %s reads %s output outside after; %s runtime outputs may only be read by %s listed later in the same after list
 ```
 
-例如 `worker "w" { prompt = "see ${action.github_pr.open.pr_url}" }` 报 `worker "w" prompt reads action.github_pr.open output outside after; action runtime outputs may only be read by an action listed later in the same after list`。
+末两个占位符由被读取地址的 kind 决定：读取 `action.*` 时为 `action` / `an action`，读取 `trap.*` 时为 `trap` / `a block`。例如 `worker "w" { prompt = "see ${action.github_pr.open.pr_url}" }` 报 `worker "w" prompt reads action.github_pr.open output outside after; action runtime outputs may only be read by an action listed later in the same after list`；`worker "w" { prompt = "see ${trap.human.review.outcome}" }` 报 `worker "w" prompt reads trap.human.review output outside after; trap runtime outputs may only be read by a block listed later in the same after list`。
 
-**静态校验范围**：Plan 期只校验可静态枚举的列表形态——元组、括号包裹、以及 `cond ? [...] : [...]` 条件表达式（两个分支各自独立校验）。`[for ... : ...]` 推导式、函数调用、`local` / 模块输出等无法静态枚举的形态不产生误报，交由运行期约束与 050 的调用方注入兜底；未被任何 `after` 链引用的 action 块内部 `config {}` 读取也属于该兜底范围，本轮不在 Plan 期校验。
+**静态校验范围**：Plan 期只校验可静态枚举的列表形态——元组、括号包裹、以及 `cond ? [...] : [...]` 条件表达式（两个分支各自独立校验）。`[for ... : ...]` 推导式、函数调用、`local` / 模块输出等无法静态枚举的形态不产生误报，交由运行期约束与 050 的调用方注入兜底；未被任何 `after` 链引用的 action / trap 块内部读取也属于该兜底范围，本轮不在 Plan 期校验。
+
+#### 8) `trap "<type>" "<name>"`
+
+`trap` 是 `after` 链中的**零容器挂起工序**，声明为 `AddressLength() == 3` 的双标签块，注册类型固定为 `human` / `timer` / `probe` / `github_pr`。
+
+- **平铺语法**：所有字段直接写在块体上；**严禁嵌套 `config {}` 块，严禁声明 `enabled` 属性**。未注册的 argument / 嵌套块报 `trap "<type>" <name> does not accept the <arg> argument` 或 `trap "<type>" <name> does not accept the <type> block`。
+- **共享字段**：可选 `timeout`（正 Go duration，如 `"30m"`）；嵌套 `option "<id>" { label = string, require_feedback = optional(bool, false) }` 仅 `human` 支持；嵌套 `rework "<name>"` 除 `timer` 外均支持。`trap` 是纯声明资源节点，即使未被任何 `after` 链引用也照常出现在 `.sofaplan` 中。
+- **`rework "<name>"` 规则**：
+  - `on`（必填，非空字符串列表）：触发返工的 outcome 列表，必须与 `pass_on` **不相交**（`trap <type> <name> rework "<name>" on entry "<x>" is also listed in pass_on`）；`human` 的条目必须是已声明的 `option` id（`... on entry "<x>" is not a declared option id`）；`github_pr` 的条目限 `changes_requested` / `checks_failed`（`... is not a valid github_pr rework outcome`）。
+  - `target`（可选）：省略或写 `caller` 表示打回触发该 `trap` 的当前 `worker`；显式写 `worker.<name>` 时复用 `ValidateWorkerFallbackTargets` 要求其存在且是宿主节点的**正向 DAG 祖先**。
+  - `max_reworks`（可选正整数，默认 `5`，非正数报 `... max_reworks must be a positive integer`）。
+  - **宿主为 `merge` 时禁止默认 `caller`**：`trap.<type>.<name> rework "<name>" is mounted on merge.<name> and must declare an explicit target = worker.<name>; rework targets may only default to caller on worker or dynamic_worker hosts`。
+  - 显式 `worker.<name>` 目标校验失败报 `trap <trap-address> rework "<name>": trap rework target <target> is not a positive ancestor of <host-address>: <cause>`，`<cause>` 为 `worker <host-address> fallback target <target> does not exist` 或 `... is not a positive ancestor`。
+- **`trap "human"` 专属字段**：必填 `prompt`（字符串，可引用 `caller.*` 与前序 `action.*` / `trap.*`），可选 `bind_sha`（字符串）、`artifacts`（artifact 对象列表，条目须含非空 `name` / `path`）；至少 1 个 `option`；必填非空 `pass_on`（条目必须在已声明 `option` id 集合内）。`Value()`：`{ address, kind = "trap", type = "human", name, outcome = string, feedback = string }`。
+- **`trap "timer"` 专属字段**：必填 `duration`（正 Go duration）；不支持 `pass_on` / `rework` / `option`。`Value()`：`{ address, kind = "trap", type = "timer", name, completed_at = string }`。
+- **`trap "probe"` 专属字段**：必填 `tool`（纯字符串 id）与 `pass_on`；可选 `sandbox`（块引用；省略时按 `0 / 1 / >=2` 规则从根模块 `sandbox` 推导：根模块无 `sandbox` 报 `trap "probe" "<name>" requires a sandbox, but the root module declares no sandbox block`，多个报 `trap "probe" "<name>" encounters multiple sandbox blocks in <module> (<names>); set sandbox explicitly`，恰好一个则自动绑定；嵌套模块继承正交单例），可选 `input`（对象）、`env_refs`（环境变量名 → 变量名的字符串 map）、`poll_interval`（正 Go duration，默认 `1m`）。`Value()`：`{ address, kind = "trap", type = "probe", name, outcome, summary, payload }`。
+- **`trap "github_pr"` 专属字段**：必填 `source`（块引用）、`pr_number`（正整数）、`pass_on`（子集 `merged` / `approved` / `checks_passed`）；可选 `checks_fail_fast`（bool，默认 `false`）、`env_refs`、`poll_interval`（默认 `1m`）。`Value()`：`{ address, kind = "trap", type = "github_pr", name, pr_number, outcome, state, merge_commit_sha, url, branch, commit_sha }`。
+- **`.sofaplan` 导出契约**：`trap` 节点 `kind == "trap"`，地址为 `trap.<type>.<name>`（`for_each` 实例追加 `[<key>]`），`config` 固定 29 个键，见 `specs/051b-planner-trap-validation-and-export/contracts/trap-plan-export.md`。

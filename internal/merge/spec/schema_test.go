@@ -485,11 +485,25 @@ func mergeTestActionValue() cty.Value {
 	})
 }
 
+func mergeTestTrapValue() cty.Value {
+	return cty.ObjectVal(map[string]cty.Value{
+		"kind":    cty.StringVal("trap"),
+		"address": cty.StringVal("trap.human.review"),
+		"type":    cty.StringVal("human"),
+		"name":    cty.StringVal("review"),
+	})
+}
+
 func mergeTestActionVariables() map[string]cty.Value {
 	return map[string]cty.Value{
 		"action": cty.ObjectVal(map[string]cty.Value{
 			"github_pr": cty.ObjectVal(map[string]cty.Value{
 				"open": mergeTestActionValue(),
+			}),
+		}),
+		"trap": cty.ObjectVal(map[string]cty.Value{
+			"human": cty.ObjectVal(map[string]cty.Value{
+				"review": mergeTestTrapValue(),
 			}),
 		}),
 	}
@@ -513,6 +527,26 @@ merge "integrate" {
 	require.Equal(t, "action", elem.GetAttr("kind").AsString())
 	require.Equal(t, "action.github_pr.open", elem.GetAttr("address").AsString())
 	require.True(t, cfg.After.RawEquals(cty.TupleVal([]cty.Value{mergeTestActionValue()})))
+}
+
+func TestMergeAfterAcceptsMixedActionAndTrapReferences(t *testing.T) {
+	src := `
+merge "integrate" {
+  upstream = source.repo
+  sources  = dynamic_worker.verify
+  after    = [action.github_pr.open, trap.human.review]
+}
+`
+	m, err := decodeMergeHCL(t, src, mergeTestActionVariables(), nil)
+	require.NoError(t, err)
+
+	cfg := m.MergeConfig()
+	require.True(t, cfg.After.Type().IsTupleType())
+	require.Equal(t, 2, cfg.After.LengthInt())
+	require.True(t, cfg.After.RawEquals(cty.TupleVal([]cty.Value{
+		mergeTestActionValue(),
+		mergeTestTrapValue(),
+	})))
 }
 
 func TestMergeAfterOmittedAndEmpty(t *testing.T) {
@@ -550,7 +584,7 @@ merge "integrate" {
 }
 `
 	_, err := decodeMergeHCL(t, src, mergeTestActionVariables(), nil)
-	require.ErrorContains(t, err, `merge "integrate" after must be a list or tuple of action block references, got string`)
+	require.ErrorContains(t, err, `merge "integrate" after must be a list or tuple of action or trap block references, got string`)
 }
 
 func TestMergeAfterRejectsWrongKind(t *testing.T) {

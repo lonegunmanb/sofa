@@ -3,13 +3,30 @@ package planner
 import (
 	"fmt"
 	"sort"
+	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
 )
 
-const actionBlockType = "action"
+const (
+	actionBlockType = "action"
+	trapBlockType   = "trap"
+)
+
+// afterBlockTypes are the block kinds whose runtime outputs are gated by the
+// same `after` chain contract: they may be listed in `after`, and their
+// outputs may only be read by a block listed later in that same chain.
+var afterBlockTypes = map[string]struct{}{
+	actionBlockType: {},
+	trapBlockType:   {},
+}
+
+func isAfterBlockType(blockType string) bool {
+	_, ok := afterBlockTypes[blockType]
+	return ok
+}
 
 // afterActionChain is one statically-known `after` list together with the human
 // readable scope used in diagnostics.
@@ -20,10 +37,10 @@ type afterActionChain struct {
 
 // validateActionAfterChains enforces the plan-time `after = [...]` contract on
 // the raw HCL AST: same-chain predecessor ordering (R1) and the ban on action
-// runtime-output reads outside `after` (R2). It runs before golden builds the
-// DAG, so no golden capability is re-implemented here.
+// or trap runtime-output reads outside `after` (R2). It runs before golden
+// builds the DAG, so no golden capability is re-implemented here.
 func validateActionAfterChains(blocks []*golden.HclBlock) error {
-	index := actionBlocksByAddress(blocks)
+	index := afterBlocksByAddress(blocks)
 	for _, block := range blocks {
 		if block == nil {
 			continue
@@ -33,20 +50,22 @@ func validateActionAfterChains(blocks []*golden.HclBlock) error {
 				return err
 			}
 		}
-		if err := rejectActionOutputReadsOutsideAfter(block); err != nil {
+		if err := rejectAfterOutputReadsOutsideAfter(block); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func actionBlocksByAddress(blocks []*golden.HclBlock) map[string]*golden.HclBlock {
+// afterBlocksByAddress indexes every aimable `action` and `trap` block by its
+// chain address (`action.<type>.<name>` / `trap.<type>.<name>`).
+func afterBlocksByAddress(blocks []*golden.HclBlock) map[string]*golden.HclBlock {
 	index := make(map[string]*golden.HclBlock, len(blocks))
 	for _, block := range blocks {
-		if block == nil || block.Type != actionBlockType || len(block.Labels) != 2 {
+		if block == nil || !isAfterBlockType(block.Type) || len(block.Labels) != 2 {
 			continue
 		}
-		index[actionBlockType+"."+block.Labels[0]+"."+block.Labels[1]] = block
+		index[block.Type+"."+block.Labels[0]+"."+block.Labels[1]] = block
 	}
 	return index
 }
@@ -129,12 +148,12 @@ func toHCLExpressions(exprs []hclsyntax.Expression) []hcl.Expression {
 	return converted
 }
 
-// validateAfterChainOrdering implements R1: an action may only read outputs of
-// actions declared earlier in the same `after` list.
+// validateAfterChainOrdering implements R1: a block may only read runtime
+// outputs of action or trap blocks declared earlier in the same `after` list.
 func validateAfterChainOrdering(chain afterActionChain, index map[string]*golden.HclBlock) error {
 	addresses := make([]string, len(chain.exprs))
 	for i, expr := range chain.exprs {
-		addresses[i] = actionReferenceAddress(expr)
+		addresses[i] = afterReferenceAddress(expr)
 	}
 	for i := range chain.exprs {
 		address := addresses[i]
@@ -145,9 +164,9 @@ func validateAfterChainOrdering(chain afterActionChain, index map[string]*golden
 		if block == nil {
 			continue
 		}
-		for _, read := range actionBlockOutputReads(block) {
+		for _, read := range afterBlockOutputReads(block) {
 			if index[read] == nil {
-				// Undeclared action: golden or 048e owns that diagnostic.
+				// Undeclared block: golden or 048e owns that diagnostic.
 				continue
 			}
 			if actionChainContainsBefore(addresses, read, i) {
@@ -192,26 +211,27 @@ func actionChainFirstAfter(addresses []string, address string, position int) (in
 	return 0, false
 }
 
-// actionReferenceAddress resolves a bare `action.<type>.<name>` block reference
-// (optionally indexed for a for_each instance) to its chain key.
-func actionReferenceAddress(expr hcl.Expression) string {
+// afterReferenceAddress resolves a bare `action.<type>.<name>` or
+// `trap.<type>.<name>` block reference (optionally indexed for a for_each
+// instance) to its chain key.
+func afterReferenceAddress(expr hcl.Expression) string {
 	traversal, diags := hcl.AbsTraversalForExpr(expr)
 	if diags.HasErrors() {
 		return ""
 	}
-	address, _ := actionAddressFromTraversal(traversal)
+	address, _ := afterAddressFromTraversal(traversal)
 	return address
 }
 
-func actionAddressFromTraversal(traversal hcl.Traversal) (string, bool) {
+func afterAddressFromTraversal(traversal hcl.Traversal) (string, bool) {
 	if len(traversal) < 3 {
 		return "", false
 	}
 	root, ok := traversal[0].(hcl.TraverseRoot)
-	if !ok || root.Name != actionBlockType {
+	if !ok || !isAfterBlockType(root.Name) {
 		return "", false
 	}
-	actionType, ok := traversal[1].(hcl.TraverseAttr)
+	blockType, ok := traversal[1].(hcl.TraverseAttr)
 	if !ok {
 		return "", false
 	}
@@ -219,13 +239,14 @@ func actionAddressFromTraversal(traversal hcl.Traversal) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return actionBlockType + "." + actionType.Name + "." + name.Name, true
+	return root.Name + "." + blockType.Name + "." + name.Name, true
 }
 
-// actionOutputReadAddress resolves a traversal that reads an action runtime
-// output, i.e. `action.<type>.<name>.<attr>` or `action.<type>.<name>[<key>].<attr>`.
-func actionOutputReadAddress(traversal hcl.Traversal) (string, bool) {
-	address, ok := actionAddressFromTraversal(traversal)
+// afterOutputReadAddress resolves a traversal that reads an action or trap
+// runtime output, i.e. `<type>.<subtype>.<name>.<attr>` or
+// `<type>.<subtype>.<name>[<key>].<attr>`.
+func afterOutputReadAddress(traversal hcl.Traversal) (string, bool) {
+	address, ok := afterAddressFromTraversal(traversal)
 	if !ok || len(traversal) < 4 {
 		return "", false
 	}
@@ -243,10 +264,11 @@ func actionOutputReadAddress(traversal hcl.Traversal) (string, bool) {
 	return "", false
 }
 
-// actionBlockOutputReads collects the distinct action outputs read inside the
-// action block itself (outer attributes incl. meta attributes, plus nested
-// `config {}` / `retry {}` blocks), in deterministic order.
-func actionBlockOutputReads(block *golden.HclBlock) []string {
+// afterBlockOutputReads collects the distinct action or trap outputs read
+// inside the block itself (outer attributes incl. meta attributes, plus nested
+// blocks such as `config {}`, `retry {}`, `option {}` or `rework {}`), in
+// deterministic order.
+func afterBlockOutputReads(block *golden.HclBlock) []string {
 	var reads []string
 	seen := make(map[string]struct{})
 	var collect func(current *golden.HclBlock)
@@ -257,7 +279,7 @@ func actionBlockOutputReads(block *golden.HclBlock) []string {
 				continue
 			}
 			for _, traversal := range attr.Expr.Variables() {
-				address, ok := actionOutputReadAddress(traversal)
+				address, ok := afterOutputReadAddress(traversal)
 				if !ok {
 					continue
 				}
@@ -276,16 +298,16 @@ func actionBlockOutputReads(block *golden.HclBlock) []string {
 	return reads
 }
 
-// rejectActionOutputReadsOutsideAfter implements R2: outside an action block,
-// the only legal mention of an action is the bare block reference inside
-// `after = [...]`.
-func rejectActionOutputReadsOutsideAfter(block *golden.HclBlock) error {
-	if block == nil || block.Type == actionBlockType {
+// rejectAfterOutputReadsOutsideAfter implements R2: outside an action or trap
+// block, the only legal mention of an action or trap is the bare block
+// reference inside `after = [...]`.
+func rejectAfterOutputReadsOutsideAfter(block *golden.HclBlock) error {
+	if block == nil || isAfterBlockType(block.Type) {
 		return nil
 	}
 	scope := hclBlockScope(block)
 	if block.Type == "dynamic_worker" {
-		if err := rejectActionOutputReadsInDynamicWorkerElements(block, scope); err != nil {
+		if err := rejectAfterOutputReadsInDynamicWorkerElements(block, scope); err != nil {
 			return err
 		}
 	}
@@ -296,33 +318,33 @@ func rejectActionOutputReadsOutsideAfter(block *golden.HclBlock) error {
 		if block.Type == "dynamic_worker" && name == "workers" {
 			continue
 		}
-		if address, ok := firstActionOutputRead(block.Attributes()[name].Expr); ok {
-			return actionOutputReadOutsideAfterError(scope, name, address)
+		if address, ok := firstAfterOutputRead(block.Attributes()[name].Expr); ok {
+			return afterOutputReadOutsideAfterError(scope, name, address)
 		}
 	}
 	for _, nested := range sortedNestedBlocks(block) {
-		if err := rejectActionOutputReadsInNestedBlock(nested, scope, nested.Type); err != nil {
+		if err := rejectAfterOutputReadsInNestedBlock(nested, scope, nested.Type); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func rejectActionOutputReadsInNestedBlock(block *golden.HclBlock, scope, path string) error {
+func rejectAfterOutputReadsInNestedBlock(block *golden.HclBlock, scope, path string) error {
 	for _, name := range sortedAttributeNames(block) {
-		if address, ok := firstActionOutputRead(block.Attributes()[name].Expr); ok {
-			return actionOutputReadOutsideAfterError(scope, path+"."+name, address)
+		if address, ok := firstAfterOutputRead(block.Attributes()[name].Expr); ok {
+			return afterOutputReadOutsideAfterError(scope, path+"."+name, address)
 		}
 	}
 	for _, nested := range sortedNestedBlocks(block) {
-		if err := rejectActionOutputReadsInNestedBlock(nested, scope, path+"."+nested.Type); err != nil {
+		if err := rejectAfterOutputReadsInNestedBlock(nested, scope, path+"."+nested.Type); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func rejectActionOutputReadsInDynamicWorkerElements(block *golden.HclBlock, scope string) error {
+func rejectAfterOutputReadsInDynamicWorkerElements(block *golden.HclBlock, scope string) error {
 	attr, ok := block.Attributes()["workers"]
 	if !ok || attr == nil || attr.Expr == nil {
 		return nil
@@ -338,8 +360,8 @@ func rejectActionOutputReadsInDynamicWorkerElements(block *golden.HclBlock, scop
 				if !keyOK || key == "after" {
 					continue
 				}
-				if address, ok := firstActionOutputRead(pair.Value); ok {
-					return actionOutputReadOutsideAfterError(scope, fmt.Sprintf("workers element %d %s", elementIndex, key), address)
+				if address, ok := firstAfterOutputRead(pair.Value); ok {
+					return afterOutputReadOutsideAfterError(scope, fmt.Sprintf("workers element %d %s", elementIndex, key), address)
 				}
 			}
 		}
@@ -347,19 +369,24 @@ func rejectActionOutputReadsInDynamicWorkerElements(block *golden.HclBlock, scop
 	return nil
 }
 
-func actionOutputReadOutsideAfterError(scope, path, address string) error {
+func afterOutputReadOutsideAfterError(scope, path, address string) error {
+	kind, _, _ := strings.Cut(address, ".")
+	reader := "an action"
+	if kind == trapBlockType {
+		reader = "a block"
+	}
 	return fmt.Errorf(
-		"%s %s reads %s output outside after; action runtime outputs may only be read by an action listed later in the same after list",
-		scope, path, address,
+		"%s %s reads %s output outside after; %s runtime outputs may only be read by %s listed later in the same after list",
+		scope, path, address, kind, reader,
 	)
 }
 
-func firstActionOutputRead(expr hcl.Expression) (string, bool) {
+func firstAfterOutputRead(expr hcl.Expression) (string, bool) {
 	if expr == nil {
 		return "", false
 	}
 	for _, traversal := range expr.Variables() {
-		if address, ok := actionOutputReadAddress(traversal); ok {
+		if address, ok := afterOutputReadAddress(traversal); ok {
 			return address, true
 		}
 	}

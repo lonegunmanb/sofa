@@ -25,10 +25,19 @@ import (
 	sourcespec "github.com/lonegunmanb/sofa/internal/source"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	toolspec "github.com/lonegunmanb/sofa/internal/tool/spec"
+	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
+
+// trapPlannedBlock is the only trait the planner needs from a planned trap
+// block. It stays local so the frozen trap spec package does not depend on the
+// planner's export contract.
+type trapPlannedBlock interface {
+	golden.Block
+	TrapConfig() trapspec.TrapConfig
+}
 
 // ExportOptions configures conversion of a planned *SofaConfig into an immutable *plan.Plan.
 type ExportOptions struct {
@@ -97,6 +106,9 @@ func (c *SofaConfig) exportPlan(opts ExportOptions, deferredValidations map[stri
 			}
 			tools[ts.ID] = ts
 		case actionspec.PlannedBlock:
+			exportedAddrs[addr] = struct{}{}
+			nodeBlocks = append(nodeBlocks, b)
+		case trapPlannedBlock:
 			exportedAddrs[addr] = struct{}{}
 			nodeBlocks = append(nodeBlocks, b)
 		}
@@ -347,6 +359,15 @@ func (c *SofaConfig) exportNode(
 			Kind:             "action",
 			Dependencies:     deps,
 			Config:           encodeActionConfig(b.ActionConfig(), blockEachValue(b)),
+			Origin:           origin,
+		}, nil
+	case trapPlannedBlock:
+		return plan.NodeSpec{
+			Address:          addr,
+			CanonicalAddress: canonical,
+			Kind:             "trap",
+			Dependencies:     deps,
+			Config:           encodeTrapConfig(b.TrapConfig(), blockEachValue(b)),
 			Origin:           origin,
 		}, nil
 	default:
@@ -927,6 +948,117 @@ func encodeActionConfig(cfg actionspec.ActionConfig, eachVal cty.Value) cty.Valu
 		"config_expr":         cty.StringVal(cfg.ConfigExpr),
 		"each":                eachVal,
 	})
+}
+
+func encodeTrapConfig(cfg trapspec.TrapConfig, eachVal cty.Value) cty.Value {
+	if eachVal == cty.NilVal {
+		eachVal = cty.NullVal(cty.EmptyObject)
+	}
+	promptVal := cfg.Prompt
+	if promptVal == cty.NilVal {
+		promptVal = cty.NullVal(cty.String)
+	}
+	bindSHAVal := cfg.BindSHA
+	if bindSHAVal == cty.NilVal {
+		bindSHAVal = cty.NullVal(cty.String)
+	}
+	artifactsVal := cfg.Artifacts
+	if artifactsVal == cty.NilVal {
+		artifactsVal = cty.NullVal(cty.EmptyObject)
+	}
+	sandboxVal := cfg.Sandbox
+	if sandboxVal == cty.NilVal {
+		sandboxVal = cty.NullVal(cty.EmptyObject)
+	}
+	inputVal := cfg.Input
+	if inputVal == cty.NilVal {
+		inputVal = cty.NullVal(cty.EmptyObject)
+	}
+	sourceVal := cfg.Source
+	if sourceVal == cty.NilVal {
+		sourceVal = cty.NullVal(cty.EmptyObject)
+	}
+	prNumberVal := cfg.PRNumber
+	if prNumberVal == cty.NilVal {
+		prNumberVal = cty.NullVal(cty.Number)
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"address":                   cty.StringVal(cfg.Address),
+		"type":                      cty.StringVal(cfg.Type),
+		"name":                      cty.StringVal(cfg.Name),
+		"timeout_nanoseconds":       optionalDurationPtrVal(cfg.Timeout),
+		"timeout_raw":               cty.StringVal(cfg.TimeoutRaw),
+		"pass_on":                   stringListVal(cfg.PassOn),
+		"reworks":                   encodeTrapReworks(cfg.Reworks),
+		"options":                   encodeTrapOptions(cfg.Options),
+		"prompt":                    promptVal,
+		"prompt_expr":               cty.StringVal(cfg.PromptExpr),
+		"bind_sha":                  bindSHAVal,
+		"bind_sha_expr":             cty.StringVal(cfg.BindSHAExpr),
+		"artifacts":                 artifactsVal,
+		"artifacts_expr":            cty.StringVal(cfg.ArtifactsExpr),
+		"duration_nanoseconds":      optionalDurationPtrVal(cfg.Duration),
+		"duration_raw":              cty.StringVal(cfg.DurationRaw),
+		"tool":                      cty.StringVal(cfg.Tool),
+		"sandbox":                   sandboxVal,
+		"input":                     inputVal,
+		"input_expr":                cty.StringVal(cfg.InputExpr),
+		"env_refs":                  stringMapVal(cfg.EnvRefs),
+		"poll_interval_nanoseconds": optionalDurationPtrVal(cfg.PollInterval),
+		"poll_interval_raw":         cty.StringVal(cfg.PollIntervalRaw),
+		"source":                    sourceVal,
+		"source_expr":               cty.StringVal(cfg.SourceExpr),
+		"pr_number":                 prNumberVal,
+		"pr_number_expr":            cty.StringVal(cfg.PRNumberExpr),
+		"checks_fail_fast":          cty.BoolVal(cfg.ChecksFailFast),
+		"each":                      eachVal,
+	})
+}
+
+func encodeTrapReworks(reworks []trapspec.ReworkConfig) cty.Value {
+	reworkType := cty.Object(map[string]cty.Type{
+		"name":            cty.String,
+		"on":              cty.List(cty.String),
+		"target":          cty.String,
+		"target_raw":      cty.String,
+		"max_reworks":     cty.Number,
+		"max_reworks_set": cty.Bool,
+	})
+	if len(reworks) == 0 {
+		return cty.ListValEmpty(reworkType)
+	}
+	items := make([]cty.Value, len(reworks))
+	for i, rework := range reworks {
+		items[i] = cty.ObjectVal(map[string]cty.Value{
+			"name":            cty.StringVal(rework.Name),
+			"on":              stringListVal(rework.On),
+			"target":          cty.StringVal(rework.Target),
+			"target_raw":      cty.StringVal(rework.TargetRaw),
+			"max_reworks":     cty.NumberIntVal(int64(rework.MaxReworks)),
+			"max_reworks_set": cty.BoolVal(rework.MaxReworksSet),
+		})
+	}
+	return cty.ListVal(items)
+}
+
+func encodeTrapOptions(options []trapspec.TrapOption) cty.Value {
+	optionType := cty.Object(map[string]cty.Type{
+		"id":               cty.String,
+		"label":            cty.String,
+		"require_feedback": cty.Bool,
+	})
+	if len(options) == 0 {
+		return cty.ListValEmpty(optionType)
+	}
+	items := make([]cty.Value, len(options))
+	for i, option := range options {
+		items[i] = cty.ObjectVal(map[string]cty.Value{
+			"id":               cty.StringVal(option.ID),
+			"label":            cty.StringVal(option.Label),
+			"require_feedback": cty.BoolVal(option.RequireFeedback),
+		})
+	}
+	return cty.ListVal(items)
 }
 
 func encodeMergeConfig(cfg mergespec.Config, eachVal cty.Value) cty.Value {
