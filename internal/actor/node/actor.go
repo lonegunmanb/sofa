@@ -662,6 +662,7 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	if state.Dispatch != nil {
 		if req.ClearBaseSHA {
 			state.Dispatch.BaseSHA = ""
+			state.Dispatch.BasedSource = ""
 		}
 		if sha := strings.TrimSpace(req.BaseSHA); sha != "" {
 			state.Dispatch.BaseSHA = sha

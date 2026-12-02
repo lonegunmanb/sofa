@@ -1,12 +1,14 @@
 package run_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -34,18 +36,22 @@ import (
 )
 
 const (
-	shaBase  = "1111111111111111111111111111111111111111"
-	shaW1    = "2222222222222222222222222222222222222222"
-	shaW2    = "3333333333333333333333333333333333333333"
-	shaW3    = "4444444444444444444444444444444444444444"
-	shaMerge = "5555555555555555555555555555555555555555"
-	shaRew   = "6666666666666666666666666666666666666666"
+	shaBase   = "1111111111111111111111111111111111111111"
+	shaW1     = "2222222222222222222222222222222222222222"
+	shaW2     = "3333333333333333333333333333333333333333"
+	shaW3     = "4444444444444444444444444444444444444444"
+	shaMerge  = "5555555555555555555555555555555555555555"
+	shaRew    = "6666666666666666666666666666666666666666"
+	shaMerge2 = "7777777777777777777777777777777777777777"
 )
 
 type memoryStateManager struct {
 	mu        sync.Mutex
 	persisted map[string][]byte
 	staged    map[string]stagedEntry
+	// getHook, when set, observes each successfully decoded reply (including the hydrated pointer the
+	// caller supplied), so tests can prove a record was never mutated in memory.
+	getHook func(stateName string, reply any)
 }
 
 type stagedEntry struct {
@@ -80,17 +86,23 @@ func (m *memoryStateManager) Add(_ context.Context, stateName string, value any)
 func (m *memoryStateManager) Get(_ context.Context, stateName string, reply any) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	var err error
 	if entry, ok := m.staged[stateName]; ok {
 		if entry.remove {
 			return fmt.Errorf("state %q marked for removal", stateName)
 		}
-		return json.Unmarshal(entry.data, reply)
+		err = json.Unmarshal(entry.data, reply)
+	} else {
+		raw, ok := m.persisted[stateName]
+		if !ok {
+			return fmt.Errorf("state %q not found", stateName)
+		}
+		err = json.Unmarshal(raw, reply)
 	}
-	raw, ok := m.persisted[stateName]
-	if !ok {
-		return fmt.Errorf("state %q not found", stateName)
+	if err == nil && m.getHook != nil {
+		m.getHook(stateName, reply)
 	}
-	return json.Unmarshal(raw, reply)
+	return err
 }
 
 func (m *memoryStateManager) Set(_ context.Context, stateName string, value any) error {
@@ -160,6 +172,9 @@ type fakeNodeController struct {
 	mu          sync.Mutex
 	records     map[string]*fakeNodeRecord
 	startStatus node.NodeStatus
+	// onResetForRerun observes RunActor-persisted state at the moment ResetForRerun is called,
+	// i.e. after the cascade reset and before the follow-up Reconcile can re-derive any field.
+	onResetForRerun func(runID, addr string)
 }
 
 func newFakeNodeController() *fakeNodeController {
@@ -237,13 +252,17 @@ func (f *fakeNodeController) AdvanceForRework(_ context.Context, runID, canonica
 
 func (f *fakeNodeController) ResetForRerun(_ context.Context, runID, canonicalNodeAddr string, req *node.ResetForRerunReq) (*node.ResetForRerunResp, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	rec := f.getOrInit(runID, canonicalNodeAddr)
 	rec.epoch++
 	rec.status = node.StatusPending
 	rec.resetCalls = append(rec.resetCalls, *req)
+	epoch, hook := rec.epoch, f.onResetForRerun
+	f.mu.Unlock()
+	if hook != nil {
+		hook(runID, canonicalNodeAddr)
+	}
 	return &node.ResetForRerunResp{
-		Epoch:  rec.epoch,
+		Epoch:  epoch,
 		Status: node.StatusPending,
 	}, nil
 }
@@ -2264,4 +2283,1146 @@ output "integrated" {
 	}
 	require.Equal(t, []string{"worker.b", twoAddr, oneAddr, "worker.a"}, order,
 		"a dynamic_worker element must expand in place, in workers list index order")
+}
+
+// mergeReworkBasepairHCL mirrors the production topology from
+// docs/stage5/bugfix-merge-conflict-retry-ref-alignment.md §4.1: a planning worker feeding both a
+// dynamic_worker fan-out and the incremental merge that consumes that fan-out.
+func mergeReworkBasepairHCL(keys ...string) string {
+	quoted := make([]string, len(keys))
+	for i, k := range keys {
+		quoted[i] = fmt.Sprintf("%q", k)
+	}
+	return fmt.Sprintf(`
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "plan_slices" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Plan slices"
+}
+
+dynamic_worker "implement_slices" {
+  workers = [
+    for k in toset([%s]) : {
+      name          = k
+      upstream      = worker.plan_slices
+      model         = "gpt-5"
+      system_prompt = "Implement ${k}"
+    }
+  ]
+}
+
+merge "integrate" {
+  upstream    = worker.plan_slices
+  sources     = dynamic_worker.implement_slices
+  max_reworks = 3
+}
+`, strings.Join(quoted, ", "))
+}
+
+func loadPersistedRunStateMap(t *testing.T, sm *memoryStateManager) map[string]any {
+	t.Helper()
+	var state map[string]any
+	require.NoError(t, sm.Get(context.Background(), "run_actor_v1", &state))
+	return state
+}
+
+func persistedNodeRecord(t *testing.T, state map[string]any, addr string) map[string]any {
+	t.Helper()
+	nodes, ok := state["nodes"].(map[string]any)
+	require.True(t, ok, "persisted run state must carry nodes")
+	raw, ok := nodes[addr]
+	require.True(t, ok, "persisted run state must carry node %q", addr)
+	rec, ok := raw.(map[string]any)
+	require.True(t, ok)
+	return rec
+}
+
+func patchPersistedRunState(t *testing.T, sm *memoryStateManager, mutate func(state map[string]any)) {
+	t.Helper()
+	state := loadPersistedRunStateMap(t, sm)
+	mutate(state)
+	require.NoError(t, sm.Set(context.Background(), "run_actor_v1", state))
+	require.NoError(t, sm.Save(context.Background()))
+}
+
+// implementInstanceAddr is the canonical address of one dynamic_worker.implement_slices instance.
+func implementInstanceAddr(key string) string {
+	return "dynamic_worker.implement_slices[" + key + "]"
+}
+
+// startMergeReworkRun boots the basepair topology and completes worker.plan_slices so every dynamic
+// instance is dispatched against (planBranch, shaBase).
+func startMergeReworkRun(t *testing.T, h *runHarness, keys ...string) (planBranch string) {
+	t.Helper()
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": mergeReworkBasepairHCL(keys...),
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		Namespace:   "default",
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	planBranch = git.WorkBranchName(h.runID, "worker.plan_slices")
+	h.completeNode(t, "worker.plan_slices", planBranch, shaBase, nil)
+	for _, k := range keys {
+		inst := h.nodeCtrl.snapshot(h.runID, implementInstanceAddr(k))
+		require.NotNil(t, inst.lastReq, "%s must be dispatched after worker.plan_slices succeeds", k)
+		assert.Equal(t, planBranch, inst.lastReq.BasedSource)
+		assert.Equal(t, shaBase, inst.lastReq.BaseSHA)
+	}
+	return planBranch
+}
+
+func deliverMergeSuccess(t *testing.T, h *runHarness, srcAddr string, srcEpoch uint64, targetBranch, latestSHA string) {
+	t.Helper()
+	_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:          h.runID,
+		MergeNodeAddr:  "merge.integrate",
+		MergeEpoch:     1,
+		SourceNodeAddr: srcAddr,
+		SourceEpoch:    srcEpoch,
+		TargetBranch:   targetBranch,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusSucceeded,
+			TargetBranch:    targetBranch,
+			LatestTargetSHA: latestSHA,
+			MergedCommitSHA: latestSHA,
+		},
+	})
+	require.NoError(t, err)
+}
+
+func deliverMergeRework(t *testing.T, h *runHarness, srcAddr string, srcEpoch uint64, targetBranch, latestSHA, failure string) {
+	t.Helper()
+	deliverMergeReworkNotice(t, h, srcAddr, srcEpoch, targetBranch, targetBranch, latestSHA, failure)
+}
+
+// deliverMergeReworkNotice lets a test set the result-level and notification-level target branches
+// independently so the precedence chain is discriminating.
+func deliverMergeReworkNotice(t *testing.T, h *runHarness, srcAddr string, srcEpoch uint64, resultBranch, noticeBranch, latestSHA, failure string) {
+	t.Helper()
+	_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:          h.runID,
+		MergeNodeAddr:  "merge.integrate",
+		MergeEpoch:     1,
+		SourceNodeAddr: srcAddr,
+		SourceEpoch:    srcEpoch,
+		TargetBranch:   noticeBranch,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusReworkSource,
+			TargetBranch:    resultBranch,
+			LatestTargetSHA: latestSHA,
+			FailureReport:   failure,
+		},
+	})
+	require.NoError(t, err)
+}
+
+// prepareConflictRework starts the basepair topology, lets 048b merge cleanly into merge.integrate
+// (advancing it to shaMerge) and completes 048d's first attempt. 048f stays running so the DAG remains
+// open and a rework is re-dispatched instead of hitting Reconcile's terminal guard.
+func prepareConflictRework(t *testing.T, h *runHarness) (planBranch, dAddr, mergeBranch string) {
+	t.Helper()
+	planBranch = startMergeReworkRun(t, h, "048b", "048d", "048f")
+	bAddr := implementInstanceAddr("048b")
+	dAddr = implementInstanceAddr("048d")
+	bBranch := git.WorkBranchName(h.runID, bAddr)
+	dBranch := git.WorkBranchName(h.runID, dAddr)
+	mergeBranch = git.WorkBranchName(h.runID, "merge.integrate")
+	h.completeNode(t, bAddr, bBranch, shaW1, nil)
+	deliverMergeSuccess(t, h, bAddr, 1, mergeBranch, shaMerge)
+	h.completeNode(t, dAddr, dBranch, shaW2, nil)
+	return planBranch, dAddr, mergeBranch
+}
+
+func TestRunActor_MergeConflictReworkPreservesMergeTargetBranchAndBaseSHA(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-basepair")
+
+	startMergeReworkRun(t, h, "048b", "048d")
+
+	bAddr := implementInstanceAddr("048b")
+	dAddr := implementInstanceAddr("048d")
+	bBranch := git.WorkBranchName(h.runID, bAddr)
+	dBranch := git.WorkBranchName(h.runID, dAddr)
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+
+	// 048b merges cleanly first and advances merge.integrate to shaMerge.
+	h.completeNode(t, bAddr, bBranch, shaW1, nil)
+	deliverMergeSuccess(t, h, bAddr, 1, mergeBranch, shaMerge)
+
+	// 048d completes against the original planning branch and then conflicts with the advanced target.
+	h.completeNode(t, dAddr, dBranch, shaW2, nil)
+	deliverMergeRework(t, h, dAddr, 1, mergeBranch, shaMerge, "rebase conflict")
+
+	// OnMergeCandidateResult reconciles synchronously via shouldReconcile, so the epoch-2 re-dispatch
+	// is already observable in the fake NodeController.
+	rec := h.nodeCtrl.snapshot(h.runID, dAddr)
+	require.Equal(t, uint64(2), rec.epoch)
+	require.Len(t, rec.advanceCalls, 1)
+	assert.Equal(t, mergeBranch, rec.advanceCalls[0].BasedSource)
+	assert.Equal(t, shaMerge, rec.advanceCalls[0].BaseSHA)
+
+	require.NotNil(t, rec.lastReq)
+	assert.Equal(t, mergeBranch, rec.lastReq.BasedSource,
+		"re-dispatch must keep the merge target branch, not worker_plan_slices")
+	assert.Equal(t, shaMerge, rec.lastReq.BaseSHA)
+}
+
+func TestRunActor_MergeConflictReworkTwiceKeepsLatestMergeBasePair(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-twice")
+
+	// 048f never completes, keeping the DAG open so Reconcile can dispatch the epoch-3 rework.
+	// Without it the run reaches SUCCEEDED and Reconcile's terminal guard returns before dispatching.
+	// 048e advances the merge target to shaMerge2; every candidate below receives exactly one outcome.
+	startMergeReworkRun(t, h, "048b", "048d", "048e", "048f")
+
+	bAddr := implementInstanceAddr("048b")
+	dAddr := implementInstanceAddr("048d")
+	eAddr := implementInstanceAddr("048e")
+	bBranch := git.WorkBranchName(h.runID, bAddr)
+	dBranch := git.WorkBranchName(h.runID, dAddr)
+	eBranch := git.WorkBranchName(h.runID, eAddr)
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+
+	// Round 1: 048b advances the target, 048d's first candidate conflicts and is reworked to epoch 2.
+	h.completeNode(t, bAddr, bBranch, shaW1, nil)
+	deliverMergeSuccess(t, h, bAddr, 1, mergeBranch, shaMerge)
+	h.completeNode(t, dAddr, dBranch, shaW2, nil)
+	deliverMergeRework(t, h, dAddr, 1, mergeBranch, shaMerge, "rebase conflict")
+
+	// Round 2: 048e is enqueued and merged *before* 048d completes epoch 2, so MergeActor can report
+	// the candidates in enqueue order and no candidate ever reports two outcomes.
+	h.completeNode(t, eAddr, eBranch, shaW3, nil)
+	deliverMergeSuccess(t, h, eAddr, 1, mergeBranch, shaMerge2)
+	h.completeNode(t, dAddr, dBranch, shaRew, nil)
+
+	enqueued := h.mergeCtrl.enqueuedSnapshots()
+	dEpoch1 := enqueueIndexOf(enqueued, dAddr, 1)
+	eEpoch1 := enqueueIndexOf(enqueued, eAddr, 1)
+	dEpoch2 := enqueueIndexOf(enqueued, dAddr, 2)
+	require.NotEqual(t, -1, dEpoch1, "048d epoch 1 must be enqueued")
+	require.NotEqual(t, -1, eEpoch1, "048e epoch 1 must be enqueued")
+	require.NotEqual(t, -1, dEpoch2, "048d epoch 2 must be enqueued")
+	assert.Less(t, dEpoch1, eEpoch1)
+	assert.Less(t, eEpoch1, dEpoch2, "merge outcomes must follow the enqueue (FIFO) order of candidates")
+
+	// Only now does 048d's epoch-2 candidate conflict, against the target 048e advanced to shaMerge2.
+	deliverMergeRework(t, h, dAddr, 2, mergeBranch, shaMerge2, "rebase conflict again")
+
+	rec := h.nodeCtrl.snapshot(h.runID, dAddr)
+	require.Equal(t, uint64(3), rec.epoch)
+	require.Len(t, rec.advanceCalls, 2)
+	assert.Equal(t, mergeBranch, rec.advanceCalls[1].BasedSource)
+	assert.Equal(t, shaMerge2, rec.advanceCalls[1].BaseSHA)
+
+	require.NotNil(t, rec.lastReq)
+	assert.Equal(t, mergeBranch, rec.lastReq.BasedSource)
+	assert.Equal(t, shaMerge2, rec.lastReq.BaseSHA,
+		"epoch-3 dispatch must carry the latest merge SHA, with no bleed-through of shaMerge")
+}
+
+// enqueueIndexOf returns the position of a merge candidate in the controller's enqueue log, or -1.
+func enqueueIndexOf(enqueued []merge.EnqueueCandidateReq, addr string, epoch uint64) int {
+	for i, req := range enqueued {
+		if req.SourceNodeAddr == addr && req.SourceEpoch == epoch {
+			return i
+		}
+	}
+	return -1
+}
+
+// assertReworkPair pins the persisted source pair and the AdvanceForReworkReq to the same pair.
+func assertReworkPair(t *testing.T, h *runHarness, srcAddr, wantBranch, wantSHA string) {
+	t.Helper()
+	state := loadPersistedRunStateMap(t, h.runSM)
+	srcRec := persistedNodeRecord(t, state, srcAddr)
+	assert.Equal(t, wantBranch, srcRec["based_source"], "persisted BasedSource")
+	assert.Equal(t, wantSHA, srcRec["base_sha"], "persisted BaseSHA")
+
+	rec := h.nodeCtrl.snapshot(h.runID, srcAddr)
+	require.Len(t, rec.advanceCalls, 1)
+	assert.Equal(t, wantBranch, rec.advanceCalls[0].BasedSource, "AdvanceForReworkReq.BasedSource")
+	assert.Equal(t, wantSHA, rec.advanceCalls[0].BaseSHA, "AdvanceForReworkReq.BaseSHA")
+	require.NotNil(t, rec.lastReq)
+	assert.Equal(t, wantBranch, rec.lastReq.BasedSource, "re-dispatched BasedSource")
+	assert.Equal(t, wantSHA, rec.lastReq.BaseSHA, "re-dispatched BaseSHA")
+}
+
+// captureDecodedRunStates installs a getHook that snapshots every hydrated run state the actor
+// decodes, so a test can observe a mutation that later code normalises before persistence.
+func captureDecodedRunStates(t *testing.T, sm *memoryStateManager) func() []map[string]any {
+	t.Helper()
+	var raws [][]byte
+	sm.getHook = func(stateName string, reply any) {
+		if stateName != "run_actor_v1" {
+			return
+		}
+		typ := reflect.TypeOf(reply)
+		if typ == nil || typ.Kind() != reflect.Ptr || typ.Elem().Name() != "persistedRunState" {
+			return
+		}
+		raw, err := json.Marshal(reply)
+		if err != nil {
+			return
+		}
+		raws = append(raws, raw)
+	}
+	return func() []map[string]any {
+		out := make([]map[string]any, 0, len(raws))
+		for _, raw := range raws {
+			var snapshot map[string]any
+			if err := json.Unmarshal(raw, &snapshot); err == nil {
+				out = append(out, snapshot)
+			}
+		}
+		return out
+	}
+}
+
+// deliverMergeOutcomeNotice lets a test set result-level and notification-level metadata
+// independently for any outcome, so verbatim non-rework semantics are observable.
+func deliverMergeOutcomeNotice(t *testing.T, h *runHarness, srcAddr string, srcEpoch uint64, status runner.MergeStatus, resultBranch, noticeBranch, latestSHA, mergedSHA, failure string) {
+	t.Helper()
+	_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:          h.runID,
+		MergeNodeAddr:  "merge.integrate",
+		MergeEpoch:     1,
+		SourceNodeAddr: srcAddr,
+		SourceEpoch:    srcEpoch,
+		TargetBranch:   noticeBranch,
+		Result: runner.MergeCandidateResult{
+			Status:          status,
+			TargetBranch:    resultBranch,
+			LatestTargetSHA: latestSHA,
+			MergedCommitSHA: mergedSHA,
+			FailureReport:   failure,
+		},
+	})
+	require.NoError(t, err)
+}
+
+// TestRunActor_MergeSuccessKeepsNotificationMetadataVerbatim pins the pre-slice success path: the
+// result branch wins byte-for-byte, the SHA is not trimmed, and CommitSHA falls back to it unchanged.
+// Reconcile later re-normalises the merge record's TargetBranch/WorkBranch to the effective target, so
+// the verbatim branch write is observed on the decoded post-apply snapshot rather than in the final
+// persisted state.
+func TestRunActor_MergeSuccessKeepsNotificationMetadataVerbatim(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-verbatim-success")
+	startMergeReworkRun(t, h, "048b", "048d")
+	bAddr := implementInstanceAddr("048b")
+	bBranch := git.WorkBranchName(h.runID, bAddr)
+	h.completeNode(t, bAddr, bBranch, shaW1, nil)
+
+	const resultBranch = "refs/heads/result-raw"
+	const noticeBranch = "refs/heads/notice-ignored"
+	paddedSHA := "  " + shaMerge2 + "\t"
+	snapshots := captureDecodedRunStates(t, h.runSM)
+	deliverMergeOutcomeNotice(t, h, bAddr, 1, runner.MergeStatusSucceeded,
+		resultBranch, noticeBranch, paddedSHA, "", "")
+
+	var applied map[string]any
+	for _, snap := range snapshots() {
+		nodes, _ := snap["nodes"].(map[string]any)
+		rec, _ := nodes["merge.integrate"].(map[string]any)
+		if rec != nil && rec["latest_target_sha"] == paddedSHA {
+			applied = rec
+			break // the first post-apply decode predates Reconcile's branch normalisation
+		}
+	}
+	require.NotNil(t, applied, "the actor must decode the post-apply merge record")
+	assert.Equal(t, resultBranch, applied["target_branch"],
+		"Result.TargetBranch must win verbatim over notice.TargetBranch")
+	assert.Equal(t, resultBranch, applied["work_branch"], "WorkBranch mirrors the verbatim branch")
+	assert.Equal(t, paddedSHA, applied["commit_sha"],
+		"CommitSHA must fall back to the untrimmed LatestTargetSHA")
+
+	state := loadPersistedRunStateMap(t, h.runSM)
+	mergeRec := persistedNodeRecord(t, state, "merge.integrate")
+	assert.Equal(t, paddedSHA, mergeRec["latest_target_sha"], "success must not trim the SHA")
+	assert.Equal(t, paddedSHA, mergeRec["commit_sha"])
+	enqueued, _ := mergeRec["enqueued_sources"].(map[string]any)
+	assert.Equal(t, "MERGED", enqueued[bAddr])
+}
+
+// TestRunActor_MergeFailureKeepsNotificationMetadataVerbatim pins the pre-slice default/failure path.
+func TestRunActor_MergeFailureKeepsNotificationMetadataVerbatim(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-verbatim-failure")
+	startMergeReworkRun(t, h, "048b", "048d")
+	bAddr := implementInstanceAddr("048b")
+	bBranch := git.WorkBranchName(h.runID, bAddr)
+	h.completeNode(t, bAddr, bBranch, shaW1, nil)
+
+	const resultBranch = "refs/heads/failure-result"
+	const noticeBranch = "refs/heads/failure-notice-ignored"
+	paddedSHA := " " + shaMerge + "  "
+	deliverMergeOutcomeNotice(t, h, bAddr, 1, runner.MergeStatus("failed"),
+		resultBranch, noticeBranch, paddedSHA, "", "gate failed")
+
+	state := loadPersistedRunStateMap(t, h.runSM)
+	assert.Equal(t, string(run.RunStatusFailed), state["status"])
+	mergeRec := persistedNodeRecord(t, state, "merge.integrate")
+	assert.Equal(t, string(node.StatusFailed), mergeRec["status"])
+	assert.Equal(t, resultBranch, mergeRec["target_branch"], "Result.TargetBranch must win verbatim")
+	assert.Equal(t, resultBranch, mergeRec["work_branch"])
+	assert.Equal(t, paddedSHA, mergeRec["latest_target_sha"], "failure must not trim the SHA")
+}
+
+// TestRunActor_MergeReworkExhaustionKeepsNotificationMetadataVerbatim pins the exhaustion path: the
+// incoming metadata is applied verbatim (pre-slice behaviour) even though no fallback is derived.
+func TestRunActor_MergeReworkExhaustionKeepsNotificationMetadataVerbatim(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-verbatim-exhausted")
+	planBranch := startMergeReworkRun(t, h, "048b", "048d")
+	bAddr := implementInstanceAddr("048b")
+	dAddr := implementInstanceAddr("048d")
+	bBranch := git.WorkBranchName(h.runID, bAddr)
+	dBranch := git.WorkBranchName(h.runID, dAddr)
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+	h.completeNode(t, bAddr, bBranch, shaW1, nil)
+	deliverMergeSuccess(t, h, bAddr, 1, mergeBranch, shaMerge)
+	h.completeNode(t, dAddr, dBranch, shaW2, nil)
+
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		rec := persistedNodeRecord(t, state, "merge.integrate")
+		rec["rework_counts"] = map[string]any{dAddr: float64(3)}
+	})
+
+	const resultBranch = "refs/heads/exhausted-result"
+	const noticeBranch = "refs/heads/exhausted-notice-ignored"
+	paddedSHA := "\t" + shaMerge2 + " "
+	deliverMergeOutcomeNotice(t, h, dAddr, 1, runner.MergeStatusReworkSource,
+		resultBranch, noticeBranch, paddedSHA, "", "conflict")
+
+	state := loadPersistedRunStateMap(t, h.runSM)
+	assert.Equal(t, string(run.RunStatusFailed), state["status"])
+	mergeRec := persistedNodeRecord(t, state, "merge.integrate")
+	assert.Equal(t, resultBranch, mergeRec["target_branch"], "exhaustion must keep the verbatim branch")
+	assert.Equal(t, resultBranch, mergeRec["work_branch"])
+	assert.Equal(t, paddedSHA, mergeRec["latest_target_sha"], "exhaustion must keep the verbatim SHA")
+	assert.Equal(t, float64(4), mergeRec["rework_counts"].(map[string]any)[dAddr])
+
+	srcRec := persistedNodeRecord(t, state, dAddr)
+	assert.Equal(t, planBranch, srcRec["based_source"], "an exhausted rework must not re-pin the source")
+	assert.Equal(t, shaBase, srcRec["base_sha"])
+	rec := h.nodeCtrl.snapshot(h.runID, dAddr)
+	assert.Empty(t, rec.advanceCalls)
+}
+
+// TestRunActor_MergeReworkPrefersResultTargetBranchOverNotificationBranch discriminates the first link
+// of the branch precedence chain: a non-empty Result.TargetBranch must beat notice.TargetBranch.
+func TestRunActor_MergeReworkPrefersResultTargetBranchOverNotificationBranch(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-precedence-result")
+	_, dAddr, _ := prepareConflictRework(t, h)
+
+	const resultBranch = "refs/heads/result-wins"
+	const noticeBranch = "refs/heads/notice-loses"
+	deliverMergeReworkNotice(t, h, dAddr, 1, resultBranch, noticeBranch, shaMerge, "conflict")
+
+	assertReworkPair(t, h, dAddr, resultBranch, shaMerge)
+}
+
+// TestRunActor_MergeReworkFallsBackToNotificationBranchWhenResultBlank discriminates the second link:
+// an empty Result.TargetBranch must fall through to notice.TargetBranch, not the persisted record.
+func TestRunActor_MergeReworkFallsBackToNotificationBranchWhenResultBlank(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-precedence-notice")
+	_, dAddr, _ := prepareConflictRework(t, h)
+
+	const noticeBranch = "refs/heads/notice-wins"
+	deliverMergeReworkNotice(t, h, dAddr, 1, "", noticeBranch, shaMerge, "conflict")
+
+	assertReworkPair(t, h, dAddr, noticeBranch, shaMerge)
+}
+
+// TestRunActor_MergeReworkFallsBackToPersistedBranchWhenNotificationBlank discriminates the third
+// link: with both notification branches empty the persisted merge target_branch must be reused.
+func TestRunActor_MergeReworkFallsBackToPersistedBranchWhenNotificationBlank(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-precedence-persisted")
+	_, dAddr, _ := prepareConflictRework(t, h)
+
+	const persistedBranch = "refs/heads/persisted-wins"
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		rec := persistedNodeRecord(t, state, "merge.integrate")
+		rec["target_branch"] = persistedBranch
+		rec["work_branch"] = persistedBranch
+	})
+
+	deliverMergeReworkNotice(t, h, dAddr, 1, "", "", shaMerge, "conflict")
+
+	assertReworkPair(t, h, dAddr, persistedBranch, shaMerge)
+}
+
+// TestRunActor_MergeReworkWhitespaceOnlyResultBranchFallsThrough pins trimmed-nonblank semantics: a
+// whitespace-only Result.TargetBranch is absent and must not mask notice.TargetBranch.
+func TestRunActor_MergeReworkWhitespaceOnlyResultBranchFallsThrough(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-precedence-ws-branch")
+	_, dAddr, _ := prepareConflictRework(t, h)
+
+	const noticeBranch = "refs/heads/notice-after-whitespace"
+	deliverMergeReworkNotice(t, h, dAddr, 1, "  \t ", noticeBranch, shaMerge, "conflict")
+
+	assertReworkPair(t, h, dAddr, noticeBranch, shaMerge)
+}
+
+// TestRunActor_MergeReworkPrefersResultSHAOverPersisted discriminates the first SHA link: a non-empty
+// Result.LatestTargetSHA must beat the persisted LatestTargetSHA.
+func TestRunActor_MergeReworkPrefersResultSHAOverPersisted(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-precedence-sha-result")
+	_, dAddr, mergeBranch := prepareConflictRework(t, h)
+
+	// shaMerge is the persisted LatestTargetSHA; shaW3 is the fresh notification value.
+	deliverMergeReworkNotice(t, h, dAddr, 1, mergeBranch, mergeBranch, shaW3, "conflict")
+
+	assertReworkPair(t, h, dAddr, mergeBranch, shaW3)
+}
+
+// TestRunActor_MergeReworkWhitespaceOnlyResultSHAFallsBackToPersistedLatest pins trimmed-nonblank
+// semantics for the SHA chain: a whitespace-only Result.LatestTargetSHA must fall through to
+// mRec.LatestTargetSHA, not to mRec.BaseSHA.
+func TestRunActor_MergeReworkWhitespaceOnlyResultSHAFallsBackToPersistedLatest(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-precedence-ws-sha")
+	_, dAddr, mergeBranch := prepareConflictRework(t, h)
+	// Distinct from both the natural persisted LatestTargetSHA (shaMerge) and mRec.BaseSHA (shaBase).
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		rec := persistedNodeRecord(t, state, "merge.integrate")
+		rec["latest_target_sha"] = shaMerge2
+	})
+
+	deliverMergeReworkNotice(t, h, dAddr, 1, mergeBranch, mergeBranch, "  \t ", "conflict")
+
+	assertReworkPair(t, h, dAddr, mergeBranch, shaMerge2)
+}
+
+// TestRunActor_MergeReworkFallsBackToPersistedBaseSHAWhenLatestBlank discriminates the final SHA
+// link: with both notification and persisted latest SHAs blank, mRec.BaseSHA is the base.
+func TestRunActor_MergeReworkFallsBackToPersistedBaseSHAWhenLatestBlank(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-precedence-sha-base")
+	_, dAddr, mergeBranch := prepareConflictRework(t, h)
+
+	state := loadPersistedRunStateMap(t, h.runSM)
+	mergeRec := persistedNodeRecord(t, state, "merge.integrate")
+	naturalBase, ok := mergeRec["base_sha"].(string)
+	require.True(t, ok, "the merge record must have a base SHA to fall back to")
+	require.NotEmpty(t, naturalBase)
+	require.NotEqual(t, shaMerge, naturalBase)
+	require.NotEqual(t, shaMerge2, naturalBase)
+
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		rec := persistedNodeRecord(t, state, "merge.integrate")
+		rec["latest_target_sha"] = ""
+	})
+
+	deliverMergeReworkNotice(t, h, dAddr, 1, mergeBranch, mergeBranch, "", "conflict")
+
+	assertReworkPair(t, h, dAddr, mergeBranch, naturalBase)
+}
+
+func TestRunActor_LegacyPersistedBaseWithoutBasedSourceFallsBackToUpstreamRef(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-legacy")
+
+	planBranch := startMergeReworkRun(t, h, "048b", "048d")
+
+	bAddr := implementInstanceAddr("048b")
+	dAddr := implementInstanceAddr("048d")
+	bBranch := git.WorkBranchName(h.runID, bAddr)
+	dBranch := git.WorkBranchName(h.runID, dAddr)
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+
+	h.completeNode(t, bAddr, bBranch, shaW1, nil)
+	deliverMergeSuccess(t, h, bAddr, 1, mergeBranch, shaMerge)
+	h.completeNode(t, dAddr, dBranch, shaW2, nil)
+	deliverMergeRework(t, h, dAddr, 1, mergeBranch, shaMerge, "rebase conflict")
+
+	// Rewrite the persisted record to the pre-fix shape: the SHA is locked (merge target) but the ref
+	// is missing. Mark it PENDING so the next Reconcile re-dispatches it.
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		rec := persistedNodeRecord(t, state, dAddr)
+		rec["based_source"] = ""
+		require.Equal(t, shaMerge, rec["base_sha"])
+		rec["status"] = string(node.StatusPending)
+	})
+
+	resp, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "test"})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.Empty(t, resp.ErrorMessage)
+	assert.NotContains(t, resp.ErrorMessage, "upstream must resolve to a branch/tag ref or commit SHA")
+
+	rec := h.nodeCtrl.snapshot(h.runID, dAddr)
+	require.NotNil(t, rec.lastReq)
+	assert.Equal(t, shaMerge, rec.lastReq.BaseSHA, "locked base SHA must be preserved")
+	assert.Equal(t, planBranch, rec.lastReq.BasedSource,
+		"missing legacy ref must fall back to the resolved upstream ref")
+}
+
+func TestRunActor_MergeReworkFallsBackToEffectiveTargetBranchWhenTargetBranchBlank(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-blank-target")
+
+	startMergeReworkRun(t, h, "048b", "048d")
+
+	bAddr := implementInstanceAddr("048b")
+	dAddr := implementInstanceAddr("048d")
+	bBranch := git.WorkBranchName(h.runID, bAddr)
+	dBranch := git.WorkBranchName(h.runID, dAddr)
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+
+	h.completeNode(t, bAddr, bBranch, shaW1, nil)
+	deliverMergeSuccess(t, h, bAddr, 1, mergeBranch, shaMerge)
+	h.completeNode(t, dAddr, dBranch, shaW2, nil)
+
+	expectedBranch, _, effErr := merge.EffectiveTargetBranch(h.runID, "merge.integrate", nil)
+	require.NoError(t, effErr)
+
+	// Simulate a persisted merge record that lost target_branch/work_branch.
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		rec := persistedNodeRecord(t, state, "merge.integrate")
+		rec["target_branch"] = ""
+		rec["work_branch"] = ""
+	})
+
+	_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:          h.runID,
+		MergeNodeAddr:  "merge.integrate",
+		MergeEpoch:     1,
+		SourceNodeAddr: dAddr,
+		SourceEpoch:    1,
+		TargetBranch:   "",
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusReworkSource,
+			TargetBranch:    "",
+			LatestTargetSHA: shaMerge,
+			FailureReport:   "rebase conflict",
+		},
+	})
+	require.NoError(t, err)
+
+	state := loadPersistedRunStateMap(t, h.runSM)
+	srcRec := persistedNodeRecord(t, state, dAddr)
+	assert.Equal(t, expectedBranch, srcRec["based_source"], "persisted pair must not be half-written")
+	assert.Equal(t, shaMerge, srcRec["base_sha"])
+	mergeRec := persistedNodeRecord(t, state, "merge.integrate")
+	assert.Equal(t, expectedBranch, mergeRec["target_branch"])
+	assert.Equal(t, expectedBranch, mergeRec["work_branch"])
+
+	rec := h.nodeCtrl.snapshot(h.runID, dAddr)
+	require.Len(t, rec.advanceCalls, 1)
+	assert.Equal(t, expectedBranch, rec.advanceCalls[0].BasedSource)
+	assert.Equal(t, shaMerge, rec.advanceCalls[0].BaseSHA)
+	require.NotNil(t, rec.lastReq)
+	assert.Equal(t, expectedBranch, rec.lastReq.BasedSource)
+	assert.Equal(t, shaMerge, rec.lastReq.BaseSHA)
+}
+
+// persistJSON renders the persisted run state so tests can prove an error path left it byte-identical.
+func persistJSON(t *testing.T, sm *memoryStateManager) string {
+	t.Helper()
+	raw, err := json.Marshal(loadPersistedRunStateMap(t, sm))
+	require.NoError(t, err)
+	return string(raw)
+}
+
+// TestRunActor_MergeReworkFallbackErrorLeavesStateUntouched covers the fallback error path: the target
+// branch is blank everywhere and merge.EffectiveTargetBranch cannot derive one. The handler must return
+// the sentinel error, persist nothing, advance nothing, and leave the dispatched pair as it was.
+func TestRunActor_MergeReworkFallbackErrorLeavesStateUntouched(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-fallback-error")
+
+	planBranch := startMergeReworkRun(t, h, "048b", "048d")
+
+	bAddr := implementInstanceAddr("048b")
+	dAddr := implementInstanceAddr("048d")
+	bBranch := git.WorkBranchName(h.runID, bAddr)
+	dBranch := git.WorkBranchName(h.runID, dAddr)
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+
+	h.completeNode(t, bAddr, bBranch, shaW1, nil)
+	deliverMergeSuccess(t, h, bAddr, 1, mergeBranch, shaMerge)
+	h.completeNode(t, dAddr, dBranch, shaW2, nil)
+
+	// Blank the merge record's target branch and the run id, so EffectiveTargetBranch rejects the
+	// derivation, and seed base_sha so the fallback is actually attempted.
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		state["run_id"] = ""
+		rec := persistedNodeRecord(t, state, "merge.integrate")
+		rec["target_branch"] = ""
+		rec["work_branch"] = ""
+		rec["base_sha"] = shaMerge
+	})
+
+	before := persistJSON(t, h.runSM)
+	// Capture the exact hydrated record objects the actor decodes. Comparing only the persisted bytes
+	// would miss an in-memory metadata write that happens before the early return and is never saved.
+	type decodedProbe struct {
+		ptr    any
+		before []byte
+	}
+	var probes []*decodedProbe
+	h.runSM.getHook = func(stateName string, reply any) {
+		if stateName != "run_actor_v1" {
+			return
+		}
+		typ := reflect.TypeOf(reply)
+		if typ == nil || typ.Kind() != reflect.Ptr || typ.Elem().Name() != "persistedRunState" {
+			return
+		}
+		raw, mErr := json.Marshal(reply)
+		if mErr != nil {
+			return
+		}
+		probes = append(probes, &decodedProbe{ptr: reply, before: raw})
+	}
+	// The notification carries fresh metadata (a newer target SHA) to prove the handler stages it
+	// without writing: any pre-resolution write would show up in the persisted-state comparison below.
+	resp, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:          h.runID,
+		MergeNodeAddr:  "merge.integrate",
+		MergeEpoch:     1,
+		SourceNodeAddr: dAddr,
+		SourceEpoch:    1,
+		TargetBranch:   "",
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusReworkSource,
+			TargetBranch:    "",
+			LatestTargetSHA: shaMerge2,
+			FailureReport:   "rebase conflict",
+		},
+	})
+	require.Error(t, err, "an unresolvable fallback target must surface the resolution error")
+	assert.ErrorIs(t, err, merge.ErrInvalidTarget)
+	assert.Contains(t, err.Error(), "run_id is required")
+	assert.Nil(t, resp)
+
+	require.NotEmpty(t, probes, "the actor must decode the persisted run state to handle the rework")
+	for _, probe := range probes {
+		after, mErr := json.Marshal(probe.ptr)
+		require.NoError(t, mErr)
+		assert.JSONEq(t, string(probe.before), string(after),
+			"a fallback error must leave the decoded run state untouched")
+	}
+
+	assert.Equal(t, before, persistJSON(t, h.runSM), "an error must not persist any mutation")
+	mergeRec := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "merge.integrate")
+	assert.Equal(t, shaMerge, mergeRec["latest_target_sha"],
+		"notification metadata must not be written before the fallback resolves")
+	assert.NotContains(t, mergeRec, "rework_counts", "no budget accounting may be applied on error")
+
+	rec := h.nodeCtrl.snapshot(h.runID, dAddr)
+	assert.Equal(t, uint64(1), rec.epoch)
+	assert.Empty(t, rec.advanceCalls, "no rework may be advanced after a resolution error")
+	require.NotNil(t, rec.lastReq)
+	assert.Equal(t, planBranch, rec.lastReq.BasedSource)
+	assert.Equal(t, shaBase, rec.lastReq.BaseSHA)
+}
+
+// TestRunActor_MergeReworkExhaustedBudgetSkipsTargetFallback pins the ordering guarantee: budget
+// exhaustion is decided before the fallback target is derived, so an exhausted rework never rewrites
+// the merge target branch and never advances the source.
+func TestRunActor_MergeReworkExhaustedBudgetSkipsTargetFallback(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-budget-exhausted")
+
+	planBranch := startMergeReworkRun(t, h, "048b", "048d")
+
+	bAddr := implementInstanceAddr("048b")
+	dAddr := implementInstanceAddr("048d")
+	bBranch := git.WorkBranchName(h.runID, bAddr)
+	dBranch := git.WorkBranchName(h.runID, dAddr)
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+
+	h.completeNode(t, bAddr, bBranch, shaW1, nil)
+	deliverMergeSuccess(t, h, bAddr, 1, mergeBranch, shaMerge)
+	h.completeNode(t, dAddr, dBranch, shaW2, nil)
+
+	// max_reworks = 3 in the topology; one more rework must be rejected as exhausted. The run id is
+	// blanked too, so the fallback identifiers are invalid: exhaustion must win over the derivation.
+	// The notification carries a *fresh* SHA (shaMerge2, distinct from the persisted shaMerge) so the
+	// verbatim exhaustion write is observable.
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		state["run_id"] = ""
+		rec := persistedNodeRecord(t, state, "merge.integrate")
+		rec["target_branch"] = ""
+		rec["work_branch"] = ""
+		rec["rework_counts"] = map[string]any{dAddr: float64(3)}
+	})
+
+	_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:          h.runID,
+		MergeNodeAddr:  "merge.integrate",
+		MergeEpoch:     1,
+		SourceNodeAddr: dAddr,
+		SourceEpoch:    1,
+		TargetBranch:   "",
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusReworkSource,
+			TargetBranch:    "",
+			LatestTargetSHA: shaMerge2,
+			FailureReport:   "rebase conflict",
+		},
+	})
+	require.NoError(t, err, "exhaustion must be decided before the fallback target is derived")
+
+	state := loadPersistedRunStateMap(t, h.runSM)
+	assert.Equal(t, string(run.RunStatusFailed), state["status"])
+	mergeRec := persistedNodeRecord(t, state, "merge.integrate")
+	assert.Equal(t, string(node.StatusFailed), mergeRec["status"])
+	assert.NotContains(t, mergeRec, "target_branch",
+		"exhausted rework must not derive or write the fallback target branch")
+	assert.NotContains(t, mergeRec, "work_branch")
+	assert.Equal(t, shaMerge2, mergeRec["latest_target_sha"],
+		"the fresh notification SHA must still be written verbatim on exhaustion")
+	assert.Equal(t, float64(4), mergeRec["rework_counts"].(map[string]any)[dAddr])
+
+	srcRec := persistedNodeRecord(t, state, dAddr)
+	assert.Equal(t, planBranch, srcRec["based_source"], "exhausted rework must not re-pin the source")
+	assert.Equal(t, shaBase, srcRec["base_sha"])
+
+	rec := h.nodeCtrl.snapshot(h.runID, dAddr)
+	assert.Equal(t, uint64(1), rec.epoch)
+	assert.Empty(t, rec.advanceCalls)
+	require.NotNil(t, rec.lastReq)
+	assert.Equal(t, planBranch, rec.lastReq.BasedSource)
+	assert.Equal(t, shaBase, rec.lastReq.BaseSHA)
+}
+
+// persistedNodeBasePair reads the (base_sha, based_source) pair of a persisted node record.
+// Both JSON fields are omitempty: an absent key means "not pinned". Any present value — including an
+// explicit JSON null — must be a JSON string, so malformed state fails the test instead of being
+// silently coerced to "".
+func persistedNodeBasePair(t *testing.T, h *runHarness, addr string) (string, string) {
+	t.Helper()
+	var state struct {
+		Nodes map[string]map[string]json.RawMessage `json:"nodes"`
+	}
+	require.NoError(t, json.Unmarshal(persistedRunStateRaw(t, h), &state))
+	rec, ok := state.Nodes[addr]
+	require.True(t, ok, "node %s must be persisted", addr)
+	return decodePersistedString(t, rec, addr, "base_sha"), decodePersistedString(t, rec, addr, "based_source")
+}
+
+func decodePersistedString(t *testing.T, rec map[string]json.RawMessage, addr, key string) string {
+	t.Helper()
+	s, err := decodePersistedStringValue(rec, key)
+	require.NoError(t, err, "persisted %s.%s must be a JSON string", addr, key)
+	return s
+}
+
+// decodePersistedStringValue treats an absent key as "not pinned" and rejects any present value that
+// is not a JSON string, including an explicit `null` (which `encoding/json` would otherwise decode
+// into an empty string without error).
+func decodePersistedStringValue(rec map[string]json.RawMessage, key string) (string, error) {
+	raw, ok := rec[key]
+	if !ok || len(raw) == 0 {
+		return "", nil
+	}
+	if string(bytes.TrimSpace(raw)) == "null" {
+		return "", fmt.Errorf("%s must be a JSON string, got null", key)
+	}
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return "", fmt.Errorf("%s must be a JSON string, got %s: %w", key, raw, err)
+	}
+	return s, nil
+}
+
+// TestDecodePersistedStringStrict pins the assertion surface used by both cascade tests: an absent
+// key reads as "not pinned", while any present value that is not a JSON string (explicit `null`,
+// number, boolean, object, array) must be rejected instead of being coerced to "".
+func TestDecodePersistedStringStrict(t *testing.T) {
+	t.Parallel()
+
+	rec := map[string]json.RawMessage{
+		"base_sha":     json.RawMessage(`"1111111111111111111111111111111111111111"`),
+		"based_source": json.RawMessage(`""`),
+	}
+	baseSHA, err := decodePersistedStringValue(rec, "base_sha")
+	require.NoError(t, err)
+	require.Equal(t, "1111111111111111111111111111111111111111", baseSHA)
+
+	basedSource, err := decodePersistedStringValue(rec, "based_source")
+	require.NoError(t, err)
+	require.Empty(t, basedSource, "a present empty string means cleared, not omitted")
+
+	absent, err := decodePersistedStringValue(rec, "merge_epoch")
+	require.NoError(t, err)
+	require.Empty(t, absent, "an absent key means not pinned")
+
+	for _, malformed := range []string{`null`, `0`, `false`, `{}`, `[]`} {
+		_, err := decodePersistedStringValue(map[string]json.RawMessage{"base_sha": json.RawMessage(malformed)}, "base_sha")
+		require.Error(t, err, "a present %s value must be rejected", malformed)
+	}
+}
+
+func TestRunActor_CascadeResetClearsBothBaseSHAAndBasedSource(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-cascade-reset-001")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "upstream" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "U"
+}
+
+worker "downstream" {
+  upstream      = worker.upstream
+  model         = "gpt-5"
+  system_prompt = "D"
+}
+
+merge "integrate" {
+  upstream    = worker.upstream
+  sources     = [worker.downstream]
+  max_reworks = 3
+}
+`,
+	})
+
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	upstreamBranch := git.WorkBranchName(h.runID, "worker.upstream")
+	downstreamBranch := git.WorkBranchName(h.runID, "worker.downstream")
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+
+	h.completeNode(t, "worker.upstream", upstreamBranch, shaW1, nil)
+	h.completeNode(t, "worker.downstream", downstreamBranch, shaW2, nil)
+
+	// Freeze dispatch before planting the merge-conflict pair: the liveness reconcile that follows a
+	// rework notification re-derives BasedSource from the upstream ref, which is exactly the tearing
+	// this slice must not depend on (that is slice 101's dispatch-time concern).
+	_, err = h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Mode: "planned"})
+	require.NoError(t, err)
+
+	// A merge conflict pins the (mergeBranch, shaMerge) pair on the reworked source.
+	_, err = h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:          h.runID,
+		MergeNodeAddr:  "merge.integrate",
+		MergeEpoch:     1,
+		SourceNodeAddr: "worker.downstream",
+		SourceEpoch:    1,
+		TargetBranch:   mergeBranch,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusReworkSource,
+			TargetBranch:    mergeBranch,
+			LatestTargetSHA: shaMerge,
+			FailureReport:   "rebase conflict in shared.txt",
+		},
+	})
+	require.NoError(t, err)
+
+	downstreamBaseBefore, downstreamSourceBefore := persistedNodeBasePair(t, h, "worker.downstream")
+	require.Equal(t, shaMerge, downstreamBaseBefore, "reworked source must hold the merge target base_sha")
+	require.Equal(t, mergeBranch, downstreamSourceBefore, "reworked source must hold the merge target based_source")
+
+	mergeBaseBefore, mergeSourceBefore := persistedNodeBasePair(t, h, "merge.integrate")
+	require.Equal(t, shaW1, mergeBaseBefore, "merge record base_sha must be pinned before the cascade")
+	require.Equal(t, upstreamBranch, mergeSourceBefore, "merge record based_source must be pinned before the cascade")
+
+	targetBaseBefore, targetSourceBefore := persistedNodeBasePair(t, h, "worker.upstream")
+	require.NotEmpty(t, targetBaseBefore, "rerun target must hold a pinned base_sha before the rerun")
+	require.NotEmpty(t, targetSourceBefore, "rerun target must hold a pinned based_source before the rerun")
+
+	// The rerun target is reset with clearBase=false. Read the RunActor-persisted record from the
+	// ResetForRerun RPC: that is after the cascade reset but before the follow-up Reconcile can
+	// re-derive the pair, which would otherwise mask a clear with an identical-looking value.
+	var targetAtReset struct {
+		baseSHA     string
+		basedSource string
+		observed    bool
+	}
+	h.nodeCtrl.onResetForRerun = func(_, addr string) {
+		if addr != "worker.upstream" || targetAtReset.observed {
+			return
+		}
+		targetAtReset.baseSHA, targetAtReset.basedSource = persistedNodeBasePair(t, h, addr)
+		targetAtReset.observed = true
+	}
+
+	rerunResp, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: "worker.upstream", Reason: "test cascade"})
+	require.NoError(t, err)
+	require.True(t, rerunResp.Accepted)
+
+	require.True(t, targetAtReset.observed, "rerun target must be reset through NodeController.ResetForRerun")
+	assert.Equal(t, targetBaseBefore, targetAtReset.baseSHA, "rerun target must keep its pinned base_sha (clearBase=false)")
+	assert.Equal(t, targetSourceBefore, targetAtReset.basedSource, "rerun target must keep its pinned based_source (clearBase=false)")
+
+	targetBaseAfter, targetSourceAfter := persistedNodeBasePair(t, h, "worker.upstream")
+	assert.Equal(t, targetBaseBefore, targetBaseAfter, "rerun target must still hold its pinned base_sha after the rerun")
+	assert.Equal(t, targetSourceBefore, targetSourceAfter, "rerun target must still hold its pinned based_source after the rerun")
+
+	for _, addr := range []string{"worker.downstream", "merge.integrate"} {
+		baseSHA, basedSource := persistedNodeBasePair(t, h, addr)
+		assert.Empty(t, baseSHA, "%s base_sha must be cleared by the cascade reset", addr)
+		assert.Empty(t, basedSource, "%s based_source must be cleared together with base_sha", addr)
+	}
+
+	// The re-dispatched downstream must derive its base from the live upstream, not the stale merge branch.
+	startsBefore := h.nodeCtrl.snapshot(h.runID, "worker.downstream").startCalls
+	const shaUpstream2 = "7777777777777777777777777777777777777777"
+	h.completeNode(t, "worker.upstream", upstreamBranch, shaUpstream2, nil)
+	downstreamAfter := h.nodeCtrl.snapshot(h.runID, "worker.downstream")
+	assert.Equal(t, startsBefore+1, downstreamAfter.startCalls,
+		"worker.downstream must be dispatched exactly once more after its upstream completes")
+	require.NotNil(t, downstreamAfter.lastReq, "worker.downstream must be re-dispatched after its upstream completes")
+	assert.Equal(t, upstreamBranch, downstreamAfter.lastReq.BasedSource)
+	assert.Equal(t, shaUpstream2, downstreamAfter.lastReq.BaseSHA)
+}
+
+func TestRunActor_FallbackCascadeClearsMergeRecordBasePair(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-fallback-cascade-reset-001")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "step1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Step 1"
+}
+
+worker "step2" {
+  upstream      = worker.step1
+  model         = "gpt-5"
+  system_prompt = "Step 2"
+}
+
+worker "step3" {
+  upstream      = worker.step2
+  model         = "gpt-5"
+  system_prompt = "Step 3"
+
+  fallback "rework_step1" {
+    on          = ["qc_exhausted"]
+    target      = worker.step1
+    max_reworks = 1
+  }
+}
+
+merge "integrate" {
+  upstream    = worker.step1
+  sources     = [worker.step2]
+  max_reworks = 3
+}
+`,
+	})
+
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	b1 := git.WorkBranchName(h.runID, "worker.step1")
+	b2 := git.WorkBranchName(h.runID, "worker.step2")
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+
+	h.completeNode(t, "worker.step1", b1, shaW1, nil)
+	h.completeNode(t, "worker.step2", b2, shaW2, nil)
+
+	// Merge step2 cleanly so the merge record carries a non-empty pinned base pair.
+	_, err = h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:          h.runID,
+		MergeNodeAddr:  "merge.integrate",
+		MergeEpoch:     1,
+		SourceNodeAddr: "worker.step2",
+		SourceEpoch:    1,
+		TargetBranch:   mergeBranch,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusSucceeded,
+			TargetBranch:    mergeBranch,
+			LatestTargetSHA: shaMerge,
+			MergedCommitSHA: shaMerge,
+		},
+	})
+	require.NoError(t, err)
+
+	mergeBaseBefore, mergeSourceBefore := persistedNodeBasePair(t, h, "merge.integrate")
+	require.NotEmpty(t, mergeBaseBefore)
+	require.NotEmpty(t, mergeSourceBefore)
+	step2BaseBefore, step2SourceBefore := persistedNodeBasePair(t, h, "worker.step2")
+	require.NotEmpty(t, step2BaseBefore)
+	require.NotEmpty(t, step2SourceBefore)
+
+	step3 := h.nodeCtrl.snapshot(h.runID, "worker.step3")
+	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:    h.runID,
+		NodeAddr: "worker.step3",
+		Epoch:    step3.epoch,
+		Status:   node.StatusFallbackTriggered,
+		Outcome: &runner.NodeOutcome{
+			Status:         runner.StatusFallbackTriggered,
+			FallbackName:   "rework_step1",
+			FallbackTarget: "worker.step1",
+			FallbackReason: "qc_exhausted",
+		},
+		OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+
+	mergeBaseAfter, mergeSourceAfter := persistedNodeBasePair(t, h, "merge.integrate")
+	assert.Empty(t, mergeBaseAfter, "fallback cascade must clear the merge record base_sha")
+	assert.Empty(t, mergeSourceAfter, "fallback cascade must clear the merge record based_source")
+
+	// Downstream workers are reset with clearBase=false: their pinned base pair must survive verbatim.
+	step2BaseAfter, step2SourceAfter := persistedNodeBasePair(t, h, "worker.step2")
+	assert.Equal(t, step2BaseBefore, step2BaseAfter, "clearBase=false must preserve worker base_sha")
+	assert.Equal(t, step2SourceBefore, step2SourceAfter, "clearBase=false must preserve worker based_source")
 }

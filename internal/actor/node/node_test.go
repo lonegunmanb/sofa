@@ -918,6 +918,184 @@ func TestNodeActor_BranchLedgerSyncAndReworkRerun(t *testing.T) {
 	}))
 }
 
+// committedNodeState is the subset of the committed node_actor_v1 document these reset tests
+// assert: the pinned dispatch pair and the execution epoch.
+type committedNodeState struct {
+	Dispatch     *node.DispatchSpec `json:"dispatch"`
+	CurrentEpoch uint64             `json:"current_epoch"`
+}
+
+// readCommittedNodeState decodes one snapshot of the committed (not staged) node_actor_v1 JSON, so
+// a reset that stages state without saving it can never satisfy an assertion.
+func readCommittedNodeState(t *testing.T, rig *testRig) committedNodeState {
+	t.Helper()
+	rig.sm.mu.Lock()
+	raw, ok := rig.sm.persisted["node_actor_v1"]
+	raw = append([]byte(nil), raw...)
+	staged := len(rig.sm.staged)
+	rig.sm.mu.Unlock()
+	require.True(t, ok, "node state must be committed")
+	require.Zero(t, staged, "reset must not leave staged state uncommitted")
+
+	var doc committedNodeState
+	require.NoError(t, json.Unmarshal(raw, &doc))
+	require.NotNil(t, doc.Dispatch)
+	return doc
+}
+
+// readCommittedDispatch returns just the dispatch pair from the committed document.
+func readCommittedDispatch(t *testing.T, rig *testRig) *node.DispatchSpec {
+	t.Helper()
+	return readCommittedNodeState(t, rig).Dispatch
+}
+
+// resetForRerunAndReadCommitted runs ResetForRerun and asserts it performed exactly one state
+// write before returning the committed dispatch pair.
+func resetForRerunAndReadCommitted(t *testing.T, rig *testRig, req *node.ResetForRerunReq) *node.DispatchSpec {
+	t.Helper()
+	savesBefore := rig.sm.SaveCount()
+	_, err := rig.actor.ResetForRerun(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, savesBefore+1, rig.sm.SaveCount(), "ResetForRerun must commit exactly one state write")
+	return readCommittedDispatch(t, rig)
+}
+
+func TestNodeActor_ResetForRerunClearBaseSHAClearsBasedSource(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-reset-basepair"
+	nodeAddr := "worker.feature"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	_, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+
+	mergeBranch := git.WorkBranchName(runID, nodeAddr)
+	rework, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{
+		BaseSHA:     sha2,
+		BasedSource: mergeBranch,
+		Reason:      "merge conflict",
+	})
+	require.NoError(t, err)
+
+	// Precondition: the rework pinned the merge-integration pair at its own epoch.
+	before := readCommittedNodeState(t, rig)
+	require.Equal(t, sha2, before.Dispatch.BaseSHA)
+	require.Equal(t, mergeBranch, before.Dispatch.BasedSource)
+	require.Equal(t, rework.Epoch, before.CurrentEpoch, "rework epoch must be persisted")
+
+	savesBefore := rig.sm.SaveCount()
+	resp, err := rig.actor.ResetForRerun(ctx, &node.ResetForRerunReq{
+		ClearBaseSHA: true,
+		Reason:       "upstream fallback cascade",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, node.StatusPending, resp.Status)
+	assert.Equal(t, savesBefore+1, rig.sm.SaveCount(), "reset must commit exactly one state write")
+	assert.Equal(t, rework.Epoch+1, resp.Epoch, "reset must bump the execution epoch by exactly one")
+
+	after := readCommittedNodeState(t, rig)
+	assert.Equal(t, resp.Epoch, after.CurrentEpoch, "persisted epoch must match the reset response")
+	assert.Empty(t, after.Dispatch.BaseSHA, "ClearBaseSHA must clear the pinned base sha")
+	assert.Empty(t, after.Dispatch.BasedSource, "ClearBaseSHA must clear the pinned base source")
+}
+
+func TestNodeActor_ResetForRerunBasePairPrecedence(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-reset-basepair"
+	nodeAddr := "worker.feature"
+	mergeBranch := git.WorkBranchName(runID, nodeAddr)
+
+	cases := []struct {
+		name       string
+		req        *node.ResetForRerunReq
+		wantSHA    string
+		wantSource string
+	}{
+		{
+			name:       "clear then repin both",
+			req:        &node.ResetForRerunReq{ClearBaseSHA: true, BaseSHA: sha1, BasedSource: "main"},
+			wantSHA:    sha1,
+			wantSource: "main",
+		},
+		{
+			name:       "clear then repin sha only",
+			req:        &node.ResetForRerunReq{ClearBaseSHA: true, BaseSHA: sha1},
+			wantSHA:    sha1,
+			wantSource: "",
+		},
+		{
+			name:       "clear then repin source only",
+			req:        &node.ResetForRerunReq{ClearBaseSHA: true, BasedSource: "release/v1"},
+			wantSHA:    "",
+			wantSource: "release/v1",
+		},
+		{
+			name:       "clear trims padded explicit values",
+			req:        &node.ResetForRerunReq{ClearBaseSHA: true, BaseSHA: "  " + sha1 + "  ", BasedSource: "\tmain "},
+			wantSHA:    sha1,
+			wantSource: "main",
+		},
+		{
+			name:       "clear ignores whitespace only values",
+			req:        &node.ResetForRerunReq{ClearBaseSHA: true, BaseSHA: "   ", BasedSource: "\t\n"},
+			wantSHA:    "",
+			wantSource: "",
+		},
+		{
+			name:       "no clear preserves pair",
+			req:        &node.ResetForRerunReq{Reason: "manual rerun"},
+			wantSHA:    sha2,
+			wantSource: mergeBranch,
+		},
+		{
+			name:       "no clear explicit override both",
+			req:        &node.ResetForRerunReq{BaseSHA: sha1, BasedSource: "main"},
+			wantSHA:    sha1,
+			wantSource: "main",
+		},
+		{
+			name:       "no clear explicit sha only keeps source",
+			req:        &node.ResetForRerunReq{BaseSHA: " " + sha1 + " "},
+			wantSHA:    sha1,
+			wantSource: mergeBranch,
+		},
+		{
+			name:       "no clear explicit source only keeps sha",
+			req:        &node.ResetForRerunReq{BasedSource: "\trelease/v1  "},
+			wantSHA:    sha2,
+			wantSource: "release/v1",
+		},
+		{
+			name:       "no clear whitespace only values keep pair",
+			req:        &node.ResetForRerunReq{BaseSHA: "  ", BasedSource: "\t"},
+			wantSHA:    sha2,
+			wantSource: mergeBranch,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rig := newTestRig(t, runID, nodeAddr)
+			_, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+			require.NoError(t, err)
+			_, err = rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{
+				BaseSHA:     sha2,
+				BasedSource: mergeBranch,
+				Reason:      "merge conflict",
+			})
+			require.NoError(t, err)
+
+			before := readCommittedDispatch(t, rig)
+			require.Equal(t, sha2, before.BaseSHA)
+			require.Equal(t, mergeBranch, before.BasedSource)
+
+			after := resetForRerunAndReadCommitted(t, rig, tc.req)
+			assert.Equal(t, tc.wantSHA, after.BaseSHA)
+			assert.Equal(t, tc.wantSource, after.BasedSource)
+		})
+	}
+}
+
 func TestNodeActor_DispatchSpecImportsAndProviderHeadersJSONRoundTrip(t *testing.T) {
 	importSources := cty.TupleVal([]cty.Value{
 		cty.ObjectVal(map[string]cty.Value{

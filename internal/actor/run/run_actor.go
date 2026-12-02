@@ -1436,6 +1436,44 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	return nil
 }
 
+// resolveWorkerBasePair resolves the (BasedSource, BaseSHA) dispatch pair as a single unit.
+// A BaseSHA already locked by a merge rework (or by persisted state) keeps its paired source and
+// only re-derives the source when the persisted one is empty, so the pair is never torn.
+func resolveWorkerBasePair(
+	rec *nodeStateRecord,
+	mat workerspec.Config,
+	resolveSHA func(basedSource string) (string, error),
+) (string, string, error) {
+	lockedBaseSHA := strings.TrimSpace(rec.BaseSHA)
+	basedSource := ""
+	if lockedBaseSHA != "" {
+		basedSource = strings.TrimSpace(rec.BasedSource)
+	}
+	if basedSource == "" {
+		basedSource = strings.TrimSpace(mat.UpstreamRef)
+	}
+	if basedSource == "" {
+		basedSource = strings.TrimSpace(mat.UpstreamSHA)
+	}
+	if basedSource == "" {
+		return "", "", fmt.Errorf("%s upstream must resolve to a branch/tag ref or commit SHA", rec.CanonicalAddress)
+	}
+
+	baseSHA := lockedBaseSHA
+	if baseSHA == "" {
+		if pinned := strings.TrimSpace(mat.UpstreamSHA); pinned != "" {
+			baseSHA = pinned
+		} else {
+			resolvedSHA, rerr := resolveSHA(basedSource)
+			if rerr != nil {
+				return "", "", rerr
+			}
+			baseSHA = resolvedSHA
+		}
+	}
+	return basedSource, baseSHA, nil
+}
+
 func (a *RunActor) prepareWorkerDispatchLocked(
 	ctx context.Context,
 	st *persistedRunState,
@@ -1449,13 +1487,6 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	mat workerspec.Config,
 	out *[]dispatchNodeAction,
 ) error {
-	basedSource := strings.TrimSpace(mat.UpstreamRef)
-	if basedSource == "" {
-		basedSource = strings.TrimSpace(mat.UpstreamSHA)
-	}
-	if basedSource == "" {
-		return fmt.Errorf("%s upstream must resolve to a branch/tag ref or commit SHA", rec.CanonicalAddress)
-	}
 	repoURL := strings.TrimSpace(mat.SourceURL)
 	if repoURL == "" {
 		repoURL = strings.TrimSpace(mat.UpstreamURL)
@@ -1464,17 +1495,11 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 		repoURL = inferSingleSourceURL(st, currentPlan)
 	}
 
-	var baseSHA string
-	if rec.BaseSHA != "" {
-		baseSHA = rec.BaseSHA
-	} else if pinned := strings.TrimSpace(mat.UpstreamSHA); pinned != "" {
-		baseSHA = pinned
-	} else {
-		resolvedSHA, rerr := a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, basedSource)
-		if rerr != nil {
-			return rerr
-		}
-		baseSHA = resolvedSHA
+	basedSource, baseSHA, pairErr := resolveWorkerBasePair(rec, mat, func(source string) (string, error) {
+		return a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, source)
+	})
+	if pairErr != nil {
+		return pairErr
 	}
 
 	rec.RepoURL = repoURL
@@ -1893,22 +1918,38 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	}
 
 	prevStatus := st.Status
-	if mRec.EnqueuedSources == nil {
-		mRec.EnqueuedSources = make(map[string]string)
+	// Non-rework outcomes keep the pre-slice metadata behaviour verbatim: Result.TargetBranch wins
+	// byte-for-byte, otherwise notice.TargetBranch, and LatestTargetSHA is written as supplied.
+	// Stage the values without touching any record: a branch that cannot resolve its outcome must
+	// return an error with the persisted state byte-identical.
+	noticeBranchRaw := notice.Result.TargetBranch
+	if noticeBranchRaw == "" {
+		noticeBranchRaw = notice.TargetBranch
 	}
-	if notice.Result.LatestTargetSHA != "" {
-		mRec.LatestTargetSHA = notice.Result.LatestTargetSHA
+	noticeLatestSHARaw := notice.Result.LatestTargetSHA
+	// Rework resolution normalises its inputs: a whitespace-only value counts as absent, so a
+	// whitespace-only Result.TargetBranch falls through to notice.TargetBranch.
+	noticeBranch := strings.TrimSpace(notice.Result.TargetBranch)
+	if noticeBranch == "" {
+		noticeBranch = strings.TrimSpace(notice.TargetBranch)
 	}
-	if notice.Result.TargetBranch != "" {
-		mRec.TargetBranch = notice.Result.TargetBranch
-		mRec.WorkBranch = notice.Result.TargetBranch
-	} else if notice.TargetBranch != "" {
-		mRec.TargetBranch = notice.TargetBranch
-		mRec.WorkBranch = notice.TargetBranch
+	noticeLatestSHA := strings.TrimSpace(noticeLatestSHARaw)
+	applyNoticeMetadata := func(targetBranch, latestSHA string) {
+		if mRec.EnqueuedSources == nil {
+			mRec.EnqueuedSources = make(map[string]string)
+		}
+		if latestSHA != "" {
+			mRec.LatestTargetSHA = latestSHA
+		}
+		if targetBranch != "" {
+			mRec.TargetBranch = targetBranch
+			mRec.WorkBranch = targetBranch
+		}
 	}
 
 	switch notice.Result.Status {
 	case runner.MergeStatusSucceeded:
+		applyNoticeMetadata(noticeBranchRaw, noticeLatestSHARaw)
 		mRec.EnqueuedSources[notice.SourceNodeAddr] = "MERGED"
 		if notice.Result.MergedCommitSHA != "" {
 			mRec.CommitSHA = notice.Result.MergedCommitSHA
@@ -1924,12 +1965,40 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 		shouldReconcile = true
 
 	case runner.MergeStatusReworkSource:
-		maxReworks := lookupMergeMaxReworks(loaded.Plan, notice.MergeNodeAddr)
-		if mRec.ReworkCounts == nil {
-			mRec.ReworkCounts = make(map[string]int)
+		// Stage: read the notification and the persisted record only.
+		newBaseSHA := noticeLatestSHA
+		if newBaseSHA == "" {
+			newBaseSHA = strings.TrimSpace(mRec.LatestTargetSHA)
 		}
-		mRec.ReworkCounts[notice.SourceNodeAddr]++
-		if mRec.ReworkCounts[notice.SourceNodeAddr] > maxReworks {
+		if newBaseSHA == "" {
+			newBaseSHA = strings.TrimSpace(mRec.BaseSHA)
+		}
+		// Notification-supplied branch wins, then the persisted one; both are trimmed so a
+		// whitespace-only value counts as absent.
+		targetBranch := noticeBranch
+		if targetBranch == "" {
+			targetBranch = strings.TrimSpace(mRec.TargetBranch)
+		}
+		reason := notice.Result.FailureReport
+		if reason == "" {
+			reason = notice.ErrorMessage
+		}
+
+		maxReworks := lookupMergeMaxReworks(loaded.Plan, notice.MergeNodeAddr)
+		var reworkCount int
+		if mRec.ReworkCounts != nil {
+			reworkCount = mRec.ReworkCounts[notice.SourceNodeAddr]
+		}
+		// Verdict before any derivation: an exhausted rework never derives or writes a fallback
+		// target, it only records the notification metadata and fails the merge as it always did.
+		if reworkCount+1 > maxReworks {
+			// Exhaustion keeps the baseline metadata behaviour (notification-supplied values verbatim)
+			// but never derives or writes a fallback target.
+			applyNoticeMetadata(noticeBranchRaw, noticeLatestSHARaw)
+			if mRec.ReworkCounts == nil {
+				mRec.ReworkCounts = make(map[string]int)
+			}
+			mRec.ReworkCounts[notice.SourceNodeAddr]++
 			mRec.Status = node.StatusFailed
 			mRec.ErrorMessage = fmt.Sprintf("merge rework for %s exceeded max_reworks (%d)", notice.SourceNodeAddr, maxReworks)
 			st.Status = RunStatusFailed
@@ -1937,21 +2006,27 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 			break
 		}
 
+		// Derive the fallback only for an allowed rework; a failure returns before the apply block.
+		derivedTarget := false
+		if targetBranch == "" && newBaseSHA != "" {
+			derived, _, derr := merge.EffectiveTargetBranch(st.RunID, notice.MergeNodeAddr, nil)
+			if derr != nil {
+				a.mu.Unlock()
+				return nil, derr
+			}
+			targetBranch = derived
+			derivedTarget = true
+		}
+
+		applyNoticeMetadata(noticeBranch, noticeLatestSHA)
+		if mRec.ReworkCounts == nil {
+			mRec.ReworkCounts = make(map[string]int)
+		}
+		mRec.ReworkCounts[notice.SourceNodeAddr]++
 		delete(mRec.EnqueuedSources, notice.SourceNodeAddr)
-		newBaseSHA := notice.Result.LatestTargetSHA
-		if newBaseSHA == "" {
-			newBaseSHA = mRec.LatestTargetSHA
-		}
-		if newBaseSHA == "" {
-			newBaseSHA = mRec.BaseSHA
-		}
-		targetBranch := mRec.TargetBranch
-		if targetBranch == "" {
-			targetBranch = notice.TargetBranch
-		}
-		reason := notice.Result.FailureReport
-		if reason == "" {
-			reason = notice.ErrorMessage
+		if derivedTarget {
+			mRec.TargetBranch = targetBranch
+			mRec.WorkBranch = targetBranch
 		}
 		if srcRec != nil {
 			srcRec.Status = node.StatusPending
@@ -1980,6 +2055,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 		shouldReconcile = !st.ManualPaused
 
 	default:
+		applyNoticeMetadata(noticeBranchRaw, noticeLatestSHARaw)
 		errMsg := notice.ErrorMessage
 		if errMsg == "" {
 			errMsg = notice.Result.FailureReport
@@ -3412,10 +3488,17 @@ func anyMergedIntoSharedBranch(st *persistedRunState, addrs []string) bool {
 	return false
 }
 
+// clearBasePair clears the pinned (BasedSource, BaseSHA) pair atomically. The two fields are only
+// meaningful together, so a cascade reset must never leave a stale ref behind for the next dispatch.
+func clearBasePair(rec *nodeStateRecord) {
+	rec.BasedSource = ""
+	rec.BaseSHA = ""
+}
+
 func resetMergeRecordForCascade(rec *nodeStateRecord) {
 	rec.MergeEpoch++
 	rec.Status = node.StatusPending
-	rec.BaseSHA = ""
+	clearBasePair(rec)
 	rec.CommitSHA = ""
 	rec.LatestTargetSHA = ""
 	rec.ExpectedSources = nil
@@ -3449,7 +3532,7 @@ func resetModuleRecordForCascade(rec *nodeStateRecord) {
 func resetWorkerRecordForCascade(rec *nodeStateRecord, clearBase bool) {
 	rec.Status = node.StatusPending
 	if clearBase {
-		rec.BaseSHA = ""
+		clearBasePair(rec)
 	}
 	rec.CommitSHA = ""
 	rec.Result = nil

@@ -638,3 +638,41 @@ func TestCLIAdapter_SquashCommitsSinceBaseIntegration(t *testing.T) {
 	_, _, err = adapter.SquashCommitsSinceBase(ctx, ws, "not-a-sha", headSHA, msg)
 	require.Error(t, err)
 }
+
+// TestCLIAdapter_PrepareWorkspaceMergeConflictRetryRefAlignmentIntegration verifies against a real
+// bare Git remote that when incremental merge advances merge.integrate to mergeSHA (absent from
+// worker.plan_slices), PrepareWorkspace rejects the torn pair (worker_plan_slices, mergeSHA) and
+// succeeds with the aligned pair (merge_integrate, mergeSHA).
+func TestCLIAdapter_PrepareWorkspaceMergeConflictRetryRefAlignmentIntegration(t *testing.T) {
+	ctx := context.Background()
+	bareDir, seedDir, baseSHA := initBareRepoWithBaseCommit(t)
+
+	const runID = "run-rework-it"
+	workerPlanBranch := WorkBranchName(runID, "worker.plan_slices")
+	mergeIntegrateBranch := WorkBranchName(runID, "merge.integrate")
+
+	runTestGit(t, seedDir, "push", bareDir, baseSHA+":refs/heads/"+workerPlanBranch)
+
+	runTestGit(t, seedDir, "checkout", "-b", "merge-advance", baseSHA)
+	require.NoError(t, os.WriteFile(filepath.Join(seedDir, "merged.txt"), []byte("integrated\n"), 0o644))
+	runTestGit(t, seedDir, "add", "merged.txt")
+	runTestGit(t, seedDir, "commit", "-m", "incremental merge commit")
+	mergeSHA := runTestGit(t, seedDir, "rev-parse", "HEAD")
+	runTestGit(t, seedDir, "push", bareDir, "HEAD:refs/heads/"+mergeIntegrateBranch)
+
+	ledger := NewLedger(SourceRef{URL: bareDir, Branch: "main"})
+	adapter := NewCLIAdapter(CLIAdapterOptions{Ledger: ledger})
+
+	tornWs := filepath.Join(t.TempDir(), "torn-ws")
+	err := adapter.PrepareWorkspace(ctx, bareDir, workerPlanBranch, mergeSHA, tornWs, AuthConfig{})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "is not a valid commit in fetched branch")
+
+	alignedWs := filepath.Join(t.TempDir(), "aligned-ws")
+	require.NoError(t, adapter.PrepareWorkspace(ctx, bareDir, mergeIntegrateBranch, mergeSHA, alignedWs, AuthConfig{}))
+
+	headSHA, err := adapter.HeadSHA(ctx, alignedWs)
+	require.NoError(t, err)
+	require.Equal(t, mergeSHA, headSHA)
+	require.FileExists(t, filepath.Join(alignedWs, "merged.txt"))
+}
