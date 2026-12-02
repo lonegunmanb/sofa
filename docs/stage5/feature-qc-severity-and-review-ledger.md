@@ -69,7 +69,13 @@
   - description 明确说明：`blocker` 仅用于真实工程缺陷（逻辑/契约 bug、安全/隔离不变量违背、缺失测试、门禁失败、越界修改）；风格建议、文档行文细节请标为 `suggestion`（不会阻塞 `pass`）。
 - 更新 `ToolSofaQCSubmitVerdict` 的工具描述：`'pass' when 0 open blocker issues remain (open suggestions do not block pass), or 'revise' when >=1 open blocker issues exist`。
 
-### 2.3 `internal/worker/spec/qc.go` & `object_decode.go` & `deferred.go` & `internal/planner/export.go`
+### 2.3 `internal/worker/runner/worker_runner.go` — 恢复 Epoch 自动注入未关闭 QC Issues（关闭 GitHub Issue #5）
+- 在 `WorkerRunner.Run`（[worker_runner.go](../../internal/worker/runner/worker_runner.go#L309-L319)）调用 `qcLedger.Restore(snapBytes)` 成功后：
+  - 检查 `openBlockers := qcLedger.OpenBlockerIssuesSnapshot()`（以及 `openAll := qcLedger.OpenIssuesSnapshot()`）：
+    - 当存在 `>= 1` 条未关闭的 `blocker` 时，自动将格式化后的未关闭 QC 意见与评审历史（`qcLedger.FormatHistoryForPrompt()` / `formatQCRevisePrompt`）追加注入到恢复后首轮 Work 的初始 `turnPrompt` 中，使 Worker 在 `sofa resume` 后的 Attempt 1 立即可见全部未关闭 `blocker`（含 `id`、`severity`、`criterion`、`code`、`path`、`message`、`evidence`、`repair_hint`），无需人工 `sofa interject` 或白白多烧一轮 QC；
+    - 当无未关闭 `blocker`（空账本、已全部 resolved、或仅剩非阻塞 `suggestion`）时，**不注入**多余的 QC 返工提示，保持原始 `initialPrompt` 不变。
+
+### 2.4 `internal/worker/spec/qc.go` & `object_decode.go` & `deferred.go` & `internal/planner/export.go`
 - 新增常量：`DefaultMaxQCNegotiationRounds = 10`；
 - `QCConfig` 新增字段：`MaxQCNegotiationRounds int`；
 - `qc {}` 块允许属性表与 `dynamic_worker` 对象式 `qc = { ... }` 解码中新增 `max_qc_negotiation_rounds`（可选整数，省略/`null` 默认 `10`；允许 `0` 表示禁用协商直通旧返工流，负数或非整数/未知值在 Plan 期报错！）；
@@ -89,6 +95,8 @@
 | `internal/worker/spec/object_decode.go` / `object_source.go` / `deferred.go` | 对象式 `qc` 与延迟渲染支持 `max_qc_negotiation_rounds` |
 | `internal/planner/export.go` | `.sofaplan` 导出 `max_qc_negotiation_rounds` |
 | `internal/worker/spec/worker_test.go` & `dynamic_test.go` | `max_qc_negotiation_rounds` 默认值、合法值、`0` 禁用与非法值拦截测试 |
+| `internal/worker/runner/worker_runner.go` | `qcLedger.Restore` 后若存在未关闭 `blocker`，自动注入恢复后的首轮 Work 提示词（关闭 Issue #5）；无未关闭 `blocker` 时不注入 |
+| `internal/worker/runner/runner_test.go` | 新增回归单测：验证带未关闭 `blocker` 快照恢复时首轮 Work 提示词包含该 issue，空/已关闭/仅 `suggestion` 快照不注入返工提示 |
 | `docs/hcl-contract.md` | 文档化 `qc.max_qc_negotiation_rounds`（默认 `10`）与 `blocker`/`suggestion` 分级语义 |
 
 ---
@@ -105,6 +113,9 @@
    - 反序列化不含 `severity` 字段的旧 JSON 快照，自动补全 `Severity == "blocker"`；
    - `FormatHistoryForPrompt()` 稳定输出全部历轮记录与协商轨迹。
 4. **HCL Schema**：`max_qc_negotiation_rounds` 省略时默认 `10`、`= 0` 合法、`= -1` / `"ten"` / `1.5` 报错；`dynamic_worker` 对象式 `qc` 往返 `.sofaplan` 保持一致。
+5. **恢复注入回归测试（GitHub Issue #5，`internal/worker/runner/runner_test.go`）**：
+   - 预置持久化 `QCLedgerSnapshot` 含 1 条未关闭 `blocker`（`QC-001`）→ `WorkerRunner.Run` 在恢复 epoch 的 Attempt 1 收到的首轮 `Prompt` 自动包含 `QC-001` 详情与历史评审记录；
+   - 预置空快照、全部已 `Resolved` 快照、或仅含 `suggestion` 的快照 → 首轮 `Prompt` 与原始 `initialPrompt` 一致，不注入多余 QC 返工文案。
 
 ---
 
