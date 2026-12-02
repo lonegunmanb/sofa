@@ -21,6 +21,8 @@ import (
 const (
 	DefaultMaxProtocolAttempts = 10
 	DefaultCheckpointRounds    = 5
+	DefaultCheckpointToolCalls = 50
+	DefaultCheckpointInterval  = 20 * time.Minute
 	DefaultPermission          = "approve_all"
 )
 
@@ -72,6 +74,8 @@ type Config struct {
 	WritablePaths       []string
 	HumanApproval       string
 	CheckpointRounds    int
+	CheckpointToolCalls int
+	CheckpointInterval  time.Duration
 	Permission          string
 	MaxProtocolAttempts int
 	Timeout             *time.Duration
@@ -145,31 +149,33 @@ type WorkerBlock struct {
 
 var (
 	workerAttributes = map[string]struct{}{
-		"upstream":                {},
-		"sandbox":                 {},
-		"harness":                 {},
-		"model_provider":          {},
-		"model":                   {},
-		"profile":                 {},
-		"reasoning_effort":        {},
-		"system_prompt":           {},
-		"prompt":                  {},
-		"writable_paths":          {},
-		"human_approval":          {},
-		"checkpoint_every_rounds": {},
-		"permission":              {},
-		"max_protocol_attempts":   {},
-		"timeout":                 {},
-		"tool_ids":                {},
-		"mcp_tool_ids":            {},
-		"mcp_resource_ids":        {},
-		"terminate_tool_id":       {},
-		"tool_call_quota":         {},
-		"allowed_tools":           {},
-		"disallowed_tools":        {},
-		"skill_directories":       {},
-		"skills":                  {},
-		"disabled_skills":         {},
+		"upstream":                    {},
+		"sandbox":                     {},
+		"harness":                     {},
+		"model_provider":              {},
+		"model":                       {},
+		"profile":                     {},
+		"reasoning_effort":            {},
+		"system_prompt":               {},
+		"prompt":                      {},
+		"writable_paths":              {},
+		"human_approval":              {},
+		"checkpoint_every_rounds":     {},
+		"checkpoint_every_tool_calls": {},
+		"checkpoint_interval":         {},
+		"permission":                  {},
+		"max_protocol_attempts":       {},
+		"timeout":                     {},
+		"tool_ids":                    {},
+		"mcp_tool_ids":                {},
+		"mcp_resource_ids":            {},
+		"terminate_tool_id":           {},
+		"tool_call_quota":             {},
+		"allowed_tools":               {},
+		"disallowed_tools":            {},
+		"skill_directories":           {},
+		"skills":                      {},
+		"disabled_skills":             {},
 	}
 	workerNestedBlockTypes = map[string]struct{}{
 		"artifact":        {},
@@ -997,6 +1003,17 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 		return fail("%s checkpoint_every_rounds must be positive", scope)
 	}
 
+	if w.planned.CheckpointToolCalls, err = optionalWholeInt(block, ctx, "checkpoint_every_tool_calls", DefaultCheckpointToolCalls, scope); err != nil {
+		return err
+	}
+	if w.planned.CheckpointToolCalls <= 0 {
+		return fail("%s checkpoint_every_tool_calls must be positive", scope)
+	}
+
+	if w.planned.CheckpointInterval, err = optionalPositiveDuration(block, ctx, "checkpoint_interval", DefaultCheckpointInterval, scope); err != nil {
+		return err
+	}
+
 	if perm, set, err := optionalKnownString(block, ctx, "permission", scope); err != nil {
 		return err
 	} else if set {
@@ -1575,6 +1592,21 @@ func optionalSecondsPtr(block *golden.HclBlock, ctx *hcl.EvalContext, name, scop
 	}
 	d := time.Duration(*val) * time.Second
 	return &d, true, nil
+}
+
+func optionalPositiveDuration(block *golden.HclBlock, ctx *hcl.EvalContext, name string, defaultValue time.Duration, scope string) (time.Duration, error) {
+	raw, set, err := optionalKnownString(block, ctx, name, scope)
+	if err != nil {
+		return 0, err
+	}
+	if !set {
+		return defaultValue, nil
+	}
+	parsed, err := time.ParseDuration(raw)
+	if err != nil || parsed <= 0 {
+		return 0, fail("%s %s must be a positive duration", scope, name)
+	}
+	return parsed, nil
 }
 
 func ctyToWholeInt(unmarked cty.Value, field string) (int, error) {

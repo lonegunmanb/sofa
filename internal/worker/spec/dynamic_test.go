@@ -3,6 +3,7 @@ package spec
 import (
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
@@ -157,6 +158,22 @@ dynamic_worker "implement" {
 	require.NoError(t, err)
 	require.Nil(t, d.DynamicWorkerConfig().Parallelism)
 	require.NoError(t, d.ExecuteDuringPlan())
+}
+
+func TestDynamicWorkerCheckpointThresholdsDecode(t *testing.T) {
+	src := fmt.Sprintf(`
+dynamic_worker "implement" {
+  workers = [%s]
+}
+`, workerElement("only", `
+      checkpoint_every_tool_calls = 73
+      checkpoint_interval        = "7m"`))
+	d, err := decodeDynamicWorkerHCL(t, src, nil)
+	require.NoError(t, err)
+	require.Len(t, d.DynamicWorkerConfig().Items, 1)
+	cfg := d.DynamicWorkerConfig().Items[0].Config
+	require.Equal(t, 73, cfg.CheckpointToolCalls)
+	require.Equal(t, 7*time.Minute, cfg.CheckpointInterval)
 }
 
 func TestDynamicWorkerEmptyList(t *testing.T) {

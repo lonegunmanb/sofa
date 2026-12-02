@@ -57,6 +57,9 @@ type GateControllerConfig struct {
 	Hooks                 ControlHooks
 	Quota                 *QuotaTracker
 	CheckpointEveryRounds int
+	CheckpointToolCalls   int
+	CheckpointInterval    time.Duration
+	Now                   func() time.Time
 	WritablePaths         []string
 	OnActivity            func()
 }
@@ -71,20 +74,25 @@ type GateController struct {
 	hooks                 ControlHooks
 	quota                 *QuotaTracker
 	checkpointEveryRounds int
+	checkpointToolCalls   int
+	checkpointInterval    time.Duration
+	now                   func() time.Time
 	writablePaths         []string
 	onActivity            func()
 
-	mu                    sync.Mutex
-	activeHostTools       int
-	hostIdleCh            chan struct{}
-	lastActivityUnixNano  int64
-	mustPauseForHuman     bool
-	checkpointPending     bool
-	roundsSinceCheckpoint int
-	roundComplete         bool
-	hasOutcome            bool
-	outcome               PhaseOutcome
-	diaries               []DiaryInput
+	mu                           sync.Mutex
+	activeHostTools              int
+	hostIdleCh                   chan struct{}
+	lastActivityUnixNano         int64
+	mustPauseForHuman            bool
+	checkpointPending            bool
+	roundsSinceCheckpoint        int
+	businessToolsSinceCheckpoint int
+	lastCheckpointAt             time.Time
+	roundComplete                bool
+	hasOutcome                   bool
+	outcome                      PhaseOutcome
+	diaries                      []DiaryInput
 
 	turnBusinessTools    int
 	turnCheckpointCalls  int
@@ -100,16 +108,25 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 	if hooks == nil {
 		hooks = NoopControlHooks{}
 	}
+	now := cfg.Now
+	if now == nil {
+		now = time.Now
+	}
+	initialNow := now()
 	idle := make(chan struct{})
 	close(idle)
 	return &GateController{
 		hooks:                 hooks,
 		quota:                 cfg.Quota,
 		checkpointEveryRounds: cfg.CheckpointEveryRounds,
+		checkpointToolCalls:   cfg.CheckpointToolCalls,
+		checkpointInterval:    cfg.CheckpointInterval,
+		now:                   now,
 		writablePaths:         slices.Clone(cfg.WritablePaths),
 		onActivity:            cfg.OnActivity,
 		hostIdleCh:            idle,
-		lastActivityUnixNano:  time.Now().UnixNano(),
+		lastActivityUnixNano:  initialNow.UnixNano(),
+		lastCheckpointAt:      initialNow,
 		inFlightNonHost:       make(map[string]nonHostReservation),
 		anonByTool:            make(map[string]int),
 	}
@@ -118,7 +135,7 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 // TouchActivity refreshes the activity timestamp and triggers optional watchdog heartbeat callback.
 func (g *GateController) TouchActivity() {
 	g.mu.Lock()
-	g.lastActivityUnixNano = time.Now().UnixNano()
+	g.lastActivityUnixNano = g.now().UnixNano()
 	cb := g.onActivity
 	g.mu.Unlock()
 	if cb != nil {
@@ -193,7 +210,7 @@ func (g *GateController) enterHostToolCallLocked() {
 		g.hostIdleCh = make(chan struct{})
 	}
 	g.activeHostTools++
-	g.lastActivityUnixNano = time.Now().UnixNano()
+	g.lastActivityUnixNano = g.now().UnixNano()
 }
 
 func (g *GateController) leaveHostToolCallLocked() {
@@ -201,7 +218,7 @@ func (g *GateController) leaveHostToolCallLocked() {
 		return
 	}
 	g.activeHostTools--
-	g.lastActivityUnixNano = time.Now().UnixNano()
+	g.lastActivityUnixNano = g.now().UnixNano()
 	if g.activeHostTools == 0 {
 		close(g.hostIdleCh)
 	}
@@ -244,7 +261,7 @@ func (g *GateController) BeginTurn() {
 	g.turnBusinessTools = 0
 	g.turnCheckpointCalls = 0
 	g.turnRejectedHandoffs = 0
-	g.lastActivityUnixNano = time.Now().UnixNano()
+	g.lastActivityUnixNano = g.now().UnixNano()
 	g.mu.Unlock()
 }
 
@@ -260,10 +277,11 @@ func (g *GateController) EndTurn() TurnAccounting {
 	}
 	if !g.roundComplete && g.turnBusinessTools > 0 {
 		g.roundsSinceCheckpoint++
-		if g.checkpointEveryRounds > 0 && g.roundsSinceCheckpoint >= g.checkpointEveryRounds {
+		if g.usesLegacyRoundThresholdLocked() && g.roundsSinceCheckpoint >= g.checkpointEveryRounds {
 			g.checkpointPending = true
 		}
 	}
+	g.checkCheckpointDueLocked(g.now())
 	return acc
 }
 
@@ -353,7 +371,8 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 	}
 
 	// Gate 2: checkpointPending locks all non-checkpoint tools.
-	if g.checkpointPending {
+	g.checkCheckpointDueLocked(g.now())
+	if g.checkpointPending && input.ToolName != ToolSofaCheckpoint {
 		return runtime.PreToolUseOutput{
 			Allow:             false,
 			DenyReason:        "checkpoint required: call sofa_checkpoint with a structured diary entry before continuing",
@@ -392,11 +411,8 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 	} else {
 		g.anonByTool[input.ToolName]++
 	}
-	g.lastActivityUnixNano = time.Now().UnixNano()
-	g.turnBusinessTools++
-	if g.checkpointEveryRounds > 0 && g.turnBusinessTools > g.checkpointEveryRounds*4 {
-		g.checkpointPending = true
-	}
+	g.lastActivityUnixNano = g.now().UnixNano()
+	g.recordBusinessToolCallLocked()
 
 	return runtime.PreToolUseOutput{
 		Allow:             true,
@@ -480,6 +496,7 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 		}
 
 		// Gate 2: checkpointPending blocks all host tools except sofa_checkpoint.
+		g.checkCheckpointDueLocked(g.now())
 		if g.checkpointPending && kind != HostToolCheckpoint {
 			g.mu.Unlock()
 			return gateDenyFailure(appendContext("checkpoint required: call sofa_checkpoint with a structured diary entry before continuing", interjectionCtx)), nil
@@ -522,10 +539,7 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 
 		if kind == HostToolBusiness || kind == HostToolReadOnly {
 			g.mu.Lock()
-			g.turnBusinessTools++
-			if g.checkpointEveryRounds > 0 && g.turnBusinessTools > g.checkpointEveryRounds*4 {
-				g.checkpointPending = true
-			}
+			g.recordBusinessToolCallLocked()
 			g.mu.Unlock()
 		}
 
@@ -546,10 +560,39 @@ func (g *GateController) completeCheckpoint(diary DiaryInput) {
 	g.mu.Lock()
 	g.checkpointPending = false
 	g.roundsSinceCheckpoint = 0
+	g.businessToolsSinceCheckpoint = 0
+	g.lastCheckpointAt = g.now()
 	g.turnBusinessTools = 0
 	g.turnCheckpointCalls++
 	g.diaries = append(g.diaries, diary)
 	g.mu.Unlock()
+}
+
+func (g *GateController) usesLegacyRoundThresholdLocked() bool {
+	return g.checkpointToolCalls == 0 && g.checkpointInterval == 0 && g.checkpointEveryRounds > 0
+}
+
+func (g *GateController) checkCheckpointDueLocked(now time.Time) {
+	if g.checkpointToolCalls > 0 && g.businessToolsSinceCheckpoint >= g.checkpointToolCalls {
+		g.checkpointPending = true
+	}
+	if g.checkpointInterval > 0 && now.Sub(g.lastCheckpointAt) >= g.checkpointInterval {
+		g.checkpointPending = true
+	}
+}
+
+func (g *GateController) recordBusinessToolCallLocked() {
+	g.turnBusinessTools++
+	if g.usesLegacyRoundThresholdLocked() {
+		if g.turnBusinessTools > g.checkpointEveryRounds*4 {
+			g.checkpointPending = true
+		}
+		return
+	}
+	if g.checkpointToolCalls > 0 || g.checkpointInterval > 0 {
+		g.businessToolsSinceCheckpoint++
+		g.checkCheckpointDueLocked(g.now())
+	}
 }
 
 func (g *GateController) completeRound(outcome PhaseOutcome) {

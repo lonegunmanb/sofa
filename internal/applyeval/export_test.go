@@ -1,0 +1,3 @@
+package applyeval
+
+var DecodeWorkerConfigFromDeferredObjectForTest = decodeWorkerConfigFromDeferredObject

@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/config"
@@ -1886,6 +1888,170 @@ dynamic_worker "fan" {
 			assert.Equal(t, tc.dynamicArtifactPath, instanceCfg.Artifacts["report"].ArtifactPath(tc.host))
 			require.Contains(t, instanceCfg.Imports, "in")
 			assert.Equal(t, tc.importsPath, instanceCfg.Imports["in"].ImportPath(tc.host))
+		})
+	}
+}
+
+func TestWorkerCheckpointThresholdsSurvivePlanArchiveLoad(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	archivePath := filepath.Join(t.TempDir(), "checkpoint-thresholds.sofaplan")
+	extractDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "checkpointed" {
+  upstream                    = source.project
+  model                       = "gpt-5"
+  system_prompt               = "Keep checkpoint state."
+  checkpoint_every_tool_calls = 75
+  checkpoint_interval         = "90s"
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+	require.NoError(t, plan.SaveArchive(archivePath, planned, plan.ArchiveSource{ConfigDir: rootDir}))
+	loaded, err := plan.LoadArchive(archivePath, extractDir, plan.LoadArchiveOptions{})
+	require.NoError(t, err)
+
+	cfg, err := applyeval.EvalReadyWorker(
+		&hcl.EvalContext{},
+		nodeByAddress(t, loaded.Plan, "worker.checkpointed"),
+		applyeval.WithPlan(loaded.Plan),
+	)
+	require.NoError(t, err)
+	require.Equal(t, 75, cfg.CheckpointToolCalls)
+	require.Equal(t, 90*time.Second, cfg.CheckpointInterval)
+}
+
+func TestDeferredWorkerObjectCheckpointThresholdsValidation(t *testing.T) {
+	t.Parallel()
+
+	planned := workerspec.Config{
+		CheckpointToolCalls: workerspec.DefaultCheckpointToolCalls,
+		CheckpointInterval:  workerspec.DefaultCheckpointInterval,
+	}
+	tests := []struct {
+		name        string
+		calls       int64
+		interval    string
+		wantErrPart string
+	}{
+		{name: "valid", calls: 37, interval: "13m"},
+		{name: "zero calls", calls: 0, interval: "13m", wantErrPart: "checkpoint_every_tool_calls must be positive"},
+		{name: "negative calls", calls: -1, interval: "13m", wantErrPart: "checkpoint_every_tool_calls must be positive"},
+		{name: "zero interval", calls: 37, interval: "0s", wantErrPart: "checkpoint_interval must be a positive duration"},
+		{name: "negative interval", calls: 37, interval: "-5m", wantErrPart: "checkpoint_interval must be a positive duration"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			value := cty.ObjectVal(map[string]cty.Value{
+				"checkpoint_every_tool_calls": cty.NumberIntVal(tc.calls),
+				"checkpoint_interval":         cty.StringVal(tc.interval),
+			})
+			cfg, err := applyeval.DecodeWorkerConfigFromDeferredObjectForTest(
+				value,
+				planned,
+				"dynamic_worker.fanout[item]",
+			)
+			if tc.wantErrPart != "" {
+				require.ErrorContains(t, err, tc.wantErrPart)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, int(tc.calls), cfg.CheckpointToolCalls)
+			require.Equal(t, 13*time.Minute, cfg.CheckpointInterval)
+		})
+	}
+}
+
+func TestDelayedDynamicWorkerCheckpointThresholdsValidation(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "seed" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Seed"
+}
+
+dynamic_worker "fanout" {
+  workers = [
+    for item in jsondecodewithtype(worker.seed.work_branch, list(object({ calls = number, interval = string }))) : {
+      name                        = "item"
+      upstream                    = worker.seed
+      model                       = "gpt-5"
+      system_prompt               = "Delayed item"
+      checkpoint_every_tool_calls = item.calls
+      checkpoint_interval         = item.interval
+    }
+  ]
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+	tests := []struct {
+		name        string
+		workBranch  string
+		wantErrPart string
+	}{
+		{name: "valid", workBranch: `[{"calls":37,"interval":"13m"}]`},
+		{name: "zero calls", workBranch: `[{"calls":0,"interval":"13m"}]`, wantErrPart: "checkpoint_every_tool_calls must be positive"},
+		{name: "negative calls", workBranch: `[{"calls":-1,"interval":"13m"}]`, wantErrPart: "checkpoint_every_tool_calls must be positive"},
+		{name: "zero interval", workBranch: `[{"calls":37,"interval":"0s"}]`, wantErrPart: "checkpoint_interval must be a positive duration"},
+		{name: "negative interval", workBranch: `[{"calls":37,"interval":"-5m"}]`, wantErrPart: "checkpoint_interval must be a positive duration"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			state := applyeval.RuntimeState{
+				Workers: map[string]applyeval.WorkerRuntimeResult{
+					"worker.seed": {
+						WorkBranch: tc.workBranch,
+						CommitSHA:  "1111111111111111111111111111111111111111",
+					},
+				},
+			}
+			ctx, err := applyeval.BuildEvalContext(planned, state)
+			require.NoError(t, err)
+
+			items, err := applyeval.EvalDynamicWorkerList(
+				ctx,
+				nodeByAddress(t, planned, "dynamic_worker.fanout"),
+				workerspec.ResolveInheritedWorkerDefaults(ctx),
+				applyeval.WithPlan(planned),
+			)
+			if tc.wantErrPart != "" {
+				require.ErrorContains(t, err, tc.wantErrPart)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			require.Equal(t, 37, items[0].Config.CheckpointToolCalls)
+			require.Equal(t, 13*time.Minute, items[0].Config.CheckpointInterval)
 		})
 	}
 }

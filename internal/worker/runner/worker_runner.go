@@ -1201,6 +1201,8 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		MCPResources:          p.MCPResources,
 		WritablePaths:         p.Req.Worker.WritablePaths,
 		CheckpointEveryRounds: p.Req.Worker.CheckpointRounds,
+		CheckpointToolCalls:   checkpointToolCallsOrDefault(p.Req.Worker.CheckpointToolCalls),
+		CheckpointInterval:    checkpointIntervalOrDefault(p.Req.Worker.CheckpointInterval),
 		MaxProtocolAttempts:   p.Req.Worker.MaxProtocolAttempts,
 		ToolCallQuota:         p.Req.Worker.ToolCallQuota,
 		Fallbacks:             p.Req.Worker.Fallbacks,
@@ -1232,6 +1234,20 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		return res, closeErr
 	}
 	return res, runErr
+}
+
+func checkpointToolCallsOrDefault(configured int) int {
+	if configured == 0 {
+		return workerspec.DefaultCheckpointToolCalls
+	}
+	return configured
+}
+
+func checkpointIntervalOrDefault(configured time.Duration) time.Duration {
+	if configured == 0 {
+		return workerspec.DefaultCheckpointInterval
+	}
+	return configured
 }
 
 type qcRoundParams struct {

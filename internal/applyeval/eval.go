@@ -854,6 +854,8 @@ func decodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Conf
 		WritablePaths:       readStringSliceAttr(val, "writable_paths"),
 		HumanApproval:       defaultNonEmpty(readStringAttr(val, "human_approval"), "optional"),
 		CheckpointRounds:    workerspec.DefaultCheckpointRounds,
+		CheckpointToolCalls: workerspec.DefaultCheckpointToolCalls,
+		CheckpointInterval:  workerspec.DefaultCheckpointInterval,
 		Permission:          defaultNonEmpty(readStringAttr(val, "permission"), workerspec.DefaultPermission),
 		MaxProtocolAttempts: workerspec.DefaultMaxProtocolAttempts,
 		TimeoutRaw:          readStringAttr(val, "timeout_raw"),
@@ -873,6 +875,12 @@ func decodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Conf
 	}
 	if n, ok := readOptionalIntAttr(val, "checkpoint_every_rounds"); ok {
 		cfg.CheckpointRounds = n
+	}
+	if n, ok := readOptionalIntAttr(val, "checkpoint_every_tool_calls"); ok {
+		cfg.CheckpointToolCalls = n
+	}
+	if ns, ok := readOptionalInt64Attr(val, "checkpoint_interval_nanoseconds"); ok {
+		cfg.CheckpointInterval = time.Duration(ns)
 	}
 	if n, ok := readOptionalIntAttr(val, "max_protocol_attempts"); ok {
 		cfg.MaxProtocolAttempts = n
@@ -948,6 +956,23 @@ func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Conf
 		return workerspec.Config{}, err
 	} else if set {
 		cfg.CheckpointRounds = cr
+	}
+	if calls, set, err := optionalWholeIntVal(attrOrNil(val, "checkpoint_every_tool_calls"), scope+" checkpoint_every_tool_calls"); err != nil {
+		return workerspec.Config{}, err
+	} else if set {
+		if calls <= 0 {
+			return workerspec.Config{}, fmt.Errorf("%s checkpoint_every_tool_calls must be positive", scope)
+		}
+		cfg.CheckpointToolCalls = calls
+	}
+	if rawInterval, set, err := optionalKnownStringVal(attrOrNil(val, "checkpoint_interval"), scope+" checkpoint_interval"); err != nil {
+		return workerspec.Config{}, err
+	} else if set {
+		interval, parseErr := time.ParseDuration(rawInterval)
+		if parseErr != nil || interval <= 0 {
+			return workerspec.Config{}, fmt.Errorf("%s checkpoint_interval must be a positive duration", scope)
+		}
+		cfg.CheckpointInterval = interval
 	}
 	if perm, set, err := optionalKnownStringVal(attrOrNil(val, "permission"), scope+" permission"); err != nil {
 		return workerspec.Config{}, err

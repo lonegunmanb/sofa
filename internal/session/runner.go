@@ -31,6 +31,9 @@ type WorkSessionConfig struct {
 	MCPResources          []toolruntime.MCPResourceSpec
 	WritablePaths         []string
 	CheckpointEveryRounds int
+	CheckpointToolCalls   int
+	CheckpointInterval    time.Duration
+	Now                   func() time.Time
 	MaxProtocolAttempts   int
 	MaxTurns              int
 	ToolCallQuota         map[string]int
@@ -118,6 +121,9 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		Hooks:                 cfg.Hooks,
 		Quota:                 quota,
 		CheckpointEveryRounds: cfg.CheckpointEveryRounds,
+		CheckpointToolCalls:   cfg.CheckpointToolCalls,
+		CheckpointInterval:    cfg.CheckpointInterval,
+		Now:                   cfg.Now,
 		WritablePaths:         cfg.WritablePaths,
 	})
 

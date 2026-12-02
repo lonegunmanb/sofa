@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/sofa/internal/config"
@@ -823,7 +824,6 @@ func TestExportPlanDynamicWorkerWorkersListRoundTrip(t *testing.T) {
   url    = "https://github.com/example/sofa.git"
   branch = "main"
 }
-
 sandbox "go_env" {
   runtime = "podman"
   image   = "ghcr.io/example/go:1.27"
@@ -937,6 +937,71 @@ dynamic_worker "deferred_list" {
 	require.NoError(t, err)
 	assert.NotContains(t, displayed, "workers_expr", "display must drop the internal workers_expr view")
 	assert.Contains(t, displayed, `"2-second"`)
+}
+
+func TestExportPlanWorkerCheckpointThresholdsRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeExportHCL(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "checkpointed" {
+  upstream                    = source.project
+  model                       = "gpt-5"
+  system_prompt               = "Keep checkpoint state."
+  checkpoint_every_tool_calls = 75
+  checkpoint_interval         = "90s"
+}
+`)
+
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{
+		Context:   context.Background(),
+		Directory: rootDir,
+	})
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	require.NoError(t, cfg.RunPlan())
+
+	exported, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+
+	var workerConfig cty.Value
+	for _, node := range exported.Nodes() {
+		if node.Address == "worker.checkpointed" {
+			workerConfig = node.Config
+		}
+	}
+	require.NotEqual(t, cty.NilVal, workerConfig)
+	require.Equal(t, int64(75), mustInt(t, workerConfig.GetAttr("checkpoint_every_tool_calls")))
+	require.Equal(t, int64(90*time.Second), mustInt(t, workerConfig.GetAttr("checkpoint_interval_nanoseconds")))
+
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	for _, node := range restored.Nodes() {
+		if node.Address == "worker.checkpointed" {
+			require.True(t, node.Config.RawEquals(workerConfig),
+				"checkpoint thresholds must round-trip through .sofaplan unchanged")
+			return
+		}
+	}
+	t.Fatal("worker.checkpointed missing after .sofaplan round-trip")
 }
 
 func sortedAttrNames(val cty.Value) []string {

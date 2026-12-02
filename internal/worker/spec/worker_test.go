@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
@@ -401,6 +402,53 @@ func TestP02StrictScalarTypesNullabilityKnownnessAndWholeIntegers(t *testing.T) 
 	w, err := decodeWorkerHCL(t, validHCL, vars)
 	require.NoError(t, err)
 	require.NotEmpty(t, w.Values()["work_branch"])
+}
+
+func TestCheckpointThresholdsValidationAndDefaults(t *testing.T) {
+	invalid := []struct {
+		name string
+		attr string
+	}{
+		{name: "zero tool calls", attr: "checkpoint_every_tool_calls = 0"},
+		{name: "negative tool calls", attr: "checkpoint_every_tool_calls = -1"},
+		{name: "string tool calls", attr: `checkpoint_every_tool_calls = "50"`},
+		{name: "fractional tool calls", attr: "checkpoint_every_tool_calls = 1.5"},
+		{name: "zero interval", attr: `checkpoint_interval = "0s"`},
+		{name: "negative interval", attr: `checkpoint_interval = "-5m"`},
+		{name: "malformed interval", attr: `checkpoint_interval = "bad"`},
+		{name: "non-string interval", attr: "checkpoint_interval = 20"},
+	}
+	for _, tt := range invalid {
+		t.Run(tt.name, func(t *testing.T) {
+			hcl := fmt.Sprintf(`worker "w" { %s
+  %s
+}`, validWorkerAttrs(), tt.attr)
+			_, err := decodeWorkerHCL(t, hcl, nil)
+			require.Error(t, err)
+		})
+	}
+
+	defaults, err := decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
+}`, validWorkerAttrs()), nil)
+	require.NoError(t, err)
+	require.Equal(t, DefaultCheckpointToolCalls, defaults.WorkerConfig().CheckpointToolCalls)
+	require.Equal(t, DefaultCheckpointInterval, defaults.WorkerConfig().CheckpointInterval)
+
+	nullDefaults, err := decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
+  checkpoint_every_tool_calls = null
+  checkpoint_interval = null
+}`, validWorkerAttrs()), nil)
+	require.NoError(t, err)
+	require.Equal(t, DefaultCheckpointToolCalls, nullDefaults.WorkerConfig().CheckpointToolCalls)
+	require.Equal(t, DefaultCheckpointInterval, nullDefaults.WorkerConfig().CheckpointInterval)
+
+	explicit, err := decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
+  checkpoint_every_tool_calls = 75
+  checkpoint_interval = "90s"
+}`, validWorkerAttrs()), nil)
+	require.NoError(t, err)
+	require.Equal(t, 75, explicit.WorkerConfig().CheckpointToolCalls)
+	require.Equal(t, 90*time.Second, explicit.WorkerConfig().CheckpointInterval)
 }
 
 func TestP03ContractAttributesRetryQuotaAndNestedWhitelists(t *testing.T) {

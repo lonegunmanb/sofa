@@ -245,7 +245,9 @@ worker "implement" {
   timeout                 = "2h"
   permission              = "approve_all"
   max_protocol_attempts   = 10
-  checkpoint_every_rounds = 5
+  checkpoint_every_tool_calls = 50
+  checkpoint_interval         = "20m"
+  checkpoint_every_rounds     = 5 # 旧字段保留兼容；新阈值任一启用时不再主导触发
   human_approval          = "required" # "optional"(默认) | "required" | "disabled"
 
   tool_ids          = [go_tool.verify_task_done.id]
@@ -315,6 +317,8 @@ worker "implement" {
   }
 }
 ```
+
+`checkpoint_every_tool_calls` 是跨回合累计的业务工具调用阈值，默认 `50`，必须是正整数；`checkpoint_interval` 是距上次成功 `sofa_checkpoint` 的墙钟时间阈值，默认 `"20m"`，必须是正时长。两者先到先得，任一触发后锁住非 `sofa_checkpoint` 工具；成功写入日记后两个阈值同时重置。`checkpoint_every_rounds` 仅为存量配置向后兼容保留：仅当上述两个新阈值都为零时，才回退到旧的回合/单回合工具调用逻辑。
 
 **`upstream` 引用契约**：
 `upstream` 是 `worker` / `merge` 的统一上游引用，取值必须是**代码生产块的块引用**或**显式回退对象**，绝不能是裸分支名字符串；Plan 期解析为 `{ URL, Ref, CommitSHA, SourceAddr }`，Apply 期按同一契约二次校验后固定起始 SHA。
