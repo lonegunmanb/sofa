@@ -36,6 +36,7 @@ web/dist/
 
 # Local runtime scratch/state (test & dev)
 .sofa/
+.sofa-dev-state/
 
 # Editor/IDE
 .idea/
