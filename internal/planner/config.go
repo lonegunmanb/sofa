@@ -157,6 +157,9 @@ func (c *SofaConfig) Init(blocks []*golden.HclBlock) error {
 	if err := validateWorkerFallbacks(preparedBlocks); err != nil {
 		return err
 	}
+	if err := validateActionAfterChains(preparedBlocks); err != nil {
+		return err
+	}
 	if err := c.scanVariableDeclarations(preparedBlocks); err != nil {
 		return err
 	}

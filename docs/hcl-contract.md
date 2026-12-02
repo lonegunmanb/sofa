@@ -346,6 +346,8 @@ QC 意见使用 `severity` 分级：`blocker` 仅用于真实工程缺陷（逻�
 2. **Bundle 内路径**：`${path.module}/...` 求值结果（`config/...`、`modules/<name>/...`）或相对当前模块源目录且解析后仍位于模块/根 Bundle 树内的路径（如 `./skills`、`skills`、`../shared-skills`）；校验对应目录在 Bundle 中真实存在，缺失则立即报错（包含节点地址与路径），并将计划内路径规范化为 `config/...` 或 `modules/<name>/...`。
 3. **外部本地路径**：逃逸当前 Bundle 树的相对路径（如 `../agent-skills`）、`~/...`（展开用户主目录）及非 `/workspace` / `/.sofa/imports/` 的宿主机绝对路径（如 `D:/x`、`C:\x`、`/home/u/x`）；打包前必须在客户端存在且为目录（不允许符号链接，缺失或非法则 Fail-Fast 报错并指明节点地址与原始路径），整个目录树按权限规则打包进归档 `bundle/external_skills/<hash>/`（`<hash>` 为规范化绝对路径 SHA-256 前 16 位十六进制），并将计划内条目改写为 `external_skills/<hash>`。
 
+> 该块的 `after = [...]` 契约（元素类型、串行执行语义、Plan 期顺序与只读校验）见下方「#### 7) `worker` / `dynamic_worker` / `merge` 的 `after = [...]` 契约」。
+
 #### 4) `dynamic_worker "<name>"`
 
 `dynamic_worker` 的唯一语法是 `workers = list(object)`：`workers` 是列表/元组表达式（静态 `[{ ... }, { ... }]` 或 `[for ... : { ... }]`），每个元素就是一份完整的 `worker` 块体，用显式 `name` 命名，元素在列表中的**索引顺序**即派发顺序（绝不字典序）。Plan 期已知的列表逐元素解码并校验；引用 Apply 期才确定的未知值（如 `worker.<name>.result`）时保留表达式，延迟到 Apply 期按同一索引顺序求值。`parallelism`（正整数）在 `RunActor` 派发期强制执行：同一 `dynamic_worker` 下 `QUEUED_SLOT`、`RUNNING`、`WAITING_HUMAN` 状态的展开实例总数不得超过该值，剩余 `PENDING` 实例按 `workers` 列表索引顺序依次派发，任一在途实例进入 `SUCCEEDED`、`PAUSED` 或 `FALLBACK_TRIGGERED` 后立即补位；省略 `parallelism` 时保持无界并发。零实例（`workers = []`）不生成节点与分支，`RunActor` 立即以 `SUCCEEDED` 收敛。
@@ -396,6 +398,8 @@ dynamic_worker "verify_notifications" {
 
 对外只读暴露 `dynamic_worker.<name>.workers`（`map`，键为元素 `name`）与 `.work_branches`（`list`，索引顺序），二者在 Plan 期均为 unknown，Apply 期确定后供 `merge.sources` 等下游按列表顺序消费。
 
+> 该块的 `after = [...]` 契约（元素类型、串行执行语义、Plan 期顺序与只读校验）见下方「#### 7) `worker` / `dynamic_worker` / `merge` 的 `after = [...]` 契约」。
+
 #### 5) `merge "<name>"`
 
 纯确定性串行集成工序（不内置改业务代码的冲突修复 Agent，采用**严格源头负责制**）：若候选分支 rebase 冲突或未通过 `gatekeeper` 重测，丢弃临时树，将原上游 `worker` 新一轮基线升级至当前集成分支最新 SHA 并附带报错证据精准退回原 `worker` 修复；合入成功后禁止回滚，仅允许向前修复。
@@ -424,3 +428,151 @@ merge "integrate" {
   }
 }
 ```
+
+> 该块的 `after = [...]` 契约（元素类型、串行执行语义、Plan 期顺序与只读校验）见下方「#### 7) `worker` / `dynamic_worker` / `merge` 的 `after = [...]` 契约」。
+
+#### 6) `action "<type>" "<name>"`
+
+动作块是三段地址的**后置工序**节点，不产生代码产出，仅在所属 `worker` / `merge` 成功之后按 `after = [...]` 顺序串行执行（派发与串行语义见 `docs/stage5/050-after-action-chain-in-worker-and-merge.md`）。
+
+**地址**：`action.<type>.<name>`；声明 `for_each` 时 golden 为每个实例追加 `[<key>]` 后缀（如 `action.git_push.push[main]`），`AddressLength() == 3`（`action`、`<type>`、`<name>`），后缀由 golden 渲染，块内不自行拼接。
+
+**已注册类型**：
+
+| `<type>` | 额外外层属性 |
+| --- | --- |
+| `tool` | `tool`（必填，工具 id 引用）、`sandbox`（可选，sandbox 块引用） |
+| `git_push` | 无 |
+| `github_pr` | 无 |
+
+**外层属性**：所有类型共享 `timeout`（正 duration 字符串）与 `env_refs`（`map(string)`，键值均为合法环境变量名）；仅 `tool` 接受 `tool` 与 `sandbox`。`golden` 元属性（`for_each`、`depends_on`）与元嵌套块 `precondition` 允许使用。嵌套块只有 `config {}`（0..1，无标签）与 `retry {}`（0..1，无标签）。`enabled` 等未支持参数一律拒绝，精确报错：
+
+- `unsupported argument "enabled" in action block`（其它未知属性为 `unsupported argument "<name>" in action block`）
+- `unregistered action: <type>`（未注册类型）
+- `Missing action block name`（缺 `<name>` 标签）
+- `action type "tool" requires the tool argument` / `action type "<type>" does not accept the tool argument`
+- `action type "<type>" does not accept the sandbox argument`
+- `action block allows at most one config block` / `action block allows at most one retry block`
+- `config block does not accept labels` / `retry block does not accept labels`
+- `unsupported block type "<name>" in action block`
+- `action timeout must not be empty`；`action timeout must be a positive duration: "<raw>" is not a valid duration`；`action timeout must be a positive duration: "<raw>" is not positive`
+- `action env_refs key "<key>" is not a valid environment variable name`；`action env_refs value "<value>" for key "<key>" is not a valid environment variable name`
+- `action timeout must be known during plan` / `action env_refs must be known during plan`
+- `retry` 内：`unsupported argument "<name>" in retry block`、`retry block does not allow nested blocks`、`action retry lifecycle_retries must be a finite whole integer`、`action retry interval_seconds is out of range`、`action retry error_message_regex must not contain blank entries`
+- `sandbox` 引用：`action sandbox must reference a sandbox object`、`action sandbox must reference a sandbox block`、`action sandbox must reference a sandbox block (got "<kind>")`
+
+**`config {}` 不在 Plan 期求值**：`config {}` 的原始源码被持久化为 `config_expr`，由 050 的运行时调用方在执行期重新求值，因此 `config {}` 内**没有任何取值在 Plan 期变为已知**。`config {}` 在块上下文基础上额外绑定一个整体 unknown 的 `caller` 占位对象：
+
+```hcl
+caller = {
+  kind        = string
+  name        = string
+  url         = string
+  work_branch = string
+  commit_sha  = string
+  result      = dynamic
+  artifact    = map(dynamic)
+}
+```
+
+于是 `config { from = caller }`、`config { body = caller.artifact.summary }`、`config { x = caller.result }` 均可在 Plan 期通过类型检查，而 `config { x = caller.nope }` 以 HCL `Unsupported attribute` 失败。
+
+**对外只读暴露**：`address`、`kind`（恒为 `"action"`）、`type`、`name` 在 Plan 期即已知；golden 追加 `id`。其余属性在 Plan 期均为 unknown 的确定静态类型：
+
+| `<type>` | 运行时输出属性 |
+| --- | --- |
+| `tool` | `result`（被引用工具的 `OutputType`，Plan 期无法解析时为 `dynamic`） |
+| `git_push` | `url`、`ref`、`commit_sha`（均 `string`） |
+| `github_pr` | `pr_number`（`number`）、`pr_url`、`head_branch`、`base_branch`、`head_sha`（均 `string`） |
+
+`action.<type>.<name>`（含 `for_each` 的 `[<key>]` 实例）在 Plan 期可被下游表达式类型检查，但**只有同一 `after` 链中位于其前面的动作**才能读取这些运行时输出（见 `#### 7)`）。
+
+```hcl
+action "github_pr" "open" {
+  timeout = "2m"
+
+  env_refs = {
+    GITHUB_TOKEN = "SOFA_GITHUB_TOKEN"
+  }
+
+  config {
+    title = "Release ${caller.commit_sha}"
+    body  = "由 worker ${caller.name} 产出"
+    draft = false
+  }
+
+  retry {
+    lifecycle_retries = 2
+    interval_seconds  = 30
+  }
+}
+```
+
+#### 7) `worker` / `dynamic_worker` / `merge` 的 `after = [...]` 契约
+
+`worker`、每个 `dynamic_worker` 的 `workers` 元素、以及 `merge` 均可声明可选属性 `after`：
+
+- 取值必须是 **action 块引用的 `list` / `tuple`**；省略或 `null` 等价于没有后置工序，`[]` 表示显式空链。
+- 元素写法是裸块引用 `action.<type>.<name>`；`for_each` 实例可用 `action.<type>.<name>[<key>]`（索引仅用于定位实例，链内顺序判定按三段地址归一）。
+- 元素必须是 `action` 块；其它 kind 报 `<scope> after element <i> must reference an action block`（如 `worker "w" after element 0 must reference an action block`），`<scope>` 为 `worker "<name>"`、`merge "<name>"` 或 `dynamic_worker "<name>" workers element <index>`。
+- 执行语义：整条链在该节点成功之后**串行**执行，第 `i` 个动作只在第 `i-1` 个动作成功后才派发；任一动作失败即终止该链并让节点按失败策略收敛。运行时链执行、`caller` 注入与串行编排属于 050，本契约只冻结 Plan 期的静态校验。
+
+**Plan 期规则一：同链前驱顺序**。对链中第 `i` 个元素引用的 action 块，其自身所有表达式（外层属性含 `for_each` / `depends_on` / `precondition`，以及嵌套 `config {}` / `retry {}`）中出现的 `action.<x>.<y>(...)` 读取，都视为读取该 action 的运行时输出；被读取的 action 必须出现在**同一条 `after` 列表**中索引 `< i` 的位置。首元素读取任何动作输出（除非自我引用）即缺前驱；向后读取即逆序；读取自身即自引用。精确文案：
+
+```
+%s after element %d (%s) reads %s output, but %s is declared later at position %d; %s must appear before position %d
+%s after element %d (%s) reads %s output, but %s is not listed in the same after list; add %s before position %d
+%s after element %d (%s) reads its own %s output; action outputs are only readable by actions listed before it in the same after list
+```
+
+合法示例（`notify` 读取第 0 位的 `open`，`audit` 读取第 1 位的 `notify`）：
+
+```hcl
+action "github_pr" "open" {
+  config { title = "Release" }
+}
+
+action "tool" "notify" {
+  tool = go_tool.list.id
+  config {
+    path = action.github_pr.open.pr_url
+  }
+}
+
+action "tool" "audit" {
+  tool = go_tool.list.id
+  config {
+    path = action.tool.notify.result
+  }
+}
+
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [action.github_pr.open, action.tool.notify, action.tool.audit]
+}
+```
+
+非法示例（逆序：第 0 位 `notify` 读取了第 1 位才出现的 `open`）：
+
+```hcl
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [action.tool.notify, action.github_pr.open]
+}
+# worker "w" after element 0 (action.tool.notify) reads action.github_pr.open output,
+# but action.github_pr.open is declared later at position 1; action.github_pr.open must appear before position 0
+```
+
+**Plan 期规则二：`after` 之外禁止读取动作运行时输出**。同一模块内除 action 块之外的任何块（`worker.prompt` / `worker.system_prompt`、`merge.target_branch`、`output` / `local` / `variable`、嵌套 `qc.criteria`、`dynamic_worker` 元素中 `after` 以外的成员等），凡出现 `action.<type>.<name>.<attr>` 或 `action.<type>.<name>[<key>].<attr>` 形态的读取，一律在 Plan 期失败；`after` 列表内的裸块引用永远合法。精确文案：
+
+```
+%s %s reads %s output outside after; action runtime outputs may only be read by an action listed later in the same after list
+```
+
+例如 `worker "w" { prompt = "see ${action.github_pr.open.pr_url}" }` 报 `worker "w" prompt reads action.github_pr.open output outside after; action runtime outputs may only be read by an action listed later in the same after list`。
+
+**静态校验范围**：Plan 期只校验可静态枚举的列表形态——元组、括号包裹、以及 `cond ? [...] : [...]` 条件表达式（两个分支各自独立校验）。`[for ... : ...]` 推导式、函数调用、`local` / 模块输出等无法静态枚举的形态不产生误报，交由运行期约束与 050 的调用方注入兜底；未被任何 `after` 链引用的 action 块内部 `config {}` 读取也属于该兜底范围，本轮不在 Plan 期校验。

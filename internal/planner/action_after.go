@@ -1,0 +1,390 @@
+package planner
+
+import (
+	"fmt"
+	"sort"
+
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
+	"github.com/lonegunmanb/golden"
+)
+
+const actionBlockType = "action"
+
+// afterActionChain is one statically-known `after` list together with the human
+// readable scope used in diagnostics.
+type afterActionChain struct {
+	scope string
+	exprs []hcl.Expression
+}
+
+// validateActionAfterChains enforces the plan-time `after = [...]` contract on
+// the raw HCL AST: same-chain predecessor ordering (R1) and the ban on action
+// runtime-output reads outside `after` (R2). It runs before golden builds the
+// DAG, so no golden capability is re-implemented here.
+func validateActionAfterChains(blocks []*golden.HclBlock) error {
+	index := actionBlocksByAddress(blocks)
+	for _, block := range blocks {
+		if block == nil {
+			continue
+		}
+		for _, chain := range staticAfterChains(block) {
+			if err := validateAfterChainOrdering(chain, index); err != nil {
+				return err
+			}
+		}
+		if err := rejectActionOutputReadsOutsideAfter(block); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func actionBlocksByAddress(blocks []*golden.HclBlock) map[string]*golden.HclBlock {
+	index := make(map[string]*golden.HclBlock, len(blocks))
+	for _, block := range blocks {
+		if block == nil || block.Type != actionBlockType || len(block.Labels) != 2 {
+			continue
+		}
+		index[actionBlockType+"."+block.Labels[0]+"."+block.Labels[1]] = block
+	}
+	return index
+}
+
+func hclBlockScope(block *golden.HclBlock) string {
+	name := ""
+	if len(block.Labels) > 0 {
+		name = block.Labels[len(block.Labels)-1]
+	}
+	return fmt.Sprintf("%s %q", block.Type, name)
+}
+
+// staticAfterChains returns every statically-known `after` list of the block.
+// Non-static shapes (comprehensions, function calls, references) are skipped
+// silently so the runtime owner of the contract can report them.
+func staticAfterChains(block *golden.HclBlock) []afterActionChain {
+	switch block.Type {
+	case "worker", "merge":
+		attr, ok := block.Attributes()["after"]
+		if !ok || attr == nil || attr.Expr == nil {
+			return nil
+		}
+		var chains []afterActionChain
+		for _, exprs := range staticTupleBranches(attr.Expr) {
+			chains = append(chains, afterActionChain{scope: hclBlockScope(block), exprs: exprs})
+		}
+		return chains
+	case "dynamic_worker":
+		attr, ok := block.Attributes()["workers"]
+		if !ok || attr == nil || attr.Expr == nil {
+			return nil
+		}
+		var chains []afterActionChain
+		for _, elements := range staticTupleBranches(attr.Expr) {
+			for elementIndex, elementExpr := range elements {
+				pairs, diags := hcl.ExprMap(elementExpr)
+				if diags.HasErrors() {
+					continue
+				}
+				for _, pair := range pairs {
+					key, keyOK := staticObjectKey(pair.Key)
+					if !keyOK || key != "after" {
+						continue
+					}
+					scope := fmt.Sprintf("dynamic_worker %q workers element %d", block.Labels[len(block.Labels)-1], elementIndex)
+					for _, exprs := range staticTupleBranches(pair.Value) {
+						chains = append(chains, afterActionChain{scope: scope, exprs: exprs})
+					}
+				}
+			}
+		}
+		return chains
+	default:
+		return nil
+	}
+}
+
+// staticTupleBranches unwraps the statically enumerable shapes of an expression
+// that evaluates to a tuple: tuples, parentheses and conditionals (each branch
+// independently, so element indexes stay per-branch).
+func staticTupleBranches(expr hcl.Expression) [][]hcl.Expression {
+	switch typed := expr.(type) {
+	case *hclsyntax.TupleConsExpr:
+		return [][]hcl.Expression{toHCLExpressions(typed.Exprs)}
+	case *hclsyntax.ParenthesesExpr:
+		return staticTupleBranches(typed.Expression)
+	case *hclsyntax.ConditionalExpr:
+		branches := staticTupleBranches(typed.TrueResult)
+		return append(branches, staticTupleBranches(typed.FalseResult)...)
+	default:
+		return nil
+	}
+}
+
+func toHCLExpressions(exprs []hclsyntax.Expression) []hcl.Expression {
+	converted := make([]hcl.Expression, len(exprs))
+	for i, expr := range exprs {
+		converted[i] = expr
+	}
+	return converted
+}
+
+// validateAfterChainOrdering implements R1: an action may only read outputs of
+// actions declared earlier in the same `after` list.
+func validateAfterChainOrdering(chain afterActionChain, index map[string]*golden.HclBlock) error {
+	addresses := make([]string, len(chain.exprs))
+	for i, expr := range chain.exprs {
+		addresses[i] = actionReferenceAddress(expr)
+	}
+	for i := range chain.exprs {
+		address := addresses[i]
+		if address == "" {
+			continue
+		}
+		block := index[address]
+		if block == nil {
+			continue
+		}
+		for _, read := range actionBlockOutputReads(block) {
+			if index[read] == nil {
+				// Undeclared action: golden or 048e owns that diagnostic.
+				continue
+			}
+			if actionChainContainsBefore(addresses, read, i) {
+				continue
+			}
+			if later, ok := actionChainFirstAfter(addresses, read, i); ok {
+				return fmt.Errorf(
+					"%s after element %d (%s) reads %s output, but %s is declared later at position %d; %s must appear before position %d",
+					chain.scope, i, address, read, read, later, read, i,
+				)
+			}
+			if addresses[i] == read {
+				return fmt.Errorf(
+					"%s after element %d (%s) reads its own %s output; action outputs are only readable by actions listed before it in the same after list",
+					chain.scope, i, address, read,
+				)
+			}
+			return fmt.Errorf(
+				"%s after element %d (%s) reads %s output, but %s is not listed in the same after list; add %s before position %d",
+				chain.scope, i, address, read, read, read, i,
+			)
+		}
+	}
+	return nil
+}
+
+func actionChainContainsBefore(addresses []string, address string, position int) bool {
+	for i := 0; i < position; i++ {
+		if addresses[i] == address {
+			return true
+		}
+	}
+	return false
+}
+
+func actionChainFirstAfter(addresses []string, address string, position int) (int, bool) {
+	for i := position + 1; i < len(addresses); i++ {
+		if addresses[i] == address {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// actionReferenceAddress resolves a bare `action.<type>.<name>` block reference
+// (optionally indexed for a for_each instance) to its chain key.
+func actionReferenceAddress(expr hcl.Expression) string {
+	traversal, diags := hcl.AbsTraversalForExpr(expr)
+	if diags.HasErrors() {
+		return ""
+	}
+	address, _ := actionAddressFromTraversal(traversal)
+	return address
+}
+
+func actionAddressFromTraversal(traversal hcl.Traversal) (string, bool) {
+	if len(traversal) < 3 {
+		return "", false
+	}
+	root, ok := traversal[0].(hcl.TraverseRoot)
+	if !ok || root.Name != actionBlockType {
+		return "", false
+	}
+	actionType, ok := traversal[1].(hcl.TraverseAttr)
+	if !ok {
+		return "", false
+	}
+	name, ok := traversal[2].(hcl.TraverseAttr)
+	if !ok {
+		return "", false
+	}
+	return actionBlockType + "." + actionType.Name + "." + name.Name, true
+}
+
+// actionOutputReadAddress resolves a traversal that reads an action runtime
+// output, i.e. `action.<type>.<name>.<attr>` or `action.<type>.<name>[<key>].<attr>`.
+func actionOutputReadAddress(traversal hcl.Traversal) (string, bool) {
+	address, ok := actionAddressFromTraversal(traversal)
+	if !ok || len(traversal) < 4 {
+		return "", false
+	}
+	switch traversal[3].(type) {
+	case hcl.TraverseAttr:
+		return address, true
+	case hcl.TraverseIndex:
+		if len(traversal) < 5 {
+			return "", false
+		}
+		if _, isAttr := traversal[4].(hcl.TraverseAttr); isAttr {
+			return address, true
+		}
+	}
+	return "", false
+}
+
+// actionBlockOutputReads collects the distinct action outputs read inside the
+// action block itself (outer attributes incl. meta attributes, plus nested
+// `config {}` / `retry {}` blocks), in deterministic order.
+func actionBlockOutputReads(block *golden.HclBlock) []string {
+	var reads []string
+	seen := make(map[string]struct{})
+	var collect func(current *golden.HclBlock)
+	collect = func(current *golden.HclBlock) {
+		for _, name := range sortedAttributeNames(current) {
+			attr := current.Attributes()[name]
+			if attr == nil || attr.Expr == nil {
+				continue
+			}
+			for _, traversal := range attr.Expr.Variables() {
+				address, ok := actionOutputReadAddress(traversal)
+				if !ok {
+					continue
+				}
+				if _, duplicate := seen[address]; duplicate {
+					continue
+				}
+				seen[address] = struct{}{}
+				reads = append(reads, address)
+			}
+		}
+		for _, nested := range sortedNestedBlocks(current) {
+			collect(nested)
+		}
+	}
+	collect(block)
+	return reads
+}
+
+// rejectActionOutputReadsOutsideAfter implements R2: outside an action block,
+// the only legal mention of an action is the bare block reference inside
+// `after = [...]`.
+func rejectActionOutputReadsOutsideAfter(block *golden.HclBlock) error {
+	if block == nil || block.Type == actionBlockType {
+		return nil
+	}
+	scope := hclBlockScope(block)
+	if block.Type == "dynamic_worker" {
+		if err := rejectActionOutputReadsInDynamicWorkerElements(block, scope); err != nil {
+			return err
+		}
+	}
+	for _, name := range sortedAttributeNames(block) {
+		if name == "after" {
+			continue
+		}
+		if block.Type == "dynamic_worker" && name == "workers" {
+			continue
+		}
+		if address, ok := firstActionOutputRead(block.Attributes()[name].Expr); ok {
+			return actionOutputReadOutsideAfterError(scope, name, address)
+		}
+	}
+	for _, nested := range sortedNestedBlocks(block) {
+		if err := rejectActionOutputReadsInNestedBlock(nested, scope, nested.Type); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rejectActionOutputReadsInNestedBlock(block *golden.HclBlock, scope, path string) error {
+	for _, name := range sortedAttributeNames(block) {
+		if address, ok := firstActionOutputRead(block.Attributes()[name].Expr); ok {
+			return actionOutputReadOutsideAfterError(scope, path+"."+name, address)
+		}
+	}
+	for _, nested := range sortedNestedBlocks(block) {
+		if err := rejectActionOutputReadsInNestedBlock(nested, scope, path+"."+nested.Type); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func rejectActionOutputReadsInDynamicWorkerElements(block *golden.HclBlock, scope string) error {
+	attr, ok := block.Attributes()["workers"]
+	if !ok || attr == nil || attr.Expr == nil {
+		return nil
+	}
+	for _, elements := range staticTupleBranches(attr.Expr) {
+		for elementIndex, elementExpr := range elements {
+			pairs, diags := hcl.ExprMap(elementExpr)
+			if diags.HasErrors() {
+				continue
+			}
+			for _, pair := range pairs {
+				key, keyOK := staticObjectKey(pair.Key)
+				if !keyOK || key == "after" {
+					continue
+				}
+				if address, ok := firstActionOutputRead(pair.Value); ok {
+					return actionOutputReadOutsideAfterError(scope, fmt.Sprintf("workers element %d %s", elementIndex, key), address)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func actionOutputReadOutsideAfterError(scope, path, address string) error {
+	return fmt.Errorf(
+		"%s %s reads %s output outside after; action runtime outputs may only be read by an action listed later in the same after list",
+		scope, path, address,
+	)
+}
+
+func firstActionOutputRead(expr hcl.Expression) (string, bool) {
+	if expr == nil {
+		return "", false
+	}
+	for _, traversal := range expr.Variables() {
+		if address, ok := actionOutputReadAddress(traversal); ok {
+			return address, true
+		}
+	}
+	return "", false
+}
+
+func sortedAttributeNames(block *golden.HclBlock) []string {
+	attributes := block.Attributes()
+	names := make([]string, 0, len(attributes))
+	for name := range attributes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func sortedNestedBlocks(block *golden.HclBlock) []*golden.HclBlock {
+	nested := block.NestedBlocks()
+	sorted := append([]*golden.HclBlock(nil), nested...)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		return blockSortKey(sorted[i]) < blockSortKey(sorted[j])
+	})
+	return sorted
+}
+
+func blockSortKey(block *golden.HclBlock) string {
+	return block.Type + "." + fmt.Sprint(block.Labels)
+}
