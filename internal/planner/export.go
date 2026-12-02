@@ -718,6 +718,10 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 	if providerVal == cty.NilVal {
 		providerVal = cty.NullVal(cty.EmptyObject)
 	}
+	afterVal := cfg.After
+	if afterVal == cty.NilVal {
+		afterVal = cty.EmptyTupleVal
+	}
 
 	toolUses := make([]cty.Value, len(cfg.ToolUses))
 	for i, tu := range cfg.ToolUses {
@@ -876,6 +880,7 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 		"qc":                              qcVal,
 		"fallbacks":                       fallbacksVal,
 		"deferred_expression":             cty.StringVal(cfg.DeferredExpression),
+		"after":                           afterVal,
 		"each":                            eachVal,
 	})
 }
@@ -932,6 +937,10 @@ func encodeMergeConfig(cfg mergespec.Config, eachVal cty.Value) cty.Value {
 	if sandboxVal == cty.NilVal {
 		sandboxVal = cty.NullVal(cty.EmptyObject)
 	}
+	afterVal := cfg.After
+	if afterVal == cty.NilVal {
+		afterVal = cty.EmptyTupleVal
+	}
 	return cty.ObjectVal(map[string]cty.Value{
 		"name":                cty.StringVal(cfg.Name),
 		"upstream":            ctyUpstreamVal(cfg.Upstream),
@@ -948,6 +957,7 @@ func encodeMergeConfig(cfg mergespec.Config, eachVal cty.Value) cty.Value {
 		"human_approval":      cty.StringVal(cfg.HumanApproval),
 		"sandbox":             sandboxVal,
 		"gatekeepers":         encodeGatekeepers(cfg.Gatekeepers),
+		"after":               afterVal,
 		"each":                eachVal,
 	})
 }

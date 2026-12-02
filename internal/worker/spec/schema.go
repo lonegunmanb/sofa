@@ -97,6 +97,7 @@ type Config struct {
 	QC                  *QCConfig
 	Fallbacks           []FallbackConfig
 	DeferredExpression  string
+	After               cty.Value
 }
 
 func (c Config) Clone() Config {
@@ -176,6 +177,7 @@ var (
 		"skill_directories":           {},
 		"skills":                      {},
 		"disabled_skills":             {},
+		"after":                       {},
 	}
 	workerNestedBlockTypes = map[string]struct{}{
 		"artifact":        {},
@@ -935,6 +937,9 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 	if w.planned.ModelProvider, err = optionalBlockReference(block, ctx, "model_provider", "model_provider", scope); err != nil {
 		return err
 	}
+	if w.planned.After, err = OptionalAfterList(block, ctx, scope); err != nil {
+		return err
+	}
 
 	if w.planned.Model, err = requiredKnownNonBlankString(block, ctx, "model", scope); err != nil {
 		return err
@@ -1444,6 +1449,68 @@ func optionalBlockReference(block *golden.HclBlock, ctx *hcl.EvalContext, name, 
 
 func ValidateBlockReference(value cty.Value, expectedKind, scope string) error {
 	return validateBlockReference(value, expectedKind, scope)
+}
+
+// AfterActionKind is the only block kind accepted inside an `after` list.
+const AfterActionKind = "action"
+
+// OptionalAfterList decodes the optional `after` attribute of a host block into a list of
+// action block references. Absent and null values normalize to cty.NilVal, an empty
+// collection normalizes to cty.EmptyTupleVal, and unknown values are preserved untouched
+// for a later slice to validate. Element ordering is intentionally not enforced here.
+func OptionalAfterList(block *golden.HclBlock, ctx *hcl.EvalContext, scope string) (cty.Value, error) {
+	attr, ok := block.Attributes()["after"]
+	if !ok {
+		return cty.NilVal, nil
+	}
+	value, diags := attr.Expr.Value(ctx)
+	if diags.HasErrors() {
+		return cty.NilVal, diags
+	}
+	unmarked, _ := value.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() {
+		return cty.NilVal, nil
+	}
+	if !unmarked.Type().IsTupleType() && !unmarked.Type().IsListType() && unmarked.Type() != cty.DynamicPseudoType {
+		return cty.NilVal, fail("%s after must be a list or tuple of action block references, got %s",
+			scope, unmarked.Type().FriendlyName())
+	}
+	// An unknown-length collection cannot be iterated; defer validation entirely.
+	if !unmarked.IsKnown() {
+		return value, nil
+	}
+	if unmarked.LengthInt() == 0 {
+		return cty.EmptyTupleVal, nil
+	}
+	for i, elem := range unmarked.AsValueSlice() {
+		// An element that is itself unknown is validated once it becomes known.
+		if !elem.IsKnown() {
+			continue
+		}
+		if err := validateAfterElement(elem, scope, i); err != nil {
+			return cty.NilVal, err
+		}
+	}
+	return value, nil
+}
+
+func validateAfterElement(elem cty.Value, scope string, index int) error {
+	elementScope := fmt.Sprintf("%s after element %d", scope, index)
+	unmarked, _ := elem.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.Type().IsObjectType() {
+		return fail("%s must be an action block reference, got %s", elementScope, unmarked.Type().FriendlyName())
+	}
+	if !unmarked.Type().HasAttribute("kind") {
+		return fail("%s must be an action block reference (missing kind)", elementScope)
+	}
+	kind := unmarked.GetAttr("kind")
+	if kind == cty.NilVal || kind.IsNull() || !kind.IsKnown() || !kind.Type().Equals(cty.String) {
+		return fail("%s must be an action block reference (missing kind)", elementScope)
+	}
+	if kind.AsString() != AfterActionKind {
+		return fail("%s must reference an action block, got kind %q", elementScope, kind.AsString())
+	}
+	return corespec.ValidateBlockReference(unmarked, AfterActionKind, elementScope)
 }
 
 func validateBlockReference(value cty.Value, expectedKind, scope string) error {

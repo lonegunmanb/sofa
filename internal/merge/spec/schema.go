@@ -41,6 +41,7 @@ var (
 		"max_reworks":    {},
 		"human_approval": {},
 		"sandbox":        {},
+		"after":          {},
 	}
 	mergeNestedBlockTypes = map[string]struct{}{
 		"gatekeeper": {},
@@ -63,6 +64,7 @@ type Config struct {
 	HumanApproval string
 	Sandbox       cty.Value
 	Gatekeepers   []workerspec.GatekeeperConfig
+	After         cty.Value
 }
 
 func (c Config) Clone() Config {
@@ -224,6 +226,9 @@ func (m *MergeBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) er
 			}
 			cfg.Sandbox = sandboxVal
 		}
+	}
+	if cfg.After, err = workerspec.OptionalAfterList(expanded, baseCtx, scope); err != nil {
+		return err
 	}
 	if len(cfg.Gatekeepers) > 0 && cfg.Sandbox.IsNull() {
 		return fmt.Errorf("%s with gatekeeper requires a sandbox", scope)

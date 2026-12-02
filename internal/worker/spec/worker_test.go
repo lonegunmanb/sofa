@@ -1850,3 +1850,245 @@ func TestWorkerConfigJSONRoundTripPreservesUpstream(t *testing.T) {
 	require.NotNil(t, decoded.Upstream)
 	require.True(t, decoded.Upstream.Type().IsObjectType())
 }
+
+func testActionObjType() cty.Type {
+	return cty.Object(map[string]cty.Type{
+		"kind":    cty.String,
+		"address": cty.String,
+		"type":    cty.String,
+		"name":    cty.String,
+	})
+}
+
+func testActionNotifyValue() cty.Value {
+	return cty.ObjectVal(map[string]cty.Value{
+		"kind":    cty.StringVal("action"),
+		"address": cty.StringVal("action.tool.notify"),
+		"type":    cty.StringVal("tool"),
+		"name":    cty.StringVal("notify"),
+	})
+}
+
+// testActionRefVariables supplies the `action` namespace the worker schema does not
+// register itself, plus non-action and unknown reference values for the `after` tests.
+func testActionRefVariables() map[string]cty.Value {
+	return map[string]cty.Value{
+		"action": cty.ObjectVal(map[string]cty.Value{
+			"tool": cty.ObjectVal(map[string]cty.Value{
+				"notify": testActionNotifyValue(),
+			}),
+		}),
+		"refs": cty.ObjectVal(map[string]cty.Value{
+			"worker": cty.ObjectVal(map[string]cty.Value{
+				"kind":    cty.StringVal("worker"),
+				"address": cty.StringVal("worker.impl"),
+			}),
+			"forbidden": cty.ObjectVal(map[string]cty.Value{
+				"kind":    cty.StringVal("merge"),
+				"address": cty.StringVal("merge.integrate"),
+			}),
+			"unknown_after": cty.UnknownVal(cty.List(testActionObjType())),
+			"unknown_items": cty.UnknownVal(cty.List(cty.String)),
+		}),
+	}
+}
+
+func TestWorkerAfterListAcceptsActionReferences(t *testing.T) {
+	w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [action.tool.notify]
+}`, testActionRefVariables())
+	require.NoError(t, err)
+
+	cfg := w.WorkerConfig()
+	require.True(t, cfg.After.Type().IsTupleType())
+	require.Equal(t, 1, cfg.After.LengthInt())
+	elem := cfg.After.Index(cty.NumberIntVal(0))
+	require.Equal(t, "action", elem.GetAttr("kind").AsString())
+	require.Equal(t, "action.tool.notify", elem.GetAttr("address").AsString())
+	require.True(t, cfg.After.RawEquals(cty.TupleVal([]cty.Value{testActionNotifyValue()})))
+}
+
+func TestWorkerAfterOmittedAndEmpty(t *testing.T) {
+	base := `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+%s}`
+
+	w, err := decodeWorkerHCL(t, fmt.Sprintf(base, ""), testActionRefVariables())
+	require.NoError(t, err)
+	require.Equal(t, cty.NilVal, w.WorkerConfig().After)
+
+	w, err = decodeWorkerHCL(t, fmt.Sprintf(base, "  after = null\n"), testActionRefVariables())
+	require.NoError(t, err)
+	require.Equal(t, cty.NilVal, w.WorkerConfig().After)
+
+	for _, expr := range []string{"[]", "tolist([])"} {
+		w, err = decodeWorkerHCL(t, fmt.Sprintf(base, "  after = "+expr+"\n"), testActionRefVariables())
+		require.NoError(t, err, expr)
+		after := w.WorkerConfig().After
+		require.True(t, after.IsKnown(), expr)
+		require.Equal(t, 0, after.LengthInt(), expr)
+		require.True(t, after.RawEquals(cty.EmptyTupleVal), expr)
+	}
+}
+
+func TestWorkerAfterRejectsNonList(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = "action.tool.notify"
+}`, testActionRefVariables())
+	require.ErrorContains(t, err, `worker "w" after must be a list or tuple of action block references, got string`)
+}
+
+func TestWorkerAfterRejectsNonObjectElement(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = ["action.tool.notify"]
+}`, testActionRefVariables())
+	require.ErrorContains(t, err, `worker "w" after element 0 must be an action block reference, got string`)
+}
+
+func TestWorkerAfterRejectsWrongKind(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [refs.worker]
+}`, testActionRefVariables())
+	require.ErrorContains(t, err, `worker "w" after element 0 must reference an action block`)
+	require.ErrorContains(t, err, `"worker"`)
+}
+
+func TestWorkerAfterDefersUnknownValues(t *testing.T) {
+	base := `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = %s
+}`
+
+	for _, expr := range []string{
+		"refs.unknown_after",
+		"[for item in refs.unknown_items : action.tool.notify]",
+	} {
+		w, err := decodeWorkerHCL(t, fmt.Sprintf(base, expr), testActionRefVariables())
+		require.NoError(t, err, expr)
+		after := w.WorkerConfig().After
+		require.NotEqual(t, cty.NilVal, after, expr)
+		require.False(t, after.IsNull(), expr)
+		require.False(t, after.IsWhollyKnown(), expr)
+	}
+}
+
+func TestWorkerConfigJSONRoundTripPreservesAfter(t *testing.T) {
+	w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [action.tool.notify]
+}`, testActionRefVariables())
+	require.NoError(t, err)
+	cfg := w.WorkerConfig()
+
+	encoded, err := json.Marshal(cfg)
+	require.NoError(t, err)
+
+	var decoded Config
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.NotEqual(t, cty.NilVal, decoded.After)
+	require.True(t, decoded.After.RawEquals(cfg.After))
+
+	unknown, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = refs.unknown_after
+}`, testActionRefVariables())
+	require.NoError(t, err)
+	_, err = json.Marshal(unknown.WorkerConfig())
+	require.NoError(t, err)
+}
+
+func TestWorkerAfterRejectsNullElement(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [null]
+}`, testActionRefVariables())
+	require.ErrorContains(t, err, `worker "w" after element 0 must be an action block reference, got dynamic`)
+}
+
+func TestWorkerAfterRejectsMissingKind(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [{ address = "action.tool.notify" }]
+}`, testActionRefVariables())
+	require.ErrorContains(t, err, `worker "w" after element 0 must be an action block reference (missing kind)`)
+}
+
+func TestWorkerAfterRejectsNullKind(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [{ kind = null, address = "action.tool.notify" }]
+}`, testActionRefVariables())
+	require.ErrorContains(t, err, `worker "w" after element 0 must be an action block reference (missing kind)`)
+}
+
+func TestWorkerAfterRejectsNonStringKind(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [{ kind = 1, address = "action.tool.notify" }]
+}`, testActionRefVariables())
+	require.ErrorContains(t, err, `worker "w" after element 0 must be an action block reference (missing kind)`)
+}
+
+func TestWorkerAfterRejectsEmptyAddress(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [{ kind = "action", address = "" }]
+}`, testActionRefVariables())
+	require.ErrorContains(t, err, `worker "w" after element 0 reference address must be a non-empty string`)
+}

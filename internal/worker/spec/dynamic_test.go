@@ -852,3 +852,53 @@ dynamic_worker "verify" {
 	require.Equal(t, 2, *cfg2.Parallelism)
 	require.NotContains(t, cfg2.Items[0].Config.Artifacts, "extra")
 }
+
+func TestDynamicWorkerObjectAfterAcceptsActionReferences(t *testing.T) {
+	src := fmt.Sprintf(`
+dynamic_worker "implement" {
+  workers = [
+    %s,
+  ]
+}
+`, workerElement("impl", `after = [action.tool.notify]`))
+
+	d, err := decodeDynamicWorkerHCL(t, src, testActionRefVariables())
+	require.NoError(t, err)
+	require.NoError(t, d.ExecuteDuringPlan())
+
+	workers := d.DynamicWorkerConfig().Workers
+	require.Equal(t, 1, workers.LengthInt())
+	after := workers.Index(cty.NumberIntVal(0)).GetAttr("after")
+	require.True(t, after.Type().IsTupleType())
+	require.Equal(t, 1, after.LengthInt())
+	elem := after.Index(cty.NumberIntVal(0))
+	require.Equal(t, "action", elem.GetAttr("kind").AsString())
+	require.Equal(t, "action.tool.notify", elem.GetAttr("address").AsString())
+}
+
+func TestDynamicWorkerObjectAfterRejectsWrongKind(t *testing.T) {
+	src := fmt.Sprintf(`
+dynamic_worker "implement" {
+  workers = [
+    %s,
+  ]
+}
+`, workerElement("impl", `after = [refs.worker]`))
+
+	_, err := decodeDynamicWorkerHCL(t, src, testActionRefVariables())
+	require.ErrorContains(t, err, `worker "impl" after element 0 must reference an action block`)
+	require.ErrorContains(t, err, `"worker"`)
+}
+
+func TestDynamicWorkerObjectAfterRejectsMissingKind(t *testing.T) {
+	src := fmt.Sprintf(`
+dynamic_worker "implement" {
+  workers = [
+    %s,
+  ]
+}
+`, workerElement("impl", `after = [{ address = "action.tool.notify" }]`))
+
+	_, err := decodeDynamicWorkerHCL(t, src, testActionRefVariables())
+	require.ErrorContains(t, err, `worker "impl" after element 0 must be an action block reference (missing kind)`)
+}
