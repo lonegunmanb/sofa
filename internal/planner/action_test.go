@@ -1,14 +1,21 @@
 package planner
 
 import (
+	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/lonegunmanb/golden"
+	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
+	"github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )
+
+var _ actionspec.ToolRegistry = (*SofaConfig)(nil)
 
 func exportActionPlan(t *testing.T, source string) *plan.Plan {
 	t.Helper()
@@ -38,8 +45,13 @@ func TestPlanAcceptsActionBlocks(t *testing.T) {
 	t.Parallel()
 
 	exported := exportActionPlan(t, `
+sandbox "dev" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+`+actionTestGoTool+`
 action "tool" "list_files" {
-  tool    = "go_tool.list"
+  tool    = go_tool.list.id
   timeout = "5m"
 }
 
@@ -58,7 +70,13 @@ action "github_pr" "open" {
 }
 `)
 	byAddr := actionNodesByAddress(t, exported)
-	require.Len(t, byAddr, 3)
+	actionCount := 0
+	for _, node := range byAddr {
+		if node.Kind == "action" {
+			actionCount++
+		}
+	}
+	require.Equal(t, 3, actionCount)
 
 	for address, actionType := range map[string]string{
 		"action.tool.list_files": "tool",
@@ -79,7 +97,7 @@ action "github_pr" "open" {
 	}
 
 	toolNode := byAddr["action.tool.list_files"]
-	assert.Equal(t, "go_tool.list", toolNode.Config.GetAttr("tool_id").AsString())
+	assert.Contains(t, toolNode.Config.GetAttr("tool_id").AsString(), "tool_go_tool_list_")
 	assert.True(t, cty.NumberIntVal(int64(5*60*1e9)).RawEquals(toolNode.Config.GetAttr("timeout_nanoseconds")))
 	assert.Equal(t, "5m", toolNode.Config.GetAttr("timeout_raw").AsString())
 
@@ -140,9 +158,9 @@ sandbox "go_env" {
   runtime = "podman"
   image   = "ghcr.io/example/go:1.27"
 }
-
+`+actionTestGoTool+`
 action "tool" "list_files" {
-  tool    = "go_tool.list"
+  tool    = go_tool.list.id
   sandbox = sandbox.go_env
 }
 `)
@@ -187,8 +205,13 @@ func TestPlanActionRoundTripLossless(t *testing.T) {
 	t.Parallel()
 
 	exported := exportActionPlan(t, `
+sandbox "dev" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+`+actionTestGoToolWithPath+`
 action "tool" "list_files" {
-  tool = "go_tool.list"
+  tool = go_tool.list.id
   retry {
     lifecycle_retries = 3
   }
@@ -226,4 +249,201 @@ action "github_pr" "open" {
 	reEncoded, err := plan.Marshal(restored)
 	require.NoError(t, err)
 	assert.Equal(t, string(encoded), string(reEncoded))
+}
+
+// actionTestGoTool is a minimal registered tool used by tool-action fixtures. Its empty
+// Input object means no `config {}` block is required; its Output is a string.
+const actionTestGoTool = `
+go_tool "list" {
+  description = "List files"
+  source      = <<-GO
+    import "context"
+
+    type Input struct{}
+
+    type Output string
+
+    func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
+      out := Output("ok")
+      return ToolResponse[Output]{Accepted: true, Output: &out}, nil
+    }
+  GO
+}
+`
+
+// planActionError plans source and returns the first error, whether it is raised while
+// injecting module defaults, while decoding blocks, or while planning.
+// actionTestGoToolWithPath is a registered tool whose input is a single required string,
+// used to exercise `config {}` round-tripping.
+const actionTestGoToolWithPath = `
+go_tool "list" {
+  description = "List files"
+  source      = <<-GO
+    import "context"
+
+    type Input struct {
+      Path string ` + "`json:\"path\"`" + `
+    }
+
+    type Output string
+
+    func Invoke(ctx context.Context, in Input) (ToolResponse[Output], error) {
+      out := Output("ok")
+      return ToolResponse[Output]{Accepted: true, Output: &out}, nil
+    }
+  GO
+}
+`
+
+func planActionError(t *testing.T, source string) error {
+	t.Helper()
+
+	dir := t.TempDir()
+	writePlannerFile(t, filepath.Join(dir, "main.sofa.hcl"), source)
+	cfg := newTestPlanner(t, dir, nil)
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), dir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+	if err := cfg.Init(loaded.Blocks); err != nil {
+		return err
+	}
+	return cfg.RunPlan()
+}
+
+func TestPlanAutoBindsSingleRootSandboxToToolAction(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, `
+sandbox "dev" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+`+actionTestGoTool+`
+action "tool" "list_files" {
+  tool = go_tool.list.id
+}
+`)
+
+	node, ok := actionNodesByAddress(t, exported)["action.tool.list_files"]
+	require.True(t, ok, "missing exported action tool node")
+
+	sandbox := node.Config.GetAttr("sandbox")
+	require.False(t, sandbox.IsNull(), "sandbox must be auto-bound")
+	require.Equal(t, "sandbox.dev", sandbox.GetAttr("address").AsString())
+	require.Equal(t, "sandbox", sandbox.GetAttr("kind").AsString())
+}
+
+func TestPlanErrorsWhenToolActionHasNoSandbox(t *testing.T) {
+	t.Parallel()
+
+	err := planActionError(t, actionTestGoTool+`
+action "tool" "list_files" {
+  tool = go_tool.list.id
+}
+`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "action.tool.list_files requires a sandbox, but the root module declares no sandbox block")
+}
+
+func TestPlanErrorsWhenToolActionSandboxIsAmbiguous(t *testing.T) {
+	t.Parallel()
+
+	err := planActionError(t, `
+sandbox "a" {
+  runtime = "podman"
+  image   = "img:a"
+}
+sandbox "b" {
+  runtime = "podman"
+  image   = "img:b"
+}
+`+actionTestGoTool+`
+action "tool" "list_files" {
+  tool = go_tool.list.id
+}
+`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "action.tool.list_files encounters multiple sandbox blocks in root module (a, b); set sandbox explicitly")
+}
+
+func TestPlanToolActionExplicitSandboxWins(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, `
+sandbox "dev" {
+  runtime = "podman"
+  image   = "img:dev"
+}
+sandbox "other" {
+  runtime = "podman"
+  image   = "img:other"
+}
+`+actionTestGoTool+`
+action "tool" "list_files" {
+  tool    = go_tool.list.id
+  sandbox = sandbox.other
+}
+`)
+
+	node, ok := actionNodesByAddress(t, exported)["action.tool.list_files"]
+	require.True(t, ok, "missing exported action tool node")
+	assert.Equal(t, "sandbox.other", node.Config.GetAttr("sandbox").GetAttr("address").AsString())
+}
+
+func TestPlanDoesNotInjectSandboxIntoGitPushOrGitHubPRAction(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, `
+sandbox "dev" {
+  runtime = "podman"
+  image   = "img:dev"
+}
+
+action "git_push" "push" {}
+
+action "github_pr" "open" {}
+`)
+
+	byAddr := actionNodesByAddress(t, exported)
+	for _, address := range []string{"action.git_push.push", "action.github_pr.open"} {
+		node, ok := byAddr[address]
+		require.True(t, ok, "missing exported node %s", address)
+		assert.Equal(t, "action", node.Kind)
+	}
+}
+
+func TestPlanNestedModuleInheritsParentSandboxForToolAction(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	childDir := filepath.Join(rootDir, "child")
+	require.NoError(t, os.MkdirAll(childDir, 0o755))
+	writePlannerFile(t, filepath.Join(childDir, "child.sofa.hcl"), actionTestGoTool+`
+action "tool" "list_files" {
+  tool = go_tool.list.id
+}
+`)
+	writePlannerFile(t, filepath.Join(rootDir, "workflow.sofa.hcl"), `
+sandbox "dev" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+module "audit" {
+  source = "./child"
+}
+`)
+
+	cfg := newTestPlanner(t, rootDir, nil)
+	initPlanner(t, cfg, rootDir)
+	require.NoError(t, cfg.RunPlan())
+
+	childCfg, ok := cfg.PlannedModules()["module.audit"].ChildConfig.(*SofaConfig)
+	require.True(t, ok, "missing planned child module")
+	blocks := golden.Blocks[actionspec.PlannedBlock](childCfg)
+	require.Len(t, blocks, 1)
+
+	sandbox := blocks[0].ActionConfig().Sandbox
+	require.False(t, sandbox.IsNull(), "child tool action must inherit the root sandbox")
+	assert.Equal(t, "sandbox.dev", sandbox.GetAttr("address").AsString())
 }
