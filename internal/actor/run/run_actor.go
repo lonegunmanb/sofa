@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
@@ -39,6 +40,7 @@ import (
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
+	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -156,6 +158,10 @@ type nodeStateRecord struct {
 	// AfterChainArmed marks a host whose own work finished, so its chain may dispatch.
 	AfterChainArmed bool   `json:"after_chain_armed,omitempty"`
 	ErrorMessage    string `json:"error_message,omitempty"`
+	// TrapReworkCounts enforces `rework.max_reworks`. Keys are
+	// "canonicalHost|trapAddress|reworkName" and the counters are deliberately NEVER cleared by
+	// rerun/reset/cascade, otherwise an operator rerun would reset the rework budget.
+	TrapReworkCounts map[string]int `json:"trap_rework_counts,omitempty"`
 }
 
 type persistedRunState struct {
@@ -180,8 +186,20 @@ type persistedRunState struct {
 	PublishedArtifacts    map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"`
 	EvaluatedPreserves    map[string]git.PreserveRef            `json:"evaluated_preserves,omitempty"`
 	Outputs               map[string]EvaluatedOutput            `json:"outputs,omitempty"`
-	CreatedAt             time.Time                             `json:"created_at"`
-	UpdatedAt             time.Time                             `json:"updated_at"`
+	// TrapDecisions holds `trap "human"` cards raised by hosts without a NodeActor (merge hosts).
+	TrapDecisions []node.DecisionCard `json:"trap_decisions,omitempty"`
+	// TrapTimerReminders maps a registered step reminder name to the suspended timer step it
+	// wakes, so reminder routing survives a cold start without extra Dapr state.
+	TrapTimerReminders map[string]trapTimerReminderRecord `json:"trap_timer_reminders,omitempty"`
+	CreatedAt          time.Time                          `json:"created_at"`
+	UpdatedAt          time.Time                          `json:"updated_at"`
+}
+
+// trapTimerReminderRecord binds one per-step Dapr reminder to its suspended timer trap step.
+type trapTimerReminderRecord struct {
+	HostCanonical string     `json:"host_canonical"`
+	StepIndex     int        `json:"step_index"`
+	DeadlineAt    *time.Time `json:"deadline_at,omitempty"`
 }
 
 // RunActor orchestrates a single Run DAG non-blockingly across NodeActors and MergeActors.
@@ -271,7 +289,7 @@ func (a *RunActor) SetStateManager(sm actor.StateManagerContext) {
 
 // ReminderCall implements actor.ReminderCallee. State mutations are saved explicitly.
 func (a *RunActor) ReminderCall(reminderName string, _ []byte, _, _ string) {
-	if reminderName != a.opts.ReconcileReminder {
+	if reminderName != a.opts.ReconcileReminder && !isTrapTimerReminderName(reminderName) {
 		return
 	}
 	ctx := context.Background()
@@ -287,6 +305,8 @@ func (a *RunActor) ReminderCall(reminderName string, _ []byte, _, _ string) {
 		}
 		return
 	}
+	// A trap-timer reminder only wakes the reconciler: the planning pass itself decides whether
+	// the persisted deadline has really elapsed, which keeps duplicate fires idempotent.
 	_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "reminder"})
 }
 
@@ -756,10 +776,10 @@ func seedPlanNodesRecursive(st *persistedRunState, p *plan.Plan, modulePrefix st
 			if n.Kind == "module" && n.Module != nil && n.Module.Plan != nil {
 				seedPlanNodesRecursive(st, n.Module.Plan, canon)
 			}
-		case "action":
-			// action blocks are pure declarative resources (Stage 5 slice 050 §3.1): they never
-			// own a nodeStateRecord or a NodeActor and are only executed through the `after`
-			// chain of a worker/dynamic_worker/merge host.
+		case "action", "trap":
+			// action and trap blocks are pure declarative resources (Stage 5 slice 050 §3.1 and
+			// slice 051 §3.2): they never own a nodeStateRecord or a NodeActor and are only
+			// executed through the `after` chain of a worker/dynamic_worker/merge host.
 		}
 	}
 }
@@ -942,13 +962,18 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		}
 
 		if planResult.statusChanged || len(planResult.dispatches) > 0 || len(planResult.enqueues) > 0 ||
-			len(planResult.afterDispatches) > 0 || planResult.mutated {
+			len(planResult.afterDispatches) > 0 || len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 ||
+			planResult.mutated || planResult.persist {
 			if err := a.saveStateLocked(ctx, st); err != nil {
 				a.mu.Unlock()
 				return nil, err
 			}
 		}
 		a.mu.Unlock()
+
+		if len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 {
+			a.applyTrapSuspensionActions(ctx, st, planResult)
+		}
 
 		if planResult.statusChanged || st.Status != prevStatus {
 			if req != nil && req.Reason == "operator-recovery" {
@@ -1271,8 +1296,29 @@ type reconcilePlanResult struct {
 	reworkAdvances   []mergeReworkAdvanceAction
 	fallbackAdvances []fallbackAdvanceAction
 	afterDispatches  []afterStepDispatch
-	mutated          bool
-	statusChanged    bool
+	// trapReminders are per-step trap-timer reminders to (un)register after the actor lock is
+	// released; they never run inside the planning pass.
+	trapReminders []trapReminderAction
+	// trapCards are `trap "human"` cards to raise on a host NodeActor after the lock is released.
+	trapCards []trapCardAction
+	mutated   bool
+	// persist forces a state write without waking the reconciler loop. Arming a trap step must
+	// survive a crash but must never spin `Reconcile`.
+	persist       bool
+	statusChanged bool
+}
+
+// trapReminderAction (un)registers one per-step trap-timer reminder outside the actor lock.
+type trapReminderAction struct {
+	name       string
+	dueTime    time.Duration
+	unregister bool
+}
+
+// trapCardAction raises one `trap "human"` decision card on a host NodeActor.
+type trapCardAction struct {
+	hostCanon string
+	req       *node.RaiseTrapDecisionReq
 }
 
 func (a *RunActor) planReconcileActionsLocked(
@@ -1594,8 +1640,9 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				res.mutated = true
 			}
 
-		case "action":
-			// Declarative only: no top-level dispatch, see seedPlanNodesRecursive.
+		case "action", "trap":
+			// Declarative only: no top-level dispatch, see seedPlanNodesRecursive. A trap step is
+			// suspended from planAfterStepDispatchesLocked instead.
 
 		case "merge":
 			rec := ensureNodeRecord(st, n, modulePrefix)
@@ -2321,6 +2368,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	var cancelMerges []cancelMergeAction
 	var shouldReconcile bool
 	var statusChanged bool
+	resetReason := "upstream fallback cascade"
 
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
@@ -2343,7 +2391,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			ErrorMessage: fmt.Sprintf("node %q not found", notice.NodeAddr),
 		}, nil
 	}
-	if isDuplicateAckedNodeEvent(rec, notice) {
+	if notice.TrapAnswer == nil && isDuplicateAckedNodeEvent(rec, notice) {
 		guard := cloneFallbackAdvanceGuard(rec.FallbackAdvancing)
 		runStatus := st.Status
 		a.mu.Unlock()
@@ -2386,7 +2434,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			ErrorMessage: fmt.Sprintf("node %q not found", notice.NodeAddr),
 		}, nil
 	}
-	if isDuplicateAckedNodeEvent(rec, notice) {
+	if notice.TrapAnswer == nil && isDuplicateAckedNodeEvent(rec, notice) {
 		guard := cloneFallbackAdvanceGuard(rec.FallbackAdvancing)
 		runStatus := st.Status
 		a.mu.Unlock()
@@ -2408,212 +2456,229 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	}
 	prevStatus := st.Status
 
-	switch notice.Status {
-	case node.StatusQueuedSlot, node.StatusRunning:
-		rec.Status = notice.Status
-		if st.Status == RunStatusWaitingHuman && !hasWaitingHuman(&st) {
-			st.Status = RunStatusRunning
+	if notice.TrapAnswer != nil {
+		trapAct, tErr := applyTrapAnswerLocked(&st, loaded, rec, notice)
+		if tErr != nil {
+			// A rejected trap answer leaves the card PENDING and the chain parked.
+			a.mu.Unlock()
+			return nil, tErr
 		}
-
-	case node.StatusWaitingHuman:
-		rec.Status = node.StatusWaitingHuman
-		if !st.ManualPaused && st.Status == RunStatusRunning {
-			st.Status = RunStatusWaitingHuman
-		}
-
-	case node.StatusPaused:
-		rec.Status = node.StatusPaused
-		if (st.ManualPaused || st.Status == RunStatusPausing) && !hasInFlightExecution(&st) {
-			st.Status = RunStatusPaused
-		}
-		shouldReconcile = !st.ManualPaused
-
-	case node.StatusSucceeded:
-		rec.Status = node.StatusSucceeded
-		rec.ErrorMessage = ""
-		if notice.Outcome != nil {
-			if notice.Outcome.WorkBranch != "" {
-				rec.WorkBranch = notice.Outcome.WorkBranch
+		resetActs = trapAct.resetActs
+		cancelMerges = trapAct.cancelMerges
+		advanceAct = trapAct.advance
+		shouldReconcile = trapAct.reconcile
+		resetReason = trapAct.resetReason
+	} else {
+		switch notice.Status {
+		case node.StatusQueuedSlot, node.StatusRunning:
+			rec.Status = notice.Status
+			if st.Status == RunStatusWaitingHuman && !hasWaitingHuman(&st) {
+				st.Status = RunStatusRunning
 			}
-			if notice.Outcome.CommitSHA != "" {
-				rec.CommitSHA = notice.Outcome.CommitSHA
+
+		case node.StatusWaitingHuman:
+			rec.Status = node.StatusWaitingHuman
+			if !st.ManualPaused && st.Status == RunStatusRunning {
+				st.Status = RunStatusWaitingHuman
 			}
-			if len(notice.Outcome.ResultJSON) > 0 {
-				s := string(notice.Outcome.ResultJSON)
-				rec.Result = &s
+
+		case node.StatusPaused:
+			rec.Status = node.StatusPaused
+			if (st.ManualPaused || st.Status == RunStatusPausing) && !hasInFlightExecution(&st) {
+				st.Status = RunStatusPaused
 			}
-			if len(notice.Outcome.Artifacts) > 0 {
-				rec.Artifacts = slices.Clone(notice.Outcome.Artifacts)
-				for _, art := range notice.Outcome.Artifacts {
-					st.PublishedArtifacts[art.ID] = art
+			shouldReconcile = !st.ManualPaused
+
+		case node.StatusSucceeded:
+			rec.Status = node.StatusSucceeded
+			rec.ErrorMessage = ""
+			if notice.Outcome != nil {
+				if notice.Outcome.WorkBranch != "" {
+					rec.WorkBranch = notice.Outcome.WorkBranch
 				}
-			}
-		}
-		if hasChain, chainErr := a.resolveAfterChainLocked(&st, loaded, rec); chainErr != nil {
-			rec.Status = node.StatusFailed
-			rec.ErrorMessage = chainErr.Error()
-			st.Status = RunStatusFailed
-			st.ErrorMessage = fmt.Sprintf("node %s after chain: %s", notice.NodeAddr, chainErr.Error())
-			break
-		} else if hasChain {
-			// The host keeps the slot (RUNNING) until every after step succeeds.
-			rec.Status = node.StatusRunning
-		}
-		if rec.ParentDynamicAddr != "" {
-			if dynRec := st.Nodes[rec.ParentDynamicAddr]; dynRec != nil {
-				updateDynamicAggregateStatus(&st, dynRec)
-			}
-		}
-		shouldReconcile = true
-
-	case node.StatusFailed:
-		rec.Status = node.StatusFailed
-		rec.ErrorMessage = notice.ErrorMessage
-		if notice.ErrorMessage == "" && notice.Outcome != nil {
-			rec.ErrorMessage = notice.Outcome.FailureReason
-		}
-		st.Status = RunStatusFailed
-		st.ErrorMessage = fmt.Sprintf("node %s failed: %s", notice.NodeAddr, rec.ErrorMessage)
-
-	case node.StatusFallbackTriggered:
-		rec.Status = node.StatusFallbackTriggered
-		rec.FallbackAdvancing = nil
-		if notice.Outcome == nil {
-			st.Status = RunStatusFailed
-			st.ErrorMessage = fmt.Sprintf("node %s triggered fallback without outcome", notice.NodeAddr)
-			break
-		}
-		fbName := notice.Outcome.FallbackName
-		maxReworks, plannedTarget, fbErr := lookupFallbackSpec(loaded.Plan, notice.NodeAddr, fbName)
-		if fbErr != nil {
-			rec.Status = node.StatusFailed
-			rec.ErrorMessage = fbErr.Error()
-			st.Status = RunStatusFailed
-			st.ErrorMessage = fbErr.Error()
-			break
-		}
-		if rec.FallbackCounts == nil {
-			rec.FallbackCounts = make(map[string]int)
-		}
-		rec.FallbackCounts[fbName]++
-		if rec.FallbackCounts[fbName] > maxReworks {
-			rec.Status = node.StatusFailed
-			rec.ErrorMessage = fmt.Sprintf("fallback %q exceeded max_reworks (%d)", fbName, maxReworks)
-			st.Status = RunStatusFailed
-			st.ErrorMessage = fmt.Sprintf("node %s %s", notice.NodeAddr, rec.ErrorMessage)
-			break
-		}
-
-		targetCanon := notice.Outcome.FallbackTarget
-		if strings.TrimSpace(targetCanon) == "" {
-			targetCanon = plannedTarget
-		}
-		targetCanon = resolveModuleScopedTarget(rec.ModulePath, targetCanon)
-		targetRec, targetOK := st.Nodes[targetCanon]
-		if !targetOK {
-			rec.Status = node.StatusFailed
-			st.Status = RunStatusFailed
-			st.ErrorMessage = fmt.Sprintf("fallback target %q not found", targetCanon)
-			break
-		}
-
-		// Compute affected downstream nodes from targetCanon (excluding targetCanon itself, which gets AdvanceForRework).
-		downstream := collectDownstreamNodes(loaded.Plan, &st, targetCanon)
-		if anyMergedIntoSharedBranch(&st, downstream) || targetRec.MergedIntoSharedBranch {
-			rec.Status = node.StatusFailed
-			st.Status = RunStatusFailed
-			st.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
-			break
-		}
-
-		// Cancel affected MergeActor tickets & reset downstream state in RunActor.
-		for _, dsAddr := range downstream {
-			if strings.HasSuffix(dsAddr, "::outputs") {
-				modAddr := strings.TrimSuffix(dsAddr, "::outputs")
-				if modRec := st.Nodes[modAddr]; modRec != nil && modRec.Kind == "module" {
-					modRec.Status = node.StatusPending
-					modRec.ModuleOutputs = nil
-					modRec.ErrorMessage = ""
+				if notice.Outcome.CommitSHA != "" {
+					rec.CommitSHA = notice.Outcome.CommitSHA
 				}
-				continue
-			}
-			dsRec := st.Nodes[dsAddr]
-			if dsRec == nil {
-				continue
-			}
-			if dsRec.Kind == "merge" {
-				if dsRec.RepoURL != "" && dsRec.TargetBranch != "" {
-					cancelMerges = append(cancelMerges, cancelMergeAction{
-						repoURL:      dsRec.RepoURL,
-						targetBranch: dsRec.TargetBranch,
-						req: &merge.CancelByRunReq{
-							RunID:         st.RunID,
-							MergeNodeAddr: dsRec.CanonicalAddress,
-							Reason:        "fallback:" + fbName,
-						},
-					})
+				if len(notice.Outcome.ResultJSON) > 0 {
+					s := string(notice.Outcome.ResultJSON)
+					rec.Result = &s
 				}
-				resetMergeRecordForCascade(dsRec)
-				continue
-			}
-			if dsRec.Kind == "dynamic_worker" {
-				resetDynamicParentForCascade(&st, dsRec, &resetActs)
-				continue
-			}
-			if dsRec.Kind == "module" {
-				resetModuleRecordForCascade(dsRec)
-				continue
-			}
-			if dsRec.Kind == "worker" {
-				resetWorkerRecordForCascade(dsRec, false)
-				if dsRec.ParentDynamicAddr != "" {
-					if dyn := st.Nodes[dsRec.ParentDynamicAddr]; dyn != nil {
-						updateDynamicAggregateStatus(&st, dyn)
+				if len(notice.Outcome.Artifacts) > 0 {
+					rec.Artifacts = slices.Clone(notice.Outcome.Artifacts)
+					for _, art := range notice.Outcome.Artifacts {
+						st.PublishedArtifacts[art.ID] = art
 					}
 				}
-				resetActs = append(resetActs, dsAddr)
 			}
+			if hasChain, chainErr := a.resolveAfterChainLocked(&st, loaded, rec); chainErr != nil {
+				rec.Status = node.StatusFailed
+				rec.ErrorMessage = chainErr.Error()
+				st.Status = RunStatusFailed
+				st.ErrorMessage = fmt.Sprintf("node %s after chain: %s", notice.NodeAddr, chainErr.Error())
+				break
+			} else if hasChain {
+				// The host keeps the slot (RUNNING) until every after step succeeds.
+				rec.Status = node.StatusRunning
+			}
+			if rec.ParentDynamicAddr != "" {
+				if dynRec := st.Nodes[rec.ParentDynamicAddr]; dynRec != nil {
+					updateDynamicAggregateStatus(&st, dynRec)
+				}
+			}
+			shouldReconcile = true
+
+		case node.StatusFailed:
+			rec.Status = node.StatusFailed
+			rec.ErrorMessage = notice.ErrorMessage
+			if notice.ErrorMessage == "" && notice.Outcome != nil {
+				rec.ErrorMessage = notice.Outcome.FailureReason
+			}
+			st.Status = RunStatusFailed
+			st.ErrorMessage = fmt.Sprintf("node %s failed: %s", notice.NodeAddr, rec.ErrorMessage)
+
+		case node.StatusFallbackTriggered:
+			rec.Status = node.StatusFallbackTriggered
+			rec.FallbackAdvancing = nil
+			if notice.Outcome == nil {
+				st.Status = RunStatusFailed
+				st.ErrorMessage = fmt.Sprintf("node %s triggered fallback without outcome", notice.NodeAddr)
+				break
+			}
+			fbName := notice.Outcome.FallbackName
+			maxReworks, plannedTarget, fbErr := lookupFallbackSpec(loaded.Plan, notice.NodeAddr, fbName)
+			if fbErr != nil {
+				rec.Status = node.StatusFailed
+				rec.ErrorMessage = fbErr.Error()
+				st.Status = RunStatusFailed
+				st.ErrorMessage = fbErr.Error()
+				break
+			}
+			if rec.FallbackCounts == nil {
+				rec.FallbackCounts = make(map[string]int)
+			}
+			rec.FallbackCounts[fbName]++
+			if rec.FallbackCounts[fbName] > maxReworks {
+				rec.Status = node.StatusFailed
+				rec.ErrorMessage = fmt.Sprintf("fallback %q exceeded max_reworks (%d)", fbName, maxReworks)
+				st.Status = RunStatusFailed
+				st.ErrorMessage = fmt.Sprintf("node %s %s", notice.NodeAddr, rec.ErrorMessage)
+				break
+			}
+
+			targetCanon := notice.Outcome.FallbackTarget
+			if strings.TrimSpace(targetCanon) == "" {
+				targetCanon = plannedTarget
+			}
+			targetCanon = resolveModuleScopedTarget(rec.ModulePath, targetCanon)
+			targetRec, targetOK := st.Nodes[targetCanon]
+			if !targetOK {
+				rec.Status = node.StatusFailed
+				st.Status = RunStatusFailed
+				st.ErrorMessage = fmt.Sprintf("fallback target %q not found", targetCanon)
+				break
+			}
+
+			// Compute affected downstream nodes from targetCanon (excluding targetCanon itself, which gets AdvanceForRework).
+			downstream := collectDownstreamNodes(loaded.Plan, &st, targetCanon)
+			if anyMergedIntoSharedBranch(&st, downstream) || targetRec.MergedIntoSharedBranch {
+				rec.Status = node.StatusFailed
+				st.Status = RunStatusFailed
+				st.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
+				break
+			}
+
+			// Cancel affected MergeActor tickets & reset downstream state in RunActor.
+			for _, dsAddr := range downstream {
+				if strings.HasSuffix(dsAddr, "::outputs") {
+					modAddr := strings.TrimSuffix(dsAddr, "::outputs")
+					if modRec := st.Nodes[modAddr]; modRec != nil && modRec.Kind == "module" {
+						modRec.Status = node.StatusPending
+						modRec.ModuleOutputs = nil
+						modRec.ErrorMessage = ""
+					}
+					continue
+				}
+				dsRec := st.Nodes[dsAddr]
+				if dsRec == nil {
+					continue
+				}
+				if dsRec.Kind == "merge" {
+					if dsRec.RepoURL != "" && dsRec.TargetBranch != "" {
+						cancelMerges = append(cancelMerges, cancelMergeAction{
+							repoURL:      dsRec.RepoURL,
+							targetBranch: dsRec.TargetBranch,
+							req: &merge.CancelByRunReq{
+								RunID:         st.RunID,
+								MergeNodeAddr: dsRec.CanonicalAddress,
+								Reason:        "fallback:" + fbName,
+							},
+						})
+					}
+					resetMergeRecordForCascade(dsRec)
+					continue
+				}
+				if dsRec.Kind == "dynamic_worker" {
+					resetDynamicParentForCascade(&st, dsRec, &resetActs)
+					continue
+				}
+				if dsRec.Kind == "module" {
+					resetModuleRecordForCascade(dsRec)
+					continue
+				}
+				if dsRec.Kind == "worker" {
+					resetWorkerRecordForCascade(dsRec, false)
+					if dsRec.ParentDynamicAddr != "" {
+						if dyn := st.Nodes[dsRec.ParentDynamicAddr]; dyn != nil {
+							updateDynamicAggregateStatus(&st, dyn)
+						}
+					}
+					resetActs = append(resetActs, dsAddr)
+				}
+			}
+
+			// Re-pin target BaseSHA from the upstream if needed and advance target node epoch.
+			targetRec.Status = node.StatusPending
+			targetRec.Result = nil
+			targetRec.Artifacts = nil
+			targetRec.CommitSHA = ""
+			targetRec.PendingFallbackReason = notice.Outcome.FallbackReason
+			targetRec.PendingFallbackArtifacts = slices.Clone(notice.Outcome.FallbackArtifacts)
+			if targetRec.CurrentEpoch == 0 {
+				targetRec.CurrentEpoch = 1
+			}
+			expectedEpoch := targetRec.CurrentEpoch + 1
+			rec.FallbackAdvancing = &fallbackAdvanceGuard{
+				FallbackName:    fbName,
+				TriggerNodeAddr: notice.NodeAddr,
+				SourceEpoch:     notice.Epoch,
+				TargetNodeAddr:  targetCanon,
+				ExpectedEpoch:   expectedEpoch,
+				Reason:          notice.Outcome.FallbackReason,
+				ResetNodeAddrs:  slices.Clone(resetActs),
+				CancelMerges:    persistedFallbackCancels(cancelMerges),
+			}
+			advanceAct = &struct {
+				canonAddr string
+				req       *node.AdvanceForReworkReq
+			}{
+				canonAddr: targetCanon,
+				req: &node.AdvanceForReworkReq{
+					BaseSHA:           targetRec.BaseSHA,
+					BasedSource:       targetRec.BasedSource,
+					Reason:            notice.Outcome.FallbackReason,
+					ExpectedEpoch:     expectedEpoch,
+					FallbackArtifacts: slices.Clone(notice.Outcome.FallbackArtifacts),
+				},
+			}
+			shouldReconcile = !st.ManualPaused
 		}
 
-		// Re-pin target BaseSHA from the upstream if needed and advance target node epoch.
-		targetRec.Status = node.StatusPending
-		targetRec.Result = nil
-		targetRec.Artifacts = nil
-		targetRec.CommitSHA = ""
-		targetRec.PendingFallbackReason = notice.Outcome.FallbackReason
-		targetRec.PendingFallbackArtifacts = slices.Clone(notice.Outcome.FallbackArtifacts)
-		if targetRec.CurrentEpoch == 0 {
-			targetRec.CurrentEpoch = 1
-		}
-		expectedEpoch := targetRec.CurrentEpoch + 1
-		rec.FallbackAdvancing = &fallbackAdvanceGuard{
-			FallbackName:    fbName,
-			TriggerNodeAddr: notice.NodeAddr,
-			SourceEpoch:     notice.Epoch,
-			TargetNodeAddr:  targetCanon,
-			ExpectedEpoch:   expectedEpoch,
-			Reason:          notice.Outcome.FallbackReason,
-			ResetNodeAddrs:  slices.Clone(resetActs),
-			CancelMerges:    persistedFallbackCancels(cancelMerges),
-		}
-		advanceAct = &struct {
-			canonAddr string
-			req       *node.AdvanceForReworkReq
-		}{
-			canonAddr: targetCanon,
-			req: &node.AdvanceForReworkReq{
-				BaseSHA:           targetRec.BaseSHA,
-				BasedSource:       targetRec.BasedSource,
-				Reason:            notice.Outcome.FallbackReason,
-				ExpectedEpoch:     expectedEpoch,
-				FallbackArtifacts: slices.Clone(notice.Outcome.FallbackArtifacts),
-			},
-		}
-		shouldReconcile = !st.ManualPaused
 	}
 
-	rec.LastAckedEventEpoch = notice.Epoch
-	rec.LastAckedEventStatus = notice.Status
+	if notice.TrapAnswer == nil {
+		rec.LastAckedEventEpoch = notice.Epoch
+		rec.LastAckedEventStatus = notice.Status
+	}
 	if st.Status != prevStatus {
 		statusChanged = true
 	}
@@ -2655,12 +2720,18 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		resp, rErr := a.opts.NodeController.ResetForRerun(stepCtx, st.RunID, rs, &node.ResetForRerunReq{
 			ClearBaseSHA: true,
-			Reason:       "upstream fallback cascade",
+			Reason:       resetReason,
 		})
 		cancelStep()
 		if rErr == nil && resp != nil {
 			a.updateNodeEpochFromRPC(ctx, rs, resp.Epoch, node.StatusPending)
 		}
+		if notice.TrapAnswer != nil {
+			a.clearAfterStepsMirror(ctx, st, rs)
+		}
+	}
+	if notice.TrapAnswer != nil && advanceAct != nil {
+		a.clearAfterStepsMirror(ctx, st, advanceAct.canonAddr)
 	}
 	if advanceAct != nil && (len(cancelMerges) > 0 || len(resetActs) > 0) {
 		a.clearFallbackCascadeActions(ctx, notice.NodeAddr, notice.Epoch, advanceAct.canonAddr)
@@ -3781,6 +3852,8 @@ func (a *RunActor) ListDecisions(ctx context.Context, _ *ListDecisionsReq) (*Lis
 		}
 		cards = append(cards, ns.DecisionCards...)
 	}
+	// Merge hosts own no NodeActor, so their trap human cards live in the Run state.
+	cards = append(cards, st.TrapDecisions...)
 	return &ListDecisionsResp{
 		RunID:     st.RunID,
 		Decisions: cards,
@@ -4346,9 +4419,10 @@ func areLocalDepsSucceeded(
 
 func isLocalDepSucceeded(st *persistedRunState, depNode plan.NodeSpec, modulePrefix string) bool {
 	switch depNode.Kind {
-	// `action` blocks are pure declarative resources: they never own a node record, so a
-	// dependency on one is always satisfied (Stage 5 slice 050 §3.1).
-	case "source", "sandbox", "harness", "model_provider", "mcp_server", "go_tool", "external_tool", "preserve", "action":
+	// `action` and `trap` blocks are pure declarative resources: they never own a node record,
+	// so a dependency on one is always satisfied (Stage 5 slices 050 §3.1 and 051 §3.2). A trap
+	// after step gates its own host through the host's `after` chain instead.
+	case "source", "sandbox", "harness", "model_provider", "mcp_server", "go_tool", "external_tool", "preserve", "action", "trap":
 		return true
 	default:
 		rec := st.Nodes[canonicalForNode(depNode, modulePrefix)]
@@ -4376,8 +4450,9 @@ func areModuleChildrenSucceeded(st *persistedRunState, childPlan *plan.Plan, mod
 func allDAGNodesSucceeded(st *persistedRunState) bool {
 	for _, rec := range st.Nodes {
 		switch rec.Kind {
-		// `action` is deliberately absent: a declarative action block cannot block a Run from
-		// reaching RunStatusSucceeded (Stage 5 slice 050 §3.1).
+		// `action` and `trap` are deliberately absent: a declarative action/trap block cannot
+		// block a Run from reaching RunStatusSucceeded (Stage 5 slices 050 §3.1 and 051 §3.2).
+		// Trap after steps gate their host instead, through the host's after chain.
 		case "worker", "dynamic_worker", "merge", "module":
 			if rec.Status != node.StatusSucceeded {
 				return false
@@ -5416,3 +5491,502 @@ func restoreLedger(snap git.LedgerSnapshot) (*git.Ledger, error) {
 
 var _ = corespec.IsSensitive
 var _ = strconv.Itoa
+
+// trapAnswerActions is the post-lock side-effect plan of one resolved `trap "human"` answer.
+type trapAnswerActions struct {
+	advance *struct {
+		canonAddr string
+		req       *node.AdvanceForReworkReq
+	}
+	resetActs    []string
+	cancelMerges []cancelMergeAction
+	reconcile    bool
+	resetReason  string
+}
+
+// applyTrapAnswerLocked resolves one `trap_human` answer against the parked after step bound by
+// its card id. Resolution is idempotent: an unknown card or an already completed step is a no-op.
+func applyTrapAnswerLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	rec *nodeStateRecord,
+	notice *node.NodeEventNotification,
+) (trapAnswerActions, error) {
+	var act trapAnswerActions
+	answer := notice.TrapAnswer
+	if answer == nil || strings.TrimSpace(answer.CardID) == "" {
+		return act, nil
+	}
+	index := -1
+	for i := range rec.AfterSteps {
+		if rec.AfterSteps[i].TrapCardID == strings.TrimSpace(answer.CardID) {
+			index = i
+			break
+		}
+	}
+	if index < 0 {
+		return act, nil
+	}
+	step := &rec.AfterSteps[index]
+	if step.Status == node.StatusSucceeded {
+		return act, nil
+	}
+	trapNode, err := findTrapPlanNodeOrErr(loaded.Plan, notice.NodeAddr, step.Address)
+	if err != nil {
+		return act, err
+	}
+
+	selected := strings.TrimSpace(answer.SelectedOption)
+	feedback := strings.TrimSpace(answer.AnswerText)
+	outcome := strings.TrimSpace(answer.Outcome)
+	if outcome == "" {
+		outcome = selected
+	}
+	if outcome == "" {
+		return act, fmt.Errorf("%w: trap answer for %q carries no outcome", node.ErrInvalidInput, step.Address)
+	}
+	if selected != "" {
+		option, ok := lookupTrapOptionByID(decodeTrapOptionsValue(getCtyAttr(trapNode.Config, "options")), selected)
+		if !ok {
+			return act, fmt.Errorf("%w: option %q is not declared by trap %q", node.ErrInvalidDecision, selected, step.Address)
+		}
+		if option.RequireFeedback && feedback == "" {
+			return act, fmt.Errorf(
+				"%w: option %q requires feedback: answer_text is required: %w",
+				node.ErrInvalidInput, selected, node.ErrInvalidDecision,
+			)
+		}
+	}
+
+	if trapOutcomeMatches(readCtyStringListAttr(trapNode.Config, "pass_on"), outcome, selected) {
+		output, encErr := encodeTrapStepOutput(map[string]cty.Value{
+			"address":  cty.StringVal(step.Address),
+			"kind":     cty.StringVal(applyeval.AfterKindTrap),
+			"type":     cty.StringVal("human"),
+			"name":     cty.StringVal(readCtyStringAttr(trapNode.Config, "name")),
+			"outcome":  cty.StringVal(outcome),
+			"feedback": cty.StringVal(feedback),
+		})
+		if encErr != nil {
+			return act, encErr
+		}
+		step.Status = node.StatusSucceeded
+		step.Outcome = outcome
+		step.Output = output
+		step.ErrorMessage = ""
+		if !hasIncompleteAfterChain(rec) {
+			applyFinalAfterStepOutcome(rec)
+		}
+		act.reconcile = true
+		return act, nil
+	}
+
+	rework, ok := findTrapRework(decodeTrapReworksValue(getCtyAttr(trapNode.Config, "reworks")), outcome, selected)
+	if !ok {
+		return act, fmt.Errorf(
+			"%w: outcome %q of trap %q is neither declared in pass_on nor handled by a rework",
+			node.ErrInvalidInput, outcome, step.Address,
+		)
+	}
+
+	reason := fmt.Sprintf("trap %s rework %q: %s", step.Address, rework.name, nonEmptyString(feedback, selected, outcome))
+	if rec.TrapReworkCounts == nil {
+		rec.TrapReworkCounts = make(map[string]int)
+	}
+	countKey := rec.CanonicalAddress + "|" + step.Address + "|" + rework.name
+	rec.TrapReworkCounts[countKey]++
+	if budget := rework.budget(); rec.TrapReworkCounts[countKey] > budget {
+		message := fmt.Sprintf(
+			"trap %s rework %q exceeded max_reworks (%d)",
+			step.Address, rework.name, budget,
+		)
+		step.Status = node.StatusFailed
+		step.ErrorMessage = message
+		rec.Status = node.StatusFailed
+		rec.ErrorMessage = message
+		st.Status = RunStatusFailed
+		st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, message)
+		return act, nil
+	}
+	step.ReworkName = rework.name
+
+	target := strings.TrimSpace(rework.target)
+	if target == "" || target == "caller" {
+		// Caller rework: drop the whole resolved chain so the re-run resolves it again.
+		rec.AfterSteps = nil
+		rec.AfterChainResolved = false
+		rec.AfterChainArmed = false
+		rec.Result = nil
+		rec.Artifacts = nil
+		rec.CommitSHA = ""
+		rec.PendingFallbackReason = reason
+		rec.PendingFallbackArtifacts = nil
+		rec.Status = node.StatusPending
+		rec.ErrorMessage = ""
+		if rec.CurrentEpoch == 0 {
+			rec.CurrentEpoch = 1
+		}
+		expectedEpoch := rec.CurrentEpoch + 1
+		act.advance = &struct {
+			canonAddr string
+			req       *node.AdvanceForReworkReq
+		}{
+			canonAddr: rec.CanonicalAddress,
+			req: &node.AdvanceForReworkReq{
+				BaseSHA:       rec.BaseSHA,
+				BasedSource:   rec.BasedSource,
+				Reason:        reason,
+				ExpectedEpoch: expectedEpoch,
+			},
+		}
+		act.reconcile = true
+		act.resetReason = reason
+		return act, nil
+	}
+
+	targetCanon := resolveModuleScopedTarget(rec.ModulePath, target)
+	targetRec, targetOK := st.Nodes[targetCanon]
+	if !targetOK {
+		message := fmt.Sprintf("trap %s rework %q target %q not found", step.Address, rework.name, target)
+		step.Status = node.StatusFailed
+		step.ErrorMessage = message
+		rec.Status = node.StatusFailed
+		rec.ErrorMessage = message
+		st.Status = RunStatusFailed
+		st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, message)
+		return act, nil
+	}
+
+	downstream := collectDownstreamNodes(loaded.Plan, st, targetCanon)
+	if anyMergedIntoSharedBranch(st, downstream) || targetRec.MergedIntoSharedBranch {
+		step.Status = node.StatusFailed
+		step.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
+		rec.Status = node.StatusFailed
+		rec.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
+		st.Status = RunStatusFailed
+		st.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
+		return act, nil
+	}
+
+	var resetActs []string
+	var cancelMerges []cancelMergeAction
+	for _, dsAddr := range downstream {
+		if strings.HasSuffix(dsAddr, "::outputs") {
+			modAddr := strings.TrimSuffix(dsAddr, "::outputs")
+			if modRec := st.Nodes[modAddr]; modRec != nil && modRec.Kind == "module" {
+				modRec.Status = node.StatusPending
+				modRec.ModuleOutputs = nil
+				modRec.ErrorMessage = ""
+			}
+			continue
+		}
+		dsRec := st.Nodes[dsAddr]
+		if dsRec == nil {
+			continue
+		}
+		switch dsRec.Kind {
+		case "merge":
+			if dsRec.RepoURL != "" && dsRec.TargetBranch != "" {
+				cancelMerges = append(cancelMerges, cancelMergeAction{
+					repoURL:      dsRec.RepoURL,
+					targetBranch: dsRec.TargetBranch,
+					req: &merge.CancelByRunReq{
+						RunID:         st.RunID,
+						MergeNodeAddr: dsRec.CanonicalAddress,
+						Reason:        "trap-rework:" + rework.name,
+					},
+				})
+			}
+			resetMergeRecordForCascade(dsRec)
+		case "dynamic_worker":
+			resetDynamicParentForCascade(st, dsRec, &resetActs)
+		case "module":
+			resetModuleRecordForCascade(dsRec)
+		case "worker":
+			resetWorkerRecordForCascade(dsRec, false)
+			if dsRec.ParentDynamicAddr != "" {
+				if dyn := st.Nodes[dsRec.ParentDynamicAddr]; dyn != nil {
+					updateDynamicAggregateStatus(st, dyn)
+				}
+			}
+			resetActs = append(resetActs, dsAddr)
+		}
+	}
+
+	targetRec.Status = node.StatusPending
+	targetRec.Result = nil
+	targetRec.Artifacts = nil
+	targetRec.CommitSHA = ""
+	targetRec.PendingFallbackReason = reason
+	targetRec.PendingFallbackArtifacts = nil
+	if targetRec.CurrentEpoch == 0 {
+		targetRec.CurrentEpoch = 1
+	}
+	expectedEpoch := targetRec.CurrentEpoch + 1
+	// The guard is installed after the cascade reset loop, which clears FallbackAdvancing.
+	rec.FallbackAdvancing = &fallbackAdvanceGuard{
+		FallbackName:    "trap:" + rework.name,
+		TriggerNodeAddr: rec.CanonicalAddress,
+		SourceEpoch:     notice.Epoch,
+		TargetNodeAddr:  targetCanon,
+		ExpectedEpoch:   expectedEpoch,
+		Reason:          reason,
+		ResetNodeAddrs:  slices.Clone(resetActs),
+		CancelMerges:    persistedFallbackCancels(cancelMerges),
+	}
+	act.advance = &struct {
+		canonAddr string
+		req       *node.AdvanceForReworkReq
+	}{
+		canonAddr: targetCanon,
+		req: &node.AdvanceForReworkReq{
+			BaseSHA:       targetRec.BaseSHA,
+			BasedSource:   targetRec.BasedSource,
+			Reason:        reason,
+			ExpectedEpoch: expectedEpoch,
+		},
+	}
+	act.resetActs = resetActs
+	act.cancelMerges = cancelMerges
+	act.reconcile = !st.ManualPaused
+	act.resetReason = reason
+	return act, nil
+}
+
+// lookupTrapOptionByID returns the declared trap option with this id.
+func lookupTrapOptionByID(options []node.TrapOption, id string) (node.TrapOption, bool) {
+	for _, option := range options {
+		if option.ID == id {
+			return option, true
+		}
+	}
+	return node.TrapOption{}, false
+}
+
+// trapOutcomeMatches reports whether outcome (or the selected option id) is in a declared list.
+func trapOutcomeMatches(values []string, outcome, selected string) bool {
+	for _, v := range values {
+		if v == outcome || (selected != "" && v == selected) {
+			return true
+		}
+	}
+	return false
+}
+
+// trapReworkSpec is the planned `rework` block of a `trap "human"` block.
+type trapReworkSpec struct {
+	name        string
+	on          []string
+	target      string
+	maxReworks  int
+	reworksSeen bool
+}
+
+// budget is the effective `max_reworks` of the rework. The planner always exports a positive
+// value, but the runtime still applies the frozen default so the budget can never degrade into
+// an unbounded one.
+func (r trapReworkSpec) budget() int {
+	if r.maxReworks > 0 {
+		return r.maxReworks
+	}
+	return trapspec.DefaultMaxReworks
+}
+
+// findTrapRework picks the rework whose `on` list handles the resolved outcome.
+func findTrapRework(reworks []trapReworkSpec, outcome, selected string) (trapReworkSpec, bool) {
+	for _, rework := range reworks {
+		if trapOutcomeMatches(rework.on, outcome, selected) {
+			return rework, true
+		}
+	}
+	return trapReworkSpec{}, false
+}
+
+// decodeTrapReworksValue converts the planned `reworks` list into rework specs.
+func decodeTrapReworksValue(val cty.Value) []trapReworkSpec {
+	if val == cty.NilVal {
+		return nil
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
+		return nil
+	}
+	var out []trapReworkSpec
+	for it := unmarked.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		elem, _ = elem.UnmarkDeep()
+		if elem == cty.NilVal || elem.IsNull() || !elem.IsKnown() || !elem.Type().IsObjectType() {
+			continue
+		}
+		rework := trapReworkSpec{
+			name:        readCtyStringAttr(elem, "name"),
+			on:          readCtyStringListAttr(elem, "on"),
+			target:      readCtyStringAttr(elem, "target"),
+			maxReworks:  trapspec.DefaultMaxReworks,
+			reworksSeen: true,
+		}
+		// `max_reworks_set == false` keeps the frozen default budget; an explicit positive
+		// value replaces it.
+		if readBoolAttrOr(elem, "max_reworks_set") {
+			if maxVal := getCtyAttr(elem, "max_reworks"); maxVal != cty.NilVal && maxVal.IsKnown() && !maxVal.IsNull() && maxVal.Type().Equals(cty.Number) {
+				if iv, acc := maxVal.AsBigFloat().Int64(); acc == big.Exact && iv > 0 {
+					rework.maxReworks = int(iv)
+				}
+			}
+		}
+		out = append(out, rework)
+	}
+	return out
+}
+
+// readCtyStringListAttr reads a list-of-string attribute, returning nil when absent.
+func readCtyStringListAttr(val cty.Value, attr string) []string {
+	list := getCtyAttr(val, attr)
+	if list == cty.NilVal {
+		return nil
+	}
+	unmarked, _ := list.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
+		return nil
+	}
+	var out []string
+	for it := unmarked.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		elem, _ = elem.UnmarkDeep()
+		if elem == cty.NilVal || elem.IsNull() || !elem.IsKnown() || !elem.Type().Equals(cty.String) {
+			continue
+		}
+		out = append(out, elem.AsString())
+	}
+	return out
+}
+
+// SubmitTrapDecision resolves a Run-owned `trap_human` card of a merge host. It shares the exact
+// resolution path of the NodeActor answer event; server/UI wiring is deferred to slice 053.
+func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisionReq) (*SubmitTrapDecisionResp, error) {
+	if req == nil {
+		return &SubmitTrapDecisionResp{ErrorCode: ErrCodeInvalidInput, ErrorMessage: "request is nil"}, nil
+	}
+	cardID := strings.TrimSpace(req.CardID)
+	if cardID == "" {
+		return &SubmitTrapDecisionResp{ErrorCode: ErrCodeInvalidInput, ErrorMessage: "card_id is required"}, nil
+	}
+
+	a.mu.Lock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	if !exists {
+		a.mu.Unlock()
+		return &SubmitTrapDecisionResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	cardIdx := -1
+	for i := range st.TrapDecisions {
+		if st.TrapDecisions[i].CardID == cardID && st.TrapDecisions[i].Status == node.DecisionStatusPending {
+			cardIdx = i
+			break
+		}
+	}
+	if cardIdx < 0 {
+		a.mu.Unlock()
+		return &SubmitTrapDecisionResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "pending trap decision not found"}, nil
+	}
+	hostAddr := st.TrapDecisions[cardIdx].NodeAddr
+	if st.Nodes[hostAddr] == nil {
+		a.mu.Unlock()
+		return &SubmitTrapDecisionResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "trap host not found"}, nil
+	}
+	loaded, err := a.ensureArchiveLoadedNoLockHint(&st)
+	if err != nil {
+		a.mu.Unlock()
+		loaded, err = a.ensureArchiveLoaded(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		a.mu.Lock()
+		st, exists, err = a.loadStateLocked(ctx)
+		if err != nil || !exists {
+			a.mu.Unlock()
+			return &SubmitTrapDecisionResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+		}
+	}
+	card := &st.TrapDecisions[cardIdx]
+	rec := st.Nodes[hostAddr]
+	answer := node.TrapAnswer{
+		CardID:         cardID,
+		TrapType:       card.TrapType,
+		TrapName:       card.TrapName,
+		SelectedOption: req.SelectedOption,
+		AnswerText:     req.AnswerText,
+		Epoch:          card.Epoch,
+	}
+	act, err := applyTrapAnswerLocked(&st, loaded, rec, &node.NodeEventNotification{
+		RunID:      st.RunID,
+		NodeAddr:   hostAddr,
+		Epoch:      card.Epoch,
+		TrapAnswer: &answer,
+	})
+	if err != nil {
+		runStatus := st.Status
+		a.mu.Unlock()
+		if errors.Is(err, node.ErrInvalidInput) || errors.Is(err, node.ErrInvalidDecision) {
+			return &SubmitTrapDecisionResp{ErrorCode: ErrCodeInvalidInput, ErrorMessage: err.Error(), RunStatus: runStatus}, nil
+		}
+		return nil, err
+	}
+	answeredAt := time.Now().UTC()
+	card.Status = node.DecisionStatusAnswered
+	card.SelectedOption = req.SelectedOption
+	card.AnswerText = req.AnswerText
+	card.AnsweredAt = &answeredAt
+	card.UpdatedAt = answeredAt
+	runStatus := st.Status
+	runID := st.RunID
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	a.mu.Unlock()
+
+	a.applyTrapAnswerActions(ctx, runID, hostAddr, act)
+	return &SubmitTrapDecisionResp{Accepted: true, Card: *card, TrapAnswer: &answer, RunStatus: runStatus}, nil
+}
+
+// applyTrapAnswerActions performs the post-lock side effects of a resolved trap answer.
+func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr string, act trapAnswerActions) {
+	for _, cm := range act.cancelMerges {
+		if a.opts.MergeController == nil {
+			continue
+		}
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		_, _ = a.opts.MergeController.CancelByRun(stepCtx, cm.repoURL, cm.targetBranch, cm.req)
+		cancel()
+	}
+	for _, rs := range act.resetActs {
+		if a.opts.NodeController == nil {
+			continue
+		}
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		resp, rErr := a.opts.NodeController.ResetForRerun(stepCtx, runID, rs, &node.ResetForRerunReq{
+			ClearBaseSHA: true,
+			Reason:       act.resetReason,
+		})
+		cancel()
+		if rErr == nil && resp != nil {
+			a.updateNodeEpochFromRPC(ctx, rs, resp.Epoch, node.StatusPending)
+		}
+	}
+	if act.advance != nil {
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, act.advance.canonAddr, act.advance.req)
+		cancel()
+		if aErr == nil && resp != nil {
+			a.completeFallbackAdvance(ctx, hostAddr, 0, act.advance.canonAddr, act.advance.req.ExpectedEpoch, resp.Epoch)
+		}
+	}
+	if act.reconcile {
+		_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "trap_answer"})
+	}
+}

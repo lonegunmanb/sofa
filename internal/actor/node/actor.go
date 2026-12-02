@@ -998,6 +998,89 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 	return resp, nil
 }
 
+// RaiseTrapDecision raises a `trap "human"` decision card and parks the node in WAITING_HUMAN.
+// It is a zero-slot suspension: the epoch is untouched, the lease is left as-is and the worker is
+// never re-dispatched. Re-raising the same card id while it is still PENDING is idempotent.
+func (a *NodeActor) RaiseTrapDecision(ctx context.Context, req *RaiseTrapDecisionReq) (*RaiseTrapDecisionResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return nil, errors.New("node: raise trap decision request is nil")
+	}
+	cardID := strings.TrimSpace(req.CardID)
+	if cardID == "" {
+		return nil, fmt.Errorf("%w: card_id is required", ErrInvalidInput)
+	}
+	prompt := strings.TrimSpace(req.Prompt)
+	if prompt == "" {
+		return nil, fmt.Errorf("%w: prompt is required", ErrInvalidInput)
+	}
+	trapType := strings.TrimSpace(req.TrapType)
+	if trapType != "human" {
+		return nil, fmt.Errorf("%w: unsupported trap type %q for a human decision card", ErrInvalidInput, req.TrapType)
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	now := a.clock()
+	for i := range state.DecisionCards {
+		if state.DecisionCards[i].CardID == cardID && state.DecisionCards[i].Status == DecisionStatusPending {
+			return &RaiseTrapDecisionResp{
+				Accepted: true,
+				Card:     cloneDecisionCard(state.DecisionCards[i]),
+				Epoch:    state.CurrentEpoch,
+				Status:   state.Status,
+			}, nil
+		}
+	}
+
+	commitSHA := strings.TrimSpace(req.CommitSHA)
+	if commitSHA == "" && state.Outcome != nil {
+		commitSHA = strings.TrimSpace(state.Outcome.CommitSHA)
+	}
+	artifactIDs := slices.Clone(req.ArtifactIDs)
+	if len(artifactIDs) == 0 {
+		for _, art := range req.Artifacts {
+			artifactIDs = append(artifactIDs, art.ID)
+		}
+	}
+	card := DecisionCard{
+		CardID:      cardID,
+		RunID:       state.RunID,
+		NodeAddr:    state.NodeAddr,
+		Epoch:       state.CurrentEpoch,
+		Kind:        DecisionKindTrapHuman,
+		Status:      DecisionStatusPending,
+		Question:    prompt,
+		Context:     strings.TrimSpace(req.Context),
+		TrapType:    trapType,
+		TrapName:    strings.TrimSpace(req.TrapName),
+		CommitSHA:   commitSHA,
+		Artifacts:   slices.Clone(req.Artifacts),
+		ArtifactIDs: artifactIDs,
+		TrapOptions: slices.Clone(req.TrapOptions),
+		CreatedAt:   now,
+		UpdatedAt:   now,
+	}
+	state.DecisionCards = append(state.DecisionCards, card)
+	state.Status = StatusWaitingHuman
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		return nil, err
+	}
+	return &RaiseTrapDecisionResp{
+		Accepted: true,
+		Card:     cloneDecisionCard(card),
+		Epoch:    state.CurrentEpoch,
+		Status:   StatusWaitingHuman,
+	}, nil
+}
+
 // SubmitDecision validates a pending DecisionCard (including exact (CommitSHA, ArtifactIDs) binding for human_approval),
 // persists the human decision/interjection, and auto-resumes ONLY if the node and Run are not manually paused.
 func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) (*SubmitDecisionResp, error) {
@@ -1072,6 +1155,66 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 			// Inject operator revision instructions so WorkerRunner runs a rework Work turn instead of looping.
 			appendInterjectionLocked(&state, "", "[Human Approval Rejected] "+strings.TrimSpace(req.AnswerText), false, now)
 		}
+
+	case DecisionKindTrapHuman:
+		selected := strings.TrimSpace(req.SelectedOption)
+		answer := strings.TrimSpace(req.AnswerText)
+		option, ok := lookupTrapOption(card.TrapOptions, selected)
+		if !ok {
+			a.mu.Unlock()
+			return nil, fmt.Errorf("%w: selected_option %q is not a declared trap option", ErrInvalidDecision, selected)
+		}
+		if option.RequireFeedback && answer == "" {
+			a.mu.Unlock()
+			return nil, fmt.Errorf("%w: %w: option %q requires feedback, answer_text is required",
+				ErrInvalidInput, ErrInvalidDecision, selected)
+		}
+		card.SelectedOption = selected
+		card.AnswerText = answer
+		card.Status = DecisionStatusAnswered
+		card.UpdatedAt = now
+		card.AnsweredAt = &now
+		state.DecisionCards[cardIdx] = card
+		if state.Status == StatusWaitingHuman {
+			state.Status = StatusRunning
+		}
+		answeredTrap := cloneDecisionCard(card)
+		// A trap answer never opens a new epoch, claims a slot, clears the lease, or re-runs the
+		// worker: the RunActor owns the `after` chain and resumes it from the answer event.
+		notify := NodeEventNotification{
+			RunID:    state.RunID,
+			NodeAddr: state.NodeAddr,
+			Epoch:    state.CurrentEpoch,
+			Status:   state.Status,
+			TrapAnswer: &TrapAnswer{
+				CardID:         card.CardID,
+				TrapType:       card.TrapType,
+				TrapName:       card.TrapName,
+				SelectedOption: selected,
+				AnswerText:     answer,
+				Outcome:        selected,
+				CommitSHA:      card.CommitSHA,
+				ArtifactIDs:    slices.Clone(card.ArtifactIDs),
+				Epoch:          state.CurrentEpoch,
+				AnsweredAt:     now,
+			},
+			OccurredAt: now,
+		}
+		upsertPendingEventAck(&state, notify)
+		if err := a.saveStateLocked(ctx, state); err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+		resp := &SubmitDecisionResp{
+			Accepted:    true,
+			Card:        &answeredTrap,
+			Epoch:       state.CurrentEpoch,
+			Status:      state.Status,
+			AutoResumed: false,
+		}
+		a.mu.Unlock()
+		a.deliverPendingNodeEvents(ctx)
+		return resp, nil
 
 	case DecisionKindRequestDecision, DecisionKindPauseForHuman:
 		selected := strings.TrimSpace(req.SelectedOption)
@@ -2300,6 +2443,16 @@ func findPendingDecisionCardIndex(cards []DecisionCard, cardID string) (int, err
 	return pendingIdx, nil
 }
 
+// lookupTrapOption resolves a submitted option id against the declared trap options.
+func lookupTrapOption(options []TrapOption, id string) (TrapOption, bool) {
+	for _, option := range options {
+		if option.ID == id {
+			return option, true
+		}
+	}
+	return TrapOption{}, false
+}
+
 func formatDecisionInterjection(card DecisionCard) string {
 	switch {
 	case card.SelectedOption != "" && card.AnswerText != "":
@@ -2866,6 +3019,7 @@ type ClientStub struct {
 	LoadPendingPublication   func(context.Context, *LoadPendingPublicationReq) (*LoadPendingPublicationResp, error)
 	GetApproval              func(context.Context, *GetApprovalReq) (*GetApprovalResp, error)
 	RecordAfterSteps         func(context.Context, *RecordAfterStepsReq) (*RecordAfterStepsResp, error)
+	RaiseTrapDecision        func(context.Context, *RaiseTrapDecisionReq) (*RaiseTrapDecisionResp, error)
 }
 
 // Type implements actor.Client.

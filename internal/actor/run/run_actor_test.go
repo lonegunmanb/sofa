@@ -3,6 +3,7 @@ package run_test
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -1133,4 +1134,503 @@ worker "w1" {
 	assert.Contains(t, host.AfterSteps[0].ErrorMessage, "no healthy worker available")
 	assert.Empty(t, h.actionDisp.callsSnapshot())
 	assert.Equal(t, run.RunStatusFailed, afterChainState(t, h).Status)
+}
+
+// pendingTrapCard returns the newest PENDING decision card mirrored on the host NodeActor.
+func pendingTrapCard(h *runHarness, hostCanon string) *node.DecisionCard {
+	rec := h.nodeCtrl.snapshot(h.runID, hostCanon)
+	for i := len(rec.cards) - 1; i >= 0; i-- {
+		if rec.cards[i].Status == node.DecisionStatusPending {
+			card := rec.cards[i]
+			return &card
+		}
+	}
+	return nil
+}
+
+// submitTrapAnswer delivers a resolved trap-human answer to the RunActor.
+func submitTrapAnswer(
+	t *testing.T,
+	h *runHarness,
+	hostCanon, option, feedback, outcome string,
+) error {
+	t.Helper()
+	card := pendingTrapCard(h, hostCanon)
+	require.NotNil(t, card, "no pending trap card on %s", hostCanon)
+	rec := h.nodeCtrl.snapshot(h.runID, hostCanon)
+	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:    h.runID,
+		NodeAddr: hostCanon,
+		Epoch:    rec.epoch,
+		Status:   node.StatusRunning,
+		TrapAnswer: &node.TrapAnswer{
+			CardID:         card.CardID,
+			TrapType:       "human",
+			TrapName:       "review",
+			SelectedOption: option,
+			AnswerText:     feedback,
+			Outcome:        outcome,
+			Epoch:          card.Epoch,
+		},
+		OccurredAt: time.Now().UTC(),
+	})
+	return err
+}
+
+// processSlotSum sums the ActiveSlots of every registered worker process.
+func processSlotSum(h *runHarness) int {
+	h.procLister.mu.Lock()
+	defer h.procLister.mu.Unlock()
+	total := 0
+	for _, p := range h.procLister.processes {
+		total += p.ActiveSlots
+	}
+	return total
+}
+
+// awaitAfterStepStatus polls the run state until the host step reaches want.
+func awaitAfterStepStatus(t *testing.T, h *runHarness, hostCanon string, index int, want node.NodeStatus) run.NodeRunSummary {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var last run.NodeRunSummary
+	for time.Now().Before(deadline) {
+		last = afterChainNode(t, h, hostCanon)
+		if index < len(last.AfterSteps) && last.AfterSteps[index].Status == want {
+			return last
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("after step %d of %s did not reach %s, last state %+v", index, hostCanon, want, last.AfterSteps)
+	return last
+}
+
+func TestRunActor_TrapChainReworkRerunsFullAfterChain(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-trap-rework", `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label            = "Reject"
+    require_feedback = true
+  }
+
+  rework "revise" {
+    on          = ["reject"]
+    max_reworks = 2
+  }
+}
+
+action "tool" "publish" {
+  tool = go_tool.list.id
+}
+
+trap "timer" "bake" {
+  duration = "10m"
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [trap.human.review, action.tool.publish, trap.timer.bake]
+}
+`)
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+
+	host := awaitAfterStepStatus(t, h, "worker.w1", 1, node.StatusPending)
+	require.Len(t, host.AfterSteps, 3)
+	require.Equal(t, node.StatusWaitingHuman, host.AfterSteps[0].Status)
+	require.Equal(t, "trap.human.review", host.AfterSteps[0].Address)
+	assert.Equal(t, node.StatusRunning, host.Status, "the host stays RUNNING while parked on a trap")
+	assert.Equal(t, 1, startCalls(t, h, "worker.w1"))
+	assert.Equal(t, 0, h.actionDisp.dispatchCount(), "later steps must not run ahead of the human trap")
+	require.NotNil(t, pendingTrapCard(h, "worker.w1"))
+
+	require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "reject", "please split the commit", "revise"))
+
+	rec := h.nodeCtrl.snapshot(h.runID, "worker.w1")
+	assert.Len(t, rec.advanceCalls, 1, "a caller rework must advance the host exactly once")
+	assert.Equal(t, uint64(2), rec.epoch, "the host epoch must increment exactly once")
+	require.Len(t, rec.startEpochs, 2)
+	assert.Equal(t, uint64(2), rec.startEpochs[1], "the worker must be re-dispatched on the new epoch")
+	require.Contains(t, rec.advanceCalls[0].Reason, "please split the commit",
+		"the human feedback must become the rework reason")
+
+	after := afterChainNode(t, h, "worker.w1")
+	assert.Empty(t, after.AfterSteps, "a caller rework must clear the resolved chain before re-running")
+	assert.Empty(t, h.nodeCtrl.afterStepsMirror(h.runID, "worker.w1"))
+	assert.Equal(t, 0, processSlotSum(h), "a parked trap must never occupy a worker slot")
+
+	// Completing the re-run re-resolves and re-executes the FULL chain from step 0.
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW2, nil)
+	host = awaitAfterStepStatus(t, h, "worker.w1", 1, node.StatusPending)
+	require.Len(t, host.AfterSteps, 3, "the whole after chain must be re-resolved")
+	assert.Equal(t, node.StatusWaitingHuman, host.AfterSteps[0].Status, "the human card must be raised again")
+	require.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").cards, 2, "the re-run must raise a fresh card")
+	assert.Equal(t, 2, startCalls(t, h, "worker.w1"))
+	assert.Equal(t, 0, h.actionDisp.dispatchCount())
+}
+
+func TestRunActor_TrapHumanRequireFeedbackRejectsBlank(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-trap-feedback", `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label            = "Reject"
+    require_feedback = true
+  }
+
+  rework "revise" {
+    on = ["reject"]
+  }
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [trap.human.review]
+}
+`)
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+
+	err := submitTrapAnswer(t, h, "worker.w1", "reject", "   ", "revise")
+	require.Error(t, err)
+	assert.ErrorIs(t, err, node.ErrInvalidInput)
+	assert.ErrorIs(t, err, node.ErrInvalidDecision)
+	assert.Contains(t, err.Error(), "required")
+
+	card := pendingTrapCard(h, "worker.w1")
+	require.NotNil(t, card)
+	assert.Equal(t, node.DecisionStatusPending, card.Status, "a rejected answer must leave the card PENDING")
+
+	host := afterChainNode(t, h, "worker.w1")
+	require.Len(t, host.AfterSteps, 1)
+	assert.Equal(t, node.StatusWaitingHuman, host.AfterSteps[0].Status, "the chain must not advance")
+	assert.Equal(t, uint64(1), h.nodeCtrl.snapshot(h.runID, "worker.w1").epoch)
+	assert.Equal(t, 1, startCalls(t, h, "worker.w1"))
+}
+
+func TestRunActor_TrapHumanMaxReworksExhaustionFailsNode(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-trap-max-reworks", `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label            = "Reject"
+    require_feedback = true
+  }
+
+  rework "revise" {
+    on          = ["reject"]
+    max_reworks = 1
+  }
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [trap.human.review]
+}
+`)
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+
+	require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "reject", "first pass", "revise"))
+	assert.Equal(t, uint64(2), h.nodeCtrl.snapshot(h.runID, "worker.w1").epoch)
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW2, nil)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+
+	require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "reject", "second pass", "revise"))
+
+	requireRunNodeStatus(t, h, "worker.w1", node.StatusFailed)
+	state := afterChainState(t, h)
+	assert.Equal(t, run.RunStatusFailed, state.Status)
+	assert.Contains(t, state.ErrorMessage, "max_reworks")
+	assert.Equal(t, uint64(2), h.nodeCtrl.snapshot(h.runID, "worker.w1").epoch,
+		"an exhausted rework budget must not advance the host again")
+	assert.Equal(t, 2, startCalls(t, h, "worker.w1"), "no further worker dispatch after exhaustion")
+	assert.Equal(t, 0, h.actionDisp.dispatchCount())
+}
+
+// A trap rework block that omits `max_reworks` must fall back to the frozen default of 5
+// (`trapspec.DefaultMaxReworks`), not degrade into an unbounded budget.
+func TestRunActor_TrapHumanDefaultMaxReworksExhaustionFailsNode(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-trap-default-max-reworks", `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label            = "Reject"
+    require_feedback = true
+  }
+
+  rework "revise" {
+    on = ["reject"]
+  }
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [trap.human.review]
+}
+`)
+
+	branch := git.WorkBranchName(h.runID, "worker.w1")
+	h.completeNode(t, "worker.w1", branch, shaW1, nil)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+
+	for round := 1; round <= 5; round++ {
+		require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "reject",
+			fmt.Sprintf("revision %d", round), "revise"))
+		assert.Equal(t, uint64(round+1), h.nodeCtrl.snapshot(h.runID, "worker.w1").epoch,
+			"rework %d must advance the host exactly once", round)
+		h.completeNode(t, "worker.w1", branch, fmt.Sprintf("%040x", 0xa00+round), nil)
+		awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	}
+
+	// The sixth accepted rework exceeds the omitted `max_reworks` default of 5.
+	require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "reject", "revision 6", "revise"))
+
+	requireRunNodeStatus(t, h, "worker.w1", node.StatusFailed)
+	state := afterChainState(t, h)
+	assert.Equal(t, run.RunStatusFailed, state.Status)
+	assert.Contains(t, state.ErrorMessage, "max_reworks")
+	assert.Contains(t, state.ErrorMessage, "(5)")
+	assert.Equal(t, uint64(6), h.nodeCtrl.snapshot(h.runID, "worker.w1").epoch,
+		"an exhausted default budget must not advance the host again")
+	assert.Equal(t, 6, startCalls(t, h, "worker.w1"), "no further worker dispatch after exhaustion")
+	assert.Equal(t, 0, h.actionDisp.dispatchCount())
+}
+
+func TestRunActor_TrapTimerZeroSlotSuspension(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-trap-timer", `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label            = "Reject"
+    require_feedback = true
+  }
+
+  rework "revise" {
+    on = ["reject"]
+  }
+}
+
+action "tool" "publish" {
+  tool = go_tool.list.id
+}
+
+trap "timer" "bake" {
+  duration = "10m"
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [trap.human.review, action.tool.publish, trap.timer.bake]
+}
+`)
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "approve", "", "approve"))
+
+	// The harness dispatcher completes the `action` step inline, so waiting on the armed timer
+	// implies both the human trap step and the action step already succeeded.
+	host := awaitAfterStepStatus(t, h, "worker.w1", 2, node.StatusArmed)
+	require.Len(t, host.AfterSteps, 3)
+	assert.Equal(t, node.StatusSucceeded, host.AfterSteps[0].Status)
+	assert.Equal(t, node.StatusSucceeded, host.AfterSteps[1].Status)
+	timerStep := host.AfterSteps[2]
+	assert.Equal(t, "trap.timer.bake", timerStep.Address)
+	assert.Equal(t, "timer", timerStep.TrapType)
+	require.NotNil(t, timerStep.DeadlineAt, "an armed timer must persist its deadline")
+	assert.Equal(t, 10*time.Minute, timerStep.DeadlineAt.Sub(h.clock.Now()))
+
+	assert.Equal(t, 1, h.actionDisp.dispatchCount(), "the timer must never dispatch an action")
+	assert.Equal(t, 0, processSlotSum(h), "an armed timer must occupy zero worker slots")
+	assert.Equal(t, node.StatusRunning, host.Status)
+	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
+
+	reminderName := run.TrapTimerReminderName("worker.w1", 2)
+	assert.True(t, h.remSched.isRegistered(reminderName), "an armed timer must register a per-step reminder")
+
+	// A duplicate reconcile while merely armed must not mutate or re-arm anything.
+	before := afterChainState(t, h)
+	reconcile := h.runActor.Reconcile
+	_, err := reconcile(h.ctx, &run.ReconcileReq{Reason: "after_step"})
+	require.NoError(t, err)
+	after := afterChainState(t, h)
+	assert.Equal(t, before.Nodes, after.Nodes, "reconcile must not mutate a merely-armed timer chain")
+	host = afterChainNode(t, h, "worker.w1")
+	require.Len(t, host.AfterSteps, 3)
+	require.NotNil(t, host.AfterSteps[2].DeadlineAt)
+	assert.Equal(t, timerStep.DeadlineAt.UTC(), host.AfterSteps[2].DeadlineAt.UTC())
+
+	h.clock.Advance(11 * time.Minute)
+	h.runActor.ReminderCall(reminderName, nil, "", "")
+
+	host = awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	require.Len(t, host.AfterSteps, 3)
+	assert.Equal(t, node.StatusSucceeded, host.AfterSteps[2].Status)
+	require.NotNil(t, host.AfterSteps[2].Output)
+	completedType, err := ctyjson.ImpliedType(host.AfterSteps[2].Output.ValueJSON)
+	require.NoError(t, err)
+	completed, err := ctyjson.Unmarshal(host.AfterSteps[2].Output.ValueJSON, completedType)
+	require.NoError(t, err)
+	assert.Equal(t, "trap", completed.GetAttr("kind").AsString())
+	assert.Equal(t, "timer", completed.GetAttr("type").AsString())
+	assert.Equal(t, "bake", completed.GetAttr("name").AsString())
+	assert.NotEmpty(t, completed.GetAttr("completed_at").AsString())
+	assert.False(t, h.remSched.isRegistered(reminderName), "a fired timer must unregister its reminder")
+	assert.Equal(t, run.RunStatusSucceeded, afterChainState(t, h).Status)
+}
+
+func TestRunActor_TrapHumanUpstreamReworkCascades(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-trap-upstream", `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label            = "Reject"
+    require_feedback = true
+  }
+
+  rework "revise" {
+    on     = ["reject"]
+    target = worker.w0
+  }
+}
+
+worker "w0" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W0"
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  depends_on    = [worker.w0]
+  after         = [trap.human.review]
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = [worker.w0]
+}
+`)
+
+	h.completeNode(t, "worker.w0", git.WorkBranchName(h.runID, "worker.w0"), shaW1, nil)
+	awaitAfterNode(t, h, "worker.w1", node.StatusRunning)
+	require.Eventually(t, func() bool { return len(h.mergeCtrl.enqueuedSnapshots()) == 1 }, 5*time.Second, 2*time.Millisecond,
+		"the merge must enqueue once its source chain is complete")
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW2, nil)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+
+	require.NoError(t, submitTrapAnswer(t, h, "worker.w1", "reject", "restart upstream", "revise"))
+
+	w0 := h.nodeCtrl.snapshot(h.runID, "worker.w0")
+	require.Len(t, w0.advanceCalls, 1, "the upstream target must be advanced for rework")
+	assert.Contains(t, w0.advanceCalls[0].Reason, "restart upstream")
+	assert.Equal(t, uint64(2), w0.epoch)
+
+	w1 := h.nodeCtrl.snapshot(h.runID, "worker.w1")
+	assert.Len(t, w1.resetCalls, 1, "downstream hosts must be reset by the cascade")
+	assert.Empty(t, h.nodeCtrl.afterStepsMirror(h.runID, "worker.w1"),
+		"the cascade must clear the downstream chain mirror")
+	assert.Empty(t, afterChainNode(t, h, "worker.w1").AfterSteps)
+
+	assert.NotEmpty(t, h.mergeCtrl.cancelSnapshots(), "an enqueued merge must be cancelled by the cascade")
+	requireRunNodeStatus(t, h, "merge.integrate", node.StatusPending)
+	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
+}
+
+func TestRunActor_TrapStepsAreDeclarative(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-trap-declarative", `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+}
+
+trap "timer" "bake" {
+  duration = "10m"
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+`)
+
+	state := afterChainState(t, h)
+	for _, n := range state.Nodes {
+		assert.NotEqual(t, "trap", n.Kind, "trap blocks must never own a host node record: %s", n.CanonicalAddress)
+		assert.NotContains(t, n.CanonicalAddress, "trap.")
+	}
+	assert.Zero(t, h.nodeCtrl.snapshot(h.runID, "trap.human.review").startCalls,
+		"trap blocks must never be dispatched to a NodeActor")
+	assert.Zero(t, h.nodeCtrl.snapshot(h.runID, "trap.timer.bake").startCalls)
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	state = afterChainState(t, h)
+	assert.Equal(t, run.RunStatusSucceeded, state.Status,
+		"declarative trap blocks must never gate run success")
+	assert.Equal(t, 0, h.actionDisp.dispatchCount())
 }

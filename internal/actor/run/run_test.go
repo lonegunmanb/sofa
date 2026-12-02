@@ -297,6 +297,44 @@ func (f *fakeNodeController) RecordAfterSteps(_ context.Context, runID, canonica
 	return &node.RecordAfterStepsResp{Recorded: len(rec.afterSteps), Status: rec.status}, nil
 }
 
+func (f *fakeNodeController) RaiseTrapDecision(_ context.Context, runID, canonicalNodeAddr string, req *node.RaiseTrapDecisionReq) (*node.RaiseTrapDecisionResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec := f.getOrInit(runID, canonicalNodeAddr)
+	for i := range rec.cards {
+		if rec.cards[i].CardID == req.CardID && rec.cards[i].Status == node.DecisionStatusPending {
+			return &node.RaiseTrapDecisionResp{
+				Accepted: true,
+				Card:     rec.cards[i],
+				Epoch:    rec.epoch,
+				Status:   rec.status,
+			}, nil
+		}
+	}
+	card := node.DecisionCard{
+		CardID:      req.CardID,
+		Kind:        node.DecisionKindTrapHuman,
+		Status:      node.DecisionStatusPending,
+		Question:    req.Prompt,
+		Context:     req.Context,
+		TrapType:    req.TrapType,
+		TrapName:    req.TrapName,
+		CommitSHA:   req.CommitSHA,
+		Artifacts:   slices.Clone(req.Artifacts),
+		ArtifactIDs: slices.Clone(req.ArtifactIDs),
+		TrapOptions: slices.Clone(req.TrapOptions),
+		Epoch:       rec.epoch,
+	}
+	rec.cards = append(rec.cards, card)
+	rec.status = node.StatusWaitingHuman
+	return &node.RaiseTrapDecisionResp{
+		Accepted: true,
+		Card:     card,
+		Epoch:    rec.epoch,
+		Status:   node.StatusWaitingHuman,
+	}, nil
+}
+
 // afterStepsMirror returns the read-model mirror recorded for one node.
 func (f *fakeNodeController) afterStepsMirror(runID, addr string) []node.AfterStepRecord {
 	f.mu.Lock()
@@ -315,6 +353,7 @@ func (f *fakeNodeController) snapshot(runID, addr string) fakeNodeRecord {
 	cp.advanceCalls = slices.Clone(rec.advanceCalls)
 	cp.resetCalls = slices.Clone(rec.resetCalls)
 	cp.afterSteps = slices.Clone(rec.afterSteps)
+	cp.cards = slices.Clone(rec.cards)
 	return cp
 }
 
@@ -522,11 +561,36 @@ func (c *fakeConfigManager) DeleteRunScope(_ context.Context, req *actorcfg.Dele
 }
 
 type fakeReminderScheduler struct {
-	mu         sync.Mutex
-	registered map[string]bool
-	dueTimes   []time.Duration
-	periods    []time.Duration
-	unregCalls int
+	mu              sync.Mutex
+	registered      map[string]bool
+	dueTimes        []time.Duration
+	periods         []time.Duration
+	unregCalls      int
+	stepReminders   []string
+	stepUnregisters []string
+}
+
+// testClock is a manually advanced clock shared with the RunActor under test.
+type testClock struct {
+	mu  sync.Mutex
+	now time.Time
+}
+
+func newTestClock() *testClock {
+	return &testClock{now: time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC)}
+}
+
+func (c *testClock) Now() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.now
+}
+
+// Advance moves the clock forward by d.
+func (c *testClock) Advance(d time.Duration) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.now = c.now.Add(d)
 }
 
 func newFakeReminderScheduler() *fakeReminderScheduler {
@@ -548,6 +612,42 @@ func (r *fakeReminderScheduler) UnregisterReconcileReminder(_ context.Context, a
 	delete(r.registered, actorType+"/"+actorID+"/"+reminderName)
 	r.unregCalls++
 	return nil
+}
+
+func (r *fakeReminderScheduler) EnsureStepReminder(_ context.Context, actorType, actorID, reminderName string, dueTime time.Duration) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.registered[actorType+"/"+actorID+"/"+reminderName] = true
+	r.dueTimes = append(r.dueTimes, dueTime)
+	r.stepReminders = append(r.stepReminders, reminderName)
+	return nil
+}
+
+func (r *fakeReminderScheduler) UnregisterStepReminder(_ context.Context, actorType, actorID, reminderName string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.registered, actorType+"/"+actorID+"/"+reminderName)
+	r.stepUnregisters = append(r.stepUnregisters, reminderName)
+	return nil
+}
+
+// isRegistered reports whether any reminder with this exact name is currently armed.
+func (r *fakeReminderScheduler) isRegistered(reminderName string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for key := range r.registered {
+		if strings.HasSuffix(key, "/"+reminderName) {
+			return true
+		}
+	}
+	return false
+}
+
+// stepReminderSnapshot returns the step reminder names registered so far.
+func (r *fakeReminderScheduler) stepReminderSnapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.stepReminders)
 }
 
 type fakeEventPublisher struct {
@@ -630,6 +730,7 @@ type runHarness struct {
 	events     *fakeEventPublisher
 	procLister *fakeProcessLister
 	actionDisp *fakeWorkerActionDispatcher
+	clock      *testClock
 	opActor    *run.OperatorActor
 	runActor   *run.RunActor
 	runSM      *memoryStateManager
@@ -652,6 +753,7 @@ func newRunHarness(t *testing.T, runID string) *runHarness {
 		{ProcessID: "proc-1", AppID: "sofa-worker-1", Status: registry.StatusHealthy},
 	}}
 	actionDisp := &fakeWorkerActionDispatcher{}
+	clock := newTestClock()
 
 	var runActorRef *run.RunActor
 	opActor := run.NewOperatorActor(run.OperatorOptions{
@@ -679,6 +781,7 @@ func newRunHarness(t *testing.T, runID string) *runHarness {
 		GitAdapter:        gitAdapter,
 		ProcessLister:     procLister,
 		ActionDispatcher:  actionDisp,
+		Clock:             clock.Now,
 	})
 	runActor.SetID(runID)
 	runActor.SetStateManager(runSM)
@@ -696,6 +799,7 @@ func newRunHarness(t *testing.T, runID string) *runHarness {
 		events:     events,
 		procLister: procLister,
 		actionDisp: actionDisp,
+		clock:      clock,
 		opActor:    opActor,
 		runActor:   runActor,
 		runSM:      runSM,
@@ -726,6 +830,7 @@ func (h *runHarness) rebuildColdRunActor(t *testing.T) {
 		GitAdapter:        h.gitAdapter,
 		ProcessLister:     h.procLister,
 		ActionDispatcher:  h.actionDisp,
+		Clock:             h.clock.Now,
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
@@ -748,6 +853,7 @@ func (h *runHarness) useDaprRelayMode(t *testing.T) {
 		GitAdapter:        h.gitAdapter,
 		ProcessLister:     h.procLister,
 		ActionDispatcher:  h.actionDisp,
+		Clock:             h.clock.Now,
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)

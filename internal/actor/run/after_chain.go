@@ -2,9 +2,14 @@ package run
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math/big"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
+	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
@@ -42,6 +48,53 @@ func afterStepHostKind(kind string) bool {
 	}
 }
 
+// TrapTimerReminderName is the deterministic Dapr reminder name of a `trap "timer"` after step.
+// Encoding the host and step index keeps `ReminderCall` routable without extra state.
+func TrapTimerReminderName(hostCanonical string, stepIndex int) string {
+	sum := sha256.Sum256([]byte(hostCanonical))
+	return trapTimerReminderPrefix + hex.EncodeToString(sum[:])[:16] + "-" + strconv.Itoa(stepIndex)
+}
+
+// trapTimerReminderPrefix identifies per-step trap timer reminders.
+const trapTimerReminderPrefix = "trap-timer-"
+
+// isTrapTimerReminderName reports whether a reminder name belongs to a trap timer step.
+func isTrapTimerReminderName(name string) bool {
+	return strings.HasPrefix(name, trapTimerReminderPrefix)
+}
+
+// trapHumanCardID is the deterministic decision card id of a `trap "human"` after step. The host
+// epoch is part of the id so a rework round raises a fresh card while a retried raise of the same
+// round stays idempotent.
+func trapHumanCardID(hostCanonical string, stepIndex int, epoch uint64) string {
+	sum := sha256.Sum256([]byte(hostCanonical))
+	return "trap-human-" + hex.EncodeToString(sum[:])[:16] + "-" + strconv.Itoa(stepIndex) + "-" + strconv.FormatUint(epoch, 10)
+}
+
+// newMergeTrapDecisionCard builds the RunActor-owned card of a merge-host human trap.
+func newMergeTrapDecisionCard(
+	st *persistedRunState,
+	canon string,
+	rec *nodeStateRecord,
+	req *node.RaiseTrapDecisionReq,
+) node.DecisionCard {
+	return node.DecisionCard{
+		CardID:      req.CardID,
+		RunID:       st.RunID,
+		NodeAddr:    canon,
+		Kind:        node.DecisionKindTrapHuman,
+		Question:    req.Prompt,
+		CommitSHA:   req.CommitSHA,
+		Artifacts:   req.Artifacts,
+		TrapType:    req.TrapType,
+		TrapName:    req.TrapName,
+		TrapOptions: req.TrapOptions,
+		Status:      node.DecisionStatusPending,
+		Epoch:       rec.CurrentEpoch,
+		CreatedAt:   time.Now().UTC(),
+	}
+}
+
 // afterStepControllers returns the chain of a host record, or nil when it has none.
 func afterStepControllers(rec *nodeStateRecord) []AfterStepRecord {
 	if rec == nil {
@@ -51,7 +104,9 @@ func afterStepControllers(rec *nodeStateRecord) []AfterStepRecord {
 }
 
 // hasIncompleteAfterChain reports whether any after step of rec is still outstanding.
-// A host with an incomplete chain MUST NOT be treated as SUCCEEDED by the DAG.
+// A host with an incomplete chain MUST NOT be treated as SUCCEEDED by the DAG. Suspended trap
+// steps (ARMED / WAITING_HUMAN) keep the chain incomplete on purpose so downstream nodes stay
+// gated while the host itself occupies no worker slot.
 func hasIncompleteAfterChain(rec *nodeStateRecord) bool {
 	for _, step := range afterStepControllers(rec) {
 		if step.Status != node.StatusSucceeded {
@@ -62,6 +117,8 @@ func hasIncompleteAfterChain(rec *nodeStateRecord) bool {
 }
 
 // hasActiveAfterStep reports whether a step of rec is currently dispatched or running.
+// Suspended trap steps (ARMED for a timer, WAITING_HUMAN for a human) are zero-slot: they are
+// deliberately NOT counted here, so no container and no `sofa-worker` slot is held.
 func hasActiveAfterStep(rec *nodeStateRecord) bool {
 	for _, step := range afterStepControllers(rec) {
 		if step.Status == node.StatusRunning || step.Status == node.StatusQueuedSlot {
@@ -578,6 +635,11 @@ func (a *RunActor) mirrorAfterSteps(ctx context.Context, st *persistedRunState, 
 			UpdatedBranch: step.UpdatedBranch,
 			UpdatedSHA:    step.UpdatedSHA,
 			ErrorMessage:  step.ErrorMessage,
+			TrapType:      step.TrapType,
+			TrapCardID:    step.TrapCardID,
+			DeadlineAt:    step.DeadlineAt,
+			ReworkName:    step.ReworkName,
+			Outcome:       step.Outcome,
 		}
 		if step.Output != nil {
 			if raw, err := json.Marshal(step.Output); err == nil {
@@ -728,51 +790,487 @@ func applyFinalAfterStepOutcome(rec *nodeStateRecord) {
 	rec.ErrorMessage = ""
 }
 
-// planAfterStepDispatchesLocked schedules the next PENDING step of every host chain.
+// planAfterStepDispatchesLocked schedules the next step of every host chain. Chains are strictly
+// serial: only the first non-SUCCEEDED step may make progress, so an earlier suspended trap step
+// (ARMED / WAITING_HUMAN) blocks every later step of the same host.
 // Starting a step does not set res.mutated: it must not wake the reconciler in a loop.
 func (a *RunActor) planAfterStepDispatchesLocked(st *persistedRunState, loaded *plan.LoadedArchive, res *reconcilePlanResult) error {
 	if st.ManualPaused || st.Status == RunStatusPausing || isTerminalRunStatus(st.Status) {
 		return nil
 	}
-	for canon, rec := range st.Nodes {
+	canons := make([]string, 0, len(st.Nodes))
+	for canon := range st.Nodes {
+		canons = append(canons, canon)
+	}
+	slices.Sort(canons)
+	for _, canon := range canons {
+		rec := st.Nodes[canon]
 		if rec == nil || !afterStepHostKind(rec.Kind) || len(rec.AfterSteps) == 0 || !rec.AfterChainArmed {
 			continue
 		}
-		if hasActiveAfterStep(rec) {
-			continue
-		}
-		next := -1
-		for i, step := range rec.AfterSteps {
-			if step.Status == node.StatusPending {
-				next = i
-				break
-			}
-		}
-		if next < 0 {
-			continue
-		}
-		hostNode, scopePlan, parentPlans, prefix, ok := locateNodeScope(loaded.Plan, canon)
-		if !ok {
-			return fmt.Errorf("run: after chain host %q is not present in the plan", canon)
-		}
-		hclCtx, err := buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
-		if err != nil {
+		if err := a.planAfterStepsForHostLocked(st, loaded, canon, rec, res); err != nil {
 			return err
 		}
-		instance := rec.DynamicKey
-		req, err := a.buildAfterStepRequest(st, loaded, scopePlan, rec, hostNode, instance, rec.AfterSteps[next], hclCtx)
-		if err != nil {
-			return err
-		}
-		rec.AfterSteps[next].Status = node.StatusRunning
-		res.afterDispatches = append(res.afterDispatches, afterStepDispatch{
-			hostCanon: canon,
-			stepIndex: next,
-			epoch:     rec.CurrentEpoch,
-			req:       req,
-		})
 	}
 	return nil
+}
+
+// planAfterStepsForHostLocked advances one host chain by at most one step.
+func (a *RunActor) planAfterStepsForHostLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	canon string,
+	rec *nodeStateRecord,
+	res *reconcilePlanResult,
+) error {
+	now := a.opts.Clock()
+	for i := range rec.AfterSteps {
+		switch rec.AfterSteps[i].Status {
+		case node.StatusSucceeded:
+			continue
+		case node.StatusArmed:
+			expired, err := a.expireTrapTimerStepLocked(st, loaded, canon, rec, i, now, res)
+			if err != nil {
+				return err
+			}
+			if !expired {
+				a.rearmTrapTimerReminderLocked(st, canon, i, res)
+				return nil
+			}
+			continue
+		case node.StatusWaitingHuman:
+			// Re-raising is idempotent on the host NodeActor, so a cold start that lost the
+			// raise RPC heals itself without duplicating the card.
+			if err := a.ensureTrapHumanCardLocked(st, loaded, canon, rec, i, res); err != nil {
+				return err
+			}
+			return nil
+		case node.StatusPending:
+			return a.startAfterStepLocked(st, loaded, canon, rec, i, res)
+		default:
+			// RUNNING / QUEUED_SLOT / FAILED: the chain is strictly serial, stop here.
+			return nil
+		}
+	}
+	return nil
+}
+
+// startAfterStepLocked dispatches an action step or suspends on a trap step.
+func (a *RunActor) startAfterStepLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	canon string,
+	rec *nodeStateRecord,
+	index int,
+	res *reconcilePlanResult,
+) error {
+	step := rec.AfterSteps[index]
+	if step.Kind == applyeval.AfterKindTrap {
+		return a.suspendOnTrapStepLocked(st, loaded, canon, rec, index, res)
+	}
+	hostNode, scopePlan, parentPlans, prefix, ok := locateNodeScope(loaded.Plan, canon)
+	if !ok {
+		return fmt.Errorf("run: after chain host %q is not present in the plan", canon)
+	}
+	hclCtx, err := buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
+	if err != nil {
+		return err
+	}
+	instance := rec.DynamicKey
+	req, err := a.buildAfterStepRequest(st, loaded, scopePlan, rec, hostNode, instance, step, hclCtx)
+	if err != nil {
+		return err
+	}
+	rec.AfterSteps[index].Status = node.StatusRunning
+	res.afterDispatches = append(res.afterDispatches, afterStepDispatch{
+		hostCanon: canon,
+		stepIndex: index,
+		epoch:     rec.CurrentEpoch,
+		req:       req,
+	})
+	return nil
+}
+
+// suspendOnTrapStepLocked parks a trap step in a zero-slot suspension:
+//   - `timer`  -> ARMED with a persisted deadline plus a per-step Dapr reminder;
+//   - `human`  -> WAITING_HUMAN plus a `trap_human` decision card on the host;
+//   - `probe` / `github_pr` -> deterministic "unsupported until 052" error.
+func (a *RunActor) suspendOnTrapStepLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	canon string,
+	rec *nodeStateRecord,
+	index int,
+	res *reconcilePlanResult,
+) error {
+	step := &rec.AfterSteps[index]
+	trapNode, err := findTrapPlanNodeOrErr(loaded.Plan, canon, step.Address)
+	if err != nil {
+		return err
+	}
+	trapType := readCtyStringAttr(trapNode.Config, "type")
+	if trapType == "" {
+		trapType = trapTypeFromAddress(step.Address)
+	}
+	step.TrapType = trapType
+
+	switch trapType {
+	case "timer":
+		duration := readOptionalCtyDurationPtr(trapNode.Config, "duration_nanoseconds")
+		if duration == nil || *duration <= 0 {
+			return fmt.Errorf("run: trap after step %q requires a positive literal duration", step.Address)
+		}
+		deadline := a.opts.Clock().Add(*duration)
+		step.Status = node.StatusArmed
+		step.DeadlineAt = &deadline
+		if st.TrapTimerReminders == nil {
+			st.TrapTimerReminders = make(map[string]trapTimerReminderRecord)
+		}
+		name := TrapTimerReminderName(canon, index)
+		st.TrapTimerReminders[name] = trapTimerReminderRecord{
+			HostCanonical: canon,
+			StepIndex:     index,
+			DeadlineAt:    &deadline,
+		}
+		res.trapReminders = append(res.trapReminders, trapReminderAction{name: name, dueTime: *duration})
+		res.persist = true
+		return nil
+
+	case "human":
+		if err := a.armTrapHumanStepLocked(st, loaded, canon, rec, index, res); err != nil {
+			return err
+		}
+		res.persist = true
+		return nil
+
+	default:
+		return fmt.Errorf("run: trap %q of after step %q is unsupported until slice 052", trapType, step.Address)
+	}
+}
+
+// armTrapHumanStepLocked binds a `trap "human"` step to a decision card and parks it.
+func (a *RunActor) armTrapHumanStepLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	canon string,
+	rec *nodeStateRecord,
+	index int,
+	res *reconcilePlanResult,
+) error {
+	req, err := a.buildTrapHumanCardRequest(st, loaded, canon, rec, index)
+	if err != nil {
+		return err
+	}
+	step := &rec.AfterSteps[index]
+	step.Status = node.StatusWaitingHuman
+	step.TrapCardID = req.CardID
+	if rec.Kind == "merge" {
+		// A merge host has no NodeActor, so the RunActor owns the card.
+		st.TrapDecisions = append(st.TrapDecisions, newMergeTrapDecisionCard(st, canon, rec, req))
+		return nil
+	}
+	res.trapCards = append(res.trapCards, trapCardAction{hostCanon: canon, req: req})
+	return nil
+}
+
+// ensureTrapHumanCardLocked re-raises the (idempotent) card of an already parked human step.
+func (a *RunActor) ensureTrapHumanCardLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	canon string,
+	rec *nodeStateRecord,
+	index int,
+	res *reconcilePlanResult,
+) error {
+	step := rec.AfterSteps[index]
+	if step.TrapCardID == "" {
+		return a.armTrapHumanStepLocked(st, loaded, canon, rec, index, res)
+	}
+	if rec.Kind == "merge" {
+		return nil
+	}
+	req, err := a.buildTrapHumanCardRequest(st, loaded, canon, rec, index)
+	if err != nil {
+		return err
+	}
+	req.CardID = step.TrapCardID
+	res.trapCards = append(res.trapCards, trapCardAction{hostCanon: canon, req: req})
+	return nil
+}
+
+// buildTrapHumanCardRequest evaluates the trap prompt/bind_sha/artifacts and its options.
+func (a *RunActor) buildTrapHumanCardRequest(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	canon string,
+	rec *nodeStateRecord,
+	index int,
+) (*node.RaiseTrapDecisionReq, error) {
+	step := rec.AfterSteps[index]
+	hostNode, scopePlan, parentPlans, prefix, ok := locateNodeScope(loaded.Plan, canon)
+	if !ok {
+		return nil, fmt.Errorf("run: after chain host %q is not present in the plan", canon)
+	}
+	trapNode, err := findTrapPlanNodeOrErr(loaded.Plan, canon, step.Address)
+	if err != nil {
+		return nil, err
+	}
+	hclCtx, err := buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
+	if err != nil {
+		return nil, err
+	}
+	stepSpec := applyeval.AfterStepSpec{Index: step.Index, Kind: step.Kind, Address: step.Address}
+	predecessors, err := predecessorOutputs(rec, step.Index)
+	if err != nil {
+		return nil, err
+	}
+	cfg, err := applyeval.EvalAfterStepConfig(hclCtx, scopePlan, stepSpec, callerForHost(rec, hostNode, rec.DynamicKey), predecessors)
+	if err != nil {
+		return nil, err
+	}
+	prompt := strings.TrimSpace(readCtyStringAttr(cfg, "prompt"))
+	if prompt == "" {
+		return nil, fmt.Errorf("run: trap after step %q has an empty prompt", step.Address)
+	}
+	commitSHA := strings.TrimSpace(rec.CommitSHA)
+	if bound := strings.TrimSpace(readCtyStringAttr(cfg, "bind_sha")); bound != "" {
+		commitSHA = bound
+	}
+	return &node.RaiseTrapDecisionReq{
+		RunID:       st.RunID,
+		NodeAddr:    canon,
+		CardID:      trapHumanCardID(canon, index, rec.CurrentEpoch),
+		Prompt:      prompt,
+		TrapType:    "human",
+		TrapName:    readCtyStringAttr(trapNode.Config, "name"),
+		CommitSHA:   commitSHA,
+		Artifacts:   decodeTrapArtifactsValue(getCtyAttr(cfg, "artifacts")),
+		TrapOptions: decodeTrapOptionsValue(getCtyAttr(trapNode.Config, "options")),
+	}, nil
+}
+
+// rearmTrapTimerReminderLocked re-registers the (idempotent) reminder of an ARMED timer step.
+func (a *RunActor) rearmTrapTimerReminderLocked(st *persistedRunState, canon string, index int, res *reconcilePlanResult) {
+	if st == nil || index < 0 || index >= len(st.Nodes[canon].AfterSteps) {
+		return
+	}
+	step := st.Nodes[canon].AfterSteps[index]
+	if step.DeadlineAt == nil {
+		return
+	}
+	remaining := step.DeadlineAt.Sub(a.opts.Clock())
+	if remaining < 0 {
+		remaining = 0
+	}
+	name := TrapTimerReminderName(canon, index)
+	if st.TrapTimerReminders == nil {
+		st.TrapTimerReminders = make(map[string]trapTimerReminderRecord)
+	}
+	st.TrapTimerReminders[name] = trapTimerReminderRecord{HostCanonical: canon, StepIndex: index, DeadlineAt: step.DeadlineAt}
+	res.trapReminders = append(res.trapReminders, trapReminderAction{name: name, dueTime: remaining})
+}
+
+// expireTrapTimerStepLocked completes an ARMED timer step whose persisted deadline elapsed.
+// Duplicate fires are no-ops because a completed step is SUCCEEDED and never revisited.
+func (a *RunActor) expireTrapTimerStepLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	canon string,
+	rec *nodeStateRecord,
+	index int,
+	now time.Time,
+	res *reconcilePlanResult,
+) (bool, error) {
+	step := &rec.AfterSteps[index]
+	if step.DeadlineAt == nil || now.Before(*step.DeadlineAt) {
+		return false, nil
+	}
+	name := readCtyStringAttr(mustTrapPlanNode(loaded, canon, step.Address).Config, "name")
+	output, err := encodeTrapStepOutput(map[string]cty.Value{
+		"address":      cty.StringVal(step.Address),
+		"kind":         cty.StringVal(applyeval.AfterKindTrap),
+		"type":         cty.StringVal("timer"),
+		"name":         cty.StringVal(name),
+		"completed_at": cty.StringVal(now.UTC().Format(time.RFC3339)),
+	})
+	if err != nil {
+		return false, err
+	}
+	step.Status = node.StatusSucceeded
+	step.Output = output
+	step.ErrorMessage = ""
+	reminderName := TrapTimerReminderName(canon, index)
+	delete(st.TrapTimerReminders, reminderName)
+	res.trapReminders = append(res.trapReminders, trapReminderAction{name: reminderName, unregister: true})
+	res.mutated = true
+	if !hasIncompleteAfterChain(rec) {
+		applyFinalAfterStepOutcome(rec)
+	}
+	return true, nil
+}
+
+// applyTrapSuspensionActions performs the trap side effects that must not run under the lock.
+func (a *RunActor) applyTrapSuspensionActions(ctx context.Context, st persistedRunState, res reconcilePlanResult) {
+	for _, card := range res.trapCards {
+		if a.opts.NodeController == nil {
+			continue
+		}
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		// Raising a card is idempotent by card id; a failure is retried by the next reconcile.
+		_, _ = a.opts.NodeController.RaiseTrapDecision(stepCtx, st.RunID, card.hostCanon, card.req)
+		cancel()
+	}
+	if a.opts.ReminderScheduler == nil || a.ID() == "" {
+		return
+	}
+	for _, reminder := range res.trapReminders {
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		if reminder.unregister {
+			_ = a.opts.ReminderScheduler.UnregisterStepReminder(stepCtx, RunActorType, a.ID(), reminder.name)
+		} else {
+			_ = a.opts.ReminderScheduler.EnsureStepReminder(stepCtx, RunActorType, a.ID(), reminder.name, reminder.dueTime)
+		}
+		cancel()
+	}
+}
+
+// mustTrapPlanNode returns the planned trap block of an after step, or a zero node.
+func mustTrapPlanNode(loaded *plan.LoadedArchive, canon, address string) plan.NodeSpec {
+	trapNode, err := findTrapPlanNodeOrErr(loaded.Plan, canon, address)
+	if err != nil {
+		return plan.NodeSpec{}
+	}
+	return trapNode
+}
+
+// findTrapPlanNodeOrErr resolves the trap block behind an after step of a host scope.
+func findTrapPlanNodeOrErr(root *plan.Plan, canon, address string) (plan.NodeSpec, error) {
+	_, scopePlan, _, _, ok := locateNodeScope(root, canon)
+	if !ok {
+		return plan.NodeSpec{}, fmt.Errorf("run: after chain host %q is not present in the plan", canon)
+	}
+	trapNode, found := findTrapPlanNode(scopePlan, address)
+	if !found {
+		return plan.NodeSpec{}, fmt.Errorf("run: after step %q is not a trap block present in the plan", address)
+	}
+	return trapNode, nil
+}
+
+// trapTypeFromAddress recovers the trap type from a canonical `trap "<type>" "<name>"` address.
+func trapTypeFromAddress(address string) string {
+	parts := strings.Split(address, ".")
+	if len(parts) < 3 {
+		return ""
+	}
+	return parts[len(parts)-2]
+}
+
+// findTrapPlanNode locates the planned trap block backing an after step.
+func findTrapPlanNode(p *plan.Plan, address string) (plan.NodeSpec, bool) {
+	if node, ok := findPlanNodeOfKind(p, address, "", "trap"); ok {
+		return node, true
+	}
+	base := address
+	if idx := strings.LastIndexByte(base, '['); idx > 0 && strings.HasSuffix(base, "]") {
+		base = base[:idx]
+	}
+	if base != address {
+		return findPlanNodeOfKind(p, base, "", "trap")
+	}
+	return plan.NodeSpec{}, false
+}
+
+// findPlanNodeOfKind walks a plan tree (including module children) for one block kind.
+func findPlanNodeOfKind(p *plan.Plan, address, prefix, kind string) (plan.NodeSpec, bool) {
+	if p == nil {
+		return plan.NodeSpec{}, false
+	}
+	for _, n := range p.Nodes() {
+		canon := canonicalForNode(n, prefix)
+		if n.Address == address || canon == address {
+			if n.Kind != kind {
+				continue
+			}
+			return n, true
+		}
+		if n.Kind == "module" && n.Module != nil && n.Module.Plan != nil {
+			if found, ok := findPlanNodeOfKind(n.Module.Plan, address, canon, kind); ok {
+				return found, true
+			}
+		}
+	}
+	return plan.NodeSpec{}, false
+}
+
+// encodeTrapStepOutput encodes the public trap value of a completed trap after step.
+func encodeTrapStepOutput(attrs map[string]cty.Value) (*WireValue, error) {
+	wire, err := EncodeWireValue(cty.ObjectVal(attrs))
+	if err != nil {
+		return nil, fmt.Errorf("run: encode trap after step output: %w", err)
+	}
+	return &wire, nil
+}
+
+// decodeTrapOptionsValue converts the planned `options` list into decision card options.
+func decodeTrapOptionsValue(val cty.Value) []node.TrapOption {
+	if val == cty.NilVal {
+		return nil
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
+		return nil
+	}
+	var out []node.TrapOption
+	for it := unmarked.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		elem, _ = elem.UnmarkDeep()
+		if elem == cty.NilVal || elem.IsNull() || !elem.IsKnown() || !elem.Type().IsObjectType() {
+			continue
+		}
+		out = append(out, node.TrapOption{
+			ID:              readCtyStringAttr(elem, "id"),
+			Label:           readCtyStringAttr(elem, "label"),
+			RequireFeedback: readBoolAttrOr(elem, "require_feedback"),
+		})
+	}
+	return out
+}
+
+// decodeTrapArtifactsValue converts evaluated trap artifacts into published artifact bindings.
+func decodeTrapArtifactsValue(val cty.Value) []artifact.PublishedArtifact {
+	if val == cty.NilVal {
+		return nil
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
+		return nil
+	}
+	var out []artifact.PublishedArtifact
+	for it := unmarked.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		elem, _ = elem.UnmarkDeep()
+		if elem == cty.NilVal || elem.IsNull() || !elem.IsKnown() || !elem.Type().IsObjectType() {
+			continue
+		}
+		name := readCtyStringAttr(elem, "name")
+		path := readCtyStringAttr(elem, "path")
+		art := artifact.PublishedArtifact{
+			ID:            nonEmptyString(readCtyStringAttr(elem, "id"), name),
+			Name:          name,
+			RelPath:       path,
+			Type:          readCtyStringAttr(elem, "type"),
+			SHA256:        readCtyStringAttr(elem, "sha256"),
+			ContainerPath: readCtyStringAttr(elem, "container_path"),
+			BlobKey:       readCtyStringAttr(elem, "blob_key"),
+		}
+		if size := getCtyAttr(elem, "size_bytes"); size != cty.NilVal && size.IsKnown() && !size.IsNull() && size.Type().Equals(cty.Number) {
+			if iv, acc := size.AsBigFloat().Int64(); acc == big.Exact {
+				art.SizeBytes = iv
+			}
+		}
+		out = append(out, art)
+	}
+	return out
 }
 
 // dispatchAfterStep executes one scheduled chain step and feeds the outcome back through
