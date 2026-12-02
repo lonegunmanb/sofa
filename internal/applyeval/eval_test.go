@@ -2216,3 +2216,242 @@ dynamic_worker "fanout" {
 		})
 	}
 }
+
+func newActionTestPlan(t *testing.T, nodes ...plan.NodeSpec) *plan.Plan {
+	t.Helper()
+	planned, err := plan.New(plan.Args{
+		Directory:  t.TempDir(),
+		BundlePath: "config",
+		Nodes:      nodes,
+	})
+	require.NoError(t, err)
+	return planned
+}
+
+func actionNodeConfig(actionType, name string) cty.Value {
+	return cty.ObjectVal(map[string]cty.Value{
+		"type": cty.StringVal(actionType),
+		"name": cty.StringVal(name),
+	})
+}
+
+func TestParseNodeAddressThreeSegments(t *testing.T) {
+	t.Parallel()
+	planned := newActionTestPlan(t, plan.NodeSpec{
+		Address: "action.tool.list_files",
+		Kind:    "action",
+		Config:  actionNodeConfig("tool", "list_files"),
+	})
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	actionVal := ctx.Variables["action"]
+	require.True(t, actionVal.Type().IsObjectType())
+	require.True(t, actionVal.Type().HasAttribute("tool"))
+	assert.False(t, actionVal.Type().HasAttribute("tool.list_files"))
+
+	toolVal := actionVal.GetAttr("tool")
+	require.True(t, toolVal.Type().IsObjectType())
+	require.True(t, toolVal.Type().HasAttribute("list_files"))
+
+	listVal := toolVal.GetAttr("list_files")
+	assert.Equal(t, "action.tool.list_files", listVal.GetAttr("address").AsString())
+	assert.Equal(t, "tool", listVal.GetAttr("type").AsString())
+	assert.Equal(t, "list_files", listVal.GetAttr("name").AsString())
+}
+
+func TestParseNodeAddressThreeSegmentsForEachKey(t *testing.T) {
+	t.Parallel()
+	planned := newActionTestPlan(t, plan.NodeSpec{
+		Address: "action.tool.list_files[a]",
+		Kind:    "action",
+		Config:  actionNodeConfig("tool", "list_files"),
+	})
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	actionVal, ok := ctx.Variables["action"]
+	require.True(t, ok)
+	require.True(t, actionVal.Type().IsObjectType())
+	require.True(t, actionVal.Type().HasAttribute("tool"))
+
+	toolVal := actionVal.GetAttr("tool")
+	require.True(t, toolVal.Type().HasAttribute("list_files"))
+
+	nameVal := toolVal.GetAttr("list_files")
+	require.True(t, nameVal.Type().IsObjectType())
+	require.True(t, nameVal.Type().HasAttribute("a"))
+
+	inst := nameVal.GetAttr("a")
+	assert.Equal(t, "action.tool.list_files[a]", inst.GetAttr("address").AsString())
+	assert.Equal(t, "list_files", inst.GetAttr("name").AsString())
+}
+
+func TestParseNodeAddressTwoSegmentUnchanged(t *testing.T) {
+	t.Parallel()
+	planned := newActionTestPlan(t,
+		plan.NodeSpec{Address: "sandbox.dev", Kind: "sandbox", Config: cty.EmptyObjectVal},
+		plan.NodeSpec{Address: "worker.build[0]", Kind: "worker", Config: cty.EmptyObjectVal},
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	sandboxVal := ctx.Variables["sandbox"]
+	require.True(t, sandboxVal.Type().HasAttribute("dev"))
+	assert.Equal(t, "dev", sandboxVal.GetAttr("dev").GetAttr("name").AsString())
+
+	workerVal := ctx.Variables["worker"]
+	require.True(t, workerVal.Type().HasAttribute("build"))
+	buildVal := workerVal.GetAttr("build")
+	require.True(t, buildVal.Type().IsObjectType())
+	require.True(t, buildVal.Type().HasAttribute("0"))
+	assert.Equal(t, "build", buildVal.GetAttr("0").GetAttr("name").AsString())
+}
+
+func TestBuildEvalContextNestsActionByTypeAndName(t *testing.T) {
+	t.Parallel()
+	planned := newActionTestPlan(t, plan.NodeSpec{
+		Address: "action.github_pr.upsert_pr",
+		Kind:    "action",
+		Config:  actionNodeConfig("github_pr", "upsert_pr"),
+	})
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	actionVal, ok := ctx.Variables["action"]
+	require.True(t, ok)
+	require.True(t, actionVal.Type().IsObjectType())
+	require.True(t, actionVal.Type().HasAttribute("github_pr"))
+
+	typeVal := actionVal.GetAttr("github_pr")
+	require.True(t, typeVal.Type().IsObjectType())
+	assert.False(t, typeVal.Type().HasAttribute("github_pr.upsert_pr"))
+	require.True(t, typeVal.Type().HasAttribute("upsert_pr"))
+
+	prVal := typeVal.GetAttr("upsert_pr")
+	assert.Equal(t, "action.github_pr.upsert_pr", prVal.GetAttr("address").AsString())
+	assert.Equal(t, "action", prVal.GetAttr("kind").AsString())
+	assert.Equal(t, "github_pr", prVal.GetAttr("type").AsString())
+	assert.Equal(t, "upsert_pr", prVal.GetAttr("name").AsString())
+
+	prNumber := prVal.GetAttr("pr_number")
+	assert.True(t, prNumber.Type().Equals(cty.Number))
+	assert.False(t, prNumber.IsKnown())
+	for _, attr := range []string{"pr_url", "head_branch", "base_branch", "head_sha"} {
+		got := prVal.GetAttr(attr)
+		assert.True(t, got.Type().Equals(cty.String), attr)
+		assert.False(t, got.IsKnown(), attr)
+	}
+}
+
+func TestBuildEvalContextActionForEachIndexed(t *testing.T) {
+	t.Parallel()
+	planned := newActionTestPlan(t,
+		plan.NodeSpec{Address: "action.tool.scan[a]", Kind: "action", Config: actionNodeConfig("tool", "scan")},
+		plan.NodeSpec{Address: "action.tool.scan[b]", Kind: "action", Config: actionNodeConfig("tool", "scan")},
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	actionVal, ok := ctx.Variables["action"]
+	require.True(t, ok)
+	require.True(t, actionVal.Type().IsObjectType())
+	require.True(t, actionVal.Type().HasAttribute("tool"))
+
+	typeVal := actionVal.GetAttr("tool")
+	require.True(t, typeVal.Type().HasAttribute("scan"))
+	scanVal := typeVal.GetAttr("scan")
+	require.True(t, scanVal.Type().IsObjectType())
+	require.True(t, scanVal.Type().HasAttribute("a"))
+	require.True(t, scanVal.Type().HasAttribute("b"))
+
+	aVal := scanVal.GetAttr("a")
+	assert.True(t, aVal.Type().IsObjectType())
+	assert.Equal(t, "action.tool.scan[a]", aVal.GetAttr("address").AsString())
+	assert.Equal(t, "scan", aVal.GetAttr("name").AsString())
+}
+
+func TestBuildEvalContextTwoSegmentKindsStillFlat(t *testing.T) {
+	t.Parallel()
+	planned := newActionTestPlan(t,
+		plan.NodeSpec{Address: "sandbox.dev", Kind: "sandbox", Config: cty.EmptyObjectVal},
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	sandboxVal := ctx.Variables["sandbox"]
+	require.True(t, sandboxVal.Type().IsObjectType())
+	require.True(t, sandboxVal.Type().HasAttribute("dev"))
+	assert.Len(t, sandboxVal.AsValueMap(), 1)
+}
+
+func TestBuildEvalContextActionKindEmpty(t *testing.T) {
+	t.Parallel()
+	planned := newActionTestPlan(t,
+		plan.NodeSpec{Address: "sandbox.dev", Kind: "sandbox", Config: cty.EmptyObjectVal},
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	actionVal, ok := ctx.Variables["action"]
+	require.True(t, ok)
+	assert.True(t, actionVal.RawEquals(cty.EmptyObjectVal))
+}
+
+func TestActionValueShapeMatchesGoldenValues(t *testing.T) {
+	t.Parallel()
+	planned := newActionTestPlan(t,
+		plan.NodeSpec{Address: "action.tool.list_files", Kind: "action", Config: actionNodeConfig("tool", "list_files")},
+		plan.NodeSpec{Address: "action.git_push.push[main]", Kind: "action", Config: actionNodeConfig("git_push", "push")},
+		plan.NodeSpec{Address: "action.github_pr.upsert_pr", Kind: "action", Config: actionNodeConfig("github_pr", "upsert_pr")},
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	// golden publishes action -> <type> -> <name> -> instance (-> <key> for for_each).
+	actionVal := ctx.Variables["action"]
+	require.True(t, actionVal.Type().IsObjectType())
+	top := actionVal.AsValueMap()
+	assert.Len(t, top, 3)
+
+	toolVal := top["tool"]
+	require.True(t, toolVal.Type().IsObjectType())
+	toolNames := toolVal.AsValueMap()
+	require.Len(t, toolNames, 1)
+	assert.True(t, toolNames["list_files"].Type().Equals(cty.Object(map[string]cty.Type{
+		"address": cty.String,
+		"kind":    cty.String,
+		"type":    cty.String,
+		"name":    cty.String,
+		"result":  cty.DynamicPseudoType,
+	})))
+
+	gitVal := top["git_push"]
+	require.True(t, gitVal.Type().IsObjectType())
+	pushVal := gitVal.GetAttr("push")
+	require.True(t, pushVal.Type().IsObjectType())
+	mainVal := pushVal.GetAttr("main")
+	assert.True(t, mainVal.Type().Equals(cty.Object(map[string]cty.Type{
+		"address":    cty.String,
+		"kind":       cty.String,
+		"type":       cty.String,
+		"name":       cty.String,
+		"url":        cty.String,
+		"ref":        cty.String,
+		"commit_sha": cty.String,
+	})))
+
+	githubVal := top["github_pr"]
+	require.True(t, githubVal.Type().IsObjectType())
+	assert.True(t, githubVal.GetAttr("upsert_pr").Type().Equals(cty.Object(map[string]cty.Type{
+		"address":     cty.String,
+		"kind":        cty.String,
+		"type":        cty.String,
+		"name":        cty.String,
+		"pr_number":   cty.Number,
+		"pr_url":      cty.String,
+		"head_branch": cty.String,
+		"base_branch": cty.String,
+		"head_sha":    cty.String,
+	})))
+}

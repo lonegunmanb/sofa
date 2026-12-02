@@ -167,13 +167,13 @@ func BuildEvalContext(planned *plan.Plan, state RuntimeState, opts ...EvalOption
 		})
 	}
 
-	byKind := make(map[string]map[string]cty.Value)
-	indexedByKind := make(map[string]map[string]map[string]cty.Value)
+	byKind := make(map[string]map[string]map[string]cty.Value)
+	indexedByKind := make(map[string]map[string]map[string]map[string]cty.Value)
 	completedNodes := make(map[string]bool)
 
 	for _, node := range planned.Nodes() {
-		kind, name, key, hasKey := parseNodeAddress(node.Address)
-		if kind == "" || name == "" {
+		addr, ok := parseNodeAddress(node.Address)
+		if !ok {
 			continue
 		}
 		var val cty.Value
@@ -220,13 +220,16 @@ func BuildEvalContext(planned *plan.Plan, state RuntimeState, opts ...EvalOption
 			modRes, ok := state.Modules[node.Address]
 			completed = ok
 			val = buildModuleValue(node, modRes, ok)
+		case "action":
+			val = buildActionValue(node)
+			completed = true
 		default:
 			continue
 		}
 		if completed {
 			completedNodes[node.Address] = true
 		}
-		insertBlockValue(byKind, indexedByKind, kind, name, key, hasKey, val)
+		insertBlockValue(byKind, indexedByKind, addr, val)
 	}
 
 	injectParentInheritedSingletons(planned, cfg.parentPlans, byKind)
@@ -234,7 +237,7 @@ func BuildEvalContext(planned *plan.Plan, state RuntimeState, opts ...EvalOption
 	for _, kind := range []string{
 		"source", "preserve", "sandbox", "harness", "model_provider",
 		"mcp_server", "go_tool", "external_tool", "worker", "dynamic_worker",
-		"merge", "module",
+		"merge", "module", "action",
 	} {
 		merged := mergeKindValues(byKind[kind], indexedByKind[kind])
 		if len(merged) == 0 {
@@ -292,56 +295,100 @@ func ModuleRuntimeValue(outputs map[string]cty.Value) cty.Value {
 	return cty.ObjectVal(copied)
 }
 
-func parseNodeAddress(addr string) (kind, name, key string, hasKey bool) {
+type nodeAddress struct {
+	kind      string
+	typeLabel string
+	name      string
+	key       string
+	hasKey    bool
+}
+
+func parseNodeAddress(addr string) (nodeAddress, bool) {
 	dot := strings.IndexByte(addr, '.')
 	if dot <= 0 || dot+1 >= len(addr) {
-		return "", "", "", false
+		return nodeAddress{}, false
 	}
-	kind = addr[:dot]
+	parsed := nodeAddress{kind: addr[:dot]}
 	rest := addr[dot+1:]
-	if strings.HasSuffix(rest, "]") {
-		if idx := strings.IndexByte(rest, '['); idx > 0 {
-			return kind, rest[:idx], rest[idx+1 : len(rest)-1], true
+	if next := strings.IndexByte(rest, '.'); next >= 0 {
+		if next == 0 || next+1 >= len(rest) {
+			return nodeAddress{}, false
+		}
+		parsed.typeLabel = rest[:next]
+		rest = rest[next+1:]
+	}
+	parsed.name = rest
+	if strings.HasSuffix(parsed.name, "]") {
+		if idx := strings.LastIndexByte(parsed.name, '['); idx > 0 && idx+1 < len(parsed.name) {
+			parsed.key = parsed.name[idx+1 : len(parsed.name)-1]
+			parsed.name = parsed.name[:idx]
+			parsed.hasKey = true
 		}
 	}
-	return kind, rest, "", false
+	if parsed.kind == "" || parsed.name == "" || (parsed.hasKey && parsed.key == "") {
+		return nodeAddress{}, false
+	}
+	return parsed, true
 }
 
 func insertBlockValue(
-	byKind map[string]map[string]cty.Value,
-	indexedByKind map[string]map[string]map[string]cty.Value,
-	kind, name, key string,
-	hasKey bool,
+	byKind map[string]map[string]map[string]cty.Value,
+	indexedByKind map[string]map[string]map[string]map[string]cty.Value,
+	addr nodeAddress,
 	val cty.Value,
 ) {
-	if !hasKey {
-		if byKind[kind] == nil {
-			byKind[kind] = make(map[string]cty.Value)
+	if !addr.hasKey {
+		if byKind[addr.kind] == nil {
+			byKind[addr.kind] = make(map[string]map[string]cty.Value)
 		}
-		byKind[kind][name] = val
+		if byKind[addr.kind][addr.typeLabel] == nil {
+			byKind[addr.kind][addr.typeLabel] = make(map[string]cty.Value)
+		}
+		byKind[addr.kind][addr.typeLabel][addr.name] = val
 		return
 	}
-	if indexedByKind[kind] == nil {
-		indexedByKind[kind] = make(map[string]map[string]cty.Value)
+	if indexedByKind[addr.kind] == nil {
+		indexedByKind[addr.kind] = make(map[string]map[string]map[string]cty.Value)
 	}
-	if indexedByKind[kind][name] == nil {
-		indexedByKind[kind][name] = make(map[string]cty.Value)
+	if indexedByKind[addr.kind][addr.typeLabel] == nil {
+		indexedByKind[addr.kind][addr.typeLabel] = make(map[string]map[string]cty.Value)
 	}
-	indexedByKind[kind][name][key] = val
+	if indexedByKind[addr.kind][addr.typeLabel][addr.name] == nil {
+		indexedByKind[addr.kind][addr.typeLabel][addr.name] = make(map[string]cty.Value)
+	}
+	indexedByKind[addr.kind][addr.typeLabel][addr.name][addr.key] = val
 }
 
-func mergeKindValues(direct map[string]cty.Value, indexed map[string]map[string]cty.Value) map[string]cty.Value {
+func mergeKindValues(
+	direct map[string]map[string]cty.Value,
+	indexed map[string]map[string]map[string]cty.Value,
+) map[string]cty.Value {
 	if len(direct) == 0 && len(indexed) == 0 {
 		return nil
 	}
-	out := make(map[string]cty.Value, len(direct)+len(indexed))
-	maps.Copy(out, direct)
-	for name, instances := range indexed {
-		if len(instances) == 0 {
-			out[name] = cty.EmptyObjectVal
-		} else {
-			out[name] = cty.ObjectVal(instances)
+	byType := make(map[string]map[string]cty.Value, len(direct)+len(indexed))
+	for typeLabel, names := range direct {
+		byType[typeLabel] = maps.Clone(names)
+	}
+	for typeLabel, instancesByName := range indexed {
+		if byType[typeLabel] == nil {
+			byType[typeLabel] = make(map[string]cty.Value)
 		}
+		for name, instances := range instancesByName {
+			if len(instances) == 0 {
+				byType[typeLabel][name] = cty.EmptyObjectVal
+			} else {
+				byType[typeLabel][name] = cty.ObjectVal(instances)
+			}
+		}
+	}
+	out := make(map[string]cty.Value, len(byType))
+	for typeLabel, names := range byType {
+		if typeLabel == "" {
+			maps.Copy(out, names)
+			continue
+		}
+		out[typeLabel] = cty.ObjectVal(names)
 	}
 	return out
 }
@@ -349,7 +396,7 @@ func mergeKindValues(direct map[string]cty.Value, indexed map[string]map[string]
 func injectParentInheritedSingletons(
 	planned *plan.Plan,
 	parentPlans []*plan.Plan,
-	byKind map[string]map[string]cty.Value,
+	byKind map[string]map[string]map[string]cty.Value,
 ) {
 	if len(parentPlans) == 0 {
 		return
@@ -388,8 +435,8 @@ func injectParentInheritedSingletons(
 				// Preserve inherited singleton from outer ancestor.
 			case 1:
 				n := nodes[0]
-				_, name, _, hasKey := parseNodeAddress(n.Address)
-				if hasKey || name == "" {
+				addr, ok := parseNodeAddress(n.Address)
+				if !ok || addr.hasKey || addr.name == "" {
 					inherited[dim] = inheritedEntry{status: 2}
 					continue
 				}
@@ -402,7 +449,7 @@ func injectParentInheritedSingletons(
 				case "model_provider":
 					val = buildModelProviderValue(n)
 				}
-				inherited[dim] = inheritedEntry{status: 1, name: name, val: val}
+				inherited[dim] = inheritedEntry{status: 1, name: addr.name, val: val}
 			default:
 				inherited[dim] = inheritedEntry{status: 2}
 			}
@@ -418,10 +465,13 @@ func injectParentInheritedSingletons(
 			continue
 		}
 		if byKind[dim] == nil {
-			byKind[dim] = make(map[string]cty.Value)
+			byKind[dim] = make(map[string]map[string]cty.Value)
 		}
-		if _, exists := byKind[dim][entry.name]; !exists {
-			byKind[dim][entry.name] = entry.val
+		if byKind[dim][""] == nil {
+			byKind[dim][""] = make(map[string]cty.Value)
+		}
+		if _, exists := byKind[dim][""][entry.name]; !exists {
+			byKind[dim][""][entry.name] = entry.val
 		}
 	}
 }
@@ -437,8 +487,11 @@ func nodeSimpleName(node plan.NodeSpec, fallback string) string {
 	if strings.TrimSpace(fallback) != "" {
 		return fallback
 	}
-	_, name, _, _ := parseNodeAddress(node.Address)
-	return name
+	addr, ok := parseNodeAddress(node.Address)
+	if !ok {
+		return ""
+	}
+	return addr.name
 }
 
 func buildSourceValue(node plan.NodeSpec, state SourceRuntimeState, completed bool) cty.Value {
@@ -782,6 +835,39 @@ func buildModuleValue(node plan.NodeSpec, res ModuleRuntimeResult, completed boo
 		outMap[k] = val
 	}
 	return cty.ObjectVal(outMap)
+}
+
+// buildActionValue publishes the plan-known description of an action node.
+// Runtime results are owned by slice 049; every runtime-only leaf stays unknown.
+func buildActionValue(node plan.NodeSpec) cty.Value {
+	actionType := readStringAttr(node.Config, "type")
+	if actionType == "" {
+		if addr, ok := parseNodeAddress(node.Address); ok {
+			actionType = addr.typeLabel
+		}
+	}
+	name := nodeSimpleName(node, readStringAttr(node.Config, "name"))
+	attrs := map[string]cty.Value{
+		"address": cty.StringVal(node.Address),
+		"kind":    cty.StringVal("action"),
+		"type":    cty.StringVal(actionType),
+		"name":    cty.StringVal(name),
+	}
+	switch actionType {
+	case "tool":
+		attrs["result"] = cty.DynamicVal
+	case "git_push":
+		attrs["url"] = cty.UnknownVal(cty.String)
+		attrs["ref"] = cty.UnknownVal(cty.String)
+		attrs["commit_sha"] = cty.UnknownVal(cty.String)
+	case "github_pr":
+		attrs["pr_number"] = cty.UnknownVal(cty.Number)
+		attrs["pr_url"] = cty.UnknownVal(cty.String)
+		attrs["head_branch"] = cty.UnknownVal(cty.String)
+		attrs["base_branch"] = cty.UnknownVal(cty.String)
+		attrs["head_sha"] = cty.UnknownVal(cty.String)
+	}
+	return cty.ObjectVal(attrs)
 }
 
 // dynamicWorkerElementAt returns the workers element at index, or cty.NilVal when the
