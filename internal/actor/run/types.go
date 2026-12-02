@@ -123,6 +123,16 @@ type AfterStepRecord struct {
 	UpdatedBranch string          `json:"updated_branch,omitempty"`
 	UpdatedSHA    string          `json:"updated_sha,omitempty"`
 	ErrorMessage  string          `json:"error_message,omitempty"`
+	// TrapType is the trap type label of a `trap` step ("human" or "timer").
+	TrapType string `json:"trap_type,omitempty"`
+	// TrapCardID binds a `trap "human"` step to the decision card raised on its host.
+	TrapCardID string `json:"trap_card_id,omitempty"`
+	// DeadlineAt is the persisted zero-slot deadline of an ARMED `trap "timer"` step.
+	DeadlineAt *time.Time `json:"deadline_at,omitempty"`
+	// ReworkName records the last `rework` block that re-ran the host for this step.
+	ReworkName string `json:"rework_name,omitempty"`
+	// Outcome records the human answer that resolved a `trap "human"` step.
+	Outcome string `json:"outcome,omitempty"`
 }
 
 // WirePathStep serializes one step of a cty.Path for lossless sensitivity mark transport.
@@ -566,6 +576,24 @@ type ListDecisionsResp struct {
 	ErrorMessage string              `json:"error_message,omitempty"`
 }
 
+// SubmitTrapDecisionReq resolves one RunActor-owned `trap "human"` decision card. It exists for
+// hosts without a NodeActor (merge hosts); worker hosts resolve their cards on the NodeActor.
+type SubmitTrapDecisionReq struct {
+	CardID         string `json:"card_id"`
+	SelectedOption string `json:"selected_option"`
+	AnswerText     string `json:"answer_text,omitempty"`
+}
+
+// SubmitTrapDecisionResp reports the resolved trap decision card and the Run status.
+type SubmitTrapDecisionResp struct {
+	Accepted     bool              `json:"accepted"`
+	Card         node.DecisionCard `json:"card"`
+	TrapAnswer   *node.TrapAnswer  `json:"trap_answer,omitempty"`
+	RunStatus    RunStatus         `json:"run_status,omitempty"`
+	ErrorCode    string            `json:"error_code,omitempty"`
+	ErrorMessage string            `json:"error_message,omitempty"`
+}
+
 // DecodeRerunNodeError translates RerunNodeResp domain codes back into Go sentinel errors.
 func DecodeRerunNodeError(resp *RerunNodeResp, err error) error {
 	if err != nil {
@@ -701,6 +729,7 @@ type NodeController interface {
 	ResetForRerun(ctx context.Context, runID, canonicalNodeAddr string, req *node.ResetForRerunReq) (*node.ResetForRerunResp, error)
 	GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error)
 	RecordAfterSteps(ctx context.Context, runID, canonicalNodeAddr string, req *node.RecordAfterStepsReq) (*node.RecordAfterStepsResp, error)
+	RaiseTrapDecision(ctx context.Context, runID, canonicalNodeAddr string, req *node.RaiseTrapDecisionReq) (*node.RaiseTrapDecisionResp, error)
 }
 
 // MergeController interacts with target-branch MergeActors.
@@ -727,10 +756,13 @@ type EventPublisher interface {
 	PublishEvent(ctx context.Context, pubsubName, topic string, data any) error
 }
 
-// ReminderScheduler registers and removes RunActor reconciliation reminders.
+// ReminderScheduler registers and removes RunActor reconciliation reminders. Per-step
+// reminders park `trap "timer"` after steps without occupying any worker slot.
 type ReminderScheduler interface {
 	EnsureReconcileReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error
 	UnregisterReconcileReminder(ctx context.Context, actorType, actorID, reminderName string) error
+	EnsureStepReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime time.Duration) error
+	UnregisterStepReminder(ctx context.Context, actorType, actorID, reminderName string) error
 }
 
 // RunReconciler wakes active RunActors during OperatorActor recovery.
@@ -1029,6 +1061,14 @@ func (n *daprNodeController) RecordAfterSteps(ctx context.Context, runID, canoni
 	return stub.RecordAfterSteps(ctx, req)
 }
 
+func (n *daprNodeController) RaiseTrapDecision(ctx context.Context, runID, canonicalNodeAddr string, req *node.RaiseTrapDecisionReq) (*node.RaiseTrapDecisionResp, error) {
+	stub, err := n.stub(runID, canonicalNodeAddr)
+	if err != nil {
+		return nil, err
+	}
+	return stub.RaiseTrapDecision(ctx, req)
+}
+
 type daprWorkerActionDispatcher struct {
 	clientProvider func() daprclient.Client
 }
@@ -1237,6 +1277,36 @@ func (r *daprReminderScheduler) EnsureReconcileReminder(ctx context.Context, act
 }
 
 func (r *daprReminderScheduler) UnregisterReconcileReminder(ctx context.Context, actorType, actorID, reminderName string) error {
+	c := r.clientProvider()
+	if c == nil {
+		return errors.New("run: dapr client unavailable")
+	}
+	return c.UnregisterActorReminder(ctx, &daprclient.UnregisterActorReminderRequest{
+		ActorType: actorType,
+		ActorID:   actorID,
+		Name:      reminderName,
+	})
+}
+
+// EnsureStepReminder arms a one-shot per-step reminder used by `trap "timer"` after steps.
+func (r *daprReminderScheduler) EnsureStepReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime time.Duration) error {
+	c := r.clientProvider()
+	if c == nil {
+		return errors.New("run: dapr client unavailable")
+	}
+	if dueTime < 0 {
+		dueTime = 0
+	}
+	return c.RegisterActorReminder(ctx, &daprclient.RegisterActorReminderRequest{
+		ActorType: actorType,
+		ActorID:   actorID,
+		Name:      reminderName,
+		DueTime:   dueTime.String(),
+		Period:    "",
+	})
+}
+
+func (r *daprReminderScheduler) UnregisterStepReminder(ctx context.Context, actorType, actorID, reminderName string) error {
 	c := r.clientProvider()
 	if c == nil {
 		return errors.New("run: dapr client unavailable")

@@ -17,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
@@ -378,6 +379,8 @@ func newDirectStub(actorID string, a *node.NodeActor) *node.ClientStub {
 		SavePendingPublication:   a.SavePendingPublication,
 		LoadPendingPublication:   a.LoadPendingPublication,
 		GetApproval:              a.GetApproval,
+		RecordAfterSteps:         a.RecordAfterSteps,
+		RaiseTrapDecision:        a.RaiseTrapDecision,
 	}
 }
 
@@ -1497,4 +1500,177 @@ func TestNodeActor_RecordAfterStepsMirrorIsIdempotentReadModel(t *testing.T) {
 	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
 	require.NoError(t, err)
 	assert.Empty(t, state.AfterSteps)
+}
+
+// trapHumanOptions is the canonical option set for the trap-human decision tests.
+func trapHumanOptions() []node.TrapOption {
+	return []node.TrapOption{
+		{ID: "approve", Label: "Approve"},
+		{ID: "reject", Label: "Reject", RequireFeedback: true},
+	}
+}
+
+func raiseTrapHumanCard(t *testing.T, rig *testRig, runID string) *node.RaiseTrapDecisionResp {
+	t.Helper()
+	ctx := context.Background()
+	resp, err := rig.actor.RaiseTrapDecision(ctx, &node.RaiseTrapDecisionReq{
+		CardID:      "trap-card-run-review-0",
+		Prompt:      "Ship this revision?",
+		TrapType:    "human",
+		TrapName:    "review",
+		CommitSHA:   sha2,
+		TrapOptions: trapHumanOptions(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.True(t, resp.Accepted)
+	return resp
+}
+
+func TestNodeActor_RaiseTrapHumanDecisionCard(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-trap-card"
+	nodeAddr := "worker.ship"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	startResp, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), startResp.Epoch)
+
+	arts := []artifact.PublishedArtifact{{ID: "art-1", Name: "report", RelPath: "report.md", Type: "file"}}
+	resp, err := rig.actor.RaiseTrapDecision(ctx, &node.RaiseTrapDecisionReq{
+		CardID:      "trap-card-run-trap-card-worker.ship-0",
+		Prompt:      "Ship this revision?",
+		Context:     "after chain step 0",
+		TrapType:    "human",
+		TrapName:    "review",
+		CommitSHA:   sha2,
+		Artifacts:   arts,
+		TrapOptions: trapHumanOptions(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp.Card)
+
+	card := resp.Card
+	assert.Equal(t, node.DecisionKindTrapHuman, card.Kind)
+	assert.Equal(t, node.DecisionStatusPending, card.Status)
+	assert.Equal(t, "trap-card-run-trap-card-worker.ship-0", card.CardID)
+	assert.Equal(t, "human", card.TrapType)
+	assert.Equal(t, "review", card.TrapName)
+	assert.Equal(t, "Ship this revision?", card.Question)
+	assert.Equal(t, sha2, card.CommitSHA)
+	assert.Equal(t, arts, card.Artifacts)
+	assert.Equal(t, trapHumanOptions(), card.TrapOptions)
+	assert.Empty(t, card.Options, "legacy string options must stay untouched for non-legacy kinds")
+	assert.Equal(t, node.StatusWaitingHuman, resp.Status)
+	assert.Equal(t, uint64(1), resp.Epoch, "raising a trap card must not bump the epoch")
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, node.StatusWaitingHuman, state.Status)
+	assert.Equal(t, uint64(1), state.CurrentEpoch)
+	require.Len(t, state.DecisionCards, 1)
+	assert.Equal(t, node.DecisionStatusPending, state.DecisionCards[0].Status)
+
+	// Raising the same card id again is idempotent and keeps a single pending card.
+	_, err = rig.actor.RaiseTrapDecision(ctx, &node.RaiseTrapDecisionReq{
+		CardID:      card.CardID,
+		Prompt:      "Ship this revision?",
+		TrapType:    "human",
+		TrapName:    "review",
+		CommitSHA:   sha2,
+		TrapOptions: trapHumanOptions(),
+	})
+	require.NoError(t, err)
+	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Len(t, state.DecisionCards, 1, "re-raising the same trap card must be idempotent")
+}
+
+func TestNodeActor_SubmitTrapHumanDecisionRequiresFeedback(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-trap-feedback"
+	nodeAddr := "worker.ship"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	_, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	raised := raiseTrapHumanCard(t, rig, runID)
+
+	_, err = rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID:         raised.Card.CardID,
+		SelectedOption: "reject",
+		AnswerText:     "   ",
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, node.ErrInvalidInput)
+	assert.ErrorIs(t, err, node.ErrInvalidDecision)
+	assert.Contains(t, err.Error(), "required")
+
+	state, stateErr := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, stateErr)
+	assert.Equal(t, node.StatusWaitingHuman, state.Status)
+	assert.Equal(t, uint64(1), state.CurrentEpoch)
+	require.Len(t, state.DecisionCards, 1)
+	assert.Equal(t, node.DecisionStatusPending, state.DecisionCards[0].Status)
+
+	// An unknown option is rejected without answering the card.
+	_, err = rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID:         raised.Card.CardID,
+		SelectedOption: "not-an-option",
+		AnswerText:     "feedback",
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, node.ErrInvalidDecision)
+}
+
+func TestNodeActor_SubmitTrapHumanDecisionPassOnDoesNotBumpEpoch(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-trap-pass"
+	nodeAddr := "worker.ship"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	_, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	before, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	raised := raiseTrapHumanCard(t, rig, runID)
+	startCallsBefore := len(rig.workers.startCalls)
+
+	resp, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID:         raised.Card.CardID,
+		SelectedOption: "approve",
+	})
+	require.NoError(t, err)
+	assert.True(t, resp.Accepted)
+	assert.False(t, resp.AutoResumed, "a trap answer must never auto-resume a worker")
+	assert.Equal(t, uint64(1), resp.Epoch, "a trap answer must not bump the epoch")
+	require.NotNil(t, resp.Card)
+	assert.Equal(t, node.DecisionStatusAnswered, resp.Card.Status)
+	assert.Equal(t, "approve", resp.Card.SelectedOption)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(1), state.CurrentEpoch)
+	assert.NotEqual(t, node.StatusQueuedSlot, state.Status, "a trap answer must not queue a worker slot")
+	assert.Equal(t, before.LeaseID, state.LeaseID, "a trap answer must not clear or re-claim the lease")
+	assert.Equal(t, before.LeaseKey, state.LeaseKey)
+	assert.Len(t, rig.workers.startCalls, startCallsBefore, "a trap answer must not re-dispatch the worker")
+
+	rig.runNotify.mu.Lock()
+	var answers []node.NodeEventNotification
+	for _, ev := range rig.runNotify.events {
+		if ev.TrapAnswer != nil {
+			answers = append(answers, ev)
+		}
+	}
+	rig.runNotify.mu.Unlock()
+	require.Len(t, answers, 1, "exactly one TrapAnswer event must be emitted")
+	answer := answers[0].TrapAnswer
+	assert.Equal(t, raised.Card.CardID, answers[0].TrapAnswer.CardID)
+	assert.Equal(t, "human", answer.TrapType)
+	assert.Equal(t, "review", answer.TrapName)
+	assert.Equal(t, "approve", answer.SelectedOption)
+	assert.Equal(t, "approve", answer.Outcome)
+	assert.Equal(t, uint64(1), answer.Epoch)
 }

@@ -58,6 +58,9 @@ var (
 	ErrInvalidActorID = errors.New("node: invalid node actor id")
 	// ErrInvalidDecision indicates an invalid, stale, or version-mismatched SubmitDecision call.
 	ErrInvalidDecision = errors.New("node: invalid human decision submission")
+	// ErrInvalidInput indicates a well-formed request carrying semantically invalid input, such as a
+	// blank answer for an option that declares `require_feedback = true`.
+	ErrInvalidInput = errors.New("node: invalid input")
 )
 
 // EncodeNodeActorID encodes (runID, canonicalNodeAddr) into a URL-safe, lossless Dapr Actor ID
@@ -135,10 +138,12 @@ func sanitizeActorHint(raw, fallback string) string {
 type NodeStatus string
 
 const (
-	StatusPending           NodeStatus = "PENDING"
-	StatusQueuedSlot        NodeStatus = "QUEUED_SLOT"
-	StatusRunning           NodeStatus = "RUNNING"
-	StatusWaitingHuman      NodeStatus = "WAITING_HUMAN"
+	StatusPending      NodeStatus = "PENDING"
+	StatusQueuedSlot   NodeStatus = "QUEUED_SLOT"
+	StatusRunning      NodeStatus = "RUNNING"
+	StatusWaitingHuman NodeStatus = "WAITING_HUMAN"
+	// StatusArmed is a zero-slot suspension used by `after` chain steps that wait on a timer trap.
+	StatusArmed             NodeStatus = "ARMED"
 	StatusSucceeded         NodeStatus = "SUCCEEDED"
 	StatusFallbackTriggered NodeStatus = "FALLBACK_TRIGGERED"
 	StatusFailed            NodeStatus = "FAILED"
@@ -152,7 +157,16 @@ const (
 	DecisionKindRequestDecision DecisionCardKind = "request_decision"
 	DecisionKindPauseForHuman   DecisionCardKind = "pause_for_human"
 	DecisionKindHumanApproval   DecisionCardKind = "human_approval"
+	// DecisionKindTrapHuman is raised by a `trap "human"` step on the host's `after` chain.
+	DecisionKindTrapHuman DecisionCardKind = "trap_human"
 )
+
+// TrapOption is one selectable answer of a `trap "human"` decision card.
+type TrapOption struct {
+	ID              string `json:"id"`
+	Label           string `json:"label"`
+	RequireFeedback bool   `json:"require_feedback,omitempty"`
+}
 
 // DecisionCardStatus represents the lifecycle state of a DecisionCard.
 type DecisionCardStatus string
@@ -174,6 +188,9 @@ type DecisionCard struct {
 	Question          string                       `json:"question,omitempty"`
 	Context           string                       `json:"context,omitempty"`
 	Options           []string                     `json:"options,omitempty"`
+	TrapOptions       []TrapOption                 `json:"trap_options,omitempty"`
+	TrapType          string                       `json:"trap_type,omitempty"`
+	TrapName          string                       `json:"trap_name,omitempty"`
 	Recommended       string                       `json:"recommended,omitempty"`
 	PauseReason       string                       `json:"pause_reason,omitempty"`
 	CommitSHA         string                       `json:"commit_sha,omitempty"`
@@ -249,8 +266,48 @@ type NodeEventNotification struct {
 	Status       NodeStatus          `json:"status"`
 	Outcome      *runner.NodeOutcome `json:"outcome,omitempty"`
 	DecisionCard *DecisionCard       `json:"decision_card,omitempty"`
+	TrapAnswer   *TrapAnswer         `json:"trap_answer,omitempty"`
 	ErrorMessage string              `json:"error_message,omitempty"`
 	OccurredAt   time.Time           `json:"occurred_at"`
+}
+
+// TrapAnswer is the resolved answer of a `trap "human"` decision card submitted by a human.
+// It is delivered to the RunActor, which owns the `after` chain state machine.
+type TrapAnswer struct {
+	CardID         string    `json:"card_id"`
+	TrapType       string    `json:"trap_type,omitempty"`
+	TrapName       string    `json:"trap_name,omitempty"`
+	SelectedOption string    `json:"selected_option"`
+	AnswerText     string    `json:"answer_text,omitempty"`
+	Outcome        string    `json:"outcome"`
+	CommitSHA      string    `json:"commit_sha,omitempty"`
+	ArtifactIDs    []string  `json:"artifact_ids,omitempty"`
+	Epoch          uint64    `json:"epoch"`
+	AnsweredAt     time.Time `json:"answered_at,omitempty"`
+}
+
+// RaiseTrapDecisionReq asks the NodeActor to raise a `trap "human"` decision card and park in
+// WAITING_HUMAN without bumping the epoch, clearing the lease, or re-dispatching the worker.
+type RaiseTrapDecisionReq struct {
+	RunID       string                       `json:"run_id,omitempty"`
+	NodeAddr    string                       `json:"node_addr,omitempty"`
+	CardID      string                       `json:"card_id"`
+	Prompt      string                       `json:"prompt"`
+	Context     string                       `json:"context,omitempty"`
+	TrapType    string                       `json:"trap_type"`
+	TrapName    string                       `json:"trap_name"`
+	CommitSHA   string                       `json:"commit_sha,omitempty"`
+	Artifacts   []artifact.PublishedArtifact `json:"artifacts,omitempty"`
+	ArtifactIDs []string                     `json:"artifact_ids,omitempty"`
+	TrapOptions []TrapOption                 `json:"trap_options,omitempty"`
+}
+
+// RaiseTrapDecisionResp acknowledges a raised trap human decision card.
+type RaiseTrapDecisionResp struct {
+	Accepted bool         `json:"accepted"`
+	Card     DecisionCard `json:"card"`
+	Epoch    uint64       `json:"epoch"`
+	Status   NodeStatus   `json:"status"`
 }
 
 // RunNotifier abstracts synchronous RunActor ledger registration and node lifecycle callbacks.
@@ -491,6 +548,11 @@ type AfterStepRecord struct {
 	UpdatedBranch string          `json:"updated_branch,omitempty"`
 	UpdatedSHA    string          `json:"updated_sha,omitempty"`
 	ErrorMessage  string          `json:"error_message,omitempty"`
+	TrapType      string          `json:"trap_type,omitempty"`
+	TrapCardID    string          `json:"trap_card_id,omitempty"`
+	DeadlineAt    *time.Time      `json:"deadline_at,omitempty"`
+	ReworkName    string          `json:"rework_name,omitempty"`
+	Outcome       string          `json:"outcome,omitempty"`
 }
 
 // RecordAfterStepsReq replaces the mirrored `after` chain of this NodeActor (idempotent).
