@@ -38,6 +38,10 @@ type ActionConfig struct {
 	Retry provider.RetryOverride
 	// HasRetry reports whether the block declared `retry {}`.
 	HasRetry bool
+	// ConfigType is the object type of the declared `config {}` attributes, cty.NilType
+	// when the block declared no `config {}`. Only attribute types are captured so tool
+	// input validation can run without materialising plan-time values.
+	ConfigType cty.Type
 	// ConfigExpr is the raw `config {}` source captured for runtime re-evaluation.
 	ConfigExpr string
 	// HasConfig reports whether the block declared `config {}`.
@@ -218,7 +222,7 @@ func decodeAction(block *golden.HclBlock, baseCtx *hcl.EvalContext, actionType s
 	if err != nil {
 		return err
 	}
-	configExpr, hasConfig, err := decodeConfigBlock(expanded, baseCtx)
+	configExpr, configType, hasConfig, err := decodeConfigBlock(expanded, baseCtx)
 	if err != nil {
 		return err
 	}
@@ -232,6 +236,7 @@ func decodeAction(block *golden.HclBlock, baseCtx *hcl.EvalContext, actionType s
 		Sandbox:    cty.NullVal(cty.EmptyObject),
 		Retry:      retry,
 		HasRetry:   hasRetry,
+		ConfigType: configType,
 		ConfigExpr: configExpr,
 		HasConfig:  hasConfig,
 	}
@@ -376,13 +381,13 @@ func decodeRetryBlock(block *golden.HclBlock, ctx *hcl.EvalContext) (provider.Re
 	return override, true, nil
 }
 
-func decodeConfigBlock(block *golden.HclBlock, baseCtx *hcl.EvalContext) (string, bool, error) {
+func decodeConfigBlock(block *golden.HclBlock, baseCtx *hcl.EvalContext) (string, cty.Type, bool, error) {
 	nested := findNestedBlock(block, "config")
 	if nested == nil {
-		return "", false, nil
+		return "", cty.NilType, false, nil
 	}
 	if len(nested.NestedBlocks()) != 0 {
-		return "", false, fmt.Errorf("config block does not allow nested blocks")
+		return "", cty.NilType, false, fmt.Errorf("config block does not allow nested blocks")
 	}
 
 	configCtx := &hcl.EvalContext{Variables: map[string]cty.Value{"caller": CallerPlaceholder()}}
@@ -392,17 +397,20 @@ func decodeConfigBlock(block *golden.HclBlock, baseCtx *hcl.EvalContext) (string
 	}
 
 	attributes := nested.Attributes()
+	attributeTypes := make(map[string]cty.Type, len(attributes))
 	var source strings.Builder
 	for _, name := range sortedKeys(attributes) {
-		if _, diags := attributes[name].Expr.Value(configCtx); diags.HasErrors() {
-			return "", false, diags
+		value, diags := attributes[name].Expr.Value(configCtx)
+		if diags.HasErrors() {
+			return "", cty.NilType, false, diags
 		}
+		attributeTypes[name] = value.Type()
 		source.WriteString(name)
 		source.WriteString(" = ")
 		source.WriteString(attributes[name].ExprString())
 		source.WriteString("\n")
 	}
-	return source.String(), true, nil
+	return source.String(), cty.Object(attributeTypes), true, nil
 }
 
 func findNestedBlock(block *golden.HclBlock, blockType string) *golden.HclBlock {

@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/lonegunmanb/golden"
+	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -230,6 +231,12 @@ func applyModuleDefaults(
 				return nil, InheritedSingletons{}, err
 			}
 			result[index] = mergeBlock
+		case "action":
+			action, err := injectToolActionModuleDefaults(block, resolver)
+			if err != nil {
+				return nil, InheritedSingletons{}, err
+			}
+			result[index] = action
 		case "module":
 			result[index] = injectModuleSingletonDeps(block, defaults, localSingletons)
 		}
@@ -411,6 +418,34 @@ func injectMergeModuleDefaults(block *golden.HclBlock, resolver moduleDefaultRes
 		resolver.inherited.Sandbox,
 		resolver.moduleLabel,
 		resolver.canonicalAddr("merge."+block.Labels[1]),
+		true,
+		false,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return cloneBlockWithTraversalAttribute(block, "sandbox", hcl.Traversal{
+		hcl.TraverseRoot{Name: "sandbox", SrcRange: block.TypeRange},
+		hcl.TraverseAttr{Name: name, SrcRange: block.TypeRange},
+	}), nil
+}
+
+// injectToolActionModuleDefaults binds the orthogonal sandbox singleton to
+// `action "tool"` blocks. git_push and github_pr reject the sandbox argument, so they are
+// left untouched.
+func injectToolActionModuleDefaults(block *golden.HclBlock, resolver moduleDefaultResolver) (*golden.HclBlock, error) {
+	if block.Labels[0] != actionspec.TypeTool {
+		return block, nil
+	}
+	if _, explicit := block.Body.Attributes["sandbox"]; explicit {
+		return block, nil
+	}
+	name, err := resolveDimensionDefault(
+		"sandbox",
+		resolver.local.Sandboxes,
+		resolver.inherited.Sandbox,
+		resolver.moduleLabel,
+		resolver.canonicalAddr("action."+block.Labels[0]+"."+block.Labels[1]),
 		true,
 		false,
 	)

@@ -6,46 +6,6 @@ import (
 	"github.com/zclconf/go-cty/cty"
 )
 
-// ToolAction plans `action "tool" "<name>" { tool = ... }`.
-type ToolAction struct {
-	*golden.BaseBlock
-	planned      ActionConfig
-	plannedValue cty.Value
-	plannedSet   bool
-}
-
-func (a *ToolAction) Type() string            { return TypeTool }
-func (a *ToolAction) BlockType() string       { return BlockName }
-func (a *ToolAction) AddressLength() int      { return 3 }
-func (a *ToolAction) CanExecutePrePlan() bool { return false }
-
-// ActionConfig returns the plan-time snapshot of the decoded block.
-func (a *ToolAction) ActionConfig() ActionConfig { return a.planned.Clone() }
-
-func (a *ToolAction) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) error {
-	a.planned = ActionConfig{}
-	a.plannedValue = cty.NilVal
-	a.plannedSet = false
-	return decodeAction(block, baseCtx, TypeTool, &a.planned)
-}
-
-func (a *ToolAction) ExecuteDuringPlan() error {
-	a.plannedValue = newActionValue(a.Address(), a.Name(), TypeTool, map[string]cty.Value{
-		"result": cty.DynamicVal,
-	})
-	a.plannedSet = true
-	return nil
-}
-
-// Values publishes `{ address, kind, type, name, result }` for golden's
-// `action.tool.<name>` evaluation tree.
-func (a *ToolAction) Values() map[string]cty.Value {
-	if !a.plannedSet {
-		return nil
-	}
-	return a.plannedValue.AsValueMap()
-}
-
 // GitPushAction plans `action "git_push" "<name>" {}`.
 type GitPushAction struct {
 	*golden.BaseBlock

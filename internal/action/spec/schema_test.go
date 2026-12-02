@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/sofa/internal/config"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -16,7 +17,26 @@ type actionTestConfig struct {
 	*golden.BaseConfig
 }
 
+// actionToolRegistryConfig layers a fake tool registry over the minimal action config so
+// registry-aware tool-action tests can run without planner plumbing. The default
+// actionTestConfig deliberately does NOT implement spec.ToolRegistry, which keeps every
+// 048a decoding test on the "no registry -> dynamic result" path.
+type actionToolRegistryConfig struct {
+	*actionTestConfig
+	tools map[string]workerspec.ModuleToolInfo
+}
+
+func (c *actionToolRegistryConfig) LookupRegisteredTool(id string) (workerspec.ModuleToolInfo, bool) {
+	info, ok := c.tools[id]
+	return info, ok
+}
+
 func initActionConfig(t *testing.T, source string) (*actionTestConfig, error) {
+	t.Helper()
+	return initActionConfigWithRegistry(t, source, nil)
+}
+
+func initActionConfigWithRegistry(t *testing.T, source string, tools map[string]workerspec.ModuleToolInfo) (*actionTestConfig, error) {
 	t.Helper()
 	Register()
 
@@ -31,7 +51,11 @@ func initActionConfig(t *testing.T, source string) (*actionTestConfig, error) {
 		DslAbbreviation: "sofa",
 		DslFullName:     "sofa",
 	})}
-	if err := golden.InitConfig(cfg, golden.AsHclBlocks(body.Blocks, writeFile.Body().Blocks())); err != nil {
+	var target golden.Config = cfg
+	if tools != nil {
+		target = &actionToolRegistryConfig{actionTestConfig: cfg, tools: tools}
+	}
+	if err := golden.InitConfig(target, golden.AsHclBlocks(body.Blocks, writeFile.Body().Blocks())); err != nil {
 		return cfg, err
 	}
 	return cfg, cfg.RunPlan()
@@ -484,6 +508,9 @@ func TestToolActionValueContract(t *testing.T) {
 	require.Equal(t, Kind, value.GetAttr("kind").AsString())
 	require.Equal(t, TypeTool, value.GetAttr("type").AsString())
 	require.Equal(t, "list_files", value.GetAttr("name").AsString())
+	// The schema-level harness has no ToolRegistry, so the 048a dynamic result contract
+	// is unchanged here; registry-backed typing is covered by
+	// TestToolActionPublishesRegisteredOutputType.
 	result := value.GetAttr("result")
 	require.False(t, result.IsKnown())
 	require.True(t, result.Type().Equals(cty.DynamicPseudoType))
@@ -544,4 +571,162 @@ action "github_pr" "open" {}
 		addresses = append(addresses, block.Address())
 	}
 	require.ElementsMatch(t, []string{"action.tool.list_files", "action.git_push.push", "action.github_pr.open"}, addresses)
+}
+
+func toolInfo(inputType, outputType cty.Type) workerspec.ModuleToolInfo {
+	return workerspec.ModuleToolInfo{ID: "go_tool.list", InputType: inputType, OutputType: outputType}
+}
+
+func TestToolActionPublishesRegisteredOutputType(t *testing.T) {
+	cfg, err := initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool = "go_tool.list"
+}
+`, map[string]workerspec.ModuleToolInfo{
+		"go_tool.list": toolInfo(cty.EmptyObject, cty.String),
+	})
+	require.NoError(t, err)
+
+	result := actionValueOf(t, cfg, TypeTool, "list_files").GetAttr("result")
+	require.False(t, result.IsKnown(), "result must stay unknown during plan")
+	require.True(t, result.Type().Equals(cty.String), "result must adopt the tool OutputType, got %s", result.Type().FriendlyName())
+}
+
+func TestToolActionRejectsUnregisteredToolID(t *testing.T) {
+	_, err := initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool = "go_tool.missing"
+}
+`, map[string]workerspec.ModuleToolInfo{})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `action "tool" "list_files" references unregistered tool_id "go_tool.missing"`)
+}
+
+func TestToolActionConfigMatchesInputType(t *testing.T) {
+	_, err := initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool = "go_tool.list"
+  config {
+    path = "docs"
+  }
+}
+`, map[string]workerspec.ModuleToolInfo{
+		"go_tool.list": toolInfo(cty.Object(map[string]cty.Type{"path": cty.String}), cty.String),
+	})
+	require.NoError(t, err)
+
+	_, err = initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool = "go_tool.list"
+  config {
+    path = caller.result
+  }
+}
+`, map[string]workerspec.ModuleToolInfo{
+		"go_tool.list": toolInfo(cty.Object(map[string]cty.Type{"path": cty.String}), cty.String),
+	})
+	require.NoError(t, err, "dynamic caller-derived config attributes must not be rejected")
+}
+
+func TestToolActionConfigRejectsTypeMismatch(t *testing.T) {
+	_, err := initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool = "go_tool.list"
+  config {
+    count = "many"
+  }
+}
+`, map[string]workerspec.ModuleToolInfo{
+		"go_tool.list": toolInfo(cty.Object(map[string]cty.Type{"count": cty.Number}), cty.String),
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `action "tool" "list_files" config does not match tool "go_tool.list" input type: attribute "count" is not assignable to number`)
+}
+
+func TestToolActionConfigRejectsExtraAttribute(t *testing.T) {
+	_, err := initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool = "go_tool.list"
+  config {
+    bogus = true
+  }
+}
+`, map[string]workerspec.ModuleToolInfo{
+		"go_tool.list": toolInfo(cty.EmptyObject, cty.String),
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `action "tool" "list_files" config does not match tool "go_tool.list" input type: unsupported attribute "bogus"`)
+}
+
+func TestToolActionConfigMissingRequiredInputAttribute(t *testing.T) {
+	_, err := initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool = "go_tool.list"
+}
+`, map[string]workerspec.ModuleToolInfo{
+		"go_tool.list": toolInfo(cty.Object(map[string]cty.Type{"path": cty.String}), cty.String),
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `action "tool" "list_files" config does not match tool "go_tool.list" input type: missing attribute "path"`)
+}
+
+func TestToolActionConfigDetailsAreSortedAndJoined(t *testing.T) {
+	_, err := initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool = "go_tool.list"
+  config {
+    zeta  = true
+    beta  = "not-a-number"
+  }
+}
+`, map[string]workerspec.ModuleToolInfo{
+		"go_tool.list": toolInfo(cty.Object(map[string]cty.Type{
+			"alpha": cty.String,
+			"beta":  cty.Number,
+		}), cty.String),
+	})
+	require.Error(t, err)
+	require.Contains(t, err.Error(),
+		`input type: missing attribute "alpha"; attribute "beta" is not assignable to number; unsupported attribute "zeta"`)
+}
+
+func TestToolActionConfigAllowsOmittedOptionalInput(t *testing.T) {
+	inputType := cty.ObjectWithOptionalAttrs(map[string]cty.Type{
+		"path":  cty.String,
+		"limit": cty.Number,
+	}, []string{"limit"})
+
+	_, err := initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool = "go_tool.list"
+  config {
+    path = "docs"
+  }
+}
+`, map[string]workerspec.ModuleToolInfo{
+		"go_tool.list": toolInfo(inputType, cty.String),
+	})
+	require.NoError(t, err)
+}
+
+func TestToolActionDynamicResultWithoutRegistry(t *testing.T) {
+	cfg := mustActionConfig(t, `
+action "tool" "list_files" {
+  tool = "go_tool.list"
+}
+`)
+	result := actionValueOf(t, cfg, TypeTool, "list_files").GetAttr("result")
+	require.False(t, result.IsKnown())
+	require.True(t, result.Type().Equals(cty.DynamicPseudoType))
+}
+
+func TestToolActionEmptyConfigValidWhenInputIsEmptyObject(t *testing.T) {
+	_, err := initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool = "go_tool.list"
+}
+`, map[string]workerspec.ModuleToolInfo{
+		"go_tool.list": toolInfo(cty.EmptyObject, cty.String),
+	})
+	require.NoError(t, err)
 }
