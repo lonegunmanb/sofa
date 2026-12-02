@@ -1,10 +1,12 @@
 package applyeval_test
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/plan"
+	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/zclconf/go-cty/cty"
@@ -209,6 +211,9 @@ func TestEvalAfterChainRejectsMalformedAndUnknown(t *testing.T) {
 
 	emptyCtxPlan := afterChainPlan(t, nil,
 		afterActionNode("action.tool.notify", "tool", "notify", nil),
+		afterTrapNode("trap.human.approve", "human", "approve", map[string]cty.Value{
+			"prompt_expr": cty.StringVal(`"ok"`),
+		}),
 	)
 	ctx, err := applyeval.BuildEvalContext(emptyCtxPlan, applyeval.RuntimeState{})
 	require.NoError(t, err)
@@ -246,7 +251,27 @@ func TestEvalAfterChainRejectsMalformedAndUnknown(t *testing.T) {
 		{
 			name:       "element wrong kind",
 			host:       workerWithAfter(afterTuple(afterRef("worker", "action.tool.notify"))),
-			wantErrSub: `must reference an action block, got kind "worker"`,
+			wantErrSub: `must reference an action or trap block, got kind "worker"`,
+		},
+		{
+			name:       "trap kind with action address",
+			host:       workerWithAfter(afterTuple(afterRef("trap", "action.tool.notify"))),
+			wantErrSub: "has invalid trap address",
+		},
+		{
+			name:       "action kind with trap address",
+			host:       workerWithAfter(afterTuple(afterRef("action", "trap.human.review"))),
+			wantErrSub: "has invalid action address",
+		},
+		{
+			name:       "trap kind blank address",
+			host:       workerWithAfter(afterTuple(afterRef("trap", ""))),
+			wantErrSub: "has invalid trap address",
+		},
+		{
+			name:       "trap kind address missing type label",
+			host:       workerWithAfter(afterTuple(afterRef("trap", "trap.human"))),
+			wantErrSub: "has invalid trap address",
 		},
 		{
 			name:       "element blank address",
@@ -306,6 +331,15 @@ func TestEvalAfterChainRejectsMalformedAndUnknown(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.wantErrSub)
 		})
 	}
+
+	t.Run("accepts a trap step", func(t *testing.T) {
+		t.Parallel()
+		steps, err := applyeval.EvalAfterChain(ctx, workerWithAfter(afterTuple(afterRef("trap", "trap.human.approve"))))
+		require.NoError(t, err)
+		assert.Equal(t, []applyeval.AfterStepSpec{
+			{Index: 0, Kind: "trap", Address: "trap.human.approve"},
+		}, steps)
+	})
 
 	t.Run("unsupported host kind", func(t *testing.T) {
 		t.Parallel()
@@ -613,7 +647,7 @@ func TestEvalAfterStepConfigErrorsOnForwardPredecessorAndMissingNode(t *testing.
 	t.Run("unsupported step kind", func(t *testing.T) {
 		t.Parallel()
 		_, err := applyeval.EvalAfterStepConfig(ctx, planned,
-			applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.human.approve"},
+			applyeval.AfterStepSpec{Index: 1, Kind: "worker", Address: "worker.build"},
 			applyeval.CallerState{}, nil)
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "is not supported")
@@ -734,4 +768,420 @@ func TestEvalAfterStepConfigInjectsIndexedPredecessor(t *testing.T) {
 	injected := ctx.Variables["action"].GetAttr("tool").GetAttr("notify").
 		GetAttr("blue").GetAttr("result")
 	assert.False(t, injected.IsKnown(), "parent eval context must not be mutated")
+}
+
+// afterTrapNode builds a planned trap node using the exact Config key names produced by
+// internal/planner.encodeTrapConfig.
+func afterTrapNode(address, trapType, name string, extra map[string]cty.Value) plan.NodeSpec {
+	cfg := map[string]cty.Value{
+		"address": cty.StringVal(address),
+		"type":    cty.StringVal(trapType),
+		"name":    cty.StringVal(name),
+	}
+	for k, v := range extra {
+		cfg[k] = v
+	}
+	return plan.NodeSpec{Address: address, Kind: "trap", Config: cty.ObjectVal(cfg)}
+}
+
+func ctyObjectKeys(t *testing.T, val cty.Value) []string {
+	t.Helper()
+	require.True(t, val.Type().IsObjectType())
+	keys := make([]string, 0, len(val.Type().AttributeTypes()))
+	for k := range val.Type().AttributeTypes() {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
+// assertTrapObjectMatches compares a published trap object against the frozen
+// trapspec.TrapConfig.Value() shape (which intentionally has no golden `id`).
+func assertTrapObjectMatches(t *testing.T, got cty.Value, cfg trapspec.TrapConfig) {
+	t.Helper()
+	want := cfg.Value()
+	require.True(t, got.Type().IsObjectType())
+	assert.Truef(t, got.Type().Equals(want.Type()),
+		"trap object keys mismatch\n got: %v\nwant: %v", ctyObjectKeys(t, got), ctyObjectKeys(t, want))
+	for name, wantType := range want.Type().AttributeTypes() {
+		gotVal := got.GetAttr(name)
+		wantVal := want.GetAttr(name)
+		assert.Equalf(t, wantType, gotVal.Type(), "trap key %q type", name)
+		assert.Equalf(t, wantVal.IsKnown(), gotVal.IsKnown(), "trap key %q knownness", name)
+		if wantVal.IsKnown() && !wantVal.IsNull() {
+			assert.Truef(t, gotVal.RawEquals(wantVal), "trap key %q mismatch", name)
+		}
+	}
+	assert.False(t, got.Type().HasAttribute("id"), "published trap must not carry golden's id")
+	for _, key := range ctyObjectKeys(t, got) {
+		assert.False(t, strings.HasSuffix(key, "_expr"), "published trap must not leak %q", key)
+	}
+}
+
+func TestBuildEvalContextPublishesTrapValues(t *testing.T) {
+	t.Parallel()
+
+	planned := afterChainPlan(t, nil,
+		afterTrapNode("trap.human.review", "human", "review", nil),
+		afterTrapNode("trap.timer.bake", "timer", "bake", nil),
+		afterTrapNode("trap.probe.health", "probe", "health", nil),
+		afterTrapNode("trap.github_pr.gate", "github_pr", "gate", nil),
+		afterTrapNode("trap.github_pr.known", "github_pr", "known", map[string]cty.Value{
+			"pr_number": cty.NumberIntVal(42),
+		}),
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	root := ctx.Variables["trap"]
+	require.NotEqual(t, cty.NilVal, root)
+	require.True(t, root.Type().IsObjectType())
+
+	human := root.GetAttr("human").GetAttr("review")
+	assert.True(t, human.GetAttr("outcome").Type().Equals(cty.String))
+	assert.False(t, human.GetAttr("outcome").IsKnown())
+	assert.False(t, human.GetAttr("feedback").IsKnown())
+	assertTrapObjectMatches(t, human, trapspec.TrapConfig{Address: "trap.human.review", Type: "human", Name: "review"})
+
+	timer := root.GetAttr("timer").GetAttr("bake")
+	assert.False(t, timer.GetAttr("completed_at").IsKnown())
+	assertTrapObjectMatches(t, timer, trapspec.TrapConfig{Address: "trap.timer.bake", Type: "timer", Name: "bake"})
+
+	probe := root.GetAttr("probe").GetAttr("health")
+	assert.False(t, probe.GetAttr("outcome").IsKnown())
+	assert.False(t, probe.GetAttr("summary").IsKnown())
+	assert.False(t, probe.GetAttr("payload").IsKnown())
+	assertTrapObjectMatches(t, probe, trapspec.TrapConfig{Address: "trap.probe.health", Type: "probe", Name: "health"})
+
+	gate := root.GetAttr("github_pr").GetAttr("gate")
+	assert.False(t, gate.GetAttr("pr_number").IsKnown())
+	assertTrapObjectMatches(t, gate, trapspec.TrapConfig{Address: "trap.github_pr.gate", Type: "github_pr", Name: "gate"})
+
+	known := root.GetAttr("github_pr").GetAttr("known")
+	assert.Equal(t, "42", known.GetAttr("pr_number").AsBigFloat().Text('f', 0))
+	assertTrapObjectMatches(t, known, trapspec.TrapConfig{
+		Address: "trap.github_pr.known", Type: "github_pr", Name: "known", PRNumber: cty.NumberIntVal(42),
+	})
+
+	noTrapPlan := afterChainPlan(t, nil, afterActionNode("action.tool.notify", "tool", "notify", nil))
+	noTrapCtx, err := applyeval.BuildEvalContext(noTrapPlan, applyeval.RuntimeState{})
+	require.NoError(t, err)
+	assert.True(t, noTrapCtx.Variables["trap"].RawEquals(cty.EmptyObjectVal))
+}
+
+func TestBuildEvalContextPublishesTrapForEachInstances(t *testing.T) {
+	t.Parallel()
+
+	planned := afterChainPlan(t, nil,
+		afterTrapNode("trap.human.review[blue]", "human", "review", nil),
+		afterTrapNode("trap.human.review[green]", "human", "review", nil),
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	review := ctx.Variables["trap"].GetAttr("human").GetAttr("review")
+	require.True(t, review.Type().IsObjectType())
+	require.True(t, review.Type().HasAttribute("blue"))
+	require.True(t, review.Type().HasAttribute("green"))
+
+	assert.Equal(t, "trap.human.review[blue]", review.GetAttr("blue").GetAttr("address").AsString())
+	assert.Equal(t, "trap.human.review[green]", review.GetAttr("green").GetAttr("address").AsString())
+	assert.False(t, review.GetAttr("blue").GetAttr("outcome").IsKnown())
+	assert.False(t, review.GetAttr("green").GetAttr("outcome").IsKnown())
+}
+
+func TestEvalAfterChainAcceptsMixedTrapAndActionSteps(t *testing.T) {
+	t.Parallel()
+
+	after := afterTuple(
+		afterRef("trap", "trap.human.review"),
+		afterRef("action", "action.github_pr.open"),
+		afterRef("trap", "trap.timer.bake"),
+	)
+	planned := afterChainPlan(t, nil,
+		afterTrapNode("trap.human.review", "human", "review", nil),
+		afterActionNode("action.github_pr.open", "github_pr", "open", nil),
+		afterTrapNode("trap.timer.bake", "timer", "bake", nil),
+		plan.NodeSpec{
+			Address: "worker.build",
+			Kind:    "worker",
+			Config:  cty.ObjectVal(map[string]cty.Value{"after": after}),
+		},
+		plan.NodeSpec{
+			Address: "merge.integrate",
+			Kind:    "merge",
+			Config:  cty.ObjectVal(map[string]cty.Value{"after": after}),
+		},
+		plan.NodeSpec{
+			Address: "dynamic_worker.fanout",
+			Kind:    "dynamic_worker",
+			Config: cty.ObjectVal(map[string]cty.Value{"workers": cty.TupleVal([]cty.Value{
+				cty.ObjectVal(map[string]cty.Value{"name": cty.StringVal("blue"), "after": after}),
+			})}),
+		},
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	want := []applyeval.AfterStepSpec{
+		{Index: 0, Kind: "trap", Address: "trap.human.review"},
+		{Index: 1, Kind: "action", Address: "action.github_pr.open"},
+		{Index: 2, Kind: "trap", Address: "trap.timer.bake"},
+	}
+
+	steps, err := applyeval.EvalAfterChain(ctx, applyeval.AfterHost{
+		Node: nodeByAddress(t, planned, "worker.build"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, want, steps)
+
+	steps, err = applyeval.EvalAfterChain(ctx, applyeval.AfterHost{
+		Node: nodeByAddress(t, planned, "merge.integrate"),
+	})
+	require.NoError(t, err)
+	assert.Equal(t, want, steps)
+
+	steps, err = applyeval.EvalAfterChain(ctx, applyeval.AfterHost{
+		Node:     nodeByAddress(t, planned, "dynamic_worker.fanout"),
+		Instance: "blue",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, want, steps)
+}
+
+func TestEvalAfterStepConfigEvaluatesHumanTrap(t *testing.T) {
+	t.Parallel()
+
+	planned := afterChainPlan(t, nil,
+		afterActionNode("action.git_push.push", "git_push", "push", nil),
+		afterTrapNode("trap.human.review", "human", "review", map[string]cty.Value{
+			"prompt_expr":    cty.StringVal(`"Review ${caller.commit_sha} / ${action.git_push.push.commit_sha}"`),
+			"prompt":         cty.UnknownVal(cty.String),
+			"bind_sha_expr":  cty.StringVal("caller.commit_sha"),
+			"artifacts_expr": cty.StringVal(`[{name = "diff", path = "out.diff"}]`),
+		}),
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	predecessors := []applyeval.AfterStepOutput{{
+		Step: applyeval.AfterStepSpec{Index: 0, Kind: "action", Address: "action.git_push.push"},
+		Output: cty.ObjectVal(map[string]cty.Value{
+			"url":        cty.StringVal("https://example.test/repo"),
+			"ref":        cty.StringVal("sofa/build"),
+			"commit_sha": cty.StringVal("def456"),
+		}),
+	}}
+
+	out, err := applyeval.EvalAfterStepConfig(ctx, planned,
+		applyeval.AfterStepSpec{Index: 1, Kind: "trap", Address: "trap.human.review"},
+		applyeval.CallerState{Kind: "worker", Name: "build", CommitSHA: "abc123"},
+		predecessors,
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "Review abc123 / def456", out.GetAttr("prompt").AsString())
+	assert.Equal(t, "abc123", out.GetAttr("bind_sha").AsString())
+
+	artifacts := out.GetAttr("artifacts")
+	require.True(t, artifacts.CanIterateElements())
+	require.Equal(t, 1, artifacts.LengthInt())
+	elem := artifacts.Index(cty.NumberIntVal(0))
+	assert.Equal(t, "diff", elem.GetAttr("name").AsString())
+	assert.Equal(t, "out.diff", elem.GetAttr("path").AsString())
+	assert.True(t, out.IsWhollyKnown())
+
+	injected := ctx.Variables["action"].GetAttr("git_push").GetAttr("push").GetAttr("commit_sha")
+	assert.False(t, injected.IsKnown(), "parent eval context must not be mutated")
+}
+
+func TestEvalAfterStepConfigInjectsTrapPredecessorIntoActionAndTrapSteps(t *testing.T) {
+	t.Parallel()
+
+	planned := afterChainPlan(t, nil,
+		afterTrapNode("trap.human.review", "human", "review", nil),
+		afterActionNode("action.tool.notify", "tool", "notify", map[string]cty.Value{
+			"has_config":  cty.True,
+			"config_expr": cty.StringVal("outcome = trap.human.review.outcome\n"),
+		}),
+		afterTrapNode("trap.human.second", "human", "second", map[string]cty.Value{
+			"prompt_expr": cty.StringVal("trap.human.review.feedback"),
+		}),
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	predecessor := applyeval.AfterStepOutput{
+		Step: applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.human.review"},
+		Output: cty.ObjectVal(map[string]cty.Value{
+			"address":  cty.StringVal("trap.human.review"),
+			"kind":     cty.StringVal("trap"),
+			"type":     cty.StringVal("human"),
+			"name":     cty.StringVal("review"),
+			"outcome":  cty.StringVal("approve"),
+			"feedback": cty.StringVal("lgtm"),
+		}),
+	}
+
+	actionOut, err := applyeval.EvalAfterStepConfig(ctx, planned,
+		applyeval.AfterStepSpec{Index: 1, Kind: "action", Address: "action.tool.notify"},
+		applyeval.CallerState{Kind: "worker", Name: "build"},
+		[]applyeval.AfterStepOutput{predecessor},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "approve", actionOut.GetAttr("outcome").AsString())
+
+	trapOut, err := applyeval.EvalAfterStepConfig(ctx, planned,
+		applyeval.AfterStepSpec{Index: 2, Kind: "trap", Address: "trap.human.second"},
+		applyeval.CallerState{Kind: "worker", Name: "build"},
+		[]applyeval.AfterStepOutput{predecessor},
+	)
+	require.NoError(t, err)
+	assert.Equal(t, "lgtm", trapOut.GetAttr("prompt").AsString())
+}
+
+func TestEvalAfterStepConfigTrapErrors(t *testing.T) {
+	t.Parallel()
+
+	planned := afterChainPlan(t, nil,
+		afterTrapNode("trap.human.review", "human", "review", map[string]cty.Value{
+			"prompt_expr": cty.StringVal(`"ok"`),
+		}),
+		afterTrapNode("trap.human.blank", "human", "blank", map[string]cty.Value{
+			"prompt": cty.StringVal(""),
+		}),
+		afterTrapNode("trap.human.unknown_prompt", "human", "unknown_prompt", map[string]cty.Value{
+			"prompt_expr": cty.StringVal("trap.human.review.outcome"),
+		}),
+		afterTrapNode("trap.human.no_artifacts", "human", "no_artifacts", map[string]cty.Value{
+			"prompt_expr":    cty.StringVal(`"ok"`),
+			"artifacts_expr": cty.StringVal("  \n"),
+		}),
+		afterTrapNode("trap.timer.bake", "timer", "bake", nil),
+		afterActionNode("action.tool.notify", "tool", "notify", nil),
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	t.Run("missing trap node", func(t *testing.T) {
+		t.Parallel()
+		_, err := applyeval.EvalAfterStepConfig(ctx, planned,
+			applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.human.missing"},
+			applyeval.CallerState{}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "not present in the plan")
+	})
+
+	t.Run("trap address but action step", func(t *testing.T) {
+		t.Parallel()
+		_, err := applyeval.EvalAfterStepConfig(ctx, planned,
+			applyeval.AfterStepSpec{Index: 0, Kind: "action", Address: "trap.human.review"},
+			applyeval.CallerState{}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not an action block")
+	})
+
+	t.Run("action address but trap step", func(t *testing.T) {
+		t.Parallel()
+		_, err := applyeval.EvalAfterStepConfig(ctx, planned,
+			applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "action.tool.notify"},
+			applyeval.CallerState{}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "is not a trap block")
+	})
+
+	t.Run("forward predecessor", func(t *testing.T) {
+		t.Parallel()
+		_, err := applyeval.EvalAfterStepConfig(ctx, planned,
+			applyeval.AfterStepSpec{Index: 1, Kind: "trap", Address: "trap.human.review"},
+			applyeval.CallerState{},
+			[]applyeval.AfterStepOutput{{
+				Step:   applyeval.AfterStepSpec{Index: 1, Kind: "trap", Address: "trap.human.review"},
+				Output: cty.EmptyObjectVal,
+			}},
+		)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "out-of-order predecessor")
+	})
+
+	t.Run("blank prompt", func(t *testing.T) {
+		t.Parallel()
+		_, err := applyeval.EvalAfterStepConfig(ctx, planned,
+			applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.human.blank"},
+			applyeval.CallerState{}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "prompt is not a known non-empty string")
+	})
+
+	t.Run("unknown prompt", func(t *testing.T) {
+		t.Parallel()
+		_, err := applyeval.EvalAfterStepConfig(ctx, planned,
+			applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.human.unknown_prompt"},
+			applyeval.CallerState{}, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "prompt is not a known non-empty string")
+	})
+
+	t.Run("blank artifacts yields empty tuple", func(t *testing.T) {
+		t.Parallel()
+		out, err := applyeval.EvalAfterStepConfig(ctx, planned,
+			applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.human.no_artifacts"},
+			applyeval.CallerState{}, nil)
+		require.NoError(t, err)
+		assert.True(t, out.GetAttr("artifacts").RawEquals(cty.EmptyTupleVal))
+		assert.True(t, out.GetAttr("bind_sha").IsNull())
+		assert.Equal(t, cty.String, out.GetAttr("bind_sha").Type())
+	})
+
+	t.Run("timer metadata only", func(t *testing.T) {
+		t.Parallel()
+		out, err := applyeval.EvalAfterStepConfig(ctx, planned,
+			applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.timer.bake"},
+			applyeval.CallerState{}, nil)
+		require.NoError(t, err)
+		assert.ElementsMatch(t, []string{"address", "kind", "type", "name"}, ctyObjectKeys(t, out))
+		assert.Equal(t, "timer", out.GetAttr("type").AsString())
+		assert.False(t, out.Type().HasAttribute("prompt"))
+	})
+}
+
+func TestEvalAfterStepConfigTrapPredecessorIsolation(t *testing.T) {
+	t.Parallel()
+
+	planned := afterChainPlan(t, nil,
+		afterTrapNode("trap.human.review", "human", "review", nil),
+		afterTrapNode("trap.human.second", "human", "second", map[string]cty.Value{
+			"prompt_expr": cty.StringVal("trap.human.review.feedback"),
+		}),
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	step := applyeval.AfterStepSpec{Index: 1, Kind: "trap", Address: "trap.human.second"}
+	predecessor := func(feedback string) []applyeval.AfterStepOutput {
+		return []applyeval.AfterStepOutput{{
+			Step: applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.human.review"},
+			Output: cty.ObjectVal(map[string]cty.Value{
+				"address":  cty.StringVal("trap.human.review"),
+				"kind":     cty.StringVal("trap"),
+				"type":     cty.StringVal("human"),
+				"name":     cty.StringVal("review"),
+				"outcome":  cty.StringVal("approve"),
+				"feedback": cty.StringVal(feedback),
+			}),
+		}}
+	}
+
+	outA, err := applyeval.EvalAfterStepConfig(ctx, planned, step, applyeval.CallerState{}, predecessor("lgtm-a"))
+	require.NoError(t, err)
+	assert.Equal(t, "lgtm-a", outA.GetAttr("prompt").AsString())
+
+	outB, err := applyeval.EvalAfterStepConfig(ctx, planned, step, applyeval.CallerState{}, predecessor("lgtm-b"))
+	require.NoError(t, err)
+	assert.Equal(t, "lgtm-b", outB.GetAttr("prompt").AsString())
+
+	injected := ctx.Variables["trap"].GetAttr("human").GetAttr("review").GetAttr("feedback")
+	assert.False(t, injected.IsKnown(), "parent eval context must not be mutated")
+
+	_, err = applyeval.EvalAfterStepConfig(ctx, planned, step, applyeval.CallerState{}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "prompt is not a known non-empty string")
 }

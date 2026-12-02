@@ -13,11 +13,19 @@ import (
 // AfterKindAction is the reference kind of action blocks inside a host's after chain.
 const AfterKindAction = "action"
 
+// AfterKindTrap is the reference kind of trap blocks inside a host's after chain.
+const AfterKindTrap = "trap"
+
+// isAfterStepKind reports whether kind is a supported after step reference kind.
+func isAfterStepKind(kind string) bool {
+	return kind == AfterKindAction || kind == AfterKindTrap
+}
+
 // AfterStepSpec is one resolved step of a host node's after chain.
 type AfterStepSpec struct {
 	Index   int    // 0-based position in the host's after list; preserved verbatim
-	Kind    string // reference kind; "action" today, "trap" from Stage 8 slice 051
-	Address string // canonical block address, e.g. action.github_pr.open or action.tool.notify[blue]
+	Kind    string // reference kind: "action" or "trap"
+	Address string // canonical block address, e.g. action.github_pr.open or trap.human.review[blue]
 }
 
 // AfterHost identifies the host whose after chain must be resolved.
@@ -125,7 +133,7 @@ func normalizeAfterChain(scope string, afterVal cty.Value) ([]AfterStepSpec, err
 		return nil, fmt.Errorf("%s after must be wholly known during apply before the chain can run", scope)
 	}
 	if !unmarked.Type().IsTupleType() && !unmarked.Type().IsListType() {
-		return nil, fmt.Errorf("%s after must be a list or tuple of action block references, got %s", scope, unmarked.Type().FriendlyName())
+		return nil, fmt.Errorf("%s after must be a list or tuple of action or trap block references, got %s", scope, unmarked.Type().FriendlyName())
 	}
 
 	elements := unmarked.AsValueSlice()
@@ -155,13 +163,13 @@ func normalizeAfterElement(scope string, index int, element cty.Value) (AfterSte
 	}
 
 	kind, _ := afterStringElementAttr(unmarked, "kind")
-	if kind != AfterKindAction {
-		return AfterStepSpec{}, fmt.Errorf("%s after element %d must reference an action block, got kind %q", scope, index, kind)
+	if !isAfterStepKind(kind) {
+		return AfterStepSpec{}, fmt.Errorf("%s after element %d must reference an action or trap block, got kind %q", scope, index, kind)
 	}
 	address, _ := afterStringElementAttr(unmarked, "address")
 	addr, ok := parseNodeAddress(address)
-	if !ok || addr.kind != AfterKindAction || addr.typeLabel == "" {
-		return AfterStepSpec{}, fmt.Errorf("%s after element %d has invalid action address %q", scope, index, address)
+	if !ok || addr.kind != kind || addr.typeLabel == "" {
+		return AfterStepSpec{}, fmt.Errorf("%s after element %d has invalid %s address %q", scope, index, kind, address)
 	}
 	return AfterStepSpec{Index: index, Kind: kind, Address: address}, nil
 }
@@ -270,11 +278,25 @@ func EvalAfterStepConfig(
 	if planned == nil {
 		return cty.NilVal, fmt.Errorf("applyeval: plan is nil")
 	}
-	if step.Kind != AfterKindAction {
+
+	switch step.Kind {
+	case AfterKindAction:
+		return evalActionStep(ctx, planned, step, caller, predecessors)
+	case AfterKindTrap:
+		return evalTrapStep(ctx, planned, step, caller, predecessors)
+	default:
 		return cty.NilVal, fmt.Errorf("applyeval: after step %q kind %q is not supported", step.Address, step.Kind)
 	}
+}
 
-	actionNode, err := findActionNode(planned, step.Address)
+func evalActionStep(
+	ctx *hcl.EvalContext,
+	planned *plan.Plan,
+	step AfterStepSpec,
+	caller CallerState,
+	predecessors []AfterStepOutput,
+) (cty.Value, error) {
+	actionNode, err := findAfterNode(planned, step)
 	if err != nil {
 		return cty.NilVal, err
 	}
@@ -295,15 +317,9 @@ func EvalAfterStepConfig(
 		return cty.NilVal, fmt.Errorf("applyeval: parse config for after step %q: %w", step.Address, diags)
 	}
 
-	patchedAction, err := patchActionTree(step, ctx.Variables["action"], predecessors)
+	local, err := newAfterStepContext(ctx, step, caller, predecessors)
 	if err != nil {
 		return cty.NilVal, err
-	}
-
-	local := ctx.NewChild()
-	local.Variables = map[string]cty.Value{
-		"caller": CallerValue(caller),
-		"action": patchedAction,
 	}
 
 	result, diags := expr.Value(local)
@@ -322,53 +338,273 @@ func EvalAfterStepConfig(
 	return result, nil
 }
 
-func findActionNode(planned *plan.Plan, address string) (plan.NodeSpec, error) {
-	for _, node := range planned.Nodes() {
-		if node.Address != address {
-			continue
-		}
-		if node.Kind != "action" {
-			return plan.NodeSpec{}, fmt.Errorf("applyeval: after step %q is not an action block", address)
-		}
-		return node, nil
+// evalTrapStep evaluates one trap after step. Every trap kind publishes its metadata;
+// only human traps evaluate their prompt/bind_sha/artifacts expressions, because probe
+// and github_pr input evaluation belongs to slice 052.
+func evalTrapStep(
+	ctx *hcl.EvalContext,
+	planned *plan.Plan,
+	step AfterStepSpec,
+	caller CallerState,
+	predecessors []AfterStepOutput,
+) (cty.Value, error) {
+	trapNode, err := findAfterNode(planned, step)
+	if err != nil {
+		return cty.NilVal, err
 	}
-	return plan.NodeSpec{}, fmt.Errorf("applyeval: after step %q is not present in the plan", address)
+
+	local, err := newAfterStepContext(ctx, step, caller, predecessors)
+	if err != nil {
+		return cty.NilVal, err
+	}
+
+	trapType := readStringAttr(trapNode.Config, "type")
+	if trapType == "" {
+		if addr, ok := parseNodeAddress(step.Address); ok {
+			trapType = addr.typeLabel
+		}
+	}
+	address := readStringAttr(trapNode.Config, "address")
+	if address == "" {
+		address = step.Address
+	}
+	attrs := map[string]cty.Value{
+		"address": cty.StringVal(address),
+		"kind":    cty.StringVal(AfterKindTrap),
+		"type":    cty.StringVal(trapType),
+		"name":    cty.StringVal(nodeSimpleName(trapNode, readStringAttr(trapNode.Config, "name"))),
+	}
+	if trapType != "human" {
+		return cty.ObjectVal(attrs), nil
+	}
+
+	prompt, err := evalHumanTrapPrompt(local, trapNode, step)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	attrs["prompt"] = prompt
+
+	bindSHA, err := evalHumanTrapBindSHA(local, trapNode, step)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	attrs["bind_sha"] = bindSHA
+
+	artifacts, err := evalHumanTrapArtifacts(local, trapNode, step)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	attrs["artifacts"] = artifacts
+
+	return cty.ObjectVal(attrs), nil
 }
 
-func patchActionTree(step AfterStepSpec, rawAction cty.Value, predecessors []AfterStepOutput) (cty.Value, error) {
-	direct, indexed := splitActionTree(rawAction)
+func evalHumanTrapPrompt(local *hcl.EvalContext, trapNode plan.NodeSpec, step AfterStepSpec) (cty.Value, error) {
+	promptExpr := readStringAttr(trapNode.Config, "prompt_expr")
+	if strings.TrimSpace(promptExpr) == "" {
+		prompt := readStringAttr(trapNode.Config, "prompt")
+		if strings.TrimSpace(prompt) == "" {
+			return cty.NilVal, fmt.Errorf("applyeval: after step %q prompt is not a known non-empty string", step.Address)
+		}
+		return cty.StringVal(prompt), nil
+	}
+	val, err := evalAfterExpression(local, promptExpr, "prompt", step)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	if val == cty.NilVal || val.IsNull() || !val.IsKnown() || !val.Type().Equals(cty.String) || strings.TrimSpace(val.AsString()) == "" {
+		return cty.NilVal, fmt.Errorf("applyeval: after step %q prompt is not a known non-empty string", step.Address)
+	}
+	return cty.StringVal(val.AsString()), nil
+}
 
-	byKind := map[string]map[string]map[string]cty.Value{AfterKindAction: direct}
-	indexedByKind := map[string]map[string]map[string]map[string]cty.Value{AfterKindAction: indexed}
+func evalHumanTrapBindSHA(local *hcl.EvalContext, trapNode plan.NodeSpec, step AfterStepSpec) (cty.Value, error) {
+	bindExpr := readStringAttr(trapNode.Config, "bind_sha_expr")
+	if strings.TrimSpace(bindExpr) == "" {
+		return cty.NullVal(cty.String), nil
+	}
+	val, err := evalAfterExpression(local, bindExpr, "bind_sha", step)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	if val == cty.NilVal || !val.IsKnown() || !val.Type().Equals(cty.String) {
+		return cty.NilVal, fmt.Errorf("applyeval: after step %q bind_sha is not a known string or null", step.Address)
+	}
+	if val.IsNull() {
+		return cty.NullVal(cty.String), nil
+	}
+	return cty.StringVal(val.AsString()), nil
+}
 
+func evalHumanTrapArtifacts(local *hcl.EvalContext, trapNode plan.NodeSpec, step AfterStepSpec) (cty.Value, error) {
+	artifactsExpr := readStringAttr(trapNode.Config, "artifacts_expr")
+	if strings.TrimSpace(artifactsExpr) == "" {
+		return cty.EmptyTupleVal, nil
+	}
+	val, err := evalAfterExpression(local, artifactsExpr, "artifacts", step)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	if val == cty.NilVal || val.IsNull() || !val.IsKnown() ||
+		(!val.Type().IsTupleType() && !val.Type().IsListType() && !val.Type().IsSetType()) {
+		return cty.NilVal, fmt.Errorf("applyeval: after step %q artifacts is not a known list of artifact objects", step.Address)
+	}
+
+	elements := make([]cty.Value, 0, val.LengthInt())
+	iter := val.ElementIterator()
+	for iter.Next() {
+		_, rawElem := iter.Element()
+		elem, ok := artifactsObject(rawElem)
+		if !ok || strings.TrimSpace(readStringAttr(elem, "name")) == "" || strings.TrimSpace(readStringAttr(elem, "path")) == "" {
+			return cty.NilVal, fmt.Errorf("applyeval: after step %q artifacts entry must be an object with non-empty string name and path", step.Address)
+		}
+		elements = append(elements, cty.ObjectVal(elem.AsValueMap()))
+	}
+	return cty.TupleVal(elements), nil
+}
+
+// artifactsObject normalizes one artifacts element to a known object value.
+func artifactsObject(val cty.Value) (cty.Value, bool) {
+	if val == cty.NilVal {
+		return cty.NilVal, false
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() {
+		return cty.NilVal, false
+	}
+	if unmarked.Type().IsObjectType() {
+		if !unmarked.IsWhollyKnown() {
+			return cty.NilVal, false
+		}
+		return unmarked, true
+	}
+	if unmarked.Type().IsMapType() {
+		if !unmarked.IsWhollyKnown() {
+			return cty.NilVal, false
+		}
+		return cty.ObjectVal(unmarked.AsValueMap()), true
+	}
+	return cty.NilVal, false
+}
+
+// evalAfterExpression parses and evaluates one trap attribute expression against the
+// step-local context and returns an unmarked value.
+func evalAfterExpression(local *hcl.EvalContext, source, field string, step AfterStepSpec) (cty.Value, error) {
+	expr, diags := hclsyntax.ParseExpression([]byte(source), step.Address+"."+field, hcl.Pos{Line: 1, Column: 1})
+	if diags.HasErrors() {
+		return cty.NilVal, fmt.Errorf("applyeval: parse %s for after step %q: %w", field, step.Address, diags)
+	}
+	val, diags := expr.Value(local)
+	if diags.HasErrors() {
+		return cty.NilVal, fmt.Errorf("applyeval: evaluate %s for after step %q: %w", field, step.Address, diags)
+	}
+	if val != cty.NilVal {
+		val, _ = val.UnmarkDeep()
+	}
+	return val, nil
+}
+
+// newAfterStepContext builds the step-local eval context: the caller state plus both the
+// action and trap trees patched with this chain's earlier predecessor outputs.
+func newAfterStepContext(
+	ctx *hcl.EvalContext,
+	step AfterStepSpec,
+	caller CallerState,
+	predecessors []AfterStepOutput,
+) (*hcl.EvalContext, error) {
+	if err := validateAfterPredecessors(step, predecessors); err != nil {
+		return nil, err
+	}
+
+	actionVal := patchAfterRoot(ctx.Variables["action"], AfterKindAction, predecessors)
+	trapVal := patchAfterRoot(ctx.Variables["trap"], AfterKindTrap, predecessors)
+
+	local := ctx.NewChild()
+	local.Variables = map[string]cty.Value{
+		"caller": CallerValue(caller),
+		"action": actionVal,
+		"trap":   trapVal,
+	}
+	return local, nil
+}
+
+func validateAfterPredecessors(step AfterStepSpec, predecessors []AfterStepOutput) error {
+	scope := fmt.Sprintf("after step %q", step.Address)
 	for _, predecessor := range predecessors {
 		if predecessor.Step.Index < 0 || predecessor.Step.Index >= step.Index {
-			return cty.NilVal, fmt.Errorf("applyeval: after step %q received out-of-order predecessor at index %d", step.Address, predecessor.Step.Index)
+			return fmt.Errorf("applyeval: after step %q received out-of-order predecessor at index %d", step.Address, predecessor.Step.Index)
 		}
 		addr, ok := parseNodeAddress(predecessor.Step.Address)
-		if !ok || addr.kind != AfterKindAction || addr.typeLabel == "" {
-			return cty.NilVal, fmt.Errorf("%s after element %d has invalid action address %q",
-				fmt.Sprintf("after step %q", step.Address), predecessor.Step.Index, predecessor.Step.Address)
+		if ok && isAfterStepKind(addr.kind) && addr.typeLabel != "" && predecessor.Step.Kind == addr.kind {
+			continue
+		}
+		kind := predecessor.Step.Kind
+		if !isAfterStepKind(kind) {
+			kind = step.Kind
+		}
+		return fmt.Errorf("%s after element %d has invalid %s address %q", scope, predecessor.Step.Index, kind, predecessor.Step.Address)
+	}
+	return nil
+}
+
+// patchAfterRoot publishes one block root (action or trap) with the earlier chain steps of
+// that same kind merged in. Predecessors of the other kind are ignored here; they were
+// already validated by validateAfterPredecessors.
+func patchAfterRoot(raw cty.Value, kind string, predecessors []AfterStepOutput) cty.Value {
+	direct, indexed := splitAfterTree(raw, kind)
+
+	byKind := map[string]map[string]map[string]cty.Value{kind: direct}
+	indexedByKind := map[string]map[string]map[string]map[string]cty.Value{kind: indexed}
+
+	for _, predecessor := range predecessors {
+		if predecessor.Step.Kind != kind {
+			continue
+		}
+		addr, ok := parseNodeAddress(predecessor.Step.Address)
+		if !ok {
+			continue
 		}
 		insertBlockValue(byKind, indexedByKind, addr, predecessor.Output)
 	}
 
 	merged := mergeKindValues(direct, indexed)
 	if merged == nil {
-		return cty.EmptyObjectVal, nil
+		return cty.EmptyObjectVal
 	}
-	return cty.ObjectVal(merged), nil
+	return cty.ObjectVal(merged)
 }
 
-// splitActionTree partitions the published `action` root into direct action blocks and
-// per-name instance trees, keyed by type label.
-func splitActionTree(rawAction cty.Value) (map[string]map[string]cty.Value, map[string]map[string]map[string]cty.Value) {
+func findAfterNode(planned *plan.Plan, step AfterStepSpec) (plan.NodeSpec, error) {
+	for _, node := range planned.Nodes() {
+		if node.Address != step.Address {
+			continue
+		}
+		if node.Kind != step.Kind {
+			return plan.NodeSpec{}, fmt.Errorf("applyeval: after step %q is not %s", step.Address, blockArticle(step.Kind))
+		}
+		return node, nil
+	}
+	return plan.NodeSpec{}, fmt.Errorf("applyeval: after step %q is not present in the plan", step.Address)
+}
+
+// blockArticle renders the article-correct block noun used by "is not ..." diagnostics.
+func blockArticle(kind string) string {
+	if kind == AfterKindTrap {
+		return "a trap block"
+	}
+	return "an action block"
+}
+
+// splitAfterTree partitions one published block root into direct blocks and per-name
+// instance trees, keyed by type label. Blocks of kind are recognized by their `kind` leaf;
+// any other object/map level is treated as a for_each instance tree.
+func splitAfterTree(raw cty.Value, kind string) (map[string]map[string]cty.Value, map[string]map[string]map[string]cty.Value) {
 	direct := make(map[string]map[string]cty.Value)
 	indexed := make(map[string]map[string]map[string]cty.Value)
-	if rawAction == cty.NilVal {
+	if raw == cty.NilVal {
 		return direct, indexed
 	}
-	unmarked, _ := rawAction.UnmarkDeep()
+	unmarked, _ := raw.UnmarkDeep()
 	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.Type().IsObjectType() {
 		return direct, indexed
 	}
@@ -385,7 +621,7 @@ func splitActionTree(rawAction cty.Value) (map[string]map[string]cty.Value, map[
 			if nameVal == cty.NilVal || nameVal.IsNull() || !nameVal.IsKnown() {
 				continue
 			}
-			if hasAttr(nameVal, "kind") && readStringAttr(nameVal, "kind") == AfterKindAction {
+			if hasAttr(nameVal, "kind") && readStringAttr(nameVal, "kind") == kind {
 				setDirect(direct, typeLabel, name, nameVal)
 				continue
 			}
