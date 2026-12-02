@@ -111,6 +111,9 @@ func writeDeferredQC(builder *strings.Builder, block *golden.HclBlock) {
 	if _, ok := block.Attributes()["max_qc_rounds"]; !ok {
 		fmt.Fprintf(builder, "max_qc_rounds = %d\n", DefaultMaxQCRounds)
 	}
+	if _, ok := block.Attributes()["max_qc_negotiation_rounds"]; !ok {
+		fmt.Fprintf(builder, "max_qc_negotiation_rounds = %d\n", DefaultMaxQCNegotiationRounds)
+	}
 	if _, ok := block.Attributes()["max_gatekeeper_reworks"]; !ok {
 		fmt.Fprintf(builder, "max_gatekeeper_reworks = %d\n", DefaultMaxGatekeeperReworks)
 		builder.WriteString("max_gatekeeper_reworks_set = false\n")

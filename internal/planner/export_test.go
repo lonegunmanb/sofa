@@ -618,6 +618,89 @@ worker "implement" {
 	assert.Equal(t, "opus-audit", impl.Config.GetAttr("qc").GetAttr("profile").AsString())
 }
 
+func TestExportPlanQCMaxNegotiationRoundsRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeExportHCL(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
+sandbox "work_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/work:1.27"
+}
+
+harness "local" {}
+
+worker "implement" {
+  upstream      = source.project
+  sandbox       = sandbox.work_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "Implement"
+
+  qc {
+    max_qc_negotiation_rounds = 0
+    criteria                 = { audit = "ok" }
+  }
+}
+
+dynamic_worker "verify" {
+  workers = [{
+    name          = "one"
+    upstream      = source.project
+    sandbox       = sandbox.work_env
+    harness       = harness.local
+    model         = "gpt-5"
+    system_prompt = "Verify"
+    qc = {
+      max_qc_negotiation_rounds = 7
+      criteria                 = { audit = "ok" }
+    }
+  }]
+}
+`)
+
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{Context: context.Background(), Directory: rootDir})
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	require.NoError(t, cfg.RunPlan())
+
+	exported, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	byAddr := make(map[string]plan.NodeSpec)
+	for _, node := range restored.Nodes() {
+		byAddr[node.Address] = node
+	}
+	require.True(t, byAddr["worker.implement"].Config.GetAttr("qc").GetAttr("max_qc_negotiation_rounds").RawEquals(cty.NumberIntVal(0)))
+
+	dynWorkers := byAddr["dynamic_worker.verify"].Config.GetAttr("workers")
+	require.Equal(t, "7", dynWorkers.Index(cty.NumberIntVal(0)).GetAttr("qc").GetAttr("max_qc_negotiation_rounds").AsBigFloat().String())
+
+	archivePath := filepath.Join(t.TempDir(), "qc-negotiation.sofaplan")
+	require.NoError(t, plan.SaveArchive(archivePath, exported, plan.ArchiveSource{ConfigDir: rootDir}))
+	archiveLoaded, err := plan.LoadArchive(archivePath, t.TempDir(), plan.LoadArchiveOptions{})
+	require.NoError(t, err)
+	archiveByAddr := make(map[string]plan.NodeSpec)
+	for _, node := range archiveLoaded.Plan.Nodes() {
+		archiveByAddr[node.Address] = node
+	}
+	assert.Equal(t, "0", archiveByAddr["worker.implement"].Config.GetAttr("qc").GetAttr("max_qc_negotiation_rounds").AsBigFloat().String())
+	assert.Equal(t, "7", archiveByAddr["dynamic_worker.verify"].Config.GetAttr("workers").Index(cty.NumberIntVal(0)).GetAttr("qc").GetAttr("max_qc_negotiation_rounds").AsBigFloat().String())
+}
+
 func writeExportHCL(t *testing.T, path, content string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(path, []byte(strings.TrimLeft(content, "\n")), 0o600))

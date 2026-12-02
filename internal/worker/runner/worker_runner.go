@@ -302,6 +302,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 
 	baseSHA := strings.TrimSpace(req.BaseSHA)
 	var diaryContext string
+	var recoveredQCPrompt string
 	recRes, recErr := ckptMgr.RecoverLatestAligned(ctx, req.Epoch, workspaceDir, artifactsDir)
 	switch {
 	case recErr == nil:
@@ -314,6 +315,9 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 			if len(snapBytes) > 0 {
 				if restErr := qcLedger.Restore(snapBytes); restErr != nil {
 					return NodeOutcome{Status: StatusFailed, FailureReason: restErr.Error()}, restErr
+				}
+				if len(qcLedger.OpenBlockerIssuesSnapshot()) > 0 {
+					recoveredQCPrompt = formatRecoveredQCPrompt(qcLedger)
 				}
 			}
 		}
@@ -553,6 +557,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 			turnPrompt = reworkPrompt
 		} else {
 			diaryForPrompt = diaryContext
+			turnPrompt = appendPromptSection(initialPrompt, recoveredQCPrompt)
 		}
 		effectiveSysPrompt = composeWorkSystemPrompt(effectiveSysPrompt, diaryForPrompt, buildWorkRuntimeContractPrompt(workRuntimeContractInput{
 			SandboxRuntime:   workSandbox.Runtime,
@@ -870,6 +875,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		// Step 2d: Independent read-only container QC session (only when criteria present).
 		if req.Worker.QC != nil && len(qcCriteria) > 0 {
 			qcRound++
+			qcLedger.SetCurrentRound(qcRound)
 			qcRes, qcErr := r.runQCRound(ctx, req, qcRoundParams{
 				Round:           qcRound,
 				Criteria:        qcCriteria,
@@ -2044,9 +2050,16 @@ func formatQCRevisePrompt(verdict session.QCVerdict, openIssues []session.QCIssu
 	var b strings.Builder
 	fmt.Fprintf(&b, "QC returned verdict %q: %s\nOpen QC issues to resolve:\n", verdict.Decision, verdict.Summary)
 	for _, iss := range openIssues {
-		fmt.Fprintf(&b, "- %s [%s/%s]: %s", iss.ID, iss.Criterion, iss.Code, iss.Message)
+		severity := strings.ToUpper(iss.Severity)
+		if severity == "" {
+			severity = strings.ToUpper(session.QCSeverityBlocker)
+		}
+		fmt.Fprintf(&b, "- %s [%s] [%s/%s]: %s", iss.ID, severity, iss.Criterion, iss.Code, iss.Message)
 		if iss.Path != "" {
 			fmt.Fprintf(&b, " (path: %s)", iss.Path)
+		}
+		if iss.Evidence != "" {
+			fmt.Fprintf(&b, " — evidence: %s", iss.Evidence)
 		}
 		if iss.RepairHint != "" {
 			fmt.Fprintf(&b, " — hint: %s", iss.RepairHint)
@@ -2054,6 +2067,15 @@ func formatQCRevisePrompt(verdict session.QCVerdict, openIssues []session.QCIssu
 		b.WriteByte('\n')
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func formatRecoveredQCPrompt(ledger *session.QCLedger) string {
+	open := ledger.OpenIssuesSnapshot()
+	base := formatQCRevisePrompt(session.QCVerdict{
+		Decision: "revise",
+		Summary:  "Unresolved blocker issues were recovered from a previous epoch.",
+	}, open)
+	return appendPromptSection(base, ledger.FormatHistoryForPrompt())
 }
 
 func buildQCPrompt(explicit string, round int, criteria map[string]string, ledger *session.QCLedger) string {

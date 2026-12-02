@@ -5,8 +5,14 @@ import (
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
+)
+
+const (
+	QCSeverityBlocker    = "blocker"
+	QCSeveritySuggestion = "suggestion"
 )
 
 // QCIssueInput describes a single issue opened by the QC agent without a model-chosen ID.
@@ -17,19 +23,31 @@ type QCIssueInput struct {
 	Path       string `json:"path,omitempty"`
 	Evidence   string `json:"evidence,omitempty"`
 	RepairHint string `json:"repair_hint,omitempty"`
+	Severity   string `json:"severity,omitempty"`
+}
+
+// QCNegotiationEntry records one Worker/QC exchange on a specific issue.
+type QCNegotiationEntry struct {
+	Round     int    `json:"round"`
+	Actor     string `json:"actor"`
+	Action    string `json:"action"`
+	Rationale string `json:"rationale"`
 }
 
 // QCIssue represents a host-tracked QC issue with a deterministic monotonic ID (QC-001, ...).
 type QCIssue struct {
-	ID                 string `json:"id"`
-	Criterion          string `json:"criterion"`
-	Code               string `json:"code"`
-	Message            string `json:"message"`
-	Path               string `json:"path,omitempty"`
-	Evidence           string `json:"evidence,omitempty"`
-	RepairHint         string `json:"repair_hint,omitempty"`
-	Resolved           bool   `json:"resolved"`
-	ResolutionEvidence string `json:"resolution_evidence,omitempty"`
+	ID                 string               `json:"id"`
+	Criterion          string               `json:"criterion"`
+	Code               string               `json:"code"`
+	Message            string               `json:"message"`
+	Path               string               `json:"path,omitempty"`
+	Evidence           string               `json:"evidence,omitempty"`
+	RepairHint         string               `json:"repair_hint,omitempty"`
+	Resolved           bool                 `json:"resolved"`
+	ResolutionEvidence string               `json:"resolution_evidence,omitempty"`
+	Severity           string               `json:"severity"`
+	OpenedRound        int                  `json:"opened_round,omitempty"`
+	NegotiationHistory []QCNegotiationEntry `json:"negotiation_history,omitempty"`
 }
 
 // QCVerdict records the validated outcome of sofa_qc_submit_verdict.
@@ -46,12 +64,13 @@ type qcLedgerSnapshot struct {
 
 // QCLedger is a thread-safe host-owned cross-round QC issue ledger.
 type QCLedger struct {
-	mu       sync.Mutex
-	criteria map[string]string
-	nextSeq  int
-	history  []QCIssue
-	byID     map[string]int
-	openIDs  []string
+	mu           sync.Mutex
+	criteria     map[string]string
+	nextSeq      int
+	history      []QCIssue
+	byID         map[string]int
+	openIDs      []string
+	currentRound int
 }
 
 // NewQCLedger constructs a QCLedger initialized with valid qc.criteria keys.
@@ -80,6 +99,13 @@ func (l *QCLedger) Criteria() map[string]string {
 	return maps.Clone(l.criteria)
 }
 
+// SetCurrentRound records the QC round assigned to issues opened after this call.
+func (l *QCLedger) SetCurrentRound(round int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.currentRound = round
+}
+
 // OpenIssues validates all inputs atomically, assigns sequential QC-001.. IDs, and records them.
 func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 	if len(inputs) == 0 {
@@ -98,6 +124,9 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 		if _, ok := l.criteria[in.Criterion]; !ok {
 			return nil, fmt.Errorf("issues[%d]: unknown criterion %q (allowed: %s)", i, in.Criterion, strings.Join(l.sortedCriteriaKeysLocked(), ", "))
 		}
+		if _, err := normalizeQCSeverity(in.Severity); err != nil {
+			return nil, fmt.Errorf("issues[%d]: %w", i, err)
+		}
 		if strings.TrimSpace(in.Code) == "" {
 			return nil, fmt.Errorf("issues[%d]: code is required", i)
 		}
@@ -110,14 +139,17 @@ func (l *QCLedger) OpenIssues(inputs []QCIssueInput) ([]QCIssue, error) {
 	for _, in := range inputs {
 		id := fmt.Sprintf("QC-%03d", l.nextSeq)
 		l.nextSeq++
+		severity, _ := normalizeQCSeverity(in.Severity)
 		issue := QCIssue{
-			ID:         id,
-			Criterion:  in.Criterion,
-			Code:       strings.TrimSpace(in.Code),
-			Message:    strings.TrimSpace(in.Message),
-			Path:       strings.TrimSpace(in.Path),
-			Evidence:   strings.TrimSpace(in.Evidence),
-			RepairHint: strings.TrimSpace(in.RepairHint),
+			ID:          id,
+			Criterion:   in.Criterion,
+			Code:        strings.TrimSpace(in.Code),
+			Message:     strings.TrimSpace(in.Message),
+			Path:        strings.TrimSpace(in.Path),
+			Evidence:    strings.TrimSpace(in.Evidence),
+			RepairHint:  strings.TrimSpace(in.RepairHint),
+			Severity:    severity,
+			OpenedRound: l.currentRound,
 		}
 		l.byID[id] = len(l.history)
 		l.history = append(l.history, issue)
@@ -167,7 +199,7 @@ func (l *QCLedger) ResolveIssues(ids []string, resolutionEvidence string) ([]QCI
 	for _, idx := range indices {
 		l.history[idx].Resolved = true
 		l.history[idx].ResolutionEvidence = evidence
-		resolved = append(resolved, l.history[idx])
+		resolved = append(resolved, cloneQCIssue(l.history[idx]))
 	}
 
 	remaining := make([]string, 0, len(l.openIDs))
@@ -193,12 +225,13 @@ func (l *QCLedger) SubmitVerdict(decision, summary string) (QCVerdict, error) {
 
 	switch decision {
 	case "pass":
-		if len(l.openIDs) > 0 {
-			return QCVerdict{}, fmt.Errorf("cannot submit pass verdict while %d open QC issues remain (%s); verify and resolve them via sofa_qc_resolve_issues first", len(l.openIDs), strings.Join(l.openIDs, ", "))
+		blockerIDs := l.openBlockerIDsLocked()
+		if len(blockerIDs) > 0 {
+			return QCVerdict{}, fmt.Errorf("cannot submit pass verdict while %d open blocker issues remain (%s); verify and resolve them via sofa_qc_resolve_issues first", len(blockerIDs), strings.Join(blockerIDs, ", "))
 		}
 	case "revise":
-		if len(l.openIDs) == 0 {
-			return QCVerdict{}, fmt.Errorf("cannot submit revise verdict with 0 open QC issues; record at least one issue via sofa_qc_open_issues first")
+		if len(l.openBlockerIDsLocked()) == 0 {
+			return QCVerdict{}, fmt.Errorf("cannot submit revise verdict with 0 open blocker issues; record at least one blocker via sofa_qc_open_issues first")
 		}
 	default:
 		return QCVerdict{}, fmt.Errorf("decision must be \"pass\" or \"revise\", got %q", decision)
@@ -219,7 +252,27 @@ func (l *QCLedger) OpenIssuesSnapshot() []QCIssue {
 	out := make([]QCIssue, 0, len(l.openIDs))
 	for _, id := range l.openIDs {
 		if idx, ok := l.byID[id]; ok {
-			out = append(out, l.history[idx])
+			out = append(out, cloneQCIssue(l.history[idx]))
+		}
+	}
+	return out
+}
+
+// OpenBlockerIssuesSnapshot returns a copy of currently open blocker issues in open order.
+func (l *QCLedger) OpenBlockerIssuesSnapshot() []QCIssue {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInit()
+
+	out := make([]QCIssue, 0, len(l.openIDs))
+	for _, id := range l.openIDs {
+		idx, ok := l.byID[id]
+		if !ok {
+			continue
+		}
+		issue := l.history[idx]
+		if issueSeverity(issue) == QCSeverityBlocker {
+			out = append(out, cloneQCIssue(issue))
 		}
 	}
 	return out
@@ -230,7 +283,128 @@ func (l *QCLedger) AllIssues() []QCIssue {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.ensureInit()
-	return slices.Clone(l.history)
+	return cloneQCIssues(l.history)
+}
+
+// DowngradeIssue turns an unresolved blocker into a suggestion and records the QC rationale.
+func (l *QCLedger) DowngradeIssue(id, rationale string) (QCIssue, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return QCIssue{}, fmt.Errorf("issue id must not be empty")
+	}
+	rationale = strings.TrimSpace(rationale)
+	if rationale == "" {
+		return QCIssue{}, fmt.Errorf("downgrade rationale is required")
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInit()
+
+	idx, ok := l.byID[id]
+	if !ok {
+		return QCIssue{}, fmt.Errorf("unknown issue id %q", id)
+	}
+	if l.history[idx].Resolved {
+		return QCIssue{}, fmt.Errorf("cannot downgrade resolved issue %q", id)
+	}
+	if issueSeverity(l.history[idx]) != QCSeverityBlocker {
+		return QCIssue{}, fmt.Errorf("issue %q is not an open blocker", id)
+	}
+
+	l.history[idx].Severity = QCSeveritySuggestion
+	l.history[idx].NegotiationHistory = append(l.history[idx].NegotiationHistory, QCNegotiationEntry{
+		Round:     l.currentRound,
+		Actor:     "qc",
+		Action:    "downgrade",
+		Rationale: rationale,
+	})
+	return cloneQCIssue(l.history[idx]), nil
+}
+
+// AppendNegotiation atomically appends one audit entry to an existing issue.
+func (l *QCLedger) AppendNegotiation(id string, entry QCNegotiationEntry) error {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return fmt.Errorf("issue id must not be empty")
+	}
+	entry.Actor = strings.TrimSpace(entry.Actor)
+	entry.Action = strings.TrimSpace(entry.Action)
+	entry.Rationale = strings.TrimSpace(entry.Rationale)
+	if entry.Round <= 0 {
+		return fmt.Errorf("negotiation round must be positive")
+	}
+	if entry.Actor == "" {
+		return fmt.Errorf("negotiation actor is required")
+	}
+	if entry.Action == "" {
+		return fmt.Errorf("negotiation action is required")
+	}
+	if entry.Rationale == "" {
+		return fmt.Errorf("negotiation rationale is required")
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInit()
+	idx, ok := l.byID[id]
+	if !ok {
+		return fmt.Errorf("unknown issue id %q", id)
+	}
+	l.history[idx].NegotiationHistory = append(l.history[idx].NegotiationHistory, entry)
+	return nil
+}
+
+// FormatHistoryForPrompt renders a deterministic Markdown review ledger for model prompts.
+func (l *QCLedger) FormatHistoryForPrompt() string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInit()
+
+	issues := cloneQCIssues(l.history)
+	slices.SortFunc(issues, func(a, b QCIssue) int {
+		return compareQCIssueIDs(a.ID, b.ID)
+	})
+
+	var b strings.Builder
+	b.WriteString("## QC Review Ledger\n")
+	if len(issues) == 0 {
+		b.WriteString("\nNo QC issues have been recorded.\n")
+		return strings.TrimSpace(b.String())
+	}
+	for _, issue := range issues {
+		status := "OPEN"
+		if issue.Resolved {
+			status = "RESOLVED"
+		}
+		severity := strings.ToUpper(issueSeverity(issue))
+		fmt.Fprintf(&b, "\n### %s [%s] [%s]\n", issue.ID, severity, status)
+		fmt.Fprintf(&b, "- Opened round: %d\n", issue.OpenedRound)
+		fmt.Fprintf(&b, "- Criterion: %s\n", issue.Criterion)
+		fmt.Fprintf(&b, "- Code: %s\n", issue.Code)
+		fmt.Fprintf(&b, "- Message: %s\n", issue.Message)
+		if issue.Path != "" {
+			fmt.Fprintf(&b, "- Path: %s\n", issue.Path)
+		}
+		if issue.Evidence != "" {
+			fmt.Fprintf(&b, "- Evidence: %s\n", issue.Evidence)
+		}
+		if issue.RepairHint != "" {
+			fmt.Fprintf(&b, "- Repair hint: %s\n", issue.RepairHint)
+		}
+		if issue.ResolutionEvidence != "" {
+			fmt.Fprintf(&b, "- Resolution evidence: %s\n", issue.ResolutionEvidence)
+		}
+		if len(issue.NegotiationHistory) == 0 {
+			b.WriteString("- Negotiation history: none\n")
+			continue
+		}
+		b.WriteString("- Negotiation history:\n")
+		for _, entry := range issue.NegotiationHistory {
+			fmt.Fprintf(&b, "  - round %d %s %s: %s\n", entry.Round, entry.Actor, entry.Action, entry.Rationale)
+		}
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // Snapshot serializes QCLedger state to JSON for checkpointing across rounds.
@@ -242,7 +416,7 @@ func (l *QCLedger) Snapshot() ([]byte, error) {
 	snap := qcLedgerSnapshot{
 		Criteria: maps.Clone(l.criteria),
 		NextSeq:  l.nextSeq,
-		History:  slices.Clone(l.history),
+		History:  cloneQCIssues(l.history),
 	}
 	return json.Marshal(snap)
 }
@@ -265,8 +439,9 @@ func (l *QCLedger) Restore(data []byte) error {
 		snap.NextSeq = len(snap.History) + 1
 	}
 
+	normalizedHistory := make([]QCIssue, len(snap.History))
 	byID := make(map[string]int, len(snap.History))
-	openIDs := make([]string, 0)
+	openIDs := make([]string, 0, len(snap.History))
 	for i, issue := range snap.History {
 		if strings.TrimSpace(issue.ID) == "" {
 			return fmt.Errorf("qc ledger snapshot history[%d] missing id", i)
@@ -274,6 +449,13 @@ func (l *QCLedger) Restore(data []byte) error {
 		if _, dup := byID[issue.ID]; dup {
 			return fmt.Errorf("qc ledger snapshot has duplicate issue id %q", issue.ID)
 		}
+		severity, err := normalizeQCSeverity(issue.Severity)
+		if err != nil {
+			return fmt.Errorf("qc ledger snapshot history[%d]: %w", i, err)
+		}
+		issue.Severity = severity
+		issue.NegotiationHistory = slices.Clone(issue.NegotiationHistory)
+		normalizedHistory[i] = issue
 		byID[issue.ID] = i
 		if !issue.Resolved {
 			openIDs = append(openIDs, issue.ID)
@@ -284,7 +466,7 @@ func (l *QCLedger) Restore(data []byte) error {
 	defer l.mu.Unlock()
 	l.criteria = maps.Clone(snap.Criteria)
 	l.nextSeq = snap.NextSeq
-	l.history = slices.Clone(snap.History)
+	l.history = normalizedHistory
 	l.byID = byID
 	l.openIDs = openIDs
 	return nil
@@ -306,4 +488,64 @@ func (l *QCLedger) sortedCriteriaKeysLocked() []string {
 	}
 	slices.Sort(keys)
 	return keys
+}
+
+func (l *QCLedger) openBlockerIDsLocked() []string {
+	out := make([]string, 0, len(l.openIDs))
+	for _, id := range l.openIDs {
+		idx, ok := l.byID[id]
+		if ok && issueSeverity(l.history[idx]) == QCSeverityBlocker {
+			out = append(out, id)
+		}
+	}
+	return out
+}
+
+func normalizeQCSeverity(severity string) (string, error) {
+	switch strings.TrimSpace(severity) {
+	case "":
+		return QCSeverityBlocker, nil
+	case QCSeverityBlocker:
+		return QCSeverityBlocker, nil
+	case QCSeveritySuggestion:
+		return QCSeveritySuggestion, nil
+	default:
+		return "", fmt.Errorf("severity must be %q or %q, got %q", QCSeverityBlocker, QCSeveritySuggestion, severity)
+	}
+}
+
+func issueSeverity(issue QCIssue) string {
+	if strings.TrimSpace(issue.Severity) == "" {
+		return QCSeverityBlocker
+	}
+	return issue.Severity
+}
+
+func cloneQCIssue(issue QCIssue) QCIssue {
+	issue.NegotiationHistory = slices.Clone(issue.NegotiationHistory)
+	return issue
+}
+
+func cloneQCIssues(issues []QCIssue) []QCIssue {
+	out := make([]QCIssue, len(issues))
+	for i, issue := range issues {
+		out[i] = cloneQCIssue(issue)
+	}
+	return out
+}
+
+func compareQCIssueIDs(a, b string) int {
+	aSeq, aErr := strconv.Atoi(strings.TrimPrefix(a, "QC-"))
+	bSeq, bErr := strconv.Atoi(strings.TrimPrefix(b, "QC-"))
+	if aErr == nil && bErr == nil {
+		switch {
+		case aSeq < bSeq:
+			return -1
+		case aSeq > bSeq:
+			return 1
+		default:
+			return 0
+		}
+	}
+	return strings.Compare(a, b)
 }

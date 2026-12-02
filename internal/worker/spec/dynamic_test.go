@@ -518,6 +518,7 @@ dynamic_worker "verify" {
     }
     qc = {
       max_qc_rounds          = 2
+      max_qc_negotiation_rounds = 7
       max_gatekeeper_reworks = 4
       criteria               = { ok = "yes" }
       gatekeepers = [{
@@ -576,6 +577,7 @@ dynamic_worker "verify" {
 	require.Contains(t, cfg.Imports, "spec")
 	require.NotNil(t, cfg.QC)
 	require.Equal(t, 2, cfg.QC.MaxQCRounds)
+	require.Equal(t, 7, cfg.QC.MaxQCNegotiationRounds)
 	require.Equal(t, 4, cfg.QC.MaxGatekeeperReworks)
 	require.Len(t, cfg.QC.Gatekeepers, 1)
 	require.Equal(t, "quality", cfg.QC.Gatekeepers[0].Name)
@@ -587,6 +589,51 @@ dynamic_worker "verify" {
 	require.Len(t, cfg.Fallbacks, 1)
 	require.Equal(t, "worker.backup", cfg.Fallbacks[0].Target)
 	require.Equal(t, []string{"qc_exhausted"}, cfg.Fallbacks[0].On)
+}
+
+func TestDynamicWorkerObjectQCMaxQCNegotiationRounds(t *testing.T) {
+	decode := func(qcAttrs string) (*DynamicWorkerBlock, error) {
+		t.Helper()
+		return decodeDynamicWorkerHCL(t, fmt.Sprintf(`
+dynamic_worker "verify" {
+  workers = [{
+    name          = "one"
+    upstream      = source.repo
+    sandbox       = sandbox.go_env
+    harness       = harness.local
+    model         = "gpt-5"
+    system_prompt = "sys"
+    qc = {
+      criteria = { ok = "yes" }
+      %s
+    }
+  }]
+}
+`, qcAttrs), nil)
+	}
+
+	defaults, err := decode("")
+	require.NoError(t, err)
+	require.Equal(t, DefaultMaxQCNegotiationRounds, defaults.DynamicWorkerConfig().Items[0].Config.QC.MaxQCNegotiationRounds)
+
+	zero, err := decode("max_qc_negotiation_rounds = 0")
+	require.NoError(t, err)
+	require.Equal(t, 0, zero.DynamicWorkerConfig().Items[0].Config.QC.MaxQCNegotiationRounds)
+
+	for _, tc := range []struct {
+		name string
+		expr string
+	}{
+		{name: "negative", expr: "max_qc_negotiation_rounds = -1"},
+		{name: "fractional", expr: "max_qc_negotiation_rounds = 1.5"},
+		{name: "string", expr: `max_qc_negotiation_rounds = "ten"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := decode(tc.expr)
+			require.Error(t, err)
+			require.ErrorContains(t, err, "qc max_qc_negotiation_rounds")
+		})
+	}
 }
 
 func TestDynamicWorkerStructuredMemberUnknownKeyRejected(t *testing.T) {

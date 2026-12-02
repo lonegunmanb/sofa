@@ -292,6 +292,7 @@ worker "implement" {
     profile                = null
     reasoning_effort       = "high"
     max_qc_rounds          = 3
+    max_qc_negotiation_rounds = 10 # 可选：整数 >= 0，默认 10；0 表示禁用协商直通既有返工流
     max_gatekeeper_reworks = 3 # 可选：整数 >= 0，默认 3（独立于 max_qc_rounds 计数）
 
     # 确定性守门员：在 QC 沙箱内先于 LLM QC 执行命令，校验真实退出码与干净工作树（支持 dynamic "gatekeeper"）
@@ -319,6 +320,10 @@ worker "implement" {
 ```
 
 `checkpoint_every_tool_calls` 是跨回合累计的业务工具调用阈值，默认 `50`，必须是正整数；`checkpoint_interval` 是距上次成功 `sofa_checkpoint` 的墙钟时间阈值，默认 `"20m"`，必须是正时长。两者先到先得，任一触发后锁住非 `sofa_checkpoint` 工具；成功写入日记后两个阈值同时重置。`checkpoint_every_rounds` 仅为存量配置向后兼容保留：仅当上述两个新阈值都为零时，才回退到旧的回合/单回合工具调用逻辑。
+
+`qc.max_qc_negotiation_rounds` 是后续 Worker ↔ QC 商议阶段的轮次上限，默认 `10`，允许 `0` 表示禁用协商并保持既有直接返工语义；负数、浮点数和字符串在 Plan/Apply 解码期报错。`.sofaplan` 始终导出有效值；读取缺少该字段的旧归档时回退为 `10`。该字段也可用于 `dynamic_worker` 元素的对象式 `qc = { ... }`。
+
+QC 意见使用 `severity` 分级：`blocker` 仅用于真实工程缺陷（逻辑或契约错误、安全/隔离不变量违背、缺失测试、门禁失败、越界修改），`suggestion` 用于文档措辞和风格建议。只有未关闭的 `blocker` 阻止 `sofa_qc_submit_verdict` 选择 `pass` 或允许选择 `revise`；仍处于打开状态的 `suggestion` 不阻塞通过。省略 `severity` 的历史调用按 `blocker` 处理。
 
 **`upstream` 引用契约**：
 `upstream` 是 `worker` / `merge` 的统一上游引用，取值必须是**代码生产块的块引用**或**显式回退对象**，绝不能是裸分支名字符串；Plan 期解析为 `{ URL, Ref, CommitSHA, SourceAddr }`，Apply 期按同一契约二次校验后固定起始 SHA。

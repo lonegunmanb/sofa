@@ -12,29 +12,31 @@ import (
 )
 
 const (
-	DefaultMaxQCRounds          = 3
-	DefaultMaxGatekeeperReworks = 3
+	DefaultMaxQCRounds            = 3
+	DefaultMaxGatekeeperReworks   = 3
+	DefaultMaxQCNegotiationRounds = 10
 )
 
 var (
 	qcAllowedAttrs = map[string]struct{}{
-		"criteria":               {},
-		"sandbox":                {},
-		"harness":                {},
-		"model_provider":         {},
-		"model":                  {},
-		"profile":                {},
-		"reasoning_effort":       {},
-		"permission":             {},
-		"max_qc_rounds":          {},
-		"max_gatekeeper_reworks": {},
-		"tool_ids":               {},
-		"tool_call_quota":        {},
-		"allowed_tools":          {},
-		"disallowed_tools":       {},
-		"skill_directories":      {},
-		"skills":                 {},
-		"disabled_skills":        {},
+		"criteria":                  {},
+		"sandbox":                   {},
+		"harness":                   {},
+		"model_provider":            {},
+		"model":                     {},
+		"profile":                   {},
+		"reasoning_effort":          {},
+		"permission":                {},
+		"max_qc_rounds":             {},
+		"max_qc_negotiation_rounds": {},
+		"max_gatekeeper_reworks":    {},
+		"tool_ids":                  {},
+		"tool_call_quota":           {},
+		"allowed_tools":             {},
+		"disallowed_tools":          {},
+		"skill_directories":         {},
+		"skills":                    {},
+		"disabled_skills":           {},
 	}
 	qcAllowedNested = map[string]struct{}{
 		"retry":      {},
@@ -53,6 +55,7 @@ type QCConfig struct {
 	ReasoningEffort         string
 	Permission              string
 	MaxQCRounds             int
+	MaxQCNegotiationRounds  int
 	MaxGatekeeperReworks    int
 	MaxGatekeeperReworksSet bool
 	Gatekeepers             []GatekeeperConfig
@@ -142,6 +145,14 @@ func decodeQC(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) (QCC
 		return QCConfig{}, fail("qc max_qc_rounds must be positive")
 	}
 
+	maxNegotiationRounds, err := optionalWholeInt(block, ctx, "max_qc_negotiation_rounds", DefaultMaxQCNegotiationRounds, "qc")
+	if err != nil {
+		return QCConfig{}, err
+	}
+	if maxNegotiationRounds < 0 {
+		return QCConfig{}, fail("qc max_qc_negotiation_rounds must be non-negative")
+	}
+
 	maxGKReworks := DefaultMaxGatekeeperReworks
 	maxGKReworksPtr, maxGKReworksSet, err := optionalWholeIntPtr(block, ctx, "max_gatekeeper_reworks", "qc")
 	if err != nil {
@@ -160,6 +171,7 @@ func decodeQC(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) (QCC
 		Harness:                 cty.NullVal(cty.EmptyObject),
 		ModelProvider:           cty.NullVal(cty.EmptyObject),
 		MaxQCRounds:             maxRounds,
+		MaxQCNegotiationRounds:  maxNegotiationRounds,
 		MaxGatekeeperReworks:    maxGKReworks,
 		MaxGatekeeperReworksSet: maxGKReworksSet,
 	}

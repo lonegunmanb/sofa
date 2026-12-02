@@ -1828,6 +1828,212 @@ func TestWorkerRunnerGatekeeperExhaustedFallback(t *testing.T) {
 	}
 }
 
+func TestWorkerRunnerRecoveredQCBlockerIsInjectedBeforeFirstWorkTurn(t *testing.T) {
+	criteria := map[string]string{
+		"quality": "Implementation quality",
+		"docs":    "Documentation quality",
+	}
+	makeSnapshot := func(t *testing.T, inputs []session.QCIssueInput, resolve bool) []byte {
+		t.Helper()
+		ledger, err := session.NewQCLedger(criteria)
+		require.NoError(t, err)
+		ledger.SetCurrentRound(1)
+		if len(inputs) > 0 {
+			_, err = ledger.OpenIssues(inputs)
+			require.NoError(t, err)
+			require.NoError(t, ledger.AppendNegotiation("QC-001", session.QCNegotiationEntry{
+				Round:     1,
+				Actor:     "worker",
+				Action:    "dispute",
+				Rationale: "The original blueprint explicitly permits this behavior.",
+			}))
+		}
+		if resolve {
+			_, err = ledger.ResolveIssues([]string{"QC-001"}, "Verified in the updated commit.")
+			require.NoError(t, err)
+		}
+		snapshot, err := ledger.Snapshot()
+		require.NoError(t, err)
+		return snapshot
+	}
+
+	cases := []struct {
+		name          string
+		snapshot      func(t *testing.T) []byte
+		resolveIssues []string
+		wantInjected  bool
+	}{
+		{
+			name: "open blocker injects issue and history",
+			snapshot: func(t *testing.T) []byte {
+				return makeSnapshot(t, []session.QCIssueInput{{
+					Criterion:  "quality",
+					Code:       "missing_guard",
+					Message:    "The empty input path is unguarded.",
+					Path:       "internal/example.go",
+					Evidence:   "go test ./...: panic on empty input",
+					RepairHint: "Add the guard and a regression test.",
+					Severity:   session.QCSeverityBlocker,
+				}}, false)
+			},
+			resolveIssues: []string{"QC-001"},
+			wantInjected:  true,
+		},
+		{
+			name: "empty snapshot does not inject",
+			snapshot: func(t *testing.T) []byte {
+				return makeSnapshot(t, nil, false)
+			},
+		},
+		{
+			name: "resolved blocker does not inject",
+			snapshot: func(t *testing.T) []byte {
+				return makeSnapshot(t, []session.QCIssueInput{{
+					Criterion: "quality",
+					Code:      "resolved",
+					Message:   "Already fixed.",
+					Severity:  session.QCSeverityBlocker,
+				}}, true)
+			},
+		},
+		{
+			name: "suggestion does not inject",
+			snapshot: func(t *testing.T) []byte {
+				return makeSnapshot(t, []session.QCIssueInput{{
+					Criterion: "docs",
+					Code:      "wording",
+					Message:   "Consider tightening this sentence.",
+					Severity:  session.QCSeveritySuggestion,
+				}}, false)
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			const (
+				runID         = "run-recovered-qc"
+				nodeAddr      = "worker.impl"
+				repoURL       = "https://github.com/acme/repo.git"
+				initialPrompt = "implement the feature"
+			)
+
+			gitLedger := git.NewLedger(git.SourceRef{URL: repoURL, Branch: "main"})
+			cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+				InitialEpoch: 1,
+				Ledger:       gitLedger,
+				OwnerNode:    nodeAddr,
+			})
+			require.NoError(t, err)
+			fakeGit := newFakeGitAdapter(shaBase)
+			blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+			require.NoError(t, err)
+			artSvc := artifact.NewService(blobStore, artifact.ServiceOptions{})
+
+			checkpointMgr, err := checkpoint.NewManager(checkpoint.ManagerConfig{
+				RunID:       runID,
+				NodeAddr:    nodeAddr,
+				RepoURL:     repoURL,
+				StateStore:  cp,
+				GitAdapter:  fakeGit,
+				BlobStore:   blobStore,
+				ArtifactSvc: artSvc,
+			})
+			require.NoError(t, err)
+			fakeGit.nextCommitSHAs = []string{shaCkpt1}
+			_, err = checkpointMgr.SaveCheckpoint(
+				ctx,
+				1,
+				t.TempDir(),
+				t.TempDir(),
+				nil,
+				session.DiaryInput{
+					Completed: []string{"prepared resumable work"},
+					NextSteps: []string{"review recovered QC findings"},
+				},
+			)
+			require.NoError(t, err)
+			require.NoError(t, cp.SaveQCLedgerSnapshot(ctx, 1, tc.snapshot(t)))
+			require.NoError(t, cp.AdvanceEpoch(2))
+			fakeGit.nextCommitSHAs = []string{shaCkpt2}
+
+			var workPrompts []string
+			launcher := &scriptedSessionLauncher{
+				openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+					func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+						return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+							return &scriptedSession{id: "work-recovered", cfg: cfg, onTurn: func(prompt string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+								workPrompts = append(workPrompts, prompt)
+								invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "recovered work complete"})
+								return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+							}}, nil
+						}}
+					},
+					func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+						return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+							return &scriptedSession{id: "qc-recovered", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+								if len(tc.resolveIssues) > 0 {
+									invokeToolMustOK(t, cfg, session.ToolSofaQCResolveIssues, map[string]any{
+										"ids":                 tc.resolveIssues,
+										"resolution_evidence": "recovered blocker fixed",
+									})
+								}
+								invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{
+									"decision": "pass",
+									"summary":  "verified recovery",
+								})
+								return harnessruntime.TurnSummary{FinalContent: "pass"}, nil
+							}}, nil
+						}}
+					},
+				},
+			}
+			r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+				ControlPlane: cp, GitAdapter: fakeGit, BlobStore: blobStore,
+				ArtifactSvc: artSvc, SandboxEngine: &mockSandboxEngine{}, SessionLauncher: launcher,
+			})
+			require.NoError(t, err)
+
+			out, err := r.Run(ctx, runner.NodeExecutionRequest{
+				RunID: runID, NodeAddr: nodeAddr, Epoch: 2,
+				RepoURL: repoURL, BasedSource: "main", BaseSHA: shaBase,
+				Sandboxes: testSandboxes(), Harnesses: testHarnesses(),
+				Worker: workerspec.Config{
+					Sandbox: baseSandboxRef("work"), Harness: baseHarnessRef("copilot"),
+					Model: "gpt-5", SystemPrompt: cty.StringVal("sys"), Prompt: cty.StringVal(initialPrompt),
+					QC: &workerspec.QCConfig{
+						Criteria:    cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("Implementation quality"), "docs": cty.StringVal("Documentation quality")}),
+						MaxQCRounds: 1,
+					},
+				},
+			})
+			require.NoError(t, err)
+			require.Equal(t, runner.StatusSucceeded, out.Status)
+			require.Len(t, workPrompts, 1)
+			if !tc.wantInjected {
+				require.Equal(t, initialPrompt, workPrompts[0])
+				return
+			}
+			for _, want := range []string{
+				initialPrompt,
+				"QC-001",
+				"[BLOCKER]",
+				"quality",
+				"missing_guard",
+				"The empty input path is unguarded.",
+				"internal/example.go",
+				"go test ./...: panic on empty input",
+				"Add the guard and a regression test.",
+				"## QC Review Ledger",
+				"round 1 worker dispute",
+			} {
+				require.Contains(t, workPrompts[0], want)
+			}
+		})
+	}
+}
+
 func TestWorkerRunnerQCProviderProfileAndCrossEpochDivergedPush(t *testing.T) {
 	ctx := context.Background()
 	repoURL := "https://github.com/acme/repo.git"

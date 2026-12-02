@@ -84,7 +84,7 @@ func QCProtocolTools(gates *GateController, ledger *QCLedger) ([]runtime.HostToo
 	specs := []runtime.HostToolSpec{
 		{
 			Name:                 ToolSofaQCOpenIssues,
-			Description:          "Open one or more concrete QC issues tied to declared criteria. The host assigns sequential QC-xxx IDs.",
+			Description:          "Open one or more concrete QC issues tied to declared criteria. Use blocker only for real engineering defects; documentation and style notes are non-blocking suggestions. The host assigns sequential QC-xxx IDs.",
 			ParametersJSONSchema: qcOpenIssuesSchemaJSON(),
 		},
 		{
@@ -94,7 +94,7 @@ func QCProtocolTools(gates *GateController, ledger *QCLedger) ([]runtime.HostToo
 		},
 		{
 			Name:                 ToolSofaQCSubmitVerdict,
-			Description:          "Submit final QC verdict ('pass' when 0 open issues remain, or 'revise' when >=1 open issues exist).",
+			Description:          "Submit final QC verdict ('pass' when 0 open blocker issues remain; open suggestions do not block pass, or 'revise' when >=1 open blocker issues exist).",
 			ParametersJSONSchema: qcSubmitVerdictSchemaJSON(),
 		},
 	}
@@ -532,6 +532,11 @@ func qcOpenIssuesSchemaJSON() []byte {
 						"path":        map[string]any{"type": "string"},
 						"evidence":    map[string]any{"type": "string"},
 						"repair_hint": map[string]any{"type": "string"},
+						"severity": map[string]any{
+							"type":        "string",
+							"enum":        []string{QCSeverityBlocker, QCSeveritySuggestion},
+							"description": "Use blocker only for real engineering defects (logic or contract bugs, security/isolation invariant violations, missing tests, gate failures, or out-of-scope edits). Style and documentation wording notes must use suggestion; open suggestions do not block pass.",
+						},
 					},
 					"required":             []string{"criterion", "code", "message"},
 					"additionalProperties": false,

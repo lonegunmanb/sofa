@@ -2,6 +2,7 @@ package applyeval_test
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -1364,6 +1365,7 @@ worker "discover" {
   qc {
     sandbox                = sandbox.qc_env
     max_gatekeeper_reworks = 0
+    max_qc_negotiation_rounds = 11
     gatekeeper "lint" {
       command = ["go", "vet", "./..."]
     }
@@ -1386,6 +1388,7 @@ dynamic_worker "verify" {
       qc = {
         sandbox                = sandbox.qc_env
         max_gatekeeper_reworks = 4
+        max_qc_negotiation_rounds = 0
         gatekeepers = [
           {
             name    = "unit"
@@ -1428,6 +1431,7 @@ dynamic_worker "verify" {
 	assert.Equal(t, "sandbox.qc_env", discoverCfg.QC.Sandbox.GetAttr("address").AsString())
 	assert.Equal(t, 0, discoverCfg.QC.MaxGatekeeperReworks)
 	assert.True(t, discoverCfg.QC.MaxGatekeeperReworksSet)
+	assert.Equal(t, 11, discoverCfg.QC.MaxQCNegotiationRounds)
 	assert.Equal(t, 0, discoverCfg.QC.Criteria.LengthInt())
 	require.Len(t, discoverCfg.QC.Gatekeepers, 1)
 	assert.Equal(t, "lint", discoverCfg.QC.Gatekeepers[0].Name)
@@ -1444,9 +1448,166 @@ dynamic_worker "verify" {
 	assert.Equal(t, "sandbox.qc_env", authCfg.QC.Sandbox.GetAttr("address").AsString())
 	assert.Equal(t, 4, authCfg.QC.MaxGatekeeperReworks)
 	assert.True(t, authCfg.QC.MaxGatekeeperReworksSet)
+	assert.Equal(t, 0, authCfg.QC.MaxQCNegotiationRounds)
 	require.Len(t, authCfg.QC.Gatekeepers, 1)
 	assert.Equal(t, "unit", authCfg.QC.Gatekeepers[0].Name)
 	assert.Equal(t, []string{"go", "test", "-run", "TestAuth"}, authCfg.QC.Gatekeepers[0].Command)
+}
+
+func TestQCMaxNegotiationRoundsDelayedDynamicApplyValidation(t *testing.T) {
+	t.Parallel()
+
+	baseHCL := `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "golang:1.27"
+}
+
+harness "copilot" {}
+
+go_tool "discover_checks" {
+  description = "Discover checks"
+  source = <<-GO
+    import "context"
+    type Input struct{}
+    type Output struct {
+      Checks map[string]string ` + "`json:\"checks\"`" + `
+    }
+    func Invoke(context.Context, Input) (ToolResponse[Output], error) {
+      return ToolResponse[Output]{Accepted: true}, nil
+    }
+  GO
+}
+
+worker "discover" {
+  upstream          = source.project
+  sandbox           = sandbox.go_env
+  harness           = harness.copilot
+  model             = "gpt-5"
+  system_prompt     = "Discover checks"
+  terminate_tool_id = go_tool.discover_checks.id
+}
+
+dynamic_worker "verify" {
+  workers = [
+    for check_key, check_value in jsondecodewithtype(
+      worker.discover.result,
+      object({ checks = map(string) })
+    ).checks : {
+      name          = check_key
+      upstream      = worker.discover
+      sandbox       = sandbox.go_env
+      harness       = harness.copilot
+      model         = "gpt-5"
+      system_prompt = "Verify ${check_key}"
+      qc = {
+        criteria = { quality = "ok" }
+        max_qc_negotiation_rounds = %s
+      }
+    }
+  ]
+}
+`
+
+	for _, tc := range []struct {
+		name    string
+		expr    string
+		want    int
+		wantErr string
+	}{
+		{name: "zero disables negotiation", expr: "0", want: 0},
+		{name: "positive legal value", expr: "6", want: 6},
+		{name: "negative value is rejected at apply", expr: "length(check_value) - 8", wantErr: "must be non-negative"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			rootDir := t.TempDir()
+			writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), fmt.Sprintf(baseHCL, tc.expr))
+			exported := compileTestPlan(t, rootDir)
+			discoverResult := `{"checks":{"auth":"x"}}`
+			state := applyeval.RuntimeState{
+				Sources: map[string]applyeval.SourceRuntimeState{
+					"source.project": {CommitSHA: "1111111111111111111111111111111111111111"},
+				},
+				Workers: map[string]applyeval.WorkerRuntimeResult{
+					"worker.discover": {
+						WorkBranch: "sofa/run-1/worker.discover",
+						CommitSHA:  "2222222222222222222222222222222222222222",
+						Result:     &discoverResult,
+					},
+				},
+			}
+			ctx, err := applyeval.BuildEvalContext(exported, state)
+			require.NoError(t, err)
+			items, err := applyeval.EvalDynamicWorkerList(
+				ctx,
+				nodeByAddress(t, exported, "dynamic_worker.verify"),
+				workerspec.ResolveInheritedWorkerDefaults(ctx),
+				applyeval.WithPlan(exported),
+			)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, items, 1)
+			require.Equal(t, tc.want, items[0].Config.QC.MaxQCNegotiationRounds)
+		})
+	}
+}
+
+func TestQCMaxNegotiationRoundsLegacyPlanDefaultsToTen(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "golang:1.27"
+}
+harness "copilot" {}
+worker "implement" {
+  upstream      = source.project
+  sandbox       = sandbox.go_env
+  harness       = harness.copilot
+  model         = "gpt-5"
+  system_prompt = "Implement"
+  qc {
+    criteria                  = { quality = "ok" }
+    max_qc_negotiation_rounds = 3
+  }
+}
+`)
+	exported := compileTestPlan(t, rootDir)
+	node := nodeByAddress(t, exported, "worker.implement")
+	config := node.Config
+	configMap := config.AsValueMap()
+	qc := configMap["qc"]
+	qcMap := qc.AsValueMap()
+	delete(qcMap, "max_qc_negotiation_rounds")
+	configMap["qc"] = cty.ObjectVal(qcMap)
+	node.Config = cty.ObjectVal(configMap)
+
+	state := applyeval.RuntimeState{
+		Sources: map[string]applyeval.SourceRuntimeState{
+			"source.project": {CommitSHA: "1111111111111111111111111111111111111111"},
+		},
+	}
+	ctx, err := applyeval.BuildEvalContext(exported, state)
+	require.NoError(t, err)
+	cfg, err := applyeval.EvalReadyWorker(ctx, node, applyeval.WithPlan(exported))
+	require.NoError(t, err)
+	require.NotNil(t, cfg.QC)
+	require.Equal(t, workerspec.DefaultMaxQCNegotiationRounds, cfg.QC.MaxQCNegotiationRounds)
 }
 
 func TestApplyEvalPreservesNormalizedExternalSkillDirectoriesAcrossDeferredEval(t *testing.T) {

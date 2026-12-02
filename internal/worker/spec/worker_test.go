@@ -1628,6 +1628,46 @@ func TestQCNestedGatekeeperAndMaxReworksValidation(t *testing.T) {
 	}
 }
 
+func TestQCMaxQCNegotiationRoundsSchema(t *testing.T) {
+	decode := func(qcAttrs string) (*WorkerBlock, error) {
+		t.Helper()
+		return decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
+  qc {
+    criteria = { quality = "must pass" }
+    %s
+  }
+}`, validWorkerAttrs(), qcAttrs), nil)
+	}
+
+	defaults, err := decode("")
+	require.NoError(t, err)
+	require.Equal(t, DefaultMaxQCNegotiationRounds, defaults.WorkerConfig().QC.MaxQCNegotiationRounds)
+	require.Equal(t, 10, defaults.WorkerConfig().QC.MaxQCNegotiationRounds)
+
+	nullDefaults, err := decode("max_qc_negotiation_rounds = null")
+	require.NoError(t, err)
+	require.Equal(t, DefaultMaxQCNegotiationRounds, nullDefaults.WorkerConfig().QC.MaxQCNegotiationRounds)
+
+	zero, err := decode("max_qc_negotiation_rounds = 0")
+	require.NoError(t, err)
+	require.Equal(t, 0, zero.WorkerConfig().QC.MaxQCNegotiationRounds)
+
+	for _, tc := range []struct {
+		name string
+		expr string
+	}{
+		{name: "negative", expr: "max_qc_negotiation_rounds = -1"},
+		{name: "fractional", expr: "max_qc_negotiation_rounds = 1.5"},
+		{name: "string", expr: `max_qc_negotiation_rounds = "ten"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := decode(tc.expr)
+			require.Error(t, err)
+			require.ErrorContains(t, err, "qc max_qc_negotiation_rounds")
+		})
+	}
+}
+
 func TestDecodeWorkerWritablePathsExplicitEmptyAndBlankRejection(t *testing.T) {
 	explicitEmpty, err := decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
   writable_paths = []

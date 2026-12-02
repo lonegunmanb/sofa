@@ -1375,6 +1375,19 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 	if n, ok := readOptionalIntAttr(val, "max_qc_rounds"); ok {
 		maxRounds = n
 	}
+	maxNegotiationRounds := workerspec.DefaultMaxQCNegotiationRounds
+	if hasAttr(val, "max_qc_negotiation_rounds") {
+		n, set, err := optionalWholeIntVal(val.GetAttr("max_qc_negotiation_rounds"), scope+" qc max_qc_negotiation_rounds")
+		if err != nil {
+			return nil, err
+		}
+		if set {
+			if n < 0 {
+				return nil, fmt.Errorf("%s qc max_qc_negotiation_rounds must be non-negative", scope)
+			}
+			maxNegotiationRounds = n
+		}
+	}
 	maxGKReworks := workerspec.DefaultMaxGatekeeperReworks
 	maxGKReworksSet := false
 	if hasAttr(val, "max_gatekeeper_reworks") {
@@ -1431,6 +1444,7 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 		ReasoningEffort:         readStringAttr(val, "reasoning_effort"),
 		Permission:              readStringAttr(val, "permission"),
 		MaxQCRounds:             maxRounds,
+		MaxQCNegotiationRounds:  maxNegotiationRounds,
 		MaxGatekeeperReworks:    maxGKReworks,
 		MaxGatekeeperReworksSet: maxGKReworksSet,
 		Gatekeepers:             gatekeepers,

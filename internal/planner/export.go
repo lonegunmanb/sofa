@@ -802,6 +802,7 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 			"reasoning_effort":           cty.StringVal(cfg.QC.ReasoningEffort),
 			"permission":                 cty.StringVal(cfg.QC.Permission),
 			"max_qc_rounds":              cty.NumberIntVal(int64(cfg.QC.MaxQCRounds)),
+			"max_qc_negotiation_rounds":  cty.NumberIntVal(int64(cfg.QC.MaxQCNegotiationRounds)),
 			"max_gatekeeper_reworks":     cty.NumberIntVal(int64(cfg.QC.MaxGatekeeperReworks)),
 			"max_gatekeeper_reworks_set": cty.BoolVal(cfg.QC.MaxGatekeeperReworksSet),
 			"gatekeepers":                encodeGatekeepers(cfg.QC.Gatekeepers),
