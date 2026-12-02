@@ -223,6 +223,9 @@ func BuildEvalContext(planned *plan.Plan, state RuntimeState, opts ...EvalOption
 		case "action":
 			val = buildActionValue(node)
 			completed = true
+		case "trap":
+			val = buildTrapValue(node)
+			completed = true
 		default:
 			continue
 		}
@@ -237,7 +240,7 @@ func BuildEvalContext(planned *plan.Plan, state RuntimeState, opts ...EvalOption
 	for _, kind := range []string{
 		"source", "preserve", "sandbox", "harness", "model_provider",
 		"mcp_server", "go_tool", "external_tool", "worker", "dynamic_worker",
-		"merge", "module", "action",
+		"merge", "module", "action", "trap",
 	} {
 		merged := mergeKindValues(byKind[kind], indexedByKind[kind])
 		if len(merged) == 0 {
@@ -868,6 +871,62 @@ func buildActionValue(node plan.NodeSpec) cty.Value {
 		attrs["head_sha"] = cty.UnknownVal(cty.String)
 	}
 	return cty.ObjectVal(attrs)
+}
+
+// buildTrapValue publishes the plan-known description of a trap node by mirroring
+// trap/spec.TrapConfig.Value() exactly: golden's extra `id` is omitted (matching the
+// buildActionValue precedent) and `*_expr`/pass_on/reworks/options are never published.
+func buildTrapValue(node plan.NodeSpec) cty.Value {
+	trapType := readStringAttr(node.Config, "type")
+	if trapType == "" {
+		if addr, ok := parseNodeAddress(node.Address); ok {
+			trapType = addr.typeLabel
+		}
+	}
+	name := nodeSimpleName(node, readStringAttr(node.Config, "name"))
+	address := readStringAttr(node.Config, "address")
+	if address == "" {
+		address = node.Address
+	}
+	attrs := map[string]cty.Value{
+		"address": cty.StringVal(address),
+		"kind":    cty.StringVal("trap"),
+		"type":    cty.StringVal(trapType),
+		"name":    cty.StringVal(name),
+	}
+	switch trapType {
+	case "human":
+		attrs["outcome"] = cty.UnknownVal(cty.String)
+		attrs["feedback"] = cty.UnknownVal(cty.String)
+	case "timer":
+		attrs["completed_at"] = cty.UnknownVal(cty.String)
+	case "probe":
+		attrs["outcome"] = cty.UnknownVal(cty.String)
+		attrs["summary"] = cty.UnknownVal(cty.String)
+		attrs["payload"] = cty.DynamicVal
+	case "github_pr":
+		attrs["pr_number"] = readNumberAttrOrUnknown(node.Config, "pr_number")
+		attrs["outcome"] = cty.UnknownVal(cty.String)
+		attrs["state"] = cty.UnknownVal(cty.String)
+		attrs["merge_commit_sha"] = cty.UnknownVal(cty.String)
+		attrs["url"] = cty.UnknownVal(cty.String)
+		attrs["branch"] = cty.UnknownVal(cty.String)
+		attrs["commit_sha"] = cty.UnknownVal(cty.String)
+	}
+	return cty.ObjectVal(attrs)
+}
+
+// readNumberAttrOrUnknown returns the attribute value when present and not null
+// (known or unknown), otherwise an unknown number.
+func readNumberAttrOrUnknown(val cty.Value, attr string) cty.Value {
+	if !hasAttr(val, attr) {
+		return cty.UnknownVal(cty.Number)
+	}
+	raw, _ := val.GetAttr(attr).UnmarkDeep()
+	if raw == cty.NilVal || raw.IsNull() {
+		return cty.UnknownVal(cty.Number)
+	}
+	return raw
 }
 
 // dynamicWorkerElementAt returns the workers element at index, or cty.NilVal when the
