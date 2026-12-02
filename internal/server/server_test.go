@@ -1395,3 +1395,210 @@ worker "check" {
 		require.Len(t, backend.startCalls, 1)
 	})
 }
+
+func submitSofaplanRun(t *testing.T, srv *server.Server, runID string, planBytes []byte) (*http.Response, []byte) {
+	t.Helper()
+	ts := httptest.NewServer(srv.PublicHandler())
+	t.Cleanup(ts.Close)
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs?run_id="+runID, bytes.NewReader(planBytes))
+	require.NoError(t, err)
+	req.Header.Set("Authorization", testAuthHeader())
+	req.Header.Set("Content-Type", "application/octet-stream")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = resp.Body.Close() })
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp, body
+}
+
+func TestRuns_HostSandboxViaToolActionRequiresDevMode(t *testing.T) {
+	hostRootPlan := `
+source "repo" {
+  url    = "https://example.com/repo.git"
+  branch = "main"
+}
+sandbox "build" {
+  runtime = "podman"
+  image   = "alpine:latest"
+}
+sandbox "dev" {
+  runtime = "host"
+}
+model_provider "gemini" {
+  type     = "openai"
+  endpoint = "https://generativelanguage.googleapis.com"
+  api_key  = "literal-token"
+}
+harness "copilot" {}
+go_tool "list" {
+  description = "List"
+  source = <<-GO
+    import "context"
+    type Input struct{}
+    type Output string
+    func Invoke(context.Context, Input) (ToolResponse[Output], error) { return ToolResponse[Output]{Accepted: true}, nil }
+  GO
+}
+worker "step1" {
+  upstream      = source.repo
+  sandbox       = sandbox.build
+  model         = "gemini-2.5-pro"
+  system_prompt = "hi"
+}
+action "tool" "list" {
+  tool    = go_tool.list.id
+  sandbox = sandbox.dev
+}
+`
+	t.Run("non-dev rejects host sandbox referenced by a tool action with 422", func(t *testing.T) {
+		srv, backend, store := newTestServer(t, nil)
+		resp, body := submitSofaplanRun(t, srv, "run-host-action", buildTestSofaplanBytes(t, hostRootPlan))
+		require.Equal(t, http.StatusUnprocessableEntity, resp.StatusCode)
+		require.Contains(t, decodeErrorBody(t, body), `sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`)
+		require.Empty(t, backend.startCalls, "StartRun must NOT be called when the host sandbox guard rejects the plan")
+		_, statErr := store.Stat(context.Background(), "runs/run-host-action/plan/plan.sofaplan")
+		require.ErrorIs(t, statErr, blob.ErrNotFound)
+	})
+
+	t.Run("dev mode accepts host sandbox referenced by a tool action", func(t *testing.T) {
+		srv, backend, _ := newTestServer(t, func(c *server.Config) {
+			c.DevMode = true
+		})
+		resp, body := submitSofaplanRun(t, srv, "run-host-action-dev", buildTestSofaplanBytes(t, hostRootPlan))
+		require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+		require.Len(t, backend.startCalls, 1)
+	})
+}
+
+func TestRuns_HostSandboxViaToolActionInNestedModuleRequiresDevMode(t *testing.T) {
+	nestedHostPlanFiles := map[string]string{
+		"main.sofa.hcl": `
+source "repo" {
+  url    = "https://example.com/repo.git"
+  branch = "main"
+}
+sandbox "sb" {
+  runtime = "podman"
+  image   = "alpine:latest"
+}
+model_provider "gemini" {
+  type     = "openai"
+  endpoint = "https://generativelanguage.googleapis.com"
+  api_key  = "literal-token"
+}
+harness "copilot" {}
+worker "step1" {
+  upstream      = source.repo
+  sandbox       = sandbox.sb
+  model         = "gemini-2.5-pro"
+  system_prompt = "hi"
+}
+module "audit" {
+  source = "./modules/audit"
+}
+`,
+		"modules/audit/audit.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+sandbox "build_child" {
+  runtime = "podman"
+  image   = "alpine:latest"
+}
+sandbox "host_child" {
+  runtime = "host"
+}
+go_tool "list" {
+  description = "List"
+  source = <<-GO
+    import "context"
+    type Input struct{}
+    type Output string
+    func Invoke(context.Context, Input) (ToolResponse[Output], error) { return ToolResponse[Output]{Accepted: true}, nil }
+  GO
+}
+worker "check" {
+  upstream      = source.project
+  sandbox       = sandbox.build_child
+  model         = "gemini-2.5-pro"
+  system_prompt = "check"
+}
+action "tool" "list" {
+  tool    = go_tool.list.id
+  sandbox = sandbox.host_child
+}
+`,
+	}
+
+	srv, backend, _ := newTestServer(t, nil)
+	resp, body := submitSofaplanRun(t, srv, "run-host-action-nested", buildTestSofaplanBytesWithFiles(t, nestedHostPlanFiles))
+	require.Equal(t, http.StatusUnprocessableEntity, resp.StatusCode)
+	require.Contains(t, decodeErrorBody(t, body), `sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`)
+	require.Empty(t, backend.startCalls)
+}
+
+func TestPreflightCollectsToolActionEnvRefs(t *testing.T) {
+	actionPlan := `
+source "repo" {
+  url    = "https://example.com/repo.git"
+  branch = "main"
+}
+sandbox "sb" {
+  runtime = "podman"
+  image   = "alpine:latest"
+}
+harness "copilot" {}
+action "git_push" "push" {
+  env_refs = { GITHUB_TOKEN = "SOFA_TOKEN" }
+  config {
+    into = "release"
+  }
+}
+`
+	planBytes := buildTestSofaplanBytes(t, actionPlan)
+
+	t.Run("action env_refs are required host keys", func(t *testing.T) {
+		srv, backend, store := newTestServer(t, nil)
+		resp, body := submitSofaplanRun(t, srv, "run-action-preflight", planBytes)
+		require.Equal(t, http.StatusUnprocessableEntity, resp.StatusCode)
+		var errBody struct {
+			Error       string   `json:"error"`
+			MissingKeys []string `json:"missing_keys"`
+		}
+		require.NoError(t, json.Unmarshal(body, &errBody))
+		assert.Contains(t, errBody.MissingKeys, "SOFA_TOKEN")
+		assert.Empty(t, backend.startCalls, "StartRun must NOT be called when preflight fails")
+		_, statErr := store.Stat(context.Background(), "runs/run-action-preflight/plan/plan.sofaplan")
+		assert.ErrorIs(t, statErr, blob.ErrNotFound)
+	})
+
+	t.Run("supplying the action secret satisfies preflight", func(t *testing.T) {
+		srv, backend, _ := newTestServer(t, nil)
+		ts := httptest.NewServer(srv.PublicHandler())
+		t.Cleanup(ts.Close)
+
+		var mpBuf bytes.Buffer
+		mw := multipart.NewWriter(&mpBuf)
+		require.NoError(t, mw.WriteField("run_id", "run-action-preflight-ok"))
+		require.NoError(t, mw.WriteField("secrets", `{"SOFA_TOKEN":"secret-val"}`))
+		fw, err := mw.CreateFormFile("plan", "plan.sofaplan")
+		require.NoError(t, err)
+		_, err = fw.Write(planBytes)
+		require.NoError(t, err)
+		require.NoError(t, mw.Close())
+
+		req, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs", &mpBuf)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", testAuthHeader())
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+		require.Len(t, backend.startCalls, 1)
+	})
+}

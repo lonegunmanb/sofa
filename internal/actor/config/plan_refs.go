@@ -193,6 +193,8 @@ func (idx *planIndex) collectNodeRefs(entry indexedNode, dst map[string]struct{}
 		}
 	case "merge":
 		idx.collectSourceRefsForNode(entry, node.Config, dst)
+	case "action":
+		idx.collectActionRefs(entry, node.Config, dst)
 	case "module":
 		if node.Module != nil && node.Module.Plan != nil {
 			for _, childNode := range node.Module.Plan.Nodes() {
@@ -257,7 +259,9 @@ func (idx *planIndex) collectDeferredWorkersRefs(entry indexedNode, cfg cty.Valu
 }
 
 // referencedBlockAddress converts a static traversal such as harness.work_h.env_refs into
-// the block address harness.work_h, ignoring the leading for-expression iterator locals.
+// the block address harness.work_h. Two-label roots (action, trap) join both label segments,
+// e.g. action.github_pr.upsert_pr.url -> action.github_pr.upsert_pr. Steps after the block
+// address (indices or output attributes) are ignored.
 func referencedBlockAddress(traversal hcl.Traversal) (string, bool) {
 	if len(traversal) < 2 {
 		return "", false
@@ -271,6 +275,15 @@ func referencedBlockAddress(traversal hcl.Traversal) (string, bool) {
 		return "", false
 	}
 	switch root.Name {
+	case "action", "trap":
+		if len(traversal) < 3 {
+			return "", false
+		}
+		name, ok := traversal[2].(hcl.TraverseAttr)
+		if !ok {
+			return "", false
+		}
+		return root.Name + "." + attr.Name + "." + name.Name, true
 	case "source", "sandbox", "harness", "model_provider", "go_tool", "mcp_server", "external_tool", "worker", "merge", "dynamic_worker":
 		return root.Name + "." + attr.Name, true
 	}
@@ -287,6 +300,8 @@ func (idx *planIndex) collectReferencedBlockRefs(target indexedNode, dst map[str
 		}
 	case "merge":
 		idx.collectSourceRefsForNode(target, target.node.Config, dst)
+	case "action":
+		idx.collectActionRefs(target, target.node.Config, dst)
 	default:
 		extractResourceNodeRefs(target.node, dst)
 	}
@@ -354,6 +369,46 @@ func (idx *planIndex) collectWorkerRefs(entry indexedNode, workerCfg cty.Value, 
 				if target, exists := idx.resolveToolNode(entry, ts); exists {
 					extractResourceNodeRefs(target.node, dst)
 				}
+			}
+		}
+	}
+
+	// Fallback for minimal test plans where Config omits explicit resource references
+	// and wires dependencies directly via NodeSpec.Dependencies.
+	if !hasExplicitResourceCfg {
+		localMap := idx.byLocalInPlan[entry.modulePlan]
+		for _, depAddr := range entry.node.Dependencies {
+			if depEntry, ok := localMap[depAddr]; ok {
+				switch depEntry.node.Kind {
+				case "source", "model_provider", "harness", "mcp_server", "external_tool":
+					extractResourceNodeRefs(depEntry.node, dst)
+				}
+			}
+		}
+	}
+}
+
+// collectActionRefs surfaces every host env reference an action node needs: its own
+// env_refs, plus the resources it reaches through its sandbox and tool_id.
+func (idx *planIndex) collectActionRefs(entry indexedNode, actionCfg cty.Value, dst map[string]struct{}) {
+	hasExplicitResourceCfg := false
+
+	collectEnvRefsMapAttr(actionCfg, "env_refs", dst)
+
+	if sandboxObj, ok := ctyObjectAttr(actionCfg, "sandbox"); ok {
+		if addr, ok := ctyStringAttr(sandboxObj, "address"); ok {
+			hasExplicitResourceCfg = true
+			if target, exists := idx.resolveRefAddr(entry, addr); exists {
+				extractResourceNodeRefs(target.node, dst)
+			}
+		}
+	}
+
+	if toolID, ok := ctyStringAttr(actionCfg, "tool_id"); ok {
+		hasExplicitResourceCfg = true
+		if ts, ok := idx.lookupToolSpec(entry.modulePlan, toolID); ok {
+			if target, exists := idx.resolveToolNode(entry, ts); exists {
+				extractResourceNodeRefs(target.node, dst)
 			}
 		}
 	}
@@ -527,6 +582,8 @@ func extractResourceNodeRefs(node plan.NodeSpec, dst map[string]struct{}) {
 			collectEnvRefsMapAttr(stdioObj, "env_refs", dst)
 		}
 	case "external_tool":
+		collectEnvRefsMapAttr(cfg, "env_refs", dst)
+	case "action":
 		collectEnvRefsMapAttr(cfg, "env_refs", dst)
 	}
 }
