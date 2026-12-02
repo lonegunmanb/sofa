@@ -1453,3 +1453,48 @@ func TestNodeActor_DispatchSpecImportsAndProviderHeadersJSONRoundTrip(t *testing
 	unmarkedRoot, _ := normRoot.UnmarkDeep()
 	assert.Equal(t, "Bearer root-secret", unmarkedRoot.Index(cty.StringVal("Authorization")).AsString())
 }
+
+func TestNodeActor_RecordAfterStepsMirrorIsIdempotentReadModel(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-after-mirror"
+	nodeAddr := "worker.build"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	empty, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Empty(t, empty.AfterSteps)
+
+	first, err := rig.actor.RecordAfterSteps(ctx, &node.RecordAfterStepsReq{AfterSteps: []node.AfterStepRecord{
+		{Index: 0, Address: "action.tool.list", Kind: "action", Status: node.StatusRunning, Output: json.RawMessage(`{"files":["a"]}`)},
+		{Index: 1, Address: "action.git_push.main", Kind: "action", Status: node.StatusPending},
+	}})
+	require.NoError(t, err)
+	require.NotNil(t, first)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, state.AfterSteps, 2)
+	assert.Equal(t, "action.tool.list", state.AfterSteps[0].Address)
+	assert.Equal(t, node.StatusRunning, state.AfterSteps[0].Status)
+	assert.JSONEq(t, `{"files":["a"]}`, string(state.AfterSteps[0].Output))
+	assert.Equal(t, node.StatusPending, state.AfterSteps[1].Status)
+
+	// A second write replaces the slice outright: the mirror is a read model, not a log.
+	updated := []node.AfterStepRecord{
+		{Index: 0, Address: "action.tool.list", Kind: "action", Status: node.StatusSucceeded, Output: json.RawMessage(`{"files":["a"]}`), UpdatedBranch: "sofa/run-after-mirror/worker.build", UpdatedSHA: "sha-after"},
+	}
+	_, err = rig.actor.RecordAfterSteps(ctx, &node.RecordAfterStepsReq{AfterSteps: updated})
+	require.NoError(t, err)
+	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, state.AfterSteps, 1)
+	assert.Equal(t, node.StatusSucceeded, state.AfterSteps[0].Status)
+	assert.Equal(t, "sha-after", state.AfterSteps[0].UpdatedSHA)
+
+	// An empty write clears the mirror (rerun/epoch reset path).
+	_, err = rig.actor.RecordAfterSteps(ctx, &node.RecordAfterStepsReq{})
+	require.NoError(t, err)
+	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Empty(t, state.AfterSteps)
+}

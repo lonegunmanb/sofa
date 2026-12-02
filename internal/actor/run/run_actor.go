@@ -60,6 +60,7 @@ type RunOptions struct {
 	ReminderScheduler    ReminderScheduler
 	GitAdapter           git.Adapter
 	ProcessLister        ProcessLister
+	ActionDispatcher     WorkerActionDispatcher
 	WorkerCleaner        WorkerBundleCleaner
 	WorkerCleanupTimeout time.Duration
 	PubSubName           string
@@ -148,7 +149,13 @@ type nodeStateRecord struct {
 	FallbackAdvancing        *fallbackAdvanceGuard          `json:"fallback_advancing,omitempty"`
 	LastAckedEventEpoch      uint64                         `json:"last_acked_event_epoch,omitempty"`
 	LastAckedEventStatus     node.NodeStatus                `json:"last_acked_event_status,omitempty"`
-	ErrorMessage             string                         `json:"error_message,omitempty"`
+	AfterSteps               []AfterStepRecord              `json:"after_steps,omitempty"`
+	// AfterChainResolved latches the after chain evaluation of a host so an empty chain is
+	// not re-evaluated on every reconcile.
+	AfterChainResolved bool `json:"after_chain_resolved,omitempty"`
+	// AfterChainArmed marks a host whose own work finished, so its chain may dispatch.
+	AfterChainArmed bool   `json:"after_chain_armed,omitempty"`
+	ErrorMessage    string `json:"error_message,omitempty"`
 }
 
 type persistedRunState struct {
@@ -233,6 +240,9 @@ func NewRunActor(opts RunOptions) *RunActor {
 	}
 	if opts.ProcessLister == nil && opts.ClientProvider != nil {
 		opts.ProcessLister = NewDaprProcessLister(opts.ClientProvider)
+	}
+	if opts.ActionDispatcher == nil && opts.ClientProvider != nil {
+		opts.ActionDispatcher = NewDaprWorkerActionDispatcher(opts.ClientProvider)
 	}
 	if opts.WorkerCleaner == nil && opts.ClientProvider != nil {
 		opts.WorkerCleaner = NewDaprWorkerBundleCleaner(opts.ClientProvider)
@@ -746,6 +756,10 @@ func seedPlanNodesRecursive(st *persistedRunState, p *plan.Plan, modulePrefix st
 			if n.Kind == "module" && n.Module != nil && n.Module.Plan != nil {
 				seedPlanNodesRecursive(st, n.Module.Plan, canon)
 			}
+		case "action":
+			// action blocks are pure declarative resources (Stage 5 slice 050 §3.1): they never
+			// own a nodeStateRecord or a NodeActor and are only executed through the `after`
+			// chain of a worker/dynamic_worker/merge host.
 		}
 	}
 }
@@ -927,7 +941,8 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			return &ReconcileResp{RunID: st.RunID, Status: st.Status, ErrorCode: ErrCodeInvalidInput, ErrorMessage: err.Error()}, nil
 		}
 
-		if planResult.statusChanged || len(planResult.dispatches) > 0 || len(planResult.enqueues) > 0 || planResult.mutated {
+		if planResult.statusChanged || len(planResult.dispatches) > 0 || len(planResult.enqueues) > 0 ||
+			len(planResult.afterDispatches) > 0 || planResult.mutated {
 			if err := a.saveStateLocked(ctx, st); err != nil {
 				a.mu.Unlock()
 				return nil, err
@@ -1110,6 +1125,9 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 					if finalizeMergedTracksLocked(&cur) {
 						a.reconcileWake = true
 					}
+					if merged, seedErr := a.seedAfterChainsLocked(&cur, loaded); seedErr == nil && merged {
+						a.reconcileWake = true
+					}
 					if failedRun {
 						st = cur
 					}
@@ -1221,6 +1239,11 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			a.mu.Unlock()
 		}
 
+		// After chain steps run outside the actor turn; the callback re-enters Reconcile.
+		for _, act := range planResult.afterDispatches {
+			go a.dispatchAfterStep(ctx, act)
+		}
+
 		a.mu.Lock()
 		latest, latestOK, _ := a.loadStateLocked(ctx)
 		wake := a.reconcileWake || (latestOK && latest.Status == RunStatusRunning && planResult.mutated && len(planResult.dispatches) == 0 && len(planResult.enqueues) == 0)
@@ -1247,6 +1270,7 @@ type reconcilePlanResult struct {
 	enqueues         []enqueueMergeAction
 	reworkAdvances   []mergeReworkAdvanceAction
 	fallbackAdvances []fallbackAdvanceAction
+	afterDispatches  []afterStepDispatch
 	mutated          bool
 	statusChanged    bool
 }
@@ -1258,6 +1282,13 @@ func (a *RunActor) planReconcileActionsLocked(
 ) (reconcilePlanResult, error) {
 	var res reconcilePlanResult
 	rootPlan := loaded.Plan
+	// Resolve outstanding `after` chains first so hosts that just completed stay RUNNING and
+	// keep gating their downstream nodes in this very pass.
+	if seeded, err := a.seedAfterChainsLocked(st, loaded); err != nil {
+		return res, err
+	} else if seeded {
+		res.mutated = true
+	}
 	res.fallbackAdvances = collectFallbackAdvanceActions(st)
 	if len(res.fallbackAdvances) > 0 {
 		res.mutated = true
@@ -1266,6 +1297,11 @@ func (a *RunActor) planReconcileActionsLocked(
 	// Check for PAUSING -> PAUSED before scheduling any new work.
 	if st.ManualPaused || st.Status == RunStatusPausing {
 		if finalizeMergedTracksLocked(st) {
+			res.mutated = true
+		}
+		if seeded, err := a.seedAfterChainsLocked(st, loaded); err != nil {
+			return res, err
+		} else if seeded {
 			res.mutated = true
 		}
 		res.reworkAdvances = collectMergeReworkAdvanceLocked(st)
@@ -1297,6 +1333,15 @@ func (a *RunActor) planReconcileActionsLocked(
 	}
 
 	if err := a.reconcilePlanScopeLocked(ctx, st, loaded, rootPlan, nil, "", nil, &res); err != nil {
+		return res, err
+	}
+	// A merge can become SUCCEEDED during this pass; resolve its chain before the DAG gates run.
+	if seeded, err := a.seedAfterChainsLocked(st, loaded); err != nil {
+		return res, err
+	} else if seeded {
+		res.mutated = true
+	}
+	if err := a.planAfterStepDispatchesLocked(st, loaded, &res); err != nil {
 		return res, err
 	}
 
@@ -1454,6 +1499,11 @@ func (a *RunActor) reconcilePlanScopeLocked(
 							CurrentEpoch:      1,
 						}
 					}
+					// Capture the instance `after` chain while the bound workers value is
+					// still in scope; it is armed once the instance completes.
+					if seedErr := seedExpandedInstanceChainLocked(evalCtx, n, k, st.Nodes[instCanon]); seedErr != nil {
+						return seedErr
+					}
 				}
 				rec.DynamicKeys = keys
 				if len(keys) == 0 {
@@ -1543,6 +1593,9 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				activeInDyn++
 				res.mutated = true
 			}
+
+		case "action":
+			// Declarative only: no top-level dispatch, see seedPlanNodesRecursive.
 
 		case "merge":
 			rec := ensureNodeRecord(st, n, modulePrefix)
@@ -1673,8 +1726,10 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	if rec.SourcesKnown && len(rec.ExpectedSources) == 0 {
 		rec.CommitSHA = rec.BaseSHA
 		rec.LatestTargetSHA = rec.BaseSHA
-		rec.Status = node.StatusSucceeded
-		res.mutated = true
+		if !hasIncompleteAfterChain(rec) {
+			rec.Status = node.StatusSucceeded
+			res.mutated = true
+		}
 		return nil
 	}
 
@@ -1766,7 +1821,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 				break
 			}
 		}
-		if allMerged {
+		if allMerged && !hasIncompleteAfterChain(rec) {
 			rec.Status = node.StatusSucceeded
 			if rec.CommitSHA == "" {
 				rec.CommitSHA = rec.LatestTargetSHA
@@ -2022,6 +2077,11 @@ func finalizeMergedTracksLocked(st *persistedRunState) bool {
 			}
 		}
 		if merged >= len(rec.ExpectedSources) && !active && rec.Status != node.StatusSucceeded {
+			if hasIncompleteAfterChain(rec) {
+				// The chain is still running: the host must stay RUNNING so downstream nodes
+				// and streaming merges cannot read it early.
+				continue
+			}
 			rec.Status = node.StatusSucceeded
 			if rec.CommitSHA == "" {
 				rec.CommitSHA = rec.LatestTargetSHA
@@ -2388,6 +2448,16 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 					st.PublishedArtifacts[art.ID] = art
 				}
 			}
+		}
+		if hasChain, chainErr := a.resolveAfterChainLocked(&st, loaded, rec); chainErr != nil {
+			rec.Status = node.StatusFailed
+			rec.ErrorMessage = chainErr.Error()
+			st.Status = RunStatusFailed
+			st.ErrorMessage = fmt.Sprintf("node %s after chain: %s", notice.NodeAddr, chainErr.Error())
+			break
+		} else if hasChain {
+			// The host keeps the slot (RUNNING) until every after step succeeds.
+			rec.Status = node.StatusRunning
 		}
 		if rec.ParentDynamicAddr != "" {
 			if dynRec := st.Nodes[rec.ParentDynamicAddr]; dynRec != nil {
@@ -3217,6 +3287,11 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 	st.Status = RunStatusRunning
 	st.ErrorMessage = ""
 	for _, rec := range st.Nodes {
+		for i := range rec.AfterSteps {
+			if rec.AfterSteps[i].Status == node.StatusRunning || rec.AfterSteps[i].Status == node.StatusQueuedSlot {
+				rec.AfterSteps[i].Status = node.StatusPending
+			}
+		}
 		if rec.Status == node.StatusPaused || rec.Status == node.StatusFailed {
 			rec.Status = node.StatusPending
 			rec.ErrorMessage = ""
@@ -3375,6 +3450,7 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		if rErr == nil && resp != nil {
 			a.updateNodeEpochFromRPC(ctx, addr, resp.Epoch, node.StatusPending)
 		}
+		a.clearAfterStepsMirror(ctx, st, addr)
 	}
 
 	if a.opts.ReminderScheduler != nil && a.ID() != "" {
@@ -3626,6 +3702,7 @@ func (a *RunActor) GetRunState(ctx context.Context, _ *GetRunStateReq) (*GetRunS
 			Artifacts:              slices.Clone(rec.Artifacts),
 			MergedIntoSharedBranch: rec.MergedIntoSharedBranch,
 			DynamicKeys:            slices.Clone(rec.DynamicKeys),
+			AfterSteps:             slices.Clone(rec.AfterSteps),
 			ErrorMessage:           rec.ErrorMessage,
 		})
 	}
@@ -3729,7 +3806,11 @@ func (a *RunActor) updateNodeEpochFromRPC(ctx context.Context, canonAddr string,
 			rec.CurrentEpoch = epoch
 		}
 		if status != "" {
-			rec.Status = status
+			// The RunActor owns host completion: a NodeActor echo must never promote a host
+			// whose `after` chain still has outstanding steps.
+			if status != node.StatusSucceeded || !hasIncompleteAfterChain(rec) {
+				rec.Status = status
+			}
 		}
 		_ = a.saveStateLocked(ctx, cur)
 	}
@@ -4265,7 +4346,9 @@ func areLocalDepsSucceeded(
 
 func isLocalDepSucceeded(st *persistedRunState, depNode plan.NodeSpec, modulePrefix string) bool {
 	switch depNode.Kind {
-	case "source", "sandbox", "harness", "model_provider", "mcp_server", "go_tool", "external_tool", "preserve":
+	// `action` blocks are pure declarative resources: they never own a node record, so a
+	// dependency on one is always satisfied (Stage 5 slice 050 §3.1).
+	case "source", "sandbox", "harness", "model_provider", "mcp_server", "go_tool", "external_tool", "preserve", "action":
 		return true
 	default:
 		rec := st.Nodes[canonicalForNode(depNode, modulePrefix)]
@@ -4293,6 +4376,8 @@ func areModuleChildrenSucceeded(st *persistedRunState, childPlan *plan.Plan, mod
 func allDAGNodesSucceeded(st *persistedRunState) bool {
 	for _, rec := range st.Nodes {
 		switch rec.Kind {
+		// `action` is deliberately absent: a declarative action block cannot block a Run from
+		// reaching RunStatusSucceeded (Stage 5 slice 050 §3.1).
 		case "worker", "dynamic_worker", "merge", "module":
 			if rec.Status != node.StatusSucceeded {
 				return false
@@ -4304,9 +4389,15 @@ func allDAGNodesSucceeded(st *persistedRunState) bool {
 
 func hasInFlightExecution(st *persistedRunState) bool {
 	for _, rec := range st.Nodes {
+		if hasActiveAfterStep(rec) {
+			return true
+		}
 		switch rec.Kind {
 		case "worker":
-			if isNodeSlotActive(rec.Status) {
+			// A host whose worker execution finished and is only RUNNING because its after
+			// chain is incomplete is not executing worker work any more; the chain steps
+			// themselves are covered by hasActiveAfterStep above.
+			if isNodeSlotActive(rec.Status) && !hasIncompleteAfterChain(rec) {
 				return true
 			}
 		case "merge":
@@ -4506,6 +4597,9 @@ func clearBasePair(rec *nodeStateRecord) {
 func resetMergeRecordForCascade(rec *nodeStateRecord) {
 	rec.MergeEpoch++
 	rec.Status = node.StatusPending
+	rec.AfterSteps = nil
+	rec.AfterChainResolved = false
+	rec.AfterChainArmed = false
 	clearBasePair(rec)
 	rec.CommitSHA = ""
 	rec.LatestTargetSHA = ""
@@ -4530,6 +4624,8 @@ func resetDynamicParentForCascade(st *persistedRunState, dynRec *nodeStateRecord
 	dynRec.DynamicExpanded = false
 	dynRec.DynamicKeys = nil
 	dynRec.DynamicElements = nil
+	dynRec.AfterSteps = nil
+	dynRec.AfterChainResolved = false
 	dynRec.ErrorMessage = ""
 }
 
@@ -4542,6 +4638,9 @@ func resetModuleRecordForCascade(rec *nodeStateRecord) {
 
 func resetWorkerRecordForCascade(rec *nodeStateRecord, clearBase bool) {
 	rec.Status = node.StatusPending
+	rec.AfterSteps = nil
+	rec.AfterChainResolved = false
+	rec.AfterChainArmed = false
 	if clearBase {
 		clearBasePair(rec)
 	}

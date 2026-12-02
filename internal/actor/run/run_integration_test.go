@@ -3,6 +3,7 @@
 package run_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -108,6 +110,13 @@ func runGitCLI(t *testing.T, dir string, args ...string) string {
 	out, err := cmd.CombinedOutput()
 	require.NoError(t, err, "git %v failed: %s", args, string(out))
 	return strings.TrimSpace(string(out))
+}
+
+// itBareRevParse resolves a ref inside a bare repository. Recent git releases default
+// safe.bareRepository to "explicit", which rejects implicit -C/bare-dir invocations.
+func itBareRevParse(t *testing.T, bareDir, ref string) string {
+	t.Helper()
+	return runGitCLI(t, bareDir, "-c", "safe.bareRepository=all", "rev-parse", "--verify", ref)
 }
 
 func initBareRepoForRunIT(t *testing.T) (string, string) {
@@ -740,4 +749,585 @@ output "final_branch" {
 	w2Srv.stop(t)
 	require.NoError(t, mgrCP2.Stop(ctx))
 	cpSrv2.stop(t)
+}
+
+// itDaprRuntimeAvailable reports whether a daprd binary the actor host manager can start
+// exists, so the after-chain cases can skip instead of failing on a runner without Dapr.
+func itDaprRuntimeAvailable() bool {
+	if _, err := exec.LookPath("daprd"); err == nil {
+		return true
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	bin := "daprd"
+	if goruntime.GOOS == "windows" {
+		bin = "daprd.exe"
+	}
+	_, statErr := os.Stat(filepath.Join(home, ".dapr", "bin", bin))
+	return statErr == nil
+}
+
+// requireAfterChainITRuntime skips when a real Dapr sidecar or the git CLI is unavailable.
+func requireAfterChainITRuntime(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git is required for the after-chain integration boundary")
+	}
+	if !itDaprRuntimeAvailable() {
+		t.Skip("daprd is required for the after-chain integration boundary; install Dapr or skip")
+	}
+}
+
+// itDaprTokenMiddleware enforces the manager-issued daprd app-API token on every callback of
+// the control plane app, which lets the go-sdk service answer /dapr/config itself so its actors
+// register with placement.
+func itDaprTokenMiddleware(tok *atomic.Value) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			want, _ := tok.Load().(string)
+			if want == "" || r.Header.Get(common.APITokenKey) != want {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// itWorkerTokenMiddleware enforces the app-API token and reports zero actor entities, because a
+// worker app only serves daemon routes.
+func itWorkerTokenMiddleware(tok *atomic.Value) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			want, _ := tok.Load().(string)
+			if want == "" || r.Header.Get(common.APITokenKey) != want {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if r.URL.Path == "/dapr/config" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"entities":[]}`))
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// itAfterChainEnv is one real control plane + one real worker daemon + one real bare git
+// remote, wired through real daprd sidecars so the after-chain dispatch/callback path runs
+// across the production HTTP actor boundary instead of Tier-1 fakes.
+type itAfterChainEnv struct {
+	runID     string
+	bareDir   string
+	runClient run.RunClient
+	cpClient  daprclient.Client
+}
+
+// startAfterChainITEnv boots the whole stack for one HCL document. hook, when non-nil, runs
+// for every real `execute_action` invocation before the daemon handles it, which lets a test
+// deterministically observe/block the in-flight after step without faking the boundary.
+func startAfterChainITEnv(
+	t *testing.T,
+	ctx context.Context,
+	runID string,
+	hclBody string,
+	bareDir string,
+	hook func(daemon.ExecuteActionRequest),
+) *itAfterChainEnv {
+	t.Helper()
+
+	rootDir := t.TempDir()
+	cpStateDir := filepath.Join(rootDir, "cp-state")
+	nrDBPath := filepath.Join(rootDir, "nameresolution.db")
+	blobStore, err := blob.NewLocalStore(filepath.Join(rootDir, "blobs"))
+	require.NoError(t, err)
+
+	configDir := filepath.Join(rootDir, "hcl-cfg")
+	require.NoError(t, os.MkdirAll(configDir, 0o755))
+	require.NoError(t, os.WriteFile(
+		filepath.Join(configDir, "main.sofa.hcl"),
+		[]byte(strings.TrimLeft(hclBody, "\n")),
+		0o600,
+	))
+
+	loadedCtx, diags, err := appcfg.LoadDirectoryContext(ctx, configDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{
+		Context:    ctx,
+		Directory:  configDir,
+		BundlePath: "config",
+	})
+	require.NoError(t, cfg.Init(loadedCtx.Blocks))
+	require.NoError(t, cfg.RunPlan())
+	planned, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+
+	archivePath := filepath.Join(rootDir, "plan.sofaplan")
+	require.NoError(t, plan.SaveArchive(archivePath, planned, plan.ArchiveSource{ConfigDir: configDir}))
+	pf, err := os.Open(archivePath)
+	require.NoError(t, err)
+	meta, err := blobStore.Put(ctx, fmt.Sprintf("runs/%s/plan/plan.sofaplan", runID), pf, "")
+	require.NoError(t, pf.Close())
+	require.NoError(t, err)
+
+	var cpClientRef atomic.Pointer[daprclient.Client]
+	cpClientProvider := func() daprclient.Client {
+		if c := cpClientRef.Load(); c != nil {
+			return *c
+		}
+		return nil
+	}
+
+	// ---- Control plane: real Config/Registry/Node/Merge/Operator/Run actors ----
+	cpPort := reserveITPort(t)
+	var cpTok atomic.Value
+	cpTok.Store("")
+	cpRouter := chi.NewRouter()
+	cpRouter.Use(itDaprTokenMiddleware(&cpTok))
+	cpSvc := daprhttp.NewServiceWithMux(fmt.Sprintf("127.0.0.1:%d", cpPort), cpRouter)
+	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+		return actorcfg.NewConfigActor(cpClientProvider)
+	})
+	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+		return registry.NewProcessRegistryActor(registry.Options{
+			ClientProvider: cpClientProvider,
+			SuspectTimeout: 500 * time.Millisecond,
+			ProbeInterval:  150 * time.Millisecond,
+			DeadThreshold:  1,
+			PingTimeout:    200 * time.Millisecond,
+		})
+	})
+	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+		return node.NewNodeActor(node.Options{
+			ClientProvider:    cpClientProvider,
+			SlotRetryInterval: 150 * time.Millisecond,
+		})
+	})
+	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+		return merge.NewMergeActor(merge.Options{
+			ClientProvider:    cpClientProvider,
+			SlotRetryInterval: 150 * time.Millisecond,
+		})
+	})
+	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+		return run.NewOperatorActor(run.OperatorOptions{ClientProvider: cpClientProvider})
+	})
+	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+		return run.NewRunActor(run.RunOptions{
+			ClientProvider:    cpClientProvider,
+			BlobStore:         blobStore,
+			BundleCacheRoot:   filepath.Join(rootDir, "bundle-cache"),
+			ReconcileInterval: 300 * time.Millisecond,
+		})
+	})
+	cpSrv := &itHTTPServer{port: cpPort, svc: cpSvc, errCh: make(chan error, 1)}
+	startITHTTPService(t, cpSrv)
+
+	cpMgr, err := daprhost.NewManager(daprhost.Options{
+		StateDir:             cpStateDir,
+		AppID:                "sofa-cp-after-chain-it",
+		AppPort:              cpPort,
+		NameResolutionDBPath: nrDBPath,
+	})
+	require.NoError(t, err)
+	cpTok.Store(cpMgr.AppAPIToken())
+	cpClient, err := cpMgr.Start(ctx)
+	require.NoError(t, err)
+	cpClientRef.Store(&cpClient)
+	t.Cleanup(func() {
+		_ = cpMgr.Stop(context.Background())
+		cpSrv.stop(t)
+	})
+
+	// ---- Worker app: real daemon handlers, optionally fronted by the observation hook ----
+	workerAppID := "sofa-worker-after-chain-it"
+	wPort := reserveITPort(t)
+	var wTok atomic.Value
+	wTok.Store("")
+	wRouter := chi.NewRouter()
+	wRouter.Use(itWorkerTokenMiddleware(&wTok))
+	if hook != nil {
+		wRouter.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/execute_action" {
+					next.ServeHTTP(w, r)
+					return
+				}
+				raw, readErr := io.ReadAll(r.Body)
+				if readErr != nil {
+					http.Error(w, "read execute_action body: "+readErr.Error(), http.StatusInternalServerError)
+					return
+				}
+				var actionReq daemon.ExecuteActionRequest
+				if unmarshalErr := json.Unmarshal(raw, &actionReq); unmarshalErr != nil {
+					http.Error(w, "decode execute_action body: "+unmarshalErr.Error(), http.StatusBadRequest)
+					return
+				}
+				hook(actionReq)
+				r.Body = io.NopCloser(bytes.NewReader(raw))
+				next.ServeHTTP(w, r)
+			})
+		})
+	}
+	wSvc := daprhttp.NewServiceWithMux(fmt.Sprintf("127.0.0.1:%d", wPort), wRouter)
+	wSrv := &itHTTPServer{port: wPort, svc: wSvc, errCh: make(chan error, 1)}
+	startITHTTPService(t, wSrv)
+
+	wMgr, err := daprhost.NewManager(daprhost.Options{
+		StateDir:              filepath.Join(rootDir, "worker-state"),
+		AppID:                 workerAppID,
+		AppPort:               wPort,
+		ExternalSchedulerAddr: cpMgr.SchedulerAddress(),
+		NameResolutionDBPath:  nrDBPath,
+	})
+	require.NoError(t, err)
+	wTok.Store(wMgr.AppAPIToken())
+	wClient, err := wMgr.Start(ctx)
+	require.NoError(t, err)
+
+	wd, err := daemon.New(daemon.Options{
+		ProcessID:         "proc-after-chain-it",
+		AppID:             workerAppID,
+		FixedAppID:        workerAppID,
+		MaxConcurrency:    2,
+		Arch:              "linux/amd64",
+		Registry:          daemon.NewDaprRegistryClient(wClient),
+		PubSub:            daemon.NewDaprPubSubPublisher(wClient),
+		BlobStore:         blobStore,
+		GitAdapter:        git.NewCLIAdapter(git.CLIAdapterOptions{}),
+		SandboxEngine:     &itSandboxEngine{},
+		NodeReporter:      &itNodeOutcomeReporter{client: wClient},
+		MergeReporter:     &itMergeResultReporter{client: wClient},
+		HeartbeatInterval: 150 * time.Millisecond,
+		TempDir:           filepath.Join(rootDir, "worker-tmp"),
+		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(wClient, req.RunID, req.NodeAddr, req.Epoch)
+			if cpErr != nil {
+				return runner.WorkerRunnerDeps{}, cpErr
+			}
+			return runner.WorkerRunnerDeps{
+				ControlPlane:  remoteCP,
+				GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
+				BlobStore:     blobStore,
+				SandboxEngine: &itSandboxEngine{},
+				SessionLauncher: itSessionLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
+					wsDir := launchReq.MountLayout.HostWorkspaceDir
+					opener := &itFakeOpener{
+						onOpen: func(sessionCfg harnessruntime.SessionConfig) harnessruntime.Session {
+							return &itFakeSession{
+								id:  fmt.Sprintf("it-%s-e%d", req.NodeAddr, req.Epoch),
+								cfg: sessionCfg,
+								onTurn: func(_ string, scfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+									require.NoError(t, os.WriteFile(
+										filepath.Join(wsDir, "allowed", "after_chain.txt"),
+										[]byte("after-chain\n"),
+										0o644,
+									))
+									invokeITToolJSON(t, scfg, session.ToolSofaCompleteWork, map[string]string{"summary": "done"})
+									return harnessruntime.TurnSummary{}, nil
+								},
+							}
+						},
+					}
+					return &itSessionHandle{opener: opener}, nil
+				}),
+			}, nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, wd.RegisterHandlers(wSvc))
+	require.NoError(t, wd.Start(ctx))
+	t.Cleanup(func() {
+		_ = wd.Stop(context.Background())
+		_ = wMgr.Stop(context.Background())
+		wSrv.stop(t)
+	})
+
+	runClient, err := run.NewDaprRunClient(runID, cpClient)
+	require.NoError(t, err)
+	startResp, err := runClient.StartRun(ctx, &run.StartRunReq{
+		RunID:        runID,
+		Namespace:    "default",
+		PlanBlobKey:  meta.Key,
+		PlanSHA256:   meta.SHA256,
+		RequiredArch: "linux/amd64",
+	})
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted)
+
+	return &itAfterChainEnv{runID: runID, bareDir: bareDir, runClient: runClient, cpClient: cpClient}
+}
+
+// itAfterChainHostSummary returns the RunActor-owned record for one canonical host address.
+func itAfterChainHostSummary(t *testing.T, env *itAfterChainEnv, canon string) run.NodeRunSummary {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	state, err := env.runClient.GetRunState(ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	for _, summary := range state.Nodes {
+		if summary.CanonicalAddress == canon {
+			return summary
+		}
+	}
+	t.Fatalf("node %q missing from run state %+v", canon, state.Nodes)
+	return run.NodeRunSummary{}
+}
+
+// TestIntegration_AfterChain_WorkerGitPushCompletes drives a real worker through a real
+// `git_push` after step: the RunActor dispatches `execute_action` to the healthy worker over
+// daprd, the worker daemon pushes into the bare remote, the callback lands back in the
+// RunActor, and the host adopts the pushed branch/SHA before the run may reach SUCCEEDED.
+func TestIntegration_AfterChain_WorkerGitPushCompletes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	requireAfterChainITRuntime(t)
+	runID := "run-it-050b-git-push"
+	// The bare path is only known after the remote exists, so the helper receives the HCL
+	// with a placeholder that initBareRepoForRunIT's directory is substituted into here.
+	hclBody := `
+source "project" {
+  url    = %q
+  branch = "main"
+}
+
+sandbox "local_env" {
+  runtime = "podman"
+  image   = "alpine:latest"
+  network = "bridge"
+}
+
+harness "copilot" {}
+
+action "git_push" "release" {
+  config {
+    from = caller
+    into = source.project
+    ref  = "after-chain/release"
+  }
+}
+
+worker "step1" {
+  upstream       = source.project
+  model          = "fake-model"
+  system_prompt  = "After chain host"
+  writable_paths = ["allowed/**"]
+  after          = [action.git_push.release]
+}
+
+output "pushed_branch" {
+  value = worker.step1.work_branch
+}
+
+output "pushed_sha" {
+  value = worker.step1.commit_sha
+}
+`
+
+	env := startAfterChainITEnvWithRepoURL(t, ctx, runID, hclBody, nil)
+
+	var finalState *run.GetRunStateResp
+	require.Eventually(t, func() bool {
+		state, err := env.runClient.GetRunState(ctx, &run.GetRunStateReq{})
+		if err != nil || state == nil {
+			return false
+		}
+		finalState = state
+		return state.Status == run.RunStatusSucceeded
+	}, 60*time.Second, 250*time.Millisecond,
+		"worker %q never finished its after chain", "worker.step1")
+
+	host := itAfterChainHostSummary(t, env, "worker.step1")
+	require.Len(t, host.AfterSteps, 1, "the after chain must be persisted on the host record")
+	step := host.AfterSteps[0]
+	assert.Equal(t, 0, step.Index)
+	assert.Equal(t, "action.git_push.release", step.Address)
+	assert.Equal(t, node.StatusSucceeded, step.Status)
+	assert.Equal(t, "after-chain/release", step.UpdatedBranch)
+	assert.NotEmpty(t, step.UpdatedSHA)
+	require.NotNil(t, step.Output, "a successful step must persist its evaluated output")
+	assert.Equal(t, node.StatusSucceeded, host.Status)
+	assert.Equal(t, "after-chain/release", host.WorkBranch)
+	assert.Equal(t, step.UpdatedSHA, host.CommitSHA)
+
+	// The push really landed in the bare remote at the host's adopted commit.
+	pushedSHA := itBareRevParse(t, env.bareDir, "refs/heads/after-chain/release")
+	assert.Equal(t, step.UpdatedSHA, pushedSHA)
+	workerBranchSHA := itBareRevParse(t, env.bareDir, "refs/heads/"+git.WorkBranchName(runID, "worker.step1"))
+	assert.Equal(t, workerBranchSHA, pushedSHA, "git_push must publish the worker's own commit")
+
+	// Downstream evaluation only observes the host after the chain promoted it.
+	pushedBranchOut, ok := finalState.Outputs["pushed_branch"]
+	require.True(t, ok)
+	branchVal, err := pushedBranchOut.DecodeValue()
+	require.NoError(t, err)
+	assert.Equal(t, "after-chain/release", branchVal.AsString())
+
+	// `action` blocks stay declarative: no RunActor node record and no NodeActor entity.
+	for _, summary := range finalState.Nodes {
+		assert.False(t, strings.HasPrefix(summary.CanonicalAddress, "action."),
+			"action blocks must never become run nodes, found %q", summary.CanonicalAddress)
+	}
+
+	// The read-model mirror on the worker's NodeActor reflects the authoritative chain.
+	nodeActorID, err := node.EncodeNodeActorID(runID, "worker.step1")
+	require.NoError(t, err)
+	nodeState, err := node.NewClientStub(nodeActorID, env.cpClient).GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, nodeState.AfterSteps, 1, "the NodeActor read model must mirror after_steps")
+	assert.Equal(t, "action.git_push.release", nodeState.AfterSteps[0].Address)
+	assert.Equal(t, node.StatusSucceeded, nodeState.AfterSteps[0].Status)
+	assert.Equal(t, "after-chain/release", nodeState.AfterSteps[0].UpdatedBranch)
+}
+
+// TestIntegration_AfterChain_PauseResume pauses a run while a real after step is executing
+// across the daprd boundary, then resumes and proves the remaining step is dispatched exactly
+// once. The delaying hook only parks the app-side handler; every hop in between (RunActor ->
+// daprd -> worker app -> daemon -> git -> callback) stays real.
+func TestIntegration_AfterChain_PauseResume(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	requireAfterChainITRuntime(t)
+	runID := "run-it-050b-pause-resume"
+	hclBody := `
+source "project" {
+  url    = %q
+  branch = "main"
+}
+
+sandbox "local_env" {
+  runtime = "podman"
+  image   = "alpine:latest"
+  network = "bridge"
+}
+
+harness "copilot" {}
+
+action "git_push" "first" {
+  config {
+    from = caller
+    into = source.project
+    ref  = "after-chain/first"
+  }
+}
+
+action "git_push" "second" {
+  config {
+    from = caller
+    into = source.project
+    ref  = "after-chain/second"
+  }
+}
+
+worker "step1" {
+  upstream       = source.project
+  model          = "fake-model"
+  system_prompt  = "Pause/resume host"
+  writable_paths = ["allowed/**"]
+  after          = [action.git_push.first, action.git_push.second]
+}
+`
+
+	firstStarted := make(chan struct{})
+	release := make(chan struct{})
+	var firstOnce sync.Once
+	var invocationMu sync.Mutex
+	var stepOrder []int
+
+	hook := func(req daemon.ExecuteActionRequest) {
+		invocationMu.Lock()
+		stepOrder = append(stepOrder, req.StepIndex)
+		invocationMu.Unlock()
+		if req.StepIndex != 0 {
+			return
+		}
+		firstOnce.Do(func() { close(firstStarted) })
+		<-release
+	}
+
+	env := startAfterChainITEnvWithRepoURL(t, ctx, runID, hclBody, hook)
+
+	select {
+	case <-firstStarted:
+	case <-ctx.Done():
+		t.Fatalf("first after step was never dispatched across daprd")
+	}
+
+	pauseResp, err := env.runClient.PauseRun(ctx, &run.PauseRunReq{Mode: "planned", Reason: "integration"})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusPausing, pauseResp.Status,
+		"an in-flight after step must hold the run in PAUSING")
+
+	close(release)
+
+	var pausedWhileCompleted atomic.Bool
+	require.Eventually(t, func() bool {
+		state, err := env.runClient.GetRunState(ctx, &run.GetRunStateReq{})
+		if err != nil || state == nil {
+			return false
+		}
+		if state.Status == run.RunStatusSucceeded {
+			pausedWhileCompleted.Store(true)
+			return false
+		}
+		return state.Status == run.RunStatusPaused
+	}, 30*time.Second, 100*time.Millisecond, "the settled callback must park the run in PAUSED")
+	assert.False(t, pausedWhileCompleted.Load(), "a paused run must not complete")
+
+	pausedHost := itAfterChainHostSummary(t, env, "worker.step1")
+	require.Len(t, pausedHost.AfterSteps, 2)
+	assert.Equal(t, node.StatusSucceeded, pausedHost.AfterSteps[0].Status,
+		"a completed step must survive the pause")
+	assert.Equal(t, node.StatusPending, pausedHost.AfterSteps[1].Status,
+		"the not-yet-dispatched step must stay PENDING")
+
+	// No new step may be dispatched while the run is parked.
+	assert.NotEmpty(t, itBareRevParse(t, env.bareDir, "refs/heads/after-chain/first"))
+	missing := exec.Command("git", "rev-parse", "--verify", "refs/heads/after-chain/second")
+	missing.Dir = env.bareDir
+	missing.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+	assert.Error(t, missing.Run(), "the second step must not run while the run is paused")
+
+	resumeResp, err := env.runClient.ResumeRun(ctx, &run.ResumeRunReq{})
+	require.NoError(t, err)
+	assert.True(t, resumeResp.Resumed)
+
+	require.Eventually(t, func() bool {
+		state, err := env.runClient.GetRunState(ctx, &run.GetRunStateReq{})
+		return err == nil && state != nil && state.Status == run.RunStatusSucceeded
+	}, 60*time.Second, 250*time.Millisecond, "resumed run never completed its remaining after step")
+
+	resumedHost := itAfterChainHostSummary(t, env, "worker.step1")
+	require.Len(t, resumedHost.AfterSteps, 2)
+	assert.Equal(t, node.StatusSucceeded, resumedHost.AfterSteps[0].Status)
+	assert.Equal(t, node.StatusSucceeded, resumedHost.AfterSteps[1].Status)
+	assert.Equal(t, "after-chain/second", resumedHost.WorkBranch,
+		"the last non-empty (branch, sha) pair must win")
+	assert.Equal(t, itBareRevParse(t, env.bareDir, "refs/heads/after-chain/second"), resumedHost.CommitSHA)
+
+	invocationMu.Lock()
+	defer invocationMu.Unlock()
+	assert.Equal(t, []int{0, 1}, stepOrder, "each after step must be invoked exactly once, in order")
+}
+
+// startAfterChainITEnvWithRepoURL creates the bare remote first and then starts the stack, so
+// the HCL document can interpolate the real repository path into `source`.
+func startAfterChainITEnvWithRepoURL(
+	t *testing.T,
+	ctx context.Context,
+	runID string,
+	hclTemplate string,
+	hook func(daemon.ExecuteActionRequest),
+) *itAfterChainEnv {
+	t.Helper()
+	bareDir, _ := initBareRepoForRunIT(t)
+	return startAfterChainITEnv(t, ctx, runID, fmt.Sprintf(hclTemplate, bareDir), bareDir, hook)
 }

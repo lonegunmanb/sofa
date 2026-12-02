@@ -168,6 +168,7 @@ type fakeNodeRecord struct {
 	advanceCalls []node.AdvanceForReworkReq
 	resetCalls   []node.ResetForRerunReq
 	cards        []node.DecisionCard
+	afterSteps   []node.AfterStepRecord
 }
 
 type fakeNodeController struct {
@@ -288,6 +289,22 @@ func (f *fakeNodeController) GetNodeState(_ context.Context, runID, canonicalNod
 	}, nil
 }
 
+func (f *fakeNodeController) RecordAfterSteps(_ context.Context, runID, canonicalNodeAddr string, req *node.RecordAfterStepsReq) (*node.RecordAfterStepsResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec := f.getOrInit(runID, canonicalNodeAddr)
+	rec.afterSteps = slices.Clone(req.AfterSteps)
+	return &node.RecordAfterStepsResp{Recorded: len(rec.afterSteps), Status: rec.status}, nil
+}
+
+// afterStepsMirror returns the read-model mirror recorded for one node.
+func (f *fakeNodeController) afterStepsMirror(runID, addr string) []node.AfterStepRecord {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec := f.getOrInit(runID, addr)
+	return slices.Clone(rec.afterSteps)
+}
+
 func (f *fakeNodeController) snapshot(runID, addr string) fakeNodeRecord {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -297,6 +314,7 @@ func (f *fakeNodeController) snapshot(runID, addr string) fakeNodeRecord {
 	cp.startEpochs = slices.Clone(rec.startEpochs)
 	cp.advanceCalls = slices.Clone(rec.advanceCalls)
 	cp.resetCalls = slices.Clone(rec.resetCalls)
+	cp.afterSteps = slices.Clone(rec.afterSteps)
 	return cp
 }
 
@@ -610,6 +628,8 @@ type runHarness struct {
 	cfgMgr     *fakeConfigManager
 	remSched   *fakeReminderScheduler
 	events     *fakeEventPublisher
+	procLister *fakeProcessLister
+	actionDisp *fakeWorkerActionDispatcher
 	opActor    *run.OperatorActor
 	runActor   *run.RunActor
 	runSM      *memoryStateManager
@@ -628,6 +648,10 @@ func newRunHarness(t *testing.T, runID string) *runHarness {
 	cfgMgr := newFakeConfigManager()
 	remSched := newFakeReminderScheduler()
 	events := &fakeEventPublisher{}
+	procLister := &fakeProcessLister{processes: []registry.ProcessRecord{
+		{ProcessID: "proc-1", AppID: "sofa-worker-1", Status: registry.StatusHealthy},
+	}}
+	actionDisp := &fakeWorkerActionDispatcher{}
 
 	var runActorRef *run.RunActor
 	opActor := run.NewOperatorActor(run.OperatorOptions{
@@ -653,6 +677,8 @@ func newRunHarness(t *testing.T, runID string) *runHarness {
 		EventPublisher:    events,
 		ReminderScheduler: remSched,
 		GitAdapter:        gitAdapter,
+		ProcessLister:     procLister,
+		ActionDispatcher:  actionDisp,
 	})
 	runActor.SetID(runID)
 	runActor.SetStateManager(runSM)
@@ -668,6 +694,8 @@ func newRunHarness(t *testing.T, runID string) *runHarness {
 		cfgMgr:     cfgMgr,
 		remSched:   remSched,
 		events:     events,
+		procLister: procLister,
+		actionDisp: actionDisp,
 		opActor:    opActor,
 		runActor:   runActor,
 		runSM:      runSM,
@@ -696,6 +724,8 @@ func (h *runHarness) rebuildColdRunActor(t *testing.T) {
 		EventPublisher:    h.events,
 		ReminderScheduler: h.remSched,
 		GitAdapter:        h.gitAdapter,
+		ProcessLister:     h.procLister,
+		ActionDispatcher:  h.actionDisp,
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
@@ -716,6 +746,8 @@ func (h *runHarness) useDaprRelayMode(t *testing.T) {
 		EventPublisher:    h.events,
 		ReminderScheduler: h.remSched,
 		GitAdapter:        h.gitAdapter,
+		ProcessLister:     h.procLister,
+		ActionDispatcher:  h.actionDisp,
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
@@ -2090,6 +2122,58 @@ func (f *fakeProcessLister) ListProcesses(_ context.Context, _ *registry.ListPro
 	}, nil
 }
 
+type actionDispatchCall struct {
+	AppID string
+	Req   daemon.ExecuteActionRequest
+}
+
+// fakeWorkerActionDispatcher records `execute_action` invocations and replays queued
+// responses so after-chain tests stay deterministic.
+type fakeWorkerActionDispatcher struct {
+	mu     sync.Mutex
+	calls  []actionDispatchCall
+	queued []daemon.ExecuteActionResponse
+	err    error
+	onCall func(appID string, req daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error)
+}
+
+func (f *fakeWorkerActionDispatcher) ExecuteAction(_ context.Context, appID string, req daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error) {
+	f.mu.Lock()
+	f.calls = append(f.calls, actionDispatchCall{AppID: appID, Req: req})
+	var resp daemon.ExecuteActionResponse
+	if len(f.queued) > 0 {
+		resp = f.queued[0]
+		f.queued = f.queued[1:]
+	} else {
+		resp = daemon.ExecuteActionResponse{Accepted: true}
+	}
+	err := f.err
+	fn := f.onCall
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(appID, req)
+	}
+	return resp, err
+}
+
+func (f *fakeWorkerActionDispatcher) queue(responses ...daemon.ExecuteActionResponse) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.queued = append(f.queued, responses...)
+}
+
+func (f *fakeWorkerActionDispatcher) dispatchCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func (f *fakeWorkerActionDispatcher) callsSnapshot() []actionDispatchCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.calls)
+}
+
 type cleanupCall struct {
 	AppID string
 	Req   daemon.CleanupRunRequest
@@ -2302,6 +2386,8 @@ func TestRunActor_SyncStartOrResumeFailedTransitionsRunToFailed(t *testing.T) {
 		EventPublisher:    h.events,
 		ReminderScheduler: h.remSched,
 		GitAdapter:        h.gitAdapter,
+		ProcessLister:     h.procLister,
+		ActionDispatcher:  h.actionDisp,
 	})
 	h.runActor.SetID(h.runID)
 	h.runActor.SetStateManager(h.runSM)

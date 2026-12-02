@@ -475,6 +475,33 @@ type GetNodeStateResp struct {
 	PendingPublication   *runner.PendingPublication    `json:"pending_publication,omitempty"`
 	Approval             *runner.ApprovalRecord        `json:"approval,omitempty"`
 	Outcome              *runner.NodeOutcome           `json:"outcome,omitempty"`
+	AfterSteps           []AfterStepRecord             `json:"after_steps,omitempty"`
+}
+
+// AfterStepRecord is the read-model mirror of one `after` chain step owned by the RunActor.
+// The RunActor state stays authoritative; this copy only lets GetState render the chain.
+// Output is the serialised RunActor WireValue because the node package must not import run.
+type AfterStepRecord struct {
+	Index         int             `json:"index"`
+	Address       string          `json:"address"`
+	Kind          string          `json:"kind"`
+	Status        NodeStatus      `json:"status"`
+	Output        json.RawMessage `json:"output,omitempty"`
+	UpdatedURL    string          `json:"updated_url,omitempty"`
+	UpdatedBranch string          `json:"updated_branch,omitempty"`
+	UpdatedSHA    string          `json:"updated_sha,omitempty"`
+	ErrorMessage  string          `json:"error_message,omitempty"`
+}
+
+// RecordAfterStepsReq replaces the mirrored `after` chain of this NodeActor (idempotent).
+type RecordAfterStepsReq struct {
+	AfterSteps []AfterStepRecord `json:"after_steps"`
+}
+
+// RecordAfterStepsResp reports how many steps the read model now holds.
+type RecordAfterStepsResp struct {
+	Recorded int        `json:"recorded"`
+	Status   NodeStatus `json:"status"`
 }
 
 // EpochFencedResp carries lossless epoch/domain error metadata across dapr/go-sdk InvokeActor.
