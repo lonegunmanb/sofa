@@ -610,3 +610,412 @@ worker "w" {
 	assert.Contains(t, err.Error(), `worker "w" after element 0 must reference an action block`)
 	assert.Contains(t, err.Error(), `"source"`)
 }
+
+// actionTestGitHubPROpen is the first step of the ordered after-chain fixtures.
+const actionTestGitHubPROpen = `
+action "github_pr" "open" {
+  config {
+    title = "Release"
+  }
+}
+`
+
+// actionTestNotifyReadsOpen is the second step: it reads the PR output of the first step.
+const actionTestNotifyReadsOpen = `
+action "tool" "notify" {
+  tool = go_tool.list.id
+  config {
+    path = action.github_pr.open.pr_url
+  }
+}
+`
+
+func TestPlanAcceptsOrderedWorkerAfterChainReadingEarlierActionOutput(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, afterActionRoots+actionTestGoToolWithPath+
+		actionTestGitHubPROpen+actionTestNotifyReadsOpen+`
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  prompt        = "notify"
+  after         = [action.github_pr.open, action.tool.notify]
+}
+`)
+
+	node, ok := actionNodesByAddress(t, exported)["worker.w"]
+	require.True(t, ok, "missing exported worker node")
+
+	after := node.Config.GetAttr("after")
+	require.True(t, after.Type().IsTupleType())
+	require.Equal(t, 2, after.LengthInt())
+	for index, address := range []string{"action.github_pr.open", "action.tool.notify"} {
+		elem := after.Index(cty.NumberIntVal(int64(index)))
+		assert.Equal(t, "action", elem.GetAttr("kind").AsString())
+		assert.Equal(t, address, elem.GetAttr("address").AsString())
+	}
+}
+
+func TestPlanAcceptsOrderedMergeAfterChainReadingEarlierActionOutput(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, afterActionRoots+actionTestGoToolWithPath+
+		actionTestGitHubPROpen+actionTestNotifyReadsOpen+`
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+}
+
+merge "integrate" {
+  upstream = worker.w
+  sources  = worker.w
+  after    = [action.github_pr.open, action.tool.notify]
+}
+`)
+
+	node, ok := actionNodesByAddress(t, exported)["merge.integrate"]
+	require.True(t, ok, "missing exported merge node")
+
+	after := node.Config.GetAttr("after")
+	require.True(t, after.Type().IsTupleType())
+	require.Equal(t, 2, after.LengthInt())
+	for index, address := range []string{"action.github_pr.open", "action.tool.notify"} {
+		elem := after.Index(cty.NumberIntVal(int64(index)))
+		assert.Equal(t, "action", elem.GetAttr("kind").AsString())
+		assert.Equal(t, address, elem.GetAttr("address").AsString())
+	}
+}
+
+func TestPlanAcceptsOrderedDynamicWorkerAfterChainReadingEarlierActionOutput(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, afterActionRoots+actionTestGoToolWithPath+
+		actionTestGitHubPROpen+actionTestNotifyReadsOpen+`
+dynamic_worker "impl" {
+  workers = [{
+    name          = "impl"
+    upstream      = source.project
+    model         = "gpt-5"
+    system_prompt = "sys"
+    after         = [action.github_pr.open, action.tool.notify]
+  }]
+}
+`)
+
+	node, ok := actionNodesByAddress(t, exported)["dynamic_worker.impl"]
+	require.True(t, ok, "missing exported dynamic_worker node")
+
+	workers := node.Config.GetAttr("workers")
+	require.Equal(t, 1, workers.LengthInt())
+	after := workers.Index(cty.NumberIntVal(0)).GetAttr("after")
+	require.True(t, after.Type().IsTupleType())
+	require.Equal(t, 2, after.LengthInt())
+	for index, address := range []string{"action.github_pr.open", "action.tool.notify"} {
+		elem := after.Index(cty.NumberIntVal(int64(index)))
+		assert.Equal(t, "action", elem.GetAttr("kind").AsString())
+		assert.Equal(t, address, elem.GetAttr("address").AsString())
+	}
+}
+
+func TestPlanAcceptsAfterChainReadingActionTwoPositionsEarlier(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, afterActionRoots+actionTestGoToolWithPath+
+		actionTestGitHubPROpen+actionTestNotifyReadsOpen+`
+action "tool" "audit" {
+  tool = go_tool.list.id
+  config {
+    path = action.tool.notify.result
+  }
+}
+
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [action.github_pr.open, action.tool.notify, action.tool.audit]
+}
+`)
+
+	node, ok := actionNodesByAddress(t, exported)["worker.w"]
+	require.True(t, ok, "missing exported worker node")
+
+	after := node.Config.GetAttr("after")
+	require.True(t, after.Type().IsTupleType())
+	require.Equal(t, 3, after.LengthInt())
+	for index, address := range []string{"action.github_pr.open", "action.tool.notify", "action.tool.audit"} {
+		elem := after.Index(cty.NumberIntVal(int64(index)))
+		assert.Equal(t, address, elem.GetAttr("address").AsString())
+	}
+}
+
+func TestPlanAcceptsConditionalWorkerAfterChainWithOrderedBranches(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, afterActionRoots+actionTestGoToolWithPath+`
+action "tool" "publish" {
+  tool = go_tool.list.id
+  config {
+    path = "release"
+  }
+}
+
+action "tool" "audit" {
+  tool = go_tool.list.id
+  config {
+    path = action.tool.publish.result
+  }
+}
+
+variable "flag" {
+  type    = bool
+  default = true
+}
+
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = var.flag ? [action.tool.publish, action.tool.audit] : [action.tool.publish]
+}
+`)
+
+	node, ok := actionNodesByAddress(t, exported)["worker.w"]
+	require.True(t, ok, "missing exported worker node")
+	require.False(t, node.Config.GetAttr("after").IsNull(), "conditional after list should be known")
+}
+
+func TestPlanRejectsWorkerAfterChainReadingLaterActionOutput(t *testing.T) {
+	t.Parallel()
+
+	err := planActionError(t, afterActionRoots+actionTestGoToolWithPath+
+		actionTestGitHubPROpen+actionTestNotifyReadsOpen+`
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [action.tool.notify, action.github_pr.open]
+}
+`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `worker "w" after element 0 (action.tool.notify)`)
+	assert.Contains(t, err.Error(), `reads action.github_pr.open output`)
+	assert.Contains(t, err.Error(), `declared later at position 1`)
+	assert.Contains(t, err.Error(), `must appear before position 0`)
+}
+
+func TestPlanRejectsWorkerAfterChainMissingPredecessor(t *testing.T) {
+	t.Parallel()
+
+	err := planActionError(t, afterActionRoots+actionTestGoToolWithPath+
+		actionTestGitHubPROpen+actionTestNotifyReadsOpen+`
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [action.tool.notify]
+}
+`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `worker "w" after element 0 (action.tool.notify)`)
+	assert.Contains(t, err.Error(), `reads action.github_pr.open output`)
+	assert.Contains(t, err.Error(), `not listed in the same after list`)
+	assert.Contains(t, err.Error(), `before position 0`)
+}
+
+func TestPlanRejectsWorkerAfterChainSelfReference(t *testing.T) {
+	t.Parallel()
+
+	err := planActionError(t, afterActionRoots+actionTestGoToolWithPath+`
+action "tool" "notify" {
+  tool = go_tool.list.id
+  config {
+    path = action.tool.notify.result
+  }
+}
+
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [action.tool.notify]
+}
+`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `worker "w" after element 0 (action.tool.notify)`)
+	assert.Contains(t, err.Error(), `reads its own action.tool.notify output`)
+}
+
+func TestPlanRejectsConditionalWorkerAfterChainWithReverseBranch(t *testing.T) {
+	t.Parallel()
+
+	err := planActionError(t, afterActionRoots+actionTestGoToolWithPath+`
+action "tool" "publish" {
+  tool = go_tool.list.id
+  config {
+    path = "release"
+  }
+}
+
+action "tool" "audit" {
+  tool = go_tool.list.id
+  config {
+    path = action.tool.publish.result
+  }
+}
+
+variable "flag" {
+  type    = bool
+  default = false
+}
+
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = var.flag ? [action.tool.audit, action.tool.publish] : [action.tool.publish]
+}
+`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `worker "w" after element 0 (action.tool.audit)`)
+	assert.Contains(t, err.Error(), `reads action.tool.publish output`)
+	assert.Contains(t, err.Error(), `declared later at position 1`)
+}
+
+func TestPlanRejectsActionOutputReadInWorkerPrompt(t *testing.T) {
+	t.Parallel()
+
+	err := planActionError(t, afterActionRoots+actionTestGitHubPROpen+`
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  prompt        = "see ${action.github_pr.open.pr_url}"
+}
+`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `worker "w" prompt reads action.github_pr.open output outside after`)
+	assert.Contains(t, err.Error(), `may only be read by an action listed later in the same after list`)
+}
+
+func TestPlanRejectsActionOutputReadInMergeAttribute(t *testing.T) {
+	t.Parallel()
+
+	err := planActionError(t, afterActionRoots+actionTestGitHubPROpen+`
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+}
+
+merge "integrate" {
+  upstream      = worker.w
+  sources       = worker.w
+  target_branch = action.github_pr.open.pr_url
+}
+`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `merge "integrate" target_branch reads action.github_pr.open output outside after`)
+}
+
+func TestPlanRejectsActionOutputReadInDynamicWorkerElementPrompt(t *testing.T) {
+	t.Parallel()
+
+	err := planActionError(t, afterActionRoots+actionTestGitHubPROpen+`
+dynamic_worker "impl" {
+  workers = [{
+    name          = "impl"
+    upstream      = source.project
+    model         = "gpt-5"
+    system_prompt = "sys"
+    prompt        = action.github_pr.open.pr_url
+  }]
+}
+`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `dynamic_worker "impl" workers element 0 prompt reads action.github_pr.open output outside after`)
+}
+
+func TestPlanRejectsDynamicWorkerElementAfterChainMissingPredecessor(t *testing.T) {
+	t.Parallel()
+
+	err := planActionError(t, afterActionRoots+actionTestGoToolWithPath+
+		actionTestGitHubPROpen+actionTestNotifyReadsOpen+`
+dynamic_worker "impl" {
+  workers = [{
+    name          = "impl"
+    upstream      = source.project
+    model         = "gpt-5"
+    system_prompt = "sys"
+    after         = [action.tool.notify]
+  }]
+}
+`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `dynamic_worker "impl" workers element 0 after element 0 (action.tool.notify)`)
+	assert.Contains(t, err.Error(), `reads action.github_pr.open output`)
+	assert.Contains(t, err.Error(), `not listed in the same after list`)
+}
+
+func TestPlanRejectsMergeAfterChainReadingLaterActionOutput(t *testing.T) {
+	t.Parallel()
+
+	err := planActionError(t, afterActionRoots+actionTestGoToolWithPath+
+		actionTestGitHubPROpen+actionTestNotifyReadsOpen+`
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+}
+
+merge "integrate" {
+  upstream = worker.w
+  sources  = worker.w
+  after    = [action.tool.notify, action.github_pr.open]
+}
+`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `merge "integrate" after element 0 (action.tool.notify)`)
+	assert.Contains(t, err.Error(), `reads action.github_pr.open output`)
+	assert.Contains(t, err.Error(), `declared later at position 1`)
+}
+
+func TestPlanDefersAfterOrderValidationForComputedAfterList(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, afterActionRoots+actionTestGoToolWithPath+
+		actionTestGitHubPROpen+actionTestNotifyReadsOpen+`
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [for a in [action.github_pr.open, action.tool.notify] : a]
+}
+`)
+
+	_, ok := actionNodesByAddress(t, exported)["worker.w"]
+	require.True(t, ok, "missing exported worker node")
+}
+
+func TestPlanAcceptsNestedGatesWithoutActionOutputReads(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, afterActionRoots+actionTestGoToolWithPath+
+		actionTestGitHubPROpen+actionTestNotifyReadsOpen+`
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [action.github_pr.open, action.tool.notify]
+
+  qc {
+    criteria = { ok = "yes" }
+  }
+}
+`)
+
+	_, ok := actionNodesByAddress(t, exported)["worker.w"]
+	require.True(t, ok, "missing exported worker node")
+}
