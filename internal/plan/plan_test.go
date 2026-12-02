@@ -474,6 +474,18 @@ func TestDisplayStripsInternalExprFieldsByKindWithoutDroppingUserAttrs(t *testin
 					"tool_id":     cty.StringVal("keep-action-attr"),
 				}),
 			},
+			{
+				Address: "trap.human.review",
+				Kind:    "trap",
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"type":        cty.StringVal("human"),
+					"prompt":      cty.StringVal("keep-trap-prompt"),
+					"pass_on":     cty.TupleVal([]cty.Value{cty.StringVal("keep-trap-pass-on")}),
+					"tool":        cty.StringVal("keep-trap-tool"),
+					"outcome":     cty.UnknownVal(cty.String),
+					"prompt_expr": cty.StringVal(`"leak-trap-prompt-expr"`),
+				}),
+			},
 		},
 	})
 	require.NoError(t, err)
@@ -483,8 +495,113 @@ func TestDisplayStripsInternalExprFieldsByKindWithoutDroppingUserAttrs(t *testin
 	assert.Contains(t, displayed, "keep-harness-option")
 	assert.Contains(t, displayed, "keep-module-input")
 	assert.Contains(t, displayed, "keep-action-attr")
+	assert.Contains(t, displayed, "keep-trap-prompt")
+	assert.Contains(t, displayed, "keep-trap-pass-on")
+	assert.Contains(t, displayed, "keep-trap-tool")
 	assert.NotContains(t, displayed, "leak-me")
 	assert.NotContains(t, displayed, "leak-action-config")
+	assert.NotContains(t, displayed, "leak-trap-prompt-expr")
+}
+
+func TestDisplayStripsTrapInternalExprFields(t *testing.T) {
+	t.Parallel()
+
+	p, err := plan.New(plan.Args{
+		Directory:  "/tmp/root",
+		BundlePath: "config",
+		Nodes: []plan.NodeSpec{
+			{
+				Address: "trap.human.review",
+				Kind:    "trap",
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"address":        cty.StringVal("trap.human.review"),
+					"kind":           cty.StringVal("trap"),
+					"type":           cty.StringVal("human"),
+					"name":           cty.StringVal("review"),
+					"prompt":         cty.StringVal("keep-trap-prompt"),
+					"pass_on":        cty.TupleVal([]cty.Value{cty.StringVal("keep-trap-pass-on")}),
+					"prompt_expr":    cty.StringVal("leak-prompt-expr"),
+					"bind_sha_expr":  cty.StringVal("leak-bind-sha-expr"),
+					"artifacts_expr": cty.StringVal("leak-artifacts-expr"),
+					"input_expr":     cty.StringVal("leak-input-expr"),
+					"source_expr":    cty.StringVal("leak-source-expr"),
+					"pr_number_expr": cty.StringVal("leak-pr-number-expr"),
+				}),
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	displayed, err := plan.Display(p)
+	require.NoError(t, err)
+	assert.Contains(t, displayed, "keep-trap-prompt")
+	assert.Contains(t, displayed, "keep-trap-pass-on")
+	for _, leaked := range []string{
+		"leak-prompt-expr",
+		"leak-bind-sha-expr",
+		"leak-artifacts-expr",
+		"leak-input-expr",
+		"leak-source-expr",
+		"leak-pr-number-expr",
+	} {
+		assert.NotContains(t, displayed, leaked)
+	}
+}
+
+func TestPlanAcceptsTrapNodeKindAndRoundTrips(t *testing.T) {
+	t.Parallel()
+
+	original, err := plan.New(plan.Args{
+		Directory:  "/tmp/root",
+		BundlePath: "config",
+		Nodes: []plan.NodeSpec{
+			{
+				Address:      "trap.human.review",
+				Kind:         "trap",
+				Dependencies: []string{"action.git_push.push"},
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"address":     cty.StringVal("trap.human.review"),
+					"kind":        cty.StringVal("trap"),
+					"type":        cty.StringVal("human"),
+					"name":        cty.StringVal("review"),
+					"prompt":      cty.StringVal("Review please"),
+					"prompt_expr": cty.StringVal(`"Review please"`),
+					"outcome":     cty.UnknownVal(cty.String),
+				}),
+			},
+			{
+				Address: "action.git_push.push",
+				Kind:    "action",
+				Config:  cty.ObjectVal(map[string]cty.Value{"type": cty.StringVal("git_push")}),
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	trapNode, ok := findPlanNode(original.Nodes(), "trap.human.review")
+	require.True(t, ok)
+	assert.Equal(t, "trap", trapNode.Kind)
+
+	encoded, err := plan.Marshal(original)
+	require.NoError(t, err)
+	roundTripped, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	roundTrippedTrap, ok := findPlanNode(roundTripped.Nodes(), "trap.human.review")
+	require.True(t, ok, "trap node must survive the encode/decode round trip")
+	assert.Equal(t, "trap", roundTrippedTrap.Kind)
+	assert.Equal(t, trapNode.Dependencies, roundTrippedTrap.Dependencies)
+	assert.True(t, trapNode.Config.RawEquals(roundTrippedTrap.Config),
+		"trap config must round-trip unchanged: %#v != %#v", trapNode.Config, roundTrippedTrap.Config)
+}
+
+func findPlanNode(nodes []plan.NodeSpec, address string) (plan.NodeSpec, bool) {
+	for _, node := range nodes {
+		if node.Address == address {
+			return node, true
+		}
+	}
+	return plan.NodeSpec{}, false
 }
 
 func TestSaveAndLoadArchiveDeterministicAndCrossDirectory(t *testing.T) {

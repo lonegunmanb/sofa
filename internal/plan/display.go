@@ -237,6 +237,13 @@ func stripInternalExprFields(kind string, view any) {
 		delete(cfgMap, "sources_expr")
 	case "action":
 		delete(cfgMap, "config_expr")
+	case "trap":
+		delete(cfgMap, "prompt_expr")
+		delete(cfgMap, "bind_sha_expr")
+		delete(cfgMap, "artifacts_expr")
+		delete(cfgMap, "input_expr")
+		delete(cfgMap, "source_expr")
+		delete(cfgMap, "pr_number_expr")
 	}
 }
 
