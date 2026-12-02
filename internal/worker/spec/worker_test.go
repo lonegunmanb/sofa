@@ -1860,6 +1860,24 @@ func testActionObjType() cty.Type {
 	})
 }
 
+func testTrapRefValue(trapType, name string) cty.Value {
+	return cty.ObjectVal(map[string]cty.Value{
+		"kind":    cty.StringVal("trap"),
+		"address": cty.StringVal("trap." + trapType + "." + name),
+		"type":    cty.StringVal(trapType),
+		"name":    cty.StringVal(name),
+	})
+}
+
+func testTrapIndexedRefValue(trapType, name, key string) cty.Value {
+	return cty.ObjectVal(map[string]cty.Value{
+		"kind":    cty.StringVal("trap"),
+		"address": cty.StringVal("trap." + trapType + "." + name + "[" + key + "]"),
+		"type":    cty.StringVal(trapType),
+		"name":    cty.StringVal(name),
+	})
+}
+
 func testActionNotifyValue() cty.Value {
 	return cty.ObjectVal(map[string]cty.Value{
 		"kind":    cty.StringVal("action"),
@@ -1869,8 +1887,9 @@ func testActionNotifyValue() cty.Value {
 	})
 }
 
-// testActionRefVariables supplies the `action` namespace the worker schema does not
-// register itself, plus non-action and unknown reference values for the `after` tests.
+// testActionRefVariables supplies the `action` and `trap` namespaces the worker schema
+// does not register itself, plus non-action and unknown reference values for the `after`
+// tests.
 func testActionRefVariables() map[string]cty.Value {
 	return map[string]cty.Value{
 		"action": cty.ObjectVal(map[string]cty.Value{
@@ -1878,6 +1897,26 @@ func testActionRefVariables() map[string]cty.Value {
 				"notify": testActionNotifyValue(),
 			}),
 		}),
+		"trap": cty.ObjectVal(map[string]cty.Value{
+			"human": cty.ObjectVal(map[string]cty.Value{
+				"approval": testTrapRefValue("human", "approval"),
+				// `review` is a for_each instance map so `trap.human.review[blue]`
+				// exercises the indexed reference path.
+				"review": cty.MapVal(map[string]cty.Value{
+					"blue": testTrapIndexedRefValue("human", "review", "blue"),
+				}),
+			}),
+			"timer": cty.ObjectVal(map[string]cty.Value{
+				"bake": testTrapRefValue("timer", "bake"),
+			}),
+			"probe": cty.ObjectVal(map[string]cty.Value{
+				"health": testTrapRefValue("probe", "health"),
+			}),
+			"github_pr": cty.ObjectVal(map[string]cty.Value{
+				"gate": testTrapRefValue("github_pr", "gate"),
+			}),
+		}),
+		"blue": cty.StringVal("blue"),
 		"refs": cty.ObjectVal(map[string]cty.Value{
 			"worker": cty.ObjectVal(map[string]cty.Value{
 				"kind":    cty.StringVal("worker"),
@@ -1949,7 +1988,7 @@ func TestWorkerAfterRejectsNonList(t *testing.T) {
   system_prompt = "sys"
   after         = "action.tool.notify"
 }`, testActionRefVariables())
-	require.ErrorContains(t, err, `worker "w" after must be a list or tuple of action block references, got string`)
+	require.ErrorContains(t, err, `worker "w" after must be a list or tuple of action or trap block references, got string`)
 }
 
 func TestWorkerAfterRejectsNonObjectElement(t *testing.T) {
@@ -2091,4 +2130,134 @@ func TestWorkerAfterRejectsEmptyAddress(t *testing.T) {
   after         = [{ kind = "action", address = "" }]
 }`, testActionRefVariables())
 	require.ErrorContains(t, err, `worker "w" after element 0 reference address must be a non-empty string`)
+}
+
+func TestWorkerAfterListAcceptsTrapReferences(t *testing.T) {
+	w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [trap.human.approval, trap.timer.bake, trap.probe.health, trap.github_pr.gate]
+}`, testActionRefVariables())
+	require.NoError(t, err)
+
+	cfg := w.WorkerConfig()
+	require.True(t, cfg.After.Type().IsTupleType())
+	require.Equal(t, 4, cfg.After.LengthInt())
+	for index, address := range []string{
+		"trap.human.approval",
+		"trap.timer.bake",
+		"trap.probe.health",
+		"trap.github_pr.gate",
+	} {
+		elem := cfg.After.Index(cty.NumberIntVal(int64(index)))
+		require.Equal(t, "trap", elem.GetAttr("kind").AsString())
+		require.Equal(t, address, elem.GetAttr("address").AsString())
+	}
+}
+
+func TestWorkerAfterListAcceptsMixedActionAndTrapReferences(t *testing.T) {
+	w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [action.tool.notify, trap.human.approval]
+}`, testActionRefVariables())
+	require.NoError(t, err)
+
+	cfg := w.WorkerConfig()
+	require.Equal(t, 2, cfg.After.LengthInt())
+	require.Equal(t, "action", cfg.After.Index(cty.NumberIntVal(0)).GetAttr("kind").AsString())
+	require.Equal(t, "trap", cfg.After.Index(cty.NumberIntVal(1)).GetAttr("kind").AsString())
+	require.True(t, cfg.After.RawEquals(cty.TupleVal([]cty.Value{
+		testActionNotifyValue(),
+		testTrapRefValue("human", "approval"),
+	})))
+}
+
+func TestWorkerAfterListAcceptsIndexedTrapReference(t *testing.T) {
+	w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [trap.human.review[blue]]
+}`, testActionRefVariables())
+	require.NoError(t, err)
+
+	cfg := w.WorkerConfig()
+	require.Equal(t, 1, cfg.After.LengthInt())
+	elem := cfg.After.Index(cty.NumberIntVal(0))
+	require.Equal(t, "trap", elem.GetAttr("kind").AsString())
+	require.Equal(t, "trap.human.review[blue]", elem.GetAttr("address").AsString())
+}
+
+func TestWorkerAfterDefersUnknownTrapValues(t *testing.T) {
+	base := `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = %s
+}`
+
+	for _, expr := range []string{
+		"[for item in refs.unknown_items : trap.human.approval]",
+	} {
+		w, err := decodeWorkerHCL(t, fmt.Sprintf(base, expr), testActionRefVariables())
+		require.NoError(t, err, expr)
+		after := w.WorkerConfig().After
+		require.NotEqual(t, cty.NilVal, after, expr)
+		require.False(t, after.IsNull(), expr)
+		require.False(t, after.IsWhollyKnown(), expr)
+	}
+}
+
+func TestWorkerConfigJSONRoundTripPreservesTrapReferences(t *testing.T) {
+	w, err := decodeWorkerHCL(t, `worker "w" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [action.tool.notify, trap.human.approval]
+}`, testActionRefVariables())
+	require.NoError(t, err)
+	cfg := w.WorkerConfig()
+
+	encoded, err := json.Marshal(cfg)
+	require.NoError(t, err)
+
+	var decoded Config
+	require.NoError(t, json.Unmarshal(encoded, &decoded))
+	require.NotEqual(t, cty.NilVal, decoded.After)
+	require.True(t, decoded.After.RawEquals(cfg.After))
+}
+
+func TestDynamicWorkerElementAfterAcceptsTrapReference(t *testing.T) {
+	src := fmt.Sprintf(`
+dynamic_worker "implement" {
+  workers = [
+    %s,
+  ]
+}
+`, workerElement("impl", `after = [trap.human.approval]`))
+
+	dw, err := decodeDynamicWorkerHCL(t, src, testActionRefVariables())
+	require.NoError(t, err)
+
+	items := dw.DynamicWorkerConfig().Items
+	require.Len(t, items, 1)
+	after := items[0].Config.After
+	require.True(t, after.Type().IsTupleType())
+	require.Equal(t, 1, after.LengthInt())
+	elem := after.Index(cty.NumberIntVal(0))
+	require.Equal(t, "trap", elem.GetAttr("kind").AsString())
+	require.Equal(t, "trap.human.approval", elem.GetAttr("address").AsString())
 }

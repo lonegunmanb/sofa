@@ -2,14 +2,21 @@ package planner
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
+	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
+	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
 )
+
+// reworkCallerTarget is the normalized `rework` target of an omitted or explicit
+// `target = caller` declaration.
+const reworkCallerTarget = "caller"
 
 func validateWorkerFallbacks(blocks []*golden.HclBlock) error {
 	blockMap := map[string]*golden.HclBlock{}
@@ -406,4 +413,166 @@ func workerAncestor(
 		}
 	}
 	return false
+}
+
+// afterChainReference is one decoded `after` element naming an action or trap block.
+type afterChainReference struct {
+	kind    string
+	address string
+}
+
+// trapHostChain is one decoded `after` chain mounted on a `worker`, `dynamic_worker`, or
+// `merge` block together with the host address used for rework ancestry checks.
+type trapHostChain struct {
+	address string
+	kind    string
+	refs    []afterChainReference
+}
+
+// validateTrapReworkChains enforces the plan-time `rework` routing rules: a trap mounted on a
+// `merge` host may never default its target to the caller, and every explicit `worker.<name>`
+// target must exist and be a positive ancestor of the host. Ancestry is delegated to
+// ValidateWorkerFallbackTargets so golden's DAG walk is never re-implemented.
+func (c *SofaConfig) validateTrapReworkChains() error {
+	traps := map[string]trapspec.TrapConfig{}
+	hosts := map[string]trapHostChain{}
+	for address, vertex := range c.GetVertices() {
+		block, ok := vertex.(golden.Block)
+		if !ok {
+			continue
+		}
+		if trapBlock, isTrap := vertex.(trapPlannedBlock); isTrap {
+			planned := trapBlock.TrapConfig()
+			traps[address] = planned
+			if base := baseWorkerAddress(address); base != address {
+				traps[base] = planned
+			}
+			continue
+		}
+		var refs []afterChainReference
+		switch typed := vertex.(type) {
+		case *mergespec.MergeBlock:
+			refs = afterChainReferences(typed.MergeConfig().After)
+		case *workerspec.WorkerBlock:
+			refs = afterChainReferences(typed.WorkerConfig().After)
+		case *workerspec.DynamicWorkerBlock:
+			for _, item := range typed.DynamicWorkerConfig().Items {
+				refs = append(refs, afterChainReferences(item.Config.After)...)
+			}
+		default:
+			continue
+		}
+		if len(refs) == 0 {
+			refs = staticAfterChainReferences(block.HclBlock())
+		}
+		if len(refs) == 0 {
+			continue
+		}
+		hosts[address] = trapHostChain{address: address, kind: block.BlockType(), refs: refs}
+	}
+
+	for _, address := range sortedTrapHostAddresses(hosts) {
+		host := hosts[address]
+		for _, ref := range host.refs {
+			if ref.kind != trapBlockType {
+				continue
+			}
+			planned, ok := traps[ref.address]
+			if !ok {
+				continue
+			}
+			for _, rework := range planned.Reworks {
+				if rework.Target == reworkCallerTarget {
+					if host.kind != "merge" {
+						continue
+					}
+					return fmt.Errorf(
+						"trap %s rework %q is mounted on %s and must declare an explicit target = worker.<name>; rework targets may only default to caller on worker or dynamic_worker hosts",
+						ref.address,
+						rework.Name,
+						host.address,
+					)
+				}
+				if !strings.HasPrefix(rework.Target, "worker.") {
+					continue
+				}
+				if err := c.validateReworkTargetAncestor(host.address, rework.Target); err != nil {
+					return fmt.Errorf("trap %s rework %q: %w", ref.address, rework.Name, err)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// validateReworkTargetAncestor reuses the worker fallback ancestry walk for trap rework
+// targets. It only adds trap-scoped wording; the ancestry rules stay in one place.
+func (c *SofaConfig) validateReworkTargetAncestor(hostAddress, target string) error {
+	if err := c.ValidateWorkerFallbackTargets(hostAddress, []string{target}); err != nil {
+		return fmt.Errorf("trap rework target %s is not a positive ancestor of %s: %w", target, hostAddress, err)
+	}
+	return nil
+}
+
+// afterChainReferences extracts the known `<kind>`/`<address>` references from one decoded
+// `after` value. Unknown values and unknown elements are skipped because they become known
+// only at apply time.
+func afterChainReferences(val cty.Value) []afterChainReference {
+	if val == cty.NilVal {
+		return nil
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() {
+		return nil
+	}
+	valueType := unmarked.Type()
+	if !valueType.IsTupleType() && !valueType.IsListType() && !valueType.IsSetType() {
+		return nil
+	}
+	var refs []afterChainReference
+	for _, element := range unmarked.AsValueSlice() {
+		unmarkedElement, _ := element.UnmarkDeep()
+		if !unmarkedElement.IsKnown() || unmarkedElement.IsNull() || !unmarkedElement.Type().IsObjectType() {
+			continue
+		}
+		if !unmarkedElement.Type().HasAttribute("kind") || !unmarkedElement.Type().HasAttribute("address") {
+			continue
+		}
+		kind := unmarkedElement.GetAttr("kind")
+		address := unmarkedElement.GetAttr("address")
+		if !kind.IsKnown() || kind.IsNull() || !kind.Type().Equals(cty.String) {
+			continue
+		}
+		if !address.IsKnown() || address.IsNull() || !address.Type().Equals(cty.String) {
+			continue
+		}
+		refs = append(refs, afterChainReference{kind: kind.AsString(), address: address.AsString()})
+	}
+	return refs
+}
+
+// staticAfterChainReferences is the AST fallback for hosts whose decoded `after` value is not
+// available (for example an unchanged `workers` element that is only known at apply time).
+func staticAfterChainReferences(block *golden.HclBlock) []afterChainReference {
+	var refs []afterChainReference
+	for _, chain := range staticAfterChains(block) {
+		for _, expr := range chain.exprs {
+			address := afterReferenceAddress(expr)
+			if address == "" {
+				continue
+			}
+			kind, _, _ := strings.Cut(address, ".")
+			refs = append(refs, afterChainReference{kind: kind, address: address})
+		}
+	}
+	return refs
+}
+
+func sortedTrapHostAddresses(hosts map[string]trapHostChain) []string {
+	addresses := make([]string, 0, len(hosts))
+	for address := range hosts {
+		addresses = append(addresses, address)
+	}
+	sort.Strings(addresses)
+	return addresses
 }

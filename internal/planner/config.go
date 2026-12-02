@@ -23,6 +23,7 @@ import (
 	sourcespec "github.com/lonegunmanb/sofa/internal/source"
 	specpkg "github.com/lonegunmanb/sofa/internal/spec"
 	toolspec "github.com/lonegunmanb/sofa/internal/tool/spec"
+	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -77,6 +78,7 @@ func RegisterBlocks() {
 		golden.RegisterBlock(&mergespec.MergeBlock{})
 		golden.RegisterBlock(&modulespec.ModuleBlock{})
 		actionspec.Register()
+		trapspec.Register()
 	})
 }
 
@@ -163,7 +165,20 @@ func (c *SofaConfig) Init(blocks []*golden.HclBlock) error {
 	if err := c.scanVariableDeclarations(preparedBlocks); err != nil {
 		return err
 	}
-	return golden.InitConfig(c, preparedBlocks)
+	if err := golden.InitConfig(c, preparedBlocks); err != nil {
+		return err
+	}
+	return nil
+}
+
+// RunPlan delegates the golden plan walk and then validates the trap `rework` routing
+// rules. Trap blocks decode during the plan walk (CanExecutePrePlan is false), so their
+// rework targets are only readable once RunPlan has completed.
+func (c *SofaConfig) RunPlan() error {
+	if err := c.BaseConfig.RunPlan(); err != nil {
+		return err
+	}
+	return c.validateTrapReworkChains()
 }
 
 func (c *SofaConfig) scanVariableDeclarations(blocks []*golden.HclBlock) error {

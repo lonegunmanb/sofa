@@ -1454,8 +1454,23 @@ func ValidateBlockReference(value cty.Value, expectedKind, scope string) error {
 // AfterActionKind is the only block kind accepted inside an `after` list.
 const AfterActionKind = "action"
 
+// AfterTrapKind is the second `after` element kind accepted alongside
+// AfterActionKind; both are runtime-output-bearing blocks that a host may
+// chain after.
+const AfterTrapKind = "trap"
+
+var afterElementKinds = map[string]struct{}{
+	AfterActionKind: {},
+	AfterTrapKind:   {},
+}
+
+func isAfterElementKind(kind string) bool {
+	_, ok := afterElementKinds[kind]
+	return ok
+}
+
 // OptionalAfterList decodes the optional `after` attribute of a host block into a list of
-// action block references. Absent and null values normalize to cty.NilVal, an empty
+// action or trap block references. Absent and null values normalize to cty.NilVal, an empty
 // collection normalizes to cty.EmptyTupleVal, and unknown values are preserved untouched
 // for a later slice to validate. Element ordering is intentionally not enforced here.
 func OptionalAfterList(block *golden.HclBlock, ctx *hcl.EvalContext, scope string) (cty.Value, error) {
@@ -1472,7 +1487,7 @@ func OptionalAfterList(block *golden.HclBlock, ctx *hcl.EvalContext, scope strin
 		return cty.NilVal, nil
 	}
 	if !unmarked.Type().IsTupleType() && !unmarked.Type().IsListType() && unmarked.Type() != cty.DynamicPseudoType {
-		return cty.NilVal, fail("%s after must be a list or tuple of action block references, got %s",
+		return cty.NilVal, fail("%s after must be a list or tuple of action or trap block references, got %s",
 			scope, unmarked.Type().FriendlyName())
 	}
 	// An unknown-length collection cannot be iterated; defer validation entirely.
@@ -1507,10 +1522,10 @@ func validateAfterElement(elem cty.Value, scope string, index int) error {
 	if kind == cty.NilVal || kind.IsNull() || !kind.IsKnown() || !kind.Type().Equals(cty.String) {
 		return fail("%s must be an action block reference (missing kind)", elementScope)
 	}
-	if kind.AsString() != AfterActionKind {
-		return fail("%s must reference an action block, got kind %q", elementScope, kind.AsString())
+	if !isAfterElementKind(kind.AsString()) {
+		return fail("%s must reference an action block, got kind %q; only action and trap block references are accepted", elementScope, kind.AsString())
 	}
-	return corespec.ValidateBlockReference(unmarked, AfterActionKind, elementScope)
+	return corespec.ValidateBlockReference(unmarked, kind.AsString(), elementScope)
 }
 
 func validateBlockReference(value cty.Value, expectedKind, scope string) error {
