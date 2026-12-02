@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -68,11 +69,15 @@ func TestPluginLogSinkPersistsAfterExecRootRemoval(t *testing.T) {
 
 	info, err := os.Stat(logPath)
 	require.NoError(t, err, "plugin log must survive execRoot removal")
-	assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	}
 
 	dirInfo, err := os.Stat(filepath.Dir(logPath))
 	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		assert.Equal(t, os.FileMode(0o700), dirInfo.Mode().Perm())
+	}
 
 	raw, err := os.ReadFile(logPath)
 	require.NoError(t, err)
