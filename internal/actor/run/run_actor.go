@@ -4123,8 +4123,7 @@ func collectExprBlockRefsOrdered(p *plan.Plan, rawExpr string) []string {
 				continue
 			}
 			if len(tr) >= 2 {
-				if attr, ok := tr[1].(hcl.TraverseAttr); ok {
-					ref := root + "." + attr.Name
+				if ref, ok := exprBlockAddr(tr); ok {
 					if !seen[ref] {
 						seen[ref] = true
 						out = append(out, ref)
@@ -4137,6 +4136,33 @@ func collectExprBlockRefsOrdered(p *plan.Plan, rawExpr string) []string {
 		inspect(parsed)
 	}
 	return out
+}
+
+// exprBlockAddr returns the block address a static traversal references. Roots that address
+// two-label blocks (action, trap) join both label segments; every other root keeps the
+// historical single attribute segment. Steps after the block address (indices or output
+// attributes) are ignored.
+func exprBlockAddr(tr hcl.Traversal) (string, bool) {
+	if len(tr) < 2 {
+		return "", false
+	}
+	root := tr.RootName()
+	attr, ok := tr[1].(hcl.TraverseAttr)
+	if !ok {
+		return "", false
+	}
+	switch root {
+	case "action", "trap":
+		if len(tr) < 3 {
+			return "", false
+		}
+		name, ok := tr[2].(hcl.TraverseAttr)
+		if !ok {
+			return "", false
+		}
+		return root + "." + attr.Name + "." + name.Name, true
+	}
+	return root + "." + attr.Name, true
 }
 
 type mergeCandidateSource struct {

@@ -1115,6 +1115,96 @@ module "child" {
 	})
 }
 
+func TestCollectReferencedBlockRefsIncludesActionEnvRefs(t *testing.T) {
+	t.Parallel()
+
+	p, err := plan.New(plan.Args{
+		Nodes: []plan.NodeSpec{
+			{
+				Address:          "action.git_push.push",
+				CanonicalAddress: "action.git_push.push",
+				Kind:             "action",
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"type": cty.StringVal("git_push"),
+					"name": cty.StringVal("push"),
+					"env_refs": cty.MapVal(map[string]cty.Value{
+						"TOKEN": cty.StringVal("SOFA_TOKEN"),
+					}),
+					"tool_id": cty.StringVal(""),
+					"sandbox": cty.NullVal(cty.EmptyObject),
+				}),
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	nodeRefs, err := configactor.ExtractNodeEnvRefs(p, "action.git_push.push")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"SOFA_TOKEN"}, nodeRefs)
+	assert.Equal(t, []string{"SOFA_TOKEN"}, configactor.ExtractPlanEnvRefs(p))
+}
+
+func TestCollectReferencedBlockRefsFollowsToolActionResources(t *testing.T) {
+	t.Parallel()
+
+	extToolID := "tool_external_tool_db_12345678-1234-8234-9234-123456789abc"
+	p, err := plan.New(plan.Args{
+		Nodes: []plan.NodeSpec{
+			{
+				Address:          "external_tool.db",
+				CanonicalAddress: "external_tool.db",
+				Kind:             "external_tool",
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"id": cty.StringVal(extToolID),
+					"env_refs": cty.MapVal(map[string]cty.Value{
+						"DB_PASSWORD": cty.StringVal("HOST_DB_PASS"),
+					}),
+				}),
+			},
+			{
+				Address:          "sandbox.dev",
+				CanonicalAddress: "sandbox.dev",
+				Kind:             "sandbox",
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"runtime": cty.StringVal("podman"),
+					"image":   cty.StringVal("alpine:latest"),
+				}),
+			},
+			{
+				Address:          "action.tool.query",
+				CanonicalAddress: "action.tool.query",
+				Kind:             "action",
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"type": cty.StringVal("tool"),
+					"name": cty.StringVal("query"),
+					"env_refs": cty.MapVal(map[string]cty.Value{
+						"ACTION_TOKEN": cty.StringVal("SOFA_ACTION_TOKEN"),
+					}),
+					"tool_id": cty.StringVal(extToolID),
+					"sandbox": cty.ObjectVal(map[string]cty.Value{
+						"address": cty.StringVal("sandbox.dev"),
+						"kind":    cty.StringVal("sandbox"),
+					}),
+				}),
+			},
+		},
+		Tools: map[string]plan.ToolSpec{
+			extToolID: {
+				ID:               extToolID,
+				Name:             "db",
+				Address:          "external_tool.db",
+				CanonicalAddress: "external_tool.db",
+				Kind:             "external",
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	nodeRefs, err := configactor.ExtractNodeEnvRefs(p, "action.tool.query")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"HOST_DB_PASS", "SOFA_ACTION_TOKEN"}, nodeRefs)
+}
+
 func writeHCL(t *testing.T, path, content string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(path, []byte(strings.TrimLeft(content, "\n")), 0o600))
