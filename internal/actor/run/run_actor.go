@@ -91,6 +91,24 @@ type MergeCandidateTrack struct {
 	ReworkReason      string                   `json:"rework_reason,omitempty"`
 }
 
+// fallbackAdvanceGuard protects the single source advancement authorized by one fallback event.
+type fallbackAdvanceGuard struct {
+	FallbackName    string                `json:"fallback_name"`
+	TriggerNodeAddr string                `json:"trigger_node_addr"`
+	SourceEpoch     uint64                `json:"source_epoch"`
+	TargetNodeAddr  string                `json:"target_node_addr"`
+	ExpectedEpoch   uint64                `json:"expected_epoch"`
+	Reason          string                `json:"reason,omitempty"`
+	ResetNodeAddrs  []string              `json:"reset_node_addrs,omitempty"`
+	CancelMerges    []fallbackCancelMerge `json:"cancel_merges,omitempty"`
+}
+
+type fallbackCancelMerge struct {
+	RepoURL      string               `json:"repo_url"`
+	TargetBranch string               `json:"target_branch"`
+	Request      merge.CancelByRunReq `json:"request"`
+}
+
 type nodeStateRecord struct {
 	Address           string          `json:"address"`
 	CanonicalAddress  string          `json:"canonical_address"`
@@ -127,6 +145,9 @@ type nodeStateRecord struct {
 	FallbackCounts           map[string]int                 `json:"fallback_counts,omitempty"`
 	PendingFallbackReason    string                         `json:"pending_fallback_reason,omitempty"`
 	PendingFallbackArtifacts []artifact.PublishedArtifact   `json:"pending_fallback_artifacts,omitempty"`
+	FallbackAdvancing        *fallbackAdvanceGuard          `json:"fallback_advancing,omitempty"`
+	LastAckedEventEpoch      uint64                         `json:"last_acked_event_epoch,omitempty"`
+	LastAckedEventStatus     node.NodeStatus                `json:"last_acked_event_status,omitempty"`
 	ErrorMessage             string                         `json:"error_message,omitempty"`
 }
 
@@ -806,6 +827,17 @@ type cancelMergeAction struct {
 	req          *merge.CancelByRunReq
 }
 
+type fallbackAdvanceAction struct {
+	runID           string
+	triggerNodeAddr string
+	targetNodeAddr  string
+	sourceEpoch     uint64
+	expectedEpoch   uint64
+	reason          string
+	resetNodeAddrs  []string
+	cancelMerges    []fallbackCancelMerge
+}
+
 // Reconcile evaluates the Run DAG non-blockingly and dispatches ready workers & streaming merges.
 func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*ReconcileResp, error) {
 	a.mu.Lock()
@@ -1126,6 +1158,69 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			a.mu.Unlock()
 		}
 
+		for _, advance := range planResult.fallbackAdvances {
+			for _, cm := range advance.cancelMerges {
+				stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+				_, _ = a.opts.MergeController.CancelByRun(stepCtx, cm.RepoURL, cm.TargetBranch, &cm.Request)
+				cancelStep()
+			}
+			for _, nodeAddr := range advance.resetNodeAddrs {
+				stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+				resp, resetErr := a.opts.NodeController.ResetForRerun(stepCtx, advance.runID, nodeAddr, &node.ResetForRerunReq{
+					ClearBaseSHA: true,
+					Reason:       "upstream fallback cascade",
+				})
+				cancelStep()
+				if resetErr == nil && resp != nil {
+					a.updateNodeEpochFromRPC(ctx, nodeAddr, resp.Epoch, node.StatusPending)
+				}
+			}
+			if len(advance.cancelMerges) > 0 || len(advance.resetNodeAddrs) > 0 {
+				a.clearFallbackCascadeActions(ctx, advance.triggerNodeAddr, advance.sourceEpoch, advance.targetNodeAddr)
+			}
+
+			a.mu.Lock()
+			cur, ok, loadErr := a.loadStateLocked(ctx)
+			var (
+				baseSHA     string
+				basedSource string
+				runID       string
+			)
+			if loadErr == nil && ok {
+				if targetRec := cur.Nodes[advance.targetNodeAddr]; targetRec != nil {
+					baseSHA = targetRec.BaseSHA
+					basedSource = targetRec.BasedSource
+				}
+				runID = cur.RunID
+			}
+			a.mu.Unlock()
+			if loadErr != nil || runID == "" {
+				continue
+			}
+			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+			resp, advanceErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, advance.targetNodeAddr, &node.AdvanceForReworkReq{
+				BaseSHA:       baseSHA,
+				BasedSource:   basedSource,
+				Reason:        advance.reason,
+				ExpectedEpoch: advance.expectedEpoch,
+			})
+			cancelStep()
+			if advanceErr != nil || resp == nil {
+				continue
+			}
+			a.completeFallbackAdvance(
+				ctx,
+				advance.triggerNodeAddr,
+				advance.sourceEpoch,
+				advance.targetNodeAddr,
+				advance.expectedEpoch,
+				resp.Epoch,
+			)
+			a.mu.Lock()
+			a.reconcileWake = true
+			a.mu.Unlock()
+		}
+
 		a.mu.Lock()
 		latest, latestOK, _ := a.loadStateLocked(ctx)
 		wake := a.reconcileWake || (latestOK && latest.Status == RunStatusRunning && planResult.mutated && len(planResult.dispatches) == 0 && len(planResult.enqueues) == 0)
@@ -1148,11 +1243,12 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 }
 
 type reconcilePlanResult struct {
-	dispatches     []dispatchNodeAction
-	enqueues       []enqueueMergeAction
-	reworkAdvances []mergeReworkAdvanceAction
-	mutated        bool
-	statusChanged  bool
+	dispatches       []dispatchNodeAction
+	enqueues         []enqueueMergeAction
+	reworkAdvances   []mergeReworkAdvanceAction
+	fallbackAdvances []fallbackAdvanceAction
+	mutated          bool
+	statusChanged    bool
 }
 
 func (a *RunActor) planReconcileActionsLocked(
@@ -1162,6 +1258,10 @@ func (a *RunActor) planReconcileActionsLocked(
 ) (reconcilePlanResult, error) {
 	var res reconcilePlanResult
 	rootPlan := loaded.Plan
+	res.fallbackAdvances = collectFallbackAdvanceActions(st)
+	if len(res.fallbackAdvances) > 0 {
+		res.mutated = true
+	}
 
 	// Check for PAUSING -> PAUSED before scheduling any new work.
 	if st.ManualPaused || st.Status == RunStatusPausing {
@@ -1294,6 +1394,9 @@ func (a *RunActor) reconcilePlanScopeLocked(
 		case "worker":
 			rec := ensureNodeRecord(st, n, modulePrefix)
 			if rec.Status != node.StatusPending {
+				continue
+			}
+			if isFallbackAdvanceTarget(st, canon) {
 				continue
 			}
 			if !areLocalDepsSucceeded(st, nodeByLocal, modulePrefix, n.Dependencies) {
@@ -2170,6 +2273,34 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
 
+	rec, ok := st.Nodes[notice.NodeAddr]
+	if !ok {
+		a.mu.Unlock()
+		return &OnNodeEventResp{
+			Accepted:     false,
+			RunStatus:    st.Status,
+			ErrorCode:    ErrCodeNotFound,
+			ErrorMessage: fmt.Sprintf("node %q not found", notice.NodeAddr),
+		}, nil
+	}
+	if isDuplicateAckedNodeEvent(rec, notice) {
+		guard := cloneFallbackAdvanceGuard(rec.FallbackAdvancing)
+		runStatus := st.Status
+		a.mu.Unlock()
+		if notice.Status == node.StatusFallbackTriggered && guard != nil {
+			a.retryFallbackAdvance(ctx, guard, notice)
+		}
+		return &OnNodeEventResp{Accepted: true, RunStatus: runStatus}, nil
+	}
+	if notice.Epoch > 0 && rec.CurrentEpoch > notice.Epoch {
+		a.mu.Unlock()
+		return &OnNodeEventResp{
+			Accepted:   false,
+			StaleEpoch: true,
+			RunStatus:  st.Status,
+		}, nil
+	}
+
 	loaded, err := a.ensureArchiveLoadedNoLockHint(&st)
 	if err != nil {
 		a.mu.Unlock()
@@ -2185,7 +2316,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		}
 	}
 
-	rec, ok := st.Nodes[notice.NodeAddr]
+	rec, ok = st.Nodes[notice.NodeAddr]
 	if !ok {
 		a.mu.Unlock()
 		return &OnNodeEventResp{
@@ -2194,6 +2325,15 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			ErrorCode:    ErrCodeNotFound,
 			ErrorMessage: fmt.Sprintf("node %q not found", notice.NodeAddr),
 		}, nil
+	}
+	if isDuplicateAckedNodeEvent(rec, notice) {
+		guard := cloneFallbackAdvanceGuard(rec.FallbackAdvancing)
+		runStatus := st.Status
+		a.mu.Unlock()
+		if notice.Status == node.StatusFallbackTriggered && guard != nil {
+			a.retryFallbackAdvance(ctx, guard, notice)
+		}
+		return &OnNodeEventResp{Accepted: true, RunStatus: runStatus}, nil
 	}
 	if notice.Epoch > 0 && rec.CurrentEpoch > notice.Epoch {
 		a.mu.Unlock()
@@ -2267,6 +2407,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 
 	case node.StatusFallbackTriggered:
 		rec.Status = node.StatusFallbackTriggered
+		rec.FallbackAdvancing = nil
 		if notice.Outcome == nil {
 			st.Status = RunStatusFailed
 			st.ErrorMessage = fmt.Sprintf("node %s triggered fallback without outcome", notice.NodeAddr)
@@ -2371,6 +2512,20 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		targetRec.CommitSHA = ""
 		targetRec.PendingFallbackReason = notice.Outcome.FallbackReason
 		targetRec.PendingFallbackArtifacts = slices.Clone(notice.Outcome.FallbackArtifacts)
+		if targetRec.CurrentEpoch == 0 {
+			targetRec.CurrentEpoch = 1
+		}
+		expectedEpoch := targetRec.CurrentEpoch + 1
+		rec.FallbackAdvancing = &fallbackAdvanceGuard{
+			FallbackName:    fbName,
+			TriggerNodeAddr: notice.NodeAddr,
+			SourceEpoch:     notice.Epoch,
+			TargetNodeAddr:  targetCanon,
+			ExpectedEpoch:   expectedEpoch,
+			Reason:          notice.Outcome.FallbackReason,
+			ResetNodeAddrs:  slices.Clone(resetActs),
+			CancelMerges:    persistedFallbackCancels(cancelMerges),
+		}
 		advanceAct = &struct {
 			canonAddr string
 			req       *node.AdvanceForReworkReq
@@ -2380,12 +2535,15 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 				BaseSHA:           targetRec.BaseSHA,
 				BasedSource:       targetRec.BasedSource,
 				Reason:            notice.Outcome.FallbackReason,
+				ExpectedEpoch:     expectedEpoch,
 				FallbackArtifacts: slices.Clone(notice.Outcome.FallbackArtifacts),
 			},
 		}
 		shouldReconcile = !st.ManualPaused
 	}
 
+	rec.LastAckedEventEpoch = notice.Epoch
+	rec.LastAckedEventStatus = notice.Status
 	if st.Status != prevStatus {
 		statusChanged = true
 	}
@@ -2401,23 +2559,48 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	if isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 	}
+	if a.opts.ClientProvider != nil && shouldReconcile {
+		if a.opts.ReminderScheduler != nil && a.ID() != "" {
+			_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
+				ctx,
+				RunActorType,
+				a.ID(),
+				a.opts.ReconcileReminder,
+				protocol.DefaultRelayWakeDelay,
+				a.opts.ReconcileInterval,
+			)
+		}
+		return &OnNodeEventResp{
+			Accepted:  true,
+			RunStatus: st.Status,
+		}, nil
+	}
 
 	for _, cm := range cancelMerges {
-		_, _ = a.opts.MergeController.CancelByRun(ctx, cm.repoURL, cm.targetBranch, cm.req)
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		_, _ = a.opts.MergeController.CancelByRun(stepCtx, cm.repoURL, cm.targetBranch, cm.req)
+		cancelStep()
 	}
 	for _, rs := range resetActs {
-		resp, rErr := a.opts.NodeController.ResetForRerun(ctx, st.RunID, rs, &node.ResetForRerunReq{
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		resp, rErr := a.opts.NodeController.ResetForRerun(stepCtx, st.RunID, rs, &node.ResetForRerunReq{
 			ClearBaseSHA: true,
 			Reason:       "upstream fallback cascade",
 		})
+		cancelStep()
 		if rErr == nil && resp != nil {
 			a.updateNodeEpochFromRPC(ctx, rs, resp.Epoch, node.StatusPending)
 		}
 	}
+	if advanceAct != nil && (len(cancelMerges) > 0 || len(resetActs) > 0) {
+		a.clearFallbackCascadeActions(ctx, notice.NodeAddr, notice.Epoch, advanceAct.canonAddr)
+	}
 	if advanceAct != nil {
-		resp, aErr := a.opts.NodeController.AdvanceForRework(ctx, st.RunID, advanceAct.canonAddr, advanceAct.req)
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, advanceAct.canonAddr, advanceAct.req)
+		cancelStep()
 		if aErr == nil && resp != nil {
-			a.updateNodeEpochFromRPC(ctx, advanceAct.canonAddr, resp.Epoch, node.StatusPending)
+			a.completeFallbackAdvance(ctx, notice.NodeAddr, notice.Epoch, advanceAct.canonAddr, advanceAct.req.ExpectedEpoch, resp.Epoch)
 		}
 	}
 
@@ -2428,6 +2611,196 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		Accepted:  true,
 		RunStatus: st.Status,
 	}, nil
+}
+
+func isDuplicateAckedNodeEvent(rec *nodeStateRecord, notice *node.NodeEventNotification) bool {
+	return rec != nil &&
+		notice != nil &&
+		rec.LastAckedEventEpoch != 0 &&
+		rec.LastAckedEventEpoch == notice.Epoch &&
+		rec.LastAckedEventStatus == notice.Status
+}
+
+func cloneFallbackAdvanceGuard(guard *fallbackAdvanceGuard) *fallbackAdvanceGuard {
+	if guard == nil {
+		return nil
+	}
+	cp := *guard
+	return &cp
+}
+
+func persistedFallbackCancels(actions []cancelMergeAction) []fallbackCancelMerge {
+	if len(actions) == 0 {
+		return nil
+	}
+	out := make([]fallbackCancelMerge, 0, len(actions))
+	for _, action := range actions {
+		if action.req == nil {
+			continue
+		}
+		out = append(out, fallbackCancelMerge{
+			RepoURL:      action.repoURL,
+			TargetBranch: action.targetBranch,
+			Request:      *action.req,
+		})
+	}
+	return out
+}
+
+func (a *RunActor) clearFallbackCascadeActions(
+	ctx context.Context,
+	triggerAddr string,
+	sourceEpoch uint64,
+	targetAddr string,
+) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return
+	}
+	triggerRec := st.Nodes[triggerAddr]
+	if triggerRec == nil || triggerRec.FallbackAdvancing == nil {
+		return
+	}
+	guard := triggerRec.FallbackAdvancing
+	if guard.SourceEpoch != sourceEpoch || guard.TargetNodeAddr != targetAddr {
+		return
+	}
+	guard.ResetNodeAddrs = nil
+	guard.CancelMerges = nil
+	_ = a.saveStateLocked(ctx, st)
+}
+
+func (a *RunActor) retryFallbackAdvance(ctx context.Context, guard *fallbackAdvanceGuard, notice *node.NodeEventNotification) {
+	if guard == nil || notice == nil || notice.Outcome == nil || strings.TrimSpace(guard.TargetNodeAddr) == "" {
+		return
+	}
+	if a.opts.ClientProvider != nil {
+		if a.opts.ReminderScheduler != nil && a.ID() != "" {
+			_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
+				ctx,
+				RunActorType,
+				a.ID(),
+				a.opts.ReconcileReminder,
+				protocol.DefaultRelayWakeDelay,
+				a.opts.ReconcileInterval,
+			)
+		}
+		return
+	}
+
+	a.mu.Lock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		a.mu.Unlock()
+		return
+	}
+	targetRec := st.Nodes[guard.TargetNodeAddr]
+	triggerRec := st.Nodes[guard.TriggerNodeAddr]
+	if targetRec == nil || triggerRec == nil || triggerRec.FallbackAdvancing == nil {
+		a.mu.Unlock()
+		return
+	}
+	current := triggerRec.FallbackAdvancing
+	if current.FallbackName != guard.FallbackName ||
+		current.SourceEpoch != guard.SourceEpoch ||
+		current.TargetNodeAddr != guard.TargetNodeAddr ||
+		current.ExpectedEpoch != guard.ExpectedEpoch {
+		a.mu.Unlock()
+		return
+	}
+	req := &node.AdvanceForReworkReq{
+		BaseSHA:           targetRec.BaseSHA,
+		BasedSource:       targetRec.BasedSource,
+		Reason:            notice.Outcome.FallbackReason,
+		ExpectedEpoch:     guard.ExpectedEpoch,
+		FallbackArtifacts: slices.Clone(notice.Outcome.FallbackArtifacts),
+	}
+	runID := st.RunID
+	a.mu.Unlock()
+
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	resp, advanceErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, guard.TargetNodeAddr, req)
+	cancelStep()
+	if advanceErr != nil || resp == nil {
+		return
+	}
+	a.completeFallbackAdvance(ctx, guard.TriggerNodeAddr, guard.SourceEpoch, guard.TargetNodeAddr, guard.ExpectedEpoch, resp.Epoch)
+
+	_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "duplicate_fallback_advance"})
+}
+
+func (a *RunActor) completeFallbackAdvance(
+	ctx context.Context,
+	triggerAddr string,
+	sourceEpoch uint64,
+	targetAddr string,
+	expectedEpoch uint64,
+	reportedEpoch uint64,
+) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return
+	}
+	targetRec := st.Nodes[targetAddr]
+	triggerRec := st.Nodes[triggerAddr]
+	if targetRec == nil || triggerRec == nil {
+		return
+	}
+	if reportedEpoch > targetRec.CurrentEpoch {
+		targetRec.CurrentEpoch = reportedEpoch
+	}
+	targetRec.Status = node.StatusPending
+	if guard := triggerRec.FallbackAdvancing; guard != nil &&
+		guard.TriggerNodeAddr == triggerAddr &&
+		guard.SourceEpoch == sourceEpoch &&
+		guard.TargetNodeAddr == targetAddr &&
+		reportedEpoch >= expectedEpoch {
+		triggerRec.FallbackAdvancing = nil
+	}
+	_ = a.saveStateLocked(ctx, st)
+}
+
+func collectFallbackAdvanceActions(st *persistedRunState) []fallbackAdvanceAction {
+	if st == nil {
+		return nil
+	}
+	var actions []fallbackAdvanceAction
+	for _, rec := range st.Nodes {
+		if rec == nil || rec.FallbackAdvancing == nil {
+			continue
+		}
+		guard := rec.FallbackAdvancing
+		if st.Nodes[guard.TargetNodeAddr] == nil {
+			continue
+		}
+		actions = append(actions, fallbackAdvanceAction{
+			runID:           st.RunID,
+			triggerNodeAddr: guard.TriggerNodeAddr,
+			targetNodeAddr:  guard.TargetNodeAddr,
+			sourceEpoch:     guard.SourceEpoch,
+			expectedEpoch:   guard.ExpectedEpoch,
+			reason:          guard.Reason,
+			resetNodeAddrs:  slices.Clone(guard.ResetNodeAddrs),
+			cancelMerges:    slices.Clone(guard.CancelMerges),
+		})
+	}
+	return actions
+}
+
+func isFallbackAdvanceTarget(st *persistedRunState, targetNodeAddr string) bool {
+	if st == nil {
+		return false
+	}
+	for _, rec := range st.Nodes {
+		if rec != nil && rec.FallbackAdvancing != nil && rec.FallbackAdvancing.TargetNodeAddr == targetNodeAddr {
+			return true
+		}
+	}
+	return false
 }
 
 // OnMergeCandidateResult handles MergeActor candidate outcomes, single-source MergeReworkSource,
@@ -4115,6 +4488,7 @@ func resetMergeRecordForCascade(rec *nodeStateRecord) {
 	rec.EnqueuedSources = make(map[string]string)
 	rec.MergeCandidates = make(map[string]MergeCandidateTrack)
 	rec.ReworkCounts = nil
+	rec.FallbackAdvancing = nil
 	rec.ErrorMessage = ""
 }
 
@@ -4148,6 +4522,7 @@ func resetWorkerRecordForCascade(rec *nodeStateRecord, clearBase bool) {
 	rec.CommitSHA = ""
 	rec.Result = nil
 	rec.Artifacts = nil
+	rec.FallbackAdvancing = nil
 	rec.ErrorMessage = ""
 }
 

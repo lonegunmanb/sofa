@@ -21,6 +21,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -60,6 +61,7 @@ type persistedNodeState struct {
 	DecisionCards                []DecisionCard                   `json:"decision_cards,omitempty"`
 	Outcome                      *runner.NodeOutcome              `json:"outcome,omitempty"`
 	LastError                    string                           `json:"last_error,omitempty"`
+	PendingEventAcks             []NodeEventNotification          `json:"pending_event_acks,omitempty"`
 }
 
 func defaultNodeState(actorID string) persistedNodeState {
@@ -116,6 +118,7 @@ func (s persistedNodeState) clone() persistedNodeState {
 	out.Approval = cloneApprovalRecord(s.Approval)
 	out.DecisionCards = cloneDecisionCards(s.DecisionCards)
 	out.Outcome = cloneNodeOutcome(s.Outcome)
+	out.PendingEventAcks = cloneNodeEventNotifications(s.PendingEventAcks)
 	return out
 }
 
@@ -194,6 +197,101 @@ func NewNodeActor(opts Options) *NodeActor {
 	return a
 }
 
+func (a *NodeActor) ensureEventAckReminder(ctx context.Context, dueTime time.Duration) {
+	remSched := a.reminderScheduler
+	actorID := a.effectiveActorID()
+	if remSched == nil || actorID == "" {
+		return
+	}
+	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	defer cancel()
+	_ = remSched.RegisterSlotRetryReminder(
+		stepCtx,
+		ActorType,
+		actorID,
+		DefaultEventAckReminderName,
+		dueTime,
+		protocol.DefaultOutboxRetryPeriod,
+	)
+}
+
+func (a *NodeActor) unregisterEventAckReminder(ctx context.Context) {
+	remSched := a.reminderScheduler
+	actorID := a.effectiveActorID()
+	if remSched == nil || actorID == "" {
+		return
+	}
+	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	defer cancel()
+	_ = remSched.UnregisterSlotRetryReminder(stepCtx, ActorType, actorID, DefaultEventAckReminderName)
+}
+
+func (a *NodeActor) deliverPendingNodeEvents(ctx context.Context) {
+	if a.clientProvider != nil {
+		a.mu.Lock()
+		state, err := a.loadStateLocked(ctx)
+		hasPending := err == nil && len(state.PendingEventAcks) > 0
+		a.mu.Unlock()
+		if hasPending {
+			a.ensureEventAckReminder(ctx, protocol.DefaultRelayWakeDelay)
+		}
+		return
+	}
+	a.flushPendingNodeEventAcks(ctx)
+}
+
+func (a *NodeActor) flushPendingNodeEventAcks(ctx context.Context) {
+	for {
+		a.mu.Lock()
+		state, err := a.loadStateLocked(ctx)
+		if err != nil {
+			a.mu.Unlock()
+			return
+		}
+		if len(state.PendingEventAcks) == 0 {
+			a.mu.Unlock()
+			a.unregisterEventAckReminder(ctx)
+			return
+		}
+		event := cloneNodeEventNotification(state.PendingEventAcks[0])
+		notifier := a.runNotifier
+		a.mu.Unlock()
+		if notifier == nil {
+			return
+		}
+
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		verdict := notifier.NotifyNodeEvent(stepCtx, event)
+		cancel()
+		directive := protocol.LookupOutboxTransition(protocol.BoundaryNodeToRun, protocol.OutboxPendingAck, verdict)
+
+		a.mu.Lock()
+		state, err = a.loadStateLocked(ctx)
+		if err != nil {
+			a.mu.Unlock()
+			return
+		}
+		changed := false
+		if directive.ClearOutboxItem {
+			changed = removePendingEventAck(&state, event.Epoch, event.Status)
+		}
+		if changed {
+			_ = a.saveStateLocked(ctx, state)
+		}
+		empty := len(state.PendingEventAcks) == 0
+		a.mu.Unlock()
+
+		if empty {
+			a.unregisterEventAckReminder(ctx)
+			return
+		}
+		if directive.EnsureRetryTimer {
+			a.ensureEventAckReminder(ctx, protocol.DefaultOutboxRetryPeriod)
+			return
+		}
+	}
+}
+
 // Type implements actor.ServerContext.
 func (a *NodeActor) Type() string {
 	return ActorType
@@ -261,6 +359,7 @@ func (a *NodeActor) StartOrResume(ctx context.Context, req *StartOrResumeReq) (*
 
 	if state.ManualPaused || state.Status == StatusWaitingHuman || state.Status == StatusPaused || state.Status == StatusFailed || (req.ForceResume && state.Status == StatusRunning) {
 		state.CurrentEpoch++
+		prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 		clearLeaseLocked(&state)
 	}
 	state.ManualPaused = false
@@ -276,9 +375,16 @@ func (a *NodeActor) StartOrResume(ctx context.Context, req *StartOrResumeReq) (*
 	return a.dispatchCurrentEpoch(ctx, targetEpoch, false)
 }
 
-// ReminderCall handles persistent QUEUED_SLOT retry ticks with explicit Set+Save persistence.
-func (a *NodeActor) ReminderCall(_ string, _ []byte, _ string, _ string) {
+// ReminderCall handles persistent QUEUED_SLOT and RunActor acknowledgement retry ticks.
+func (a *NodeActor) ReminderCall(reminderName string, _ []byte, _ string, _ string) {
 	ctx := context.Background()
+	if reminderName == DefaultEventAckReminderName {
+		a.flushPendingNodeEventAcks(ctx)
+		return
+	}
+	if reminderName != "" && reminderName != a.reminderName {
+		return
+	}
 
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
@@ -331,29 +437,28 @@ func (a *NodeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDea
 	}
 
 	state.CurrentEpoch++
+	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearLeaseLocked(&state)
 	state.Status = StatusQueuedSlot
 	state.LastError = "worker dead: " + strings.TrimSpace(notice.Reason)
 	newEpoch := state.CurrentEpoch
 	runID, nodeAddr := state.RunID, state.NodeAddr
+	now := a.clock()
+	upsertPendingEventAck(&state, NodeEventNotification{
+		RunID:        runID,
+		NodeAddr:     nodeAddr,
+		Epoch:        newEpoch,
+		Status:       StatusQueuedSlot,
+		ErrorMessage: state.LastError,
+		OccurredAt:   now,
+	})
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
-	notifier := a.runNotifier
-	now := a.clock()
 	a.mu.Unlock()
 
-	if notifier != nil {
-		_ = notifier.NotifyNodeEvent(ctx, NodeEventNotification{
-			RunID:        runID,
-			NodeAddr:     nodeAddr,
-			Epoch:        newEpoch,
-			Status:       StatusQueuedSlot,
-			ErrorMessage: state.LastError,
-			OccurredAt:   now,
-		})
-	}
+	a.deliverPendingNodeEvents(ctx)
 
 	dispResp, dispErr := a.dispatchCurrentEpoch(ctx, newEpoch, true)
 	if dispErr != nil {
@@ -448,6 +553,8 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 			ErrorMessage: state.LastError,
 			OccurredAt:   a.clock(),
 		}
+		prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
+		upsertPendingEventAck(&state, *notifyEvent)
 	} else {
 		// planned pause: let RUNNING node finish its current execution, halt queued or pending work.
 		if state.Status == StatusQueuedSlot || state.Status == StatusPending {
@@ -469,7 +576,6 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 	dispatcher := a.workerDispatcher
 	slotMgr := a.slotManager
 	remSched := a.reminderScheduler
-	notifier := a.runNotifier
 	actorID := a.effectiveActorID()
 	remName := a.reminderName
 	a.mu.Unlock()
@@ -486,8 +592,9 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 			LeaseKey: releaseKey,
 		})
 	}
-	_ = notifyEvent
-	_ = notifier
+	if notifyEvent != nil {
+		a.deliverPendingNodeEvents(ctx)
+	}
 
 	return resp, nil
 }
@@ -570,6 +677,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	releaseKey = state.LeaseKey
 
 	state.CurrentEpoch++
+	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearLeaseLocked(&state)
 	state.Status = StatusPending
 	state.ManualPaused = false
@@ -620,10 +728,8 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	dispatcher := a.workerDispatcher
 	slotMgr := a.slotManager
 	remSched := a.reminderScheduler
-	notifier := a.runNotifier
 	actorID := a.effectiveActorID()
 	remName := a.reminderName
-	runID, nodeAddr := state.RunID, state.NodeAddr
 	a.mu.Unlock()
 
 	if remSched != nil && actorID != "" {
@@ -638,9 +744,6 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 			LeaseKey: releaseKey,
 		})
 	}
-	_ = notifier
-	_ = runID
-	_ = nodeAddr
 
 	return resp, nil
 }
@@ -683,6 +786,7 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	releaseKey = state.LeaseKey
 
 	state.CurrentEpoch++
+	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearLeaseLocked(&state)
 	state.Status = StatusPending
 	state.ManualPaused = false
@@ -723,10 +827,8 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	dispatcher := a.workerDispatcher
 	slotMgr := a.slotManager
 	remSched := a.reminderScheduler
-	notifier := a.runNotifier
 	actorID := a.effectiveActorID()
 	remName := a.reminderName
-	runID, nodeAddr := state.RunID, state.NodeAddr
 	a.mu.Unlock()
 
 	if remSched != nil && actorID != "" {
@@ -741,9 +843,6 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 			LeaseKey: releaseKey,
 		})
 	}
-	_ = notifier
-	_ = runID
-	_ = nodeAddr
 
 	return resp, nil
 }
@@ -858,11 +957,6 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		state.LastError = nonEmpty(req.Outcome.FailureReason, req.ErrMessage)
 	}
 
-	if err := a.saveStateLocked(ctx, state); err != nil {
-		a.mu.Unlock()
-		return nil, err
-	}
-
 	notify := NodeEventNotification{
 		RunID:        state.RunID,
 		NodeAddr:     state.NodeAddr,
@@ -873,6 +967,11 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		ErrorMessage: state.LastError,
 		OccurredAt:   now,
 	}
+	upsertPendingEventAck(&state, notify)
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
 	resp := &ReportNodeOutcomeResp{
 		Accepted:     true,
 		CurrentEpoch: state.CurrentEpoch,
@@ -880,7 +979,6 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		DecisionCard: createdCard,
 	}
 	slotMgr := a.slotManager
-	notifier := a.runNotifier
 	remSched := a.reminderScheduler
 	actorID := a.effectiveActorID()
 	remName := a.reminderName
@@ -895,9 +993,7 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 			LeaseKey: releaseKey,
 		})
 	}
-	if notifier != nil {
-		_ = notifier.NotifyNodeEvent(ctx, notify)
-	}
+	a.deliverPendingNodeEvents(ctx)
 	return resp, nil
 }
 
@@ -1003,11 +1099,6 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 	answeredCard := cloneDecisionCard(card)
 
 	if isManuallyPaused {
-		if err := a.saveStateLocked(ctx, state); err != nil {
-			a.mu.Unlock()
-			return nil, err
-		}
-		notifier := a.runNotifier
 		notify := NodeEventNotification{
 			RunID:        state.RunID,
 			NodeAddr:     state.NodeAddr,
@@ -1015,6 +1106,11 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 			Status:       state.Status,
 			DecisionCard: &answeredCard,
 			OccurredAt:   now,
+		}
+		upsertPendingEventAck(&state, notify)
+		if err := a.saveStateLocked(ctx, state); err != nil {
+			a.mu.Unlock()
+			return nil, err
 		}
 		resp := &SubmitDecisionResp{
 			Accepted:    true,
@@ -1024,21 +1120,15 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 			AutoResumed: false,
 		}
 		a.mu.Unlock()
-		if notifier != nil {
-			_ = notifier.NotifyNodeEvent(ctx, notify)
-		}
+		a.deliverPendingNodeEvents(ctx)
 		return resp, nil
 	}
 
 	state.CurrentEpoch++
+	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearLeaseLocked(&state)
 	state.Status = StatusQueuedSlot
 	newEpoch := state.CurrentEpoch
-	if err := a.saveStateLocked(ctx, state); err != nil {
-		a.mu.Unlock()
-		return nil, err
-	}
-	notifier := a.runNotifier
 	notify := NodeEventNotification{
 		RunID:        state.RunID,
 		NodeAddr:     state.NodeAddr,
@@ -1047,11 +1137,14 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 		DecisionCard: &answeredCard,
 		OccurredAt:   now,
 	}
+	upsertPendingEventAck(&state, notify)
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
 	a.mu.Unlock()
 
-	if notifier != nil {
-		_ = notifier.NotifyNodeEvent(ctx, notify)
-	}
+	a.deliverPendingNodeEvents(ctx)
 
 	dispResp, dispErr := a.dispatchCurrentEpoch(ctx, newEpoch, true)
 	if dispErr != nil {
@@ -1629,10 +1722,6 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 	slotMgr := a.slotManager
 	dispatcher := a.workerDispatcher
 	remSched := a.reminderScheduler
-	notifier := a.runNotifier
-	if !notifyRun {
-		notifier = nil
-	}
 	retryInterval := a.slotRetryInterval
 	remName := a.reminderName
 	a.mu.Unlock()
@@ -1681,7 +1770,7 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		} else if claimResp != nil && claimResp.Reason != "" {
 			reason = claimResp.Reason
 		}
-		return a.enterQueuedSlot(ctx, expectedEpoch, reason, remSched, notifier, actorID, remName, retryInterval)
+		return a.enterQueuedSlot(ctx, expectedEpoch, reason, remSched, notifyRun, actorID, remName, retryInterval)
 	}
 
 	// Step 3: Commit RUNNING + lease info BEFORE calling StartNode so concurrent Outcome callbacks match.
@@ -1709,6 +1798,15 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 	state.WorkerProcessID = claimResp.ProcessID
 	state.WorkerAppID = claimResp.AppID
 	state.LastError = ""
+	if notifyRun {
+		upsertPendingEventAck(&state, NodeEventNotification{
+			RunID:      runID,
+			NodeAddr:   nodeAddr,
+			Epoch:      expectedEpoch,
+			Status:     StatusRunning,
+			OccurredAt: a.clock(),
+		})
+	}
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		a.mu.Unlock()
 		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
@@ -1730,20 +1828,14 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		}
 		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
 		_, _ = slotMgr.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: claimResp.ProcessID, Reason: errMsg})
-		return a.enterQueuedSlot(ctx, expectedEpoch, errMsg, remSched, notifier, actorID, remName, retryInterval)
+		return a.enterQueuedSlot(ctx, expectedEpoch, errMsg, remSched, notifyRun, actorID, remName, retryInterval)
 	}
 
 	if remSched != nil && actorID != "" {
 		_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, remName)
 	}
-	if notifier != nil {
-		_ = notifier.NotifyNodeEvent(ctx, NodeEventNotification{
-			RunID:      runID,
-			NodeAddr:   nodeAddr,
-			Epoch:      expectedEpoch,
-			Status:     StatusRunning,
-			OccurredAt: a.clock(),
-		})
+	if notifyRun {
+		a.deliverPendingNodeEvents(ctx)
 	}
 
 	return &StartOrResumeResp{
@@ -1761,7 +1853,7 @@ func (a *NodeActor) enterQueuedSlot(
 	expectedEpoch uint64,
 	reason string,
 	remSched ReminderScheduler,
-	notifier RunNotifier,
+	notifyRun bool,
 	actorID, remName string,
 	retryInterval time.Duration,
 ) (*StartOrResumeResp, error) {
@@ -1783,25 +1875,27 @@ func (a *NodeActor) enterQueuedSlot(
 	clearLeaseLocked(&state)
 	state.Status = StatusQueuedSlot
 	state.LastError = reason
-	if err := a.saveStateLocked(ctx, state); err != nil {
-		a.mu.Unlock()
-		return nil, err
-	}
-	runID, nodeAddr := state.RunID, state.NodeAddr
-	a.mu.Unlock()
-
-	if remSched != nil && actorID != "" {
-		_ = remSched.RegisterSlotRetryReminder(ctx, ActorType, actorID, remName, retryInterval, retryInterval)
-	}
-	if notifier != nil {
-		_ = notifier.NotifyNodeEvent(ctx, NodeEventNotification{
-			RunID:        runID,
-			NodeAddr:     nodeAddr,
+	if notifyRun {
+		upsertPendingEventAck(&state, NodeEventNotification{
+			RunID:        state.RunID,
+			NodeAddr:     state.NodeAddr,
 			Epoch:        expectedEpoch,
 			Status:       StatusQueuedSlot,
 			ErrorMessage: reason,
 			OccurredAt:   a.clock(),
 		})
+	}
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	a.mu.Unlock()
+
+	if remSched != nil && actorID != "" {
+		_ = remSched.RegisterSlotRetryReminder(ctx, ActorType, actorID, remName, retryInterval, retryInterval)
+	}
+	if notifyRun {
+		a.deliverPendingNodeEvents(ctx)
 	}
 	return &StartOrResumeResp{
 		Accepted:     true,
@@ -1830,23 +1924,24 @@ func (a *NodeActor) failDispatch(ctx context.Context, expectedEpoch uint64, noti
 	clearLeaseLocked(&state)
 	state.Status = StatusFailed
 	state.LastError = reason
-	if err := a.saveStateLocked(ctx, state); err != nil {
-		a.mu.Unlock()
-		return nil, err
-	}
-	notifier := a.runNotifier
-	runID, nodeAddr := state.RunID, state.NodeAddr
-	a.mu.Unlock()
-
-	if notifyRun && notifier != nil {
-		_ = notifier.NotifyNodeEvent(ctx, NodeEventNotification{
-			RunID:        runID,
-			NodeAddr:     nodeAddr,
+	if notifyRun {
+		upsertPendingEventAck(&state, NodeEventNotification{
+			RunID:        state.RunID,
+			NodeAddr:     state.NodeAddr,
 			Epoch:        expectedEpoch,
 			Status:       StatusFailed,
 			ErrorMessage: reason,
 			OccurredAt:   a.clock(),
 		})
+	}
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	a.mu.Unlock()
+
+	if notifyRun {
+		a.deliverPendingNodeEvents(ctx)
 	}
 	return &StartOrResumeResp{
 		Accepted:     false,
@@ -2400,6 +2495,105 @@ func cloneNodeOutcome(o *runner.NodeOutcome) *runner.NodeOutcome {
 	return &cp
 }
 
+func cloneNodeEventNotification(event NodeEventNotification) NodeEventNotification {
+	out := event
+	out.Outcome = cloneNodeOutcome(event.Outcome)
+	if event.DecisionCard != nil {
+		card := cloneDecisionCard(*event.DecisionCard)
+		out.DecisionCard = &card
+	}
+	return out
+}
+
+func cloneNodeEventNotifications(src []NodeEventNotification) []NodeEventNotification {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]NodeEventNotification, len(src))
+	for i, event := range src {
+		out[i] = cloneNodeEventNotification(event)
+	}
+	return out
+}
+
+func isIntermediateNodeEventStatus(status NodeStatus) bool {
+	return status == StatusQueuedSlot || status == StatusRunning
+}
+
+func isTerminalNodeEventStatus(status NodeStatus) bool {
+	switch status {
+	case StatusSucceeded, StatusWaitingHuman, StatusFallbackTriggered, StatusFailed, StatusPaused:
+		return true
+	default:
+		return false
+	}
+}
+
+func upsertPendingEventAck(state *persistedNodeState, event NodeEventNotification) {
+	event = cloneNodeEventNotification(event)
+	for i := range state.PendingEventAcks {
+		pending := state.PendingEventAcks[i]
+		if pending.Epoch == event.Epoch && pending.Status == event.Status {
+			state.PendingEventAcks[i] = event
+			return
+		}
+	}
+	if isIntermediateNodeEventStatus(event.Status) {
+		for i, pending := range state.PendingEventAcks {
+			if pending.Epoch == event.Epoch && isTerminalNodeEventStatus(pending.Status) {
+				return
+			}
+			if pending.Epoch == event.Epoch && isIntermediateNodeEventStatus(pending.Status) {
+				state.PendingEventAcks[i] = event
+				return
+			}
+		}
+	}
+	if isTerminalNodeEventStatus(event.Status) {
+		out := make([]NodeEventNotification, 0, len(state.PendingEventAcks))
+		inserted := false
+		for _, pending := range state.PendingEventAcks {
+			if pending.Epoch == event.Epoch && isIntermediateNodeEventStatus(pending.Status) {
+				if !inserted {
+					out = append(out, event)
+					inserted = true
+				}
+				continue
+			}
+			out = append(out, pending)
+		}
+		if inserted {
+			state.PendingEventAcks = out
+			return
+		}
+	}
+	state.PendingEventAcks = append(state.PendingEventAcks, event)
+}
+
+func prunePendingIntermediateEventsBelowEpoch(state *persistedNodeState, epoch uint64) {
+	if len(state.PendingEventAcks) == 0 {
+		return
+	}
+	out := state.PendingEventAcks[:0]
+	for _, event := range state.PendingEventAcks {
+		if event.Epoch < epoch && isIntermediateNodeEventStatus(event.Status) {
+			continue
+		}
+		out = append(out, event)
+	}
+	state.PendingEventAcks = out
+}
+
+func removePendingEventAck(state *persistedNodeState, epoch uint64, status NodeStatus) bool {
+	for i, event := range state.PendingEventAcks {
+		if event.Epoch == epoch && event.Status == status {
+			state.PendingEventAcks = append(state.PendingEventAcks[:i], state.PendingEventAcks[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
 func cloneDispatchSpec(d *DispatchSpec) *DispatchSpec {
 	if d == nil {
 		return nil
@@ -2538,22 +2732,42 @@ func (n *daprRunNotifier) RegisterManagedBranch(ctx context.Context, req Registe
 	return err
 }
 
-func (n *daprRunNotifier) NotifyNodeEvent(ctx context.Context, event NodeEventNotification) error {
+func (n *daprRunNotifier) NotifyNodeEvent(ctx context.Context, event NodeEventNotification) protocol.AckVerdict {
 	c := n.clientProvider()
 	if c == nil || strings.TrimSpace(event.RunID) == "" {
-		return nil
+		return protocol.AckRetryableError
 	}
 	data, err := json.Marshal(event)
 	if err != nil {
-		return err
+		return protocol.AckRetryableError
 	}
-	_, err = c.InvokeActor(ctx, &daprclient.InvokeActorRequest{
+	raw, err := c.InvokeActor(ctx, &daprclient.InvokeActorRequest{
 		ActorType: "RunActor",
 		ActorID:   event.RunID,
 		Method:    "OnNodeEvent",
 		Data:      data,
 	})
-	return err
+	if err != nil {
+		return protocol.AckRetryableError
+	}
+	var resp struct {
+		Accepted   bool   `json:"accepted"`
+		StaleEpoch bool   `json:"stale_epoch,omitempty"`
+		RunStatus  string `json:"run_status"`
+		ErrorCode  string `json:"error_code,omitempty"`
+	}
+	if err := json.Unmarshal(raw.Data, &resp); err != nil {
+		return protocol.AckRetryableError
+	}
+	if resp.StaleEpoch ||
+		strings.EqualFold(resp.ErrorCode, "NOT_FOUND") ||
+		strings.EqualFold(resp.RunStatus, "DELETED") {
+		return protocol.AckStaleOrDeleted
+	}
+	if resp.Accepted {
+		return protocol.AckAccepted
+	}
+	return protocol.AckRetryableError
 }
 
 type daprReminderScheduler struct {

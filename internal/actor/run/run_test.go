@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/lonegunmanb/golden"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
@@ -505,6 +506,8 @@ func (c *fakeConfigManager) DeleteRunScope(_ context.Context, req *actorcfg.Dele
 type fakeReminderScheduler struct {
 	mu         sync.Mutex
 	registered map[string]bool
+	dueTimes   []time.Duration
+	periods    []time.Duration
 	unregCalls int
 }
 
@@ -512,10 +515,12 @@ func newFakeReminderScheduler() *fakeReminderScheduler {
 	return &fakeReminderScheduler{registered: make(map[string]bool)}
 }
 
-func (r *fakeReminderScheduler) EnsureReconcileReminder(_ context.Context, actorType, actorID, reminderName string, _, _ time.Duration) error {
+func (r *fakeReminderScheduler) EnsureReconcileReminder(_ context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.registered[actorType+"/"+actorID+"/"+reminderName] = true
+	r.dueTimes = append(r.dueTimes, dueTime)
+	r.periods = append(r.periods, period)
 	return nil
 }
 
@@ -684,6 +689,26 @@ func (h *runHarness) rebuildColdRunActor(t *testing.T) {
 	fresh := run.NewRunActor(run.RunOptions{
 		BlobStore:         h.blobStore,
 		BundleCacheRoot:   filepath.Join(t.TempDir(), "cold-bundles"),
+		NodeController:    h.nodeCtrl,
+		MergeController:   h.mergeCtrl,
+		OperatorIndex:     &operatorAdapter{op: h.opActor},
+		ConfigManager:     h.cfgMgr,
+		EventPublisher:    h.events,
+		ReminderScheduler: h.remSched,
+		GitAdapter:        h.gitAdapter,
+	})
+	fresh.SetID(h.runID)
+	fresh.SetStateManager(h.runSM)
+	h.runActor = fresh
+	h.runClient = run.NewDirectRunClient(fresh)
+}
+
+func (h *runHarness) useDaprRelayMode(t *testing.T) {
+	t.Helper()
+	fresh := run.NewRunActor(run.RunOptions{
+		ClientProvider:    func() daprclient.Client { return nil },
+		BlobStore:         h.blobStore,
+		BundleCacheRoot:   filepath.Join(t.TempDir(), "dapr-relay-bundles"),
 		NodeController:    h.nodeCtrl,
 		MergeController:   h.mergeCtrl,
 		OperatorIndex:     &operatorAdapter{op: h.opActor},
@@ -1253,6 +1278,240 @@ worker "step3" {
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusFailed, st.Status)
 	assert.Contains(t, st.ErrorMessage, "max_reworks")
+}
+
+func TestRunActor_DuplicateFallbackNodeEventNeverDoubleCountsOrDoubleResets(t *testing.T) {
+	h := newRunHarness(t, "run-fallback-duplicate-001")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "step1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Step 1"
+}
+
+worker "step2" {
+  upstream      = worker.step1
+  model         = "gpt-5"
+  system_prompt = "Step 2"
+}
+
+worker "step3" {
+  upstream      = worker.step2
+  model         = "gpt-5"
+  system_prompt = "Step 3"
+
+  artifact "diag" {
+    type        = "file"
+    path        = "diag.txt"
+    description = "diag"
+  }
+
+  fallback "rework_step1" {
+    on          = ["qc_exhausted"]
+    target      = worker.step1
+    max_reworks = 1
+    artifacts   = [artifact("diag")]
+  }
+}
+`,
+	})
+
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	b1 := git.WorkBranchName(h.runID, "worker.step1")
+	b2 := git.WorkBranchName(h.runID, "worker.step2")
+	h.completeNode(t, "worker.step1", b1, shaW1, nil)
+	h.completeNode(t, "worker.step2", b2, shaW2, nil)
+
+	notice := &node.NodeEventNotification{
+		RunID:    h.runID,
+		NodeAddr: "worker.step3",
+		Epoch:    1,
+		Status:   node.StatusFallbackTriggered,
+		Outcome: &runner.NodeOutcome{
+			Status:            runner.StatusFallbackTriggered,
+			FallbackName:      "rework_step1",
+			FallbackTarget:    "worker.step1",
+			FallbackReason:    "qc_exhausted",
+			FallbackArtifacts: []artifact.PublishedArtifact{{ID: "art_diag_1", Name: "diag", Type: "file", RelPath: "diag.txt"}},
+		},
+	}
+
+	for i := 0; i < 3; i++ {
+		resp, callErr := h.runActor.OnNodeEvent(h.ctx, notice)
+		require.NoError(t, callErr)
+		require.NotNil(t, resp)
+		assert.True(t, resp.Accepted, "duplicate fallback delivery %d must be acknowledged", i+1)
+	}
+
+	state := loadPersistedRunStateMap(t, h.runSM)
+	step3 := persistedNodeRecord(t, state, "worker.step3")
+	counts, ok := step3["fallback_counts"].(map[string]any)
+	require.True(t, ok)
+	require.Equal(t, float64(1), counts["rework_step1"])
+
+	step1 := h.nodeCtrl.snapshot(h.runID, "worker.step1")
+	assert.Equal(t, uint64(2), step1.epoch)
+	require.Len(t, step1.advanceCalls, 1)
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.step2").resetCalls, 1)
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.step3").resetCalls, 1)
+}
+
+func TestRunActor_DaprModeRelaysReconcileAfterNodeEventPersistence(t *testing.T) {
+	h := newRunHarness(t, "run-node-event-relay-001")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "step1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Step 1"
+}
+
+worker "step2" {
+  upstream      = worker.step1
+  model         = "gpt-5"
+  system_prompt = "Step 2"
+}
+`,
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	h.useDaprRelayMode(t)
+
+	h.remSched.mu.Lock()
+	dueBefore := len(h.remSched.dueTimes)
+	h.remSched.mu.Unlock()
+	h.completeNode(t, "worker.step1", git.WorkBranchName(h.runID, "worker.step1"), shaW1, nil)
+
+	assert.Zero(t, h.nodeCtrl.snapshot(h.runID, "worker.step2").startCalls,
+		"Dapr mode must return acknowledgement before running Reconcile")
+	h.remSched.mu.Lock()
+	require.Greater(t, len(h.remSched.dueTimes), dueBefore)
+	assert.Equal(t, 10*time.Millisecond, h.remSched.dueTimes[len(h.remSched.dueTimes)-1])
+	assert.Equal(t, 5*time.Second, h.remSched.periods[len(h.remSched.periods)-1])
+	h.remSched.mu.Unlock()
+
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "test relay"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, h.nodeCtrl.snapshot(h.runID, "worker.step2").startCalls)
+}
+
+func TestRunActor_DaprFallbackRelayPersistsAdvanceAndResets(t *testing.T) {
+	h := newRunHarness(t, "run-fallback-relay-001")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "step1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Step 1"
+}
+
+worker "step2" {
+  upstream      = worker.step1
+  model         = "gpt-5"
+  system_prompt = "Step 2"
+}
+
+worker "step3" {
+  upstream      = worker.step2
+  model         = "gpt-5"
+  system_prompt = "Step 3"
+
+  fallback "rework_step1" {
+    on          = ["qc_exhausted"]
+    target      = worker.step1
+    max_reworks = 1
+  }
+}
+`,
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	h.useDaprRelayMode(t)
+
+	resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:    h.runID,
+		NodeAddr: "worker.step3",
+		Epoch:    1,
+		Status:   node.StatusFallbackTriggered,
+		Outcome: &runner.NodeOutcome{
+			Status:         runner.StatusFallbackTriggered,
+			FallbackName:   "rework_step1",
+			FallbackTarget: "worker.step1",
+			FallbackReason: "qc_exhausted",
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.step1").advanceCalls,
+		"fallback advance must be relayed to a later actor turn")
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.step2").resetCalls)
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.step3").resetCalls)
+
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "fallback relay test"})
+	require.NoError(t, err)
+	step1 := h.nodeCtrl.snapshot(h.runID, "worker.step1")
+	assert.Equal(t, uint64(2), step1.epoch)
+	assert.Len(t, step1.advanceCalls, 1)
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.step2").resetCalls, 1)
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.step3").resetCalls, 1)
+
+	state := loadPersistedRunStateMap(t, h.runSM)
+	step3 := persistedNodeRecord(t, state, "worker.step3")
+	assert.NotContains(t, step3, "fallback_advancing")
 }
 
 func TestRunActor_MergeReworkSourceSingleInstanceIsolation(t *testing.T) {

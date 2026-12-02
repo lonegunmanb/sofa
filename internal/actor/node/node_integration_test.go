@@ -33,6 +33,7 @@ import (
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -136,11 +137,11 @@ func (n *ledgerRunNotifier) RegisterManagedBranch(_ context.Context, req node.Re
 	return n.ledger.Register(req.RepoURL, req.Branch, req.BaseSHA, req.Kind, req.NodeAddr, req.Epoch)
 }
 
-func (n *ledgerRunNotifier) NotifyNodeEvent(_ context.Context, ev node.NodeEventNotification) error {
+func (n *ledgerRunNotifier) NotifyNodeEvent(_ context.Context, ev node.NodeEventNotification) protocol.AckVerdict {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.events = append(n.events, ev)
-	return nil
+	return protocol.AckAccepted
 }
 
 type itSandboxEngine struct{}

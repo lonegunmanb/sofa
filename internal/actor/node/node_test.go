@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
@@ -19,6 +20,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
@@ -260,11 +262,16 @@ func (f *fakeWorkerDispatcher) AbortNode(_ context.Context, appID string, req da
 }
 
 type fakeRunNotifier struct {
-	mu           sync.Mutex
-	branches     []node.RegisterManagedBranchReq
-	events       []node.NodeEventNotification
-	branchErr    error
-	branchErrMap map[string]error
+	mu             sync.Mutex
+	branches       []node.RegisterManagedBranchReq
+	events         []node.NodeEventNotification
+	branchErr      error
+	branchErrMap   map[string]error
+	eventErrs      []error
+	eventStale     bool
+	eventNotFound  bool
+	eventDeleted   bool
+	acceptedStatus string
 }
 
 func (f *fakeRunNotifier) RegisterManagedBranch(_ context.Context, req node.RegisterManagedBranchReq) error {
@@ -280,23 +287,38 @@ func (f *fakeRunNotifier) RegisterManagedBranch(_ context.Context, req node.Regi
 	return nil
 }
 
-func (f *fakeRunNotifier) NotifyNodeEvent(_ context.Context, ev node.NodeEventNotification) error {
+func (f *fakeRunNotifier) NotifyNodeEvent(_ context.Context, ev node.NodeEventNotification) protocol.AckVerdict {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.events = append(f.events, ev)
-	return nil
+	if len(f.eventErrs) > 0 {
+		err := f.eventErrs[0]
+		f.eventErrs = f.eventErrs[1:]
+		if err != nil {
+			return protocol.AckRetryableError
+		}
+	}
+	if f.eventStale || f.eventNotFound || f.eventDeleted {
+		return protocol.AckStaleOrDeleted
+	}
+	f.acceptedStatus = string(ev.Status)
+	return protocol.AckAccepted
 }
 
 type fakeReminderScheduler struct {
 	mu              sync.Mutex
 	registeredNames []string
+	registeredDue   []time.Duration
+	registeredEvery []time.Duration
 	unregistered    []string
 }
 
-func (f *fakeReminderScheduler) RegisterSlotRetryReminder(_ context.Context, _, _, reminderName string, _, _ time.Duration) error {
+func (f *fakeReminderScheduler) RegisterSlotRetryReminder(_ context.Context, _, _, reminderName string, dueTime, period time.Duration) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.registeredNames = append(f.registeredNames, reminderName)
+	f.registeredDue = append(f.registeredDue, dueTime)
+	f.registeredEvery = append(f.registeredEvery, period)
 	return nil
 }
 
@@ -305,6 +327,30 @@ func (f *fakeReminderScheduler) UnregisterSlotRetryReminder(_ context.Context, _
 	defer f.mu.Unlock()
 	f.unregistered = append(f.unregistered, reminderName)
 	return nil
+}
+
+func (f *fakeReminderScheduler) registeredCount(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	count := 0
+	for _, registered := range f.registeredNames {
+		if registered == name {
+			count++
+		}
+	}
+	return count
+}
+
+func (f *fakeReminderScheduler) unregisteredCount(name string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	count := 0
+	for _, unregistered := range f.unregistered {
+		if unregistered == name {
+			count++
+		}
+	}
+	return count
 }
 
 func newDirectStub(actorID string, a *node.NodeActor) *node.ClientStub {
@@ -385,6 +431,21 @@ func newTestRig(t *testing.T, runID, nodeAddr string) *testRig {
 		actor:     a,
 		stub:      newDirectStub(actorID, a),
 	}
+}
+
+func (r *testRig) newDaprModeActor() *node.NodeActor {
+	a := node.NewNodeActor(node.Options{
+		ClientProvider:    func() daprclient.Client { return nil },
+		ConfigResolver:    r.cfg,
+		SlotManager:       r.slots,
+		WorkerDispatcher:  r.workers,
+		RunNotifier:       r.runNotify,
+		ReminderScheduler: r.reminders,
+		SlotRetryInterval: 50 * time.Millisecond,
+	})
+	a.SetID(r.actorID)
+	a.SetStateManager(r.sm)
+	return a
 }
 
 func baseStartReq(runID, nodeAddr string) *node.StartOrResumeReq {
@@ -594,6 +655,140 @@ func TestNodeActor_QueuedSlotReminderRetryAndExplicitPersistence(t *testing.T) {
 	require.Len(t, rig2.slots.releaseCalls, 1)
 	require.Len(t, rig2.slots.suspectCalls, 1)
 	assert.Equal(t, "proc-1", rig2.slots.suspectCalls[0].ProcessID)
+}
+
+func TestNodeActor_OutboxRetriesNotifyNodeEventUntilRunActorAcks(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-node-outbox-retry"
+	nodeAddr := "worker.outbox"
+	rig := newTestRig(t, runID, nodeAddr)
+	rig.runNotify.eventErrs = []error{
+		errors.New("run actor temporarily unavailable"),
+		errors.New("run actor still unavailable"),
+		nil,
+	}
+
+	startResp, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	require.Equal(t, node.StatusRunning, startResp.Status)
+
+	outResp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID:    runID,
+		NodeAddr: nodeAddr,
+		Epoch:    startResp.Epoch,
+		LeaseID:  startResp.LeaseID,
+		Outcome:  runner.NodeOutcome{Status: runner.StatusSucceeded},
+	})
+	require.NoError(t, err)
+	require.True(t, outResp.Accepted)
+
+	committed := readCommittedNodeState(t, rig)
+	require.Len(t, committed.PendingEventAcks, 1, "failed notification must remain durably pending")
+	assert.Equal(t, startResp.Epoch, committed.PendingEventAcks[0].Epoch)
+	assert.Equal(t, node.StatusSucceeded, committed.PendingEventAcks[0].Status)
+	require.Equal(t, 1, rig.reminders.registeredCount("node-ack-retry"))
+
+	rig.actor.ReminderCall("node-ack-retry", nil, "", "")
+	committed = readCommittedNodeState(t, rig)
+	require.Len(t, committed.PendingEventAcks, 1, "second retryable failure must retain the event")
+
+	rig.actor.ReminderCall("node-ack-retry", nil, "", "")
+	committed = readCommittedNodeState(t, rig)
+	assert.Empty(t, committed.PendingEventAcks)
+	assert.GreaterOrEqual(t, len(rig.runNotify.events), 3)
+	assert.Equal(t, string(node.StatusSucceeded), rig.runNotify.acceptedStatus)
+	assert.GreaterOrEqual(t, rig.reminders.unregisteredCount("node-ack-retry"), 1)
+}
+
+func TestNodeActor_OutboxClearsImmediatelyOnStaleEpochOrDeletedRun(t *testing.T) {
+	tests := []struct {
+		name      string
+		configure func(*fakeRunNotifier)
+	}{
+		{
+			name: "stale epoch",
+			configure: func(n *fakeRunNotifier) {
+				n.eventStale = true
+			},
+		},
+		{
+			name: "run not found",
+			configure: func(n *fakeRunNotifier) {
+				n.eventNotFound = true
+			},
+		},
+		{
+			name: "run deleted",
+			configure: func(n *fakeRunNotifier) {
+				n.eventDeleted = true
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			runID := "run-node-outbox-stale"
+			nodeAddr := "worker.stale"
+			rig := newTestRig(t, runID, nodeAddr)
+			tc.configure(rig.runNotify)
+
+			startResp, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+			require.NoError(t, err)
+			require.Equal(t, node.StatusRunning, startResp.Status)
+
+			savesBefore := rig.sm.SaveCount()
+			outResp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+				RunID:    runID,
+				NodeAddr: nodeAddr,
+				Epoch:    startResp.Epoch,
+				LeaseID:  startResp.LeaseID,
+				Outcome:  runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: "fenced"},
+			})
+			require.NoError(t, err)
+			require.True(t, outResp.Accepted)
+			assert.GreaterOrEqual(t, rig.sm.SaveCount(), savesBefore+2,
+				"the pending event must be committed before the settling acknowledgement is applied")
+
+			committed := readCommittedNodeState(t, rig)
+			assert.Empty(t, committed.PendingEventAcks)
+			assert.GreaterOrEqual(t, rig.reminders.unregisteredCount("node-ack-retry"), 1)
+			assert.Equal(t, 1, len(rig.runNotify.events))
+		})
+	}
+}
+
+func TestNodeActor_DaprModePersistsAndSchedulesAckRelayWithoutCallingRunActor(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-node-outbox-dapr"
+	nodeAddr := "worker.dapr"
+	rig := newTestRig(t, runID, nodeAddr)
+	actor := rig.newDaprModeActor()
+
+	startResp, err := actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	require.Equal(t, node.StatusRunning, startResp.Status)
+
+	outResp, err := actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID:    runID,
+		NodeAddr: nodeAddr,
+		Epoch:    startResp.Epoch,
+		LeaseID:  startResp.LeaseID,
+		Outcome:  runner.NodeOutcome{Status: runner.StatusSucceeded},
+	})
+	require.NoError(t, err)
+	require.True(t, outResp.Accepted)
+
+	committed := readCommittedNodeState(t, rig)
+	require.Len(t, committed.PendingEventAcks, 1)
+	assert.Empty(t, rig.runNotify.events, "Dapr mode must return before invoking RunActor")
+	rig.reminders.mu.Lock()
+	require.NotEmpty(t, rig.reminders.registeredNames)
+	last := len(rig.reminders.registeredNames) - 1
+	assert.Equal(t, node.DefaultEventAckReminderName, rig.reminders.registeredNames[last])
+	assert.Equal(t, 10*time.Millisecond, rig.reminders.registeredDue[last])
+	assert.Equal(t, 5*time.Second, rig.reminders.registeredEvery[last])
+	rig.reminders.mu.Unlock()
 }
 
 func TestNodeActor_OnWorkerDeadTakeover(t *testing.T) {
@@ -994,9 +1189,10 @@ func TestNodeActor_AdvanceForReworkExpectedEpochBehindCurrentIsNoOp(t *testing.T
 // committedNodeState is the subset of the committed node_actor_v1 document these reset tests
 // assert: the pinned dispatch pair and the execution epoch.
 type committedNodeState struct {
-	Dispatch             *node.DispatchSpec          `json:"dispatch"`
-	CurrentEpoch         uint64                      `json:"current_epoch"`
-	PendingInterjections []session.HumanInterjection `json:"pending_interjections,omitempty"`
+	Dispatch             *node.DispatchSpec           `json:"dispatch"`
+	CurrentEpoch         uint64                       `json:"current_epoch"`
+	PendingInterjections []session.HumanInterjection  `json:"pending_interjections,omitempty"`
+	PendingEventAcks     []node.NodeEventNotification `json:"pending_event_acks,omitempty"`
 }
 
 // readCommittedNodeState decodes one snapshot of the committed (not staged) node_actor_v1 JSON, so

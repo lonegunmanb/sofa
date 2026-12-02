@@ -20,6 +20,7 @@ import (
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
 	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -36,6 +37,8 @@ const (
 	DefaultSlotRetryInterval = 1 * time.Second
 	// DefaultSlotRetryReminderName is the persistent Dapr reminder name for QUEUED_SLOT dispatch retries.
 	DefaultSlotRetryReminderName = "node-slot-retry"
+	// DefaultEventAckReminderName is the persistent Dapr reminder name for RunActor acknowledgement retries.
+	DefaultEventAckReminderName = "node-ack-retry"
 )
 
 const (
@@ -253,7 +256,7 @@ type NodeEventNotification struct {
 // RunNotifier abstracts synchronous RunActor ledger registration and node lifecycle callbacks.
 type RunNotifier interface {
 	RegisterManagedBranch(ctx context.Context, req RegisterManagedBranchReq) error
-	NotifyNodeEvent(ctx context.Context, event NodeEventNotification) error
+	NotifyNodeEvent(ctx context.Context, event NodeEventNotification) protocol.AckVerdict
 }
 
 // ReminderScheduler registers and unregisters QUEUED_SLOT retry reminders on NodeActor.
