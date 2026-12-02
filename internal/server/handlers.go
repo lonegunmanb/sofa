@@ -17,6 +17,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -337,6 +338,20 @@ type RunDetailResponse struct {
 	UpdatedAt    time.Time                      `json:"updated_at"`
 }
 
+// AfterStepView is the REST projection of one host `after` chain step.
+type AfterStepView struct {
+	Index         int             `json:"index"`
+	Address       string          `json:"address,omitempty"`
+	Kind          string          `json:"kind,omitempty"`
+	Status        node.NodeStatus `json:"status"`
+	Output        any             `json:"output,omitempty"`
+	OutputMasked  bool            `json:"output_masked,omitempty"`
+	UpdatedURL    string          `json:"updated_url,omitempty"`
+	UpdatedBranch string          `json:"updated_branch,omitempty"`
+	UpdatedSHA    string          `json:"updated_sha,omitempty"`
+	ErrorMessage  string          `json:"error_message,omitempty"`
+}
+
 // NodeDetailResponse is the REST JSON representation of GET /api/v1/runs/{run_id}/nodes/{node_id}.
 type NodeDetailResponse struct {
 	RunID                string                        `json:"run_id"`
@@ -359,6 +374,7 @@ type NodeDetailResponse struct {
 	PendingPublication   *runner.PendingPublication    `json:"pending_publication,omitempty"`
 	Approval             *runner.ApprovalRecord        `json:"approval,omitempty"`
 	Outcome              *runner.NodeOutcome           `json:"outcome,omitempty"`
+	AfterSteps           []AfterStepView               `json:"after_steps,omitempty"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -853,6 +869,87 @@ func findNodeSummary(st *run.GetRunStateResp, nodeAddr string) *run.NodeRunSumma
 	return nil
 }
 
+// afterStepOutputIsSensitive reports whether a persisted after-step output carries
+// golden.SensitiveMark at the top level or on any nested path.
+func afterStepOutputIsSensitive(w *run.WireValue, val cty.Value) bool {
+	if w == nil {
+		return false
+	}
+	if w.Sensitive || w.HasMarks || len(w.SensitivePaths) > 0 {
+		return true
+	}
+	return val != cty.NilVal && val.HasMarkDeep(golden.SensitiveMark)
+}
+
+// formatAfterSteps projects the authoritative RunActor after-chain snapshot into the REST view,
+// preserving persisted order (sorted by Index) and masking sensitive output unless reveal is set.
+func formatAfterSteps(steps []run.AfterStepRecord, reveal bool) []AfterStepView {
+	if len(steps) == 0 {
+		return nil
+	}
+	ordered := make([]run.AfterStepRecord, len(steps))
+	copy(ordered, steps)
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].Index < ordered[j].Index })
+
+	views := make([]AfterStepView, 0, len(ordered))
+	for _, step := range ordered {
+		view := AfterStepView{
+			Index:         step.Index,
+			Address:       step.Address,
+			Kind:          step.Kind,
+			Status:        step.Status,
+			UpdatedURL:    step.UpdatedURL,
+			UpdatedBranch: step.UpdatedBranch,
+			UpdatedSHA:    step.UpdatedSHA,
+			ErrorMessage:  step.ErrorMessage,
+		}
+		if step.Output != nil {
+			val, err := step.Output.DecodeWireValue()
+			switch {
+			case err != nil, step.Output.Unknown, val == cty.NilVal, !val.IsKnown():
+				// Absent/undecodable output is omitted; one bad step must not fail the request.
+			case afterStepOutputIsSensitive(step.Output, val) && !reveal:
+				view.Output = sensitiveMaskLiteral
+				view.OutputMasked = true
+			default:
+				if rendered, renderErr := renderCtyValue(val, reveal); renderErr == nil {
+					view.Output = rendered
+				}
+			}
+		}
+		views = append(views, view)
+	}
+	return views
+}
+
+// sanitizeSummaryAfterSteps removes sensitive step outputs embedded in the node summary so the
+// plaintext never appears anywhere in the response body. The summary shape stays unchanged.
+func sanitizeSummaryAfterSteps(steps []run.AfterStepRecord, reveal bool) []run.AfterStepRecord {
+	if len(steps) == 0 || reveal {
+		return steps
+	}
+	out := make([]run.AfterStepRecord, len(steps))
+	copy(out, steps)
+	masked, err := run.EncodeWireValue(cty.StringVal(sensitiveMaskLiteral))
+	if err != nil {
+		return out
+	}
+	for i := range out {
+		if out[i].Output == nil {
+			continue
+		}
+		val, decErr := out[i].Output.DecodeWireValue()
+		switch {
+		case decErr != nil:
+			out[i].Output = nil
+		case afterStepOutputIsSensitive(out[i].Output, val):
+			cp := masked
+			out[i].Output = &cp
+		}
+	}
+	return out
+}
+
 func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
@@ -871,15 +968,23 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	if canonical == "" {
 		canonical = nodeAddr
 	}
+	reveal := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("reveal_sensitive")), "true")
+	summary := sum
+	if len(sum.AfterSteps) > 0 {
+		sanitized := *sum
+		sanitized.AfterSteps = sanitizeSummaryAfterSteps(sum.AfterSteps, reveal)
+		summary = &sanitized
+	}
 
 	detail := NodeDetailResponse{
 		RunID:        runID,
 		NodeAddr:     canonical,
-		Summary:      sum,
+		Summary:      summary,
 		CurrentEpoch: sum.CurrentEpoch,
 		Status:       sum.Status,
 		LastError:    sum.ErrorMessage,
 		Artifacts:    sum.Artifacts,
+		AfterSteps:   formatAfterSteps(sum.AfterSteps, reveal),
 	}
 
 	if sum.Kind == "worker" {

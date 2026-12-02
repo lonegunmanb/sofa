@@ -1602,3 +1602,260 @@ action "git_push" "push" {
 		require.Len(t, backend.startCalls, 1)
 	})
 }
+
+// --- Slice 050c: node detail after_steps projection ---
+
+func getNodeDetailJSON(t *testing.T, ts *httptest.Server, runID, nodeAddr, query string) (int, []byte) {
+	t.Helper()
+	target := ts.URL + "/api/v1/runs/" + runID + "/nodes/" + url.PathEscape(nodeAddr)
+	if query != "" {
+		target += "?" + query
+	}
+	req, err := http.NewRequest(http.MethodGet, target, nil)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", testAuthHeader())
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, body
+}
+
+func TestServer_NodeDetailExposesAfterStepsSummary(t *testing.T) {
+	srv, backend, _ := newTestServer(t, nil)
+	const runID = "run-050c"
+	backend.runs[runID] = &run.GetRunStateResp{
+		RunID:     runID,
+		Namespace: "default",
+		Status:    run.RunStatusSucceeded,
+		Nodes: []run.NodeRunSummary{{
+			Address:          "worker.build",
+			CanonicalAddress: "worker.build",
+			Kind:             "worker",
+			Status:           node.StatusSucceeded,
+			CurrentEpoch:     1,
+			AfterSteps: []run.AfterStepRecord{
+				{
+					Index:         0,
+					Address:       "action.github_pr.upsert_pr",
+					Kind:          "action",
+					Status:        node.StatusSucceeded,
+					UpdatedURL:    "https://github.com/o/r/pull/7",
+					UpdatedBranch: "sofa/run/worker-build",
+					UpdatedSHA:    "abc123",
+				},
+				{
+					Index:        1,
+					Address:      "action.tool.notify",
+					Kind:         "action",
+					Status:       node.StatusFailed,
+					ErrorMessage: "boom",
+				},
+			},
+		}},
+	}
+	backend.nodes[runID+"\x00worker.build"] = &node.GetNodeStateResp{
+		RunID:        runID,
+		NodeAddr:     "worker.build",
+		CurrentEpoch: 1,
+		Status:       node.StatusSucceeded,
+	}
+
+	ts := httptest.NewServer(srv.PublicHandler())
+	defer ts.Close()
+
+	status, body := getNodeDetailJSON(t, ts, runID, "worker.build", "")
+	require.Equal(t, http.StatusOK, status, string(body))
+
+	var detail struct {
+		AfterSteps []struct {
+			Index         int             `json:"index"`
+			Address       string          `json:"address"`
+			Kind          string          `json:"kind"`
+			Status        node.NodeStatus `json:"status"`
+			Output        any             `json:"output"`
+			OutputMasked  bool            `json:"output_masked"`
+			UpdatedURL    string          `json:"updated_url"`
+			UpdatedBranch string          `json:"updated_branch"`
+			UpdatedSHA    string          `json:"updated_sha"`
+			ErrorMessage  string          `json:"error_message"`
+		} `json:"after_steps"`
+	}
+	require.NoError(t, json.Unmarshal(body, &detail))
+	require.Len(t, detail.AfterSteps, 2)
+
+	first := detail.AfterSteps[0]
+	assert.Equal(t, 0, first.Index)
+	assert.Equal(t, "action.github_pr.upsert_pr", first.Address)
+	assert.Equal(t, "action", first.Kind)
+	assert.Equal(t, node.StatusSucceeded, first.Status)
+	assert.Equal(t, "https://github.com/o/r/pull/7", first.UpdatedURL)
+	assert.Equal(t, "sofa/run/worker-build", first.UpdatedBranch)
+	assert.Equal(t, "abc123", first.UpdatedSHA)
+	assert.Empty(t, first.ErrorMessage)
+
+	second := detail.AfterSteps[1]
+	assert.Equal(t, 1, second.Index)
+	assert.Equal(t, "action.tool.notify", second.Address)
+	assert.Equal(t, node.StatusFailed, second.Status)
+	assert.Equal(t, "boom", second.ErrorMessage)
+	assert.Empty(t, second.UpdatedURL)
+}
+
+func TestServer_NodeDetailOmitsAfterStepsWhenAbsent(t *testing.T) {
+	tests := []struct {
+		kind        string
+		addr        string
+		withNodeAct bool
+	}{
+		{kind: "worker", addr: "worker.build", withNodeAct: true},
+		{kind: "merge", addr: "merge.all"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.kind, func(t *testing.T) {
+			srv, backend, _ := newTestServer(t, nil)
+			const runID = "run-050c-nochain"
+			backend.runs[runID] = &run.GetRunStateResp{
+				RunID:     runID,
+				Namespace: "default",
+				Status:    run.RunStatusSucceeded,
+				Nodes: []run.NodeRunSummary{{
+					Address:          tc.addr,
+					CanonicalAddress: tc.addr,
+					Kind:             tc.kind,
+					Status:           node.StatusSucceeded,
+				}},
+			}
+			if tc.withNodeAct {
+				backend.nodes[runID+"\x00"+tc.addr] = &node.GetNodeStateResp{
+					RunID:    runID,
+					NodeAddr: tc.addr,
+					Status:   node.StatusSucceeded,
+				}
+			}
+			ts := httptest.NewServer(srv.PublicHandler())
+			defer ts.Close()
+
+			status, body := getNodeDetailJSON(t, ts, runID, tc.addr, "")
+			require.Equal(t, http.StatusOK, status, string(body))
+
+			var obj map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(body, &obj))
+			_, has := obj["after_steps"]
+			assert.False(t, has, "chainless node must not emit after_steps, got: %s", string(body))
+		})
+	}
+}
+
+func TestServer_NodeDetailRedactsSensitiveAfterStepOutput(t *testing.T) {
+	srv, backend, _ := newTestServer(t, nil)
+	const runID = "run-050c-sensitive"
+
+	secretOut, err := run.EncodeWireValue(cty.StringVal("super-secret-value").Mark(golden.SensitiveMark))
+	require.NoError(t, err)
+	plainOut, err := run.EncodeWireValue(cty.StringVal("ok"))
+	require.NoError(t, err)
+
+	backend.runs[runID] = &run.GetRunStateResp{
+		RunID:     runID,
+		Namespace: "default",
+		Status:    run.RunStatusSucceeded,
+		Nodes: []run.NodeRunSummary{{
+			Address:          "worker.build",
+			CanonicalAddress: "worker.build",
+			Kind:             "worker",
+			Status:           node.StatusSucceeded,
+			AfterSteps: []run.AfterStepRecord{
+				{Index: 0, Address: "action.tool.secret", Kind: "action", Status: node.StatusSucceeded, Output: &secretOut},
+				{Index: 1, Address: "action.tool.plain", Kind: "action", Status: node.StatusSucceeded, Output: &plainOut},
+			},
+		}},
+	}
+	backend.nodes[runID+"\x00worker.build"] = &node.GetNodeStateResp{
+		RunID:    runID,
+		NodeAddr: "worker.build",
+		Status:   node.StatusSucceeded,
+	}
+
+	ts := httptest.NewServer(srv.PublicHandler())
+	defer ts.Close()
+
+	type step struct {
+		Index        int  `json:"index"`
+		Output       any  `json:"output"`
+		OutputMasked bool `json:"output_masked"`
+	}
+	type detail struct {
+		AfterSteps []step `json:"after_steps"`
+	}
+
+	status, body := getNodeDetailJSON(t, ts, runID, "worker.build", "")
+	require.Equal(t, http.StatusOK, status, string(body))
+	assert.NotContains(t, string(body), "super-secret-value", "plaintext sensitive output leaked")
+
+	var masked detail
+	require.NoError(t, json.Unmarshal(body, &masked))
+	require.Len(t, masked.AfterSteps, 2)
+	assert.Equal(t, "<sensitive>", masked.AfterSteps[0].Output)
+	assert.True(t, masked.AfterSteps[0].OutputMasked)
+	assert.Equal(t, "ok", masked.AfterSteps[1].Output)
+	assert.False(t, masked.AfterSteps[1].OutputMasked)
+
+	status, body = getNodeDetailJSON(t, ts, runID, "worker.build", "reveal_sensitive=true")
+	require.Equal(t, http.StatusOK, status, string(body))
+	assert.Contains(t, string(body), "super-secret-value")
+
+	var revealed detail
+	require.NoError(t, json.Unmarshal(body, &revealed))
+	require.Len(t, revealed.AfterSteps, 2)
+	assert.Equal(t, "super-secret-value", revealed.AfterSteps[0].Output)
+	assert.False(t, revealed.AfterSteps[0].OutputMasked)
+	assert.Equal(t, "ok", revealed.AfterSteps[1].Output)
+}
+
+func TestServer_NodeDetailToleratesUndecodableAfterStepOutput(t *testing.T) {
+	srv, backend, _ := newTestServer(t, nil)
+	const runID = "run-050c-badoutput"
+
+	backend.runs[runID] = &run.GetRunStateResp{
+		RunID:     runID,
+		Namespace: "default",
+		Status:    run.RunStatusSucceeded,
+		Nodes: []run.NodeRunSummary{{
+			Address:          "worker.build",
+			CanonicalAddress: "worker.build",
+			Kind:             "worker",
+			Status:           node.StatusSucceeded,
+			AfterSteps: []run.AfterStepRecord{{
+				Index:   0,
+				Address: "action.tool.broken",
+				Kind:    "action",
+				Status:  node.StatusSucceeded,
+				Output:  &run.WireValue{TypeJSON: json.RawMessage(`"{not-a-cty-type"`)},
+			}},
+		}},
+	}
+	backend.nodes[runID+"\x00worker.build"] = &node.GetNodeStateResp{
+		RunID:    runID,
+		NodeAddr: "worker.build",
+		Status:   node.StatusSucceeded,
+	}
+
+	ts := httptest.NewServer(srv.PublicHandler())
+	defer ts.Close()
+
+	status, body := getNodeDetailJSON(t, ts, runID, "worker.build", "")
+	require.Equal(t, http.StatusOK, status, string(body))
+
+	var detail struct {
+		AfterSteps []struct {
+			Address string          `json:"address"`
+			Output  json.RawMessage `json:"output"`
+		} `json:"after_steps"`
+	}
+	require.NoError(t, json.Unmarshal(body, &detail))
+	require.Len(t, detail.AfterSteps, 1)
+	assert.Equal(t, "action.tool.broken", detail.AfterSteps[0].Address)
+	assert.Empty(t, detail.AfterSteps[0].Output, "undecodable output must be omitted, got: %s", string(body))
+}
