@@ -3,10 +3,15 @@ package daemon_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,17 +21,22 @@ import (
 	"github.com/dapr/go-sdk/actor"
 	actorconfig "github.com/dapr/go-sdk/actor/config"
 	"github.com/dapr/go-sdk/service/common"
+	"github.com/lonegunmanb/golden"
+	actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/harness"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	"github.com/lonegunmanb/sofa/internal/plan"
+	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
+	ctyjson "github.com/zclconf/go-cty/cty/json"
 )
 
 type fakeRegistryClient struct {
@@ -1625,4 +1635,821 @@ func TestDaemonPropagatesContainerNestingToNodeRequest(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(nodeRep.Reports()) == 1
 	}, 2*time.Second, 15*time.Millisecond)
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d — execute_action
+// ---------------------------------------------------------------------------
+
+type fakeActionGitCall struct {
+	operation string
+	repoURL   string
+	branch    string
+	commitSHA string
+	destDir   string
+	leaseSHA  string
+}
+
+// fakeActionGitAdapter records every adapter call the built-in action handlers make.
+type fakeActionGitAdapter struct {
+	mu sync.Mutex
+
+	calls []fakeActionGitCall
+
+	resolveSHA string
+	resolveErr error
+	prepareErr error
+	pushErr    error
+}
+
+func (a *fakeActionGitAdapter) record(call fakeActionGitCall) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.calls = append(a.calls, call)
+}
+
+func (a *fakeActionGitAdapter) Calls() []fakeActionGitCall {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return append([]fakeActionGitCall{}, a.calls...)
+}
+
+func (a *fakeActionGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, branch string, _ git.AuthConfig) (string, error) {
+	a.record(fakeActionGitCall{operation: "resolve", repoURL: repoURL, branch: branch})
+	return a.resolveSHA, a.resolveErr
+}
+
+func (a *fakeActionGitAdapter) PrepareWorkspace(_ context.Context, repoURL, fetchBranch, pinSHA, destDir string, _ git.AuthConfig) error {
+	a.record(fakeActionGitCall{operation: "prepare", repoURL: repoURL, branch: fetchBranch, commitSHA: pinSHA, destDir: destDir})
+	return a.prepareErr
+}
+
+func (a *fakeActionGitAdapter) HeadSHA(context.Context, string) (string, error) { return "", nil }
+
+func (a *fakeActionGitAdapter) StatusPaths(context.Context, string) ([]git.ChangedPath, error) {
+	return nil, nil
+}
+
+func (a *fakeActionGitAdapter) RevertPaths(context.Context, string, []string) error { return nil }
+
+func (a *fakeActionGitAdapter) CommitAllAndPush(context.Context, string, string, string, string, git.AuthConfig) (string, bool, error) {
+	return "", false, nil
+}
+
+func (a *fakeActionGitAdapter) PushCommit(_ context.Context, workspaceDir, repoURL, remoteBranch, commitSHA, expectedOldRemoteSHA string, _ git.AuthConfig) error {
+	a.record(fakeActionGitCall{
+		operation: "push",
+		repoURL:   repoURL,
+		branch:    remoteBranch,
+		commitSHA: commitSHA,
+		destDir:   workspaceDir,
+		leaseSHA:  expectedOldRemoteSHA,
+	})
+	return a.pushErr
+}
+
+func (a *fakeActionGitAdapter) BranchContainsSHA(context.Context, string, string, string, git.AuthConfig) (string, bool, error) {
+	return "", false, nil
+}
+
+func (a *fakeActionGitAdapter) SquashCommitsSinceBase(context.Context, string, string, string, string) (string, bool, error) {
+	return "", false, nil
+}
+
+func (a *fakeActionGitAdapter) DeleteRemoteBranch(context.Context, string, string, git.AuthConfig) error {
+	return nil
+}
+
+func (a *fakeActionGitAdapter) RebaseCandidate(context.Context, string, string, string, string, git.AuthConfig) (git.RebaseOutcome, error) {
+	return git.RebaseOutcome{}, nil
+}
+
+var _ git.Adapter = (*fakeActionGitAdapter)(nil)
+
+func newActionDaemon(t *testing.T, opts daemon.Options) (*daemon.WorkerDaemon, *fakeService) {
+	t.Helper()
+	d, err := daemon.New(opts)
+	require.NoError(t, err)
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+	return d, svc
+}
+
+func actionWireValue(t *testing.T, v cty.Value) daemon.ActionWireValue {
+	t.Helper()
+	typeJSON, err := ctyjson.MarshalType(v.Type())
+	require.NoError(t, err)
+	valueJSON, err := ctyjson.Marshal(v, v.Type())
+	require.NoError(t, err)
+	return daemon.ActionWireValue{TypeJSON: typeJSON, ValueJSON: valueJSON}
+}
+
+func decodeActionWire(t *testing.T, w daemon.ActionWireValue) cty.Value {
+	t.Helper()
+	if len(w.TypeJSON) == 0 {
+		if w.Unknown {
+			return cty.DynamicVal
+		}
+		return cty.NilVal
+	}
+	ty, err := ctyjson.UnmarshalType(w.TypeJSON)
+	require.NoError(t, err)
+	if w.Unknown || len(w.ValueJSON) == 0 {
+		return cty.UnknownVal(ty)
+	}
+	v, err := ctyjson.Unmarshal(w.ValueJSON, ty)
+	require.NoError(t, err)
+	return v
+}
+
+func actionArgValue(args []string, flag string) string {
+	for i, arg := range args {
+		if arg == flag && i+1 < len(args) {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
+func actionHasArg(args []string, want string) bool {
+	for _, arg := range args {
+		if arg == want {
+			return true
+		}
+	}
+	return false
+}
+
+func actionArgWithSuffix(args []string, suffix string) bool {
+	for _, arg := range args {
+		if strings.HasSuffix(arg, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+func stringPtr(value string) *string { return &value }
+
+func intPtr(value int) *int { return &value }
+
+func hostGreetTool(t *testing.T) plan.ToolSpec {
+	t.Helper()
+	return plan.ToolSpec{
+		ID:         "greet",
+		Kind:       "external",
+		Program:    []string{"/bin/sh", "-c", `printf '{"echo":"%s"}' "$GREETING"`},
+		InputType:  mustMarshalType(t, cty.EmptyObject),
+		OutputType: mustMarshalType(t, cty.Object(map[string]cty.Type{"echo": cty.String})),
+	}
+}
+
+func gitPushConfigWire(t *testing.T, ref, intoURL, fromSHA string) daemon.ActionWireValue {
+	t.Helper()
+	return actionWireValue(t, cty.ObjectVal(map[string]cty.Value{
+		"from": cty.ObjectVal(map[string]cty.Value{
+			"kind":        cty.StringVal("worker"),
+			"name":        cty.StringVal("caller"),
+			"commit_sha":  cty.StringVal(fromSHA),
+			"work_branch": cty.StringVal(""),
+		}),
+		"into": cty.ObjectVal(map[string]cty.Value{
+			"kind":    cty.StringVal("source"),
+			"address": cty.StringVal("source.repo"),
+			"url":     cty.StringVal(intoURL),
+			"branch":  cty.StringVal("main"),
+		}),
+		"ref":              cty.StringVal(ref),
+		"force_with_lease": cty.False,
+	}))
+}
+
+// T001 — host tool in dev mode resolves EnvRefs through the daemon lookup and returns typed output.
+func TestWorkerDaemon_ExecuteActionToolHostModeUsesEnvRefs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("host tool fixture requires a POSIX shell")
+	}
+	const greetingRef = "SOFA_TEST_GREETING"
+	d, svc := newActionDaemon(t, daemon.Options{
+		DevMode:    true,
+		GitAdapter: &fakeActionGitAdapter{},
+		ActionLookupEnv: func(key string) (string, bool) {
+			if key == greetingRef {
+				return "hello", true
+			}
+			return "", false
+		},
+		ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+	})
+	_ = d
+
+	req := daemon.ExecuteActionRequest{
+		RunID:          "run-1",
+		HostNodeAddr:   "build.step",
+		Epoch:          4,
+		StepIndex:      2,
+		Action:         daemon.ActionNodeAddress{Type: "tool", Name: "notify"},
+		ToolID:         "greet",
+		Tool:           hostGreetTool(t),
+		SandboxAddress: "tools",
+		Sandbox:        sandboxspec.SandboxConfig{Runtime: "host", Network: "host"},
+		EnvRefs:        map[string]string{"GREETING": greetingRef},
+		BundleDir:      t.TempDir(),
+		WorkspaceDir:   t.TempDir(),
+	}
+
+	resp, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", req)
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	require.Equal(t, 1, resp.Attempts)
+	require.Equal(t, "run-1", resp.RunID)
+	require.Equal(t, "build.step", resp.HostNodeAddr)
+	require.Equal(t, uint64(4), resp.Epoch)
+	require.Equal(t, 2, resp.StepIndex)
+
+	out := decodeActionWire(t, resp.Output)
+	require.True(t, out.RawEquals(cty.ObjectVal(map[string]cty.Value{"echo": cty.StringVal("hello")})), "output = %#v", out)
+}
+
+// T002 — the daemon enforces the host-sandbox guard for tool actions before any engine runs.
+func TestWorkerDaemon_ExecuteActionRejectsHostToolSandboxWhenNotDevMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("host tool fixture requires a POSIX shell")
+	}
+	marker := filepath.Join(t.TempDir(), "executed.marker")
+	tool := hostGreetTool(t)
+	tool.Program = []string{"/bin/sh", "-c", "touch " + marker + `; printf '{"echo":"hello"}'`}
+
+	d, svc := newActionDaemon(t, daemon.Options{
+		GitAdapter:       &fakeActionGitAdapter{},
+		ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+	})
+	_ = d
+
+	req := daemon.ExecuteActionRequest{
+		RunID:          "run-1",
+		Action:         daemon.ActionNodeAddress{Type: "tool", Name: "notify"},
+		ToolID:         "greet",
+		Tool:           tool,
+		SandboxAddress: "tools",
+		Sandbox:        sandboxspec.SandboxConfig{Runtime: "host", Network: "host"},
+		BundleDir:      t.TempDir(),
+		WorkspaceDir:   t.TempDir(),
+	}
+
+	_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", req)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "action.tool.notify")
+	assert.Contains(t, err.Error(), `runtime "host"`)
+	assert.Contains(t, err.Error(), "sofa server --dev")
+	assert.NoFileExists(t, marker, "the guard must run before any host engine touches the tool program")
+
+	t.Run("non-tool action with host sandbox is not guard-rejected", func(t *testing.T) {
+		fake := &fakeActionGitAdapter{}
+		_, svc := newActionDaemon(t, daemon.Options{GitAdapter: fake, DevMode: false})
+		sha := strings.Repeat("b", 40)
+
+		resp, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+			RunID:  "run-1",
+			Action: daemon.ActionNodeAddress{Type: "git_push", Name: "push"},
+			Config: gitPushConfigWire(t, "feat/push", "https://example.com/repo.git", sha),
+			Sandbox: sandboxspec.SandboxConfig{
+				Runtime: "host",
+				Network: "host",
+			},
+		})
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+		require.Equal(t, "feat/push", resp.UpdatedBranch)
+	})
+}
+
+// T003 — git_push dispatches through the daemon entrypoint and reports Updated* fields.
+func TestWorkerDaemon_ExecuteActionDispatchesGitPush(t *testing.T) {
+	fake := &fakeActionGitAdapter{}
+	_, svc := newActionDaemon(t, daemon.Options{GitAdapter: fake})
+	sha := strings.Repeat("a", 40)
+	repoURL := "https://example.com/repo.git"
+
+	resp, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+		RunID:        "run-1",
+		HostNodeAddr: "build.step",
+		Epoch:        1,
+		StepIndex:    0,
+		Action:       daemon.ActionNodeAddress{Type: "git_push", Name: "push"},
+		Config:       gitPushConfigWire(t, "feat/push", repoURL, sha),
+	})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+
+	var prepared, pushed bool
+	for _, call := range fake.Calls() {
+		switch call.operation {
+		case "prepare":
+			prepared = true
+			assert.Equal(t, repoURL, call.repoURL)
+			assert.Equal(t, sha, call.commitSHA)
+		case "push":
+			pushed = true
+			assert.Equal(t, "feat/push", call.branch)
+			assert.Equal(t, sha, call.commitSHA)
+			assert.Equal(t, repoURL, call.repoURL)
+		}
+	}
+	assert.True(t, prepared, "PrepareWorkspace must run")
+	assert.True(t, pushed, "PushCommit must run")
+
+	out := decodeActionWire(t, resp.Output)
+	require.True(t, out.RawEquals(cty.ObjectVal(map[string]cty.Value{
+		"url":        cty.StringVal(repoURL),
+		"ref":        cty.StringVal("feat/push"),
+		"commit_sha": cty.StringVal(sha),
+	})), "output = %#v", out)
+	assert.Equal(t, repoURL, resp.UpdatedURL)
+	assert.Equal(t, "feat/push", resp.UpdatedBranch)
+	assert.Equal(t, sha, resp.UpdatedSHA)
+}
+
+// T004 — github_pr dispatches through the daemon entrypoint, reuses no duplicate PR and never
+// leaks the resolved token value.
+func TestWorkerDaemon_ExecuteActionDispatchesGitHubPR(t *testing.T) {
+	const secret = "s3cret-token-value"
+	sha := strings.Repeat("c", 40)
+	var (
+		getCount   int
+		postCount  int
+		authHeader string
+		posted     map[string]any
+	)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/repos/acme/widget/pulls" {
+			t.Errorf("unexpected path %q", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		authHeader = r.Header.Get("Authorization")
+		switch r.Method {
+		case http.MethodGet:
+			getCount++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("[]"))
+		case http.MethodPost:
+			postCount++
+			var body map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode pull request body: %v", err)
+			}
+			posted = body
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"number":7,"html_url":"https://github.com/acme/widget/pull/7"}`))
+		default:
+			t.Errorf("unexpected method %q", r.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer server.Close()
+
+	fake := &fakeActionGitAdapter{resolveSHA: sha}
+	_, svc := newActionDaemon(t, daemon.Options{
+		GitAdapter:          fake,
+		ActionGitHubAPIBase: server.URL,
+		ActionHTTPClient:    server.Client(),
+		ActionLookupEnv: func(key string) (string, bool) {
+			if key == "GH_TOKEN" {
+				return secret, true
+			}
+			return "", false
+		},
+	})
+
+	config := actionWireValue(t, cty.ObjectVal(map[string]cty.Value{
+		"from": cty.ObjectVal(map[string]cty.Value{
+			"kind":        cty.StringVal("worker"),
+			"name":        cty.StringVal("caller"),
+			"commit_sha":  cty.StringVal(sha),
+			"work_branch": cty.StringVal("sofa/work/run/caller"),
+		}),
+		"into": cty.ObjectVal(map[string]cty.Value{
+			"kind":    cty.StringVal("source"),
+			"address": cty.StringVal("source.repo"),
+			"url":     cty.StringVal("https://github.com/acme/widget.git"),
+			"branch":  cty.StringVal("main"),
+		}),
+		"head_branch": cty.StringVal("feat/x"),
+		"base_branch": cty.StringVal("main"),
+		"title":       cty.StringVal("T"),
+		"body":        cty.StringVal("B"),
+	}))
+
+	resp, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+		RunID:        "run-1",
+		HostNodeAddr: "build.step",
+		Epoch:        1,
+		StepIndex:    3,
+		Action:       daemon.ActionNodeAddress{Type: "github_pr", Name: "open"},
+		Config:       config,
+		SourceCredentials: map[string]daemon.SourceCredential{
+			"source.repo": {TokenRef: stringPtr("GH_TOKEN")},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	assert.Equal(t, 1, getCount, "exactly one open-PR lookup")
+	assert.Equal(t, 1, postCount, "exactly one PR creation")
+	assert.NotEmpty(t, authHeader, "the token must reach the API as an Authorization header")
+
+	if posted != nil {
+		assert.Equal(t, "feat/x", posted["head"])
+		assert.Equal(t, "main", posted["base"])
+		assert.Equal(t, "T", posted["title"])
+		assert.Equal(t, "B", posted["body"])
+		if draft, ok := posted["draft"]; ok {
+			assert.Equal(t, false, draft)
+		}
+	}
+
+	out := decodeActionWire(t, resp.Output)
+	assert.True(t, out.RawEquals(cty.ObjectVal(map[string]cty.Value{
+		"pr_number":   cty.NumberIntVal(7),
+		"pr_url":      cty.StringVal("https://github.com/acme/widget/pull/7"),
+		"head_branch": cty.StringVal("feat/x"),
+		"base_branch": cty.StringVal("main"),
+		"head_sha":    cty.StringVal(sha),
+	})), "output = %#v", out)
+	assert.Equal(t, "feat/x", resp.UpdatedBranch)
+	assert.Equal(t, sha, resp.UpdatedSHA)
+	assert.NotContains(t, out.GoString(), secret)
+
+	encoded, err := json.Marshal(resp)
+	require.NoError(t, err)
+	assert.NotContains(t, string(encoded), secret, "the resolved token must never appear on the wire")
+}
+
+// T005 — deterministic validation order and process ownership.
+func TestWorkerDaemon_ExecuteActionValidationAndProcessOwnership(t *testing.T) {
+	fake := &fakeActionGitAdapter{}
+	d, svc := newActionDaemon(t, daemon.Options{GitAdapter: fake})
+
+	t.Run("missing run_id", func(t *testing.T) {
+		_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+			Action: daemon.ActionNodeAddress{Type: "git_push", Name: "push"},
+		})
+		require.EqualError(t, err, "daemon: execute_action requires run_id, action.type, and action.name")
+	})
+
+	t.Run("missing action type", func(t *testing.T) {
+		_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+			RunID:  "run-1",
+			Action: daemon.ActionNodeAddress{Name: "push"},
+		})
+		require.EqualError(t, err, "daemon: execute_action requires run_id, action.type, and action.name")
+	})
+
+	t.Run("missing action name", func(t *testing.T) {
+		_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+			RunID:  "run-1",
+			Action: daemon.ActionNodeAddress{Type: "git_push"},
+		})
+		require.EqualError(t, err, "daemon: execute_action requires run_id, action.type, and action.name")
+	})
+
+	t.Run("foreign process id", func(t *testing.T) {
+		_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+			ProcessID: "someone-else",
+			RunID:     "run-1",
+			Action:    daemon.ActionNodeAddress{Type: "git_push", Name: "push"},
+		})
+		require.EqualError(t, err, fmt.Sprintf("daemon: execute_action process_id mismatch: expected %q, active %q", "someone-else", d.ProcessID()))
+	})
+
+	assert.Empty(t, fake.Calls(), "validation failures must not reach the git adapter")
+}
+
+// T006 — ActionWireValue round-trips cty values and never serializes marks.
+func TestActionWireValueRoundTrip(t *testing.T) {
+	value := cty.ObjectVal(map[string]cty.Value{
+		"name":  cty.StringVal("sofa"),
+		"count": cty.NumberIntVal(3),
+		"tags":  cty.ListVal([]cty.Value{cty.StringVal("a"), cty.StringVal("b")}),
+		"nested": cty.ObjectVal(map[string]cty.Value{
+			"flag": cty.True,
+		}),
+	})
+
+	wire, err := daemon.EncodeActionWireValue(value)
+	require.NoError(t, err)
+	require.False(t, wire.Unknown)
+	require.NotEmpty(t, wire.TypeJSON)
+	require.NotEmpty(t, wire.ValueJSON)
+
+	decoded, err := wire.DecodeActionWireValue()
+	require.NoError(t, err)
+	require.True(t, decoded.RawEquals(value))
+	assert.JSONEq(t, string(wire.TypeJSON), string(mustMarshalType(t, decoded.Type())))
+	assert.JSONEq(t, string(wire.ValueJSON), string(mustMarshalValue(t, decoded)))
+
+	t.Run("marks are stripped on encode", func(t *testing.T) {
+		marked := value.Mark(golden.SensitiveMark)
+		markedWire, err := daemon.EncodeActionWireValue(marked)
+		require.NoError(t, err)
+		require.NotEmpty(t, markedWire.ValueJSON)
+
+		unmarked, err := markedWire.DecodeActionWireValue()
+		require.NoError(t, err)
+		require.True(t, unmarked.RawEquals(value))
+		assert.False(t, unmarked.IsMarked())
+	})
+
+	t.Run("nil sentinel round-trips to DynamicVal", func(t *testing.T) {
+		nilWire, err := daemon.EncodeActionWireValue(cty.NilVal)
+		require.NoError(t, err)
+		assert.True(t, nilWire.Unknown)
+		assert.Empty(t, nilWire.TypeJSON)
+
+		decoded, err := nilWire.DecodeActionWireValue()
+		require.NoError(t, err)
+		assert.Equal(t, cty.DynamicVal, decoded, "DynamicVal is the documented absence sentinel")
+	})
+}
+
+func mustMarshalType(t *testing.T, ty cty.Type) []byte {
+	t.Helper()
+	out, err := ctyjson.MarshalType(ty)
+	require.NoError(t, err)
+	return out
+}
+
+func mustMarshalValue(t *testing.T, v cty.Value) []byte {
+	t.Helper()
+	out, err := ctyjson.Marshal(v, v.Type())
+	require.NoError(t, err)
+	return out
+}
+
+// T007 — OneShotContainerRunner builds ephemeral container args through BuildRunArgs.
+func TestOneShotContainerRunnerBuildsEphemeralArgs(t *testing.T) {
+	var (
+		calls      int
+		gotRuntime string
+		gotArgs    []string
+		gotEnv     []string
+		gotStdin   []byte
+	)
+	runner := &daemon.OneShotContainerRunner{Exec: func(_ context.Context, runtimeBin string, args []string, env []string, stdin []byte) (string, string, int, error) {
+		calls++
+		gotRuntime = runtimeBin
+		gotArgs = append([]string{}, args...)
+		gotEnv = append([]string{}, env...)
+		gotStdin = append([]byte{}, stdin...)
+		return "stdout-body", "stderr-body", 7, nil
+	}}
+
+	req := actionruntime.ContainerRunRequest{
+		Sandbox: sandboxspec.SandboxConfig{
+			Runtime: "podman",
+			Image:   "alpine:latest",
+			Network: "none",
+		},
+		HostWorkspaceDir: t.TempDir(),
+		BundleDir:        t.TempDir(),
+		ImportsDir:       t.TempDir(),
+		ToolsDir:         t.TempDir(),
+		Env:              map[string]string{"B_VAR": "2", "A_VAR": "1"},
+		Command:          []string{"/bin/tool", "--flag"},
+		WorkingDir:       "/workspace/sub",
+		Stdin:            []byte(`{"hello":"world"}`),
+	}
+
+	first, err := runner.RunOnce(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, "podman", gotRuntime)
+	assert.Equal(t, "stdout-body", first.Stdout)
+	assert.Equal(t, "stderr-body", first.Stderr)
+	assert.Equal(t, 7, first.ExitCode)
+	assert.Equal(t, []byte(`{"hello":"world"}`), gotStdin)
+
+	require.NotEmpty(t, gotArgs)
+	assert.Equal(t, "run", gotArgs[0])
+	assert.True(t, actionHasArg(gotArgs, "--rm"))
+	assert.True(t, actionHasArg(gotArgs, "--init"))
+	assert.Equal(t, "/workspace/sub", actionArgValue(gotArgs, "-w"))
+	assert.Equal(t, "/bin/tool", actionArgValue(gotArgs, "--entrypoint"))
+	assert.True(t, actionHasArg(gotArgs, "alpine:latest"))
+	assert.True(t, actionHasArg(gotArgs, "--flag"))
+
+	name := actionArgValue(gotArgs, "--name")
+	require.True(t, strings.HasPrefix(name, "sofa-action-"), "container name = %q", name)
+	require.Len(t, strings.TrimPrefix(name, "sofa-action-"), 12)
+
+	assert.True(t, actionArgWithSuffix(gotArgs, ":"+"/.sofa/bundle"+":ro"))
+	assert.True(t, actionArgWithSuffix(gotArgs, ":"+"/.sofa/imports"+":ro"))
+	assert.True(t, actionArgWithSuffix(gotArgs, ":"+"/.sofa/tools"+":ro"))
+
+	envEntries := []string{}
+	for i, arg := range gotArgs {
+		if arg == "-e" && i+1 < len(gotArgs) {
+			envEntries = append(envEntries, gotArgs[i+1])
+		}
+	}
+	assert.Contains(t, envEntries, "A_VAR=1")
+	assert.Contains(t, envEntries, "B_VAR=2")
+	assert.Less(t, slices.Index(envEntries, "A_VAR=1"), slices.Index(envEntries, "B_VAR=2"), "env entries must be sorted")
+
+	_, err = runner.RunOnce(context.Background(), req)
+	require.NoError(t, err)
+	assert.Equal(t, 2, calls)
+	secondName := actionArgValue(gotArgs, "--name")
+	assert.NotEqual(t, name, secondName, "each attempt must use a unique container name")
+
+	t.Run("container nesting is rejected before exec", func(t *testing.T) {
+		calls = 0
+		nested := req
+		nested.Sandbox.ContainerNesting = &sandboxspec.ContainerNestingSpec{}
+		_, err := runner.RunOnce(context.Background(), nested)
+		require.Error(t, err)
+		assert.Zero(t, calls, "a nested request must never spawn a container")
+	})
+
+	_ = gotEnv
+}
+
+// T007b — spawn and cancellation failures keep the original error and still attempt a
+// best-effort `<runtime> rm -f <name>` cleanup with no stdin or container env values.
+func TestOneShotContainerRunnerCleansUpAfterFailure(t *testing.T) {
+	type execCall struct {
+		ctxErr  error
+		runtime string
+		args    []string
+		env     []string
+		stdin   []byte
+	}
+
+	newReq := func() actionruntime.ContainerRunRequest {
+		return actionruntime.ContainerRunRequest{
+			Sandbox: sandboxspec.SandboxConfig{
+				Runtime: "podman",
+				Image:   "alpine:latest",
+				Network: "none",
+			},
+			HostWorkspaceDir: t.TempDir(),
+			BundleDir:        t.TempDir(),
+			ImportsDir:       t.TempDir(),
+			ToolsDir:         t.TempDir(),
+			Env:              map[string]string{"API_TOKEN": "super-secret-value"},
+			Command:          []string{"/bin/tool", "--flag"},
+			WorkingDir:       "/workspace/sub",
+			Stdin:            []byte(`{"hello":"world"}`),
+		}
+	}
+
+	record := func(calls *[]execCall, runErr error) daemon.ActionContainerExecFunc {
+		return func(ctx context.Context, runtimeBin string, args []string, env []string, stdin []byte) (string, string, int, error) {
+			*calls = append(*calls, execCall{
+				ctxErr:  ctx.Err(),
+				runtime: runtimeBin,
+				args:    append([]string{}, args...),
+				env:     append([]string{}, env...),
+				stdin:   append([]byte{}, stdin...),
+			})
+			if len(*calls) == 1 {
+				// Non-empty output and a non-zero exit code make the zero-value assertion
+				// meaningful: a leaking implementation cannot pass by accident.
+				return "partial-stdout", "partial-stderr", 137, runErr
+			}
+			return "", "", 0, nil
+		}
+	}
+
+	// assertCleanup verifies the second invocation is exactly `<runtime> rm -f <name>` using
+	// the same runtime binary and container name as the failed run, with nothing else attached.
+	assertCleanup := func(t *testing.T, calls []execCall) {
+		t.Helper()
+		require.Len(t, calls, 2, "the failed run must be followed by one cleanup invocation")
+		run, cleanup := calls[0], calls[1]
+		assert.Equal(t, "run", run.args[0])
+		name := actionArgValue(run.args, "--name")
+		require.True(t, strings.HasPrefix(name, "sofa-action-"), "container name = %q", name)
+		assert.Equal(t, []string{"rm", "-f", name}, cleanup.args)
+		assert.Equal(t, run.runtime, cleanup.runtime)
+		assert.Empty(t, cleanup.env, "cleanup must not receive container env values")
+		assert.Empty(t, cleanup.stdin, "cleanup must not receive stdin")
+		assert.NoError(t, cleanup.ctxErr, "cleanup must not run under the cancelled parent context")
+	}
+
+	t.Run("spawn failure", func(t *testing.T) {
+		sentinel := errors.New("fork/exec podman: exec format error")
+		var calls []execCall
+		runner := &daemon.OneShotContainerRunner{Exec: record(&calls, sentinel)}
+
+		result, err := runner.RunOnce(context.Background(), newReq())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, sentinel, "the original spawn error must be preserved")
+		assert.Equal(t, actionruntime.ContainerRunResult{}, result, "a failed spawn must not leak output or an exit code")
+		assert.Empty(t, result.Stdout)
+		assert.Empty(t, result.Stderr)
+		assert.Zero(t, result.ExitCode)
+		assert.NotContains(t, err.Error(), "super-secret-value")
+		assertCleanup(t, calls)
+	})
+
+	t.Run("context cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		var calls []execCall
+		runner := &daemon.OneShotContainerRunner{Exec: record(&calls, context.Canceled)}
+
+		result, err := runner.RunOnce(ctx, newReq())
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled, "the cancellation cause must be preserved")
+		assert.Equal(t, actionruntime.ContainerRunResult{}, result)
+		assert.Empty(t, result.Stdout)
+		assert.Empty(t, result.Stderr)
+		assert.Zero(t, result.ExitCode)
+		assert.NotContains(t, err.Error(), "super-secret-value")
+		assertCleanup(t, calls)
+	})
+}
+
+// T007c — the production exec classifies a non-zero exit as a normal result but reports a
+// spawn failure or a cancelled context as an error.
+func TestActionContainerDefaultExecFailureClassification(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture uses a POSIX shell script as the runtime binary")
+	}
+
+	t.Run("non-zero exit is a normal result", func(t *testing.T) {
+		runtimeBin := filepath.Join(t.TempDir(), "fake-podman")
+		script := "#!/bin/sh\nprintf 'out-body'\nprintf 'err-body' >&2\nexit 3\n"
+		require.NoError(t, os.WriteFile(runtimeBin, []byte(script), 0o755))
+
+		stdout, stderr, exitCode, err := daemon.DefaultActionContainerExec(context.Background(), runtimeBin, nil, nil, nil)
+		require.NoError(t, err)
+		assert.Equal(t, "out-body", stdout)
+		assert.Equal(t, "err-body", stderr)
+		assert.Equal(t, 3, exitCode)
+	})
+
+	t.Run("spawn failure is an error", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "no-such-container-runtime")
+
+		stdout, stderr, exitCode, err := daemon.DefaultActionContainerExec(context.Background(), missing, []string{"run"}, nil, nil)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), missing)
+		assert.Empty(t, stdout)
+		assert.Empty(t, stderr)
+		assert.Equal(t, -1, exitCode)
+	})
+
+	t.Run("cancelled context preserves the cancellation cause", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		_, _, _, err := daemon.DefaultActionContainerExec(ctx, "podman", []string{"run"}, nil, nil)
+		require.Error(t, err)
+		assert.ErrorIs(t, err, context.Canceled)
+	})
+}
+
+// T008 — tool failures never surface resolved env values.
+func TestWorkerDaemon_ExecuteActionToolErrorRedactsEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("host tool fixture requires a POSIX shell")
+	}
+	const (
+		secretRef = "SOFA_TEST_TOOL_SECRET"
+		secret    = "super-secret-value"
+	)
+	tool := hostGreetTool(t)
+	tool.Program = []string{"/bin/sh", "-c", `printf '%s' "$API_TOKEN" >&2; exit 3`}
+
+	d, svc := newActionDaemon(t, daemon.Options{
+		DevMode:          true,
+		GitAdapter:       &fakeActionGitAdapter{},
+		ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+		ActionLookupEnv: func(key string) (string, bool) {
+			if key == secretRef {
+				return secret, true
+			}
+			return "", false
+		},
+	})
+	_ = d
+
+	_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+		RunID:          "run-1",
+		Action:         daemon.ActionNodeAddress{Type: "tool", Name: "notify"},
+		ToolID:         "greet",
+		Tool:           tool,
+		SandboxAddress: "tools",
+		Sandbox:        sandboxspec.SandboxConfig{Runtime: "host", Network: "host"},
+		EnvRefs:        map[string]string{"API_TOKEN": secretRef},
+		BundleDir:      t.TempDir(),
+		WorkspaceDir:   t.TempDir(),
+		HasRetry:       true,
+		Retry:          daemon.ActionRetry{LifecycleRetries: intPtr(0)},
+	})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), secret, "the resolved env value must be redacted")
+	assert.Contains(t, err.Error(), "[REDACTED]")
 }

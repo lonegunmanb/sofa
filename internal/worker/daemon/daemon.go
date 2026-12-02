@@ -1,6 +1,7 @@
 package daemon
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net/http"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"runtime"
@@ -23,6 +26,8 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/google/uuid"
+	actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
+	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
@@ -41,6 +46,8 @@ import (
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/zclconf/go-cty/cty"
+	ctyjson "github.com/zclconf/go-cty/cty/json"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -295,6 +302,21 @@ type Options struct {
 	PubSubName             string
 	EventsTopic            string
 	OnFence                func(ctx context.Context, deadProcessID string)
+
+	// ActionHostEngine isolates `action "tool"` host execution. It must stay a concrete
+	// *sandboxruntime.HostEngine so the tool handler can sanitize BaseEnv; SandboxEngine is
+	// never used for actions.
+	ActionHostEngine *sandboxruntime.HostEngine
+	// ActionContainerRunner runs one ephemeral container per tool attempt.
+	ActionContainerRunner actionruntime.ContainerRunner
+	// ActionLookupEnv resolves env refs and tool credentials locally.
+	ActionLookupEnv func(string) (string, bool)
+	// ActionGitHubAPIBase overrides the GitHub REST base URL (tests/enterprise).
+	ActionGitHubAPIBase string
+	// ActionHTTPClient overrides the GitHub REST client.
+	ActionHTTPClient *http.Client
+	// ActionRegisterProtected marks a pushed branch protected before a PR is opened.
+	ActionRegisterProtected func(ctx context.Context, remoteURL, branch string) error
 }
 
 type activeTask struct {
@@ -457,7 +479,8 @@ func (d *WorkerDaemon) ActiveTaskCount() int {
 	return len(d.nodeTasks) + len(d.mergeTasks)
 }
 
-// RegisterHandlers mounts ping, start_node, abort_node, run_merge_candidate, abort_merge, and cleanup_run onto svc.
+// RegisterHandlers mounts ping, start_node, abort_node, run_merge_candidate, abort_merge,
+// cleanup_run, and execute_action onto svc.
 func (d *WorkerDaemon) RegisterHandlers(svc common.Service) error {
 	if svc == nil {
 		return errors.New("daemon: Dapr service is required")
@@ -469,6 +492,7 @@ func (d *WorkerDaemon) RegisterHandlers(svc common.Service) error {
 		"run_merge_candidate": d.handleRunMergeInvocation,
 		"abort_merge":         d.handleAbortMergeInvocation,
 		"cleanup_run":         d.handleCleanupRunInvocation,
+		"execute_action":      d.handleExecuteActionInvocation,
 	}
 	for route, handler := range routes {
 		if err := svc.AddServiceInvocationHandler(route, handler); err != nil {
@@ -1835,4 +1859,454 @@ func validateBundlePath(bundlePath string) error {
 
 func isASCIIAlpha(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// ---------------------------------------------------------------------------
+// Slice 049d — action execution
+// ---------------------------------------------------------------------------
+
+// ActionNodeAddress identifies the golden action instance being executed.
+type ActionNodeAddress struct {
+	Type string `json:"type"`
+	Name string `json:"name"`
+	Key  string `json:"key,omitempty"`
+}
+
+// ActionWireValue transports a cty.Value and its type over JSON. The local copy is
+// intentional: internal/actor/run imports this package, so importing it back would create a
+// cycle.
+type ActionWireValue struct {
+	TypeJSON  json.RawMessage `json:"type_json,omitempty"`
+	ValueJSON json.RawMessage `json:"value_json,omitempty"`
+	Unknown   bool            `json:"unknown,omitempty"`
+}
+
+func (w ActionWireValue) isEmpty() bool {
+	return len(w.TypeJSON) == 0 && len(w.ValueJSON) == 0 && !w.Unknown
+}
+
+// ActionRetry mirrors the golden retry override for one action step.
+type ActionRetry struct {
+	LifecycleRetries  *int           `json:"lifecycle_retries,omitempty"`
+	ModelCallRetries  *int           `json:"model_call_retries,omitempty"`
+	Interval          *time.Duration `json:"interval,omitempty"`
+	MaxInterval       *time.Duration `json:"max_interval,omitempty"`
+	ErrorMessageRegex []string       `json:"error_message_regex,omitempty"`
+}
+
+// SourceCredential carries credential references for a `github_pr` source. Values never
+// cross the wire.
+type SourceCredential struct {
+	TokenRef  *string `json:"token_ref,omitempty"`
+	SSHKeyRef *string `json:"ssh_key_ref,omitempty"`
+}
+
+// ExecuteActionRequest is the wire payload of the `execute_action` Dapr route. Config and
+// Caller arrive already evaluated; the daemon never evaluates HCL.
+type ExecuteActionRequest struct {
+	ProcessID    string `json:"process_id,omitempty"`
+	RunID        string `json:"run_id"`
+	HostNodeAddr string `json:"host_node_addr,omitempty"`
+	Epoch        uint64 `json:"epoch,omitempty"`
+	StepIndex    int    `json:"step_index,omitempty"`
+
+	Action  ActionNodeAddress `json:"action"`
+	Config  ActionWireValue   `json:"config"`
+	Caller  *ActionWireValue  `json:"caller,omitempty"`
+	EnvRefs map[string]string `json:"env_refs,omitempty"` // names only; values are resolved locally
+
+	TimeoutNanos *int64      `json:"timeout_nanoseconds,omitempty"`
+	Retry        ActionRetry `json:"retry,omitempty"`
+	HasRetry     bool        `json:"has_retry,omitempty"`
+
+	// action "tool" binding (049c resolvers).
+	ToolID         string                    `json:"tool_id,omitempty"`
+	Tool           plan.ToolSpec             `json:"tool,omitempty"`
+	SandboxAddress string                    `json:"sandbox_address,omitempty"`
+	Sandbox        sandboxspec.SandboxConfig `json:"sandbox,omitempty"`
+
+	// github_pr `into` credentials, keyed by source address (e.g. "source.repo").
+	SourceCredentials map[string]SourceCredential `json:"source_credentials,omitempty"`
+
+	BundleDir    string   `json:"bundle_dir,omitempty"`
+	ImportsDir   string   `json:"imports_dir,omitempty"`
+	WorkspaceDir string   `json:"workspace_dir,omitempty"`
+	SkillDirs    []string `json:"skill_dirs,omitempty"`
+}
+
+// ExecuteActionResponse carries the typed action output plus the 050 hand-off token.
+type ExecuteActionResponse struct {
+	ProcessID     string          `json:"process_id"`
+	RunID         string          `json:"run_id"`
+	HostNodeAddr  string          `json:"host_node_addr,omitempty"`
+	Epoch         uint64          `json:"epoch,omitempty"`
+	StepIndex     int             `json:"step_index,omitempty"`
+	Accepted      bool            `json:"accepted"`
+	Output        ActionWireValue `json:"output"`
+	Attempts      int             `json:"attempts"`
+	DurationNanos int64           `json:"duration_nanoseconds,omitempty"`
+	UpdatedURL    string          `json:"updated_url,omitempty"`
+	UpdatedBranch string          `json:"updated_branch,omitempty"`
+	UpdatedSHA    string          `json:"updated_sha,omitempty"`
+}
+
+// encodeActionWireValue serializes v for the wire without marks. cty.NilVal maps to the
+// Unknown sentinel because there is no type to transmit.
+func encodeActionWireValue(v cty.Value) (ActionWireValue, error) {
+	if v == cty.NilVal {
+		return ActionWireValue{Unknown: true}, nil
+	}
+	unmarked, _ := v.UnmarkDeep()
+	typeJSON, err := ctyjson.MarshalType(unmarked.Type())
+	if err != nil {
+		return ActionWireValue{}, fmt.Errorf("marshal cty type: %w", err)
+	}
+	valueJSON, err := ctyjson.Marshal(unmarked, unmarked.Type())
+	if err != nil {
+		return ActionWireValue{}, fmt.Errorf("marshal cty value: %w", err)
+	}
+	return ActionWireValue{TypeJSON: typeJSON, ValueJSON: valueJSON}, nil
+}
+
+// decodeActionWireValue is the inverse of encodeActionWireValue. An empty type plus Unknown
+// is the absence sentinel (cty.DynamicVal); an empty type without Unknown is cty.NilVal.
+func (w ActionWireValue) decodeActionWireValue() (cty.Value, error) {
+	if len(w.TypeJSON) == 0 {
+		if w.Unknown {
+			return cty.DynamicVal, nil
+		}
+		return cty.NilVal, nil
+	}
+	ty, err := ctyjson.UnmarshalType(w.TypeJSON)
+	if err != nil {
+		return cty.NilVal, fmt.Errorf("decode cty type: %w", err)
+	}
+	if w.Unknown || len(w.ValueJSON) == 0 {
+		return cty.UnknownVal(ty), nil
+	}
+	return ctyjson.Unmarshal(w.ValueJSON, ty)
+}
+
+func toRetryOverride(retry ActionRetry) provider.RetryOverride {
+	return provider.RetryOverride{
+		LifecycleRetries:  retry.LifecycleRetries,
+		ModelCallRetries:  retry.ModelCallRetries,
+		Interval:          retry.Interval,
+		MaxInterval:       retry.MaxInterval,
+		ErrorMessageRegex: slices.Clone(retry.ErrorMessageRegex),
+	}
+}
+
+func (d *WorkerDaemon) actionLookupEnv() func(string) (string, bool) {
+	if d.opts.ActionLookupEnv != nil {
+		return d.opts.ActionLookupEnv
+	}
+	return os.LookupEnv
+}
+
+// actionHostEngine always returns a concrete *sandboxruntime.HostEngine. Options.SandboxEngine
+// must never be used here: the tool handler only sanitizes BaseEnv for the concrete type.
+func (d *WorkerDaemon) actionHostEngine() *sandboxruntime.HostEngine {
+	if d.opts.ActionHostEngine != nil {
+		return d.opts.ActionHostEngine
+	}
+	return sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: d.opts.GitAdapter})
+}
+
+func (d *WorkerDaemon) actionContainerRunner() actionruntime.ContainerRunner {
+	if d.opts.ActionContainerRunner != nil {
+		return d.opts.ActionContainerRunner
+	}
+	return NewOneShotContainerRunner()
+}
+
+// ExecuteAction runs exactly one action step and returns its typed output. The request must
+// carry an already evaluated config; the daemon only validates ownership and dev-mode gating.
+func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionRequest) (ExecuteActionResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(req.RunID) == "" || strings.TrimSpace(req.Action.Type) == "" || strings.TrimSpace(req.Action.Name) == "" {
+		return ExecuteActionResponse{}, errors.New("daemon: execute_action requires run_id, action.type, and action.name")
+	}
+
+	d.mu.Lock()
+	pid := d.processID
+	d.mu.Unlock()
+	if expected := strings.TrimSpace(req.ProcessID); expected != "" && expected != pid {
+		return ExecuteActionResponse{}, fmt.Errorf("daemon: execute_action process_id mismatch: expected %q, active %q", expected, pid)
+	}
+
+	want := actionruntime.ActionAddress{Type: req.Action.Type, Name: req.Action.Name, Key: req.Action.Key}
+	if !d.opts.DevMode && req.Action.Type == actionspec.TypeTool && strings.TrimSpace(req.Sandbox.Runtime) == sandboxspec.HostRuntime {
+		return ExecuteActionResponse{}, fmt.Errorf(
+			"daemon: action %s: sandbox %q uses runtime %q, which is only allowed in single-node \"sofa server --dev\" mode",
+			want.String(), req.SandboxAddress, sandboxspec.HostRuntime,
+		)
+	}
+
+	config := cty.EmptyObjectVal
+	if !req.Config.isEmpty() {
+		decoded, err := req.Config.decodeActionWireValue()
+		if err != nil {
+			return ExecuteActionResponse{}, fmt.Errorf("daemon: execute_action decode config: %w", err)
+		}
+		if decoded != cty.NilVal {
+			config = decoded
+		}
+	}
+	caller := cty.NilVal
+	if req.Caller != nil {
+		decoded, err := req.Caller.decodeActionWireValue()
+		if err != nil {
+			return ExecuteActionResponse{}, fmt.Errorf("daemon: execute_action decode caller: %w", err)
+		}
+		caller = decoded
+	}
+
+	handlers := []actionruntime.Handler{
+		actionruntime.NewGitPushHandler(d.opts.GitAdapter),
+		actionruntime.NewGitHubPRHandler(actionruntime.GitHubPRHandlerOptions{
+			Git: d.opts.GitAdapter,
+			ResolveSourceCred: func(address string) (*string, *string, bool) {
+				cred, ok := req.SourceCredentials[address]
+				if !ok {
+					return nil, nil, false
+				}
+				return cred.TokenRef, cred.SSHKeyRef, true
+			},
+			BlobStore:         d.opts.BlobStore,
+			RegisterProtected: d.opts.ActionRegisterProtected,
+			APIBase:           d.opts.ActionGitHubAPIBase,
+			HTTPClient:        d.opts.ActionHTTPClient,
+			RunID:             req.RunID,
+		}),
+		actionruntime.NewToolHandler(actionruntime.ToolHandlerOptions{
+			Binding: func(addr actionruntime.ActionAddress) (actionruntime.ToolActionBinding, bool) {
+				if addr != want {
+					return actionruntime.ToolActionBinding{}, false
+				}
+				return actionruntime.ToolActionBinding{ToolID: req.ToolID, SandboxAddress: req.SandboxAddress}, true
+			},
+			Tools: func(id string) (plan.ToolSpec, bool) {
+				if strings.TrimSpace(req.Tool.ID) != "" && strings.TrimSpace(id) == strings.TrimSpace(req.Tool.ID) {
+					return req.Tool, true
+				}
+				return plan.ToolSpec{}, false
+			},
+			Sandboxes: func(address string) (sandboxspec.SandboxConfig, bool) {
+				if address == req.SandboxAddress {
+					return req.Sandbox, true
+				}
+				return sandboxspec.SandboxConfig{}, false
+			},
+			Compiler:     nil,
+			HostEngine:   d.actionHostEngine(),
+			Container:    d.actionContainerRunner(),
+			BundleDir:    req.BundleDir,
+			ImportsDir:   req.ImportsDir,
+			WorkspaceDir: req.WorkspaceDir,
+			SkillDirs:    req.SkillDirs,
+			LookupEnv:    d.actionLookupEnv(),
+			AllowHost:    d.opts.DevMode,
+		}),
+	}
+
+	executor := actionruntime.NewExecutor(actionruntime.ExecutorOptions{
+		Handlers:  handlers,
+		LookupEnv: d.actionLookupEnv(),
+		Git:       d.opts.GitAdapter,
+	})
+
+	var timeout *time.Duration
+	if req.TimeoutNanos != nil {
+		value := time.Duration(*req.TimeoutNanos)
+		timeout = &value
+	}
+
+	result, err := executor.Run(ctx, actionruntime.Request{
+		Address:   want,
+		Type:      req.Action.Type,
+		Config:    config,
+		Caller:    caller,
+		EnvRefs:   req.EnvRefs,
+		Timeout:   timeout,
+		Retry:     toRetryOverride(req.Retry),
+		HasRetry:  req.HasRetry,
+		LookupEnv: d.actionLookupEnv(),
+		Git:       d.opts.GitAdapter,
+	})
+	if err != nil {
+		return ExecuteActionResponse{}, err
+	}
+
+	output, err := encodeActionWireValue(result.Output)
+	if err != nil {
+		return ExecuteActionResponse{}, fmt.Errorf("daemon: execute_action encode output: %w", err)
+	}
+
+	resp := ExecuteActionResponse{
+		ProcessID:     pid,
+		RunID:         req.RunID,
+		HostNodeAddr:  req.HostNodeAddr,
+		Epoch:         req.Epoch,
+		StepIndex:     req.StepIndex,
+		Accepted:      true,
+		Output:        output,
+		Attempts:      result.Attempts,
+		DurationNanos: result.Duration.Nanoseconds(),
+	}
+	resp.UpdatedURL, resp.UpdatedBranch, resp.UpdatedSHA = actionUpdatedFields(result.Output)
+	return resp, nil
+}
+
+// actionUpdatedFields derives the 050 hand-off fields from an output object. Only known,
+// non-null attributes contribute; missing attributes stay empty.
+func actionUpdatedFields(output cty.Value) (url, branch, sha string) {
+	if output == cty.NilVal || !output.IsKnown() || output.IsNull() || !output.Type().IsObjectType() {
+		return "", "", ""
+	}
+	return actionOutputString(output, "url", "pr_url"),
+		actionOutputString(output, "ref", "head_branch"),
+		actionOutputString(output, "commit_sha", "head_sha")
+}
+
+func actionOutputString(output cty.Value, names ...string) string {
+	attributes := output.Type().AttributeTypes()
+	for _, name := range names {
+		if _, ok := attributes[name]; !ok {
+			continue
+		}
+		value := output.GetAttr(name)
+		if value == cty.NilVal || !value.IsKnown() || value.IsNull() || value.Type() != cty.String {
+			continue
+		}
+		if text := value.AsString(); strings.TrimSpace(text) != "" {
+			return text
+		}
+	}
+	return ""
+}
+
+func (d *WorkerDaemon) handleExecuteActionInvocation(ctx context.Context, in *common.InvocationEvent) (*common.Content, error) {
+	if in == nil || len(in.Data) == 0 {
+		return nil, errors.New("daemon: execute_action request is required")
+	}
+	var req ExecuteActionRequest
+	if err := json.Unmarshal(in.Data, &req); err != nil {
+		return nil, fmt.Errorf("daemon: decode execute_action request: %w", err)
+	}
+	resp, err := d.ExecuteAction(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return marshalInvocationContent(resp)
+}
+
+// ActionContainerExecFunc runs one container-runtime CLI invocation.
+type ActionContainerExecFunc func(ctx context.Context, runtimeBin string, args []string, env []string, stdin []byte) (stdout, stderr string, exitCode int, err error)
+
+// OneShotContainerRunner runs exactly one command in a fresh ephemeral container. All CLI
+// flags come from sandboxruntime.BuildRunArgs so the daemon never hand-rolls them.
+type OneShotContainerRunner struct {
+	Exec ActionContainerExecFunc
+}
+
+// NewOneShotContainerRunner returns a runner backed by exec.CommandContext.
+func NewOneShotContainerRunner() *OneShotContainerRunner {
+	return &OneShotContainerRunner{}
+}
+
+// RunOnce builds the ephemeral container args and executes them. A non-zero container exit
+// is a normal result; only spawn/cancellation failures are errors.
+func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.ContainerRunRequest) (actionruntime.ContainerRunResult, error) {
+	if req.Sandbox.ContainerNesting != nil {
+		return actionruntime.ContainerRunResult{}, errors.New("action tool container runner: container_nesting is not supported for one-shot tool containers")
+	}
+	if len(req.Command) == 0 || strings.TrimSpace(req.Command[0]) == "" {
+		return actionruntime.ContainerRunResult{}, errors.New("action tool container runner: command is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	runtimeBin := strings.TrimSpace(req.Sandbox.Runtime)
+	if runtimeBin == "" {
+		runtimeBin = "podman"
+	}
+	containerName := "sofa-action-" + uuid.NewString()[:12]
+
+	env := make([]string, 0, len(req.Env))
+	for key, value := range req.Env {
+		env = append(env, key+"="+value)
+	}
+	slices.Sort(env)
+
+	args, err := sandboxruntime.BuildRunArgs(sandboxruntime.SessionMountLayout{
+		Sandbox:          req.Sandbox,
+		HostOS:           runtime.GOOS,
+		ContainerName:    containerName,
+		Entrypoint:       req.Command[0],
+		Args:             req.Command[1:],
+		WorkingDir:       req.WorkingDir,
+		HostWorkspaceDir: req.HostWorkspaceDir,
+		BundleDir:        req.BundleDir,
+		ImportsDir:       req.ImportsDir,
+		ToolsDir:         req.ToolsDir,
+		Env:              env,
+	})
+	if err != nil {
+		return actionruntime.ContainerRunResult{}, fmt.Errorf("action tool container runner: build arguments: %w", err)
+	}
+
+	execFn := r.Exec
+	if execFn == nil {
+		execFn = defaultActionContainerExec
+	}
+
+	stdout, stderr, exitCode, execErr := execFn(ctx, runtimeBin, args, nil, req.Stdin)
+	if execErr != nil {
+		r.removeContainer(execFn, runtimeBin, containerName)
+		// A spawn or cancellation failure carries no usable output: leaking a partial exit
+		// code could be mistaken by callers for a classified container exit.
+		return actionruntime.ContainerRunResult{},
+			fmt.Errorf("action tool container runner: run %s: %w", runtimeBin, execErr)
+	}
+	return actionruntime.ContainerRunResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
+}
+
+// removeContainer is a best-effort cleanup for cancellation and spawn failures. It never
+// overrides the original error.
+func (r *OneShotContainerRunner) removeContainer(execFn ActionContainerExecFunc, runtimeBin, containerName string) {
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 5*time.Second)
+	defer cancel()
+	_, _, _, _ = execFn(cleanupCtx, runtimeBin, []string{"rm", "-f", containerName}, nil, nil)
+}
+
+func defaultActionContainerExec(ctx context.Context, runtimeBin string, args []string, env []string, stdin []byte) (string, string, int, error) {
+	cmd := exec.CommandContext(ctx, runtimeBin, args...)
+	if len(env) > 0 {
+		cmd.Env = env
+	}
+	cmd.WaitDelay = 2 * time.Second
+	if len(stdin) > 0 {
+		cmd.Stdin = bytes.NewReader(stdin)
+	}
+	var stdoutBuf, stderrBuf bytes.Buffer
+	cmd.Stdout = &stdoutBuf
+	cmd.Stderr = &stderrBuf
+
+	runErr := cmd.Run()
+	stdout, stderr := stdoutBuf.String(), stderrBuf.String()
+	if runErr == nil {
+		return stdout, stderr, 0, nil
+	}
+	if ctx.Err() != nil {
+		return stdout, stderr, -1, ctx.Err()
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		return stdout, stderr, exitErr.ExitCode(), nil
+	}
+	return stdout, stderr, -1, fmt.Errorf("run %s: %w", runtimeBin, runErr)
 }
