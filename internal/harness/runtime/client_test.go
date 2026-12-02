@@ -1,12 +1,17 @@
 package runtime_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/hashicorp/go-hclog"
 	"github.com/lonegunmanb/sofa/internal/harness/runtime"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -139,4 +144,72 @@ func TestNewHostSubprocessOpenerRejectsEmptyBinary(t *testing.T) {
 	_, err := runtime.NewHostSubprocessOpener("  ", t.TempDir(), nil, runtime.OpenerOptions{})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "path")
+}
+
+func TestBaseClientConfigWiresLoggerAndSyncStderr(t *testing.T) {
+	t.Parallel()
+
+	t.Run("provided logger and writer are wired verbatim", func(t *testing.T) {
+		t.Parallel()
+		var buf bytes.Buffer
+		logger := hclog.New(&hclog.LoggerOptions{Name: "test", Output: &buf, Level: hclog.Trace})
+		cfg := runtime.NewClientConfig(runtime.OpenerOptions{Logger: logger, SyncStderr: &buf})
+		require.NotNil(t, cfg)
+		assert.Same(t, logger, cfg.Logger, "OpenerOptions.Logger must be forwarded verbatim")
+		assert.Same(t, &buf, cfg.SyncStderr, "OpenerOptions.SyncStderr must be forwarded to SyncStderr")
+		assert.Same(t, &buf, cfg.Stderr, "raw subprocess stderr must be captured through cfg.Stderr")
+		assert.Equal(t, time.Minute, cfg.StartTimeout, "default start timeout must stay 1m")
+	})
+
+	t.Run("zero options keep a null logger and no stderr sink", func(t *testing.T) {
+		t.Parallel()
+		cfg := runtime.NewClientConfig(runtime.OpenerOptions{})
+		require.NotNil(t, cfg)
+		require.NotNil(t, cfg.Logger, "logger must never be nil")
+		assert.Contains(t, fmt.Sprintf("%T", cfg.Logger), "nullLogger", "silent unit-test behavior must be preserved")
+		assert.Nil(t, cfg.SyncStderr)
+		assert.Nil(t, cfg.Stderr)
+		assert.Equal(t, time.Minute, cfg.StartTimeout)
+	})
+
+	t.Run("stderr streams seam keeps the muxer channel separate from raw stderr", func(t *testing.T) {
+		t.Parallel()
+		shared := &bytes.Buffer{}
+		synced := &bytes.Buffer{}
+		sink := &stderrStreamsWriter{shared: shared, synced: synced}
+		cfg := runtime.NewClientConfig(runtime.OpenerOptions{SyncStderr: sink})
+		require.NotNil(t, cfg)
+		assert.Same(t, sink, cfg.Stderr, "the sink itself is the raw subprocess stderr channel")
+		assert.Same(t, synced, cfg.SyncStderr, "the muxer channel must use the dedicated stream writer")
+		assert.NotSame(t, cfg.Stderr, cfg.SyncStderr, "the two stderr channels must not share a line-assembly buffer")
+	})
+
+	t.Run("stderr streams seam falls back when no dedicated writer is offered", func(t *testing.T) {
+		t.Parallel()
+		sink := &stderrStreamsWriter{shared: &bytes.Buffer{}, synced: nil}
+		cfg := runtime.NewClientConfig(runtime.OpenerOptions{SyncStderr: sink})
+		require.NotNil(t, cfg)
+		assert.Same(t, sink, cfg.SyncStderr, "a nil dedicated writer must fall back to the writer itself")
+	})
+
+	t.Run("explicit start timeout is preserved", func(t *testing.T) {
+		t.Parallel()
+		cfg := runtime.NewClientConfig(runtime.OpenerOptions{StartTimeout: 5 * time.Second})
+		require.NotNil(t, cfg)
+		assert.Equal(t, 5*time.Second, cfg.StartTimeout)
+	})
+}
+
+type stderrStreamsWriter struct {
+	shared *bytes.Buffer
+	synced *bytes.Buffer
+}
+
+func (w *stderrStreamsWriter) Write(p []byte) (int, error) { return w.shared.Write(p) }
+
+func (w *stderrStreamsWriter) SyncStderrWriter() io.Writer {
+	if w.synced == nil {
+		return nil
+	}
+	return w.synced
 }

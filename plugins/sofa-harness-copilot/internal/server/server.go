@@ -23,6 +23,10 @@ import (
 const (
 	customAgentName = "sofa_worker"
 	defaultVersion  = "0.1.0"
+	// defaultSDKStopTimeout bounds sdkSession.Disconnect() and sdkClient.Stop() during
+	// CloseSession so a wedged SDK (e.g. copilot-runtime.exe holding a Windows pipe open) can
+	// never deadlock the RPC.
+	defaultSDKStopTimeout = 5 * time.Second
 )
 
 // Option configures a Server instance for production or testing.
@@ -64,6 +68,16 @@ func WithVersion(version string) Option {
 	}
 }
 
+// WithStopTimeout overrides how long CloseSession waits for the SDK session disconnect and client
+// stop before reporting a timeout. Values <= 0 fall back to defaultSDKStopTimeout.
+func WithStopTimeout(d time.Duration) Option {
+	return func(s *Server) {
+		if d > 0 {
+			s.stopTimeout = d
+		}
+	}
+}
+
 // Server implements the 7-RPC AgentHarness gRPC service backed by copilot-sdk/go.
 type Server struct {
 	harnessv1.UnimplementedAgentHarnessServer
@@ -72,6 +86,7 @@ type Server struct {
 	clientFactory sdkClientFactory
 	execPath      func() (string, error)
 	lookPath      func(string) (string, error)
+	stopTimeout   time.Duration
 
 	mu       sync.RWMutex
 	sessions map[string]*managedSession
@@ -84,6 +99,7 @@ func New(opts ...Option) *Server {
 		clientFactory: defaultClientFactory,
 		execPath:      os.Executable,
 		lookPath:      exec.LookPath,
+		stopTimeout:   defaultSDKStopTimeout,
 		sessions:      make(map[string]*managedSession),
 	}
 	for _, opt := range opts {
@@ -729,33 +745,62 @@ func (s *Server) CloseSession(_ context.Context, req *harnessv1.CloseSessionRequ
 		return &harnessv1.CloseSessionResponse{}, nil
 	}
 
-	if err := cleanupManagedSession(managed); err != nil {
+	if err := cleanupManagedSession(managed, s.sdkStopTimeout()); err != nil {
 		return &harnessv1.CloseSessionResponse{Error: classifyError(err)}, nil
 	}
 	return &harnessv1.CloseSessionResponse{}, nil
 }
 
-func cleanupManagedSession(managed *managedSession) error {
+func (s *Server) sdkStopTimeout() time.Duration {
+	if s.stopTimeout > 0 {
+		return s.stopTimeout
+	}
+	return defaultSDKStopTimeout
+}
+
+func cleanupManagedSession(managed *managedSession, timeout time.Duration) error {
 	if managed == nil {
 		return nil
 	}
 	if turn := managed.currentTurn(); turn != nil {
 		turn.cancel()
 	}
+	if timeout <= 0 {
+		timeout = defaultSDKStopTimeout
+	}
 
 	var errs []error
 	if cur := managed.currentSDK(); cur != nil {
-		if err := cur.Disconnect(); err != nil {
+		if err := boundedSDKCall("disconnect", timeout, cur.Disconnect); err != nil {
 			errs = append(errs, err)
 		}
 		managed.replaceSDK(nil)
 	}
 	if managed.client != nil {
-		if err := managed.client.Stop(); err != nil {
+		if err := boundedSDKCall("stop", timeout, managed.client.Stop); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+// boundedSDKCall runs fn in its own goroutine and returns as soon as fn completes or the timeout
+// elapses, whichever comes first. A hung SDK call can therefore never block CloseSession; the
+// abandoned goroutine writes to a buffered channel that never blocks, so it exits cleanly once the
+// underlying call returns.
+func boundedSDKCall(op string, timeout time.Duration, fn func() error) error {
+	done := make(chan error, 1)
+	go func() {
+		done <- fn()
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-timer.C:
+		return fmt.Errorf("copilot sdk %s timed out after %s", op, timeout)
+	}
 }
 
 func (s *Server) storeSession(m *managedSession) {
@@ -764,7 +809,7 @@ func (s *Server) storeSession(m *managedSession) {
 	s.sessions[m.id] = m
 	s.mu.Unlock()
 	if prev != nil && prev != m {
-		_ = cleanupManagedSession(prev)
+		_ = cleanupManagedSession(prev, s.sdkStopTimeout())
 	}
 }
 

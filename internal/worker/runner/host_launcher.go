@@ -87,7 +87,11 @@ func (l *HostSessionLauncher) Launch(ctx context.Context, req SessionLaunchReque
 		prepared.HostPath,
 		req.MountLayout.HostWorkspaceDir,
 		l.baseEnv(),
-		harnessruntime.OpenerOptions{StartTimeout: timeout},
+		harnessruntime.OpenerOptions{
+			Logger:       req.PluginLogger,
+			SyncStderr:   req.PluginStderr,
+			StartTimeout: timeout,
+		},
 	)
 	if err != nil {
 		return nil, fmt.Errorf("open host harness %q: %w", req.Harness.Name, err)

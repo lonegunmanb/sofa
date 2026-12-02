@@ -88,6 +88,7 @@ func newServerCommand(opts Options) *cobra.Command {
 		apiToken       string
 		appAPIToken    string
 		daprGRPCPort   string
+		stallTimeout   time.Duration
 		bf             blobStoreFlags
 	)
 
@@ -98,6 +99,11 @@ func newServerCommand(opts Options) *cobra.Command {
 		RunE: func(command *cobra.Command, _ []string) error {
 			ctx := command.Context()
 			lookup := lookupEnvFunc(opts)
+
+			resolvedStallTimeout, err := ResolveStallTimeout(stallTimeout, command.Flags().Changed("stall-timeout"), lookup)
+			if err != nil {
+				return err
+			}
 
 			resolvedToken := strings.TrimSpace(apiToken)
 			if resolvedToken == "" {
@@ -131,6 +137,7 @@ func newServerCommand(opts Options) *cobra.Command {
 					PluginDir:      pluginDir,
 					TempDir:        tempDir,
 					RuntimeBin:     runtimeBin,
+					StallTimeout:   resolvedStallTimeout,
 					BlobFlags:      bf,
 				})
 			}
@@ -153,6 +160,7 @@ func newServerCommand(opts Options) *cobra.Command {
 				StateDir:     stateDir,
 				PluginDir:    pluginDir,
 				RuntimeBin:   runtimeBin,
+				StallTimeout: resolvedStallTimeout,
 				BlobFlags:    bf,
 			})
 		},
@@ -165,6 +173,7 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().IntVar(&maxConcurrency, "max-concurrency", 2, "maximum concurrent node tasks for co-located --dev worker")
 	cmd.Flags().StringVar(&pluginDir, "plugin-dir", "", "local harness plugin discovery directory")
 	cmd.Flags().StringVar(&runtimeBin, "runtime-bin", "podman", "container runtime CLI binary (podman, docker, nerdctl)")
+	cmd.Flags().DurationVar(&stallTimeout, "stall-timeout", server.DefaultStallTimeout, "harness stall watchdog threshold; 0 disables it (env: SOFA_STALL_TIMEOUT)")
 	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "worker scratch directory for --dev mode (defaults to <state-dir>/worker-tmp)")
 	cmd.Flags().StringVar(&apiToken, "api-token", "", "API Bearer token (env: SOFA_API_TOKEN)")
 	cmd.Flags().StringVar(&appAPIToken, "app-api-token", "", "Dapr internal callback token (env: APP_API_TOKEN)")
@@ -182,6 +191,36 @@ func DevWorkerTempDir(absStateDir, explicit string) string {
 	return filepath.Join(absStateDir, "worker-tmp")
 }
 
+const stallTimeoutEnv = "SOFA_STALL_TIMEOUT"
+
+// ResolveStallTimeout resolves the harness stall watchdog threshold. Precedence is the explicit
+// --stall-timeout flag, then the SOFA_STALL_TIMEOUT environment variable, then
+// server.DefaultStallTimeout. A resolved value of zero disables the watchdog; negative values are
+// rejected so a typo cannot silently disable hang recovery.
+func ResolveStallTimeout(flagValue time.Duration, flagChanged bool, lookup func(string) (string, bool)) (time.Duration, error) {
+	if flagChanged {
+		if flagValue < 0 {
+			return 0, fmt.Errorf("--stall-timeout must be >= 0 (0 disables the watchdog), got %s", flagValue)
+		}
+		return flagValue, nil
+	}
+	if lookup != nil {
+		if raw, ok := lookup(stallTimeoutEnv); ok {
+			if trimmed := strings.TrimSpace(raw); trimmed != "" {
+				parsed, err := time.ParseDuration(trimmed)
+				if err != nil {
+					return 0, fmt.Errorf("parse %s: %w", stallTimeoutEnv, err)
+				}
+				if parsed < 0 {
+					return 0, fmt.Errorf("%s must be >= 0 (0 disables the watchdog), got %s", stallTimeoutEnv, parsed)
+				}
+				return parsed, nil
+			}
+		}
+	}
+	return server.DefaultStallTimeout, nil
+}
+
 type devServerConfig struct {
 	PublicAddr     string
 	InternalAddr   string
@@ -191,6 +230,7 @@ type devServerConfig struct {
 	PluginDir      string
 	TempDir        string
 	RuntimeBin     string
+	StallTimeout   time.Duration
 	BlobFlags      blobStoreFlags
 }
 
@@ -297,8 +337,10 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		BlobStore:    blobStore,
 		UIHandler:    resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
-			RequiredArch:   platform.Key(),
-			TargetPlatform: &platform,
+			RequiredArch:          platform.Key(),
+			TargetPlatform:        &platform,
+			StallTimeout:          cfg.StallTimeout,
+			WatchdogCheckInterval: server.DefaultWatchdogCheckInterval,
 		},
 		RegisterInternal: func(svc common.Service) error {
 			registerControlPlaneActors(svc, cpClientProvider, blobStore, filepath.Join(absStateDir, "bundle-cache"))
@@ -398,6 +440,7 @@ type distributedServerConfig struct {
 	StateDir     string
 	PluginDir    string
 	RuntimeBin   string
+	StallTimeout time.Duration
 	BlobFlags    blobStoreFlags
 }
 
@@ -454,8 +497,10 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 		BlobStore:    blobStore,
 		UIHandler:    resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
-			RequiredArch:   platform.Key(),
-			TargetPlatform: &platform,
+			RequiredArch:          platform.Key(),
+			TargetPlatform:        &platform,
+			StallTimeout:          cfg.StallTimeout,
+			WatchdogCheckInterval: server.DefaultWatchdogCheckInterval,
 		},
 		RegisterInternal: func(svc common.Service) error {
 			registerControlPlaneActors(svc, cpClientProvider, blobStore, bundleCacheRoot)

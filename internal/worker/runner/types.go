@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/hashicorp/go-hclog"
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
@@ -112,6 +114,10 @@ type SessionLaunchRequest struct {
 	Platform     harnessinstaller.Platform
 	ResolveOpts  harnessinstaller.ResolveOptions
 	StartTimeout time.Duration
+	// PluginLogger and PluginStderr receive harness plugin diagnostics for this session. Both are
+	// optional; nil values keep go-plugin's silent defaults.
+	PluginLogger hclog.Logger
+	PluginStderr io.Writer
 	// NestingStorageVolume names the runtime-native volume that persists nested images across
 	// Work rework rounds. It is always empty for Gatekeeper and read-only QC sessions.
 	NestingStorageVolume string
@@ -155,6 +161,10 @@ func (h *containerSessionHandle) Close() error {
 	}
 	return h.opener.Close()
 }
+
+// newContainerOpener is the harness runtime opener factory. Tests substitute it to observe the
+// OpenerOptions ContainerSessionLauncher builds without starting a container runtime.
+var newContainerOpener = harnessruntime.NewContainerOpener
 
 // sessionMountLayoutFor assembles the container mount layout for a launch request. The launcher owns
 // the derived fields (sandbox, harness dir, entrypoint, agent-session marker); everything else is
@@ -214,7 +224,9 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 	if timeout <= 0 {
 		timeout = l.StartTimeout
 	}
-	opener, err := harnessruntime.NewContainerOpener(layout, harnessruntime.OpenerOptions{
+	opener, err := newContainerOpener(layout, harnessruntime.OpenerOptions{
+		Logger:       req.PluginLogger,
+		SyncStderr:   req.PluginStderr,
 		RuntimeBin:   req.Sandbox.Runtime,
 		StartTimeout: timeout,
 	})

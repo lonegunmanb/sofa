@@ -642,6 +642,7 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 		openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
 			// 1. Work iteration 0: writes feature, gatekeeper will fail.
 			func(_ string, req runner.SessionLaunchRequest) harnessruntime.Opener {
+				_, _ = req.PluginStderr.Write([]byte("INFO round-work-r1\n"))
 				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 					workResumeIDs = append(workResumeIDs, cfg.ResumeSessionID)
 					workSessionProviders = append(workSessionProviders, cfg.Provider)
@@ -660,6 +661,7 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 			},
 			// 2. Work iteration 1 (after gatekeeper fail): fixes test, gatekeeper will pass -> QC Round 1.
 			func(_ string, req runner.SessionLaunchRequest) harnessruntime.Opener {
+				_, _ = req.PluginStderr.Write([]byte("INFO round-work-r2\n"))
 				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 					workResumeIDs = append(workResumeIDs, cfg.ResumeSessionID)
 					workSessionCfgs = append(workSessionCfgs, cfg)
@@ -676,7 +678,8 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 				}}
 			},
 			// 3. QC Round 1: opens QC-001 and submits revise.
-			func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+			func(_ string, req runner.SessionLaunchRequest) harnessruntime.Opener {
+				_, _ = req.PluginStderr.Write([]byte("INFO round-qc-r1\n"))
 				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 					qcSessionProviders = append(qcSessionProviders, cfg.Provider)
 					qcSessionModels = append(qcSessionModels, cfg.Model)
@@ -702,7 +705,8 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 				}}
 			},
 			// 4. Work iteration 2 (after QC-001 revise): fixes edge case.
-			func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+			func(_ string, req runner.SessionLaunchRequest) harnessruntime.Opener {
+				_, _ = req.PluginStderr.Write([]byte("INFO round-work-r3\n"))
 				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 					workResumeIDs = append(workResumeIDs, cfg.ResumeSessionID)
 					workSessionCfgs = append(workSessionCfgs, cfg)
@@ -718,7 +722,8 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 				}}
 			},
 			// 5. QC Round 2: resolves QC-001 and submits pass.
-			func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+			func(_ string, req runner.SessionLaunchRequest) harnessruntime.Opener {
+				_, _ = req.PluginStderr.Write([]byte("INFO round-qc-r2\n"))
 				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 					qcSessionProviders = append(qcSessionProviders, cfg.Provider)
 					qcSessionModels = append(qcSessionModels, cfg.Model)
@@ -865,13 +870,48 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 	assert.Contains(t, qcSysPrompt, "sofa_qc_resolve_issues")
 	assert.Contains(t, qcSysPrompt, "sofa_qc_submit_verdict")
 
-	// Verify host temp root was completely cleaned up.
+	// Verify host temp root was completely cleaned up. `plugin-logs` is intentional: 097 keeps
+	// per-round plugin diagnostics outside execRoot so they survive the attempt cleanup.
 	entries, err := os.ReadDir(tempRoot)
 	if err == nil {
 		for _, e := range entries {
+			if e.Name() == "plugin-logs" {
+				continue
+			}
 			sub, _ := os.ReadDir(filepath.Join(tempRoot, e.Name()))
 			assert.Empty(t, sub, "expected tempRoot %s/%s to have zero leftover execution dirs", tempRoot, e.Name())
 		}
+	}
+	// 097: every Work/QC round keeps its own persistent diagnostics file, written through that
+	// round's sink (each scripted opener above writes one marker into req.PluginStderr). Rounds are
+	// 1-based, so the loop above produces work r1-r3 and qc r1-r2.
+	pluginLogDir := filepath.Join(tempRoot, "plugin-logs", runID)
+	logEntries, logErr := os.ReadDir(pluginLogDir)
+	require.NoError(t, logErr, "plugin diagnostics must be captured under the persistent plugin-logs dir")
+	require.Len(t, logEntries, 5, "one plugin log file per Work/QC round: 3 work rounds + 2 QC rounds")
+	names := make([]string, 0, len(logEntries))
+	for _, e := range logEntries {
+		names = append(names, e.Name())
+	}
+	for _, want := range []struct{ suffix, marker string }{
+		{"-e1-work-r1.log", "INFO round-work-r1"},
+		{"-e1-work-r2.log", "INFO round-work-r2"},
+		{"-e1-work-r3.log", "INFO round-work-r3"},
+		{"-e1-qc-r1.log", "INFO round-qc-r1"},
+		{"-e1-qc-r2.log", "INFO round-qc-r2"},
+	} {
+		var matched string
+		for _, e := range logEntries {
+			if strings.HasSuffix(e.Name(), want.suffix) {
+				require.Empty(t, matched, "exactly one plugin log file must match %s (files: %v)", want.suffix, names)
+				matched = e.Name()
+			}
+		}
+		require.NotEmpty(t, matched, "missing the plugin log file for round %s (files: %v)", want.suffix, names)
+		raw, readErr := os.ReadFile(filepath.Join(pluginLogDir, matched))
+		require.NoError(t, readErr)
+		assert.Contains(t, string(raw), want.marker,
+			"round %s must persist the diagnostics written through its own sink", want.suffix)
 	}
 }
 

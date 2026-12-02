@@ -1127,15 +1127,23 @@ type fakeSDKClient struct {
 	resumeErr      error
 	resumeErrs     []error
 	stopCalls      int
+	// stopBlock, when non-nil, makes Stop block until the channel is closed.
+	stopBlock chan struct{}
+	// stopErr, when non-nil, is returned by Stop.
+	stopErr error
 }
 
 func (c *fakeSDKClient) Start(context.Context) error { return nil }
 
 func (c *fakeSDKClient) Stop() error {
+	if c.stopBlock != nil {
+		<-c.stopBlock
+	}
 	c.mu.Lock()
 	c.stopCalls++
+	err := c.stopErr
 	c.mu.Unlock()
-	return nil
+	return err
 }
 
 func (c *fakeSDKClient) CreateSession(_ context.Context, cfg *sdk.SessionConfig) (sdkSession, error) {
@@ -1187,6 +1195,10 @@ type fakeSDKSession struct {
 	onAbort         func(context.Context) error
 	mcpContents     []rpc.MCPResourceContent
 	disconnectCalls int
+	// disconnectBlock, when non-nil, makes Disconnect block until the channel is closed.
+	disconnectBlock chan struct{}
+	// disconnectErr, when non-nil, is returned by Disconnect.
+	disconnectErr error
 }
 
 func (s *fakeSDKSession) ID() string { return s.id }
@@ -1231,10 +1243,14 @@ func (s *fakeSDKSession) Abort(ctx context.Context) error {
 }
 
 func (s *fakeSDKSession) Disconnect() error {
+	if s.disconnectBlock != nil {
+		<-s.disconnectBlock
+	}
 	s.mu.Lock()
 	s.disconnectCalls++
+	err := s.disconnectErr
 	s.mu.Unlock()
-	return nil
+	return err
 }
 
 func (s *fakeSDKSession) ReadMCPResource(_ context.Context, _ string, _ string) ([]*harnessv1.MCPResourceContent, error) {
@@ -1256,4 +1272,207 @@ func (s *fakeSDKSession) ReadMCPResource(_ context.Context, _ string, _ string) 
 		out = append(out, item)
 	}
 	return out, nil
+}
+
+func TestCloseSessionTimesOutOnBlockedSDKStop(t *testing.T) {
+	t.Parallel()
+
+	stopBlock := make(chan struct{})
+	defer close(stopBlock)
+
+	// The session disconnects cleanly; only Stop() hangs, mimicking copilot-runtime.exe holding a
+	// Windows stdio pipe open.
+	fc := &fakeSDKClient{session: &fakeSDKSession{id: "s-stop"}, stopBlock: stopBlock}
+	srv := New(
+		WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+		WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
+		WithStopTimeout(50*time.Millisecond),
+	)
+
+	openResp, err := srv.OpenSession(context.Background(), &harnessv1.OpenSessionRequest{SessionId: "s-stop", Model: "gpt-5"})
+	require.NoError(t, err)
+	require.Nil(t, openResp.GetError())
+
+	start := time.Now()
+	resp, err := srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: "s-stop"})
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	require.NotNil(t, resp.GetError(), "a timed-out SDK stop must surface a structured error, not deadlock")
+	assert.Contains(t, resp.GetError().GetMessage(), "timed out")
+	assert.Less(t, elapsed, 500*time.Millisecond, "CloseSession must not block forever on a wedged Stop()")
+}
+
+func TestCloseSessionTimesOutOnBlockedDisconnect(t *testing.T) {
+	t.Parallel()
+
+	disconnectBlock := make(chan struct{})
+	defer close(disconnectBlock)
+
+	sdkSess := &fakeSDKSession{id: "s-disconnect", disconnectBlock: disconnectBlock}
+	fc := &fakeSDKClient{session: sdkSess}
+	srv := New(
+		WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+		WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
+		WithStopTimeout(50*time.Millisecond),
+	)
+
+	openResp, err := srv.OpenSession(context.Background(), &harnessv1.OpenSessionRequest{SessionId: "s-disconnect", Model: "gpt-5"})
+	require.NoError(t, err)
+	require.Nil(t, openResp.GetError())
+
+	start := time.Now()
+	resp, err := srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: "s-disconnect"})
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	require.NotNil(t, resp.GetError(), "a timed-out Disconnect must surface a structured error, not deadlock")
+	assert.Contains(t, resp.GetError().GetMessage(), "timed out")
+	assert.Less(t, elapsed, 500*time.Millisecond, "CloseSession must not block forever on a wedged Disconnect()")
+}
+
+// --- Bounded cleanup contract coverage ---
+
+func TestSDKStopTimeoutFallsBackToDefault(t *testing.T) {
+	srv := New()
+	assert.Equal(t, defaultSDKStopTimeout, srv.sdkStopTimeout(), "New must default the stop timeout")
+
+	srv.stopTimeout = 0
+	assert.Equal(t, defaultSDKStopTimeout, srv.sdkStopTimeout(), "zero must fall back to the default")
+
+	srv.stopTimeout = -time.Second
+	assert.Equal(t, defaultSDKStopTimeout, srv.sdkStopTimeout(), "negative must fall back to the default")
+
+	overridden := New(WithStopTimeout(250 * time.Millisecond))
+	assert.Equal(t, 250*time.Millisecond, overridden.sdkStopTimeout())
+
+	// A non-positive option value must not disable the bound.
+	ignored := New(WithStopTimeout(0))
+	assert.Equal(t, defaultSDKStopTimeout, ignored.sdkStopTimeout())
+}
+
+func TestCleanupManagedSessionAttemptsStopAfterDisconnectTimeout(t *testing.T) {
+	t.Parallel()
+
+	disconnectBlock := make(chan struct{})
+	defer close(disconnectBlock)
+
+	fc := &fakeSDKClient{}
+	managed := &managedSession{id: "m1", client: fc}
+	managed.replaceSDK(&fakeSDKSession{id: "m1", disconnectBlock: disconnectBlock})
+
+	start := time.Now()
+	err := cleanupManagedSession(managed, 20*time.Millisecond)
+	elapsed := time.Since(start)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "disconnect timed out")
+	assert.Equal(t, 1, fc.stopCalls, "Stop must still be attempted after Disconnect times out")
+	assert.Nil(t, managed.currentSDK(), "the SDK session must be cleared even on timeout")
+	assert.Less(t, elapsed, 500*time.Millisecond)
+}
+
+func TestCleanupManagedSessionJoinsDisconnectAndStopErrors(t *testing.T) {
+	t.Parallel()
+
+	disconnectErr := errors.New("disconnect boom")
+	stopErr := errors.New("stop boom")
+	fc := &fakeSDKClient{stopErr: stopErr}
+	managed := &managedSession{id: "m2", client: fc}
+	managed.replaceSDK(&fakeSDKSession{id: "m2", disconnectErr: disconnectErr})
+
+	err := cleanupManagedSession(managed, time.Second)
+
+	require.Error(t, err)
+	assert.ErrorIs(t, err, disconnectErr, "joined error must retain the disconnect cause")
+	assert.ErrorIs(t, err, stopErr, "joined error must retain the stop cause")
+	assert.Contains(t, err.Error(), "disconnect boom")
+	assert.Contains(t, err.Error(), "stop boom")
+	assert.Equal(t, 1, fc.stopCalls)
+}
+
+func TestCleanupManagedSessionTimeoutErrorIsClassified(t *testing.T) {
+	t.Parallel()
+
+	stopBlock := make(chan struct{})
+	defer close(stopBlock)
+
+	fc := &fakeSDKClient{stopBlock: stopBlock}
+	managed := &managedSession{id: "m3", client: fc}
+	managed.replaceSDK(&fakeSDKSession{id: "m3"})
+
+	err := cleanupManagedSession(managed, 20*time.Millisecond)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "copilot sdk stop timed out after 20ms")
+
+	detail := classifyError(err)
+	require.NotNil(t, detail)
+	assert.Contains(t, detail.GetMessage(), "timed out")
+	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, detail.GetCategory())
+}
+
+func TestCleanupManagedSessionNonPositiveTimeoutUsesDefault(t *testing.T) {
+	t.Parallel()
+
+	fc := &fakeSDKClient{}
+	managed := &managedSession{id: "m4", client: fc}
+	managed.replaceSDK(&fakeSDKSession{id: "m4"})
+
+	// A zero timeout must fall back to the default rather than expiring immediately; a fast close
+	// therefore completes without error and invokes both calls.
+	start := time.Now()
+	err := cleanupManagedSession(managed, 0)
+	elapsed := time.Since(start)
+
+	require.NoError(t, err)
+	assert.Equal(t, 1, fc.stopCalls)
+	assert.Less(t, elapsed, time.Second, "a zero timeout must not behave as an immediate deadline")
+}
+
+func TestBoundedSDKCallReturnsUnderlyingError(t *testing.T) {
+	t.Parallel()
+
+	want := errors.New("underlying failure")
+	err := boundedSDKCall("stop", time.Second, func() error { return want })
+	assert.ErrorIs(t, err, want)
+}
+
+func TestBoundedSDKCallTimesOutWithOperationName(t *testing.T) {
+	t.Parallel()
+
+	block := make(chan struct{})
+	defer close(block)
+
+	start := time.Now()
+	err := boundedSDKCall("disconnect", 20*time.Millisecond, func() error { <-block; return nil })
+	elapsed := time.Since(start)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "copilot sdk disconnect timed out after 20ms")
+	assert.Less(t, elapsed, 500*time.Millisecond)
+}
+
+func TestCloseSessionDisconnectErrorStillStopsClient(t *testing.T) {
+	t.Parallel()
+
+	fc := &fakeSDKClient{}
+	srv := New(
+		WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+		WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
+	)
+	sdkSess := &fakeSDKSession{id: "s-cleanup", disconnectErr: errors.New("disconnect boom")}
+
+	openResp, err := srv.OpenSession(context.Background(), &harnessv1.OpenSessionRequest{SessionId: "s-cleanup", Model: "gpt-5"})
+	require.NoError(t, err)
+	require.Nil(t, openResp.GetError())
+	// Swap in a session whose Disconnect fails so CloseSession exercises the error path.
+	if managed, ok := srv.getSession("s-cleanup"); ok {
+		managed.replaceSDK(sdkSess)
+	}
+
+	resp, err := srv.CloseSession(context.Background(), &harnessv1.CloseSessionRequest{SessionId: "s-cleanup"})
+	require.NoError(t, err)
+	require.NotNil(t, resp.GetError(), "a disconnect error must surface to the caller")
+	assert.Contains(t, resp.GetError().GetMessage(), "disconnect boom")
+	assert.Equal(t, 1, fc.stopCalls, "the client must still be stopped after a failed Disconnect")
 }
