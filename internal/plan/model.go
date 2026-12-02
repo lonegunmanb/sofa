@@ -33,6 +33,7 @@ var (
 		"merge":          {},
 		"module":         {},
 		"action":         {},
+		"trap":           {},
 	}
 )
 
