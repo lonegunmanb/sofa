@@ -218,6 +218,10 @@ func (c Config) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	after, err := encodeCtyValue(c.After)
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(struct {
 		alias
 		Upstream      *wireCtyValue `json:"Upstream,omitempty"`
@@ -226,6 +230,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		ModelProvider *wireCtyValue `json:"ModelProvider,omitempty"`
 		SystemPrompt  *wireCtyValue `json:"SystemPrompt,omitempty"`
 		Prompt        *wireCtyValue `json:"Prompt,omitempty"`
+		After         *wireCtyValue `json:"After,omitempty"`
 	}{
 		alias:         alias(c),
 		Upstream:      bs,
@@ -234,6 +239,7 @@ func (c Config) MarshalJSON() ([]byte, error) {
 		ModelProvider: mp,
 		SystemPrompt:  sp,
 		Prompt:        pr,
+		After:         after,
 	})
 }
 
@@ -248,6 +254,7 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		ModelProvider *wireCtyValue `json:"ModelProvider,omitempty"`
 		SystemPrompt  *wireCtyValue `json:"SystemPrompt,omitempty"`
 		Prompt        *wireCtyValue `json:"Prompt,omitempty"`
+		After         *wireCtyValue `json:"After,omitempty"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -270,6 +277,9 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if c.Prompt, err = decodeCtyValue(wire.Prompt); err != nil {
+		return err
+	}
+	if c.After, err = decodeCtyValue(wire.After); err != nil {
 		return err
 	}
 	return nil

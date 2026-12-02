@@ -475,3 +475,117 @@ merge "integrate" {
 	require.Error(t, err)
 	require.ErrorContains(t, err, `merge "integrate" references multiple distinct source repositories`)
 }
+
+func mergeTestActionValue() cty.Value {
+	return cty.ObjectVal(map[string]cty.Value{
+		"kind":    cty.StringVal("action"),
+		"address": cty.StringVal("action.github_pr.open"),
+		"type":    cty.StringVal("github_pr"),
+		"name":    cty.StringVal("open"),
+	})
+}
+
+func mergeTestActionVariables() map[string]cty.Value {
+	return map[string]cty.Value{
+		"action": cty.ObjectVal(map[string]cty.Value{
+			"github_pr": cty.ObjectVal(map[string]cty.Value{
+				"open": mergeTestActionValue(),
+			}),
+		}),
+	}
+}
+
+func TestMergeAfterAcceptsActionReferences(t *testing.T) {
+	src := `
+merge "integrate" {
+  upstream = source.repo
+  sources  = dynamic_worker.verify
+  after    = [action.github_pr.open]
+}
+`
+	m, err := decodeMergeHCL(t, src, mergeTestActionVariables(), nil)
+	require.NoError(t, err)
+
+	cfg := m.MergeConfig()
+	require.True(t, cfg.After.Type().IsTupleType())
+	require.Equal(t, 1, cfg.After.LengthInt())
+	elem := cfg.After.Index(cty.NumberIntVal(0))
+	require.Equal(t, "action", elem.GetAttr("kind").AsString())
+	require.Equal(t, "action.github_pr.open", elem.GetAttr("address").AsString())
+	require.True(t, cfg.After.RawEquals(cty.TupleVal([]cty.Value{mergeTestActionValue()})))
+}
+
+func TestMergeAfterOmittedAndEmpty(t *testing.T) {
+	base := `
+merge "integrate" {
+  upstream = source.repo
+  sources  = dynamic_worker.verify
+%s}
+`
+
+	m, err := decodeMergeHCL(t, fmt.Sprintf(base, ""), mergeTestActionVariables(), nil)
+	require.NoError(t, err)
+	require.Equal(t, cty.NilVal, m.MergeConfig().After)
+
+	m, err = decodeMergeHCL(t, fmt.Sprintf(base, "  after    = null\n"), mergeTestActionVariables(), nil)
+	require.NoError(t, err)
+	require.Equal(t, cty.NilVal, m.MergeConfig().After)
+
+	for _, expr := range []string{"[]", "tolist([])"} {
+		m, err = decodeMergeHCL(t, fmt.Sprintf(base, "  after    = "+expr+"\n"), mergeTestActionVariables(), nil)
+		require.NoError(t, err, expr)
+		after := m.MergeConfig().After
+		require.True(t, after.IsKnown(), expr)
+		require.Equal(t, 0, after.LengthInt(), expr)
+		require.True(t, after.RawEquals(cty.EmptyTupleVal), expr)
+	}
+}
+
+func TestMergeAfterRejectsNonList(t *testing.T) {
+	src := `
+merge "integrate" {
+  upstream = source.repo
+  sources  = dynamic_worker.verify
+  after    = "action.github_pr.open"
+}
+`
+	_, err := decodeMergeHCL(t, src, mergeTestActionVariables(), nil)
+	require.ErrorContains(t, err, `merge "integrate" after must be a list or tuple of action block references, got string`)
+}
+
+func TestMergeAfterRejectsWrongKind(t *testing.T) {
+	src := `
+merge "integrate" {
+  upstream = source.repo
+  sources  = dynamic_worker.verify
+  after    = [worker.discover]
+}
+`
+	_, err := decodeMergeHCL(t, src, mergeTestActionVariables(), nil)
+	require.ErrorContains(t, err, `merge "integrate" after element 0 must reference an action block`)
+	require.ErrorContains(t, err, `"worker"`)
+}
+
+func TestMergeAfterRejectsMissingKind(t *testing.T) {
+	src := `
+merge "integrate" {
+  upstream = source.repo
+  sources  = dynamic_worker.verify
+  after    = [{ address = "action.github_pr.open" }]
+}
+`
+	_, err := decodeMergeHCL(t, src, mergeTestActionVariables(), nil)
+	require.ErrorContains(t, err, `merge "integrate" after element 0 must be an action block reference (missing kind)`)
+}
+
+func TestMergeAfterRejectsEmptyAddress(t *testing.T) {
+	src := `
+merge "integrate" {
+  upstream = source.repo
+  sources  = dynamic_worker.verify
+  after    = [{ kind = "action", address = "" }]
+}
+`
+	_, err := decodeMergeHCL(t, src, mergeTestActionVariables(), nil)
+	require.ErrorContains(t, err, `merge "integrate" after element 0 reference address must be a non-empty string`)
+}

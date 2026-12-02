@@ -447,3 +447,166 @@ module "audit" {
 	require.False(t, sandbox.IsNull(), "child tool action must inherit the root sandbox")
 	assert.Equal(t, "sandbox.dev", sandbox.GetAttr("address").AsString())
 }
+
+// afterActionRoots provides the single-root orthogonal defaults plus the source used by
+// the worker/merge `after` round-trip fixtures.
+const afterActionRoots = `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+model_provider "openai" {
+  type     = "openai"
+  endpoint = "https://api.openai.com/v1"
+}
+`
+
+func TestWorkerAfterActionListRoundTripsThroughSofaPlan(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, afterActionRoots+actionTestGoTool+`
+action "tool" "list_files" {
+  tool = go_tool.list.id
+}
+
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [action.tool.list_files]
+}
+`)
+
+	byAddr := actionNodesByAddress(t, exported)
+	_, ok := byAddr["action.tool.list_files"]
+	require.True(t, ok, "missing exported action node")
+
+	node, ok := byAddr["worker.w"]
+	require.True(t, ok, "missing exported worker node")
+
+	after := node.Config.GetAttr("after")
+	require.True(t, after.Type().IsTupleType())
+	require.Equal(t, 1, after.LengthInt())
+	elem := after.Index(cty.NumberIntVal(0))
+	assert.Equal(t, "action", elem.GetAttr("kind").AsString())
+	assert.Equal(t, "action.tool.list_files", elem.GetAttr("address").AsString())
+
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	restoredNode, ok := actionNodesByAddress(t, restored)["worker.w"]
+	require.True(t, ok, "round-trip dropped worker.w")
+	assert.True(t, node.Config.RawEquals(restoredNode.Config), "after list changed during round-trip")
+}
+
+func TestMergeAfterActionListRoundTripsThroughSofaPlan(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, afterActionRoots+actionTestGoTool+`
+action "tool" "list_files" {
+  tool = go_tool.list.id
+}
+
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+}
+
+merge "integrate" {
+  upstream = worker.w
+  sources  = worker.w
+  after    = [action.tool.list_files]
+}
+`)
+
+	byAddr := actionNodesByAddress(t, exported)
+	node, ok := byAddr["merge.integrate"]
+	require.True(t, ok, "missing exported merge node")
+
+	after := node.Config.GetAttr("after")
+	require.True(t, after.Type().IsTupleType())
+	require.Equal(t, 1, after.LengthInt())
+	elem := after.Index(cty.NumberIntVal(0))
+	assert.Equal(t, "action", elem.GetAttr("kind").AsString())
+	assert.Equal(t, "action.tool.list_files", elem.GetAttr("address").AsString())
+
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	restoredNode, ok := actionNodesByAddress(t, restored)["merge.integrate"]
+	require.True(t, ok, "round-trip dropped merge.integrate")
+	assert.True(t, node.Config.RawEquals(restoredNode.Config), "after list changed during round-trip")
+}
+
+func TestDynamicWorkerAfterActionListRoundTripsThroughSofaPlan(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, afterActionRoots+actionTestGoTool+`
+action "tool" "list_files" {
+  tool = go_tool.list.id
+}
+
+dynamic_worker "impl" {
+  workers = [{
+    name          = "impl"
+    upstream      = source.project
+    model         = "gpt-5"
+    system_prompt = "sys"
+    after         = [action.tool.list_files]
+  }]
+}
+`)
+
+	node, ok := actionNodesByAddress(t, exported)["dynamic_worker.impl"]
+	require.True(t, ok, "missing exported dynamic_worker node")
+
+	workers := node.Config.GetAttr("workers")
+	require.Equal(t, 1, workers.LengthInt())
+	after := workers.Index(cty.NumberIntVal(0)).GetAttr("after")
+	require.True(t, after.Type().IsTupleType())
+	require.Equal(t, 1, after.LengthInt())
+	elem := after.Index(cty.NumberIntVal(0))
+	assert.Equal(t, "action", elem.GetAttr("kind").AsString())
+	assert.Equal(t, "action.tool.list_files", elem.GetAttr("address").AsString())
+
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	restoredNode, ok := actionNodesByAddress(t, restored)["dynamic_worker.impl"]
+	require.True(t, ok, "round-trip dropped dynamic_worker.impl")
+	restoredWorkers := restoredNode.Config.GetAttr("workers")
+	require.Equal(t, 1, restoredWorkers.LengthInt())
+	restoredAfter := restoredWorkers.Index(cty.NumberIntVal(0)).GetAttr("after")
+	assert.True(t, after.RawEquals(restoredAfter), "element after list changed during round-trip")
+}
+
+func TestPlanRejectsWorkerAfterWithNonActionKind(t *testing.T) {
+	t.Parallel()
+
+	err := planActionError(t, afterActionRoots+`
+worker "w" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  after         = [source.project]
+}
+`)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `worker "w" after element 0 must reference an action block`)
+	assert.Contains(t, err.Error(), `"source"`)
+}
