@@ -62,6 +62,7 @@ type persistedNodeState struct {
 	Outcome                      *runner.NodeOutcome              `json:"outcome,omitempty"`
 	LastError                    string                           `json:"last_error,omitempty"`
 	PendingEventAcks             []NodeEventNotification          `json:"pending_event_acks,omitempty"`
+	AfterSteps                   []AfterStepRecord                `json:"after_steps,omitempty"`
 }
 
 func defaultNodeState(actorID string) persistedNodeState {
@@ -1233,7 +1234,45 @@ func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeS
 		PendingPublication:   clonePendingPublication(state.PendingPublication),
 		Approval:             cloneApprovalRecord(state.Approval),
 		Outcome:              cloneNodeOutcome(state.Outcome),
+		AfterSteps:           cloneAfterStepRecords(state.AfterSteps),
 	}, nil
+}
+
+// RecordAfterSteps replaces the mirrored `after` chain of this NodeActor. It is a best-effort
+// read-model write issued by the RunActor: no epoch fencing and no status state machine here.
+func (a *NodeActor) RecordAfterSteps(ctx context.Context, req *RecordAfterStepsReq) (*RecordAfterStepsResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return &RecordAfterStepsResp{}, errors.New("node: RecordAfterSteps request is required")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	state.AfterSteps = cloneAfterStepRecords(req.AfterSteps)
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		return nil, err
+	}
+	return &RecordAfterStepsResp{Recorded: len(state.AfterSteps), Status: state.Status}, nil
+}
+
+func cloneAfterStepRecords(in []AfterStepRecord) []AfterStepRecord {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]AfterStepRecord, len(in))
+	for i, rec := range in {
+		out[i] = rec
+		if len(rec.Output) > 0 {
+			out[i].Output = slices.Clone(rec.Output)
+		}
+	}
+	return out
 }
 
 // RegisterCheckpointBranch enforces epoch fencing and registers an e<epoch> checkpoint branch via RunNotifier before push.
@@ -2826,6 +2865,7 @@ type ClientStub struct {
 	SavePendingPublication   func(context.Context, *SavePendingPublicationReq) (*EpochFencedResp, error)
 	LoadPendingPublication   func(context.Context, *LoadPendingPublicationReq) (*LoadPendingPublicationResp, error)
 	GetApproval              func(context.Context, *GetApprovalReq) (*GetApprovalResp, error)
+	RecordAfterSteps         func(context.Context, *RecordAfterStepsReq) (*RecordAfterStepsResp, error)
 }
 
 // Type implements actor.Client.

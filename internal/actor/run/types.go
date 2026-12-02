@@ -108,6 +108,21 @@ type NodeRunSummary struct {
 	MergedIntoSharedBranch bool                         `json:"merged_into_shared_branch,omitempty"`
 	DynamicKeys            []string                     `json:"dynamic_keys,omitempty"`
 	ErrorMessage           string                       `json:"error_message,omitempty"`
+	AfterSteps             []AfterStepRecord            `json:"after_steps,omitempty"`
+}
+
+// AfterStepRecord is one persisted step of a host node's serial `after` chain. The RunActor
+// record is authoritative; NodeActor.GetState only mirrors it.
+type AfterStepRecord struct {
+	Index         int             `json:"index"`
+	Address       string          `json:"address"`
+	Kind          string          `json:"kind"`
+	Status        node.NodeStatus `json:"status"`
+	Output        *WireValue      `json:"output,omitempty"`
+	UpdatedURL    string          `json:"updated_url,omitempty"`
+	UpdatedBranch string          `json:"updated_branch,omitempty"`
+	UpdatedSHA    string          `json:"updated_sha,omitempty"`
+	ErrorMessage  string          `json:"error_message,omitempty"`
 }
 
 // WirePathStep serializes one step of a cty.Path for lossless sensitivity mark transport.
@@ -439,6 +454,31 @@ type OnMergeCandidateResultResp struct {
 	ErrorMessage string    `json:"error_message,omitempty"`
 }
 
+// AfterStepResultNotification reports the outcome of one host `after` chain step. The fencing
+// token is (RunID, HostNodeAddr, Epoch, StepIndex).
+type AfterStepResultNotification struct {
+	RunID         string     `json:"run_id"`
+	HostNodeAddr  string     `json:"host_node_addr"`
+	Epoch         uint64     `json:"epoch,omitempty"`
+	StepIndex     int        `json:"step_index"`
+	Succeeded     bool       `json:"succeeded"`
+	Output        *WireValue `json:"output,omitempty"`
+	UpdatedURL    string     `json:"updated_url,omitempty"`
+	UpdatedBranch string     `json:"updated_branch,omitempty"`
+	UpdatedSHA    string     `json:"updated_sha,omitempty"`
+	ErrorMessage  string     `json:"error_message,omitempty"`
+}
+
+// OnAfterStepResultResp acknowledges an after step callback.
+type OnAfterStepResultResp struct {
+	Accepted     bool      `json:"accepted"`
+	Duplicate    bool      `json:"duplicate,omitempty"`
+	IgnoredStale bool      `json:"ignored_stale,omitempty"`
+	RunStatus    RunStatus `json:"run_status"`
+	ErrorCode    string    `json:"error_code,omitempty"`
+	ErrorMessage string    `json:"error_message,omitempty"`
+}
+
 // PauseRunReq transitions a Run into PAUSING ("planned") or PAUSED ("immediate").
 type PauseRunReq struct {
 	Mode   string `json:"mode,omitempty"`
@@ -660,6 +700,7 @@ type NodeController interface {
 	AdvanceForRework(ctx context.Context, runID, canonicalNodeAddr string, req *node.AdvanceForReworkReq) (*node.AdvanceForReworkResp, error)
 	ResetForRerun(ctx context.Context, runID, canonicalNodeAddr string, req *node.ResetForRerunReq) (*node.ResetForRerunResp, error)
 	GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error)
+	RecordAfterSteps(ctx context.Context, runID, canonicalNodeAddr string, req *node.RecordAfterStepsReq) (*node.RecordAfterStepsResp, error)
 }
 
 // MergeController interacts with target-branch MergeActors.
@@ -705,6 +746,11 @@ type ProcessLister interface {
 // WorkerBundleCleaner invokes worker-side run bundle cleanup ("cleanup_run").
 type WorkerBundleCleaner interface {
 	CleanupRun(ctx context.Context, appID string, req daemon.CleanupRunRequest) (daemon.CleanupRunResponse, error)
+}
+
+// WorkerActionDispatcher invokes a worker's "execute_action" endpoint for one after chain step.
+type WorkerActionDispatcher interface {
+	ExecuteAction(ctx context.Context, appID string, req daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error)
 }
 
 // RunClient provides a lossless client facade over RunActor (both direct and Dapr-backed).
@@ -973,6 +1019,46 @@ func (n *daprNodeController) GetNodeState(ctx context.Context, runID, canonicalN
 		return nil, err
 	}
 	return stub.GetState(ctx, &node.GetNodeStateReq{})
+}
+
+func (n *daprNodeController) RecordAfterSteps(ctx context.Context, runID, canonicalNodeAddr string, req *node.RecordAfterStepsReq) (*node.RecordAfterStepsResp, error) {
+	stub, err := n.stub(runID, canonicalNodeAddr)
+	if err != nil {
+		return nil, err
+	}
+	return stub.RecordAfterSteps(ctx, req)
+}
+
+type daprWorkerActionDispatcher struct {
+	clientProvider func() daprclient.Client
+}
+
+// NewDaprWorkerActionDispatcher constructs a WorkerActionDispatcher backed by Dapr service invocation.
+func NewDaprWorkerActionDispatcher(clientProvider func() daprclient.Client) WorkerActionDispatcher {
+	return &daprWorkerActionDispatcher{clientProvider: clientProvider}
+}
+
+func (d *daprWorkerActionDispatcher) ExecuteAction(ctx context.Context, appID string, req daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error) {
+	c := d.clientProvider()
+	if c == nil {
+		return daemon.ExecuteActionResponse{}, errors.New("run: dapr client unavailable for Worker execute_action")
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return daemon.ExecuteActionResponse{}, err
+	}
+	raw, err := c.InvokeMethodWithContent(ctx, appID, "execute_action", "POST", &daprclient.DataContent{
+		ContentType: "application/json",
+		Data:        payload,
+	})
+	if err != nil {
+		return daemon.ExecuteActionResponse{}, err
+	}
+	var resp daemon.ExecuteActionResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return daemon.ExecuteActionResponse{}, fmt.Errorf("decode execute_action response: %w", err)
+	}
+	return resp, nil
 }
 
 type daprMergeController struct {
