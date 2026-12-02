@@ -34,6 +34,7 @@ import (
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
 	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
@@ -49,9 +50,11 @@ const (
 	// EventsTopic is the Dapr PubSub topic carrying structured worker node log events.
 	EventsTopic = "sofa-events"
 	// DefaultMaxLogBufferBytes bounds the per-task local JSONL spool file before capping writes.
-	DefaultMaxLogBufferBytes int64 = 16 * 1024 * 1024
-	bundleMarkerFile               = ".bundle-ready.json"
-	cleanupAbortGraceTimeout       = 1500 * time.Millisecond
+	DefaultMaxLogBufferBytes   int64 = 16 * 1024 * 1024
+	bundleMarkerFile                 = ".bundle-ready.json"
+	cleanupAbortGraceTimeout         = 1500 * time.Millisecond
+	defaultOutcomeRetryInitial       = protocol.DefaultOutboxRetryPeriod / 10
+	defaultOutcomeRetryMax           = protocol.DefaultOutboxRetryPeriod
 )
 
 // RegistryClient abstracts ProcessRegistryActor calls made by WorkerDaemon.
@@ -280,6 +283,12 @@ type Options struct {
 	NodeReporter           NodeResultReporter
 	MergeReporter          MergeResultReporter
 	HeartbeatInterval      time.Duration
+	// OutcomeReportTimeout overrides the independent deadline for one outcome report.
+	OutcomeReportTimeout time.Duration
+	// OutcomeRetryInitialBackoff overrides the first acknowledgement retry delay.
+	OutcomeRetryInitialBackoff time.Duration
+	// OutcomeRetryMaxBackoff caps acknowledgement retry delays.
+	OutcomeRetryMaxBackoff time.Duration
 	MaxLogBufferBytes      int64
 	TempDir                string
 	PluginDir              string
@@ -310,15 +319,18 @@ type WorkerDaemon struct {
 	maxLogBufferBytes int64
 	heartbeatInterval time.Duration
 
-	mu          sync.Mutex
-	processID   string
-	appID       string
-	generation  uint64
-	nodeTasks   map[string]activeTask
-	mergeTasks  map[string]activeTask
-	nextTaskSeq uint64
-	liveTasks   map[uint64]liveRunTask
-	liveTaskCh  chan struct{}
+	mu           sync.Mutex
+	processID    string
+	appID        string
+	generation   uint64
+	generationCh chan struct{}
+	nodeTasks    map[string]activeTask
+	mergeTasks   map[string]activeTask
+	nextTaskSeq  uint64
+	liveTasks    map[uint64]liveRunTask
+	liveTaskCh   chan struct{}
+	stopCtx      context.Context
+	stopCancel   context.CancelFunc
 
 	bundleSF     singleflight.Group
 	bundleLockMu sync.Mutex
@@ -371,6 +383,15 @@ func New(opts Options) (*WorkerDaemon, error) {
 	if hb <= 0 {
 		hb = registry.DefaultHeartbeatInterval
 	}
+	if opts.OutcomeReportTimeout <= 0 {
+		opts.OutcomeReportTimeout = protocol.DefaultStepRPCTimeout
+	}
+	if opts.OutcomeRetryInitialBackoff <= 0 {
+		opts.OutcomeRetryInitialBackoff = defaultOutcomeRetryInitial
+	}
+	if opts.OutcomeRetryMaxBackoff <= 0 {
+		opts.OutcomeRetryMaxBackoff = defaultOutcomeRetryMax
+	}
 	maxBuf := opts.MaxLogBufferBytes
 	if maxBuf <= 0 {
 		maxBuf = DefaultMaxLogBufferBytes
@@ -394,6 +415,7 @@ func New(opts Options) (*WorkerDaemon, error) {
 		opts.MergeExecutor = defaultMergeExecutor{}
 	}
 
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	return &WorkerDaemon{
 		opts:              opts,
 		pubsubName:        pubsubName,
@@ -403,10 +425,13 @@ func New(opts Options) (*WorkerDaemon, error) {
 		processID:         pid,
 		appID:             appID,
 		generation:        1,
+		generationCh:      make(chan struct{}),
 		nodeTasks:         make(map[string]activeTask),
 		mergeTasks:        make(map[string]activeTask),
 		liveTasks:         make(map[uint64]liveRunTask),
 		liveTaskCh:        make(chan struct{}),
+		stopCtx:           stopCtx,
+		stopCancel:        stopCancel,
 		bundleLocks:       make(map[string]*sync.Mutex),
 	}, nil
 }
@@ -467,6 +492,9 @@ func (d *WorkerDaemon) Start(ctx context.Context) error {
 		d.mu.Unlock()
 		return errors.New("daemon: already started")
 	}
+	if d.stopCtx == nil || d.stopCtx.Err() != nil {
+		d.stopCtx, d.stopCancel = context.WithCancel(context.Background())
+	}
 	pid := d.processID
 	appID := d.appID
 	d.mu.Unlock()
@@ -496,14 +524,19 @@ func (d *WorkerDaemon) Stop(_ context.Context) error {
 	d.mu.Lock()
 	cancel := d.loopCancel
 	done := d.loopDone
+	stopCancel := d.stopCancel
 	d.loopCancel = nil
 	d.loopDone = nil
-	d.generation++
+	d.stopCancel = nil
+	d.advanceGenerationLocked()
 	cancels := d.drainTaskCancelsLocked()
 	d.mu.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	if stopCancel != nil {
+		stopCancel()
 	}
 	for _, fn := range cancels {
 		fn()
@@ -553,7 +586,7 @@ func (d *WorkerDaemon) selfFenceAndRotate(ctx context.Context, deadPID string) {
 		d.mu.Unlock()
 		return
 	}
-	d.generation++
+	d.advanceGenerationLocked()
 	cancels := d.drainTaskCancelsLocked()
 	newPID := uuid.NewString()
 	d.processID = newPID
@@ -808,9 +841,12 @@ func (d *WorkerDaemon) runNodeTask(
 		if execErr != nil {
 			report.ErrMessage = execErr.Error()
 		}
-		repCtx, repCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = d.opts.NodeReporter.ReportNodeOutcome(repCtx, report)
-		repCancel()
+		if d.deliverWithAckRetry(generation, func(stepCtx context.Context) error {
+			return d.opts.NodeReporter.ReportNodeOutcome(stepCtx, report)
+		}) && d.isGenerationCurrent(generation) {
+			d.releaseSlotBestEffort(req.LeaseID, req.LeaseKey)
+		}
+		return
 	}
 
 	d.releaseSlotBestEffort(req.LeaseID, req.LeaseKey)
@@ -1002,12 +1038,109 @@ func (d *WorkerDaemon) runMergeTask(
 		if execErr != nil {
 			report.ErrMessage = execErr.Error()
 		}
-		repCtx, repCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = d.opts.MergeReporter.ReportCandidateResult(repCtx, report)
-		repCancel()
+		if d.deliverWithAckRetry(generation, func(stepCtx context.Context) error {
+			return d.opts.MergeReporter.ReportCandidateResult(stepCtx, report)
+		}) && d.isGenerationCurrent(generation) {
+			d.releaseSlotBestEffort(req.LeaseID, req.LeaseKey)
+		}
+		return
 	}
 
 	d.releaseSlotBestEffort(req.LeaseID, req.LeaseKey)
+}
+
+func (d *WorkerDaemon) deliverWithAckRetry(generation uint64, deliverFn func(stepCtx context.Context) error) bool {
+	for attempt := 0; ; attempt++ {
+		if !d.canContinueOutcomeDelivery(generation) {
+			return false
+		}
+
+		stepCtx, cancel := protocol.NewStepContext(d.stopCtxOrBackground(), d.opts.OutcomeReportTimeout)
+		err := deliverFn(stepCtx)
+		cancel()
+
+		verdict := protocol.AckAccepted
+		if err != nil {
+			verdict = protocol.AckRetryableError
+		}
+		directive := protocol.LookupOutboxTransition(
+			protocol.BoundaryWorkerToActor,
+			protocol.OutboxPendingAck,
+			verdict,
+		)
+		if directive.ClearOutboxItem && directive.ReleaseWorkerLease {
+			return true
+		}
+		if !directive.EnsureRetryTimer {
+			return false
+		}
+
+		delay := protocol.NextBackoff(
+			attempt,
+			d.opts.OutcomeRetryInitialBackoff,
+			d.opts.OutcomeRetryMaxBackoff,
+		)
+		if !d.waitForOutcomeRetry(generation, delay) {
+			return false
+		}
+	}
+}
+
+func (d *WorkerDaemon) canContinueOutcomeDelivery(generation uint64) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.generation != generation {
+		return false
+	}
+	return d.stopCtx == nil || d.stopCtx.Err() == nil
+}
+
+func (d *WorkerDaemon) waitForOutcomeRetry(generation uint64, delay time.Duration) bool {
+	d.mu.Lock()
+	if d.generation != generation {
+		d.mu.Unlock()
+		return false
+	}
+	generationCh := d.generationCh
+	stopCtx := d.stopCtx
+	d.mu.Unlock()
+
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+
+	if stopCtx == nil {
+		stopCtx = context.Background()
+	}
+	var stopDone <-chan struct{}
+	if stopCtx.Done() != nil {
+		stopDone = stopCtx.Done()
+	}
+
+	select {
+	case <-timer.C:
+		return d.canContinueOutcomeDelivery(generation)
+	case <-generationCh:
+		return false
+	case <-stopDone:
+		return false
+	}
+}
+
+func (d *WorkerDaemon) stopCtxOrBackground() context.Context {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.stopCtx != nil {
+		return d.stopCtx
+	}
+	return context.Background()
+}
+
+func (d *WorkerDaemon) advanceGenerationLocked() {
+	d.generation++
+	if d.generationCh != nil {
+		close(d.generationCh)
+	}
+	d.generationCh = make(chan struct{})
 }
 
 func (d *WorkerDaemon) releaseSlotBestEffort(leaseID, leaseKey string) {
