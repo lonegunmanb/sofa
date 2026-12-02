@@ -1,79 +1,79 @@
-# 阶段五（Stage 5）开发总纲：`sandbox { container_nesting { ... } }` 隔离嵌套容器引擎
+﻿# é˜¶æ®µäº”ï¼ˆStage 5ï¼‰å¼€å‘æ€»çº²ï¼š`sandbox { container_nesting { ... } }` éš”ç¦»åµŒå¥—å®¹å™¨å¼•æ“Ž
 
-> **面向开发与 QC Agent 的强制阅读说明**：
-> 阶段五包含 **3 个按序递进的单职责微切片（`042`–`044`）**，所有设计分支已通过 `/grill-me` 冻结。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图**，严格按文档给定的包路径、接口签名、安全不变量与 Red → Green TDD 用例落地，**严禁自行发明替代架构或合并多个分片**。
-
----
-
-## 1. `/grill-me` 冻结的 7 条核心设计契约
-
-1. **显式 `container_nesting {}` 嵌套块与智能默认值**：
-   - 在 `sandbox "<name>"` 内支持至多 1 个可选 `container_nesting` 嵌套块（最简只需写 `container_nesting {}`）：
-     - `runtime`（可选字符串）：`"podman"` 或 `"docker"`；省略时自动跟随外层 `sandbox.runtime`（外层 `"podman"` / `"nerdctl"` → `"podman"`，外层 `"docker"` → `"docker"`）；
-     - `image`（可选字符串）：省略时按有效内层 `runtime` 取官方默认镜像（`"podman"` → `"quay.io/podman/stable:v5.4"`，`"docker"` → `"docker:27-dind-rootless"`）；
-     - `privileged`（可选布尔值，默认 `true`）：仅作用于隔离 Sidecar 容器（`true` 传 `--privileged` 保证跨 WSL2/macOS/Linux 开箱可用；`false` 降级为 `--device /dev/fuse` + 必要 `--security-opt`，供加固 Linux rootful 节点避免暴露宿主机块设备）；**Worker / Gatekeeper / QC 主容器始终保持 100% 无特权**；
-     - `startup_timeout`（可选时长字符串，默认 `"45s"`）：Sidecar 就绪探针最大等待时间；
-     - `registry_mirror`（可选字符串，须为合法 `http://` 或 `https://` URL）：为 Sidecar 配置跨节点镜像拉取代理，不挂载任何宿主机缓存目录；
-     - `resources`（至多 1 个嵌套块 `{ cpus, memory }`）：独立限制 Sidecar 资源。
-2. **外层 `sandbox.runtime` 兼容矩阵与 Plan 期快速失败门禁**：
-   - `container_nesting {}` 当前仅支持外层 `runtime` 为 `"podman"`、`"docker"`、`"nerdctl"`；
-   - 当外层 `runtime == "host"` 或 `runtime == "kirk"` 时，必须在 **Plan 期（`SandboxConfig.Validate()`）直接拦截报错**（`host` 本机已直连宿主 CLI；`kirk` MicroVM 在专用适配器落地前提前暴露不兼容）。
-3. **Kubernetes Pod 模型共享网络命名空间（`localhost:<port>` 零配置直通）**：
-   - 先启动 Sidecar 容器承载外层 `sandbox.network`（以及 Agent 会话所需的 `-p 127.0.0.1::19500` 端口发布），就绪后再以 `--network=container:<sidecar>` 启动主容器（`Work` / `Gatekeeper` / `QC` / `external_tool`）；
-   - 主容器与 Sidecar 共享 `127.0.0.1` 回环网卡（PID、IPC、Mount 命名空间与特权仍严格分离），使 `podman run -p 5432:5432` 与 `testcontainers` 在主容器内直连 `localhost:<port>` 原生跑通，且 `container_nesting` 无需重复声明 `network` 字段。
-4. **原生 Linux 命名卷承载 Socket 与共享 `/tmp`（跨 Windows/macOS/Linux 一致可用）**：
-   - 通过 `<runtime> volume create` 创建两个一次性 Linux 原生命名卷并同时挂载进主容器与 Sidecar：
-     - Socket 卷（挂载于 `/.sofa/engine`）：承载 `unix:///.sofa/engine/engine.sock`，彻底规避 Windows WSL2 `drvfs`/`9p` 与 macOS VirtioFS 宿主机目录无法 `bind()` `AF_UNIX` 套接字的限制，且零 TCP 端口暴露；
-     - 共享临时卷（同路径挂载于 `/tmp`）：保证 `t.TempDir()` 等 `/tmp/...` 路径在主容器与 Sidecar 守护进程中指向同一原生 `ext4` 文件系统；
-   - 当有效内层 `runtime == "podman"` 时，向主容器自动注入 `CONTAINER_HOST=unix:///.sofa/engine/engine.sock`、`DOCKER_HOST=unix:///.sofa/engine/engine.sock` 与 `TESTCONTAINERS_RYUK_DISABLED=true`；当有效内层 `runtime == "docker"` 时，注入 `DOCKER_HOST=unix:///.sofa/engine/engine.sock`。
-5. **按需启用宿主私有 `trusted-repo` + `--no-hardlinks` 独立工作区副本（守住 `.git` 账本与 `-v $(pwd):/app` 全兼容）**：
-   - **未开启 `container_nesting` 时**：保持现有单目录工作区，零额外拷贝开销；
-   - **开启 `container_nesting` 时**：
-     - 宿主维护永不挂入任何容器的私有可信仓 `<execRoot>/trusted-repo`；
-     - 为 Work 与每轮 Gatekeeper/QC 分别使用本地 `--no-local --no-hardlinks` 克隆出带真实完整分支历史（保留 `BaseSHA..HEAD` 提交链，绝不使用截断历史的 `--depth=1`）的 `<execRoot>/work-workspace` 与 `<execRoot>/qc-workspace-r<n>`，并同路径挂载至主容器和 Sidecar 的 `/workspace`（主容器仍带 `.git:ro`）；
-     - 这样主容器、Sidecar 及第 3 层内嵌子容器（`podman run -v $(pwd):/app ...`）均可正常读写 `/workspace` 并执行 `git log`、`git diff <base>..HEAD` 与 `go build`（含 `-buildvcs=auto`）；
-     - 每次 `sofa_checkpoint` 与 `sofa_complete_work` 时，宿主仅将 `work-workspace` 中非 `.git/`、非 `.sofa/` 的工作树文件同步回 `trusted-repo`，在未被任何容器触碰过的 `trusted-repo` 上执行 `FindUnauthorizedPaths` 强校验（违规即回滚双侧目录）与检查点提交，随后将新提交快进同步回 `work-workspace` 以保持其 `git status` 干净。
-6. **Work 跨返工轮次复用镜像存储卷 vs Gatekeeper / QC 每次全新干净 Sidecar**：
-   - 同一节点单次 Epoch 执行期内，为 `Work` 阶段分配一个节点级镜像存储命名卷 `sofa-work-store-<id>`（挂载至 Sidecar 的 `/var/lib/containers` 或 `/home/rootless/.local/share/docker`），使第 2、3 轮返工无需重复 `pull`/`build` 基础镜像，节点执行结束时统一销毁；
-   - 每个 `Gatekeeper` 与每轮 `QC` 均启动**不挂载 `sofa-work-store`** 的全新干净 Sidecar，彻底阻断 Work 通过预埋同名假镜像或残留容器欺骗门禁与独立 QC。
-7. **自动追加运行时系统提示词（承接 `041`）**：
-   - 当会话绑定的 `sandbox` 启用了 `container_nesting` 时，`prompt_contract.go` 自动在 Work 与 QC 的 `SystemPrompt` 中追加嵌套容器环境说明（预连接的 `CONTAINER_HOST`/`DOCKER_HOST`、共享 `/workspace` 与 `/tmp` 挂载语义，以及 `localhost:<port>` 端口直通说明）。
+> **é¢å‘å¼€å‘ä¸Ž QC Agent çš„å¼ºåˆ¶é˜…è¯»è¯´æ˜Ž**ï¼š
+> é˜¶æ®µäº”åŒ…å« **3 ä¸ªæŒ‰åºé€’è¿›çš„å•èŒè´£å¾®åˆ‡ç‰‡ï¼ˆ`042`â€“`044`ï¼‰**ï¼Œæ‰€æœ‰è®¾è®¡åˆ†æ”¯å·²é€šè¿‡ `/grill-me` å†»ç»“ã€‚åœ¨ä¸ºä»»ä¸€åˆ‡ç‰‡æ‰§è¡Œ `/speckit-specify`ã€`/speckit-plan`ã€`/speckit-tasks` æˆ–ç¼–å†™ä»£ç ä¹‹å‰ï¼Œ**å¿…é¡»å®Œæ•´é˜…è¯»æœ¬æ€»çº²åŠå¯¹åº”ç¼–å·çš„åˆ†ç‰‡è“å›¾**ï¼Œä¸¥æ ¼æŒ‰æ–‡æ¡£ç»™å®šçš„åŒ…è·¯å¾„ã€æŽ¥å£ç­¾åã€å®‰å…¨ä¸å˜é‡ä¸Ž Red â†’ Green TDD ç”¨ä¾‹è½åœ°ï¼Œ**ä¸¥ç¦è‡ªè¡Œå‘æ˜Žæ›¿ä»£æž¶æž„æˆ–åˆå¹¶å¤šä¸ªåˆ†ç‰‡**ã€‚
 
 ---
 
-## 2. 阶段五微切片索引（含 P0 最高优先级 Bugfix 与 `042`–`055`）
+## 1. `/grill-me` å†»ç»“çš„ 7 æ¡æ ¸å¿ƒè®¾è®¡å¥‘çº¦
 
-> **P0 最高优先级阻塞修复（须在推进 `048b`–`055` 之前优先完成）**：
+1. **æ˜¾å¼ `container_nesting {}` åµŒå¥—å—ä¸Žæ™ºèƒ½é»˜è®¤å€¼**ï¼š
+   - åœ¨ `sandbox "<name>"` å†…æ”¯æŒè‡³å¤š 1 ä¸ªå¯é€‰ `container_nesting` åµŒå¥—å—ï¼ˆæœ€ç®€åªéœ€å†™ `container_nesting {}`ï¼‰ï¼š
+     - `runtime`ï¼ˆå¯é€‰å­—ç¬¦ä¸²ï¼‰ï¼š`"podman"` æˆ– `"docker"`ï¼›çœç•¥æ—¶è‡ªåŠ¨è·Ÿéšå¤–å±‚ `sandbox.runtime`ï¼ˆå¤–å±‚ `"podman"` / `"nerdctl"` â†’ `"podman"`ï¼Œå¤–å±‚ `"docker"` â†’ `"docker"`ï¼‰ï¼›
+     - `image`ï¼ˆå¯é€‰å­—ç¬¦ä¸²ï¼‰ï¼šçœç•¥æ—¶æŒ‰æœ‰æ•ˆå†…å±‚ `runtime` å–å®˜æ–¹é»˜è®¤é•œåƒï¼ˆ`"podman"` â†’ `"quay.io/podman/stable:v5.4"`ï¼Œ`"docker"` â†’ `"docker:27-dind-rootless"`ï¼‰ï¼›
+     - `privileged`ï¼ˆå¯é€‰å¸ƒå°”å€¼ï¼Œé»˜è®¤ `true`ï¼‰ï¼šä»…ä½œç”¨äºŽéš”ç¦» Sidecar å®¹å™¨ï¼ˆ`true` ä¼  `--privileged` ä¿è¯è·¨ WSL2/macOS/Linux å¼€ç®±å¯ç”¨ï¼›`false` é™çº§ä¸º `--device /dev/fuse` + å¿…è¦ `--security-opt`ï¼Œä¾›åŠ å›º Linux rootful èŠ‚ç‚¹é¿å…æš´éœ²å®¿ä¸»æœºå—è®¾å¤‡ï¼‰ï¼›**Worker / Gatekeeper / QC ä¸»å®¹å™¨å§‹ç»ˆä¿æŒ 100% æ— ç‰¹æƒ**ï¼›
+     - `startup_timeout`ï¼ˆå¯é€‰æ—¶é•¿å­—ç¬¦ä¸²ï¼Œé»˜è®¤ `"45s"`ï¼‰ï¼šSidecar å°±ç»ªæŽ¢é’ˆæœ€å¤§ç­‰å¾…æ—¶é—´ï¼›
+     - `registry_mirror`ï¼ˆå¯é€‰å­—ç¬¦ä¸²ï¼Œé¡»ä¸ºåˆæ³• `http://` æˆ– `https://` URLï¼‰ï¼šä¸º Sidecar é…ç½®è·¨èŠ‚ç‚¹é•œåƒæ‹‰å–ä»£ç†ï¼Œä¸æŒ‚è½½ä»»ä½•å®¿ä¸»æœºç¼“å­˜ç›®å½•ï¼›
+     - `resources`ï¼ˆè‡³å¤š 1 ä¸ªåµŒå¥—å— `{ cpus, memory }`ï¼‰ï¼šç‹¬ç«‹é™åˆ¶ Sidecar èµ„æºã€‚
+2. **å¤–å±‚ `sandbox.runtime` å…¼å®¹çŸ©é˜µä¸Ž Plan æœŸå¿«é€Ÿå¤±è´¥é—¨ç¦**ï¼š
+   - `container_nesting {}` å½“å‰ä»…æ”¯æŒå¤–å±‚ `runtime` ä¸º `"podman"`ã€`"docker"`ã€`"nerdctl"`ï¼›
+   - å½“å¤–å±‚ `runtime == "host"` æˆ– `runtime == "kirk"` æ—¶ï¼Œå¿…é¡»åœ¨ **Plan æœŸï¼ˆ`SandboxConfig.Validate()`ï¼‰ç›´æŽ¥æ‹¦æˆªæŠ¥é”™**ï¼ˆ`host` æœ¬æœºå·²ç›´è¿žå®¿ä¸» CLIï¼›`kirk` MicroVM åœ¨ä¸“ç”¨é€‚é…å™¨è½åœ°å‰æå‰æš´éœ²ä¸å…¼å®¹ï¼‰ã€‚
+3. **Kubernetes Pod æ¨¡åž‹å…±äº«ç½‘ç»œå‘½åç©ºé—´ï¼ˆ`localhost:<port>` é›¶é…ç½®ç›´é€šï¼‰**ï¼š
+   - å…ˆå¯åŠ¨ Sidecar å®¹å™¨æ‰¿è½½å¤–å±‚ `sandbox.network`ï¼ˆä»¥åŠ Agent ä¼šè¯æ‰€éœ€çš„ `-p 127.0.0.1::19500` ç«¯å£å‘å¸ƒï¼‰ï¼Œå°±ç»ªåŽå†ä»¥ `--network=container:<sidecar>` å¯åŠ¨ä¸»å®¹å™¨ï¼ˆ`Work` / `Gatekeeper` / `QC` / `external_tool`ï¼‰ï¼›
+   - ä¸»å®¹å™¨ä¸Ž Sidecar å…±äº« `127.0.0.1` å›žçŽ¯ç½‘å¡ï¼ˆPIDã€IPCã€Mount å‘½åç©ºé—´ä¸Žç‰¹æƒä»ä¸¥æ ¼åˆ†ç¦»ï¼‰ï¼Œä½¿ `podman run -p 5432:5432` ä¸Ž `testcontainers` åœ¨ä¸»å®¹å™¨å†…ç›´è¿ž `localhost:<port>` åŽŸç”Ÿè·‘é€šï¼Œä¸” `container_nesting` æ— éœ€é‡å¤å£°æ˜Ž `network` å­—æ®µã€‚
+4. **åŽŸç”Ÿ Linux å‘½åå·æ‰¿è½½ Socket ä¸Žå…±äº« `/tmp`ï¼ˆè·¨ Windows/macOS/Linux ä¸€è‡´å¯ç”¨ï¼‰**ï¼š
+   - é€šè¿‡ `<runtime> volume create` åˆ›å»ºä¸¤ä¸ªä¸€æ¬¡æ€§ Linux åŽŸç”Ÿå‘½åå·å¹¶åŒæ—¶æŒ‚è½½è¿›ä¸»å®¹å™¨ä¸Ž Sidecarï¼š
+     - Socket å·ï¼ˆæŒ‚è½½äºŽ `/.sofa/engine`ï¼‰ï¼šæ‰¿è½½ `unix:///.sofa/engine/engine.sock`ï¼Œå½»åº•è§„é¿ Windows WSL2 `drvfs`/`9p` ä¸Ž macOS VirtioFS å®¿ä¸»æœºç›®å½•æ— æ³• `bind()` `AF_UNIX` å¥—æŽ¥å­—çš„é™åˆ¶ï¼Œä¸”é›¶ TCP ç«¯å£æš´éœ²ï¼›
+     - å…±äº«ä¸´æ—¶å·ï¼ˆåŒè·¯å¾„æŒ‚è½½äºŽ `/tmp`ï¼‰ï¼šä¿è¯ `t.TempDir()` ç­‰ `/tmp/...` è·¯å¾„åœ¨ä¸»å®¹å™¨ä¸Ž Sidecar å®ˆæŠ¤è¿›ç¨‹ä¸­æŒ‡å‘åŒä¸€åŽŸç”Ÿ `ext4` æ–‡ä»¶ç³»ç»Ÿï¼›
+   - å½“æœ‰æ•ˆå†…å±‚ `runtime == "podman"` æ—¶ï¼Œå‘ä¸»å®¹å™¨è‡ªåŠ¨æ³¨å…¥ `CONTAINER_HOST=unix:///.sofa/engine/engine.sock`ã€`DOCKER_HOST=unix:///.sofa/engine/engine.sock` ä¸Ž `TESTCONTAINERS_RYUK_DISABLED=true`ï¼›å½“æœ‰æ•ˆå†…å±‚ `runtime == "docker"` æ—¶ï¼Œæ³¨å…¥ `DOCKER_HOST=unix:///.sofa/engine/engine.sock`ã€‚
+5. **æŒ‰éœ€å¯ç”¨å®¿ä¸»ç§æœ‰ `trusted-repo` + `--no-hardlinks` ç‹¬ç«‹å·¥ä½œåŒºå‰¯æœ¬ï¼ˆå®ˆä½ `.git` è´¦æœ¬ä¸Ž `-v $(pwd):/app` å…¨å…¼å®¹ï¼‰**ï¼š
+   - **æœªå¼€å¯ `container_nesting` æ—¶**ï¼šä¿æŒçŽ°æœ‰å•ç›®å½•å·¥ä½œåŒºï¼Œé›¶é¢å¤–æ‹·è´å¼€é”€ï¼›
+   - **å¼€å¯ `container_nesting` æ—¶**ï¼š
+     - å®¿ä¸»ç»´æŠ¤æ°¸ä¸æŒ‚å…¥ä»»ä½•å®¹å™¨çš„ç§æœ‰å¯ä¿¡ä»“ `<execRoot>/trusted-repo`ï¼›
+     - ä¸º Work ä¸Žæ¯è½® Gatekeeper/QC åˆ†åˆ«ä½¿ç”¨æœ¬åœ° `--no-local --no-hardlinks` å…‹éš†å‡ºå¸¦çœŸå®žå®Œæ•´åˆ†æ”¯åŽ†å²ï¼ˆä¿ç•™ `BaseSHA..HEAD` æäº¤é“¾ï¼Œç»ä¸ä½¿ç”¨æˆªæ–­åŽ†å²çš„ `--depth=1`ï¼‰çš„ `<execRoot>/work-workspace` ä¸Ž `<execRoot>/qc-workspace-r<n>`ï¼Œå¹¶åŒè·¯å¾„æŒ‚è½½è‡³ä¸»å®¹å™¨å’Œ Sidecar çš„ `/workspace`ï¼ˆä¸»å®¹å™¨ä»å¸¦ `.git:ro`ï¼‰ï¼›
+     - è¿™æ ·ä¸»å®¹å™¨ã€Sidecar åŠç¬¬ 3 å±‚å†…åµŒå­å®¹å™¨ï¼ˆ`podman run -v $(pwd):/app ...`ï¼‰å‡å¯æ­£å¸¸è¯»å†™ `/workspace` å¹¶æ‰§è¡Œ `git log`ã€`git diff <base>..HEAD` ä¸Ž `go build`ï¼ˆå« `-buildvcs=auto`ï¼‰ï¼›
+     - æ¯æ¬¡ `sofa_checkpoint` ä¸Ž `sofa_complete_work` æ—¶ï¼Œå®¿ä¸»ä»…å°† `work-workspace` ä¸­éž `.git/`ã€éž `.sofa/` çš„å·¥ä½œæ ‘æ–‡ä»¶åŒæ­¥å›ž `trusted-repo`ï¼Œåœ¨æœªè¢«ä»»ä½•å®¹å™¨è§¦ç¢°è¿‡çš„ `trusted-repo` ä¸Šæ‰§è¡Œ `FindUnauthorizedPaths` å¼ºæ ¡éªŒï¼ˆè¿è§„å³å›žæ»šåŒä¾§ç›®å½•ï¼‰ä¸Žæ£€æŸ¥ç‚¹æäº¤ï¼ŒéšåŽå°†æ–°æäº¤å¿«è¿›åŒæ­¥å›ž `work-workspace` ä»¥ä¿æŒå…¶ `git status` å¹²å‡€ã€‚
+6. **Work è·¨è¿”å·¥è½®æ¬¡å¤ç”¨é•œåƒå­˜å‚¨å· vs Gatekeeper / QC æ¯æ¬¡å…¨æ–°å¹²å‡€ Sidecar**ï¼š
+   - åŒä¸€èŠ‚ç‚¹å•æ¬¡ Epoch æ‰§è¡ŒæœŸå†…ï¼Œä¸º `Work` é˜¶æ®µåˆ†é…ä¸€ä¸ªèŠ‚ç‚¹çº§é•œåƒå­˜å‚¨å‘½åå· `sofa-work-store-<id>`ï¼ˆæŒ‚è½½è‡³ Sidecar çš„ `/var/lib/containers` æˆ– `/home/rootless/.local/share/docker`ï¼‰ï¼Œä½¿ç¬¬ 2ã€3 è½®è¿”å·¥æ— éœ€é‡å¤ `pull`/`build` åŸºç¡€é•œåƒï¼ŒèŠ‚ç‚¹æ‰§è¡Œç»“æŸæ—¶ç»Ÿä¸€é”€æ¯ï¼›
+   - æ¯ä¸ª `Gatekeeper` ä¸Žæ¯è½® `QC` å‡å¯åŠ¨**ä¸æŒ‚è½½ `sofa-work-store`** çš„å…¨æ–°å¹²å‡€ Sidecarï¼Œå½»åº•é˜»æ–­ Work é€šè¿‡é¢„åŸ‹åŒåå‡é•œåƒæˆ–æ®‹ç•™å®¹å™¨æ¬ºéª—é—¨ç¦ä¸Žç‹¬ç«‹ QCã€‚
+7. **è‡ªåŠ¨è¿½åŠ è¿è¡Œæ—¶ç³»ç»Ÿæç¤ºè¯ï¼ˆæ‰¿æŽ¥ `041`ï¼‰**ï¼š
+   - å½“ä¼šè¯ç»‘å®šçš„ `sandbox` å¯ç”¨äº† `container_nesting` æ—¶ï¼Œ`prompt_contract.go` è‡ªåŠ¨åœ¨ Work ä¸Ž QC çš„ `SystemPrompt` ä¸­è¿½åŠ åµŒå¥—å®¹å™¨çŽ¯å¢ƒè¯´æ˜Žï¼ˆé¢„è¿žæŽ¥çš„ `CONTAINER_HOST`/`DOCKER_HOST`ã€å…±äº« `/workspace` ä¸Ž `/tmp` æŒ‚è½½è¯­ä¹‰ï¼Œä»¥åŠ `localhost:<port>` ç«¯å£ç›´é€šè¯´æ˜Žï¼‰ã€‚
 
-| 编号 | 状态 | 设计文档 | 核心交付物 | 前置依赖 |
+---
+
+## 2. é˜¶æ®µäº”å¾®åˆ‡ç‰‡ç´¢å¼•ï¼ˆå« P0 æœ€é«˜ä¼˜å…ˆçº§ Bugfix ä¸Ž `042`â€“`055`ï¼‰
+
+> **P0 æœ€é«˜ä¼˜å…ˆçº§é˜»å¡žä¿®å¤ï¼ˆé¡»åœ¨æŽ¨è¿› `048b`â€“`055` ä¹‹å‰ä¼˜å…ˆå®Œæˆï¼‰**ï¼š
+
+| ç¼–å· | çŠ¶æ€ | è®¾è®¡æ–‡æ¡£ | æ ¸å¿ƒäº¤ä»˜ç‰© | å‰ç½®ä¾èµ– |
 | :--- | :--- | :--- | :--- | :--- |
-| **bugfix-merge-conflict-retry-ref-alignment** | ✅ 已完成 (`84e9109`) | [bugfix-merge-conflict-retry-ref-alignment.md](./bugfix-merge-conflict-retry-ref-alignment.md) | **P0**：修复增量合并冲突打回重跑（`MergeStatusReworkSource`）时 `prepareWorkerDispatchLocked` 覆写 `BasedSource` 导致 `pinned sha` 与 fetched 分支不匹配的 bug，并建立 `RunActor`/`NodeActor` `(BasedSource, BaseSHA)` 原子对齐与级联清空不变量 | `045`–`048a` |
-| **bugfix-harness-observability-and-hang-prevention** | ✅ 已完成 (`b61038b`) | [bugfix-harness-observability-and-hang-prevention.md](./bugfix-harness-observability-and-hang-prevention.md) | **P0**：(A) 插件 `stderr`/`hclog` 持久落盘与警告透传；(B) `sofa server` 启用默认 `10m` `StallTimeout`；(C) 宿主 `sess.Close` 硬超时与 `copilot` 插件 `Stop()` 兜底；(D) `StallWatchdog` 在 `Abort` 超时后强制取消单轮 `turnCtx` | `038`–`048a` |
-| **bugfix-post-qc-squash-work-branch** | ✅ 已完成 (`ead5908`) | [bugfix-post-qc-squash-work-branch.md](./bugfix-post-qc-squash-work-branch.md) | **P0**：QC 通过后、推送 `work_branch`（及后续 `merge`）前，使用纯 plumbing `git commit-tree` 将 `baseSHA..HEAD` 的多笔 `sofa(ckpt)` 提交确定性 squash 为单一提交（保留原 checkpoint 分支不可变、零改动透传 `baseSHA`） | `044`–`048a` |
-| **bugfix-checkpoint-threshold-50-calls-or-20m** | ⬜ 待开发 | [bugfix-checkpoint-threshold-50-calls-or-20m.md](./bugfix-checkpoint-threshold-50-calls-or-20m.md) | **P0**：强制 `sofa_checkpoint` 触发改为累计 **50 次业务工具调用** 或 **20 分钟** 先到先得，每次写日记后双重置，并支持 `checkpoint_every_tool_calls` / `checkpoint_interval` HCL 配置 | `047` |
-| **feature-qc-severity-and-review-ledger** | ⬜ 待开发 | [feature-qc-severity-and-review-ledger.md](./feature-qc-severity-and-review-ledger.md) | **P0（含关闭 Issue #5）**：`QCLedger` 引入 `blocker` / `suggestion` 分级（仅 `blocker` 阻止 `pass`）、跨轮/跨 epoch 持久化评审历史与 `FormatHistoryForPrompt()`、恢复 epoch 时自动将未关闭 `blocker` 注入首轮 Work 提示词（Issue #5）、以及 `qc.max_qc_negotiation_rounds`（默认 `10`）HCL & `.sofaplan` Schema | `047` |
-| **feature-qc-negotiation-phase-and-gates** | ⬜ 待开发 | [feature-qc-negotiation-phase-and-gates.md](./feature-qc-negotiation-phase-and-gates.md) | **P0**：Worker ↔ QC 逐条协商阶段（`sofa_qc_respond_review` / `sofa_qc_resolve_disputes`）、宿主 `GateController` 商议期严格工具锁（禁一切非协商工具）、Worker 批判性防盲从系统提示词、全撤回零返工直通 `PASS`、超 `max_qc_negotiation_rounds` 直接 `FAILED` | `feature-qc-severity-and-review-ledger` |
-| **bugfix-handoff-protocol（总纲）** | ⬜ 待开发 | [bugfix-handoff-protocol-overview.md](./bugfix-handoff-protocol-overview.md) | **P0（4 个有序单职责微切片 `01`–`04`）**：建立基于 `internal/protocol` 唯一事实来源的全系统三层统一签收制交接状态机（“未签收绝不下班”+ 作废免签章 + 重复敲门补盖章防双扣 + 记账即挂断与 30s 单步秒表），根治 `merge` / `worker` 丢回执假 `RUNNING` 死锁 | `045`–`048a` |
-| ↳ **bugfix-handoff-01-protocol-table** | ⬜ 待开发 | [bugfix-handoff-01-protocol-table.md](./bugfix-handoff-01-protocol-table.md) | **微切片 1/4**：纯内存 `internal/protocol` 唯一事实交接状态表、`AckVerdict`、单步独立超时原语与 `ValidateAllTables()` 静态自检器 | 无 |
-| ↳ **bugfix-handoff-02-merge-and-rework** | ⬜ 待开发 | [bugfix-handoff-02-merge-and-rework.md](./bugfix-handoff-02-merge-and-rework.md) | **微切片 2/4**：`MergeActor` 待签收箱与 `FAILED` 去重、`RunActor` 合并状态机查表驱动、`REWORK_ADVANCING` + `NodeActor.AdvanceForRework` 幂等升版、尖端 SHA 保护与 `PAUSING` 收尾 | `bugfix-handoff-01` |
-| ↳ **bugfix-handoff-03-node-outbox-and-relay** | ⬜ 待开发 | [bugfix-handoff-03-node-outbox-and-relay.md](./bugfix-handoff-03-node-outbox-and-relay.md) | **微切片 3/4**：`NodeActor` `PendingEventAcks` 催收闭环、`RunActor.OnNodeEvent` 幂等水位线防双扣 `FallbackCounts` 与 Dapr `10ms` 记账即挂断接力 | `bugfix-handoff-01`, `02` |
-| ↳ **bugfix-handoff-04-worker-delivery-ack** | ⬜ 待开发 | [bugfix-handoff-04-worker-delivery-ack.md](./bugfix-handoff-04-worker-delivery-ack.md) | **微切片 4/4**：`WorkerDaemon` 交作业 30s 单步超时 + 指数退避重试直至签收/世代围栏失效，签收后再释放槽位租约 | `bugfix-handoff-01` |
+| **bugfix-merge-conflict-retry-ref-alignment** | âœ… å·²å®Œæˆ (`84e9109`) | [bugfix-merge-conflict-retry-ref-alignment.md](./bugfix-merge-conflict-retry-ref-alignment.md) | **P0**ï¼šä¿®å¤å¢žé‡åˆå¹¶å†²çªæ‰“å›žé‡è·‘ï¼ˆ`MergeStatusReworkSource`ï¼‰æ—¶ `prepareWorkerDispatchLocked` è¦†å†™ `BasedSource` å¯¼è‡´ `pinned sha` ä¸Ž fetched åˆ†æ”¯ä¸åŒ¹é…çš„ bugï¼Œå¹¶å»ºç«‹ `RunActor`/`NodeActor` `(BasedSource, BaseSHA)` åŽŸå­å¯¹é½ä¸Žçº§è”æ¸…ç©ºä¸å˜é‡ | `045`â€“`048a` |
+| **bugfix-harness-observability-and-hang-prevention** | âœ… å·²å®Œæˆ (`b61038b`) | [bugfix-harness-observability-and-hang-prevention.md](./bugfix-harness-observability-and-hang-prevention.md) | **P0**ï¼š(A) æ’ä»¶ `stderr`/`hclog` æŒä¹…è½ç›˜ä¸Žè­¦å‘Šé€ä¼ ï¼›(B) `sofa server` å¯ç”¨é»˜è®¤ `10m` `StallTimeout`ï¼›(C) å®¿ä¸» `sess.Close` ç¡¬è¶…æ—¶ä¸Ž `copilot` æ’ä»¶ `Stop()` å…œåº•ï¼›(D) `StallWatchdog` åœ¨ `Abort` è¶…æ—¶åŽå¼ºåˆ¶å–æ¶ˆå•è½® `turnCtx` | `038`â€“`048a` |
+| **bugfix-post-qc-squash-work-branch** | âœ… å·²å®Œæˆ (`ead5908`) | [bugfix-post-qc-squash-work-branch.md](./bugfix-post-qc-squash-work-branch.md) | **P0**ï¼šQC é€šè¿‡åŽã€æŽ¨é€ `work_branch`ï¼ˆåŠåŽç»­ `merge`ï¼‰å‰ï¼Œä½¿ç”¨çº¯ plumbing `git commit-tree` å°† `baseSHA..HEAD` çš„å¤šç¬” `sofa(ckpt)` æäº¤ç¡®å®šæ€§ squash ä¸ºå•ä¸€æäº¤ï¼ˆä¿ç•™åŽŸ checkpoint åˆ†æ”¯ä¸å¯å˜ã€é›¶æ”¹åŠ¨é€ä¼  `baseSHA`ï¼‰ | `044`â€“`048a` |
+| **bugfix-checkpoint-threshold-50-calls-or-20m** | â¬œ å¾…å¼€å‘ | [bugfix-checkpoint-threshold-50-calls-or-20m.md](./bugfix-checkpoint-threshold-50-calls-or-20m.md) | **P0**ï¼šå¼ºåˆ¶ `sofa_checkpoint` è§¦å‘æ”¹ä¸ºç´¯è®¡ **50 æ¬¡ä¸šåŠ¡å·¥å…·è°ƒç”¨** æˆ– **20 åˆ†é’Ÿ** å…ˆåˆ°å…ˆå¾—ï¼Œæ¯æ¬¡å†™æ—¥è®°åŽåŒé‡ç½®ï¼Œå¹¶æ”¯æŒ `checkpoint_every_tool_calls` / `checkpoint_interval` HCL é…ç½® | `047` |
+| **feature-qc-severity-and-review-ledger** | â¬œ å¾…å¼€å‘ | [feature-qc-severity-and-review-ledger.md](./feature-qc-severity-and-review-ledger.md) | **P0ï¼ˆå«å…³é—­ Issue #5ï¼‰**ï¼š`QCLedger` å¼•å…¥ `blocker` / `suggestion` åˆ†çº§ï¼ˆä»… `blocker` é˜»æ­¢ `pass`ï¼‰ã€è·¨è½®/è·¨ epoch æŒä¹…åŒ–è¯„å®¡åŽ†å²ä¸Ž `FormatHistoryForPrompt()`ã€æ¢å¤ epoch æ—¶è‡ªåŠ¨å°†æœªå…³é—­ `blocker` æ³¨å…¥é¦–è½® Work æç¤ºè¯ï¼ˆIssue #5ï¼‰ã€ä»¥åŠ `qc.max_qc_negotiation_rounds`ï¼ˆé»˜è®¤ `10`ï¼‰HCL & `.sofaplan` Schema | `047` |
+| **feature-qc-negotiation-phase-and-gates** | â¬œ å¾…å¼€å‘ | [feature-qc-negotiation-phase-and-gates.md](./feature-qc-negotiation-phase-and-gates.md) | **P0**ï¼šWorker â†” QC é€æ¡åå•†é˜¶æ®µï¼ˆ`sofa_qc_respond_review` / `sofa_qc_resolve_disputes`ï¼‰ã€å®¿ä¸» `GateController` å•†è®®æœŸä¸¥æ ¼å·¥å…·é”ï¼ˆç¦ä¸€åˆ‡éžåå•†å·¥å…·ï¼‰ã€Worker æ‰¹åˆ¤æ€§é˜²ç›²ä»Žç³»ç»Ÿæç¤ºè¯ã€å…¨æ’¤å›žé›¶è¿”å·¥ç›´é€š `PASS`ã€è¶… `max_qc_negotiation_rounds` ç›´æŽ¥ `FAILED` | `feature-qc-severity-and-review-ledger` |
+| **bugfix-handoff-protocolï¼ˆæ€»çº²ï¼‰** | â¬œ å¾…å¼€å‘ | [bugfix-handoff-protocol-overview.md](./bugfix-handoff-protocol-overview.md) | **P0ï¼ˆ4 ä¸ªæœ‰åºå•èŒè´£å¾®åˆ‡ç‰‡ `01`â€“`04`ï¼‰**ï¼šå»ºç«‹åŸºäºŽ `internal/protocol` å”¯ä¸€äº‹å®žæ¥æºçš„å…¨ç³»ç»Ÿä¸‰å±‚ç»Ÿä¸€ç­¾æ”¶åˆ¶äº¤æŽ¥çŠ¶æ€æœºï¼ˆâ€œæœªç­¾æ”¶ç»ä¸ä¸‹ç­â€+ ä½œåºŸå…ç­¾ç«  + é‡å¤æ•²é—¨è¡¥ç›–ç« é˜²åŒæ‰£ + è®°è´¦å³æŒ‚æ–­ä¸Ž 30s å•æ­¥ç§’è¡¨ï¼‰ï¼Œæ ¹æ²» `merge` / `worker` ä¸¢å›žæ‰§å‡ `RUNNING` æ­»é” | `045`â€“`048a` |
+| â†³ **bugfix-handoff-01-protocol-table** | â¬œ å¾…å¼€å‘ | [bugfix-handoff-01-protocol-table.md](./bugfix-handoff-01-protocol-table.md) | **å¾®åˆ‡ç‰‡ 1/4**ï¼šçº¯å†…å­˜ `internal/protocol` å”¯ä¸€äº‹å®žäº¤æŽ¥çŠ¶æ€è¡¨ã€`AckVerdict`ã€å•æ­¥ç‹¬ç«‹è¶…æ—¶åŽŸè¯­ä¸Ž `ValidateAllTables()` é™æ€è‡ªæ£€å™¨ | æ—  |
+| â†³ **bugfix-handoff-02-merge-and-rework** | â¬œ å¾…å¼€å‘ | [bugfix-handoff-02-merge-and-rework.md](./bugfix-handoff-02-merge-and-rework.md) | **å¾®åˆ‡ç‰‡ 2/4**ï¼š`MergeActor` å¾…ç­¾æ”¶ç®±ä¸Ž `FAILED` åŽ»é‡ã€`RunActor` åˆå¹¶çŠ¶æ€æœºæŸ¥è¡¨é©±åŠ¨ã€`REWORK_ADVANCING` + `NodeActor.AdvanceForRework` å¹‚ç­‰å‡ç‰ˆã€å°–ç«¯ SHA ä¿æŠ¤ä¸Ž `PAUSING` æ”¶å°¾ | `bugfix-handoff-01` |
+| â†³ **bugfix-handoff-03-node-outbox-and-relay** | â¬œ å¾…å¼€å‘ | [bugfix-handoff-03-node-outbox-and-relay.md](./bugfix-handoff-03-node-outbox-and-relay.md) | **å¾®åˆ‡ç‰‡ 3/4**ï¼š`NodeActor` `PendingEventAcks` å‚¬æ”¶é—­çŽ¯ã€`RunActor.OnNodeEvent` å¹‚ç­‰æ°´ä½çº¿é˜²åŒæ‰£ `FallbackCounts` ä¸Ž Dapr `10ms` è®°è´¦å³æŒ‚æ–­æŽ¥åŠ› | `bugfix-handoff-01`, `02` |
+| â†³ **bugfix-handoff-04-worker-delivery-ack** | â¬œ å¾…å¼€å‘ | [bugfix-handoff-04-worker-delivery-ack.md](./bugfix-handoff-04-worker-delivery-ack.md) | **å¾®åˆ‡ç‰‡ 4/4**ï¼š`WorkerDaemon` äº¤ä½œä¸š 30s å•æ­¥è¶…æ—¶ + æŒ‡æ•°é€€é¿é‡è¯•ç›´è‡³ç­¾æ”¶/ä¸–ä»£å›´æ å¤±æ•ˆï¼Œç­¾æ”¶åŽå†é‡Šæ”¾æ§½ä½ç§Ÿçº¦ | `bugfix-handoff-01` |
 
-### 常规功能微切片（`042`–`055`）
+### å¸¸è§„åŠŸèƒ½å¾®åˆ‡ç‰‡ï¼ˆ`042`â€“`055`ï¼‰
 
-| 编号 | 状态 | 设计文档 | 核心交付物 | 前置依赖 |
+| ç¼–å· | çŠ¶æ€ | è®¾è®¡æ–‡æ¡£ | æ ¸å¿ƒäº¤ä»˜ç‰© | å‰ç½®ä¾èµ– |
 | :--- | :--- | :--- | :--- | :--- |
-| **042** | ✅ 已完成 | [042-container-nesting-schema-and-prompt.md](./042-container-nesting-schema-and-prompt.md) | `sandbox { container_nesting { ... } }` HCL 解码与校验、`.sofaplan` 序列化、`docs/hcl-contract.md` 更新及 `041` `prompt_contract.go` 自动提示词注入 | `041`（已完成；兼容 `038` `host` 互斥） |
-| **043** | ✅ 已完成 | [043-container-nesting-sidecar-engine.md](./043-container-nesting-sidecar-engine.md) | `internal/sandbox/runtime` 命名卷管理、Sidecar 容器参数与 `registry_mirror`/`privileged` 注入、就绪探针、Pod 共享网络 `--network=container:<sidecar>`、无泄漏回收与 Tier 2 真嵌套集成测试 | `042` |
-| **044** | ✅ 已完成 | [044-container-nesting-trusted-repo-and-runner.md](./044-container-nesting-trusted-repo-and-runner.md) | `WorkerRunner` 按需 `trusted-repo` + `--no-hardlinks` 副本双目录同步、Work 跨轮镜像存储卷复用 vs Gatekeeper/QC 干净 Sidecar 隔离与端到端集成测试 | `042`, `043` |
-| **045** | ✅ 已完成 | [045-upstream-replaces-based-source.md](./045-upstream-replaces-based-source.md) | 统一 `UpstreamRef` 解析、`worker` 与 `merge` 切换 `upstream` 并彻底删除 `based_source`、全仓测试与文档迁移 | `044` |
-| **046** | ✅ 已完成 | [046-merge-sources-and-preserve-block-refs.md](./046-merge-sources-and-preserve-block-refs.md) | `merge.sources` 改为直接接收 `worker` / `merge` / `dynamic_worker` 块引用、`preserve` 新增 `upstream` 块简写 | `045` |
-| **047** | ✅ 已完成 (`bc2469d`) | [047-dynamic-worker-list-schema-and-runtime.md](./047-dynamic-worker-list-schema-and-runtime.md) | `dynamic_worker` 切换为 `workers = list(object)`、移除 `dynamic "worker"` 与 `serial`、升级 `AGENTS.md` 与自举示例 | `045`, `046` |
-| **048** | 🚧 部分完成 (`048a`: `c2cdd0b`) | [048-two-label-addressing-and-action-schema.md](./048-two-label-addressing-and-action-schema.md) | 全链路三段式地址（`<kind>.<type>.<name>`）打通、`action` 注册表与 `config {}` / `caller` Plan 校验、`worker` 与 `merge` 的 `after = [...]` 语法校验（`048a` 已合入，`048b`–`048g` 待开发） | `045`–`047` |
-| **049** | ⬜ 待开发 | [049-action-runtime-tool-and-git-github-builtins.md](./049-action-runtime-tool-and-git-github-builtins.md) | `sofa-worker` 侧 `ActionExecutor`、`action "tool"` 一次性沙箱/宿主执行器、内置 `git_push` 与幂等 `github_pr` 实现 | `048` |
-| **050** | ⬜ 待开发 | [050-after-action-chain-in-worker-and-merge.md](./050-after-action-chain-in-worker-and-merge.md) | `RunActor` / `NodeActor` / `WorkerDaemon` 执行 `worker` 与 `merge` 的 `after = [...]` 顺序动作链、同链输出注入、Epoch 隔离与状态可观测 | `048`, `049` |
-| **051** | ⬜ 待开发 | [051-trap-schema-and-human-timer-traps.md](./051-trap-schema-and-human-timer-traps.md) | `trap` 平铺语法与 `rework` Plan 校验、`AfterChain` 零容器挂起与 `rework` 回跳闭环、`trap "human"` 与 `trap "timer"` 实现 | `048`–`050` |
-| **052** | ⬜ 待开发 | [052-trap-polling-probe-and-github-pr.md](./052-trap-polling-probe-and-github-pr.md) | 默认 `1m` 持久化轮询调度、`trap "probe"` 沙箱探针、`trap "github_pr"`（含 `checks_fail_fast` 全量结算、未合并关闭人工干预卡片、合并后自动推进 `upstream`） | `051` |
-| **053** | ⬜ 待开发 | [053-remove-legacy-human-approval-and-webui-trap-cards.md](./053-remove-legacy-human-approval-and-webui-trap-cards.md) | 彻底移除 `worker` / `merge` 的 `human_approval` 字段、CLI 与 Vue 3 看板适配自定义多选项 `trap` 卡片与 PR 关闭干预卡片 | `051`, `052` |
-| **054** | ⬜ 待开发 | [054-serialized-worker-schema-and-rolling-runtime.md](./054-serialized-worker-schema-and-rolling-runtime.md) | `serialized_worker` HCL 解码与 `.sofaplan` 导出、`RunActor` 逐项递进基线调度、空列表透传、跨节点返工级联与一等 `UpstreamRef` 支持 | `045`–`053` |
-| **055** | ⬜ 待开发 | [055-self-host-pr-pipeline-and-contract-closure.md](./055-self-host-pr-pipeline-and-contract-closure.md) | 升级 `examples/copilot-agy-self-host` 为 `serialized_worker` + `action` + `trap` 逐片 PR 交付流，完成全套契约文档闭环校验 | `054` |
+| **042** | âœ… å·²å®Œæˆ | [042-container-nesting-schema-and-prompt.md](./042-container-nesting-schema-and-prompt.md) | `sandbox { container_nesting { ... } }` HCL è§£ç ä¸Žæ ¡éªŒã€`.sofaplan` åºåˆ—åŒ–ã€`docs/hcl-contract.md` æ›´æ–°åŠ `041` `prompt_contract.go` è‡ªåŠ¨æç¤ºè¯æ³¨å…¥ | `041`ï¼ˆå·²å®Œæˆï¼›å…¼å®¹ `038` `host` äº’æ–¥ï¼‰ |
+| **043** | âœ… å·²å®Œæˆ | [043-container-nesting-sidecar-engine.md](./043-container-nesting-sidecar-engine.md) | `internal/sandbox/runtime` å‘½åå·ç®¡ç†ã€Sidecar å®¹å™¨å‚æ•°ä¸Ž `registry_mirror`/`privileged` æ³¨å…¥ã€å°±ç»ªæŽ¢é’ˆã€Pod å…±äº«ç½‘ç»œ `--network=container:<sidecar>`ã€æ— æ³„æ¼å›žæ”¶ä¸Ž Tier 2 çœŸåµŒå¥—é›†æˆæµ‹è¯• | `042` |
+| **044** | âœ… å·²å®Œæˆ | [044-container-nesting-trusted-repo-and-runner.md](./044-container-nesting-trusted-repo-and-runner.md) | `WorkerRunner` æŒ‰éœ€ `trusted-repo` + `--no-hardlinks` å‰¯æœ¬åŒç›®å½•åŒæ­¥ã€Work è·¨è½®é•œåƒå­˜å‚¨å·å¤ç”¨ vs Gatekeeper/QC å¹²å‡€ Sidecar éš”ç¦»ä¸Žç«¯åˆ°ç«¯é›†æˆæµ‹è¯• | `042`, `043` |
+| **045** | âœ… å·²å®Œæˆ | [045-upstream-replaces-based-source.md](./045-upstream-replaces-based-source.md) | ç»Ÿä¸€ `UpstreamRef` è§£æžã€`worker` ä¸Ž `merge` åˆ‡æ¢ `upstream` å¹¶å½»åº•åˆ é™¤ `based_source`ã€å…¨ä»“æµ‹è¯•ä¸Žæ–‡æ¡£è¿ç§» | `044` |
+| **046** | âœ… å·²å®Œæˆ | [046-merge-sources-and-preserve-block-refs.md](./046-merge-sources-and-preserve-block-refs.md) | `merge.sources` æ”¹ä¸ºç›´æŽ¥æŽ¥æ”¶ `worker` / `merge` / `dynamic_worker` å—å¼•ç”¨ã€`preserve` æ–°å¢ž `upstream` å—ç®€å†™ | `045` |
+| **047** | âœ… å·²å®Œæˆ (`bc2469d`) | [047-dynamic-worker-list-schema-and-runtime.md](./047-dynamic-worker-list-schema-and-runtime.md) | `dynamic_worker` åˆ‡æ¢ä¸º `workers = list(object)`ã€ç§»é™¤ `dynamic "worker"` ä¸Ž `serial`ã€å‡çº§ `AGENTS.md` ä¸Žè‡ªä¸¾ç¤ºä¾‹ | `045`, `046` |
+| **048** | ðŸš§ éƒ¨åˆ†å®Œæˆ (`048a`: `c2cdd0b`) | [048-two-label-addressing-and-action-schema.md](./048-two-label-addressing-and-action-schema.md) | å…¨é“¾è·¯ä¸‰æ®µå¼åœ°å€ï¼ˆ`<kind>.<type>.<name>`ï¼‰æ‰“é€šã€`action` æ³¨å†Œè¡¨ä¸Ž `config {}` / `caller` Plan æ ¡éªŒã€`worker` ä¸Ž `merge` çš„ `after = [...]` è¯­æ³•æ ¡éªŒï¼ˆ`048a` å·²åˆå…¥ï¼Œ`048b`â€“`048g` å¾…å¼€å‘ï¼‰ | `045`â€“`047` |
+| **049** | â¬œ å¾…å¼€å‘ | [049-action-runtime-tool-and-git-github-builtins.md](./049-action-runtime-tool-and-git-github-builtins.md) | `sofa-worker` ä¾§ `ActionExecutor`ã€`action "tool"` ä¸€æ¬¡æ€§æ²™ç®±/å®¿ä¸»æ‰§è¡Œå™¨ã€å†…ç½® `git_push` ä¸Žå¹‚ç­‰ `github_pr` å®žçŽ° | `048` |
+| **050** | â¬œ å¾…å¼€å‘ | [050-after-action-chain-in-worker-and-merge.md](./050-after-action-chain-in-worker-and-merge.md) | `RunActor` / `NodeActor` / `WorkerDaemon` æ‰§è¡Œ `worker` ä¸Ž `merge` çš„ `after = [...]` é¡ºåºåŠ¨ä½œé“¾ã€åŒé“¾è¾“å‡ºæ³¨å…¥ã€Epoch éš”ç¦»ä¸ŽçŠ¶æ€å¯è§‚æµ‹ | `048`, `049` |
+| **051** | â¬œ å¾…å¼€å‘ | [051-trap-schema-and-human-timer-traps.md](./051-trap-schema-and-human-timer-traps.md) | `trap` å¹³é“ºè¯­æ³•ä¸Ž `rework` Plan æ ¡éªŒã€`AfterChain` é›¶å®¹å™¨æŒ‚èµ·ä¸Ž `rework` å›žè·³é—­çŽ¯ã€`trap "human"` ä¸Ž `trap "timer"` å®žçŽ° | `048`â€“`050` |
+| **052** | â¬œ å¾…å¼€å‘ | [052-trap-polling-probe-and-github-pr.md](./052-trap-polling-probe-and-github-pr.md) | é»˜è®¤ `1m` æŒä¹…åŒ–è½®è¯¢è°ƒåº¦ã€`trap "probe"` æ²™ç®±æŽ¢é’ˆã€`trap "github_pr"`ï¼ˆå« `checks_fail_fast` å…¨é‡ç»“ç®—ã€æœªåˆå¹¶å…³é—­äººå·¥å¹²é¢„å¡ç‰‡ã€åˆå¹¶åŽè‡ªåŠ¨æŽ¨è¿› `upstream`ï¼‰ | `051` |
+| **053** | â¬œ å¾…å¼€å‘ | [053-remove-legacy-human-approval-and-webui-trap-cards.md](./053-remove-legacy-human-approval-and-webui-trap-cards.md) | å½»åº•ç§»é™¤ `worker` / `merge` çš„ `human_approval` å­—æ®µã€CLI ä¸Ž Vue 3 çœ‹æ¿é€‚é…è‡ªå®šä¹‰å¤šé€‰é¡¹ `trap` å¡ç‰‡ä¸Ž PR å…³é—­å¹²é¢„å¡ç‰‡ | `051`, `052` |
+| **054** | â¬œ å¾…å¼€å‘ | [054-serialized-worker-schema-and-rolling-runtime.md](./054-serialized-worker-schema-and-rolling-runtime.md) | `serialized_worker` HCL è§£ç ä¸Ž `.sofaplan` å¯¼å‡ºã€`RunActor` é€é¡¹é€’è¿›åŸºçº¿è°ƒåº¦ã€ç©ºåˆ—è¡¨é€ä¼ ã€è·¨èŠ‚ç‚¹è¿”å·¥çº§è”ä¸Žä¸€ç­‰ `UpstreamRef` æ”¯æŒ | `045`â€“`053` |
+| **055** | â¬œ å¾…å¼€å‘ | [055-self-host-pr-pipeline-and-contract-closure.md](./055-self-host-pr-pipeline-and-contract-closure.md) | å‡çº§ `examples/copilot-agy-self-host` ä¸º `serialized_worker` + `action` + `trap` é€ç‰‡ PR äº¤ä»˜æµï¼Œå®Œæˆå…¨å¥—å¥‘çº¦æ–‡æ¡£é—­çŽ¯æ ¡éªŒ | `054` |
