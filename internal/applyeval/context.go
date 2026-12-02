@@ -310,6 +310,13 @@ func parseNodeAddress(addr string) (nodeAddress, bool) {
 	}
 	parsed := nodeAddress{kind: addr[:dot]}
 	rest := addr[dot+1:]
+	if strings.HasSuffix(rest, "]") {
+		if idx := strings.LastIndexByte(rest, '['); idx > 0 && idx+1 < len(rest) {
+			parsed.key = rest[idx+1 : len(rest)-1]
+			rest = rest[:idx]
+			parsed.hasKey = true
+		}
+	}
 	if next := strings.IndexByte(rest, '.'); next >= 0 {
 		if next == 0 || next+1 >= len(rest) {
 			return nodeAddress{}, false
@@ -318,13 +325,6 @@ func parseNodeAddress(addr string) (nodeAddress, bool) {
 		rest = rest[next+1:]
 	}
 	parsed.name = rest
-	if strings.HasSuffix(parsed.name, "]") {
-		if idx := strings.LastIndexByte(parsed.name, '['); idx > 0 && idx+1 < len(parsed.name) {
-			parsed.key = parsed.name[idx+1 : len(parsed.name)-1]
-			parsed.name = parsed.name[:idx]
-			parsed.hasKey = true
-		}
-	}
 	if parsed.kind == "" || parsed.name == "" || (parsed.hasKey && parsed.key == "") {
 		return nodeAddress{}, false
 	}

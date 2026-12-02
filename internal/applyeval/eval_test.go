@@ -2455,3 +2455,25 @@ func TestActionValueShapeMatchesGoldenValues(t *testing.T) {
 		"head_sha":    cty.String,
 	})))
 }
+
+func TestBuildEvalContext_ForEachKeysContainingDots(t *testing.T) {
+	t.Parallel()
+
+	planned := newActionTestPlan(t,
+		plan.NodeSpec{Address: "worker.build[v1.0]", Kind: "worker", Config: cty.ObjectVal(map[string]cty.Value{"name": cty.StringVal("build")})},
+		plan.NodeSpec{Address: "action.git_push.push[v1.0]", Kind: "action", Config: actionNodeConfig("git_push", "push")},
+	)
+
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Workers: map[string]applyeval.WorkerRuntimeResult{
+			"worker.build[v1.0]": {WorkBranch: "sofa/v1.0", CommitSHA: "abc123"},
+		},
+	})
+	require.NoError(t, err)
+
+	workerVal := ctx.Variables["worker"].GetAttr("build").GetAttr("v1.0")
+	assert.Equal(t, "sofa/v1.0", workerVal.GetAttr("work_branch").AsString())
+
+	actionVal := ctx.Variables["action"].GetAttr("git_push").GetAttr("push").GetAttr("v1.0")
+	assert.Equal(t, "action.git_push.push[v1.0]", actionVal.GetAttr("address").AsString())
+}
