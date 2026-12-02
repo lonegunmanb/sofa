@@ -110,6 +110,7 @@ type workRuntimeContractInput struct {
 	TerminateTool    string
 	Fallbacks        []workerspec.FallbackConfig
 	ContainerNesting *sandboxspec.ContainerNestingSpec
+	QCLedger         *session.QCLedger
 }
 
 // qcRuntimeContractInput captures the host-owned runtime facts rendered into
@@ -179,6 +180,11 @@ func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
 		}
 	}
 
+	if section := criticalQCReworkContract(in.QCLedger); section != "" {
+		b.WriteString("\n")
+		b.WriteString(section)
+	}
+
 	b.WriteString("\n### Protocol tools\n")
 	fmt.Fprintf(&b, "- At key milestones call `%s` with a structured progress diary (`completed`, `next_steps`).\n",
 		session.ToolSofaCheckpoint)
@@ -192,6 +198,106 @@ func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
 	}
 
 	return strings.TrimRight(b.String(), "\n")
+}
+
+// buildWorkNegotiationSystemPrompt adds the Worker-only critical review contract and
+// complete historical ledger to the resumed Work session's system prompt.
+func buildWorkNegotiationSystemPrompt(base string, ledger *session.QCLedger) string {
+	var b strings.Builder
+	b.WriteString("## QC Negotiation Phase\n\n")
+	b.WriteString("Workspace, shell, MCP, edit, create, and all ordinary host tools are physically locked. ")
+	b.WriteString("The only available host tool is `sofa_qc_respond_review`.\n\n")
+	b.WriteString("- Do not blindly comply with QC. Re-check every open blocker against the original blueprint, frozen contracts, source evidence, and the complete review ledger.\n")
+	b.WriteString("- You must cross-check historical review records for duplicate findings and self-contradictory QC requirements across rounds.\n")
+	b.WriteString("- If a finding is factually wrong, contradicts an earlier QC requirement, duplicates an already settled point, or is only a non-blocking documentation/style detail, mark it `dispute` and cite concrete evidence.\n")
+	b.WriteString("- Mark `accept` only when the finding is a genuine engineering defect that requires a code or test change.\n")
+	if ledger != nil {
+		b.WriteString("\n")
+		b.WriteString(ledger.FormatHistoryForPrompt())
+		b.WriteString("\n")
+	}
+	return appendPromptSection(base, strings.TrimSpace(b.String()))
+}
+
+// buildWorkNegotiationPrompt renders the exact blocker set the Worker must answer.
+func buildWorkNegotiationPrompt(pending []session.QCIssue, ledger *session.QCLedger, round, maxRounds int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "QC Negotiation Round %d of at most %d\n\n", round, maxRounds)
+	b.WriteString("Respond to every pending open blocker exactly once using `sofa_qc_respond_review`:\n")
+	for _, issue := range pending {
+		fmt.Fprintf(&b, "- %s [%s/%s]: %s", issue.ID, issue.Criterion, issue.Code, issue.Message)
+		if issue.Evidence != "" {
+			fmt.Fprintf(&b, " — evidence: %s", issue.Evidence)
+		}
+		if issue.RepairHint != "" {
+			fmt.Fprintf(&b, " — hint: %s", issue.RepairHint)
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteString("\nDispute with concrete historical or source evidence when the finding is not a real blocker. Accept only genuine defects.")
+	if ledger != nil {
+		b.WriteString("\n\n")
+		b.WriteString(ledger.FormatHistoryForPrompt())
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// buildQCNegotiationSystemPrompt adds the read-only adjudication contract and complete
+// historical ledger to the resumed QC session.
+func buildQCNegotiationSystemPrompt(base string, ledger *session.QCLedger) string {
+	var b strings.Builder
+	b.WriteString("## QC Dispute Adjudication\n\n")
+	b.WriteString("Review only the disputed blockers below in the read-only frozen workspace. ")
+	b.WriteString("Call `sofa_qc_resolve_disputes` exactly once and rule every disputed ID:\n\n")
+	b.WriteString("- `withdraw`: the Worker's evidence disproves the finding or it is outside the frozen contract scope.\n")
+	b.WriteString("- `downgrade`: the concern is a non-blocking suggestion, including documentation/style/wording notes.\n")
+	b.WriteString("- `uphold`: a real engineering defect remains; cite concrete source or contract evidence.\n")
+	b.WriteString("- Cross-check the complete review history and avoid contradictory or newly invented requirements.\n")
+	if ledger != nil {
+		b.WriteString("\n")
+		b.WriteString(ledger.FormatHistoryForPrompt())
+		b.WriteString("\n")
+	}
+	return appendPromptSection(base, strings.TrimSpace(b.String()))
+}
+
+// buildQCNegotiationPrompt injects the disputed set and Worker rebuttals.
+func buildQCNegotiationPrompt(disputed []session.QCIssue, ledger *session.QCLedger, round int) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "QC Negotiation Adjudication Round %d\n\n", round)
+	b.WriteString("Adjudicate every disputed blocker exactly once with `sofa_qc_resolve_disputes`:\n")
+	for _, issue := range disputed {
+		fmt.Fprintf(&b, "- %s [%s/%s]: %s", issue.ID, issue.Criterion, issue.Code, issue.Message)
+		if issue.NegotiationHistory != nil {
+			for i := len(issue.NegotiationHistory) - 1; i >= 0; i-- {
+				entry := issue.NegotiationHistory[i]
+				if entry.Actor == "worker" && entry.Action == "dispute" {
+					fmt.Fprintf(&b, "\n  Worker dispute: %s", entry.Rationale)
+					break
+				}
+			}
+		}
+		b.WriteByte('\n')
+	}
+	b.WriteString("\nInspect the frozen source as needed before ruling. Use the complete ledger below to detect duplicates and contradictions.")
+	if ledger != nil {
+		b.WriteString("\n\n")
+		b.WriteString(ledger.FormatHistoryForPrompt())
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func criticalQCReworkContract(ledger *session.QCLedger) string {
+	if ledger == nil || len(ledger.OpenBlockerIssuesSnapshot()) == 0 {
+		return ""
+	}
+	return strings.TrimSpace(`### Critical QC rework review
+
+- Do not blindly comply with QC. Before editing, verify each blocker against the original blueprint, frozen contracts, source, and the complete historical review ledger.
+- Cross-check duplicate findings and self-contradictory QC requirements across rounds. Do not implement mutually inconsistent requests.
+- Repair genuine engineering defects. If a requirement is contradictory or evidence disproves a finding, escalate the conflict through the available Work protocol instead of silently degrading the design.
+
+` + ledger.FormatHistoryForPrompt())
 }
 
 // buildQCSystemPrompt composes the full QC system prompt: the layout-aware lead

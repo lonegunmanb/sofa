@@ -103,6 +103,61 @@ type QCResult struct {
 	QuotaRemaining map[string]int
 }
 
+// WorkNegotiationConfig configures one negotiation-only Worker turn.
+type WorkNegotiationConfig struct {
+	Opener                runtime.Opener
+	BaseSession           runtime.SessionConfig
+	Prompt                string
+	Ledger                *QCLedger
+	PendingIssueIDs       []string
+	NegotiationRound      int
+	MaxProtocolAttempts   int
+	MaxTurns              int
+	RetryPolicy           provider.RetryPolicy
+	StallTimeout          time.Duration
+	WatchdogCheckInterval time.Duration
+	Hooks                 ControlHooks
+	OnEvent               func(runtime.Event)
+	SessionRole           string
+	Model                 string
+	Sleep                 func(ctx context.Context, d time.Duration) error
+	Jitter                func(d time.Duration) time.Duration
+	SessionCloseTimeout   time.Duration
+}
+
+// QCNegotiationConfig configures one read-only QC dispute-adjudication turn.
+type QCNegotiationConfig struct {
+	Opener                runtime.Opener
+	BaseSession           runtime.SessionConfig
+	Prompt                string
+	Ledger                *QCLedger
+	DisputedIssueIDs      []string
+	NegotiationRound      int
+	MaxProtocolAttempts   int
+	MaxTurns              int
+	RetryPolicy           provider.RetryPolicy
+	StallTimeout          time.Duration
+	WatchdogCheckInterval time.Duration
+	Hooks                 ControlHooks
+	OnEvent               func(runtime.Event)
+	SessionRole           string
+	Model                 string
+	Sleep                 func(ctx context.Context, d time.Duration) error
+	Jitter                func(d time.Duration) time.Duration
+	SessionCloseTimeout   time.Duration
+}
+
+// NegotiationResult summarizes one successfully completed negotiation turn.
+type NegotiationResult struct {
+	SessionID     string
+	Outcome       PhaseOutcome
+	AcceptedIDs   []string
+	DisputedIDs   []string
+	UpheldIDs     []string
+	WithdrawnIDs  []string
+	DowngradedIDs []string
+}
+
 // RunWorkPhase executes the full Work session lifecycle with protocol tools, four host gates,
 // quota tracking/rollback, retry policy, and dual-barrier stall watchdog.
 func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error) {
@@ -318,6 +373,143 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 	}, nil
 }
 
+// RunWorkNegotiationTurn resumes a Worker session inside the strict negotiation-only
+// tool gate and drives it until sofa_qc_respond_review is accepted.
+func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (NegotiationResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg.Opener == nil {
+		return NegotiationResult{}, errors.New("work negotiation opener is required")
+	}
+	if cfg.NegotiationRound <= 0 {
+		return NegotiationResult{}, errors.New("work negotiation round must be positive")
+	}
+
+	gates := NewGateController(GateControllerConfig{
+		Hooks:           cfg.Hooks,
+		NegotiationOnly: true,
+	})
+	specs, handlers, state := WorkNegotiationProtocolTools(
+		gates,
+		cfg.Ledger,
+		cfg.PendingIssueIDs,
+		cfg.NegotiationRound,
+	)
+	sessionCfg := assembleNegotiationSessionConfig(cfg.BaseSession, gates, specs, handlers)
+
+	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
+	if err != nil {
+		return NegotiationResult{}, err
+	}
+	sess, _, err := retryExec.OpenWithRetry(ctx, cfg.Opener, sessionCfg, "")
+	if err != nil {
+		return NegotiationResult{}, err
+	}
+	role := cfg.SessionRole
+	if role == "" {
+		role = "worker-negotiation"
+	}
+	emit := stampSessionEvent(cfg.OnEvent, role, cfg.NegotiationRound, sess.ID(), cfg.Model)
+	defer closeSessionBounded(sess, cfg.SessionCloseTimeout, emit, role, cfg.NegotiationRound, cfg.Model)
+
+	maxProto := cfg.MaxProtocolAttempts
+	if maxProto <= 0 {
+		maxProto = workerspec.DefaultMaxProtocolAttempts
+	}
+	maxTurns := cfg.MaxTurns
+	if maxTurns <= 0 {
+		maxTurns = defaultMaxTurnsSafetyLimit
+	}
+	outcome, err := driveTurnLoop(ctx, turnLoopParams{
+		Session:             sess,
+		Gates:               gates,
+		RetryExec:           retryExec,
+		InitialPrompt:       cfg.Prompt,
+		MaxProtocolAttempts: maxProto,
+		MaxTurns:            maxTurns,
+		StallTimeout:        cfg.StallTimeout,
+		CheckInterval:       cfg.WatchdogCheckInterval,
+		OnEvent:             emit,
+		ProtocolReminder:    workNegotiationReminderPrompt(),
+	})
+	result := negotiationResultFromState(sess.ID(), outcome, state)
+	if err != nil {
+		return result, err
+	}
+	if !state.TurnDone() {
+		return result, errors.New("work negotiation ended without an accepted sofa_qc_respond_review turn")
+	}
+	return result, nil
+}
+
+// RunQCNegotiationTurn resumes the read-only QC session, exposes only the dispute
+// adjudication tool, and drives it until sofa_qc_resolve_disputes is accepted.
+func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (NegotiationResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg.Opener == nil {
+		return NegotiationResult{}, errors.New("qc negotiation opener is required")
+	}
+	if cfg.NegotiationRound <= 0 {
+		return NegotiationResult{}, errors.New("qc negotiation round must be positive")
+	}
+
+	gates := NewGateController(GateControllerConfig{Hooks: cfg.Hooks})
+	specs, handlers, state := QCNegotiationProtocolTools(
+		gates,
+		cfg.Ledger,
+		cfg.DisputedIssueIDs,
+		cfg.NegotiationRound,
+	)
+	sessionCfg := assembleNegotiationSessionConfig(cfg.BaseSession, gates, specs, handlers)
+
+	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
+	if err != nil {
+		return NegotiationResult{}, err
+	}
+	sess, _, err := retryExec.OpenWithRetry(ctx, cfg.Opener, sessionCfg, "")
+	if err != nil {
+		return NegotiationResult{}, err
+	}
+	role := cfg.SessionRole
+	if role == "" {
+		role = "qc-negotiation"
+	}
+	emit := stampSessionEvent(cfg.OnEvent, role, cfg.NegotiationRound, sess.ID(), cfg.Model)
+	defer closeSessionBounded(sess, cfg.SessionCloseTimeout, emit, role, cfg.NegotiationRound, cfg.Model)
+
+	maxProto := cfg.MaxProtocolAttempts
+	if maxProto <= 0 {
+		maxProto = workerspec.DefaultMaxProtocolAttempts
+	}
+	maxTurns := cfg.MaxTurns
+	if maxTurns <= 0 {
+		maxTurns = defaultMaxTurnsSafetyLimit
+	}
+	outcome, err := driveTurnLoop(ctx, turnLoopParams{
+		Session:             sess,
+		Gates:               gates,
+		RetryExec:           retryExec,
+		InitialPrompt:       cfg.Prompt,
+		MaxProtocolAttempts: maxProto,
+		MaxTurns:            maxTurns,
+		StallTimeout:        cfg.StallTimeout,
+		CheckInterval:       cfg.WatchdogCheckInterval,
+		OnEvent:             emit,
+		ProtocolReminder:    qcNegotiationReminderPrompt(cfg.DisputedIssueIDs),
+	})
+	result := negotiationResultFromState(sess.ID(), outcome, state)
+	if err != nil {
+		return result, err
+	}
+	if !state.TurnDone() {
+		return result, errors.New("qc negotiation ended without an accepted sofa_qc_resolve_disputes turn")
+	}
+	return result, nil
+}
+
 type turnLoopParams struct {
 	Session             runtime.Session
 	Gates               *GateController
@@ -331,6 +523,7 @@ type turnLoopParams struct {
 	AllowHumanPause     bool
 	HasCustomTerminate  bool
 	IsQC                bool
+	ProtocolReminder    string
 }
 
 func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) {
@@ -408,7 +601,9 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 			if acc.RejectedHandoffs > 0 || (acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0) {
 				protocolAttempts++
 			}
-			if p.IsQC {
+			if p.ProtocolReminder != "" {
+				nextPrompt = p.ProtocolReminder
+			} else if p.IsQC {
 				nextPrompt = qcProtocolReminderPrompt()
 			} else {
 				nextPrompt = workContinuationPrompt(p.HasCustomTerminate, acc.RejectedHandoffs > 0)
@@ -421,6 +616,35 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 	}
 
 	return PhaseOutcome{}, fmt.Errorf("%w: exceeded max turn safety ceiling (%d)", ErrProtocolAttemptsExhausted, p.MaxTurns)
+}
+
+func assembleNegotiationSessionConfig(
+	base runtime.SessionConfig,
+	gates *GateController,
+	protoSpecs []runtime.HostToolSpec,
+	protoHandlers map[string]runtime.ToolHandler,
+) runtime.SessionConfig {
+	cfg := base
+	cfg.HostTools = slices.Clone(protoSpecs)
+	cfg.ToolHandlers = make(map[string]runtime.ToolHandler, len(protoHandlers))
+	for name, handler := range protoHandlers {
+		cfg.ToolHandlers[name] = handler
+	}
+	cfg.PreToolUseHook = gates.PreToolUse
+	cfg.PostToolUseHook = gates.PostToolUse
+	return cfg
+}
+
+func negotiationResultFromState(sessionID string, outcome PhaseOutcome, state *NegotiationTurnState) NegotiationResult {
+	return NegotiationResult{
+		SessionID:     sessionID,
+		Outcome:       outcome,
+		AcceptedIDs:   state.AcceptedIDs(),
+		DisputedIDs:   state.DisputedIDs(),
+		UpheldIDs:     state.UpheldIDs(),
+		WithdrawnIDs:  state.WithdrawnIDs(),
+		DowngradedIDs: state.DowngradedIDs(),
+	}
 }
 
 func driveCheckpointBeforeScheduled(ctx context.Context, p turnLoopParams, turns, protocolAttempts *int) error {
@@ -666,4 +890,15 @@ func workContinuationPrompt(hasCustomTerminate, rejectedHandoff bool) string {
 
 func qcProtocolReminderPrompt() string {
 	return "Continue your QC audit. Record any defects with sofa_qc_open_issues, verify and close fixed issues with sofa_qc_resolve_issues, and conclude by calling sofa_qc_submit_verdict."
+}
+
+func workNegotiationReminderPrompt() string {
+	return "Negotiation phase active. Workspace and shell tools are locked. Call sofa_qc_respond_review once with an accept or dispute decision and concrete rationale for every pending open blocker."
+}
+
+func qcNegotiationReminderPrompt(disputedIDs []string) string {
+	return fmt.Sprintf(
+		"QC dispute adjudication is active. Call sofa_qc_resolve_disputes once with withdraw, downgrade, or uphold plus rationale for every disputed blocker (%s).",
+		strings.Join(disputedIDs, ", "),
+	)
 }

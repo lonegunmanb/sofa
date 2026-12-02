@@ -8,6 +8,7 @@ import (
 	"io"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/lonegunmanb/sofa/internal/harness/runtime"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
@@ -20,10 +21,67 @@ const (
 	ToolSofaPauseForHuman   = "sofa_pause_for_human"
 	ToolSofaEscalate        = "sofa_escalate"
 
-	ToolSofaQCOpenIssues    = "sofa_qc_open_issues"
-	ToolSofaQCResolveIssues = "sofa_qc_resolve_issues"
-	ToolSofaQCSubmitVerdict = "sofa_qc_submit_verdict"
+	ToolSofaQCOpenIssues      = "sofa_qc_open_issues"
+	ToolSofaQCResolveIssues   = "sofa_qc_resolve_issues"
+	ToolSofaQCSubmitVerdict   = "sofa_qc_submit_verdict"
+	ToolSofaQCRespondReview   = "sofa_qc_respond_review"
+	ToolSofaQCResolveDisputes = "sofa_qc_resolve_disputes"
 )
+
+// NegotiationTurnState records the accepted/disputed/upheld IDs produced by one
+// negotiation protocol call. It is shared with the turn runner as the authoritative
+// result for that turn.
+type NegotiationTurnState struct {
+	mu            sync.Mutex
+	acceptedIDs   []string
+	disputedIDs   []string
+	upheldIDs     []string
+	withdrawnIDs  []string
+	downgradedIDs []string
+	turnDone      bool
+}
+
+// AcceptedIDs returns a defensive copy of accepted Worker decision IDs.
+func (s *NegotiationTurnState) AcceptedIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.acceptedIDs)
+}
+
+// DisputedIDs returns a defensive copy of disputed Worker decision IDs.
+func (s *NegotiationTurnState) DisputedIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.disputedIDs)
+}
+
+// UpheldIDs returns a defensive copy of QC-upheld blocker IDs.
+func (s *NegotiationTurnState) UpheldIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.upheldIDs)
+}
+
+// WithdrawnIDs returns a defensive copy of QC-withdrawn issue IDs.
+func (s *NegotiationTurnState) WithdrawnIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.withdrawnIDs)
+}
+
+// DowngradedIDs returns a defensive copy of QC-downgraded issue IDs.
+func (s *NegotiationTurnState) DowngradedIDs() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.downgradedIDs)
+}
+
+// TurnDone reports whether the negotiation tool accepted a complete response.
+func (s *NegotiationTurnState) TurnDone() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.turnDone
+}
 
 // WorkProtocolOptions configures which Work protocol tools are mounted and how they validate.
 type WorkProtocolOptions struct {
@@ -104,6 +162,56 @@ func QCProtocolTools(gates *GateController, ledger *QCLedger) ([]runtime.HostToo
 		ToolSofaQCSubmitVerdict: gates.WrapHostTool(ToolSofaQCSubmitVerdict, HostToolHandoff, "", qcSubmitVerdictHandler(gates, ledger)),
 	}
 	return specs, handlers
+}
+
+// WorkNegotiationProtocolTools mounts the only host tool available in a negotiation-only
+// Worker session.
+func WorkNegotiationProtocolTools(
+	gates *GateController,
+	ledger *QCLedger,
+	pendingIDs []string,
+	round int,
+) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler, *NegotiationTurnState) {
+	state := &NegotiationTurnState{}
+	specs := []runtime.HostToolSpec{{
+		Name:                 ToolSofaQCRespondReview,
+		Description:          "Respond to every pending open QC blocker with accept or dispute and a concrete rationale. Workspace and shell tools are locked during this negotiation turn.",
+		ParametersJSONSchema: qcRespondReviewSchemaJSON(),
+	}}
+	handlers := map[string]runtime.ToolHandler{
+		ToolSofaQCRespondReview: gates.WrapHostTool(
+			ToolSofaQCRespondReview,
+			HostToolNegotiation,
+			"",
+			qcRespondReviewHandler(gates, ledger, pendingIDs, round, state),
+		),
+	}
+	return specs, handlers, state
+}
+
+// QCNegotiationProtocolTools mounts the single dispute-adjudication host tool for a
+// read-only QC negotiation turn.
+func QCNegotiationProtocolTools(
+	gates *GateController,
+	ledger *QCLedger,
+	disputedIDs []string,
+	round int,
+) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler, *NegotiationTurnState) {
+	state := &NegotiationTurnState{}
+	specs := []runtime.HostToolSpec{{
+		Name:                 ToolSofaQCResolveDisputes,
+		Description:          "Adjudicate every disputed QC blocker by withdraw, downgrade, or uphold with a concrete rationale.",
+		ParametersJSONSchema: qcResolveDisputesSchemaJSON(),
+	}}
+	handlers := map[string]runtime.ToolHandler{
+		ToolSofaQCResolveDisputes: gates.WrapHostTool(
+			ToolSofaQCResolveDisputes,
+			HostToolNegotiation,
+			"",
+			qcResolveDisputesHandler(gates, ledger, disputedIDs, round, state),
+		),
+	}
+	return specs, handlers, state
 }
 
 // WrapCustomTerminateHandler wraps a custom terminate tool binding so Executor.Invoke's
@@ -397,6 +505,306 @@ func qcSubmitVerdictHandler(gates *GateController, ledger *QCLedger) runtime.Too
 	}
 }
 
+type qcWorkerDecision struct {
+	IssueID   string `json:"issue_id"`
+	Action    string `json:"action"`
+	Rationale string `json:"rationale"`
+}
+
+type qcDisputeRuling struct {
+	IssueID   string `json:"issue_id"`
+	Ruling    string `json:"ruling"`
+	Rationale string `json:"rationale"`
+}
+
+func qcRespondReviewHandler(
+	gates *GateController,
+	ledger *QCLedger,
+	pendingIDs []string,
+	round int,
+	state *NegotiationTurnState,
+) runtime.ToolHandler {
+	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		if ledger == nil {
+			msg := "qc ledger is not configured"
+			return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: msg, HandlerError: msg}, nil
+		}
+		if round <= 0 {
+			return modelProtocolRejection("negotiation round must be positive"), nil
+		}
+		var req struct {
+			Decisions []qcWorkerDecision `json:"decisions"`
+		}
+		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaQCRespondReview, err)), nil
+		}
+		if err := validateWorkerNegotiationDecisions(ledger, pendingIDs, req.Decisions); err != nil {
+			return modelProtocolRejection(err.Error()), nil
+		}
+
+		snapshot, err := ledger.Snapshot()
+		if err != nil {
+			return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+		}
+		accepted := make([]string, 0, len(req.Decisions))
+		disputed := make([]string, 0, len(req.Decisions))
+		for _, decision := range req.Decisions {
+			id := strings.TrimSpace(decision.IssueID)
+			action := strings.TrimSpace(decision.Action)
+			rationale := strings.TrimSpace(decision.Rationale)
+			if err := ledger.AppendNegotiation(id, QCNegotiationEntry{
+				Round:     round,
+				Actor:     "worker",
+				Action:    action,
+				Rationale: rationale,
+			}); err != nil {
+				_ = ledger.Restore(snapshot)
+				return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+			}
+			switch action {
+			case "accept":
+				accepted = append(accepted, id)
+			case "dispute":
+				disputed = append(disputed, id)
+			}
+		}
+		slices.Sort(accepted)
+		slices.Sort(disputed)
+		state.mu.Lock()
+		state.acceptedIDs = slices.Clone(accepted)
+		state.disputedIDs = slices.Clone(disputed)
+		state.turnDone = true
+		state.mu.Unlock()
+
+		gates.completeRound(PhaseOutcome{
+			Status:  OutcomeSucceeded,
+			Summary: fmt.Sprintf("worker negotiated %d QC blocker(s)", len(req.Decisions)),
+		})
+		return modelAcceptedJSON(map[string]any{
+			"accepted":     true,
+			"accepted_ids": accepted,
+			"disputed_ids": disputed,
+		}), nil
+	}
+}
+
+func qcResolveDisputesHandler(
+	gates *GateController,
+	ledger *QCLedger,
+	disputedIDs []string,
+	round int,
+	state *NegotiationTurnState,
+) runtime.ToolHandler {
+	return func(_ context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		if ledger == nil {
+			msg := "qc ledger is not configured"
+			return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: msg, HandlerError: msg}, nil
+		}
+		if round <= 0 {
+			return modelProtocolRejection("negotiation round must be positive"), nil
+		}
+		var req struct {
+			Rulings []qcDisputeRuling `json:"rulings"`
+		}
+		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaQCResolveDisputes, err)), nil
+		}
+		if err := validateQCDisputeRulings(ledger, disputedIDs, req.Rulings); err != nil {
+			return modelProtocolRejection(err.Error()), nil
+		}
+
+		snapshot, err := ledger.Snapshot()
+		if err != nil {
+			return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+		}
+		ledger.SetCurrentRound(round)
+		upheld := make([]string, 0, len(req.Rulings))
+		withdrawn := make([]string, 0, len(req.Rulings))
+		downgraded := make([]string, 0, len(req.Rulings))
+		for _, ruling := range req.Rulings {
+			id := strings.TrimSpace(ruling.IssueID)
+			action := strings.TrimSpace(ruling.Ruling)
+			rationale := strings.TrimSpace(ruling.Rationale)
+			switch action {
+			case "withdraw":
+				if _, err := ledger.ResolveIssues([]string{id}, "withdrawn during negotiation: "+rationale); err != nil {
+					_ = ledger.Restore(snapshot)
+					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+				}
+				if err := ledger.AppendNegotiation(id, QCNegotiationEntry{
+					Round:     round,
+					Actor:     "qc",
+					Action:    "withdraw",
+					Rationale: rationale,
+				}); err != nil {
+					_ = ledger.Restore(snapshot)
+					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+				}
+				withdrawn = append(withdrawn, id)
+			case "downgrade":
+				if _, err := ledger.DowngradeIssue(id, rationale); err != nil {
+					_ = ledger.Restore(snapshot)
+					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+				}
+				downgraded = append(downgraded, id)
+			case "uphold":
+				if err := ledger.AppendNegotiation(id, QCNegotiationEntry{
+					Round:     round,
+					Actor:     "qc",
+					Action:    "uphold",
+					Rationale: rationale,
+				}); err != nil {
+					_ = ledger.Restore(snapshot)
+					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: err.Error(), HandlerError: err.Error()}, nil
+				}
+				upheld = append(upheld, id)
+			}
+		}
+		slices.Sort(upheld)
+		slices.Sort(withdrawn)
+		slices.Sort(downgraded)
+		state.mu.Lock()
+		state.upheldIDs = slices.Clone(upheld)
+		state.withdrawnIDs = slices.Clone(withdrawn)
+		state.downgradedIDs = slices.Clone(downgraded)
+		state.turnDone = true
+		state.mu.Unlock()
+
+		gates.completeRound(PhaseOutcome{
+			Status:  OutcomeSucceeded,
+			Summary: fmt.Sprintf("qc adjudicated %d disputed blocker(s)", len(req.Rulings)),
+		})
+		return modelAcceptedJSON(map[string]any{
+			"accepted":       true,
+			"upheld_ids":     upheld,
+			"withdrawn_ids":  withdrawn,
+			"downgraded_ids": downgraded,
+		}), nil
+	}
+}
+
+func validateWorkerNegotiationDecisions(ledger *QCLedger, pendingIDs []string, decisions []qcWorkerDecision) error {
+	expected, err := negotiationIDSet(pendingIDs)
+	if err != nil {
+		return err
+	}
+	openBlockers := openBlockerIDSet(ledger)
+	if len(decisions) == 0 {
+		return fmt.Errorf("decisions must contain at least one item")
+	}
+	seen := make(map[string]struct{}, len(decisions))
+	for i, decision := range decisions {
+		id := strings.TrimSpace(decision.IssueID)
+		action := strings.TrimSpace(decision.Action)
+		rationale := strings.TrimSpace(decision.Rationale)
+		if id == "" {
+			return fmt.Errorf("decisions[%d]: issue_id is required", i)
+		}
+		if _, dup := seen[id]; dup {
+			return fmt.Errorf("decisions[%d]: duplicate issue_id %q", i, id)
+		}
+		seen[id] = struct{}{}
+		if _, ok := expected[id]; !ok {
+			return fmt.Errorf("decisions[%d]: issue_id %q is not pending for this negotiation turn", i, id)
+		}
+		if _, ok := openBlockers[id]; !ok {
+			return fmt.Errorf("decisions[%d]: issue_id %q does not reference an open blocker", i, id)
+		}
+		switch action {
+		case "accept", "dispute":
+		default:
+			return fmt.Errorf("decisions[%d]: action must be \"accept\" or \"dispute\", got %q", i, decision.Action)
+		}
+		if rationale == "" {
+			return fmt.Errorf("decisions[%d]: rationale must not be blank", i)
+		}
+	}
+	if missing := missingNegotiationIDs(expected, seen); len(missing) > 0 {
+		return fmt.Errorf("decisions missing pending blocker issue ids: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func validateQCDisputeRulings(ledger *QCLedger, disputedIDs []string, rulings []qcDisputeRuling) error {
+	expected, err := negotiationIDSet(disputedIDs)
+	if err != nil {
+		return err
+	}
+	openBlockers := openBlockerIDSet(ledger)
+	if len(rulings) == 0 {
+		return fmt.Errorf("rulings must contain at least one item")
+	}
+	seen := make(map[string]struct{}, len(rulings))
+	for i, ruling := range rulings {
+		id := strings.TrimSpace(ruling.IssueID)
+		action := strings.TrimSpace(ruling.Ruling)
+		rationale := strings.TrimSpace(ruling.Rationale)
+		if id == "" {
+			return fmt.Errorf("rulings[%d]: issue_id is required", i)
+		}
+		if _, dup := seen[id]; dup {
+			return fmt.Errorf("rulings[%d]: duplicate issue_id %q", i, id)
+		}
+		seen[id] = struct{}{}
+		if _, ok := expected[id]; !ok {
+			return fmt.Errorf("rulings[%d]: issue_id %q was not disputed in this negotiation round", i, id)
+		}
+		if _, ok := openBlockers[id]; !ok {
+			return fmt.Errorf("rulings[%d]: issue_id %q does not reference an open blocker", i, id)
+		}
+		switch action {
+		case "withdraw", "downgrade", "uphold":
+		default:
+			return fmt.Errorf("rulings[%d]: ruling must be \"withdraw\", \"downgrade\", or \"uphold\", got %q", i, ruling.Ruling)
+		}
+		if rationale == "" {
+			return fmt.Errorf("rulings[%d]: rationale must not be blank", i)
+		}
+	}
+	if missing := missingNegotiationIDs(expected, seen); len(missing) > 0 {
+		return fmt.Errorf("rulings missing disputed blocker issue ids: %s", strings.Join(missing, ", "))
+	}
+	return nil
+}
+
+func negotiationIDSet(ids []string) (map[string]struct{}, error) {
+	if len(ids) == 0 {
+		return nil, fmt.Errorf("at least one negotiation issue id is required")
+	}
+	out := make(map[string]struct{}, len(ids))
+	for i, raw := range ids {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			return nil, fmt.Errorf("issue_ids[%d] must not be empty", i)
+		}
+		if _, dup := out[id]; dup {
+			return nil, fmt.Errorf("duplicate negotiation issue id %q", id)
+		}
+		out[id] = struct{}{}
+	}
+	return out, nil
+}
+
+func openBlockerIDSet(ledger *QCLedger) map[string]struct{} {
+	open := ledger.OpenBlockerIssuesSnapshot()
+	out := make(map[string]struct{}, len(open))
+	for _, issue := range open {
+		out[issue.ID] = struct{}{}
+	}
+	return out
+}
+
+func missingNegotiationIDs(expected, seen map[string]struct{}) []string {
+	missing := make([]string, 0)
+	for id := range expected {
+		if _, ok := seen[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	slices.Sort(missing)
+	return missing
+}
+
 func decodeStrictJSONObject(raw []byte, dst any) error {
 	trimmed := bytes.TrimSpace(raw)
 	if len(trimmed) == 0 || trimmed[0] != '{' {
@@ -568,6 +976,63 @@ func qcSubmitVerdictSchemaJSON() []byte {
 			"summary":  map[string]any{"type": "string"},
 		},
 		"required":             []string{"decision", "summary"},
+		"additionalProperties": false,
+	})
+}
+
+func qcRespondReviewSchemaJSON() []byte {
+	return mustMarshalSchema(map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"decisions": map[string]any{
+				"type":     "array",
+				"minItems": 1,
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"issue_id": map[string]any{"type": "string"},
+						"action":   map[string]any{"type": "string", "enum": []string{"accept", "dispute"}},
+						"rationale": map[string]any{
+							"type":      "string",
+							"minLength": 1,
+						},
+					},
+					"required":             []string{"issue_id", "action", "rationale"},
+					"additionalProperties": false,
+				},
+			},
+		},
+		"required":             []string{"decisions"},
+		"additionalProperties": false,
+	})
+}
+
+func qcResolveDisputesSchemaJSON() []byte {
+	return mustMarshalSchema(map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"rulings": map[string]any{
+				"type":     "array",
+				"minItems": 1,
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"issue_id": map[string]any{"type": "string"},
+						"ruling": map[string]any{
+							"type": "string",
+							"enum": []string{"withdraw", "downgrade", "uphold"},
+						},
+						"rationale": map[string]any{
+							"type":      "string",
+							"minLength": 1,
+						},
+					},
+					"required":             []string{"issue_id", "ruling", "rationale"},
+					"additionalProperties": false,
+				},
+			},
+		},
+		"required":             []string{"rulings"},
 		"additionalProperties": false,
 	})
 }

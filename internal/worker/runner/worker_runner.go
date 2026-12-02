@@ -483,6 +483,11 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 
 	var (
 		lastWorkSessionID string
+		lastQCSessionID   string
+		lastWorkBase      harnessruntime.SessionConfig
+		lastQCBase        harnessruntime.SessionConfig
+		lastQCHarness     harnessspec.HarnessConfig
+		lastQCRetry       provider.RetryPolicy
 		lastDiary         *session.DiaryInput
 		resultJSON        json.RawMessage
 		reworkPrompt      string
@@ -545,6 +550,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	}()
 
 	// Step 2: Main Work -> Freeze -> Artifact Validate -> Gatekeeper -> Read-Only QC rework loop.
+workQCLoop:
 	for {
 		workAttempt++
 		closeQCRoundWS()
@@ -568,6 +574,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 			TerminateTool:    terminateToolName(workBindings),
 			Fallbacks:        req.Worker.Fallbacks,
 			ContainerNesting: workSandbox.ContainerNesting,
+			QCLedger:         qcLedger,
 		}))
 
 		workSkills, skillErr := prepareSessionSkills(sessionSkillsInput{
@@ -630,6 +637,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 			DisabledSkills:        workSkills.DisabledSkills,
 			MCPServers:            workMCPServers,
 		}
+		lastWorkBase = workBaseSession
 
 		workRes, workErr := r.runWorkAttempt(ctx, workAttemptParams{
 			Req:                  req,
@@ -895,6 +903,13 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 				SessionStoreDir: qcStoreDir,
 				ExecRoot:        execRoot,
 				HostQC:          hostQC,
+				OnSessionConfig: func(cfg harnessruntime.SessionConfig) {
+					lastQCBase = cfg
+				},
+				OnPrepared: func(harness harnessspec.HarnessConfig, retry provider.RetryPolicy) {
+					lastQCHarness = harness
+					lastQCRetry = retry
+				},
 			})
 			if snapErr := r.persistQCLedger(ctx, req.Epoch, qcLedger); snapErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: snapErr.Error()}, snapErr
@@ -905,8 +920,68 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 				}
 				return NodeOutcome{Status: StatusFailed, FailureReason: qcErr.Error()}, qcErr
 			}
+			lastQCSessionID = qcRes.SessionID
 			if qcRes.Verdict.Decision == "revise" {
 				if qcRound < req.Worker.QC.MaxQCRounds {
+					maxNegotiationRounds := req.Worker.QC.MaxQCNegotiationRounds
+					if maxNegotiationRounds > 0 {
+						directPass, negotiatedRework, negErr := runQCNegotiationLoop(ctx, qcNegotiationLoopConfig{
+							Ledger:    qcLedger,
+							MaxRounds: maxNegotiationRounds,
+							WorkTurn: func(turnCtx context.Context, pendingIDs []string, round int, prompt string) (session.NegotiationResult, error) {
+								return r.runWorkNegotiationAttempt(turnCtx, workNegotiationParams{
+									Req:              req,
+									Sandbox:          workSandbox,
+									Harness:          workHarness,
+									MountLayout:      workLayout,
+									Platform:         workPlatform,
+									BaseSession:      lastWorkBase,
+									SessionID:        lastWorkSessionID,
+									Prompt:           prompt,
+									Ledger:           qcLedger,
+									PendingIssueIDs:  pendingIDs,
+									NegotiationRound: round,
+									RetryPolicy:      workRetry,
+								})
+							},
+							QCTurn: func(turnCtx context.Context, disputedIDs []string, round int, prompt string) (session.NegotiationResult, error) {
+								return r.runQCNegotiationAttempt(turnCtx, qcNegotiationParams{
+									Req:              req,
+									Sandbox:          qcSandbox,
+									Harness:          lastQCHarness,
+									Platform:         qcPlatform,
+									BaseSession:      lastQCBase,
+									SessionID:        lastQCSessionID,
+									Prompt:           prompt,
+									Ledger:           qcLedger,
+									DisputedIDs:      disputedIDs,
+									NegotiationRound: round,
+									WorkspaceDir:     qcWorkspaceDir,
+									ImportsDir:       qcImportsDir,
+									ArtifactsDir:     qcArtifactsDir,
+									ToolsDir:         qcToolsDir,
+									SessionStoreDir:  qcStoreDir,
+									HostQC:           hostQC,
+									RetryPolicy:      lastQCRetry,
+									HostOS:           hostOS,
+								})
+							},
+							Persist: func(persistCtx context.Context) error {
+								return r.persistQCLedger(persistCtx, req.Epoch, qcLedger)
+							},
+						})
+						if negErr != nil {
+							if errors.Is(negErr, errQCNegotiationExhausted) {
+								return NodeOutcome{Status: StatusFailed, FailureReason: negErr.Error()}, nil
+							}
+							return NodeOutcome{Status: StatusFailed, FailureReason: negErr.Error()}, negErr
+						}
+						if directPass {
+							break workQCLoop
+						}
+						reworkPrompt = negotiatedRework
+						continue
+					}
 					reworkPrompt = formatQCRevisePrompt(qcRes.Verdict, qcRes.OpenIssues)
 					continue
 				}
@@ -1114,6 +1189,313 @@ type workAttemptParams struct {
 	CheckpointFn         func(context.Context, session.DiaryInput) error
 }
 
+type workNegotiationParams struct {
+	Req              NodeExecutionRequest
+	Sandbox          sandboxspec.SandboxConfig
+	Harness          harnessspec.HarnessConfig
+	MountLayout      sandboxruntime.SessionMountLayout
+	Platform         harnessinstaller.Platform
+	BaseSession      harnessruntime.SessionConfig
+	SessionID        string
+	Prompt           string
+	Ledger           *session.QCLedger
+	PendingIssueIDs  []string
+	NegotiationRound int
+	RetryPolicy      provider.RetryPolicy
+}
+
+type qcNegotiationParams struct {
+	Req              NodeExecutionRequest
+	Sandbox          sandboxspec.SandboxConfig
+	Harness          harnessspec.HarnessConfig
+	Platform         harnessinstaller.Platform
+	BaseSession      harnessruntime.SessionConfig
+	SessionID        string
+	Prompt           string
+	Ledger           *session.QCLedger
+	DisputedIDs      []string
+	NegotiationRound int
+	WorkspaceDir     string
+	ImportsDir       string
+	ArtifactsDir     string
+	ToolsDir         string
+	SessionStoreDir  string
+	HostQC           *hostQCWorkspace
+	RetryPolicy      provider.RetryPolicy
+	HostOS           string
+}
+
+var errQCNegotiationExhausted = errors.New("qc negotiation exhausted")
+
+type qcNegotiationLoopConfig struct {
+	Ledger    *session.QCLedger
+	MaxRounds int
+	WorkTurn  func(context.Context, []string, int, string) (session.NegotiationResult, error)
+	QCTurn    func(context.Context, []string, int, string) (session.NegotiationResult, error)
+	Persist   func(context.Context) error
+}
+
+func runQCNegotiationLoop(ctx context.Context, cfg qcNegotiationLoopConfig) (bool, string, error) {
+	if cfg.Ledger == nil {
+		return false, "", errors.New("qc negotiation ledger is required")
+	}
+	if cfg.MaxRounds <= 0 {
+		return false, "", errors.New("qc negotiation round budget must be positive")
+	}
+	if cfg.WorkTurn == nil || cfg.QCTurn == nil || cfg.Persist == nil {
+		return false, "", errors.New("qc negotiation turn callbacks are required")
+	}
+
+	openBlockers := cfg.Ledger.OpenBlockerIssuesSnapshot()
+	pendingDisputeIDs := issueIDStrings(openBlockers)
+	acceptedIDs := make(map[string]bool, len(openBlockers))
+
+	for negRound := 1; ; negRound++ {
+		pendingIssues := ledgerIssuesByIDs(cfg.Ledger, pendingDisputeIDs)
+		workPrompt := buildWorkNegotiationPrompt(pendingIssues, cfg.Ledger, negRound, cfg.MaxRounds)
+		workResult, err := cfg.WorkTurn(ctx, slices.Clone(pendingDisputeIDs), negRound, workPrompt)
+		if err != nil {
+			return false, "", err
+		}
+		if persistErr := cfg.Persist(ctx); persistErr != nil {
+			return false, "", persistErr
+		}
+		for _, id := range workResult.AcceptedIDs {
+			acceptedIDs[id] = true
+		}
+		disputedIDs := sortedUniqueStrings(workResult.DisputedIDs)
+		if len(disputedIDs) == 0 {
+			remaining := filterOpenBlockers(cfg.Ledger.OpenBlockerIssuesSnapshot(), acceptedIDs)
+			return false, formatQCNegotiationReworkPrompt(remaining), nil
+		}
+		if negRound > cfg.MaxRounds {
+			return false, "", fmt.Errorf(
+				"%w after %d rounds: disputed blockers %s",
+				errQCNegotiationExhausted,
+				cfg.MaxRounds,
+				strings.Join(disputedIDs, ", "),
+			)
+		}
+
+		disputedIssues := ledgerIssuesByIDs(cfg.Ledger, disputedIDs)
+		qcPrompt := buildQCNegotiationPrompt(disputedIssues, cfg.Ledger, negRound)
+		qcResult, qcErr := cfg.QCTurn(ctx, slices.Clone(disputedIDs), negRound, qcPrompt)
+		persistErr := cfg.Persist(ctx)
+		if qcErr != nil || persistErr != nil {
+			return false, "", errors.Join(qcErr, persistErr)
+		}
+
+		upheldIDs := sortedUniqueStrings(qcResult.UpheldIDs)
+		if len(upheldIDs) == 0 {
+			remaining := cfg.Ledger.OpenBlockerIssuesSnapshot()
+			if len(remaining) == 0 {
+				return true, "", nil
+			}
+			return false, formatQCNegotiationReworkPrompt(remaining), nil
+		}
+		pendingDisputeIDs = upheldIDs
+	}
+}
+
+func issueIDStrings(issues []session.QCIssue) []string {
+	ids := make([]string, len(issues))
+	for i, issue := range issues {
+		ids[i] = issue.ID
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func ledgerIssuesByIDs(ledger *session.QCLedger, ids []string) []session.QCIssue {
+	wanted := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		wanted[id] = struct{}{}
+	}
+	all := ledger.AllIssues()
+	out := make([]session.QCIssue, 0, len(ids))
+	for _, issue := range all {
+		if _, ok := wanted[issue.ID]; ok {
+			out = append(out, issue)
+		}
+	}
+	slices.SortFunc(out, func(a, b session.QCIssue) int {
+		return strings.Compare(a.ID, b.ID)
+	})
+	return out
+}
+
+func filterOpenBlockers(issues []session.QCIssue, wanted map[string]bool) []session.QCIssue {
+	if len(wanted) == 0 {
+		return nil
+	}
+	out := make([]session.QCIssue, 0, len(issues))
+	for _, issue := range issues {
+		if wanted[issue.ID] {
+			out = append(out, issue)
+		}
+	}
+	return out
+}
+
+func formatQCNegotiationReworkPrompt(issues []session.QCIssue) string {
+	if len(issues) == 0 {
+		return "All QC blockers were accepted as fixed by negotiation. No Work rework is required."
+	}
+	return formatQCRevisePrompt(session.QCVerdict{
+		Decision: "revise",
+		Summary:  "QC negotiation ended with accepted blockers that must be repaired.",
+	}, issues)
+}
+
+func sortedUniqueStrings(values []string) []string {
+	seen := make(map[string]struct{}, len(values))
+	out := make([]string, 0, len(values))
+	for _, raw := range values {
+		value := strings.TrimSpace(raw)
+		if value == "" {
+			continue
+		}
+		if _, ok := seen[value]; ok {
+			continue
+		}
+		seen[value] = struct{}{}
+		out = append(out, value)
+	}
+	slices.Sort(out)
+	return out
+}
+
+func (r *WorkerRunner) runWorkNegotiationAttempt(ctx context.Context, p workNegotiationParams) (session.NegotiationResult, error) {
+	sink, _ := newRoundPluginLogSink(p.Req, "work-negotiation", p.NegotiationRound)
+	defer func() { _ = sink.Close() }()
+
+	handle, err := r.sessionLauncher().Launch(ctx, SessionLaunchRequest{
+		Phase:        "work-negotiation",
+		Sandbox:      p.Sandbox,
+		Harness:      p.Harness,
+		MountLayout:  p.MountLayout,
+		Platform:     p.Platform,
+		ResolveOpts:  p.Req.PluginResolveOpts,
+		PluginLogger: sink.Logger(),
+		PluginStderr: sink.StderrWriter(),
+	})
+	if err != nil {
+		return session.NegotiationResult{}, err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = handle.Close()
+		}
+	}()
+
+	base := p.BaseSession
+	base.SessionID = p.SessionID
+	base.ResumeSessionID = p.SessionID
+	base.SystemPrompt = buildWorkNegotiationSystemPrompt(base.SystemPrompt, p.Ledger)
+	res, runErr := session.RunWorkNegotiationTurn(ctx, session.WorkNegotiationConfig{
+		Opener:                handle.Opener(),
+		BaseSession:           base,
+		Prompt:                p.Prompt,
+		Ledger:                p.Ledger,
+		PendingIssueIDs:       p.PendingIssueIDs,
+		NegotiationRound:      p.NegotiationRound,
+		MaxProtocolAttempts:   p.Req.Worker.MaxProtocolAttempts,
+		RetryPolicy:           p.RetryPolicy,
+		StallTimeout:          p.Req.StallTimeout,
+		WatchdogCheckInterval: p.Req.WatchdogCheckInterval,
+		OnEvent:               p.Req.OnEvent,
+		SessionRole:           "worker-negotiation",
+		Model:                 p.Req.Worker.Model,
+		Sleep:                 p.Req.Sleep,
+		Jitter:                p.Req.Jitter,
+	})
+
+	closed = true
+	closeErr := handle.Close()
+	_ = sink.Close()
+	if closeErr != nil && runErr == nil {
+		return res, closeErr
+	}
+	return res, runErr
+}
+
+func (r *WorkerRunner) runQCNegotiationAttempt(ctx context.Context, p qcNegotiationParams) (session.NegotiationResult, error) {
+	layout := sandboxruntime.SessionMountLayout{
+		Sandbox:           p.Sandbox,
+		HostOS:            p.HostOS,
+		ForAgentSession:   true,
+		Entrypoint:        "/.sofa/harness/sofa-harness-" + p.Harness.Name,
+		WorkingDir:        ".",
+		HostWorkspaceDir:  p.WorkspaceDir,
+		ReadOnlyWorkspace: true,
+		WritablePaths:     nil,
+		BundleDir:         p.Req.BundleDir,
+		ImportsDir:        p.ImportsDir,
+		ArtifactsDir:      p.ArtifactsDir,
+		ReadOnlyArtifacts: true,
+		ToolsDir:          p.ToolsDir,
+		SessionStoreDir:   p.SessionStoreDir,
+	}
+	sink, _ := newRoundPluginLogSink(p.Req, "qc-negotiation", p.NegotiationRound)
+	defer func() { _ = sink.Close() }()
+
+	handle, err := r.sessionLauncher().Launch(ctx, SessionLaunchRequest{
+		Phase:        "qc-negotiation",
+		Sandbox:      p.Sandbox,
+		Harness:      p.Harness,
+		MountLayout:  layout,
+		Platform:     p.Platform,
+		ResolveOpts:  p.Req.PluginResolveOpts,
+		PluginLogger: sink.Logger(),
+		PluginStderr: sink.StderrWriter(),
+	})
+	if err != nil {
+		return session.NegotiationResult{}, err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			_ = handle.Close()
+		}
+	}()
+
+	base := p.BaseSession
+	base.SessionID = p.SessionID
+	base.ResumeSessionID = p.SessionID
+	base.SystemPrompt = buildQCNegotiationSystemPrompt(base.SystemPrompt, p.Ledger)
+	res, runErr := session.RunQCNegotiationTurn(ctx, session.QCNegotiationConfig{
+		Opener:                handle.Opener(),
+		BaseSession:           base,
+		Prompt:                p.Prompt,
+		Ledger:                p.Ledger,
+		DisputedIssueIDs:      p.DisputedIDs,
+		NegotiationRound:      p.NegotiationRound,
+		MaxProtocolAttempts:   p.Req.Worker.MaxProtocolAttempts,
+		RetryPolicy:           p.RetryPolicy,
+		StallTimeout:          p.Req.StallTimeout,
+		WatchdogCheckInterval: p.Req.WatchdogCheckInterval,
+		OnEvent:               p.Req.OnEvent,
+		SessionRole:           "qc-negotiation",
+		Model:                 p.BaseSession.Model,
+		Sleep:                 p.Req.Sleep,
+		Jitter:                p.Req.Jitter,
+	})
+
+	closed = true
+	closeErr := handle.Close()
+	_ = sink.Close()
+	if closeErr != nil && runErr == nil {
+		return res, closeErr
+	}
+	if runErr == nil && p.HostQC != nil {
+		if tamperErr := p.HostQC.verifyIsolation(); tamperErr != nil {
+			return res, tamperErr
+		}
+	}
+	return res, runErr
+}
+
 // newRoundPluginLogSink opens the per-round plugin log outside execRoot so it survives the
 // attempt's deferred os.RemoveAll. Capture is best-effort: a failure is reported once through
 // OnEvent and the caller continues with a nil (safe) sink.
@@ -1277,6 +1659,11 @@ type qcRoundParams struct {
 	// HostQC is non-nil when the QC sandbox runs on the host runtime and QC must use the isolated
 	// shallow clone instead of the main workspace.
 	HostQC *hostQCWorkspace
+	// OnSessionConfig exposes the exact base config to the caller so a later negotiation
+	// turn can resume the same repository context and session store.
+	OnSessionConfig func(harnessruntime.SessionConfig)
+	// OnPrepared exposes the resolved QC harness and retry policy for later negotiation turns.
+	OnPrepared func(harnessspec.HarnessConfig, provider.RetryPolicy)
 }
 
 func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest, p qcRoundParams) (session.QCResult, error) {
@@ -1314,6 +1701,9 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 	qcRetry, err := computeRetryPolicy(hasQCProvider, qcProvider, req.Worker.Retry, &qc.Retry)
 	if err != nil {
 		return session.QCResult{}, err
+	}
+	if p.OnPrepared != nil {
+		p.OnPrepared(qcHarness, qcRetry)
 	}
 
 	var matQCProvider *harnessruntime.ProviderConfig
@@ -1442,6 +1832,9 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		SkillDirectories:      qcSkills.SkillDirectories,
 		Skills:                qcSkills.Skills,
 		DisabledSkills:        qcSkills.DisabledSkills,
+	}
+	if p.OnSessionConfig != nil {
+		p.OnSessionConfig(qcBaseSession)
 	}
 
 	qcRes, qcErr := session.RunQCPhase(ctx, session.QCSessionConfig{

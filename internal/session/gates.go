@@ -43,7 +43,10 @@ const (
 	HostToolHandoff
 	HostToolCompleteWork
 	HostToolCustomTerminate
+	HostToolNegotiation
 )
+
+const NegotiationToolLockDenialReason = "Denied by preToolUse hook: negotiation phase active — all workspace/shell tools are locked; call sofa_qc_respond_review to accept or dispute each open blocker."
 
 // TurnAccounting summarizes tool activity observed during a single RunTurn.
 type TurnAccounting struct {
@@ -62,6 +65,7 @@ type GateControllerConfig struct {
 	Now                   func() time.Time
 	WritablePaths         []string
 	OnActivity            func()
+	NegotiationOnly       bool
 }
 
 type nonHostReservation struct {
@@ -79,6 +83,7 @@ type GateController struct {
 	now                   func() time.Time
 	writablePaths         []string
 	onActivity            func()
+	negotiationOnly       bool
 
 	mu                           sync.Mutex
 	activeHostTools              int
@@ -124,12 +129,27 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		now:                   now,
 		writablePaths:         slices.Clone(cfg.WritablePaths),
 		onActivity:            cfg.OnActivity,
+		negotiationOnly:       cfg.NegotiationOnly,
 		hostIdleCh:            idle,
 		lastActivityUnixNano:  initialNow.UnixNano(),
 		lastCheckpointAt:      initialNow,
 		inFlightNonHost:       make(map[string]nonHostReservation),
 		anonByTool:            make(map[string]int),
 	}
+}
+
+// SetNegotiationOnly enables or disables the strict Worker negotiation tool lock.
+func (g *GateController) SetNegotiationOnly(enabled bool) {
+	g.mu.Lock()
+	g.negotiationOnly = enabled
+	g.mu.Unlock()
+}
+
+// NegotiationOnly reports whether all non-negotiation tools are currently locked.
+func (g *GateController) NegotiationOnly() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.negotiationOnly
 }
 
 // TouchActivity refreshes the activity timestamp and triggers optional watchdog heartbeat callback.
@@ -343,6 +363,13 @@ func (g *GateController) DrainTurnInterjections(ctx context.Context) ([]HumanInt
 func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUseInput) (runtime.PreToolUseOutput, error) {
 	g.TouchActivity()
 
+	if g.NegotiationOnly() {
+		return runtime.PreToolUseOutput{
+			Allow:      false,
+			DenyReason: NegotiationToolLockDenialReason,
+		}, nil
+	}
+
 	items, err := g.hooks.DrainInterjections(ctx)
 	if err != nil {
 		return runtime.PreToolUseOutput{
@@ -460,6 +487,15 @@ func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUs
 // with active tool accounting and Gates 1-4.
 func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaKey string, handler runtime.ToolHandler) runtime.ToolHandler {
 	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		if g.NegotiationOnly() &&
+			(kind != HostToolNegotiation || strings.TrimSpace(toolName) != ToolSofaQCRespondReview) {
+			return gateDenyFailure(fmt.Sprintf(
+				"negotiation phase active: host tool %q is locked; call %s to accept or dispute each open blocker",
+				toolName,
+				ToolSofaQCRespondReview,
+			)), nil
+		}
+
 		g.mu.Lock()
 		g.enterHostToolCallLocked()
 		g.mu.Unlock()
