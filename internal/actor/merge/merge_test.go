@@ -327,6 +327,7 @@ type fakeRunMergeNotifier struct {
 	notifications []merge.MergeCandidateNotification
 	callOrder     []string
 	regErr        error
+	resultFn      func(merge.MergeCandidateNotification) (*merge.MergeAckResult, error)
 }
 
 func (n *fakeRunMergeNotifier) RegisterManagedBranch(_ context.Context, req merge.RegisterManagedBranchReq) error {
@@ -340,12 +341,15 @@ func (n *fakeRunMergeNotifier) RegisterManagedBranch(_ context.Context, req merg
 	return nil
 }
 
-func (n *fakeRunMergeNotifier) OnMergeCandidateResult(_ context.Context, notice merge.MergeCandidateNotification) error {
+func (n *fakeRunMergeNotifier) OnMergeCandidateResult(_ context.Context, notice merge.MergeCandidateNotification) (*merge.MergeAckResult, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.callOrder = append(n.callOrder, "result:"+notice.SourceNodeAddr)
 	n.notifications = append(n.notifications, notice)
-	return nil
+	if n.resultFn != nil {
+		return n.resultFn(notice)
+	}
+	return &merge.MergeAckResult{Accepted: true}, nil
 }
 
 func (n *fakeRunMergeNotifier) Branches() []merge.RegisterManagedBranchReq {
@@ -1196,4 +1200,154 @@ func TestMergeActor_GitCredentialMaterializationAndMissingKeyError(t *testing.T)
 	require.NotNil(t, started[0].Req.Auth.TokenRef)
 	assert.Equal(t, "GIT_PUSH_TOKEN", *started[0].Req.Auth.TokenRef)
 	assert.Equal(t, "resolved-secret-token", started[0].Req.ResolvedEnv["GIT_PUSH_TOKEN"])
+}
+
+func TestMergeActor_OutboxStopsRetryingOnStaleOrDeletedRun(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name      string
+		ack       *merge.MergeAckResult
+		errorCode string
+		runStatus string
+	}{
+		{
+			name:      "stale",
+			ack:       &merge.MergeAckResult{IgnoredStale: true, RunStatus: "RUNNING"},
+			runStatus: "RUNNING",
+		},
+		{
+			name:      "not found",
+			ack:       &merge.MergeAckResult{ErrorCode: "NOT_FOUND"},
+			errorCode: "NOT_FOUND",
+		},
+		{
+			name:      "deleted",
+			ack:       &merge.MergeAckResult{RunStatus: "DELETED"},
+			runStatus: "DELETED",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName("run-ack-settle", "merge.int"))
+			require.NoError(t, err)
+
+			slots := newFakeSlotManager(1)
+			disp := &fakeMergeWorkerDispatcher{}
+			notifier := &fakeRunMergeNotifier{}
+			ackCalls := 0
+			notifier.resultFn = func(merge.MergeCandidateNotification) (*merge.MergeAckResult, error) {
+				ackCalls++
+				if ackCalls == 1 {
+					return nil, errors.New("run unavailable")
+				}
+				return tc.ack, nil
+			}
+			rem := &fakeReminderScheduler{}
+			a, _ := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, notifier, rem)
+
+			_, err = a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+				RunID:           "run-ack-settle",
+				MergeNodeAddr:   "merge.int",
+				MergeEpoch:      1,
+				SourceNodeAddr:  "worker.a",
+				SourceEpoch:     1,
+				RepoURL:         "https://example.com/org/repo.git",
+				BasedSource:     "main",
+				BaseSHA:         sha1,
+				CandidateBranch: "sofa/work/run-ack-settle/a",
+				Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+			})
+			require.NoError(t, err)
+			require.Len(t, disp.Started(), 1)
+			started := disp.Started()[0].Req
+
+			_, err = a.ReportCandidateResult(ctx, &daemon.MergeOutcomeReport{
+				RequestID: started.RequestID,
+				LeaseID:   started.LeaseID,
+				ProcessID: started.ProcessID,
+				Result: runner.MergeCandidateResult{
+					Status:          runner.MergeStatusSucceeded,
+					TargetBranch:    git.WorkBranchName("run-ack-settle", "merge.int"),
+					LatestTargetSHA: sha2,
+					MergedCommitSHA: sha2,
+				},
+			})
+			require.NoError(t, err)
+			require.Contains(t, rem.registered, merge.ActorType+"/"+actorID+"/"+merge.DefaultAckRetryReminderName)
+
+			a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
+			assert.Equal(t, 2, ackCalls)
+			assert.Contains(t, rem.unregistered, merge.ActorType+"/"+actorID+"/"+merge.DefaultAckRetryReminderName)
+
+			// A second reminder is harmless: there is no outstanding acknowledgement to resend.
+			a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
+			assert.Equal(t, 2, ackCalls)
+		})
+	}
+}
+
+func TestMergeActor_DeduplicatesFailedTicketButAllowsRetryAfterCancelled(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName("run-terminal", "merge.int"))
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(1)
+	disp := &fakeMergeWorkerDispatcher{}
+	notifier := &fakeRunMergeNotifier{}
+	a, _ := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, notifier, &fakeReminderScheduler{})
+	baseReq := func(source string) *merge.EnqueueCandidateReq {
+		return &merge.EnqueueCandidateReq{
+			RunID:           "run-terminal",
+			MergeNodeAddr:   "merge.int",
+			MergeEpoch:      1,
+			SourceNodeAddr:  source,
+			SourceEpoch:     1,
+			RepoURL:         "https://example.com/org/repo.git",
+			BasedSource:     "main",
+			BaseSHA:         sha1,
+			CandidateBranch: git.WorkBranchName("run-terminal", source),
+			Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+		}
+	}
+
+	failedReq := baseReq("worker.failed")
+	first, err := a.EnqueueCandidate(ctx, failedReq)
+	require.NoError(t, err)
+	require.False(t, first.Deduplicated)
+	startedFailed := disp.Started()[0].Req
+	_, err = a.ReportCandidateResult(ctx, &daemon.MergeOutcomeReport{
+		RequestID:  startedFailed.RequestID,
+		LeaseID:    startedFailed.LeaseID,
+		ProcessID:  startedFailed.ProcessID,
+		ErrMessage: "git authentication failed",
+	})
+	require.NoError(t, err)
+
+	failedAgain, err := a.EnqueueCandidate(ctx, failedReq)
+	require.NoError(t, err)
+	assert.True(t, failedAgain.Deduplicated, "hard-failed tickets must remain terminal")
+	assert.Equal(t, merge.TicketStatusFailed, failedAgain.Ticket.Status)
+	assert.Len(t, disp.Started(), 1, "a failed terminal ticket must not be dispatched again")
+
+	cancelledReq := baseReq("worker.cancelled")
+	beforeCancel, err := a.EnqueueCandidate(ctx, cancelledReq)
+	require.NoError(t, err)
+	require.False(t, beforeCancel.Deduplicated)
+	require.Len(t, disp.Started(), 2)
+
+	_, err = a.CancelByRun(ctx, &merge.CancelByRunReq{
+		RunID:         "run-terminal",
+		MergeNodeAddr: "merge.int",
+		Reason:        "pause:immediate",
+	})
+	require.NoError(t, err)
+
+	afterResume, err := a.EnqueueCandidate(ctx, cancelledReq)
+	require.NoError(t, err)
+	assert.False(t, afterResume.Deduplicated, "cancelled tickets must remain retryable at the same epoch")
+	assert.NotEqual(t, beforeCancel.Ticket.RequestID, afterResume.Ticket.RequestID)
+	assert.Len(t, disp.Started(), 3)
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -25,6 +26,8 @@ const (
 	DefaultSlotRetryInterval = 1 * time.Second
 	// DefaultSlotRetryReminderName is the persistent Dapr reminder name driving queued merge retries.
 	DefaultSlotRetryReminderName = "merge-slot-retry"
+	// DefaultAckRetryReminderName is the persistent Dapr reminder name driving merge result acknowledgement retries.
+	DefaultAckRetryReminderName = "merge-ack-retry"
 )
 
 var (
@@ -169,10 +172,36 @@ type MergeCandidateNotification struct {
 	OccurredAt             time.Time                   `json:"occurred_at"`
 }
 
+// MergeAckResult is the RunActor's wire-level acknowledgement of a merge candidate notification.
+type MergeAckResult struct {
+	Accepted     bool   `json:"accepted"`
+	Duplicate    bool   `json:"duplicate,omitempty"`
+	IgnoredStale bool   `json:"ignored_stale,omitempty"`
+	RunStatus    string `json:"run_status,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+}
+
 // RunMergeNotifier abstracts RunActor ledger registration and merge outcome callbacks.
 type RunMergeNotifier interface {
 	RegisterManagedBranch(ctx context.Context, req RegisterManagedBranchReq) error
-	OnMergeCandidateResult(ctx context.Context, notice MergeCandidateNotification) error
+	OnMergeCandidateResult(ctx context.Context, notice MergeCandidateNotification) (*MergeAckResult, error)
+}
+
+// ClassifyMergeAck maps a RunActor response into the frozen outbox acknowledgement verdict.
+func ClassifyMergeAck(resp *MergeAckResult, err error) protocol.AckVerdict {
+	if err != nil || resp == nil {
+		return protocol.AckRetryableError
+	}
+	if resp.Accepted {
+		if resp.Duplicate {
+			return protocol.AckDuplicateNoOp
+		}
+		return protocol.AckAccepted
+	}
+	if resp.IgnoredStale || resp.ErrorCode == "NOT_FOUND" || resp.RunStatus == "DELETED" {
+		return protocol.AckStaleOrDeleted
+	}
+	return protocol.AckRetryableError
 }
 
 // ReminderScheduler registers and unregisters slot retry reminders on MergeActor.

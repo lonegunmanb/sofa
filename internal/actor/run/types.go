@@ -432,6 +432,7 @@ type OnNodeEventResp struct {
 // OnMergeCandidateResultResp acknowledges a MergeActor candidate integration notification.
 type OnMergeCandidateResultResp struct {
 	Accepted     bool      `json:"accepted"`
+	Duplicate    bool      `json:"duplicate,omitempty"`
 	IgnoredStale bool      `json:"ignored_stale,omitempty"`
 	RunStatus    RunStatus `json:"run_status"`
 	ErrorCode    string    `json:"error_code,omitempty"`

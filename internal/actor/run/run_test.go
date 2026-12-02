@@ -162,6 +162,7 @@ type fakeNodeRecord struct {
 	status       node.NodeStatus
 	lastReq      *node.StartOrResumeReq
 	startCalls   int
+	startEpochs  []uint64
 	pauseCalls   []node.PauseNodeReq
 	advanceCalls []node.AdvanceForReworkReq
 	resetCalls   []node.ResetForRerunReq
@@ -169,9 +170,10 @@ type fakeNodeRecord struct {
 }
 
 type fakeNodeController struct {
-	mu          sync.Mutex
-	records     map[string]*fakeNodeRecord
-	startStatus node.NodeStatus
+	mu              sync.Mutex
+	records         map[string]*fakeNodeRecord
+	startStatus     node.NodeStatus
+	advanceFailures int
 	// onResetForRerun observes RunActor-persisted state at the moment ResetForRerun is called,
 	// i.e. after the cascade reset and before the follow-up Reconcile can re-derive any field.
 	onResetForRerun func(runID, addr string)
@@ -209,6 +211,7 @@ func (f *fakeNodeController) StartOrResume(_ context.Context, runID, canonicalNo
 	rec.status = status
 	rec.lastReq = req
 	rec.startCalls++
+	rec.startEpochs = append(rec.startEpochs, rec.epoch)
 	return &node.StartOrResumeResp{
 		Accepted: true,
 		Epoch:    rec.epoch,
@@ -241,9 +244,13 @@ func (f *fakeNodeController) AdvanceForRework(_ context.Context, runID, canonica
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	rec := f.getOrInit(runID, canonicalNodeAddr)
+	rec.advanceCalls = append(rec.advanceCalls, *req)
+	if f.advanceFailures > 0 {
+		f.advanceFailures--
+		return nil, errors.New("injected advance failure")
+	}
 	rec.epoch++
 	rec.status = node.StatusPending
-	rec.advanceCalls = append(rec.advanceCalls, *req)
 	return &node.AdvanceForReworkResp{
 		Epoch:  rec.epoch,
 		Status: node.StatusPending,
@@ -286,6 +293,7 @@ func (f *fakeNodeController) snapshot(runID, addr string) fakeNodeRecord {
 	rec := f.getOrInit(runID, addr)
 	cp := *rec
 	cp.pauseCalls = slices.Clone(rec.pauseCalls)
+	cp.startEpochs = slices.Clone(rec.startEpochs)
 	cp.advanceCalls = slices.Clone(rec.advanceCalls)
 	cp.resetCalls = slices.Clone(rec.resetCalls)
 	return cp
@@ -296,6 +304,7 @@ type fakeMergeController struct {
 	enqueued     []merge.EnqueueCandidateReq
 	cancelCalls  []merge.CancelByRunReq
 	targetStates map[string]*merge.GetMergeStateResp
+	enqueueHook  func(req merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error, bool)
 }
 
 func newFakeMergeController() *fakeMergeController {
@@ -305,6 +314,11 @@ func newFakeMergeController() *fakeMergeController {
 func (f *fakeMergeController) EnqueueCandidate(_ context.Context, repoURL, effectiveTargetBranch string, req *merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.enqueueHook != nil {
+		if resp, err, handled := f.enqueueHook(*req); handled {
+			return resp, err
+		}
+	}
 	for _, prev := range f.enqueued {
 		if prev.RunID == req.RunID &&
 			prev.MergeNodeAddr == req.MergeNodeAddr &&
@@ -3425,4 +3439,248 @@ merge "integrate" {
 	step2BaseAfter, step2SourceAfter := persistedNodeBasePair(t, h, "worker.step2")
 	assert.Equal(t, step2BaseBefore, step2BaseAfter, "clearBase=false must preserve worker base_sha")
 	assert.Equal(t, step2SourceBefore, step2SourceAfter, "clearBase=false must preserve worker based_source")
+}
+
+func findRunNodeSummary(t *testing.T, resp *run.GetRunStateResp, address string) run.NodeRunSummary {
+	t.Helper()
+	for _, rec := range resp.Nodes {
+		if rec.Address == address {
+			return rec
+		}
+	}
+	t.Fatalf("run node %q not found", address)
+	return run.NodeRunSummary{}
+}
+
+func TestRunActor_MergeEnqueueCanceledThenDeduplicatedCompletedSettlesSucceeded(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-enqueue-recovery")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = [worker.a]
+}
+`,
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+	calls := 0
+	h.mergeCtrl.mu.Lock()
+	h.mergeCtrl.enqueueHook = func(req merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error, bool) {
+		calls++
+		if calls == 1 {
+			return nil, context.Canceled, true
+		}
+		return &merge.EnqueueCandidateResp{
+			Accepted:     true,
+			Deduplicated: true,
+			Ticket: merge.CandidateTicket{
+				RequestID:       "merge-request-completed",
+				RunID:           req.RunID,
+				MergeNodeAddr:   req.MergeNodeAddr,
+				MergeEpoch:      req.MergeEpoch,
+				SourceNodeAddr:  req.SourceNodeAddr,
+				SourceEpoch:     req.SourceEpoch,
+				TargetBranch:    mergeBranch,
+				CandidateBranch: req.CandidateBranch,
+				Status:          merge.TicketStatusCompleted,
+				MergedCommitSHA: shaMerge,
+				LatestTargetSHA: shaMerge,
+			},
+		}, nil, true
+	}
+	h.mergeCtrl.mu.Unlock()
+
+	aBranch := git.WorkBranchName(h.runID, "worker.a")
+	h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "retry deduplicated completed enqueue"})
+	require.NoError(t, err)
+
+	state, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	require.Equal(t, run.RunStatusSucceeded, state.Status)
+	mergeRec := findRunNodeSummary(t, state, "merge.integrate")
+	assert.Equal(t, node.StatusSucceeded, mergeRec.Status)
+	assert.Equal(t, shaMerge, mergeRec.CommitSHA)
+	assert.Empty(t, mergeRec.ErrorMessage)
+}
+
+func TestRunActor_MergeReworkDuplicateDeliveryAndFailedAdvanceNeverDoubleCountsOrDispatchesStaleEpoch(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-rework-idempotent")
+	startMergeReworkRun(t, h, "048b", "048d", "hold")
+
+	bAddr := implementInstanceAddr("048b")
+	dAddr := implementInstanceAddr("048d")
+	bBranch := git.WorkBranchName(h.runID, bAddr)
+	dBranch := git.WorkBranchName(h.runID, dAddr)
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+	h.completeNode(t, bAddr, bBranch, shaW1, nil)
+	h.completeNode(t, dAddr, dBranch, shaW2, nil)
+
+	h.nodeCtrl.mu.Lock()
+	h.nodeCtrl.advanceFailures = 1
+	h.nodeCtrl.mu.Unlock()
+
+	for range 3 {
+		_, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+			RunID:          h.runID,
+			MergeNodeAddr:  "merge.integrate",
+			MergeEpoch:     1,
+			SourceNodeAddr: dAddr,
+			SourceEpoch:    1,
+			TargetBranch:   mergeBranch,
+			Result: runner.MergeCandidateResult{
+				Status:          runner.MergeStatusReworkSource,
+				TargetBranch:    mergeBranch,
+				LatestTargetSHA: shaMerge,
+				FailureReport:   "duplicate conflict",
+			},
+		})
+		require.NoError(t, err)
+	}
+
+	persisted := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "merge.integrate")
+	reworkCounts, ok := persisted["rework_counts"].(map[string]any)
+	require.True(t, ok, "merge rework counts must be persisted")
+	assert.Equal(t, float64(1), reworkCounts[dAddr], "duplicate conflict delivery must charge exactly one rework")
+
+	dRec := h.nodeCtrl.snapshot(h.runID, dAddr)
+	assert.Equal(t, []uint64{1, 2}, dRec.startEpochs, "the stale epoch must never be dispatched twice")
+	require.Len(t, dRec.advanceCalls, 2, "the retained rework-advancing state must be retried")
+	assert.Equal(t, uint64(2), dRec.advanceCalls[0].ExpectedEpoch)
+	assert.Equal(t, uint64(2), dRec.advanceCalls[1].ExpectedEpoch)
+	assert.Equal(t, mergeBranch, dRec.lastReq.BasedSource)
+	assert.Equal(t, shaMerge, dRec.lastReq.BaseSHA)
+}
+
+func TestRunActor_OutOfOrderMergeRecoveryPreservesLatestTargetSHA(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-out-of-order")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+
+worker "c" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "C"
+}
+
+worker "d" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "D"
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = [worker.a, worker.b, worker.c, worker.d]
+}
+`,
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+	h.mergeCtrl.mu.Lock()
+	h.mergeCtrl.targetStates[git.NormalizeRepoURL("https://github.com/example/sofa.git")+"\x00"+mergeBranch] = &merge.GetMergeStateResp{
+		RepoURL:         "https://github.com/example/sofa.git",
+		TargetBranch:    mergeBranch,
+		LatestTargetSHA: shaMerge2,
+	}
+	h.mergeCtrl.mu.Unlock()
+
+	for _, addr := range []string{"worker.a", "worker.b", "worker.c", "worker.d"} {
+		branch := git.WorkBranchName(h.runID, addr)
+		h.completeNode(t, addr, branch, shaW1, nil)
+	}
+
+	for _, item := range []struct {
+		src  string
+		sha  string
+		rank int
+	}{
+		{"worker.c", shaW2, 2},
+		{"worker.d", shaMerge2, 4},
+		{"worker.a", shaMerge, 3},
+		{"worker.b", shaBase, 1},
+	} {
+		resp, mErr := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+			RunID:          h.runID,
+			MergeNodeAddr:  "merge.integrate",
+			MergeEpoch:     1,
+			SourceNodeAddr: item.src,
+			SourceEpoch:    1,
+			TargetBranch:   mergeBranch,
+			Result: runner.MergeCandidateResult{
+				Status:          runner.MergeStatusSucceeded,
+				TargetBranch:    mergeBranch,
+				LatestTargetSHA: item.sha,
+				MergedCommitSHA: item.sha,
+			},
+		})
+		require.NoError(t, mErr)
+		require.NotNil(t, resp)
+		require.True(t, resp.Accepted, "item %d must be acknowledged", item.rank)
+	}
+
+	state, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	require.Equal(t, run.RunStatusSucceeded, state.Status)
+	mergeRec := findRunNodeSummary(t, state, "merge.integrate")
+	assert.Equal(t, shaMerge2, mergeRec.CommitSHA, "a late old notice must not regress the target tip")
+	assert.Empty(t, mergeRec.ErrorMessage)
 }

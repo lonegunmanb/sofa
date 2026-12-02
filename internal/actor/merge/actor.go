@@ -20,6 +20,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -28,15 +29,16 @@ import (
 const mergeStateKey = "merge_actor_v1"
 
 type persistedMergeState struct {
-	RepoURL                 string            `json:"repo_url,omitempty"`
-	TargetBranch            string            `json:"target_branch,omitempty"`
-	SharedTargetBranch      bool              `json:"shared_target_branch,omitempty"`
-	LatestTargetSHA         string            `json:"latest_target_sha,omitempty"`
-	LatestTargetEpoch       uint64            `json:"latest_target_epoch,omitempty"`
-	InFlight                *CandidateTicket  `json:"in_flight,omitempty"`
-	Queue                   []CandidateTicket `json:"queue,omitempty"`
-	History                 []CandidateTicket `json:"history,omitempty"`
-	RegisteredMergeBranches map[string]bool   `json:"registered_merge_branches,omitempty"`
+	RepoURL                 string                       `json:"repo_url,omitempty"`
+	TargetBranch            string                       `json:"target_branch,omitempty"`
+	SharedTargetBranch      bool                         `json:"shared_target_branch,omitempty"`
+	LatestTargetSHA         string                       `json:"latest_target_sha,omitempty"`
+	LatestTargetEpoch       uint64                       `json:"latest_target_epoch,omitempty"`
+	InFlight                *CandidateTicket             `json:"in_flight,omitempty"`
+	Queue                   []CandidateTicket            `json:"queue,omitempty"`
+	History                 []CandidateTicket            `json:"history,omitempty"`
+	RegisteredMergeBranches map[string]bool              `json:"registered_merge_branches,omitempty"`
+	PendingAcks             []MergeCandidateNotification `json:"pending_acks,omitempty"`
 }
 
 func (s *persistedMergeState) ensureDefaults() {
@@ -53,6 +55,7 @@ func (s persistedMergeState) clone() persistedMergeState {
 	}
 	out.Queue = cloneCandidateTickets(s.Queue)
 	out.History = cloneCandidateTickets(s.History)
+	out.PendingAcks = slices.Clone(s.PendingAcks)
 	out.RegisteredMergeBranches = maps.Clone(s.RegisteredMergeBranches)
 	if out.RegisteredMergeBranches == nil {
 		out.RegisteredMergeBranches = make(map[string]bool)
@@ -472,13 +475,16 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 		}
 	}
 
+	if notice != nil {
+		appendPendingAckLocked(&state, *notice)
+	}
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
 	latestSHA := state.LatestTargetSHA
 	slotMgr := a.slotManager
-	notifier := a.runNotifier
+	hasQueued := len(state.Queue) > 0
 	a.mu.Unlock()
 
 	if (releaseLeaseID != "" || releaseLeaseKey != "") && slotMgr != nil {
@@ -487,10 +493,19 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 			LeaseKey: releaseLeaseKey,
 		})
 	}
-	if notice != nil && notifier != nil {
-		_ = notifier.OnMergeCandidateResult(ctx, *notice)
+	if a.clientProvider != nil {
+		if notice != nil {
+			a.scheduleAckRetry(ctx)
+		}
+		if hasQueued {
+			a.scheduleSlotRetryWake(ctx)
+		}
+	} else {
+		if notice != nil {
+			a.flushPendingAcks(ctx)
+		}
+		_ = a.tryDispatchNext(ctx, false)
 	}
-	_ = a.tryDispatchNext(ctx, false)
 
 	return &ReportCandidateResultResp{
 		Accepted:        !report.Aborted,
@@ -661,8 +676,12 @@ func (a *MergeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDe
 }
 
 // ReminderCall retries queued dispatch outside the actor mutex and explicitly persists state via Set+Save.
-func (a *MergeActor) ReminderCall(_ string, _ []byte, _ string, _ string) {
+func (a *MergeActor) ReminderCall(reminderName string, _ []byte, _ string, _ string) {
 	ctx := context.Background()
+	if reminderName == DefaultAckRetryReminderName {
+		a.flushPendingAcks(ctx)
+		return
+	}
 
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
@@ -684,6 +703,129 @@ func (a *MergeActor) ReminderCall(_ string, _ []byte, _ string, _ string) {
 	a.mu.Unlock()
 
 	_ = a.tryDispatchNext(ctx, false)
+}
+
+func appendPendingAckLocked(state *persistedMergeState, notice MergeCandidateNotification) {
+	for _, pending := range state.PendingAcks {
+		if notice.RequestID != "" && pending.RequestID == notice.RequestID {
+			return
+		}
+	}
+	state.PendingAcks = append(state.PendingAcks, notice)
+}
+
+func (a *MergeActor) scheduleAckRetry(ctx context.Context) {
+	remSched := a.reminderScheduler
+	actorID := a.effectiveActorID()
+	if remSched == nil || actorID == "" {
+		return
+	}
+	_ = remSched.RegisterSlotRetryReminder(
+		ctx,
+		ActorType,
+		actorID,
+		DefaultAckRetryReminderName,
+		protocol.DefaultRelayWakeDelay,
+		protocol.DefaultOutboxRetryPeriod,
+	)
+}
+
+func (a *MergeActor) scheduleSlotRetryWake(ctx context.Context) {
+	remSched := a.reminderScheduler
+	actorID := a.effectiveActorID()
+	if remSched == nil || actorID == "" {
+		return
+	}
+	_ = remSched.RegisterSlotRetryReminder(
+		ctx,
+		ActorType,
+		actorID,
+		a.reminderName,
+		protocol.DefaultRelayWakeDelay,
+		a.slotRetryInterval,
+	)
+}
+
+// flushPendingAcks retries durable merge notices one at a time. Every Run call gets
+// an independent 30-second context and the frozen outbox table decides whether the
+// item is cleared or retained.
+func (a *MergeActor) flushPendingAcks(ctx context.Context) protocol.AckVerdict {
+	for {
+		a.mu.Lock()
+		state, err := a.loadStateLocked(ctx)
+		if err != nil {
+			a.mu.Unlock()
+			return protocol.AckRetryableError
+		}
+		if len(state.PendingAcks) == 0 {
+			remSched := a.reminderScheduler
+			actorID := a.effectiveActorID()
+			a.mu.Unlock()
+			if remSched != nil && actorID != "" {
+				_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, DefaultAckRetryReminderName)
+			}
+			return protocol.AckAccepted
+		}
+		notice := state.PendingAcks[0]
+		notifier := a.runNotifier
+		a.mu.Unlock()
+
+		if notifier == nil {
+			a.scheduleAckRetry(ctx)
+			return protocol.AckRetryableError
+		}
+
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		resp, notifyErr := notifier.OnMergeCandidateResult(stepCtx, notice)
+		cancel()
+		verdict := ClassifyMergeAck(resp, notifyErr)
+		directive := protocol.LookupOutboxTransition(
+			protocol.BoundaryMergeToRun,
+			protocol.OutboxPendingAck,
+			verdict,
+		)
+
+		a.mu.Lock()
+		current, loadErr := a.loadStateLocked(ctx)
+		if loadErr != nil {
+			a.mu.Unlock()
+			return protocol.AckRetryableError
+		}
+		changed := false
+		if directive.ClearOutboxItem {
+			filtered := current.PendingAcks[:0]
+			for _, pending := range current.PendingAcks {
+				if pending.RequestID == notice.RequestID {
+					changed = true
+					continue
+				}
+				filtered = append(filtered, pending)
+			}
+			current.PendingAcks = filtered
+		}
+		if changed {
+			if err := a.saveStateLocked(ctx, current); err != nil {
+				a.mu.Unlock()
+				return protocol.AckRetryableError
+			}
+		}
+		empty := len(current.PendingAcks) == 0
+		remSched := a.reminderScheduler
+		actorID := a.effectiveActorID()
+		a.mu.Unlock()
+
+		if empty {
+			if remSched != nil && actorID != "" {
+				_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, DefaultAckRetryReminderName)
+			}
+		} else if directive.EnsureRetryTimer {
+			a.scheduleAckRetry(ctx)
+		}
+
+		if directive.EnsureRetryTimer {
+			return verdict
+		}
+	}
 }
 
 // GetState returns a defensive snapshot of the MergeActor's queue, IN_FLIGHT ticket, and LatestTargetSHA.
@@ -906,6 +1048,7 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 
 		if dispatcher == nil {
 			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
+			var failedNotice *MergeCandidateNotification
 			a.mu.Lock()
 			if st, lerr := a.loadStateLocked(ctx); lerr == nil && st.InFlight != nil && st.InFlight.RequestID == committed.RequestID {
 				st.InFlight = nil
@@ -913,11 +1056,7 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 				committed.ErrorMessage = "merge: worker dispatcher unavailable"
 				committed.UpdatedAt = a.clock()
 				st.History = append(st.History, committed)
-				_ = a.saveStateLocked(ctx, st)
-			}
-			a.mu.Unlock()
-			if notifier != nil {
-				deliverMergeResultNotification(ctx, notifier, MergeCandidateNotification{
+				failedNotice = &MergeCandidateNotification{
 					RequestID:          committed.RequestID,
 					RunID:              committed.RunID,
 					MergeNodeAddr:      committed.MergeNodeAddr,
@@ -929,7 +1068,17 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 					SharedTargetBranch: committed.SharedTargetBranch,
 					ErrorMessage:       "merge: worker dispatcher unavailable",
 					OccurredAt:         a.clock(),
-				}, asyncNotify)
+				}
+				appendPendingAckLocked(&st, *failedNotice)
+				_ = a.saveStateLocked(ctx, st)
+			}
+			a.mu.Unlock()
+			if failedNotice != nil {
+				if a.clientProvider != nil {
+					a.scheduleAckRetry(ctx)
+				} else {
+					a.flushPendingAcks(ctx)
+				}
 			}
 			continue
 		}
@@ -1006,46 +1155,35 @@ func (a *MergeActor) failHeadTicket(ctx context.Context, expectedReqID, errMsg s
 	failed.UpdatedAt = now
 	state.History = append(state.History, failed)
 	latestSHA := state.LatestTargetSHA
-	_ = a.saveStateLocked(ctx, state)
-	a.mu.Unlock()
-
-	if notifier != nil {
-		deliverMergeResultNotification(ctx, notifier, MergeCandidateNotification{
-			RequestID:          failed.RequestID,
-			RunID:              failed.RunID,
-			MergeNodeAddr:      failed.MergeNodeAddr,
-			MergeEpoch:         failed.MergeEpoch,
-			SourceNodeAddr:     failed.SourceNodeAddr,
-			SourceEpoch:        failed.SourceEpoch,
-			CandidateBranch:    failed.CandidateBranch,
-			TargetBranch:       failed.TargetBranch,
-			SharedTargetBranch: failed.SharedTargetBranch,
-			Result: runner.MergeCandidateResult{
-				TargetBranch:    failed.TargetBranch,
-				LatestTargetSHA: latestSHA,
-			},
-			ErrorMessage: errMsg,
-			OccurredAt:   now,
-		}, asyncNotify)
+	notice := MergeCandidateNotification{
+		RequestID:          failed.RequestID,
+		RunID:              failed.RunID,
+		MergeNodeAddr:      failed.MergeNodeAddr,
+		MergeEpoch:         failed.MergeEpoch,
+		SourceNodeAddr:     failed.SourceNodeAddr,
+		SourceEpoch:        failed.SourceEpoch,
+		CandidateBranch:    failed.CandidateBranch,
+		TargetBranch:       failed.TargetBranch,
+		SharedTargetBranch: failed.SharedTargetBranch,
+		Result: runner.MergeCandidateResult{
+			TargetBranch:    failed.TargetBranch,
+			LatestTargetSHA: latestSHA,
+		},
+		ErrorMessage: errMsg,
+		OccurredAt:   now,
 	}
-}
-
-func deliverMergeResultNotification(ctx context.Context, notifier RunMergeNotifier, notice MergeCandidateNotification, asyncNotify bool) {
-	if notifier == nil {
+	appendPendingAckLocked(&state, notice)
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		a.mu.Unlock()
 		return
 	}
-	if asyncNotify {
-		if _, isDapr := notifier.(*daprRunMergeNotifier); isDapr {
-			// Dispatch outside EnqueueCandidate's call stack so RunActor's Dapr turn lock releases first.
-			go func(n RunMergeNotifier, msg MergeCandidateNotification) {
-				callCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-				defer cancel()
-				_ = n.OnMergeCandidateResult(callCtx, msg)
-			}(notifier, notice)
-			return
-		}
+	a.mu.Unlock()
+
+	if a.clientProvider != nil {
+		a.scheduleAckRetry(ctx)
+	} else {
+		a.flushPendingAcks(ctx)
 	}
-	_ = notifier.OnMergeCandidateResult(ctx, notice)
 }
 
 func (a *MergeActor) snapshotTicket(ctx context.Context, requestID string) (CandidateTicket, bool) {
@@ -1137,7 +1275,7 @@ func findActiveOrTerminalTicket(state persistedMergeState, runID, mergeAddr stri
 	}
 	for i := len(state.History) - 1; i >= 0; i-- {
 		t := state.History[i]
-		if (t.Status == TicketStatusCompleted || t.Status == TicketStatusReworkRequired) && matches(t) {
+		if (t.Status == TicketStatusCompleted || t.Status == TicketStatusReworkRequired || t.Status == TicketStatusFailed) && matches(t) {
 			return cloneCandidateTicket(t), true
 		}
 	}
@@ -1389,22 +1527,29 @@ func (n *daprRunMergeNotifier) RegisterManagedBranch(ctx context.Context, req Re
 	return err
 }
 
-func (n *daprRunMergeNotifier) OnMergeCandidateResult(ctx context.Context, notice MergeCandidateNotification) error {
+func (n *daprRunMergeNotifier) OnMergeCandidateResult(ctx context.Context, notice MergeCandidateNotification) (*MergeAckResult, error) {
 	c := n.clientProvider()
 	if c == nil || strings.TrimSpace(notice.RunID) == "" {
-		return nil
+		return nil, errors.New("merge: dapr client unavailable for RunActor acknowledgement")
 	}
 	data, err := json.Marshal(notice)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	_, err = c.InvokeActor(ctx, &daprclient.InvokeActorRequest{
+	raw, err := c.InvokeActor(ctx, &daprclient.InvokeActorRequest{
 		ActorType: "RunActor",
 		ActorID:   notice.RunID,
 		Method:    "OnMergeCandidateResult",
 		Data:      data,
 	})
-	return err
+	if err != nil {
+		return nil, err
+	}
+	var ack MergeAckResult
+	if err := json.Unmarshal(raw.Data, &ack); err != nil {
+		return nil, fmt.Errorf("decode RunActor merge acknowledgement: %w", err)
+	}
+	return &ack, nil
 }
 
 type daprReminderScheduler struct {

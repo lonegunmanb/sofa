@@ -375,6 +375,7 @@ type AdvanceForReworkReq struct {
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource       string                       `json:"based_source,omitempty"`
 	Reason            string                       `json:"reason,omitempty"`
+	ExpectedEpoch     uint64                       `json:"expected_epoch,omitempty"`
 	FallbackArtifacts []artifact.PublishedArtifact `json:"fallback_artifacts,omitempty"`
 	ClearCheckpoints  bool                         `json:"clear_checkpoints,omitempty"`
 }

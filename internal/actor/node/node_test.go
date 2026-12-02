@@ -918,11 +918,85 @@ func TestNodeActor_BranchLedgerSyncAndReworkRerun(t *testing.T) {
 	}))
 }
 
+func TestNodeActor_AdvanceForReworkExpectedEpochIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-rework-idempotent"
+	nodeAddr := "worker.feature"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	_, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	first, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{
+		BaseSHA:       sha2,
+		BasedSource:   "integration/target",
+		Reason:        "merge conflict",
+		ExpectedEpoch: 2,
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), first.Epoch)
+
+	before := readCommittedNodeState(t, rig)
+	require.Equal(t, uint64(2), before.CurrentEpoch)
+	require.Equal(t, sha2, before.Dispatch.BaseSHA)
+	require.Equal(t, "integration/target", before.Dispatch.BasedSource)
+
+	retry, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{
+		BaseSHA:       sha3,
+		BasedSource:   "release/updated",
+		Reason:        "duplicate delivery",
+		ExpectedEpoch: 2,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), retry.Epoch, "duplicate advancement must not skip to epoch 3")
+	assert.Equal(t, node.StatusPending, retry.Status)
+
+	after := readCommittedNodeState(t, rig)
+	assert.Equal(t, uint64(2), after.CurrentEpoch)
+	assert.Equal(t, sha3, after.Dispatch.BaseSHA, "idempotent retry may realign the target pair")
+	assert.Equal(t, "release/updated", after.Dispatch.BasedSource)
+	require.Len(t, rig.sm.persisted, 1, "the node state must remain persisted")
+
+	reworkInterjections := 0
+	for _, item := range after.PendingInterjections {
+		if strings.Contains(item.Message, "[Rework Required]") {
+			reworkInterjections++
+		}
+	}
+	assert.Equal(t, 1, reworkInterjections, "duplicate advancement must not append another rework interjection")
+}
+
+func TestNodeActor_AdvanceForReworkExpectedEpochBehindCurrentIsNoOp(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-rework-ahead"
+	nodeAddr := "worker.feature"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	_, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	_, err = rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{Reason: "legacy call"})
+	require.NoError(t, err)
+	before := readCommittedNodeState(t, rig)
+	require.Equal(t, uint64(2), before.CurrentEpoch)
+
+	resp, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{
+		ExpectedEpoch: 1,
+		BaseSHA:       sha3,
+		BasedSource:   "must/not/apply",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), resp.Epoch)
+	after := readCommittedNodeState(t, rig)
+	assert.Equal(t, before.CurrentEpoch, after.CurrentEpoch)
+	assert.Equal(t, before.Dispatch.BaseSHA, after.Dispatch.BaseSHA)
+	assert.Equal(t, before.Dispatch.BasedSource, after.Dispatch.BasedSource)
+}
+
 // committedNodeState is the subset of the committed node_actor_v1 document these reset tests
 // assert: the pinned dispatch pair and the execution epoch.
 type committedNodeState struct {
-	Dispatch     *node.DispatchSpec `json:"dispatch"`
-	CurrentEpoch uint64             `json:"current_epoch"`
+	Dispatch             *node.DispatchSpec          `json:"dispatch"`
+	CurrentEpoch         uint64                      `json:"current_epoch"`
+	PendingInterjections []session.HumanInterjection `json:"pending_interjections,omitempty"`
 }
 
 // readCommittedNodeState decodes one snapshot of the committed (not staged) node_actor_v1 JSON, so

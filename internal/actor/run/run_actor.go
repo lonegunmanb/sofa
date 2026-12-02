@@ -34,6 +34,7 @@ import (
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
 	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
@@ -79,6 +80,17 @@ type sourceRecord struct {
 	SSHKeyRef        *string `json:"ssh_key_ref,omitempty"`
 }
 
+// MergeCandidateTrack binds one merge candidate lifecycle to its source epoch.
+type MergeCandidateTrack struct {
+	SourceEpoch       uint64                   `json:"source_epoch"`
+	TargetSourceEpoch uint64                   `json:"target_source_epoch,omitempty"`
+	RequestID         string                   `json:"request_id,omitempty"`
+	State             protocol.MergeTrackState `json:"state"`
+	ReworkBaseSHA     string                   `json:"rework_base_sha,omitempty"`
+	ReworkBasedSource string                   `json:"rework_based_source,omitempty"`
+	ReworkReason      string                   `json:"rework_reason,omitempty"`
+}
+
 type nodeStateRecord struct {
 	Address           string          `json:"address"`
 	CanonicalAddress  string          `json:"canonical_address"`
@@ -90,31 +102,32 @@ type nodeStateRecord struct {
 	CurrentEpoch      uint64          `json:"current_epoch"`
 	MergeEpoch        uint64          `json:"merge_epoch,omitempty"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource              string                       `json:"based_source,omitempty"`
-	BaseSHA                  string                       `json:"base_sha,omitempty"`
-	RepoURL                  string                       `json:"repo_url,omitempty"`
-	WorkBranch               string                       `json:"work_branch,omitempty"`
-	CommitSHA                string                       `json:"commit_sha,omitempty"`
-	Result                   *string                      `json:"result,omitempty"`
-	Artifacts                []artifact.PublishedArtifact `json:"artifacts,omitempty"`
-	MergedIntoSharedBranch   bool                         `json:"merged_into_shared_branch,omitempty"`
-	DynamicExpanded          bool                         `json:"dynamic_expanded,omitempty"`
-	DynamicKeys              []string                     `json:"dynamic_keys,omitempty"`
-	DynamicElements          map[string]WireValue         `json:"dynamic_elements,omitempty"`
-	Parallelism              *int                         `json:"parallelism,omitempty"`
-	TargetBranch             string                       `json:"target_branch,omitempty"`
-	SharedTargetBranch       bool                         `json:"shared_target_branch,omitempty"`
-	LatestTargetSHA          string                       `json:"latest_target_sha,omitempty"`
-	ExpectedSources          []string                     `json:"expected_sources,omitempty"`
-	SourcesKnown             bool                         `json:"sources_known,omitempty"`
-	EnqueuedSources          map[string]string            `json:"enqueued_sources,omitempty"`
-	ReworkCounts             map[string]int               `json:"rework_counts,omitempty"`
-	BoundInputs              map[string]WireValue         `json:"bound_inputs,omitempty"`
-	ModuleOutputs            map[string]EvaluatedOutput   `json:"module_outputs,omitempty"`
-	FallbackCounts           map[string]int               `json:"fallback_counts,omitempty"`
-	PendingFallbackReason    string                       `json:"pending_fallback_reason,omitempty"`
-	PendingFallbackArtifacts []artifact.PublishedArtifact `json:"pending_fallback_artifacts,omitempty"`
-	ErrorMessage             string                       `json:"error_message,omitempty"`
+	BasedSource              string                         `json:"based_source,omitempty"`
+	BaseSHA                  string                         `json:"base_sha,omitempty"`
+	RepoURL                  string                         `json:"repo_url,omitempty"`
+	WorkBranch               string                         `json:"work_branch,omitempty"`
+	CommitSHA                string                         `json:"commit_sha,omitempty"`
+	Result                   *string                        `json:"result,omitempty"`
+	Artifacts                []artifact.PublishedArtifact   `json:"artifacts,omitempty"`
+	MergedIntoSharedBranch   bool                           `json:"merged_into_shared_branch,omitempty"`
+	DynamicExpanded          bool                           `json:"dynamic_expanded,omitempty"`
+	DynamicKeys              []string                       `json:"dynamic_keys,omitempty"`
+	DynamicElements          map[string]WireValue           `json:"dynamic_elements,omitempty"`
+	Parallelism              *int                           `json:"parallelism,omitempty"`
+	TargetBranch             string                         `json:"target_branch,omitempty"`
+	SharedTargetBranch       bool                           `json:"shared_target_branch,omitempty"`
+	LatestTargetSHA          string                         `json:"latest_target_sha,omitempty"`
+	ExpectedSources          []string                       `json:"expected_sources,omitempty"`
+	SourcesKnown             bool                           `json:"sources_known,omitempty"`
+	EnqueuedSources          map[string]string              `json:"enqueued_sources,omitempty"`
+	MergeCandidates          map[string]MergeCandidateTrack `json:"merge_candidates,omitempty"`
+	ReworkCounts             map[string]int                 `json:"rework_counts,omitempty"`
+	BoundInputs              map[string]WireValue           `json:"bound_inputs,omitempty"`
+	ModuleOutputs            map[string]EvaluatedOutput     `json:"module_outputs,omitempty"`
+	FallbackCounts           map[string]int                 `json:"fallback_counts,omitempty"`
+	PendingFallbackReason    string                         `json:"pending_fallback_reason,omitempty"`
+	PendingFallbackArtifacts []artifact.PublishedArtifact   `json:"pending_fallback_artifacts,omitempty"`
+	ErrorMessage             string                         `json:"error_message,omitempty"`
 }
 
 type persistedRunState struct {
@@ -278,6 +291,94 @@ func (a *RunActor) loadStateLocked(ctx context.Context) (persistedRunState, bool
 		st.Outputs = make(map[string]EvaluatedOutput)
 	}
 	return st, true, nil
+}
+
+func ensureMergeCandidateTracking(rec *nodeStateRecord) {
+	if rec == nil || rec.Kind != "merge" {
+		return
+	}
+	if rec.MergeCandidates == nil {
+		rec.MergeCandidates = make(map[string]MergeCandidateTrack)
+	}
+	for source, legacyState := range rec.EnqueuedSources {
+		if _, ok := rec.MergeCandidates[source]; ok {
+			continue
+		}
+		state := protocol.MergeTrackState(strings.TrimSpace(legacyState))
+		switch state {
+		case protocol.MergeTrackEnqueuing,
+			protocol.MergeTrackEnqueued,
+			protocol.MergeTrackReworkAdvancing,
+			protocol.MergeTrackMerged,
+			protocol.MergeTrackFailed,
+			protocol.MergeTrackUntracked:
+		default:
+			continue
+		}
+		rec.MergeCandidates[source] = MergeCandidateTrack{State: state}
+	}
+	if rec.EnqueuedSources == nil {
+		rec.EnqueuedSources = make(map[string]string)
+	}
+	for source, track := range rec.MergeCandidates {
+		if track.State == "" {
+			track.State = protocol.MergeTrackUntracked
+			rec.MergeCandidates[source] = track
+		}
+		rec.EnqueuedSources[source] = string(track.State)
+	}
+}
+
+func mergeTrackFor(rec *nodeStateRecord, source string, sourceEpoch uint64) MergeCandidateTrack {
+	if rec.MergeCandidates == nil {
+		rec.MergeCandidates = make(map[string]MergeCandidateTrack)
+	}
+	track, ok := rec.MergeCandidates[source]
+	if !ok || track.SourceEpoch == 0 || sourceEpoch > track.SourceEpoch {
+		return MergeCandidateTrack{SourceEpoch: sourceEpoch, State: protocol.MergeTrackUntracked}
+	}
+	return track
+}
+
+func lookupMergeTrack(rec *nodeStateRecord, source string, sourceEpoch uint64) MergeCandidateTrack {
+	if rec == nil {
+		return MergeCandidateTrack{SourceEpoch: sourceEpoch, State: protocol.MergeTrackUntracked}
+	}
+	if track, ok := rec.MergeCandidates[source]; ok {
+		if track.SourceEpoch == 0 || sourceEpoch > track.SourceEpoch {
+			return MergeCandidateTrack{SourceEpoch: sourceEpoch, State: protocol.MergeTrackUntracked}
+		}
+		return track
+	}
+	if legacy := strings.TrimSpace(rec.EnqueuedSources[source]); legacy != "" {
+		state := protocol.MergeTrackState(legacy)
+		switch state {
+		case protocol.MergeTrackEnqueuing,
+			protocol.MergeTrackEnqueued,
+			protocol.MergeTrackReworkAdvancing,
+			protocol.MergeTrackMerged,
+			protocol.MergeTrackFailed,
+			protocol.MergeTrackUntracked:
+			return MergeCandidateTrack{SourceEpoch: sourceEpoch, State: state}
+		}
+	}
+	return MergeCandidateTrack{SourceEpoch: sourceEpoch, State: protocol.MergeTrackUntracked}
+}
+
+func setMergeCandidateState(rec *nodeStateRecord, source string, track MergeCandidateTrack) {
+	if rec.MergeCandidates == nil {
+		rec.MergeCandidates = make(map[string]MergeCandidateTrack)
+	}
+	if rec.EnqueuedSources == nil {
+		rec.EnqueuedSources = make(map[string]string)
+	}
+	if track.State == protocol.MergeTrackUntracked {
+		delete(rec.MergeCandidates, source)
+		delete(rec.EnqueuedSources, source)
+		return
+	}
+	rec.MergeCandidates[source] = track
+	rec.EnqueuedSources[source] = string(track.State)
 }
 
 func (a *RunActor) saveStateLocked(ctx context.Context, st persistedRunState) error {
@@ -690,6 +791,15 @@ type enqueueMergeAction struct {
 	req            *merge.EnqueueCandidateReq
 }
 
+type mergeReworkAdvanceAction struct {
+	mergeCanonAddr string
+	sourceCanon    string
+	targetEpoch    uint64
+	baseSHA        string
+	basedSource    string
+	reason         string
+}
+
 type cancelMergeAction struct {
 	repoURL      string
 	targetBranch string
@@ -808,7 +918,9 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		dispatchedNow := 0
 		failedRun := false
 		for _, act := range planResult.dispatches {
-			resp, dErr := a.opts.NodeController.StartOrResume(ctx, st.RunID, act.canonAddr, act.req)
+			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+			resp, dErr := a.opts.NodeController.StartOrResume(stepCtx, st.RunID, act.canonAddr, act.req)
+			cancelStep()
 			a.mu.Lock()
 			cur, ok, lErr := a.loadStateLocked(ctx)
 			if lErr == nil && ok {
@@ -864,31 +976,110 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 
 		enqueuedNow := 0
 		for _, enq := range planResult.enqueues {
-			resp, eErr := a.opts.MergeController.EnqueueCandidate(ctx, enq.repoURL, enq.targetBranch, enq.req)
+			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+			resp, eErr := a.opts.MergeController.EnqueueCandidate(stepCtx, enq.repoURL, enq.targetBranch, enq.req)
+			cancelStep()
+			latestTip := ""
+			if eErr == nil && resp != nil && resp.Ticket.Status == merge.TicketStatusCompleted && !enq.sharedTarget {
+				stateCtx, cancelState := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+				if mergeState, stateErr := a.opts.MergeController.GetMergeState(stateCtx, enq.repoURL, enq.targetBranch); stateErr == nil && mergeState != nil {
+					latestTip = strings.TrimSpace(mergeState.LatestTargetSHA)
+				}
+				cancelState()
+			}
 			a.mu.Lock()
 			cur, ok, lErr := a.loadStateLocked(ctx)
 			if lErr == nil && ok {
 				if mRec, exists := cur.Nodes[enq.mergeCanonAddr]; exists {
-					if eErr == nil && resp != nil && resp.Ticket.Status == merge.TicketStatusFailed {
-						mRec.Status = node.StatusFailed
-						mRec.ErrorMessage = resp.Ticket.ErrorMessage
-						cur.Status = RunStatusFailed
-						cur.ErrorMessage = fmt.Sprintf("merge %s failed: %s", enq.mergeCanonAddr, mRec.ErrorMessage)
-						failedRun = true
-						st = cur
-					} else if eErr == nil && resp != nil && resp.Accepted {
-						if mRec.EnqueuedSources == nil {
-							mRec.EnqueuedSources = make(map[string]string)
-						}
-						if mRec.EnqueuedSources[enq.sourceCanon] == "" || mRec.EnqueuedSources[enq.sourceCanon] == "ENQUEUING" {
-							mRec.EnqueuedSources[enq.sourceCanon] = "ENQUEUED"
-						}
-						enqueuedNow++
-					} else if mRec.EnqueuedSources != nil && mRec.EnqueuedSources[enq.sourceCanon] == "ENQUEUING" {
-						delete(mRec.EnqueuedSources, enq.sourceCanon)
+					ensureMergeCandidateTracking(mRec)
+					if eErr != nil || resp == nil || !resp.Accepted {
+						applyMergeTrackTransition(
+							mRec,
+							enq.sourceCanon,
+							enq.sourceEpoch,
+							"",
+							protocol.MergeEvEnqueueRPCFailed,
+							true,
+						)
 						if eErr != nil {
 							mRec.ErrorMessage = eErr.Error()
+						} else if resp != nil && resp.Ticket.ErrorMessage != "" {
+							mRec.ErrorMessage = resp.Ticket.ErrorMessage
 						}
+					} else {
+						ticket := resp.Ticket
+						if ticket.SourceEpoch == 0 {
+							ticket.SourceEpoch = enq.sourceEpoch
+						}
+						currentTrack := lookupMergeTrack(mRec, enq.sourceCanon, enq.sourceEpoch)
+						sameEpoch := currentTrack.SourceEpoch == 0 || enq.sourceEpoch >= currentTrack.SourceEpoch
+						switch mergeEventForTicketStatus(ticket.Status) {
+						case protocol.MergeEvTicketCompleted:
+							progressTip := latestTip
+							if progressTip == "" {
+								progressTip = nonEmptyString(ticket.LatestTargetSHA, ticket.MergedCommitSHA)
+							}
+							applyMergeCompletedLocked(
+								&cur,
+								mRec,
+								enq.sourceCanon,
+								enq.sourceEpoch,
+								ticket.RequestID,
+								progressTip,
+								ticket.MergedCommitSHA,
+								enq.sharedTarget,
+								sameEpoch,
+							)
+							enqueuedNow++
+							a.reconcileWake = true
+						case protocol.MergeEvTicketReworkRequired:
+							action, exhausted := applyMergeReworkLocked(
+								&cur,
+								mRec,
+								enq.sourceCanon,
+								enq.sourceEpoch,
+								ticket.RequestID,
+								nonEmptyString(ticket.LatestTargetSHA, latestTip),
+								nonEmptyString(ticket.TargetBranch, enq.targetBranch),
+								nonEmptyString(ticket.ErrorMessage, "merge source requires rework"),
+								lookupMergeMaxReworks(loaded.Plan, enq.mergeCanonAddr),
+								sameEpoch,
+							)
+							if action != nil {
+								planResult.reworkAdvances = append(planResult.reworkAdvances, *action)
+							}
+							if exhausted {
+								failedRun = true
+							}
+						case protocol.MergeEvTicketFailed:
+							failedRun = applyMergeFailedLocked(
+								&cur,
+								mRec,
+								enq.sourceCanon,
+								enq.sourceEpoch,
+								ticket.RequestID,
+								ticket.ErrorMessage,
+								sameEpoch,
+							)
+						case protocol.MergeEvTicketCancelled:
+							applyMergeCancelledLocked(mRec, enq.sourceCanon, enq.sourceEpoch, ticket.RequestID, sameEpoch)
+						default:
+							applyMergeTrackTransition(
+								mRec,
+								enq.sourceCanon,
+								enq.sourceEpoch,
+								ticket.RequestID,
+								protocol.MergeEvTicketActive,
+								true,
+							)
+							enqueuedNow++
+						}
+					}
+					if finalizeMergedTracksLocked(&cur) {
+						a.reconcileWake = true
+					}
+					if failedRun {
+						st = cur
 					}
 					_ = a.saveStateLocked(ctx, cur)
 				}
@@ -913,6 +1104,28 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		}
 		totalEnqueued += enqueuedNow
 
+		for _, advance := range planResult.reworkAdvances {
+			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+			resp, advanceErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, advance.sourceCanon, &node.AdvanceForReworkReq{
+				BaseSHA:       advance.baseSHA,
+				BasedSource:   advance.basedSource,
+				Reason:        advance.reason,
+				ExpectedEpoch: advance.targetEpoch,
+			})
+			cancelStep()
+			if advanceErr != nil || resp == nil {
+				continue
+			}
+			a.mu.Lock()
+			cur, ok, loadErr := a.loadStateLocked(ctx)
+			if loadErr == nil && ok && applyMergeSourceEpochAdvancedLocked(&cur, advance.mergeCanonAddr, advance.sourceCanon, advance.targetEpoch, resp.Epoch) {
+				_ = a.saveStateLocked(ctx, cur)
+				a.reconcileWake = true
+				lastSt = cur
+			}
+			a.mu.Unlock()
+		}
+
 		a.mu.Lock()
 		latest, latestOK, _ := a.loadStateLocked(ctx)
 		wake := a.reconcileWake || (latestOK && latest.Status == RunStatusRunning && planResult.mutated && len(planResult.dispatches) == 0 && len(planResult.enqueues) == 0)
@@ -935,10 +1148,11 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 }
 
 type reconcilePlanResult struct {
-	dispatches    []dispatchNodeAction
-	enqueues      []enqueueMergeAction
-	mutated       bool
-	statusChanged bool
+	dispatches     []dispatchNodeAction
+	enqueues       []enqueueMergeAction
+	reworkAdvances []mergeReworkAdvanceAction
+	mutated        bool
+	statusChanged  bool
 }
 
 func (a *RunActor) planReconcileActionsLocked(
@@ -951,6 +1165,29 @@ func (a *RunActor) planReconcileActionsLocked(
 
 	// Check for PAUSING -> PAUSED before scheduling any new work.
 	if st.ManualPaused || st.Status == RunStatusPausing {
+		if finalizeMergedTracksLocked(st) {
+			res.mutated = true
+		}
+		res.reworkAdvances = collectMergeReworkAdvanceLocked(st)
+		if len(res.reworkAdvances) > 0 {
+			res.mutated = true
+		}
+		if allDAGNodesSucceeded(st) {
+			evalCtx, err := buildScopeEvalContext(st, rootPlan, nil, "")
+			if err != nil {
+				return res, err
+			}
+			outputs, err := evaluatePlanOutputsMap(rootPlan, evalCtx)
+			if err != nil {
+				return res, err
+			}
+			st.Outputs = outputs
+			st.Status = RunStatusSucceeded
+			st.ErrorMessage = ""
+			res.mutated = true
+			res.statusChanged = true
+			return res, nil
+		}
 		if !hasInFlightExecution(st) && st.Status != RunStatusPaused {
 			st.Status = RunStatusPaused
 			res.mutated = true
@@ -1340,9 +1577,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 
 	// Identify candidate-producing upstream nodes and stream any completed ones immediately.
 	candidates := collectMergeCandidateSources(st, currentPlan, modulePrefix, n)
-	if rec.EnqueuedSources == nil {
-		rec.EnqueuedSources = make(map[string]string)
-	}
+	ensureMergeCandidateTracking(rec)
 	sandboxCfg, err := extractMergeSandboxConfig(mat.Sandbox, evalCtx, currentPlan, parentPlans)
 	if err != nil {
 		return err
@@ -1370,13 +1605,16 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		if st.ManualPaused || st.Status == RunStatusPausing {
 			break
 		}
-		if curState := rec.EnqueuedSources[cand.canonAddr]; curState != "" {
+		track := mergeTrackFor(rec, cand.canonAddr, cand.epoch)
+		if track.State != protocol.MergeTrackUntracked {
 			continue
 		}
 		if cand.workBranch == "" {
 			continue
 		}
-		rec.EnqueuedSources[cand.canonAddr] = "ENQUEUING"
+		transition := protocol.LookupMergeTransition(track.State, protocol.MergeEvBeginEnqueue, true)
+		track.State = transition.NextState
+		setMergeCandidateState(rec, cand.canonAddr, track)
 		if rec.Status == node.StatusPending {
 			rec.Status = node.StatusRunning
 		}
@@ -1420,7 +1658,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	if rec.SourcesKnown && len(rec.ExpectedSources) > 0 && len(candidates) >= len(rec.ExpectedSources) {
 		allMerged := true
 		for _, cand := range candidates {
-			if rec.EnqueuedSources[cand.canonAddr] != "MERGED" {
+			if rec.MergeCandidates[cand.canonAddr].State != protocol.MergeTrackMerged {
 				allMerged = false
 				break
 			}
@@ -1433,7 +1671,338 @@ func (a *RunActor) reconcileMergeNodeLocked(
 			res.mutated = true
 		}
 	}
+
+	for source, track := range rec.MergeCandidates {
+		if track.State != protocol.MergeTrackReworkAdvancing || track.TargetSourceEpoch == 0 {
+			continue
+		}
+		res.reworkAdvances = append(res.reworkAdvances, mergeReworkAdvanceAction{
+			mergeCanonAddr: rec.CanonicalAddress,
+			sourceCanon:    source,
+			targetEpoch:    track.TargetSourceEpoch,
+			baseSHA:        track.ReworkBaseSHA,
+			basedSource:    track.ReworkBasedSource,
+			reason:         track.ReworkReason,
+		})
+	}
 	return nil
+}
+
+func mergeEventForTicketStatus(status merge.TicketStatus) protocol.MergeEvent {
+	switch status {
+	case merge.TicketStatusCompleted:
+		return protocol.MergeEvTicketCompleted
+	case merge.TicketStatusReworkRequired:
+		return protocol.MergeEvTicketReworkRequired
+	case merge.TicketStatusFailed:
+		return protocol.MergeEvTicketFailed
+	case merge.TicketStatusCancelled:
+		return protocol.MergeEvTicketCancelled
+	default:
+		return protocol.MergeEvTicketActive
+	}
+}
+
+func nonEmptyString(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
+}
+
+func mergeEventForRuntimeStatus(status string) protocol.MergeEvent {
+	switch status {
+	case string(runner.MergeStatusSucceeded):
+		return protocol.MergeEvTicketCompleted
+	case string(runner.MergeStatusReworkSource):
+		return protocol.MergeEvTicketReworkRequired
+	default:
+		return protocol.MergeEvTicketFailed
+	}
+}
+
+func applyMergeTrackTransition(
+	rec *nodeStateRecord,
+	source string,
+	sourceEpoch uint64,
+	requestID string,
+	event protocol.MergeEvent,
+	sameEpoch bool,
+) (MergeCandidateTrack, protocol.MergeTransition) {
+	track := mergeTrackFor(rec, source, sourceEpoch)
+	if track.SourceEpoch == 0 {
+		track.SourceEpoch = sourceEpoch
+	}
+	transition := protocol.LookupMergeTransition(track.State, event, sameEpoch)
+	if !sameEpoch {
+		return track, transition
+	}
+	track.State = transition.NextState
+	if requestID != "" {
+		track.RequestID = requestID
+	}
+	setMergeCandidateState(rec, source, track)
+	return track, transition
+}
+
+func applyMergeCompletedLocked(
+	st *persistedRunState,
+	rec *nodeStateRecord,
+	source string,
+	sourceEpoch uint64,
+	requestID string,
+	latestTip string,
+	mergedSHA string,
+	shared bool,
+	sameEpoch bool,
+) {
+	_, transition := applyMergeTrackTransition(
+		rec,
+		source,
+		sourceEpoch,
+		requestID,
+		protocol.MergeEvTicketCompleted,
+		sameEpoch,
+	)
+	if sameEpoch {
+		rec.ErrorMessage = ""
+	}
+	if !transition.AdvanceTargetTipSHA {
+		return
+	}
+	tip := latestTip
+	if tip == "" {
+		tip = mergedSHA
+	}
+	if tip == "" {
+		tip = strings.TrimSpace(rec.LatestTargetSHA)
+	}
+	if tip != "" {
+		rec.LatestTargetSHA = tip
+		rec.CommitSHA = tip
+	}
+	rec.ErrorMessage = ""
+	if shared {
+		rec.MergedIntoSharedBranch = true
+		if src := st.Nodes[source]; src != nil {
+			src.MergedIntoSharedBranch = true
+		}
+	}
+}
+
+func applyMergeFailedLocked(st *persistedRunState, rec *nodeStateRecord, source string, sourceEpoch uint64, requestID, errMsg string, sameEpoch bool) bool {
+	_, transition := applyMergeTrackTransition(
+		rec,
+		source,
+		sourceEpoch,
+		requestID,
+		protocol.MergeEvTicketFailed,
+		sameEpoch,
+	)
+	if !transition.FailMergeNodeAndRun {
+		return false
+	}
+	if strings.TrimSpace(errMsg) == "" {
+		errMsg = "merge candidate failed"
+	}
+	rec.Status = node.StatusFailed
+	rec.ErrorMessage = errMsg
+	st.Status = RunStatusFailed
+	st.ErrorMessage = fmt.Sprintf("merge %s failed: %s", rec.CanonicalAddress, errMsg)
+	return true
+}
+
+func applyMergeCancelledLocked(rec *nodeStateRecord, source string, sourceEpoch uint64, requestID string, sameEpoch bool) {
+	applyMergeTrackTransition(
+		rec,
+		source,
+		sourceEpoch,
+		requestID,
+		protocol.MergeEvTicketCancelled,
+		sameEpoch,
+	)
+}
+
+func applyMergeReworkLocked(
+	st *persistedRunState,
+	rec *nodeStateRecord,
+	source string,
+	sourceEpoch uint64,
+	requestID string,
+	latestTip string,
+	targetSource string,
+	reason string,
+	maxReworks int,
+	sameEpoch bool,
+) (*mergeReworkAdvanceAction, bool) {
+	track, transition := applyMergeTrackTransition(
+		rec,
+		source,
+		sourceEpoch,
+		requestID,
+		protocol.MergeEvTicketReworkRequired,
+		sameEpoch,
+	)
+	if !transition.RequestSourceAdvance {
+		return nil, false
+	}
+	if transition.IncrementReworkCount {
+		if rec.ReworkCounts == nil {
+			rec.ReworkCounts = make(map[string]int)
+		}
+		rec.ReworkCounts[source]++
+		if rec.ReworkCounts[source] > maxReworks {
+			_, failedTransition := applyMergeTrackTransition(
+				rec,
+				source,
+				sourceEpoch,
+				requestID,
+				protocol.MergeEvTicketFailed,
+				true,
+			)
+			if failedTransition.FailMergeNodeAndRun {
+				rec.Status = node.StatusFailed
+				rec.ErrorMessage = fmt.Sprintf("merge rework for %s exceeded max_reworks (%d)", source, maxReworks)
+				st.Status = RunStatusFailed
+				st.ErrorMessage = rec.ErrorMessage
+			}
+			return nil, true
+		}
+		track.TargetSourceEpoch = sourceEpoch + 1
+		track.ReworkBaseSHA = strings.TrimSpace(latestTip)
+		track.ReworkBasedSource = strings.TrimSpace(targetSource)
+		track.ReworkReason = strings.TrimSpace(reason)
+		setMergeCandidateState(rec, source, track)
+	} else {
+		if track.TargetSourceEpoch == 0 {
+			track.TargetSourceEpoch = sourceEpoch + 1
+		}
+		if track.ReworkBaseSHA == "" {
+			track.ReworkBaseSHA = strings.TrimSpace(rec.LatestTargetSHA)
+		}
+		if track.ReworkBasedSource == "" {
+			track.ReworkBasedSource = strings.TrimSpace(rec.TargetBranch)
+		}
+		if track.ReworkReason == "" {
+			track.ReworkReason = strings.TrimSpace(reason)
+		}
+		setMergeCandidateState(rec, source, track)
+	}
+	rec.ErrorMessage = ""
+	return &mergeReworkAdvanceAction{
+		mergeCanonAddr: rec.CanonicalAddress,
+		sourceCanon:    source,
+		targetEpoch:    track.TargetSourceEpoch,
+		baseSHA:        track.ReworkBaseSHA,
+		basedSource:    track.ReworkBasedSource,
+		reason:         track.ReworkReason,
+	}, false
+}
+
+func finalizeMergedTracksLocked(st *persistedRunState) bool {
+	mutated := false
+	for _, rec := range st.Nodes {
+		if rec == nil || rec.Kind != "merge" || !rec.SourcesKnown || len(rec.ExpectedSources) == 0 {
+			continue
+		}
+		ensureMergeCandidateTracking(rec)
+		merged := 0
+		active := false
+		for _, track := range rec.MergeCandidates {
+			switch track.State {
+			case protocol.MergeTrackMerged:
+				merged++
+			case protocol.MergeTrackEnqueuing, protocol.MergeTrackEnqueued, protocol.MergeTrackReworkAdvancing:
+				active = true
+			}
+		}
+		if merged >= len(rec.ExpectedSources) && !active && rec.Status != node.StatusSucceeded {
+			rec.Status = node.StatusSucceeded
+			if rec.CommitSHA == "" {
+				rec.CommitSHA = rec.LatestTargetSHA
+			}
+			mutated = true
+		}
+	}
+	return mutated
+}
+
+func collectMergeReworkAdvanceLocked(st *persistedRunState) []mergeReworkAdvanceAction {
+	var actions []mergeReworkAdvanceAction
+	for _, rec := range st.Nodes {
+		if rec == nil || rec.Kind != "merge" {
+			continue
+		}
+		ensureMergeCandidateTracking(rec)
+		for source, track := range rec.MergeCandidates {
+			if track.State != protocol.MergeTrackReworkAdvancing || track.TargetSourceEpoch == 0 {
+				continue
+			}
+			actions = append(actions, mergeReworkAdvanceAction{
+				mergeCanonAddr: rec.CanonicalAddress,
+				sourceCanon:    source,
+				targetEpoch:    track.TargetSourceEpoch,
+				baseSHA:        track.ReworkBaseSHA,
+				basedSource:    track.ReworkBasedSource,
+				reason:         track.ReworkReason,
+			})
+		}
+	}
+	return actions
+}
+
+func applyMergeSourceEpochAdvancedLocked(
+	st *persistedRunState,
+	mergeAddr string,
+	source string,
+	targetEpoch uint64,
+	reportedEpoch uint64,
+) bool {
+	if reportedEpoch < targetEpoch {
+		return false
+	}
+	mergeRec := st.Nodes[mergeAddr]
+	srcRec := st.Nodes[source]
+	if mergeRec == nil || srcRec == nil {
+		return false
+	}
+	ensureMergeCandidateTracking(mergeRec)
+	track, ok := mergeRec.MergeCandidates[source]
+	if !ok || track.State != protocol.MergeTrackReworkAdvancing {
+		return false
+	}
+	transition := protocol.LookupMergeTransition(track.State, protocol.MergeEvSourceEpochAdvanced, true)
+	if !transition.AllowSourceDispatch {
+		return false
+	}
+	track.State = transition.NextState
+	setMergeCandidateState(mergeRec, source, track)
+
+	if reportedEpoch > srcRec.CurrentEpoch {
+		srcRec.CurrentEpoch = reportedEpoch
+	}
+	if srcRec.CurrentEpoch < targetEpoch {
+		srcRec.CurrentEpoch = targetEpoch
+	}
+	srcRec.Status = node.StatusPending
+	if track.ReworkBasedSource != "" {
+		srcRec.BasedSource = track.ReworkBasedSource
+	}
+	if track.ReworkBaseSHA != "" {
+		srcRec.BaseSHA = track.ReworkBaseSHA
+	}
+	srcRec.Result = nil
+	srcRec.Artifacts = nil
+	srcRec.CommitSHA = ""
+	srcRec.ErrorMessage = ""
+	if srcRec.ParentDynamicAddr != "" {
+		if dyn := st.Nodes[srcRec.ParentDynamicAddr]; dyn != nil {
+			updateDynamicAggregateStatus(st, dyn)
+		}
+	}
+	return true
 }
 
 // resolveWorkerBasePair resolves the (BasedSource, BaseSHA) dispatch pair as a single unit.
@@ -1868,13 +2437,6 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 		return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "notification is nil"}, nil
 	}
 
-	var advanceSource *struct {
-		canonAddr string
-		req       *node.AdvanceForReworkReq
-	}
-	var shouldReconcile bool
-	var statusChanged bool
-
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
 	if err != nil {
@@ -1884,6 +2446,10 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	if !exists {
 		a.mu.Unlock()
 		return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if st.Status == RunStatusDeleted {
+		a.mu.Unlock()
+		return &OnMergeCandidateResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
 	}
 
 	loaded, err := a.ensureArchiveLoadedNoLockHint(&st)
@@ -1914,161 +2480,175 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	srcRec := st.Nodes[notice.SourceNodeAddr]
 	if notice.SourceEpoch > 0 && srcRec != nil && srcRec.CurrentEpoch > notice.SourceEpoch {
 		a.mu.Unlock()
+		accepted := notice.Result.Status == runner.MergeStatusReworkSource
+		return &OnMergeCandidateResultResp{Accepted: accepted, IgnoredStale: true, RunStatus: st.Status}, nil
+	}
+
+	repoURL := mRec.RepoURL
+	targetBranch := nonEmptyString(mRec.TargetBranch, notice.TargetBranch)
+	sharedTarget := mRec.SharedTargetBranch || notice.SharedTargetBranch || notice.MergedIntoSharedBranch
+	a.mu.Unlock()
+
+	authoritativeTip := ""
+	if notice.Result.Status == runner.MergeStatusSucceeded && !sharedTarget && repoURL != "" && targetBranch != "" {
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		if mergeState, stateErr := a.opts.MergeController.GetMergeState(stepCtx, repoURL, targetBranch); stateErr == nil && mergeState != nil {
+			authoritativeTip = strings.TrimSpace(mergeState.LatestTargetSHA)
+		}
+		cancelStep()
+	}
+
+	a.mu.Lock()
+	st, exists, err = a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	if !exists {
+		a.mu.Unlock()
+		return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if st.Status == RunStatusDeleted {
+		a.mu.Unlock()
 		return &OnMergeCandidateResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
+	}
+	if loaded == nil {
+		loaded, err = a.ensureArchiveLoadedNoLockHint(&st)
+		if err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+	}
+	mRec = st.Nodes[notice.MergeNodeAddr]
+	srcRec = st.Nodes[notice.SourceNodeAddr]
+	if mRec == nil {
+		a.mu.Unlock()
+		return &OnMergeCandidateResultResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "merge node not found"}, nil
+	}
+	if notice.MergeEpoch > 0 && mRec.MergeEpoch > notice.MergeEpoch {
+		a.mu.Unlock()
+		return &OnMergeCandidateResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
+	}
+	if notice.SourceEpoch > 0 && srcRec != nil && srcRec.CurrentEpoch > notice.SourceEpoch {
+		accepted := notice.Result.Status == runner.MergeStatusReworkSource
+		a.mu.Unlock()
+		return &OnMergeCandidateResultResp{Accepted: accepted, IgnoredStale: true, RunStatus: st.Status}, nil
 	}
 
 	prevStatus := st.Status
-	// Non-rework outcomes keep the pre-slice metadata behaviour verbatim: Result.TargetBranch wins
-	// byte-for-byte, otherwise notice.TargetBranch, and LatestTargetSHA is written as supplied.
-	// Stage the values without touching any record: a branch that cannot resolve its outcome must
-	// return an error with the persisted state byte-identical.
-	noticeBranchRaw := notice.Result.TargetBranch
-	if noticeBranchRaw == "" {
-		noticeBranchRaw = notice.TargetBranch
+	track := lookupMergeTrack(mRec, notice.SourceNodeAddr, notice.SourceEpoch)
+	sameEpoch := track.SourceEpoch == 0 || notice.SourceEpoch >= track.SourceEpoch
+	rawNoticeBranch := notice.Result.TargetBranch
+	if rawNoticeBranch == "" {
+		rawNoticeBranch = notice.TargetBranch
 	}
-	noticeLatestSHARaw := notice.Result.LatestTargetSHA
-	// Rework resolution normalises its inputs: a whitespace-only value counts as absent, so a
-	// whitespace-only Result.TargetBranch falls through to notice.TargetBranch.
-	noticeBranch := strings.TrimSpace(notice.Result.TargetBranch)
-	if noticeBranch == "" {
-		noticeBranch = strings.TrimSpace(notice.TargetBranch)
-	}
-	noticeLatestSHA := strings.TrimSpace(noticeLatestSHARaw)
-	applyNoticeMetadata := func(targetBranch, latestSHA string) {
-		if mRec.EnqueuedSources == nil {
-			mRec.EnqueuedSources = make(map[string]string)
-		}
-		if latestSHA != "" {
-			mRec.LatestTargetSHA = latestSHA
-		}
-		if targetBranch != "" {
-			mRec.TargetBranch = targetBranch
-			mRec.WorkBranch = targetBranch
-		}
+	rawNoticeLatest := notice.Result.LatestTargetSHA
+	trimmedNoticeBranch := strings.TrimSpace(notice.Result.TargetBranch)
+	if trimmedNoticeBranch == "" {
+		trimmedNoticeBranch = strings.TrimSpace(notice.TargetBranch)
 	}
 
-	switch notice.Result.Status {
-	case runner.MergeStatusSucceeded:
-		applyNoticeMetadata(noticeBranchRaw, noticeLatestSHARaw)
-		mRec.EnqueuedSources[notice.SourceNodeAddr] = "MERGED"
-		if notice.Result.MergedCommitSHA != "" {
-			mRec.CommitSHA = notice.Result.MergedCommitSHA
-		} else if notice.Result.LatestTargetSHA != "" {
-			mRec.CommitSHA = notice.Result.LatestTargetSHA
-		}
-		if notice.SharedTargetBranch || notice.MergedIntoSharedBranch {
-			mRec.MergedIntoSharedBranch = true
-			if srcRec != nil {
-				srcRec.MergedIntoSharedBranch = true
+	var advanceAction *mergeReworkAdvanceAction
+	shouldReconcile := false
+	duplicate := false
+	switch mergeEventForRuntimeStatus(string(notice.Result.Status)) {
+	case protocol.MergeEvTicketCompleted:
+		if sameEpoch {
+			duplicate = protocol.LookupMergeTransition(track.State, protocol.MergeEvTicketCompleted, true).Verdict == protocol.AckDuplicateNoOp
+			if rawNoticeBranch != "" {
+				mRec.TargetBranch = rawNoticeBranch
+				mRec.WorkBranch = rawNoticeBranch
 			}
+			completedTip := authoritativeTip
+			if completedTip == "" {
+				completedTip = rawNoticeLatest
+			}
+			applyMergeCompletedLocked(
+				&st,
+				mRec,
+				notice.SourceNodeAddr,
+				notice.SourceEpoch,
+				notice.RequestID,
+				completedTip,
+				notice.Result.MergedCommitSHA,
+				sharedTarget,
+				sameEpoch,
+			)
+			shouldReconcile = true
 		}
-		shouldReconcile = true
-
-	case runner.MergeStatusReworkSource:
-		// Stage: read the notification and the persisted record only.
-		newBaseSHA := noticeLatestSHA
+	case protocol.MergeEvTicketReworkRequired:
+		newBaseSHA := strings.TrimSpace(rawNoticeLatest)
 		if newBaseSHA == "" {
 			newBaseSHA = strings.TrimSpace(mRec.LatestTargetSHA)
 		}
 		if newBaseSHA == "" {
 			newBaseSHA = strings.TrimSpace(mRec.BaseSHA)
 		}
-		// Notification-supplied branch wins, then the persisted one; both are trimmed so a
-		// whitespace-only value counts as absent.
-		targetBranch := noticeBranch
-		if targetBranch == "" {
-			targetBranch = strings.TrimSpace(mRec.TargetBranch)
+		targetSource := trimmedNoticeBranch
+		if targetSource == "" {
+			targetSource = strings.TrimSpace(mRec.TargetBranch)
 		}
-		reason := notice.Result.FailureReport
-		if reason == "" {
-			reason = notice.ErrorMessage
-		}
-
 		maxReworks := lookupMergeMaxReworks(loaded.Plan, notice.MergeNodeAddr)
-		var reworkCount int
+		prospective := protocol.LookupMergeTransition(track.State, protocol.MergeEvTicketReworkRequired, sameEpoch)
+		duplicate = prospective.Verdict == protocol.AckDuplicateNoOp
+		reworkCount := 0
 		if mRec.ReworkCounts != nil {
 			reworkCount = mRec.ReworkCounts[notice.SourceNodeAddr]
 		}
-		// Verdict before any derivation: an exhausted rework never derives or writes a fallback
-		// target, it only records the notification metadata and fails the merge as it always did.
-		if reworkCount+1 > maxReworks {
-			// Exhaustion keeps the baseline metadata behaviour (notification-supplied values verbatim)
-			// but never derives or writes a fallback target.
-			applyNoticeMetadata(noticeBranchRaw, noticeLatestSHARaw)
-			if mRec.ReworkCounts == nil {
-				mRec.ReworkCounts = make(map[string]int)
-			}
-			mRec.ReworkCounts[notice.SourceNodeAddr]++
-			mRec.Status = node.StatusFailed
-			mRec.ErrorMessage = fmt.Sprintf("merge rework for %s exceeded max_reworks (%d)", notice.SourceNodeAddr, maxReworks)
-			st.Status = RunStatusFailed
-			st.ErrorMessage = mRec.ErrorMessage
-			break
-		}
-
-		// Derive the fallback only for an allowed rework; a failure returns before the apply block.
-		derivedTarget := false
-		if targetBranch == "" && newBaseSHA != "" {
+		exhaustedBeforeResolution := prospective.IncrementReworkCount && reworkCount+1 > maxReworks
+		if !exhaustedBeforeResolution && targetSource == "" && newBaseSHA != "" {
 			derived, _, derr := merge.EffectiveTargetBranch(st.RunID, notice.MergeNodeAddr, nil)
 			if derr != nil {
 				a.mu.Unlock()
 				return nil, derr
 			}
-			targetBranch = derived
-			derivedTarget = true
+			targetSource = derived
 		}
-
-		applyNoticeMetadata(noticeBranch, noticeLatestSHA)
-		if mRec.ReworkCounts == nil {
-			mRec.ReworkCounts = make(map[string]int)
+		if targetSource != "" {
+			mRec.TargetBranch = targetSource
+			mRec.WorkBranch = targetSource
 		}
-		mRec.ReworkCounts[notice.SourceNodeAddr]++
-		delete(mRec.EnqueuedSources, notice.SourceNodeAddr)
-		if derivedTarget {
-			mRec.TargetBranch = targetBranch
-			mRec.WorkBranch = targetBranch
-		}
-		if srcRec != nil {
-			srcRec.Status = node.StatusPending
-			srcRec.BasedSource = targetBranch
-			srcRec.BaseSHA = newBaseSHA
-			srcRec.Result = nil
-			srcRec.Artifacts = nil
-			srcRec.CommitSHA = ""
-			if srcRec.ParentDynamicAddr != "" {
-				if dyn := st.Nodes[srcRec.ParentDynamicAddr]; dyn != nil {
-					updateDynamicAggregateStatus(&st, dyn)
-				}
+		reason := nonEmptyString(notice.Result.FailureReport, notice.ErrorMessage, "merge source requires rework")
+		var exhausted bool
+		advanceAction, exhausted = applyMergeReworkLocked(
+			&st,
+			mRec,
+			notice.SourceNodeAddr,
+			notice.SourceEpoch,
+			notice.RequestID,
+			newBaseSHA,
+			targetSource,
+			reason,
+			maxReworks,
+			sameEpoch,
+		)
+		if exhausted {
+			if rawNoticeBranch != "" {
+				mRec.TargetBranch = rawNoticeBranch
+				mRec.WorkBranch = rawNoticeBranch
 			}
+			if rawNoticeLatest != "" {
+				mRec.LatestTargetSHA = rawNoticeLatest
+			}
+		} else if trimmed := strings.TrimSpace(rawNoticeLatest); trimmed != "" {
+			mRec.LatestTargetSHA = trimmed
 		}
-		advanceSource = &struct {
-			canonAddr string
-			req       *node.AdvanceForReworkReq
-		}{
-			canonAddr: notice.SourceNodeAddr,
-			req: &node.AdvanceForReworkReq{
-				BaseSHA:     newBaseSHA,
-				BasedSource: targetBranch,
-				Reason:      reason,
-			},
-		}
-		shouldReconcile = !st.ManualPaused
-
+		shouldReconcile = !exhausted && !st.ManualPaused
 	default:
-		applyNoticeMetadata(noticeBranchRaw, noticeLatestSHARaw)
-		errMsg := notice.ErrorMessage
-		if errMsg == "" {
-			errMsg = notice.Result.FailureReport
+		duplicate = protocol.LookupMergeTransition(track.State, protocol.MergeEvTicketFailed, sameEpoch).Verdict == protocol.AckDuplicateNoOp
+		if rawNoticeBranch != "" {
+			mRec.TargetBranch = rawNoticeBranch
+			mRec.WorkBranch = rawNoticeBranch
 		}
-		mRec.Status = node.StatusFailed
-		mRec.ErrorMessage = errMsg
-		st.Status = RunStatusFailed
-		st.ErrorMessage = fmt.Sprintf("merge %s failed: %s", notice.MergeNodeAddr, errMsg)
+		if rawNoticeLatest != "" {
+			mRec.LatestTargetSHA = rawNoticeLatest
+		}
+		errMsg := nonEmptyString(notice.ErrorMessage, notice.Result.FailureReport, "merge candidate failed")
+		_ = applyMergeFailedLocked(&st, mRec, notice.SourceNodeAddr, notice.SourceEpoch, notice.RequestID, errMsg, sameEpoch)
 	}
+	finalizeMergedTracksLocked(&st)
 
-	if st.Status != prevStatus {
-		statusChanged = true
-	}
+	statusChanged := st.Status != prevStatus
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -2082,20 +2662,46 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 	}
 
-	if advanceSource != nil {
-		resp, aErr := a.opts.NodeController.AdvanceForRework(ctx, st.RunID, advanceSource.canonAddr, advanceSource.req)
+	if a.opts.ClientProvider != nil {
+		if !isTerminalRunStatus(st.Status) && st.Status != RunStatusDeleted {
+			if a.opts.ReminderScheduler != nil && a.ID() != "" {
+				_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
+					ctx,
+					RunActorType,
+					a.ID(),
+					a.opts.ReconcileReminder,
+					protocol.DefaultRelayWakeDelay,
+					a.opts.ReconcileInterval,
+				)
+			}
+		}
+		return &OnMergeCandidateResultResp{Accepted: true, Duplicate: duplicate, RunStatus: st.Status}, nil
+	}
+
+	if advanceAction != nil {
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, advanceAction.sourceCanon, &node.AdvanceForReworkReq{
+			BaseSHA:       advanceAction.baseSHA,
+			BasedSource:   advanceAction.basedSource,
+			Reason:        advanceAction.reason,
+			ExpectedEpoch: advanceAction.targetEpoch,
+		})
+		cancelStep()
 		if aErr == nil && resp != nil {
-			a.updateNodeEpochFromRPC(ctx, advanceSource.canonAddr, resp.Epoch, node.StatusPending)
+			a.mu.Lock()
+			cur, ok, loadErr := a.loadStateLocked(ctx)
+			if loadErr == nil && ok && applyMergeSourceEpochAdvancedLocked(&cur, advanceAction.mergeCanonAddr, advanceAction.sourceCanon, advanceAction.targetEpoch, resp.Epoch) {
+				_ = a.saveStateLocked(ctx, cur)
+				st = cur
+			}
+			a.mu.Unlock()
 		}
 	}
 
 	if shouldReconcile {
 		_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "merge_result"})
 	}
-	return &OnMergeCandidateResultResp{
-		Accepted:  true,
-		RunStatus: st.Status,
-	}, nil
+	return &OnMergeCandidateResultResp{Accepted: true, Duplicate: duplicate, RunStatus: st.Status}, nil
 }
 
 // PauseRun handles mode="planned" (PAUSING until active workers finish) and mode="immediate" (abort active workers).
@@ -2182,6 +2788,7 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 					for src, status := range mRec.EnqueuedSources {
 						if status != "MERGED" {
 							delete(mRec.EnqueuedSources, src)
+							delete(mRec.MergeCandidates, src)
 						}
 					}
 					_ = a.saveStateLocked(ctx, cur)
@@ -3304,8 +3911,10 @@ func hasInFlightExecution(st *persistedRunState) bool {
 				return true
 			}
 		case "merge":
-			for _, v := range rec.EnqueuedSources {
-				if v == "ENQUEUING" || v == "ENQUEUED" {
+			ensureMergeCandidateTracking(rec)
+			for _, track := range rec.MergeCandidates {
+				switch track.State {
+				case protocol.MergeTrackEnqueuing, protocol.MergeTrackEnqueued, protocol.MergeTrackReworkAdvancing:
 					return true
 				}
 			}
@@ -3504,6 +4113,8 @@ func resetMergeRecordForCascade(rec *nodeStateRecord) {
 	rec.ExpectedSources = nil
 	rec.SourcesKnown = false
 	rec.EnqueuedSources = make(map[string]string)
+	rec.MergeCandidates = make(map[string]MergeCandidateTrack)
+	rec.ReworkCounts = nil
 	rec.ErrorMessage = ""
 }
 

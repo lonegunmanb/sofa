@@ -517,6 +517,45 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 		return nil, err
 	}
 
+	if req.ExpectedEpoch > 0 && state.CurrentEpoch >= req.ExpectedEpoch {
+		changed := false
+		if state.CurrentEpoch == req.ExpectedEpoch && state.Status == StatusPending {
+			if state.Dispatch == nil {
+				state.Dispatch = &DispatchSpec{
+					RunID:    state.RunID,
+					NodeAddr: state.NodeAddr,
+				}
+			}
+			baseChanged := false
+			if sha := strings.TrimSpace(req.BaseSHA); sha != "" && sha != state.Dispatch.BaseSHA {
+				state.Dispatch.BaseSHA = sha
+				baseChanged = true
+				changed = true
+			}
+			if src := strings.TrimSpace(req.BasedSource); src != "" && src != state.Dispatch.BasedSource {
+				state.Dispatch.BasedSource = src
+				baseChanged = true
+				changed = true
+			}
+			if req.ClearCheckpoints || baseChanged {
+				state.Checkpoints = nil
+				state.QCLedgerSnapshot = nil
+			}
+		}
+		if changed {
+			if err := a.saveStateLocked(ctx, state); err != nil {
+				a.mu.Unlock()
+				return nil, err
+			}
+		}
+		resp := &AdvanceForReworkResp{
+			Epoch:  state.CurrentEpoch,
+			Status: state.Status,
+		}
+		a.mu.Unlock()
+		return resp, nil
+	}
+
 	prevEpoch := state.CurrentEpoch
 	if state.Status == StatusRunning && state.WorkerAppID != "" {
 		needAbort = true

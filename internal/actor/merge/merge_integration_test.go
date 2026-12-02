@@ -158,11 +158,11 @@ func (n *recordingRunMergeNotifier) RegisterManagedBranch(_ context.Context, req
 	return nil
 }
 
-func (n *recordingRunMergeNotifier) OnMergeCandidateResult(_ context.Context, notice merge.MergeCandidateNotification) error {
+func (n *recordingRunMergeNotifier) OnMergeCandidateResult(_ context.Context, notice merge.MergeCandidateNotification) (*merge.MergeAckResult, error) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 	n.notifications = append(n.notifications, notice)
-	return nil
+	return &merge.MergeAckResult{Accepted: true}, nil
 }
 
 func (n *recordingRunMergeNotifier) Notifications() []merge.MergeCandidateNotification {
