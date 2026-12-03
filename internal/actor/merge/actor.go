@@ -31,7 +31,6 @@ const mergeStateKey = "merge_actor_v1"
 type persistedMergeState struct {
 	RepoURL                 string                       `json:"repo_url,omitempty"`
 	TargetBranch            string                       `json:"target_branch,omitempty"`
-	SharedTargetBranch      bool                         `json:"shared_target_branch,omitempty"`
 	LatestTargetSHA         string                       `json:"latest_target_sha,omitempty"`
 	LatestTargetEpoch       uint64                       `json:"latest_target_epoch,omitempty"`
 	InFlight                *CandidateTicket             `json:"in_flight,omitempty"`
@@ -188,7 +187,7 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 		return nil, fmt.Errorf("merge: invalid candidate_branch: %w", err)
 	}
 
-	targetBranch, shared, err := EffectiveTargetBranch(runID, mergeAddr, req.TargetBranch)
+	targetBranch, err := EffectiveTargetBranch(runID, mergeAddr)
 	if err != nil {
 		return nil, err
 	}
@@ -210,12 +209,6 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 		return nil, errors.New("merge: token_ref and ssh_key_ref are mutually exclusive")
 	}
 
-	var explicitPtr *string
-	if shared {
-		b := targetBranch
-		explicitPtr = &b
-	}
-
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
 	if err != nil {
@@ -234,24 +227,22 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 
 	now := a.clock()
 	ticket := CandidateTicket{
-		RequestID:          uuid.NewString(),
-		RunID:              runID,
-		MergeNodeAddr:      mergeAddr,
-		MergeEpoch:         mergeEpoch,
-		SourceNodeAddr:     sourceAddr,
-		SourceEpoch:        req.SourceEpoch,
-		RepoURL:            repoURL,
-		BasedSource:        strings.TrimSpace(req.BasedSource),
-		BaseSHA:            strings.TrimSpace(req.BaseSHA),
-		TargetBranch:       targetBranch,
-		ExplicitTarget:     explicitPtr,
-		SharedTargetBranch: shared,
-		CandidateBranch:    cleanCandidate,
-		Namespace:          strings.TrimSpace(req.Namespace),
-		RunOverrides:       maps.Clone(req.RunOverrides),
-		RequiredEnvKeys:    slices.Clone(req.RequiredEnvKeys),
-		TokenRef:           tokenRef,
-		SSHKeyRef:          sshKeyRef,
+		RequestID:       uuid.NewString(),
+		RunID:           runID,
+		MergeNodeAddr:   mergeAddr,
+		MergeEpoch:      mergeEpoch,
+		SourceNodeAddr:  sourceAddr,
+		SourceEpoch:     req.SourceEpoch,
+		RepoURL:         repoURL,
+		BasedSource:     strings.TrimSpace(req.BasedSource),
+		BaseSHA:         strings.TrimSpace(req.BaseSHA),
+		TargetBranch:    targetBranch,
+		CandidateBranch: cleanCandidate,
+		Namespace:       strings.TrimSpace(req.Namespace),
+		RunOverrides:    maps.Clone(req.RunOverrides),
+		RequiredEnvKeys: slices.Clone(req.RequiredEnvKeys),
+		TokenRef:        tokenRef,
+		SSHKeyRef:       sshKeyRef,
 		Auth: git.AuthConfig{
 			TokenRef:  cloneStrPtr(tokenRef),
 			SSHKeyRef: cloneStrPtr(sshKeyRef),
@@ -273,9 +264,8 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 	}
 	if state.TargetBranch == "" {
 		state.TargetBranch = targetBranch
-		state.SharedTargetBranch = shared
 	}
-	if !shared && req.BranchPreRegistered {
+	if req.BranchPreRegistered {
 		state.RegisteredMergeBranches[branchRegKey(runID, mergeAddr, mergeEpoch)] = true
 	}
 	state.Queue = append(state.Queue, ticket)
@@ -362,19 +352,17 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 			res.LatestTargetSHA = state.LatestTargetSHA
 		}
 		notice = &MergeCandidateNotification{
-			RequestID:              ticket.RequestID,
-			RunID:                  ticket.RunID,
-			MergeNodeAddr:          ticket.MergeNodeAddr,
-			MergeEpoch:             ticket.MergeEpoch,
-			SourceNodeAddr:         ticket.SourceNodeAddr,
-			SourceEpoch:            ticket.SourceEpoch,
-			CandidateBranch:        ticket.CandidateBranch,
-			TargetBranch:           nonEmpty(res.TargetBranch, ticket.TargetBranch),
-			SharedTargetBranch:     ticket.SharedTargetBranch,
-			MergedIntoSharedBranch: false,
-			Result:                 res,
-			ErrorMessage:           ticket.ErrorMessage,
-			OccurredAt:             now,
+			RequestID:       ticket.RequestID,
+			RunID:           ticket.RunID,
+			MergeNodeAddr:   ticket.MergeNodeAddr,
+			MergeEpoch:      ticket.MergeEpoch,
+			SourceNodeAddr:  ticket.SourceNodeAddr,
+			SourceEpoch:     ticket.SourceEpoch,
+			CandidateBranch: ticket.CandidateBranch,
+			TargetBranch:    nonEmpty(res.TargetBranch, ticket.TargetBranch),
+			Result:          res,
+			ErrorMessage:    ticket.ErrorMessage,
+			OccurredAt:      now,
 		}
 
 	case report.Result.Status == runner.MergeStatusSucceeded:
@@ -398,18 +386,16 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 			res.LatestTargetSHA = state.LatestTargetSHA
 		}
 		notice = &MergeCandidateNotification{
-			RequestID:              ticket.RequestID,
-			RunID:                  ticket.RunID,
-			MergeNodeAddr:          ticket.MergeNodeAddr,
-			MergeEpoch:             ticket.MergeEpoch,
-			SourceNodeAddr:         ticket.SourceNodeAddr,
-			SourceEpoch:            ticket.SourceEpoch,
-			CandidateBranch:        ticket.CandidateBranch,
-			TargetBranch:           nonEmpty(res.TargetBranch, ticket.TargetBranch),
-			SharedTargetBranch:     ticket.SharedTargetBranch,
-			MergedIntoSharedBranch: ticket.SharedTargetBranch,
-			Result:                 res,
-			OccurredAt:             now,
+			RequestID:       ticket.RequestID,
+			RunID:           ticket.RunID,
+			MergeNodeAddr:   ticket.MergeNodeAddr,
+			MergeEpoch:      ticket.MergeEpoch,
+			SourceNodeAddr:  ticket.SourceNodeAddr,
+			SourceEpoch:     ticket.SourceEpoch,
+			CandidateBranch: ticket.CandidateBranch,
+			TargetBranch:    nonEmpty(res.TargetBranch, ticket.TargetBranch),
+			Result:          res,
+			OccurredAt:      now,
 		}
 
 	case report.Result.Status == runner.MergeStatusReworkSource:
@@ -431,19 +417,17 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 			res.LatestTargetSHA = state.LatestTargetSHA
 		}
 		notice = &MergeCandidateNotification{
-			RequestID:              ticket.RequestID,
-			RunID:                  ticket.RunID,
-			MergeNodeAddr:          ticket.MergeNodeAddr,
-			MergeEpoch:             ticket.MergeEpoch,
-			SourceNodeAddr:         ticket.SourceNodeAddr,
-			SourceEpoch:            ticket.SourceEpoch,
-			CandidateBranch:        ticket.CandidateBranch,
-			TargetBranch:           nonEmpty(res.TargetBranch, ticket.TargetBranch),
-			SharedTargetBranch:     ticket.SharedTargetBranch,
-			MergedIntoSharedBranch: false,
-			Result:                 res,
-			ErrorMessage:           report.Result.FailureReport,
-			OccurredAt:             now,
+			RequestID:       ticket.RequestID,
+			RunID:           ticket.RunID,
+			MergeNodeAddr:   ticket.MergeNodeAddr,
+			MergeEpoch:      ticket.MergeEpoch,
+			SourceNodeAddr:  ticket.SourceNodeAddr,
+			SourceEpoch:     ticket.SourceEpoch,
+			CandidateBranch: ticket.CandidateBranch,
+			TargetBranch:    nonEmpty(res.TargetBranch, ticket.TargetBranch),
+			Result:          res,
+			ErrorMessage:    report.Result.FailureReport,
+			OccurredAt:      now,
 		}
 
 	default:
@@ -459,19 +443,17 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 			res.LatestTargetSHA = state.LatestTargetSHA
 		}
 		notice = &MergeCandidateNotification{
-			RequestID:              ticket.RequestID,
-			RunID:                  ticket.RunID,
-			MergeNodeAddr:          ticket.MergeNodeAddr,
-			MergeEpoch:             ticket.MergeEpoch,
-			SourceNodeAddr:         ticket.SourceNodeAddr,
-			SourceEpoch:            ticket.SourceEpoch,
-			CandidateBranch:        ticket.CandidateBranch,
-			TargetBranch:           nonEmpty(res.TargetBranch, ticket.TargetBranch),
-			SharedTargetBranch:     ticket.SharedTargetBranch,
-			MergedIntoSharedBranch: false,
-			Result:                 res,
-			ErrorMessage:           ticket.ErrorMessage,
-			OccurredAt:             now,
+			RequestID:       ticket.RequestID,
+			RunID:           ticket.RunID,
+			MergeNodeAddr:   ticket.MergeNodeAddr,
+			MergeEpoch:      ticket.MergeEpoch,
+			SourceNodeAddr:  ticket.SourceNodeAddr,
+			SourceEpoch:     ticket.SourceEpoch,
+			CandidateBranch: ticket.CandidateBranch,
+			TargetBranch:    nonEmpty(res.TargetBranch, ticket.TargetBranch),
+			Result:          res,
+			ErrorMessage:    ticket.ErrorMessage,
+			OccurredAt:      now,
 		}
 	}
 
@@ -846,13 +828,12 @@ func (a *MergeActor) GetState(ctx context.Context, _ *GetMergeStateReq) (*GetMer
 		inFlight = &cp
 	}
 	return &GetMergeStateResp{
-		RepoURL:            state.RepoURL,
-		TargetBranch:       state.TargetBranch,
-		SharedTargetBranch: state.SharedTargetBranch,
-		LatestTargetSHA:    state.LatestTargetSHA,
-		InFlight:           inFlight,
-		Queue:              cloneCandidateTickets(state.Queue),
-		History:            cloneCandidateTickets(state.History),
+		RepoURL:         state.RepoURL,
+		TargetBranch:    state.TargetBranch,
+		LatestTargetSHA: state.LatestTargetSHA,
+		InFlight:        inFlight,
+		Queue:           cloneCandidateTickets(state.Queue),
+		History:         cloneCandidateTickets(state.History),
 	}, nil
 }
 
@@ -894,7 +875,7 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 
 		ticket := cloneCandidateTicket(state.Queue[0])
 		regKey := branchRegKey(ticket.RunID, ticket.MergeNodeAddr, ticket.MergeEpoch)
-		needRegisterBranch := !ticket.SharedTargetBranch && !state.RegisteredMergeBranches[regKey]
+		needRegisterBranch := !state.RegisteredMergeBranches[regKey]
 		latestSHA := state.LatestTargetSHA
 		latestEpoch := state.LatestTargetEpoch
 		actorID := a.effectiveActorID()
@@ -936,7 +917,8 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 			resolvedEnv = maps.Clone(resResp.Values)
 		}
 
-		// Step 2: Register KindMergeBranch in RunActor ledger BEFORE dispatching default Run-exclusive merges.
+		// Step 2: Register KindMergeBranch in the RunActor ledger BEFORE dispatching. Every merge
+		// node targets the Run-exclusive managed branch, so registration is unconditional.
 		if needRegisterBranch && notifier != nil {
 			pinBase := strings.TrimSpace(ticket.BaseSHA)
 			if pinBase == "" && (latestEpoch == 0 || latestEpoch == ticket.MergeEpoch) {
@@ -1057,17 +1039,16 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 				committed.UpdatedAt = a.clock()
 				st.History = append(st.History, committed)
 				failedNotice = &MergeCandidateNotification{
-					RequestID:          committed.RequestID,
-					RunID:              committed.RunID,
-					MergeNodeAddr:      committed.MergeNodeAddr,
-					MergeEpoch:         committed.MergeEpoch,
-					SourceNodeAddr:     committed.SourceNodeAddr,
-					SourceEpoch:        committed.SourceEpoch,
-					CandidateBranch:    committed.CandidateBranch,
-					TargetBranch:       committed.TargetBranch,
-					SharedTargetBranch: committed.SharedTargetBranch,
-					ErrorMessage:       "merge: worker dispatcher unavailable",
-					OccurredAt:         a.clock(),
+					RequestID:       committed.RequestID,
+					RunID:           committed.RunID,
+					MergeNodeAddr:   committed.MergeNodeAddr,
+					MergeEpoch:      committed.MergeEpoch,
+					SourceNodeAddr:  committed.SourceNodeAddr,
+					SourceEpoch:     committed.SourceEpoch,
+					CandidateBranch: committed.CandidateBranch,
+					TargetBranch:    committed.TargetBranch,
+					ErrorMessage:    "merge: worker dispatcher unavailable",
+					OccurredAt:      a.clock(),
 				}
 				appendPendingAckLocked(&st, *failedNotice)
 				_ = a.saveStateLocked(ctx, st)
@@ -1156,15 +1137,14 @@ func (a *MergeActor) failHeadTicket(ctx context.Context, expectedReqID, errMsg s
 	state.History = append(state.History, failed)
 	latestSHA := state.LatestTargetSHA
 	notice := MergeCandidateNotification{
-		RequestID:          failed.RequestID,
-		RunID:              failed.RunID,
-		MergeNodeAddr:      failed.MergeNodeAddr,
-		MergeEpoch:         failed.MergeEpoch,
-		SourceNodeAddr:     failed.SourceNodeAddr,
-		SourceEpoch:        failed.SourceEpoch,
-		CandidateBranch:    failed.CandidateBranch,
-		TargetBranch:       failed.TargetBranch,
-		SharedTargetBranch: failed.SharedTargetBranch,
+		RequestID:       failed.RequestID,
+		RunID:           failed.RunID,
+		MergeNodeAddr:   failed.MergeNodeAddr,
+		MergeEpoch:      failed.MergeEpoch,
+		SourceNodeAddr:  failed.SourceNodeAddr,
+		SourceEpoch:     failed.SourceEpoch,
+		CandidateBranch: failed.CandidateBranch,
+		TargetBranch:    failed.TargetBranch,
 		Result: runner.MergeCandidateResult{
 			TargetBranch:    failed.TargetBranch,
 			LatestTargetSHA: latestSHA,
@@ -1328,11 +1308,6 @@ func collectRequiredKeys(t CandidateTicket) []string {
 }
 
 func buildRunMergeCandidateRequest(actorID string, t CandidateTicket, claim *registry.ClaimSlotResp, resolvedEnv map[string]string) daemon.RunMergeCandidateRequest {
-	var targetPtr *string
-	if t.SharedTargetBranch {
-		b := t.TargetBranch
-		targetPtr = &b
-	}
 	return daemon.RunMergeCandidateRequest{
 		ProcessID:       claim.ProcessID,
 		MergeActorID:    actorID,
@@ -1345,7 +1320,6 @@ func buildRunMergeCandidateRequest(actorID string, t CandidateTicket, claim *reg
 		RepoURL:         t.RepoURL,
 		BasedSource:     t.BasedSource,
 		BaseSHA:         t.BaseSHA,
-		TargetBranch:    targetPtr,
 		CandidateBranch: t.CandidateBranch,
 		Auth: git.AuthConfig{
 			TokenRef:  cloneStrPtr(t.TokenRef),
@@ -1389,7 +1363,6 @@ func cloneGatekeepers(src []workerspec.GatekeeperConfig) []workerspec.Gatekeeper
 
 func cloneCandidateTicket(t CandidateTicket) CandidateTicket {
 	cp := t
-	cp.ExplicitTarget = cloneStrPtr(t.ExplicitTarget)
 	cp.RunOverrides = maps.Clone(t.RunOverrides)
 	cp.RequiredEnvKeys = slices.Clone(t.RequiredEnvKeys)
 	cp.TokenRef = cloneStrPtr(t.TokenRef)

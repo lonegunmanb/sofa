@@ -93,7 +93,7 @@ func TestLedgerRegisterEnsureCleanupAndSnapshot(t *testing.T) {
 	err = ledger.Register("https://github.com/acme/repo.git", "main", sha1, KindCheckpointBranch, "worker.w1", 1)
 	require.ErrorIs(t, err, ErrProtectedSourceBranch)
 
-	// KindMergeBranch is explicitly permitted to target a source branch (e.g. merge.target_branch).
+	// KindMergeBranch is explicitly permitted to target a source branch name.
 	require.NoError(t, ledger.Register("https://github.com/acme/repo.git", "main", sha1, KindMergeBranch, "merge.release", 1))
 
 	// Register checkpoint e1, e2 and two work branches.

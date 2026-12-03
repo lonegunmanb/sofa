@@ -108,7 +108,7 @@ type fallbackAdvanceGuard struct {
 
 type fallbackCancelMerge struct {
 	RepoURL      string               `json:"repo_url"`
-	TargetBranch string               `json:"target_branch"`
+	TargetBranch string               `json:"merge_branch,omitempty"`
 	Request      merge.CancelByRunReq `json:"request"`
 }
 
@@ -123,14 +123,13 @@ type nodeStateRecord struct {
 	CurrentEpoch      uint64          `json:"current_epoch"`
 	MergeEpoch        uint64          `json:"merge_epoch,omitempty"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource            string                       `json:"based_source,omitempty"`
-	BaseSHA                string                       `json:"base_sha,omitempty"`
-	RepoURL                string                       `json:"repo_url,omitempty"`
-	WorkBranch             string                       `json:"work_branch,omitempty"`
-	CommitSHA              string                       `json:"commit_sha,omitempty"`
-	Result                 *string                      `json:"result,omitempty"`
-	Artifacts              []artifact.PublishedArtifact `json:"artifacts,omitempty"`
-	MergedIntoSharedBranch bool                         `json:"merged_into_shared_branch,omitempty"`
+	BasedSource string                       `json:"based_source,omitempty"`
+	BaseSHA     string                       `json:"base_sha,omitempty"`
+	RepoURL     string                       `json:"repo_url,omitempty"`
+	WorkBranch  string                       `json:"work_branch,omitempty"`
+	CommitSHA   string                       `json:"commit_sha,omitempty"`
+	Result      *string                      `json:"result,omitempty"`
+	Artifacts   []artifact.PublishedArtifact `json:"artifacts,omitempty"`
 	// ExternalMergedBranch/ExternalMergedSHA record a CONFIRMED external merge (a `github_pr`
 	// trap that reported the pull request merged upstream). They are tracked separately from a
 	// generic after-step (branch, sha) update because only a confirmed merge makes the published
@@ -147,7 +146,6 @@ type nodeStateRecord struct {
 	InitialBaseSHA           string                         `json:"initial_base_sha,omitempty"`
 	Parallelism              *int                           `json:"parallelism,omitempty"`
 	TargetBranch             string                         `json:"target_branch,omitempty"`
-	SharedTargetBranch       bool                           `json:"shared_target_branch,omitempty"`
 	LatestTargetSHA          string                         `json:"latest_target_sha,omitempty"`
 	ExpectedSources          []string                       `json:"expected_sources,omitempty"`
 	SourcesKnown             bool                           `json:"sources_known,omitempty"`
@@ -1211,7 +1209,6 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 								ticket.RequestID,
 								progressTip,
 								ticket.MergedCommitSHA,
-								enq.sharedTarget,
 								sameEpoch,
 							)
 							enqueuedNow++
@@ -2039,15 +2036,14 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	if repoURL == "" {
 		repoURL = inferSingleSourceURL(st, currentPlan)
 	}
-	effectiveTarget, sharedTarget, err := merge.EffectiveTargetBranch(st.RunID, rec.CanonicalAddress, mat.TargetBranch)
+	effectiveTarget, err := merge.EffectiveTargetBranch(st.RunID, rec.CanonicalAddress)
 	if err != nil {
 		return err
 	}
 	upstreamRef := mat.Upstream.Ref
-	if rec.RepoURL != repoURL || rec.TargetBranch != effectiveTarget || rec.SharedTargetBranch != sharedTarget || rec.BasedSource != upstreamRef {
+	if rec.RepoURL != repoURL || rec.TargetBranch != effectiveTarget || rec.BasedSource != upstreamRef {
 		rec.RepoURL = repoURL
 		rec.TargetBranch = effectiveTarget
-		rec.SharedTargetBranch = sharedTarget
 		rec.BasedSource = upstreamRef
 		rec.WorkBranch = effectiveTarget
 		res.mutated = true
@@ -2101,7 +2097,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	// Pre-register Run-exclusive KindMergeBranch directly in st.Ledger once per (branch, epoch, baseSHA)
 	// so MergeActor.EnqueueCandidate never synchronously calls back into RunActor.RegisterManagedBranch
 	// under Dapr's turn lock.
-	if !sharedTarget && rec.BaseSHA != "" && repoURL != "" &&
+	if rec.BaseSHA != "" && repoURL != "" &&
 		!isMergeBranchRegisteredInLedger(st.Ledger, repoURL, effectiveTarget, rec.CanonicalAddress, rec.MergeEpoch, rec.BaseSHA) {
 		ledger, lErr := restoreLedger(st.Ledger)
 		if lErr != nil {
@@ -2139,7 +2135,6 @@ func (a *RunActor) reconcileMergeNodeLocked(
 			mergeEpoch:     rec.MergeEpoch,
 			repoURL:        repoURL,
 			targetBranch:   effectiveTarget,
-			sharedTarget:   sharedTarget,
 			req: &merge.EnqueueCandidateReq{
 				RunID:               st.RunID,
 				MergeNodeAddr:       rec.CanonicalAddress,
@@ -2149,8 +2144,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 				RepoURL:             repoURL,
 				BasedSource:         upstreamRef,
 				BaseSHA:             rec.BaseSHA,
-				TargetBranch:        mat.TargetBranch,
-				BranchPreRegistered: !sharedTarget && rec.BaseSHA != "" && repoURL != "",
+				BranchPreRegistered: rec.BaseSHA != "" && repoURL != "",
 				CandidateBranch:     cand.workBranch,
 				Namespace:           st.Namespace,
 				RunOverrides:        maps.Clone(st.RunOverrides),
@@ -2268,7 +2262,6 @@ func applyMergeCompletedLocked(
 	requestID string,
 	latestTip string,
 	mergedSHA string,
-	shared bool,
 	sameEpoch bool,
 ) {
 	_, transition := applyMergeTrackTransition(
@@ -2297,12 +2290,6 @@ func applyMergeCompletedLocked(
 		rec.CommitSHA = tip
 	}
 	rec.ErrorMessage = ""
-	if shared {
-		rec.MergedIntoSharedBranch = true
-		if src := st.Nodes[source]; src != nil {
-			src.MergedIntoSharedBranch = true
-		}
-	}
 }
 
 func applyMergeFailedLocked(st *persistedRunState, rec *nodeStateRecord, source string, sourceEpoch uint64, requestID, errMsg string, sameEpoch bool) bool {
@@ -2983,10 +2970,11 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			if notifyParent != nil && targetParent != notifyParent {
 				downstream = append(downstream, notifyParent.CanonicalAddress)
 			}
-			if anyMergedIntoSharedBranch(&st, downstream) || mergedIntoSharedBranch(targetRec) {
+			probe := append(slices.Clone(downstream), targetCanon)
+			if msg := externalMergeRefusal(&st, probe, targetRec); msg != "" {
 				rec.Status = node.StatusFailed
 				st.Status = RunStatusFailed
-				st.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
+				st.ErrorMessage = msg
 				break
 			}
 
@@ -3407,11 +3395,10 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 
 	repoURL := mRec.RepoURL
 	targetBranch := nonEmptyString(mRec.TargetBranch, notice.TargetBranch)
-	sharedTarget := mRec.SharedTargetBranch || notice.SharedTargetBranch || notice.MergedIntoSharedBranch
 	a.mu.Unlock()
 
 	authoritativeTip := ""
-	if notice.Result.Status == runner.MergeStatusSucceeded && !sharedTarget && repoURL != "" && targetBranch != "" {
+	if notice.Result.Status == runner.MergeStatusSucceeded && repoURL != "" && targetBranch != "" {
 		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		if mergeState, stateErr := a.opts.MergeController.GetMergeState(stepCtx, repoURL, targetBranch); stateErr == nil && mergeState != nil {
 			authoritativeTip = strings.TrimSpace(mergeState.LatestTargetSHA)
@@ -3492,7 +3479,6 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 				notice.RequestID,
 				completedTip,
 				notice.Result.MergedCommitSHA,
-				sharedTarget,
 				sameEpoch,
 			)
 			shouldReconcile = true
@@ -3518,7 +3504,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 		}
 		exhaustedBeforeResolution := prospective.IncrementReworkCount && reworkCount+1 > maxReworks
 		if !exhaustedBeforeResolution && targetSource == "" && newBaseSHA != "" {
-			derived, _, derr := merge.EffectiveTargetBranch(st.RunID, notice.MergeNodeAddr, nil)
+			derived, derr := merge.EffectiveTargetBranch(st.RunID, notice.MergeNodeAddr)
 			if derr != nil {
 				a.mu.Unlock()
 				return nil, derr
@@ -3808,8 +3794,14 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 	}, nil
 }
 
-// RerunNode rejects reruns that touch shared merged branches with ErrAlreadyMergedSharedBranch,
-// and otherwise cascades epoch++ resets across NodeAddr and its transitive downstream subgraph.
+// RerunNode cascades epoch++ resets across NodeAddr and its transitive downstream subgraph.
+// A rerun is refused with ErrCodeConflict (ErrRunConflict, HTTP 409) only when the target or one
+// of its transitive downstream nodes was CONFIRMED merged into an external branch (a `github_pr`
+// trap observing a human-merged pull request): that commit is already published outside the Run,
+// so diverging from it would silently overwrite released work and is irreversible.
+// Merges into the Run-exclusive managed branch are always rerunnable — downstream merge nodes are
+// cancelled via CancelByRun and reset through resetMergeRecordForCascade (MergeEpoch++) so a rerun
+// under the same SourceEpoch or a new epoch is never swallowed by stale-ticket idempotency.
 func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNodeResp, error) {
 	if req == nil || strings.TrimSpace(req.NodeAddr) == "" {
 		return &RerunNodeResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "node_addr is required"}, nil
@@ -3865,14 +3857,13 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 			affected = append(affected, suffix...)
 		}
 	}
-	if anyMergedIntoSharedBranch(&st, affected) {
+	if msg := externalMergeRefusal(&st, affected, nil); msg != "" {
 		a.mu.Unlock()
 		return &RerunNodeResp{
-			Accepted:                  false,
-			AlreadyMergedSharedBranch: true,
-			RunStatus:                 st.Status,
-			ErrorCode:                 ErrCodeAlreadyMergedSharedBranch,
-			ErrorMessage:              fmt.Sprintf("%s or a downstream node has already merged into shared target_branch", targetAddr),
+			Accepted:     false,
+			RunStatus:    st.Status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: msg,
 		}, nil
 	}
 
@@ -4200,22 +4191,21 @@ func (a *RunActor) GetRunState(ctx context.Context, _ *GetRunStateReq) (*GetRunS
 	nodes := make([]NodeRunSummary, 0, len(st.Nodes))
 	for _, rec := range st.Nodes {
 		nodes = append(nodes, NodeRunSummary{
-			Address:                rec.Address,
-			CanonicalAddress:       rec.CanonicalAddress,
-			Kind:                   rec.Kind,
-			ModulePath:             rec.ModulePath,
-			Status:                 rec.Status,
-			CurrentEpoch:           rec.CurrentEpoch,
-			WorkBranch:             rec.WorkBranch,
-			CommitSHA:              rec.CommitSHA,
-			Artifacts:              slices.Clone(rec.Artifacts),
-			MergedIntoSharedBranch: rec.MergedIntoSharedBranch,
-			DynamicKeys:            slices.Clone(rec.DynamicKeys),
-			AfterSteps:             slices.Clone(rec.AfterSteps),
-			ErrorMessage:           rec.ErrorMessage,
-			InitialRepoURL:         rec.InitialRepoURL,
-			InitialRef:             rec.InitialRef,
-			InitialBaseSHA:         rec.InitialBaseSHA,
+			Address:          rec.Address,
+			CanonicalAddress: rec.CanonicalAddress,
+			Kind:             rec.Kind,
+			ModulePath:       rec.ModulePath,
+			Status:           rec.Status,
+			CurrentEpoch:     rec.CurrentEpoch,
+			WorkBranch:       rec.WorkBranch,
+			CommitSHA:        rec.CommitSHA,
+			Artifacts:        slices.Clone(rec.Artifacts),
+			DynamicKeys:      slices.Clone(rec.DynamicKeys),
+			AfterSteps:       slices.Clone(rec.AfterSteps),
+			ErrorMessage:     rec.ErrorMessage,
+			InitialRepoURL:   rec.InitialRepoURL,
+			InitialRef:       rec.InitialRef,
+			InitialBaseSHA:   rec.InitialBaseSHA,
 		})
 	}
 	attachSerializedSlices(&st, nodes)
@@ -5215,13 +5205,16 @@ func serializedSliceSuffix(st *persistedRunState, sliceCanon string) (*nodeState
 	return parent, idx, suffix
 }
 
-// mergedIntoSharedBranch reports whether one record's published commit is already on a shared
-// branch, either through a merge node or through a confirmed external pull-request merge.
-func mergedIntoSharedBranch(rec *nodeStateRecord) bool {
+// externallyMerged reports whether one record's published commit was CONFIRMED merged into an
+// external branch (a `github_pr` trap / after_step observing the human-merged pull request).
+// Such a commit is already published outside the Run, so any rerun/fallback/rework that would
+// diverge from it is irreversible and must be refused. Merges into the Run-exclusive managed
+// branch are NOT irreversible: MergeEpoch++ safely rebuilds them.
+func externallyMerged(rec *nodeStateRecord) bool {
 	if rec == nil {
 		return false
 	}
-	return rec.MergedIntoSharedBranch || rec.ExternalMergedBranch != "" || rec.ExternalMergedSHA != ""
+	return rec.ExternalMergedBranch != "" || rec.ExternalMergedSHA != ""
 }
 
 func collectDownstreamNodes(root *plan.Plan, st *persistedRunState, startCanon string) []string {
@@ -5307,24 +5300,46 @@ func collectDownstreamNodes(root *plan.Plan, st *persistedRunState, startCanon s
 	return out
 }
 
-func anyMergedIntoSharedBranch(st *persistedRunState, addrs []string) bool {
+// anyExternallyMerged reports whether any of the given nodes (or any of their dynamic_worker /
+// serialized_worker children) was already merged into an external branch.
+func anyExternallyMerged(st *persistedRunState, addrs []string) bool {
+	return firstExternallyMerged(st, addrs) != nil
+}
+
+// externalMergeRefusal returns the human-readable refusal message when one of addrs (or extra) was
+// already merged into an external branch, or "" when the cascade is safe to apply.
+func externalMergeRefusal(st *persistedRunState, addrs []string, extra *nodeStateRecord) string {
+	merged := firstExternallyMerged(st, addrs)
+	if merged == nil && externallyMerged(extra) {
+		merged = extra
+	}
+	if merged == nil {
+		return ""
+	}
+	return fmt.Sprintf("node %s was merged externally into %s @ %s and is irreversible",
+		merged.CanonicalAddress, merged.ExternalMergedBranch, merged.ExternalMergedSHA)
+}
+
+// firstExternallyMerged returns the first externally merged record among the given nodes and their
+// dynamic children, or nil when none is externally merged.
+func firstExternallyMerged(st *persistedRunState, addrs []string) *nodeStateRecord {
 	for _, addr := range addrs {
 		rec := st.Nodes[addr]
 		if rec == nil {
 			continue
 		}
-		if mergedIntoSharedBranch(rec) {
-			return true
+		if externallyMerged(rec) {
+			return rec
 		}
 		if (rec.Kind == "dynamic_worker" || rec.Kind == "serialized_worker") && rec.DynamicExpanded {
 			for _, k := range rec.DynamicKeys {
-				if mergedIntoSharedBranch(st.Nodes[dynamicInstanceCanon(addr, k)]) {
-					return true
+				if child := st.Nodes[dynamicInstanceCanon(addr, k)]; externallyMerged(child) {
+					return child
 				}
 			}
 		}
 	}
-	return false
+	return nil
 }
 
 // clearBasePair clears the pinned (BasedSource, BaseSHA) pair atomically. The two fields are only
@@ -6383,17 +6398,19 @@ func routeTrapReworkLocked(
 
 	target := strings.TrimSpace(rework.target)
 	if target == "" || target == "caller" {
-		// A rework must never rewrite a commit that already reached a shared branch, and a slice
-		// of a rolling chain must drag its whole suffix along with it (§3.3).
+		// A rework must never rewrite a commit that was CONFIRMED merged into an external branch
+		// (already published outside the Run, so irreversible), and a slice of a rolling chain
+		// must drag its whole suffix along with it (§3.3). Merges into the Run-exclusive managed
+		// branch stay reworkable.
 		suffixParent, _, suffix := serializedSliceSuffix(st, rec.CanonicalAddress)
 		affected := append([]string{rec.CanonicalAddress}, suffix...)
-		if anyMergedIntoSharedBranch(st, affected) {
+		if msg := externalMergeRefusal(st, affected, nil); msg != "" {
 			step.Status = node.StatusFailed
-			step.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
+			step.ErrorMessage = msg
 			rec.Status = node.StatusFailed
-			rec.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
+			rec.ErrorMessage = msg
 			st.Status = RunStatusFailed
-			st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, ErrAlreadyMergedSharedBranch.Error())
+			st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, msg)
 			return act, nil
 		}
 		// Caller rework: drop the whole resolved chain so the re-run resolves it again.
@@ -6460,13 +6477,14 @@ func routeTrapReworkLocked(
 		// Reworking one slice of a rolling chain always re-runs its whole suffix.
 		downstream = append(downstream, suffix...)
 	}
-	if anyMergedIntoSharedBranch(st, downstream) || mergedIntoSharedBranch(targetRec) {
+	probe := append(slices.Clone(downstream), targetCanon)
+	if msg := externalMergeRefusal(st, probe, targetRec); msg != "" {
 		step.Status = node.StatusFailed
-		step.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
+		step.ErrorMessage = msg
 		rec.Status = node.StatusFailed
-		rec.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
+		rec.ErrorMessage = msg
 		st.Status = RunStatusFailed
-		st.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
+		st.ErrorMessage = msg
 		return act, nil
 	}
 

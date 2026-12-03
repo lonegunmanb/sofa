@@ -2122,21 +2122,20 @@ func TestExecuteMergeCandidateTier1(t *testing.T) {
 	t.Run("conflict returns MergeStatusReworkSource without pushing", func(t *testing.T) {
 		ledger := git.NewLedger(git.SourceRef{URL: repoURL, Branch: "main"})
 		fakeGit := newFakeGitAdapter(shaBase)
-		fakeGit.branchTips["release"] = shaCkpt1
+		managedBranch := git.WorkBranchName("run-m2", "merge.int")
+		fakeGit.branchTips[managedBranch] = shaCkpt1
 		fakeGit.rebaseOutcomes = []git.RebaseOutcome{{
 			Conflicted:    true,
 			TargetSHA:     shaCkpt1,
 			ConflictFiles: []string{"shared.go"},
 			Details:       "CONFLICT (content): Merge conflict in shared.go",
 		}}
-		target := "release"
 		res, err := runner.ExecuteMergeCandidate(ctx, runner.MergeCandidateRequest{
 			RunID:           "run-m2",
 			MergeNodeAddr:   "merge.int",
 			Epoch:           1,
 			RepoURL:         repoURL,
 			BasedSource:     "main",
-			TargetBranch:    &target,
 			CandidateBranch: "sofa/work/run-m2/w2",
 			GitAdapter:      fakeGit,
 			Ledger:          ledger,
@@ -2144,7 +2143,7 @@ func TestExecuteMergeCandidateTier1(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, runner.MergeStatusReworkSource, res.Status)
-		require.Equal(t, "release", res.TargetBranch)
+		require.Equal(t, managedBranch, res.TargetBranch)
 		require.Equal(t, shaCkpt1, res.LatestTargetSHA)
 		require.Equal(t, []string{"shared.go"}, res.ConflictFiles)
 		require.Empty(t, fakeGit.pushedCommits)

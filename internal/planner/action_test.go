@@ -911,13 +911,14 @@ worker "w" {
 }
 
 merge "integrate" {
-  upstream      = worker.w
-  sources       = worker.w
-  target_branch = action.github_pr.open.pr_url
+  upstream = worker.w
+  sources  = worker.w
+  strategy = action.github_pr.open.pr_url
 }
 `)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), `merge "integrate" target_branch reads action.github_pr.open output outside after`)
+	assert.Contains(t, err.Error(), `merge "integrate" strategy reads action.github_pr.open output outside after`)
+	assert.Contains(t, err.Error(), `may only be read by an action listed later in the same after list`)
 }
 
 func TestPlanRejectsActionOutputReadInDynamicWorkerElementPrompt(t *testing.T) {

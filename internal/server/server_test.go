@@ -45,20 +45,20 @@ const expectedCSPHeader = "sandbox allow-scripts; default-src 'none'; script-src
 type memBackend struct {
 	mu sync.Mutex
 
-	runs            map[string]*run.GetRunStateResp
-	runSummaries    map[string]run.RunSummary
-	nodes           map[string]*node.GetNodeStateResp // key: runID + "\x00" + nodeAddr
-	envs            map[string]config.EnvEntry        // key: scope|ns|runID|name
-	secrets         map[string]secretRecord           // key: scope|ns|runID|name
-	startCalls      []run.StartRunReq
-	pauseCalls      []string
-	resumeCalls     []string
-	deleteCalls     []string
-	rerunCalls      []run.RerunNodeReq
-	submitCalls     []node.SubmitDecisionReq
-	interjectCalls  []node.EnqueueInterjectionReq
-	sharedMerged    map[string]bool // key: runID + "\x00" + nodeAddr
-	invalidDecision map[string]error
+	runs             map[string]*run.GetRunStateResp
+	runSummaries     map[string]run.RunSummary
+	nodes            map[string]*node.GetNodeStateResp // key: runID + "\x00" + nodeAddr
+	envs             map[string]config.EnvEntry        // key: scope|ns|runID|name
+	secrets          map[string]secretRecord           // key: scope|ns|runID|name
+	startCalls       []run.StartRunReq
+	pauseCalls       []string
+	resumeCalls      []string
+	deleteCalls      []string
+	rerunCalls       []run.RerunNodeReq
+	submitCalls      []node.SubmitDecisionReq
+	interjectCalls   []node.EnqueueInterjectionReq
+	externallyMerged map[string]bool // key: runID + "\x00" + nodeAddr
+	invalidDecision  map[string]error
 }
 
 type secretRecord struct {
@@ -68,13 +68,13 @@ type secretRecord struct {
 
 func newMemBackend() *memBackend {
 	return &memBackend{
-		runs:            make(map[string]*run.GetRunStateResp),
-		runSummaries:    make(map[string]run.RunSummary),
-		nodes:           make(map[string]*node.GetNodeStateResp),
-		envs:            make(map[string]config.EnvEntry),
-		secrets:         make(map[string]secretRecord),
-		sharedMerged:    make(map[string]bool),
-		invalidDecision: make(map[string]error),
+		runs:             make(map[string]*run.GetRunStateResp),
+		runSummaries:     make(map[string]run.RunSummary),
+		nodes:            make(map[string]*node.GetNodeStateResp),
+		envs:             make(map[string]config.EnvEntry),
+		secrets:          make(map[string]secretRecord),
+		externallyMerged: make(map[string]bool),
+		invalidDecision:  make(map[string]error),
 	}
 }
 
@@ -205,8 +205,10 @@ func (b *memBackend) RerunNode(_ context.Context, runID string, req *run.RerunNo
 		return nil, run.ErrRunNotFound
 	}
 	b.rerunCalls = append(b.rerunCalls, *req)
-	if b.sharedMerged[runID+"\x00"+req.NodeAddr] {
-		return nil, run.ErrAlreadyMergedSharedBranch
+	if b.externallyMerged[runID+"\x00"+req.NodeAddr] {
+		// An externally merged commit is irreversible; the refusal reuses the generic
+		// ErrRunConflict contract (056b narrowed the guard to external PR merges only).
+		return nil, fmt.Errorf("%w: node %s was merged externally and is irreversible", run.ErrRunConflict, req.NodeAddr)
 	}
 	st.Status = run.RunStatusRunning
 	return &run.RerunNodeResp{Accepted: true, RunStatus: run.RunStatusRunning}, nil
@@ -968,7 +970,7 @@ func TestNodes_LogsRerunDiaryDecisionsAndConfigsCRUD(t *testing.T) {
 			Options:  []string{"postgres", "sqlite"},
 		}},
 	}
-	backend.sharedMerged["run-n1\x00"+dynAddr] = true
+	backend.externallyMerged["run-n1\x00"+dynAddr] = true
 	backend.invalidDecision["card-stale"] = fmt.Errorf("%w: commit_sha mismatch", node.ErrInvalidDecision)
 
 	ts := httptest.NewServer(srv.PublicHandler())
@@ -998,13 +1000,17 @@ func TestNodes_LogsRerunDiaryDecisionsAndConfigsCRUD(t *testing.T) {
 	assert.Equal(t, http.StatusOK, lResp.StatusCode)
 	assert.Contains(t, string(lBody), "epoch2-log")
 
-	// 3. Rerun on shared merged branch -> 409 Conflict
+	// 3. Rerun over an externally merged node -> 409 Conflict via the generic CONFLICT contract.
 	rrReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs/run-n1/nodes/"+encodedAddr+"/rerun", strings.NewReader(`{"reason":"retry"}`))
 	rrReq.Header.Set("Authorization", "Bearer test-secret-token-123")
 	rrResp, err := http.DefaultClient.Do(rrReq)
 	require.NoError(t, err)
+	rrBody, _ := io.ReadAll(rrResp.Body)
 	_ = rrResp.Body.Close()
 	assert.Equal(t, http.StatusConflict, rrResp.StatusCode)
+	assert.Contains(t, string(rrBody), "merged externally")
+	// The removed shared-target error code must never resurface; the refusal is a generic CONFLICT.
+	assert.NotContains(t, string(rrBody), "ALREADY_MERGED")
 
 	// 4. Diary interjection
 	dmReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs/run-n1/nodes/"+encodedAddr+"/diary-messages", strings.NewReader(`{"message":"focus on tests","wait_for_confirmation":true}`))

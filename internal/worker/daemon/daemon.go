@@ -221,7 +221,6 @@ type RunMergeCandidateRequest struct {
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource     string                        `json:"based_source,omitempty"`
 	BaseSHA         string                        `json:"base_sha,omitempty"`
-	TargetBranch    *string                       `json:"target_branch,omitempty"`
 	CandidateBranch string                        `json:"candidate_branch"`
 	Auth            git.AuthConfig                `json:"auth,omitempty"`
 	ResolvedEnv     map[string]string             `json:"resolved_env,omitempty"`
@@ -1029,7 +1028,6 @@ func (d *WorkerDaemon) runMergeTask(
 			RepoURL:         req.RepoURL,
 			BasedSource:     req.BasedSource,
 			BaseSHA:         req.BaseSHA,
-			TargetBranch:    req.TargetBranch,
 			CandidateBranch: req.CandidateBranch,
 			Auth:            req.Auth,
 			Sandbox:         req.Sandbox,

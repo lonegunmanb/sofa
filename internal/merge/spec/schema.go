@@ -34,13 +34,12 @@ type ModuleRegistry interface {
 
 var (
 	mergeAttributes = map[string]struct{}{
-		"upstream":      {},
-		"target_branch": {},
-		"sources":       {},
-		"strategy":      {},
-		"max_reworks":   {},
-		"sandbox":       {},
-		"after":         {},
+		"upstream":    {},
+		"sources":     {},
+		"strategy":    {},
+		"max_reworks": {},
+		"sandbox":     {},
+		"after":       {},
 	}
 	mergeNestedBlockTypes = map[string]struct{}{
 		"gatekeeper": {},
@@ -55,7 +54,6 @@ type Config struct {
 	UpstreamRef  string
 	UpstreamSHA  string
 	SourceURL    string
-	TargetBranch *string
 	Sources      cty.Value
 	SourcesExpr  string
 	Strategy     string
@@ -67,10 +65,6 @@ type Config struct {
 
 func (c Config) Clone() Config {
 	cloned := c
-	if c.TargetBranch != nil {
-		branch := *c.TargetBranch
-		cloned.TargetBranch = &branch
-	}
 	if c.Gatekeepers != nil {
 		cloned.Gatekeepers = make([]workerspec.GatekeeperConfig, len(c.Gatekeepers))
 		for i, g := range c.Gatekeepers {
@@ -150,15 +144,6 @@ func (m *MergeBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) er
 	cfg.UpstreamRef = resolvedUpstream.Ref
 	cfg.UpstreamSHA = resolvedUpstream.CommitSHA
 
-	if target, set, err := workerspec.OptionalKnownString(expanded, baseCtx, "target_branch", scope); err != nil {
-		return err
-	} else if set {
-		if err := corespec.ValidateBranchName(target); err != nil {
-			return fmt.Errorf("%s target_branch: %w", scope, err)
-		}
-		cfg.TargetBranch = &target
-	}
-
 	sourcesVal, sourcesExpr, err := decodeMergeSources(expanded, baseCtx, scope)
 	if err != nil {
 		return err
@@ -232,12 +217,6 @@ func (m *MergeBlock) ExecuteDuringPlan() error {
 				return err
 			}
 			m.planned.SourceURL = sourceURL
-
-			if m.planned.TargetBranch != nil {
-				if err := m.validateTargetBranchNotUnpreservedSource(reg); err != nil {
-					return err
-				}
-			}
 		}
 	}
 
@@ -396,30 +375,6 @@ func (m *MergeBlock) resolveUpstreamSourceURL(reg ModuleRegistry) (string, error
 	default:
 		return "", fmt.Errorf("merge %q upstream does not identify a source repository and %d source blocks exist; reference upstream = source.<name> or upstream = worker.<name>", m.Name(), sourceCount)
 	}
-}
-
-func (m *MergeBlock) validateTargetBranchNotUnpreservedSource(reg ModuleRegistry) error {
-	target := *m.planned.TargetBranch
-	preserved := reg.PreservedKnownBranches()
-	for _, src := range reg.SourceBranches() {
-		if m.planned.SourceURL != "" && src.URL != "" && src.URL != m.planned.SourceURL {
-			continue
-		}
-		if src.Branch != target {
-			continue
-		}
-		protected := false
-		for _, p := range preserved {
-			if p.Branch == src.Branch && (p.URL == src.URL || p.URL == "" || src.URL == "") {
-				protected = true
-				break
-			}
-		}
-		if !protected {
-			return fmt.Errorf("merge %q target_branch %q targets a source branch without a matching preserve block", m.Name(), target)
-		}
-	}
-	return nil
 }
 
 func validateMergeSchema(block *golden.HclBlock) error {

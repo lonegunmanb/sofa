@@ -507,7 +507,6 @@ func TestWorkerDaemon_RunMergeCandidateAndSelfFenceRotation(t *testing.T) {
 		MergeExecutor: funcMergeExecutor(func(_ context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
 			return runner.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
-				TargetBranch:    "main",
 				LatestTargetSHA: strings.Repeat("b", 40),
 				MergedCommitSHA: strings.Repeat("b", 40),
 			}, nil
@@ -714,7 +713,6 @@ func TestWorkerDaemon_RunMergeCandidateIsolatedGitEnv(t *testing.T) {
 			managedVal, managedOK = cli.LookupEnv("MANAGED_GIT_TOKEN")
 			return runner.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
-				TargetBranch:    "main",
 				LatestTargetSHA: strings.Repeat("c", 40),
 				MergedCommitSHA: strings.Repeat("c", 40),
 			}, nil
@@ -786,7 +784,6 @@ func TestWorkerDaemon_UsesWorkerOptionsPluginDirTempDirAndHostOS(t *testing.T) {
 			mu.Unlock()
 			return runner.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
-				TargetBranch:    "main",
 				LatestTargetSHA: strings.Repeat("d", 40),
 				MergedCommitSHA: strings.Repeat("d", 40),
 			}, nil
@@ -981,7 +978,6 @@ func TestWorkerDaemon_BundleSingleflightReuseSHAMismatchAndMerge(t *testing.T) {
 			mu.Unlock()
 			return runner.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
-				TargetBranch:    "main",
 				LatestTargetSHA: strings.Repeat("e", 40),
 				MergedCommitSHA: strings.Repeat("e", 40),
 			}, nil
@@ -1182,7 +1178,6 @@ func TestWorkerDaemon_CleanupRun(t *testing.T) {
 			<-mergeRelease
 			return runner.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
-				TargetBranch:    "main",
 				LatestTargetSHA: strings.Repeat("1", 40),
 				MergedCommitSHA: strings.Repeat("1", 40),
 			}, nil
@@ -1464,7 +1459,6 @@ func TestWorkerDaemon_HostSandboxGuard(t *testing.T) {
 			MergeExecutor: funcMergeExecutor(func(_ context.Context, _ runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
 				return runner.MergeCandidateResult{
 					Status:          runner.MergeStatusSucceeded,
-					TargetBranch:    "main",
 					LatestTargetSHA: strings.Repeat("e", 40),
 					MergedCommitSHA: strings.Repeat("e", 40),
 				}, nil

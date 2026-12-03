@@ -1099,7 +1099,6 @@ func encodeMergeConfig(cfg mergespec.Config, eachVal cty.Value) cty.Value {
 		"upstream_ref":        cty.StringVal(cfg.UpstreamRef),
 		"upstream_commit_sha": cty.StringVal(cfg.UpstreamSHA),
 		"source_url":          cty.StringVal(cfg.SourceURL),
-		"target_branch":       optionalStringPtrVal(cfg.TargetBranch),
 		"sources":             cfg.Sources,
 		"sources_expr":        cty.StringVal(cfg.SourcesExpr),
 		"strategy":            cty.StringVal(cfg.Strategy),

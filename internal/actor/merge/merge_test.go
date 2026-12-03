@@ -407,28 +407,17 @@ func newTestMergeActor(t *testing.T, actorID string, slotMgr *fakeSlotManager, d
 func TestMergeActorIDAndEffectiveTargetBranch(t *testing.T) {
 	t.Parallel()
 
-	// Default target branch when explicitTarget is nil or whitespace.
-	bDefault, shared, err := merge.EffectiveTargetBranch("run-1", "merge.integrate", nil)
+	// Every merge node always targets the Run-exclusive managed branch (056b removed
+	// merge.target_branch, so there is no shared branch and no shared flag any more).
+	bDefault, err := merge.EffectiveTargetBranch("run-1", "merge.integrate")
 	require.NoError(t, err)
-	assert.False(t, shared)
 	assert.Equal(t, git.WorkBranchName("run-1", "merge.integrate"), bDefault)
 
-	blank := "   "
-	bBlank, sharedBlank, err := merge.EffectiveTargetBranch("run-1", "merge.integrate", &blank)
-	require.NoError(t, err)
-	assert.False(t, sharedBlank)
-	assert.Equal(t, bDefault, bBlank)
-
-	// Explicit shared target branch normalizes refs/heads/ prefix and marks shared=true.
-	explicit := "refs/heads/release/v1"
-	bShared, isShared, err := merge.EffectiveTargetBranch("run-1", "merge.integrate", &explicit)
-	require.NoError(t, err)
-	assert.True(t, isShared)
-	assert.Equal(t, "release/v1", bShared)
-
-	badBranch := "HEAD"
-	_, _, err = merge.EffectiveTargetBranch("run-1", "merge.integrate", &badBranch)
-	require.Error(t, err)
+	// Blank run id or node address is rejected.
+	_, err = merge.EffectiveTargetBranch("   ", "merge.integrate")
+	require.ErrorIs(t, err, merge.ErrInvalidTarget)
+	_, err = merge.EffectiveTargetBranch("run-1", "  ")
+	require.ErrorIs(t, err, merge.ErrInvalidTarget)
 
 	// MergeActorID is deterministic 64-char lowercase hex and normalizes URLs & branches.
 	id1, err := merge.MergeActorID("https://github.com/Org/Repo.git/", "refs/heads/release/v1")
@@ -542,7 +531,6 @@ func TestMergeActor_ConcurrentEnqueueSerialDispatchAndConflictProgression(t *tes
 	assert.Equal(t, runner.MergeStatusReworkSource, notifs[0].Result.Status)
 	assert.Equal(t, sha1, notifs[0].Result.LatestTargetSHA)
 	assert.Equal(t, []string{"shared.txt"}, notifs[0].Result.ConflictFiles)
-	assert.False(t, notifs[0].MergedIntoSharedBranch)
 
 	// Second candidate must already be IN_FLIGHT!
 	started = disp.Started()
@@ -688,12 +676,13 @@ func TestMergeActor_IdempotentEnqueueAndSourceEpochIncrement(t *testing.T) {
 	require.Len(t, disp.Started(), 2)
 }
 
-func TestMergeActor_SharedTargetBranchVsDefaultLedgerRegistration(t *testing.T) {
+func TestMergeActor_AlwaysRegistersManagedMergeBranchAndRequeuesAfterEpochBump(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
 
-	// 1. Default Run-exclusive branch (!SharedTargetBranch): MUST register KindMergeBranch before dispatch and report MergedIntoSharedBranch=false.
+	// Every merge node targets the Run-exclusive managed branch, so MergeActor MUST always
+	// register KindMergeBranch in the Run ledger before dispatch (056b removed target_branch).
 	defBranch := git.WorkBranchName("run-def", "merge.int")
 	defID, err := merge.MergeActorID("https://example.com/repo.git", defBranch)
 	require.NoError(t, err)
@@ -725,7 +714,6 @@ func TestMergeActor_SharedTargetBranchVsDefaultLedgerRegistration(t *testing.T) 
 
 	defStarted := defDisp.Started()
 	require.Len(t, defStarted, 1)
-	assert.Nil(t, defStarted[0].Req.TargetBranch)
 
 	_, err = defActor.ReportCandidateResult(ctx, &daemon.MergeOutcomeReport{
 		RequestID:       defStarted[0].Req.RequestID,
@@ -746,8 +734,7 @@ func TestMergeActor_SharedTargetBranchVsDefaultLedgerRegistration(t *testing.T) 
 
 	defNotifs := defNotif.Notifications()
 	require.Len(t, defNotifs, 1)
-	assert.False(t, defNotifs[0].SharedTargetBranch)
-	assert.False(t, defNotifs[0].MergedIntoSharedBranch)
+	assert.Equal(t, defBranch, defNotifs[0].TargetBranch)
 
 	// Rerun of Run-exclusive merge node at MergeEpoch: 2 with same upstream SourceEpoch: 1 MUST NOT deduplicate,
 	// MUST re-register KindMergeBranch with Epoch: 2, and MUST execute cleanly.
@@ -800,58 +787,6 @@ func TestMergeActor_SharedTargetBranchVsDefaultLedgerRegistration(t *testing.T) 
 	assert.Equal(t, uint64(2), defNotif.Notifications()[1].MergeEpoch)
 	assert.Equal(t, sha3, defNotif.Notifications()[1].Result.MergedCommitSHA)
 
-	// 2. Explicit shared target_branch != null (SharedTargetBranch=true): MUST NOT register KindMergeBranch, and sets MergedIntoSharedBranch=true on success!
-	sharedTarget := "integration"
-	sharedID, err := merge.MergeActorID("https://example.com/repo.git", sharedTarget)
-	require.NoError(t, err)
-
-	sharedSlots := newFakeSlotManager(2)
-	sharedDisp := &fakeMergeWorkerDispatcher{}
-	sharedNotif := &fakeRunMergeNotifier{}
-	sharedActor, _ := newTestMergeActor(t, sharedID, sharedSlots, sharedDisp, &fakeConfigResolver{}, sharedNotif, &fakeReminderScheduler{})
-
-	_, err = sharedActor.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
-		RunID:           "run-shared",
-		MergeNodeAddr:   "merge.int",
-		MergeEpoch:      1,
-		SourceNodeAddr:  "worker.w1",
-		SourceEpoch:     1,
-		RepoURL:         "https://example.com/repo.git",
-		BasedSource:     "main",
-		BaseSHA:         sha1,
-		TargetBranch:    &sharedTarget,
-		CandidateBranch: "sofa/work/run-shared/w1",
-		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
-	})
-	require.NoError(t, err)
-	assert.Empty(t, sharedNotif.Branches(), "shared target_branch must never be registered in Run branch ledger for deletion")
-
-	sharedStarted := sharedDisp.Started()
-	require.Len(t, sharedStarted, 1)
-	require.NotNil(t, sharedStarted[0].Req.TargetBranch)
-	assert.Equal(t, "integration", *sharedStarted[0].Req.TargetBranch)
-
-	_, err = sharedActor.ReportCandidateResult(ctx, &daemon.MergeOutcomeReport{
-		RequestID:       sharedStarted[0].Req.RequestID,
-		RunID:           "run-shared",
-		MergeNodeAddr:   "merge.int",
-		Epoch:           1,
-		CandidateBranch: sharedStarted[0].Req.CandidateBranch,
-		LeaseID:         sharedStarted[0].Req.LeaseID,
-		ProcessID:       sharedStarted[0].Req.ProcessID,
-		Result: runner.MergeCandidateResult{
-			Status:          runner.MergeStatusSucceeded,
-			TargetBranch:    "integration",
-			LatestTargetSHA: sha2,
-			MergedCommitSHA: sha2,
-		},
-	})
-	require.NoError(t, err)
-
-	sharedNotifs := sharedNotif.Notifications()
-	require.Len(t, sharedNotifs, 1)
-	assert.True(t, sharedNotifs[0].SharedTargetBranch)
-	assert.True(t, sharedNotifs[0].MergedIntoSharedBranch)
 }
 
 func TestMergeActor_SlotSaturationReminderAndDispatchFailure(t *testing.T) {
@@ -867,7 +802,6 @@ func TestMergeActor_SlotSaturationReminderAndDispatchFailure(t *testing.T) {
 	rem := &fakeReminderScheduler{}
 	a, sm := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, rem)
 
-	sharedTarget := "integration"
 	resp, err := a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
 		RunID:           "run-sat",
 		MergeNodeAddr:   "merge.int",
@@ -875,7 +809,6 @@ func TestMergeActor_SlotSaturationReminderAndDispatchFailure(t *testing.T) {
 		SourceNodeAddr:  "worker.w1",
 		SourceEpoch:     1,
 		RepoURL:         "https://example.com/repo.git",
-		TargetBranch:    &sharedTarget,
 		CandidateBranch: "sofa/work/run-sat/w1",
 		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 	})
@@ -931,7 +864,6 @@ func TestMergeActor_OnWorkerDeadRequeuesHeadAndRejectsZombieReport(t *testing.T)
 	notifier := &fakeRunMergeNotifier{}
 	a, _ := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, notifier, &fakeReminderScheduler{})
 
-	sharedTarget := "integration"
 	for _, w := range []string{"worker.w1", "worker.w2"} {
 		_, eErr := a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
 			RunID:           "run-dead",
@@ -940,7 +872,6 @@ func TestMergeActor_OnWorkerDeadRequeuesHeadAndRejectsZombieReport(t *testing.T)
 			SourceNodeAddr:  w,
 			SourceEpoch:     1,
 			RepoURL:         "https://example.com/repo.git",
-			TargetBranch:    &sharedTarget,
 			CandidateBranch: "sofa/work/run-dead/" + w,
 			Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 		})
@@ -1046,7 +977,6 @@ func TestMergeActor_CancelByRunAbortsInFlightAndAdvancesOtherRun(t *testing.T) {
 		SourceNodeAddr:  "worker.a1",
 		SourceEpoch:     1,
 		RepoURL:         "https://example.com/repo.git",
-		TargetBranch:    &sharedTarget,
 		CandidateBranch: "sofa/work/run-A/a1",
 		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 	})
@@ -1059,7 +989,6 @@ func TestMergeActor_CancelByRunAbortsInFlightAndAdvancesOtherRun(t *testing.T) {
 		SourceNodeAddr:  "worker.a2",
 		SourceEpoch:     1,
 		RepoURL:         "https://example.com/repo.git",
-		TargetBranch:    &sharedTarget,
 		CandidateBranch: "sofa/work/run-A/a2",
 		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 	})
@@ -1072,7 +1001,6 @@ func TestMergeActor_CancelByRunAbortsInFlightAndAdvancesOtherRun(t *testing.T) {
 		SourceNodeAddr:  "worker.b1",
 		SourceEpoch:     1,
 		RepoURL:         "https://example.com/repo.git",
-		TargetBranch:    &sharedTarget,
 		CandidateBranch: "sofa/work/run-B/b1",
 		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 	})
@@ -1128,7 +1056,6 @@ func TestMergeActor_CancelByRunAbortsInFlightAndAdvancesOtherRun(t *testing.T) {
 		SourceNodeAddr:  "worker.a2",
 		SourceEpoch:     1,
 		RepoURL:         "https://example.com/repo.git",
-		TargetBranch:    &sharedTarget,
 		CandidateBranch: "sofa/work/run-A/a2",
 		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
 	})
@@ -1165,7 +1092,6 @@ func TestMergeActor_GitCredentialMaterializationAndMissingKeyError(t *testing.T)
 		SourceNodeAddr:  "worker.bad",
 		SourceEpoch:     1,
 		RepoURL:         "https://example.com/repo.git",
-		TargetBranch:    &sharedTarget,
 		CandidateBranch: "sofa/work/run-cred/bad",
 		TokenRef:        &missingRef,
 		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
@@ -1188,7 +1114,6 @@ func TestMergeActor_GitCredentialMaterializationAndMissingKeyError(t *testing.T)
 		SourceEpoch:     1,
 		Namespace:       "prod",
 		RepoURL:         "https://example.com/repo.git",
-		TargetBranch:    &sharedTarget,
 		CandidateBranch: "sofa/work/run-cred/good",
 		TokenRef:        &tokRef,
 		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},

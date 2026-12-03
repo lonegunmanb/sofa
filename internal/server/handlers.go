@@ -387,8 +387,6 @@ func writeJSONError(w http.ResponseWriter, status int, msg string) {
 
 func decodeRunBackendError(w http.ResponseWriter, err error) {
 	switch {
-	case errors.Is(err, run.ErrAlreadyMergedSharedBranch):
-		writeJSONError(w, http.StatusConflict, err.Error())
 	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
 	case errors.Is(err, run.ErrRunConflict):

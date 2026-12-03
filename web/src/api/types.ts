@@ -67,7 +67,6 @@ export interface NodeRunSummary {
   work_branch?: string
   commit_sha?: string
   artifacts?: PublishedArtifact[]
-  merged_into_shared_branch?: boolean
   dynamic_keys?: string[]
   error_message?: string
   depends_on?: string[]

@@ -35,24 +35,17 @@ var (
 	ErrInvalidTarget = errors.New("merge: invalid merge target")
 )
 
-// EffectiveTargetBranch resolves the effective target branch and whether it is an explicit shared branch.
-// When explicitTarget is nil or blank, it returns git.WorkBranchName(runID, mergeNodeCanonicalAddr) with shared=false.
-// When explicitTarget is non-empty, it validates/normalizes the branch name and returns shared=true.
-func EffectiveTargetBranch(runID, mergeNodeCanonicalAddr string, explicitTarget *string) (branch string, shared bool, err error) {
-	if explicitTarget != nil && strings.TrimSpace(*explicitTarget) != "" {
-		cleanBranch, normErr := git.NormalizeBranchName(*explicitTarget)
-		if normErr != nil {
-			return "", false, fmt.Errorf("%w: %w", ErrInvalidTarget, normErr)
-		}
-		return cleanBranch, true, nil
-	}
+// EffectiveTargetBranch resolves the effective target branch for a merge node. Every merge node
+// always integrates onto the Run-exclusive managed branch git.WorkBranchName(runID, addr); the
+// former explicit `merge.target_branch` shared branch was removed in 056b.
+func EffectiveTargetBranch(runID, mergeNodeCanonicalAddr string) (string, error) {
 	if strings.TrimSpace(runID) == "" {
-		return "", false, fmt.Errorf("%w: run_id is required when target_branch is unset", ErrInvalidTarget)
+		return "", fmt.Errorf("%w: run_id is required", ErrInvalidTarget)
 	}
 	if strings.TrimSpace(mergeNodeCanonicalAddr) == "" {
-		return "", false, fmt.Errorf("%w: merge_node_addr is required when target_branch is unset", ErrInvalidTarget)
+		return "", fmt.Errorf("%w: merge_node_addr is required", ErrInvalidTarget)
 	}
-	return git.WorkBranchName(runID, mergeNodeCanonicalAddr), false, nil
+	return git.WorkBranchName(runID, mergeNodeCanonicalAddr), nil
 }
 
 // MergeActorID computes the deterministic, URL-safe 64-char lowercase hex Dapr Actor ID for (repoURL, effectiveTargetBranch).
@@ -94,36 +87,34 @@ type CandidateTicket struct {
 	SourceEpoch    uint64 `json:"source_epoch"`
 	RepoURL        string `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource        string                        `json:"based_source,omitempty"`
-	BaseSHA            string                        `json:"base_sha,omitempty"`
-	TargetBranch       string                        `json:"target_branch"`
-	ExplicitTarget     *string                       `json:"explicit_target,omitempty"`
-	SharedTargetBranch bool                          `json:"shared_target_branch"`
-	CandidateBranch    string                        `json:"candidate_branch"`
-	Namespace          string                        `json:"namespace,omitempty"`
-	RunOverrides       map[string]string             `json:"run_overrides,omitempty"`
-	RequiredEnvKeys    []string                      `json:"required_env_keys,omitempty"`
-	TokenRef           *string                       `json:"token_ref,omitempty"`
-	SSHKeyRef          *string                       `json:"ssh_key_ref,omitempty"`
-	Auth               git.AuthConfig                `json:"auth,omitempty"`
-	RequiredArch       string                        `json:"required_arch,omitempty"`
-	Sandbox            sandboxspec.SandboxConfig     `json:"sandbox"`
-	Gatekeepers        []workerspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
-	PlanBlobKey        string                        `json:"plan_blob_key,omitempty"`
-	PlanSHA256         string                        `json:"plan_sha256,omitempty"`
-	BundlePath         string                        `json:"bundle_path,omitempty"`
-	ImportsDir         string                        `json:"imports_dir,omitempty"`
-	Status             TicketStatus                  `json:"status"`
-	Attempt            uint64                        `json:"attempt,omitempty"`
-	LeaseID            string                        `json:"lease_id,omitempty"`
-	LeaseKey           string                        `json:"lease_key,omitempty"`
-	WorkerProcessID    string                        `json:"worker_process_id,omitempty"`
-	WorkerAppID        string                        `json:"worker_app_id,omitempty"`
-	MergedCommitSHA    string                        `json:"merged_commit_sha,omitempty"`
-	LatestTargetSHA    string                        `json:"latest_target_sha,omitempty"`
-	ErrorMessage       string                        `json:"error_message,omitempty"`
-	EnqueuedAt         time.Time                     `json:"enqueued_at"`
-	UpdatedAt          time.Time                     `json:"updated_at"`
+	BasedSource     string                        `json:"based_source,omitempty"`
+	BaseSHA         string                        `json:"base_sha,omitempty"`
+	TargetBranch    string                        `json:"target_branch"`
+	CandidateBranch string                        `json:"candidate_branch"`
+	Namespace       string                        `json:"namespace,omitempty"`
+	RunOverrides    map[string]string             `json:"run_overrides,omitempty"`
+	RequiredEnvKeys []string                      `json:"required_env_keys,omitempty"`
+	TokenRef        *string                       `json:"token_ref,omitempty"`
+	SSHKeyRef       *string                       `json:"ssh_key_ref,omitempty"`
+	Auth            git.AuthConfig                `json:"auth,omitempty"`
+	RequiredArch    string                        `json:"required_arch,omitempty"`
+	Sandbox         sandboxspec.SandboxConfig     `json:"sandbox"`
+	Gatekeepers     []workerspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
+	PlanBlobKey     string                        `json:"plan_blob_key,omitempty"`
+	PlanSHA256      string                        `json:"plan_sha256,omitempty"`
+	BundlePath      string                        `json:"bundle_path,omitempty"`
+	ImportsDir      string                        `json:"imports_dir,omitempty"`
+	Status          TicketStatus                  `json:"status"`
+	Attempt         uint64                        `json:"attempt,omitempty"`
+	LeaseID         string                        `json:"lease_id,omitempty"`
+	LeaseKey        string                        `json:"lease_key,omitempty"`
+	WorkerProcessID string                        `json:"worker_process_id,omitempty"`
+	WorkerAppID     string                        `json:"worker_app_id,omitempty"`
+	MergedCommitSHA string                        `json:"merged_commit_sha,omitempty"`
+	LatestTargetSHA string                        `json:"latest_target_sha,omitempty"`
+	ErrorMessage    string                        `json:"error_message,omitempty"`
+	EnqueuedAt      time.Time                     `json:"enqueued_at"`
+	UpdatedAt       time.Time                     `json:"updated_at"`
 }
 
 // ConfigResolver resolves scoped minimal Env/Secret keys via ConfigActor.
@@ -157,19 +148,17 @@ type RegisterManagedBranchReq struct {
 
 // MergeCandidateNotification informs RunActor of a merge candidate's outcome (success, rework_source, or error).
 type MergeCandidateNotification struct {
-	RequestID              string                      `json:"request_id"`
-	RunID                  string                      `json:"run_id"`
-	MergeNodeAddr          string                      `json:"merge_node_addr"`
-	MergeEpoch             uint64                      `json:"merge_epoch"`
-	SourceNodeAddr         string                      `json:"source_node_addr"`
-	SourceEpoch            uint64                      `json:"source_epoch"`
-	CandidateBranch        string                      `json:"candidate_branch"`
-	TargetBranch           string                      `json:"target_branch"`
-	SharedTargetBranch     bool                        `json:"shared_target_branch"`
-	MergedIntoSharedBranch bool                        `json:"merged_into_shared_branch"`
-	Result                 runner.MergeCandidateResult `json:"result"`
-	ErrorMessage           string                      `json:"error_message,omitempty"`
-	OccurredAt             time.Time                   `json:"occurred_at"`
+	RequestID       string                      `json:"request_id"`
+	RunID           string                      `json:"run_id"`
+	MergeNodeAddr   string                      `json:"merge_node_addr"`
+	MergeEpoch      uint64                      `json:"merge_epoch"`
+	SourceNodeAddr  string                      `json:"source_node_addr"`
+	SourceEpoch     uint64                      `json:"source_epoch"`
+	CandidateBranch string                      `json:"candidate_branch"`
+	TargetBranch    string                      `json:"target_branch"`
+	Result          runner.MergeCandidateResult `json:"result"`
+	ErrorMessage    string                      `json:"error_message,omitempty"`
+	OccurredAt      time.Time                   `json:"occurred_at"`
 }
 
 // MergeAckResult is the RunActor's wire-level acknowledgement of a merge candidate notification.
@@ -221,7 +210,6 @@ type EnqueueCandidateReq struct {
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource         string                        `json:"based_source,omitempty"`
 	BaseSHA             string                        `json:"base_sha,omitempty"`
-	TargetBranch        *string                       `json:"target_branch,omitempty"`
 	BranchPreRegistered bool                          `json:"branch_pre_registered,omitempty"`
 	CandidateBranch     string                        `json:"candidate_branch"`
 	Namespace           string                        `json:"namespace,omitempty"`
@@ -281,11 +269,10 @@ type GetMergeStateReq struct{}
 
 // GetMergeStateResp returns a defensive snapshot of the MergeActor queue and LatestTargetSHA.
 type GetMergeStateResp struct {
-	RepoURL            string            `json:"repo_url,omitempty"`
-	TargetBranch       string            `json:"target_branch,omitempty"`
-	SharedTargetBranch bool              `json:"shared_target_branch,omitempty"`
-	LatestTargetSHA    string            `json:"latest_target_sha,omitempty"`
-	InFlight           *CandidateTicket  `json:"in_flight,omitempty"`
-	Queue              []CandidateTicket `json:"queue,omitempty"`
-	History            []CandidateTicket `json:"history,omitempty"`
+	RepoURL         string            `json:"repo_url,omitempty"`
+	TargetBranch    string            `json:"target_branch,omitempty"`
+	LatestTargetSHA string            `json:"latest_target_sha,omitempty"`
+	InFlight        *CandidateTicket  `json:"in_flight,omitempty"`
+	Queue           []CandidateTicket `json:"queue,omitempty"`
+	History         []CandidateTicket `json:"history,omitempty"`
 }
