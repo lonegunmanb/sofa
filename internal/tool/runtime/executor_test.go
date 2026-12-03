@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -58,6 +59,22 @@ func buildTestGoToolSpec(t *testing.T, id, name, source string, quotePaths [][]s
 }
 
 func runNativeCompiledBinary(ctx context.Context, binPath string, stdin []byte) (string, string, int, error) {
+	// Overlay-backed filesystems can briefly report ETXTBSY when executing a binary that was
+	// just written and renamed into place, even though no descriptor remains open. That is an
+	// OS-level refusal rather than a result of the tool, so retry briefly before failing.
+	var execErr error
+	for attempt := 0; attempt < 5; attempt++ {
+		stdout, stderr, exitCode, err := execNativeCompiledBinary(ctx, binPath, stdin)
+		if err == nil || !errors.Is(err, syscall.ETXTBSY) {
+			return stdout, stderr, exitCode, err
+		}
+		execErr = err
+		time.Sleep(20 * time.Millisecond)
+	}
+	return "", "", -1, execErr
+}
+
+func execNativeCompiledBinary(ctx context.Context, binPath string, stdin []byte) (string, string, int, error) {
 	cmd := exec.CommandContext(ctx, binPath)
 	cmd.Stdin = bytes.NewReader(stdin)
 	var stdout, stderr bytes.Buffer

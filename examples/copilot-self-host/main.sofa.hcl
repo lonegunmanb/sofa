@@ -18,9 +18,9 @@ sandbox "go_dev" {
   }
 }
 
-sandbox "qc_audit" {
+sandbox "merge_env" {
   runtime = "podman"
-  image   = var.qc_sandbox_image
+  image   = var.merge_sandbox_image
 
   dynamic "mount" {
     for_each = var.go_mod_cache_dir != null ? [var.go_mod_cache_dir] : []
@@ -165,7 +165,6 @@ dynamic_worker "implement_slices" {
       }
 
       qc = {
-        sandbox          = sandbox.qc_audit
         harness          = harness.copilot
         model_provider   = model_provider.qc
         model            = var.qc_model
@@ -193,7 +192,7 @@ dynamic_worker "implement_slices" {
 
 merge "integrate" {
   upstream       = worker.plan_slices
-  sandbox        = sandbox.qc_audit
+  sandbox        = sandbox.merge_env
   sources        = dynamic_worker.implement_slices
   strategy       = "rebase"
   max_reworks    = 2

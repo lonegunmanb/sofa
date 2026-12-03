@@ -40,7 +40,6 @@ type nestingHarness struct {
 
 type nestingOptions struct {
 	workNesting          bool
-	qcNesting            bool
 	engine               sandboxruntime.Engine
 	statusPaths          []git.ChangedPath
 	gatekeeperFailures   []*sandboxruntime.GatekeeperFailure
@@ -173,11 +172,6 @@ func newNestingHarness(t *testing.T, opts nestingOptions) *nestingHarness {
 		ws.ContainerNesting = nestingSpec()
 		sandboxes["sandbox.work"] = ws
 	}
-	if opts.qcNesting {
-		qs := sandboxes["sandbox.qc"]
-		qs.ContainerNesting = nestingSpec()
-		sandboxes["sandbox.qc"] = qs
-	}
 
 	maxGatekeeperReworks := opts.maxGatekeeperReworks
 	if maxGatekeeperReworks == 0 {
@@ -240,7 +234,6 @@ func workerspecConfig(maxQCRounds int) workerspec.Config {
 			"summary": {Name: "summary", Type: "file", Path: "summary.md", Required: true},
 		},
 		QC: &workerspec.QCConfig{
-			Sandbox:     baseSandboxRef("qc"),
 			Criteria:    cty.MapVal(map[string]cty.Value{"c": cty.StringVal("ok")}),
 			MaxQCRounds: maxQCRounds,
 			// A gatekeeper is required so every nesting test exercises the verdict boundary that
@@ -307,23 +300,26 @@ func TestRunnerWorkReworkReusesSameNestingStorageVolume(t *testing.T) {
 	}
 }
 
-// TestRunnerQCSessionsAlwaysHaveEmptyNestingStorageVolume pins the Gatekeeper/QC boundary even
-// when only the QC sandbox declares container_nesting.
-func TestRunnerQCSessionsAlwaysHaveEmptyNestingStorageVolume(t *testing.T) {
-	h := newNestingHarness(t, nestingOptions{qcNesting: true})
+// TestRunnerQCSessionsShareWorkerSandboxWithoutNestingVolume pins the Gatekeeper/QC boundary: the
+// QC session receives the owning worker sandbox (including its container_nesting spec) but never
+// the work image store.
+func TestRunnerQCSessionsShareWorkerSandboxWithoutNestingVolume(t *testing.T) {
+	h := newNestingHarness(t, nestingOptions{workNesting: true})
 	outcome, err := h.run(t)
 	require.NoError(t, err)
 	require.Equal(t, runner.StatusSucceeded, outcome.Status)
 
+	workSandbox := h.request.Sandboxes["sandbox.work"]
 	qcRequests := h.qcTurns
-	require.Len(t, qcRequests, 1)
+	require.NotEmpty(t, qcRequests)
 	for i, req := range qcRequests {
 		assert.Empty(t, req.NestingStorageVolume, "QC session %d must never mount a nesting volume", i)
+		assert.Equal(t, workSandbox, req.Sandbox, "QC session %d must run in the owning worker sandbox", i)
 	}
-	assert.Empty(t, h.engine.createdVolumes, "no Work nesting means no node-level image store")
 	require.NotEmpty(t, h.engine.calls)
 	for i, spec := range h.engine.calls {
 		assert.Empty(t, spec.NestingStorageVolume, "gatekeeper run %d must never mount a nesting volume", i)
+		assert.Equal(t, workSandbox, spec.Sandbox, "gatekeeper run %d must run in the owning worker sandbox", i)
 	}
 }
 

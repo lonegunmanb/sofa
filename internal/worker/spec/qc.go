@@ -20,7 +20,6 @@ const (
 var (
 	qcAllowedAttrs = map[string]struct{}{
 		"criteria":                  {},
-		"sandbox":                   {},
 		"harness":                   {},
 		"model_provider":            {},
 		"model":                     {},
@@ -46,7 +45,6 @@ var (
 
 type QCConfig struct {
 	Criteria                cty.Value
-	Sandbox                 cty.Value
 	Harness                 cty.Value
 	ModelProvider           cty.Value
 	ModelProviderSet        bool
@@ -167,7 +165,6 @@ func decodeQC(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) (QCC
 
 	result := QCConfig{
 		Criteria:                criteria,
-		Sandbox:                 cty.NullVal(cty.EmptyObject),
 		Harness:                 cty.NullVal(cty.EmptyObject),
 		ModelProvider:           cty.NullVal(cty.EmptyObject),
 		MaxQCRounds:             maxRounds,
@@ -234,9 +231,6 @@ func decodeQC(block *golden.HclBlock, ctx *hcl.EvalContext, deferred *bool) (QCC
 		return QCConfig{}, err
 	}
 
-	if result.Sandbox, err = optionalBlockReference(block, ctx, "sandbox", "sandbox", "qc"); err != nil {
-		return QCConfig{}, err
-	}
 	if result.Harness, err = optionalBlockReference(block, ctx, "harness", "harness", "qc"); err != nil {
 		return QCConfig{}, err
 	}

@@ -131,7 +131,6 @@ func TestEffectiveQCSettings_ParityWithRunnerResolvedQCSession(t *testing.T) {
 				qc.ModelProviderSet = true
 				qc.ModelProvider = baseProviderRef("gemini")
 				qc.Harness = baseHarnessRef("antigravity")
-				qc.Sandbox = baseSandboxRef("qc")
 			},
 		},
 		{
@@ -162,6 +161,7 @@ func TestEffectiveQCSettings_ParityWithRunnerResolvedQCSession(t *testing.T) {
 				assert.Equal(t, parityProviders()[effective.ModelProvider].Endpoint, qcCfg.Provider.BaseURL)
 			}
 
+			assert.Equal(t, "sandbox.work", effective.Sandbox, "qc always inherits the owning worker sandbox")
 			wantSandbox := testSandboxes()[effective.Sandbox]
 			assert.Equal(t, wantSandbox.Image, qcReq.Sandbox.Image)
 			wantHarness := testHarnesses()[effective.Harness]

@@ -58,14 +58,14 @@ variable "work_sandbox_image" {
   }
 }
 
-variable "qc_sandbox_image" {
+variable "merge_sandbox_image" {
   type        = string
-  description = "Container image used by the independent read-only Copilot QC sandbox."
+  description = "Container image used by the merge sandbox that integrates the slice branches."
   default     = "golang:1.27"
 
   validation {
-    condition     = length(trimspace(var.qc_sandbox_image)) > 0
-    error_message = "qc_sandbox_image must not be empty."
+    condition     = length(trimspace(var.merge_sandbox_image)) > 0
+    error_message = "merge_sandbox_image must not be empty."
   }
 }
 

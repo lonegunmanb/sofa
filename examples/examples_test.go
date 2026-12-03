@@ -165,8 +165,9 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	assert.True(t, summaryArt.NonEmpty)
 
 	require.NotNil(t, workerCfg.QC, "serialized_worker.implement_slices slices must configure qc")
-	assert.Equal(t, "sandbox.qc_audit", workerCfg.QC.Sandbox.GetAttr("address").AsString())
-	assert.Equal(t, "host", workerCfg.QC.Sandbox.GetAttr("runtime").AsString())
+	assert.Equal(t, "sandbox.go_dev", workerspec.BlockAddress(workerCfg.Sandbox),
+		"qc has no sandbox dimension: QC and Gatekeeper run in the owning worker sandbox")
+	assert.Equal(t, "host", workerCfg.Sandbox.GetAttr("runtime").AsString())
 	assert.Equal(t, "harness.agy", workerCfg.QC.Harness.GetAttr("address").AsString())
 	assert.True(t, workerCfg.QC.ModelProviderSet)
 	assert.True(t, workerCfg.QC.ModelProvider.IsNull(), "agy qc must set model_provider = null to bypass worker provider inheritance")

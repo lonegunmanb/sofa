@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -1133,7 +1132,9 @@ func TestWebSocket_GlobalAndRunFilteredPubSubFanOut(t *testing.T) {
 	ts := httptest.NewServer(srv.PublicHandler())
 	defer ts.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	// The overall budget covers dialing, subscriber registration, publishing and reads;
+	// it must tolerate a loaded `go test ./...` run where many packages compile in parallel.
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
 	wsBase := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/ws"
@@ -1147,31 +1148,74 @@ func TestWebSocket_GlobalAndRunFilteredPubSubFanOut(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = runAConn.Close(websocket.StatusNormalClosure, "") }()
 
+	type received struct {
+		ev  server.WSEvent
+		err error
+	}
+	// Reading must be in flight before Ping below: coder/websocket only processes control
+	// frames (and therefore pongs) from inside its read loop, which starts on the first Read.
+	readInto := func(c *websocket.Conn) <-chan received {
+		ch := make(chan received, 8)
+		go func() {
+			defer close(ch)
+			for {
+				_, data, rErr := c.Read(ctx)
+				if rErr != nil {
+					ch <- received{err: rErr}
+					return
+				}
+				var ev server.WSEvent
+				if uErr := json.Unmarshal(data, &ev); uErr != nil {
+					ch <- received{err: uErr}
+					return
+				}
+				ch <- received{ev: ev}
+			}
+		}()
+		return ch
+	}
+	globalEvents := readInto(globalConn)
+	runAEvents := readInto(runAConn)
+
+	// The hub registers a subscriber only after the WebSocket handshake completes, and the
+	// server's read loop (the only place that answers pings) starts strictly after that
+	// registration. A successful Ping therefore proves the subscription is live, so the
+	// publishes below cannot be dropped into a not-yet-registered hub.
+	pingCtx, pingCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer pingCancel()
+	require.NoError(t, globalConn.Ping(pingCtx), "global connection must be subscribed")
+	require.NoError(t, runAConn.Ping(pingCtx), "run-filtered connection must be subscribed")
+
 	// Publish one event for run-b and one for run-a via Hub / PubSub handler.
 	require.NoError(t, srv.HandlePubSubEvent(ctx, daemon.EventsTopic, []byte(`{"run_id":"run-b","node_addr":"worker.x","kind":"assistant_message","text":"from-b"}`)))
 	require.NoError(t, srv.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic, []byte(`{"run_id":"run-a","status":"RUNNING"}`)))
 
-	readEvent := func(c *websocket.Conn) server.WSEvent {
-		_, data, rErr := c.Read(ctx)
-		require.NoError(t, rErr)
-		var ev server.WSEvent
-		require.NoError(t, json.Unmarshal(data, &ev))
-		return ev
+	next := func(ch <-chan received, label string) server.WSEvent {
+		select {
+		case r, ok := <-ch:
+			require.True(t, ok, "%s: stream closed before the expected event", label)
+			require.NoError(t, r.err, label)
+			return r.ev
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "timed out waiting for an event", label)
+			return server.WSEvent{}
+		}
 	}
 
-	g1 := readEvent(globalConn)
-	g2 := readEvent(globalConn)
+	g1 := next(globalEvents, "global subscriber first event")
+	g2 := next(globalEvents, "global subscriber second event")
 	assert.Equal(t, "run-b", g1.RunID)
 	assert.Equal(t, "run-a", g2.RunID)
 
-	a1 := readEvent(runAConn)
+	a1 := next(runAEvents, "run-filtered subscriber event")
 	assert.Equal(t, "run-a", a1.RunID)
 
-	// Ensure runAConn received nothing from run-b.
-	shortCtx, shortCancel := context.WithTimeout(ctx, 120*time.Millisecond)
-	defer shortCancel()
-	_, _, extraErr := runAConn.Read(shortCtx)
-	assert.True(t, errors.Is(extraErr, context.DeadlineExceeded))
+	// Ensure the run-filtered subscriber received nothing from run-b.
+	select {
+	case r := <-runAEvents:
+		assert.Fail(t, "run-filtered subscriber must not receive events for another run", "got %+v (err %v)", r.ev, r.err)
+	case <-time.After(120 * time.Millisecond):
+	}
 }
 
 func TestEdgeCases_DirArtifactUIBlockedPathsAndConfigDeletes(t *testing.T) {

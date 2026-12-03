@@ -298,7 +298,6 @@ func runQCNegotiationScenario(
 			Prompt:        cty.StringVal("Implement the feature."),
 			QC: &workerspec.QCConfig{
 				Criteria:               cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
-				Sandbox:                baseSandboxRef("qc"),
 				Harness:                baseHarnessRef("antigravity"),
 				MaxQCRounds:            4,
 				MaxQCNegotiationRounds: maxNegotiationRounds,

@@ -208,7 +208,7 @@ worker "specify" {
 	}
 }
 
-func TestWorkerQCIndependentSandboxAndProfileDAG(t *testing.T) {
+func TestWorkerQCBindsOwningWorkerSandboxDAG(t *testing.T) {
 	dir := t.TempDir()
 	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
 source "project" {
@@ -231,12 +231,12 @@ harness "local" {}
 worker "implement" {
   upstream  = { source = source.project, ref = "main" }
   sandbox       = sandbox.work_env
+  harness       = harness.local
   model         = "gpt-5"
   profile       = "dev-fast"
   system_prompt = "implement"
 
   qc {
-    sandbox  = sandbox.sec_audit
     profile  = "opus-audit"
     criteria = { security = "must pass audit" }
   }
@@ -247,11 +247,11 @@ dynamic_worker "sweep" {
     name          = "a"
     upstream      = worker.implement
     sandbox       = sandbox.work_env
+    harness       = harness.local
     model         = "gpt-5"
     system_prompt = "sweep a"
 
     qc = {
-      sandbox  = sandbox.sec_audit
       profile  = "opus-audit"
       criteria = { audit = "ok" }
     }
@@ -266,11 +266,72 @@ dynamic_worker "sweep" {
 	ancestors, err := cfg.GetAncestors("worker.implement")
 	require.NoError(t, err)
 	require.Contains(t, ancestors, "sandbox.work_env")
-	require.Contains(t, ancestors, "sandbox.sec_audit")
+	require.NotContains(t, ancestors, "sandbox.sec_audit")
 
 	dynAncestors, err := cfg.GetAncestors("dynamic_worker.sweep")
 	require.NoError(t, err)
-	require.Contains(t, dynAncestors, "sandbox.sec_audit")
+	require.NotContains(t, dynAncestors, "sandbox.sec_audit")
+}
+
+func TestWorkerQCRejectsSandboxOverride(t *testing.T) {
+	const wantErr = `unsupported argument "sandbox" in qc block`
+	for name, body := range map[string]string{
+		"static worker": `
+worker "implement" {
+  upstream  = { source = source.project, ref = "main" }
+  sandbox       = sandbox.work_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "implement"
+
+  qc {
+    sandbox = sandbox.sec_audit
+  }
+}
+`,
+		"dynamic_worker element": `
+dynamic_worker "sweep" {
+  workers = [{
+    name          = "a"
+    upstream      = source.project
+    sandbox       = sandbox.work_env
+    harness       = harness.local
+    model         = "gpt-5"
+    system_prompt = "sweep a"
+
+    qc = {
+      sandbox = sandbox.sec_audit
+    }
+  }]
+}
+`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
+sandbox "work_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/work:1.27"
+}
+
+sandbox "sec_audit" {
+  runtime = "podman"
+  image   = "ghcr.io/example/audit:1.27"
+}
+
+harness "local" {}
+`+body)
+
+			cfg := newTestPlanner(t, dir, nil)
+			initPlanner(t, cfg, dir)
+			require.ErrorContains(t, cfg.RunPlan(), wantErr)
+		})
+	}
 }
 
 func TestWorkerStaticForEachUsesGoldenExpansion(t *testing.T) {

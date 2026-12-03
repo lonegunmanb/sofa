@@ -916,3 +916,19 @@ dynamic_worker "implement" {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), `unsupported argument "human_approval"`)
 }
+
+func TestDynamicWorkerQCRejectsSandbox(t *testing.T) {
+	src := fmt.Sprintf(`
+dynamic_worker "implement" {
+  workers = [
+    %s,
+  ]
+}
+`, workerElement("slice-2", `qc = {
+        sandbox  = sandbox.go_env
+        criteria = { a = "b" }
+      }`))
+
+	_, err := decodeDynamicWorkerHCL(t, src, nil)
+	require.ErrorContains(t, err, `unsupported argument "sandbox" in qc block`)
+}

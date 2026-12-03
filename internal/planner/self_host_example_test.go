@@ -28,7 +28,6 @@ var selfHostExamplePlannedNodes = []string{
 	// infrastructure
 	"source.repo",
 	"sandbox.go_dev",
-	"sandbox.qc_audit",
 	"harness.copilot",
 	"harness.agy",
 	"model_provider.work",

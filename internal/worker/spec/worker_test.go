@@ -1187,38 +1187,41 @@ func TestFallbackWithDynamicGatekeeperAndQuotedTarget(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestQCSandboxAndProfileOverrides(t *testing.T) {
-	// Default (omitted) and explicit null qc.sandbox normalize to null empty object.
-	for _, qcBody := range []string{
-		"criteria = { a = \"b\" }",
-		"sandbox  = null\n    profile  = null\n    criteria = { a = \"b\" }",
-	} {
-		w, err := decodeWorkerHCL(t, fmt.Sprintf("worker \"w\" { %s\n  qc {\n    %s\n  }\n}", validWorkerAttrs(), qcBody), nil)
-		require.NoError(t, err)
-		qc := w.WorkerConfig().QC
-		require.NotNil(t, qc)
-		require.True(t, qc.Sandbox.IsNull())
-		require.Equal(t, "", qc.Profile)
-	}
+func TestQCSandboxIsRejected(t *testing.T) {
+	const wantErr = `unsupported argument "sandbox" in qc block`
 
-	// Explicit qc.sandbox and qc.profile succeed.
+	// The qc block has no sandbox dimension: QC and Gatekeeper always run with the owning
+	// worker's sandbox. Explicit null is rejected exactly like a block reference.
+	for _, qcBody := range []string{
+		"sandbox = sandbox.go_env\n    criteria = { a = \"b\" }",
+		"sandbox = null\n    criteria = { a = \"b\" }",
+		"sandbox = harness.local\n    criteria = { a = \"b\" }",
+	} {
+		_, err := decodeWorkerHCL(t, fmt.Sprintf("worker \"w\" { %s\n  qc {\n    %s\n  }\n}", validWorkerAttrs(), qcBody), nil)
+		require.ErrorContains(t, err, wantErr)
+	}
+}
+
+func TestQCSupportedDimensionsStillDecode(t *testing.T) {
 	w, err := decodeWorkerHCL(t, fmt.Sprintf(`worker "w" { %s
   qc {
-    sandbox  = sandbox.go_env
-    profile  = "opus-audit"
-    criteria = { a = "b" }
+    harness          = harness.local
+    model_provider   = model_provider.openai
+    model            = "gpt-5"
+    profile          = "opus-audit"
+    criteria         = { a = "b" }
   }
 }`, validWorkerAttrs()), nil)
 	require.NoError(t, err)
 	qc := w.WorkerConfig().QC
 	require.NotNil(t, qc)
-	require.False(t, qc.Sandbox.IsNull())
-	require.Equal(t, "sandbox.go_env", qc.Sandbox.GetAttr("address").AsString())
+	require.Equal(t, "harness.local", qc.Harness.GetAttr("address").AsString())
+	require.Equal(t, "gpt-5", qc.Model)
 	require.Equal(t, "opus-audit", qc.Profile)
+}
 
-	// Invalid qc.sandbox and blank qc.profile MUST fail.
+func TestQCProfileValidation(t *testing.T) {
 	for _, badQC := range []string{
-		"sandbox  = harness.local\n    criteria = { a = \"b\" }",
 		"profile  = \"   \"\n    criteria = { a = \"b\" }",
 		"profile  = 42\n    criteria = { a = \"b\" }",
 	} {

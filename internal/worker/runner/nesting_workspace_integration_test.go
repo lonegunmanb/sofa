@@ -313,7 +313,6 @@ func newNestingIntegrationHarness(t *testing.T, opts nestingIntegrationOptions) 
 		Resources:      &sandboxspec.ResourcesSpec{CPUs: "2", Memory: "2g"},
 	}
 	workSandbox := sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none", ContainerNesting: nesting}
-	qcSandbox := sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none", ContainerNesting: nesting}
 	writable := opts.writable
 	if writable == nil {
 		writable = []string{"allowed/**"}
@@ -329,7 +328,6 @@ func newNestingIntegrationHarness(t *testing.T, opts nestingIntegrationOptions) 
 		TempRoot:    tempRoot,
 		Sandboxes: map[string]sandboxspec.SandboxConfig{
 			"sandbox.work": workSandbox,
-			"sandbox.qc":   qcSandbox,
 		},
 		Harnesses:      map[string]harnessspec.HarnessConfig{"harness.scripted": {Name: "scripted"}},
 		ModelProviders: testProviders(),
@@ -344,7 +342,6 @@ func newNestingIntegrationHarness(t *testing.T, opts nestingIntegrationOptions) 
 				"report": {Name: "report", Type: "file", Path: "report.json", Description: "report", Required: true, NonEmpty: true},
 			},
 			QC: &workerspec.QCConfig{
-				Sandbox:     baseSandboxRef("qc"),
 				Criteria:    cty.MapVal(map[string]cty.Value{"feature_content": cty.StringVal("feature.txt must match")}),
 				Model:       "qc-model",
 				MaxQCRounds: 1,
@@ -362,16 +359,28 @@ func (h *nestingIntegrationHarness) run() (runner.NodeOutcome, error) {
 	return h.runner.Run(context.Background(), h.request)
 }
 
-// execRootDir resolves the single per-attempt exec root the runner created.
+// execRootDir resolves the single per-attempt exec root the runner created. The temp root also
+// holds the persistent plugin log directory (`plugin-logs/<run>`), which is not an exec root.
 func (h *nestingIntegrationHarness) execRootDir() (string, error) {
 	matches, err := filepath.Glob(filepath.Join(h.tempRoot, "*", "*"))
 	if err != nil {
 		return "", err
 	}
-	if len(matches) != 1 {
-		return "", fmt.Errorf("expected exactly one exec root under %s, got %v", h.tempRoot, matches)
+	roots := make([]string, 0, len(matches))
+	for _, match := range matches {
+		rel, relErr := filepath.Rel(h.tempRoot, match)
+		if relErr != nil {
+			return "", relErr
+		}
+		if strings.HasPrefix(rel, "plugin-logs"+string(filepath.Separator)) {
+			continue
+		}
+		roots = append(roots, match)
 	}
-	return matches[0], nil
+	if len(roots) != 1 {
+		return "", fmt.Errorf("expected exactly one exec root under %s, got %v", h.tempRoot, roots)
+	}
+	return roots[0], nil
 }
 
 // execRootPath resolves the exec root or records a problem and returns the best guess.

@@ -1620,7 +1620,6 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 	}
 	return &workerspec.QCConfig{
 		Criteria:                criteria,
-		Sandbox:                 defaultNullObject(attrOrNil(val, "sandbox")),
 		Harness:                 defaultNullObject(attrOrNil(val, "harness")),
 		ModelProvider:           mp,
 		ModelProviderSet:        mpSet,
