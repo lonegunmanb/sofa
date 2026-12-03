@@ -159,6 +159,9 @@ const (
 	DecisionKindHumanApproval   DecisionCardKind = "human_approval"
 	// DecisionKindTrapHuman is raised by a `trap "human"` step on the host's `after` chain.
 	DecisionKindTrapHuman DecisionCardKind = "trap_human"
+	// DecisionKindTrapPRClosed is raised when a `trap "github_pr"` poll observes the PR closed
+	// without merge; the RunActor owns the card and offers continue_rework / abort_run.
+	DecisionKindTrapPRClosed DecisionCardKind = "trap_pr_closed"
 )
 
 // TrapOption is one selectable answer of a `trap "human"` decision card.

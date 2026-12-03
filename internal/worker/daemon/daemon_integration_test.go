@@ -10,7 +10,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -494,4 +497,138 @@ type nodeReporterFunc func(ctx context.Context, report daemon.NodeOutcomeReport)
 
 func (f nodeReporterFunc) ReportNodeOutcome(ctx context.Context, report daemon.NodeOutcomeReport) error {
 	return f(ctx, report)
+}
+
+// pollTrapDaprAvailable mirrors the after-chain integration gate: the endpoint test needs a
+// real daprd sidecar and skips deterministically when the runtime is not installed.
+func pollTrapDaprAvailable() bool {
+	if _, err := exec.LookPath("daprd"); err == nil {
+		return true
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return false
+	}
+	bin := "daprd"
+	if goruntime.GOOS == "windows" {
+		bin = "daprd.exe"
+	}
+	_, statErr := os.Stat(filepath.Join(home, ".dapr", "bin", bin))
+	return statErr == nil
+}
+
+// TestWorkerDaemon_PollTrapOverRealDapr invokes the `poll_trap` route through a real daprd
+// sidecar: it asserts the frozen wire keys on both directions (always-present `step_index`,
+// `timeout_nanos` / `poll_interval_nanos`), one probe invocation per call, and the
+// WAITING -> PASS transition crossing the Dapr boundary instead of a fake handler.
+func TestWorkerDaemon_PollTrapOverRealDapr(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("host tool fixture requires a POSIX shell")
+	}
+	if !pollTrapDaprAvailable() {
+		t.Skip("daprd is required for the poll_trap transport boundary; install Dapr or skip")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	appID := "sofa-worker-poll-it"
+	srv, tok := startWorkerCallbackServer(t, nil, nil)
+	defer srv.stop(t)
+
+	// The probe tool runs in host mode in dev mode: the sandbox program is a POSIX shell that
+	// reports `pending` until a marker file exists, then `ready`.
+	markerPath := filepath.Join(t.TempDir(), "ready")
+	counterPath := filepath.Join(t.TempDir(), "invocations")
+	tool := hostProbeTool(t,
+		`printf 'x' >> `+counterPath+`; if [ -f `+markerPath+` ]; then `+
+			`printf '{"status":"ready","summary":"all green"}'; else `+
+			`printf '{"status":"pending","summary":"waiting on CI"}'; fi`)
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:      "proc-poll-it",
+		AppID:          appID,
+		FixedAppID:     appID,
+		DevMode:        true,
+		MaxConcurrency: 1,
+		Arch:           "linux/amd64",
+	})
+	require.NoError(t, err)
+	require.NoError(t, d.RegisterHandlers(srv.svc))
+	require.NoError(t, d.Start(ctx))
+	defer func() {
+		_ = d.Stop(context.Background())
+	}()
+
+	mgr, err := daprhost.NewManager(daprhost.Options{
+		StateDir: filepath.Join(t.TempDir(), "worker"),
+		AppID:    appID,
+		AppPort:  srv.port,
+	})
+	require.NoError(t, err)
+	tok.Store(mgr.AppAPIToken())
+
+	client, err := mgr.Start(ctx)
+	require.NoError(t, err)
+	defer func() {
+		_ = mgr.Stop(context.Background())
+	}()
+
+	req := probeTrapRequest(t, tool, "")
+	req.ProcessID = "proc-poll-it"
+	req.BundleDir = t.TempDir()
+	req.WorkspaceDir = t.TempDir()
+	timeoutNanos := int64(time.Minute)
+	pollIntervalNanos := int64(time.Second)
+	req.TimeoutNanos = &timeoutNanos
+	req.PollIntervalNanos = &pollIntervalNanos
+
+	body, err := json.Marshal(req)
+	require.NoError(t, err)
+	require.Contains(t, string(body), `"step_index":1`, "the step index must stay on the wire")
+	require.Contains(t, string(body), `"timeout_nanos":`, "the frozen timeout key must be on the wire")
+	require.Contains(t, string(body), `"poll_interval_nanos":`, "the frozen poll interval key must be on the wire")
+
+	zeroStepBody, err := json.Marshal(func() daemon.PollTrapRequest {
+		clone := req
+		clone.StepIndex = 0
+		return clone
+	}())
+	require.NoError(t, err)
+	require.Contains(t, string(zeroStepBody), `"step_index":0`,
+		"step index zero must still be serialized, not omitted")
+
+	invoke := func(payload []byte) []byte {
+		raw, invokeErr := client.InvokeMethodWithContent(ctx, appID, "poll_trap", "POST",
+			&daprclient.DataContent{ContentType: "application/json", Data: payload})
+		require.NoError(t, invokeErr, "poll_trap must be reachable over the Dapr service invocation API")
+		return raw
+	}
+
+	firstRaw := invoke(body)
+	require.Contains(t, string(firstRaw), `"step_index":1`)
+	require.Contains(t, string(firstRaw), `"accepted":true`)
+	require.Contains(t, string(firstRaw), `"state":"WAITING"`)
+	var first daemon.PollTrapResponse
+	require.NoError(t, json.Unmarshal(firstRaw, &first))
+	assert.Equal(t, "WAITING", first.State)
+	assert.Equal(t, "pending", first.LastObserved)
+	assert.Equal(t, "worker.build", first.HostNodeAddr)
+	assert.Equal(t, "proc-poll-it", first.ProcessID)
+	assert.Equal(t, 7, first.StepIndex)
+
+	require.NoError(t, os.WriteFile(markerPath, []byte("ready\n"), 0o644))
+	secondRaw := invoke(body)
+	var second daemon.PollTrapResponse
+	require.NoError(t, json.Unmarshal(secondRaw, &second))
+	assert.Equal(t, "PASS", second.State, "the marker must flip the poll to PASS over the wire")
+	assert.Equal(t, "ready", second.LastObserved)
+	assert.NotEmpty(t, second.Output.TypeJSON, "a PASS must carry its typed outcome")
+	out := decodeActionWire(t, second.Output)
+	require.True(t, out.Type().IsObjectType())
+	assert.Equal(t, "ready", out.GetAttr("outcome").AsString())
+
+	counted, readErr := os.ReadFile(counterPath)
+	require.NoError(t, readErr)
+	assert.Equal(t, "xx", string(counted), "each poll_trap call runs the probe tool exactly once")
+	assert.Equal(t, 0, d.ActiveTaskCount(), "polling never holds a worker slot")
 }

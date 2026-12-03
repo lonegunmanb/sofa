@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -1633,4 +1635,927 @@ worker "w1" {
 	assert.Equal(t, run.RunStatusSucceeded, state.Status,
 		"declarative trap blocks must never gate run success")
 	assert.Equal(t, 0, h.actionDisp.dispatchCount())
+}
+
+// ---------------------------------------------------------------------------
+// Slice 052c — RunActor-driven `trap "probe"` / `trap "github_pr"` polling.
+// ---------------------------------------------------------------------------
+
+// pollWireValue encodes a cty value as the wire shape `PollTrapResponse.Output` carries.
+func pollWireValue(t *testing.T, v cty.Value) daemon.ActionWireValue {
+	t.Helper()
+	typeJSON, err := ctyjson.MarshalType(v.Type())
+	require.NoError(t, err)
+	valueJSON, err := ctyjson.Marshal(v, v.Type())
+	require.NoError(t, err)
+	return daemon.ActionWireValue{TypeJSON: typeJSON, ValueJSON: valueJSON}
+}
+
+// awaitPolls waits until the fake dispatcher recorded at least want poll attempts.
+func awaitPolls(t *testing.T, h *runHarness, want int) []pollTrapCall {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if calls := h.actionDisp.pollCallSnapshot(); len(calls) >= want {
+			return calls
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("expected %d trap polls, got %d", want, h.actionDisp.pollCount())
+	return nil
+}
+
+// awaitNoMorePolls asserts no further poll is dispatched within a short settle window.
+func awaitNoMorePolls(t *testing.T, h *runHarness, want int) {
+	t.Helper()
+	deadline := time.Now().Add(150 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if got := h.actionDisp.pollCount(); got != want {
+			t.Fatalf("expected exactly %d trap polls, got %d", want, got)
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+}
+
+// awaitAdvanceCalls waits until the host NodeActor recorded want rework advances.
+func awaitAdvanceCalls(t *testing.T, h *runHarness, canon string, want int) fakeNodeRecord {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		rec := h.nodeCtrl.snapshot(h.runID, canon)
+		if len(rec.advanceCalls) >= want {
+			return rec
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	rec := h.nodeCtrl.snapshot(h.runID, canon)
+	t.Fatalf("expected %d advance calls on %s, got %d", want, canon, len(rec.advanceCalls))
+	return rec
+}
+
+const probeTrapRoots = `
+trap "probe" "gate" {
+  tool      = go_tool.list.id
+  sandbox   = sandbox.go_env
+  pass_on   = ["ready"]
+}
+`
+
+const probeTrapWorkerTail = `
+action "tool" "publish" {
+  tool = go_tool.list.id
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = %AFTER%
+}
+`
+
+// startProbeTrapRun starts a run whose `w1` host owns the given trap chain.
+func startProbeTrapRun(t *testing.T, runID, trapBody, after string) *runHarness {
+	t.Helper()
+	body := trapBody
+	if body == "" {
+		body = probeTrapRoots
+	}
+	body += strings.ReplaceAll(probeTrapWorkerTail, "%AFTER%", after)
+	return startAfterChainRun(t, runID, body)
+}
+
+// pendingPRClosedCard returns the pending RunActor-owned `trap_pr_closed` card.
+func pendingPRClosedCard(t *testing.T, h *runHarness) *node.DecisionCard {
+	t.Helper()
+	resp, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{})
+	require.NoError(t, err)
+	for i := range resp.Decisions {
+		if resp.Decisions[i].Kind == node.DecisionKindTrapPRClosed &&
+			resp.Decisions[i].Status == node.DecisionStatusPending {
+			card := resp.Decisions[i]
+			return &card
+		}
+	}
+	return nil
+}
+
+// awaitAfterStep waits until the after-step at index satisfies ok. Poll replies apply
+// asynchronously, so tests must settle on persisted state rather than on dispatch counts alone.
+func awaitAfterStep(t *testing.T, h *runHarness, hostCanon string, index int, what string, ok func(run.AfterStepRecord) bool) run.NodeRunSummary {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var last run.NodeRunSummary
+	for time.Now().Before(deadline) {
+		last = afterChainNode(t, h, hostCanon)
+		if index < len(last.AfterSteps) && ok(last.AfterSteps[index]) {
+			return last
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("after step %d of %s did not become %s, last step %+v", index, hostCanon, what, last.AfterSteps)
+	return last
+}
+
+// awaitRunStatus waits until the mirrored run state reaches want.
+func awaitRunStatus(t *testing.T, h *runHarness, want run.RunStatus) *run.GetRunStateResp {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	var last *run.GetRunStateResp
+	for time.Now().Before(deadline) {
+		last = afterChainState(t, h)
+		if last.Status == want {
+			return last
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	t.Fatalf("run did not reach %s, last status %s (nodes %+v)", want, last.Status, last.Nodes)
+	return last
+}
+
+// awaitAfterStepSettled waits until no trap poll is in flight for the after step.
+func awaitAfterStepSettled(t *testing.T, h *runHarness, hostCanon string, index int) run.NodeRunSummary {
+	t.Helper()
+	return awaitAfterStep(t, h, hostCanon, index, "settled", func(r run.AfterStepRecord) bool {
+		return !r.PollInFlight
+	})
+}
+
+// awaitAfterStepObserved waits until the after step persisted want as its last observation.
+func awaitAfterStepObserved(t *testing.T, h *runHarness, hostCanon string, index int, want string) run.NodeRunSummary {
+	t.Helper()
+	return awaitAfterStep(t, h, hostCanon, index, "observed "+want, func(r run.AfterStepRecord) bool {
+		return r.LastObserved == want
+	})
+}
+
+// TestRunActorTrapProbeImmediatePollAndDefaultInterval covers the `t=0` poll, the default 1m
+// cadence, the periodic reminder and the zero-slot guarantee.
+func TestRunActorTrapProbeImmediatePollAndDefaultInterval(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-immediate", "", "[trap.probe.gate]")
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+
+	calls := awaitPolls(t, h, 1)
+	require.Len(t, calls, 1, "arming must publish exactly one immediate poll")
+	assert.Equal(t, "sofa-worker-1", calls[0].AppID, "polls must target the healthy worker app")
+	assert.Equal(t, "trap.probe.gate", calls[0].Req.Address)
+	assert.Equal(t, "probe", calls[0].Req.TrapType)
+	require.NotNil(t, calls[0].Req.PollIntervalNanos)
+	assert.Equal(t, int64(time.Minute), *calls[0].Req.PollIntervalNanos,
+		"an omitted poll_interval must default to runtime.DefaultTrapPollInterval")
+	assert.Equal(t, uint64(1), calls[0].Req.Epoch)
+	assert.Equal(t, shaW1, calls[0].Req.ExpectedHeadSHA, "polling must be fenced on the caller commit")
+	assert.Equal(t, 0, calls[0].Req.StepIndex)
+	assert.NotNil(t, calls[0].Req.Caller)
+
+	host := awaitAfterStepObserved(t, h, "worker.w1", 0, "pending")
+	assert.Equal(t, node.StatusArmed, host.AfterSteps[0].Status)
+	assert.Equal(t, time.Minute, host.AfterSteps[0].PollInterval)
+	assert.Equal(t, shaW1, host.AfterSteps[0].ExpectedHeadSHA)
+	assert.Equal(t, node.StatusRunning, host.Status)
+	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
+	assert.Equal(t, 0, processSlotSum(h), "a polling trap must never hold a worker slot")
+	assert.Equal(t, 0, h.actionDisp.dispatchCount(), "a polling trap must never dispatch an after action")
+
+	reminderName := run.TrapPollReminderName("worker.w1", 0, 1)
+	assert.True(t, h.remSched.isRegistered(reminderName), "arming must register the periodic poll reminder")
+	var found bool
+	for _, call := range h.remSched.periodicSnapshot() {
+		if call.name == reminderName {
+			found = true
+			assert.Equal(t, time.Minute, call.period)
+			assert.Equal(t, time.Minute, call.due)
+		}
+	}
+	assert.True(t, found, "the poll reminder must be periodic, not one-shot")
+
+	// A second reconcile inside the same interval must not poll again.
+	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "after_step"})
+	require.NoError(t, err)
+	awaitNoMorePolls(t, h, 1)
+}
+
+// TestRunActorTrapProbePassAdvancesChain covers a PASS poll unblocking the serial chain.
+func TestRunActorTrapProbePassAdvancesChain(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-pass", "", "[trap.probe.gate, action.tool.publish]")
+
+	h.actionDisp.queuePolls(
+		daemon.PollTrapResponse{State: "WAITING", Summary: "pending"},
+		daemon.PollTrapResponse{
+			State:   "PASS",
+			Summary: "ready",
+			Output: pollWireValue(t, cty.ObjectVal(map[string]cty.Value{
+				"outcome": cty.StringVal("ready"),
+				"summary": cty.StringVal("all green"),
+			})),
+		},
+	)
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	awaitPolls(t, h, 1)
+	assert.Equal(t, 0, h.actionDisp.dispatchCount(), "the next step must stay parked while polling")
+	awaitAfterStepSettled(t, h, "worker.w1", 0)
+
+	h.clock.Advance(time.Minute)
+	reminderName := run.TrapPollReminderName("worker.w1", 0, 1)
+	h.runActor.ReminderCall(reminderName, nil, "", "")
+
+	host := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusSucceeded)
+	require.NotNil(t, host.AfterSteps[0].Output)
+	passedType, err := ctyjson.ImpliedType(host.AfterSteps[0].Output.ValueJSON)
+	require.NoError(t, err)
+	passed, err := ctyjson.Unmarshal(host.AfterSteps[0].Output.ValueJSON, passedType)
+	require.NoError(t, err)
+	assert.Equal(t, "ready", passed.GetAttr("outcome").AsString())
+
+	dispatches := awaitAfterDispatches(t, h, 1)
+	assert.Len(t, dispatches, 1, "a PASS must dispatch the next after step exactly once")
+	awaitAfterStepStatus(t, h, "worker.w1", 1, node.StatusSucceeded)
+	assert.False(t, h.remSched.isRegistered(reminderName), "a PASS must unregister the poll reminder")
+	assert.Equal(t, 0, processSlotSum(h))
+	awaitRunStatus(t, h, run.RunStatusSucceeded)
+}
+
+// TestRunActorTrapProbeTimeoutFailsStepAndRunWithLastObserved covers outer timeout enforcement.
+func TestRunActorTrapProbeTimeoutFailsStepAndRunWithLastObserved(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-timeout", `
+trap "probe" "gate" {
+  tool      = go_tool.list.id
+  sandbox   = sandbox.go_env
+  pass_on   = ["ready"]
+  timeout   = "5m"
+}
+`, "[trap.probe.gate]")
+
+	h.actionDisp.queuePolls(daemon.PollTrapResponse{State: "WAITING", Summary: "checks running"})
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	awaitPolls(t, h, 1)
+	awaitAfterStepObserved(t, h, "worker.w1", 0, "checks running")
+
+	h.clock.Advance(6 * time.Minute)
+	reminderName := run.TrapPollReminderName("worker.w1", 0, 1)
+	h.runActor.ReminderCall(reminderName, nil, "", "")
+
+	host := awaitAfterNode(t, h, "worker.w1", node.StatusFailed)
+	require.Len(t, host.AfterSteps, 1)
+	assert.Equal(t, node.StatusFailed, host.AfterSteps[0].Status)
+	assert.Equal(t, "timeout", host.AfterSteps[0].Outcome)
+	assert.Contains(t, host.AfterSteps[0].ErrorMessage, "5m0s")
+	assert.Contains(t, host.AfterSteps[0].ErrorMessage, "checks running",
+		"the timeout must report the last observed status")
+	assert.Equal(t, run.RunStatusFailed, afterChainState(t, h).Status)
+	assert.False(t, h.remSched.isRegistered(reminderName), "a timeout must unregister the poll reminder")
+
+	awaitNoMorePolls(t, h, 1)
+	h.runActor.ReminderCall(reminderName, nil, "", "")
+	awaitNoMorePolls(t, h, 1)
+	assert.Equal(t, 0, processSlotSum(h))
+}
+
+// TestRunActorTrapProbeReworkRoutesOnceWithStaleSHAGuard covers 051 routing reuse plus the
+// stale-head-SHA fence across a re-resolved chain.
+func TestRunActorTrapProbeReworkRoutesOnceWithStaleSHAGuard(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-rework", `
+trap "probe" "gate" {
+  tool      = go_tool.list.id
+  sandbox   = sandbox.go_env
+  pass_on   = ["ready"]
+
+  rework "improve" {
+    on          = ["needs_work"]
+    max_reworks = 3
+  }
+}
+`, "[trap.probe.gate]")
+
+	reworkResp := daemon.PollTrapResponse{
+		State: "REWORK", ReworkName: "improve", ReworkOn: "needs_work", Summary: "needs work",
+	}
+	h.actionDisp.queuePolls(reworkResp)
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitPolls(t, h, 1)
+
+	rec := awaitAdvanceCalls(t, h, "worker.w1", 1)
+	assert.Equal(t, uint64(2), rec.advanceCalls[0].ExpectedEpoch,
+		"the caller must be advanced on the next epoch")
+	assert.False(t, h.remSched.isRegistered(run.TrapPollReminderName("worker.w1", 0, 1)),
+		"a successful poll rework must unregister the periodic reminder before the next callback")
+	assert.Contains(t, rec.advanceCalls[0].Reason, "needs work")
+	assert.Empty(t, h.nodeCtrl.afterStepsMirror(h.runID, "worker.w1"),
+		"a poll rework must clear the resolved chain before re-running")
+
+	// The upstream never moved: the re-run re-arms the trap on the SAME head SHA, so the stale
+	// guard must suppress a second advance.
+	h.actionDisp.queuePolls(reworkResp)
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitPolls(t, h, 2)
+	host := awaitAfterStep(t, h, "worker.w1", 0, "stale rework notice", func(r run.AfterStepRecord) bool {
+		return r.Status == node.StatusArmed && strings.Contains(r.LastObserved, "rework already requested")
+	})
+
+	rec = h.nodeCtrl.snapshot(h.runID, "worker.w1")
+	assert.Len(t, rec.advanceCalls, 1, "an unchanged head SHA must never trigger a second rework")
+	assert.Equal(t, node.StatusArmed, host.AfterSteps[0].Status, "the trap must keep polling")
+	assert.Equal(t, 0, processSlotSum(h))
+}
+
+// TestRunActorTrapProbeTransportErrorStaysArmed covers a failed poll RPC.
+func TestRunActorTrapProbeTransportErrorStaysArmed(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-transport", `
+trap "probe" "gate" {
+  tool      = go_tool.list.id
+  sandbox   = sandbox.go_env
+  pass_on   = ["ready"]
+  timeout   = "5m"
+}
+`, "[trap.probe.gate]")
+
+	h.actionDisp.mu.Lock()
+	h.actionDisp.pollErr = errors.New("worker unreachable")
+	h.actionDisp.mu.Unlock()
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitPolls(t, h, 1)
+
+	host := awaitAfterStepSettled(t, h, "worker.w1", 0)
+	assert.Equal(t, node.StatusArmed, host.AfterSteps[0].Status)
+	assert.Equal(t, node.StatusRunning, host.Status)
+	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
+
+	// The outer timeout still applies once the transport keeps failing.
+	h.clock.Advance(6 * time.Minute)
+	h.runActor.ReminderCall(run.TrapPollReminderName("worker.w1", 0, 1), nil, "", "")
+	host = awaitAfterNode(t, h, "worker.w1", node.StatusFailed)
+	require.Len(t, host.AfterSteps, 1)
+	assert.Equal(t, "timeout", host.AfterSteps[0].Outcome)
+	assert.Equal(t, 0, processSlotSum(h))
+}
+
+// TestRunActorTrapGitHubPRMergedPublishesMergeSHAUpstream covers adopting the merged PR as the
+// new upstream of the host.
+func TestRunActorTrapGitHubPRMergedPublishesMergeSHAUpstream(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-merged", `
+trap "github_pr" "ship" {
+  source    = source.project
+  pr_number = 42
+  pass_on   = ["merged"]
+}
+`, "[trap.github_pr.ship]")
+
+	h.actionDisp.queuePolls(daemon.PollTrapResponse{
+		State:         "PASS",
+		Summary:       "merged",
+		Output:        pollWireValue(t, cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("merged")})),
+		UpdatedURL:    "https://github.com/example/sofa",
+		UpdatedBranch: "main",
+		UpdatedSHA:    "merge123",
+	})
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+
+	calls := awaitPolls(t, h, 1)
+	assert.Equal(t, "github_pr", calls[0].Req.TrapType)
+	assert.Equal(t, []string{"merged"}, calls[0].Req.PassOn)
+
+	awaitRunStatus(t, h, run.RunStatusSucceeded)
+	host := awaitAfterNode(t, h, "worker.w1", node.StatusSucceeded)
+	require.Len(t, host.AfterSteps, 1)
+	assert.Equal(t, node.StatusSucceeded, host.AfterSteps[0].Status)
+	assert.Equal(t, "main", host.WorkBranch, "a merged PR must publish its base branch upstream")
+	assert.Equal(t, "merge123", host.CommitSHA, "a merged PR must publish its merge commit upstream")
+	assert.Equal(t, run.RunStatusSucceeded, afterChainState(t, h).Status)
+	assert.Equal(t, 0, processSlotSum(h))
+}
+
+const prClosedTrapRoots = `
+trap "github_pr" "ship" {
+  source    = source.project
+  pr_number = 42
+  pass_on   = ["merged"]
+
+  rework "improve" {
+    on          = ["changes_requested"]
+    max_reworks = 1
+  }
+}
+`
+
+// prClosedResponse is the frozen 052b closed-without-merge outcome.
+func prClosedResponse() daemon.PollTrapResponse {
+	return daemon.PollTrapResponse{
+		State:        "PR_CLOSED",
+		Summary:      "PR #42 was closed without being merged",
+		LastObserved: "closed",
+		Details: map[string]string{
+			"decision_kind": "trap_pr_closed",
+			"pr_number":     "42",
+			"url":           "https://github.com/example/sofa/pull/42",
+			"reason":        "closed",
+			"options":       "continue_rework,abort_run",
+		},
+	}
+}
+
+// parkOnClosedPR drives the trap into PR_CLOSED and returns the parked host.
+func parkOnClosedPR(t *testing.T, h *runHarness, sha string) run.NodeRunSummary {
+	t.Helper()
+	h.actionDisp.queuePolls(prClosedResponse())
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), sha, nil)
+	host := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	awaitRunStatus(t, h, run.RunStatusWaitingHuman)
+	return host
+}
+
+// TestRunActorTrapPRClosedRaisesRunActorCardAndWaits covers the RunActor-owned card.
+func TestRunActorTrapPRClosedRaisesRunActorCardAndWaits(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-prclosed", prClosedTrapRoots, "[trap.github_pr.ship]")
+
+	host := parkOnClosedPR(t, h, shaW1)
+	require.Len(t, host.AfterSteps, 1)
+	assert.Equal(t, node.StatusWaitingHuman, host.AfterSteps[0].Status)
+	assert.Equal(t, 0, processSlotSum(h), "a closed PR must never hold a worker slot")
+
+	card := pendingPRClosedCard(t, h)
+	require.NotNil(t, card, "a closed PR must raise a trap_pr_closed card")
+	assert.Equal(t, []string{"continue_rework", "abort_run"}, card.Options)
+	assert.Equal(t, "github_pr", card.TrapType)
+	assert.Equal(t, "trap.github_pr.ship", card.TrapName)
+	assert.Contains(t, card.Question, "#42")
+	assert.Contains(t, card.Question, "https://github.com/example/sofa/pull/42")
+	assert.Contains(t, card.Question, "closed without being merged")
+	assert.Equal(t, "PR #42 was closed without being merged", card.Context)
+
+	reminderName := run.TrapPollReminderName("worker.w1", 0, 1)
+	awaitNoMorePolls(t, h, 1)
+	assert.False(t, h.remSched.isRegistered(reminderName), "a closed PR must pause the poll reminder")
+
+	h.runActor.ReminderCall(reminderName, nil, "", "")
+	awaitNoMorePolls(t, h, 1)
+}
+
+// TestRunActorTrapPRClosedContinueReworkBypassesMaxReworks covers the human override: the
+// trap's `max_reworks = 1` budget is already exhausted by a normal rework.
+func TestRunActorTrapPRClosedContinueReworkBypassesMaxReworks(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-continue", prClosedTrapRoots, "[trap.github_pr.ship]")
+
+	// Exhaust the single allowed rework through the ordinary `changes_requested` path.
+	h.actionDisp.queuePolls(daemon.PollTrapResponse{
+		State: "REWORK", ReworkName: "improve", ReworkOn: "changes_requested", Summary: "please fix",
+	})
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitAdvanceCalls(t, h, "worker.w1", 1)
+
+	// The re-run lands on a new head SHA, so the trap re-arms and observes the closed PR.
+	host := parkOnClosedPR(t, h, shaW2)
+	_ = host
+	require.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").advanceCalls, 1,
+		"the trap budget must be exhausted before the human override")
+
+	card := pendingPRClosedCard(t, h)
+	require.NotNil(t, card)
+
+	answer, err := h.runActor.SubmitTrapDecision(h.ctx, &run.SubmitTrapDecisionReq{
+		CardID:         card.CardID,
+		SelectedOption: "continue_rework",
+	})
+	require.NoError(t, err)
+	assert.True(t, answer.Accepted)
+	assert.Equal(t, node.DecisionStatusAnswered, answer.Card.Status)
+	assert.Equal(t, run.RunStatusRunning, answer.RunStatus)
+
+	rec := awaitAdvanceCalls(t, h, "worker.w1", 2)
+	assert.Equal(t, uint64(3), rec.advanceCalls[1].ExpectedEpoch)
+	assert.Contains(t, rec.advanceCalls[1].Reason, "human requested another rework round")
+	assert.Empty(t, h.nodeCtrl.afterStepsMirror(h.runID, "worker.w1"),
+		"the chain must be cleared for the re-run")
+	assert.Equal(t, 0, processSlotSum(h))
+}
+
+// TestRunActorTrapPRClosedAbortFailsRunCleanly covers the abort branch and option validation.
+func TestRunActorTrapPRClosedAbortFailsRunCleanly(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-abort", prClosedTrapRoots, "[trap.github_pr.ship]")
+	parkOnClosedPR(t, h, shaW1)
+
+	card := pendingPRClosedCard(t, h)
+	require.NotNil(t, card)
+
+	answer, err := h.runActor.SubmitTrapDecision(h.ctx, &run.SubmitTrapDecisionReq{
+		CardID:         card.CardID,
+		SelectedOption: "abort_run",
+	})
+	require.NoError(t, err)
+	assert.True(t, answer.Accepted)
+	assert.Equal(t, run.RunStatusFailed, answer.RunStatus)
+
+	host := awaitAfterNode(t, h, "worker.w1", node.StatusFailed)
+	require.Len(t, host.AfterSteps, 1)
+	assert.Equal(t, "aborted", host.AfterSteps[0].Outcome)
+	assert.Contains(t, host.AfterSteps[0].ErrorMessage, "closed without merge; run aborted by human")
+	assert.Equal(t, run.RunStatusFailed, afterChainState(t, h).Status)
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").advanceCalls)
+	assert.Equal(t, 0, processSlotSum(h))
+	assert.False(t, h.remSched.isRegistered(run.TrapPollReminderName("worker.w1", 0, 1)),
+		"abort must unregister the poll reminder")
+	assert.Greater(t, h.remSched.reconcileUnregisters(), 0,
+		"abort must go through the terminal publication path and stop the reconcile reminder")
+	opSummary, err := h.opActor.GetRunSummary(h.ctx, &run.GetRunSummaryReq{RunID: h.runID})
+	require.NoError(t, err)
+	require.True(t, opSummary.Found)
+	assert.Equal(t, run.RunStatusFailed, opSummary.Summary.Status, "abort must publish FAILED to the operator index")
+}
+
+// TestRunActorTrapPRClosedRejectsUnsupportedOption keeps the card pending on a bad answer.
+func TestRunActorTrapPRClosedRejectsUnsupportedOption(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-badoption", prClosedTrapRoots, "[trap.github_pr.ship]")
+	parkOnClosedPR(t, h, shaW1)
+
+	card := pendingPRClosedCard(t, h)
+	require.NotNil(t, card)
+
+	bad, err := h.runActor.SubmitTrapDecision(h.ctx, &run.SubmitTrapDecisionReq{
+		CardID:         card.CardID,
+		SelectedOption: "explode",
+	})
+	require.NoError(t, err)
+	assert.False(t, bad.Accepted)
+	assert.Contains(t, bad.ErrorMessage, `unsupported option "explode"`)
+	assert.Equal(t, run.RunStatusWaitingHuman, bad.RunStatus, "a rejected answer must leave the run parked")
+	require.NotNil(t, pendingPRClosedCard(t, h), "the card must stay pending")
+}
+
+// TestRunActorTrapPollColdStartHealsInFlightAndReminder covers crash recovery of a dispatch that
+// never replied: a fresh actor over the persisted state must retry it and re-register reminders.
+func TestRunActorTrapPollColdStartHealsInFlightAndReminder(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-coldstart", "", "[trap.probe.gate]")
+
+	release := make(chan struct{})
+	var once sync.Once
+	h.actionDisp.setPollHook(func(_ string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error) {
+		var first bool
+		once.Do(func() { first = true })
+		if first {
+			<-release
+		}
+		return stampPollResponse(req, daemon.PollTrapResponse{State: "WAITING", Summary: "pending"}), nil
+	})
+	defer close(release)
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitPolls(t, h, 1)
+	host := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+	require.True(t, host.AfterSteps[0].PollInFlight, "an outstanding dispatch must stay in flight")
+
+	// Cold activation: a brand new actor over the same persisted state, with the dispatch still
+	// hung and the scheduler registration lost.
+	h.remSched.clear()
+	h.rebuildColdRunActor(t)
+	h.clock.Advance(2 * time.Minute)
+	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "activate"})
+	require.NoError(t, err)
+	awaitPolls(t, h, 2)
+	assert.True(t, h.remSched.isRegistered(run.TrapPollReminderName("worker.w1", 0, 1)),
+		"cold start must re-register the periodic poll reminder")
+
+	host = awaitAfterStepSettled(t, h, "worker.w1", 0)
+	assert.Equal(t, node.StatusArmed, host.AfterSteps[0].Status)
+	assert.Equal(t, 0, processSlotSum(h))
+}
+
+// TestRunActorTrapPollColdStartRecoversLostReminder covers a first registration that failed: the
+// persisted due marker must never stand in for a real registration, otherwise the next reconcile
+// would skip the ensure and the reminder would be lost forever.
+func TestRunActorTrapPollColdStartRecoversLostReminder(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-lost-reminder", "", "[trap.probe.gate]")
+
+	// The scheduler is down for the whole arming phase, so no registration ever happened.
+	h.remSched.failEnsures()
+	h.actionDisp.queuePolls(daemon.PollTrapResponse{State: "WAITING", Summary: "pending"})
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitPolls(t, h, 1)
+	awaitAfterStepObserved(t, h, "worker.w1", 0, "pending")
+
+	reminderName := run.TrapPollReminderName("worker.w1", 0, 1)
+	require.False(t, h.remSched.isRegistered(reminderName), "the injected outage must register nothing")
+
+	// A fresh actor recomputes exactly the due time the arm did: with an intent-based marker the
+	// ensure would be skipped and the reminder would never fire again.
+	h.rebuildColdRunActor(t)
+	h.remSched.allowEnsures()
+	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "activate"})
+	require.NoError(t, err)
+	assert.True(t, h.remSched.isRegistered(reminderName),
+		"a reminder whose first registration failed must be re-registered")
+
+	// The recovered reminder really drives the next poll.
+	h.clock.Advance(time.Minute)
+	h.runActor.ReminderCall(reminderName, nil, "", "")
+	awaitPolls(t, h, 2)
+	assert.Equal(t, 0, processSlotSum(h))
+}
+
+// TestRunActorTrapPollReminderIgnoredAfterTerminalRun covers the terminal reminder sweep: a poll
+// reminder that fires after the run finished must be torn down instead of polling.
+func TestRunActorTrapPollReminderIgnoredAfterTerminalRun(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-terminal", "", "[trap.probe.gate]")
+
+	h.actionDisp.queuePolls(
+		daemon.PollTrapResponse{State: "WAITING", Summary: "pending"},
+		daemon.PollTrapResponse{
+			State:  "PASS",
+			Output: pollWireValue(t, cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("ready")})),
+		},
+	)
+	h.clock.Advance(time.Second)
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitPolls(t, h, 1)
+	awaitAfterStepSettled(t, h, "worker.w1", 0)
+
+	reminderName := run.TrapPollReminderName("worker.w1", 0, 1)
+	h.clock.Advance(time.Minute)
+	h.runActor.ReminderCall(reminderName, nil, "", "")
+	awaitRunStatus(t, h, run.RunStatusSucceeded)
+	awaitPolls(t, h, 2)
+
+	h.runActor.ReminderCall(reminderName, nil, "", "")
+	awaitNoMorePolls(t, h, 2)
+	assert.False(t, h.remSched.isRegistered(reminderName),
+		"a reminder fired after a terminal run must be unregistered")
+}
+
+// TestRunActorTrapPollReplyFences rejects every reply that violates one fencing rule. A poll
+// result may only mutate state when it comes from the selected worker process and host, echoes
+// the current run/epoch/step/SHA, owns the outstanding dispatch and arrives before the deadline.
+func TestRunActorTrapPollReplyFences(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		mutate func(req daemon.PollTrapRequest, resp *daemon.PollTrapResponse)
+	}{
+		{name: "not-accepted", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+			resp.Accepted = false
+		}},
+		{name: "empty-process", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+			resp.ProcessID = ""
+		}},
+		{name: "wrong-process", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+			resp.ProcessID = "proc-other"
+		}},
+		{name: "empty-host", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+			resp.HostNodeAddr = ""
+		}},
+		{name: "wrong-host", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+			resp.HostNodeAddr = "worker.w2"
+		}},
+		{name: "wrong-run", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+			resp.RunID = "run-somebody-else"
+		}},
+		{name: "wrong-epoch", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+			resp.Epoch = 9
+		}},
+		{name: "wrong-step", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+			resp.StepIndex = 3
+		}},
+		{name: "stale-head-sha", mutate: func(_ daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+			resp.ExpectedHeadSHA = "0000000000000000000000000000000000000000"
+		}},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runID := fmt.Sprintf("run-trap-poll-fence-%d", i)
+			h := startProbeTrapRun(t, runID, "", "[trap.probe.gate]")
+			h.actionDisp.setPollMutate(func(req daemon.PollTrapRequest, resp *daemon.PollTrapResponse) {
+				resp.State = "PASS"
+				resp.Output = pollWireValue(t, cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("ready")}))
+				tc.mutate(req, resp)
+			})
+			h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+			awaitPolls(t, h, 1)
+			awaitNoMorePolls(t, h, 1)
+
+			host := afterChainNode(t, h, "worker.w1")
+			require.Len(t, host.AfterSteps, 1)
+			assert.Equal(t, node.StatusArmed, host.AfterSteps[0].Status,
+				"a fenced reply must never resolve the armed step")
+			assert.Empty(t, host.AfterSteps[0].LastObserved, "a fenced reply must not be observed")
+			assert.Nil(t, host.AfterSteps[0].Output, "a fenced reply must not publish output")
+			assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
+			assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").advanceCalls)
+			assert.Equal(t, 0, processSlotSum(h))
+		})
+	}
+}
+
+// TestRunActorTrapPollReplyRejectedAfterRunDeletion drops a reply that was already on the wire
+// when the operator deleted the run.
+func TestRunActorTrapPollReplyRejectedAfterRunDeletion(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-fence-deleted", "", "[trap.probe.gate]")
+	h.actionDisp.setPollMutate(func(_ daemon.PollTrapRequest, _ *daemon.PollTrapResponse) {
+		// The dispatch runs outside the actor lock, so a concurrent operator delete is safe here.
+		_, err := h.runActor.DeleteRun(h.ctx, &run.DeleteRunReq{})
+		require.NoError(t, err)
+	})
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitPolls(t, h, 1)
+	awaitNoMorePolls(t, h, 1)
+
+	st := awaitRunStatus(t, h, run.RunStatusDeleted)
+	assert.Equal(t, run.RunStatusDeleted, st.Status, "a late reply must not resurrect a deleted run")
+	host := afterChainNode(t, h, "worker.w1")
+	require.Len(t, host.AfterSteps, 1)
+	assert.NotEqual(t, node.StatusSucceeded, host.AfterSteps[0].Status)
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").advanceCalls)
+}
+
+// TestRunActorTrapPollReplyRejectedAfterDeadline drops a reply that arrives after the outer
+// polling timeout elapsed, even when the step is still armed and in flight.
+func TestRunActorTrapPollReplyRejectedAfterDeadline(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-fence-deadline", `
+trap "probe" "gate" {
+  tool      = go_tool.list.id
+  sandbox   = sandbox.go_env
+  pass_on   = ["ready"]
+  timeout   = "5m"
+}
+`, "[trap.probe.gate]")
+	h.actionDisp.setPollMutate(func(_ daemon.PollTrapRequest, _ *daemon.PollTrapResponse) {
+		h.clock.Advance(6 * time.Minute)
+	})
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitPolls(t, h, 1)
+	awaitNoMorePolls(t, h, 1)
+
+	host := afterChainNode(t, h, "worker.w1")
+	require.Len(t, host.AfterSteps, 1)
+	assert.NotEqual(t, node.StatusSucceeded, host.AfterSteps[0].Status,
+		"a reply past the deadline must not resolve the step")
+	assert.Nil(t, host.AfterSteps[0].Output, "a reply past the deadline must not publish output")
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").advanceCalls)
+}
+
+// TestRunActorTrapPollDropsSupersededReply drops a reply whose dispatch was already superseded by
+// a newer poll of the same step (the token fence, not just the identity echo).
+func TestRunActorTrapPollDropsSupersededReply(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-fence-superseded", "", "[trap.probe.gate]")
+
+	blockFirst := make(chan struct{})
+	firstPassed := make(chan struct{})
+	var once sync.Once
+	h.actionDisp.setPollHook(func(_ string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error) {
+		var first bool
+		once.Do(func() { first = true })
+		if !first {
+			return stampPollResponse(req, daemon.PollTrapResponse{State: "WAITING", Summary: "fresh"}), nil
+		}
+		<-blockFirst
+		resp := stampPollResponse(req, daemon.PollTrapResponse{State: "PASS"})
+		resp.Output = pollWireValue(t, cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("stale")}))
+		close(firstPassed)
+		return resp, nil
+	})
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitPolls(t, h, 1)
+	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusArmed)
+
+	// The first dispatch hangs, the grace window elapses and a second poll supersedes it.
+	h.clock.Advance(2 * time.Minute)
+	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "reminder"})
+	require.NoError(t, err)
+	awaitPolls(t, h, 2)
+	awaitAfterStepObserved(t, h, "worker.w1", 0, "fresh")
+
+	// Only now does the superseded PASS arrive: its token no longer owns the step.
+	close(blockFirst)
+	<-firstPassed
+	awaitNoMorePolls(t, h, 2)
+	host := awaitAfterStepSettled(t, h, "worker.w1", 0)
+	assert.Equal(t, node.StatusArmed, host.AfterSteps[0].Status,
+		"a superseded dispatch must never resolve the step")
+	assert.Equal(t, "fresh", host.AfterSteps[0].LastObserved)
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").advanceCalls)
+}
+
+// TestRunActorTrapPRClosedCardSurvivesReconcile keeps an unanswered closed-PR card parked: an
+// ordinary reconcile must not reset the run to RUNNING while the human answer is outstanding.
+func TestRunActorTrapPRClosedCardSurvivesReconcile(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-prclosed-reconcile", prClosedTrapRoots, "[trap.github_pr.ship]")
+	parkOnClosedPR(t, h, shaW1)
+
+	for i := 0; i < 2; i++ {
+		_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "activate"})
+		require.NoError(t, err)
+		st := afterChainState(t, h)
+		assert.Equal(t, run.RunStatusWaitingHuman, st.Status,
+			"a pending closed-PR card must keep the run in WAITING_HUMAN across reconciles: %s", st.ErrorMessage)
+		require.NotNil(t, pendingPRClosedCard(t, h), "the card must stay pending")
+	}
+	host := afterChainNode(t, h, "worker.w1")
+	require.Len(t, host.AfterSteps, 1)
+	assert.Equal(t, node.StatusWaitingHuman, host.AfterSteps[0].Status)
+}
+
+// TestRunActorTrapPollRemindersSweptOnRunDeletion unregisters every armed poll reminder when the
+// operator deletes the run.
+func TestRunActorTrapPollRemindersSweptOnRunDeletion(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-poll-sweep-delete", "", "[trap.probe.gate]")
+	h.actionDisp.queuePolls(daemon.PollTrapResponse{State: "WAITING", Summary: "pending"})
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	awaitPolls(t, h, 1)
+	awaitAfterStepObserved(t, h, "worker.w1", 0, "pending")
+
+	reminderName := run.TrapPollReminderName("worker.w1", 0, 1)
+	require.True(t, h.remSched.isRegistered(reminderName), "the armed trap must own a live reminder")
+
+	_, err := h.runActor.DeleteRun(h.ctx, &run.DeleteRunReq{})
+	require.NoError(t, err)
+	assert.False(t, h.remSched.isRegistered(reminderName),
+		"deleting a run must unregister its armed poll reminders")
+
+	h.runActor.ReminderCall(reminderName, nil, "", "")
+	awaitNoMorePolls(t, h, 1)
+}
+
+// TestRunActorTrapPollRemindersSweptOnTerminalFailure unregisters the poll reminders of every
+// armed host once the run terminates, including hosts that were still polling in parallel.
+func TestRunActorTrapPollRemindersSweptOnTerminalFailure(t *testing.T) {
+	t.Parallel()
+	body := `
+trap "probe" "gate1" {
+  tool      = go_tool.list.id
+  sandbox   = sandbox.go_env
+  pass_on   = ["ready"]
+  timeout   = "5m"
+}
+
+trap "probe" "gate2" {
+  tool      = go_tool.list.id
+  sandbox   = sandbox.go_env
+  pass_on   = ["ready"]
+}
+
+action "tool" "publish" {
+  tool = go_tool.list.id
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [trap.probe.gate1]
+}
+
+worker "w2" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W2"
+  after         = [trap.probe.gate2]
+}
+`
+	h := startAfterChainRun(t, "run-trap-poll-sweep-terminal", body)
+	h.actionDisp.setPollHook(func(_ string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error) {
+		return stampPollResponse(req, daemon.PollTrapResponse{State: "WAITING", Summary: "pending"}), nil
+	})
+	for _, canon := range []string{"worker.w1", "worker.w2"} {
+		h.completeNode(t, canon, git.WorkBranchName(h.runID, canon), shaW1, nil)
+	}
+	awaitPolls(t, h, 2)
+	awaitAfterStepObserved(t, h, "worker.w1", 0, "pending")
+	awaitAfterStepObserved(t, h, "worker.w2", 0, "pending")
+
+	w1Reminder := run.TrapPollReminderName("worker.w1", 0, 1)
+	w2Reminder := run.TrapPollReminderName("worker.w2", 0, 1)
+	require.True(t, h.remSched.isRegistered(w1Reminder))
+	require.True(t, h.remSched.isRegistered(w2Reminder))
+
+	// Only the first host has a timeout: its expiry terminates the run while w2 is still armed.
+	h.clock.Advance(6 * time.Minute)
+	h.runActor.ReminderCall(w1Reminder, nil, "", "")
+	awaitRunStatus(t, h, run.RunStatusFailed)
+
+	assert.False(t, h.remSched.isRegistered(w1Reminder), "the expired host reminder must be gone")
+	assert.False(t, h.remSched.isRegistered(w2Reminder),
+		"terminating the run must sweep the poll reminder of every other armed host")
 }

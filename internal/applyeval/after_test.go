@@ -1,8 +1,10 @@
 package applyeval_test
 
 import (
+	"sort"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/plan"
@@ -1184,4 +1186,160 @@ func TestEvalAfterStepConfigTrapPredecessorIsolation(t *testing.T) {
 	_, err = applyeval.EvalAfterStepConfig(ctx, planned, step, applyeval.CallerState{}, nil)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "prompt is not a known non-empty string")
+}
+
+// afterProbeTrapNode builds a planned `trap "probe"` node carrying both static plan-time values
+// and the deferred `*_expr` attributes EvalPollTrapConfig must evaluate.
+func afterProbeTrapNode(extra map[string]cty.Value) plan.NodeSpec {
+	return afterTrapNode("trap.probe.gate", "probe", "gate", extra)
+}
+
+func TestEvalPollTrapConfigEvaluatesProbeInputAndCopiesStatics(t *testing.T) {
+	t.Parallel()
+
+	probeNode := afterProbeTrapNode(map[string]cty.Value{
+		"tool":     cty.StringVal("checker"),
+		"sandbox":  afterRef("sandbox", "sandbox.local"),
+		"env_refs": cty.ObjectVal(map[string]cty.Value{"GITHUB_TOKEN": cty.StringVal("GITHUB_TOKEN")}),
+		"pass_on":  cty.ListVal([]cty.Value{cty.StringVal("ready"), cty.StringVal("merged")}),
+		"input_expr": cty.StringVal(
+			`{sha = caller.commit_sha, pushed = action.git_push.push.commit_sha}`,
+		),
+		"poll_interval_nanoseconds": cty.NumberIntVal(int64(90 * time.Second)),
+		"timeout_nanoseconds":       cty.NumberIntVal(int64(10 * time.Minute)),
+		"checks_fail_fast":          cty.True,
+		"reworks": cty.ListVal([]cty.Value{cty.ObjectVal(map[string]cty.Value{
+			"name":            cty.StringVal("retry"),
+			"on":              cty.ListVal([]cty.Value{cty.StringVal("changes_requested")}),
+			"target":          cty.StringVal("caller"),
+			"max_reworks":     cty.NumberIntVal(2),
+			"max_reworks_set": cty.True,
+		})}),
+	})
+	planned := afterChainPlan(t, nil,
+		afterActionNode("action.git_push.push", "git_push", "push", nil),
+		probeNode,
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	predecessors := []applyeval.AfterStepOutput{{
+		Step: applyeval.AfterStepSpec{Index: 0, Kind: "action", Address: "action.git_push.push"},
+		Output: cty.ObjectVal(map[string]cty.Value{
+			"commit_sha": cty.StringVal("def456"),
+		}),
+	}}
+
+	cfg, err := applyeval.EvalPollTrapConfig(ctx, applyeval.PollTrapEvalInput{
+		Planned:      probeNode,
+		Step:         applyeval.AfterStepSpec{Index: 1, Kind: "trap", Address: "trap.probe.gate"},
+		Caller:       applyeval.CallerState{Kind: "worker", Name: "build", CommitSHA: "abc123"},
+		Predecessors: predecessors,
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, "trap.probe.gate", cfg.Address)
+	assert.Equal(t, "probe", cfg.Type)
+	assert.Equal(t, "gate", cfg.Name)
+	assert.Equal(t, "checker", cfg.Tool)
+	assert.Equal(t, map[string]string{"GITHUB_TOKEN": "GITHUB_TOKEN"}, cfg.EnvRefs)
+	assert.Equal(t, []string{"ready", "merged"}, cfg.PassOn)
+	assert.True(t, cfg.ChecksFailFast)
+	require.NotNil(t, cfg.PollInterval)
+	assert.Equal(t, 90*time.Second, *cfg.PollInterval)
+	require.NotNil(t, cfg.Timeout)
+	assert.Equal(t, 10*time.Minute, *cfg.Timeout)
+	require.Len(t, cfg.Reworks, 1)
+	assert.Equal(t, "retry", cfg.Reworks[0].Name)
+	assert.True(t, cfg.Reworks[0].MaxReworksSet)
+	assert.Equal(t, 2, cfg.Reworks[0].MaxReworks)
+
+	require.True(t, cfg.Sandbox.Type().IsObjectType())
+	assert.Equal(t, "sandbox.local", cfg.Sandbox.GetAttr("address").AsString())
+
+	require.True(t, cfg.Input.IsWhollyKnown())
+	assert.Equal(t, "abc123", cfg.Input.GetAttr("sha").AsString())
+	assert.Equal(t, "def456", cfg.Input.GetAttr("pushed").AsString())
+}
+
+func TestEvalPollTrapConfigRejectsNonObjectInput(t *testing.T) {
+	t.Parallel()
+
+	planned := afterChainPlan(t, nil,
+		afterProbeTrapNode(map[string]cty.Value{
+			"tool":       cty.StringVal("checker"),
+			"input_expr": cty.StringVal(`"not-an-object"`),
+		}),
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	_, err = applyeval.EvalPollTrapConfig(ctx, applyeval.PollTrapEvalInput{
+		Planned: afterProbeTrapNode(map[string]cty.Value{
+			"tool":       cty.StringVal("checker"),
+			"input_expr": cty.StringVal(`"not-an-object"`),
+		}),
+		Step:   applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.probe.gate"},
+		Caller: applyeval.CallerState{Kind: "worker", Name: "build"},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must evaluate to an object")
+	assert.Contains(t, err.Error(), "trap.probe.gate")
+}
+
+func TestEvalPollTrapConfigRejectsUnknownSourceExpr(t *testing.T) {
+	t.Parallel()
+
+	planned := afterChainPlan(t, nil,
+		afterProbeTrapNode(map[string]cty.Value{
+			"tool":        cty.StringVal("checker"),
+			"source_expr": cty.StringVal(`caller.artifacts.diff`),
+		}),
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	_, err = applyeval.EvalPollTrapConfig(ctx, applyeval.PollTrapEvalInput{
+		Planned: afterProbeTrapNode(map[string]cty.Value{
+			"tool":        cty.StringVal("checker"),
+			"source_expr": cty.StringVal(`caller.artifacts.diff`),
+		}),
+		Step:   applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.probe.gate"},
+		Caller: applyeval.CallerState{Kind: "worker", Name: "build"},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "trap.probe.gate")
+}
+
+// TestEvalTrapStepPublishedShapeUnchanged pins the `trap.<type>.<name>` object published by
+// evalTrapStep: adding EvalPollTrapConfig must not widen or rename a single attribute.
+func TestEvalTrapStepPublishedShapeUnchanged(t *testing.T) {
+	t.Parallel()
+
+	probeNode := afterProbeTrapNode(map[string]cty.Value{
+		"tool":    cty.StringVal("checker"),
+		"sandbox": afterRef("sandbox", "sandbox.local"),
+		"pass_on": cty.ListVal([]cty.Value{cty.StringVal("ready")}),
+	})
+	planned := afterChainPlan(t, nil, probeNode)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	published, err := applyeval.EvalAfterStepConfig(ctx, planned,
+		applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.probe.gate"},
+		applyeval.CallerState{Kind: "worker", Name: "build", CommitSHA: "abc123"}, nil)
+	require.NoError(t, err)
+
+	require.True(t, published.Type().IsObjectType())
+	names := make([]string, 0, len(published.Type().AttributeTypes()))
+	for name := range published.Type().AttributeTypes() {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	assert.Equal(t, []string{"address", "kind", "name", "type"}, names,
+		"a non-human trap publishes exactly the frozen 051 object shape")
+	assert.Equal(t, "trap.probe.gate", published.GetAttr("address").AsString())
+	assert.Equal(t, "probe", published.GetAttr("type").AsString())
+	assert.Equal(t, "gate", published.GetAttr("name").AsString())
+	assert.Equal(t, "trap", published.GetAttr("kind").AsString())
 }
