@@ -58,6 +58,26 @@ type DynamicWorkerRuntimeResult struct {
 	Instances map[string]WorkerRuntimeResult
 }
 
+// SerializedWorkerRuntimeResult captures the rolling chain state of a serialized_worker node.
+// The chain is fully published only once every slice (including its `after` chain) succeeded, at
+// which point WorkBranch/CommitSHA carry the LAST slice's pair.
+type SerializedWorkerRuntimeResult struct {
+	Address      string
+	Name         string
+	URL          string
+	InitialURL   string
+	WorkBranch   string
+	CommitSHA    string
+	WorkBranches []string
+	// WorkBranchKnown is positionally aligned with WorkBranches: true only for slices whose
+	// (work_branch, commit_sha) pair is already published. An unpublished position stays typed
+	// unknown in `work_branches`, so a deferred consumer can read the progress of a long rolling
+	// chain without ever observing a branch that does not exist yet (FR-04).
+	WorkBranchKnown []bool
+	Workers         map[string]WorkerRuntimeResult
+	Completed       bool
+}
+
 // MergeRuntimeResult captures the completed runtime outputs of a merge node.
 type MergeRuntimeResult struct {
 	Address    string
@@ -74,11 +94,12 @@ type ModuleRuntimeResult struct {
 
 // RuntimeState holds all completed node results injected into an Apply-time EvalContext.
 type RuntimeState struct {
-	Sources        map[string]SourceRuntimeState
-	Workers        map[string]WorkerRuntimeResult
-	DynamicWorkers map[string]DynamicWorkerRuntimeResult
-	Merges         map[string]MergeRuntimeResult
-	Modules        map[string]ModuleRuntimeResult
+	Sources           map[string]SourceRuntimeState
+	Workers           map[string]WorkerRuntimeResult
+	DynamicWorkers    map[string]DynamicWorkerRuntimeResult
+	SerializedWorkers map[string]SerializedWorkerRuntimeResult
+	Merges            map[string]MergeRuntimeResult
+	Modules           map[string]ModuleRuntimeResult
 }
 
 type evalOptions struct {
@@ -212,6 +233,10 @@ func BuildEvalContext(planned *plan.Plan, state RuntimeState, opts ...EvalOption
 			dRes, ok := state.DynamicWorkers[node.Address]
 			completed = ok
 			val = buildDynamicWorkerValue(node, dRes, ok)
+		case "serialized_worker":
+			sRes, sOk := state.SerializedWorkers[node.Address]
+			completed = sOk && sRes.Completed
+			val = buildSerializedWorkerValue(node, sRes, completed)
 		case "merge":
 			mRes, ok := state.Merges[node.Address]
 			completed = ok
@@ -240,6 +265,7 @@ func BuildEvalContext(planned *plan.Plan, state RuntimeState, opts ...EvalOption
 	for _, kind := range []string{
 		"source", "preserve", "sandbox", "harness", "model_provider",
 		"mcp_server", "go_tool", "external_tool", "worker", "dynamic_worker",
+		"serialized_worker",
 		"merge", "module", "action", "trap",
 	} {
 		merged := mergeKindValues(byKind[kind], indexedByKind[kind])
@@ -274,6 +300,11 @@ func WorkerRuntimeValue(node plan.NodeSpec, res WorkerRuntimeResult) cty.Value {
 // DynamicWorkerRuntimeValue constructs the runtime cty.Object for a completed dynamic_worker node.
 func DynamicWorkerRuntimeValue(node plan.NodeSpec, res DynamicWorkerRuntimeResult) cty.Value {
 	return buildDynamicWorkerValue(node, res, true)
+}
+
+// SerializedWorkerRuntimeValue constructs the runtime cty.Object for a completed serialized_worker node.
+func SerializedWorkerRuntimeValue(node plan.NodeSpec, res SerializedWorkerRuntimeResult) cty.Value {
+	return buildSerializedWorkerValue(node, res, true)
 }
 
 // MergeRuntimeValue constructs the runtime cty.Object for a completed merge node.
@@ -796,6 +827,117 @@ func buildDynamicWorkerValue(node plan.NodeSpec, res DynamicWorkerRuntimeResult,
 	})
 }
 
+func serializedWorkerItemType() cty.Type {
+	return cty.Object(map[string]cty.Type{
+		"address":     cty.String,
+		"kind":        cty.String,
+		"name":        cty.String,
+		"url":         cty.String,
+		"work_branch": cty.String,
+		"commit_sha":  cty.String,
+	})
+}
+
+func buildSerializedWorkerValue(node plan.NodeSpec, res SerializedWorkerRuntimeResult, completed bool) cty.Value {
+	addr := res.Address
+	if addr == "" {
+		addr = node.Address
+	}
+	name := nodeSimpleName(node, res.Name)
+
+	urlVal := cty.UnknownVal(cty.String)
+	switch {
+	case res.URL != "":
+		urlVal = cty.StringVal(res.URL)
+	case res.InitialURL != "":
+		urlVal = cty.StringVal(res.InitialURL)
+	case hasAttr(node.Config, "upstream") && readStringAttr(node.Config.GetAttr("upstream"), "url") != "":
+		urlVal = cty.StringVal(readStringAttr(node.Config.GetAttr("upstream"), "url"))
+	case readStringAttr(node.Config, "url") != "":
+		urlVal = cty.StringVal(readStringAttr(node.Config, "url"))
+	default:
+		urlVal = upstreamURLValue(node.Config)
+	}
+
+	base := map[string]cty.Value{
+		"address":       cty.StringVal(addr),
+		"kind":          cty.StringVal("serialized_worker"),
+		"name":          cty.StringVal(name),
+		"url":           urlVal,
+		"work_branch":   cty.UnknownVal(cty.String),
+		"commit_sha":    cty.UnknownVal(cty.String),
+		"workers":       serializedWorkerMapValue(res, addr, urlVal, completed),
+		"work_branches": serializedWorkerBranchesValue(res, completed),
+	}
+	if !completed {
+		return cty.ObjectVal(base)
+	}
+	base["work_branch"] = cty.StringVal(res.WorkBranch)
+	base["commit_sha"] = cty.StringVal(res.CommitSHA)
+	return cty.ObjectVal(base)
+}
+
+// serializedWorkerMapValue renders the per-slice `workers` map. Only slices that already
+// published their pair are present; the whole map stays typed unknown until the first slice
+// lands, so an early read can never fabricate a branch that does not exist yet (FR-04).
+func serializedWorkerMapValue(res SerializedWorkerRuntimeResult, addr string, urlVal cty.Value, completed bool) cty.Value {
+	itemType := serializedWorkerItemType()
+	if len(res.Workers) == 0 {
+		if completed {
+			return cty.MapValEmpty(itemType)
+		}
+		return cty.UnknownVal(cty.Map(itemType))
+	}
+	names := make([]string, 0, len(res.Workers))
+	for k := range res.Workers {
+		names = append(names, k)
+	}
+	slices.Sort(names)
+
+	workersMap := make(map[string]cty.Value, len(names))
+	for _, k := range names {
+		inst := res.Workers[k]
+		instAddr := inst.Address
+		if instAddr == "" {
+			instAddr = fmt.Sprintf("%s[%s]", addr, k)
+		}
+		workersMap[k] = cty.ObjectVal(map[string]cty.Value{
+			"address":     cty.StringVal(instAddr),
+			"kind":        cty.StringVal("worker"),
+			"name":        cty.StringVal(k),
+			"url":         urlVal,
+			"work_branch": cty.StringVal(inst.WorkBranch),
+			"commit_sha":  cty.StringVal(inst.CommitSHA),
+		})
+	}
+	return cty.MapVal(workersMap)
+}
+
+// serializedWorkerBranchesValue renders the ordered `work_branches` list from the frozen
+// declaration order: a published slice contributes its concrete branch while every later
+// position stays typed unknown, so a long rolling chain reports progress slice by slice
+// instead of hiding all of it until the last slice lands (FR-04). Before any instance exists
+// the whole list is unknown; a completed empty chain is a known empty list.
+func serializedWorkerBranchesValue(res SerializedWorkerRuntimeResult, completed bool) cty.Value {
+	if len(res.WorkBranches) == 0 {
+		if completed {
+			return cty.ListValEmpty(cty.String)
+		}
+		return cty.UnknownVal(cty.List(cty.String))
+	}
+	branches := make([]cty.Value, len(res.WorkBranches))
+	for i, b := range res.WorkBranches {
+		// A completed chain has published every slice, so it never depends on the marker.
+		published := b != "" && (completed || (i < len(res.WorkBranchKnown) && res.WorkBranchKnown[i]))
+		if published {
+			branches[i] = cty.StringVal(b)
+		} else {
+			branches[i] = cty.UnknownVal(cty.String)
+		}
+	}
+	return cty.ListVal(branches)
+}
+
 func buildMergeValue(node plan.NodeSpec, res MergeRuntimeResult, completed bool) cty.Value {
 	addr := res.Address
 	if addr == "" {
@@ -817,7 +959,6 @@ func buildMergeValue(node plan.NodeSpec, res MergeRuntimeResult, completed bool)
 		"commit_sha":  commitSHA,
 	})
 }
-
 func buildModuleValue(node plan.NodeSpec, res ModuleRuntimeResult, completed bool) cty.Value {
 	if completed {
 		return ModuleRuntimeValue(res.Outputs)
@@ -1240,7 +1381,7 @@ func hasUncompletedNodeDependency(
 					}
 				}
 			}
-		case "source", "worker", "dynamic_worker", "merge", "module":
+		case "source", "worker", "dynamic_worker", "serialized_worker", "merge", "module":
 			if len(tr) >= 2 {
 				if attr, ok := tr[1].(hcl.TraverseAttr); ok {
 					addr := root + "." + attr.Name

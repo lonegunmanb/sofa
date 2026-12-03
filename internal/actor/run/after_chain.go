@@ -42,11 +42,17 @@ type afterStepDispatch struct {
 // afterStepHostKinds lists the node kinds that may own an `after` chain.
 func afterStepHostKind(kind string) bool {
 	switch kind {
-	case "worker", "dynamic_worker", "merge":
+	case "worker", "dynamic_worker", "serialized_worker", "merge":
 		return true
 	default:
 		return false
 	}
+}
+
+// expandedInstanceKind reports whether a node kind expands into per-element instances that are
+// addressed as `<parent>[<key>]` and resolve their scope through the parent block.
+func expandedInstanceKind(kind string) bool {
+	return kind == "dynamic_worker" || kind == "serialized_worker"
 }
 
 // TrapTimerReminderName is the deterministic Dapr reminder name of a `trap "timer"` after step.
@@ -150,7 +156,9 @@ func (a *RunActor) resolveAfterChainLocked(st *persistedRunState, loaded *plan.L
 		return false, err
 	}
 	instance := rec.DynamicKey
-	if rec.Kind == "dynamic_worker" {
+	if rec.Kind == "dynamic_worker" || rec.Kind == "serialized_worker" {
+		// Expansion hosts never own a chain themselves: dynamic_worker and serialized_worker
+		// instances capture their chain at expansion time (seedExpandedInstanceChainLocked).
 		return false, nil
 	}
 	hasChain, err := applyAfterChain(hclCtx, hostNode, instance, rec)
@@ -171,7 +179,7 @@ func applyAfterChain(hclCtx *hcl.EvalContext, host plan.NodeSpec, instance strin
 	if err != nil && isMissingDynamicWorkerElement(err) {
 		// A deferred `workers` expression is only known at apply time, so the planned
 		// workers value cannot be indexed here; evaluate the source expression instead.
-		if expr := dynamicInstanceAfterExpr(host, instance); expr != "" {
+		if expr := expandedInstanceAfterExpr(host, instance); expr != "" {
 			hostSpec.AfterExpr = expr
 			steps, err = applyeval.EvalAfterChain(hclCtx, hostSpec)
 		}
@@ -203,10 +211,10 @@ func isMissingDynamicWorkerElement(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "has no workers element")
 }
 
-// dynamicInstanceAfterExpr builds an expression that reads one workers element's `after`
-// chain from the raw deferred workers expression of a dynamic_worker block.
-func dynamicInstanceAfterExpr(host plan.NodeSpec, instance string) string {
-	if host.Kind != "dynamic_worker" || host.Config == cty.NilVal || !host.Config.Type().IsObjectType() {
+// expandedInstanceAfterExpr builds an expression that reads one workers element's `after`
+// chain from the raw deferred workers expression of a dynamic_worker or serialized_worker block.
+func expandedInstanceAfterExpr(host plan.NodeSpec, instance string) string {
+	if !expandedInstanceKind(host.Kind) || host.Config == cty.NilVal || !host.Config.Type().IsObjectType() {
 		return ""
 	}
 	if !host.Config.Type().HasAttribute("workers_expr") {
@@ -276,6 +284,9 @@ func callerForHost(rec *nodeStateRecord, hostNode plan.NodeSpec, instance string
 	case "dynamic_worker":
 		res := toWorkerRuntimeResult(rec.CanonicalAddress, instance, rec)
 		return applyeval.DynamicWorkerCaller(hostNode, instance, res)
+	case "serialized_worker":
+		res := toWorkerRuntimeResult(rec.CanonicalAddress, instance, rec)
+		return applyeval.SerializedWorkerCaller(hostNode, instance, res, rec.RepoURL)
 	default:
 		res := toWorkerRuntimeResult(rec.CanonicalAddress, nodeSimpleName(hostNode), rec)
 		return applyeval.WorkerCaller(hostNode, res)
@@ -514,7 +525,7 @@ func locateNodeScope(root *plan.Plan, canon string) (plan.NodeSpec, *plan.Plan, 
 		}
 		for _, n := range p.Nodes() {
 			nodeCanon := canonicalForNode(n, modulePrefix)
-			if nodeCanon == canon || (n.Kind == "dynamic_worker" && strings.HasPrefix(canon, nodeCanon+"[")) {
+			if nodeCanon == canon || (expandedInstanceKind(n.Kind) && strings.HasPrefix(canon, nodeCanon+"[")) {
 				found, scope, parents, prefix, ok = n, p, ancestors, modulePrefix, true
 				return
 			}
@@ -789,6 +800,47 @@ func applyFinalAfterStepOutcome(rec *nodeStateRecord) {
 	}
 	rec.Status = node.StatusSucceeded
 	rec.ErrorMessage = ""
+	// A `github_pr` trap only reports PASS once its pull request was merged upstream, so the pair
+	// it publishes names a commit that already lives on a shared branch. Record that as a
+	// confirmed external merge, distinct from a generic after-step branch update: it makes the
+	// slice irreversible for a later rerun (§3.3).
+	rec.ExternalMergedBranch, rec.ExternalMergedSHA = externalMergedPair(rec)
+}
+
+// isExternalMergeStep reports whether an after step published commits through a pull request, either
+// as a `github_pr` trap (which only passes once the pull request was merged) or as a `github_pr`
+// action block reached from the after chain.
+func isExternalMergeStep(step AfterStepRecord) bool {
+	if step.Kind == applyeval.AfterKindTrap {
+		return step.TrapType == trapspec.TypeGitHubPR
+	}
+	addr, err := parseActionBlockAddress(step.Address)
+	if err != nil {
+		return false
+	}
+	return addr.Type == trapspec.TypeGitHubPR
+}
+
+// externalMergedPair returns the (branch, sha) pair published by the last confirmed external merge
+// of the host's after chain, or ("", "") when the chain never merged through a pull request.
+func externalMergedPair(rec *nodeStateRecord) (string, string) {
+	branch, sha := "", ""
+	for i := range rec.AfterSteps {
+		step := rec.AfterSteps[i]
+		if step.Status != node.StatusSucceeded {
+			continue
+		}
+		if !isExternalMergeStep(step) {
+			continue
+		}
+		if b := strings.TrimSpace(step.UpdatedBranch); b != "" {
+			branch = b
+		}
+		if s := strings.TrimSpace(step.UpdatedSHA); s != "" {
+			sha = s
+		}
+	}
+	return branch, sha
 }
 
 // planAfterStepDispatchesLocked schedules the next step of every host chain. Chains are strictly

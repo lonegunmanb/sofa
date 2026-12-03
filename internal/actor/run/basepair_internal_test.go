@@ -142,7 +142,7 @@ func TestPrepareWorkerDispatchLocked_ResolverErrorLeavesRecordUntouched(t *testi
 	var out []dispatchNodeAction
 
 	err := actor.prepareWorkerDispatchLocked(context.Background(), st, nil, nil, nil, nil, nil,
-		plan.NodeSpec{}, rec, workerspec.Config{UpstreamRef: "  refs/heads/unknown  "}, &out)
+		plan.NodeSpec{}, rec, workerspec.Config{UpstreamRef: "  refs/heads/unknown  "}, nil, &out)
 
 	require.Error(t, err)
 	require.Equal(t, resolveErr, err, "the resolver error must surface unchanged")
@@ -164,7 +164,7 @@ func TestPrepareWorkerDispatchLocked_UnresolvableUpstreamLeavesRecordUntouched(t
 	var out []dispatchNodeAction
 
 	err := actor.prepareWorkerDispatchLocked(context.Background(), st, nil, nil, nil, nil, nil,
-		plan.NodeSpec{}, rec, workerspec.Config{UpstreamRef: "  ", UpstreamSHA: "\t"}, &out)
+		plan.NodeSpec{}, rec, workerspec.Config{UpstreamRef: "  ", UpstreamSHA: "\t"}, nil, &out)
 
 	require.EqualError(t, err, "worker.demo upstream must resolve to a branch/tag ref or commit SHA")
 	assert.Empty(t, out)

@@ -853,6 +853,10 @@ type itAfterChainOptions struct {
 	// devMode allows `sandbox { runtime = "host" }` steps, which a `trap "probe"` needs when
 	// the probe tool must run without a container runtime.
 	devMode bool
+	// onTurn replaces the default fake session turn body so a test can drive per-node
+	// workspace behaviour, for example reading a file published by an earlier slice. When it
+	// returns an error the host tool completion is skipped and the node fails instead.
+	onTurn func(nodeAddr, wsDir string, scfg harnessruntime.SessionConfig) error
 }
 
 func startAfterChainITEnvWithOptions(
@@ -1074,11 +1078,17 @@ func startAfterChainITEnvWithOptions(
 								id:  fmt.Sprintf("it-%s-e%d", req.NodeAddr, req.Epoch),
 								cfg: sessionCfg,
 								onTurn: func(_ string, scfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
-									require.NoError(t, os.WriteFile(
-										filepath.Join(wsDir, "allowed", "after_chain.txt"),
-										[]byte("after-chain\n"),
-										0o644,
-									))
+									if opts.onTurn != nil {
+										if turnErr := opts.onTurn(req.NodeAddr, wsDir, scfg); turnErr != nil {
+											return harnessruntime.TurnSummary{}, turnErr
+										}
+									} else {
+										require.NoError(t, os.WriteFile(
+											filepath.Join(wsDir, "allowed", "after_chain.txt"),
+											[]byte("after-chain\n"),
+											0o644,
+										))
+									}
 									invokeITToolJSON(t, scfg, session.ToolSofaCompleteWork, map[string]string{"summary": "done"})
 									return harnessruntime.TurnSummary{}, nil
 								},
@@ -1532,4 +1542,141 @@ func startAfterChainITEnvWithRepoURL(
 	t.Helper()
 	bareDir, _ := initBareRepoForRunIT(t)
 	return startAfterChainITEnv(t, ctx, runID, fmt.Sprintf(hclTemplate, bareDir), bareDir, hook)
+}
+
+// TestIntegration_SerializedWorkerSequentialGitChaining proves the strict rolling chain across
+// the real daprd boundary against a real bare git remote: slice 0 publishes `pkg/foo/foo.go`,
+// slice 1 is only dispatched after slice 0 (and its whole record) reached SUCCEEDED, seeds its
+// workspace from slice 0's published commit rather than re-resolving a branch, must be able to
+// read the file slice 0 wrote, and the chain's final commit therefore contains both files.
+func TestIntegration_SerializedWorkerSequentialGitChaining(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	requireAfterChainITRuntime(t)
+	runID := "run-it-054b-serialized-chain"
+	slice0 := "serialized_worker.impl[slice-0]"
+	slice1 := "serialized_worker.impl[slice-1]"
+
+	hclBody := `
+source "project" {
+  url    = %q
+  branch = "main"
+}
+
+sandbox "local_env" {
+  runtime = "podman"
+  image   = "alpine:latest"
+  network = "bridge"
+}
+
+harness "copilot" {}
+
+serialized_worker "impl" {
+  upstream = source.project
+
+  workers = [
+    {
+      name           = "slice-0"
+      model          = "fake-model"
+      system_prompt  = "Create pkg/foo/foo.go"
+      writable_paths = ["pkg/**"]
+    },
+    {
+      name           = "slice-1"
+      model          = "fake-model"
+      system_prompt  = "Read pkg/foo/foo.go, then create pkg/foo/bar.go"
+      writable_paths = ["pkg/**"]
+    },
+  ]
+}
+
+output "final_branch" {
+  value = serialized_worker.impl.work_branch
+}
+
+output "final_commit" {
+  value = serialized_worker.impl.commit_sha
+}
+`
+
+	var mu sync.Mutex
+	var startOrder []string
+	slice1SawSlice0File := false
+
+	onTurn := func(nodeAddr, wsDir string, _ harnessruntime.SessionConfig) error {
+		switch nodeAddr {
+		case slice0:
+			mu.Lock()
+			startOrder = append(startOrder, nodeAddr)
+			mu.Unlock()
+			dir := filepath.Join(wsDir, "pkg", "foo")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(dir, "foo.go"), []byte("package foo\n"), 0o644)
+		case slice1:
+			mu.Lock()
+			startOrder = append(startOrder, nodeAddr)
+			mu.Unlock()
+			if _, err := os.ReadFile(filepath.Join(wsDir, "pkg", "foo", "foo.go")); err != nil {
+				// Failing the turn fails the node, so the run can never claim success when the
+				// chained baseline was not really seeded from slice 0's published commit.
+				return fmt.Errorf("slice-1 workspace is missing slice-0 output: %w", err)
+			}
+			mu.Lock()
+			slice1SawSlice0File = true
+			mu.Unlock()
+			dir := filepath.Join(wsDir, "pkg", "foo")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(filepath.Join(dir, "bar.go"), []byte("package foo\n\nconst Bar = 1\n"), 0o644)
+		}
+		return fmt.Errorf("unexpected serialized_worker slice %q", nodeAddr)
+	}
+
+	bareDir, _ := initBareRepoForRunIT(t)
+	env := startAfterChainITEnvWithOptions(
+		t, ctx, runID, fmt.Sprintf(hclBody, bareDir), bareDir, itAfterChainOptions{onTurn: onTurn},
+	)
+
+	require.Eventually(t, func() bool {
+		state, err := env.runClient.GetRunState(ctx, &run.GetRunStateReq{})
+		return err == nil && state != nil && state.Status == run.RunStatusSucceeded
+	}, 90*time.Second, 250*time.Millisecond, "the serialized_worker rolling chain never finished")
+
+	parent := itAfterChainHostSummary(t, env, "serialized_worker.impl")
+	require.Equal(t, node.StatusSucceeded, parent.Status, "the coordinator must succeed once the last slice did")
+	require.Len(t, parent.Slices, 2, "both slices must be reported on the coordinator record")
+
+	mu.Lock()
+	order := append([]string(nil), startOrder...)
+	sawFile := slice1SawSlice0File
+	mu.Unlock()
+	assert.Equal(t, []string{slice0, slice1}, order,
+		"slice-0 must fully precede slice-1; the chain never dispatches a later slice early")
+	require.True(t, sawFile, "slice-1 must read the file published by slice-0")
+
+	first, second := parent.Slices[0], parent.Slices[1]
+	assert.Equal(t, node.StatusSucceeded, first.Status)
+	assert.Equal(t, node.StatusSucceeded, second.Status)
+	require.NotEmpty(t, first.CommitSHA, "slice-0 must publish a commit")
+	assert.Equal(t, first.CommitSHA, second.BaseSHA,
+		"slice-1 must be dispatched from slice-0's published commit, never an independently resolved branch tip")
+	assert.Equal(t, first.WorkBranch, second.BasedSource,
+		"slice-1's baseline source is slice-0's published work branch")
+	assert.NotEqual(t, first.WorkBranch, second.WorkBranch,
+		"every slice owns a distinct work branch")
+	assert.Equal(t, []string{first.WorkBranch, second.WorkBranch}, parent.WorkBranches)
+	assert.Equal(t, second.WorkBranch, parent.WorkBranch)
+	assert.Equal(t, second.CommitSHA, parent.CommitSHA, "the coordinator adopts the last slice's published pair")
+
+	// The chain's final tree must really contain both slices' edits, read straight from the bare
+	// remote so the assertion never trusts actor state.
+	tree := runGitCLI(t, bareDir, "-c", "safe.bareRepository=all", "ls-tree", "-r", "--name-only", parent.CommitSHA)
+	assert.Contains(t, strings.Split(tree, "\n"), "pkg/foo/foo.go")
+	assert.Contains(t, strings.Split(tree, "\n"), "pkg/foo/bar.go")
+	barContent := runGitCLI(t, bareDir, "-c", "safe.bareRepository=all", "cat-file", "-p", parent.CommitSHA+":pkg/foo/bar.go")
+	assert.Contains(t, barContent, "const Bar = 1")
 }
