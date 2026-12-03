@@ -27,7 +27,6 @@ type MaterializedMerge struct {
 	Name         string
 	Upstream     corespec.ResolvedUpstream
 	SourceURL    string
-	TargetBranch *string
 	Sources      []string
 	SourcesKnown bool
 	Strategy     string
@@ -445,15 +444,6 @@ func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption)
 		return MaterializedMerge{}, err
 	}
 
-	var targetBranch *string
-	if tbVal := attrOrNil(node.Config, "target_branch"); tbVal != cty.NilVal {
-		unmarkedTB, _ := tbVal.UnmarkDeep()
-		if !unmarkedTB.IsNull() && unmarkedTB.IsKnown() && unmarkedTB.Type().Equals(cty.String) {
-			s := unmarkedTB.AsString()
-			targetBranch = &s
-		}
-	}
-
 	strategy := readStringAttr(node.Config, "strategy")
 	if strategy == "" {
 		strategy = "rebase"
@@ -480,7 +470,6 @@ func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption)
 		Name:         name,
 		Upstream:     upstream,
 		SourceURL:    sourceURL,
-		TargetBranch: targetBranch,
 		Sources:      sources,
 		SourcesKnown: sourcesKnown,
 		Strategy:     strategy,

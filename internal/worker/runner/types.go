@@ -281,7 +281,6 @@ type MergeCandidateRequest struct {
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource     string
 	BaseSHA         string
-	TargetBranch    *string
 	CandidateBranch string
 	Auth            git.AuthConfig
 	Sandbox         sandboxspec.SandboxConfig

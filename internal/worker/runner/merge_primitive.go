@@ -40,10 +40,8 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 		return MergeCandidateResult{}, errors.New("merge candidate: git_adapter is required")
 	}
 
+	// Every merge node targets the Run-exclusive managed branch (056b removed merge.target_branch).
 	targetBranch := git.WorkBranchName(req.RunID, req.MergeNodeAddr)
-	if req.TargetBranch != nil && strings.TrimSpace(*req.TargetBranch) != "" {
-		targetBranch = strings.TrimSpace(*req.TargetBranch)
-	}
 
 	engine := req.SandboxEngine
 	if engine == nil {

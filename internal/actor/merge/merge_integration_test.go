@@ -205,9 +205,8 @@ func TestMergeActor_RealDaprGitAndPodmanSerialIntegration(t *testing.T) {
 
 	runID := "run-it-026"
 	mergeNodeAddr := "merge.integrate"
-	targetBranch, shared, err := merge.EffectiveTargetBranch(runID, mergeNodeAddr, nil)
+	targetBranch, err := merge.EffectiveTargetBranch(runID, mergeNodeAddr)
 	require.NoError(t, err)
-	require.False(t, shared)
 
 	ledger := git.NewLedger(git.SourceRef{URL: bareDir, Branch: "main"})
 	runNotifier := &recordingRunMergeNotifier{ledger: ledger}
@@ -432,7 +431,6 @@ func TestMergeActor_RealDaprGitAndPodmanSerialIntegration(t *testing.T) {
 
 	assert.Equal(t, "worker.w3", reworked[0].SourceNodeAddr)
 	assert.Equal(t, []string{"shared.txt"}, reworked[0].Result.ConflictFiles)
-	assert.False(t, reworked[0].MergedIntoSharedBranch)
 
 	latestAfterTwo := succeeded[1].Result.MergedCommitSHA
 	require.NotEmpty(t, latestAfterTwo)

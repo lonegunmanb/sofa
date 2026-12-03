@@ -336,11 +336,46 @@ serialized_worker "impl" {
 	resp, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: serializedAddr("slice-0"), Reason: "test"})
 	require.NoError(t, err, "actor method returns lossless error metadata on RerunNodeResp")
 	assert.False(t, resp.Accepted, "a rerun covering an externally merged slice must be refused")
-	assert.True(t, resp.AlreadyMergedSharedBranch)
-	assert.Equal(t, run.ErrCodeAlreadyMergedSharedBranch, resp.ErrorCode)
-	require.ErrorIs(t, run.DecodeRerunNodeError(resp, err), run.ErrAlreadyMergedSharedBranch)
+	assert.Equal(t, run.ErrCodeConflict, resp.ErrorCode,
+		"the refusal uses the generic CONFLICT code, not a dedicated shared-branch code")
+	require.ErrorIs(t, run.DecodeRerunNodeError(resp, err), run.ErrRunConflict)
+	assert.Contains(t, resp.ErrorMessage, "merged externally")
 	assert.Equal(t, "sha-pr1-merged", serializedNode(t, h, serializedAddr("slice-0")).CommitSHA,
 		"a refused rerun must not mutate the merged slice")
+}
+
+// TestRunActor_SerializedWorkerRerunAllowsExclusiveMerge is the companion to
+// TestRunActor_SerializedWorkerRerunRefusesExternalMerge: a merge into the Run-exclusive managed
+// branch is NOT irreversible, so the same rerun must be accepted and cascade normally.
+func TestRunActor_SerializedWorkerRerunAllowsExclusiveMerge(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-ser-rerun-excl", `
+serialized_worker "impl" {
+  upstream = source.project
+  workers = [
+    {
+      name          = "slice-0"
+      model         = "gpt-5"
+      system_prompt = "Slice 0"
+      prompt        = "Run 0"
+    },
+    {
+      name          = "slice-1"
+      model         = "gpt-5"
+      system_prompt = "Slice 1"
+      prompt        = "Run 1"
+    },
+  ]
+}
+`)
+
+	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
+
+	resp, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: serializedAddr("slice-0"), Reason: "test"})
+	require.NoError(t, err)
+	assert.True(t, resp.Accepted,
+		"a rerun covering only Run-exclusive managed merges must never be refused")
+	assert.Empty(t, resp.ErrorCode)
 }
 
 // TestRunActor_SerializedWorkerTrapParksSuccessor covers QC-008: the merge trap must hold the

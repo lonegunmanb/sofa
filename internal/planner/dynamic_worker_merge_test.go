@@ -511,7 +511,7 @@ sandbox "b" {
 	}
 }
 
-func TestDynamicWorkerContentFallbackAndMergeTargetBranchPreserveGuard(t *testing.T) {
+func TestDynamicWorkerContentFallbackAndMergeManagedBranch(t *testing.T) {
 	// Dynamic worker with fallback targeting positive ancestor passes; targeting unrelated worker fails.
 	goodDir := t.TempDir()
 	writePlannerFile(t, filepath.Join(goodDir, "workflow.sofa.hcl"), `
@@ -560,9 +560,8 @@ dynamic_worker "verify" {
 }
 
 merge "integrate" {
-  upstream  = worker.discover
-  target_branch = "main"
-  sources       = dynamic_worker.verify
+  upstream = worker.discover
+  sources  = dynamic_worker.verify
   dynamic "gatekeeper" {
     for_each = toset(["reg"])
     content "reg" {
@@ -571,45 +570,10 @@ merge "integrate" {
   }
 }
 
-preserve "keep_main" {
-  branch = "main"
-}
 `)
 	goodCfg := newTestPlanner(t, goodDir, nil)
 	initPlanner(t, goodCfg, goodDir)
 	require.NoError(t, goodCfg.RunPlan())
-
-	// Removing preserve "keep_main" causes merge.target_branch = "main" to fail Plan.
-	badMergeDir := t.TempDir()
-	writePlannerFile(t, filepath.Join(badMergeDir, "workflow.sofa.hcl"), `
-source "project" {
-  url    = "https://github.com/example/sofa.git"
-  branch = "main"
-}
-
-sandbox "go_env" {
-  runtime = "podman"
-  image   = "img:1"
-}
-harness "local" {}
-
-worker "w" {
-  upstream      = { source = source.project, ref = "main" }
-  model         = "gpt-5"
-  system_prompt = "w"
-}
-
-merge "integrate" {
-  upstream  = { source = source.project, ref = "dev" }
-  target_branch = "main"
-  sources       = [worker.w]
-}
-`)
-	badMergeCfg := newTestPlanner(t, badMergeDir, nil)
-	initPlanner(t, badMergeCfg, badMergeDir)
-	err := badMergeCfg.RunPlan()
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "preserve")
 
 	// Dynamic worker fallback targeting unrelated worker fails Init.
 	badFBDir := t.TempDir()
@@ -656,8 +620,9 @@ dynamic_worker "verify" {
 	require.Error(t, badFBCfg.Init(loadedFB.Blocks))
 }
 
-func TestMergeTargetBranchDependsOnPreserveAndSameNameDynamicImport(t *testing.T) {
-	// preserve "keep_main" runs AFTER merge "integrate" via depends_on, yet merge targets "main": must pass!
+func TestMergeManagedBranchWithSameNameDynamicImport(t *testing.T) {
+	// A dynamic_worker whose name shadows a static worker must still plan, and its import
+	// resolves against the static sibling; the merge targets the Run-exclusive managed branch.
 	dir := t.TempDir()
 	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
 source "project" {
@@ -702,9 +667,8 @@ dynamic_worker "verify" {
 }
 
 merge "integrate" {
-  upstream  = worker.verify
-  target_branch = "main"
-  sources       = dynamic_worker.verify
+  upstream = worker.verify
+  sources  = dynamic_worker.verify
 }
 
 preserve "keep_main" {
@@ -722,41 +686,4 @@ preserve "keep_main" {
 	mergeAncestors, err := cfg.GetAncestors("preserve.keep_main")
 	require.NoError(t, err)
 	require.Contains(t, mergeAncestors, "merge.integrate")
-
-	// Still fails when preserve (with depends_on = [merge.integrate]) preserves a different branch.
-	mismatchDir := t.TempDir()
-	writePlannerFile(t, filepath.Join(mismatchDir, "workflow.sofa.hcl"), `
-source "project" {
-  url    = "https://github.com/example/sofa.git"
-  branch = "main"
-}
-
-sandbox "go_env" {
-  runtime = "podman"
-  image   = "img:1"
-}
-harness "local" {}
-
-worker "w" {
-  upstream      = { source = source.project, ref = "main" }
-  model         = "gpt-5"
-  system_prompt = "w"
-}
-
-merge "integrate" {
-  upstream  = { source = source.project, ref = "dev" }
-  target_branch = "main"
-  sources       = [worker.w]
-}
-
-preserve "keep_other" {
-  depends_on = [merge.integrate]
-  branch     = "other"
-}
-`)
-	mismatchCfg := newTestPlanner(t, mismatchDir, nil)
-	initPlanner(t, mismatchCfg, mismatchDir)
-	err = mismatchCfg.RunPlan()
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "preserve")
 }

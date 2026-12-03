@@ -204,7 +204,6 @@ merge "integrate" {
 
 	cfg := m.MergeConfig()
 	require.Equal(t, "integrate", cfg.Name)
-	require.Nil(t, cfg.TargetBranch)
 	require.Equal(t, "rebase", cfg.Strategy)
 	require.Equal(t, 2, cfg.MaxReworks)
 	require.True(t, cfg.Sandbox.IsNull())
@@ -226,7 +225,6 @@ merge "integrate" {
 			s := fmt.Sprintf(`
 merge "integrate" {
   upstream   = source.repo
-  target_branch  = "release/v1"
   sources        = %s
   strategy       = "rebase"
   max_reworks    = 0
@@ -241,16 +239,12 @@ merge "integrate" {
 			require.NoError(t, err)
 			require.NoError(t, m2.ExecuteDuringPlan())
 			c2 := m2.MergeConfig()
-			require.NotNil(t, c2.TargetBranch)
-			require.Equal(t, "release/v1", *c2.TargetBranch)
 			require.Equal(t, 0, c2.MaxReworks)
 			require.Len(t, c2.Gatekeepers, 1)
 
 			// Deep copy isolation.
-			*c2.TargetBranch = "mutated"
 			c2.Gatekeepers[0].Command[0] = "mutated"
 			c3 := m2.MergeConfig()
-			require.Equal(t, "release/v1", *c3.TargetBranch)
 			require.Equal(t, "go", c3.Gatekeepers[0].Command[0])
 		})
 	}
@@ -331,7 +325,7 @@ merge "integrate" {
 	}
 }
 
-func TestMergeGatekeeperSandboxTargetBranchAndPreserveGuard(t *testing.T) {
+func TestMergeGatekeeperSandboxAndTargetBranchRejection(t *testing.T) {
 	// Gatekeeper without sandbox fails; dynamic gatekeeper without sandbox fails.
 	for _, gkBlock := range []string{
 		`gatekeeper "test" { command = ["go", "test"] }`,
@@ -351,8 +345,9 @@ merge "integrate" {
 		require.Error(t, err)
 	}
 
-	// Unknown or invalid target_branch fails.
-	for _, tb := range []string{`worker.a.work_branch`, `"bad..branch"`, `""`} {
+	// merge.target_branch was removed: both a concrete value and null are rejected as
+	// unknown arguments by golden block decoding. There is no deprecation warning path.
+	for _, tb := range []string{`"main"`, `null`, `"integration/next"`} {
 		src := fmt.Sprintf(`
 merge "integrate" {
   upstream  = source.repo
@@ -362,53 +357,8 @@ merge "integrate" {
 `, tb)
 		_, err := decodeMergeHCL(t, src, nil, nil)
 		require.Error(t, err)
+		require.Contains(t, err.Error(), `unsupported argument "target_branch" in merge block`)
 	}
-
-	// Unprotected source branch fails during ExecuteDuringPlan().
-	unprotectedReg := &stubMergeRegistry{
-		sourceURLs: map[string]string{"project": "https://github.com/example/repo.git"},
-		sourceBranches: []SourceBranchInfo{
-			{URL: "https://github.com/example/repo.git", Branch: "main"},
-		},
-	}
-	srcTargetMain := `
-merge "integrate" {
-  upstream  = source.repo
-  target_branch = "main"
-  sources       = [worker.a]
-}
-`
-	m, err := decodeMergeHCL(t, srcTargetMain, nil, unprotectedReg)
-	require.NoError(t, err)
-	err = m.ExecuteDuringPlan()
-	require.Error(t, err)
-	require.Contains(t, err.Error(), "preserve")
-
-	// Protected by matching preserve block passes.
-	protectedReg := &stubMergeRegistry{
-		sourceURLs: map[string]string{"project": "https://github.com/example/repo.git"},
-		sourceBranches: []SourceBranchInfo{
-			{URL: "https://github.com/example/repo.git", Branch: "main"},
-		},
-		preserved: []PreservedBranchInfo{
-			{URL: "https://github.com/example/repo.git", Branch: "main"},
-		},
-	}
-	m2, err := decodeMergeHCL(t, srcTargetMain, nil, protectedReg)
-	require.NoError(t, err)
-	require.NoError(t, m2.ExecuteDuringPlan())
-
-	// Distinct target_branch also passes.
-	srcTargetRelease := `
-merge "integrate" {
-  upstream  = source.repo
-  target_branch = "integration/next"
-  sources       = [worker.a]
-}
-`
-	m3, err := decodeMergeHCL(t, srcTargetRelease, nil, unprotectedReg)
-	require.NoError(t, err)
-	require.NoError(t, m3.ExecuteDuringPlan())
 }
 
 func TestMergeBlockRejectsRemovedHumanApproval(t *testing.T) {

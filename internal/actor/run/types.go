@@ -47,19 +47,15 @@ const (
 )
 
 const (
-	ErrCodeAlreadyMergedSharedBranch = "ALREADY_MERGED_SHARED_BRANCH"
-	ErrCodeNotFound                  = "NOT_FOUND"
-	ErrCodeConflict                  = "CONFLICT"
-	ErrCodeInvalidInput              = "INVALID_INPUT"
-	ErrCodeProtectedSourceBranch     = "PROTECTED_SOURCE_BRANCH"
-	ErrCodeBranchOwnershipConflict   = "BRANCH_OWNERSHIP_CONFLICT"
-	ErrCodeInvalidBaseSHA            = "INVALID_BASE_SHA"
+	ErrCodeNotFound                = "NOT_FOUND"
+	ErrCodeConflict                = "CONFLICT"
+	ErrCodeInvalidInput            = "INVALID_INPUT"
+	ErrCodeProtectedSourceBranch   = "PROTECTED_SOURCE_BRANCH"
+	ErrCodeBranchOwnershipConflict = "BRANCH_OWNERSHIP_CONFLICT"
+	ErrCodeInvalidBaseSHA          = "INVALID_BASE_SHA"
 )
 
 var (
-	// ErrAlreadyMergedSharedBranch indicates RerunNode targeted a node or transitive downstream
-	// node already merged into an explicit shared target_branch (maps to HTTP 409 Conflict).
-	ErrAlreadyMergedSharedBranch = errors.New("run: target or downstream node already merged into shared target_branch")
 	// ErrRunNotFound indicates the target Run does not exist or has no persisted state.
 	ErrRunNotFound = errors.New("run: run not found")
 	// ErrNodeNotFound indicates the requested node address does not exist in the Run plan/state.
@@ -96,19 +92,18 @@ type RunSummary struct {
 
 // NodeRunSummary provides an authoritative snapshot of one Run DAG node for REST/UI queries.
 type NodeRunSummary struct {
-	Address                string                       `json:"address"`
-	CanonicalAddress       string                       `json:"canonical_address"`
-	Kind                   string                       `json:"kind"`
-	ModulePath             string                       `json:"module_path,omitempty"`
-	Status                 node.NodeStatus              `json:"status"`
-	CurrentEpoch           uint64                       `json:"current_epoch"`
-	WorkBranch             string                       `json:"work_branch,omitempty"`
-	CommitSHA              string                       `json:"commit_sha,omitempty"`
-	Artifacts              []artifact.PublishedArtifact `json:"artifacts,omitempty"`
-	MergedIntoSharedBranch bool                         `json:"merged_into_shared_branch,omitempty"`
-	DynamicKeys            []string                     `json:"dynamic_keys,omitempty"`
-	ErrorMessage           string                       `json:"error_message,omitempty"`
-	AfterSteps             []AfterStepRecord            `json:"after_steps,omitempty"`
+	Address          string                       `json:"address"`
+	CanonicalAddress string                       `json:"canonical_address"`
+	Kind             string                       `json:"kind"`
+	ModulePath       string                       `json:"module_path,omitempty"`
+	Status           node.NodeStatus              `json:"status"`
+	CurrentEpoch     uint64                       `json:"current_epoch"`
+	WorkBranch       string                       `json:"work_branch,omitempty"`
+	CommitSHA        string                       `json:"commit_sha,omitempty"`
+	Artifacts        []artifact.PublishedArtifact `json:"artifacts,omitempty"`
+	DynamicKeys      []string                     `json:"dynamic_keys,omitempty"`
+	ErrorMessage     string                       `json:"error_message,omitempty"`
+	AfterSteps       []AfterStepRecord            `json:"after_steps,omitempty"`
 	// InitialRepoURL/InitialRef/InitialBaseSHA expose the pinned upstream triple a
 	// serialized_worker chain always re-derives slice 0 from.
 	InitialRepoURL string `json:"initial_repo_url,omitempty"`
@@ -565,11 +560,10 @@ type RerunNodeReq struct {
 
 // RerunNodeResp reports rerun acceptance or structured 409/404 domain errors.
 type RerunNodeResp struct {
-	Accepted                  bool      `json:"accepted"`
-	AlreadyMergedSharedBranch bool      `json:"already_merged_shared_branch,omitempty"`
-	RunStatus                 RunStatus `json:"run_status"`
-	ErrorCode                 string    `json:"error_code,omitempty"`
-	ErrorMessage              string    `json:"error_message,omitempty"`
+	Accepted     bool      `json:"accepted"`
+	RunStatus    RunStatus `json:"run_status"`
+	ErrorCode    string    `json:"error_code,omitempty"`
+	ErrorMessage string    `json:"error_message,omitempty"`
 }
 
 // DeleteRunReq triggers deferred branch, blob, ConfigActor scope, and OperatorActor cleanup.
@@ -642,12 +636,6 @@ func DecodeRerunNodeError(resp *RerunNodeResp, err error) error {
 	}
 	if resp == nil {
 		return errors.New("run: nil RerunNode response")
-	}
-	if resp.AlreadyMergedSharedBranch || resp.ErrorCode == ErrCodeAlreadyMergedSharedBranch {
-		if resp.ErrorMessage != "" {
-			return fmt.Errorf("%w: %s", ErrAlreadyMergedSharedBranch, resp.ErrorMessage)
-		}
-		return ErrAlreadyMergedSharedBranch
 	}
 	if resp.ErrorCode != "" {
 		return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
@@ -739,8 +727,6 @@ func mapRunErrorCode(code, msg string) error {
 		return sentinel
 	}
 	switch code {
-	case ErrCodeAlreadyMergedSharedBranch:
-		return wrap(ErrAlreadyMergedSharedBranch)
 	case ErrCodeNotFound:
 		if strings.Contains(strings.ToLower(msg), "node") {
 			return wrap(ErrNodeNotFound)

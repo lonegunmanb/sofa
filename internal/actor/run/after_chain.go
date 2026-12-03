@@ -801,7 +801,7 @@ func applyFinalAfterStepOutcome(rec *nodeStateRecord) {
 	rec.Status = node.StatusSucceeded
 	rec.ErrorMessage = ""
 	// A `github_pr` trap only reports PASS once its pull request was merged upstream, so the pair
-	// it publishes names a commit that already lives on a shared branch. Record that as a
+	// it publishes names a commit that already lives on an external branch. Record that as a
 	// confirmed external merge, distinct from a generic after-step branch update: it makes the
 	// slice irreversible for a later rerun (§3.3).
 	rec.ExternalMergedBranch, rec.ExternalMergedSHA = externalMergedPair(rec)

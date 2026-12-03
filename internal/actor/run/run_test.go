@@ -1163,14 +1163,13 @@ output "merged_branch" {
 		{k3Addr, k3Branch},
 	} {
 		_, mErr := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
-			RunID:              h.runID,
-			MergeNodeAddr:      mergeCanon,
-			MergeEpoch:         1,
-			SourceNodeAddr:     item.src,
-			SourceEpoch:        1,
-			CandidateBranch:    item.cand,
-			TargetBranch:       mergeBranch,
-			SharedTargetBranch: false,
+			RunID:           h.runID,
+			MergeNodeAddr:   mergeCanon,
+			MergeEpoch:      1,
+			SourceNodeAddr:  item.src,
+			SourceEpoch:     1,
+			CandidateBranch: item.cand,
+			TargetBranch:    mergeBranch,
 			Result: runner.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
 				TargetBranch:    mergeBranch,
@@ -1290,14 +1289,13 @@ output "integrated" {
 	// Completing merge.pre turns it into a candidate for merge.integrate.
 	preBranch := git.WorkBranchName(h.runID, "merge.pre")
 	_, err = h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
-		RunID:              h.runID,
-		MergeNodeAddr:      "merge.pre",
-		MergeEpoch:         1,
-		SourceNodeAddr:     "worker.b",
-		SourceEpoch:        1,
-		CandidateBranch:    bBranch,
-		TargetBranch:       preBranch,
-		SharedTargetBranch: false,
+		RunID:           h.runID,
+		MergeNodeAddr:   "merge.pre",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.b",
+		SourceEpoch:     1,
+		CandidateBranch: bBranch,
+		TargetBranch:    preBranch,
 		Result: runner.MergeCandidateResult{
 			Status:          runner.MergeStatusSucceeded,
 			TargetBranch:    preBranch,
@@ -1326,14 +1324,13 @@ output "integrated" {
 		{"merge.pre", preBranch},
 	} {
 		_, mErr := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
-			RunID:              h.runID,
-			MergeNodeAddr:      "merge.integrate",
-			MergeEpoch:         1,
-			SourceNodeAddr:     item.src,
-			SourceEpoch:        1,
-			CandidateBranch:    item.cand,
-			TargetBranch:       integrateBranch,
-			SharedTargetBranch: false,
+			RunID:           h.runID,
+			MergeNodeAddr:   "merge.integrate",
+			MergeEpoch:      1,
+			SourceNodeAddr:  item.src,
+			SourceEpoch:     1,
+			CandidateBranch: item.cand,
+			TargetBranch:    integrateBranch,
 			Result: runner.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
 				TargetBranch:    integrateBranch,
@@ -1846,76 +1843,13 @@ merge "integrate" {
 	assert.Equal(t, run.RunStatusSucceeded, st.Status)
 }
 
-func TestRunActor_RerunSharedBranchConflictVsExclusiveCascade(t *testing.T) {
+func TestRunActor_RerunExclusiveMergeCascade(t *testing.T) {
 	t.Parallel()
 
-	// Part 1: Explicit shared target_branch -> Rerun rejected with ErrAlreadyMergedSharedBranch (409).
-	hShared := newRunHarness(t, "run-rerun-shared")
-	metaShared, _ := buildAndStoreSofaPlan(t, hShared.ctx, hShared.blobStore, hShared.runID, map[string]string{
-		"main.sofa.hcl": `
-source "project" {
-  url    = "https://github.com/example/sofa.git"
-  branch = "main"
-}
-
-sandbox "go_env" {
-  runtime = "podman"
-  image   = "ghcr.io/example/go:1.27"
-}
-
-harness "copilot" {}
-
-worker "w1" {
-  upstream      = source.project
-  model         = "gpt-5"
-  system_prompt = "W1"
-}
-
-merge "shared_int" {
-  upstream      = source.project
-  target_branch = "integration/shared"
-  sources       = [worker.w1]
-}
-`,
-	})
-	_, err := hShared.runActor.StartRun(hShared.ctx, &run.StartRunReq{
-		RunID:       hShared.runID,
-		PlanBlobKey: metaShared.Key,
-		PlanSHA256:  metaShared.SHA256,
-	})
-	require.NoError(t, err)
-
-	w1Branch := git.WorkBranchName(hShared.runID, "worker.w1")
-	hShared.completeNode(t, "worker.w1", w1Branch, shaW1, nil)
-	_, err = hShared.runActor.OnMergeCandidateResult(hShared.ctx, &merge.MergeCandidateNotification{
-		RunID:                  hShared.runID,
-		MergeNodeAddr:          "merge.shared_int",
-		MergeEpoch:             1,
-		SourceNodeAddr:         "worker.w1",
-		SourceEpoch:            1,
-		TargetBranch:           "integration/shared",
-		SharedTargetBranch:     true,
-		MergedIntoSharedBranch: true,
-		Result: runner.MergeCandidateResult{
-			Status:          runner.MergeStatusSucceeded,
-			TargetBranch:    "integration/shared",
-			LatestTargetSHA: shaMerge,
-			MergedCommitSHA: shaMerge,
-		},
-	})
-	require.NoError(t, err)
-
-	rerunResp, rerunErr := hShared.runActor.RerunNode(hShared.ctx, &run.RerunNodeReq{NodeAddr: "worker.w1"})
-	require.NoError(t, rerunErr, "actor method returns lossless error metadata on RerunNodeResp")
-	assert.False(t, rerunResp.Accepted)
-	assert.True(t, rerunResp.AlreadyMergedSharedBranch)
-	assert.Equal(t, run.ErrCodeAlreadyMergedSharedBranch, rerunResp.ErrorCode)
-	require.ErrorIs(t, run.DecodeRerunNodeError(rerunResp, rerunErr), run.ErrAlreadyMergedSharedBranch)
-
-	_, clientErr := hShared.runClient.RerunNode(hShared.ctx, &run.RerunNodeReq{NodeAddr: "worker.w1"})
-	require.ErrorIs(t, clientErr, run.ErrAlreadyMergedSharedBranch)
-
-	// Part 2: Run-exclusive merge -> Rerun on worker.w1 cancels merge, increments MergeEpoch & worker epoch, and succeeds.
+	// A rerun of worker.w1 after its merge into the Run-exclusive managed branch is ACCEPTED:
+	// the downstream merge node is cancelled and reset with MergeEpoch++, the worker epoch bumps,
+	// and the cascade converges on a fresh integration commit. (The former explicit
+	// merge.target_branch refusal is now covered by the merge schema rejection test.)
 	hExcl := newRunHarness(t, "run-rerun-excl")
 	metaExcl, _ := buildAndStoreSofaPlan(t, hExcl.ctx, hExcl.blobStore, hExcl.runID, map[string]string{
 		"main.sofa.hcl": `
@@ -1943,7 +1877,7 @@ merge "local_int" {
 }
 `,
 	})
-	_, err = hExcl.runActor.StartRun(hExcl.ctx, &run.StartRunReq{
+	_, err := hExcl.runActor.StartRun(hExcl.ctx, &run.StartRunReq{
 		RunID:       hExcl.runID,
 		PlanBlobKey: metaExcl.Key,
 		PlanSHA256:  metaExcl.SHA256,
@@ -2789,14 +2723,13 @@ output "integrated" {
 
 	preBranch := git.WorkBranchName(h.runID, "merge.pre")
 	_, err = h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
-		RunID:              h.runID,
-		MergeNodeAddr:      "merge.pre",
-		MergeEpoch:         1,
-		SourceNodeAddr:     "worker.a",
-		SourceEpoch:        1,
-		CandidateBranch:    aBranch,
-		TargetBranch:       preBranch,
-		SharedTargetBranch: false,
+		RunID:           h.runID,
+		MergeNodeAddr:   "merge.pre",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.a",
+		SourceEpoch:     1,
+		CandidateBranch: aBranch,
+		TargetBranch:    preBranch,
 		Result: runner.MergeCandidateResult{
 			Status:          runner.MergeStatusSucceeded,
 			TargetBranch:    preBranch,
@@ -3527,7 +3460,7 @@ func TestRunActor_MergeReworkFallsBackToEffectiveTargetBranchWhenTargetBranchBla
 	deliverMergeSuccess(t, h, bAddr, 1, mergeBranch, shaMerge)
 	h.completeNode(t, dAddr, dBranch, shaW2, nil)
 
-	expectedBranch, _, effErr := merge.EffectiveTargetBranch(h.runID, "merge.integrate", nil)
+	expectedBranch, effErr := merge.EffectiveTargetBranch(h.runID, "merge.integrate")
 	require.NoError(t, effErr)
 
 	// Simulate a persisted merge record that lost target_branch/work_branch.

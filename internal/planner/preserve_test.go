@@ -146,49 +146,6 @@ preserve "keep" {
 	})
 }
 
-func TestPreserveBranchStringStillSatisfiesMergeTargetBranchProtection(t *testing.T) {
-	config := func(preserveBlock string) string {
-		return `
-source "project" {
-  url    = "https://github.com/example/repo.git"
-  branch = "main"
-}
-` + preserveWorkerWithSandbox("project") + `
-merge "integrate" {
-  upstream      = worker.impl
-  sources       = [worker.impl]
-  target_branch = "main"
-}
-` + preserveBlock
-	}
-
-	t.Run("missing preserve is rejected", func(t *testing.T) {
-		dir := t.TempDir()
-		writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), config(""))
-		cfg := newTestPlanner(t, dir, nil)
-		initPlanner(t, cfg, dir)
-		err := cfg.RunPlan()
-		require.ErrorContains(t, err, "without a matching preserve block")
-	})
-
-	t.Run("branch string protect works", func(t *testing.T) {
-		dir := t.TempDir()
-		writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), config(`
-preserve "main" {
-  branch = "main"
-}
-`))
-		cfg := newTestPlanner(t, dir, nil)
-		initPlanner(t, cfg, dir)
-		require.NoError(t, cfg.RunPlan())
-
-		value := cfg.EvalContext().Variables["preserve"].GetAttr("main")
-		require.Equal(t, "https://github.com/example/repo.git", value.GetAttr("url").AsString())
-		require.Equal(t, "main", value.GetAttr("branch").AsString())
-		require.Equal(t, `"main"`, value.GetAttr("branch_expr").AsString())
-	})
-}
-
 func TestPreserveUpstreamRejections(t *testing.T) {
 	t.Run("branch and upstream are mutually exclusive", func(t *testing.T) {
 		dir := t.TempDir()

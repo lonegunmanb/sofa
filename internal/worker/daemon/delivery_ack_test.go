@@ -176,7 +176,6 @@ func TestWorkerDaemon_MergeOutcomeRetriesUntilAckBeforeReleasingSlot(t *testing.
 		MergeExecutor: funcMergeExecutor(func(_ context.Context, _ runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
 			return runner.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
-				TargetBranch:    "main",
 				LatestTargetSHA: strings.Repeat("b", 40),
 				MergedCommitSHA: strings.Repeat("b", 40),
 			}, nil
