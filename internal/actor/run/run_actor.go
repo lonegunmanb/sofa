@@ -191,8 +191,19 @@ type persistedRunState struct {
 	// TrapTimerReminders maps a registered step reminder name to the suspended timer step it
 	// wakes, so reminder routing survives a cold start without extra Dapr state.
 	TrapTimerReminders map[string]trapTimerReminderRecord `json:"trap_timer_reminders,omitempty"`
-	CreatedAt          time.Time                          `json:"created_at"`
-	UpdatedAt          time.Time                          `json:"updated_at"`
+	// TrapPollReminders maps a polling trap step's canonical host address to the due time of
+	// its last registered periodic poll reminder.
+	TrapPollReminders map[string]time.Time `json:"trap_poll_reminders,omitempty"`
+	// TrapReworkSHAs records the head SHA a polling trap already requested a rework for, keyed
+	// by "canonicalHost|trapAddress". The record outlives the after chain it lives in, so a
+	// rework round whose upstream never moved cannot consume a second budget slot.
+	TrapReworkSHAs map[string]string `json:"trap_rework_shas,omitempty"`
+	// AwaitedStepCanon / AwaitedStepIndex bind a RunActor-owned human card to the exact after
+	// step that is parked on it, so the answer resolves the right step after a cold start.
+	AwaitedStepCanon string    `json:"awaited_step_canon,omitempty"`
+	AwaitedStepIndex int       `json:"awaited_step_index,omitempty"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // trapTimerReminderRecord binds one per-step Dapr reminder to its suspended timer trap step.
@@ -289,7 +300,8 @@ func (a *RunActor) SetStateManager(sm actor.StateManagerContext) {
 
 // ReminderCall implements actor.ReminderCallee. State mutations are saved explicitly.
 func (a *RunActor) ReminderCall(reminderName string, _ []byte, _, _ string) {
-	if reminderName != a.opts.ReconcileReminder && !isTrapTimerReminderName(reminderName) {
+	pollReminder := isTrapPollReminderName(reminderName)
+	if reminderName != a.opts.ReconcileReminder && !isTrapTimerReminderName(reminderName) && !pollReminder {
 		return
 	}
 	ctx := context.Background()
@@ -300,14 +312,68 @@ func (a *RunActor) ReminderCall(reminderName string, _ []byte, _, _ string) {
 		return
 	}
 	if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleted {
-		if a.opts.ReminderScheduler != nil && a.ID() != "" {
-			_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
-		}
+		a.unregisterReminder(ctx, reminderName, pollReminder)
 		return
 	}
-	// A trap-timer reminder only wakes the reconciler: the planning pass itself decides whether
-	// the persisted deadline has really elapsed, which keeps duplicate fires idempotent.
+	if pollReminder && !a.prepareTrapPollReminder(ctx, st, reminderName) {
+		return
+	}
+	// A trap reminder only wakes the reconciler: the planning pass itself decides whether the
+	// deadline elapsed or a poll is really due, which keeps duplicate fires idempotent.
 	_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "reminder"})
+}
+
+// unregisterReminder tears down a fired reminder that must not survive the run or its step.
+func (a *RunActor) unregisterReminder(ctx context.Context, reminderName string, isStepReminder bool) {
+	if a.opts.ReminderScheduler == nil || a.ID() == "" {
+		return
+	}
+	if isStepReminder {
+		_ = a.opts.ReminderScheduler.UnregisterStepReminder(ctx, RunActorType, a.ID(), reminderName)
+		return
+	}
+	_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
+}
+
+// prepareTrapPollReminder decides whether a fired polling reminder may wake the reconciler. A
+// reminder whose step is gone, no longer armed, or still inside its cadence is dropped or kept
+// without polling; a terminal or human-parked step unregisters its reminder instead.
+func (a *RunActor) prepareTrapPollReminder(ctx context.Context, st persistedRunState, reminderName string) bool {
+	canon, index, step, ok := findTrapPollStepByReminder(st, reminderName)
+	if !ok {
+		a.unregisterReminder(ctx, reminderName, true)
+		return false
+	}
+	switch step.Status {
+	case node.StatusArmed:
+		// Keep the periodic reminder: only the cadence decides whether a poll is due.
+		return true
+	case node.StatusWaitingHuman:
+		a.unregisterReminder(ctx, reminderName, true)
+		return false
+	default:
+		_ = canon
+		_ = index
+		a.unregisterReminder(ctx, reminderName, true)
+		return false
+	}
+}
+
+// findTrapPollStepByReminder locates the parked polling step a reminder name belongs to.
+func findTrapPollStepByReminder(st persistedRunState, reminderName string) (string, int, AfterStepRecord, bool) {
+	for canon, rec := range st.Nodes {
+		if rec == nil {
+			continue
+		}
+		for i := range rec.AfterSteps {
+			step := rec.AfterSteps[i]
+			if step.PollReminderName == "" || step.PollReminderName != reminderName {
+				continue
+			}
+			return canon, i, step, true
+		}
+	}
+	return "", 0, AfterStepRecord{}, false
 }
 
 func (a *RunActor) loadStateLocked(ctx context.Context) (persistedRunState, bool, error) {
@@ -340,6 +406,9 @@ func (a *RunActor) loadStateLocked(ctx context.Context) (persistedRunState, bool
 	}
 	if st.Outputs == nil {
 		st.Outputs = make(map[string]EvaluatedOutput)
+	}
+	if st.TrapPollReminders == nil {
+		st.TrapPollReminders = make(map[string]time.Time)
 	}
 	return st, true, nil
 }
@@ -469,6 +538,26 @@ func (a *RunActor) syncOperatorAndEvents(ctx context.Context, st persistedRunSta
 			"updated_at":    st.UpdatedAt,
 		})
 	}
+}
+
+// publishTerminalRun publishes a run that reached a terminal status outside the plan loop and
+// runs the terminal reminder teardown (reconcile reminder plus every armed poll reminder).
+func (a *RunActor) publishTerminalRun(ctx context.Context) {
+	a.mu.Lock()
+	st, exists, err := a.loadStateLocked(ctx)
+	a.mu.Unlock()
+	if err != nil || !exists {
+		return
+	}
+	if isTerminalRunStatus(st.Status) {
+		if a.opts.ReminderScheduler != nil && a.ID() != "" {
+			_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(
+				context.WithoutCancel(ctx), RunActorType, a.ID(), a.opts.ReconcileReminder,
+			)
+			a.sweepTrapPollReminders(ctx)
+		}
+	}
+	a.syncOperatorAndEvents(ctx, st)
 }
 
 func summaryFromState(st persistedRunState) RunSummary {
@@ -894,8 +983,15 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 	defer func() {
 		a.mu.Lock()
 		a.reconciling = false
+		// A re-entrant call can arrive after the final loop iteration already consumed the wake
+		// flag (e.g. an after-chain callback lands while this pass is unwinding). Dropping that
+		// wake would strand the run in RUNNING forever, so replay the pass once.
+		wake := a.reconcileWake
 		a.reconcileWake = false
 		a.mu.Unlock()
+		if wake {
+			go func() { _, _ = a.Reconcile(context.WithoutCancel(ctx), req) }()
+		}
 	}()
 
 	var totalDispatched, totalEnqueued int
@@ -963,6 +1059,7 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 
 		if planResult.statusChanged || len(planResult.dispatches) > 0 || len(planResult.enqueues) > 0 ||
 			len(planResult.afterDispatches) > 0 || len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 ||
+			len(planResult.trapPolls) > 0 || len(planResult.trapPollReminders) > 0 ||
 			planResult.mutated || planResult.persist {
 			if err := a.saveStateLocked(ctx, st); err != nil {
 				a.mu.Unlock()
@@ -971,7 +1068,8 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		}
 		a.mu.Unlock()
 
-		if len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 {
+		if len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 ||
+			len(planResult.trapPolls) > 0 || len(planResult.trapPollReminders) > 0 {
 			a.applyTrapSuspensionActions(ctx, st, planResult)
 		}
 
@@ -985,6 +1083,9 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		}
 		if isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
 			_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
+			// A run can terminate while other hosts are still armed on a polling trap: sweep
+			// every recorded poll reminder so nothing wakes the finished run.
+			a.sweepTrapPollReminders(ctx)
 		}
 
 		dispatchedNow := 0
@@ -1301,7 +1402,12 @@ type reconcilePlanResult struct {
 	trapReminders []trapReminderAction
 	// trapCards are `trap "human"` cards to raise on a host NodeActor after the lock is released.
 	trapCards []trapCardAction
-	mutated   bool
+	// trapPolls are single poll attempts of `trap "probe"` / `trap "github_pr"` steps to dispatch
+	// after the actor lock is released; a poll never runs inside the planning pass.
+	trapPolls []trapPollAction
+	// trapPollReminders are periodic polling reminders to (un)register after the lock is released.
+	trapPollReminders []trapPollReminderAction
+	mutated           bool
 	// persist forces a state write without waking the reconciler loop. Arming a trap step must
 	// survive a crash but must never spin `Reconcile`.
 	persist       bool
@@ -3660,6 +3766,7 @@ func (a *RunActor) DeleteRun(ctx context.Context, _ *DeleteRunReq) (*DeleteRunRe
 	if a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 	}
+	a.sweepTrapPollReminders(ctx)
 	if extractDir != "" {
 		_ = os.RemoveAll(extractDir)
 	}
@@ -4491,6 +4598,17 @@ func hasInFlightExecution(st *persistedRunState) bool {
 func hasWaitingHuman(st *persistedRunState) bool {
 	for _, rec := range st.Nodes {
 		if rec.Kind == "worker" && rec.Status == node.StatusWaitingHuman {
+			return true
+		}
+	}
+	// RunActor-owned cards (closed PR without merge) park the run even though no worker node is
+	// in WAITING_HUMAN: derive the run status from the pending card so a later reconcile cannot
+	// reset the run to RUNNING while a human answer is still required.
+	for _, card := range st.TrapDecisions {
+		if card.Kind != node.DecisionKindTrapPRClosed {
+			continue
+		}
+		if card.Status == node.DecisionStatusPending {
 			return true
 		}
 	}
@@ -5502,6 +5620,12 @@ type trapAnswerActions struct {
 	cancelMerges []cancelMergeAction
 	reconcile    bool
 	resetReason  string
+	// pollReminder (un)registers the periodic reminder of a polling trap step.
+	pollReminder *trapPollReminderAction
+	// terminalPublish publishes a run driven to a terminal status outside the plan loop (a human
+	// abort of a closed PR) and tears its reminders down, since Reconcile short-circuits terminal
+	// runs before its own terminal cleanup branch.
+	terminalPublish bool
 }
 
 // applyTrapAnswerLocked resolves one `trap_human` answer against the parked after step bound by
@@ -5590,23 +5714,43 @@ func applyTrapAnswerLocked(
 	}
 
 	reason := fmt.Sprintf("trap %s rework %q: %s", step.Address, rework.name, nonEmptyString(feedback, selected, outcome))
-	if rec.TrapReworkCounts == nil {
-		rec.TrapReworkCounts = make(map[string]int)
-	}
-	countKey := rec.CanonicalAddress + "|" + step.Address + "|" + rework.name
-	rec.TrapReworkCounts[countKey]++
-	if budget := rework.budget(); rec.TrapReworkCounts[countKey] > budget {
-		message := fmt.Sprintf(
-			"trap %s rework %q exceeded max_reworks (%d)",
-			step.Address, rework.name, budget,
-		)
-		step.Status = node.StatusFailed
-		step.ErrorMessage = message
-		rec.Status = node.StatusFailed
-		rec.ErrorMessage = message
-		st.Status = RunStatusFailed
-		st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, message)
-		return act, nil
+	return routeTrapReworkLocked(st, loaded, rec, step, rework, reason, notice.Epoch, true)
+}
+
+// routeTrapReworkLocked is the shared 051 rework routing of a trap after step: it applies the
+// `max_reworks` budget, resets the caller chain (or the declared target subtree) and renders the
+// `AdvanceForRework` action. Both a human answer and a poll observation drive it, so the routing
+// semantics can never drift between the two entry points.
+func routeTrapReworkLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	rec *nodeStateRecord,
+	step *AfterStepRecord,
+	rework trapReworkSpec,
+	reason string,
+	sourceEpoch uint64,
+	countTowardBudget bool,
+) (trapAnswerActions, error) {
+	var act trapAnswerActions
+	if countTowardBudget {
+		if rec.TrapReworkCounts == nil {
+			rec.TrapReworkCounts = make(map[string]int)
+		}
+		countKey := rec.CanonicalAddress + "|" + step.Address + "|" + rework.name
+		rec.TrapReworkCounts[countKey]++
+		if budget := rework.budget(); rec.TrapReworkCounts[countKey] > budget {
+			message := fmt.Sprintf(
+				"trap %s rework %q exceeded max_reworks (%d)",
+				step.Address, rework.name, budget,
+			)
+			step.Status = node.StatusFailed
+			step.ErrorMessage = message
+			rec.Status = node.StatusFailed
+			rec.ErrorMessage = message
+			st.Status = RunStatusFailed
+			st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, message)
+			return act, nil
+		}
 	}
 	step.ReworkName = rework.name
 
@@ -5727,7 +5871,7 @@ func applyTrapAnswerLocked(
 	rec.FallbackAdvancing = &fallbackAdvanceGuard{
 		FallbackName:    "trap:" + rework.name,
 		TriggerNodeAddr: rec.CanonicalAddress,
-		SourceEpoch:     notice.Epoch,
+		SourceEpoch:     sourceEpoch,
 		TargetNodeAddr:  targetCanon,
 		ExpectedEpoch:   expectedEpoch,
 		Reason:          reason,
@@ -5922,12 +6066,17 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 		AnswerText:     req.AnswerText,
 		Epoch:          card.Epoch,
 	}
-	act, err := applyTrapAnswerLocked(&st, loaded, rec, &node.NodeEventNotification{
-		RunID:      st.RunID,
-		NodeAddr:   hostAddr,
-		Epoch:      card.Epoch,
-		TrapAnswer: &answer,
-	})
+	var act trapAnswerActions
+	if card.Kind == node.DecisionKindTrapPRClosed {
+		act, err = applyTrapPRClosedAnswerLocked(&st, rec, card, req.SelectedOption)
+	} else {
+		act, err = applyTrapAnswerLocked(&st, loaded, rec, &node.NodeEventNotification{
+			RunID:      st.RunID,
+			NodeAddr:   hostAddr,
+			Epoch:      card.Epoch,
+			TrapAnswer: &answer,
+		})
+	}
 	if err != nil {
 		runStatus := st.Status
 		a.mu.Unlock()
@@ -5954,6 +6103,136 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 	return &SubmitTrapDecisionResp{Accepted: true, Card: *card, TrapAnswer: &answer, RunStatus: runStatus}, nil
 }
 
+// applyTrapPRClosedAnswerLocked resolves a RunActor-owned `trap_pr_closed` card. The human choice
+// always bypasses `max_reworks`: a closed-without-merge PR is an operator decision, not a budget
+// consumption of the trap. Both branches are idempotent on an already answered card.
+func applyTrapPRClosedAnswerLocked(
+	st *persistedRunState,
+	rec *nodeStateRecord,
+	card *node.DecisionCard,
+	answer string,
+) (trapAnswerActions, error) {
+	var act trapAnswerActions
+	option := strings.TrimSpace(answer)
+
+	index := -1
+	for i := len(rec.AfterSteps) - 1; i >= 0; i-- {
+		candidate := rec.AfterSteps[i]
+		if candidate.Kind != applyeval.AfterKindTrap || candidate.TrapType != trapspec.TypeGitHubPR {
+			continue
+		}
+		if candidate.Address != card.TrapName || candidate.Status != node.StatusWaitingHuman {
+			continue
+		}
+		index = i
+		break
+	}
+	if index < 0 {
+		return act, fmt.Errorf(
+			"%w: PR closed card %q is not bound to a parked trap step",
+			node.ErrInvalidDecision, card.CardID,
+		)
+	}
+	step := &rec.AfterSteps[index]
+	prLabel := "#" + nonEmptyString(strings.TrimSpace(cardPRNumber(card)), "unknown")
+
+	switch option {
+	case "continue_rework":
+		reason := fmt.Sprintf(
+			"GitHub PR %s closed without merge; human requested another rework round", prLabel,
+		)
+		rec.AfterSteps = nil
+		rec.AfterChainResolved = false
+		rec.AfterChainArmed = false
+		rec.Result = nil
+		rec.Artifacts = nil
+		rec.CommitSHA = ""
+		rec.PendingFallbackReason = reason
+		rec.PendingFallbackArtifacts = nil
+		rec.Status = node.StatusPending
+		rec.ErrorMessage = ""
+		if st.Status == RunStatusWaitingHuman {
+			st.Status = RunStatusRunning
+		}
+		st.AwaitedStepCanon = ""
+		st.AwaitedStepIndex = 0
+		if rec.CurrentEpoch == 0 {
+			rec.CurrentEpoch = 1
+		}
+		act.advance = &struct {
+			canonAddr string
+			req       *node.AdvanceForReworkReq
+		}{
+			canonAddr: rec.CanonicalAddress,
+			req: &node.AdvanceForReworkReq{
+				BaseSHA:       rec.BaseSHA,
+				BasedSource:   rec.BasedSource,
+				Reason:        reason,
+				ExpectedEpoch: rec.CurrentEpoch + 1,
+			},
+		}
+		act.reconcile = true
+		act.resetReason = reason
+		return act, nil
+
+	case "abort_run":
+		message := fmt.Sprintf("GitHub PR %s was closed without merge; run aborted by human", prLabel)
+		step.Status = node.StatusFailed
+		step.Outcome = "aborted"
+		step.ErrorMessage = message
+		step.PollInFlight = false
+		rec.Status = node.StatusFailed
+		rec.ErrorMessage = message
+		st.Status = RunStatusFailed
+		st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, message)
+		st.AwaitedStepCanon = ""
+		st.AwaitedStepIndex = 0
+		if st.TrapPollReminders != nil {
+			delete(st.TrapPollReminders, rec.CanonicalAddress)
+		}
+		if step.PollReminderName != "" {
+			act.pollReminder = &trapPollReminderAction{
+				canon:      rec.CanonicalAddress,
+				name:       step.PollReminderName,
+				unregister: true,
+			}
+			step.PollReminderName = ""
+		}
+		// Reconcile short-circuits terminal runs before its terminal cleanup branch, so an abort
+		// must run the same publication and reminder teardown inline.
+		act.terminalPublish = true
+		return act, nil
+
+	default:
+		return act, fmt.Errorf(
+			"%w: trap PR closed decision: unsupported option %q",
+			node.ErrInvalidDecision, option,
+		)
+	}
+}
+
+// cardPRNumber recovers the PR number a RunActor-owned card was raised for. The question is
+// rendered from the poll details, so the first `#<digits>` run is the PR number.
+func cardPRNumber(card *node.DecisionCard) string {
+	if card == nil {
+		return ""
+	}
+	question := card.Question
+	for i := 0; i < len(question); i++ {
+		if question[i] != '#' {
+			continue
+		}
+		end := i + 1
+		for end < len(question) && question[end] >= '0' && question[end] <= '9' {
+			end++
+		}
+		if end > i+1 {
+			return question[i+1 : end]
+		}
+	}
+	return ""
+}
+
 // applyTrapAnswerActions performs the post-lock side effects of a resolved trap answer.
 func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr string, act trapAnswerActions) {
 	for _, cm := range act.cancelMerges {
@@ -5978,6 +6257,18 @@ func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr s
 			a.updateNodeEpochFromRPC(ctx, rs, resp.Epoch, node.StatusPending)
 		}
 	}
+	if act.pollReminder != nil && a.opts.ReminderScheduler != nil && a.ID() != "" {
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		if act.pollReminder.unregister {
+			_ = a.opts.ReminderScheduler.UnregisterStepReminder(stepCtx, RunActorType, a.ID(), act.pollReminder.name)
+		} else {
+			err := a.opts.ReminderScheduler.EnsurePeriodicStepReminder(
+				stepCtx, RunActorType, a.ID(), act.pollReminder.name, act.pollReminder.dueTime, act.pollReminder.period,
+			)
+			a.recordTrapPollReminderRegistration(ctx, act.pollReminder.canon, a.opts.Clock().Add(act.pollReminder.dueTime), err == nil)
+		}
+		cancel()
+	}
 	if act.advance != nil {
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, act.advance.canonAddr, act.advance.req)
@@ -5985,6 +6276,9 @@ func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr s
 		if aErr == nil && resp != nil {
 			a.completeFallbackAdvance(ctx, hostAddr, 0, act.advance.canonAddr, act.advance.req.ExpectedEpoch, resp.Epoch)
 		}
+	}
+	if act.terminalPublish {
+		a.publishTerminalRun(ctx)
 	}
 	if act.reconcile {
 		_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "trap_answer"})

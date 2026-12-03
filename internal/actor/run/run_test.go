@@ -568,6 +568,21 @@ type fakeReminderScheduler struct {
 	unregCalls      int
 	stepReminders   []string
 	stepUnregisters []string
+	// periodic records every periodic step reminder registration as (name, due, period).
+	periodic []periodicReminderCall
+	// failPeriodic makes every EnsurePeriodicStepReminder fail without registering anything, which
+	// lets a test reproduce a scheduler outage across several reconciles.
+	failPeriodic bool
+}
+
+// periodicReminderUnavailable is the injected scheduler outage of the periodic reminder fake.
+var periodicReminderUnavailable = errors.New("dapr scheduler unavailable")
+
+// periodicReminderCall is one recorded EnsurePeriodicStepReminder invocation.
+type periodicReminderCall struct {
+	name   string
+	due    time.Duration
+	period time.Duration
 }
 
 // testClock is a manually advanced clock shared with the RunActor under test.
@@ -629,6 +644,57 @@ func (r *fakeReminderScheduler) UnregisterStepReminder(_ context.Context, actorT
 	delete(r.registered, actorType+"/"+actorID+"/"+reminderName)
 	r.stepUnregisters = append(r.stepUnregisters, reminderName)
 	return nil
+}
+
+func (r *fakeReminderScheduler) EnsurePeriodicStepReminder(_ context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failPeriodic {
+		return periodicReminderUnavailable
+	}
+	r.registered[actorType+"/"+actorID+"/"+reminderName] = true
+	r.dueTimes = append(r.dueTimes, dueTime)
+	r.periods = append(r.periods, period)
+	r.stepReminders = append(r.stepReminders, reminderName)
+	r.periodic = append(r.periodic, periodicReminderCall{name: reminderName, due: dueTime, period: period})
+	return nil
+}
+
+// periodicSnapshot returns the recorded periodic step reminder registrations.
+func (r *fakeReminderScheduler) periodicSnapshot() []periodicReminderCall {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.periodic)
+}
+
+// clear drops every registration without recording an unregister call, simulating a cold actor
+// activation where the scheduler lost the reminder (or a crash before it was registered).
+func (r *fakeReminderScheduler) clear() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.registered = make(map[string]bool)
+	r.periodic = nil
+}
+
+// failEnsures makes every periodic registration fail without registering anything.
+func (r *fakeReminderScheduler) failEnsures() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failPeriodic = true
+}
+
+// allowEnsures stops failing periodic registrations.
+func (r *fakeReminderScheduler) allowEnsures() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failPeriodic = false
+}
+
+// reconcileUnregisters reports how many reconcile reminders were torn down.
+func (r *fakeReminderScheduler) reconcileUnregisters() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.unregCalls
 }
 
 // isRegistered reports whether any reminder with this exact name is currently armed.
@@ -2241,6 +2307,105 @@ type fakeWorkerActionDispatcher struct {
 	queued []daemon.ExecuteActionResponse
 	err    error
 	onCall func(appID string, req daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error)
+	// pollCalls records every `poll_trap` invocation; pollQueued replays canned poll outcomes.
+	pollCalls  []pollTrapCall
+	pollQueued []daemon.PollTrapResponse
+	pollErr    error
+	onPoll     func(appID string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error)
+	// pollMutate corrupts an already stamped reply so a test can replay a reply that violates
+	// one fencing rule. It runs in the dispatch goroutine, outside the actor lock.
+	pollMutate func(req daemon.PollTrapRequest, resp *daemon.PollTrapResponse)
+}
+
+// pollTrapCall is one recorded `poll_trap` dispatch.
+type pollTrapCall struct {
+	AppID string
+	Req   daemon.PollTrapRequest
+}
+
+// PollTrap records the dispatch and replays the queued outcome. A queued response that does not
+// echo the request identity is stamped with it, so tests only assert on the interesting fields.
+func (f *fakeWorkerActionDispatcher) PollTrap(_ context.Context, appID string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error) {
+	f.mu.Lock()
+	f.pollCalls = append(f.pollCalls, pollTrapCall{AppID: appID, Req: req})
+	var resp daemon.PollTrapResponse
+	if len(f.pollQueued) > 0 {
+		resp = f.pollQueued[0]
+		f.pollQueued = f.pollQueued[1:]
+	} else {
+		resp = daemon.PollTrapResponse{State: "WAITING", Summary: "pending"}
+	}
+	err := f.pollErr
+	fn := f.onPoll
+	mutate := f.pollMutate
+	f.mu.Unlock()
+	resp = stampPollResponse(req, resp)
+	if mutate != nil {
+		mutate(req, &resp)
+	}
+	if fn != nil {
+		return fn(appID, req)
+	}
+	return resp, err
+}
+
+// stampPollResponse fills the fencing identity of a canned response from its request.
+func stampPollResponse(req daemon.PollTrapRequest, resp daemon.PollTrapResponse) daemon.PollTrapResponse {
+	if resp.ProcessID == "" {
+		resp.ProcessID = req.ProcessID
+	}
+	if resp.RunID == "" {
+		resp.RunID = req.RunID
+	}
+	if resp.HostNodeAddr == "" {
+		resp.HostNodeAddr = req.HostNodeAddr
+	}
+	if resp.Epoch == 0 {
+		resp.Epoch = req.Epoch
+	}
+	if resp.StepIndex == 0 {
+		resp.StepIndex = req.StepIndex
+	}
+	if resp.ExpectedHeadSHA == "" {
+		resp.ExpectedHeadSHA = req.ExpectedHeadSHA
+	}
+	resp.Accepted = true
+	return resp
+}
+
+// setPollMutate installs a reply corruptor used by the fencing tests.
+func (f *fakeWorkerActionDispatcher) setPollMutate(mutate func(req daemon.PollTrapRequest, resp *daemon.PollTrapResponse)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pollMutate = mutate
+}
+
+// setPollHook installs a full reply override used by the delayed-reply test.
+func (f *fakeWorkerActionDispatcher) setPollHook(fn func(appID string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error)) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.onPoll = fn
+}
+
+// queuePolls appends canned poll outcomes.
+func (f *fakeWorkerActionDispatcher) queuePolls(responses ...daemon.PollTrapResponse) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pollQueued = append(f.pollQueued, responses...)
+}
+
+// pollCallSnapshot returns the recorded poll dispatches.
+func (f *fakeWorkerActionDispatcher) pollCallSnapshot() []pollTrapCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.pollCalls)
+}
+
+// pollCount returns how many poll attempts were dispatched.
+func (f *fakeWorkerActionDispatcher) pollCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.pollCalls)
 }
 
 func (f *fakeWorkerActionDispatcher) ExecuteAction(_ context.Context, appID string, req daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error) {

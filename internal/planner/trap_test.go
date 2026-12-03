@@ -3,6 +3,7 @@ package planner
 import (
 	"testing"
 
+	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -717,4 +718,41 @@ dynamic_worker "impl" {
 	reworks := actionNodesByAddress(t, exported)["trap.human.review"].Config.GetAttr("reworks")
 	require.Equal(t, 1, reworks.LengthInt())
 	assert.Equal(t, "caller", reworks.Index(cty.NumberIntVal(0)).GetAttr("target").AsString())
+}
+
+// TestTrapProbeEnvRefsReachPollTrapConfig is the cross-boundary regression test for the planner
+// export / applyeval read contract: `env_refs` is exported as a `cty.MapVal`, so EvalPollTrapConfig
+// must read a map and never silently drop every configured environment reference.
+func TestTrapProbeEnvRefsReachPollTrapConfig(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, afterActionRoots+`
+trap "probe" "gate" {
+  tool    = "go_tool.list"
+  pass_on = ["ok"]
+
+  env_refs = {
+    GITHUB_TOKEN = "SOFA_GITHUB_TOKEN"
+  }
+}
+`)
+	node, ok := actionNodesByAddress(t, exported)["trap.probe.gate"]
+	require.True(t, ok, "missing exported probe trap")
+
+	envRefs := node.Config.GetAttr("env_refs")
+	require.True(t, envRefs.Type().IsMapType(),
+		"planner must export env_refs as a map, got %v", envRefs.Type())
+	require.Equal(t, 1, envRefs.LengthInt())
+
+	ctx, err := applyeval.BuildEvalContext(exported, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	cfg, err := applyeval.EvalPollTrapConfig(ctx, applyeval.PollTrapEvalInput{
+		Planned: node,
+		Step:    applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.probe.gate"},
+		Caller:  applyeval.CallerState{Kind: "worker", Name: "build"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, map[string]string{"GITHUB_TOKEN": "SOFA_GITHUB_TOKEN"}, cfg.EnvRefs,
+		"poll trap config must carry every planner-exported env ref")
 }

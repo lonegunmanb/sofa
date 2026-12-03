@@ -2453,3 +2453,354 @@ func TestWorkerDaemon_ExecuteActionToolErrorRedactsEnv(t *testing.T) {
 	assert.NotContains(t, err.Error(), secret, "the resolved env value must be redacted")
 	assert.Contains(t, err.Error(), "[REDACTED]")
 }
+
+// T006 — `poll_trap` runs exactly one probe tool invocation per call and maps the tool's
+// `{status, summary}` output to WAITING / PASS without ever holding a worker slot.
+func hostProbeTool(t *testing.T, script string) plan.ToolSpec {
+	t.Helper()
+	return plan.ToolSpec{
+		ID:        "probe",
+		Kind:      "external",
+		Program:   []string{"/bin/sh", "-c", script},
+		InputType: mustMarshalType(t, cty.EmptyObject),
+		OutputType: mustMarshalType(t, cty.Object(map[string]cty.Type{
+			"status":  cty.String,
+			"summary": cty.String,
+		})),
+	}
+}
+
+func probeSandboxRef(t *testing.T) daemon.ActionWireValue {
+	t.Helper()
+	return actionWireValue(t, cty.ObjectVal(map[string]cty.Value{
+		"kind":    cty.StringVal("sandbox"),
+		"address": cty.StringVal("tools"),
+	}))
+}
+
+func probeTrapRequest(t *testing.T, tool plan.ToolSpec, script string) daemon.PollTrapRequest {
+	t.Helper()
+	return daemon.PollTrapRequest{
+		RunID:           "run-1",
+		HostNodeAddr:    "worker.build",
+		Epoch:           7,
+		StepIndex:       1,
+		Address:         "trap.probe.gate",
+		TrapType:        "probe",
+		TrapName:        "gate",
+		ToolID:          "probe",
+		Tool:            tool,
+		SandboxAddress:  "tools",
+		Sandbox:         sandboxspec.SandboxConfig{Runtime: "host", Network: "host"},
+		SandboxRef:      probeSandboxRef(t),
+		Input:           actionWireValue(t, cty.EmptyObjectVal),
+		PassOn:          []string{"ready"},
+		ArmedAtUnixNano: time.Date(2026, time.January, 1, 0, 0, 0, 0, time.UTC).UnixNano(),
+	}
+}
+
+func TestWorkerDaemon_PollTrapProbeStateMapping(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("host tool fixture requires a POSIX shell")
+	}
+	counter := filepath.Join(t.TempDir(), "invocations")
+	tool := hostProbeTool(t, `printf 'x' >> `+counter+`; printf '{"status":"pending","summary":"waiting on CI"}'`)
+
+	d, svc := newActionDaemon(t, daemon.Options{
+		DevMode:          true,
+		ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+	})
+
+	req := probeTrapRequest(t, tool, "")
+	req.BundleDir = t.TempDir()
+	req.WorkspaceDir = t.TempDir()
+
+	resp, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", req)
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	assert.Equal(t, "WAITING", resp.State)
+	require.Equal(t, int64(7), int64(resp.Epoch))
+	assert.Equal(t, 1, resp.StepIndex)
+	assert.Equal(t, "run-1", resp.RunID)
+	assert.Equal(t, "worker.build", resp.HostNodeAddr)
+	assert.NotZero(t, resp.PolledAtUnixNano)
+
+	body, readErr := os.ReadFile(counter)
+	require.NoError(t, readErr)
+	assert.Equal(t, "x", string(body), "exactly one probe invocation per PollTrap call")
+
+	passTool := hostProbeTool(t, `printf '{"status":"ready","summary":"all green"}'`)
+	passReq := probeTrapRequest(t, passTool, "")
+	passReq.BundleDir = t.TempDir()
+	passReq.WorkspaceDir = t.TempDir()
+	passResp, err := d.PollTrap(context.Background(), passReq)
+	require.NoError(t, err)
+	assert.Equal(t, "PASS", passResp.State)
+
+	out := decodeActionWire(t, passResp.Output)
+	require.True(t, out.Type().IsObjectType())
+	assert.Equal(t, "ready", out.GetAttr("outcome").AsString())
+	assert.Equal(t, "all green", out.GetAttr("summary").AsString())
+
+	assert.Equal(t, 0, d.ActiveTaskCount())
+}
+
+// T007 — the `poll_trap` probe path enforces the same host-sandbox guard as `execute_action`.
+func TestWorkerDaemon_PollTrapProbeRejectsHostSandboxOutsideDevMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("host tool fixture requires a POSIX shell")
+	}
+	marker := filepath.Join(t.TempDir(), "executed.marker")
+	tool := hostProbeTool(t, "touch "+marker+`; printf '{"status":"ready","summary":"ok"}'`)
+
+	d, svc := newActionDaemon(t, daemon.Options{
+		ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+	})
+	_ = d
+
+	req := probeTrapRequest(t, tool, "")
+	req.BundleDir = t.TempDir()
+	req.WorkspaceDir = t.TempDir()
+
+	_, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", req)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "trap.probe.gate")
+	assert.Contains(t, err.Error(), "sofa server --dev")
+	assert.NoFileExists(t, marker, "the guard must run before any host engine touches the tool program")
+}
+
+// T008 — `poll_trap` github_pr reads one GitHub API pull request and maps merged/closed.
+func TestWorkerDaemon_PollTrapGitHubPRMergedAndClosed(t *testing.T) {
+	var body string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/repos/acme/widgets/pulls/42", r.URL.Path)
+		assert.Equal(t, "Bearer "+"secret-token", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(body))
+	}))
+	t.Cleanup(server.Close)
+
+	tokenRef := "GH_TOKEN"
+	d, svc := newActionDaemon(t, daemon.Options{
+		ActionGitHubAPIBase: server.URL,
+		ActionHTTPClient:    server.Client(),
+		ActionLookupEnv: func(key string) (string, bool) {
+			if key == tokenRef {
+				return "secret-token", true
+			}
+			return "", false
+		},
+	})
+
+	baseReq := daemon.PollTrapRequest{
+		RunID:        "run-1",
+		HostNodeAddr: "merge.publish",
+		Epoch:        3,
+		StepIndex:    0,
+		Address:      "trap.github_pr.pr",
+		TrapType:     "github_pr",
+		TrapName:     "pr",
+		Source: actionWireValue(t, cty.ObjectVal(map[string]cty.Value{
+			"kind":    cty.StringVal("source"),
+			"address": cty.StringVal("source.repo"),
+			"url":     cty.StringVal("https://github.com/acme/widgets"),
+		})),
+		PRNumber: actionWireValue(t, cty.NumberIntVal(42)),
+		PassOn:   []string{"merged"},
+		SourceCredentials: map[string]daemon.SourceCredential{
+			"source.repo": {TokenRef: stringPtr(tokenRef)},
+		},
+	}
+
+	body = `{"merged":true,"state":"closed","merge_commit_sha":"merge123","html_url":"https://github.com/acme/widgets/pull/42","base":{"ref":"main"}}`
+	resp, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", baseReq)
+	require.NoError(t, err)
+	assert.Equal(t, "PASS", resp.State)
+	assert.Equal(t, "https://github.com/acme/widgets", resp.UpdatedURL, "052b freezes UpdatedURL to the source repository URL")
+	assert.Equal(t, "main", resp.UpdatedBranch)
+	assert.Equal(t, "merge123", resp.UpdatedSHA)
+
+	out := decodeActionWire(t, resp.Output)
+	require.True(t, out.Type().IsObjectType())
+	assert.Equal(t, "merged", out.GetAttr("outcome").AsString())
+	assert.Equal(t, "merge123", out.GetAttr("merge_commit_sha").AsString())
+	assert.Equal(t, "main", out.GetAttr("branch").AsString())
+
+	body = `{"merged":false,"state":"closed","merge_commit_sha":"","html_url":"https://github.com/acme/widgets/pull/42","base":{"ref":"main"}}`
+	closedResp, err := d.PollTrap(context.Background(), baseReq)
+	require.NoError(t, err)
+	assert.Equal(t, "PR_CLOSED", closedResp.State)
+	assert.Equal(t, "trap_pr_closed", closedResp.Details["decision_kind"])
+	assert.Equal(t, "42", closedResp.Details["pr_number"])
+	assert.Equal(t, "continue_rework,abort_run", closedResp.Details["options"])
+	assert.Equal(t, "closed", closedResp.LastObserved)
+}
+
+// T009 — `poll_trap` validates before any work and never echoes resolved env values.
+func TestWorkerDaemon_PollTrapValidationAndProcessOwnership(t *testing.T) {
+	const secret = "super-secret-value"
+	d, svc := newActionDaemon(t, daemon.Options{
+		DevMode: true,
+		ActionLookupEnv: func(string) (string, bool) {
+			return secret, true
+		},
+		ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+	})
+	_ = d
+
+	tests := []struct {
+		name   string
+		mutate func(req *daemon.PollTrapRequest)
+		want   string
+	}{
+		{
+			name:   "missing run id",
+			mutate: func(req *daemon.PollTrapRequest) { req.RunID = "" },
+			want:   "run_id",
+		},
+		{
+			name:   "unknown trap type",
+			mutate: func(req *daemon.PollTrapRequest) { req.TrapType = "timer" },
+			want:   `unsupported trap type "timer"`,
+		},
+		{
+			name:   "process mismatch",
+			mutate: func(req *daemon.PollTrapRequest) { req.ProcessID = "other-process" },
+			want:   "process_id mismatch",
+		},
+		{
+			name:   "missing address",
+			mutate: func(req *daemon.PollTrapRequest) { req.Address = "" },
+			want:   "address and trap_name",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			req := probeTrapRequest(t, hostProbeTool(t, `printf '{"status":"ready","summary":"ok"}'`), "")
+			req.EnvRefs = map[string]string{"GITHUB_TOKEN": "GH_TOKEN"}
+			tc.mutate(&req)
+			_, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", req)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.want)
+			assert.NotContains(t, err.Error(), secret, "error text must never echo a resolved env value")
+		})
+	}
+}
+
+// T010 — the `poll_trap` wire shape is frozen by contracts/poll-trap-endpoint.md, so the JSON
+// keys are asserted literally instead of round-tripping the package's own structs.
+func TestWorkerDaemon_PollTrapWireJSONShapeIsFrozen(t *testing.T) {
+	timeout := int64(600000000000)
+	interval := int64(30000000000)
+	now := int64(1700000000000000000)
+
+	request, err := json.Marshal(daemon.PollTrapRequest{
+		RunID:             "run-1",
+		StepIndex:         0,
+		Address:           "trap.probe.gate",
+		TrapType:          "probe",
+		TrapName:          "gate",
+		TimeoutNanos:      &timeout,
+		PollIntervalNanos: &interval,
+		NowNanos:          &now,
+	})
+	require.NoError(t, err)
+
+	var requestKeys map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(request, &requestKeys))
+	for _, key := range []string{"step_index", "timeout_nanos", "poll_interval_nanos", "now_nanos"} {
+		assert.Contains(t, requestKeys, key, "request must carry the contract key %q", key)
+	}
+	for _, key := range []string{"timeout_nanoseconds", "poll_interval_nanoseconds"} {
+		assert.NotContains(t, requestKeys, key, "request must not carry the undeclared key %q", key)
+	}
+	assert.JSONEq(t, "0", string(requestKeys["step_index"]),
+		"step_index 0 must still be present on the wire")
+	assert.JSONEq(t, "600000000000", string(requestKeys["timeout_nanos"]))
+	assert.JSONEq(t, "30000000000", string(requestKeys["poll_interval_nanos"]))
+
+	// The contract shape must decode into the request type unchanged.
+	var decoded daemon.PollTrapRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"run_id":"run-1","step_index":0,`+
+		`"timeout_nanos":600000000000,"poll_interval_nanos":30000000000}`), &decoded))
+	require.NotNil(t, decoded.TimeoutNanos)
+	assert.Equal(t, timeout, *decoded.TimeoutNanos)
+	require.NotNil(t, decoded.PollIntervalNanos)
+	assert.Equal(t, interval, *decoded.PollIntervalNanos)
+	assert.Equal(t, 0, decoded.StepIndex)
+
+	response, err := json.Marshal(daemon.PollTrapResponse{ProcessID: "daemon-1", RunID: "run-1", StepIndex: 0})
+	require.NoError(t, err)
+	var responseKeys map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(response, &responseKeys))
+	assert.Contains(t, responseKeys, "step_index", "response step_index must never be omitted")
+	assert.JSONEq(t, "0", string(responseKeys["step_index"]))
+}
+
+// T011 — no resolved env value may cross the `poll_trap` endpoint, on success or on failure.
+func TestWorkerDaemon_PollTrapNeverEchoesResolvedEnvValues(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("host tool fixture requires a POSIX shell")
+	}
+	const secret = "ghp-poll-secret-value"
+	const ref = "SOFA_TEST_POLL_TOKEN"
+
+	lookup := func(key string) (string, bool) {
+		if key == ref {
+			return secret, true
+		}
+		return "", false
+	}
+	d, svc := newActionDaemon(t, daemon.Options{
+		DevMode:          true,
+		ActionLookupEnv:  lookup,
+		ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+	})
+	_ = d
+
+	probeReq := func(script string) daemon.PollTrapRequest {
+		req := probeTrapRequest(t, hostProbeTool(t, script), "")
+		req.BundleDir = t.TempDir()
+		req.WorkspaceDir = t.TempDir()
+		req.PassOn = []string{"ready"}
+		req.EnvRefs = map[string]string{"PROBE_TOKEN": ref}
+		return req
+	}
+
+	t.Run("waiting", func(t *testing.T) {
+		req := probeReq(`printf '{"status":"pending-%s","summary":"waiting"}' "$PROBE_TOKEN"`)
+		resp, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", req)
+		require.NoError(t, err)
+		require.Equal(t, "WAITING", resp.State)
+		assert.NotContains(t, resp.LastObserved, secret)
+
+		body, marshalErr := json.Marshal(resp)
+		require.NoError(t, marshalErr)
+		assert.NotContains(t, string(body), secret, "serialized response must not echo a resolved env value")
+	})
+
+	t.Run("pass", func(t *testing.T) {
+		req := probeReq(`printf '{"status":"ready","summary":"token=%s"}' "$PROBE_TOKEN"`)
+		resp, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", req)
+		require.NoError(t, err)
+		require.Equal(t, "PASS", resp.State)
+
+		out := decodeActionWire(t, resp.Output)
+		require.True(t, out.Type().IsObjectType(), "typed output must keep its frozen shape")
+		assert.Equal(t, "ready", out.GetAttr("outcome").AsString())
+		assert.Equal(t, "token=[REDACTED]", out.GetAttr("summary").AsString())
+
+		body, marshalErr := json.Marshal(resp)
+		require.NoError(t, marshalErr)
+		assert.NotContains(t, string(body), secret, "serialized response must not echo a resolved env value")
+	})
+
+	t.Run("runtime error", func(t *testing.T) {
+		req := probeReq(`printf 'tool exploded with %s\n' "$PROBE_TOKEN" >&2; exit 3`)
+		_, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "trap.probe.gate",
+			"the failure must come from the executed poll, not from pre-poll validation")
+		assert.NotContains(t, err.Error(), secret, "error text must never echo a resolved env value")
+	})
+}

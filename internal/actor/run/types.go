@@ -133,6 +133,24 @@ type AfterStepRecord struct {
 	ReworkName string `json:"rework_name,omitempty"`
 	// Outcome records the human answer that resolved a `trap "human"` step.
 	Outcome string `json:"outcome,omitempty"`
+	// ArmedAt is the wall-clock origin of a polling trap's outer timeout.
+	ArmedAt time.Time `json:"armed_at,omitempty"`
+	// PollInterval is the normalized poll cadence of a polling trap step.
+	PollInterval time.Duration `json:"poll_interval,omitempty"`
+	// PollLastAt is the time of the last accepted poll result.
+	PollLastAt time.Time `json:"poll_last_at,omitempty"`
+	// PollInFlight reports whether a dispatched poll has not been applied yet.
+	PollInFlight bool `json:"poll_in_flight,omitempty"`
+	// PollStartedAt is the in-flight token of the outstanding poll dispatch.
+	PollStartedAt time.Time `json:"poll_started_at,omitempty"`
+	// PollReminderName is the periodic Dapr reminder that drives polling.
+	PollReminderName string `json:"poll_reminder_name,omitempty"`
+	// ExpectedHeadSHA fences poll results and reworks against the pre-arm commit.
+	ExpectedHeadSHA string `json:"expected_head_sha,omitempty"`
+	// LastObserved is the last upstream status observed by a poll.
+	LastObserved string `json:"last_observed,omitempty"`
+	// LastReworkSHA records the head SHA that already triggered a rework.
+	LastReworkSHA string `json:"last_rework_sha,omitempty"`
 }
 
 // WirePathStep serializes one step of a cty.Path for lossless sensitivity mark transport.
@@ -763,6 +781,9 @@ type ReminderScheduler interface {
 	UnregisterReconcileReminder(ctx context.Context, actorType, actorID, reminderName string) error
 	EnsureStepReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime time.Duration) error
 	UnregisterStepReminder(ctx context.Context, actorType, actorID, reminderName string) error
+	// EnsurePeriodicStepReminder registers a repeating per-step reminder used to drive
+	// polling trap after steps at their `poll_interval` cadence.
+	EnsurePeriodicStepReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error
 }
 
 // RunReconciler wakes active RunActors during OperatorActor recovery.
@@ -783,6 +804,9 @@ type WorkerBundleCleaner interface {
 // WorkerActionDispatcher invokes a worker's "execute_action" endpoint for one after chain step.
 type WorkerActionDispatcher interface {
 	ExecuteAction(ctx context.Context, appID string, req daemon.ExecuteActionRequest) (daemon.ExecuteActionResponse, error)
+	// PollTrap invokes a worker's "poll_trap" endpoint for exactly one poll attempt of a
+	// polling trap after step.
+	PollTrap(ctx context.Context, appID string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error)
 }
 
 // RunClient provides a lossless client facade over RunActor (both direct and Dapr-backed).
@@ -1101,6 +1125,29 @@ func (d *daprWorkerActionDispatcher) ExecuteAction(ctx context.Context, appID st
 	return resp, nil
 }
 
+func (d *daprWorkerActionDispatcher) PollTrap(ctx context.Context, appID string, req daemon.PollTrapRequest) (daemon.PollTrapResponse, error) {
+	c := d.clientProvider()
+	if c == nil {
+		return daemon.PollTrapResponse{}, errors.New("run: dapr client unavailable for Worker poll_trap")
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return daemon.PollTrapResponse{}, err
+	}
+	raw, err := c.InvokeMethodWithContent(ctx, appID, "poll_trap", "POST", &daprclient.DataContent{
+		ContentType: "application/json",
+		Data:        payload,
+	})
+	if err != nil {
+		return daemon.PollTrapResponse{}, err
+	}
+	var resp daemon.PollTrapResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return daemon.PollTrapResponse{}, fmt.Errorf("decode poll_trap response: %w", err)
+	}
+	return resp, nil
+}
+
 type daprMergeController struct {
 	clientProvider func() daprclient.Client
 }
@@ -1315,6 +1362,28 @@ func (r *daprReminderScheduler) UnregisterStepReminder(ctx context.Context, acto
 		ActorType: actorType,
 		ActorID:   actorID,
 		Name:      reminderName,
+	})
+}
+
+// EnsurePeriodicStepReminder arms a repeating per-step reminder used to drive polling trap
+// after steps at their `poll_interval` cadence.
+func (r *daprReminderScheduler) EnsurePeriodicStepReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error {
+	c := r.clientProvider()
+	if c == nil {
+		return errors.New("run: dapr client unavailable")
+	}
+	if dueTime < 0 {
+		dueTime = 0
+	}
+	if period < 0 {
+		period = 0
+	}
+	return c.RegisterActorReminder(ctx, &daprclient.RegisterActorReminderRequest{
+		ActorType: actorType,
+		ActorID:   actorID,
+		Name:      reminderName,
+		DueTime:   dueTime.String(),
+		Period:    period.String(),
 	})
 }
 

@@ -839,6 +839,32 @@ func startAfterChainITEnv(
 	hook func(daemon.ExecuteActionRequest),
 ) *itAfterChainEnv {
 	t.Helper()
+	return startAfterChainITEnvWithOptions(t, ctx, runID, hclBody, bareDir, itAfterChainOptions{hook: hook})
+}
+
+// itAfterChainOptions tunes the shared after-chain stack. Every zero value reproduces the
+// original behaviour: no observation hooks and no host sandbox on the worker daemon.
+type itAfterChainOptions struct {
+	// hook runs for every real `execute_action` invocation before the daemon handles it.
+	hook func(daemon.ExecuteActionRequest)
+	// onPoll runs for every real `poll_trap` invocation before the daemon handles it, so a
+	// poll-counting test observes the exact number of polls the RunActor dispatched.
+	onPoll func(daemon.PollTrapRequest)
+	// devMode allows `sandbox { runtime = "host" }` steps, which a `trap "probe"` needs when
+	// the probe tool must run without a container runtime.
+	devMode bool
+}
+
+func startAfterChainITEnvWithOptions(
+	t *testing.T,
+	ctx context.Context,
+	runID string,
+	hclBody string,
+	bareDir string,
+	opts itAfterChainOptions,
+) *itAfterChainEnv {
+	t.Helper()
+	hook := opts.hook
 
 	rootDir := t.TempDir()
 	cpStateDir := filepath.Join(rootDir, "cp-state")
@@ -975,6 +1001,29 @@ func startAfterChainITEnv(
 			})
 		})
 	}
+	if opts.onPoll != nil {
+		wRouter.Use(func(next http.Handler) http.Handler {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path != "/poll_trap" {
+					next.ServeHTTP(w, r)
+					return
+				}
+				raw, readErr := io.ReadAll(r.Body)
+				if readErr != nil {
+					http.Error(w, "read poll_trap body: "+readErr.Error(), http.StatusInternalServerError)
+					return
+				}
+				var pollReq daemon.PollTrapRequest
+				if unmarshalErr := json.Unmarshal(raw, &pollReq); unmarshalErr != nil {
+					http.Error(w, "decode poll_trap body: "+unmarshalErr.Error(), http.StatusBadRequest)
+					return
+				}
+				opts.onPoll(pollReq)
+				r.Body = io.NopCloser(bytes.NewReader(raw))
+				next.ServeHTTP(w, r)
+			})
+		})
+	}
 	wSvc := daprhttp.NewServiceWithMux(fmt.Sprintf("127.0.0.1:%d", wPort), wRouter)
 	wSrv := &itHTTPServer{port: wPort, svc: wSvc, errCh: make(chan error, 1)}
 	startITHTTPService(t, wSrv)
@@ -995,6 +1044,7 @@ func startAfterChainITEnv(
 		ProcessID:         "proc-after-chain-it",
 		AppID:             workerAppID,
 		FixedAppID:        workerAppID,
+		DevMode:           opts.devMode,
 		MaxConcurrency:    2,
 		Arch:              "linux/amd64",
 		Registry:          daemon.NewDaprRegistryClient(wClient),
@@ -1320,6 +1370,158 @@ worker "step1" {
 
 // startAfterChainITEnvWithRepoURL creates the bare remote first and then starts the stack, so
 // the HCL document can interpolate the real repository path into `source`.
+// TestIntegration_AfterChain_ProbeTrapPolledByRealReminder proves the 052c polling contract
+// across the production boundary instead of the Tier-1 fakes: the RunActor arms a
+// `trap "probe"` after step, polls it once at t=0 through a real daprd service invocation to a
+// real worker daemon, and a real Dapr actor reminder (`poll_interval`) then drives the follow-up
+// poll that observes PASS and lets the run finish. The probe tool runs in a host sandbox so no
+// container runtime is required.
+func TestIntegration_AfterChain_ProbeTrapPolledByRealReminder(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	requireAfterChainITRuntime(t)
+	runID := "run-it-052c-probe-trap-poll"
+	bareDir, _ := initBareRepoForRunIT(t)
+
+	// The probe tool reports "pending" until this marker exists, which lets the test decide
+	// when the WAITING trap may flip to PASS without ever touching the actor.
+	markerPath := filepath.Join(t.TempDir(), "ready")
+	script := fmt.Sprintf(
+		`if [ -f %s ]; then printf '{"status":"ready","summary":"all green"}'; `+
+			`else printf '{"status":"pending","summary":"not yet"}'; fi`,
+		markerPath,
+	)
+
+	hclBody := fmt.Sprintf(`
+source "project" {
+  url    = %q
+  branch = "main"
+}
+
+sandbox "local_env" {
+  runtime = "podman"
+  image   = "alpine:latest"
+  network = "bridge"
+}
+
+sandbox "host_dev" {
+  runtime = "host"
+}
+
+harness "copilot" {}
+
+external_tool "gate" {
+  description = "Marker file gate"
+  program     = ["/bin/sh", "-c", %q]
+  input_type  = object({})
+  output_type = object({ status = string, summary = string })
+}
+
+trap "probe" "ready" {
+  tool          = external_tool.gate.id
+  sandbox       = sandbox.host_dev
+  pass_on       = ["ready"]
+  poll_interval = "2s"
+}
+
+worker "step1" {
+  upstream       = source.project
+  sandbox        = sandbox.local_env
+  model          = "fake-model"
+  system_prompt  = "Trap poll host"
+  writable_paths = ["allowed/**"]
+  after          = [trap.probe.ready]
+}
+
+output "trap_host_branch" {
+  value = worker.step1.work_branch
+}
+`, bareDir, script)
+
+	var pollMu sync.Mutex
+	var pollTimes []time.Time
+	env := startAfterChainITEnvWithOptions(t, ctx, runID, hclBody, bareDir, itAfterChainOptions{
+		devMode: true,
+		onPoll: func(req daemon.PollTrapRequest) {
+			pollMu.Lock()
+			defer pollMu.Unlock()
+			pollTimes = append(pollTimes, time.Now())
+			_ = req
+		},
+	})
+
+	afterStep := func() (run.AfterStepRecord, bool) {
+		state, err := env.runClient.GetRunState(ctx, &run.GetRunStateReq{})
+		if err != nil || state == nil {
+			return run.AfterStepRecord{}, false
+		}
+		for _, summary := range state.Nodes {
+			if summary.CanonicalAddress != "worker.step1" || len(summary.AfterSteps) == 0 {
+				continue
+			}
+			return summary.AfterSteps[0], true
+		}
+		return run.AfterStepRecord{}, false
+	}
+
+	// t=0: the arm poll really crossed daprd, ran the probe tool once and parked the step.
+	require.Eventually(t, func() bool {
+		step, ok := afterStep()
+		return ok && step.Status == node.StatusArmed && step.LastObserved == "pending"
+	}, 90*time.Second, 200*time.Millisecond,
+		"the arm poll must park the trap as ARMED with a WAITING observation")
+
+	armed, ok := afterStep()
+	require.True(t, ok)
+	assert.Equal(t, "trap.probe.ready", armed.Address)
+	assert.Equal(t, "probe", armed.TrapType)
+	assert.Equal(t, 2*time.Second, armed.PollInterval)
+	assert.NotEmpty(t, armed.PollReminderName, "a polling step must record its periodic reminder")
+	assert.False(t, armed.PollInFlight, "an applied poll must clear the outstanding dispatch token")
+
+	pollMu.Lock()
+	armedPolls := len(pollTimes)
+	pollMu.Unlock()
+	require.GreaterOrEqual(t, armedPolls, 1, "arming must dispatch exactly one t=0 poll")
+
+	// A WAITING probe keeps the step armed and the run unfinished; only the reminder may poll.
+	require.Never(t, func() bool {
+		step, found := afterStep()
+		return found && step.Status != node.StatusArmed
+	}, 2*time.Second, 200*time.Millisecond, "a WAITING probe must never settle the step")
+
+	require.NoError(t, os.WriteFile(markerPath, []byte("ready\n"), 0o644))
+
+	require.Eventually(t, func() bool {
+		step, found := afterStep()
+		return found && step.Status == node.StatusSucceeded
+	}, 60*time.Second, 200*time.Millisecond,
+		"a real periodic reminder must poll again and adopt the PASS")
+
+	finalState := &run.GetRunStateResp{}
+	require.Eventually(t, func() bool {
+		state, err := env.runClient.GetRunState(ctx, &run.GetRunStateReq{})
+		if err != nil || state == nil {
+			return false
+		}
+		*finalState = *state
+		return state.Status == run.RunStatusSucceeded
+	}, 60*time.Second, 200*time.Millisecond, "the run must succeed once the trap passes")
+
+	settled, ok := afterStep()
+	require.True(t, ok)
+	assert.Equal(t, node.StatusSucceeded, settled.Status)
+	assert.Equal(t, "ready", settled.LastObserved)
+
+	pollMu.Lock()
+	polls := append([]time.Time(nil), pollTimes...)
+	pollMu.Unlock()
+	require.GreaterOrEqual(t, len(polls), 2, "the periodic reminder must dispatch a follow-up poll")
+	assert.GreaterOrEqual(t, polls[1].Sub(polls[0]), time.Second,
+		"the follow-up poll must be driven by the periodic reminder, not an immediate re-poll")
+}
+
 func startAfterChainITEnvWithRepoURL(
 	t *testing.T,
 	ctx context.Context,

@@ -3,10 +3,12 @@ package applyeval
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/sofa/internal/plan"
+	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -654,4 +656,220 @@ func valueTypeName(val cty.Value) string {
 		return "dynamic"
 	}
 	return val.Type().FriendlyName()
+}
+
+// PollTrapEvalInput is the arm-time input of a polling trap (`probe` or `github_pr`) after
+// step. Planned is the trap node spec as exported by the planner, so the static fields are
+// copied verbatim and only the deferred expressions are re-evaluated here.
+type PollTrapEvalInput struct {
+	Planned      plan.NodeSpec
+	Step         AfterStepSpec
+	Caller       CallerState
+	Predecessors []AfterStepOutput
+}
+
+// EvalPollTrapConfig evaluates the deferred attributes of a polling trap after step and
+// copies its plan-time static fields, producing the config the frozen trap runtime polls
+// with. It performs no I/O and never publishes a value: polling traps keep the
+// `trap.<type>.<name>` reference shape produced by evalTrapStep.
+func EvalPollTrapConfig(ctx *hcl.EvalContext, in PollTrapEvalInput) (trapspec.TrapConfig, error) {
+	if ctx == nil {
+		return trapspec.TrapConfig{}, fmt.Errorf("applyeval: eval context is nil")
+	}
+	local, err := newAfterStepContext(ctx, in.Step, in.Caller, in.Predecessors)
+	if err != nil {
+		return trapspec.TrapConfig{}, err
+	}
+
+	cfg := trapspec.TrapConfig{
+		Address:         readStringAttr(in.Planned.Config, "address"),
+		Type:            readStringAttr(in.Planned.Config, "type"),
+		Name:            readStringAttr(in.Planned.Config, "name"),
+		Tool:            readStringAttr(in.Planned.Config, "tool"),
+		EnvRefs:         readStringMapAttr(in.Planned.Config, "env_refs"),
+		PassOn:          readStringSliceAttr(in.Planned.Config, "pass_on"),
+		Reworks:         decodePollTrapReworks(readAttrValue(in.Planned.Config, "reworks")),
+		Options:         decodePollTrapOptions(readAttrValue(in.Planned.Config, "options")),
+		ChecksFailFast:  readBoolAttr(in.Planned.Config, "checks_fail_fast", false),
+		Timeout:         readDurationPtrAttr(in.Planned.Config, "timeout_nanoseconds"),
+		TimeoutRaw:      readStringAttr(in.Planned.Config, "timeout_raw"),
+		PollInterval:    readDurationPtrAttr(in.Planned.Config, "poll_interval_nanoseconds"),
+		PollIntervalRaw: readStringAttr(in.Planned.Config, "poll_interval_raw"),
+		Duration:        readDurationPtrAttr(in.Planned.Config, "duration_nanoseconds"),
+		DurationRaw:     readStringAttr(in.Planned.Config, "duration_raw"),
+		InputExpr:       readStringAttr(in.Planned.Config, "input_expr"),
+		SourceExpr:      readStringAttr(in.Planned.Config, "source_expr"),
+		PRNumberExpr:    readStringAttr(in.Planned.Config, "pr_number_expr"),
+		PromptExpr:      readStringAttr(in.Planned.Config, "prompt_expr"),
+		BindSHAExpr:     readStringAttr(in.Planned.Config, "bind_sha_expr"),
+		ArtifactsExpr:   readStringAttr(in.Planned.Config, "artifacts_expr"),
+	}
+	if cfg.Address == "" {
+		cfg.Address = in.Step.Address
+	}
+	if cfg.Type == "" {
+		if addr, ok := parseNodeAddress(in.Step.Address); ok {
+			cfg.Type = addr.typeLabel
+		}
+	}
+	if cfg.Name == "" {
+		cfg.Name = nodeSimpleName(in.Planned, cfg.Name)
+	}
+
+	cfg.Sandbox = readAttrValue(in.Planned.Config, "sandbox")
+	cfg.Artifacts = readAttrValue(in.Planned.Config, "artifacts")
+	cfg.Prompt = readAttrValue(in.Planned.Config, "prompt")
+	cfg.BindSHA = readAttrValue(in.Planned.Config, "bind_sha")
+
+	if cfg.Input, err = evalPollTrapObject(local, in, "input", cfg.InputExpr); err != nil {
+		return trapspec.TrapConfig{}, err
+	}
+	if cfg.Source, err = evalPollTrapObject(local, in, "source", cfg.SourceExpr); err != nil {
+		return trapspec.TrapConfig{}, err
+	}
+	if cfg.PRNumber, err = evalPollTrapNumber(local, in, cfg.PRNumberExpr); err != nil {
+		return trapspec.TrapConfig{}, err
+	}
+	return cfg, nil
+}
+
+// evalPollTrapObject evaluates one optional object-valued trap expression. An empty source
+// keeps the planner-evaluated value; a present source must evaluate to a known object or null.
+func evalPollTrapObject(local *hcl.EvalContext, in PollTrapEvalInput, field, source string) (cty.Value, error) {
+	static := readAttrValue(in.Planned.Config, field)
+	if strings.TrimSpace(source) == "" {
+		return static, nil
+	}
+	val, err := evalAfterExpression(local, source, field, in.Step)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	if val == cty.NilVal || val.IsNull() {
+		return cty.NullVal(cty.EmptyObject), nil
+	}
+	if !val.IsKnown() || !val.IsWhollyKnown() {
+		return cty.NilVal, fmt.Errorf("applyeval: after step %q %s is not wholly known", in.Step.Address, field)
+	}
+	if !val.Type().IsObjectType() && !val.Type().IsMapType() {
+		return cty.NilVal, fmt.Errorf("applyeval: after step %q %s must evaluate to an object, got %s", in.Step.Address, field, valueTypeName(val))
+	}
+	return val, nil
+}
+
+// evalPollTrapNumber evaluates the optional `pr_number` expression.
+func evalPollTrapNumber(local *hcl.EvalContext, in PollTrapEvalInput, source string) (cty.Value, error) {
+	static := readAttrValue(in.Planned.Config, "pr_number")
+	if strings.TrimSpace(source) == "" {
+		return static, nil
+	}
+	val, err := evalAfterExpression(local, source, "pr_number", in.Step)
+	if err != nil {
+		return cty.NilVal, err
+	}
+	if val == cty.NilVal || val.IsNull() {
+		return cty.NullVal(cty.Number), nil
+	}
+	if !val.IsKnown() || !val.IsWhollyKnown() || !val.Type().Equals(cty.Number) {
+		return cty.NilVal, fmt.Errorf("applyeval: after step %q pr_number must evaluate to a number, got %s", in.Step.Address, valueTypeName(val))
+	}
+	return val, nil
+}
+
+// readAttrValue returns one attribute value or cty.NilVal when present as unknown/null-free
+// absence is impossible to distinguish at this layer.
+func readAttrValue(val cty.Value, attr string) cty.Value {
+	if !hasAttr(val, attr) {
+		return cty.NilVal
+	}
+	raw, _ := val.GetAttr(attr).UnmarkDeep()
+	return raw
+}
+
+// readStringMapAttr reads an object/map-of-string attribute, returning nil when absent. The
+// planner exports `env_refs` as a `cty.MapVal` (internal/planner/export.go stringMapVal), so a
+// map type must be accepted exactly like an object type or every declared env ref is dropped.
+func readStringMapAttr(val cty.Value, attr string) map[string]string {
+	raw := readAttrValue(val, attr)
+	if raw == cty.NilVal || raw.IsNull() || !raw.IsKnown() {
+		return nil
+	}
+	if !raw.Type().IsObjectType() && !raw.Type().IsMapType() {
+		return nil
+	}
+	if raw.LengthInt() == 0 {
+		return nil
+	}
+	out := make(map[string]string, raw.LengthInt())
+	for name, item := range raw.AsValueMap() {
+		item, _ = item.UnmarkDeep()
+		if item == cty.NilVal || item.IsNull() || !item.IsKnown() || !item.Type().Equals(cty.String) {
+			continue
+		}
+		out[name] = item.AsString()
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// readDurationPtrAttr reads a number-of-nanoseconds attribute as a *time.Duration.
+func readDurationPtrAttr(val cty.Value, attr string) *time.Duration {
+	nanos, ok := readOptionalInt64Attr(val, attr)
+	if !ok {
+		return nil
+	}
+	duration := time.Duration(nanos)
+	return &duration
+}
+
+// decodePollTrapReworks converts the planned `reworks` list into rework configs.
+func decodePollTrapReworks(val cty.Value) []trapspec.ReworkConfig {
+	if val == cty.NilVal || val.IsNull() || !val.IsKnown() || !val.CanIterateElements() {
+		return nil
+	}
+	var out []trapspec.ReworkConfig
+	for it := val.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		elem, _ = elem.UnmarkDeep()
+		if elem == cty.NilVal || elem.IsNull() || !elem.IsKnown() || !elem.Type().IsObjectType() {
+			continue
+		}
+		rework := trapspec.ReworkConfig{
+			Name:          readStringAttr(elem, "name"),
+			On:            readStringSliceAttr(elem, "on"),
+			Target:        readStringAttr(elem, "target"),
+			TargetRaw:     readStringAttr(elem, "target_raw"),
+			MaxReworks:    trapspec.DefaultMaxReworks,
+			MaxReworksSet: readBoolAttr(elem, "max_reworks_set", false),
+		}
+		if rework.MaxReworksSet {
+			if maxReworks, ok := readOptionalIntAttr(elem, "max_reworks"); ok && maxReworks > 0 {
+				rework.MaxReworks = maxReworks
+			}
+		}
+		out = append(out, rework)
+	}
+	return out
+}
+
+// decodePollTrapOptions converts the planned `options` list into trap options.
+func decodePollTrapOptions(val cty.Value) []trapspec.TrapOption {
+	if val == cty.NilVal || val.IsNull() || !val.IsKnown() || !val.CanIterateElements() {
+		return nil
+	}
+	var out []trapspec.TrapOption
+	for it := val.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		elem, _ = elem.UnmarkDeep()
+		if elem == cty.NilVal || elem.IsNull() || !elem.IsKnown() || !elem.Type().IsObjectType() {
+			continue
+		}
+		out = append(out, trapspec.TrapOption{
+			ID:              readStringAttr(elem, "id"),
+			Label:           readStringAttr(elem, "label"),
+			RequireFeedback: readBoolAttr(elem, "require_feedback", false),
+		})
+	}
+	return out
 }

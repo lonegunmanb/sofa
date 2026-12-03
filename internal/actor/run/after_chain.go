@@ -20,6 +20,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/protocol"
+	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
@@ -829,6 +830,18 @@ func (a *RunActor) planAfterStepsForHostLocked(
 		case node.StatusSucceeded:
 			continue
 		case node.StatusArmed:
+			if isTrapPollStep(rec.AfterSteps[i]) {
+				if a.checkTrapPollTimeoutLocked(st, rec, i, res) {
+					// The step and the run are already FAILED: the serial chain must not
+					// fall through to the next pending step.
+					return nil
+				}
+				if err := a.scheduleTrapPollIfDueLocked(st, loaded, canon, rec, i, res); err != nil {
+					return err
+				}
+				a.rearmTrapPollReminderLocked(st, canon, i, res)
+				return nil
+			}
 			expired, err := a.expireTrapTimerStepLocked(st, loaded, canon, rec, i, now, res)
 			if err != nil {
 				return err
@@ -839,6 +852,11 @@ func (a *RunActor) planAfterStepsForHostLocked(
 			}
 			continue
 		case node.StatusWaitingHuman:
+			// A closed-PR card is owned by the RunActor and already persisted; re-raising a
+			// `trap "human"` card for it would demand a prompt and duplicate the decision.
+			if hasParkedTrapPRClosedCard(st, rec, i) {
+				return nil
+			}
 			// Re-raising is idempotent on the host NodeActor, so a cold start that lost the
 			// raise RPC heals itself without duplicating the card.
 			if err := a.ensureTrapHumanCardLocked(st, loaded, canon, rec, i, res); err != nil {
@@ -894,7 +912,7 @@ func (a *RunActor) startAfterStepLocked(
 // suspendOnTrapStepLocked parks a trap step in a zero-slot suspension:
 //   - `timer`  -> ARMED with a persisted deadline plus a per-step Dapr reminder;
 //   - `human`  -> WAITING_HUMAN plus a `trap_human` decision card on the host;
-//   - `probe` / `github_pr` -> deterministic "unsupported until 052" error.
+//   - `probe` / `github_pr` -> ARMED plus an immediate `t=0` poll and a periodic reminder.
 func (a *RunActor) suspendOnTrapStepLocked(
 	st *persistedRunState,
 	loaded *plan.LoadedArchive,
@@ -942,6 +960,9 @@ func (a *RunActor) suspendOnTrapStepLocked(
 		}
 		res.persist = true
 		return nil
+
+	case trapspec.TypeProbe, trapspec.TypeGitHubPR:
+		return a.armTrapPollStepLocked(st, loaded, canon, rec, index, res)
 
 	default:
 		return fmt.Errorf("run: trap %q of after step %q is unsupported until slice 052", trapType, step.Address)
@@ -1131,6 +1152,24 @@ func (a *RunActor) applyTrapSuspensionActions(ctx context.Context, st persistedR
 			_ = a.opts.ReminderScheduler.EnsureStepReminder(stepCtx, RunActorType, a.ID(), reminder.name, reminder.dueTime)
 		}
 		cancel()
+	}
+	for _, reminder := range res.trapPollReminders {
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		if reminder.unregister {
+			_ = a.opts.ReminderScheduler.UnregisterStepReminder(stepCtx, RunActorType, a.ID(), reminder.name)
+		} else {
+			err := a.opts.ReminderScheduler.EnsurePeriodicStepReminder(
+				stepCtx, RunActorType, a.ID(), reminder.name, reminder.dueTime, reminder.period,
+			)
+			// Only a confirmed registration may be recorded: an ignored error would otherwise
+			// suppress the next re-arm and permanently lose the reminder.
+			a.recordTrapPollReminderRegistration(ctx, reminder.canon, a.opts.Clock().Add(reminder.dueTime), err == nil)
+		}
+		cancel()
+	}
+	// Polls run outside the lock and never gate the caller; each dispatch owns its own fencing.
+	for _, act := range res.trapPolls {
+		go a.dispatchTrapPoll(ctx, act)
 	}
 }
 

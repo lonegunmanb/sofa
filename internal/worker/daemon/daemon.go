@@ -44,6 +44,8 @@ import (
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
+	trapruntime "github.com/lonegunmanb/sofa/internal/trap/runtime"
+	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
@@ -493,6 +495,7 @@ func (d *WorkerDaemon) RegisterHandlers(svc common.Service) error {
 		"abort_merge":         d.handleAbortMergeInvocation,
 		"cleanup_run":         d.handleCleanupRunInvocation,
 		"execute_action":      d.handleExecuteActionInvocation,
+		"poll_trap":           d.handlePollTrapInvocation,
 	}
 	for route, handler := range routes {
 		if err := svc.AddServiceInvocationHandler(route, handler); err != nil {
@@ -2309,4 +2312,492 @@ func defaultActionContainerExec(ctx context.Context, runtimeBin string, args []s
 		return stdout, stderr, exitErr.ExitCode(), nil
 	}
 	return stdout, stderr, -1, fmt.Errorf("run %s: %w", runtimeBin, runErr)
+}
+
+// PollTrapRequest is one `poll_trap` attempt. The daemon performs exactly one probe tool run
+// or one GitHub REST read per call; every value is already evaluated by the RunActor, so no
+// HCL/cty expression, `sandbox` block or `source` block is resolved here.
+type PollTrapRequest struct {
+	ProcessID    string `json:"process_id,omitempty"`
+	RunID        string `json:"run_id"`
+	HostNodeAddr string `json:"host_node_addr,omitempty"`
+	Epoch        uint64 `json:"epoch,omitempty"`
+	StepIndex    int    `json:"step_index"`
+
+	Address  string `json:"address"`
+	TrapType string `json:"trap_type"`
+	TrapName string `json:"trap_name"`
+
+	// `trap "probe"` binding.
+	ToolID         string                    `json:"tool_id,omitempty"`
+	Tool           plan.ToolSpec             `json:"tool,omitempty"`
+	SandboxAddress string                    `json:"sandbox_address,omitempty"`
+	Sandbox        sandboxspec.SandboxConfig `json:"sandbox,omitempty"`
+	SandboxRef     ActionWireValue           `json:"sandbox_ref"`
+	Input          ActionWireValue           `json:"input"`
+	EnvRefs        map[string]string         `json:"env_refs,omitempty"`
+
+	// `trap "github_pr"` binding.
+	Source         ActionWireValue `json:"source"`
+	PRNumber       ActionWireValue `json:"pr_number"`
+	ChecksFailFast bool            `json:"checks_fail_fast,omitempty"`
+
+	// Shared trap surface.
+	PassOn            []string                `json:"pass_on,omitempty"`
+	Reworks           []trapspec.ReworkConfig `json:"reworks,omitempty"`
+	TimeoutNanos      *int64                  `json:"timeout_nanos,omitempty"`
+	PollIntervalNanos *int64                  `json:"poll_interval_nanos,omitempty"`
+	ExpectedHeadSHA   string                  `json:"expected_head_sha,omitempty"`
+	ArmedAtUnixNano   int64                   `json:"armed_at_unix_nano,omitempty"`
+	Caller            *ActionWireValue        `json:"caller,omitempty"`
+
+	SourceCredentials map[string]SourceCredential `json:"source_credentials,omitempty"`
+
+	BundleDir    string   `json:"bundle_dir,omitempty"`
+	ImportsDir   string   `json:"imports_dir,omitempty"`
+	WorkspaceDir string   `json:"workspace_dir,omitempty"`
+	SkillDirs    []string `json:"skill_dirs,omitempty"`
+
+	NowNanos *int64 `json:"now_nanos,omitempty"`
+}
+
+// PollTrapResponse carries one mapped poll outcome plus the fencing tokens echoed from the
+// request, so the RunActor can drop stale replies without a second round trip.
+type PollTrapResponse struct {
+	ProcessID    string `json:"process_id"`
+	RunID        string `json:"run_id"`
+	HostNodeAddr string `json:"host_node_addr,omitempty"`
+	Epoch        uint64 `json:"epoch,omitempty"`
+	StepIndex    int    `json:"step_index"`
+
+	Accepted bool            `json:"accepted"`
+	State    string          `json:"state"`
+	Output   ActionWireValue `json:"output"`
+
+	Summary      string            `json:"summary,omitempty"`
+	ReworkName   string            `json:"rework_name,omitempty"`
+	ReworkOn     string            `json:"rework_on,omitempty"`
+	LastObserved string            `json:"last_observed,omitempty"`
+	Details      map[string]string `json:"details,omitempty"`
+
+	UpdatedURL    string `json:"updated_url,omitempty"`
+	UpdatedBranch string `json:"updated_branch,omitempty"`
+	UpdatedSHA    string `json:"updated_sha,omitempty"`
+
+	ExpectedHeadSHA  string `json:"expected_head_sha,omitempty"`
+	ArmedAtUnixNano  int64  `json:"armed_at_unix_nano,omitempty"`
+	PolledAtUnixNano int64  `json:"polled_at_unix_nano,omitempty"`
+}
+
+// pollTrapRedactedValue replaces resolved environment values that would otherwise cross the
+// `poll_trap` wire. The `[REDACTED]` convention matches internal/action/runtime and the frozen
+// internal/trap/runtime diagnostics.
+const pollTrapRedactedValue = "[REDACTED]"
+
+// pollTrapRedactMinLength avoids mangling payloads with very short values, mirroring the tool
+// action redaction convention.
+const pollTrapRedactMinLength = 3
+
+// pollTrapRedactor scrubs every resolved environment value the current poll hands out (probe
+// `env_refs` sources and `github_pr` source credential refs) from the text and typed values the
+// daemon serializes back to the RunActor. It is defence in depth: the frozen runtime already
+// redacts the diagnostics it authors, and the endpoint contract forbids echoing values in the
+// remaining daemon-authored fields.
+type pollTrapRedactor struct {
+	secrets []string
+}
+
+func newPollTrapRedactor(secrets []string) *pollTrapRedactor {
+	return &pollTrapRedactor{secrets: secrets}
+}
+
+func (r *pollTrapRedactor) active() bool {
+	return r != nil && len(r.secrets) > 0
+}
+
+func (r *pollTrapRedactor) redactText(text string) string {
+	if !r.active() || text == "" {
+		return text
+	}
+	for _, secret := range r.secrets {
+		if len(secret) < pollTrapRedactMinLength {
+			continue
+		}
+		text = strings.ReplaceAll(text, secret, pollTrapRedactedValue)
+	}
+	return text
+}
+
+// redactValue scrubs every string leaf of a typed value while preserving its exact type, so
+// `output` stays decodable by the RunActor and `after.<host>.<step>.output` keeps its shape.
+func (r *pollTrapRedactor) redactValue(val cty.Value) cty.Value {
+	if !r.active() || val == cty.NilVal || val.IsNull() || !val.IsKnown() {
+		return val
+	}
+	transformed, err := cty.Transform(val, func(_ cty.Path, v cty.Value) (cty.Value, error) {
+		if v == cty.NilVal || v.IsNull() || !v.IsKnown() || !v.Type().Equals(cty.String) {
+			return v, nil
+		}
+		redacted := r.redactText(v.AsString())
+		if redacted == v.AsString() {
+			return v, nil
+		}
+		return cty.StringVal(redacted), nil
+	})
+	if err != nil {
+		return val
+	}
+	return transformed
+}
+
+func (r *pollTrapRedactor) redactError(err error) error {
+	if err == nil || !r.active() {
+		return err
+	}
+	text := r.redactText(err.Error())
+	if text == err.Error() {
+		return err
+	}
+	return &pollTrapRedactedError{cause: err, text: text}
+}
+
+// pollTrapRedactedError reports scrubbed text while keeping errors.Is/errors.As working on the
+// wrapped cause.
+type pollTrapRedactedError struct {
+	cause error
+	text  string
+}
+
+func (e *pollTrapRedactedError) Error() string { return e.text }
+
+func (e *pollTrapRedactedError) Unwrap() error { return e.cause }
+
+// redactPollTrapDetails scrubs the decision-card details map so a tool- or API-derived value
+// can never carry a resolved credential to the RunActor.
+func redactPollTrapDetails(redactor *pollTrapRedactor, details map[string]string) map[string]string {
+	if len(details) == 0 {
+		return nil
+	}
+	cloned := make(map[string]string, len(details))
+	for key, value := range details {
+		cloned[key] = redactor.redactText(value)
+	}
+	return cloned
+}
+
+// pollTrapSecretValues resolves every environment value this poll may hand to the probe tool or
+// the GitHub client. It only reads reference names carried by the request; values never leave
+// the daemon process.
+func (d *WorkerDaemon) pollTrapSecretValues(req PollTrapRequest) []string {
+	refs := make([]string, 0, len(req.EnvRefs)+2*len(req.SourceCredentials))
+	for _, source := range req.EnvRefs {
+		refs = append(refs, source)
+	}
+	for _, credential := range req.SourceCredentials {
+		if credential.TokenRef != nil {
+			refs = append(refs, *credential.TokenRef)
+		}
+		if credential.SSHKeyRef != nil {
+			refs = append(refs, *credential.SSHKeyRef)
+		}
+	}
+	if len(refs) == 0 {
+		return nil
+	}
+	slices.Sort(refs)
+	lookup := d.actionLookupEnv()
+	values := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		ref = strings.TrimSpace(ref)
+		if ref == "" {
+			continue
+		}
+		if value, ok := lookup(ref); ok && value != "" {
+			values = append(values, value)
+		}
+	}
+	// Longest first so a value containing another value is redacted as a whole.
+	slices.SortStableFunc(values, func(a, b string) int { return len(b) - len(a) })
+	return slices.Compact(values)
+}
+
+// PollTrap runs exactly one poll attempt of a polling trap after step. It never allocates a
+// worker slot, never touches the active-task bookkeeping and never persists run state: any
+// validation or poll failure returns an error so the RunActor keeps the step ARMED and treats
+// the call as retryable transport instead of observing a fabricated WAITING.
+//
+// No resolved environment value may cross this endpoint: the text and typed values of the
+// response and every returned error are scrubbed with the values resolved for this poll.
+func (d *WorkerDaemon) PollTrap(ctx context.Context, req PollTrapRequest) (PollTrapResponse, error) {
+	redactor := newPollTrapRedactor(d.pollTrapSecretValues(req))
+	resp, err := d.pollTrapOnce(ctx, req, redactor)
+	if err != nil {
+		return PollTrapResponse{}, redactor.redactError(err)
+	}
+	return resp, nil
+}
+
+func (d *WorkerDaemon) pollTrapOnce(ctx context.Context, req PollTrapRequest, redactor *pollTrapRedactor) (PollTrapResponse, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if strings.TrimSpace(req.RunID) == "" {
+		return PollTrapResponse{}, errors.New("daemon: poll_trap requires run_id")
+	}
+
+	d.mu.Lock()
+	pid := d.processID
+	d.mu.Unlock()
+	if expected := strings.TrimSpace(req.ProcessID); expected != "" && expected != pid {
+		return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap process_id mismatch: expected %q, active %q", expected, pid)
+	}
+
+	if strings.TrimSpace(req.Address) == "" || strings.TrimSpace(req.TrapName) == "" {
+		return PollTrapResponse{}, errors.New("daemon: poll_trap requires address and trap_name")
+	}
+
+	switch req.TrapType {
+	case trapspec.TypeProbe:
+		if strings.TrimSpace(req.ToolID) == "" || strings.TrimSpace(req.Tool.ID) == "" || strings.TrimSpace(req.SandboxAddress) == "" {
+			return PollTrapResponse{}, errors.New("daemon: poll_trap probe requires tool and sandbox")
+		}
+		if !d.opts.DevMode && req.Sandbox.Runtime == sandboxspec.HostRuntime {
+			return PollTrapResponse{}, fmt.Errorf(
+				"daemon: trap %q with sandbox %q is only allowed in single-node \"sofa server --dev\" mode",
+				req.Address, req.SandboxAddress,
+			)
+		}
+	case trapspec.TypeGitHubPR:
+		if !positivePRNumber(req.PRNumber) {
+			return PollTrapResponse{}, errors.New("daemon: poll_trap github_pr requires a positive pr_number")
+		}
+	default:
+		return PollTrapResponse{}, fmt.Errorf("daemon: unsupported trap type %q for poll_trap", req.TrapType)
+	}
+
+	sandbox, err := decodeOptionalActionWireValue(req.SandboxRef, "sandbox")
+	if err != nil {
+		return PollTrapResponse{}, err
+	}
+	input, err := decodeOptionalActionWireValue(req.Input, "input")
+	if err != nil {
+		return PollTrapResponse{}, err
+	}
+	source, err := decodeOptionalActionWireValue(req.Source, "source")
+	if err != nil {
+		return PollTrapResponse{}, err
+	}
+	prNumber, err := decodeOptionalActionWireValue(req.PRNumber, "pr_number")
+	if err != nil {
+		return PollTrapResponse{}, err
+	}
+	caller := cty.NilVal
+	if req.Caller != nil {
+		decoded, err := req.Caller.decodeActionWireValue()
+		if err != nil {
+			return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap decode caller: %w", err)
+		}
+		caller = decoded
+	}
+
+	config := trapspec.TrapConfig{
+		Address:        req.Address,
+		Type:           req.TrapType,
+		Name:           req.TrapName,
+		Tool:           req.ToolID,
+		Sandbox:        sandbox,
+		Input:          input,
+		EnvRefs:        maps.Clone(req.EnvRefs),
+		PassOn:         slices.Clone(req.PassOn),
+		Reworks:        cloneReworkConfigs(req.Reworks),
+		Source:         source,
+		PRNumber:       prNumber,
+		ChecksFailFast: req.ChecksFailFast,
+	}
+	if req.TimeoutNanos != nil {
+		timeout := time.Duration(*req.TimeoutNanos)
+		config.Timeout = &timeout
+	}
+	if req.PollIntervalNanos != nil {
+		interval := time.Duration(*req.PollIntervalNanos)
+		config.PollInterval = &interval
+	}
+
+	runner, err := d.newProbeRunner(req)
+	if err != nil {
+		return PollTrapResponse{}, err
+	}
+	probeHandler, err := trapruntime.NewProbeHandler(trapruntime.ProbeHandlerOptions{
+		Runner:    runner,
+		LookupEnv: d.actionLookupEnv(),
+	})
+	if err != nil {
+		return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap probe handler: %w", err)
+	}
+	githubHandler, err := trapruntime.NewGitHubPRHandler(d.githubPRPollOptions(req))
+	if err != nil {
+		return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap github_pr handler: %w", err)
+	}
+	dispatcher, err := trapruntime.NewDispatcher(probeHandler, githubHandler)
+	if err != nil {
+		return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap dispatcher: %w", err)
+	}
+
+	now := time.Now()
+	if req.NowNanos != nil {
+		now = time.Unix(0, *req.NowNanos)
+	}
+	outcome, err := dispatcher.Poll(ctx, trapruntime.PollRequest{
+		Address:   req.Address,
+		TrapType:  req.TrapType,
+		TrapName:  req.TrapName,
+		Config:    config,
+		Caller:    caller,
+		ArmedAt:   time.Unix(0, req.ArmedAtUnixNano),
+		Now:       now,
+		LookupEnv: d.actionLookupEnv(),
+	})
+	if err != nil {
+		return PollTrapResponse{}, err
+	}
+
+	output, err := encodeActionWireValue(redactor.redactValue(outcome.Output))
+	if err != nil {
+		return PollTrapResponse{}, fmt.Errorf("daemon: poll_trap encode output: %w", err)
+	}
+	return PollTrapResponse{
+		ProcessID:        pid,
+		RunID:            req.RunID,
+		HostNodeAddr:     req.HostNodeAddr,
+		Epoch:            req.Epoch,
+		StepIndex:        req.StepIndex,
+		Accepted:         true,
+		State:            string(outcome.State),
+		Output:           output,
+		Summary:          redactor.redactText(outcome.Summary),
+		ReworkName:       redactor.redactText(outcome.ReworkName),
+		ReworkOn:         redactor.redactText(outcome.ReworkOn),
+		LastObserved:     redactor.redactText(outcome.LastObserved),
+		Details:          redactPollTrapDetails(redactor, outcome.Details),
+		UpdatedURL:       redactor.redactText(outcome.UpdatedURL),
+		UpdatedBranch:    redactor.redactText(outcome.UpdatedBranch),
+		UpdatedSHA:       redactor.redactText(outcome.UpdatedSHA),
+		ExpectedHeadSHA:  req.ExpectedHeadSHA,
+		ArmedAtUnixNano:  req.ArmedAtUnixNano,
+		PolledAtUnixNano: now.UnixNano(),
+	}, nil
+}
+
+// newProbeRunner builds the one-invocation probe adapter. It reuses the frozen
+// runtime.NewActionToolProbeRunner so tool compilation, staging, container execution, env
+// filtering and sandbox selection are never duplicated, and it never registers a worker slot.
+func (d *WorkerDaemon) newProbeRunner(req PollTrapRequest) (trapruntime.ProbeRunner, error) {
+	return trapruntime.NewActionToolProbeRunner(trapruntime.ActionToolProbeRunnerOptions{
+		Tools: func(id string) (plan.ToolSpec, bool) {
+			if strings.TrimSpace(req.Tool.ID) != "" && strings.TrimSpace(id) == strings.TrimSpace(req.Tool.ID) {
+				return req.Tool, true
+			}
+			return plan.ToolSpec{}, false
+		},
+		Sandboxes: func(address string) (sandboxspec.SandboxConfig, bool) {
+			if address == req.SandboxAddress {
+				return req.Sandbox, true
+			}
+			return sandboxspec.SandboxConfig{}, false
+		},
+		HostEngine:   d.actionHostEngine(),
+		Container:    d.actionContainerRunner(),
+		BundleDir:    req.BundleDir,
+		ImportsDir:   req.ImportsDir,
+		WorkspaceDir: req.WorkspaceDir,
+		SkillDirs:    req.SkillDirs,
+		LookupEnv:    d.actionLookupEnv(),
+		AllowHost:    d.opts.DevMode,
+	})
+}
+
+// githubPRPollOptions builds the `github_pr` handler options. Tokens are resolved only from
+// declared `env_refs` or the source credential references, and never logged.
+func (d *WorkerDaemon) githubPRPollOptions(req PollTrapRequest) trapruntime.GitHubPRHandlerOptions {
+	return trapruntime.GitHubPRHandlerOptions{
+		APIBase:    d.opts.ActionGitHubAPIBase,
+		HTTPClient: d.opts.ActionHTTPClient,
+		LookupEnv:  d.actionLookupEnv(),
+		ResolveSourceCred: func(address string) (*string, *string, bool) {
+			cred, ok := req.SourceCredentials[address]
+			if !ok {
+				return nil, nil, false
+			}
+			return cred.TokenRef, cred.SSHKeyRef, true
+		},
+	}
+}
+
+// decodeOptionalActionWireValue decodes one optional wire value, treating an empty payload as
+// absent so the trap handlers apply their own null defaults.
+func decodeOptionalActionWireValue(value ActionWireValue, field string) (cty.Value, error) {
+	if value.isEmpty() {
+		return cty.NilVal, nil
+	}
+	decoded, err := value.decodeActionWireValue()
+	if err != nil {
+		return cty.NilVal, fmt.Errorf("daemon: poll_trap decode %s: %w", field, err)
+	}
+	return decoded, nil
+}
+
+// positivePRNumber reports whether value is a known positive whole number.
+func positivePRNumber(value ActionWireValue) bool {
+	if value.isEmpty() {
+		return false
+	}
+	decoded, err := value.decodeActionWireValue()
+	if err != nil {
+		return false
+	}
+	if decoded == cty.NilVal {
+		return false
+	}
+	unmarked, _ := decoded.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.Type().Equals(cty.Number) {
+		return false
+	}
+	number := unmarked.AsBigFloat()
+	if !number.IsInt() || number.Sign() <= 0 {
+		return false
+	}
+	whole, _ := number.Int(nil)
+	if !whole.IsInt64() {
+		return false
+	}
+	toInt := whole.Int64()
+	return toInt > 0 && int64(int(toInt)) == toInt
+}
+
+// cloneReworkConfigs deep-copies the rework list so the frozen config is never aliased.
+func cloneReworkConfigs(reworks []trapspec.ReworkConfig) []trapspec.ReworkConfig {
+	if len(reworks) == 0 {
+		return nil
+	}
+	cloned := make([]trapspec.ReworkConfig, len(reworks))
+	for i, rework := range reworks {
+		cloned[i] = rework
+		cloned[i].On = slices.Clone(rework.On)
+	}
+	return cloned
+}
+
+func (d *WorkerDaemon) handlePollTrapInvocation(ctx context.Context, in *common.InvocationEvent) (*common.Content, error) {
+	if in == nil || len(in.Data) == 0 {
+		return nil, errors.New("daemon: poll_trap request is required")
+	}
+	var req PollTrapRequest
+	if err := json.Unmarshal(in.Data, &req); err != nil {
+		return nil, fmt.Errorf("daemon: decode poll_trap request: %w", err)
+	}
+	resp, err := d.PollTrap(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return marshalInvocationContent(resp)
 }
