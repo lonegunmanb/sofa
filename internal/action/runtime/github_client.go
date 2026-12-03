@@ -133,15 +133,56 @@ type GitHubClientOptions struct {
 
 // GitHubPullRequest is the subset of the GitHub pull request payload sofa consumes.
 type GitHubPullRequest struct {
-	Number  int    `json:"number"`
-	HTMLURL string `json:"html_url"`
-	NodeID  string `json:"node_id"`
-	HeadSHA string `json:"-"`
-	BaseRef string `json:"-"`
-	Title   string `json:"title"`
-	Body    string `json:"body"`
-	Draft   bool   `json:"draft"`
-	State   string `json:"state"`
+	Number         int    `json:"number"`
+	HTMLURL        string `json:"html_url"`
+	NodeID         string `json:"node_id"`
+	HeadSHA        string `json:"-"`
+	BaseRef        string `json:"-"`
+	Title          string `json:"title"`
+	Body           string `json:"body"`
+	Draft          bool   `json:"draft"`
+	State          string `json:"state"`
+	Merged         bool   `json:"merged"`
+	MergeCommitSHA string `json:"merge_commit_sha"`
+}
+
+// GitHubCheckRun is one GitHub Actions check run on a commit.
+type GitHubCheckRun struct {
+	Name          string
+	HeadSHA       string
+	Status        string
+	Conclusion    string
+	HTMLURL       string
+	OutputTitle   string
+	OutputSummary string
+}
+
+// GitHubCommitStatus is one legacy commit status on a commit.
+type GitHubCommitStatus struct {
+	Context     string
+	State       string
+	Description string
+	TargetURL   string
+	SHA         string
+}
+
+// GitHubReview is one pull request review.
+type GitHubReview struct {
+	ID    int64
+	User  string
+	State string
+	Body  string
+}
+
+// GitHubReviewComment is one inline pull request review comment.
+type GitHubReviewComment struct {
+	ID           int64
+	Path         string
+	Line         int
+	OriginalLine int
+	Body         string
+	User         string
+	HTMLURL      string
 }
 
 // GitHubPullRequestInput is the create payload sent to GitHub.
@@ -247,6 +288,108 @@ func (c *GitHubClient) WebPullRequestURL(number int) string {
 	return fmt.Sprintf("%s/%s/%s/pull/%d", c.repo.WebBase, c.repo.Owner, c.repo.Name, number)
 }
 
+// GetPullRequest reads one pull request by number.
+func (c *GitHubClient) GetPullRequest(ctx context.Context, number int) (*GitHubPullRequest, error) {
+	data, err := c.do(ctx, "get", http.MethodGet, fmt.Sprintf("%s/%d", c.pullsPath(), number), nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var pull githubPRAPIPull
+	if err := json.Unmarshal(data, &pull); err != nil {
+		return nil, fmt.Errorf("github_pr get pull request: decode response: %s", c.redact(err.Error()))
+	}
+	out := pull.toPullRequest()
+	return &out, nil
+}
+
+// ListCheckRuns reads the first page (100) of check runs for a commit ref.
+func (c *GitHubClient) ListCheckRuns(ctx context.Context, ref string) ([]GitHubCheckRun, error) {
+	path := fmt.Sprintf("/repos/%s/%s/commits/%s/check-runs",
+		url.PathEscape(c.repo.Owner), url.PathEscape(c.repo.Name), url.PathEscape(ref))
+	query := url.Values{}
+	query.Set("per_page", "100")
+
+	data, err := c.doResource(ctx, "list", "check runs", http.MethodGet, path, query, nil)
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		CheckRuns []githubPRAPICheckRun `json:"check_runs"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, fmt.Errorf("github_pr list check runs: decode response: %s", c.redact(err.Error()))
+	}
+	out := make([]GitHubCheckRun, 0, len(payload.CheckRuns))
+	for _, run := range payload.CheckRuns {
+		out = append(out, run.toCheckRun())
+	}
+	return out, nil
+}
+
+// ListCommitStatuses reads the statuses embedded in a commit's combined status.
+func (c *GitHubClient) ListCommitStatuses(ctx context.Context, ref string) ([]GitHubCommitStatus, error) {
+	path := fmt.Sprintf("/repos/%s/%s/commits/%s/status",
+		url.PathEscape(c.repo.Owner), url.PathEscape(c.repo.Name), url.PathEscape(ref))
+
+	data, err := c.doResource(ctx, "list", "commit statuses", http.MethodGet, path, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var payload struct {
+		Statuses []githubPRAPIStatus `json:"statuses"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, fmt.Errorf("github_pr list commit statuses: decode response: %s", c.redact(err.Error()))
+	}
+	out := make([]GitHubCommitStatus, 0, len(payload.Statuses))
+	for _, status := range payload.Statuses {
+		out = append(out, status.toCommitStatus())
+	}
+	return out, nil
+}
+
+// ListReviews reads the first page (100) of reviews for a pull request.
+func (c *GitHubClient) ListReviews(ctx context.Context, number int) ([]GitHubReview, error) {
+	path := fmt.Sprintf("%s/%d/reviews", c.pullsPath(), number)
+	query := url.Values{}
+	query.Set("per_page", "100")
+
+	data, err := c.doResource(ctx, "list", "reviews", http.MethodGet, path, query, nil)
+	if err != nil {
+		return nil, err
+	}
+	var payload []githubPRAPIReview
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, fmt.Errorf("github_pr list reviews: decode response: %s", c.redact(err.Error()))
+	}
+	out := make([]GitHubReview, 0, len(payload))
+	for _, review := range payload {
+		out = append(out, review.toReview())
+	}
+	return out, nil
+}
+
+// ListReviewComments reads the first page (100) of inline review comments.
+func (c *GitHubClient) ListReviewComments(ctx context.Context, number int) ([]GitHubReviewComment, error) {
+	path := fmt.Sprintf("%s/%d/comments", c.pullsPath(), number)
+	query := url.Values{}
+	query.Set("per_page", "100")
+
+	data, err := c.doResource(ctx, "list", "review comments", http.MethodGet, path, query, nil)
+	if err != nil {
+		return nil, err
+	}
+	var payload []githubPRAPIReviewComment
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return nil, fmt.Errorf("github_pr list review comments: decode response: %s", c.redact(err.Error()))
+	}
+	out := make([]GitHubReviewComment, 0, len(payload))
+	for _, comment := range payload {
+		out = append(out, comment.toReviewComment())
+	}
+	return out, nil
+}
+
 func (c *GitHubClient) pullsPath() string {
 	return fmt.Sprintf("/repos/%s/%s/pulls", url.PathEscape(c.repo.Owner), url.PathEscape(c.repo.Name))
 }
@@ -254,6 +397,17 @@ func (c *GitHubClient) pullsPath() string {
 func (c *GitHubClient) do(
 	ctx context.Context,
 	operation, method, pathname string,
+	query url.Values,
+	payload any,
+) ([]byte, error) {
+	return c.doResource(ctx, operation, "pull request", method, pathname, query, payload)
+}
+
+// doResource is the single transport used by every GitHub read/write. resource only varies
+// the diagnostic noun; auth, redaction and error classification are identical for all calls.
+func (c *GitHubClient) doResource(
+	ctx context.Context,
+	operation, resource, method, pathname string,
 	query url.Values,
 	payload any,
 ) ([]byte, error) {
@@ -266,14 +420,14 @@ func (c *GitHubClient) do(
 	if payload != nil {
 		encoded, err := json.Marshal(payload)
 		if err != nil {
-			return nil, fmt.Errorf("github_pr %s pull request: encode request: %s", operation, c.redact(err.Error()))
+			return nil, fmt.Errorf("github_pr %s %s: encode request: %s", operation, resource, c.redact(err.Error()))
 		}
 		body = bytes.NewReader(encoded)
 	}
 
 	request, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
-		return nil, fmt.Errorf("github_pr %s pull request: build request: %s", operation, c.redact(err.Error()))
+		return nil, fmt.Errorf("github_pr %s %s: build request: %s", operation, resource, c.redact(err.Error()))
 	}
 	request.Header.Set("Authorization", "Bearer "+c.token)
 	request.Header.Set("Accept", "application/vnd.github+json")
@@ -288,20 +442,20 @@ func (c *GitHubClient) do(
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, ctxErr
 		}
-		return nil, fmt.Errorf("github_pr %s pull request: %s", operation, c.redact(err.Error()))
+		return nil, fmt.Errorf("github_pr %s %s: %s", operation, resource, c.redact(err.Error()))
 	}
 	defer func() { _ = response.Body.Close() }()
 
 	data, readErr := io.ReadAll(io.LimitReader(response.Body, 1<<20))
 	if readErr != nil {
-		return nil, fmt.Errorf("github_pr %s pull request: read response: %s", operation, c.redact(readErr.Error()))
+		return nil, fmt.Errorf("github_pr %s %s: read response: %s", operation, resource, c.redact(readErr.Error()))
 	}
 	if response.StatusCode >= 200 && response.StatusCode < 300 {
 		return data, nil
 	}
 
-	failure := fmt.Errorf("github_pr %s pull request: HTTP %d: %s",
-		operation, response.StatusCode, c.errorDetail(data))
+	failure := fmt.Errorf("github_pr %s %s: HTTP %d: %s",
+		operation, resource, response.StatusCode, c.errorDetail(data))
 	if githubPRRetryableStatus(response.StatusCode) {
 		return nil, failure
 	}
@@ -342,14 +496,16 @@ func githubPRSafeCut(text string, limit int) string {
 }
 
 type githubPRAPIPull struct {
-	Number  int    `json:"number"`
-	HTMLURL string `json:"html_url"`
-	NodeID  string `json:"node_id"`
-	Title   string `json:"title"`
-	Body    string `json:"body"`
-	Draft   bool   `json:"draft"`
-	State   string `json:"state"`
-	Head    struct {
+	Number         int    `json:"number"`
+	HTMLURL        string `json:"html_url"`
+	NodeID         string `json:"node_id"`
+	Title          string `json:"title"`
+	Body           string `json:"body"`
+	Draft          bool   `json:"draft"`
+	State          string `json:"state"`
+	Merged         bool   `json:"merged"`
+	MergeCommitSHA string `json:"merge_commit_sha"`
+	Head           struct {
 		SHA string `json:"sha"`
 	} `json:"head"`
 	Base struct {
@@ -359,14 +515,95 @@ type githubPRAPIPull struct {
 
 func (p githubPRAPIPull) toPullRequest() GitHubPullRequest {
 	return GitHubPullRequest{
-		Number:  p.Number,
-		HTMLURL: p.HTMLURL,
-		NodeID:  p.NodeID,
-		HeadSHA: p.Head.SHA,
-		BaseRef: p.Base.Ref,
-		Title:   p.Title,
-		Body:    p.Body,
-		Draft:   p.Draft,
-		State:   p.State,
+		Number:         p.Number,
+		HTMLURL:        p.HTMLURL,
+		NodeID:         p.NodeID,
+		HeadSHA:        p.Head.SHA,
+		BaseRef:        p.Base.Ref,
+		Title:          p.Title,
+		Body:           p.Body,
+		Draft:          p.Draft,
+		State:          p.State,
+		Merged:         p.Merged,
+		MergeCommitSHA: p.MergeCommitSHA,
+	}
+}
+
+type githubPRAPICheckRun struct {
+	Name       string `json:"name"`
+	HeadSHA    string `json:"head_sha"`
+	Status     string `json:"status"`
+	Conclusion string `json:"conclusion"`
+	HTMLURL    string `json:"html_url"`
+	Output     struct {
+		Title   string `json:"title"`
+		Summary string `json:"summary"`
+	} `json:"output"`
+}
+
+func (r githubPRAPICheckRun) toCheckRun() GitHubCheckRun {
+	return GitHubCheckRun{
+		Name:          r.Name,
+		HeadSHA:       r.HeadSHA,
+		Status:        r.Status,
+		Conclusion:    r.Conclusion,
+		HTMLURL:       r.HTMLURL,
+		OutputTitle:   r.Output.Title,
+		OutputSummary: r.Output.Summary,
+	}
+}
+
+type githubPRAPIStatus struct {
+	Context     string `json:"context"`
+	State       string `json:"state"`
+	Description string `json:"description"`
+	TargetURL   string `json:"target_url"`
+	SHA         string `json:"sha"`
+}
+
+func (s githubPRAPIStatus) toCommitStatus() GitHubCommitStatus {
+	return GitHubCommitStatus{
+		Context:     s.Context,
+		State:       s.State,
+		Description: s.Description,
+		TargetURL:   s.TargetURL,
+		SHA:         s.SHA,
+	}
+}
+
+type githubPRAPIReview struct {
+	ID   int64 `json:"id"`
+	User struct {
+		Login string `json:"login"`
+	} `json:"user"`
+	State string `json:"state"`
+	Body  string `json:"body"`
+}
+
+func (r githubPRAPIReview) toReview() GitHubReview {
+	return GitHubReview{ID: r.ID, User: r.User.Login, State: r.State, Body: r.Body}
+}
+
+type githubPRAPIReviewComment struct {
+	ID           int64  `json:"id"`
+	Path         string `json:"path"`
+	Line         int    `json:"line"`
+	OriginalLine int    `json:"original_line"`
+	Body         string `json:"body"`
+	User         struct {
+		Login string `json:"login"`
+	} `json:"user"`
+	HTMLURL string `json:"html_url"`
+}
+
+func (c githubPRAPIReviewComment) toReviewComment() GitHubReviewComment {
+	return GitHubReviewComment{
+		ID:           c.ID,
+		Path:         c.Path,
+		Line:         c.Line,
+		OriginalLine: c.OriginalLine,
+		Body:         c.Body,
+		User:         c.User.Login,
+		HTMLURL:      c.HTMLURL,
 	}
 }

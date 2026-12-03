@@ -77,6 +77,12 @@ type PollOutcome struct {
 	LastObserved string
 	// Details is reserved for 052b PR metadata.
 	Details map[string]string
+	// UpdatedURL, UpdatedBranch and UpdatedSHA describe the upstream advance observed by a
+	// `github_pr` merged pass. 052c persists them into the host AfterStepRecord; every other
+	// outcome and the `probe` handler leave them empty.
+	UpdatedURL    string
+	UpdatedBranch string
+	UpdatedSHA    string
 }
 
 // PollHandler polls one trap type. Implementations must never read os.Environ; the only
