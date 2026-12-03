@@ -131,11 +131,15 @@ function card(overrides: Partial<DecisionCard> = {}): DecisionCard {
     run_id: 'run-1',
     node_addr: 'worker.a',
     epoch: 1,
-    kind: 'human_approval',
+    kind: 'trap_human',
     status: 'PENDING',
     question: 'Approve the generated artifacts?',
-    commit_sha: 'sha-commit-1',
-    artifact_ids: ['art-1'],
+    trap_type: 'human',
+    trap_name: 'signoff',
+    trap_options: [
+      { id: 'approve', label: 'Approve' },
+      { id: 'rework', label: 'Rework', require_feedback: true }
+    ],
     created_at: '2026-11-27T10:00:00Z',
     updated_at: '2026-11-27T10:00:00Z',
     ...overrides
@@ -150,7 +154,6 @@ function nodeDetail(nodeAddr: string, extra: Record<string, unknown> = {}) {
     status: 'WAITING_HUMAN',
     manual_paused: false,
     artifacts: [],
-    pending_publication: null,
     ...extra
   }
 }
@@ -209,7 +212,7 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
 
     expect(wrapper.findAll('[data-decision-id]')).toHaveLength(1)
     expect(wrapper.find('[data-decision-id="dec-b"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="approve-dec-a"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="trap-option-dec-a-approve"]').exists()).toBe(false)
 
     // Late responses for the abandoned selection must be discarded entirely.
     take('/nodes/worker.a/logs').resolve(rawText(''))
@@ -217,8 +220,7 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
       json(
         nodeDetail('worker.a', {
           summary: { address: 'worker.a', canonical_address: 'worker.a' },
-          artifacts: [artifact()],
-          pending_publication: { commit_sha: 'sha-a', artifacts: [artifact()] }
+          artifacts: [artifact()]
         })
       )
     )
@@ -228,7 +230,6 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
     expect(inflight.filter((r) => r.url.startsWith('/api/v1/decisions'))).toHaveLength(0)
     expect(wrapper.find('[data-decision-id="dec-a"]').exists()).toBe(false)
     expect(wrapper.find('[data-decision-id="dec-b"]').exists()).toBe(true)
-    expect(wrapper.find('[data-testid="pending-approval-badge"]').exists()).toBe(false)
     expect(wrapper.text()).toContain('worker.b')
   })
 
@@ -275,7 +276,7 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
     await flushPromises()
 
     expect(wrapper.find('[data-decision-id="dec-a"]').exists()).toBe(false)
-    expect(wrapper.find('[data-testid="approve-dec-a"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="trap-option-dec-a-approve"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-decision-id]')).toHaveLength(1)
     expect(wrapper.find('[data-decision-id="dec-b"]').exists()).toBe(true)
   })
@@ -292,10 +293,7 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
       json(
         nodeDetail('worker.a', {
           summary: { address: 'worker.a', canonical_address: 'worker.a' },
-          pending_publication: {
-            commit_sha: 'sha-a',
-            artifacts: [artifact({ id: 'art-a', name: 'a.md', rel_path: 'docs/a.md' })]
-          }
+          artifacts: [artifact({ id: 'art-a', name: 'a.md', rel_path: 'docs/a.md' })]
         })
       )
     )
@@ -304,8 +302,7 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
     take('/api/v1/decisions').resolve(json({ decisions: [] }))
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="pending-approval-badge"]').exists()).toBe(true)
-    expect(wrapper.text()).toContain('a.md')
+    expect(wrapper.text()).toContain('docs/a.md')
 
     await wrapper.setProps({ nodeAddr: 'worker.b' })
     await flushPromises()
@@ -315,7 +312,7 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
     await flushPromises()
 
     // The new selection failed, but node A's review state must be gone.
-    expect(wrapper.find('[data-testid="pending-approval-badge"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('docs/a.md')
     expect(wrapper.text()).not.toContain('a.md')
     expect(wrapper.text()).toContain('node b unavailable')
   })
@@ -373,7 +370,7 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
     expect(wrapper.text()).toContain('worker.b')
   })
 
-  it('QC-001/QC-007: submits the exact version-bound approval payload, reloads the inspector, and never navigates', async () => {
+  it('QC-001/QC-007: submits the selected trap option, reloads the inspector, and never navigates', async () => {
     const pathBefore = window.location.pathname
     let nodeGets = 0
     const fetchMock = installFetch((url, init) => {
@@ -393,9 +390,9 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
     })
     await flushPromises()
 
-    const approve = wrapper.find('[data-testid="approve-dec-1"]')
+    const approve = wrapper.find('[data-testid="trap-option-dec-1-approve"]')
     expect(approve.exists()).toBe(true)
-    await approve.trigger('click')
+    await wrapper.find('[data-testid="submit-decision-dec-1"]').trigger('click')
     await flushPromises()
 
     const respondCall = fetchMock.mock.calls.find(
@@ -406,9 +403,7 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
     expect(JSON.parse(String((respondCall?.[1] as RequestInit).body))).toEqual({
       run_id: 'run-1',
       node_addr: 'worker.a',
-      approved: true,
-      commit_sha: 'sha-commit-1',
-      artifact_ids: ['art-1'],
+      selected_option: 'approve',
       answer_text: ''
     })
     // Inspector reloaded from the server after the decision.
@@ -417,7 +412,7 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
     expect(window.location.pathname).toBe(pathBefore)
   })
 
-  it('QC-007: Reject for Rework and Return Upstream submit their contracted payloads inline', async () => {
+  it('QC-007: a gated trap option requires feedback and submits only the trap payload inline', async () => {
     const fetchMock = installFetch((url, init) => {
       const method = init?.method ?? 'GET'
       if (url === '/api/v1/runs/run-1/nodes/worker.a' && method === 'GET') {
@@ -434,42 +429,22 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
     })
     await flushPromises()
 
-    await wrapper.find('[data-decision-id="dec-1"] textarea').setValue('needs another pass')
-    const reject = wrapper
-      .findAll('button')
-      .find((btn) => btn.text().includes('Reject for Rework'))
-    expect(reject).toBeTruthy()
-    await reject!.trigger('click')
+    await wrapper.find('[data-testid="trap-option-dec-1-rework"]').setValue()
+    const submit = wrapper.find('[data-testid="submit-decision-dec-1"]')
+    expect(submit.attributes('disabled')).toBeDefined()
+
+    await wrapper.find('[data-testid="feedback-dec-1"]').setValue('needs another pass')
+    expect(submit.attributes('disabled')).toBeUndefined()
+    await submit.trigger('click')
     await flushPromises()
 
-    const rejectCall = fetchMock.mock.calls.find((call) =>
+    const respondCall = fetchMock.mock.calls.find((call) =>
       String(call[0]).startsWith('/api/v1/decisions/dec-1/respond')
     )
-    expect(JSON.parse(String((rejectCall?.[1] as RequestInit).body))).toEqual({
+    expect(JSON.parse(String((respondCall?.[1] as RequestInit).body))).toEqual({
       run_id: 'run-1',
       node_addr: 'worker.a',
-      approved: false,
-      commit_sha: 'sha-commit-1',
-      artifact_ids: ['art-1'],
-      answer_text: 'needs another pass'
-    })
-
-    fetchMock.mockClear()
-    await wrapper.find('[data-testid="fallback-input-dec-1"]').setValue('worker.planner')
-    await wrapper.find('[data-testid="return-upstream-dec-1"]').trigger('click')
-    await flushPromises()
-
-    const returnCall = fetchMock.mock.calls.find((call) =>
-      String(call[0]).startsWith('/api/v1/decisions/dec-1/respond')
-    )
-    expect(JSON.parse(String((returnCall?.[1] as RequestInit).body))).toEqual({
-      run_id: 'run-1',
-      node_addr: 'worker.a',
-      approved: false,
-      returned_upstream: true,
-      return_fallback: 'worker.planner',
-      commit_sha: 'sha-commit-1',
-      artifact_ids: ['art-1'],
+      selected_option: 'rework',
       answer_text: 'needs another pass'
     })
   })
@@ -634,7 +609,7 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
         return json(
           nodeDetail('worker.a', {
             summary: { address: 'worker.a', canonical_address: 'worker.a' },
-            pending_publication: { commit_sha: 'sha-a', artifacts: [html] }
+            artifacts: [html]
           })
         )
       }

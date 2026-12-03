@@ -28,18 +28,22 @@ describe('DecisionsView version-bound approvals, SettingsView write-only secrets
     expect(window.sessionStorage.getItem('sofa_api_token')).toBeNull()
   })
 
-  it('binds exact (commit_sha, artifact_ids) on human_approval Approve and Return Upstream Fallback', async () => {
+  it('renders a trap_human card and posts only the selected trap option', async () => {
     const pendingCards = [
       {
-        card_id: 'dec-approve-1',
+        card_id: 'dec-trap-9',
         run_id: 'run-9',
         node_addr: 'worker.impl',
         epoch: 3,
-        kind: 'human_approval',
+        kind: 'trap_human',
         status: 'PENDING',
-        pause_reason: 'Requires human sign-off before merge',
-        commit_sha: 'deadbeef1234567890abcdef1234567890abcdef',
-        artifact_ids: ['art-1', 'art-2'],
+        question: 'Ship this revision?',
+        trap_type: 'human',
+        trap_name: 'signoff',
+        trap_options: [
+          { id: 'approve', label: 'Approve' },
+          { id: 'rework', label: 'Rework', require_feedback: true }
+        ],
         created_at: '2026-11-27T10:00:00Z',
         updated_at: '2026-11-27T10:00:00Z'
       }
@@ -54,11 +58,11 @@ describe('DecisionsView version-bound approvals, SettingsView write-only secrets
           json: async () => ({ decisions: pendingCards })
         } as Response
       }
-      if (url === '/api/v1/decisions/dec-approve-1/respond' && init?.method === 'POST') {
+      if (url === '/api/v1/decisions/dec-trap-9/respond' && init?.method === 'POST') {
         return {
           ok: true,
           status: 200,
-          json: async () => ({ accepted: true, status: 'SUCCEEDED', auto_resumed: true, epoch: 3 })
+          json: async () => ({ accepted: true, status: 'RUNNING', auto_resumed: true, epoch: 3 })
         } as Response
       }
       return { ok: true, status: 200, json: async () => ({ decisions: [] }) } as Response
@@ -68,53 +72,31 @@ describe('DecisionsView version-bound approvals, SettingsView write-only secrets
     const wrapper = mount(DecisionsView)
     await flushPromises()
 
-    expect(wrapper.text()).toContain('deadbeef1234567890abcdef1234567890abcdef')
-    expect(wrapper.text()).toContain('art-1')
-    expect(wrapper.text()).toContain('art-2')
+    expect(wrapper.text()).toContain('Ship this revision?')
+    const reworkLabel = wrapper.find('[data-testid="trap-option-label-dec-trap-9-rework"]')
+    expect(reworkLabel.exists()).toBe(true)
+    expect(reworkLabel.text()).toContain('Rework')
 
-    // Click Approve
-    const approveBtn = wrapper.find('[data-testid="approve-dec-approve-1"]')
-    expect(approveBtn.exists()).toBe(true)
-    await approveBtn.trigger('click')
+    // A gated option must not submit without the required feedback.
+    await wrapper.find('[data-testid="trap-option-dec-trap-9-rework"]').setValue()
+    expect(
+      wrapper.find('[data-testid="submit-decision-dec-trap-9"]').attributes('disabled')
+    ).toBeDefined()
+
+    await wrapper.find('[data-testid="feedback-dec-trap-9"]').setValue('needs another pass')
+    await wrapper.find('[data-testid="submit-decision-dec-trap-9"]').trigger('click')
     await flushPromises()
 
     const postCall = fetchMock.mock.calls.find(
-      ([u, i]) => String(u) === '/api/v1/decisions/dec-approve-1/respond' && i?.method === 'POST'
+      ([u, i]) => String(u) === '/api/v1/decisions/dec-trap-9/respond' && i?.method === 'POST'
     )
     expect(postCall).toBeDefined()
     const payload = JSON.parse(String(postCall![1]!.body))
     expect(payload).toEqual({
       run_id: 'run-9',
       node_addr: 'worker.impl',
-      approved: true,
-      commit_sha: 'deadbeef1234567890abcdef1234567890abcdef',
-      artifact_ids: ['art-1', 'art-2'],
-      answer_text: ''
-    })
-
-    // Also test Return Upstream Fallback
-    const wrapper2 = mount(DecisionsView)
-    await flushPromises()
-    const fallbackInput = wrapper2.find('[data-testid="fallback-input-dec-approve-1"]')
-    await fallbackInput.setValue('re_architect')
-    const returnBtn = wrapper2.find('[data-testid="return-upstream-dec-approve-1"]')
-    await returnBtn.trigger('click')
-    await flushPromises()
-
-    const postCalls = fetchMock.mock.calls.filter(
-      ([u, i]) => String(u) === '/api/v1/decisions/dec-approve-1/respond' && i?.method === 'POST'
-    )
-    expect(postCalls.length).toBe(2)
-    const fallbackPayload = JSON.parse(String(postCalls[1][1]!.body))
-    expect(fallbackPayload).toEqual({
-      run_id: 'run-9',
-      node_addr: 'worker.impl',
-      approved: false,
-      returned_upstream: true,
-      return_fallback: 're_architect',
-      commit_sha: 'deadbeef1234567890abcdef1234567890abcdef',
-      artifact_ids: ['art-1', 'art-2'],
-      answer_text: ''
+      selected_option: 'rework',
+      answer_text: 'needs another pass'
     })
   })
 

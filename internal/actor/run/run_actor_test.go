@@ -1206,6 +1206,15 @@ func awaitAfterStepStatus(t *testing.T, h *runHarness, hostCanon string, index i
 	return last
 }
 
+// awaitReminderRegistered waits for the post-persist scheduler side effect of arming a trap: the
+// run state can already report the step as parked before the reminder registration lands.
+func awaitReminderRegistered(t *testing.T, h *runHarness, reminderName string) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		return h.remSched.isRegistered(reminderName)
+	}, 5*time.Second, 2*time.Millisecond, "reminder %q must be registered", reminderName)
+}
+
 func TestRunActor_TrapChainReworkRerunsFullAfterChain(t *testing.T) {
 	t.Parallel()
 	h := startAfterChainRun(t, "run-trap-rework", `
@@ -1497,7 +1506,7 @@ worker "w1" {
 	assert.Equal(t, run.RunStatusRunning, afterChainState(t, h).Status)
 
 	reminderName := run.TrapTimerReminderName("worker.w1", 2)
-	assert.True(t, h.remSched.isRegistered(reminderName), "an armed timer must register a per-step reminder")
+	awaitReminderRegistered(t, h, reminderName)
 
 	// A duplicate reconcile while merely armed must not mutate or re-arm anything.
 	before := afterChainState(t, h)
@@ -1526,7 +1535,9 @@ worker "w1" {
 	assert.Equal(t, "timer", completed.GetAttr("type").AsString())
 	assert.Equal(t, "bake", completed.GetAttr("name").AsString())
 	assert.NotEmpty(t, completed.GetAttr("completed_at").AsString())
-	assert.False(t, h.remSched.isRegistered(reminderName), "a fired timer must unregister its reminder")
+	require.Eventually(t, func() bool {
+		return !h.remSched.isRegistered(reminderName)
+	}, 5*time.Second, 2*time.Millisecond, "a fired timer must unregister its reminder")
 	assert.Equal(t, run.RunStatusSucceeded, afterChainState(t, h).Status)
 }
 
@@ -1820,7 +1831,7 @@ func TestRunActorTrapProbeImmediatePollAndDefaultInterval(t *testing.T) {
 	assert.Equal(t, 0, h.actionDisp.dispatchCount(), "a polling trap must never dispatch an after action")
 
 	reminderName := run.TrapPollReminderName("worker.w1", 0, 1)
-	assert.True(t, h.remSched.isRegistered(reminderName), "arming must register the periodic poll reminder")
+	awaitReminderRegistered(t, h, reminderName)
 	var found bool
 	for _, call := range h.remSched.periodicSnapshot() {
 		if call.name == reminderName {
@@ -2487,7 +2498,7 @@ func TestRunActorTrapPollRemindersSweptOnRunDeletion(t *testing.T) {
 	awaitAfterStepObserved(t, h, "worker.w1", 0, "pending")
 
 	reminderName := run.TrapPollReminderName("worker.w1", 0, 1)
-	require.True(t, h.remSched.isRegistered(reminderName), "the armed trap must own a live reminder")
+	awaitReminderRegistered(t, h, reminderName)
 
 	_, err := h.runActor.DeleteRun(h.ctx, &run.DeleteRunReq{})
 	require.NoError(t, err)
@@ -2547,8 +2558,8 @@ worker "w2" {
 
 	w1Reminder := run.TrapPollReminderName("worker.w1", 0, 1)
 	w2Reminder := run.TrapPollReminderName("worker.w2", 0, 1)
-	require.True(t, h.remSched.isRegistered(w1Reminder))
-	require.True(t, h.remSched.isRegistered(w2Reminder))
+	awaitReminderRegistered(t, h, w1Reminder)
+	awaitReminderRegistered(t, h, w2Reminder)
 
 	// Only the first host has a timeout: its expiry terminates the run while w2 is still armed.
 	h.clock.Advance(6 * time.Minute)

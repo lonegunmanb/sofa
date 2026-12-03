@@ -63,7 +63,7 @@ onUnmounted(() => {
   <section class="decisions-view">
     <div class="card row" style="justify-content: space-between">
       <div class="row">
-        <h2 style="margin: 0">Human Decisions &amp; Version-Bound Approvals</h2>
+        <h2 style="margin: 0">Human Decisions &amp; Trap Cards</h2>
         <select v-model="statusFilter" @change="loadDecisions">
           <option value="PENDING">PENDING</option>
           <option value="ANSWERED">ANSWERED</option>
