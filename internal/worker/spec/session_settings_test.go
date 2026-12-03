@@ -59,7 +59,6 @@ func TestEffectiveQCSettings_InheritsWorkerWhenQCNil(t *testing.T) {
 	assert.Equal(t, "harness.copilot", got.Harness)
 	assert.False(t, got.HarnessOverridden)
 	assert.Equal(t, "sandbox.work", got.Sandbox)
-	assert.False(t, got.SandboxOverridden)
 }
 
 func TestEffectiveQCSettings_BlankQCSettingsInheritWorker(t *testing.T) {
@@ -76,7 +75,6 @@ func TestEffectiveQCSettings_BlankQCSettingsInheritWorker(t *testing.T) {
 			ReasoningEffort: "\t",
 			ModelProvider:   cty.NullVal(cty.EmptyObject),
 			Harness:         cty.NullVal(cty.EmptyObject),
-			Sandbox:         cty.NullVal(cty.EmptyObject),
 			MaxQCRounds:     3,
 		},
 	}
@@ -91,7 +89,6 @@ func TestEffectiveQCSettings_BlankQCSettingsInheritWorker(t *testing.T) {
 	assert.Equal(t, "harness.copilot", got.Harness)
 	assert.False(t, got.HarnessOverridden)
 	assert.Equal(t, "sandbox.work", got.Sandbox)
-	assert.False(t, got.SandboxOverridden)
 }
 
 func TestEffectiveQCSettings_ExplicitQCValuesWin(t *testing.T) {
@@ -109,7 +106,6 @@ func TestEffectiveQCSettings_ExplicitQCValuesWin(t *testing.T) {
 			ModelProviderSet: true,
 			ModelProvider:    sessionRef("model_provider", "gemini"),
 			Harness:          sessionRef("harness", "antigravity"),
-			Sandbox:          sessionRef("sandbox", "qc"),
 			MaxQCRounds:      2,
 		},
 	}
@@ -123,8 +119,7 @@ func TestEffectiveQCSettings_ExplicitQCValuesWin(t *testing.T) {
 	assert.True(t, got.ModelProviderScoped)
 	assert.Equal(t, "harness.antigravity", got.Harness)
 	assert.True(t, got.HarnessOverridden)
-	assert.Equal(t, "sandbox.qc", got.Sandbox)
-	assert.True(t, got.SandboxOverridden)
+	assert.Equal(t, "sandbox.work", got.Sandbox, "qc has no sandbox dimension: it always runs in the owning worker sandbox")
 }
 
 func TestEffectiveQCSettings_ExplicitNullProviderClearsInheritance(t *testing.T) {
@@ -137,7 +132,6 @@ func TestEffectiveQCSettings_ExplicitNullProviderClearsInheritance(t *testing.T)
 			ModelProviderSet: true,
 			ModelProvider:    cty.NullVal(cty.EmptyObject),
 			Harness:          cty.NullVal(cty.EmptyObject),
-			Sandbox:          cty.NullVal(cty.EmptyObject),
 			MaxQCRounds:      1,
 		},
 	}
@@ -156,7 +150,6 @@ func TestEffectiveQCSettings_UnknownReferencesAreNotOverrides(t *testing.T) {
 		Sandbox: sessionRef("sandbox", "work"),
 		QC: &QCConfig{
 			Harness:     cty.DynamicVal,
-			Sandbox:     cty.ObjectVal(map[string]cty.Value{"address": cty.UnknownVal(cty.String)}),
 			MaxQCRounds: 1,
 		},
 	}
@@ -166,5 +159,4 @@ func TestEffectiveQCSettings_UnknownReferencesAreNotOverrides(t *testing.T) {
 	assert.Equal(t, "harness.copilot", got.Harness)
 	assert.False(t, got.HarnessOverridden)
 	assert.Equal(t, "sandbox.work", got.Sandbox)
-	assert.False(t, got.SandboxOverridden)
 }

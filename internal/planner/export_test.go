@@ -330,7 +330,7 @@ output "secret_out" {
 	assert.True(t, byAddr["harness.antigravity"].Config.GetAttr("options").GetAttr("secret").HasMark(golden.SensitiveMark))
 	assert.True(t, byAddr["worker.plan_step"].Config.GetAttr("prompt").HasMark(golden.SensitiveMark))
 	assert.True(t, byAddr["worker.plan_step"].Config.GetAttr("qc").GetAttr("criteria").GetAttr("check").HasMark(golden.SensitiveMark))
-	assert.True(t, byAddr["worker.plan_step"].Config.GetAttr("qc").GetAttr("sandbox").IsNull())
+	assert.False(t, byAddr["worker.plan_step"].Config.GetAttr("qc").Type().HasAttribute("sandbox"))
 	assert.Equal(t, "opus-audit", byAddr["worker.plan_step"].Config.GetAttr("qc").GetAttr("profile").AsString())
 	assert.Equal(t, "docs/plan.md", byAddr["worker.plan_step"].Config.GetAttr("artifacts").GetAttr("plan_doc").GetAttr("path").AsString())
 	assert.Equal(t, "/.sofa/artifacts/docs/plan.md", byAddr["worker.plan_step"].Config.GetAttr("artifacts").GetAttr("plan_doc").GetAttr("container_path").AsString())
@@ -555,7 +555,7 @@ module "child" {
 	assert.Contains(t, displayText, `"<sensitive>"`)
 }
 
-func TestExportPlanQCSandboxOverrideRoundTrip(t *testing.T) {
+func TestExportPlanQCHasNoSandboxAttribute(t *testing.T) {
 	t.Parallel()
 
 	rootDir := t.TempDir()
@@ -570,12 +570,7 @@ sandbox "work_env" {
   image   = "ghcr.io/example/work:1.27"
 }
 
-sandbox "sec_audit" {
-  runtime = "podman"
-  image   = "ghcr.io/example/audit:1.27"
-}
-
-harness "local" {}
+harness "audit" {}
 
 worker "implement" {
   upstream  = { source = source.project, ref = "main" }
@@ -584,7 +579,7 @@ worker "implement" {
   system_prompt = "Implement"
 
   qc {
-    sandbox  = sandbox.sec_audit
+    harness  = harness.audit
     profile  = "opus-audit"
     criteria = { audit = "ok" }
   }
@@ -613,9 +608,55 @@ worker "implement" {
 	}
 	impl := byAddr["worker.implement"]
 	assert.Contains(t, impl.Dependencies, "sandbox.work_env")
-	assert.Contains(t, impl.Dependencies, "sandbox.sec_audit")
-	assert.Equal(t, "sandbox.sec_audit", impl.Config.GetAttr("qc").GetAttr("sandbox").GetAttr("address").AsString())
+	assert.NotContains(t, impl.Dependencies, "sandbox.sec_audit")
+	assert.False(t, impl.Config.GetAttr("qc").Type().HasAttribute("sandbox"))
 	assert.Equal(t, "opus-audit", impl.Config.GetAttr("qc").GetAttr("profile").AsString())
+	assert.Equal(t, "harness.audit", impl.Config.GetAttr("qc").GetAttr("harness").GetAttr("address").AsString())
+}
+
+func TestExportPlanRejectsQCSandbox(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeExportHCL(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/repo.git"
+  branch = "main"
+}
+
+sandbox "work_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/work:1.27"
+}
+
+sandbox "sec_audit" {
+  runtime = "podman"
+  image   = "ghcr.io/example/audit:1.27"
+}
+
+harness "local" {}
+
+worker "implement" {
+  upstream  = { source = source.project, ref = "main" }
+  sandbox       = sandbox.work_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "Implement"
+
+  qc {
+    sandbox = sandbox.sec_audit
+  }
+}
+`)
+
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{Context: context.Background(), Directory: rootDir})
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	err = cfg.RunPlan()
+	require.ErrorContains(t, err, `unsupported argument "sandbox" in qc block`)
 }
 
 func TestExportPlanQCMaxNegotiationRoundsRoundTrip(t *testing.T) {

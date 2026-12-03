@@ -272,10 +272,9 @@ worker "implement" {
     non_empty   = true
   }
 
-  # 独立容器 QC 阶段（包含确定性 gatekeeper 与可选 LLM QC Session；默认继承所属 worker 的 sandbox / harness / model_provider / model / profile，可独立覆盖任一维度）
+  # 独立容器 QC 阶段（包含确定性 gatekeeper 与可选 LLM QC Session；sandbox 固定为所属 worker 的 sandbox，不可覆盖；harness / model_provider / model / profile 默认继承并可独立覆盖）
   # 至少声明 1 个 gatekeeper 或非空 criteria；省略 criteria 时仅运行 gatekeeper（不启动 LLM QC Session）
   qc {
-    sandbox                = null # 可选：覆盖为如 sandbox.sec_audit 换用专用审计镜像（gatekeeper 与只读 QC 均在此沙箱中运行）
     harness                = null # 可选：覆盖为如 harness.antigravity 做跨模型/跨 Harness 独立质检
     model_provider         = null # 可选：显式写 null 可豁免继承父 worker 的 model_provider
     model                  = "claude-opus-4-6"
@@ -310,6 +309,8 @@ worker "implement" {
 ```
 
 `checkpoint_every_tool_calls` 是跨回合累计的业务工具调用阈值，默认 `50`，必须是正整数；`checkpoint_interval` 是距上次成功 `sofa_checkpoint` 的墙钟时间阈值，默认 `"20m"`，必须是正时长。两者先到先得，任一触发后锁住非 `sofa_checkpoint` 工具；成功写入日记后两个阈值同时重置。`checkpoint_every_rounds` 仅为存量配置向后兼容保留：仅当上述两个新阈值都为零时，才回退到旧的回合/单回合工具调用逻辑。
+
+`qc` 块不允许声明 `sandbox`：QC 与 Gatekeeper **始终**在所属 worker 的 `sandbox` 中执行（`worker` 块内的 `qc {}`、`dynamic_worker` / `serialized_worker` 元素的对象式 `qc = { ... }` 皆同）。声明 `sandbox`（包括 `sandbox = null` 与 `sandbox = sandbox.<name>`）在 Plan/Apply 解码期报错 `unsupported argument "sandbox" in qc block`。`.sofaplan` 导出的 `qc` 对象同样不含 `sandbox` 键。
 
 `qc.max_qc_negotiation_rounds` 是后续 Worker ↔ QC 商议阶段的轮次上限，默认 `10`，允许 `0` 表示禁用协商并保持既有直接返工语义；负数、浮点数和字符串在 Plan/Apply 解码期报错。`.sofaplan` 始终导出有效值；读取缺少该字段的旧归档时回退为 `10`。该字段也可用于 `dynamic_worker` 元素的对象式 `qc = { ... }`。
 

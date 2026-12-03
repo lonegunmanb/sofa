@@ -56,11 +56,10 @@ func (h *hostQCFakeGitAdapter) SyncWorktreeChanges(_ context.Context, src, dest 
 	return nil
 }
 
-// qcHostSandboxes returns a catalog whose QC phase runs on the host runtime.
+// qcHostSandboxes returns a catalog containing a host-runtime worker sandbox.
 func qcHostSandboxes() map[string]sandboxspec.SandboxConfig {
 	catalog := testSandboxes()
 	catalog["sandbox.host"] = sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"}
-	catalog["sandbox.qc.host"] = sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"}
 	return catalog
 }
 
@@ -140,7 +139,6 @@ func TestWorkerRunnerHostQCUsesShallowCloneWorkspace(t *testing.T) {
 	require.NoError(t, err)
 
 	workSandbox := baseSandboxRef("host")
-	qcSandbox := baseSandboxRef("qc.host")
 	out, err := r.Run(ctx, runner.NodeExecutionRequest{
 		RunID: "run-host-qc", NodeAddr: "worker.hostqc", Epoch: 1,
 		RepoURL: "https://github.com/acme/repo.git", BasedSource: "main",
@@ -153,7 +151,6 @@ func TestWorkerRunnerHostQCUsesShallowCloneWorkspace(t *testing.T) {
 			SystemPrompt: cty.StringVal("sys"),
 			Prompt:       cty.StringVal("go"),
 			QC: &workerspec.QCConfig{
-				Sandbox:     qcSandbox,
 				Criteria:    cty.MapVal(map[string]cty.Value{"c": cty.StringVal("ok")}),
 				MaxQCRounds: 1,
 				Gatekeepers: []workerspec.GatekeeperConfig{{Name: "unit", Command: []string{"git", "status"}, WorkingDir: ".", Timeout: "1m"}},
@@ -255,7 +252,6 @@ func TestWorkerRunnerHostQCDetectsTamper(t *testing.T) {
 			SystemPrompt: cty.StringVal("sys"),
 			Prompt:       cty.StringVal("go"),
 			QC: &workerspec.QCConfig{
-				Sandbox:     baseSandboxRef("qc.host"),
 				Criteria:    cty.MapVal(map[string]cty.Value{"c": cty.StringVal("ok")}),
 				MaxQCRounds: 1,
 			},
@@ -266,30 +262,20 @@ func TestWorkerRunnerHostQCDetectsTamper(t *testing.T) {
 	require.Equal(t, runner.StatusFailed, out.Status)
 }
 
-func TestWorkerRunnerMixedPhasePlatformsAndLaunchers(t *testing.T) {
+// TestWorkerRunnerWorkAndQCShareOnePlatform replaces the removed mixed-phase matrix: QC and
+// Gatekeeper always run in the owning worker's sandbox, so both phases necessarily resolve the
+// same target platform and the same launcher.
+func TestWorkerRunnerWorkAndQCShareOnePlatform(t *testing.T) {
 	hostPlat := harnessinstaller.Platform{OS: goruntime.GOOS, Arch: normalizeArchForHost()}
+	containerPlat := harnessinstaller.Platform{OS: "linux", Arch: "amd64"}
 
 	cases := []struct {
 		name        string
 		workSandbox string
-		qcSandbox   string
-		wantWork    harnessinstaller.Platform
-		wantQC      harnessinstaller.Platform
+		want        harnessinstaller.Platform
 	}{
-		{
-			name:        "host work with container QC",
-			workSandbox: "host",
-			qcSandbox:   "qc",
-			wantWork:    hostPlat,
-			wantQC:      harnessinstaller.Platform{OS: "linux", Arch: "amd64"},
-		},
-		{
-			name:        "container work with host QC",
-			workSandbox: "work",
-			qcSandbox:   "qc.host",
-			wantWork:    harnessinstaller.Platform{OS: "linux", Arch: "amd64"},
-			wantQC:      hostPlat,
-		},
+		{name: "host work sandbox", workSandbox: "host", want: hostPlat},
+		{name: "container work sandbox", workSandbox: "work", want: containerPlat},
 	}
 
 	for _, tc := range cases {
@@ -335,10 +321,9 @@ func TestWorkerRunnerMixedPhasePlatformsAndLaunchers(t *testing.T) {
 				},
 			}
 
-			engine := &mockSandboxEngine{}
 			r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
 				ControlPlane: cp, GitAdapter: hostGit, BlobStore: blobStore,
-				SandboxEngine: engine, SessionLauncher: launcher,
+				SandboxEngine: &mockSandboxEngine{}, SessionLauncher: launcher,
 			})
 			require.NoError(t, err)
 
@@ -354,7 +339,6 @@ func TestWorkerRunnerMixedPhasePlatformsAndLaunchers(t *testing.T) {
 					SystemPrompt: cty.StringVal("sys"),
 					Prompt:       cty.StringVal("go"),
 					QC: &workerspec.QCConfig{
-						Sandbox:     baseSandboxRef(tc.qcSandbox),
 						Criteria:    cty.MapVal(map[string]cty.Value{"c": cty.StringVal("ok")}),
 						MaxQCRounds: 1,
 					},
@@ -363,8 +347,8 @@ func TestWorkerRunnerMixedPhasePlatformsAndLaunchers(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, runner.StatusSucceeded, out.Status, out.FailureReason)
 			require.Equal(t, 1, workRuns)
-			require.Equal(t, tc.wantWork, workPlat, "work phase platform")
-			require.Equal(t, tc.wantQC, qcPlat, "qc phase platform")
+			require.Equal(t, tc.want, workPlat, "work phase platform")
+			require.Equal(t, tc.want, qcPlat, "qc phase platform")
 		})
 	}
 }
@@ -413,10 +397,10 @@ func TestWorkerRunnerHostQCRejectsNonHostGitAdapter(t *testing.T) {
 	require.Equal(t, runner.StatusFailed, out.Status)
 }
 
-// TestWorkerRunnerMixedRuntimeQCSeesWorkState asserts that the host QC clone receives the exact
-// Work-phase artifact and import bytes for both mixed-runtime directions. Container Work stores
-// `.sofa/{artifacts,imports}` under the runner exec root, host Work stores them inside the
-// workspace; both must reach the QC clone unchanged.
+// TestWorkerRunnerQCSeesWorkState asserts that QC sees the exact Work-phase artifact and import
+// bytes. Container Work stores `.sofa/{artifacts,imports}` under the runner exec root and mounts
+// them into the QC container; host Work stores them inside the workspace and the QC clone copies
+// that state. Both must reach QC unchanged.
 func TestWorkerRunnerMixedRuntimeQCSeesWorkState(t *testing.T) {
 	const (
 		artifactRel = "report.json"
@@ -430,7 +414,7 @@ func TestWorkerRunnerMixedRuntimeQCSeesWorkState(t *testing.T) {
 		workSandbox string
 		hostWork    bool
 	}{
-		{name: "container work with host QC", workSandbox: "work", hostWork: false},
+		{name: "container work with container QC", workSandbox: "work", hostWork: false},
 		{name: "host work with host QC", workSandbox: "host", hostWork: true},
 	}
 
@@ -508,7 +492,6 @@ func TestWorkerRunnerMixedRuntimeQCSeesWorkState(t *testing.T) {
 					SystemPrompt: cty.StringVal("sys"),
 					Prompt:       cty.StringVal("go"),
 					QC: &workerspec.QCConfig{
-						Sandbox:     baseSandboxRef("qc.host"),
 						Criteria:    cty.MapVal(map[string]cty.Value{"c": cty.StringVal("ok")}),
 						MaxQCRounds: 1,
 					},
@@ -595,7 +578,6 @@ func TestWorkerRunnerHostQCGatekeeperMutationIsTamper(t *testing.T) {
 					SystemPrompt: cty.StringVal("sys"),
 					Prompt:       cty.StringVal("go"),
 					QC: &workerspec.QCConfig{
-						Sandbox:              baseSandboxRef("qc.host"),
 						Criteria:             tc.criteria,
 						MaxQCRounds:          1,
 						MaxGatekeeperReworks: 0,
@@ -727,7 +709,6 @@ func TestWorkerRunnerHostQCGatekeeperTamperPrecedesGatekeeperOutcome(t *testing.
 					},
 					Fallbacks: fallbacks,
 					QC: &workerspec.QCConfig{
-						Sandbox:                 baseSandboxRef("qc.host"),
 						Criteria:                cty.MapVal(map[string]cty.Value{"c": cty.StringVal("ok")}),
 						MaxQCRounds:             1,
 						MaxGatekeeperReworks:    tc.reworks,

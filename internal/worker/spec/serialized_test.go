@@ -493,3 +493,20 @@ serialized_worker "implement" {
 	require.Equal(t, "implement", again.Name)
 	require.Equal(t, "one", again.Items[0].Name)
 }
+
+func TestSerializedWorkerQCRejectsSandbox(t *testing.T) {
+	src := fmt.Sprintf(`
+serialized_worker "implement" {
+  upstream = source.repo
+  workers = [
+    %s,
+  ]
+}
+`, serializedWorkerElement("slice-2", `qc = {
+        sandbox  = sandbox.go_env
+        criteria = { a = "b" }
+      }`))
+
+	_, err := decodeSerializedWorkerHCL(t, src, nil)
+	require.ErrorContains(t, err, `unsupported argument "sandbox" in qc block`)
+}

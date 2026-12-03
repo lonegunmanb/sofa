@@ -135,13 +135,9 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
+	// QC and Gatekeeper always run with the owning worker's sandbox config; the qc block has no
+	// sandbox dimension to override.
 	qcSandbox := workSandbox
-	if req.Worker.QC != nil && workerspec.BlockAddress(req.Worker.QC.Sandbox) != "" {
-		qcSandbox, err = lookupSandbox(req.Sandboxes, req.Worker.QC.Sandbox, "qc sandbox")
-		if err != nil {
-			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
-		}
-	}
 	workHarness, err := lookupHarness(req.Harnesses, req.Worker.Harness, "worker harness")
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
@@ -156,9 +152,9 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	}
 
 	workIsHost := sandboxspec.HostRuntime == workSandbox.Runtime
-	qcIsHost := sandboxspec.HostRuntime == qcSandbox.Runtime
+	qcIsHost := workIsHost
 	var hostGit hostWorkspaceGit
-	if workIsHost || qcIsHost {
+	if workIsHost {
 		hg, hostErr := hostWorkspaceGitFor(r.deps.GitAdapter)
 		if hostErr != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: hostErr.Error()}, hostErr
@@ -170,7 +166,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	// container_nesting requires a privileged nested engine inside the Work sandbox, so the work
 	// directory it sees is corruptible. Every verdict below is therefore taken against the
 	// host-only trusted repo instead (see nesting_workspace.go).
-	nestingActive := workSandbox.ContainerNesting != nil || qcSandbox.ContainerNesting != nil
+	nestingActive := workSandbox.ContainerNesting != nil
 	workStoreVolume := ""
 	if workSandbox.ContainerNesting != nil {
 		volumeMgr, ok := r.sandboxEngine().(sandboxruntime.VolumeManager)
@@ -207,10 +203,11 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		}()
 	}
 
-	workPlatform, qcPlatform, err := r.resolvePhasePlatforms(ctx, req, workIsHost, qcIsHost)
+	workPlatform, err := r.resolvePhasePlatforms(ctx, req, workIsHost)
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
+	qcPlatform := workPlatform
 
 	// Step 1: Prepare isolated host working directory and clean up unconditionally on return.
 	baseTempRoot := strings.TrimSpace(req.TempRoot)
@@ -1843,30 +1840,14 @@ func (r *WorkerRunner) resolveTargetPlatform(ctx context.Context, req NodeExecut
 	return harnessinstaller.Platform{OS: "linux", Arch: "amd64"}, nil
 }
 
-// resolvePhasePlatforms computes the target platform for the Work and QC phases independently so a
-// node may mix a host phase with a container phase.
-func (r *WorkerRunner) resolvePhasePlatforms(ctx context.Context, req NodeExecutionRequest, workIsHost, qcIsHost bool) (harnessinstaller.Platform, harnessinstaller.Platform, error) {
-	if !workIsHost && !qcIsHost {
-		p, err := r.resolveTargetPlatform(ctx, req)
-		return p, p, err
-	}
-	hostPlat, err := hostPlatform()
-	if err != nil {
-		return harnessinstaller.Platform{}, harnessinstaller.Platform{}, err
-	}
-	workPlat := hostPlat
-	qcPlat := hostPlat
+// resolvePhasePlatforms returns the target platform shared by the Work and QC phases. Both phases
+// always run in the owning worker's sandbox, so a node can never mix a host phase with a container
+// phase.
+func (r *WorkerRunner) resolvePhasePlatforms(ctx context.Context, req NodeExecutionRequest, workIsHost bool) (harnessinstaller.Platform, error) {
 	if !workIsHost {
-		if workPlat, err = r.resolveTargetPlatform(ctx, req); err != nil {
-			return harnessinstaller.Platform{}, harnessinstaller.Platform{}, err
-		}
+		return r.resolveTargetPlatform(ctx, req)
 	}
-	if !qcIsHost {
-		if qcPlat, err = r.resolveTargetPlatform(ctx, req); err != nil {
-			return harnessinstaller.Platform{}, harnessinstaller.Platform{}, err
-		}
-	}
-	return workPlat, qcPlat, nil
+	return hostPlatform()
 }
 
 // rollbackUnauthorizedState is the single recovery routine shared by the Work error and escalation

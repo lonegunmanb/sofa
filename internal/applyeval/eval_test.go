@@ -1334,11 +1334,6 @@ sandbox "go_env" {
   image   = "golang:1.27"
 }
 
-sandbox "qc_env" {
-  runtime = "podman"
-  image   = "alpine:latest"
-}
-
 harness "copilot" {}
 
 go_tool "discover_checks" {
@@ -1363,7 +1358,7 @@ worker "discover" {
   system_prompt     = "Discover checks"
   terminate_tool_id = go_tool.discover_checks.id
   qc {
-    sandbox                = sandbox.qc_env
+    profile                = "opus-audit"
     max_gatekeeper_reworks = 0
     max_qc_negotiation_rounds = 11
     gatekeeper "lint" {
@@ -1386,7 +1381,6 @@ dynamic_worker "verify" {
       system_prompt = "Verify ${check_key}"
 
       qc = {
-        sandbox                = sandbox.qc_env
         max_gatekeeper_reworks = 4
         max_qc_negotiation_rounds = 0
         gatekeepers = [
@@ -1428,7 +1422,9 @@ dynamic_worker "verify" {
 	discoverCfg, err := applyeval.EvalReadyWorker(ctx, nodeByAddress(t, planned, "worker.discover"), applyeval.WithPlan(planned))
 	require.NoError(t, err)
 	require.NotNil(t, discoverCfg.QC)
-	assert.Equal(t, "sandbox.qc_env", discoverCfg.QC.Sandbox.GetAttr("address").AsString())
+	assert.Equal(t, "sandbox.go_env", workerspec.BlockAddress(discoverCfg.Sandbox),
+		"qc has no sandbox dimension: it always runs in the owning worker sandbox")
+	assert.Equal(t, "opus-audit", discoverCfg.QC.Profile)
 	assert.Equal(t, 0, discoverCfg.QC.MaxGatekeeperReworks)
 	assert.True(t, discoverCfg.QC.MaxGatekeeperReworksSet)
 	assert.Equal(t, 11, discoverCfg.QC.MaxQCNegotiationRounds)
@@ -1445,7 +1441,7 @@ dynamic_worker "verify" {
 
 	authCfg := items[0].Config
 	require.NotNil(t, authCfg.QC)
-	assert.Equal(t, "sandbox.qc_env", authCfg.QC.Sandbox.GetAttr("address").AsString())
+	assert.Equal(t, "sandbox.go_env", workerspec.BlockAddress(authCfg.Sandbox))
 	assert.Equal(t, 4, authCfg.QC.MaxGatekeeperReworks)
 	assert.True(t, authCfg.QC.MaxGatekeeperReworksSet)
 	assert.Equal(t, 0, authCfg.QC.MaxQCNegotiationRounds)
@@ -1608,6 +1604,57 @@ worker "implement" {
 	require.NoError(t, err)
 	require.NotNil(t, cfg.QC)
 	require.Equal(t, workerspec.DefaultMaxQCNegotiationRounds, cfg.QC.MaxQCNegotiationRounds)
+}
+
+func TestQCLegacyPlanSandboxKeyIsIgnored(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "golang:1.27"
+}
+harness "copilot" {}
+worker "implement" {
+  upstream      = source.project
+  sandbox       = sandbox.go_env
+  harness       = harness.copilot
+  model         = "gpt-5"
+  system_prompt = "Implement"
+  qc {
+    profile  = "opus-audit"
+    criteria = { quality = "ok" }
+  }
+}
+`)
+	exported := compileTestPlan(t, rootDir)
+	node := nodeByAddress(t, exported, "worker.implement")
+	configMap := node.Config.AsValueMap()
+	qcMap := configMap["qc"].AsValueMap()
+	require.NotContains(t, qcMap, "sandbox")
+	// A legacy .sofaplan may still carry the removed key; apply must decode it cleanly and
+	// must never treat it as a QC sandbox.
+	qcMap["sandbox"] = cty.NullVal(cty.EmptyObject)
+	configMap["qc"] = cty.ObjectVal(qcMap)
+	node.Config = cty.ObjectVal(configMap)
+
+	state := applyeval.RuntimeState{
+		Sources: map[string]applyeval.SourceRuntimeState{
+			"source.project": {CommitSHA: "1111111111111111111111111111111111111111"},
+		},
+	}
+	ctx, err := applyeval.BuildEvalContext(exported, state)
+	require.NoError(t, err)
+	cfg, err := applyeval.EvalReadyWorker(ctx, node, applyeval.WithPlan(exported))
+	require.NoError(t, err)
+	require.NotNil(t, cfg.QC)
+	require.Equal(t, "opus-audit", cfg.QC.Profile)
+	require.Equal(t, "sandbox.go_env", workerspec.BlockAddress(cfg.Sandbox))
 }
 
 func TestApplyEvalPreservesNormalizedExternalSkillDirectoriesAcrossDeferredEval(t *testing.T) {

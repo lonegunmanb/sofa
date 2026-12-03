@@ -23,10 +23,9 @@ type EffectiveSessionSettings struct {
 	Harness string
 	// HarnessOverridden reports whether the qc block supplied its own harness reference.
 	HarnessOverridden bool
-	// Sandbox is the effective sandbox block address.
+	// Sandbox is the effective sandbox block address. QC and Gatekeeper always run with the
+	// owning worker's sandbox, so this is never overridden by the qc block.
 	Sandbox string
-	// SandboxOverridden reports whether the qc block supplied its own sandbox reference.
-	SandboxOverridden bool
 }
 
 // EffectiveQCSettings resolves the QC session settings for worker. When worker.QC is nil the
@@ -61,10 +60,6 @@ func EffectiveQCSettings(worker Config) EffectiveSessionSettings {
 	if addr := BlockAddress(qc.Harness); addr != "" {
 		effective.Harness = addr
 		effective.HarnessOverridden = true
-	}
-	if addr := BlockAddress(qc.Sandbox); addr != "" {
-		effective.Sandbox = addr
-		effective.SandboxOverridden = true
 	}
 	return effective
 }

@@ -78,7 +78,6 @@ func TestGetState_QCSessionInheritsAndOverrides(t *testing.T) {
 			Profile:       "",
 			ModelProvider: cty.NullVal(cty.EmptyObject),
 			Harness:       refVal("harness", "antigravity"),
-			Sandbox:       refVal("sandbox", "qc"),
 			MaxQCRounds:   4,
 			Criteria:      cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
 		},
@@ -95,7 +94,7 @@ func TestGetState_QCSessionInheritsAndOverrides(t *testing.T) {
 	assert.Equal(t, "high", state.QCSession.ReasoningEffort, "blank qc reasoning_effort inherits the worker effort")
 	assert.Equal(t, "model_provider.openai", state.QCSession.ModelProvider, "unset qc model_provider inherits the worker provider")
 	assert.Equal(t, "harness.antigravity", state.QCSession.Harness)
-	assert.Equal(t, "sandbox.qc", state.QCSession.Sandbox)
+	assert.Equal(t, "sandbox.work", state.QCSession.Sandbox, "qc has no sandbox dimension: it runs in the owning worker sandbox")
 	assert.Equal(t, 4, state.QCSession.MaxQCRounds)
 }
 
@@ -114,7 +113,6 @@ func TestGetState_QCSessionExplicitNullProviderClearsInheritance(t *testing.T) {
 			ModelProviderSet: true,
 			ModelProvider:    cty.NullVal(cty.EmptyObject),
 			Harness:          cty.NullVal(cty.EmptyObject),
-			Sandbox:          cty.NullVal(cty.EmptyObject),
 			MaxQCRounds:      2,
 			Criteria:         cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
 		},

@@ -785,7 +785,6 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 			},
 			QC: &workerspec.QCConfig{
 				Criteria:         cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
-				Sandbox:          baseSandboxRef("qc"),
 				Harness:          baseHarnessRef("antigravity"),
 				ModelProviderSet: true, // explicit model_provider = null overrides worker's openai provider
 				ModelProvider:    cty.NullVal(cty.EmptyObject),
@@ -831,7 +830,7 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 			assert.True(t, req.MountLayout.ReadOnlyWorkspace)
 			assert.True(t, req.MountLayout.ReadOnlyArtifacts)
 			assert.Nil(t, req.MountLayout.WritablePaths)
-			assert.Equal(t, "alpine:latest", req.Sandbox.Image)
+			assert.Equal(t, "golang:1.27", req.Sandbox.Image)
 			assert.Equal(t, "antigravity", req.Harness.Name)
 			assert.Equal(t, "/.sofa/harness/sofa-harness-antigravity", req.MountLayout.Entrypoint)
 		}
@@ -1052,14 +1051,6 @@ func TestWorkerRunnerInjectsContainerNestingIntoWorkAndQCPrompts(t *testing.T) {
 		StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
 	}
 	sandboxes["sandbox.work"] = workSandbox
-	qcSandbox := sandboxes["sandbox.qc"]
-	qcSandbox.ContainerNesting = &sandboxspec.ContainerNestingSpec{
-		Runtime:        "docker",
-		Image:          sandboxspec.DefaultNestedDockerImage,
-		Privileged:     true,
-		StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
-	}
-	sandboxes["sandbox.qc"] = qcSandbox
 
 	outcome, err := r.Run(ctx, runner.NodeExecutionRequest{
 		RunID: "run-nesting", NodeAddr: "worker.impl", Epoch: 1,
@@ -1073,7 +1064,6 @@ func TestWorkerRunnerInjectsContainerNestingIntoWorkAndQCPrompts(t *testing.T) {
 				"summary": {Name: "summary", Type: "file", Path: "summary.md", Required: true},
 			},
 			QC: &workerspec.QCConfig{
-				Sandbox:     baseSandboxRef("qc"),
 				Criteria:    cty.MapVal(map[string]cty.Value{"c": cty.StringVal("ok")}),
 				MaxQCRounds: 1,
 			},
@@ -1088,9 +1078,10 @@ func TestWorkerRunnerInjectsContainerNestingIntoWorkAndQCPrompts(t *testing.T) {
 	assert.Contains(t, workPrompt, "`"+sandboxruntime.DefaultContainerWorkingDir+"` and `/tmp` are shared with the nested engine")
 
 	assert.Contains(t, qcPrompt, "## Read-Only Audit Environment")
+	// QC shares the owning worker sandbox, so the audit prompt carries the same nesting guidance.
 	assert.Contains(t, qcPrompt, "### Nested Container Engine (container_nesting)")
+	assert.Contains(t, qcPrompt, "CONTAINER_HOST=unix:///.sofa/engine/engine.sock")
 	assert.Contains(t, qcPrompt, "DOCKER_HOST=unix:///.sofa/engine/engine.sock")
-	assert.NotContains(t, qcPrompt, "CONTAINER_HOST")
 }
 
 func TestWorkerRunnerInjectsStagedNodeImportsIntoWorkPrompt(t *testing.T) {
@@ -2163,7 +2154,7 @@ func TestExecuteMergeCandidateTier1(t *testing.T) {
 func TestWorkerRunnerQCNestedGatekeeperBehavior(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("gatekeeper runs in qc.sandbox (fallback work sandbox), skips LLM QC on failure, and reruns after QC revise", func(t *testing.T) {
+	t.Run("gatekeeper runs in the worker sandbox, skips LLM QC on failure, and reruns after QC revise", func(t *testing.T) {
 		blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
 		require.NoError(t, err)
 		cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
@@ -2235,7 +2226,6 @@ func TestWorkerRunnerQCNestedGatekeeperBehavior(t *testing.T) {
 				Sandbox: baseSandboxRef("work"), Harness: baseHarnessRef("copilot"),
 				Model: "gpt-5", SystemPrompt: cty.StringVal("sys"), Prompt: cty.StringVal("go"),
 				QC: &workerspec.QCConfig{
-					Sandbox:                 baseSandboxRef("qc"),
 					Criteria:                cty.MapVal(map[string]cty.Value{"c": cty.StringVal("ok")}),
 					MaxQCRounds:             2,
 					MaxGatekeeperReworks:    2,
@@ -2255,7 +2245,7 @@ func TestWorkerRunnerQCNestedGatekeeperBehavior(t *testing.T) {
 		}, timeline)
 		require.Len(t, gkEngine.calls, 3)
 		for _, call := range gkEngine.calls {
-			assert.Equal(t, "alpine:latest", call.Sandbox.Image, "gatekeeper must run in qc.sandbox")
+			assert.Equal(t, "golang:1.27", call.Sandbox.Image, "gatekeeper must run in the owning worker sandbox")
 		}
 	})
 
@@ -2304,7 +2294,7 @@ func TestWorkerRunnerQCNestedGatekeeperBehavior(t *testing.T) {
 		require.Equal(t, runner.StatusSucceeded, out.Status)
 		require.Equal(t, []string{"launch:work", "close:work", "gatekeeper"}, timeline)
 		require.Len(t, gkEngine.calls, 1)
-		assert.Equal(t, "golang:1.27", gkEngine.calls[0].Sandbox.Image, "gatekeeper falls back to worker sandbox when qc.sandbox omitted")
+		assert.Equal(t, "golang:1.27", gkEngine.calls[0].Sandbox.Image, "gatekeeper always runs in the owning worker sandbox")
 		snap, err := cp.LoadQCLedgerSnapshot(ctx)
 		require.NoError(t, err)
 		require.Empty(t, snap, "gatekeeper-only qc must not persist any QC ledger")

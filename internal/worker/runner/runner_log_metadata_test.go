@@ -139,7 +139,6 @@ func TestWorkerRunnerTagsWorkerQCRoundsModelsAndGatekeeperEvents(t *testing.T) {
 			},
 			QC: &workerspec.QCConfig{
 				Criteria:    cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
-				Sandbox:     baseSandboxRef("qc"),
 				Harness:     baseHarnessRef("antigravity"),
 				MaxQCRounds: 1,
 				Gatekeepers: []workerspec.GatekeeperConfig{
@@ -321,7 +320,6 @@ func TestWorkerRunnerAttributesReworkRoundsAndExplicitQCModel(t *testing.T) {
 			},
 			QC: &workerspec.QCConfig{
 				Criteria:    cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
-				Sandbox:     baseSandboxRef("qc"),
 				Harness:     baseHarnessRef("antigravity"),
 				Model:       "qc-explicit",
 				MaxQCRounds: 2,
@@ -458,7 +456,6 @@ func TestWorkerRunnerEmitsGatekeeperFailureLifecycle(t *testing.T) {
 				},
 				QC: &workerspec.QCConfig{
 					Criteria:                cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
-					Sandbox:                 baseSandboxRef("qc"),
 					Harness:                 baseHarnessRef("antigravity"),
 					MaxQCRounds:             1,
 					MaxGatekeeperReworks:    0,

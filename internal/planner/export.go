@@ -814,10 +814,6 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 		if criteria == cty.NilVal {
 			criteria = cty.MapValEmpty(cty.String)
 		}
-		qcS := cfg.QC.Sandbox
-		if qcS == cty.NilVal {
-			qcS = cty.NullVal(cty.EmptyObject)
-		}
 		qcH := cfg.QC.Harness
 		if qcH == cty.NilVal {
 			qcH = cty.NullVal(cty.EmptyObject)
@@ -828,7 +824,6 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 		}
 		qcVal = cty.ObjectVal(map[string]cty.Value{
 			"criteria":                   criteria,
-			"sandbox":                    qcS,
 			"harness":                    qcH,
 			"model_provider":             qcMP,
 			"model_provider_set":         cty.BoolVal(cfg.QC.ModelProviderSet),

@@ -1302,7 +1302,6 @@ podman run --rm -v /workspace:/app:ro ` + nestingE2ENestedImage + ` sh -c 'git -
 				"report": {Name: "report", Type: "file", Path: "report.json", Description: "report", Required: true, NonEmpty: true},
 			},
 			QC: &workerspec.QCConfig{
-				Sandbox:     baseSandboxRef("qc"),
 				Harness:     baseHarnessRef("scripted"),
 				Criteria:    cty.MapVal(map[string]cty.Value{"feature_content": cty.StringVal("feature.txt must match")}),
 				Model:       "qc-model",

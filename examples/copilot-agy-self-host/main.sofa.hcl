@@ -8,10 +8,6 @@ sandbox "go_dev" {
   runtime = "host"
 }
 
-sandbox "qc_audit" {
-  runtime = "host"
-}
-
 harness "copilot" {
   env_refs = merge(
     var.copilot_github_token_ref != null ? {
@@ -241,7 +237,6 @@ serialized_worker "implement_slices" {
       }
 
       qc = {
-        sandbox          = sandbox.qc_audit
         harness          = harness.agy
         model_provider   = null
         model            = var.qc_model

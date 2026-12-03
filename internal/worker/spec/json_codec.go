@@ -134,10 +134,6 @@ func (q QCConfig) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	sb, err := encodeCtyValue(q.Sandbox)
-	if err != nil {
-		return nil, err
-	}
 	har, err := encodeCtyValue(q.Harness)
 	if err != nil {
 		return nil, err
@@ -149,13 +145,11 @@ func (q QCConfig) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		alias
 		Criteria      *wireCtyValue `json:"Criteria,omitempty"`
-		Sandbox       *wireCtyValue `json:"Sandbox,omitempty"`
 		Harness       *wireCtyValue `json:"Harness,omitempty"`
 		ModelProvider *wireCtyValue `json:"ModelProvider,omitempty"`
 	}{
 		alias:         alias(q),
 		Criteria:      crit,
-		Sandbox:       sb,
 		Harness:       har,
 		ModelProvider: mp,
 	})
@@ -167,7 +161,6 @@ func (q *QCConfig) UnmarshalJSON(data []byte) error {
 	var wire struct {
 		alias
 		Criteria      *wireCtyValue `json:"Criteria,omitempty"`
-		Sandbox       *wireCtyValue `json:"Sandbox,omitempty"`
 		Harness       *wireCtyValue `json:"Harness,omitempty"`
 		ModelProvider *wireCtyValue `json:"ModelProvider,omitempty"`
 	}
@@ -177,9 +170,6 @@ func (q *QCConfig) UnmarshalJSON(data []byte) error {
 	*q = QCConfig(wire.alias)
 	var err error
 	if q.Criteria, err = decodeCtyValue(wire.Criteria); err != nil {
-		return err
-	}
-	if q.Sandbox, err = decodeCtyValue(wire.Sandbox); err != nil {
 		return err
 	}
 	if q.Harness, err = decodeCtyValue(wire.Harness); err != nil {
