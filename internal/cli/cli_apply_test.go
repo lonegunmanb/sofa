@@ -547,17 +547,35 @@ func TestOpsAndDecisionsRespondAutoPopulatesCardMetadata(t *testing.T) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"decisions": []node.DecisionCard{
 					{
-						CardID:      "dec-approve-1",
-						RunID:       "run-1",
-						NodeAddr:    "worker.build",
-						Kind:        node.DecisionKindHumanApproval,
-						Status:      node.DecisionStatusPending,
+						CardID:   "dec-trap-1",
+						RunID:    "run-1",
+						NodeAddr: "worker.build",
+						Kind:     node.DecisionKindTrapHuman,
+						Status:   node.DecisionStatusPending,
+						Question: "Ship this change?",
+						Context:  "The agent finished the implement node.",
+						TrapType: "human",
+						TrapName: "approval",
+						TrapOptions: []node.TrapOption{
+							{ID: "approve", Label: "Approve"},
+							{ID: "rework", Label: "Rework", RequireFeedback: true},
+						},
 						CommitSHA:   "0123456789abcdef0123456789abcdef01234567",
 						ArtifactIDs: []string{"art-1", "art-2"},
 					},
+					{
+						CardID:   "dec-trap-pr-1",
+						RunID:    "run-1",
+						NodeAddr: "worker.build",
+						Kind:     node.DecisionKindTrapPRClosed,
+						Status:   node.DecisionStatusPending,
+						Context:  "PR #42 was closed without merge.",
+						TrapType: "github_pr",
+						TrapName: "ship",
+					},
 				},
 			})
-		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/decisions/dec-approve-1/respond":
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api/v1/decisions/") && strings.HasSuffix(r.URL.Path, "/respond"):
 			var body map[string]any
 			require.NoError(t, json.NewDecoder(r.Body).Decode(&body))
 			mu.Lock()
@@ -604,16 +622,22 @@ func TestOpsAndDecisionsRespondAutoPopulatesCardMetadata(t *testing.T) {
 
 	outBuf.Reset()
 	require.Equal(t, cli.ExitSuccess, cli.Run(t.Context(), []string{"decisions", "list"}, strings.NewReader(""), &outBuf, &errBuf, opts), errBuf.String())
-	assert.Contains(t, outBuf.String(), "dec-approve-1")
+	assert.Contains(t, outBuf.String(), "dec-trap-1")
+	assert.Contains(t, outBuf.String(), "trap=human.approval")
+	assert.Contains(t, outBuf.String(), "dec-trap-pr-1")
 
 	outBuf.Reset()
-	require.Equal(t, cli.ExitSuccess, cli.Run(t.Context(), []string{"decisions", "respond", "dec-approve-1", "--approve", "--comment", "looks good"}, strings.NewReader(""), &outBuf, &errBuf, opts), errBuf.String())
-	assert.Equal(t, "run-1", gotRespondBody["run_id"])
-	assert.Equal(t, "worker.build", gotRespondBody["node_addr"])
-	assert.Equal(t, true, gotRespondBody["approved"])
-	assert.Equal(t, "0123456789abcdef0123456789abcdef01234567", gotRespondBody["commit_sha"])
-	assert.Equal(t, []any{"art-1", "art-2"}, gotRespondBody["artifact_ids"])
-	assert.Equal(t, "looks good", gotRespondBody["answer_text"])
+	require.Equal(t, cli.ExitSuccess, cli.Run(t.Context(), []string{"decisions", "respond", "dec-trap-1", "--choice", "approve", "--comment", "looks good"}, strings.NewReader(""), &outBuf, &errBuf, opts), errBuf.String())
+	mu.Lock()
+	body := gotRespondBody
+	mu.Unlock()
+	assert.Equal(t, "run-1", body["run_id"])
+	assert.Equal(t, "worker.build", body["node_addr"])
+	assert.Equal(t, "approve", body["selected_option"])
+	assert.Equal(t, "looks good", body["answer_text"])
+	for _, legacy := range []string{"approved", "returned_upstream", "return_fallback", "commit_sha", "artifact_ids"} {
+		assert.NotContains(t, body, legacy)
+	}
 
 	require.Equal(t, cli.ExitSuccess, cli.Run(t.Context(), []string{"delete", "run-1"}, strings.NewReader(""), &outBuf, &errBuf, opts), errBuf.String())
 	assert.True(t, gotDeleteCalled)
@@ -721,4 +745,145 @@ worker "build" {
 	extracted, err := os.ReadFile(filepath.Join(loaded.ExtractDir, filepath.FromSlash(dirs[0]), "shared", "SKILL.md"))
 	require.NoError(t, err)
 	assert.Equal(t, "# Shared\n", string(extracted))
+}
+
+func TestDecisionsRespondValidatesTrapCardsClientSide(t *testing.T) {
+	t.Parallel()
+
+	var (
+		mu        sync.Mutex
+		responded []map[string]any
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/decisions":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"decisions": []node.DecisionCard{
+					{
+						CardID:   "dec-trap-human",
+						RunID:    "run-1",
+						NodeAddr: "worker.build",
+						Kind:     node.DecisionKindTrapHuman,
+						Status:   node.DecisionStatusPending,
+						TrapType: "human",
+						TrapName: "approval",
+						TrapOptions: []node.TrapOption{
+							{ID: "approve", Label: "Approve"},
+							{ID: "rework", Label: "Rework", RequireFeedback: true},
+						},
+					},
+					{
+						CardID:   "dec-trap-pr",
+						RunID:    "run-1",
+						NodeAddr: "worker.build",
+						Kind:     node.DecisionKindTrapPRClosed,
+						Status:   node.DecisionStatusPending,
+						Options:  []string{"continue_rework", "abort_run"},
+					},
+				},
+			})
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/respond"):
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			mu.Lock()
+			responded = append(responded, body)
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(node.SubmitDecisionResp{Accepted: true, Status: node.StatusSucceeded})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	opts := cli.Options{
+		WorkingDir: t.TempDir(),
+		LookupEnv:  mapLookupEnv(map[string]string{"SOFA_SERVER_ADDR": srv.URL}),
+	}
+	var outBuf, errBuf bytes.Buffer
+
+	// require_feedback option without --comment is a client-side usage error.
+	outBuf.Reset()
+	errBuf.Reset()
+	code := cli.Run(t.Context(), []string{"decisions", "respond", "dec-trap-human", "--choice", "rework"}, strings.NewReader(""), &outBuf, &errBuf, opts)
+	require.Equal(t, cli.ExitUsage, code, errBuf.String())
+	assert.Contains(t, strings.ToLower(errBuf.String()), "feedback")
+	mu.Lock()
+	assert.Empty(t, responded, "no request may be sent when client-side validation fails")
+	mu.Unlock()
+
+	// Unknown option IDs are rejected and the valid IDs are listed.
+	outBuf.Reset()
+	errBuf.Reset()
+	code = cli.Run(t.Context(), []string{"decisions", "respond", "dec-trap-human", "--choice", "nope"}, strings.NewReader(""), &outBuf, &errBuf, opts)
+	require.Equal(t, cli.ExitUsage, code, errBuf.String())
+	assert.Contains(t, errBuf.String(), "approve")
+	assert.Contains(t, errBuf.String(), "rework")
+
+	// trap_human requires --choice at all.
+	outBuf.Reset()
+	errBuf.Reset()
+	code = cli.Run(t.Context(), []string{"decisions", "respond", "dec-trap-human", "--comment", "no choice"}, strings.NewReader(""), &outBuf, &errBuf, opts)
+	require.Equal(t, cli.ExitUsage, code, errBuf.String())
+
+	// Valid trap_human answer is submitted with selected_option/answer_text only.
+	outBuf.Reset()
+	errBuf.Reset()
+	code = cli.Run(t.Context(), []string{"decisions", "respond", "dec-trap-human", "--choice", "rework", "--comment", "needs tests"}, strings.NewReader(""), &outBuf, &errBuf, opts)
+	require.Equal(t, cli.ExitSuccess, code, errBuf.String())
+	mu.Lock()
+	require.Len(t, responded, 1)
+	humanBody := responded[0]
+	mu.Unlock()
+	assert.Equal(t, "rework", humanBody["selected_option"])
+	assert.Equal(t, "needs tests", humanBody["answer_text"])
+
+	// Invalid trap_pr_closed choice is rejected client-side.
+	outBuf.Reset()
+	errBuf.Reset()
+	code = cli.Run(t.Context(), []string{"decisions", "respond", "dec-trap-pr", "--choice", "approve"}, strings.NewReader(""), &outBuf, &errBuf, opts)
+	require.Equal(t, cli.ExitUsage, code, errBuf.String())
+	assert.Contains(t, errBuf.String(), "continue_rework")
+	assert.Contains(t, errBuf.String(), "abort_run")
+
+	// continue_rework and abort_run are both accepted.
+	for _, choice := range []string{"continue_rework", "abort_run"} {
+		outBuf.Reset()
+		errBuf.Reset()
+		code = cli.Run(t.Context(), []string{"decisions", "respond", "dec-trap-pr", "--choice", choice, "--comment", "closing"}, strings.NewReader(""), &outBuf, &errBuf, opts)
+		require.Equal(t, cli.ExitSuccess, code, errBuf.String())
+	}
+	mu.Lock()
+	require.Len(t, responded, 3)
+	assert.Equal(t, "continue_rework", responded[1]["selected_option"])
+	assert.Equal(t, "abort_run", responded[2]["selected_option"])
+	mu.Unlock()
+}
+
+func TestDecisionsRespondRejectsLegacyApprovalFlags(t *testing.T) {
+	t.Parallel()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"decisions": []node.DecisionCard{}})
+	}))
+	defer srv.Close()
+
+	opts := cli.Options{
+		WorkingDir: t.TempDir(),
+		LookupEnv:  mapLookupEnv(map[string]string{"SOFA_SERVER_ADDR": srv.URL}),
+	}
+	for _, args := range [][]string{
+		{"decisions", "respond", "dec-1", "--approve"},
+		{"decisions", "respond", "dec-1", "--reject"},
+		{"decisions", "respond", "dec-1", "--return-fallback", "again"},
+		{"decisions", "respond", "dec-1", "--commit-sha", "0123456789abcdef0123456789abcdef01234567"},
+		{"decisions", "respond", "dec-1", "--artifact-id", "art-1"},
+	} {
+		var outBuf, errBuf bytes.Buffer
+		code := cli.Run(t.Context(), args, strings.NewReader(""), &outBuf, &errBuf, opts)
+		require.NotEqual(t, cli.ExitSuccess, code, "args %v must be rejected", args)
+		assert.Contains(t, strings.ToLower(errBuf.String()), "unknown flag", "args %v", args)
+	}
 }

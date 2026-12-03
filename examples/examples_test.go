@@ -67,7 +67,6 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 		CliFlagAssignedVariables: []golden.CliFlagAssignedVariables{
 			golden.NewCliFlagAssignedVariable("repo_url", strconv.Quote("https://github.com/lonegunmanb/sofa.git")),
 			golden.NewCliFlagAssignedVariable("slice_prompt", strconv.Quote("Implement Slice 033 with strict TDD.")),
-			golden.NewCliFlagAssignedVariable("human_approval", strconv.Quote("required")),
 		},
 	})
 	require.NoError(t, cfg.Init(loadedDir.Blocks))
@@ -107,7 +106,6 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	assert.Equal(t, "host", planCfg.Sandbox.GetAttr("runtime").AsString())
 	assert.Equal(t, "harness.copilot", planCfg.Harness.GetAttr("address").AsString())
 	assert.Equal(t, "model_provider.work", planCfg.ModelProvider.GetAttr("address").AsString())
-	assert.Equal(t, "optional", planCfg.HumanApproval)
 	assert.NotNil(t, planCfg.WritablePaths)
 	assert.Empty(t, planCfg.WritablePaths)
 	assert.Nil(t, planCfg.QC, "worker.plan_slices must not configure qc")
@@ -143,7 +141,6 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	assert.Equal(t, "sandbox.go_dev", workerCfg.Sandbox.GetAttr("address").AsString())
 	assert.Equal(t, "harness.copilot", workerCfg.Harness.GetAttr("address").AsString())
 	assert.Equal(t, "model_provider.work", workerCfg.ModelProvider.GetAttr("address").AsString())
-	assert.Equal(t, "required", workerCfg.HumanApproval)
 
 	summaryArt, ok := workerCfg.Artifacts["summary"]
 	require.True(t, ok, "artifact summary must be declared")

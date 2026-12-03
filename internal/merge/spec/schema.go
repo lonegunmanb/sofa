@@ -34,14 +34,13 @@ type ModuleRegistry interface {
 
 var (
 	mergeAttributes = map[string]struct{}{
-		"upstream":       {},
-		"target_branch":  {},
-		"sources":        {},
-		"strategy":       {},
-		"max_reworks":    {},
-		"human_approval": {},
-		"sandbox":        {},
-		"after":          {},
+		"upstream":      {},
+		"target_branch": {},
+		"sources":       {},
+		"strategy":      {},
+		"max_reworks":   {},
+		"sandbox":       {},
+		"after":         {},
 	}
 	mergeNestedBlockTypes = map[string]struct{}{
 		"gatekeeper": {},
@@ -49,22 +48,21 @@ var (
 )
 
 type Config struct {
-	Name          string
-	Upstream      cty.Value
-	UpstreamExpr  string
-	UpstreamURL   string
-	UpstreamRef   string
-	UpstreamSHA   string
-	SourceURL     string
-	TargetBranch  *string
-	Sources       cty.Value
-	SourcesExpr   string
-	Strategy      string
-	MaxReworks    int
-	HumanApproval string
-	Sandbox       cty.Value
-	Gatekeepers   []workerspec.GatekeeperConfig
-	After         cty.Value
+	Name         string
+	Upstream     cty.Value
+	UpstreamExpr string
+	UpstreamURL  string
+	UpstreamRef  string
+	UpstreamSHA  string
+	SourceURL    string
+	TargetBranch *string
+	Sources      cty.Value
+	SourcesExpr  string
+	Strategy     string
+	MaxReworks   int
+	Sandbox      cty.Value
+	Gatekeepers  []workerspec.GatekeeperConfig
+	After        cty.Value
 }
 
 func (c Config) Clone() Config {
@@ -132,11 +130,10 @@ func (m *MergeBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) er
 
 	scope := fmt.Sprintf("merge %q", m.Name())
 	cfg := Config{
-		Name:          m.Name(),
-		Strategy:      "rebase",
-		MaxReworks:    2,
-		HumanApproval: "optional",
-		Sandbox:       cty.NullVal(cty.EmptyObject),
+		Name:       m.Name(),
+		Strategy:   "rebase",
+		MaxReworks: 2,
+		Sandbox:    cty.NullVal(cty.EmptyObject),
 	}
 
 	upstreamAttr, ok := expanded.Attributes()["upstream"]
@@ -186,17 +183,6 @@ func (m *MergeBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) er
 		return fmt.Errorf("%s max_reworks must be non-negative", scope)
 	}
 	cfg.MaxReworks = maxReworks
-
-	if approval, set, err := workerspec.OptionalKnownString(expanded, baseCtx, "human_approval", scope); err != nil {
-		return err
-	} else if set {
-		switch approval {
-		case "optional", "required", "disabled":
-			cfg.HumanApproval = approval
-		default:
-			return fmt.Errorf("%s human_approval must be optional, required, or disabled", scope)
-		}
-	}
 
 	gatekeeperNames := map[string]struct{}{}
 	for _, nested := range expanded.NestedBlocks() {

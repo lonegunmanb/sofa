@@ -24,17 +24,16 @@ import (
 
 // MaterializedMerge holds a resolved merge node configuration ready for MergeActor execution.
 type MaterializedMerge struct {
-	Name          string
-	Upstream      corespec.ResolvedUpstream
-	SourceURL     string
-	TargetBranch  *string
-	Sources       []string
-	SourcesKnown  bool
-	Strategy      string
-	MaxReworks    int
-	HumanApproval string
-	Sandbox       cty.Value
-	Gatekeepers   []workerspec.GatekeeperConfig
+	Name         string
+	Upstream     corespec.ResolvedUpstream
+	SourceURL    string
+	TargetBranch *string
+	Sources      []string
+	SourcesKnown bool
+	Strategy     string
+	MaxReworks   int
+	Sandbox      cty.Value
+	Gatekeepers  []workerspec.GatekeeperConfig
 }
 
 // BoundModule captures a validated child module with runtime inputs materialized into its Plan.
@@ -266,10 +265,6 @@ func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption)
 	if n, ok := readOptionalIntAttr(node.Config, "max_reworks"); ok {
 		maxReworks = n
 	}
-	humanApproval := readStringAttr(node.Config, "human_approval")
-	if humanApproval == "" {
-		humanApproval = "optional"
-	}
 	sandboxVal := attrOrNil(node.Config, "sandbox")
 	if sandboxVal == cty.NilVal {
 		sandboxVal = cty.NullVal(cty.EmptyObject)
@@ -285,17 +280,16 @@ func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption)
 	}
 
 	return MaterializedMerge{
-		Name:          name,
-		Upstream:      upstream,
-		SourceURL:     sourceURL,
-		TargetBranch:  targetBranch,
-		Sources:       sources,
-		SourcesKnown:  sourcesKnown,
-		Strategy:      strategy,
-		MaxReworks:    maxReworks,
-		HumanApproval: humanApproval,
-		Sandbox:       sandboxVal,
-		Gatekeepers:   gatekeepers,
+		Name:         name,
+		Upstream:     upstream,
+		SourceURL:    sourceURL,
+		TargetBranch: targetBranch,
+		Sources:      sources,
+		SourcesKnown: sourcesKnown,
+		Strategy:     strategy,
+		MaxReworks:   maxReworks,
+		Sandbox:      sandboxVal,
+		Gatekeepers:  gatekeepers,
 	}, nil
 }
 
@@ -852,7 +846,6 @@ func decodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Conf
 		SystemPrompt:        attrOrNil(val, "system_prompt"),
 		Prompt:              optionalPromptValue(attrOrNil(val, "prompt")),
 		WritablePaths:       readStringSliceAttr(val, "writable_paths"),
-		HumanApproval:       defaultNonEmpty(readStringAttr(val, "human_approval"), "optional"),
 		CheckpointRounds:    workerspec.DefaultCheckpointRounds,
 		CheckpointToolCalls: workerspec.DefaultCheckpointToolCalls,
 		CheckpointInterval:  workerspec.DefaultCheckpointInterval,
@@ -946,11 +939,6 @@ func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Conf
 		return workerspec.Config{}, err
 	} else if wp != nil {
 		cfg.WritablePaths = wp
-	}
-	if ha, set, err := optionalKnownStringVal(attrOrNil(val, "human_approval"), scope+" human_approval"); err != nil {
-		return workerspec.Config{}, err
-	} else if set {
-		cfg.HumanApproval = ha
 	}
 	if cr, set, err := optionalWholeIntVal(attrOrNil(val, "checkpoint_every_rounds"), scope+" checkpoint_every_rounds"); err != nil {
 		return workerspec.Config{}, err

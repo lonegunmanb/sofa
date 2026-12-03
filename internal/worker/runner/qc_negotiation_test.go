@@ -296,7 +296,6 @@ func runQCNegotiationScenario(
 			Model:         "gpt-5",
 			SystemPrompt:  cty.StringVal("Implement the frozen blueprint."),
 			Prompt:        cty.StringVal("Implement the feature."),
-			HumanApproval: "optional",
 			QC: &workerspec.QCConfig{
 				Criteria:               cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
 				Sandbox:                baseSandboxRef("qc"),

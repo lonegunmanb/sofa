@@ -156,7 +156,6 @@ type DecisionCardKind string
 const (
 	DecisionKindRequestDecision DecisionCardKind = "request_decision"
 	DecisionKindPauseForHuman   DecisionCardKind = "pause_for_human"
-	DecisionKindHumanApproval   DecisionCardKind = "human_approval"
 	// DecisionKindTrapHuman is raised by a `trap "human"` step on the host's `after` chain.
 	DecisionKindTrapHuman DecisionCardKind = "trap_human"
 	// DecisionKindTrapPRClosed is raised when a `trap "github_pr"` poll observes the PR closed
@@ -202,9 +201,6 @@ type DecisionCard struct {
 	ResultJSON        json.RawMessage              `json:"result_json,omitempty"`
 	SelectedOption    string                       `json:"selected_option,omitempty"`
 	AnswerText        string                       `json:"answer_text,omitempty"`
-	Approved          *bool                        `json:"approved,omitempty"`
-	ReturnedUpstream  bool                         `json:"returned_upstream,omitempty"`
-	ReturnFallback    string                       `json:"return_fallback,omitempty"`
 	InvalidatedReason string                       `json:"invalidated_reason,omitempty"`
 	CreatedAt         time.Time                    `json:"created_at"`
 	UpdatedAt         time.Time                    `json:"updated_at"`
@@ -479,15 +475,10 @@ type ReportNodeOutcomeResp struct {
 
 // SubmitDecisionReq submits an operator answer or version-bound approval for a DecisionCard.
 type SubmitDecisionReq struct {
-	CardID           string   `json:"card_id,omitempty"`
-	SelectedOption   string   `json:"selected_option,omitempty"`
-	AnswerText       string   `json:"answer_text,omitempty"`
-	Approved         *bool    `json:"approved,omitempty"`
-	ReturnedUpstream bool     `json:"returned_upstream,omitempty"`
-	ReturnFallback   string   `json:"return_fallback,omitempty"`
-	CommitSHA        string   `json:"commit_sha,omitempty"`
-	ArtifactIDs      []string `json:"artifact_ids,omitempty"`
-	RunPaused        bool     `json:"run_paused,omitempty"`
+	CardID         string `json:"card_id,omitempty"`
+	SelectedOption string `json:"selected_option,omitempty"`
+	AnswerText     string `json:"answer_text,omitempty"`
+	RunPaused      bool   `json:"run_paused,omitempty"`
 }
 
 // SubmitDecisionResp returns the updated DecisionCard and whether execution auto-resumed.
@@ -532,8 +523,6 @@ type GetNodeStateResp struct {
 	PendingInterjections []session.HumanInterjection   `json:"pending_interjections,omitempty"`
 	InterjectionLog      []InterjectionRecord          `json:"interjection_log,omitempty"`
 	DecisionCards        []DecisionCard                `json:"decision_cards,omitempty"`
-	PendingPublication   *runner.PendingPublication    `json:"pending_publication,omitempty"`
-	Approval             *runner.ApprovalRecord        `json:"approval,omitempty"`
 	Outcome              *runner.NodeOutcome           `json:"outcome,omitempty"`
 	AfterSteps           []AfterStepRecord             `json:"after_steps,omitempty"`
 }
@@ -681,26 +670,4 @@ type LoadQCLedgerSnapshotReq struct{}
 // LoadQCLedgerSnapshotResp returns the saved QC ledger snapshot bytes.
 type LoadQCLedgerSnapshotResp struct {
 	Snapshot []byte `json:"snapshot,omitempty"`
-}
-
-// SavePendingPublicationReq saves or clears version-bound pending publication state under epoch fencing.
-type SavePendingPublicationReq struct {
-	Epoch   uint64                     `json:"epoch"`
-	Pending *runner.PendingPublication `json:"pending,omitempty"`
-}
-
-// LoadPendingPublicationReq reads any saved PendingPublication.
-type LoadPendingPublicationReq struct{}
-
-// LoadPendingPublicationResp returns the persisted PendingPublication, if any.
-type LoadPendingPublicationResp struct {
-	Pending *runner.PendingPublication `json:"pending,omitempty"`
-}
-
-// GetApprovalReq reads any persisted human ApprovalRecord.
-type GetApprovalReq struct{}
-
-// GetApprovalResp returns the persisted ApprovalRecord, if any.
-type GetApprovalResp struct {
-	Approval *runner.ApprovalRecord `json:"approval,omitempty"`
 }

@@ -30,7 +30,7 @@ flowchart TB
 | :--- | :--- | :--- |
 | **`OperatorActor`** | 固定 `"global"` | 维护全量 `run_id` 索引摘要与冷启动恢复入口，不承担单 Run 的高频拓扑锁。 |
 | **`RunActor`** | `<run_id>` | 持有不可变 `.sofaplan` 引用、节点状态表、Run 级受管 Git 分支账本与临时 Artifact 账本；通过事件驱动毫秒级短调用与 Reminder 对账推进 DAG；负责 `dynamic_worker` 展开键列表的首次持久化固化。 |
-| **`NodeActor`** | `<run_id>/<canonical_node_addr>` | 静态 `worker` 及 `dynamic_worker` 动态展开出的**每一个子任务**各自对应一个独立 `NodeActor`；管理单调递增的 `epoch`、所属 `process_id`、结构化日记流、人工插话队列、检查点序列与 `human_approval` 版本绑定记录。 |
+| **`NodeActor`** | `<run_id>/<canonical_node_addr>` | 静态 `worker` 及 `dynamic_worker` 动态展开出的**每一个子任务**各自对应一个独立 `NodeActor`；管理单调递增的 `epoch`、所属 `process_id`、结构化日记流、人工插话队列、检查点序列，以及绑定当前最终 `(commit_sha, artifact_ids)` 的 trap 人工决策卡（`trap_human` / `trap_pr_closed`）。 |
 | **`MergeActor`** | `<sha256(repo_url + target_branch)>` | 维护持久化合并请求队列（绝不因正忙而阻塞调用方或丢弃请求）；按目标分支全局串行执行候选树 `rebase` + `gatekeeper` 重测。 |
 | **`ProcessRegistryActor`** | 固定 `"global"` | 登记工作进程每次启动生成的 `process_id`、Dapr App ID（`sofa-worker-<process_id>`）与三态健康状态（`HEALTHY` → `SUSPECT` → `DEAD`）。 |
 
@@ -91,7 +91,7 @@ flowchart TB
 - **防僵尸覆盖（Epoch-Scoped Checkpoint Branch）**：每个执行轮次使用带轮次后缀的独立远端分支（如 `sofa/ckpt/<run_id>/<node_key>/e<epoch>`），且必须**先在 `RunActor` 账本登记成功后再创建推送**（Run 结束或删除时连同所有历史轮次中间分支统一清理，仅保留 `source` 与匹配 `preserve` 的分支）。
 - **二阶段保存**：写日记记录当前 SHA → 若有未提交变更则提交并推送到当前 `e<epoch>` 分支 → 若产生了新 SHA 则在日记追加最终 SHA → 确认远端 `e<epoch>` 分支提交、Dapr 持久日记与 `BlobStore` 中非 Git 文件全部一致后，由 `NodeActor`（校验 `epoch` 未过期）标记该检查点完整。
 - **恢复对齐**：新轮次 `e<epoch+1>` 在新机器恢复时，沿检查点序列从新到旧核对日记记录的最终 SHA 与远端历史轮次分支提交，找到最近一个完全对齐的完整检查点，以其 SHA 为起点切出 `e<epoch+1>` 分支并加载日记流作为历史记忆继续执行。
-- **正式 `work_branch` 发布**：仅当 `gatekeeper`、`qc` 与 `human_approval`（若为 `"required"`，批准必须精确绑定当前最终 `(commit_sha, artifact_ids)`，任何后续改动自动使旧批准失效）全部通过，且经 `NodeActor` 核对当前 `epoch` 有效后，才创建/更新正式受管 `work_branch`。
+- **正式 `work_branch` 发布**：仅当 `gatekeeper` 与 `qc` 全部通过，且经 `NodeActor` 核对当前 `epoch` 有效后，才创建/更新正式受管 `work_branch`。人工评审不再参与发布门禁，而是作为节点成功之后 `after = [trap.human.<name>]` 的 trap 链路运行：决策卡精确绑定当轮的 `commit_sha` 与 `artifact_ids`，一旦节点产出变化，旧卡自动失效。
 
 ### 5.3 `ProcessRegistryActor` 进程存活三态
 - **`HEALTHY`**：定期收到工作进程心跳。

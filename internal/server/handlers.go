@@ -371,8 +371,6 @@ type NodeDetailResponse struct {
 	InterjectionLog      []node.InterjectionRecord     `json:"interjection_log,omitempty"`
 	DecisionCards        []node.DecisionCard           `json:"decision_cards,omitempty"`
 	Artifacts            []artifact.PublishedArtifact  `json:"artifacts,omitempty"`
-	PendingPublication   *runner.PendingPublication    `json:"pending_publication,omitempty"`
-	Approval             *runner.ApprovalRecord        `json:"approval,omitempty"`
 	Outcome              *runner.NodeOutcome           `json:"outcome,omitempty"`
 	AfterSteps           []AfterStepView               `json:"after_steps,omitempty"`
 }
@@ -1001,8 +999,6 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 			detail.PendingInterjections = ns.PendingInterjections
 			detail.InterjectionLog = ns.InterjectionLog
 			detail.DecisionCards = ns.DecisionCards
-			detail.PendingPublication = ns.PendingPublication
-			detail.Approval = ns.Approval
 			detail.Outcome = ns.Outcome
 			detail.WorkerSession = sessionDetailFromSummary(ns.WorkerSession)
 			detail.QCSession = sessionDetailFromSummary(ns.QCSession)
@@ -1180,15 +1176,10 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 	cardID := chi.URLParam(r, "id")
 	var body struct {
-		RunID            string   `json:"run_id,omitempty"`
-		NodeAddr         string   `json:"node_addr,omitempty"`
-		SelectedOption   string   `json:"selected_option,omitempty"`
-		AnswerText       string   `json:"answer_text,omitempty"`
-		Approved         *bool    `json:"approved,omitempty"`
-		ReturnedUpstream bool     `json:"returned_upstream,omitempty"`
-		ReturnFallback   string   `json:"return_fallback,omitempty"`
-		CommitSHA        string   `json:"commit_sha,omitempty"`
-		ArtifactIDs      []string `json:"artifact_ids,omitempty"`
+		RunID          string `json:"run_id,omitempty"`
+		NodeAddr       string `json:"node_addr,omitempty"`
+		SelectedOption string `json:"selected_option,omitempty"`
+		AnswerText     string `json:"answer_text,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
@@ -1217,15 +1208,10 @@ func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp, err := s.cfg.Backend.SubmitDecision(r.Context(), runID, nodeAddr, &node.SubmitDecisionReq{
-		CardID:           cardID,
-		SelectedOption:   body.SelectedOption,
-		AnswerText:       body.AnswerText,
-		Approved:         body.Approved,
-		ReturnedUpstream: body.ReturnedUpstream,
-		ReturnFallback:   body.ReturnFallback,
-		CommitSHA:        body.CommitSHA,
-		ArtifactIDs:      body.ArtifactIDs,
-		RunPaused:        runPaused,
+		CardID:         cardID,
+		SelectedOption: body.SelectedOption,
+		AnswerText:     body.AnswerText,
+		RunPaused:      runPaused,
 	})
 	if err != nil {
 		if errors.Is(err, node.ErrInvalidDecision) {

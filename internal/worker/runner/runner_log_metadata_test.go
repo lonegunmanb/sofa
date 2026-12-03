@@ -134,7 +134,6 @@ func TestWorkerRunnerTagsWorkerQCRoundsModelsAndGatekeeperEvents(t *testing.T) {
 			Profile:       "work-profile",
 			SystemPrompt:  cty.StringVal("sys"),
 			Prompt:        cty.StringVal("implement feature"),
-			HumanApproval: "optional",
 			Artifacts: map[string]workerspec.Artifact{
 				"report": {Name: "report", Type: "file", Path: "report.json", Description: "report", Required: true, NonEmpty: true},
 			},
@@ -317,7 +316,6 @@ func TestWorkerRunnerAttributesReworkRoundsAndExplicitQCModel(t *testing.T) {
 			Profile:       "work-profile",
 			SystemPrompt:  cty.StringVal("sys"),
 			Prompt:        cty.StringVal("implement feature"),
-			HumanApproval: "optional",
 			Artifacts: map[string]workerspec.Artifact{
 				"report": {Name: "report", Type: "file", Path: "report.json", Description: "report", Required: true, NonEmpty: true},
 			},
@@ -455,7 +453,6 @@ func TestWorkerRunnerEmitsGatekeeperFailureLifecycle(t *testing.T) {
 				Profile:       "work-profile",
 				SystemPrompt:  cty.StringVal("sys"),
 				Prompt:        cty.StringVal("implement feature"),
-				HumanApproval: "optional",
 				Artifacts: map[string]workerspec.Artifact{
 					"report": {Name: "report", Type: "file", Path: "report.json", Description: "report", Required: true, NonEmpty: true},
 				},

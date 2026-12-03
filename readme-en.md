@@ -177,7 +177,7 @@ dynamic_worker "verify_notifications" {
 
 ## Complete Copilot + Antigravity Self-Hosting Example
 
-The repository includes a complete, compilable self-hosting workflow at [`examples/copilot-agy-self-host`](./examples/copilot-agy-self-host). It combines Copilot implementation, deterministic gatekeeper checks, independent read-only Antigravity QC, and a required human approval.
+The repository includes a complete, compilable self-hosting workflow at [`examples/copilot-agy-self-host`](./examples/copilot-agy-self-host). It combines Copilot implementation, deterministic gatekeeper checks, and independent read-only Antigravity QC; human review, when needed, is expressed as an `after = [trap.human.<name>]` trap gate.
 
 ### `main.sofa.hcl`
 
@@ -216,7 +216,6 @@ worker "implement_slice" {
   harness        = harness.copilot
   model          = var.work_model
   writable_paths = var.writable_paths
-  human_approval = var.human_approval
 
   system_prompt = <<-EOT
     You are implementing a sofa engineering slice inside a sandboxed container.
@@ -336,17 +335,6 @@ variable "writable_paths" {
   validation {
     condition     = length(var.writable_paths) > 0
     error_message = "writable_paths must contain at least one path pattern."
-  }
-}
-
-variable "human_approval" {
-  type        = string
-  description = "Human approval gate policy after gatekeeper and QC pass (required or optional)."
-  default     = "required"
-
-  validation {
-    condition     = contains(["required", "optional"], var.human_approval)
-    error_message = "human_approval must be \"required\" or \"optional\"."
   }
 }
 ```

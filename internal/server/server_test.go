@@ -289,7 +289,6 @@ func (b *memBackend) SubmitDecision(_ context.Context, runID, nodeAddr string, r
 			n.DecisionCards[i].Status = node.DecisionStatusAnswered
 			n.DecisionCards[i].SelectedOption = req.SelectedOption
 			n.DecisionCards[i].AnswerText = req.AnswerText
-			n.DecisionCards[i].Approved = req.Approved
 			n.DecisionCards[i].AnsweredAt = &now
 			autoResumed := !req.RunPaused && !n.ManualPaused
 			if autoResumed {
@@ -1031,14 +1030,18 @@ func TestNodes_LogsRerunDiaryDecisionsAndConfigsCRUD(t *testing.T) {
 	assert.Equal(t, http.StatusOK, decListResp.StatusCode)
 	require.Len(t, decList.Decisions, 1)
 
-	respDecReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/decisions/card-1/respond", strings.NewReader(`{"selected_option":"postgres"}`))
+	respDecReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/decisions/card-1/respond", strings.NewReader(`{"run_id":"run-n1","node_addr":"`+dynAddr+`","selected_option":"postgres","answer_text":"use postgres 16"}`))
 	respDecReq.Header.Set("Authorization", "Bearer test-secret-token-123")
 	respDec, err := http.DefaultClient.Do(respDecReq)
 	require.NoError(t, err)
 	_ = respDec.Body.Close()
 	assert.Equal(t, http.StatusOK, respDec.StatusCode)
+	require.NotEmpty(t, backend.submitCalls)
+	submit := backend.submitCalls[len(backend.submitCalls)-1]
+	assert.Equal(t, "postgres", submit.SelectedOption)
+	assert.Equal(t, "use postgres 16", submit.AnswerText)
 
-	staleReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/decisions/card-stale/respond", strings.NewReader(`{"run_id":"run-n1","node_addr":"`+dynAddr+`","approved":true}`))
+	staleReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/decisions/card-stale/respond", strings.NewReader(`{"run_id":"run-n1","node_addr":"`+dynAddr+`","selected_option":"abort_run"}`))
 	staleReq.Header.Set("Authorization", "Bearer test-secret-token-123")
 	staleResp, err := http.DefaultClient.Do(staleReq)
 	require.NoError(t, err)

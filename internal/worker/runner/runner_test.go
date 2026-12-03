@@ -777,7 +777,6 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 			SystemPrompt:  cty.StringVal("sys"),
 			Prompt:        cty.StringVal("implement feature"),
 			WritablePaths: []string{"allowed/**"},
-			HumanApproval: "optional",
 			Imports: map[string]workerspec.ImportArtifact{
 				"bundle": {Name: "bundle", Path: "bundle", Desc: "Spec bundle"},
 			},
@@ -1251,14 +1250,14 @@ func TestWorkerRunnerUnauthorizedPathExhaustionHardRollback(t *testing.T) {
 	require.Equal(t, []git.ChangedPath{{Path: "allowed/ok.go"}}, fakeGit.statusPaths)
 }
 
-func TestWorkerRunnerHumanApprovalVersionBindingAndResume(t *testing.T) {
+func TestWorkerRunnerPublishesWithoutHumanApprovalGate(t *testing.T) {
 	ctx := context.Background()
 	sharedRoot := t.TempDir()
 	blobStore, err := blob.NewLocalStore(filepath.Join(sharedRoot, "blobs"))
 	require.NoError(t, err)
 	artSvc := artifact.NewService(blobStore, artifact.ServiceOptions{})
 	repoURL := "https://github.com/acme/repo.git"
-	runID := "run-approval"
+	runID := "run-no-gate"
 	nodeAddr := "worker.release"
 
 	ledger := git.NewLedger(git.SourceRef{URL: repoURL, Branch: "main"})
@@ -1273,6 +1272,8 @@ func TestWorkerRunnerHumanApprovalVersionBindingAndResume(t *testing.T) {
 
 	fakeGit := newFakeGitAdapter(shaBase)
 	fakeGit.nextCommitSHAs = []string{shaCkpt1}
+	fakeGit.squashSHA = shaSquashed
+	fakeGit.squashed = true
 
 	launchCount := 0
 	launcher := &scriptedSessionLauncher{
@@ -1281,7 +1282,7 @@ func TestWorkerRunnerHumanApprovalVersionBindingAndResume(t *testing.T) {
 				launchCount++
 				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 					return &scriptedSession{
-						id:  "work-app-1",
+						id:  "work-no-gate-1",
 						cfg: cfg,
 						onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 							require.NoError(t, os.WriteFile(filepath.Join(req.MountLayout.ArtifactsDir, "release.txt"), []byte("v1"), 0o644))
@@ -1304,7 +1305,7 @@ func TestWorkerRunnerHumanApprovalVersionBindingAndResume(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	req := runner.NodeExecutionRequest{
+	out, err := r.Run(ctx, runner.NodeExecutionRequest{
 		RunID:          runID,
 		NodeAddr:       nodeAddr,
 		Epoch:          1,
@@ -1314,140 +1315,39 @@ func TestWorkerRunnerHumanApprovalVersionBindingAndResume(t *testing.T) {
 		Harnesses:      testHarnesses(),
 		ModelProviders: testProviders(),
 		Worker: workerspec.Config{
-			Sandbox:       baseSandboxRef("work"),
-			Harness:       baseHarnessRef("copilot"),
-			Model:         "gpt-5",
-			SystemPrompt:  cty.StringVal("sys"),
-			Prompt:        cty.StringVal("build"),
-			HumanApproval: "required",
+			Sandbox:      baseSandboxRef("work"),
+			Harness:      baseHarnessRef("copilot"),
+			Model:        "gpt-5",
+			SystemPrompt: cty.StringVal("sys"),
+			Prompt:       cty.StringVal("build"),
 			Artifacts: map[string]workerspec.Artifact{
 				"rel": {Name: "rel", Type: "file", Path: "release.txt", Description: "rel", Required: true, NonEmpty: true},
 			},
 		},
-	}
-
-	// (a) No approval -> StatusWaitingHuman with PendingApproval.
-	out1, err := r.Run(ctx, req)
+	})
 	require.NoError(t, err)
-	require.Equal(t, runner.StatusWaitingHuman, out1.Status)
-	require.NotNil(t, out1.PendingApproval)
-	require.Equal(t, shaCkpt1, out1.PendingApproval.CommitSHA)
-	require.Len(t, out1.PendingApproval.ArtifactIDs, 1)
-	require.Equal(t, 1, launchCount)
-	require.Empty(t, fakeGit.pushedCommits)
 
-	// (b) Resume at epoch 2 with STALE CommitSHA approval -> still StatusWaitingHuman, ZERO new LLM sessions!
-	require.NoError(t, cp.AdvanceEpoch(2))
-	require.NoError(t, cp.SetApproval(runner.ApprovalRecord{
-		Approved:    true,
-		CommitSHA:   shaBase, // stale!
-		ArtifactIDs: out1.PendingApproval.ArtifactIDs,
-	}))
-	req.Epoch = 2
-	out2, err := r.Run(ctx, req)
-	require.NoError(t, err)
-	require.Equal(t, runner.StatusWaitingHuman, out2.Status)
-	require.Equal(t, shaCkpt1, out2.PendingApproval.CommitSHA)
+	// A completed single pass publishes straight away: no WAITING_HUMAN gate, no fallback.
+	require.Equal(t, runner.StatusSucceeded, out.Status)
+	require.NotEqual(t, runner.StatusWaitingHuman, out.Status)
+	require.Empty(t, out.FallbackReason)
+	require.Empty(t, out.FallbackName)
+	require.Equal(t, git.WorkBranchName(runID, nodeAddr), out.WorkBranch)
+	require.Equal(t, shaSquashed, out.CommitSHA)
 	require.Equal(t, 1, launchCount)
-	require.Empty(t, fakeGit.pushedCommits)
 
-	// (c) Resume at epoch 3 with EXACT matching (CommitSHA, ArtifactIDs) -> publishes without re-running LLM and clears PendingPublication!
-	fakeGit.squashSHA = shaSquashed
-	fakeGit.squashed = true
-	require.NoError(t, cp.AdvanceEpoch(3))
-	require.NoError(t, cp.SetApproval(runner.ApprovalRecord{
-		Approved:    true,
-		CommitSHA:   shaCkpt1,
-		ArtifactIDs: out1.PendingApproval.ArtifactIDs,
-	}))
-	req.Epoch = 3
-	out3, err := r.Run(ctx, req)
-	require.NoError(t, err)
-	require.Equal(t, runner.StatusSucceeded, out3.Status)
-	require.Equal(t, git.WorkBranchName(runID, nodeAddr), out3.WorkBranch)
-	// The human approval stays version-bound to the final checkpoint SHA, while only the single
-	// squashed commit is published to work_branch.
-	require.Equal(t, shaSquashed, out3.CommitSHA)
-	require.NotEqual(t, shaCkpt1, out3.CommitSHA)
-	require.Equal(t, 1, launchCount)
 	require.Len(t, fakeGit.pushedCommits, 1)
 	require.Equal(t, shaSquashed, fakeGit.pushedCommits[0].sha)
+	require.Equal(t, git.WorkBranchName(runID, nodeAddr), fakeGit.pushedCommits[0].branch)
+
 	squashCalls := fakeGit.squashSnapshot()
 	require.Len(t, squashCalls, 1)
-	require.NotEmpty(t, squashCalls[0].workspaceDir)
 	require.Equal(t, shaBase, squashCalls[0].baseSHA)
 	require.Equal(t, shaCkpt1, squashCalls[0].headSHA)
 	require.Equal(t,
-		runner.FormatSquashCommitMessageForTest(runID, nodeAddr, 3, shaBase, shaCkpt1),
+		runner.FormatSquashCommitMessageForTest(runID, nodeAddr, 1, shaBase, shaCkpt1),
 		squashCalls[0].message,
 	)
-	clearedPending, err := cp.LoadPendingPublication(ctx)
-	require.NoError(t, err)
-	require.Nil(t, clearedPending)
-
-	// (d) Queued human interjection while paused on PendingApproval -> must NOT short-circuit; clears PendingPublication and enters Work loop!
-	require.NoError(t, cp.ClearApproval())
-	require.NoError(t, cp.AdvanceEpoch(4))
-	require.NoError(t, cp.SavePendingPublication(ctx, 4, &runner.PendingPublication{
-		CommitSHA:   shaCkpt1,
-		BaseSHA:     shaBase,
-		ArtifactIDs: out1.PendingApproval.ArtifactIDs,
-		Artifacts:   out1.PendingApproval.Artifacts,
-	}))
-	require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{
-		ID:      "int-1",
-		Message: "add changelog note before publishing",
-	}))
-	var seenInterjection bool
-	launcher.openers = append(launcher.openers, func(_ string, reqLaunch runner.SessionLaunchRequest) harnessruntime.Opener {
-		launchCount++
-		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
-			return &scriptedSession{
-				id:  "work-app-2",
-				cfg: cfg,
-				onTurn: func(prompt string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
-					if assert.Contains(t, prompt, "add changelog note before publishing") {
-						seenInterjection = true
-					}
-					require.NoError(t, os.WriteFile(filepath.Join(reqLaunch.MountLayout.ArtifactsDir, "release.txt"), []byte("v2"), 0o644))
-					invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "incorporated feedback"})
-					return harnessruntime.TurnSummary{FinalContent: "v2 ready"}, nil
-				},
-			}, nil
-		}}
-	})
-	fakeGit.nextCommitSHAs = []string{shaCkpt2}
-	req.Epoch = 4
-	outInterj, err := r.Run(ctx, req)
-	require.NoError(t, err)
-	require.True(t, seenInterjection)
-	require.Equal(t, 2, launchCount)
-	require.Equal(t, runner.StatusWaitingHuman, outInterj.Status)
-	require.NotNil(t, outInterj.PendingApproval)
-	require.Equal(t, shaCkpt2, outInterj.PendingApproval.CommitSHA)
-
-	// (e) Resume at epoch 5 with ReturnedUpstream -> triggers human_returned_upstream fallback without re-running LLM and clears PendingPublication!
-	require.NoError(t, cp.AdvanceEpoch(5))
-	require.NoError(t, cp.SetApproval(runner.ApprovalRecord{
-		ReturnedUpstream: true,
-		ReturnFallback:   "back_up",
-	}))
-	req.Epoch = 5
-	req.Worker.Fallbacks = []workerspec.FallbackConfig{{
-		Name:   "back_up",
-		On:     []string{"human_returned_upstream"},
-		Target: "worker.plan",
-	}}
-	out4, err := r.Run(ctx, req)
-	require.NoError(t, err)
-	require.Equal(t, runner.StatusFallbackTriggered, out4.Status)
-	require.Equal(t, "human_returned_upstream", out4.FallbackReason)
-	require.Equal(t, "back_up", out4.FallbackName)
-	require.Equal(t, "worker.plan", out4.FallbackTarget)
-	require.Equal(t, 2, launchCount)
-	clearedAfterFB, err := cp.LoadPendingPublication(ctx)
-	require.NoError(t, err)
-	require.Nil(t, clearedAfterFB)
 }
 
 func TestFormatSquashCommitMessage(t *testing.T) {

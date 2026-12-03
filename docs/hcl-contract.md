@@ -218,6 +218,8 @@ sandbox "go_env" {
 
 支持 `for_each`、`depends_on`、`precondition`。`upstream` 必填（契约见下方「`upstream` 引用契约」）。对外只读暴露 `.address`、`.kind`（恒为 `"worker"`）、`.name`、`.url`、`.work_branch`、`.commit_sha`、`.result`（配置终止工具时）、`.artifact.<name>`。
 
+> **旧版人工审批开关属性已移除**：`worker` 不再接受取值 `"optional" | "required" | "disabled"` 的人工审批属性。人工评审统一表达为 `after = [trap.human.<name>]`（见「`trap "<type>" "<name>"`」）；任何残留声明都会在 Plan 期由 schema 校验直接拒绝（`unsupported argument ... in worker block`），而不是静默忽略。
+
 ```hcl
 worker "implement" {
   upstream       = worker.tasks
@@ -237,7 +239,6 @@ worker "implement" {
   checkpoint_every_tool_calls = 50
   checkpoint_interval         = "20m"
   checkpoint_every_rounds     = 5 # 旧字段保留兼容；新阈值任一启用时不再主导触发
-  human_approval          = "required" # "optional"(默认) | "required" | "disabled"
 
   tool_ids          = [go_tool.verify_task_done.id]
   mcp_tool_ids      = []
@@ -300,7 +301,7 @@ worker "implement" {
 
   # 显式跨节点受控返工（target 必须为正向 DAG 中的祖先节点）
   fallback "rework_tasks" {
-    on          = ["qc_exhausted", "gatekeeper_exhausted", "human_returned_upstream"]
+    on          = ["qc_exhausted", "gatekeeper_exhausted"]
     target      = worker.tasks
     max_reworks = 2
     artifacts   = [artifact("test_report")]
@@ -393,6 +394,8 @@ dynamic_worker "verify_notifications" {
 
 纯确定性串行集成工序（不内置改业务代码的冲突修复 Agent，采用**严格源头负责制**）：若候选分支 rebase 冲突或未通过 `gatekeeper` 重测，丢弃临时树，将原上游 `worker` 新一轮基线升级至当前集成分支最新 SHA 并附带报错证据精准退回原 `worker` 修复；合入成功后禁止回滚，仅允许向前修复。
 
+> **旧版人工审批开关属性已移除**：`merge` 同样不再接受该属性，人工评审改为 `after = [trap.human.<name>]`；残留声明会在 Plan 期由 schema 校验直接拒绝（`unsupported argument ... in merge block`）。
+
 `merge` 的 `upstream` 必填并与 `worker` 共用同一套「`upstream` 引用契约」（含 A / B / C 三形态、只读 `{ address, kind = "merge", name, url, work_branch, commit_sha }` 暴露、`unsupported argument "based_source" in merge block` 报错）。
 
 `sources` 与 `upstream` 统一为**代码产出块引用**（不再接受分支名字符串）：可写单个 `dynamic_worker` 块引用，或由 `worker` / `merge` / `dynamic_worker` 块引用组成的非空 `list` / `tuple` / `set`；Apply 期未知值（如 `values(worker.matrix)`、`concat(...)`、module 输出）会延迟到 Apply 期展开。
@@ -410,7 +413,6 @@ merge "integrate" {
   # sources      = [worker.a, worker.b, merge.pre]     # 混合块引用列表（按声明顺序展开）
   strategy       = "rebase"
   max_reworks    = 2
-  human_approval = "optional"
 
   gatekeeper "regression" {
     command = ["go", "test", "./...", "-count=1"]

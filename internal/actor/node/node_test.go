@@ -376,9 +376,6 @@ func newDirectStub(actorID string, a *node.NodeActor) *node.ClientStub {
 		HasPendingInterjections:  a.HasPendingInterjections,
 		SaveQCLedgerSnapshot:     a.SaveQCLedgerSnapshot,
 		LoadQCLedgerSnapshot:     a.LoadQCLedgerSnapshot,
-		SavePendingPublication:   a.SavePendingPublication,
-		LoadPendingPublication:   a.LoadPendingPublication,
-		GetApproval:              a.GetApproval,
 		RecordAfterSteps:         a.RecordAfterSteps,
 		RaiseTrapDecision:        a.RaiseTrapDecision,
 	}
@@ -459,9 +456,7 @@ func baseStartReq(runID, nodeAddr string) *node.StartOrResumeReq {
 		RepoURL:     "https://example.com/repo.git",
 		BasedSource: "main",
 		BaseSHA:     sha1,
-		Worker: workerspec.Config{
-			HumanApproval: "optional",
-		},
+		Worker:      workerspec.Config{},
 	}
 }
 
@@ -529,18 +524,13 @@ func TestNodeActor_EpochFencingAcrossAllControlPlaneRPCs(t *testing.T) {
 	zombieCP, err := node.NewRemoteNodeControlPlane(rig.stub, 1)
 	require.NoError(t, err)
 
-	// Active epoch creates checkpoint seq=1, QC snapshot, pending publication, and queued interjection.
+	// Active epoch creates checkpoint seq=1, QC snapshot, and queued interjection.
 	ckptBranch := git.CheckpointBranchName(runID, nodeAddr, activeEpoch)
 	require.NoError(t, activeCP.RegisterCheckpointBranch(ctx, activeEpoch, "https://example.com/repo.git", ckptBranch, sha1))
 	diary := session.DiaryInput{Completed: []string{"step1"}, NextSteps: []string{"step2"}}
 	seq, err := activeCP.BeginCheckpoint(ctx, activeEpoch, ckptBranch, sha1, diary)
 	require.NoError(t, err)
 	require.NoError(t, activeCP.SaveQCLedgerSnapshot(ctx, activeEpoch, []byte(`{"epoch":2}`)))
-	require.NoError(t, activeCP.SavePendingPublication(ctx, activeEpoch, &runner.PendingPublication{
-		CommitSHA:   sha2,
-		BaseSHA:     sha1,
-		ArtifactIDs: []string{"art-1"},
-	}))
 	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "keep going"})
 	require.NoError(t, err)
 
@@ -564,9 +554,6 @@ func TestNodeActor_EpochFencingAcrossAllControlPlaneRPCs(t *testing.T) {
 	err = zombieCP.SaveQCLedgerSnapshot(ctx, 1, []byte(`{"zombie":true}`))
 	require.ErrorIs(t, err, checkpoint.ErrStaleEpoch)
 
-	err = zombieCP.SavePendingPublication(ctx, 1, &runner.PendingPublication{CommitSHA: sha3})
-	require.ErrorIs(t, err, checkpoint.ErrStaleEpoch)
-
 	err = zombieCP.RegisterWorkBranch(ctx, 1, "https://example.com/repo.git", git.WorkBranchName(runID, nodeAddr), sha1)
 	require.ErrorIs(t, err, checkpoint.ErrStaleEpoch)
 
@@ -586,11 +573,6 @@ func TestNodeActor_EpochFencingAcrossAllControlPlaneRPCs(t *testing.T) {
 	qcSnap, err := activeCP.LoadQCLedgerSnapshot(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, []byte(`{"epoch":2}`), qcSnap)
-
-	pub, err := activeCP.LoadPendingPublication(ctx)
-	require.NoError(t, err)
-	require.NotNil(t, pub)
-	assert.Equal(t, sha2, pub.CommitSHA)
 
 	items, err := activeCP.DrainInterjections(ctx)
 	require.NoError(t, err)
@@ -876,114 +858,102 @@ func TestNodeActor_GitCredentialMaterialization(t *testing.T) {
 	assert.Empty(t, rigMissing.workers.startCalls)
 }
 
-func TestNodeActor_HumanApprovalVersionBindingAndAutoInvalidation(t *testing.T) {
+func TestNodeActor_TrapHumanBindSHAArtifactsAndInvalidation(t *testing.T) {
 	ctx := context.Background()
-	runID := "run-approval"
+	runID := "run-trap-bind"
 	nodeAddr := "worker.deploy"
 	rig := newTestRig(t, runID, nodeAddr)
 
 	req := baseStartReq(runID, nodeAddr)
-	req.Worker.HumanApproval = "required"
 	startResp, err := rig.actor.StartOrResume(ctx, req)
 	require.NoError(t, err)
 	assert.Equal(t, uint64(1), startResp.Epoch)
 
-	// Epoch 1 produces commit sha1 + artifact ["art-1"] -> WAITING_HUMAN + PENDING DecisionCard.
-	out1, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+	arts := []artifact.PublishedArtifact{{ID: "art-1", Name: "report", RelPath: "report.md", Type: "file"}}
+	raised, err := rig.actor.RaiseTrapDecision(ctx, &node.RaiseTrapDecisionReq{
+		CardID:    "trap-card-run-trap-bind-worker.deploy-0",
+		Prompt:    "Ship this revision?",
+		Context:   "after chain step 0",
+		TrapType:  "human",
+		TrapName:  "review",
+		CommitSHA: sha2,
+		Artifacts: arts,
+		TrapOptions: []node.TrapOption{
+			{ID: "approve", Label: "Approve"},
+			{ID: "rework", Label: "Rework", RequireFeedback: true},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, raised.Card)
+
+	card := raised.Card
+	assert.Equal(t, node.StatusWaitingHuman, raised.Status)
+	assert.Equal(t, node.DecisionKindTrapHuman, card.Kind)
+	assert.Equal(t, node.DecisionStatusPending, card.Status)
+	assert.Equal(t, "human", card.TrapType)
+	assert.Equal(t, "review", card.TrapName)
+	assert.Equal(t, "Ship this revision?", card.Question)
+	assert.Equal(t, "after chain step 0", card.Context)
+	assert.Equal(t, sha2, card.CommitSHA)
+	assert.Equal(t, []string{"art-1"}, card.ArtifactIDs)
+	assert.Equal(t, arts, card.Artifacts)
+	require.Len(t, card.TrapOptions, 2)
+	assert.Equal(t, "rework", card.TrapOptions[1].ID)
+	assert.True(t, card.TrapOptions[1].RequireFeedback)
+
+	// require_feedback option without answer_text is rejected and leaves the card pending.
+	_, err = rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID:         card.CardID,
+		SelectedOption: "rework",
+		AnswerText:     "   ",
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, node.ErrInvalidInput)
+	assert.ErrorIs(t, err, node.ErrInvalidDecision)
+	assert.Contains(t, err.Error(), "required")
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, state.DecisionCards, 1)
+	assert.Equal(t, node.DecisionStatusPending, state.DecisionCards[0].Status)
+
+	// Supplying the feedback answers the card without opening a new epoch.
+	answered, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID:         card.CardID,
+		SelectedOption: "rework",
+		AnswerText:     "please add tests",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, answered.Card)
+	assert.Equal(t, node.DecisionStatusAnswered, answered.Card.Status)
+	assert.Equal(t, "rework", answered.Card.SelectedOption)
+	assert.Equal(t, "please add tests", answered.Card.AnswerText)
+	assert.Equal(t, uint64(1), answered.Epoch)
+	assert.False(t, answered.AutoResumed)
+
+	// A node success invalidates any remaining pending card; the answered card is then stale.
+	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	out, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
 		RunID:     runID,
 		NodeAddr:  nodeAddr,
 		Epoch:     1,
-		LeaseID:   startResp.LeaseID,
-		ProcessID: startResp.WorkerProcessID,
+		LeaseID:   state.LeaseID,
+		ProcessID: state.WorkerProcessID,
 		Outcome: runner.NodeOutcome{
-			Status: runner.StatusWaitingHuman,
-			PendingApproval: &runner.ApprovalTarget{
-				CommitSHA:   sha1,
-				ArtifactIDs: []string{"art-1"},
-			},
+			Status:    runner.StatusSucceeded,
+			CommitSHA: sha1,
 		},
 	})
 	require.NoError(t, err)
-	assert.Equal(t, node.StatusWaitingHuman, out1.Status)
-	require.NotNil(t, out1.DecisionCard)
-	assert.Equal(t, node.DecisionKindHumanApproval, out1.DecisionCard.Kind)
-	assert.Equal(t, node.DecisionStatusPending, out1.DecisionCard.Status)
-	card1ID := out1.DecisionCard.CardID
-
-	// Mismatched CommitSHA or ArtifactIDs MUST be rejected.
-	approved := true
-	_, err = rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
-		CardID:      card1ID,
-		Approved:    &approved,
-		CommitSHA:   sha2,
-		ArtifactIDs: []string{"art-1"},
-	})
-	require.Error(t, err)
+	assert.Equal(t, node.StatusSucceeded, out.Status)
 
 	_, err = rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
-		CardID:      card1ID,
-		Approved:    &approved,
-		CommitSHA:   sha1,
-		ArtifactIDs: []string{"art-other"},
+		CardID:         card.CardID,
+		SelectedOption: "approve",
 	})
 	require.Error(t, err)
-
-	// Exact match succeeds and auto-resumes at epoch=2.
-	sub1, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
-		CardID:      card1ID,
-		Approved:    &approved,
-		CommitSHA:   sha1,
-		ArtifactIDs: []string{"art-1"},
-	})
-	require.NoError(t, err)
-	assert.True(t, sub1.Accepted)
-	assert.True(t, sub1.AutoResumed)
-	assert.Equal(t, uint64(2), sub1.Epoch)
-
-	cp2, err := node.NewRemoteNodeControlPlane(rig.stub, 2)
-	require.NoError(t, err)
-	appRec, err := cp2.GetApproval(ctx)
-	require.NoError(t, err)
-	require.NotNil(t, appRec)
-	assert.True(t, appRec.Approved)
-	assert.Equal(t, sha1, appRec.CommitSHA)
-
-	// If an interjection during epoch=2 causes new commit sha2 + artifacts ["art-1", "art-2"] to be produced,
-	// the old approval for sha1 MUST be invalidated automatically and a new WAITING_HUMAN card created.
-	state2, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
-	require.NoError(t, err)
-	out2, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
-		RunID:     runID,
-		NodeAddr:  nodeAddr,
-		Epoch:     2,
-		LeaseID:   state2.LeaseID,
-		ProcessID: state2.WorkerProcessID,
-		Outcome: runner.NodeOutcome{
-			Status: runner.StatusWaitingHuman,
-			PendingApproval: &runner.ApprovalTarget{
-				CommitSHA:   sha2,
-				ArtifactIDs: []string{"art-1", "art-2"},
-			},
-		},
-	})
-	require.NoError(t, err)
-	assert.Equal(t, node.StatusWaitingHuman, out2.Status)
-	require.NotNil(t, out2.DecisionCard)
-	assert.NotEqual(t, card1ID, out2.DecisionCard.CardID)
-	assert.Equal(t, sha2, out2.DecisionCard.CommitSHA)
-
-	appAfter, err := cp2.GetApproval(ctx)
-	require.NoError(t, err)
-	assert.Nil(t, appAfter, "stale approval for sha1 must be cleared when sha2 is produced")
-
-	// Submitting decision against superseded/old card1ID must fail.
-	_, err = rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
-		CardID:      card1ID,
-		Approved:    &approved,
-		CommitSHA:   sha1,
-		ArtifactIDs: []string{"art-1"},
-	})
-	require.Error(t, err)
+	assert.ErrorIs(t, err, node.ErrInvalidDecision)
 }
 
 func TestNodeActor_SubmitDecisionManualPauseGuardAndPauseForHuman(t *testing.T) {
@@ -1072,8 +1042,7 @@ func TestNodeActor_BranchLedgerSyncAndReworkRerun(t *testing.T) {
 	require.Len(t, rig.runNotify.branches, 1)
 	assert.Equal(t, git.KindWorkBranch, rig.runNotify.branches[0].Kind)
 
-	// Save pending publication & approval at epoch=1, then trigger AdvanceForRework with upgraded BaseSHA=sha2.
-	require.NoError(t, cp1.SavePendingPublication(ctx, 1, &runner.PendingPublication{CommitSHA: sha1}))
+	// AdvanceForRework with upgraded BaseSHA=sha2 must not carry stale publication state.
 	reworkResp, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{
 		BaseSHA: sha2,
 		Reason:  "Merge conflict in shared.txt against latest main",
@@ -1083,10 +1052,6 @@ func TestNodeActor_BranchLedgerSyncAndReworkRerun(t *testing.T) {
 	assert.Equal(t, node.StatusPending, reworkResp.Status)
 	assert.True(t, reworkResp.AbortedWorker)
 	require.Len(t, rig.workers.abortCalls, 1)
-
-	pubAfterRework, err := cp1.LoadPendingPublication(ctx)
-	require.NoError(t, err)
-	assert.Nil(t, pubAfterRework)
 
 	// ResetForRerun increments epoch again and leaves clean PENDING state.
 	rerunResp, err := rig.actor.ResetForRerun(ctx, &node.ResetForRerunReq{Reason: "manual rerun"})

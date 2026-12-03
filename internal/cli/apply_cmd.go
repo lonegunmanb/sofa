@@ -418,14 +418,51 @@ func printWSEvent(w io.Writer, ev server.WSEvent) {
 
 func printDecisionHint(w io.Writer, card node.DecisionCard) {
 	_, _ = fmt.Fprintf(w, "[decision] pending %s on %s (kind=%s)\n", card.CardID, card.NodeAddr, card.Kind)
-	if card.Question != "" {
-		_, _ = fmt.Fprintf(w, "  question: %s\n", card.Question)
-	}
-	if card.Kind == node.DecisionKindHumanApproval {
-		_, _ = fmt.Fprintf(w, "  respond: sofa decisions respond %s --approve\n", card.CardID)
-	} else {
+	switch card.Kind {
+	case node.DecisionKindTrapHuman:
+		if card.Question != "" {
+			_, _ = fmt.Fprintf(w, "  question: %s\n", card.Question)
+		}
+		if card.Context != "" {
+			_, _ = fmt.Fprintf(w, "  context: %s\n", card.Context)
+		}
+		if card.TrapType != "" || card.TrapName != "" {
+			_, _ = fmt.Fprintf(w, "  trap: %s.%s\n", nonEmptyOr(card.TrapType, "human"), card.TrapName)
+		}
+		if card.CommitSHA != "" {
+			_, _ = fmt.Fprintf(w, "  bound commit: %s\n", card.CommitSHA)
+		}
+		if len(card.ArtifactIDs) > 0 {
+			_, _ = fmt.Fprintf(w, "  bound artifacts (%d): %s\n", len(card.ArtifactIDs), strings.Join(card.ArtifactIDs, ", "))
+		}
+		for _, opt := range card.TrapOptions {
+			label := opt.Label
+			if opt.RequireFeedback {
+				label += " [feedback required]"
+			}
+			_, _ = fmt.Fprintf(w, "  - %s: %s\n", opt.ID, label)
+		}
+		_, _ = fmt.Fprintf(w, "  respond: sofa decisions respond %s --choice <option-id> [--comment \"...\"]\n", card.CardID)
+	case node.DecisionKindTrapPRClosed:
+		if card.Context != "" {
+			_, _ = fmt.Fprintf(w, "  context: %s\n", card.Context)
+		}
+		_, _ = fmt.Fprintf(w, "  - continue_rework: rework the node and open a new PR\n")
+		_, _ = fmt.Fprintf(w, "  - abort_run: abort the run\n")
+		_, _ = fmt.Fprintf(w, "  respond: sofa decisions respond %s --choice <continue_rework|abort_run> [--comment \"...\"]\n", card.CardID)
+	default:
+		if card.Question != "" {
+			_, _ = fmt.Fprintf(w, "  question: %s\n", card.Question)
+		}
 		_, _ = fmt.Fprintf(w, "  respond: sofa decisions respond %s --choice <value> (or --comment \"...\")\n", card.CardID)
 	}
+}
+
+func nonEmptyOr(value, fallback string) string {
+	if strings.TrimSpace(value) == "" {
+		return fallback
+	}
+	return value
 }
 
 func printRunOutputsSummary(w io.Writer, outputs map[string]server.RunOutputView) {

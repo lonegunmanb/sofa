@@ -113,7 +113,6 @@ worker "plan_slices" {
   model             = var.work_model
   reasoning_effort  = var.work_reasoning_effort
   writable_paths    = []
-  human_approval    = var.plan_human_approval
   terminate_tool_id = go_tool.submit_slice_plan.id
 
   system_prompt = <<-EOT
@@ -144,7 +143,6 @@ dynamic_worker "implement_slices" {
       model            = var.work_model
       reasoning_effort = var.work_reasoning_effort
       writable_paths   = var.writable_paths
-      human_approval   = var.human_approval
 
       system_prompt = <<-EOT
         Follow AGENTS.md and .specify/memory/constitution.md strictly, and write a concise change summary to ${artifact("summary").path}.
@@ -199,7 +197,6 @@ merge "integrate" {
   sources        = dynamic_worker.implement_slices
   strategy       = "rebase"
   max_reworks    = 2
-  human_approval = var.human_approval
 
   gatekeeper "go_quality" {
     command                = ["go", "run", "./scripts/check-go-quality.go"]

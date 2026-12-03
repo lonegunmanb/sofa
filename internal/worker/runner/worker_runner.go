@@ -321,40 +321,6 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 				}
 			}
 		}
-		pendingPub, pendErr := r.deps.ControlPlane.LoadPendingPublication(ctx)
-		if pendErr != nil {
-			return NodeOutcome{Status: StatusFailed, FailureReason: pendErr.Error()}, pendErr
-		}
-		if pendingPub != nil {
-			shouldShortCircuit := false
-			if req.Worker.HumanApproval == "required" && pendingPub.CommitSHA == recRes.Record.FinalSHA {
-				hasInterj, ierr := r.deps.ControlPlane.HasPendingInterjections(ctx)
-				if ierr != nil {
-					return NodeOutcome{Status: StatusFailed, FailureReason: ierr.Error()}, ierr
-				}
-				if !hasInterj {
-					ok, verErr := verifyPendingArtifactsInBlobStore(ctx, r.deps.BlobStore, pendingPub.Artifacts)
-					if verErr != nil {
-						return NodeOutcome{Status: StatusFailed, FailureReason: verErr.Error()}, verErr
-					}
-					shouldShortCircuit = ok
-				}
-			}
-			if shouldShortCircuit {
-				effBaseSHA := baseSHA
-				if effBaseSHA == "" {
-					effBaseSHA = pendingPub.BaseSHA
-				}
-				return r.handleApprovalAndPublish(
-					ctx, req, basedSource, effBaseSHA, workspaceDir,
-					pendingPub.CommitSHA, pendingPub.Artifacts, pendingPub.ArtifactIDs, pendingPub.ResultJSON,
-				)
-			}
-			if clearErr := r.deps.ControlPlane.SavePendingPublication(ctx, req.Epoch, nil); clearErr != nil {
-				return NodeOutcome{Status: StatusFailed, FailureReason: clearErr.Error()}, clearErr
-			}
-		}
-
 	case errors.Is(recErr, checkpoint.ErrNoAlignedCheckpoint):
 		if baseSHA == "" {
 			baseSHA, err = r.deps.GitAdapter.ResolveBranchSHA(ctx, req.RepoURL, basedSource, req.Auth)
@@ -1010,7 +976,7 @@ workQCLoop:
 		break
 	}
 
-	// Step 3: Final verified checkpoint, immutable artifact publication, human_approval gate, and work_branch push.
+	// Step 3: Final verified checkpoint, immutable artifact publication, and work_branch push.
 	finalDiary := effectiveCheckpointDiary(lastDiary, "verified worker completion", "publish work branch")
 	finalRec, err := saveCheckpoint(ctx, finalDiary)
 	if err != nil {
@@ -1035,14 +1001,9 @@ workQCLoop:
 			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 		}
 	}
-	artifactIDs := make([]string, len(publishedArts))
-	for i, art := range publishedArts {
-		artifactIDs[i] = art.ID
-	}
-
-	return r.handleApprovalAndPublish(
+	return r.publishWorkBranch(
 		ctx, req, basedSource, baseSHA, workspaceDir,
-		finalCommitSHA, publishedArts, artifactIDs, resultJSON,
+		finalCommitSHA, publishedArts, resultJSON,
 	)
 }
 
@@ -1056,13 +1017,12 @@ func formatSquashCommitMessage(runID, nodeAddr string, epoch uint64, baseSHA, so
 	)
 }
 
-func (r *WorkerRunner) handleApprovalAndPublish(
+func (r *WorkerRunner) publishWorkBranch(
 	ctx context.Context,
 	req NodeExecutionRequest,
 	basedSource, baseSHA, workspaceDir string,
 	finalCommitSHA string,
 	publishedArts []artifact.PublishedArtifact,
-	artifactIDs []string,
 	resultJSON json.RawMessage,
 ) (NodeOutcome, error) {
 	if baseSHA == "" {
@@ -1073,57 +1033,8 @@ func (r *WorkerRunner) handleApprovalAndPublish(
 		}
 	}
 
-	if req.Worker.HumanApproval == "required" {
-		approval, err := r.deps.ControlPlane.GetApproval(ctx)
-		if err != nil {
-			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
-		}
-		if approval != nil && approval.ReturnedUpstream {
-			if fb, found := findFallback(req.Worker.Fallbacks, "human_returned_upstream", approval.ReturnFallback); found {
-				if clearErr := r.deps.ControlPlane.SavePendingPublication(ctx, req.Epoch, nil); clearErr != nil {
-					return NodeOutcome{Status: StatusFailed, FailureReason: clearErr.Error()}, clearErr
-				}
-				return NodeOutcome{
-					Status:            StatusFallbackTriggered,
-					FallbackName:      fb.Name,
-					FallbackTarget:    fb.Target,
-					FallbackReason:    "human_returned_upstream",
-					FallbackArtifacts: slices.Clone(publishedArts),
-				}, nil
-			}
-			return NodeOutcome{Status: StatusFailed, FailureReason: "human returned work upstream without matching fallback"}, nil
-		}
-
-		versionMatched := approval != nil &&
-			approval.Approved &&
-			approval.CommitSHA == finalCommitSHA &&
-			slices.Equal(approval.ArtifactIDs, artifactIDs)
-		if !versionMatched {
-			pending := &PendingPublication{
-				CommitSHA:   finalCommitSHA,
-				BaseSHA:     baseSHA,
-				ArtifactIDs: slices.Clone(artifactIDs),
-				Artifacts:   slices.Clone(publishedArts),
-				ResultJSON:  append([]byte(nil), resultJSON...),
-			}
-			if err := r.deps.ControlPlane.SavePendingPublication(ctx, req.Epoch, pending); err != nil {
-				return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
-			}
-			return NodeOutcome{
-				Status: StatusWaitingHuman,
-				PendingApproval: &ApprovalTarget{
-					CommitSHA:   finalCommitSHA,
-					ArtifactIDs: slices.Clone(artifactIDs),
-					Artifacts:   slices.Clone(publishedArts),
-					ResultJSON:  append([]byte(nil), resultJSON...),
-				},
-			}, nil
-		}
-	}
-
 	workBranch := git.WorkBranchName(req.RunID, req.NodeAddr)
-	// Squash strictly after the approval gate and before branch registration/push: the approved
-	// version stays anchored to finalCommitSHA, while only the single squashed commit is published.
+	// Squash before branch registration/push so only the single squashed commit is published.
 	squashMsg := formatSquashCommitMessage(req.RunID, req.NodeAddr, req.Epoch, baseSHA, finalCommitSHA)
 	publishSHA, _, err := r.deps.GitAdapter.SquashCommitsSinceBase(ctx, workspaceDir, baseSHA, finalCommitSHA, squashMsg)
 	if err != nil {
@@ -1139,11 +1050,6 @@ func (r *WorkerRunner) handleApprovalAndPublish(
 	if existingTip != publishSHA {
 		if err := r.deps.GitAdapter.PushCommit(ctx, workspaceDir, req.RepoURL, workBranch, publishSHA, existingTip, req.Auth); err != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
-		}
-	}
-	if req.Worker.HumanApproval == "required" {
-		if clearErr := r.deps.ControlPlane.SavePendingPublication(ctx, req.Epoch, nil); clearErr != nil {
-			return NodeOutcome{Status: StatusFailed, FailureReason: clearErr.Error()}, clearErr
 		}
 	}
 	return NodeOutcome{
