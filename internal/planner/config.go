@@ -75,6 +75,7 @@ func RegisterBlocks() {
 		golden.RegisterBlock(&toolspec.ExternalToolBlock{})
 		golden.RegisterBlock(&workerspec.WorkerBlock{})
 		golden.RegisterBlock(&workerspec.DynamicWorkerBlock{})
+		golden.RegisterBlock(&workerspec.SerializedWorkerBlock{})
 		golden.RegisterBlock(&mergespec.MergeBlock{})
 		golden.RegisterBlock(&modulespec.ModuleBlock{})
 		actionspec.Register()
@@ -372,6 +373,16 @@ func (c *SofaConfig) LookupWorkerSourceURLs(address string) ([]string, bool) {
 			return []string{b.WorkerConfig().SourceURL}, true
 		case *workerspec.DynamicWorkerBlock:
 			cfg := b.DynamicWorkerConfig()
+			urls := make([]string, 0, len(cfg.Items))
+			for _, item := range cfg.Items {
+				if item.Config.SourceURL == "" {
+					continue
+				}
+				urls = append(urls, item.Config.SourceURL)
+			}
+			return urls, true
+		case *workerspec.SerializedWorkerBlock:
+			cfg := b.SerializedWorkerConfig()
 			urls := make([]string, 0, len(cfg.Items))
 			for _, item := range cfg.Items {
 				if item.Config.SourceURL == "" {

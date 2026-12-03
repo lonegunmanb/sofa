@@ -17,7 +17,7 @@ import (
 )
 
 // NormalizeSkillDirectories validates and normalizes all known skill_directories
-// entries on worker, dynamic_worker, and qc configs across planned (and child modules),
+// entries on worker, dynamic_worker, serialized_worker, and qc configs across planned (and child modules),
 // without mutating the input Plan.
 func NormalizeSkillDirectories(planned *Plan, source ArchiveSource) (*Plan, error) {
 	if planned == nil {
@@ -168,7 +168,7 @@ func (n *skillNormalizer) normalizePlan(p *Plan, defaultBundleBase, moduleSource
 			if changed {
 				node.Config = updatedCfg
 			}
-		case "dynamic_worker":
+		case "dynamic_worker", "serialized_worker":
 			updatedCfg, changed, err := n.normalizeDynamicWorkerConfig(node.Address, node.CanonicalAddress, node.Config, base, moduleSourceDir)
 			if err != nil {
 				return nil, err

@@ -14,7 +14,7 @@ import (
 //
 // URL is the repository URL the upstream work is pinned against. Ref is a
 // branch or tag name. CommitSHA is non-empty only when the upstream object
-// exposes a pinned commit SHA (source, worker, or merge block values). SourceAddr
+// exposes a pinned commit SHA (source, worker, merge, or serialized_worker values). SourceAddr
 // is the `source.<name>` address when the upstream (or its fallback source) is a
 // source block, which is what credential resolution keys off.
 type ResolvedUpstream struct {
@@ -34,9 +34,10 @@ type UpstreamSpec struct {
 }
 
 var upstreamProducingKinds = map[string]struct{}{
-	"source": {},
-	"worker": {},
-	"merge":  {},
+	"source":            {},
+	"worker":            {},
+	"merge":             {},
+	"serialized_worker": {},
 }
 
 var upstreamNonProducingKinds = map[string]struct{}{
@@ -64,9 +65,9 @@ func ParseUpstreamValue(val cty.Value, scope string) (ResolvedUpstream, error) {
 	}
 	if !unmarked.Type().IsObjectType() {
 		if unmarked.Type().Equals(cty.String) {
-			return ResolvedUpstream{}, fmt.Errorf("%s upstream must be a block reference (source, worker, or merge), not a branch name; write upstream = source.<name> instead of upstream = source.<name>.branch", scope)
+			return ResolvedUpstream{}, fmt.Errorf("%s upstream must be a block reference (source, worker, merge, or serialized_worker), not a branch name; write upstream = source.<name> instead of upstream = source.<name>.branch", scope)
 		}
-		return ResolvedUpstream{}, fmt.Errorf("%s upstream must be a block reference (source, worker, or merge), not %s", scope, unmarked.Type().FriendlyName())
+		return ResolvedUpstream{}, fmt.Errorf("%s upstream must be a block reference (source, worker, merge, or serialized_worker), not %s", scope, unmarked.Type().FriendlyName())
 	}
 
 	attrTypes := unmarked.Type().AttributeTypes()
@@ -87,9 +88,9 @@ func ParseUpstreamValue(val cty.Value, scope string) (ResolvedUpstream, error) {
 			return ResolvedUpstream{}, fmt.Errorf("%s upstream must reference a single dynamic_worker instance; write upstream = dynamic_worker.%s.workers[\"<key>\"]", scope, name)
 		}
 		if _, ok := upstreamNonProducingKinds[kind]; ok {
-			return ResolvedUpstream{}, fmt.Errorf("%s upstream must reference a code-producing block (source, worker, or merge); a %q block does not produce upstream work", scope, kind)
+			return ResolvedUpstream{}, fmt.Errorf("%s upstream must reference a code-producing block (source, worker, merge, or serialized_worker); a %q block does not produce upstream work", scope, kind)
 		}
-		return ResolvedUpstream{}, fmt.Errorf("%s upstream must reference a code-producing block (source, worker, or merge), got kind %q", scope, kind)
+		return ResolvedUpstream{}, fmt.Errorf("%s upstream must reference a code-producing block (source, worker, merge, or serialized_worker), got kind %q", scope, kind)
 	}
 
 	if _, ok := attrTypes["work_branch"]; ok {
@@ -103,7 +104,7 @@ func ParseUpstreamValue(val cty.Value, scope string) (ResolvedUpstream, error) {
 	if _, ok := attrTypes["ref"]; ok {
 		return parseFallbackObject(unmarked, scope)
 	}
-	return ResolvedUpstream{}, fmt.Errorf("%s upstream must reference a code-producing block (source, worker, or merge)", scope)
+	return ResolvedUpstream{}, fmt.Errorf("%s upstream must reference a code-producing block (source, worker, merge, or serialized_worker)", scope)
 }
 
 func parseProducingObject(val cty.Value, kind, scope string) (ResolvedUpstream, error) {

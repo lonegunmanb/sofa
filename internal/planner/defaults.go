@@ -220,7 +220,7 @@ func applyModuleDefaults(
 				return nil, InheritedSingletons{}, err
 			}
 			result[index] = worker
-		case "dynamic_worker":
+		case "dynamic_worker", "serialized_worker":
 			dynWorker, err := injectDynamicWorkerModuleDefaults(block, resolver)
 			if err != nil {
 				return nil, InheritedSingletons{}, err

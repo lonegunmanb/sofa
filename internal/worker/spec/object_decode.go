@@ -42,10 +42,25 @@ type NamedWorkerItem struct {
 	block  *WorkerBlock
 }
 
-// WorkerObjectOptions toggles element decoding modes. AllowOmitUpstream is reserved for the
-// serialized_worker slice and is never enabled by dynamic_worker.
+// WorkerObjectOptions toggles element decoding modes. The zero value is the dynamic_worker
+// behaviour; the serialized_worker fields are never enabled by dynamic_worker.
 type WorkerObjectOptions struct {
 	AllowOmitUpstream bool
+	// DefaultUpstreamExpr is spliced verbatim into an element that omits `upstream`. Only
+	// serialized_worker sets it, so a deferred module/local upstream stays deferred instead
+	// of being replaced by a fabricated object.
+	DefaultUpstreamExpr string
+	// OwnerBlockType is recorded on the synthesized WorkerBlock. Empty means dynamic_worker.
+	OwnerBlockType string
+	// RejectElementUpstream makes an element that declares `upstream` (even as null) fail.
+	RejectElementUpstream bool
+}
+
+func (o WorkerObjectOptions) ownerBlockType() string {
+	if o.OwnerBlockType == "" {
+		return "dynamic_worker"
+	}
+	return o.OwnerBlockType
 }
 
 // ResolveInheritedWorkerDefaults reads the module sandbox/harness/model_provider singletons
@@ -130,24 +145,33 @@ func DecodeWorkerObjectWithOptions(val cty.Value, defaults InheritedWorkerDefaul
 	if err != nil {
 		return NamedWorkerItem{}, err
 	}
-	if _, ok := attrs["upstream"]; !ok && !opts.AllowOmitUpstream {
-		return NamedWorkerItem{}, fail("worker %q upstream is required", name)
+	if _, ok := attrs["upstream"]; !ok {
+		if !opts.AllowOmitUpstream {
+			return NamedWorkerItem{}, fail("worker %q upstream is required", name)
+		}
+		if strings.TrimSpace(opts.DefaultUpstreamExpr) == "" {
+			return NamedWorkerItem{}, fail("worker %q upstream is required", name)
+		}
 	}
 	if err := applyInheritedWorkerDefaults(name, attrs, defaults); err != nil {
 		return NamedWorkerItem{}, err
 	}
 	binder := newWorkerObjectBinder(defaults.Ctx)
-	source, err := buildWorkerObjectSource(name, attrs, binder)
+	rawExprs := map[string]string{}
+	if _, ok := attrs["upstream"]; !ok && opts.AllowOmitUpstream {
+		rawExprs["upstream"] = opts.DefaultUpstreamExpr
+	}
+	source, err := buildWorkerObjectSource(name, attrs, binder, rawExprs)
 	if err != nil {
 		return NamedWorkerItem{}, err
 	}
-	hb, err := parseWorkerObjectSource(source, name)
+	hb, err := parseWorkerObjectSource(source, name, opts.ownerBlockType())
 	if err != nil {
 		return NamedWorkerItem{}, err
 	}
 	worker := &WorkerBlock{
 		BaseBlock:      golden.NewBaseBlock(defaults.Cfg, hb),
-		ownerBlockType: "dynamic_worker",
+		ownerBlockType: opts.ownerBlockType(),
 	}
 	if err := worker.Decode(hb, binder.ctx); err != nil {
 		return NamedWorkerItem{}, err
@@ -451,12 +475,29 @@ func objectAttr(obj cty.Value, name string) (cty.Value, bool) {
 }
 
 func decodeWorkerListElements(listVal cty.Value, defaults InheritedWorkerDefaults, scope string) ([]NamedWorkerItem, error) {
+	return decodeWorkerListElementsWithOptions(listVal, defaults, scope, WorkerObjectOptions{})
+}
+
+func decodeWorkerListElementsWithOptions(
+	listVal cty.Value,
+	defaults InheritedWorkerDefaults,
+	scope string,
+	opts WorkerObjectOptions,
+) ([]NamedWorkerItem, error) {
 	items := make([]NamedWorkerItem, 0, listVal.LengthInt())
 	seen := make(map[string]struct{}, listVal.LengthInt())
 	idx := 0
 	for it := listVal.ElementIterator(); it.Next(); {
 		_, elem := it.Element()
-		item, err := DecodeWorkerObject(elem, defaults, fmt.Sprintf("%s workers element %d", scope, idx))
+		if opts.RejectElementUpstream {
+			raw, _ := elem.UnmarkDeep()
+			if raw != cty.NilVal && raw.Type().IsObjectType() {
+				if _, present := raw.AsValueMap()["upstream"]; present {
+					return nil, fail("%s workers[%d] must not set upstream; slices automatically chain from the preceding slice", scope, idx)
+				}
+			}
+		}
+		item, err := DecodeWorkerObjectWithOptions(elem, defaults, fmt.Sprintf("%s workers element %d", scope, idx), opts)
 		if err != nil {
 			return nil, err
 		}

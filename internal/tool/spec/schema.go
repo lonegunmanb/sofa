@@ -668,7 +668,7 @@ func isReservedIteratorName(name string) bool {
 	case "input", "output", "var", "local", "path",
 		"variable", "locals", "module", "source", "preserve",
 		"model_provider", "mcp_server", "sandbox", "harness",
-		"go_tool", "external_tool", "worker", "dynamic_worker", "merge":
+		"go_tool", "external_tool", "worker", "dynamic_worker", "merge", "serialized_worker":
 		return true
 	default:
 		return false
