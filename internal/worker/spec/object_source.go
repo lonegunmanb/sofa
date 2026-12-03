@@ -51,13 +51,21 @@ func (b *workerObjectBinder) bind(val cty.Value) string {
 }
 
 // buildWorkerObjectSource renders one workers element as the HCL source of the equivalent
-// `worker "<name>" { ... }` block.
-func buildWorkerObjectSource(name string, attrs map[string]cty.Value, binder *workerObjectBinder) (string, error) {
+// `worker "<name>" { ... }` block. rawExprs splices an attribute as verbatim HCL text
+// instead of a bound leaf value; it is keyed by attribute name and only used for the
+// serialized_worker upstream inheritance.
+func buildWorkerObjectSource(name string, attrs map[string]cty.Value, binder *workerObjectBinder, rawExprs map[string]string) (string, error) {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "worker %q {\n", name)
-	for _, key := range sortedValueKeys(attrs) {
+	for _, key := range workerObjectSourceKeys(attrs, rawExprs) {
 		if key == "name" {
 			continue
+		}
+		if raw, ok := rawExprs[key]; ok {
+			if _, present := attrs[key]; !present {
+				fmt.Fprintf(&sb, "  %s = %s\n", key, raw)
+				continue
+			}
 		}
 		val := attrs[key]
 		if val == cty.NilVal {
@@ -73,6 +81,20 @@ func buildWorkerObjectSource(name string, attrs map[string]cty.Value, binder *wo
 	}
 	sb.WriteString("}\n")
 	return sb.String(), nil
+}
+
+func workerObjectSourceKeys(attrs map[string]cty.Value, rawExprs map[string]string) []string {
+	keys := make([]string, 0, len(attrs)+len(rawExprs))
+	for key := range attrs {
+		keys = append(keys, key)
+	}
+	for key := range rawExprs {
+		if _, present := attrs[key]; !present {
+			keys = append(keys, key)
+		}
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func writeWorkerObjectMember(sb *strings.Builder, indent, blockType string, val cty.Value, binder *workerObjectBinder) error {
@@ -260,23 +282,26 @@ func sortedValueKeys(vals map[string]cty.Value) []string {
 
 // parseWorkerObjectSource parses synthesized worker source into a golden block, mirroring
 // how the plan loader wraps real blocks (labels carry the empty module prefix).
-func parseWorkerObjectSource(source, name string) (*golden.HclBlock, error) {
-	filename := fmt.Sprintf("dynamic_worker.%s.sofa.hcl", name)
+func parseWorkerObjectSource(source, name, blockType string) (*golden.HclBlock, error) {
+	if blockType == "" {
+		blockType = "dynamic_worker"
+	}
+	filename := fmt.Sprintf("%s.%s.sofa.hcl", blockType, name)
 	syntaxFile, diags := hclsyntax.ParseConfig([]byte(source), filename, hcl.InitialPos)
 	if diags.HasErrors() {
-		return nil, fail("dynamic_worker worker %q: %w", name, diags)
+		return nil, fail("%s worker %q: %w", blockType, name, diags)
 	}
 	writeFile, diags := hclwrite.ParseConfig([]byte(source), filename, hcl.InitialPos)
 	if diags.HasErrors() {
-		return nil, fail("dynamic_worker worker %q: %w", name, diags)
+		return nil, fail("%s worker %q: %w", blockType, name, diags)
 	}
 	syntaxBody, ok := syntaxFile.Body.(*hclsyntax.Body)
 	if !ok || len(syntaxBody.Blocks) != 1 {
-		return nil, fail("dynamic_worker worker %q: could not synthesize the worker block", name)
+		return nil, fail("%s worker %q: could not synthesize the worker block", blockType, name)
 	}
 	writeBlocks := writeFile.Body().Blocks()
 	if len(writeBlocks) != 1 {
-		return nil, fail("dynamic_worker worker %q: could not synthesize the worker block", name)
+		return nil, fail("%s worker %q: could not synthesize the worker block", blockType, name)
 	}
 	sb := syntaxBody.Blocks[0]
 	cloned := &hclsyntax.Block{

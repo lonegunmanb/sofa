@@ -303,8 +303,8 @@ func (p *PreserveBlock) Decode(block *golden.HclBlock, ctx *hcl.EvalContext) err
 }
 
 // decodePreserveUpstream restricts the shorthand to code-producing block values
-// whose branch is protected by the block itself (worker/merge), never source
-// blocks or { source, ref } fallback literals.
+// whose branch is protected by the block itself (worker/merge/serialized_worker),
+// never source blocks or { source, ref } fallback literals.
 func decodePreserveUpstream(val cty.Value, name string) (specpkg.ResolvedUpstream, error) {
 	scope := fmt.Sprintf("preserve %q upstream", name)
 	if val == cty.NilVal {
@@ -315,7 +315,7 @@ func decodePreserveUpstream(val cty.Value, name string) (specpkg.ResolvedUpstrea
 		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must not be null", scope)
 	}
 	if !unmarked.Type().IsObjectType() {
-		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must reference a worker or merge block", scope)
+		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must reference a worker, merge, or serialized_worker block", scope)
 	}
 	attrTypes := unmarked.Type().AttributeTypes()
 	kind := ""
@@ -329,15 +329,15 @@ func decodePreserveUpstream(val cty.Value, name string) (specpkg.ResolvedUpstrea
 	case "source":
 		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must not reference a source block; source branches are protected by the source block itself", scope)
 	case "dynamic_worker":
-		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must reference a single worker or merge block, not a dynamic_worker block", scope)
-	case "worker", "merge":
+		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must reference a single worker, merge, or serialized_worker block, not a dynamic_worker block", scope)
+	case "worker", "merge", "serialized_worker":
 	case "":
 		if _, hasSource := attrTypes["source"]; hasSource {
-			return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must not use a { source, ref } fallback literal; reference worker.<name> or merge.<name> directly", scope)
+			return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must not use a { source, ref } fallback literal; reference worker.<name>, merge.<name>, or serialized_worker.<name> directly", scope)
 		}
-		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must reference a worker or merge block", scope)
+		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must reference a worker, merge, or serialized_worker block", scope)
 	default:
-		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must reference a worker or merge block, got kind %q", scope, kind)
+		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s must reference a worker, merge, or serialized_worker block, got kind %q", scope, kind)
 	}
 	if _, ok := attrTypes["work_branch"]; !ok {
 		return specpkg.ResolvedUpstream{}, fmt.Errorf("%s %s object is malformed; it must carry work_branch", scope, kind)

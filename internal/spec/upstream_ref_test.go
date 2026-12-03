@@ -49,6 +49,19 @@ func testMergeValue() cty.Value {
 	})
 }
 
+func testSerializedWorkerValue() cty.Value {
+	return cty.ObjectVal(map[string]cty.Value{
+		"address":       cty.StringVal("serialized_worker.impl"),
+		"kind":          cty.StringVal("serialized_worker"),
+		"name":          cty.StringVal("impl"),
+		"url":           cty.StringVal("https://github.com/acme/repo.git"),
+		"work_branch":   cty.StringVal("sofa/serialized_worker/impl"),
+		"commit_sha":    cty.StringVal("3333333333333333333333333333333333333333"),
+		"workers":       cty.UnknownVal(cty.Map(cty.EmptyObject)),
+		"work_branches": cty.UnknownVal(cty.List(cty.String)),
+	})
+}
+
 func parseExprForTest(t *testing.T, source string, variables map[string]cty.Value) (UpstreamSpec, ResolvedUpstream, bool, error) {
 	t.Helper()
 	expr, diags := hclsyntax.ParseExpression([]byte(source), "test.hcl", hcl.Pos{Line: 1, Column: 1})
@@ -97,6 +110,33 @@ func TestParseUpstreamValueAcceptsProducingBlocks(t *testing.T) {
 				Ref:        "sofa/merge/integrate",
 				CommitSHA:  "2222222222222222222222222222222222222222",
 				SourceAddr: "merge.integrate",
+			},
+		},
+		{
+			name:  "serialized_worker block",
+			value: testSerializedWorkerValue(),
+			expected: ResolvedUpstream{
+				URL:        "https://github.com/acme/repo.git",
+				Ref:        "sofa/serialized_worker/impl",
+				CommitSHA:  "3333333333333333333333333333333333333333",
+				SourceAddr: "serialized_worker.impl",
+			},
+		},
+		{
+			name: "serialized_worker value before it ran",
+			value: cty.ObjectVal(map[string]cty.Value{
+				"address":       cty.StringVal("serialized_worker.impl"),
+				"kind":          cty.StringVal("serialized_worker"),
+				"name":          cty.StringVal("impl"),
+				"url":           cty.StringVal("https://github.com/acme/repo.git"),
+				"work_branch":   cty.UnknownVal(cty.String),
+				"commit_sha":    cty.UnknownVal(cty.String),
+				"workers":       cty.UnknownVal(cty.Map(cty.EmptyObject)),
+				"work_branches": cty.UnknownVal(cty.List(cty.String)),
+			}),
+			expected: ResolvedUpstream{
+				URL:        "https://github.com/acme/repo.git",
+				SourceAddr: "serialized_worker.impl",
 			},
 		},
 	}
@@ -208,6 +248,27 @@ func TestParseUpstreamValueRejectsInvalidValues(t *testing.T) {
 			value: cty.ObjectVal(map[string]cty.Value{
 				"address": cty.StringVal("merge.integrate"),
 				"kind":    cty.StringVal("merge"),
+			}),
+			contains: "is malformed",
+		},
+		{
+			name: "malformed serialized_worker object",
+			value: cty.ObjectVal(map[string]cty.Value{
+				"address": cty.StringVal("serialized_worker.impl"),
+				"kind":    cty.StringVal("serialized_worker"),
+				"name":    cty.StringVal("impl"),
+				"url":     cty.StringVal("https://github.com/acme/repo.git"),
+			}),
+			contains: "is malformed",
+		},
+		{
+			name: "serialized_worker object missing commit_sha",
+			value: cty.ObjectVal(map[string]cty.Value{
+				"address":     cty.StringVal("serialized_worker.impl"),
+				"kind":        cty.StringVal("serialized_worker"),
+				"name":        cty.StringVal("impl"),
+				"url":         cty.StringVal("https://github.com/acme/repo.git"),
+				"work_branch": cty.StringVal("sofa/serialized_worker/impl"),
 			}),
 			contains: "is malformed",
 		},

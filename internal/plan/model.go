@@ -20,20 +20,21 @@ var (
 	mcpResourceIDPattern = regexp.MustCompile(`^mcp_resource_.+_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
 
 	validNodeKinds = map[string]struct{}{
-		"source":         {},
-		"preserve":       {},
-		"sandbox":        {},
-		"harness":        {},
-		"model_provider": {},
-		"mcp_server":     {},
-		"go_tool":        {},
-		"external_tool":  {},
-		"worker":         {},
-		"dynamic_worker": {},
-		"merge":          {},
-		"module":         {},
-		"action":         {},
-		"trap":           {},
+		"source":            {},
+		"preserve":          {},
+		"sandbox":           {},
+		"harness":           {},
+		"model_provider":    {},
+		"mcp_server":        {},
+		"go_tool":           {},
+		"external_tool":     {},
+		"worker":            {},
+		"dynamic_worker":    {},
+		"serialized_worker": {},
+		"merge":             {},
+		"module":            {},
+		"action":            {},
+		"trap":              {},
 	}
 )
 

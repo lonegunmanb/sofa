@@ -212,6 +212,17 @@ preserve "keep" {
 		require.Equal(t, "merge.pre.work_branch", block.Branch.Expression)
 	})
 
+	t.Run("derives from serialized_worker block", func(t *testing.T) {
+		block := decodePreserveBlock(t, `
+preserve "keep" {
+  upstream = serialized_worker.impl
+}
+`, preserveUpstreamContext())
+		require.NoError(t, block.ExecuteDuringPlan())
+		require.Equal(t, repoURL, block.URL)
+		require.Equal(t, "serialized_worker.impl.work_branch", block.Branch.Expression)
+	})
+
 	t.Run("known work branch is validated", func(t *testing.T) {
 		block := decodePreserveBlock(t, `
 preserve "keep" {
@@ -336,6 +347,18 @@ func preserveUpstreamContext() *hcl.EvalContext {
 				"kind":          cty.StringVal("dynamic_worker"),
 				"name":          cty.StringVal("impl"),
 				"workers":       cty.UnknownVal(cty.DynamicPseudoType),
+				"work_branches": cty.UnknownVal(cty.List(cty.String)),
+			}),
+		}),
+		"serialized_worker": cty.ObjectVal(map[string]cty.Value{
+			"impl": cty.ObjectVal(map[string]cty.Value{
+				"address":       cty.StringVal("serialized_worker.impl"),
+				"kind":          cty.StringVal("serialized_worker"),
+				"name":          cty.StringVal("impl"),
+				"url":           cty.StringVal(repoURL),
+				"work_branch":   cty.UnknownVal(cty.String),
+				"commit_sha":    cty.UnknownVal(cty.String),
+				"workers":       cty.UnknownVal(cty.Map(cty.EmptyObject)),
 				"work_branches": cty.UnknownVal(cty.List(cty.String)),
 			}),
 		}),

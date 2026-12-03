@@ -155,6 +155,12 @@ func (idx *planIndex) indexMCPServer(entry indexedNode) {
 	}
 }
 
+// isWorkersListKind reports whether a plan node kind expands into one instance per
+// workers element, so expanded addresses such as "kind.name[\"key\"]" resolve to the base node.
+func isWorkersListKind(kind string) bool {
+	return kind == "dynamic_worker" || kind == "serialized_worker"
+}
+
 func (idx *planIndex) lookup(addr string) (indexedNode, bool) {
 	if entry, ok := idx.byCanonical[addr]; ok {
 		return entry, true
@@ -168,11 +174,11 @@ func (idx *planIndex) lookup(addr string) (indexedNode, bool) {
 	// dynamic_worker.verify["key"] or module.child.dynamic_worker.verify[key]
 	if bracket := strings.LastIndexByte(addr, '['); bracket > 0 && strings.HasSuffix(addr, "]") {
 		base := addr[:bracket]
-		if entry, ok := idx.byCanonical[base]; ok && entry.node.Kind == "dynamic_worker" {
+		if entry, ok := idx.byCanonical[base]; ok && isWorkersListKind(entry.node.Kind) {
 			return entry, true
 		}
 		if localMap := idx.byLocalInPlan[idx.rootPlan]; localMap != nil {
-			if entry, ok := localMap[base]; ok && entry.node.Kind == "dynamic_worker" {
+			if entry, ok := localMap[base]; ok && isWorkersListKind(entry.node.Kind) {
 				return entry, true
 			}
 		}
@@ -191,6 +197,13 @@ func (idx *planIndex) collectNodeRefs(entry indexedNode, dst map[string]struct{}
 		if !idx.collectKnownWorkersRefs(entry, node.Config, dst) {
 			idx.collectDeferredWorkersRefs(entry, node.Config, dst, map[string]struct{}{entry.node.Address: {}})
 		}
+	case "serialized_worker":
+		if !idx.collectKnownWorkersRefs(entry, node.Config, dst) {
+			idx.collectDeferredWorkersRefs(entry, node.Config, dst, map[string]struct{}{entry.node.Address: {}})
+		}
+		// Every slice inherits the block-level upstream instead of declaring its own,
+		// so the upstream source's env refs belong to this node as well.
+		idx.collectSourceRefsForNode(entry, node.Config, dst)
 	case "merge":
 		idx.collectSourceRefsForNode(entry, node.Config, dst)
 	case "action":
@@ -284,7 +297,7 @@ func referencedBlockAddress(traversal hcl.Traversal) (string, bool) {
 			return "", false
 		}
 		return root.Name + "." + attr.Name + "." + name.Name, true
-	case "source", "sandbox", "harness", "model_provider", "go_tool", "mcp_server", "external_tool", "worker", "merge", "dynamic_worker":
+	case "source", "sandbox", "harness", "model_provider", "go_tool", "mcp_server", "external_tool", "worker", "merge", "dynamic_worker", "serialized_worker":
 		return root.Name + "." + attr.Name, true
 	}
 	return "", false
@@ -298,6 +311,11 @@ func (idx *planIndex) collectReferencedBlockRefs(target indexedNode, dst map[str
 		if !idx.collectKnownWorkersRefs(target, target.node.Config, dst) {
 			idx.collectDeferredWorkersRefs(target, target.node.Config, dst, seen)
 		}
+	case "serialized_worker":
+		if !idx.collectKnownWorkersRefs(target, target.node.Config, dst) {
+			idx.collectDeferredWorkersRefs(target, target.node.Config, dst, seen)
+		}
+		idx.collectSourceRefsForNode(target, target.node.Config, dst)
 	case "merge":
 		idx.collectSourceRefsForNode(target, target.node.Config, dst)
 	case "action":

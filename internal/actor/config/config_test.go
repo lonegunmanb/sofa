@@ -1209,3 +1209,111 @@ func writeHCL(t *testing.T, path, content string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(path, []byte(strings.TrimLeft(content, "\n")), 0o600))
 }
+
+const serializedWorkerEnvRefsHCL = `
+source "primary" {
+  url       = "https://github.com/example/primary.git"
+  branch    = "main"
+  token_ref = "HOST_PRIMARY_GIT_TOKEN"
+}
+
+sandbox "s" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "work_h" {
+  env_refs = {
+    CONTAINER_API_KEY = "HOST_WORK_HARNESS_KEY"
+  }
+}
+
+model_provider "work_mp" {
+  type        = "openai"
+  endpoint    = "https://api.openai.com/v1"
+  api_key_ref = "HOST_WORK_OPENAI_KEY"
+}
+
+worker "generate" {
+  upstream      = source.primary
+  model         = "gpt-5"
+  system_prompt = "generate a branch name"
+}
+
+serialized_worker "static_slices" {
+  upstream = worker.generate
+
+  workers = [
+    {
+      name          = "slice-0"
+      harness       = harness.work_h
+      model_provider = model_provider.work_mp
+      model         = "gpt-5"
+      system_prompt = "slice 0"
+    },
+    {
+      name          = "slice-1"
+      harness       = harness.work_h
+      model         = "gpt-5"
+      system_prompt = "slice 1"
+    },
+  ]
+}
+
+serialized_worker "deferred_slices" {
+  upstream = source.primary
+
+  workers = [
+    for key in jsondecode(worker.generate.work_branch) : {
+      name           = key
+      harness        = harness.work_h
+      model_provider = model_provider.work_mp
+      model          = "gpt-5"
+      system_prompt  = "deferred ${key}"
+    }
+  ]
+}
+`
+
+func TestSerializedWorkerEnvRefs(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCL(t, filepath.Join(rootDir, "main.sofa.hcl"), serializedWorkerEnvRefsHCL)
+
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{
+		Context:   context.Background(),
+		Directory: rootDir,
+	})
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	require.NoError(t, cfg.RunPlan())
+
+	planned, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+
+	expected := []string{
+		"HOST_PRIMARY_GIT_TOKEN",
+		"HOST_WORK_HARNESS_KEY",
+		"HOST_WORK_OPENAI_KEY",
+	}
+	assert.Equal(t, expected, configactor.ExtractPlanEnvRefs(planned))
+
+	for _, addr := range []string{
+		"serialized_worker.static_slices",
+		`serialized_worker.static_slices["slice-0"]`,
+	} {
+		refs, err := configactor.ExtractNodeEnvRefs(planned, addr)
+		require.NoError(t, err, addr)
+		assert.Equal(t, expected, refs, "%s must expose every element harness/sandbox/model_provider env ref", addr)
+	}
+
+	deferredRefs, err := configactor.ExtractNodeEnvRefs(planned, "serialized_worker.deferred_slices")
+	require.NoError(t, err)
+	assert.Equal(t, expected, deferredRefs, "a deferred workers_expr list must still expose its env refs")
+
+	assert.NotContains(t, configactor.ExtractPlanEnvRefs(planned), "CONTAINER_API_KEY")
+}

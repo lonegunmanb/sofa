@@ -1619,3 +1619,88 @@ func ctyStringList(t *testing.T, v cty.Value) []string {
 }
 
 var _ = hex.EncodeToString
+
+func TestPlanAcceptsSerializedWorkerNodeKindAndRoundTrips(t *testing.T) {
+	t.Parallel()
+
+	workers := cty.TupleVal([]cty.Value{
+		cty.ObjectVal(map[string]cty.Value{
+			"name":     cty.StringVal("slice-1"),
+			"prompt":   cty.StringVal("first slice"),
+			"upstream": cty.UnknownVal(cty.String),
+		}),
+		cty.ObjectVal(map[string]cty.Value{
+			"name":     cty.StringVal("slice-0"),
+			"prompt":   cty.StringVal("zeroth slice"),
+			"upstream": cty.UnknownVal(cty.String),
+		}),
+	})
+	original, err := plan.New(plan.Args{
+		Directory:  "/tmp/root",
+		BundlePath: "config",
+		Nodes: []plan.NodeSpec{
+			{
+				Address: "serialized_worker.impl",
+				Kind:    "serialized_worker",
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"name":          cty.StringVal("impl"),
+					"upstream":      cty.UnknownVal(cty.String),
+					"upstream_expr": cty.StringVal("source.repo"),
+					"workers":       workers,
+					"workers_expr":  cty.StringVal("local.slices"),
+				}),
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	node, ok := findPlanNode(original.Nodes(), "serialized_worker.impl")
+	require.True(t, ok)
+	assert.Equal(t, "serialized_worker", node.Kind)
+
+	encoded, err := plan.Marshal(original)
+	require.NoError(t, err)
+	roundTripped, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	roundTrippedNode, ok := findPlanNode(roundTripped.Nodes(), "serialized_worker.impl")
+	require.True(t, ok, "serialized_worker node must survive the encode/decode round trip")
+	assert.Equal(t, "serialized_worker", roundTrippedNode.Kind)
+	assert.True(t, node.Config.RawEquals(roundTrippedNode.Config),
+		"serialized_worker config must round-trip unchanged: %#v != %#v", node.Config, roundTrippedNode.Config)
+}
+
+func TestDisplayStripsSerializedWorkerInternalExprFields(t *testing.T) {
+	t.Parallel()
+
+	p, err := plan.New(plan.Args{
+		Directory:  "/tmp/root",
+		BundlePath: "config",
+		Nodes: []plan.NodeSpec{
+			{
+				Address: "serialized_worker.impl",
+				Kind:    "serialized_worker",
+				Config: cty.ObjectVal(map[string]cty.Value{
+					"name":          cty.StringVal("impl"),
+					"upstream":      cty.UnknownVal(cty.String),
+					"upstream_expr": cty.StringVal("leak-upstream-expr"),
+					"workers": cty.TupleVal([]cty.Value{
+						cty.ObjectVal(map[string]cty.Value{
+							"name":                cty.StringVal("keep-serialized-slice"),
+							"deferred_expression": cty.StringVal("leak-deferred-expression"),
+						}),
+					}),
+					"workers_expr": cty.StringVal("leak-workers-expr"),
+				}),
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	displayed, err := plan.Display(p)
+	require.NoError(t, err)
+	assert.Contains(t, displayed, "keep-serialized-slice")
+	assert.NotContains(t, displayed, "leak-upstream-expr")
+	assert.NotContains(t, displayed, "leak-workers-expr")
+	assert.NotContains(t, displayed, "leak-deferred-expression")
+}

@@ -149,8 +149,23 @@ func decodeMergeHCL(t *testing.T, source string, variables map[string]cty.Value,
 	ctx.Variables["dynamic_worker"] = cty.ObjectVal(map[string]cty.Value{
 		"verify": dynamicWorkerValue("verify"),
 	})
+	serializedValue := func(name, url string) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{
+			"address":       cty.StringVal("serialized_worker." + name),
+			"kind":          cty.StringVal("serialized_worker"),
+			"name":          cty.StringVal(name),
+			"url":           cty.StringVal(url),
+			"work_branch":   cty.UnknownVal(cty.String),
+			"commit_sha":    cty.UnknownVal(cty.String),
+			"workers":       cty.UnknownVal(cty.Map(cty.EmptyObject)),
+			"work_branches": cty.UnknownVal(cty.List(cty.String)),
+		})
+	}
 	ctx.Variables["merge"] = cty.ObjectVal(map[string]cty.Value{
 		"pre": mergeValue("pre", repoURL),
+	})
+	ctx.Variables["serialized_worker"] = cty.ObjectVal(map[string]cty.Value{
+		"impl": serializedValue("impl", repoURL),
 	})
 	sourceValue := func(name, url string) cty.Value {
 		return cty.ObjectVal(map[string]cty.Value{
@@ -262,7 +277,7 @@ merge "integrate" {
 			_, err := decodeMergeHCL(t, src, nil, nil)
 			require.Error(t, err)
 			require.ErrorContains(t, err,
-				`merge "integrate" sources must reference worker, dynamic_worker, or merge blocks directly, not branch strings`)
+				`merge "integrate" sources must reference worker, dynamic_worker, merge, or serialized_worker blocks directly, not branch strings`)
 		})
 	}
 
@@ -630,4 +645,40 @@ merge "integrate" {
 `
 	_, err := decodeMergeHCL(t, src, mergeTestActionVariables(), nil)
 	require.ErrorContains(t, err, `merge "integrate" after element 0 reference address must be a non-empty string`)
+}
+
+func TestMergeAcceptsSerializedWorkerSources(t *testing.T) {
+	src := `
+merge "integrate" {
+  upstream = serialized_worker.impl
+  sources  = [worker.a, serialized_worker.impl]
+}
+`
+	m, err := decodeMergeHCL(t, src, nil, nil)
+	require.NoError(t, err)
+	cfg := m.MergeConfig()
+	require.Equal(t, "https://github.com/example/repo.git", cfg.UpstreamURL)
+
+	unmarked, _ := cfg.Sources.UnmarkDeep()
+	require.True(t, unmarked.IsKnown())
+	require.Equal(t, 2, unmarked.LengthInt())
+}
+
+func TestMergeRejectsMalformedSerializedWorkerSources(t *testing.T) {
+	vars := map[string]cty.Value{
+		"serialized_worker": cty.ObjectVal(map[string]cty.Value{
+			"impl": cty.ObjectVal(map[string]cty.Value{
+				"kind": cty.StringVal("serialized_worker"),
+			}),
+		}),
+	}
+	src := `
+merge "integrate" {
+  upstream = source.repo
+  sources  = [worker.a, serialized_worker.impl]
+}
+`
+	_, err := decodeMergeHCL(t, src, vars, nil)
+	require.Error(t, err)
+	require.ErrorContains(t, err, "must reference a serialized_worker block")
 }

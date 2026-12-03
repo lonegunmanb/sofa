@@ -302,7 +302,7 @@ func (m *MergeBlock) resolveUpstreamSourceURL(reg ModuleRegistry) (string, error
 							}
 						}
 					}
-				case "worker", "dynamic_worker", "merge":
+				case "worker", "dynamic_worker", "merge", "serialized_worker":
 					if len(traversal) >= 2 {
 						if wAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
 							addr := traversal.RootName() + "." + wAttr.Name
@@ -464,7 +464,7 @@ func decodeMergeSources(block *golden.HclBlock, ctx *hcl.EvalContext, scope stri
 	return val, attr.ExprString(), nil
 }
 
-const mergeSourcesBlockRefMessage = "%s sources must reference worker, dynamic_worker, or merge blocks directly, not branch strings"
+const mergeSourcesBlockRefMessage = "%s sources must reference worker, dynamic_worker, merge, or serialized_worker blocks directly, not branch strings"
 
 // rejectMergeBranchStringRefs fails fast on any `.work_branch` / `.work_branches`
 // traversal so branch-string spellings report a single deterministic message even
@@ -535,7 +535,7 @@ func validateMergeSourcesValue(val cty.Value, scope string) error {
 	case vt.IsObjectType():
 		return validateMergeSourceElement(unmarked, scope)
 	default:
-		return fmt.Errorf("%s sources must reference worker, dynamic_worker, or merge blocks directly, not %s", scope, vt.FriendlyName())
+		return fmt.Errorf("%s sources must reference worker, dynamic_worker, merge, or serialized_worker blocks directly, not %s", scope, vt.FriendlyName())
 	}
 }
 
@@ -565,20 +565,20 @@ func validateMergeSourceElement(elem cty.Value, scope string) error {
 		return nil
 	}
 	if !vt.IsObjectType() {
-		return fmt.Errorf("%s sources elements must reference worker, dynamic_worker, or merge blocks directly, not %s", scope, vt.FriendlyName())
+		return fmt.Errorf("%s sources elements must reference worker, dynamic_worker, merge, or serialized_worker blocks directly, not %s", scope, vt.FriendlyName())
 	}
 	kind := mergeSourceKind(unmarked)
 	switch kind {
-	case "worker", "merge", "dynamic_worker":
+	case "worker", "merge", "dynamic_worker", "serialized_worker":
 		if err := corespec.ValidateBlockReference(unmarked, kind, scope+" sources element"); err != nil {
 			return err
 		}
 		return nil
 	case "source":
-		return fmt.Errorf("%s sources must reference worker, dynamic_worker, or merge blocks directly; a source block cannot be merged", scope)
+		return fmt.Errorf("%s sources must reference worker, dynamic_worker, merge, or serialized_worker blocks directly; a source block cannot be merged", scope)
 	case "":
 		if _, hasSource := vt.AttributeTypes()["source"]; hasSource {
-			return fmt.Errorf("%s sources must reference worker, dynamic_worker, or merge blocks directly; a { source, ref } fallback is not a merge candidate", scope)
+			return fmt.Errorf("%s sources must reference worker, dynamic_worker, merge, or serialized_worker blocks directly; a { source, ref } fallback is not a merge candidate", scope)
 		}
 		if _, hasWorkBranch := vt.AttributeTypes()["work_branch"]; hasWorkBranch {
 			if _, hasSHA := vt.AttributeTypes()["commit_sha"]; hasSHA {
@@ -586,9 +586,9 @@ func validateMergeSourceElement(elem cty.Value, scope string) error {
 				return nil
 			}
 		}
-		return fmt.Errorf("%s sources elements must reference worker, dynamic_worker, or merge blocks directly", scope)
+		return fmt.Errorf("%s sources elements must reference worker, dynamic_worker, merge, or serialized_worker blocks directly", scope)
 	default:
-		return fmt.Errorf("%s sources must reference worker, dynamic_worker, or merge blocks directly, got kind %q", scope, kind)
+		return fmt.Errorf("%s sources must reference worker, dynamic_worker, merge, or serialized_worker blocks directly, got kind %q", scope, kind)
 	}
 }
 

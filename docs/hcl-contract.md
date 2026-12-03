@@ -60,14 +60,14 @@ preserve "reviewed_slice" {
 }
 
 preserve "pre_merge" {
-  upstream = merge.pre # 接受的块类型：worker / merge（后续切片扩展 serialized_worker）
+  upstream = merge.pre # 接受的块类型：worker / merge / serialized_worker
 }
 ```
 
 `preserve` 的分支来源契约：
 
 - `branch` 与 `upstream` 至多其一：同时声明 → `preserve %q cannot set both branch and upstream`；都不声明 → `preserve %q MUST declare branch or upstream`。
-- `upstream` 只接受 `worker` / `merge` 块对象；`upstream = source.project` → `preserve "x".upstream must not reference a source block; source branches are protected by the source block itself`；`{ source = source.project, ref = "..." }` 回退字面量 → `preserve "x".upstream must not use a { source, ref } fallback literal; reference worker.<name> or merge.<name> directly`。
+- `upstream` 只接受 `worker` / `merge` / `serialized_worker` 块对象；`upstream = source.project` → `preserve "x".upstream must not reference a source block; source branches are protected by the source block itself`；`{ source = source.project, ref = "..." }` 回退字面量 → `preserve "x".upstream must not use a { source, ref } fallback literal; reference worker.<name>, merge.<name>, or serialized_worker.<name> directly`。
 - 省略 `url` 时：声明 `upstream` 则自动注入 `<upstream>.url`（**不要求 Root 恰好 1 个 source**）；仅声明 `branch` 时保持旧行为，需 Root 恰好 1 个 `source`，否则报 `preserve %q omits url, but no source block is declared in %s` 或 `preserve %q omits url, but multiple source blocks are declared in %s (%s); set url explicitly`。
 - 显式 `url` 与 `upstream` 的仓库不一致时报 `preserve %q url %q must match upstream url %q`。
 - `branch` 字符串形态的 `branch_expr` 行为完全不变（Apply 期按原表达式重算）。
@@ -316,15 +316,15 @@ worker "implement" {
 QC 意见使用 `severity` 分级：`blocker` 仅用于真实工程缺陷（逻辑或契约错误、安全/隔离不变量违背、缺失测试、门禁失败、越界修改），`suggestion` 用于文档措辞和风格建议。只有未关闭的 `blocker` 阻止 `sofa_qc_submit_verdict` 选择 `pass` 或允许选择 `revise`；仍处于打开状态的 `suggestion` 不阻塞通过。省略 `severity` 的历史调用按 `blocker` 处理。
 
 **`upstream` 引用契约**：
-`upstream` 是 `worker` / `merge` 的统一上游引用，取值必须是**代码生产块的块引用**或**显式回退对象**，绝不能是裸分支名字符串；Plan 期解析为 `{ URL, Ref, CommitSHA, SourceAddr }`，Apply 期按同一契约二次校验后固定起始 SHA。
+`upstream` 是 `worker` / `merge` / `serialized_worker` 的统一上游引用，取值必须是**代码生产块的块引用**或**显式回退对象**，绝不能是裸分支名字符串；Plan 期解析为 `{ URL, Ref, CommitSHA, SourceAddr }`，Apply 期按同一契约二次校验后固定起始 SHA。
 
 | 形态 | 写法 | 语义 |
 | --- | --- | --- |
-| A（块引用） | `upstream = source.repo` / `upstream = worker.plan` / `upstream = merge.integrate` | 读取生产块暴露的 `{ kind, url, branch\|work_branch, commit_sha }`；`commit_sha` 已知时**直接**作为起算 SHA（不再按分支名反查），未知时用块的 `url` + 分支名解析 |
+| A（块引用） | `upstream = source.repo` / `upstream = worker.plan` / `upstream = merge.integrate` / `upstream = serialized_worker.impl` | 读取生产块暴露的 `{ kind, url, branch\|work_branch, commit_sha }`；`commit_sha` 已知时**直接**作为起算 SHA（不再按分支名反查），未知时用块的 `url` + 分支名解析 |
 | B（显式回退） | `upstream = { source = source.repo, ref = "release/1.0" }`（或标签 `ref = "v1.2.0"`） | 对象必须**恰好**包含 `source` 与 `ref` 两个键；`source` 必须是 `source` 块引用，`ref` 必须是合法分支或标签名 |
 | C（Apply 期延迟） | `upstream = module.front.out` / 受控组合（`module.*`、`local.*` 根） | Plan 期不整体已知时保留表达式文本，Apply 期求值后按 A / B 规则重新校验 |
 
-只读暴露契约：`source.<name>` → `{ address, kind = "source", name, url, branch, commit_sha }`；`worker.<name>` → `{ address, kind = "worker", name, url, work_branch, commit_sha, artifact [, result] }`；`merge.<name>` → `{ address, kind = "merge", name, url, work_branch, commit_sha }`；`dynamic_worker.<name>.workers["<key>"]` 元素形如 `{ url, work_branch, commit_sha, artifact [, result] }`（不带 `kind`，按 worker 形态识别）。整块 `dynamic_worker.<name>` 不是合法 upstream，必须下沉到具体实例键。`source` / `harness` / `model_provider` / `preserve` / `tool` 等非代码生产块一律拒绝。
+只读暴露契约：`source.<name>` → `{ address, kind = "source", name, url, branch, commit_sha }`；`worker.<name>` → `{ address, kind = "worker", name, url, work_branch, commit_sha, artifact [, result] }`；`merge.<name>` → `{ address, kind = "merge", name, url, work_branch, commit_sha }`；`dynamic_worker.<name>.workers["<key>"]` 元素形如 `{ url, work_branch, commit_sha, artifact [, result] }`（不带 `kind`，按 worker 形态识别）。整块 `dynamic_worker.<name>` 不是合法 upstream，必须下沉到具体实例键。`serialized_worker.<name>` 整块是合法 upstream（与 `worker` / `merge` 同形态的代码生产块，只读暴露 `{ address, kind = "serialized_worker", name, url, work_branch, commit_sha, workers, work_branches }`），其工作是最后一片切片的最终提交。`source` / `harness` / `model_provider` / `preserve` / `tool` 等非代码生产块一律拒绝。
 
 固定报错文本（子串稳定，便于断言）：`unsupported argument "based_source" in worker block`（旧属性无兼容别名）、`upstream is required`、`upstream requires a block reference, not a branch name`（裸字符串，并提示改写为 `upstream = source.<name>`，而不是 `upstream = source.<name>.branch`）、`upstream fallback object must contain exactly "source" and "ref"`（键集不符）、`upstream deferred expression may only reference module or local roots`（Form C 根集合受限）。
 
@@ -390,15 +390,62 @@ dynamic_worker "verify_notifications" {
 
 > 该块的 `after = [...]` 契约（元素类型、串行执行语义、Plan 期顺序与只读校验）见下方「#### 7) `worker` / `dynamic_worker` / `merge` 的 `after = [...]` 契约」。
 
+#### 4b) `serialized_worker "<name>"`
+
+`serialized_worker` 是**严格串行切片**的声明式块：`workers` 列表的**索引顺序即切片顺序**，切片 `i` 的基线永远是切片 `i-1` 的最终提交（切片 0 的基线是本块 `upstream` 解析出的提交），因此天然不存在并发、`parallelism` 与 `serial` 的概念。本块当前只负责**可规划、可导出、可检视**；严格串行滚动派发（含重跑级联）由后续切片实现。
+
+- `upstream` **必填**，与 §2.2.3「`upstream` 引用契约」完全一致（A / B / C 三形态），可引用 `source` / `worker` / `merge` / `serialized_worker`。
+- `workers` **必填**，必须是 `list(object)` / `tuple`，元素即一份 `worker` 块体，用显式 `name` 命名；索引顺序即切片顺序。
+- 块级只允许 `upstream`、`workers` 两个实参与 `golden` 元属性（`golden.MetaAttributeNames`，即 `for_each`、`depends_on`），唯一允许的嵌套块是元嵌套块（`golden.MetaNestedBlockNames`，即 `precondition`，以及原生展开用的 `dynamic`）。
+- 单例继承与 `dynamic_worker` 完全一致：元素省略 `sandbox` / `harness` / `model_provider` 时按模块唯一默认块解析，报错文案与 `dynamic_worker` 逐字节一致。
+- 元素**不得**声明 `upstream`（哪怕写 `upstream = null`）：切片之间的链路由块本身决定，报 `serialized_worker %q workers[%d] must not set upstream; slices automatically chain from the preceding slice`。元素省略 `upstream` 时不是"缺省"，而是把块级 `upstream` 的**原始表达式**注入该元素，故 `upstream = module.front.out` 这类 Apply 期延迟取值依然成立（不伪造任何 URL / 分支占位值）。
+
+固定报错文本（子串稳定，便于断言）：
+
+- `serialized_worker block must have exactly one name`
+- `unsupported argument %q in serialized_worker block`
+- `unsupported block type %q in serialized_worker block`
+- `serialized_worker %q does not accept parallelism; slices always run strictly one after another`
+- `serialized_worker %q does not accept serial; slices always run strictly one after another`
+- `serialized_worker %q upstream is required`
+- `serialized_worker %q workers is required`
+- `serialized_worker %q workers must not be null`
+- `serialized_worker %q workers[%d] must not set upstream; slices automatically chain from the preceding slice`
+- `serialized_worker %q declares duplicate worker name %q`
+- `serialized_worker no longer supports dynamic "worker" blocks; declare workers = [for ... : { ... }] instead`
+
+对外只读暴露 `{ address, kind = "serialized_worker", name, url, work_branch, commit_sha, workers (map, 键为元素 name), work_branches (list, 索引顺序) }`；`work_branch` / `commit_sha` / `workers` / `work_branches` 在 Plan 期均为 unknown，Apply 期确定后 `work_branches` 按切片索引顺序供 `merge.sources` 等下游消费，`work_branch` / `commit_sha` 指向**最后一片**的最终提交。
+
+```hcl
+serialized_worker "slices" {
+  upstream = source.project
+
+  workers = [
+    for slice_key in jsondecode(worker.discover.work_branch) : {
+      name          = slice_key
+      model         = var.model
+      system_prompt = "实现切片 ${slice_key}。"
+    }
+  ]
+
+  precondition {
+    condition     = length(var.required_slices) > 0
+    error_message = "至少需要一个切片。"
+  }
+}
+```
+
+计划文件键名：`name`、`upstream`、`upstream_expr`、`workers`、`workers_expr`；展示视图隐藏 `upstream_expr` / `workers_expr`，但保留 `workers`。
+
 #### 5) `merge "<name>"`
 
 纯确定性串行集成工序（不内置改业务代码的冲突修复 Agent，采用**严格源头负责制**）：若候选分支 rebase 冲突或未通过 `gatekeeper` 重测，丢弃临时树，将原上游 `worker` 新一轮基线升级至当前集成分支最新 SHA 并附带报错证据精准退回原 `worker` 修复；合入成功后禁止回滚，仅允许向前修复。
 
 > **旧版人工审批开关属性已移除**：`merge` 同样不再接受该属性，人工评审改为 `after = [trap.human.<name>]`；残留声明会在 Plan 期由 schema 校验直接拒绝（`unsupported argument ... in merge block`）。
 
-`merge` 的 `upstream` 必填并与 `worker` 共用同一套「`upstream` 引用契约」（含 A / B / C 三形态、只读 `{ address, kind = "merge", name, url, work_branch, commit_sha }` 暴露、`unsupported argument "based_source" in merge block` 报错）。
+`merge` 的 `upstream` 必填并与 `worker` 共用同一套「`upstream` 引用契约」（含 A / B / C 三形态、可引用 `source` / `worker` / `merge` / `serialized_worker`、只读 `{ address, kind = "merge", name, url, work_branch, commit_sha }` 暴露、`unsupported argument "based_source" in merge block` 报错）。
 
-`sources` 与 `upstream` 统一为**代码产出块引用**（不再接受分支名字符串）：可写单个 `dynamic_worker` 块引用，或由 `worker` / `merge` / `dynamic_worker` 块引用组成的非空 `list` / `tuple` / `set`；Apply 期未知值（如 `values(worker.matrix)`、`concat(...)`、module 输出）会延迟到 Apply 期展开。
+`sources` 与 `upstream` 统一为**代码产出块引用**（不再接受分支名字符串）：可写单个 `dynamic_worker` 块引用，或由 `worker` / `merge` / `dynamic_worker` / `serialized_worker` 块引用组成的非空 `list` / `tuple` / `set`；Apply 期未知值（如 `values(worker.matrix)`、`concat(...)`、module 输出）会延迟到 Apply 期展开。
 
 - 顺序语义：`sources` 按声明顺序展开；`dynamic_worker` 元素按其 `workers` 列表索引顺序逐实例展开为各自的 `work_branch`；`dynamic_worker` 零实例时立即在 `BaseSHA` 收敛（0 次 `EnqueueCandidate`）。
 - 流式语义：每个候选完成即刻单独入队，绝不等待兄弟实例，也不等待仅出现在 `sources` 中的非 `upstream` 候选。

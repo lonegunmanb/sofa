@@ -31,7 +31,7 @@ func validateWorkerFallbacks(blocks []*golden.HclBlock) error {
 		switch block.Type {
 		case "worker":
 			workers[address] = block
-		case "dynamic_worker":
+		case "dynamic_worker", "serialized_worker":
 			dynamicWorkers[address] = block
 		}
 	}
@@ -49,7 +49,7 @@ func validateWorkerFallbacks(blocks []*golden.HclBlock) error {
 		switch block.Type {
 		case "worker":
 			walkPositiveBlockTraversals(block, true, visit)
-		case "dynamic_worker":
+		case "dynamic_worker", "serialized_worker":
 			walkDynamicWorkerTraversals(block, visit)
 		default:
 			walkPositiveBlockTraversals(block, false, visit)
@@ -266,7 +266,7 @@ func (c *SofaConfig) ValidateWorkerFallbackTargets(workerAddress string, targets
 			}
 		}
 		switch b.(type) {
-		case *workerspec.DynamicWorkerBlock:
+		case *workerspec.DynamicWorkerBlock, *workerspec.SerializedWorkerBlock:
 			walkDynamicWorkerTraversals(b.HclBlock(), visit)
 		case *workerspec.WorkerBlock:
 			walkPositiveBlockTraversals(b.HclBlock(), true, visit)

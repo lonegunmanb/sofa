@@ -228,6 +228,10 @@ func stripInternalExprFields(kind string, view any) {
 	case "dynamic_worker":
 		delete(cfgMap, "workers_expr")
 		stripWorkerElementInternalFields(cfgMap["workers"])
+	case "serialized_worker":
+		delete(cfgMap, "workers_expr")
+		delete(cfgMap, "upstream_expr")
+		stripWorkerElementInternalFields(cfgMap["workers"])
 	case "module":
 		delete(cfgMap, "input_exprs")
 	case "preserve":

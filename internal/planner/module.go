@@ -845,7 +845,7 @@ func (c *SofaConfig) resolveExpressionSourceURLs(expr hcl.Expression, eachForEac
 						}
 					}
 				}
-			case "dynamic_worker", "merge":
+			case "dynamic_worker", "merge", "serialized_worker":
 				if len(traversal) >= 2 {
 					if uAttr, ok := traversal[1].(hcl.TraverseAttr); ok {
 						addr := traversal.RootName() + "." + uAttr.Name

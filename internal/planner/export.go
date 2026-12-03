@@ -77,6 +77,7 @@ func (c *SofaConfig) exportPlan(opts ExportOptions, deferredValidations map[stri
 			*mcpspec.ServerBlock,
 			*workerspec.WorkerBlock,
 			*workerspec.DynamicWorkerBlock,
+			*workerspec.SerializedWorkerBlock,
 			*mergespec.MergeBlock,
 			*modulespec.ModuleBlock:
 			exportedAddrs[addr] = struct{}{}
@@ -308,6 +309,15 @@ func (c *SofaConfig) exportNode(
 			Kind:             "dynamic_worker",
 			Dependencies:     deps,
 			Config:           encodeDynamicWorkerConfig(b.DynamicWorkerConfig()),
+			Origin:           origin,
+		}, nil
+	case *workerspec.SerializedWorkerBlock:
+		return plan.NodeSpec{
+			Address:          addr,
+			CanonicalAddress: canonical,
+			Kind:             "serialized_worker",
+			Dependencies:     deps,
+			Config:           encodeSerializedWorkerConfig(b.SerializedWorkerConfig()),
 			Origin:           origin,
 		}, nil
 	case *mergespec.MergeBlock:
@@ -915,6 +925,20 @@ func encodeDynamicWorkerConfig(cfg workerspec.DynamicConfig) cty.Value {
 		"parallelism":  optionalIntPtrVal(cfg.Parallelism),
 		"workers":      workersVal,
 		"workers_expr": cty.StringVal(cfg.WorkersExpr),
+	})
+}
+
+func encodeSerializedWorkerConfig(cfg workerspec.SerializedConfig) cty.Value {
+	workersVal := cfg.Workers
+	if workersVal == cty.NilVal {
+		workersVal = cty.DynamicVal
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"name":          cty.StringVal(cfg.Name),
+		"upstream":      ctyUpstreamVal(cfg.Upstream),
+		"upstream_expr": cty.StringVal(cfg.UpstreamExpr),
+		"workers":       workersVal,
+		"workers_expr":  cty.StringVal(cfg.WorkersExpr),
 	})
 }
 
