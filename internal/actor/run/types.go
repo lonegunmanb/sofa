@@ -109,6 +109,29 @@ type NodeRunSummary struct {
 	DynamicKeys            []string                     `json:"dynamic_keys,omitempty"`
 	ErrorMessage           string                       `json:"error_message,omitempty"`
 	AfterSteps             []AfterStepRecord            `json:"after_steps,omitempty"`
+	// InitialRepoURL/InitialRef/InitialBaseSHA expose the pinned upstream triple a
+	// serialized_worker chain always re-derives slice 0 from.
+	InitialRepoURL string `json:"initial_repo_url,omitempty"`
+	InitialRef     string `json:"initial_ref,omitempty"`
+	InitialBaseSHA string `json:"initial_base_sha,omitempty"`
+	// WorkBranches lists the published branch of every serialized_worker slice in
+	// declaration order as far as the rolling chain got.
+	WorkBranches []string `json:"work_branches,omitempty"`
+	// Slices reports the per-slice rolling state of a serialized_worker chain.
+	Slices []SerializedSliceSummary `json:"slices,omitempty"`
+}
+
+// SerializedSliceSummary is the observability view of one serialized_worker slice.
+type SerializedSliceSummary struct {
+	Address    string          `json:"address"`
+	Key        string          `json:"key"`
+	Status     node.NodeStatus `json:"status"`
+	WorkBranch string          `json:"work_branch,omitempty"`
+	CommitSHA  string          `json:"commit_sha,omitempty"`
+	// BasedSource/BaseSHA expose the locked baseline the slice was dispatched from, which is
+	// always the preceding slice's published (work_branch, commit_sha) pair.
+	BasedSource string `json:"based_source,omitempty"`
+	BaseSHA     string `json:"base_sha,omitempty"`
 }
 
 // AfterStepRecord is one persisted step of a host node's serial `after` chain. The RunActor

@@ -2477,3 +2477,333 @@ func TestBuildEvalContext_ForEachKeysContainingDots(t *testing.T) {
 	actionVal := ctx.Variables["action"].GetAttr("git_push").GetAttr("push").GetAttr("v1.0")
 	assert.Equal(t, "action.git_push.push[v1.0]", actionVal.GetAttr("address").AsString())
 }
+
+func serializedWorkerFixture(t *testing.T) (*plan.Plan, *hcl.EvalContext) {
+	t.Helper()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "host"
+}
+
+harness "copilot" {}
+
+serialized_worker "impl" {
+  upstream = source.project
+  workers = [
+    {
+      name          = "slice-0"
+      model         = "gpt-5"
+      system_prompt = "First."
+    },
+    {
+      name          = "slice-1"
+      model         = "gpt-5"
+      system_prompt = "Second."
+    },
+  ]
+}
+
+serialized_worker "empty" {
+  upstream = source.project
+  workers  = []
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Sources: map[string]applyeval.SourceRuntimeState{
+			"source.project": {
+				Address:   "source.project",
+				Name:      "project",
+				URL:       "https://github.com/example/sofa.git",
+				Branch:    "main",
+				CommitSHA: "sha-source",
+			},
+		},
+	})
+	require.NoError(t, err)
+	return planned, ctx
+}
+
+func TestBuildEvalContext_SerializedWorkerValue_Shape(t *testing.T) {
+	t.Parallel()
+
+	planned, ctx := serializedWorkerFixture(t)
+
+	pending := ctx.Variables["serialized_worker"].GetAttr("impl")
+	keys := pending.AsValueMap()
+	require.Len(t, keys, 8)
+	for _, k := range []string{"address", "kind", "name", "url", "work_branch", "commit_sha", "workers", "work_branches"} {
+		require.Contains(t, keys, k)
+	}
+	assert.Equal(t, "serialized_worker.impl", pending.GetAttr("address").AsString())
+	assert.Equal(t, "serialized_worker", pending.GetAttr("kind").AsString())
+	assert.Equal(t, "impl", pending.GetAttr("name").AsString())
+	assert.Equal(t, "https://github.com/example/sofa.git", pending.GetAttr("url").AsString())
+	assert.False(t, pending.GetAttr("work_branch").IsKnown())
+	assert.False(t, pending.GetAttr("commit_sha").IsKnown())
+	assert.False(t, pending.GetAttr("workers").IsKnown())
+	assert.False(t, pending.GetAttr("work_branches").IsKnown())
+
+	doneCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Sources: map[string]applyeval.SourceRuntimeState{
+			"source.project": {
+				Address:   "source.project",
+				Name:      "project",
+				URL:       "https://github.com/example/sofa.git",
+				Branch:    "main",
+				CommitSHA: "sha-source",
+			},
+		},
+		SerializedWorkers: map[string]applyeval.SerializedWorkerRuntimeResult{
+			"serialized_worker.impl": {
+				Address:      "serialized_worker.impl",
+				Name:         "impl",
+				URL:          "https://github.com/example/sofa.git",
+				InitialURL:   "https://github.com/example/sofa.git",
+				WorkBranch:   "sofa/run/impl[slice-1]",
+				CommitSHA:    "sha1",
+				WorkBranches: []string{"sofa/run/impl[slice-0]", "sofa/run/impl[slice-1]"},
+				Workers: map[string]applyeval.WorkerRuntimeResult{
+					"slice-0": {Address: "serialized_worker.impl[slice-0]", Name: "slice-0", WorkBranch: "sofa/run/impl[slice-0]", CommitSHA: "sha0"},
+					"slice-1": {Address: "serialized_worker.impl[slice-1]", Name: "slice-1", WorkBranch: "sofa/run/impl[slice-1]", CommitSHA: "sha1"},
+				},
+				Completed: true,
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	done := doneCtx.Variables["serialized_worker"].GetAttr("impl")
+	assert.Equal(t, "sofa/run/impl[slice-1]", done.GetAttr("work_branch").AsString())
+	assert.Equal(t, "sha1", done.GetAttr("commit_sha").AsString())
+
+	workers := done.GetAttr("workers")
+	require.Equal(t, 2, workers.LengthInt())
+	slice0 := workers.Index(cty.StringVal("slice-0"))
+	assert.Equal(t, "serialized_worker.impl[slice-0]", slice0.GetAttr("address").AsString())
+	assert.Equal(t, "worker", slice0.GetAttr("kind").AsString())
+	assert.Equal(t, "slice-0", slice0.GetAttr("name").AsString())
+	assert.Equal(t, "sha0", slice0.GetAttr("commit_sha").AsString())
+
+	branches := done.GetAttr("work_branches")
+	require.Equal(t, 2, branches.LengthInt())
+	assert.Equal(t, "sofa/run/impl[slice-0]", branches.Index(cty.NumberIntVal(0)).AsString())
+	assert.Equal(t, "sofa/run/impl[slice-1]", branches.Index(cty.NumberIntVal(1)).AsString())
+}
+
+// TestBuildEvalContext_SerializedWorkerPartialProgress covers QC-007/FR-04: an incomplete rolling
+// chain still exposes the branches it already published, and leaves the unpublished positions
+// typed unknown instead of hiding all progress behind a wholly unknown list.
+func TestBuildEvalContext_SerializedWorkerPartialProgress(t *testing.T) {
+	t.Parallel()
+
+	planned, _ := serializedWorkerFixture(t)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Sources: map[string]applyeval.SourceRuntimeState{
+			"source.project": {
+				Address:   "source.project",
+				Name:      "project",
+				URL:       "https://github.com/example/sofa.git",
+				Branch:    "main",
+				CommitSHA: "sha-source",
+			},
+		},
+		SerializedWorkers: map[string]applyeval.SerializedWorkerRuntimeResult{
+			"serialized_worker.impl": {
+				Address:         "serialized_worker.impl",
+				Name:            "impl",
+				URL:             "https://github.com/example/sofa.git",
+				WorkBranches:    []string{"sofa/run/impl[slice-0]", "sofa/run/impl[slice-1]"},
+				WorkBranchKnown: []bool{true, false},
+				Workers: map[string]applyeval.WorkerRuntimeResult{
+					"slice-0": {Address: "serialized_worker.impl[slice-0]", Name: "slice-0", WorkBranch: "sofa/run/impl[slice-0]", CommitSHA: "sha0"},
+				},
+				Completed: false,
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	partial := ctx.Variables["serialized_worker"].GetAttr("impl")
+	branches := partial.GetAttr("work_branches")
+	require.Equal(t, 2, branches.LengthInt())
+	first := branches.Index(cty.NumberIntVal(0))
+	require.True(t, first.IsKnown(), "an already published slice must be exposed")
+	assert.Equal(t, "sofa/run/impl[slice-0]", first.AsString())
+	assert.False(t, branches.Index(cty.NumberIntVal(1)).IsKnown(),
+		"an undispatched slice stays unknown")
+
+	assert.False(t, partial.GetAttr("work_branch").IsKnown(), "the chain pair waits for completion")
+	assert.False(t, partial.GetAttr("commit_sha").IsKnown(), "the chain pair waits for completion")
+	slice0 := partial.GetAttr("workers").Index(cty.StringVal("slice-0"))
+	assert.Equal(t, "sha0", slice0.GetAttr("commit_sha").AsString(),
+		"a finished slice exposes its own published pair")
+}
+
+// TestSerializedWorkerCaller_UsesResolvedRuntimeURL covers QC-007: with a deferred `upstream` the
+// plan carries no repository URL, so the actor-resolved runtime URL must win.
+func TestSerializedWorkerCaller_UsesResolvedRuntimeURL(t *testing.T) {
+	t.Parallel()
+
+	node := plan.NodeSpec{
+		Address: "serialized_worker.impl",
+		Kind:    "serialized_worker",
+		Config: cty.ObjectVal(map[string]cty.Value{
+			"upstream":            cty.UnknownVal(cty.String),
+			"upstream_expr":       cty.StringVal("module.setup.repo_url"),
+			"upstream_url":        cty.StringVal(""),
+			"source_url":          cty.StringVal(""),
+			"url":                 cty.StringVal(""),
+			"workers":             cty.ListValEmpty(cty.String),
+			"upstream_ref":        cty.StringVal("main"),
+			"upstream_commit_sha": cty.StringVal(""),
+		}),
+	}
+	res := applyeval.WorkerRuntimeResult{
+		Address:    "serialized_worker.impl[slice-0]",
+		Name:       "slice-0",
+		WorkBranch: "sofa/run/impl[slice-0]",
+		CommitSHA:  "sha0",
+	}
+
+	caller := applyeval.SerializedWorkerCaller(node, "slice-0", res, "https://github.com/example/resolved.git")
+	assert.Equal(t, "https://github.com/example/resolved.git", caller.URL,
+		"the resolved runtime repository URL must win over the deferred plan attributes")
+	assert.Equal(t, "serialized_worker", caller.Kind)
+	assert.Equal(t, "slice-0", caller.Name)
+	assert.Equal(t, "sofa/run/impl[slice-0]", caller.WorkBranch)
+	assert.Equal(t, "sha0", caller.CommitSHA)
+
+	blank := applyeval.SerializedWorkerCaller(node, "slice-0", res, "")
+	assert.Empty(t, blank.URL, "a deferred upstream leaves the plan attributes empty")
+}
+
+func TestEvalSerializedWorker_InitialUpstreamAndOrderedItems(t *testing.T) {
+	t.Parallel()
+
+	planned, ctx := serializedWorkerFixture(t)
+	node := nodeByAddress(t, planned, "serialized_worker.impl")
+
+	ev, err := applyeval.EvalSerializedWorker(ctx, node, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.NoError(t, err)
+	assert.Equal(t, "serialized_worker.impl", ev.Address)
+	assert.Equal(t, "impl", ev.Name)
+	assert.Equal(t, "https://github.com/example/sofa.git", ev.URL)
+	assert.Equal(t, "main", ev.Ref)
+	assert.Equal(t, "sha-source", ev.CommitSHA)
+
+	require.Len(t, ev.Workers, 2)
+	assert.Equal(t, []string{"slice-0", "slice-1"}, []string{ev.Workers[0].Name, ev.Workers[1].Name})
+	for _, w := range ev.Workers {
+		assert.NotEqual(t, cty.NilVal, w.Config.Upstream)
+		upstream, _ := w.Config.Upstream.UnmarkDeep()
+		require.True(t, upstream.IsWhollyKnown(), "slice %q upstream must be inherited from the parent", w.Name)
+		assert.Equal(t, "https://github.com/example/sofa.git", upstream.GetAttr("url").AsString())
+	}
+
+	emptyNode := nodeByAddress(t, planned, "serialized_worker.empty")
+	emptyEv, err := applyeval.EvalSerializedWorker(ctx, emptyNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.NoError(t, err)
+	assert.Empty(t, emptyEv.Workers)
+	assert.Equal(t, "sha-source", emptyEv.CommitSHA)
+}
+
+func TestEvalSerializedWorker_RejectsElementUpstream(t *testing.T) {
+	t.Parallel()
+
+	planned, ctx := serializedWorkerFixture(t)
+	node := nodeByAddress(t, planned, "serialized_worker.impl")
+
+	// 054a rejects an element-level upstream at plan time, so a compiled plan can never
+	// reach the apply-time decoder with one. Patch the recorded workers expression to
+	// prove the apply-time path keeps the same guard.
+	attrs := node.Config.AsValueMap()
+	attrs["workers_expr"] = cty.StringVal(`[
+		{ name = "slice-0", upstream = source.project, model = "gpt-5", system_prompt = "First." },
+	]`)
+	node.Config = cty.ObjectVal(attrs)
+
+	_, err := applyeval.EvalSerializedWorker(ctx, node, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "serialized_worker")
+	assert.Contains(t, err.Error(), "upstream")
+}
+
+func TestEvalSerializedWorker_DeferredWorkersExpr(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "host"
+}
+
+harness "copilot" {}
+
+variable "slices" {
+  type    = list(object({ name = string }))
+  default = []
+}
+
+locals {
+  slice_specs = length(var.slices) == 0 ? [{ name = "only" }] : var.slices
+}
+
+serialized_worker "impl" {
+  upstream = source.project
+  workers  = [for s in local.slice_specs : {
+    name          = s.name
+    model         = "gpt-5"
+    system_prompt = "Do ${s.name}."
+  }]
+}
+
+serialized_worker "empty" {
+  upstream = source.project
+  workers  = [for s in [] : {
+    name          = s.name
+    model         = "gpt-5"
+    system_prompt = "Do ${s.name}."
+  }]
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Sources: map[string]applyeval.SourceRuntimeState{
+			"source.project": {
+				Address:   "source.project",
+				Name:      "project",
+				URL:       "https://github.com/example/sofa.git",
+				Branch:    "main",
+				CommitSHA: "sha-source",
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	node := nodeByAddress(t, planned, "serialized_worker.impl")
+	ev, err := applyeval.EvalSerializedWorker(ctx, node, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.NoError(t, err)
+	require.Len(t, ev.Workers, 1)
+	assert.Equal(t, "only", ev.Workers[0].Name)
+
+	emptyNode := nodeByAddress(t, planned, "serialized_worker.empty")
+	emptyEv, err := applyeval.EvalSerializedWorker(ctx, emptyNode, workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.NoError(t, err)
+	assert.Empty(t, emptyEv.Workers)
+}

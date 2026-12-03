@@ -213,6 +213,203 @@ func materializeDynamicWorkerItem(
 	return mat, nil
 }
 
+// NamedWorkerEval pairs a serialized_worker slice name with its materialized config.
+type NamedWorkerEval struct {
+	Name   string
+	Config workerspec.Config
+}
+
+// SerializedWorkerEval is the apply-time materialization of a serialized_worker block:
+// the initial upstream triple plus every slice in declaration order.
+//
+// Unknown reports that the `workers` list itself is still deferred (a `for` over an artifact
+// dependent local, an unknown module output, ...). An unknown list is NOT an empty chain: the
+// caller must keep the chain pending and re-evaluate on a later pass instead of publishing a
+// pass-through result for a chain it could not read (Stage 5 §3.2).
+type SerializedWorkerEval struct {
+	Address   string
+	Name      string
+	URL       string
+	Ref       string
+	CommitSHA string
+	Unknown   bool
+	Workers   []NamedWorkerEval
+}
+
+// serializedWorkerDecoded is the ordered (name, item) decode of a workers expression before any
+// slice config is materialized. Freezing the names here keeps dispatch-time evaluation of a
+// single slice independent of the whole list.
+type serializedWorkerDecoded struct {
+	head  SerializedWorkerEval
+	items []workerspec.NamedWorkerItem
+}
+
+// EvalSerializedWorker materializes a planned serialized_worker node into its initial
+// upstream triple and the ordered slice configs. Slices always inherit the parent
+// `upstream`; declaration order is preserved verbatim because the runtime dispatches
+// them strictly one at a time.
+func EvalSerializedWorker(
+	ctx *hcl.EvalContext,
+	node plan.NodeSpec,
+	defaults workerspec.InheritedWorkerDefaults,
+	opts ...EvalOption,
+) (SerializedWorkerEval, error) {
+	evalOpts := resolveEvalOptions(nil, opts)
+	dec, err := decodeSerializedWorkerList(ctx, node, defaults)
+	if err != nil || dec.head.Unknown {
+		return dec.head, err
+	}
+	out := dec.head
+	out.Workers, err = materializeSerializedWorkerSlices(withNodeEachContext(ctx, node), node, dec.items, evalOpts, nil)
+	if err != nil {
+		return SerializedWorkerEval{}, err
+	}
+	return out, nil
+}
+
+// EvalSerializedWorkerItem materializes exactly ONE slice by name, for dispatch-time
+// re-evaluation after the plan context advanced. Later slices are deliberately never
+// materialized: their deferred element expressions must not be evaluated before their
+// predecessor published (Stage 5 §3.2 "materialize only the ready slice").
+func EvalSerializedWorkerItem(
+	ctx *hcl.EvalContext,
+	node plan.NodeSpec,
+	name string,
+	defaults workerspec.InheritedWorkerDefaults,
+	opts ...EvalOption,
+) (workerspec.Config, error) {
+	cfg, unknown, err := EvalSerializedWorkerSlice(ctx, node, name, defaults, opts...)
+	if err != nil {
+		return workerspec.Config{}, err
+	}
+	if unknown {
+		return workerspec.Config{}, fmt.Errorf("%s serialized_worker workers is not known yet", node.Address)
+	}
+	return cfg, nil
+}
+
+// EvalSerializedWorkerSlice materializes one slice by name and reports whether the workers list
+// is currently readable at all. A deferred list is not an error: the caller parks the chain and
+// retries instead of failing a resumable run or evaluating a later slice early (§3.2).
+func EvalSerializedWorkerSlice(
+	ctx *hcl.EvalContext,
+	node plan.NodeSpec,
+	name string,
+	defaults workerspec.InheritedWorkerDefaults,
+	opts ...EvalOption,
+) (workerspec.Config, bool, error) {
+	evalOpts := resolveEvalOptions(nil, opts)
+	dec, err := decodeSerializedWorkerList(ctx, node, defaults)
+	if err != nil {
+		return workerspec.Config{}, false, err
+	}
+	if dec.head.Unknown {
+		return workerspec.Config{}, true, nil
+	}
+	materialized, err := materializeSerializedWorkerSlices(withNodeEachContext(ctx, node), node, dec.items, evalOpts, []string{name})
+	if err != nil {
+		return workerspec.Config{}, false, err
+	}
+	if len(materialized) == 0 {
+		return workerspec.Config{}, false, fmt.Errorf("%s serialized_worker has no slice named %q", node.Address, name)
+	}
+	return materialized[0].Config, false, nil
+}
+
+// decodeSerializedWorkerList resolves the workers expression into the frozen ordered
+// (name, item) list without materializing any slice config.
+func decodeSerializedWorkerList(
+	ctx *hcl.EvalContext,
+	node plan.NodeSpec,
+	defaults workerspec.InheritedWorkerDefaults,
+) (serializedWorkerDecoded, error) {
+	var dec serializedWorkerDecoded
+	if node.Kind != "serialized_worker" {
+		return dec, fmt.Errorf("applyeval: expected serialized_worker node, got %q (%s)", node.Kind, node.Address)
+	}
+	if ctx == nil {
+		return dec, fmt.Errorf("applyeval: eval context is nil")
+	}
+	evalCtx := withNodeEachContext(ctx, node)
+
+	upstream, err := evalApplyUpstream(evalCtx, node.Config, node.Address)
+	if err != nil {
+		return dec, err
+	}
+	expr, err := serializedWorkerListExpr(node)
+	if err != nil {
+		return dec, err
+	}
+	items, _, err := workerspec.EvalSerializedWorkerList(
+		evalCtx,
+		expr,
+		defaults.WithContext(evalCtx),
+		node.Address,
+		readStringAttr(node.Config, "upstream_expr"),
+	)
+	if err != nil {
+		return dec, err
+	}
+	dec.head = SerializedWorkerEval{
+		Address:   node.Address,
+		Name:      nodeSimpleName(node, readStringAttr(node.Config, "name")),
+		URL:       upstream.URL,
+		Ref:       upstream.Ref,
+		CommitSHA: upstream.CommitSHA,
+		// A nil item slice is exactly the deferred-list signal of the frozen
+		// EvalSerializedWorkerList contract; a known empty list decodes to an empty slice.
+		Unknown: items == nil,
+	}
+	dec.items = items
+	return dec, nil
+}
+
+// materializeSerializedWorkerSlices materializes the requested slices in declaration order; a
+// nil/empty `only` set materializes every slice.
+func materializeSerializedWorkerSlices(
+	evalCtx *hcl.EvalContext,
+	node plan.NodeSpec,
+	items []workerspec.NamedWorkerItem,
+	evalOpts evalOptions,
+	only []string,
+) ([]NamedWorkerEval, error) {
+	want := make(map[string]struct{}, len(only))
+	for _, name := range only {
+		want[name] = struct{}{}
+	}
+	out := make([]NamedWorkerEval, 0, len(items))
+	for _, item := range items {
+		if len(want) > 0 {
+			if _, ok := want[item.Name]; !ok {
+				continue
+			}
+		}
+		mat, err := materializeDynamicWorkerItem(evalCtx, node, item, evalOpts)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, NamedWorkerEval{Name: item.Name, Config: mat})
+	}
+	return out, nil
+}
+
+func serializedWorkerListExpr(node plan.NodeSpec) (hcl.Expression, error) {
+	if raw := strings.TrimSpace(readStringAttr(node.Config, "workers_expr")); raw != "" {
+		expr, diags := hclsyntax.ParseExpression([]byte(raw), node.Address+".workers", hcl.InitialPos)
+		if diags.HasErrors() {
+			return nil, fmt.Errorf("%s workers: %w", node.Address, diags)
+		}
+		return expr, nil
+	}
+	if !hasAttr(node.Config, "workers") {
+		return nil, fmt.Errorf("%s serialized_worker missing workers", node.Address)
+	}
+	return staticValueExpr{
+		val: node.Config.GetAttr("workers"),
+		rng: hcl.Range{Filename: node.Address},
+	}, nil
+}
+
 // EvalMergeBase evaluates a planned merge node's upstream, metadata, and sources.
 // When upstream is wholly known while sources still contains Apply-time unknowns (such as
 // pending sibling dynamic_worker instances), it returns SourcesKnown = false and Sources = nil
@@ -1694,7 +1891,7 @@ func resolveSourceURLFromExprs(planned *plan.Plan, exprs []string) string {
 						}
 					}
 				}
-			case "worker", "dynamic_worker", "merge":
+			case "worker", "dynamic_worker", "serialized_worker", "merge":
 				if len(tr) >= 2 {
 					if attr, ok := tr[1].(hcl.TraverseAttr); ok {
 						addr := root + "." + attr.Name
@@ -1703,6 +1900,10 @@ func resolveSourceURLFromExprs(planned *plan.Plan, exprs []string) string {
 								urls[u] = struct{}{}
 							} else if n.Kind == "dynamic_worker" && hasAttr(n.Config, "content") {
 								if u := readStringAttr(n.Config.GetAttr("content"), "source_url"); u != "" {
+									urls[u] = struct{}{}
+								}
+							} else if n.Kind == "serialized_worker" && hasAttr(n.Config, "upstream") {
+								if u := readStringAttr(n.Config.GetAttr("upstream"), "url"); u != "" {
 									urls[u] = struct{}{}
 								}
 							}

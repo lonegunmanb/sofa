@@ -123,17 +123,28 @@ type nodeStateRecord struct {
 	CurrentEpoch      uint64          `json:"current_epoch"`
 	MergeEpoch        uint64          `json:"merge_epoch,omitempty"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource              string                         `json:"based_source,omitempty"`
-	BaseSHA                  string                         `json:"base_sha,omitempty"`
-	RepoURL                  string                         `json:"repo_url,omitempty"`
-	WorkBranch               string                         `json:"work_branch,omitempty"`
-	CommitSHA                string                         `json:"commit_sha,omitempty"`
-	Result                   *string                        `json:"result,omitempty"`
-	Artifacts                []artifact.PublishedArtifact   `json:"artifacts,omitempty"`
-	MergedIntoSharedBranch   bool                           `json:"merged_into_shared_branch,omitempty"`
-	DynamicExpanded          bool                           `json:"dynamic_expanded,omitempty"`
-	DynamicKeys              []string                       `json:"dynamic_keys,omitempty"`
-	DynamicElements          map[string]WireValue           `json:"dynamic_elements,omitempty"`
+	BasedSource            string                       `json:"based_source,omitempty"`
+	BaseSHA                string                       `json:"base_sha,omitempty"`
+	RepoURL                string                       `json:"repo_url,omitempty"`
+	WorkBranch             string                       `json:"work_branch,omitempty"`
+	CommitSHA              string                       `json:"commit_sha,omitempty"`
+	Result                 *string                      `json:"result,omitempty"`
+	Artifacts              []artifact.PublishedArtifact `json:"artifacts,omitempty"`
+	MergedIntoSharedBranch bool                         `json:"merged_into_shared_branch,omitempty"`
+	// ExternalMergedBranch/ExternalMergedSHA record a CONFIRMED external merge (a `github_pr`
+	// trap that reported the pull request merged upstream). They are tracked separately from a
+	// generic after-step (branch, sha) update because only a confirmed merge makes the published
+	// commit irreversible for any later rerun (Stage 5 §3.3).
+	ExternalMergedBranch string               `json:"external_merged_branch,omitempty"`
+	ExternalMergedSHA    string               `json:"external_merged_sha,omitempty"`
+	DynamicExpanded      bool                 `json:"dynamic_expanded,omitempty"`
+	DynamicKeys          []string             `json:"dynamic_keys,omitempty"`
+	DynamicElements      map[string]WireValue `json:"dynamic_elements,omitempty"`
+	// InitialRepoURL/InitialRef/InitialBaseSHA pin the upstream triple of a serialized_worker
+	// chain so slice 0 always restarts from the same base, even after a full cascade reset.
+	InitialRepoURL           string                         `json:"initial_repo_url,omitempty"`
+	InitialRef               string                         `json:"initial_ref,omitempty"`
+	InitialBaseSHA           string                         `json:"initial_base_sha,omitempty"`
 	Parallelism              *int                           `json:"parallelism,omitempty"`
 	TargetBranch             string                         `json:"target_branch,omitempty"`
 	SharedTargetBranch       bool                           `json:"shared_target_branch,omitempty"`
@@ -846,7 +857,7 @@ func seedPlanNodesRecursive(st *persistedRunState, p *plan.Plan, modulePrefix st
 	for _, n := range p.Nodes() {
 		canon := canonicalForNode(n, modulePrefix)
 		switch n.Kind {
-		case "worker", "dynamic_worker", "merge", "module", "preserve":
+		case "worker", "dynamic_worker", "serialized_worker", "merge", "module", "preserve":
 			if _, exists := st.Nodes[canon]; !exists {
 				epoch := uint64(1)
 				if n.Kind != "worker" {
@@ -1281,6 +1292,16 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		totalEnqueued += enqueuedNow
 
 		for _, advance := range planResult.reworkAdvances {
+			if isSerializedMergeSource(&st, advance.sourceCanon) {
+				a.mu.Lock()
+				cur, ok, loadErr := a.loadStateLocked(ctx)
+				if loadErr == nil && ok && advanceSerializedMergeReworkLocked(&cur, advance.mergeCanonAddr, advance.sourceCanon, advance.targetEpoch) {
+					_ = a.saveStateLocked(ctx, cur)
+					a.reconcileWake = true
+				}
+				a.mu.Unlock()
+				continue
+			}
 			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 			resp, advanceErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, advance.sourceCanon, &node.AdvanceForReworkReq{
 				BaseSHA:       advance.baseSHA,
@@ -1563,7 +1584,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				if rec := st.Nodes[canon]; rec != nil && isNodeSlotActive(rec.Status) {
 					activeInModule++
 				}
-			case "dynamic_worker":
+			case "dynamic_worker", "serialized_worker":
 				if rec := st.Nodes[canon]; rec != nil && rec.DynamicExpanded {
 					for _, k := range rec.DynamicKeys {
 						if inst := st.Nodes[dynamicInstanceCanon(canon, k)]; inst != nil && isNodeSlotActive(inst.Status) {
@@ -1606,7 +1627,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			if err != nil {
 				return err
 			}
-			if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, rec, mat, &res.dispatches); err != nil {
+			if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, rec, mat, nil, &res.dispatches); err != nil {
 				return err
 			}
 			rec.Status = node.StatusQueuedSlot
@@ -1737,7 +1758,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				if !ok {
 					return fmt.Errorf("dynamic_worker %s: worker %q is missing from the evaluated workers list", canon, k)
 				}
-				if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, &res.dispatches); err != nil {
+				if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, nil, &res.dispatches); err != nil {
 					return err
 				}
 				inst.Status = node.StatusQueuedSlot
@@ -1745,6 +1766,187 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				activeInDyn++
 				res.mutated = true
 			}
+
+		case "serialized_worker":
+			rec := ensureNodeRecord(st, n, modulePrefix)
+			if !areLocalDepsSucceeded(st, nodeByLocal, modulePrefix, n.Dependencies) {
+				continue
+			}
+			if !rec.DynamicExpanded {
+				ev, err := applyeval.EvalSerializedWorker(evalCtx, n, workerspec.ResolveInheritedWorkerDefaults(evalCtx), evalOpts...)
+				if err != nil {
+					return err
+				}
+				// The initial triple is pinned exactly ONCE, at first readiness: a branch/tag
+				// only upstream carries no commit SHA, and a moving ref must not be re-resolved
+				// on every reconcile/rerun (§3.2). The pin only resets when the plan's upstream
+				// itself changed, so it is preserved by a cascade reset.
+				if rec.InitialRepoURL != "" && (rec.InitialRepoURL != ev.URL || rec.InitialRef != ev.Ref) {
+					rec.InitialBaseSHA = ""
+				}
+				if ev.URL != "" {
+					rec.InitialRepoURL = ev.URL
+				}
+				if ev.Ref != "" {
+					rec.InitialRef = ev.Ref
+				}
+				if ev.CommitSHA != "" {
+					rec.InitialBaseSHA = ev.CommitSHA
+				}
+				if ev.Unknown {
+					// A deferred workers list is NOT an empty chain: keep the coordinator PENDING
+					// and re-evaluate on the next pass, so a `for` over a not-yet-published
+					// artifact can never be published as a zero-slice pass-through (§3.2).
+					rec.Status = node.StatusPending
+					continue
+				}
+				if rec.InitialBaseSHA == "" && rec.InitialRepoURL != "" && rec.InitialRef != "" {
+					pinnedSHA, pinErr := a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, rec.InitialRepoURL, rec.InitialRef)
+					if pinErr != nil {
+						return fmt.Errorf("serialized_worker %s: resolve initial upstream %s@%s: %w", canon, rec.InitialRepoURL, rec.InitialRef, pinErr)
+					}
+					if pinnedSHA == "" {
+						return fmt.Errorf("serialized_worker %s: initial upstream %s@%s resolved to an empty commit", canon, rec.InitialRepoURL, rec.InitialRef)
+					}
+					rec.InitialBaseSHA = pinnedSHA
+				}
+				keys := make([]string, 0, len(ev.Workers))
+				for _, item := range ev.Workers {
+					k := item.Name
+					keys = append(keys, k)
+					instCanon := dynamicInstanceCanon(canon, k)
+					if _, ok := st.Nodes[instCanon]; !ok {
+						st.Nodes[instCanon] = &nodeStateRecord{
+							Address:           fmt.Sprintf("%s[%s]", n.Address, k),
+							CanonicalAddress:  instCanon,
+							Kind:              "worker",
+							ModulePath:        modulePrefix,
+							ParentDynamicAddr: canon,
+							DynamicKey:        k,
+							Status:            node.StatusPending,
+							CurrentEpoch:      1,
+							MergeEpoch:        1,
+						}
+					}
+					// Capture the instance `after` chain while the bound workers value is
+					// still in scope; it is armed once the instance completes.
+					if seedErr := seedExpandedInstanceChainLocked(evalCtx, n, k, st.Nodes[instCanon]); seedErr != nil {
+						return seedErr
+					}
+				}
+				rec.DynamicKeys = keys
+				rec.DynamicExpanded = true
+				if len(keys) == 0 {
+					// Pass-through: an empty chain publishes the pinned upstream triple.
+					rec.RepoURL = rec.InitialRepoURL
+					rec.WorkBranch = rec.InitialRef
+					rec.CommitSHA = rec.InitialBaseSHA
+					rec.Status = node.StatusSucceeded
+				} else {
+					rec.Status = node.StatusRunning
+				}
+				res.mutated = true
+			}
+
+			if len(rec.DynamicKeys) == 0 {
+				if rec.Status != node.StatusSucceeded {
+					rec.RepoURL = rec.InitialRepoURL
+					rec.WorkBranch = rec.InitialRef
+					rec.CommitSHA = rec.InitialBaseSHA
+					rec.Status = node.StatusSucceeded
+					res.mutated = true
+				}
+				continue
+			}
+
+			allInstDone := true
+			anyInstWaiting := false
+			for _, k := range rec.DynamicKeys {
+				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
+				if inst == nil || inst.Status != node.StatusSucceeded {
+					allInstDone = false
+				}
+				if inst != nil && inst.Status == node.StatusWaitingHuman {
+					anyInstWaiting = true
+				}
+			}
+			if allInstDone {
+				// Every slice AND every slice after-chain finished: publish the rolling result.
+				applySerializedFinalPair(st, rec)
+				if rec.Status != node.StatusSucceeded {
+					rec.Status = node.StatusSucceeded
+					res.mutated = true
+				}
+				continue
+			}
+			aggregate := node.StatusRunning
+			if anyInstWaiting {
+				aggregate = node.StatusWaitingHuman
+			}
+			if rec.Status != aggregate {
+				rec.Status = aggregate
+				res.mutated = true
+			}
+
+			// Strict sequential rolling chain: at most ONE slice may be dispatched per pass and
+			// slice idx+1 is never started before slice idx (including its after chain) succeeded.
+			var readyConfig *workerspec.Config
+			for idx, k := range rec.DynamicKeys {
+				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
+				if inst == nil {
+					break
+				}
+				if inst.Status == node.StatusSucceeded {
+					continue
+				}
+				if inst.Status != node.StatusPending {
+					// QUEUED_SLOT/RUNNING/WAITING_HUMAN/FAILED (or a running after chain) blocks
+					// every later slice: never let idx+1 overtake idx.
+					break
+				}
+				if parallelBudget != nil && activeInModule >= *parallelBudget {
+					break
+				}
+				if readyConfig == nil {
+					// Materialize ONLY the ready slice: a later slice's deferred element
+					// expressions must never be evaluated before its predecessor published
+					// (§3.2 "materialize only the ready slice").
+					evaluated, unknown, evalErr := applyeval.EvalSerializedWorkerSlice(
+						evalCtx, n, k, workerspec.ResolveInheritedWorkerDefaults(evalCtx), evalOpts...,
+					)
+					if evalErr != nil {
+						return evalErr
+					}
+					if unknown {
+						// The frozen name list outlived a workers expression that went deferred
+						// again: park the chain instead of evaluating or failing it.
+						break
+					}
+					readyConfig = &evaluated
+				}
+				mat := *readyConfig
+				locked, baselineOK := serializedSliceBaseline(st, rec, idx)
+				if !baselineOK {
+					// Never fall back to the original upstream: an unpublished predecessor pair
+					// means the rolling chain cannot be continued correctly.
+					return fmt.Errorf(
+						"serialized_worker %s: slice %q cannot start: its predecessor published no complete (work_branch, commit_sha) pair",
+						canon, k,
+					)
+				}
+				// Record the locked triple before dispatch so nothing downstream can re-derive it.
+				inst.RepoURL = locked.repoURL
+				inst.BasedSource = locked.ref
+				inst.BaseSHA = locked.sha
+				if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, &locked, &res.dispatches); err != nil {
+					return err
+				}
+				inst.Status = node.StatusQueuedSlot
+				activeInModule++
+				res.mutated = true
+				break
+			}
+			continue
 
 		case "action", "trap":
 			// Declarative only: no top-level dispatch, see seedPlanNodesRecursive. A trap step is
@@ -2321,6 +2523,53 @@ func applyMergeSourceEpochAdvancedLocked(
 	return true
 }
 
+// advanceSerializedMergeReworkLocked reworks a serialized_worker merge source entirely locally.
+// The coordinator owns no NodeActor, no epoch and no dispatch state, so no AdvanceForRework RPC may
+// ever be sent to it. A serialized slice re-derives its own content on its fixed predecessor
+// baseline, so the merge's rework tip never rebases the chain: only the publishing (last) slice is
+// reset, and every earlier slice stays exactly as published (§3.3).
+func advanceSerializedMergeReworkLocked(
+	st *persistedRunState,
+	mergeAddr string,
+	source string,
+	targetEpoch uint64,
+) bool {
+	mergeRec := st.Nodes[mergeAddr]
+	srcRec := st.Nodes[source]
+	if mergeRec == nil || srcRec == nil || srcRec.Kind != "serialized_worker" || targetEpoch == 0 {
+		return false
+	}
+	ensureMergeCandidateTracking(mergeRec)
+	track, ok := mergeRec.MergeCandidates[source]
+	if !ok || track.State != protocol.MergeTrackReworkAdvancing {
+		return false
+	}
+	transition := protocol.LookupMergeTransition(track.State, protocol.MergeEvSourceEpochAdvanced, true)
+	if !transition.AllowSourceDispatch {
+		return false
+	}
+	if len(srcRec.DynamicKeys) == 0 {
+		return false
+	}
+	inst := st.Nodes[dynamicInstanceCanon(srcRec.CanonicalAddress, srcRec.DynamicKeys[len(srcRec.DynamicKeys)-1])]
+	if inst == nil {
+		return false
+	}
+	track.State = transition.NextState
+	setMergeCandidateState(mergeRec, source, track)
+	resetWorkerRecordForCascade(inst, true)
+	inst.WorkBranch = ""
+	updateDynamicAggregateStatus(st, srcRec)
+	return true
+}
+
+// isSerializedMergeSource reports whether a merge candidate source is a serialized_worker
+// coordinator rather than a dispatchable node actor.
+func isSerializedMergeSource(st *persistedRunState, source string) bool {
+	rec := st.Nodes[source]
+	return rec != nil && rec.Kind == "serialized_worker"
+}
+
 // resolveWorkerBasePair resolves the (BasedSource, BaseSHA) dispatch pair as a single unit.
 // A BaseSHA already locked by a merge rework (or by persisted state) keeps its paired source and
 // only re-derives the source when the persisted one is empty, so the pair is never torn.
@@ -2359,6 +2608,15 @@ func resolveWorkerBasePair(
 	return basedSource, baseSHA, nil
 }
 
+// workerDispatchBaseline is the (repoURL, ref, sha) triple a serialized_worker slice must start
+// from. It is derived and locked before dispatch so no later step can re-derive a moving ref or
+// rebase the slice onto the original upstream.
+type workerDispatchBaseline struct {
+	repoURL string
+	ref     string
+	sha     string
+}
+
 func (a *RunActor) prepareWorkerDispatchLocked(
 	ctx context.Context,
 	st *persistedRunState,
@@ -2370,9 +2628,18 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	plannedNode plan.NodeSpec,
 	rec *nodeStateRecord,
 	mat workerspec.Config,
+	locked *workerDispatchBaseline,
 	out *[]dispatchNodeAction,
 ) error {
-	repoURL := strings.TrimSpace(mat.SourceURL)
+	repoURL := ""
+	if locked != nil {
+		// A rolling baseline wins over the plan attributes: the slice must clone the URL its
+		// predecessor actually published on, never the original upstream.
+		repoURL = strings.TrimSpace(locked.repoURL)
+	}
+	if repoURL == "" {
+		repoURL = strings.TrimSpace(mat.SourceURL)
+	}
 	if repoURL == "" {
 		repoURL = strings.TrimSpace(mat.UpstreamURL)
 	}
@@ -2380,11 +2647,24 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 		repoURL = inferSingleSourceURL(st, currentPlan)
 	}
 
-	basedSource, baseSHA, pairErr := resolveWorkerBasePair(rec, mat, func(source string) (string, error) {
-		return a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, source)
-	})
-	if pairErr != nil {
-		return pairErr
+	var basedSource, baseSHA string
+	if locked != nil {
+		basedSource = strings.TrimSpace(locked.ref)
+		baseSHA = strings.TrimSpace(locked.sha)
+		if basedSource == "" {
+			basedSource = baseSHA
+		}
+		if baseSHA == "" {
+			return fmt.Errorf("%s rolling baseline has no commit: the predecessor published no (work_branch, commit_sha) pair", rec.CanonicalAddress)
+		}
+	} else {
+		var pairErr error
+		basedSource, baseSHA, pairErr = resolveWorkerBasePair(rec, mat, func(source string) (string, error) {
+			return a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, source)
+		})
+		if pairErr != nil {
+			return pairErr
+		}
 	}
 
 	rec.RepoURL = repoURL
@@ -2584,6 +2864,12 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 
 		case node.StatusWaitingHuman:
 			rec.Status = node.StatusWaitingHuman
+			// A parked serialized_worker slice parks the whole rolling chain immediately.
+			if rec.ParentDynamicAddr != "" {
+				if dynRec := st.Nodes[rec.ParentDynamicAddr]; dynRec != nil && dynRec.Kind == "serialized_worker" {
+					updateDynamicAggregateStatus(&st, dynRec)
+				}
+			}
 			if !st.ManualPaused && st.Status == RunStatusRunning {
 				st.Status = RunStatusWaitingHuman
 			}
@@ -2686,7 +2972,18 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 
 			// Compute affected downstream nodes from targetCanon (excluding targetCanon itself, which gets AdvanceForRework).
 			downstream := collectDownstreamNodes(loaded.Plan, &st, targetCanon)
-			if anyMergedIntoSharedBranch(&st, downstream) || targetRec.MergedIntoSharedBranch {
+			// A slice of a rolling chain owns no slice-to-slice DAG edge, so the failing slice drags
+			// its ordered suffix along, and so does the rewind target (§3.3). When the rewind target
+			// lives outside the chain the whole chain restarts from its pinned initial triple,
+			// otherwise the failing slice would stay wedged in FALLBACK_TRIGGERED.
+			notifyParent, _, notifySuffix := serializedSliceSuffix(&st, notice.NodeAddr)
+			targetParent, _, targetSuffix := serializedSliceSuffix(&st, targetCanon)
+			downstream = append(downstream, notifySuffix...)
+			downstream = append(downstream, targetSuffix...)
+			if notifyParent != nil && targetParent != notifyParent {
+				downstream = append(downstream, notifyParent.CanonicalAddress)
+			}
+			if anyMergedIntoSharedBranch(&st, downstream) || mergedIntoSharedBranch(targetRec) {
 				rec.Status = node.StatusFailed
 				st.Status = RunStatusFailed
 				st.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
@@ -2725,6 +3022,10 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 				}
 				if dsRec.Kind == "dynamic_worker" {
 					resetDynamicParentForCascade(&st, dsRec, &resetActs)
+					continue
+				}
+				if dsRec.Kind == "serialized_worker" {
+					resetSerializedParentForCascade(&st, dsRec, &resetActs)
 					continue
 				}
 				if dsRec.Kind == "module" {
@@ -3298,7 +3599,16 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 		return &OnMergeCandidateResultResp{Accepted: true, Duplicate: duplicate, RunStatus: st.Status}, nil
 	}
 
-	if advanceAction != nil {
+	if advanceAction != nil && isSerializedMergeSource(&st, advanceAction.sourceCanon) {
+		a.mu.Lock()
+		cur, ok, loadErr := a.loadStateLocked(ctx)
+		if loadErr == nil && ok && advanceSerializedMergeReworkLocked(&cur, advanceAction.mergeCanonAddr, advanceAction.sourceCanon, advanceAction.targetEpoch) {
+			_ = a.saveStateLocked(ctx, cur)
+			st = cur
+		}
+		a.mu.Unlock()
+		advanceAction = nil
+	} else if advanceAction != nil {
 		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, advanceAction.sourceCanon, &node.AdvanceForReworkReq{
 			BaseSHA:       advanceAction.baseSHA,
@@ -3473,7 +3783,7 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 			rec.Status = node.StatusPending
 			rec.ErrorMessage = ""
 		}
-		if rec.Kind == "dynamic_worker" && rec.DynamicExpanded && rec.Status != node.StatusSucceeded {
+		if (rec.Kind == "dynamic_worker" || rec.Kind == "serialized_worker") && rec.DynamicExpanded && rec.Status != node.StatusSucceeded {
 			updateDynamicAggregateStatus(&st, rec)
 		}
 	}
@@ -3543,7 +3853,18 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		}, nil
 	}
 
+	// A serialized_worker slice rerun keeps every earlier slice EXACTLY as published and resets
+	// every later slice, so the strict rolling chain re-serializes from the new output.
+	sliceParent, _, isSlice := serializedSliceTarget(&st, targetAddr)
+	forceClearBase := map[string]bool{}
 	affected := append([]string{targetAddr}, collectDownstreamNodes(loaded.Plan, &st, targetAddr)...)
+	if isSlice {
+		forceClearBase[targetAddr] = true
+		if parent, _, suffix := serializedSliceSuffix(&st, targetAddr); parent != nil {
+			sliceParent = parent
+			affected = append(affected, suffix...)
+		}
+	}
 	if anyMergedIntoSharedBranch(&st, affected) {
 		a.mu.Unlock()
 		return &RerunNodeResp{
@@ -3587,11 +3908,18 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 			resetMergeRecordForCascade(rec)
 		case "dynamic_worker":
 			resetDynamicParentForCascade(&st, rec, &resetNodes)
+		case "serialized_worker":
+			resetSerializedParentForCascade(&st, rec, &resetNodes)
 		case "module":
 			resetModuleRecordForCascade(rec)
 		case "worker":
-			clearBase := addr != targetAddr
+			clearBase := addr != targetAddr || forceClearBase[addr]
 			resetWorkerRecordForCascade(rec, clearBase)
+			if addr != targetAddr {
+				// Later slices must forget their published pair: reconcile re-dispatches them
+				// serially from the predecessor's NEW output.
+				rec.WorkBranch = ""
+			}
 			if rec.ParentDynamicAddr != "" {
 				if dyn := st.Nodes[rec.ParentDynamicAddr]; dyn != nil {
 					updateDynamicAggregateStatus(&st, dyn)
@@ -3599,6 +3927,9 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 			}
 			resetNodes = append(resetNodes, addr)
 		}
+	}
+	if isSlice && sliceParent != nil {
+		updateDynamicAggregateStatus(&st, sliceParent)
 	}
 
 	// Re-open Run status for re-execution.
@@ -3620,7 +3951,7 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 	}
 	for _, addr := range resetNodes {
 		resp, rErr := a.opts.NodeController.ResetForRerun(ctx, st.RunID, addr, &node.ResetForRerunReq{
-			ClearBaseSHA:       addr != targetAddr,
+			ClearBaseSHA:       addr != targetAddr || forceClearBase[addr],
 			ClearInterjections: true,
 			Reason:             req.Reason,
 		})
@@ -3882,8 +4213,12 @@ func (a *RunActor) GetRunState(ctx context.Context, _ *GetRunStateReq) (*GetRunS
 			DynamicKeys:            slices.Clone(rec.DynamicKeys),
 			AfterSteps:             slices.Clone(rec.AfterSteps),
 			ErrorMessage:           rec.ErrorMessage,
+			InitialRepoURL:         rec.InitialRepoURL,
+			InitialRef:             rec.InitialRef,
+			InitialBaseSHA:         rec.InitialBaseSHA,
 		})
 	}
+	attachSerializedSlices(&st, nodes)
 	sort.Slice(nodes, func(i, j int) bool {
 		return nodes[i].CanonicalAddress < nodes[j].CanonicalAddress
 	})
@@ -4171,11 +4506,12 @@ func buildScopeEvalContext(
 	}
 
 	rt := applyeval.RuntimeState{
-		Sources:        make(map[string]applyeval.SourceRuntimeState),
-		Workers:        make(map[string]applyeval.WorkerRuntimeResult),
-		DynamicWorkers: make(map[string]applyeval.DynamicWorkerRuntimeResult),
-		Merges:         make(map[string]applyeval.MergeRuntimeResult),
-		Modules:        make(map[string]applyeval.ModuleRuntimeResult),
+		Sources:           make(map[string]applyeval.SourceRuntimeState),
+		Workers:           make(map[string]applyeval.WorkerRuntimeResult),
+		DynamicWorkers:    make(map[string]applyeval.DynamicWorkerRuntimeResult),
+		SerializedWorkers: make(map[string]applyeval.SerializedWorkerRuntimeResult),
+		Merges:            make(map[string]applyeval.MergeRuntimeResult),
+		Modules:           make(map[string]applyeval.ModuleRuntimeResult),
 	}
 
 	for _, n := range effPlan.Nodes() {
@@ -4211,6 +4547,10 @@ func buildScopeEvalContext(
 					Instances: instances,
 				}
 			}
+		case "serialized_worker":
+			if rec := st.Nodes[canon]; rec != nil {
+				rt.SerializedWorkers[n.Address] = toSerializedWorkerRuntimeResult(n, rec, st, canon)
+			}
 		case "merge":
 			if rec := st.Nodes[canon]; rec != nil && rec.Status == node.StatusSucceeded {
 				rt.Merges[n.Address] = applyeval.MergeRuntimeResult{
@@ -4239,6 +4579,47 @@ func buildScopeEvalContext(
 	}
 
 	return applyeval.BuildEvalContext(effPlan, rt, applyeval.WithPlan(effPlan), applyeval.WithParentPlans(parentPlans...))
+}
+
+// toSerializedWorkerRuntimeResult projects a serialized_worker coordinator plus every slice that
+// already published a pair into the applyeval runtime state.
+func toSerializedWorkerRuntimeResult(
+	n plan.NodeSpec,
+	rec *nodeStateRecord,
+	st *persistedRunState,
+	canon string,
+) applyeval.SerializedWorkerRuntimeResult {
+	workers := make(map[string]applyeval.WorkerRuntimeResult, len(rec.DynamicKeys))
+	branches := make([]string, 0, len(rec.DynamicKeys))
+	known := make([]bool, 0, len(rec.DynamicKeys))
+	// Positions always follow the frozen declaration order, so a deferred consumer can tell a
+	// published slice from one that has not been dispatched yet (FR-04).
+	for _, k := range rec.DynamicKeys {
+		inst := st.Nodes[dynamicInstanceCanon(canon, k)]
+		if inst == nil {
+			branches = append(branches, "")
+			known = append(known, false)
+			continue
+		}
+		published := inst.Status == node.StatusSucceeded && inst.WorkBranch != ""
+		if published {
+			workers[k] = toWorkerRuntimeResult(fmt.Sprintf("%s[%s]", n.Address, k), k, inst)
+		}
+		branches = append(branches, inst.WorkBranch)
+		known = append(known, published)
+	}
+	return applyeval.SerializedWorkerRuntimeResult{
+		Address:         n.Address,
+		Name:            nodeSimpleName(n),
+		URL:             rec.InitialRepoURL,
+		InitialURL:      rec.InitialRepoURL,
+		WorkBranch:      rec.WorkBranch,
+		CommitSHA:       rec.CommitSHA,
+		WorkBranches:    branches,
+		WorkBranchKnown: known,
+		Workers:         workers,
+		Completed:       rec.Status == node.StatusSucceeded,
+	}
 }
 
 func toWorkerRuntimeResult(addr, name string, rec *nodeStateRecord) applyeval.WorkerRuntimeResult {
@@ -4318,8 +4699,7 @@ func areMergeBaseDepsSucceeded(
 			// while NOT blocking on pure candidate-producing sources referenced in sources_expr!
 			_, inBased := basedDeps[dep]
 			_, inSources := sourceDeps[dep]
-			if inSources && !inBased &&
-				(depNode.Kind == "worker" || depNode.Kind == "dynamic_worker" || depNode.Kind == "merge") {
+			if inSources && !inBased && isMergeCandidateKind(depNode.Kind) {
 				continue
 			}
 			if !isLocalDepSucceeded(st, depNode, modulePrefix) {
@@ -4336,7 +4716,7 @@ func areMergeBaseDepsSucceeded(
 		if !ok {
 			continue
 		}
-		if depNode.Kind == "worker" || depNode.Kind == "dynamic_worker" {
+		if isMergeCandidateKind(depNode.Kind) {
 			continue
 		}
 		if !isLocalDepSucceeded(st, depNode, modulePrefix) {
@@ -4446,9 +4826,7 @@ func collectMergeCandidateSources(
 	}
 
 	var candidateAddrs []string
-	isCandidateKind := func(kind string) bool {
-		return kind == "worker" || kind == "dynamic_worker" || kind == "merge"
-	}
+	isCandidateKind := isMergeCandidateKind
 	if len(refs) > 0 {
 		for _, ref := range refs {
 			if n, ok := nodeByLocal[ref]; ok && isCandidateKind(n.Kind) {
@@ -4502,6 +4880,18 @@ func collectMergeCandidateSources(
 				}
 			}
 		}
+		if rec.Kind == "serialized_worker" && rec.Status == node.StatusSucceeded &&
+			rec.WorkBranch != "" && rec.CommitSHA != "" {
+			// FR-16: only a complete published pair can feed a merge. An empty-chain pass-through
+			// has no commit at all, so it is never a merge source.
+			// A serialized_worker chain owns exactly ONE published branch: the last slice's.
+			// Its instances are never enumerated as separate merge sources.
+			out = append(out, mergeCandidateSource{
+				canonAddr:  rec.CanonicalAddress,
+				epoch:      rec.CurrentEpoch,
+				workBranch: rec.WorkBranch,
+			})
+		}
 	}
 	return out
 }
@@ -4544,7 +4934,7 @@ func areModuleChildrenSucceeded(st *persistedRunState, childPlan *plan.Plan, mod
 	for _, n := range childPlan.Nodes() {
 		canon := canonicalForNode(n, moduleCanon)
 		switch n.Kind {
-		case "worker", "dynamic_worker", "merge", "module":
+		case "worker", "dynamic_worker", "serialized_worker", "merge", "module":
 			rec := st.Nodes[canon]
 			if rec == nil || rec.Status != node.StatusSucceeded {
 				return false
@@ -4560,7 +4950,7 @@ func allDAGNodesSucceeded(st *persistedRunState) bool {
 		// `action` and `trap` are deliberately absent: a declarative action/trap block cannot
 		// block a Run from reaching RunStatusSucceeded (Stage 5 slices 050 §3.1 and 051 §3.2).
 		// Trap after steps gate their host instead, through the host's after chain.
-		case "worker", "dynamic_worker", "merge", "module":
+		case "worker", "dynamic_worker", "serialized_worker", "merge", "module":
 			if rec.Status != node.StatusSucceeded {
 				return false
 			}
@@ -4582,6 +4972,17 @@ func hasInFlightExecution(st *persistedRunState) bool {
 			if isNodeSlotActive(rec.Status) && !hasIncompleteAfterChain(rec) {
 				return true
 			}
+		case "serialized_worker":
+			// The coordinator is a pure record that never executes, so its aggregate RUNNING
+			// status must not be read as execution: measure the slices. A chain whose current
+			// slice is PAUSED/SUCCEEDED while its successors are still PENDING is quiescent,
+			// which lets a planned pause settle into PAUSED instead of wedging in PAUSING.
+			for _, k := range rec.DynamicKeys {
+				inst := st.Nodes[dynamicInstanceCanon(rec.CanonicalAddress, k)]
+				if inst != nil && isNodeSlotActive(inst.Status) {
+					return true
+				}
+			}
 		case "merge":
 			ensureMergeCandidateTracking(rec)
 			for _, track := range rec.MergeCandidates {
@@ -4597,7 +4998,7 @@ func hasInFlightExecution(st *persistedRunState) bool {
 
 func hasWaitingHuman(st *persistedRunState) bool {
 	for _, rec := range st.Nodes {
-		if rec.Kind == "worker" && rec.Status == node.StatusWaitingHuman {
+		if (rec.Kind == "worker" || rec.Kind == "serialized_worker") && rec.Status == node.StatusWaitingHuman {
 			return true
 		}
 	}
@@ -4615,6 +5016,12 @@ func hasWaitingHuman(st *persistedRunState) bool {
 	return false
 }
 
+// isMergeCandidateKind reports whether a node kind can contribute a branch to a merge block.
+// A serialized_worker parent contributes at most its single rolling result branch.
+func isMergeCandidateKind(kind string) bool {
+	return kind == "worker" || kind == "dynamic_worker" || kind == "serialized_worker" || kind == "merge"
+}
+
 func isNodeSlotActive(s node.NodeStatus) bool {
 	return s == node.StatusQueuedSlot || s == node.StatusRunning
 }
@@ -4625,6 +5032,51 @@ func isDynamicSiblingActive(s node.NodeStatus) bool {
 	return isNodeSlotActive(s) || s == node.StatusWaitingHuman
 }
 
+// serializedSliceBaseline derives the locked dispatch baseline of slice idx: slice 0 starts from
+// the pinned initial triple, every later slice from its predecessor's published pair.
+//
+// A missing or incomplete predecessor is NEVER substituted with the original upstream (Stage 5
+// §3.2): returning ok=false forces the caller to refuse the dispatch instead of silently
+// rebasing the slice onto a commit that does not contain its predecessor's work.
+func serializedSliceBaseline(st *persistedRunState, parent *nodeStateRecord, idx int) (workerDispatchBaseline, bool) {
+	if idx <= 0 {
+		initial := workerDispatchBaseline{
+			repoURL: parent.InitialRepoURL,
+			ref:     nonEmptyString(parent.InitialRef, parent.InitialBaseSHA),
+			sha:     parent.InitialBaseSHA,
+		}
+		return initial, initial.sha != ""
+	}
+	if idx >= len(parent.DynamicKeys) {
+		return workerDispatchBaseline{}, false
+	}
+	prev := st.Nodes[dynamicInstanceCanon(parent.CanonicalAddress, parent.DynamicKeys[idx-1])]
+	if prev == nil || prev.CommitSHA == "" || prev.WorkBranch == "" || prev.RepoURL == "" {
+		return workerDispatchBaseline{}, false
+	}
+	return workerDispatchBaseline{repoURL: prev.RepoURL, ref: prev.WorkBranch, sha: prev.CommitSHA}, true
+}
+
+// applySerializedFinalPair publishes the rolling chain result on the coordinator: the last
+// slice's pair, which equals the initial triple for an empty workers list.
+func applySerializedFinalPair(st *persistedRunState, rec *nodeStateRecord) {
+	if len(rec.DynamicKeys) == 0 {
+		rec.RepoURL = rec.InitialRepoURL
+		rec.WorkBranch = rec.InitialRef
+		rec.CommitSHA = rec.InitialBaseSHA
+		return
+	}
+	last := st.Nodes[dynamicInstanceCanon(rec.CanonicalAddress, rec.DynamicKeys[len(rec.DynamicKeys)-1])]
+	if last == nil {
+		return
+	}
+	if last.RepoURL != "" {
+		rec.RepoURL = last.RepoURL
+	}
+	rec.WorkBranch = last.WorkBranch
+	rec.CommitSHA = last.CommitSHA
+}
+
 func updateDynamicAggregateStatus(st *persistedRunState, dynRec *nodeStateRecord) {
 	if !dynRec.DynamicExpanded {
 		dynRec.Status = node.StatusPending
@@ -4632,6 +5084,9 @@ func updateDynamicAggregateStatus(st *persistedRunState, dynRec *nodeStateRecord
 	}
 	if len(dynRec.DynamicKeys) == 0 {
 		dynRec.Status = node.StatusSucceeded
+		if dynRec.Kind == "serialized_worker" {
+			applySerializedFinalPair(st, dynRec)
+		}
 		return
 	}
 	allSucceeded := true
@@ -4648,11 +5103,31 @@ func updateDynamicAggregateStatus(st *persistedRunState, dynRec *nodeStateRecord
 	switch {
 	case allSucceeded:
 		dynRec.Status = node.StatusSucceeded
+		if dynRec.Kind == "serialized_worker" {
+			applySerializedFinalPair(st, dynRec)
+		}
 	case anyWaiting:
 		dynRec.Status = node.StatusWaitingHuman
 	default:
+		// A rolling chain parked at a slice boundary has no active slice: while the run is paused
+		// it is quiescent, so reporting RUNNING here would keep the run stuck in PAUSING.
+		if dynRec.Kind == "serialized_worker" && serializedChainQuiescent(st, dynRec) &&
+			(st.ManualPaused || st.Status == RunStatusPausing || st.Status == RunStatusPaused) {
+			dynRec.Status = node.StatusPending
+			break
+		}
 		dynRec.Status = node.StatusRunning
 	}
+}
+
+// serializedChainQuiescent reports whether no slice of a rolling chain is actually executing.
+func serializedChainQuiescent(st *persistedRunState, rec *nodeStateRecord) bool {
+	for _, k := range rec.DynamicKeys {
+		if inst := st.Nodes[dynamicInstanceCanon(rec.CanonicalAddress, k)]; inst != nil && isNodeSlotActive(inst.Status) {
+			return false
+		}
+	}
+	return true
 }
 
 func ensureNodeRecord(st *persistedRunState, n plan.NodeSpec, modulePrefix string) *nodeStateRecord {
@@ -4675,6 +5150,78 @@ func ensureNodeRecord(st *persistedRunState, n plan.NodeSpec, modulePrefix strin
 	}
 	st.Nodes[canon] = rec
 	return rec
+}
+
+// attachSerializedSlices fills the rolling-chain view of every serialized_worker coordinator.
+func attachSerializedSlices(st *persistedRunState, nodes []NodeRunSummary) {
+	for i := range nodes {
+		rec := st.Nodes[nodes[i].CanonicalAddress]
+		if rec == nil || rec.Kind != "serialized_worker" || len(rec.DynamicKeys) == 0 {
+			continue
+		}
+		summaries := make([]SerializedSliceSummary, 0, len(rec.DynamicKeys))
+		branches := make([]string, 0, len(rec.DynamicKeys))
+		for _, k := range rec.DynamicKeys {
+			inst := st.Nodes[dynamicInstanceCanon(rec.CanonicalAddress, k)]
+			summary := SerializedSliceSummary{Key: k, Address: fmt.Sprintf("%s[%s]", rec.Address, k)}
+			if inst != nil {
+				summary.Address = inst.Address
+				summary.Status = inst.Status
+				summary.WorkBranch = inst.WorkBranch
+				summary.CommitSHA = inst.CommitSHA
+				summary.BasedSource = inst.BasedSource
+				summary.BaseSHA = inst.BaseSHA
+			}
+			branches = append(branches, summary.WorkBranch)
+			summaries = append(summaries, summary)
+		}
+		nodes[i].WorkBranches = branches
+		nodes[i].Slices = summaries
+	}
+}
+
+// serializedSliceTarget reports whether addr is one slice of a serialized_worker chain and returns
+// that chain's coordinator plus the slice's declaration index.
+func serializedSliceTarget(st *persistedRunState, addr string) (*nodeStateRecord, int, bool) {
+	rec := st.Nodes[addr]
+	if rec == nil || rec.Kind != "worker" || rec.ParentDynamicAddr == "" {
+		return nil, 0, false
+	}
+	parent := st.Nodes[rec.ParentDynamicAddr]
+	if parent == nil || parent.Kind != "serialized_worker" {
+		return nil, 0, false
+	}
+	for i, k := range parent.DynamicKeys {
+		if k == rec.DynamicKey {
+			return parent, i, true
+		}
+	}
+	return nil, 0, false
+}
+
+// serializedSliceSuffix returns the parent chain, the slice index and every LATER slice of a
+// rolling chain in declaration order. A manual rerun and a trap rework share this computation so
+// the chain always re-serializes from the reworked slice's new output and no successor keeps a
+// baseline that predates the rework (§3.3).
+func serializedSliceSuffix(st *persistedRunState, sliceCanon string) (*nodeStateRecord, int, []string) {
+	parent, idx, ok := serializedSliceTarget(st, sliceCanon)
+	if !ok || parent == nil {
+		return nil, -1, nil
+	}
+	suffix := make([]string, 0, len(parent.DynamicKeys))
+	for _, k := range parent.DynamicKeys[idx+1:] {
+		suffix = append(suffix, dynamicInstanceCanon(parent.CanonicalAddress, k))
+	}
+	return parent, idx, suffix
+}
+
+// mergedIntoSharedBranch reports whether one record's published commit is already on a shared
+// branch, either through a merge node or through a confirmed external pull-request merge.
+func mergedIntoSharedBranch(rec *nodeStateRecord) bool {
+	if rec == nil {
+		return false
+	}
+	return rec.MergedIntoSharedBranch || rec.ExternalMergedBranch != "" || rec.ExternalMergedSHA != ""
 }
 
 func collectDownstreamNodes(root *plan.Plan, st *persistedRunState, startCanon string) []string {
@@ -4707,7 +5254,7 @@ func collectDownstreamNodes(root *plan.Plan, st *persistedRunState, startCanon s
 				if depNode.Kind == "module" {
 					addEdge(depCanon+"::outputs", canon)
 				}
-				if depNode.Kind == "dynamic_worker" {
+				if depNode.Kind == "dynamic_worker" || depNode.Kind == "serialized_worker" {
 					if dyn := st.Nodes[depCanon]; dyn != nil {
 						for _, k := range dyn.DynamicKeys {
 							addEdge(dynamicInstanceCanon(depCanon, k), canon)
@@ -4715,7 +5262,7 @@ func collectDownstreamNodes(root *plan.Plan, st *persistedRunState, startCanon s
 					}
 				}
 			}
-			if n.Kind == "dynamic_worker" {
+			if n.Kind == "dynamic_worker" || n.Kind == "serialized_worker" {
 				if dyn := st.Nodes[canon]; dyn != nil {
 					for _, k := range dyn.DynamicKeys {
 						addEdge(canon, dynamicInstanceCanon(canon, k))
@@ -4729,7 +5276,7 @@ func collectDownstreamNodes(root *plan.Plan, st *persistedRunState, startCanon s
 					cnCanon := canonicalForNode(cn, canon)
 					addEdge(canon, cnCanon)
 					addEdge(cnCanon, canon+"::outputs")
-					if cn.Kind == "dynamic_worker" {
+					if cn.Kind == "dynamic_worker" || cn.Kind == "serialized_worker" {
 						if dyn := st.Nodes[cnCanon]; dyn != nil {
 							for _, k := range dyn.DynamicKeys {
 								addEdge(dynamicInstanceCanon(cnCanon, k), canon+"::outputs")
@@ -4766,12 +5313,12 @@ func anyMergedIntoSharedBranch(st *persistedRunState, addrs []string) bool {
 		if rec == nil {
 			continue
 		}
-		if rec.MergedIntoSharedBranch {
+		if mergedIntoSharedBranch(rec) {
 			return true
 		}
-		if rec.Kind == "dynamic_worker" && rec.DynamicExpanded {
+		if (rec.Kind == "dynamic_worker" || rec.Kind == "serialized_worker") && rec.DynamicExpanded {
 			for _, k := range rec.DynamicKeys {
-				if inst := st.Nodes[dynamicInstanceCanon(addr, k)]; inst != nil && inst.MergedIntoSharedBranch {
+				if mergedIntoSharedBranch(st.Nodes[dynamicInstanceCanon(addr, k)]) {
 					return true
 				}
 			}
@@ -4822,6 +5369,30 @@ func resetDynamicParentForCascade(st *persistedRunState, dynRec *nodeStateRecord
 	dynRec.ErrorMessage = ""
 }
 
+// resetSerializedParentForCascade restarts a serialized_worker chain from scratch: every slice is
+// dropped and the coordinator forgets its rolling result. The pinned initial upstream triple is
+// kept so slice 0 re-derives the same baseline after the cold start.
+func resetSerializedParentForCascade(st *persistedRunState, rec *nodeStateRecord, resetWorkerAddrs *[]string) {
+	for _, k := range rec.DynamicKeys {
+		instAddr := dynamicInstanceCanon(rec.CanonicalAddress, k)
+		if inst := st.Nodes[instAddr]; inst != nil {
+			*resetWorkerAddrs = append(*resetWorkerAddrs, instAddr)
+			delete(st.Nodes, instAddr)
+		}
+	}
+	rec.Status = node.StatusPending
+	rec.DynamicExpanded = false
+	rec.DynamicKeys = nil
+	rec.DynamicElements = nil
+	rec.AfterSteps = nil
+	rec.AfterChainResolved = false
+	rec.AfterChainArmed = false
+	rec.RepoURL = ""
+	rec.WorkBranch = ""
+	rec.CommitSHA = ""
+	rec.ErrorMessage = ""
+}
+
 func resetModuleRecordForCascade(rec *nodeStateRecord) {
 	rec.Status = node.StatusPending
 	rec.BoundInputs = nil
@@ -4842,6 +5413,41 @@ func resetWorkerRecordForCascade(rec *nodeStateRecord, clearBase bool) {
 	rec.Artifacts = nil
 	rec.FallbackAdvancing = nil
 	rec.ErrorMessage = ""
+}
+
+// instanceKeyFromAddr returns the bracket key of an expanded instance address
+// ("serialized_worker.impl[slice-0]" -> "slice-0").
+func instanceKeyFromAddr(addr string) (string, bool) {
+	open := strings.LastIndex(addr, "[")
+	if open < 0 || !strings.HasSuffix(addr, "]") || open+1 >= len(addr) {
+		return "", false
+	}
+	return addr[open+1 : len(addr)-1], true
+}
+
+// serializedWorkerElementByName returns the planned workers element declared under name.
+func serializedWorkerElementByName(workers cty.Value, name string) (cty.Value, bool) {
+	if workers == cty.NilVal {
+		return cty.NilVal, false
+	}
+	unmarked, _ := workers.UnmarkDeep()
+	if unmarked == cty.NilVal || unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
+		return cty.NilVal, false
+	}
+	for it := unmarked.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		if elem == cty.NilVal || !elem.Type().IsObjectType() || !elem.Type().HasAttribute("name") {
+			continue
+		}
+		nv := elem.GetAttr("name")
+		if nv == cty.NilVal || nv.IsNull() || !nv.IsKnown() || !nv.Type().Equals(cty.String) {
+			continue
+		}
+		if nv.AsString() == name {
+			return elem, true
+		}
+	}
+	return cty.NilVal, false
 }
 
 // dynamicWorkerElementWithFallback returns the first workers element whose fallbacks list
@@ -4883,7 +5489,8 @@ func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string,
 		}
 		for _, n := range p.Nodes() {
 			canon := canonicalForNode(n, prefix)
-			if canon == nodeCanon || (n.Kind == "dynamic_worker" && strings.HasPrefix(nodeCanon, canon+"[")) {
+			expanded := (n.Kind == "dynamic_worker" || n.Kind == "serialized_worker") && strings.HasPrefix(nodeCanon, canon+"[")
+			if canon == nodeCanon || expanded {
 				cp := n
 				found = &cp
 				return
@@ -4907,6 +5514,24 @@ func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string,
 		}
 		cfgVal = elem
 	}
+	if found.Kind == "serialized_worker" && cfgVal.Type().IsObjectType() && cfgVal.Type().HasAttribute("workers") {
+		// A serialized slice's fallbacks live on its OWN workers element, so resolve the element
+		// by the slice key and only then read its fallbacks list.
+		workers := cfgVal.GetAttr("workers")
+		elem, ok := cty.NilVal, false
+		if key, hasKey := instanceKeyFromAddr(nodeCanon); hasKey {
+			elem, ok = serializedWorkerElementByName(workers, key)
+		}
+		if !ok {
+			// A deferred element name is unknowable from the archived plan, so fall back to the
+			// element that actually declares the requested fallback.
+			elem, ok = dynamicWorkerElementWithFallback(workers, fbName)
+		}
+		if !ok {
+			return 0, "", fmt.Errorf("node %q has no fallback %q", nodeCanon, fbName)
+		}
+		cfgVal = elem
+	}
 	if cfgVal == cty.NilVal || !cfgVal.Type().IsObjectType() || !cfgVal.Type().HasAttribute("fallbacks") {
 		return 0, "", fmt.Errorf("node %q has no fallback %q", nodeCanon, fbName)
 	}
@@ -4917,10 +5542,12 @@ func lookupFallbackSpec(root *plan.Plan, nodeCanon, fbName string) (int, string,
 	for it := fbs.ElementIterator(); it.Next(); {
 		_, elem := it.Element()
 		if readCtyStringAttr(elem, "name") == fbName {
-			maxReworks := 0
+			maxReworks := 2
 			if maxVal := getCtyAttr(elem, "max_reworks"); maxVal != cty.NilVal && !maxVal.IsNull() && maxVal.IsKnown() && maxVal.Type().Equals(cty.Number) {
 				i64, _ := maxVal.AsBigFloat().Int64()
-				maxReworks = int(i64)
+				if i64 > 0 {
+					maxReworks = int(i64)
+				}
 			}
 			target := readCtyStringAttr(elem, "target")
 			return maxReworks, target, nil
@@ -5756,6 +6383,19 @@ func routeTrapReworkLocked(
 
 	target := strings.TrimSpace(rework.target)
 	if target == "" || target == "caller" {
+		// A rework must never rewrite a commit that already reached a shared branch, and a slice
+		// of a rolling chain must drag its whole suffix along with it (§3.3).
+		suffixParent, _, suffix := serializedSliceSuffix(st, rec.CanonicalAddress)
+		affected := append([]string{rec.CanonicalAddress}, suffix...)
+		if anyMergedIntoSharedBranch(st, affected) {
+			step.Status = node.StatusFailed
+			step.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
+			rec.Status = node.StatusFailed
+			rec.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
+			st.Status = RunStatusFailed
+			st.ErrorMessage = fmt.Sprintf("node %s %s", rec.CanonicalAddress, ErrAlreadyMergedSharedBranch.Error())
+			return act, nil
+		}
 		// Caller rework: drop the whole resolved chain so the re-run resolves it again.
 		rec.AfterSteps = nil
 		rec.AfterChainResolved = false
@@ -5769,6 +6409,20 @@ func routeTrapReworkLocked(
 		rec.ErrorMessage = ""
 		if rec.CurrentEpoch == 0 {
 			rec.CurrentEpoch = 1
+		}
+		// Later slices were dispatched from the pre-rework commit: reset them so the strict
+		// rolling chain re-serializes from the caller's new output instead of reusing a stale
+		// baseline, while every EARLIER slice stays exactly as published.
+		for _, addr := range suffix {
+			inst := st.Nodes[addr]
+			if inst == nil || inst.Kind != "worker" {
+				continue
+			}
+			resetWorkerRecordForCascade(inst, true)
+			inst.WorkBranch = ""
+		}
+		if suffixParent != nil && len(suffix) > 0 {
+			updateDynamicAggregateStatus(st, suffixParent)
 		}
 		expectedEpoch := rec.CurrentEpoch + 1
 		act.advance = &struct {
@@ -5802,7 +6456,11 @@ func routeTrapReworkLocked(
 	}
 
 	downstream := collectDownstreamNodes(loaded.Plan, st, targetCanon)
-	if anyMergedIntoSharedBranch(st, downstream) || targetRec.MergedIntoSharedBranch {
+	if parent, _, suffix := serializedSliceSuffix(st, targetCanon); parent != nil {
+		// Reworking one slice of a rolling chain always re-runs its whole suffix.
+		downstream = append(downstream, suffix...)
+	}
+	if anyMergedIntoSharedBranch(st, downstream) || mergedIntoSharedBranch(targetRec) {
 		step.Status = node.StatusFailed
 		step.ErrorMessage = ErrAlreadyMergedSharedBranch.Error()
 		rec.Status = node.StatusFailed
@@ -5844,6 +6502,8 @@ func routeTrapReworkLocked(
 			resetMergeRecordForCascade(dsRec)
 		case "dynamic_worker":
 			resetDynamicParentForCascade(st, dsRec, &resetActs)
+		case "serialized_worker":
+			resetSerializedParentForCascade(st, dsRec, &resetActs)
 		case "module":
 			resetModuleRecordForCascade(dsRec)
 		case "worker":

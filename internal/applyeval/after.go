@@ -87,6 +87,11 @@ func afterChainScope(host AfterHost) (string, error) {
 			return "", fmt.Errorf("applyeval: dynamic_worker %q requires a workers instance name", nodeName)
 		}
 		return fmt.Sprintf("dynamic_worker %q workers element %q", nodeName, host.Instance), nil
+	case "serialized_worker":
+		if strings.TrimSpace(host.Instance) == "" {
+			return "", fmt.Errorf("applyeval: serialized_worker %q requires a workers instance name", nodeName)
+		}
+		return fmt.Sprintf("serialized_worker %q workers element %q", nodeName, host.Instance), nil
 	default:
 		return "", fmt.Errorf("applyeval: node %q kind %q cannot host an after chain", host.Node.Address, host.Node.Kind)
 	}
@@ -106,10 +111,10 @@ func resolveAfterValue(ctx *hcl.EvalContext, scope string, host AfterHost) (cty.
 	}
 
 	switch host.Node.Kind {
-	case "dynamic_worker":
+	case "dynamic_worker", "serialized_worker":
 		element := dynamicWorkerElementByName(host.Node, host.Instance)
 		if element == cty.NilVal || element.IsNull() || !element.Type().IsObjectType() {
-			return cty.NilVal, fmt.Errorf("applyeval: dynamic_worker %q has no workers element %q", nodeSimpleName(host.Node, ""), host.Instance)
+			return cty.NilVal, fmt.Errorf("applyeval: %s %q has no workers element %q", host.Node.Kind, nodeSimpleName(host.Node, ""), host.Instance)
 		}
 		if !hasAttr(element, "after") {
 			return cty.NilVal, nil
@@ -245,6 +250,38 @@ func DynamicWorkerCaller(node plan.NodeSpec, instance string, res WorkerRuntimeR
 	}
 	return CallerState{
 		Kind:       "dynamic_worker",
+		Name:       instance,
+		URL:        url,
+		WorkBranch: res.WorkBranch,
+		CommitSHA:  res.CommitSHA,
+		Result:     res.Result,
+		Artifacts:  res.Artifacts,
+	}
+}
+
+// SerializedWorkerCaller builds the host state of one completed serialized_worker slice.
+// The slice publishes the chain's current (work_branch, commit_sha) pair, so a per-slice
+// `after` step such as a PR merge always targets the slice's own commit.
+//
+// runtimeURL is the repository URL the RunActor resolved for this slice at dispatch time. It wins
+// over the plan attributes because a deferred `upstream` (module output, artifact dependent
+// local) is unknowable from the archived plan, while the actor already knows the real repository.
+func SerializedWorkerCaller(node plan.NodeSpec, instance string, res WorkerRuntimeResult, runtimeURL string) CallerState {
+	url := strings.TrimSpace(runtimeURL)
+	if url == "" {
+		url = readStringAttr(dynamicWorkerElementByName(node, instance), "source_url")
+	}
+	if url == "" {
+		url = readStringAttr(node.Config, "source_url")
+	}
+	if url == "" {
+		url = readStringAttr(node.Config, "url")
+	}
+	if url == "" && node.Config != cty.NilVal && node.Config.Type().IsObjectType() && node.Config.Type().HasAttribute("upstream") {
+		url = readStringAttr(node.Config.GetAttr("upstream"), "url")
+	}
+	return CallerState{
+		Kind:       "serialized_worker",
 		Name:       instance,
 		URL:        url,
 		WorkBranch: res.WorkBranch,
