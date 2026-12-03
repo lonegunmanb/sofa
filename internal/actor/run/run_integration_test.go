@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"os"
@@ -42,6 +43,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/planner"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/session"
+	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -217,6 +219,31 @@ func invokeITToolJSON(t *testing.T, cfg harnessruntime.SessionConfig, name strin
 type itNodeOutcomeReporter struct {
 	client daprclient.Client
 	killed *atomic.Bool
+}
+
+// stageITGoTools mirrors the go_tool compile+stage step of HostSessionLauncher, which the
+// fake session launcher otherwise replaces.
+func stageITGoTools(launchReq runner.SessionLaunchRequest) error {
+	if len(launchReq.GoTools) == 0 || launchReq.MountLayout.ToolsDir == "" {
+		return nil
+	}
+	comp := toolruntime.NewCompiler(toolruntime.CompilerOptions{
+		CacheDir:   filepath.Join(os.TempDir(), "sofa-it-tool-cache"),
+		TargetOS:   "linux",
+		TargetArch: "amd64",
+	})
+	compiled := make([]toolruntime.CompiledTool, 0, len(launchReq.GoTools))
+	for _, toolSpec := range launchReq.GoTools {
+		ct, err := comp.Compile(context.Background(), toolSpec)
+		if err != nil {
+			return fmt.Errorf("compile go_tool %q: %w", toolSpec.ID, err)
+		}
+		compiled = append(compiled, ct)
+	}
+	if err := toolruntime.StageToolsDir(context.Background(), launchReq.MountLayout.ToolsDir, compiled); err != nil {
+		return fmt.Errorf("stage tools dir: %w", err)
+	}
+	return nil
 }
 
 func (r *itNodeOutcomeReporter) ReportNodeOutcome(ctx context.Context, report daemon.NodeOutcomeReport) error {
@@ -857,6 +884,22 @@ type itAfterChainOptions struct {
 	// workspace behaviour, for example reading a file published by an earlier slice. When it
 	// returns an error the host tool completion is skipped and the node fails instead.
 	onTurn func(nodeAddr, wsDir string, scfg harnessruntime.SessionConfig) error
+	// ownsCompletion reports whether onTurn already completed the round through the node's
+	// custom terminate tool. `sofa_complete_work` is not mounted for such a worker, so the
+	// shared fake turn must not invoke it.
+	ownsCompletion func(nodeAddr string) bool
+	// actionGitHubAPIBase and actionHTTPClient point the real `action "github_pr"`/`trap
+	// "github_pr"` handlers at an in-process REST double instead of api.github.com.
+	actionGitHubAPIBase string
+	actionHTTPClient    *http.Client
+	// newGitAdapter decorates the real CLI git adapter, which lets a test rewrite a
+	// GitHub-shaped remote URL onto a local bare repository without mocking the adapter.
+	newGitAdapter func(git.Adapter) git.Adapter
+	// runOverrides travels on StartRun as run-scoped config overrides. A fresh ConfigActor
+	// resolves nothing but these overrides and stored configuration, and RunActor rejects a
+	// source whose `token_ref` cannot be resolved, so a fixture that declares source
+	// credentials must supply them here.
+	runOverrides map[string]string
 }
 
 func startAfterChainITEnvWithOptions(
@@ -869,6 +912,13 @@ func startAfterChainITEnvWithOptions(
 ) *itAfterChainEnv {
 	t.Helper()
 	hook := opts.hook
+
+	decorateGitAdapter := func(base git.Adapter) git.Adapter {
+		if opts.newGitAdapter == nil {
+			return base
+		}
+		return opts.newGitAdapter(base)
+	}
 
 	rootDir := t.TempDir()
 	cpStateDir := filepath.Join(rootDir, "cp-state")
@@ -954,6 +1004,9 @@ func startAfterChainITEnvWithOptions(
 			BlobStore:         blobStore,
 			BundleCacheRoot:   filepath.Join(rootDir, "bundle-cache"),
 			ReconcileInterval: 300 * time.Millisecond,
+			// The control plane resolves every source at startup, so it needs the same URL
+			// rewrite the workers get; without it the run would contact the fake remote.
+			GitAdapter: decorateGitAdapter(git.NewCLIAdapter(git.CLIAdapterOptions{})),
 		})
 	})
 	cpSrv := &itHTTPServer{port: cpPort, svc: cpSvc, errCh: make(chan error, 1)}
@@ -1045,21 +1098,23 @@ func startAfterChainITEnvWithOptions(
 	require.NoError(t, err)
 
 	wd, err := daemon.New(daemon.Options{
-		ProcessID:         "proc-after-chain-it",
-		AppID:             workerAppID,
-		FixedAppID:        workerAppID,
-		DevMode:           opts.devMode,
-		MaxConcurrency:    2,
-		Arch:              "linux/amd64",
-		Registry:          daemon.NewDaprRegistryClient(wClient),
-		PubSub:            daemon.NewDaprPubSubPublisher(wClient),
-		BlobStore:         blobStore,
-		GitAdapter:        git.NewCLIAdapter(git.CLIAdapterOptions{}),
-		SandboxEngine:     &itSandboxEngine{},
-		NodeReporter:      &itNodeOutcomeReporter{client: wClient},
-		MergeReporter:     &itMergeResultReporter{client: wClient},
-		HeartbeatInterval: 150 * time.Millisecond,
-		TempDir:           filepath.Join(rootDir, "worker-tmp"),
+		ProcessID:           "proc-after-chain-it",
+		AppID:               workerAppID,
+		FixedAppID:          workerAppID,
+		DevMode:             opts.devMode,
+		MaxConcurrency:      2,
+		Arch:                "linux/amd64",
+		Registry:            daemon.NewDaprRegistryClient(wClient),
+		PubSub:              daemon.NewDaprPubSubPublisher(wClient),
+		BlobStore:           blobStore,
+		GitAdapter:          decorateGitAdapter(git.NewCLIAdapter(git.CLIAdapterOptions{})),
+		ActionGitHubAPIBase: opts.actionGitHubAPIBase,
+		ActionHTTPClient:    opts.actionHTTPClient,
+		SandboxEngine:       &itSandboxEngine{},
+		NodeReporter:        &itNodeOutcomeReporter{client: wClient},
+		MergeReporter:       &itMergeResultReporter{client: wClient},
+		HeartbeatInterval:   150 * time.Millisecond,
+		TempDir:             filepath.Join(rootDir, "worker-tmp"),
 		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
 			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(wClient, req.RunID, req.NodeAddr, req.Epoch)
 			if cpErr != nil {
@@ -1067,11 +1122,16 @@ func startAfterChainITEnvWithOptions(
 			}
 			return runner.WorkerRunnerDeps{
 				ControlPlane:  remoteCP,
-				GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
+				GitAdapter:    decorateGitAdapter(git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv})),
 				BlobStore:     blobStore,
 				SandboxEngine: &itSandboxEngine{},
 				SessionLauncher: itSessionLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
 					wsDir := launchReq.MountLayout.HostWorkspaceDir
+					// The fake launcher replaces HostSessionLauncher, so it owns the go_tool
+					// compile+stage step that the real host launcher performs.
+					if err := stageITGoTools(launchReq); err != nil {
+						return nil, err
+					}
 					opener := &itFakeOpener{
 						onOpen: func(sessionCfg harnessruntime.SessionConfig) harnessruntime.Session {
 							return &itFakeSession{
@@ -1088,6 +1148,9 @@ func startAfterChainITEnvWithOptions(
 											[]byte("after-chain\n"),
 											0o644,
 										))
+									}
+									if opts.ownsCompletion != nil && opts.ownsCompletion(req.NodeAddr) {
+										return harnessruntime.TurnSummary{}, nil
 									}
 									invokeITToolJSON(t, scfg, session.ToolSofaCompleteWork, map[string]string{"summary": "done"})
 									return harnessruntime.TurnSummary{}, nil
@@ -1117,6 +1180,7 @@ func startAfterChainITEnvWithOptions(
 		PlanBlobKey:  meta.Key,
 		PlanSHA256:   meta.SHA256,
 		RequiredArch: "linux/amd64",
+		RunOverrides: maps.Clone(opts.runOverrides),
 	})
 	require.NoError(t, err)
 	require.True(t, startResp.Accepted)

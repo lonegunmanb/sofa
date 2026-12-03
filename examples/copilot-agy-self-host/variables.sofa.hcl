@@ -21,8 +21,8 @@ variable "base_branch" {
 
 variable "git_token_ref" {
   type        = string
-  description = "Optional managed secret name for Git HTTPS auth (set null for SSH or local Git repos)."
-  default     = "GITHUB_TOKEN"
+  description = "Optional managed secret name for Git HTTPS auth. Leave null so local Git paths and SSH remotes run without any GitHub credential; set it to the secret holding a GitHub API token when `enable_pr_delivery = true`, because `action.github_pr.upsert_pr` and `trap.github_pr.wait_merged` authenticate the REST API with this source's token."
+  default     = null
 }
 
 variable "copilot_github_token_ref" {
@@ -162,13 +162,26 @@ variable "writable_paths" {
   }
 }
 
-variable "parallelism" {
-  type        = number
-  description = "Maximum number of expanded dynamic_worker slice instances executed concurrently (must be >= 1)."
-  default     = 1
+variable "plan_human_approval" {
+  type        = bool
+  description = "Mount `trap.human.approve_plan` between planning and implementation so a human signs off on the ordered slice plan."
+  default     = false
+}
 
-  validation {
-    condition     = var.parallelism >= 1 && floor(var.parallelism) == var.parallelism
-    error_message = "parallelism must be an integer >= 1."
-  }
+variable "review_before_pr" {
+  type        = bool
+  description = "Mount `trap.human.review_code` after each slice's QC pass so a human reviews the code before its pull request is opened or updated."
+  default     = false
+}
+
+variable "enable_pr_delivery" {
+  type        = bool
+  description = "Deliver each slice through `action.github_pr.upsert_pr` + `trap.github_pr.wait_merged` instead of chaining locally. When false, slices chain locally and `preserve.integration_branch` keeps the final branch."
+  default     = false
+}
+
+variable "review_pr" {
+  type        = bool
+  description = "Mount `trap.human.review_pr` after the pull request is opened or updated and before waiting for merge. Only meaningful when `enable_pr_delivery = true`."
+  default     = false
 }
