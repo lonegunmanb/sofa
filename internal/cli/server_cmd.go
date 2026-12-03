@@ -386,6 +386,11 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		return fmt.Errorf("start daprhost: %w", err)
 	}
 	cpClientRef.Store(&cpClient)
+	restoreDaprEnv := setProcessEnv(map[string]string{
+		"DAPR_GRPC_PORT": strconv.Itoa(mgr.GRPCPort()),
+		"DAPR_API_TOKEN": mgr.DaprAPIToken(),
+	})
+	defer restoreDaprEnv()
 	cleanupMgr := true
 	defer func() {
 		if cleanupMgr {
@@ -635,6 +640,36 @@ func connectExternalDaprClient(grpcPort string) (daprclient.Client, error) {
 		return daprclient.NewClientWithPort(p)
 	}
 	return daprclient.NewClient()
+}
+
+// setProcessEnv sets process-level environment variables and returns a restore
+// function that reverts each key to its original presence and value.
+// Used by dev mode so dapr/go-sdk's internal actor container activation
+// (which calls dapr.NewClient()) dials the actual ephemeral daprd gRPC port
+// instead of blocking for 5s per actor on the default 127.0.0.1:50001.
+func setProcessEnv(overrides map[string]string) func() {
+	type prevVal struct {
+		val string
+		ok  bool
+	}
+	prev := make(map[string]prevVal, len(overrides))
+	for k, v := range overrides {
+		if old, ok := os.LookupEnv(k); ok {
+			prev[k] = prevVal{val: old, ok: true}
+		} else {
+			prev[k] = prevVal{ok: false}
+		}
+		_ = os.Setenv(k, v)
+	}
+	return func() {
+		for k, p := range prev {
+			if p.ok {
+				_ = os.Setenv(k, p.val)
+			} else {
+				_ = os.Unsetenv(k)
+			}
+		}
+	}
 }
 
 type daprControlPlaneAdapter struct {
