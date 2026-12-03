@@ -13,12 +13,25 @@ export type NodeStatus =
   | 'QUEUED_SLOT'
   | 'RUNNING'
   | 'WAITING_HUMAN'
+  /** Zero-slot suspension of a host `after` chain step waiting on a timer trap. */
+  | 'ARMED'
   | 'SUCCEEDED'
   | 'FALLBACK_TRIGGERED'
   | 'FAILED'
   | 'PAUSED'
 
-export type DecisionCardKind = 'request_decision' | 'pause_for_human' | 'human_approval'
+export type DecisionCardKind =
+  | 'request_decision'
+  | 'pause_for_human'
+  | 'trap_human'
+  | 'trap_pr_closed'
+
+/** One selectable answer of a `trap "human"` decision card (mirrors node.TrapOption). */
+export interface TrapOption {
+  id: string
+  label: string
+  require_feedback?: boolean
+}
 export type DecisionCardStatus = 'PENDING' | 'ANSWERED' | 'INVALIDATED'
 export type ConfigScope = 'global' | 'namespace'
 
@@ -59,6 +72,42 @@ export interface NodeRunSummary {
   error_message?: string
   depends_on?: string[]
   parent_dynamic_addr?: string
+  after_steps?: RunAfterStepRecord[]
+}
+
+/** One `after` chain step. The REST projection is sanitized; `summary.after_steps` keeps the trap
+ * identity and polling/wait bookkeeping, so both are modelled by this superset. */
+export interface AfterStepView {
+  index: number
+  address?: string
+  kind?: string
+  status: NodeStatus
+  output?: unknown
+  output_masked?: boolean
+  updated_url?: string
+  updated_branch?: string
+  updated_sha?: string
+  error_message?: string
+  trap_type?: string
+  trap_name?: string
+  trap_card_id?: string
+  deadline_at?: string
+  rework_name?: string
+  outcome?: string
+  /** Go `time.Duration` serialized as nanoseconds. */
+  poll_interval?: number
+  poll_in_flight?: boolean
+  last_observed?: string
+}
+
+/** Authoritative run-summary record of one `after` chain step (`run.AfterStepRecord`). */
+export interface RunAfterStepRecord extends AfterStepView {
+  armed_at?: string
+  poll_last_at?: string
+  poll_started_at?: string
+  poll_reminder_name?: string
+  expected_head_sha?: string
+  last_rework_sha?: string
 }
 
 export interface RunOutputView {
@@ -128,6 +177,9 @@ export interface DecisionCard {
   question?: string
   context?: string
   options?: string[]
+  trap_options?: TrapOption[]
+  trap_type?: string
+  trap_name?: string
   recommended?: string
   pause_reason?: string
   commit_sha?: string
@@ -135,28 +187,10 @@ export interface DecisionCard {
   artifacts?: PublishedArtifact[]
   selected_option?: string
   answer_text?: string
-  approved?: boolean
-  returned_upstream?: boolean
-  return_fallback?: string
   invalidated_reason?: string
   created_at: string
   updated_at: string
   answered_at?: string
-}
-
-export interface PendingPublication {
-  commit_sha: string
-  base_sha?: string
-  artifact_ids?: string[]
-  artifacts?: PublishedArtifact[]
-}
-
-export interface ApprovalRecord {
-  approved: boolean
-  returned_upstream: boolean
-  return_fallback?: string
-  commit_sha: string
-  artifact_ids?: string[]
 }
 
 export interface NodeOutcome {
@@ -186,8 +220,7 @@ export interface NodeDetailResponse {
   interjection_log?: InterjectionRecord[]
   decision_cards?: DecisionCard[]
   artifacts?: PublishedArtifact[]
-  pending_publication?: PendingPublication
-  approval?: ApprovalRecord
+  after_steps?: AfterStepView[]
   outcome?: NodeOutcome
   worker_session?: NodeSessionDetail
   qc_session?: NodeSessionDetail
@@ -274,9 +307,4 @@ export interface RespondDecisionPayload {
   node_addr?: string
   selected_option?: string
   answer_text?: string
-  approved?: boolean
-  returned_upstream?: boolean
-  return_fallback?: string
-  commit_sha?: string
-  artifact_ids?: string[]
 }

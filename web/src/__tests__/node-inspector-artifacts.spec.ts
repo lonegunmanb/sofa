@@ -58,10 +58,15 @@ function approvalCard(partial: Partial<DecisionCard> = {}): DecisionCard {
     run_id: 'run-1',
     node_addr: 'worker.impl',
     epoch: 2,
-    kind: 'human_approval',
+    kind: 'trap_human',
     status: 'PENDING',
-    commit_sha: 'deadbeef1234567890abcdef1234567890abcdef',
-    artifact_ids: ['art-1'],
+    question: 'Ship this revision?',
+    trap_type: 'human',
+    trap_name: 'signoff',
+    trap_options: [
+      { id: 'approve', label: 'Approve' },
+      { id: 'rework', label: 'Rework', require_feedback: true }
+    ],
     created_at: '2026-11-30T10:00:00Z',
     updated_at: '2026-11-30T10:00:00Z',
     ...partial
@@ -97,59 +102,11 @@ function mountDrawer() {
   })
 }
 
-describe('NodeInspectorDrawer pending approval artifacts', () => {
-  beforeEach(resetMocks)
-  afterEach(() => vi.restoreAllMocks())
-
-  it('renders pending artifacts badged Pending Approval when published artifacts are empty', async () => {
-    apiMocks.getNode.mockResolvedValue(
-      nodeDetail({
-        artifacts: [],
-        pending_publication: {
-          commit_sha: 'abc123',
-          artifact_ids: ['art-pending-1'],
-          artifacts: [artifact({ id: 'art-pending-1', name: 'summary.md', rel_path: 'summary.md' })]
-        }
-      })
-    )
-
-    const wrapper = mountDrawer()
-    await flushPromises()
-
-    const badges = wrapper.findAll('[data-testid="pending-approval-badge"]')
-    expect(badges).toHaveLength(1)
-    expect(badges[0].text()).toContain('Pending Approval')
-    expect(wrapper.text()).toContain('Pending Approval Artifacts')
-    expect(wrapper.text()).toContain('summary.md')
-    expect(wrapper.text()).toContain('awaiting approval')
-  })
-
-  it('renders pending artifacts alongside published artifacts when both exist', async () => {
-    apiMocks.getNode.mockResolvedValue(
-      nodeDetail({
-        artifacts: [artifact({ id: 'art-published-1', name: 'report.txt', rel_path: 'report.txt' })],
-        pending_publication: {
-          commit_sha: 'abc123',
-          artifact_ids: ['art-pending-1'],
-          artifacts: [artifact({ id: 'art-pending-1', name: 'summary.md', rel_path: 'summary.md' })]
-        }
-      })
-    )
-
-    const wrapper = mountDrawer()
-    await flushPromises()
-
-    expect(wrapper.text()).toContain('report.txt')
-    expect(wrapper.text()).toContain('summary.md')
-    expect(wrapper.findAll('[data-testid="pending-approval-badge"]')).toHaveLength(1)
-  })
-})
-
 describe('NodeInspectorDrawer inline node approval', () => {
   beforeEach(resetMocks)
   afterEach(() => vi.restoreAllMocks())
 
-  it('renders the pending human_approval card for the selected node and approves inline', async () => {
+  it('renders the pending trap_human card for the selected node and submits the trap option', async () => {
     const detail = nodeDetail()
     apiMocks.getNode.mockResolvedValue(detail)
     apiMocks.listDecisions.mockResolvedValue([approvalCard()])
@@ -162,17 +119,15 @@ describe('NodeInspectorDrawer inline node approval', () => {
     expect(wrapper.find('[data-decision-id="dec-1"]').exists()).toBe(true)
     expect(apiMocks.getNode).toHaveBeenCalledTimes(1)
 
-    const approve = wrapper.find('[data-testid="approve-dec-1"]')
+    const approve = wrapper.find('[data-testid="trap-option-dec-1-approve"]')
     expect(approve.exists()).toBe(true)
-    await approve.trigger('click')
+    await wrapper.find('[data-testid="submit-decision-dec-1"]').trigger('click')
     await flushPromises()
 
     expect(apiMocks.respondDecision).toHaveBeenCalledWith('dec-1', {
       run_id: 'run-1',
       node_addr: 'worker.impl',
-      approved: true,
-      commit_sha: 'deadbeef1234567890abcdef1234567890abcdef',
-      artifact_ids: ['art-1'],
+      selected_option: 'approve',
       answer_text: ''
     })
     expect(apiMocks.getNode).toHaveBeenCalledTimes(2)

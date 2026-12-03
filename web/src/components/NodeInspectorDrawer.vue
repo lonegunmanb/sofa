@@ -9,6 +9,7 @@ import {
   respondDecision
 } from '../api/client'
 import type {
+  AfterStepView,
   DecisionCard,
   LogEvent,
   LogUsage,
@@ -67,6 +68,100 @@ const linkArtifact = ref<PublishedArtifact | null>(null)
 const pendingDecisions = ref<DecisionCard[]>([])
 const decisionError = ref('')
 const submittingDecision = ref(false)
+
+// `summary.after_steps` carries the rich per-step record (trap type, trap card id,
+// deadline, poll cadence); the top-level `after_steps` is the sanitized REST view.
+// Both are ordered by step index already, but we sort defensively before rendering.
+const afterSteps = computed<AfterStepView[]>(() => {
+  const current = currentDetail.value
+  if (!current) return []
+  const rich = current.summary?.after_steps
+  const raw = rich?.length ? rich : current.after_steps
+  if (!raw?.length) return []
+  return [...raw]
+    .sort((a, b) => a.index - b.index)
+    .map((step) => ({ ...step, address: step.address || `after[${step.index}]` }))
+})
+
+function formatDurationNs(ns?: number): string {
+  if (typeof ns !== 'number' || !Number.isFinite(ns) || ns <= 0) return ''
+  const seconds = Math.round(ns / 1e9)
+  if (seconds < 60) return `${seconds}s`
+  const minutes = Math.round(seconds / 60)
+  if (minutes < 60) return `${minutes}m`
+  const hours = Math.round(minutes / 60)
+  return `${hours}h`
+}
+
+function formatTimestamp(value?: string): string {
+  if (!value) return ''
+  const parsed = Date.parse(value)
+  if (Number.isNaN(parsed)) return value
+  return new Date(parsed).toLocaleString()
+}
+
+function formatRemainingDuration(totalSeconds: number): string {
+  if (totalSeconds < 60) return `${totalSeconds}s`
+  const minutes = Math.floor(totalSeconds / 60)
+  const seconds = totalSeconds % 60
+  if (minutes < 60) return seconds ? `${minutes}m ${seconds}s` : `${minutes}m`
+  const hours = Math.floor(minutes / 60)
+  const restMinutes = minutes % 60
+  return restMinutes ? `${hours}h ${restMinutes}m` : `${hours}h`
+}
+
+// The absolute deadline is locale-dependent, so the actionable part of a parked timer step is how
+// much longer the run will wait. `nowMs` is injectable to keep the rendering deterministic.
+function formatRemaining(deadline?: string, nowMs = Date.now()): string {
+  if (!deadline) return ''
+  const parsed = Date.parse(deadline)
+  if (Number.isNaN(parsed)) return ''
+  const deltaSeconds = Math.round((parsed - nowMs) / 1000)
+  if (deltaSeconds === 0) return 'expired'
+  const duration = formatRemainingDuration(Math.abs(deltaSeconds))
+  return deltaSeconds > 0 ? `in ${duration}` : `expired ${duration} ago`
+}
+
+function deadlineSummary(deadline?: string): string {
+  const absolute = formatTimestamp(deadline)
+  if (!absolute) return ''
+  const remaining = formatRemaining(deadline)
+  return remaining ? `Deadline ${absolute} (${remaining})` : `Deadline ${absolute}`
+}
+
+// Human-readable polling / waiting summary for one after chain step. Poll bookkeeping wins over
+// the trap type because a polling trap is both "armed" and "waiting on a remote condition".
+function afterStepSummary(step: AfterStepView): string {
+  const parts: string[] = []
+  const polling =
+    Boolean(step.poll_interval || step.poll_in_flight || step.last_observed) ||
+    step.kind === 'poll' ||
+    step.trap_type === 'poll'
+  const timer = step.kind === 'timer' || step.trap_type === 'timer'
+
+  if (polling) {
+    const cadence = formatDurationNs(step.poll_interval)
+    parts.push(cadence ? `Polling every ${cadence}` : 'Polling')
+    if (step.poll_in_flight) parts.push('request in flight')
+    if (step.last_observed) parts.push(`last observed: ${step.last_observed}`)
+  } else if (timer) {
+    parts.push(deadlineSummary(step.deadline_at) || 'Waiting for the timer deadline')
+  } else if (step.kind === 'action') {
+    parts.push(step.output ? String(step.output) : 'Awaiting action completion')
+  } else if (step.trap_type === 'human' || step.kind === 'trap' || step.trap_card_id) {
+    parts.push(
+      step.trap_name ? `Awaiting human decision on ${step.trap_name}` : 'Awaiting human decision'
+    )
+    if (step.trap_card_id) parts.push(`card ${step.trap_card_id}`)
+  }
+
+  if (!timer && step.deadline_at) parts.push(deadlineSummary(step.deadline_at))
+  if (step.outcome) parts.push(`outcome: ${step.outcome}`)
+  if (step.rework_name) parts.push(`rework: ${step.rework_name}`)
+  if (step.error_message) parts.push(step.error_message)
+  if (!parts.length) parts.push(step.status)
+  return parts.join(' · ')
+}
 
 // Every inspector/decision load is fenced to the selection that started it so a
 // slow response for node A can never be rendered or submitted under node B.
@@ -224,10 +319,7 @@ const effectiveBranch = computed(
 
 const effectiveCommitSHA = computed(
   () =>
-    currentDetail.value?.summary?.commit_sha ||
-    currentDetail.value?.outcome?.commit_sha ||
-    currentDetail.value?.pending_publication?.commit_sha ||
-    ''
+    currentDetail.value?.summary?.commit_sha || currentDetail.value?.outcome?.commit_sha || ''
 )
 
 function openArtifactPreview(art: PublishedArtifact) {
@@ -514,12 +606,7 @@ async function handleInterject() {
 
       <section class="section-block">
         <h4>Artifacts ({{ currentDetail.artifacts?.length ?? 0 }})</h4>
-        <div v-if="!currentDetail.artifacts?.length && !currentDetail.pending_publication?.artifacts?.length" class="muted">
-          No published artifacts.
-        </div>
-        <div v-else-if="!currentDetail.artifacts?.length" class="muted">
-          No published artifacts yet — the pending artifacts below are awaiting approval.
-        </div>
+        <div v-if="!currentDetail.artifacts?.length" class="muted">No published artifacts.</div>
         <div v-for="art in currentDetail.artifacts ?? []" :key="art.id" class="artifact-row row">
           <span class="mono">{{ art.name }} ({{ art.rel_path }})</span>
           <span class="badge mono">{{ art.id }}</span>
@@ -561,34 +648,23 @@ async function handleInterject() {
         />
       </section>
 
-      <section v-if="currentDetail.pending_publication?.artifacts?.length" class="section-block">
-        <h4>Pending Approval Artifacts ({{ currentDetail.pending_publication?.artifacts?.length ?? 0 }})</h4>
+      <section v-if="afterSteps.length" class="section-block" data-testid="after-steps-panel">
+        <h4>After Chain ({{ afterSteps.length }})</h4>
         <div
-          v-for="art in currentDetail.pending_publication?.artifacts ?? []"
-          :key="`pending-${art.id}`"
-          class="artifact-row row"
+          v-for="step in afterSteps"
+          :key="`after-${step.index}`"
+          class="after-step-row"
+          :data-testid="`after-step-row-${step.index}`"
         >
-          <span class="mono">{{ art.name }} ({{ art.rel_path }})</span>
-          <span class="badge mono">{{ art.id }}</span>
-          <span class="badge pending-approval-badge" data-testid="pending-approval-badge">
-            Pending Approval
-          </span>
-          <button
-            v-if="isHtmlArtifact(art)"
-            type="button"
-            class="primary"
-            @click="openArtifactPreview(art)"
-          >
-            Preview Sandbox HTML
-          </button>
-          <button
-            v-else-if="isTextPreviewableArtifact(art)"
-            type="button"
-            @click="openArtifactPreview(art)"
-          >
-            Preview {{ art.rel_path || art.name }}
-          </button>
-          <button v-else type="button" @click="openArtifactDownload(art)">Open / Download</button>
+          <div class="row after-step-head">
+            <span class="mono">{{ step.index }}. {{ step.address }}</span>
+            <span class="badge">{{ step.kind }}</span>
+            <span class="badge" :class="`status-${step.status}`">{{ step.status }}</span>
+            <span v-if="step.trap_type" class="badge mono">trap:{{ step.trap_type }}</span>
+          </div>
+          <div class="muted after-step-summary" :data-testid="`after-step-summary-${step.index}`">
+            {{ afterStepSummary(step) }}
+          </div>
         </div>
       </section>
 
@@ -700,17 +776,31 @@ async function handleInterject() {
   font-size: 0.85rem;
 }
 
-.pending-approval-badge {
-  background: #7c2d12;
-  color: #fdba74;
-}
-
 .artifact-row {
   justify-content: space-between;
   background: #020617;
   border: 1px solid var(--border);
   border-radius: 8px;
   padding: 0.5rem 0.75rem;
+}
+
+.after-step-row {
+  background: #020617;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 0.5rem 0.75rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.3rem;
+  font-size: 0.85rem;
+}
+
+.after-step-head {
+  flex-wrap: wrap;
+}
+
+.after-step-summary {
+  font-size: 0.82rem;
 }
 
 .log-viewer {

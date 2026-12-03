@@ -1,6 +1,11 @@
 <script setup lang="ts">
-import { ref } from 'vue'
-import type { DecisionCard, PublishedArtifact, RespondDecisionPayload } from '../api/types'
+import { computed, ref, watch } from 'vue'
+import type {
+  DecisionCard,
+  PublishedArtifact,
+  RespondDecisionPayload,
+  TrapOption
+} from '../api/types'
 import { isHtmlArtifact, isTextPreviewableArtifact } from '../lib/artifactKind'
 import ArtifactSandboxPreview from './ArtifactSandboxPreview.vue'
 import ArtifactTextPreview from './ArtifactTextPreview.vue'
@@ -15,12 +20,59 @@ const emit = defineEmits<{
   (e: 'respond', cardId: string, payload: RespondDecisionPayload): void
 }>()
 
-const selectedOption = ref(props.card.recommended || props.card.options?.[0] || '')
+// `trap_options` is the authoritative shape; `options` is the plain id list of the generic
+// request_decision / pause_for_human cards, so it degrades into label == id.
+const trapOptions = computed<TrapOption[]>(() => {
+  const declared = props.card.trap_options ?? []
+  if (declared.length) return declared
+  return (props.card.options ?? []).map((id) => ({ id, label: id }))
+})
+
+const initialOption = computed(() => {
+  const options = trapOptions.value
+  if (!options.length) return ''
+  const recommended = options.find((opt) => opt.id === props.card.recommended)
+  return (recommended ?? options[0]).id
+})
+
+const selectedOption = ref(initialOption.value)
+watch(trapOptions, (options) => {
+  if (!options.some((opt) => opt.id === selectedOption.value)) {
+    selectedOption.value = initialOption.value
+  }
+})
+
 const answerText = ref('')
-const returnFallback = ref('')
 const previewArtifact = ref<PublishedArtifact | null>(null)
 const textPreviewArtifact = ref<PublishedArtifact | null>(null)
 const linkArtifact = ref<PublishedArtifact | null>(null)
+
+const selectedTrapOption = computed(() =>
+  trapOptions.value.find((opt) => opt.id === selectedOption.value)
+)
+const isTrap = computed(
+  () => props.card.kind === 'trap_human' || props.card.kind === 'trap_pr_closed'
+)
+const isPRClosed = computed(() => props.card.kind === 'trap_pr_closed')
+const feedbackRequired = computed(() => Boolean(selectedTrapOption.value?.require_feedback))
+const feedbackMissing = computed(() => feedbackRequired.value && !answerText.value.trim())
+
+const canSubmit = computed(() => {
+  if (props.submitting) return false
+  if (feedbackMissing.value) return false
+  if (isTrap.value) return Boolean(selectedOption.value)
+  return Boolean(selectedOption.value) || Boolean(answerText.value.trim())
+})
+
+const prNumber = computed(() => {
+  const match = `${props.card.question ?? ''}`.match(/#(\d+)/)
+  return match ? match[1] : ''
+})
+
+const prURL = computed(() => {
+  const match = `${props.card.question ?? ''} ${props.card.context ?? ''}`.match(/https?:\/\/[^\s)]+/)
+  return match ? match[0].replace(/[.,;]+$/, '') : ''
+})
 
 function openArtifact(art: PublishedArtifact) {
   if (isHtmlArtifact(art)) {
@@ -44,46 +96,15 @@ function openArtifactDownload(art: PublishedArtifact) {
   openArtifact(art)
 }
 
-function submitChoice() {
+function submitChoice(optionId?: string) {
+  if (props.submitting) return
+  const selected = optionId ?? selectedOption.value
+  if (isTrap.value && !selected) return
+  if (!optionId && feedbackMissing.value) return
   emit('respond', props.card.card_id, {
     run_id: props.card.run_id,
     node_addr: props.card.node_addr,
-    selected_option: selectedOption.value || undefined,
-    answer_text: answerText.value
-  })
-}
-
-function submitApprove() {
-  emit('respond', props.card.card_id, {
-    run_id: props.card.run_id,
-    node_addr: props.card.node_addr,
-    approved: true,
-    commit_sha: props.card.commit_sha ?? '',
-    artifact_ids: props.card.artifact_ids ?? [],
-    answer_text: answerText.value
-  })
-}
-
-function submitRejectRework() {
-  emit('respond', props.card.card_id, {
-    run_id: props.card.run_id,
-    node_addr: props.card.node_addr,
-    approved: false,
-    commit_sha: props.card.commit_sha ?? '',
-    artifact_ids: props.card.artifact_ids ?? [],
-    answer_text: answerText.value
-  })
-}
-
-function submitReturnUpstream() {
-  emit('respond', props.card.card_id, {
-    run_id: props.card.run_id,
-    node_addr: props.card.node_addr,
-    approved: false,
-    returned_upstream: true,
-    return_fallback: returnFallback.value.trim(),
-    commit_sha: props.card.commit_sha ?? '',
-    artifact_ids: props.card.artifact_ids ?? [],
+    selected_option: selected || undefined,
     answer_text: answerText.value
   })
 }
@@ -99,23 +120,38 @@ function submitReturnUpstream() {
         </span>
         <span class="mono">{{ card.run_id }} / {{ card.node_addr }}</span>
         <span class="badge mono">e{{ card.epoch }}</span>
+        <span v-if="card.trap_type" class="badge mono">trap:{{ card.trap_type }}</span>
       </div>
       <span class="muted mono">{{ card.card_id }}</span>
     </div>
 
-    <p v-if="card.question" class="question-text">{{ card.question }}</p>
-    <p v-if="card.pause_reason" class="question-text">{{ card.pause_reason }}</p>
-    <p v-if="card.context" class="muted">{{ card.context }}</p>
-
-    <div v-if="card.kind === 'human_approval'" class="fingerprint-box">
-      <div><strong>Version-Bound Approval Fingerprint</strong></div>
-      <div class="mono">
-        commit_sha: <code>{{ card.commit_sha || '(none)' }}</code>
+    <div
+      v-if="isPRClosed"
+      class="pr-closed-banner"
+      :data-testid="`pr-closed-card-${card.card_id}`"
+    >
+      <div class="pr-closed-title">
+        Closed PR<span v-if="prNumber"> #{{ prNumber }}</span> was not merged
       </div>
-      <div class="mono">
-        artifact_ids: <code>{{ (card.artifact_ids ?? []).join(', ') || '(none)' }}</code>
-      </div>
+      <div v-if="card.question" class="question-text">{{ card.question }}</div>
+      <a
+        v-if="prURL"
+        :href="prURL"
+        target="_blank"
+        rel="noopener noreferrer"
+        class="mono"
+        :data-testid="`pr-closed-link-${card.card_id}`"
+      >
+        {{ prURL }}
+      </a>
+      <div v-if="card.context" class="muted">{{ card.context }}</div>
     </div>
+
+    <template v-else>
+      <p v-if="card.question" class="question-text">{{ card.question }}</p>
+      <p v-if="card.pause_reason" class="question-text">{{ card.pause_reason }}</p>
+      <p v-if="card.context" class="muted">{{ card.context }}</p>
+    </template>
 
     <div v-if="card.artifacts?.length" class="row">
       <template v-for="art in card.artifacts" :key="art.id">
@@ -162,70 +198,71 @@ function submitReturnUpstream() {
     />
 
     <template v-if="card.status === 'PENDING'">
-      <div v-if="card.options?.length" class="options-list">
-        <label v-for="opt in card.options" :key="opt" class="row option-item">
-          <input v-model="selectedOption" type="radio" :name="`opt-${card.card_id}`" :value="opt" />
-          <span>{{ opt }}</span>
-          <span v-if="opt === card.recommended" class="badge">recommended</span>
-        </label>
+      <div v-if="isPRClosed" class="pr-closed-actions">
+        <textarea
+          v-model="answerText"
+          rows="2"
+          :data-testid="`feedback-${card.card_id}`"
+          placeholder="Optional note for the chosen intervention..."
+        />
+        <div class="row">
+          <button
+            v-for="opt in trapOptions"
+            :key="opt.id"
+            type="button"
+            :class="opt.id === 'abort_run' ? 'danger' : 'primary'"
+            :data-testid="`pr-action-${card.card_id}-${opt.id}`"
+            :disabled="submitting"
+            @click="submitChoice(opt.id)"
+          >
+            {{ opt.label }}
+          </button>
+        </div>
       </div>
 
-      <textarea
-        v-model="answerText"
-        rows="2"
-        placeholder="Reply, clarification, or approval/rejection note..."
-      />
+      <template v-else>
+        <div v-if="trapOptions.length" class="options-list">
+          <label v-for="opt in trapOptions" :key="opt.id" class="row option-item">
+            <input
+              v-model="selectedOption"
+              type="radio"
+              :name="`opt-${card.card_id}`"
+              :value="opt.id"
+              :data-testid="`trap-option-${card.card_id}-${opt.id}`"
+            />
+            <span :data-testid="`trap-option-label-${card.card_id}-${opt.id}`">{{ opt.label }}</span>
+            <span v-if="opt.require_feedback" class="badge">feedback required</span>
+            <span v-if="opt.id === card.recommended" class="badge">recommended</span>
+          </label>
+        </div>
 
-      <div v-if="card.kind === 'human_approval'" class="approval-actions">
+        <textarea
+          v-model="answerText"
+          rows="2"
+          :data-testid="`feedback-${card.card_id}`"
+          placeholder="Reply, clarification, or required rework reason..."
+        />
+
+        <p
+          v-if="feedbackMissing"
+          class="hint"
+          :data-testid="`feedback-required-${card.card_id}`"
+        >
+          This option requires a reason before it can be submitted.
+        </p>
+
         <div class="row">
           <button
             type="button"
             class="primary"
-            :data-testid="`approve-${card.card_id}`"
-            :disabled="submitting"
-            @click="submitApprove"
+            :data-testid="`submit-decision-${card.card_id}`"
+            :disabled="!canSubmit"
+            @click="submitChoice()"
           >
-            Approve &amp; Publish
-          </button>
-          <button
-            type="button"
-            class="danger"
-            :disabled="submitting || !answerText.trim()"
-            @click="submitRejectRework"
-          >
-            Reject for Rework
+            Submit Decision
           </button>
         </div>
-
-        <div class="row fallback-row">
-          <input
-            v-model="returnFallback"
-            type="text"
-            :data-testid="`fallback-input-${card.card_id}`"
-            placeholder="Upstream fallback name (optional)"
-          />
-          <button
-            type="button"
-            class="warn"
-            :data-testid="`return-upstream-${card.card_id}`"
-            :disabled="submitting"
-            @click="submitReturnUpstream"
-          >
-            Return Upstream Fallback
-          </button>
-        </div>
-      </div>
-
-      <div v-else class="row">
-        <button
-          type="button"
-          class="primary"
-          :disabled="submitting || (!selectedOption && !answerText.trim())"
-          @click="submitChoice"
-        >
-          Submit Decision
-        </button>
-      </div>
+      </template>
     </template>
   </article>
 </template>
@@ -242,15 +279,25 @@ function submitReturnUpstream() {
   font-weight: 600;
 }
 
-.fingerprint-box {
-  background: #020617;
-  border: 1px solid var(--border);
+.pr-closed-banner {
+  background: #451a03;
+  border: 1px solid #b45309;
   border-radius: 8px;
-  padding: 0.65rem 0.85rem;
-  font-size: 0.85rem;
+  padding: 0.75rem 0.9rem;
   display: flex;
   flex-direction: column;
-  gap: 0.25rem;
+  gap: 0.4rem;
+}
+
+.pr-closed-title {
+  color: #fdba74;
+  font-weight: 700;
+}
+
+.pr-closed-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
 }
 
 .options-list {
@@ -259,15 +306,10 @@ function submitReturnUpstream() {
   gap: 0.35rem;
 }
 
-.approval-actions {
-  display: flex;
-  flex-direction: column;
-  gap: 0.55rem;
-}
-
-.fallback-row {
-  border-top: 1px dashed var(--border);
-  padding-top: 0.55rem;
+.hint {
+  color: #fbbf24;
+  margin: 0;
+  font-size: 0.85rem;
 }
 
 .error-text {
