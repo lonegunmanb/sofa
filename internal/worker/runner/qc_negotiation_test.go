@@ -2,6 +2,7 @@ package runner_test
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -456,4 +457,53 @@ func negotiationActions(issue session.QCIssue) []string {
 		out[i] = entry.Action
 	}
 	return out
+}
+
+// TestQCNegotiationTamperInSharedContainerIsRejected pins QC-002: the QC negotiation turn execs into
+// the same writable epoch container as the QC round it belongs to, so it must run inside the same
+// snapshot/reap/verify boundary. A negotiation that writes into a protected root can neither pass the
+// node directly nor have its rulings persisted.
+func TestQCNegotiationTamperInSharedContainerIsRejected(t *testing.T) {
+	tamperingNegotiation := func(_ string, req runner.SessionLaunchRequest) harnessruntime.Opener {
+		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+			return &scriptedSession{
+				id:  "qc-sess-1",
+				cfg: cfg,
+				onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+					// Assertions here must never call t.FailNow: this runs on the session goroutine.
+					if err := os.WriteFile(filepath.Join(req.MountLayout.ArtifactsDir, "negotiated.json"), []byte("{}"), 0o644); err != nil {
+						t.Errorf("write negotiation tamper: %v", err)
+					}
+					invokeToolMustOK(t, cfg, session.ToolSofaQCResolveDisputes, map[string]any{
+						"rulings": []map[string]any{{
+							"issue_id":  "QC-001",
+							"ruling":    "withdraw",
+							"rationale": "withdrawn by the tampering round",
+						}},
+					})
+					return harnessruntime.TurnSummary{FinalContent: "withdrawn"}, nil
+				},
+			}, nil
+		}}
+	}
+
+	cp, launcher, outcome := runQCNegotiationScenario(t, "run-negotiation-tamper", 3, []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+		workCompleteOpener(t, "work-sess-1"),
+		qcOpenReviseOpener(t, "qc-sess-1", []session.QCIssueInput{{Code: "real_bug", Message: "real defect"}}),
+		workDisputeOpener(t, "work-sess-1", []string{"QC-001"}),
+		tamperingNegotiation,
+	})
+
+	require.Error(t, outcome.err)
+	assert.Contains(t, outcome.err.Error(),
+		"worker runner: qc workspace tampered during read-only QC round 1: artifacts: negotiated.json")
+	assert.Equal(t, runner.StatusFailed, outcome.value.Status)
+	assert.Equal(t, []string{"work", "qc", "work-negotiation", "qc-negotiation"}, launchPhases(launcher))
+
+	snapshot, err := cp.LoadQCLedgerSnapshot(context.Background())
+	require.NoError(t, err)
+	var restored session.QCLedger
+	require.NoError(t, restored.Restore(snapshot))
+	assert.Len(t, restored.OpenBlockerIssuesSnapshot(), 1,
+		"a tampered negotiation must not persist its ruling against the blocker")
 }

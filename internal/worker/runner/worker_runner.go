@@ -244,10 +244,15 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		artifactsDir = filepath.Join(hostSofaRoot, workerspec.HostArtifactsRoot)
 	}
 
+	workSkillsRoot := filepath.Join(execRoot, "skills", sandboxruntime.NodeWorkRole)
+	qcSkillsRoot := filepath.Join(execRoot, "skills", sandboxruntime.NodeQCRole)
+	pluginSocketDir := filepath.Join(execRoot, "plugin-sock")
 	execRootDirs := []string{workStoreDir, qcStoreDir, workToolsDir, qcToolsDir}
 	switch {
 	case !workIsHost:
-		execRootDirs = append(execRootDirs, importsDir, artifactsDir)
+		// Container mode mounts one shared node container, so the role trees and the cross-round
+		// go-plugin socket directory have to exist before it starts.
+		execRootDirs = append(execRootDirs, importsDir, artifactsDir, workSkillsRoot, qcSkillsRoot, pluginSocketDir)
 	case nestingActive:
 		// Only the trusted repo exists yet; the work clone and its `.sofa` bookkeeping follow once
 		// the trusted repo has been prepared and cloned.
@@ -263,6 +268,22 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	defer func() {
 		_ = os.RemoveAll(execRoot)
 	}()
+
+	// Linux caps a unix socket pathname at 108 bytes, and the epoch plugin socket directory is
+	// derived from TempRoot, the run id and the node segment. The container keeps the epoch-owned
+	// mount; the host dials through a short private alias so an ordinary long run cannot overflow
+	// the limit.
+	pluginSocketDialDir := pluginSocketDir
+	if !workIsHost && hostOS == "linux" {
+		dialDir, dialErr := shortNodePluginSocketDir(pluginSocketDir)
+		if dialErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: dialErr.Error()}, dialErr
+		}
+		defer func() {
+			_ = os.Remove(dialDir)
+		}()
+		pluginSocketDialDir = dialDir
+	}
 
 	artSvc := r.artifactService()
 	ckptMgr, err := checkpoint.NewManager(checkpoint.ManagerConfig{
@@ -400,6 +421,50 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
 
+	// Slice 057: a container Work phase runs every session of this epoch inside ONE long-lived node
+	// container, so the toolchain/image cache of round 1 is reused by every later Work, Gatekeeper and
+	// QC round. Teardown is deferred immediately after a successful start and runs under its own
+	// timeout, so success, failure, cancellation and pause all release the container.
+	var nodeContainer *NodeContainerTarget
+	if !workIsHost {
+		qcHarnessForNode, nodeHarnessErr := nodeQCHarnessForContainer(req, qcCriteria)
+		if nodeHarnessErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: nodeHarnessErr.Error()}, nodeHarnessErr
+		}
+		target, nodeErr := r.startNodeContainerForEpoch(ctx, nodeContainerStartParams{
+			Req:                  req,
+			Sandbox:              workSandbox,
+			Platform:             workPlatform,
+			HostOS:               hostOS,
+			HostWorkspaceDir:     workWorkspaceDir,
+			WritablePaths:        req.Worker.WritablePaths,
+			BundleDir:            req.BundleDir,
+			ImportsDir:           importsDir,
+			ArtifactsDir:         artifactsDir,
+			WorkToolsDir:         workToolsDir,
+			QCToolsDir:           qcToolsDir,
+			SkillsRootDir:        filepath.Join(execRoot, "skills"),
+			WorkStoreDir:         workStoreDir,
+			QCStoreDir:           qcStoreDir,
+			PluginSocketDir:      pluginSocketDir,
+			PluginSocketDialDir:  pluginSocketDialDir,
+			WorkHarness:          workHarness,
+			QCHarness:            qcHarnessForNode,
+			NestingStorageVolume: workStoreVolume,
+		})
+		if nodeErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: nodeErr.Error()}, nodeErr
+		}
+		nodeContainer = target
+		req.NodeContainer = target
+		defer func() {
+			if stopErr := r.stopNodeContainerForEpoch(target); stopErr != nil {
+				emitNodeContainerWarning(req, stopErr)
+				runErr = errors.Join(runErr, stopErr)
+			}
+		}()
+	}
+
 	artifactDecls := sortedArtifactDecls(req.Worker.Artifacts)
 	workBindings, workGoTools, err := resolveToolBindings(req.Worker.ToolIDs, req.Worker.TerminateToolID, req.Worker.ToolUses, req.Tools, req.ToolEnvs)
 	if err != nil {
@@ -461,12 +526,6 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		gatekeeperAttempt int
 	)
 
-	// qcRoundWS is the disposable per-round QC copy owned by the trusted-repo layout. It is closed
-	// as soon as a round ends so repeated QC rounds never accumulate stale checkouts.
-	var (
-		qcRoundWS         *qcWorkspace
-		qcRoundCleanupErr error
-	)
 	// emitGatekeeper publishes a host-only gatekeeper lifecycle event attributed to the 1-based
 	// gatekeeper attempt so the log stream can attribute every line to its emitter.
 	emitGatekeeper := func(kind harnessruntime.EventKind, round int, text string) {
@@ -482,41 +541,19 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		})
 	}
 
-	// closeQCRoundWS releases the disposable copy. This repository has no logger, so a failed
-	// removal is emitted as a session warning and retained for the node result instead of being
-	// discarded: a disposable workspace that cannot be removed is a violated lifecycle guarantee,
-	// not a no-op.
-	closeQCRoundWS := func() {
-		if qcRoundWS == nil {
-			return
-		}
-		ws := qcRoundWS
-		qcRoundWS = nil
-		closeErr := ws.Close()
-		if closeErr == nil {
-			return
-		}
-		wrapped := fmt.Errorf("remove QC round workspace %q: %w", ws.dir, closeErr)
-		if req.OnEvent != nil {
-			req.OnEvent(harnessruntime.Event{
-				TimestampUnixNano: time.Now().UnixNano(),
-				Kind:              harnessruntime.EventSessionWarning,
-				ErrorMessage:      wrapped.Error(),
-			})
-		}
-		qcRoundCleanupErr = errors.Join(qcRoundCleanupErr, wrapped)
+	workContainerToolsDir := ""
+	qcContainerToolsDir := ""
+	qcContainerSkillsRoot := ""
+	if nodeContainer != nil {
+		workContainerToolsDir = dirJoin(sandboxruntime.ContainerToolsDir, sandboxruntime.NodeWorkRole)
+		qcContainerToolsDir = dirJoin(sandboxruntime.ContainerToolsDir, sandboxruntime.NodeQCRole)
+		qcContainerSkillsRoot = dirJoin(sandboxruntime.ContainerSkillsDir, sandboxruntime.NodeQCRole)
 	}
-	// Deferred so the error survives every `return` below; a later status decision must not erase it.
-	defer func() {
-		closeQCRoundWS()
-		runErr = errors.Join(runErr, qcRoundCleanupErr)
-	}()
 
 	// Step 2: Main Work -> Freeze -> Artifact Validate -> Gatekeeper -> Read-Only QC rework loop.
 workQCLoop:
 	for {
 		workAttempt++
-		closeQCRoundWS()
 		effectiveSysPrompt := systemPrompt
 		turnPrompt := initialPrompt
 		resumeID := ""
@@ -540,16 +577,25 @@ workQCLoop:
 			QCLedger:         qcLedger,
 		}))
 
+		workSkillsStageRoot := filepath.Join(execRoot, fmt.Sprintf("work-skills-r%d", workAttempt))
+		workContainerSkillsRoot := ""
+		if nodeContainer != nil {
+			// The shared container mounts one stable role tree, so staged skills must land in
+			// <execRoot>/skills/work and be addressed as /.sofa/skills/work/dir-NN.
+			workSkillsStageRoot = workSkillsRoot
+			workContainerSkillsRoot = dirJoin(sandboxruntime.ContainerSkillsDir, sandboxruntime.NodeWorkRole)
+		}
 		workSkills, skillErr := prepareSessionSkills(sessionSkillsInput{
-			SkillDirectories: req.Worker.SkillDirectories,
-			Skills:           req.Worker.Skills,
-			DisabledSkills:   req.Worker.DisabledSkills,
-			BundleDir:        req.BundleDir,
-			WorkspaceDir:     workWorkspaceDir,
-			ImportsDir:       importsDir,
-			SandboxMounts:    workSandbox.Mounts,
-			StageRootDir:     filepath.Join(execRoot, fmt.Sprintf("work-skills-r%d", workAttempt)),
-			HostMode:         sandboxspec.HostRuntime == workSandbox.Runtime,
+			SkillDirectories:    req.Worker.SkillDirectories,
+			Skills:              req.Worker.Skills,
+			DisabledSkills:      req.Worker.DisabledSkills,
+			BundleDir:           req.BundleDir,
+			WorkspaceDir:        workWorkspaceDir,
+			ImportsDir:          importsDir,
+			SandboxMounts:       workSandbox.Mounts,
+			StageRootDir:        workSkillsStageRoot,
+			ContainerSkillsRoot: workContainerSkillsRoot,
+			HostMode:            sandboxspec.HostRuntime == workSandbox.Runtime,
 		})
 		if skillErr != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: skillErr.Error()}, skillErr
@@ -574,7 +620,10 @@ workQCLoop:
 		}
 
 		workWorkingDir := sandboxruntime.DefaultContainerWorkingDir
-		workSessionStoreDir := "/.sofa/session-store"
+		workSessionStoreDir := sandboxruntime.ContainerSessionStoreDir
+		if nodeContainer != nil {
+			workSessionStoreDir = dirJoin(sandboxruntime.ContainerSessionStoreDir, sandboxruntime.NodeWorkRole)
+		}
 		if workIsHost {
 			workWorkingDir = workWorkspaceDir
 			workSessionStoreDir = workStoreDir
@@ -625,6 +674,7 @@ workQCLoop:
 			ForbiddenPrefixes:    forbiddenPrefixes,
 			HostMode:             workIsHost,
 			HostToolsDir:         workToolsDir,
+			ContainerToolsDir:    workContainerToolsDir,
 			SkillDirs:            absoluteSkillDirs(workSkills.SkillDirectories),
 			Round:                workAttempt,
 			CheckpointFn: func(cctx context.Context, d session.DiaryInput) error {
@@ -738,23 +788,13 @@ workQCLoop:
 			}
 		}
 
-		// Step 2b2: Host QC isolation. QC (gatekeepers and the read-only session) must never receive
-		// the main workspace. Without nesting it runs against a disposable
-		// `git clone --depth=1 --no-local`; with nesting the copy must keep full history, so it is
-		// cloned from the trusted repo instead.
+		// Step 2b2: Host QC isolation. On the host runtime QC (gatekeepers and the read-only session)
+		// must never receive the main workspace, so it runs against a disposable
+		// `git clone --depth=1 --no-local`. A container Work phase instead audits the shared node
+		// workspace in place and is guarded by containerQCWorkspace snapshots.
 		var hostQC *hostQCWorkspace
 		if qcIsHost && req.Worker.QC != nil && (len(req.Worker.QC.Gatekeepers) > 0 || len(qcCriteria) > 0) {
-			state := hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}
-			if nesting != nil {
-				hostQC, err = r.prepareNestedHostQCWorkspace(ctx, nesting, state, qcRound+1)
-				if err == nil {
-					// The nested round copy is disposable: remove it at the end of the round
-					// instead of leaving it until the whole exec root is torn down.
-					qcRoundWS = &qcWorkspace{dir: hostQC.WorkspaceDir}
-				}
-			} else {
-				hostQC, err = r.prepareHostQCWorkspace(ctx, execRoot, workspaceDir, state, qcRound+1)
-			}
+			hostQC, err = r.prepareHostQCWorkspace(ctx, execRoot, workspaceDir, hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}, qcRound+1)
 			if err != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 			}
@@ -762,22 +802,17 @@ workQCLoop:
 		qcWorkspaceDir := workspaceDir
 		qcImportsDir := importsDir
 		qcArtifactsDir := artifactsDir
-		qcRuns := req.Worker.QC != nil && (len(req.Worker.QC.Gatekeepers) > 0 || len(qcCriteria) > 0)
-		if nesting != nil && hostQC == nil && qcRuns {
-			// Gatekeepers and the read-only QC session must audit a disposable copy that is seeded
-			// from the trusted repo plus the uncommitted Work deltas, so a QC write can never reach
-			// either the trusted repo or the privileged work workspace.
-			roundWS, roundErr := nesting.PrepareQCRound(ctx, qcRound+1)
-			if roundErr != nil {
-				return NodeOutcome{Status: StatusFailed, FailureReason: roundErr.Error()}, roundErr
-			}
-			qcRoundWS = roundWS
-			qcWorkspaceDir = roundWS.Dir(workspaceDir)
-		}
 		if hostQC != nil {
 			qcWorkspaceDir = hostQC.WorkspaceDir
 			qcImportsDir = hostQC.ImportsDir
 			qcArtifactsDir = hostQC.ArtifactsDir
+		}
+		if nodeContainer != nil {
+			// The shared container has exactly one workspace mount, so QC audits the epoch workspace
+			// in place; the containerQCWorkspace guard is what makes that safe.
+			qcWorkspaceDir = workWorkspaceDir
+			qcImportsDir = importsDir
+			qcArtifactsDir = artifactsDir
 		}
 
 		// Step 2c: Deterministic gatekeeper containers inside QC phase (using qcSandbox).
@@ -785,23 +820,57 @@ workQCLoop:
 		if hasQCGatekeepers {
 			gatekeeperAttempt++
 			emitGatekeeper(harnessruntime.EventGatekeeperStart, gatekeeperAttempt, fmt.Sprintf("running %d gatekeeper(s)", len(req.Worker.QC.Gatekeepers)))
-			gkFail, gkErr := r.sandboxEngine().RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
-				Sandbox:          qcSandbox,
-				HostWorkspaceDir: qcWorkspaceDir,
-				BundleDir:        req.BundleDir,
-				ImportsDir:       qcImportsDir,
-				ArtifactsDir:     qcArtifactsDir,
-				HostOS:           hostOS,
-				// Gatekeeper sidecars are always clean: the work image store is never mounted into
-				// anything that produces a verdict.
-				NestingStorageVolume: "",
-			}, req.Worker.QC.Gatekeepers)
-			// Step 2c2: verify isolation as soon as the gatekeepers return and before their result is
-			// interpreted. Every gatekeeper exit - error, rework, exhausted-gatekeeper fallback or
-			// plain failure - must observe the pre-gatekeeper state, so a mutating gatekeeper can
-			// never become the state QC audits or the artifacts that get published.
-			if tamperErr := hostQC.verifyIsolation(); tamperErr != nil {
-				return NodeOutcome{Status: StatusFailed, FailureReason: tamperErr.Error()}, tamperErr
+			// Slice 057 / QC: every gatekeeper command gets its own guard boundary. The container
+			// engine restores a clean-tree violation before reporting it, and a daemon spawned by one
+			// command must not survive into the next, so container mode snapshots, reaps and verifies
+			// per command instead of once around the whole batch.
+			var gkFail *sandboxruntime.GatekeeperFailure
+			var gkErr error
+			for _, gatekeeper := range req.Worker.QC.Gatekeepers {
+				// Container mode audits the shared node workspace in place, so the pre-command state
+				// is snapshotted here and compared as soon as that command returns.
+				gatekeeperQCGuard, guardErr := captureContainerQCGuard(nodeContainer, workWorkspaceDir, hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}, gatekeeperAttempt)
+				if guardErr != nil {
+					return NodeOutcome{Status: StatusFailed, FailureReason: guardErr.Error()}, guardErr
+				}
+				gkFail, gkErr = r.sandboxEngine().RunGatekeepers(ctx, sandboxruntime.GatekeeperRunSpec{
+					Sandbox:          qcSandbox,
+					HostWorkspaceDir: qcWorkspaceDir,
+					BundleDir:        req.BundleDir,
+					ImportsDir:       qcImportsDir,
+					ArtifactsDir:     qcArtifactsDir,
+					HostOS:           hostOS,
+					// Gatekeeper sidecars are always clean: the work image store is never mounted into
+					// anything that produces a verdict.
+					NestingStorageVolume: "",
+					// In container mode the gatekeepers exec into the epoch container instead of
+					// starting short-lived containers, so they observe the same toolchain state as Work.
+					ExistingContainerName: nodeContainerName(nodeContainer),
+				}, []workerspec.GatekeeperConfig{gatekeeper})
+				if nodeContainer != nil {
+					r.reapNodeContainerProcesses(req)
+				}
+				// Step 2c2: verify isolation as soon as the command returns and before its result is
+				// interpreted. Every gatekeeper exit - error, rework, exhausted-gatekeeper fallback or
+				// plain failure - must observe the pre-command state, so a mutating gatekeeper can
+				// never become the state QC audits or the artifacts that get published.
+				if tamperErr := hostQC.verifyIsolation(); tamperErr != nil {
+					return NodeOutcome{Status: StatusFailed, FailureReason: tamperErr.Error()}, tamperErr
+				}
+				if tamperErr := gatekeeperQCGuard.verify(); tamperErr != nil {
+					return NodeOutcome{Status: StatusFailed, FailureReason: tamperErr.Error()}, tamperErr
+				}
+				// A clean-tree gatekeeper restores the writes it detected before reporting them, so the
+				// snapshot guard can no longer observe them: the engine's own dirty-file report is the
+				// remaining tamper evidence and must fail the node instead of turning into a rework.
+				if nodeContainer != nil && gkFail != nil && len(gkFail.DirtyFiles) > 0 {
+					tamperErr := fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s: %s",
+						gatekeeperAttempt, hostQCWorkspaceRootLabel, gkFail.DirtyFiles[0])
+					return NodeOutcome{Status: StatusFailed, FailureReason: tamperErr.Error()}, tamperErr
+				}
+				if gkErr != nil || gkFail != nil {
+					break
+				}
 			}
 			if gkErr != nil {
 				emitGatekeeper(harnessruntime.EventGatekeeperFailure, gatekeeperAttempt, gkErr.Error())
@@ -847,25 +916,33 @@ workQCLoop:
 		if req.Worker.QC != nil && len(qcCriteria) > 0 {
 			qcRound++
 			qcLedger.SetCurrentRound(qcRound)
+			containerQC, guardErr := captureContainerQCGuard(nodeContainer, workWorkspaceDir, hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}, qcRound)
+			if guardErr != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: guardErr.Error()}, guardErr
+			}
 			qcRes, qcErr := r.runQCRound(ctx, req, qcRoundParams{
-				Round:           qcRound,
-				Criteria:        qcCriteria,
-				Ledger:          qcLedger,
-				Platform:        qcPlatform,
-				HostOS:          hostOS,
-				LookupEnv:       lookupEnv,
-				QCSandbox:       qcSandbox,
-				WorkHarness:     workHarness,
-				HasWorkProvider: hasWorkProvider,
-				WorkProvider:    workProvider,
-				WorkRetry:       workRetry,
-				WorkspaceDir:    qcWorkspaceDir,
-				ImportsDir:      qcImportsDir,
-				ArtifactsDir:    qcArtifactsDir,
-				ToolsDir:        qcToolsDir,
-				SessionStoreDir: qcStoreDir,
-				ExecRoot:        execRoot,
-				HostQC:          hostQC,
+				Round:               qcRound,
+				Req:                 req,
+				Criteria:            qcCriteria,
+				Ledger:              qcLedger,
+				Platform:            qcPlatform,
+				HostOS:              hostOS,
+				LookupEnv:           lookupEnv,
+				QCSandbox:           qcSandbox,
+				WorkHarness:         workHarness,
+				HasWorkProvider:     hasWorkProvider,
+				WorkProvider:        workProvider,
+				WorkRetry:           workRetry,
+				WorkspaceDir:        qcWorkspaceDir,
+				ImportsDir:          qcImportsDir,
+				ArtifactsDir:        qcArtifactsDir,
+				ToolsDir:            qcToolsDir,
+				SessionStoreDir:     qcStoreDir,
+				ExecRoot:            execRoot,
+				HostQC:              hostQC,
+				ContainerQC:         containerQC,
+				ContainerToolsDir:   qcContainerToolsDir,
+				ContainerSkillsRoot: qcContainerSkillsRoot,
 				OnSessionConfig: func(cfg harnessruntime.SessionConfig) {
 					lastQCBase = cfg
 				},
@@ -874,6 +951,13 @@ workQCLoop:
 					lastQCRetry = retry
 				},
 			})
+			// The in-place audit is verified before the verdict is interpreted, so a QC session that
+			// wrote through the mount can never pass or rework the node.
+			if tamperErr := containerQC.verify(); tamperErr != nil {
+				persistErr := r.persistQCLedger(ctx, req.Epoch, qcLedger)
+				_ = persistErr
+				return NodeOutcome{Status: StatusFailed, FailureReason: tamperErr.Error()}, tamperErr
+			}
 			if snapErr := r.persistQCLedger(ctx, req.Epoch, qcLedger); snapErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: snapErr.Error()}, snapErr
 			}
@@ -919,6 +1003,7 @@ workQCLoop:
 									Ledger:           qcLedger,
 									DisputedIDs:      disputedIDs,
 									NegotiationRound: round,
+									QCRound:          qcRound,
 									WorkspaceDir:     qcWorkspaceDir,
 									ImportsDir:       qcImportsDir,
 									ArtifactsDir:     qcArtifactsDir,
@@ -967,8 +1052,6 @@ workQCLoop:
 				}, nil
 			}
 		}
-
-		closeQCRoundWS()
 
 		break
 	}
@@ -1087,9 +1170,11 @@ type workAttemptParams struct {
 	ForbiddenPrefixes    []string
 	HostMode             bool
 	HostToolsDir         string
-	SkillDirs            []string
-	Round                int
-	CheckpointFn         func(context.Context, session.DiaryInput) error
+	// ContainerToolsDir is the role-scoped tool directory inside the shared node container.
+	ContainerToolsDir string
+	SkillDirs         []string
+	Round             int
+	CheckpointFn      func(context.Context, session.DiaryInput) error
 }
 
 type workNegotiationParams struct {
@@ -1118,14 +1203,17 @@ type qcNegotiationParams struct {
 	Ledger           *session.QCLedger
 	DisputedIDs      []string
 	NegotiationRound int
-	WorkspaceDir     string
-	ImportsDir       string
-	ArtifactsDir     string
-	ToolsDir         string
-	SessionStoreDir  string
-	HostQC           *hostQCWorkspace
-	RetryPolicy      provider.RetryPolicy
-	HostOS           string
+	// QCRound is the read-only QC round this negotiation belongs to, used by the container tamper
+	// guard so a tampered negotiation reports the frozen `read-only QC round <n>` text.
+	QCRound         int
+	WorkspaceDir    string
+	ImportsDir      string
+	ArtifactsDir    string
+	ToolsDir        string
+	SessionStoreDir string
+	HostQC          *hostQCWorkspace
+	RetryPolicy     provider.RetryPolicy
+	HostOS          string
 }
 
 var errQCNegotiationExhausted = errors.New("qc negotiation exhausted")
@@ -1183,7 +1271,12 @@ func runQCNegotiationLoop(ctx context.Context, cfg qcNegotiationLoopConfig) (boo
 		disputedIssues := ledgerIssuesByIDs(cfg.Ledger, disputedIDs)
 		qcPrompt := buildQCNegotiationPrompt(disputedIssues, cfg.Ledger, negRound)
 		qcResult, qcErr := cfg.QCTurn(ctx, slices.Clone(disputedIDs), negRound, qcPrompt)
-		persistErr := cfg.Persist(ctx)
+		// The turn mutates the ledger in place, so a rejected turn (for example a tampered container
+		// round) must not be persisted: its rulings never took effect.
+		var persistErr error
+		if qcErr == nil {
+			persistErr = cfg.Persist(ctx)
+		}
 		if qcErr != nil || persistErr != nil {
 			return false, "", errors.Join(qcErr, persistErr)
 		}
@@ -1273,14 +1366,15 @@ func (r *WorkerRunner) runWorkNegotiationAttempt(ctx context.Context, p workNego
 	defer func() { _ = sink.Close() }()
 
 	handle, err := r.sessionLauncher().Launch(ctx, SessionLaunchRequest{
-		Phase:        "work-negotiation",
-		Sandbox:      p.Sandbox,
-		Harness:      p.Harness,
-		MountLayout:  p.MountLayout,
-		Platform:     p.Platform,
-		ResolveOpts:  p.Req.PluginResolveOpts,
-		PluginLogger: sink.Logger(),
-		PluginStderr: sink.StderrWriter(),
+		Phase:         "work-negotiation",
+		NodeContainer: p.Req.NodeContainer,
+		Sandbox:       p.Sandbox,
+		Harness:       p.Harness,
+		MountLayout:   p.MountLayout,
+		Platform:      p.Platform,
+		ResolveOpts:   p.Req.PluginResolveOpts,
+		PluginLogger:  sink.Logger(),
+		PluginStderr:  sink.StderrWriter(),
 	})
 	if err != nil {
 		return session.NegotiationResult{}, err
@@ -1317,6 +1411,7 @@ func (r *WorkerRunner) runWorkNegotiationAttempt(ctx context.Context, p workNego
 	closed = true
 	closeErr := handle.Close()
 	_ = sink.Close()
+	r.reapNodeContainerProcesses(p.Req)
 	if closeErr != nil && runErr == nil {
 		return res, closeErr
 	}
@@ -1324,6 +1419,13 @@ func (r *WorkerRunner) runWorkNegotiationAttempt(ctx context.Context, p workNego
 }
 
 func (r *WorkerRunner) runQCNegotiationAttempt(ctx context.Context, p qcNegotiationParams) (session.NegotiationResult, error) {
+	// The negotiation runs in the shared writable epoch container exactly like the QC round it
+	// belongs to, so it needs the same read-only guard: snapshot the protected roots first, then
+	// close, reap and verify before the result can be persisted or turned into a direct pass.
+	containerGuard, guardErr := captureContainerQCGuard(p.Req.NodeContainer, p.WorkspaceDir, hostQCStateDirs{ArtifactsDir: p.ArtifactsDir, ImportsDir: p.ImportsDir}, p.QCRound)
+	if guardErr != nil {
+		return session.NegotiationResult{}, guardErr
+	}
 	layout := sandboxruntime.SessionMountLayout{
 		Sandbox:           p.Sandbox,
 		HostOS:            p.HostOS,
@@ -1344,14 +1446,15 @@ func (r *WorkerRunner) runQCNegotiationAttempt(ctx context.Context, p qcNegotiat
 	defer func() { _ = sink.Close() }()
 
 	handle, err := r.sessionLauncher().Launch(ctx, SessionLaunchRequest{
-		Phase:        "qc-negotiation",
-		Sandbox:      p.Sandbox,
-		Harness:      p.Harness,
-		MountLayout:  layout,
-		Platform:     p.Platform,
-		ResolveOpts:  p.Req.PluginResolveOpts,
-		PluginLogger: sink.Logger(),
-		PluginStderr: sink.StderrWriter(),
+		Phase:         "qc-negotiation",
+		NodeContainer: p.Req.NodeContainer,
+		Sandbox:       p.Sandbox,
+		Harness:       p.Harness,
+		MountLayout:   layout,
+		Platform:      p.Platform,
+		ResolveOpts:   p.Req.PluginResolveOpts,
+		PluginLogger:  sink.Logger(),
+		PluginStderr:  sink.StderrWriter(),
 	})
 	if err != nil {
 		return session.NegotiationResult{}, err
@@ -1388,6 +1491,14 @@ func (r *WorkerRunner) runQCNegotiationAttempt(ctx context.Context, p qcNegotiat
 	closed = true
 	closeErr := handle.Close()
 	_ = sink.Close()
+	if p.Req.NodeContainer != nil {
+		// Reap before verifying: the negotiation execs into the shared writable container, so a
+		// daemon it left behind could otherwise rewrite the audited trees after verification.
+		r.reapNodeContainerProcesses(p.Req)
+	}
+	if tamperErr := containerGuard.verify(); tamperErr != nil {
+		return res, tamperErr
+	}
 	if closeErr != nil && runErr == nil {
 		return res, closeErr
 	}
@@ -1441,15 +1552,16 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 	defer func() { _ = sink.Close() }()
 
 	handle, err := r.sessionLauncher().Launch(ctx, SessionLaunchRequest{
-		Phase:        "work",
-		Sandbox:      p.Sandbox,
-		Harness:      p.Harness,
-		MountLayout:  p.MountLayout,
-		GoTools:      p.GoTools,
-		Platform:     p.Platform,
-		ResolveOpts:  p.Req.PluginResolveOpts,
-		PluginLogger: sink.Logger(),
-		PluginStderr: sink.StderrWriter(),
+		Phase:         "work",
+		NodeContainer: p.Req.NodeContainer,
+		Sandbox:       p.Sandbox,
+		Harness:       p.Harness,
+		MountLayout:   p.MountLayout,
+		GoTools:       p.GoTools,
+		Platform:      p.Platform,
+		ResolveOpts:   p.Req.PluginResolveOpts,
+		PluginLogger:  sink.Logger(),
+		PluginStderr:  sink.StderrWriter(),
 
 		NestingStorageVolume: p.NestingStorageVolume,
 	})
@@ -1471,14 +1583,15 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 	var toolExec *toolruntime.Executor
 	if len(p.ToolBindings) > 0 {
 		toolExec = toolruntime.NewExecutor(toolruntime.ExecutorOptions{
-			WorkspaceDir: p.WorkspaceDir,
-			ImportsDir:   p.ImportsDir,
-			BundleDir:    p.Req.BundleDir,
-			Exec:         r.toolExecForContainer(handle.ContainerID()),
-			LookupEnv:    p.Req.LookupEnv,
-			HostMode:     p.HostMode,
-			HostToolsDir: p.HostToolsDir,
-			SkillDirs:    p.SkillDirs,
+			WorkspaceDir:      p.WorkspaceDir,
+			ImportsDir:        p.ImportsDir,
+			BundleDir:         p.Req.BundleDir,
+			Exec:              r.toolExecForContainer(handle.ContainerID()),
+			LookupEnv:         p.Req.LookupEnv,
+			HostMode:          p.HostMode,
+			HostToolsDir:      p.HostToolsDir,
+			ContainerToolsDir: p.ContainerToolsDir,
+			SkillDirs:         p.SkillDirs,
 		})
 	}
 
@@ -1521,6 +1634,9 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 	closed = true
 	closeErr := handle.Close()
 	_ = sink.Close()
+	// A closed Work session must never keep running inside the shared node container, where it would
+	// race the gatekeepers and QC of the next round.
+	r.reapNodeContainerProcesses(p.Req)
 	if closeErr != nil && runErr == nil {
 		return res, closeErr
 	}
@@ -1562,6 +1678,16 @@ type qcRoundParams struct {
 	// HostQC is non-nil when the QC sandbox runs on the host runtime and QC must use the isolated
 	// shallow clone instead of the main workspace.
 	HostQC *hostQCWorkspace
+	// ContainerQC guards the in-place audit performed by the shared node container. It is nil on the
+	// host runtime, where HostQC owns the disposable clone.
+	ContainerQC *containerQCWorkspace
+	// ContainerToolsDir and ContainerSkillsRoot are the role-scoped container paths of the shared
+	// node container; both are empty on the host runtime.
+	ContainerToolsDir   string
+	ContainerSkillsRoot string
+	// Req carries the node execution request so a container-mode QC session can exec into the shared
+	// epoch container and reap its orphans.
+	Req NodeExecutionRequest
 	// OnSessionConfig exposes the exact base config to the caller so a later negotiation
 	// turn can resume the same repository context and session store.
 	OnSessionConfig func(harnessruntime.SessionConfig)
@@ -1631,16 +1757,22 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		return session.QCResult{}, err
 	}
 
+	qcSkillsStageRoot := filepath.Join(p.ExecRoot, fmt.Sprintf("qc-skills-r%d", p.Round))
+	if strings.TrimSpace(p.ContainerSkillsRoot) != "" {
+		// The shared container mounts one stable role tree across every QC round.
+		qcSkillsStageRoot = dirJoin(p.ExecRoot, "skills", sandboxruntime.NodeQCRole)
+	}
 	qcSkills, err := prepareSessionSkills(sessionSkillsInput{
-		SkillDirectories: qc.SkillDirectories,
-		Skills:           qc.Skills,
-		DisabledSkills:   qc.DisabledSkills,
-		BundleDir:        req.BundleDir,
-		WorkspaceDir:     p.WorkspaceDir,
-		ImportsDir:       p.ImportsDir,
-		SandboxMounts:    qcSandbox.Mounts,
-		StageRootDir:     filepath.Join(p.ExecRoot, fmt.Sprintf("qc-skills-r%d", p.Round)),
-		HostMode:         sandboxspec.HostRuntime == qcSandbox.Runtime,
+		SkillDirectories:    qc.SkillDirectories,
+		Skills:              qc.Skills,
+		DisabledSkills:      qc.DisabledSkills,
+		BundleDir:           req.BundleDir,
+		WorkspaceDir:        p.WorkspaceDir,
+		ImportsDir:          p.ImportsDir,
+		SandboxMounts:       qcSandbox.Mounts,
+		StageRootDir:        qcSkillsStageRoot,
+		ContainerSkillsRoot: p.ContainerSkillsRoot,
+		HostMode:            sandboxspec.HostRuntime == qcSandbox.Runtime,
 	})
 	if err != nil {
 		return session.QCResult{}, err
@@ -1672,15 +1804,16 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 	defer func() { _ = qcSink.Close() }()
 
 	handle, err := r.sessionLauncher().Launch(ctx, SessionLaunchRequest{
-		Phase:        "qc",
-		Sandbox:      qcSandbox,
-		Harness:      qcHarness,
-		MountLayout:  qcLayout,
-		GoTools:      qcGoTools,
-		Platform:     p.Platform,
-		ResolveOpts:  req.PluginResolveOpts,
-		PluginLogger: qcSink.Logger(),
-		PluginStderr: qcSink.StderrWriter(),
+		Phase:         "qc",
+		NodeContainer: p.Req.NodeContainer,
+		Sandbox:       qcSandbox,
+		Harness:       qcHarness,
+		MountLayout:   qcLayout,
+		GoTools:       qcGoTools,
+		Platform:      p.Platform,
+		ResolveOpts:   req.PluginResolveOpts,
+		PluginLogger:  qcSink.Logger(),
+		PluginStderr:  qcSink.StderrWriter(),
 	})
 	if err != nil {
 		return session.QCResult{}, err
@@ -1696,19 +1829,23 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 	var toolExec *toolruntime.Executor
 	if len(qcBindings) > 0 {
 		toolExec = toolruntime.NewExecutor(toolruntime.ExecutorOptions{
-			WorkspaceDir: p.WorkspaceDir,
-			ImportsDir:   p.ImportsDir,
-			BundleDir:    req.BundleDir,
-			Exec:         r.toolExecForContainer(handle.ContainerID()),
-			LookupEnv:    p.LookupEnv,
-			HostMode:     qcIsHost,
-			HostToolsDir: p.ToolsDir,
-			SkillDirs:    absoluteSkillDirs(qcSkills.SkillDirectories),
+			WorkspaceDir:      p.WorkspaceDir,
+			ImportsDir:        p.ImportsDir,
+			BundleDir:         req.BundleDir,
+			Exec:              r.toolExecForContainer(handle.ContainerID()),
+			LookupEnv:         p.LookupEnv,
+			HostMode:          qcIsHost,
+			HostToolsDir:      p.ToolsDir,
+			ContainerToolsDir: p.ContainerToolsDir,
+			SkillDirs:         absoluteSkillDirs(qcSkills.SkillDirectories),
 		})
 	}
 
 	qcWorkingDir := sandboxruntime.DefaultContainerWorkingDir
-	qcSessionStoreDir := "/.sofa/session-store"
+	qcSessionStoreDir := sandboxruntime.ContainerSessionStoreDir
+	if strings.TrimSpace(p.ContainerSkillsRoot) != "" {
+		qcSessionStoreDir = dirJoin(sandboxruntime.ContainerSessionStoreDir, sandboxruntime.NodeQCRole)
+	}
 	if qcIsHost {
 		qcWorkingDir = p.WorkspaceDir
 		qcSessionStoreDir = p.SessionStoreDir
@@ -1764,6 +1901,8 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 	closed = true
 	closeErr := handle.Close()
 	_ = qcSink.Close()
+	// A closed QC session must never keep running inside the shared node container.
+	r.reapNodeContainerProcesses(p.Req)
 	if closeErr != nil && qcErr == nil {
 		return qcRes, closeErr
 	}
@@ -1773,6 +1912,9 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 	// because a tracked symlink inside the clone can resolve back into them.
 	if qcErr == nil {
 		if tamperErr := p.HostQC.verifyIsolation(); tamperErr != nil {
+			return qcRes, tamperErr
+		}
+		if tamperErr := p.ContainerQC.verify(); tamperErr != nil {
 			return qcRes, tamperErr
 		}
 	}

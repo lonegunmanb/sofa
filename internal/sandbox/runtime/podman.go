@@ -12,8 +12,10 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	goruntime "runtime"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -636,6 +638,22 @@ func (e *PodmanEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpe
 		return nil, errors.New("gatekeeper host workspace directory is required")
 	}
 
+	if existing := strings.TrimSpace(spec.ExistingContainerName); existing != "" {
+		for _, gk := range gatekeepers {
+			failure, err := e.execGatekeeper(ctx, spec, existing, gk)
+			if err != nil {
+				if failure != nil {
+					return failure, err
+				}
+				return nil, err
+			}
+			if failure != nil {
+				return failure, nil
+			}
+		}
+		return nil, nil
+	}
+
 	for _, gk := range gatekeepers {
 		failure, err := e.runGatekeeper(ctx, spec, gk)
 		if err != nil {
@@ -761,6 +779,75 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 		}, nil
 	}
 
+	return nil, nil
+}
+
+// execGatekeeper executes one gatekeeper inside the already-running shared node container, so the
+// gate reuses the epoch toolchain cache instead of paying for a fresh container. Container
+// nesting, when enabled, is inherited from the node container's sidecar.
+func (e *PodmanEngine) execGatekeeper(ctx context.Context, spec GatekeeperRunSpec, containerName string, gk workerspec.GatekeeperConfig) (failure *GatekeeperFailure, err error) {
+	if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
+		return nil, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)
+	}
+	timeout, err := time.ParseDuration(gk.Timeout)
+	if err != nil || timeout <= 0 {
+		return nil, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
+	}
+
+	ga := e.gitAdapter()
+	cmd := RelocateBundleCommandArgs(gk.Command, spec.BundleDir, spec.HostWorkspaceDir)
+
+	var snap *workspaceSnapshot
+	if gk.RequireCleanTree {
+		snap, err = captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
+		if err != nil {
+			return nil, fmt.Errorf("snapshot pre-gatekeeper workspace for %q: %w", gk.Name, err)
+		}
+		defer func() {
+			if snap != nil {
+				snap.cleanup()
+			}
+		}()
+	}
+
+	gkCtx, cancel := context.WithTimeout(ctx, timeout)
+	result, execErr := e.Exec(gkCtx, containerName, gk.WorkingDir, cmd, nil, nil)
+	timedOut := errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	cancel()
+
+	if ctx.Err() != nil {
+		if snap != nil {
+			_, _ = snap.reconcileAndRestore(context.Background(), ga)
+		}
+		return nil, ctx.Err()
+	}
+	if execErr != nil && !timedOut {
+		if snap != nil {
+			_, _ = snap.reconcileAndRestore(ctx, ga)
+		}
+		return nil, fmt.Errorf("run gatekeeper %q: %w", gk.Name, execErr)
+	}
+
+	var dirtyFiles []string
+	if snap != nil {
+		dirtyFiles, err = snap.reconcileAndRestore(ctx, ga)
+		if err != nil {
+			return nil, fmt.Errorf("verify/restore clean worktree after gatekeeper %q: %w", gk.Name, err)
+		}
+	}
+
+	if timedOut || result.ExitCode != gk.ExpectExitCode || len(dirtyFiles) > 0 {
+		return &GatekeeperFailure{
+			Name:             gk.Name,
+			Command:          slices.Clone(cmd),
+			ExitCode:         result.ExitCode,
+			ExpectedExitCode: gk.ExpectExitCode,
+			TimedOut:         timedOut,
+			DirtyFiles:       dirtyFiles,
+			Stdout:           result.Stdout,
+			Stderr:           result.Stderr,
+		}, nil
+	}
 	return nil, nil
 }
 
@@ -1104,4 +1191,236 @@ func normalizeSlashPath(raw string) string {
 		return ""
 	}
 	return cleaned
+}
+
+// nodeContainerRoleMounts renders the both-role bind mounts of a shared node container: the work
+// and qc harness/skills/tools/session-store trees are mounted at distinct container paths so the
+// two roles never share state.
+func nodeContainerRoleMounts(spec NodeContainerSpec) []BindMount {
+	return []BindMount{
+		{Source: spec.WorkHarnessDir, Target: "/.sofa/harness/" + NodeWorkRole, ReadOnly: true},
+		{Source: spec.QCHarnessDir, Target: "/.sofa/harness/" + NodeQCRole, ReadOnly: true},
+		{Source: spec.WorkSkillsDir, Target: "/.sofa/skills/" + NodeWorkRole, ReadOnly: true},
+		{Source: spec.QCSkillsDir, Target: "/.sofa/skills/" + NodeQCRole, ReadOnly: true},
+		{Source: spec.WorkToolsDir, Target: "/.sofa/tools/" + NodeWorkRole, ReadOnly: true},
+		{Source: spec.QCToolsDir, Target: "/.sofa/tools/" + NodeQCRole, ReadOnly: true},
+		{Source: spec.WorkSessionStoreDir, Target: "/.sofa/session-store/" + NodeWorkRole, ReadOnly: false},
+		{Source: spec.QCSessionStoreDir, Target: "/.sofa/session-store/" + NodeQCRole, ReadOnly: false},
+	}
+}
+
+// NodeContainerLayout renders the SessionMountLayout of the single long-lived node container.
+func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
+	hostOS := strings.TrimSpace(spec.HostOS)
+	if hostOS == "" {
+		hostOS = goruntime.GOOS
+	}
+	entrypoint := strings.TrimSpace(spec.Entrypoint)
+	if entrypoint == "" {
+		entrypoint = "/bin/sh"
+	}
+	// The cross-round go-plugin channel is mandatory: non-Linux hosts publish the loopback port
+	// once for the whole container, Linux bind-mounts a shared socket directory instead.
+	publishPort := hostOS != "linux"
+	if publishPort && !spec.PublishPluginPort {
+		return SessionMountLayout{}, fmt.Errorf(
+			"node container on host OS %q must publish the plugin port %d (the go-plugin channel is required)",
+			hostOS, ContainerPluginPort)
+	}
+	if !publishPort && strings.TrimSpace(spec.PluginSocketDir) == "" {
+		return SessionMountLayout{}, errors.New("node container plugin socket directory is required on linux")
+	}
+	layout := SessionMountLayout{
+		Sandbox:              spec.Sandbox,
+		HostOS:               hostOS,
+		ContainerName:        spec.ContainerName,
+		Detached:             true,
+		PublishPluginPort:    publishPort,
+		ForAgentSession:      publishPort,
+		Entrypoint:           entrypoint,
+		Args:                 []string{"-c", NodeContainerBlockingScript},
+		HostWorkspaceDir:     spec.HostWorkspaceDir,
+		ReadOnlyWorkspace:    false,
+		WritablePaths:        spec.WritablePaths,
+		BundleDir:            spec.BundleDir,
+		ImportsDir:           spec.ImportsDir,
+		ArtifactsDir:         spec.ArtifactsDir,
+		ReadOnlyArtifacts:    false,
+		NestingStorageVolume: spec.NestingStorageVolume,
+		RoleMounts:           nodeContainerRoleMounts(spec),
+	}
+	// On Linux the plugin socket directory is bind-mounted, so every round can create a fresh
+	// unix socket without restarting the container. Other hosts publish one TCP port instead.
+	if hostOS == "linux" {
+		layout.PluginSocketDir = spec.PluginSocketDir
+	}
+	return layout, nil
+}
+
+// StartNodeContainer starts the single long-lived node container of one (node, epoch) execution.
+// With container nesting enabled it first starts the (at most one) sidecar that owns the shared
+// network namespace and the published plugin port.
+func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContainerSpec) (handle NodeContainerHandle, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	name := strings.TrimSpace(spec.ContainerName)
+	if name == "" {
+		return NodeContainerHandle{}, errors.New("node container name is required")
+	}
+	if err := spec.Sandbox.Validate(); err != nil {
+		return NodeContainerHandle{}, err
+	}
+	layout, err := NodeContainerLayout(spec)
+	if err != nil {
+		return NodeContainerHandle{}, err
+	}
+
+	runArgs, cleanup, err := e.prepareNestingRunArgs(ctx, layout)
+	if err != nil {
+		return NodeContainerHandle{}, fmt.Errorf("prepare node container %q: %w", name, err)
+	}
+	// started records that `run` created the main container; committed records that the caller owns
+	// it. A started-but-uncommitted container must be rolled back through the container engine,
+	// because cleanup() only owns the nesting sidecar and its temporary volumes and is a no-op when
+	// nesting is disabled.
+	started := false
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		var rollbackErr error
+		if started {
+			cleanupCtx, cancel := e.cleanupContext()
+			rollbackErr = e.StopNodeContainer(cleanupCtx, name)
+			cancel()
+		} else {
+			rollbackErr = cleanup()
+		}
+		if rollbackErr != nil {
+			rollbackErr = fmt.Errorf("roll back node container %q: %w", name, rollbackErr)
+			if err == nil {
+				err = rollbackErr
+			} else {
+				err = errors.Join(err, rollbackErr)
+			}
+		}
+	}()
+
+	if _, stderr, _, runErr := e.cmdRunner().Run(ctx, e.runtimeBin(), runArgs, nil); runErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return NodeContainerHandle{}, ctxErr
+		}
+		return NodeContainerHandle{}, fmt.Errorf("start node container %q: %w (%s)", name, runErr, strings.TrimSpace(stderr))
+	}
+	started = true
+
+	handle = NodeContainerHandle{ContainerName: name}
+	if res, ok := e.lookupSidecar(name); ok {
+		handle.SidecarContainerName = res.sidecarName
+	}
+	if layout.PublishPluginPort {
+		addr, portErr := e.Port(ctx, name, ContainerPluginPort)
+		if portErr != nil {
+			return NodeContainerHandle{}, portErr
+		}
+		port, portErr := parseHostPort(addr)
+		if portErr != nil {
+			return NodeContainerHandle{}, portErr
+		}
+		handle.HostPluginPort = port
+	}
+	committed = true
+	return handle, nil
+}
+
+// parseHostPort extracts the port from a "host:port" mapping reported by the container runtime.
+func parseHostPort(addr string) (int, error) {
+	trimmed := strings.TrimSpace(addr)
+	idx := strings.LastIndex(trimmed, ":")
+	if idx < 0 || idx == len(trimmed)-1 {
+		return 0, fmt.Errorf("container runtime reported malformed port mapping %q", addr)
+	}
+	port, err := strconv.Atoi(strings.TrimSpace(trimmed[idx+1:]))
+	if err != nil || port <= 0 || port > 65535 {
+		return 0, fmt.Errorf("container runtime reported malformed port mapping %q", addr)
+	}
+	return port, nil
+}
+
+// StopNodeContainer removes the node container together with its nesting sidecar and temporary
+// volumes. Stopping an absent *named* container is not an error, so teardown is safe to retry; a
+// blank target is rejected because it can only be a caller bug.
+func (e *PodmanEngine) StopNodeContainer(ctx context.Context, containerName string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	name := strings.TrimSpace(containerName)
+	if name == "" {
+		return errors.New("node container name is required to stop")
+	}
+	return e.RemoveContainer(ctx, name)
+}
+
+// nodeReapScript renders the POSIX sh reaper: it SIGKILLs every process under procRoot except
+// PID 1 and the reaper itself (own PID plus its ancestor chain). The comm field of
+// /proc/<pid>/stat is parenthesized and may itself contain spaces or parentheses, so parsing
+// anchors on the last ") " prefix.
+func nodeReapScript(procRoot, killCmd string) string {
+	return strings.Join([]string{
+		"proc_root=" + shellQuote(procRoot),
+		"self=$$",
+		"ancestors=\" $self \"",
+		"pid=$self",
+		"while :; do",
+		"  stat_path=\"$proc_root/$pid/stat\"",
+		"  [ -r \"$stat_path\" ] || break",
+		"  IFS= read -r line < \"$stat_path\" || break",
+		"  rest=${line##*) }",
+		"  set -- $rest",
+		"  [ $# -ge 2 ] || break",
+		"  pid=$2",
+		"  case \" $ancestors \" in *\" $pid \"*) break;; esac",
+		"  ancestors=\"$ancestors $pid\"",
+		"  [ \"$pid\" = \"1\" ] && break",
+		"  [ \"$pid\" = \"0\" ] && break",
+		"done",
+		"for stat_path in \"$proc_root\"/[0-9]*/stat; do",
+		"  [ -r \"$stat_path\" ] || continue",
+		"  victim=${stat_path%/stat}",
+		"  victim=${victim##*/}",
+		"  [ \"$victim\" = \"1\" ] && continue",
+		"  case \" $ancestors \" in *\" $victim \"*) continue;; esac",
+		"  " + killCmd + " -9 \"$victim\" >/dev/null 2>&1 || true",
+		"done",
+		"exit 0",
+	}, "\n")
+}
+
+// shellQuote wraps a value in single quotes so it can be embedded in a POSIX sh script.
+func shellQuote(raw string) string {
+	return "'" + strings.ReplaceAll(raw, "'", `'\''`) + "'"
+}
+
+// ReapProcesses SIGKILLs every orphan/daemon process left behind by a finished round inside the
+// shared node container, so a stray background process can never keep the plugin port or the
+// workspace busy for the next round. PID 1 and the reaper's own ancestor chain are never touched.
+func (e *PodmanEngine) ReapProcesses(ctx context.Context, containerName string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	name := strings.TrimSpace(containerName)
+	if name == "" {
+		return errors.New("container name is required to reap processes")
+	}
+	script := nodeReapScript("/proc", "kill")
+	_, stderr, _, runErr := e.cmdRunner().Run(ctx, e.runtimeBin(), []string{"exec", name, "/bin/sh", "-c", script}, nil)
+	if runErr == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	return fmt.Errorf("reap processes in container %q: %w (%s)", name, runErr, strings.TrimSpace(stderr))
 }

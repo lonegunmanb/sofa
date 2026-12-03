@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -91,6 +92,36 @@ type SessionLaunchRequest struct {
 	// NestingStorageVolume names the runtime-native volume that persists nested images across
 	// Work rework rounds. It is always empty for Gatekeeper and read-only QC sessions.
 	NestingStorageVolume string
+	// NodeContainer, when non-nil, makes the launcher exec the role entrypoint into the shared
+	// per-epoch node container instead of starting a per-session container (slice 057).
+	NodeContainer *NodeContainerTarget
+}
+
+// NodeContainerTarget identifies the single long-lived node container of one (node, epoch)
+// execution. Work, Gatekeeper and QC sessions all exec into it, so the epoch toolchain cache is
+// shared across rework rounds instead of being rebuilt in every round.
+type NodeContainerTarget struct {
+	// ContainerName is the runtime container name; it is never removed by a session launcher.
+	ContainerName string
+	// HostOS selects unix-socket (linux) or loopback TCP (darwin/windows) plugin transport.
+	HostOS string
+	// RuntimeBin is the container runtime binary used for `exec`.
+	RuntimeBin string
+	// PluginSocketDir is the host directory of the cross-round plugin socket directory (Linux).
+	PluginSocketDir string
+	// HostPluginPort is the published loopback plugin port (non-Linux hosts).
+	HostPluginPort int
+}
+
+// Role reports the harness role the container path belongs to: "work" for Work and Work
+// negotiation sessions, "qc" for read-only QC and QC negotiation sessions.
+func (t *NodeContainerTarget) Role(phase string) string {
+	switch {
+	case strings.HasPrefix(phase, "qc"):
+		return sandboxruntime.NodeQCRole
+	default:
+		return sandboxruntime.NodeWorkRole
+	}
 }
 
 // SessionHandle represents an active launched harness plugin session container.
@@ -136,6 +167,10 @@ func (h *containerSessionHandle) Close() error {
 // OpenerOptions ContainerSessionLauncher builds without starting a container runtime.
 var newContainerOpener = harnessruntime.NewContainerOpener
 
+// newExecContainerOpener is the exec-based opener factory used for the shared node container.
+// Tests substitute it to observe the ExecRunnerSpec without starting a container runtime.
+var newExecContainerOpener = harnessruntime.NewExecContainerOpener
+
 // sessionMountLayoutFor assembles the container mount layout for a launch request. The launcher owns
 // the derived fields (sandbox, harness dir, entrypoint, agent-session marker); everything else is
 // caller-supplied. NestingStorageVolume is forwarded so 043's sidecar path receives the
@@ -147,7 +182,33 @@ func sessionMountLayoutFor(req SessionLaunchRequest, prepared harnessinstaller.P
 	layout.Entrypoint = prepared.ContainerPath
 	layout.ForAgentSession = true
 	layout.NestingStorageVolume = req.NestingStorageVolume
+	if req.NodeContainer != nil {
+		// The shared node container mounts one harness tree per role, so the entrypoint moves under
+		// the role directory and no per-session harness mount is created.
+		layout.Entrypoint = NodeRoleHarnessEntrypoint(req.NodeContainer.Role(req.Phase), prepared.ContainerPath)
+	}
 	return layout
+}
+
+// execContainerWorkingDir reports the optional in-container working directory of an exec launch.
+// The legacy per-session layouts address `/workspace` relatively (WorkingDir "."), and the shared
+// node container already runs in /workspace, so a relative spec adds no `-w` flag.
+func execContainerWorkingDir(layout sandboxruntime.SessionMountLayout) string {
+	workDir := strings.TrimSpace(layout.WorkingDir)
+	if workDir == "" || workDir == "." {
+		return ""
+	}
+	return workDir
+}
+
+// NodeRoleHarnessEntrypoint maps a prepared harness container path to its role-scoped path inside
+// the shared node container, e.g. /.sofa/harness/qc/sofa-harness-copilot.
+func NodeRoleHarnessEntrypoint(role, containerPath string) string {
+	base := path.Base(strings.TrimSpace(containerPath))
+	if base == "" || base == "." || base == "/" {
+		base = "harness"
+	}
+	return path.Join("/", sandboxruntime.ContainerHarnessDir, role, base)
 }
 
 // Launch prepares the harness plugin, compiles any go_tools, and starts the container opener.
@@ -193,6 +254,33 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 	timeout := req.StartTimeout
 	if timeout <= 0 {
 		timeout = l.StartTimeout
+	}
+	if req.NodeContainer != nil {
+		// Slice 057: exec the role entrypoint into the shared node container. The container owns the
+		// mounts, so no per-session container is started and the plugin address is translated back
+		// from the container socket/TCP namespace.
+		runtimeBin := strings.TrimSpace(req.NodeContainer.RuntimeBin)
+		if runtimeBin == "" {
+			runtimeBin = req.Sandbox.Runtime
+		}
+		opener, execErr := newExecContainerOpener(harnessruntime.ExecRunnerSpec{
+			RuntimeBin:      runtimeBin,
+			HostOS:          req.NodeContainer.HostOS,
+			ContainerName:   req.NodeContainer.ContainerName,
+			Entrypoint:      layout.Entrypoint,
+			WorkingDir:      execContainerWorkingDir(layout),
+			PluginSocketDir: req.NodeContainer.PluginSocketDir,
+			HostPluginPort:  req.NodeContainer.HostPluginPort,
+		}, harnessruntime.OpenerOptions{
+			Logger:       req.PluginLogger,
+			SyncStderr:   req.PluginStderr,
+			RuntimeBin:   runtimeBin,
+			StartTimeout: timeout,
+		})
+		if execErr != nil {
+			return nil, fmt.Errorf("open node container harness %q: %w", req.Harness.Name, execErr)
+		}
+		return &containerSessionHandle{opener: opener}, nil
 	}
 	opener, err := newContainerOpener(layout, harnessruntime.OpenerOptions{
 		Logger:       req.PluginLogger,
@@ -251,6 +339,11 @@ type NodeExecutionRequest struct {
 	Sleep                 func(ctx context.Context, d time.Duration) error
 	Jitter                func(d time.Duration) time.Duration
 	OnEvent               func(harnessruntime.Event)
+
+	// NodeContainer is resolved by Run itself once the epoch workspace is prepared: it describes the
+	// single long-lived container Work, Gatekeeper and QC exec into. It is nil for host-runtime
+	// sandboxes and must never be set by callers.
+	NodeContainer *NodeContainerTarget
 }
 
 // WorkerRunnerDeps injects external boundaries into WorkerRunner.

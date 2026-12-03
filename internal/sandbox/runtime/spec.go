@@ -28,7 +28,23 @@ const (
 	ContainerNestingSocketPath = "/.sofa/engine/engine.sock"
 	// ContainerNestingSocketURI is the nested engine daemon socket URI exposed to clients.
 	ContainerNestingSocketURI = "unix:///.sofa/engine/engine.sock"
+	// ContainerPluginDir is the shared go-plugin socket directory mounted into node containers
+	// on Linux hosts so every Work/QC round can create a fresh socket without a restart.
+	ContainerPluginDir = "/.sofa/plugin"
+	// NodeWorkRole and NodeQCRole are the role directory names of the shared node container.
+	NodeWorkRole = "work"
+	NodeQCRole   = "qc"
+	// ContainerHarnessDir, ContainerSkillsDir, ContainerToolsDir and ContainerSessionStoreDir are
+	// the in-container roots of the per-role trees mounted into a shared node container.
+	ContainerHarnessDir      = "/.sofa/harness"
+	ContainerSkillsDir       = "/.sofa/skills"
+	ContainerToolsDir        = "/.sofa/tools"
+	ContainerSessionStoreDir = "/.sofa/session-store"
 )
+
+// NodeContainerBlockingScript is the long-lived PID 1 of a node container: it traps
+// TERM/INT so a runtime stop/remove returns promptly, and otherwise sleeps forever.
+const NodeContainerBlockingScript = "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"
 
 // Platform identifies the container engine target Linux OS/architecture pair.
 type Platform = installer.Platform
@@ -78,6 +94,42 @@ type SessionMountLayout struct {
 	NestingStorageVolume string
 	HandshakeEnv         []string
 	Env                  []string
+	// RoleMounts are additional non-role-scoped bind mounts rendered after the single-role
+	// system mounts and before the workspace mounts. The shared node container uses them to
+	// carry both the work and the qc harness/skills/tools/session-store trees at once.
+	RoleMounts []BindMount
+}
+
+// NodeContainerSpec describes the single long-lived container that serves every Work round,
+// Gatekeeper command and QC round of one (node, epoch) execution.
+type NodeContainerSpec struct {
+	Sandbox              sandboxspec.SandboxConfig
+	HostOS               string
+	ContainerName        string
+	HostWorkspaceDir     string
+	WritablePaths        []string
+	BundleDir            string
+	ImportsDir           string
+	ArtifactsDir         string
+	WorkToolsDir         string
+	QCToolsDir           string
+	WorkSkillsDir        string
+	QCSkillsDir          string
+	WorkSessionStoreDir  string
+	QCSessionStoreDir    string
+	WorkHarnessDir       string
+	QCHarnessDir         string
+	PluginSocketDir      string
+	PublishPluginPort    bool
+	Entrypoint           string
+	NestingStorageVolume string
+}
+
+// NodeContainerHandle exposes the started node container plus the optional nesting sidecar.
+type NodeContainerHandle struct {
+	ContainerName        string
+	HostPluginPort       int
+	SidecarContainerName string
 }
 
 // ExecResult captures the stdout, stderr, and exit code of a container exec invocation.
@@ -96,6 +148,10 @@ type GatekeeperRunSpec struct {
 	ArtifactsDir         string
 	HostOS               string
 	NestingStorageVolume string
+	// ExistingContainerName, when non-empty, makes RunGatekeepers execute every gatekeeper
+	// command inside the already-running node container instead of starting one short-lived
+	// container per gatekeeper.
+	ExistingContainerName string
 }
 
 // GatekeeperFailure captures deterministic evidence when a gatekeeper command fails, times out,
@@ -116,6 +172,15 @@ type Engine interface {
 	DetectPlatform(ctx context.Context) (Platform, error)
 	Exec(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader) (ExecResult, error)
 	RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []workerspec.GatekeeperConfig) (*GatekeeperFailure, error)
+	// StartNodeContainer starts the single long-lived node container of one (node, epoch)
+	// execution. It is called at most once per execution and never for host-runtime workers.
+	StartNodeContainer(ctx context.Context, spec NodeContainerSpec) (NodeContainerHandle, error)
+	// ReapProcesses SIGKILLs every process inside the container except PID 1 and the reap
+	// command itself (own PID and its ancestor chain).
+	ReapProcesses(ctx context.Context, containerName string) error
+	// StopNodeContainer removes the container and releases its optional nesting sidecar and
+	// temporary volumes. Stopping an absent container is not an error.
+	StopNodeContainer(ctx context.Context, containerName string) error
 }
 
 // VolumeManager manages runtime-native named volumes used by nested container sidecars.
@@ -435,6 +500,23 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 		if err := appendSystemMount(sm.hostDir, sm.target, sm.readOnly); err != nil {
 			return nil, err
 		}
+	}
+
+	// Role mounts carry the shared node container's work+qc trees; they must precede the
+	// workspace mounts so /workspace/.git:ro stays last.
+	for _, rm := range layout.RoleMounts {
+		if strings.TrimSpace(rm.Source) == "" {
+			return nil, fmt.Errorf("role mount source for %s is required", rm.Target)
+		}
+		absSource, err := filepath.Abs(rm.Source)
+		if err != nil {
+			return nil, fmt.Errorf("resolve role mount source %q: %w", rm.Source, err)
+		}
+		args = append(args, "-v", BindMount{
+			Source:   filepath.Clean(absSource),
+			Target:   path.Clean(rm.Target),
+			ReadOnly: rm.ReadOnly,
+		}.FlagValue())
 	}
 
 	// Shared socket/tmp volumes must precede the workspace mounts so /workspace/.git:ro stays last.

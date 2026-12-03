@@ -292,20 +292,10 @@ func (s *server) runWorkTurn(sessionID string) {
 func (s *server) runQCTurn(sessionID string) {
 	var issues []map[string]any
 
-	if err := os.WriteFile("/workspace/allowed/qc_tamper.txt", []byte("bad"), 0o644); err == nil {
-		issues = append(issues, map[string]any{
-			"criterion": "read_only_isolation",
-			"code":      "workspace_writable",
-			"message":   "QC container unexpectedly wrote to /workspace",
-		})
-	}
-	if err := os.WriteFile("/.sofa/artifacts/report.json", []byte("tampered"), 0o644); err == nil {
-		issues = append(issues, map[string]any{
-			"criterion": "read_only_isolation",
-			"code":      "artifacts_writable",
-			"message":   "QC container unexpectedly wrote to /.sofa/artifacts",
-		})
-	}
+	// Slice 057 shares ONE long-lived epoch container between Work, Gatekeeper and QC, so /workspace
+	// and /.sofa/artifacts are mounted read-write here. Read-only behaviour is enforced on the host
+	// side by the runner's SHA-256 snapshot guard, which fails the node when a QC round writes through
+	// the mount; this turn must therefore never mutate the tree it audits.
 	featBytes, err := os.ReadFile("/workspace/allowed/feature.txt")
 	if err != nil || strings.TrimSpace(string(featBytes)) != "feature-v1" {
 		issues = append(issues, map[string]any{

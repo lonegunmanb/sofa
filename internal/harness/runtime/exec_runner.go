@@ -1,0 +1,381 @@
+package runtime
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"path"
+	"path/filepath"
+	goruntime "runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hashicorp/go-hclog"
+	"github.com/hashicorp/go-plugin"
+	"github.com/hashicorp/go-plugin/runner"
+	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+)
+
+// ExecRunnerSpec describes how to launch a harness plugin inside an already running container.
+// Unlike ContainerRunner no container is created: the role entrypoint is started with
+// `<runtime> exec -i` inside the shared node container of the current epoch.
+type ExecRunnerSpec struct {
+	// RuntimeBin is the container runtime binary (podman/docker/nerdctl).
+	RuntimeBin string
+	// HostOS selects unix-socket (linux) or TCP (darwin/windows) address translation.
+	HostOS string
+	// ContainerName is the shared node container to exec into; it is never removed here.
+	ContainerName string
+	// Entrypoint is the in-container harness executable, e.g.
+	// /.sofa/harness/work/sofa-harness-copilot.
+	Entrypoint string
+	// WorkingDir is the optional in-container working directory (`exec -w`).
+	WorkingDir string
+	// PluginSocketDir is the host directory bind-mounted at /.sofa/plugin on Linux.
+	PluginSocketDir string
+	// HostPluginPort is the discovered host port published for 127.0.0.1:19500.
+	HostPluginPort int
+}
+
+// ExecContainerRunner implements hashicorp/go-plugin's runner.Runner and runner.AddrTranslator to
+// execute an AgentHarness plugin inside an already running container through `exec`.
+type ExecContainerRunner struct {
+	runtimeBin    string
+	containerName string
+	hostOS        string
+	hostSocketDir string
+	hostPort      int
+	entrypoint    string
+	args          []string
+	logger        hclog.Logger
+
+	cmd        *exec.Cmd
+	stdout     io.ReadCloser
+	stderrPipe io.ReadCloser
+	stderrBuf  *tailBuffer
+	stderrCopy io.ReadCloser
+
+	waitOnce sync.Once
+	waitErr  error
+	waitDone chan struct{}
+}
+
+var _ runner.Runner = (*ExecContainerRunner)(nil)
+var _ runner.AddrTranslator = (*ExecContainerRunner)(nil)
+
+// NewExecContainerRunnerFunc returns a plugin.ClientConfig.RunnerFunc that starts the role
+// entrypoint inside an existing container. The go-plugin handshake environment captured from cmd
+// is rewritten exactly like the per-session container runner.
+func NewExecContainerRunnerFunc(spec ExecRunnerSpec) func(l hclog.Logger, cmd *exec.Cmd, tmpDir string) (runner.Runner, error) {
+	return func(l hclog.Logger, cmd *exec.Cmd, _ string) (runner.Runner, error) {
+		return newExecContainerRunner(l, cmd, spec)
+	}
+}
+
+func (s ExecRunnerSpec) normalize() (ExecRunnerSpec, error) {
+	out := s
+	out.RuntimeBin = strings.TrimSpace(s.RuntimeBin)
+	if out.RuntimeBin == "" {
+		return ExecRunnerSpec{}, errors.New("container runtime binary is required for exec launch")
+	}
+	out.ContainerName = strings.TrimSpace(s.ContainerName)
+	if out.ContainerName == "" {
+		return ExecRunnerSpec{}, errors.New("container name is required for exec launch")
+	}
+	out.Entrypoint = strings.TrimSpace(s.Entrypoint)
+	if out.Entrypoint == "" {
+		return ExecRunnerSpec{}, errors.New("harness entrypoint is required for exec launch")
+	}
+	out.HostOS = strings.TrimSpace(s.HostOS)
+	if out.HostOS == "" {
+		out.HostOS = goruntime.GOOS
+	}
+	out.PluginSocketDir = strings.TrimSpace(s.PluginSocketDir)
+	if out.HostOS == "linux" && out.PluginSocketDir == "" {
+		return ExecRunnerSpec{}, errors.New("plugin socket directory is required for exec launch on linux hosts")
+	}
+	if out.HostOS != "linux" && out.HostPluginPort <= 0 {
+		return ExecRunnerSpec{}, fmt.Errorf("published plugin port is required for exec launch on %s hosts", out.HostOS)
+	}
+	return out, nil
+}
+
+// newExecContainerRunner builds the exec launcher, rewriting the handshake environment so the
+// plugin listens on the shared socket directory (Linux) or the fixed TCP port (other hosts).
+func newExecContainerRunner(logger hclog.Logger, cmd *exec.Cmd, spec ExecRunnerSpec) (*ExecContainerRunner, error) {
+	norm, err := spec.normalize()
+	if err != nil {
+		return nil, err
+	}
+
+	var srcEnv []string
+	if cmd != nil {
+		srcEnv = cmd.Env
+	}
+	handshakeEnv := buildContainerHandshakeEnv(srcEnv, norm.HostOS)
+	if norm.HostOS == "linux" && !hasEnvKey(handshakeEnv, "PLUGIN_UNIX_SOCKET_DIR") {
+		handshakeEnv = append(handshakeEnv, "PLUGIN_UNIX_SOCKET_DIR="+sandboxruntime.ContainerPluginDir)
+	}
+
+	args, err := execContainerArgs(norm, handshakeEnv)
+	if err != nil {
+		return nil, err
+	}
+
+	if logger == nil {
+		logger = hclog.NewNullLogger()
+	}
+	return &ExecContainerRunner{
+		runtimeBin:    norm.RuntimeBin,
+		containerName: norm.ContainerName,
+		hostOS:        norm.HostOS,
+		hostSocketDir: norm.PluginSocketDir,
+		hostPort:      norm.HostPluginPort,
+		entrypoint:    norm.Entrypoint,
+		args:          args,
+		logger:        logger,
+		waitDone:      make(chan struct{}),
+	}, nil
+}
+
+// execContainerArgs renders `<runtime> exec -i [-w <dir>] [-e K=V ...] <container> <entrypoint>`.
+// The handshake environment is sorted so the argv is deterministic.
+func execContainerArgs(spec ExecRunnerSpec, handshakeEnv []string) ([]string, error) {
+	if spec.ContainerName == "" || spec.Entrypoint == "" {
+		return nil, errors.New("container name and entrypoint are required for exec launch")
+	}
+	args := []string{"exec", "-i"}
+	if workDir := strings.TrimSpace(spec.WorkingDir); workDir != "" {
+		args = append(args, "-w", workDir)
+	}
+	sorted := append([]string(nil), handshakeEnv...)
+	sort.Strings(sorted)
+	for _, entry := range sorted {
+		if strings.TrimSpace(entry) == "" {
+			continue
+		}
+		args = append(args, "-e", entry)
+	}
+	args = append(args, spec.ContainerName, spec.Entrypoint)
+	return args, nil
+}
+
+func hasEnvKey(env []string, key string) bool {
+	for _, entry := range env {
+		if k, _, ok := strings.Cut(entry, "="); ok && k == key {
+			return true
+		}
+	}
+	return false
+}
+
+// Args returns the full argv (runtime binary first) used to launch the plugin, including the
+// go-plugin handshake environment rendered as `-e` flags. It never mutates the launcher.
+func (r *ExecContainerRunner) Args() []string {
+	out := make([]string, 0, len(r.args)+1)
+	out = append(out, r.runtimeBin)
+	return append(out, r.args...)
+}
+
+// Start launches `<runtime> exec ...` as a local child process with stdout and stderr pipes.
+func (r *ExecContainerRunner) Start(ctx context.Context) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+
+	// Do NOT use exec.CommandContext: go-plugin cancels startCtx right after Start returns.
+	cmd := exec.Command(r.runtimeBin, r.args...)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("attach exec stdout pipe: %w", err)
+	}
+	stderr, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdout.Close()
+		return fmt.Errorf("attach exec stderr pipe: %w", err)
+	}
+	if err := cmd.Start(); err != nil {
+		_ = stdout.Close()
+		_ = stderr.Close()
+		return fmt.Errorf("start harness plugin in container %q: %w", r.containerName, err)
+	}
+
+	r.cmd = cmd
+	r.stdout = stdout
+	r.stderrPipe = stderr
+	r.stderrBuf = newTailBuffer(8192)
+	r.stderrCopy = &teeReadCloser{
+		r: io.TeeReader(stderr, r.stderrBuf),
+		c: stderr,
+	}
+	return nil
+}
+
+// Wait waits for the local exec process to exit.
+func (r *ExecContainerRunner) Wait(ctx context.Context) error {
+	if r.cmd == nil {
+		return nil
+	}
+	go r.doWait()
+	if ctx == nil {
+		<-r.waitDone
+		return r.waitErr
+	}
+	select {
+	case <-r.waitDone:
+		return r.waitErr
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *ExecContainerRunner) doWait() {
+	r.waitOnce.Do(func() {
+		defer close(r.waitDone)
+		r.waitErr = r.cmd.Wait()
+	})
+}
+
+// Kill terminates only the local exec client. The shared node container is owned by the worker
+// runner and is never removed here.
+func (r *ExecContainerRunner) Kill(_ context.Context) error {
+	if r.cmd == nil || r.cmd.Process == nil {
+		return nil
+	}
+	select {
+	case <-r.waitDone:
+	case <-time.After(3 * time.Second):
+	}
+	_ = r.cmd.Process.Kill()
+	r.doWait()
+	return nil
+}
+
+// ID returns the shared container name, usable directly by sandbox Engine.Exec.
+func (r *ExecContainerRunner) ID() string {
+	return r.containerName
+}
+
+// Name returns a human-readable identifier of the exec-launched harness process.
+func (r *ExecContainerRunner) Name() string {
+	return "exec-container"
+}
+
+// Stdout exposes the exec stdout stream for go-plugin's handshake line.
+func (r *ExecContainerRunner) Stdout() io.ReadCloser {
+	return r.stdout
+}
+
+// Stderr exposes the exec stderr stream for go-plugin log forwarding.
+func (r *ExecContainerRunner) Stderr() io.ReadCloser {
+	return r.stderrCopy
+}
+
+// Diagnose returns recent exec stderr output to aid startup failure debugging.
+func (r *ExecContainerRunner) Diagnose(_ context.Context) string {
+	if r.stderrBuf == nil {
+		return ""
+	}
+	return strings.TrimSpace(r.stderrBuf.String())
+}
+
+// PluginToHost translates a container-side plugin listener address to the host address the
+// go-plugin client dials. Only the two frozen forms are translated - the unix socket directory the
+// epoch container bind-mounts on Linux, and the single published loopback port on other hosts. Any
+// other address is preserved unchanged so an unexpected form surfaces as a startup failure instead
+// of being silently rewritten.
+func (r *ExecContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string, string, error) {
+	if r.hostOS == "linux" {
+		if pluginNet != "unix" {
+			return pluginNet, pluginAddr, nil
+		}
+		rel, ok := containerPluginSocketRel(pluginAddr)
+		if !ok || strings.TrimSpace(r.hostSocketDir) == "" {
+			return pluginNet, pluginAddr, nil
+		}
+		return "unix", filepath.Join(r.hostSocketDir, rel), nil
+	}
+	if pluginNet != "tcp" || r.hostPort <= 0 {
+		return pluginNet, pluginAddr, nil
+	}
+	if strings.TrimSpace(pluginAddr) != containerPluginTCPAddr() {
+		return pluginNet, pluginAddr, nil
+	}
+	return "tcp", "127.0.0.1:" + strconv.Itoa(r.hostPort), nil
+}
+
+// HostToPlugin translates a host-reachable plugin address back to the container-side form, so a
+// harness can report an address the sandbox can dial. Unrecognised addresses are preserved.
+func (r *ExecContainerRunner) HostToPlugin(hostNet, hostAddr string) (string, string, error) {
+	if r.hostOS == "linux" {
+		if hostNet != "unix" || strings.TrimSpace(r.hostSocketDir) == "" {
+			return hostNet, hostAddr, nil
+		}
+		cleaned := path.Clean(strings.ReplaceAll(strings.TrimSpace(hostAddr), `\`, "/"))
+		prefix := path.Clean(strings.ReplaceAll(r.hostSocketDir, `\`, "/")) + "/"
+		if !strings.HasPrefix(cleaned, prefix) {
+			return hostNet, hostAddr, nil
+		}
+		name := strings.TrimPrefix(cleaned, prefix)
+		if !validPluginSocketName(name) {
+			return hostNet, hostAddr, nil
+		}
+		return "unix", sandboxruntime.ContainerPluginDir + "/" + name, nil
+	}
+	if hostNet != "tcp" || r.hostPort <= 0 {
+		return hostNet, hostAddr, nil
+	}
+	if strings.TrimSpace(hostAddr) != "127.0.0.1:"+strconv.Itoa(r.hostPort) {
+		return hostNet, hostAddr, nil
+	}
+	return "tcp", containerPluginTCPAddr(), nil
+}
+
+// containerPluginTCPAddr is the single loopback listener address of a non-Linux node container.
+func containerPluginTCPAddr() string {
+	return "127.0.0.1:" + strconv.Itoa(sandboxruntime.ContainerPluginPort)
+}
+
+// containerPluginSocketRel extracts the socket file name of a container-side unix address that
+// lives directly under the mounted plugin directory.
+func containerPluginSocketRel(pluginAddr string) (string, bool) {
+	cleaned := path.Clean(strings.ReplaceAll(strings.TrimSpace(pluginAddr), `\`, "/"))
+	prefix := sandboxruntime.ContainerPluginDir + "/"
+	if !strings.HasPrefix(cleaned, prefix) {
+		return "", false
+	}
+	name := strings.TrimPrefix(cleaned, prefix)
+	if !validPluginSocketName(name) {
+		return "", false
+	}
+	return name, true
+}
+
+// validPluginSocketName accepts a bare socket file name, never a nested or parent-relative path.
+func validPluginSocketName(name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.Contains(name, "/")
+}
+
+// ExecClientConfig builds the go-plugin client configuration for an exec-launched harness. It is
+// derived from baseClientConfig so AutoMTLS, SkipHostEnv, Logger, SyncStderr and StartTimeout stay
+// identical to NewContainerOpener.
+func ExecClientConfig(spec ExecRunnerSpec, opts OpenerOptions) *plugin.ClientConfig {
+	cfg := baseClientConfig(opts)
+	if strings.TrimSpace(spec.RuntimeBin) == "" {
+		spec.RuntimeBin = strings.TrimSpace(opts.RuntimeBin)
+	}
+	cfg.RunnerFunc = NewExecContainerRunnerFunc(spec)
+	return cfg
+}
+
+// NewExecContainerOpener starts a harness plugin inside an already running container.
+func NewExecContainerOpener(spec ExecRunnerSpec, opts OpenerOptions) (*GRPCClientOpener, error) {
+	return NewOpenerFromClientConfig(ExecClientConfig(spec, opts))
+}

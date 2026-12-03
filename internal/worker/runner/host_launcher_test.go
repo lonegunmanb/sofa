@@ -133,7 +133,25 @@ func TestMain(m *testing.M) {
 		fmt.Fprintln(os.Stderr, "plugin-stderr-marker")
 		os.Exit(1)
 	}
-	os.Exit(m.Run())
+	// Tier-1 nodes run in container mode with dummy harness blocks that have no installed plugin
+	// bundle, so the node container's harness directory preparation is stubbed to a temp dir.
+	originalPrepare := prepareNodeHarnessDir
+	harnessRoot, err := os.MkdirTemp("", "sofa-node-harness-")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "create node harness root:", err)
+		os.Exit(1)
+	}
+	prepareNodeHarnessDir = func(_ context.Context, cfg harnessspec.HarnessConfig, _ harnessinstaller.Platform, _ harnessinstaller.ResolveOptions) (string, error) {
+		dir := filepath.Join(harnessRoot, cfg.Name)
+		if mkErr := os.MkdirAll(dir, 0o755); mkErr != nil {
+			return "", mkErr
+		}
+		return dir, nil
+	}
+	code := m.Run()
+	prepareNodeHarnessDir = originalPrepare
+	_ = os.RemoveAll(harnessRoot)
+	os.Exit(code)
 }
 
 // syncBuffer is a mutex-protected buffer safe for go-plugin's stderr reader goroutine.
@@ -261,4 +279,82 @@ func TestContainerSessionLauncherForwardsPluginStderrAndLogger(t *testing.T) {
 	require.NotNil(t, observed.Logger,
 		"ContainerSessionLauncher must forward SessionLaunchRequest.PluginLogger to OpenerOptions.Logger")
 	assert.Same(t, logger, observed.Logger)
+}
+
+// TestContainerSessionLauncherExecsIntoSharedNodeContainer pins the slice-057 launcher contract: a
+// session that carries a node container target execs the role-scoped entrypoint into the already
+// running container and never starts a per-session container of its own.
+func TestContainerSessionLauncherExecsIntoSharedNodeContainer(t *testing.T) {
+	pluginDir := t.TempDir()
+	const harnessName = "containerhelper"
+	exeName := "sofa-harness-" + harnessName
+	if goruntime.GOOS == "windows" {
+		exeName += ".exe"
+	}
+	pluginSubDir := filepath.Join(pluginDir, "sofa-harness-"+harnessName)
+	require.NoError(t, os.MkdirAll(pluginSubDir, 0o700))
+	copyTestExecutable(t, filepath.Join(pluginSubDir, exeName))
+
+	stderrBuf := &syncBuffer{}
+	logBuf := &syncBuffer{}
+	logger := hclog.New(&hclog.LoggerOptions{Name: "exec-launch-test", Output: logBuf, Level: hclog.Trace})
+
+	var observed harnessruntime.ExecRunnerSpec
+	var observedOpts harnessruntime.OpenerOptions
+	execCalls, containerCalls := 0, 0
+	prevExec := newExecContainerOpener
+	newExecContainerOpener = func(spec harnessruntime.ExecRunnerSpec, opts harnessruntime.OpenerOptions) (*harnessruntime.GRPCClientOpener, error) {
+		execCalls++
+		observed, observedOpts = spec, opts
+		return nil, errors.New("exec opener seam: stop before touching the node container")
+	}
+	t.Cleanup(func() { newExecContainerOpener = prevExec })
+	prevOpener := newContainerOpener
+	newContainerOpener = func(sandboxruntime.SessionMountLayout, harnessruntime.OpenerOptions) (*harnessruntime.GRPCClientOpener, error) {
+		containerCalls++
+		return nil, errors.New("a node container session must never start a per-session container")
+	}
+	t.Cleanup(func() { newContainerOpener = prevOpener })
+
+	launcher := &ContainerSessionLauncher{
+		Installer:    harnessinstaller.NewInstaller(),
+		StartTimeout: 5 * time.Second,
+	}
+	handle, err := launcher.Launch(context.Background(), SessionLaunchRequest{
+		Phase:   "qc-rework",
+		Harness: harnessspec.HarnessConfig{Name: harnessName},
+		Platform: harnessinstaller.Platform{
+			OS:   goruntime.GOOS,
+			Arch: normalizeHostArch(goruntime.GOARCH),
+		},
+		ResolveOpts: harnessinstaller.ResolveOptions{
+			PluginDir:   pluginDir,
+			UserHomeDir: t.TempDir(),
+			WorkingDir:  t.TempDir(),
+		},
+		PluginLogger: logger,
+		PluginStderr: stderrBuf,
+		NodeContainer: &NodeContainerTarget{
+			ContainerName:   "sofa-node-0123456789ab",
+			HostOS:          "linux",
+			RuntimeBin:      "podman",
+			PluginSocketDir: "/tmp/sofa-exec-root/plugin-sock",
+			HostPluginPort:  0,
+		},
+	})
+	assert.Nil(t, handle)
+	require.Error(t, err, "the exec seam aborts the launch")
+	require.Equal(t, 1, execCalls, "the launcher must reach the exec opener exactly once")
+	assert.Zero(t, containerCalls, "a node container session must not start a per-session container")
+
+	assert.Equal(t, "podman", observed.RuntimeBin)
+	assert.Equal(t, "sofa-node-0123456789ab", observed.ContainerName)
+	assert.Equal(t, "linux", observed.HostOS)
+	assert.Equal(t, "/tmp/sofa-exec-root/plugin-sock", observed.PluginSocketDir)
+	assert.Empty(t, observed.WorkingDir, "the shared container already runs in the workspace root")
+	assert.Contains(t, observed.Entrypoint, "/.sofa/harness/qc/",
+		"a qc phase must exec the qc role entrypoint so the read-only role tree is used")
+	assert.Same(t, stderrBuf, observedOpts.SyncStderr)
+	assert.Same(t, logger, observedOpts.Logger)
+	assert.Equal(t, 5*time.Second, observedOpts.StartTimeout)
 }

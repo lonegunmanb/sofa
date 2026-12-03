@@ -1336,3 +1336,407 @@ func TestPodmanEngineRunGatekeepersWithoutNestingIsUnchanged(t *testing.T) {
 	assertFlagPair(t, runner.recorded[0].args, "--network", "bridge")
 	assert.Empty(t, collectFlagValues(runner.recorded[0].args, "volume"))
 }
+
+// ---------------------------------------------------------------------------
+// Slice 057 — shared epoch node container, exec gatekeepers and process reaping
+// ---------------------------------------------------------------------------
+
+// nodeContainerSpecForTest builds the two-role node container spec shared by every round of one
+// (node, epoch) execution.
+func nodeContainerSpecForTest(t *testing.T, hostOS string) runtime.NodeContainerSpec {
+	t.Helper()
+	ws := newFakeGitDir(t)
+	spec := runtime.NodeContainerSpec{
+		Sandbox:             sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostOS:              hostOS,
+		ContainerName:       "sofa-node-1-abcdef",
+		HostWorkspaceDir:    ws,
+		BundleDir:           filepath.Join(t.TempDir(), "bundle"),
+		ImportsDir:          filepath.Join(t.TempDir(), "imports"),
+		ArtifactsDir:        filepath.Join(t.TempDir(), "artifacts"),
+		WorkToolsDir:        filepath.Join(t.TempDir(), "tools-work"),
+		QCToolsDir:          filepath.Join(t.TempDir(), "tools-qc"),
+		WorkSkillsDir:       filepath.Join(t.TempDir(), "skills-work"),
+		QCSkillsDir:         filepath.Join(t.TempDir(), "skills-qc"),
+		WorkSessionStoreDir: filepath.Join(t.TempDir(), "store-work"),
+		QCSessionStoreDir:   filepath.Join(t.TempDir(), "store-qc"),
+		WorkHarnessDir:      filepath.Join(t.TempDir(), "harness-work"),
+		QCHarnessDir:        filepath.Join(t.TempDir(), "harness-qc"),
+		PluginSocketDir:     filepath.Join(t.TempDir(), "plugin-sock"),
+	}
+	return spec
+}
+
+func TestPodmanEngineStartNodeContainerDualRoleMounts(t *testing.T) {
+	t.Parallel()
+
+	spec := nodeContainerSpecForTest(t, "linux")
+	runner := &scriptedCmdRunner{}
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+	handle, err := engine.StartNodeContainer(context.Background(), spec)
+	require.NoError(t, err)
+	assert.Equal(t, spec.ContainerName, handle.ContainerName)
+	assert.Zero(t, handle.HostPluginPort, "linux publishes no TCP port")
+	assert.Empty(t, handle.SidecarContainerName)
+
+	require.Len(t, runner.recorded, 1)
+	args := runner.recorded[0].args
+	assert.Equal(t, "run", args[0])
+	assert.Contains(t, args, "-d", "the node container must be long-lived and detached")
+	assertFlagPair(t, args, "--name", spec.ContainerName)
+	assertFlagPair(t, args, "--entrypoint", "/bin/sh")
+	// The blocking PID 1 keeps the container alive between rounds and exits on TERM/INT.
+	require.Equal(t, []string{"-c", runtime.NodeContainerBlockingScriptForTest()}, args[len(args)-2:])
+	assert.Equal(t, "alpine:latest", args[len(args)-3])
+
+	mounts := collectFlagValues(args, "-v")
+	for _, want := range []string{
+		spec.BundleDir + ":/.sofa/bundle:ro",
+		spec.ImportsDir + ":/.sofa/imports:ro",
+		spec.ArtifactsDir + ":/.sofa/artifacts:rw",
+		spec.WorkHarnessDir + ":/.sofa/harness/work:ro",
+		spec.QCHarnessDir + ":/.sofa/harness/qc:ro",
+		spec.WorkSkillsDir + ":/.sofa/skills/work:ro",
+		spec.QCSkillsDir + ":/.sofa/skills/qc:ro",
+		spec.WorkToolsDir + ":/.sofa/tools/work:ro",
+		spec.QCToolsDir + ":/.sofa/tools/qc:ro",
+		spec.WorkSessionStoreDir + ":/.sofa/session-store/work:rw",
+		spec.QCSessionStoreDir + ":/.sofa/session-store/qc:rw",
+		spec.PluginSocketDir + ":/.sofa/plugin:rw",
+		spec.HostWorkspaceDir + ":/workspace:rw",
+		filepath.Join(spec.HostWorkspaceDir, ".git") + ":/workspace/.git:ro",
+	} {
+		assert.Contains(t, mounts, want)
+	}
+	assert.Equal(t, filepath.Join(spec.HostWorkspaceDir, ".git")+":/workspace/.git:ro", mounts[len(mounts)-1],
+		"the .git protection mount must stay last")
+	assert.Empty(t, collectFlagValues(args, "-p"), "linux uses the bind-mounted plugin socket")
+}
+
+func TestPodmanEngineStartNodeContainerPluginChannel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("non-linux publishes one loopback plugin port and reports it", func(t *testing.T) {
+		t.Parallel()
+		spec := nodeContainerSpecForTest(t, "darwin")
+		spec.PublishPluginPort = true
+		runner := &scriptedCmdRunner{
+			handler: func(_ context.Context, _ string, args []string, _ io.Reader) (string, string, int, error) {
+				if len(args) >= 3 && args[0] == "port" && args[2] == "19500" {
+					return "127.0.0.1:41234\n", "", 0, nil
+				}
+				return "", "", 0, nil
+			},
+		}
+		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+		handle, err := engine.StartNodeContainer(context.Background(), spec)
+		require.NoError(t, err)
+		assert.Equal(t, 41234, handle.HostPluginPort)
+		require.Len(t, runner.recorded, 2)
+		assertFlagPair(t, runner.recorded[0].args, "-p", "127.0.0.1::19500")
+		assert.NotContains(t, collectFlagValues(runner.recorded[0].args, "-v"), spec.PluginSocketDir+":/.sofa/plugin:rw",
+			"non-linux hosts cannot share a unix socket directory with the container")
+	})
+}
+
+func TestPodmanEngineStartNodeContainerSingleNestingSidecar(t *testing.T) {
+	t.Parallel()
+
+	spec := nodeContainerSpecForTest(t, "linux")
+	spec.Sandbox = nestingSandboxConfig("podman", "podman")
+	spec.Sandbox.ContainerNesting.StartupTimeout = "5s"
+	spec.NestingStorageVolume = "sofa-store-work"
+
+	runner := &scriptedCmdRunner{}
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+	handle, err := engine.StartNodeContainer(context.Background(), spec)
+	require.NoError(t, err)
+	require.NotEmpty(t, handle.SidecarContainerName)
+
+	var sidecarRuns, containerRuns int
+	var sidecarName string
+	for _, rec := range runner.recorded {
+		switch {
+		case rec.args[0] == "run" && slices.Contains(rec.args, "--privileged"):
+			sidecarRuns++
+			names := collectFlagValues(rec.args, "--name")
+			require.Len(t, names, 1)
+			sidecarName = names[0]
+			assert.Contains(t, collectFlagValues(rec.args, "-v"), "sofa-store-work:/var/lib/containers:rw")
+		case rec.args[0] == "run":
+			containerRuns++
+			assert.Contains(t, rec.args, "--network=container:"+sidecarName)
+			assertFlagPair(t, rec.args, "--name", spec.ContainerName)
+		}
+	}
+	assert.Equal(t, 1, sidecarRuns, "a node container must start at most one nesting sidecar")
+	assert.Equal(t, 1, containerRuns)
+	assert.Equal(t, sidecarName, handle.SidecarContainerName)
+
+	varied := 0
+	for _, rec := range runner.recorded {
+		if rec.args[0] == "volume" && rec.args[1] == "create" {
+			varied++
+		}
+	}
+	assert.Equal(t, 2, varied, "the shared socket and tmp volumes are created exactly once")
+
+	require.NoError(t, engine.StopNodeContainer(context.Background(), spec.ContainerName))
+	var removed []string
+	for _, rec := range runner.recorded {
+		if rec.args[0] == "rm" {
+			removed = append(removed, rec.args[len(rec.args)-1])
+		}
+	}
+	assert.ElementsMatch(t, []string{spec.ContainerName, sidecarName}, removed,
+		"teardown must release the container and its sidecar exactly once")
+}
+
+func TestPodmanEngineStopNodeContainerIsIdempotent(t *testing.T) {
+	t.Parallel()
+
+	runner := &scriptedCmdRunner{
+		handler: func(_ context.Context, _ string, args []string, _ io.Reader) (string, string, int, error) {
+			if args[0] == "rm" {
+				return "", "Error: no such container: " + args[len(args)-1], 1, errors.New("exit status 1")
+			}
+			return "", "", 0, nil
+		},
+	}
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+	require.NoError(t, engine.StopNodeContainer(context.Background(), "already-gone"),
+		"idempotence covers an absent NAMED container only")
+	require.NoError(t, engine.StopNodeContainer(context.Background(), "already-gone"))
+	require.Len(t, runner.recorded, 2)
+
+	// A blank target is a caller bug on the container engine: unlike the host engine, which has no
+	// container to name, the container engine must fail closed instead of silently doing nothing.
+	err := engine.StopNodeContainer(context.Background(), "")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "node container name is required to stop")
+	require.Error(t, engine.StopNodeContainer(context.Background(), "   \t "))
+	require.Len(t, runner.recorded, 2, "a blank target must never reach the runtime")
+}
+
+func TestPodmanEngineReapProcesses(t *testing.T) {
+	t.Parallel()
+
+	runner := &scriptedCmdRunner{}
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+	require.NoError(t, engine.ReapProcesses(context.Background(), "sofa-node-1-abcdef"))
+	require.Len(t, runner.recorded, 1)
+	args := runner.recorded[0].args
+	require.Equal(t, []string{"exec", "sofa-node-1-abcdef", "/bin/sh", "-c"}, args[:4])
+	require.Len(t, args, 5)
+	assert.Contains(t, args[4], "proc_root='/proc'")
+	assert.Contains(t, args[4], "[0-9]*/stat")
+	assert.Contains(t, args[4], "kill -9")
+
+	require.Error(t, engine.ReapProcesses(context.Background(), "  "))
+}
+
+func TestNodeReapScriptKillsEverythingButPidOneAndSelf(t *testing.T) {
+	t.Parallel()
+
+	procRoot := t.TempDir()
+	killLog := filepath.Join(t.TempDir(), "killed.log")
+	killScript := filepath.Join(t.TempDir(), "kill")
+	require.NoError(t, os.WriteFile(killScript, []byte("#!/bin/sh\nprintf '%s\\n' \"$2\" >> "+killLog+"\n"), 0o755))
+
+	// PID 1 must never be killed, and a process whose comm field contains ") " must still have its
+	// ppid parsed from the last ") " prefix.
+	require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "1"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(procRoot, "1", "stat"),
+		[]byte("1 (sh) S 0 1 1 0 -1 4194560\n"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "4242"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(procRoot, "4242", "stat"),
+		[]byte("4242 (a) weird name) S 1 4242 4242 0 -1 4194560\n"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "4243"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(procRoot, "4243", "stat"),
+		[]byte("4243 (sleep) S 4242 4243 4243 0 -1 4194560\n"), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join(procRoot, "notapid"), 0o755))
+
+	// The fixture is created by the same shell process that sources the reaper, so the reaper's own
+	// PID ($self) is present in the tree and must survive.
+	script := runtime.NodeReapScriptForTest(procRoot, killScript)
+	scriptPath := filepath.Join(t.TempDir(), "reap.sh")
+	require.NoError(t, os.WriteFile(scriptPath, []byte(script), 0o644))
+	wrapper := `mkdir -p "$1/$$" && printf '%s (wrapper) S 1 1 1 0 -1 4194560\n' "$$" > "$1/$$/stat" && shift && . "$1"`
+	cmd := exec.Command("sh", "-c", wrapper, "sh", procRoot, scriptPath)
+	out, err := cmd.CombinedOutput()
+	require.NoError(t, err, "reaper failed: %s", string(out))
+
+	raw, err := os.ReadFile(killLog)
+	require.NoError(t, err)
+	killed := strings.Fields(string(raw))
+	assert.NotContains(t, killed, "1", "PID 1 must never be killed")
+	assert.Len(t, killed, 2, "only the two non-init, non-self processes may be killed")
+	assert.ElementsMatch(t, []string{"4242", "4243"}, killed)
+}
+
+func TestPodmanEngineExecGatekeeperRunsInExistingContainer(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	runner := &scriptedCmdRunner{}
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+	failure, err := engine.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
+		Sandbox:               sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostWorkspaceDir:      ws,
+		HostOS:                "linux",
+		ExistingContainerName: "sofa-node-1-abcdef",
+	}, []workerspec.GatekeeperConfig{{
+		Name:           "unit",
+		Command:        []string{"sh", "-c", "true"},
+		WorkingDir:     "sub",
+		Timeout:        "30s",
+		ExpectExitCode: 0,
+	}})
+	require.NoError(t, err)
+	require.Nil(t, failure)
+
+	require.Len(t, runner.recorded, 1, "gatekeepers must reuse the shared container instead of starting one")
+	assert.False(t, slices.Contains(runner.recorded[0].args, "run"))
+	args := runner.recorded[0].args
+	assert.Equal(t, "exec", args[0])
+	assert.Contains(t, args, "sofa-node-1-abcdef")
+	assert.Contains(t, args, "-w")
+	assert.Equal(t, []string{"sh", "-c", "true"}, args[len(args)-3:])
+
+	// A non-zero exit inside the shared container is reported as a gatekeeper failure record, not
+	// as an execution error.
+	runner2 := &scriptedCmdRunner{
+		handler: func(_ context.Context, _ string, _ []string, _ io.Reader) (string, string, int, error) {
+			return "boom", "bad", 3, nil
+		},
+	}
+	engine2 := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner2})
+	failure, err = engine2.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
+		Sandbox:               sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostWorkspaceDir:      ws,
+		HostOS:                "linux",
+		ExistingContainerName: "sofa-node-1-abcdef",
+	}, []workerspec.GatekeeperConfig{{
+		Name:           "unit",
+		Command:        []string{"sh", "-c", "false"},
+		Timeout:        "30s",
+		ExpectExitCode: 0,
+	}})
+	require.NoError(t, err)
+	require.NotNil(t, failure)
+	assert.Equal(t, 3, failure.ExitCode)
+	assert.Equal(t, "boom", failure.Stdout)
+	assert.Equal(t, "bad", failure.Stderr)
+}
+
+// TestPodmanEngineStartNodeContainerRollsBackStartedContainer pins QC-001: once `run` has created
+// the detached container, every later failure in the start path must remove it again. cleanup() only
+// owns the nesting sidecar, so a non-nested start that fails during port discovery would otherwise
+// leave a running container behind.
+func TestPodmanEngineStartNodeContainerRollsBackStartedContainer(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name        string
+		nesting     bool
+		portStdout  string
+		portErr     error
+		wantErrText string
+	}{
+		{
+			name:        "non-nested port discovery failure",
+			portErr:     errors.New("exit status 125"),
+			wantErrText: "inspect port 19500",
+		},
+		{
+			name:        "non-nested malformed port mapping",
+			portStdout:  "not-a-mapping\n",
+			wantErrText: "malformed port mapping",
+		},
+		{
+			name:        "nested port discovery failure",
+			nesting:     true,
+			portErr:     errors.New("exit status 125"),
+			wantErrText: "inspect port 19500",
+		},
+		{
+			name:        "nested malformed port mapping",
+			nesting:     true,
+			portStdout:  "127.0.0.1:not-a-port\n",
+			wantErrText: "malformed port mapping",
+		},
+	} {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			spec := nodeContainerSpecForTest(t, "darwin")
+			spec.PublishPluginPort = true
+			if tc.nesting {
+				spec.Sandbox = nestingSandboxConfig("podman", "podman")
+				spec.Sandbox.ContainerNesting.StartupTimeout = "5s"
+				spec.NestingStorageVolume = "sofa-store-work"
+			}
+			runner := &scriptedCmdRunner{
+				handler: func(_ context.Context, _ string, args []string, _ io.Reader) (string, string, int, error) {
+					if len(args) >= 2 && args[0] == "port" {
+						if tc.portErr != nil {
+							return "", "no such published port", 1, tc.portErr
+						}
+						return tc.portStdout, "", 0, nil
+					}
+					return "", "", 0, nil
+				},
+			}
+			engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+			_, err := engine.StartNodeContainer(context.Background(), spec)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErrText)
+
+			var removed []string
+			for _, rec := range runner.recorded {
+				if rec.args[0] == "rm" {
+					removed = append(removed, rec.args[len(rec.args)-1])
+				}
+			}
+			assert.Contains(t, removed, spec.ContainerName,
+				"a container that `run` already created must be rolled back under a fresh context")
+			if tc.nesting {
+				assert.Len(t, removed, 2, "the sidecar must be rolled back together with the container")
+			} else {
+				assert.Equal(t, []string{spec.ContainerName}, removed, "a non-nested start owns no other container")
+			}
+		})
+	}
+}
+
+// TestPodmanEngineStartNodeContainerRunFailureLeavesNothingBehind pins the other half of QC-001: a
+// failed `run` never created a container, so the rollback must not attempt to remove anything.
+func TestPodmanEngineStartNodeContainerRunFailureLeavesNothingBehind(t *testing.T) {
+	t.Parallel()
+
+	spec := nodeContainerSpecForTest(t, "linux")
+	runner := &scriptedCmdRunner{
+		handler: func(_ context.Context, _ string, args []string, _ io.Reader) (string, string, int, error) {
+			if args[0] == "run" {
+				return "", "no space left on device", 125, errors.New("exit status 125")
+			}
+			return "", "", 0, nil
+		},
+	}
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+	_, err := engine.StartNodeContainer(context.Background(), spec)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "start node container")
+
+	for _, rec := range runner.recorded {
+		assert.NotEqual(t, "rm", rec.args[0], "a container that never started must not be removed")
+	}
+}

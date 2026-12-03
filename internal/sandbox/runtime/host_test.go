@@ -457,3 +457,18 @@ func TestSanitizeHostBaseEnvParityBetweenPackages(t *testing.T) {
 	got := runtime.SanitizeHostBaseEnv(in)
 	assert.True(t, slices.Equal(want, got), "sanitizer implementations must agree: want %v got %v", want, got)
 }
+
+// TestHostEngineStopNodeContainerBlankIsANoOp pins the frozen Engine precondition split (QC-009):
+// the host engine owns no container, so a blank target is a no-op, while any real name must fail
+// because the host engine can never stop one.
+func TestHostEngineStopNodeContainerBlankIsANoOp(t *testing.T) {
+	t.Parallel()
+
+	engine := runtime.NewHostEngine(runtime.HostEngineOptions{})
+	require.NoError(t, engine.StopNodeContainer(context.Background(), ""))
+	require.NoError(t, engine.StopNodeContainer(context.Background(), "   "))
+
+	err := engine.StopNodeContainer(context.Background(), "sofa-node-1-abcdef")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "host engine cannot stop container")
+}

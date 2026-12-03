@@ -82,14 +82,14 @@ func (s *scriptedServer) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) er
 		return probeErr
 	}
 	if sessReq.Model == "qc-model" {
-		return s.runQC(stream, startReq, paths, probe)
+		return s.runQC(stream, startReq, sessReq, paths, probe)
 	}
 	if sessReq.Model == "work-skills-model" {
 		if err := verifyContainerSkills(sessReq); err != nil {
 			return err
 		}
 	}
-	return s.runWork(stream, startReq, paths, probe)
+	return s.runWork(stream, startReq, sessReq, paths, probe)
 }
 
 // scriptedPaths holds the workspace and state roots the scripted turns write to. Container mode
@@ -145,6 +145,34 @@ func verifyContainerSkills(req *harnessv1.OpenSessionRequest) error {
 				}
 			}
 		}
+	}
+	return nil
+}
+
+// runCacheProbe exercises the slice-057 cache-persistence invariant from inside the container: the
+// first Work round of an epoch warms SOFA_SCRIPTED_CACHE_PROBE, and any later round proves the
+// directory survived by recording a hit. A per-session container would reset it, because the probe
+// lives outside the mounted workspace, in the container's own /tmp.
+func runCacheProbe(req *harnessv1.OpenSessionRequest, paths scriptedPaths) error {
+	if paths.host {
+		return nil
+	}
+	probeDir := strings.TrimSpace(req.GetHarnessEnv()["SOFA_SCRIPTED_CACHE_PROBE"])
+	if probeDir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(probeDir, 0o755); err != nil {
+		return fmt.Errorf("create cache probe dir %q: %w", probeDir, err)
+	}
+	warmPath := filepath.Join(probeDir, "warm")
+	if _, err := os.Stat(warmPath); err != nil {
+		if writeErr := os.WriteFile(warmPath, []byte("warm\n"), 0o644); writeErr != nil {
+			return fmt.Errorf("warm cache probe %q: %w", warmPath, writeErr)
+		}
+		return nil
+	}
+	if err := os.WriteFile(filepath.Join(probeDir, "cache-hit"), []byte("hit\n"), 0o644); err != nil {
+		return fmt.Errorf("record cache hit in %q: %w", probeDir, err)
 	}
 	return nil
 }
@@ -242,9 +270,30 @@ func (p nestedProbe) run(phase string, paths scriptedPaths) error {
 	return nil
 }
 
-func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, paths scriptedPaths, probe nestedProbe) error {
+func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, sessReq *harnessv1.OpenSessionRequest, paths scriptedPaths, probe nestedProbe) error {
 	if err := probe.run("work", paths); err != nil {
 		return err
+	}
+	if err := runCacheProbe(sessReq, paths); err != nil {
+		return err
+	}
+	// SOFA_SCRIPTED_PAUSE_FOR_HUMAN makes the Work turn hand control back to a human, which lets the
+	// integration suite prove that a paused node still tears its shared epoch container down.
+	if reason := strings.TrimSpace(os.Getenv("SOFA_SCRIPTED_PAUSE_FOR_HUMAN")); reason != "" {
+		if _, err := invokeHostTool(stream, "call-pause-1", "sofa_pause_for_human", map[string]any{
+			"reason": reason,
+		}); err != nil {
+			return err
+		}
+		return stream.Send(&harnessv1.PluginTurnFrame{
+			Payload: &harnessv1.PluginTurnFrame_TurnResult{
+				TurnResult: &harnessv1.TurnResult{
+					TurnId:             startReq.TurnId,
+					AssistantMessageId: "msg-work-paused",
+					FinalContent:       "paused for a human",
+				},
+			},
+		})
 	}
 	allowedDir := filepath.Join(paths.workspace, "allowed")
 	if err := os.MkdirAll(allowedDir, 0o755); err != nil {
@@ -286,43 +335,46 @@ func (s *scriptedServer) runWork(stream harnessv1.AgentHarness_RunTurnServer, st
 	})
 }
 
-func (s *scriptedServer) runQC(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, paths scriptedPaths, probe nestedProbe) error {
+func (s *scriptedServer) runQC(stream harnessv1.AgentHarness_RunTurnServer, startReq *harnessv1.StartTurnRequest, sessReq *harnessv1.OpenSessionRequest, paths scriptedPaths, probe nestedProbe) error {
 	var issues []map[string]any
 	var shallowOK, excludeOK bool
 
-	// The QC round must reach its own nested engine store. Only the Work phase may create images,
-	// so a QC-side probe that lists a Work-only marker proves the stores stayed separate.
+	// The QC round execs into the same shared epoch container as Work, so it sees the same nesting
+	// sidecar and image store: a QC-side probe that lists a Work-created marker proves the sharing.
 	if err := probe.run("qc", paths); err != nil {
 		return err
 	}
 
-	tamperPath := filepath.Join(paths.workspace, "allowed", "qc_tamper.txt")
 	reportPath := filepath.Join(paths.sofa, "artifacts", "report.json")
 
-	// 1. Container mode only: verify /workspace is physically read-only. Host mode hands QC an
-	// isolated clone instead, and the runner enforces read-only behaviour via tamper snapshots.
+	// 1. Container mode: the shared epoch container deliberately mounts /workspace and
+	// /.sofa/artifacts read-write so one long-lived container can carry the toolchain cache across
+	// Work, Gatekeeper and QC rounds. Read-only behaviour is enforced on the HOST side instead: the
+	// runner snapshots the mount sources before and after every Gatekeeper and QC round and fails the
+	// node with "qc workspace tampered during read-only QC round <n>" as soon as QC writes through.
+	// This turn therefore never touches the audited tree unless a negative test opts in.
 	if !paths.host {
-		if err := os.WriteFile(tamperPath, []byte("bad"), 0o644); err == nil {
-			issues = append(issues, map[string]any{
-				"criterion": "read_only_isolation",
-				"code":      "workspace_writable",
-				"message":   "QC container was unexpectedly able to write to /workspace",
-			})
-		} else if !strings.Contains(strings.ToLower(err.Error()), "read-only") && !strings.Contains(strings.ToLower(err.Error()), "permission") {
-			issues = append(issues, map[string]any{
-				"criterion": "read_only_isolation",
-				"code":      "unexpected_workspace_error",
-				"message":   err.Error(),
-			})
+		env := sessReq.GetHarnessEnv()
+		if target := strings.TrimSpace(env["SOFA_SCRIPTED_QC_TAMPER_WRITE"]); target != "" {
+			if err := os.WriteFile(filepath.Join(paths.sofa, "artifacts", target), []byte("tampered\n"), 0o644); err != nil {
+				issues = append(issues, map[string]any{
+					"criterion": "read_only_isolation",
+					"code":      "tamper_write_failed",
+					"message":   err.Error(),
+				})
+			}
 		}
-
-		// 2. Container mode only: verify /.sofa/artifacts/report.json is physically read-only.
-		if err := os.WriteFile(reportPath, []byte("tampered"), 0o644); err == nil {
-			issues = append(issues, map[string]any{
-				"criterion": "read_only_isolation",
-				"code":      "artifacts_writable",
-				"message":   "QC container was unexpectedly able to write to /.sofa/artifacts/report.json",
-			})
+		// The epoch container must keep the state earlier rounds created; the Work phase records the
+		// probe, so a missing marker proves QC is looking at a different container.
+		if probeDir := strings.TrimSpace(env["SOFA_SCRIPTED_CACHE_PROBE"]); probeDir != "" {
+			hitPath := filepath.Join(probeDir, "cache-hit")
+			if _, err := os.Stat(hitPath); err != nil {
+				issues = append(issues, map[string]any{
+					"criterion": "cache_persistence",
+					"code":      "cache_missing",
+					"message":   fmt.Sprintf("the shared epoch container lost %q: %v", hitPath, err),
+				})
+			}
 		}
 	}
 
