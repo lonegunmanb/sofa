@@ -15,7 +15,7 @@
      - **`harness`**（Agent 驱动插件，基于 `hashicorp/go-plugin`，**无任何内置特例**）：与 `sandbox` 规则完全一致——`0` 个在 Plan 期报错（所有 Agent 会话必须绑定显式声明的 `harness` 插件，包括 `sofa-harness-copilot`、`sofa-harness-agy` 等全部走统一外部插件机制）；`1` 个自动绑定给省略 `harness` 的消费块；`≥ 2` 个要求显式指定 `harness = harness.<name>`。
      - **`model_provider`**（模型推理端点与凭据）：`0` 个传空（由所选 `harness` 使用其自身默认提供方/认证）；`1` 个自动绑定给省略 `model_provider` 的消费块（**显式写 `model_provider = null` 可豁免继承**，便于同一配置中异构 `harness` 走各自原生认证）；`≥ 2` 个要求显式指定或写 `null`。
      - 凡触发 `1` 个自动绑定的引用，均在 `InitConfig` 阶段自动注入遍历属性以补齐隐式 DAG 依赖边；未覆盖的子 `module` 自动继承 Root 单例。
-   - `worker.upstream` 与 `merge.upstream` **始终必填**（不参与默认推导，防止漏写静默断开前序工序链路）；`preserve.url` 在 Root 仅有 1 个 `source` 时可省略并自动关联。`upstream` 的取值契约见 §3 第 2.2.3 节「`upstream` 引用契约」。旧属性 `based_source` 已移除，写入即报 `unsupported argument "based_source"`（不提供任何兼容别名）。
+   - `worker.upstream` 与 `merge.upstream` **始终必填**（不参与默认推导，防止漏写静默断开前序工序链路）；`preserve.url` 在 Root 仅有 1 个 `source` 时可省略并自动关联。`upstream` 的取值契约见 §3 第 2.2.3 节「`upstream` 引用契约」。`upstream` 是唯一的工序链上游声明方式，不提供任何兼容别名。
 3. **结构化输出与非 Git 产物交接（对齐 `r42`）**：
    - 机械校验与结构化终止输出通过 `go_tool` / `external_tool` + `terminate_tool_id`（或 `tool_use { terminate = true }`）完成，结果暴露在 `worker.<name>.result`（HCL 内消费结构时配合 `jsondecode` 或保类型的 `jsondecodewithtype`）。
    - 跨工序、跨机器供下游读取的非 Git 文件或目录，必须由流程作者通过 `artifact "<name>"` 显式声明，下游通过 `import_artifact "<name>"` 导入授权后读取。
@@ -326,7 +326,7 @@ QC 意见使用 `severity` 分级：`blocker` 仅用于真实工程缺陷（逻�
 
 只读暴露契约：`source.<name>` → `{ address, kind = "source", name, url, branch, commit_sha }`；`worker.<name>` → `{ address, kind = "worker", name, url, work_branch, commit_sha, artifact [, result] }`；`merge.<name>` → `{ address, kind = "merge", name, url, work_branch, commit_sha }`；`dynamic_worker.<name>.workers["<key>"]` 元素形如 `{ url, work_branch, commit_sha, artifact [, result] }`（不带 `kind`，按 worker 形态识别）。整块 `dynamic_worker.<name>` 不是合法 upstream，必须下沉到具体实例键。`serialized_worker.<name>` 整块是合法 upstream（与 `worker` / `merge` 同形态的代码生产块，只读暴露 `{ address, kind = "serialized_worker", name, url, work_branch, commit_sha, workers, work_branches }`），其工作是最后一片切片的最终提交。`source` / `harness` / `model_provider` / `preserve` / `tool` 等非代码生产块一律拒绝。
 
-固定报错文本（子串稳定，便于断言）：`unsupported argument "based_source" in worker block`（旧属性无兼容别名）、`upstream is required`、`upstream requires a block reference, not a branch name`（裸字符串，并提示改写为 `upstream = source.<name>`，而不是 `upstream = source.<name>.branch`）、`upstream fallback object must contain exactly "source" and "ref"`（键集不符）、`upstream deferred expression may only reference module or local roots`（Form C 根集合受限）。
+固定报错文本（子串稳定，便于断言）：`unsupported argument %q in worker block`（未声明的属性一律无兼容别名）、`upstream is required`、`upstream requires a block reference, not a branch name`（裸字符串，并提示改写为 `upstream = source.<name>`，而不是 `upstream = source.<name>.branch`）、`upstream fallback object must contain exactly "source" and "ref"`（键集不符）、`upstream deferred expression may only reference module or local roots`（Form C 根集合受限）。
 
 计划文件键名：`upstream`、`upstream_expr`、`upstream_url`、`upstream_ref`、`upstream_commit_sha`（`source_url` 保持为最终解析出的仓库 URL）；展示视图隐藏 `upstream_expr`。内部 RPC 载荷字段 `BasedSource` 保持原名，语义已改为承载 `ResolvedUpstream.Ref`（分支溯源日志用），不再对应任何 HCL 属性。
 
@@ -342,12 +342,11 @@ QC 意见使用 `severity` 分级：`blocker` 仅用于真实工程缺陷（逻�
 
 `dynamic_worker` 的唯一语法是 `workers = list(object)`：`workers` 是列表/元组表达式（静态 `[{ ... }, { ... }]` 或 `[for ... : { ... }]`），每个元素就是一份完整的 `worker` 块体，用显式 `name` 命名，元素在列表中的**索引顺序**即派发顺序（绝不字典序）。Plan 期已知的列表逐元素解码并校验；引用 Apply 期才确定的未知值（如 `worker.<name>.result`）时保留表达式，延迟到 Apply 期按同一索引顺序求值。`parallelism`（正整数）在 `RunActor` 派发期强制执行：同一 `dynamic_worker` 下 `QUEUED_SLOT`、`RUNNING`、`WAITING_HUMAN` 状态的展开实例总数不得超过该值，剩余 `PENDING` 实例按 `workers` 列表索引顺序依次派发，任一在途实例进入 `SUCCEEDED`、`PAUSED` 或 `FALLBACK_TRIGGERED` 后立即补位；省略 `parallelism` 时保持无界并发。零实例（`workers = []`）不生成节点与分支，`RunActor` 立即以 `SUCCEEDED` 收敛。
 
-块级只允许 `workers`、`parallelism` 与 `golden` 元属性（`golden.MetaAttributeNames`），唯一允许的嵌套块是元嵌套块（`golden.MetaNestedBlockNames`，即 `precondition`）。`serial`、`dynamic "worker"`、`iterator`、`content`、`content_template`、`for_each` 均已移除，固定文案为：
+块级只允许 `workers`、`parallelism` 与 `golden` 元属性（`golden.MetaAttributeNames`），唯一允许的嵌套块是元嵌套块（`golden.MetaNestedBlockNames`，即 `precondition`）。`serial`、`iterator`、`content`、`content_template`、`for_each` 均已移除，固定文案为：
 
 - `<scope> no longer supports serial; declare workers = list(object) with parallelism instead`
 - `<scope> no longer supports "for_each"; declare workers = [for ... : { ... }] instead`（`iterator` 同文案）
 - `<scope> no longer supports "content"; every workers element is the worker body`（`content_template` 同文案）
-- `<scope> no longer supports dynamic "worker" blocks; declare workers = [for ... : { ... }] instead`
 
 `workers` 取值校验：缺失 → `<scope> workers is required`；`null` → `<scope> workers must not be null`；原始类型 / `map` / `set` → `<scope> workers must be a list of objects; use [...] or [for ... : { ... }]`；元素非对象 → `<scope> workers element %d must be an object`；`name` 缺失 / 空 / 重复 → `worker %q name is required`（元素未命名时 `<scope> workers element %d must declare a name`）、`<scope> workers element %d name must not be empty`、`<scope> declares duplicate worker name %q`。
 
@@ -412,7 +411,6 @@ dynamic_worker "verify_notifications" {
 - `serialized_worker %q workers must not be null`
 - `serialized_worker %q workers[%d] must not set upstream; slices automatically chain from the preceding slice`
 - `serialized_worker %q declares duplicate worker name %q`
-- `serialized_worker no longer supports dynamic "worker" blocks; declare workers = [for ... : { ... }] instead`
 
 对外只读暴露 `{ address, kind = "serialized_worker", name, url, work_branch, commit_sha, workers (map, 键为元素 name), work_branches (list, 索引顺序) }`；`work_branch` / `commit_sha` / `workers` / `work_branches` 在 Plan 期均为 unknown，Apply 期确定后 `work_branches` 按切片索引顺序供 `merge.sources` 等下游消费，`work_branch` / `commit_sha` 指向**最后一片**的最终提交。
 
@@ -441,9 +439,9 @@ serialized_worker "slices" {
 
 纯确定性串行集成工序（不内置改业务代码的冲突修复 Agent，采用**严格源头负责制**）：若候选分支 rebase 冲突或未通过 `gatekeeper` 重测，丢弃临时树，将原上游 `worker` 新一轮基线升级至当前集成分支最新 SHA 并附带报错证据精准退回原 `worker` 修复；合入成功后禁止回滚，仅允许向前修复。
 
-> **旧版人工审批开关属性已移除**：`merge` 同样不再接受该属性，人工评审改为 `after = [trap.human.<name>]`；残留声明会在 Plan 期由 schema 校验直接拒绝（`unsupported argument ... in merge block`）。
+> **旧版人工审批开关属性已移除**：`merge` 不接受该属性，人工评审改为 `after = [trap.human.<name>]`；残留声明会在 Plan 期由 schema 校验直接拒绝（`unsupported argument %q in merge block`）。
 
-`merge` 的 `upstream` 必填并与 `worker` 共用同一套「`upstream` 引用契约」（含 A / B / C 三形态、可引用 `source` / `worker` / `merge` / `serialized_worker`、只读 `{ address, kind = "merge", name, url, work_branch, commit_sha }` 暴露、`unsupported argument "based_source" in merge block` 报错）。
+`merge` 的 `upstream` 必填并与 `worker` 共用同一套「`upstream` 引用契约」（含 A / B / C 三形态、可引用 `source` / `worker` / `merge` / `serialized_worker`、只读 `{ address, kind = "merge", name, url, work_branch, commit_sha }` 暴露、未声明属性一律报 `unsupported argument %q in merge block`）。
 
 `sources` 与 `upstream` 统一为**代码产出块引用**（不再接受分支名字符串）：可写单个 `dynamic_worker` 块引用，或由 `worker` / `merge` / `dynamic_worker` / `serialized_worker` 块引用组成的非空 `list` / `tuple` / `set`；Apply 期未知值（如 `values(worker.matrix)`、`concat(...)`、module 输出）会延迟到 Apply 期展开。
 

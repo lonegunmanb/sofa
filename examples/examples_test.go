@@ -85,8 +85,20 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	planned := loadedArchive.Plan
 	_ = findPlanNode(t, planned, "go_tool.submit_slice_plan")
 	planNode := findPlanNode(t, planned, "worker.plan_slices")
-	dynNode := findPlanNode(t, planned, "dynamic_worker.implement_slices")
-	mergeNode := findPlanNode(t, planned, "merge.integrate")
+	serializedNode := findPlanNode(t, planned, "serialized_worker.implement_slices")
+	_ = findPlanNode(t, planned, "trap.human.approve_plan")
+	_ = findPlanNode(t, planned, "trap.human.review_code")
+	_ = findPlanNode(t, planned, "action.github_pr.upsert_pr")
+	_ = findPlanNode(t, planned, "trap.human.review_pr")
+	_ = findPlanNode(t, planned, "trap.github_pr.wait_merged")
+	_ = findPlanNode(t, planned, "preserve.integration_branch")
+	assert.Equal(t, "serialized_worker", serializedNode.Kind)
+	for _, addressed := range []string{"dynamic_worker.implement_slices", "merge.integrate"} {
+		for _, node := range planned.Nodes() {
+			assert.NotEqual(t, addressed, node.Address,
+				"the slice plan is delivered by a serialized_worker, not by %s", addressed)
+		}
+	}
 
 	evalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
 		Sources: map[string]applyeval.SourceRuntimeState{
@@ -111,7 +123,7 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	assert.Nil(t, planCfg.QC, "worker.plan_slices must not configure qc")
 	assert.NotEmpty(t, planCfg.TerminateToolID, "worker.plan_slices must configure terminate_tool_id")
 
-	planResult := `{"slices":{"038-host-schema":"Implement slice 038 with strict TDD."}}`
+	planResult := `{"slices":[{"name":"038-host-schema","prompt":"Implement slice 038 with strict TDD."}]}`
 	dynEvalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
 		Sources: map[string]applyeval.SourceRuntimeState{
 			"source.repo": {
@@ -130,17 +142,20 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	}, applyeval.WithBaseDir(extractDir))
 	require.NoError(t, err)
 
-	items, err := applyeval.EvalDynamicWorkerList(dynEvalCtx, dynNode, workerspec.ResolveInheritedWorkerDefaults(dynEvalCtx), applyeval.WithPlan(planned))
+	serializedEval, err := applyeval.EvalSerializedWorker(
+		dynEvalCtx, serializedNode, workerspec.ResolveInheritedWorkerDefaults(dynEvalCtx), applyeval.WithPlan(planned))
 	require.NoError(t, err)
-	require.Len(t, items, 1)
-	assert.Equal(t, "038-host-schema", items[0].Name)
+	require.Len(t, serializedEval.Workers, 1)
+	assert.Equal(t, "038-host-schema", serializedEval.Workers[0].Name)
 
-	workerCfg := items[0].Config
+	workerCfg := serializedEval.Workers[0].Config
 
 	assert.Equal(t, "sofa/work/run-1/plan_slices", workerCfg.UpstreamRef)
 	assert.Equal(t, "sandbox.go_dev", workerCfg.Sandbox.GetAttr("address").AsString())
 	assert.Equal(t, "harness.copilot", workerCfg.Harness.GetAttr("address").AsString())
 	assert.Equal(t, "model_provider.work", workerCfg.ModelProvider.GetAttr("address").AsString())
+	assert.True(t, workerCfg.After.IsNull() || workerCfg.After.LengthInt() == 0,
+		"every delivery toggle defaults to false, so no after step is mounted")
 
 	summaryArt, ok := workerCfg.Artifacts["summary"]
 	require.True(t, ok, "artifact summary must be declared")
@@ -149,7 +164,7 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	assert.True(t, summaryArt.Required)
 	assert.True(t, summaryArt.NonEmpty)
 
-	require.NotNil(t, workerCfg.QC, "dynamic_worker.implement_slices must configure qc")
+	require.NotNil(t, workerCfg.QC, "serialized_worker.implement_slices slices must configure qc")
 	assert.Equal(t, "sandbox.qc_audit", workerCfg.QC.Sandbox.GetAttr("address").AsString())
 	assert.Equal(t, "host", workerCfg.QC.Sandbox.GetAttr("runtime").AsString())
 	assert.Equal(t, "harness.agy", workerCfg.QC.Harness.GetAttr("address").AsString())
@@ -164,13 +179,9 @@ func TestCopilotAgySelfHostExampleCompilesAndRoundTripsPlan(t *testing.T) {
 	assert.True(t, gk.RequireCleanTree)
 	assert.Equal(t, []string{"go", "run", "./scripts/check-go-quality.go"}, gk.Command)
 
-	assert.Equal(t, "merge", mergeNode.Kind)
-	assert.Equal(t, "1", dynNode.Config.GetAttr("parallelism").AsBigFloat().Text('f', 0))
-
 	outputs := planned.Outputs()
-	assert.Contains(t, outputs, "work_branch")
-	assert.Contains(t, outputs, "commit_sha")
-	assert.Contains(t, outputs, "slice_branches")
+	assert.Contains(t, outputs, "final_commit_sha")
+	assert.Contains(t, outputs, "final_branch")
 
 	_ = actorcfg.ExtractPlanEnvRefs(planned)
 }

@@ -1,14 +1,9 @@
-output "work_branch" {
-  description = "Managed Git branch containing the integrated slices."
-  value       = merge.integrate.work_branch
+output "final_commit_sha" {
+  description = "Final Git commit SHA produced by the last implemented slice."
+  value       = serialized_worker.implement_slices.commit_sha
 }
 
-output "commit_sha" {
-  description = "Final Git commit SHA produced by merge.integrate."
-  value       = merge.integrate.commit_sha
-}
-
-output "slice_branches" {
-  description = "Per-slice managed Git branches produced by dynamic_worker.implement_slices."
-  value       = dynamic_worker.implement_slices.work_branches
+output "final_branch" {
+  description = "Managed Git branch containing the final implemented slice."
+  value       = serialized_worker.implement_slices.work_branch
 }

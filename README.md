@@ -177,179 +177,240 @@ dynamic_worker "verify_notifications" {
 
 ## 完整的 Copilot + Antigravity 自举示例
 
-仓库在 [`examples/copilot-agy-self-host`](./examples/copilot-agy-self-host) 提供了一套可编译的完整自举流程：Copilot 实现切片、确定性 gatekeeper 检查、独立只读 Antigravity QC；人工评审如需保留则表达为 `after = [trap.human.<name>]` 的 trap 门禁。
+仓库在 [`examples/copilot-agy-self-host`](./examples/copilot-agy-self-host) 提供了一套可编译的完整自举流程，把「规划 → 分片实现 → 质检 → 交付」串成一条真实流水线：
 
-### `main.sofa.hcl`
+1. `worker "plan_slices"` 读取 `var.slice_prompt`，把任务拆成**有序**切片，通过自定义终止工具 `go_tool "submit_slice_plan"` 提交 `{"slices": [{"name": "...", "prompt": "..."}]}`（至少一片，名字非空且唯一）；
+2. `serialized_worker "implement_slices"` 用 `jsondecodewithtype(worker.plan_slices.result, ...)` 把计划展开成切片列表，严格按声明顺序一片接一片执行：后一片直接以**前一片发布的提交**为基线，不重新解析分支；
+3. 每片都走 Copilot 实现 + 确定性 gatekeeper + 独立只读 Antigravity QC；
+4. 交付方式由四个布尔开关决定（默认全部 `false`：本地串联、不做 PR 交付）。
+
+### 可配置的 `after` 链
+
+`local.slice_after_steps` 按固定顺序拼装每个切片的 `after` 链，四个开关分别控制各步是否挂载。注意每个元素用 `[for step in [ref] : step if <开关>]` 而不是 `<开关> ? [ref] : []`：后者会把 `[]` 与块引用统一为 `list(map(string))`，丢掉块引用身份，而 `for` 表达式产出元组、保留每个元素自身的对象类型，`concat` 的拼接顺序即执行顺序。
+
+| 规划审批 | `review_before_pr` | `enable_pr_delivery` | `review_pr` | `worker.plan_slices.after` | 每个切片的 `after` |
+|---|---|---|---|---|---|
+| false | false | false | false | `[]` | `[]` |
+| false | true | false | false | `[]` | `[trap.human.review_code]` |
+| true | false | false | false | `[trap.human.approve_plan]` | `[]` |
+| true | true | false | false | `[trap.human.approve_plan]` | `[trap.human.review_code]` |
+| false | true | true | false | `[]` | `[trap.human.review_code, action.github_pr.upsert_pr, trap.github_pr.wait_merged]` |
+| false | true | true | true | `[]` | `[trap.human.review_code, action.github_pr.upsert_pr, trap.human.review_pr, trap.github_pr.wait_merged]` |
+| true | true | true | true | `[trap.human.approve_plan]` | `[trap.human.review_code, action.github_pr.upsert_pr, trap.human.review_pr, trap.github_pr.wait_merged]` |
+
+### `main.sofa.hcl`（节选）
 
 ```hcl
 source "repo" {
   url       = var.repo_url
   branch    = var.base_branch
-  token_ref = "GITHUB_TOKEN"
+  token_ref = var.git_token_ref
 }
 
 sandbox "go_dev" {
-  runtime = "podman"
-  image   = var.sandbox_image
+  runtime = "host"
 }
 
 sandbox "qc_audit" {
-  runtime = "podman"
-  image   = var.sandbox_image
+  runtime = "host"
 }
 
-harness "copilot" {
-  env_refs = {
-    GITHUB_TOKEN = "COPILOT_GITHUB_TOKEN"
+harness "copilot" {}
+harness "agy" {}
+
+model_provider "work" {
+  type        = var.work_provider_type
+  endpoint    = var.work_api_url
+  wire_api    = var.work_wire_api
+  api_key     = var.work_api_key
+  api_key_ref = var.work_api_key_ref
+}
+
+go_tool "submit_slice_plan" {
+  description = "Submit the ordered list of scoped implementation slices for downstream serialized_worker execution."
+  source      = <<-GO
+    type SlicePlan struct {
+      Name   string `json:"name"`
+      Prompt string `json:"prompt"`
+    }
+
+    type Input struct {
+      Slices []SlicePlan `json:"slices"`
+    }
+
+    type Output struct {
+      Slices []SlicePlan `json:"slices"`
+    }
+
+    func Invoke(_ context.Context, in Input) (ToolResponse[Output], error) {
+      // 至少一片；name / prompt 非空且 name 唯一，否则返回 Accepted = false + Issue。
+      return ToolResponse[Output]{Accepted: true, Output: &Output{Slices: cleaned}}, nil
+    }
+  GO
+}
+
+trap "human" "review_code" {
+  prompt  = "Review the slice implementation before opening or updating its pull request."
+  pass_on = ["approve"]
+
+  option "approve" { label = "Approve" }
+
+  option "reject" {
+    label            = "Reject"
+    require_feedback = true
   }
 }
 
-harness "antigravity" {
-  env_refs = {
-    GEMINI_API_KEY = "GEMINI_API_KEY"
+action "github_pr" "upsert_pr" {
+  config {
+    from = {
+      commit_sha  = caller.commit_sha
+      work_branch = caller.work_branch
+    }
+    into = {
+      url    = source.repo.url
+      branch = var.base_branch
+    }
+    title = "sofa slice ${caller.name}"
+    body  = "Automated slice delivery for ${caller.name}."
   }
 }
 
-worker "implement_slice" {
-  upstream       = source.repo
-  sandbox        = sandbox.go_dev
-  harness        = harness.copilot
-  model          = var.work_model
-  writable_paths = var.writable_paths
+trap "github_pr" "wait_merged" {
+  source    = source.repo
+  pr_number = action.github_pr.upsert_pr.pr_number
+  pass_on   = ["merged"]
+}
+
+locals {
+  slice_after_steps = concat(
+    [for step in [trap.human.review_code] : step if var.review_before_pr],
+    [for step in [action.github_pr.upsert_pr] : step if var.enable_pr_delivery],
+    [for step in [trap.human.review_pr] : step if var.enable_pr_delivery && var.review_pr],
+    [for step in [trap.github_pr.wait_merged] : step if var.enable_pr_delivery],
+  )
+}
+
+worker "plan_slices" {
+  upstream          = source.repo
+  sandbox           = sandbox.go_dev
+  harness           = harness.copilot
+  model_provider    = model_provider.work
+  model             = var.work_model
+  writable_paths    = []
+  terminate_tool_id = go_tool.submit_slice_plan.id
+  # 规划审批开关打开时改为 [trap.human.approve_plan]；下面按默认（关闭）取值。
+  after             = []
 
   system_prompt = <<-EOT
-    You are implementing a sofa engineering slice inside a sandboxed container.
-    Follow AGENTS.md and .specify/memory/constitution.md strictly:
-    - Author or update Spec Kit artifacts before modifying code, and follow Red -> Green -> Refactor TDD.
-    - Reuse existing golden and internal package capabilities without duplicating logic.
-    - Ensure gofmt -l . is empty, go vet ./... passes, and go test ./... -count=1 passes before completing work.
-    - Write a concise change summary to ${artifact("summary").path}.
+    Decompose the requirement into minimal, single-purpose, independently verifiable slices.
+    Emit the slices as an ORDERED list: later slices build directly on the previous slice's committed work.
+    Do NOT edit any workspace files; call `submit_slice_plan` with {"slices": [{"name": "<short slice key>", "prompt": "<detailed slice prompt>"}]} when ready.
   EOT
 
   prompt = var.slice_prompt
+}
 
-  artifact "summary" {
-    type        = "file"
-    path        = "summary.md"
-    description = "Implementation summary, modified files, and verification results."
-    required    = true
-    non_empty   = true
-  }
+serialized_worker "implement_slices" {
+  upstream = worker.plan_slices
 
-  qc {
-    sandbox        = sandbox.qc_audit
-    harness        = harness.antigravity
-    model_provider = null
-    model          = var.qc_model
-    max_qc_rounds  = 3
+  workers = [
+    for slice in jsondecodewithtype(
+      worker.plan_slices.result,
+      object({ slices = list(object({ name = string, prompt = string })) })
+    ).slices : {
+      name           = slice.name
+      sandbox        = sandbox.go_dev
+      harness        = harness.copilot
+      model_provider = model_provider.work
+      model          = var.work_model
+      writable_paths = var.writable_paths
+      after          = local.slice_after_steps
 
-    gatekeeper "go_quality" {
-      command                = ["sh", "-c", "unformatted=$(gofmt -l .); if [ -n \"$unformatted\" ]; then echo \"unformatted files:\"; echo \"$unformatted\"; exit 1; fi && go vet ./... && go test ./... -count=1"]
-      working_dir            = "."
-      timeout                = "10m"
-      expect_exit_code       = 0
-      require_clean_worktree = true
+      system_prompt = "Follow AGENTS.md and .specify/memory/constitution.md strictly, and write a concise change summary to ${artifact(\"summary\").path}."
+
+      prompt = <<-EOT
+        Slice Key: ${slice.name}
+
+        ${slice.prompt}
+      EOT
+
+      artifacts = {
+        summary = {
+          type        = "file"
+          path        = "summary.md"
+          description = "Implementation summary, modified files, and verification results."
+          required    = true
+          non_empty   = true
+        }
+      }
+
+      qc = {
+        sandbox          = sandbox.qc_audit
+        harness          = harness.agy
+        model_provider   = null
+        model            = var.qc_model
+        max_qc_rounds    = 3
+
+        gatekeepers = [{
+          name                   = "go_quality"
+          command                = ["go", "run", "./scripts/check-go-quality.go"]
+          working_dir            = "."
+          timeout                = "10m"
+          expect_exit_code       = 0
+          require_clean_worktree = true
+        }]
+
+        criteria = {
+          spec_and_contracts = "Verify production code satisfies AGENTS.md, the active feature spec, and frozen contracts; only real engineering defects are blockers."
+          tdd_and_tests      = "Verify tests cover every required behavior and failure path without skipped assertions or mocked-away invariants."
+          code_quality_scope = "Verify clean, minimal, idiomatic code with no out-of-scope edits and a factually accurate summary artifact."
+        }
+      }
     }
+  ]
+}
 
-    criteria = {
-      spec_and_contracts = "Verify every implementation change matches AGENTS.md, the feature spec, and frozen contracts line by line."
-      tdd_and_tests      = "Verify tests cover every new behavior and edge case without skipped assertions or mocked-away invariants."
-      code_quality_scope = "Verify clean, minimal, idiomatic Go code with no duplicated logic, clean formatting, and accurate summary.md artifact."
-    }
-  }
+preserve "integration_branch" {
+  upstream = serialized_worker.implement_slices
 }
 ```
 
-### `variables.sofa.hcl`
+### `variables.sofa.hcl`（交付开关）
+
+四个开关全部为 `bool`、默认 `false`；规划审批开关用于在「规划 → 实现」之间挂载 `trap.human.approve_plan`（其完整声明见该文件，此处不重复拼写变量名）。
 
 ```hcl
-variable "repo_url" {
-  type        = string
-  description = "Git repository URL for sofa self-hosting."
-
-  validation {
-    condition     = length(trimspace(var.repo_url)) > 0
-    error_message = "repo_url must not be empty."
-  }
+variable "review_before_pr" {
+  type        = bool
+  description = "Mount `trap.human.review_code` after each slice's QC pass so a human reviews the code before its pull request is opened or updated."
+  default     = false
 }
 
-variable "base_branch" {
-  type        = string
-  description = "Base Git branch to branch the worker from."
-  default     = "main"
-
-  validation {
-    condition     = length(trimspace(var.base_branch)) > 0
-    error_message = "base_branch must not be empty."
-  }
+variable "enable_pr_delivery" {
+  type        = bool
+  description = "Deliver each slice through `action.github_pr.upsert_pr` + `trap.github_pr.wait_merged` instead of chaining locally. When false, slices chain locally and `preserve.integration_branch` keeps the final branch."
+  default     = false
 }
 
-variable "sandbox_image" {
-  type        = string
-  description = "Container image used by both Go build/test and read-only QC audit containers."
-  default     = "golang:1.27"
-
-  validation {
-    condition     = length(trimspace(var.sandbox_image)) > 0
-    error_message = "sandbox_image must not be empty."
-  }
-}
-
-variable "work_model" {
-  type        = string
-  description = "Model used by the Copilot implementation worker."
-  default     = "claude-sonnet-4.5"
-
-  validation {
-    condition     = length(trimspace(var.work_model)) > 0
-    error_message = "work_model must not be empty."
-  }
-}
-
-variable "qc_model" {
-  type        = string
-  description = "Model used by the independent Antigravity read-only QC auditor."
-  default     = "gemini-2.5-pro"
-
-  validation {
-    condition     = length(trimspace(var.qc_model)) > 0
-    error_message = "qc_model must not be empty."
-  }
-}
-
-variable "slice_prompt" {
-  type        = string
-  description = "Task prompt describing the slice or feature to implement."
-
-  validation {
-    condition     = length(trimspace(var.slice_prompt)) > 0
-    error_message = "slice_prompt must not be empty."
-  }
-}
-
-variable "writable_paths" {
-  type        = list(string)
-  description = "Workspace-relative glob patterns writable by the implementation worker."
-  default     = ["internal/**", "cmd/**", "specs/**", "examples/**"]
-
-  validation {
-    condition     = length(var.writable_paths) > 0
-    error_message = "writable_paths must contain at least one path pattern."
-  }
+variable "review_pr" {
+  type        = bool
+  description = "Mount `trap.human.review_pr` after the pull request is opened or updated and before waiting for merge. Only meaningful when `enable_pr_delivery = true`."
+  default     = false
 }
 ```
 
 ### `outputs.sofa.hcl`
 
 ```hcl
-output "work_branch" {
-  description = "Managed Git branch containing the approved slice implementation."
-  value       = worker.implement_slice.work_branch
+output "final_commit_sha" {
+  description = "Final Git commit SHA produced by the last implemented slice."
+  value       = serialized_worker.implement_slices.commit_sha
 }
 
-output "commit_sha" {
-  description = "Final Git commit SHA produced by worker.implement_slice."
-  value       = worker.implement_slice.commit_sha
+output "final_branch" {
+  description = "Managed Git branch containing the final implemented slice."
+  value       = serialized_worker.implement_slices.work_branch
 }
 ```
 
