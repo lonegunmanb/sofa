@@ -1,11 +1,11 @@
 # 阶段六（Stage 6）开发总纲：分布式多维资源、GPU 感知调度、单节点共享长驻容器、算力面零信任隔离与并行 DAG 无极工作台
 
 > **面向开发与 QC Agent 的强制阅读说明**：
-> 阶段六包含 **26 个按序递进的超小粒度单职责微切片（`056`–`081`）**，所有设计分支已通过 `/grill-me`、分布式零信任安全补充及可交互原型验证冻结。为确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付，全阶段已被精细拆解为每个仅涉及单一包层或单一组件（约 2～6 个文件）的保姆级微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图（`072`–`079` 同时对照 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md) 与 [prototypes/run-dag-canvas-prototype.html](./prototypes/run-dag-canvas-prototype.html)）**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
+> 阶段六包含 **31 个按序递进的超小粒度单职责微切片（`056`–`081`，含 `056b`、`075b`–`075d`、`078a`/`078b`、`079b`）**，所有设计分支已通过 `/grill-me`、分布式零信任安全补充及可交互原型验证冻结。为确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付，全阶段已被精细拆解为每个仅涉及单一包层或单一组件（约 2～6 个文件）的保姆级微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图（`072`–`079b` 同时对照 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md) 与 [prototypes/run-dag-canvas-prototype.html](./prototypes/run-dag-canvas-prototype.html)）**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
 
 ---
 
-## 1. `/grill-me` 与零信任安全冻结的 14 条核心设计契约
+## 1. `/grill-me` 与零信任安全冻结的 15 条核心设计契约
 
 1. **内建多维资源账本 + 隔离移植 MPL-2.0 `wontonsched`（排除外部 Nomad 与 BUSL 依赖）**：
    - 不引入外部 Nomad 集群，不依赖 BUSL-1.1 许可证的 `hashicorp/nomad`；
@@ -17,8 +17,8 @@
    - 支持操作符：`=`、`!=`、`>`、`>=`、`<`、`<=`（支持数值及 `16g`/`24576m` 容量单位自动按字节比较）、`regexp`、`set_contains`、`version`、`is_set`、`is_not_set`。
 3. **未写 `resources` 时“记账有保底，显式才封顶”**：
    - 当 `sandbox` 未显式声明 `cpus` / `memory` 时，调度账本按默认保底值（**`500` 毫核 CPU、`1024 MiB` 内存**）扣减容量防止单机被塞爆，但容器启动参数**不加 `--cpus` / `--memory` 硬上限**（避免编译峰值触发 OOM Exit 137）；仅当 HCL 显式声明了 `cpus` 或 `memory` 时才同时在容器引擎侧施加硬限制。
-4. **废除 `qc.sandbox`，单节点单次 Epoch 共享唯一长驻容器**：
-   - 从 `qc` 块（及 `dynamic_worker` / `serialized_worker` 的 `qc` 对象）中彻底移除 `sandbox` 字段；
+4. **废除 `qc.sandbox` 与 `merge.target_branch`，单节点单次 Epoch 共享唯一长驻容器**：
+   - 从 `qc` 块（及 `dynamic_worker` / `serialized_worker` 的 `qc` 对象）中彻底移除 `sandbox` 字段；从 `merge` 块中彻底移除 `target_branch` 字段（`merge` 恒产出本 Run 独占托管分支 `sofa/work/<run_id>/<merge_key>`，同时废除旧 `ALREADY_MERGED_SHARED_BRANCH` `409` 重跑拦截）；
    - 单个 `worker` 节点在一次 `epoch` 内只拉起**唯一一个长驻节点容器**（一次性只读挂载 `worker.harness` 与 `qc.harness` 两侧插件与技能目录），`Work`、`Gatekeeper` 与 `QC` 全部通过 `exec` 串行进入同一容器执行，100% 保留 Go/Rust/Node/Python 编译缓存；
    - 每轮 `exec` 结束后自动清理残留后台子进程；容器模式下 `Gatekeeper` 与 `QC` 前后同样执行宿主机侧工作区 SHA-256 快照防篡改校验；
    - 单节点账本扣减总额恒等于 `sandbox.resources`（未填取保底）加上可选的 `container_nesting.resources`。
@@ -48,6 +48,10 @@
 14. **并行 DAG 无极缩放工作台、URL 节点深链与右侧双标签抽屉（方案 A）**：
     - `RunDetailView` 升级为全宽无极缩放混合变换画布（`DagCanvas.vue`：确定性 Sugiyama 分层防重叠布局、`> 6` 个已完成 `dynamic_worker` 子切片智能复合收拢、固定 `y + 44px` 防甩动贝塞尔连线、`18%`–`185%` 光标滚轮缩放、`< 46%` 语义 LOD、右下角鹰眼小地图、因果追光下 `RUNNING`/`WAITING_HUMAN`/`FAILED` 节点永不暗淡、以及按 `nodeAddr` 隔离的多卡片原地展开三栏终端）；
     - `router.ts` 双向绑定 `/runs/{run_id}?node={canonical_addr}` 深链平滑居中聚焦；工作台顶栏左侧整合紧凑 `Pause (Planned / Immediate) / Resume / Delete`，右侧配备 `Input Variables | Run Outputs` 双标签可折叠抽屉（详见 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md)）。
+15. **受管基线防 GC 锚点分支（`sofa/base`）与基于 Terraform HCL Override 的节点分叉演进（`sofa diverge`）**：
+    - `rerun`（纯原地重试，不改配置）与 `fork`（改顶层 `variable` 重编译从头跑新 Run）及 `diverge`（复用原 `.sofaplan`，从上游已就绪的指定节点派生自包含新 Run 并叠加节点级 HCL Override）三者职责严格正交；
+    - 节点首次锁定 `BaseSHA` 时同步在远端锚定 `sofa/base/<run>/<node>` 分支防外部 `source` rebase 后 Git GC；`diverge` 支持默认从初始 `BaseSHA` 重跑或 `--from-head` 继承节点最新提交，并将非重跑子图中已完成节点的制品、胜出轮次日志与分支指针完整克隆至新 `run_id`（删除原 Run 后新 Run 仍 100% 独立可用）；
+    - Override 遵循 Terraform Override Files 合并语义（CLI 默认 `merge` 且 `qc`/`retry` 按属性合并，Web UI 默认整块 `replace`），注入只读 `self.*` 原属性上下文（动态块敏感属性导出时以 `self.<attr>` 零明文占位），锁定 `upstream`/`depends_on`/`for_each`/`terminate_tool_id`/`artifact` 契约，Web UI 采用按需懒加载的 CodeMirror 6 + `codemirror-lang-hcl`（预置 CSS 变量 `dark/light` 双主题 `Compartment` 架构）。
 
 ---
 
@@ -56,6 +60,7 @@
 | 编号 | 设计文档 | 核心交付物（单切片严格控制在 4～6 个核心文件） | 前置依赖 |
 | :--- | :--- | :--- | :--- |
 | **056** | [056-remove-qc-sandbox-schema.md](./056-remove-qc-sandbox-schema.md) | 从 `worker.qc`（含列表对象解码）、`.sofaplan` 导出与契约文档中彻底移除 `qc.sandbox` | Stage 5（`055`） |
+| **056b** | [056b-remove-merge-target-branch.md](./056b-remove-merge-target-branch.md) | 从 `merge` HCL、`.sofaplan`、`MergeActor` 与 `RunActor` 中彻底移除 `target_branch` 及 `rerun` 共享分支 `409` 拦截 | `056` |
 | **057** | [057-shared-epoch-container-and-exec-runner.md](./057-shared-epoch-container-and-exec-runner.md) | 单节点 Epoch 共享唯一长驻容器、`exec` 串行驱动 `Work`/`Gatekeeper`/`QC`、残留进程清理与容器 QC 快照防篡改 | `056` |
 | **058** | [058-wontonsched-constraints-and-scoring.md](./058-wontonsched-constraints-and-scoring.md) | `internal/third_party/wontonsched`（MPL-2.0）：`CPUSet`、约束/偏好求值器、容量判定与 `BinPack`/`Spread`/GPU 软保护打分 | Stage 5（可与 `056`–`057` 独立演进） |
 | **059** | [059-wontonsched-device-accounter.md](./059-wontonsched-device-accounter.md) | `wontonsched` 设备账本 `DeviceAccounter`：物理卡/MIG 租约防重借、型号/显存过滤打分与坏卡过滤 | `058` |
@@ -75,10 +80,14 @@
 | **073** | [073-planner-scan-variable-schemas.md](./073-planner-scan-variable-schemas.md) | `internal/planner.ScanVariableSchemas` 顶层 `variable` 类型分类与敏感默认值零线索封锁 | `072` |
 | **074** | [074-config-actor-tiered-input-vars-store.md](./074-config-actor-tiered-input-vars-store.md) | `ConfigActor` 独立 `vars_store_v1` 三级输入变量存储、防降级守卫与只写遮盖保护 | Stage 5（`055`） |
 | **075** | [075-server-vars-and-run-fork-endpoints.md](./075-server-vars-and-run-fork-endpoints.md) | REST `/api/v1/vars`、`/api/v1/runs/{run_id}/vars`、`/fork` 离线重编译与 `068` 敏感变量日志脱敏联动 | `068`, `072`, `073`, `074` |
+| **075b** | [075b-base-branch-anchor-and-seeded-run-clone.md](./075b-base-branch-anchor-and-seeded-run-clone.md) | `git.KindBaseBranch`（`sofa/base/<run>/<node>` 防远端 GC）与 `RunActor` / `NodeActor` 自包含 `SeededNodes` 上游克隆 | `056b`, `075` |
+| **075c** | [075c-hcl-block-override-merger-and-self-eval.md](./075c-hcl-block-override-merger-and-self-eval.md) | `internal/diverge`：节点 HCL 导出/动态分片 `self.<attr>` 零明文逆向渲染、`hclwrite` Terraform `merge`/`replace` 引擎与契约守卫 | `056`, `056b` |
+| **075d** | [075d-server-and-cli-diverge-workflow.md](./075d-server-and-cli-diverge-workflow.md) | REST `/nodes/{node_id}/hcl` 与 `/diverge`、`RunActor` 覆盖派发（联动 `061`/`068`）及 `sofa diverge` CLI | `061`, `068`, `075b`, `075c` |
 | **076** | [076-webui-router-deeplink-and-dag-layout-engine.md](./076-webui-router-deeplink-and-dag-layout-engine.md) | 前端 `router.ts` `?node=` 深链双向同步与纯函数分层防重叠布局引擎 `dagLayout.ts` | Stage 5（`055`） |
 | **077** | [077-webui-dag-infinite-canvas-and-minimap.md](./077-webui-dag-infinite-canvas-and-minimap.md) | `DagCanvas.vue` 无极缩放平移画布、SVG 贝塞尔有向边、语义 LOD、鹰眼图与因果追光 | `076` |
 | **078a** | [078a-webui-log-table-and-node-inline-panel.md](./078a-webui-log-table-and-node-inline-panel.md) | `LogTable.vue` 可调列宽防折行日志表（替代过时 `071`）与 `NodeInlinePanel.vue` 图内三栏终端 | `077` |
 | **078b** | [078b-webui-run-workspace-and-active-beacons.md](./078b-webui-run-workspace-and-active-beacons.md) | `App.vue` 全宽工作台、`RunDetailView.vue` 方案 A 顶栏/活跃信标、`?node=` 深链聚焦接入 | `077`, `078a` |
 | **079** | [079-webui-vars-outputs-drawer-and-fork-flow.md](./079-webui-vars-outputs-drawer-and-fork-flow.md) | `RunSideDrawer.vue` 右侧 `Input Variables \| Run Outputs` 双标签抽屉、零线索遮盖与一键 `fork` 闭环 | `075`, `078b` |
+| **079b** | [079b-webui-node-diverge-hcl-editor-modal.md](./079b-webui-node-diverge-hcl-editor-modal.md) | `NodeDivergeModal.vue` 懒加载 CodeMirror 6（`codemirror-lang-hcl` + CSS 变量 `dark/light` 主题层 + 自动补全 + `422` 标红）与血缘徽标 | `075d`, `078a`, `078b`, `079` |
 | **080** | [080-decision-card-widget-html-and-structured-questions.md](./080-decision-card-widget-html-and-structured-questions.md) | `sofa_request_decision` 与 `DecisionCard` 新增内联 HTML 概念图 `widget_html` 及多选/多题表单后端协议 | Stage 5（`055`） |
 | **081** | [081-decision-card-widget-html-and-structured-questions-webui.md](./081-decision-card-widget-html-and-structured-questions-webui.md) | `DecisionCardItem.vue` 默认内联零凭证沙盒概念图渲染与多选复选框/多题分组提交控件 | `080` |

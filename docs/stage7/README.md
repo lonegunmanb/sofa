@@ -29,7 +29,7 @@
    - 群内任意成员点击卡片按钮或 `@bot` 发送指令/自然语言请求时，门卫必须逐次核验**点击者本人的 `(platform, tenant_id, immutable_user_id)`** 已完成个人绑定且具备目标 `Namespace` 所需角色（`operator` / `viewer`）；
    - 群聊中未显式 `@bot` 的日常对话（除已绑定 `operator` 直接引用回复机器人发出的待审 `DecisionCard` 外）一律在门卫入口直接丢弃。
 6. **确定性控制流与不可信文本流物理隔离 + 自然语言管家统一转发口**：
-   - 卡片按钮点击与 `/pause`、`/resume`、`/rerun`、`/fork` 等斜杠指令验权后直接映射为 `RunActor` / `NodeActor` / `Server` 强类型 Go 调用，全程零 LLM 介入；
+   - 卡片按钮点击与 `/pause`、`/resume`、`/rerun`、`/fork`、`/diverge` 等斜杠指令验权后直接映射为 `RunActor` / `NodeActor` / `Server` 强类型 Go 调用，全程零 LLM 介入；
    - 运行中节点插话（`/interject` 或子线程回复）写入 `NodeActor` 日记时强制携带操作员备注名与不可信用户输入围栏，绝不拼接为系统 Prompt；
    - 非 `/` 开头且非引用回复待审卡的已授权对话封装为带能力边界 `CallerIdentity{BindingID, Principal, Role, AllowedNamespaces}` 的 `ButlerTurnRequest`，统一转发至与 Web UI 共用的 `ButlerService.HandleTurn` 接口。
 7. **IM 通道能力天花板（Capability Ceiling）与 `068` 全链路出口脱敏**：

@@ -7,10 +7,10 @@
    - **陌生流量 100% 静默**：未绑定私聊/群聊若非合法 `/bind` 或 `@bot /bind-group`，静默丢弃并累加本地限流计数，**零任何出站回复**；
    - **群聊强制 `@bot` 门禁与“认人不认群”**：群内普通聊天无 `@bot` 直接丢弃（唯一例外：已绑定且具目标 `Namespace` `operator` 权限的操作员直接引用回复一张未结案的 `DecisionCard`）；群内点按钮或发指令每次均核验**点击者本人**的个人绑定角色与 `Namespace` 权限；
    - **四类 `DecisionCard` 按钮点击与引用回复录入**：覆盖 `trap_human`（含 `(CommitSHA, ArtifactIDs)` 指纹比对与 `require_feedback` 必填引导/引用提交）、`trap_pr_closed`、`request_decision`（含 `080` Web 表单提示保护）与 `pause_for_human`，完成后同步刷新该卡全部 `Deliveries` 原位锁死；
-   - **确定性斜杠指令集**：`/bind`、`/bind-group`、`/whoami`、`/runs`、`/status`、`/pause`、`/resume`、`/rerun`、`/interject`、`/fork`（**硬拦截任何命中 `sensitive = true` 的变量覆盖**）；
+   - **确定性斜杠指令集**：`/bind`、`/bind-group`、`/whoami`、`/runs`、`/status`、`/pause`、`/resume`、`/rerun`、`/interject`、`/fork`（**硬拦截任何命中 `sensitive = true` 的变量覆盖**）、`/diverge`（支持 `/diverge <run_id> <node_addr> [--from-head] [inline_hcl]`，严格遵守 IM 能力天花板：禁止传入临时 Secret，且同样受 `--allow-host-sandbox` 门禁约束）；
    - **自然语言管家转发口**：非指令自由对话携带受限 `CallerIdentity` 转发至 `ButlerService.HandleTurn`，所有外发文本统一经 `internal/redact.Redactor` 清洗。
 
-**前置依赖**：`068`（`internal/redact`）、`075`（`fork` 与敏感变量契约）、`080`（扩展 `DecisionCard`）、`082`、`083`。
+**前置依赖**：`068`（`internal/redact`）、`075`（`fork` 与敏感变量契约）、`075d`（`diverge` 契约）、`080`（扩展 `DecisionCard`）、`082`、`083`。
 
 ---
 
@@ -76,6 +76,7 @@ type ControlPlane interface {
     SubmitNodeDecision(ctx context.Context, runID, nodeAddr string, req node.SubmitDecisionReq) error
     GetSensitiveVarNames(ctx context.Context, runID string) (map[string]bool, error)
     ForkRun(ctx context.Context, runID string, rawStringOverrides map[string]string) (newRunID string, err error)
+    DivergeNode(ctx context.Context, runID, nodeAddr, baseMode, inlineHCL string) (newRunID string, err error)
     BuildRedactorForNamespace(ctx context.Context, namespace, runID string) (func(string) string, error)
 }
 ```
@@ -110,7 +111,8 @@ type ControlPlane interface {
      - `trap_human` / `trap_pr_closed`：支持 `<选项标签或ID>: <反馈正文>` 精确匹配选项，或当整张卡仅有一个 `RequireFeedback == true` 的打回选项时自动匹配该选项并填入 `AnswerText`！
 6. **斜杠指令与敏感 `/fork` 阻断 + 日记插话围栏**：
    - `/interject <run_id> <node_addr> [--wait] <text>`：组装不可信围栏文本 `"[IM Interjection from operator " + caller.Label + "]\n<untrusted_operator_message>\n" + text + "\n</untrusted_operator_message>"` 再送入 `InterjectNode`；
-   - `/fork <run_id> [k1=v1 ...]`：先调 `GetSensitiveVarNames(ctx, runID)`——**但凡任一覆盖键 `k` 属于 `sensitive = true`（无论在 HCL Schema 还是 `ConfigActor` `vars_store_v1` 中敏感），立即拒绝执行并返回安全警告**（提示切勿在聊天软件发送敏感值，请前往 `/runs/{run_id}` 右侧 `Input Variables` 抽屉修改）；同时禁止任何查看/修改 Secret 的指令。
+   - `/fork <run_id> [k1=v1 ...]`：先调 `GetSensitiveVarNames(ctx, runID)`——**但凡任一覆盖键 `k` 属于 `sensitive = true`（无论在 HCL Schema 还是 `ConfigActor` `vars_store_v1` 中敏感），立即拒绝执行并返回安全警告**（提示切勿在聊天软件发送敏感值，请前往 `/runs/{run_id}` 右侧 `Input Variables` 抽屉修改）；同时禁止任何查看/修改 Secret 的指令；
+   - `/diverge <run_id> <node_addr> [--from-head] [inline_hcl]`：校验目标 Run 所属 `Namespace` `operator` 权限后调用 `ControlPlane.DivergeNode`（固定走 `OverrideModeMerge`，零临时 Secret 入口，完整受服务端 `061` `--allow-host-sandbox` 与 `075c` 契约锁定守卫保护），成功后返回新 `run_id` 与 `/runs/{new_run_id}?node={node_addr}` 深链。
 7. **自然语言管家转发与全出口 `068` 脱敏**：
    - 群聊若 `!ev.IsBotMentioned` 直接静默返回；已授权私聊或群内 `@bot` 文本调用 `ButlerService.HandleTurn`（若未注入 `ButlerService`，友好提示当前未启用自然语言管家，可使用 `/runs`、`/status` 等指令）；
    - 所有经 `SendTextReply` 发出的报错或管家文本一律先通过 `BuildRedactorForNamespace` 清洗。

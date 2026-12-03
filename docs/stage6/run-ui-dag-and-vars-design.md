@@ -122,11 +122,17 @@
   3. 调用 `config.LoadDirectoryContext` + `planner.NewSofaConfig` + `Init` + `RunPlan` + `ExportPlan` + `plan.SaveArchive` 生成全新 `.sofaplan`（若类型不匹配、缺少必填变量或触发 `validation` 失败，直接返回 HTTP `422 Unprocessable Entity` 与清晰诊断信息）；
   4. 将新 `.sofaplan` 写入 `BlobStore`，为新 `run_id` 执行 `PreflightCheck`（**仅继承目标 `Namespace` 与 `Global` 的容器 `Env/Secret`，不隐式拷贝旧 `run_id` 的一次性临时 `Run` 级 `Env/Secret`**），调用 `Backend.StartRun` 启动新任务并返回 `{ run_id, namespace, status, plan_sha256 }`，前端路由自动跳转至 `/runs/{new_run_id}`。
 
+### 4.5 节点级分叉演进与 HCL Override 编辑器（`sofa diverge` & `NodeDivergeModal.vue`）
+
+* **正交分工**：`rerun` 保持纯原地重试（零改配，`Epoch++`）；`fork` 负责修改顶层 `variable` 重编译 `.sofaplan` 从头启动新 Run；`diverge` 直接复用原 Run 的 `.sofaplan`，从任意上游已 `SUCCEEDED` 的节点分叉创建自包含新 `run_id`（自动克隆非重跑子图中已完成节点的制品 Blob、胜出轮次 `.jsonl` 日志与新 Run `sofa/base` + `sofa/work` 分支指针，支持可选 `--from-head` 继承节点最新提交）。
+* **Terraform Override 规则 + `self.*` 原属性引用**：底层统一接收 HCL 块覆盖（CLI 默认 `merge` 模式且 `qc`/`retry` 按属性合并，Web UI 整块编辑默认 `replace` 模式），在求值上下文提供只读 `self.*`（动态子分片导出遇到 `SensitiveMark` 时以 `self.<attr>` 零明文占位），并锁定 `upstream`、`depends_on`、`for_each`、`terminate_tool_id` 与已声明 `artifact` 契约不可篡改。
+* **Web UI 体验**：在 `NodeInlinePanel.vue` 通过 `<Teleport to="body">` 弹出异步懒加载的 CodeMirror 6（`codemirror-lang-hcl`）编辑器模态框，内置基于 CSS 变量（`--cm-*`）与 `Compartment` 的 `dark / light` 双主题热切换底座、当前模块符号自动补全及 `422` 行列号诊断标红，提交成功后直跳 `/runs/{new_run_id}?node={node_addr}`。
+
 ---
 
-## 5. Stage 6 超小粒度保姆级微切片映射表（`072`–`079`）
+## 5. Stage 6 超小粒度保姆级微切片映射表（`072`–`079b`）
 
-为确保编码 Agent 在有限上下文内单次高成功率 TDD 交付，本规范严格按单一职责拆分为 **8 个微切片**（每片仅修改 2～4 个核心实现文件）：
+为确保编码 Agent 在有限上下文内单次高成功率 TDD 交付，本规范严格按单一职责拆分为 **12 个微切片**（每片仅修改 2～6 个核心实现文件）：
 
 | 编号 | 蓝图文档 | 核心职责与边界 | 前置依赖 |
 | :--- | :--- | :--- | :--- |
@@ -134,8 +140,12 @@
 | **073** | [073-planner-scan-variable-schemas.md](./073-planner-scan-variable-schemas.md) | `internal/planner.ScanVariableSchemas` 扫描顶层 `variable` 类型/说明/敏感元数据 | `072` |
 | **074** | [074-config-actor-tiered-input-vars-store.md](./074-config-actor-tiered-input-vars-store.md) | `ConfigActor` 独立 `vars_store_v1` 三级输入变量存储与敏感值只写保护 | Stage 5（`055`） |
 | **075** | [075-server-vars-and-run-fork-endpoints.md](./075-server-vars-and-run-fork-endpoints.md) | REST `/api/v1/vars`、`/api/v1/runs/{run_id}/vars`、`/fork` 重编译及 `068` 敏感变量日志脱敏联动 | `068`, `072`, `073`, `074` |
+| **075b** | [075b-base-branch-anchor-and-seeded-run-clone.md](./075b-base-branch-anchor-and-seeded-run-clone.md) | `sofa/base` 防远端 GC 锚点分支与 `RunActor` / `NodeActor` 自包含 `SeededNodes` 上游克隆 | `056b`, `075` |
+| **075c** | [075c-hcl-block-override-merger-and-self-eval.md](./075c-hcl-block-override-merger-and-self-eval.md) | `internal/diverge`：节点 HCL 导出/动态块 `self.<attr>` 零明文逆向渲染、Terraform `merge`/`replace` 引擎 | `056`, `056b` |
+| **075d** | [075d-server-and-cli-diverge-workflow.md](./075d-server-and-cli-diverge-workflow.md) | REST `/nodes/{node_id}/hcl` 与 `/diverge`、`RunActor` 覆盖派发及 `sofa diverge` CLI | `061`, `068`, `075b`, `075c` |
 | **076** | [076-webui-router-deeplink-and-dag-layout-engine.md](./076-webui-router-deeplink-and-dag-layout-engine.md) | `router.ts` `?node=` 双向深链同步与 `dagLayout.ts` 防重叠分层布局/复合折叠纯函数 | Stage 5（`055`） |
 | **077** | [077-webui-dag-infinite-canvas-and-minimap.md](./077-webui-dag-infinite-canvas-and-minimap.md) | `DagCanvas.vue` 无极缩放平移画布、SVG 贝塞尔边、LOD、鹰眼图与因果追光 | `076` |
 | **078a** | [078a-webui-log-table-and-node-inline-panel.md](./078a-webui-log-table-and-node-inline-panel.md) | `LogTable.vue` 可调列宽日志表（替代过时 `071`）与 `NodeInlinePanel.vue` 图内三栏终端 | `077` |
 | **078b** | [078b-webui-run-workspace-and-beacons.md](./078b-webui-run-workspace-and-beacons.md) | `App.vue` 全宽工作台、`RunDetailView.vue` 顶栏/活跃信标/深链聚焦与 `NodeInlinePanel` 接入 | `077`, `078a` |
 | **079** | [079-webui-vars-outputs-drawer-and-fork-flow.md](./079-webui-vars-outputs-drawer-and-fork-flow.md) | `RunSideDrawer.vue` 右侧 `Input Variables | Run Outputs` 双标签抽屉、零线索遮盖与一键 `fork` 闭环 | `075`, `078b` |
+| **079b** | [079b-webui-node-diverge-hcl-editor-modal.md](./079b-webui-node-diverge-hcl-editor-modal.md) | `NodeDivergeModal.vue` 懒加载 CodeMirror 6（`codemirror-lang-hcl` + CSS 变量双主题 + 自动补全）与血缘徽标 | `075d`, `078a`, `078b`, `079` |

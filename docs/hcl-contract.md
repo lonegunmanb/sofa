@@ -72,21 +72,10 @@ preserve "pre_merge" {
 - 显式 `url` 与 `upstream` 的仓库不一致时报 `preserve %q url %q must match upstream url %q`。
 - `branch` 字符串形态的 `branch_expr` 行为完全不变（Apply 期按原表达式重算）。
 
-字符串形态与 `merge.target_branch` 的保护配合如下（字面量与表达式均可，`branch` 形态要求 Root 模块恰好 1 个 `source`，或用 `url` 显式指定仓库）：
+字符串形态（字面量与表达式均可，`branch` 形态要求 Root 模块恰好 1 个 `source`，或用 `url` 显式指定仓库）示例如下：
 
 ```hcl
-merge "integrate" {
-  upstream      = worker.discover
-  target_branch = "main"
-  sources       = [worker.a, worker.b]
-}
-
-# 保护 `target_branch`：字面量形态仍然有效。
-preserve "main" {
-  branch = "main"
-}
-
-# 等价表达式形态：Apply 期按 `worker.review.work_branch` 重算。
+# 表达式形态：Apply 期按指定实例（如 dynamic_worker 展开实例）的 `work_branch` 重算。
 preserve "reviewed" {
   branch = worker.review.work_branch
 }
@@ -412,11 +401,11 @@ dynamic_worker "verify_notifications" {
 - 流式语义：每个候选完成即刻单独入队，绝不等待兄弟实例，也不等待仅出现在 `sources` 中的非 `upstream` 候选。
 - Plan 期拒绝：`null`、空列表 `[]`、裸字符串、字符串列表（`dynamic_worker.x.work_branches`、`[worker.a.work_branch]`）→ `merge %q sources must reference worker, dynamic_worker, or merge blocks directly, not branch strings`。
 - 仓库一致性：`upstream` 与任一已知 `sources` 元素的 `.url` 不同 → `merge %q references multiple distinct source repositories`；`upstream` 内部冲突仍沿用既有 `merge %q upstream references multiple distinct source repositories`。
+- 独占集成分支契约（自 Stage 6 分片 `056b` 起）：`merge` 固定产出本 Run 独占的受管集成分支 `sofa/work/<run_id>/<merge_key>`（通过 `.work_branch` 暴露），**不接受 `target_branch` 属性**（声明时报 `unsupported argument "target_branch" in merge block`）；向外部共享主干交付统一通过 `after = [action.github_pr...]` 或 `preserve` 保护分支完成。
 
 ```hcl
 merge "integrate" {
   upstream       = worker.discover
-  target_branch  = null # 可选：省略时创建本 Run 独占的受管 work_branch；指定时合入对应目标分支
   sources        = dynamic_worker.verify_notifications # 单个 dynamic_worker 块引用
   # sources      = [worker.a, worker.b, merge.pre]     # 混合块引用列表（按声明顺序展开）
   strategy       = "rebase"
@@ -568,7 +557,7 @@ worker "w" {
 # but action.github_pr.open is declared later at position 1; action.github_pr.open must appear before position 0
 ```
 
-**Plan 期规则二：`after` 之外禁止读取 `action` / `trap` 运行时输出**。同一模块内除 `action` 与 `trap` 块之外的任何块（`worker.prompt` / `worker.system_prompt`、`merge.target_branch`、`output` / `local` / `variable`、嵌套 `qc.criteria`、`dynamic_worker` 元素中 `after` 以外的成员等），凡出现 `action.<type>.<name>.<attr>`、`trap.<type>.<name>.<attr>` 或对应 `[<key>]` 索引形态的读取，一律在 Plan 期失败；`after` 列表内的裸块引用永远合法。`action` 块与 `trap` 块自身内部读取同链前序输出由规则一处理。精确文案：
+**Plan 期规则二：`after` 之外禁止读取 `action` / `trap` 运行时输出**。同一模块内除 `action` 与 `trap` 块之外的任何块（`worker.prompt` / `worker.system_prompt`、`output` / `local` / `variable`、嵌套 `qc.criteria`、`dynamic_worker` 元素中 `after` 以外的成员等），凡出现 `action.<type>.<name>.<attr>`、`trap.<type>.<name>.<attr>` 或对应 `[<key>]` 索引形态的读取，一律在 Plan 期失败；`after` 列表内的裸块引用永远合法。`action` 块与 `trap` 块自身内部读取同链前序输出由规则一处理。精确文案：
 
 ```
 %s %s reads %s output outside after; %s runtime outputs may only be read by %s listed later in the same after list

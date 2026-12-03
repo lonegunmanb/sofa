@@ -17,7 +17,7 @@
 ```mermaid
 flowchart TB
     API["API Server (REST + WebSocket)"] -->|"提交 .sofaplan / 查询列表"| GLOBAL_OP["OperatorActor('global')"]
-    API -->|"暂停 / resume / rerun / 删除 / 插话 / 决策"| RUN_ACT["RunActor(run_id)"]
+    API -->|"暂停 / resume / rerun / fork / diverge / 删除 / 插话 / 决策"| RUN_ACT["RunActor(run_id)"]
     GLOBAL_OP -->|"登记与恢复活跃 Run"| RUN_ACT
     RUN_ACT -->|"派发静态或动态展开的子任务"| NODE_ACT["NodeActor(run_id/node_addr)"]
     RUN_ACT -->|"流式持久入队"| MERGE_ACT["MergeActor(hash(repo_url, target_branch))"]
@@ -120,10 +120,12 @@ CLI、Vue 3 看板与外部系统（如 `The Machine`）共用同一套 API：
   - `GET /api/v1/runs` / `GET /api/v1/runs/{run_id}`：查询任务列表、DAG 拓扑状态、分支与输出。
   - `POST /api/v1/runs/{run_id}/pause`：支持 `mode = "planned"`（当前运行中工序继续，不派发新节点）与 `mode = "immediate"`（递增在途节点 `epoch` 立即停止容器并舍弃未保存进度）。
   - `POST /api/v1/runs/{run_id}/resume`：解除手动暂停，或让报错/中断节点从最近完整检查点继续。
-  - `DELETE /api/v1/runs/{run_id}`：停止并隔离残留执行，按登记账本清理本 Run 创建的中间 Git 分支与临时 Artifacts（保留 `source` 与 `preserve` 匹配分支）。
-- **节点操作、日记插话与人工决策**：
+  - `POST /api/v1/runs/{run_id}/fork`：基于原 `.sofaplan` 源码包与合并后的三级 `Input Variables` 离线重编译生成新 `.sofaplan` 并从头拉起全新 `run_id`。
+  - `DELETE /api/v1/runs/{run_id}`：停止并隔离残留执行，按登记账本清理本 Run 创建的中间 Git 分支（`sofa/base/*`、`sofa/work/*`、`sofa/ckpt/*`）与临时 Artifacts（保留 `source` 与 `preserve` 匹配分支）。
+- **节点操作、分叉演进（`diverge`）、日记插话与人工决策**：
   - `GET /api/v1/runs/{run_id}/nodes/{node_id}`：获取节点轮次历史、检查点列表、结构化日记、分级日志与产物列表。
-  - `POST /api/v1/runs/{run_id}/nodes/{node_id}/rerun`：推倒当前节点进度从其 `upstream` 基线从头重跑（递增自身及本 Run 内所有传递下游节点 `epoch` 级联作废待重跑；若该节点产物已合入跨 Run 共享目标分支则返回 `409 Conflict` 拒绝重跑）。
+  - `POST /api/v1/runs/{run_id}/nodes/{node_id}/rerun`：不改动任何配置，推倒当前节点进度从其锁定的 `BaseSHA`（受 `sofa/base/<run>/<node>` 分支防 GC 保护）从头原地重试（递增自身及本 Run 内所有传递下游节点 `epoch` / `merge_epoch` 级联作废待重跑）。
+  - `GET /api/v1/runs/{run_id}/nodes/{node_id}/hcl` / `POST /api/v1/runs/{run_id}/nodes/{node_id}/diverge`：导出节点可编辑 HCL 块（动态分片敏感字段以 `self.<attr>` 零明文占位），或从上游已就绪的指定节点派生全新自包含 `run_id`——自动克隆非重跑子图中已完成节点的制品、日志与新 Run 分支指针，支持可选 `--from-head` 继承该节点最新提交，并按 Terraform Override 规则（`merge` / `replace` 模式 + `self.*` 原属性引用）叠加节点级 HCL 覆盖。
   - `POST /api/v1/runs/{run_id}/nodes/{node_id}/diary-messages`：人类向当前工序日记写入插话（可选 `wait_for_confirmation = true`）。
   - `GET /api/v1/decisions` / `POST /api/v1/decisions/{decision_id}/respond`：查询待处理人工决策卡片并提交决定（选项、自定义答案、追问或要求补充探索；先持久化保存回答再通知 Actor 推进；若 Run 处于手动暂停态，提交回答不自动解除暂停）。
   - `GET /api/v1/runs/{run_id}/artifacts/{artifact_id}/content`：只读读取产物内容。
