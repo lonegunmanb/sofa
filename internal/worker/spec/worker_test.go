@@ -265,12 +265,6 @@ func TestP02StrictScalarTypesNullabilityKnownnessAndWholeIntegers(t *testing.T) 
 }`, validWorkerAttrs()),
 		},
 		{
-			name: "human_approval cannot be number",
-			hcl: fmt.Sprintf(`worker "w" { %s
-  human_approval = 99
-}`, validWorkerAttrs()),
-		},
-		{
 			name: "checkpoint_every_rounds cannot be string",
 			hcl: fmt.Sprintf(`worker "w" { %s
   checkpoint_every_rounds = "five"
@@ -395,7 +389,6 @@ func TestP02StrictScalarTypesNullabilityKnownnessAndWholeIntegers(t *testing.T) 
   prompt                  = null
   permission              = null
   timeout                 = null
-  human_approval          = null
   checkpoint_every_rounds = null
   max_protocol_attempts   = null
 }`
@@ -2260,4 +2253,34 @@ dynamic_worker "implement" {
 	elem := after.Index(cty.NumberIntVal(0))
 	require.Equal(t, "trap", elem.GetAttr("kind").AsString())
 	require.Equal(t, "trap.human.approval", elem.GetAttr("address").AsString())
+}
+
+func TestWorkerBlockRejectsRemovedHumanApproval(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream       = source.repo
+  sandbox        = sandbox.go_env
+  harness        = harness.local
+  model          = "gpt-5"
+  system_prompt  = "sys"
+  human_approval = "required"
+}`, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `unsupported argument "human_approval" in worker block`)
+}
+
+func TestFallbackRejectsRemovedHumanReturnedUpstreamTrigger(t *testing.T) {
+	_, err := decodeWorkerHCL(t, `worker "w" {
+  upstream       = source.repo
+  sandbox        = sandbox.go_env
+  harness        = harness.local
+  model          = "gpt-5"
+  system_prompt  = "sys"
+
+  fallback "again" {
+    on     = ["human_returned_upstream"]
+    target = worker.w
+  }
+}`, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `has invalid trigger "human_returned_upstream"`)
 }

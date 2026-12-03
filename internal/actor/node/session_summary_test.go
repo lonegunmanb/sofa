@@ -36,7 +36,6 @@ func TestGetState_WorkerSessionConfiguredWithoutQC(t *testing.T) {
 
 	req := baseStartReq(runID, nodeAddr)
 	req.Worker = workerspec.Config{
-		HumanApproval:   "optional",
 		Model:           "gpt-5",
 		Profile:         "work-profile",
 		ReasoningEffort: "high",
@@ -68,7 +67,6 @@ func TestGetState_QCSessionInheritsAndOverrides(t *testing.T) {
 
 	req := baseStartReq(runID, nodeAddr)
 	req.Worker = workerspec.Config{
-		HumanApproval:   "optional",
 		Model:           "gpt-5",
 		Profile:         "work-profile",
 		ReasoningEffort: "high",
@@ -108,7 +106,6 @@ func TestGetState_QCSessionExplicitNullProviderClearsInheritance(t *testing.T) {
 
 	req := baseStartReq(runID, nodeAddr)
 	req.Worker = workerspec.Config{
-		HumanApproval: "optional",
 		Model:         "gpt-5",
 		ModelProvider: refVal("model_provider", "openai"),
 		Harness:       refVal("harness", "copilot"),
@@ -141,7 +138,6 @@ func TestGetState_WorkerBlockReferenceEdgeCases(t *testing.T) {
 
 	req := baseStartReq(runID, nodeAddr)
 	req.Worker = workerspec.Config{
-		HumanApproval: "optional",
 		Model:         "gpt-5",
 		ModelProvider: cty.NullVal(cty.EmptyObject),
 		Harness:       cty.StringVal("harness.copilot"),

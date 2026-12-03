@@ -72,7 +72,6 @@ type Config struct {
 	SystemPrompt        cty.Value
 	Prompt              cty.Value
 	WritablePaths       []string
-	HumanApproval       string
 	CheckpointRounds    int
 	CheckpointToolCalls int
 	CheckpointInterval  time.Duration
@@ -160,7 +159,6 @@ var (
 		"system_prompt":               {},
 		"prompt":                      {},
 		"writable_paths":              {},
-		"human_approval":              {},
 		"checkpoint_every_rounds":     {},
 		"checkpoint_every_tool_calls": {},
 		"checkpoint_interval":         {},
@@ -988,17 +986,6 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 		if err := validateWorkspaceRelativePath(candidate, "writable_paths entry", true); err != nil {
 			return err
 		}
-	}
-
-	if approval, set, err := optionalKnownString(block, ctx, "human_approval", scope); err != nil {
-		return err
-	} else if set {
-		if approval != "optional" && approval != "required" && approval != "disabled" {
-			return fail("%s human_approval must be optional, required, or disabled", scope)
-		}
-		w.planned.HumanApproval = approval
-	} else {
-		w.planned.HumanApproval = "optional"
 	}
 
 	if w.planned.CheckpointRounds, err = optionalWholeInt(block, ctx, "checkpoint_every_rounds", DefaultCheckpointRounds, scope); err != nil {

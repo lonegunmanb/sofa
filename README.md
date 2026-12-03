@@ -177,7 +177,7 @@ dynamic_worker "verify_notifications" {
 
 ## 完整的 Copilot + Antigravity 自举示例
 
-仓库在 [`examples/copilot-agy-self-host`](./examples/copilot-agy-self-host) 提供了一套可编译的完整自举流程：Copilot 实现切片、确定性 gatekeeper 检查、独立只读 Antigravity QC，以及人工批准门禁。
+仓库在 [`examples/copilot-agy-self-host`](./examples/copilot-agy-self-host) 提供了一套可编译的完整自举流程：Copilot 实现切片、确定性 gatekeeper 检查、独立只读 Antigravity QC；人工评审如需保留则表达为 `after = [trap.human.<name>]` 的 trap 门禁。
 
 ### `main.sofa.hcl`
 
@@ -216,7 +216,6 @@ worker "implement_slice" {
   harness        = harness.copilot
   model          = var.work_model
   writable_paths = var.writable_paths
-  human_approval = var.human_approval
 
   system_prompt = <<-EOT
     You are implementing a sofa engineering slice inside a sandboxed container.
@@ -336,17 +335,6 @@ variable "writable_paths" {
   validation {
     condition     = length(var.writable_paths) > 0
     error_message = "writable_paths must contain at least one path pattern."
-  }
-}
-
-variable "human_approval" {
-  type        = string
-  description = "Human approval gate policy after gatekeeper and QC pass (required or optional)."
-  default     = "required"
-
-  validation {
-    condition     = contains(["required", "optional"], var.human_approval)
-    error_message = "human_approval must be \"required\" or \"optional\"."
   }
 }
 ```

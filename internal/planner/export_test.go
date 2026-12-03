@@ -1103,3 +1103,70 @@ func mustInt(t *testing.T, val cty.Value) int64 {
 	require.Equal(t, big.Exact, acc)
 	return out
 }
+
+func TestExportPlanOmitsRemovedHumanApprovalAttribute(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeExportHCL(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "impl" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Implement."
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = [worker.impl]
+  strategy = "rebase"
+}
+`)
+
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{
+		Context:   context.Background(),
+		Directory: rootDir,
+	})
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	require.NoError(t, cfg.RunPlan())
+
+	exported, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+
+	assertNoHumanApprovalAttr := func(t *testing.T, nodes []plan.NodeSpec) {
+		t.Helper()
+		seen := map[string]bool{}
+		for _, node := range nodes {
+			switch node.Address {
+			case "worker.impl", "merge.integrate":
+				require.False(t, node.Config.Type().HasAttribute("human_approval"),
+					"%s must not export the removed human_approval attribute", node.Address)
+				seen[node.Address] = true
+			}
+		}
+		require.True(t, seen["worker.impl"], "worker.impl missing from plan")
+		require.True(t, seen["merge.integrate"], "merge.integrate missing from plan")
+	}
+	assertNoHumanApprovalAttr(t, exported.Nodes())
+
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+	assertNoHumanApprovalAttr(t, restored.Nodes())
+}

@@ -145,7 +145,6 @@ func TestWorkerRunnerWithExternalAgyPluginPodmanIntegration(t *testing.T) {
 			SystemPrompt:  cty.StringVal("work"),
 			Prompt:        cty.StringVal("Implement feature"),
 			WritablePaths: []string{"allowed/**"},
-			HumanApproval: "optional",
 			Artifacts: map[string]workerspec.Artifact{
 				"report": {Name: "report", Type: "file", Path: "report.json", Description: "report", Required: true, NonEmpty: true},
 			},

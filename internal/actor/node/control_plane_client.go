@@ -259,51 +259,6 @@ func (c *RemoteNodeControlPlane) LoadQCLedgerSnapshot(ctx context.Context) ([]by
 	return append([]byte(nil), resp.Snapshot...), nil
 }
 
-// SavePendingPublication persists version-bound pending publication metadata under strict epoch fencing.
-func (c *RemoteNodeControlPlane) SavePendingPublication(ctx context.Context, epoch uint64, pending *runner.PendingPublication) error {
-	if err := checkCtx(ctx); err != nil {
-		return err
-	}
-	resp, err := c.stub.SavePendingPublication(ensureCtx(ctx), &SavePendingPublicationReq{
-		Epoch:   epoch,
-		Pending: clonePendingPublication(pending),
-	})
-	if err != nil {
-		return err
-	}
-	return decodeFencedResp(resp)
-}
-
-// LoadPendingPublication loads any persisted PendingPublication.
-func (c *RemoteNodeControlPlane) LoadPendingPublication(ctx context.Context) (*runner.PendingPublication, error) {
-	if err := checkCtx(ctx); err != nil {
-		return nil, err
-	}
-	resp, err := c.stub.LoadPendingPublication(ensureCtx(ctx), &LoadPendingPublicationReq{})
-	if err != nil {
-		return nil, err
-	}
-	if resp == nil {
-		return nil, nil
-	}
-	return clonePendingPublication(resp.Pending), nil
-}
-
-// GetApproval loads the persisted ApprovalRecord, if any.
-func (c *RemoteNodeControlPlane) GetApproval(ctx context.Context) (*runner.ApprovalRecord, error) {
-	if err := checkCtx(ctx); err != nil {
-		return nil, err
-	}
-	resp, err := c.stub.GetApproval(ensureCtx(ctx), &GetApprovalReq{})
-	if err != nil {
-		return nil, err
-	}
-	if resp == nil {
-		return nil, nil
-	}
-	return cloneApprovalRecord(resp.Approval), nil
-}
-
 func decodeFencedResp(resp *EpochFencedResp) error {
 	if resp == nil {
 		return errors.New("node: nil actor response")

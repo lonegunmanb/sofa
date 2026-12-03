@@ -192,7 +192,6 @@ merge "integrate" {
 	require.Nil(t, cfg.TargetBranch)
 	require.Equal(t, "rebase", cfg.Strategy)
 	require.Equal(t, 2, cfg.MaxReworks)
-	require.Equal(t, "optional", cfg.HumanApproval)
 	require.True(t, cfg.Sandbox.IsNull())
 
 	val := m.Value()
@@ -216,7 +215,6 @@ merge "integrate" {
   sources        = %s
   strategy       = "rebase"
   max_reworks    = 0
-  human_approval = "required"
   sandbox        = sandbox.go_env
 
   gatekeeper "regression" {
@@ -231,7 +229,6 @@ merge "integrate" {
 			require.NotNil(t, c2.TargetBranch)
 			require.Equal(t, "release/v1", *c2.TargetBranch)
 			require.Equal(t, 0, c2.MaxReworks)
-			require.Equal(t, "required", c2.HumanApproval)
 			require.Len(t, c2.Gatekeepers, 1)
 
 			// Deep copy isolation.
@@ -397,6 +394,17 @@ merge "integrate" {
 	m3, err := decodeMergeHCL(t, srcTargetRelease, nil, unprotectedReg)
 	require.NoError(t, err)
 	require.NoError(t, m3.ExecuteDuringPlan())
+}
+
+func TestMergeBlockRejectsRemovedHumanApproval(t *testing.T) {
+	_, err := decodeMergeHCL(t, `
+merge "integrate" {
+  upstream       = source.repo
+  sources        = [worker.a]
+  human_approval = "required"
+}`, nil, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `unsupported argument "human_approval" in merge block`)
 }
 
 func TestMergeUpstreamRejectsLegacyBasedSource(t *testing.T) {

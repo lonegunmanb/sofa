@@ -902,3 +902,17 @@ dynamic_worker "implement" {
 	_, err := decodeDynamicWorkerHCL(t, src, testActionRefVariables())
 	require.ErrorContains(t, err, `worker "impl" after element 0 must be an action block reference (missing kind)`)
 }
+
+func TestDecodeWorkerObjectRejectsRemovedHumanApproval(t *testing.T) {
+	src := fmt.Sprintf(`
+dynamic_worker "implement" {
+  workers = [
+    %s,
+  ]
+}
+`, workerElement("impl", `human_approval = "required"`))
+
+	_, err := decodeDynamicWorkerHCL(t, src, nil)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), `unsupported argument "human_approval"`)
+}

@@ -475,7 +475,6 @@ func TestNodeActorAndRemoteControlPlane_RealDaprPauseAndCrossEpochResume(t *test
 			SystemPrompt:  cty.StringVal("sys"),
 			Prompt:        cty.StringVal("do work"),
 			WritablePaths: []string{"allowed/**"},
-			HumanApproval: "optional",
 		},
 	})
 	require.NoError(t, err)

@@ -48,32 +48,6 @@ const (
 	StatusFailed            OutcomeStatus = "failed"
 )
 
-// ApprovalTarget identifies the exact commit SHA and artifact IDs awaiting human_approval = "required".
-type ApprovalTarget struct {
-	CommitSHA   string                       `json:"commit_sha"`
-	ArtifactIDs []string                     `json:"artifact_ids,omitempty"`
-	Artifacts   []artifact.PublishedArtifact `json:"artifacts,omitempty"`
-	ResultJSON  json.RawMessage              `json:"result_json,omitempty"`
-}
-
-// ApprovalRecord captures a recorded human approval or upstream return decision.
-type ApprovalRecord struct {
-	Approved         bool     `json:"approved"`
-	ReturnedUpstream bool     `json:"returned_upstream"`
-	ReturnFallback   string   `json:"return_fallback,omitempty"`
-	CommitSHA        string   `json:"commit_sha"`
-	ArtifactIDs      []string `json:"artifact_ids,omitempty"`
-}
-
-// PendingPublication persists verified publication state across human_approval pauses and epoch recoveries.
-type PendingPublication struct {
-	CommitSHA   string                       `json:"commit_sha"`
-	BaseSHA     string                       `json:"base_sha,omitempty"`
-	ArtifactIDs []string                     `json:"artifact_ids,omitempty"`
-	Artifacts   []artifact.PublishedArtifact `json:"artifacts,omitempty"`
-	ResultJSON  json.RawMessage              `json:"result_json,omitempty"`
-}
-
 // NodeOutcome captures the full structured result of executing a single worker node.
 type NodeOutcome struct {
 	Status            OutcomeStatus                `json:"status"`
@@ -87,7 +61,6 @@ type NodeOutcome struct {
 	FallbackArtifacts []artifact.PublishedArtifact `json:"fallback_artifacts,omitempty"`
 	DecisionRequest   *session.DecisionRequest     `json:"decision_request,omitempty"`
 	PauseReason       string                       `json:"pause_reason,omitempty"`
-	PendingApproval   *ApprovalTarget              `json:"pending_approval,omitempty"`
 	FailureReason     string                       `json:"failure_reason,omitempty"`
 }
 
@@ -98,9 +71,6 @@ type NodeControlPlane interface {
 	HasPendingInterjections(ctx context.Context) (bool, error)
 	SaveQCLedgerSnapshot(ctx context.Context, epoch uint64, snapshot []byte) error
 	LoadQCLedgerSnapshot(ctx context.Context) ([]byte, error)
-	SavePendingPublication(ctx context.Context, epoch uint64, pending *PendingPublication) error
-	LoadPendingPublication(ctx context.Context) (*PendingPublication, error)
-	GetApproval(ctx context.Context) (*ApprovalRecord, error)
 	RegisterWorkBranch(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) error
 }
 
@@ -356,8 +326,6 @@ type registeredWorkBranchEntry struct {
 type persistedControlPlaneState struct {
 	Interjections          []session.HumanInterjection          `json:"interjections,omitempty"`
 	QCLedgerSnapshot       []byte                               `json:"qc_ledger_snapshot,omitempty"`
-	PendingPublication     *PendingPublication                  `json:"pending_publication,omitempty"`
-	Approval               *ApprovalRecord                      `json:"approval,omitempty"`
 	RegisteredWorkBranches map[string]registeredWorkBranchEntry `json:"registered_work_branches,omitempty"`
 }
 
@@ -372,8 +340,6 @@ type LocalNodeControlPlane struct {
 	statePath              string
 	interjections          []session.HumanInterjection
 	qcLedgerSnapshot       []byte
-	pendingPublication     *PendingPublication
-	approval               *ApprovalRecord
 	registeredWorkBranches map[string]registeredWorkBranchEntry
 }
 
@@ -423,8 +389,6 @@ func NewLocalNodeControlPlane(opts LocalNodeControlPlaneOptions) (*LocalNodeCont
 			}
 			cp.interjections = append([]session.HumanInterjection(nil), loaded.Interjections...)
 			cp.qcLedgerSnapshot = append([]byte(nil), loaded.QCLedgerSnapshot...)
-			cp.pendingPublication = clonePendingPublication(loaded.PendingPublication)
-			cp.approval = cloneApprovalRecord(loaded.Approval)
 			if loaded.RegisteredWorkBranches != nil {
 				cp.registeredWorkBranches = loaded.RegisteredWorkBranches
 			}
@@ -444,48 +408,11 @@ func (c *LocalNodeControlPlane) EnqueueInterjection(item session.HumanInterjecti
 	if err := c.persistLocked(persistedControlPlaneState{
 		Interjections:          next,
 		QCLedgerSnapshot:       c.qcLedgerSnapshot,
-		PendingPublication:     c.pendingPublication,
-		Approval:               c.approval,
 		RegisteredWorkBranches: c.registeredWorkBranches,
 	}); err != nil {
 		return err
 	}
 	c.interjections = next
-	return nil
-}
-
-// SetApproval stores an operator approval or upstream return decision.
-func (c *LocalNodeControlPlane) SetApproval(rec ApprovalRecord) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	cp := cloneApprovalRecord(&rec)
-	if err := c.persistLocked(persistedControlPlaneState{
-		Interjections:          c.interjections,
-		QCLedgerSnapshot:       c.qcLedgerSnapshot,
-		PendingPublication:     c.pendingPublication,
-		Approval:               cp,
-		RegisteredWorkBranches: c.registeredWorkBranches,
-	}); err != nil {
-		return err
-	}
-	c.approval = cp
-	return nil
-}
-
-// ClearApproval clears any stored operator approval decision.
-func (c *LocalNodeControlPlane) ClearApproval() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if err := c.persistLocked(persistedControlPlaneState{
-		Interjections:          c.interjections,
-		QCLedgerSnapshot:       c.qcLedgerSnapshot,
-		PendingPublication:     c.pendingPublication,
-		Approval:               nil,
-		RegisteredWorkBranches: c.registeredWorkBranches,
-	}); err != nil {
-		return err
-	}
-	c.approval = nil
 	return nil
 }
 
@@ -503,8 +430,6 @@ func (c *LocalNodeControlPlane) DrainInterjections(ctx context.Context) ([]sessi
 	if err := c.persistLocked(persistedControlPlaneState{
 		Interjections:          nil,
 		QCLedgerSnapshot:       c.qcLedgerSnapshot,
-		PendingPublication:     c.pendingPublication,
-		Approval:               c.approval,
 		RegisteredWorkBranches: c.registeredWorkBranches,
 	}); err != nil {
 		return nil, err
@@ -537,8 +462,6 @@ func (c *LocalNodeControlPlane) SaveQCLedgerSnapshot(ctx context.Context, epoch 
 	if err := c.persistLocked(persistedControlPlaneState{
 		Interjections:          c.interjections,
 		QCLedgerSnapshot:       copied,
-		PendingPublication:     c.pendingPublication,
-		Approval:               c.approval,
 		RegisteredWorkBranches: c.registeredWorkBranches,
 	}); err != nil {
 		return err
@@ -558,50 +481,6 @@ func (c *LocalNodeControlPlane) LoadQCLedgerSnapshot(ctx context.Context) ([]byt
 		return nil, nil
 	}
 	return append([]byte(nil), c.qcLedgerSnapshot...), nil
-}
-
-// SavePendingPublication persists version-bound approval target metadata under strict epoch fencing.
-func (c *LocalNodeControlPlane) SavePendingPublication(ctx context.Context, epoch uint64, pending *PendingPublication) error {
-	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
-	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if epoch != c.CurrentEpoch() {
-		return checkpoint.ErrStaleEpoch
-	}
-	copied := clonePendingPublication(pending)
-	if err := c.persistLocked(persistedControlPlaneState{
-		Interjections:          c.interjections,
-		QCLedgerSnapshot:       c.qcLedgerSnapshot,
-		PendingPublication:     copied,
-		Approval:               c.approval,
-		RegisteredWorkBranches: c.registeredWorkBranches,
-	}); err != nil {
-		return err
-	}
-	c.pendingPublication = copied
-	return nil
-}
-
-// LoadPendingPublication returns a defensive copy of any persisted PendingPublication.
-func (c *LocalNodeControlPlane) LoadPendingPublication(ctx context.Context) (*PendingPublication, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return clonePendingPublication(c.pendingPublication), nil
-}
-
-// GetApproval returns a defensive copy of the current ApprovalRecord, if any.
-func (c *LocalNodeControlPlane) GetApproval(ctx context.Context) (*ApprovalRecord, error) {
-	if ctx != nil && ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-	return cloneApprovalRecord(c.approval), nil
 }
 
 // RegisterWorkBranch enforces epoch fencing and registers the node's work_branch in git.Ledger.
@@ -655,8 +534,6 @@ func (c *LocalNodeControlPlane) RegisterWorkBranch(ctx context.Context, epoch ui
 	if err := c.persistLocked(persistedControlPlaneState{
 		Interjections:          c.interjections,
 		QCLedgerSnapshot:       c.qcLedgerSnapshot,
-		PendingPublication:     c.pendingPublication,
-		Approval:               c.approval,
 		RegisteredWorkBranches: nextBranches,
 	}); err != nil {
 		return err
@@ -701,26 +578,6 @@ func (c *LocalNodeControlPlane) persistLocked(state persistedControlPlaneState) 
 	}
 	cleanup = false
 	return nil
-}
-
-func clonePendingPublication(p *PendingPublication) *PendingPublication {
-	if p == nil {
-		return nil
-	}
-	cp := *p
-	cp.ArtifactIDs = append([]string(nil), p.ArtifactIDs...)
-	cp.Artifacts = append([]artifact.PublishedArtifact(nil), p.Artifacts...)
-	cp.ResultJSON = append([]byte(nil), p.ResultJSON...)
-	return &cp
-}
-
-func cloneApprovalRecord(a *ApprovalRecord) *ApprovalRecord {
-	if a == nil {
-		return nil
-	}
-	cp := *a
-	cp.ArtifactIDs = append([]string(nil), a.ArtifactIDs...)
-	return &cp
 }
 
 func sanitizePathSegment(raw, fallback string) string {

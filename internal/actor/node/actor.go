@@ -56,8 +56,6 @@ type persistedNodeState struct {
 	PendingInterjections         []session.HumanInterjection      `json:"pending_interjections,omitempty"`
 	InterjectionLog              []InterjectionRecord             `json:"interjection_log,omitempty"`
 	QCLedgerSnapshot             []byte                           `json:"qc_ledger_snapshot,omitempty"`
-	PendingPublication           *runner.PendingPublication       `json:"pending_publication,omitempty"`
-	Approval                     *runner.ApprovalRecord           `json:"approval,omitempty"`
 	DecisionCards                []DecisionCard                   `json:"decision_cards,omitempty"`
 	Outcome                      *runner.NodeOutcome              `json:"outcome,omitempty"`
 	LastError                    string                           `json:"last_error,omitempty"`
@@ -115,8 +113,6 @@ func (s persistedNodeState) clone() persistedNodeState {
 	out.PendingInterjections = slices.Clone(s.PendingInterjections)
 	out.InterjectionLog = cloneInterjectionLog(s.InterjectionLog)
 	out.QCLedgerSnapshot = append([]byte(nil), s.QCLedgerSnapshot...)
-	out.PendingPublication = clonePendingPublication(s.PendingPublication)
-	out.Approval = cloneApprovalRecord(s.Approval)
 	out.DecisionCards = cloneDecisionCards(s.DecisionCards)
 	out.Outcome = cloneNodeOutcome(s.Outcome)
 	out.PendingEventAcks = cloneNodeEventNotifications(s.PendingEventAcks)
@@ -682,8 +678,6 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	clearLeaseLocked(&state)
 	state.Status = StatusPending
 	state.ManualPaused = false
-	state.PendingPublication = nil
-	state.Approval = nil
 	state.Outcome = nil
 	state.LastError = ""
 	now := a.clock()
@@ -793,8 +787,6 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	state.ManualPaused = false
 	state.Checkpoints = nil
 	state.QCLedgerSnapshot = nil
-	state.PendingPublication = nil
-	state.Approval = nil
 	state.Outcome = nil
 	state.LastError = ""
 	if req.ClearInterjections {
@@ -927,20 +919,6 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		invalidatePendingCardsLocked(&state, now, "superseded by new human pause")
 
 		card := buildDecisionCard(state.RunID, state.NodeAddr, state.CurrentEpoch, req.Outcome, now)
-		if card.Kind == DecisionKindHumanApproval {
-			// Invalidate any stale approval whose (CommitSHA, ArtifactIDs) no longer matches the new output.
-			if state.Approval != nil && (state.Approval.CommitSHA != card.CommitSHA || !slices.Equal(state.Approval.ArtifactIDs, card.ArtifactIDs)) {
-				state.Approval = nil
-				for i := range state.DecisionCards {
-					if state.DecisionCards[i].Kind == DecisionKindHumanApproval &&
-						state.DecisionCards[i].Status == DecisionStatusAnswered {
-						state.DecisionCards[i].Status = DecisionStatusInvalidated
-						state.DecisionCards[i].InvalidatedReason = "superseded by new commit/artifacts"
-						state.DecisionCards[i].UpdatedAt = now
-					}
-				}
-			}
-		}
 		state.DecisionCards = append(state.DecisionCards, card)
 		copied := cloneDecisionCard(card)
 		createdCard = &copied
@@ -1081,8 +1059,9 @@ func (a *NodeActor) RaiseTrapDecision(ctx context.Context, req *RaiseTrapDecisio
 	}, nil
 }
 
-// SubmitDecision validates a pending DecisionCard (including exact (CommitSHA, ArtifactIDs) binding for human_approval),
-// persists the human decision/interjection, and auto-resumes ONLY if the node and Run are not manually paused.
+// SubmitDecision validates a pending DecisionCard (trap cards additionally enforce their bound
+// (CommitSHA, ArtifactIDs) and trap_options.require_feedback), persists the human decision/interjection,
+// and auto-resumes ONLY if the node and Run are not manually paused.
 func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) (*SubmitDecisionResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1107,55 +1086,6 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 	now := a.clock()
 
 	switch card.Kind {
-	case DecisionKindHumanApproval:
-		if strings.TrimSpace(req.CommitSHA) != "" && req.CommitSHA != card.CommitSHA {
-			a.mu.Unlock()
-			return nil, fmt.Errorf("%w: commit_sha mismatch: card=%s got=%s", ErrInvalidDecision, card.CommitSHA, req.CommitSHA)
-		}
-		if req.ArtifactIDs != nil && !slices.Equal(req.ArtifactIDs, card.ArtifactIDs) {
-			a.mu.Unlock()
-			return nil, fmt.Errorf("%w: artifact_ids mismatch: card=%v got=%v", ErrInvalidDecision, card.ArtifactIDs, req.ArtifactIDs)
-		}
-		if state.PendingPublication != nil &&
-			(state.PendingPublication.CommitSHA != card.CommitSHA || !slices.Equal(state.PendingPublication.ArtifactIDs, card.ArtifactIDs)) {
-			a.mu.Unlock()
-			return nil, fmt.Errorf("%w: card %s is superseded by pending publication commit %s", ErrInvalidDecision, card.CardID, state.PendingPublication.CommitSHA)
-		}
-
-		approved := false
-		if req.Approved != nil {
-			approved = *req.Approved
-		}
-		if !approved && !req.ReturnedUpstream && strings.TrimSpace(req.AnswerText) == "" {
-			a.mu.Unlock()
-			return nil, fmt.Errorf("%w: human_approval requires approved=true, returned_upstream=true, or rejection feedback in answer_text", ErrInvalidDecision)
-		}
-		if approved && req.ReturnedUpstream {
-			a.mu.Unlock()
-			return nil, fmt.Errorf("%w: approved and returned_upstream cannot both be true", ErrInvalidDecision)
-		}
-
-		card.Approved = &approved
-		card.ReturnedUpstream = req.ReturnedUpstream
-		card.ReturnFallback = strings.TrimSpace(req.ReturnFallback)
-		card.AnswerText = strings.TrimSpace(req.AnswerText)
-		card.Status = DecisionStatusAnswered
-		card.UpdatedAt = now
-		card.AnsweredAt = &now
-		state.DecisionCards[cardIdx] = card
-
-		state.Approval = &runner.ApprovalRecord{
-			Approved:         approved,
-			ReturnedUpstream: req.ReturnedUpstream,
-			ReturnFallback:   strings.TrimSpace(req.ReturnFallback),
-			CommitSHA:        card.CommitSHA,
-			ArtifactIDs:      slices.Clone(card.ArtifactIDs),
-		}
-		if !approved && !req.ReturnedUpstream {
-			// Inject operator revision instructions so WorkerRunner runs a rework Work turn instead of looping.
-			appendInterjectionLocked(&state, "", "[Human Approval Rejected] "+strings.TrimSpace(req.AnswerText), false, now)
-		}
-
 	case DecisionKindTrapHuman:
 		selected := strings.TrimSpace(req.SelectedOption)
 		answer := strings.TrimSpace(req.AnswerText)
@@ -1374,8 +1304,6 @@ func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeS
 		PendingInterjections: slices.Clone(state.PendingInterjections),
 		InterjectionLog:      cloneInterjectionLog(state.InterjectionLog),
 		DecisionCards:        cloneDecisionCards(state.DecisionCards),
-		PendingPublication:   clonePendingPublication(state.PendingPublication),
-		Approval:             cloneApprovalRecord(state.Approval),
 		Outcome:              cloneNodeOutcome(state.Outcome),
 		AfterSteps:           cloneAfterStepRecords(state.AfterSteps),
 	}, nil
@@ -1821,61 +1749,6 @@ func (a *NodeActor) LoadQCLedgerSnapshot(ctx context.Context, _ *LoadQCLedgerSna
 	return &LoadQCLedgerSnapshotResp{Snapshot: append([]byte(nil), state.QCLedgerSnapshot...)}, nil
 }
 
-// SavePendingPublication persists or clears version-bound approval target metadata under strict epoch fencing.
-func (a *NodeActor) SavePendingPublication(ctx context.Context, req *SavePendingPublicationReq) (*EpochFencedResp, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	if req == nil {
-		return nil, errors.New("node: save pending publication request is nil")
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	state, err := a.loadStateLocked(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if req.Epoch != state.CurrentEpoch {
-		return staleEpochResp(state.CurrentEpoch), nil
-	}
-	state.PendingPublication = clonePendingPublication(req.Pending)
-	if err := a.saveStateLocked(ctx, state); err != nil {
-		return nil, err
-	}
-	return &EpochFencedResp{OK: true, CurrentEpoch: state.CurrentEpoch}, nil
-}
-
-// LoadPendingPublication returns a defensive copy of any persisted PendingPublication.
-func (a *NodeActor) LoadPendingPublication(ctx context.Context, _ *LoadPendingPublicationReq) (*LoadPendingPublicationResp, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	state, err := a.loadStateLocked(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &LoadPendingPublicationResp{Pending: clonePendingPublication(state.PendingPublication)}, nil
-}
-
-// GetApproval returns a defensive copy of the persisted human ApprovalRecord, if any.
-func (a *NodeActor) GetApproval(ctx context.Context, _ *GetApprovalReq) (*GetApprovalResp, error) {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	a.mu.Lock()
-	defer a.mu.Unlock()
-
-	state, err := a.loadStateLocked(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return &GetApprovalResp{Approval: cloneApprovalRecord(state.Approval)}, nil
-}
-
 func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint64, notifyRun bool) (*StartOrResumeResp, error) {
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
@@ -2289,8 +2162,7 @@ func mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string, req *StartOrR
 }
 
 func isZeroWorkerConfig(w workerspec.Config) bool {
-	return w.HumanApproval == "" &&
-		w.Model == "" &&
+	return w.Model == "" &&
 		w.Profile == "" &&
 		w.ReasoningEffort == "" &&
 		w.Permission == "" &&
@@ -2392,12 +2264,6 @@ func buildDecisionCard(runID, nodeAddr string, epoch uint64, out runner.NodeOutc
 		card.Context = out.DecisionRequest.Context
 		card.Options = slices.Clone(out.DecisionRequest.Options)
 		card.Recommended = out.DecisionRequest.Recommended
-	case out.PendingApproval != nil:
-		card.Kind = DecisionKindHumanApproval
-		card.CommitSHA = out.PendingApproval.CommitSHA
-		card.ArtifactIDs = slices.Clone(out.PendingApproval.ArtifactIDs)
-		card.Artifacts = slices.Clone(out.PendingApproval.Artifacts)
-		card.ResultJSON = append([]byte(nil), out.PendingApproval.ResultJSON...)
 	default:
 		card.Kind = DecisionKindPauseForHuman
 		card.PauseReason = nonEmpty(out.PauseReason, "paused for human input")
@@ -2616,36 +2482,13 @@ func cloneInterjectionLog(src []InterjectionRecord) []InterjectionRecord {
 	return out
 }
 
-func clonePendingPublication(p *runner.PendingPublication) *runner.PendingPublication {
-	if p == nil {
-		return nil
-	}
-	cp := *p
-	cp.ArtifactIDs = slices.Clone(p.ArtifactIDs)
-	cp.Artifacts = slices.Clone(p.Artifacts)
-	cp.ResultJSON = append([]byte(nil), p.ResultJSON...)
-	return &cp
-}
-
-func cloneApprovalRecord(a *runner.ApprovalRecord) *runner.ApprovalRecord {
-	if a == nil {
-		return nil
-	}
-	cp := *a
-	cp.ArtifactIDs = slices.Clone(a.ArtifactIDs)
-	return &cp
-}
-
 func cloneDecisionCard(c DecisionCard) DecisionCard {
 	cp := c
 	cp.Options = slices.Clone(c.Options)
+	cp.TrapOptions = slices.Clone(c.TrapOptions)
 	cp.ArtifactIDs = slices.Clone(c.ArtifactIDs)
 	cp.Artifacts = slices.Clone(c.Artifacts)
 	cp.ResultJSON = append([]byte(nil), c.ResultJSON...)
-	if c.Approved != nil {
-		b := *c.Approved
-		cp.Approved = &b
-	}
 	if c.AnsweredAt != nil {
 		t := *c.AnsweredAt
 		cp.AnsweredAt = &t
@@ -2676,13 +2519,6 @@ func cloneNodeOutcome(o *runner.NodeOutcome) *runner.NodeOutcome {
 		dr := *o.DecisionRequest
 		dr.Options = slices.Clone(dr.Options)
 		cp.DecisionRequest = &dr
-	}
-	if o.PendingApproval != nil {
-		pa := *o.PendingApproval
-		pa.ArtifactIDs = slices.Clone(pa.ArtifactIDs)
-		pa.Artifacts = slices.Clone(pa.Artifacts)
-		pa.ResultJSON = append([]byte(nil), pa.ResultJSON...)
-		cp.PendingApproval = &pa
 	}
 	return &cp
 }
@@ -3015,9 +2851,6 @@ type ClientStub struct {
 	HasPendingInterjections  func(context.Context, *HasPendingInterjectionsReq) (*HasPendingInterjectionsResp, error)
 	SaveQCLedgerSnapshot     func(context.Context, *SaveQCLedgerSnapshotReq) (*EpochFencedResp, error)
 	LoadQCLedgerSnapshot     func(context.Context, *LoadQCLedgerSnapshotReq) (*LoadQCLedgerSnapshotResp, error)
-	SavePendingPublication   func(context.Context, *SavePendingPublicationReq) (*EpochFencedResp, error)
-	LoadPendingPublication   func(context.Context, *LoadPendingPublicationReq) (*LoadPendingPublicationResp, error)
-	GetApproval              func(context.Context, *GetApprovalReq) (*GetApprovalResp, error)
 	RecordAfterSteps         func(context.Context, *RecordAfterStepsReq) (*RecordAfterStepsResp, error)
 	RaiseTrapDecision        func(context.Context, *RaiseTrapDecisionReq) (*RaiseTrapDecisionResp, error)
 }

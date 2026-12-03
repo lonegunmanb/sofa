@@ -338,20 +338,15 @@ func newDecisionsCommand(opts Options) *cobra.Command {
 	listCmd.Flags().StringVar(&listStatus, "status", "", "filter decisions by status (PENDING, ANSWERED, INVALIDATED)")
 
 	var (
-		respCF         clientFlags
-		respRunID      string
-		respNodeAddr   string
-		choice         string
-		approve        bool
-		reject         bool
-		returnFallback string
-		comment        string
-		commitSHA      string
-		artifactIDs    []string
+		respCF       clientFlags
+		respRunID    string
+		respNodeAddr string
+		choice       string
+		comment      string
 	)
 	respondCmd := &cobra.Command{
 		Use:   "respond <decision_id>",
-		Short: "Respond to a pending decision or human_approval card",
+		Short: "Respond to a pending decision or trap card",
 		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(command *cobra.Command, args []string) error {
 			ctx := command.Context()
@@ -361,16 +356,10 @@ func newDecisionsCommand(opts Options) *cobra.Command {
 			}
 			cardID := args[0]
 
-			if approve && reject {
-				return &usageError{err: errors.New("--approve and --reject cannot be used together")}
-			}
-			if approve && strings.TrimSpace(returnFallback) != "" {
-				return &usageError{err: errors.New("--approve and --return-fallback cannot be used together")}
-			}
-
-			// Look up card metadata from GET /api/v1/decisions when run/node/commit_sha are omitted.
+			// Look up card metadata from GET /api/v1/decisions when run/node are omitted, so trap
+			// cards can be validated client-side before the request is sent.
 			var matchedCard *node.DecisionCard
-			if strings.TrimSpace(respRunID) == "" || strings.TrimSpace(respNodeAddr) == "" || (approve && strings.TrimSpace(commitSHA) == "") {
+			if strings.TrimSpace(respRunID) == "" || strings.TrimSpace(respNodeAddr) == "" {
 				q := url.Values{}
 				if strings.TrimSpace(respRunID) != "" {
 					q.Set("run_id", strings.TrimSpace(respRunID))
@@ -402,11 +391,8 @@ func newDecisionsCommand(opts Options) *cobra.Command {
 				if strings.TrimSpace(respNodeAddr) == "" {
 					respNodeAddr = matchedCard.NodeAddr
 				}
-				if strings.TrimSpace(commitSHA) == "" {
-					commitSHA = matchedCard.CommitSHA
-				}
-				if len(artifactIDs) == 0 && len(matchedCard.ArtifactIDs) > 0 {
-					artifactIDs = append([]string(nil), matchedCard.ArtifactIDs...)
+				if err := validateDecisionResponse(*matchedCard, choice, comment); err != nil {
+					return err
 				}
 			}
 
@@ -422,21 +408,6 @@ func newDecisionsCommand(opts Options) *cobra.Command {
 			}
 			if strings.TrimSpace(comment) != "" {
 				body["answer_text"] = comment
-			}
-			if approve {
-				body["approved"] = true
-			} else if reject {
-				body["approved"] = false
-			}
-			if strings.TrimSpace(returnFallback) != "" {
-				body["returned_upstream"] = true
-				body["return_fallback"] = strings.TrimSpace(returnFallback)
-			}
-			if strings.TrimSpace(commitSHA) != "" {
-				body["commit_sha"] = strings.TrimSpace(commitSHA)
-			}
-			if len(artifactIDs) > 0 {
-				body["artifact_ids"] = artifactIDs
 			}
 
 			var resp node.SubmitDecisionResp
@@ -456,13 +427,8 @@ func newDecisionsCommand(opts Options) *cobra.Command {
 	bindClientFlags(respondCmd, &respCF)
 	respondCmd.Flags().StringVar(&respRunID, "run", "", "owning run_id (auto-detected if omitted)")
 	respondCmd.Flags().StringVar(&respNodeAddr, "node", "", "owning node_addr (auto-detected if omitted)")
-	respondCmd.Flags().StringVar(&choice, "choice", "", "selected option for request_decision")
-	respondCmd.Flags().BoolVar(&approve, "approve", false, "approve a human_approval card")
-	respondCmd.Flags().BoolVar(&reject, "reject", false, "reject a human_approval card")
-	respondCmd.Flags().StringVar(&returnFallback, "return-fallback", "", "trigger upstream fallback name")
-	respondCmd.Flags().StringVar(&comment, "comment", "", "free-text answer or approval comment")
-	respondCmd.Flags().StringVar(&commitSHA, "commit-sha", "", "expected commit SHA for human_approval (auto-detected if omitted)")
-	respondCmd.Flags().StringArrayVar(&artifactIDs, "artifact-id", nil, "expected artifact IDs for human_approval (auto-detected if omitted)")
+	respondCmd.Flags().StringVar(&choice, "choice", "", "selected option id (required for trap cards)")
+	respondCmd.Flags().StringVar(&comment, "comment", "", "free-text answer or trap feedback")
 
 	decisionsCmd.AddCommand(listCmd, respondCmd)
 	return decisionsCmd
@@ -496,8 +462,73 @@ func listDecisions(command *cobra.Command, opts Options, cf clientFlags, runID, 
 
 func printDecisions(w io.Writer, cards []node.DecisionCard) {
 	for _, c := range cards {
-		encodedOpts, _ := json.Marshal(c.Options)
-		_, _ = fmt.Fprintf(w, "%s\trun=%s\tnode=%s\tkind=%s\tstatus=%s\tcommit=%s\toptions=%s\n",
-			c.CardID, c.RunID, c.NodeAddr, c.Kind, c.Status, c.CommitSHA, string(encodedOpts))
+		encodedOpts, _ := json.Marshal(trapOptionIDs(c))
+		_, _ = fmt.Fprintf(w, "%s\trun=%s\tnode=%s\tkind=%s\tstatus=%s\ttrap=%s\tcommit=%s\tartifacts=%d\toptions=%s\n",
+			c.CardID, c.RunID, c.NodeAddr, c.Kind, c.Status,
+			trapLabel(c), c.CommitSHA, len(c.ArtifactIDs), string(encodedOpts))
 	}
+}
+
+func trapLabel(card node.DecisionCard) string {
+	if strings.TrimSpace(card.TrapType) == "" && strings.TrimSpace(card.TrapName) == "" {
+		return "-"
+	}
+	trapType := card.TrapType
+	if strings.TrimSpace(trapType) == "" {
+		trapType = "human"
+	}
+	if strings.TrimSpace(card.TrapName) == "" {
+		return trapType
+	}
+	return trapType + "." + card.TrapName
+}
+
+// trapOptionIDs renders the option IDs a trap card accepts, falling back to the plain
+// options list for non-trap cards so `decisions list` stays useful for every card kind.
+func trapOptionIDs(card node.DecisionCard) []string {
+	if len(card.TrapOptions) > 0 {
+		ids := make([]string, 0, len(card.TrapOptions))
+		for _, opt := range card.TrapOptions {
+			ids = append(ids, opt.ID)
+		}
+		return ids
+	}
+	return card.Options
+}
+
+// validateDecisionResponse rejects client-side usage errors for trap cards before the server
+// becomes authoritative. Cards whose kind is not a trap keep permissive passthrough behavior.
+func validateDecisionResponse(card node.DecisionCard, choice, comment string) error {
+	selected := strings.TrimSpace(choice)
+	switch card.Kind {
+	case node.DecisionKindTrapHuman:
+		if selected == "" {
+			return &usageError{err: fmt.Errorf("trap human card %s requires --choice (valid: %s)", card.CardID, strings.Join(trapOptionIDs(card), ", "))}
+		}
+		option, ok := lookupTrapOption(card.TrapOptions, selected)
+		if !ok {
+			return &usageError{err: fmt.Errorf("--choice %q is not a declared option of trap human card %s (valid: %s)", selected, card.CardID, strings.Join(trapOptionIDs(card), ", "))}
+		}
+		if option.RequireFeedback && strings.TrimSpace(comment) == "" {
+			return &usageError{err: fmt.Errorf("--choice %q requires feedback: pass --comment \"...\"", selected)}
+		}
+	case node.DecisionKindTrapPRClosed:
+		switch selected {
+		case "continue_rework", "abort_run":
+		case "":
+			return &usageError{err: fmt.Errorf("trap_pr_closed card %s requires --choice (valid: continue_rework, abort_run)", card.CardID)}
+		default:
+			return &usageError{err: fmt.Errorf("--choice %q is invalid for trap_pr_closed card %s (valid: continue_rework, abort_run)", selected, card.CardID)}
+		}
+	}
+	return nil
+}
+
+func lookupTrapOption(options []node.TrapOption, id string) (node.TrapOption, bool) {
+	for _, opt := range options {
+		if opt.ID == id {
+			return opt, true
+		}
+	}
+	return node.TrapOption{}, false
 }

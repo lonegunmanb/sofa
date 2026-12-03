@@ -107,7 +107,6 @@ func TestEffectiveQCSettings_ParityWithRunnerResolvedQCSession(t *testing.T) {
 			ReasoningEffort: "high",
 			SystemPrompt:    cty.StringVal("sys"),
 			Prompt:          cty.StringVal("implement"),
-			HumanApproval:   "optional",
 			QC: &workerspec.QCConfig{
 				Criteria:    cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
 				MaxQCRounds: 1,

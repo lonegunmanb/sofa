@@ -16,10 +16,9 @@ var (
 		"on": {}, "target": {}, "max_reworks": {}, "artifacts": {},
 	}
 	allowedFallbackTriggers = map[string]struct{}{
-		"qc_exhausted":            {},
-		"gatekeeper_exhausted":    {},
-		"human_returned_upstream": {},
-		"agent_escalated":         {},
+		"qc_exhausted":         {},
+		"gatekeeper_exhausted": {},
+		"agent_escalated":      {},
 	}
 )
 
