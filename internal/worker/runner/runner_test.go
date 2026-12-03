@@ -351,6 +351,9 @@ type mockSandboxEngine struct {
 	// so tests can cover the gatekeeper error exit.
 	errs  []error
 	calls []sandboxruntime.GatekeeperRunSpec
+	// batches records the gatekeeper configs of every RunGatekeepers dispatch, so tests can prove
+	// container mode drives one command per call and therefore one guard boundary per command.
+	batches [][]workerspec.GatekeeperConfig
 	// onRun, when set, runs while the gatekeeper phase executes so tests can simulate a
 	// gatekeeper that mutates the workspace.
 	onRun func(sandboxruntime.GatekeeperRunSpec)
@@ -360,20 +363,95 @@ type mockSandboxEngine struct {
 	removedVolumes        []string
 	removeVolumeErrs      []error
 	createVolumeErrs      []error
+	// Node container lifecycle recorders (057). The timeline is deliberately untouched so
+	// container-mode lifecycle assertions stay separate from the session phase timeline.
+	nodeContainers    []sandboxruntime.NodeContainerSpec
+	startNodeErrs     []error
+	onStartNode       func(sandboxruntime.NodeContainerSpec)
+	nodePluginPort    int
+	stoppedContainers []string
+	stopNodeErrs      []error
+	// stopNodeCtxErrs records the context state of every StopNodeContainer call, so tests can prove
+	// teardown runs on a fresh bounded context even after the node context was cancelled.
+	stopNodeCtxErrs  []error
+	reapedContainers []string
+	reapErrs         []error
+	execCalls        []mockSandboxExec
+}
+
+// mockSandboxExec records one Engine.Exec dispatch so tests can assert that gatekeepers run
+// inside the shared node container instead of a new short-lived container.
+type mockSandboxExec struct {
+	ContainerName string
+	WorkDir       string
+	Command       []string
 }
 
 func (e *mockSandboxEngine) DetectPlatform(_ context.Context) (sandboxruntime.Platform, error) {
 	return harnessinstaller.Platform{OS: "linux", Arch: "amd64"}, nil
 }
 
-func (e *mockSandboxEngine) Exec(_ context.Context, _, _ string, _ []string, _ map[string]string, _ io.Reader) (sandboxruntime.ExecResult, error) {
+func (e *mockSandboxEngine) Exec(_ context.Context, containerName, workDir string, command []string, _ map[string]string, _ io.Reader) (sandboxruntime.ExecResult, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.execCalls = append(e.execCalls, mockSandboxExec{
+		ContainerName: containerName,
+		WorkDir:       workDir,
+		Command:       append([]string{}, command...),
+	})
 	return sandboxruntime.ExecResult{}, nil
 }
 
-func (e *mockSandboxEngine) RunGatekeepers(_ context.Context, spec sandboxruntime.GatekeeperRunSpec, _ []workerspec.GatekeeperConfig) (*sandboxruntime.GatekeeperFailure, error) {
+func (e *mockSandboxEngine) StartNodeContainer(_ context.Context, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.nodeContainers = append(e.nodeContainers, spec)
+	onStart := e.onStartNode
+	if len(e.startNodeErrs) > 0 {
+		err := e.startNodeErrs[0]
+		e.startNodeErrs = e.startNodeErrs[1:]
+		return sandboxruntime.NodeContainerHandle{}, err
+	}
+	if onStart != nil {
+		onStart(spec)
+	}
+	return sandboxruntime.NodeContainerHandle{
+		ContainerName:        spec.ContainerName,
+		HostPluginPort:       e.nodePluginPort,
+		SidecarContainerName: "sidecar-" + spec.ContainerName,
+	}, nil
+}
+
+func (e *mockSandboxEngine) ReapProcesses(_ context.Context, containerName string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.reapedContainers = append(e.reapedContainers, containerName)
+	if len(e.reapErrs) > 0 {
+		err := e.reapErrs[0]
+		e.reapErrs = e.reapErrs[1:]
+		return err
+	}
+	return nil
+}
+
+func (e *mockSandboxEngine) StopNodeContainer(ctx context.Context, containerName string) error {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.stoppedContainers = append(e.stoppedContainers, containerName)
+	e.stopNodeCtxErrs = append(e.stopNodeCtxErrs, ctx.Err())
+	if len(e.stopNodeErrs) > 0 {
+		err := e.stopNodeErrs[0]
+		e.stopNodeErrs = e.stopNodeErrs[1:]
+		return err
+	}
+	return nil
+}
+
+func (e *mockSandboxEngine) RunGatekeepers(_ context.Context, spec sandboxruntime.GatekeeperRunSpec, gatekeepers []workerspec.GatekeeperConfig) (*sandboxruntime.GatekeeperFailure, error) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.calls = append(e.calls, spec)
+	e.batches = append(e.batches, append([]workerspec.GatekeeperConfig(nil), gatekeepers...))
 	if e.timeline != nil {
 		*e.timeline = append(*e.timeline, "gatekeeper")
 	}
@@ -442,6 +520,14 @@ func (engineWithoutVolumes) Exec(_ context.Context, _, _ string, _ []string, _ m
 func (engineWithoutVolumes) RunGatekeepers(_ context.Context, _ sandboxruntime.GatekeeperRunSpec, _ []workerspec.GatekeeperConfig) (*sandboxruntime.GatekeeperFailure, error) {
 	return nil, nil
 }
+
+func (engineWithoutVolumes) StartNodeContainer(context.Context, sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	return sandboxruntime.NodeContainerHandle{}, errors.New("node containers are not supported")
+}
+
+func (engineWithoutVolumes) ReapProcesses(context.Context, string) error { return nil }
+
+func (engineWithoutVolumes) StopNodeContainer(context.Context, string) error { return nil }
 
 type scriptedSessionLauncher struct {
 	mu       sync.Mutex
@@ -2478,7 +2564,7 @@ func TestWorkerRunnerSkillRelocationFilteringAndStaging(t *testing.T) {
 			assert.NotZero(t, stagedRunMode.Perm()&0o111, "staged run.sh must keep +x executable bit")
 		}
 		assert.Equal(t, []string{
-			"/.sofa/skills/dir-00",
+			"/.sofa/skills/work/dir-00",
 			"/.sofa/bundle/modules/sub/skills",
 			"/.sofa/bundle/external_skills/abcd1234",
 			"/workspace/.agents/skills",
@@ -2491,7 +2577,7 @@ func TestWorkerRunnerSkillRelocationFilteringAndStaging(t *testing.T) {
 		assert.NotEqual(t, workSkillsDir, qcSkillsDir)
 		assert.True(t, qcStagedKeepExists)
 		assert.True(t, qcStagedDropGone)
-		assert.Equal(t, []string{"/.sofa/skills/dir-00", "/workspace/optional-missing"}, qcSessionCfg.SkillDirectories)
+		assert.Equal(t, []string{"/.sofa/skills/qc/dir-00", "/workspace/optional-missing"}, qcSessionCfg.SkillDirectories)
 		assert.Equal(t, []string{"qc-audit"}, qcSessionCfg.Skills)
 		assert.Equal(t, []string{"qc-drop"}, qcSessionCfg.DisabledSkills)
 	})

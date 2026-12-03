@@ -23,6 +23,9 @@ type sessionSkillsInput struct {
 	ImportsDir       string
 	SandboxMounts    []sandboxspec.MountSpec
 	StageRootDir     string
+	// ContainerSkillsRoot is the container directory the sandbox mounts the staged skills under. It is
+	// empty outside the shared node container, where the default "/.sofa/skills" root applies.
+	ContainerSkillsRoot string
 	// HostMode relocates skill directories to absolute host paths and stages disabled skills into
 	// absolute <StageRootDir>/dir-NN directories. Container mode ignores it.
 	HostMode bool
@@ -184,7 +187,11 @@ func prepareSessionSkills(in sessionSkillsInput) (preparedSessionSkills, error) 
 			if in.HostMode {
 				finalDirs[i] = destRoot
 			} else {
-				finalDirs[i] = "/.sofa/skills/" + dirSlot
+				root := sandboxruntime.ContainerSkillsDir
+				if trimmed := strings.TrimSpace(in.ContainerSkillsRoot); trimmed != "" {
+					root = strings.TrimRight(trimmed, "/")
+				}
+				finalDirs[i] = root + "/" + dirSlot
 			}
 		}
 	}

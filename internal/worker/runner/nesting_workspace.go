@@ -163,56 +163,6 @@ func (n *nestingWorkspace) ResetToTrusted(ctx context.Context) error {
 	return n.Refresh(ctx)
 }
 
-// removeQCWorkspaceDir deletes a disposable per-round QC workspace. It is a package variable so a
-// test can inject a failing removal: the removal runs as root in CI, where permission tricks cannot
-// make os.RemoveAll fail, and reporting a failed cleanup is a contract of this slice rather than an
-// implementation detail.
-var removeQCWorkspaceDir = os.RemoveAll
-
-// qcWorkspace is one disposable per-round QC copy. Gatekeepers and the read-only QC session run
-// against it so their writes can never reach the trusted repo or the work workspace.
-type qcWorkspace struct {
-	dir string
-}
-
-// Dir returns the disposable QC directory, or fallback when nesting is inactive.
-func (q *qcWorkspace) Dir(fallback string) string {
-	if q == nil || q.dir == "" {
-		return fallback
-	}
-	return q.dir
-}
-
-// Close removes the disposable QC directory.
-func (q *qcWorkspace) Close() error {
-	if q == nil || q.dir == "" {
-		return nil
-	}
-	return removeQCWorkspaceDir(q.dir)
-}
-
-// PrepareQCRound builds a clean clone of the trusted repo topped up with the uncommitted work
-// deltas, so QC audits exactly the candidate state without touching either source directory.
-func (n *nestingWorkspace) PrepareQCRound(ctx context.Context, round int) (*qcWorkspace, error) {
-	if n == nil {
-		return nil, nil
-	}
-	dir := filepath.Join(n.execRoot, fmt.Sprintf(qcWorkspaceDirFormat, round))
-	if err := os.RemoveAll(dir); err != nil {
-		return nil, fmt.Errorf("clear QC round workspace: %w", err)
-	}
-	if err := n.repoGit.CloneLocalIsolated(ctx, n.ledgerDir, dir); err != nil {
-		return nil, fmt.Errorf("clone QC round workspace: %w", err)
-	}
-	if err := n.repoGit.SyncWorktreeFiles(ctx, n.workDir, dir); err != nil {
-		return nil, fmt.Errorf("seed QC round workspace with work deltas: %w", err)
-	}
-	if err := n.repoGit.EnsureSofaExclude(ctx, dir); err != nil {
-		return nil, fmt.Errorf("exclude .sofa in QC round workspace: %w", err)
-	}
-	return &qcWorkspace{dir: dir}, nil
-}
-
 // nestingVolumeName derives the stable, collision-resistant runtime volume name that carries the
 // nested engine's image store across Work rework rounds of a single node attempt.
 func nestingVolumeName(req NodeExecutionRequest) string {

@@ -270,6 +270,28 @@ func mergeHostEnv(base []string, overlay map[string]string) []string {
 // RunGatekeepers sequentially executes each gatekeeper directly on the host. Semantics mirror
 // PodmanEngine.RunGatekeepers: per-gatekeeper timeout and ExpectExitCode, and for
 // RequireCleanTree a pre/post snapshot that rejects and restores any introduced workspace change.
+// StartNodeContainer always fails on the host engine: a shared long-lived node container is a
+// container-runtime concept, so a host worker must never silently pretend one exists.
+func (e *HostEngine) StartNodeContainer(ctx context.Context, spec NodeContainerSpec) (NodeContainerHandle, error) {
+	return NodeContainerHandle{}, errors.New("host engine cannot start a node container; use a container sandbox runtime")
+}
+
+// ReapProcesses is a no-op for host execution: host rounds spawn no long-lived node container.
+func (e *HostEngine) ReapProcesses(ctx context.Context, containerName string) error {
+	if strings.TrimSpace(containerName) != "" {
+		return fmt.Errorf("host engine cannot reap processes in container %q", containerName)
+	}
+	return nil
+}
+
+// StopNodeContainer is a no-op for host execution.
+func (e *HostEngine) StopNodeContainer(ctx context.Context, containerName string) error {
+	if strings.TrimSpace(containerName) != "" {
+		return fmt.Errorf("host engine cannot stop container %q", containerName)
+	}
+	return nil
+}
+
 func (e *HostEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []workerspec.GatekeeperConfig) (*GatekeeperFailure, error) {
 	if ctx == nil {
 		ctx = context.Background()

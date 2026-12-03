@@ -98,6 +98,10 @@ type ExecutorOptions struct {
 	HostMode bool
 	// HostToolsDir is the absolute host directory holding staged <toolID>[.exe] go_tool binaries.
 	HostToolsDir string
+	// ContainerToolsDir overrides the container directory holding staged go_tool binaries. The shared
+	// node container mounts one tool tree per role (/.sofa/tools/work, /.sofa/tools/qc), so it must be
+	// set there; an empty value keeps the legacy "/.sofa/tools".
+	ContainerToolsDir string
 	// SkillDirs lists absolute host directories that may contain skills (the bundle skill dirs plus
 	// any absolute <StageRootDir>/dir-NN staged by disabled_skills handling). Only consulted when
 	// HostMode is true: QuotePaths may reference absolute paths contained in one of these dirs.
@@ -107,15 +111,16 @@ type ExecutorOptions struct {
 // Executor validates inputs, executes go_tool/external_tool inside containers,
 // verifies QuotePaths against host files, and evaluates HCL postconditions.
 type Executor struct {
-	workspaceDir string
-	importsDir   string
-	bundleDir    string
-	execFn       ContainerExecFunc
-	lookupEnv    func(string) (string, bool)
-	functions    map[string]function.Function
-	hostMode     bool
-	hostToolsDir string
-	skillDirs    []string
+	workspaceDir      string
+	importsDir        string
+	bundleDir         string
+	execFn            ContainerExecFunc
+	lookupEnv         func(string) (string, bool)
+	functions         map[string]function.Function
+	hostMode          bool
+	hostToolsDir      string
+	containerToolsDir string
+	skillDirs         []string
 }
 
 // NewExecutor constructs an Executor with defaults for LookupEnv and config.Functions.
@@ -129,15 +134,16 @@ func NewExecutor(opts ExecutorOptions) *Executor {
 		funcs = config.Functions(opts.WorkspaceDir)
 	}
 	return &Executor{
-		workspaceDir: opts.WorkspaceDir,
-		importsDir:   opts.ImportsDir,
-		bundleDir:    opts.BundleDir,
-		execFn:       opts.Exec,
-		lookupEnv:    lookupEnv,
-		functions:    funcs,
-		hostMode:     opts.HostMode,
-		hostToolsDir: opts.HostToolsDir,
-		skillDirs:    opts.SkillDirs,
+		workspaceDir:      opts.WorkspaceDir,
+		importsDir:        opts.ImportsDir,
+		bundleDir:         opts.BundleDir,
+		execFn:            opts.Exec,
+		lookupEnv:         lookupEnv,
+		functions:         funcs,
+		hostMode:          opts.HostMode,
+		hostToolsDir:      opts.HostToolsDir,
+		containerToolsDir: opts.ContainerToolsDir,
+		skillDirs:         opts.SkillDirs,
 	}
 }
 
@@ -322,7 +328,7 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 
 	switch binding.Spec.Kind {
 	case "go":
-		cmd := []string{containerToolsDir + "/" + binding.Spec.ID}
+		cmd := []string{e.containerToolsRoot() + "/" + binding.Spec.ID}
 		workDir := sandboxruntime.DefaultContainerWorkingDir
 		var env map[string]string
 		if e.hostMode {
@@ -960,4 +966,12 @@ func failureResult(errMsg string) InvocationResult {
 		},
 		Accepted: false,
 	}
+}
+
+// containerToolsRoot is the container directory holding staged go_tool binaries for this session.
+func (e *Executor) containerToolsRoot() string {
+	if root := strings.TrimSpace(e.containerToolsDir); root != "" {
+		return strings.TrimRight(root, "/")
+	}
+	return containerToolsDir
 }

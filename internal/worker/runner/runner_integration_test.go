@@ -267,6 +267,236 @@ func TestWorkerRunnerEndToEndGitPodmanAndBlobStoreIntegration(t *testing.T) {
 	assert.Equal(t, strings.TrimSpace(string(psBefore)), strings.TrimSpace(string(psAfter)))
 }
 
+// skipWithoutPodmanImage skips a container-backed test when the runtime or the image is absent, so
+// the podman integration suite stays runnable on hosts that have no container runtime or no cached
+// image.
+func skipWithoutPodmanImage(t *testing.T, image string) {
+	t.Helper()
+	if _, err := exec.LookPath("podman"); err != nil {
+		t.Skipf("podman is required for the shared epoch container integration test: %v", err)
+	}
+	out, err := exec.Command("podman", "image", "exists", image).CombinedOutput()
+	if err != nil {
+		t.Skipf("image %q is required for the shared epoch container integration test: %v (%s)", image, err, string(out))
+	}
+}
+
+// sharedEpochOptions configures the podman rig used by the slice-057 shared epoch container tests.
+type sharedEpochOptions struct {
+	harnessEnvRefs map[string]string
+	gatekeepers    []workerspec.GatekeeperConfig
+	// wrapEngine decorates the real podman engine, so a test can observe or interrupt lifecycle
+	// calls such as StartNodeContainer without replacing the runtime.
+	wrapEngine func(sandboxruntime.Engine) sandboxruntime.Engine
+}
+
+// sharedEpochHarness is a podman-backed worker runner whose harness is the scripted plugin, so the
+// test observes what really happens inside the single long-lived epoch container.
+type sharedEpochHarness struct {
+	engine        *sandboxruntime.PodmanEngine
+	runner        *runner.WorkerRunner
+	request       runner.NodeExecutionRequest
+	runID         string
+	nodeAddr      string
+	psBefore      []string
+	volumesBefore []string
+}
+
+func newSharedEpochHarness(t *testing.T, opts sharedEpochOptions) *sharedEpochHarness {
+	t.Helper()
+	ctx := context.Background()
+	bareDir, _, baseSHA := initBareRepoForRunner(t)
+
+	eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{})
+	platform, err := eng.DetectPlatform(ctx)
+	require.NoError(t, err)
+	pluginRoot := crossCompileScriptedPlugin(t, platform.Arch)
+
+	sharedRoot := t.TempDir()
+	tempRoot := filepath.Join(sharedRoot, "runner-tmp")
+	blobStore, err := blob.NewLocalStore(filepath.Join(sharedRoot, "blobs"))
+	require.NoError(t, err)
+
+	runID := "run-int-shared-epoch"
+	nodeAddr := "worker.shared"
+	ledger := git.NewLedger(git.SourceRef{URL: bareDir, Branch: "main"})
+	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{Ledger: ledger})
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+		InitialEpoch:        1,
+		Ledger:              ledger,
+		OwnerNode:           nodeAddr,
+		CheckpointStatePath: filepath.Join(sharedRoot, "cp-ckpt.json"),
+		StatePath:           filepath.Join(sharedRoot, "cp-state.json"),
+	})
+	require.NoError(t, err)
+
+	var sandboxEngine sandboxruntime.Engine = eng
+	if opts.wrapEngine != nil {
+		sandboxEngine = opts.wrapEngine(eng)
+	}
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane:  cp,
+		GitAdapter:    gitAdapter,
+		BlobStore:     blobStore,
+		ArtifactSvc:   artifact.NewService(blobStore, artifact.ServiceOptions{}),
+		SandboxEngine: sandboxEngine,
+		SessionLauncher: &runner.ContainerSessionLauncher{
+			Installer:    harnessinstaller.NewInstaller(),
+			ToolCacheDir: filepath.Join(sharedRoot, "tool-cache"),
+			StartTimeout: 60 * time.Second,
+		},
+	})
+	require.NoError(t, err)
+
+	h := &sharedEpochHarness{engine: eng, runner: r, runID: runID, nodeAddr: nodeAddr}
+	h.request = runner.NodeExecutionRequest{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		Epoch:       1,
+		RepoURL:     bareDir,
+		BasedSource: "main",
+		BaseSHA:     baseSHA,
+		TempRoot:    tempRoot,
+		Sandboxes: map[string]sandboxspec.SandboxConfig{
+			"sandbox.alpine": {Runtime: "podman", Image: integrationImage, Network: "bridge"},
+		},
+		Harnesses: map[string]harnessspec.HarnessConfig{
+			"harness.scripted": {Name: "scripted", EnvRefs: opts.harnessEnvRefs},
+		},
+		PluginResolveOpts: harnessinstaller.ResolveOptions{PluginDir: pluginRoot},
+		Worker: workerspec.Config{
+			Sandbox:       baseSandboxRef("alpine"),
+			Harness:       baseHarnessRef("scripted"),
+			Model:         "work-model",
+			SystemPrompt:  cty.StringVal("work"),
+			Prompt:        cty.StringVal("Implement feature"),
+			WritablePaths: []string{"allowed/**"},
+			Artifacts: map[string]workerspec.Artifact{
+				"report": {Name: "report", Type: "file", Path: "report.json", Description: "report", Required: true, NonEmpty: true},
+			},
+			QC: &workerspec.QCConfig{
+				Criteria: cty.MapVal(map[string]cty.Value{
+					"cache_persistence": cty.StringVal("one epoch container must keep the toolchain cache across rounds"),
+					"feature_content":   cty.StringVal("feature.txt and report.json must be valid"),
+				}),
+				Model:       "qc-model",
+				MaxQCRounds: 2,
+				Gatekeepers: opts.gatekeepers,
+			},
+		},
+	}
+	h.psBefore = podmanContainerNames(t)
+	h.volumesBefore = podmanVolumeNames(t)
+	return h
+}
+
+// TestWorkerRunnerSharedEpochContainerCachePersistencePodmanIntegration proves against a real runtime
+// that Work, Gatekeeper and QC rounds reuse ONE long-lived container. The first Work round warms a
+// container-private cache directory, the first Gatekeeper run records its own one-shot marker in the
+// container's /tmp and fails, and the rework round plus the QC round must still see both markers.
+func TestWorkerRunnerSharedEpochContainerCachePersistencePodmanIntegration(t *testing.T) {
+	skipWithoutPodmanImage(t, integrationImage)
+	const cacheProbe = "/tmp/sofa-epoch-cache"
+	t.Setenv("SOFA_SCRIPTED_CACHE_PROBE", cacheProbe)
+
+	h := newSharedEpochHarness(t, sharedEpochOptions{
+		harnessEnvRefs: map[string]string{"SOFA_SCRIPTED_CACHE_PROBE": "SOFA_SCRIPTED_CACHE_PROBE"},
+		gatekeepers: []workerspec.GatekeeperConfig{{
+			Name: "one_shot",
+			// The marker lives in the container's /tmp, so a second short-lived container could not
+			// observe it: exactly one failed attempt forces the rework round the test needs.
+			Command:    []string{"sh", "-c", "if [ -f /tmp/sofa-gk-first ]; then exit 0; fi; : > /tmp/sofa-gk-first; exit 1"},
+			WorkingDir: ".",
+			Timeout:    "1m",
+		}},
+	})
+
+	outcome, err := h.runner.Run(context.Background(), h.request)
+	require.NoError(t, err, outcome.FailureReason)
+	require.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
+	assert.NotEqual(t, h.request.BaseSHA, outcome.CommitSHA)
+
+	// The epoch container is destroyed with the node: no leftover containers or volumes.
+	assert.Equal(t, h.psBefore, podmanContainerNames(t), "the epoch container must be torn down")
+}
+
+// TestWorkerRunnerSharedEpochContainerQCTamperPodmanIntegration proves the container QC tamper defense
+// against a real runtime: the shared container can physically write to /workspace and
+// /.sofa/artifacts, so a QC round that writes through the mount must fail the node with the frozen
+// error instead of passing the round.
+func TestWorkerRunnerSharedEpochContainerQCTamperPodmanIntegration(t *testing.T) {
+	skipWithoutPodmanImage(t, integrationImage)
+	t.Setenv("SOFA_SCRIPTED_QC_TAMPER_WRITE", "forged.json")
+
+	h := newSharedEpochHarness(t, sharedEpochOptions{
+		harnessEnvRefs: map[string]string{"SOFA_SCRIPTED_QC_TAMPER_WRITE": "SOFA_SCRIPTED_QC_TAMPER_WRITE"},
+	})
+
+	outcome, err := h.runner.Run(context.Background(), h.request)
+	require.Error(t, err, "a QC round that writes through the shared mount must fail the node")
+	assert.Contains(t, err.Error(), "worker runner: qc workspace tampered during read-only QC round 1: artifacts: forged.json")
+	assert.Equal(t, runner.StatusFailed, outcome.Status)
+	assert.Equal(t, h.psBefore, podmanContainerNames(t), "a tampered node must still tear the epoch container down")
+}
+
+// TestWorkerRunnerSharedEpochContainerPausePodmanIntegration proves QC-008 against a real runtime: a
+// Work turn that hands control back to a human must still destroy the live shared epoch container and
+// leave no container or named volume behind.
+func TestWorkerRunnerSharedEpochContainerPausePodmanIntegration(t *testing.T) {
+	skipWithoutPodmanImage(t, integrationImage)
+	t.Setenv("SOFA_SCRIPTED_PAUSE_FOR_HUMAN", "needs an operator decision")
+
+	h := newSharedEpochHarness(t, sharedEpochOptions{
+		harnessEnvRefs: map[string]string{"SOFA_SCRIPTED_PAUSE_FOR_HUMAN": "SOFA_SCRIPTED_PAUSE_FOR_HUMAN"},
+	})
+
+	outcome, err := h.runner.Run(context.Background(), h.request)
+	require.NoError(t, err, "a pause is not a failure")
+	require.Equal(t, runner.StatusWaitingHuman, outcome.Status, outcome.FailureReason)
+	require.NotNil(t, outcome.DecisionRequest)
+	assert.Equal(t, "needs an operator decision", outcome.DecisionRequest.Question)
+
+	assert.Equal(t, h.psBefore, podmanContainerNames(t), "a paused node must tear the live epoch container down")
+	assert.Equal(t, h.volumesBefore, podmanVolumeNames(t), "a paused node must release its temporary volumes")
+}
+
+// cancelOnStartEngine cancels the node context as soon as the epoch container has started, which is
+// the hardest teardown case: the container is live while the node context is already dead.
+type cancelOnStartEngine struct {
+	sandboxruntime.Engine
+	cancel context.CancelFunc
+}
+
+func (e *cancelOnStartEngine) StartNodeContainer(ctx context.Context, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	handle, err := e.Engine.StartNodeContainer(ctx, spec)
+	if err == nil {
+		e.cancel()
+	}
+	return handle, err
+}
+
+// TestWorkerRunnerSharedEpochContainerCancellationPodmanIntegration proves QC-008's cancellation case
+// against a real runtime: teardown still removes the live container even though the node context that
+// started it is already cancelled.
+func TestWorkerRunnerSharedEpochContainerCancellationPodmanIntegration(t *testing.T) {
+	skipWithoutPodmanImage(t, integrationImage)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	h := newSharedEpochHarness(t, sharedEpochOptions{
+		wrapEngine: func(inner sandboxruntime.Engine) sandboxruntime.Engine {
+			return &cancelOnStartEngine{Engine: inner, cancel: cancel}
+		},
+	})
+
+	_, err := h.runner.Run(ctx, h.request)
+	require.Error(t, err)
+	require.ErrorIs(t, err, context.Canceled)
+
+	assert.Equal(t, h.psBefore, podmanContainerNames(t), "a cancelled node must tear the live epoch container down")
+	assert.Equal(t, h.volumesBefore, podmanVolumeNames(t), "a cancelled node must release its temporary volumes")
+}
+
 func TestWorkerRunnerCrossEpochDivergedWorkBranchRepublishGitIntegration(t *testing.T) {
 	if _, lookErr := exec.LookPath("podman"); lookErr != nil {
 		t.Skip("podman is required for the diverged work_branch republish test: exec: \"podman\": executable file not found in $PATH")
@@ -1164,15 +1394,16 @@ const nestingE2EWorkImage = sandboxspec.DefaultNestedPodmanImage
 // nested container; plain alpine has no git CLI.
 const nestingE2ENestedImage = "alpine/git:latest"
 
-// nestingE2EWorkMarker is the image tag the Work probe creates inside the Work image store.
-// Gatekeeper and QC probes assert its absence, which is only observable when the stores really are
-// separate.
+// nestingE2EWorkMarker is the image tag the Work probe creates inside the shared image store.
+// Slice 057 runs Work, Gatekeeper and QC against one long-lived epoch container and therefore one
+// nesting sidecar, so the marker's presence in a later round is what proves the store really is
+// shared; separate per-phase stores would make it absent.
 const nestingE2EWorkMarker = "work-store-marker"
 
 // TestWorkerRunnerContainerNestingEndToEnd drives the whole Stage 5 slice against a real nested
 // runtime: the Work sandbox declares `container_nesting {}`, the Work turn shells out through the
-// sidecar socket, Gatekeeper and read-only QC each run nested commands in their own clean sidecar,
-// a clean branch commit is produced, and no container or named volume survives the run.
+// sidecar socket, Gatekeeper and read-only QC run nested commands in the same shared epoch sidecar
+// (slice 057), a clean branch commit is produced, and no container or named volume survives the run.
 //
 // Probe configuration is delivered through OpenSessionRequest.harness_env (the per-session gRPC
 // channel), not the container launch environment, and the Work probe writes its output to a path
@@ -1192,8 +1423,8 @@ podman run --rm -v /workspace:/app:ro ` + nestingE2ENestedImage + ` sh -c 'git -
 podman tag ` + nestingE2ENestedImage + ` ` + nestingE2EWorkMarker + `:latest
 podman images --format '{{.Repository}}:{{.Tag}}'`}
 	qcProbe := []string{"sh", "-c", `set -e
-if podman images --format '{{.Repository}}:{{.Tag}}' | grep -qx '` + nestingE2EWorkMarker + `:latest'; then
-	echo "the QC image store inherited the Work image store"
+if ! podman images --format '{{.Repository}}:{{.Tag}}' | grep -qx '` + nestingE2EWorkMarker + `:latest'; then
+	echo "the QC round must reuse the Work sidecar image store"
 	exit 1
 fi
 podman run --rm -v /workspace:/app:ro ` + nestingE2ENestedImage + ` sh -c 'git -C /app rev-list --count HEAD && ls /app/allowed'`}
@@ -1315,11 +1546,12 @@ podman run --rm -v /workspace:/app:ro ` + nestingE2ENestedImage + ` sh -c 'git -
 						ExpectExitCode: 0,
 					},
 					{
-						// Runs a real nested-engine call inside the gatekeeper container and fails
-						// when the gatekeeper store inherited a Work-created image.
-						Name: "gatekeeper_store_is_clean",
-						Command: []string{"sh", "-c", `if podman images --format '{{.Repository}}:{{.Tag}}' | grep -qx '` +
-							nestingE2EWorkMarker + `:latest'; then echo "the gatekeeper image store inherited the Work image store"; exit 1; fi`},
+						// Runs a real nested-engine call inside the shared epoch container and fails
+						// unless it sees the image Work tagged in the same store: slice 057 shares one
+						// sidecar per epoch instead of giving every phase a clean store.
+						Name: "gatekeeper_shares_work_store",
+						Command: []string{"sh", "-c", `if ! podman images --format '{{.Repository}}:{{.Tag}}' | grep -qx '` +
+							nestingE2EWorkMarker + `:latest'; then echo "the gatekeeper must reuse the Work sidecar image store"; exit 1; fi`},
 						WorkingDir:     ".",
 						Timeout:        "1m",
 						ExpectExitCode: 0,

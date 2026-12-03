@@ -158,6 +158,24 @@ func (e *itSandboxEngine) RunGatekeepers(_ context.Context, _ sandboxruntime.Gat
 	return nil, nil
 }
 
+func (e *itSandboxEngine) StartNodeContainer(_ context.Context, _ sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	return sandboxruntime.NodeContainerHandle{}, errors.New("node containers are not supported by the fake integration engine")
+}
+
+func (e *itSandboxEngine) ReapProcesses(_ context.Context, containerName string) error {
+	if strings.TrimSpace(containerName) == "" {
+		return errors.New("container name is required")
+	}
+	return nil
+}
+
+func (e *itSandboxEngine) StopNodeContainer(_ context.Context, containerName string) error {
+	if strings.TrimSpace(containerName) == "" {
+		return errors.New("container name is required")
+	}
+	return nil
+}
+
 type itSessionHandle struct {
 	opener harnessruntime.Opener
 	closed *atomic.Int32

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/artifact"
@@ -439,9 +438,11 @@ func TestRunnerTrustedRepoSurvivesCorruptedWorkGitAndBlocksUnauthorizedWrites(t 
 	assert.Equal(t, workClones[0].dst, lastFF.dst)
 }
 
-// TestRunnerQCRoundWritesDoNotAffectTrustedRepoOrPublishedSHA proves QC never audits the trusted
-// repo and never mutates the published SHA, and that the round scratch dir is removed.
-func TestRunnerQCRoundWritesDoNotAffectTrustedRepoOrPublishedSHA(t *testing.T) {
+// TestRunnerContainerQCAuditIsInPlaceAndTamperRejected covers the shared-container read-only QC
+// window: the epoch container has exactly one workspace mount, so QC audits the Work workspace in
+// place and the snapshot guard is what makes that safe. A QC write is rejected with the frozen
+// tamper text and the trusted repo is never touched.
+func TestRunnerContainerQCAuditIsInPlaceAndTamperRejected(t *testing.T) {
 	var qcDir string
 	h := newNestingHarness(t, nestingOptions{
 		workNesting: true,
@@ -453,99 +454,45 @@ func TestRunnerQCRoundWritesDoNotAffectTrustedRepoOrPublishedSHA(t *testing.T) {
 		},
 	})
 	outcome, err := h.run(t)
-	require.NoError(t, err)
-	require.Equal(t, runner.StatusSucceeded, outcome.Status)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "worker runner: qc workspace tampered during read-only QC round 1: workspace: qc-scratch.txt")
+	assert.Equal(t, runner.StatusFailed, outcome.Status)
 
-	require.NotEmpty(t, h.git.cloneCalls, "nesting must clone the work workspace out of the trusted repo")
+	require.NotEmpty(t, h.git.cloneCalls, "nesting must still clone the work workspace out of the trusted repo")
 	trustedDir := h.git.cloneCalls[0].src
 	workDir := h.git.cloneCalls[0].dst
-	assert.Equal(t, "qc-workspace-r1", filepath.Base(qcDir))
+	// The shared container owns a single workspace mount, so QC sees the Work workspace itself.
+	assert.Equal(t, workDir, qcDir, "container-mode QC must audit the shared epoch workspace in place")
 	assert.NotEqual(t, trustedDir, qcDir, "QC must never audit inside the trusted repo")
-	assert.NotEqual(t, workDir, qcDir, "QC must run in its own scratch clone")
-
-	// The QC clone is seeded from the trusted repo and topped up with uncommitted work deltas.
-	require.GreaterOrEqual(t, len(h.git.cloneCalls), 2)
-	assert.Equal(t, trustedDir, h.git.cloneCalls[1].src)
-	assert.Equal(t, qcDir, h.git.cloneCalls[1].dst)
-	var qcSyncSeen bool
-	for _, call := range h.git.syncCalls {
-		if call.dst == qcDir {
-			qcSyncSeen = true
-			assert.Equal(t, workDir, call.src)
-		}
-	}
-	assert.True(t, qcSyncSeen, "QC must receive the uncommitted work deltas")
-
-	assert.Equal(t, shaCkpt1, outcome.CommitSHA, "QC scratch writes must not change the published commit")
-	_, statErr := os.Stat(qcDir)
-	assert.True(t, os.IsNotExist(statErr), "the QC round scratch dir must be removed when the round ends")
+	assert.Len(t, h.git.cloneCalls, 1, "container-mode QC must not build a per-round clone")
 }
 
-// TestRunnerQCRoundCleanupFailureIsReported covers the disposable per-round QC copy lifecycle: a
-// failed removal must reach the node outcome (event + returned error) instead of being discarded,
-// because there is no logger in this repository and the returned error is the only durable surface.
-func TestRunnerQCRoundCleanupFailureIsReported(t *testing.T) {
+// TestRunnerContainerQCGatekeeperWritesAreTamperRejected covers the second guarded window: a
+// deterministic gatekeeper that writes through the shared mount is rejected before its exit code is
+// interpreted, so a mutating gatekeeper can never become the audited state.
+func TestRunnerContainerQCGatekeeperWritesAreTamperRejected(t *testing.T) {
 	h := newNestingHarness(t, nestingOptions{workNesting: true})
-	var events []harnessruntime.Event
-	h.request.OnEvent = func(ev harnessruntime.Event) { events = append(events, ev) }
-
-	original := *runner.QCRoundWorkspaceRemoval
-	*runner.QCRoundWorkspaceRemoval = func(string) error { return errors.New("device or resource busy") }
-	t.Cleanup(func() { *runner.QCRoundWorkspaceRemoval = original })
-
-	outcome, err := h.run(t)
-	require.Error(t, err, "a QC round cleanup failure must not be discarded")
-	assert.Contains(t, err.Error(), "remove QC round workspace")
-	assert.Contains(t, err.Error(), "device or resource busy")
-	// A cleanup failure is a lifecycle defect, not a reason to rewrite an already-decided status.
-	assert.Equal(t, runner.StatusSucceeded, outcome.Status)
-
-	var warned bool
-	for _, ev := range events {
-		if strings.Contains(ev.ErrorMessage, "remove QC round workspace") {
-			assert.Equal(t, harnessruntime.EventSessionWarning, ev.Kind)
-			warned = true
-		}
+	h.engine.calls = nil
+	h.engine.onRun = func(spec sandboxruntime.GatekeeperRunSpec) {
+		// The gatekeeper execs inside the epoch container, so its write lands on the host-mounted
+		// workspace the guard snapshotted.
+		require.NoError(t, os.WriteFile(filepath.Join(spec.HostWorkspaceDir, "forged.txt"), []byte("x"), 0o644))
 	}
-	assert.True(t, warned, "the cleanup failure must also be emitted as a session warning")
-}
-
-// TestRunnerQCRoundCleanupFailureSurfacesWithoutEventCallback covers the no-observer case: the
-// returned error is the only durable surface (the daemon maps it to the node report's err_message),
-// so joining it must not depend on an OnEvent callback being wired.
-func TestRunnerQCRoundCleanupFailureSurfacesWithoutEventCallback(t *testing.T) {
-	h := newNestingHarness(t, nestingOptions{workNesting: true})
-	require.Nil(t, h.request.OnEvent, "this case pins the behaviour when no event observer exists")
-
-	original := *runner.QCRoundWorkspaceRemoval
-	*runner.QCRoundWorkspaceRemoval = func(string) error { return errors.New("read-only file system") }
-	t.Cleanup(func() { *runner.QCRoundWorkspaceRemoval = original })
+	h.request.Worker.QC.Gatekeepers = []workerspec.GatekeeperConfig{{
+		Name:       "forger",
+		Command:    []string{"sh", "-c", "true"},
+		WorkingDir: ".",
+		Timeout:    "1m",
+	}}
+	h.request.Worker.QC.Criteria = cty.MapVal(map[string]cty.Value{"c": cty.StringVal("ok")})
 
 	outcome, err := h.run(t)
 	require.Error(t, err)
-	assert.Contains(t, err.Error(), "read-only file system")
-	assert.Equal(t, runner.StatusSucceeded, outcome.Status)
+	assert.Contains(t, err.Error(), "worker runner: qc workspace tampered during read-only QC round 1: workspace: forged.txt")
+	assert.Equal(t, runner.StatusFailed, outcome.Status)
+	assert.Empty(t, h.qcTurns, "a tampering gatekeeper must stop the node before the QC session runs")
 }
 
-// TestRunnerQCRoundCleanupSuccessIsSilent pins the ordinary path: when the disposable copy is
-// removed, nothing is reported.
-func TestRunnerQCRoundCleanupSuccessIsSilent(t *testing.T) {
-	h := newNestingHarness(t, nestingOptions{workNesting: true})
-	var warnings []string
-	h.request.OnEvent = func(ev harnessruntime.Event) {
-		if ev.Kind == harnessruntime.EventSessionWarning {
-			warnings = append(warnings, ev.ErrorMessage)
-		}
-	}
-
-	outcome, err := h.run(t)
-	require.NoError(t, err)
-	assert.Equal(t, runner.StatusSucceeded, outcome.Status)
-	assert.Empty(t, warnings, "a successful QC round cleanup must not warn")
-}
-
-// TestRunnerWorkWorkspaceFastForwardKeepsCleanStatus proves the work workspace tracks the trusted
-// repo after a checkpoint instead of drifting.
 func TestRunnerWorkWorkspaceFastForwardKeepsCleanStatus(t *testing.T) {
 	h := newNestingHarness(t, nestingOptions{workNesting: true})
 	outcome, err := h.run(t)

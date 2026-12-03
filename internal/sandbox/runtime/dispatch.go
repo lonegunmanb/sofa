@@ -72,3 +72,27 @@ func (d *DispatchEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunS
 	}
 	return d.container.RunGatekeepers(ctx, spec, gatekeepers)
 }
+
+// StartNodeContainer always routes to the container engine: a shared long-lived node container
+// only exists for container runtimes.
+func (d *DispatchEngine) StartNodeContainer(ctx context.Context, spec NodeContainerSpec) (NodeContainerHandle, error) {
+	return d.container.StartNodeContainer(ctx, spec)
+}
+
+// ReapProcesses routes blank container names to the host engine (a no-op) and everything else to
+// the container engine.
+func (d *DispatchEngine) ReapProcesses(ctx context.Context, containerName string) error {
+	if strings.TrimSpace(containerName) == "" {
+		return d.host.ReapProcesses(ctx, containerName)
+	}
+	return d.container.ReapProcesses(ctx, containerName)
+}
+
+// StopNodeContainer routes blank container names to the host engine (a no-op) and everything else
+// to the container engine.
+func (d *DispatchEngine) StopNodeContainer(ctx context.Context, containerName string) error {
+	if strings.TrimSpace(containerName) == "" {
+		return d.host.StopNodeContainer(ctx, containerName)
+	}
+	return d.container.StopNodeContainer(ctx, containerName)
+}

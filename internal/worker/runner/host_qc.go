@@ -40,6 +40,14 @@ type hostQCWorkspace struct {
 	SourceBaseline *hostQCSourceBaseline
 }
 
+// Root labels of the host-mounted trees a read-only QC round must not change. The frozen tamper
+// message renders them as `<label>: <path>`.
+const (
+	hostQCWorkspaceRootLabel = "workspace"
+	hostQCArtifactsRootLabel = "artifacts"
+	hostQCImportsRootLabel   = "imports"
+)
+
 // hostQCSourceRoot is one watched directory of the Work state.
 type hostQCSourceRoot struct {
 	Label    string
@@ -84,8 +92,8 @@ type hostWorkspaceSnapshot struct {
 //   - `/.sofa/` is appended to the clone's `.git/info/exclude`;
 //   - the read-only baseline snapshot is captured before any QC step runs.
 //
-// When container_nesting is active, prepareNestedHostQCWorkspace is used instead so the round copy
-// keeps the full BaseSHA..HEAD history required by the nesting contract.
+// Container Work phases do not use this clone: the shared epoch container has exactly one workspace
+// mount, so QC audits that workspace in place and is guarded by containerQCWorkspace snapshots.
 //
 // The Work state itself (workspace, artifacts, imports) is snapshotted before the clone is created
 // so a later verification can prove QC never wrote back into it.
@@ -109,30 +117,6 @@ func (r *WorkerRunner) prepareHostQCWorkspace(ctx context.Context, execRoot, wor
 		return nil, fmt.Errorf("worker runner: prepare host qc workspace round %d: %w", round, err)
 	}
 	return r.finishHostQCWorkspace(ctx, gitHelper, qcDir, state, round, sourceBaseline)
-}
-
-// prepareNestedHostQCWorkspace builds the host QC clone for an active container_nesting run.
-//
-// Host QC must not fall back to the legacy `--depth=1` snapshot: the nesting contract requires every
-// QC and gatekeeper round copy to retain the full BaseSHA..HEAD history and physically independent
-// objects. The copy is seeded from the trusted repo (never from the corruptible work clone) plus the
-// uncommitted Work deltas, and the host QC tamper baselines are preserved.
-func (r *WorkerRunner) prepareNestedHostQCWorkspace(ctx context.Context, n *nestingWorkspace, state hostQCStateDirs, round int) (*hostQCWorkspace, error) {
-	gitHelper, err := hostWorkspaceGitFor(r.deps.GitAdapter)
-	if err != nil {
-		return nil, err
-	}
-	// The verdict-bearing state is the trusted repo plus the Work bookkeeping roots; QC must not be
-	// able to change any of them.
-	sourceBaseline, err := captureHostQCSourceBaseline(n.LedgerDir(), state)
-	if err != nil {
-		return nil, fmt.Errorf("worker runner: prepare host qc workspace round %d: %w", round, err)
-	}
-	roundWS, err := n.PrepareQCRound(ctx, round)
-	if err != nil {
-		return nil, fmt.Errorf("worker runner: prepare host qc workspace round %d: %w", round, err)
-	}
-	return r.finishHostQCWorkspace(ctx, gitHelper, roundWS.Dir(""), state, round, sourceBaseline)
 }
 
 // finishHostQCWorkspace applies the parts of host QC preparation that are identical regardless of
@@ -216,9 +200,9 @@ func (w *hostQCWorkspace) verifyIsolation() error {
 func captureHostQCSourceBaseline(workspaceDir string, state hostQCStateDirs) (*hostQCSourceBaseline, error) {
 	baseline := &hostQCSourceBaseline{}
 	for _, candidate := range []hostQCSourceRoot{
-		{Label: "workspace", Dir: workspaceDir},
-		{Label: "artifacts", Dir: state.ArtifactsDir},
-		{Label: "imports", Dir: state.ImportsDir},
+		{Label: hostQCWorkspaceRootLabel, Dir: workspaceDir},
+		{Label: hostQCArtifactsRootLabel, Dir: state.ArtifactsDir},
+		{Label: hostQCImportsRootLabel, Dir: state.ImportsDir},
 	} {
 		cleaned := filepath.Clean(candidate.Dir)
 		if cleaned == "" || cleaned == "." {
@@ -429,4 +413,58 @@ func firstHostSnapshotOffender(before, after *hostWorkspaceSnapshot) (string, bo
 	}
 	sort.Strings(offenders)
 	return offenders[0], true
+}
+
+// containerQCWorkspace guards a container-mode read-only QC round. A container-mode node audits the
+// shared node workspace in place instead of a disposable clone, because every session of the epoch
+// execs into the same container. The guard therefore snapshots the host-mounted trees the QC round
+// can reach - the node workspace plus the artifact and import directories - before the round runs
+// and compares them afterwards, so a gatekeeper or QC session that writes through the mount is
+// rejected before anything is published.
+type containerQCWorkspace struct {
+	Round        int
+	WorkspaceDir string
+	State        hostQCStateDirs
+	Baseline     *hostQCSourceBaseline
+}
+
+// captureContainerQCGuard snapshots the container-mode QC window. A nil target (host runtime) or nil
+// guard verifies nothing, so host-runtime nodes keep using hostQCWorkspace.
+func captureContainerQCGuard(target *NodeContainerTarget, workspaceDir string, state hostQCStateDirs, round int) (*containerQCWorkspace, error) {
+	if target == nil {
+		return nil, nil
+	}
+	baseline, err := captureHostQCSourceBaseline(workspaceDir, state)
+	if err != nil {
+		return nil, fmt.Errorf("worker runner: snapshot container qc round %d: %w", round, err)
+	}
+	return &containerQCWorkspace{
+		Round:        round,
+		WorkspaceDir: workspaceDir,
+		State:        state,
+		Baseline:     baseline,
+	}, nil
+}
+
+// verify reports the frozen tamper error when the shared workspace, the artifact directory or the
+// import directory changed during the guarded window.
+func (w *containerQCWorkspace) verify() error {
+	if w == nil || w.Baseline == nil {
+		return nil
+	}
+	for _, root := range w.Baseline.Roots {
+		current, err := snapshotHostWorkspace(root.Dir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s: .", w.Round, root.Label)
+			}
+			return err
+		}
+		offender, changed := firstHostSnapshotOffender(root.Snapshot, current)
+		if !changed {
+			continue
+		}
+		return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s: %s", w.Round, root.Label, offender)
+	}
+	return nil
 }

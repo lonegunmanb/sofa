@@ -1,0 +1,278 @@
+package runner
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
+	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+)
+
+// Node container lifecycle seams. They are package variables so Tier-1 tests can observe the
+// start/stop/reap call counts without a container runtime; production code always routes through
+// the injected Engine.
+var (
+	startNodeContainerFn = func(ctx context.Context, engine sandboxruntime.Engine, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+		return engine.StartNodeContainer(ctx, spec)
+	}
+	stopNodeContainerFn = func(ctx context.Context, engine sandboxruntime.Engine, containerName string) error {
+		return engine.StopNodeContainer(ctx, containerName)
+	}
+	reapNodeProcessesFn = func(ctx context.Context, engine sandboxruntime.Engine, containerName string) error {
+		return engine.ReapProcesses(ctx, containerName)
+	}
+	// prepareNodeHarnessDir resolves the host plugin directory of one harness role. Tests substitute
+	// it because the real installer requires an installed (or downloadable) plugin bundle.
+	prepareNodeHarnessDir = func(ctx context.Context, cfg harnessspec.HarnessConfig, platform harnessinstaller.Platform, opts harnessinstaller.ResolveOptions) (string, error) {
+		prepared, err := harnessinstaller.NewInstaller().Prepare(ctx, cfg, platform, opts)
+		if err != nil {
+			return "", fmt.Errorf("prepare harness %q: %w", cfg.Name, err)
+		}
+		return prepared.HostDir, nil
+	}
+)
+
+// nodeContainerStartParams collects everything the single per-epoch node container needs to mount
+// both role trees. It is built once in Run, after the epoch workspace, imports and artifacts exist.
+type nodeContainerStartParams struct {
+	Req              NodeExecutionRequest
+	Sandbox          sandboxspec.SandboxConfig
+	Platform         harnessinstaller.Platform
+	HostOS           string
+	HostWorkspaceDir string
+	WritablePaths    []string
+	BundleDir        string
+	ImportsDir       string
+	ArtifactsDir     string
+	WorkToolsDir     string
+	QCToolsDir       string
+	SkillsRootDir    string
+	WorkStoreDir     string
+	QCStoreDir       string
+	// PluginSocketDir is the epoch-owned host directory bind-mounted at /.sofa/plugin.
+	PluginSocketDir string
+	// PluginSocketDialDir is the short host pathname the go-plugin client dials. It resolves to
+	// PluginSocketDir but stays inside the Linux unix-socket pathname limit.
+	PluginSocketDialDir string
+	WorkHarness         harnessspec.HarnessConfig
+	// QCHarness is only prepared when a read-only QC session actually runs; otherwise the Work
+	// harness tree is mounted for both roles.
+	QCHarness *harnessspec.HarnessConfig
+	// NestingStorageVolume is the caller-owned work image store handed to the nesting sidecar.
+	NestingStorageVolume string
+}
+
+// nodeContainerTimeout bounds the container start so a wedged runtime cannot hang the node.
+const nodeContainerTimeout = 10 * time.Minute
+
+// nodeContainerTeardownTimeout bounds teardown, which must run even after cancellation.
+const nodeContainerTeardownTimeout = 2 * time.Minute
+
+// nodeReapTimeout bounds one orphan-process reap.
+const nodeReapTimeout = 30 * time.Second
+
+// startNodeContainerForEpoch starts the single long-lived container of this (node, epoch)
+// execution and returns the target every later session appends to its launch request.
+func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeContainerStartParams) (*NodeContainerTarget, error) {
+	workHarnessDir, err := prepareNodeHarnessDir(ctx, p.WorkHarness, p.Platform, p.Req.PluginResolveOpts)
+	if err != nil {
+		return nil, err
+	}
+	qcHarnessDir := workHarnessDir
+	if p.QCHarness != nil {
+		qcHarnessDir, err = prepareNodeHarnessDir(ctx, *p.QCHarness, p.Platform, p.Req.PluginResolveOpts)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	pluginSocketDir := ""
+	publishPluginPort := p.HostOS != "linux"
+	if p.HostOS == "linux" {
+		pluginSocketDir = p.PluginSocketDir
+	}
+
+	spec := sandboxruntime.NodeContainerSpec{
+		Sandbox:              p.Sandbox,
+		HostOS:               p.HostOS,
+		ContainerName:        "sofa-node-" + uuid.NewString()[:12],
+		HostWorkspaceDir:     p.HostWorkspaceDir,
+		WritablePaths:        p.WritablePaths,
+		BundleDir:            p.BundleDir,
+		ImportsDir:           p.ImportsDir,
+		ArtifactsDir:         p.ArtifactsDir,
+		WorkToolsDir:         p.WorkToolsDir,
+		QCToolsDir:           p.QCToolsDir,
+		WorkSkillsDir:        dirJoin(p.SkillsRootDir, sandboxruntime.NodeWorkRole),
+		QCSkillsDir:          dirJoin(p.SkillsRootDir, sandboxruntime.NodeQCRole),
+		WorkSessionStoreDir:  p.WorkStoreDir,
+		QCSessionStoreDir:    p.QCStoreDir,
+		WorkHarnessDir:       workHarnessDir,
+		QCHarnessDir:         qcHarnessDir,
+		PluginSocketDir:      pluginSocketDir,
+		PublishPluginPort:    publishPluginPort,
+		NestingStorageVolume: p.NestingStorageVolume,
+	}
+
+	startCtx, cancel := context.WithTimeout(ctx, nodeContainerTimeout)
+	defer cancel()
+	handle, err := startNodeContainerFn(startCtx, r.sandboxEngine(), spec)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		return nil, fmt.Errorf("worker runner: start shared node container: %w", err)
+	}
+	dialSocketDir := pluginSocketDir
+	if p.HostOS == "linux" {
+		dialSocketDir = p.PluginSocketDialDir
+		if strings.TrimSpace(dialSocketDir) == "" {
+			dialSocketDir = pluginSocketDir
+		}
+	}
+	return &NodeContainerTarget{
+		ContainerName:   handle.ContainerName,
+		HostOS:          p.HostOS,
+		RuntimeBin:      p.Sandbox.Runtime,
+		PluginSocketDir: dialSocketDir,
+		HostPluginPort:  handle.HostPluginPort,
+	}, nil
+}
+
+// shortNodePluginSocketDir returns a short, private host pathname that resolves to the epoch-owned
+// plugin socket directory. Linux caps a unix socket pathname at 108 bytes including the NUL, while
+// the epoch directory is derived from TempRoot, the run id and the node segment, so dialing the
+// epoch path directly can overflow that limit long before the socket file name is appended. The
+// container keeps the epoch-owned mount (its `/.sofa/plugin/...` form is always short) and only the
+// host dial path is shortened.
+func shortNodePluginSocketDir(mountDir string) (string, error) {
+	sum := sha256.Sum256([]byte(mountDir))
+	name := "sofa-pl-" + hex.EncodeToString(sum[:])[:16]
+	// A go-plugin unix socket file name is a short `plugin<digits>`; 64 bytes leaves ample room in
+	// the 108-byte pathname budget.
+	bases := []string{filepath.Clean(os.TempDir())}
+	if bases[0] != "/tmp" {
+		bases = append(bases, "/tmp")
+	}
+	for _, base := range bases {
+		alias := filepath.Join(base, name)
+		if len(alias) > 64 {
+			continue
+		}
+		if err := os.Remove(alias); err != nil && !os.IsNotExist(err) {
+			continue
+		}
+		if err := os.Symlink(mountDir, alias); err != nil {
+			continue
+		}
+		return alias, nil
+	}
+	return "", fmt.Errorf("worker runner: no short plugin socket path available for %q", mountDir)
+}
+
+// stopNodeContainerForEpoch tears the node container down under its own timeout so a cancelled or
+// paused node can never leak a running container. It is registered with defer immediately after a
+// successful start.
+func (r *WorkerRunner) stopNodeContainerForEpoch(target *NodeContainerTarget) error {
+	if target == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), nodeContainerTeardownTimeout)
+	defer cancel()
+	err := stopNodeContainerFn(ctx, r.sandboxEngine(), target.ContainerName)
+	if err == nil || isNodeContainerAbsent(err) {
+		return nil
+	}
+	return fmt.Errorf("worker runner: stop shared node container %q: %w", target.ContainerName, err)
+}
+
+// isNodeContainerAbsent reports whether a stop failure is just an already-removed container, which
+// keeps teardown idempotent across runtimes that report it as an error.
+func isNodeContainerAbsent(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "no such container") || strings.Contains(msg, "not found")
+}
+
+// reapNodeContainerProcesses kills processes a closed session left behind inside the shared node
+// container. Reap failures are session warnings: the container is destroyed at the end of the
+// epoch, so a failed reap delays cleanup instead of invalidating the node.
+func (r *WorkerRunner) reapNodeContainerProcesses(req NodeExecutionRequest) {
+	target := req.NodeContainer
+	if target == nil {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), nodeReapTimeout)
+	defer cancel()
+	if err := reapNodeProcessesFn(ctx, r.sandboxEngine(), target.ContainerName); err != nil {
+		emitNodeContainerWarning(req, fmt.Errorf("worker runner: reap node container %q: %w", target.ContainerName, err))
+	}
+}
+
+// emitNodeContainerWarning surfaces a non-fatal node container lifecycle problem on the run event
+// stream. The runner has no logger, so events are the only observability surface.
+func emitNodeContainerWarning(req NodeExecutionRequest, err error) {
+	if err == nil || req.OnEvent == nil {
+		return
+	}
+	req.OnEvent(harnessruntime.Event{
+		TimestampUnixNano: time.Now().UnixNano(),
+		Kind:              harnessruntime.EventSessionWarning,
+		ErrorMessage:      err.Error(),
+	})
+}
+
+// dirJoin joins path segments, tolerating an empty base so callers never produce "/role".
+func dirJoin(base string, parts ...string) string {
+	joined := strings.TrimSpace(base)
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		if joined == "" {
+			joined = part
+			continue
+		}
+		joined = strings.TrimRight(joined, "/") + "/" + strings.TrimLeft(part, "/")
+	}
+	return joined
+}
+
+// nodeQCHarnessForContainer resolves the harness tree the shared node container must mount for the
+// QC role. Because the container is started once per epoch, an overridden QC harness has to be
+// mounted up front; a QC phase without criteria never launches a QC session, so it reuses the Work
+// tree and keeps the install/decode work at zero.
+func nodeQCHarnessForContainer(req NodeExecutionRequest, qcCriteria map[string]string) (*harnessspec.HarnessConfig, error) {
+	if req.Worker.QC == nil || len(qcCriteria) == 0 {
+		return nil, nil
+	}
+	effective := workerspec.EffectiveQCSettings(req.Worker)
+	if !effective.HarnessOverridden {
+		return nil, nil
+	}
+	cfg, err := lookupHarness(req.Harnesses, req.Worker.QC.Harness, "qc harness")
+	if err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+// nodeContainerName returns the shared container name, tolerating the absent target of host-runtime
+// nodes so callers never have to branch.
+func nodeContainerName(target *NodeContainerTarget) string {
+	if target == nil {
+		return ""
+	}
+	return target.ContainerName
+}

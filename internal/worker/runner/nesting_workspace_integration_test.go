@@ -110,6 +110,19 @@ func (e *volumeHostEngine) RemoveVolume(_ context.Context, _ sandboxspec.Sandbox
 	return nil
 }
 
+// StartNodeContainer returns a synthetic handle: these tests drive scripted sessions in-process, so
+// the shared epoch container is a naming contract rather than a real runtime object. The Git and
+// tamper-guard contracts under test do not depend on which engine backs the container.
+func (e *volumeHostEngine) StartNodeContainer(_ context.Context, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	return sandboxruntime.NodeContainerHandle{ContainerName: spec.ContainerName}, nil
+}
+
+// ReapProcesses and StopNodeContainer are no-ops because no process ever runs in the synthetic
+// container owned by this engine.
+func (e *volumeHostEngine) ReapProcesses(_ context.Context, _ string) error { return nil }
+
+func (e *volumeHostEngine) StopNodeContainer(_ context.Context, _ string) error { return nil }
+
 func (e *volumeHostEngine) volumes() (created, removed []string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -664,16 +677,18 @@ func TestWorkerRunnerNestingHandoffRejectionRevertsBothTreesIntegration(t *testi
 	assert.Equal(t, "feature-v1", gitOK(t, h.bareDir, "--git-dir="+h.bareDir, "show", outcome.WorkBranch+":allowed/feature.txt"))
 }
 
-// TestWorkerRunnerNestingQCRoundIsFullHistoryCloneIntegration proves every QC round gets its own
-// full-history clone of the trusted repo: no shallow file, no alternates back into the source, and a
-// history that reaches the base commit through the checkpoint commit. The round clone is removed when
-// the round ends and QC writes never reach the trusted repo or the published commit.
-func TestWorkerRunnerNestingQCRoundIsFullHistoryCloneIntegration(t *testing.T) {
+// TestWorkerRunnerNestingQCRoundAuditsSharedWorkspaceIntegration proves the slice-057 contract for a
+// nested container epoch: the shared node container has exactly one workspace mount, so QC audits the
+// epoch workspace in place. QC therefore sees the full BaseSHA..HEAD history of the trusted repo (no
+// shallow file, no alternates) instead of a per-round clone, and any write it attempts through the
+// mount is caught by the container QC tamper guard and fails the node.
+func TestWorkerRunnerNestingQCRoundAuditsSharedWorkspaceIntegration(t *testing.T) {
+	var workDir string
 	h := newNestingIntegrationHarness(t, nestingIntegrationOptions{
 		workScript: func(cfg harnessruntime.SessionConfig, launch runner.SessionLaunchRequest, h *nestingIntegrationHarness) {
-			workDir := launch.MountLayout.HostWorkspaceDir
+			workDir = launch.MountLayout.HostWorkspaceDir
 			h.writeFeature(workDir, launch.MountLayout.ArtifactsDir)
-			// A periodic checkpoint gives the QC round real history to clone.
+			// A periodic checkpoint gives the audited workspace real history past the base commit.
 			if text, ok := h.callTool(cfg, session.ToolSofaCheckpoint, map[string]any{
 				"completed": []string{"added feature.txt"}, "next_steps": []string{"finish"},
 			}); !ok {
@@ -689,22 +704,23 @@ func TestWorkerRunnerNestingQCRoundIsFullHistoryCloneIntegration(t *testing.T) {
 			qcDir := launch.MountLayout.HostWorkspaceDir
 			root := h.execRootPath()
 			trustedDir := filepath.Join(root, "trusted-repo")
-			h.checkTrue(filepath.Base(qcDir) == "qc-workspace-r1",
-				"every QC round must audit its own clone, got %q", filepath.Base(qcDir))
+			h.checkTrue(filepath.Clean(qcDir) == filepath.Clean(workDir),
+				"QC must audit the shared epoch workspace in place, got %q for workspace %q", qcDir, workDir)
 			_, shallowErr := os.Stat(filepath.Join(qcDir, ".git", "shallow"))
 			h.checkTrue(os.IsNotExist(shallowErr), "QC must never audit a shallow clone, %v", shallowErr)
 			_, alternatesErr := os.Stat(filepath.Join(qcDir, ".git", "objects", "info", "alternates"))
-			h.checkTrue(os.IsNotExist(alternatesErr), "QC must not borrow objects from the trusted repo, %v", alternatesErr)
+			h.checkTrue(os.IsNotExist(alternatesErr), "the audited workspace must not borrow objects, %v", alternatesErr)
 
-			// The base commit is reachable and the checkpoint commit is part of the clone's history.
+			// The base commit is reachable and the checkpoint commit is part of the history.
 			if out, catErr := h.gitOut(qcDir, "cat-file", "-e", h.baseSHA+"^{commit}"); catErr != nil {
-				h.failf("the QC clone must carry BaseSHA..HEAD: %v (%s)", catErr, out)
+				h.failf("the audited workspace must carry BaseSHA..HEAD: %v (%s)", catErr, out)
 			}
 			count, countErr := h.gitOut(qcDir, "rev-list", "--count", "HEAD")
 			h.checkTrue(countErr == nil && count != "1",
-				"the QC clone must keep full history past the base commit, got %q (%v)", count, countErr)
+				"the audited workspace must keep full history past the base commit, got %q (%v)", count, countErr)
 
-			// The QC round cannot reach the trusted repo: the clone is a physically independent copy.
+			// A write during the read-only QC window is rejected by the tamper guard, so it can never
+			// reach the trusted repo or the published commit either.
 			h.writeFile(filepath.Join(qcDir, "allowed", "qc_note.txt"), "qc\n")
 			_, leakErr := os.Stat(filepath.Join(trustedDir, "allowed", "qc_note.txt"))
 			h.checkTrue(os.IsNotExist(leakErr), "QC writes must never reach the trusted repo, %v", leakErr)
@@ -714,15 +730,15 @@ func TestWorkerRunnerNestingQCRoundIsFullHistoryCloneIntegration(t *testing.T) {
 	})
 
 	outcome, err := h.run()
-	require.NoError(t, err)
 	h.requireNoProblems(t)
-	require.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
+	require.Error(t, err, "a QC write must fail the node instead of passing the round")
+	assert.Contains(t, err.Error(), "worker runner: qc workspace tampered during read-only QC round 1: workspace: allowed/qc_note.txt")
+	assert.Equal(t, runner.StatusFailed, outcome.Status)
 
-	// QC writes never reach the published tree, and the Work image store was released exactly once.
-	assert.Equal(t, "feature-v1", gitOK(t, h.bareDir, "--git-dir="+h.bareDir, "show", outcome.WorkBranch+":allowed/feature.txt"))
+	// The published branch never carries the QC write.
 	show := exec.Command("git", "--git-dir="+h.bareDir, "show", outcome.WorkBranch+":allowed/qc_note.txt")
 	out, showErr := show.CombinedOutput()
-	assert.Error(t, showErr, "QC writes must never be published, got %s", string(out))
+	require.Error(t, showErr, "QC writes must never be published, got %s", string(out))
 
 	created, removed := h.engine.volumes()
 	require.Len(t, created, 1, "exactly one node-level Work image store")

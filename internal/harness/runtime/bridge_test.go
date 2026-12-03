@@ -15,11 +15,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/hashicorp/go-plugin/runner"
 	"github.com/lonegunmanb/sofa/internal/harness/runtime"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
@@ -582,4 +584,228 @@ func sandboxConfigForTest(ws, harnessDir, hostOS string) sandboxruntime.SessionM
 		HostWorkspaceDir: ws,
 		HarnessDir:       harnessDir,
 	}
+}
+
+func TestExecContainerOpenerLinuxUDS(t *testing.T) {
+	t.Parallel()
+
+	socketDir := t.TempDir()
+	spec := runtime.ExecRunnerSpec{
+		RuntimeBin:      "podman",
+		HostOS:          "linux",
+		ContainerName:   "sofa-node-1-abc",
+		Entrypoint:      "/.sofa/harness/work/sofa-harness-copilot",
+		WorkingDir:      "/workspace",
+		PluginSocketDir: socketDir,
+	}
+	cfg := runtime.ExecClientConfig(spec, runtime.OpenerOptions{
+		StartTimeout: 42 * time.Second,
+	})
+
+	// The exec launcher must never create a container and never rely on a host command.
+	assert.Nil(t, cfg.Cmd)
+	require.NotNil(t, cfg.RunnerFunc)
+	assert.True(t, cfg.AutoMTLS)
+	assert.True(t, cfg.SkipHostEnv)
+	assert.Equal(t, 42*time.Second, cfg.StartTimeout)
+	assert.NotNil(t, cfg.Logger)
+
+	cmd := exec.Command("ignored")
+	cmd.Env = []string{
+		"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
+		"PLUGIN_UNIX_SOCKET_DIR=" + socketDir,
+		"PLUGIN_CLIENT_CERT=cert-pem",
+		"PLUGIN_PROTOCOL_VERSIONS=1",
+		"HOST_SECRET=must-be-dropped",
+	}
+	r, err := cfg.RunnerFunc(nil, cmd, socketDir)
+	require.NoError(t, err)
+
+	execRunner, ok := r.(*runtime.ExecContainerRunner)
+	require.True(t, ok)
+	args := execRunner.Args()
+	require.GreaterOrEqual(t, len(args), 6)
+	assert.Equal(t, "podman", args[0])
+	assert.Equal(t, "exec", args[1])
+	assert.Equal(t, "-i", args[2])
+	assert.Equal(t, []string{"-w", "/workspace"}, args[3:5])
+	assert.Equal(t, spec.ContainerName, args[len(args)-2])
+	assert.Equal(t, spec.Entrypoint, args[len(args)-1])
+
+	// No `run`, no container lifecycle, and every handshake variable travels as -e.
+	assert.NotContains(t, args, "run")
+	assert.NotContains(t, args, "--name")
+	joined := strings.Join(args, "\x00")
+	assert.NotContains(t, joined, "HOST_SECRET")
+	assert.Contains(t, joined, "-e\x00PLUGIN_UNIX_SOCKET_DIR="+sandboxruntime.ContainerPluginDir)
+	assert.Contains(t, joined, "-e\x00PLUGIN_CLIENT_CERT=cert-pem")
+	assert.Contains(t, joined, "-e\x00PLUGIN_PROTOCOL_VERSIONS=1")
+
+	// Handshake env is rendered in deterministic order.
+	var envFlags []string
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == "-e" {
+			envFlags = append(envFlags, args[i+1])
+		}
+	}
+	require.NotEmpty(t, envFlags)
+	assert.Equal(t, append([]string(nil), envFlags...), sortedStrings(envFlags))
+
+	translator, ok := r.(runner.AddrTranslator)
+	require.True(t, ok)
+	// The container-side socket is translated to the host socket directory, and the reverse
+	// mapping of that same host path returns the container-side address the harness reports.
+	netType, hostAddr, err := translator.PluginToHost("unix", sandboxruntime.ContainerPluginDir+"/plugin987")
+	require.NoError(t, err)
+	assert.Equal(t, "unix", netType)
+	assert.Equal(t, filepath.Join(socketDir, "plugin987"), hostAddr)
+
+	revNet, revAddr, err := translator.HostToPlugin("unix", filepath.Join(socketDir, "plugin987"))
+	require.NoError(t, err)
+	assert.Equal(t, "unix", revNet)
+	assert.Equal(t, sandboxruntime.ContainerPluginDir+"/plugin987", revAddr)
+
+	// Anything outside the frozen forms is preserved unchanged instead of being rejected.
+	for _, addr := range []struct{ net, addr string }{
+		{"unix", "/tmp/outside"},
+		{"unix", sandboxruntime.ContainerPluginDir + "/nested/plugin987"},
+		{"unix", sandboxruntime.ContainerPluginDir},
+		{"unix", ""},
+		{"tcp", "127.0.0.1:19500"},
+		{"tcp", "not-an-address"},
+	} {
+		gotNet, gotAddr, gotErr := translator.PluginToHost(addr.net, addr.addr)
+		require.NoError(t, gotErr, addr.addr)
+		assert.Equal(t, addr.net, gotNet, addr.addr)
+		assert.Equal(t, addr.addr, gotAddr, addr.addr)
+	}
+	for _, unexpected := range []string{
+		"/host/plugin987",
+		filepath.Join(socketDir, "nested", "plugin987"),
+		socketDir,
+	} {
+		gotNet, gotAddr, gotErr := translator.HostToPlugin("unix", unexpected)
+		require.NoError(t, gotErr, unexpected)
+		assert.Equal(t, "unix", gotNet, unexpected)
+		assert.Equal(t, unexpected, gotAddr, unexpected)
+	}
+	gotNet, gotAddr, gotErr := translator.HostToPlugin("tcp", "127.0.0.1:19500")
+	require.NoError(t, gotErr)
+	assert.Equal(t, "tcp", gotNet)
+	assert.Equal(t, "127.0.0.1:19500", gotAddr)
+}
+
+func TestExecContainerOpenerWindowsTCP(t *testing.T) {
+	t.Parallel()
+
+	spec := runtime.ExecRunnerSpec{
+		RuntimeBin:     "podman.exe",
+		HostOS:         "windows",
+		ContainerName:  "sofa-node-1-abc",
+		Entrypoint:     "/.sofa/harness/qc/sofa-harness-copilot",
+		HostPluginPort: 49152,
+	}
+	cfg := runtime.ExecClientConfig(spec, runtime.OpenerOptions{})
+	assert.Nil(t, cfg.Cmd)
+	require.NotNil(t, cfg.RunnerFunc)
+	assert.True(t, cfg.AutoMTLS)
+	assert.True(t, cfg.SkipHostEnv)
+	assert.Equal(t, time.Minute, cfg.StartTimeout)
+
+	cmd := exec.Command("ignored")
+	cmd.Env = []string{
+		"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
+		"PLUGIN_UNIX_SOCKET_DIR=ignored",
+		"PLUGIN_MIN_PORT=1",
+		"PLUGIN_MAX_PORT=2",
+		"PLUGIN_PROTOCOL_VERSIONS=1",
+		"HOST_SECRET=must-be-dropped",
+	}
+	r, err := cfg.RunnerFunc(nil, cmd, t.TempDir())
+	require.NoError(t, err)
+
+	execRunner, ok := r.(*runtime.ExecContainerRunner)
+	require.True(t, ok)
+	args := execRunner.Args()
+	assert.Equal(t, []string{"exec", "-i"}, args[1:3])
+	assert.Equal(t, spec.ContainerName, args[len(args)-2])
+	assert.Equal(t, spec.Entrypoint, args[len(args)-1])
+
+	joined := strings.Join(args, "\x00")
+	assert.NotContains(t, joined, "PLUGIN_UNIX_SOCKET_DIR")
+	assert.NotContains(t, joined, "HOST_SECRET")
+	assert.Contains(t, joined, "-e\x00PLUGIN_MIN_PORT=19500")
+	assert.Contains(t, joined, "-e\x00PLUGIN_MAX_PORT=19500")
+
+	translator, ok := r.(runner.AddrTranslator)
+	require.True(t, ok)
+	netType, hostAddr, err := translator.PluginToHost("tcp", "127.0.0.1:19500")
+	require.NoError(t, err)
+	assert.Equal(t, "tcp", netType)
+	assert.Equal(t, "127.0.0.1:49152", hostAddr)
+
+	revNet, revAddr, err := translator.HostToPlugin("tcp", "127.0.0.1:49152")
+	require.NoError(t, err)
+	assert.Equal(t, "tcp", revNet)
+	assert.Equal(t, "127.0.0.1:19500", revAddr)
+
+	// Anything outside the single published loopback port is preserved unchanged.
+	for _, addr := range []struct{ net, addr string }{
+		{"tcp", "127.0.0.1:19501"},
+		{"tcp", "0.0.0.0:19500"},
+		{"tcp", "malformed"},
+		{"unix", sandboxruntime.ContainerPluginDir + "/plugin987"},
+	} {
+		gotNet, gotAddr, gotErr := translator.PluginToHost(addr.net, addr.addr)
+		require.NoError(t, gotErr, addr.addr)
+		assert.Equal(t, addr.net, gotNet, addr.addr)
+		assert.Equal(t, addr.addr, gotAddr, addr.addr)
+	}
+	for _, unexpected := range []string{"127.0.0.1:49153", "127.0.0.1", ".sofa/plugin/plugin987"} {
+		gotNet, gotAddr, gotErr := translator.HostToPlugin("tcp", unexpected)
+		require.NoError(t, gotErr, unexpected)
+		assert.Equal(t, "tcp", gotNet, unexpected)
+		assert.Equal(t, unexpected, gotAddr, unexpected)
+	}
+
+	// macOS hosts share the Windows TCP translation path.
+	macSpec := spec
+	macSpec.HostOS = "darwin"
+	macCfg := runtime.ExecClientConfig(macSpec, runtime.OpenerOptions{})
+	require.NotNil(t, macCfg.RunnerFunc)
+	macRunner, err := macCfg.RunnerFunc(nil, exec.Command("ignored"), t.TempDir())
+	require.NoError(t, err)
+	macTranslator, ok := macRunner.(runner.AddrTranslator)
+	require.True(t, ok)
+	_, macAddr, err := macTranslator.PluginToHost("tcp", "127.0.0.1:19500")
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1:49152", macAddr)
+	_, macRevAddr, err := macTranslator.HostToPlugin("tcp", "127.0.0.1:49152")
+	require.NoError(t, err)
+	assert.Equal(t, "127.0.0.1:19500", macRevAddr)
+}
+
+func TestExecContainerOpenerValidation(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		spec runtime.ExecRunnerSpec
+	}{
+		{"missing runtime", runtime.ExecRunnerSpec{HostOS: "linux", ContainerName: "c", Entrypoint: "/e", PluginSocketDir: "/s"}},
+		{"missing container", runtime.ExecRunnerSpec{RuntimeBin: "podman", HostOS: "linux", Entrypoint: "/e", PluginSocketDir: "/s"}},
+		{"missing entrypoint", runtime.ExecRunnerSpec{RuntimeBin: "podman", HostOS: "linux", ContainerName: "c", PluginSocketDir: "/s"}},
+		{"missing socket dir", runtime.ExecRunnerSpec{RuntimeBin: "podman", HostOS: "linux", ContainerName: "c", Entrypoint: "/e"}},
+		{"missing host port", runtime.ExecRunnerSpec{RuntimeBin: "podman", HostOS: "windows", ContainerName: "c", Entrypoint: "/e"}},
+	}
+	for _, tc := range cases {
+		_, err := runtime.NewExecContainerOpener(tc.spec, runtime.OpenerOptions{})
+		require.Error(t, err, tc.name)
+	}
+}
+
+func sortedStrings(in []string) []string {
+	out := append([]string(nil), in...)
+	sort.Strings(out)
+	return out
 }
