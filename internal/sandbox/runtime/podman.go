@@ -1235,6 +1235,7 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 		HostOS:               hostOS,
 		ContainerName:        spec.ContainerName,
 		Detached:             true,
+		SharedNodeContainer:  true,
 		PublishPluginPort:    publishPort,
 		ForAgentSession:      publishPort,
 		Entrypoint:           entrypoint,
