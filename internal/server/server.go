@@ -77,6 +77,12 @@ type Server struct {
 	internalAddr    string
 	internalErr     chan error
 	publicErr       chan error
+
+	// sessionRuntimeMu guards the lazily-initialised session-runtime digest cache. It is never
+	// held across blob I/O: lookups and stores are short critical sections.
+	sessionRuntimeMu      sync.Mutex
+	sessionRuntimeEntries map[string]sessionRuntimeCacheEntry
+	sessionRuntimeOrder   []string
 }
 
 // New validates security invariants and builds the dual-port Server without binding sockets yet.

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -11,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/blob"
+	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 )
 
 const digestLogFixture = `
@@ -250,4 +252,55 @@ func TestReadSessionRuntime_UnreadableLogYieldsNil(t *testing.T) {
 	digest := srv.readSessionRuntime(context.Background(), "run-x", "worker.x", 2)
 
 	assert.Nil(t, digest, "an unreadable log must leave runtime status nil rather than failing the request")
+}
+
+// Stat fails with a non-ErrNotFound error, exercising the best-effort uncached Get fallback.
+func (unreadableBlobStore) Stat(context.Context, string) (blob.ObjectMeta, error) {
+	return blob.ObjectMeta{}, errors.New("stat unavailable")
+}
+
+// TestSessionRuntimeCacheBounded proves the digest cache evicts oldest entries beyond its cap so
+// a long-lived server touching many runs/nodes cannot grow unboundedly.
+func TestSessionRuntimeCacheBounded(t *testing.T) {
+	srv := &Server{cfg: Config{}}
+
+	for i := 0; i < 600; i++ {
+		meta := blob.ObjectMeta{SizeBytes: int64(i), SHA256: "sha-" + strconv.Itoa(i)}
+		digest := &runtimeDigest{activePhase: string(SessionPhaseWork)}
+		srv.storeSessionRuntimeDigest(sessionRuntimeCacheKey("run-x", "node-"+strconv.Itoa(i), 1), meta, digest)
+	}
+
+	srv.sessionRuntimeMu.Lock()
+	entries := len(srv.sessionRuntimeEntries)
+	order := len(srv.sessionRuntimeOrder)
+	srv.sessionRuntimeMu.Unlock()
+
+	assert.LessOrEqual(t, entries, sessionRuntimeCacheCapacity, "cache must not exceed its capacity")
+	assert.Equal(t, sessionRuntimeCacheCapacity, entries)
+	assert.Equal(t, order, entries, "eviction order must stay in sync with the entry map")
+
+	// The oldest keys were evicted; the newest survive.
+	assert.Nil(t, srv.lookupSessionRuntimeDigest(sessionRuntimeCacheKey("run-x", "node-0", 1), blob.ObjectMeta{SizeBytes: 0, SHA256: "sha-0"}),
+		"the oldest entry must have been evicted")
+	assert.NotNil(t, srv.lookupSessionRuntimeDigest(sessionRuntimeCacheKey("run-x", "node-599", 1), blob.ObjectMeta{SizeBytes: 599, SHA256: "sha-599"}),
+		"the newest entry must still be cached")
+}
+
+// TestSessionRuntimeDigestCloneIsolatesCallers proves a cached digest cannot be mutated through
+// the copy handed to a caller.
+func TestSessionRuntimeDigestCloneIsolatesCallers(t *testing.T) {
+	original := &runtimeDigest{
+		activePhase: string(SessionPhaseWork),
+		roles: map[string]*roleRuntimeDigest{
+			"worker": {sessionID: "sess-1", round: 2, usage: &harnessruntime.TokenUsage{InputTokens: 10}},
+		},
+	}
+	cloned := original.clone()
+	cloned.roles["worker"].sessionID = "mutated"
+	cloned.roles["worker"].usage.InputTokens = 999
+	cloned.roles["gatekeeper"] = &roleRuntimeDigest{sessionID: "injected"}
+
+	assert.Equal(t, "sess-1", original.roles["worker"].sessionID)
+	assert.Equal(t, int64(10), original.roles["worker"].usage.InputTokens)
+	assert.NotContains(t, original.roles, "gatekeeper")
 }
