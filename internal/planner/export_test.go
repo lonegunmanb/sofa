@@ -1211,3 +1211,166 @@ merge "integrate" {
 	require.NoError(t, err)
 	assertNoHumanApprovalAttr(t, restored.Nodes())
 }
+
+func TestExportPlanSchedulingRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeExportHCL(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+sandbox "gpu_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  constraint {
+    attribute = "os"
+    value     = "linux"
+  }
+
+  affinity {
+    attribute = "cpu.model"
+    operator  = "regexp"
+    value     = "EPYC"
+    weight    = 40
+  }
+
+  resources {
+    cpus   = "8"
+    memory = "32g"
+
+    device "nvidia/gpu" {
+      count = 2
+
+      constraint {
+        attribute = "memory"
+        operator  = ">="
+        value     = "40g"
+      }
+
+      affinity {
+        attribute = "model"
+        value     = "H100"
+        weight    = 80
+      }
+    }
+  }
+
+  container_nesting {
+    resources {
+      cpus   = "2"
+      memory = "4g"
+    }
+  }
+}
+
+sandbox "host_dev" {
+  runtime = "host"
+
+  constraint {
+    attribute = "os"
+    value     = "darwin"
+  }
+
+  resources {
+    cpus   = "8"
+    memory = "32g"
+
+    device "apple/gpu" {
+      count = 1
+    }
+  }
+}
+
+sandbox "plain" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+`)
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{Context: context.Background(), Directory: rootDir})
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	require.NoError(t, cfg.RunPlan())
+
+	exported, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	byAddr := make(map[string]cty.Value, len(restored.Nodes()))
+	for _, node := range restored.Nodes() {
+		byAddr[node.Address] = node.Config
+	}
+
+	constraintType := cty.Object(map[string]cty.Type{
+		"attribute": cty.String,
+		"operator":  cty.String,
+		"value":     cty.String,
+	})
+	affinityType := cty.Object(map[string]cty.Type{
+		"attribute": cty.String,
+		"operator":  cty.String,
+		"value":     cty.String,
+		"weight":    cty.Number,
+	})
+	deviceType := cty.Object(map[string]cty.Type{
+		"name":        cty.String,
+		"count":       cty.Number,
+		"constraints": cty.List(constraintType),
+		"affinities":  cty.List(affinityType),
+	})
+	nestedResourcesType := cty.Object(map[string]cty.Type{"cpus": cty.String, "memory": cty.String})
+
+	gpu := byAddr["sandbox.gpu_env"]
+	require.False(t, gpu == cty.NilVal, "sandbox.gpu_env must survive the plan round-trip")
+	require.True(t, gpu.Type().HasAttribute("constraints"), "sandbox plan config must export constraints")
+	require.True(t, gpu.Type().HasAttribute("affinities"), "sandbox plan config must export affinities")
+
+	constraints := gpu.GetAttr("constraints")
+	require.Equal(t, cty.List(constraintType), constraints.Type())
+	require.Equal(t, "os", constraints.Index(cty.NumberIntVal(0)).GetAttr("attribute").AsString())
+	require.Equal(t, "=", constraints.Index(cty.NumberIntVal(0)).GetAttr("operator").AsString())
+	require.Equal(t, "linux", constraints.Index(cty.NumberIntVal(0)).GetAttr("value").AsString())
+
+	affinities := gpu.GetAttr("affinities")
+	require.Equal(t, cty.List(affinityType), affinities.Type())
+	require.Equal(t, "cpu.model", affinities.Index(cty.NumberIntVal(0)).GetAttr("attribute").AsString())
+	require.Equal(t, "regexp", affinities.Index(cty.NumberIntVal(0)).GetAttr("operator").AsString())
+	require.True(t, affinities.Index(cty.NumberIntVal(0)).GetAttr("weight").RawEquals(cty.NumberIntVal(40)))
+
+	devices := gpu.GetAttr("resources").GetAttr("devices")
+	require.Equal(t, cty.List(deviceType), devices.Type())
+	require.Equal(t, 1, devices.LengthInt())
+	device := devices.Index(cty.NumberIntVal(0))
+	require.Equal(t, "nvidia/gpu", device.GetAttr("name").AsString())
+	require.True(t, device.GetAttr("count").RawEquals(cty.NumberIntVal(2)))
+	deviceConstraints := device.GetAttr("constraints")
+	require.Equal(t, cty.List(constraintType), deviceConstraints.Type())
+	require.Equal(t, "memory", deviceConstraints.Index(cty.NumberIntVal(0)).GetAttr("attribute").AsString())
+	require.Equal(t, ">=", deviceConstraints.Index(cty.NumberIntVal(0)).GetAttr("operator").AsString())
+	deviceAffinities := device.GetAttr("affinities")
+	require.Equal(t, cty.List(affinityType), deviceAffinities.Type())
+	require.True(t, deviceAffinities.Index(cty.NumberIntVal(0)).GetAttr("weight").RawEquals(cty.NumberIntVal(80)))
+
+	// container_nesting resources must stay exactly {cpus, memory}: no devices.
+	require.Equal(t, nestedResourcesType, gpu.GetAttr("container_nesting").GetAttr("resources").Type())
+
+	host := byAddr["sandbox.host_dev"]
+	require.Equal(t, "darwin", host.GetAttr("constraints").Index(cty.NumberIntVal(0)).GetAttr("value").AsString())
+	hostDevices := host.GetAttr("resources").GetAttr("devices")
+	require.Equal(t, cty.List(deviceType), hostDevices.Type())
+	require.Equal(t, "apple/gpu", hostDevices.Index(cty.NumberIntVal(0)).GetAttr("name").AsString())
+	require.True(t, hostDevices.Index(cty.NumberIntVal(0)).GetAttr("count").RawEquals(cty.NumberIntVal(1)))
+	require.Equal(t, cty.ListValEmpty(constraintType), hostDevices.Index(cty.NumberIntVal(0)).GetAttr("constraints"))
+	require.Equal(t, cty.ListValEmpty(affinityType), hostDevices.Index(cty.NumberIntVal(0)).GetAttr("affinities"))
+
+	// Undeclared scheduling always encodes typed empty lists, never null.
+	plain := byAddr["sandbox.plain"]
+	require.Equal(t, cty.ListValEmpty(constraintType), plain.GetAttr("constraints"))
+	require.Equal(t, cty.ListValEmpty(affinityType), plain.GetAttr("affinities"))
+	require.True(t, plain.GetAttr("resources").IsNull())
+	require.Equal(t, cty.List(deviceType), plain.GetAttr("resources").Type().AttributeType("devices"))
+}

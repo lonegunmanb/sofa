@@ -204,3 +204,181 @@ sandbox "go_env" {
 	snapshot.Mounts[0].Target = "/mutated"
 	require.Equal(t, "/go/pkg/mod", block.SandboxConfig().Mounts[0].Target)
 }
+
+func TestSandboxPlannerHostResourcesAccepted(t *testing.T) {
+	dir := t.TempDir()
+	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
+sandbox "host_dev" {
+  runtime = "host"
+
+  constraint {
+    attribute = "os"
+    value     = "darwin"
+  }
+
+  resources {
+    cpus   = "8"
+    memory = "32g"
+
+    device "apple/gpu" {
+      count = 2
+    }
+  }
+}
+
+output "runtime" {
+  value = sandbox.host_dev.runtime
+}
+`)
+
+	cfg := newTestPlanner(t, dir, nil)
+	initPlanner(t, cfg, dir)
+	require.NoError(t, cfg.RunPlan())
+	require.Equal(t, "host", cfg.Outputs()[0].Value.AsString())
+
+	var block *sandboxspec.SandboxBlock
+	for _, vertex := range cfg.GetVertices() {
+		if candidate, ok := vertex.(*sandboxspec.SandboxBlock); ok {
+			block = candidate
+		}
+	}
+	require.NotNil(t, block)
+	planned := block.SandboxConfig()
+	require.Equal(t, []sandboxspec.ConstraintSpec{{Attribute: "os", Operator: "=", Value: "darwin"}}, planned.Constraints)
+	require.NotNil(t, planned.Resources)
+	require.Equal(t, []sandboxspec.DeviceSpec{{Name: "apple/gpu", Count: 2}}, planned.Resources.Devices)
+}
+
+func TestSandboxConfigReturnsDeepCopyOfScheduling(t *testing.T) {
+	dir := t.TempDir()
+	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
+sandbox "gpu_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  constraint {
+    attribute = "os"
+    value     = "linux"
+  }
+
+  affinity {
+    attribute = "arch"
+    value     = "arm64"
+    weight    = 10
+  }
+
+  resources {
+    cpus = "4"
+
+    device "nvidia/gpu" {
+      count = 1
+
+      constraint {
+        attribute = "memory"
+        operator  = ">="
+        value     = "40g"
+      }
+    }
+  }
+}
+`)
+
+	cfg := newTestPlanner(t, dir, nil)
+	initPlanner(t, cfg, dir)
+	require.NoError(t, cfg.RunPlan())
+
+	var block *sandboxspec.SandboxBlock
+	for _, vertex := range cfg.GetVertices() {
+		if candidate, ok := vertex.(*sandboxspec.SandboxBlock); ok {
+			block = candidate
+		}
+	}
+	require.NotNil(t, block)
+
+	snapshot := block.SandboxConfig()
+	snapshot.Constraints[0].Attribute = "arch"
+	snapshot.Affinities[0].Weight = 99
+	snapshot.Resources.Devices[0].Name = "gpu"
+	snapshot.Resources.Devices[0].Constraints[0].Value = "8g"
+
+	again := block.SandboxConfig()
+	require.Equal(t, "os", again.Constraints[0].Attribute)
+	require.Equal(t, 10, again.Affinities[0].Weight)
+	require.Equal(t, "nvidia/gpu", again.Resources.Devices[0].Name)
+	require.Equal(t, "40g", again.Resources.Devices[0].Constraints[0].Value)
+}
+
+func TestSandboxPlannerDynamicConstraintBlocks(t *testing.T) {
+	dir := t.TempDir()
+	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
+sandbox "gpu_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  dynamic "constraint" {
+    for_each = [{ attribute = "os", value = "linux" }]
+    content {
+      attribute = constraint.value.attribute
+      value     = constraint.value.value
+    }
+  }
+
+  resources {
+    cpus = "4"
+
+    device "nvidia/gpu" {
+      count = 2
+    }
+  }
+}
+`)
+
+	cfg := newTestPlanner(t, dir, nil)
+	initPlanner(t, cfg, dir)
+	require.NoError(t, cfg.RunPlan())
+
+	var block *sandboxspec.SandboxBlock
+	for _, vertex := range cfg.GetVertices() {
+		if candidate, ok := vertex.(*sandboxspec.SandboxBlock); ok {
+			block = candidate
+		}
+	}
+	require.NotNil(t, block)
+
+	planned := block.SandboxConfig()
+	require.Equal(t, []sandboxspec.ConstraintSpec{{Attribute: "os", Operator: "=", Value: "linux"}}, planned.Constraints)
+	require.NotNil(t, planned.Resources)
+	require.Equal(t, []sandboxspec.DeviceSpec{{Name: "nvidia/gpu", Count: 2}}, planned.Resources.Devices)
+}
+
+func TestSandboxPlannerRejectsDynamicDeviceBlocks(t *testing.T) {
+	dir := t.TempDir()
+	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
+sandbox "gpu_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  resources {
+    cpus = "4"
+
+    dynamic "device" {
+      for_each = [{ name = "nvidia/gpu", count = 2 }]
+      content {
+        name  = device.value.name
+        count = device.value.count
+      }
+    }
+  }
+}
+`)
+
+	cfg := newTestPlanner(t, dir, nil)
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), dir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+	err = cfg.Init(loaded.Blocks)
+	if err == nil {
+		err = cfg.RunPlan()
+	}
+	require.ErrorContains(t, err, "All device blocks must have 1 labels")
+}

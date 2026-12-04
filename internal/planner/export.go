@@ -515,34 +515,114 @@ func encodeSandboxConfig(cfg sandboxspec.SandboxConfig) cty.Value {
 	if len(mounts) > 0 {
 		mountsVal = cty.ListVal(mounts)
 	}
-	resourcesType := cty.Object(map[string]cty.Type{"cpus": cty.String, "memory": cty.String})
-	resourcesVal := encodeResourcesSpec(cfg.Resources)
 	return cty.ObjectVal(map[string]cty.Value{
 		"runtime":           cty.StringVal(cfg.Runtime),
 		"image":             cty.StringVal(cfg.Image),
 		"network":           cty.StringVal(cfg.Network),
 		"mounts":            mountsVal,
-		"resources":         resourcesVal,
-		"container_nesting": encodeContainerNesting(cfg.ContainerNesting, resourcesType),
+		"resources":         encodeResourcesSpec(cfg.Resources),
+		"constraints":       encodeConstraintSpecs(cfg.Constraints),
+		"affinities":        encodeAffinitySpecs(cfg.Affinities),
+		"container_nesting": encodeContainerNesting(cfg.ContainerNesting),
 	})
+}
+
+// constraintPlanType, affinityPlanType, devicePlanType and sandboxResourcesType
+// mirror the sandbox scheduling HCL surface inside the .sofaplan payload. The
+// nested engine resources stay limited to cpus/memory via nestedResourcesType,
+// because container_nesting never declares devices.
+var (
+	constraintPlanType = cty.Object(map[string]cty.Type{
+		"attribute": cty.String,
+		"operator":  cty.String,
+		"value":     cty.String,
+	})
+	affinityPlanType = cty.Object(map[string]cty.Type{
+		"attribute": cty.String,
+		"operator":  cty.String,
+		"value":     cty.String,
+		"weight":    cty.Number,
+	})
+	devicePlanType = cty.Object(map[string]cty.Type{
+		"name":        cty.String,
+		"count":       cty.Number,
+		"constraints": cty.List(constraintPlanType),
+		"affinities":  cty.List(affinityPlanType),
+	})
+	sandboxResourcesType = cty.Object(map[string]cty.Type{
+		"cpus":    cty.String,
+		"memory":  cty.String,
+		"devices": cty.List(devicePlanType),
+	})
+	nestedResourcesType = cty.Object(map[string]cty.Type{
+		"cpus":   cty.String,
+		"memory": cty.String,
+	})
+)
+
+func encodeConstraintSpecs(specs []sandboxspec.ConstraintSpec) cty.Value {
+	if len(specs) == 0 {
+		return cty.ListValEmpty(constraintPlanType)
+	}
+	values := make([]cty.Value, len(specs))
+	for i, spec := range specs {
+		values[i] = cty.ObjectVal(map[string]cty.Value{
+			"attribute": cty.StringVal(spec.Attribute),
+			"operator":  cty.StringVal(spec.Operator),
+			"value":     cty.StringVal(spec.Value),
+		})
+	}
+	return cty.ListVal(values)
+}
+
+func encodeAffinitySpecs(specs []sandboxspec.AffinitySpec) cty.Value {
+	if len(specs) == 0 {
+		return cty.ListValEmpty(affinityPlanType)
+	}
+	values := make([]cty.Value, len(specs))
+	for i, spec := range specs {
+		values[i] = cty.ObjectVal(map[string]cty.Value{
+			"attribute": cty.StringVal(spec.Attribute),
+			"operator":  cty.StringVal(spec.Operator),
+			"value":     cty.StringVal(spec.Value),
+			"weight":    cty.NumberIntVal(int64(spec.Weight)),
+		})
+	}
+	return cty.ListVal(values)
+}
+
+func encodeDeviceSpecs(specs []sandboxspec.DeviceSpec) cty.Value {
+	if len(specs) == 0 {
+		return cty.ListValEmpty(devicePlanType)
+	}
+	values := make([]cty.Value, len(specs))
+	for i, spec := range specs {
+		values[i] = cty.ObjectVal(map[string]cty.Value{
+			"name":        cty.StringVal(spec.Name),
+			"count":       cty.NumberIntVal(int64(spec.Count)),
+			"constraints": encodeConstraintSpecs(spec.Constraints),
+			"affinities":  encodeAffinitySpecs(spec.Affinities),
+		})
+	}
+	return cty.ListVal(values)
 }
 
 // encodeResourcesSpec renders an optional resource block as a cty object or a
 // typed null so the plan schema stays stable whether resources are declared.
 func encodeResourcesSpec(resources *sandboxspec.ResourcesSpec) cty.Value {
-	nullVal := cty.NullVal(cty.Object(map[string]cty.Type{"cpus": cty.String, "memory": cty.String}))
 	if resources == nil {
-		return nullVal
+		return cty.NullVal(sandboxResourcesType)
 	}
 	return cty.ObjectVal(map[string]cty.Value{
-		"cpus":   cty.StringVal(resources.CPUs),
-		"memory": cty.StringVal(resources.Memory),
+		"cpus":    cty.StringVal(resources.CPUs),
+		"memory":  cty.StringVal(resources.Memory),
+		"devices": encodeDeviceSpecs(resources.Devices),
 	})
 }
 
 // encodeContainerNesting serialises the resolved nested-engine contract into the
 // .sofaplan node config; a nil contract becomes a typed null.
-func encodeContainerNesting(nesting *sandboxspec.ContainerNestingSpec, resourcesType cty.Type) cty.Value {
+func encodeContainerNesting(nesting *sandboxspec.ContainerNestingSpec) cty.Value {
 	if nesting == nil {
 		return cty.NullVal(cty.Object(map[string]cty.Type{
 			"runtime":         cty.String,
@@ -550,10 +630,10 @@ func encodeContainerNesting(nesting *sandboxspec.ContainerNestingSpec, resources
 			"privileged":      cty.Bool,
 			"startup_timeout": cty.String,
 			"registry_mirror": cty.String,
-			"resources":       resourcesType,
+			"resources":       nestedResourcesType,
 		}))
 	}
-	resourcesVal := cty.NullVal(resourcesType)
+	resourcesVal := cty.NullVal(nestedResourcesType)
 	if nesting.Resources != nil {
 		resourcesVal = cty.ObjectVal(map[string]cty.Value{
 			"cpus":   cty.StringVal(nesting.Resources.CPUs),
