@@ -1,3 +1,5 @@
+//go:build linux || darwin || windows
+
 package sysinfo
 
 import (
@@ -7,6 +9,10 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/shirou/gopsutil/v4/common"
+	"github.com/shirou/gopsutil/v4/cpu"
+	"github.com/shirou/gopsutil/v4/mem"
 )
 
 type fakeReader struct {
@@ -465,5 +471,417 @@ func TestValidateReserveLiterals(t *testing.T) {
 	}
 	if err := ValidateCPUReserve(16000, "0.5"); err != nil {
 		t.Fatalf("valid cpu reserve rejected: %v", err)
+	}
+}
+
+type ctxProbeKey struct{}
+
+func TestDefaultHostReaderUsesGopsutilVirtualMemory(t *testing.T) {
+	t.Parallel()
+
+	reader := defaultHostReader{virtualMemory: func(context.Context) (*mem.VirtualMemoryStat, error) {
+		return &mem.VirtualMemoryStat{Total: 68719476736}, nil
+	}}
+
+	total, err := reader.VirtualMemory(context.Background())
+	if err != nil {
+		t.Fatalf("VirtualMemory: %v", err)
+	}
+	if total != 68719476736 {
+		t.Fatalf("VirtualMemory = %d, want 68719476736", total)
+	}
+}
+
+func TestDefaultHostReaderUsesGopsutilCPUModel(t *testing.T) {
+	t.Parallel()
+
+	t.Run("first non-empty trimmed model wins", func(t *testing.T) {
+		t.Parallel()
+		reader := defaultHostReader{cpuInfo: func(context.Context) ([]cpu.InfoStat, error) {
+			return []cpu.InfoStat{{ModelName: "AMD EPYC 7B12  "}, {ModelName: "ignored"}}, nil
+		}}
+
+		model, err := reader.CPUModel(context.Background())
+		if err != nil {
+			t.Fatalf("CPUModel: %v", err)
+		}
+		if want := "AMD EPYC 7B12"; model != want {
+			t.Fatalf("CPUModel = %q, want %q", model, want)
+		}
+	})
+
+	t.Run("empty slice yields empty model and nil error", func(t *testing.T) {
+		t.Parallel()
+		reader := defaultHostReader{cpuInfo: func(context.Context) ([]cpu.InfoStat, error) {
+			return nil, nil
+		}}
+
+		model, err := reader.CPUModel(context.Background())
+		if err != nil {
+			t.Fatalf("CPUModel on empty infos: %v", err)
+		}
+		if model != "" {
+			t.Fatalf("CPUModel = %q, want empty", model)
+		}
+	})
+
+	t.Run("seam error is surfaced", func(t *testing.T) {
+		t.Parallel()
+		cause := errors.New("cpuinfo unavailable")
+		reader := defaultHostReader{cpuInfo: func(context.Context) ([]cpu.InfoStat, error) {
+			return nil, cause
+		}}
+
+		model, err := reader.CPUModel(context.Background())
+		if model != "" {
+			t.Fatalf("CPUModel on error = %q, want empty", model)
+		}
+		if err == nil {
+			t.Fatal("expected an error from a failing cpu info seam")
+		}
+		if !errors.Is(err, cause) {
+			t.Fatalf("error %v does not wrap the upstream failure %v", err, cause)
+		}
+	})
+}
+
+func TestDefaultHostReaderPropagatesReaderErrors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("error is wrapped and total is zero", func(t *testing.T) {
+		t.Parallel()
+		cause := errors.New("boom")
+		reader := defaultHostReader{virtualMemory: func(context.Context) (*mem.VirtualMemoryStat, error) {
+			return nil, cause
+		}}
+
+		total, err := reader.VirtualMemory(context.Background())
+		if total != 0 {
+			t.Fatalf("VirtualMemory total = %d, want 0 on error", total)
+		}
+		if err == nil {
+			t.Fatal("expected an error from a failing memory seam")
+		}
+		if !errors.Is(err, cause) {
+			t.Fatalf("error %v does not wrap the upstream failure %v", err, cause)
+		}
+	})
+
+	t.Run("nil stat without error is an error, not a panic", func(t *testing.T) {
+		t.Parallel()
+		reader := defaultHostReader{virtualMemory: func(context.Context) (*mem.VirtualMemoryStat, error) {
+			return nil, nil
+		}}
+
+		total, err := reader.VirtualMemory(context.Background())
+		if total != 0 {
+			t.Fatalf("VirtualMemory total = %d, want 0", total)
+		}
+		if err == nil {
+			t.Fatal("expected an error for a nil memory stat")
+		}
+	})
+}
+
+func TestDefaultHostReaderContextForwarded(t *testing.T) {
+	t.Parallel()
+
+	wantCtx := context.WithValue(context.Background(), ctxProbeKey{}, "forwarded")
+
+	var seenMem, seenCPU context.Context
+	reader := defaultHostReader{
+		virtualMemory: func(ctx context.Context) (*mem.VirtualMemoryStat, error) {
+			seenMem = ctx
+			return &mem.VirtualMemoryStat{Total: 1 << 30}, nil
+		},
+		cpuInfo: func(ctx context.Context) ([]cpu.InfoStat, error) {
+			seenCPU = ctx
+			return []cpu.InfoStat{{ModelName: "CPU"}}, nil
+		},
+	}
+
+	if _, err := reader.VirtualMemory(wantCtx); err != nil {
+		t.Fatalf("VirtualMemory: %v", err)
+	}
+	if _, err := reader.CPUModel(wantCtx); err != nil {
+		t.Fatalf("CPUModel: %v", err)
+	}
+
+	if seenMem != wantCtx {
+		t.Fatal("VirtualMemory did not forward the caller context")
+	}
+	if seenCPU != wantCtx {
+		t.Fatal("CPUModel did not forward the caller context")
+	}
+	if got, ok := seenMem.Value(ctxProbeKey{}).(string); !ok || got != "forwarded" {
+		t.Fatalf("context value lost: %#v", seenMem.Value(ctxProbeKey{}))
+	}
+}
+
+func TestProbeWithDefaultReaderOnRealHost(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		t.Skipf("host probing is only implemented on linux/darwin/windows, running %s", runtime.GOOS)
+	}
+
+	info, err := Probe(context.Background(), ProbeOptions{})
+	if err != nil {
+		t.Fatalf("Probe with the default gopsutil reader: %v", err)
+	}
+	if info.TotalMemoryBytes == 0 {
+		t.Fatal("TotalMemoryBytes must be positive on a supported host")
+	}
+	if info.Attributes["cpu.cores"] == "" {
+		t.Fatalf("cpu.cores must be present: %#v", info.Attributes)
+	}
+	parsed, err := strconv.ParseUint(info.Attributes["memory.total"], 10, 64)
+	if err != nil {
+		t.Fatalf("memory.total %q is not a byte count: %v", info.Attributes["memory.total"], err)
+	}
+	if parsed != info.TotalMemoryBytes {
+		t.Fatalf("memory.total = %d, TotalMemoryBytes = %d", parsed, info.TotalMemoryBytes)
+	}
+}
+
+func TestDefaultHostReaderRejectsCanceledContext(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	reader := defaultHostReader{
+		virtualMemory: func(context.Context) (*mem.VirtualMemoryStat, error) {
+			t.Fatal("the memory seam must not run for a canceled context")
+			return nil, nil
+		},
+		cpuInfo: func(context.Context) ([]cpu.InfoStat, error) {
+			t.Fatal("the cpu seam must not run for a canceled context")
+			return nil, nil
+		},
+	}
+
+	total, err := reader.VirtualMemory(ctx)
+	if total != 0 {
+		t.Fatalf("VirtualMemory = %d, want 0 for a canceled context", total)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("VirtualMemory error = %v, want context.Canceled", err)
+	}
+
+	model, err := reader.CPUModel(ctx)
+	if model != "" {
+		t.Fatalf("CPUModel = %q, want empty for a canceled context", model)
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("CPUModel error = %v, want context.Canceled", err)
+	}
+}
+
+func TestProbeWithDefaultReaderCanceledContext(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	info, err := Probe(ctx, ProbeOptions{})
+	if err == nil {
+		t.Fatal("expected a memory warning error for a canceled context")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("Probe error = %v, want context.Canceled", err)
+	}
+	if _, ok := info.Attributes["memory.total"]; ok {
+		t.Fatalf("memory.total must be omitted for a canceled context: %#v", info.Attributes)
+	}
+	if _, ok := info.Attributes["cpu.model"]; ok {
+		t.Fatalf("cpu.model must be omitted for a canceled context: %#v", info.Attributes)
+	}
+	var sawModelWarning bool
+	for _, warning := range info.Warnings {
+		if strings.Contains(warning, "cpu model") {
+			sawModelWarning = true
+		}
+	}
+	if !sawModelWarning {
+		t.Fatalf("Warnings must record the canceled cpu model read, got %#v", info.Warnings)
+	}
+}
+
+func TestDefaultHostReaderUnsupportedGOOS(t *testing.T) {
+	t.Parallel()
+
+	for _, goos := range []string{"freebsd", "plan9", "netbsd", "openbsd", "solaris", "aix"} {
+		t.Run(goos, func(t *testing.T) {
+			t.Parallel()
+			reader := defaultHostReader{hostGOOS: func() string { return goos }}
+
+			total, err := reader.VirtualMemory(context.Background())
+			if total != 0 {
+				t.Fatalf("VirtualMemory = %d, want 0 on %s", total, goos)
+			}
+			if err == nil || !strings.Contains(err.Error(), "memory probing unsupported on "+goos) {
+				t.Fatalf("VirtualMemory error = %v, want the unsupported-platform degradation", err)
+			}
+
+			model, err := reader.CPUModel(context.Background())
+			if err != nil {
+				t.Fatalf("CPUModel on %s must not warn, got %v", goos, err)
+			}
+			if model != "" {
+				t.Fatalf("CPUModel = %q, want empty on %s", model, goos)
+			}
+		})
+	}
+}
+
+func TestDefaultHostReaderIgnoresInheritedHostProc(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skipf("HOST_PROC only redirects the Linux procfs backend, running %s", runtime.GOOS)
+	}
+	t.Setenv("HOST_PROC", "/proc/self")
+
+	reader := defaultHostReader{}
+	total, err := reader.VirtualMemory(context.Background())
+	if err != nil {
+		t.Fatalf("VirtualMemory must pin /proc and ignore HOST_PROC: %v", err)
+	}
+	if total == 0 {
+		t.Fatal("VirtualMemory must report the host total despite HOST_PROC=/proc/self")
+	}
+
+	info, err := Probe(context.Background(), ProbeOptions{})
+	if err != nil {
+		t.Fatalf("Probe must survive an inherited HOST_PROC override: %v", err)
+	}
+	if info.Attributes["memory.total"] == "" {
+		t.Fatalf("memory.total must be present despite HOST_PROC: %#v", info.Attributes)
+	}
+	if info.Attributes["cpu.cores"] == "" {
+		t.Fatalf("cpu.cores must be present despite HOST_PROC: %#v", info.Attributes)
+	}
+}
+
+func TestDefaultHostReaderCPUModeSelectionSkipsBlanks(t *testing.T) {
+	t.Parallel()
+
+	t.Run("whitespace and NUL leading models are skipped", func(t *testing.T) {
+		t.Parallel()
+		reader := defaultHostReader{cpuInfo: func(context.Context) ([]cpu.InfoStat, error) {
+			return []cpu.InfoStat{
+				{ModelName: "   "},
+				{ModelName: "\x00"},
+				{ModelName: "  \x00\x00  "},
+				{ModelName: "AMD EPYC 7B12  \x00"},
+				{ModelName: "ignored"},
+			}, nil
+		}}
+
+		model, err := reader.CPUModel(context.Background())
+		if err != nil {
+			t.Fatalf("CPUModel: %v", err)
+		}
+		if want := "AMD EPYC 7B12"; model != want {
+			t.Fatalf("CPUModel = %q, want %q", model, want)
+		}
+	})
+
+	t.Run("all-blank non-empty slice yields empty model and nil error", func(t *testing.T) {
+		t.Parallel()
+		reader := defaultHostReader{cpuInfo: func(context.Context) ([]cpu.InfoStat, error) {
+			return []cpu.InfoStat{{ModelName: "  "}, {ModelName: ""}, {ModelName: "\x00\x00"}}, nil
+		}}
+
+		model, err := reader.CPUModel(context.Background())
+		if err != nil {
+			t.Fatalf("CPUModel on all-blank infos: %v", err)
+		}
+		if model != "" {
+			t.Fatalf("CPUModel = %q, want empty", model)
+		}
+	})
+}
+
+func TestProbeOmitsBlankCPUModelWithoutWarning(t *testing.T) {
+	t.Parallel()
+
+	reader := defaultHostReader{
+		virtualMemory: func(context.Context) (*mem.VirtualMemoryStat, error) {
+			return &mem.VirtualMemoryStat{Total: 1 << 30}, nil
+		},
+		cpuInfo: func(context.Context) ([]cpu.InfoStat, error) {
+			return []cpu.InfoStat{{ModelName: " "}, {ModelName: "\x00"}, {ModelName: ""}}, nil
+		},
+	}
+
+	info, err := Probe(context.Background(), ProbeOptions{Reader: reader})
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if _, ok := info.Attributes["cpu.model"]; ok {
+		t.Fatalf("cpu.model must be omitted for all-blank infos: %#v", info.Attributes)
+	}
+	for _, warning := range info.Warnings {
+		if strings.Contains(warning, "cpu model") {
+			t.Fatalf("a successfully returned blank model must not warn, got %#v", info.Warnings)
+		}
+	}
+}
+
+func TestProbeWarnsAndOmitsModelOnCPUInfoError(t *testing.T) {
+	t.Parallel()
+
+	reader := defaultHostReader{
+		virtualMemory: func(context.Context) (*mem.VirtualMemoryStat, error) {
+			return &mem.VirtualMemoryStat{Total: 1 << 30}, nil
+		},
+		cpuInfo: func(context.Context) ([]cpu.InfoStat, error) {
+			return nil, errors.New("registry value read failed")
+		},
+	}
+
+	info, err := Probe(context.Background(), ProbeOptions{Reader: reader})
+	if err != nil {
+		t.Fatalf("a cpu-model failure must stay a warning: %v", err)
+	}
+	if _, ok := info.Attributes["cpu.model"]; ok {
+		t.Fatalf("cpu.model must be omitted when the backend errors: %#v", info.Attributes)
+	}
+	var sawModelWarning bool
+	for _, warning := range info.Warnings {
+		if strings.Contains(warning, "cpu model") && strings.Contains(warning, "registry value read failed") {
+			sawModelWarning = true
+		}
+	}
+	if !sawModelWarning {
+		t.Fatalf("Warnings must surface the upstream cpu info error, got %#v", info.Warnings)
+	}
+}
+
+// TestPinnedHostRootsPreservesCallerContext documents how the fixed procfs pin and caller
+// context forwarding coexist: the pin is a derived child context, so caller values,
+// deadlines and cancellation all keep propagating to the gopsutil backend.
+func TestPinnedHostRootsPreservesCallerContext(t *testing.T) {
+	// No HOST_PROC override here: t.Setenv is incompatible with t.Parallel, and the
+	// override-proof behavior is covered by TestDefaultHostReaderIgnoresInheritedHostProc.
+	parent := context.WithValue(context.Background(), ctxProbeKey{}, "forwarded")
+	pinned := pinnedHostRoots(parent)
+
+	if got, ok := pinned.Value(ctxProbeKey{}).(string); !ok || got != "forwarded" {
+		t.Fatalf("pinning dropped the caller context value: %#v", pinned.Value(ctxProbeKey{}))
+	}
+	env, ok := pinned.Value(common.EnvKey).(common.EnvMap)
+	if !ok {
+		t.Fatalf("pinned context must carry a common.EnvMap, got %#v", pinned.Value(common.EnvKey))
+	}
+	if got := env[common.HostProcEnvKey]; got != "/proc" {
+		t.Fatalf("pinned HostProc = %q, want /proc", got)
+	}
+	if got := env[common.HostSysEnvKey]; got != "/sys" {
+		t.Fatalf("pinned HostSys = %q, want /sys", got)
+	}
+
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := pinnedHostRoots(canceled).Err(); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pinning dropped parent cancellation: %v", err)
 	}
 }

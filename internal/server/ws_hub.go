@@ -16,7 +16,9 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 )
 
-const defaultWSClientBuffer = 64
+// defaultWSClientBuffer is deliberately generous: a dashboard that pauses briefly (tab switch,
+// GC, mobile radio wake-up) must ride out a streaming burst instead of being disconnected.
+const defaultWSClientBuffer = 512
 
 // WSEvent is the unified live event envelope streamed over /api/v1/ws.
 type WSEvent struct {
@@ -30,9 +32,28 @@ type WSEvent struct {
 }
 
 type wsClient struct {
-	runID  string
+	runID string
+	// topics is the subscriber's topic whitelist; nil means "every topic".
+	topics map[string]struct{}
 	ch     chan []byte
 	cancel context.CancelFunc
+}
+
+// parseWSTopics parses the ?topics= query grammar: comma separated names, surrounding whitespace
+// ignored, empty entries dropped. An empty result means "all topics" and is returned as nil.
+func parseWSTopics(raw string) map[string]struct{} {
+	var topics map[string]struct{}
+	for _, part := range strings.Split(raw, ",") {
+		name := strings.TrimSpace(part)
+		if name == "" {
+			continue
+		}
+		if topics == nil {
+			topics = make(map[string]struct{}, 2)
+		}
+		topics[name] = struct{}{}
+	}
+	return topics
 }
 
 // WSHub fans out Dapr PubSub events to global and run_id-filtered WebSocket subscribers.
@@ -54,7 +75,7 @@ func NewWSHub(bufferSize int) *WSHub {
 	}
 }
 
-func (h *WSHub) subscribe(runID string, cancel context.CancelFunc) (*wsClient, <-chan []byte, bool) {
+func (h *WSHub) subscribe(runID string, topics map[string]struct{}, cancel context.CancelFunc) (*wsClient, <-chan []byte, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -62,6 +83,7 @@ func (h *WSHub) subscribe(runID string, cancel context.CancelFunc) (*wsClient, <
 	}
 	c := &wsClient{
 		runID:  strings.TrimSpace(runID),
+		topics: topics,
 		ch:     make(chan []byte, h.bufferSize),
 		cancel: cancel,
 	}
@@ -101,9 +123,17 @@ func (h *WSHub) Publish(ev WSEvent) {
 		if c.runID != "" && c.runID != ev.RunID {
 			continue
 		}
+		if !c.wantsTopic(ev.Topic) {
+			continue
+		}
 		select {
 		case c.ch <- raw:
 		default:
+			// Streamed deltas are individually disposable: dropping the overflow keeps the
+			// dashboard connected and it re-syncs from the REST snapshot instead.
+			if isDroppableStreamingFrame(ev) {
+				continue
+			}
 			slow = append(slow, c)
 		}
 	}
@@ -114,6 +144,25 @@ func (h *WSHub) Publish(ev WSEvent) {
 			c.cancel()
 		}
 	}
+}
+
+// wantsTopic reports whether the subscriber subscribed to topic; a nil whitelist accepts all.
+func (c *wsClient) wantsTopic(topic string) bool {
+	if len(c.topics) == 0 {
+		return true
+	}
+	_, ok := c.topics[topic]
+	return ok
+}
+
+// isDroppableStreamingFrame classifies high-frequency node-log streaming frames, which may be
+// dropped under backpressure because they are individually replaceable by the next frame or the
+// node-log REST tail.
+func isDroppableStreamingFrame(ev WSEvent) bool {
+	if ev.Topic != daemon.EventsTopic {
+		return false
+	}
+	return strings.HasSuffix(ev.Type, "_delta") || ev.Type == "tool_shell_output"
 }
 
 // Close closes all active subscriber streams.
@@ -238,7 +287,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 
 	runID := strings.TrimSpace(r.URL.Query().Get("run_id"))
-	client, ch, ok := s.hub.subscribe(runID, cancel)
+	topics := parseWSTopics(r.URL.Query().Get("topics"))
+	client, ch, ok := s.hub.subscribe(runID, topics, cancel)
 	if !ok {
 		_ = conn.Close(websocket.StatusGoingAway, "server shutting down")
 		return

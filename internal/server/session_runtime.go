@@ -4,10 +4,13 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"strconv"
 	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 )
@@ -166,6 +169,9 @@ func applySessionRuntime(detail *NodeSessionDetail, role string, digest *runtime
 
 // readSessionRuntime best-effort reads the current-epoch log. Any read/parse failure or a
 // missing blob yields nil so the node-detail request still succeeds.
+//
+// The blob Store.Stat metadata (size + SHA-256) fingerprints the cached digest, so repeated
+// Node Inspector reads skip the object read entirely while a grown/rewritten log invalidates it.
 func (s *Server) readSessionRuntime(ctx context.Context, runID, nodeAddr string, epoch uint64) *runtimeDigest {
 	if s.cfg.BlobStore == nil {
 		return nil
@@ -173,14 +179,120 @@ func (s *Server) readSessionRuntime(ctx context.Context, runID, nodeAddr string,
 	if epoch == 0 {
 		epoch = 1
 	}
-	reader, _, err := s.cfg.BlobStore.Get(ctx, daemon.NodeLogBlobKey(runID, nodeAddr, epoch), "")
+	key := daemon.NodeLogBlobKey(runID, nodeAddr, epoch)
+	cacheKey := sessionRuntimeCacheKey(runID, nodeAddr, epoch)
+
+	meta, statErr := s.cfg.BlobStore.Stat(ctx, key)
+	cacheable := statErr == nil
+	if cacheable {
+		if cached := s.lookupSessionRuntimeDigest(cacheKey, meta); cached != nil {
+			return cached
+		}
+	} else if errors.Is(statErr, blob.ErrNotFound) {
+		return nil
+	}
+
+	reader, getMeta, err := s.cfg.BlobStore.Get(ctx, key, "")
 	if err != nil {
 		return nil
 	}
 	defer func() { _ = reader.Close() }()
 	digest, err := summarizeSessionRuntime(reader)
-	if err != nil {
+	if err != nil || digest == nil {
 		return nil
 	}
+	// Cache under the revision actually read. Stat ran before Get, so a concurrent overwrite in
+	// between makes meta stale; keying on Get's metadata prevents a digest derived from revision B
+	// being served for revision A.
+	fingerprint := getMeta
+	if !hasFingerprint(fingerprint) {
+		if !cacheable {
+			return digest
+		}
+		fingerprint = meta
+	}
+	s.storeSessionRuntimeDigest(cacheKey, fingerprint, digest)
 	return digest
+}
+
+// hasFingerprint reports whether meta carries the revision identity the cache keys on.
+func hasFingerprint(meta blob.ObjectMeta) bool {
+	return meta.SHA256 != "" || meta.SizeBytes != 0 || meta.Key != ""
+}
+
+// sessionRuntimeCacheCapacity bounds the digest cache so a long-lived server touching many
+// runs/nodes cannot grow without limit.
+const sessionRuntimeCacheCapacity = 512
+
+// sessionRuntimeCacheEntry pins a digest to the exact blob revision it was derived from.
+type sessionRuntimeCacheEntry struct {
+	size   int64
+	sha256 string
+	digest *runtimeDigest
+}
+
+func sessionRuntimeCacheKey(runID, nodeAddr string, epoch uint64) string {
+	return runID + "\x00" + nodeAddr + "\x00" + strconv.FormatUint(epoch, 10)
+}
+
+// lookupSessionRuntimeDigest returns a defensive copy of the cached digest when the stored
+// fingerprint still matches the on-disk blob, and nil otherwise.
+func (s *Server) lookupSessionRuntimeDigest(cacheKey string, meta blob.ObjectMeta) *runtimeDigest {
+	s.sessionRuntimeMu.Lock()
+	defer s.sessionRuntimeMu.Unlock()
+	entry, ok := s.sessionRuntimeEntries[cacheKey]
+	if !ok || entry.digest == nil || entry.size != meta.SizeBytes || entry.sha256 != meta.SHA256 {
+		return nil
+	}
+	return entry.digest.clone()
+}
+
+// storeSessionRuntimeDigest records the digest under a FIFO-evicted bounded cache.
+func (s *Server) storeSessionRuntimeDigest(cacheKey string, meta blob.ObjectMeta, digest *runtimeDigest) {
+	if digest == nil {
+		return
+	}
+	s.sessionRuntimeMu.Lock()
+	defer s.sessionRuntimeMu.Unlock()
+	if s.sessionRuntimeEntries == nil {
+		s.sessionRuntimeEntries = make(map[string]sessionRuntimeCacheEntry, sessionRuntimeCacheCapacity)
+	}
+	if _, exists := s.sessionRuntimeEntries[cacheKey]; !exists {
+		if len(s.sessionRuntimeOrder) >= sessionRuntimeCacheCapacity {
+			oldest := s.sessionRuntimeOrder[0]
+			s.sessionRuntimeOrder = s.sessionRuntimeOrder[1:]
+			delete(s.sessionRuntimeEntries, oldest)
+		}
+		s.sessionRuntimeOrder = append(s.sessionRuntimeOrder, cacheKey)
+	}
+	s.sessionRuntimeEntries[cacheKey] = sessionRuntimeCacheEntry{
+		size:   meta.SizeBytes,
+		sha256: meta.SHA256,
+		digest: digest.clone(),
+	}
+}
+
+// clone deep-copies the digest so callers can never mutate cached state through the returned
+// maps, role structs, or usage pointers.
+func (d *runtimeDigest) clone() *runtimeDigest {
+	if d == nil {
+		return nil
+	}
+	out := &runtimeDigest{activePhase: d.activePhase}
+	if d.roles != nil {
+		out.roles = make(map[string]*roleRuntimeDigest, len(d.roles))
+		for role, src := range d.roles {
+			if src == nil {
+				out.roles[role] = nil
+				continue
+			}
+			cp := &roleRuntimeDigest{sessionID: src.sessionID, round: src.round}
+			if src.usage != nil {
+				usage := *src.usage
+				cp.usage = &usage
+			}
+			out.roles[role] = cp
+		}
+	}
+	return out
 }

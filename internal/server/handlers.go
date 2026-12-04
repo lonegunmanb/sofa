@@ -20,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	daprclient "github.com/dapr/go-sdk/client"
@@ -41,6 +42,7 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -60,7 +62,7 @@ type Backend interface {
 	ResumeRun(ctx context.Context, runID string) (*run.ResumeRunResp, error)
 	DeleteRun(ctx context.Context, runID string) (*run.DeleteRunResp, error)
 	RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error)
-	ListDecisions(ctx context.Context, runID string) (*run.ListDecisionsResp, error)
+	ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error)
 	ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr string) (*run.ListDecisionsResp, error)
 	GetNodeState(ctx context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error)
 	EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error)
@@ -175,7 +177,7 @@ func (b *daprBackend) RerunNode(ctx context.Context, runID string, req *run.Reru
 	return rc.RerunNode(ctx, req)
 }
 
-func (b *daprBackend) ListDecisions(ctx context.Context, runID string) (*run.ListDecisionsResp, error) {
+func (b *daprBackend) ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
 	c, err := b.client()
 	if err != nil {
 		return nil, err
@@ -184,7 +186,10 @@ func (b *daprBackend) ListDecisions(ctx context.Context, runID string) (*run.Lis
 	if err != nil {
 		return nil, err
 	}
-	return rc.ListDecisions(ctx, &run.ListDecisionsReq{})
+	if req == nil {
+		req = &run.ListDecisionsReq{}
+	}
+	return rc.ListDecisions(ctx, req)
 }
 
 // ListNodeTrapDecisions reads the RunActor-owned trap cards parked for one host. Merge hosts and
@@ -730,6 +735,17 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Sanitize a copy: the RunActor state returned by the backend must never be mutated by a
+	// read path, otherwise a later non-revealing request would leak the revealed values.
+	var nodes []run.NodeRunSummary
+	if st.Nodes != nil {
+		nodes = make([]run.NodeRunSummary, len(st.Nodes))
+		copy(nodes, st.Nodes)
+		for i := range nodes {
+			nodes[i].AfterSteps = sanitizeSummaryAfterSteps(st.Nodes[i].AfterSteps, reveal)
+		}
+	}
+
 	writeJSON(w, http.StatusOK, RunDetailResponse{
 		RunID:        st.RunID,
 		Namespace:    st.Namespace,
@@ -738,7 +754,7 @@ func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 		PlanBlobKey:  st.PlanBlobKey,
 		PlanSHA256:   st.PlanSHA256,
 		ErrorMessage: st.ErrorMessage,
-		Nodes:        st.Nodes,
+		Nodes:        nodes,
 		Outputs:      outputs,
 		Sources:      st.Sources,
 		Preserves:    st.Preserves,
@@ -832,11 +848,9 @@ func renderCtyValue(val cty.Value, reveal bool) (any, error) {
 		if err != nil {
 			return nil, err
 		}
-		var native any
-		if err := json.Unmarshal(encoded, &native); err != nil {
-			return nil, err
-		}
-		return native, nil
+		// json.RawMessage marshals verbatim, so the encoded primitive is emitted as-is instead of
+		// being decoded into an `any` only for writeJSON to re-encode it.
+		return json.RawMessage(encoded), nil
 	}
 }
 
@@ -1557,9 +1571,26 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// decisionFanOutLimit caps concurrent RunActor decision reads so a wide board never opens hundreds
+// of Dapr gRPC calls at once.
+const decisionFanOutLimit = 8
+
+// runStatusCanOwnPendingDecision reports whether a run may still park a pending decision card.
+// Terminal runs (SUCCEEDED/FAILED/DELETED) can only hold stale cards, so badge queries skip them.
+func runStatusCanOwnPendingDecision(status run.RunStatus) bool {
+	switch status {
+	case run.RunStatusRunning, run.RunStatusWaitingHuman, run.RunStatusPausing, run.RunStatusPaused:
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
-	runIDFilter := strings.TrimSpace(r.URL.Query().Get("run_id"))
-	statusFilter := node.DecisionCardStatus(strings.ToUpper(strings.TrimSpace(r.URL.Query().Get("status"))))
+	q := r.URL.Query()
+	runIDFilter := strings.TrimSpace(q.Get("run_id"))
+	statusFilter := node.DecisionCardStatus(strings.ToUpper(strings.TrimSpace(q.Get("status"))))
+	countOnly := strings.EqualFold(strings.TrimSpace(q.Get("count_only")), "true")
 
 	var runIDs []string
 	if runIDFilter != "" {
@@ -1570,36 +1601,81 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		// A pending-badge query only cares about runs that can still own a pending card, so skip
+		// terminal runs before fanning out. Every other status filter keeps the full run sweep.
+		pruneInactive := statusFilter == node.DecisionStatusPending
 		if listResp != nil {
 			for _, rs := range listResp.Runs {
-				if rs.Status != run.RunStatusDeleted {
-					runIDs = append(runIDs, rs.RunID)
+				if rs.Status == run.RunStatusDeleted {
+					continue
 				}
+				if pruneInactive && !runStatusCanOwnPendingDecision(rs.Status) {
+					continue
+				}
+				runIDs = append(runIDs, rs.RunID)
 			}
 		}
 	}
+
+	var (
+		mu        sync.Mutex
+		scopedErr error
+		// Results are written into the slot of the run that produced them, so the flattened
+		// response always follows ListRuns order instead of goroutine completion order.
+		perRun   = make([][]node.DecisionCard, len(runIDs))
+		perCount = make([]int, len(runIDs))
+	)
+	g, gctx := errgroup.WithContext(r.Context())
+	g.SetLimit(decisionFanOutLimit)
+	for i, rid := range runIDs {
+		i, rid := i, rid
+		g.Go(func() error {
+			resp, err := s.cfg.Backend.ListDecisions(gctx, rid, &run.ListDecisionsReq{Status: statusFilter})
+			if err != nil {
+				if runIDFilter != "" {
+					mu.Lock()
+					scopedErr = err
+					mu.Unlock()
+				}
+				return nil
+			}
+			if resp == nil {
+				return nil
+			}
+			cards := make([]node.DecisionCard, 0, len(resp.Decisions))
+			for _, card := range resp.Decisions {
+				if statusFilter != "" && card.Status != statusFilter {
+					continue
+				}
+				cards = append(cards, card)
+			}
+			perRun[i] = cards
+			perCount[i] = len(cards)
+			return nil
+		})
+	}
+	_ = g.Wait()
 
 	decisions := make([]node.DecisionCard, 0)
-	for _, rid := range runIDs {
-		resp, err := s.cfg.Backend.ListDecisions(r.Context(), rid)
-		if err != nil {
-			if runIDFilter != "" {
-				decodeRunBackendError(w, err)
-				return
-			}
-			continue
-		}
-		if resp == nil {
-			continue
-		}
-		for _, card := range resp.Decisions {
-			if statusFilter != "" && card.Status != statusFilter {
-				continue
-			}
-			decisions = append(decisions, card)
+	total := 0
+	for i := range perRun {
+		total += perCount[i]
+		if !countOnly {
+			decisions = append(decisions, perRun[i]...)
 		}
 	}
 
+	mu.Lock()
+	fanOutErr := scopedErr
+	mu.Unlock()
+	if runIDFilter != "" && fanOutErr != nil {
+		decodeRunBackendError(w, fanOutErr)
+		return
+	}
+	if countOnly {
+		writeJSON(w, http.StatusOK, map[string]any{"count": total})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"decisions": decisions})
 }
 
@@ -1677,7 +1753,7 @@ func (s *Server) locateDecisionOwner(ctx context.Context, cardID string) (runID,
 		if rs.Status == run.RunStatusDeleted {
 			continue
 		}
-		decResp, dErr := s.cfg.Backend.ListDecisions(ctx, rs.RunID)
+		decResp, dErr := s.cfg.Backend.ListDecisions(ctx, rs.RunID, nil)
 		if dErr != nil || decResp == nil {
 			continue
 		}
@@ -1923,7 +1999,7 @@ func (s *Server) findArtifactInRun(ctx context.Context, runID, artifactID string
 			}
 		}
 	}
-	if decResp, dErr := s.cfg.Backend.ListDecisions(ctx, runID); dErr == nil && decResp != nil {
+	if decResp, dErr := s.cfg.Backend.ListDecisions(ctx, runID, nil); dErr == nil && decResp != nil {
 		for _, card := range decResp.Decisions {
 			for _, art := range card.Artifacts {
 				if art.ID == artifactID {
