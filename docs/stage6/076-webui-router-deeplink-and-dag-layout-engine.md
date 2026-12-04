@@ -141,7 +141,7 @@ export function buildRunNodeShareUrl(runId: string, nodeAddr?: string): string
    ): { connectedNodeIds: Set<string>; connectedEdgeKeys: Set<string> }
    ```
    - `buildDagGeometryKey` 仅提取决定节点几何坐标与复合折叠分组的结构特征（各节点的 `canonical_address`、`kind`、`parent_dynamic_addr`、排序后的 `depends_on`、是否在 `expandedAddrs` 中、以及动态子切片是否满足 `status === 'SUCCEEDED'` 折叠条件，外加 `unfoldSucceededGroups`），**忽略纯视觉字段（如 `current_epoch`、`work_branch`、`commit_sha`、`error_message` 或非折叠子切片在 `QUEUED_SLOT -> RUNNING -> WAITING_HUMAN -> FAILED` 间的状态切换）**，供 `077` `DagCanvas.vue` 在高频状态流中跳过 `O(V + E)` 坐标重排；
-   - `computeCausalSubgraph`：若 `!focusId` 或未命中节点，返回两个空 `Set`；否则向上递归全部祖先、向下递归全部后代，收集途经的所有节点 ID 与 `${src}->${dst}` 边键。
+   - `computeCausalSubgraph`：若 `!focusId` 或未命中节点，返回两个空 `Set`；**必须先用单趟遍历构建正向与反向邻接表 `dependentsById: Map<string, string[]>`**，再向上递归全部祖先、向下递归全部后代，保证时间复杂度严格为线性 **`O(V + E)`**（严禁在 `walkDown` 每步递归中全表扫描 `nodes` 调 `deps.includes` 退化为 `O(V × E)`）。
 
 ---
 

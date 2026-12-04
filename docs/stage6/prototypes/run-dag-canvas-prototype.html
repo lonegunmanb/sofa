@@ -81,6 +81,19 @@
       animation: urlFocusPulse 1.6s ease-out 2;
     }
 
+    .lod-far .edge-running-flow,
+    .is-page-hidden .edge-running-flow,
+    .is-page-hidden .node-running-glow::after {
+      animation-play-state: paused !important;
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .edge-running-flow,
+      .node-running-glow::after {
+        animation: none !important;
+      }
+    }
+
     .lod-far .node-lod-detail {
       display: none !important;
     }
@@ -244,15 +257,12 @@
     <!-- Left/Main: Infinite Interactive Pan & Zoom DAG Canvas -->
     <div id="dagViewport" class="relative flex-1 min-w-0 h-full overflow-hidden dag-viewport-bg cursor-grab active:cursor-grabbing">
 
-      <!-- World Transform Container -->
-      <div id="dagWorld" class="absolute top-0 left-0 origin-top-left" style="will-change: transform;">
-        <svg id="dagEdgesSvg" class="absolute top-0 left-0 pointer-events-none overflow-visible">
+      <!-- World Transform Container (dynamic will-change only while interacting) -->
+      <div id="dagWorld" class="absolute top-0 left-0 origin-top-left">
+        <svg id="dagEdgesSvg" class="dag-edges-static absolute top-0 left-0 pointer-events-none overflow-visible">
           <defs>
             <marker id="arrow-done" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto">
               <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#10b981" fill-opacity="0.75" />
-            </marker>
-            <marker id="arrow-running" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
-              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8" />
             </marker>
             <marker id="arrow-focus" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto">
               <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#facc15" />
@@ -263,6 +273,15 @@
           </defs>
           <g id="dagRankGuides"></g>
           <g id="dagEdgesGroup"></g>
+        </svg>
+
+        <svg id="dagEdgesActiveSvg" class="dag-edges-active absolute top-0 left-0 pointer-events-none overflow-visible">
+          <defs>
+            <marker id="arrow-running" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
+              <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38bdf8" />
+            </marker>
+          </defs>
+          <g id="dagEdgesActiveGroup"></g>
         </svg>
 
         <!-- HTML Node Layer -->
@@ -297,17 +316,26 @@
         <span class="flex items-center gap-1.5"><span class="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>已完成</span>
       </div>
 
-      <!-- Bottom-Right Interactive Minimap Radar -->
-      <div class="absolute bottom-4 right-4 z-20 bg-[#0b1120]/95 border border-slate-700/90 rounded-xl p-2 shadow-2xl backdrop-blur">
-        <div class="flex items-center justify-between text-[10px] text-slate-400 mb-1 px-0.5">
-          <span class="font-medium text-slate-300">全景鹰眼导航 (点击/拖拽瞬移)</span>
-          <span id="minimapStats" class="mono text-sky-400"></span>
+      <!-- Draggable & Collapsible Interactive Minimap Radar -->
+      <div id="minimapPanel" data-stop-pan="1" class="absolute bottom-4 right-4 z-20 bg-[#0b1120]/95 border border-slate-700/90 rounded-xl p-2 shadow-2xl backdrop-blur select-none">
+        <div id="minimapDragHandle" data-testid="dag-minimap-drag-handle" class="flex items-center justify-between gap-2 text-[10px] text-slate-400 px-0.5 cursor-move" title="按住拖动小窗位置">
+          <span class="font-medium text-slate-300 flex items-center gap-1">
+            <i data-lucide="move" class="w-3 h-3 text-slate-400"></i>
+            <span>全景鹰眼</span>
+          </span>
+          <div class="flex items-center gap-1.5">
+            <span id="minimapStats" class="mono text-sky-400"></span>
+            <button id="btnToggleMinimap" data-testid="dag-minimap-toggle" type="button" class="px-1.5 py-0.2 rounded bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[10px] text-slate-200" title="折叠或展开鹰眼缩略图">
+              收起 ▾
+            </button>
+          </div>
         </div>
-        <svg id="minimapSvg" width="228" height="116" class="rounded-lg bg-[#050811] border border-slate-800 cursor-crosshair block">
-          <g id="minimapEdges"></g>
-          <g id="minimapNodes"></g>
-          <rect id="minimapViewportRect" x="0" y="0" width="60" height="40" fill="rgba(56, 189, 248, 0.12)" stroke="#38bdf8" stroke-width="1.5" rx="3" />
-        </svg>
+        <div id="minimapBody" class="mt-1.5">
+          <svg id="minimapSvg" data-testid="dag-minimap" width="228" height="116" class="rounded-lg bg-[#050811] border border-slate-800 cursor-crosshair block">
+            <g id="minimapNodes"></g>
+            <rect id="minimapViewportRect" x="0" y="0" width="60" height="40" fill="rgba(56, 189, 248, 0.12)" stroke="#38bdf8" stroke-width="1.5" rx="3" />
+          </svg>
+        </div>
       </div>
     </div>
 
@@ -540,9 +568,10 @@
       worldWidth: 3400,
       worldHeight: 1300,
       layoutBoxes: new Map(),
+      minimapCollapsed: false,
 
-      varsPanelOpen: true,
-      drawerTab: 'vars',
+      varsPanelOpen: false,
+      drawerTab: 'outputs',
       revealOutputs: false,
       varsScope: 'namespace',
       varsFilter: '',
@@ -647,6 +676,14 @@
       if (!focusId) return { connectedNodes, connectedEdges };
       const byId = new Map(state.nodes.map((n) => [n.id, n]));
       if (!byId.has(focusId)) return { connectedNodes, connectedEdges };
+      const dependentsById = new Map();
+      for (const n of state.nodes) {
+        if (!n.deps) continue;
+        for (const depId of n.deps) {
+          if (!dependentsById.has(depId)) dependentsById.set(depId, []);
+          dependentsById.get(depId).push(n.id);
+        }
+      }
       connectedNodes.add(focusId);
       function walkUp(currId) {
         const node = byId.get(currId);
@@ -659,11 +696,10 @@
         }
       }
       function walkDown(currId) {
-        for (const n of state.nodes) {
-          if (n.deps && n.deps.includes(currId)) {
-            connectedEdges.add(`${currId}->${n.id}`);
-            if (!connectedNodes.has(n.id)) { connectedNodes.add(n.id); walkDown(n.id); }
-          }
+        const children = dependentsById.get(currId) || [];
+        for (const childId of children) {
+          connectedEdges.add(`${currId}->${childId}`);
+          if (!connectedNodes.has(childId)) { connectedNodes.add(childId); walkDown(childId); }
         }
       }
       walkUp(focusId);
@@ -795,6 +831,9 @@
       const svgEl = document.getElementById('dagEdgesSvg');
       svgEl.setAttribute('width', state.worldWidth);
       svgEl.setAttribute('height', state.worldHeight);
+      const activeSvgEl = document.getElementById('dagEdgesActiveSvg');
+      activeSvgEl.setAttribute('width', state.worldWidth);
+      activeSvgEl.setAttribute('height', state.worldHeight);
       const nodesLayer = document.getElementById('dagNodesLayer');
       nodesLayer.style.width = `${state.worldWidth}px`;
       nodesLayer.style.height = `${state.worldHeight}px`;
@@ -807,8 +846,8 @@
       }
       document.getElementById('dagRankGuides').innerHTML = guidesHtml;
 
-      let edgesHtml = '';
-      let miniEdgesHtml = '';
+      let staticEdgesHtml = '';
+      let activeEdgesHtml = '';
       for (const target of state.nodes) {
         const tBox = state.layoutBoxes.get(target.id);
         if (!tBox || !target.deps) continue;
@@ -827,11 +866,13 @@
           if (isFocusPath) { stroke = '#facc15'; width = 2.6; opacity = 0.96; marker = 'url(#arrow-focus)'; }
           else if (isRunningEdge) { stroke = '#38bdf8'; width = 2.4; opacity = 0.92; marker = 'url(#arrow-running)'; extraCls = 'edge-running-flow'; }
           else if (isDoneEdge) { stroke = '#10b981'; width = 1.8; marker = 'url(#arrow-done)'; }
-          edgesHtml += `<path d="${dPath}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-opacity="${opacity}" marker-end="${marker}" class="${extraCls}" />`;
-          miniEdgesHtml += `<line x1="${sx}" y1="${sy}" x2="${tx}" y2="${ty}" stroke="${isRunningEdge ? '#38bdf8' : '#334155'}" stroke-width="8" stroke-opacity="0.65" />`;
+          const pathHtml = `<path d="${dPath}" fill="none" stroke="${stroke}" stroke-width="${width}" stroke-opacity="${opacity}" marker-end="${marker}" class="${extraCls}" />`;
+          if (extraCls === 'edge-running-flow') activeEdgesHtml += pathHtml;
+          else staticEdgesHtml += pathHtml;
         }
       }
-      document.getElementById('dagEdgesGroup').innerHTML = edgesHtml;
+      document.getElementById('dagEdgesGroup').innerHTML = staticEdgesHtml;
+      document.getElementById('dagEdgesActiveGroup').innerHTML = activeEdgesHtml;
 
       let nodesHtml = '';
       let miniNodesHtml = '';
@@ -900,11 +941,12 @@
       }
       nodesLayer.innerHTML = nodesHtml;
 
-      const miniSvg = document.getElementById('minimapSvg');
-      miniSvg.setAttribute('viewBox', `0 0 ${state.worldWidth} ${state.worldHeight}`);
-      document.getElementById('minimapEdges').innerHTML = miniEdgesHtml;
-      document.getElementById('minimapNodes').innerHTML = miniNodesHtml;
       document.getElementById('minimapStats').textContent = `${state.nodes.length} 节点`;
+      if (!state.minimapCollapsed) {
+        const miniSvg = document.getElementById('minimapSvg');
+        miniSvg.setAttribute('viewBox', `0 0 ${state.worldWidth} ${state.worldHeight}`);
+        document.getElementById('minimapNodes').innerHTML = miniNodesHtml;
+      }
 
       const runningNodes = state.nodes.filter((n) => n.status === 'RUNNING' || n.status === 'WAITING_HUMAN' || n.status === 'FAILED');
       document.getElementById('runningBeaconList').innerHTML = runningNodes.map((rn) => `<button type="button" data-beacon-jump="${escapeHtml(rn.id)}" class="btn-beacon-jump px-2 py-0.5 rounded-full border border-sky-400/50 bg-sky-500/15 text-sky-200 text-[11px] mono flex items-center gap-1.5 shrink-0"><span class="w-1.5 h-1.5 rounded-full bg-sky-400"></span><span>${escapeHtml(rn.label)}</span></button>`).join('');
@@ -913,13 +955,26 @@
       if (window.lucide) window.lucide.createIcons();
     }
 
+    let interactionClearTimer = null;
+    function markWorldInteracting(active) {
+      const world = document.getElementById('dagWorld');
+      if (interactionClearTimer) { clearTimeout(interactionClearTimer); interactionClearTimer = null; }
+      if (active) {
+        world.style.willChange = 'transform';
+      } else {
+        interactionClearTimer = setTimeout(() => { world.style.willChange = 'auto'; }, 160);
+      }
+    }
+
     function applyCameraTransform() {
       const world = document.getElementById('dagWorld');
       world.style.transform = `translate(${state.panX}px, ${state.panY}px) scale(${state.zoom})`;
       world.classList.toggle('lod-far', state.zoom < 0.46);
       document.getElementById('zoomPctLabel').textContent = `${Math.round(state.zoom * 100)}%`;
+      if (state.minimapCollapsed) return;
       const vp = document.getElementById('dagViewport');
       const rect = document.getElementById('minimapViewportRect');
+      if (!rect) return;
       rect.setAttribute('x', -state.panX / state.zoom);
       rect.setAttribute('y', -state.panY / state.zoom);
       rect.setAttribute('width', Math.max(120, vp.clientWidth / state.zoom));
@@ -929,6 +984,7 @@
     let cameraAnimId = null;
     function animateCameraTo(targetPanX, targetPanY, targetZoom) {
       if (cameraAnimId) cancelAnimationFrame(cameraAnimId);
+      markWorldInteracting(true);
       const startX = state.panX, startY = state.panY, startZ = state.zoom, startTime = performance.now();
       function step(now) {
         const t = Math.min(1, (now - startTime) / 380);
@@ -937,7 +993,12 @@
         state.panY = startY + (targetPanY - startY) * ease;
         state.zoom = startZ + (targetZoom - startZ) * ease;
         applyCameraTransform();
-        cameraAnimId = t < 1 ? requestAnimationFrame(step) : null;
+        if (t < 1) {
+          cameraAnimId = requestAnimationFrame(step);
+        } else {
+          cameraAnimId = null;
+          markWorldInteracting(false);
+        }
       }
       cameraAnimId = requestAnimationFrame(step);
     }
@@ -968,28 +1029,123 @@
     }
 
     const viewportEl = document.getElementById('dagViewport');
-    let isPanning = false, panStartX = 0, panStartY = 0, pointerMoved = false;
+    const minimapPanelEl = document.getElementById('minimapPanel');
+    const minimapHandleEl = document.getElementById('minimapDragHandle');
+    const minimapSvgEl = document.getElementById('minimapSvg');
+
+    function clampMinimapPosition(left, top) {
+      const maxLeft = Math.max(8, viewportEl.clientWidth - minimapPanelEl.offsetWidth - 8);
+      const maxTop = Math.max(8, viewportEl.clientHeight - minimapPanelEl.offsetHeight - 8);
+      return {
+        left: Math.min(maxLeft, Math.max(8, left)),
+        top: Math.min(maxTop, Math.max(8, top))
+      };
+    }
+
+    let isDraggingMinimapPanel = false, miniDragOffsetX = 0, miniDragOffsetY = 0;
+    minimapHandleEl.addEventListener('mousedown', (e) => {
+      if (e.button !== 0 || e.target.closest('button')) return;
+      e.stopPropagation();
+      const vpRect = viewportEl.getBoundingClientRect();
+      const panelRect = minimapPanelEl.getBoundingClientRect();
+      isDraggingMinimapPanel = true;
+      miniDragOffsetX = e.clientX - panelRect.left;
+      miniDragOffsetY = e.clientY - panelRect.top;
+      minimapPanelEl.style.right = 'auto';
+      minimapPanelEl.style.bottom = 'auto';
+      const clamped = clampMinimapPosition(panelRect.left - vpRect.left, panelRect.top - vpRect.top);
+      minimapPanelEl.style.left = `${clamped.left}px`;
+      minimapPanelEl.style.top = `${clamped.top}px`;
+    });
+
+    function jumpMainCameraFromMinimapEvent(e) {
+      if (state.minimapCollapsed) return;
+      const svgRect = minimapSvgEl.getBoundingClientRect();
+      if (!svgRect.width || !svgRect.height) return;
+      const rx = Math.min(1, Math.max(0, (e.clientX - svgRect.left) / svgRect.width));
+      const ry = Math.min(1, Math.max(0, (e.clientY - svgRect.top) / svgRect.height));
+      const worldX = rx * state.worldWidth;
+      const worldY = ry * state.worldHeight;
+      state.panX = viewportEl.clientWidth / 2 - worldX * state.zoom;
+      state.panY = viewportEl.clientHeight / 2 - worldY * state.zoom;
+      applyCameraTransform();
+    }
+
+    let isPanningViaMinimap = false;
+    minimapSvgEl.addEventListener('mousedown', (e) => {
+      if (e.button !== 0) return;
+      e.stopPropagation();
+      isPanningViaMinimap = true;
+      markWorldInteracting(true);
+      jumpMainCameraFromMinimapEvent(e);
+    });
+
+    document.getElementById('btnToggleMinimap').addEventListener('click', (e) => {
+      e.stopPropagation();
+      state.minimapCollapsed = !state.minimapCollapsed;
+      document.getElementById('minimapBody').classList.toggle('hidden', state.minimapCollapsed);
+      document.getElementById('btnToggleMinimap').textContent = state.minimapCollapsed ? '展开 ▴' : '收起 ▾';
+      if (!state.minimapCollapsed) renderGraph();
+      if (minimapPanelEl.style.left) {
+        const clamped = clampMinimapPosition(parseFloat(minimapPanelEl.style.left) || 8, parseFloat(minimapPanelEl.style.top) || 8);
+        minimapPanelEl.style.left = `${clamped.left}px`;
+        minimapPanelEl.style.top = `${clamped.top}px`;
+      }
+    });
+
+    document.addEventListener('visibilitychange', () => {
+      document.getElementById('dagWorld').classList.toggle('is-page-hidden', document.hidden);
+    });
+
+    let isPanning = false, panStartX = 0, panStartY = 0, pointerMoved = false, rafPanPending = false;
+    let pendingPanX = 0, pendingPanY = 0;
     viewportEl.addEventListener('mousedown', (e) => {
       if (e.button !== 0 || e.target.closest('[data-stop-pan]') || e.target.closest('#minimapSvg') || e.target.closest('button') || e.target.closest('input')) return;
       isPanning = true; pointerMoved = false; panStartX = e.clientX - state.panX; panStartY = e.clientY - state.panY;
+      markWorldInteracting(true);
     });
     window.addEventListener('mousemove', (e) => {
+      if (isDraggingMinimapPanel) {
+        const vpRect = viewportEl.getBoundingClientRect();
+        const clamped = clampMinimapPosition(e.clientX - vpRect.left - miniDragOffsetX, e.clientY - vpRect.top - miniDragOffsetY);
+        minimapPanelEl.style.left = `${clamped.left}px`;
+        minimapPanelEl.style.top = `${clamped.top}px`;
+        return;
+      }
+      if (isPanningViaMinimap) {
+        jumpMainCameraFromMinimapEvent(e);
+        return;
+      }
       if (!isPanning) return;
       const nx = e.clientX - panStartX, ny = e.clientY - panStartY;
       if (Math.abs(nx - state.panX) > 3 || Math.abs(ny - state.panY) > 3) pointerMoved = true;
-      state.panX = nx; state.panY = ny; applyCameraTransform();
+      pendingPanX = nx; pendingPanY = ny;
+      if (!rafPanPending) {
+        rafPanPending = true;
+        requestAnimationFrame(() => {
+          rafPanPending = false;
+          state.panX = pendingPanX; state.panY = pendingPanY; applyCameraTransform();
+        });
+      }
     });
-    window.addEventListener('mouseup', () => { isPanning = false; });
+    window.addEventListener('mouseup', () => {
+      if (isPanning || isPanningViaMinimap) markWorldInteracting(false);
+      isPanning = false;
+      isDraggingMinimapPanel = false;
+      isPanningViaMinimap = false;
+    });
 
     viewportEl.addEventListener('wheel', (e) => {
       if (e.target.closest('.custom-scroll') && !e.ctrlKey && !e.metaKey) return;
       e.preventDefault();
+      markWorldInteracting(true);
       const rect = viewportEl.getBoundingClientRect();
       const mouseX = e.clientX - rect.left, mouseY = e.clientY - rect.top;
       const worldX = (mouseX - state.panX) / state.zoom, worldY = (mouseY - state.panY) / state.zoom;
       const nextZoom = Math.min(1.85, Math.max(0.18, state.zoom * (e.deltaY < 0 ? 1.12 : 0.89)));
       state.panX = mouseX - worldX * nextZoom; state.panY = mouseY - worldY * nextZoom; state.zoom = nextZoom;
       applyCameraTransform();
+      markWorldInteracting(false);
     }, { passive: false });
 
     document.addEventListener('click', (e) => {
@@ -1068,7 +1224,14 @@
       if (r.length) focusNodeByUrl(r[state.runningCycleIdx++ % r.length].id, true);
     });
 
-    window.addEventListener('resize', applyCameraTransform);
+    window.addEventListener('resize', () => {
+      applyCameraTransform();
+      if (minimapPanelEl.style.left) {
+        const clamped = clampMinimapPosition(parseFloat(minimapPanelEl.style.left) || 8, parseFloat(minimapPanelEl.style.top) || 8);
+        minimapPanelEl.style.left = `${clamped.left}px`;
+        minimapPanelEl.style.top = `${clamped.top}px`;
+      }
+    });
     renderSideDrawer();
     renderGraph();
   </script>

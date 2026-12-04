@@ -8,7 +8,7 @@
    - `zoom < 0.46` 时自动挂载 `.lod-far` 语义裁剪类；
    - `RUNNING` 节点青色呼吸光环 + 流入有向边动态虚线流动；
    - 因果追光高亮上下游金色路径，同时**强制所有 `RUNNING`、`WAITING_HUMAN`、`FAILED` 节点保持 `100%` 不透明度永不暗淡**；
-   - 左下角缩放控制条（`-`、百分比、`+`、`全图鸟瞰`、`1:1`）与右下角 `228 × 116 px` 可点击/拖拽瞬移鹰眼小地图；
+   - 左下角缩放控制条（`-`、百分比、`+`、`全图鸟瞰`、`1:1`）与默认位于右下角的**可一键折叠、可按住标题栏自由拖动位置、仅渲染轻量节点色块**的 `228 × 116 px` 鹰眼缩略图小窗（内部支持点击/拖拽蓝色取景框瞬移主画布）；
    - 暴露 `focusNode(nodeAddr: string, animate?: boolean)` 与 `fitGraph(animate?: boolean)` 方法供父视图在 URL 深链定位与「轮巡运行中」时调用。
 3. **单组件职责隔离**：`DagCanvas.vue` 通过具名作用域插槽 `<slot name="expanded" :node="item.node" />` 承载卡片展开后的内部终端面板（具体三栏终端组件在下一分片 `078` 独立实现，保持本分片纯粹聚焦画布渲染与几何交互）。
 
@@ -82,23 +82,36 @@ defineExpose({
    - 计算节点透明度样式类：
      - 若 `searchQuery` 非空且不匹配节点的 `id` / `label` / `kind` / `modulePrefix`，赋予 `.is-dimmed-search`（`opacity: 0.2`）；
      - 否则若 `pathSpotlight && focusedNodeAddr` 开启且该节点不在 `connectedNodeIds` 中：**当且仅当 `status !== 'RUNNING' && status !== 'WAITING_HUMAN' && status !== 'FAILED'` 时赋予 `.is-dimmed-spotlight`（`opacity: 0.35`）**；上述三种活跃/阻塞/失败状态节点永远保持 `opacity: 1`（挂载 `.is-hot-live`）。
-5. **高频状态流几何缓存解耦与合成器层动画红线（防卡顿必守！）**：
-   - **拓扑几何与实时状态分离**：严禁在每次 `props.nodes` 引用变化（例如 WebSocket 仅更新了某节点的 `current_epoch`、`work_branch`、`error_message` 或非折叠子切片在 `QUEUED_SLOT -> RUNNING -> FAILED` 间流转）时无条件重跑 `computeDagLayout`！必须先计算 `geometryKey = computed(() => buildDagGeometryKey(props.nodes, props.expandedNodeAddrs ?? emptySet, props.unfoldSucceededGroups))`，仅当 `geometryKey.value` 真正改变时才重新计算几何坐标盒 `boxes` 与贝塞尔 `path`；纯状态/轮次变化仅通过 `Map<string, NodeRunSummary>` 做 `O(N)` 视图状态投影；`computeCausalSubgraph` 同样仅依赖 `(baseGeometry, focusedNodeAddr, pathSpotlight)`；
-   - **禁止 `box-shadow` 模糊半径动画触发 60fps 全画布重绘**：`RUNNING` 节点的呼吸光环 `.node-running-glow` **严禁**在 `@keyframes` 中直接修改 `box-shadow` 半径（在 `scale()` 变换层内十余个并行运行节点会导致每帧大面积光栅化重绘）；必须改为在卡片伪元素 `.node-running-glow::after` 上设置固定静态 `box-shadow` 并**仅对 `opacity` 执行循环动画**（`will-change: opacity`，100% 走 GPU 合成器层，零主线程 Paint）。
+5. **鹰眼缩略图小窗（Minimap）折叠、自由拖动与极简渲染规范**：
+   - **一键折叠/展开（`data-testid="dag-minimap-toggle"`）**：小窗顶部标题栏右侧提供折叠/展开切换按钮；展开态渲染 `228 × 116 px` 缩略图 SVG（`data-testid="dag-minimap"`），折叠态通过 `v-if="!minimapCollapsed"` **完全卸载内部缩略图 SVG DOM**，仅保留紧凑悬浮胶囊（展示 `全景鹰眼 · N 节点`），实现折叠态零渲染开销；
+   - **按住标题栏自由拖动小窗位置（`data-testid="dag-minimap-drag-handle"`）**：默认停靠在画布右下角（`right: 16px; bottom: 16px`）；用户按住小窗顶部标题栏拖拽时，切换为视口内 `(left, top)` 定位并按 `[8, viewportWidth - panelWidth - 8]` × `[8, viewportHeight - panelHeight - 8]` 实时钳制边界（监听视口尺寸变化防越界丢失）；
+   - **双拖拽区域严格解耦**：标题栏拖拽仅移动小窗自身浮层位置；小窗内部 `svg[data-testid="dag-minimap"]` 的 `pointerdown` + `pointermove` 则将指针在小窗内的相对比例映射回世界坐标，实时平滑/瞬移更新主画布 `panX`、`panY`；两处交互均调用 `stopPropagation()`，绝不误触底层画布拖拽平移；
+   - **去连线减负绘制**：小窗 `228 × 116 px` 内部**仅按状态颜色渲染节点色块 `<rect>` 与当前视口蓝色取景框，严禁在小窗内重复渲染全图数百条 `<line>` / `<path>` 连线**（既消除缩略图小尺寸糊成一团的视觉噪声，又避免页面 SVG 元素数量翻倍）。
+6. **高频交互防 VNode 风暴、防显存爆炸与 SVG 物理分层红线（防卡顿必守！）**：
+   - **拓扑几何与实时状态分离**：严禁在每次 `props.nodes` 引用变化时无条件重跑 `computeDagLayout`！必须先计算 `geometryKey = computed(() => buildDagGeometryKey(props.nodes, props.expandedNodeAddrs ?? emptySet, props.unfoldSucceededGroups))`，仅当 `geometryKey.value` 真正改变时才重新计算几何坐标盒 `boxes` 与贝塞尔 `path`；纯状态/轮次变化仅通过 `Map<string, NodeRunSummary>` 做 `O(N)` 视图状态投影；`computeCausalSubgraph` 同样仅依赖 `(baseGeometry, focusedNodeAddr, pathSpotlight)`；
+   - **120Hz 平移/缩放 `requestAnimationFrame` 合帧 + `v-memo` 子树短路**：画布拖拽 `pointermove` 与滚轮 `wheel` 经 `requestAnimationFrame` 合并（每帧最多提交 1 次 `panX/panY/zoom` 更新），且节点卡片列表与静态边列表必须绑定 **`v-memo="[item.id, item.status, item.epoch, isExpanded, isFocused, dimClass]"`**，确保视角平移与缩放期间跳过全部节点与边的虚拟 DOM diff（严格 `O(1)`）；
+   - **严禁在巨幅世界容器常驻静态 `will-change: transform`**：超大 DAG 世界容器（在 4K/Retina 屏可达上万物理像素）**仅允许在主动平移/缩放动画进行期间（`isInteracting === true`）临时挂载 `will-change: transform`**，交互停止后立即移除，防止锁死数百 MB GPU 纹理显存及反复触发全层重光栅化；
+   - **SVG 动静边分层 + 合成器层呼吸光环 + 后台自动休眠**：
+     - 将少量带 `.edge-running-flow`（`stroke-dashoffset` 动画）的运行中流入边拆分至独立的 `<svg class="dag-edges-active">`，与底层大量静止边 `<svg class="dag-edges-static">` 物理分层，大幅缩小 CPU 光栅化重绘脏矩形；
+     - `RUNNING` 节点的 `.node-running-glow` **严禁**动画修改 `box-shadow` 半径，必须在伪元素 `::after` 上设置固定静态 `box-shadow` 并**仅对 `opacity` 执行循环动画**（`will-change: opacity`）；
+     - 当处于 `.lod-far`（`zoom < 0.46`）、页面后台隐藏（监听 `document.visibilityState === 'hidden'` 挂载 `.is-page-hidden`）或命中 `@media (prefers-reduced-motion: reduce)` 时，统一设置流动边与呼吸动画 `animation-play-state: paused`，杜绝页面静置/后台空耗 CPU；
 
 ---
 
 ## 4. 必测 TDD Red → Green 用例清单（`web/src/components/DagCanvas.spec.ts`）
 
-1. **有向边、卡片属性与复合折叠渲染**：
+1. **有向边动静分层、卡片属性与复合折叠渲染**：
    - 挂载含 `source -> dynamic_worker -> 8 个 SUCCEEDED + 1 个 RUNNING + 1 个 FAILED -> merge` 的节点数组；
-   - 断言 SVG `<path>` 有向边存在，`RUNNING` 目标边含 `.edge-running-flow` 类，复合节点显示 `+ 8 个已完成并行切片`，点击复合节点按钮触发 `toggle-unfold-groups`。
+   - 断言静态边与动态流动边（`.edge-running-flow`）正确分层渲染，复合节点显示 `+ 8 个已完成并行切片`，点击复合节点按钮触发 `toggle-unfold-groups`。
 2. **滚轮缩放防抢夺与 LOD 切换**：
    - 在画布空白处派发 `wheel(deltaY: 120)` 多次至缩放 `< 46%`，断言世界容器 `style.transform` 更新且自动挂载 `.lod-far` 类；
    - 在带 `.custom-scroll` 的展开插槽内部派发不带 `ctrlKey` 的 `wheel` 事件，断言 `zoom` **保持不变**；派发 `ctrlKey: true` 的 `wheel` 事件，断言 `zoom` 正常缩放。
 3. **因果追光下活跃节点永不暗淡**：
    - 聚焦 `source` 或某单路分支，断言无关的 `SUCCEEDED` / `PENDING` 卡片挂载 `.is-dimmed-spotlight`，但旁路的 `RUNNING`、`WAITING_HUMAN`、`FAILED` 卡片**不包含** `.is-dimmed-spotlight`。
-4. **`focusNode` 居中与鹰眼小地图拖拽瞬移**：
-   - 调用 `wrapper.vm.focusNode('merge.main', false)`，断言 `panX`、`panY` 将该节点中心对齐到默认视口中心 `(480, 300)` 且 `zoom >= 0.78`；点击 `data-testid="dag-minimap"` 断言主画布 `panX`/`panY` 同步更新。
+4. **`focusNode` 居中与鹰眼缩略图小窗（点击/拖拽视口、一键折叠、标题栏拖动移位）**：
+   - 调用 `wrapper.vm.focusNode('merge.main', false)`，断言 `panX`、`panY` 将该节点中心对齐到默认视口中心 `(480, 300)` 且 `zoom >= 0.78`；
+   - 断言 `data-testid="dag-minimap"` 内仅渲染节点 `<rect>` 与视口框（不含冗余 `<line>` 连线），点击/拖拽 `dag-minimap` 断言主画布 `panX`/`panY` 同步更新；
+   - 模拟拖拽 `data-testid="dag-minimap-drag-handle"`，断言小窗浮层 `left`/`top` 更新且被钳制在视口边界内，同时主画布 `panX`/`panY` **保持不变**；
+   - 点击 `data-testid="dag-minimap-toggle"` 折叠小窗，断言 `data-testid="dag-minimap"` 从 DOM 卸载，再次点击恢复展开。
 5. **纯状态/轮次跳变跳过几何重排测试**：
    - `vi.spyOn(dagLayout, 'computeDagLayout')`，挂载后更新某非折叠节点的 `status`（`QUEUED_SLOT -> RUNNING`）与 `current_epoch`（`1 -> 2`），断言卡片展示最新状态与 `e2`，且 `computeDagLayout` **未被重复调用**。

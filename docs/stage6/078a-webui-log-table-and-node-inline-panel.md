@@ -17,9 +17,10 @@
 
 ---
 
-## 2. 涉及包与文件清单（严格限定 5 个前端文件）
+## 2. 涉及包与文件清单（严格限定 6 个前端文件）
 
-- `web/src/lib/logStream.ts`（在保留纯函数 `buildLogLines` 向后兼容的基础上，新增 `O(1)` 增量流式聚合器 `createLogStreamAccumulator`）
+- `web/src/lib/logStream.ts`（保留纯函数 `buildLogLines` 向后兼容，新增基于 `string[]` 分片缓冲的 `O(1)` 增量流式聚合器 `createLogStreamAccumulator`）
+- `web/src/components/ArtifactTextPreview.vue`（修复大文本/大 JSON 制品先全量加载 `JSON.parse` 再截断的主线程假死缺陷，改为流式读满 `200 KB` 立即截断）
 - `web/src/components/LogTable.vue`（新增：含超长日志自动尾部窗口 / 视口虚拟切片渲染）
 - `web/src/components/LogTable.spec.ts`（新增）
 - `web/src/components/NodeInlinePanel.vue`（新增）
@@ -50,7 +51,8 @@
    - 拖拽列宽时阻止事件冒泡避免误触画布平移；`onUnmounted` 移除 `window` 上的 `pointermove` / `pointerup` 监听。
 2. **`NodeInlinePanel.vue` 零冗余扫描、增量日志合并与 `<Teleport to="body">`**：
    - **严禁调用全 Run 扫描的 `listDecisions`（防 `K × N` Actor 风暴）**：依托 `076b` 自包含的 `GET /api/v1/runs/{run_id}/nodes/{node_id}`（`detail.decision_cards` 已完整包含 `worker` 与 `merge` 宿主决策卡，`detail.conversation` 已包含完整看板对话），挂载时**仅并发请求 `getNode` 与 `getNodeLogs(runId, nodeAddr, { tailLines: 500 })`**（若服务端返回 `truncated === true`，在日志顶部提供「加载全量归档日志」按钮按需拉取无截断流），**彻底移除 `listDecisions` 调用**！
-   - **增量流式行聚合（禁止逐 Token 从第 0 行全量重算）**：使用 `logStream.ts` 的 `createLogStreamAccumulator()` 维护历史基线与已消费的 `props.liveLogs` 游标——每次收到新的流式 LLM token delta 时，**仅对新增尾部事件做去重与当前未闭合行缓冲追加（均摊 `O(1)`）**，严禁在每个 token 上重建全量 `Set` 或对数千条历史消息重新 `split('\n')`；自动贴底滚动通过 `requestAnimationFrame` 合并为每帧最多 1 次（且用户手动上滚脱离底部 `> 32px` 时自动暂停抢滚动条）；
+   - **增量流式行聚合（禁止逐 Token 从第 0 行全量重算或原地突变响应式字符串）**：使用 `logStream.ts` 的 `createLogStreamAccumulator()` 维护历史基线与已消费的 `props.liveLogs` 游标——未闭合行内部使用普通 `string[]` 数组累积增量文本分片（避免单条长回复数千个 chunk 反复拼接或触发 Vue 响应式 setter 抖动），每次刷出时仅对变动的最后 1 条未闭合行生成新浅拷贝对象（均摊 `O(1)`）；自动贴底滚动通过 `requestAnimationFrame` 合并为每帧最多 1 次（且用户手动上滚脱离底部 `> 32px` 时自动暂停抢滚动条）；
+   - **`ArtifactTextPreview.vue` 流式 `200 KB` 先截断后格式化保护**：当 `resp.body?.getReader` 可用时，按 chunk 流式读取累计超过 `MAX_PREVIEW_BYTES`（`200 KiB`）立即调用 `reader.cancel()` 中断后续数十 MB 下载，按 UTF-8 字符边界安全解码，且**仅当 `!truncated`（完整小文件）且为 `.json` 时才执行 `JSON.parse` + `JSON.stringify(..., null, 2)`**（已被截断的残缺大 JSON 直接按纯文本展示，绝不在主线程对几十 MB 原始串跑 `JSON.parse`！）；
    - 维护 `let loadGen = 0`，每次加载前递增，返回时校验 `gen === loadGen`，`onUnmounted` 递增使在途请求失效；
    - 当新增 `kind === 'board_message' || kind === 'human_interjection'` 事件时，以 `150ms` 防抖轻量重拉单节点 `getNode`（**不调 `listDecisions`**）以实时刷出看板新消息；
    - **重要防坑**：因为外层 `DagCanvas.vue` 世界容器带有 `transform: translate(...) scale(...)`，任何 `position: fixed` 的全屏终端模态框**必须包裹在 `<Teleport to="body">` 内**，否则会错误地被限制在 `456 × 336` 卡片内部。

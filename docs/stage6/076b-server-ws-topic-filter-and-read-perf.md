@@ -4,9 +4,9 @@
 
 本分片承接 `076a`，在 HTTP / WebSocket 服务层（`internal/server` 与 `internal/webui`）彻底根除打开 `/runs/:runId` 时的**全历史 `O(R × N)` 扫描风暴**、**节点详情 16 MB `.jsonl` 重复全量解析**、**全服流式 Token 洪泛踢断连接**与**静态资源零缓存**：
 
-1. **`GET /api/v1/decisions` 活跃状态剪枝与并发聚合（`internal/server/handlers.go`）**：
+1. **`GET /api/v1/decisions` 活跃状态剪枝、轻量角标计数与去重负载（`internal/server/handlers.go`）**：
    - 当未传 `run_id` 且 `status=PENDING`（即 `App.vue` 顶栏角标请求）时，过滤 `ListRuns` 结果，**仅向处于活跃/可挂起状态（`RUNNING`、`WAITING_HUMAN`、`PAUSING`、`PAUSED`）的 Run** 发起查询（直接跳过全部历史 `SUCCEEDED`、`FAILED`、`DELETED` 的 Run），透传 `ListDecisionsReq{Status: statusFilter}` 并使用受限并发（上限 `8`）聚合结果；
-   - 使历史积累数十个已完成 Run 时的首屏 `/api/v1/decisions?status=PENDING` 从数百次串行 Actor RPC 降至 **`0`～个位数次**。
+   - 新增可选查询参数 `?count_only=true`（直接返回 `{ "count": <n> }`）与 `?exclude_widgets=true`（在返回卡片列表时清空单卡最高 `256 KiB` 的 `widget_html` 字段）：使 `App.vue` 顶栏刷新待办数字角标时既把数百次串行 Actor RPC 降至 **`0`～个位数次**，又彻底避免无谓传输和解析数 MB 的内联概念图 HTML 字符串。
 2. **`GET /api/v1/runs/{run_id}/nodes/{node_id}` 自包含决策卡 + `SessionRuntime` 摘要缓存 + 日志尾部截断（`handlers.go` & `session_runtime.go`）**：
    - `handleGetNode` 将 `runState.TrapDecisions` 中 `NodeAddr == canonical` 的宿主 `trap` 决策卡一并合并入 `NodeDetailResponse.DecisionCards`（按 `ID` 去重），使 `worker` 与 `merge` 节点的单点详情查询 **100% 自包含全部关联决策卡**，前端抽屉/图内面板彻底告别全 Run 扫描的 `listDecisions` 调用；
    - `readSessionRuntime` 增加基于 `(runID, canonical, epoch)` 的有界内存缓存：当节点该轮已处于终态（或底层 `.jsonl` Blob 的 `Size` 未增长）时直接命中缓存返回 `sessionRuntimeDigest`，避免每次点开节点都从磁盘/S3 全量拉取最高 16 MB 的 `.jsonl` 逐行 `json.Unmarshal`；
@@ -51,7 +51,7 @@
 ## 4. 必测 TDD Red → Green 用例清单
 
 1. **`internal/server/server_test.go`**：
-   - **全局 `PENDING` 决策查询跳过历史终态 Run**：构造 5 个 `SUCCEEDED` Run、3 个 `FAILED` Run 与 1 个 `WAITING_HUMAN` Run，请求 `GET /api/v1/decisions?status=PENDING`，断言 `Backend.ListDecisions` 仅对那 1 个 `WAITING_HUMAN` Run 调用；
+   - **全局 `PENDING` 决策查询跳过历史终态 Run 与 `?count_only=true` / `?exclude_widgets=true`**：构造 5 个 `SUCCEEDED` Run、3 个 `FAILED` Run 与 1 个 `WAITING_HUMAN` Run（含 `widget_html`），请求 `GET /api/v1/decisions?status=PENDING&count_only=true`，断言 `Backend.ListDecisions` 仅对那 1 个 `WAITING_HUMAN` Run 调用且响应精确返回 `{"count": 1}`（零 `widget_html` 载荷传输）；
    - **`handleGetNode` 合并 `merge` 宿主 `TrapDecisions` + `SessionRuntime` 缓存命中**：验证 `GET /api/v1/runs/{id}/nodes/merge.main` 直接在 `decision_cards` 中返回挂起的 `trap_human` 卡片；连续两次请求同一节点的 `GET .../nodes/worker.a`（日志未变），断言底层日志 Blob 仅被读取 **1 次**；
    - **`?tail_lines=` 截断与响应头**：写入 100 行 `.jsonl` 日志，请求 `GET .../logs?tail_lines=20`，断言精确返回最后 20 行合法 NDJSON 且带 `X-Sofa-Logs-Truncated: true` 与 `X-Sofa-Logs-Total-Lines: 100`；
    - **WebSocket `?topics=sofa.run.events` 过滤与突发流式 Delta 不踢断**：连接 `/api/v1/ws?topics=sofa.run.events`，先后发布 1000 条 `sofa-events`（`assistant_message_delta`）与 1 条 `sofa.run.events`，断言客户端零断连、未收到任何 `sofa-events`，且准确收到最后那条 `sofa.run.events`。
