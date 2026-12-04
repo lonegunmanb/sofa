@@ -33,6 +33,8 @@
         - **若有机器总容量能容纳**：将 `R` 加入 `PendingQueue`；若当前 `ActiveDrain == nil` 且 `R` 位于可满足等待项队首，按最高静态亲和度挑定 1 台目标机器 `W_target` 建立 `ActiveDrain`；
      2. 当其他新任务 `S`（`S.LeaseKey != ActiveDrain.LeaseKey`）尝试调往 `W_target` 时：仅当分配 `S` 后 `W_target` 剩余空闲资源 + 即将无需占用的设备**不会推迟或破坏** `ActiveDrain`（即扣除在途 + `S` + `ActiveDrain` 仍装得下）时才允许 `S` 上车，否则跳过 `W_target` 派往其他机器或等待；
      3. 若 `W_target` 变为 `SUSPECT`/`DEAD`、或队首任务已在其他刚释放的机器成功拿到租约、或调用方取消（`ReleaseSlot`）/ 超过 `30s` 未再发起 `ClaimSlot` 重试，立即清除或重新选定 `ActiveDrain`。
+3. **历史 `DEAD` 进程记录有界自动淘汰（防长跑状态与 `067` 观测接口无限膨胀）**：
+   - 算力进程重启后会旋转新 `process_id`；为防止长期运行的集群在 `state.Processes` 中永久堆积成百上千条含 GPU 明细的历史 `DEAD` 记录，在巡检标记 `StatusDead` 及 `RegisterProcess` 时执行有界清理：自动移除死亡超过 `24h` 的 `DEAD` 记录，且按最近死亡时间至多保留最新 `32` 条 `DEAD` 记录（刚刚变为 `DEAD` 的 `process_id` 在淘汰前仍能正常拦截旧进程延迟到达的心跳触发 `FenceRequired: true`）。
 
 ---
 

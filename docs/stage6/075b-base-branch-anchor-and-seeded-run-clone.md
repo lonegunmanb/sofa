@@ -5,8 +5,8 @@
 1. **封堵外部 `source` 分支 Rebase/GC 导致的基线丢失隐患**：
    - 在 `internal/git` 新增受管分支类型 `KindBaseBranch = "base_branch"` 与确定性命名函数 `BaseBranchName(runID, canonicalNodeAddr)`（格式：`sofa/base/<run_id>/<node_key>`）；
    - 当节点在 `RunActor` 首次锁定 `(BasedSource, BaseSHA)` 时，在 `git.Ledger` 中登记 `KindBaseBranch` 并将 `BaseSHA` 推送至远端 `sofa/base/<run_id>/<node_key>` 分支；`DeleteRun` 执行 `ledger.PlanCleanup` 时自动将该锚点分支随 `work_branch` / `ckpt_branch` 一并清理。
-2. **扩展 `GitAdapter` 支持按 Commit SHA 直接锚定远端受管分支**：
-   - 新增 `AnchorBranchAtCommit(ctx, repoURL, commitSHA, targetBranch, auth)`，供基线锚定及 `diverge` 创建新 Run 时毫秒级将原 Run 已完成节点的 `BaseSHA` / `CommitSHA` 映射为新 Run 专属的 `sofa/base/<new_run>/...` 与 `sofa/work/<new_run>/...` 分支指针。
+2. **扩展 `GitAdapter` 支持单分支与同仓多分支单次连接批量锚定**：
+   - 新增 `AnchorBranchAtCommit(ctx, repoURL, commitSHA, targetBranch, auth)` 以及批量接口 `AnchorBranchesAtCommits(ctx, repoURL, specs []BranchAnchorSpec, auth)`（单次 `git fetch` + 单次多 refspec `git push` 一次性在远端创建数十个 `sofa/base/<new_run>/...` 与 `sofa/work/<new_run>/...` 分支指针，彻底消除 `diverge` 克隆多节点时的数十次串行 Git 握手卡顿）。
 3. **支持 `RunActor.StartRun` 与 `NodeActor` 注入自包含复用节点种子（`SeededNodes`）及分叉血缘（`DivergeLineage`）**：
    - 新 Run 启动时可将非重跑子图中已 `SUCCEEDED` 的节点（含普通 `worker`、已展开的 `dynamic_worker` 父节点与已完成子实例、已收敛 `merge` 及已求值 `module`）直接种子化为 `SUCCEEDED`，携带完整 `CommitSHA`、`BaseSHA`、`Result`、克隆至新 Run 前缀下的 `PublishedArtifacts` 以及 `ReusedFrom` 溯源元数据；
    - `NodeActor` 新增幂等 `SeedReusedNode` RPC，使新 Run 内点开被复用节点同样具备完整的 `Epoch = 1` 终态快照，且后续若在新 Run 内对该被复用节点执行 `rerun`，可无缝递增至 `Epoch = 2` 从其 `BaseSHA` 重新执行！
@@ -31,9 +31,11 @@
    - 新增常量 `KindBaseBranch BranchKind = "base_branch"`，加入 `isValidBranchKind`（与 `KindWorkBranch`、`KindCheckpointBranch`、`KindMergeBranch` 同级受管）；
    - 新增 `BaseBranchName(runID, canonicalNodeAddr string) string`：返回 `"sofa/base/" + sanitizeRefSegment(runID) + "/" + sanitizeNodeKey(canonicalNodeAddr)`；
    - `Ledger.Register` 对 `KindBaseBranch` 实施不可变基线守卫：同一 `(repoURL, branch)` 重复注册相同 `baseSHA` 幂等成功；仅当节点下游发生 `merge` 冲突返工/回退显式推进 `epoch > existing.Epoch` 更新基线时允许前推。
-2. **`AnchorBranchAtCommit`（`cli.go`）**：
-   - 校验 `IsValidCommitSHA(commitSHA)` 与受管分支前缀（严禁直接写受保护的 `source` 分支）；
-   - 在最小裸克隆/临时浅拉取目录中 `git fetch --depth=1 origin <commitSHA>` 后执行 `git push origin <commitSHA>:refs/heads/<targetBranch>`（若需更新已有基线则带 `--force-with-lease` 或受控覆盖自身受管 `sofa/` 分支）。
+2. **`AnchorBranchAtCommit` 与批量 `AnchorBranchesAtCommits`（`cli.go`）**：
+   - 定义 `type BranchAnchorSpec struct { CommitSHA string; TargetBranch string }`；
+   - 逐项校验 `IsValidCommitSHA(spec.CommitSHA)` 与受管分支前缀（`sofa/base/`、`sofa/work/` 等，严禁直接写受保护的 `source` 分支）；
+   - **`AnchorBranchesAtCommits` 单连接批处理铁律**：对同一 `repoURL` 的一批 `specs`，在**同一个**最小临时裸仓库内去重收集全部 `uniqueSHAs`，仅执行 **1 次** `git fetch --depth=1 origin <uniqueSHAs...>`，随后仅执行 **1 次**多 refspec `git push origin <sha1>:refs/heads/<branch1> <sha2>:refs/heads/<branch2> ...`（`AnchorBranchAtCommit` 直接作为单元素委托调用它），把原本克隆 15 个节点所需的 30 次远端 Git TLS/SSH 握手压缩为 **1 次**！
+   - `StartRun` 对 `SeededNodes` 中所有被复用的 `worker` 节点调用 `NodeController.SeedReusedNode` 时使用 `errgroup`（并发上限 `8`）并行写入，避免串行 Actor 等待。
 
 ### 3.2 分叉血缘与节点种子契约（`internal/actor/node` & `internal/actor/run`）
 

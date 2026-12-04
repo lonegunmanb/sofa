@@ -2,11 +2,11 @@
 
 ## 1. 目标与边界
 
-1. 升级 `web/src/api/client.ts`、`web/src/App.vue` 与 `web/src/views/DecisionsView.vue`（彻底根除全局双通道 WebSocket 流式洪泛、大载荷角标轮询与无防抖重扫）：
+1. 升级 `web/src/api/client.ts`、`web/src/App.vue`、`web/src/views/RunsView.vue` 与 `web/src/views/DecisionsView.vue`（彻底根除全站各路由页面的无过滤 WebSocket 流式洪泛、大载荷角标轮询与无防抖重扫）：
    - `connectWS(runId, onEvent, opts?: { topics?: string[]; autoReconnect?: boolean })` 支持附加 `?topics=...` 查询参数（当 `runId` 非空且未传 `topics` 时保持纯 `/api/v1/ws?run_id=...` 原 URL 格式以 100% 兼容既有单测），并在非主动 `close()` 断开时提供指数退避自动重连（`500ms -> 1s -> 2s -> 5s` 上限）；
    - `client.ts` 新增 `getPendingDecisionCount()`（调用 `076b` 的 `GET /api/v1/decisions?status=PENDING&count_only=true`，兼容回退 `exclude_widgets=true`）：`App.vue` 顶栏角标改调此轻量接口，**彻底杜绝为读一个数字而传输解析数 MB 的 `widget_html`**；
-   - `App.vue` 与 `DecisionsView.vue` 的全局 WebSocket 统一改为传 `{ topics: ['sofa.run.events'] }`（拒收全服高频 `sofa-events` LLM token delta），并将各自的刷新函数包装为 **`300ms` 防抖合并调用**（组件卸载时清理定时器）；
-   - `App.vue` 中互斥的非首屏顶层路由视图（`DecisionsView`、`SettingsView` 及 `WorkersView` 等）改用 `defineAsyncComponent` 按路由异步分包懒加载，减小 `/runs/:runId` 首屏 JS 解析体积；
+   - `App.vue`、`RunsView.vue` 与 `DecisionsView.vue` 的全局 WebSocket 全部统一改为传 `{ topics: ['sofa.run.events'] }`（彻底拒收全服高频 `sofa-events` LLM token delta），并将各自的刷新函数（`loadPendingDecisionCount`、`loadRuns`、`loadDecisions`）统一包装为 **`300ms` 防抖合并调用**（组件卸载时清理定时器）；
+   - `App.vue` 中所有顶层路由视图（`RunsView`、`RunDetailView`、`DecisionsView`、`SettingsView` 及 `WorkersView` 等）改用 `defineAsyncComponent` 按路由异步分包懒加载，减小首屏 JS 解析体积；
    - 当 `currentRoute.name === 'run-detail'` 时，为 `<main>` 挂载 `.content-fullbleed`（取消 `max-width: 1280px` 与内边距限制，占满剩余视口高度）。
 2. 重构 `web/src/views/RunDetailView.vue` 接入 `DagCanvas.vue`（`077`）与 `NodeInlinePanel.vue`（`078a`）：
    - **方案 A 工作台顶栏**：左侧放 `← All Runs`、`runId`、状态徽标与紧凑运行控制（`Pause (Planned)`、`Pause (Immediate)`、`Resume`、`Delete`）；中部放 `/runs/{run_id}?node=` 深链输入框与「复制深链」；右侧放节点搜索框与「收起卡片」；
@@ -18,10 +18,11 @@
 
 ---
 
-## 2. 涉及包与文件清单（严格限定 5 个文件）
+## 2. 涉及包与文件清单（严格限定 6 个文件）
 
 - `web/src/api/client.ts`
 - `web/src/App.vue`
+- `web/src/views/RunsView.vue`
 - `web/src/views/DecisionsView.vue`
 - `web/src/views/RunDetailView.vue`
 - `web/src/__tests__/run-dag-ws.spec.ts`

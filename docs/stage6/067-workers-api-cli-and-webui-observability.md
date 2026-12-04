@@ -24,12 +24,16 @@
 
 1. **REST 接口契约（`GET /api/v1/workers`）**：
    - 遵循与 `GET /api/v1/runs` 完全一致的 Bearer Token 鉴权中间件；
+   - **默认过滤历史死节点减负**：支持可选查询参数 `?include_dead=true`；**默认（不传或为 `false`）仅返回 `HEALTHY` 与 `SUSPECT` 算力机**，避免每次轮询传输大量已下线历史进程的标签与多显卡明细；传 `?include_dead=true` 时一并返回 `ProcessRegistryActor` 最近有界保留的 `DEAD` 记录；
    - 返回稳定按 `process_id` 排序的 JSON 结构：
      - `workers[]`：含 `process_id`、`app_id`、`status`（`HEALTHY | SUSPECT | DEAD`）、`allow_host_sandbox`、`attributes`（含 `os`、`arch`、`hostname`、`runtime`、`meta.*`）、`resources`（`total_milli_cpu`、`allocatable_milli_cpu`、`used_milli_cpu`、`total_memory_bytes`、`allocatable_memory_bytes`、`used_memory_bytes`、`active_slots`、`max_concurrency`）、`devices[]`（展开每张卡的 `vendor`、`type`、`model`、`id`、`memory_bytes`、`is_mig`、`healthy`、`health_desc`、`leased_by_key`）及 `draining_for_lease_key`；
      - `pending_queue_depth` 与 `active_drain` 摘要。
-2. **CLI 与 Vue 3 看板展示规范**：
-   - `sofa workers list`：默认以对齐表格打印 `PROCESS_ID`、`HOST/OS`、`STATUS`、`CPU (USED/ALLOC)`（换算为核数如 `4.5 / 16.0`）、`MEMORY (USED/ALLOC)`（换算为 `GiB`）、`GPUS (USED/HEALTHY/TOTAL)` 及 `NOTES`（如 `draining` / `host-enabled`）；`--json` 原样输出 API 响应；
-   - `WorkersView.vue`：展示集群汇总卡片与单机详情卡片，不健康 GPU 卡以红色告警徽标展示 `health_desc`，正在执行排空预留的机器显示 `Draining for <lease_key>` 标识。
+2. **CLI 与 Vue 3 看板展示及性能防坑规范**：
+   - `sofa workers list`：默认以对齐表格打印活跃/可疑机器的 `PROCESS_ID`、`HOST/OS`、`STATUS`、`CPU (USED/ALLOC)`（换算为核数如 `4.5 / 16.0`）、`MEMORY (USED/ALLOC)`（换算为 `GiB`）、`GPUS (USED/HEALTHY/TOTAL)` 及 `NOTES`（如 `draining` / `host-enabled`）；支持 `--all`（传 `include_dead=true`）与 `--json`；
+   - **`App.vue` 异步拆包懒加载**：在 `App.vue` 注册 `WorkersView.vue` 时必须使用 `defineAsyncComponent(() => import('./views/WorkersView.vue'))`，保证访问 `/runs` 首屏零额外包体积开销；
+   - **`WorkersView.vue` 温和后台休眠轮询（严禁开无过滤全局 WebSocket！）**：
+     - 展示集群汇总卡片、单机详情卡片（不健康 GPU 标红展示 `health_desc`、排空预留显示 `Draining for <lease_key>`）以及「显示已离线节点（Include Dead）」切换开关（默认关闭）；
+     - 刷新策略采用 **`5000ms` 间隔温和轮询**（在请求未返回前不并发叠发下一次请求），监听 `document.addEventListener('visibilitychange', ...)`：**当 `document.hidden === true`（标签页切入后台）时自动暂停轮询，切回前台时立即刷新一次并恢复定时器**，`onUnmounted` 彻底清理定时器与事件监听；**严禁在 `WorkersView.vue` 中建立未过滤 `sofa-events` 流式 token 的全局 WebSocket 连接**！
 
 ---
 

@@ -28,6 +28,7 @@
 ### 3.1 REST 契约与状态码规范（`internal/server/diverge_handlers.go`）
 
 1. **`GET /api/v1/runs/{run_id}/nodes/{node_id}/hcl`**：
+   - **归档解压缓存复用（防点开弹窗卡顿）**：优先按 `PlanSHA256` 在 `BundleCacheRoot`（或与 `075` 共享的只读归档目录缓存）复用本地已解压的 `.sofaplan` 目录，仅在本地缓存缺失时才从 `BlobStore` 下载解压，杜绝每次在 Web UI 点开 `Diverge` 代码编辑器时重复触发远端 S3 下载与 ZIP 解压；
    - 响应体 `NodeHCLResponse`：
      ```go
      type NodeHCLResponse struct {
@@ -62,14 +63,11 @@
      3. **HCL 语法与契约静态/上下文预检**：调用 `diverge.ApplyHCLOverride` 预检全部 `targetOverrides`，任何语法错误、未知属性、类型不匹配或篡改 `upstream`/`terminate_tool_id`/`artifact` 均返回 **`422 Unprocessable Entity`** `{ "error": ..., "diagnostics": [...] }`；
      4. **Host Sandbox 双端门禁（对齐 `061`）**：检查原 Plan 待执行节点及 Override 切换后的 `sandbox`——若包含 `runtime == "host"` 且 `!s.cfg.AllowHostSandbox`（兼容现行 `DevMode` 标志），返回 **`403 Forbidden` / `422`** 拒绝提权；
      5. **零旧 Run 临时密钥继承 + 全量 `env_refs` `PreflightCheck`**：仅使用目标 `Namespace` + `Global` + 本次请求显式传入的 `Envs`/`Secrets`（**严禁拷贝原 `run_id` 的 `RunOverrides` 或 `ConfigActor` `ScopeRun` 密钥！**），收集原 Plan 待跑节点与 Override 新增绑定的全部 `env_refs` 调用 `Backend.PreflightCheck`，缺键返回 **`422`** `{ "error": ..., "missing_keys": [...] }`。
-   - **自包含克隆与启动新 Run**：
+   - **自包含高性能并行克隆与单连接批量分支锚定（严禁逐节点串行 `git push`！）**：
      - 生成 `newRunID := "run-" + uuid.NewString()`；
      - 拷贝 `runs/{sourceRunID}/plan.sofaplan` -> `runs/{newRunID}/plan.sofaplan`；
-     - 对原 Run 中所有 `addr ∉ ResetSet && rec.Status == SUCCEEDED` 的节点：
-       - 拷贝其发布的每个 Artifact Blob 至 `runs/{newRunID}/artifacts/...` 并生成新 Run 归属的 `PublishedArtifact` 记录；
-       - 若存在胜出轮次日志 `daemon.NodeLogBlobKey(sourceRunID, addr, rec.CurrentEpoch)`，拷贝至 `daemon.NodeLogBlobKey(newRunID, addr, 1)`；
-       - 调用 `GitAdapter.AnchorBranchAtCommit` 在远端锚定 `sofa/base/{newRunID}/<addr>`（指向 `rec.BaseSHA`）与 `sofa/work/{newRunID}/<addr>`（指向 `rec.CommitSHA`），记入 `SeededLedgerEntries`；
-     - 确定 `targetCanon` 在新 Run 中的锁定基线 `pinnedBaseSHA`（`base_mode == "work_head"` 取 `WorkHeadSHA`，否则取原 `rec.BaseSHA`；若原节点尚未启动过则由首轮 `Reconcile` 从已复用的上游 `CommitSHA` 解析），并在远端锚定 `sofa/base/{newRunID}/<targetCanon>`；
+     - **并行拷贝对象存储 Blob**：对原 Run 中所有 `addr ∉ ResetSet && rec.Status == SUCCEEDED` 的节点，使用 `errgroup`（`g.SetLimit(8)`）并发拷贝其发布的每个 Artifact Blob（至 `runs/{newRunID}/artifacts/...`）及胜出轮次日志（`daemon.NodeLogBlobKey(sourceRunID, addr, rec.CurrentEpoch)` -> `daemon.NodeLogBlobKey(newRunID, addr, 1)`），收集时加互斥锁写入新映射；
+     - **按仓库分组单次批量 `git push` 锚定分支**：收集所有复用节点的 `sofa/base/{newRunID}/<addr>`（指向 `rec.BaseSHA`）、`sofa/work/{newRunID}/<addr>`（指向 `rec.CommitSHA`）以及 `targetCanon` 在新 Run 中的锁定基线 `sofa/base/{newRunID}/<targetCanon>`（`base_mode == "work_head"` 取 `WorkHeadSHA`，否则取原 `rec.BaseSHA`），**按 `repo_url` 分组后每仓库仅调用 1 次 `GitAdapter.AnchorBranchesAtCommits`（`075b` 批量多 refspec 推送）**，将数十次串行远端 Git 网络握手压缩为 **1 次（~1s）**，同步记入 `SeededLedgerEntries`；
      - 调用 `Backend.StartRun` 启动 `newRunID`，返回 **`201 Created`**：
        ```json
        {
