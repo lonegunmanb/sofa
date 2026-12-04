@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -209,7 +210,7 @@ func awaitWorkerDaprEnv(t *testing.T, want map[string]string, errCh <-chan error
 				break
 			}
 		}
-		if matched {
+		if matched && strings.Contains(output.String(), "listening") {
 			return
 		}
 		select {
