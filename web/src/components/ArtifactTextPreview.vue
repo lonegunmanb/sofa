@@ -25,8 +25,9 @@ const isMarkdown = computed(
   () => lowerTitle.value.endsWith('.md') || lowerTitle.value.endsWith('.markdown')
 )
 
-function formatText(raw: string): string {
-  if (!isJson.value) return raw
+// A truncated document is never parsed: only a complete, small JSON file is pretty-printed.
+function formatText(raw: string, allowJson: boolean): string {
+  if (!allowJson || !isJson.value) return raw
   try {
     return JSON.stringify(JSON.parse(raw), null, 2)
   } catch {
@@ -51,6 +52,69 @@ function truncateToUtf8Bytes(text: string, maxBytes: number): { text: string; tr
   return { text: '', truncated: true }
 }
 
+function decodeCappedBytes(bytes: Uint8Array, truncated: boolean): string {
+  if (!truncated) return new TextDecoder('utf-8').decode(bytes)
+  const strict = new TextDecoder('utf-8', { fatal: true })
+  for (let end = bytes.length; end > Math.max(0, bytes.length - 4); end -= 1) {
+    try {
+      return strict.decode(bytes.subarray(0, end))
+    } catch {
+      // A multi-byte sequence was split by the byte cap: back off one byte and retry.
+    }
+  }
+  return new TextDecoder('utf-8').decode(bytes)
+}
+
+/**
+ * Stream the artifact body and stop at `MAX_PREVIEW_BYTES`: a multi-megabyte download is cancelled
+ * instead of buffered, so the main thread never parses an unbounded string.
+ */
+async function readCappedBody(resp: Response): Promise<{ raw: string; truncated: boolean }> {
+  const body = resp.body
+  if (!body || typeof body.getReader !== 'function') {
+    const capped = truncateToUtf8Bytes(await resp.text(), MAX_PREVIEW_BYTES)
+    return { raw: capped.text, truncated: capped.truncated }
+  }
+
+  const reader = body.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  let truncated = false
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      if (!value) continue
+      if (total + value.byteLength > MAX_PREVIEW_BYTES) {
+        const remaining = MAX_PREVIEW_BYTES - total
+        if (remaining > 0) {
+          chunks.push(value.subarray(0, remaining))
+          total += remaining
+        }
+        truncated = true
+        await reader.cancel()
+        break
+      }
+      chunks.push(value)
+      total += value.byteLength
+    }
+  } finally {
+    try {
+      reader.releaseLock()
+    } catch {
+      // The reader may already be released by `cancel()`; nothing else to do.
+    }
+  }
+
+  const merged = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    merged.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return { raw: decodeCappedBytes(merged, truncated), truncated }
+}
+
 function resetPreview() {
   previewUrl.value = ''
   content.value = ''
@@ -73,11 +137,15 @@ async function loadPreview() {
     if (unmounted || startedAt !== generation) return
     previewUrl.value = url
     const resp = await apiRequest(url)
-    const raw = await resp.text()
+    const capped = await readCappedBody(resp)
     if (unmounted || startedAt !== generation) return
-    const capped = truncateToUtf8Bytes(formatText(raw), MAX_PREVIEW_BYTES)
-    content.value = capped.text
-    truncated.value = capped.truncated
+    // Pretty-printing expands the payload (indentation), so a complete JSON document is capped
+    // again on the rendered bytes; a body truncated mid-stream is never parsed at all.
+    const rendered = capped.truncated
+      ? { text: capped.raw, truncated: true }
+      : truncateToUtf8Bytes(formatText(capped.raw, true), MAX_PREVIEW_BYTES)
+    content.value = rendered.text
+    truncated.value = rendered.truncated
   } catch (err) {
     if (unmounted || startedAt !== generation) return
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load artifact preview'
