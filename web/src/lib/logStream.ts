@@ -12,6 +12,9 @@ export interface LogLine {
   toolName?: string
 }
 
+/** Blueprint alias: a rendered log line is exactly the existing `LogLine` shape. */
+export type FormattedLogLine = LogLine
+
 const SEP = ' · '
 
 const DELTA_KINDS = new Set([
@@ -27,6 +30,8 @@ const FAMILY_BY_KIND: Record<string, 'message' | 'reasoning'> = {
   assistant_reasoning_delta: 'reasoning',
   assistant_reasoning: 'reasoning'
 }
+
+const DEFAULT_MAX_LINES = 5000
 
 function hasPositiveRound(round?: number): boolean {
   return typeof round === 'number' && Number.isInteger(round) && round > 0
@@ -55,150 +60,276 @@ function isBlankHousekeeping(kind: string, text: string): boolean {
   return false
 }
 
-// buildLogLines coalesces streaming delta chunks into line-buffered, session-attributed log lines
-// and reconciles trailing snapshots so no paragraph is printed twice. It is pure (no Vue/DOM).
-export function buildLogLines(events: LogEvent[]): LogLine[] {
-  const lines: LogLine[] = []
-  let seq = 0
-  const open = new Map<string, LogLine>()
-  const buffers = new Map<string, { text: string; line: LogLine | null; streamKey: string }>()
-  // Repeated identical snapshots are suppressed only until the next delta of that family starts a
-  // new message; keeping this alive across messages would drop a legitimate later snapshot.
-  const lastSnapshot = new Map<string, string>()
-  let lastStreamKey: string | null = null
+/** One still-open delta line plus its unclosed text chunks (`string[]`, never `text += chunk`). */
+interface OpenLine {
+  line: LogLine
+  index: number
+  chunks: string[]
+}
 
-  const push = (
-    ev: LogEvent,
-    kind: string,
-    streamKey: string,
-    text: string,
-    toolName?: string
-  ): LogLine => {
-    const role = ev.session_role || undefined
-    const line: LogLine = {
-      key: `${streamKey}#${seq++}`,
-      streamKey,
-      prefix: formatLogPrefix(ev.epoch, role, ev.round, kind),
-      text,
-      epoch: ev.epoch,
-      kind,
-      role,
-      round: ev.round,
-      toolName
-    }
-    lines.push(line)
-    return line
+interface FamilyBuffer {
+  text: string
+  open: OpenLine | null
+  streamKey: string
+}
+
+interface StreamState {
+  lines: LogLine[]
+  seq: number
+  open: Map<string, OpenLine>
+  buffers: Map<string, FamilyBuffer>
+  lastSnapshot: Map<string, string>
+  lastStreamKey: string | null
+  /** Records that received chunks since the last flush; each is materialized once per push. */
+  dirty: Set<OpenLine>
+}
+
+function initialState(): StreamState {
+  return {
+    lines: [],
+    seq: 0,
+    open: new Map(),
+    buffers: new Map(),
+    lastSnapshot: new Map(),
+    lastStreamKey: null,
+    dirty: new Set()
   }
+}
 
-  // Snapshot rows are line-buffered exactly like deltas: the leading segment may extend the still
-  // open line, and every following segment becomes its own record so no LogLine embeds a newline.
-  const emitSnapshotText = (
-    ev: LogEvent,
-    kind: string,
-    text: string,
-    appendTarget: LogLine | null
-  ): void => {
+// Streaming updates replace the single changed line object instead of mutating an already-emitted
+// `LogLine.text` in place, so reference-based patching only touches the tail row.
+function materialize(state: StreamState, rec: OpenLine): void {
+  const next: LogLine = { ...rec.line, text: rec.chunks.join('') }
+  if (state.lines[rec.index] === rec.line) state.lines[rec.index] = next
+  rec.line = next
+}
+
+// Chunks are buffered while a push runs and joined exactly once per changed record, so a batch of k
+// contiguous deltas costs O(k) instead of re-joining a growing buffer k times.
+function flushDirty(state: StreamState): void {
+  if (!state.dirty.size) return
+  for (const rec of state.dirty) materialize(state, rec)
+  state.dirty.clear()
+}
+
+function appendChunk(state: StreamState, rec: OpenLine, part: string): void {
+  rec.chunks.push(part)
+  state.dirty.add(rec)
+}
+
+function pushLine(
+  state: StreamState,
+  ev: LogEvent,
+  kind: string,
+  streamKey: string,
+  text: string
+): OpenLine {
+  const role = ev.session_role || undefined
+  const line: LogLine = {
+    key: `${streamKey}#${state.seq++}`,
+    streamKey,
+    prefix: formatLogPrefix(ev.epoch, role, ev.round, kind),
+    text,
+    epoch: ev.epoch,
+    kind,
+    role,
+    round: ev.round,
+    toolName: ev.tool_name
+  }
+  state.lines.push(line)
+  return { line, index: state.lines.length - 1, chunks: [text] }
+}
+
+// Snapshot rows are line-buffered exactly like deltas: the leading segment may extend the still
+// open line, and every following segment becomes its own record so no LogLine embeds a newline.
+function emitSnapshotText(
+  state: StreamState,
+  ev: LogEvent,
+  kind: string,
+  text: string,
+  appendTarget: OpenLine | null
+): void {
+  const streamKey = streamKeyOf(ev, kind)
+  const parts = text.split('\n')
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]
+    if (!part) continue
+    if (i === 0 && appendTarget) {
+      appendChunk(state, appendTarget, part)
+      continue
+    }
+    pushLine(state, ev, kind, streamKey, part)
+  }
+}
+
+function processEvent(state: StreamState, ev: LogEvent): void {
+  const kind = ev.kind || 'log'
+  const text = ev.text ?? ev.error ?? ''
+  const family = FAMILY_BY_KIND[kind]
+
+  if (DELTA_KINDS.has(kind)) {
     const streamKey = streamKeyOf(ev, kind)
+    // Only directly contiguous chunks may coalesce: a different stream key always closes the run.
+    if (state.lastStreamKey !== streamKey) state.open.clear()
+    state.lastStreamKey = streamKey
+    if (!text) return
+
+    let lastLine: OpenLine | null = null
     const parts = text.split('\n')
     for (let i = 0; i < parts.length; i++) {
+      if (i > 0) state.open.delete(streamKey)
       const part = parts[i]
       if (!part) continue
-      if (i === 0 && appendTarget) {
-        appendTarget.text += part
-        continue
+      const current = state.open.get(streamKey)
+      if (current) {
+        appendChunk(state, current, part)
+        lastLine = current
+      } else {
+        const created = pushLine(state, ev, kind, streamKey, part)
+        state.open.set(streamKey, created)
+        lastLine = created
       }
-      push(ev, kind, streamKey, part, ev.tool_name)
     }
-  }
-
-  for (const ev of events) {
-    const kind = ev.kind || 'log'
-    const text = ev.text ?? ev.error ?? ''
-    const family = FAMILY_BY_KIND[kind]
-
-    if (DELTA_KINDS.has(kind)) {
-      const streamKey = streamKeyOf(ev, kind)
-      // Only directly contiguous chunks may coalesce: a different stream key always closes the run.
-      if (lastStreamKey !== streamKey) open.clear()
-      lastStreamKey = streamKey
-      if (!text) continue
-
-      let lastLine: LogLine | null = null
-      const parts = text.split('\n')
-      for (let i = 0; i < parts.length; i++) {
-        if (i > 0) open.delete(streamKey)
-        const part = parts[i]
-        if (!part) continue
-        const current = open.get(streamKey)
-        if (current) {
-          current.text += part
-          lastLine = current
-        } else {
-          const line = push(ev, kind, streamKey, part, ev.tool_name)
-          open.set(streamKey, line)
-          lastLine = line
-        }
-      }
-      if (family) {
-        const fk = familyKeyOf(ev, family)
-        const prev = buffers.get(fk)
-        if (!prev) lastSnapshot.delete(fk)
-        buffers.set(fk, { text: (prev?.text ?? '') + text, line: lastLine, streamKey })
-      }
-      continue
-    }
-
     if (family) {
       const fk = familyKeyOf(ev, family)
-      const buffered = buffers.get(fk)
-      buffers.delete(fk)
-      // A snapshot only extends a delta line that is still open; a line closed by an intervening
-      // event or by a newline must never be reopened, which would reorder the rendered stream.
-      const lineStillOpen =
-        !!buffered && !!buffered.line && open.get(buffered.streamKey) === buffered.line
-      // Clear all open streams so an interleaved snapshot from another family/session can never
-      // leave a prior stream open and cause subsequent deltas to append out of chronological order.
-      open.clear()
-      lastStreamKey = null
-      // A snapshot always terminates its family, even when it carries no text: chunks on either
-      // side of an empty snapshot must never merge into one paragraph.
-      if (!text) continue
-      if (buffered && (text === buffered.text || buffered.text.startsWith(text))) {
-        lastSnapshot.set(fk, text)
-        continue
-      }
-      if (!buffered && lastSnapshot.get(fk) === text) continue
-
-      if (buffered && text.startsWith(buffered.text)) {
-        const suffix = text.slice(buffered.text.length)
-        if (!suffix) {
-          lastSnapshot.set(fk, text)
-          continue
-        }
-        emitSnapshotText(ev, kind, suffix, lineStillOpen ? buffered.line : null)
-        lastSnapshot.set(fk, text)
-        continue
-      }
-
-      emitSnapshotText(ev, kind, text, null)
-      lastSnapshot.set(fk, text)
-      continue
+      const prev = state.buffers.get(fk)
+      if (!prev) state.lastSnapshot.delete(fk)
+      state.buffers.set(fk, { text: (prev?.text ?? '') + text, open: lastLine, streamKey })
     }
-
-    if (isBlankHousekeeping(kind, text)) continue
-    // Any non-coalescable event closes open delta lines so later deltas start a fresh line.
-    open.clear()
-    lastStreamKey = null
-    const streamKey = streamKeyOf(ev, kind)
-    if (!text) {
-      push(ev, kind, streamKey, '', ev.tool_name)
-    } else {
-      for (const part of text.split('\n')) {
-        if (!part) continue
-        push(ev, kind, streamKey, part, ev.tool_name)
-      }
-    }
+    return
   }
 
-  return lines
+  if (family) {
+    const fk = familyKeyOf(ev, family)
+    const buffered = state.buffers.get(fk)
+    state.buffers.delete(fk)
+    // A snapshot only extends a delta line that is still open; a line closed by an intervening
+    // event or by a newline must never be reopened, which would reorder the rendered stream.
+    const lineStillOpen =
+      !!buffered && !!buffered.open && state.open.get(buffered.streamKey) === buffered.open
+    // Clear all open streams so an interleaved snapshot from another family/session can never
+    // leave a prior stream open and cause subsequent deltas to append out of chronological order.
+    state.open.clear()
+    state.lastStreamKey = null
+    // A snapshot always terminates its family, even when it carries no text: chunks on either
+    // side of an empty snapshot must never merge into one paragraph.
+    if (!text) return
+    if (buffered && (text === buffered.text || buffered.text.startsWith(text))) {
+      state.lastSnapshot.set(fk, text)
+      return
+    }
+    if (!buffered && state.lastSnapshot.get(fk) === text) return
+
+    if (buffered && text.startsWith(buffered.text)) {
+      const suffix = text.slice(buffered.text.length)
+      if (!suffix) {
+        state.lastSnapshot.set(fk, text)
+        return
+      }
+      emitSnapshotText(state, ev, kind, suffix, lineStillOpen ? buffered.open : null)
+      state.lastSnapshot.set(fk, text)
+      return
+    }
+
+    emitSnapshotText(state, ev, kind, text, null)
+    state.lastSnapshot.set(fk, text)
+    return
+  }
+
+  if (isBlankHousekeeping(kind, text)) return
+  // Any non-coalescable event closes open delta lines so later deltas start a fresh line.
+  state.open.clear()
+  state.lastStreamKey = null
+  const streamKey = streamKeyOf(ev, kind)
+  if (!text) {
+    pushLine(state, ev, kind, streamKey, '')
+  } else {
+    for (const part of text.split('\n')) {
+      if (!part) continue
+      pushLine(state, ev, kind, streamKey, part)
+    }
+  }
+}
+
+function truncateHistory(state: StreamState, maxLines: number): void {
+  if (maxLines <= 0 || state.lines.length <= maxLines) return
+  const dropped = state.lines.length - maxLines
+  state.lines.splice(0, dropped)
+  let orphaned: OpenLine[] | null = null
+  for (const [streamKey, rec] of state.open) {
+    const index = rec.index - dropped
+    if (index < 0) {
+      // A line trimmed away by the bound must never stay referenced as the open target: writing
+      // through a detached index would silently swallow every following chunk of the stream.
+      state.open.delete(streamKey)
+      orphaned = orphaned ?? []
+      orphaned.push(rec)
+      continue
+    }
+    rec.index = index
+  }
+  // The stream's family buffer keeps accumulating text for snapshot de-duplication, but it must
+  // no longer claim a (now removed) open line, or the next snapshot would append to a dead record.
+  // Kept off the hot path: the branch above only fires if the open-line invariant ever breaks.
+  if (!orphaned) return
+  for (const [fk, buffer] of state.buffers) {
+    if (buffer.open && orphaned.includes(buffer.open)) {
+      state.buffers.set(fk, { ...buffer, open: null })
+    }
+  }
+}
+
+export interface LogStreamAccumulator {
+  push(events: LogEvent[]): FormattedLogLine[]
+  lines(): FormattedLogLine[]
+  reset(): void
+}
+
+/**
+ * Incremental streaming accumulator.
+ *
+ * The accumulator owns an already-materialized history baseline plus a cursor: `push(events)` only
+ * consumes `events.slice(cursor)`, so feeding the full live array on every frame never reprocesses
+ * the baseline. Open delta lines buffer plain text chunks and only the single changed line object is
+ * re-created per flush. At most `maxLines` lines are retained; the oldest are spliced away in place.
+ */
+export function createLogStreamAccumulator(
+  opts: { maxLines?: number } = {}
+): LogStreamAccumulator {
+  const maxLines = typeof opts.maxLines === 'number' ? opts.maxLines : DEFAULT_MAX_LINES
+  let state = initialState()
+  let cursor = 0
+
+  return {
+    push(events: LogEvent[]): FormattedLogLine[] {
+      if (events.length < cursor) {
+        // The caller replaced its source array (e.g. a log history refresh): start clean.
+        state = initialState()
+        cursor = 0
+      }
+      for (let i = cursor; i < events.length; i++) {
+        processEvent(state, events[i])
+      }
+      cursor = events.length
+      flushDirty(state)
+      truncateHistory(state, maxLines)
+      return state.lines
+    },
+    lines(): FormattedLogLine[] {
+      return state.lines
+    },
+    reset(): void {
+      state = initialState()
+      cursor = 0
+    }
+  }
+}
+
+// buildLogLines coalesces streaming delta chunks into line-buffered, session-attributed log lines
+// and reconciles trailing snapshots so no paragraph is printed twice. It stays a pure one-shot
+// projection; the unbounded engine keeps its historical output byte-for-byte identical.
+export function buildLogLines(events: LogEvent[]): LogLine[] {
+  const accumulator = createLogStreamAccumulator({ maxLines: 0 })
+  accumulator.push(events)
+  return accumulator.lines()
 }
