@@ -5,11 +5,11 @@
 ## 1. 目标与边界
 
 1. 新建零外部 SDK 依赖的纯领域包 `internal/im`，固化 7 大平台标识（`feishu`、`slack`、`telegram`、`dingtalk`、`discord`、`wecom`、`msteams`）、不可变三元组身份 `Principal` 与会话表面 `ChatSurface` 的归一化校验规则。
-2. 定义统一的入站事件 `InboundEvent`、主看板视图模型 `RunSummaryCardModel`（含确定性 10 格文本进度条渲染与深链 URL 安全拼接）、四类 `DecisionCardModel`（完整对齐 Stage 5 `trap_human`/`trap_pr_closed` 及 Stage 6 `080` `widget_html`/多选题 Web 降级标记）与原位锁卡视图 `DecisionResolutionView`。
+2. 定义统一的入站事件 `InboundEvent`、主看板视图模型 `RunSummaryCardModel`（含确定性 10 格文本进度条渲染与深链 URL 安全拼接）、四类 `DecisionCardModel`（完整对齐 Stage 5 `trap_human`/`trap_pr_closed` 及 Stage 6 `080a` `has_widget`/多选题 Web 降级标记）与原位锁卡视图 `DecisionResolutionView`。
 3. 实现跨 7 平台 100% 零截断的**短动作句柄编码器**（`sf:<16位随机Base32>:<optIdx>`，恒 `<= 32` 字节，彻底规避 Telegram `InlineKeyboardButton.callback_data` 64 字节硬上限与 Discord `custom_id` 100 字符限制）以及 `(CommitSHA, ArtifactIDs)` 确定性 16 位十六进制指纹 `ComputeCardFingerprint`。
 4. 定义统一的 `Provider` 与 `ProviderFactory` 接口，作为后续 `085`–`091` 全部连接管理与平台适配器的唯一契约边界。
 
-**前置依赖**：Stage 6（`081`）。
+**前置依赖**：Stage 6（`081b`）。
 
 ---
 
@@ -163,7 +163,7 @@ type DecisionCardModel struct {
     BodyMarkdown    string           `json:"body_markdown"`
     ShortCommitSHA  string           `json:"short_commit_sha,omitempty"`
     ArtifactCount   int              `json:"artifact_count,omitempty"`
-    RequiresWebForm bool             `json:"requires_web_form,omitempty"` // True when 080 widget_html != "" or multi-question / multi-select
+    RequiresWebForm bool             `json:"requires_web_form,omitempty"` // True when 080a has_widget / widget_html != "" or multi-question / multi-select
     ReplyHint       string           `json:"reply_hint,omitempty"`
     NodeDeepLink    string           `json:"node_deep_link,omitempty"`
     Buttons         []CardButtonSpec `json:"buttons,omitempty"`

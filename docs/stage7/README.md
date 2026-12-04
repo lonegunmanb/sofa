@@ -39,7 +39,7 @@
    - 完整覆盖现行全部决策卡类型：
      1. `DecisionKindTrapHuman`（`051`/`053` `trap "human"`）：渲染动态多选项 `trap_options`，核对 `(CommitSHA, ArtifactIDs)` 指纹防过期误批；命中 `require_feedback == true` 的选项若无文本则轻提示“直接引用回复本卡片输入原因”；
      2. `DecisionKindTrapPRClosed`（`052`/`053` PR 未合并关闭干预）：提供「打回当前 Worker 继续修改」与「放弃并终止本次 Run」按钮；
-     3. `DecisionKindRequestDecision`（含 `080` 扩展）：单题单选且无内联 HTML 时直接渲染选项按钮（标 `★ 推荐`）并支持引用回复补充文本；当含 **`widget_html != ""`、多题（`len(questions) > 1`）或多选（`multi_select == true`）** 时，自动降级显示结构化提示徽标并引导点击 `/runs/{run_id}?node={node_addr}` 深链在 Web UI 沙盒完成交互；
+     3. `DecisionKindRequestDecision`（含 `080a` 扩展）：单题单选且无内联 HTML 时直接渲染选项按钮（标 `★ 推荐`）并支持引用回复补充文本；当含 **`has_widget == true`（或 `widget_html != ""`）、多题（`len(questions) > 1`）或多选（`multi_select == true`）** 时，自动降级显示结构化提示徽标并引导点击 `/runs/{run_id}?node={node_addr}`（或 `/decisions/{card_id}?run={run_id}&node={node_addr}`）深链在 Web UI 沙盒完成交互；
      4. `DecisionKindPauseForHuman`：引导操作员直接引用回复原卡片恢复执行；
    - 待审代码与 HTML 产物绝不上传第三方聊天服务器，统一通过 `/runs/{run_id}?node={node_addr}` 跳回受控 Web UI 沙盒预览；每次决策完成后调用 `UpdateDecisionCardResolved` 原位锁卡防重按。
 9. **跨 7 平台兼容的 `<= 32` 字节短动作句柄（规避 Telegram 64B `callback_data` 硬上限）**：
@@ -58,9 +58,9 @@
 
 | 编号 | 设计文档 | 核心交付物（单切片严格控制在 3～6 个核心文件） | 前置依赖 |
 | :--- | :--- | :--- | :--- |
-| **082** | [082-im-domain-types-and-provider-contract.md](./082-im-domain-types-and-provider-contract.md) | `internal/im`：7 平台枚举、不可变三元组 `Principal`/`ChatSurface`、卡片视图模型、`<= 32B` 短动作句柄编码器与统一 `Provider` 接口 | Stage 6（`081`） |
+| **082** | [082-im-domain-types-and-provider-contract.md](./082-im-domain-types-and-provider-contract.md) | `internal/im`：7 平台枚举、不可变三元组 `Principal`/`ChatSurface`、卡片视图模型、`<= 32B` 短动作句柄编码器与统一 `Provider` 接口 | Stage 6（`081b`） |
 | **083** | [083-im-registry-actor-and-bind-tokens.md](./083-im-registry-actor-and-bind-tokens.md) | `internal/actor/imregistry`（及 `ConfigActor` 密钥版本摘要辅助）：渠道配置、5 分钟 SHA-256 单次绑定令原子核销、个人绑定表、群路由表与卡片句柄账本 | `082` |
-| **084** | [084-im-zero-trust-gatekeeper-and-command-router.md](./084-im-zero-trust-gatekeeper-and-command-router.md) | `internal/im/gatekeeper`：陌生人静默丢弃、群聊 `@bot` 与“认人不认群”门卫、4 类 `DecisionCard` 按钮/引用回复闭环、斜杠指令集（含敏感 `/fork` 拦截）、`068` 脱敏与 `ButlerService` 转发口 | `068`, `075`, `080`, `082`, `083` |
+| **084** | [084-im-zero-trust-gatekeeper-and-command-router.md](./084-im-zero-trust-gatekeeper-and-command-router.md) | `internal/im/gatekeeper`：陌生人静默丢弃、群聊 `@bot` 与“认人不认群”门卫、4 类 `DecisionCard` 按钮/引用回复闭环、斜杠指令集（含敏感 `/fork` 拦截）、`068` 脱敏与 `ButlerService` 转发口 | `068`, `075`, `080a`, `082`, `083` |
 | **085** | [085-im-lease-actor-and-connection-manager.md](./085-im-lease-actor-and-connection-manager.md) | `IMLeaseActor`（15s 短回合排他租约与优雅释放）+ `IMConnectionManager`（5s 对账、`ConfigHash` 热更新、失锁 2s 断连、抖动退避与双 `daprd` 故障转移集成测试） | `082`, `083` |
 | **086** | [086-im-notification-coordinator-and-debounce-dashboard.md](./086-im-notification-coordinator-and-debounce-dashboard.md) | `internal/im/coordinator`：跨副本单活通知协调、`dashboard`（4s 防抖原位更卡、单群 1 次/秒限速）与 `alerts_only` 分流、子线程挂载及 `068` 报错尾部脱敏推送 | `068`, `082`, `083`, `085` |
 | **087** | [087-im-provider-telegram-and-discord.md](./087-im-provider-telegram-and-discord.md) | `internal/im/providers/{telegram,discord}`：`go-telegram/bot` Long Polling（MarkdownV2 + 64B 内联按钮 + `409` 识别）与 `discordgo` Gateway WS 适配器及本地回环测试 | `082` |

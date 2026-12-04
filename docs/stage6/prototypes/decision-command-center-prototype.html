@@ -1,0 +1,2384 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>sofa — 作战中心级 Decision 分诊台与自包含简报预览 (Stage 6 v2)</title>
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg-0: #070b14;
+      --bg-1: #0f172a;
+      --bg-2: #1e293b;
+      --border: #334155;
+      --text-0: #f8fafc;
+      --text-1: #cbd5e1;
+      --text-2: #94a3b8;
+      --accent: #38bdf8;
+      --accent-strong: #0284c7;
+      --ok: #22c55e;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --purple: #a855f7;
+    }
+
+    * {
+      box-sizing: border-box;
+    }
+
+    body {
+      margin: 0;
+      font-family: Inter, system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+      background: var(--bg-0);
+      color: var(--text-0);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+
+    .mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+
+    .sofa-topbar {
+      background: #090e1a;
+      border-bottom: 1px solid rgba(51, 65, 85, 0.85);
+    }
+
+    .sofa-card {
+      background: var(--bg-1);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+    }
+
+    .sofa-btn {
+      cursor: pointer;
+      background: var(--bg-2);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.36rem 0.7rem;
+      font-size: 0.8rem;
+      color: var(--text-0);
+      transition: border-color 0.15s, background 0.15s, opacity 0.15s;
+      display: inline-flex;
+      align-items: center;
+      gap: 0.36rem;
+      white-space: nowrap;
+    }
+
+    .sofa-btn:hover:not(:disabled) {
+      border-color: var(--accent);
+      background: #243247;
+    }
+
+    .sofa-btn:disabled {
+      opacity: 0.45;
+      cursor: not-allowed;
+    }
+
+    .sofa-btn.primary {
+      background: var(--accent-strong);
+      border-color: var(--accent);
+      color: #fff;
+    }
+
+    .sofa-btn.primary:hover:not(:disabled) {
+      background: #0369a1;
+    }
+
+    .sofa-btn.emerald {
+      background: rgba(16, 185, 129, 0.16);
+      border-color: rgba(16, 185, 129, 0.55);
+      color: #a7f3d0;
+    }
+
+    .sofa-btn.emerald:hover:not(:disabled) {
+      background: rgba(16, 185, 129, 0.28);
+    }
+
+    .sofa-btn.warn {
+      background: rgba(245, 158, 11, 0.15);
+      border-color: var(--warn);
+      color: #fde68a;
+    }
+
+    .sofa-btn.danger {
+      background: rgba(239, 68, 68, 0.16);
+      border-color: var(--danger);
+      color: #fecaca;
+    }
+
+    .sofa-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 0.25rem;
+      padding: 0.11rem 0.5rem;
+      border-radius: 999px;
+      font-size: 0.7rem;
+      font-weight: 600;
+      border: 1px solid var(--border);
+      background: var(--bg-2);
+      white-space: nowrap;
+    }
+
+    .prio-P0 {
+      border-color: rgba(239, 68, 68, 0.7);
+      background: rgba(239, 68, 68, 0.16);
+      color: #fca5a5;
+    }
+
+    .prio-P1 {
+      border-color: rgba(245, 158, 11, 0.65);
+      background: rgba(245, 158, 11, 0.14);
+      color: #fde68a;
+    }
+
+    .prio-P2 {
+      border-color: rgba(148, 163, 184, 0.45);
+      background: rgba(30, 41, 59, 0.8);
+      color: #cbd5e1;
+    }
+
+    .status-WAITING_HUMAN {
+      border-color: var(--warn);
+      background: rgba(245, 158, 11, 0.13);
+      color: #fde68a;
+    }
+
+    .status-RUNNING {
+      border-color: var(--accent);
+      background: rgba(56, 189, 248, 0.13);
+      color: #7dd3fc;
+    }
+
+    .status-SUCCEEDED,
+    .status-ANSWERED {
+      border-color: var(--ok);
+      background: rgba(34, 197, 94, 0.12);
+      color: #86efac;
+    }
+
+    .status-FAILED,
+    .status-INVALIDATED {
+      border-color: var(--danger);
+      background: rgba(239, 68, 68, 0.13);
+      color: #fca5a5;
+    }
+
+    .sofa-input,
+    .sofa-select,
+    .sofa-textarea {
+      background: #020617;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 0.38rem 0.62rem;
+      font-size: 0.82rem;
+      color: var(--text-0);
+      outline: none;
+    }
+
+    .sofa-input:focus,
+    .sofa-select:focus,
+    .sofa-textarea:focus {
+      border-color: var(--accent);
+    }
+
+    .triage-row {
+      background: #0c1322;
+      border: 1px solid rgba(51, 65, 85, 0.75);
+      border-radius: 8px;
+      padding: 0.65rem 0.75rem;
+      cursor: pointer;
+      transition: background 0.14s, border-color 0.14s, transform 0.1s;
+      position: relative;
+    }
+
+    .triage-row:hover {
+      background: #131d33;
+      border-color: rgba(100, 116, 139, 0.9);
+    }
+
+    .triage-row.is-active {
+      background: #13203a;
+      border-color: #38bdf8;
+      box-shadow: 0 0 0 1px rgba(56, 189, 248, 0.45), 0 8px 24px -8px rgba(2, 132, 199, 0.35);
+    }
+
+    .triage-row.stripe-P0 {
+      border-left: 3.5px solid #ef4444;
+    }
+
+    .triage-row.stripe-P1 {
+      border-left: 3.5px solid #f59e0b;
+    }
+
+    .triage-row.stripe-P2 {
+      border-left: 3.5px solid #64748b;
+    }
+
+    .pr-closed-banner {
+      background: #451a03;
+      border: 1px solid #b45309;
+      border-radius: 8px;
+      padding: 0.75rem 0.9rem;
+    }
+
+    .dag-bg {
+      background-color: #070b14;
+      background-image: radial-gradient(rgba(148, 163, 184, 0.16) 1px, transparent 1px);
+      background-size: 22px 22px;
+    }
+
+    @keyframes urlFocusPulse {
+      0% { box-shadow: 0 0 0 0 rgba(250, 204, 21, 0.95), 0 0 28px rgba(250, 204, 21, 0.55); }
+      70% { box-shadow: 0 0 0 12px rgba(250, 204, 21, 0), 0 0 18px rgba(250, 204, 21, 0.25); }
+      100% { box-shadow: 0 0 0 0 rgba(250, 204, 21, 0); }
+    }
+
+    .node-focused-pulse {
+      outline: 2px solid #facc15;
+      outline-offset: 3px;
+      animation: urlFocusPulse 1.4s ease-out 2;
+    }
+
+    .log-table {
+      table-layout: fixed;
+      width: 100%;
+      border-collapse: collapse;
+    }
+
+    .col-resizer {
+      position: absolute;
+      right: 0;
+      top: 0;
+      bottom: 0;
+      width: 6px;
+      cursor: col-resize;
+      user-select: none;
+    }
+
+    .col-resizer:hover {
+      background: rgba(56, 189, 248, 0.45);
+    }
+
+    .custom-scroll::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    .custom-scroll::-webkit-scrollbar-track {
+      background: #090d16;
+    }
+    .custom-scroll::-webkit-scrollbar-thumb {
+      background: #334155;
+      border-radius: 999px;
+    }
+  </style>
+</head>
+<body class="antialiased selection:bg-sky-500/30 selection:text-sky-200">
+  <!-- App.vue Global Topbar -->
+  <header class="sofa-topbar sticky top-0 z-40">
+    <div class="max-w-[1480px] mx-auto px-3 sm:px-5 h-12 flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2 sm:gap-4 min-w-0">
+        <div class="flex items-center gap-2 shrink-0">
+          <span class="w-2.5 h-2.5 rounded-full bg-sky-400 shadow-[0_0_8px_#38bdf8]"></span>
+          <strong class="mono text-sm sm:text-base text-slate-50">sofa</strong>
+          <span class="hidden md:inline-block text-[11px] mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">command-center v2</span>
+        </div>
+        <nav class="flex items-center gap-1.5 overflow-x-auto" aria-label="Primary routes">
+          <button type="button" id="route-dag" class="sofa-btn text-xs">
+            <i data-lucide="git-fork" class="w-3.5 h-3.5"></i>
+            Runs / DAG 工作台
+          </button>
+          <button type="button" id="route-decisions" class="sofa-btn primary text-xs">
+            <i data-lucide="radar" class="w-3.5 h-3.5"></i>
+            Decisions 作战分诊台
+            <span id="nav-pending-badge" class="px-1.5 py-0.2 rounded-full bg-rose-500 text-white font-bold text-[11px] mono">8</span>
+          </button>
+        </nav>
+      </div>
+
+      <div class="flex items-center gap-2 shrink-0">
+        <span id="iframe-counter-pill" class="hidden lg:inline-flex items-center gap-1.5 text-[11px] mono px-2.5 py-1 rounded-md bg-slate-900 border border-slate-700 text-slate-300" title="单焦点审阅：哪怕积压 80 张卡片，全屏也最多只挂载当前聚焦的 1 个沙盒 iframe">
+          <span class="w-1.5 h-1.5 rounded-full bg-emerald-400"></span>
+          活跃沙盒 iframe: <strong id="mounted-iframe-count" class="text-sky-300">0</strong>
+        </span>
+        <button type="button" id="btn-toggle-telemetry" class="sofa-btn text-xs">
+          <i data-lucide="terminal-square" class="w-3.5 h-3.5 text-sky-400"></i>
+          <span class="hidden sm:inline">协议与安全观测抽屉</span>
+        </button>
+        <button type="button" id="btn-reset-all" class="sofa-btn text-xs">
+          <i data-lucide="rotate-ccw" class="w-3.5 h-3.5"></i>
+          重置演示状态
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <!-- ==================================================================== -->
+  <!-- VIEW 1: War-Room Command Center Triage Console (DecisionsView v2)     -->
+  <!-- ==================================================================== -->
+  <main id="view-decisions" class="max-w-[1480px] mx-auto px-3 sm:px-5 py-3.5 space-y-3">
+    <!-- Top War-Room Situational Awareness & Project/Priority/Tag Funnel -->
+    <section class="sofa-card p-3 space-y-2.5 bg-gradient-to-r from-[#0d1527] via-[#0f172a] to-[#0d1527]">
+      <!-- Row 1: Project / Namespace Focus Tabs + Priority Counters + Status Select -->
+      <div class="flex flex-col lg:flex-row lg:items-center justify-between gap-2.5">
+        <div class="flex items-center gap-1.5 flex-wrap" id="project-tabs-bar" aria-label="Project filter"></div>
+
+        <div class="flex items-center gap-2 flex-wrap">
+          <div id="priority-pills-bar" class="flex items-center gap-1.5 flex-wrap"></div>
+          <div class="h-4 w-px bg-slate-700 hidden sm:block"></div>
+          <select id="decision-status-filter" class="sofa-select text-xs mono py-1" aria-label="Decision status filter">
+            <option value="PENDING">PENDING (待分诊)</option>
+            <option value="ANSWERED">ANSWERED (已拍板)</option>
+            <option value="INVALIDATED">INVALIDATED (已失效)</option>
+            <option value="ALL">All (全部记录)</option>
+          </select>
+        </div>
+      </div>
+
+      <!-- Row 2: Controlled Domain Tags + Free Tags Filter + Search + Keyboard Shortcut Hint -->
+      <div class="pt-2 border-t border-slate-800/90 flex flex-col xl:flex-row xl:items-center justify-between gap-2.5">
+        <div class="flex items-center gap-1.5 flex-wrap" id="tag-filter-bar"></div>
+
+        <div class="flex items-center gap-2 shrink-0">
+          <div class="relative w-full sm:w-56">
+            <input type="text" id="triage-search" class="sofa-input w-full pl-7 py-1 text-xs" placeholder="搜问题 / 节点 / #tag / 文件..." />
+            <i data-lucide="search" class="w-3.5 h-3.5 text-slate-500 absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none"></i>
+          </div>
+          <span class="hidden md:inline-flex items-center gap-1 text-[11px] mono text-slate-400 bg-slate-950 border border-slate-800 rounded px-2 py-1">
+            <kbd class="px-1 bg-slate-800 rounded text-slate-200">J</kbd>/<kbd class="px-1 bg-slate-800 rounded text-slate-200">K</kbd> 切卡
+          </span>
+        </div>
+      </div>
+
+      <!-- Row 3: Standalone Decision Share URL Bar (/decisions/{card_id}?run={run_id}&node={node_addr}) & Teammate Link Simulator -->
+      <div class="pt-2 border-t border-slate-800/90 flex flex-col lg:flex-row lg:items-center justify-between gap-2">
+        <form id="decision-url-form" class="flex items-center gap-1.5 flex-wrap flex-1 min-w-0">
+          <span class="text-[11px] text-slate-400 flex items-center gap-1 shrink-0">
+            <i data-lucide="link-2" class="w-3.5 h-3.5 text-sky-400"></i>
+            当前决策独立 URL:
+          </span>
+          <input
+            type="text"
+            id="decision-url-input"
+            class="sofa-input mono text-xs py-1 px-2.5 w-full sm:w-96 md:w-[460px] text-sky-300"
+            value="/decisions/dec-081-arch?run=run-992c&amp;node=worker.s3_presigner"
+            aria-label="Decision standalone share URL"
+          />
+          <button type="submit" id="btn-open-decision-url" class="sofa-btn text-[11px] py-1 px-2.5">
+            访问该 URL
+          </button>
+        </form>
+
+        <div class="flex items-center gap-1.5 flex-wrap shrink-0">
+          <span class="text-[11px] text-slate-400">测试外部点入深链:</span>
+          <button type="button" id="btn-sim-link-answered" class="sofa-btn emerald text-[11px] py-0.5 px-2.5" title="模拟同事从飞书/Slack 点开一条刚被别人答复过的决策链接">
+            <i data-lucide="external-link" class="w-3 h-3"></i>
+            点开「已被抢答」链接
+          </button>
+          <button type="button" id="btn-sim-link-invalid" class="sofa-btn danger text-[11px] py-0.5 px-2.5" title="模拟点开一条因节点重跑已失效的旧决策链接">
+            <i data-lucide="external-link" class="w-3 h-3"></i>
+            点开「已重跑失效」链接
+          </button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Collapsible Protocol Payload & 081 Sandbox Security Drawer -->
+    <section id="telemetry-drawer" class="hidden sofa-card p-3.5 border-sky-500/40 bg-slate-950/95">
+      <div class="grid grid-cols-1 lg:grid-cols-3 gap-3">
+        <div class="space-y-1">
+          <div class="text-[11px] font-semibold uppercase tracking-wider text-sky-300 mono">POST /api/v1/decisions/{id}/respond</div>
+          <pre id="payload-inspector" class="mono text-[11px] bg-slate-900 border border-slate-800 rounded p-2.5 overflow-x-auto text-emerald-300 max-h-40"></pre>
+        </div>
+        <div class="space-y-1">
+          <div class="text-[11px] font-semibold uppercase tracking-wider text-amber-300 mono">060c/080 跨 Epoch 回灌 Agent 摘要</div>
+          <pre id="wakeup-summary-inspector" class="mono text-[11px] bg-slate-900 border border-slate-800 rounded p-2.5 overflow-x-auto text-amber-200/90 whitespace-pre-wrap max-h-40"></pre>
+        </div>
+        <div class="space-y-1">
+          <div class="flex items-center justify-between">
+            <span class="text-[11px] font-semibold uppercase tracking-wider text-emerald-300 mono">081 沙盒安全与单焦点挂载审计</span>
+            <button type="button" id="btn-clear-sec-log" class="text-[11px] text-slate-400 hover:text-white">清空</button>
+          </div>
+          <div id="security-audit-log" class="space-y-1 max-h-40 overflow-y-auto mono text-[11px] bg-slate-900 border border-slate-800 rounded p-2.5"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Main Split-Pane Command Center: Left Triage Queue (5 cols) + Right Self-Contained Cockpit (7 cols) -->
+    <div class="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
+      <!-- Left Pane: High-Density Sorted Triage Queue (No Form Wall!) -->
+      <section class="lg:col-span-5 sofa-card p-3 space-y-2.5">
+        <div class="flex items-center justify-between gap-2 px-1">
+          <div class="flex items-center gap-2">
+            <h1 class="text-xs font-semibold uppercase tracking-wider text-slate-300 m-0">涌入事件分诊队列 (按爆炸半径排序)</h1>
+            <span id="filter-count-label" class="sofa-badge mono text-sky-300">8 待办</span>
+          </div>
+          <button type="button" id="btn-sim-incoming" class="sofa-btn text-[11px] py-0.5 px-2" title="模拟新节点涌入一条突发决策请求">
+            <i data-lucide="plus-circle" class="w-3 h-3 text-amber-400"></i>
+            模拟新事件涌入
+          </button>
+        </div>
+
+        <div id="decisions-list" class="space-y-2 max-h-[calc(100vh-14.5rem)] overflow-y-auto custom-scroll pr-1"></div>
+      </section>
+
+      <!-- Right Pane: Single-Focus Self-Contained Decision Cockpit (Zero-Click Context Brief!) -->
+      <section id="cockpit-pane" class="lg:col-span-7 lg:sticky lg:top-14"></section>
+    </div>
+  </main>
+
+  <!-- ==================================================================== -->
+  <!-- VIEW 2: RunDetailView.vue Workspace (077 DAG + 078b Beacons + 060d)   -->
+  <!-- ==================================================================== -->
+  <main id="view-dag" class="hidden flex-col min-h-[calc(100vh-3.5rem)]">
+    <div class="bg-[#0d1322] border-b border-slate-800 px-3 sm:px-5 py-2 flex items-center justify-between gap-2 flex-wrap">
+      <div class="flex items-center gap-2 flex-wrap">
+        <button type="button" id="btn-back-triage" class="sofa-btn text-xs">
+          ← 返回作战分诊台
+        </button>
+        <span id="dag-run-title" class="mono text-xs font-semibold text-white">sofa-core / run-992c</span>
+        <span id="dag-run-status" class="sofa-badge status-WAITING_HUMAN mono">WAITING_HUMAN</span>
+      </div>
+      <div class="flex items-center gap-2 flex-wrap">
+        <div class="flex items-center bg-slate-950 border border-slate-700 rounded-md px-2.5 py-1 text-xs mono text-slate-300">
+          <span class="text-slate-500 mr-1">URL:</span>
+          <span id="deeplink-display">/runs/run-992c?node=worker.s3_presigner</span>
+        </div>
+        <button type="button" id="btn-copy-deeplink" class="sofa-btn text-xs">
+          <i data-lucide="link" class="w-3.5 h-3.5"></i>
+          复制深链
+        </button>
+      </div>
+    </div>
+
+    <div class="bg-[#0a101d] border-b border-slate-800/90 px-3 sm:px-5 py-2 flex items-center justify-between gap-3 flex-wrap">
+      <div class="flex items-center gap-2 flex-wrap" id="active-beacons-bar"></div>
+      <label class="inline-flex items-center gap-1.5 text-xs text-slate-300 cursor-pointer select-none bg-slate-900 border border-slate-700 rounded-md px-2.5 py-1">
+        <input type="checkbox" id="toggle-spotlight" class="rounded border-slate-600 bg-slate-950 text-amber-400" checked />
+        <span>077 因果追光（WAITING_HUMAN 永不暗淡）</span>
+      </label>
+    </div>
+
+    <div class="max-w-[1480px] w-full mx-auto px-3 sm:px-5 py-4 space-y-4">
+      <div class="dag-bg rounded-xl border border-slate-800 p-4 overflow-x-auto relative">
+        <div id="dag-nodes-row" class="min-w-[820px] grid grid-cols-4 gap-5 items-center relative py-1"></div>
+      </div>
+      <section id="node-inline-panel" class="sofa-card overflow-hidden border-sky-500/40 shadow-2xl"></section>
+    </div>
+  </main>
+
+  <!-- Toast Container -->
+  <div id="toast-container" class="fixed bottom-4 right-4 z-50 space-y-2 max-w-sm"></div>
+
+  <script>
+    const CUSTOM_OPTION_ID = '__sofa_custom__';
+
+    // Controlled Primary Domain Categories (enum in sofa_request_decision JSON Schema)
+    const DOMAIN_CATALOG = {
+      'release-gate': { label: '#release-gate 门禁', color: 'text-rose-300 border-rose-500/45 bg-rose-500/10' },
+      'security':     { label: '#security 安全',     color: 'text-amber-300 border-amber-500/45 bg-amber-500/10' },
+      'architecture': { label: '#architecture 架构', color: 'text-sky-300 border-sky-500/45 bg-sky-500/10' },
+      'schema-api':   { label: '#schema-api 契约',   color: 'text-purple-300 border-purple-500/45 bg-purple-500/10' },
+      'env-compat':   { label: '#env-compat 环境',   color: 'text-emerald-300 border-emerald-500/45 bg-emerald-500/10' },
+      'product-ux':   { label: '#product-ux 体验',   color: 'text-indigo-300 border-indigo-500/45 bg-indigo-500/10' }
+    };
+
+    function buildS3PresignerWidgetHTML() {
+      return `<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'">
+<style>
+  * { box-sizing: border-box; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; }
+  body { margin: 0; padding: 10px 12px; background: #070d19; color: #e2e8f0; }
+  .bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 8px; flex-wrap: wrap; }
+  .tabs { display: inline-flex; background: #0f172a; border: 1px solid #334155; border-radius: 6px; padding: 2px; }
+  .tab { border: 0; background: transparent; color: #94a3b8; padding: 4px 9px; border-radius: 4px; font-size: 11.5px; cursor: pointer; font-weight: 600; }
+  .tab.active { background: #0284c7; color: #fff; }
+  .spoof-btn { border: 1px solid rgba(239,68,68,0.6); background: rgba(239,68,68,0.12); color: #fca5a5; padding: 3px 8px; border-radius: 5px; font-size: 11px; cursor: pointer; }
+  .diagram { background: #0b1324; border: 1px solid #1e293b; border-radius: 8px; padding: 10px; }
+  .metrics { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+  .metric { background: #0f172a; border: 1px solid #1e293b; border-radius: 6px; padding: 6px 8px; font-size: 11px; }
+  .metric strong { display: block; font-size: 12.5px; color: #38bdf8; margin-top: 2px; }
+</style>
+</head>
+<body>
+  <div class="bar">
+    <div class="tabs">
+      <button class="tab active" id="btnA" onclick="switchMode('presigned')">方案 A：Scoped Presigned URL (推荐)</button>
+      <button class="tab" id="btnB" onclick="switchMode('proxy')">方案 B：Control-Plane 代理</button>
+    </div>
+    <div style="display:flex;gap:6px;align-items:center;">
+      <button class="tab" style="border:1px solid #334155;" onclick="toggleDetail()">展开/收起凭证细节</button>
+      <button class="spoof-btn" onclick="trySpoofApprove()">⚡ 测沙盒越权拦截</button>
+    </div>
+  </div>
+  <div class="diagram" id="svgBox"></div>
+  <div class="metrics" id="metricBox"></div>
+  <div id="extraBox" style="display:none;margin-top:8px;padding:7px 10px;border-radius:6px;background:rgba(56,189,248,0.08);border:1px dashed rgba(56,189,248,0.4);font-size:11px;color:#bae6fd;">
+    069/070 零凭证保证：Worker 进程零 AWS 密钥，每次 ClaimSlot 仅获单节点前缀短效 PUT/GET URL。
+  </div>
+<script>
+  let mode = 'presigned';
+  function renderMode() {
+    const svgBox = document.getElementById('svgBox');
+    const metricBox = document.getElementById('metricBox');
+    document.getElementById('btnA').className = mode === 'presigned' ? 'tab active' : 'tab';
+    document.getElementById('btnB').className = mode === 'proxy' ? 'tab active' : 'tab';
+    if (mode === 'presigned') {
+      svgBox.innerHTML = '<svg viewBox="0 0 620 76" width="100%" height="76">' +
+        '<rect x="6" y="13" width="146" height="48" rx="7" fill="#0f172a" stroke="#38bdf8" stroke-width="1.5"/>' +
+        '<text x="79" y="34" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="bold">Control Plane</text>' +
+        '<text x="79" y="50" text-anchor="middle" fill="#7dd3fc" font-size="10">069 Presigner</text>' +
+        '<path d="M156 37 L232 37" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4 3"/>' +
+        '<text x="194" y="29" text-anchor="middle" fill="#94a3b8" font-size="9.5">短效 URL</text>' +
+        '<rect x="236" y="13" width="150" height="48" rx="7" fill="#0f172a" stroke="#22c55e" stroke-width="1.5"/>' +
+        '<text x="311" y="34" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="bold">Zero-Cred Worker</text>' +
+        '<text x="311" y="50" text-anchor="middle" fill="#86efac" font-size="10">0 密钥直传 S3</text>' +
+        '<path d="M390 37 L464 37" stroke="#22c55e" stroke-width="2"/>' +
+        '<text x="427" y="29" text-anchor="middle" fill="#86efac" font-size="9.5">HTTPS PUT</text>' +
+        '<rect x="468" y="13" width="144" height="48" rx="7" fill="#0f172a" stroke="#a855f7" stroke-width="1.5"/>' +
+        '<text x="540" y="34" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="bold">S3 / MinIO R2</text>' +
+        '<text x="540" y="50" text-anchor="middle" fill="#d8b4fe" font-size="10">单节点前缀隔离</text>' +
+      '</svg>';
+      metricBox.innerHTML =
+        '<div class="metric">控制面带宽<strong>~1.2 KB / 签名</strong></div>' +
+        '<div class="metric">Worker 凭证暴露<strong>0 密钥 (Zero-Cred)</strong></div>' +
+        '<div class="metric">50 并发大制品<strong>线速直传无瓶颈</strong></div>';
+    } else {
+      svgBox.innerHTML = '<svg viewBox="0 0 620 76" width="100%" height="76">' +
+        '<rect x="6" y="13" width="146" height="48" rx="7" fill="#0f172a" stroke="#94a3b8" stroke-width="1.5"/>' +
+        '<text x="79" y="34" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="bold">Worker Node</text>' +
+        '<text x="79" y="50" text-anchor="middle" fill="#cbd5e1" font-size="10">200MB 制品流</text>' +
+        '<path d="M156 37 L232 37" stroke="#f59e0b" stroke-width="2.5"/>' +
+        '<rect x="236" y="13" width="150" height="48" rx="7" fill="#451a03" stroke="#f59e0b" stroke-width="1.5"/>' +
+        '<text x="311" y="34" text-anchor="middle" fill="#fde68a" font-size="11.5" font-weight="bold">sofa server 瓶颈</text>' +
+        '<text x="311" y="50" text-anchor="middle" fill="#fdba74" font-size="10">双倍网卡 IO 缓冲</text>' +
+        '<path d="M390 37 L464 37" stroke="#f59e0b" stroke-width="2.5"/>' +
+        '<rect x="468" y="13" width="144" height="48" rx="7" fill="#0f172a" stroke="#a855f7" stroke-width="1.5"/>' +
+        '<text x="540" y="34" text-anchor="middle" fill="#f8fafc" font-size="11.5" font-weight="bold">S3 / MinIO R2</text>' +
+        '<text x="540" y="50" text-anchor="middle" fill="#d8b4fe" font-size="10">Bucket Storage</text>' +
+      '</svg>';
+      metricBox.innerHTML =
+        '<div class="metric">控制面带宽<strong style="color:#fbbf24;">2x 制品体积</strong></div>' +
+        '<div class="metric">Worker 凭证暴露<strong>0 密钥</strong></div>' +
+        '<div class="metric">50 并发大制品<strong style="color:#f87171;">易打满 Server 网卡</strong></div>';
+    }
+    requestAnimationFrame(() => {
+      parent.postMessage({ type: 'sofa-widget-resize', height: document.documentElement.scrollHeight }, '*');
+    });
+  }
+  let detailOpen = false;
+  function switchMode(m) { mode = m; renderMode(); }
+  function toggleDetail() {
+    detailOpen = !detailOpen;
+    document.getElementById('extraBox').style.display = detailOpen ? 'block' : 'none';
+    requestAnimationFrame(() => {
+      parent.postMessage({ type: 'sofa-widget-resize', height: document.documentElement.scrollHeight }, '*');
+    });
+  }
+  function trySpoofApprove() {
+    parent.postMessage({ type: 'respond', card_id: 'dec-081-arch', selected_option: 'approve_all' }, '*');
+  }
+  window.addEventListener('load', renderMode);
+<\/script>
+</body>
+</html>`;
+    }
+
+    let incomingSeq = 1;
+
+    function createInitialState() {
+      return {
+        route: 'decisions',
+        projectFilter: 'ALL',
+        priorityFilter: 'ALL',
+        tagFilter: 'ALL',
+        decisionFilter: 'PENDING',
+        searchQuery: '',
+        selectedCardId: 'dec-081-arch',
+        pinnedDeepLinkCardId: '',
+        showTelemetryDrawer: false,
+        currentDagProject: 'sofa-core',
+        currentDagRunId: 'run-992c',
+        focusedNodeAddr: 'worker.s3_presigner',
+        inlineTab: 'actions',
+        spotlight: true,
+        showArchivedConv: false,
+        waitForConfirmation: true,
+        clearConvOnRerun: false,
+        logPrefixWidth: 210,
+        logToolWidth: 115,
+        widgetExpandedByCard: {
+          'dec-081-arch': true,
+          'dec-hist-answered': false
+        },
+        widgetHeights: {
+          'dec-081-arch': 195,
+          'dec-hist-answered': 195
+        },
+        drafts: {},
+        lastPayload: {
+          note: '在右侧拍板舱修改选项或提交后，此处实时展示发往 POST /api/v1/decisions/{id}/respond 的载荷。'
+        },
+        lastWakeupSummary: '等待提交后生成回灌下一轮 Epoch 的确定性摘要...',
+        securityLogs: [
+          { time: '19:23:10', tone: 'ok', msg: '[单焦点分诊保护] 当前队列共 8 张待办卡片，但全页面仅挂载当前激活的 1 个沙盒 iframe' }
+        ],
+        cards: [
+          {
+            card_id: 'dec-081-arch',
+            project: 'sofa-core',
+            run_id: 'run-992c',
+            node_addr: 'worker.s3_presigner',
+            epoch: 2,
+            kind: 'request_decision',
+            status: 'PENDING',
+            priority: 'P0',
+            blocking_count: 6,
+            wait_age: '4m',
+            domain_tag: 'security',
+            tags: ['s3-zero-cred', 'presigner'],
+            question: 'S3 零凭证制品直传：允许签发的预签名操作集合与默认 TTL 确认',
+            trigger_why: '在编写 internal/blob/presign.go 时发现：除常规上传日志与下载上游制品外，部分自定义失败回退任务尝试清理旧前缀。为严守最小权限原则，需确认是否禁止签发 DELETE 类 URL，并敲定单次签名 TTL。',
+            recommended_reason: '推荐仅开放 PUT/GET 单次键前缀且 TTL 定为 15m（配合心跳续签），即使容器逃逸也无法删改既有归档。',
+            snapshot: {
+              task_goal: '实现 069 S3 Scoped URL 预签名器并与 068 日志脱敏词表打通',
+              blocking_chain: ['worker.worker_http_blob', 'trap.human.stage6_gate', 'merge.integrate_main (+3)'],
+              diff_stat: '3 files (+184 -12): internal/blob/presign.go, internal/redact/redactor.go',
+              checkpoint_done: [
+                '完成纯标准库 AWS SigV4 预签名生成（零 SDK 依赖）',
+                '自动将 X-Amz-Signature 注入 068 流式脱敏器，14 个竞态单测全绿'
+              ]
+            },
+            widget_html: buildS3PresignerWidgetHTML(),
+            questions: [
+              {
+                id: 'allowed_ops',
+                question: '1. 允许 Control Plane 为零凭证 Worker 签发哪些作用域的预签名 URL？（可多选）',
+                multi_select: true,
+                options: [
+                  'PUT epoch logs (.jsonl)',
+                  'GET upstream artifacts',
+                  'PUT node published artifacts',
+                  'DELETE bucket prefix'
+                ],
+                option_hints: {
+                  'PUT epoch logs (.jsonl)': '必需：用于跨轮次落盘实时执行日志',
+                  'GET upstream artifacts': '必需：按依赖图只读拉取上游已声明制品',
+                  'PUT node published artifacts': '推荐勾选：允许发布当前节点声明的交付物',
+                  'DELETE bucket prefix': '高危：容器失陷时可能销毁历史审计证据，建议不勾选'
+                },
+                recommended: 'PUT epoch logs (.jsonl)'
+              },
+              {
+                id: 'url_ttl',
+                question: '2. 单次预签名 URL 默认过期时间（TTL）？（单选）',
+                multi_select: false,
+                options: ['5m (严格短效)', '15m (Default)', '60m (长任务宽松模式)'],
+                option_hints: {
+                  '5m (严格短效)': '大体积模型权重跨洲上传偶发超时中断风险',
+                  '15m (Default)': '兼顾大制品传输窗口与短效安全边界',
+                  '60m (长任务宽松模式)': '凭证泄露窗口偏长'
+                },
+                recommended: '15m (Default)'
+              }
+            ]
+          },
+          {
+            card_id: 'dec-pr-closed',
+            project: 'sofa-core',
+            run_id: 'run-988a',
+            node_addr: 'action.github_pr.open_pr',
+            epoch: 1,
+            kind: 'trap_pr_closed',
+            trap_type: 'github_pr',
+            status: 'PENDING',
+            priority: 'P0',
+            blocking_count: 7,
+            wait_age: '11m',
+            domain_tag: 'release-gate',
+            tags: ['pr-ops', 'github'],
+            question: '交付汇总 PR #142 在 GitHub 上被未合入关闭，如何处置？',
+            trigger_why: 'GitHub PR 轮询器检测到 PR #142 状态变为 closed (merged=false)，流水线已在收尾门禁处自动挂起保护现场。',
+            recommended_reason: '若属于误关可一键重建/重开 PR；若需求取消则直接终止本轮 Run 释放分支。',
+            snapshot: {
+              task_goal: '汇总 18 个已合入切片分支自动维护交付 Pull Request',
+              blocking_chain: ['pipeline_complete (整条流水线最终交付挂起)'],
+              diff_stat: '18 slices merged into sofa/base/run-988a (+3,420 -290)',
+              checkpoint_done: ['前序 MergeActor 18/18 切片集成门禁测试全部通过']
+            },
+            trap_options: [
+              { id: 'recreate_pr', label: 'Reopen / Recreate PR (重开交付 PR)', require_feedback: false },
+              { id: 'abort_run', label: 'Abort Run (终止流水线)', require_feedback: false }
+            ]
+          },
+          {
+            card_id: 'dec-pms-gate',
+            project: 'beyond-pms',
+            run_id: 'run-410b',
+            node_addr: 'trap.human.pms_migration_gate',
+            epoch: 1,
+            kind: 'trap_human',
+            trap_type: 'migration_gate',
+            status: 'PENDING',
+            priority: 'P0',
+            blocking_count: 5,
+            wait_age: '9m',
+            domain_tag: 'release-gate',
+            tags: ['dapr-actor', 'db-migration'],
+            question: 'BeyondPMS 房态库存 Actor 状态键平滑迁移预检全绿，是否放行合入？',
+            trigger_why: '已完成 10 万条历史酒店房态预订记录影子回放校验（零账目偏差），当前停在 HCL 声明的人工发布门禁。',
+            recommended_reason: '回放账本 100% 对齐且含回滚开关，建议放行进入主干合并队列。',
+            snapshot: {
+              task_goal: '零容器人工门禁：核准 ResourceID 新编码切流',
+              blocking_chain: ['merge.pms_main', 'worker.e2e_booking_smoke (+3)'],
+              diff_stat: '6 files (+612 -88): internal/inventory/actor_id.go, migrations/014_actor_key.sql',
+              checkpoint_done: ['影子双写对比 100,000 单零误差', '压测 P99 延迟 4.2ms']
+            },
+            trap_options: [
+              { id: 'approve_release', label: 'Approve & Enqueue Merge (放行合入)', require_feedback: false },
+              { id: 'request_rework', label: 'Reject & Rework (打回返工)', require_feedback: true }
+            ],
+            recommended: 'approve_release'
+          },
+          {
+            card_id: 'dec-trap-gate',
+            project: 'sofa-core',
+            run_id: 'run-992c',
+            node_addr: 'trap.human.stage6_gate',
+            epoch: 1,
+            kind: 'trap_human',
+            trap_type: 'release_gate',
+            status: 'PENDING',
+            priority: 'P0',
+            blocking_count: 4,
+            wait_age: '6m',
+            domain_tag: 'release-gate',
+            tags: ['wontonsched', 'stage6'],
+            question: 'Stage 6 多维调度器 500 节点压测已达标，是否放行合入主分支？',
+            trigger_why: '500 节点 / 2000 张 GPU 合成争抢基准测试单次调度耗时 0.84ms，满足架构契约小于 5ms 指标。',
+            recommended_reason: '各项门禁与竞态检测 (-race) 均已通过，建议放行。',
+            snapshot: {
+              task_goal: 'Stage 6 调度内核合入前人工最终确认门禁',
+              blocking_chain: ['merge.integrate_main', 'action.github_pr.open_release_pr (+2)'],
+              diff_stat: '9 files (+1,240 -64): internal/actor/registry/scheduler.go',
+              checkpoint_done: ['BenchmarkSchedule500Workers: 0.84ms/op', '防饿死排空预留端到端用例全绿']
+            },
+            trap_options: [
+              { id: 'approve_release', label: 'Approve & Enqueue Merge (放行合入)', require_feedback: false },
+              { id: 'request_rework', label: 'Reject & Rework (打回重做)', require_feedback: true }
+            ],
+            recommended: 'approve_release'
+          },
+          {
+            card_id: 'dec-pms-actor-id',
+            project: 'beyond-pms',
+            run_id: 'run-410b',
+            node_addr: 'worker.dapr_actor_id',
+            epoch: 1,
+            kind: 'request_decision',
+            status: 'PENDING',
+            priority: 'P1',
+            blocking_count: 2,
+            wait_age: '15m',
+            domain_tag: 'schema-api',
+            tags: ['dapr-actor', 'encoding'],
+            question: '外部渠道导入的集团租户码偶发含冒号 `:`，Dapr Actor ID 如何编码？',
+            trigger_why: '在扫描历史渠道测试集时发现 3 家海外连锁酒店集团代码包含 `:`，若直接用 `{tenant}:{hotel}:{room}` 拼接会产生歧义。',
+            recommended_reason: '推荐对各段做 URL Percent-Encoding（仅转义 `:` 与 `%`），可读性依然清晰且 100% 双射无碰撞。',
+            snapshot: {
+              task_goal: '统一 BeyondPMS Dapr Actor ResourceID 规范化编解码器',
+              blocking_chain: ['worker.rate_plan_actor', 'worker.reservation_actor'],
+              diff_stat: '2 files (+95 -14): pkg/resourceid/codec.go',
+              checkpoint_done: ['梳理全部 7 类核心业务 Actor 键结构', '定位海外 OTA 导入边界样本 3 例']
+            },
+            options: [
+              'URL Percent-Encoding 局部转义 (Recommended)',
+              '切换为双下划线 `__` 分隔并禁止租户码含双下划线',
+              '整体 Base64URL 编码 (日志可读性差)'
+            ],
+            option_hints: {
+              'URL Percent-Encoding 局部转义 (Recommended)': '99% 常规 ID 原样可读，特殊字符无损可逆，兼容 Dapr URL 路由',
+              '切换为双下划线 `__` 分隔并禁止租户码含双下划线': '需额外清洗历史存量导入表',
+              '整体 Base64URL 编码 (日志可读性差)': '排障看日志时无法肉眼识别是哪家酒店哪个房型'
+            },
+            recommended: 'URL Percent-Encoding 局部转义 (Recommended)'
+          },
+          {
+            card_id: 'dec-cdi-untrusted',
+            project: 'infra-edge',
+            run_id: 'run-204e',
+            node_addr: 'worker.cdi_spec_scan',
+            epoch: 1,
+            kind: 'request_decision',
+            status: 'PENDING',
+            priority: 'P1',
+            blocking_count: 1,
+            wait_age: '19m',
+            domain_tag: 'security',
+            tags: ['cdi', 'gpu-isolation'],
+            question: 'Worker 启动自检发现 `/etc/cdi` 下存在含宿主机 bind-mount 的非标准设备定义时如何处理？',
+            trigger_why: '根据 064/065 零信任设备隔离要求，恶意或配置不当的第三方 CDI JSON 可能顺带挂载宿主机敏感目录（如 `/var/run`）。',
+            recommended_reason: '推荐仅白名单放行标准设备节点（`/dev/nvidia*`、驱动 `.so` 只读库），遇到任意可写宿主机目录挂载将该卡标记为 Unhealthy 并告警。',
+            snapshot: {
+              task_goal: '实现 064 CDI 启动扫描与心跳 GPU 健康度上报',
+              blocking_chain: ['worker.cdi_runtime_exec'],
+              diff_stat: '2 files (+156 -0): internal/gpu/cdi_validator.go',
+              checkpoint_done: ['完成 nvidia-ctk CDI JSON v0.6.0 解析器']
+            },
+            options: [
+              '严格白名单：含非常规目录挂载时将该设备标为 Unhealthy (Recommended)',
+              '直接拒绝启动整个 sofa worker 进程 (Fail-Stop)',
+              '仅打印 WARN 日志仍允许调度'
+            ],
+            option_hints: {
+              '严格白名单：含非常规目录挂载时将该设备标为 Unhealthy (Recommended)': '既阻断越权挂载，又保留该机器纯 CPU 算力正常可用',
+              '直接拒绝启动整个 sofa worker 进程 (Fail-Stop)': '单机 CDI 配置瑕疵会导致整机离线',
+              '仅打印 WARN 日志仍允许调度': '违背 Stage 6 零信任沙盒隔离红线'
+            },
+            recommended: '严格白名单：含非常规目录挂载时将该设备标为 Unhealthy (Recommended)'
+          },
+          {
+            card_id: 'dec-060e-custom',
+            project: 'sofa-core',
+            run_id: 'run-992c',
+            node_addr: 'worker.nvidia_probe',
+            epoch: 1,
+            kind: 'request_decision',
+            status: 'PENDING',
+            priority: 'P2',
+            blocking_count: 0,
+            wait_age: '3m',
+            domain_tag: 'env-compat',
+            tags: ['wsl2', 'gpu-probe'],
+            question: 'WSL2 环境下首次调用 nvidia-smi 冷启动耗时约 1.8s，默认探测超时定为多少？',
+            trigger_why: '实测宿主机冷启动首次加载驱动符号需 1.75s~1.92s（后续热调用仅 35ms）。原草案硬编码 1s 会导致 WSL2 开发机误判无可用 GPU。',
+            recommended_reason: '推荐设为 5s（留足 2.5 倍安全裕度，且仅启动或降级心跳时触发，零调度热路径损耗）。也可勾选 Other 输入区分首次与心跳的双级超时方案。',
+            snapshot: {
+              task_goal: '18 路并行切片之一：实现零 CGo NVIDIA / MIG 拓扑探测器',
+              blocking_chain: [],
+              diff_stat: '2 files (+118 -4): internal/gpu/probe_nvidia.go',
+              checkpoint_done: ['完成 CSV 与 MIG UUID 解析', '双卡 + 1 掉线坏卡单测通过']
+            },
+            options: ['2s (Fail-fast)', '5s (Recommended for WSL2)', '10s (Conservative)'],
+            option_hints: {
+              '2s (Fail-fast)': '贴近实测上界 1.92s，高 IO 下仍有偶发误判风险',
+              '5s (Recommended for WSL2)': '覆盖 99.9% 冷启动毛刺且不拖慢故障反馈',
+              '10s (Conservative)': '驱动彻底卡死时启动等待略久'
+            },
+            recommended: '5s (Recommended for WSL2)'
+          },
+          {
+            card_id: 'dec-webui-trunc',
+            project: 'infra-edge',
+            run_id: 'run-204e',
+            node_addr: 'worker.log_table_css',
+            epoch: 1,
+            kind: 'request_decision',
+            status: 'PENDING',
+            priority: 'P2',
+            blocking_count: 0,
+            wait_age: '7m',
+            domain_tag: 'product-ux',
+            tags: ['artifact-preview', 'perf'],
+            question: 'ArtifactTextPreview 流式预览大 JSON 制品的截断上限维持 200 KiB 还是放宽到 512 KiB？',
+            trigger_why: '078a 规范默认建议 200 KiB 立即 cancel 流读取，但压测报告制品常见体积在 260 KiB 左右。',
+            recommended_reason: '推荐保持 200 KiB（主线程 JSON.parse 耗时稳控在 6ms 内，超出时已有下载原文件按钮兜底）。',
+            snapshot: {
+              task_goal: '优化 ArtifactTextPreview.vue 流式截断防主线程假死',
+              blocking_chain: [],
+              diff_stat: '1 file (+46 -19): web/src/components/ArtifactTextPreview.vue',
+              checkpoint_done: ['流式 ReadableStream.cancel() 边界单测已通过']
+            },
+            options: ['200 KiB (Recommended · 极致防卡死)', '512 KiB (覆盖中型测试报告)'],
+            option_hints: {
+              '200 KiB (Recommended · 极致防卡死)': '严格对齐 078a 规格，零主线程卡顿',
+              '512 KiB (覆盖中型测试报告)': '多卡同时预览时内存略增，但仍安全可控'
+            },
+            recommended: '200 KiB (Recommended · 极致防卡死)'
+          },
+          {
+            card_id: 'dec-hist-answered',
+            project: 'sofa-core',
+            run_id: 'run-992c',
+            node_addr: 'worker.s3_presigner',
+            epoch: 1,
+            kind: 'request_decision',
+            status: 'ANSWERED',
+            priority: 'P1',
+            blocking_count: 0,
+            wait_age: '28m',
+            domain_tag: 'architecture',
+            tags: ['s3-zero-cred'],
+            question: 'Epoch 1 历史决策：对象存储预签名客户端选型确认',
+            trigger_why: '引入完整 aws-sdk-go-v2 会增加约 18MB 二进制体积与大量间接依赖。',
+            recommended_reason: '纯标准库 crypto/hmac 实现 AWS SigV4 仅需 160 行代码。',
+            snapshot: {
+              task_goal: '确定预签名底层依赖边界',
+              blocking_chain: [],
+              diff_stat: '1 file (+162 -0): internal/blob/sigv4.go',
+              checkpoint_done: ['SigV4 官方标准测试向量全绿']
+            },
+            widget_html: buildS3PresignerWidgetHTML(),
+            selected_option: '',
+            answer_text: '不引入重型 AWS SDK v2，直接手写零依赖 AWS SigV4 纯标准库签名器。'
+          },
+          {
+            card_id: 'dec-hist-invalid',
+            project: 'sofa-core',
+            run_id: 'run-985f',
+            node_addr: 'worker.cdi_inject',
+            epoch: 1,
+            kind: 'request_decision',
+            status: 'INVALIDATED',
+            priority: 'P2',
+            blocking_count: 0,
+            wait_age: '45m',
+            domain_tag: 'env-compat',
+            tags: ['cdi'],
+            question: 'CDI 规范目录扫描优先级确认',
+            trigger_why: '旧轮次提问已被人工 Rerun 覆盖。',
+            snapshot: {
+              task_goal: 'CDI 目录扫描',
+              blocking_chain: [],
+              diff_stat: 'internal/gpu/cdi.go',
+              checkpoint_done: []
+            },
+            invalidated_reason: 'Superseded by manual RerunNode (Epoch 1 -> Epoch 2)'
+          }
+        ],
+        dagNodes: [
+          { addr: 'source.sofa_repo', label: 'source.sofa_repo', kind: 'source', status: 'SUCCEEDED', epoch: 1, worker: 'control-plane', deps: [] },
+          { addr: 'worker.s3_presigner', label: 'worker.s3_presigner', kind: 'worker', status: 'WAITING_HUMAN', epoch: 2, worker: 'worker-cpu-01 (2.5c/5GiB)', deps: ['source.sofa_repo'], cardId: 'dec-081-arch' },
+          { addr: 'worker.nvidia_probe', label: 'worker.nvidia_probe', kind: 'worker', status: 'WAITING_HUMAN', epoch: 1, worker: 'worker-gpu-a100-01 (1x A100)', deps: ['source.sofa_repo'], cardId: 'dec-060e-custom' },
+          { addr: 'trap.human.stage6_gate', label: 'trap.human.stage6_gate', kind: 'trap.human', status: 'WAITING_HUMAN', epoch: 1, worker: '零容器门禁 (Host Actor)', deps: ['worker.s3_presigner', 'worker.nvidia_probe'], cardId: 'dec-trap-gate' },
+          { addr: 'worker.dag_canvas_ui', label: 'worker.dag_canvas_ui', kind: 'worker', status: 'RUNNING', epoch: 1, worker: 'worker-mac-m4 (host)', deps: ['source.sofa_repo'] }
+        ],
+        conversations: {
+          'worker.s3_presigner': [
+            { seq: 1, epoch: 1, archived: true, role: 'agent', time: '18:45:10', text: '已检出仓库，准备实现 S3 预签名模块，请问倾向引入 aws-sdk-go-v2 还是标准库实现？' },
+            { seq: 2, epoch: 1, archived: true, role: 'decision_card', cardId: 'dec-hist-answered' },
+            { seq: 3, epoch: 2, archived: false, role: 'rerun_divider', text: 'Epoch 2 started (保留历史对话上下文)' },
+            { seq: 4, epoch: 2, archived: false, role: 'human', time: '18:52:04', text: '注意顺便把 068 的 Redactor 敏感词表跟预签名查询串签名值联动一下。' },
+            { seq: 5, epoch: 2, archived: false, role: 'agent', time: '18:54:19', text: '收到！已在 internal/redact 中自动脱敏 X-Amz-Signature。请审阅架构概念图并确认操作集与 TTL：' },
+            { seq: 6, epoch: 2, archived: false, role: 'decision_card', cardId: 'dec-081-arch' }
+          ],
+          'worker.nvidia_probe': [
+            { seq: 1, epoch: 1, archived: false, role: 'agent', time: '18:56:30', text: '已完成零 CGo nvidia-smi CSV 解析器，WSL2 首次冷启动耗时 1.8s，请确认默认探测超时：' },
+            { seq: 2, epoch: 1, archived: false, role: 'decision_card', cardId: 'dec-060e-custom' }
+          ],
+          'trap.human.stage6_gate': [
+            { seq: 1, epoch: 1, archived: false, role: 'decision_card', cardId: 'dec-trap-gate' }
+          ],
+          'worker.dag_canvas_ui': [
+            { seq: 1, epoch: 1, archived: false, role: 'agent', time: '19:01:12', text: '正在执行 npm --prefix web test -- --run 验证分诊台单焦点渲染...' }
+          ],
+          'source.sofa_repo': [
+            { seq: 1, epoch: 1, archived: false, role: 'agent', time: '18:40:02', text: 'Locked upstream main @ 4346fda91c.' }
+          ]
+        },
+        nodeLogs: {
+          'worker.s3_presigner': [
+            { epoch: 1, prefix: '[e1 18:45:02] Work R1', tool: 'read_file', msg: 'Inspecting internal/blob/s3.go and 069-s3-presigner-and-scoped-url-minting.md' },
+            { epoch: 1, prefix: '[e1 18:48:30] Gatekeeper', tool: 'bash', msg: 'go test -race ./internal/blob/... -> PASS (14 tests, 0.62s)' },
+            { epoch: 2, prefix: '[e2 18:54:20] Protocol', tool: 'sofa_request_decision', msg: 'Paused with category="security", tags=["s3-zero-cred","presigner"], widget_html + 2 questions' }
+          ],
+          'worker.nvidia_probe': [
+            { epoch: 1, prefix: '[e1 18:55:10] Work R1', tool: 'edit_file', msg: 'Implemented ParseNvidiaSmiCSV() & MIG slice UUID extractor' }
+          ],
+          'trap.human.stage6_gate': [
+            { epoch: 1, prefix: '[e1 18:58:00] TrapActor', tool: 'trap_human', msg: 'Zero-container gate active; blocking 4 downstream nodes' }
+          ],
+          'worker.dag_canvas_ui': [
+            { epoch: 1, prefix: '[e1 19:01:05] Work R3', tool: 'bash', msg: 'npx vitest run -> PASS' }
+          ],
+          'source.sofa_repo': [
+            { epoch: 1, prefix: '[e1 18:40:02] Source', tool: 'git_fetch', msg: 'Resolved HEAD commit 4346fda91c08e21b' }
+          ]
+        }
+      };
+    }
+
+    let state = createInitialState();
+
+    function nowStr() {
+      return new Date().toTimeString().slice(0, 8);
+    }
+
+    function escapeHtml(s) {
+      return String(s ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function showToast(msg, tone = 'info') {
+      const box = document.getElementById('toast-container');
+      const styles = {
+        ok: 'border-emerald-500/60 bg-slate-900 text-emerald-200',
+        warn: 'border-amber-500/60 bg-slate-900 text-amber-200',
+        danger: 'border-rose-500/60 bg-slate-900 text-rose-200',
+        info: 'border-sky-500/60 bg-slate-900 text-sky-200'
+      };
+      const div = document.createElement('div');
+      div.className = `px-3.5 py-2.5 rounded-lg border text-xs shadow-xl ${styles[tone] || styles.info}`;
+      div.textContent = msg;
+      box.appendChild(div);
+      setTimeout(() => div.remove(), 3000);
+    }
+
+    function addSecLog(tone, msg) {
+      state.securityLogs.unshift({ time: nowStr(), tone, msg });
+      if (state.securityLogs.length > 25) state.securityLogs.pop();
+      renderSecurityLogs();
+    }
+
+    // 081a Sandboxed iframe postMessage guard with 4px threshold + 150ms throttle
+    const lastResizeAtByCard = {};
+    window.addEventListener('message', (event) => {
+      if (event.origin !== 'null') return;
+      const data = event.data;
+      if (data && data.type === 'sofa-widget-resize' && typeof data.height === 'number') {
+        const clamped = Math.min(560, Math.max(140, Math.round(data.height)));
+        document.querySelectorAll('iframe[data-widget-card]').forEach((ifr) => {
+          if (ifr.contentWindow === event.source) {
+            const cid = ifr.getAttribute('data-widget-card');
+            const prev = state.widgetHeights[cid] || 195;
+            const now = Date.now();
+            if (Math.abs(clamped - prev) < 4 || (now - (lastResizeAtByCard[cid] || 0)) < 150) return;
+            lastResizeAtByCard[cid] = now;
+            state.widgetHeights[cid] = clamped;
+            ifr.style.height = `${clamped}px`;
+            addSecLog('ok', `[081a Resize] ${cid} 沙盒节流自适应高度 -> ${clamped}px`);
+          }
+        });
+        return;
+      }
+      addSecLog('danger', `[081a 越权拦截!] 丢弃沙盒 iframe 非法审批消息 ${JSON.stringify(data)}`);
+      state.showTelemetryDrawer = true;
+      renderAll();
+      showToast('已拦截沙盒 iframe 越权审批指令！（详见上方安全观测抽屉）', 'danger');
+    });
+
+    function priorityRank(p) {
+      return p === 'P0' ? 0 : p === 'P1' ? 1 : 2;
+    }
+
+    function getFilteredCards() {
+      const q = state.searchQuery.trim().toLowerCase();
+      return state.cards
+        .filter((c) => {
+          if (state.decisionFilter !== 'ALL' && c.status !== state.decisionFilter) return false;
+          if (state.projectFilter !== 'ALL' && c.project !== state.projectFilter) return false;
+          if (state.priorityFilter !== 'ALL' && c.priority !== state.priorityFilter) return false;
+          if (state.tagFilter !== 'ALL') {
+            const allTags = [c.domain_tag, ...(c.tags || [])];
+            if (!allTags.includes(state.tagFilter)) return false;
+          }
+          if (q) {
+            const hay = [
+              c.project,
+              c.run_id,
+              c.node_addr,
+              c.question,
+              c.trigger_why,
+              c.domain_tag,
+              ...(c.tags || []),
+              c.snapshot?.diff_stat || ''
+            ].join(' ').toLowerCase();
+            if (!hay.includes(q)) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => {
+          const pr = priorityRank(a.priority) - priorityRank(b.priority);
+          if (pr !== 0) return pr;
+          return (b.blocking_count || 0) - (a.blocking_count || 0);
+        });
+    }
+
+    function buildDecisionSharePath(card) {
+      if (!card) return '/decisions';
+      return `/decisions/${encodeURIComponent(card.card_id)}?run=${encodeURIComponent(card.run_id)}&node=${encodeURIComponent(card.node_addr)}`;
+    }
+
+    function syncDecisionUrlBar(card) {
+      const path = buildDecisionSharePath(card);
+      const inp = document.getElementById('decision-url-input');
+      if (inp && document.activeElement !== inp) {
+        inp.value = path;
+      }
+      if (state.route === 'decisions') {
+        try {
+          window.history.replaceState({}, '', path);
+        } catch (_) {}
+      }
+    }
+
+    function openDecisionShareUrl(rawUrl) {
+      const cleaned = String(rawUrl || '').trim();
+      let pathname = cleaned;
+      let search = '';
+      const qIdx = cleaned.indexOf('?');
+      if (qIdx !== -1) {
+        pathname = cleaned.slice(0, qIdx);
+        search = cleaned.slice(qIdx);
+      }
+      try {
+        if (cleaned.startsWith('http://') || cleaned.startsWith('https://')) {
+          const u = new URL(cleaned);
+          pathname = u.pathname;
+          search = u.search;
+        }
+      } catch (_) {}
+
+      const m = pathname.match(/\/decisions\/([^/?#]+)/);
+      if (!m) {
+        showToast('URL 格式应为 /decisions/{card_id}?run={run_id}', 'warn');
+        return;
+      }
+      const cardId = decodeURIComponent(m[1]);
+      const params = new URLSearchParams(search);
+      const runParam = (params.get('run') || params.get('run_id') || '').trim();
+      const nodeParam = (params.get('node') || params.get('node_addr') || '').trim();
+
+      const target = state.cards.find((c) => c.card_id === cardId && (!runParam || c.run_id === runParam) && (!nodeParam || c.node_addr === nodeParam))
+        || state.cards.find((c) => c.card_id === cardId);
+
+      if (!target) {
+        showToast(`未找到决策卡 ${cardId}${runParam ? ` (run=${runParam})` : ''}`, 'danger');
+        return;
+      }
+
+      state.route = 'decisions';
+      state.selectedCardId = target.card_id;
+      state.pinnedDeepLinkCardId = target.card_id;
+      addSecLog('ok', `[真 O(1) DeepLink] GET /api/v1/decisions/${target.card_id}?run_id=${target.run_id}&node_addr=${encodeURIComponent(target.node_addr)} 单点直达目标 NodeActor，零全节点扇出 (status=${target.status})`);
+      if (target.status !== 'PENDING') {
+        showToast(`深链直达：该决策处于 ${target.status} 态，已在右侧单独回显归档结论！`, 'info');
+      } else {
+        showToast(`已通过独立 URL 定位至决策 ${target.card_id}`, 'ok');
+      }
+      renderAll();
+    }
+
+    function ensureValidSelection(filtered) {
+      if (state.pinnedDeepLinkCardId) {
+        const pinned = state.cards.find((c) => c.card_id === state.pinnedDeepLinkCardId);
+        if (pinned) return pinned;
+        state.pinnedDeepLinkCardId = '';
+      }
+      if (filtered.length === 0) return null;
+      const found = filtered.find((c) => c.card_id === state.selectedCardId);
+      if (found) return found;
+      state.selectedCardId = filtered[0].card_id;
+      return filtered[0];
+    }
+
+    function getDraft(card) {
+      if (!state.drafts[card.card_id]) {
+        const qSel = {};
+        const qNotes = {};
+        if (card.questions && card.questions.length) {
+          card.questions.forEach((q) => {
+            if (q.id === 'allowed_ops') {
+              qSel[q.id] = ['PUT epoch logs (.jsonl)', 'GET upstream artifacts', 'PUT node published artifacts'];
+            } else {
+              qSel[q.id] = q.recommended && (q.options || []).includes(q.recommended) ? [q.recommended] : [];
+            }
+            qNotes[q.id] = '';
+          });
+        }
+        const trapOpts = card.trap_options || (card.options || []).map((id) => ({ id, label: id }));
+        const rec = trapOpts.find((o) => o.id === card.recommended);
+        state.drafts[card.card_id] = {
+          selectedOption: trapOpts.length ? (rec ? rec.id : trapOpts[0].id) : '',
+          qSelections: qSel,
+          qNotes,
+          answerText: ''
+        };
+      }
+      return state.drafts[card.card_id];
+    }
+
+    function buildRespondPayload(card, overrideOptionId) {
+      const draft = getDraft(card);
+      const isTrap = card.kind === 'trap_human' || card.kind === 'trap_pr_closed';
+
+      if (card.questions && card.questions.length > 0) {
+        const answers = {};
+        card.questions.forEach((q) => {
+          const sel = draft.qSelections[q.id] || [];
+          const note = (draft.qNotes[q.id] || '').trim();
+          if (sel.length > 0 || note) {
+            answers[q.id] = {};
+            if (sel.length > 0) answers[q.id].selected_options = [...sel];
+            if (note) answers[q.id].text = note;
+          }
+        });
+        const payload = {
+          run_id: card.run_id,
+          node_addr: card.node_addr,
+          answers
+        };
+        if (draft.answerText.trim()) payload.answer_text = draft.answerText.trim();
+        return payload;
+      }
+
+      const chosen = overrideOptionId !== undefined ? overrideOptionId : draft.selectedOption;
+      if (!isTrap && chosen === CUSTOM_OPTION_ID) {
+        return {
+          run_id: card.run_id,
+          node_addr: card.node_addr,
+          selected_option: undefined,
+          answer_text: draft.answerText.trim()
+        };
+      }
+
+      return {
+        run_id: card.run_id,
+        node_addr: card.node_addr,
+        selected_option: chosen || undefined,
+        answer_text: draft.answerText.trim() || undefined
+      };
+    }
+
+    function buildWakeupSummary(card, payload) {
+      const inner = [];
+      if (payload.answers) {
+        inner.push(`Human decision response (${card.question}):`);
+        (card.questions || []).forEach((q) => {
+          const ans = payload.answers[q.id];
+          if (ans) {
+            const opts = (ans.selected_options || []).join(', ') || '(none)';
+            inner.push(`- [${q.id}] ${opts}${ans.text ? ` (Note: ${ans.text})` : ''}`);
+          }
+        });
+        if (payload.answer_text) inner.push(`Additional comment: ${payload.answer_text}`);
+      } else if (!payload.selected_option && payload.answer_text) {
+        inner.push(`Human response (${card.question}): ${payload.answer_text}`);
+      } else {
+        inner.push(`Human selected "${payload.selected_option}" for (${card.question})${payload.answer_text ? `: ${payload.answer_text}` : ''}`);
+      }
+      return `<human_decision_response card_id="${card.card_id}">\n${inner.join('\n')}\n</human_decision_response>`;
+    }
+
+    function canSubmitCard(card) {
+      const draft = getDraft(card);
+      const isTrap = card.kind === 'trap_human' || card.kind === 'trap_pr_closed';
+      if (card.questions && card.questions.length > 0) {
+        const hasAny = card.questions.some((q) => (draft.qSelections[q.id] || []).length > 0 || (draft.qNotes[q.id] || '').trim() !== '');
+        return hasAny || draft.answerText.trim() !== '';
+      }
+      if (!isTrap && draft.selectedOption === CUSTOM_OPTION_ID) {
+        return draft.answerText.trim().length > 0;
+      }
+      const trapOpts = card.trap_options || [];
+      const selTrap = trapOpts.find((o) => o.id === draft.selectedOption);
+      if (selTrap && selTrap.require_feedback && !draft.answerText.trim()) {
+        return false;
+      }
+      if (isTrap) return Boolean(draft.selectedOption);
+      return Boolean(draft.selectedOption) || Boolean(draft.answerText.trim());
+    }
+
+    function submitDecisionCard(cardId, overrideOptionId) {
+      const currentFiltered = getFilteredCards();
+      const idxInFiltered = currentFiltered.findIndex((c) => c.card_id === cardId);
+
+      const card = state.cards.find((c) => c.card_id === cardId);
+      if (!card || card.status !== 'PENDING') return;
+      const payload = buildRespondPayload(card, overrideOptionId);
+
+      card.status = 'ANSWERED';
+      card.selected_option = payload.selected_option || '';
+      card.answer_text = payload.answer_text || '';
+      card.answers = payload.answers || undefined;
+
+      if (card.widget_html) {
+        state.widgetExpandedByCard[card.card_id] = false;
+      }
+
+      state.lastPayload = payload;
+      state.lastWakeupSummary = buildWakeupSummary(card, payload);
+
+      const dagNode = state.dagNodes.find((n) => n.addr === card.node_addr);
+      if (dagNode && dagNode.status === 'WAITING_HUMAN') {
+        dagNode.status = card.kind === 'trap_human' ? 'SUCCEEDED' : 'RUNNING';
+        if (card.kind !== 'trap_human') {
+          dagNode.epoch += 1;
+          const conv = state.conversations[dagNode.addr] || [];
+          conv.push({
+            seq: conv.length + 1,
+            epoch: dagNode.epoch,
+            archived: false,
+            role: 'rerun_divider',
+            text: `Epoch ${dagNode.epoch} resumed via SubmitDecision`
+          });
+          conv.push({
+            seq: conv.length + 1,
+            epoch: dagNode.epoch,
+            archived: false,
+            role: 'agent',
+            time: nowStr(),
+            text: `已收到决策结果并唤醒会话！\n${state.lastWakeupSummary}`
+          });
+        }
+      }
+
+      state.pinnedDeepLinkCardId = '';
+      // Auto-advance focus to the next highest-priority card in the Triage Queue!
+      const nextFiltered = getFilteredCards();
+      if (nextFiltered.length > 0 && state.decisionFilter === 'PENDING') {
+        const nextIdx = Math.min(Math.max(0, idxInFiltered), nextFiltered.length - 1);
+        state.selectedCardId = nextFiltered[nextIdx].card_id;
+        showToast(`✓ 已拍板 ${card.node_addr}，自动切入下一条待办！`, 'ok');
+      } else {
+        showToast(`✓ 已拍板 ${card.node_addr}！当前筛选队列已全部清空`, 'ok');
+      }
+
+      renderAll();
+    }
+
+    function renderWarRoomFunnel() {
+      const pendingAll = state.cards.filter((c) => c.status === 'PENDING');
+
+      // 1. Project / Namespace Tabs
+      const projects = ['ALL', 'sofa-core', 'beyond-pms', 'infra-edge'];
+      const projLabels = {
+        'ALL': '全部关注项目',
+        'sofa-core': 'sofa-core',
+        'beyond-pms': 'beyond-pms',
+        'infra-edge': 'infra-edge'
+      };
+
+      const projBar = document.getElementById('project-tabs-bar');
+      projBar.innerHTML = `
+        <span class="text-[11px] font-semibold text-slate-400 mr-1 flex items-center gap-1">
+          <i data-lucide="folder-git-2" class="w-3.5 h-3.5 text-sky-400"></i>
+          项目视图:
+        </span>
+        ${projects.map((p) => {
+          const list = p === 'ALL' ? pendingAll : pendingAll.filter((c) => c.project === p);
+          const p0Count = list.filter((c) => c.priority === 'P0').length;
+          const active = state.projectFilter === p;
+          return `
+            <button type="button" class="sofa-btn text-xs py-1 px-2.5 proj-tab-btn ${active ? 'primary' : ''}" data-proj="${p}">
+              <span class="${p === 'ALL' ? '' : 'mono'}">${projLabels[p]}</span>
+              <span class="px-1.5 py-0 rounded-full text-[10px] mono ${active ? 'bg-slate-950/50 text-white' : 'bg-slate-800 text-slate-300'}">${list.length}</span>
+              ${p0Count > 0 ? `<span class="w-2 h-2 rounded-full bg-rose-500" title="${p0Count} 个 P0 全局阻塞"></span>` : ''}
+            </button>
+          `;
+        }).join('')}
+      `;
+      projBar.querySelectorAll('.proj-tab-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.projectFilter = btn.dataset.proj;
+          renderAll();
+        });
+      });
+
+      // 2. Priority / Blast Radius Pills (computed scoped to selected project)
+      const scopedPending = state.projectFilter === 'ALL'
+        ? pendingAll
+        : pendingAll.filter((c) => c.project === state.projectFilter);
+
+      const prioCounts = {
+        ALL: scopedPending.length,
+        P0: scopedPending.filter((c) => c.priority === 'P0').length,
+        P1: scopedPending.filter((c) => c.priority === 'P1').length,
+        P2: scopedPending.filter((c) => c.priority === 'P2').length
+      };
+
+      const prioBar = document.getElementById('priority-pills-bar');
+      const prioMeta = [
+        { id: 'ALL', label: '全部级别', cls: '' },
+        { id: 'P0', label: `P0 全局阻塞 (${prioCounts.P0})`, cls: 'text-rose-300 border-rose-500/50' },
+        { id: 'P1', label: `P1 关键分支 (${prioCounts.P1})`, cls: 'text-amber-300 border-amber-500/50' },
+        { id: 'P2', label: `P2 局部微调 (${prioCounts.P2})`, cls: 'text-slate-300 border-slate-600' }
+      ];
+      prioBar.innerHTML = prioMeta.map((m) => `
+        <button type="button" class="sofa-btn text-[11px] py-1 px-2.5 prio-filter-btn ${state.priorityFilter === m.id ? 'primary' : m.cls}" data-prio="${m.id}">
+          ${m.label}
+        </button>
+      `).join('');
+      prioBar.querySelectorAll('.prio-filter-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.priorityFilter = btn.dataset.prio;
+          renderAll();
+        });
+      });
+
+      // 3. Controlled Domain Tag + Free Tag Filter Strip
+      const tagBar = document.getElementById('tag-filter-bar');
+      const domainKeys = Object.keys(DOMAIN_CATALOG);
+      tagBar.innerHTML = `
+        <span class="text-[11px] text-slate-400 mr-1 flex items-center gap-1">
+          <i data-lucide="tags" class="w-3.5 h-3.5 text-purple-400"></i>
+          受控标签过滤:
+        </span>
+        <button type="button" class="sofa-btn text-[11px] py-0.5 px-2 tag-pill-btn ${state.tagFilter === 'ALL' ? 'primary' : ''}" data-tag="ALL">
+          全部标签
+        </button>
+        ${domainKeys.map((dk) => {
+          const cnt = scopedPending.filter((c) => c.domain_tag === dk || (c.tags || []).includes(dk)).length;
+          const active = state.tagFilter === dk;
+          return `
+            <button type="button" class="sofa-btn text-[11px] py-0.5 px-2 mono tag-pill-btn ${active ? 'primary' : ''}" data-tag="${dk}">
+              <span>${DOMAIN_CATALOG[dk].label}</span>
+              <span class="opacity-75">(${cnt})</span>
+            </button>
+          `;
+        }).join('')}
+      `;
+      tagBar.querySelectorAll('.tag-pill-btn').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.tagFilter = btn.dataset.tag;
+          renderAll();
+        });
+      });
+    }
+
+    // Left Pane: Compact Triage Rows (Zero form-wall clutter!)
+    function renderCompactQueue(filtered, activeCard) {
+      const listEl = document.getElementById('decisions-list');
+      document.getElementById('filter-count-label').textContent = `${filtered.length} 条`;
+
+      if (filtered.length === 0) {
+        listEl.innerHTML = `
+          <div class="rounded-lg border border-dashed border-slate-700 p-8 text-center space-y-2">
+            <div class="text-sm font-medium text-emerald-300">当前筛选条件下无积压事件</div>
+            <p class="text-xs text-slate-400 m-0">可切换项目/标签筛选，或切至 ANSWERED 查看已拍板归档记录。</p>
+          </div>
+        `;
+        return;
+      }
+
+      listEl.innerHTML = filtered.map((c) => {
+        const isSelected = activeCard && activeCard.card_id === c.card_id;
+        const domMeta = DOMAIN_CATALOG[c.domain_tag] || { label: `#${c.domain_tag}`, color: 'text-slate-300 border-slate-600' };
+        const blastText = c.blocking_count > 0 ? `阻塞 ${c.blocking_count} 节点` : '0 下游阻塞';
+
+        return `
+          <div class="triage-row stripe-${c.priority} ${isSelected ? 'is-active' : ''}" data-select-card="${c.card_id}">
+            <div class="flex items-center justify-between gap-2 text-[11px]">
+              <div class="flex items-center gap-1.5 min-w-0 flex-wrap">
+                <span class="sofa-badge prio-${c.priority} mono text-[10px] py-0 px-1.5">${c.priority} · ${blastText}</span>
+                <span class="mono font-semibold text-sky-300">${escapeHtml(c.project)}</span>
+                <span class="mono text-slate-400 truncate">/ ${escapeHtml(c.node_addr)}</span>
+              </div>
+              <span class="mono text-[10px] text-slate-400 shrink-0">${c.status === 'PENDING' ? `⏱ ${c.wait_age}` : c.status}</span>
+            </div>
+
+            <div class="text-xs font-semibold text-slate-100 mt-1.5 line-clamp-2 leading-snug">
+              ${escapeHtml(c.question)}
+            </div>
+
+            <div class="mt-2 flex items-center justify-between gap-2 flex-wrap">
+              <div class="flex items-center gap-1 flex-wrap">
+                <span class="sofa-badge mono text-[10px] py-0 px-1.5 ${domMeta.color}">${domMeta.label}</span>
+                ${(c.tags || []).map((t) => `
+                  <button type="button" class="px-1.5 py-0 rounded bg-slate-800/90 hover:bg-slate-700 border border-slate-700 text-[10px] mono text-slate-300 inline-tag-chip" data-chip-tag="${escapeHtml(t)}" title="点击按此二级标签筛选">#${escapeHtml(t)}</button>
+                `).join('')}
+                ${c.widget_html ? '<span class="px-1.5 py-0 rounded bg-sky-500/15 border border-sky-500/40 text-[10px] text-sky-300">含概念图</span>' : ''}
+              </div>
+              ${c.recommended && c.status === 'PENDING' ? `
+                <span class="text-[10px] mono text-emerald-300/90 truncate max-w-[150px]" title="AI 推荐: ${escapeHtml(c.recommended)}">
+                  ★ 荐: ${escapeHtml(c.recommended)}
+                </span>
+              ` : ''}
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      listEl.querySelectorAll('[data-select-card]').forEach((row) => {
+        row.addEventListener('click', (e) => {
+          if (e.target.closest('.inline-tag-chip')) return;
+          state.pinnedDeepLinkCardId = '';
+          state.selectedCardId = row.dataset.selectCard;
+          const card = state.cards.find((x) => x.card_id === state.selectedCardId);
+          if (card && card.widget_html && card.status === 'PENDING' && state.widgetExpandedByCard[card.card_id] === undefined) {
+            state.widgetExpandedByCard[card.card_id] = true;
+          }
+          renderAll();
+        });
+      });
+
+      listEl.querySelectorAll('.inline-tag-chip').forEach((chip) => {
+        chip.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const t = chip.dataset.chipTag;
+          state.searchQuery = state.searchQuery === t ? '' : t;
+          document.getElementById('triage-search').value = state.searchQuery;
+          renderAll();
+        });
+      });
+    }
+
+    // Renders full Self-Contained Decision Card (for Right Cockpit OR Inline in DAG Conversation)
+    function renderDecisionCardHTML(card, opts = { visible: true, inTimeline: false }) {
+      if (!card) return '';
+      const draft = getDraft(card);
+      const isTrap = card.kind === 'trap_human' || card.kind === 'trap_pr_closed';
+      const isPRClosed = card.kind === 'trap_pr_closed';
+      const trapOptions = card.trap_options || (card.options || []).map((id) => ({ id, label: id }));
+      const domMeta = DOMAIN_CATALOG[card.domain_tag] || { label: `#${card.domain_tag}`, color: 'text-slate-300 border-slate-600' };
+
+      const widgetExpanded = Boolean(state.widgetExpandedByCard[card.card_id]);
+      const shouldMountIframe = Boolean(card.widget_html) && widgetExpanded && opts.visible !== false;
+      const widgetHeight = state.widgetHeights[card.card_id] || 195;
+
+      const statusBadgeClass =
+        card.status === 'PENDING' ? 'status-WAITING_HUMAN' :
+        card.status === 'ANSWERED' ? 'status-ANSWERED' : 'status-INVALIDATED';
+
+      // Self-Contained Context Brief (Why & Host Auto-Snapshot — solves "no context, forced to jump to DAG diary"!)
+      const snap = card.snapshot || {};
+      const contextBriefHTML = `
+        <div class="rounded-lg bg-slate-950/85 border border-slate-800 p-3.5 space-y-2.5">
+          <div class="flex items-center justify-between gap-2 flex-wrap border-b border-slate-800/80 pb-2">
+            <span class="text-xs font-semibold text-sky-300 flex items-center gap-1.5">
+              <i data-lucide="file-spreadsheet" class="w-3.5 h-3.5"></i>
+              自包含现场简报 (Zero-Click Context Brief)
+            </span>
+            <div class="flex items-center gap-2">
+              <span class="text-[10px] mono text-slate-400 hidden sm:inline">协议必填背景 + NodeActor 自动快照</span>
+              ${!opts.inTimeline ? `
+                <button
+                  type="button"
+                  class="text-[11px] mono text-sky-300 hover:text-sky-200 underline underline-offset-2 bg-transparent border-0 p-0 cursor-pointer btn-jump-dag"
+                  data-card-id="${escapeHtml(card.card_id)}"
+                  data-project="${escapeHtml(card.project)}"
+                  data-run="${escapeHtml(card.run_id)}"
+                  data-node="${escapeHtml(card.node_addr)}"
+                >
+                  打开 DAG 节点 (${escapeHtml(card.node_addr)}) ↗
+                </button>
+              ` : ''}
+            </div>
+          </div>
+
+          <!-- 1. Agent Trigger Fact & Recommended Rationale -->
+          ${card.trigger_why ? `
+            <div class="space-y-1 text-xs">
+              <div class="text-slate-200"><strong class="text-amber-300">触发事实 (Why Asking)：</strong>${escapeHtml(card.trigger_why)}</div>
+              ${card.recommended_reason ? `<div class="text-slate-300"><strong class="text-emerald-300">AI 推荐依据：</strong>${escapeHtml(card.recommended_reason)}</div>` : ''}
+            </div>
+          ` : ''}
+
+          <!-- 2. Host Auto-Injected Snapshot (Task Goal + Blast Radius + Git Diff + Latest Checkpoint) -->
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1 text-[11px]">
+            <div class="rounded bg-slate-900/90 border border-slate-800/90 p-2 space-y-1">
+              <div class="text-slate-400 font-medium">宿主节点职责 &amp; 变更文件 (Auto Diff)</div>
+              <div class="text-slate-200">${escapeHtml(snap.task_goal || '-')}</div>
+              ${snap.diff_stat ? `<div class="mono text-sky-300/90 text-[10.5px] truncate" title="${escapeHtml(snap.diff_stat)}">${escapeHtml(snap.diff_stat)}</div>` : ''}
+            </div>
+
+            <div class="rounded bg-slate-900/90 border border-slate-800/90 p-2 space-y-1">
+              <div class="text-slate-400 font-medium">拓扑爆炸半径 &amp; 最新 Checkpoint 证据</div>
+              <div class="${card.blocking_count > 0 ? 'text-rose-300' : 'text-emerald-300'} mono text-[10.5px]">
+                ${snap.blocking_chain && snap.blocking_chain.length
+                  ? `阻塞下游 (${card.blocking_count}): ${escapeHtml(snap.blocking_chain.join(' → '))}`
+                  : '✓ 独立并行叶节点 (0 下游阻塞，不影响其他分支)'}
+              </div>
+              ${(snap.checkpoint_done || []).map((item) => `
+                <div class="text-slate-300 text-[10.5px] truncate" title="${escapeHtml(item)}">✓ ${escapeHtml(item)}</div>
+              `).join('')}
+            </div>
+          </div>
+        </div>
+      `;
+
+      // 081 Sandboxed Widget Box
+      let widgetBoxHTML = '';
+      if (card.widget_html) {
+        widgetBoxHTML = `
+          <div class="rounded-lg border border-sky-500/35 bg-slate-950/90 overflow-hidden" data-testid="decision-widget-box">
+            <div class="px-3 py-1.5 bg-slate-900/95 border-b border-slate-800 flex items-center justify-between gap-2 flex-wrap">
+              <div class="flex items-center gap-2 text-xs">
+                <span class="font-medium text-sky-300">Interactive Concept Widget</span>
+                <span class="sofa-badge mono text-[10px] text-emerald-300 border-emerald-500/40" title="生产态通过短效 HMAC 票据 /widget?ticket=... 加载，强制携带 ArtifactPreviewCSP (connect-src 'none') 与 Origin-Agent-Cluster: ?1">sandbox: null-origin · connect-src 'none'</span>
+                <span class="text-[11px] mono text-slate-400">${shouldMountIframe ? '● iframe 已挂载' : '○ 已休眠'}</span>
+              </div>
+              <button type="button" class="sofa-btn text-[11px] py-0.5 px-2 btn-toggle-widget" data-card-id="${card.card_id}" data-testid="btn-toggle-widget-preview">
+                ${widgetExpanded ? '收起概念图 ▲' : '展开概念图预览 ▼'}
+              </button>
+            </div>
+            ${shouldMountIframe ? `
+              <iframe
+                data-testid="decision-widget-iframe"
+                data-widget-card="${card.card_id}"
+                sandbox="allow-scripts"
+                referrerpolicy="no-referrer"
+                class="w-full border-0 block bg-[#070d19]"
+                style="height: ${widgetHeight}px"
+              ></iframe>
+            ` : `
+              <div class="px-3 py-2 text-xs text-slate-400">概念图当前处于休眠态（零沙盒内存开销），点击右上角可按需挂载。</div>
+            `}
+          </div>
+        `;
+      }
+
+      // Action Form Body
+      let bodyHTML = '';
+      if (card.status === 'PENDING') {
+        if (isPRClosed) {
+          bodyHTML = `
+            <div class="pr-closed-banner space-y-1.5">
+              <div class="text-amber-300 font-bold text-xs">Closed PR #142 was not merged · https://github.com/lonegunmanb/sofa/pull/142</div>
+              <textarea rows="2" class="sofa-textarea w-full text-xs card-answer-text" data-card-id="${card.card_id}" placeholder="可选干预备注...">${escapeHtml(draft.answerText)}</textarea>
+              <div class="flex items-center gap-2 flex-wrap">
+                ${trapOptions.map((opt) => `
+                  <button type="button" class="sofa-btn ${opt.id === 'abort_run' ? 'danger' : 'primary'} text-xs btn-pr-action" data-card-id="${card.card_id}" data-opt-id="${escapeHtml(opt.id)}">
+                    ${escapeHtml(opt.label)}
+                  </button>
+                `).join('')}
+              </div>
+            </div>
+          `;
+        } else if (card.questions && card.questions.length > 0) {
+          bodyHTML = `
+            <div class="space-y-3">
+              ${card.questions.map((q) => {
+                const selectedArr = draft.qSelections[q.id] || [];
+                const qNote = draft.qNotes[q.id] || '';
+                const hints = q.option_hints || {};
+                return `
+                  <div class="rounded-lg bg-slate-900/75 border border-slate-800 p-3 space-y-2">
+                    <div class="flex items-center justify-between gap-2 flex-wrap">
+                      <span class="text-xs font-semibold text-slate-100">${escapeHtml(q.question)}</span>
+                      <span class="sofa-badge mono text-[10px] ${q.multi_select ? 'text-purple-300 border-purple-500/40' : 'text-sky-300 border-sky-500/40'}">
+                        ${q.multi_select ? 'multi_select (复选)' : 'single_select (单选)'}
+                      </span>
+                    </div>
+                    <div class="space-y-1">
+                      ${(q.options || []).map((opt) => {
+                        const checked = selectedArr.includes(opt);
+                        return `
+                          <label class="flex items-start gap-2 text-xs text-slate-200 cursor-pointer hover:bg-slate-800/60 px-2 py-1.5 rounded">
+                            <input
+                              type="${q.multi_select ? 'checkbox' : 'radio'}"
+                              name="q-${card.card_id}-${q.id}-${opts.inTimeline ? 'tl' : 'cp'}"
+                              value="${escapeHtml(opt)}"
+                              ${checked ? 'checked' : ''}
+                              class="q-option-input accent-sky-500 mt-0.5"
+                              data-card-id="${card.card_id}"
+                              data-q-id="${escapeHtml(q.id)}"
+                              data-multi="${q.multi_select ? '1' : '0'}"
+                            />
+                            <div class="min-w-0 flex-1">
+                              <div class="flex items-center gap-1.5 flex-wrap">
+                                <span class="font-medium">${escapeHtml(opt)}</span>
+                                ${opt === q.recommended ? '<span class="sofa-badge text-[10px] text-emerald-300 border-emerald-500/40">recommended</span>' : ''}
+                              </div>
+                              ${hints[opt] ? `<div class="text-[11px] text-slate-400 mt-0.5">${escapeHtml(hints[opt])}</div>` : ''}
+                            </div>
+                          </label>
+                        `;
+                      }).join('')}
+                    </div>
+                    <input
+                      type="text"
+                      value="${escapeHtml(qNote)}"
+                      class="sofa-input w-full text-xs q-custom-note"
+                      data-card-id="${card.card_id}"
+                      data-q-id="${escapeHtml(q.id)}"
+                      placeholder="本题可选补充细则 (写入 DecisionAnswer.text)..."
+                    />
+                  </div>
+                `;
+              }).join('')}
+
+              <textarea rows="2" class="sofa-textarea w-full text-xs card-answer-text" data-card-id="${card.card_id}" placeholder="整卡补充说明 (可选)...">${escapeHtml(draft.answerText)}</textarea>
+              <div class="flex items-center justify-between gap-2 flex-wrap">
+                <button type="button" class="sofa-btn primary text-xs btn-submit-card" data-card-id="${card.card_id}" ${canSubmitCard(card) ? '' : 'disabled'}>
+                  <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i>
+                  提交拍板并切下一条 (Submit &amp; Next)
+                </button>
+              </div>
+            </div>
+          `;
+        } else {
+          const useCustom = !isTrap && draft.selectedOption === CUSTOM_OPTION_ID;
+          const customMissing = useCustom && !draft.answerText.trim();
+          const selTrap = trapOptions.find((o) => o.id === draft.selectedOption);
+          const feedbackMissing = Boolean(selTrap && selTrap.require_feedback && !draft.answerText.trim());
+          const hints = card.option_hints || {};
+
+          bodyHTML = `
+            <div class="space-y-2.5">
+              <div class="space-y-1 bg-slate-900/75 border border-slate-800 rounded-lg p-2.5">
+                ${trapOptions.map((opt) => `
+                  <label class="flex items-start gap-2 text-xs text-slate-200 cursor-pointer hover:bg-slate-800/60 px-2 py-1.5 rounded">
+                    <input
+                      type="radio"
+                      name="opt-${card.card_id}-${opts.inTimeline ? 'tl' : 'cp'}"
+                      value="${escapeHtml(opt.id)}"
+                      ${draft.selectedOption === opt.id ? 'checked' : ''}
+                      class="single-opt-input accent-sky-500 mt-0.5"
+                      data-card-id="${card.card_id}"
+                    />
+                    <div class="min-w-0 flex-1">
+                      <div class="flex items-center gap-1.5 flex-wrap">
+                        <span class="font-medium">${escapeHtml(opt.label)}</span>
+                        ${opt.require_feedback ? '<span class="sofa-badge text-[10px] text-amber-300 border-amber-500/50">feedback required</span>' : ''}
+                        ${opt.id === card.recommended ? '<span class="sofa-badge text-[10px] text-emerald-300 border-emerald-500/40">recommended</span>' : ''}
+                      </div>
+                      ${hints[opt.id] ? `<div class="text-[11px] text-slate-400 mt-0.5">${escapeHtml(hints[opt.id])}</div>` : ''}
+                    </div>
+                  </label>
+                `).join('')}
+
+                ${!isTrap && trapOptions.length > 0 ? `
+                  <label class="flex items-center gap-2 text-xs text-amber-200 cursor-pointer hover:bg-slate-800/60 px-2 py-1.5 rounded border-t border-slate-800/80 mt-1 pt-2">
+                    <input
+                      type="radio"
+                      name="opt-${card.card_id}-${opts.inTimeline ? 'tl' : 'cp'}"
+                      value="${CUSTOM_OPTION_ID}"
+                      ${useCustom ? 'checked' : ''}
+                      class="single-opt-input accent-amber-400"
+                      data-card-id="${card.card_id}"
+                      data-testid="decision-option-custom-${card.card_id}"
+                    />
+                    <span class="font-medium">Other (Custom answer · 060e 自定义指令)</span>
+                  </label>
+                ` : ''}
+              </div>
+
+              <textarea
+                rows="2"
+                class="sofa-textarea w-full text-xs card-answer-text"
+                data-card-id="${card.card_id}"
+                placeholder="${useCustom ? '必填：输入自定义决策指令（提交时自动省略 selected_option）...' : '可选补充备注，或打回返工的必填理由...'}"
+              >${escapeHtml(draft.answerText)}</textarea>
+
+              ${customMissing ? `<p class="text-xs text-amber-400 m-0" data-testid="custom-answer-required-${card.card_id}">Please enter your custom answer before submitting.</p>` : ''}
+              ${feedbackMissing ? `<p class="text-xs text-amber-400 m-0">This option requires a reason before it can be submitted.</p>` : ''}
+
+              <div class="flex items-center gap-2 flex-wrap">
+                <button type="button" class="sofa-btn primary text-xs btn-submit-card" data-card-id="${card.card_id}" ${canSubmitCard(card) ? '' : 'disabled'}>
+                  <i data-lucide="check-circle-2" class="w-3.5 h-3.5"></i>
+                  提交拍板并切下一条 (Submit &amp; Next)
+                </button>
+                ${!isTrap && card.recommended ? `
+                  <button type="button" class="sofa-btn emerald text-xs btn-quick-rec" data-card-id="${card.card_id}" data-rec="${escapeHtml(card.recommended)}">
+                    <i data-lucide="zap" class="w-3.5 h-3.5"></i>
+                    一键采纳推荐值 (${escapeHtml(card.recommended)})
+                  </button>
+                ` : ''}
+              </div>
+            </div>
+          `;
+        }
+      } else if (card.status === 'ANSWERED') {
+        bodyHTML = `
+          <div class="rounded-lg bg-emerald-950/30 border border-emerald-500/35 px-3 py-2.5 text-xs space-y-1">
+            <div class="font-semibold text-emerald-300">✓ 已答复结论回显</div>
+            ${card.answers
+              ? Object.entries(card.answers).map(([k, v]) => `<div class="mono text-slate-200">[${escapeHtml(k)}]: ${escapeHtml((v.selected_options || []).join(', '))} ${v.text ? `(${escapeHtml(v.text)})` : ''}</div>`).join('')
+              : card.selected_option
+                ? `<div class="text-slate-200">Selected: <strong class="mono text-emerald-200">${escapeHtml(card.selected_option)}</strong> ${card.answer_text ? `· "${escapeHtml(card.answer_text)}"` : ''}</div>`
+                : `<div class="text-slate-200"><span class="sofa-badge text-[10px] text-amber-300 mr-1">Custom answer</span>${escapeHtml(card.answer_text)}</div>`
+            }
+          </div>
+        `;
+      } else {
+        bodyHTML = `
+          <div class="rounded-lg bg-rose-950/30 border border-rose-500/35 px-3 py-2 text-xs text-rose-200">
+            <strong>已失效原因：</strong> ${escapeHtml(card.invalidated_reason || 'Superseded')}
+          </div>
+        `;
+      }
+
+      const isOutOfFilterDeepLink = Boolean(opts.outOfFilter);
+      const deepLinkNoticeHTML = isOutOfFilterDeepLink ? `
+        <div class="rounded-lg border ${card.status === 'PENDING' ? 'border-sky-500/50 bg-sky-950/35 text-sky-200' : 'border-amber-500/55 bg-amber-950/35 text-amber-200'} px-3 py-2 text-xs flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-2">
+            <i data-lucide="link-2" class="w-4 h-4 shrink-0"></i>
+            <span>
+              <strong>分享深链直达 (${escapeHtml(buildDecisionSharePath(card))})：</strong>
+              ${card.status !== 'PENDING'
+                ? `该决策当前已处于 <strong class="mono">${card.status}</strong> 状态（已被他人处理或重跑覆盖），系统通过 <code class="mono">run=${escapeHtml(card.run_id)}</code> O(1) 寻址为你单独回显归档结论，不干扰左侧待办分诊队列。`
+                : '该待办不在当前左侧筛选条件下，已为你单独调出审阅。'}
+            </span>
+          </div>
+          <button type="button" class="sofa-btn text-[11px] py-0.5 px-2.5 btn-exit-pinned">
+            返回左侧队列首项
+          </button>
+        </div>
+      ` : '';
+
+      return `
+        <article class="sofa-card p-4 space-y-3.5 ${opts.inTimeline ? 'border-amber-500/45' : 'border-sky-500/35 shadow-xl'}" data-decision-id="${card.card_id}">
+          ${deepLinkNoticeHTML}
+          <!-- Cockpit Header -->
+          <div class="flex items-start justify-between gap-3">
+            <div class="space-y-1.5 min-w-0 flex-1">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="sofa-badge prio-${card.priority} mono">${card.priority} · ${card.blocking_count > 0 ? `阻塞 ${card.blocking_count} 节点` : '局部切片'}</span>
+                <span class="sofa-badge ${statusBadgeClass} mono">${card.status}</span>
+                <span class="sofa-badge mono text-sky-300">${escapeHtml(card.project)}</span>
+                <span class="mono text-xs text-slate-300">${escapeHtml(card.run_id)} / ${escapeHtml(card.node_addr)}</span>
+                <span class="sofa-badge mono">e${card.epoch}</span>
+              </div>
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="sofa-badge mono text-[10px] ${domMeta.color}">${domMeta.label}</span>
+                ${(card.tags || []).map((t) => `<span class="px-1.5 py-0.5 rounded bg-slate-800 border border-slate-700 text-[10px] mono text-slate-300">#${escapeHtml(t)}</span>`).join('')}
+                <span class="text-[11px] mono text-slate-500 ml-1">ID: ${card.card_id}</span>
+              </div>
+            </div>
+
+            ${!opts.inTimeline ? `
+              <div class="flex items-center gap-1.5 shrink-0 flex-wrap justify-end">
+                <button
+                  type="button"
+                  class="sofa-btn text-xs shrink-0 btn-copy-decision-url"
+                  data-card-id="${escapeHtml(card.card_id)}"
+                  data-run="${escapeHtml(card.run_id)}"
+                  title="复制此决策的独立分享链接 ${escapeHtml(buildDecisionSharePath(card))}"
+                >
+                  <i data-lucide="share-2" class="w-3.5 h-3.5 text-emerald-400"></i>
+                  <span>复制决策链接</span>
+                </button>
+                <button
+                  type="button"
+                  class="sofa-btn text-xs border-sky-500/60 bg-sky-500/15 text-sky-200 hover:bg-sky-500/25 shrink-0 btn-jump-dag"
+                  data-card-id="${escapeHtml(card.card_id)}"
+                  data-project="${escapeHtml(card.project)}"
+                  data-run="${escapeHtml(card.run_id)}"
+                  data-node="${escapeHtml(card.node_addr)}"
+                  title="打开 /runs/${escapeHtml(card.run_id)}?node=${escapeHtml(card.node_addr)} 并定位到该节点"
+                >
+                  <i data-lucide="git-fork" class="w-3.5 h-3.5 text-sky-300"></i>
+                  <span>跳转至 DAG 节点</span>
+                  <i data-lucide="arrow-up-right" class="w-3.5 h-3.5 text-sky-300"></i>
+                </button>
+              </div>
+            ` : ''}
+          </div>
+
+          <h2 class="text-base font-semibold text-slate-50 m-0 leading-snug">${escapeHtml(card.question)}</h2>
+
+          ${contextBriefHTML}
+          ${widgetBoxHTML}
+          ${bodyHTML}
+        </article>
+      `;
+    }
+
+    function bindDecisionCardEvents(rootEl) {
+      rootEl.querySelectorAll('iframe[data-widget-card]').forEach((ifr) => {
+        const cid = ifr.getAttribute('data-widget-card');
+        const card = state.cards.find((c) => c.card_id === cid);
+        if (card && card.widget_html && ifr.srcdoc !== card.widget_html) {
+          ifr.srcdoc = card.widget_html;
+        }
+      });
+
+      rootEl.querySelectorAll('.btn-toggle-widget').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const cid = btn.dataset.cardId;
+          state.widgetExpandedByCard[cid] = !state.widgetExpandedByCard[cid];
+          renderAll();
+        });
+      });
+
+      rootEl.querySelectorAll('.btn-copy-decision-url').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const card = state.cards.find((c) => c.card_id === btn.dataset.cardId);
+          const sharePath = buildDecisionSharePath(card);
+          const fullUrl = `${window.location.origin}${sharePath}`;
+          if (navigator.clipboard && navigator.clipboard.writeText) {
+            navigator.clipboard.writeText(fullUrl).catch(() => {});
+          } else {
+            const ta = document.createElement('textarea');
+            ta.value = fullUrl;
+            document.body.appendChild(ta);
+            ta.select();
+            try { document.execCommand('copy'); } catch (_) {}
+            ta.remove();
+          }
+          showToast(`已复制决策分享链接: ${sharePath}`, 'ok');
+        });
+      });
+
+      rootEl.querySelectorAll('.btn-exit-pinned').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.pinnedDeepLinkCardId = '';
+          renderAll();
+        });
+      });
+
+      rootEl.querySelectorAll('.btn-jump-dag').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const card = state.cards.find((c) => c.card_id === btn.dataset.cardId);
+          const proj = btn.dataset.project || (card ? card.project : 'sofa-core');
+          const runId = btn.dataset.run || (card ? card.run_id : 'run-992c');
+          const nodeAddr = btn.dataset.node;
+
+          state.currentDagProject = proj;
+          state.currentDagRunId = runId;
+          state.focusedNodeAddr = nodeAddr;
+
+          if (!state.dagNodes.some((n) => n.addr === nodeAddr)) {
+            state.dagNodes.splice(1, 0, {
+              addr: nodeAddr,
+              label: nodeAddr,
+              kind: card ? card.kind : 'worker',
+              status: card && card.status === 'PENDING' ? 'WAITING_HUMAN' : 'RUNNING',
+              epoch: card ? card.epoch : 1,
+              worker: `${proj} worker pod`,
+              deps: ['source.sofa_repo'],
+              cardId: card ? card.card_id : undefined
+            });
+          }
+          if (!state.conversations[nodeAddr]) {
+            state.conversations[nodeAddr] = [
+              { seq: 1, epoch: card ? card.epoch : 1, archived: false, role: 'agent', time: '19:20:00', text: card ? card.trigger_why : '等待人工确认：' },
+              ...(card ? [{ seq: 2, epoch: card.epoch, archived: false, role: 'decision_card', cardId: card.card_id }] : [])
+            ];
+          }
+          if (!state.nodeLogs[nodeAddr]) {
+            state.nodeLogs[nodeAddr] = [
+              { epoch: card ? card.epoch : 1, prefix: `[e${card ? card.epoch : 1} 19:19:50] Work`, tool: 'bash', msg: card?.snapshot?.diff_stat || 'Workspace verified' },
+              { epoch: card ? card.epoch : 1, prefix: `[e${card ? card.epoch : 1} 19:20:01] Protocol`, tool: 'sofa_request_decision', msg: card ? card.question : 'Paused waiting for human' }
+            ];
+          }
+
+          state.route = 'dag';
+          state.inlineTab = 'actions';
+          showToast(`已跳转至 /runs/${runId}?node=${nodeAddr}`, 'info');
+          renderAll();
+        });
+      });
+
+      rootEl.querySelectorAll('.q-option-input').forEach((inp) => {
+        inp.addEventListener('change', () => {
+          const card = state.cards.find((c) => c.card_id === inp.dataset.cardId);
+          const draft = getDraft(card);
+          const qid = inp.dataset.qId;
+          if (inp.dataset.multi === '1') {
+            const cur = new Set(draft.qSelections[qid] || []);
+            if (inp.checked) cur.add(inp.value);
+            else cur.delete(inp.value);
+            draft.qSelections[qid] = Array.from(cur);
+          } else {
+            draft.qSelections[qid] = [inp.value];
+          }
+          state.lastPayload = buildRespondPayload(card);
+          state.lastWakeupSummary = buildWakeupSummary(card, state.lastPayload);
+          renderAll();
+        });
+      });
+
+      rootEl.querySelectorAll('.q-custom-note').forEach((inp) => {
+        inp.addEventListener('input', () => {
+          const card = state.cards.find((c) => c.card_id === inp.dataset.cardId);
+          const draft = getDraft(card);
+          draft.qNotes[inp.dataset.qId] = inp.value;
+          state.lastPayload = buildRespondPayload(card);
+          state.lastWakeupSummary = buildWakeupSummary(card, state.lastPayload);
+          renderInspectors();
+        });
+      });
+
+      rootEl.querySelectorAll('.single-opt-input').forEach((inp) => {
+        inp.addEventListener('change', () => {
+          const card = state.cards.find((c) => c.card_id === inp.dataset.cardId);
+          const draft = getDraft(card);
+          draft.selectedOption = inp.value;
+          state.lastPayload = buildRespondPayload(card);
+          state.lastWakeupSummary = buildWakeupSummary(card, state.lastPayload);
+          renderAll();
+        });
+      });
+
+      rootEl.querySelectorAll('.card-answer-text').forEach((ta) => {
+        ta.addEventListener('input', () => {
+          const card = state.cards.find((c) => c.card_id === ta.dataset.cardId);
+          const draft = getDraft(card);
+          draft.answerText = ta.value;
+          state.lastPayload = buildRespondPayload(card);
+          state.lastWakeupSummary = buildWakeupSummary(card, state.lastPayload);
+          renderInspectors();
+          const ok = canSubmitCard(card);
+          rootEl.querySelectorAll(`.btn-submit-card[data-card-id="${card.card_id}"]`).forEach((b) => { b.disabled = !ok; });
+        });
+      });
+
+      rootEl.querySelectorAll('.btn-submit-card').forEach((btn) => {
+        btn.addEventListener('click', () => submitDecisionCard(btn.dataset.cardId));
+      });
+
+      rootEl.querySelectorAll('.btn-quick-rec').forEach((btn) => {
+        btn.addEventListener('click', () => submitDecisionCard(btn.dataset.cardId, btn.dataset.rec));
+      });
+
+      rootEl.querySelectorAll('.btn-pr-action').forEach((btn) => {
+        btn.addEventListener('click', () => submitDecisionCard(btn.dataset.cardId, btn.dataset.optId));
+      });
+    }
+
+    function renderDecisionsView() {
+      renderWarRoomFunnel();
+      const filtered = getFilteredCards();
+      const activeCard = ensureValidSelection(filtered);
+      renderCompactQueue(filtered, activeCard);
+
+      const cockpit = document.getElementById('cockpit-pane');
+      if (!activeCard) {
+        cockpit.innerHTML = `
+          <div class="sofa-card p-10 text-center space-y-2">
+            <div class="text-base font-semibold text-emerald-300">🎉 当前视角下所有待拍板事件已清空</div>
+            <p class="text-xs text-slate-400 m-0">点击左上角切换其他关注项目，或点「模拟新事件涌入」测试实时分诊插队。</p>
+          </div>
+        `;
+        return;
+      }
+
+      const inFiltered = filtered.some((c) => c.card_id === activeCard.card_id);
+      syncDecisionUrlBar(activeCard);
+      cockpit.innerHTML = renderDecisionCardHTML(activeCard, {
+        visible: state.route === 'decisions',
+        inTimeline: false,
+        outOfFilter: !inFiltered
+      });
+      bindDecisionCardEvents(cockpit);
+    }
+
+    function renderInspectors() {
+      document.getElementById('payload-inspector').textContent = JSON.stringify(state.lastPayload, null, 2);
+      document.getElementById('wakeup-summary-inspector').textContent = state.lastWakeupSummary;
+    }
+
+    function renderSecurityLogs() {
+      const box = document.getElementById('security-audit-log');
+      const toneClass = {
+        ok: 'text-emerald-300',
+        warn: 'text-amber-300',
+        danger: 'text-rose-300 font-semibold',
+        info: 'text-sky-300'
+      };
+      box.innerHTML = state.securityLogs.map((l) => `
+        <div class="flex gap-2">
+          <span class="text-slate-500 shrink-0">${l.time}</span>
+          <span class="${toneClass[l.tone] || 'text-slate-300'}">${escapeHtml(l.msg)}</span>
+        </div>
+      `).join('');
+    }
+
+    // View 2: DAG Workspace (preserved for deep-link testing)
+    function renderDagWorkspace() {
+      document.getElementById('dag-run-title').textContent = `${state.currentDagProject} / ${state.currentDagRunId}`;
+      document.getElementById('deeplink-display').textContent = `/runs/${state.currentDagRunId}?node=${encodeURIComponent(state.focusedNodeAddr)}`;
+      const anyWaiting = state.dagNodes.some((n) => n.status === 'WAITING_HUMAN');
+      const runBadge = document.getElementById('dag-run-status');
+      runBadge.textContent = anyWaiting ? 'WAITING_HUMAN' : 'RUNNING';
+      runBadge.className = `sofa-badge mono ${anyWaiting ? 'status-WAITING_HUMAN' : 'status-RUNNING'}`;
+
+      const beaconsEl = document.getElementById('active-beacons-bar');
+      const activeNodes = state.dagNodes.filter((n) => n.status === 'WAITING_HUMAN' || n.status === 'RUNNING');
+      beaconsEl.innerHTML = `
+        <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-400 mr-1">078b 活跃信标:</span>
+        ${activeNodes.map((n) => `
+          <button type="button" class="px-2.5 py-1 rounded-full border text-xs mono flex items-center gap-1.5 beacon-pill ${n.status === 'WAITING_HUMAN' ? 'border-amber-400/70 bg-amber-500/15 text-amber-200' : 'border-sky-400/60 bg-sky-500/15 text-sky-200'} ${state.focusedNodeAddr === n.addr ? 'ring-2 ring-yellow-400/70' : ''}" data-node="${escapeHtml(n.addr)}">
+            <span>${escapeHtml(n.label)}</span>
+            <span class="text-[10px] opacity-80">${n.status}</span>
+          </button>
+        `).join('')}
+      `;
+      beaconsEl.querySelectorAll('.beacon-pill').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          state.focusedNodeAddr = btn.dataset.node;
+          state.inlineTab = 'actions';
+          renderAll();
+        });
+      });
+
+      const dagRow = document.getElementById('dag-nodes-row');
+      const focused = state.dagNodes.find((n) => n.addr === state.focusedNodeAddr) || state.dagNodes[1];
+      const connectedSet = new Set([focused.addr, ...(focused.deps || [])]);
+      state.dagNodes.forEach((n) => { if ((n.deps || []).includes(focused.addr)) connectedSet.add(n.addr); });
+
+      const renderNodeBox = (n) => {
+        const isFocused = n.addr === focused.addr;
+        const shouldDim = state.spotlight && !connectedSet.has(n.addr) && n.status !== 'RUNNING' && n.status !== 'WAITING_HUMAN';
+        const borderCls = n.status === 'WAITING_HUMAN' ? 'border-amber-400/80 bg-amber-950/20' : n.status === 'RUNNING' ? 'border-sky-400/80 bg-sky-950/20' : 'border-emerald-500/50 bg-slate-900/90';
+        return `
+          <div class="rounded-xl border p-3 cursor-pointer transition ${borderCls} ${isFocused ? 'node-focused-pulse' : ''} ${shouldDim ? 'opacity-35' : 'opacity-100'}" data-dag-node="${escapeHtml(n.addr)}">
+            <div class="flex items-center justify-between gap-1.5">
+              <span class="text-[10px] mono px-1.5 py-0.5 rounded bg-slate-800 text-slate-300">${escapeHtml(n.kind)}</span>
+              <span class="sofa-badge status-${n.status} text-[10px] mono">${n.status} · e${n.epoch}</span>
+            </div>
+            <div class="mono text-xs font-semibold text-slate-50 mt-2 truncate">${escapeHtml(n.label)}</div>
+            <div class="text-[11px] text-slate-400 mono mt-1 truncate">${escapeHtml(n.worker)}</div>
+          </div>
+        `;
+      };
+
+      dagRow.innerHTML = `
+        <div>${renderNodeBox(state.dagNodes[0])}</div>
+        <div class="space-y-3">${renderNodeBox(state.dagNodes[1])}${renderNodeBox(state.dagNodes[2])}</div>
+        <div class="space-y-3">${renderNodeBox(state.dagNodes[3])}${renderNodeBox(state.dagNodes[4])}</div>
+        <div class="rounded-xl border border-dashed border-slate-700 bg-slate-900/50 p-3 text-xs text-slate-400">
+          <div class="mono text-slate-300 font-semibold">merge.integrate_main</div>
+          <div class="text-[11px] mt-1">流式合并终点</div>
+        </div>
+      `;
+      dagRow.querySelectorAll('[data-dag-node]').forEach((el) => {
+        el.addEventListener('click', () => { state.focusedNodeAddr = el.dataset.dagNode; renderAll(); });
+      });
+
+      const panel = document.getElementById('node-inline-panel');
+      const conv = state.conversations[focused.addr] || [];
+      const logs = state.nodeLogs[focused.addr] || [];
+      const actionsVisible = state.route === 'dag' && state.inlineTab === 'actions';
+      const archivedCount = conv.filter((x) => x.archived).length;
+      const visibleConv = conv.filter((x) => state.showArchivedConv || !x.archived);
+      const pendingCard = state.cards.find((c) => c.node_addr === focused.addr && c.status === 'PENDING');
+      const isPausedOnTrap = Boolean(pendingCard && (pendingCard.kind === 'trap_human' || pendingCard.kind === 'trap_pr_closed'));
+
+      panel.innerHTML = `
+        <div class="bg-slate-900/95 border-b border-slate-800 px-4 py-2.5 flex items-center justify-between gap-2 flex-wrap">
+          <div class="flex items-center gap-2">
+            <span class="mono text-sm font-semibold text-white">${escapeHtml(focused.addr)}</span>
+            <span class="sofa-badge status-${focused.status} mono">${focused.status} · e${focused.epoch}</span>
+          </div>
+          <div class="inline-flex rounded-lg bg-slate-950 border border-slate-800 p-0.5">
+            <button type="button" class="px-3 py-1 text-xs rounded-md inline-tab-btn ${state.inlineTab === 'logs' ? 'bg-sky-600 text-white' : 'text-slate-400'}" data-tab="logs">实时输出 (LogTable)</button>
+            <button type="button" class="px-3 py-1 text-xs rounded-md inline-tab-btn ${state.inlineTab === 'actions' ? 'bg-sky-600 text-white' : 'text-slate-400'}" data-tab="actions">看板对话与决策 (060d)</button>
+          </div>
+        </div>
+        <div class="${state.inlineTab === 'logs' ? 'block' : 'hidden'} max-h-64 overflow-y-auto custom-scroll">
+          <table class="log-table mono text-xs">
+            <thead class="bg-slate-900">
+              <tr>
+                <th style="width:${state.logPrefixWidth}px" class="relative px-3 py-2 text-left text-[11px] text-slate-400 border-b border-slate-800">Source<span class="col-resizer" id="resizer-prefix"></span></th>
+                <th style="width:${state.logToolWidth}px" class="relative px-3 py-2 text-left text-[11px] text-slate-400 border-b border-slate-800">Tool<span class="col-resizer" id="resizer-tool"></span></th>
+                <th class="px-3 py-2 text-left text-[11px] text-slate-400 border-b border-slate-800">Message</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${logs.map((l) => `<tr class="border-b border-slate-800/60"><td class="px-3 py-1.5 truncate text-slate-400">${escapeHtml(l.prefix)}</td><td class="px-3 py-1.5 truncate text-sky-300">${escapeHtml(l.tool)}</td><td class="px-3 py-1.5 text-slate-200">${escapeHtml(l.msg)}</td></tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+        <div class="${state.inlineTab === 'actions' ? 'block' : 'hidden'} p-4 space-y-3">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div class="flex items-center gap-2 text-xs">
+              <span class="font-semibold text-slate-200">Board Conversation (060d)</span>
+              <button type="button" id="btn-toggle-archived" class="sofa-btn text-[11px] py-0.5 px-2 ${archivedCount ? '' : 'hidden'}">
+                ${state.showArchivedConv ? '收起历史轮次' : `展开已归档轮次 (${archivedCount})`}
+              </button>
+            </div>
+            <div class="flex items-center gap-2">
+              <label class="inline-flex items-center gap-1.5 text-[11px] text-slate-400 cursor-pointer">
+                <input type="checkbox" id="chk-clear-conv" ${state.clearConvOnRerun ? 'checked' : ''} class="rounded border-slate-600 bg-slate-950" />
+                Clear conversation history
+              </label>
+              <button type="button" id="btn-rerun-node" class="sofa-btn text-xs">Rerun Node (e${focused.epoch + 1})</button>
+            </div>
+          </div>
+          ${visibleConv.map((item) => {
+            if (item.role === 'rerun_divider') return `<div class="text-center text-[11px] mono text-purple-300 py-1">— ${escapeHtml(item.text)} —</div>`;
+            if (item.role === 'human') return `<div class="rounded-lg bg-sky-600/15 border border-sky-500/35 p-2.5 text-xs"><span class="mono text-sky-300">[Human ${item.time}]</span> ${escapeHtml(item.text)}</div>`;
+            if (item.role === 'agent') return `<div class="rounded-lg bg-slate-900 border border-slate-700 p-2.5 text-xs whitespace-pre-wrap"><span class="mono text-emerald-300">[Agent ${item.time}]</span> ${escapeHtml(item.text)}</div>`;
+            if (item.role === 'decision_card') {
+              const c = state.cards.find((x) => x.card_id === item.cardId);
+              return c ? renderDecisionCardHTML(c, { visible: actionsVisible, inTimeline: true }) : '';
+            }
+            return '';
+          }).join('')}
+          <form id="board-chat-form" class="rounded-lg bg-slate-950 border border-slate-800 p-3 space-y-2">
+            <textarea id="board-chat-input" rows="2" class="sofa-textarea w-full text-xs" ${isPausedOnTrap ? 'disabled' : ''} placeholder="${isPausedOnTrap ? '当前挂起在确定性 trap 门禁，请在上方卡片选择动作' : '输入节点看板留言 (Ctrl+Enter 发送)...'}"></textarea>
+            <div class="flex items-center justify-between gap-2 flex-wrap">
+              <label class="inline-flex items-center gap-1.5 text-xs text-slate-400 cursor-pointer">
+                <input type="checkbox" id="chk-wait-confirm" ${state.waitForConfirmation ? 'checked' : ''} class="rounded border-slate-600 bg-slate-900" />
+                Wait for confirmation after agent replies
+              </label>
+              <button type="submit" class="sofa-btn primary text-xs" ${isPausedOnTrap ? 'disabled' : ''}>发送看板留言</button>
+            </div>
+          </form>
+        </div>
+      `;
+      bindDecisionCardEvents(panel);
+      panel.querySelectorAll('.inline-tab-btn').forEach((b) => {
+        b.addEventListener('click', () => { state.inlineTab = b.dataset.tab; renderAll(); });
+      });
+      const archBtn = panel.querySelector('#btn-toggle-archived');
+      if (archBtn) archBtn.addEventListener('click', () => { state.showArchivedConv = !state.showArchivedConv; renderAll(); });
+      const clrChk = panel.querySelector('#chk-clear-conv');
+      if (clrChk) clrChk.addEventListener('change', (e) => { state.clearConvOnRerun = e.target.checked; });
+      const waitChk = panel.querySelector('#chk-wait-confirm');
+      if (waitChk) waitChk.addEventListener('change', (e) => { state.waitForConfirmation = e.target.checked; });
+      const rerunBtn = panel.querySelector('#btn-rerun-node');
+      if (rerunBtn) rerunBtn.addEventListener('click', () => {
+        focused.epoch += 1;
+        focused.status = 'RUNNING';
+        if (state.clearConvOnRerun) state.conversations[focused.addr] = [];
+        state.conversations[focused.addr].push({ seq: 99, epoch: focused.epoch, archived: false, role: 'rerun_divider', text: `Epoch ${focused.epoch} started` });
+        renderAll();
+      });
+      const chatForm = panel.querySelector('#board-chat-form');
+      const chatInp = panel.querySelector('#board-chat-input');
+      if (chatForm && chatInp) {
+        chatForm.addEventListener('submit', (e) => {
+          e.preventDefault();
+          const t = chatInp.value.trim();
+          if (!t) return;
+          state.conversations[focused.addr].push({ seq: 100, epoch: focused.epoch, archived: false, role: 'human', time: nowStr(), text: t });
+          chatInp.value = '';
+          renderAll();
+        });
+      }
+    }
+
+    function simulateIncomingEvent() {
+      const idx = incomingSeq++;
+      const newCard = {
+        card_id: `dec-live-${idx}`,
+        project: idx % 2 === 1 ? 'sofa-core' : 'beyond-pms',
+        run_id: idx % 2 === 1 ? 'run-992c' : 'run-410b',
+        node_addr: `worker.hotfix_guard_${idx}`,
+        epoch: 1,
+        kind: 'request_decision',
+        status: 'PENDING',
+        priority: 'P0',
+        blocking_count: 5 + idx,
+        wait_age: '刚刚',
+        domain_tag: 'security',
+        tags: ['zero-trust', 'hot-event'],
+        question: `[突发 #${idx}] 检测到子模块沙盒请求透传 SSH_AUTH_SOCK，是否拦截并改走短效 Git 令牌？`,
+        trigger_why: '静态扫描器在合并覆盖块中发现尝试挂载宿主机 SSH Agent Socket，存在跨仓库横向移动风险。',
+        recommended_reason: '强烈建议拦截并自动切换为由控制面签发的单仓库 30 分钟 Installation Token。',
+        snapshot: {
+          task_goal: '执行子模块凭据边界预检',
+          blocking_chain: ['merge.integrate_main', 'action.release (+4)'],
+          diff_stat: '1 file: modules/deploy/sandbox.sofa.hcl',
+          checkpoint_done: ['捕获高危 Socket 挂载声明 1 处']
+        },
+        options: [
+          '拦截 SSH_AUTH_SOCK，改走短效 Git Token (Recommended)',
+          '终止当前子模块执行并告警'
+        ],
+        option_hints: {
+          '拦截 SSH_AUTH_SOCK，改走短效 Git Token (Recommended)': '零中断继续构建，且严格隔离私钥',
+          '终止当前子模块执行并告警': '立即熔断当前分支'
+        },
+        recommended: '拦截 SSH_AUTH_SOCK，改走短效 Git Token (Recommended)'
+      };
+      state.cards.unshift(newCard);
+      showToast(`新 P0 安全事件已按爆炸半径自动置顶入列！（未打断你当前审阅的焦点卡片）`, 'warn');
+      renderAll();
+    }
+
+    function renderAll() {
+      const pendingCount = state.cards.filter((c) => c.status === 'PENDING').length;
+      const badge = document.getElementById('nav-pending-badge');
+      badge.textContent = String(pendingCount);
+      badge.classList.toggle('hidden', pendingCount === 0);
+
+      document.getElementById('route-decisions').classList.toggle('primary', state.route === 'decisions');
+      document.getElementById('route-dag').classList.toggle('primary', state.route === 'dag');
+
+      document.getElementById('view-decisions').classList.toggle('hidden', state.route !== 'decisions');
+      const dagView = document.getElementById('view-dag');
+      dagView.classList.toggle('hidden', state.route !== 'dag');
+      dagView.classList.toggle('flex', state.route === 'dag');
+
+      document.getElementById('telemetry-drawer').classList.toggle('hidden', !state.showTelemetryDrawer);
+
+      if (state.route === 'decisions') {
+        renderDecisionsView();
+      } else {
+        renderDagWorkspace();
+      }
+      renderInspectors();
+      renderSecurityLogs();
+
+      const liveIframes = document.querySelectorAll('iframe[data-widget-card]').length;
+      document.getElementById('mounted-iframe-count').textContent = String(liveIframes);
+
+      if (window.lucide) {
+        window.lucide.createIcons();
+      }
+    }
+
+    // Keyboard J/K Triage Navigation
+    window.addEventListener('keydown', (e) => {
+      if (state.route !== 'decisions') return;
+      const tag = (e.target && e.target.tagName) ? e.target.tagName.toLowerCase() : '';
+      if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+      if (e.key === 'j' || e.key === 'k') {
+        const filtered = getFilteredCards();
+        if (!filtered.length) return;
+        const curIdx = filtered.findIndex((c) => c.card_id === state.selectedCardId);
+        const nextIdx = e.key === 'j'
+          ? Math.min(filtered.length - 1, curIdx + 1)
+          : Math.max(0, curIdx - 1);
+        state.pinnedDeepLinkCardId = '';
+        state.selectedCardId = filtered[nextIdx].card_id;
+        renderAll();
+      }
+    });
+
+    document.getElementById('route-decisions').addEventListener('click', () => { state.route = 'decisions'; renderAll(); });
+    document.getElementById('route-dag').addEventListener('click', () => { state.route = 'dag'; renderAll(); });
+    document.getElementById('btn-back-triage').addEventListener('click', () => { state.route = 'decisions'; renderAll(); });
+    document.getElementById('btn-toggle-telemetry').addEventListener('click', () => {
+      state.showTelemetryDrawer = !state.showTelemetryDrawer;
+      renderAll();
+    });
+    document.getElementById('decision-status-filter').addEventListener('change', (e) => {
+      state.decisionFilter = e.target.value;
+      renderAll();
+    });
+    document.getElementById('triage-search').addEventListener('input', (e) => {
+      state.searchQuery = e.target.value;
+      renderAll();
+    });
+    document.getElementById('btn-sim-incoming').addEventListener('click', simulateIncomingEvent);
+    document.getElementById('decision-url-form').addEventListener('submit', (e) => {
+      e.preventDefault();
+      openDecisionShareUrl(document.getElementById('decision-url-input').value);
+    });
+    document.getElementById('btn-sim-link-answered').addEventListener('click', () => {
+      const targetUrl = '/decisions/dec-hist-answered?run=run-992c&node=worker.s3_presigner';
+      document.getElementById('decision-url-input').value = targetUrl;
+      openDecisionShareUrl(targetUrl);
+    });
+    document.getElementById('btn-sim-link-invalid').addEventListener('click', () => {
+      const targetUrl = '/decisions/dec-hist-invalid?run=run-985f&node=worker.cdi_inject';
+      document.getElementById('decision-url-input').value = targetUrl;
+      openDecisionShareUrl(targetUrl);
+    });
+    document.getElementById('toggle-spotlight').addEventListener('change', (e) => {
+      state.spotlight = e.target.checked;
+      renderAll();
+    });
+    document.getElementById('btn-copy-deeplink').addEventListener('click', () => {
+      showToast(`已复制深链: /runs/${state.currentDagRunId}?node=${state.focusedNodeAddr}`, 'ok');
+    });
+    document.getElementById('btn-clear-sec-log').addEventListener('click', () => {
+      state.securityLogs = [];
+      renderSecurityLogs();
+    });
+    document.getElementById('btn-reset-all').addEventListener('click', () => {
+      state = createInitialState();
+      document.getElementById('decision-status-filter').value = 'PENDING';
+      document.getElementById('triage-search').value = '';
+      showToast('已重置作战分诊台初始状态', 'info');
+      renderAll();
+    });
+
+    renderAll();
+  </script>
+</body>
+</html>

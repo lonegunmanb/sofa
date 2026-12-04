@@ -61,8 +61,8 @@ type Config struct {
    - 对强通知事件计算确定性幂等键：
      - 决策卡：`"dec:" + runID + ":" + nodeAddr + ":" + cardID`（若 `IMRegistryActor` 中已存在同 `cardID` 的 `IMCardRecord`，绝不二次发卡，防止协调器故障转移重启后重发）；
      - 节点报错卡：`"fail:" + runID + ":" + nodeAddr + ":e" + strconv.FormatUint(epoch, 10)`（同一轮 `epoch` 失败只报 1 次；重跑递增 `epoch` 后若再次失败可正常发出新轮次报错卡）。
-2. **`080` 结构化/概念图决策卡自动识别**：
-   - 构造 `im.DecisionCardModel` 时，判定 `requiresWebForm := strings.TrimSpace(card.WidgetHTML) != "" || len(card.Questions) > 1 || (len(card.Questions) == 1 && card.Questions[0].MultiSelect)`；
+2. **`080a` 结构化/概念图决策卡自动识别**：
+   - 构造 `im.DecisionCardModel` 时，判定 `requiresWebForm := card.HasWidget || strings.TrimSpace(card.WidgetHTML) != "" || len(card.Questions) > 1 || (len(card.Questions) == 1 && card.Questions[0].MultiSelect)`；
    - 当 `requiresWebForm == true` 时：不生成残缺的单选按钮，将 `RequiresWebForm` 设为 `true`，`BodyMarkdown` 顶部追加 `"📊 本决策包含交互概念图或多项结构化问题，请点击下方按钮在受控 Web 画布中审阅并提交。"`，仅保留指向 `/runs/{run_id}?node={node_addr}` 的 URL 按钮。
 3. **Web UI / CLI 回答后的跨端原位锁卡联动**：
    - 当收到节点从 `WAITING_HUMAN` 恢复（或 `DecisionCard` 变为 `ANSWERED` / `INVALIDATED`）事件，且对应 `IMCardRecord.Resolved == false` 时，协调器自动调用 `UpdateDecisionCardResolved` 将此前发往各 IM 群/私聊的待审卡片原位刷为 `已在控制台完成处理`（或 `已失效`），避免群友对着已在 Web 端批过的卡片二次空点。

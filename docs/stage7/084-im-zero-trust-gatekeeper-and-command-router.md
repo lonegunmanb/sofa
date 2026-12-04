@@ -10,7 +10,7 @@
    - **确定性斜杠指令集**：`/bind`、`/bind-group`、`/whoami`、`/runs`、`/status`、`/pause`、`/resume`、`/rerun`、`/interject`、`/fork`（**硬拦截任何命中 `sensitive = true` 的变量覆盖**）、`/diverge`（支持 `/diverge <run_id> <node_addr> [--from-head] [inline_hcl]`，严格遵守 IM 能力天花板：禁止传入临时 Secret，且同样受 `--allow-host-sandbox` 门禁约束）；
    - **自然语言管家转发口**：非指令自由对话携带受限 `CallerIdentity` 转发至 `ButlerService.HandleTurn`，所有外发文本统一经 `internal/redact.Redactor` 清洗。
 
-**前置依赖**：`068`（`internal/redact`）、`075`（`fork` 与敏感变量契约）、`075d`（`diverge` 契约）、`080`（扩展 `DecisionCard`）、`082`、`083`。
+**前置依赖**：`068`（`internal/redact`）、`075`（`fork` 与敏感变量契约）、`075d`（`diverge` 契约）、`080a`（扩展 `DecisionCard`）、`082`、`083`。
 
 ---
 
