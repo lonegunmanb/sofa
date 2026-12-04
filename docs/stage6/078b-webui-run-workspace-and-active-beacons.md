@@ -2,19 +2,23 @@
 
 ## 1. 目标与边界
 
-1. 升级 `web/src/App.vue`：当 `currentRoute.name === 'run-detail'` 时，为 `<main>` 挂载 `.content-fullbleed`（取消 `max-width: 1280px` 与内边距限制，占满剩余视口高度）。
+1. 升级 `web/src/api/client.ts` 与 `web/src/App.vue`（彻底根除全局双通道 WebSocket 流式洪泛与无防抖重扫）：
+   - `connectWS(runId, onEvent, opts?: { topics?: string[]; autoReconnect?: boolean })` 支持附加 `?topics=...` 查询参数（当 `runId` 非空且未传 `topics` 时保持纯 `/api/v1/ws?run_id=...` 原 URL 格式以 100% 兼容既有单测），并在非主动 `close()` 断开时提供指数退避自动重连（`500ms -> 1s -> 2s -> 5s` 上限）；
+   - `App.vue` 顶栏全局连接改为 `connectWS(undefined, handler, { topics: ['sofa.run.events'] })`：**彻底拒收全服高频 `sofa-events` LLM token delta**，避免单页双份接收与双倍 `JSON.parse`；同时将 `loadPendingDecisionCount()` 包装为 **`300ms` 防抖合并调用**（组件卸载时清理定时器）；
+   - 当 `currentRoute.name === 'run-detail'` 时，为 `<main>` 挂载 `.content-fullbleed`（取消 `max-width: 1280px` 与内边距限制，占满剩余视口高度）。
 2. 重构 `web/src/views/RunDetailView.vue` 接入 `DagCanvas.vue`（`077`）与 `NodeInlinePanel.vue`（`078a`）：
    - **方案 A 工作台顶栏**：左侧放 `← All Runs`、`runId`、状态徽标与紧凑运行控制（`Pause (Planned)`、`Pause (Immediate)`、`Resume`、`Delete`）；中部放 `/runs/{run_id}?node=` 深链输入框与「复制深链」；右侧放节点搜索框与「收起卡片」；
    - **副栏活跃信标与图控**：固定展示所有 `RUNNING` / `WAITING_HUMAN` / `FAILED` 活跃节点胶囊（点击即居中聚焦并展开），附「轮巡运行中」、「摊开全部分支」与「因果追光」开关；
    - **多卡片并发原地展开**：用 `expandedNodeAddrs: Set<string>` 驱动 `DagCanvas` 的 `#expanded="{ node }"` 插槽渲染 `<NodeInlinePanel :key="node.canonical_address" ... />`；
    - **URL `?node=` 双向深链聚焦**：监听 `currentRoute.value.nodeAddr` 与节点列表就绪状态，自动调用 `dagCanvasRef.value?.focusNode(nodeAddr, true)`；点击节点 `#URL` 或活跃信标时调用 `replaceRunNodeQuery` 同步地址栏。
 
-**前置依赖**：`077`, `078a`。
+**前置依赖**：`076b`, `077`, `078a`。
 
 ---
 
-## 2. 涉及包与文件清单（严格限定 3 个文件）
+## 2. 涉及包与文件清单（严格限定 4 个文件）
 
+- `web/src/api/client.ts`
 - `web/src/App.vue`
 - `web/src/views/RunDetailView.vue`
 - `web/src/__tests__/run-dag-ws.spec.ts`
@@ -25,10 +29,13 @@
 
 ## 3. 保姆级实现细则与防坑约束
 
-1. **WebSocket 增量状态与日志分发**：
-   - 保持 `connectWS(props.runId, ...)` 协议与 `sofa.run.events` / `sofa-events` 解析逻辑不变；
-   - `liveLogsByNode` 按 `nodeAddr` 累积，分别作为 `:live-logs="liveLogsByNode[node.canonical_address] ?? []"` 精准传入对应已展开的 `<NodeInlinePanel>`。
+1. **`shallowRef` 与零 `O(E^2)` 拷贝的微任务合并日志分桶（核心性能红线！）**：
+   - `run` 状态必须使用 **`shallowRef<RunDetailResponse | null>(null)`**，禁止用深层 `ref()` 对整棵节点/制品/步骤大对象递归创建 Vue `Proxy`；
+   - **严禁在 `handleWSEvent` 中执行 `[...existing, logEv]` 数组展开拷贝**！改为维护非响应式分桶 `const rawLogsByNode = new Map<string, LogEvent[]>()` + 浅层版本号映射 `liveLogSeqByNode = shallowRef<Record<string, number>>({})`：
+     - 每收到一条 `sofa-events` 时，原地 `bucket.push(logEv)`（对**当前未在 `expandedNodeAddrs` 中展开**的后台节点，当 `bucket.length > 2000` 时裁剪保留最新 `2000` 条防长跑内存泄漏；展开时由 `NodeInlinePanel` 与服务端日志自动去重合并）；
+     - 通过 **`queueMicrotask`** 合并同一事件循环批次内的多条消息（**注意：使用 `queueMicrotask` 而非 `requestAnimationFrame`，既能合并同一 tick 突发帧并消除 `O(E^2)` 复制，又能保证 Vitest `await flushPromises()` 无需假定时器即可同步断言通过！**），且仅当变更节点处于 `expandedNodeAddrs` 中时才递增其版本号触发对应 `<NodeInlinePanel>` 增量读取！
 2. **既有测试零退化要点**：
+   - `RunDetailView.vue` 调用 `connectWS(props.runId, handleWSEvent)` 时不传 `topics`，保持请求 URL 精确为 `/api/v1/ws?run_id=<id>`，确保 `run-dag-ws.spec.ts` 原有断言 100% 通过；
    - 点击 `[data-node-addr="worker.plan"]` 卡片触发 `focus-node` 并首次将其加入 `expandedNodeAddrs`，立即展开 `<NodeInlinePanel>`；
    - 保留 `Run Outputs` 区域及 `Reveal Sensitive` / `Mask Sensitive` 按钮，确保 `run-dag-ws.spec.ts` 原有断言 100% 通过。
 3. **深链聚焦时机**：
@@ -44,3 +51,5 @@
 3. **初始 `?node=` 深链自动聚焦与活跃信标轮巡**：
    - 先调用 `navigateTo('/runs/run-42?node=merge.main')` 再挂载 `RunDetailView`，断言 `merge.main` 自动处于聚焦与展开态；
    - 点击副栏「轮巡运行中」按钮，断言焦点依次在多个 `RUNNING` 节点间切换且地址栏 `?node=` 实时同步。
+4. **顶栏全局 WebSocket `?topics=sofa.run.events` 过滤、防抖重扫与断线重连**：
+   - 挂载 `App.vue` 断言其 WebSocket URL 携带 `topics=sofa.run.events`，连续推送 10 条 `sofa.run.events` 在 `300ms` 窗口内仅触发 1 次合并后的 `/api/v1/decisions?status=PENDING` 查询；模拟非主动 `onclose` 验证指数退避自动重连。

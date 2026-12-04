@@ -80,11 +80,12 @@ export interface ForkRunResponse {
   - `deleteVar(name: string, scope: VarScope, opts?: { namespace?: string; runId?: string }): Promise<void>` -> `DELETE /api/v1/vars/${encodeURIComponent(name)}?...`
   - `forkRun(runId: string, payload: ForkRunPayload): Promise<ForkRunResponse>` -> `POST /api/v1/runs/${encodeURIComponent(runId)}/fork`
 
-### 3.2 `RunSideDrawer.vue` 交互与防坑细则
+### 3.2 `RunSideDrawer.vue` 交互、按需懒加载与防坑细则
 
-1. **双标签 `v-show` 保活（兼容既有测试铁律）**：
-   - 顶部标签切换按钮：`data-testid="drawer-tab-vars"`（默认激活）与 `data-testid="drawer-tab-outputs"`；
-   - 两个面板均使用 `v-show` 控制显隐，使 `Run Outputs` 内的 `Reveal Sensitive` / `Mask Sensitive` 按钮始终存在于 DOM 中，确保 `run-dag-ws.spec.ts` 原有测试无感全绿。
+1. **双标签 `v-show` 保活与首屏零额外请求铁律（防首屏抢占后端 I/O）**：
+   - 顶部标签切换按钮：`data-testid="drawer-tab-outputs"` 与 `data-testid="drawer-tab-vars"`；
+   - **首屏性能红线**：在 `RunDetailView.vue` 中挂载 `RunSideDrawer.vue` 时，默认收起抽屉（或默认激活无需额外网络请求的 **`Run Outputs`** 标签页），**严禁在进入 `/runs/:runId` 首屏 `onMounted` 时无条件立即请求 `GET /api/v1/runs/{run_id}/vars`**！仅当抽屉处于展开态且用户激活了 `Input Variables` 标签页（或在单独挂载 `RunSideDrawer` 组件测试且 `initialTab === 'vars'` 时）才首次调用 `getRunVars(runId)`，并在同一 `runId` 下缓存已加载列表直至用户点击还原/保存，确保打开 `/runs/:runId` 首屏仅发 **1 次** `GET /api/v1/runs/{run_id}`！
+   - 两个面板及抽屉主体使用 `v-show` 控制显隐，使 `Run Outputs` 内的 `Reveal Sensitive` / `Mask Sensitive` 按钮始终存在于 DOM 中，确保 `run-dag-ws.spec.ts` 原有测试无感全绿。
 2. **四类类型化控件与本地校验**：
    - `kind === 'bool'`：拨动开关按钮（`true` / `false`）；
    - `kind === 'number'`：`<input type="number" step="any" />`，提交前用 `Number(raw)` 校验 `Number.isFinite`，非法数值在抽屉顶部横幅提示而不发脏请求；
@@ -102,8 +103,9 @@ export interface ForkRunResponse {
 
 ## 4. 必测 TDD Red → Green 用例清单（`web/src/components/RunSideDrawer.spec.ts`）
 
-1. **类型化控件自动推导与双标签切换**：
-   - 喂入含 `string`、`number`、`bool`、`complex` 与 `sensitive` 变量的 `RunVariablesResponse` 以及 `Run Outputs`，断言四类控件正确渲染，切换至 `Run Outputs` 标签可正常触发 `toggle-sensitive`。
+1. **类型化控件自动推导、首屏按需懒加载与双标签切换**：
+   - 挂载 `RunDetailView` 首屏默认展示 `Run Outputs`（或收起抽屉），断言初始 `onMounted` **未发起 `GET /api/v1/runs/{id}/vars` 请求**；点击切换至 `Input Variables` 标签后才首次请求并缓存结果；
+   - 喂入含 `string`、`number`、`bool`、`complex` 与 `sensitive` 变量的 `RunVariablesResponse` 以及 `Run Outputs`，断言四类控件正确渲染，切换回 `Run Outputs` 标签可正常触发 `toggle-sensitive`。
 2. **敏感变量零线索遮盖与保存即焚红线验证**：
    - 断言初始 `is_set: true, sensitive: true` 的 `work_api_key` 仅渲染固定 `••••••••••••`，不含任何明文；
    - 点击 `data-testid="btn-edit-secret-work_api_key"` 输入 `"sk-new-secret-999"`，点临时眼睛验证可切换 `text`/`password`，再点击「保存变量集」；

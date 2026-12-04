@@ -8,9 +8,9 @@
    - 新增辅助函数 `replaceRunNodeQuery(runId: string, nodeAddr?: string): void`，通过 `window.history.replaceState` 无栈同步地址栏 `/runs/{run_id}?node={encodeURIComponent(nodeAddr)}`（当 `nodeAddr` 为空时清除 `?node=`），以及 `buildRunNodeShareUrl(runId: string, nodeAddr?: string): string` 生成完整可复制 URL。
 2. **新建零 DOM 依赖的纯计算模块 `web/src/lib/dagLayout.ts`**：
    - 输入 `NodeRunSummary[]`、已展开卡片集合 `expandedAddrs: ReadonlySet<string>` 与布尔开关 `unfoldSucceededGroups: boolean`；
-   - 输出确定性的节点坐标盒 `boxes`、三次贝塞尔有向边列表 `edges`、分层列参考框 `rankGuides`、画布世界宽高 `{ worldWidth, worldHeight }` 以及因果追光连通集合计算器 `computeCausalSubgraph`。
+   - 输出确定性的节点坐标盒 `boxes`、三次贝塞尔有向边列表 `edges`、分层列参考框 `rankGuides`、画布世界宽高 `{ worldWidth, worldHeight }`、拓扑结构签名辅助函数 `buildDagGeometryKey`（供画布在纯状态/轮次刷新时复用几何坐标免重排）以及因果追光连通集合计算器 `computeCausalSubgraph`。
 
-**前置依赖**：Stage 5（`055`；若 `067` 已在 `router.ts` 新增 `'workers'` 路由，必须在 `RouteName` 与 `parsePath` 中原样保留 `'workers'` 分支，严禁误删！）。
+**前置依赖**：`076a`（由 `076a` 保证后端 `GET /api/v1/runs/{run_id}` 在 `NodeRunSummary` 中真实返回 `depends_on` 与 `parent_dynamic_addr`；若 `067` 已在 `router.ts` 新增 `'workers'` 路由，必须在 `RouteName` 与 `parsePath` 中原样保留 `'workers'` 分支，严禁误删！）。
 
 ---
 
@@ -127,14 +127,21 @@ export function buildRunNodeShareUrl(runId: string, nodeAddr?: string): string
    - **列宽与横坐标**：对每列 `r`，若列内任意节点在 `expandedAddrs` 中且 `!isCompoundGroup`，该列宽 `rankW = CARD_EXPANDED_W (456)`，否则 `CARD_COLLAPSED_W (258)`；`rankX[0] = PADDING_LEFT`，`rankX[r] = rankX[r-1] + rankW[r-1] + RANK_GAP_X`；
    - **纵坐标居中与下推**：计算每列总高度 `colH = sum(cardH) + max(0, len - 1) * NODE_GAP_Y`，取 `maxColH = max(600, ...colHeights)`，`spineY = PADDING_TOP + maxColH / 2`，每列从 `y = spineY - colH / 2` 向下累加 `h + NODE_GAP_Y`，**保证同列与跨列任意两张卡片矩形框绝对零重叠**；
    - **三次贝塞尔边路径**：`sx = src.x + src.w`, `sy = src.y + PORT_OFFSET_Y`, `tx = dst.x`, `ty = dst.y + PORT_OFFSET_Y`, `dx = Math.max(48, (tx - sx) * 0.5)`，`path = \`M ${sx} ${sy} C ${sx + dx} ${sy}, ${tx - dx} ${ty}, ${tx} ${ty}\``。
-5. **因果追光连通子图纯函数**：
+5. **几何结构签名与因果追光连通子图纯函数**：
    ```ts
+   export function buildDagGeometryKey(
+     nodes: NodeRunSummary[],
+     expandedAddrs: ReadonlySet<string>,
+     unfoldSucceededGroups: boolean
+   ): string
+
    export function computeCausalSubgraph(
      nodes: DagLayoutNode[],
      focusId?: string
    ): { connectedNodeIds: Set<string>; connectedEdgeKeys: Set<string> }
    ```
-   - 若 `!focusId` 或未命中节点，返回两个空 `Set`；否则向上递归全部祖先、向下递归全部后代，收集途经的所有节点 ID 与 `${src}->${dst}` 边键。
+   - `buildDagGeometryKey` 仅提取决定节点几何坐标与复合折叠分组的结构特征（各节点的 `canonical_address`、`kind`、`parent_dynamic_addr`、排序后的 `depends_on`、是否在 `expandedAddrs` 中、以及动态子切片是否满足 `status === 'SUCCEEDED'` 折叠条件，外加 `unfoldSucceededGroups`），**忽略纯视觉字段（如 `current_epoch`、`work_branch`、`commit_sha`、`error_message` 或非折叠子切片在 `QUEUED_SLOT -> RUNNING -> WAITING_HUMAN -> FAILED` 间的状态切换）**，供 `077` `DagCanvas.vue` 在高频状态流中跳过 `O(V + E)` 坐标重排；
+   - `computeCausalSubgraph`：若 `!focusId` 或未命中节点，返回两个空 `Set`；否则向上递归全部祖先、向下递归全部后代，收集途经的所有节点 ID 与 `${src}->${dst}` 边键。
 
 ---
 

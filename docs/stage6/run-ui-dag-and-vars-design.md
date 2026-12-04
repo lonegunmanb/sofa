@@ -132,20 +132,22 @@
 
 ## 5. Stage 6 超小粒度保姆级微切片映射表（`072`–`079b`）
 
-为确保编码 Agent 在有限上下文内单次高成功率 TDD 交付，本规范严格按单一职责拆分为 **12 个微切片**（每片仅修改 2～6 个核心实现文件）：
+为确保编码 Agent 在有限上下文内单次高成功率 TDD 交付，并彻底根除首屏 `O(R × N)` Actor 扫描、双通道 WebSocket 流式洪泛、`O(E^2)` 逐 Token 拷贝及万行日志 DOM 卡死隐患，本规范严格按单一职责拆分为 **14 个微切片**（每片仅修改 2～6 个核心实现文件）：
 
 | 编号 | 蓝图文档 | 核心职责与边界 | 前置依赖 |
 | :--- | :--- | :--- | :--- |
 | **072** | [072-sofaplan-sofavars-exclusion-and-full-modules.md](./072-sofaplan-sofavars-exclusion-and-full-modules.md) | `.sofaplan` 打包排除全部 `*.sofavars*` 文件并完整打包 `modules/` 目录 | Stage 5（`055`） |
 | **073** | [073-planner-scan-variable-schemas.md](./073-planner-scan-variable-schemas.md) | `internal/planner.ScanVariableSchemas` 扫描顶层 `variable` 类型/说明/敏感元数据 | `072` |
 | **074** | [074-config-actor-tiered-input-vars-store.md](./074-config-actor-tiered-input-vars-store.md) | `ConfigActor` 独立 `vars_store_v1` 三级输入变量存储与敏感值只写保护 | Stage 5（`055`） |
-| **075** | [075-server-vars-and-run-fork-endpoints.md](./075-server-vars-and-run-fork-endpoints.md) | REST `/api/v1/vars`、`/api/v1/runs/{run_id}/vars`、`/fork` 重编译及 `068` 敏感变量日志脱敏联动 | `068`, `072`, `073`, `074` |
+| **075** | [075-server-vars-and-run-fork-endpoints.md](./075-server-vars-and-run-fork-endpoints.md) | REST `/api/v1/vars`、`/api/v1/runs/{run_id}/vars`（含 `PlanSHA256` 归档缓存）、`/fork` 重编译及 `068` 脱敏联动 | `068`, `072`, `073`, `074` |
 | **075b** | [075b-base-branch-anchor-and-seeded-run-clone.md](./075b-base-branch-anchor-and-seeded-run-clone.md) | `sofa/base` 防远端 GC 锚点分支与 `RunActor` / `NodeActor` 自包含 `SeededNodes` 上游克隆 | `056b`, `075` |
 | **075c** | [075c-hcl-block-override-merger-and-self-eval.md](./075c-hcl-block-override-merger-and-self-eval.md) | `internal/diverge`：节点 HCL 导出/动态块 `self.<attr>` 零明文逆向渲染、Terraform `merge`/`replace` 引擎 | `056`, `056b` |
 | **075d** | [075d-server-and-cli-diverge-workflow.md](./075d-server-and-cli-diverge-workflow.md) | REST `/nodes/{node_id}/hcl` 与 `/diverge`、`RunActor` 覆盖派发及 `sofa diverge` CLI | `061`, `068`, `075b`, `075c` |
-| **076** | [076-webui-router-deeplink-and-dag-layout-engine.md](./076-webui-router-deeplink-and-dag-layout-engine.md) | `router.ts` `?node=` 双向深链同步与 `dagLayout.ts` 防重叠分层布局/复合折叠纯函数 | Stage 5（`055`） |
-| **077** | [077-webui-dag-infinite-canvas-and-minimap.md](./077-webui-dag-infinite-canvas-and-minimap.md) | `DagCanvas.vue` 无极缩放平移画布、SVG 贝塞尔边、LOD、鹰眼图与因果追光 | `076` |
-| **078a** | [078a-webui-log-table-and-node-inline-panel.md](./078a-webui-log-table-and-node-inline-panel.md) | `LogTable.vue` 可调列宽日志表（替代过时 `071`）与 `NodeInlinePanel.vue` 图内三栏终端 | `077` |
-| **078b** | [078b-webui-run-workspace-and-beacons.md](./078b-webui-run-workspace-and-beacons.md) | `App.vue` 全宽工作台、`RunDetailView.vue` 顶栏/活跃信标/深链聚焦与 `NodeInlinePanel` 接入 | `077`, `078a` |
-| **079** | [079-webui-vars-outputs-drawer-and-fork-flow.md](./079-webui-vars-outputs-drawer-and-fork-flow.md) | `RunSideDrawer.vue` 右侧 `Input Variables | Run Outputs` 双标签抽屉、零线索遮盖与一键 `fork` 闭环 | `075`, `078b` |
+| **076a** | [076a-actor-dag-topology-and-state-cache.md](./076a-actor-dag-topology-and-state-cache.md) | `RunActor` 导出 `depends_on`/`parent_dynamic_addr`/`trap_decisions`、`daprhost` 单次读取状态缓存、`ListDecisions` 剪枝与无锁快照 | Stage 5（`055`） |
+| **076b** | [076b-server-ws-topic-filter-and-read-perf.md](./076b-server-ws-topic-filter-and-read-perf.md) | REST `/decisions` 活跃剪枝、`/nodes/{id}` 自包含决策卡与 `SessionRuntime` 缓存、`/logs?tail_lines=`、WS `?topics=` 防踢断与静态资源缓存压缩 | `076a` |
+| **076** | [076-webui-router-deeplink-and-dag-layout-engine.md](./076-webui-router-deeplink-and-dag-layout-engine.md) | `router.ts` `?node=` 双向深链同步与 `dagLayout.ts` 防重叠分层布局/几何签名纯函数 | `076a` |
+| **077** | [077-webui-dag-infinite-canvas-and-minimap.md](./077-webui-dag-infinite-canvas-and-minimap.md) | `DagCanvas.vue` 无极缩放平移画布、几何缓存解耦、合成器层呼吸动效、SVG 贝塞尔边、LOD、鹰眼图与因果追光 | `076` |
+| **078a** | [078a-webui-log-table-and-node-inline-panel.md](./078a-webui-log-table-and-node-inline-panel.md) | `LogTable.vue` 有界窗口化可调列宽日志表（替代过时 `071`）、`O(1)` 增量流聚合与零全表扫描 `NodeInlinePanel.vue` | `060d`, `076b`, `077` |
+| **078b** | [078b-webui-run-workspace-and-active-beacons.md](./078b-webui-run-workspace-and-active-beacons.md) | `App.vue` 话题过滤重连防抖、`RunDetailView.vue` `shallowRef`/微任务无拷贝分桶、顶栏/活跃信标/深链聚焦与 `NodeInlinePanel` 接入 | `076b`, `077`, `078a` |
+| **079** | [079-webui-vars-outputs-drawer-and-fork-flow.md](./079-webui-vars-outputs-drawer-and-fork-flow.md) | `RunSideDrawer.vue` 右侧按需懒加载 `Input Variables | Run Outputs` 双标签抽屉、零线索遮盖与一键 `fork` 闭环 | `075`, `078b` |
 | **079b** | [079b-webui-node-diverge-hcl-editor-modal.md](./079b-webui-node-diverge-hcl-editor-modal.md) | `NodeDivergeModal.vue` 懒加载 CodeMirror 6（`codemirror-lang-hcl` + CSS 变量双主题 + 自动补全）与血缘徽标 | `075d`, `078a`, `078b`, `079` |

@@ -17,9 +17,10 @@
 
 ---
 
-## 2. 涉及包与文件清单（严格限定 4 个文件）
+## 2. 涉及包与文件清单（严格限定 5 个前端文件）
 
-- `web/src/components/LogTable.vue`（新增）
+- `web/src/lib/logStream.ts`（在保留纯函数 `buildLogLines` 向后兼容的基础上，新增 `O(1)` 增量流式聚合器 `createLogStreamAccumulator`）
+- `web/src/components/LogTable.vue`（新增：含超长日志自动尾部窗口 / 视口虚拟切片渲染）
 - `web/src/components/LogTable.spec.ts`（新增）
 - `web/src/components/NodeInlinePanel.vue`（新增）
 - `web/src/components/NodeInlinePanel.spec.ts`（新增）
@@ -30,17 +31,28 @@
 
 ## 3. 保姆级实现细则与防坑约束
 
-1. **`LogTable.vue` Props 与列宽状态**：
+1. **`LogTable.vue` Props、列宽状态与有界 DOM 窗口化红线（严禁挂载数万个 `<tr>`）**：
    ```ts
-   defineProps<{
-     lines: FormattedLogLine[] // 复用 web/src/lib/logStream.ts 的 buildLogLines 输出类型
-   }>()
+   withDefaults(defineProps<{
+     lines: FormattedLogLine[] // 复用 web/src/lib/logStream.ts 输出类型
+     active?: boolean          // 所属 Tab 可见性；隐藏时暂停滚动测量
+     windowSize?: number       // 默认尾部窗口行数（默认 300）
+   }>(), {
+     active: true,
+     windowSize: 300
+   })
    ```
    - 初始列宽：`prefixWidth = ref(220)`、`toolWidth = ref(110)`；空状态渲染 `No log events yet.`；
-   - 拖拽时阻止事件冒泡，避免误触外层画布平移；`onUnmounted` 移除 `window` 上的 `pointermove` / `pointerup` 监听。
-2. **`NodeInlinePanel.vue` 请求代次围栏、看板对话刷新与 `<Teleport to="body">`**：
-   - 维护 `let loadGen = 0`，每次加载 `getNode` / `getNodeLogs` / `listDecisions` 前递增，返回时校验 `gen === loadGen`，`onUnmounted` 递增使在途请求失效；
-   - 当 `props.liveLogs` 新增 `kind === 'board_message' || kind === 'human_interjection'` 事件时，自动轻量重拉节点详情以实时刷出看板新消息；
+   - **有界 DOM 行数保护（防多轮 48 MB 日志与多卡并发 `v-show` 卡死浏览器）**：
+     - 当 `lines.length <= windowSize`（默认 `300`）时，直接渲染全部 `<tr>`（零额外包裹，100% 兼容既有中小规模测试断言）；
+     - 当 `lines.length > windowSize` 时，默认仅挂载最新尾部 `visibleCount`（初始 `windowSize = 300`）行 `<tr>`，并在 `<tbody>` 顶部渲染 1 行轻量控制横幅 `<tr><td colspan="3"><button data-testid="log-load-older">显示更早日志（已隐藏前 N 行）</button></td></tr>`（每次点击向前扩容 `500` 行或结合固定行高上下占位 `<tr class="virtual-spacer">` 仅挂载视口附近行），确保即使画布上同时展开 5 张并行卡片且切到其他 `v-show` 标签页，每张卡片常驻 DOM 节点数始终严格有界！
+     - 当打开「全屏终端」模态框时，卡片内底层 `<LogTable :active="false" />` 暂停自动滚动测量，避免同一节点双份表格同步重排；
+   - 拖拽列宽时阻止事件冒泡避免误触画布平移；`onUnmounted` 移除 `window` 上的 `pointermove` / `pointerup` 监听。
+2. **`NodeInlinePanel.vue` 零冗余扫描、增量日志合并与 `<Teleport to="body">`**：
+   - **严禁调用全 Run 扫描的 `listDecisions`（防 `K × N` Actor 风暴）**：依托 `076b` 自包含的 `GET /api/v1/runs/{run_id}/nodes/{node_id}`（`detail.decision_cards` 已完整包含 `worker` 与 `merge` 宿主决策卡，`detail.conversation` 已包含完整看板对话），挂载时**仅并发请求 `getNode` 与 `getNodeLogs(runId, nodeAddr, { tailLines: 500 })`**（若服务端返回 `truncated === true`，在日志顶部提供「加载全量归档日志」按钮按需拉取无截断流），**彻底移除 `listDecisions` 调用**！
+   - **增量流式行聚合（禁止逐 Token 从第 0 行全量重算）**：使用 `logStream.ts` 的 `createLogStreamAccumulator()` 维护历史基线与已消费的 `props.liveLogs` 游标——每次收到新的流式 LLM token delta 时，**仅对新增尾部事件做去重与当前未闭合行缓冲追加（均摊 `O(1)`）**，严禁在每个 token 上重建全量 `Set` 或对数千条历史消息重新 `split('\n')`；自动贴底滚动通过 `requestAnimationFrame` 合并为每帧最多 1 次（且用户手动上滚脱离底部 `> 32px` 时自动暂停抢滚动条）；
+   - 维护 `let loadGen = 0`，每次加载前递增，返回时校验 `gen === loadGen`，`onUnmounted` 递增使在途请求失效；
+   - 当新增 `kind === 'board_message' || kind === 'human_interjection'` 事件时，以 `150ms` 防抖轻量重拉单节点 `getNode`（**不调 `listDecisions`**）以实时刷出看板新消息；
    - **重要防坑**：因为外层 `DagCanvas.vue` 世界容器带有 `transform: translate(...) scale(...)`，任何 `position: fixed` 的全屏终端模态框**必须包裹在 `<Teleport to="body">` 内**，否则会错误地被限制在 `456 × 336` 卡片内部。
 
 ---
@@ -49,7 +61,8 @@
 
 1. **`web/src/components/LogTable.spec.ts`**：
    - 传入含 `prefix`、`toolName`（如 `bash`、`sofa_checkpoint`）与长 JSON `text` 的日志，断言渲染为 `table.log-table` 且每条日志对应一个 `tbody tr`，`toolName` 完整落在 `Tool` 单元格内；
+   - **超长日志 DOM 有界性测试**：传入 `2,000` 行 `FormattedLogLine[]`，断言初始渲染的 `tbody tr` 总数 `<= 301`（默认尾部 `300` 行 + 1 行 `log-load-older` 横幅），点击 `data-testid="log-load-older"` 后可按需展开更早行；
    - 模拟 `data-testid="log-col-resizer-tool"` 的 `pointerdown` -> `pointermove(+60px)` -> `pointerup`，断言对应 `<col>` 宽度增大且受 `>= 80px` 最小列宽保护。
 2. **`web/src/components/NodeInlinePanel.spec.ts`**：
-   - 挂载面板后验证拉取 `getNode`、`getNodeLogs`、`listDecisions`，按 `timeline_seq` 渲染看板对话流（`human_message`、`agent_reply`、内联 `DecisionCardItem`），并发切换/卸载时丢弃过期响应；
-   - 验证 `form.interject-form` 提交看板消息、`rerunNode` 携带 `clearConversation` 选项，以及点击「全屏终端」将模态框渲染至 `document.body`。
+   - 挂载面板后验证**仅请求 `getNode` 与 `getNodeLogs`（断言未发起 `/api/v1/decisions` 请求！）**，直接基于 `detail.conversation` 与 `detail.decision_cards` 按 `timeline_seq` 渲染看板对话流（`human_message`、`agent_reply`、内联 `DecisionCardItem`），并发切换/卸载时丢弃过期响应；
+   - 验证连续喂入 100 条流式 `assistant_message_delta` 时增量聚合器不重复解析历史基线日志，且 `form.interject-form` 提交看板消息、`rerunNode` 携带 `clearConversation` 选项、点击「全屏终端」将模态框渲染至 `document.body`。

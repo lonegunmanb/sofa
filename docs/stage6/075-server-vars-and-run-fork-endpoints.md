@@ -45,11 +45,10 @@ ResolveVarsForPlan(ctx context.Context, req *config.ResolveVarsForPlanReq) (*con
    - 若 `ErrInvalidKeyName` / `ErrInvalidScope` / `ErrInvalidVarValue` 返回 `400`；若 `ErrKindConflict` 返回 `409 Conflict`；成功返回 `200 OK` `{ "updated": [...] }`。
 3. **`DELETE /api/v1/vars/{name}?scope=...&namespace=...&run_id=...`**：
    - 调用 `Backend.DeleteVar`，返回 `200 OK` `{ "deleted": true|false }`。
-4. **`GET /api/v1/runs/{run_id}/vars`（合并表单视图）**：
-   - 先调 `Backend.GetRunState(ctx, runID)` 获取 `Namespace` 与 `PlanBlobKey`（不存在返回 `404`）；
-   - 从 `BlobStore` 下载 `PlanBlobKey` 至 `os.MkdirTemp` 并调用 `plan.LoadArchive` 解压（`defer os.RemoveAll`）；
-   - 调用 `planner.ScanVariableSchemas(ctx, loaded.ConfigDir)` 获取声明列表 `schemas`；
-   - 读取 `loaded.Plan.Context()["var"]`（该 Run 编译时固化的 `cty.ObjectVal`）以及 `Backend.ResolveVarsForPlan(ctx, &config.ResolveVarsForPlanReq{Namespace: runResp.Namespace, RunID: runID})`（仅取其 `SensitiveNames` 与 `SourceScopes`，**绝不把 `ResolveVarsForPlan` 中的敏感明文写入响应！**）；
+4. **`GET /api/v1/runs/{run_id}/vars`（合并表单视图 + 基于 `PlanSHA256` 的不可变包解析缓存）**：
+   - 先调 `Backend.GetRunState(ctx, runID)` 获取 `Namespace`、`PlanBlobKey` 与 `PlanSHA256`（不存在返回 `404`）；
+   - **性能红线（禁止每次 GET 重复从 S3/磁盘下载解压 `.sofaplan`）**：由于同一 `PlanSHA256` 对应的 `.sofaplan` 源码包与编译期 `Plan.Context()["var"]` **100% 只读不可变**，`Server` 必须在内存中维护按 `PlanSHA256`（若为空则退化为 `PlanBlobKey`）索引的有界只读缓存（如上限 `128` 个归档指纹，存 `[]planner.VariableSchema` 与编译期快照变量映射）；**仅在首次缓存未命中时**才从 `BlobStore` 下载 `PlanBlobKey` 至 `os.MkdirTemp`、调用 `plan.LoadArchive` 解压（`defer os.RemoveAll`）并执行 `planner.ScanVariableSchemas(ctx, loaded.ConfigDir)`，后续同一或派生同构 Run 的重复查询直接 `O(1)` 内存命中，彻底杜绝刷新页面触发 S3 下载与 ZIP 解压风暴！
+   - 结合缓存命中的 `(schemas, planSnapshotVars)` 以及 `Backend.ResolveVarsForPlan(ctx, &config.ResolveVarsForPlanReq{Namespace: runResp.Namespace, RunID: runID})`（仅取其 `SensitiveNames` 与 `SourceScopes`，**绝不把 `ResolveVarsForPlan` 中的敏感明文写入响应！**）；
    - 组装响应 `RunVariablesResponse`：
      ```go
      type RunVariableItemView struct {
@@ -128,3 +127,5 @@ ResolveVarsForPlan(ctx context.Context, req *config.ResolveVarsForPlanReq) (*con
    - 调用 `POST /api/v1/runs/run-1/fork` 传 `parallelism: 4, enable_opt: true, persist_scope: "namespace"`，断言返回 **HTTP `201`** 新 `run_id`，新 `.sofaplan` 内成功展开了 `module.opt["1"]`，原 `run-1` 的敏感 `api_key` 在未覆盖时自动保留生效，且原 `run-1` 独有的 Run-scoped 容器 `Secret` 未泄漏到新 `run_id`。
 3. **`TestSensitiveInputVariablesRedactedInWorkerDispatch`**：
    - 验证 `Plan.Context()["var"]` 中带 `SensitiveMark` 的敏感字符串值自动进入 `068` 脱敏词表，日志中打印该值时被替换为 `[redacted]`。
+4. **`TestGetRunVarsCachesImmutablePlanArchiveBySHA256`**：
+   - 包装计数 `BlobStore`，对同一 `run_id` 连续发起 3 次 `GET /api/v1/runs/{run_id}/vars`，断言底层 `BlobStore.Get(planBlobKey)` **仅执行 1 次**（后续请求直接命中 `PlanSHA256` 内存缓存，不重复下载与解压 `.sofaplan`）。

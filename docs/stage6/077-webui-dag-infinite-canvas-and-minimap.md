@@ -82,6 +82,9 @@ defineExpose({
    - 计算节点透明度样式类：
      - 若 `searchQuery` 非空且不匹配节点的 `id` / `label` / `kind` / `modulePrefix`，赋予 `.is-dimmed-search`（`opacity: 0.2`）；
      - 否则若 `pathSpotlight && focusedNodeAddr` 开启且该节点不在 `connectedNodeIds` 中：**当且仅当 `status !== 'RUNNING' && status !== 'WAITING_HUMAN' && status !== 'FAILED'` 时赋予 `.is-dimmed-spotlight`（`opacity: 0.35`）**；上述三种活跃/阻塞/失败状态节点永远保持 `opacity: 1`（挂载 `.is-hot-live`）。
+5. **高频状态流几何缓存解耦与合成器层动画红线（防卡顿必守！）**：
+   - **拓扑几何与实时状态分离**：严禁在每次 `props.nodes` 引用变化（例如 WebSocket 仅更新了某节点的 `current_epoch`、`work_branch`、`error_message` 或非折叠子切片在 `QUEUED_SLOT -> RUNNING -> FAILED` 间流转）时无条件重跑 `computeDagLayout`！必须先计算 `geometryKey = computed(() => buildDagGeometryKey(props.nodes, props.expandedNodeAddrs ?? emptySet, props.unfoldSucceededGroups))`，仅当 `geometryKey.value` 真正改变时才重新计算几何坐标盒 `boxes` 与贝塞尔 `path`；纯状态/轮次变化仅通过 `Map<string, NodeRunSummary>` 做 `O(N)` 视图状态投影；`computeCausalSubgraph` 同样仅依赖 `(baseGeometry, focusedNodeAddr, pathSpotlight)`；
+   - **禁止 `box-shadow` 模糊半径动画触发 60fps 全画布重绘**：`RUNNING` 节点的呼吸光环 `.node-running-glow` **严禁**在 `@keyframes` 中直接修改 `box-shadow` 半径（在 `scale()` 变换层内十余个并行运行节点会导致每帧大面积光栅化重绘）；必须改为在卡片伪元素 `.node-running-glow::after` 上设置固定静态 `box-shadow` 并**仅对 `opacity` 执行循环动画**（`will-change: opacity`，100% 走 GPU 合成器层，零主线程 Paint）。
 
 ---
 
@@ -97,3 +100,5 @@ defineExpose({
    - 聚焦 `source` 或某单路分支，断言无关的 `SUCCEEDED` / `PENDING` 卡片挂载 `.is-dimmed-spotlight`，但旁路的 `RUNNING`、`WAITING_HUMAN`、`FAILED` 卡片**不包含** `.is-dimmed-spotlight`。
 4. **`focusNode` 居中与鹰眼小地图拖拽瞬移**：
    - 调用 `wrapper.vm.focusNode('merge.main', false)`，断言 `panX`、`panY` 将该节点中心对齐到默认视口中心 `(480, 300)` 且 `zoom >= 0.78`；点击 `data-testid="dag-minimap"` 断言主画布 `panX`/`panY` 同步更新。
+5. **纯状态/轮次跳变跳过几何重排测试**：
+   - `vi.spyOn(dagLayout, 'computeDagLayout')`，挂载后更新某非折叠节点的 `status`（`QUEUED_SLOT -> RUNNING`）与 `current_epoch`（`1 -> 2`），断言卡片展示最新状态与 `e2`，且 `computeDagLayout` **未被重复调用**。
