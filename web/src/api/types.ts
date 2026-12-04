@@ -243,14 +243,13 @@ export interface BoardMessagePayload {
   wait_for_confirmation?: boolean
 }
 
-/** `POST /api/v1/runs/{run_id}/nodes/{node_id}/messages` response body. */
+/** `POST /api/v1/runs/{run_id}/nodes/{node_id}/messages` response body (`node.EnqueueInterjectionResp`). */
 export interface BoardMessageResponse {
-  interjection_id?: string
-  status?: string
-  epoch?: number
+  id: string
   wait_for_confirmation?: boolean
+  status?: string
   queued_count?: number
-  auto_resumed?: boolean
+  epoch?: number
 }
 
 export interface NodeDetailResponse {

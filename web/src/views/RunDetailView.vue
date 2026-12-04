@@ -241,7 +241,7 @@ const selectedNodeLiveLogs = computed(() => {
     <div class="card">
       <div class="row" style="justify-content: space-between; margin-bottom: 0.75rem">
         <h3 style="margin: 0">DAG Topology</h3>
-        <span class="muted">Click any node to inspect epoch checkpoints, diary, logs, and artifacts</span>
+        <span class="muted">Click any node to inspect board conversation, epoch checkpoints, logs, and artifacts</span>
       </div>
       <DagGraph
         :nodes="run?.nodes ?? []"

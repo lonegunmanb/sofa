@@ -303,26 +303,44 @@ func newInterjectCommand(opts Options) *cobra.Command {
 			}
 			// The enqueue response only carries FIFO queue state, so the node projection is
 			// re-read to surface the authoritative wake outcome (status/epoch/auto_resumed).
+			// This read is best-effort: a server that does not expose the projection must not
+			// turn a successful enqueue into a CLI failure.
 			var detail struct {
 				Status       node.NodeStatus `json:"status"`
 				CurrentEpoch uint64          `json:"current_epoch"`
 				ManualPaused bool            `json:"manual_paused"`
 			}
+			status := node.NodeStatus("")
+			epoch := resp.Epoch
+			autoResumed := false
+			projected := false
 			if err := client.doJSON(
 				command.Context(),
 				http.MethodGet,
 				fmt.Sprintf("/api/v1/runs/%s/nodes/%s", url.PathEscape(args[0]), url.PathEscape(args[1])),
 				nil,
 				&detail,
-			); err != nil {
-				return err
+			); err == nil {
+				projected = true
+				status = detail.Status
+				if detail.CurrentEpoch > 0 {
+					epoch = detail.CurrentEpoch
+				}
+				autoResumed = detail.Status == node.StatusQueuedSlot && !detail.ManualPaused
 			}
-			autoResumed := detail.Status == node.StatusQueuedSlot && !detail.ManualPaused
-			_, _ = fmt.Fprintf(
-				command.OutOrStdout(),
-				"Enqueued interjection %s (status=%s, epoch=%d, auto_resumed=%v)\n",
-				resp.ID, detail.Status, detail.CurrentEpoch, autoResumed,
-			)
+			if projected {
+				_, _ = fmt.Fprintf(
+					command.OutOrStdout(),
+					"Enqueued interjection %s (status=%s, epoch=%d, auto_resumed=%v)\n",
+					resp.ID, status, epoch, autoResumed,
+				)
+			} else {
+				_, _ = fmt.Fprintf(
+					command.OutOrStdout(),
+					"Enqueued interjection %s (queue_status=%s, epoch=%d)\n",
+					resp.ID, resp.Status, epoch,
+				)
+			}
 			return nil
 		},
 	}
