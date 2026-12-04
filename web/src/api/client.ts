@@ -281,6 +281,39 @@ export async function listDecisions(params?: {
   return data.decisions ?? []
 }
 
+/**
+ * Badge-only decision counter. The primary call asks the server to aggregate
+ * (`count_only=true`) so no card payload — and never a `widget_html` blob — is transferred just to
+ * render a number. A deployment that predates `count_only` is served by one compatibility call that
+ * omits widgets instead of downloading them.
+ */
+export async function getPendingDecisionCount(): Promise<number> {
+  let counted: number | null = null
+  let primaryError: unknown = null
+  try {
+    const data = await apiJSON<{ count?: unknown; decisions?: unknown }>(
+      '/api/v1/decisions?status=PENDING&count_only=true'
+    )
+    const count = Number(data?.count)
+    if (data?.count !== undefined && Number.isFinite(count)) {
+      counted = count
+    } else if (Array.isArray(data?.decisions)) {
+      // Older servers ignore `count_only` but still answer the filtered list.
+      counted = data.decisions.length
+    }
+  } catch (err) {
+    primaryError = err
+  }
+  if (counted !== null) return counted
+  if (primaryError instanceof ApiError && (primaryError.status === 401 || primaryError.status === 403)) {
+    throw primaryError
+  }
+  const fallback = await apiJSON<{ decisions?: unknown }>(
+    '/api/v1/decisions?status=PENDING&exclude_widgets=true'
+  )
+  return Array.isArray(fallback?.decisions) ? fallback.decisions.length : 0
+}
+
 export async function respondDecision(
   cardId: string,
   payload: RespondDecisionPayload
@@ -381,42 +414,108 @@ export function buildWSProtocols(token: string): string[] {
   return ['sofa.v1', `sofa.bearer.${base64UrlEncode(trimmed)}`]
 }
 
-export function connectWS(
-  runId: string | undefined,
-  callbacks: {
-    onEvent: (event: WSEvent) => void
-    onStatusChange?: (status: 'connecting' | 'open' | 'closed' | 'error') => void
-  }
-): WSConnectionHandle {
+export type WSStatus = 'connecting' | 'open' | 'closed' | 'error'
+
+export interface WSCallbacks {
+  onEvent: (event: WSEvent) => void
+  onStatusChange?: (status: WSStatus) => void
+}
+
+export interface ConnectWSOptions {
+  /**
+   * Server-side topic allow-list (`?topics=a,b`). Omitted keeps the legacy all-topic socket, which
+   * is what a run workspace needs for its `sofa-events` log deltas.
+   */
+  topics?: string[]
+  /** Defaults to `true`; an explicit `close()` always wins over this flag. */
+  autoReconnect?: boolean
+}
+
+const WS_RECONNECT_BACKOFF_MS = [500, 1000, 2000, 5000] as const
+
+export function buildWSUrl(runId: string | undefined, topics?: string[]): string {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
   const host = window.location.host || '127.0.0.1:8080'
-  const q = runId ? `?run_id=${encodeURIComponent(runId)}` : ''
-  const url = `${proto}//${host}/api/v1/ws${q}`
-  const protocols = buildWSProtocols(getApiToken())
+  const params: string[] = []
+  if (runId) {
+    params.push(`run_id=${encodeURIComponent(runId)}`)
+  }
+  const wanted = (topics ?? []).map((topic) => topic.trim()).filter(Boolean)
+  if (wanted.length) {
+    // Commas are percent-encoded so a topic name can never smuggle in a second topic.
+    params.push(`topics=${encodeURIComponent(wanted.join(','))}`)
+  }
+  return `${proto}//${host}/api/v1/ws${params.length ? `?${params.join('&')}` : ''}`
+}
 
-  callbacks.onStatusChange?.('connecting')
-  const ws = new WebSocket(url, protocols)
+export function connectWS(
+  runId: string | undefined,
+  handler: WSCallbacks | ((event: WSEvent) => void),
+  opts: ConnectWSOptions = {}
+): WSConnectionHandle {
+  const callbacks: WSCallbacks = typeof handler === 'function' ? { onEvent: handler } : handler
+  const autoReconnect = opts.autoReconnect !== false
+  let attempts = 0
+  let closedByUser = false
+  let retryTimer: ReturnType<typeof setTimeout> | null = null
+  let socket: WebSocket | null = null
 
-  ws.onopen = () => {
-    callbacks.onStatusChange?.('open')
+  function clearRetryTimer() {
+    if (retryTimer === null) return
+    clearTimeout(retryTimer)
+    retryTimer = null
   }
-  ws.onerror = () => {
-    callbacks.onStatusChange?.('error')
+
+  function scheduleReconnect() {
+    if (closedByUser || !autoReconnect) return
+    clearRetryTimer()
+    const delay = WS_RECONNECT_BACKOFF_MS[Math.min(attempts, WS_RECONNECT_BACKOFF_MS.length - 1)]
+    attempts += 1
+    retryTimer = setTimeout(() => {
+      retryTimer = null
+      if (closedByUser) return
+      open()
+    }, delay)
   }
-  ws.onclose = () => {
-    callbacks.onStatusChange?.('closed')
-  }
-  ws.onmessage = (msg: MessageEvent) => {
-    try {
-      const parsed = JSON.parse(String(msg.data)) as WSEvent
-      callbacks.onEvent(parsed)
-    } catch {
-      // ignore non-JSON frame
+
+  function open() {
+    callbacks.onStatusChange?.('connecting')
+    const ws = new WebSocket(buildWSUrl(runId, opts.topics), buildWSProtocols(getApiToken()))
+    socket = ws
+    ws.onopen = () => {
+      attempts = 0
+      callbacks.onStatusChange?.('open')
+    }
+    // A failed handshake always ends in `close`, so only that handler arms the retry timer.
+    ws.onerror = () => {
+      callbacks.onStatusChange?.('error')
+    }
+    ws.onclose = () => {
+      if (socket === ws) socket = null
+      callbacks.onStatusChange?.('closed')
+      scheduleReconnect()
+    }
+    ws.onmessage = (msg: MessageEvent) => {
+      try {
+        callbacks.onEvent(JSON.parse(String(msg.data)) as WSEvent)
+      } catch {
+        // ignore non-JSON frame
+      }
     }
   }
 
+  open()
+
   return {
     close: () => {
+      closedByUser = true
+      clearRetryTimer()
+      const ws = socket
+      socket = null
+      if (!ws) return
+      ws.onclose = null
+      ws.onerror = null
+      ws.onmessage = null
       try {
         ws.close()
       } catch {

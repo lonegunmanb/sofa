@@ -11,22 +11,37 @@ import {
 import type { RunStatus, RunSummary } from '../api/types'
 import { navigateTo } from '../router'
 
+const RUN_EVENT_TOPICS = ['sofa.run.events']
+// A plan fan-out emits a burst of run transitions; one list refresh per burst keeps the table live
+// without issuing an HTTP request per frame.
+const REFRESH_DEBOUNCE_MS = 300
+
 const runs = ref<RunSummary[]>([])
 const loading = ref(false)
 const errorMessage = ref('')
 const statusFilter = ref<RunStatus | ''>('')
 const namespaceFilter = ref('')
+const openActionMenu = ref('')
 
 let wsHandle: WSConnectionHandle | null = null
+let refreshTimer: ReturnType<typeof setTimeout> | null = null
+
+function clearRefreshTimer() {
+  if (refreshTimer === null) return
+  clearTimeout(refreshTimer)
+  refreshTimer = null
+}
 
 async function loadRuns() {
+  clearRefreshTimer()
   loading.value = true
   errorMessage.value = ''
   try {
-    runs.value = await listRuns({
+    const loaded = await listRuns({
       namespace: namespaceFilter.value,
       status: statusFilter.value
     })
+    runs.value = Array.isArray(loaded) ? loaded : []
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Failed to list runs'
   } finally {
@@ -34,23 +49,35 @@ async function loadRuns() {
   }
 }
 
+function scheduleLoadRuns() {
+  if (refreshTimer !== null) return
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null
+    void loadRuns()
+  }, REFRESH_DEBOUNCE_MS)
+}
+
 onMounted(() => {
   void loadRuns()
-  wsHandle = connectWS(undefined, {
-    onEvent: (ev) => {
+  wsHandle = connectWS(
+    undefined,
+    (ev) => {
       if (ev.topic === 'sofa.run.events') {
-        void loadRuns()
+        scheduleLoadRuns()
       }
-    }
-  })
+    },
+    { topics: RUN_EVENT_TOPICS }
+  )
 })
 
 onUnmounted(() => {
+  clearRefreshTimer()
   wsHandle?.close()
   wsHandle = null
 })
 
 async function quickAction(runId: string, action: 'planned' | 'immediate' | 'resume' | 'delete') {
+  openActionMenu.value = ''
   errorMessage.value = ''
   try {
     if (action === 'planned' || action === 'immediate') {
@@ -64,6 +91,20 @@ async function quickAction(runId: string, action: 'planned' | 'immediate' | 'res
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Action failed'
   }
+}
+
+function toggleActionMenu(runId: string) {
+  openActionMenu.value = openActionMenu.value === runId ? '' : runId
+}
+
+function inspect(runId: string) {
+  openActionMenu.value = ''
+  navigateTo(`/runs/${encodeURIComponent(runId)}`)
+}
+
+function compactTime(value: string | undefined): string {
+  if (!value) return ''
+  return value.replace('T', ' ').replace(/(\.\d+)?Z?$/, '').slice(0, 16)
 }
 </script>
 
@@ -97,40 +138,81 @@ async function quickAction(runId: string, action: 'planned' | 'immediate' | 'res
       <div v-if="runs.length === 0 && !loading" class="muted">
         No workflow runs found. Submit one with <code>sofa apply</code>.
       </div>
-      <table v-else>
-        <thead>
-          <tr>
-            <th>Run ID</th>
-            <th>Namespace</th>
-            <th>Status</th>
-            <th>Updated</th>
-            <th>Actions</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-for="r in runs" :key="r.run_id">
-            <td class="mono">
-              <a :href="`/runs/${encodeURIComponent(r.run_id)}`" @click.prevent="navigateTo(`/runs/${encodeURIComponent(r.run_id)}`)">
-                {{ r.run_id }}
-              </a>
-            </td>
-            <td><span class="badge">{{ r.namespace }}</span></td>
-            <td><span class="badge" :class="`status-${r.status}`">{{ r.status }}</span></td>
-            <td class="mono muted">{{ r.updated_at }}</td>
-            <td>
-              <div class="row">
-                <button type="button" class="primary" @click="navigateTo(`/runs/${encodeURIComponent(r.run_id)}`)">
-                  Inspect
-                </button>
-                <button type="button" class="warn" @click="quickAction(r.run_id, 'planned')">Pause</button>
-                <button type="button" class="danger" @click="quickAction(r.run_id, 'immediate')">Immediate</button>
-                <button type="button" @click="quickAction(r.run_id, 'resume')">Resume</button>
-                <button type="button" class="danger" @click="quickAction(r.run_id, 'delete')">Delete</button>
-              </div>
-            </td>
-          </tr>
-        </tbody>
-      </table>
+      <div v-else class="table-scroll-wrap">
+        <table class="runs-table">
+          <thead>
+            <tr>
+              <th>Run ID</th>
+              <th>Namespace</th>
+              <th>Status</th>
+              <th>Updated</th>
+              <th>Actions</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in runs" :key="r.run_id">
+              <td class="mono run-id-cell">
+                <a
+                  :href="`/runs/${encodeURIComponent(r.run_id)}`"
+                  @click.prevent="inspect(r.run_id)"
+                >
+                  {{ r.run_id }}
+                </a>
+              </td>
+              <td class="namespace-cell"><span class="badge">{{ r.namespace }}</span></td>
+              <td class="status-cell">
+                <span class="badge" :class="`status-${r.status}`">{{ r.status }}</span>
+              </td>
+              <td class="mono muted updated-cell">{{ compactTime(r.updated_at) }}</td>
+              <td class="actions-cell">
+                <div class="row">
+                  <button type="button" class="primary" @click="inspect(r.run_id)">
+                    Inspect
+                  </button>
+                  <button type="button" class="warn" @click="quickAction(r.run_id, 'planned')">
+                    Pause
+                  </button>
+                  <button type="button" class="danger" @click="quickAction(r.run_id, 'immediate')">
+                    Immediate
+                  </button>
+                  <button type="button" @click="quickAction(r.run_id, 'resume')">Resume</button>
+                  <button type="button" class="danger" @click="quickAction(r.run_id, 'delete')">
+                    Delete
+                  </button>
+                </div>
+              </td>
+              <td class="row-menu-cell">
+                <div class="row-menu">
+                  <button
+                    type="button"
+                    class="row-menu-toggle"
+                    data-testid="run-row-menu-toggle"
+                    @click="toggleActionMenu(r.run_id)"
+                  >
+                    更多 ▾
+                  </button>
+                  <div
+                    v-if="openActionMenu === r.run_id"
+                    class="row-menu-list"
+                    data-testid="run-row-menu"
+                  >
+                    <button type="button" class="warn" @click="quickAction(r.run_id, 'planned')">
+                      Pause (Planned)
+                    </button>
+                    <button type="button" class="danger" @click="quickAction(r.run_id, 'immediate')">
+                      Pause (Immediate)
+                    </button>
+                    <button type="button" @click="quickAction(r.run_id, 'resume')">Resume</button>
+                    <button type="button" class="danger" @click="quickAction(r.run_id, 'delete')">
+                      Delete
+                    </button>
+                  </div>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
   </section>
 </template>
@@ -145,5 +227,98 @@ async function quickAction(runId: string, action: 'planned' | 'immediate' | 'res
 .error-banner {
   border-color: var(--danger);
   color: #fca5a5;
+}
+
+/* Narrow-viewport-only affordances stay out of the desktop table. */
+.row-menu-cell {
+  display: none;
+}
+
+.row-menu {
+  position: relative;
+}
+
+.row-menu-list {
+  position: absolute;
+  right: 0;
+  top: 100%;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.5rem;
+  min-width: 11rem;
+  background: var(--bg-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+@media (max-width: 767px) {
+  .runs-table thead {
+    display: none;
+  }
+
+  .runs-table,
+  .runs-table tbody,
+  .runs-table tr,
+  .runs-table td {
+    display: block;
+    width: 100%;
+  }
+
+  .runs-table tr {
+    display: grid;
+    grid-template-columns: 1fr auto;
+    gap: 0.35rem 0.75rem;
+    padding: 0.75rem;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    background: var(--bg-1);
+    margin-bottom: 0.6rem;
+  }
+
+  .runs-table td {
+    border: none;
+    padding: 0;
+    min-width: 0;
+  }
+
+  .runs-table .run-id-cell {
+    grid-column: 1 / 2;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-weight: 600;
+  }
+
+  .runs-table .status-cell {
+    grid-column: 2 / 3;
+    justify-self: end;
+  }
+
+  .runs-table .namespace-cell {
+    grid-column: 1 / 2;
+  }
+
+  .runs-table .updated-cell {
+    grid-column: 2 / 3;
+    justify-self: end;
+    font-size: 0.75rem;
+  }
+
+  .runs-table .actions-cell {
+    grid-column: 1 / 2;
+  }
+
+  /* Only Inspect stays primary on a phone; secondary verbs move into 更多 ▾. */
+  .runs-table .actions-cell button:not(.primary) {
+    display: none;
+  }
+
+  .runs-table .row-menu-cell {
+    display: block;
+    grid-column: 2 / 3;
+    justify-self: end;
+  }
 }
 </style>
