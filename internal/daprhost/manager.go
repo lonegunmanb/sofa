@@ -19,7 +19,6 @@ import (
 
 	pb "github.com/dapr/dapr/pkg/proto/runtime/v1"
 	"github.com/dapr/go-sdk/actor"
-	actorstate "github.com/dapr/go-sdk/actor/state"
 	daprclient "github.com/dapr/go-sdk/client"
 )
 
@@ -29,11 +28,7 @@ func NewActorStateManager(actorType, actorID string, client daprclient.Client) a
 	if client == nil {
 		return nil
 	}
-	return actorstate.NewActorStateManagerContext(
-		actorType,
-		actorID,
-		actorstate.NewDaprStateAsyncProvider(client),
-	)
+	return newCachedStateManager(actorType, actorID, client)
 }
 
 const (

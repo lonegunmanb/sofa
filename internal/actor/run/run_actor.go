@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/dapr/go-sdk/actor"
@@ -45,6 +46,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
+	"golang.org/x/sync/errgroup"
 )
 
 const runStateKey = "run_actor_v1"
@@ -113,15 +115,18 @@ type fallbackCancelMerge struct {
 }
 
 type nodeStateRecord struct {
-	Address           string          `json:"address"`
-	CanonicalAddress  string          `json:"canonical_address"`
-	Kind              string          `json:"kind"`
-	ModulePath        string          `json:"module_path,omitempty"`
-	ParentDynamicAddr string          `json:"parent_dynamic_addr,omitempty"`
-	DynamicKey        string          `json:"dynamic_key,omitempty"`
-	Status            node.NodeStatus `json:"status"`
-	CurrentEpoch      uint64          `json:"current_epoch"`
-	MergeEpoch        uint64          `json:"merge_epoch,omitempty"`
+	Address           string `json:"address"`
+	CanonicalAddress  string `json:"canonical_address"`
+	Kind              string `json:"kind"`
+	ModulePath        string `json:"module_path,omitempty"`
+	ParentDynamicAddr string `json:"parent_dynamic_addr,omitempty"`
+	DynamicKey        string `json:"dynamic_key,omitempty"`
+	// DependsOn is the canonical, sorted, deduplicated edge list this node consumes. It is
+	// computed once at seed/expansion time from the plan dependencies and never mutated again.
+	DependsOn    []string        `json:"depends_on,omitempty"`
+	Status       node.NodeStatus `json:"status"`
+	CurrentEpoch uint64          `json:"current_epoch"`
+	MergeEpoch   uint64          `json:"merge_epoch,omitempty"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource string                       `json:"based_source,omitempty"`
 	BaseSHA     string                       `json:"base_sha,omitempty"`
@@ -231,6 +236,10 @@ type RunActor struct {
 	cachedArchive *plan.LoadedArchive
 	reconciling   bool
 	reconcileWake bool
+	// lastSnapshot is the immutable, fully detached projection of the last durable state.
+	// GetRunState serves it without taking mu, so a slow Reconcile (a merge upstream resolution,
+	// a dispatch) can never stall a state read. It is only ever replaced, never mutated.
+	lastSnapshot atomic.Pointer[GetRunStateResp]
 }
 
 var _ actor.ReminderCallee = (*RunActor)(nil)
@@ -419,6 +428,8 @@ func (a *RunActor) loadStateLocked(ctx context.Context) (persistedRunState, bool
 	if st.TrapPollReminders == nil {
 		st.TrapPollReminders = make(map[string]time.Time)
 	}
+	// Refresh the detached projection so lock-free readers see the freshly loaded state.
+	a.lastSnapshot.Store(buildRunStateRespLocked(&st))
 	return st, true, nil
 }
 
@@ -522,6 +533,8 @@ func (a *RunActor) saveStateLocked(ctx context.Context, st persistedRunState) er
 	if err := sm.Save(ctx); err != nil {
 		return fmt.Errorf("run: save state: %w", err)
 	}
+	// The state is durable: publish the new detached projection for lock-free state reads.
+	a.lastSnapshot.Store(buildRunStateRespLocked(&st))
 	return nil
 }
 
@@ -848,6 +861,60 @@ func (a *RunActor) resolvePlanSources(
 	return out, refs, nil
 }
 
+// dagEdgeKinds lists the only plan kinds that form DAG vertices. Every other kind (sources,
+// sandboxes, harnesses, model providers, tools, MCP servers, actions, traps) is a declarative
+// resource resolved at plan time, so it can never be an upstream edge of the exported topology.
+var dagEdgeKinds = map[string]struct{}{
+	"worker":            {},
+	"dynamic_worker":    {},
+	"serialized_worker": {},
+	"merge":             {},
+	"module":            {},
+	"preserve":          {},
+}
+
+// dependsOnForPlanNode derives the canonical, sorted, deduplicated upstream edge list of a single
+// plan node. plan.NodeSpec.Dependencies holds addresses local to p, so each dependency is
+// re-canonicalized with the prefix of the plan that declares it; child module plans always carry
+// their module host address as the prefix.
+func dependsOnForPlanNode(p *plan.Plan, n plan.NodeSpec, modulePrefix string) []string {
+	if p == nil {
+		return nil
+	}
+	// An empty Dependencies list must still reach the module-root injection below: a child-module
+	// root with no in-module upstream is entered through its module host exactly like one whose
+	// dependencies were all filtered out for being non-DAG resources.
+	local := make(map[string]plan.NodeSpec, len(p.Nodes()))
+	for _, candidate := range p.Nodes() {
+		local[candidate.Address] = candidate
+	}
+	self := canonicalForNode(n, modulePrefix)
+	edges := make([]string, 0, len(n.Dependencies))
+	for _, dep := range n.Dependencies {
+		depNode, ok := local[dep]
+		if !ok {
+			continue
+		}
+		if _, isVertex := dagEdgeKinds[depNode.Kind]; !isVertex {
+			continue
+		}
+		canon := canonicalForNode(depNode, modulePrefix)
+		if canon == self {
+			continue
+		}
+		edges = append(edges, canon)
+	}
+	if len(edges) == 0 {
+		if modulePrefix == "" {
+			return nil
+		}
+		// A child-module node with no in-module upstream is entered through its module host.
+		return []string{modulePrefix}
+	}
+	slices.Sort(edges)
+	return slices.Compact(edges)
+}
+
 func seedPlanNodesRecursive(st *persistedRunState, p *plan.Plan, modulePrefix string) {
 	if p == nil {
 		return
@@ -866,6 +933,7 @@ func seedPlanNodesRecursive(st *persistedRunState, p *plan.Plan, modulePrefix st
 					CanonicalAddress: canon,
 					Kind:             n.Kind,
 					ModulePath:       modulePrefix,
+					DependsOn:        dependsOnForPlanNode(p, n, modulePrefix),
 					Status:           node.StatusPending,
 					CurrentEpoch:     epoch,
 					MergeEpoch:       1,
@@ -1607,7 +1675,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 		canon := canonicalForNode(n, modulePrefix)
 		switch n.Kind {
 		case "worker":
-			rec := ensureNodeRecord(st, n, modulePrefix)
+			rec := ensureNodeRecord(st, currentPlan, n, modulePrefix)
 			if rec.Status != node.StatusPending {
 				continue
 			}
@@ -1632,7 +1700,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			res.mutated = true
 
 		case "dynamic_worker":
-			rec := ensureNodeRecord(st, n, modulePrefix)
+			rec := ensureNodeRecord(st, currentPlan, n, modulePrefix)
 			if !areLocalDepsSucceeded(st, nodeByLocal, modulePrefix, n.Dependencies) {
 				continue
 			}
@@ -1665,6 +1733,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 							ModulePath:        modulePrefix,
 							ParentDynamicAddr: canon,
 							DynamicKey:        k,
+							DependsOn:         []string{canon},
 							Status:            node.StatusPending,
 							CurrentEpoch:      1,
 						}
@@ -1765,7 +1834,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			}
 
 		case "serialized_worker":
-			rec := ensureNodeRecord(st, n, modulePrefix)
+			rec := ensureNodeRecord(st, currentPlan, n, modulePrefix)
 			if !areLocalDepsSucceeded(st, nodeByLocal, modulePrefix, n.Dependencies) {
 				continue
 			}
@@ -1808,11 +1877,17 @@ func (a *RunActor) reconcilePlanScopeLocked(
 					rec.InitialBaseSHA = pinnedSHA
 				}
 				keys := make([]string, 0, len(ev.Workers))
-				for _, item := range ev.Workers {
+				for idx, item := range ev.Workers {
 					k := item.Name
 					keys = append(keys, k)
 					instCanon := dynamicInstanceCanon(canon, k)
 					if _, ok := st.Nodes[instCanon]; !ok {
+						// A rolling chain is a strict line: slice 0 is entered from the
+						// coordinator, every later slice from its immediate predecessor.
+						dependsOn := []string{canon}
+						if idx > 0 {
+							dependsOn = []string{dynamicInstanceCanon(canon, keys[idx-1])}
+						}
 						st.Nodes[instCanon] = &nodeStateRecord{
 							Address:           fmt.Sprintf("%s[%s]", n.Address, k),
 							CanonicalAddress:  instCanon,
@@ -1820,6 +1895,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 							ModulePath:        modulePrefix,
 							ParentDynamicAddr: canon,
 							DynamicKey:        k,
+							DependsOn:         dependsOn,
 							Status:            node.StatusPending,
 							CurrentEpoch:      1,
 							MergeEpoch:        1,
@@ -1950,7 +2026,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			// suspended from planAfterStepDispatchesLocked instead.
 
 		case "merge":
-			rec := ensureNodeRecord(st, n, modulePrefix)
+			rec := ensureNodeRecord(st, currentPlan, n, modulePrefix)
 			if rec.Status == node.StatusSucceeded || rec.Status == node.StatusFailed {
 				continue
 			}
@@ -1962,7 +2038,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			if n.Module == nil || n.Module.Plan == nil {
 				continue
 			}
-			rec := ensureNodeRecord(st, n, modulePrefix)
+			rec := ensureNodeRecord(st, currentPlan, n, modulePrefix)
 			if rec.Status == node.StatusSucceeded {
 				continue
 			}
@@ -4401,6 +4477,13 @@ func (a *RunActor) cleanupWorkerBundles(ctx context.Context, runID string) {
 
 // GetRunState returns the authoritative state snapshot of the RunActor.
 func (a *RunActor) GetRunState(ctx context.Context, _ *GetRunStateReq) (*GetRunStateResp, error) {
+	// Fast path: serve the last published projection without taking the actor mutex, so a
+	// reconcile that is parked on a git or Dapr call can never stall a state read. The snapshot
+	// is always handed out as a deep copy, so a caller can never corrupt it.
+	if snap := a.lastSnapshot.Load(); snap != nil {
+		return cloneGetRunStateResp(snap), nil
+	}
+
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
@@ -4411,28 +4494,38 @@ func (a *RunActor) GetRunState(ctx context.Context, _ *GetRunStateReq) (*GetRunS
 	if !exists {
 		return &GetRunStateResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
+	resp := buildRunStateRespLocked(&st)
+	a.lastSnapshot.Store(resp)
+	return cloneGetRunStateResp(resp), nil
+}
 
+// buildRunStateRespLocked projects the persisted state into a fresh, fully detached
+// GetRunStateResp. Every exported map and slice is copied, so the published snapshot never aliases
+// the actor state and no caller can observe (or cause) a mutation of it.
+func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 	nodes := make([]NodeRunSummary, 0, len(st.Nodes))
 	for _, rec := range st.Nodes {
 		nodes = append(nodes, NodeRunSummary{
-			Address:          rec.Address,
-			CanonicalAddress: rec.CanonicalAddress,
-			Kind:             rec.Kind,
-			ModulePath:       rec.ModulePath,
-			Status:           rec.Status,
-			CurrentEpoch:     rec.CurrentEpoch,
-			WorkBranch:       rec.WorkBranch,
-			CommitSHA:        rec.CommitSHA,
-			Artifacts:        slices.Clone(rec.Artifacts),
-			DynamicKeys:      slices.Clone(rec.DynamicKeys),
-			AfterSteps:       slices.Clone(rec.AfterSteps),
-			ErrorMessage:     rec.ErrorMessage,
-			InitialRepoURL:   rec.InitialRepoURL,
-			InitialRef:       rec.InitialRef,
-			InitialBaseSHA:   rec.InitialBaseSHA,
+			Address:           rec.Address,
+			CanonicalAddress:  rec.CanonicalAddress,
+			Kind:              rec.Kind,
+			ModulePath:        rec.ModulePath,
+			Status:            rec.Status,
+			CurrentEpoch:      rec.CurrentEpoch,
+			WorkBranch:        rec.WorkBranch,
+			CommitSHA:         rec.CommitSHA,
+			Artifacts:         slices.Clone(rec.Artifacts),
+			DynamicKeys:       slices.Clone(rec.DynamicKeys),
+			AfterSteps:        slices.Clone(rec.AfterSteps),
+			ErrorMessage:      rec.ErrorMessage,
+			InitialRepoURL:    rec.InitialRepoURL,
+			InitialRef:        rec.InitialRef,
+			InitialBaseSHA:    rec.InitialBaseSHA,
+			DependsOn:         slices.Clone(rec.DependsOn),
+			ParentDynamicAddr: rec.ParentDynamicAddr,
 		})
 	}
-	attachSerializedSlices(&st, nodes)
+	attachSerializedSlices(st, nodes)
 	sort.Slice(nodes, func(i, j int) bool {
 		return nodes[i].CanonicalAddress < nodes[j].CanonicalAddress
 	})
@@ -4463,21 +4556,108 @@ func (a *RunActor) GetRunState(ctx context.Context, _ *GetRunStateReq) (*GetRunS
 	})
 
 	return &GetRunStateResp{
-		RunID:        st.RunID,
-		Namespace:    st.Namespace,
-		Status:       st.Status,
-		ManualPaused: st.ManualPaused,
-		PlanBlobKey:  st.PlanBlobKey,
-		PlanSHA256:   st.PlanSHA256,
-		ErrorMessage: st.ErrorMessage,
-		Nodes:        nodes,
-		Outputs:      maps.Clone(st.Outputs),
-		Sources:      sources,
-		Preserves:    preserves,
-		Ledger:       st.Ledger,
-		CreatedAt:    st.CreatedAt,
-		UpdatedAt:    st.UpdatedAt,
-	}, nil
+		RunID:         st.RunID,
+		Namespace:     st.Namespace,
+		Status:        st.Status,
+		ManualPaused:  st.ManualPaused,
+		PlanBlobKey:   st.PlanBlobKey,
+		PlanSHA256:    st.PlanSHA256,
+		ErrorMessage:  st.ErrorMessage,
+		Nodes:         nodes,
+		Outputs:       cloneEvaluatedOutputs(st.Outputs),
+		Sources:       sources,
+		Preserves:     preserves,
+		Ledger:        cloneLedgerSnapshot(st.Ledger),
+		CreatedAt:     st.CreatedAt,
+		UpdatedAt:     st.UpdatedAt,
+		TrapDecisions: cloneDecisionCards(st.TrapDecisions),
+	}
+}
+
+// cloneGetRunStateResp deep-copies a published projection before handing it to a caller.
+func cloneGetRunStateResp(in *GetRunStateResp) *GetRunStateResp {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.Nodes = make([]NodeRunSummary, len(in.Nodes))
+	for i, n := range in.Nodes {
+		n.Artifacts = slices.Clone(n.Artifacts)
+		n.DynamicKeys = slices.Clone(n.DynamicKeys)
+		n.AfterSteps = slices.Clone(n.AfterSteps)
+		n.DependsOn = slices.Clone(n.DependsOn)
+		n.WorkBranches = slices.Clone(n.WorkBranches)
+		n.Slices = slices.Clone(n.Slices)
+		out.Nodes[i] = n
+	}
+	out.Outputs = cloneEvaluatedOutputs(in.Outputs)
+	out.Sources = slices.Clone(in.Sources)
+	out.Preserves = slices.Clone(in.Preserves)
+	out.Ledger = cloneLedgerSnapshot(in.Ledger)
+	out.TrapDecisions = cloneDecisionCards(in.TrapDecisions)
+	return &out
+}
+
+func cloneEvaluatedOutputs(in map[string]EvaluatedOutput) map[string]EvaluatedOutput {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]EvaluatedOutput, len(in))
+	for k, v := range in {
+		v.TypeJSON = slices.Clone(v.TypeJSON)
+		v.ValueJSON = slices.Clone(v.ValueJSON)
+		v.SensitivePaths = cloneWirePathSteps(v.SensitivePaths)
+		out[k] = v
+	}
+	return out
+}
+
+func cloneWirePathSteps(in [][]WirePathStep) [][]WirePathStep {
+	if in == nil {
+		return nil
+	}
+	out := make([][]WirePathStep, len(in))
+	for i, steps := range in {
+		cloned := make([]WirePathStep, len(steps))
+		for j, step := range steps {
+			if step.Attribute != nil {
+				attr := *step.Attribute
+				cloned[j].Attribute = &attr
+			}
+			if step.Index != nil {
+				cloned[j].Index = &WireIndex{
+					Type:  slices.Clone(step.Index.Type),
+					Value: slices.Clone(step.Index.Value),
+				}
+			}
+		}
+		out[i] = cloned
+	}
+	return out
+}
+
+func cloneLedgerSnapshot(in git.LedgerSnapshot) git.LedgerSnapshot {
+	return git.LedgerSnapshot{
+		ProtectedSources: slices.Clone(in.ProtectedSources),
+		Entries:          slices.Clone(in.Entries),
+	}
+}
+
+// cloneDecisionCards deep-copies decision cards so neither the snapshot nor the persisted state
+// behind it can be mutated through a listing result.
+func cloneDecisionCards(in []node.DecisionCard) []node.DecisionCard {
+	if in == nil {
+		return nil
+	}
+	out := make([]node.DecisionCard, len(in))
+	for i, c := range in {
+		c.Options = slices.Clone(c.Options)
+		c.TrapOptions = slices.Clone(c.TrapOptions)
+		c.ArtifactIDs = slices.Clone(c.ArtifactIDs)
+		c.Artifacts = slices.Clone(c.Artifacts)
+		out[i] = c
+	}
+	return out
 }
 
 // ListDecisions collects DecisionCards across all Run worker nodes. A request scoped to one
@@ -4494,38 +4674,95 @@ func (a *RunActor) ListDecisions(ctx context.Context, req *ListDecisionsReq) (*L
 		return &ListDecisionsResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
 
+	runID := st.RunID
+	// Merge hosts own no NodeActor, so their trap human cards live in the Run state. Clone them
+	// before releasing the lock: the fan-out below must never touch actor state.
+	trapCards := cloneDecisionCards(st.TrapDecisions)
+
 	if req != nil && req.NodeAddr != "" {
-		scoped := make([]node.DecisionCard, 0, len(st.TrapDecisions))
-		for _, card := range st.TrapDecisions {
+		scoped := make([]node.DecisionCard, 0, len(trapCards))
+		for _, card := range trapCards {
 			if card.NodeAddr == req.NodeAddr {
 				scoped = append(scoped, card)
 			}
 		}
-		return &ListDecisionsResp{RunID: st.RunID, Decisions: scoped}, nil
+		return &ListDecisionsResp{RunID: runID, Decisions: scoped}, nil
 	}
 
-	var workerAddrs []string
+	// A PENDING listing only cares about the hosts that can still own an undecided card, so the
+	// fan-out is bounded by the number of parked gates instead of the number of run nodes.
+	prunePending := req != nil && req.Status == node.DecisionStatusPending
+	workerAddrs := make([]string, 0, len(st.Nodes))
 	for canon, rec := range st.Nodes {
-		if rec.Kind == "worker" {
-			workerAddrs = append(workerAddrs, canon)
+		if !decisionHostKind(rec.Kind) {
+			continue
 		}
+		if prunePending && !workerCanOwnPendingDecision(rec.Status) {
+			continue
+		}
+		workerAddrs = append(workerAddrs, canon)
 	}
 	sort.Strings(workerAddrs)
 
-	var cards []node.DecisionCard
-	for _, addr := range workerAddrs {
-		ns, err := a.opts.NodeController.GetNodeState(ctx, st.RunID, addr)
-		if err != nil || ns == nil {
-			continue
-		}
-		cards = append(cards, ns.DecisionCards...)
+	// Read every candidate NodeActor state with a bounded fan-out into an index-addressed slice,
+	// so the result order never depends on completion order. Per contracts/list-decisions.md the
+	// first RPC failure aborts the listing: a partial fan-out would silently drop an arbitrary
+	// subset of cards and look like a successful, complete answer. A nil response is not a failure
+	// (Dapr materializes a never-dispatched virtual actor as empty state), so it contributes no
+	// cards rather than an error.
+	perNode := make([][]node.DecisionCard, len(workerAddrs))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(decisionsFanOutLimit)
+	for i, addr := range workerAddrs {
+		g.Go(func() error {
+			ns, gErr := a.opts.NodeController.GetNodeState(gctx, runID, addr)
+			if gErr != nil {
+				return fmt.Errorf("run: list decisions: node state %s: %w", addr, gErr)
+			}
+			if ns == nil {
+				return nil
+			}
+			perNode[i] = ns.DecisionCards
+			return nil
+		})
 	}
-	// Merge hosts own no NodeActor, so their trap human cards live in the Run state.
-	cards = append(cards, st.TrapDecisions...)
+	if gErr := g.Wait(); gErr != nil {
+		return nil, gErr
+	}
+
+	cards := make([]node.DecisionCard, 0, len(trapCards))
+	for _, nodeCards := range perNode {
+		cards = append(cards, nodeCards...)
+	}
+	cards = append(cards, trapCards...)
+	sort.Slice(cards, func(i, j int) bool {
+		if cards[i].NodeAddr != cards[j].NodeAddr {
+			return cards[i].NodeAddr < cards[j].NodeAddr
+		}
+		return cards[i].CardID < cards[j].CardID
+	})
 	return &ListDecisionsResp{
-		RunID:     st.RunID,
+		RunID:     runID,
 		Decisions: cards,
 	}, nil
+}
+
+// decisionsFanOutLimit caps how many NodeActor decision reads are in flight at once.
+const decisionsFanOutLimit = 8
+
+// decisionHostKind reports whether a node record of this kind can own decision cards that are not
+// part of the run state. Expanded dynamic/serialized instances are recorded as `worker` with a
+// ParentDynamicAddr, and both coordinator kinds park their own gate when a slice is waiting
+// (dynamic_worker mirrors any waiting instance; a parked serialized_worker slice parks the chain),
+// so all three kinds are candidate hosts per contracts/list-decisions.md.
+func decisionHostKind(kind string) bool {
+	return kind == "worker" || kind == "dynamic_worker" || kind == "serialized_worker"
+}
+
+// workerCanOwnPendingDecision reports whether a worker in this status can still own an undecided
+// card. Every other status leaves the worker with nothing to answer for the current epoch.
+func workerCanOwnPendingDecision(status node.NodeStatus) bool {
+	return status == node.StatusWaitingHuman || status == node.StatusPaused
 }
 
 func (a *RunActor) ensureArchiveLoadedNoLockHint(_ *persistedRunState) (*plan.LoadedArchive, error) {
@@ -5356,7 +5593,7 @@ func serializedChainQuiescent(st *persistedRunState, rec *nodeStateRecord) bool 
 	return true
 }
 
-func ensureNodeRecord(st *persistedRunState, n plan.NodeSpec, modulePrefix string) *nodeStateRecord {
+func ensureNodeRecord(st *persistedRunState, p *plan.Plan, n plan.NodeSpec, modulePrefix string) *nodeStateRecord {
 	canon := canonicalForNode(n, modulePrefix)
 	if rec, ok := st.Nodes[canon]; ok {
 		return rec
@@ -5370,6 +5607,7 @@ func ensureNodeRecord(st *persistedRunState, n plan.NodeSpec, modulePrefix strin
 		CanonicalAddress: canon,
 		Kind:             n.Kind,
 		ModulePath:       modulePrefix,
+		DependsOn:        dependsOnForPlanNode(p, n, modulePrefix),
 		Status:           node.StatusPending,
 		CurrentEpoch:     epoch,
 		MergeEpoch:       1,

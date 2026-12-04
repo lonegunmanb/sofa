@@ -197,7 +197,9 @@ func (a *ConfigActor) DeleteEntry(ctx context.Context, req *DeleteEntryReq) (*De
 	return &DeleteEntryResp{Deleted: true}, nil
 }
 
-// DeleteRunScope deletes all Run-scoped Env and Secret entries belonging to RunID.
+// DeleteRunScope deletes all Run-scoped Env, Secret and Input Variable entries belonging to RunID.
+// The Env/Secret store and the variables store live under different state keys, so both are loaded
+// and cleaned here; only stores that actually changed are saved.
 func (a *ConfigActor) DeleteRunScope(ctx context.Context, req *DeleteRunScopeReq) (*DeleteRunScopeResp, error) {
 	if req == nil {
 		return nil, errors.New("config: delete run scope request is nil")
@@ -214,15 +216,34 @@ func (a *ConfigActor) DeleteRunScope(ctx context.Context, req *DeleteRunScopeReq
 	if err != nil {
 		return nil, err
 	}
-
-	bucket, exists := store.Runs[runID]
-	if !exists {
-		return &DeleteRunScopeResp{DeletedCount: 0}, nil
-	}
-	count := len(bucket.Items)
-	delete(store.Runs, runID)
-	if err := a.saveStore(ctx, store); err != nil {
+	varsStore, err := a.loadVarsStore(ctx)
+	if err != nil {
 		return nil, err
+	}
+
+	count := 0
+	envChanged := false
+	if bucket, exists := store.Runs[runID]; exists {
+		count += len(bucket.Items)
+		delete(store.Runs, runID)
+		envChanged = true
+	}
+	varsChanged := false
+	if bucket, exists := varsStore.Runs[runID]; exists {
+		count += len(bucket)
+		delete(varsStore.Runs, runID)
+		varsChanged = true
+	}
+
+	if envChanged {
+		if err := a.saveStore(ctx, store); err != nil {
+			return nil, err
+		}
+	}
+	if varsChanged {
+		if err := a.saveVarsStore(ctx, varsStore); err != nil {
+			return nil, err
+		}
 	}
 	return &DeleteRunScopeResp{DeletedCount: count}, nil
 }
@@ -557,13 +578,17 @@ func kindLabel(isSecret bool) string {
 // ClientStub provides a type-safe Dapr Actor client wrapper over ConfigActor("global")
 // populated via daprclient.Client.ImplActorClientStub.
 type ClientStub struct {
-	actorID        string
-	UpsertEntries  func(context.Context, *UpsertEntriesReq) (*UpsertEntriesResp, error)
-	DeleteEntry    func(context.Context, *DeleteEntryReq) (*DeleteEntryResp, error)
-	DeleteRunScope func(context.Context, *DeleteRunScopeReq) (*DeleteRunScopeResp, error)
-	ListMetadata   func(context.Context, *ListMetadataReq) (*ListMetadataResp, error)
-	PreflightCheck func(context.Context, *PreflightCheckReq) (*PreflightCheckResp, error)
-	ResolveForNode func(context.Context, *ResolveForNodeReq) (*ResolveForNodeResp, error)
+	actorID            string
+	UpsertEntries      func(context.Context, *UpsertEntriesReq) (*UpsertEntriesResp, error)
+	DeleteEntry        func(context.Context, *DeleteEntryReq) (*DeleteEntryResp, error)
+	DeleteRunScope     func(context.Context, *DeleteRunScopeReq) (*DeleteRunScopeResp, error)
+	ListMetadata       func(context.Context, *ListMetadataReq) (*ListMetadataResp, error)
+	PreflightCheck     func(context.Context, *PreflightCheckReq) (*PreflightCheckResp, error)
+	ResolveForNode     func(context.Context, *ResolveForNodeReq) (*ResolveForNodeResp, error)
+	UpsertVars         func(context.Context, *UpsertVarsReq) (*UpsertVarsResp, error)
+	DeleteVar          func(context.Context, *DeleteVarReq) (*DeleteVarResp, error)
+	ListVars           func(context.Context, *ListVarsReq) (*ListVarsResp, error)
+	ResolveVarsForPlan func(context.Context, *ResolveVarsForPlanReq) (*ResolveVarsForPlanResp, error)
 }
 
 // Type implements actor.Client.
