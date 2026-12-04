@@ -624,6 +624,10 @@ func (e *PodmanEngine) Port(ctx context.Context, containerName string, container
 // When RequireCleanTree is true, it snapshots pre-gatekeeper workspace state (preserving
 // pre-existing uncommitted Worker edits) and rejects + restores any additions, deletions,
 // or mutations introduced by the gatekeeper.
+//
+// When ExistingContainerName is set every gatekeeper execs into the shared epoch container instead;
+// that path never judges the workspace, because the runner anchors and restores the epoch workspace
+// around each command itself.
 func (e *PodmanEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec, gatekeepers []workerspec.GatekeeperConfig) (*GatekeeperFailure, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -785,6 +789,13 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 // execGatekeeper executes one gatekeeper inside the already-running shared node container, so the
 // gate reuses the epoch toolchain cache instead of paying for a fresh container. Container
 // nesting, when enabled, is inherited from the node container's sidecar.
+//
+// The workspace clean-tree policy is deliberately not enforced here. The epoch container has exactly
+// one writable workspace mount that healthy toolchains fill with caches and build output, so the
+// runner - not the engine - owns container-mode workspace hygiene: it anchors the pre-command
+// worktree, restores it host-side after every command and reports the reverted paths as a warning.
+// Enforcing RequireCleanTree here would consume a gatekeeper rework budget for a node that only wrote
+// its own workspace. Exit-code, timeout and execution failures stay fatal.
 func (e *PodmanEngine) execGatekeeper(ctx context.Context, spec GatekeeperRunSpec, containerName string, gk workerspec.GatekeeperConfig) (failure *GatekeeperFailure, err error) {
 	if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
 		return nil, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)
@@ -794,21 +805,7 @@ func (e *PodmanEngine) execGatekeeper(ctx context.Context, spec GatekeeperRunSpe
 		return nil, fmt.Errorf("gatekeeper %q timeout %q must be a positive duration", gk.Name, gk.Timeout)
 	}
 
-	ga := e.gitAdapter()
 	cmd := RelocateBundleCommandArgs(gk.Command, spec.BundleDir, spec.HostWorkspaceDir)
-
-	var snap *workspaceSnapshot
-	if gk.RequireCleanTree {
-		snap, err = captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
-		if err != nil {
-			return nil, fmt.Errorf("snapshot pre-gatekeeper workspace for %q: %w", gk.Name, err)
-		}
-		defer func() {
-			if snap != nil {
-				snap.cleanup()
-			}
-		}()
-	}
 
 	gkCtx, cancel := context.WithTimeout(ctx, timeout)
 	result, execErr := e.Exec(gkCtx, containerName, gk.WorkingDir, cmd, nil, nil)
@@ -816,34 +813,19 @@ func (e *PodmanEngine) execGatekeeper(ctx context.Context, spec GatekeeperRunSpe
 	cancel()
 
 	if ctx.Err() != nil {
-		if snap != nil {
-			_, _ = snap.reconcileAndRestore(context.Background(), ga)
-		}
 		return nil, ctx.Err()
 	}
 	if execErr != nil && !timedOut {
-		if snap != nil {
-			_, _ = snap.reconcileAndRestore(ctx, ga)
-		}
 		return nil, fmt.Errorf("run gatekeeper %q: %w", gk.Name, execErr)
 	}
 
-	var dirtyFiles []string
-	if snap != nil {
-		dirtyFiles, err = snap.reconcileAndRestore(ctx, ga)
-		if err != nil {
-			return nil, fmt.Errorf("verify/restore clean worktree after gatekeeper %q: %w", gk.Name, err)
-		}
-	}
-
-	if timedOut || result.ExitCode != gk.ExpectExitCode || len(dirtyFiles) > 0 {
+	if timedOut || result.ExitCode != gk.ExpectExitCode {
 		return &GatekeeperFailure{
 			Name:             gk.Name,
 			Command:          slices.Clone(cmd),
 			ExitCode:         result.ExitCode,
 			ExpectedExitCode: gk.ExpectExitCode,
 			TimedOut:         timedOut,
-			DirtyFiles:       dirtyFiles,
 			Stdout:           result.Stdout,
 			Stderr:           result.Stderr,
 		}, nil

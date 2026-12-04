@@ -436,6 +436,173 @@ func (a *CLIAdapter) StatusPaths(ctx context.Context, workspaceDir string) ([]Ch
 	return parseStatusPorcelainZ([]byte(stdout))
 }
 
+// CommitQCBoundary materializes the current worktree of workspaceDir as a local commit tagged with
+// the QC round, so the host owns a deterministic `git reset --hard` target for the exact pre-round
+// state, including uncommitted Work changes.
+//
+// The commit is local bookkeeping only. The returned QCBoundary carries both the anchor and the
+// pre-round HEAD: the matching restore rewinds the branch pointer back to the pre-round HEAD, so the
+// synthetic boundary commit is unreachable and can never reach the remote checkpoint branch or the
+// squashed work branch.
+//
+// A clean worktree produces no commit and returns the current HEAD SHA as its own anchor. Ignored
+// paths are never swept into the commit: `git add -A` honors .gitignore and is never forced.
+func (a *CLIAdapter) CommitQCBoundary(ctx context.Context, workspaceDir string, round int) (QCBoundary, error) {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return QCBoundary{}, errors.New("workspace directory is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	preHead, err := a.HeadSHA(ctx, workspaceDir)
+	if err != nil {
+		return QCBoundary{}, fmt.Errorf("git qc boundary commit: %w", err)
+	}
+	changed, err := a.StatusPaths(ctx, workspaceDir)
+	if err != nil {
+		return QCBoundary{}, fmt.Errorf("git qc boundary commit: %w", err)
+	}
+	if len(changed) == 0 {
+		return QCBoundary{Anchor: preHead, PreHead: preHead}, nil
+	}
+	if _, _, _, addErr := a.runGit(ctx, workspaceDir, nil, nil, "add", "-A"); addErr != nil {
+		return QCBoundary{}, fmt.Errorf("git qc boundary commit: stage worktree: %w", addErr)
+	}
+	// Deterministic -c identity overrides keep the boundary commit working on hosts without any
+	// global Git identity configured, and --no-verify skips user hooks.
+	args := []string{
+		"-c", "user.name=sofa-worker",
+		"-c", "user.email=sofa-worker@sofa.local",
+		"-c", "commit.gpgsign=false",
+		"commit", "--no-verify", "-m", fmt.Sprintf("sofa qc boundary round %d", round),
+	}
+	if _, _, _, commitErr := a.runGit(ctx, workspaceDir, nil, nil, args...); commitErr != nil {
+		return QCBoundary{}, fmt.Errorf("git qc boundary commit: commit worktree: %w", commitErr)
+	}
+	anchor, headErr := a.HeadSHA(ctx, workspaceDir)
+	if headErr != nil {
+		return QCBoundary{}, fmt.Errorf("git qc boundary commit: %w", headErr)
+	}
+	return QCBoundary{Anchor: anchor, PreHead: preHead, Synthetic: true}, nil
+}
+
+// RestoreWorkspaceToCommit reverts tracked edits and removes untracked non-ignored paths in
+// workspaceDir down to boundary.Anchor, returning the sorted, de-duplicated workspace-relative paths
+// that were reverted. When the boundary is a synthetic commit the restore then rewinds the branch
+// pointer back to boundary.PreHead, leaving the pre-round worktree (including uncommitted Work
+// changes) in the index and the boundary commit unreachable.
+//
+// Ignored-cache preservation is part of the contract: the clean step is `git clean -fd` only, never
+// `-x`/`-X`, and the reported status is collected without --ignored, so `.gitignore`d build and test
+// caches written by QC tooling survive the restore.
+//
+// The restore is verified rather than assumed: `git clean -fd` deliberately skips an untracked nested
+// repository, so any path that survives the restore is reported as a failure instead of being listed
+// as reverted.
+func (a *CLIAdapter) RestoreWorkspaceToCommit(ctx context.Context, workspaceDir string, boundary QCBoundary) ([]string, error) {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return nil, errors.New("workspace directory is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !IsValidCommitSHA(boundary.Anchor) {
+		return nil, fmt.Errorf("git qc workspace restore: %w: %q", ErrInvalidBaseSHA, boundary.Anchor)
+	}
+	// Report the paths the window changed before the reset erases them. Filenames are used verbatim:
+	// Git filenames may legitimately begin or end with a space, so any trimming would merge or alter
+	// distinct path identities.
+	restored, err := a.qcRevertedPaths(ctx, workspaceDir, boundary.Anchor)
+	if err != nil {
+		return nil, err
+	}
+	if _, _, _, resetErr := a.runGit(ctx, workspaceDir, nil, nil, "reset", "--hard", boundary.Anchor); resetErr != nil {
+		return nil, fmt.Errorf("git qc workspace restore: reset --hard %s: %w", boundary.Anchor, resetErr)
+	}
+	if _, _, _, cleanErr := a.runGit(ctx, workspaceDir, nil, nil, "clean", "-fd"); cleanErr != nil {
+		return nil, fmt.Errorf("git qc workspace restore: clean: %w", cleanErr)
+	}
+	leftovers, err := a.StatusPaths(ctx, workspaceDir)
+	if err != nil {
+		return nil, fmt.Errorf("git qc workspace restore: verify: %w", err)
+	}
+	if len(leftovers) > 0 {
+		return nil, fmt.Errorf("git qc workspace restore: %d workspace path(s) survived the reset --hard + clean -fd: %s",
+			len(leftovers), strings.Join(changedPathNames(leftovers), ", "))
+	}
+	// Keep the synthetic anchor out of the published ancestry. The soft rewind preserves the index
+	// and worktree, so the pre-round Work state - including its untracked files - is what the next
+	// checkpoint publishes.
+	if boundary.Synthetic {
+		if !IsValidCommitSHA(boundary.PreHead) {
+			return nil, fmt.Errorf("git qc workspace restore: pre-round head: %w: %q", ErrInvalidBaseSHA, boundary.PreHead)
+		}
+		if _, _, _, rewindErr := a.runGit(ctx, workspaceDir, nil, nil, "reset", "--soft", boundary.PreHead); rewindErr != nil {
+			return nil, fmt.Errorf("git qc workspace restore: reset --soft %s: %w", boundary.PreHead, rewindErr)
+		}
+		head, headErr := a.HeadSHA(ctx, workspaceDir)
+		if headErr != nil {
+			return nil, fmt.Errorf("git qc workspace restore: %w", headErr)
+		}
+		if head != boundary.PreHead {
+			return nil, fmt.Errorf("git qc workspace restore: head %s did not rewind to the pre-round head %s", head, boundary.PreHead)
+		}
+	}
+	sort.Strings(restored)
+	return restored, nil
+}
+
+// qcRevertedPaths lists the workspace-relative paths one audited window changed: the dirty worktree
+// entries plus, when the window itself committed, everything that differs from the boundary anchor.
+func (a *CLIAdapter) qcRevertedPaths(ctx context.Context, workspaceDir, anchor string) ([]string, error) {
+	changed, err := a.StatusPaths(ctx, workspaceDir)
+	if err != nil {
+		return nil, fmt.Errorf("git qc workspace restore: %w", err)
+	}
+	seen := make(map[string]struct{}, len(changed))
+	restored := make([]string, 0, len(changed))
+	add := func(path string) {
+		if path == "" {
+			return
+		}
+		if _, dup := seen[path]; dup {
+			return
+		}
+		seen[path] = struct{}{}
+		restored = append(restored, path)
+	}
+	for _, item := range changed {
+		add(item.Path)
+		add(item.OldPath)
+	}
+	head, headErr := a.HeadSHA(ctx, workspaceDir)
+	if headErr != nil {
+		return nil, fmt.Errorf("git qc workspace restore: %w", headErr)
+	}
+	if !strings.EqualFold(head, anchor) {
+		stdout, _, _, diffErr := a.runGit(ctx, workspaceDir, nil, nil,
+			"-c", "core.quotepath=false", "diff", "--name-only", "-z", anchor, head)
+		if diffErr != nil {
+			return nil, fmt.Errorf("git qc workspace restore: diff %s..%s: %w", anchor, head, diffErr)
+		}
+		for _, path := range parseNulSeparatedPaths(stdout) {
+			add(path)
+		}
+	}
+	sort.Strings(restored)
+	return restored, nil
+}
+
+// changedPathNames renders the path identities of status entries without altering their bytes.
+func changedPathNames(entries []ChangedPath) []string {
+	names := make([]string, 0, len(entries))
+	for _, item := range entries {
+		names = append(names, item.Path)
+	}
+	sort.Strings(names)
+	return names
+}
+
 // RevertPaths restores unauthorized tracked paths to HEAD and safely removes unauthorized
 // newly staged or untracked files inside workspaceDir while preserving all other changes.
 func (a *CLIAdapter) RevertPaths(ctx context.Context, workspaceDir string, paths []string) error {

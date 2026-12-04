@@ -78,6 +78,79 @@ type fakeGitAdapter struct {
 	// resetHardErrsByBase fails ResetHardClean for a repo whose base name matches, simulating a
 	// work workspace whose .git was destroyed by a privileged inner container.
 	resetHardErrsByBase map[string]error
+
+	// Container QC restore surface (issue-15). The boundary commit and the restore target are
+	// recorded on their own fields so the `statusDirs` assertions keep seeing only the calls the
+	// production verdict path makes.
+	qcBoundaryCalls []qcBoundaryCall
+	qcRestoreCalls  []qcRestoreCall
+	qcRestorePaths  []string
+	qcBoundaryErr   error
+	qcRestoreErr    error
+}
+
+// qcBoundaryCall records one CommitQCBoundary invocation.
+type qcBoundaryCall struct {
+	workspaceDir string
+	round        int
+	headSHA      string
+}
+
+// qcRestoreCall records one RestoreWorkspaceToCommit invocation.
+type qcRestoreCall struct {
+	workspaceDir string
+	commitSHA    string
+}
+
+// CommitQCBoundary models the pre-QC reset anchor: it returns the current head SHA without
+// consuming the scripted checkpoint queue, because the production adapter only creates a commit
+// when the worktree is dirty.
+func (f *fakeGitAdapter) CommitQCBoundary(_ context.Context, workspaceDir string, round int) (git.QCBoundary, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.qcBoundaryErr != nil {
+		return git.QCBoundary{}, f.qcBoundaryErr
+	}
+	f.qcBoundaryCalls = append(f.qcBoundaryCalls, qcBoundaryCall{workspaceDir: workspaceDir, round: round, headSHA: f.headSHA})
+	return git.QCBoundary{Anchor: f.headSHA, PreHead: f.headSHA}, nil
+}
+
+// RestoreWorkspaceToCommit records the restore target and models the real reset: only scripted
+// paths that are actually present in the workspace are reported and removed, so a window that wrote
+// nothing keeps its silent restore.
+func (f *fakeGitAdapter) RestoreWorkspaceToCommit(_ context.Context, workspaceDir string, boundary git.QCBoundary) ([]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.qcRestoreCalls = append(f.qcRestoreCalls, qcRestoreCall{workspaceDir: workspaceDir, commitSHA: boundary.Anchor})
+	if f.qcRestoreErr != nil {
+		return nil, f.qcRestoreErr
+	}
+	var restored []string
+	for _, rel := range f.qcRestorePaths {
+		target := filepath.Join(workspaceDir, filepath.FromSlash(rel))
+		if _, statErr := os.Stat(target); statErr != nil {
+			continue
+		}
+		if rmErr := os.Remove(target); rmErr != nil {
+			return nil, rmErr
+		}
+		restored = append(restored, rel)
+	}
+	return restored, nil
+}
+
+// qcBoundarySnapshot returns the recorded boundary commits under the adapter lock.
+func (f *fakeGitAdapter) qcBoundarySnapshot() []qcBoundaryCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]qcBoundaryCall(nil), f.qcBoundaryCalls...)
+}
+
+// qcRestoreSnapshot returns the recorded restore calls under the adapter lock.
+func (f *fakeGitAdapter) qcRestoreSnapshot() []qcRestoreCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]qcRestoreCall(nil), f.qcRestoreCalls...)
 }
 
 // dirPair records an operation between two workspace directories.
