@@ -46,24 +46,22 @@ type HostInfo struct {
 	Warnings []string
 }
 
-// defaultHostReader reads the real host through the standard library, syscalls, and PATH.
-type defaultHostReader struct{}
-
 func (defaultHostReader) NumCPU() int { return runtime.NumCPU() }
 
 func (defaultHostReader) Hostname() (string, error) { return os.Hostname() }
 
-func (defaultHostReader) VirtualMemory(ctx context.Context) (uint64, error) {
-	return readVirtualMemory(ctx)
-}
-
-func (defaultHostReader) CPUModel(ctx context.Context) (string, error) {
-	return readCPUModel(ctx)
-}
-
 func (defaultHostReader) LookPath(file string) (string, bool) {
 	path, err := exec.LookPath(file)
 	return path, err == nil
+}
+
+// ctxErr reports a canceled or expired caller context before any host read, preserving the
+// pre-gopsutil behavior where an already-canceled context never probed the host.
+func ctxErr(ctx context.Context, op string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("sysinfo: %s: %w", op, err)
+	}
+	return nil
 }
 
 // Probe collects host capacity and the built-in node attribute dictionary. A failing
