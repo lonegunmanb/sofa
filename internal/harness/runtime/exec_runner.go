@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os/exec"
 	"path"
 	"path/filepath"
@@ -305,7 +306,9 @@ func (r *ExecContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string
 	if pluginNet != "tcp" || r.hostPort <= 0 {
 		return pluginNet, pluginAddr, nil
 	}
-	if strings.TrimSpace(pluginAddr) != containerPluginTCPAddr() {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(pluginAddr))
+	_, expectedPort, _ := net.SplitHostPort(containerPluginTCPAddr())
+	if err != nil || port != expectedPort || (host != "127.0.0.1" && host != "::" && host != "") {
 		return pluginNet, pluginAddr, nil
 	}
 	return "tcp", "127.0.0.1:" + strconv.Itoa(r.hostPort), nil
