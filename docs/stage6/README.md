@@ -69,6 +69,7 @@
 | **058** | [058-wontonsched-constraints-and-scoring.md](./058-wontonsched-constraints-and-scoring.md) | `internal/third_party/wontonsched`（MPL-2.0）：`CPUSet`、约束/偏好求值器、容量判定与 `BinPack`/`Spread`/GPU 软保护打分 | Stage 5（可与 `056`–`057` 独立演进） |
 | **059** | [059-wontonsched-device-accounter.md](./059-wontonsched-device-accounter.md) | `wontonsched` 设备账本 `DeviceAccounter`：物理卡/MIG 租约防重借、型号/显存过滤打分与坏卡过滤 | `058` |
 | **060** | [060-sandbox-resources-devices-constraints-hcl.md](./060-sandbox-resources-devices-constraints-hcl.md) | `sandbox` 新增 `constraint`、`affinity`、`resources.device` HCL 解析校验，并解禁 `runtime = "host"` 声明资源与约束 | `058`, `059` |
+| **060f** | [060f-merge-strategy-option.md](./060f-merge-strategy-option.md) | `merge` 块 `strategy` 扩展支持 `"rebase"`（默认）/ `"merge"`（`--no-ff`）/ `"squash"` 三种合入策略及冲突返工闭环 | `056b` |
 | **060b** | [060b-session-board-reply-tool-and-timeline-replay.md](./060b-session-board-reply-tool-and-timeline-replay.md) | **[P0 最高优]** `session` 新增 `sofa_post_message` 看板回帖工具、未回复人类留言硬门禁、日志事件与单轮统一时间线重放 | `057`, `068` |
 | **060c** | [060c-node-actor-conversation-wakeup-and-recovery.md](./060c-node-actor-conversation-wakeup-and-recovery.md) | **[P0 最高优]** `NodeActor` 全局 `TimelineSeq` 对话持久化、`WAITING_HUMAN`/`FAILED` 留言定向唤醒、`Rerun` 修复与 QC 对话共享 | `060b` |
 | **060d** | [060d-server-cli-and-drawer-board-conversation.md](./060d-server-cli-and-drawer-board-conversation.md) | **[P0 最高优]** REST `/messages`、跨 Epoch 拼接与 `?tail_lines=` 倒序窗口、CLI `--clear-chat` 及现有界面无拷贝流缓冲/看板聊天落地 | `060c` |
