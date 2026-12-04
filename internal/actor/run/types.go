@@ -116,6 +116,13 @@ type NodeRunSummary struct {
 	WorkBranches []string `json:"work_branches,omitempty"`
 	// Slices reports the per-slice rolling state of a serialized_worker chain.
 	Slices []SerializedSliceSummary `json:"slices,omitempty"`
+	// DependsOn lists the canonical addresses of the DAG nodes this node consumes, sorted and
+	// deduplicated. Only graph-bearing kinds appear: workers, merge hosts, modules and preserve
+	// anchors. Plan-local resource blocks are never reported as edges.
+	DependsOn []string `json:"depends_on,omitempty"`
+	// ParentDynamicAddr is the canonical address of the dynamic_worker / serialized_worker that
+	// expanded this instance node. It is empty for every node declared directly in the plan.
+	ParentDynamicAddr string `json:"parent_dynamic_addr,omitempty"`
 }
 
 // SerializedSliceSummary is the observability view of one serialized_worker slice.
@@ -629,13 +636,19 @@ type GetRunStateResp struct {
 	CreatedAt    time.Time                      `json:"created_at"`
 	UpdatedAt    time.Time                      `json:"updated_at"`
 	ErrorCode    string                         `json:"error_code,omitempty"`
+	// TrapDecisions exposes the RunActor-owned trap cards parked on hosts without a NodeActor
+	// (merge hosts), so the decision center can list every pending gate from one projection.
+	TrapDecisions []node.DecisionCard `json:"trap_decisions,omitempty"`
 }
 
 // ListDecisionsReq queries human DecisionCards across a Run's nodes. When NodeAddr is set the
 // response is scoped to the RunActor-owned trap cards parked for that host only, so a caller never
-// has to enumerate every node of the run to find one node's pending gate.
+// has to enumerate every node of the run to find one node's pending gate. When Status is set the
+// listing is pruned to the nodes that can actually own an undecided card, which keeps the fan-out
+// bounded by the number of parked gates instead of the number of run nodes.
 type ListDecisionsReq struct {
-	NodeAddr string `json:"node_addr,omitempty"`
+	NodeAddr string                  `json:"node_addr,omitempty"`
+	Status   node.DecisionCardStatus `json:"status,omitempty"`
 }
 
 // ListDecisionsResp returns DecisionCards collected across Run nodes.

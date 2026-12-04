@@ -4242,3 +4242,819 @@ merge "integrate" {
 	assert.Equal(t, shaMerge2, mergeRec.CommitSHA, "a late old notice must not regress the target tip")
 	assert.Empty(t, mergeRec.ErrorMessage)
 }
+
+// =============================================================================
+// Slice 076a — DAG topology export, pruned ListDecisions and snapshot isolation.
+// =============================================================================
+
+// countingNodeController records every GetNodeState fan-out so a test can prove ListDecisions only
+// reaches the nodes that can still own an undecided card.
+type countingNodeController struct {
+	run.NodeController
+
+	mu    sync.Mutex
+	calls []string
+}
+
+func newCountingNodeController(inner run.NodeController) *countingNodeController {
+	return &countingNodeController{NodeController: inner}
+}
+
+func (c *countingNodeController) GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error) {
+	c.mu.Lock()
+	c.calls = append(c.calls, canonicalNodeAddr)
+	c.mu.Unlock()
+	return c.NodeController.GetNodeState(ctx, runID, canonicalNodeAddr)
+}
+
+func (c *countingNodeController) recorded() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.calls)
+}
+
+func (c *countingNodeController) reset() {
+	c.mu.Lock()
+	c.calls = nil
+	c.mu.Unlock()
+}
+
+// blockingGitAdapter lets a test hold the RunActor mutex through a real Reconcile path: once armed
+// it parks inside ResolveBranchSHA until the test closes the release channel.
+type blockingGitAdapter struct {
+	*fakeGitAdapter
+
+	mu      sync.Mutex
+	armed   bool
+	entered chan struct{}
+	release chan struct{}
+}
+
+func newBlockingGitAdapter() *blockingGitAdapter {
+	return &blockingGitAdapter{
+		fakeGitAdapter: newFakeGitAdapter(),
+		entered:        make(chan struct{}, 8),
+		release:        make(chan struct{}),
+	}
+}
+
+func (b *blockingGitAdapter) arm() {
+	b.mu.Lock()
+	b.armed = true
+	b.mu.Unlock()
+}
+
+func (b *blockingGitAdapter) ResolveBranchSHA(ctx context.Context, repoURL, branch string, auth git.AuthConfig) (string, error) {
+	b.mu.Lock()
+	armed := b.armed
+	b.mu.Unlock()
+	if armed {
+		select {
+		case b.entered <- struct{}{}:
+		default:
+		}
+		<-b.release
+	}
+	return b.fakeGitAdapter.ResolveBranchSHA(ctx, repoURL, branch, auth)
+}
+
+// rebindGitAdapter swaps the RunActor's GitAdapter while keeping the same Actor state and blobs.
+func (h *runHarness) rebindGitAdapter(t *testing.T, adapter git.Adapter) {
+	t.Helper()
+	fresh := run.NewRunActor(run.RunOptions{
+		BlobStore:         h.blobStore,
+		BundleCacheRoot:   filepath.Join(t.TempDir(), "rebound-bundles"),
+		NodeController:    h.nodeCtrl,
+		MergeController:   h.mergeCtrl,
+		OperatorIndex:     &operatorAdapter{op: h.opActor},
+		ConfigManager:     h.cfgMgr,
+		EventPublisher:    h.events,
+		ReminderScheduler: h.remSched,
+		GitAdapter:        adapter,
+		ProcessLister:     h.procLister,
+		ActionDispatcher:  h.actionDisp,
+		Clock:             h.clock.Now,
+	})
+	fresh.SetID(h.runID)
+	fresh.SetStateManager(h.runSM)
+	h.runActor = fresh
+	h.runClient = run.NewDirectRunClient(fresh)
+}
+
+const dagTopologyRootHCL = `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+dynamic_worker "fanout" {
+  parallelism = 2
+
+  workers = [
+    for k in ["k1", "k2"] : {
+      name          = k
+      upstream      = worker.a
+      model         = "gpt-5"
+      system_prompt = "Fan ${k}"
+    }
+  ]
+}
+
+serialized_worker "chain" {
+  upstream = worker.a
+
+  workers = [
+    for k in ["slice-0", "slice-1"] : {
+      name          = k
+      model         = "gpt-5"
+      system_prompt = "Chain ${k}"
+    }
+  ]
+}
+
+merge "main" {
+  upstream = worker.a
+  sources  = dynamic_worker.fanout
+}
+
+module "sub" {
+  source      = "./modules/sub"
+  base_branch = worker.a.work_branch
+}
+`
+
+const dagTopologyModuleHCL = `
+variable "base_branch" {
+  type = string
+}
+
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+worker "child" {
+  upstream = {
+    source = source.project
+    ref    = var.base_branch
+  }
+  model         = "gpt-5"
+  system_prompt = "Child"
+}
+
+worker "child2" {
+  upstream      = worker.child
+  model         = "gpt-5"
+  system_prompt = "Child2"
+}
+`
+
+// runStateIndex indexes the exported node summaries by canonical address.
+func runStateIndex(t *testing.T, state *run.GetRunStateResp) map[string]run.NodeRunSummary {
+	t.Helper()
+	out := make(map[string]run.NodeRunSummary, len(state.Nodes))
+	for _, n := range state.Nodes {
+		out[n.CanonicalAddress] = n
+	}
+	return out
+}
+
+// TestGetRunStateExportsDAGTopology covers Story 2: every DAG node reports the canonical,
+// sorted, deduplicated upstream edges it consumes and every expanded instance reports its
+// expanding parent, while plan-local resource blocks never leak into the topology.
+func TestGetRunStateExportsDAGTopology(t *testing.T) {
+	t.Parallel()
+	const runID = "run-076a-topology"
+	h := newRunHarness(t, runID)
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, runID, map[string]string{
+		"main.sofa.hcl":             dagTopologyRootHCL,
+		"modules/sub/main.sofa.hcl": dagTopologyModuleHCL,
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	// The dynamic / serialized instance nodes only exist once their upstream succeeded.
+	h.completeNode(t, "worker.a", git.WorkBranchName(runID, "worker.a"), shaBase, nil)
+
+	byAddr := runStateIndex(t, afterChainState(t, h))
+
+	want := map[string][]string{
+		"worker.a":                         nil,
+		"dynamic_worker.fanout":            {"worker.a"},
+		"dynamic_worker.fanout[k1]":        {"dynamic_worker.fanout"},
+		"dynamic_worker.fanout[k2]":        {"dynamic_worker.fanout"},
+		"serialized_worker.chain":          {"worker.a"},
+		"serialized_worker.chain[slice-0]": {"serialized_worker.chain"},
+		"serialized_worker.chain[slice-1]": {"serialized_worker.chain[slice-0]"},
+		"merge.main":                       {"dynamic_worker.fanout", "worker.a"},
+		"module.sub":                       {"worker.a"},
+		"module.sub.worker.child":          {"module.sub"},
+		"module.sub.worker.child2":         {"module.sub.worker.child"},
+	}
+	for addr, edges := range want {
+		node, ok := byAddr[addr]
+		require.True(t, ok, "run state must carry node %q", addr)
+		assert.Equal(t, edges, node.DependsOn, "unexpected DependsOn for %s", addr)
+	}
+
+	assert.Equal(t, "dynamic_worker.fanout", byAddr["dynamic_worker.fanout[k1]"].ParentDynamicAddr)
+	assert.Equal(t, "dynamic_worker.fanout", byAddr["dynamic_worker.fanout[k2]"].ParentDynamicAddr)
+	assert.Equal(t, "serialized_worker.chain", byAddr["serialized_worker.chain[slice-0]"].ParentDynamicAddr)
+	assert.Equal(t, "serialized_worker.chain", byAddr["serialized_worker.chain[slice-1]"].ParentDynamicAddr)
+	assert.Empty(t, byAddr["worker.a"].ParentDynamicAddr, "a declared node has no expanding parent")
+	assert.Empty(t, byAddr["module.sub.worker.child"].ParentDynamicAddr)
+
+	// Every node's edge list must stay inside the DAG: no resource block may ever show up as an
+	// upstream, no matter how deep the module nesting is.
+	forbidden := map[string]struct{}{
+		"source": {}, "sandbox": {}, "harness": {}, "model_provider": {}, "go_tool": {},
+		"external_tool": {}, "mcp_server": {}, "action": {}, "trap": {}, "variable": {}, "output": {},
+	}
+	for _, n := range byAddr {
+		for _, dep := range n.DependsOn {
+			for _, segment := range strings.Split(dep, ".") {
+				if idx := strings.IndexByte(segment, '['); idx >= 0 {
+					segment = segment[:idx]
+				}
+				_, bad := forbidden[segment]
+				assert.False(t, bad, "%s must not depend on non-DAG resource %q", n.CanonicalAddress, dep)
+			}
+		}
+	}
+}
+
+// TestGetRunStateExportsTrapDecisions covers Story 2: the RunActor-owned trap cards parked on
+// hosts without a NodeActor are part of the run projection.
+func TestGetRunStateExportsTrapDecisions(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-076a-trap-projections", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+`)
+
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		state["trap_decisions"] = []any{
+			map[string]any{
+				"card_id":   "trap-card-1",
+				"run_id":    h.runID,
+				"node_addr": "merge.gate",
+				"epoch":     float64(1),
+				"kind":      string(node.DecisionKindTrapHuman),
+				"status":    string(node.DecisionStatusPending),
+				"question":  "Approve the merge?",
+			},
+		}
+	})
+	// The patch bypasses the actor, so reactivate it to read the patched persisted state.
+	h.rebuildColdRunActor(t)
+
+	state := afterChainState(t, h)
+	require.Len(t, state.TrapDecisions, 1)
+	card := state.TrapDecisions[0]
+	assert.Equal(t, "trap-card-1", card.CardID)
+	assert.Equal(t, "merge.gate", card.NodeAddr)
+	assert.Equal(t, node.DecisionStatusPending, card.Status)
+	assert.Equal(t, node.DecisionKindTrapHuman, card.Kind)
+	assert.Equal(t, "Approve the merge?", card.Question)
+
+	all, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{})
+	require.NoError(t, err)
+	require.Len(t, all.Decisions, 1)
+	assert.Equal(t, "trap-card-1", all.Decisions[0].CardID)
+
+	scoped, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{NodeAddr: "merge.gate"})
+	require.NoError(t, err)
+	require.Len(t, scoped.Decisions, 1)
+	assert.Equal(t, "trap-card-1", scoped.Decisions[0].CardID)
+}
+
+func manyWorkerBody(n int) string {
+	var b strings.Builder
+	for i := 1; i <= n; i++ {
+		fmt.Fprintf(&b, `
+worker "w%02d" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W%02d"
+}
+`, i, i)
+	}
+	return b.String()
+}
+
+// TestListDecisionsPrunesByWorkerStatus covers Story 3: a PENDING listing only fans out to the
+// workers that can own an undecided gate, while an unfiltered listing keeps the full history.
+func TestListDecisionsPrunesByWorkerStatus(t *testing.T) {
+	t.Parallel()
+	const runID = "run-076a-list-decisions"
+	var counting *countingNodeController
+	h := startAfterChainRunWithNodeController(t, runID, manyWorkerBody(17),
+		func(nc *fakeNodeController) run.NodeController {
+			counting = newCountingNodeController(nc)
+			return counting
+		})
+	require.NotNil(t, counting)
+
+	type workerPlan struct {
+		status  node.NodeStatus
+		cardSts node.DecisionCardStatus
+	}
+	plan := make(map[string]workerPlan, 17)
+	for i := 1; i <= 17; i++ {
+		addr := fmt.Sprintf("worker.w%02d", i)
+		switch {
+		case i <= 10:
+			plan[addr] = workerPlan{status: node.StatusSucceeded, cardSts: node.DecisionStatusAnswered}
+		case i <= 15:
+			plan[addr] = workerPlan{status: node.StatusPending, cardSts: node.DecisionStatusPending}
+		case i == 16:
+			plan[addr] = workerPlan{status: node.StatusWaitingHuman, cardSts: node.DecisionStatusPending}
+		default:
+			plan[addr] = workerPlan{status: node.StatusPaused, cardSts: node.DecisionStatusPending}
+		}
+	}
+
+	h.nodeCtrl.mu.Lock()
+	for addr, p := range plan {
+		rec := h.nodeCtrl.getOrInit(runID, addr)
+		rec.status = p.status
+		rec.cards = []node.DecisionCard{{
+			CardID:   "card-" + addr,
+			RunID:    runID,
+			NodeAddr: addr,
+			Epoch:    1,
+			Kind:     node.DecisionKindRequestDecision,
+			Status:   p.cardSts,
+			Question: "decision for " + addr,
+		}}
+	}
+	h.nodeCtrl.mu.Unlock()
+
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		for addr, p := range plan {
+			rec := persistedNodeRecord(t, state, addr)
+			rec["status"] = string(p.status)
+			if p.status == node.StatusSucceeded {
+				rec["work_branch"] = git.WorkBranchName(runID, addr)
+				rec["commit_sha"] = shaBase
+			}
+		}
+	})
+
+	counting.reset()
+	pending, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{Status: node.DecisionStatusPending})
+	require.NoError(t, err)
+
+	calls := counting.recorded()
+	slices.Sort(calls)
+	assert.Equal(t, []string{"worker.w16", "worker.w17"}, calls,
+		"a PENDING listing must only fan out to workers that can own an undecided card")
+
+	gotAddrs := make([]string, 0, len(pending.Decisions))
+	for _, c := range pending.Decisions {
+		gotAddrs = append(gotAddrs, c.NodeAddr)
+	}
+	slices.Sort(gotAddrs)
+	assert.Equal(t, []string{"worker.w16", "worker.w17"}, gotAddrs,
+		"WAITING_HUMAN and PAUSED hosts must both keep their parked gate visible")
+
+	counting.reset()
+	all, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{})
+	require.NoError(t, err)
+	assert.Len(t, counting.recorded(), 17, "an unfiltered listing keeps the full historical fan-out")
+	assert.Len(t, all.Decisions, 17)
+	answered := 0
+	for _, c := range all.Decisions {
+		if c.Status == node.DecisionStatusAnswered {
+			answered++
+		}
+	}
+	assert.Equal(t, 10, answered, "answered cards of already-succeeded workers stay in the history")
+
+	// The NodeAddr-scoped path stays a pure RunActor-owned read: no worker fan-out at all.
+	counting.reset()
+	_, err = h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{NodeAddr: "merge.gate"})
+	require.NoError(t, err)
+	assert.Empty(t, counting.recorded())
+}
+
+// faultingNodeController injects a GetNodeState fault for one address so a test can prove the
+// fan-out propagates RPC failures instead of returning a silently partial listing. A nilErrAddr
+// models a virtual actor that reports no state at all, which is "no cards" rather than a failure.
+type faultingNodeController struct {
+	run.NodeController
+
+	errAddr    string
+	err        error
+	nilErrAddr string
+}
+
+func (f *faultingNodeController) GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error) {
+	if canonicalNodeAddr == f.errAddr {
+		return nil, f.err
+	}
+	if canonicalNodeAddr == f.nilErrAddr {
+		return nil, nil
+	}
+	return f.NodeController.GetNodeState(ctx, runID, canonicalNodeAddr)
+}
+
+// TestListDecisionsPropagatesFanOutError is the QC-003 regression: contracts/list-decisions.md
+// requires the first non-nil fan-out error to abort the listing. Suppressing it would turn a partial
+// NodeActor failure into a successful-looking, silently incomplete answer.
+func TestListDecisionsPropagatesFanOutError(t *testing.T) {
+	t.Parallel()
+	const runID = "run-076a-list-decisions-errors"
+	fault := &faultingNodeController{errAddr: "worker.w02", err: errors.New("node state rpc exploded")}
+	fault.NodeController = newFakeNodeController()
+	h := startAfterChainRunWithNodeController(t, runID, manyWorkerBody(3),
+		func(_ *fakeNodeController) run.NodeController { return fault })
+
+	_, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{})
+	require.Error(t, err, "a fan-out RPC failure must abort the listing")
+	assert.ErrorIs(t, err, fault.err, "the underlying NodeController error must be preserved")
+	assert.Contains(t, err.Error(), "worker.w02", "the failing node must be identifiable")
+}
+
+// TestListDecisionsToleratesNilNodeState is the companion invariant: a nil GetNodeState response is
+// "no cards", never a failure. Dapr materializes a never-dispatched virtual actor as empty state, so
+// treating that as an error would break every unfiltered listing.
+func TestListDecisionsToleratesNilNodeState(t *testing.T) {
+	t.Parallel()
+	const runID = "run-076a-list-decisions-nil-state"
+	fault := &faultingNodeController{nilErrAddr: "worker.w02"}
+	fault.NodeController = newFakeNodeController()
+	h := startAfterChainRunWithNodeController(t, runID, manyWorkerBody(3),
+		func(_ *fakeNodeController) run.NodeController { return fault })
+
+	resp, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{})
+	require.NoError(t, err, "a nil node state is not a fan-out failure")
+
+	// w01 and w03 still contribute their cards; the stateless host contributes none.
+	for _, card := range resp.Decisions {
+		assert.NotEqual(t, "worker.w02", card.NodeAddr,
+			"a nil node state must contribute no cards")
+	}
+}
+
+// listDecisionsCoordinatorHCL declares one plain worker plus both coordinator kinds, so a listing
+// test can prove that coordinator-owned cards are candidates too.
+const listDecisionsCoordinatorHCL = `
+worker "seed" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Seed"
+}
+
+dynamic_worker "fan" {
+  parallelism = 1
+
+  workers = [
+    for k in ["k1"] : {
+      name          = k
+      upstream      = worker.seed
+      model         = "gpt-5"
+      system_prompt = "Fan ${k}"
+    }
+  ]
+}
+
+serialized_worker "chain" {
+  upstream = worker.seed
+
+  workers = [
+    for k in ["s0"] : {
+      name          = k
+      model         = "gpt-5"
+      system_prompt = "Chain ${k}"
+    }
+  ]
+}
+`
+
+// TestListDecisionsIncludesCoordinatorHosts is the QC-001 regression: contracts/list-decisions.md
+// names worker, dynamic_worker and serialized_worker as candidate decision hosts, and both
+// coordinator kinds really do park a gate (a dynamic_worker mirrors any waiting instance, a parked
+// serialized_worker slice parks the whole chain), so their cards must never be dropped from either
+// listing.
+func TestListDecisionsIncludesCoordinatorHosts(t *testing.T) {
+	t.Parallel()
+	const runID = "run-076a-list-decisions-coordinators"
+	var counting *countingNodeController
+	h := startAfterChainRunWithNodeController(t, runID, listDecisionsCoordinatorHCL,
+		func(nc *fakeNodeController) run.NodeController {
+			counting = newCountingNodeController(nc)
+			return counting
+		})
+	require.NotNil(t, counting)
+
+	// worker.seed already succeeded, so it must be pruned from a PENDING fan-out while its
+	// answered card stays visible in the unfiltered history.
+	hosts := map[string]struct {
+		status  node.NodeStatus
+		cardSts node.DecisionCardStatus
+	}{
+		"worker.seed":             {node.StatusSucceeded, node.DecisionStatusAnswered},
+		"dynamic_worker.fan":      {node.StatusWaitingHuman, node.DecisionStatusPending},
+		"serialized_worker.chain": {node.StatusPaused, node.DecisionStatusPending},
+	}
+	h.nodeCtrl.mu.Lock()
+	for addr, host := range hosts {
+		rec := h.nodeCtrl.getOrInit(runID, addr)
+		rec.status = host.status
+		rec.cards = []node.DecisionCard{{
+			CardID:   "card-" + addr,
+			RunID:    runID,
+			NodeAddr: addr,
+			Epoch:    1,
+			Kind:     node.DecisionKindRequestDecision,
+			Status:   host.cardSts,
+			Question: "decision for " + addr,
+		}}
+	}
+	h.nodeCtrl.mu.Unlock()
+
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		for addr, host := range hosts {
+			rec := persistedNodeRecord(t, state, addr)
+			rec["status"] = string(host.status)
+		}
+	})
+
+	counting.reset()
+	pending, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{Status: node.DecisionStatusPending})
+	require.NoError(t, err)
+	calls := counting.recorded()
+	slices.Sort(calls)
+	assert.Equal(t, []string{"dynamic_worker.fan", "serialized_worker.chain"}, calls,
+		"coordinator hosts in a parkable status must be queried by a PENDING listing")
+	pendingAddrs := make([]string, 0, len(pending.Decisions))
+	for _, c := range pending.Decisions {
+		pendingAddrs = append(pendingAddrs, c.NodeAddr)
+	}
+	slices.Sort(pendingAddrs)
+	assert.Equal(t, []string{"dynamic_worker.fan", "serialized_worker.chain"}, pendingAddrs,
+		"a coordinator-owned parked gate must appear in the PENDING listing")
+
+	counting.reset()
+	all, err := h.runClient.ListDecisions(h.ctx, &run.ListDecisionsReq{})
+	require.NoError(t, err)
+	allCalls := counting.recorded()
+	slices.Sort(allCalls)
+	assert.Equal(t, []string{"dynamic_worker.fan", "serialized_worker.chain", "worker.seed"}, allCalls,
+		"an unfiltered listing fans out to every decision-host kind")
+	allAddrs := make([]string, 0, len(all.Decisions))
+	for _, c := range all.Decisions {
+		allAddrs = append(allAddrs, c.NodeAddr)
+	}
+	slices.Sort(allAddrs)
+	assert.Equal(t, []string{"dynamic_worker.fan", "serialized_worker.chain", "worker.seed"}, allAddrs,
+		"coordinator cards belong to the historical listing as well")
+}
+
+// dagTopologyDependencyFreeModuleHCL is a child module whose only DAG node references no other
+// block at all, so plan.NodeSpec.Dependencies is empty (not merely filtered down to nothing).
+const dagTopologyDependencyFreeModuleHCL = `
+variable "base_branch" {
+  type = string
+}
+
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+preserve "pin" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "release"
+}
+`
+
+// TestDependsOnInjectsModuleRootForDependencyFreeNode is the QC-002 regression: a child-module
+// root with an EMPTY Dependencies list is entered through its module host exactly like one whose
+// dependencies were all filtered out, so it must depend on the module prefix rather than nothing.
+func TestDependsOnInjectsModuleRootForDependencyFreeNode(t *testing.T) {
+	t.Parallel()
+	const runID = "run-076a-dependency-free-module-root"
+	h := newRunHarness(t, runID)
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+module "sub" {
+  source      = "./modules/sub"
+  base_branch = worker.a.work_branch
+}
+`,
+		"modules/sub/main.sofa.hcl": dagTopologyDependencyFreeModuleHCL,
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	byAddr := runStateIndex(t, afterChainState(t, h))
+	root, ok := byAddr["module.sub.preserve.pin"]
+	require.True(t, ok, "the dependency-free child-module node must be seeded")
+	assert.Equal(t, []string{"module.sub"}, root.DependsOn,
+		"an empty Dependencies list must still reach the module-root injection")
+}
+
+// TestGetRunStateServesSnapshotWhileReconcileHoldsLock covers Story 4: a published snapshot is
+// served without taking the actor mutex, so a slow reconcile cannot stall state reads.
+func TestGetRunStateServesSnapshotWhileReconcileHoldsLock(t *testing.T) {
+	t.Parallel()
+	const runID = "run-076a-snapshot-lock"
+	h := newRunHarness(t, runID)
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+
+merge "m" {
+  upstream = {
+    source = source.project
+    ref    = "release-branch"
+  }
+  sources = [worker.w1]
+}
+`,
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	h.completeNode(t, "worker.w1", git.WorkBranchName(runID, "worker.w1"), shaBase, nil)
+
+	blocker := newBlockingGitAdapter()
+	h.rebindGitAdapter(t, blocker)
+
+	warm, err := h.runActor.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	require.Equal(t, run.RunStatusRunning, warm.Status)
+	require.NotEmpty(t, warm.Nodes)
+
+	// Force the next reconcile to re-resolve the merge upstream through the Git adapter, which
+	// parks inside the RunActor lock for as long as this test wants.
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		persistedNodeRecord(t, state, "merge.m")["base_sha"] = ""
+	})
+
+	blocker.arm()
+	reconcileDone := make(chan struct{})
+	go func() {
+		defer close(reconcileDone)
+		_, _ = h.runActor.Reconcile(context.Background(), &run.ReconcileReq{Reason: "snapshot_probe"})
+	}()
+
+	select {
+	case <-blocker.entered:
+	case <-time.After(10 * time.Second):
+		close(blocker.release)
+		<-reconcileDone
+		t.Fatal("reconcile never reached the blocked git adapter")
+	}
+
+	start := time.Now()
+	snap, err := h.runActor.GetRunState(h.ctx, &run.GetRunStateReq{})
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	assert.Less(t, elapsed, 20*time.Millisecond,
+		"GetRunState must serve the published snapshot instead of waiting for the lock")
+	assert.Equal(t, warm.Status, snap.Status)
+	assert.Len(t, snap.Nodes, len(warm.Nodes))
+
+	close(blocker.release)
+	<-reconcileDone
+}
+
+// TestGetRunStateSnapshotIsImmutable covers Story 4: callers can never corrupt the shared
+// snapshot, and the snapshot never aliases the persisted actor state.
+func TestGetRunStateSnapshotIsImmutable(t *testing.T) {
+	t.Parallel()
+	const runID = "run-076a-snapshot-immutable"
+	h := startAfterChainRun(t, runID, `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+`)
+
+	patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+		state["outputs"] = map[string]any{
+			"artifact_dir": map[string]any{
+				"name":       "artifact_dir",
+				"value_json": json.RawMessage(`"build"`),
+			},
+		}
+		state["trap_decisions"] = []any{
+			map[string]any{
+				"card_id":   "trap-card-1",
+				"run_id":    runID,
+				"node_addr": "merge.gate",
+				"epoch":     float64(1),
+				"kind":      string(node.DecisionKindTrapHuman),
+				"status":    string(node.DecisionStatusPending),
+				"question":  "Approve?",
+			},
+		}
+	})
+	// The patch bypasses the actor, so reactivate it to read the patched persisted state.
+	h.rebuildColdRunActor(t)
+
+	first, err := h.runActor.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	require.NotEmpty(t, first.Nodes)
+	require.NotEmpty(t, first.Outputs)
+	require.Len(t, first.TrapDecisions, 1)
+
+	first.Nodes[0].CanonicalAddress = "mutated.node"
+	first.Nodes[0].DependsOn = append(first.Nodes[0].DependsOn, "mutated.dep")
+	for k, out := range first.Outputs {
+		out.Name = "mutated-output"
+		first.Outputs[k] = out
+	}
+	first.TrapDecisions[0].Question = "mutated question"
+	first.TrapDecisions = append(first.TrapDecisions, node.DecisionCard{CardID: "injected"})
+
+	second, err := h.runActor.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	for _, n := range second.Nodes {
+		assert.NotEqual(t, "mutated.node", n.CanonicalAddress)
+		assert.NotContains(t, n.DependsOn, "mutated.dep")
+	}
+	for _, out := range second.Outputs {
+		assert.NotEqual(t, "mutated-output", out.Name)
+	}
+	require.Len(t, second.TrapDecisions, 1)
+	assert.NotEqual(t, "mutated question", second.TrapDecisions[0].Question)
+	assert.NotEqual(t, "injected", second.TrapDecisions[0].CardID)
+
+	// A cold rebuild re-reads the persisted state: the snapshot must never have aliased it.
+	h.rebuildColdRunActor(t)
+	third, err := h.runActor.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	require.NotEmpty(t, third.Nodes)
+	for _, n := range third.Nodes {
+		assert.NotEqual(t, "mutated.node", n.CanonicalAddress)
+		assert.NotContains(t, n.DependsOn, "mutated.dep")
+	}
+	require.Len(t, third.TrapDecisions, 1)
+	assert.NotEqual(t, "mutated question", third.TrapDecisions[0].Question)
+}
