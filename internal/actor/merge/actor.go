@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
@@ -70,6 +71,7 @@ type Options struct {
 	WorkerDispatcher  MergeWorkerDispatcher
 	RunNotifier       RunMergeNotifier
 	ReminderScheduler ReminderScheduler
+	BlobStore         blob.Store
 	Clock             func() time.Time
 	SlotRetryInterval time.Duration
 	ReminderName      string
@@ -89,6 +91,7 @@ type MergeActor struct {
 	workerDispatcher  MergeWorkerDispatcher
 	runNotifier       RunMergeNotifier
 	reminderScheduler ReminderScheduler
+	blobStore         blob.Store
 	clock             func() time.Time
 	slotRetryInterval time.Duration
 	reminderName      string
@@ -116,6 +119,7 @@ func NewMergeActor(opts Options) *MergeActor {
 		workerDispatcher:  opts.WorkerDispatcher,
 		runNotifier:       opts.RunNotifier,
 		reminderScheduler: opts.ReminderScheduler,
+		blobStore:         opts.BlobStore,
 		clock:             clock,
 		slotRetryInterval: interval,
 		reminderName:      remName,
@@ -1066,7 +1070,7 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 			continue
 		}
 
-		runReq := buildRunMergeCandidateRequest(actorID, committed, claimResp, resolvedEnv, secretKeys)
+		runReq := buildRunMergeCandidateRequest(actorID, committed, claimResp, resolvedEnv, secretKeys, a.presignedGetURLs(ctx, committed.PlanBlobKey))
 		runResp, runErr := dispatcher.RunMergeCandidate(ctx, claimResp.AppID, runReq)
 		if runErr != nil || !runResp.Accepted {
 			errMsg := "worker rejected run_merge_candidate"
@@ -1309,7 +1313,7 @@ func collectRequiredKeys(t CandidateTicket) []string {
 	return keys
 }
 
-func buildRunMergeCandidateRequest(actorID string, t CandidateTicket, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string) daemon.RunMergeCandidateRequest {
+func buildRunMergeCandidateRequest(actorID string, t CandidateTicket, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string) daemon.RunMergeCandidateRequest {
 	return daemon.RunMergeCandidateRequest{
 		ProcessID:       claim.ProcessID,
 		MergeActorID:    actorID,
@@ -1327,15 +1331,31 @@ func buildRunMergeCandidateRequest(actorID string, t CandidateTicket, claim *reg
 			TokenRef:  cloneStrPtr(t.TokenRef),
 			SSHKeyRef: cloneStrPtr(t.SSHKeyRef),
 		},
-		ResolvedEnv: maps.Clone(resolvedEnv),
-		SecretKeys:  slices.Clone(secretKeys),
-		Sandbox:     t.Sandbox,
-		Gatekeepers: cloneGatekeepers(t.Gatekeepers),
-		PlanBlobKey: t.PlanBlobKey,
-		PlanSHA256:  t.PlanSHA256,
-		BundlePath:  t.BundlePath,
-		ImportsDir:  t.ImportsDir,
+		ResolvedEnv:      maps.Clone(resolvedEnv),
+		SecretKeys:       slices.Clone(secretKeys),
+		Sandbox:          t.Sandbox,
+		Gatekeepers:      cloneGatekeepers(t.Gatekeepers),
+		PlanBlobKey:      t.PlanBlobKey,
+		PlanSHA256:       t.PlanSHA256,
+		BundlePath:       t.BundlePath,
+		ImportsDir:       t.ImportsDir,
+		PresignedGetURLs: presignedGetURLs,
 	}
+}
+
+// presignedGetURLs mints a read URL for the plan artifact when the merge actor's
+// blob store supports presigning. Errors are ignored so non-presigning stores and
+// transient signing failures never block a merge dispatch.
+func (a *MergeActor) presignedGetURLs(ctx context.Context, planBlobKey string) map[string]string {
+	presigner, ok := a.blobStore.(blob.Presigner)
+	if !ok || strings.TrimSpace(planBlobKey) == "" {
+		return nil
+	}
+	out, err := presigner.PresignGet(ctx, planBlobKey, blob.DefaultPresignTTL)
+	if err != nil || out.URL == "" {
+		return nil
+	}
+	return map[string]string{planBlobKey: out.URL}
 }
 
 func nonEmpty(a, b string) string {

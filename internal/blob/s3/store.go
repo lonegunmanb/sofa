@@ -29,6 +29,7 @@ const (
 	defaultPartSizeBytes = int64(8 * 1024 * 1024)
 	maxDeleteBatchSize   = 1000
 	metadataSHA256Key    = "sofa-sha256"
+	metadataSizeKey      = "sofa-size"
 )
 
 // Config configures an S3 / MinIO / OSS compatible blob.Store.
@@ -57,6 +58,9 @@ type Store struct {
 	partSizeBytes int64
 	client        s3API
 	uploader      *transfermanager.Client
+	// presign is nil when the underlying client is not a concrete *s3.Client
+	// (for example test doubles), so presigning reports blob.ErrPresignerUnavailable.
+	presign *s3.PresignClient
 }
 
 // NewStore creates a streaming S3-compatible blob.Store from cfg.
@@ -114,13 +118,28 @@ func newStoreWithClient(cfg Config, client s3API) (*Store, error) {
 		o.MultipartUploadThreshold = normCfg.PartSizeBytes
 	})
 
-	return &Store{
+	store := &Store{
 		bucket:        normCfg.Bucket,
 		keyPrefix:     normCfg.KeyPrefix,
 		partSizeBytes: normCfg.PartSizeBytes,
 		client:        client,
 		uploader:      uploader,
-	}, nil
+	}
+	if concrete, ok := client.(*s3.Client); ok {
+		store.presign = s3.NewPresignClient(concrete)
+	}
+	return store, nil
+}
+
+// newStoreWithPresignClient is the test seam that injects a prebuilt presign
+// client so SigV4 signing can be exercised fully offline.
+func newStoreWithPresignClient(cfg Config, client s3API, presign *s3.PresignClient) (*Store, error) {
+	store, err := newStoreWithClient(cfg, client)
+	if err != nil {
+		return nil, err
+	}
+	store.presign = presign
+	return store, nil
 }
 
 func normalizeConfig(cfg Config) (Config, error) {

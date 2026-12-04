@@ -188,3 +188,106 @@ func TestNodeLogPipeline_CarriesSessionMetadata(t *testing.T) {
 	}
 	assert.Equal(t, "legacy line", legacyWire["text"])
 }
+
+// TestEventKindLabels_HumanInterjectionAndBoardMessage asserts the two board-conversation session
+// event kinds map to their contracted wire labels and inherit the 068 secret redaction pipeline.
+func TestEventKindLabels_HumanInterjectionAndBoardMessage(t *testing.T) {
+	const secret = "sup3r-s3cret-board-token"
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	pubsub := &fakePubSub{}
+	d, err := daemon.New(daemon.Options{
+		ProcessID:         "proc-board",
+		AppID:             "sofa-worker-proc-board",
+		MaxConcurrency:    registry.DefaultWorkerMaxConcurrency,
+		Arch:              "linux/amd64",
+		Registry:          &fakeRegistryClient{},
+		PubSub:            pubsub,
+		BlobStore:         store,
+		NodeReporter:      &fakeNodeReporter{},
+		HeartbeatInterval: 10 * time.Second,
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			require.NotNil(t, req.OnEvent)
+			req.OnEvent(harnessruntime.Event{
+				EventID: "ev-human-interjection",
+				Kind:    harnessruntime.EventHumanInterjection,
+				Text:    "human asks about " + secret,
+			})
+			req.OnEvent(harnessruntime.Event{
+				EventID: "ev-board-message",
+				Kind:    harnessruntime.EventBoardMessage,
+				Text:    "agent replies with " + secret,
+			})
+			return runner.NodeOutcome{
+				Status:     runner.StatusSucceeded,
+				WorkBranch: "sofa/work/run-board/step1",
+				CommitSHA:  strings.Repeat("c", 40),
+			}, nil
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	_, err = invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+		ProcessID:   "proc-board",
+		LeaseID:     "lease-board",
+		RunID:       "run-board",
+		NodeAddr:    "worker.board",
+		Epoch:       1,
+		RepoURL:     "https://example.com/repo.git",
+		ResolvedEnv: map[string]string{"BOARD_TOKEN": secret},
+		SecretKeys:  []string{"BOARD_TOKEN"},
+	})
+	require.NoError(t, err)
+
+	logKey := daemon.NodeLogBlobKey("run-board", "worker.board", 1)
+	require.Eventually(t, func() bool {
+		_, statErr := store.Stat(context.Background(), logKey)
+		return statErr == nil
+	}, 2*time.Second, 15*time.Millisecond, "node completion must flush the JSONL archive")
+
+	rc, _, err := store.Get(context.Background(), logKey, "")
+	require.NoError(t, err)
+	raw, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+
+	archivedByID := map[string]daemon.LogEvent{}
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var ev daemon.LogEvent
+		require.NoError(t, json.Unmarshal([]byte(line), &ev))
+		if ev.EventID != "" {
+			archivedByID[ev.EventID] = ev
+		}
+	}
+
+	require.Contains(t, archivedByID, "ev-human-interjection")
+	assert.Equal(t, "human_interjection", archivedByID["ev-human-interjection"].Kind)
+	assert.NotContains(t, archivedByID["ev-human-interjection"].Text, secret)
+	assert.Contains(t, archivedByID["ev-human-interjection"].Text, "[redacted]")
+
+	require.Contains(t, archivedByID, "ev-board-message")
+	assert.Equal(t, "board_message", archivedByID["ev-board-message"].Kind)
+	assert.NotContains(t, archivedByID["ev-board-message"].Text, secret)
+	assert.Contains(t, archivedByID["ev-board-message"].Text, "[redacted]")
+
+	publishedByID := map[string]daemon.LogEvent{}
+	for _, rec := range pubsub.Records() {
+		if rec.Event.EventID != "" {
+			publishedByID[rec.Event.EventID] = rec.Event
+		}
+	}
+	require.Contains(t, publishedByID, "ev-human-interjection")
+	assert.Equal(t, "human_interjection", publishedByID["ev-human-interjection"].Kind)
+	assert.NotContains(t, publishedByID["ev-human-interjection"].Text, secret, "live publication must never leak secrets")
+	assert.Contains(t, publishedByID["ev-human-interjection"].Text, "[redacted]")
+	require.Contains(t, publishedByID, "ev-board-message")
+	assert.Equal(t, "board_message", publishedByID["ev-board-message"].Kind)
+	assert.NotContains(t, publishedByID["ev-board-message"].Text, secret, "live publication must never leak secrets")
+	assert.Contains(t, publishedByID["ev-board-message"].Text, "[redacted]")
+}

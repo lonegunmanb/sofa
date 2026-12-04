@@ -2,11 +2,17 @@ package node_test
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"math"
+	"net/http"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -356,6 +362,154 @@ func (f *fakeReminderScheduler) unregisteredCount(name string) int {
 	return count
 }
 
+type fakePresigner struct {
+	mu          sync.Mutex
+	getKeys     []string
+	getTTLs     []time.Duration
+	getErr      error
+	getFailKeys map[string]error
+	putKeys     []string
+	putTTLs     []time.Duration
+}
+
+// reset clears recorded calls (not injected failures) so a test can assert that a
+// denied request never reached the presigner.
+func (f *fakePresigner) reset() {
+	f.mu.Lock()
+	f.getKeys = nil
+	f.getTTLs = nil
+	f.putKeys = nil
+	f.putTTLs = nil
+	f.mu.Unlock()
+}
+
+// callCount reports how many presign attempts were observed in total.
+func (f *fakePresigner) callCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.getKeys) + len(f.putKeys)
+}
+
+// lastTTL returns the TTL handed to the most recent presign attempt.
+func (f *fakePresigner) lastTTL() time.Duration {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n := len(f.putTTLs); n > 0 {
+		return f.putTTLs[n-1]
+	}
+	if n := len(f.getTTLs); n > 0 {
+		return f.getTTLs[n-1]
+	}
+	return 0
+}
+
+func (f *fakePresigner) PresignGet(_ context.Context, key string, ttl time.Duration) (blob.PresignedURL, error) {
+	f.mu.Lock()
+	f.getKeys = append(f.getKeys, key)
+	f.getTTLs = append(f.getTTLs, ttl)
+	err := f.getErr
+	if err == nil {
+		err = f.getFailKeys[key]
+	}
+	f.mu.Unlock()
+	if err != nil {
+		return blob.PresignedURL{}, err
+	}
+	return blob.PresignedURL{
+		URL:       "https://presign.example/" + key + "?X-Amz-Signature=stub",
+		Method:    http.MethodGet,
+		ExpiresAt: time.Now().Add(ttl),
+	}, nil
+}
+
+func (f *fakePresigner) PresignHead(ctx context.Context, key string, ttl time.Duration) (blob.PresignedURL, error) {
+	u, err := f.PresignGet(ctx, key, ttl)
+	if err != nil {
+		return blob.PresignedURL{}, err
+	}
+	u.Method = http.MethodHead
+	return u, nil
+}
+
+func (f *fakePresigner) PresignPut(_ context.Context, key, sha256Hex string, sizeBytes int64, ttl time.Duration) (blob.PresignedURL, error) {
+	f.mu.Lock()
+	f.putKeys = append(f.putKeys, key)
+	f.putTTLs = append(f.putTTLs, ttl)
+	err := f.getErr
+	if err == nil {
+		err = f.getFailKeys[key]
+	}
+	f.mu.Unlock()
+	if err != nil {
+		return blob.PresignedURL{}, err
+	}
+	if !blob.IsValidSHA256Hex(sha256Hex) {
+		return blob.PresignedURL{}, fmt.Errorf("%w: invalid sha256", blob.ErrDigestMismatch)
+	}
+	if sizeBytes < 0 {
+		return blob.PresignedURL{}, fmt.Errorf("%w: negative size", blob.ErrDigestMismatch)
+	}
+	return blob.PresignedURL{
+		URL:       "https://presign.example/" + key + "?X-Amz-Signature=stub",
+		Method:    http.MethodPut,
+		ExpiresAt: time.Now().Add(ttl),
+		Headers: map[string]string{
+			"X-Amz-Meta-Sofa-Sha256": sha256Hex,
+			"Content-Length":         strconv.FormatInt(sizeBytes, 10),
+		},
+	}, nil
+}
+
+func (f *fakePresigner) Put(context.Context, string, io.Reader, string) (blob.ObjectMeta, error) {
+	return blob.ObjectMeta{}, errFakePresignerNoStore
+}
+
+func (f *fakePresigner) Get(context.Context, string, string) (io.ReadCloser, blob.ObjectMeta, error) {
+	return nil, blob.ObjectMeta{}, errFakePresignerNoStore
+}
+
+func (f *fakePresigner) Stat(context.Context, string) (blob.ObjectMeta, error) {
+	return blob.ObjectMeta{}, errFakePresignerNoStore
+}
+
+func (f *fakePresigner) Delete(context.Context, string) error { return errFakePresignerNoStore }
+
+func (f *fakePresigner) DeletePrefix(context.Context, string) error { return errFakePresignerNoStore }
+
+var errFakePresignerNoStore = errors.New("fakePresigner does not store objects")
+
+var _ blob.Presigner = (*fakePresigner)(nil)
+
+// checkpointNodeKeyForTest mirrors internal/checkpoint's node key sanitizer so the
+// minting allow-list tests can build checkpoint blob keys without exporting it.
+func checkpointNodeKeyForTest(nodeAddr string) string {
+	sum := sha256.Sum256([]byte(nodeAddr))
+	shortHash := hex.EncodeToString(sum[:4])
+	var b strings.Builder
+	prevUnderscore := false
+	for i := 0; i < len(nodeAddr); i++ {
+		c := nodeAddr[i]
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-':
+			b.WriteByte(c)
+			prevUnderscore = false
+		default:
+			if b.Len() > 0 && !prevUnderscore {
+				b.WriteByte('_')
+				prevUnderscore = true
+			}
+		}
+	}
+	prefix := strings.Trim(b.String(), "_-")
+	if prefix == "" {
+		prefix = "node"
+	}
+	if len(prefix) > 64 {
+		prefix = prefix[:64]
+	}
+	return prefix + "_" + shortHash
+}
+
 func newDirectStub(actorID string, a *node.NodeActor) *node.ClientStub {
 	return &node.ClientStub{
 		ActorID:                  actorID,
@@ -380,6 +534,7 @@ func newDirectStub(actorID string, a *node.NodeActor) *node.ClientStub {
 		LoadQCLedgerSnapshot:     a.LoadQCLedgerSnapshot,
 		RecordAfterSteps:         a.RecordAfterSteps,
 		RaiseTrapDecision:        a.RaiseTrapDecision,
+		MintScopedBlobURL:        a.MintScopedBlobURL,
 	}
 }
 
@@ -391,11 +546,19 @@ type testRig struct {
 	workers   *fakeWorkerDispatcher
 	runNotify *fakeRunNotifier
 	reminders *fakeReminderScheduler
+	store     blob.Store
 	actor     *node.NodeActor
 	stub      *node.ClientStub
 }
 
 func newTestRig(t *testing.T, runID, nodeAddr string) *testRig {
+	t.Helper()
+	return newTestRigWithStore(t, runID, nodeAddr, nil)
+}
+
+// newTestRigWithStore builds a rig whose NodeActor gets the given blob store, so
+// dispatch presigning and scoped URL minting can be exercised with fakes.
+func newTestRigWithStore(t *testing.T, runID, nodeAddr string, store blob.Store) *testRig {
 	t.Helper()
 	actorID, err := node.EncodeNodeActorID(runID, nodeAddr)
 	require.NoError(t, err)
@@ -415,6 +578,7 @@ func newTestRig(t *testing.T, runID, nodeAddr string) *testRig {
 			RunNotifier:       runNotify,
 			ReminderScheduler: reminders,
 			SlotRetryInterval: 50 * time.Millisecond,
+			BlobStore:         store,
 		})
 		a.SetID(actorID)
 		a.SetStateManager(sm)
@@ -430,6 +594,7 @@ func newTestRig(t *testing.T, runID, nodeAddr string) *testRig {
 		workers:   workers,
 		runNotify: runNotify,
 		reminders: reminders,
+		store:     store,
 		actor:     a,
 		stub:      newDirectStub(actorID, a),
 	}
@@ -444,6 +609,7 @@ func (r *testRig) newDaprModeActor() *node.NodeActor {
 		RunNotifier:       r.runNotify,
 		ReminderScheduler: r.reminders,
 		SlotRetryInterval: 50 * time.Millisecond,
+		BlobStore:         r.store,
 	})
 	a.SetID(r.actorID)
 	a.SetStateManager(r.sm)
@@ -1645,4 +1811,558 @@ func TestNodeActor_SubmitTrapHumanDecisionPassOnDoesNotBumpEpoch(t *testing.T) {
 	assert.Equal(t, "approve", answer.SelectedOption)
 	assert.Equal(t, "approve", answer.Outcome)
 	assert.Equal(t, uint64(1), answer.Epoch)
+}
+
+func presignDispatchReq(runID, nodeAddr string) *node.StartOrResumeReq {
+	req := baseStartReq(runID, nodeAddr)
+	req.PlanBlobKey = "runs/" + runID + "/plan/plan.sofaplan"
+	req.PlanSHA256 = strings.Repeat("a", 64)
+	req.Imports = []artifact.ImportRequest{{
+		Name:    "upstream",
+		RelPath: "upstream",
+		Sources: []artifact.ImportSource{{Artifact: artifact.PublishedArtifact{
+			ID:        "art_up",
+			Name:      "upstream",
+			BlobKey:   "runs/upstream-run/artifacts/art_up.zip",
+			SHA256:    strings.Repeat("b", 64),
+			SizeBytes: 12,
+		}}},
+	}}
+	return req
+}
+
+func TestNodeActor_DispatchPopulatesPresignedGetURLs(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-presign-dispatch"
+	nodeAddr := "worker.impl"
+	store := &fakePresigner{}
+	rig := newTestRigWithStore(t, runID, nodeAddr, store)
+
+	req := presignDispatchReq(runID, nodeAddr)
+	resp, err := rig.actor.StartOrResume(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, node.StatusRunning, resp.Status)
+
+	require.Len(t, rig.workers.startCalls, 1)
+	urls := rig.workers.startCalls[0].Req.PresignedGetURLs
+	require.Len(t, urls, 2, "plan plus every import artifact must be presigned")
+	assert.Contains(t, urls[req.PlanBlobKey], req.PlanBlobKey)
+	assert.Contains(t, urls["runs/upstream-run/artifacts/art_up.zip"], "art_up.zip")
+}
+
+func TestNodeActor_DispatchWithoutPresignerKeepsURLMapEmpty(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-local-dispatch"
+	nodeAddr := "worker.impl"
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	rig := newTestRigWithStore(t, runID, nodeAddr, store)
+
+	resp, err := rig.actor.StartOrResume(ctx, presignDispatchReq(runID, nodeAddr))
+	require.NoError(t, err)
+	require.Equal(t, node.StatusRunning, resp.Status)
+	require.Len(t, rig.workers.startCalls, 1)
+	assert.Empty(t, rig.workers.startCalls[0].Req.PresignedGetURLs,
+		"a non-Presigner store must leave the map empty instead of failing dispatch")
+}
+
+func TestNodeActor_MintScopedBlobURLAllowList(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-mint"
+	nodeAddr := "worker.impl"
+	rig := newTestRigWithStore(t, runID, nodeAddr, &fakePresigner{})
+
+	req := presignDispatchReq(runID, nodeAddr)
+	startResp, err := rig.actor.StartOrResume(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), startResp.Epoch)
+	remote, err := node.NewRemoteNodeControlPlane(rig.stub, startResp.Epoch)
+	require.NoError(t, err)
+
+	sum := strings.Repeat("a", 64)
+	nodeKey := checkpointNodeKeyForTest(nodeAddr)
+	otherNodeKey := checkpointNodeKeyForTest("worker.other")
+
+	allowed := []node.MintScopedBlobURLReq{
+		{Epoch: startResp.Epoch, Method: http.MethodPut, Key: daemon.NodeLogBlobKey(runID, nodeAddr, startResp.Epoch), SHA256: sum, SizeBytes: 42},
+		{Epoch: startResp.Epoch, Method: http.MethodPut, Key: "runs/" + runID + "/artifacts/art_new.zip", SHA256: sum, SizeBytes: 42},
+		{Epoch: startResp.Epoch, Method: http.MethodPut, Key: fmt.Sprintf("runs/%s/checkpoints/%s/seq-000001-e%d-artifacts.zip", runID, nodeKey, startResp.Epoch), SHA256: sum, SizeBytes: 42},
+		{Epoch: startResp.Epoch, Method: http.MethodGet, Key: req.PlanBlobKey},
+		{Epoch: startResp.Epoch, Method: http.MethodHead, Key: req.PlanBlobKey},
+		{Epoch: startResp.Epoch, Method: http.MethodGet, Key: "runs/upstream-run/artifacts/art_up.zip"},
+		{Epoch: startResp.Epoch, Method: http.MethodGet, Key: fmt.Sprintf("runs/%s/checkpoints/%s/seq-000002-e1-artifacts.zip", runID, nodeKey)},
+	}
+	for _, r := range allowed {
+		got, mintErr := remote.MintScopedBlobURL(ctx, r)
+		require.NoErrorf(t, mintErr, "method=%s key=%s", r.Method, r.Key)
+		require.NotEmptyf(t, got.URL, "method=%s key=%s", r.Method, r.Key)
+		assert.Equalf(t, r.Method, got.Method, "method=%s key=%s", r.Method, r.Key)
+	}
+
+	denied := []struct {
+		name string
+		req  node.MintScopedBlobURLReq
+	}{
+		{"zero epoch", node.MintScopedBlobURLReq{Epoch: 0, Method: http.MethodGet, Key: req.PlanBlobKey}},
+		{"stale epoch", node.MintScopedBlobURLReq{Epoch: startResp.Epoch + 1, Method: http.MethodGet, Key: req.PlanBlobKey}},
+		{"other run artifact", node.MintScopedBlobURLReq{Epoch: startResp.Epoch, Method: http.MethodPut, Key: "runs/other-run/artifacts/art_new.zip", SHA256: sum, SizeBytes: 1}},
+		{"other node log", node.MintScopedBlobURLReq{Epoch: startResp.Epoch, Method: http.MethodPut, Key: daemon.NodeLogBlobKey(runID, "worker.other", startResp.Epoch), SHA256: sum, SizeBytes: 1}},
+		{"other node checkpoint", node.MintScopedBlobURLReq{Epoch: startResp.Epoch, Method: http.MethodPut, Key: fmt.Sprintf("runs/%s/checkpoints/%s/seq-000001-e1-artifacts.zip", runID, otherNodeKey), SHA256: sum, SizeBytes: 1}},
+		{"put plan", node.MintScopedBlobURLReq{Epoch: startResp.Epoch, Method: http.MethodPut, Key: req.PlanBlobKey, SHA256: sum, SizeBytes: 1}},
+		{"path traversal", node.MintScopedBlobURLReq{Epoch: startResp.Epoch, Method: http.MethodGet, Key: "runs/../secret"}},
+	}
+	for _, tc := range denied {
+		_, mintErr := remote.MintScopedBlobURL(ctx, tc.req)
+		require.Errorf(t, mintErr, "case %q must be denied", tc.name)
+		if tc.req.Epoch != startResp.Epoch || tc.req.Epoch == 0 {
+			require.ErrorIsf(t, mintErr, checkpoint.ErrStaleEpoch, "case %q", tc.name)
+			continue
+		}
+		require.ErrorIsf(t, mintErr, blob.ErrInvalidKey, "case %q", tc.name)
+	}
+}
+
+func TestNodeActor_MintScopedBlobURLPresignUnavailable(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-mint-local"
+	nodeAddr := "worker.impl"
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	rig := newTestRigWithStore(t, runID, nodeAddr, store)
+
+	req := presignDispatchReq(runID, nodeAddr)
+	startResp, err := rig.actor.StartOrResume(ctx, req)
+	require.NoError(t, err)
+
+	got, err := rig.actor.MintScopedBlobURL(ctx, &node.MintScopedBlobURLReq{
+		Epoch:  startResp.Epoch,
+		Method: http.MethodGet,
+		Key:    req.PlanBlobKey,
+	})
+	require.NoError(t, err)
+	assert.False(t, got.OK)
+	assert.Equal(t, "PRESIGN_UNAVAILABLE", got.ErrorCode)
+	assert.Empty(t, got.URL)
+}
+
+func TestNodeActor_MintScopedBlobURLMethodValidation(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-mint-method"
+	nodeAddr := "worker.impl"
+	rig := newTestRigWithStore(t, runID, nodeAddr, &fakePresigner{})
+
+	req := presignDispatchReq(runID, nodeAddr)
+	startResp, err := rig.actor.StartOrResume(ctx, req)
+	require.NoError(t, err)
+	remote, err := node.NewRemoteNodeControlPlane(rig.stub, startResp.Epoch)
+	require.NoError(t, err)
+
+	sum := strings.Repeat("a", 64)
+	logKey := daemon.NodeLogBlobKey(runID, nodeAddr, startResp.Epoch)
+
+	// Accepted verbs are case-insensitive.
+	for _, method := range []string{"get", "Get", "HEAD", "head", "PUT", "Put"} {
+		mintReq := node.MintScopedBlobURLReq{Epoch: startResp.Epoch, Method: method, Key: req.PlanBlobKey}
+		if strings.EqualFold(method, http.MethodPut) {
+			mintReq = node.MintScopedBlobURLReq{Epoch: startResp.Epoch, Method: method, Key: logKey, SHA256: sum, SizeBytes: 1}
+		}
+		got, mintErr := remote.MintScopedBlobURL(ctx, mintReq)
+		require.NoErrorf(t, mintErr, "method=%q", method)
+		assert.Equal(t, strings.ToUpper(method), got.Method, "method=%q", method)
+	}
+
+	// Empty and unsupported verbs are denied with the invalid-key sentinel, never defaulted.
+	for _, method := range []string{"", "  ", "DELETE", "PATCH", "POST", "OPTIONS", "getty"} {
+		_, mintErr := remote.MintScopedBlobURL(ctx, node.MintScopedBlobURLReq{
+			Epoch:     startResp.Epoch,
+			Method:    method,
+			Key:       logKey,
+			SHA256:    sum,
+			SizeBytes: 1,
+		})
+		require.Errorf(t, mintErr, "method=%q must be denied", method)
+		require.ErrorIsf(t, mintErr, blob.ErrInvalidKey, "method=%q", method)
+	}
+
+	// The raw actor response must carry BLOB_INVALID_KEY, not INVALID_INPUT.
+	raw, err := rig.actor.MintScopedBlobURL(ctx, &node.MintScopedBlobURLReq{
+		Epoch:  startResp.Epoch,
+		Method: http.MethodDelete,
+		Key:    logKey,
+	})
+	require.NoError(t, err)
+	assert.False(t, raw.OK)
+	assert.Equal(t, "BLOB_INVALID_KEY", raw.ErrorCode)
+}
+
+func TestNodeActor_MintScopedBlobURLCheckpointKeyRequiresCanonicalSequence(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-mint-seq"
+	nodeAddr := "worker.impl"
+	rig := newTestRigWithStore(t, runID, nodeAddr, &fakePresigner{})
+
+	req := presignDispatchReq(runID, nodeAddr)
+	startResp, err := rig.actor.StartOrResume(ctx, req)
+	require.NoError(t, err)
+	remote, err := node.NewRemoteNodeControlPlane(rig.stub, startResp.Epoch)
+	require.NoError(t, err)
+
+	sum := strings.Repeat("a", 64)
+	nodeKey := checkpointNodeKeyForTest(nodeAddr)
+	checkpointKey := func(seq string) string {
+		return fmt.Sprintf("runs/%s/checkpoints/%s/seq-%s-e%d-artifacts.zip", runID, nodeKey, seq, startResp.Epoch)
+	}
+
+	// Canonical six-digit sequence is allowed for PUT (and for historical GET).
+	got, err := remote.MintScopedBlobURL(ctx, node.MintScopedBlobURLReq{
+		Epoch:     startResp.Epoch,
+		Method:    http.MethodPut,
+		Key:       checkpointKey("000001"),
+		SHA256:    sum,
+		SizeBytes: 1,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, http.MethodPut, got.Method)
+
+	for _, seq := range []string{"1", "01", "00001", "0000001", "00000001", "abc123", "-00001", "000000 "} {
+		key := checkpointKey(seq)
+		_, putErr := remote.MintScopedBlobURL(ctx, node.MintScopedBlobURLReq{
+			Epoch:     startResp.Epoch,
+			Method:    http.MethodPut,
+			Key:       key,
+			SHA256:    sum,
+			SizeBytes: 1,
+		})
+		require.Errorf(t, putErr, "PUT seq=%q must be denied", seq)
+		require.ErrorIsf(t, putErr, blob.ErrInvalidKey, "PUT seq=%q", seq)
+
+		_, getErr := remote.MintScopedBlobURL(ctx, node.MintScopedBlobURLReq{
+			Epoch:  startResp.Epoch,
+			Method: http.MethodGet,
+			Key:    key,
+		})
+		require.Errorf(t, getErr, "GET seq=%q must be denied", seq)
+		require.ErrorIsf(t, getErr, blob.ErrInvalidKey, "GET seq=%q", seq)
+	}
+}
+
+// TestNodeActor_MintScopedBlobURLRequiresActiveExecution covers QC-004 and part of
+// QC-007: leaving active execution fences minting even when the epoch is unchanged.
+func TestNodeActor_MintScopedBlobURLRequiresActiveExecution(t *testing.T) {
+	ctx := context.Background()
+	cases := []struct {
+		name     string
+		outcome  runner.OutcomeStatus
+		expected node.NodeStatus
+	}{
+		{"failed", runner.StatusFailed, node.StatusFailed},
+		{"waiting human", runner.StatusWaitingHuman, node.StatusWaitingHuman},
+		{"succeeded", runner.StatusSucceeded, node.StatusSucceeded},
+		{"fallback triggered", runner.StatusFallbackTriggered, node.StatusFallbackTriggered},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runID := "run-mint-inactive-" + strings.ReplaceAll(tc.name, " ", "-")
+			nodeAddr := "worker.impl"
+			store := &fakePresigner{}
+			rig := newTestRigWithStore(t, runID, nodeAddr, store)
+
+			start, err := rig.actor.StartOrResume(ctx, presignDispatchReq(runID, nodeAddr))
+			require.NoError(t, err)
+			require.Equal(t, node.StatusRunning, start.Status)
+
+			out, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+				RunID:    runID,
+				NodeAddr: nodeAddr,
+				Epoch:    start.Epoch,
+				Outcome:  runner.NodeOutcome{Status: tc.outcome, FailureReason: "left active execution"},
+			})
+			require.NoError(t, err)
+			require.True(t, out.Accepted)
+			require.Equal(t, tc.expected, out.Status)
+			require.Equal(t, start.Epoch, out.CurrentEpoch,
+				"the epoch is unchanged, so only the active-execution fence can deny minting")
+
+			store.reset()
+			got, err := rig.actor.MintScopedBlobURL(ctx, &node.MintScopedBlobURLReq{
+				Epoch:     start.Epoch,
+				Method:    http.MethodPut,
+				Key:       daemon.NodeLogBlobKey(runID, nodeAddr, start.Epoch),
+				SHA256:    strings.Repeat("a", 64),
+				SizeBytes: 1,
+			})
+			require.NoError(t, err)
+			assert.False(t, got.OK)
+			assert.True(t, got.StaleEpoch)
+			assert.Equal(t, "STALE_EPOCH", got.ErrorCode)
+			assert.Zero(t, store.callCount(), "a fenced request must never reach the presigner")
+		})
+	}
+}
+
+// TestNodeActor_MintScopedBlobURLDeniedWhileManuallyPaused covers the manual-pause
+// half of QC-007's denial matrix.
+func TestNodeActor_MintScopedBlobURLDeniedWhileManuallyPaused(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-mint-paused"
+	nodeAddr := "worker.impl"
+	store := &fakePresigner{}
+	rig := newTestRigWithStore(t, runID, nodeAddr, store)
+
+	start, err := rig.actor.StartOrResume(ctx, presignDispatchReq(runID, nodeAddr))
+	require.NoError(t, err)
+	pauseResp, err := rig.actor.PauseNode(ctx, &node.PauseNodeReq{Mode: "immediate", Reason: "maintenance"})
+	require.NoError(t, err)
+	require.True(t, pauseResp.AbortedWorker)
+
+	store.reset()
+	got, err := rig.actor.MintScopedBlobURL(ctx, &node.MintScopedBlobURLReq{
+		Epoch:     pauseResp.Epoch,
+		Method:    http.MethodPut,
+		Key:       daemon.NodeLogBlobKey(runID, nodeAddr, pauseResp.Epoch),
+		SHA256:    strings.Repeat("a", 64),
+		SizeBytes: 1,
+	})
+	require.NoError(t, err)
+	assert.False(t, got.OK)
+	assert.True(t, got.StaleEpoch)
+	assert.Equal(t, "STALE_EPOCH", got.ErrorCode)
+	assert.Zero(t, store.callCount(), "a paused node must never receive a scoped URL")
+	assert.Greater(t, pauseResp.Epoch, start.Epoch, "sanity: immediate pause bumps the epoch")
+}
+
+// TestNodeActor_MintScopedBlobURLRejectsInvalidPutThroughRPC covers QC-007's
+// digest/size validation precedence at the remote-client boundary.
+func TestNodeActor_MintScopedBlobURLRejectsInvalidPutThroughRPC(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-mint-invalid-put"
+	nodeAddr := "worker.impl"
+	store := &fakePresigner{}
+	rig := newTestRigWithStore(t, runID, nodeAddr, store)
+
+	start, err := rig.actor.StartOrResume(ctx, presignDispatchReq(runID, nodeAddr))
+	require.NoError(t, err)
+	remote, err := node.NewRemoteNodeControlPlane(rig.stub, start.Epoch)
+	require.NoError(t, err)
+	logKey := daemon.NodeLogBlobKey(runID, nodeAddr, start.Epoch)
+
+	store.reset()
+	_, err = remote.MintScopedBlobURL(ctx, node.MintScopedBlobURLReq{
+		Epoch:     start.Epoch,
+		Method:    http.MethodPut,
+		Key:       logKey,
+		SHA256:    "not-a-sha256",
+		SizeBytes: 1,
+	})
+	require.ErrorIs(t, err, blob.ErrDigestMismatch)
+
+	_, err = remote.MintScopedBlobURL(ctx, node.MintScopedBlobURLReq{
+		Epoch:     start.Epoch,
+		Method:    http.MethodPut,
+		Key:       logKey,
+		SHA256:    strings.Repeat("a", 64),
+		SizeBytes: -1,
+	})
+	require.ErrorIs(t, err, blob.ErrDigestMismatch)
+
+	assert.Zero(t, store.callCount(), "invalid PUT requests must never be signed")
+}
+
+// TestNodeActor_MintScopedBlobURLRejectsUnownedObjectsAtCurrentEpoch covers QC-007:
+// a current-epoch request still cannot name another node's log or another epoch's
+// checkpoint staging object.
+func TestNodeActor_MintScopedBlobURLRejectsUnownedObjectsAtCurrentEpoch(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-mint-unowned"
+	nodeAddr := "worker.impl"
+	store := &fakePresigner{}
+	rig := newTestRigWithStore(t, runID, nodeAddr, store)
+
+	start, err := rig.actor.StartOrResume(ctx, presignDispatchReq(runID, nodeAddr))
+	require.NoError(t, err)
+	_, err = rig.actor.PauseNode(ctx, &node.PauseNodeReq{Mode: "immediate", Reason: "promote epoch"})
+	require.NoError(t, err)
+	resume, err := rig.actor.StartOrResume(ctx, presignDispatchReq(runID, nodeAddr))
+	require.NoError(t, err)
+	require.Greater(t, resume.Epoch, start.Epoch)
+	currentEpoch := resume.Epoch
+
+	remote, err := node.NewRemoteNodeControlPlane(rig.stub, currentEpoch)
+	require.NoError(t, err)
+	nodeKey := checkpointNodeKeyForTest(nodeAddr)
+	otherNodeKey := checkpointNodeKeyForTest("worker.other")
+	sum := strings.Repeat("a", 64)
+
+	denied := []node.MintScopedBlobURLReq{
+		{
+			Epoch:     currentEpoch,
+			Method:    http.MethodPut,
+			Key:       daemon.NodeLogBlobKey(runID, "worker.other", currentEpoch),
+			SHA256:    sum,
+			SizeBytes: 1,
+		},
+		{
+			Epoch:     currentEpoch,
+			Method:    http.MethodPut,
+			Key:       fmt.Sprintf("runs/%s/checkpoints/%s/seq-000001-e%d-artifacts.zip", runID, nodeKey, start.Epoch),
+			SHA256:    sum,
+			SizeBytes: 1,
+		},
+		{
+			Epoch:  currentEpoch,
+			Method: http.MethodGet,
+			Key:    fmt.Sprintf("runs/%s/checkpoints/%s/seq-000001-e%d-artifacts.zip", runID, otherNodeKey, currentEpoch),
+		},
+	}
+	store.reset()
+	for i, req := range denied {
+		_, mintErr := remote.MintScopedBlobURL(ctx, req)
+		require.ErrorIs(t, mintErr, blob.ErrInvalidKey, "case %d: %s", i, req.Key)
+	}
+	assert.Zero(t, store.callCount(), "unowned objects must never be signed")
+}
+
+// TestNodeActor_MintScopedBlobURLClampsTTL covers QC-005: TTLSeconds must be bounded
+// in seconds before conversion so huge positives cannot wrap into a negative duration.
+func TestNodeActor_MintScopedBlobURLClampsTTL(t *testing.T) {
+	ctx := context.Background()
+	const sigV4MaxTTL = 7 * 24 * time.Hour
+	cases := []struct {
+		name       string
+		ttlSeconds int64
+		want       time.Duration
+	}{
+		{"default", 0, blob.DefaultPresignTTL},
+		{"explicit", 300, 5 * time.Minute},
+		{"max int64", math.MaxInt64, sigV4MaxTTL},
+		{"beyond sigv4 cap", int64(8 * 24 * 3600), sigV4MaxTTL},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runID := "run-mint-ttl-" + strings.ReplaceAll(tc.name, " ", "-")
+			nodeAddr := "worker.impl"
+			store := &fakePresigner{}
+			rig := newTestRigWithStore(t, runID, nodeAddr, store)
+
+			start, err := rig.actor.StartOrResume(ctx, presignDispatchReq(runID, nodeAddr))
+			require.NoError(t, err)
+
+			before := time.Now()
+			got, err := rig.actor.MintScopedBlobURL(ctx, &node.MintScopedBlobURLReq{
+				Epoch:      start.Epoch,
+				Method:     http.MethodPut,
+				Key:        daemon.NodeLogBlobKey(runID, nodeAddr, start.Epoch),
+				SHA256:     strings.Repeat("a", 64),
+				SizeBytes:  1,
+				TTLSeconds: tc.ttlSeconds,
+			})
+			require.NoError(t, err)
+			require.True(t, got.OK)
+			assert.Equal(t, tc.want, store.lastTTL(), "the TTL handed to the presigner must be clamped in seconds")
+			assert.WithinDuration(t, before.Add(tc.want), got.ExpiresAt, 30*time.Second)
+		})
+	}
+}
+
+// TestNodeActor_DispatchPresignsHistoricalCheckpointSnapshots covers QC-006.
+func TestNodeActor_DispatchPresignsHistoricalCheckpointSnapshots(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-presign-ckpt"
+	nodeAddr := "worker.impl"
+	store := &fakePresigner{}
+	rig := newTestRigWithStore(t, runID, nodeAddr, store)
+
+	req := presignDispatchReq(runID, nodeAddr)
+	start, err := rig.actor.StartOrResume(ctx, req)
+	require.NoError(t, err)
+	require.Len(t, rig.workers.startCalls, 1)
+
+	remote, err := node.NewRemoteNodeControlPlane(rig.stub, start.Epoch)
+	require.NoError(t, err)
+	ckptBranch := git.CheckpointBranchName(runID, nodeAddr, start.Epoch)
+	seq, err := remote.BeginCheckpoint(ctx, start.Epoch, ckptBranch, sha1, session.DiaryInput{
+		Completed: []string{"step"},
+		NextSteps: []string{"next"},
+	})
+	require.NoError(t, err)
+	snapshotKey := fmt.Sprintf("runs/%s/checkpoints/%s/seq-%06d-e%d-artifacts.zip",
+		runID, checkpointNodeKeyForTest(nodeAddr), seq, start.Epoch)
+	err = remote.CompleteCheckpoint(ctx, start.Epoch, seq, sha3, &blob.ObjectMeta{
+		Key:       snapshotKey,
+		SHA256:    strings.Repeat("c", 64),
+		SizeBytes: 12,
+	})
+	require.NoError(t, err)
+
+	deadResp, err := rig.actor.OnWorkerDead(ctx, &registry.WorkerDeadNotification{
+		LeaseID:   start.LeaseID,
+		ProcessID: start.WorkerProcessID,
+		AppID:     start.WorkerAppID,
+		Reason:    "force redispatch",
+	})
+	require.NoError(t, err)
+	require.True(t, deadResp.Handled)
+	require.Len(t, rig.workers.startCalls, 2)
+
+	urls := rig.workers.startCalls[1].Req.PresignedGetURLs
+	assert.Contains(t, urls, snapshotKey, "redispatch must pre-sign historical checkpoint snapshots")
+	assert.Contains(t, urls, req.PlanBlobKey)
+	assert.Contains(t, urls, "runs/upstream-run/artifacts/art_up.zip")
+}
+
+// TestNodeActor_DispatchPresignedGetURLsToleratePartialSigningFailure covers QC-007's
+// partial-failure half: a failing key is omitted while the rest still dispatch.
+func TestNodeActor_DispatchPresignedGetURLsToleratePartialSigningFailure(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-presign-partial"
+	nodeAddr := "worker.impl"
+	importKey := "runs/upstream-run/artifacts/art_up.zip"
+	store := &fakePresigner{getFailKeys: map[string]error{}}
+
+	req := presignDispatchReq(runID, nodeAddr)
+	store.getFailKeys[req.PlanBlobKey] = errors.New("presign backend unavailable")
+	rig := newTestRigWithStore(t, runID, nodeAddr, store)
+
+	resp, err := rig.actor.StartOrResume(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, node.StatusRunning, resp.Status, "a presign failure must not fail dispatch")
+	require.Len(t, rig.workers.startCalls, 1)
+
+	urls := rig.workers.startCalls[0].Req.PresignedGetURLs
+	require.Len(t, urls, 1)
+	assert.Contains(t, urls, importKey)
+	assert.NotContains(t, urls, req.PlanBlobKey)
+}
+
+// TestNodeActor_DispatchPresignedGetURLsDeduplicatesRepeatedKeys covers QC-007's
+// deduplication half: one key is signed exactly once.
+func TestNodeActor_DispatchPresignedGetURLsDeduplicatesRepeatedKeys(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-presign-dedup"
+	nodeAddr := "worker.impl"
+	store := &fakePresigner{}
+	rig := newTestRigWithStore(t, runID, nodeAddr, store)
+
+	req := presignDispatchReq(runID, nodeAddr)
+	req.Imports[0].Sources = append(req.Imports[0].Sources, artifact.ImportSource{Artifact: artifact.PublishedArtifact{
+		ID:        "art_dup",
+		Name:      "duplicate",
+		BlobKey:   req.PlanBlobKey,
+		SHA256:    strings.Repeat("d", 64),
+		SizeBytes: 3,
+	}})
+
+	resp, err := rig.actor.StartOrResume(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, node.StatusRunning, resp.Status)
+
+	urls := rig.workers.startCalls[0].Req.PresignedGetURLs
+	require.Len(t, urls, 2, "duplicate keys must collapse into a single map entry")
+	occurrences := 0
+	for _, key := range store.getKeys {
+		if key == req.PlanBlobKey {
+			occurrences++
+		}
+	}
+	assert.Equal(t, 1, occurrences, "a duplicated key must be presigned exactly once")
 }

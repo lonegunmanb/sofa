@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -15,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
@@ -1281,4 +1284,118 @@ func TestMergeActor_DeduplicatesFailedTicketButAllowsRetryAfterCancelled(t *test
 	assert.False(t, afterResume.Deduplicated, "cancelled tickets must remain retryable at the same epoch")
 	assert.NotEqual(t, beforeCancel.Ticket.RequestID, afterResume.Ticket.RequestID)
 	assert.Len(t, disp.Started(), 3)
+}
+
+type mergeFakePresigner struct{}
+
+var errMergeFakeNoStore = errors.New("mergeFakePresigner does not store objects")
+
+func (mergeFakePresigner) Put(context.Context, string, io.Reader, string) (blob.ObjectMeta, error) {
+	return blob.ObjectMeta{}, errMergeFakeNoStore
+}
+
+func (mergeFakePresigner) Get(context.Context, string, string) (io.ReadCloser, blob.ObjectMeta, error) {
+	return nil, blob.ObjectMeta{}, errMergeFakeNoStore
+}
+
+func (mergeFakePresigner) Stat(context.Context, string) (blob.ObjectMeta, error) {
+	return blob.ObjectMeta{}, errMergeFakeNoStore
+}
+
+func (mergeFakePresigner) Delete(context.Context, string) error { return errMergeFakeNoStore }
+
+func (mergeFakePresigner) DeletePrefix(context.Context, string) error { return errMergeFakeNoStore }
+
+func (mergeFakePresigner) PresignGet(_ context.Context, key string, _ time.Duration) (blob.PresignedURL, error) {
+	return blob.PresignedURL{
+		URL:       "https://presign.example/" + key + "?X-Amz-Signature=stub",
+		Method:    http.MethodGet,
+		ExpiresAt: time.Now().Add(blob.DefaultPresignTTL),
+	}, nil
+}
+
+func (p mergeFakePresigner) PresignHead(ctx context.Context, key string, ttl time.Duration) (blob.PresignedURL, error) {
+	out, err := p.PresignGet(ctx, key, ttl)
+	out.Method = http.MethodHead
+	return out, err
+}
+
+func (mergeFakePresigner) PresignPut(context.Context, string, string, int64, time.Duration) (blob.PresignedURL, error) {
+	return blob.PresignedURL{}, errors.New("not needed")
+}
+
+var _ blob.Presigner = mergeFakePresigner{}
+
+func newTestMergeActorWithStore(t *testing.T, actorID string, slotMgr *fakeSlotManager, disp *fakeMergeWorkerDispatcher, cfg *fakeConfigResolver, notifier *fakeRunMergeNotifier, rem *fakeReminderScheduler, store blob.Store) (*merge.MergeActor, *memoryStateManager) {
+	t.Helper()
+	sm := newMemoryStateManager()
+	a := merge.NewMergeActor(merge.Options{
+		ConfigResolver:    cfg,
+		SlotManager:       slotMgr,
+		WorkerDispatcher:  disp,
+		RunNotifier:       notifier,
+		ReminderScheduler: rem,
+		SlotRetryInterval: 50 * time.Millisecond,
+		BlobStore:         store,
+	})
+	a.SetID(actorID)
+	a.SetStateManager(sm)
+	return a, sm
+}
+
+func mergePresignTestReq(runID, planBlobKey string) *merge.EnqueueCandidateReq {
+	return &merge.EnqueueCandidateReq{
+		RunID:           runID,
+		MergeNodeAddr:   "merge.int",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.a",
+		SourceEpoch:     1,
+		RepoURL:         "https://example.com/org/repo.git",
+		BasedSource:     "main",
+		BaseSHA:         sha1,
+		CandidateBranch: "sofa/work/" + runID + "/a",
+		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+		PlanBlobKey:     planBlobKey,
+		PlanSHA256:      sha3,
+	}
+}
+
+func TestMergeActor_DispatchPopulatesPresignedGetURLs(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName("run-merge-presign", "merge.int"))
+	require.NoError(t, err)
+	disp := &fakeMergeWorkerDispatcher{}
+	a, _ := newTestMergeActorWithStore(t, actorID, newFakeSlotManager(2), disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{}, mergeFakePresigner{})
+
+	planKey := "runs/run-merge-presign/plan/plan.sofaplan"
+	resp, err := a.EnqueueCandidate(ctx, mergePresignTestReq("run-merge-presign", planKey))
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+
+	started := disp.Started()
+	require.Len(t, started, 1)
+	require.Contains(t, started[0].Req.PresignedGetURLs, planKey)
+	assert.Contains(t, started[0].Req.PresignedGetURLs[planKey], planKey)
+}
+
+func TestMergeActor_DispatchWithoutPresignerKeepsURLMapEmpty(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName("run-merge-local", "merge.int"))
+	require.NoError(t, err)
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	disp := &fakeMergeWorkerDispatcher{}
+	a, _ := newTestMergeActorWithStore(t, actorID, newFakeSlotManager(2), disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{}, store)
+
+	planKey := "runs/run-merge-local/plan/plan.sofaplan"
+	resp, err := a.EnqueueCandidate(ctx, mergePresignTestReq("run-merge-local", planKey))
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+
+	started := disp.Started()
+	require.Len(t, started, 1)
+	assert.Empty(t, started[0].Req.PresignedGetURLs,
+		"a non-Presigner store must leave the map empty without failing dispatch")
 }

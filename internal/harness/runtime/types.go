@@ -191,6 +191,8 @@ const (
 	EventGatekeeperStart
 	EventGatekeeperFailure
 	EventGatekeeperResult
+	EventHumanInterjection
+	EventBoardMessage
 )
 
 // TokenUsage reports model token accounting metrics.

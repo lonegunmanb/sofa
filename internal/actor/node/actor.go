@@ -2,12 +2,17 @@ package node
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
+	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -127,6 +132,7 @@ type Options struct {
 	WorkerDispatcher  WorkerDispatcher
 	RunNotifier       RunNotifier
 	ReminderScheduler ReminderScheduler
+	BlobStore         blob.Store
 	Clock             func() time.Time
 	SlotRetryInterval time.Duration
 	ReminderName      string
@@ -143,6 +149,7 @@ type NodeActor struct {
 	workerDispatcher  WorkerDispatcher
 	runNotifier       RunNotifier
 	reminderScheduler ReminderScheduler
+	blobStore         blob.Store
 	clock             func() time.Time
 	slotRetryInterval time.Duration
 	reminderName      string
@@ -170,6 +177,7 @@ func NewNodeActor(opts Options) *NodeActor {
 		workerDispatcher:  opts.WorkerDispatcher,
 		runNotifier:       opts.RunNotifier,
 		reminderScheduler: opts.ReminderScheduler,
+		blobStore:         opts.BlobStore,
 		clock:             clock,
 		slotRetryInterval: interval,
 		reminderName:      remName,
@@ -1876,7 +1884,7 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		return a.failDispatch(ctx, expectedEpoch, notifyRun, "node: worker dispatcher unavailable")
 	}
 
-	startReq := buildDaemonStartNodeRequest(spec, expectedEpoch, claimResp, resolvedEnv, secretKeys)
+	startReq := buildDaemonStartNodeRequest(spec, expectedEpoch, claimResp, resolvedEnv, secretKeys, a.presignedGetURLs(ctx, &state, spec))
 	startResp, startErr := dispatcher.StartNode(ctx, claimResp.AppID, startReq)
 	if startErr != nil || !startResp.Accepted {
 		errMsg := "worker rejected start_node"
@@ -2209,7 +2217,7 @@ func collectRequiredKeys(spec *DispatchSpec) []string {
 	return keys
 }
 
-func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string) daemon.StartNodeRequest {
+func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string) daemon.StartNodeRequest {
 	auth := git.AuthConfig{
 		TokenRef:  cloneStrPtr(spec.TokenRef),
 		SSHKeyRef: cloneStrPtr(spec.SSHKeyRef),
@@ -2247,6 +2255,7 @@ func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *regist
 		MaxArtifactReworks:    spec.MaxArtifactReworks,
 		StallTimeout:          spec.StallTimeout,
 		WatchdogCheckInterval: spec.WatchdogCheckInterval,
+		PresignedGetURLs:      presignedGetURLs,
 	}
 }
 
@@ -2372,6 +2381,328 @@ func clearLeaseLocked(state *persistedNodeState) {
 
 func isTerminalStatus(st NodeStatus) bool {
 	return st == StatusSucceeded || st == StatusFallbackTriggered
+}
+
+// checkpointObjectRe matches the checkpoint staging object names written by
+// internal/checkpoint, capturing the execution epoch they belong to.
+var checkpointObjectRe = regexp.MustCompile(`^seq-[0-9]{6}-e([0-9]+)-artifacts\.zip$`)
+
+// MintScopedBlobURL mints a short-lived scoped object URL after enforcing the epoch
+// fence and a strict, host-side key allow-list. The URL carries no long-lived
+// credentials, so a leaked URL cannot exceed the node's own reachable objects.
+func (a *NodeActor) MintScopedBlobURL(ctx context.Context, req *MintScopedBlobURLReq) (*MintScopedBlobURLResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		req = &MintScopedBlobURLReq{}
+	}
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	a.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+
+	if req.Epoch == 0 || req.Epoch != state.CurrentEpoch || state.ManualPaused || !isActiveExecutionStatus(state.Status) {
+		return &MintScopedBlobURLResp{
+			OK:           false,
+			StaleEpoch:   true,
+			ErrorCode:    errCodeStaleEpoch,
+			ErrorMessage: checkpoint.ErrStaleEpoch.Error(),
+		}, nil
+	}
+
+	if err := blob.ValidateKey(req.Key); err != nil {
+		return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobInvalidKey, ErrorMessage: err.Error()}, nil
+	}
+
+	presigner, ok := a.blobStore.(blob.Presigner)
+	if !ok {
+		return &MintScopedBlobURLResp{
+			OK:           false,
+			ErrorCode:    errCodePresignUnavailable,
+			ErrorMessage: blob.ErrPresignerUnavailable.Error(),
+		}, nil
+	}
+
+	method := strings.ToUpper(strings.TrimSpace(req.Method))
+	switch method {
+	case http.MethodGet, http.MethodHead:
+	case http.MethodPut:
+		if !blob.IsValidSHA256Hex(req.SHA256) {
+			return &MintScopedBlobURLResp{
+				OK:           false,
+				ErrorCode:    errCodeBlobDigestMismatch,
+				ErrorMessage: fmt.Sprintf("%v: sha256 must be 64 lowercase hex characters", blob.ErrDigestMismatch),
+			}, nil
+		}
+		if req.SizeBytes < 0 {
+			return &MintScopedBlobURLResp{
+				OK:           false,
+				ErrorCode:    errCodeBlobDigestMismatch,
+				ErrorMessage: fmt.Sprintf("%v: size_bytes must be non-negative", blob.ErrDigestMismatch),
+			}, nil
+		}
+	default:
+		return &MintScopedBlobURLResp{
+			OK:           false,
+			ErrorCode:    errCodeBlobInvalidKey,
+			ErrorMessage: fmt.Sprintf("%v: unsupported method %q (only GET, HEAD and PUT are allowed)", blob.ErrInvalidKey, req.Method),
+		}, nil
+	}
+	if err := mintScopedKeyAllowed(&state, req, method); err != nil {
+		return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobInvalidKey, ErrorMessage: err.Error()}, nil
+	}
+
+	// Clamp in seconds before converting to time.Duration: a huge positive
+	// TTLSeconds would otherwise overflow the int64 nanosecond product and wrap to
+	// a negative duration (which the presigner would read as "use the default").
+	ttlSeconds := req.TTLSeconds
+	if ttlSeconds > maxPresignTTLSeconds {
+		ttlSeconds = maxPresignTTLSeconds
+	}
+	ttl := blob.DefaultPresignTTL
+	if ttlSeconds > 0 {
+		ttl = time.Duration(ttlSeconds) * time.Second
+	}
+	var out blob.PresignedURL
+	switch method {
+	case http.MethodGet:
+		out, err = presigner.PresignGet(ctx, req.Key, ttl)
+	case http.MethodHead:
+		out, err = presigner.PresignHead(ctx, req.Key, ttl)
+	case http.MethodPut:
+		out, err = presigner.PresignPut(ctx, req.Key, req.SHA256, req.SizeBytes, ttl)
+	default:
+		// Unreachable: the method switch above already rejected anything but GET/HEAD/PUT.
+		return &MintScopedBlobURLResp{
+			OK:           false,
+			ErrorCode:    errCodeBlobInvalidKey,
+			ErrorMessage: fmt.Sprintf("%v: unsupported method %q", blob.ErrInvalidKey, req.Method),
+		}, nil
+	}
+	if err != nil {
+		switch {
+		case errors.Is(err, blob.ErrInvalidKey):
+			return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobInvalidKey, ErrorMessage: err.Error()}, nil
+		case errors.Is(err, blob.ErrDigestMismatch):
+			return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodeBlobDigestMismatch, ErrorMessage: err.Error()}, nil
+		case errors.Is(err, blob.ErrPresignerUnavailable):
+			return &MintScopedBlobURLResp{OK: false, ErrorCode: errCodePresignUnavailable, ErrorMessage: err.Error()}, nil
+		}
+		return nil, err
+	}
+	return &MintScopedBlobURLResp{
+		OK:        true,
+		URL:       out.URL,
+		Method:    out.Method,
+		ExpiresAt: out.ExpiresAt,
+		Headers:   out.Headers,
+	}, nil
+}
+
+// presignedGetURLs returns read URLs for the dispatch's plan and import artifacts
+// plus the node's own historical checkpoint staging snapshots (blueprint §1.3),
+// deduplicated by key, when the blob store can presign. Non-presigning stores yield
+// nil so local runs keep dispatching with empty URLs.
+func (a *NodeActor) presignedGetURLs(ctx context.Context, state *persistedNodeState, spec *DispatchSpec) map[string]string {
+	presigner, ok := a.blobStore.(blob.Presigner)
+	if !ok || spec == nil {
+		return nil
+	}
+	keys := make([]string, 0, 1+len(spec.Imports))
+	if spec.PlanBlobKey != "" {
+		keys = append(keys, spec.PlanBlobKey)
+	}
+	for _, imp := range spec.Imports {
+		for _, src := range imp.Sources {
+			if src.Artifact.BlobKey != "" {
+				keys = append(keys, src.Artifact.BlobKey)
+			}
+		}
+	}
+	keys = append(keys, historicalCheckpointBlobKeys(state)...)
+	urls := make(map[string]string, len(keys))
+	for _, key := range keys {
+		if _, seen := urls[key]; seen {
+			continue
+		}
+		out, err := presigner.PresignGet(ctx, key, blob.DefaultPresignTTL)
+		if err != nil || out.URL == "" {
+			continue
+		}
+		urls[key] = out.URL
+	}
+	if len(urls) == 0 {
+		return nil
+	}
+	return urls
+}
+
+// mintScopedKeyAllowed enforces the per-method object-key allow-list. Only the
+// node's own current-epoch logs, artifacts, and checkpoint staging objects may be
+// written, and only its own plan, import sources, and historical checkpoints may
+// be read.
+func mintScopedKeyAllowed(state *persistedNodeState, req *MintScopedBlobURLReq, method string) error {
+	if err := blob.ValidateKey(req.Key); err != nil {
+		return err
+	}
+	runSegment := sanitizeRunSegment(state.RunID)
+	nodeSegment := sanitizeNodeSegment(state.NodeAddr)
+	checkpointPrefix := "runs/" + runSegment + "/checkpoints/" + nodeSegment + "/"
+	artifactPrefix := "runs/" + runSegment + "/artifacts/"
+
+	switch method {
+	case http.MethodPut:
+		if req.Key == daemon.NodeLogBlobKey(state.RunID, state.NodeAddr, req.Epoch) {
+			return nil
+		}
+		if name, ok := strings.CutPrefix(req.Key, artifactPrefix); ok && isArtifactObjectName(name) {
+			return nil
+		}
+		if name, ok := strings.CutPrefix(req.Key, checkpointPrefix); ok {
+			if epoch, ok := checkpointObjectEpoch(name); ok && epoch == req.Epoch {
+				return nil
+			}
+		}
+	case http.MethodGet, http.MethodHead:
+		if state.Dispatch != nil {
+			if state.Dispatch.PlanBlobKey != "" && req.Key == state.Dispatch.PlanBlobKey {
+				return nil
+			}
+			for _, imp := range state.Dispatch.Imports {
+				for _, src := range imp.Sources {
+					if src.Artifact.BlobKey != "" && req.Key == src.Artifact.BlobKey {
+						return nil
+					}
+				}
+			}
+		}
+		if name, ok := strings.CutPrefix(req.Key, checkpointPrefix); ok {
+			if _, ok := checkpointObjectEpoch(name); ok {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("%w: %q is not reachable by node %s(%s) via %s", blob.ErrInvalidKey, req.Key, state.NodeAddr, runSegment, method)
+}
+
+func isArtifactObjectName(name string) bool {
+	return name != "" && !strings.Contains(name, "/") && strings.HasSuffix(name, ".zip")
+}
+
+// maxPresignTTLSeconds is the SigV4 X-Amz-Expires ceiling in seconds (7 days).
+const maxPresignTTLSeconds int64 = 7 * 24 * 3600
+
+// isActiveExecutionStatus reports whether the node is actively executing and
+// therefore allowed to mint scoped blob URLs. Only RUNNING qualifies: leaving
+// active execution (FAILED, WAITING_HUMAN, SUCCEEDED, ...) fences minting even
+// when the epoch itself is unchanged.
+func isActiveExecutionStatus(status NodeStatus) bool {
+	return status == StatusRunning
+}
+
+// historicalCheckpointBlobKeys returns the node's own staged checkpoint snapshot
+// keys recorded in persisted state, filtered to the canonical
+// runs/<run>/checkpoints/<node>/seq-NNNNNN-e<E>-artifacts.zip shape and deduped.
+func historicalCheckpointBlobKeys(state *persistedNodeState) []string {
+	if state == nil || len(state.Checkpoints) == 0 {
+		return nil
+	}
+	checkpointPrefix := "runs/" + sanitizeRunSegment(state.RunID) + "/checkpoints/" + sanitizeNodeSegment(state.NodeAddr) + "/"
+	keys := make([]string, 0, len(state.Checkpoints))
+	seen := make(map[string]struct{}, len(state.Checkpoints))
+	for _, rec := range state.Checkpoints {
+		if rec.ArtifactsSnapshot == nil {
+			continue
+		}
+		key := rec.ArtifactsSnapshot.Key
+		if key == "" {
+			continue
+		}
+		name, ok := strings.CutPrefix(key, checkpointPrefix)
+		if !ok {
+			continue
+		}
+		if _, ok := checkpointObjectEpoch(name); !ok {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		keys = append(keys, key)
+	}
+	return keys
+}
+
+func checkpointObjectEpoch(name string) (uint64, bool) {
+	m := checkpointObjectRe.FindStringSubmatch(name)
+	if m == nil {
+		return 0, false
+	}
+	epoch, err := strconv.ParseUint(m[1], 10, 64)
+	if err != nil {
+		return 0, false
+	}
+	return epoch, true
+}
+
+// sanitizeRunSegment mirrors internal/checkpoint's run segment sanitizer so the
+// allow-list matches the keys produced by the checkpoint manager.
+func sanitizeRunSegment(runID string) string {
+	var b strings.Builder
+	prevDash := false
+	for i := 0; i < len(runID); i++ {
+		c := runID[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' {
+			b.WriteByte(c)
+			prevDash = false
+			continue
+		}
+		if !prevDash && b.Len() > 0 {
+			b.WriteByte('-')
+			prevDash = true
+		}
+	}
+	out := strings.Trim(b.String(), "-_")
+	if out == "" {
+		return "run"
+	}
+	return out
+}
+
+// sanitizeNodeSegment mirrors internal/checkpoint's node segment sanitizer.
+func sanitizeNodeSegment(nodeAddr string) string {
+	sum := sha256.Sum256([]byte(nodeAddr))
+	shortHash := hex.EncodeToString(sum[:4])
+
+	var b strings.Builder
+	prevUnderscore := false
+	for i := 0; i < len(nodeAddr); i++ {
+		c := nodeAddr[i]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' {
+			b.WriteByte(c)
+			prevUnderscore = false
+			continue
+		}
+		if !prevUnderscore && b.Len() > 0 {
+			b.WriteByte('_')
+			prevUnderscore = true
+		}
+	}
+	prefix := strings.Trim(b.String(), "_-")
+	if prefix == "" {
+		prefix = "node"
+	}
+	if len(prefix) > 64 {
+		prefix = strings.TrimRight(prefix[:64], "_-")
+		if prefix == "" {
+			prefix = "node"
+		}
+	}
+	return prefix + "_" + shortHash
 }
 
 func staleEpochResp(current uint64) *EpochFencedResp {
@@ -2856,6 +3187,7 @@ type ClientStub struct {
 	LoadQCLedgerSnapshot     func(context.Context, *LoadQCLedgerSnapshotReq) (*LoadQCLedgerSnapshotResp, error)
 	RecordAfterSteps         func(context.Context, *RecordAfterStepsReq) (*RecordAfterStepsResp, error)
 	RaiseTrapDecision        func(context.Context, *RaiseTrapDecisionReq) (*RaiseTrapDecisionResp, error)
+	MintScopedBlobURL        func(context.Context, *MintScopedBlobURLReq) (*MintScopedBlobURLResp, error)
 }
 
 // Type implements actor.Client.
