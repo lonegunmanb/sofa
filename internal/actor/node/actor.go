@@ -2453,6 +2453,9 @@ func mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string, req *StartOrR
 	if req.PlanSHA256 != "" {
 		out.PlanSHA256 = req.PlanSHA256
 	}
+	if req.SensitiveVarValues != nil {
+		out.SensitiveVarValues = slices.Clone(req.SensitiveVarValues)
+	}
 	if req.BundlePath != "" {
 		out.BundlePath = req.BundlePath
 	}
@@ -2553,6 +2556,7 @@ func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *regist
 		SecretKeys:            slices.Clone(secretKeys),
 		PlanBlobKey:           spec.PlanBlobKey,
 		PlanSHA256:            spec.PlanSHA256,
+		SecretValues:          slices.Clone(spec.SensitiveVarValues),
 		BundlePath:            spec.BundlePath,
 		TargetPlatform:        spec.TargetPlatform,
 		MaxGatekeeperReworks:  spec.MaxGatekeeperReworks,
@@ -3436,6 +3440,7 @@ func cloneDispatchSpec(d *DispatchSpec) *DispatchSpec {
 	cp := *d
 	cp.RunOverrides = maps.Clone(d.RunOverrides)
 	cp.RequiredEnvKeys = slices.Clone(d.RequiredEnvKeys)
+	cp.SensitiveVarValues = slices.Clone(d.SensitiveVarValues)
 	cp.TokenRef = cloneStrPtr(d.TokenRef)
 	cp.SSHKeyRef = cloneStrPtr(d.SSHKeyRef)
 	cp.Sandboxes = maps.Clone(d.Sandboxes)

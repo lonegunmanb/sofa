@@ -2755,6 +2755,9 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 		return fmt.Errorf("resolve imports for %s: %w", rec.CanonicalAddress, err)
 	}
 	envKeys, _ := actorcfg.ExtractNodeEnvRefs(loaded.Plan, rec.CanonicalAddress)
+	// Sensitive input-variable values are secrets in their own right: the worker must scrub them
+	// from logs and metadata without ever putting them into the container environment.
+	sensitiveVarValues := collectSensitiveVarValues(loaded.Plan)
 	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
 
 	if rec.CurrentEpoch == 0 {
@@ -2769,6 +2772,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 			Namespace:             st.Namespace,
 			RunOverrides:          maps.Clone(st.RunOverrides),
 			RequiredEnvKeys:       envKeys,
+			SensitiveVarValues:    sensitiveVarValues,
 			TokenRef:              tokenRef,
 			SSHKeyRef:             sshKeyRef,
 			Auth:                  git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef},

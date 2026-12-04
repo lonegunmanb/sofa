@@ -172,7 +172,10 @@ type StartNodeRequest struct {
 	ResolvedEnv    map[string]string                       `json:"resolved_env,omitempty"`
 	// SecretKeys names the ResolvedEnv entries that are credentials, so the worker can scrub them
 	// from streaming logs, archived JSONL and failure reports (slice 068).
-	SecretKeys            []string                   `json:"secret_keys,omitempty"`
+	SecretKeys []string `json:"secret_keys,omitempty"`
+	// SecretValues carries raw sensitive plan-input-variable values. They are scrubbed from logs and
+	// archived metadata but never injected into ResolvedEnv, so they cannot reach the container.
+	SecretValues          []string                   `json:"secret_values,omitempty"`
 	PlanBlobKey           string                     `json:"plan_blob_key,omitempty"`
 	PlanSHA256            string                     `json:"plan_sha256,omitempty"`
 	BundlePath            string                     `json:"bundle_path,omitempty"`
@@ -808,7 +811,7 @@ func (d *WorkerDaemon) runNodeTask(
 
 	logKey := NodeLogBlobKey(req.RunID, req.NodeAddr, req.Epoch)
 	// Known secrets must never reach the stream, the JSONL archive, or the outcome report.
-	redactor := buildRequestRedactor(req.SecretKeys, req.ResolvedEnv, req.Auth, req.ModelProviders)
+	redactor := buildRequestRedactor(req.SecretKeys, req.ResolvedEnv, req.Auth, req.ModelProviders, req.SecretValues)
 	// Zero-credential mode resolves the store per task from the presigned URLs and the
 	// node-minted URL minter; the global store (when configured) wins unchanged.
 	taskStore, taskStoreErr := d.taskBlobStore(ctx, req.RunID, req.NodeAddr, req.Epoch, req.PresignedGetURLs)
@@ -1073,7 +1076,7 @@ func (d *WorkerDaemon) runMergeTask(
 	defer cancel()
 	defer d.removeMergeTask(requestID, generation)
 
-	redactor := buildRequestRedactor(req.SecretKeys, req.ResolvedEnv, req.Auth, nil)
+	redactor := buildRequestRedactor(req.SecretKeys, req.ResolvedEnv, req.Auth, nil, nil)
 
 	var (
 		res     runner.MergeCandidateResult
@@ -2560,8 +2563,14 @@ func scrubMergeResult(r *redact.Redactor, res runner.MergeCandidateResult) runne
 // buildRequestRedactor collects the credential *values* a dispatched node/merge request already
 // knows: the explicitly declared secret keys, the Git auth refs (even when absent from
 // SecretKeys), and inline provider credentials.
-func buildRequestRedactor(secretKeys []string, resolvedEnv map[string]string, auth git.AuthConfig, providers map[string]provider.Config) *redact.Redactor {
+func buildRequestRedactor(secretKeys []string, resolvedEnv map[string]string, auth git.AuthConfig, providers map[string]provider.Config, secretValues []string) *redact.Redactor {
 	var secrets []string
+	for _, value := range secretValues {
+		if strings.TrimSpace(value) == "" {
+			continue
+		}
+		secrets = append(secrets, value)
+	}
 	addEnv := func(ref string) {
 		if ref = strings.TrimSpace(ref); ref == "" {
 			return

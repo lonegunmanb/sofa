@@ -72,6 +72,10 @@ type Backend interface {
 	DeleteConfig(ctx context.Context, req *config.DeleteEntryReq) (*config.DeleteEntryResp, error)
 	ListConfig(ctx context.Context, req *config.ListMetadataReq) (*config.ListMetadataResp, error)
 	DeleteRunScope(ctx context.Context, runID string) (*config.DeleteRunScopeResp, error)
+	ListVars(ctx context.Context, req *config.ListVarsReq) (*config.ListVarsResp, error)
+	UpsertVars(ctx context.Context, req *config.UpsertVarsReq) (*config.UpsertVarsResp, error)
+	DeleteVar(ctx context.Context, req *config.DeleteVarReq) (*config.DeleteVarResp, error)
+	ResolveVarsForPlan(ctx context.Context, req *config.ResolveVarsForPlanReq) (*config.ResolveVarsForPlanResp, error)
 }
 
 type daprBackend struct {
@@ -323,6 +327,8 @@ func translateConfigError(err error) error {
 		return fmt.Errorf("%w: %s", config.ErrInvalidKeyName, msg)
 	case errors.Is(err, config.ErrInvalidScope) || strings.Contains(msg, config.ErrInvalidScope.Error()):
 		return fmt.Errorf("%w: %s", config.ErrInvalidScope, msg)
+	case errors.Is(err, config.ErrInvalidVarValue) || strings.Contains(msg, config.ErrInvalidVarValue.Error()):
+		return fmt.Errorf("%w: %s", config.ErrInvalidVarValue, msg)
 	default:
 		return err
 	}
@@ -2186,3 +2192,51 @@ func detectArtifactContentType(relPath string, data []byte) string {
 
 // Unused import safeguard check for maps.
 var _ = maps.Clone[map[string]string]
+
+func (b *daprBackend) ListVars(ctx context.Context, req *config.ListVarsReq) (*config.ListVarsResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).ListVars(ctx, req)
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}
+
+func (b *daprBackend) UpsertVars(ctx context.Context, req *config.UpsertVarsReq) (*config.UpsertVarsResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).UpsertVars(ctx, req)
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}
+
+func (b *daprBackend) DeleteVar(ctx context.Context, req *config.DeleteVarReq) (*config.DeleteVarResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).DeleteVar(ctx, req)
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}
+
+func (b *daprBackend) ResolveVarsForPlan(ctx context.Context, req *config.ResolveVarsForPlanReq) (*config.ResolveVarsForPlanResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	resp, err := config.NewClientStub(c).ResolveVarsForPlan(ctx, req)
+	if err != nil {
+		return resp, translateConfigError(err)
+	}
+	return resp, nil
+}

@@ -338,29 +338,32 @@ type DispatchSpec struct {
 	SSHKeyRef       *string           `json:"ssh_key_ref,omitempty"`
 	RepoURL         string            `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource           string                                  `json:"based_source,omitempty"`
-	BaseSHA               string                                  `json:"base_sha,omitempty"`
-	RequiredArch          string                                  `json:"required_arch,omitempty"`
-	Worker                workerspec.Config                       `json:"worker"`
-	SystemPrompt          string                                  `json:"system_prompt,omitempty"`
-	Prompt                string                                  `json:"prompt,omitempty"`
-	QCPrompt              string                                  `json:"qc_prompt,omitempty"`
-	Sandboxes             map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
-	Harnesses             map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
-	ModelProviders        map[string]provider.Config              `json:"model_providers,omitempty"`
-	MCPServers            []mcppkg.Config                         `json:"mcp_servers,omitempty"`
-	MCPResources          []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
-	Tools                 map[string]plan.ToolSpec                `json:"tools,omitempty"`
-	ToolEnvs              map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
-	Imports               []artifact.ImportRequest                `json:"imports,omitempty"`
-	PlanBlobKey           string                                  `json:"plan_blob_key,omitempty"`
-	PlanSHA256            string                                  `json:"plan_sha256,omitempty"`
-	BundlePath            string                                  `json:"bundle_path,omitempty"`
-	TargetPlatform        *harnessinstaller.Platform              `json:"target_platform,omitempty"`
-	MaxGatekeeperReworks  int                                     `json:"max_gatekeeper_reworks,omitempty"`
-	MaxArtifactReworks    int                                     `json:"max_artifact_reworks,omitempty"`
-	StallTimeout          time.Duration                           `json:"stall_timeout,omitempty"`
-	WatchdogCheckInterval time.Duration                           `json:"watchdog_check_interval,omitempty"`
+	BasedSource    string                                  `json:"based_source,omitempty"`
+	BaseSHA        string                                  `json:"base_sha,omitempty"`
+	RequiredArch   string                                  `json:"required_arch,omitempty"`
+	Worker         workerspec.Config                       `json:"worker"`
+	SystemPrompt   string                                  `json:"system_prompt,omitempty"`
+	Prompt         string                                  `json:"prompt,omitempty"`
+	QCPrompt       string                                  `json:"qc_prompt,omitempty"`
+	Sandboxes      map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
+	Harnesses      map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
+	ModelProviders map[string]provider.Config              `json:"model_providers,omitempty"`
+	MCPServers     []mcppkg.Config                         `json:"mcp_servers,omitempty"`
+	MCPResources   []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
+	Tools          map[string]plan.ToolSpec                `json:"tools,omitempty"`
+	ToolEnvs       map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
+	Imports        []artifact.ImportRequest                `json:"imports,omitempty"`
+	PlanBlobKey    string                                  `json:"plan_blob_key,omitempty"`
+	PlanSHA256     string                                  `json:"plan_sha256,omitempty"`
+	// SensitiveVarValues carries the unmarked raw values of sensitive input variables so the worker
+	// can scrub them from logs and metadata; it must never be forwarded into the container env.
+	SensitiveVarValues    []string                   `json:"sensitive_var_values,omitempty"`
+	BundlePath            string                     `json:"bundle_path,omitempty"`
+	TargetPlatform        *harnessinstaller.Platform `json:"target_platform,omitempty"`
+	MaxGatekeeperReworks  int                        `json:"max_gatekeeper_reworks,omitempty"`
+	MaxArtifactReworks    int                        `json:"max_artifact_reworks,omitempty"`
+	StallTimeout          time.Duration              `json:"stall_timeout,omitempty"`
+	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
 }
 
 // StartOrResumeReq dispatches or resumes a NodeActor execution.
@@ -375,30 +378,33 @@ type StartOrResumeReq struct {
 	Auth            git.AuthConfig    `json:"auth,omitempty"`
 	RepoURL         string            `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource           string                                  `json:"based_source,omitempty"`
-	BaseSHA               string                                  `json:"base_sha,omitempty"`
-	RequiredArch          string                                  `json:"required_arch,omitempty"`
-	Worker                workerspec.Config                       `json:"worker"`
-	SystemPrompt          string                                  `json:"system_prompt,omitempty"`
-	Prompt                string                                  `json:"prompt,omitempty"`
-	QCPrompt              string                                  `json:"qc_prompt,omitempty"`
-	Sandboxes             map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
-	Harnesses             map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
-	ModelProviders        map[string]provider.Config              `json:"model_providers,omitempty"`
-	MCPServers            []mcppkg.Config                         `json:"mcp_servers,omitempty"`
-	MCPResources          []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
-	Tools                 map[string]plan.ToolSpec                `json:"tools,omitempty"`
-	ToolEnvs              map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
-	Imports               []artifact.ImportRequest                `json:"imports,omitempty"`
-	PlanBlobKey           string                                  `json:"plan_blob_key,omitempty"`
-	PlanSHA256            string                                  `json:"plan_sha256,omitempty"`
-	BundlePath            string                                  `json:"bundle_path,omitempty"`
-	TargetPlatform        *harnessinstaller.Platform              `json:"target_platform,omitempty"`
-	MaxGatekeeperReworks  int                                     `json:"max_gatekeeper_reworks,omitempty"`
-	MaxArtifactReworks    int                                     `json:"max_artifact_reworks,omitempty"`
-	StallTimeout          time.Duration                           `json:"stall_timeout,omitempty"`
-	WatchdogCheckInterval time.Duration                           `json:"watchdog_check_interval,omitempty"`
-	ForceResume           bool                                    `json:"force_resume,omitempty"`
+	BasedSource    string                                  `json:"based_source,omitempty"`
+	BaseSHA        string                                  `json:"base_sha,omitempty"`
+	RequiredArch   string                                  `json:"required_arch,omitempty"`
+	Worker         workerspec.Config                       `json:"worker"`
+	SystemPrompt   string                                  `json:"system_prompt,omitempty"`
+	Prompt         string                                  `json:"prompt,omitempty"`
+	QCPrompt       string                                  `json:"qc_prompt,omitempty"`
+	Sandboxes      map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
+	Harnesses      map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
+	ModelProviders map[string]provider.Config              `json:"model_providers,omitempty"`
+	MCPServers     []mcppkg.Config                         `json:"mcp_servers,omitempty"`
+	MCPResources   []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
+	Tools          map[string]plan.ToolSpec                `json:"tools,omitempty"`
+	ToolEnvs       map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
+	Imports        []artifact.ImportRequest                `json:"imports,omitempty"`
+	PlanBlobKey    string                                  `json:"plan_blob_key,omitempty"`
+	PlanSHA256     string                                  `json:"plan_sha256,omitempty"`
+	// SensitiveVarValues carries the unmarked raw values of sensitive input variables so the worker
+	// can scrub them from logs and metadata; it must never be forwarded into the container env.
+	SensitiveVarValues    []string                   `json:"sensitive_var_values,omitempty"`
+	BundlePath            string                     `json:"bundle_path,omitempty"`
+	TargetPlatform        *harnessinstaller.Platform `json:"target_platform,omitempty"`
+	MaxGatekeeperReworks  int                        `json:"max_gatekeeper_reworks,omitempty"`
+	MaxArtifactReworks    int                        `json:"max_artifact_reworks,omitempty"`
+	StallTimeout          time.Duration              `json:"stall_timeout,omitempty"`
+	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
+	ForceResume           bool                       `json:"force_resume,omitempty"`
 }
 
 // StartOrResumeResp describes the resulting epoch, status, and optional worker lease.

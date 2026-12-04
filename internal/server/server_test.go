@@ -55,6 +55,7 @@ type memBackend struct {
 	nodes            map[string]*node.GetNodeStateResp // key: runID + "\x00" + nodeAddr
 	envs             map[string]config.EnvEntry        // key: scope|ns|runID|name
 	secrets          map[string]secretRecord           // key: scope|ns|runID|name
+	vars             map[string]storedTestVar          // key: scope|ns|runID|name
 	startCalls       []run.StartRunReq
 	pauseCalls       []string
 	resumeCalls      []string
@@ -86,6 +87,12 @@ type memBackend struct {
 type secretRecord struct {
 	meta  config.SecretMeta
 	value string
+}
+
+// storedTestVar mirrors one ConfigActor tier entry for the in-memory test backend.
+type storedTestVar struct {
+	value     json.RawMessage
+	sensitive bool
 }
 
 func newMemBackend() *memBackend {
