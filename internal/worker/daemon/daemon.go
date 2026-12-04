@@ -46,6 +46,7 @@ import (
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	trapruntime "github.com/lonegunmanb/sofa/internal/trap/runtime"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
@@ -302,8 +303,11 @@ type Options struct {
 	TotalMemoryBytes       uint64
 	AllocatableMemoryBytes uint64
 	Attributes             map[string]string
-	Registry               RegistryClient
-	PubSub                 PubSubPublisher
+	// Devices carries the host GPU device groups probed at startup. Slice 063 only
+	// registers them; heartbeat health refresh and CDI wiring land in slice 064.
+	Devices  []wontonsched.NodeDeviceGroup
+	Registry RegistryClient
+	PubSub   PubSubPublisher
 	// BlobStore is the optional process-wide store. When it is nil the daemon runs in
 	// zero-credential mode and builds one presigned store per task from the URLs carried
 	// by the task request; a non-nil store always wins (single-node and explicit
@@ -567,6 +571,7 @@ func (d *WorkerDaemon) Start(ctx context.Context) error {
 		AllocatableMilliCPU:    d.opts.AllocatableMilliCPU,
 		TotalMemoryBytes:       d.opts.TotalMemoryBytes,
 		AllocatableMemoryBytes: d.opts.AllocatableMemoryBytes,
+		Devices:                d.opts.Devices,
 		Attributes:             d.opts.Attributes,
 	}); err != nil {
 		return fmt.Errorf("daemon: initial register process: %w", err)
@@ -679,6 +684,7 @@ func (d *WorkerDaemon) selfFenceAndRotate(ctx context.Context, deadPID string) {
 		AllocatableMilliCPU:    d.opts.AllocatableMilliCPU,
 		TotalMemoryBytes:       d.opts.TotalMemoryBytes,
 		AllocatableMemoryBytes: d.opts.AllocatableMemoryBytes,
+		Devices:                d.opts.Devices,
 		Attributes:             d.opts.Attributes,
 	})
 	cancel()

@@ -15,6 +15,7 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/google/uuid"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
+	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 )
 
 const registryStateKey = "process_registry_v1"
@@ -200,6 +201,7 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *Registe
 		existing.TotalMemoryBytes = req.TotalMemoryBytes
 		existing.AllocatableMemoryBytes = req.AllocatableMemoryBytes
 		existing.Attributes = cloneAttributes(req.Attributes)
+		existing.Devices = cloneDeviceGroups(req.Devices)
 		existing.Status = StatusHealthy
 		existing.LastHeartbeatAt = a.clock()
 		existing.ConsecutiveFailures = 0
@@ -217,6 +219,7 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *Registe
 			TotalMemoryBytes:       req.TotalMemoryBytes,
 			AllocatableMemoryBytes: req.AllocatableMemoryBytes,
 			Attributes:             cloneAttributes(req.Attributes),
+			Devices:                cloneDeviceGroups(req.Devices),
 			Status:                 StatusHealthy,
 			RegisteredAt:           now,
 			LastHeartbeatAt:        now,
@@ -450,6 +453,7 @@ func (a *ProcessRegistryActor) ListProcesses(ctx context.Context, _ *ListProcess
 	procs := make([]ProcessRecord, 0, len(state.Processes))
 	for _, p := range state.Processes {
 		p.Attributes = cloneAttributes(p.Attributes)
+		p.Devices = cloneDeviceGroups(p.Devices)
 		procs = append(procs, p)
 	}
 	sort.Slice(procs, func(i, j int) bool {
@@ -864,6 +868,24 @@ func NewClientStub(client daprclient.Client) *ClientStub {
 		client.ImplActorClientStub(stub)
 	}
 	return stub
+}
+
+// cloneDeviceGroups returns an independent copy so callers cannot mutate persisted device state.
+func cloneDeviceGroups(devices []wontonsched.NodeDeviceGroup) []wontonsched.NodeDeviceGroup {
+	if len(devices) == 0 {
+		return nil
+	}
+	cloned := make([]wontonsched.NodeDeviceGroup, len(devices))
+	for i, group := range devices {
+		group.Attributes = cloneAttributes(group.Attributes)
+		if len(group.Instances) > 0 {
+			instances := make([]wontonsched.DeviceInstance, len(group.Instances))
+			copy(instances, group.Instances)
+			group.Instances = instances
+		}
+		cloned[i] = group
+	}
+	return cloned
 }
 
 // cloneAttributes returns an independent copy so callers cannot mutate persisted state.

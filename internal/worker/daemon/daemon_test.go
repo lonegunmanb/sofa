@@ -40,6 +40,7 @@ import (
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
@@ -4016,6 +4017,93 @@ func TestWorkerDaemonRegistrationCarriesCapacityAndAttributes(t *testing.T) {
 		assert.Equal(t, uint64(63<<30), req.AllocatableMemoryBytes, "registration %d allocatable memory", i)
 		assert.Equal(t, "gpu-ci", req.Attributes["meta.pool"], "registration %d meta label", i)
 		assert.Equal(t, "linux", req.Attributes["os"], "registration %d os attribute", i)
+	}
+	assert.NotEqual(t, regs[0].ProcessID, regs[1].ProcessID,
+		"second registration must be the post-fence rotated process id")
+}
+
+func TestWorkerDaemonRegistrationCarriesDeviceGroups(t *testing.T) {
+	t.Parallel()
+
+	devices := []wontonsched.NodeDeviceGroup{
+		{
+			Vendor:     "nvidia",
+			Type:       "gpu",
+			Model:      "NVIDIA GeForce RTX 4090",
+			Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+			Instances:  []wontonsched.DeviceInstance{{ID: "GPU-11111111", Healthy: true}},
+		},
+		{
+			Vendor:     "nvidia",
+			Type:       "gpu",
+			Model:      "NVIDIA A100-SXM4-80GB",
+			Attributes: map[string]string{"memory": "10737418240", "is_mig": "true"},
+			Instances: []wontonsched.DeviceInstance{
+				{ID: "MIG-aaaaaaaa", Healthy: true},
+				{ID: "MIG-bbbbbbbb", Healthy: false, HealthDesc: "Unknown Error"},
+			},
+		},
+	}
+
+	reg := &fakeRegistryClient{}
+	reg.onHeartbeat = func(req registry.HeartbeatReq) registry.HeartbeatResp {
+		if req.ProcessID == "proc-devices" {
+			return registry.HeartbeatResp{Status: registry.StatusDead, FenceRequired: true}
+		}
+		return registry.HeartbeatResp{Status: registry.StatusHealthy}
+	}
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:              "proc-devices",
+		AppID:                  "sofa-worker-proc-devices",
+		MaxConcurrency:         registry.DefaultWorkerMaxConcurrency,
+		Arch:                   "linux/amd64",
+		Registry:               reg,
+		BlobStore:              store,
+		TotalMilliCPU:          16000,
+		AllocatableMilliCPU:    15000,
+		TotalMemoryBytes:       64 << 30,
+		AllocatableMemoryBytes: 63 << 30,
+		Attributes:             map[string]string{"os": "linux"},
+		Devices:                devices,
+		HeartbeatInterval:      25 * time.Millisecond,
+		OnFence:                func(context.Context, string) {},
+		NodeExecutor: funcNodeExecutor(func(context.Context, runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		}),
+		MergeExecutor: funcMergeExecutor(func(context.Context, runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+			return runner.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
+		}),
+	})
+	require.NoError(t, err)
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	require.NoError(t, d.Start(runCtx))
+	defer func() {
+		_ = d.Stop(context.Background())
+	}()
+
+	require.Eventually(t, func() bool {
+		return len(reg.Registrations()) >= 2
+	}, 3*time.Second, 15*time.Millisecond)
+
+	regs := reg.Registrations()
+	require.GreaterOrEqual(t, len(regs), 2)
+	for i, req := range regs {
+		require.Len(t, req.Devices, 2, "registration %d must carry device groups", i)
+		assert.Equal(t, "nvidia", req.Devices[0].Vendor, "registration %d vendor", i)
+		assert.Equal(t, "NVIDIA GeForce RTX 4090", req.Devices[0].Model, "registration %d model", i)
+		assert.Equal(t, "25757220864", req.Devices[0].Attributes["memory"], "registration %d memory", i)
+		assert.Equal(t, "false", req.Devices[0].Attributes["is_mig"], "registration %d is_mig", i)
+		require.Len(t, req.Devices[0].Instances, 1, "registration %d instances", i)
+		assert.Equal(t, "GPU-11111111", req.Devices[0].Instances[0].ID, "registration %d instance id", i)
+		assert.Equal(t, "true", req.Devices[1].Attributes["is_mig"], "registration %d mig flag", i)
+		require.Len(t, req.Devices[1].Instances, 2, "registration %d mig instances", i)
+		assert.False(t, req.Devices[1].Instances[1].Healthy, "registration %d unhealthy instance", i)
+		assert.Equal(t, "Unknown Error", req.Devices[1].Instances[1].HealthDesc, "registration %d health desc", i)
 	}
 	assert.NotEqual(t, regs[0].ProcessID, regs[1].ProcessID,
 		"second registration must be the post-fence rotated process id")

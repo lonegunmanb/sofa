@@ -3,6 +3,8 @@ package registry
 import (
 	"context"
 	"time"
+
+	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 )
 
 const (
@@ -39,21 +41,22 @@ const (
 
 // ProcessRecord captures a worker process's capacity, health state, and slot usage.
 type ProcessRecord struct {
-	ProcessID              string            `json:"process_id"`
-	AppID                  string            `json:"app_id"`
-	MaxConcurrency         int               `json:"max_concurrency"`
-	ActiveSlots            int               `json:"active_slots"`
-	Arch                   string            `json:"arch"`
-	TotalMilliCPU          int64             `json:"total_milli_cpu"`
-	AllocatableMilliCPU    int64             `json:"allocatable_milli_cpu"`
-	TotalMemoryBytes       uint64            `json:"total_memory_bytes"`
-	AllocatableMemoryBytes uint64            `json:"allocatable_memory_bytes"`
-	Attributes             map[string]string `json:"attributes,omitempty"`
-	Status                 ProcessStatus     `json:"status"`
-	RegisteredAt           time.Time         `json:"registered_at"`
-	LastHeartbeatAt        time.Time         `json:"last_heartbeat_at"`
-	ConsecutiveFailures    int               `json:"consecutive_failures"`
-	LastProbeError         string            `json:"last_probe_error,omitempty"`
+	ProcessID              string                        `json:"process_id"`
+	AppID                  string                        `json:"app_id"`
+	MaxConcurrency         int                           `json:"max_concurrency"`
+	ActiveSlots            int                           `json:"active_slots"`
+	Arch                   string                        `json:"arch"`
+	TotalMilliCPU          int64                         `json:"total_milli_cpu"`
+	AllocatableMilliCPU    int64                         `json:"allocatable_milli_cpu"`
+	TotalMemoryBytes       uint64                        `json:"total_memory_bytes"`
+	AllocatableMemoryBytes uint64                        `json:"allocatable_memory_bytes"`
+	Attributes             map[string]string             `json:"attributes,omitempty"`
+	Devices                []wontonsched.NodeDeviceGroup `json:"devices,omitempty"`
+	Status                 ProcessStatus                 `json:"status"`
+	RegisteredAt           time.Time                     `json:"registered_at"`
+	LastHeartbeatAt        time.Time                     `json:"last_heartbeat_at"`
+	ConsecutiveFailures    int                           `json:"consecutive_failures"`
+	LastProbeError         string                        `json:"last_probe_error,omitempty"`
 }
 
 // SlotLease tracks an allocated execution slot leased to a NodeActor or MergeActor.
@@ -96,11 +99,12 @@ type RegisterProcessReq struct {
 	MaxConcurrency int    `json:"max_concurrency,omitempty"`
 	Arch           string `json:"arch,omitempty"`
 
-	TotalMilliCPU          int64             `json:"total_milli_cpu"`
-	AllocatableMilliCPU    int64             `json:"allocatable_milli_cpu"`
-	TotalMemoryBytes       uint64            `json:"total_memory_bytes"`
-	AllocatableMemoryBytes uint64            `json:"allocatable_memory_bytes"`
-	Attributes             map[string]string `json:"attributes,omitempty"`
+	TotalMilliCPU          int64                         `json:"total_milli_cpu"`
+	AllocatableMilliCPU    int64                         `json:"allocatable_milli_cpu"`
+	TotalMemoryBytes       uint64                        `json:"total_memory_bytes"`
+	AllocatableMemoryBytes uint64                        `json:"allocatable_memory_bytes"`
+	Attributes             map[string]string             `json:"attributes,omitempty"`
+	Devices                []wontonsched.NodeDeviceGroup `json:"devices,omitempty"`
 }
 
 // RegisterProcessResp confirms process registration and health status.
