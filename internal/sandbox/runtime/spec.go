@@ -384,9 +384,14 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 	args := []string{
 		"run",
 		"--rm",
-		"--init",
-		"-w", workDir,
 	}
+	// Detached long-lived node containers run NodeContainerBlockingScript as PID 1 directly;
+	// adding --init would place catatonit at PID 1 and the keeper shell at PID 2, causing
+	// ReapProcesses (which spares only PID 1) to SIGKILL the keeper shell and destroy the container.
+	if !layout.Detached {
+		args = append(args, "--init")
+	}
+	args = append(args, "-w", workDir)
 	if sidecarName != "" {
 		args = append(args, "--network=container:"+sidecarName)
 	} else {

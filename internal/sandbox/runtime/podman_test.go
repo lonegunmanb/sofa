@@ -1384,6 +1384,7 @@ func TestPodmanEngineStartNodeContainerDualRoleMounts(t *testing.T) {
 	args := runner.recorded[0].args
 	assert.Equal(t, "run", args[0])
 	assert.Contains(t, args, "-d", "the node container must be long-lived and detached")
+	assert.NotContains(t, args, "--init", "detached node container must run keeper script as PID 1 so ReapProcesses never kills it")
 	assertFlagPair(t, args, "--name", spec.ContainerName)
 	assertFlagPair(t, args, "--entrypoint", "/bin/sh")
 	// The blocking PID 1 keeps the container alive between rounds and exits on TERM/INT.
