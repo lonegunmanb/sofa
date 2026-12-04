@@ -185,6 +185,10 @@ func (a *fakeGitAdapter) RebaseCandidate(context.Context, string, string, string
 	return git.RebaseOutcome{}, nil
 }
 
+func (a *fakeGitAdapter) IntegrateCandidate(_ context.Context, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
+	return git.RebaseOutcome{}, nil
+}
+
 var _ git.Adapter = (*fakeGitAdapter)(nil)
 
 // ---------------------------------------------------------------------------

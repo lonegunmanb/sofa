@@ -512,13 +512,19 @@ serialized_worker "slices" {
 - Plan 期拒绝：`null`、空列表 `[]`、裸字符串、字符串列表（`dynamic_worker.x.work_branches`、`[worker.a.work_branch]`）→ `merge %q sources must reference worker, dynamic_worker, or merge blocks directly, not branch strings`。
 - 仓库一致性：`upstream` 与任一已知 `sources` 元素的 `.url` 不同 → `merge %q references multiple distinct source repositories`；`upstream` 内部冲突仍沿用既有 `merge %q upstream references multiple distinct source repositories`。
 - 独占集成分支契约（自 Stage 6 分片 `056b` 起）：`merge` 固定产出本 Run 独占的受管集成分支 `sofa/work/<run_id>/<merge_key>`（通过 `.work_branch` 暴露），**不接受 `target_branch` 属性**（声明时报 `unsupported argument "target_branch" in merge block`）；向外部共享主干交付统一通过 `after = [action.github_pr...]` 或 `preserve` 保护分支完成。
+- `strategy` 集成策略（自 Stage 6 分片 `060f` 起）：可选，取值 `"rebase"` | `"merge"` | `"squash"`，默认 `"rebase"`；其它值在 Plan 期直接拒绝：`merge %q strategy must be one of "rebase", "merge", or "squash"`。
+  - `"rebase"`：线性重放候选分支到集成分支最新 SHA，集成分支始终线性（单父提交）。
+  - `"merge"`：`git merge --no-ff`，一次集成产生一个两父合并提交，保留候选分支原有提交历史；候选提交已经是集成分支祖先（无净差异）时 Git 不产生任何提交，此为与 `"squash"` 一致的显式 no-op 例外：`.work_branch` 停留在当前集成分支 SHA，不伪造空合并提交。
+  - `"squash"`：`git merge --squash` 后再提交一次，把候选分支的全部提交压成集成分支上一个单父提交；候选分支相对集成分支无净差异时不创建空提交，`.work_branch` 直接停留在当前集成分支 SHA。
+- 冲突行为：三种策略的冲突处置完全一致——仅在暂存区存在未合并路径（`git diff --diff-filter=U`）时才判定为冲突；收集冲突文件列表后回滚临时工作树（`rebase`：`git rebase --abort`；`merge`：`git merge --abort`；`squash`：`git reset --merge`），随后断言工作树干净（`git status --porcelain` 为空），不留半完成状态，并把候选节点按源头负责制退回原 `worker` 重做。若失败并非冲突（例如合并已干净但提交收尾失败、仅残留 `MERGE_HEAD`/rebase 元数据），清理后按原 Git 错误向上抛出，绝不伪装成「无冲突文件的源码返工」。
+- 集成后的 `gatekeeper` 重测与租约保护的 `PushCommit` 对三种策略完全一致（均在集成后的工作树上执行，成功后单次受租约保护推送集成分支）。
 
 ```hcl
 merge "integrate" {
   upstream       = worker.discover
   sources        = dynamic_worker.verify_notifications # 单个 dynamic_worker 块引用
   # sources      = [worker.a, worker.b, merge.pre]     # 混合块引用列表（按声明顺序展开）
-  strategy       = "rebase"
+  strategy       = "rebase" # "rebase"（默认）| "merge"（--no-ff 两父合并提交）| "squash"（压成单个提交）
   max_reworks    = 2
 
   gatekeeper "regression" {

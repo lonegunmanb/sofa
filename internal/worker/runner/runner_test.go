@@ -55,16 +55,21 @@ type fakeGitAdapter struct {
 	excludeDirs    []string
 	revertedPaths  [][]string
 	pushedCommits  []pushedCommitCall
+	// onIntegrate, when set, runs after a successful integration so tests can mark the integration
+	// workspace and prove gatekeepers inspect exactly that tree before any publication.
+	onIntegrate    func(workDir string)
 	branchTips     map[string]string
 	branchContains map[string]map[string]bool
 	rebaseOutcomes []git.RebaseOutcome
 	rebaseErr      error
-	pushErr        error
-	squashCalls    []squashCall
-	squashSHA      string
-	squashed       bool
-	squashErr      error
-	onPrepare      func(destDir string)
+	// integrateStrategies records the normalized strategy of every IntegrateCandidate call.
+	integrateStrategies []git.MergeStrategy
+	pushErr             error
+	squashCalls         []squashCall
+	squashSHA           string
+	squashed            bool
+	squashErr           error
+	onPrepare           func(destDir string)
 
 	// Nesting surface (044): the trusted-repo dual-directory helpers. Every call records its
 	// directories so tests can prove which directory each verdict targeted.
@@ -400,6 +405,28 @@ func (f *fakeGitAdapter) DeleteRemoteBranch(_ context.Context, _, remoteBranch s
 	delete(f.branchTips, remoteBranch)
 	delete(f.branchContains, remoteBranch)
 	return nil
+}
+
+func (f *fakeGitAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch string, strategy git.MergeStrategy, workDir string, auth git.AuthConfig) (git.RebaseOutcome, error) {
+	f.mu.Lock()
+	f.integrateStrategies = append(f.integrateStrategies, git.NormalizeMergeStrategy(string(strategy)))
+	onIntegrate := f.onIntegrate
+	f.mu.Unlock()
+	out, err := f.RebaseCandidate(ctx, repoURL, targetBranch, candidateBranch, workDir, auth)
+	if err != nil {
+		return out, err
+	}
+	if onIntegrate != nil {
+		onIntegrate(workDir)
+	}
+	return out, nil
+}
+
+// integrateStrategiesSnapshot returns the recorded integration strategies under the adapter lock.
+func (f *fakeGitAdapter) integrateStrategiesSnapshot() []git.MergeStrategy {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]git.MergeStrategy(nil), f.integrateStrategies...)
 }
 
 func (f *fakeGitAdapter) RebaseCandidate(_ context.Context, _, _, _, workDir string, _ git.AuthConfig) (git.RebaseOutcome, error) {
@@ -4053,4 +4080,165 @@ func TestWorkerRunnerQCExhaustionRecoveryRestoresLedgerAndFreshQuota(t *testing.
 	var restored session.QCLedger
 	require.NoError(t, restored.Restore(snapshot))
 	assert.Empty(t, restored.OpenBlockerIssuesSnapshot(), "the resolved blocker must be closed in the persisted ledger")
+}
+
+func TestExecuteMergeCandidateStrategyPassthrough(t *testing.T) {
+	ctx := context.Background()
+	repoURL := "https://github.com/acme/repo.git"
+
+	for _, tc := range []struct {
+		name     string
+		strategy string
+		want     git.MergeStrategy
+	}{
+		{name: "omitted defaults to rebase", strategy: "", want: git.StrategyRebase},
+		{name: "rebase", strategy: "rebase", want: git.StrategyRebase},
+		{name: "merge", strategy: "merge", want: git.StrategyMerge},
+		{name: "squash", strategy: "squash", want: git.StrategySquash},
+	} {
+		t.Run(tc.name+" runs gatekeepers on the integrated tree before the lease push", func(t *testing.T) {
+			runID := "run-strategy-" + string(tc.want)
+			managedBranch := git.WorkBranchName(runID, "merge.int")
+			ledger := git.NewLedger(git.SourceRef{URL: repoURL, Branch: "main"})
+			fakeGit := newFakeGitAdapter(shaBase)
+			// A pre-existing target tip proves the push reuses the observed target lease and does not
+			// go through the initialization path.
+			fakeGit.branchTips[managedBranch] = shaBase
+			fakeGit.rebaseOutcomes = []git.RebaseOutcome{{
+				Conflicted: false,
+				TargetSHA:  shaBase,
+				RebasedSHA: shaRebase,
+			}}
+			fakeGit.onIntegrate = func(workDir string) {
+				require.NoError(t, os.WriteFile(filepath.Join(workDir, "integrated.marker"), []byte("integrated\n"), 0o644))
+			}
+
+			var (
+				gatekeeperDir      string
+				markerVisible      = -1
+				pushesAtGatekeeper = -1
+			)
+			gkEngine := &mockSandboxEngine{}
+			gkEngine.onRun = func(spec sandboxruntime.GatekeeperRunSpec) {
+				gatekeeperDir = spec.HostWorkspaceDir
+				pushesAtGatekeeper = len(fakeGit.pushedCommits)
+				if _, statErr := os.Stat(filepath.Join(spec.HostWorkspaceDir, "integrated.marker")); statErr == nil {
+					markerVisible = 1
+				} else {
+					markerVisible = 0
+				}
+			}
+
+			res, err := runner.ExecuteMergeCandidate(ctx, runner.MergeCandidateRequest{
+				RunID:           runID,
+				MergeNodeAddr:   "merge.int",
+				Epoch:           1,
+				RepoURL:         repoURL,
+				BasedSource:     "main",
+				CandidateBranch: "sofa/work/" + runID + "/w",
+				Strategy:        tc.strategy,
+				Gatekeepers:     []workerspec.GatekeeperConfig{{Name: "reg", Command: []string{"true"}, WorkingDir: ".", Timeout: "1m"}},
+				GitAdapter:      fakeGit,
+				Ledger:          ledger,
+				SandboxEngine:   gkEngine,
+			})
+			require.NoError(t, err)
+			require.Equal(t, runner.MergeStatusSucceeded, res.Status)
+			require.Equal(t, []git.MergeStrategy{tc.want}, fakeGit.integrateStrategiesSnapshot())
+			require.Equal(t, shaRebase, res.MergedCommitSHA)
+
+			require.Len(t, gkEngine.calls, 1, "gatekeepers must run exactly once on the integrated workspace")
+			require.NotEmpty(t, gatekeeperDir)
+			require.Equal(t, 1, markerVisible, "the gatekeeper must see the integrated tree")
+			require.Equal(t, 0, pushesAtGatekeeper, "no push may happen before the gatekeeper verdict")
+			require.Equal(t, []workerspec.GatekeeperConfig{
+				{Name: "reg", Command: []string{"true"}, WorkingDir: ".", Timeout: "1m"},
+			}, gkEngine.batches[0])
+
+			require.Len(t, fakeGit.pushedCommits, 1)
+			require.Equal(t, managedBranch, fakeGit.pushedCommits[0].branch)
+			require.Equal(t, shaRebase, fakeGit.pushedCommits[0].sha, "the integrated SHA must be published")
+			require.Equal(t, shaBase, fakeGit.pushedCommits[0].leaseSHA, "the observed target lease must be reused")
+		})
+	}
+
+	for _, strategy := range []string{"rebase", "merge", "squash"} {
+		t.Run("conflict under "+strategy+" requires source rework", func(t *testing.T) {
+			ledger := git.NewLedger(git.SourceRef{URL: repoURL, Branch: "main"})
+			fakeGit := newFakeGitAdapter(shaBase)
+			// Pin the managed branch tip so no initialization push is recorded and only the
+			// conflict path is observed.
+			fakeGit.branchTips[git.WorkBranchName("run-strategy-conflict", "merge.int")] = shaCkpt1
+			fakeGit.rebaseOutcomes = []git.RebaseOutcome{{
+				Conflicted:    true,
+				TargetSHA:     shaCkpt1,
+				ConflictFiles: []string{"shared.go"},
+				Details:       "CONFLICT (content): Merge conflict in shared.go",
+			}}
+			gkEngine := &mockSandboxEngine{}
+
+			res, err := runner.ExecuteMergeCandidate(ctx, runner.MergeCandidateRequest{
+				RunID:           "run-strategy-conflict",
+				MergeNodeAddr:   "merge.int",
+				Epoch:           1,
+				RepoURL:         repoURL,
+				BasedSource:     "main",
+				CandidateBranch: "sofa/work/run-strategy-conflict/w",
+				Strategy:        strategy,
+				Gatekeepers:     []workerspec.GatekeeperConfig{{Name: "reg", Command: []string{"true"}, WorkingDir: ".", Timeout: "1m"}},
+				GitAdapter:      fakeGit,
+				Ledger:          ledger,
+				SandboxEngine:   gkEngine,
+			})
+			require.NoError(t, err)
+			require.Equal(t, runner.MergeStatusReworkSource, res.Status)
+			require.Equal(t, shaCkpt1, res.LatestTargetSHA)
+			require.Equal(t, []string{"shared.go"}, res.ConflictFiles)
+			require.NotEmpty(t, res.FailureReport)
+			require.Empty(t, gkEngine.calls, "a conflicted integration must never reach the gatekeeper")
+			require.Empty(t, fakeGit.pushedCommits)
+		})
+
+		t.Run("gatekeeper rejection under "+strategy+" blocks publication", func(t *testing.T) {
+			runID := "run-strategy-gk-" + strategy
+			managedBranch := git.WorkBranchName(runID, "merge.int")
+			ledger := git.NewLedger(git.SourceRef{URL: repoURL, Branch: "main"})
+			fakeGit := newFakeGitAdapter(shaBase)
+			fakeGit.branchTips[managedBranch] = shaBase
+			fakeGit.rebaseOutcomes = []git.RebaseOutcome{{
+				Conflicted: false,
+				TargetSHA:  shaBase,
+				RebasedSHA: shaRebase,
+			}}
+			gkFailure := &sandboxruntime.GatekeeperFailure{
+				Name: "reg", Command: []string{"true"}, ExitCode: 1, Stderr: "boom",
+			}
+			gkEngine := &mockSandboxEngine{failures: []*sandboxruntime.GatekeeperFailure{gkFailure}}
+			var gatekeeperDir string
+			gkEngine.onRun = func(spec sandboxruntime.GatekeeperRunSpec) { gatekeeperDir = spec.HostWorkspaceDir }
+
+			res, err := runner.ExecuteMergeCandidate(ctx, runner.MergeCandidateRequest{
+				RunID:           runID,
+				MergeNodeAddr:   "merge.int",
+				Epoch:           1,
+				RepoURL:         repoURL,
+				BasedSource:     "main",
+				CandidateBranch: "sofa/work/" + runID + "/w",
+				Strategy:        strategy,
+				Gatekeepers:     []workerspec.GatekeeperConfig{{Name: "reg", Command: []string{"true"}, WorkingDir: ".", Timeout: "1m"}},
+				GitAdapter:      fakeGit,
+				Ledger:          ledger,
+				SandboxEngine:   gkEngine,
+			})
+			require.NoError(t, err)
+			require.Equal(t, runner.MergeStatusReworkSource, res.Status)
+			require.Equal(t, shaBase, res.LatestTargetSHA, "the rejected integration must not advance the target")
+			require.NotNil(t, res.GatekeeperFailure)
+			require.Equal(t, "reg", res.GatekeeperFailure.Name)
+			require.NotEmpty(t, res.FailureReport)
+			require.Len(t, gkEngine.calls, 1)
+			require.NotEmpty(t, gatekeeperDir)
+			require.Empty(t, fakeGit.pushedCommits, "a failed gatekeeper must never publish the integration")
+		})
+	}
 }

@@ -1399,3 +1399,42 @@ func TestMergeActor_DispatchWithoutPresignerKeepsURLMapEmpty(t *testing.T) {
 	assert.Empty(t, started[0].Req.PresignedGetURLs,
 		"a non-Presigner store must leave the map empty without failing dispatch")
 }
+
+func TestMergeActor_CandidateTicketCarriesMergeStrategy(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		strategy string
+		want     string
+	}{
+		{name: "explicit rebase", strategy: "rebase", want: "rebase"},
+		{name: "merge commit", strategy: "merge", want: "merge"},
+		{name: "squash", strategy: "squash", want: "squash"},
+		{name: "omitted defaults to rebase", strategy: "", want: "rebase"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			ctx := context.Background()
+			runID := "run-strategy-" + strings.ReplaceAll(tc.name, " ", "-")
+			actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+			require.NoError(t, err)
+			disp := &fakeMergeWorkerDispatcher{}
+			a, _ := newTestMergeActor(t, actorID, newFakeSlotManager(2), disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{})
+
+			req := mergePresignTestReq(runID, "runs/"+runID+"/plan/plan.sofaplan")
+			req.PlanBlobKey = ""
+			req.PlanSHA256 = ""
+			req.Strategy = tc.strategy
+			resp, err := a.EnqueueCandidate(ctx, req)
+			require.NoError(t, err)
+			require.True(t, resp.Accepted)
+
+			assert.Equal(t, tc.want, resp.Ticket.Strategy, "normalized strategy must persist on the queued ticket")
+
+			started := disp.Started()
+			require.Len(t, started, 1)
+			assert.Equal(t, tc.want, started[0].Req.Strategy, "dispatch must forward the persisted strategy")
+		})
+	}
+}

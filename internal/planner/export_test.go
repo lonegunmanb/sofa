@@ -1374,3 +1374,77 @@ sandbox "plain" {
 	require.True(t, plain.GetAttr("resources").IsNull())
 	require.Equal(t, cty.List(deviceType), plain.GetAttr("resources").Type().AttributeType("devices"))
 }
+
+func TestExportPlanMergeStrategyValues(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "main.sofa.hcl"), []byte(`source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+merge "rebase_merge" {
+  upstream = worker.a
+  sources  = [worker.a]
+  strategy = "rebase"
+}
+
+merge "merge_commit" {
+  upstream = worker.a
+  sources  = [worker.a]
+  strategy = "merge"
+}
+
+merge "squash_merge" {
+  upstream = worker.a
+  sources  = [worker.a]
+  strategy = "squash"
+}
+
+merge "default_merge" {
+  upstream = worker.a
+  sources  = [worker.a]
+}
+`), 0o600))
+
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{
+		Context:   context.Background(),
+		Directory: rootDir,
+	})
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	require.NoError(t, cfg.RunPlan())
+
+	exported, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+
+	got := map[string]string{}
+	for _, n := range exported.Nodes() {
+		if n.Config.Type().HasAttribute("strategy") {
+			got[n.Address] = n.Config.GetAttr("strategy").AsString()
+		}
+	}
+	assert.Equal(t, map[string]string{
+		"merge.rebase_merge":  "rebase",
+		"merge.merge_commit":  "merge",
+		"merge.squash_merge":  "squash",
+		"merge.default_merge": "rebase",
+	}, got)
+}

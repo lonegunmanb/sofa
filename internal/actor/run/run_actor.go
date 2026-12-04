@@ -2146,6 +2146,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 				BaseSHA:             rec.BaseSHA,
 				BranchPreRegistered: rec.BaseSHA != "" && repoURL != "",
 				CandidateBranch:     cand.workBranch,
+				Strategy:            string(git.NormalizeMergeStrategy(mat.Strategy)),
 				Namespace:           st.Namespace,
 				RunOverrides:        maps.Clone(st.RunOverrides),
 				RequiredEnvKeys:     envKeys,

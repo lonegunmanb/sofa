@@ -2854,3 +2854,80 @@ serialized_worker "empty" {
 	require.NoError(t, err)
 	assert.Empty(t, emptyEv.Workers)
 }
+
+func TestEvalMergeBaseStrategySelection(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+merge "rebase_merge" {
+  upstream = worker.a
+  sources  = [worker.a]
+  strategy = "rebase"
+}
+
+merge "merge_commit" {
+  upstream = worker.a
+  sources  = [worker.a]
+  strategy = "merge"
+}
+
+merge "squash_merge" {
+  upstream = worker.a
+  sources  = [worker.a]
+  strategy = "squash"
+}
+
+merge "default_merge" {
+  upstream = worker.a
+  sources  = [worker.a]
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+	evalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Workers: map[string]applyeval.WorkerRuntimeResult{
+			"worker.a": {WorkBranch: "sofa/run-strategy/worker.a", CommitSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		},
+	})
+	require.NoError(t, err)
+	for mergeAddr, want := range map[string]string{
+		"merge.rebase_merge":  "rebase",
+		"merge.merge_commit":  "merge",
+		"merge.squash_merge":  "squash",
+		"merge.default_merge": "rebase",
+	} {
+		mat, err := applyeval.EvalMergeBase(evalCtx, nodeByAddress(t, planned, mergeAddr))
+		require.NoError(t, err)
+		assert.Equal(t, want, mat.Strategy, "EvalMergeBase must expose the configured strategy for %s", mergeAddr)
+	}
+
+	// Plans archived before 060f carry no `strategy` attribute at all, so Apply itself has to
+	// resolve the documented `rebase` default instead of relying on the exporter.
+	legacy := nodeByAddress(t, planned, "merge.default_merge")
+	attrs := legacy.Config.AsValueMap()
+	require.Contains(t, attrs, "strategy", "sanity check: a fresh export always carries strategy")
+	delete(attrs, "strategy")
+	legacy.Config = cty.ObjectVal(attrs)
+	mat, err := applyeval.EvalMergeBase(evalCtx, legacy)
+	require.NoError(t, err)
+	assert.Equal(t, "rebase", mat.Strategy, "a legacy plan without strategy must default to rebase during apply")
+}

@@ -155,6 +155,10 @@ func (f *fakeGitAdapter) RebaseCandidate(_ context.Context, _, _, _, _ string, _
 	return git.RebaseOutcome{}, nil
 }
 
+func (f *fakeGitAdapter) IntegrateCandidate(_ context.Context, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
+	return git.RebaseOutcome{}, nil
+}
+
 type spyStateStore struct {
 	inner            checkpoint.NodeStateStore
 	mu               sync.Mutex

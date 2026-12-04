@@ -632,3 +632,44 @@ merge "integrate" {
 	require.Error(t, err)
 	require.ErrorContains(t, err, "must reference a serialized_worker block")
 }
+
+func TestMergeStrategyAcceptedValues(t *testing.T) {
+	cases := []struct {
+		name     string
+		attr     string
+		expected string
+	}{
+		{name: "default omitted", attr: "", expected: "rebase"},
+		{name: "rebase", attr: `  strategy = "rebase"`, expected: "rebase"},
+		{name: "merge", attr: `  strategy = "merge"`, expected: "merge"},
+		{name: "squash", attr: `  strategy = "squash"`, expected: "squash"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			src := fmt.Sprintf(`
+merge "integrate" {
+  upstream = source.repo
+  sources  = [worker.a]
+%s
+}
+`, tc.attr)
+			m, err := decodeMergeHCL(t, src, nil, nil)
+			require.NoError(t, err)
+			require.NoError(t, m.ExecuteDuringPlan())
+			require.Equal(t, tc.expected, m.MergeConfig().Strategy)
+		})
+	}
+}
+
+func TestMergeStrategyRejectsUnknownValue(t *testing.T) {
+	src := `
+merge "integrate" {
+  upstream = source.repo
+  sources  = [worker.a]
+  strategy = "fast-forward"
+}
+`
+	_, err := decodeMergeHCL(t, src, nil, nil)
+	require.Error(t, err)
+	require.ErrorContains(t, err, `strategy must be one of "rebase", "merge", or "squash"`)
+}
