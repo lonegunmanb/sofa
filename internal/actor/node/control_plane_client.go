@@ -259,6 +259,37 @@ func (c *RemoteNodeControlPlane) LoadQCLedgerSnapshot(ctx context.Context) ([]by
 	return append([]byte(nil), resp.Snapshot...), nil
 }
 
+// MintScopedBlobURL mints a short-lived scoped object URL for one key allowed by
+// this node's epoch. It translates the actor's deterministic denial codes into
+// sentinel errors so callers can branch with errors.Is.
+func (c *RemoteNodeControlPlane) MintScopedBlobURL(ctx context.Context, req MintScopedBlobURLReq) (blob.PresignedURL, error) {
+	if err := checkCtx(ctx); err != nil {
+		return blob.PresignedURL{}, err
+	}
+	resp, err := c.stub.MintScopedBlobURL(ensureCtx(ctx), &req)
+	if err != nil {
+		return blob.PresignedURL{}, err
+	}
+	if resp == nil {
+		return blob.PresignedURL{}, errors.New("node: nil actor response")
+	}
+	if resp.StaleEpoch || resp.ErrorCode == errCodeStaleEpoch {
+		return blob.PresignedURL{}, checkpoint.ErrStaleEpoch
+	}
+	if resp.ErrorCode != "" {
+		return blob.PresignedURL{}, mapErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	}
+	if !resp.OK {
+		return blob.PresignedURL{}, errors.New("node: mint scoped blob url rejected")
+	}
+	return blob.PresignedURL{
+		URL:       resp.URL,
+		Method:    resp.Method,
+		ExpiresAt: resp.ExpiresAt,
+		Headers:   resp.Headers,
+	}, nil
+}
+
 func decodeFencedResp(resp *EpochFencedResp) error {
 	if resp == nil {
 		return errors.New("node: nil actor response")
@@ -289,6 +320,8 @@ func mapErrorCode(code, msg string) error {
 		return fmt.Errorf("%w: %s", blob.ErrDigestMismatch, msg)
 	case errCodeBlobInvalidKey:
 		return fmt.Errorf("%w: %s", blob.ErrInvalidKey, msg)
+	case errCodePresignUnavailable:
+		return fmt.Errorf("%w: %s", blob.ErrPresignerUnavailable, msg)
 	default:
 		if msg != "" {
 			return errors.New(msg)

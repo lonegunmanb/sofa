@@ -180,6 +180,9 @@ type StartNodeRequest struct {
 	MaxArtifactReworks    int                        `json:"max_artifact_reworks,omitempty"`
 	StallTimeout          time.Duration              `json:"stall_timeout,omitempty"`
 	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
+	// PresignedGetURLs maps blob keys to short-lived read URLs minted by the node actor
+	// when its blob store supports presigning; workers consume them in slice 070.
+	PresignedGetURLs map[string]string `json:"presigned_get_urls,omitempty"`
 }
 
 // StartNodeResponse acknowledges asynchronous acceptance of a node task.
@@ -236,6 +239,9 @@ type RunMergeCandidateRequest struct {
 	PlanSHA256  string                        `json:"plan_sha256,omitempty"`
 	BundlePath  string                        `json:"bundle_path,omitempty"`
 	ImportsDir  string                        `json:"imports_dir,omitempty"`
+	// PresignedGetURLs maps blob keys to short-lived read URLs minted by the merge actor
+	// when its blob store supports presigning; workers consume them in slice 070.
+	PresignedGetURLs map[string]string `json:"presigned_get_urls,omitempty"`
 }
 
 // RunMergeCandidateResponse acknowledges asynchronous acceptance of a merge candidate execution.

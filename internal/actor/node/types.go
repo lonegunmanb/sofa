@@ -48,6 +48,7 @@ const (
 	errCodeBranchOwnershipConflict = "BRANCH_OWNERSHIP_CONFLICT"
 	errCodeBlobDigestMismatch      = "BLOB_DIGEST_MISMATCH"
 	errCodeBlobInvalidKey          = "BLOB_INVALID_KEY"
+	errCodePresignUnavailable      = "PRESIGN_UNAVAILABLE"
 	errCodeInvalidInput            = "INVALID_INPUT"
 	errCodeNotFound                = "NOT_FOUND"
 	errCodeConflict                = "CONFLICT"
@@ -565,6 +566,30 @@ type EpochFencedResp struct {
 	CurrentEpoch uint64 `json:"current_epoch,omitempty"`
 	ErrorCode    string `json:"error_code,omitempty"`
 	ErrorMessage string `json:"error_message,omitempty"`
+}
+
+// MintScopedBlobURLReq asks a NodeActor to mint a short-lived scoped object URL for one
+// blob key. The actor enforces the epoch fence and a strict key allow-list; the minted URL
+// never carries long-lived credentials.
+type MintScopedBlobURLReq struct {
+	Epoch      uint64 `json:"epoch"`
+	Method     string `json:"method"`
+	Key        string `json:"key"`
+	SHA256     string `json:"sha256,omitempty"`
+	SizeBytes  int64  `json:"size_bytes,omitempty"`
+	TTLSeconds int64  `json:"ttl_seconds,omitempty"`
+}
+
+// MintScopedBlobURLResp carries the minted URL capability or a deterministic denial.
+type MintScopedBlobURLResp struct {
+	OK           bool              `json:"ok"`
+	StaleEpoch   bool              `json:"stale_epoch,omitempty"`
+	ErrorCode    string            `json:"error_code,omitempty"`
+	ErrorMessage string            `json:"error_message,omitempty"`
+	URL          string            `json:"url,omitempty"`
+	Method       string            `json:"method,omitempty"`
+	ExpiresAt    time.Time         `json:"expires_at,omitempty"`
+	Headers      map[string]string `json:"headers,omitempty"`
 }
 
 // RegisterCheckpointBranchReq registers an epoch-scoped checkpoint branch before first remote push.

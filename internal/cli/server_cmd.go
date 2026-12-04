@@ -559,11 +559,13 @@ func registerControlPlaneActors(
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return node.NewNodeActor(node.Options{
 			ClientProvider: cpClientProvider,
+			BlobStore:      blobStore,
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return merge.NewMergeActor(merge.Options{
 			ClientProvider: cpClientProvider,
+			BlobStore:      blobStore,
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
