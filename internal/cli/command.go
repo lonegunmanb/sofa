@@ -18,6 +18,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/project"
+	"github.com/lonegunmanb/sofa/internal/sysinfo"
 	"github.com/lonegunmanb/sofa/internal/variableschema"
 	"github.com/spf13/cobra"
 )
@@ -37,6 +38,9 @@ type Options struct {
 	AttestationVerifier harness.AttestationVerifier
 	LookupEnv           func(string) (string, bool)
 	UIHandler           http.Handler
+	// HostReader overrides the hardware reader used by worker-capacity startup. Nil
+	// selects the real host; tests inject a deterministic fake.
+	HostReader sysinfo.HostReader
 }
 
 type usageError struct {
