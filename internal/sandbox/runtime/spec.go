@@ -98,6 +98,10 @@ type SessionMountLayout struct {
 	// system mounts and before the workspace mounts. The shared node container uses them to
 	// carry both the work and the qc harness/skills/tools/session-store trees at once.
 	RoleMounts []BindMount
+	// SharedNodeContainer marks the single long-lived node container whose PID 1 must be the
+	// NodeContainerBlockingScript itself: --init is omitted so catatonit never pushes the keeper
+	// shell to PID 2 (ReapProcesses spares only PID 1). Other detached containers keep --init.
+	SharedNodeContainer bool
 }
 
 // NodeContainerSpec describes the single long-lived container that serves every Work round,
@@ -385,10 +389,10 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 		"run",
 		"--rm",
 	}
-	// Detached long-lived node containers run NodeContainerBlockingScript as PID 1 directly;
+	// The shared long-lived node container runs NodeContainerBlockingScript as PID 1 directly;
 	// adding --init would place catatonit at PID 1 and the keeper shell at PID 2, causing
 	// ReapProcesses (which spares only PID 1) to SIGKILL the keeper shell and destroy the container.
-	if !layout.Detached {
+	if !layout.SharedNodeContainer {
 		args = append(args, "--init")
 	}
 	args = append(args, "-w", workDir)
