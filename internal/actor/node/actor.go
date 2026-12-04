@@ -1774,6 +1774,7 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 		Status:              rec.Status,
 		QueuedCount:         len(state.PendingInterjections),
 		Epoch:               state.CurrentEpoch,
+		AutoResumed:         wake,
 	}
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		a.mu.Unlock()

@@ -405,16 +405,18 @@ type MergeCandidateRequest struct {
 	BasedSource     string
 	BaseSHA         string
 	CandidateBranch string
-	Auth            git.AuthConfig
-	Sandbox         sandboxspec.SandboxConfig
-	Gatekeepers     []workerspec.GatekeeperConfig
-	GitAdapter      git.Adapter
-	Ledger          *git.Ledger
-	SandboxEngine   sandboxruntime.Engine
-	BundleDir       string
-	ImportsDir      string
-	HostOS          string
-	TempRoot        string
+	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.
+	Strategy      string
+	Auth          git.AuthConfig
+	Sandbox       sandboxspec.SandboxConfig
+	Gatekeepers   []workerspec.GatekeeperConfig
+	GitAdapter    git.Adapter
+	Ledger        *git.Ledger
+	SandboxEngine sandboxruntime.Engine
+	BundleDir     string
+	ImportsDir    string
+	HostOS        string
+	TempRoot      string
 }
 
 // MergeCandidateResult captures the deterministic result of ExecuteMergeCandidate.

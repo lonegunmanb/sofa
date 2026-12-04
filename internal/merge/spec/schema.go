@@ -154,10 +154,12 @@ func (m *MergeBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) er
 	if strategy, set, err := workerspec.OptionalKnownString(expanded, baseCtx, "strategy", scope); err != nil {
 		return err
 	} else if set {
-		if strategy != "rebase" {
-			return fmt.Errorf("%s strategy must be \"rebase\"", scope)
+		switch strategy {
+		case "rebase", "merge", "squash":
+			cfg.Strategy = strategy
+		default:
+			return fmt.Errorf("%s strategy must be one of \"rebase\", \"merge\", or \"squash\"", scope)
 		}
-		cfg.Strategy = strategy
 	}
 
 	maxReworks, err := workerspec.OptionalWholeInt(expanded, baseCtx, "max_reworks", 2, scope)

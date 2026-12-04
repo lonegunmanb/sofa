@@ -12,8 +12,9 @@ import (
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 )
 
-// ExecuteMergeCandidate performs deterministic candidate rebase onto targetBranch, optional
-// container gatekeeper verification, and lease-protected target branch advancement.
+// ExecuteMergeCandidate performs deterministic candidate integration onto targetBranch using the
+// requested strategy (rebase, merge, or squash), optional container gatekeeper verification, and
+// lease-protected target branch advancement.
 func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (MergeCandidateResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -128,9 +129,10 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 		_ = os.RemoveAll(tempWorkDir)
 	}()
 
-	rebaseOut, err := req.GitAdapter.RebaseCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, tempWorkDir, req.Auth)
+	strategy := git.NormalizeMergeStrategy(req.Strategy)
+	rebaseOut, err := req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, strategy, tempWorkDir, req.Auth)
 	if err != nil {
-		return MergeCandidateResult{}, fmt.Errorf("rebase candidate %q onto %q: %w", req.CandidateBranch, targetBranch, err)
+		return MergeCandidateResult{}, fmt.Errorf("integrate candidate %q onto %q with strategy %q: %w", req.CandidateBranch, targetBranch, strategy, err)
 	}
 	if rebaseOut.Conflicted {
 		return MergeCandidateResult{

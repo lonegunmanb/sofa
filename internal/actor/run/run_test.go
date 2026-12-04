@@ -512,6 +512,10 @@ func (g *fakeGitAdapter) RebaseCandidate(_ context.Context, _, _, _, _ string, _
 	return git.RebaseOutcome{}, nil
 }
 
+func (g *fakeGitAdapter) IntegrateCandidate(_ context.Context, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
+	return git.RebaseOutcome{}, nil
+}
+
 func (g *fakeGitAdapter) resolved() []string {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -1242,11 +1246,13 @@ worker "b" {
 merge "pre" {
   upstream = worker.a
   sources  = [worker.b]
+  strategy = "merge"
 }
 
 merge "integrate" {
   upstream = worker.a
   sources  = [worker.b, merge.pre]
+  strategy = "squash"
 }
 
 output "integrated" {
@@ -1285,6 +1291,8 @@ output "integrated" {
 	}
 	require.Contains(t, byMerge, "merge.pre")
 	require.Contains(t, byMerge, "merge.integrate")
+	assert.Equal(t, "merge", byMerge["merge.pre"].Strategy, "merge.pre must enqueue with its configured strategy")
+	assert.Equal(t, "squash", byMerge["merge.integrate"].Strategy, "merge.integrate must enqueue with its configured strategy")
 
 	// Completing merge.pre turns it into a candidate for merge.integrate.
 	preBranch := git.WorkBranchName(h.runID, "merge.pre")
@@ -1313,6 +1321,7 @@ output "integrated" {
 		if e.MergeNodeAddr == "merge.integrate" && e.SourceNodeAddr == "merge.pre" {
 			preEnqueued = true
 			assert.Equal(t, preBranch, e.CandidateBranch)
+			assert.Equal(t, "squash", e.Strategy, "merge block references must carry the merge node strategy")
 		}
 	}
 	require.True(t, preEnqueued, "merge.integrate must enqueue the merge.pre block reference")

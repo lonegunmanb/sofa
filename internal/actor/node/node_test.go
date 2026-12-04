@@ -2655,8 +2655,9 @@ func TestNodeActor_EnqueueInterjectionFailedNodeWakesNewEpoch(t *testing.T) {
 	failNode(t, rig, runID, nodeAddr, epoch)
 	startCallsBefore := len(rig.workers.startCalls)
 
-	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "retry please"})
+	wakeResp, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "retry please"})
 	require.NoError(t, err)
+	assert.True(t, wakeResp.AutoResumed, "recovering a failed node is this request's wake outcome")
 
 	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
 	require.NoError(t, err)
@@ -2694,8 +2695,9 @@ func TestNodeActor_EnqueueInterjectionWaitingHumanAutoResumes(t *testing.T) {
 	require.NotNil(t, outResp.DecisionCard)
 	cardID := outResp.DecisionCard.CardID
 
-	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "use REST, no card needed"})
+	wakeResp, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "use REST, no card needed"})
 	require.NoError(t, err)
+	assert.True(t, wakeResp.AutoResumed, "a WAITING_HUMAN chat reply resumes the node in this request")
 
 	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
 	require.NoError(t, err)
@@ -2778,8 +2780,9 @@ func TestNodeActor_EnqueueInterjectionRunPausedRecordsOnly(t *testing.T) {
 	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
 	startCallsBefore := len(rig.workers.startCalls)
 
-	_, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "when you wake up", RunPaused: true})
+	resp, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "when you wake up", RunPaused: true})
 	require.NoError(t, err)
+	assert.False(t, resp.AutoResumed, "a paused run only records the message")
 
 	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
 	require.NoError(t, err)
@@ -2789,6 +2792,34 @@ func TestNodeActor_EnqueueInterjectionRunPausedRecordsOnly(t *testing.T) {
 	assert.Equal(t, session.ConversationKindHumanMessage, state.Conversation[0].Kind)
 	require.Len(t, state.PendingInterjections, 1, "a paused run records the message for later delivery")
 	assert.Equal(t, len(rig.workers.startCalls), startCallsBefore)
+}
+
+// AutoResumed must report the per-request wake outcome: a message queued on a node that is already
+// queueable changes nothing, so it is not a resume.
+func TestNodeActor_EnqueueInterjectionAlreadyQueuedIsNotAWake(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-wake-queued"
+	nodeAddr := "worker.wake-queued"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+	failNode(t, rig, runID, nodeAddr, epoch)
+
+	// The recovery below parks the node in QUEUED_SLOT with a fresh epoch.
+	first, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "first"})
+	require.NoError(t, err)
+	require.True(t, first.AutoResumed)
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	epochAfterWake := state.CurrentEpoch
+
+	second, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "second"})
+	require.NoError(t, err)
+	assert.False(t, second.AutoResumed, "a node that is already queueable is not woken again")
+	assert.NotEqual(t, node.StatusFailed, second.Status)
+
+	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, epochAfterWake, state.CurrentEpoch, "an extra message must not open another epoch")
 }
 
 func TestNodeActor_ResetForRerunConversationModes(t *testing.T) {

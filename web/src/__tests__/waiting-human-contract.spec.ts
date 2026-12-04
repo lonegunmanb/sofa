@@ -194,7 +194,7 @@ describe('pending WAITING_HUMAN contract (real client, HTTP-boundary)', () => {
 
     expect(inflight.map((r) => r.url)).toEqual([
       '/api/v1/runs/run-1/nodes/worker.a',
-      '/api/v1/runs/run-1/nodes/worker.a/logs'
+      '/api/v1/runs/run-1/nodes/worker.a/logs?tail_lines=500'
     ])
 
     // Operator selects node B while node A is still loading.

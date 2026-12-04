@@ -1727,6 +1727,10 @@ func (a *fakeActionGitAdapter) RebaseCandidate(context.Context, string, string, 
 	return git.RebaseOutcome{}, nil
 }
 
+func (a *fakeActionGitAdapter) IntegrateCandidate(_ context.Context, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
+	return git.RebaseOutcome{}, nil
+}
+
 var _ git.Adapter = (*fakeActionGitAdapter)(nil)
 
 func newActionDaemon(t *testing.T, opts daemon.Options) (*daemon.WorkerDaemon, *fakeService) {
@@ -3907,4 +3911,51 @@ func TestWorkerDaemon_ZeroCredentialPlanWithoutPresignedURLsFailsClosedWithMinte
 	assert.Contains(t, report.ErrMessage, "zero-credential mode requires presigned_get_urls")
 	assert.Equal(t, int32(0), minter.getCalls.Load(), "a missing seed must never fall back to MintGetURL")
 	assert.Equal(t, 0, registry.getCount(planKey), "no HTTP GET may happen for an ungranted plan bundle")
+}
+
+func TestWorkerDaemon_RunMergeCandidateForwardsStrategy(t *testing.T) {
+	t.Parallel()
+
+	received := make(chan string, 4)
+	d, err := daemon.New(daemon.Options{
+		ProcessID:     "proc-merge-strategy",
+		AppID:         "sofa-worker-proc-merge-strategy",
+		Registry:      &fakeRegistryClient{},
+		MergeReporter: &fakeMergeReporter{},
+		MergeExecutor: funcMergeExecutor(func(_ context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+			received <- req.Strategy
+			return runner.MergeCandidateResult{
+				Status:          runner.MergeStatusSucceeded,
+				LatestTargetSHA: strings.Repeat("d", 40),
+				MergedCommitSHA: strings.Repeat("d", 40),
+			}, nil
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	for i, tc := range []struct{ sent, want string }{
+		{sent: "rebase", want: "rebase"},
+		{sent: "merge", want: "merge"},
+		{sent: "squash", want: "squash"},
+		{sent: "", want: "rebase"},
+	} {
+		resp, err := invokeFakeHandler[daemon.RunMergeCandidateRequest, daemon.RunMergeCandidateResponse](t, svc, "run_merge_candidate", daemon.RunMergeCandidateRequest{
+			ProcessID:       "proc-merge-strategy",
+			RequestID:       fmt.Sprintf("mreq-strategy-%d", i),
+			LeaseID:         fmt.Sprintf("lease-m-strategy-%d", i),
+			RunID:           "run-m-strategy",
+			MergeNodeAddr:   "merge.int",
+			Epoch:           1,
+			RepoURL:         "https://example.com/repo.git",
+			CandidateBranch: "sofa/work/run-m-strategy/w1",
+			Strategy:        tc.sent,
+		})
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+		require.Equal(t, tc.want, <-received,
+			"daemon must normalize the strategy to one of the canonical values before dispatch")
+	}
 }

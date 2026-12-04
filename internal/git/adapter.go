@@ -11,13 +11,35 @@ type AuthConfig struct {
 	SSHKeyRef *string
 }
 
-// RebaseOutcome describes the result of rebasing candidateBranch onto targetBranch.
+// RebaseOutcome describes the result of integrating candidateBranch onto targetBranch.
 type RebaseOutcome struct {
 	Conflicted    bool
 	TargetSHA     string
 	RebasedSHA    string
 	ConflictFiles []string
 	Details       string
+}
+
+// MergeStrategy selects how a candidate branch is integrated onto the target branch.
+type MergeStrategy string
+
+const (
+	// StrategyRebase replays candidate commits linearly onto the target tip (default).
+	StrategyRebase MergeStrategy = "rebase"
+	// StrategyMerge creates a real two-parent merge commit via `git merge --no-ff`.
+	StrategyMerge MergeStrategy = "merge"
+	// StrategySquash collapses the candidate diff into one commit via `git merge --squash`.
+	StrategySquash MergeStrategy = "squash"
+)
+
+// NormalizeMergeStrategy canonicalizes a declared strategy, treating blank as the rebase default.
+// Unknown values are passed through so the integration boundary can reject them fail-closed.
+func NormalizeMergeStrategy(raw string) MergeStrategy {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return StrategyRebase
+	}
+	return MergeStrategy(trimmed)
 }
 
 // Adapter defines host Git operations without persistent credentials or shared bare caches.
@@ -33,6 +55,7 @@ type Adapter interface {
 	SquashCommitsSinceBase(ctx context.Context, workspaceDir, baseSHA, headSHA, message string) (squashedSHA string, squashed bool, err error)
 	DeleteRemoteBranch(ctx context.Context, repoURL, remoteBranch string, auth AuthConfig) error
 	RebaseCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, workDir string, auth AuthConfig) (RebaseOutcome, error)
+	IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error)
 }
 
 // QCBoundary is the pre-round restore anchor of one audited container QC window.

@@ -986,22 +986,10 @@ func (a *CLIAdapter) SquashCommitsSinceBase(
 		return "", false, errors.New("squash commit message must not be empty")
 	}
 
-	authorUnix, err := a.commitTimestamp(ctx, workspaceDir, env, secrets, headSHA, "%at")
+	commitEnv, err := a.deterministicCommitEnv(ctx, workspaceDir, env, secrets, headSHA)
 	if err != nil {
 		return "", false, err
 	}
-	committerUnix, err := a.commitTimestamp(ctx, workspaceDir, env, secrets, headSHA, "%ct")
-	if err != nil {
-		return "", false, err
-	}
-	commitEnv := append(append([]string(nil), env...),
-		"GIT_AUTHOR_NAME=sofa-worker",
-		"GIT_AUTHOR_EMAIL=sofa-worker@sofa.local",
-		"GIT_COMMITTER_NAME=sofa-worker",
-		"GIT_COMMITTER_EMAIL=sofa-worker@sofa.local",
-		"GIT_AUTHOR_DATE="+authorUnix+" +0000",
-		"GIT_COMMITTER_DATE="+committerUnix+" +0000",
-	)
 
 	out, _, _, err := a.runGit(ctx, workspaceDir, commitEnv, secrets, "commit-tree", treeSHA, "-p", baseSHA, "-m", message)
 	if err != nil {
@@ -1076,7 +1064,17 @@ func (a *CLIAdapter) DeleteRemoteBranch(ctx context.Context, repoURL, remoteBran
 
 // RebaseCandidate fetches targetBranch and candidateBranch into workDir, rebases candidate onto
 // targetBranch's tip, and either aborts returning conflict details or leaves workDir at RebasedSHA.
+//
+// It is the backwards-compatible entry point for the default "rebase" strategy; callers that need
+// merge or squash semantics use IntegrateCandidate.
 func (a *CLIAdapter) RebaseCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, workDir string, auth AuthConfig) (RebaseOutcome, error) {
+	return a.IntegrateCandidate(ctx, repoURL, targetBranch, candidateBranch, StrategyRebase, workDir, auth)
+}
+
+// IntegrateCandidate fetches targetBranch and candidateBranch into workDir and integrates the
+// candidate with the requested strategy, either returning a clean integrated HEAD (RebasedSHA) or
+// rolling the worktree back and reporting the conflicting files.
+func (a *CLIAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error) {
 	cleanURL, err := validateRepoURLForCLI(repoURL)
 	if err != nil {
 		return RebaseOutcome{}, err
@@ -1090,7 +1088,13 @@ func (a *CLIAdapter) RebaseCandidate(ctx context.Context, repoURL, targetBranch,
 		return RebaseOutcome{}, err
 	}
 	if strings.TrimSpace(workDir) == "" {
-		return RebaseOutcome{}, errors.New("rebase work directory is required")
+		return RebaseOutcome{}, errors.New("integration work directory is required")
+	}
+	normalized := NormalizeMergeStrategy(string(strategy))
+	switch normalized {
+	case StrategyRebase, StrategyMerge, StrategySquash:
+	default:
+		return RebaseOutcome{}, fmt.Errorf("unsupported merge strategy %q", strategy)
 	}
 
 	env, secrets, cleanup, err := a.buildAuthEnv(auth)
@@ -1103,20 +1107,38 @@ func (a *CLIAdapter) RebaseCandidate(ctx context.Context, repoURL, targetBranch,
 		return RebaseOutcome{}, err
 	}
 
-	targetRefspec := "+" + fullBranchRef(cleanTarget) + ":refs/remotes/sofa/target"
-	if _, _, _, err := a.runGit(ctx, workDir, env, secrets, "fetch", "--no-tags", cleanURL, targetRefspec); err != nil {
-		return RebaseOutcome{}, err
-	}
-	targetOut, _, _, err := a.runGit(ctx, workDir, env, secrets, "rev-parse", "refs/remotes/sofa/target")
+	targetSHA, err := a.fetchIsolatedRef(ctx, workDir, cleanURL, cleanTarget, "refs/remotes/sofa/target", env, secrets)
 	if err != nil {
 		return RebaseOutcome{}, err
 	}
-	targetSHA := strings.TrimSpace(targetOut)
-
-	candRefspec := "+" + fullBranchRef(cleanCandidate) + ":refs/remotes/sofa/candidate"
-	if _, _, _, err := a.runGit(ctx, workDir, env, secrets, "fetch", "--no-tags", cleanURL, candRefspec); err != nil {
+	candidateSHA, err := a.fetchIsolatedRef(ctx, workDir, cleanURL, cleanCandidate, "refs/remotes/sofa/candidate", env, secrets)
+	if err != nil {
 		return RebaseOutcome{}, err
 	}
+
+	switch normalized {
+	case StrategyMerge:
+		return a.integrateMerge(ctx, workDir, targetSHA, candidateSHA, cleanTarget, cleanCandidate, env, secrets)
+	case StrategySquash:
+		return a.integrateSquash(ctx, workDir, targetSHA, candidateSHA, cleanTarget, cleanCandidate, env, secrets)
+	default:
+		return a.integrateRebase(ctx, workDir, targetSHA, env, secrets)
+	}
+}
+
+func (a *CLIAdapter) fetchIsolatedRef(ctx context.Context, workDir, repoURL, branch, destRef string, env, secrets []string) (string, error) {
+	refspec := "+" + fullBranchRef(branch) + ":" + destRef
+	if _, _, _, err := a.runGit(ctx, workDir, env, secrets, "fetch", "--no-tags", repoURL, refspec); err != nil {
+		return "", err
+	}
+	out, _, _, err := a.runGit(ctx, workDir, env, secrets, "rev-parse", destRef)
+	if err != nil {
+		return "", err
+	}
+	return strings.TrimSpace(out), nil
+}
+
+func (a *CLIAdapter) integrateRebase(ctx context.Context, workDir, targetSHA string, env, secrets []string) (RebaseOutcome, error) {
 	if _, _, _, err := a.runGit(ctx, workDir, env, secrets, "checkout", "-B", "candidate", "refs/remotes/sofa/candidate"); err != nil {
 		return RebaseOutcome{}, err
 	}
@@ -1134,21 +1156,232 @@ func (a *CLIAdapter) RebaseCandidate(ctx context.Context, repoURL, targetBranch,
 		}, nil
 	}
 
-	conflictOut, _, _, _ := a.runGit(ctx, workDir, env, secrets, "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U", "-z")
-	conflictFiles := parseNulSeparatedPaths(conflictOut)
-	if len(conflictFiles) > 0 || isRebaseInProgress(workDir) {
-		if _, _, _, abortErr := a.runGit(ctx, workDir, env, secrets, "rebase", "--abort"); abortErr != nil {
-			return RebaseOutcome{}, fmt.Errorf("rebase conflict abort failed: %w (original: %v)", abortErr, rebaseErr)
+	conflictFiles, collectErr := a.collectUnmergedPaths(ctx, workDir, env, secrets)
+	if collectErr != nil {
+		return RebaseOutcome{}, fmt.Errorf("collect rebase conflict files: %w (original: %v)", collectErr, rebaseErr)
+	}
+	// Unmerged index paths are the only proof of a real conflict. An in-progress rebase with a
+	// clean index means the replay failed for a non-conflict reason, so the workspace is cleaned
+	// up but the original Git error is propagated instead of being misreported as source rework.
+	if len(conflictFiles) == 0 {
+		if !isRebaseInProgress(workDir) {
+			return RebaseOutcome{}, rebaseErr
 		}
-		details := strings.TrimSpace(strings.Join(nonEmptyStrings(rebaseStderr, rebaseStdout, rebaseErr.Error()), "\n"))
+		if _, _, _, abortErr := a.runGit(ctx, workDir, env, secrets, "rebase", "--abort"); abortErr != nil {
+			return RebaseOutcome{}, fmt.Errorf("rebase cleanup failed: %w (original: %v)", abortErr, rebaseErr)
+		}
+		if err := a.assertCleanWorktree(ctx, workDir, env, secrets); err != nil {
+			return RebaseOutcome{}, err
+		}
+		return RebaseOutcome{}, rebaseErr
+	}
+	if _, _, _, abortErr := a.runGit(ctx, workDir, env, secrets, "rebase", "--abort"); abortErr != nil {
+		return RebaseOutcome{}, fmt.Errorf("rebase conflict abort failed: %w (original: %v)", abortErr, rebaseErr)
+	}
+	if err := a.assertCleanWorktree(ctx, workDir, env, secrets); err != nil {
+		return RebaseOutcome{}, err
+	}
+	return RebaseOutcome{
+		Conflicted:    true,
+		TargetSHA:     targetSHA,
+		ConflictFiles: conflictFiles,
+		Details:       integrationConflictDetails(rebaseStderr, rebaseStdout, rebaseErr),
+	}, nil
+}
+
+func (a *CLIAdapter) integrateMerge(ctx context.Context, workDir, targetSHA, candidateSHA, targetBranch, candidateBranch string, env, secrets []string) (RebaseOutcome, error) {
+	if _, _, _, err := a.runGit(ctx, workDir, env, secrets, "checkout", "-B", "sofa-target", targetSHA); err != nil {
+		return RebaseOutcome{}, err
+	}
+
+	mergeStdout, mergeStderr, _, mergeErr := a.runGit(ctx, workDir, env, secrets, "merge", "--no-ff", "--no-edit", candidateSHA)
+	if mergeErr != nil {
+		conflictFiles, collectErr := a.collectUnmergedPaths(ctx, workDir, env, secrets)
+		if collectErr != nil {
+			return RebaseOutcome{}, fmt.Errorf("collect merge conflict files: %w (original: %v)", collectErr, mergeErr)
+		}
+		// MERGE_HEAD only proves a merge is in progress; it does not prove the index has unmerged
+		// entries. A clean-index failure (commit hook, identity, IO) must surface as an error, not
+		// as source rework with an empty ConflictFiles list.
+		if len(conflictFiles) == 0 {
+			if isMergeInProgress(workDir) {
+				if _, _, _, abortErr := a.runGit(ctx, workDir, env, secrets, "merge", "--abort"); abortErr != nil {
+					return RebaseOutcome{}, fmt.Errorf("merge cleanup failed: %w (original: %v)", abortErr, mergeErr)
+				}
+				if err := a.assertCleanWorktree(ctx, workDir, env, secrets); err != nil {
+					return RebaseOutcome{}, err
+				}
+			}
+			return RebaseOutcome{}, mergeErr
+		}
+		if _, _, _, abortErr := a.runGit(ctx, workDir, env, secrets, "merge", "--abort"); abortErr != nil {
+			return RebaseOutcome{}, fmt.Errorf("merge conflict abort failed: %w (original: %v)", abortErr, mergeErr)
+		}
+		if err := a.assertCleanWorktree(ctx, workDir, env, secrets); err != nil {
+			return RebaseOutcome{}, err
+		}
 		return RebaseOutcome{
 			Conflicted:    true,
 			TargetSHA:     targetSHA,
 			ConflictFiles: conflictFiles,
-			Details:       details,
+			Details:       integrationConflictDetails(mergeStderr, mergeStdout, mergeErr),
 		}, nil
 	}
-	return RebaseOutcome{}, rebaseErr
+
+	headOut, _, _, err := a.runGit(ctx, workDir, env, secrets, "rev-parse", "HEAD")
+	if err != nil {
+		return RebaseOutcome{}, err
+	}
+	integratedSHA := strings.TrimSpace(headOut)
+	if integratedSHA == targetSHA {
+		// Git refuses to create a `--no-ff` commit when the candidate is already contained. This is
+		// the merge strategy's single documented no-op exception (symmetric with squash): report the
+		// unchanged target SHA instead of silently pretending a two-parent commit was produced.
+		if err := a.assertCleanWorktree(ctx, workDir, env, secrets); err != nil {
+			return RebaseOutcome{}, err
+		}
+		return RebaseOutcome{
+			Conflicted: false,
+			TargetSHA:  targetSHA,
+			RebasedSHA: targetSHA,
+		}, nil
+	}
+	parentCount, countErr := a.firstCommitParentCount(ctx, workDir, env, secrets)
+	if countErr != nil {
+		return RebaseOutcome{}, countErr
+	}
+	if parentCount != 2 {
+		return RebaseOutcome{}, fmt.Errorf("merge of %q onto %q produced %d parents, want 2", candidateBranch, targetBranch, parentCount)
+	}
+	return RebaseOutcome{
+		Conflicted: false,
+		TargetSHA:  targetSHA,
+		RebasedSHA: integratedSHA,
+	}, nil
+}
+
+func (a *CLIAdapter) integrateSquash(ctx context.Context, workDir, targetSHA, candidateSHA, targetBranch, candidateBranch string, env, secrets []string) (RebaseOutcome, error) {
+	if _, _, _, err := a.runGit(ctx, workDir, env, secrets, "checkout", "-B", "sofa-target", targetSHA); err != nil {
+		return RebaseOutcome{}, err
+	}
+
+	squashStdout, squashStderr, _, squashErr := a.runGit(ctx, workDir, env, secrets, "merge", "--squash", candidateSHA)
+	if squashErr != nil {
+		conflictFiles, collectErr := a.collectUnmergedPaths(ctx, workDir, env, secrets)
+		if collectErr != nil {
+			return RebaseOutcome{}, fmt.Errorf("collect squash conflict files: %w (original: %v)", collectErr, squashErr)
+		}
+		if len(conflictFiles) > 0 {
+			if _, _, _, resetErr := a.runGit(ctx, workDir, env, secrets, "reset", "--merge"); resetErr != nil {
+				return RebaseOutcome{}, fmt.Errorf("squash conflict reset failed: %w (original: %v)", resetErr, squashErr)
+			}
+			if err := a.assertCleanWorktree(ctx, workDir, env, secrets); err != nil {
+				return RebaseOutcome{}, err
+			}
+			return RebaseOutcome{
+				Conflicted:    true,
+				TargetSHA:     targetSHA,
+				ConflictFiles: conflictFiles,
+				Details:       integrationConflictDetails(squashStderr, squashStdout, squashErr),
+			}, nil
+		}
+		return RebaseOutcome{}, squashErr
+	}
+
+	// An empty staged diff means the candidate is already contained: never create an empty commit.
+	_, _, diffCode, diffErr := a.runGit(ctx, workDir, env, secrets, "-c", "core.quotepath=false", "diff", "--cached", "--quiet")
+	if diffErr != nil && diffCode != 1 {
+		return RebaseOutcome{}, diffErr
+	}
+	if diffErr == nil {
+		return RebaseOutcome{Conflicted: false, TargetSHA: targetSHA, RebasedSHA: targetSHA}, nil
+	}
+
+	commitEnv, err := a.deterministicCommitEnv(ctx, workDir, env, secrets, candidateSHA)
+	if err != nil {
+		return RebaseOutcome{}, err
+	}
+	if _, _, _, err := a.runGit(ctx, workDir, commitEnv, secrets, "commit", "--no-verify", "-m", squashCommitMessage(candidateBranch, candidateSHA, targetBranch)); err != nil {
+		return RebaseOutcome{}, err
+	}
+	headOut, _, _, err := a.runGit(ctx, workDir, env, secrets, "rev-parse", "HEAD")
+	if err != nil {
+		return RebaseOutcome{}, err
+	}
+	return RebaseOutcome{
+		Conflicted: false,
+		TargetSHA:  targetSHA,
+		RebasedSHA: strings.TrimSpace(headOut),
+	}, nil
+}
+
+// deterministicCommitEnv pins the author/committer identity and dates used by every deterministic
+// sofa commit, deriving both dates from commitSHA so replaying the same input yields the same commit
+// SHA. It is shared by SquashCommitsSinceBase and the squash integration strategy so the two commit
+// workflows can never drift apart on identity or timestamp rendering.
+func (a *CLIAdapter) deterministicCommitEnv(ctx context.Context, workDir string, env, secrets []string, commitSHA string) ([]string, error) {
+	authorUnix, err := a.commitTimestamp(ctx, workDir, env, secrets, commitSHA, "%at")
+	if err != nil {
+		return nil, err
+	}
+	committerUnix, err := a.commitTimestamp(ctx, workDir, env, secrets, commitSHA, "%ct")
+	if err != nil {
+		return nil, err
+	}
+	return append(append([]string(nil), env...),
+		"GIT_AUTHOR_NAME=sofa-worker",
+		"GIT_AUTHOR_EMAIL=sofa-worker@sofa.local",
+		"GIT_COMMITTER_NAME=sofa-worker",
+		"GIT_COMMITTER_EMAIL=sofa-worker@sofa.local",
+		"GIT_AUTHOR_DATE="+authorUnix+" +0000",
+		"GIT_COMMITTER_DATE="+committerUnix+" +0000",
+	), nil
+}
+
+func squashCommitMessage(candidateBranch, candidateSHA, targetBranch string) string {
+	return fmt.Sprintf("sofa: squash %s (%s) onto %s", candidateBranch, candidateSHA, targetBranch)
+}
+
+func integrationConflictDetails(stderr, stdout string, gitErr error) string {
+	return strings.TrimSpace(strings.Join(nonEmptyStrings(stderr, stdout, gitErr.Error()), "\n"))
+}
+
+// collectUnmergedPaths lists the index paths still in an unmerged state. A non-nil error means the
+// conflict set could not be determined, which callers must surface instead of assuming "no conflict".
+func (a *CLIAdapter) collectUnmergedPaths(ctx context.Context, workDir string, env, secrets []string) ([]string, error) {
+	out, _, _, err := a.runGit(ctx, workDir, env, secrets, "-c", "core.quotepath=false", "diff", "--name-only", "--diff-filter=U", "-z")
+	if err != nil {
+		return nil, err
+	}
+	return parseNulSeparatedPaths(out), nil
+}
+
+func (a *CLIAdapter) firstCommitParentCount(ctx context.Context, workDir string, env, secrets []string) (int, error) {
+	out, _, _, err := a.runGit(ctx, workDir, env, secrets, "rev-list", "--parents", "-n", "1", "HEAD")
+	if err != nil {
+		return 0, err
+	}
+	fields := strings.Fields(strings.TrimSpace(out))
+	if len(fields) == 0 {
+		return 0, errors.New("rev-list returned no commit")
+	}
+	return len(fields) - 1, nil
+}
+
+func (a *CLIAdapter) assertCleanWorktree(ctx context.Context, workDir string, env, secrets []string) error {
+	out, _, _, err := a.runGit(ctx, workDir, env, secrets, "status", "--porcelain")
+	if err != nil {
+		return err
+	}
+	if dirty := strings.TrimSpace(out); dirty != "" {
+		return fmt.Errorf("worktree %q is not clean after conflict cleanup:\n%s", workDir, dirty)
+	}
+	return nil
+}
+
+func isMergeInProgress(workDir string) bool {
+	_, err := os.Stat(filepath.Join(workDir, ".git", "MERGE_HEAD"))
+	return err == nil
 }
 
 func parseNulSeparatedPaths(raw string) []string {

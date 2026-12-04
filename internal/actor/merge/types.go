@@ -87,10 +87,12 @@ type CandidateTicket struct {
 	SourceEpoch    uint64 `json:"source_epoch"`
 	RepoURL        string `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource     string                        `json:"based_source,omitempty"`
-	BaseSHA         string                        `json:"base_sha,omitempty"`
-	TargetBranch    string                        `json:"target_branch"`
-	CandidateBranch string                        `json:"candidate_branch"`
+	BasedSource     string `json:"based_source,omitempty"`
+	BaseSHA         string `json:"base_sha,omitempty"`
+	TargetBranch    string `json:"target_branch"`
+	CandidateBranch string `json:"candidate_branch"`
+	// Strategy is the normalized integration strategy (rebase, merge, squash).
+	Strategy        string                        `json:"strategy,omitempty"`
 	Namespace       string                        `json:"namespace,omitempty"`
 	RunOverrides    map[string]string             `json:"run_overrides,omitempty"`
 	RequiredEnvKeys []string                      `json:"required_env_keys,omitempty"`
@@ -208,23 +210,25 @@ type EnqueueCandidateReq struct {
 	SourceEpoch    uint64 `json:"source_epoch"`
 	RepoURL        string `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource         string                        `json:"based_source,omitempty"`
-	BaseSHA             string                        `json:"base_sha,omitempty"`
-	BranchPreRegistered bool                          `json:"branch_pre_registered,omitempty"`
-	CandidateBranch     string                        `json:"candidate_branch"`
-	Namespace           string                        `json:"namespace,omitempty"`
-	RunOverrides        map[string]string             `json:"run_overrides,omitempty"`
-	RequiredEnvKeys     []string                      `json:"required_env_keys,omitempty"`
-	TokenRef            *string                       `json:"token_ref,omitempty"`
-	SSHKeyRef           *string                       `json:"ssh_key_ref,omitempty"`
-	Auth                git.AuthConfig                `json:"auth,omitempty"`
-	RequiredArch        string                        `json:"required_arch,omitempty"`
-	Sandbox             sandboxspec.SandboxConfig     `json:"sandbox"`
-	Gatekeepers         []workerspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
-	PlanBlobKey         string                        `json:"plan_blob_key,omitempty"`
-	PlanSHA256          string                        `json:"plan_sha256,omitempty"`
-	BundlePath          string                        `json:"bundle_path,omitempty"`
-	ImportsDir          string                        `json:"imports_dir,omitempty"`
+	BasedSource         string `json:"based_source,omitempty"`
+	BaseSHA             string `json:"base_sha,omitempty"`
+	BranchPreRegistered bool   `json:"branch_pre_registered,omitempty"`
+	CandidateBranch     string `json:"candidate_branch"`
+	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.
+	Strategy        string                        `json:"strategy,omitempty"`
+	Namespace       string                        `json:"namespace,omitempty"`
+	RunOverrides    map[string]string             `json:"run_overrides,omitempty"`
+	RequiredEnvKeys []string                      `json:"required_env_keys,omitempty"`
+	TokenRef        *string                       `json:"token_ref,omitempty"`
+	SSHKeyRef       *string                       `json:"ssh_key_ref,omitempty"`
+	Auth            git.AuthConfig                `json:"auth,omitempty"`
+	RequiredArch    string                        `json:"required_arch,omitempty"`
+	Sandbox         sandboxspec.SandboxConfig     `json:"sandbox"`
+	Gatekeepers     []workerspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
+	PlanBlobKey     string                        `json:"plan_blob_key,omitempty"`
+	PlanSHA256      string                        `json:"plan_sha256,omitempty"`
+	BundlePath      string                        `json:"bundle_path,omitempty"`
+	ImportsDir      string                        `json:"imports_dir,omitempty"`
 }
 
 // EnqueueCandidateResp confirms queue acceptance and reports deduplication status.

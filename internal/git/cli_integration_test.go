@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -290,6 +291,9 @@ func TestCLIAdapterRebaseCandidateIntegration(t *testing.T) {
 	require.ErrorIs(t, rebaseMergeErr, os.ErrNotExist)
 	_, rebaseApplyErr := os.Stat(filepath.Join(conflictWorkDir, ".git", "rebase-apply"))
 	require.ErrorIs(t, rebaseApplyErr, os.ErrNotExist)
+	// Every strategy must leave no staged, unstaged, or untracked residue after cleanup.
+	require.Empty(t, strings.TrimSpace(runTestGit(t, conflictWorkDir, "status", "--porcelain")),
+		"rebase conflict cleanup must leave a clean worktree")
 }
 
 func TestCLIAdapterPushCommitAndForceWithLeaseIntegration(t *testing.T) {
@@ -675,4 +679,212 @@ func TestCLIAdapter_PrepareWorkspaceMergeConflictRetryRefAlignmentIntegration(t 
 	require.NoError(t, err)
 	require.Equal(t, mergeSHA, headSHA)
 	require.FileExists(t, filepath.Join(alignedWs, "merged.txt"))
+}
+
+func TestCLIAdapterIntegrateCandidateIntegration(t *testing.T) {
+	ctx := context.Background()
+	bareDir, seedDir, _ := initBareRepoWithBaseCommit(t)
+
+	writeAndCommit := func(rel, content, message string) {
+		t.Helper()
+		require.NoError(t, os.WriteFile(filepath.Join(seedDir, filepath.FromSlash(rel)), []byte(content), 0o644))
+		runTestGit(t, seedDir, "add", "-A")
+		runTestGit(t, seedDir, "commit", "-m", message)
+	}
+
+	// feat_clean: one non-conflicting commit.
+	runTestGit(t, seedDir, "checkout", "-b", "feat_clean")
+	writeAndCommit("clean.txt", "clean change\n", "clean candidate")
+	runTestGit(t, seedDir, "push", bareDir, "HEAD:refs/heads/feat_clean")
+	cleanCandidateSHA := runTestGit(t, seedDir, "rev-parse", "HEAD")
+
+	// feat_multi: three commits that must collapse into one squash commit.
+	runTestGit(t, seedDir, "checkout", "main")
+	runTestGit(t, seedDir, "checkout", "-b", "feat_multi")
+	writeAndCommit("squash1.txt", "squash one\n", "squash commit 1")
+	writeAndCommit("squash2.txt", "squash two\n", "squash commit 2")
+	writeAndCommit("squash3.txt", "squash three\n", "squash commit 3")
+	runTestGit(t, seedDir, "push", bareDir, "HEAD:refs/heads/feat_multi")
+
+	// feat_conflict: conflicts with the advanced target on shared.txt.
+	runTestGit(t, seedDir, "checkout", "main")
+	runTestGit(t, seedDir, "checkout", "-b", "feat_conflict")
+	writeAndCommit("shared.txt", "line1-candidate\nline2-base\n", "conflicting candidate")
+	runTestGit(t, seedDir, "push", bareDir, "HEAD:refs/heads/feat_conflict")
+
+	// Advance main with a non-conflicting file and the conflicting line-1 edit.
+	runTestGit(t, seedDir, "checkout", "main")
+	writeAndCommit("main_only.txt", "from main\n", "advance main part 1")
+	writeAndCommit("shared.txt", "line1-main\nline2-base\n", "advance main part 2")
+	runTestGit(t, seedDir, "push", bareDir, "HEAD:refs/heads/main")
+	targetSHA := runTestGit(t, seedDir, "rev-parse", "HEAD")
+
+	// feat_contained points at an ancestor of main, so it has no net diff against the target: the
+	// only way to exercise the merge/squash no-op paths with distinct target and candidate SHAs.
+	containedSHA := runTestGit(t, seedDir, "rev-parse", "HEAD~1")
+	runTestGit(t, seedDir, "push", bareDir, containedSHA+":refs/heads/feat_contained")
+
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+
+	t.Run("rebase keeps linear single-parent history", func(t *testing.T) {
+		workDir := filepath.Join(t.TempDir(), "integrate-rebase")
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", StrategyRebase, workDir, AuthConfig{})
+		require.NoError(t, err)
+		require.False(t, out.Conflicted)
+		require.Equal(t, targetSHA, out.TargetSHA)
+		require.True(t, IsValidCommitSHA(out.RebasedSHA))
+		require.NotEqual(t, targetSHA, out.RebasedSHA)
+
+		parents := strings.Fields(runTestGit(t, workDir, "rev-list", "--parents", "-n", "1", "HEAD"))
+		require.Len(t, parents, 2, "rebase must produce a single-parent commit")
+		require.Equal(t, out.RebasedSHA, parents[0])
+		require.Equal(t, targetSHA, parents[1])
+	})
+
+	t.Run("merge produces a two-parent merge commit", func(t *testing.T) {
+		workDir := filepath.Join(t.TempDir(), "integrate-merge")
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", StrategyMerge, workDir, AuthConfig{})
+		require.NoError(t, err)
+		require.False(t, out.Conflicted)
+		require.Equal(t, targetSHA, out.TargetSHA)
+
+		parents := strings.Fields(runTestGit(t, workDir, "rev-list", "--parents", "-n", "1", "HEAD"))
+		require.Len(t, parents, 3, "merge --no-ff must produce a two-parent merge commit")
+		require.Equal(t, out.RebasedSHA, parents[0])
+		require.Equal(t, targetSHA, parents[1])
+		require.Equal(t, cleanCandidateSHA, parents[2])
+
+		_, statErr := os.Stat(filepath.Join(workDir, "clean.txt"))
+		require.NoError(t, statErr)
+	})
+
+	t.Run("merge of an already-contained candidate is an explicit no-op", func(t *testing.T) {
+		workDir := filepath.Join(t.TempDir(), "integrate-merge-noop")
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_contained", StrategyMerge, workDir, AuthConfig{})
+		require.NoError(t, err)
+		require.False(t, out.Conflicted)
+		require.Equal(t, targetSHA, out.TargetSHA)
+		require.Equal(t, targetSHA, out.RebasedSHA,
+			"git cannot create a --no-ff commit with no changes, so the contained case must report the unchanged target")
+		headSHA := strings.TrimSpace(runTestGit(t, workDir, "rev-parse", "HEAD"))
+		require.Equal(t, targetSHA, headSHA, "no new commit may be created")
+		parents := strings.Fields(runTestGit(t, workDir, "rev-list", "--parents", "-n", "1", "HEAD"))
+		require.Len(t, parents, 2, "the no-op leaves the target's single-parent history untouched")
+		require.Empty(t, strings.TrimSpace(runTestGit(t, workDir, "status", "--porcelain")))
+	})
+
+	t.Run("merge conflict reports files and leaves a clean worktree", func(t *testing.T) {
+		workDir := filepath.Join(t.TempDir(), "integrate-merge-conflict")
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_conflict", StrategyMerge, workDir, AuthConfig{})
+		require.NoError(t, err)
+		require.True(t, out.Conflicted)
+		require.Equal(t, targetSHA, out.TargetSHA)
+		require.Empty(t, out.RebasedSHA)
+		require.Equal(t, []string{"shared.txt"}, out.ConflictFiles)
+		require.NotEmpty(t, out.Details)
+		require.Empty(t, strings.TrimSpace(runTestGit(t, workDir, "status", "--porcelain")))
+		_, mergeHeadErr := os.Stat(filepath.Join(workDir, ".git", "MERGE_HEAD"))
+		require.ErrorIs(t, mergeHeadErr, os.ErrNotExist)
+	})
+
+	t.Run("squash collapses candidate commits into one single-parent commit", func(t *testing.T) {
+		workDir := filepath.Join(t.TempDir(), "integrate-squash")
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_multi", StrategySquash, workDir, AuthConfig{})
+		require.NoError(t, err)
+		require.False(t, out.Conflicted)
+		require.Equal(t, targetSHA, out.TargetSHA)
+		require.True(t, IsValidCommitSHA(out.RebasedSHA))
+		require.NotEqual(t, targetSHA, out.RebasedSHA)
+
+		parents := strings.Fields(runTestGit(t, workDir, "rev-list", "--parents", "-n", "1", "HEAD"))
+		require.Len(t, parents, 2, "squash must produce one single-parent commit")
+		require.Equal(t, targetSHA, parents[1])
+		require.Equal(t, "1", runTestGit(t, workDir, "rev-list", "--count", targetSHA+"..HEAD"))
+
+		for rel, want := range map[string]string{
+			"squash1.txt": "squash one\n",
+			"squash2.txt": "squash two\n",
+			"squash3.txt": "squash three\n",
+		} {
+			got, readErr := os.ReadFile(filepath.Join(workDir, rel))
+			require.NoError(t, readErr)
+			require.Equal(t, want, string(got))
+		}
+		_, mainOnlyErr := os.Stat(filepath.Join(workDir, "main_only.txt"))
+		require.NoError(t, mainOnlyErr)
+		require.Contains(t, runTestGit(t, workDir, "log", "-1", "--format=%s"), "feat_multi")
+
+		// Deterministic metadata: the pinned identity and the candidate-derived dates must be
+		// reproducible, so a second fresh integration of the same inputs yields the same commit SHA.
+		assert.Equal(t, "sofa-worker", runTestGit(t, workDir, "log", "-1", "--format=%an"))
+		assert.Equal(t, "sofa-worker@sofa.local", runTestGit(t, workDir, "log", "-1", "--format=%ae"))
+		assert.Equal(t, "sofa-worker", runTestGit(t, workDir, "log", "-1", "--format=%cn"))
+		assert.Equal(t, "sofa-worker@sofa.local", runTestGit(t, workDir, "log", "-1", "--format=%ce"))
+		assert.Equal(t, runTestGit(t, seedDir, "log", "-1", "--format=%at", "feat_multi"),
+			runTestGit(t, workDir, "log", "-1", "--format=%at"),
+			"author date must be pinned to the candidate commit date")
+		assert.Equal(t, runTestGit(t, seedDir, "log", "-1", "--format=%ct", "feat_multi"),
+			runTestGit(t, workDir, "log", "-1", "--format=%ct"))
+
+		repeatDir := filepath.Join(t.TempDir(), "integrate-squash-repeat")
+		repeatOut, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_multi", StrategySquash, repeatDir, AuthConfig{})
+		require.NoError(t, err)
+		require.False(t, repeatOut.Conflicted)
+		require.Equal(t, out.RebasedSHA, repeatOut.RebasedSHA,
+			"replaying the same squash integration must produce the same commit SHA")
+	})
+
+	t.Run("squash of an already-contained candidate is a no-op", func(t *testing.T) {
+		workDir := filepath.Join(t.TempDir(), "integrate-squash-noop")
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_contained", StrategySquash, workDir, AuthConfig{})
+		require.NoError(t, err)
+		require.False(t, out.Conflicted)
+		require.Equal(t, targetSHA, out.TargetSHA)
+		require.Equal(t, targetSHA, out.RebasedSHA, "a no-net-diff squash must never create an empty commit")
+		require.Equal(t, targetSHA, strings.TrimSpace(runTestGit(t, workDir, "rev-parse", "HEAD")))
+		parents := strings.Fields(runTestGit(t, workDir, "rev-list", "--parents", "-n", "1", "HEAD"))
+		require.Len(t, parents, 2, "no commit may be appended to the target")
+		require.Empty(t, strings.TrimSpace(runTestGit(t, workDir, "status", "--porcelain")))
+	})
+
+	t.Run("squash conflict reports files and leaves a clean worktree", func(t *testing.T) {
+		workDir := filepath.Join(t.TempDir(), "integrate-squash-conflict")
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_conflict", StrategySquash, workDir, AuthConfig{})
+		require.NoError(t, err)
+		require.True(t, out.Conflicted)
+		require.Equal(t, targetSHA, out.TargetSHA)
+		require.Empty(t, out.RebasedSHA)
+		require.Equal(t, []string{"shared.txt"}, out.ConflictFiles)
+		require.NotEmpty(t, out.Details)
+		require.Empty(t, strings.TrimSpace(runTestGit(t, workDir, "status", "--porcelain")))
+	})
+
+	t.Run("clean merge that fails to commit reports an error instead of a conflict", func(t *testing.T) {
+		home := t.TempDir()
+		hooksDir := filepath.Join(home, "hooks")
+		require.NoError(t, os.MkdirAll(hooksDir, 0o755))
+		// A failing pre-merge-commit hook leaves MERGE_HEAD behind with a clean index, which is the
+		// exact shape that must never be misreported as source rework.
+		require.NoError(t, os.WriteFile(filepath.Join(hooksDir, "pre-merge-commit"), []byte("#!/bin/sh\nexit 1\n"), 0o755))
+		require.NoError(t, os.WriteFile(filepath.Join(home, ".gitconfig"),
+			[]byte("[core]\n\thooksPath = "+hooksDir+"\n"), 0o600))
+		t.Setenv("HOME", home)
+
+		workDir := filepath.Join(t.TempDir(), "integrate-merge-commit-failure")
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", StrategyMerge, workDir, AuthConfig{})
+		require.Error(t, err, "a failed merge commit finalization must propagate the Git error")
+		require.Contains(t, err.Error(), "git merge")
+		require.False(t, out.Conflicted)
+		require.Empty(t, out.ConflictFiles)
+		_, mergeHeadErr := os.Stat(filepath.Join(workDir, ".git", "MERGE_HEAD"))
+		require.ErrorIs(t, mergeHeadErr, os.ErrNotExist, "in-progress merge metadata must be cleaned up")
+		require.Empty(t, strings.TrimSpace(runTestGit(t, workDir, "status", "--porcelain")),
+			"cleanup must leave a clean worktree")
+	})
+
+	t.Run("unknown strategy is rejected", func(t *testing.T) {
+		workDir := filepath.Join(t.TempDir(), "integrate-unknown")
+		_, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", MergeStrategy("fast-forward"), workDir, AuthConfig{})
+		require.ErrorContains(t, err, "unsupported merge strategy")
+	})
 }

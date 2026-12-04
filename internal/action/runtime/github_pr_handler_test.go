@@ -183,6 +183,10 @@ func (g *githubPRTestGit) RebaseCandidate(context.Context, string, string, strin
 	return git.RebaseOutcome{}, nil
 }
 
+func (g *githubPRTestGit) IntegrateCandidate(_ context.Context, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
+	return git.RebaseOutcome{}, nil
+}
+
 var _ git.Adapter = (*githubPRTestGit)(nil)
 
 // ---------------------------------------------------------------------------

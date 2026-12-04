@@ -203,13 +203,13 @@ describe('RunDetailView live WebSocket DAG & incremental log stream', () => {
     // Send human interjection with wait_for_confirmation=true
     const textarea = wrapper.find('textarea')
     await textarea.setValue('focus on edge cases')
-    const waitCheckbox = wrapper.find('input[type="checkbox"]')
+    const waitCheckbox = wrapper.find('[data-testid="wait-for-confirmation"]')
     await waitCheckbox.setValue(true)
     await wrapper.find('form.interject-form').trigger('submit')
     await flushPromises()
 
     const interjectCall = fetchMock.mock.calls.find(
-      ([u]) => String(u) === '/api/v1/runs/run-42/nodes/worker.plan/diary-messages'
+      ([u]) => String(u) === '/api/v1/runs/run-42/nodes/worker.plan/messages'
     )
     expect(interjectCall).toBeDefined()
     expect(JSON.parse(String(interjectCall![1]!.body))).toEqual({

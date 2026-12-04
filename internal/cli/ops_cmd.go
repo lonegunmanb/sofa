@@ -206,8 +206,9 @@ func newResumeCommand(opts Options) *cobra.Command {
 
 func newRerunCommand(opts Options) *cobra.Command {
 	var (
-		cf     clientFlags
-		reason string
+		cf        clientFlags
+		reason    string
+		clearChat bool
 	)
 	cmd := &cobra.Command{
 		Use:   "rerun <run_id> <node_id>",
@@ -219,8 +220,11 @@ func newRerunCommand(opts Options) *cobra.Command {
 				return err
 			}
 			var body any
-			if strings.TrimSpace(reason) != "" {
-				body = map[string]string{"reason": reason}
+			if strings.TrimSpace(reason) != "" || clearChat {
+				body = map[string]any{
+					"reason":             reason,
+					"clear_conversation": clearChat,
+				}
 			}
 			var resp run.RerunNodeResp
 			if err := client.doJSON(
@@ -238,6 +242,7 @@ func newRerunCommand(opts Options) *cobra.Command {
 	}
 	bindClientFlags(cmd, &cf)
 	cmd.Flags().StringVar(&reason, "reason", "", "optional rerun reason")
+	cmd.Flags().BoolVar(&clearChat, "clear-chat", false, "archive the node's board conversation before rerunning")
 	return cmd
 }
 
@@ -271,9 +276,10 @@ func newInterjectCommand(opts Options) *cobra.Command {
 		wait    bool
 	)
 	cmd := &cobra.Command{
-		Use:   "interject <run_id> <node_id>",
-		Short: "Send a live human diary interjection to a running node",
-		Args:  usageArgs(cobra.ExactArgs(2)),
+		Use:     "interject <run_id> <node_id>",
+		Aliases: []string{"comment", "msg"},
+		Short:   "Send a live human diary interjection to a running node",
+		Args:    usageArgs(cobra.ExactArgs(2)),
 		RunE: func(command *cobra.Command, args []string) error {
 			if strings.TrimSpace(message) == "" {
 				return &usageError{err: errors.New("-m / --message is required")}
@@ -282,6 +288,15 @@ func newInterjectCommand(opts Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// Whether this request woke the node is reported by the node actor itself, so no
+			// client-side snapshot comparison can ever disagree with what really happened.
+			type nodeProjection struct {
+				Status       node.NodeStatus `json:"status"`
+				CurrentEpoch uint64          `json:"current_epoch"`
+				ManualPaused bool            `json:"manual_paused"`
+			}
+			projectionPath := fmt.Sprintf("/api/v1/runs/%s/nodes/%s", url.PathEscape(args[0]), url.PathEscape(args[1]))
+
 			var resp node.EnqueueInterjectionResp
 			if err := client.doJSON(
 				command.Context(),
@@ -295,7 +310,32 @@ func newInterjectCommand(opts Options) *cobra.Command {
 			); err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintf(command.OutOrStdout(), "Enqueued interjection %s (status=%s)\n", resp.ID, resp.Status)
+
+			var detail nodeProjection
+			status := node.NodeStatus("")
+			epoch := resp.Epoch
+			projected := false
+			if err := client.doJSON(command.Context(), http.MethodGet, projectionPath, nil, &detail); err == nil {
+				projected = true
+				status = detail.Status
+				if detail.CurrentEpoch > 0 {
+					epoch = detail.CurrentEpoch
+				}
+			}
+			autoResumed := resp.AutoResumed
+			if projected {
+				_, _ = fmt.Fprintf(
+					command.OutOrStdout(),
+					"Enqueued interjection %s (status=%s, epoch=%d, auto_resumed=%v)\n",
+					resp.ID, status, epoch, autoResumed,
+				)
+			} else {
+				_, _ = fmt.Fprintf(
+					command.OutOrStdout(),
+					"Enqueued interjection %s (queue_status=%s, epoch=%d)\n",
+					resp.ID, resp.Status, epoch,
+				)
+			}
 			return nil
 		},
 	}

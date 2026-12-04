@@ -204,6 +204,54 @@ export interface NodeOutcome {
   failure_reason?: string
 }
 
+/** One persisted entry of the node board conversation (`session.ConversationKind`). */
+export type ConversationKind =
+  | 'human_message'
+  | 'agent_reply'
+  | 'decision_request'
+  | 'decision_response'
+  | 'rerun_divider'
+
+export interface ConversationEntry {
+  id: string
+  timeline_seq: number
+  epoch: number
+  checkpoint_seq?: number
+  kind: ConversationKind | string
+  text?: string
+  wait_for_confirmation?: boolean
+  card_id?: string
+  decision_kind?: string
+  question?: string
+  context?: string
+  options?: string[]
+  recommended?: string
+  selected_option?: string
+  archived?: boolean
+  created_at: string
+}
+
+/** `GET /api/v1/runs/{run_id}/nodes/{node_id}/messages` */
+export interface BoardConversationResponse {
+  conversation: ConversationEntry[]
+  pending_unreplied_human_count: number
+}
+
+/** `POST /api/v1/runs/{run_id}/nodes/{node_id}/messages` request body. */
+export interface BoardMessagePayload {
+  message: string
+  wait_for_confirmation?: boolean
+}
+
+/** `POST /api/v1/runs/{run_id}/nodes/{node_id}/messages` response body (`node.EnqueueInterjectionResp`). */
+export interface BoardMessageResponse {
+  id: string
+  wait_for_confirmation?: boolean
+  status?: string
+  queued_count?: number
+  epoch?: number
+}
+
 export interface NodeDetailResponse {
   run_id: string
   node_addr: string
@@ -218,6 +266,8 @@ export interface NodeDetailResponse {
   pending_interjections?: HumanInterjection[]
   interjection_log?: InterjectionRecord[]
   decision_cards?: DecisionCard[]
+  conversation?: ConversationEntry[]
+  pending_unreplied_human_count?: number
   artifacts?: PublishedArtifact[]
   after_steps?: AfterStepView[]
   outcome?: NodeOutcome

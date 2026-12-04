@@ -7,6 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -420,4 +423,170 @@ worker "build" {
 	extBytes, err := os.ReadFile(filepath.Join(loaded.ExtractDir, "external_skills", expectedHash, "ext-skill", "SKILL.md"))
 	require.NoError(t, err)
 	assert.Equal(t, "# External\n", string(extBytes))
+}
+
+type capturedHTTPRequest struct {
+	method string
+	path   string
+	body   string
+}
+
+func newBoardCLIServer(t *testing.T, statusCode int, response string) (*httptest.Server, *[]capturedHTTPRequest) {
+	t.Helper()
+	var captured []capturedHTTPRequest
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		captured = append(captured, capturedHTTPRequest{method: r.Method, path: r.URL.Path, body: string(raw)})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		_, _ = w.Write([]byte(response))
+	}))
+	t.Cleanup(ts.Close)
+	return ts, &captured
+}
+
+func TestRerunCommandClearChatFlag(t *testing.T) {
+	ts, captured := newBoardCLIServer(t, http.StatusOK, `{"accepted":true,"run_status":"RUNNING"}`)
+
+	var stdout, stderr bytes.Buffer
+	code := cli.Run(context.Background(), []string{
+		"rerun", "run-1", "worker.a", "--reason", "fix", "--clear-chat", "--server", ts.URL,
+	}, nil, &stdout, &stderr, cli.Options{})
+	require.Equal(t, cli.ExitSuccess, code, stderr.String())
+
+	require.Len(t, *captured, 1)
+	assert.Equal(t, http.MethodPost, (*captured)[0].method)
+	assert.Equal(t, "/api/v1/runs/run-1/nodes/worker.a/rerun", (*captured)[0].path)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal([]byte((*captured)[0].body), &body))
+	assert.Equal(t, "fix", body["reason"])
+	assert.Equal(t, true, body["clear_conversation"])
+	assert.Contains(t, stdout.String(), "Rerun accepted for worker.a")
+}
+
+// newBoardCLIFixture serves the interject POST response plus a scripted sequence of node
+// projections. A genuine board wake changes the projection between the pre and post reads, so the
+// fixture must be able to answer the two reads differently.
+func newBoardCLIFixture(t *testing.T, postResponse string, projections ...string) (*httptest.Server, *[]capturedHTTPRequest) {
+	t.Helper()
+	var captured []capturedHTTPRequest
+	projectionReads := 0
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		captured = append(captured, capturedHTTPRequest{method: r.Method, path: r.URL.Path, body: string(raw)})
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			_, _ = w.Write([]byte(postResponse))
+			return
+		}
+		idx := projectionReads
+		projectionReads++
+		if idx >= len(projections) {
+			idx = len(projections) - 1
+		}
+		_, _ = w.Write([]byte(projections[idx]))
+	}))
+	t.Cleanup(ts.Close)
+	return ts, &captured
+}
+
+func TestInterjectCommandAliases(t *testing.T) {
+	for _, alias := range []string{"comment", "msg"} {
+		t.Run(alias, func(t *testing.T) {
+			// The wake outcome comes from the enqueue response itself, so a single post-write
+			// projection read is enough and no pre-read snapshot is compared.
+			ts, captured := newBoardCLIFixture(t,
+				`{"id":"inj-1","wait_for_confirmation":false,"status":"PENDING","queued_count":1,"epoch":2,"auto_resumed":true}`,
+				`{"run_id":"run-1","node_addr":"worker.a","status":"QUEUED_SLOT","current_epoch":2,"manual_paused":false}`,
+			)
+
+			var stdout, stderr bytes.Buffer
+			code := cli.Run(context.Background(), []string{
+				alias, "run-1", "worker.a", "-m", "请汇报进度", "--server", ts.URL,
+			}, nil, &stdout, &stderr, cli.Options{})
+			require.Equal(t, cli.ExitSuccess, code, stderr.String())
+
+			var post *capturedHTTPRequest
+			gets := 0
+			for i := range *captured {
+				if (*captured)[i].method == http.MethodPost {
+					post = &(*captured)[i]
+				} else if (*captured)[i].method == http.MethodGet {
+					gets++
+				}
+			}
+			require.NotNil(t, post)
+			assert.Equal(t, 1, gets, "the CLI must not sample the projection before posting")
+			assert.Equal(t, "/api/v1/runs/run-1/nodes/worker.a/diary-messages", post.path)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal([]byte(post.body), &body))
+			assert.Equal(t, "请汇报进度", body["message"])
+			out := stdout.String()
+			assert.Contains(t, out, "auto_resumed=true")
+			assert.Contains(t, out, "epoch=2")
+			assert.Contains(t, out, "status=QUEUED_SLOT")
+		})
+	}
+}
+
+func TestInterjectReportsAuthoritativeAutoResume(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		autoResumed bool
+		after       string
+		wantResumed string
+		wantStatus  string
+		wantEpoch   string
+	}{
+		{
+			name:        "already queued node is not woken again",
+			autoResumed: false,
+			after:       `{"run_id":"run-1","node_addr":"worker.a","status":"QUEUED_SLOT","current_epoch":2,"manual_paused":false}`,
+			wantResumed: "auto_resumed=false",
+			wantStatus:  "status=QUEUED_SLOT",
+			wantEpoch:   "epoch=2",
+		},
+		{
+			name:        "wake that dispatches straight to RUNNING is reported as resumed",
+			autoResumed: true,
+			after:       `{"run_id":"run-1","node_addr":"worker.a","status":"RUNNING","current_epoch":2,"manual_paused":false}`,
+			wantResumed: "auto_resumed=true",
+			wantStatus:  "status=RUNNING",
+			wantEpoch:   "epoch=2",
+		},
+		{
+			name:        "paused run records the message without waking",
+			autoResumed: false,
+			after:       `{"run_id":"run-1","node_addr":"worker.a","status":"RUNNING","current_epoch":3,"manual_paused":true}`,
+			wantResumed: "auto_resumed=false",
+			wantStatus:  "status=RUNNING",
+			wantEpoch:   "epoch=3",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ts, captured := newBoardCLIFixture(t,
+				fmt.Sprintf(`{"id":"inj-1","wait_for_confirmation":false,"status":"PENDING","queued_count":1,"epoch":2,"auto_resumed":%v}`, tc.autoResumed),
+				tc.after,
+			)
+
+			var stdout, stderr bytes.Buffer
+			code := cli.Run(context.Background(), []string{
+				"interject", "run-1", "worker.a", "-m", "继续", "--server", ts.URL,
+			}, nil, &stdout, &stderr, cli.Options{})
+			require.Equal(t, cli.ExitSuccess, code, stderr.String())
+
+			gets := 0
+			for i := range *captured {
+				if (*captured)[i].method == http.MethodGet {
+					gets++
+				}
+			}
+			assert.Equal(t, 1, gets, "the outcome is actor-reported, not inferred from two snapshots")
+
+			out := stdout.String()
+			assert.Contains(t, out, tc.wantResumed)
+			assert.Contains(t, out, tc.wantStatus)
+			assert.Contains(t, out, tc.wantEpoch)
+		})
+	}
 }

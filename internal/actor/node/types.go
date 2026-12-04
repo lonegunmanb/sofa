@@ -734,6 +734,9 @@ type EnqueueInterjectionResp struct {
 	// Epoch is the authoritative epoch after the call, so a RunActor wake can adopt the fresh epoch
 	// the node opened instead of guessing it.
 	Epoch uint64 `json:"epoch,omitempty"`
+	// AutoResumed reports whether *this* request woke the node: its epoch was advanced and a
+	// dispatch was attempted. A message queued on an already queueable node leaves it false.
+	AutoResumed bool `json:"auto_resumed"`
 }
 
 // DrainInterjectionsReq atomically drains pending interjections, optionally fenced by Epoch.

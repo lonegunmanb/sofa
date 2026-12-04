@@ -242,6 +242,7 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 		BaseSHA:         strings.TrimSpace(req.BaseSHA),
 		TargetBranch:    targetBranch,
 		CandidateBranch: cleanCandidate,
+		Strategy:        string(git.NormalizeMergeStrategy(req.Strategy)),
 		Namespace:       strings.TrimSpace(req.Namespace),
 		RunOverrides:    maps.Clone(req.RunOverrides),
 		RequiredEnvKeys: slices.Clone(req.RequiredEnvKeys),
@@ -1327,6 +1328,7 @@ func buildRunMergeCandidateRequest(actorID string, t CandidateTicket, claim *reg
 		BasedSource:     t.BasedSource,
 		BaseSHA:         t.BaseSHA,
 		CandidateBranch: t.CandidateBranch,
+		Strategy:        string(git.NormalizeMergeStrategy(t.Strategy)),
 		Auth: git.AuthConfig{
 			TokenRef:  cloneStrPtr(t.TokenRef),
 			SSHKeyRef: cloneStrPtr(t.SSHKeyRef),

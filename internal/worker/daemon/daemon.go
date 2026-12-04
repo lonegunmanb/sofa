@@ -228,11 +228,13 @@ type RunMergeCandidateRequest struct {
 	Epoch         uint64 `json:"epoch"`
 	RepoURL       string `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource     string            `json:"based_source,omitempty"`
-	BaseSHA         string            `json:"base_sha,omitempty"`
-	CandidateBranch string            `json:"candidate_branch"`
-	Auth            git.AuthConfig    `json:"auth,omitempty"`
-	ResolvedEnv     map[string]string `json:"resolved_env,omitempty"`
+	BasedSource     string `json:"based_source,omitempty"`
+	BaseSHA         string `json:"base_sha,omitempty"`
+	CandidateBranch string `json:"candidate_branch"`
+	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.
+	Strategy    string            `json:"strategy,omitempty"`
+	Auth        git.AuthConfig    `json:"auth,omitempty"`
+	ResolvedEnv map[string]string `json:"resolved_env,omitempty"`
 	// SecretKeys marks which ResolvedEnv entries are credentials (slice 068 redaction).
 	SecretKeys  []string                      `json:"secret_keys,omitempty"`
 	Sandbox     sandboxspec.SandboxConfig     `json:"sandbox"`
@@ -1093,6 +1095,7 @@ func (d *WorkerDaemon) runMergeTask(
 			BasedSource:     req.BasedSource,
 			BaseSHA:         req.BaseSHA,
 			CandidateBranch: req.CandidateBranch,
+			Strategy:        string(git.NormalizeMergeStrategy(req.Strategy)),
 			Auth:            req.Auth,
 			Sandbox:         req.Sandbox,
 			Gatekeepers:     req.Gatekeepers,
