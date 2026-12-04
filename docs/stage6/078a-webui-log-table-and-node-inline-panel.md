@@ -52,3 +52,11 @@
 2. **`web/src/components/NodeInlinePanel.spec.ts`**：
    - 挂载面板后验证拉取 `getNode`、`getNodeLogs`、`listDecisions`，并发切换/卸载时丢弃过期响应；
    - 验证 `form.interject-form` 提交调用 `postDiaryMessage`、点击「全屏终端」将模态框渲染至 `document.body`。
+
+---
+
+## 5. 已知缺陷修复要求（务必随本切片一并排查修复）
+
+- **界面回复决策后 `Interjection Timeline` 显示 `DRAINED` 但回复未实际插回 Session**：
+  - 现象：在旧 UI 上对 `request_decision` 卡片提交回复后，`Interjection Timeline` 显示 `DRAINED`（如 `Human decision (...): selected option "..."`），但后端恢复执行的 Session 内似乎未收到该回复或未按预期继续。
+  - 要求：在实现 `NodeInlinePanel.vue` 的 `Interjection Timeline` / `DecisionCard` 交互闭环时，必须端到端排查前后端（`respond` -> `diary` 注入 -> 恢复 Session 的 `Epoch` 传递与事件流展示），确保用户回复 100% 可靠插回目标 Session 并正确展示。
