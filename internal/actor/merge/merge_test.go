@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -142,10 +143,11 @@ func (m *memoryStateManager) SaveCount() int {
 }
 
 type fakeConfigResolver struct {
-	mu     sync.Mutex
-	values map[string]string
-	err    error
-	calls  []config.ResolveForNodeReq
+	mu         sync.Mutex
+	values     map[string]string
+	secretKeys []string
+	err        error
+	calls      []config.ResolveForNodeReq
 }
 
 func (f *fakeConfigResolver) ResolveForNode(_ context.Context, req *config.ResolveForNodeReq) (*config.ResolveForNodeResp, error) {
@@ -164,7 +166,7 @@ func (f *fakeConfigResolver) ResolveForNode(_ context.Context, req *config.Resol
 			missing = append(missing, k)
 		}
 	}
-	return &config.ResolveForNodeResp{Values: vals, MissingKeys: missing}, nil
+	return &config.ResolveForNodeResp{Values: vals, MissingKeys: missing, SecretKeys: slices.Clone(f.secretKeys)}, nil
 }
 
 type fakeSlotManager struct {
@@ -490,6 +492,7 @@ func TestMergeActor_ConcurrentEnqueueSerialDispatchAndConflictProgression(t *tes
 	started := disp.Started()
 	require.Len(t, started, 1)
 	first := started[0].Req
+	assert.Nil(t, first.SecretKeys, "a merge ticket without resolved config keys must dispatch no secret keys")
 
 	st1, err := a.GetState(ctx, &merge.GetMergeStateReq{})
 	require.NoError(t, err)
@@ -1077,6 +1080,7 @@ func TestMergeActor_GitCredentialMaterializationAndMissingKeyError(t *testing.T)
 		values: map[string]string{
 			"GIT_PUSH_TOKEN": "resolved-secret-token",
 		},
+		secretKeys: []string{"GIT_PUSH_TOKEN"},
 	}
 	slots := newFakeSlotManager(2)
 	disp := &fakeMergeWorkerDispatcher{}
@@ -1125,6 +1129,8 @@ func TestMergeActor_GitCredentialMaterializationAndMissingKeyError(t *testing.T)
 	require.NotNil(t, started[0].Req.Auth.TokenRef)
 	assert.Equal(t, "GIT_PUSH_TOKEN", *started[0].Req.Auth.TokenRef)
 	assert.Equal(t, "resolved-secret-token", started[0].Req.ResolvedEnv["GIT_PUSH_TOKEN"])
+	assert.Equal(t, []string{"GIT_PUSH_TOKEN"}, started[0].Req.SecretKeys,
+		"the config resolver's secret key set must reach the merge worker")
 }
 
 func TestMergeActor_OutboxStopsRetryingOnStaleOrDeletedRun(t *testing.T) {

@@ -2,6 +2,7 @@ package daemon_test
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,6 +30,8 @@ import (
 	"github.com/lonegunmanb/sofa/internal/harness"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/provider"
+	"github.com/lonegunmanb/sofa/internal/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
@@ -2796,5 +2799,487 @@ func TestWorkerDaemon_PollTrapNeverEchoesResolvedEnvValues(t *testing.T) {
 		assert.Contains(t, err.Error(), "trap.probe.gate",
 			"the failure must come from the executed poll, not from pre-poll validation")
 		assert.NotContains(t, err.Error(), secret, "error text must never echo a resolved env value")
+	})
+}
+
+// assertNoPlaintext fails when any secret still appears verbatim in text.
+func assertNoPlaintext(t *testing.T, text string, secrets ...string) {
+	t.Helper()
+	for _, secret := range secrets {
+		if secret == "" {
+			continue
+		}
+		if strings.Contains(text, secret) {
+			t.Errorf("plaintext secret %q leaked into %q", secret, text)
+		}
+	}
+}
+
+// T010 — known secrets must never reach PubSub, the archived JSONL, or the node report, and every
+// independent credential source (declared SecretKeys, forced Git auth refs absent from SecretKeys,
+// inline provider credentials and provider refs) must be covered.
+func TestWorkerDaemon_RedactsSecretsFromNodeLogsAndNodeReport(t *testing.T) {
+	const (
+		envSecret      = "ghp-managed-node-token-abc123"
+		gitToken       = "ghp-forced-git-token-456def"
+		sshKey         = "ssh-ed25519-private-blob-789ghi"
+		providerKey    = "sk-inline-provider-key-999"
+		providerKeyRef = "sk-provider-ref-key-321"
+		bearerToken    = "bearer-inline-token-654"
+		bearerRefToken = "bearer-ref-token-987"
+		publicValue    = "public-non-secret-value"
+	)
+	gitBasic := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + envSecret))
+
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	reg := &fakeRegistryClient{}
+	pubsub := &fakePubSub{}
+	nodeRep := &fakeNodeReporter{}
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:         "proc-redact-node",
+		AppID:             "sofa-worker-proc-redact-node",
+		Registry:          reg,
+		PubSub:            pubsub,
+		BlobStore:         store,
+		NodeReporter:      nodeRep,
+		HeartbeatInterval: 10 * time.Second,
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			require.NotNil(t, req.OnEvent)
+			req.OnEvent(harnessruntime.Event{
+				EventID: "ev-shell",
+				Kind:    harnessruntime.EventToolShellOutput,
+				Text: "curl -u x-access-token -H 'Authorization: Basic " + gitBasic +
+					"' && export TOKEN=" + envSecret + " while " + publicValue + " stays",
+			})
+			// The streamed/archived gatekeeper boundary must be covered too.
+			req.OnEvent(harnessruntime.Event{
+				EventID:      "ev-gatekeeper",
+				Kind:         harnessruntime.EventGatekeeperFailure,
+				Text:         "gatekeeper command leaked " + gitToken,
+				ErrorMessage: "gatekeeper stderr leaked " + sshKey,
+			})
+			req.OnEvent(harnessruntime.Event{
+				EventID:      "ev-provider",
+				Kind:         harnessruntime.EventToolExecutionComplete,
+				ErrorMessage: "provider accepted " + providerKey + " / " + providerKeyRef + " / " + bearerRefToken,
+			})
+			req.OnEvent(harnessruntime.Event{
+				EventID: "ev-bearer",
+				Kind:    harnessruntime.EventToolShellOutput,
+				Text:    "using inline bearer " + bearerToken,
+			})
+			req.OnEvent(harnessruntime.Event{
+				EventID:  "ev-ckpt",
+				Kind:     harnessruntime.EventToolExecutionComplete,
+				ToolName: "sofa_checkpoint",
+			})
+			return runner.NodeOutcome{
+				Status:         runner.StatusFailed,
+				FailureReason:  "failed with " + envSecret,
+				FallbackReason: "fallback " + providerKey,
+				PauseReason:    "paused on " + gitBasic,
+				ResultJSON:     json.RawMessage(`{"note":"` + envSecret + `","ok":true}`),
+			}, errors.New("executor blew up on " + envSecret)
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	gitTokenRef, sshKeyRef := "GIT_TOKEN", "GIT_SSH_KEY"
+	providerKeyRefName, bearerRefName := "PROVIDER_KEY_REF", "PROVIDER_BEARER_REF"
+	startResp, err := invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+		ProcessID: "proc-redact-node",
+		LeaseID:   "lease-redact-node",
+		RunID:     "run-redact-node",
+		NodeAddr:  "worker.build",
+		Epoch:     1,
+		RepoURL:   "https://example.com/repo.git",
+		// Auth refs are deliberately absent from SecretKeys: the daemon must still force them.
+		Auth: git.AuthConfig{TokenRef: &gitTokenRef, SSHKeyRef: &sshKeyRef},
+		ResolvedEnv: map[string]string{
+			"MANAGED_TOKEN":       envSecret,
+			"PUBLIC_VALUE":        publicValue,
+			"GIT_TOKEN":           gitToken,
+			"GIT_SSH_KEY":         sshKey,
+			"PROVIDER_KEY_REF":    providerKeyRef,
+			"PROVIDER_BEARER_REF": bearerRefToken,
+		},
+		SecretKeys: []string{"MANAGED_TOKEN"},
+		ModelProviders: map[string]provider.Config{
+			"openai":    {APIKey: stringPtr(providerKey), APIKeyRef: &providerKeyRefName},
+			"azure":     {BearerToken: stringPtr(bearerToken), BearerTokenRef: &bearerRefName},
+			"anthropic": {APIKeyRef: &providerKeyRefName},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted)
+
+	require.Eventually(t, func() bool {
+		return len(nodeRep.Reports()) == 1
+	}, 5*time.Second, 15*time.Millisecond, "node outcome report must be delivered")
+
+	secrets := []string{envSecret, gitBasic, gitToken, sshKey, providerKey, providerKeyRef, bearerToken, bearerRefToken}
+
+	records := pubsub.Records()
+	require.NotEmpty(t, records)
+	for _, rec := range records {
+		assertNoPlaintext(t, string(rec.Raw), secrets...)
+	}
+	assert.Contains(t, records[0].Event.Text, "[redacted]", "the streamed text must carry the placeholder")
+	assert.Contains(t, records[0].Event.Text, publicValue, "non-secret values must survive redaction")
+
+	var gatekeeper *publishedRecord
+	for i := range records {
+		if records[i].Event.Kind == "gatekeeper_failure" {
+			gatekeeper = &records[i]
+			break
+		}
+	}
+	require.NotNil(t, gatekeeper, "the gatekeeper-failure event must be streamed")
+	assert.Contains(t, gatekeeper.Event.Text, "[redacted]")
+	assert.Contains(t, gatekeeper.Event.Error, "[redacted]")
+
+	logKey := daemon.NodeLogBlobKey("run-redact-node", "worker.build", 1)
+	require.Eventually(t, func() bool {
+		_, statErr := store.Stat(context.Background(), logKey)
+		return statErr == nil
+	}, 5*time.Second, 15*time.Millisecond, "checkpoint must flush the JSONL archive")
+
+	rc, _, err := store.Get(context.Background(), logKey, "")
+	require.NoError(t, err)
+	archived, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assertNoPlaintext(t, string(archived), secrets...)
+	assert.Contains(t, string(archived), "[redacted]", "the archived JSONL must carry the placeholder")
+	assert.Contains(t, string(archived), "gatekeeper_failure", "the gatekeeper failure must be archived")
+	assert.Contains(t, string(archived), publicValue, "non-secret values must survive archiving")
+
+	report := nodeRep.Reports()[0]
+	assertNoPlaintext(t, report.Outcome.FailureReason, secrets...)
+	assertNoPlaintext(t, report.Outcome.FallbackReason, secrets...)
+	assertNoPlaintext(t, report.Outcome.PauseReason, secrets...)
+	assertNoPlaintext(t, string(report.Outcome.ResultJSON), secrets...)
+	assertNoPlaintext(t, report.ErrMessage, secrets...)
+	assert.Contains(t, report.Outcome.FailureReason, "[redacted]")
+	assert.Contains(t, report.ErrMessage, "[redacted]")
+	assert.True(t, json.Valid([]byte(report.Outcome.ResultJSON)), "redacted ResultJSON must stay valid JSON")
+}
+
+// T013 — ResultJSON is scrubbed token-wise so non-string tokens stay valid JSON and JSON-escaped
+// values are still redacted. Secret-free payloads must round-trip byte-identically.
+func TestWorkerDaemon_RedactsResultJSONTokens(t *testing.T) {
+	const (
+		numericSecret = "31337"
+		escapedSecret = `pa"ss\word-99`
+	)
+	quotedMarker := `pa\"ss\\word-99`
+
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	nodeRep := &fakeNodeReporter{}
+	resultJSONs := [][]byte{
+		[]byte(`{"exit_code":31337,"note":"ok"}`),
+		[]byte(`{"note":"` + quotedMarker + `","ok":true}`),
+		[]byte(`{"plain":[1,2,3],"text":"nothing secret here"}`),
+	}
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:         "proc-json-redact",
+		AppID:             "sofa-worker-proc-json-redact",
+		Registry:          &fakeRegistryClient{},
+		BlobStore:         store,
+		NodeReporter:      nodeRep,
+		HeartbeatInterval: 10 * time.Second,
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			idx := req.Epoch - 1
+			require.Less(t, int(idx), len(resultJSONs))
+			return runner.NodeOutcome{
+				Status:     runner.StatusSucceeded,
+				ResultJSON: json.RawMessage(resultJSONs[idx]),
+			}, nil
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	start := func(epoch uint64) {
+		resp, startErr := invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+			ProcessID:   "proc-json-redact",
+			LeaseID:     fmt.Sprintf("lease-json-%d", epoch),
+			RunID:       fmt.Sprintf("run-json-%d", epoch),
+			NodeAddr:    "worker.build",
+			Epoch:       epoch,
+			RepoURL:     "https://example.com/repo.git",
+			ResolvedEnv: map[string]string{"NUM_TOKEN": numericSecret, "ESCAPED_TOKEN": escapedSecret},
+			SecretKeys:  []string{"NUM_TOKEN", "ESCAPED_TOKEN"},
+		})
+		require.NoError(t, startErr)
+		require.True(t, resp.Accepted)
+	}
+
+	start(1)
+	start(2)
+	start(3)
+	require.Eventually(t, func() bool {
+		return len(nodeRep.Reports()) == 3
+	}, 5*time.Second, 15*time.Millisecond, "every node outcome must be delivered")
+
+	var numericReport, escapedReport, plainReport daemon.NodeOutcomeReport
+	for _, rep := range nodeRep.Reports() {
+		switch rep.RunID {
+		case "run-json-1":
+			numericReport = rep
+		case "run-json-2":
+			escapedReport = rep
+		case "run-json-3":
+			plainReport = rep
+		}
+	}
+
+	// A numeric token equal to a secret cannot be replaced in place without corrupting the JSON, so
+	// it must become the placeholder string and stay valid.
+	require.True(t, json.Valid(numericReport.Outcome.ResultJSON), "ResultJSON = %s", numericReport.Outcome.ResultJSON)
+	assertNoPlaintext(t, string(numericReport.Outcome.ResultJSON), numericSecret)
+	assert.Contains(t, string(numericReport.Outcome.ResultJSON), `"[redacted]"`)
+	var numericDoc map[string]any
+	require.NoError(t, json.Unmarshal(numericReport.Outcome.ResultJSON, &numericDoc))
+	assert.Equal(t, redact.Placeholder, numericDoc["exit_code"])
+	assert.Equal(t, "ok", numericDoc["note"])
+
+	// A value carrying quotes/backslashes is JSON-escaped on the wire, so only a token-aware scrub
+	// can match it.
+	require.True(t, json.Valid(escapedReport.Outcome.ResultJSON), "ResultJSON = %s", escapedReport.Outcome.ResultJSON)
+	assertNoPlaintext(t, string(escapedReport.Outcome.ResultJSON), escapedSecret, quotedMarker)
+	assert.Contains(t, string(escapedReport.Outcome.ResultJSON), "[redacted]")
+
+	// The secret-free payload is returned byte-identically.
+	assert.Equal(t, string(resultJSONs[2]), string(plainReport.Outcome.ResultJSON))
+
+	// The production reporter sends the RawMessage through the Dapr actor client; the report must
+	// serialize to valid JSON with no plaintext anywhere.
+	for _, rep := range []daemon.NodeOutcomeReport{numericReport, escapedReport, plainReport} {
+		encoded, encErr := json.Marshal(rep)
+		require.NoError(t, encErr)
+		require.True(t, json.Valid(encoded))
+		assertNoPlaintext(t, string(encoded), numericSecret, escapedSecret)
+	}
+}
+
+// T011 — merge reports (failure report, err message and gatekeeper failure) are scrubbed.
+func TestWorkerDaemon_RedactsSecretsFromMergeReport(t *testing.T) {
+	const envSecret = "ghp-merge-token-xyz789"
+
+	mergeRep := &fakeMergeReporter{}
+	d, err := daemon.New(daemon.Options{
+		ProcessID:     "proc-redact-merge",
+		AppID:         "sofa-worker-proc-redact-merge",
+		Registry:      &fakeRegistryClient{},
+		MergeReporter: mergeRep,
+		MergeExecutor: funcMergeExecutor(func(context.Context, runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+			return runner.MergeCandidateResult{
+				Status:        runner.MergeStatusReworkSource,
+				FailureReport: "gatekeeper rejected " + envSecret,
+				GatekeeperFailure: &sandboxruntime.GatekeeperFailure{
+					Name:       "lint-" + envSecret,
+					Command:    []string{"sh", "-c", "echo " + envSecret},
+					DirtyFiles: []string{"secrets/" + envSecret + ".txt", "README.md"},
+					Stdout:     "stdout says " + envSecret,
+					Stderr:     "stderr says " + envSecret,
+					ExitCode:   1,
+				},
+			}, errors.New("merge aborted: " + envSecret)
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	resp, err := invokeFakeHandler[daemon.RunMergeCandidateRequest, daemon.RunMergeCandidateResponse](t, svc, "run_merge_candidate", daemon.RunMergeCandidateRequest{
+		ProcessID:       "proc-redact-merge",
+		RequestID:       "mreq-redact",
+		LeaseID:         "lease-redact-merge",
+		RunID:           "run-redact-merge",
+		MergeNodeAddr:   "merge.int",
+		Epoch:           1,
+		RepoURL:         "https://example.com/repo.git",
+		CandidateBranch: "sofa/work/run-redact-merge/w1",
+		ResolvedEnv:     map[string]string{"MANAGED_GIT_TOKEN": envSecret},
+		SecretKeys:      []string{"MANAGED_GIT_TOKEN"},
+	})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+
+	require.Eventually(t, func() bool {
+		return len(mergeRep.Reports()) == 1
+	}, 5*time.Second, 15*time.Millisecond, "merge outcome report must be delivered")
+
+	report := mergeRep.Reports()[0]
+	assertNoPlaintext(t, report.Result.FailureReport, envSecret)
+	assertNoPlaintext(t, report.ErrMessage, envSecret)
+	require.NotNil(t, report.Result.GatekeeperFailure)
+	gk := report.Result.GatekeeperFailure
+
+	// Exact assertions: an implementation that dropped the list contents would still pass a pure
+	// per-element loop, so the lengths and every populated index are pinned.
+	assert.Equal(t, "gatekeeper rejected [redacted]", report.Result.FailureReport)
+	assert.Contains(t, report.ErrMessage, "[redacted]")
+	assert.Equal(t, "lint-[redacted]", gk.Name)
+	require.Len(t, gk.Command, 3)
+	assert.Equal(t, "sh", gk.Command[0], "non-secret command elements must be preserved")
+	assert.Equal(t, "-c", gk.Command[1], "non-secret command elements must be preserved")
+	assert.Equal(t, "echo [redacted]", gk.Command[2], "the secret-bearing command element must be redacted")
+	require.Len(t, gk.DirtyFiles, 2)
+	assert.Equal(t, "secrets/[redacted].txt", gk.DirtyFiles[0])
+	assert.Equal(t, "README.md", gk.DirtyFiles[1], "non-secret paths must be preserved")
+	assert.Equal(t, "stdout says [redacted]", gk.Stdout)
+	assert.Equal(t, "stderr says [redacted]", gk.Stderr)
+	assert.Equal(t, 1, gk.ExitCode, "non-string gatekeeper fields must be preserved")
+}
+
+// T012 — action failures and hand-off fields never echo a resolved secret.
+func TestWorkerDaemon_ExecuteActionRedactsSecretsFromErrorsAndHandOffFields(t *testing.T) {
+	const (
+		secret = "ghp-action-push-token-4242"
+		ref    = "PUSH_TOKEN"
+	)
+	sha := strings.Repeat("a", 40)
+
+	newOpts := func(fake *fakeActionGitAdapter) daemon.Options {
+		return daemon.Options{
+			GitAdapter: fake,
+			ActionLookupEnv: func(key string) (string, bool) {
+				if key == ref {
+					return secret, true
+				}
+				return "", false
+			},
+		}
+	}
+
+	t.Run("push error", func(t *testing.T) {
+		fake := &fakeActionGitAdapter{pushErr: errors.New("push failed: " + secret)}
+		_, svc := newActionDaemon(t, newOpts(fake))
+
+		_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+			RunID:      "run-1",
+			Action:     daemon.ActionNodeAddress{Type: "git_push", Name: "push"},
+			Config:     gitPushConfigWire(t, "feat/redact", "https://example.com/repo.git", sha),
+			EnvRefs:    map[string]string{"API_TOKEN": ref},
+			SecretKeys: []string{ref},
+			HasRetry:   true,
+			Retry:      daemon.ActionRetry{LifecycleRetries: intPtr(0)},
+		})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secret, "the resolved env value must be redacted from executor errors")
+		assert.Contains(t, err.Error(), "[redacted]")
+	})
+
+	t.Run("hand-off fields", func(t *testing.T) {
+		fake := &fakeActionGitAdapter{}
+		_, svc := newActionDaemon(t, newOpts(fake))
+
+		resp, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+			RunID:      "run-1",
+			Action:     daemon.ActionNodeAddress{Type: "git_push", Name: "push"},
+			Config:     gitPushConfigWire(t, "feat/"+secret, "https://example.com/repo.git", sha),
+			EnvRefs:    map[string]string{"API_TOKEN": ref},
+			SecretKeys: []string{ref},
+		})
+		require.NoError(t, err)
+		assert.NotContains(t, resp.UpdatedBranch, secret)
+		assert.Contains(t, resp.UpdatedBranch, "[redacted]")
+		assert.Equal(t, sha, resp.UpdatedSHA)
+	})
+
+	t.Run("source credential error", func(t *testing.T) {
+		fake := &fakeActionGitAdapter{resolveErr: errors.New("resolve failed: " + secret)}
+		opts := newOpts(fake)
+		opts.ActionLookupEnv = func(key string) (string, bool) {
+			if key == "PR_TOKEN" {
+				return secret, true
+			}
+			return "", false
+		}
+		_, svc := newActionDaemon(t, opts)
+
+		_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+			RunID:  "run-1",
+			Action: daemon.ActionNodeAddress{Type: "github_pr", Name: "open"},
+			Config: actionWireValue(t, cty.ObjectVal(map[string]cty.Value{
+				"from": cty.ObjectVal(map[string]cty.Value{
+					"kind":        cty.StringVal("worker"),
+					"name":        cty.StringVal("caller"),
+					"commit_sha":  cty.StringVal(sha),
+					"work_branch": cty.StringVal("sofa/work/run/caller"),
+				}),
+				"into": cty.ObjectVal(map[string]cty.Value{
+					"kind":    cty.StringVal("source"),
+					"address": cty.StringVal("source.repo"),
+					"url":     cty.StringVal("https://github.com/acme/widget.git"),
+					"branch":  cty.StringVal("main"),
+				}),
+				"head_branch": cty.StringVal("feat/x"),
+				"base_branch": cty.StringVal("main"),
+				"title":       cty.StringVal("T"),
+				"body":        cty.StringVal("B"),
+			})),
+			// The only credential source here is the source-credential lookup: no EnvRefs and
+			// no SecretKeys, so a green assertion proves SourceCredentials refs are collected.
+			SourceCredentials: map[string]daemon.SourceCredential{
+				"source.repo": {TokenRef: stringPtr("PR_TOKEN")},
+			},
+			HasRetry: true,
+			Retry:    daemon.ActionRetry{LifecycleRetries: intPtr(0)},
+		})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secret, "the source credential value must be redacted from executor errors")
+		assert.Contains(t, err.Error(), "[redacted]")
+	})
+
+	t.Run("config decode error", func(t *testing.T) {
+		fake := &fakeActionGitAdapter{}
+		_, svc := newActionDaemon(t, newOpts(fake))
+
+		tyJSON := `["object",{"name":"string"}]`
+		_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+			RunID:  "run-1",
+			Action: daemon.ActionNodeAddress{Type: "git_push", Name: "push"},
+			Config: daemon.ActionWireValue{
+				TypeJSON:  []byte(tyJSON),
+				ValueJSON: []byte(`{"` + secret + `":"x"}`),
+			},
+			EnvRefs:    map[string]string{"API_TOKEN": ref},
+			SecretKeys: []string{ref},
+		})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), secret, "request-derived decode diagnostics must be redacted")
+		assert.Contains(t, err.Error(), "[redacted]")
+	})
+
+	t.Run("secret-free decode error unchanged", func(t *testing.T) {
+		fake := &fakeActionGitAdapter{}
+		_, svc := newActionDaemon(t, newOpts(fake))
+
+		_, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+			RunID:  "run-1",
+			Action: daemon.ActionNodeAddress{Type: "git_push", Name: "push"},
+			Config: daemon.ActionWireValue{
+				TypeJSON:  []byte(`["object",{"name":"string"}]`),
+				ValueJSON: []byte(`{"harmless":"x"}`),
+			},
+			EnvRefs:    map[string]string{"API_TOKEN": ref},
+			SecretKeys: []string{ref},
+		})
+		require.Error(t, err)
+		assert.Equal(t, `daemon: execute_action decode config: unsupported attribute "harmless"`, err.Error())
+		assert.NotContains(t, err.Error(), "[redacted]")
 	})
 }

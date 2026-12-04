@@ -1784,6 +1784,7 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 	// Step 1: Resolve minimal managed env + Git credentials outside actor mutex.
 	keys := collectRequiredKeys(spec)
 	var resolvedEnv map[string]string
+	var secretKeys []string
 	if len(keys) > 0 {
 		if cfgResolver == nil {
 			return a.failDispatch(ctx, expectedEpoch, notifyRun, "node: config resolver unavailable for required keys")
@@ -1805,6 +1806,7 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 			return a.failDispatch(ctx, expectedEpoch, notifyRun, fmt.Sprintf("missing required managed env/secret keys: %s", strings.Join(missing, ", ")))
 		}
 		resolvedEnv = maps.Clone(resResp.Values)
+		secretKeys = slices.Clone(resResp.SecretKeys)
 	}
 
 	// Step 2: Claim least-load worker slot outside actor mutex.
@@ -1874,7 +1876,7 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		return a.failDispatch(ctx, expectedEpoch, notifyRun, "node: worker dispatcher unavailable")
 	}
 
-	startReq := buildDaemonStartNodeRequest(spec, expectedEpoch, claimResp, resolvedEnv)
+	startReq := buildDaemonStartNodeRequest(spec, expectedEpoch, claimResp, resolvedEnv, secretKeys)
 	startResp, startErr := dispatcher.StartNode(ctx, claimResp.AppID, startReq)
 	if startErr != nil || !startResp.Accepted {
 		errMsg := "worker rejected start_node"
@@ -2207,7 +2209,7 @@ func collectRequiredKeys(spec *DispatchSpec) []string {
 	return keys
 }
 
-func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string) daemon.StartNodeRequest {
+func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string) daemon.StartNodeRequest {
 	auth := git.AuthConfig{
 		TokenRef:  cloneStrPtr(spec.TokenRef),
 		SSHKeyRef: cloneStrPtr(spec.SSHKeyRef),
@@ -2236,6 +2238,7 @@ func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *regist
 		ToolEnvs:              maps.Clone(spec.ToolEnvs),
 		Imports:               slices.Clone(spec.Imports),
 		ResolvedEnv:           maps.Clone(resolvedEnv),
+		SecretKeys:            slices.Clone(secretKeys),
 		PlanBlobKey:           spec.PlanBlobKey,
 		PlanSHA256:            spec.PlanSHA256,
 		BundlePath:            spec.BundlePath,

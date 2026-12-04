@@ -891,6 +891,7 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 		// Step 1: Resolve minimal managed env + Git credentials outside actor mutex.
 		keys := collectRequiredKeys(ticket)
 		var resolvedEnv map[string]string
+		var secretKeys []string
 		if len(keys) > 0 {
 			if cfgResolver == nil {
 				a.failHeadTicket(ctx, ticket.RequestID, "merge: config resolver unavailable for required keys", notifier, asyncNotify)
@@ -915,6 +916,7 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 				continue
 			}
 			resolvedEnv = maps.Clone(resResp.Values)
+			secretKeys = slices.Clone(resResp.SecretKeys)
 		}
 
 		// Step 2: Register KindMergeBranch in the RunActor ledger BEFORE dispatching. Every merge
@@ -1064,7 +1066,7 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 			continue
 		}
 
-		runReq := buildRunMergeCandidateRequest(actorID, committed, claimResp, resolvedEnv)
+		runReq := buildRunMergeCandidateRequest(actorID, committed, claimResp, resolvedEnv, secretKeys)
 		runResp, runErr := dispatcher.RunMergeCandidate(ctx, claimResp.AppID, runReq)
 		if runErr != nil || !runResp.Accepted {
 			errMsg := "worker rejected run_merge_candidate"
@@ -1307,7 +1309,7 @@ func collectRequiredKeys(t CandidateTicket) []string {
 	return keys
 }
 
-func buildRunMergeCandidateRequest(actorID string, t CandidateTicket, claim *registry.ClaimSlotResp, resolvedEnv map[string]string) daemon.RunMergeCandidateRequest {
+func buildRunMergeCandidateRequest(actorID string, t CandidateTicket, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string) daemon.RunMergeCandidateRequest {
 	return daemon.RunMergeCandidateRequest{
 		ProcessID:       claim.ProcessID,
 		MergeActorID:    actorID,
@@ -1326,6 +1328,7 @@ func buildRunMergeCandidateRequest(actorID string, t CandidateTicket, claim *reg
 			SSHKeyRef: cloneStrPtr(t.SSHKeyRef),
 		},
 		ResolvedEnv: maps.Clone(resolvedEnv),
+		SecretKeys:  slices.Clone(secretKeys),
 		Sandbox:     t.Sandbox,
 		Gatekeepers: cloneGatekeepers(t.Gatekeepers),
 		PlanBlobKey: t.PlanBlobKey,

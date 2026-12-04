@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"math/big"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -403,7 +404,42 @@ func (a *RunActor) buildAfterStepRequest(
 	if actionAddr.Type == "github_pr" {
 		req.SourceCredentials = collectAfterStepSourceCredentials(st)
 	}
+	// Action env refs are credential *values* resolved locally, so every referenced name and value
+	// must be treated as a secret alongside the source credential refs (slice 068).
+	req.SecretKeys = afterStepSecretKeys(req.EnvRefs, req.SourceCredentials)
 	return req, nil
+}
+
+// afterStepSecretKeys collects the env-ref names/values and source credential refs the worker must
+// scrub. The result is deduplicated and sorted so dispatch payloads are deterministic.
+func afterStepSecretKeys(refs map[string]string, creds map[string]daemon.SourceCredential) []string {
+	seen := make(map[string]struct{}, len(refs)*2+len(creds)*2)
+	add := func(v string) {
+		if v = strings.TrimSpace(v); v != "" {
+			seen[v] = struct{}{}
+		}
+	}
+	for name, value := range refs {
+		add(name)
+		add(value)
+	}
+	for _, cred := range creds {
+		if cred.TokenRef != nil {
+			add(*cred.TokenRef)
+		}
+		if cred.SSHKeyRef != nil {
+			add(*cred.SSHKeyRef)
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for key := range seen {
+		out = append(out, key)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // collectAfterStepSourceCredentials maps source addresses to their credential refs. Only
