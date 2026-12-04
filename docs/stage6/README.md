@@ -1,7 +1,7 @@
 # 阶段六（Stage 6）开发总纲：分布式多维资源、GPU 感知调度、单节点共享长驻容器、算力面零信任隔离与并行 DAG 无极工作台
 
 > **面向开发与 QC Agent 的强制阅读说明**：
-> 阶段六包含 **34 个按序递进的超小粒度单职责微切片（`056`–`081`，含 `056b`、最高优前置切片 `060b`–`060d`、`075b`–`075d`、`078a`/`078b`、`079b`）**，所有设计分支已通过 `/grill-me`、分布式零信任安全补充及可交互原型验证冻结。**最高优先级调度令：`060b` -> `060c` -> `060d`（节点看板双向对话流与跨机器 `TimelineSeq` 恢复）为当前 Stage 6 最高优阻塞修复切片，必须在规划或实施 `061` 及后续任何未完成切片之前最先交付！** 为确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付，全阶段已被精细拆解为每个仅涉及单一包层或单一组件（约 2～6 个文件）的保姆级微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图（`072`–`079b` 同时对照 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md) 与 [prototypes/run-dag-canvas-prototype.html](./prototypes/run-dag-canvas-prototype.html)）**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
+> 阶段六包含 **35 个按序递进的超小粒度单职责微切片（`056`–`081`，含 `056b`、最高优前置切片 `060b`–`060e`、`075b`–`075d`、`078a`/`078b`、`079b`）**，所有设计分支已通过 `/grill-me`、分布式零信任安全补充及可交互原型验证冻结。**最高优先级调度令：`060b` -> `060c` -> `060d`（节点看板双向对话流与跨机器 `TimelineSeq` 恢复）与可并行独立微切片 `060e`（`DecisionCardItem.vue` 自定义回答）为当前 Stage 6 最高优阻塞修复切片，必须在规划或实施 `061` 及后续任何未完成切片之前最先交付！** 为确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付，全阶段已被精细拆解为每个仅涉及单一包层或单一组件（约 2～6 个文件）的保姆级微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图（`072`–`079b` 同时对照 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md) 与 [prototypes/run-dag-canvas-prototype.html](./prototypes/run-dag-canvas-prototype.html)）**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
 
 ---
 
@@ -52,10 +52,10 @@
     - `rerun`（纯原地重试，不改配置）与 `fork`（改顶层 `variable` 重编译从头跑新 Run）及 `diverge`（复用原 `.sofaplan`，从上游已就绪的指定节点派生自包含新 Run 并叠加节点级 HCL Override）三者职责严格正交；
     - 节点首次锁定 `BaseSHA` 时同步在远端锚定 `sofa/base/<run>/<node>` 分支防外部 `source` rebase 后 Git GC；`diverge` 支持默认从初始 `BaseSHA` 重跑或 `--from-head` 继承节点最新提交，并将非重跑子图中已完成节点的制品、胜出轮次日志与分支指针完整克隆至新 `run_id`（删除原 Run 后新 Run 仍 100% 独立可用）；
     - Override 遵循 Terraform Override Files 合并语义（CLI 默认 `merge` 且 `qc`/`retry` 按属性合并，Web UI 默认整块 `replace`），注入只读 `self.*` 原属性上下文（动态块敏感属性导出时以 `self.<attr>` 零明文占位），锁定 `upstream`/`depends_on`/`for_each`/`terminate_tool_id`/`artifact` 契约，Web UI 采用按需懒加载的 CodeMirror 6 + `codemirror-lang-hcl`（预置 CSS 变量 `dark/light` 双主题 `Compartment` 架构）。
-16. **节点看板双向对话流（`jjc` 卡片聊天模型）、全局 `TimelineSeq` 跨机器穿插恢复与智能唤醒（`060b`–`060d`，P0 最高优先级）**：
+16. **节点看板双向对话流（`jjc` 卡片聊天模型）、全局 `TimelineSeq` 跨机器穿插恢复、智能唤醒与决策卡自定义回答（`060b`–`060e`，P0 最高优先级）**：
     - 双轨职责解耦：`sofa_checkpoint` 专注代码/制品快照与技术进度摘要；新增非阻塞宿主协议工具 `sofa_post_message` 与人类留言、`request_decision` / `pause_for_human` 问答合并为 `NodeActor` 上共享单调 `TimelineSeq` 的持久化**看板对话流（`Conversation`）**，且 `GateController` 对未回复的人类留言物理拦截 `sofa_complete_work`（强制有问必答）；
     - 跨机器/新 Epoch 恢复时按 `TimelineSeq` 严格穿插渲染历史 Checkpoint 与看板对话（标明恢复工作区水位线，首轮合一投递，彻底消除孤立 Pre-turn 与重复重发原始 `Prompt` 的缺陷），并将生效轮次看板对话只读共享给 QC 审计会话；
-    - `WAITING_HUMAN`（非 `trap`）与 `FAILED` 节点收到人类留言时自动递增 `Epoch` 定向唤醒（满血恢复单轮 QC/Gatekeeper/Tool 配额并保留 `QCLedger`，仅唤醒目标节点并将 Run 切回 `RUNNING`）；`Rerun` 修复丢弃 `reason` 缺陷并支持可选 `--clear-chat` / `clear_conversation`；`GET .../logs` 默认按序拼接 `1..CurrentEpoch` 已归档日志避免切换瞬间 `404`，并在现有 `NodeInspectorDrawer.vue` 立即落地看板聊天流。
+    - `WAITING_HUMAN`（非 `trap`）与 `FAILED` 节点收到人类留言时自动递增 `Epoch` 定向唤醒（满血恢复单轮 QC/Gatekeeper/Tool 配额并保留 `QCLedger`，仅唤醒目标节点并将 Run 切回 `RUNNING`）；`Rerun` 修复丢弃 `reason` 缺陷并支持可选 `--clear-chat` / `clear_conversation`；`GET .../logs` 默认按序拼接 `1..CurrentEpoch` 已归档日志避免切换瞬间 `404`，在现有 `NodeInspectorDrawer.vue` 立即落地看板聊天流，并在 `DecisionCardItem.vue` 为非 `trap` 决策卡提供 `Other (Custom answer)` 自定义回答单选项与已答复回显（`060e`）。
 
 ---
 
@@ -72,6 +72,7 @@
 | **060b** | [060b-session-board-reply-tool-and-timeline-replay.md](./060b-session-board-reply-tool-and-timeline-replay.md) | **[P0 最高优]** `session` 新增 `sofa_post_message` 看板回帖工具、未回复人类留言硬门禁、日志事件与单轮统一时间线重放 | `057`, `068` |
 | **060c** | [060c-node-actor-conversation-wakeup-and-recovery.md](./060c-node-actor-conversation-wakeup-and-recovery.md) | **[P0 最高优]** `NodeActor` 全局 `TimelineSeq` 对话持久化、`WAITING_HUMAN`/`FAILED` 留言定向唤醒、`Rerun` 修复与 QC 对话共享 | `060b` |
 | **060d** | [060d-server-cli-and-drawer-board-conversation.md](./060d-server-cli-and-drawer-board-conversation.md) | **[P0 最高优]** REST `/messages` 与跨 Epoch 无缝拼接日志、CLI `--clear-chat` 及 `NodeInspectorDrawer.vue` 看板聊天落地 | `060c` |
+| **060e** | [060e-webui-decision-card-custom-answer.md](./060e-webui-decision-card-custom-answer.md) | **[P0 最高优]** `DecisionCardItem.vue` 支持非 `trap` 卡片 `Other (Custom answer)` 纯自定义答案提交与 `ANSWERED` 只读回显 | Stage 5（`055`，可与 `060b` 并行） |
 | **061** | [061-distributed-host-sandbox-dual-guard.md](./061-distributed-host-sandbox-dual-guard.md) | `sofa server` 与 `sofa worker` 新增 `--allow-host-sandbox` 双端显式门禁与节点能力标签同步 | `060` |
 | **062** | [062-host-cpu-memory-probe-and-reserves.md](./062-host-cpu-memory-probe-and-reserves.md) | `internal/sysinfo` 零 CGo CPU/内存探测、`--memory-reserve`（默认 `1g`/10% 封顶）、`--cpu-reserve` 与 `--meta` 标签 | `060` |
 | **063** | [063-gpu-device-probe-nvidia-mig-and-apple.md](./063-gpu-device-probe-nvidia-mig-and-apple.md) | 零 CGo 显卡探测：Linux/WSL2 `nvidia-smi`（整卡 + MIG + `--ignored-gpu-ids`）与 macOS `apple/gpu` 解析器 | `062` |
@@ -97,4 +98,4 @@
 | **079** | [079-webui-vars-outputs-drawer-and-fork-flow.md](./079-webui-vars-outputs-drawer-and-fork-flow.md) | `RunSideDrawer.vue` 右侧 `Input Variables \| Run Outputs` 双标签抽屉、零线索遮盖与一键 `fork` 闭环 | `075`, `078b` |
 | **079b** | [079b-webui-node-diverge-hcl-editor-modal.md](./079b-webui-node-diverge-hcl-editor-modal.md) | `NodeDivergeModal.vue` 懒加载 CodeMirror 6（`codemirror-lang-hcl` + CSS 变量 `dark/light` 主题层 + 自动补全 + `422` 标红）与血缘徽标 | `075d`, `078a`, `078b`, `079` |
 | **080** | [080-decision-card-widget-html-and-structured-questions.md](./080-decision-card-widget-html-and-structured-questions.md) | `sofa_request_decision` 与 `DecisionCard` 新增内联 HTML 概念图 `widget_html` 及多选/多题表单后端协议 | `060c` |
-| **081** | [081-decision-card-widget-html-and-structured-questions-webui.md](./081-decision-card-widget-html-and-structured-questions-webui.md) | `DecisionCardItem.vue` 默认内联零凭证沙盒概念图渲染与多选复选框/多题分组提交控件 | `080` |
+| **081** | [081-decision-card-widget-html-and-structured-questions-webui.md](./081-decision-card-widget-html-and-structured-questions-webui.md) | `DecisionCardItem.vue` 默认内联零凭证沙盒概念图渲染与多选复选框/多题分组提交控件 | `060e`, `080` |

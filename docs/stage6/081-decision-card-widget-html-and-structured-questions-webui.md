@@ -8,9 +8,9 @@
      - `multi_select === true` 渲染复选框组（`<input type="checkbox">`）；
      - `multi_select === false` 渲染单选框组（`<input type="radio">`）；
      - 每题均标注 `recommended` 徽章并保留整卡补充说明文本框，提交时打包为 `answers: Record<string, DecisionAnswer>` 发送至 `POST /api/v1/decisions/{id}/respond`；
-   - **零退化兼容**：当仅存在旧版 `card.options`（无 `questions`）时，保持原有单选与 `selected_option` 提交逻辑 100% 不变。
+   - **零退化兼容**：当仅存在旧版 `card.options`（无 `questions`）时，保持原有单选、`060e` `Other (Custom answer)` 自定义回答与 `selected_option` 提交逻辑 100% 不变；多题 `questions` 中每题同样支持可选自定义回答文本写入 `DecisionAnswer.text`。
 
-**前置依赖**：`080`。
+**前置依赖**：`060e`, `080`。
 
 ---
 
@@ -18,7 +18,7 @@
 
 - `web/src/api/types.ts`
 - `web/src/components/DecisionCardItem.vue`
-- `web/src/components/DecisionCardItem.spec.ts`（新增）
+- `web/src/components/DecisionCardItem.spec.ts`（扩展 `060e` 用例）
 
 ---
 
