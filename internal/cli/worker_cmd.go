@@ -20,6 +20,8 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/artifact"
+	"github.com/lonegunmanb/sofa/internal/blob"
+	"github.com/lonegunmanb/sofa/internal/blob/presigned"
 	"github.com/lonegunmanb/sofa/internal/git"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
@@ -72,7 +74,6 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				resolvedGRPCPort = envOrDefault(lookup, "DAPR_GRPC_PORT", "")
 			}
 
-			defaultBlobDir := ""
 			toolCacheDir := ""
 			resolvedTempDir := strings.TrimSpace(tempDir)
 			if strings.TrimSpace(stateDir) != "" {
@@ -83,16 +84,26 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				if err := os.MkdirAll(absState, 0o700); err != nil {
 					return fmt.Errorf("create state-dir %q: %w", absState, err)
 				}
-				defaultBlobDir = filepath.Join(absState, "blobs")
 				toolCacheDir = filepath.Join(absState, "tool-cache")
 				if resolvedTempDir == "" {
 					resolvedTempDir = filepath.Join(absState, "worker-tmp")
 				}
 			}
 
-			blobStore, err := openBlobStore(ctx, bf, defaultBlobDir)
-			if err != nil {
-				return fmt.Errorf("initialize BlobStore: %w", err)
+			// A global store exists only when the operator asked for one. --state-dir alone
+			// never implies <state-dir>/blobs: standalone workers default to zero-credential
+			// mode with one presigned store per task.
+			explicitBlobs, defaultBlobDir := resolveWorkerBlobFlags(bf, stateDir)
+			var blobStore blob.Store
+			if explicitBlobs {
+				opened, err := openBlobStore(ctx, bf, defaultBlobDir)
+				if err != nil {
+					return fmt.Errorf("initialize BlobStore: %w", err)
+				}
+				blobStore = opened
+			} else {
+				_, _ = fmt.Fprintln(command.OutOrStdout(),
+					"sofa worker: zero-credential mode — per-task presigned blob stores (pass --blob-dir or --s3-bucket to configure a global store)")
 			}
 
 			daprClient, err := connectExternalDaprClient(resolvedGRPCPort)
@@ -136,7 +147,14 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				MergeReporter:  adapter,
 				TempDir:        resolvedTempDir,
 				PluginDir:      strings.TrimSpace(pluginDir),
-				NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+				TaskBlobURLMinter: func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error) {
+					remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(cpClientProvider(), runID, nodeAddr, epoch)
+					if cpErr != nil {
+						return nil, cpErr
+					}
+					return &nodeScopedURLMinter{cp: remoteCP, epoch: epoch}, nil
+				},
+				NodeRunnerDepsProvider: func(ctx context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
 					c := cpClientProvider()
 					remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
 					if cpErr != nil {
@@ -151,11 +169,15 @@ func newWorkerCommand(opts Options) *cobra.Command {
 						}),
 					})
 					installer := harnessinstaller.NewInstaller()
+					taskStore := blobStore
+					if resolved, ok := daemon.TaskBlobStoreFromContext(ctx); ok {
+						taskStore = resolved
+					}
 					return runner.WorkerRunnerDeps{
 						ControlPlane:    remoteCP,
 						GitAdapter:      gitAdapter,
-						BlobStore:       blobStore,
-						ArtifactSvc:     artifact.NewService(blobStore, artifact.ServiceOptions{}),
+						BlobStore:       taskStore,
+						ArtifactSvc:     artifact.NewService(taskStore, artifact.ServiceOptions{}),
 						SandboxEngine:   nodeEng,
 						SessionLauncher: devSessionLauncher(installer, toolCacheDir, 60*time.Second),
 						ToolExecFactory: func(containerID string) toolruntime.ContainerExecFunc {
@@ -230,6 +252,52 @@ func newWorkerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&runtimeBin, "runtime-bin", "podman", "container runtime CLI binary (podman, docker, nerdctl)")
 	bindBlobStoreFlags(cmd, &bf)
 	return cmd
+}
+
+// resolveWorkerBlobFlags decides whether `sofa worker` builds a single global blob store.
+// Only an explicit blob flag (--blob-dir or --s3-bucket) enables one; --state-dir alone
+// keeps the worker in zero-credential mode and must never create <state-dir>/blobs.
+func resolveWorkerBlobFlags(bf blobStoreFlags, stateDir string) (explicit bool, defaultDir string) {
+	_ = stateDir // state-dir only ever holds tool-cache and worker-tmp.
+	if strings.TrimSpace(bf.S3Bucket) != "" {
+		return true, ""
+	}
+	if dir := strings.TrimSpace(bf.BlobDir); dir != "" {
+		return true, dir
+	}
+	return false, ""
+}
+
+// nodeScopedURLMinter mints per-task presigned URLs through the run's NodeActor, which
+// enforces the epoch fence and the key allow-list.
+type nodeScopedURLMinter struct {
+	cp    *node.RemoteNodeControlPlane
+	epoch uint64
+}
+
+func (m *nodeScopedURLMinter) MintGetURL(ctx context.Context, key string) (blob.PresignedURL, error) {
+	return m.mint(ctx, http.MethodGet, key, "", 0)
+}
+
+func (m *nodeScopedURLMinter) MintHeadURL(ctx context.Context, key string) (blob.PresignedURL, error) {
+	return m.mint(ctx, http.MethodHead, key, "", 0)
+}
+
+func (m *nodeScopedURLMinter) MintPutURL(ctx context.Context, key, sha256Hex string, sizeBytes int64) (blob.PresignedURL, error) {
+	return m.mint(ctx, http.MethodPut, key, sha256Hex, sizeBytes)
+}
+
+func (m *nodeScopedURLMinter) mint(ctx context.Context, method, key, sha256Hex string, sizeBytes int64) (blob.PresignedURL, error) {
+	if m == nil || m.cp == nil {
+		return blob.PresignedURL{}, fmt.Errorf("mint %s url for %q: %w", strings.ToLower(method), key, blob.ErrPresignerUnavailable)
+	}
+	return m.cp.MintScopedBlobURL(ctx, node.MintScopedBlobURLReq{
+		Epoch:     m.epoch,
+		Method:    method,
+		Key:       key,
+		SHA256:    sha256Hex,
+		SizeBytes: sizeBytes,
+	})
 }
 
 // Compile-time unused import guard for merge/node if needed in worker tests.

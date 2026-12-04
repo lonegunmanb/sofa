@@ -15,6 +15,9 @@ var (
 	ErrDigestMismatch = errors.New("blob: digest mismatch")
 	// ErrInvalidKey indicates a malformed or unsafe object key or prefix.
 	ErrInvalidKey = errors.New("blob: invalid key")
+	// ErrUnsupportedOperation indicates the backing store deliberately refuses the
+	// operation. Compute-plane stores use it to deny deletes outright.
+	ErrUnsupportedOperation = errors.New("blob: unsupported operation")
 )
 
 // ObjectMeta describes a stored blob object and its verified SHA-256 digest.

@@ -2,7 +2,9 @@ package daemon_test
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -26,6 +29,8 @@ import (
 	actionruntime "github.com/lonegunmanb/sofa/internal/action/runtime"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/blob"
+	"github.com/lonegunmanb/sofa/internal/blob/presigned"
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/harness"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
@@ -34,6 +39,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
@@ -3282,4 +3288,611 @@ func TestWorkerDaemon_ExecuteActionRedactsSecretsFromErrorsAndHandOffFields(t *t
 		assert.Equal(t, `daemon: execute_action decode config: unsupported attribute "harmless"`, err.Error())
 		assert.NotContains(t, err.Error(), "[redacted]")
 	})
+}
+
+// presignedTestRegistry is a stand-in object store: it serves GET/HEAD bodies with the
+// sofa digest metadata header and records presigned PUT uploads.
+type presignedTestRegistry struct {
+	server *httptest.Server
+
+	mu      sync.Mutex
+	objects map[string][]byte
+	digests map[string]string
+	gets    []string
+	puts    []presignedPutRecord
+}
+
+type presignedPutRecord struct {
+	Path       string
+	ContentLen int64
+	Digest     string
+	Body       []byte
+}
+
+func newPresignedTestRegistry(t *testing.T) *presignedTestRegistry {
+	t.Helper()
+	registry := &presignedTestRegistry{objects: map[string][]byte{}, digests: map[string]string{}}
+	registry.server = httptest.NewServer(http.HandlerFunc(registry.handle))
+	t.Cleanup(registry.server.Close)
+	return registry
+}
+
+func objectPath(key string) string { return "/objects/" + key }
+
+func (r *presignedTestRegistry) setObject(key string, payload []byte) {
+	sum := sha256.Sum256(payload)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.objects[objectPath(key)] = payload
+	r.digests[objectPath(key)] = hex.EncodeToString(sum[:])
+}
+
+func (r *presignedTestRegistry) urlFor(key string) string { return r.server.URL + objectPath(key) }
+
+func (r *presignedTestRegistry) getCount(key string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, path := range r.gets {
+		if path == objectPath(key) {
+			count++
+		}
+	}
+	return count
+}
+
+func (r *presignedTestRegistry) putRecords() []presignedPutRecord {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]presignedPutRecord, len(r.puts))
+	copy(out, r.puts)
+	return out
+}
+
+func (r *presignedTestRegistry) handle(w http.ResponseWriter, req *http.Request) {
+	body, _ := io.ReadAll(req.Body)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch req.Method {
+	case http.MethodPut:
+		r.puts = append(r.puts, presignedPutRecord{
+			Path:       req.URL.Path,
+			ContentLen: req.ContentLength,
+			Digest:     req.Header.Get("X-Amz-Meta-Sofa-Sha256"),
+			Body:       body,
+		})
+		r.objects[req.URL.Path] = body
+		sum := sha256.Sum256(body)
+		r.digests[req.URL.Path] = hex.EncodeToString(sum[:])
+		w.WriteHeader(http.StatusOK)
+	case http.MethodGet, http.MethodHead:
+		payload, ok := r.objects[req.URL.Path]
+		if !ok {
+			http.NotFound(w, req)
+			return
+		}
+		r.gets = append(r.gets, req.URL.Path)
+		w.Header().Set("X-Amz-Meta-Sofa-Sha256", r.digests[req.URL.Path])
+		w.Header().Set("Content-Length", strconv.Itoa(len(payload)))
+		w.WriteHeader(http.StatusOK)
+		if req.Method == http.MethodGet {
+			_, _ = w.Write(payload)
+		}
+	default:
+		w.WriteHeader(http.StatusMethodNotAllowed)
+	}
+}
+
+// staticMinter mints GET/PUT URLs pointing at the test registry and counts minting calls.
+type staticMinter struct {
+	registry *presignedTestRegistry
+	getCalls atomic.Int32
+	putCalls atomic.Int32
+}
+
+func (m *staticMinter) MintGetURL(_ context.Context, key string) (blob.PresignedURL, error) {
+	m.getCalls.Add(1)
+	return blob.PresignedURL{
+		URL:       m.registry.urlFor(key),
+		Method:    http.MethodGet,
+		ExpiresAt: time.Now().Add(10 * time.Minute),
+	}, nil
+}
+
+func (m *staticMinter) MintPutURL(_ context.Context, key, sha256Hex string, _ int64) (blob.PresignedURL, error) {
+	m.putCalls.Add(1)
+	return blob.PresignedURL{
+		URL:       m.registry.urlFor(key),
+		Method:    http.MethodPut,
+		ExpiresAt: time.Now().Add(10 * time.Minute),
+		Headers:   map[string]string{"X-Amz-Meta-Sofa-Sha256": sha256Hex},
+	}, nil
+}
+
+// localStorePlanBytes uploads the standard daemon test plan through a throwaway local
+// store so zero-credential tests can serve the exact archive bytes over HTTP.
+func localStorePlanBytes(t *testing.T, runID string) ([]byte, string) {
+	t.Helper()
+	localStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	meta, _ := buildDaemonTestPlanBlob(t, localStore, runID, true)
+	rc, _, err := localStore.Get(context.Background(), meta.Key, meta.SHA256)
+	require.NoError(t, err)
+	defer func() { _ = rc.Close() }()
+	payload, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	return payload, meta.Key
+}
+
+func waitForNodeReports(t *testing.T, reporter *fakeNodeReporter, want int) []daemon.NodeOutcomeReport {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(reporter.Reports()) == want }, 5*time.Second, 15*time.Millisecond)
+	return reporter.Reports()
+}
+
+func TestWorkerDaemon_ZeroCredentialNodeTaskUsesPresignedStore(t *testing.T) {
+	t.Parallel()
+
+	archive, planKey := localStorePlanBytes(t, "run-zerocred-1")
+	registry := newPresignedTestRegistry(t)
+	registry.setObject(planKey, archive)
+	importKey := "runs/run-zerocred-1/imports/extra.bin"
+	importPayload := []byte("imported artifact\n")
+	registry.setObject(importKey, importPayload)
+
+	minter := &staticMinter{registry: registry}
+	var mintedFor []string
+	var mintedMu sync.Mutex
+
+	type runnerObservation struct {
+		taskStore    blob.Store
+		importBytes  []byte
+		unknownErr   error
+		ungrantedErr error
+		minterGets   int32
+	}
+	var (
+		obsMu sync.Mutex
+		obs   []runnerObservation
+	)
+
+	var nodeRep = &fakeNodeReporter{}
+	workerTempDir := filepath.Join(t.TempDir(), "worker-tmp")
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:     "proc-zerocred-1",
+		AppID:         "sofa-worker-proc-zerocred-1",
+		Registry:      &fakeRegistryClient{},
+		BlobStore:     nil, // zero-credential mode: no global S3 store at all
+		NodeReporter:  nodeRep,
+		MergeReporter: &fakeMergeReporter{},
+		TempDir:       workerTempDir,
+		TaskBlobURLMinter: func(_ context.Context, runID, nodeAddr string, _ uint64) (presigned.URLMinter, error) {
+			mintedMu.Lock()
+			mintedFor = append(mintedFor, runID+"/"+nodeAddr)
+			mintedMu.Unlock()
+			return minter, nil
+		},
+		NodeExecutor: funcNodeExecutor(func(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			req.OnEvent(harnessruntime.Event{Kind: harnessruntime.EventAssistantMessage, Text: "zero-cred node finished"})
+			store, ok := daemon.TaskBlobStoreFromContext(ctx)
+			observation := runnerObservation{taskStore: store}
+			if !ok || store == nil {
+				observation.unknownErr = errors.New("no per-task blob store in task context")
+			} else if rc, _, gErr := store.Get(ctx, importKey, ""); gErr != nil {
+				observation.unknownErr = gErr
+			} else {
+				func() {
+					defer func() { _ = rc.Close() }()
+					payload, rErr := io.ReadAll(rc)
+					observation.importBytes = payload
+					observation.unknownErr = rErr
+				}()
+				// A key the request never granted must fail closed even though a read
+				// minter is wired: presigned_get_urls is the only read capability.
+				_, _, observation.ungrantedErr = store.Get(ctx, "runs/run-zerocred-1/artifacts/ungranted.zip", "")
+				observation.minterGets = minter.getCalls.Load()
+			}
+			obsMu.Lock()
+			obs = append(obs, observation)
+			obsMu.Unlock()
+			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	presignedGet := map[string]string{
+		planKey:   registry.urlFor(planKey),
+		importKey: registry.urlFor(importKey),
+	}
+	_, err = invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+		ProcessID:        "proc-zerocred-1",
+		LeaseID:          "lease-zc-1",
+		RunID:            "run-zerocred-1",
+		NodeAddr:         "worker.a",
+		Epoch:            1,
+		RepoURL:          "https://example.com/repo.git",
+		PlanBlobKey:      planKey,
+		PlanSHA256:       registry.digests[objectPath(planKey)],
+		BundlePath:       "config",
+		PresignedGetURLs: presignedGet,
+	})
+	require.NoError(t, err)
+
+	report := waitForNodeReports(t, nodeRep, 1)[0]
+	assert.Equal(t, runner.StatusSucceeded, report.Outcome.Status, report.ErrMessage)
+
+	obsMu.Lock()
+	require.Len(t, obs, 1)
+	observation := obs[0]
+	obsMu.Unlock()
+	require.NoError(t, observation.unknownErr)
+	assert.Equal(t, importPayload, observation.importBytes)
+	assert.ErrorIs(t, observation.ungrantedErr, blob.ErrPresignerUnavailable)
+	assert.Contains(t, observation.ungrantedErr.Error(), "zero-credential mode requires presigned_get_urls")
+	assert.Equal(t, int32(0), observation.minterGets, "an ungranted key must never mint read capability")
+	require.NotNil(t, observation.taskStore, "runner must receive the per-task presigned store, never a global one")
+	presignedStore, ok := observation.taskStore.(*presigned.Store)
+	require.True(t, ok, "runner must receive a *presigned.Store in zero-credential mode")
+	assert.True(t, presignedStore.SupportsPut(), "node tasks must be able to archive logs and checkpoints")
+
+	mintedMu.Lock()
+	assert.Contains(t, mintedFor, "run-zerocred-1/worker.a")
+	mintedMu.Unlock()
+	assert.Equal(t, int32(0), minter.getCalls.Load(), "GETs must be served by the presigned_get_urls seed")
+	assert.Equal(t, 1, registry.getCount(planKey))
+
+	bundleGlob, err := filepath.Glob(filepath.Join(workerTempDir, "bundles", "run-zerocred-1", "config", "policy.txt"))
+	require.NoError(t, err)
+	require.Len(t, bundleGlob, 1)
+	content, err := os.ReadFile(bundleGlob[0])
+	require.NoError(t, err)
+	assert.Equal(t, "Never hallucinate\n", string(content))
+
+	puts := registry.putRecords()
+	require.Len(t, puts, 1, "the node log must be archived through the per-task store")
+	assert.Equal(t, objectPath(daemon.NodeLogBlobKey("run-zerocred-1", "worker.a", 1)), puts[0].Path)
+	assert.NotEmpty(t, puts[0].Digest)
+	assert.Equal(t, int64(len(puts[0].Body)), puts[0].ContentLen)
+	assert.Contains(t, string(puts[0].Body), "zero-cred node finished")
+	assert.Equal(t, int32(1), minter.putCalls.Load())
+
+	// The bundle marker is reused: a second node task of the same run must not re-download.
+	_, err = invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+		ProcessID:        "proc-zerocred-1",
+		LeaseID:          "lease-zc-2",
+		RunID:            "run-zerocred-1",
+		NodeAddr:         "worker.b",
+		Epoch:            1,
+		RepoURL:          "https://example.com/repo.git",
+		PlanBlobKey:      planKey,
+		PlanSHA256:       registry.digests[objectPath(planKey)],
+		BundlePath:       "config",
+		PresignedGetURLs: presignedGet,
+	})
+	require.NoError(t, err)
+	report = waitForNodeReports(t, nodeRep, 2)[1]
+	assert.Equal(t, runner.StatusSucceeded, report.Outcome.Status, report.ErrMessage)
+	assert.Equal(t, 1, registry.getCount(planKey), "extracted bundle must be reused across node tasks of the same run")
+}
+
+func TestWorkerDaemon_ZeroCredentialMergeTaskUsesPresignedStore(t *testing.T) {
+	t.Parallel()
+
+	archive, planKey := localStorePlanBytes(t, "run-zerocred-merge")
+	registry := newPresignedTestRegistry(t)
+	registry.setObject(planKey, archive)
+
+	var (
+		mu       sync.Mutex
+		mergeReq runner.MergeCandidateRequest
+	)
+	mergeRep := &fakeMergeReporter{}
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:     "proc-zerocred-merge",
+		AppID:         "sofa-worker-proc-zerocred-merge",
+		Registry:      &fakeRegistryClient{},
+		BlobStore:     nil,
+		NodeReporter:  &fakeNodeReporter{},
+		MergeReporter: mergeRep,
+		TempDir:       filepath.Join(t.TempDir(), "worker-tmp"),
+		MergeExecutor: funcMergeExecutor(func(_ context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+			mu.Lock()
+			mergeReq = req
+			mu.Unlock()
+			return runner.MergeCandidateResult{
+				Status:          runner.MergeStatusSucceeded,
+				LatestTargetSHA: strings.Repeat("c", 40),
+				MergedCommitSHA: strings.Repeat("c", 40),
+			}, nil
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	_, err = invokeFakeHandler[daemon.RunMergeCandidateRequest, daemon.RunMergeCandidateResponse](t, svc, "run_merge_candidate", daemon.RunMergeCandidateRequest{
+		ProcessID:        "proc-zerocred-merge",
+		RequestID:        "mreq-zc-1",
+		LeaseID:          "lease-zc-m-1",
+		RunID:            "run-zerocred-merge",
+		MergeNodeAddr:    "merge.final",
+		Epoch:            1,
+		RepoURL:          "https://example.com/repo.git",
+		CandidateBranch:  "sofa/work/run-zerocred-merge/worker.a",
+		PlanBlobKey:      planKey,
+		PlanSHA256:       registry.digests[objectPath(planKey)],
+		BundlePath:       "config",
+		PresignedGetURLs: map[string]string{planKey: registry.urlFor(planKey)},
+	})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool { return len(mergeRep.Reports()) == 1 }, 5*time.Second, 15*time.Millisecond)
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.NotEmpty(t, mergeReq.BundleDir)
+	content, err := os.ReadFile(filepath.Join(mergeReq.BundleDir, "config", "policy.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "Never hallucinate\n", string(content))
+	assert.Equal(t, 1, registry.getCount(planKey))
+}
+
+func TestWorkerDaemon_ZeroCredentialPlanWithoutPresignedURLsFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	nodeRep := &fakeNodeReporter{}
+	d, err := daemon.New(daemon.Options{
+		ProcessID:     "proc-zerocred-missing",
+		AppID:         "sofa-worker-proc-zerocred-missing",
+		Registry:      &fakeRegistryClient{},
+		BlobStore:     nil,
+		NodeReporter:  nodeRep,
+		MergeReporter: &fakeMergeReporter{},
+		TempDir:       filepath.Join(t.TempDir(), "worker-tmp"),
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			t.Error("node executor must not run without a plan bundle")
+			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	_, err = invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+		ProcessID:   "proc-zerocred-missing",
+		LeaseID:     "lease-zc-missing",
+		RunID:       "run-zerocred-missing",
+		NodeAddr:    "worker.a",
+		Epoch:       1,
+		RepoURL:     "https://example.com/repo.git",
+		PlanBlobKey: "runs/run-zerocred-missing/plan/plan.sofaplan",
+		BundlePath:  "config",
+	})
+	require.NoError(t, err)
+
+	report := waitForNodeReports(t, nodeRep, 1)[0]
+	assert.Equal(t, runner.StatusFailed, report.Outcome.Status)
+	assert.Contains(t, report.Outcome.FailureReason, "zero-credential mode requires presigned_get_urls")
+	assert.Contains(t, report.ErrMessage, "zero-credential mode requires presigned_get_urls")
+}
+
+func TestWorkerDaemon_ZeroCredentialLogUploadWithoutMinterFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	registry := newPresignedTestRegistry(t)
+	artifactKey := "runs/run-zerocred-nolog/artifacts/in.zip"
+	registry.setObject(artifactKey, []byte("payload\n"))
+
+	nodeRep := &fakeNodeReporter{}
+	d, err := daemon.New(daemon.Options{
+		ProcessID:     "proc-zerocred-nolog",
+		AppID:         "sofa-worker-proc-zerocred-nolog",
+		Registry:      &fakeRegistryClient{},
+		BlobStore:     nil,
+		NodeReporter:  nodeRep,
+		MergeReporter: &fakeMergeReporter{},
+		TempDir:       filepath.Join(t.TempDir(), "worker-tmp"),
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	_, err = invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+		ProcessID:        "proc-zerocred-nolog",
+		LeaseID:          "lease-zc-nolog",
+		RunID:            "run-zerocred-nolog",
+		NodeAddr:         "worker.a",
+		Epoch:            1,
+		RepoURL:          "https://example.com/repo.git",
+		PresignedGetURLs: map[string]string{artifactKey: registry.urlFor(artifactKey)},
+	})
+	require.NoError(t, err)
+
+	report := waitForNodeReports(t, nodeRep, 1)[0]
+	assert.Equal(t, runner.StatusFailed, report.Outcome.Status)
+	assert.Contains(t, report.Outcome.FailureReason, "zero-credential mode requires a URL minter for uploads")
+	assert.Contains(t, report.Outcome.FailureReason, "blob: presigner unavailable")
+}
+
+func TestWorkerDaemon_GlobalBlobStoreStillUsedWithoutPresignedURLs(t *testing.T) {
+	t.Parallel()
+
+	localStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	meta, _ := buildDaemonTestPlanBlob(t, localStore, "run-global-1", false)
+
+	var (
+		mu      sync.Mutex
+		nodeReq runner.NodeExecutionRequest
+	)
+
+	nodeRep := &fakeNodeReporter{}
+	d, err := daemon.New(daemon.Options{
+		ProcessID:     "proc-global-1",
+		AppID:         "sofa-worker-proc-global-1",
+		Registry:      &fakeRegistryClient{},
+		BlobStore:     localStore,
+		NodeReporter:  nodeRep,
+		MergeReporter: &fakeMergeReporter{},
+		TempDir:       filepath.Join(t.TempDir(), "worker-tmp"),
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			mu.Lock()
+			nodeReq = req
+			mu.Unlock()
+			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	_, err = invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+		ProcessID:   "proc-global-1",
+		LeaseID:     "lease-global-1",
+		RunID:       "run-global-1",
+		NodeAddr:    "worker.a",
+		Epoch:       1,
+		RepoURL:     "https://example.com/repo.git",
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+		BundlePath:  "config",
+	})
+	require.NoError(t, err)
+
+	report := waitForNodeReports(t, nodeRep, 1)[0]
+	assert.Equal(t, runner.StatusSucceeded, report.Outcome.Status, report.ErrMessage)
+
+	mu.Lock()
+	defer mu.Unlock()
+	content, err := os.ReadFile(filepath.Join(nodeReq.BundleDir, "config", "policy.txt"))
+	require.NoError(t, err)
+	assert.Equal(t, "Never hallucinate\n", string(content))
+}
+
+// stubNodeControlPlane satisfies runner.NodeControlPlane so RunnerNodeExecutor can be
+// constructed without a live Dapr actor client.
+type stubNodeControlPlane struct{}
+
+func (stubNodeControlPlane) RegisterCheckpointBranch(context.Context, uint64, string, string, string) error {
+	return nil
+}
+
+func (stubNodeControlPlane) BeginCheckpoint(context.Context, uint64, string, string, session.DiaryInput) (uint64, error) {
+	return 0, nil
+}
+
+func (stubNodeControlPlane) AppendFinalSHA(context.Context, uint64, uint64, string) error { return nil }
+
+func (stubNodeControlPlane) CompleteCheckpoint(context.Context, uint64, uint64, string, *blob.ObjectMeta) error {
+	return nil
+}
+
+func (stubNodeControlPlane) ListCheckpoints(context.Context) ([]checkpoint.CheckpointRecord, error) {
+	return nil, nil
+}
+
+func (stubNodeControlPlane) DrainInterjections(context.Context) ([]session.HumanInterjection, error) {
+	return nil, nil
+}
+
+func (stubNodeControlPlane) HasPendingInterjections(context.Context) (bool, error) { return false, nil }
+
+func (stubNodeControlPlane) SaveQCLedgerSnapshot(context.Context, uint64, []byte) error { return nil }
+
+func (stubNodeControlPlane) LoadQCLedgerSnapshot(context.Context) ([]byte, error) { return nil, nil }
+
+func (stubNodeControlPlane) RegisterWorkBranch(context.Context, uint64, string, string, string) error {
+	return nil
+}
+
+func TestRunnerNodeExecutorUsesPerTaskBlobStoreFromContext(t *testing.T) {
+	t.Parallel()
+
+	perTaskStore, err := presigned.New(presigned.Options{})
+	require.NoError(t, err)
+
+	executor := &daemon.RunnerNodeExecutor{
+		DepsProvider: func(context.Context, runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+			// Mirrors the CLI provider in zero-credential mode: no process-global store.
+			return runner.WorkerRunnerDeps{
+				ControlPlane: stubNodeControlPlane{},
+				GitAdapter:   git.NewCLIAdapter(git.CLIAdapterOptions{}),
+			}, nil
+		},
+	}
+
+	ctx := daemon.WithTaskBlobStore(context.Background(), perTaskStore)
+	_, err = executor.ExecuteNode(ctx, runner.NodeExecutionRequest{})
+	require.Error(t, err)
+	assert.NotContains(t, err.Error(), "blob_store is required", "the per-task store must be injected into the runner deps")
+
+	// Without a per-task store and without a global store the failure stays explicit.
+	_, err = executor.ExecuteNode(context.Background(), runner.NodeExecutionRequest{})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "blob_store is required")
+}
+
+func TestWorkerDaemon_ZeroCredentialPlanWithoutPresignedURLsFailsClosedWithMinter(t *testing.T) {
+	t.Parallel()
+
+	// Production wiring always injects TaskBlobURLMinter, so the fail-closed guarantee must
+	// not depend on the minter seam being absent.
+	registry := newPresignedTestRegistry(t)
+	planKey := "runs/run-zerocred-noseed/plan/plan.sofaplan"
+	registry.setObject(planKey, []byte("unused archive\n"))
+	minter := &staticMinter{registry: registry}
+
+	nodeRep := &fakeNodeReporter{}
+	d, err := daemon.New(daemon.Options{
+		ProcessID:     "proc-zerocred-noseed",
+		AppID:         "sofa-worker-proc-zerocred-noseed",
+		Registry:      &fakeRegistryClient{},
+		BlobStore:     nil,
+		NodeReporter:  nodeRep,
+		MergeReporter: &fakeMergeReporter{},
+		TempDir:       filepath.Join(t.TempDir(), "worker-tmp"),
+		TaskBlobURLMinter: func(_ context.Context, _, _ string, _ uint64) (presigned.URLMinter, error) {
+			return minter, nil
+		},
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			t.Error("node executor must not run when the plan bundle was never granted")
+			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	_, err = invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+		ProcessID:   "proc-zerocred-noseed",
+		LeaseID:     "lease-zc-noseed",
+		RunID:       "run-zerocred-noseed",
+		NodeAddr:    "worker.a",
+		Epoch:       1,
+		RepoURL:     "https://example.com/repo.git",
+		PlanBlobKey: planKey,
+		PlanSHA256:  registry.digests[objectPath(planKey)],
+		BundlePath:  "config",
+	})
+	require.NoError(t, err)
+
+	report := waitForNodeReports(t, nodeRep, 1)[0]
+	assert.Equal(t, runner.StatusFailed, report.Outcome.Status)
+	assert.Contains(t, report.Outcome.FailureReason, "zero-credential mode requires presigned_get_urls")
+	assert.Contains(t, report.ErrMessage, "zero-credential mode requires presigned_get_urls")
+	assert.Equal(t, int32(0), minter.getCalls.Load(), "a missing seed must never fall back to MintGetURL")
+	assert.Equal(t, 0, registry.getCount(planKey), "no HTTP GET may happen for an ungranted plan bundle")
 }

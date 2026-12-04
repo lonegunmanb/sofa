@@ -31,6 +31,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
+	"github.com/lonegunmanb/sofa/internal/blob/presigned"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/harness"
@@ -285,16 +286,27 @@ type LogEvent struct {
 
 // Options configures a WorkerDaemon instance.
 type Options struct {
-	ProcessID              string
-	AppID                  string
-	AppIDPrefix            string
-	FixedAppID             string
-	DevMode                bool
-	MaxConcurrency         int
-	Arch                   string
-	Registry               RegistryClient
-	PubSub                 PubSubPublisher
-	BlobStore              blob.Store
+	ProcessID      string
+	AppID          string
+	AppIDPrefix    string
+	FixedAppID     string
+	DevMode        bool
+	MaxConcurrency int
+	Arch           string
+	Registry       RegistryClient
+	PubSub         PubSubPublisher
+	// BlobStore is the optional process-wide store. When it is nil the daemon runs in
+	// zero-credential mode and builds one presigned store per task from the URLs carried
+	// by the task request; a non-nil store always wins (single-node and explicit
+	// --blob-dir/--s3-bucket keep the previous behaviour).
+	BlobStore blob.Store
+	// TaskBlobURLMinter mints per-task presigned URLs through the run's node actor. The
+	// daemon cannot import internal/actor/node, so the CLI injects this factory. When it
+	// is nil a zero-credential task can only read the presigned_get_urls handed to it and
+	// every upload fails closed.
+	TaskBlobURLMinter func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error)
+	// NewPresignedStore overrides the per-task store factory. Defaults to presigned.New.
+	NewPresignedStore      func(presigned.Options) (blob.Store, error)
 	GitAdapter             git.Adapter
 	SandboxEngine          sandboxruntime.Engine
 	NodeExecutor           NodeExecutor
@@ -778,6 +790,9 @@ func (d *WorkerDaemon) runNodeTask(
 	logKey := NodeLogBlobKey(req.RunID, req.NodeAddr, req.Epoch)
 	// Known secrets must never reach the stream, the JSONL archive, or the outcome report.
 	redactor := buildRequestRedactor(req.SecretKeys, req.ResolvedEnv, req.Auth, req.ModelProviders)
+	// Zero-credential mode resolves the store per task from the presigned URLs and the
+	// node-minted URL minter; the global store (when configured) wins unchanged.
+	taskStore, taskStoreErr := d.taskBlobStore(ctx, req.RunID, req.NodeAddr, req.Epoch, req.PresignedGetURLs)
 	pipeline := newNodeLogPipeline(logPipelineConfig{
 		RunID:      req.RunID,
 		NodeAddr:   req.NodeAddr,
@@ -789,7 +804,7 @@ func (d *WorkerDaemon) runNodeTask(
 		PubSub:     d.opts.PubSub,
 		PubSubName: d.pubsubName,
 		Topic:      d.eventsTopic,
-		BlobStore:  d.opts.BlobStore,
+		BlobStore:  taskStore,
 		Redactor:   redactor,
 	})
 	defer pipeline.FlushAndClose()
@@ -799,7 +814,13 @@ func (d *WorkerDaemon) runNodeTask(
 		execErr error
 	)
 
-	bundleInfo, bundleErr := d.ensureRunBundleExtracted(ctx, req.RunID, req.PlanBlobKey, req.PlanSHA256)
+	var (
+		bundleInfo extractedBundle
+		bundleErr  = taskStoreErr
+	)
+	if bundleErr == nil {
+		bundleInfo, bundleErr = d.ensureRunBundleExtracted(ctx, taskStore, req.RunID, req.PlanBlobKey, req.PlanSHA256)
+	}
 	if bundleErr == nil {
 		bundleErr = validateBundlePath(req.BundlePath)
 	}
@@ -859,9 +880,17 @@ func (d *WorkerDaemon) runNodeTask(
 			},
 		}
 
-		outcome, execErr = d.opts.NodeExecutor.ExecuteNode(ctx, execReq)
+		outcome, execErr = d.opts.NodeExecutor.ExecuteNode(WithTaskBlobStore(ctx, taskStore), execReq)
 	}
 	pipeline.FlushAndClose()
+	if uploadErr := pipeline.UploadError(); uploadErr != nil {
+		// Losing the log archive must be observable; it never falls back to the global store.
+		if execErr == nil {
+			outcome.Status = runner.StatusFailed
+			outcome.FailureReason = fmt.Sprintf("daemon: archive node log %q: %v", logKey, uploadErr)
+		}
+		execErr = errors.Join(execErr, fmt.Errorf("daemon: archive node log %q: %w", logKey, uploadErr))
+	}
 
 	outcome.FailureReason = redactor.Scrub(outcome.FailureReason)
 	outcome.FallbackReason = redactor.Scrub(outcome.FallbackReason)
@@ -1028,7 +1057,15 @@ func (d *WorkerDaemon) runMergeTask(
 		execErr error
 	)
 
-	bundleInfo, bundleErr := d.ensureRunBundleExtracted(ctx, req.RunID, req.PlanBlobKey, req.PlanSHA256)
+	// Zero-credential mode: merge tasks only need read access, seeded by presigned_get_urls.
+	taskStore, taskStoreErr := d.taskBlobStore(ctx, req.RunID, req.MergeNodeAddr, req.Epoch, req.PresignedGetURLs)
+	var (
+		bundleInfo extractedBundle
+		bundleErr  = taskStoreErr
+	)
+	if bundleErr == nil {
+		bundleInfo, bundleErr = d.ensureRunBundleExtracted(ctx, taskStore, req.RunID, req.PlanBlobKey, req.PlanSHA256)
+	}
 	if bundleErr == nil {
 		bundleErr = validateBundlePath(req.BundlePath)
 	}
@@ -1340,6 +1377,9 @@ type nodeLogPipeline struct {
 	filePath     string
 	writtenBytes int64
 	closed       bool
+	// uploadErr records the first archive failure so callers can fail closed instead of
+	// losing the log silently.
+	uploadErr error
 }
 
 func newNodeLogPipeline(cfg logPipelineConfig) *nodeLogPipeline {
@@ -1431,16 +1471,39 @@ func (p *nodeLogPipeline) FlushAndClose() {
 	}
 }
 
+// UploadError returns the first log archive failure recorded by the pipeline.
+func (p *nodeLogPipeline) UploadError() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.uploadErr
+}
+
 func (p *nodeLogPipeline) uploadLocked() {
 	if p.cfg.BlobStore == nil || p.file == nil {
 		return
 	}
+	if !blobStoreIsWritable(p.cfg.BlobStore) {
+		// Zero-credential mode must never drop the archive silently nor fall back to
+		// global credentials: the missing capability becomes an observable error.
+		p.recordUploadErr(fmt.Errorf("zero-credential mode requires a URL minter for uploads: %w", blob.ErrPresignerUnavailable))
+		return
+	}
 	if _, err := p.file.Seek(0, 0); err != nil {
+		p.recordUploadErr(err)
 		return
 	}
 	uploadCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_, _ = p.cfg.BlobStore.Put(uploadCtx, p.cfg.BlobKey, p.file, "")
+	if _, err := p.cfg.BlobStore.Put(uploadCtx, p.cfg.BlobKey, p.file, ""); err != nil {
+		p.recordUploadErr(err)
+	}
+}
+
+func (p *nodeLogPipeline) recordUploadErr(err error) {
+	if err == nil || p.uploadErr != nil {
+		return
+	}
+	p.uploadErr = err
 }
 
 func eventKindLabel(k harnessruntime.EventKind) string {
@@ -1504,6 +1567,11 @@ func (e *RunnerNodeExecutor) ExecuteNode(ctx context.Context, req runner.NodeExe
 	deps, err := e.DepsProvider(ctx, req)
 	if err != nil {
 		return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: err.Error()}, err
+	}
+	// The per-task store (zero-credential mode) always wins so the runner and
+	// artifact.Service never reach for a process-global store.
+	if taskStore, ok := TaskBlobStoreFromContext(ctx); ok {
+		deps.BlobStore = taskStore
 	}
 	if deps.BlobStore == nil {
 		deps.BlobStore = e.BlobStore
@@ -1721,7 +1789,114 @@ func (d *WorkerDaemon) handleCleanupRunInvocation(ctx context.Context, in *commo
 	})
 }
 
-func (d *WorkerDaemon) ensureRunBundleExtracted(ctx context.Context, runID, planBlobKey, expectedSHA string) (extractedBundle, error) {
+// TaskBlobURLMinterFunc is the injected factory signature for per-task URL minting.
+type TaskBlobURLMinterFunc = func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error)
+
+type taskBlobStoreContextKey struct{}
+
+// WithTaskBlobStore attaches the per-task blob store to ctx so the runner deps provider
+// (and artifact.Service) resolve the compute-plane store instead of a global one.
+func WithTaskBlobStore(ctx context.Context, store blob.Store) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, taskBlobStoreContextKey{}, store)
+}
+
+// TaskBlobStoreFromContext returns the per-task blob store attached to ctx, if any.
+func TaskBlobStoreFromContext(ctx context.Context) (blob.Store, bool) {
+	if ctx == nil {
+		return nil, false
+	}
+	store, ok := ctx.Value(taskBlobStoreContextKey{}).(blob.Store)
+	if !ok || store == nil {
+		return nil, false
+	}
+	return store, true
+}
+
+// taskBlobStore resolves the blob store for one task. The global store always wins so
+// explicitly configured compute planes keep the previous behaviour; otherwise a
+// credential-free presigned store is built from the URLs carried by the request plus an
+// optional per-task minter. Only the request-carried keys may be read: an unseeded key is
+// a capability the task never received, so it fails closed with ErrPresignerUnavailable.
+// A nil minter leaves the store read-only: uploads then fail closed instead of silently
+// falling back to ambient credentials.
+func (d *WorkerDaemon) taskBlobStore(
+	ctx context.Context,
+	runID, nodeAddr string,
+	epoch uint64,
+	presignedGet map[string]string,
+) (blob.Store, error) {
+	if d.opts.BlobStore != nil {
+		return d.opts.BlobStore, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	initial := make(map[string]blob.PresignedURL, len(presignedGet))
+	for key, raw := range presignedGet {
+		key = strings.TrimSpace(key)
+		raw = strings.TrimSpace(raw)
+		if key == "" || raw == "" {
+			continue
+		}
+		initial[key] = blob.PresignedURL{URL: raw, Method: http.MethodGet}
+	}
+
+	var minter presigned.URLMinter
+	if d.opts.TaskBlobURLMinter != nil && strings.TrimSpace(runID) != "" && strings.TrimSpace(nodeAddr) != "" {
+		minted, err := d.opts.TaskBlobURLMinter(ctx, runID, nodeAddr, epoch)
+		if err != nil {
+			return nil, fmt.Errorf("daemon: create per-task blob url minter for run %q node %q: %w", runID, nodeAddr, err)
+		}
+		minter = minted
+	}
+
+	if minter == nil && len(initial) == 0 {
+		// Nothing was provisioned for this task: legacy tasks that never configured a
+		// blob store keep running without an archive instead of failing the node.
+		return nil, nil
+	}
+
+	factory := d.opts.NewPresignedStore
+	if factory == nil {
+		factory = func(opts presigned.Options) (blob.Store, error) { return presigned.New(opts) }
+	}
+	// The request-carried URLs are the read capability: their key set is the grant
+	// envelope, so a key the task was never granted fails closed instead of minting
+	// fresh read capability. The minter only refreshes granted reads and signs uploads.
+	readKeys := make(map[string]struct{}, len(initial))
+	for key := range initial {
+		readKeys[key] = struct{}{}
+	}
+	store, err := factory(presigned.Options{
+		Minter:     minter,
+		PutMinter:  minter,
+		InitialGet: initial,
+		ReadKeys:   readKeys,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("daemon: create per-task presigned blob store for run %q: %w", runID, err)
+	}
+	return store, nil
+}
+
+// blobStoreIsWritable reports whether store can upload. Presigned compute-plane stores
+// without a minter are read-only, so archiving must fail closed instead of being dropped.
+func blobStoreIsWritable(store blob.Store) bool {
+	if store == nil {
+		return false
+	}
+	type putCapability interface{ SupportsPut() bool }
+	if capability, ok := store.(putCapability); ok {
+		return capability.SupportsPut()
+	}
+	return true
+}
+
+func (d *WorkerDaemon) ensureRunBundleExtracted(ctx context.Context, taskBlobStore blob.Store, runID, planBlobKey, expectedSHA string) (extractedBundle, error) {
 	key := strings.TrimSpace(planBlobKey)
 	expSHA := strings.TrimSpace(expectedSHA)
 	if key == "" {
@@ -1763,15 +1938,15 @@ func (d *WorkerDaemon) ensureRunBundleExtracted(ctx context.Context, runID, plan
 			return nil, fmt.Errorf("daemon: read bundle marker for run %q: %w", runID, err)
 		}
 
-		if d.opts.BlobStore == nil {
-			return nil, errors.New("daemon: blob_store is required to download plan bundle")
+		if taskBlobStore == nil {
+			return nil, fmt.Errorf("daemon: no blob store available for plan bundle %q (zero-credential mode requires presigned_get_urls)", key)
 		}
 		bundlesRoot := filepath.Join(d.effectiveTempDir(), "bundles")
 		if err := os.MkdirAll(bundlesRoot, 0o755); err != nil {
 			return nil, fmt.Errorf("daemon: create bundles root %q: %w", bundlesRoot, err)
 		}
 
-		rc, _, err := d.opts.BlobStore.Get(extractCtx, key, expSHA)
+		rc, _, err := taskBlobStore.Get(extractCtx, key, expSHA)
 		if err != nil {
 			return nil, fmt.Errorf("daemon: fetch plan %q from blob store: %w", key, err)
 		}
@@ -1965,6 +2140,10 @@ type ExecuteActionRequest struct {
 	ImportsDir   string   `json:"imports_dir,omitempty"`
 	WorkspaceDir string   `json:"workspace_dir,omitempty"`
 	SkillDirs    []string `json:"skill_dirs,omitempty"`
+
+	// PresignedGetURLs maps blob keys to short-lived read URLs so a zero-credential
+	// worker can read artifact bodies (for example github_pr) without global credentials.
+	PresignedGetURLs map[string]string `json:"presigned_get_urls,omitempty"`
 }
 
 // ExecuteActionResponse carries the typed action output plus the 050 hand-off token.
@@ -2100,6 +2279,13 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 		caller = decoded
 	}
 
+	// Zero-credential mode: actions resolve their own presigned store from the request so
+	// the github_pr handler never needs ambient S3 credentials.
+	taskStore, taskStoreErr := d.taskBlobStore(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.PresignedGetURLs)
+	if taskStoreErr != nil {
+		return ExecuteActionResponse{}, scrubError(reqRedactor, taskStoreErr)
+	}
+
 	handlers := []actionruntime.Handler{
 		actionruntime.NewGitPushHandler(d.opts.GitAdapter),
 		actionruntime.NewGitHubPRHandler(actionruntime.GitHubPRHandlerOptions{
@@ -2111,7 +2297,7 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 				}
 				return cred.TokenRef, cred.SSHKeyRef, true
 			},
-			BlobStore:         d.opts.BlobStore,
+			BlobStore:         taskStore,
 			RegisterProtected: d.opts.ActionRegisterProtected,
 			APIBase:           d.opts.ActionGitHubAPIBase,
 			HTTPClient:        d.opts.ActionHTTPClient,

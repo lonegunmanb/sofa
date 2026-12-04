@@ -87,6 +87,16 @@ flowchart TB
 - **Dapr Actor State**：存储所有 Actor 状态机、分支登记账本、检查点元数据、**结构化日记条目**、人工插话与人工决策记录。
 - **`BlobStore` 接口**：存储 `.sofaplan` 归档包、非 Git `artifact` 文件/目录归档包以及按需查阅的原始消息流 JSONL（单机默认落盘到状态目录 `blobs/`；分布式支持 S3 兼容对象存储如 MinIO/S3/OSS 或共享目录）。
 
+### 5.1.1 零凭据计算平面（Zero-Credential Compute Plane）
+- **无全局对象存储凭据**：`sofa worker` 与 Gatekeeper/QC 所在的计算平面**不持有任何 S3 凭据**（不读取 `AWS_*` 环境变量、不读取 `~/.aws`、不使用进程级全局 `BlobStore`）。计算平面只在两种情况下拥有全局存储：操作者显式传入 `--blob-dir` 或 `--s3-bucket`；`sofa server --dev` 进程内嵌的本地执行路径（单机默认仍落盘到 `state/blobs/`）。
+- **按任务构造 `PresignedHTTPBlobStore`**：每个 node / merge / action 任务的请求各自携带 `presigned_get_urls`（键 → 只读 URL）与已铸造的 PUT 能力；`WorkerDaemon` 以这些 URL 为种子，为该任务单独构造一个基于**纯 HTTP** 的 `blob.Store`，任务结束即弃用，不跨任务复用。
+- **请求携带的 URL 即读取授权边界（fail-closed）**：请求中的 `presigned_get_urls` **键集合**是该任务唯一的读授权清单；未出现在清单中的 key 一律在铸造/发起网络请求**之前**返回 `blob.ErrPresignerUnavailable`（错误信息含 `zero-credential mode requires presigned_get_urls`），即使 Worker 已注入按节点签发的铸造器也不得为未授权 key 铸造 URL——铸造器只能刷新**已授权** key 的过期 URL，永远不能扩大授权范围。
+- **GET 只读、PUT 需铸造**：GET/HEAD 直接使用请求携带的 presigned URL（过期或被对象存储拒绝 401/403 时仅重铸一次）；PUT 必须通过 `NodeActor.MintScopedBlobURL` 铸造（受 `epoch` 栅栏与 key 白名单约束）。任何缺失铸造能力的写入**快速失败**并暴露可观测错误，绝不回退到全局凭据或静默丢弃。
+- **读取强制摘要校验**：每次 GET 都端到端校验 SHA-256（对象存储元数据头 `x-amz-meta-sofa-sha256` 与流式计算的摘要），不一致返回 `blob.ErrDigestMismatch`；写入前先在本地（`0600` 临时文件）算好摘要与长度，摘要不符时**不发起任何网络请求**。
+- **计算平面不可删除**：`PresignedHTTPBlobStore.Delete` / `DeletePrefix` 一律返回 `blob.ErrUnsupportedOperation`，工作进程永远无法删除工作区对象。
+- **`--state-dir` 不再隐含 `blobs/`**：`sofa worker --state-dir X` 只创建 `X/tool-cache` 与 `X/worker-tmp`，不再创建 `X/blobs`；仅当显式给出 `--blob-dir` / `--s3-bucket` 时才构建进程级全局存储。
+- **URL 即能力令牌**：presigned URL 会被打码后才会进入日志/错误信息，且永远不会被持久化到 Actor 状态或检查点文件。
+
 ### 5.2 按 Epoch 隔离的检查点分支与恢复协议
 - **防僵尸覆盖（Epoch-Scoped Checkpoint Branch）**：每个执行轮次使用带轮次后缀的独立远端分支（如 `sofa/ckpt/<run_id>/<node_key>/e<epoch>`），且必须**先在 `RunActor` 账本登记成功后再创建推送**（Run 结束或删除时连同所有历史轮次中间分支统一清理，仅保留 `source` 与匹配 `preserve` 的分支）。
 - **二阶段保存**：写日记记录当前 SHA → 若有未提交变更则提交并推送到当前 `e<epoch>` 分支 → 若产生了新 SHA 则在日记追加最终 SHA → 确认远端 `e<epoch>` 分支提交、Dapr 持久日记与 `BlobStore` 中非 Git 文件全部一致后，由 `NodeActor`（校验 `epoch` 未过期）标记该检查点完整。
