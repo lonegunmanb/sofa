@@ -44,8 +44,9 @@
 
 ### 3.2 `<Teleport to="body">`、符号自动补全与行列号报错定位
 
-1. **必须逃逸画布缩放层**：
+1. **必须逃逸画布缩放层与移动端 `100dvh` 键盘适配**：
    - 与 `078a` 全屏终端一致，`NodeDivergeModal.vue` 最外层**必须包裹在 `<Teleport to="body">`** 内，且阻止按键与滚轮事件冒泡到 `DagCanvas.vue`，防止在编辑器内滚轮滚动代码时误缩放底层 DAG 画布！
+   - **窄屏触控适配（`< 768px`）**：弹窗切换为 `width: 100vw; height: 100dvh; border-radius: 0` 全屏模态框（适应移动端软键盘弹出后的真实可视高度），并将桌面端右侧的「可用符号速查栏」自动折叠/重排为编辑器正上方的**单行横向可滑动符号胶囊条**（轻点胶囊即调用 CodeMirror `view.dispatch` 在当前光标处插入 `sandbox.*` / `self.*` 等长标识符，大幅降低手机敲 HCL 代码的输入负担）。
 2. **上下文感知符号补全**：
    - 将 `available_symbols` 中的 `sandboxes`、`harnesses`、`model_providers`、`tools`、`mcp_tools`、`mcp_resources`、`self_attrs` 扁平化为 `Completion[]`（分别标注 `type: 'variable' | 'property' | 'function'` 与分类 `detail`），当用户输入字母或 `.`（如敲 `sandbox.`、`go_tool.`、`self.`）时即时弹出匹配候选项。
 3. **`422` 结构化 `diagnostics` 行列转换**：

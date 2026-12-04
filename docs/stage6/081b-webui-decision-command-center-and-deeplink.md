@@ -43,8 +43,12 @@
 
 ## 3. 保姆级实现细则与防坑约束
 
-1. **窄屏自适应与可访问性**：
-   - 桌面端（`>= 1024px`）采用 `12` 列双栏网格（左 5 列粘性滚动队列 + 右 7 列 `sticky` 拍板舱）；窄屏自动折叠为单列上下排布并在点选队列行时平滑滚动至拍板舱。
+1. **窄屏「队列列表 ⇄ 全屏拍板舱」二级切换（Master-Detail Stack，彻底消灭手机上下长滚！）**：
+   - 桌面端（`>= 1024px`）采用 `12` 列双栏网格（左 5 列粘性滚动队列 + 右 7 列 `sticky` 拍板舱同屏并列）；
+   - **手机与平板竖屏（`< 1024px`，监听 `window.matchMedia('(max-width: 1023px)')`）** 启用轻量二级视图状态 `mobilePane: 'list' | 'detail'`（绝不把 10 行队列和整张表单上下硬拼在同一屏）：
+     - **从导航栏进入裸 `/decisions`（无 `decisionId`）**：初始处于 `'list'` 态，全屏清爽渲染顶部紧凑横向滑动筛选条（`Namespace`、`P0-P2`、`#category` 胶囊均支持 `overflow-x: auto; flex-wrap: nowrap`，隐藏仅桌面端使用的 `J/K` 快捷键提示与长 URL 输入框）+ 高密度待办队列；轻点任意队列行立即切换 `mobilePane = 'detail'` 并滚回顶部；
+     - **从飞书/企微/Slack/Telegram 手机端直接点开分享深链 `/decisions/{card_id}?run=...&node=...`**：**初始直接进入 `mobilePane = 'detail'` 态**！打开链接第一屏 100% 聚焦目标拍板舱（零队列遮挡）；
+     - **`'detail'` 态吸顶移动导航条（`data-testid="mobile-decision-nav"`）**：渲染 `← 返回队列 (N 待办)` 按钮以及 `◀ 上一条` / `下一条 ▶` 快捷翻卡按钮；点击 `Submit & Next` 提交成功后，若仍有下一条待办则原地保持 `'detail'` 态丝滑切入下一张卡连续批阅，若队列清空则自动切回 `'list'` 空状态页！
 2. **路由 `popstate` 与组件卸载清理**：
    - 监听 `currentRoute` 变化：当浏览器前进/后退改变 `decisionId` 时同步切换聚焦卡片或拉取 `pinnedCard`；
    - `onUnmounted` 中务必同时移除键盘 `keydown`（`J`/`K`）监听器、清理 `300ms` WebSocket 防抖定时器并关闭 WebSocket 连接。
@@ -63,5 +67,5 @@
    - **多维漏斗筛选与 `J`/`K` 切卡**：切换 `Namespace` 胶囊、`P0` 胶囊与 `#security` 标签准确过滤队列；触发 `keydown('j')` / `keydown('k')` 切卡并同步地址栏 URL（在 `<textarea>` 聚焦时按 `j` 不误触切卡）；
    - **WebSocket 新 `P0` 涌入不抢焦点不丢草稿**：用户在第 2 张卡输入草稿期间模拟收到 `sofa.run.events` 刷入一张新的置顶 `P0` 卡片，推进 `300ms` 防抖后断言新卡出现在左栏第 1 行，但右侧焦点仍停留在原卡且草稿文本完好无损；
    - **`Submit & Next` 与「跳转至 DAG 节点」**：提交当前第 1 张 `PENDING` 卡后断言自动选中下一张最高优待办；点击「跳转至 DAG 节点」断言导航至 `/runs/{run_id}?node={encodeURIComponent(node_addr)}`；
-   - **已抢答分享深链 `pinnedCard` 只读兜底**：初始导航至 `/decisions/dec-answered?run=run-9&node=worker.a`（默认 `PENDING` 列表不含该卡），断言组件单点调用 `getDecision('dec-answered', { runId: 'run-9', nodeAddr: 'worker.a' })` 并在右舱展示深链归档横幅与已答复结论。
+   - **已抢答分享深链 `pinnedCard` 只读兜底与移动端二级切换**：初始导航至 `/decisions/dec-answered?run=run-9&node=worker.a`（默认 `PENDING` 列表不含该卡），断言组件单点调用 `getDecision('dec-answered', { runId: 'run-9', nodeAddr: 'worker.a' })` 并在右舱展示深链归档横幅与已答复结论；模拟窄屏 `< 1024px` 下进入裸 `/decisions` 默认展示队列列表，点选行或通过 `/decisions/{id}` 深链进入时直接全屏展示拍板舱并可通过 `mobile-decision-nav` 返回队列。
 3. 运行 `npm --prefix web run typecheck`、`npm --prefix web test -- --run` 及 `go run ./scripts/build-webui.go` 全部通过。

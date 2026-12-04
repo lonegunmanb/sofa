@@ -48,14 +48,15 @@
      - 当 `lines.length <= windowSize`（默认 `300`）时，直接渲染全部 `<tr>`（零额外包裹，100% 兼容既有中小规模测试断言）；
      - 当 `lines.length > windowSize` 时，默认仅挂载最新尾部 `visibleCount`（初始 `windowSize = 300`）行 `<tr>`，并在 `<tbody>` 顶部渲染 1 行轻量控制横幅 `<tr><td colspan="3"><button data-testid="log-load-older">显示更早日志（已隐藏前 N 行）</button></td></tr>`（每次点击向前扩容 `500` 行或结合固定行高上下占位 `<tr class="virtual-spacer">` 仅挂载视口附近行），确保即使画布上同时展开 5 张并行卡片且切到其他 `v-show` 标签页，每张卡片常驻 DOM 节点数始终严格有界！
      - 当打开「全屏终端」模态框时，卡片内底层 `<LogTable :active="false" />` 暂停自动滚动测量，避免同一节点双份表格同步重排；
-   - 拖拽列宽时阻止事件冒泡避免误触画布平移；`onUnmounted` 移除 `window` 上的 `pointermove` / `pointerup` 监听。
+     - 拖拽列宽时阻止事件冒泡避免误触画布平移；`onUnmounted` 移除 `window` 上的 `pointermove` / `pointerup` 监听；
+     - **手机窄屏单列紧凑堆叠（`< 640px` 免横向拉表）**：在 `@media (max-width: 639px)` 下隐藏 `.col-resizer` 列宽拖拽手柄与固定列宽限制，将每行 `<tr>` 呈现为紧凑上下双层块（上层单行展示淡色 `Source` + 高亮 `Tool` 徽标，下层 `100%` 满宽自动折行展示 `Message`），彻底消除手机端看日志来回横向拖表格的痛点。
 2. **`NodeInlinePanel.vue` 零冗余扫描、增量日志合并与 `<Teleport to="body">`**：
    - **严禁调用全 Run 扫描的 `listDecisions`（防 `K × N` Actor 风暴）**：依托 `076b` 自包含的 `GET /api/v1/runs/{run_id}/nodes/{node_id}`（`detail.decision_cards` 已完整包含 `worker` 与 `merge` 宿主决策卡，`detail.conversation` 已包含完整看板对话），挂载时**仅并发请求 `getNode` 与 `getNodeLogs(runId, nodeAddr, { tailLines: 500 })`**（若服务端返回 `truncated === true`，在日志顶部提供「加载全量归档日志」按钮按需拉取无截断流），**彻底移除 `listDecisions` 调用**！
    - **增量流式行聚合（禁止逐 Token 从第 0 行全量重算或原地突变响应式字符串）**：使用 `logStream.ts` 的 `createLogStreamAccumulator()` 维护历史基线与已消费的 `props.liveLogs` 游标——未闭合行内部使用普通 `string[]` 数组累积增量文本分片（避免单条长回复数千个 chunk 反复拼接或触发 Vue 响应式 setter 抖动），每次刷出时仅对变动的最后 1 条未闭合行生成新浅拷贝对象（均摊 `O(1)`）；自动贴底滚动通过 `requestAnimationFrame` 合并为每帧最多 1 次（且用户手动上滚脱离底部 `> 32px` 时自动暂停抢滚动条）；
    - **`ArtifactTextPreview.vue` 流式 `200 KB` 先截断后格式化保护**：当 `resp.body?.getReader` 可用时，按 chunk 流式读取累计超过 `MAX_PREVIEW_BYTES`（`200 KiB`）立即调用 `reader.cancel()` 中断后续数十 MB 下载，按 UTF-8 字符边界安全解码，且**仅当 `!truncated`（完整小文件）且为 `.json` 时才执行 `JSON.parse` + `JSON.stringify(..., null, 2)`**（已被截断的残缺大 JSON 直接按纯文本展示，绝不在主线程对几十 MB 原始串跑 `JSON.parse`！）；
    - 维护 `let loadGen = 0`，每次加载前递增，返回时校验 `gen === loadGen`，`onUnmounted` 递增使在途请求失效；
    - 当新增 `kind === 'board_message' || kind === 'human_interjection'` 事件时，以 `150ms` 防抖轻量重拉单节点 `getNode`（**不调 `listDecisions`**）以实时刷出看板新消息；
-   - **重要防坑**：因为外层 `DagCanvas.vue` 世界容器带有 `transform: translate(...) scale(...)`，任何 `position: fixed` 的全屏终端模态框**必须包裹在 `<Teleport to="body">` 内**，否则会错误地被限制在 `456 × 336` 卡片内部。
+   - **重要防坑与手机底部抽屉复用**：因为外层 `DagCanvas.vue` 世界容器带有 `transform: translate(...) scale(...)`，任何 `position: fixed` 的全屏终端模态框**必须包裹在 `<Teleport to="body">` 内**，否则会错误地被限制在 `456 × 336` 卡片内部；同时 `NodeInlinePanel.vue` 根容器宽度使用 `width: 100%` 自适应父容器（无硬编码死像素宽度），使其既可嵌入桌面端 `DagCanvas` 节点卡片内部，也可在 `< 768px` 手机端由 `078b` `RunDetailView.vue` 直接挂载进全宽底部抽屉（顶部 3 个标签按钮支持横向紧凑排布，底部聊天发送栏适配虚拟键盘弹出）。
 
 ---
 

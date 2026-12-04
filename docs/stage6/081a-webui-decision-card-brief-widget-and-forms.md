@@ -47,8 +47,9 @@
    - 票据默认 `5m` 有效，组件记录 `expires_at` 并在到期前 `30s`（仅当 `shouldMountIframe` 仍为真时）静默续签或提供刷新按钮，避免长时间盯盘后重展白屏。
 2. **向后兼容 `060e` 既有测试选择器**：
    - 保持 `060e` 中已约定的全部 `data-testid`（如 `decision-option-custom-${card.card_id}`、`custom-answer-required-${card.card_id}`、`decision-answered-summary-${card.card_id}`、`submit-decision-${card.card_id}`、`feedback-${card.card_id}`）原名不变，确保 `060e` 所有既有单测断言 100% 绿灯。
-3. **草稿双向同步可选钩子**：
-   - 支持可选 `initialDraft` / `@update:draft` 事件（或按 `card.card_id` 稳定保持内部状态），方便 `081b` 分诊台在左右切卡与后台 WebSocket 刷新时完整保留用户未提交的勾选和草稿文本。
+3. **草稿双向同步与移动端触控体验**：
+   - 支持可选 `initialDraft` / `@update:draft` 事件（或按 `card.card_id` 稳定保持内部状态），方便 `081b` 分诊台在左右切卡与后台 WebSocket 刷新时完整保留用户未提交的勾选和草稿文本；
+   - **触屏与窄屏适配（`< 768px`）**：单选/复选选项 `<label>` 保证最小可点触高度 `min-height: 44px`；内嵌概念图沙盒 `iframe` 宽度 `100%` 自适应且窄屏最大高度钳制为 `min(420px, 55dvh)`（保证用户在手机上总有外层页面留白可顺畅上下滑动，不被长 `iframe` 吞没手势）；底部提交动作栏预留 `padding-bottom: env(safe-area-inset-bottom, 0px)` 安全区。
 
 ---
 

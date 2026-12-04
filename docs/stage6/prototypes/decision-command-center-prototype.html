@@ -2,7 +2,7 @@
 <html lang="zh-CN">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>sofa — 作战中心级 Decision 分诊台与自包含简报预览 (Stage 6 v2)</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
@@ -273,6 +273,14 @@
       background: #334155;
       border-radius: 999px;
     }
+
+    @media (max-width: 767px) and (hover: none) {
+      .sofa-input,
+      .sofa-select,
+      .sofa-textarea {
+        font-size: 16px;
+      }
+    }
   </style>
 </head>
 <body class="antialiased selection:bg-sky-500/30 selection:text-sky-200">
@@ -409,7 +417,7 @@
     <!-- Main Split-Pane Command Center: Left Triage Queue (5 cols) + Right Self-Contained Cockpit (7 cols) -->
     <div class="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
       <!-- Left Pane: High-Density Sorted Triage Queue (No Form Wall!) -->
-      <section class="lg:col-span-5 sofa-card p-3 space-y-2.5">
+      <section id="queue-pane" class="lg:col-span-5 sofa-card p-3 space-y-2.5">
         <div class="flex items-center justify-between gap-2 px-1">
           <div class="flex items-center gap-2">
             <h1 class="text-xs font-semibold uppercase tracking-wider text-slate-300 m-0">涌入事件分诊队列 (按爆炸半径排序)</h1>
@@ -594,6 +602,7 @@
     function createInitialState() {
       return {
         route: 'decisions',
+        mobilePane: 'list',
         projectFilter: 'ALL',
         priorityFilter: 'ALL',
         tagFilter: 'ALL',
@@ -1156,6 +1165,7 @@
       }
 
       state.route = 'decisions';
+      state.mobilePane = 'detail';
       state.selectedCardId = target.card_id;
       state.pinnedDeepLinkCardId = target.card_id;
       addSecLog('ok', `[真 O(1) DeepLink] GET /api/v1/decisions/${target.card_id}?run_id=${target.run_id}&node_addr=${encodeURIComponent(target.node_addr)} 单点直达目标 NodeActor，零全节点扇出 (status=${target.status})`);
@@ -1339,6 +1349,7 @@
         state.selectedCardId = nextFiltered[nextIdx].card_id;
         showToast(`✓ 已拍板 ${card.node_addr}，自动切入下一条待办！`, 'ok');
       } else {
+        state.mobilePane = 'list';
         showToast(`✓ 已拍板 ${card.node_addr}！当前筛选队列已全部清空`, 'ok');
       }
 
@@ -1502,11 +1513,13 @@
           if (e.target.closest('.inline-tag-chip')) return;
           state.pinnedDeepLinkCardId = '';
           state.selectedCardId = row.dataset.selectCard;
+          state.mobilePane = 'detail';
           const card = state.cards.find((x) => x.card_id === state.selectedCardId);
           if (card && card.widget_html && card.status === 'PENDING' && state.widgetExpandedByCard[card.card_id] === undefined) {
             state.widgetExpandedByCard[card.card_id] = true;
           }
           renderAll();
+          if (window.innerWidth < 1024) window.scrollTo({ top: 0, behavior: 'smooth' });
         });
       });
 
@@ -2032,7 +2045,16 @@
       const activeCard = ensureValidSelection(filtered);
       renderCompactQueue(filtered, activeCard);
 
+      const queuePane = document.getElementById('queue-pane');
       const cockpit = document.getElementById('cockpit-pane');
+      const showDetailMobile = state.mobilePane === 'detail' && Boolean(activeCard);
+      if (queuePane) {
+        queuePane.classList.toggle('hidden', showDetailMobile);
+        queuePane.classList.toggle('lg:block', showDetailMobile);
+      }
+      cockpit.classList.toggle('hidden', !showDetailMobile);
+      cockpit.classList.toggle('lg:block', !showDetailMobile);
+
       if (!activeCard) {
         cockpit.innerHTML = `
           <div class="sofa-card p-10 text-center space-y-2">
@@ -2044,13 +2066,31 @@
       }
 
       const inFiltered = filtered.some((c) => c.card_id === activeCard.card_id);
+      const curIdx = filtered.findIndex((c) => c.card_id === activeCard.card_id);
+      const mobileNavHTML = `
+        <div class="lg:hidden sofa-card px-3 py-2 mb-2.5 flex items-center justify-between gap-2" data-testid="mobile-decision-nav">
+          <button type="button" id="btn-mobile-back-list" class="sofa-btn text-xs py-1 px-2.5">
+            ← 返回队列 (${filtered.length})
+          </button>
+          <div class="flex items-center gap-1.5">
+            <button type="button" id="btn-mobile-prev" class="sofa-btn text-xs py-1 px-2" ${curIdx <= 0 ? 'disabled' : ''}>◀ 上一条</button>
+            <button type="button" id="btn-mobile-next" class="sofa-btn text-xs py-1 px-2" ${curIdx < 0 || curIdx >= filtered.length - 1 ? 'disabled' : ''}>下一条 ▶</button>
+          </div>
+        </div>
+      `;
       syncDecisionUrlBar(activeCard);
-      cockpit.innerHTML = renderDecisionCardHTML(activeCard, {
-        visible: state.route === 'decisions',
+      cockpit.innerHTML = mobileNavHTML + renderDecisionCardHTML(activeCard, {
+        visible: state.route === 'decisions' && (window.innerWidth >= 1024 || showDetailMobile),
         inTimeline: false,
         outOfFilter: !inFiltered
       });
       bindDecisionCardEvents(cockpit);
+      const backBtn = cockpit.querySelector('#btn-mobile-back-list');
+      if (backBtn) backBtn.addEventListener('click', () => { state.mobilePane = 'list'; state.pinnedDeepLinkCardId = ''; renderAll(); });
+      const prevBtn = cockpit.querySelector('#btn-mobile-prev');
+      if (prevBtn) prevBtn.addEventListener('click', () => { if (curIdx > 0) { state.selectedCardId = filtered[curIdx - 1].card_id; renderAll(); } });
+      const nextBtn = cockpit.querySelector('#btn-mobile-next');
+      if (nextBtn) nextBtn.addEventListener('click', () => { if (curIdx >= 0 && curIdx < filtered.length - 1) { state.selectedCardId = filtered[curIdx + 1].card_id; renderAll(); } });
     }
 
     function renderInspectors() {

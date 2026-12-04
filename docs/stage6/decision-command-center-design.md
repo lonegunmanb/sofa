@@ -230,6 +230,7 @@ type DecisionAnswer struct {
    - 提供 `replaceDecisionUrl(cardId?: string, runId?: string, nodeAddr?: string)` 与 `buildDecisionShareUrl(cardId: string, runId: string, nodeAddr?: string)`，生成 `/decisions/{card_id}?run={run_id}&node={node_addr}`。
 2. **作战中心防打断与 `Submit & Next` 流**：
    - 卡片数组采用 `shallowRef<DecisionCard[]>([])` 存储；
+   - **窄屏二级视图切换（`< 1024px` Master-Detail Stack）**：手机端进入裸 `/decisions` 默认全屏展示紧凑筛选条与队列列表（`mobilePane = 'list'`），点选行或从 IM 手机端打开 `/decisions/{id}?run=&node=` 分享深链时**直接全屏切入拍板舱（`mobilePane = 'detail'`）**，顶部配备 `← 返回队列 (N)` 与 `◀ / ▶` 翻卡条，彻底避免手机先划过 10 行队列才看得到审批表单；
    - WebSocket `300ms` 防抖刷新列表后，若当前 `selectedCardId` 仍在队列中或存在未提交草稿，**严禁重置焦点或覆盖草稿**；
    - 支持键盘 `J` / `K`（焦点不在输入框时）上下切卡；提交拍板成功后自动聚焦下一张最高优 `PENDING` 卡片；
    - 当初始深链指向不在当前过滤列表中的已答复/已失效卡片时，单点调用 `getDecision(decisionId, runId, nodeAddr)` 存入 `pinnedCard` 在右侧拍板舱独立只读回显。

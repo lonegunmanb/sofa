@@ -85,7 +85,8 @@ export interface ForkRunResponse {
 1. **双标签 `v-show` 保活与首屏零额外请求铁律（防首屏抢占后端 I/O）**：
    - 顶部标签切换按钮：`data-testid="drawer-tab-outputs"` 与 `data-testid="drawer-tab-vars"`；
    - **首屏性能红线**：在 `RunDetailView.vue` 中挂载 `RunSideDrawer.vue` 时，默认收起抽屉（或默认激活无需额外网络请求的 **`Run Outputs`** 标签页），**严禁在进入 `/runs/:runId` 首屏 `onMounted` 时无条件立即请求 `GET /api/v1/runs/{run_id}/vars`**！仅当抽屉处于展开态且用户激活了 `Input Variables` 标签页（或在单独挂载 `RunSideDrawer` 组件测试且 `initialTab === 'vars'` 时）才首次调用 `getRunVars(runId)`，并在同一 `runId` 下缓存已加载列表直至用户点击还原/保存，确保打开 `/runs/:runId` 首屏仅发 **1 次** `GET /api/v1/runs/{run_id}`！
-   - 两个面板及抽屉主体使用 `v-show` 控制显隐，使 `Run Outputs` 内的 `Reveal Sensitive` / `Mask Sensitive` 按钮始终存在于 DOM 中，确保 `run-dag-ws.spec.ts` 原有测试无感全绿。
+   - 两个面板及抽屉主体使用 `v-show` 控制显隐，使 `Run Outputs` 内的 `Reveal Sensitive` / `Mask Sensitive` 按钮始终存在于 DOM 中，确保 `run-dag-ws.spec.ts` 原有测试无感全绿；
+   - **窄屏全屏覆盖模式（`< 768px` 防挤压画布）**：桌面端抽屉展开时停靠在工作台右侧（宽 `380px`～`420px`）；在 `@media (max-width: 767px)` 下，展开态切换为 `position: fixed; inset: 0; width: 100vw; height: 100dvh; z-index: 45` 全屏覆盖层（顶部带显眼的 `← 返回画布` 关闭按钮，底部操作栏预留 `padding-bottom: calc(0.75rem + env(safe-area-inset-bottom, 0px))`），绝不将手机竖屏画布挤成一条窄缝。
 2. **四类类型化控件与本地校验**：
    - `kind === 'bool'`：拨动开关按钮（`true` / `false`）；
    - `kind === 'number'`：`<input type="number" step="any" />`，提交前用 `Number(raw)` 校验 `Number.isFinite`，非法数值在抽屉顶部横幅提示而不发脏请求；

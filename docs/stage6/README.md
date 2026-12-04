@@ -47,7 +47,7 @@
     - `POST /api/v1/runs/{run_id}/fork` 基于原包 `bundle/` 与服务端生成的 `fork.auto.sofavars.json` 直接复用 `golden` 原生类型与 `validation` 规则离线重编译派生新 Run（仅继承目标 `Namespace`/`Global` 容器 `Env/Secret`，不拷贝旧 Run 一次性临时 Secret）。
 14. **并行 DAG 无极缩放工作台、URL 节点深链与右侧双标签抽屉（方案 A）**：
     - `RunDetailView` 升级为全宽无极缩放混合变换画布（`DagCanvas.vue`：确定性 Sugiyama 分层防重叠布局与 `buildDagGeometryKey` 几何缓存、`v-memo` 平移缩放零 diff、`> 6` 个已完成 `dynamic_worker` 子切片智能复合收拢、固定 `y + 44px` 防甩动动静分层贝塞尔连线、`18%`–`185%` 光标滚轮缩放、`< 46%` 语义 LOD、**可折叠/可拖动标题栏移位/仅绘节点色块的右下角鹰眼缩略图小窗**、因果追光下 `RUNNING`/`WAITING_HUMAN`/`FAILED` 节点永不暗淡、以及按 `nodeAddr` 隔离的有界窗口日志表与 `O(1)` 增量流三栏终端）；
-    - `router.ts` 双向绑定 `/runs/{run_id}?node={canonical_addr}` 深链平滑居中聚焦；工作台顶栏左侧整合紧凑 `Pause (Planned / Immediate) / Resume / Delete`，右侧配备按需懒加载的 `Input Variables | Run Outputs` 双标签可折叠抽屉（详见 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md)）。
+    - `router.ts` 双向绑定 `/runs/{run_id}?node={canonical_addr}` 深链平滑居中聚焦；工作台顶栏左侧整合紧凑 `Pause (Planned / Immediate) / Resume / Delete`，右侧配备按需懒加载的 `Input Variables | Run Outputs` 双标签可折叠抽屉（详见 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md)）；移动端全链路适配 `viewport-fit=cover`、`100dvh`/`16px` 防自动缩放底座、`RunsView` 表格转卡片、`WorkersView` 触屏两段式分段详情条、`DagCanvas` 双指捏合缩放与窄屏 `78dvh` 底部节点抽屉。
 15. **受管基线防 GC 锚点分支（`sofa/base`）与基于 Terraform HCL Override 的节点分叉演进（`sofa diverge`）**：
     - `rerun`（纯原地重试，不改配置）与 `fork`（改顶层 `variable` 重编译从头跑新 Run）及 `diverge`（复用原 `.sofaplan`，从上游已就绪的指定节点派生自包含新 Run 并叠加节点级 HCL Override）三者职责严格正交；
     - 节点首次锁定 `BaseSHA` 时同步在远端锚定 `sofa/base/<run>/<node>` 分支防外部 `source` rebase 后 Git GC；`diverge` 支持默认从初始 `BaseSHA` 重跑或 `--from-head` 继承节点最新提交，并将非重跑子图中已完成节点的制品、胜出轮次日志与分支指针完整克隆至新 `run_id`（删除原 Run 后新 Run 仍 100% 独立可用）；
