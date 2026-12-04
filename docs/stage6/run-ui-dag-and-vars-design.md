@@ -132,6 +132,11 @@
 * **Terraform Override 规则 + `self.*` 原属性引用**：底层统一接收 HCL 块覆盖（CLI 默认 `merge` 模式且 `qc`/`retry` 按属性合并，Web UI 整块编辑默认 `replace` 模式），在求值上下文提供只读 `self.*`（动态子分片导出遇到 `SensitiveMark` 时以 `self.<attr>` 零明文占位），并锁定 `upstream`、`depends_on`、`for_each`、`terminate_tool_id` 与已声明 `artifact` 契约不可篡改。
 * **Web UI 体验**：在 `NodeInlinePanel.vue` 通过 `<Teleport to="body">` 弹出异步懒加载的 CodeMirror 6（`codemirror-lang-hcl`）编辑器模态框，内置基于 CSS 变量（`--cm-*`）与 `Compartment` 的 `dark / light` 双主题热切换底座、当前模块符号自动补全及 `422` 行列号诊断标红，提交成功后直跳 `/runs/{new_run_id}?node={node_addr}`。
 
+### 4.6 移动端与触屏全链路自适应契约（`Runs` + `DAG` + `Drawers`）
+
+* **全局防缩放与动态视口底座**：`index.html` 开启 `viewport-fit=cover`；窄屏触控设备（`< 768px` 且 `hover: none`）统一强制表单控件 `font-size: 16px` 根除 iOS/IM WebView 自动放大偏移，全屏容器统一采用 `100dvh` + `env(safe-area-inset-bottom)`；`RunsView.vue` 在 `< 768px` 自动将 5 列宽表转为紧凑单列卡片流。
+* **画布多点触控与窄屏底部抽屉解耦**：`DagCanvas.vue` 支持 `touch-action: none` 单指平移 + 双指中点锚定捏合缩放（Pinch-to-Zoom），窄屏默认收起右下角鹰眼小地图；在 `< 768px` 手机端点击节点不再于缩放画布内部撑大卡片，而是弹出 `78dvh` 全宽底部抽屉（Mobile Bottom Sheet）承载 `<NodeInlinePanel>`（配单列紧凑日志流），右侧 `RunSideDrawer` 与 `NodeDivergeModal` 同步切换为 `100vw × 100dvh` 全屏覆盖层（符号速查转为编辑器顶部横向滑动胶囊条）。
+
 ---
 
 ## 5. Stage 6 超小粒度保姆级微切片映射表（`072`–`079b`）

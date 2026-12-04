@@ -17,8 +17,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hashicorp/hcl/v2"
+	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/sofa/internal/harness"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/internal/module"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -564,7 +567,7 @@ func collectBundleEntries(planned *Plan, source ArchiveSource) ([]archiveEntry, 
 		bundleDirs[d] = true
 	}
 
-	activePrefixes := collectActiveModuleRelDirs(planned)
+	activePrefixes := collectDeclaredModuleRelDirs(planned, source.ConfigDir, source.ModulesDir)
 	if len(activePrefixes) > 0 && strings.TrimSpace(source.ModulesDir) != "" {
 		info, statErr := os.Stat(source.ModulesDir)
 		switch {
@@ -618,6 +621,120 @@ func collectActiveModuleRelDirs(planned *Plan) map[string]struct{} {
 	}
 	walk(planned)
 	return active
+}
+
+// isSofaVarsFile reports whether fileName is a local variable-assignment file
+// that must never be packaged into a .sofaplan archive.
+func isSofaVarsFile(fileName string) bool {
+	lower := strings.ToLower(strings.TrimSpace(fileName))
+	return strings.HasSuffix(lower, ".sofavars") || strings.HasSuffix(lower, ".sofavars.json")
+}
+
+// collectDeclaredModuleRelDirs returns the ModulesDir-relative directories that
+// should be bundled: runtime-active modules plus every statically declared module
+// that exists under modulesDir, recursively. This keeps conditionally inactive
+// (e.g. for_each = []) modules available for a later server-side fork while still
+// excluding undeclared orphan cache directories.
+func collectDeclaredModuleRelDirs(planned *Plan, configDir, modulesDir string) map[string]struct{} {
+	active := collectActiveModuleRelDirs(planned)
+	if strings.TrimSpace(configDir) == "" || strings.TrimSpace(modulesDir) == "" {
+		return active
+	}
+	if active == nil {
+		active = make(map[string]struct{})
+	}
+
+	type pendingScan struct {
+		dir        string
+		staticAddr string
+	}
+	// scanned tracks which static module addresses have already been traversed. It is kept
+	// separate from active: active also contains runtime-only prefixes that must still be
+	// scanned for nested declarations, and it is the bundle-prefix set consumed by
+	// matchesActiveModuleDir/matchesActiveModuleFile.
+	scanned := make(map[string]struct{})
+	queue := []pendingScan{{dir: configDir}}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		for _, label := range scanDeclaredModuleLabels(current.dir) {
+			staticAddr := staticModuleAddress(current.staticAddr, label)
+			if _, seen := scanned[staticAddr]; seen {
+				continue
+			}
+			scanned[staticAddr] = struct{}{}
+			candDir, err := module.Directory(modulesDir, staticAddr)
+			if err != nil {
+				continue
+			}
+			info, statErr := os.Stat(candDir)
+			if statErr != nil || !info.IsDir() {
+				continue
+			}
+			relPath, relErr := filepath.Rel(modulesDir, candDir)
+			if relErr != nil {
+				continue
+			}
+			rel := filepath.ToSlash(relPath)
+			if rel == "" || rel == "." {
+				continue
+			}
+			active[rel] = struct{}{}
+			queue = append(queue, pendingScan{dir: candDir, staticAddr: staticAddr})
+		}
+	}
+	return active
+}
+
+// staticModuleAddress builds the canonical module address for a declared label.
+func staticModuleAddress(parentStaticAddr, label string) string {
+	if parentStaticAddr == "" {
+		return "module." + label
+	}
+	return parentStaticAddr + ".module." + label
+}
+
+// scanDeclaredModuleLabels returns the labels of top-level module blocks declared
+// by direct *.sofa.hcl files in dir. Unreadable or unparseable files are skipped.
+func scanDeclaredModuleLabels(dir string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".sofa.hcl") {
+			continue
+		}
+		fileName := filepath.Join(dir, entry.Name())
+		src, readErr := os.ReadFile(fileName)
+		if readErr != nil {
+			continue
+		}
+		file, diagnostics := hclsyntax.ParseConfig(src, fileName, hcl.Pos{Line: 1, Column: 1})
+		if diagnostics.HasErrors() || file == nil {
+			continue
+		}
+		body, ok := file.Body.(*hclsyntax.Body)
+		if !ok {
+			continue
+		}
+		for _, block := range body.Blocks {
+			if block.Type != "module" || len(block.Labels) != 1 {
+				continue
+			}
+			seen[block.Labels[0]] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	labels := make([]string, 0, len(seen))
+	for label := range seen {
+		labels = append(labels, label)
+	}
+	sort.Strings(labels)
+	return labels
 }
 
 func validateArchiveHarnessLocks(planned *Plan, pluginLock *harness.PluginLockFile) error {
@@ -778,7 +895,7 @@ func walkCleanBundleDir(
 			return fmt.Errorf("entry %q is not a regular file", slashRel)
 		}
 		name := d.Name()
-		if name == ".git" || strings.HasSuffix(name, ".sofaplan") || (skipInitializedMarker && name == ".initialized.json") {
+		if name == ".git" || strings.HasSuffix(name, ".sofaplan") || isSofaVarsFile(name) || (skipInitializedMarker && name == ".initialized.json") {
 			return nil
 		}
 		if activePrefixes != nil && !matchesActiveModuleFile(slashRel, activePrefixes) {

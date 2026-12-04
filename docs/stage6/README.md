@@ -1,11 +1,11 @@
 # 阶段六（Stage 6）开发总纲：分布式多维资源、GPU 感知调度、单节点共享长驻容器、算力面零信任隔离与并行 DAG 无极工作台
 
 > **面向开发与 QC Agent 的强制阅读说明**：
-> 阶段六包含 **37 个按序递进的超小粒度单职责微切片（`056`–`081`，含 `056b`、最高优前置切片 `060b`–`060e`、`075b`–`075d`、控制面与 Web UI 高性能底座 `076a`–`076b`、`078a`/`078b`、`079b`）**，所有设计分支已通过 `/grill-me`、分布式零信任安全补充、全链路性能审计及可交互原型验证冻结。**最高优先级调度令：`060b` -> `060c` -> `060d`（节点看板双向对话流与跨机器 `TimelineSeq` 恢复）与可并行独立微切片 `060e`（`DecisionCardItem.vue` 自定义回答）为当前 Stage 6 最高优阻塞修复切片，必须在规划或实施 `061` 及后续任何未完成切片之前最先交付！** 为确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付，全阶段已被精细拆解为每个仅涉及单一包层或单一组件（约 2～6 个文件）的保姆级微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图（`072`–`079b` 同时对照 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md) 与 [prototypes/run-dag-canvas-prototype.html](./prototypes/run-dag-canvas-prototype.html)）**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
+> 阶段六包含 **39 个按序递进的超小粒度单职责微切片（`056`–`081b`，含 `056b`、最高优前置切片 `060b`–`060e`、`075b`–`075d`、控制面与 Web UI 高性能底座 `076a`–`076b`、`078a`/`078b`、`079b`、作战中心级决策平台 `080a`–`081b`）**，所有设计分支已通过 `/grill-me`、分布式零信任安全补充、全链路性能审计及可交互原型验证冻结。**最高优先级调度令：`060b` -> `060c` -> `060d`（节点看板双向对话流与跨机器 `TimelineSeq` 恢复）与可并行独立微切片 `060e`（`DecisionCardItem.vue` 自定义回答）为当前 Stage 6 最高优阻塞修复切片，必须在规划或实施 `061` 及后续任何未完成切片之前最先交付！** 为确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付，全阶段已被精细拆解为每个仅涉及单一包层或单一组件（约 2～6 个文件）的保姆级微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写代码之前，**必须完整阅读本总纲及对应编号的分片蓝图（`072`–`079b` 同时对照 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md) 与 [prototypes/run-dag-canvas-prototype.html](./prototypes/run-dag-canvas-prototype.html)；`080a`–`081b` 同时对照 [decision-command-center-design.md](./decision-command-center-design.md) 与 [prototypes/decision-command-center-prototype.html](./prototypes/decision-command-center-prototype.html)）**，严格按文档给定的包路径、接口签名、许可证隔离边界与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片提前实现后续功能**。
 
 ---
 
-## 1. `/grill-me` 与零信任安全冻结的 16 条核心设计契约
+## 1. `/grill-me` 与零信任安全冻结的 17 条核心设计契约
 
 1. **内建多维资源账本 + 隔离移植 MPL-2.0 `wontonsched`（排除外部 Nomad 与 BUSL 依赖）**：
    - 不引入外部 Nomad 集群，不依赖 BUSL-1.1 许可证的 `hashicorp/nomad`；
@@ -47,7 +47,7 @@
     - `POST /api/v1/runs/{run_id}/fork` 基于原包 `bundle/` 与服务端生成的 `fork.auto.sofavars.json` 直接复用 `golden` 原生类型与 `validation` 规则离线重编译派生新 Run（仅继承目标 `Namespace`/`Global` 容器 `Env/Secret`，不拷贝旧 Run 一次性临时 Secret）。
 14. **并行 DAG 无极缩放工作台、URL 节点深链与右侧双标签抽屉（方案 A）**：
     - `RunDetailView` 升级为全宽无极缩放混合变换画布（`DagCanvas.vue`：确定性 Sugiyama 分层防重叠布局与 `buildDagGeometryKey` 几何缓存、`v-memo` 平移缩放零 diff、`> 6` 个已完成 `dynamic_worker` 子切片智能复合收拢、固定 `y + 44px` 防甩动动静分层贝塞尔连线、`18%`–`185%` 光标滚轮缩放、`< 46%` 语义 LOD、**可折叠/可拖动标题栏移位/仅绘节点色块的右下角鹰眼缩略图小窗**、因果追光下 `RUNNING`/`WAITING_HUMAN`/`FAILED` 节点永不暗淡、以及按 `nodeAddr` 隔离的有界窗口日志表与 `O(1)` 增量流三栏终端）；
-    - `router.ts` 双向绑定 `/runs/{run_id}?node={canonical_addr}` 深链平滑居中聚焦；工作台顶栏左侧整合紧凑 `Pause (Planned / Immediate) / Resume / Delete`，右侧配备按需懒加载的 `Input Variables | Run Outputs` 双标签可折叠抽屉（详见 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md)）。
+    - `router.ts` 双向绑定 `/runs/{run_id}?node={canonical_addr}` 深链平滑居中聚焦；工作台顶栏左侧整合紧凑 `Pause (Planned / Immediate) / Resume / Delete`，右侧配备按需懒加载的 `Input Variables | Run Outputs` 双标签可折叠抽屉（详见 [run-ui-dag-and-vars-design.md](./run-ui-dag-and-vars-design.md)）；移动端全链路适配 `viewport-fit=cover`、`100dvh`/`16px` 防自动缩放底座、`RunsView` 表格转卡片、`WorkersView` 触屏两段式分段详情条、`DagCanvas` 双指捏合缩放与窄屏 `78dvh` 底部节点抽屉。
 15. **受管基线防 GC 锚点分支（`sofa/base`）与基于 Terraform HCL Override 的节点分叉演进（`sofa diverge`）**：
     - `rerun`（纯原地重试，不改配置）与 `fork`（改顶层 `variable` 重编译从头跑新 Run）及 `diverge`（复用原 `.sofaplan`，从上游已就绪的指定节点派生自包含新 Run 并叠加节点级 HCL Override）三者职责严格正交；
     - 节点首次锁定 `BaseSHA` 时同步在远端锚定 `sofa/base/<run>/<node>` 分支防外部 `source` rebase 后 Git GC；`diverge` 支持默认从初始 `BaseSHA` 重跑或 `--from-head` 继承节点最新提交，并将非重跑子图中已完成节点的制品、胜出轮次日志与分支指针完整克隆至新 `run_id`（删除原 Run 后新 Run 仍 100% 独立可用）；
@@ -56,10 +56,14 @@
     - 双轨职责解耦：`sofa_checkpoint` 专注代码/制品快照与技术进度摘要；新增非阻塞宿主协议工具 `sofa_post_message` 与人类留言、`request_decision` / `pause_for_human` 问答合并为 `NodeActor` 上共享单调 `TimelineSeq` 的持久化**看板对话流（`Conversation`）**，且 `GateController` 对未回复的人类留言物理拦截 `sofa_complete_work`（强制有问必答）；
     - 跨机器/新 Epoch 恢复时按 `TimelineSeq` 严格穿插渲染历史 Checkpoint 与看板对话（标明恢复工作区水位线，首轮合一投递，彻底消除孤立 Pre-turn 与重复重发原始 `Prompt` 的缺陷），并将生效轮次看板对话只读共享给 QC 审计会话；
     - `WAITING_HUMAN`（非 `trap`）与 `FAILED` 节点收到人类留言时自动递增 `Epoch` 定向唤醒（满血恢复单轮 QC/Gatekeeper/Tool 配额并保留 `QCLedger`，仅唤醒目标节点并将 Run 切回 `RUNNING`）；`Rerun` 修复丢弃 `reason` 缺陷并支持可选 `--clear-chat` / `clear_conversation`；`GET .../logs` 默认按序拼接 `1..CurrentEpoch` 已归档日志避免切换瞬间 `404`，在现有 `NodeInspectorDrawer.vue` 立即落地看板聊天流，并在 `DecisionCardItem.vue` 为非 `trap` 决策卡提供 `Other (Custom answer)` 自定义回答单选项与已答复回显（`060e`）。
+17. **作战中心级人工决策平台（Decision Command Center，`080a`–`081b`）**：
+    - `sofa_request_decision` 强制要求必填 `context`（触发事实）、受控 5 值 `category` 枚举（宿主 `trap` 固定注入 `release-gate`）与规范化 `tags`（`<= 3`），通过 `DecisionRequest.Scrub` 全字段接入 `068` 脱敏；`NodeActor` 将最高 `256 KiB` 的 `WidgetHTML` 卸载至 `BlobStore`（零 Actor 状态膨胀）并自动注入不含原始 `Prompt` 的客观 `DecisionContextSnapshot`，支持多题多选 `Answers` 与 `<human_decision_response>` 围栏唤醒；
+    - 控制面结合 `DependsOn` 与 `ParentDynamicAddr` 动态分片汇聚边客观计算 `P0 / P1 / P2` 爆炸半径，提供真 `O(1)` 独立分享寻址 `GET /api/v1/decisions/{id}?run=&node=` 以及携带 `ArtifactPreviewCSP`（`connect-src 'none'`）+ `Origin-Agent-Cluster: ?1` 的短效 HMAC 票据 `/widget` 零外联端点；
+    - `DecisionsView.vue` 重构为「顶部项目/级别/受控标签漏斗 + 左栏 `shallowRef` 紧凑分诊队列（WebSocket 新 `P0` 入列不抢焦点、不丢草稿）+ 右栏单焦点自包含拍板舱（全页最多 `1` 个节流沙盒 `iframe`、`J/K` 切卡、`Submit & Next`、复制决策链接与跳转 DAG 节点）」，并对已抢答/已失效外部分享深链提供 `pinnedCard` 只读归档兜底（详见 [decision-command-center-design.md](./decision-command-center-design.md)）。
 
 ---
 
-## 2. 阶段六微切片索引（`056`–`081`）
+## 2. 阶段六微切片索引（`056`–`081b`）
 
 | 编号 | 设计文档 | 核心交付物（单切片严格控制在 4～6 个核心文件） | 前置依赖 |
 | :--- | :--- | :--- | :--- |
@@ -100,5 +104,7 @@
 | **078b** | [078b-webui-run-workspace-and-active-beacons.md](./078b-webui-run-workspace-and-active-beacons.md) | `App.vue`/`DecisionsView.vue` 话题过滤重连与路由懒加载、`RunDetailView.vue` `shallowRef`/微任务无拷贝分桶与方案 A 工作台 | `076b`, `077`, `078a` |
 | **079** | [079-webui-vars-outputs-drawer-and-fork-flow.md](./079-webui-vars-outputs-drawer-and-fork-flow.md) | `RunSideDrawer.vue` 右侧按需懒加载 `Input Variables \| Run Outputs` 双标签抽屉、零线索遮盖与一键 `fork` 闭环 | `075`, `078b` |
 | **079b** | [079b-webui-node-diverge-hcl-editor-modal.md](./079b-webui-node-diverge-hcl-editor-modal.md) | `NodeDivergeModal.vue` 懒加载 CodeMirror 6（`codemirror-lang-hcl` + CSS 变量 `dark/light` 主题层 + 自动补全 + `422` 标红）与血缘徽标 | `075d`, `078a`, `078b`, `079` |
-| **080** | [080-decision-card-widget-html-and-structured-questions.md](./080-decision-card-widget-html-and-structured-questions.md) | `sofa_request_decision` 与 `DecisionCard` 新增内联 HTML 概念图 `widget_html` 及多选/多题表单后端协议 | `060c` |
-| **081** | [081-decision-card-widget-html-and-structured-questions-webui.md](./081-decision-card-widget-html-and-structured-questions-webui.md) | `DecisionCardItem.vue` 按需挂载/隐藏休眠零凭证沙盒概念图渲染与多选复选框/多题分组提交控件 | `060e`, `080` |
+| **080a** | [080a-decision-protocol-tags-context-and-snapshot.md](./080a-decision-protocol-tags-context-and-snapshot.md) | `sofa_request_decision` 受控 `category`/`tags`/必填 `context`/全字段 `068` 脱敏、`WidgetHTML` Blob 卸载、客观微快照与多题围栏唤醒 | `060c`, `068` |
+| **080b** | [080b-server-decision-blast-radius-and-deeplink-api.md](./080b-server-decision-blast-radius-and-deeplink-api.md) | 修复 `/respond` 透传 `answers`、含 `ParentDynamicAddr` 的 `P0/P1/P2` 爆炸半径定级、真 `O(1)` 单卡深链查询与 HMAC 票据 `ArtifactPreviewCSP` `/widget` 端点 | `076a`, `076b`, `080a` |
+| **081a** | [081a-webui-decision-card-brief-widget-and-forms.md](./081a-webui-decision-card-brief-widget-and-forms.md) | `DecisionCardItem.vue` 现场简报、票据零外联按需/休眠沙盒 `iframe`（含 resize 节流与越权拦截）、多选多题表单、`option_hints` 与快车道 | `060e`, `080b` |
+| **081b** | [081b-webui-decision-command-center-and-deeplink.md](./081b-webui-decision-command-center-and-deeplink.md) | `router.ts` `/decisions/{id}?run=&node=` 深链与 `DecisionsView.vue` 左队列右单舱作战分诊台（防抢焦点、`J/K`、`Submit & Next`、`pinnedCard` 兜底） | `076`, `078b`, `081a` |

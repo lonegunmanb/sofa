@@ -16,6 +16,7 @@ import (
 
 	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/sofa/internal/harness"
+	"github.com/lonegunmanb/sofa/internal/module"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/stretchr/testify/assert"
@@ -1130,6 +1131,219 @@ func TestSaveArchiveExcludesOrphanedModulesAndOverwritesExistingArchive(t *testi
 	activeBytes, err := os.ReadFile(filepath.Join(loadedActive.ModulesDir, "active", "main.sofa.hcl"))
 	require.NoError(t, err)
 	assert.Equal(t, "# active\n", string(activeBytes))
+}
+
+func TestSaveArchiveExcludesSofaVarsFilesFromConfigAndModules(t *testing.T) {
+	t.Parallel()
+
+	configDir := t.TempDir()
+	modulesDir := t.TempDir()
+
+	// Declare a module so its initialized tree is packaged; this makes the
+	// module-side sofaVars filter meaningful instead of trivially orphaned.
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "main.sofa.hcl"), []byte(`
+module "active" {
+  source = "./modules/active"
+}
+`), 0o600))
+
+	activeDir, err := module.Directory(modulesDir, "module.active")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(activeDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(activeDir, "main.sofa.hcl"), []byte("# active\n"), 0o600))
+
+	sofaVarsFiles := []string{
+		filepath.Join(configDir, "sofa.sofavars"),
+		filepath.Join(configDir, "sofa.sofavars.json"),
+		filepath.Join(configDir, "prod.auto.sofavars"),
+		filepath.Join(configDir, "secrets.auto.sofavars.json"),
+		filepath.Join(configDir, "custom.sofavars"),
+		filepath.Join(configDir, "UPPER.SofaVars"),
+		filepath.Join(configDir, "sub", "leak.auto.sofavars"),
+		filepath.Join(activeDir, "leak.auto.sofavars"),
+	}
+	for _, file := range sofaVarsFiles {
+		require.NoError(t, os.MkdirAll(filepath.Dir(file), 0o700))
+		require.NoError(t, os.WriteFile(file, []byte("SECRET=1\n"), 0o600))
+	}
+
+	planned, err := plan.New(plan.Args{
+		Directory:  configDir,
+		BundlePath: "config",
+		Nodes: []plan.NodeSpec{
+			{Address: "source.repo", Kind: "source", Config: cty.EmptyObjectVal},
+		},
+	})
+	require.NoError(t, err)
+
+	archivePath := filepath.Join(t.TempDir(), "workflow.sofaplan")
+	require.NoError(t, plan.SaveArchive(archivePath, planned, plan.ArchiveSource{
+		ConfigDir:  configDir,
+		ModulesDir: modulesDir,
+	}))
+
+	// The raw ZIP entry list must never contain a sofaVars file at all.
+	reader, err := zip.OpenReader(archivePath)
+	require.NoError(t, err)
+	for _, f := range reader.File {
+		assert.Falsef(t, isSofaVarsName(f.Name), "archive entry %q must not be packaged", f.Name)
+	}
+	require.NoError(t, reader.Close())
+
+	loaded, err := plan.LoadArchive(archivePath, t.TempDir(), plan.LoadArchiveOptions{})
+	require.NoError(t, err)
+
+	mainBytes, err := os.ReadFile(filepath.Join(loaded.ConfigDir, "main.sofa.hcl"))
+	require.NoError(t, err)
+	assert.Contains(t, string(mainBytes), `module "active"`)
+	_, err = os.Stat(filepath.Join(loaded.ModulesDir, "active", "main.sofa.hcl"))
+	require.NoError(t, err)
+
+	// Nothing in the extracted tree may end with .sofavars / .sofavars.json.
+	require.NoError(t, filepath.WalkDir(loaded.ExtractDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		assert.Falsef(t, isSofaVarsName(d.Name()), "extracted file %q must not exist", path)
+		return nil
+	}))
+}
+
+func TestSaveArchiveBundlesConditionalInactiveDeclaredModulesWhileExcludingOrphans(t *testing.T) {
+	t.Parallel()
+
+	configDir := t.TempDir()
+	modulesDir := t.TempDir()
+
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "main.sofa.hcl"), []byte(`
+module "inactive_feature" {
+  source   = "./modules/inactive_feature"
+  for_each = toset([])
+}
+`), 0o600))
+
+	inactiveDir, err := module.Directory(modulesDir, "module.inactive_feature")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(inactiveDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(inactiveDir, "main.sofa.hcl"), []byte(`
+module "nested" {
+  source = "./nested"
+}
+`), 0o600))
+
+	nestedDir, err := module.Directory(modulesDir, "module.inactive_feature.module.nested")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(nestedDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(nestedDir, "main.sofa.hcl"), []byte("# nested\n"), 0o600))
+
+	require.NoError(t, os.MkdirAll(filepath.Join(modulesDir, "orphan"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(modulesDir, "orphan", "stale.txt"), []byte("stale"), 0o600))
+
+	// The plan has no module.inactive_feature instance: for_each evaluated to zero.
+	planned, err := plan.New(plan.Args{
+		Directory:  configDir,
+		BundlePath: "config",
+		Nodes: []plan.NodeSpec{
+			{Address: "source.repo", Kind: "source", Config: cty.EmptyObjectVal},
+		},
+	})
+	require.NoError(t, err)
+
+	archivePath := filepath.Join(t.TempDir(), "workflow.sofaplan")
+	require.NoError(t, plan.SaveArchive(archivePath, planned, plan.ArchiveSource{
+		ConfigDir:  configDir,
+		ModulesDir: modulesDir,
+	}))
+	loaded, err := plan.LoadArchive(archivePath, t.TempDir(), plan.LoadArchiveOptions{})
+	require.NoError(t, err)
+
+	inactiveBytes, err := os.ReadFile(filepath.Join(loaded.ModulesDir, "inactive_feature", "main.sofa.hcl"))
+	require.NoError(t, err)
+	assert.Contains(t, string(inactiveBytes), `module "nested"`)
+
+	nestedBytes, err := os.ReadFile(filepath.Join(loaded.ModulesDir, "inactive_feature", "nested", "main.sofa.hcl"))
+	require.NoError(t, err)
+	assert.Equal(t, "# nested\n", string(nestedBytes))
+
+	_, err = os.Stat(filepath.Join(loaded.ModulesDir, "orphan", "stale.txt"))
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestSaveArchiveBundlesNestedDeclaredModulesUnderActiveParent(t *testing.T) {
+	t.Parallel()
+
+	configDir := t.TempDir()
+	modulesDir := t.TempDir()
+
+	require.NoError(t, os.WriteFile(filepath.Join(configDir, "main.sofa.hcl"), []byte(`
+module "parent" {
+  source = "./modules/parent"
+}
+`), 0o600))
+
+	parentDir, err := module.Directory(modulesDir, "module.parent")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(parentDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(parentDir, "main.sofa.hcl"), []byte(`
+module "nested" {
+  source   = "./nested"
+  for_each = toset([])
+}
+`), 0o600))
+
+	nestedDir, err := module.Directory(modulesDir, "module.parent.module.nested")
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(nestedDir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(nestedDir, "main.sofa.hcl"), []byte("# nested\n"), 0o600))
+
+	// The parent module is runtime-active (it appears in the Plan), while its nested
+	// declared child evaluated to zero instances and therefore has no Plan node.
+	parentPlan, err := plan.New(plan.Args{
+		Directory:  parentDir,
+		BundlePath: "modules/parent",
+	})
+	require.NoError(t, err)
+	planned, err := plan.New(plan.Args{
+		Directory:  configDir,
+		BundlePath: "config",
+		Nodes: []plan.NodeSpec{
+			{
+				Address: "module.parent",
+				Kind:    "module",
+				Config:  cty.ObjectVal(map[string]cty.Value{"source": cty.StringVal("./modules/parent")}),
+				Module: &plan.ModuleSpec{
+					Plan:       parentPlan,
+					Source:     "./modules/parent",
+					BundlePath: "modules/parent",
+				},
+			},
+		},
+	})
+	require.NoError(t, err)
+
+	archivePath := filepath.Join(t.TempDir(), "workflow.sofaplan")
+	require.NoError(t, plan.SaveArchive(archivePath, planned, plan.ArchiveSource{
+		ConfigDir:  configDir,
+		ModulesDir: modulesDir,
+	}))
+	loaded, err := plan.LoadArchive(archivePath, t.TempDir(), plan.LoadArchiveOptions{})
+	require.NoError(t, err)
+
+	parentBytes, err := os.ReadFile(filepath.Join(loaded.ModulesDir, "parent", "main.sofa.hcl"))
+	require.NoError(t, err)
+	assert.Contains(t, string(parentBytes), `module "nested"`)
+
+	nestedBytes, err := os.ReadFile(filepath.Join(loaded.ModulesDir, "parent", "nested", "main.sofa.hcl"))
+	require.NoError(t, err)
+	assert.Equal(t, "# nested\n", string(nestedBytes))
+}
+
+func isSofaVarsName(name string) bool {
+	lower := strings.ToLower(strings.TrimSpace(name))
+	return strings.HasSuffix(lower, ".sofavars") || strings.HasSuffix(lower, ".sofavars.json")
 }
 
 type zipEntry struct {

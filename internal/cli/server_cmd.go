@@ -150,6 +150,7 @@ func newServerCommand(opts Options) *cobra.Command {
 			if resolvedGRPCPort == "" {
 				resolvedGRPCPort = envOrDefault(lookup, "DAPR_GRPC_PORT", "")
 			}
+			resolvedDaprAPIToken := envOrDefault(lookup, "DAPR_API_TOKEN", "")
 
 			return runDistributedServer(ctx, command, opts, distributedServerConfig{
 				PublicAddr:   resolvedPublic,
@@ -157,6 +158,7 @@ func newServerCommand(opts Options) *cobra.Command {
 				APIToken:     resolvedToken,
 				AppAPIToken:  resolvedAppToken,
 				DaprGRPCPort: resolvedGRPCPort,
+				DaprAPIToken: resolvedDaprAPIToken,
 				StateDir:     stateDir,
 				PluginDir:    pluginDir,
 				RuntimeBin:   runtimeBin,
@@ -442,6 +444,7 @@ type distributedServerConfig struct {
 	APIToken     string
 	AppAPIToken  string
 	DaprGRPCPort string
+	DaprAPIToken string
 	StateDir     string
 	PluginDir    string
 	RuntimeBin   string
@@ -468,6 +471,12 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	if err != nil {
 		return fmt.Errorf("initialize BlobStore: %w", err)
 	}
+
+	// dapr/go-sdk's actor container activation calls the parameterless dapr.NewClient(),
+	// which only reads the process environment, so the resolved sidecar endpoint and token
+	// must be exported before the internal callback service starts.
+	restoreDaprEnv := setProcessEnv(daprProcessEnvOverrides(cfg.DaprGRPCPort, cfg.DaprAPIToken))
+	defer restoreDaprEnv()
 
 	daprClient, err := connectExternalDaprClient(cfg.DaprGRPCPort)
 	if err != nil {
@@ -646,9 +655,10 @@ func connectExternalDaprClient(grpcPort string) (daprclient.Client, error) {
 
 // setProcessEnv sets process-level environment variables and returns a restore
 // function that reverts each key to its original presence and value.
-// Used by dev mode so dapr/go-sdk's internal actor container activation
-// (which calls dapr.NewClient()) dials the actual ephemeral daprd gRPC port
-// instead of blocking for 5s per actor on the default 127.0.0.1:50001.
+// Used by `sofa server --dev`, distributed `sofa server`, and `sofa worker` so
+// dapr/go-sdk's internal actor container activation (which calls dapr.NewClient())
+// dials the actual daprd gRPC port instead of blocking for 5s per actor on the
+// default 127.0.0.1:50001.
 func setProcessEnv(overrides map[string]string) func() {
 	type prevVal struct {
 		val string
@@ -672,6 +682,20 @@ func setProcessEnv(overrides map[string]string) func() {
 			}
 		}
 	}
+}
+
+// daprProcessEnvOverrides builds the non-blank environment overrides that make
+// dapr/go-sdk's parameterless client dial the resolved external sidecar. Blank values are
+// omitted so an ambient setting is never clobbered with an empty string.
+func daprProcessEnvOverrides(grpcPort, apiToken string) map[string]string {
+	overrides := make(map[string]string, 2)
+	if p := strings.TrimSpace(grpcPort); p != "" {
+		overrides["DAPR_GRPC_PORT"] = p
+	}
+	if t := strings.TrimSpace(apiToken); t != "" {
+		overrides["DAPR_API_TOKEN"] = t
+	}
+	return overrides
 }
 
 type daprControlPlaneAdapter struct {

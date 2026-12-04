@@ -79,7 +79,12 @@ Two runtime hard guards are added on top:
    never be signalled.
 9. **Container QC tamper text** (frozen):
    `worker runner: qc workspace tampered during read-only QC round <n>: <root label>: <relative path>`,
-   where the label is `workspace`, `artifacts` or `imports` and a missing root reports `.`.
+   where the label is `artifacts` or `imports` and a missing root reports `.`.
+   The fatal comparison is scoped to the measurement roots: workspace mutations are **never**
+   fatal and are restored deterministically on the host instead (pre-round QC boundary commit,
+   then `git reset --hard <preQCHead>` + `git clean -fd`, with one `session_warning` listing the
+   reverted paths). Workspace handling is superseded by
+   `specs/issue-15-container-qc-workspace-restore/spec.md`, which owns its contracts C1-C7.
    The same guard covers the QC negotiation round, because it executes in the same writable
    container: a rejected negotiation must neither pass the node directly nor persist its
    rulings.
@@ -127,20 +132,21 @@ so a leaked test daemon cannot keep port `19500` busy or keep writing to `/works
 
 ### User Story 3 - Container QC cannot tamper with the published state (Priority: P1)
 
-As an operator, I want the host-side snapshot comparison to fail the node as soon as a
-container-mode gatekeeper or QC session writes to `/workspace`, `/.sofa/artifacts` or
-`/.sofa/imports`, because those host directories are mounted writable into the shared
-container.
+As an operator, I want the host-side comparison to fail the node as soon as a container-mode
+gatekeeper or QC session writes to the artifact or import directory, because those host
+directories are mounted writable into the shared container and the verdict reads them, while a
+workspace write is rolled back to the pre-round state so legitimate build and test caches can
+never kill a healthy node.
 
 **Acceptance Scenarios**:
 
-1. **Given** a gatekeeper that creates `tampered.txt` in `/workspace`, **When** the
-   gatekeeper returns, **Then** the node fails with
-   `worker runner: qc workspace tampered during read-only QC round 1: workspace: tampered.txt`.
+1. **Given** a gatekeeper that creates `tampered.txt` in `/workspace`, **When** the gatekeeper
+   returns, **Then** the node is not failed: the host restores the workspace to the pre-round
+   QC boundary commit and one `session_warning` lists the reverted paths.
 2. **Given** a QC session that modifies `/.sofa/artifacts/report.json`, **When** the QC round
    ends, **Then** the node fails with the same frozen text naming the artifacts root.
-3. **Given** an unchanged workspace, **When** the rounds complete, **Then** no tamper error
-   is reported.
+3. **Given** an unchanged workspace, **When** the rounds complete, **Then** no tamper error and
+   no restore warning is reported.
 
 ### User Story 4 - Host runtime behaviour is untouched (Priority: P2)
 
@@ -160,8 +166,11 @@ As an operator using `runtime = "host"`, my QC isolation must not change.
 2. Work, Gatekeeper and QC never run concurrently; each round is serialized by `exec`.
 3. Role separation is enforced by mounts only: `work` and `qc` never share a harness dir,
    skills dir, tools dir or session store.
-4. Tamper baselines cover exactly `<workWorkspaceDir>`, `<artifactsDir>`, `<importsDir>`,
-   in that deterministic order, deduplicated.
+4. Container QC tamper baselines cover exactly `<artifactsDir>`, `<importsDir>`, in that
+   deterministic order, deduplicated. `<workWorkspaceDir>` is anchored by a pre-round QC
+   boundary commit and restored on the host instead of being compared, so ignored caches
+   survive while tracked edits and untracked source files are reverted (host-runtime QC keeps
+   its `<workspaceDir>`, `<artifactsDir>`, `<importsDir>` baseline unchanged).
 5. A missing online container never turns a successful node into a failure at teardown.
 
 ## Failure and Recovery Cases
@@ -173,5 +182,7 @@ As an operator using `runtime = "host"`, my QC isolation must not change.
 | Work session launch fails inside the node container | Node fails; deferred stop still removes the container and sidecar |
 | Cancellation / stall timeout | Deferred stop runs under a fresh `context.Background()` timeout |
 | `ReapProcesses` fails | Warning event emitted; the node result is not rewritten, because the container is destroyed at epoch end |
-| Gatekeeper/QC writes to a guarded root | Node fails with the frozen tamper text before the verdict or artifacts are published |
+| Gatekeeper/QC writes to the workspace | Host restores the workspace to the pre-round QC boundary commit (`git reset --hard <preQCHead>` + `git clean -fd`, never `-x`) and emits one `session_warning` with the reverted paths; the node keeps its normal verdict |
+| Gatekeeper/QC writes to the artifacts or imports root | Node fails with the frozen tamper text before the verdict or artifacts are published |
+| QC boundary commit or workspace restore fails | Warning event emitted; the node is never failed by the restore |
 | `StopNodeContainer` on an absent container | Treated as success (idempotent) |

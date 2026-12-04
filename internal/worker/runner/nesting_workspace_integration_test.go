@@ -681,9 +681,10 @@ func TestWorkerRunnerNestingHandoffRejectionRevertsBothTreesIntegration(t *testi
 // nested container epoch: the shared node container has exactly one workspace mount, so QC audits the
 // epoch workspace in place. QC therefore sees the full BaseSHA..HEAD history of the trusted repo (no
 // shallow file, no alternates) instead of a per-round clone, and any write it attempts through the
-// mount is caught by the container QC tamper guard and fails the node.
+// mount is rolled back by the host-side restore instead of failing the node.
 func TestWorkerRunnerNestingQCRoundAuditsSharedWorkspaceIntegration(t *testing.T) {
 	var workDir string
+	var warnings []string
 	h := newNestingIntegrationHarness(t, nestingIntegrationOptions{
 		workScript: func(cfg harnessruntime.SessionConfig, launch runner.SessionLaunchRequest, h *nestingIntegrationHarness) {
 			workDir = launch.MountLayout.HostWorkspaceDir
@@ -719,8 +720,8 @@ func TestWorkerRunnerNestingQCRoundAuditsSharedWorkspaceIntegration(t *testing.T
 			h.checkTrue(countErr == nil && count != "1",
 				"the audited workspace must keep full history past the base commit, got %q (%v)", count, countErr)
 
-			// A write during the read-only QC window is rejected by the tamper guard, so it can never
-			// reach the trusted repo or the published commit either.
+			// A write during the read-only QC window is rolled back by the host restore, so it can
+			// never reach the trusted repo or the published commit either.
 			h.writeFile(filepath.Join(qcDir, "allowed", "qc_note.txt"), "qc\n")
 			_, leakErr := os.Stat(filepath.Join(trustedDir, "allowed", "qc_note.txt"))
 			h.checkTrue(os.IsNotExist(leakErr), "QC writes must never reach the trusted repo, %v", leakErr)
@@ -728,12 +729,23 @@ func TestWorkerRunnerNestingQCRoundAuditsSharedWorkspaceIntegration(t *testing.T
 			h.callTool(cfg, session.ToolSofaQCSubmitVerdict, map[string]any{"decision": "pass", "summary": "ok"})
 		},
 	})
+	h.request.OnEvent = func(ev harnessruntime.Event) {
+		if ev.Kind == harnessruntime.EventSessionWarning {
+			warnings = append(warnings, ev.ErrorMessage)
+		}
+	}
 
 	outcome, err := h.run()
+	require.NoError(t, err)
 	h.requireNoProblems(t)
-	require.Error(t, err, "a QC write must fail the node instead of passing the round")
-	assert.Contains(t, err.Error(), "worker runner: qc workspace tampered during read-only QC round 1: workspace: allowed/qc_note.txt")
-	assert.Equal(t, runner.StatusFailed, outcome.Status)
+	require.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
+
+	// The host restore reverted the QC write before the verdict was published.
+	_, restoredErr := os.Stat(filepath.Join(workDir, "allowed", "qc_note.txt"))
+	require.True(t, os.IsNotExist(restoredErr), "the QC write must be reverted from the audited workspace, got %v", restoredErr)
+	assert.Equal(t, []string{
+		"worker runner: container qc round 1 restored workspace changes: allowed/qc_note.txt",
+	}, warnings)
 
 	// The published branch never carries the QC write.
 	show := exec.Command("git", "--git-dir="+h.bareDir, "show", outcome.WorkBranch+":allowed/qc_note.txt")

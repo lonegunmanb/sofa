@@ -73,6 +73,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 			if resolvedGRPCPort == "" {
 				resolvedGRPCPort = envOrDefault(lookup, "DAPR_GRPC_PORT", "")
 			}
+			resolvedDaprAPIToken := envOrDefault(lookup, "DAPR_API_TOKEN", "")
 
 			toolCacheDir := ""
 			resolvedTempDir := strings.TrimSpace(tempDir)
@@ -105,6 +106,11 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				_, _ = fmt.Fprintln(command.OutOrStdout(),
 					"sofa worker: zero-credential mode — per-task presigned blob stores (pass --blob-dir or --s3-bucket to configure a global store)")
 			}
+
+			// dapr/go-sdk's internal client factory only reads the process environment,
+			// so export the resolved sidecar endpoint/token for the worker's lifetime.
+			restoreDaprEnv := setProcessEnv(daprProcessEnvOverrides(resolvedGRPCPort, resolvedDaprAPIToken))
+			defer restoreDaprEnv()
 
 			daprClient, err := connectExternalDaprClient(resolvedGRPCPort)
 			if err != nil {

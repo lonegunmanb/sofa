@@ -185,31 +185,37 @@ func TestBuildRunArgsMatrixAndGuards(t *testing.T) {
 	// Verify base flags & zero secret env vars.
 	assert.Equal(t, "run", args[0])
 	assert.Contains(t, args, "--rm")
-	// Detached containers run the keeper script as PID 1, so --init must be omitted.
-	assert.NotContains(t, args, "--init", "detached container must not insert catatonit at PID 1")
+	// Only the shared node container runs its keeper as PID 1 (see SharedNodeContainer); any other
+	// detached session container, such as this detached agent harness, still needs --init to reap
+	// orphans.
+	assert.Contains(t, args, "--init", "detached non-shared sessions must still reap orphans")
 	assert.Contains(t, args, "-d")
 
-	// Foreground sessions keep --init for zombie reaping.
+	sharedArgs, sharedErr := runtime.BuildRunArgs(runtime.SessionMountLayout{
+		Sandbox:             cfg,
+		HostOS:              "windows",
+		ContainerName:       "sofa-node-1",
+		Detached:            true,
+		SharedNodeContainer: true,
+		PublishPluginPort:   true,
+		ForAgentSession:     true,
+		WorkingDir:          ".",
+		Args:                []string{"-c", "sleep", "infinity"},
+		HostWorkspaceDir:    ws,
+	})
+	require.NoError(t, sharedErr)
+	assert.NotContains(t, sharedArgs, "--init", "the shared node container must run its keeper as PID 1")
+
+	// Non-detached (foreground) sessions still request --init so PID 1 reaps orphans.
 	fgArgs, fgErr := runtime.BuildRunArgs(runtime.SessionMountLayout{
 		Sandbox:          cfg,
-		HostOS:           "windows",
+		HostOS:           "linux",
+		ContainerName:    "sofa-foreground-1",
 		ForAgentSession:  true,
-		Entrypoint:       "/.sofa/harness/sofa-harness-copilot",
-		WorkingDir:       ".",
-		Args:             []string{"--stdio"},
 		HostWorkspaceDir: ws,
-		WritablePaths:    []string{"docs/spec.md", "internal/**"},
-		BundleDir:        bundleDir,
-		SkillsDir:        skillsDir,
-		ImportsDir:       importsDir,
-		ArtifactsDir:     artifactsDir,
-		ToolsDir:         toolsDir,
-		HarnessDir:       harnessDir,
-		SessionStoreDir:  sessionStoreDir,
-		PluginSocketDir:  pluginSockDir,
 	})
 	require.NoError(t, fgErr)
-	assert.Contains(t, fgArgs, "--init", "foreground sessions must keep --init")
+	assert.Contains(t, fgArgs, "--init")
 
 	envVars := collectFlagValues(args, "-e")
 	assert.Equal(t, []string{
@@ -1656,6 +1662,69 @@ func TestPodmanEngineExecGatekeeperRunsInExistingContainer(t *testing.T) {
 	assert.Equal(t, 3, failure.ExitCode)
 	assert.Equal(t, "boom", failure.Stdout)
 	assert.Equal(t, "bad", failure.Stderr)
+}
+
+// TestPodmanEngineExecGatekeeperIgnoresWorkspaceWrites pins QC-003: a gatekeeper that execs into the
+// shared epoch container and only writes the workspace must keep its own exit-code verdict. The
+// engine never consults or restores the epoch worktree, so the write consumes no rework budget and no
+// Git adapter is required at all.
+func TestPodmanEngineExecGatekeeperIgnoresWorkspaceWrites(t *testing.T) {
+	t.Parallel()
+
+	ws := newFakeGitDir(t)
+	cachePath := filepath.Join(ws, "web", "node_modules", ".vite", "vitest", "results.json")
+	scratchPath := filepath.Join(ws, "qc_scratch.go")
+	runner := &scriptedCmdRunner{
+		handler: func(_ context.Context, _ string, _ []string, _ io.Reader) (string, string, int, error) {
+			require.NoError(t, os.MkdirAll(filepath.Dir(cachePath), 0o755))
+			require.NoError(t, os.WriteFile(cachePath, []byte("{}"), 0o644))
+			require.NoError(t, os.WriteFile(scratchPath, []byte("package scratch\n"), 0o644))
+			return "", "", 0, nil
+		},
+	}
+	engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+
+	failure, err := engine.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
+		Sandbox:               sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostWorkspaceDir:      ws,
+		HostOS:                "linux",
+		ExistingContainerName: "sofa-node-1-abcdef",
+	}, []workerspec.GatekeeperConfig{{
+		Name:             "unit",
+		Command:          []string{"sh", "-c", "true"},
+		Timeout:          "30s",
+		ExpectExitCode:   0,
+		RequireCleanTree: true,
+	}})
+	require.NoError(t, err)
+	require.Nil(t, failure, "a workspace-only write must never be a container gatekeeper failure")
+	require.Len(t, runner.recorded, 1, "the gatekeeper must run exactly once")
+	assert.FileExists(t, scratchPath, "the runner, not the engine, owns the epoch workspace restore")
+	require.FileExists(t, cachePath, "the engine must never clean the epoch workspace")
+
+	// Exit-code failures still fail, because only the workspace policy moved to the runner.
+	runner2 := &scriptedCmdRunner{
+		handler: func(_ context.Context, _ string, _ []string, _ io.Reader) (string, string, int, error) {
+			return "", "exit 2", 2, nil
+		},
+	}
+	engine2 := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner2})
+	failure, err = engine2.RunGatekeepers(context.Background(), runtime.GatekeeperRunSpec{
+		Sandbox:               sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+		HostWorkspaceDir:      ws,
+		HostOS:                "linux",
+		ExistingContainerName: "sofa-node-1-abcdef",
+	}, []workerspec.GatekeeperConfig{{
+		Name:             "unit",
+		Command:          []string{"sh", "-c", "false"},
+		Timeout:          "30s",
+		ExpectExitCode:   0,
+		RequireCleanTree: true,
+	}})
+	require.NoError(t, err)
+	require.NotNil(t, failure)
+	assert.Equal(t, 2, failure.ExitCode)
+	assert.Empty(t, failure.DirtyFiles)
 }
 
 // TestPodmanEngineStartNodeContainerRollsBackStartedContainer pins QC-001: once `run` has created
