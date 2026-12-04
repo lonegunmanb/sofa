@@ -631,8 +631,12 @@ type GetRunStateResp struct {
 	ErrorCode    string                         `json:"error_code,omitempty"`
 }
 
-// ListDecisionsReq queries all human DecisionCards across a Run's nodes.
-type ListDecisionsReq struct{}
+// ListDecisionsReq queries human DecisionCards across a Run's nodes. When NodeAddr is set the
+// response is scoped to the RunActor-owned trap cards parked for that host only, so a caller never
+// has to enumerate every node of the run to find one node's pending gate.
+type ListDecisionsReq struct {
+	NodeAddr string `json:"node_addr,omitempty"`
+}
 
 // ListDecisionsResp returns DecisionCards collected across Run nodes.
 type ListDecisionsResp struct {

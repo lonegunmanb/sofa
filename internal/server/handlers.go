@@ -46,6 +46,9 @@ import (
 const (
 	defaultMaxUploadBytes int64 = 256 << 20
 	sensitiveMaskLiteral        = "<sensitive>"
+	// tailWindowInitialCapacity caps the pre-read allocation of a newest-lines window, so an
+	// arbitrarily large `tail_lines` cannot allocate (or overflow) before records are read.
+	tailWindowInitialCapacity = 64
 )
 
 // Backend defines the Control Plane Actor boundary used by HTTP handlers.
@@ -58,6 +61,7 @@ type Backend interface {
 	DeleteRun(ctx context.Context, runID string) (*run.DeleteRunResp, error)
 	RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error)
 	ListDecisions(ctx context.Context, runID string) (*run.ListDecisionsResp, error)
+	ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr string) (*run.ListDecisionsResp, error)
 	GetNodeState(ctx context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error)
 	EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error)
 	SubmitDecision(ctx context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error)
@@ -183,6 +187,21 @@ func (b *daprBackend) ListDecisions(ctx context.Context, runID string) (*run.Lis
 	return rc.ListDecisions(ctx, &run.ListDecisionsReq{})
 }
 
+// ListNodeTrapDecisions reads the RunActor-owned trap cards parked for one host. Merge hosts and
+// closed-PR workers keep their gates on the RunActor rather than a NodeActor, and the scoped
+// request skips the run-wide worker fan-out.
+func (b *daprBackend) ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr string) (*run.ListDecisionsResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	return rc.ListDecisions(ctx, &run.ListDecisionsReq{NodeAddr: nodeAddr})
+}
+
 func (b *daprBackend) GetNodeState(ctx context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error) {
 	c, err := b.client()
 	if err != nil {
@@ -204,7 +223,11 @@ func (b *daprBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr s
 	if err != nil {
 		return nil, err
 	}
-	return stub.EnqueueInterjection(ctx, req)
+	resp, err := stub.EnqueueInterjection(ctx, req)
+	if err != nil {
+		return resp, translateNodeError(err)
+	}
+	return resp, nil
 }
 
 func (b *daprBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error) {
@@ -300,13 +323,27 @@ func translateConfigError(err error) error {
 	}
 }
 
+// translateNodeError restores the sentinel identity that the actor transport drops. A Dapr gRPC
+// call only preserves the error message, so errors.Is alone cannot classify a remote refusal.
 func translateNodeError(err error) error {
 	if err == nil {
 		return nil
 	}
 	msg := err.Error()
-	if errors.Is(err, node.ErrInvalidDecision) || strings.Contains(msg, node.ErrInvalidDecision.Error()) {
-		return fmt.Errorf("%w: %s", node.ErrInvalidDecision, msg)
+	for _, sentinel := range []error{node.ErrInvalidDecision, node.ErrInvalidState, node.ErrInvalidInput} {
+		if errors.Is(err, sentinel) {
+			return err
+		}
+		if !strings.Contains(msg, sentinel.Error()) {
+			continue
+		}
+		// The remote message already carries the sentinel text; re-prefixing it would duplicate
+		// the reason in the REST error body.
+		detail := strings.TrimSpace(strings.TrimPrefix(msg, sentinel.Error()+": "))
+		if detail == "" {
+			detail = msg
+		}
+		return fmt.Errorf("%w: %s", sentinel, detail)
 	}
 	return err
 }
@@ -974,6 +1011,9 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		canonical = nodeAddr
 	}
 	reveal := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("reveal_sensitive")), "true")
+	// `projection=board` is the conversation-refresh view: it carries the actor-owned chat state
+	// only, so it never opens the current epoch's log archive.
+	boardOnly := strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("projection")), "board")
 	summary := sum
 	if len(sum.AfterSteps) > 0 {
 		sanitized := *sum
@@ -1011,7 +1051,7 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 			detail.Outcome = ns.Outcome
 			detail.WorkerSession = sessionDetailFromSummary(ns.WorkerSession)
 			detail.QCSession = sessionDetailFromSummary(ns.QCSession)
-			if digest := s.readSessionRuntime(r.Context(), runID, canonical, detail.CurrentEpoch); digest != nil {
+			if digest := s.sessionRuntimeDigest(r.Context(), runID, canonical, detail.CurrentEpoch, boardOnly); digest != nil {
 				detail.ActivePhase = SessionPhase(digest.activePhase)
 				applySessionRuntime(detail.WorkerSession, "worker", digest)
 				applySessionRuntime(detail.QCSession, "qc", digest)
@@ -1022,7 +1062,67 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// RunActor-owned trap gates (merge hosts, closed-PR workers) are parked on the run, so they are
+	// projected into the node view here; the lookup is scoped to this node and never scans the run.
+	detail.DecisionCards = mergeDecisionCards(
+		detail.DecisionCards,
+		s.runOwnedTrapCards(r.Context(), runID, canonical),
+	)
+
 	writeJSON(w, http.StatusOK, detail)
+}
+
+// runOwnedTrapCards returns the RunActor-owned trap cards parked for one host. Failures are
+// swallowed: the node projection must still render when the run trap view is unavailable.
+// sessionRuntimeDigest skips the archive read entirely for the board-only projection.
+func (s *Server) sessionRuntimeDigest(ctx context.Context, runID, nodeAddr string, epoch uint64, skip bool) *runtimeDigest {
+	if skip {
+		return nil
+	}
+	return s.readSessionRuntime(ctx, runID, nodeAddr, epoch)
+}
+
+// pendingRunOwnedTrap reports the pending RunActor-owned trap gate of one host, if any.
+func (s *Server) pendingRunOwnedTrap(ctx context.Context, runID, nodeAddr string) (node.DecisionCard, bool) {
+	for _, card := range s.runOwnedTrapCards(ctx, runID, nodeAddr) {
+		if card.Status != node.DecisionStatusPending {
+			continue
+		}
+		if card.Kind != node.DecisionKindTrapHuman && card.Kind != node.DecisionKindTrapPRClosed {
+			continue
+		}
+		return card, true
+	}
+	return node.DecisionCard{}, false
+}
+
+func (s *Server) runOwnedTrapCards(ctx context.Context, runID, nodeAddr string) []node.DecisionCard {
+	resp, err := s.cfg.Backend.ListNodeTrapDecisions(ctx, runID, nodeAddr)
+	if err != nil || resp == nil {
+		return nil
+	}
+	return resp.Decisions
+}
+
+// mergeDecisionCards unions two card projections by CardID, keeping the first occurrence.
+func mergeDecisionCards(existing, extra []node.DecisionCard) []node.DecisionCard {
+	if len(extra) == 0 {
+		return existing
+	}
+	seen := make(map[string]struct{}, len(existing)+len(extra))
+	out := make([]node.DecisionCard, 0, len(existing)+len(extra))
+	for _, card := range existing {
+		seen[card.CardID] = struct{}{}
+		out = append(out, card)
+	}
+	for _, card := range extra {
+		if _, dup := seen[card.CardID]; dup {
+			continue
+		}
+		seen[card.CardID] = struct{}{}
+		out = append(out, card)
+	}
+	return out
 }
 
 // normalizeNDJSONShard appends a trailing newline when a shard does not end with one, so
@@ -1037,37 +1137,66 @@ func normalizeNDJSONShard(shard []byte) []byte {
 	return out
 }
 
-// concatNDJSONShards merges chronological shards. When tailLines > 0 only the newest
-// tailLines NDJSON records are emitted and truncated reports whether older records were dropped.
-func concatNDJSONShards(shards [][]byte, tailLines int) (body []byte, truncated bool) {
-	if tailLines <= 0 {
-		var buf bytes.Buffer
-		for _, shard := range shards {
-			buf.Write(normalizeNDJSONShard(shard))
-		}
-		return buf.Bytes(), false
-	}
+// splitNDJSONLines splits a shard into its records. It reuses normalizeNDJSONShard so a shard
+// that lacks a trailing newline can never merge its last record with the next shard's first.
+func splitNDJSONLines(shard []byte) []string {
 	var lines []string
-	for _, shard := range shards {
-		for _, line := range strings.Split(string(normalizeNDJSONShard(shard)), "\n") {
-			if line == "" {
-				continue
-			}
-			lines = append(lines, line)
+	for _, line := range strings.Split(string(normalizeNDJSONShard(shard)), "\n") {
+		if line == "" {
+			continue
 		}
+		lines = append(lines, line)
 	}
-	if len(lines) > tailLines {
-		lines = lines[len(lines)-tailLines:]
-		truncated = true
+	return lines
+}
+
+// ndjsonShardWriter streams shards to the client while keeping one record per line across
+// shard boundaries, without buffering more than a single copy chunk.
+type ndjsonShardWriter struct {
+	w        io.Writer
+	lastByte byte
+	wrote    bool
+}
+
+func (n *ndjsonShardWriter) Write(p []byte) (int, error) {
+	written, err := n.w.Write(p)
+	if written > 0 {
+		n.lastByte = p[written-1]
+		n.wrote = true
 	}
-	if len(lines) == 0 {
-		return nil, false
+	return written, err
+}
+
+// beginShard terminates a previous shard that did not end with a newline.
+func (n *ndjsonShardWriter) beginShard() error {
+	if !n.wrote || n.lastByte == '\n' {
+		return nil
 	}
-	return []byte(strings.Join(lines, "\n") + "\n"), truncated
+	if _, err := n.w.Write([]byte("\n")); err != nil {
+		return err
+	}
+	n.lastByte = '\n'
+	return nil
+}
+
+func (n *ndjsonShardWriter) finish() error {
+	if !n.wrote || n.lastByte == '\n' {
+		return nil
+	}
+	_, err := n.w.Write([]byte("\n"))
+	return err
+}
+
+func (s *Server) openNodeLogShard(ctx context.Context, runID, nodeAddr string, epoch uint64) (io.ReadCloser, error) {
+	rc, _, err := s.cfg.BlobStore.Get(ctx, daemon.NodeLogBlobKey(runID, nodeAddr, epoch), "")
+	if err != nil {
+		return nil, err
+	}
+	return rc, nil
 }
 
 func (s *Server) readNodeLogShard(ctx context.Context, runID, nodeAddr string, epoch uint64) ([]byte, error) {
-	rc, _, err := s.cfg.BlobStore.Get(ctx, daemon.NodeLogBlobKey(runID, nodeAddr, epoch), "")
+	rc, err := s.openNodeLogShard(ctx, runID, nodeAddr, epoch)
 	if err != nil {
 		return nil, err
 	}
@@ -1075,12 +1204,16 @@ func (s *Server) readNodeLogShard(ctx context.Context, runID, nodeAddr string, e
 	return io.ReadAll(rc)
 }
 
-func writeNodeLogs(w http.ResponseWriter, body []byte, truncated bool) {
+func writeNodeLogHeaders(w http.ResponseWriter, truncated bool) {
 	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if truncated {
 		w.Header().Set("X-Sofa-Logs-Truncated", "true")
 	}
+}
+
+func writeNodeLogs(w http.ResponseWriter, body []byte, truncated bool) {
+	writeNodeLogHeaders(w, truncated)
 	w.WriteHeader(http.StatusOK)
 	if len(body) > 0 {
 		_, _ = w.Write(body)
@@ -1138,9 +1271,14 @@ func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	tailLines := 0
-	if rawTail := strings.TrimSpace(r.URL.Query().Get("tail_lines")); rawTail != "" {
+	// A *supplied* tail_lines is validated even when its value is empty: an empty or
+	// whitespace-only window is an invalid request, not an omitted parameter.
+	if q := r.URL.Query(); q.Has("tail_lines") {
+		rawTail := strings.TrimSpace(q.Get("tail_lines"))
 		parsed, parseErr := strconv.Atoi(rawTail)
-		if parseErr != nil || parsed < 0 {
+		// tail_lines scopes the response to a strictly positive newest-lines window; zero would
+		// silently select the unwindowed path, so it is rejected like any other invalid value.
+		if parseErr != nil || parsed <= 0 {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid tail_lines %q", rawTail))
 			return
 		}
@@ -1148,47 +1286,137 @@ func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Seamless cross-epoch view: unarchived shards are skipped, never surfaced as 404.
-	var shards [][]byte
-	truncatedEarly := false
 	if tailLines > 0 {
-		collected := 0
-		for epoch := int64(currentEpoch); epoch >= 1; epoch-- {
-			body, readErr := s.readNodeLogShard(r.Context(), runID, canonical, uint64(epoch))
-			if readErr != nil {
-				if errors.Is(readErr, blob.ErrNotFound) {
-					continue
-				}
-				writeJSONError(w, http.StatusInternalServerError, readErr.Error())
-				return
+		s.writeNodeLogTail(r.Context(), w, runID, canonical, currentEpoch, tailLines)
+		return
+	}
+	s.streamNodeLogs(r.Context(), w, runID, canonical, currentEpoch)
+}
+
+// streamNodeLogs delivers the seamless cross-epoch NDJSON view shard by shard in ascending epoch
+// order so that the first record reaches the client without buffering the whole history.
+func (s *Server) streamNodeLogs(ctx context.Context, w http.ResponseWriter, runID, nodeAddr string, currentEpoch uint64) {
+	stream := &ndjsonShardWriter{w: w}
+	headersSent := false
+	buf := make([]byte, 32*1024)
+	for epoch := uint64(1); epoch <= currentEpoch; epoch++ {
+		rc, openErr := s.openNodeLogShard(ctx, runID, nodeAddr, epoch)
+		if openErr != nil {
+			if errors.Is(openErr, blob.ErrNotFound) {
+				continue
 			}
-			shards = append(shards, body)
-			collected += bytes.Count(normalizeNDJSONShard(body), []byte("\n"))
-			if collected >= tailLines {
-				// Older epochs remain unread, so the window is a truncation even when the
-				// newest shards happen to hold exactly tailLines records.
-				truncatedEarly = epoch > 1
-				break
+			if !headersSent {
+				writeJSONError(w, http.StatusInternalServerError, openErr.Error())
 			}
+			// Once the 200 and the first records are on the wire the status is already
+			// committed; stop rather than emit a second, invalid response.
+			return
 		}
-		for i, j := 0, len(shards)-1; i < j; i, j = i+1, j-1 {
-			shards[i], shards[j] = shards[j], shards[i]
+		if !headersSent {
+			writeNodeLogHeaders(w, false)
+			w.WriteHeader(http.StatusOK)
+			headersSent = true
 		}
-	} else {
-		for epoch := uint64(1); epoch <= currentEpoch; epoch++ {
-			body, readErr := s.readNodeLogShard(r.Context(), runID, canonical, epoch)
-			if readErr != nil {
-				if errors.Is(readErr, blob.ErrNotFound) {
-					continue
-				}
-				writeJSONError(w, http.StatusInternalServerError, readErr.Error())
-				return
+		if beginErr := stream.beginShard(); beginErr != nil {
+			_ = rc.Close()
+			return
+		}
+		_, copyErr := io.CopyBuffer(stream, rc, buf)
+		_ = rc.Close()
+		if copyErr != nil {
+			return
+		}
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
+	if !headersSent {
+		writeNodeLogHeaders(w, false)
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	_ = stream.finish()
+}
+
+// writeNodeLogTail emits the newest tailLines records. Shards are read newest-first and only the
+// window is retained, so memory is bounded by the records that actually exist rather than by the
+// archive size. The initial capacity is deliberately capped: `tail_lines` accepts any positive
+// value, and sizing the window from the request would allocate (or panic) before a single record
+// is read.
+func (s *Server) writeNodeLogTail(ctx context.Context, w http.ResponseWriter, runID, nodeAddr string, currentEpoch uint64, tailLines int) {
+	initialCapacity := tailLines
+	if initialCapacity > tailWindowInitialCapacity {
+		initialCapacity = tailWindowInitialCapacity
+	}
+	window := make([]string, 0, initialCapacity)
+	readRecords := 0
+	var newestReadEpoch uint64
+	stoppedEarly := false
+
+	for epoch := currentEpoch; epoch >= 1; epoch-- {
+		shard, readErr := s.readNodeLogShard(ctx, runID, nodeAddr, epoch)
+		if readErr != nil {
+			if errors.Is(readErr, blob.ErrNotFound) {
+				continue
 			}
-			shards = append(shards, body)
+			writeJSONError(w, http.StatusInternalServerError, readErr.Error())
+			return
+		}
+		newestReadEpoch = epoch
+		shardLines := splitNDJSONLines(shard)
+		readRecords += len(shardLines)
+		window = append(shardLines, window...)
+		if len(window) > tailLines {
+			window = window[len(window)-tailLines:]
+		}
+		if len(window) >= tailLines {
+			// Older epochs can only hold older records, so they need not be read at all.
+			stoppedEarly = epoch > 1
+			break
 		}
 	}
 
-	body, truncated := concatNDJSONShards(shards, tailLines)
-	writeNodeLogs(w, body, truncated || truncatedEarly)
+	// Truncation is reported only when records really were dropped: either a read shard
+	// contained more records than the window holds, or an older shard still holds records.
+	truncated := readRecords > len(window)
+	if !truncated && stoppedEarly {
+		truncated = s.hasNodeLogRecordsBefore(ctx, runID, nodeAddr, newestReadEpoch)
+	}
+
+	var body []byte
+	if len(window) > 0 {
+		body = []byte(strings.Join(window, "\n") + "\n")
+	}
+	writeNodeLogs(w, body, truncated)
+}
+
+// hasNodeLogRecordsBefore reports whether any archived shard strictly older than newestEpoch still
+// holds records. Metadata is enough when it is readable; when it is not, the shard itself is read so
+// truncation is only ever reported for a record that really exists.
+func (s *Server) hasNodeLogRecordsBefore(ctx context.Context, runID, nodeAddr string, newestEpoch uint64) bool {
+	for epoch := newestEpoch; epoch > 1; epoch-- {
+		older := epoch - 1
+		meta, statErr := s.cfg.BlobStore.Stat(ctx, daemon.NodeLogBlobKey(runID, nodeAddr, older))
+		if statErr == nil {
+			if meta.SizeBytes > 0 {
+				return true
+			}
+			continue
+		}
+		if errors.Is(statErr, blob.ErrNotFound) {
+			continue
+		}
+		// Metadata is unavailable, so an unarchived shard would otherwise be indistinguishable from
+		// an unreadable one. Read it: the header may only be set for omitted records.
+		shard, readErr := s.readNodeLogShard(ctx, runID, nodeAddr, older)
+		if readErr != nil {
+			continue
+		}
+		if len(splitNDJSONLines(shard)) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleRerunNode(w http.ResponseWriter, r *http.Request) {
@@ -1216,16 +1444,23 @@ func (s *Server) handleRerunNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
+// matchesSentinel reports whether err carries sentinel, tolerating transports (Dapr gRPC) that
+// preserve only the message text of a remote Go error.
+func matchesSentinel(err error, msg string, sentinel error) bool {
+	return errors.Is(err, sentinel) || strings.Contains(msg, sentinel.Error())
+}
+
 // decodeBoardMessageError maps the NodeActor wake-matrix refusals onto REST contracts:
 // missing run/node is 404, and a fail-closed state/decision refusal is 409 Conflict.
 func decodeBoardMessageError(w http.ResponseWriter, err error) {
+	msg := err.Error()
 	switch {
-	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
+	case matchesSentinel(err, msg, run.ErrRunNotFound), matchesSentinel(err, msg, run.ErrNodeNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
-	case errors.Is(err, node.ErrInvalidState),
-		errors.Is(err, node.ErrInvalidDecision),
-		errors.Is(err, node.ErrInvalidInput),
-		errors.Is(err, run.ErrRunConflict):
+	case matchesSentinel(err, msg, node.ErrInvalidState),
+		matchesSentinel(err, msg, node.ErrInvalidDecision),
+		matchesSentinel(err, msg, node.ErrInvalidInput),
+		matchesSentinel(err, msg, run.ErrRunConflict):
 		writeJSONError(w, http.StatusConflict, err.Error())
 	default:
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -1252,11 +1487,22 @@ func (s *Server) handleListBoardMessages(w http.ResponseWriter, r *http.Request)
 	}
 	ns, err := s.cfg.Backend.GetNodeState(r.Context(), runID, canonical)
 	if err != nil {
-		decodeBoardMessageError(w, err)
+		if matchesSentinel(err, err.Error(), run.ErrNodeNotFound) {
+			writeJSONError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		// The node exists in the run summary but its actor state is unreachable: the board
+		// projection cannot be rendered right now, which is a retryable 503 rather than a 500.
+		writeJSONError(w, http.StatusServiceUnavailable, fmt.Sprintf("node state unavailable: %v", err))
 		return
 	}
+	// conversation is a required array; a nil slice would serialize as JSON null.
+	conversation := ns.Conversation
+	if conversation == nil {
+		conversation = []session.ConversationEntry{}
+	}
 	writeJSON(w, http.StatusOK, BoardConversationResponse{
-		Conversation:               ns.Conversation,
+		Conversation:               conversation,
 		PendingUnrepliedHumanCount: ns.PendingUnrepliedHumanCount,
 	})
 }
@@ -1289,7 +1535,21 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 	// RunPaused is derived server-side from RunState.ManualPaused; the client can never spoof it.
 	req.RunPaused = runState.ManualPaused
 
-	resp, err := s.cfg.Backend.EnqueueInterjection(r.Context(), runID, sum.CanonicalAddress, &req)
+	canonical := sum.CanonicalAddress
+	if canonical == "" {
+		canonical = nodeAddr
+	}
+	// A RunActor-owned trap gate (merge host, closed-PR worker) has no NodeActor card list, so the
+	// node actor would happily queue the message. Refuse here instead: the gate must be answered
+	// through the decision API before the node may be woken.
+	if card, ok := s.pendingRunOwnedTrap(r.Context(), runID, canonical); ok {
+		writeJSONError(w, http.StatusConflict, fmt.Sprintf(
+			"%s: node %s has a pending %s trap decision %s that must be answered before posting a board message",
+			node.ErrInvalidDecision.Error(), canonical, card.Kind, card.CardID))
+		return
+	}
+
+	resp, err := s.cfg.Backend.EnqueueInterjection(r.Context(), runID, canonical, &req)
 	if err != nil {
 		decodeBoardMessageError(w, err)
 		return

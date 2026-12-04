@@ -288,6 +288,15 @@ func newInterjectCommand(opts Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			// Whether this request woke the node is reported by the node actor itself, so no
+			// client-side snapshot comparison can ever disagree with what really happened.
+			type nodeProjection struct {
+				Status       node.NodeStatus `json:"status"`
+				CurrentEpoch uint64          `json:"current_epoch"`
+				ManualPaused bool            `json:"manual_paused"`
+			}
+			projectionPath := fmt.Sprintf("/api/v1/runs/%s/nodes/%s", url.PathEscape(args[0]), url.PathEscape(args[1]))
+
 			var resp node.EnqueueInterjectionResp
 			if err := client.doJSON(
 				command.Context(),
@@ -301,33 +310,19 @@ func newInterjectCommand(opts Options) *cobra.Command {
 			); err != nil {
 				return err
 			}
-			// The enqueue response only carries FIFO queue state, so the node projection is
-			// re-read to surface the authoritative wake outcome (status/epoch/auto_resumed).
-			// This read is best-effort: a server that does not expose the projection must not
-			// turn a successful enqueue into a CLI failure.
-			var detail struct {
-				Status       node.NodeStatus `json:"status"`
-				CurrentEpoch uint64          `json:"current_epoch"`
-				ManualPaused bool            `json:"manual_paused"`
-			}
+
+			var detail nodeProjection
 			status := node.NodeStatus("")
 			epoch := resp.Epoch
-			autoResumed := false
 			projected := false
-			if err := client.doJSON(
-				command.Context(),
-				http.MethodGet,
-				fmt.Sprintf("/api/v1/runs/%s/nodes/%s", url.PathEscape(args[0]), url.PathEscape(args[1])),
-				nil,
-				&detail,
-			); err == nil {
+			if err := client.doJSON(command.Context(), http.MethodGet, projectionPath, nil, &detail); err == nil {
 				projected = true
 				status = detail.Status
 				if detail.CurrentEpoch > 0 {
 					epoch = detail.CurrentEpoch
 				}
-				autoResumed = detail.Status == node.StatusQueuedSlot && !detail.ManualPaused
 			}
+			autoResumed := resp.AutoResumed
 			if projected {
 				_, _ = fmt.Fprintf(
 					command.OutOrStdout(),

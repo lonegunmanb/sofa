@@ -4480,8 +4480,10 @@ func (a *RunActor) GetRunState(ctx context.Context, _ *GetRunStateReq) (*GetRunS
 	}, nil
 }
 
-// ListDecisions collects DecisionCards across all Run worker nodes.
-func (a *RunActor) ListDecisions(ctx context.Context, _ *ListDecisionsReq) (*ListDecisionsResp, error) {
+// ListDecisions collects DecisionCards across all Run worker nodes. A request scoped to one
+// NodeAddr returns only the RunActor-owned trap cards parked for that host and skips the worker
+// fan-out entirely: the caller already holds that node's inline cards.
+func (a *RunActor) ListDecisions(ctx context.Context, req *ListDecisionsReq) (*ListDecisionsResp, error) {
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
 	a.mu.Unlock()
@@ -4490,6 +4492,16 @@ func (a *RunActor) ListDecisions(ctx context.Context, _ *ListDecisionsReq) (*Lis
 	}
 	if !exists {
 		return &ListDecisionsResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+
+	if req != nil && req.NodeAddr != "" {
+		scoped := make([]node.DecisionCard, 0, len(st.TrapDecisions))
+		for _, card := range st.TrapDecisions {
+			if card.NodeAddr == req.NodeAddr {
+				scoped = append(scoped, card)
+			}
+		}
+		return &ListDecisionsResp{RunID: st.RunID, Decisions: scoped}, nil
 	}
 
 	var workerAddrs []string

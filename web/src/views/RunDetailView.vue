@@ -30,6 +30,7 @@ const selectedNodeAddr = ref('')
 const wsStatus = ref<'connecting' | 'open' | 'closed' | 'error'>('closed')
 // In-place append buckets: streaming deltas must never rebuild an O(n) array per event.
 const liveLogsByNode = shallowRef<Record<string, LogEvent[]>>({})
+const liveLogBatchSeq = ref(0)
 // Monotonic counter the drawer watches to refresh the board conversation on server-side changes.
 const drawerRefreshSeq = ref(0)
 let logFlushScheduled = false
@@ -80,7 +81,19 @@ function appendLiveLog(ev: LogEvent) {
   queueMicrotask(() => {
     logFlushScheduled = false
     liveLogsByNode.value = { ...liveLogsByNode.value }
+    // Bucket arrays are mutated in place for O(1) streaming, so their identity never changes; the
+    // batch revision is what tells the drawer that this flush really added records.
+    liveLogBatchSeq.value += 1
   })
+}
+
+// The inspector drawer stays mounted across selections, so only frames that belong to the node on
+// screen may invalidate it; traffic for any other node must not disturb the open drawer.
+function isSelectedNodeAddress(nodeAddr: string): boolean {
+  const selected = selectedNodeAddr.value
+  if (!selected || !nodeAddr) return false
+  if (nodeAddr === selected) return true
+  return logBucketKeys(selected).includes(nodeAddr)
 }
 
 function handleWSEvent(ev: WSEvent) {
@@ -89,7 +102,10 @@ function handleWSEvent(ev: WSEvent) {
     const logEv = logEventFromWSEvent(ev, props.runId)
     if (!logEv) return
     appendLiveLog(logEv)
-    if (BOARD_REFRESH_KINDS.has(logEv.kind) || BOARD_REFRESH_KINDS.has(String(ev.type ?? ''))) {
+    if (
+      isSelectedNodeAddress(logEv.node_addr) &&
+      (BOARD_REFRESH_KINDS.has(logEv.kind) || BOARD_REFRESH_KINDS.has(String(ev.type ?? '')))
+    ) {
       drawerRefreshSeq.value += 1
     }
     return
@@ -117,7 +133,7 @@ function handleWSEvent(ev: WSEvent) {
       }
       if (!updated) {
         void loadRun()
-      } else if (changed) {
+      } else if (changed && isSelectedNodeAddress(nodeAddr)) {
         drawerRefreshSeq.value += 1
       }
     } else if (nextStatus) {
@@ -255,6 +271,7 @@ const selectedNodeLiveLogs = computed(() => {
       :run-id="runId"
       :node-addr="selectedNodeAddr"
       :live-logs="selectedNodeLiveLogs"
+      :live-logs-seq="liveLogBatchSeq"
       :refresh-seq="drawerRefreshSeq"
       @close="selectedNodeAddr = ''"
       @mutated="loadRun"

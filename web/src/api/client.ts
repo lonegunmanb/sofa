@@ -128,9 +128,20 @@ export async function deleteRun(runId: string): Promise<void> {
   })
 }
 
-export async function getNode(runId: string, nodeAddr: string): Promise<NodeDetailResponse> {
+/**
+ * `projection: 'board'` asks for the conversation/card view only. That projection never reads the
+ * current epoch's log archive, so refreshing a board on every streamed frame stays cheap.
+ */
+export async function getNode(
+  runId: string,
+  nodeAddr: string,
+  opts: { projection?: 'board' } = {}
+): Promise<NodeDetailResponse> {
+  const q = new URLSearchParams()
+  if (opts.projection) q.set('projection', opts.projection)
+  const qs = q.toString()
   return apiJSON<NodeDetailResponse>(
-    `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}`
+    `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}${qs ? `?${qs}` : ''}`
   )
 }
 

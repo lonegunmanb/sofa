@@ -2259,6 +2259,30 @@ func TestRunActorTrapPRClosedRaisesRunActorCardAndWaits(t *testing.T) {
 	awaitNoMorePolls(t, h, 1)
 }
 
+// A node-scoped ListDecisions request returns only that host's RunActor-owned trap gate, which is
+// what lets the REST node projection and the board-message guard read the real parked card without
+// enumerating every node of the run.
+func TestRunActorListDecisionsScopesRunOwnedTrapsToHost(t *testing.T) {
+	t.Parallel()
+	h := startProbeTrapRun(t, "run-trap-scope-decisions", prClosedTrapRoots, "[trap.github_pr.ship]")
+
+	host := parkOnClosedPR(t, h, shaW1)
+	card := pendingPRClosedCard(t, h)
+	require.NotNil(t, card)
+	require.Equal(t, host.CanonicalAddress, card.NodeAddr)
+
+	scoped, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{NodeAddr: card.NodeAddr})
+	require.NoError(t, err)
+	require.Len(t, scoped.Decisions, 1)
+	assert.Equal(t, card.CardID, scoped.Decisions[0].CardID)
+	assert.Equal(t, node.DecisionKindTrapPRClosed, scoped.Decisions[0].Kind)
+	assert.Equal(t, node.DecisionStatusPending, scoped.Decisions[0].Status)
+
+	other, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{NodeAddr: "worker.unrelated"})
+	require.NoError(t, err)
+	assert.Empty(t, other.Decisions, "a node-scoped read must not leak another host's gate")
+}
+
 // TestRunActorTrapPRClosedContinueReworkBypassesMaxReworks covers the human override: the
 // trap's `max_reworks = 1` budget is already exhausted by a normal rework.
 func TestRunActorTrapPRClosedContinueReworkBypassesMaxReworks(t *testing.T) {

@@ -31,6 +31,8 @@ const props = defineProps<{
   liveLogs: LogEvent[]
   /** Monotonic counter bumped by the parent when server-side board state may have changed. */
   refreshSeq?: number
+  /** Monotonic revision bumped once per flushed live-log batch, even when bucket identity is stable. */
+  liveLogsSeq?: number
 }>()
 
 const emit = defineEmits<{
@@ -63,8 +65,38 @@ function logEventKey(ev: LogEvent): string {
   return `${ev.epoch}|${ev.timestamp}|${ev.kind}|${ev.text ?? ''}|${ev.error ?? ''}`
 }
 
-/** Merge archived and live events: dedupe by `(epoch, event_id)` then order by `(epoch, timestamp)`. */
-function mergeLogEvents(historical: LogEvent[], live: LogEvent[]): LogEvent[] {
+/**
+ * Last merge, memoized on the *inputs themselves* rather than on a hand-rolled summary of them:
+ * the archived array is replaced by every load, live buckets are appended in place so their
+ * identity is stable, and `liveBatch` changes once per flush. `selection` pins the memo to the node
+ * on screen, so two nodes can never share a projection.
+ */
+let mergeMemo: {
+  selection: string
+  historical: LogEvent[]
+  live: LogEvent[]
+  liveBatch: number
+  events: LogEvent[]
+} | null = null
+
+/**
+ * Merge archived and live events: dedupe by `(epoch, event_id)` then order by `(epoch, timestamp)`.
+ */
+function mergeLogEvents(
+  historical: LogEvent[],
+  live: LogEvent[],
+  liveBatch = 0,
+  selection = ''
+): LogEvent[] {
+  if (
+    mergeMemo &&
+    mergeMemo.selection === selection &&
+    mergeMemo.historical === historical &&
+    mergeMemo.live === live &&
+    mergeMemo.liveBatch === liveBatch
+  ) {
+    return mergeMemo.events
+  }
   const seen = new Set<string>()
   const merged: LogEvent[] = []
   for (const ev of [...historical, ...live]) {
@@ -73,11 +105,13 @@ function mergeLogEvents(historical: LogEvent[], live: LogEvent[]): LogEvent[] {
     seen.add(key)
     merged.push(ev)
   }
-  return merged.sort((a, b) => {
+  merged.sort((a, b) => {
     if (a.epoch !== b.epoch) return a.epoch - b.epoch
     if (a.timestamp === b.timestamp) return 0
     return a.timestamp < b.timestamp ? -1 : 1
   })
+  mergeMemo = { selection, historical, live, liveBatch, events: merged }
+  return merged
 }
 
 /** Keep the newest `size` lines so a multi-epoch stream never renders tens of thousands of nodes. */
@@ -218,6 +252,11 @@ function afterStepSummary(step: AfterStepView): string {
 // Every inspector/decision load is fenced to the selection that started it so a
 // slow response for node A can never be rendered or submitted under node B.
 let selectionGeneration = 0
+// A board refresh must never fence off the load that is still fetching history: it bumps only the
+// projection order, so the in-flight log result lands and its `loading` finalizer still runs.
+let loadGeneration = 0
+let projectionSeq = 0
+let appliedProjectionSeq = 0
 const detailSelectionKey = ref('')
 
 function currentSelectionKey() {
@@ -245,8 +284,35 @@ const selectedAddresses = computed(() => {
   return addresses
 })
 
+// Worker nodes always carry their own pending decision cards, so the drawer must never issue a
+// run-wide pending-decision query for them. Only a non-worker trap host that has no inline cards may
+// fall back to the bounded run-wide query.
+const WORKER_NODE_KINDS = new Set(['worker', 'dynamic_worker', 'serialized_worker'])
+
+function needsRunWideDecisionFallback(detailNode: NodeDetailResponse | null): boolean {
+  if (!detailNode) return false
+  if (detailNode.status !== 'WAITING_HUMAN') return false
+  if ((detailNode.decision_cards ?? []).some((card) => card.status === 'PENDING')) return false
+  // An older projection without a kind cannot be proven to be a worker host, so it keeps the
+  // bounded fallback instead of silently hiding a trap card.
+  return !WORKER_NODE_KINDS.has(detailNode.summary?.kind ?? '')
+}
+
+function inlinePendingDecisions(): DecisionCard[] {
+  const addresses = selectedAddresses.value
+  return (currentDetail.value?.decision_cards ?? []).filter(
+    (card) => card.status === 'PENDING' && addresses.has(card.node_addr)
+  )
+}
+
 async function loadPendingDecisions(startedAt: number) {
   decisionError.value = ''
+  if (!needsRunWideDecisionFallback(currentDetail.value)) {
+    // Workers (and any node that already inlined its pending cards) are served straight from the
+    // node projection: enumerating every pending decision of the run would be a run-wide scan.
+    pendingDecisions.value = inlinePendingDecisions()
+    return
+  }
   try {
     const cards = await listDecisions({ run_id: props.runId, status: 'PENDING' })
     if (startedAt !== selectionGeneration) return
@@ -318,7 +384,9 @@ const canPostBoardMessage = computed(() => !boardPostDisabledReason.value)
 
 async function loadInspector() {
   if (!props.runId || !props.nodeAddr) return
-  const startedAt = ++selectionGeneration
+  const selectionAt = selectionGeneration
+  const loadAt = ++loadGeneration
+  const projectionAt = ++projectionSeq
   loading.value = true
   errorMessage.value = ''
   try {
@@ -326,21 +394,52 @@ async function loadInspector() {
       getNode(props.runId, props.nodeAddr),
       getNodeLogs(props.runId, props.nodeAddr, { tailLines: LOG_TAIL_LINES })
     ])
-    if (startedAt !== selectionGeneration) return
+    if (selectionAt !== selectionGeneration || loadAt !== loadGeneration) return
+    // History belongs to this load and to the selection it was started for; a newer board refresh
+    // cannot have produced it, so it is applied independently of the projection ordering.
+    historicalLogs.value = logsResp
+    if (projectionAt < appliedProjectionSeq) return
+    appliedProjectionSeq = projectionAt
     detail.value = nodeResp
     detailSelectionKey.value = currentSelectionKey()
-    historicalLogs.value = logsResp
     conversation.value = sortConversationEntries(nodeResp.conversation ?? [])
-    await loadPendingDecisions(startedAt)
+    await loadPendingDecisions(selectionAt)
   } catch (err) {
-    if (startedAt !== selectionGeneration) return
+    if (selectionAt !== selectionGeneration || loadAt !== loadGeneration) return
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load node details'
   } finally {
-    if (startedAt === selectionGeneration) loading.value = false
+    if (selectionAt === selectionGeneration && loadAt === loadGeneration) loading.value = false
+  }
+}
+
+// Board frames only signal that the projection changed; they must not re-download the log history or
+// re-open the full loading state. The `projection=board` read resolves conversation and cards
+// without opening the current epoch's log archive.
+async function refreshBoardProjection() {
+  if (!props.runId || !props.nodeAddr) return
+  const selectionAt = selectionGeneration
+  const projectionAt = ++projectionSeq
+  try {
+    const nodeResp = await getNode(props.runId, props.nodeAddr, { projection: 'board' })
+    if (selectionAt !== selectionGeneration) return
+    if (projectionAt < appliedProjectionSeq) return
+    appliedProjectionSeq = projectionAt
+    // The board projection intentionally omits the log-derived session summary, so anything it did
+    // not populate is preserved from the full payload already on screen.
+    detail.value = { ...(detail.value ?? nodeResp), ...nodeResp }
+    detailSelectionKey.value = currentSelectionKey()
+    conversation.value = sortConversationEntries(nodeResp.conversation ?? [])
+    await loadPendingDecisions(selectionAt)
+  } catch (err) {
+    if (selectionAt !== selectionGeneration) return
+    errorMessage.value = err instanceof Error ? err.message : 'Failed to load node details'
   }
 }
 
 watch(() => [props.runId, props.nodeAddr], () => {
+  // The only place the selection fence advances: a refresh must never fence off the load that is
+  // still fetching this node's log history.
+  selectionGeneration += 1
   // Drop every piece of review state inherited from the previous selection: a
   // failed load for the new node must not keep showing the old node's pending
   // artifacts, previews or prepared download links.
@@ -371,7 +470,7 @@ watch(
     if (refreshTimer) clearTimeout(refreshTimer)
     refreshTimer = setTimeout(() => {
       refreshTimer = null
-      void loadInspector()
+      void refreshBoardProjection()
     }, 150)
   }
 )
@@ -383,7 +482,9 @@ onUnmounted(() => {
   }
 })
 
-const combinedLogs = computed(() => mergeLogEvents(historicalLogs.value, props.liveLogs))
+const combinedLogs = computed(() =>
+  mergeLogEvents(historicalLogs.value, props.liveLogs, props.liveLogsSeq ?? 0, currentSelectionKey())
+)
 
 const logLines = computed(() => buildLogLines(combinedLogs.value))
 const visibleLogLines = computed(() => tailWindow(logLines.value, logRenderWindow.value))
@@ -759,11 +860,12 @@ async function handleSendBoardMessage() {
             <div
               v-else-if="item.kind === 'decision_response'"
               class="board-row"
-              :data-testid="`conversation-decision-${item.card_id || item.id}`"
+              :data-testid="`conversation-response-${item.card_id || item.id}`"
             >
               <div class="board-bubble board-bubble-decision">
                 <span class="badge">decision_response</span>
-                <span>{{ item.selected_option || item.text }}</span>
+                <span v-if="item.selected_option" class="badge ok">{{ item.selected_option }}</span>
+                <span v-if="item.text" data-testid="conversation-response-note">{{ item.text }}</span>
                 <span class="muted mono">e{{ item.epoch }}</span>
               </div>
             </div>
