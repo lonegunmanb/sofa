@@ -78,8 +78,8 @@
 | **063** | [063-gpu-device-probe-nvidia-mig-and-apple.md](./063-gpu-device-probe-nvidia-mig-and-apple.md) | 零 CGo 显卡探测：Linux/WSL2 `nvidia-smi`（整卡 + MIG + `--ignored-gpu-ids`）与 macOS `apple/gpu` 解析器 | `062` |
 | **064** | [064-cdi-startup-check-and-heartbeat-gpu-health.md](./064-cdi-startup-check-and-heartbeat-gpu-health.md) | `sofa worker` 启动期容器 CDI 强自检（配 `--disable-gpu` 降级）与 30 秒周期显卡健康复查心跳同步 | `063` |
 | **065** | [065-device-isolation-cdi-and-host-env.md](./065-device-isolation-cdi-and-host-env.md) | 容器引擎逐卡追加 `--device nvidia.com/gpu=<id>` 与 Linux `host` 引擎注入 `CUDA_VISIBLE_DEVICES` | `057`, `060` |
-| **066** | [066-registry-multidim-scheduler-and-drain.md](./066-registry-multidim-scheduler-and-drain.md) | `ProcessRegistryActor` 切换多维账本（保底扣减、`--scheduler-alg`、GPU 软保护、`DEAD` 有界淘汰）与队首排空预留防饿死 | `059`, `061`, `064`, `065` |
-| **067** | [067-workers-api-cli-and-webui-observability.md](./067-workers-api-cli-and-webui-observability.md) | `GET /api/v1/workers`（默认过滤 `DEAD`）、`sofa workers list` 与懒加载后台休眠轮询的 `WorkersView.vue` | `066` |
+| **066** | [066-registry-multidim-scheduler-and-drain.md](./066-registry-multidim-scheduler-and-drain.md) | `ProcessRegistryActor` 多维账本（显式 `run_id`/`node_addr` 归属、6 维淘汰漏斗计数、`DEAD` 有界淘汰）与队首预留防饿死 | `059`, `061`, `064`, `065` |
+| **067** | [067-workers-api-cli-and-webui-observability.md](./067-workers-api-cli-and-webui-observability.md) | `GET /api/v1/workers`、`sofa workers list` 与 `WorkersView.vue`（比例分段条、斜纹预留水位、阻塞漏斗诊断与同 Run 高亮深链） | `066` |
 | **068** | [068-streaming-and-persisted-log-secret-redaction.md](./068-streaming-and-persisted-log-secret-redaction.md) | `ConfigActor` 返回 `SecretKeys`、`internal/redact` 最长匹配优先脱敏器与实时 PubSub/落盘 `.jsonl`/报错回报统一脱敏 | Stage 5（`055`） |
 | **069** | [069-s3-presigner-and-scoped-url-minting.md](./069-s3-presigner-and-scoped-url-minting.md) | 控制面 `blob.Presigner`（S3 SigV4 强绑定 `x-amz-meta-sofa-sha256`）、派发期只读预签与 `NodeActor.MintScopedBlobURL` 轮次/前缀守卫 | Stage 5（`055`） |
 | **070** | [070-worker-presigned-http-blobstore-and-zero-cred-mode.md](./070-worker-presigned-http-blobstore-and-zero-cred-mode.md) | 算力面 `PresignedHTTPBlobStore`（禁枚举删除、流式验签与自动续签）及 `sofa worker` 零全局凭证启动模式 | `069` |
