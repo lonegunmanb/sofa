@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
@@ -22,6 +24,7 @@ import (
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
+	"github.com/lonegunmanb/sofa/internal/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -1989,7 +1992,11 @@ func TestWorkerRunnerRecoveredQCBlockerIsInjectedBeforeFirstWorkTurn(t *testing.
 			require.Equal(t, runner.StatusSucceeded, out.Status)
 			require.Len(t, workPrompts, 1)
 			if !tc.wantInjected {
-				require.Equal(t, initialPrompt, workPrompts[0])
+				// The Turn-1 prompt always carries the interleaved timeline; what must stay absent is
+				// the recovered QC ledger.
+				require.Contains(t, workPrompts[0], initialPrompt)
+				require.NotContains(t, workPrompts[0], "## QC Review Ledger")
+				require.NotContains(t, workPrompts[0], "QC-001")
 				return
 			}
 			for _, want := range []string{
@@ -2703,4 +2710,1274 @@ func invokeToolOutcome(t *testing.T, cfg harnessruntime.SessionConfig, name stri
 	require.NoError(t, err)
 	require.Empty(t, out.HandlerError, "tool %s errored: %s", name, out.TextResultForLLM)
 	return out.TextResultForLLM
+}
+
+// --- Slice 060c: interleaved bootstrap timeline, waiting-human diary and board prompt contract --
+
+func TestWorkerRunnerBootstrapsInterleavedTimelineOnceWithoutDiaryDuplicate(t *testing.T) {
+	ctx := context.Background()
+	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+	require.NoError(t, err)
+
+	branch := "sofa/ckpt/run-bootstrap/worker.impl/e1/0001"
+	seq, err := cp.BeginCheckpoint(ctx, 1, branch, shaBase, session.DiaryInput{
+		Completed: []string{"wired the parser"},
+		NextSteps: []string{"add indexes"},
+	})
+	require.NoError(t, err)
+	require.NoError(t, cp.AppendFinalSHA(ctx, 1, seq, shaCkpt1))
+	require.NoError(t, cp.CompleteCheckpoint(ctx, 1, seq, shaCkpt1, nil))
+	_, err = cp.PostHumanBoardMessage(ctx, "please use Postgres, not SQLite")
+	require.NoError(t, err)
+
+	fakeGit := newFakeGitAdapter(shaBase)
+	fakeGit.mu.Lock()
+	fakeGit.branchTips[branch] = shaCkpt1
+	fakeGit.branchContains[branch] = map[string]bool{shaCkpt1: true}
+	fakeGit.mu.Unlock()
+
+	var (
+		firstPrompt  string
+		systemPrompt string
+		gateRejected string
+	)
+	launcher := &scriptedSessionLauncher{
+		openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+			func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+					return &scriptedSession{id: "w-boot", cfg: cfg, onTurn: func(prompt string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+						firstPrompt = prompt
+						systemPrompt = cfg.SystemPrompt
+						// The seeded human board message is unreplied on Turn 1, so the hard gate
+						// must reject completion before the agent answers it.
+						gateRejected = invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
+						invokeToolMustOK(t, cfg, session.ToolSofaPostMessage, map[string]any{"message": "using Postgres as instructed"})
+						invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
+						return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+					}}, nil
+				}}
+			},
+		},
+	}
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane: cp, GitAdapter: fakeGit, BlobStore: blobStore,
+		SandboxEngine: &mockSandboxEngine{}, SessionLauncher: launcher,
+	})
+	require.NoError(t, err)
+
+	out, err := r.Run(ctx, runner.NodeExecutionRequest{
+		RunID: "run-bootstrap", NodeAddr: "worker.impl", Epoch: 1,
+		RepoURL: "https://github.com/acme/repo.git", BasedSource: "main",
+		Sandboxes: testSandboxes(), Harnesses: testHarnesses(),
+		Worker: workerspec.Config{
+			Sandbox: baseSandboxRef("work"), Harness: baseHarnessRef("copilot"),
+			Model: "gpt-5", SystemPrompt: cty.StringVal("sys"), Prompt: cty.StringVal("go"),
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusSucceeded, out.Status)
+
+	assert.Contains(t, gateRejected, "unanswered human board message(s) pending",
+		"the bootstrap counter must seed the hard gate")
+	assert.Equal(t, 1, strings.Count(firstPrompt, "## Interleaved Node Timeline"),
+		"the timeline must be injected exactly once")
+	assert.Contains(t, firstPrompt, "please use Postgres, not SQLite")
+	assert.Contains(t, firstPrompt, "wired the parser", "restored checkpoint diaries must appear in the timeline")
+	assert.NotContains(t, systemPrompt, "## Historical Checkpoint Diary Summary",
+		"the diary must not be injected twice")
+	assert.Equal(t, 1, strings.Count(systemPrompt+firstPrompt, "## Interleaved Node Timeline"))
+	assert.Equal(t, 1, strings.Count(systemPrompt+firstPrompt, "wired the parser"))
+
+	replies, _, err := cp.ListConversation(ctx, 0)
+	require.NoError(t, err)
+	require.NotEmpty(t, replies)
+	assert.Equal(t, session.ConversationKindAgentReply, replies[len(replies)-1].Kind,
+		"sofa_post_message must persist the agent reply through the control plane")
+}
+
+func TestWorkerRunnerWaitingHumanAutoCheckpointRecordsOpenQuestion(t *testing.T) {
+	ctx := context.Background()
+	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+	require.NoError(t, err)
+	fakeGit := newFakeGitAdapter(shaBase)
+	fakeGit.nextCommitSHAs = []string{shaCkpt1}
+
+	launcher := &scriptedSessionLauncher{
+		openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+			func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+					return &scriptedSession{id: "w-pause", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+						invokeToolMustOK(t, cfg, session.ToolSofaRequestDecision, map[string]any{
+							"question": "Use SQLite or Postgres?",
+							"options":  []string{"sqlite", "postgres"},
+						})
+						return harnessruntime.TurnSummary{FinalContent: "paused"}, nil
+					}}, nil
+				}}
+			},
+		},
+	}
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane: cp, GitAdapter: fakeGit, BlobStore: blobStore,
+		SandboxEngine: &mockSandboxEngine{}, SessionLauncher: launcher,
+	})
+	require.NoError(t, err)
+
+	out, err := r.Run(ctx, runner.NodeExecutionRequest{
+		RunID: "run-pause-diary", NodeAddr: "worker.impl", Epoch: 1,
+		RepoURL: "https://github.com/acme/repo.git", BasedSource: "main",
+		Sandboxes: testSandboxes(), Harnesses: testHarnesses(),
+		Worker: workerspec.Config{
+			Sandbox: baseSandboxRef("work"), Harness: baseHarnessRef("copilot"),
+			Model: "gpt-5", SystemPrompt: cty.StringVal("sys"), Prompt: cty.StringVal("go"),
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusWaitingHuman, out.Status)
+
+	records, err := cp.ListCheckpoints(ctx)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	assert.Contains(t, records[0].Diary.OpenQuestions, "Use SQLite or Postgres?",
+		"the auto-checkpoint before a human pause must record the asked question")
+}
+
+func TestWorkerRunnerScrubsAutoPauseDiaryBeforeCheckpoint(t *testing.T) {
+	const secret = "PauseLeakTok3n-That-Must-Never-Persist"
+	ctx := runner.WithSecretRedactor(context.Background(), redact.New([]string{secret}))
+
+	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+	require.NoError(t, err)
+	fakeGit := newFakeGitAdapter(shaBase)
+	fakeGit.nextCommitSHAs = []string{shaCkpt1}
+
+	launcher := &scriptedSessionLauncher{
+		openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+			func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+					return &scriptedSession{id: "w-pause-redact", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+						invokeToolMustOK(t, cfg, session.ToolSofaRequestDecision, map[string]any{
+							"question": "should I deploy with " + secret + "?",
+							"options":  []string{"yes", "no"},
+						})
+						return harnessruntime.TurnSummary{FinalContent: "paused"}, nil
+					}}, nil
+				}}
+			},
+		},
+	}
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane: cp, GitAdapter: fakeGit, BlobStore: blobStore,
+		SandboxEngine: &mockSandboxEngine{}, SessionLauncher: launcher,
+	})
+	require.NoError(t, err)
+
+	out, err := r.Run(ctx, runner.NodeExecutionRequest{
+		RunID: "run-pause-diary-redact", NodeAddr: "worker.impl", Epoch: 1,
+		RepoURL: "https://github.com/acme/repo.git", BasedSource: "main",
+		Sandboxes: testSandboxes(), Harnesses: testHarnesses(),
+		Worker: workerspec.Config{
+			Sandbox: baseSandboxRef("work"), Harness: baseHarnessRef("copilot"),
+			Model: "gpt-5", SystemPrompt: cty.StringVal("sys"), Prompt: cty.StringVal("go"),
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusWaitingHuman, out.Status)
+
+	records, err := cp.ListCheckpoints(ctx)
+	require.NoError(t, err)
+	require.NotEmpty(t, records)
+	persisted := records[len(records)-1]
+	require.NotEmpty(t, persisted.Diary.OpenQuestions, "the pause must still record the asked question")
+	joined := strings.Join(persisted.Diary.OpenQuestions, "\n")
+	assert.NotContains(t, joined, secret, "the raw credential must never be persisted into a checkpoint diary")
+	assert.Contains(t, joined, redact.Placeholder, "the question stays readable after scrubbing")
+}
+
+// runSeededQCNegotiationScenario lets a test seed the node control plane (for example with a human
+// board message) before the run starts, so bootstrap-derived prompt content can be asserted.
+func runSeededQCNegotiationScenario(
+	t *testing.T,
+	runID string,
+	maxNegotiationRounds int,
+	seed func(*runner.LocalNodeControlPlane),
+	openers []func(string, runner.SessionLaunchRequest) harnessruntime.Opener,
+) (*runner.LocalNodeControlPlane, *scriptedSessionLauncher, negotiationRunResult) {
+	t.Helper()
+	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	repoURL := "https://github.com/acme/negotiation.git"
+	nodeAddr := "worker.impl"
+	gitLedger := git.NewLedger(git.SourceRef{URL: repoURL, Branch: "main"})
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+		InitialEpoch: 1,
+		Ledger:       gitLedger,
+		OwnerNode:    nodeAddr,
+	})
+	require.NoError(t, err)
+	if seed != nil {
+		seed(cp)
+	}
+	fakeGit := newFakeGitAdapter(shaBase)
+	fakeGit.nextCommitSHAs = []string{shaCkpt1, shaCkpt2, shaCkpt3, shaRebase}
+	launcher := &scriptedSessionLauncher{openers: openers}
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane:    cp,
+		GitAdapter:      fakeGit,
+		BlobStore:       blobStore,
+		SandboxEngine:   &mockSandboxEngine{},
+		SessionLauncher: launcher,
+	})
+	require.NoError(t, err)
+
+	out, runErr := r.Run(context.Background(), runner.NodeExecutionRequest{
+		RunID:          runID,
+		NodeAddr:       nodeAddr,
+		Epoch:          1,
+		RepoURL:        repoURL,
+		BasedSource:    "main",
+		Sandboxes:      testSandboxes(),
+		Harnesses:      testHarnesses(),
+		ModelProviders: testProviders(),
+		TempRoot:       filepath.Join(t.TempDir(), "tmp"),
+		Worker: workerspec.Config{
+			Sandbox:       baseSandboxRef("work"),
+			Harness:       baseHarnessRef("copilot"),
+			ModelProvider: baseProviderRef("openai"),
+			Model:         "gpt-5",
+			SystemPrompt:  cty.StringVal("Implement the frozen blueprint."),
+			Prompt:        cty.StringVal("Implement the feature."),
+			QC: &workerspec.QCConfig{
+				Criteria:               cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
+				Harness:                baseHarnessRef("antigravity"),
+				MaxQCRounds:            4,
+				MaxQCNegotiationRounds: maxNegotiationRounds,
+			},
+		},
+	})
+	return cp, launcher, negotiationRunResult{value: out, err: runErr}
+}
+
+func TestWorkerRunnerBoardDecisionsReachNegotiationAndQCPromptsReadOnly(t *testing.T) {
+	const boardText = "always use UTC timestamps"
+	seedBoardDecision := func(cp *runner.LocalNodeControlPlane) {
+		_, postErr := cp.PostHumanBoardMessage(context.Background(), boardText)
+		require.NoError(t, postErr)
+	}
+
+	var timing struct {
+		mu        sync.Mutex
+		qcPrompt  string
+		negPrompt string
+	}
+	workBootstrap := func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+			return &scriptedSession{id: "work-sess-1", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+				invokeToolMustOK(t, cfg, session.ToolSofaPostMessage, map[string]any{"message": "acknowledged the timestamp rule"})
+				invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "work complete"})
+				return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+			}}, nil
+		}}
+	}
+	qcRevise := func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+			timing.mu.Lock()
+			timing.qcPrompt = cfg.SystemPrompt
+			timing.mu.Unlock()
+			return &scriptedSession{id: "qc-sess-1", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+				invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{
+					"issues": []map[string]any{{"criterion": "quality", "code": "contested", "message": "contested blocker"}},
+				})
+				invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{"decision": "revise", "summary": "revise"})
+				return harnessruntime.TurnSummary{FinalContent: "revise"}, nil
+			}}, nil
+		}}
+	}
+	workDispute := func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+			return &scriptedSession{id: "work-sess-1", cfg: cfg, onTurn: func(prompt string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+				timing.mu.Lock()
+				timing.negPrompt = prompt
+				timing.mu.Unlock()
+				invokeToolMustOK(t, cfg, session.ToolSofaQCRespondReview, map[string]any{
+					"decisions": []map[string]any{{"issue_id": "QC-001", "action": "dispute", "rationale": "out of scope"}},
+				})
+				return harnessruntime.TurnSummary{FinalContent: "dispute"}, nil
+			}}, nil
+		}}
+	}
+
+	_, _, outcome := runSeededQCNegotiationScenario(t, "run-board-prompt", 1, seedBoardDecision, []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+		workBootstrap,
+		qcRevise,
+		workDispute,
+		qcWithdrawOpener(t, "qc-sess-1", "QC-001"),
+	})
+	require.NoError(t, outcome.err)
+
+	timing.mu.Lock()
+	defer timing.mu.Unlock()
+	assert.Contains(t, timing.negPrompt, boardText, "the Worker negotiation prompt must carry board decisions")
+	assert.Contains(t, timing.negPrompt, "human decisions are authoritative")
+	assert.Contains(t, timing.qcPrompt, boardText, "the QC system prompt must carry board decisions")
+	assert.Contains(t, timing.qcPrompt, "read-only",
+		"the QC prompt must mark the board conversation as read-only context")
+}
+
+// A settled reply must never be demanded twice: a QC-triggered rework attempt must seed the
+// unreplied board-message gate from the current persisted board, not from the startup snapshot
+// captured before the first attempt answered the human.
+func TestWorkerRunnerReworkAttemptUsesCurrentUnrepliedCount(t *testing.T) {
+	const instruction = "always use UTC timestamps"
+	var (
+		mu         sync.Mutex
+		rejections []string
+	)
+	seed := func(cp *runner.LocalNodeControlPlane) {
+		_, postErr := cp.PostHumanBoardMessage(context.Background(), instruction)
+		require.NoError(t, postErr)
+	}
+
+	workSettle := func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+			return &scriptedSession{id: "work-sess-1", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+				invokeToolMustOK(t, cfg, session.ToolSofaPostMessage, map[string]any{"message": "using UTC as instructed"})
+				invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "work complete"})
+				return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+			}}, nil
+		}}
+	}
+	qcRevise := func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+			return &scriptedSession{id: "qc-sess-1", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+				invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{
+					"issues": []map[string]any{{"criterion": "quality", "code": "needs-work", "message": "add coverage"}},
+				})
+				invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{"decision": "revise", "summary": "revise"})
+				return harnessruntime.TurnSummary{FinalContent: "revise"}, nil
+			}}, nil
+		}}
+	}
+	workReworkNoReply := func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+			return &scriptedSession{id: "work-sess-1", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+				raw, marshalErr := json.Marshal(map[string]any{"summary": "rework complete"})
+				require.NoError(t, marshalErr)
+				out, callErr := cfg.ToolHandlers[session.ToolSofaCompleteWork](context.Background(), harnessruntime.ToolInvocation{
+					ToolCallID:    "tc-rework-complete",
+					ToolName:      session.ToolSofaCompleteWork,
+					ArgumentsJSON: raw,
+				})
+				require.NoError(t, callErr)
+				if out.HandlerError != "" || strings.Contains(strings.ToLower(out.TextResultForLLM), "unanswered human board message") {
+					mu.Lock()
+					rejections = append(rejections, out.TextResultForLLM)
+					mu.Unlock()
+				}
+				return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+			}}, nil
+		}}
+	}
+	qcPassAfterResolve := func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+			return &scriptedSession{id: "qc-sess-2", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+				invokeToolMustOK(t, cfg, session.ToolSofaQCResolveIssues, map[string]any{
+					"ids":                 []string{"QC-001"},
+					"resolution_evidence": "coverage added",
+				})
+				invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{"decision": "pass", "summary": "clean"})
+				return harnessruntime.TurnSummary{FinalContent: "pass"}, nil
+			}}, nil
+		}}
+	}
+
+	_, launcher, outcome := runSeededQCNegotiationScenario(t, "run-board-refresh", 0, seed, []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+		workSettle, qcRevise, workReworkNoReply, qcPassAfterResolve,
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	require.Empty(t, rejections,
+		"a rework attempt must not demand a reply for a message the previous attempt already answered: %v", rejections)
+	require.NoError(t, outcome.err)
+	require.Equal(t, runner.StatusSucceeded, outcome.value.Status, "%+v", outcome.value)
+	require.Equal(t, []string{"work", "qc", "work", "qc"}, launchPhases(launcher))
+}
+
+// A human instruction posted while the epoch is already running must be visible to the QC audit of
+// that same epoch; the bootstrap snapshot alone is stale by the time QC runs.
+func TestWorkerRunnerQCPromptIncludesBoardMessagesPostedAfterBootstrap(t *testing.T) {
+	const lateInstruction = "keep the public API backwards compatible"
+	var (
+		cp        *runner.LocalNodeControlPlane
+		mu        sync.Mutex
+		qcPrompts []string
+	)
+	seed := func(local *runner.LocalNodeControlPlane) { cp = local }
+
+	workWithLatePost := func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+			return &scriptedSession{id: "work-sess-1", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+				_, postErr := cp.PostHumanBoardMessage(context.Background(), lateInstruction)
+				require.NoError(t, postErr)
+				invokeToolMustOK(t, cfg, session.ToolSofaPostMessage, map[string]any{"message": "API kept compatible"})
+				invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "work complete"})
+				return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+			}}, nil
+		}}
+	}
+	qcPassAndCapture := func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+			mu.Lock()
+			qcPrompts = append(qcPrompts, cfg.SystemPrompt)
+			mu.Unlock()
+			return &scriptedSession{id: "qc-sess-1", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+				invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{"decision": "pass", "summary": "clean"})
+				return harnessruntime.TurnSummary{FinalContent: "pass"}, nil
+			}}, nil
+		}}
+	}
+
+	_, _, outcome := runSeededQCNegotiationScenario(t, "run-qc-board-refresh", 0, seed, []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+		workWithLatePost, qcPassAndCapture,
+	})
+	require.NoError(t, outcome.err)
+	require.Equal(t, runner.StatusSucceeded, outcome.value.Status, "%+v", outcome.value)
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, qcPrompts, 1)
+	assert.Contains(t, qcPrompts[0], lateInstruction,
+		"an instruction posted during the epoch must be visible to the QC audit of that same epoch")
+}
+
+func qcWithdrawOpener(t *testing.T, id, issueID string) func(string, runner.SessionLaunchRequest) harnessruntime.Opener {
+	t.Helper()
+	return func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+			return &scriptedSession{id: id, cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+				invokeToolMustOK(t, cfg, session.ToolSofaQCResolveDisputes, map[string]any{
+					"rulings": []map[string]any{{
+						"issue_id":  issueID,
+						"ruling":    "withdraw",
+						"rationale": "the dispute is factually correct",
+					}},
+				})
+				return harnessruntime.TurnSummary{FinalContent: "withdrawn"}, nil
+			}}, nil
+		}}
+	}
+}
+
+// The local (non-Dapr) control plane must fence the drain exactly like the actor does and must read
+// the epoch, the checkpoint list, the conversation and the FIFO in one critical section, otherwise a
+// concurrent write lands a torn snapshot and a zero epoch drains another epoch's queue.
+func TestLocalNodeControlPlaneBootstrapSessionContextFencesAndIsAtomic(t *testing.T) {
+	ctx := context.Background()
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 3})
+	require.NoError(t, err)
+
+	require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{ID: "legacy-1", Message: "queued before bootstrap"}))
+
+	_, err = cp.BootstrapSessionContext(ctx, 0)
+	require.ErrorIs(t, err, checkpoint.ErrStaleEpoch, "an unspecified epoch must never drain the queue")
+
+	_, err = cp.BootstrapSessionContext(ctx, 2)
+	require.ErrorIs(t, err, checkpoint.ErrStaleEpoch, "a stale epoch must never drain the queue")
+
+	pending, err := cp.DrainInterjections(ctx)
+	require.NoError(t, err)
+	require.Len(t, pending, 1, "every rejected bootstrap must leave the FIFO untouched")
+	require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{ID: "legacy-1", Message: "queued before bootstrap"}))
+
+	// Concurrent writers must never be able to interleave between the fence and the drain: whatever
+	// the race decides, every delivered snapshot has to be internally consistent.
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for n := 0; ; n++ {
+			select {
+			case <-stop:
+				return
+			default:
+				_ = cp.EnqueueInterjection(session.HumanInterjection{ID: fmt.Sprintf("concurrent-%d", n), Message: "concurrent"})
+			}
+		}
+	}()
+
+	// Every delivered item must appear in exactly one snapshot: a second delivery of the same id
+	// would mean the fence and the drain were not one critical section.
+	deliveredIDs := make(map[string]int)
+	for i := 0; i < 50; i++ {
+		boot, bootErr := cp.BootstrapSessionContext(ctx, 3)
+		require.NoError(t, bootErr)
+		require.Equal(t, uint64(3), boot.CurrentEpoch)
+		require.GreaterOrEqual(t, len(boot.Conversation), len(boot.PendingInterjections),
+			"a delivered message is always mirrored on the same atomic snapshot")
+		for _, item := range boot.PendingInterjections {
+			deliveredIDs[item.ID]++
+		}
+	}
+	close(stop)
+	wg.Wait()
+	for id, times := range deliveredIDs {
+		require.Equal(t, 1, times, "interjection %q must be delivered exactly once", id)
+	}
+	require.Equal(t, 1, deliveredIDs["legacy-1"], "the pre-bootstrap message is delivered exactly once")
+}
+
+// QC-003: the local control plane must reject an unspecified epoch even when its stored epoch is
+// itself 0, otherwise `InitialEpoch: 0` would let an ownerless caller drain the queue.
+func TestLocalNodeControlPlaneBootstrapRejectsUnspecifiedEpoch(t *testing.T) {
+	ctx := context.Background()
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 0})
+	require.NoError(t, err)
+	require.NotZero(t, cp.CurrentEpoch(), "a zero initial epoch is normalised to a real epoch")
+
+	require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{ID: "zero-1", Message: "keep me"}))
+
+	_, err = cp.BootstrapSessionContext(ctx, 0)
+	require.ErrorIs(t, err, checkpoint.ErrStaleEpoch, "epoch 0 is never a valid owner")
+
+	pending, err := cp.DrainInterjections(ctx)
+	require.NoError(t, err)
+	require.Len(t, pending, 1, "a rejected bootstrap must leave the FIFO untouched")
+}
+
+// QC-011: the drain is a transaction. When the state file cannot be written the bootstrap must
+// report the failure and leave the live FIFO untouched, so a retry in the same process still
+// delivers a legacy FIFO-only message exactly once instead of losing it.
+func TestLocalNodeControlPlaneBootstrapRollsBackFailedDrain(t *testing.T) {
+	ctx := context.Background()
+	blocker := filepath.Join(t.TempDir(), "state")
+	statePath := filepath.Join(blocker, "cp.json")
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 2, StatePath: statePath})
+	require.NoError(t, err)
+	require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{ID: "legacy-1", Message: "legacy queued note"}))
+
+	// Replace the state directory with a regular file: the temp-file creation of the persist step
+	// must fail, which is exactly the create/write failure the contract forbids from losing a message.
+	require.NoError(t, os.RemoveAll(blocker))
+	require.NoError(t, os.WriteFile(blocker, []byte("not a directory"), 0o600))
+
+	_, err = cp.BootstrapSessionContext(ctx, 2)
+	require.Error(t, err, "a bootstrap that cannot persist the drain must fail")
+
+	// The failed attempt delivered nothing, so the queue has to be re-readable after a repair.
+	require.NoError(t, os.Remove(blocker))
+	require.NoError(t, os.MkdirAll(blocker, 0o700))
+
+	retry, err := cp.BootstrapSessionContext(ctx, 2)
+	require.NoError(t, err)
+	require.Len(t, retry.PendingInterjections, 1, "an unwritten drain must never consume the message")
+	assert.Equal(t, "legacy-1", retry.PendingInterjections[0].ID)
+	assert.Equal(t, 1, retry.UnrepliedHumanCount)
+
+	again, err := cp.BootstrapSessionContext(ctx, 2)
+	require.NoError(t, err)
+	assert.Empty(t, again.PendingInterjections, "a committed drain is delivered exactly once")
+}
+
+// QC-016: a standalone board write that cannot be persisted must be behaviourally a no-op. Without
+// the rollback a failed enqueue duplicates the record on retry, and a failed agent reply clears the
+// in-memory reply gate even though the reply never reached the board, so the next phase-boundary
+// refresh lets the node finish with an unanswered operator message.
+func TestLocalNodeControlPlaneRollsBackFailedBoardWrites(t *testing.T) {
+	ctx := context.Background()
+
+	newPlane := func(t *testing.T) (*runner.LocalNodeControlPlane, string, string) {
+		t.Helper()
+		blocker := filepath.Join(t.TempDir(), "state")
+		require.NoError(t, os.MkdirAll(blocker, 0o700))
+		statePath := filepath.Join(blocker, "cp.json")
+		cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+			InitialEpoch: 1,
+			StatePath:    statePath,
+		})
+		require.NoError(t, err)
+		return cp, blocker, statePath
+	}
+	breakPath := func(t *testing.T, blocker string) {
+		t.Helper()
+		// A regular file where the state directory used to be makes the temp-file creation of the
+		// persist step fail, which is the create/write failure the contract forbids from mutating state.
+		require.NoError(t, os.RemoveAll(blocker))
+		require.NoError(t, os.WriteFile(blocker, []byte("not a directory"), 0o600))
+	}
+	repairPath := func(t *testing.T, blocker string) {
+		t.Helper()
+		require.NoError(t, os.Remove(blocker))
+		require.NoError(t, os.MkdirAll(blocker, 0o700))
+	}
+
+	t.Run("failed enqueue leaves the queue and the timeline untouched", func(t *testing.T) {
+		cp, blocker, statePath := newPlane(t)
+		breakPath(t, blocker)
+
+		err := cp.EnqueueInterjection(session.HumanInterjection{ID: "queued-1", Message: "queued once"})
+		require.Error(t, err, "an unwritten enqueue must fail")
+
+		entries, count, listErr := cp.ListConversation(ctx, 0)
+		require.NoError(t, listErr)
+		assert.Empty(t, entries, "a failed enqueue must not publish a timeline entry")
+		assert.Equal(t, 0, count, "a failed enqueue must not arm the reply gate")
+		queued, queueErr := cp.HasPendingInterjections(ctx)
+		require.NoError(t, queueErr)
+		assert.False(t, queued, "a failed enqueue must not keep a half-committed record")
+
+		repairPath(t, blocker)
+		require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{ID: "queued-1", Message: "queued once"}))
+
+		entries, count, listErr = cp.ListConversation(ctx, 0)
+		require.NoError(t, listErr)
+		require.Len(t, entries, 1, "the retry must publish the record exactly once")
+		assert.Equal(t, "queued once", entries[0].Text)
+		assert.Equal(t, 1, count)
+
+		reloaded, reloadErr := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+			InitialEpoch: 1,
+			StatePath:    statePath,
+		})
+		require.NoError(t, reloadErr)
+		entries, count, listErr = reloaded.ListConversation(ctx, 0)
+		require.NoError(t, listErr)
+		require.Len(t, entries, 1, "the persisted state must not carry the rolled-back attempt")
+		assert.Equal(t, 1, count)
+	})
+
+	t.Run("failed agent reply keeps the reply gate armed", func(t *testing.T) {
+		cp, blocker, _ := newPlane(t)
+		_, postErr := cp.PostHumanBoardMessage(ctx, "operator question")
+		require.NoError(t, postErr)
+		breakPath(t, blocker)
+
+		_, err := cp.PostBoardMessage(ctx, "agent answer")
+		require.Error(t, err, "an unwritten reply must fail")
+
+		entries, count, listErr := cp.ListConversation(ctx, 0)
+		require.NoError(t, listErr)
+		require.Len(t, entries, 1, "a failed reply must not publish a board entry")
+		assert.Equal(t, session.ConversationKindHumanMessage, entries[0].Kind)
+		assert.Equal(t, 1, count, "an uncommitted reply must never clear the unreplied hard gate")
+
+		repairPath(t, blocker)
+		result, replyErr := cp.PostBoardMessage(ctx, "agent answer")
+		require.NoError(t, replyErr)
+		assert.Equal(t, "agent answer", result.Reply)
+
+		entries, count, listErr = cp.ListConversation(ctx, 0)
+		require.NoError(t, listErr)
+		require.Len(t, entries, 2)
+		assert.Equal(t, session.ConversationKindAgentReply, entries[1].Kind)
+		assert.Equal(t, 0, count, "a committed reply clears the gate")
+	})
+}
+
+// QC-017: the standalone bootstrap fence is only sound if epoch advancement shares the control
+// plane's ownership lock. Otherwise an old execution can pass the fence, be preempted by an
+// authoritative AdvanceEpoch, and still drain the queue the new epoch is entitled to.
+func TestLocalNodeControlPlaneSerializesBootstrapWithEpochAdvance(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("an advanced epoch fences the stale bootstrap and keeps the queue", func(t *testing.T) {
+		cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+		require.NoError(t, err)
+		require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{ID: "guarded", Message: "guarded note"}))
+		require.NoError(t, cp.AdvanceEpoch(2))
+
+		_, err = cp.BootstrapSessionContext(ctx, 1)
+		require.ErrorIs(t, err, checkpoint.ErrStaleEpoch, "an advanced epoch must fence the old execution")
+
+		entries, count, listErr := cp.ListConversation(ctx, 0)
+		require.NoError(t, listErr)
+		require.Len(t, entries, 1, "the rejected bootstrap must not touch the timeline")
+		assert.Equal(t, 1, count)
+
+		boot, err := cp.BootstrapSessionContext(ctx, 2)
+		require.NoError(t, err)
+		require.Len(t, boot.PendingInterjections, 1, "the new epoch is the one that delivers the message")
+		assert.Equal(t, "guarded", boot.PendingInterjections[0].ID)
+	})
+
+	t.Run("a concurrent epoch advance can never let the stale caller drain", func(t *testing.T) {
+		const rounds = 8
+		// A long timeline widens the fence-to-drain section of the bootstrap, so the concurrent
+		// advance reliably lands inside it instead of before or after the whole call. It is seeded
+		// through the state file so the seeding itself stays linear.
+		const filler = 40000
+		for round := 0; round < rounds; round++ {
+			entries := make([]session.ConversationEntry, 0, filler)
+			for i := 0; i < filler; i++ {
+				entries = append(entries, session.ConversationEntry{
+					ID:          fmt.Sprintf("filler-%d", i),
+					TimelineSeq: uint64(i + 1),
+					Epoch:       1,
+					Kind:        session.ConversationKindAgentReply,
+					Text:        "filler",
+				})
+			}
+			statePath := filepath.Join(t.TempDir(), "cp.json")
+			seed, seedErr := json.Marshal(map[string]any{
+				"interjections": []session.HumanInterjection{{ID: "guarded", Message: "guarded note"}},
+				"conversation":  entries,
+			})
+			require.NoError(t, seedErr)
+			require.NoError(t, os.WriteFile(statePath, seed, 0o600))
+
+			cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+				InitialEpoch: 1,
+				StatePath:    statePath,
+			})
+			require.NoError(t, err)
+
+			type bootstrapOutcome struct {
+				boot runner.SessionBootstrap
+				err  error
+			}
+			finished := make(chan bootstrapOutcome, 1)
+			go func() {
+				boot, bootErr := cp.BootstrapSessionContext(ctx, 1)
+				finished <- bootstrapOutcome{boot: boot, err: bootErr}
+			}()
+
+			// Let the bootstrap enter its critical section before the authoritative epoch moves, so
+			// the test drives the interleaving the fence has to survive instead of hoping for it.
+			time.Sleep(2 * time.Millisecond)
+			require.NoError(t, cp.AdvanceEpoch(2), "the epoch advance must succeed")
+			queuedAfterAdvance, queueErr := cp.HasPendingInterjections(ctx)
+			require.NoError(t, queueErr)
+
+			stale := <-finished
+
+			if stale.err != nil {
+				require.ErrorIs(t, stale.err, checkpoint.ErrStaleEpoch, "the only legal rejection is a stale epoch")
+				assert.Empty(t, stale.boot.PendingInterjections, "a rejected bootstrap delivers nothing")
+			} else {
+				assert.Equal(t, uint64(1), stale.boot.CurrentEpoch,
+					"a bootstrap that succeeds must report the epoch it owned, never the one that superseded it")
+				assert.False(t, queuedAfterAdvance,
+					"an epoch advance must wait for an in-flight bootstrap instead of committing underneath it")
+			}
+
+			fresh, err := cp.BootstrapSessionContext(ctx, 2)
+			require.NoError(t, err)
+			assert.Equal(t, 1, len(stale.boot.PendingInterjections)+len(fresh.PendingInterjections),
+				"the guarded message must be delivered exactly once across both epochs")
+		}
+	})
+}
+
+// QC-010: standalone recovery must interleave a new checkpoint with the board messages around it,
+// exactly like the Dapr actor does. Without a shared persisted allocator a local checkpoint carries
+// TimelineSeq zero and renders ahead of every message on restart.
+func TestLocalNodeControlPlaneInterleavesCheckpointsWithBoardMessages(t *testing.T) {
+	ctx := context.Background()
+	statePath := filepath.Join(t.TempDir(), "cp.json")
+	opts := runner.LocalNodeControlPlaneOptions{
+		InitialEpoch:        1,
+		CheckpointStatePath: filepath.Join(t.TempDir(), "node-state.json"),
+		StatePath:           statePath,
+	}
+	cp, err := runner.NewLocalNodeControlPlane(opts)
+	require.NoError(t, err)
+
+	_, err = cp.PostHumanBoardMessage(ctx, "message-before-checkpoint")
+	require.NoError(t, err)
+	seq, err := cp.BeginCheckpoint(ctx, 1, "sofa/node/epoch-1", shaBase, session.DiaryInput{
+		Completed: []string{"checkpoint-marker"},
+	})
+	require.NoError(t, err)
+	_, err = cp.PostHumanBoardMessage(ctx, "message-after-checkpoint")
+	require.NoError(t, err)
+
+	records, err := cp.ListCheckpoints(ctx)
+	require.NoError(t, err)
+	require.Len(t, records, 1)
+	require.Equal(t, seq, records[0].Seq)
+	require.NotZero(t, records[0].TimelineSeq, "a new local checkpoint must carry a timeline position")
+
+	// A restart must rebuild the same order from the persisted state, not from process memory.
+	restarted, err := runner.NewLocalNodeControlPlane(opts)
+	require.NoError(t, err)
+	boot, err := restarted.BootstrapSessionContext(ctx, 1)
+	require.NoError(t, err)
+	require.Len(t, boot.Checkpoints, 1)
+	require.NotZero(t, boot.Checkpoints[0].TimelineSeq,
+		"the persisted control-plane state must restore the checkpoint position")
+
+	promptCheckpoints := make([]session.TimelineCheckpoint, 0, len(boot.Checkpoints))
+	for _, rec := range boot.Checkpoints {
+		promptCheckpoints = append(promptCheckpoints, session.TimelineCheckpoint{
+			Seq:         rec.Seq,
+			TimelineSeq: rec.TimelineSeq,
+			Epoch:       rec.Epoch,
+			FinalSHA:    rec.FinalSHA,
+			Diary:       rec.Diary,
+		})
+	}
+	prompt := session.FormatInterleavedTimeline(promptCheckpoints, boot.Conversation, 0)
+	beforeAt := strings.Index(prompt, "message-before-checkpoint")
+	checkpointAt := strings.Index(prompt, "checkpoint-marker")
+	afterAt := strings.Index(prompt, "message-after-checkpoint")
+	require.NotEqual(t, -1, beforeAt)
+	require.NotEqual(t, -1, checkpointAt)
+	require.NotEqual(t, -1, afterAt)
+	assert.Less(t, beforeAt, checkpointAt, "the checkpoint must replay after the message that preceded it")
+	assert.Less(t, checkpointAt, afterAt, "the checkpoint must replay before the message that followed it")
+}
+
+// QC-002: text is not an identity. A legacy FIFO-only item whose text happens to equal an unrelated
+// historical human message must still be delivered, and the historical entry must stay untouched.
+func TestWorkerRunnerBootstrapNeverLetsLookalikeTextConsumeAPendingMessage(t *testing.T) {
+	ctx := context.Background()
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+	require.NoError(t, err)
+	_, err = cp.PostHumanBoardMessage(ctx, "retry the flaky test")
+	require.NoError(t, err)
+
+	colliding := &bootstrapOverrideControlPlane{
+		NodeControlPlane: cp,
+		override: func(boot runner.SessionBootstrap) (runner.SessionBootstrap, error) {
+			boot.PendingInterjections = append(
+				[]session.HumanInterjection{{ID: "legacy-collision", Message: "retry the flaky test"}},
+				boot.PendingInterjections...,
+			)
+			return boot, nil
+		},
+	}
+	res := runRecoveryScenario(t, colliding, newFakeGitAdapter(shaBase), 1)
+	require.NoError(t, res.err)
+	require.Equal(t, runner.StatusSucceeded, res.outcome.Status, res.outcome.FailureReason)
+
+	assert.Equal(t, 2, strings.Count(res.prompt, "retry the flaky test"),
+		"the historical entry must stay and the unmatched FIFO item must still be delivered")
+}
+
+// QC-009: when the drained queue holds a mirrored chat message and a mirrored card answer, each must
+// render exactly once — never twice through a synthetic compatibility message.
+func TestWorkerRunnerBootstrapRendersEachMirroredRecordOnce(t *testing.T) {
+	statePath := filepath.Join(t.TempDir(), "cp.json")
+	seeded := map[string]any{
+		"conversation": []session.ConversationEntry{
+			{
+				ID: "conv-1#int=chat-alpha-1", TimelineSeq: 1, Kind: session.ConversationKindHumanMessage,
+				Text: "chat-alpha",
+			},
+			{
+				ID: "conv-2#int=decision:card-9", TimelineSeq: 2, Kind: session.ConversationKindDecisionResponse,
+				Text: "grpc-zeta", CardID: "card-9", Question: "which transport?",
+			},
+		},
+		"interjections": []session.HumanInterjection{
+			{ID: "chat-alpha-1", Message: "chat-alpha"},
+			{ID: "decision:card-9", Message: "Human response (which transport?): grpc-zeta"},
+		},
+		"next_timeline_seq":       3,
+		"pending_unreplied_count": 0,
+	}
+	data, err := json.Marshal(seeded)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(statePath, data, 0o600))
+
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1, StatePath: statePath})
+	require.NoError(t, err)
+
+	res := runRecoveryScenario(t, cp, newFakeGitAdapter(shaBase), 1)
+	require.NoError(t, res.err)
+	require.Equal(t, runner.StatusSucceeded, res.outcome.Status, res.outcome.FailureReason)
+
+	assert.Equal(t, 1, strings.Count(res.prompt, "chat-alpha"),
+		"a mirrored chat message is rendered once, never once per delivery")
+	assert.Equal(t, 1, strings.Count(res.prompt, "grpc-zeta"),
+		"a submitted card answer is rendered exactly once in the first Work prompt")
+}
+
+// QC-015: a rework directive is queued on the FIFO and mirrored on the timeline. The mirror carries
+// the queue identity of the record it stands for, so the bootstrap consumes the record instead of
+// rendering the instruction twice in the next epoch's Turn-1 prompt. An unrelated historical entry
+// that merely repeats the same words must never be able to consume the queued record.
+func TestWorkerRunnerBootstrapRendersReworkDirectiveOnce(t *testing.T) {
+	const directive = "[Rework Required] the flaky test is fixed, retry the node"
+
+	t.Run("mirrored rework directive is rendered once", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "cp.json")
+		data, err := json.Marshal(map[string]any{
+			"conversation": []session.ConversationEntry{{
+				ID: "conv-1#int=rework-1", TimelineSeq: 1, Kind: session.ConversationKindHumanMessage,
+				Text: directive,
+			}},
+			"interjections":           []session.HumanInterjection{{ID: "rework-1", Message: directive}},
+			"next_timeline_seq":       2,
+			"pending_unreplied_count": 0,
+		})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(statePath, data, 0o600))
+
+		cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1, StatePath: statePath})
+		require.NoError(t, err)
+
+		res := runRecoveryScenario(t, cp, newFakeGitAdapter(shaBase), 1)
+		require.NoError(t, res.err)
+		require.Equal(t, runner.StatusSucceeded, res.outcome.Status, res.outcome.FailureReason)
+		assert.Equal(t, 1, strings.Count(res.prompt, directive),
+			"the mirrored rework directive must render exactly once, never twice")
+	})
+
+	t.Run("lookalike historical text cannot consume the queued record", func(t *testing.T) {
+		statePath := filepath.Join(t.TempDir(), "cp.json")
+		data, err := json.Marshal(map[string]any{
+			"conversation": []session.ConversationEntry{{
+				ID: "conv-0", TimelineSeq: 1, Kind: session.ConversationKindHumanMessage,
+				Text: directive,
+			}},
+			"interjections":           []session.HumanInterjection{{ID: "rework-2", Message: directive}},
+			"next_timeline_seq":       2,
+			"pending_unreplied_count": 0,
+		})
+		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(statePath, data, 0o600))
+
+		cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1, StatePath: statePath})
+		require.NoError(t, err)
+
+		res := runRecoveryScenario(t, cp, newFakeGitAdapter(shaBase), 1)
+		require.NoError(t, res.err)
+		require.Equal(t, runner.StatusSucceeded, res.outcome.Status, res.outcome.FailureReason)
+		assert.Equal(t, 2, strings.Count(res.prompt, directive),
+			"an unrelated historical entry must not swallow the queued rework directive")
+	})
+}
+
+// QC-002/QC-009: the local control plane tags the mirror it writes so the identity survives a restart.
+func TestLocalNodeControlPlaneTagsEnqueuedMirror(t *testing.T) {
+	ctx := context.Background()
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+	require.NoError(t, err)
+	require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{ID: "chat-7", Message: "hello board"}))
+
+	entries, _, err := cp.ListConversation(ctx, 0)
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	assert.Contains(t, entries[0].ID, "#int=chat-7",
+		"the local mirror must carry the interjection identity, not merely its text")
+}
+
+// bootstrapOverrideControlPlane decorates a NodeControlPlane so a test can plant a legacy (pre-060c)
+// FIFO, a divergent watermark or a control plane that predates BootstrapSessionContext.
+type bootstrapOverrideControlPlane struct {
+	runner.NodeControlPlane
+	override func(runner.SessionBootstrap) (runner.SessionBootstrap, error)
+}
+
+func (d *bootstrapOverrideControlPlane) BootstrapSessionContext(ctx context.Context, epoch uint64) (runner.SessionBootstrap, error) {
+	boot, err := d.NodeControlPlane.BootstrapSessionContext(ctx, epoch)
+	if err != nil {
+		return runner.SessionBootstrap{}, err
+	}
+	if d.override == nil {
+		return boot, nil
+	}
+	return d.override(boot)
+}
+
+type recoveryScenarioResult struct {
+	outcome  runner.NodeOutcome
+	err      error
+	prompt   string
+	branches []string
+}
+
+// runRecoveryScenario drives one real WorkerRunner epoch over the shared bootstrap timeline.
+func runRecoveryScenario(t *testing.T, cp runner.NodeControlPlane, fakeGit *fakeGitAdapter, epoch uint64) recoveryScenarioResult {
+	t.Helper()
+	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	var prompt string
+	launcher := &scriptedSessionLauncher{
+		openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+			func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+				return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+					return &scriptedSession{id: "w-recovery", cfg: cfg, onTurn: func(p string, turnCfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+						prompt = p
+						invokeToolMustOK(t, turnCfg, session.ToolSofaPostMessage, map[string]any{"message": "acknowledged"})
+						invokeToolMustOK(t, turnCfg, session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
+						return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+					}}, nil
+				}}
+			},
+		},
+	}
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane: cp, GitAdapter: fakeGit, BlobStore: blobStore,
+		SandboxEngine: &mockSandboxEngine{}, SessionLauncher: launcher,
+	})
+	require.NoError(t, err)
+	out, runErr := r.Run(context.Background(), runner.NodeExecutionRequest{
+		RunID: "run-recovery", NodeAddr: "worker.impl", Epoch: epoch,
+		RepoURL: "https://github.com/acme/repo.git", BasedSource: "main",
+		Sandboxes: testSandboxes(), Harnesses: testHarnesses(),
+		Worker: workerspec.Config{
+			Sandbox: baseSandboxRef("work"), Harness: baseHarnessRef("copilot"),
+			Model: "gpt-5", SystemPrompt: cty.StringVal("sys"), Prompt: cty.StringVal("go"),
+		},
+	})
+	return recoveryScenarioResult{outcome: out, err: runErr, prompt: prompt}
+}
+
+// seedCompleteCheckpoint writes one complete checkpoint record whose branch is (or is not) aligned.
+func seedCompleteCheckpoint(t *testing.T, cp runner.NodeControlPlane, fakeGit *fakeGitAdapter, epoch, wantSeq uint64, branch, finalSHA, completed string, aligned bool) {
+	t.Helper()
+	ctx := context.Background()
+	seq, err := cp.BeginCheckpoint(ctx, epoch, branch, shaBase, session.DiaryInput{Completed: []string{completed}})
+	require.NoError(t, err)
+	require.Equal(t, wantSeq, seq)
+	require.NoError(t, cp.AppendFinalSHA(ctx, epoch, seq, finalSHA))
+	require.NoError(t, cp.CompleteCheckpoint(ctx, epoch, seq, finalSHA, nil))
+	fakeGit.mu.Lock()
+	fakeGit.branchTips[branch] = finalSHA
+	if aligned {
+		fakeGit.branchContains[branch] = map[string]bool{finalSHA: true}
+	} else {
+		fakeGit.branchContains[branch] = map[string]bool{}
+	}
+	fakeGit.mu.Unlock()
+}
+
+// QC-001: the watermark is the checkpoint that was actually restored, not the newest complete
+// ordinal, and an unfinished record never enters the timeline.
+func TestWorkerRunnerRecoveryUsesAlignedCheckpointAsTimelineWatermark(t *testing.T) {
+	ctx := context.Background()
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+	require.NoError(t, err)
+	fakeGit := newFakeGitAdapter(shaBase)
+
+	// Checkpoint #1 is aligned; checkpoint #2 is complete but its branch no longer contains the
+	// FinalSHA, so RecoverLatestAligned deliberately falls back to #1. Checkpoint #3 never completed.
+	seedCompleteCheckpoint(t, cp, fakeGit, 1, 1, "sofa/ckpt/run-recovery/worker.impl/e1/0001", shaCkpt1, "aligned work", true)
+	seedCompleteCheckpoint(t, cp, fakeGit, 1, 2, "sofa/ckpt/run-recovery/worker.impl/e1/0002", shaCkpt2, "unreachable work", false)
+	_, err = cp.BeginCheckpoint(ctx, 1, "sofa/ckpt/run-recovery/worker.impl/e1/0003", shaBase, session.DiaryInput{Completed: []string{"unfinished work"}})
+	require.NoError(t, err)
+
+	res := runRecoveryScenario(t, cp, fakeGit, 1)
+	require.NoError(t, res.err)
+	require.Equal(t, runner.StatusSucceeded, res.outcome.Status,
+		"a valid fallback to an older aligned checkpoint must not fail the run: %s", res.outcome.FailureReason)
+
+	assert.Contains(t, res.prompt, "aligned work")
+	assert.Contains(t, res.prompt, "Restored Workspace HEAD: Checkpoint #1",
+		"the watermark must be the restored checkpoint")
+	assert.NotContains(t, res.prompt, "unreachable work",
+		"a checkpoint that was not restored must not be replayed")
+	assert.NotContains(t, res.prompt, "unfinished work",
+		"an unfinished checkpoint record must never enter the timeline")
+}
+
+// QC-001: a control plane that predates BootstrapSessionContext must still recover its diary, while
+// a stale-epoch fence must still fail the run.
+func TestWorkerRunnerBootstrapFailureKeepsDiaryFallbackButPropagatesStaleEpoch(t *testing.T) {
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+	require.NoError(t, err)
+	fakeGit := newFakeGitAdapter(shaBase)
+	seedCompleteCheckpoint(t, cp, fakeGit, 1, 1, "sofa/ckpt/run-recovery/worker.impl/e1/0001", shaCkpt1, "legacy diary work", true)
+
+	legacy := &bootstrapOverrideControlPlane{
+		NodeControlPlane: cp,
+		override: func(runner.SessionBootstrap) (runner.SessionBootstrap, error) {
+			return runner.SessionBootstrap{}, errors.New("rpc error: code = Unimplemented desc = no bootstrap")
+		},
+	}
+	res := runRecoveryScenario(t, legacy, fakeGit, 1)
+	require.NoError(t, res.err, "an unimplemented bootstrap must not fail the run")
+	require.Equal(t, runner.StatusSucceeded, res.outcome.Status, res.outcome.FailureReason)
+	assert.Contains(t, res.prompt, "legacy diary work", "the pre-060c diary fallback must survive")
+
+	stale := &bootstrapOverrideControlPlane{
+		NodeControlPlane: cp,
+		override: func(runner.SessionBootstrap) (runner.SessionBootstrap, error) {
+			return runner.SessionBootstrap{}, fmt.Errorf("boot: %w", checkpoint.ErrStaleEpoch)
+		},
+	}
+	staleRes := runRecoveryScenario(t, stale, fakeGit, 1)
+	require.ErrorIs(t, staleRes.err, checkpoint.ErrStaleEpoch,
+		"a fenced bootstrap must never be swallowed by the legacy fallback")
+	assert.Equal(t, runner.StatusFailed, staleRes.outcome.Status)
+}
+
+// QC-002: a message that was drained out of the FIFO but never mirrored onto the timeline is still
+// delivered exactly once, and a mirrored message is never duplicated.
+func TestWorkerRunnerBootstrapDeliversUnmirroredPendingInterjectionOnce(t *testing.T) {
+	ctx := context.Background()
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+	require.NoError(t, err)
+	require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{ID: "mirrored-1", Message: "mirrored instruction"}))
+	_, err = cp.PostBoardMessage(ctx, "already answered")
+	require.NoError(t, err)
+
+	// A pre-060c queue only ever wrote the FIFO, so its entries have no conversation counterpart.
+	legacy := &bootstrapOverrideControlPlane{
+		NodeControlPlane: cp,
+		override: func(boot runner.SessionBootstrap) (runner.SessionBootstrap, error) {
+			boot.PendingInterjections = append(
+				[]session.HumanInterjection{{ID: "legacy-1", Message: "legacy queued note"}},
+				boot.PendingInterjections...,
+			)
+			return boot, nil
+		},
+	}
+	fakeGit := newFakeGitAdapter(shaBase)
+	res := runRecoveryScenario(t, legacy, fakeGit, 1)
+	require.NoError(t, res.err)
+	require.Equal(t, runner.StatusSucceeded, res.outcome.Status, res.outcome.FailureReason)
+
+	assert.Equal(t, 1, strings.Count(res.prompt, "legacy queued note"),
+		"a drained-but-unmirrored message must reach the prompt exactly once")
+	assert.Equal(t, 1, strings.Count(res.prompt, "mirrored instruction"),
+		"a mirrored message must never be delivered twice")
+}
+
+// QC-008: the prescribed QC-exhaustion recovery sequence runs end to end on the real runner and
+// control plane: epoch 1 exhausts max_qc_rounds and FAILs the node, a human board message then
+// wakes it, and epoch 2 must recover the persisted QC-001 blocker, run QC again from a fresh round
+// quota, audit the human instruction, and pass.
+func TestWorkerRunnerQCExhaustionRecoveryRestoresLedgerAndFreshQuota(t *testing.T) {
+	ctx := context.Background()
+	const (
+		runID        = "run-qc-exhaustion-recovery"
+		nodeAddr     = "worker.impl"
+		repoURL      = "https://github.com/acme/qc-recovery.git"
+		humanMessage = "The QC blocker is real: add the guard before asking again."
+	)
+	newControlPlane := func(t *testing.T) *runner.LocalNodeControlPlane {
+		cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+			InitialEpoch: 1,
+			Ledger:       git.NewLedger(git.SourceRef{URL: repoURL, Branch: "main"}),
+			OwnerNode:    nodeAddr,
+		})
+		require.NoError(t, err)
+		return cp
+	}
+	execReq := func(epoch uint64) runner.NodeExecutionRequest {
+		return runner.NodeExecutionRequest{
+			RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
+			RepoURL: repoURL, BasedSource: "main",
+			Sandboxes: testSandboxes(), Harnesses: testHarnesses(),
+			TempRoot: filepath.Join(t.TempDir(), "tmp"),
+			Worker: workerspec.Config{
+				Sandbox:      baseSandboxRef("work"),
+				Harness:      baseHarnessRef("copilot"),
+				Model:        "gpt-5",
+				SystemPrompt: cty.StringVal("Implement the frozen blueprint."),
+				Prompt:       cty.StringVal("Implement the feature."),
+				QC: &workerspec.QCConfig{
+					Criteria:    cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
+					Harness:     baseHarnessRef("antigravity"),
+					MaxQCRounds: 1,
+				},
+			},
+		}
+	}
+	newRunner := func(t *testing.T, cp runner.NodeControlPlane, fakeGit *fakeGitAdapter, launcher runner.SessionLauncher) *runner.WorkerRunner {
+		blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+		require.NoError(t, err)
+		r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+			ControlPlane: cp, GitAdapter: fakeGit, BlobStore: blobStore,
+			SandboxEngine: &mockSandboxEngine{}, SessionLauncher: launcher,
+		})
+		require.NoError(t, err)
+		return r
+	}
+
+	// ---- Epoch 1: the QC audit opens one blocker and the round quota is exhausted. ----
+	cp := newControlPlane(t)
+	fakeGit := newFakeGitAdapter(shaBase)
+	fakeGit.nextCommitSHAs = []string{shaCkpt1, shaCkpt2, shaCkpt3, shaRebase}
+	epoch1 := &scriptedSessionLauncher{openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+		workCompleteOpener(t, "work-e1"),
+		qcOpenReviseOpener(t, "qc-e1", []session.QCIssueInput{{
+			Code:     "missing_guard",
+			Message:  "The empty input path is unguarded.",
+			Severity: session.QCSeverityBlocker,
+		}}),
+	}}
+	out1, err1 := newRunner(t, cp, fakeGit, epoch1).Run(ctx, execReq(1))
+	require.Equal(t, runner.StatusFailed, out1.Status)
+	assert.Contains(t, out1.FailureReason, "qc exhausted after 1 rounds")
+	require.NoError(t, err1)
+	assert.Equal(t, []string{"work", "qc"}, launchPhases(epoch1))
+	snap1, snap1Err := cp.LoadQCLedgerSnapshot(ctx)
+	require.NoError(t, snap1Err)
+	require.Contains(t, string(snap1), "QC-001", "the opened blocker must be persisted before the epoch fails")
+
+	// The human answers the failure on the node board and the node restarts in a fresh epoch.
+	require.NoError(t, cp.AdvanceEpoch(2))
+	posted, postErr := cp.PostHumanBoardMessage(ctx, humanMessage)
+	require.NoError(t, postErr)
+	assert.Equal(t, uint64(2), posted.CurrentEpoch)
+
+	// ---- Epoch 2: the restored ledger, the fresh quota and the board message all reach the agent. ----
+	var (
+		mu           sync.Mutex
+		workPrompts  []string
+		qcSysPrompts []string
+	)
+	epoch2 := &scriptedSessionLauncher{openers: []func(string, runner.SessionLaunchRequest) harnessruntime.Opener{
+		func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+			return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+				return &scriptedSession{id: "work-e2", cfg: cfg, onTurn: func(prompt string, turnCfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+					mu.Lock()
+					workPrompts = append(workPrompts, prompt)
+					mu.Unlock()
+					invokeToolMustOK(t, turnCfg, session.ToolSofaPostMessage, map[string]any{"message": "guard added as requested"})
+					invokeToolMustOK(t, turnCfg, session.ToolSofaCompleteWork, map[string]any{"summary": "guard added"})
+					return harnessruntime.TurnSummary{FinalContent: "done"}, nil
+				}}, nil
+			}}
+		},
+		func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
+			return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
+				mu.Lock()
+				qcSysPrompts = append(qcSysPrompts, cfg.SystemPrompt)
+				mu.Unlock()
+				return &scriptedSession{id: "qc-e2", cfg: cfg, onTurn: func(_ string, turnCfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
+					invokeToolMustOK(t, turnCfg, session.ToolSofaQCResolveIssues, map[string]any{
+						"ids":                 []string{"QC-001"},
+						"resolution_evidence": "guard added and covered by a regression test",
+					})
+					invokeToolMustOK(t, turnCfg, session.ToolSofaQCSubmitVerdict, map[string]any{
+						"decision": "pass",
+						"summary":  "blocker resolved",
+					})
+					return harnessruntime.TurnSummary{FinalContent: "pass"}, nil
+				}}, nil
+			}}
+		},
+	}}
+	out2, err2 := newRunner(t, cp, fakeGit, epoch2).Run(ctx, execReq(2))
+	require.NoError(t, err2)
+	require.Equal(t, runner.StatusSucceeded, out2.Status, out2.FailureReason)
+	assert.Equal(t, []string{"work", "qc"}, launchPhases(epoch2),
+		"a recovered node must run a full fresh QC round despite the exhausted previous epoch")
+
+	mu.Lock()
+	defer mu.Unlock()
+	require.Len(t, workPrompts, 1)
+	assert.Contains(t, workPrompts[0], "QC-001",
+		"the recovered blocker must be restored into the new epoch's work prompt")
+	assert.Contains(t, workPrompts[0], humanMessage,
+		"the human board message that woke the node must reach the agent")
+	require.Len(t, qcSysPrompts, 1)
+	assert.Contains(t, qcSysPrompts[0], humanMessage,
+		"the same epoch's QC audit must see the human instruction")
+
+	snapshot, snapErr := cp.LoadQCLedgerSnapshot(ctx)
+	require.NoError(t, snapErr)
+	var restored session.QCLedger
+	require.NoError(t, restored.Restore(snapshot))
+	assert.Empty(t, restored.OpenBlockerIssuesSnapshot(), "the resolved blocker must be closed in the persisted ledger")
 }

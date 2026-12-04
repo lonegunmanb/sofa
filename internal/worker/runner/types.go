@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -73,6 +74,35 @@ type NodeControlPlane interface {
 	SaveQCLedgerSnapshot(ctx context.Context, epoch uint64, snapshot []byte) error
 	LoadQCLedgerSnapshot(ctx context.Context) ([]byte, error)
 	RegisterWorkBranch(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) error
+	// BootstrapSessionContext returns checkpoints, board conversation and the drained pending
+	// interjections in one atomic, epoch-fenced call.
+	BootstrapSessionContext(ctx context.Context, epoch uint64) (SessionBootstrap, error)
+	// ListConversation returns conversation entries after the exclusive afterSeq cursor.
+	ListConversation(ctx context.Context, afterSeq uint64) ([]session.ConversationEntry, int, error)
+	// PostBoardMessage appends a human board message and reports whether it woke the node.
+	PostBoardMessage(ctx context.Context, text string) (BoardPostResult, error)
+}
+
+// SessionBootstrap is the single-shot Turn-1 payload: it can never be assembled from two
+// independent reads, because the pending interjections it carries are drained atomically.
+type SessionBootstrap struct {
+	CurrentEpoch          uint64
+	Checkpoints           []checkpoint.CheckpointRecord
+	Conversation          []session.ConversationEntry
+	UnrepliedHumanCount   int
+	RestoredCheckpointSeq uint64
+	NextTimelineSeq       uint64
+	PendingInterjections  []session.HumanInterjection
+	// StaleEpoch reports that the requesting epoch was fenced off by a newer epoch. Nothing was
+	// drained in that case: the stale worker must not consume a newer epoch's messages.
+	StaleEpoch bool
+}
+
+// BoardPostResult reports the persisted agent reply position on the node board.
+type BoardPostResult struct {
+	Seq          uint64
+	CurrentEpoch uint64
+	Reply        string
 }
 
 // SessionLaunchRequest describes the container and plugin parameters for launching a Work or QC session.
@@ -419,6 +449,12 @@ type persistedControlPlaneState struct {
 	Interjections          []session.HumanInterjection          `json:"interjections,omitempty"`
 	QCLedgerSnapshot       []byte                               `json:"qc_ledger_snapshot,omitempty"`
 	RegisteredWorkBranches map[string]registeredWorkBranchEntry `json:"registered_work_branches,omitempty"`
+	Conversation           []session.ConversationEntry          `json:"conversation,omitempty"`
+	NextTimelineSeq        uint64                               `json:"next_timeline_seq,omitempty"`
+	PendingUnrepliedCount  int                                  `json:"pending_unreplied_count,omitempty"`
+	// CheckpointTimelineSeqs maps a checkpoint Seq to the TimelineSeq it occupies, so standalone
+	// recovery interleaves checkpoints with board messages exactly like the Dapr actor.
+	CheckpointTimelineSeqs map[uint64]uint64 `json:"checkpoint_timeline_seqs,omitempty"`
 }
 
 // LocalNodeControlPlane is a thread-safe in-memory and optional JSON-backed Stage 2 NodeControlPlane
@@ -433,6 +469,10 @@ type LocalNodeControlPlane struct {
 	interjections          []session.HumanInterjection
 	qcLedgerSnapshot       []byte
 	registeredWorkBranches map[string]registeredWorkBranchEntry
+	conversation           []session.ConversationEntry
+	nextTimelineSeq        uint64
+	pendingUnrepliedCount  int
+	checkpointTimelineSeqs map[uint64]uint64
 }
 
 var _ NodeControlPlane = (*LocalNodeControlPlane)(nil)
@@ -481,6 +521,12 @@ func NewLocalNodeControlPlane(opts LocalNodeControlPlaneOptions) (*LocalNodeCont
 			}
 			cp.interjections = append([]session.HumanInterjection(nil), loaded.Interjections...)
 			cp.qcLedgerSnapshot = append([]byte(nil), loaded.QCLedgerSnapshot...)
+			cp.conversation = append([]session.ConversationEntry(nil), loaded.Conversation...)
+			cp.nextTimelineSeq = loaded.NextTimelineSeq
+			cp.pendingUnrepliedCount = loaded.PendingUnrepliedCount
+			if loaded.CheckpointTimelineSeqs != nil {
+				cp.checkpointTimelineSeqs = loaded.CheckpointTimelineSeqs
+			}
 			if loaded.RegisteredWorkBranches != nil {
 				cp.registeredWorkBranches = loaded.RegisteredWorkBranches
 			}
@@ -496,16 +542,15 @@ func NewLocalNodeControlPlane(opts LocalNodeControlPlaneOptions) (*LocalNodeCont
 func (c *LocalNodeControlPlane) EnqueueInterjection(item session.HumanInterjection) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	snap := c.snapshotLocked()
 	next := append(append([]session.HumanInterjection(nil), c.interjections...), item)
-	if err := c.persistLocked(persistedControlPlaneState{
-		Interjections:          next,
-		QCLedgerSnapshot:       c.qcLedgerSnapshot,
-		RegisteredWorkBranches: c.registeredWorkBranches,
-	}); err != nil {
-		return err
-	}
 	c.interjections = next
-	return nil
+	// Mirror the message onto the same timeline the Dapr actor keeps, so a message queued on the
+	// local path is visible to the prompt composition and counts against the unreplied hard gate.
+	// The entry carries the interjection identity so a later bootstrap consumes this record instead
+	// of delivering the same words a second time.
+	c.appendTimelineEntryWithIdentityLocked(session.ConversationKindHumanMessage, item.Message, item.ID)
+	return c.commitLocked(snap, "queued interjection")
 }
 
 // DrainInterjections atomically drains and returns queued human interjections.
@@ -519,15 +564,74 @@ func (c *LocalNodeControlPlane) DrainInterjections(ctx context.Context) ([]sessi
 		return nil, nil
 	}
 	drained := append([]session.HumanInterjection(nil), c.interjections...)
-	if err := c.persistLocked(persistedControlPlaneState{
-		Interjections:          nil,
-		QCLedgerSnapshot:       c.qcLedgerSnapshot,
-		RegisteredWorkBranches: c.registeredWorkBranches,
-	}); err != nil {
+	c.interjections = nil
+	if err := c.persistLocked(); err != nil {
+		// Nothing was handed to the caller, so the queue has to survive the failed write.
+		c.interjections = drained
 		return nil, err
 	}
-	c.interjections = nil
 	return drained, nil
+}
+
+// controlPlaneStateSnapshot captures every field a standalone board write mutates. A write that
+// cannot be persisted must be behaviourally a no-op: without the rollback a failed enqueue duplicates
+// the record on retry, and a failed agent reply clears the in-memory reply gate even though the reply
+// was never committed, so the next phase-boundary refresh would let the node finish with an
+// unanswered operator message.
+type controlPlaneStateSnapshot struct {
+	interjections          []session.HumanInterjection
+	conversation           []session.ConversationEntry
+	nextTimelineSeq        uint64
+	pendingUnrepliedCount  int
+	qcLedgerSnapshot       []byte
+	registeredWorkBranches map[string]registeredWorkBranchEntry
+}
+
+// snapshotLocked deep-copies the mutable state so in-place appends cannot corrupt the snapshot.
+// Callers must hold c.mu.
+func (c *LocalNodeControlPlane) snapshotLocked() controlPlaneStateSnapshot {
+	branches := make(map[string]registeredWorkBranchEntry, len(c.registeredWorkBranches))
+	for k, v := range c.registeredWorkBranches {
+		branches[k] = v
+	}
+	return controlPlaneStateSnapshot{
+		interjections:          append([]session.HumanInterjection(nil), c.interjections...),
+		conversation:           append([]session.ConversationEntry(nil), c.conversation...),
+		nextTimelineSeq:        c.nextTimelineSeq,
+		pendingUnrepliedCount:  c.pendingUnrepliedCount,
+		qcLedgerSnapshot:       append([]byte(nil), c.qcLedgerSnapshot...),
+		registeredWorkBranches: branches,
+	}
+}
+
+// restoreLocked republishes a snapshot taken before a failed write. Callers must hold c.mu.
+func (c *LocalNodeControlPlane) restoreLocked(snap controlPlaneStateSnapshot) {
+	c.interjections = snap.interjections
+	c.conversation = snap.conversation
+	c.nextTimelineSeq = snap.nextTimelineSeq
+	c.pendingUnrepliedCount = snap.pendingUnrepliedCount
+	c.qcLedgerSnapshot = snap.qcLedgerSnapshot
+	c.registeredWorkBranches = snap.registeredWorkBranches
+}
+
+// commitLocked persists the staged state and rolls the entire mutation back when the write fails, so
+// the file and memory can never disagree and a caller can safely retry. Callers must hold c.mu.
+func (c *LocalNodeControlPlane) commitLocked(snap controlPlaneStateSnapshot, what string) error {
+	if err := c.persistLocked(); err != nil {
+		c.restoreLocked(snap)
+		return fmt.Errorf("persist %s: %w", what, err)
+	}
+	return nil
+}
+
+// AdvanceEpoch advances the authoritative epoch under the control-plane ownership lock, so an epoch
+// advance can never interleave with BootstrapSessionContext's fence-then-drain: the embedded store's
+// own mutex only serializes the store, which would let an old execution pass the fence, get preempted,
+// and then drain the queue after the authoritative epoch had already moved on.
+func (c *LocalNodeControlPlane) AdvanceEpoch(nextEpoch uint64) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.LocalNodeStateStore.AdvanceEpoch(nextEpoch)
 }
 
 // HasPendingInterjections reports whether one or more operator interjections are queued.
@@ -550,16 +654,10 @@ func (c *LocalNodeControlPlane) SaveQCLedgerSnapshot(ctx context.Context, epoch 
 	if epoch != c.CurrentEpoch() {
 		return checkpoint.ErrStaleEpoch
 	}
+	snap := c.snapshotLocked()
 	copied := append([]byte(nil), snapshot...)
-	if err := c.persistLocked(persistedControlPlaneState{
-		Interjections:          c.interjections,
-		QCLedgerSnapshot:       copied,
-		RegisteredWorkBranches: c.registeredWorkBranches,
-	}); err != nil {
-		return err
-	}
 	c.qcLedgerSnapshot = copied
-	return nil
+	return c.commitLocked(snap, "QC ledger snapshot")
 }
 
 // LoadQCLedgerSnapshot returns a defensive copy of the saved QC ledger snapshot, if any.
@@ -623,22 +721,282 @@ func (c *LocalNodeControlPlane) RegisterWorkBranch(ctx context.Context, epoch ui
 		BaseSHA: baseSHA,
 		Epoch:   epoch,
 	}
-	if err := c.persistLocked(persistedControlPlaneState{
-		Interjections:          c.interjections,
-		QCLedgerSnapshot:       c.qcLedgerSnapshot,
-		RegisteredWorkBranches: nextBranches,
-	}); err != nil {
-		return err
-	}
+	snap := c.snapshotLocked()
 	c.registeredWorkBranches = nextBranches
-	return nil
+	return c.commitLocked(snap, "registered work branch")
 }
 
-func (c *LocalNodeControlPlane) persistLocked(state persistedControlPlaneState) error {
+// BootstrapSessionContext returns checkpoints, conversation and the drained pending interjections
+// in one call so the local (non-Dapr) path has the exact same single-delivery guarantee as the
+// remote NodeControlPlane.
+func (c *LocalNodeControlPlane) BootstrapSessionContext(ctx context.Context, epoch uint64) (SessionBootstrap, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return SessionBootstrap{}, ctx.Err()
+	}
+	// One critical section covers the fence, the checkpoint snapshot and the drain: the queue is
+	// mutated here, so a zero or stale epoch must be rejected before anything is read, exactly like
+	// the Dapr actor's BootstrapSessionContext. A zero epoch is never a valid owner, so it is refused
+	// explicitly rather than comparing it against the stored value. AdvanceEpoch takes the same lock,
+	// so the epoch cannot move between the fence and the drain: a stale execution is rejected instead
+	// of draining the queue after the authoritative epoch has advanced.
+	c.mu.Lock()
+	current := c.CurrentEpoch()
+	if epoch == 0 || epoch != current {
+		c.mu.Unlock()
+		return SessionBootstrap{}, fmt.Errorf("%w: bootstrap for epoch %d, node is at %d",
+			checkpoint.ErrStaleEpoch, epoch, current)
+	}
+	// The drain is a transaction: the pre-drain snapshot is kept so a failed write can be rolled back.
+	// A bootstrap that returns an error delivered nothing, so a retry must still see every message.
+	snap := c.snapshotLocked()
+
+	checkpointsOut, err := c.LocalNodeStateStore.ListCheckpoints(ctx)
+	if err != nil {
+		c.mu.Unlock()
+		return SessionBootstrap{}, err
+	}
+	c.projectCheckpointTimelineSeqsLocked(checkpointsOut)
+	// Defence in depth: the ownership lock already stops an epoch advance from interleaving, but the
+	// drain is the point of no return, so the fence is re-validated here exactly like a store
+	// transaction would. A move means this execution is stale and must not consume the queue.
+	if fresh := c.CurrentEpoch(); fresh != current {
+		c.mu.Unlock()
+		return SessionBootstrap{}, fmt.Errorf("%w: bootstrap for epoch %d, node is at %d",
+			checkpoint.ErrStaleEpoch, epoch, fresh)
+	}
+	conversationOut := append([]session.ConversationEntry(nil), c.conversation...)
+	pending := append([]session.HumanInterjection(nil), c.interjections...)
+	c.interjections = nil
+	count := c.pendingUnrepliedCount
+	nextSeq := c.nextTimelineSeq
+	if err := c.persistLocked(); err != nil {
+		c.restoreLocked(snap)
+		c.mu.Unlock()
+		return SessionBootstrap{}, fmt.Errorf("persist drained control-plane state: %w", err)
+	}
+	c.mu.Unlock()
+
+	var restored uint64
+	for _, rec := range checkpointsOut {
+		if rec.Status == checkpoint.StatusComplete && rec.Seq > restored {
+			restored = rec.Seq
+		}
+	}
+	sort.Slice(checkpointsOut, func(i, j int) bool { return checkpointsOut[i].Seq < checkpointsOut[j].Seq })
+	sort.Slice(conversationOut, func(i, j int) bool { return conversationOut[i].TimelineSeq < conversationOut[j].TimelineSeq })
+	if nextSeq == 0 {
+		nextSeq = 1
+	}
+	return SessionBootstrap{
+		CurrentEpoch:          current,
+		Checkpoints:           checkpointsOut,
+		Conversation:          conversationOut,
+		UnrepliedHumanCount:   count,
+		RestoredCheckpointSeq: restored,
+		NextTimelineSeq:       nextSeq,
+		PendingInterjections:  pending,
+	}, nil
+}
+
+// ListConversation returns conversation entries after the exclusive afterSeq cursor.
+func (c *LocalNodeControlPlane) ListConversation(ctx context.Context, afterSeq uint64) ([]session.ConversationEntry, int, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, 0, ctx.Err()
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entries := make([]session.ConversationEntry, 0, len(c.conversation))
+	for _, entry := range c.conversation {
+		if entry.TimelineSeq > afterSeq {
+			entries = append(entries, entry)
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].TimelineSeq < entries[j].TimelineSeq })
+	return entries, c.pendingUnrepliedCount, nil
+}
+
+// PostHumanBoardMessage appends a human board message. It is the human-side counterpart of
+// PostBoardMessage (which records the agent reply) and is what raises the unreplied counter that
+// the hard gate reads after a bootstrap.
+func (c *LocalNodeControlPlane) PostHumanBoardMessage(ctx context.Context, text string) (BoardPostResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return BoardPostResult{}, ctx.Err()
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return BoardPostResult{}, errors.New("board message text is required")
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	snap := c.snapshotLocked()
+	seq := c.appendTimelineEntryLocked(session.ConversationKindHumanMessage, trimmed)
+	if err := c.commitLocked(snap, "human board message"); err != nil {
+		return BoardPostResult{}, err
+	}
+	return BoardPostResult{Seq: seq, CurrentEpoch: c.CurrentEpoch()}, nil
+}
+
+func (c *LocalNodeControlPlane) PostBoardMessage(ctx context.Context, text string) (BoardPostResult, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return BoardPostResult{}, ctx.Err()
+	}
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" {
+		return BoardPostResult{}, errors.New("board message text is required")
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	snap := c.snapshotLocked()
+	seq := c.appendTimelineEntryLocked(session.ConversationKindAgentReply, trimmed)
+	c.pendingUnrepliedCount = 0
+	if err := c.commitLocked(snap, "agent board reply"); err != nil {
+		return BoardPostResult{}, err
+	}
+	return BoardPostResult{Seq: seq, CurrentEpoch: c.CurrentEpoch(), Reply: trimmed}, nil
+}
+
+// conversationIdentityTag delimits the queue identity a mirrored timeline entry stands for. The
+// Dapr NodeActor writes the same encoding (internal/actor/node.ConversationIdentityTag); it lives in
+// the entry ID because session.ConversationEntry is a frozen contract with no free field.
+const conversationIdentityTag = "#int="
+
+// conversationEntryID builds a persisted entry ID, tagging a mirror with the queue identity it
+// stands for so message text is never used as an identity.
+func conversationEntryID(seq uint64, identity string) string {
+	id := fmt.Sprintf("conv-%d", seq)
+	if trimmed := strings.TrimSpace(identity); trimmed != "" {
+		id += conversationIdentityTag + trimmed
+	}
+	return id
+}
+
+// conversationEntryIdentity returns the queue identity a timeline entry mirrors, if any.
+func conversationEntryIdentity(entry session.ConversationEntry) (string, bool) {
+	idx := strings.Index(entry.ID, conversationIdentityTag)
+	if idx < 0 {
+		return "", false
+	}
+	identity := strings.TrimSpace(entry.ID[idx+len(conversationIdentityTag):])
+	return identity, identity != ""
+}
+
+// allocateTimelineSeqLocked hands out the next repo-wide monotonic TimelineSeq. Callers must hold c.mu.
+func (c *LocalNodeControlPlane) allocateTimelineSeqLocked() uint64 {
+	if c.nextTimelineSeq == 0 {
+		var highest uint64
+		for _, entry := range c.conversation {
+			if entry.TimelineSeq > highest {
+				highest = entry.TimelineSeq
+			}
+		}
+		for _, seq := range c.checkpointTimelineSeqs {
+			if seq > highest {
+				highest = seq
+			}
+		}
+		c.nextTimelineSeq = highest + 1
+	}
+	seq := c.nextTimelineSeq
+	c.nextTimelineSeq++
+	return seq
+}
+
+// BeginCheckpoint allocates the checkpoint's position on the same persisted timeline the board
+// messages use, so standalone recovery interleaves checkpoints and messages exactly like the Dapr
+// actor does. Without the override the record would carry TimelineSeq zero and replay as a legacy
+// checkpoint ahead of every message.
+func (c *LocalNodeControlPlane) BeginCheckpoint(ctx context.Context, epoch uint64, branch, initialSHA string, diary session.DiaryInput) (uint64, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	seq, err := c.LocalNodeStateStore.BeginCheckpoint(ctx, epoch, branch, initialSHA, diary)
+	if err != nil {
+		return 0, err
+	}
+	if c.checkpointTimelineSeqs == nil {
+		c.checkpointTimelineSeqs = make(map[uint64]uint64)
+	}
+	c.checkpointTimelineSeqs[seq] = c.allocateTimelineSeqLocked()
+	if err := c.persistLocked(); err != nil {
+		// The position was never published, so the ordinal must not be reported as interleaved.
+		delete(c.checkpointTimelineSeqs, seq)
+		return 0, fmt.Errorf("persist checkpoint timeline position: %w", err)
+	}
+	return seq, nil
+}
+
+// ListCheckpoints projects the persisted checkpoint timeline positions onto the store's records.
+func (c *LocalNodeControlPlane) ListCheckpoints(ctx context.Context) ([]checkpoint.CheckpointRecord, error) {
+	records, err := c.LocalNodeStateStore.ListCheckpoints(ctx)
+	if err != nil {
+		return nil, err
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	c.projectCheckpointTimelineSeqsLocked(records)
+	return records, nil
+}
+
+// projectCheckpointTimelineSeqsLocked fills in the interleaved position of every checkpoint this
+// control plane sequenced. Records that predate the allocation keep zero and stay legacy.
+func (c *LocalNodeControlPlane) projectCheckpointTimelineSeqsLocked(records []checkpoint.CheckpointRecord) {
+	if len(c.checkpointTimelineSeqs) == 0 {
+		return
+	}
+	for i := range records {
+		if records[i].TimelineSeq != 0 {
+			continue
+		}
+		if timelineSeq, ok := c.checkpointTimelineSeqs[records[i].Seq]; ok {
+			records[i].TimelineSeq = timelineSeq
+		}
+	}
+}
+
+// appendTimelineEntryLocked allocates the next repo-wide monotonic TimelineSeq and appends the entry
+// to the local conversation, counting human messages exactly like the Dapr actor does.
+func (c *LocalNodeControlPlane) appendTimelineEntryLocked(kind session.ConversationKind, text string) uint64 {
+	return c.appendTimelineEntryWithIdentityLocked(kind, text, "")
+}
+
+// appendTimelineEntryWithIdentityLocked is appendTimelineEntryLocked for an entry that mirrors a
+// queued human input, tagged with the identity of the FIFO record it stands for.
+func (c *LocalNodeControlPlane) appendTimelineEntryWithIdentityLocked(kind session.ConversationKind, text, identity string) uint64 {
+	seq := c.allocateTimelineSeqLocked()
+	trimmed := strings.TrimSpace(text)
+	c.conversation = append(c.conversation, session.ConversationEntry{
+		ID:          conversationEntryID(seq, identity),
+		TimelineSeq: seq,
+		Epoch:       c.CurrentEpoch(),
+		Kind:        kind,
+		Text:        trimmed,
+		CreatedAt:   time.Now().UTC(),
+	})
+	if kind == session.ConversationKindHumanMessage {
+		c.pendingUnrepliedCount++
+	}
+	return seq
+}
+
+// persistLocked snapshots the receiver's in-memory state. Callers must mutate the fields first so
+// the file can never disagree with memory.
+func (c *LocalNodeControlPlane) persistLocked() error {
 	if c.statePath == "" {
 		return nil
 	}
-	data, err := json.MarshalIndent(state, "", "  ")
+	data, err := json.MarshalIndent(persistedControlPlaneState{
+		Interjections:          c.interjections,
+		QCLedgerSnapshot:       c.qcLedgerSnapshot,
+		RegisteredWorkBranches: c.registeredWorkBranches,
+		Conversation:           c.conversation,
+		NextTimelineSeq:        c.nextTimelineSeq,
+		PendingUnrepliedCount:  c.pendingUnrepliedCount,
+		CheckpointTimelineSeqs: c.checkpointTimelineSeqs,
+	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode control-plane state: %w", err)
 	}

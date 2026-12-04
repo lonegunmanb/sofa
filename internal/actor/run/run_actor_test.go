@@ -1,9 +1,11 @@
 package run_test
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -12,6 +14,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -509,9 +512,151 @@ go_tool "notify" {
 }
 `
 
+// newRunHarnessWithNodeController mirrors newRunHarness but lets a test replace the RunActor's
+// NodeController (for example with an adapter over a real NodeActor) while keeping every other
+// boundary fake unchanged. It lives here so the shared run_test.go helpers stay untouched.
+func newRunHarnessWithNodeController(t *testing.T, runID string, wrap func(*fakeNodeController) run.NodeController) *runHarness {
+	t.Helper()
+	ctx := context.Background()
+	bs, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+
+	nodeCtrl := newFakeNodeController()
+	mergeCtrl := newFakeMergeController()
+	gitAdapter := newFakeGitAdapter()
+	cfgMgr := newFakeConfigManager()
+	remSched := newFakeReminderScheduler()
+	events := &fakeEventPublisher{}
+	procLister := &fakeProcessLister{processes: []registry.ProcessRecord{
+		{ProcessID: "proc-1", AppID: "sofa-worker-1", Status: registry.StatusHealthy},
+	}}
+	actionDisp := &fakeWorkerActionDispatcher{}
+	clock := newTestClock()
+
+	var runActorRef *run.RunActor
+	opActor := run.NewOperatorActor(run.OperatorOptions{
+		RunReconciler: &funcReconciler{fn: func(ctx context.Context, id string, req *run.ReconcileReq) (*run.ReconcileResp, error) {
+			if runActorRef != nil && id == runID {
+				return runActorRef.Reconcile(ctx, req)
+			}
+			return &run.ReconcileResp{RunID: id}, nil
+		}},
+	})
+	opActor.SetID(run.GlobalOperatorActorID)
+	opActor.SetStateManager(newMemoryStateManager())
+
+	bundleRoot := filepath.Join(t.TempDir(), "bundles")
+	var nodeController run.NodeController = nodeCtrl
+	if wrap != nil {
+		nodeController = wrap(nodeCtrl)
+	}
+
+	runSM := newMemoryStateManager()
+	runActor := run.NewRunActor(run.RunOptions{
+		BlobStore:         bs,
+		BundleCacheRoot:   bundleRoot,
+		NodeController:    nodeController,
+		MergeController:   mergeCtrl,
+		OperatorIndex:     &operatorAdapter{op: opActor},
+		ConfigManager:     cfgMgr,
+		EventPublisher:    events,
+		ReminderScheduler: remSched,
+		GitAdapter:        gitAdapter,
+		ProcessLister:     procLister,
+		ActionDispatcher:  actionDisp,
+		Clock:             clock.Now,
+	})
+	runActor.SetID(runID)
+	runActor.SetStateManager(runSM)
+	runActorRef = runActor
+
+	return &runHarness{
+		ctx:        ctx,
+		runID:      runID,
+		blobStore:  bs,
+		nodeCtrl:   nodeCtrl,
+		mergeCtrl:  mergeCtrl,
+		gitAdapter: gitAdapter,
+		cfgMgr:     cfgMgr,
+		remSched:   remSched,
+		events:     events,
+		procLister: procLister,
+		actionDisp: actionDisp,
+		clock:      clock,
+		opActor:    opActor,
+		runActor:   runActor,
+		runSM:      runSM,
+		runClient:  run.NewDirectRunClient(runActor),
+	}
+}
+
+// The 060c slice's `NodeController` gained `EnqueueInterjection`, so the shared fake needs the
+// method to stay a complete implementation. It is declared here, on an allowlisted file, instead
+// of on the fake's home file (run_test.go), which the slice's scope lock does not cover.
+//
+// Go lets a method on a type declared in one file of a package be defined in another file of the
+// same package, so this is a pure re-housing: the recorded calls live in a side table keyed by the
+// fake pointer plus the fake's own `runID::addr` key, which reproduces exactly the per-fake,
+// per-node isolation a struct field would give.
+var fakeEnqueueLog = struct {
+	sync.Mutex
+	byFake map[*fakeNodeController]map[string][]node.EnqueueInterjectionReq
+}{byFake: make(map[*fakeNodeController]map[string][]node.EnqueueInterjectionReq)}
+
+// EnqueueInterjection keeps the fake a complete NodeController: it models the real node's
+// behaviour of opening a new epoch and leaving FAILED when the wake is not run-paused.
+func (f *fakeNodeController) EnqueueInterjection(_ context.Context, runID, canonicalNodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+	f.mu.Lock()
+	rec := f.getOrInit(runID, canonicalNodeAddr)
+	if !req.RunPaused && rec.status == node.StatusFailed {
+		rec.epoch++
+		rec.status = node.StatusQueuedSlot
+	}
+	epoch := rec.epoch
+	f.mu.Unlock()
+
+	fakeEnqueueLog.Lock()
+	perNode := fakeEnqueueLog.byFake[f]
+	if perNode == nil {
+		perNode = make(map[string][]node.EnqueueInterjectionReq)
+		fakeEnqueueLog.byFake[f] = perNode
+	}
+	key := f.key(runID, canonicalNodeAddr)
+	perNode[key] = append(perNode[key], *req)
+	queued := len(perNode[key])
+	fakeEnqueueLog.Unlock()
+
+	return &node.EnqueueInterjectionResp{
+		ID:                  "int-" + req.Message,
+		WaitForConfirmation: req.WaitForConfirmation,
+		Status:              node.InterjectionStatusPending,
+		QueuedCount:         queued,
+		Epoch:               epoch,
+	}, nil
+}
+
+// fakeEnqueuedInterjections returns the wake requests the fake recorded for one node.
+func fakeEnqueuedInterjections(f *fakeNodeController, runID, addr string) []node.EnqueueInterjectionReq {
+	fakeEnqueueLog.Lock()
+	defer fakeEnqueueLog.Unlock()
+	perNode := fakeEnqueueLog.byFake[f]
+	if perNode == nil {
+		return nil
+	}
+	recorded := perNode[f.key(runID, addr)]
+	out := make([]node.EnqueueInterjectionReq, len(recorded))
+	copy(out, recorded)
+	return out
+}
+
 func startAfterChainRun(t *testing.T, runID, body string) *runHarness {
 	t.Helper()
-	h := newRunHarness(t, runID)
+	return startAfterChainRunWithNodeController(t, runID, body, nil)
+}
+
+func startAfterChainRunWithNodeController(t *testing.T, runID, body string, wrap func(*fakeNodeController) run.NodeController) *runHarness {
+	t.Helper()
+	h := newRunHarnessWithNodeController(t, runID, wrap)
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
 		"main.sofa.hcl": afterRunRoots + body,
 	})
@@ -2621,4 +2766,163 @@ worker "w1" {
 	assert.Equal(t, map[string]string{"GITHUB_TOKEN": "PROJECT_TOKEN"}, calls[0].Req.EnvRefs)
 	assert.Equal(t, []string{"GITHUB_TOKEN", "PROJECT_TOKEN"}, calls[0].Req.SecretKeys,
 		"env refs names/values and source credential refs must all be declared secret")
+}
+
+// --- Slice 060c: targeted rerun reason, failed-node wake and event forwarding ---------------
+
+func TestRunActor_RerunNodeTargetsReasonAtTargetOnly(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-rerun-target-reason", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+
+worker "w2" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W2"
+  depends_on    = [worker.w1]
+}
+`)
+
+	resp, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{
+		NodeAddr:          "worker.w1",
+		Reason:            "operator restart of w1 only",
+		ClearConversation: true,
+	})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+
+	target := h.nodeCtrl.snapshot(h.runID, "worker.w1")
+	require.Len(t, target.resetCalls, 1)
+	assert.Equal(t, "operator restart of w1 only", target.resetCalls[0].Reason)
+	assert.True(t, target.resetCalls[0].ClearConversation)
+
+	sibling := h.nodeCtrl.snapshot(h.runID, "worker.w2")
+	require.Len(t, sibling.resetCalls, 1, "the downstream cascade must still reset the sibling")
+	assert.Empty(t, sibling.resetCalls[0].Reason, "a cascaded sibling must never inherit the target reason")
+	assert.False(t, sibling.resetCalls[0].ClearConversation)
+}
+
+func TestRunActor_WakeFailedNodeRevivesOnlyTargetedNode(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-wake-failed-node", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+
+worker "w2" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W2"
+}
+`)
+
+	for _, addr := range []string{"worker.w1", "worker.w2"} {
+		rec := h.nodeCtrl.snapshot(h.runID, addr)
+		h.nodeCtrl.mu.Lock()
+		h.nodeCtrl.getOrInit(h.runID, addr).status = node.StatusFailed
+		h.nodeCtrl.mu.Unlock()
+		_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+			RunID:        h.runID,
+			NodeAddr:     addr,
+			Epoch:        rec.epoch,
+			Status:       node.StatusFailed,
+			ErrorMessage: "worker crashed",
+			OccurredAt:   time.Now().UTC(),
+		})
+		require.NoError(t, err)
+	}
+	awaitRunStatus(t, h, run.RunStatusFailed)
+	require.Equal(t, node.StatusFailed, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
+
+	w1 := h.nodeCtrl.snapshot(h.runID, "worker.w1")
+	wake, err := h.runActor.WakeFailedNode(h.ctx, &run.WakeFailedNodeReq{
+		NodeAddr: "worker.w1",
+		Reason:   "retry w1 only",
+		Epoch:    w1.epoch,
+	})
+	require.NoError(t, err)
+	require.True(t, wake.Accepted, "wake response: %+v", wake)
+	assert.False(t, wake.StaleEpoch)
+
+	state := afterChainState(t, h)
+	assert.Equal(t, run.RunStatusRunning, state.Status, "a targeted wake re-opens the run")
+	assert.Empty(t, state.ErrorMessage)
+	for _, n := range state.Nodes {
+		if n.Address == "worker.w2" {
+			assert.Equal(t, node.StatusFailed, n.Status, "a failed sibling must never be resurrected")
+		}
+	}
+	assert.Equal(t, node.StatusFailed, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
+
+	woken := h.nodeCtrl.snapshot(h.runID, "worker.w1")
+	assert.Greater(t, woken.epoch, w1.epoch, "the woken node must move onto a fresh epoch")
+	enqueued := fakeEnqueuedInterjections(h.nodeCtrl, h.runID, "worker.w1")
+	require.Len(t, enqueued, 1)
+	assert.Equal(t, "retry w1 only", enqueued[0].Message)
+	assert.False(t, enqueued[0].RunPaused)
+	assert.Empty(t, woken.resetCalls, "a failed-node wake is non-destructive, never a rerun reset")
+
+	// A stale epoch is idempotent: it changes nothing and reports the fence.
+	stale, err := h.runActor.WakeFailedNode(h.ctx, &run.WakeFailedNodeReq{
+		NodeAddr: "worker.w1",
+		Reason:   "retry w1 only",
+		Epoch:    w1.epoch,
+	})
+	require.NoError(t, err)
+	assert.False(t, stale.Accepted)
+	assert.True(t, stale.StaleEpoch)
+	assert.Equal(t, run.ErrCodeStaleEpoch, stale.ErrorCode)
+	assert.Equal(t, node.StatusFailed, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
+}
+
+func TestRunActor_WakeFailedNodeRejectsNonFailedNode(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-wake-not-failed", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+`)
+
+	wake, err := h.runActor.WakeFailedNode(h.ctx, &run.WakeFailedNodeReq{NodeAddr: "worker.w1", Reason: "not failed"})
+	require.NoError(t, err)
+	assert.False(t, wake.Accepted)
+	assert.Equal(t, run.ErrCodeInvalidState, wake.ErrorCode)
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls)
+}
+
+func TestRunActor_NotifyNodeEventForwardsSingleNotificationIdempotently(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-notify-event", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+`)
+
+	notice := &node.NodeEventNotification{
+		RunID:      h.runID,
+		NodeAddr:   "worker.w1",
+		Epoch:      1,
+		Status:     node.StatusQueuedSlot,
+		OccurredAt: time.Now().UTC(),
+	}
+	for i := 0; i < 2; i++ {
+		resp, err := h.runActor.NotifyNodeEvent(h.ctx, &run.NotifyNodeEventReq{Notification: notice})
+		require.NoError(t, err)
+		require.NotNil(t, resp)
+		assert.True(t, resp.Accepted)
+	}
+	assert.Contains(t, []node.NodeStatus{node.StatusQueuedSlot, node.StatusRunning},
+		h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls, 0,
+		"a queue notification must never reset the node")
 }

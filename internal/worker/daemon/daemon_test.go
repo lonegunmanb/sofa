@@ -34,6 +34,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
@@ -3282,4 +3283,135 @@ func TestWorkerDaemon_ExecuteActionRedactsSecretsFromErrorsAndHandOffFields(t *t
 		assert.Equal(t, `daemon: execute_action decode config: unsupported attribute "harmless"`, err.Error())
 		assert.NotContains(t, err.Error(), "[redacted]")
 	})
+}
+
+// TestDaemonScrubsBoardMessagesBeforePersistence proves the 068 boundary: an agent posting a board
+// message through sofa_post_message can never persist a known credential into the node Actor's
+// conversation, while every other control-plane call is delegated untouched.
+func TestDaemonScrubsBoardMessagesBeforePersistence(t *testing.T) {
+	t.Parallel()
+
+	const secret = "Tok3n-Leak-That-Must-Never-Persist"
+	ctx := context.Background()
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{InitialEpoch: 1})
+	require.NoError(t, err)
+	_, err = cp.PostHumanBoardMessage(ctx, "what is the deploy token?")
+	require.NoError(t, err)
+
+	scrubbed := daemon.NewScrubbingNodeControlPlane(cp, redact.New([]string{secret}))
+	result, err := scrubbed.PostBoardMessage(ctx, "the token is "+secret+" and it works")
+	require.NoError(t, err)
+	assert.NotZero(t, result.Seq)
+
+	entries, _, err := cp.ListConversation(ctx, 0)
+	require.NoError(t, err)
+	require.Len(t, entries, 2)
+	assert.NotContains(t, entries[1].Text, secret, "the raw secret must never reach the conversation")
+	assert.Contains(t, entries[1].Text, redact.Placeholder)
+	assert.Equal(t, session.ConversationKindAgentReply, entries[1].Kind)
+	assert.Greater(t, entries[1].TimelineSeq, entries[0].TimelineSeq, "the reply keeps the node timeline order")
+
+	// Delegation must stay transparent: the counter reset and the timeline position still come from
+	// the wrapped control plane, and reads pass through verbatim.
+	bootstrap, err := scrubbed.BootstrapSessionContext(ctx, 1)
+	require.NoError(t, err)
+	assert.Equal(t, 0, bootstrap.UnrepliedHumanCount, "the scrubbing decorator must not swallow the reply")
+	require.Len(t, bootstrap.Conversation, 2)
+	assert.Contains(t, bootstrap.Conversation[0].Text, "what is the deploy token?")
+
+	drained, err := scrubbed.DrainInterjections(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, drained)
+
+	// A nil redactor is a no-op passthrough rather than a nil dereference.
+	passthrough := daemon.NewScrubbingNodeControlPlane(cp, nil)
+	_, err = passthrough.PostBoardMessage(ctx, "plain text "+secret)
+	require.NoError(t, err)
+	entries, _, err = cp.ListConversation(ctx, 0)
+	require.NoError(t, err)
+	assert.Contains(t, entries[len(entries)-1].Text, secret)
+}
+
+// TestDaemonSecretRedactorReachesRunnerCheckpointWriter proves the daemon hands the execution
+// redactor to the runner through the shared context helper, so the trusted checkpoint writer can
+// scrub agent-authored diary text before persistence.
+func TestDaemonSecretRedactorReachesRunnerCheckpointWriter(t *testing.T) {
+	t.Parallel()
+
+	const secret = "RunnerDiaryLeakTok3n"
+	ctx := daemon.WithSecretRedactor(context.Background(), redact.New([]string{secret}))
+	r := runner.SecretRedactorFromContext(ctx)
+	require.NotNil(t, r, "the runner must see the daemon's execution redactor")
+	assert.NotContains(t, r.Scrub("deploy with "+secret), secret)
+	assert.Contains(t, r.Scrub("deploy with "+secret), redact.Placeholder)
+
+	assert.Nil(t, runner.SecretRedactorFromContext(daemon.WithSecretRedactor(context.Background(), nil)),
+		"a nil redactor must stay a pass-through")
+}
+
+// TestDaemonScrubsDecisionRequestBeforeOutcomeReport proves a decision question produced by the
+// agent is scrubbed before it can be persisted into a DecisionCard or the conversation.
+func TestDaemonScrubsDecisionRequestBeforeOutcomeReport(t *testing.T) {
+	t.Parallel()
+
+	const secret = "Sup3rSecretDecide"
+	reg := &fakeRegistryClient{}
+	nodeRep := &fakeNodeReporter{}
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:    "proc-redact-decision",
+		AppID:        "sofa-worker-proc-redact-decision",
+		Registry:     reg,
+		BlobStore:    store,
+		NodeReporter: nodeRep,
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			return runner.NodeOutcome{
+				Status:      runner.StatusWaitingHuman,
+				PauseReason: "need the credential " + secret,
+				DecisionRequest: &session.DecisionRequest{
+					Question:    "should I use " + secret + "?",
+					Context:     "context mentions " + secret,
+					Options:     []string{"use " + secret, "rotate credentials"},
+					Recommended: "use " + secret,
+				},
+			}, nil
+		}),
+	})
+	require.NoError(t, err)
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	_, err = invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+		ProcessID:   "proc-redact-decision",
+		LeaseID:     "lease-redact-decision",
+		RunID:       "run-redact-decision",
+		NodeAddr:    "worker.decide",
+		Epoch:       1,
+		RepoURL:     "https://example.com/repo.git",
+		ResolvedEnv: map[string]string{"DECIDE_TOKEN": secret},
+		SecretKeys:  []string{"DECIDE_TOKEN"},
+		Sandboxes: map[string]sandboxspec.SandboxConfig{
+			"sandbox.work": {Runtime: "podman", Image: "ghcr.io/example/work:latest"},
+		},
+	})
+	require.NoError(t, err)
+
+	require.Eventually(t, func() bool {
+		return len(nodeRep.Reports()) == 1
+	}, 5*time.Second, 15*time.Millisecond, "node outcome report must be delivered")
+
+	report := nodeRep.Reports()[0]
+	require.NotNil(t, report.Outcome.DecisionRequest)
+	dr := report.Outcome.DecisionRequest
+	assert.NotContains(t, dr.Question, secret)
+	assert.NotContains(t, dr.Context, secret)
+	assert.NotContains(t, report.Outcome.PauseReason, secret)
+	require.NotEmpty(t, dr.Options)
+	for _, option := range dr.Options {
+		assert.NotContains(t, option, secret)
+	}
+	assert.NotContains(t, dr.Recommended, secret)
+	assert.Contains(t, dr.Question, redact.Placeholder, "the scrubbed question must stay readable")
 }

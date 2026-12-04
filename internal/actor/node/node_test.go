@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -535,6 +536,9 @@ func newDirectStub(actorID string, a *node.NodeActor) *node.ClientStub {
 		RecordAfterSteps:         a.RecordAfterSteps,
 		RaiseTrapDecision:        a.RaiseTrapDecision,
 		MintScopedBlobURL:        a.MintScopedBlobURL,
+		ListConversation:         a.ListConversation,
+		PostBoardMessage:         a.PostBoardMessage,
+		BootstrapSessionContext:  a.BootstrapSessionContext,
 	}
 }
 
@@ -2365,4 +2369,883 @@ func TestNodeActor_DispatchPresignedGetURLsDeduplicatesRepeatedKeys(t *testing.T
 		}
 	}
 	assert.Equal(t, 1, occurrences, "a duplicated key must be presigned exactly once")
+}
+
+// --- Slice 060c: node conversation, timeline and wake-up recovery -------------------------
+
+// startRunningNode drives a fresh rig to StatusRunning and returns its active epoch and lease.
+func startRunningNode(t *testing.T, rig *testRig, runID, nodeAddr string) (uint64, string) {
+	t.Helper()
+	startResp, err := rig.actor.StartOrResume(context.Background(), baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	return startResp.Epoch, startResp.LeaseID
+}
+
+// failNode reports a failed outcome so the node enters StatusFailed.
+func failNode(t *testing.T, rig *testRig, runID, nodeAddr string, epoch uint64) {
+	t.Helper()
+	resp, err := rig.actor.ReportNodeOutcome(context.Background(), &daemon.NodeOutcomeReport{
+		RunID:    runID,
+		NodeAddr: nodeAddr,
+		Epoch:    epoch,
+		Outcome: runner.NodeOutcome{
+			Status:        runner.StatusFailed,
+			FailureReason: "worker crashed",
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, node.StatusFailed, resp.Status)
+}
+
+func TestNodeActor_TimelineSeqIsMonotonicAcrossCheckpointsAndConversation(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-timeline-mono"
+	nodeAddr := "worker.timeline"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	_, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "first human message"})
+	require.NoError(t, err)
+
+	ckptBranch := git.CheckpointBranchName(runID, nodeAddr, epoch)
+	_, err = rig.actor.RegisterCheckpointBranch(ctx, &node.RegisterCheckpointBranchReq{
+		Epoch: epoch, RepoURL: "https://example.com/repo.git", Branch: ckptBranch, BaseSHA: sha1,
+	})
+	require.NoError(t, err)
+	_, err = rig.actor.BeginCheckpoint(ctx, &node.BeginCheckpointReq{
+		Epoch: epoch, Branch: ckptBranch, InitialSHA: sha1,
+		Diary: session.DiaryInput{Completed: []string{"step1"}},
+	})
+	require.NoError(t, err)
+
+	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "second human message"})
+	require.NoError(t, err)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, state.Checkpoints, 1)
+	require.Len(t, state.Conversation, 2)
+
+	assert.NotZero(t, state.Checkpoints[0].TimelineSeq, "a checkpoint must be stamped with a TimelineSeq")
+	all := []uint64{state.Conversation[0].TimelineSeq, state.Checkpoints[0].TimelineSeq, state.Conversation[1].TimelineSeq}
+	for i := 1; i < len(all); i++ {
+		assert.Greater(t, all[i], all[i-1], "timeline positions must strictly increase in creation order")
+	}
+	assert.Equal(t, all[len(all)-1]+1, stateConversationNextSeq(t, rig, epoch))
+}
+
+// TestNodeActor_CheckpointTimelineSeqSurvivesStateRoundTrip pins the property recovery depends on:
+// the checkpoint's TimelineSeq is a persisted field, so it must survive the node-state JSON round-trip
+// (and a brand-new actor rehydrated from the same state) rather than degrade to zero on reload.
+func TestNodeActor_CheckpointTimelineSeqSurvivesStateRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-timeline-roundtrip"
+	nodeAddr := "worker.timeline"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	_, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "message before the checkpoint"})
+	require.NoError(t, err)
+	ckptBranch := git.CheckpointBranchName(runID, nodeAddr, epoch)
+	_, err = rig.actor.RegisterCheckpointBranch(ctx, &node.RegisterCheckpointBranchReq{
+		Epoch: epoch, RepoURL: "https://example.com/repo.git", Branch: ckptBranch, BaseSHA: sha1,
+	})
+	require.NoError(t, err)
+	_, err = rig.actor.BeginCheckpoint(ctx, &node.BeginCheckpointReq{
+		Epoch: epoch, Branch: ckptBranch, InitialSHA: sha1,
+		Diary: session.DiaryInput{Completed: []string{"step1"}},
+	})
+	require.NoError(t, err)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, state.Checkpoints, 1)
+	stamped := state.Checkpoints[0]
+	require.NotZero(t, stamped.TimelineSeq)
+
+	raw, err := json.Marshal(stamped)
+	require.NoError(t, err)
+	require.Contains(t, string(raw), `"timeline_seq":`+strconv.FormatUint(stamped.TimelineSeq, 10),
+		"the timeline position must be a serialized field, otherwise recovery loses the interleaved order")
+
+	var decoded checkpoint.CheckpointRecord
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	assert.Equal(t, stamped.TimelineSeq, decoded.TimelineSeq)
+
+	legacy, err := json.Marshal(checkpoint.CheckpointRecord{Seq: 1, Diary: stamped.Diary})
+	require.NoError(t, err)
+	assert.NotContains(t, string(legacy), "timeline_seq",
+		"a pre-060c record has no timeline position and must not claim one")
+
+	// A brand-new actor rehydrated from the same persisted state must still see the position: this is
+	// exactly the standalone/Dapr restart path that rebuilds the replay.
+	reloaded := node.NewNodeActor(node.Options{})
+	reloaded.SetID(rig.actorID)
+	reloaded.SetStateManager(rig.sm)
+	reloadedState, err := reloaded.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, reloadedState.Checkpoints, 1)
+	assert.Equal(t, stamped.TimelineSeq, reloadedState.Checkpoints[0].TimelineSeq,
+		"a persisted checkpoint must keep its timeline position across a restart")
+}
+
+// stateConversationNextSeq reads NextTimelineSeq through the bootstrap RPC.
+func stateConversationNextSeq(t *testing.T, rig *testRig, epoch uint64) uint64 {
+	t.Helper()
+	boot, err := rig.actor.BootstrapSessionContext(context.Background(), &node.BootstrapSessionContextReq{Epoch: epoch})
+	require.NoError(t, err)
+	require.True(t, boot.OK)
+	return boot.NextTimelineSeq
+}
+
+func TestNodeActor_PostBoardMessagePersistsEntryAndIncrementsCounter(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-board-post"
+	nodeAddr := "worker.board"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	_, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "please switch to REST"})
+	require.NoError(t, err)
+	listed, err := rig.actor.ListConversation(ctx, &node.ListConversationReq{})
+	require.NoError(t, err)
+	require.Equal(t, 1, listed.PendingUnrepliedHumanCount, "a human message stays unreplied until the agent answers")
+
+	resp, err := rig.actor.PostBoardMessage(ctx, &node.PostBoardMessageReq{
+		Epoch: epoch,
+		Text:  "  switched to REST  ",
+	})
+	require.NoError(t, err)
+	require.True(t, resp.OK)
+	assert.NotZero(t, resp.Seq)
+	assert.Equal(t, "switched to REST", resp.Reply)
+
+	listed, err = rig.actor.ListConversation(ctx, &node.ListConversationReq{})
+	require.NoError(t, err)
+	conversation := listed.Entries
+	require.Len(t, conversation, 2)
+	assert.Equal(t, session.ConversationKindAgentReply, conversation[1].Kind,
+		"a board post by the agent is an agent reply, not a human message")
+	assert.Equal(t, "switched to REST", conversation[1].Text, "text must be trimmed")
+	assert.Equal(t, epoch, conversation[1].Epoch)
+	assert.Equal(t, resp.Seq, conversation[1].TimelineSeq)
+	assert.Equal(t, 0, listed.PendingUnrepliedHumanCount, "an agent reply settles every pending human message")
+
+	// A stale epoch, a blank message and a terminal node must all mutate nothing.
+	stale, err := rig.actor.PostBoardMessage(ctx, &node.PostBoardMessageReq{Epoch: epoch - 1, Text: "zombie"})
+	require.NoError(t, err)
+	assert.False(t, stale.OK)
+	assert.True(t, stale.StaleEpoch)
+
+	blank, err := rig.actor.PostBoardMessage(ctx, &node.PostBoardMessageReq{Epoch: epoch, Text: "   "})
+	require.NoError(t, err)
+	assert.False(t, blank.OK)
+	assert.Equal(t, "INVALID_INPUT", blank.ErrorCode)
+
+	listed, err = rig.actor.ListConversation(ctx, &node.ListConversationReq{})
+	require.NoError(t, err)
+	assert.Len(t, listed.Entries, 2, "rejected posts must not persist an entry")
+	assert.Equal(t, 0, listed.PendingUnrepliedHumanCount, "rejected posts must not touch the counter")
+
+	// Terminal nodes reject board messages outright.
+	_, err = rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
+		Outcome: runner.NodeOutcome{Status: runner.StatusSucceeded},
+	})
+	require.NoError(t, err)
+	terminal, err := rig.actor.PostBoardMessage(ctx, &node.PostBoardMessageReq{Epoch: epoch, Text: "too late"})
+	require.NoError(t, err)
+	assert.False(t, terminal.OK)
+	assert.Equal(t, "INVALID_STATE", terminal.ErrorCode)
+}
+
+func TestNodeActor_ListConversationHonoursAfterSeqCursor(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-board-cursor"
+	nodeAddr := "worker.cursor"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	for _, text := range []string{"one", "two", "three"} {
+		_, err := rig.actor.PostBoardMessage(ctx, &node.PostBoardMessageReq{Epoch: epoch, Text: text})
+		require.NoError(t, err)
+	}
+
+	all, err := rig.actor.ListConversation(ctx, &node.ListConversationReq{})
+	require.NoError(t, err)
+	require.Len(t, all.Entries, 3)
+	for i := 1; i < len(all.Entries); i++ {
+		assert.Less(t, all.Entries[i-1].TimelineSeq, all.Entries[i].TimelineSeq)
+	}
+	assert.Equal(t, "one", all.Entries[0].Text)
+	assert.Equal(t, "three", all.Entries[2].Text)
+
+	tail, err := rig.actor.ListConversation(ctx, &node.ListConversationReq{AfterSeq: all.Entries[0].TimelineSeq})
+	require.NoError(t, err)
+	require.Len(t, tail.Entries, 2)
+	assert.Equal(t, "two", tail.Entries[0].Text)
+	assert.Equal(t, "three", tail.Entries[1].Text)
+
+	none, err := rig.actor.ListConversation(ctx, &node.ListConversationReq{AfterSeq: all.Entries[2].TimelineSeq})
+	require.NoError(t, err)
+	assert.Empty(t, none.Entries)
+	assert.Equal(t, all.CurrentEpoch, none.CurrentEpoch)
+}
+
+func TestNodeActor_BootstrapSessionContextDrainsPendingInterjectionsOnce(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-bootstrap"
+	nodeAddr := "worker.bootstrap"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	ckptBranch := git.CheckpointBranchName(runID, nodeAddr, epoch)
+	_, err := rig.actor.RegisterCheckpointBranch(ctx, &node.RegisterCheckpointBranchReq{
+		Epoch: epoch, RepoURL: "https://example.com/repo.git", Branch: ckptBranch, BaseSHA: sha1,
+	})
+	require.NoError(t, err)
+	seq, err := rig.actor.BeginCheckpoint(ctx, &node.BeginCheckpointReq{
+		Epoch: epoch, Branch: ckptBranch, InitialSHA: sha1,
+		Diary: session.DiaryInput{Completed: []string{"step1"}},
+	})
+	require.NoError(t, err)
+	_, err = rig.actor.CompleteCheckpoint(ctx, &node.CompleteCheckpointReq{Epoch: epoch, Seq: seq.Seq, FinalSHA: sha3})
+	require.NoError(t, err)
+	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "human asks"})
+	require.NoError(t, err)
+	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "mid-flight note"})
+	require.NoError(t, err)
+
+	boot, err := rig.actor.BootstrapSessionContext(ctx, &node.BootstrapSessionContextReq{Epoch: epoch})
+	require.NoError(t, err)
+	require.True(t, boot.OK)
+	assert.False(t, boot.StaleEpoch)
+	assert.Equal(t, epoch, boot.CurrentEpoch)
+	require.Len(t, boot.Checkpoints, 1)
+	require.Len(t, boot.Conversation, 2, "both human messages land on the timeline")
+	assert.Equal(t, "mid-flight note", boot.Conversation[1].Text)
+	require.Len(t, boot.PendingInterjections, 2, "neither message has been delivered yet")
+	assert.Equal(t, "mid-flight note", boot.PendingInterjections[1].Message)
+	assert.Equal(t, 2, boot.UnrepliedHumanCount, "both human messages are still unanswered")
+	assert.Equal(t, uint64(1), boot.RestoredCheckpointSeq, "only completed checkpoints count as restored")
+	assert.Greater(t, boot.NextTimelineSeq, boot.Conversation[0].TimelineSeq)
+
+	// The drain is single-shot: a second bootstrap can never re-deliver the same message.
+	again, err := rig.actor.BootstrapSessionContext(ctx, &node.BootstrapSessionContextReq{Epoch: epoch})
+	require.NoError(t, err)
+	assert.Empty(t, again.PendingInterjections, "a drained interjection must never be delivered twice")
+	assert.Len(t, again.Conversation, 2)
+
+	stale, err := rig.actor.BootstrapSessionContext(ctx, &node.BootstrapSessionContextReq{Epoch: epoch + 1})
+	require.NoError(t, err)
+	assert.True(t, stale.StaleEpoch)
+	assert.Empty(t, stale.Checkpoints)
+}
+
+func TestNodeActor_EnqueueInterjectionFailedNodeWakesNewEpoch(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-wake-failed"
+	nodeAddr := "worker.wake"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+	_, err := rig.actor.SaveQCLedgerSnapshot(ctx, &node.SaveQCLedgerSnapshotReq{
+		Epoch: epoch, Snapshot: []byte(`{"ledger":1}`),
+	})
+	require.NoError(t, err)
+	failNode(t, rig, runID, nodeAddr, epoch)
+	startCallsBefore := len(rig.workers.startCalls)
+
+	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "retry please"})
+	require.NoError(t, err)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, epoch+1, state.CurrentEpoch, "waking a failed node must open a fresh epoch")
+	// The actor parks the node in QUEUED_SLOT and the immediate dispatch may already claim the
+	// slot, so both stable states prove the recovery happened through the queue.
+	assert.Contains(t, []node.NodeStatus{node.StatusQueuedSlot, node.StatusRunning}, state.Status)
+	assert.Empty(t, state.LastError)
+	assert.Greater(t, len(rig.workers.startCalls), startCallsBefore, "the wake must dispatch a new worker")
+	assert.Len(t, state.Conversation, 1)
+	assert.Equal(t, session.ConversationKindHumanMessage, state.Conversation[0].Kind)
+	assert.Equal(t, 1, state.PendingUnrepliedHumanCount)
+
+	ledger, err := rig.actor.LoadQCLedgerSnapshot(ctx, &node.LoadQCLedgerSnapshotReq{})
+	require.NoError(t, err)
+	assert.Equal(t, []byte(`{"ledger":1}`), ledger.Snapshot, "field recovery must retain the QC ledger snapshot")
+}
+
+func TestNodeActor_EnqueueInterjectionWaitingHumanAutoResumes(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-wake-wh"
+	nodeAddr := "worker.wake-wh"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	outResp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
+		Outcome: runner.NodeOutcome{
+			Status:          runner.StatusWaitingHuman,
+			DecisionRequest: &session.DecisionRequest{Question: "REST or gRPC?"},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, node.StatusWaitingHuman, outResp.Status)
+	require.NotNil(t, outResp.DecisionCard)
+	cardID := outResp.DecisionCard.CardID
+
+	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "use REST, no card needed"})
+	require.NoError(t, err)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, epoch+1, state.CurrentEpoch, "a chat reply must resume the node in a new epoch")
+	assert.Contains(t, []node.NodeStatus{node.StatusQueuedSlot, node.StatusRunning}, state.Status)
+	require.Len(t, state.DecisionCards, 1)
+	assert.Equal(t, cardID, state.DecisionCards[0].CardID)
+	assert.Equal(t, node.DecisionStatusAnswered, state.DecisionCards[0].Status,
+		"the chat reply settles the pending card directly")
+	assert.Equal(t, "use REST, no card needed", state.DecisionCards[0].AnswerText,
+		"the human text is recorded as the card answer")
+	require.NotNil(t, state.DecisionCards[0].AnsweredAt)
+	require.Len(t, state.Conversation, 2)
+	assert.Equal(t, session.ConversationKindDecisionRequest, state.Conversation[0].Kind)
+	assert.Equal(t, session.ConversationKindHumanMessage, state.Conversation[1].Kind)
+	assert.Equal(t, epoch, state.Conversation[1].Epoch, "the human message belongs to the epoch it was written in")
+
+	// The settled card can no longer be submitted.
+	_, err = rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{CardID: cardID, AnswerText: "REST"})
+	require.ErrorIs(t, err, node.ErrInvalidDecision)
+}
+
+func TestNodeActor_EnqueueInterjectionRejectsTrapHumanAndTerminalNodes(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-wake-reject"
+	nodeAddr := "worker.wake-reject"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	_, err := rig.actor.RaiseTrapDecision(ctx, &node.RaiseTrapDecisionReq{
+		CardID:      "trap-card-worker.ship-0",
+		Prompt:      "Ship this revision?",
+		TrapType:    "human",
+		TrapName:    "review",
+		CommitSHA:   sha2,
+		TrapOptions: trapHumanOptions(),
+	})
+	require.NoError(t, err)
+
+	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "just ship it"})
+	require.ErrorIs(t, err, node.ErrInvalidDecision, "a trap must be resolved with SubmitDecision, never bypassed by chat")
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, epoch, state.CurrentEpoch, "a rejected trap wake must not change the epoch")
+	assert.Equal(t, node.StatusWaitingHuman, state.Status)
+	assert.Empty(t, state.Conversation, "a rejected wake must not append a conversation entry")
+	assert.Equal(t, 0, state.PendingUnrepliedHumanCount)
+
+	// Answering the trap is still the only way forward.
+	_, err = rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID: "trap-card-worker.ship-0", SelectedOption: "approve",
+	})
+	require.NoError(t, err)
+
+	// A terminal node can never be woken by chat.
+	outResp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
+		Outcome: runner.NodeOutcome{Status: runner.StatusSucceeded},
+	})
+	require.NoError(t, err)
+	require.Equal(t, node.StatusSucceeded, outResp.Status)
+	startCallsBefore := len(rig.workers.startCalls)
+
+	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "one more thing"})
+	require.ErrorIs(t, err, node.ErrInvalidState)
+
+	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, node.StatusSucceeded, state.Status)
+	assert.Equal(t, len(rig.workers.startCalls), startCallsBefore)
+	assert.Empty(t, state.PendingInterjections)
+}
+
+func TestNodeActor_EnqueueInterjectionRunPausedRecordsOnly(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-wake-paused"
+	nodeAddr := "worker.wake-paused"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+	startCallsBefore := len(rig.workers.startCalls)
+
+	_, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "when you wake up", RunPaused: true})
+	require.NoError(t, err)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, epoch, state.CurrentEpoch, "a paused run must never bump the epoch")
+	assert.NotEqual(t, node.StatusQueuedSlot, state.Status)
+	assert.Len(t, state.Conversation, 1)
+	assert.Equal(t, session.ConversationKindHumanMessage, state.Conversation[0].Kind)
+	require.Len(t, state.PendingInterjections, 1, "a paused run records the message for later delivery")
+	assert.Equal(t, len(rig.workers.startCalls), startCallsBefore)
+}
+
+func TestNodeActor_ResetForRerunConversationModes(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-reset-conv"
+	nodeAddr := "worker.reset"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+	_, err := rig.actor.PostBoardMessage(ctx, &node.PostBoardMessageReq{Epoch: epoch, Text: "old conversation"})
+	require.NoError(t, err)
+
+	resetResp, err := rig.actor.ResetForRerun(ctx, &node.ResetForRerunReq{
+		Reason:            "operator restarted with a clean slate",
+		ClearConversation: true,
+	})
+	require.NoError(t, err)
+	assert.Greater(t, resetResp.Epoch, epoch)
+
+	visible, err := rig.actor.ListConversation(ctx, &node.ListConversationReq{})
+	require.NoError(t, err)
+	assert.Equal(t, 1, visible.PendingUnrepliedHumanCount, "only the rerun reason stays unreplied")
+	require.Len(t, visible.Entries, 2)
+	assert.True(t, visible.Entries[0].Archived, "the old entry must be archived, never rewritten")
+	assert.Equal(t, session.ConversationKindHumanMessage, visible.Entries[1].Kind)
+	assert.Equal(t, "operator restarted with a clean slate", visible.Entries[1].Text,
+		"the operator reason must be preserved as a fresh human message")
+	assert.False(t, visible.Entries[1].Archived)
+
+	// Without ClearConversation the history survives behind a rerun divider.
+	epoch2 := resetResp.Epoch
+	_, err = rig.actor.ResetForRerun(ctx, &node.ResetForRerunReq{Reason: "keep the context but note this"})
+	require.NoError(t, err)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Greater(t, state.CurrentEpoch, epoch2)
+	assert.Equal(t, 2, state.PendingUnrepliedHumanCount)
+	require.GreaterOrEqual(t, len(state.Conversation), 3)
+	divider := state.Conversation[len(state.Conversation)-2]
+	assert.Equal(t, session.ConversationKindRerunDivider, divider.Kind,
+		"a retained conversation is delimited by a rerun divider")
+	assert.False(t, divider.Archived)
+	last := state.Conversation[len(state.Conversation)-1]
+	assert.Equal(t, session.ConversationKindHumanMessage, last.Kind)
+	assert.Equal(t, "keep the context but note this", last.Text)
+	assert.False(t, last.Archived)
+	retained := state.Conversation[len(state.Conversation)-3]
+	assert.False(t, retained.Archived, "the retained history must stay visible after a plain rerun")
+}
+
+// A rejected board operation must be a strict no-op: the FIFO, the conversation, the counter and the
+// epoch all stay byte-identical. A pause flag must never be able to re-open a terminal node, and an
+// agent reply must never slip past a pending trap gate.
+func TestNodeActor_RejectedBoardOperationsNeverMutate(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-reject-noop"
+	nodeAddr := "worker.reject"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	_, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "queued before the trap"})
+	require.NoError(t, err)
+
+	_, err = rig.actor.RaiseTrapDecision(ctx, &node.RaiseTrapDecisionReq{
+		CardID:      "trap-card-worker.reject-0",
+		Prompt:      "Ship this revision?",
+		TrapType:    "human",
+		TrapName:    "review",
+		CommitSHA:   sha2,
+		TrapOptions: trapHumanOptions(),
+	})
+	require.NoError(t, err)
+
+	before, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	epochBefore := before.CurrentEpoch
+	conversationBefore := append([]session.ConversationEntry(nil), before.Conversation...)
+	countBefore := before.PendingUnrepliedHumanCount
+	pendingBefore := before.PendingInterjections
+
+	// The agent must not be able to answer round the trap gate with a board reply.
+	reply, err := rig.actor.PostBoardMessage(ctx, &node.PostBoardMessageReq{Epoch: epochBefore, Text: "ignoring the trap"})
+	require.NoError(t, err)
+	assert.False(t, reply.OK)
+	assert.Equal(t, "INVALID_STATE", reply.ErrorCode, "a pending trap card rejects agent replies")
+
+	after, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, epochBefore, after.CurrentEpoch)
+	assert.Equal(t, conversationBefore, after.Conversation, "a rejected reply must not touch the board")
+	assert.Equal(t, countBefore, after.PendingUnrepliedHumanCount)
+	assert.Equal(t, pendingBefore, after.PendingInterjections, "a rejected reply must not consume the FIFO")
+
+	// A paused terminal node is still terminal: RunPaused may not bypass the completed-node guard.
+	_, err = rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
+		Outcome: runner.NodeOutcome{Status: runner.StatusSucceeded},
+	})
+	require.NoError(t, err)
+	terminal, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Equal(t, node.StatusSucceeded, terminal.Status)
+	startCallsBefore := len(rig.workers.startCalls)
+
+	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "one more thing", RunPaused: true})
+	require.ErrorIs(t, err, node.ErrInvalidState, "a paused terminal node must still reject the message")
+
+	paused, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, terminal.CurrentEpoch, paused.CurrentEpoch)
+	assert.Equal(t, terminal.Conversation, paused.Conversation, "the terminal rejection must not append an entry")
+	assert.Equal(t, terminal.PendingUnrepliedHumanCount, paused.PendingUnrepliedHumanCount)
+	assert.Equal(t, terminal.PendingInterjections, paused.PendingInterjections)
+	assert.Equal(t, len(rig.workers.startCalls), startCallsBefore)
+}
+
+// BootstrapSessionContext is the only RPC that reads and mutates at once, so the epoch fence is
+// mandatory on every path: an unspecified (zero) epoch must never drain a live queue.
+func TestNodeActor_BootstrapSessionContextRequiresExactEpochFence(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-bootstrap-fence"
+	nodeAddr := "worker.bootstrap-fence"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	_, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "keep me"})
+	require.NoError(t, err)
+
+	zero, err := rig.actor.BootstrapSessionContext(ctx, &node.BootstrapSessionContextReq{})
+	require.NoError(t, err)
+	assert.True(t, zero.StaleEpoch, "an unspecified epoch must never be treated as the current one")
+	assert.Empty(t, zero.Conversation, "a fenced bootstrap returns no snapshot at all")
+	assert.Empty(t, zero.PendingInterjections)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, state.PendingInterjections, 1, "a fenced bootstrap must not drain the queue")
+	assert.Equal(t, "keep me", state.PendingInterjections[0].Message)
+
+	stale, err := rig.actor.BootstrapSessionContext(ctx, &node.BootstrapSessionContextReq{Epoch: epoch + 7})
+	require.NoError(t, err)
+	assert.True(t, stale.StaleEpoch)
+
+	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, state.PendingInterjections, 1, "a stale bootstrap must not drain the queue")
+
+	// Concurrent bootstraps of the same epoch still deliver the message exactly once.
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	delivered := 0
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			resp, bootErr := rig.actor.BootstrapSessionContext(ctx, &node.BootstrapSessionContextReq{Epoch: epoch})
+			if bootErr != nil || resp == nil || len(resp.PendingInterjections) == 0 {
+				return
+			}
+			mu.Lock()
+			delivered++
+			mu.Unlock()
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, 1, delivered, "exactly one concurrent bootstrap may win the drain")
+}
+
+// QC-003: a node that was never started sits at epoch 0, so an unspecified epoch (0) must still be
+// rejected before the drain. Otherwise `0 == 0` would let an ownerless caller empty the queue.
+func TestNodeActor_BootstrapSessionContextRejectsZeroEpochOnUnstartedNode(t *testing.T) {
+	ctx := context.Background()
+	rig := newTestRig(t, "run-bootstrap-zero", "worker.bootstrap-zero")
+
+	pre, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.NotZero(t, pre.CurrentEpoch, "an unstarted node is normalised to a real epoch, never 0")
+
+	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "keep me"})
+	require.NoError(t, err)
+
+	zero, err := rig.actor.BootstrapSessionContext(ctx, &node.BootstrapSessionContextReq{})
+	require.NoError(t, err)
+	assert.True(t, zero.StaleEpoch, "epoch 0 is never a valid owner")
+	assert.Empty(t, zero.PendingInterjections, "a fenced bootstrap returns no snapshot at all")
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, state.PendingInterjections, 1, "a zero-epoch bootstrap must not drain the queue")
+}
+
+// QC-002/QC-009: a queued interjection and its timeline mirror must share one stable identity, so a
+// later drain can be matched against the authoritative entry instead of guessing by text.
+func TestNodeActor_BoardMessageMirrorCarriesTheInterjectionIdentity(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-mirror-identity"
+	nodeAddr := "worker.mirror"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	enq, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "please use REST"})
+	require.NoError(t, err)
+	require.NotEmpty(t, enq.ID)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, state.PendingInterjections, 1)
+	require.Equal(t, enq.ID, state.PendingInterjections[0].ID)
+
+	var mirror *session.ConversationEntry
+	for i := range state.Conversation {
+		if state.Conversation[i].Text == "please use REST" {
+			mirror = &state.Conversation[i]
+		}
+	}
+	require.NotNil(t, mirror, "a queued message is always mirrored on the timeline")
+	assert.Contains(t, mirror.ID, "#int="+enq.ID,
+		"the mirror must carry the interjection identity, not merely its text")
+	assert.Equal(t, epoch, mirror.Epoch)
+}
+
+// QC-009: answering a DecisionCard both records the authoritative decision_response and queues a
+// compatibility interjection; both must carry the card identity so the runner renders the answer once.
+func TestNodeActor_DecisionAnswerIsQueuedWithItsTimelineIdentity(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-decision-identity"
+	nodeAddr := "worker.decision"
+	rig := newTestRig(t, runID, nodeAddr)
+	_, _ = startRunningNode(t, rig, runID, nodeAddr)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	paused, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID: runID, NodeAddr: nodeAddr, Epoch: state.CurrentEpoch,
+		LeaseID: state.LeaseID, ProcessID: state.WorkerProcessID,
+		Outcome: runner.NodeOutcome{
+			Status:          runner.StatusWaitingHuman,
+			DecisionRequest: &session.DecisionRequest{Question: "REST or gRPC?"},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, paused.DecisionCard)
+	cardID := paused.DecisionCard.CardID
+
+	sub, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{CardID: cardID, AnswerText: "REST"})
+	require.NoError(t, err)
+	require.True(t, sub.Accepted)
+
+	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, state.PendingInterjections, 1, "the answered card queues one compatibility interjection")
+	queued := state.PendingInterjections[0]
+	assert.Equal(t, "decision:"+cardID, queued.ID,
+		"the queued compatibility item must be keyed on the card, not on a random uuid")
+
+	var answer *session.ConversationEntry
+	for i := range state.Conversation {
+		if state.Conversation[i].Kind == session.ConversationKindDecisionResponse {
+			answer = &state.Conversation[i]
+		}
+	}
+	require.NotNil(t, answer, "SubmitDecision records the authoritative decision_response entry")
+	assert.Equal(t, "REST", answer.Text)
+	assert.Contains(t, answer.ID, "#int=decision:"+cardID,
+		"the decision_response must carry the same identity as the queued interjection")
+}
+
+// QC-015: a rework directive is queued on the FIFO and mirrored on the timeline, exactly like a
+// board message. The mirror must carry the queue identity of the record it stands for, otherwise the
+// bootstrap cannot associate the two and renders the same instruction twice in the next epoch.
+func TestNodeActor_ReworkInstructionMirrorCarriesTheInterjectionIdentity(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-rework-identity"
+	nodeAddr := "worker.rework"
+	rig := newTestRig(t, runID, nodeAddr)
+	_, _ = startRunningNode(t, rig, runID, nodeAddr)
+
+	const instruction = "[Rework Required] the flaky test is fixed, retry the node"
+	adv, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{Reason: "the flaky test is fixed, retry the node"})
+	require.NoError(t, err)
+	require.Equal(t, node.StatusPending, adv.Status)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, state.PendingInterjections, 1, "the rework directive is queued for the live session")
+	queued := state.PendingInterjections[0]
+	require.NotEmpty(t, queued.ID)
+	assert.Equal(t, instruction, queued.Message)
+
+	var mirrors []session.ConversationEntry
+	for i := range state.Conversation {
+		if state.Conversation[i].Text == instruction {
+			mirrors = append(mirrors, state.Conversation[i])
+		}
+	}
+	require.Len(t, mirrors, 1, "the rework directive is mirrored on the timeline exactly once")
+	assert.Contains(t, mirrors[0].ID, "#int="+queued.ID,
+		"the mirror must carry the queue identity of the record it stands for, not merely its text")
+	assert.Equal(t, 0, state.PendingUnrepliedHumanCount,
+		"a host-originated rework directive must never arm the human reply gate")
+}
+
+// TestNodeActor_CrossCrashTimelineReplayDeliversEveryMessageOnce drives the binding 060c crash
+// scenario end to end on the real actor: epoch 1 answers a human, checkpoints, and pauses on a
+// decision; epoch 2 drains a fresh-but-unanswered human message and then dies; epoch 3 must replay
+// the whole interleaved timeline in TimelineSeq order, keep the message unreplied, and never deliver
+// it a second time through DrainInterjections.
+func TestNodeActor_CrossCrashTimelineReplayDeliversEveryMessageOnce(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-cross-crash"
+	nodeAddr := "worker.cross-crash"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch1, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	// Epoch 1: human message -> agent reply -> checkpoint #1 -> waiting on a decision.
+	_, err := rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "please use REST"})
+	require.NoError(t, err)
+	posted, err := rig.actor.PostBoardMessage(ctx, &node.PostBoardMessageReq{Epoch: epoch1, Text: "switched to REST"})
+	require.NoError(t, err)
+	require.True(t, posted.OK)
+
+	ckptBranch := git.CheckpointBranchName(runID, nodeAddr, epoch1)
+	_, err = rig.actor.RegisterCheckpointBranch(ctx, &node.RegisterCheckpointBranchReq{
+		Epoch: epoch1, RepoURL: "https://example.com/repo.git", Branch: ckptBranch, BaseSHA: sha1,
+	})
+	require.NoError(t, err)
+	ckptSeq, err := rig.actor.BeginCheckpoint(ctx, &node.BeginCheckpointReq{
+		Epoch: epoch1, Branch: ckptBranch, InitialSHA: sha1,
+		Diary: session.DiaryInput{Completed: []string{"switched to REST"}},
+	})
+	require.NoError(t, err)
+	_, err = rig.actor.AppendFinalSHA(ctx, &node.AppendFinalSHAReq{Epoch: epoch1, Seq: ckptSeq.Seq, FinalSHA: sha2})
+	require.NoError(t, err)
+	_, err = rig.actor.CompleteCheckpoint(ctx, &node.CompleteCheckpointReq{Epoch: epoch1, Seq: ckptSeq.Seq, FinalSHA: sha2})
+	require.NoError(t, err)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Equal(t, epoch1, state.CurrentEpoch)
+	assert.Equal(t, 0, state.PendingUnrepliedHumanCount, "the agent reply settled the first message")
+
+	paused, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID: runID, NodeAddr: nodeAddr, Epoch: epoch1, LeaseID: state.LeaseID, ProcessID: state.WorkerProcessID,
+		Outcome: runner.NodeOutcome{
+			Status:          runner.StatusWaitingHuman,
+			DecisionRequest: &session.DecisionRequest{Question: "REST or gRPC?"},
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, node.StatusWaitingHuman, paused.Status)
+	require.NotNil(t, paused.DecisionCard)
+
+	// The human answers the card, which resumes the node in epoch 2.
+	sub, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID:     paused.DecisionCard.CardID,
+		AnswerText: "REST",
+	})
+	require.NoError(t, err)
+	require.True(t, sub.Accepted)
+
+	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Equal(t, epoch1+1, state.CurrentEpoch, "answering the card must open a new epoch")
+
+	// Epoch 2: a further human message is drained by the bootstrap but never answered, then the
+	// worker dies before it can reply.
+	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "also return UTC timestamps"})
+	require.NoError(t, err)
+	boot2, err := rig.actor.BootstrapSessionContext(ctx, &node.BootstrapSessionContextReq{Epoch: state.CurrentEpoch})
+	require.NoError(t, err)
+	require.True(t, boot2.OK)
+	var epoch2Deliveries int
+	for _, interjection := range boot2.PendingInterjections {
+		if strings.Contains(interjection.Message, "also return UTC timestamps") {
+			epoch2Deliveries++
+		}
+	}
+	require.Equal(t, 1, epoch2Deliveries, "the epoch-2 message must be drained exactly once")
+	require.Equal(t, 1, boot2.UnrepliedHumanCount)
+
+	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Equal(t, epoch1+1, state.CurrentEpoch)
+	dead, err := rig.actor.OnWorkerDead(ctx, &registry.WorkerDeadNotification{
+		LeaseID:   state.LeaseID,
+		ProcessID: state.WorkerProcessID,
+		AppID:     state.WorkerAppID,
+		Reason:    "worker crashed after draining the message",
+	})
+	require.NoError(t, err)
+	require.True(t, dead.Handled)
+	require.Equal(t, epoch1+2, dead.Epoch, "the crash must open epoch 3")
+
+	// Epoch 3: the whole timeline replays in TimelineSeq order and the drained message is delivered
+	// by the timeline alone, so the live queue must stay empty.
+	boot3, err := rig.actor.BootstrapSessionContext(ctx, &node.BootstrapSessionContextReq{Epoch: epoch1 + 2})
+	require.NoError(t, err)
+	require.True(t, boot3.OK)
+	assert.Empty(t, boot3.PendingInterjections, "a replayed message must never be queued a second time")
+	assert.Equal(t, 1, boot3.UnrepliedHumanCount, "the epoch-2 message is still unreplied")
+
+	type timelineItem struct {
+		seq  uint64
+		kind session.ConversationKind
+		text string
+	}
+	items := make([]timelineItem, 0, len(boot3.Conversation)+len(boot3.Checkpoints))
+	for _, entry := range boot3.Conversation {
+		items = append(items, timelineItem{seq: entry.TimelineSeq, kind: entry.Kind, text: entry.Text})
+	}
+	for _, ckpt := range boot3.Checkpoints {
+		items = append(items, timelineItem{seq: ckpt.TimelineSeq})
+	}
+	sort.Slice(items, func(i, j int) bool { return items[i].seq < items[j].seq })
+	require.NotEmpty(t, items)
+	for i := 1; i < len(items); i++ {
+		assert.Greater(t, items[i].seq, items[i-1].seq, "the replayed timeline must be strictly monotonic")
+	}
+
+	kinds := make([]session.ConversationKind, 0, len(boot3.Conversation))
+	texts := make([]string, 0, len(boot3.Conversation))
+	for _, entry := range boot3.Conversation {
+		kinds = append(kinds, entry.Kind)
+		texts = append(texts, entry.Text)
+	}
+	assert.Contains(t, texts, "please use REST")
+	assert.Contains(t, texts, "switched to REST")
+	assert.Contains(t, texts, "also return UTC timestamps")
+	assert.Contains(t, kinds, session.ConversationKindHumanMessage)
+	assert.Contains(t, kinds, session.ConversationKindAgentReply)
+	assert.Contains(t, kinds, session.ConversationKindDecisionRequest)
+	require.Len(t, boot3.Checkpoints, 1, "the completed checkpoint must replay")
+	assert.NotZero(t, boot3.Checkpoints[0].TimelineSeq)
+	assert.NotEmpty(t, boot3.Checkpoints[0].FinalSHA)
+
+	// The replay is only correct if the prompt built from it shows each human input exactly once:
+	// the answered card must not appear a second time as its synthetic compatibility message, and
+	// the drained-but-unreplied message must not be lost.
+	promptCheckpoints := make([]session.TimelineCheckpoint, 0, len(boot3.Checkpoints))
+	for _, ckpt := range boot3.Checkpoints {
+		promptCheckpoints = append(promptCheckpoints, session.TimelineCheckpoint{
+			Seq:         ckpt.Seq,
+			TimelineSeq: ckpt.TimelineSeq,
+			Epoch:       ckpt.Epoch,
+			FinalSHA:    ckpt.FinalSHA,
+			Diary:       ckpt.Diary,
+		})
+	}
+	prompt := session.FormatInterleavedTimeline(promptCheckpoints, boot3.Conversation, 0)
+	assert.Equal(t, 1, strings.Count(prompt, "Answer: REST"), "the submitted card answer must render exactly once")
+	assert.NotContains(t, prompt, "Human response (", "the card answer must never be replayed as a synthetic human message")
+	assert.Equal(t, 1, strings.Count(prompt, "also return UTC timestamps"), "the unreplied message must replay exactly once")
+	assert.Equal(t, 1, strings.Count(prompt, "please use REST"), "the settled message must replay exactly once")
+
+	remote, err := node.NewRemoteNodeControlPlane(rig.stub, epoch1+2)
+	require.NoError(t, err)
+	drained, err := remote.DrainInterjections(ctx)
+	require.NoError(t, err)
+	assert.Empty(t, drained, "the crash must not leave a duplicate delivery behind")
 }

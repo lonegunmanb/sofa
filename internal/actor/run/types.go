@@ -53,6 +53,8 @@ const (
 	ErrCodeProtectedSourceBranch   = "PROTECTED_SOURCE_BRANCH"
 	ErrCodeBranchOwnershipConflict = "BRANCH_OWNERSHIP_CONFLICT"
 	ErrCodeInvalidBaseSHA          = "INVALID_BASE_SHA"
+	ErrCodeInvalidState            = "INVALID_STATE"
+	ErrCodeStaleEpoch              = "STALE_EPOCH"
 )
 
 var (
@@ -552,10 +554,13 @@ type ResumeRunResp struct {
 	ErrorMessage string    `json:"error_message,omitempty"`
 }
 
-// RerunNodeReq requests an epoch++ rerun cascade starting at NodeAddr.
+// RerunNodeReq requests an epoch++ rerun cascade starting at NodeAddr. Reason and
+// ClearConversation are targeting-only: they apply to NodeAddr and never leak into the sibling
+// nodes the cascade resets.
 type RerunNodeReq struct {
-	NodeAddr string `json:"node_addr"`
-	Reason   string `json:"reason,omitempty"`
+	NodeAddr          string `json:"node_addr"`
+	Reason            string `json:"reason,omitempty"`
+	ClearConversation bool   `json:"clear_conversation,omitempty"`
 }
 
 // RerunNodeResp reports rerun acceptance or structured 409/404 domain errors.
@@ -564,6 +569,32 @@ type RerunNodeResp struct {
 	RunStatus    RunStatus `json:"run_status"`
 	ErrorCode    string    `json:"error_code,omitempty"`
 	ErrorMessage string    `json:"error_message,omitempty"`
+}
+
+// WakeFailedNodeReq wakes a single FAILED node without resurrecting its failed siblings.
+type WakeFailedNodeReq struct {
+	NodeAddr string `json:"node_addr"`
+	Reason   string `json:"reason,omitempty"`
+	// Epoch is the caller's observed node epoch; a mismatch is reported as StaleEpoch and changes
+	// nothing, so a retried wake is idempotent.
+	Epoch             uint64 `json:"epoch,omitempty"`
+	ClearConversation bool   `json:"clear_conversation,omitempty"`
+}
+
+// WakeFailedNodeResp reports the wake decision and the resulting Run/node status.
+type WakeFailedNodeResp struct {
+	Accepted     bool            `json:"accepted"`
+	StaleEpoch   bool            `json:"stale_epoch,omitempty"`
+	RunStatus    RunStatus       `json:"run_status"`
+	NodeStatus   node.NodeStatus `json:"node_status,omitempty"`
+	Epoch        uint64          `json:"epoch,omitempty"`
+	ErrorCode    string          `json:"error_code,omitempty"`
+	ErrorMessage string          `json:"error_message,omitempty"`
+}
+
+// NotifyNodeEventReq forwards one NodeEventNotification to the Run state machine.
+type NotifyNodeEventReq struct {
+	Notification *node.NodeEventNotification `json:"notification,omitempty"`
 }
 
 // DeleteRunReq triggers deferred branch, blob, ConfigActor scope, and OperatorActor cleanup.
@@ -757,6 +788,10 @@ type NodeController interface {
 	GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error)
 	RecordAfterSteps(ctx context.Context, runID, canonicalNodeAddr string, req *node.RecordAfterStepsReq) (*node.RecordAfterStepsResp, error)
 	RaiseTrapDecision(ctx context.Context, runID, canonicalNodeAddr string, req *node.RaiseTrapDecisionReq) (*node.RaiseTrapDecisionResp, error)
+	// EnqueueInterjection is the non-destructive failed-node recovery path: it records the operator
+	// reason on the board and lets the node open a fresh epoch without clearing its checkpoints or
+	// QC ledger.
+	EnqueueInterjection(ctx context.Context, runID, canonicalNodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error)
 }
 
 // MergeController interacts with target-branch MergeActors.
@@ -1076,6 +1111,14 @@ func (n *daprNodeController) ResetForRerun(ctx context.Context, runID, canonical
 		return nil, err
 	}
 	return stub.ResetForRerun(ctx, req)
+}
+
+func (n *daprNodeController) EnqueueInterjection(ctx context.Context, runID, canonicalNodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+	stub, err := n.stub(runID, canonicalNodeAddr)
+	if err != nil {
+		return nil, err
+	}
+	return stub.EnqueueInterjection(ctx, req)
 }
 
 func (n *daprNodeController) GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error) {

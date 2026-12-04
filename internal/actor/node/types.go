@@ -50,6 +50,7 @@ const (
 	errCodeBlobInvalidKey          = "BLOB_INVALID_KEY"
 	errCodePresignUnavailable      = "PRESIGN_UNAVAILABLE"
 	errCodeInvalidInput            = "INVALID_INPUT"
+	errCodeInvalidState            = "INVALID_STATE"
 	errCodeNotFound                = "NOT_FOUND"
 	errCodeConflict                = "CONFLICT"
 )
@@ -62,6 +63,9 @@ var (
 	// ErrInvalidInput indicates a well-formed request carrying semantically invalid input, such as a
 	// blank answer for an option that declares `require_feedback = true`.
 	ErrInvalidInput = errors.New("node: invalid input")
+	// ErrInvalidState indicates that the node's current status forbids the requested transition, such
+	// as waking a SUCCEEDED node or bypassing a pending trap card with a board message.
+	ErrInvalidState = errors.New("node: invalid node state for this operation")
 )
 
 // EncodeNodeActorID encodes (runID, canonicalNodeAddr) into a URL-safe, lossless Dapr Actor ID
@@ -455,6 +459,9 @@ type ResetForRerunReq struct {
 	ClearBaseSHA       bool   `json:"clear_base_sha,omitempty"`
 	ClearInterjections bool   `json:"clear_interjections,omitempty"`
 	Reason             string `json:"reason,omitempty"`
+	// ClearConversation archives the persisted board conversation and zeroes the unreplied counter
+	// before the rerun divider is appended. Cascaded sibling resets must never set it.
+	ClearConversation bool `json:"clear_conversation,omitempty"`
 }
 
 // ResetForRerunResp reports the new epoch and reset PENDING status.
@@ -508,24 +515,26 @@ type SessionConfigSummary struct {
 }
 
 type GetNodeStateResp struct {
-	RunID                string                        `json:"run_id"`
-	NodeAddr             string                        `json:"node_addr"`
-	CurrentEpoch         uint64                        `json:"current_epoch"`
-	Status               NodeStatus                    `json:"status"`
-	ManualPaused         bool                          `json:"manual_paused"`
-	LeaseID              string                        `json:"lease_id,omitempty"`
-	LeaseKey             string                        `json:"lease_key,omitempty"`
-	WorkerProcessID      string                        `json:"worker_process_id,omitempty"`
-	WorkerAppID          string                        `json:"worker_app_id,omitempty"`
-	LastError            string                        `json:"last_error,omitempty"`
-	WorkerSession        *SessionConfigSummary         `json:"worker_session,omitempty"`
-	QCSession            *SessionConfigSummary         `json:"qc_session,omitempty"`
-	Checkpoints          []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
-	PendingInterjections []session.HumanInterjection   `json:"pending_interjections,omitempty"`
-	InterjectionLog      []InterjectionRecord          `json:"interjection_log,omitempty"`
-	DecisionCards        []DecisionCard                `json:"decision_cards,omitempty"`
-	Outcome              *runner.NodeOutcome           `json:"outcome,omitempty"`
-	AfterSteps           []AfterStepRecord             `json:"after_steps,omitempty"`
+	RunID                      string                        `json:"run_id"`
+	NodeAddr                   string                        `json:"node_addr"`
+	CurrentEpoch               uint64                        `json:"current_epoch"`
+	Status                     NodeStatus                    `json:"status"`
+	ManualPaused               bool                          `json:"manual_paused"`
+	LeaseID                    string                        `json:"lease_id,omitempty"`
+	LeaseKey                   string                        `json:"lease_key,omitempty"`
+	WorkerProcessID            string                        `json:"worker_process_id,omitempty"`
+	WorkerAppID                string                        `json:"worker_app_id,omitempty"`
+	LastError                  string                        `json:"last_error,omitempty"`
+	WorkerSession              *SessionConfigSummary         `json:"worker_session,omitempty"`
+	QCSession                  *SessionConfigSummary         `json:"qc_session,omitempty"`
+	Checkpoints                []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
+	PendingInterjections       []session.HumanInterjection   `json:"pending_interjections,omitempty"`
+	InterjectionLog            []InterjectionRecord          `json:"interjection_log,omitempty"`
+	DecisionCards              []DecisionCard                `json:"decision_cards,omitempty"`
+	Outcome                    *runner.NodeOutcome           `json:"outcome,omitempty"`
+	AfterSteps                 []AfterStepRecord             `json:"after_steps,omitempty"`
+	Conversation               []session.ConversationEntry   `json:"conversation,omitempty"`
+	PendingUnrepliedHumanCount int                           `json:"pending_unreplied_human_count"`
 }
 
 // AfterStepRecord is the read-model mirror of one `after` chain step owned by the RunActor.
@@ -648,11 +657,72 @@ type ListCheckpointsResp struct {
 	Records []checkpoint.CheckpointRecord `json:"records,omitempty"`
 }
 
+// ListConversationReq reads the node board conversation after a timeline cursor.
+type ListConversationReq struct {
+	RunID    string `json:"run_id,omitempty"`
+	NodeAddr string `json:"node_addr,omitempty"`
+	// AfterSeq is an exclusive TimelineSeq cursor; 0 returns the whole conversation.
+	AfterSeq uint64 `json:"after_seq,omitempty"`
+}
+
+// ListConversationResp returns ascending conversation entries and the unreplied-human counter.
+type ListConversationResp struct {
+	OK                         bool                        `json:"ok"`
+	Entries                    []session.ConversationEntry `json:"entries,omitempty"`
+	PendingUnrepliedHumanCount int                         `json:"pending_unreplied_human_count"`
+	CurrentEpoch               uint64                      `json:"current_epoch"`
+	ErrorCode                  string                      `json:"error_code,omitempty"`
+	ErrorMessage               string                      `json:"error_message,omitempty"`
+}
+
+// PostBoardMessageReq appends a human board message under epoch fencing.
+type PostBoardMessageReq struct {
+	RunID    string `json:"run_id,omitempty"`
+	NodeAddr string `json:"node_addr,omitempty"`
+	Epoch    uint64 `json:"epoch"`
+	Text     string `json:"text"`
+}
+
+// PostBoardMessageResp reports the persisted agent reply entry for the node board.
+type PostBoardMessageResp struct {
+	OK           bool   `json:"ok"`
+	StaleEpoch   bool   `json:"stale_epoch,omitempty"`
+	CurrentEpoch uint64 `json:"current_epoch,omitempty"`
+	Seq          uint64 `json:"seq,omitempty"`
+	Reply        string `json:"reply,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	ErrorMessage string `json:"error_message,omitempty"`
+}
+
+// BootstrapSessionContextReq binds checkpoints, conversation and pending interjections atomically.
+type BootstrapSessionContextReq struct {
+	RunID    string `json:"run_id,omitempty"`
+	NodeAddr string `json:"node_addr,omitempty"`
+	Epoch    uint64 `json:"epoch"`
+}
+
+// BootstrapSessionContextResp carries the single-shot session bootstrap payload. The pending
+// interjection queue is drained by the same call so a message can never be delivered twice.
+type BootstrapSessionContextResp struct {
+	OK                    bool                          `json:"ok"`
+	StaleEpoch            bool                          `json:"stale_epoch,omitempty"`
+	CurrentEpoch          uint64                        `json:"current_epoch,omitempty"`
+	Checkpoints           []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
+	Conversation          []session.ConversationEntry   `json:"conversation,omitempty"`
+	UnrepliedHumanCount   int                           `json:"unreplied_human_count"`
+	RestoredCheckpointSeq uint64                        `json:"restored_checkpoint_seq,omitempty"`
+	NextTimelineSeq       uint64                        `json:"next_timeline_seq,omitempty"`
+	PendingInterjections  []session.HumanInterjection   `json:"pending_interjections,omitempty"`
+}
+
 // EnqueueInterjectionReq queues a live human interjection into the node's FIFO queue.
 type EnqueueInterjectionReq struct {
 	ID                  string `json:"id,omitempty"`
 	Message             string `json:"message"`
 	WaitForConfirmation bool   `json:"wait_for_confirmation,omitempty"`
+	// RunPaused marks the Run as manually paused, so the interjection is recorded for audit only and
+	// must never wake or dispatch the node.
+	RunPaused bool `json:"run_paused,omitempty"`
 }
 
 // EnqueueInterjectionResp returns the assigned interjection ID and queue status.
@@ -661,6 +731,9 @@ type EnqueueInterjectionResp struct {
 	WaitForConfirmation bool               `json:"wait_for_confirmation"`
 	Status              InterjectionStatus `json:"status"`
 	QueuedCount         int                `json:"queued_count"`
+	// Epoch is the authoritative epoch after the call, so a RunActor wake can adopt the fresh epoch
+	// the node opened instead of guessing it.
+	Epoch uint64 `json:"epoch,omitempty"`
 }
 
 // DrainInterjectionsReq atomically drains pending interjections, optionally fenced by Epoch.

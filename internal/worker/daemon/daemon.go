@@ -44,6 +44,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/internal/session"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	trapruntime "github.com/lonegunmanb/sofa/internal/trap/runtime"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
@@ -859,7 +860,7 @@ func (d *WorkerDaemon) runNodeTask(
 			},
 		}
 
-		outcome, execErr = d.opts.NodeExecutor.ExecuteNode(ctx, execReq)
+		outcome, execErr = d.opts.NodeExecutor.ExecuteNode(WithSecretRedactor(ctx, redactor), execReq)
 	}
 	pipeline.FlushAndClose()
 
@@ -867,6 +868,9 @@ func (d *WorkerDaemon) runNodeTask(
 	outcome.FallbackReason = redactor.Scrub(outcome.FallbackReason)
 	outcome.PauseReason = redactor.Scrub(outcome.PauseReason)
 	outcome.ResultJSON = scrubResultJSON(redactor, outcome.ResultJSON)
+	// A decision question is persisted into a DecisionCard and the node conversation, so it must be
+	// scrubbed before the report leaves the daemon.
+	outcome.DecisionRequest = scrubDecisionRequest(redactor, outcome.DecisionRequest)
 
 	if !d.isGenerationCurrent(generation) {
 		// Daemon was self-fenced as DEAD; do not report stale outcomes or touch leases.
@@ -1496,6 +1500,39 @@ type RunnerNodeExecutor struct {
 	BlobStore    blob.Store
 }
 
+// scrubbingNodeControlPlane decorates a node control plane so board messages written by the Agent
+// are scrubbed of known credentials before they can reach the Actor's conversation. Every other call
+// is delegated untouched, so fencing, counting and draining behave exactly as without the wrapper.
+type scrubbingNodeControlPlane struct {
+	runner.NodeControlPlane
+	redactor *redact.Redactor
+}
+
+// NewScrubbingNodeControlPlane wraps cp so PostBoardMessage text is scrubbed. A nil redactor is a
+// transparent passthrough.
+func NewScrubbingNodeControlPlane(cp runner.NodeControlPlane, r *redact.Redactor) runner.NodeControlPlane {
+	if cp == nil || r == nil {
+		return cp
+	}
+	return &scrubbingNodeControlPlane{NodeControlPlane: cp, redactor: r}
+}
+
+func (d *scrubbingNodeControlPlane) PostBoardMessage(ctx context.Context, text string) (runner.BoardPostResult, error) {
+	return d.NodeControlPlane.PostBoardMessage(ctx, d.redactor.Scrub(text))
+}
+
+// WithSecretRedactor attaches the request's redactor to ctx for the guarded runner executor. It
+// delegates to the runner helper, so the checkpoint writer inside the runner sees exactly the same
+// redactor without widening the serialized NodeExecutionRequest.
+func WithSecretRedactor(ctx context.Context, r *redact.Redactor) context.Context {
+	return runner.WithSecretRedactor(ctx, r)
+}
+
+// secretRedactorFrom returns the redactor attached by WithSecretRedactor, if any.
+func secretRedactorFrom(ctx context.Context) *redact.Redactor {
+	return runner.SecretRedactorFromContext(ctx)
+}
+
 // ExecuteNode constructs a runner.WorkerRunner using DepsProvider and executes req.
 func (e *RunnerNodeExecutor) ExecuteNode(ctx context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
 	if e.DepsProvider == nil {
@@ -1505,6 +1542,9 @@ func (e *RunnerNodeExecutor) ExecuteNode(ctx context.Context, req runner.NodeExe
 	if err != nil {
 		return runner.NodeOutcome{Status: runner.StatusFailed, FailureReason: err.Error()}, err
 	}
+	// The runner reaches the Actor through deps.ControlPlane, so the scrubber must sit here: an
+	// agent-authored board message is redacted before it is ever persisted or woken upon.
+	deps.ControlPlane = NewScrubbingNodeControlPlane(deps.ControlPlane, secretRedactorFrom(ctx))
 	if deps.BlobStore == nil {
 		deps.BlobStore = e.BlobStore
 	}
@@ -2202,6 +2242,26 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 // scrubResultJSON redacts known secrets inside a JSON document without breaking its shape: string
 // values are scrubbed in place and any scalar token whose literal form equals a secret becomes the
 // placeholder *string*, so the payload stays valid JSON. Secret-free bytes are returned untouched.
+// scrubDecisionRequest returns dr with every human-visible field scrubbed. It returns a copy so the
+// executor's own value is never mutated behind its back.
+func scrubDecisionRequest(r *redact.Redactor, dr *session.DecisionRequest) *session.DecisionRequest {
+	if dr == nil || r == nil {
+		return dr
+	}
+	out := *dr
+	out.Question = r.Scrub(out.Question)
+	out.Context = r.Scrub(out.Context)
+	out.Recommended = r.Scrub(out.Recommended)
+	if len(out.Options) > 0 {
+		options := make([]string, len(out.Options))
+		for i, option := range out.Options {
+			options[i] = r.Scrub(option)
+		}
+		out.Options = options
+	}
+	return &out
+}
+
 func scrubResultJSON(r *redact.Redactor, raw json.RawMessage) json.RawMessage {
 	if r == nil || len(raw) == 0 {
 		return raw
