@@ -2,15 +2,20 @@ package cli_test
 
 import (
 	"bytes"
+	"context"
+	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/cli"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 func TestServerHelpExposesTempDirFlag(t *testing.T) {
@@ -166,4 +171,190 @@ func TestServerRejectsNegativeStallTimeoutBeforeStart(t *testing.T) {
 	entries, err := os.ReadDir(workDir)
 	require.NoError(t, err)
 	assert.Empty(t, entries, "validation must fail before any daemon/state directory work")
+}
+
+// lockedBuffer is a goroutine-safe io.Writer so tests can read server output while the
+// in-process daemon is still running.
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+// startLoopbackGRPCServer satisfies dapr/go-sdk's blocking dial so the distributed startup
+// path reaches the environment override window. The empty server answers actor RPCs with
+// Unimplemented, which the CLI treats as a recoverable startup warning.
+func startLoopbackGRPCServer(t *testing.T) string {
+	t.Helper()
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	server := grpc.NewServer()
+	go func() { _ = server.Serve(lis) }()
+	t.Cleanup(server.Stop)
+	_, port, err := net.SplitHostPort(lis.Addr().String())
+	require.NoError(t, err)
+	return port
+}
+
+func snapshotProcessEnv(t *testing.T, keys ...string) {
+	t.Helper()
+	type snapshot struct {
+		value string
+		ok    bool
+	}
+	prev := make(map[string]snapshot, len(keys))
+	for _, key := range keys {
+		value, ok := os.LookupEnv(key)
+		prev[key] = snapshot{value: value, ok: ok}
+		require.NoError(t, os.Unsetenv(key))
+	}
+	t.Cleanup(func() {
+		for key, snap := range prev {
+			if snap.ok {
+				_ = os.Setenv(key, snap.value)
+				continue
+			}
+			_ = os.Unsetenv(key)
+		}
+	})
+}
+
+// awaitProcessEnv polls until key holds want, failing fast when the daemon exits or the
+// deadline elapses.
+func awaitProcessEnv(t *testing.T, key, want string, done <-chan int, stderr *lockedBuffer) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if os.Getenv(key) == want {
+			return
+		}
+		select {
+		case code := <-done:
+			t.Fatalf("distributed server exited before %s=%q (code=%d): %s", key, want, code, stderr.String())
+		default:
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("distributed server did not export %s=%q (got %q): %s", key, want, os.Getenv(key), stderr.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func runDistributedServerForTest(t *testing.T, args []string, env map[string]string) (cancel context.CancelFunc, done <-chan int, stderr *lockedBuffer) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	stderr = &lockedBuffer{}
+	result := make(chan int, 1)
+	go func() {
+		result <- cli.Run(ctx, args, strings.NewReader(""), io.Discard, stderr, cli.Options{
+			WorkingDir: t.TempDir(),
+			LookupEnv:  mapLookupEnv(env),
+		})
+	}()
+	return cancel, result, stderr
+}
+
+func TestDistributedServerExportsDaprGRPCPortWhileRunning(t *testing.T) {
+	snapshotProcessEnv(t, "DAPR_GRPC_PORT")
+	port := startLoopbackGRPCServer(t)
+
+	cancel, done, stderr := runDistributedServerForTest(t, []string{
+		"server",
+		"--dapr-grpc-port", port,
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-api-token",
+		"--blob-dir", t.TempDir(),
+	}, map[string]string{})
+	defer cancel()
+
+	awaitProcessEnv(t, "DAPR_GRPC_PORT", port, done, stderr)
+	assert.Equal(t, port, os.Getenv("DAPR_GRPC_PORT"))
+
+	cancel()
+	select {
+	case code := <-done:
+		require.Equal(t, cli.ExitSuccess, code, stderr.String())
+	case <-time.After(20 * time.Second):
+		t.Fatal("distributed server did not shut down after cancellation")
+	}
+
+	_, ok := os.LookupEnv("DAPR_GRPC_PORT")
+	assert.False(t, ok, "originally absent DAPR_GRPC_PORT must be unset after shutdown")
+}
+
+func TestDistributedServerExportsDaprAPITokenFromLookupEnv(t *testing.T) {
+	snapshotProcessEnv(t, "DAPR_GRPC_PORT", "DAPR_API_TOKEN")
+	port := startLoopbackGRPCServer(t)
+
+	cancel, done, stderr := runDistributedServerForTest(t, []string{
+		"server",
+		"--dapr-grpc-port", port,
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-api-token",
+		"--blob-dir", t.TempDir(),
+	}, map[string]string{"DAPR_API_TOKEN": "token-from-lookup"})
+	defer cancel()
+
+	awaitProcessEnv(t, "DAPR_GRPC_PORT", port, done, stderr)
+	awaitProcessEnv(t, "DAPR_API_TOKEN", "token-from-lookup", done, stderr)
+
+	cancel()
+	select {
+	case code := <-done:
+		require.Equal(t, cli.ExitSuccess, code, stderr.String())
+	case <-time.After(20 * time.Second):
+		t.Fatal("distributed server did not shut down after cancellation")
+	}
+
+	_, ok := os.LookupEnv("DAPR_API_TOKEN")
+	assert.False(t, ok, "originally absent DAPR_API_TOKEN must be unset after shutdown")
+}
+
+func TestDistributedServerRestoresPreexistingDaprEnv(t *testing.T) {
+	snapshotProcessEnv(t, "DAPR_GRPC_PORT", "DAPR_API_TOKEN")
+	require.NoError(t, os.Setenv("DAPR_GRPC_PORT", "original-port"))
+	require.NoError(t, os.Setenv("DAPR_API_TOKEN", "original-token"))
+	t.Cleanup(func() {
+		_ = os.Unsetenv("DAPR_GRPC_PORT")
+		_ = os.Unsetenv("DAPR_API_TOKEN")
+	})
+	port := startLoopbackGRPCServer(t)
+
+	cancel, done, stderr := runDistributedServerForTest(t, []string{
+		"server",
+		"--dapr-grpc-port", port,
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-api-token",
+		"--blob-dir", t.TempDir(),
+	}, map[string]string{})
+	defer cancel()
+
+	awaitProcessEnv(t, "DAPR_GRPC_PORT", port, done, stderr)
+	assert.Equal(t, "original-token", os.Getenv("DAPR_API_TOKEN"),
+		"a blank resolved token must not clobber an ambient DAPR_API_TOKEN")
+
+	cancel()
+	select {
+	case code := <-done:
+		require.Equal(t, cli.ExitSuccess, code, stderr.String())
+	case <-time.After(20 * time.Second):
+		t.Fatal("distributed server did not shut down after cancellation")
+	}
+
+	assert.Equal(t, "original-port", os.Getenv("DAPR_GRPC_PORT"))
+	assert.Equal(t, "original-token", os.Getenv("DAPR_API_TOKEN"))
 }

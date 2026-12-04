@@ -185,8 +185,19 @@ func TestBuildRunArgsMatrixAndGuards(t *testing.T) {
 	// Verify base flags & zero secret env vars.
 	assert.Equal(t, "run", args[0])
 	assert.Contains(t, args, "--rm")
-	assert.Contains(t, args, "--init")
+	assert.NotContains(t, args, "--init", "detached long-lived containers must run their keeper as PID 1")
 	assert.Contains(t, args, "-d")
+
+	// Non-detached (foreground) sessions still request --init so PID 1 reaps orphans.
+	fgArgs, fgErr := runtime.BuildRunArgs(runtime.SessionMountLayout{
+		Sandbox:          cfg,
+		HostOS:           "linux",
+		ContainerName:    "sofa-foreground-1",
+		ForAgentSession:  true,
+		HostWorkspaceDir: ws,
+	})
+	require.NoError(t, fgErr)
+	assert.Contains(t, fgArgs, "--init")
 
 	envVars := collectFlagValues(args, "-e")
 	assert.Equal(t, []string{
