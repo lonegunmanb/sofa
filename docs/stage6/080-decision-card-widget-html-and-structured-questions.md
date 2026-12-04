@@ -7,9 +7,9 @@
    - **多选与多题分组（`questions`）**：在保持原有顶层 `question` / `options` / `recommended` 100% 向后兼容的前提下，可选支持 `questions: []DecisionQuestion`（每题含 `id`、`question`、`multi_select: bool`、`options: []string`、`recommended?: string`），支持 AI 一次提交一组结构化选择题。
 2. 扩展 `internal/actor/node` 的 `DecisionCard` 与 `SubmitDecisionReq`（及 `internal/actor/node/actor.go` 持久化与恢复注入）：
    - `DecisionCard` 透传 `WidgetHTML`、`Questions` 与结构化回答 `Answers map[string]DecisionAnswer`；
-   - `SubmitDecisionReq` 接收可选 `Answers`（与旧版 `SelectedOption` + `AnswerText` 兼容共存），在 `SubmitDecision` 验证并格式化为确定性文本回灌给下一轮 Agent 会话上下文。
+   - `SubmitDecisionReq` 接收可选 `Answers`（与旧版 `SelectedOption` + `AnswerText` 兼容共存），在 `SubmitDecision` 验证后同步写入 `060c` 引入的 `NodeActor.Conversation`（`decision_request` / `decision_response`）时间线，格式化为确定性文本随跨 Epoch 时间线回灌给下一轮 Agent 会话上下文。
 
-**前置依赖**：Stage 5（`055`；可独立于 `056`–`079` 演进）。
+**前置依赖**：`060c`（可独立于 `061`–`079` 演进）。
 
 ---
 
