@@ -1030,3 +1030,305 @@ func newAliasingRegistryActor(sm *aliasingStateManager) *registry.ProcessRegistr
 	a.SetStateManager(sm)
 	return a
 }
+
+// heartbeatDeviceGroups is a two-card host snapshot used by the device-health heartbeat tests.
+func heartbeatDeviceGroups() []wontonsched.NodeDeviceGroup {
+	return []wontonsched.NodeDeviceGroup{
+		{
+			Vendor:     "nvidia",
+			Type:       "gpu",
+			Model:      "NVIDIA L4",
+			Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+			Instances:  []wontonsched.DeviceInstance{{ID: "GPU-card-1", Healthy: true}},
+		},
+		{
+			Vendor:     "nvidia",
+			Type:       "gpu",
+			Model:      "NVIDIA L4",
+			Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+			Instances:  []wontonsched.DeviceInstance{{ID: "GPU-card-2", Healthy: true}},
+		},
+	}
+}
+
+func TestHeartbeatMergesDeviceHealthInPlace(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	actor, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	_, err := actor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID: "proc-hb-devices",
+		AppID:     "app-hb-devices",
+		Devices:   heartbeatDeviceGroups(),
+	})
+	require.NoError(t, err)
+
+	reported := heartbeatDeviceGroups()
+	reported[1].Instances[0] = wontonsched.DeviceInstance{
+		ID:         "GPU-card-2",
+		Healthy:    false,
+		HealthDesc: "Unknown Error",
+	}
+	resp, err := actor.Heartbeat(ctx, &registry.HeartbeatReq{
+		ProcessID: "proc-hb-devices",
+		Devices:   reported,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	assert.Equal(t, registry.StatusHealthy, resp.Status)
+	assert.False(t, resp.FenceRequired)
+
+	// Mutating the caller's slice after the heartbeat must not touch persisted state.
+	reported[0].Instances[0].Healthy = false
+	reported[1].Instances[0].HealthDesc = "mutated"
+	reported[0].Attributes["memory"] = "mutated"
+
+	list, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Processes, 1)
+	got := list.Processes[0]
+	assert.Equal(t, registry.StatusHealthy, got.Status, "device health must never mark a live process DEAD")
+	require.Len(t, got.Devices, 2)
+
+	assert.Equal(t, "GPU-card-1", got.Devices[0].Instances[0].ID)
+	assert.True(t, got.Devices[0].Instances[0].Healthy, "a card reported healthy must stay healthy")
+	assert.Equal(t, "25757220864", got.Devices[0].Attributes["memory"])
+	assert.Equal(t, "false", got.Devices[0].Attributes["is_mig"])
+
+	assert.Equal(t, "GPU-card-2", got.Devices[1].Instances[0].ID)
+	assert.False(t, got.Devices[1].Instances[0].Healthy, "a card reported unhealthy must flip to false")
+	assert.Equal(t, "Unknown Error", got.Devices[1].Instances[0].HealthDesc, "health_desc must come from the heartbeat report")
+}
+
+func TestHeartbeatDeviceMergePreservesLease(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	actor, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	_, err := actor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "proc-hb-lease",
+		AppID:          "app-hb-lease",
+		MaxConcurrency: 4,
+		Arch:           "linux/amd64",
+		Devices:        heartbeatDeviceGroups(),
+	})
+	require.NoError(t, err)
+
+	claim, err := actor.ClaimSlot(ctx, &registry.ClaimSlotReq{
+		LeaseKey:       "node-lease-1",
+		OwnerActorType: "NodeActor",
+		OwnerActorID:   "node-1",
+		RequiredArch:   "linux/amd64",
+	})
+	require.NoError(t, err)
+	require.True(t, claim.Granted)
+	require.Equal(t, "proc-hb-lease", claim.ProcessID)
+
+	reported := heartbeatDeviceGroups()
+	for i := range reported {
+		reported[i].Instances[0] = wontonsched.DeviceInstance{ID: reported[i].Instances[0].ID, Healthy: false, HealthDesc: "GPU is lost"}
+	}
+	_, err = actor.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "proc-hb-lease", ActiveTasks: 1, Devices: reported})
+	require.NoError(t, err)
+
+	list, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Leases, 1, "an unhealthy GPU must never revoke an active lease")
+	assert.Equal(t, "node-lease-1", list.Leases[0].LeaseKey)
+	assert.Equal(t, "proc-hb-lease", list.Leases[0].ProcessID)
+	require.Len(t, list.Processes, 1)
+	assert.Equal(t, registry.StatusHealthy, list.Processes[0].Status)
+	assert.Equal(t, 1, list.Processes[0].ActiveSlots)
+}
+
+func TestHeartbeatAbsentDevicesLeaveCachedHealth(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	actor, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	_, err := actor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID: "proc-hb-absent",
+		AppID:     "app-hb-absent",
+		Devices:   heartbeatDeviceGroups(),
+	})
+	require.NoError(t, err)
+
+	degraded := heartbeatDeviceGroups()
+	degraded[1].Instances[0] = wontonsched.DeviceInstance{ID: "GPU-card-2", Healthy: false, HealthDesc: "Unknown Error"}
+	_, err = actor.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "proc-hb-absent", Devices: degraded})
+	require.NoError(t, err)
+
+	// A heartbeat without devices must not resurrect or clear cached health.
+	_, err = actor.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "proc-hb-absent"})
+	require.NoError(t, err)
+
+	// A heartbeat reporting only card 1 must leave card 2 untouched.
+	_, err = actor.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "proc-hb-absent", Devices: degraded[:1]})
+	require.NoError(t, err)
+
+	list, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Processes, 1)
+	got := list.Processes[0].Devices
+	require.Len(t, got, 2, "an absent group must not be dropped from the record")
+	assert.True(t, got[0].Instances[0].Healthy)
+	assert.False(t, got[1].Instances[0].Healthy)
+	assert.Equal(t, "Unknown Error", got[1].Instances[0].HealthDesc)
+}
+
+func TestHeartbeatReqDevicesJSONRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	req := registry.HeartbeatReq{ProcessID: "proc-json", ActiveTasks: 2, Devices: sampleDeviceGroups()}
+	raw, err := json.Marshal(req)
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"devices"`)
+	assert.Contains(t, string(raw), `"healthy":false`)
+	assert.Contains(t, string(raw), `"health_desc":"Unknown Error"`)
+
+	var decoded registry.HeartbeatReq
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	require.Len(t, decoded.Devices, 2)
+	assert.Equal(t, "MIG-bbbbbbbb", decoded.Devices[1].Instances[1].ID)
+	assert.False(t, decoded.Devices[1].Instances[1].Healthy)
+
+	empty, err := json.Marshal(registry.HeartbeatReq{ProcessID: "proc-json"})
+	require.NoError(t, err)
+	assert.NotContains(t, string(empty), `"devices"`)
+}
+
+// TestHeartbeatIgnoresMismatchedVendorReport pins the identity rule: a heartbeat may only update
+// a cached card it actually identifies. A report from another vendor must never overwrite a
+// cached NVIDIA card even when it reuses the same instance ID.
+func TestHeartbeatIgnoresMismatchedVendorReport(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	actor, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	_, err := actor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID: "proc-hb-vendor",
+		AppID:     "app-hb-vendor",
+		Devices:   heartbeatDeviceGroups(),
+	})
+	require.NoError(t, err)
+
+	foreign := []wontonsched.NodeDeviceGroup{{
+		Vendor:     "amd",
+		Type:       "gpu",
+		Model:      "AMD MI300X",
+		Attributes: map[string]string{"memory": "206158430208", "is_mig": "false"},
+		Instances:  []wontonsched.DeviceInstance{{ID: "GPU-card-1", Healthy: false, HealthDesc: "amdgpu: lost"}},
+	}}
+	_, err = actor.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "proc-hb-vendor", Devices: foreign})
+	require.NoError(t, err)
+
+	list, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Processes, 1)
+	got := list.Processes[0]
+	require.Len(t, got.Devices, 2, "an unmatched report must never add or drop groups")
+	assert.Equal(t, "nvidia", got.Devices[0].Vendor)
+	assert.Equal(t, "nvidia", got.Devices[1].Vendor)
+	assert.True(t, got.Devices[0].Instances[0].Healthy, "a foreign-vendor report must not overwrite a card")
+	assert.Empty(t, got.Devices[0].Instances[0].HealthDesc)
+	assert.True(t, got.Devices[1].Instances[0].Healthy)
+}
+
+// TestHeartbeatAppliesChangedProbeMetadataForKnownInstance covers the other half of the identity
+// rule: the probe may rename a group while reporting an unhealthy card, and the update must
+// still land because the instance ID and vendor match.
+func TestHeartbeatAppliesChangedProbeMetadataForKnownInstance(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	actor, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	_, err := actor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID: "proc-hb-rename",
+		AppID:     "app-hb-rename",
+		Devices:   heartbeatDeviceGroups(),
+	})
+	require.NoError(t, err)
+
+	reported := heartbeatDeviceGroups()
+	// The driver now reports a different model/memory for the failing card, so the cached
+	// identity key no longer matches.
+	reported[1].Model = "NVIDIA L4 (degraded)"
+	reported[1].Attributes["memory"] = "0"
+	reported[1].Instances[0] = wontonsched.DeviceInstance{
+		ID:         "GPU-card-2",
+		Healthy:    false,
+		HealthDesc: "GPU is lost",
+	}
+	_, err = actor.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "proc-hb-rename", Devices: reported})
+	require.NoError(t, err)
+
+	list, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	got := list.Processes[0].Devices
+	require.Len(t, got, 2)
+	assert.True(t, got[0].Instances[0].Healthy, "card 1 stays healthy")
+	assert.False(t, got[1].Instances[0].Healthy, "the known instance must still receive the health update")
+	assert.Equal(t, "GPU is lost", got[1].Instances[0].HealthDesc)
+	assert.Equal(t, "NVIDIA L4", got[1].Model, "the registry keeps its own registered metadata")
+	assert.Equal(t, "25757220864", got[1].Attributes["memory"])
+}
+
+// TestHeartbeatTwoCardHealthWithActiveLease is the end-to-end registry guarantee: a live
+// two-card heartbeat that flips one card must persist the new health while leaving the other
+// card, the active lease and the process status untouched.
+func TestHeartbeatTwoCardHealthWithActiveLease(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	actor, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	_, err := actor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "proc-hb-e2e",
+		AppID:          "app-hb-e2e",
+		MaxConcurrency: 4,
+		Arch:           "linux/amd64",
+		Devices:        heartbeatDeviceGroups(),
+	})
+	require.NoError(t, err)
+
+	claim, err := actor.ClaimSlot(ctx, &registry.ClaimSlotReq{
+		LeaseKey:       "node-lease-e2e",
+		OwnerActorType: "NodeActor",
+		OwnerActorID:   "node-e2e",
+		RequiredArch:   "linux/amd64",
+	})
+	require.NoError(t, err)
+	require.True(t, claim.Granted)
+
+	// Live heartbeat: card 2 turned unhealthy and the probe renamed its group; card 1 is
+	// healthy and still reported.
+	reported := heartbeatDeviceGroups()
+	reported[1].Model = "NVIDIA L4"
+	reported[1].Attributes["memory"] = "0"
+	reported[1].Instances[0] = wontonsched.DeviceInstance{
+		ID:         "GPU-card-2",
+		Healthy:    false,
+		HealthDesc: "Unknown Error",
+	}
+	_, err = actor.Heartbeat(ctx, &registry.HeartbeatReq{
+		ProcessID:   "proc-hb-e2e",
+		ActiveTasks: 2,
+		Devices:     reported,
+	})
+	require.NoError(t, err)
+
+	list, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Processes, 1)
+	proc := list.Processes[0]
+	assert.Equal(t, registry.StatusHealthy, proc.Status, "device health never marks a live process DEAD")
+	require.Len(t, proc.Devices, 2)
+	assert.True(t, proc.Devices[0].Instances[0].Healthy, "card 1 stays healthy")
+	assert.Equal(t, "GPU-card-1", proc.Devices[0].Instances[0].ID)
+	assert.False(t, proc.Devices[1].Instances[0].Healthy, "card 2 flips to unhealthy")
+	assert.Equal(t, "Unknown Error", proc.Devices[1].Instances[0].HealthDesc)
+	assert.Equal(t, 1, proc.ActiveSlots, "the heartbeat must not disturb the claimed slot")
+
+	require.Len(t, list.Leases, 1, "an active lease must survive the device-health heartbeat")
+	assert.Equal(t, "node-lease-e2e", list.Leases[0].LeaseKey)
+	assert.Equal(t, "proc-hb-e2e", list.Leases[0].ProcessID)
+}

@@ -94,6 +94,7 @@ func newServerCommand(opts Options) *cobra.Command {
 		cpuReserve     string
 		metaFlags      []string
 		ignoredGPUIDs  []string
+		disableGPU     bool
 		bf             blobStoreFlags
 	)
 
@@ -136,13 +137,18 @@ func newServerCommand(opts Options) *cobra.Command {
 				// Worker capacity belongs to the co-located WorkerDaemon only. A
 				// control-plane-only server launches no worker, so it must never probe
 				// hardware or validate worker reserve/label flags.
-				resolvedHost, err := resolveHostCapacity(ctx, hostCapacityFlags{
+				capacityFlags := hostCapacityFlags{
 					MemoryReserve: memoryReserve,
 					CPUReserve:    cpuReserve,
 					Meta:          metaFlags,
 					IgnoredGPUIDs: ignoredGPUIDs,
-					Reader:        opts.HostReader,
-				})
+					DisableGPU:    disableGPU,
+					// The dev stack must boot on a laptop whose runtime cannot see the GPU:
+					// warn and degrade the embedded worker to CPU-only instead of failing.
+					CDIDegrade: true,
+					Reader:     opts.HostReader,
+				}
+				resolvedHost, err := resolveHostCapacity(ctx, capacityFlags)
 				if err != nil {
 					return err
 				}
@@ -166,6 +172,7 @@ func newServerCommand(opts Options) *cobra.Command {
 					AllocatableMemoryBytes: resolvedHost.Capacity.AllocatableMemoryBytes,
 					Attributes:             resolvedHost.Attributes,
 					Devices:                resolvedHost.Devices,
+					DeviceProbe:            deviceHealthProbe(capacityFlags, resolvedHost.Devices),
 				})
 			}
 
@@ -206,6 +213,7 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host (decimal, e.g. 0.5)")
 	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "node label key=value (repeatable)")
 	cmd.Flags().StringSliceVar(&ignoredGPUIDs, "ignored-gpu-ids", nil, "GPU device UUIDs to skip for the --dev worker, comma-separated or repeated (case-insensitive)")
+	cmd.Flags().BoolVar(&disableGPU, "disable-gpu", false, "run the --dev worker as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
 	cmd.Flags().DurationVar(&stallTimeout, "stall-timeout", server.DefaultStallTimeout, "harness stall watchdog threshold; 0 disables it (env: SOFA_STALL_TIMEOUT)")
 	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "worker scratch directory for --dev mode (defaults to <state-dir>/worker-tmp)")
 	cmd.Flags().StringVar(&apiToken, "api-token", "", "API Bearer token (env: SOFA_API_TOKEN)")
@@ -272,6 +280,7 @@ type devServerConfig struct {
 	AllocatableMemoryBytes uint64
 	Attributes             map[string]string
 	Devices                []wontonsched.NodeDeviceGroup
+	DeviceProbe            func(ctx context.Context) ([]wontonsched.NodeDeviceGroup, error)
 }
 
 func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg devServerConfig) error {
@@ -333,6 +342,8 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		AllocatableMemoryBytes: cfg.AllocatableMemoryBytes,
 		Attributes:             cfg.Attributes,
 		Devices:                cfg.Devices,
+		DeviceProbe:            cfg.DeviceProbe,
+		Warnf:                  daemonWarnf(cmd, "sofa server"),
 		Registry:               adapter,
 		PubSub:                 adapter,
 		BlobStore:              blobStore,

@@ -15,6 +15,7 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/google/uuid"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
+	"github.com/lonegunmanb/sofa/internal/devicehealth"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 )
 
@@ -201,7 +202,7 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *Registe
 		existing.TotalMemoryBytes = req.TotalMemoryBytes
 		existing.AllocatableMemoryBytes = req.AllocatableMemoryBytes
 		existing.Attributes = cloneAttributes(req.Attributes)
-		existing.Devices = cloneDeviceGroups(req.Devices)
+		existing.Devices = devicehealth.Clone(req.Devices)
 		existing.Status = StatusHealthy
 		existing.LastHeartbeatAt = a.clock()
 		existing.ConsecutiveFailures = 0
@@ -219,7 +220,7 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *Registe
 			TotalMemoryBytes:       req.TotalMemoryBytes,
 			AllocatableMemoryBytes: req.AllocatableMemoryBytes,
 			Attributes:             cloneAttributes(req.Attributes),
-			Devices:                cloneDeviceGroups(req.Devices),
+			Devices:                devicehealth.Clone(req.Devices),
 			Status:                 StatusHealthy,
 			RegisteredAt:           now,
 			LastHeartbeatAt:        now,
@@ -279,6 +280,9 @@ func (a *ProcessRegistryActor) Heartbeat(ctx context.Context, req *HeartbeatReq)
 	proc.LastHeartbeatAt = a.clock()
 	proc.ConsecutiveFailures = 0
 	proc.LastProbeError = ""
+	// Device health is merged in place: absent groups/instances keep their cached health, and
+	// an unhealthy card never revokes a lease or marks the process DEAD.
+	proc.Devices = mergeDeviceHealth(proc.Devices, req.Devices)
 	state.Processes[processID] = proc
 
 	if err := a.saveState(ctx, state); err != nil {
@@ -453,7 +457,7 @@ func (a *ProcessRegistryActor) ListProcesses(ctx context.Context, _ *ListProcess
 	procs := make([]ProcessRecord, 0, len(state.Processes))
 	for _, p := range state.Processes {
 		p.Attributes = cloneAttributes(p.Attributes)
-		p.Devices = cloneDeviceGroups(p.Devices)
+		p.Devices = devicehealth.Clone(p.Devices)
 		procs = append(procs, p)
 	}
 	sort.Slice(procs, func(i, j int) bool {
@@ -870,22 +874,13 @@ func NewClientStub(client daprclient.Client) *ClientStub {
 	return stub
 }
 
-// cloneDeviceGroups returns an independent copy so callers cannot mutate persisted device state.
-func cloneDeviceGroups(devices []wontonsched.NodeDeviceGroup) []wontonsched.NodeDeviceGroup {
-	if len(devices) == 0 {
-		return nil
-	}
-	cloned := make([]wontonsched.NodeDeviceGroup, len(devices))
-	for i, group := range devices {
-		group.Attributes = cloneAttributes(group.Attributes)
-		if len(group.Instances) > 0 {
-			instances := make([]wontonsched.DeviceInstance, len(group.Instances))
-			copy(instances, group.Instances)
-			group.Instances = instances
-		}
-		cloned[i] = group
-	}
-	return cloned
+// mergeDeviceHealth applies the reported per-instance health onto the persisted groups. The
+// clone and identity rules (full group tuple first, then same vendor plus instance ID) live in
+// devicehealth so the daemon's degraded-probe overlay and this heartbeat merge can never drift
+// apart; anything absent from the report keeps its cached health, so a transient probe hiccup can
+// never make an allocated device disappear.
+func mergeDeviceHealth(cached, reported []wontonsched.NodeDeviceGroup) []wontonsched.NodeDeviceGroup {
+	return devicehealth.OverlayHealth(cached, reported)
 }
 
 // cloneAttributes returns an independent copy so callers cannot mutate persisted state.

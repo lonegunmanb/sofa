@@ -935,6 +935,51 @@ func TestServerDevRegistrationCarriesDeviceGroups(t *testing.T) {
 	assert.False(t, captured.Devices[1].Instances[1].Healthy)
 }
 
+// TestServerDevArmsDeviceHealthProbe covers the success-path wiring: a dev server that detects
+// GPUs must hand the embedded daemon a periodic probe, otherwise health silently stops refreshing
+// even though registration still carries the startup snapshot. Mutating the `DeviceProbe`
+// forwarding in server_cmd.go must fail this test.
+func TestServerDevArmsDeviceHealthProbe(t *testing.T) {
+	captured := captureDaemonOptions(t)
+	calls := 0
+	stubHostGPUProbe(t, func(_ context.Context, _ sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		calls++
+		devices := cliSampleDeviceGroups()
+		if calls > 1 {
+			devices[0].Instances[0].Healthy = false
+			devices[0].Instances[0].HealthDesc = "Unknown Error"
+		}
+		return devices, nil
+	})
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{numCPU: 8, totalMem: 32 << 30, hostname: "dev-node"},
+	},
+		"server", "--dev",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", t.TempDir(),
+		"--blob-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	require.Equal(t, 1, calls, "server --dev must probe the host once at startup")
+	require.NotEmpty(t, captured.Devices, "the armed probe must have inventory to refresh")
+
+	require.NotNil(t, captured.DeviceProbe, "an enabled GPU on server --dev must arm the daemon health probe")
+	// The CLI leaves the interval unset so the daemon applies DefaultDeviceHealthInterval.
+	assert.Zero(t, captured.DeviceHealthInterval,
+		"server --dev must not override the daemon's 30s default health interval")
+
+	reprobed, probeErr := captured.DeviceProbe(context.Background())
+	require.NoError(t, probeErr)
+	assert.Equal(t, 2, calls, "the armed daemon probe must re-invoke the host GPU probe")
+	require.Len(t, reprobed, len(cliSampleDeviceGroups()))
+	assert.False(t, reprobed[0].Instances[0].Healthy, "the probe must return the refreshed health reading")
+	assert.Equal(t, "Unknown Error", reprobed[0].Instances[0].HealthDesc)
+}
+
 func TestGPUFlagsRegisteredOnWorkerAndServer(t *testing.T) {
 	t.Parallel()
 
@@ -1116,4 +1161,196 @@ func TestServerWithoutDevNeverProbesGPUs(t *testing.T) {
 	)
 	require.Error(t, err)
 	assert.Equal(t, 0, probes, "a non-dev server must never probe the host GPU")
+}
+
+func stubHostCDISearchDirs(t *testing.T, dirs []string) {
+	t.Helper()
+	original := hostCDISearchDirs
+	hostCDISearchDirs = dirs
+	t.Cleanup(func() { hostCDISearchDirs = original })
+}
+
+func TestDisableGPUFlagRegisteredOnWorkerAndServer(t *testing.T) {
+	root := NewCommand(Options{LookupEnv: func(string) (string, bool) { return "", false }})
+	for _, path := range [][]string{{"worker"}, {"server"}} {
+		cmd, _, err := root.Find(path)
+		require.NoError(t, err)
+		flag := cmd.Flags().Lookup("disable-gpu")
+		require.NotNil(t, flag, "%v must register --disable-gpu", path)
+		assert.Equal(t, "bool", flag.Value.Type())
+		assert.Equal(t, "false", flag.DefValue)
+		assert.Contains(t, flag.Usage, "CDI")
+	}
+}
+
+func TestWorkerDisableGPUSkipsProbeAndCDI(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	calls := 0
+	stubHostGPUProbe(t, func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		calls++
+		return cliSampleDeviceGroups(), nil
+	})
+	stubHostCDISearchDirs(t, []string{filepath.Join(t.TempDir(), "missing")})
+
+	stderr, err := runCLIForTest(t, Options{
+		LookupEnv: func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{
+			numCPU:   4,
+			totalMem: 8 << 30,
+			lookPath: map[string]bool{"podman": true},
+		},
+	},
+		"worker",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+		"--disable-gpu",
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Zero(t, calls, "--disable-gpu must skip the GPU probe entirely")
+	assert.Empty(t, captured.Devices)
+	assert.Nil(t, captured.DeviceProbe, "--disable-gpu must not schedule the 30s GPU re-probe")
+	assert.NotContains(t, stderr.String(), "nvidia-ctk")
+}
+
+func TestWorkerFailsWhenNVIDIACDIUnavailable(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	stubHostGPUProbe(t, func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		return cliSampleDeviceGroups(), nil
+	})
+	stubHostCDISearchDirs(t, []string{filepath.Join(t.TempDir(), "missing")})
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv: func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{
+			numCPU:   8,
+			totalMem: 16 << 30,
+			lookPath: map[string]bool{"podman": true},
+		},
+	},
+		"worker",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `container CDI specification for "nvidia.com/gpu" was not found in /etc/cdi or /var/run/cdi`)
+	assert.Contains(t, err.Error(), `sudo nvidia-ctk cdi generate --output=/etc/cdi/nvidia.yaml`)
+	assert.Contains(t, err.Error(), `pass --disable-gpu to start as a CPU-only worker`)
+}
+
+func TestWorkerSkipsCDIWithoutContainerRuntime(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	stubHostGPUProbe(t, func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		return cliSampleDeviceGroups(), nil
+	})
+	stubHostCDISearchDirs(t, []string{filepath.Join(t.TempDir(), "missing")})
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{numCPU: 8, totalMem: 16 << 30},
+	},
+		"worker",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop, "a pure host-mode node has no CDI requirement")
+
+	require.Len(t, captured.Devices, 2)
+	require.NotNil(t, captured.DeviceProbe, "an enabled GPU schedules the 30s health re-probe")
+}
+
+func TestWorkerValidatesCDIWhenSpecPresent(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	stubHostGPUProbe(t, func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		return cliSampleDeviceGroups(), nil
+	})
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "nvidia.yaml"),
+		[]byte("cdiVersion: 0.5.0\nkind: nvidia.com/gpu\ndevices:\n  - name: \"0\"\n"), 0o644))
+	stubHostCDISearchDirs(t, []string{dir})
+
+	stderr, err := runCLIForTest(t, Options{
+		LookupEnv: func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{
+			numCPU:   8,
+			totalMem: 16 << 30,
+			lookPath: map[string]bool{"podman": true},
+		},
+	},
+		"worker",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.NotContains(t, stderr.String(), "warning")
+	require.Len(t, captured.Devices, 2)
+}
+
+func TestServerDevDegradesToCPUOnlyWhenCDIUnavailable(t *testing.T) {
+	captured := captureDaemonOptions(t)
+	stubHostGPUProbe(t, func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		return cliSampleDeviceGroups(), nil
+	})
+	stubHostCDISearchDirs(t, []string{filepath.Join(t.TempDir(), "missing")})
+
+	stderr, err := runCLIForTest(t, Options{
+		LookupEnv: func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{
+			numCPU:   8,
+			totalMem: 32 << 30,
+			lookPath: map[string]bool{"podman": true},
+		},
+	},
+		"server", "--dev",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", t.TempDir(),
+		"--blob-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop, "sofa server --dev must degrade instead of refusing to start")
+	assert.Contains(t, stderr.String(), "warning")
+	assert.Contains(t, stderr.String(), "nvidia-ctk")
+	assert.Contains(t, stderr.String(), "--disable-gpu")
+	assert.Empty(t, captured.Devices, "the degraded dev worker must register as CPU-only")
+	assert.Nil(t, captured.DeviceProbe, "a degraded CPU-only dev worker schedules no GPU re-probe")
+}
+
+// TestServerDevDisableGPUCutsProbeAndReProbe exercises the flag behaviourally on the dev server:
+// the embedded worker must never probe the GPU, never run the CDI check and never arm the 30s
+// health re-probe. A registration-only assertion would pass even if the flag were dropped.
+func TestServerDevDisableGPUCutsProbeAndReProbe(t *testing.T) {
+	captured := captureDaemonOptions(t)
+	calls := 0
+	stubHostGPUProbe(t, func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		calls++
+		return cliSampleDeviceGroups(), nil
+	})
+	// A missing CDI dir would degrade with a warning if validation ran at all.
+	stubHostCDISearchDirs(t, []string{filepath.Join(t.TempDir(), "missing")})
+
+	stderr, err := runCLIForTest(t, Options{
+		LookupEnv: func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{
+			numCPU:   8,
+			totalMem: 32 << 30,
+			lookPath: map[string]bool{"podman": true},
+		},
+	},
+		"server", "--dev",
+		"--disable-gpu",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", t.TempDir(),
+		"--blob-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop, "sofa server --dev --disable-gpu must start as a CPU-only stack")
+	assert.Zero(t, calls, "--disable-gpu must skip the GPU probe entirely")
+	assert.Empty(t, captured.Devices, "the embedded dev worker must register no GPU devices")
+	assert.Nil(t, captured.DeviceProbe, "a CPU-only dev worker must not schedule the 30s GPU re-probe")
+	assert.NotContains(t, stderr.String(), "nvidia-ctk", "no CDI validation may run when GPUs are disabled")
+	assert.NotContains(t, stderr.String(), "warning", "a disabled GPU is not a degradation and must not warn")
 }

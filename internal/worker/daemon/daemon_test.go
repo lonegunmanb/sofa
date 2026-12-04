@@ -20,6 +20,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/dapr/go-sdk/actor"
@@ -4202,4 +4203,483 @@ func TestWorkerDaemonRegistrationCarriesDeviceGroups(t *testing.T) {
 	}
 	assert.NotEqual(t, regs[0].ProcessID, regs[1].ProcessID,
 		"second registration must be the post-fence rotated process id")
+}
+
+func (f *fakeRegistryClient) Heartbeats() []registry.HeartbeatReq {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]registry.HeartbeatReq, len(f.heartbeats))
+	copy(out, f.heartbeats)
+	return out
+}
+
+func daemonTestDeviceGroup(healthy bool, desc string) []wontonsched.NodeDeviceGroup {
+	return []wontonsched.NodeDeviceGroup{{
+		Vendor:     "nvidia",
+		Type:       "gpu",
+		Model:      "NVIDIA L4",
+		Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+		Instances: []wontonsched.DeviceInstance{{
+			ID:         "GPU-daemon-1",
+			Healthy:    healthy,
+			HealthDesc: desc,
+		}},
+	}}
+}
+
+func TestDefaultDeviceHealthIntervalIsThirtySeconds(t *testing.T) {
+	t.Parallel()
+	assert.Equal(t, 30*time.Second, daemon.DefaultDeviceHealthInterval)
+}
+
+// TestDaemonDefaultDeviceHealthCadence drives the default resolution path (`DeviceHealthInterval`
+// left unset) on virtual time: the production cadence is decided by the `<= 0` branch in
+// `daemon.New`, so a test that only reads the exported constant, or that always overrides the
+// interval, cannot catch the default branch being changed to another positive duration.
+func TestDaemonDefaultDeviceHealthCadence(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reg := &fakeRegistryClient{}
+		var mu sync.Mutex
+		var probes []time.Duration
+		var probeCalls atomic.Int64
+		start := time.Now()
+
+		d, err := daemon.New(daemon.Options{
+			ProcessID:         "proc-default-cadence",
+			AppID:             "sofa-worker-proc-default-cadence",
+			MaxConcurrency:    registry.DefaultWorkerMaxConcurrency,
+			Arch:              "linux/amd64",
+			Registry:          reg,
+			Devices:           daemonTestDeviceGroup(true, ""),
+			HeartbeatInterval: 5 * time.Second,
+			// DeviceHealthInterval is deliberately left unset: the daemon must apply
+			// DefaultDeviceHealthInterval.
+			DeviceProbe: func(context.Context) ([]wontonsched.NodeDeviceGroup, error) {
+				mu.Lock()
+				probes = append(probes, time.Since(start))
+				mu.Unlock()
+				probeCalls.Add(1)
+				return daemonTestDeviceGroup(false, "Unknown Error"), nil
+			},
+		})
+		require.NoError(t, err)
+		require.NoError(t, d.Start(context.Background()))
+		defer func() { require.NoError(t, d.Stop(context.Background())) }()
+
+		// One tick short of the default period: the probe must not have run yet.
+		time.Sleep(daemon.DefaultDeviceHealthInterval - time.Millisecond)
+		synctest.Wait()
+		assert.Zero(t, probeCalls.Load(),
+			"the re-probe must not run before one full DefaultDeviceHealthInterval")
+
+		// Crossing the period runs exactly one probe, at the 30s mark.
+		time.Sleep(2 * time.Millisecond)
+		synctest.Wait()
+		require.EqualValues(t, 1, probeCalls.Load(),
+			"the default cadence must re-probe once per DefaultDeviceHealthInterval")
+		mu.Lock()
+		firstProbe := probes[0]
+		mu.Unlock()
+		assert.Equal(t, daemon.DefaultDeviceHealthInterval, firstProbe.Round(time.Second),
+			"the first probe must land one default period after start")
+
+		// The loop re-arms on the same period: one tick short of the next deadline nothing new
+		// has run, and crossing it runs the second probe exactly one default period later.
+		remaining := firstProbe + daemon.DefaultDeviceHealthInterval - time.Since(start)
+		require.Positive(t, remaining)
+		time.Sleep(remaining - 2*time.Millisecond)
+		synctest.Wait()
+		require.EqualValues(t, 1, probeCalls.Load(), "the probe must not drift to a shorter cadence")
+		time.Sleep(4 * time.Millisecond)
+		synctest.Wait()
+		require.EqualValues(t, 2, probeCalls.Load(), "the health loop must re-arm on every default period")
+
+		mu.Lock()
+		secondProbe := probes[1]
+		mu.Unlock()
+		assert.Equal(t, daemon.DefaultDeviceHealthInterval, secondProbe-firstProbe,
+			"consecutive probes must be exactly one default period apart")
+
+		// The refreshed health reaches the heartbeat payload on the default path too.
+		time.Sleep(time.Second)
+		synctest.Wait()
+		heartbeatCarriesUnhealthy := false
+		for _, hb := range reg.Heartbeats() {
+			if len(hb.Devices) == 1 && len(hb.Devices[0].Instances) == 1 && !hb.Devices[0].Instances[0].Healthy {
+				heartbeatCarriesUnhealthy = true
+				break
+			}
+		}
+		assert.True(t, heartbeatCarriesUnhealthy,
+			"the refreshed health must reach the heartbeat payload on the default cadence")
+	})
+}
+
+func TestDaemonRefreshesDeviceSnapshotOnInterval(t *testing.T) {
+	reg := &fakeRegistryClient{}
+
+	var probeCalls atomic.Int64
+	d, err := daemon.New(daemon.Options{
+		ProcessID:            "proc-devices",
+		AppID:                "sofa-worker-proc-devices",
+		MaxConcurrency:       registry.DefaultWorkerMaxConcurrency,
+		Arch:                 "linux/amd64",
+		Registry:             reg,
+		Devices:              daemonTestDeviceGroup(true, ""),
+		HeartbeatInterval:    5 * time.Millisecond,
+		DeviceHealthInterval: 10 * time.Millisecond,
+		DeviceProbe: func(ctx context.Context) ([]wontonsched.NodeDeviceGroup, error) {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			probeCalls.Add(1)
+			return daemonTestDeviceGroup(false, "Unknown Error"), nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, d.Start(context.Background()))
+	defer func() {
+		require.NoError(t, d.Stop(context.Background()))
+	}()
+
+	require.Eventually(t, func() bool {
+		snapshot := d.Devices()
+		return len(snapshot) == 1 && len(snapshot[0].Instances) == 1 && !snapshot[0].Instances[0].Healthy
+	}, 3*time.Second, 5*time.Millisecond, "the 30s tick (shortened here) must refresh the cached device snapshot")
+
+	require.Eventually(t, func() bool {
+		for _, hb := range reg.Heartbeats() {
+			if len(hb.Devices) == 1 && len(hb.Devices[0].Instances) == 1 && !hb.Devices[0].Instances[0].Healthy {
+				return true
+			}
+		}
+		return false
+	}, 3*time.Second, 5*time.Millisecond, "heartbeats must carry the refreshed devices")
+
+	regs := reg.Registrations()
+	require.NotEmpty(t, regs)
+	require.Len(t, regs[0].Devices, 1)
+	assert.True(t, regs[0].Devices[0].Instances[0].Healthy, "registration reports the startup snapshot")
+
+	require.Eventually(t, func() bool {
+		return probeCalls.Load() >= 2
+	}, 3*time.Second, 5*time.Millisecond)
+}
+
+func TestDaemonHeartbeatNotBlockedByDeviceProbe(t *testing.T) {
+	reg := &fakeRegistryClient{}
+	probeStarted := make(chan struct{})
+	var once sync.Once
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:            "proc-probe-block",
+		AppID:                "sofa-worker-proc-probe-block",
+		MaxConcurrency:       registry.DefaultWorkerMaxConcurrency,
+		Arch:                 "linux/amd64",
+		Registry:             reg,
+		HeartbeatInterval:    5 * time.Millisecond,
+		DeviceHealthInterval: 5 * time.Millisecond,
+		DeviceProbe: func(ctx context.Context) ([]wontonsched.NodeDeviceGroup, error) {
+			once.Do(func() { close(probeStarted) })
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, d.Start(context.Background()))
+
+	select {
+	case <-probeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("device health probe never started")
+	}
+
+	require.Eventually(t, func() bool {
+		return len(reg.Heartbeats()) >= 3
+	}, 3*time.Second, 5*time.Millisecond, "a wedged device probe must not block the heartbeat loop")
+
+	stopped := make(chan struct{})
+	go func() {
+		_ = d.Stop(context.Background())
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop must cancel the in-flight device probe")
+	}
+}
+
+func TestDaemonDeviceHealthLoopStopsWithContext(t *testing.T) {
+	reg := &fakeRegistryClient{}
+	var probeCalls atomic.Int64
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:            "proc-devices-stop",
+		AppID:                "sofa-worker-proc-devices-stop",
+		MaxConcurrency:       registry.DefaultWorkerMaxConcurrency,
+		Arch:                 "linux/amd64",
+		Registry:             reg,
+		HeartbeatInterval:    time.Hour,
+		DeviceHealthInterval: 5 * time.Millisecond,
+		DeviceProbe: func(context.Context) ([]wontonsched.NodeDeviceGroup, error) {
+			probeCalls.Add(1)
+			return daemonTestDeviceGroup(true, ""), nil
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, d.Start(context.Background()))
+	require.Eventually(t, func() bool {
+		return probeCalls.Load() >= 2
+	}, 3*time.Second, 5*time.Millisecond)
+
+	require.NoError(t, d.Stop(context.Background()))
+	after := probeCalls.Load()
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, after, probeCalls.Load(), "the device health goroutine must exit with the daemon context")
+}
+
+func TestDaemonProbeFailureKeepsPreviousSnapshot(t *testing.T) {
+	reg := &fakeRegistryClient{}
+	var probeCalls atomic.Int64
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:            "proc-devices-err",
+		AppID:                "sofa-worker-proc-devices-err",
+		MaxConcurrency:       registry.DefaultWorkerMaxConcurrency,
+		Arch:                 "linux/amd64",
+		Registry:             reg,
+		HeartbeatInterval:    5 * time.Millisecond,
+		DeviceHealthInterval: 5 * time.Millisecond,
+		DeviceProbe: func(context.Context) ([]wontonsched.NodeDeviceGroup, error) {
+			if probeCalls.Add(1) == 1 {
+				return daemonTestDeviceGroup(true, ""), nil
+			}
+			return nil, errors.New("nvidia-smi: driver hung")
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, d.Start(context.Background()))
+	defer func() {
+		require.NoError(t, d.Stop(context.Background()))
+	}()
+
+	require.Eventually(t, func() bool {
+		return probeCalls.Load() >= 3
+	}, 3*time.Second, 5*time.Millisecond)
+
+	snapshot := d.Devices()
+	require.Len(t, snapshot, 1, "a failed probe must keep the previous snapshot")
+	assert.True(t, snapshot[0].Instances[0].Healthy)
+}
+
+func daemonTestTwoCardDevices(healthy1, healthy2 bool) []wontonsched.NodeDeviceGroup {
+	return []wontonsched.NodeDeviceGroup{
+		{
+			Vendor:     "nvidia",
+			Type:       "gpu",
+			Model:      "NVIDIA L4",
+			Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+			Instances:  []wontonsched.DeviceInstance{{ID: "GPU-card-1", Healthy: healthy1}},
+		},
+		{
+			Vendor:     "nvidia",
+			Type:       "gpu",
+			Model:      "NVIDIA L4",
+			Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+			Instances:  []wontonsched.DeviceInstance{{ID: "GPU-card-2", Healthy: healthy2}},
+		},
+	}
+}
+
+// TestDaemonPartialProbeDegradationAppliesObservedHealth covers the slice-063 contract that a
+// degraded probe returns its parsed groups *together with* the degradation error. Discarding
+// that payload would keep a card the driver just reported unhealthy advertised as healthy, so
+// the health overlay must still be applied while unreported inventory is preserved.
+func TestDaemonPartialProbeDegradationAppliesObservedHealth(t *testing.T) {
+	reg := &fakeRegistryClient{}
+	var probeCalls atomic.Int64
+	var warnMu sync.Mutex
+	var warnings []string
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:            "proc-devices-partial",
+		AppID:                "sofa-worker-proc-devices-partial",
+		MaxConcurrency:       registry.DefaultWorkerMaxConcurrency,
+		Arch:                 "linux/amd64",
+		Registry:             reg,
+		Devices:              daemonTestTwoCardDevices(true, true),
+		HeartbeatInterval:    5 * time.Millisecond,
+		DeviceHealthInterval: 5 * time.Millisecond,
+		Warnf: func(format string, args ...any) {
+			warnMu.Lock()
+			warnings = append(warnings, fmt.Sprintf(format, args...))
+			warnMu.Unlock()
+		},
+		DeviceProbe: func(context.Context) ([]wontonsched.NodeDeviceGroup, error) {
+			probeCalls.Add(1)
+			// A partial nvidia-smi degradation: card 0 could not be queried, card 1 came back
+			// unhealthy. The groups are still usable.
+			partial := daemonTestTwoCardDevices(true, false)[1:]
+			partial[0].Instances[0].HealthDesc = "GPU is lost"
+			return partial, errors.New("nvidia-smi: query failed for GPU 0")
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, d.Start(context.Background()))
+	defer func() {
+		require.NoError(t, d.Stop(context.Background()))
+	}()
+
+	require.Eventually(t, func() bool {
+		snapshot := d.Devices()
+		return len(snapshot) == 2 &&
+			snapshot[0].Instances[0].Healthy &&
+			!snapshot[1].Instances[0].Healthy
+	}, 3*time.Second, 5*time.Millisecond,
+		"a usable partial probe result must update the reported health of the cards it covers")
+
+	snapshot := d.Devices()
+	require.Len(t, snapshot, 2, "inventory the degraded probe did not report must be preserved")
+	assert.Equal(t, "GPU-card-1", snapshot[0].Instances[0].ID)
+	assert.True(t, snapshot[0].Instances[0].Healthy, "the unreported card keeps its previous health")
+	assert.Equal(t, "GPU-card-2", snapshot[1].Instances[0].ID)
+	assert.False(t, snapshot[1].Instances[0].Healthy)
+	assert.Equal(t, "GPU is lost", snapshot[1].Instances[0].HealthDesc)
+
+	require.Eventually(t, func() bool {
+		for _, hb := range reg.Heartbeats() {
+			if len(hb.Devices) != 2 {
+				continue
+			}
+			if !hb.Devices[1].Instances[0].Healthy && hb.Devices[1].Instances[0].HealthDesc == "GPU is lost" {
+				return true
+			}
+		}
+		return false
+	}, 3*time.Second, 5*time.Millisecond, "the next heartbeat must carry the degraded-probe observation")
+
+	warnMu.Lock()
+	defer warnMu.Unlock()
+	require.NotEmpty(t, warnings, "a degraded probe must surface a warning instead of failing silently")
+	assert.Contains(t, warnings[0], "nvidia-smi: query failed for GPU 0")
+}
+
+// TestDaemonDeviceSnapshotIsolation proves the cached snapshot owns its nested state: neither
+// the caller's Options.Devices nor a returned snapshot may alias the mutex-guarded cache, or a
+// consumer could rewrite the next heartbeat (or race its JSON encoding).
+func TestDaemonDeviceSnapshotIsolation(t *testing.T) {
+	reg := &fakeRegistryClient{}
+	input := daemonTestTwoCardDevices(true, true)
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:         "proc-devices-alias",
+		AppID:             "sofa-worker-proc-devices-alias",
+		MaxConcurrency:    registry.DefaultWorkerMaxConcurrency,
+		Arch:              "linux/amd64",
+		Registry:          reg,
+		Devices:           input,
+		HeartbeatInterval: 5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+
+	// Mutating the initial options slice must not leak into the daemon's copy.
+	input[0].Attributes["memory"] = "mutated-input"
+	input[0].Instances[0].Healthy = false
+
+	// Mutating a returned snapshot must not leak either.
+	snapshot := d.Devices()
+	require.Len(t, snapshot, 2)
+	snapshot[0].Attributes["memory"] = "mutated-snapshot"
+	snapshot[1].Instances[0].Healthy = false
+
+	cached := d.Devices()
+	require.Len(t, cached, 2)
+	assert.Equal(t, "25757220864", cached[0].Attributes["memory"], "Devices must return an independent attribute map")
+	assert.True(t, cached[0].Instances[0].Healthy, "Devices must return an independent instance slice")
+	assert.True(t, cached[1].Instances[0].Healthy)
+
+	require.NoError(t, d.Start(context.Background()))
+	defer func() {
+		require.NoError(t, d.Stop(context.Background()))
+	}()
+
+	require.Eventually(t, func() bool {
+		return len(reg.Heartbeats()) >= 2
+	}, 3*time.Second, 5*time.Millisecond)
+
+	for i, hb := range reg.Heartbeats() {
+		require.Len(t, hb.Devices, 2, "heartbeat %d devices", i)
+		assert.Equal(t, "25757220864", hb.Devices[0].Attributes["memory"], "heartbeat %d must not see mutated memory", i)
+		assert.True(t, hb.Devices[0].Instances[0].Healthy, "heartbeat %d must not see mutated health", i)
+		assert.True(t, hb.Devices[1].Instances[0].Healthy, "heartbeat %d must not see mutated health", i)
+	}
+
+	regs := reg.Registrations()
+	require.NotEmpty(t, regs)
+	assert.Equal(t, "25757220864", regs[0].Devices[0].Attributes["memory"],
+		"registration must serialise the daemon's own snapshot")
+}
+
+// TestDaemonFenceReRegistersRefreshedDeviceHealth is the end-to-end path this slice exists for:
+// refresh -> heartbeat -> self-fence -> registration. The post-fence registration must carry the
+// refreshed health, not the startup values.
+func TestDaemonFenceReRegistersRefreshedDeviceHealth(t *testing.T) {
+	reg := &fakeRegistryClient{}
+	var probeCalls atomic.Int64
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:            "proc-fence-devices",
+		AppID:                "sofa-worker-proc-fence-devices",
+		MaxConcurrency:       registry.DefaultWorkerMaxConcurrency,
+		Arch:                 "linux/amd64",
+		Registry:             reg,
+		Devices:              daemonTestTwoCardDevices(true, true),
+		HeartbeatInterval:    5 * time.Millisecond,
+		DeviceHealthInterval: 5 * time.Millisecond,
+		OnFence:              func(context.Context, string) {},
+		DeviceProbe: func(context.Context) ([]wontonsched.NodeDeviceGroup, error) {
+			probeCalls.Add(1)
+			return daemonTestTwoCardDevices(true, false), nil
+		},
+	})
+	require.NoError(t, err)
+
+	// Fence only once the refreshed, unhealthy observation actually reached a heartbeat.
+	reg.onHeartbeat = func(req registry.HeartbeatReq) registry.HeartbeatResp {
+		if req.ProcessID != "proc-fence-devices" {
+			return registry.HeartbeatResp{Status: registry.StatusHealthy}
+		}
+		for _, group := range req.Devices {
+			for _, instance := range group.Instances {
+				if instance.ID == "GPU-card-2" && !instance.Healthy {
+					return registry.HeartbeatResp{Status: registry.StatusDead, FenceRequired: true}
+				}
+			}
+		}
+		return registry.HeartbeatResp{Status: registry.StatusHealthy}
+	}
+
+	require.NoError(t, d.Start(context.Background()))
+	defer func() {
+		require.NoError(t, d.Stop(context.Background()))
+	}()
+
+	require.Eventually(t, func() bool {
+		return len(reg.Registrations()) >= 2
+	}, 3*time.Second, 5*time.Millisecond)
+	require.Greater(t, probeCalls.Load(), int64(0))
+
+	regs := reg.Registrations()
+	require.GreaterOrEqual(t, len(regs), 2)
+	require.Len(t, regs[0].Devices, 2)
+	assert.True(t, regs[0].Devices[0].Instances[0].Healthy, "startup registration carries the startup snapshot")
+	assert.True(t, regs[0].Devices[1].Instances[0].Healthy, "startup registration carries the startup snapshot")
+
+	postFence := regs[1]
+	assert.NotEqual(t, regs[0].ProcessID, postFence.ProcessID)
+	require.Len(t, postFence.Devices, 2)
+	assert.True(t, postFence.Devices[0].Instances[0].Healthy)
+	assert.False(t, postFence.Devices[1].Instances[0].Healthy,
+		"the post-fence registration must re-register the refreshed health, not the startup values")
 }

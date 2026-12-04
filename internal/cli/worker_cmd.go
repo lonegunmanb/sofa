@@ -48,6 +48,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 		cpuReserve     string
 		metaFlags      []string
 		ignoredGPUIDs  []string
+		disableGPU     bool
 		bf             blobStoreFlags
 	)
 
@@ -59,13 +60,17 @@ func newWorkerCommand(opts Options) *cobra.Command {
 			ctx := command.Context()
 			lookup := lookupEnvFunc(opts)
 
-			resolvedHost, err := resolveHostCapacity(ctx, hostCapacityFlags{
+			capacityFlags := hostCapacityFlags{
 				MemoryReserve: memoryReserve,
 				CPUReserve:    cpuReserve,
 				Meta:          metaFlags,
 				IgnoredGPUIDs: ignoredGPUIDs,
+				DisableGPU:    disableGPU,
 				Reader:        opts.HostReader,
-			})
+			}
+			// A standalone worker hard-fails on a missing NVIDIA CDI spec: a GPU worker that
+			// cannot start GPU containers is useless. `sofa server --dev` degrades instead.
+			resolvedHost, err := resolveHostCapacity(ctx, capacityFlags)
 			if err != nil {
 				return err
 			}
@@ -171,6 +176,8 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				AllocatableMemoryBytes: resolvedHost.Capacity.AllocatableMemoryBytes,
 				Attributes:             resolvedHost.Attributes,
 				Devices:                resolvedHost.Devices,
+				DeviceProbe:            deviceHealthProbe(capacityFlags, resolvedHost.Devices),
+				Warnf:                  daemonWarnf(command, "sofa worker"),
 				Registry:               adapter,
 				PubSub:                 adapter,
 				BlobStore:              blobStore,
@@ -286,6 +293,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host (decimal, e.g. 0.5)")
 	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "node label key=value (repeatable)")
 	cmd.Flags().StringSliceVar(&ignoredGPUIDs, "ignored-gpu-ids", nil, "GPU device UUIDs to skip, comma-separated or repeated (case-insensitive)")
+	cmd.Flags().BoolVar(&disableGPU, "disable-gpu", false, "run as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
 	bindBlobStoreFlags(cmd, &bf)
 	return cmd
 }
@@ -354,6 +362,13 @@ type hostCapacityFlags struct {
 	AllowHostSandbox bool
 	// IgnoredGPUIDs skips probed GPU device instances by index/UUID (case-insensitive).
 	IgnoredGPUIDs []string
+	// DisableGPU turns the node CPU-only: no GPU probe, no CDI validation, no health re-probe.
+	DisableGPU bool
+	// CDIDegrade downgrades a missing NVIDIA CDI spec to a warning plus CPU-only devices.
+	// The zero value is strict, so `sofa worker` fails and only `sofa server --dev` degrades.
+	CDIDegrade bool
+	// CDISearchDirs overrides the CDI spec lookup directories. Empty uses hostCDISearchDirs.
+	CDISearchDirs []string
 	Reader        sysinfo.HostReader
 	// GPUProbe overrides the zero-CGo GPU probe. Nil falls back to hostGPUProbe.
 	GPUProbe func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error)
@@ -371,6 +386,10 @@ type resolvedHostCapacity struct {
 
 // hostGPUProbe is the default zero-CGo GPU probe. Tests swap it to stay hardware-free.
 var hostGPUProbe = sysinfo.ProbeGPUs
+
+// hostCDISearchDirs overrides the CDI spec directories. Tests point it at a temp dir so the
+// host's /etc/cdi can never decide the outcome.
+var hostCDISearchDirs []string
 
 // gpuProbeTimeout bounds the startup GPU probe. A GPU in an error state can make nvidia-smi
 // hang, and startup must never wait on it indefinitely; the probe degrades to a warning.
@@ -404,6 +423,11 @@ func resolveHostCapacity(ctx context.Context, flags hostCapacityFlags) (resolved
 		// A GPU probe failure is a degradation, never a startup blocker.
 		resolved.Warning = gpuErr.Error()
 	}
+	// The CDI check must run before the memory-probe early return so a GPU host with a broken
+	// memory reader still fails (or warns) on the GPU problem the operator can actually fix.
+	if err := validateHostCDI(flags, &resolved); err != nil {
+		return resolvedHostCapacity{}, err
+	}
 	if probeErr != nil {
 		// Memory is unavailable, but a known CPU total can still reject a reserve that
 		// leaves no allocatable CPU.
@@ -425,6 +449,9 @@ func resolveHostCapacity(ctx context.Context, flags hostCapacityFlags) (resolved
 // probeHostDevices reports the host GPU devices. Missing vendor tools return no devices and
 // no error; genuine probe failures are surfaced so the caller can downgrade them to warning.
 func probeHostDevices(ctx context.Context, flags hostCapacityFlags) ([]wontonsched.NodeDeviceGroup, error) {
+	if flags.DisableGPU {
+		return nil, nil
+	}
 	probe := flags.GPUProbe
 	if probe == nil {
 		probe = hostGPUProbe
@@ -440,6 +467,61 @@ func probeHostDevices(ctx context.Context, flags hostCapacityFlags) ([]wontonsch
 		AllowHostSandbox: flags.AllowHostSandbox,
 		IgnoredGPUIDs:    flags.IgnoredGPUIDs,
 	})
+}
+
+// validateHostCDI enforces the NVIDIA CDI prerequisite when the host can actually hand the GPU
+// to a container: an NVIDIA device was probed AND a container runtime is configured. Pure
+// host-mode nodes and `--disable-gpu` nodes are never validated.
+func validateHostCDI(flags hostCapacityFlags, resolved *resolvedHostCapacity) error {
+	if flags.DisableGPU || resolved == nil {
+		return nil
+	}
+	if !sysinfo.HasContainerRuntime(resolved.Attributes) {
+		return nil
+	}
+	searchDirs := flags.CDISearchDirs
+	if len(searchDirs) == 0 {
+		searchDirs = hostCDISearchDirs
+	}
+	err := sysinfo.EnsureNVIDIACDI(sysinfo.CDIOptions{
+		SearchDirs: searchDirs,
+		Devices:    resolved.Devices,
+	})
+	if err == nil {
+		return nil
+	}
+	if !flags.CDIDegrade {
+		return err
+	}
+	// The dev stack must still boot: drop the GPUs so the node registers as CPU-only and tell
+	// the operator exactly what to run.
+	resolved.Devices = nil
+	resolved.Warning = joinCapacityWarnings(resolved.Warning, err.Error())
+	return nil
+}
+
+// daemonWarnf forwards non-fatal daemon degradations (for example a partial GPU probe) to the
+// operator's stderr. The daemon owns no logger, so the CLI supplies the sink.
+func daemonWarnf(command *cobra.Command, prefix string) func(format string, args ...any) {
+	if command == nil || command.ErrOrStderr() == nil {
+		return nil
+	}
+	stderr := command.ErrOrStderr()
+	return func(format string, args ...any) {
+		_, _ = fmt.Fprintf(stderr, "%s: warning: %s\n", prefix, fmt.Sprintf(format, args...))
+	}
+}
+
+// deviceHealthProbe builds the daemon's periodic GPU re-probe. A CPU-only node (explicitly
+// disabled, or degraded to zero devices because its CDI spec was unusable) has none: there is
+// no device health to refresh.
+func deviceHealthProbe(flags hostCapacityFlags, devices []wontonsched.NodeDeviceGroup) func(context.Context) ([]wontonsched.NodeDeviceGroup, error) {
+	if flags.DisableGPU || len(devices) == 0 {
+		return nil
+	}
+	return func(ctx context.Context) ([]wontonsched.NodeDeviceGroup, error) {
+		return probeHostDevices(ctx, flags)
+	}
 }
 
 func joinCapacityWarnings(existing, next string) string {
