@@ -2981,6 +2981,101 @@ func TestWorkerDaemon_RedactsSecretsFromNodeLogsAndNodeReport(t *testing.T) {
 	assert.True(t, json.Valid([]byte(report.Outcome.ResultJSON)), "redacted ResultJSON must stay valid JSON")
 }
 
+// TestWorkerDaemon_RedactsSensitivePlanVarValues proves slice-075 hand-off: sensitive input
+// variable values travel as SecretValues (never ResolvedEnv) and are scrubbed from the stream, the
+// archived JSONL and the node report, while public values survive.
+func TestWorkerDaemon_RedactsSensitivePlanVarValues(t *testing.T) {
+	const (
+		varSecret   = "sk-plan-var-secret-value-042"
+		publicValue = "public-plan-value"
+	)
+
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	reg := &fakeRegistryClient{}
+	pubsub := &fakePubSub{}
+	nodeRep := &fakeNodeReporter{}
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:         "proc-plan-var",
+		AppID:             "sofa-worker-proc-plan-var",
+		Registry:          reg,
+		PubSub:            pubsub,
+		BlobStore:         store,
+		NodeReporter:      nodeRep,
+		HeartbeatInterval: 10 * time.Second,
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			require.NotNil(t, req.OnEvent)
+			req.OnEvent(harnessruntime.Event{
+				EventID: "ev-var",
+				Kind:    harnessruntime.EventToolShellOutput,
+				Text:    "harness echoed " + varSecret + " while " + publicValue + " stays",
+			})
+			req.OnEvent(harnessruntime.Event{
+				EventID:  "ev-ckpt-var",
+				Kind:     harnessruntime.EventToolExecutionComplete,
+				ToolName: "sofa_checkpoint",
+			})
+			return runner.NodeOutcome{
+				Status:        runner.StatusFailed,
+				FailureReason: "failed with " + varSecret,
+				PauseReason:   "paused on " + varSecret,
+				ResultJSON:    json.RawMessage(`{"note":"` + varSecret + `","ok":true}`),
+			}, errors.New("executor blew up on " + varSecret)
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	startResp, err := invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+		ProcessID:    "proc-plan-var",
+		LeaseID:      "lease-plan-var",
+		RunID:        "run-plan-var",
+		NodeAddr:     "worker.build",
+		Epoch:        1,
+		RepoURL:      "https://example.com/repo.git",
+		ResolvedEnv:  map[string]string{"PUBLIC_VALUE": publicValue},
+		SecretValues: []string{varSecret},
+	})
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted)
+
+	require.Eventually(t, func() bool {
+		return len(nodeRep.Reports()) == 1
+	}, 5*time.Second, 15*time.Millisecond, "node outcome report must be delivered")
+
+	records := pubsub.Records()
+	require.NotEmpty(t, records)
+	for _, rec := range records {
+		assertNoPlaintext(t, string(rec.Raw), varSecret)
+	}
+	assert.Contains(t, records[0].Event.Text, "[redacted]")
+	assert.Contains(t, records[0].Event.Text, publicValue)
+
+	logKey := daemon.NodeLogBlobKey("run-plan-var", "worker.build", 1)
+	require.Eventually(t, func() bool {
+		_, statErr := store.Stat(context.Background(), logKey)
+		return statErr == nil
+	}, 5*time.Second, 15*time.Millisecond, "checkpoint must flush the JSONL archive")
+
+	rc, _, err := store.Get(context.Background(), logKey, "")
+	require.NoError(t, err)
+	archived, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assertNoPlaintext(t, string(archived), varSecret)
+	assert.Contains(t, string(archived), "[redacted]", "the archived JSONL must carry the placeholder")
+
+	report := nodeRep.Reports()[0]
+	assertNoPlaintext(t, report.Outcome.FailureReason, varSecret)
+	assertNoPlaintext(t, report.Outcome.PauseReason, varSecret)
+	assertNoPlaintext(t, string(report.Outcome.ResultJSON), varSecret)
+	assertNoPlaintext(t, report.ErrMessage, varSecret)
+	assert.True(t, json.Valid([]byte(report.Outcome.ResultJSON)), "redacted ResultJSON must stay valid JSON")
+}
+
 // T013 — ResultJSON is scrubbed token-wise so non-string tokens stay valid JSON and JSON-escaped
 // values are still redacted. Secret-free payloads must round-trip byte-identically.
 func TestWorkerDaemon_RedactsResultJSONTokens(t *testing.T) {
