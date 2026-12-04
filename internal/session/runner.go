@@ -42,7 +42,13 @@ type WorkSessionConfig struct {
 	StallTimeout          time.Duration
 	WatchdogCheckInterval time.Duration
 	Hooks                 ControlHooks
-	OnEvent               func(runtime.Event)
+	// BoardHooks persists Agent replies posted with sofa_post_message. When nil the session falls
+	// back to Hooks (if it implements BoardMessageHooks) and then to a no-op implementation.
+	BoardHooks BoardMessageHooks
+	// InitialUnrepliedHumanCount seeds the hard gate that blocks completion while human board
+	// messages remain unanswered, so a restarted epoch cannot silently skip them.
+	InitialUnrepliedHumanCount int
+	OnEvent                    func(runtime.Event)
 	// SessionRole/Round/Model attribute every forwarded event to its emitting session. Zero values
 	// preserve legacy unattributed events.
 	SessionRole string
@@ -172,14 +178,32 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 	if err != nil {
 		return WorkResult{}, err
 	}
+	// Host-emitted events (board messages, human interjections) are produced before the session is
+	// open, so the sink is published once emit exists.
+	var (
+		eventMu   sync.Mutex
+		eventSink func(runtime.Event)
+	)
+	forwardEvent := func(ev runtime.Event) {
+		eventMu.Lock()
+		sink := eventSink
+		eventMu.Unlock()
+		if sink != nil {
+			sink(ev)
+		}
+	}
+
 	gates := NewGateController(GateControllerConfig{
-		Hooks:                 cfg.Hooks,
-		Quota:                 quota,
-		CheckpointEveryRounds: cfg.CheckpointEveryRounds,
-		CheckpointToolCalls:   cfg.CheckpointToolCalls,
-		CheckpointInterval:    cfg.CheckpointInterval,
-		Now:                   cfg.Now,
-		WritablePaths:         cfg.WritablePaths,
+		Hooks:                      cfg.Hooks,
+		Quota:                      quota,
+		CheckpointEveryRounds:      cfg.CheckpointEveryRounds,
+		CheckpointToolCalls:        cfg.CheckpointToolCalls,
+		CheckpointInterval:         cfg.CheckpointInterval,
+		Now:                        cfg.Now,
+		WritablePaths:              cfg.WritablePaths,
+		InitialUnrepliedHumanCount: cfg.InitialUnrepliedHumanCount,
+		BoardHooks:                 cfg.BoardHooks,
+		OnEvent:                    forwardEvent,
 	})
 
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
@@ -222,6 +246,9 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 	activeSession = sess
 	sessionMu.Unlock()
 	emit := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model)
+	eventMu.Lock()
+	eventSink = emit
+	eventMu.Unlock()
 	defer closeSessionBounded(sess, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
 
 	maxProto := cfg.MaxProtocolAttempts
@@ -533,42 +560,16 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 	turns := 0
 
 	for turns < p.MaxTurns {
-		// Pre-turn interjection check: deliver a dedicated interjection turn before sending scheduled prompt.
+		// Pre-turn interjections are merged into the single first prompt so a human message before the
+		// first turn never consumes a dedicated turn nor causes InitialPrompt to be sent twice.
 		if !scheduledSent {
 			drained, err := p.Gates.DrainTurnInterjections(ctx)
 			if err != nil {
 				return PhaseOutcome{}, fmt.Errorf("drain pre-turn interjections: %w", err)
 			}
 			if len(drained) > 0 {
-				interjectionPrompt := formatPreTurnInterjectionPrompt(drained, p.Gates.MustPauseForHuman())
-				if err := runOneTurn(ctx, p, interjectionPrompt); err != nil {
-					return PhaseOutcome{}, err
-				}
-				turns++
-				if out, ok := p.Gates.Outcome(); ok {
-					return out, nil
-				}
-				_ = p.Gates.EndTurn()
-				if p.Gates.CheckpointPending() {
-					if err := driveCheckpointBeforeScheduled(ctx, p, &turns, &protocolAttempts); err != nil {
-						return PhaseOutcome{}, err
-					}
-					if out, ok := p.Gates.Outcome(); ok {
-						return out, nil
-					}
-				}
-				if p.Gates.MustPauseForHuman() {
-					// Hold original scheduled prompt and drive Agent to call sofa_pause_for_human.
-					scheduledSent = true
-					nextPrompt = humanPauseReminderPrompt()
-					continue
-				}
-				// Normal pre-turn interjection handled; proceed to send scheduled prompt next.
-				continue
+				nextPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman())
 			}
-		}
-
-		if !scheduledSent {
 			scheduledSent = true
 		}
 
@@ -645,26 +646,6 @@ func negotiationResultFromState(sessionID string, outcome PhaseOutcome, state *N
 		WithdrawnIDs:  state.WithdrawnIDs(),
 		DowngradedIDs: state.DowngradedIDs(),
 	}
-}
-
-func driveCheckpointBeforeScheduled(ctx context.Context, p turnLoopParams, turns, protocolAttempts *int) error {
-	for p.Gates.CheckpointPending() && *turns < p.MaxTurns {
-		if err := runOneTurn(ctx, p, checkpointReminderPrompt()); err != nil {
-			return err
-		}
-		*turns++
-		if p.Gates.RoundComplete() {
-			return nil
-		}
-		acc := p.Gates.EndTurn()
-		if p.Gates.CheckpointPending() && acc.CheckpointCalls == 0 {
-			*protocolAttempts++
-			if *protocolAttempts > p.MaxProtocolAttempts {
-				return fmt.Errorf("%w (attempts=%d, max=%d)", ErrProtocolAttemptsExhausted, *protocolAttempts, p.MaxProtocolAttempts)
-			}
-		}
-	}
-	return nil
 }
 
 // stampSessionEvent wraps a forwarded-event callback so every event carries the emitting session's
@@ -855,16 +836,19 @@ func collectAgentEscalatedFallbacks(fallbacks []workerspec.FallbackConfig) []str
 	return names
 }
 
-func formatPreTurnInterjectionPrompt(items []HumanInterjection, waitForConfirmation bool) string {
+// mergePreTurnInterjections appends every drained human board message to the scheduled prompt and
+// adds the confirmation instruction when the human is still waiting for an answer.
+func mergePreTurnInterjections(initialPrompt string, items []HumanInterjection, waitForConfirmation bool) string {
 	var b strings.Builder
-	b.WriteString("A human operator sent the following interjection before the next scheduled step:\n")
+	b.WriteString(initialPrompt)
+	b.WriteString("\n\n## Latest Human Board Messages\n")
 	for _, item := range items {
-		fmt.Fprintf(&b, "- %s\n", item.Message)
+		fmt.Fprintf(&b, "- %s\n", strings.TrimSpace(item.Message))
 	}
 	if waitForConfirmation {
-		b.WriteString("\nConfirmation is required: answer the human's question clearly (using read-only inspection if needed) and then call sofa_pause_for_human. Do not modify files or complete work yet.")
+		b.WriteString("\nConfirmation is required: answer the human using read-only inspection only and then call sofa_pause_for_human. Do not modify files or complete work yet.")
 	} else {
-		b.WriteString("\nAcknowledge and incorporate this guidance.")
+		b.WriteString("\nRespond to each message with sofa_post_message before completing work.")
 	}
 	return b.String()
 }

@@ -1481,6 +1481,10 @@ func eventKindLabel(k harnessruntime.EventKind) string {
 		return "gatekeeper_failure"
 	case harnessruntime.EventGatekeeperResult:
 		return "gatekeeper_result"
+	case harnessruntime.EventHumanInterjection:
+		return "human_interjection"
+	case harnessruntime.EventBoardMessage:
+		return "board_message"
 	default:
 		return "unspecified"
 	}

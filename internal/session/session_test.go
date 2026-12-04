@@ -224,7 +224,11 @@ func TestGate1_HumanInterjections_NormalAndWaitForConfirmation(t *testing.T) {
 			require.NoError(t, err)
 			bashOut, err = callBuiltInTool(ctx, s.cfg, "tc-2", "bash", map[string]any{"command": "go test ./..."}, true)
 			require.NoError(t, err)
-			out, err := callHostTool(ctx, s.cfg, "tc-3", "sofa_complete_work", map[string]any{"summary": "all done"})
+			// An unreplied human board message now hard-blocks completion until the Agent replies.
+			posted, err := callHostTool(ctx, s.cfg, "tc-3", session.ToolSofaPostMessage, map[string]any{"message": "acknowledged: keeping comments concise"})
+			require.NoError(t, err)
+			require.Equal(t, runtime.HostToolResultSuccess, posted.ResultType)
+			out, err := callHostTool(ctx, s.cfg, "tc-4", "sofa_complete_work", map[string]any{"summary": "all done"})
 			require.NoError(t, err)
 			require.Equal(t, runtime.HostToolResultSuccess, out.ResultType)
 			return runtime.TurnSummary{FinalContent: "done"}, nil
@@ -300,7 +304,7 @@ func TestGate1_HumanInterjections_NormalAndWaitForConfirmation(t *testing.T) {
 		assert.Equal(t, runtime.HostToolResultSuccess, mcpAllowed.ResultType)
 	})
 
-	t.Run("pre-turn wait_for_confirmation holds original prompt and pauses cleanly", func(t *testing.T) {
+	t.Run("pre-turn wait_for_confirmation merges into the first prompt and pauses cleanly", func(t *testing.T) {
 		hooks := &mockHooks{
 			interjections: [][]session.HumanInterjection{
 				{{ID: "ij-3", Message: "Confirm target API version before editing", WaitForConfirmation: true}},
@@ -327,7 +331,8 @@ func TestGate1_HumanInterjections_NormalAndWaitForConfirmation(t *testing.T) {
 		assert.Equal(t, session.OutcomeWaitingHuman, res.Outcome.Status)
 		require.Len(t, sess.prompts, 1)
 		assert.Contains(t, sess.prompts[0], "Confirm target API version before editing")
-		assert.NotContains(t, sess.prompts[0], "ORIGINAL_SCHEDULED_PROMPT")
+		// The scheduled prompt is no longer withheld: it is delivered once together with the message.
+		assert.Contains(t, sess.prompts[0], "ORIGINAL_SCHEDULED_PROMPT")
 	})
 }
 
@@ -1182,20 +1187,28 @@ func TestPreTurnInterjection_CountsTowardCheckpointEveryRounds(t *testing.T) {
 		},
 	}
 
+	var turn2Prompt string
 	var turn3BashBlocked runtime.PreToolUseOutput
 	sess := newScriptedSession("s-pre-ckpt", runtime.SessionConfig{},
-		// Turn 1: pre-turn interjection turn executes 1 business tool -> roundsSinceCheckpoint = 1
+		// Turn 1: the pre-turn interjection is merged into the scheduled prompt; the Agent answers it
+		// with sofa_post_message, so the turn still counts as round 1 -> roundsSinceCheckpoint = 1.
 		func(ctx context.Context, s *scriptedSession, prompt string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
+			assert.Contains(t, prompt, "SCHEDULED_TASK")
 			assert.Contains(t, prompt, "use strict error checks")
 			out, err := callBuiltInTool(ctx, s.cfg, "tc-1", "bash", map[string]any{"command": "echo r1"}, true)
 			require.NoError(t, err)
 			require.True(t, out.Allow)
+			posted, err := callHostTool(ctx, s.cfg, "tc-2", session.ToolSofaPostMessage, map[string]any{"message": "strict error checks acknowledged"})
+			require.NoError(t, err)
+			require.Contains(t, posted.TextResultForLLM, `"accepted":true`)
 			return runtime.TurnSummary{FinalContent: "acknowledged"}, nil
 		},
-		// Turn 2: scheduled prompt executes 1 business tool -> roundsSinceCheckpoint = 2 -> checkpointPending = true!
+		// Turn 2: continuation prompt (the scheduled prompt is never resent) executes 1 business tool
+		// -> roundsSinceCheckpoint = 2 -> checkpointPending = true!
 		func(ctx context.Context, s *scriptedSession, prompt string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
-			assert.Equal(t, "SCHEDULED_TASK", prompt)
-			out, err := callBuiltInTool(ctx, s.cfg, "tc-2", "bash", map[string]any{"command": "echo r2"}, true)
+			turn2Prompt = prompt
+			assert.NotContains(t, prompt, "SCHEDULED_TASK")
+			out, err := callBuiltInTool(ctx, s.cfg, "tc-3", "bash", map[string]any{"command": "echo r2"}, true)
 			require.NoError(t, err)
 			require.True(t, out.Allow)
 			return runtime.TurnSummary{FinalContent: "r2 done"}, nil
@@ -1203,17 +1216,17 @@ func TestPreTurnInterjection_CountsTowardCheckpointEveryRounds(t *testing.T) {
 		// Turn 3: bash must be blocked by checkpointPending until sofa_checkpoint succeeds
 		func(ctx context.Context, s *scriptedSession, _ string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
 			var err error
-			turn3BashBlocked, err = callBuiltInTool(ctx, s.cfg, "tc-3", "bash", map[string]any{"command": "echo blocked"}, true)
+			turn3BashBlocked, err = callBuiltInTool(ctx, s.cfg, "tc-4", "bash", map[string]any{"command": "echo blocked"}, true)
 			require.NoError(t, err)
 
-			ckptOut, err := callHostTool(ctx, s.cfg, "tc-4", "sofa_checkpoint", map[string]any{
+			ckptOut, err := callHostTool(ctx, s.cfg, "tc-5", "sofa_checkpoint", map[string]any{
 				"completed":  []string{"r1 and r2"},
 				"next_steps": []string{"complete"},
 			})
 			require.NoError(t, err)
 			require.Contains(t, ckptOut.TextResultForLLM, `"accepted":true`)
 
-			doneOut, err := callHostTool(ctx, s.cfg, "tc-5", "sofa_complete_work", map[string]any{"summary": "all done"})
+			doneOut, err := callHostTool(ctx, s.cfg, "tc-6", "sofa_complete_work", map[string]any{"summary": "all done"})
 			require.NoError(t, err)
 			require.Contains(t, doneOut.TextResultForLLM, `"accepted":true`)
 			return runtime.TurnSummary{FinalContent: "done"}, nil
@@ -1233,7 +1246,9 @@ func TestPreTurnInterjection_CountsTowardCheckpointEveryRounds(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, session.OutcomeSucceeded, res.Outcome.Status)
-	assert.False(t, turn3BashBlocked.Allow, "turn 3 bash must be blocked because pre-turn interjection turn counted as round 1")
+	assert.Len(t, sess.prompts, 3, "the pre-turn message must not consume a dedicated turn")
+	assert.NotContains(t, turn2Prompt, "SCHEDULED_TASK")
+	assert.False(t, turn3BashBlocked.Allow, "turn 3 bash must be blocked because the merged first turn counted as round 1")
 	assert.Contains(t, turn3BashBlocked.DenyReason, "sofa_checkpoint")
 	assert.Len(t, res.Diaries, 1)
 }

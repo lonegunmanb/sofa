@@ -20,6 +20,7 @@ const (
 	ToolSofaRequestDecision = "sofa_request_decision"
 	ToolSofaPauseForHuman   = "sofa_pause_for_human"
 	ToolSofaEscalate        = "sofa_escalate"
+	ToolSofaPostMessage     = "sofa_post_message"
 
 	ToolSofaQCOpenIssues      = "sofa_qc_open_issues"
 	ToolSofaQCResolveIssues   = "sofa_qc_resolve_issues"
@@ -92,8 +93,8 @@ type WorkProtocolOptions struct {
 
 // WorkProtocolTools builds HostToolSpecs and gated ToolHandlers for a Work session.
 func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-	specs := make([]runtime.HostToolSpec, 0, 5)
-	handlers := make(map[string]runtime.ToolHandler, 5)
+	specs := make([]runtime.HostToolSpec, 0, 6)
+	handlers := make(map[string]runtime.ToolHandler, 6)
 
 	specs = append(specs, runtime.HostToolSpec{
 		Name:                 ToolSofaCheckpoint,
@@ -124,6 +125,13 @@ func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runti
 		ParametersJSONSchema: pauseForHumanSchemaJSON(),
 	})
 	handlers[ToolSofaPauseForHuman] = gates.WrapHostTool(ToolSofaPauseForHuman, HostToolHandoff, "", pauseForHumanHandler(gates))
+
+	specs = append(specs, runtime.HostToolSpec{
+		Name:                 ToolSofaPostMessage,
+		Description:          "Reply to the human operator on the node board without ending the turn. Use this to answer human messages before completing work.",
+		ParametersJSONSchema: postMessageSchemaJSON(),
+	})
+	handlers[ToolSofaPostMessage] = gates.WrapHostTool(ToolSofaPostMessage, HostToolBoardReply, "", postMessageHandler(gates))
 
 	if len(opts.AgentEscalatedFallbacks) > 0 {
 		specs = append(specs, runtime.HostToolSpec{
@@ -381,6 +389,40 @@ func pauseForHumanHandler(gates *GateController) runtime.ToolHandler {
 		return modelAcceptedJSON(map[string]any{
 			"accepted": true,
 			"reason":   reason,
+		}), nil
+	}
+}
+
+// postMessageHandler replies to the human operator on the node board. It persists through the board
+// hooks, clears the unreplied-message hard gate, and returns a normal success output so the turn
+// keeps going.
+func postMessageHandler(gates *GateController) runtime.ToolHandler {
+	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		var req struct {
+			Message string `json:"message"`
+		}
+		if err := decodeStrictJSONObject(call.ArgumentsJSON, &req); err != nil {
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaPostMessage, err)), nil
+		}
+		message := strings.TrimSpace(req.Message)
+		if message == "" {
+			return modelProtocolRejection("message is required"), nil
+		}
+		// Snapshot the acknowledgement boundary before persistence: concurrent drains may deliver a
+		// newer human message while the board hook is in flight, and this reply cannot answer it.
+		ack := gates.boardReplyBoundary()
+		if err := gates.boardHooks.PostBoardMessage(ctx, message); err != nil {
+			return runtime.ToolOutput{
+				ResultType:       runtime.HostToolResultFailure,
+				TextResultForLLM: fmt.Sprintf("board reply failed: %v", err),
+				HandlerError:     err.Error(),
+			}, nil
+		}
+		gates.acceptBoardReply(ack)
+		gates.emitEvents([]runtime.Event{{Kind: runtime.EventBoardMessage, Text: message}})
+		return modelAcceptedJSON(map[string]any{
+			"accepted": true,
+			"message":  message,
 		}), nil
 	}
 }
@@ -909,6 +951,20 @@ func pauseForHumanSchemaJSON() []byte {
 			"reason": map[string]any{"type": "string"},
 		},
 		"required":             []string{"reason"},
+		"additionalProperties": false,
+	})
+}
+
+func postMessageSchemaJSON() []byte {
+	return mustMarshalSchema(map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"message": map[string]any{
+				"type":        "string",
+				"description": "Reply text for the human operator. Markdown is allowed.",
+			},
+		},
+		"required":             []string{"message"},
 		"additionalProperties": false,
 	})
 }

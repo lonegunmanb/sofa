@@ -44,7 +44,13 @@ const (
 	HostToolCompleteWork
 	HostToolCustomTerminate
 	HostToolNegotiation
+	HostToolBoardReply
 )
+
+// unansweredHumanBoardMessageRejection is the deterministic hard-gate message returned when the
+// Agent tries to complete or terminate with human board messages still awaiting a reply.
+const unansweredHumanBoardMessageRejection = "unanswered human board message(s) pending: call " +
+	ToolSofaPostMessage + " to reply to the human operator on the node board before completing work"
 
 const NegotiationToolLockDenialReason = "Denied by preToolUse hook: negotiation phase active — all workspace/shell tools are locked; call sofa_qc_respond_review to accept or dispute each open blocker."
 
@@ -66,6 +72,14 @@ type GateControllerConfig struct {
 	WritablePaths         []string
 	OnActivity            func()
 	NegotiationOnly       bool
+	// InitialUnrepliedHumanCount seeds the unreplied board-message hard gate when a restarted epoch
+	// resumes a conversation that already contains unanswered human messages.
+	InitialUnrepliedHumanCount int
+	// OnEvent receives host-emitted events (human interjections, board replies).
+	OnEvent func(runtime.Event)
+	// BoardHooks persists Agent board replies. When nil the controller falls back to a ControlHooks
+	// implementation of BoardMessageHooks, then to NoopControlHooks.
+	BoardHooks BoardMessageHooks
 }
 
 type nonHostReservation struct {
@@ -84,6 +98,8 @@ type GateController struct {
 	writablePaths         []string
 	onActivity            func()
 	negotiationOnly       bool
+	onEvent               func(runtime.Event)
+	boardHooks            BoardMessageHooks
 
 	mu                           sync.Mutex
 	activeHostTools              int
@@ -95,6 +111,7 @@ type GateController struct {
 	businessToolsSinceCheckpoint int
 	lastCheckpointAt             time.Time
 	roundComplete                bool
+	unrepliedHumanMessages       int
 	hasOutcome                   bool
 	outcome                      PhaseOutcome
 	diaries                      []DiaryInput
@@ -113,6 +130,14 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 	if hooks == nil {
 		hooks = NoopControlHooks{}
 	}
+	boardHooks := cfg.BoardHooks
+	if boardHooks == nil {
+		if resolved, ok := hooks.(BoardMessageHooks); ok {
+			boardHooks = resolved
+		} else {
+			boardHooks = NoopControlHooks{}
+		}
+	}
 	now := cfg.Now
 	if now == nil {
 		now = time.Now
@@ -121,20 +146,23 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 	idle := make(chan struct{})
 	close(idle)
 	return &GateController{
-		hooks:                 hooks,
-		quota:                 cfg.Quota,
-		checkpointEveryRounds: cfg.CheckpointEveryRounds,
-		checkpointToolCalls:   cfg.CheckpointToolCalls,
-		checkpointInterval:    cfg.CheckpointInterval,
-		now:                   now,
-		writablePaths:         slices.Clone(cfg.WritablePaths),
-		onActivity:            cfg.OnActivity,
-		negotiationOnly:       cfg.NegotiationOnly,
-		hostIdleCh:            idle,
-		lastActivityUnixNano:  initialNow.UnixNano(),
-		lastCheckpointAt:      initialNow,
-		inFlightNonHost:       make(map[string]nonHostReservation),
-		anonByTool:            make(map[string]int),
+		hooks:                  hooks,
+		quota:                  cfg.Quota,
+		checkpointEveryRounds:  cfg.CheckpointEveryRounds,
+		checkpointToolCalls:    cfg.CheckpointToolCalls,
+		checkpointInterval:     cfg.CheckpointInterval,
+		now:                    now,
+		writablePaths:          slices.Clone(cfg.WritablePaths),
+		onActivity:             cfg.OnActivity,
+		negotiationOnly:        cfg.NegotiationOnly,
+		onEvent:                cfg.OnEvent,
+		boardHooks:             boardHooks,
+		hostIdleCh:             idle,
+		lastActivityUnixNano:   initialNow.UnixNano(),
+		lastCheckpointAt:       initialNow,
+		unrepliedHumanMessages: cfg.InitialUnrepliedHumanCount,
+		inFlightNonHost:        make(map[string]nonHostReservation),
+		anonByTool:             make(map[string]int),
 	}
 }
 
@@ -350,13 +378,75 @@ func (g *GateController) DrainTurnInterjections(ctx context.Context) ([]HumanInt
 		return nil, nil
 	}
 	g.mu.Lock()
+	events := g.recordInterjectionsLocked(items)
+	g.mu.Unlock()
+	g.emitEvents(events)
+	return items, nil
+}
+
+// recordInterjectionsLocked applies one drained interjection batch to Gate 1 state and the
+// unreplied board-message counter, returning the events the caller must emit after unlocking.
+// GateController is the single emitter of EventHumanInterjection, so no caller re-emits it.
+func (g *GateController) recordInterjectionsLocked(items []HumanInterjection) []runtime.Event {
+	if len(items) == 0 {
+		return nil
+	}
+	events := make([]runtime.Event, 0, len(items))
 	for _, item := range items {
 		if item.WaitForConfirmation {
 			g.mustPauseForHuman = true
 		}
+		g.unrepliedHumanMessages++
+		events = append(events, runtime.Event{Kind: runtime.EventHumanInterjection, Text: item.Message})
+	}
+	return events
+}
+
+// emitEvents forwards already-recorded events outside the controller mutex.
+func (g *GateController) emitEvents(events []runtime.Event) {
+	if len(events) == 0 {
+		return
+	}
+	g.mu.Lock()
+	cb := g.onEvent
+	g.mu.Unlock()
+	if cb == nil {
+		return
+	}
+	for _, ev := range events {
+		cb(ev)
+	}
+}
+
+// PendingHumanBoardMessages reports how many human board messages still await an Agent reply.
+func (g *GateController) PendingHumanBoardMessages() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.unrepliedHumanMessages
+}
+
+// boardReplyBoundary snapshots how many human board messages the Agent has observed before it starts
+// persisting a reply. Only those can be acknowledged by that reply: a message drained while the
+// persistence call is in flight arrived after the Agent composed its answer and must stay pending.
+func (g *GateController) boardReplyBoundary() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.unrepliedHumanMessages
+}
+
+// acceptBoardReply acknowledges up to ack pending human messages, preserving arrivals recorded after
+// the reply began. A proactive reply with nothing pending acknowledges nothing.
+func (g *GateController) acceptBoardReply(ack int) {
+	if ack <= 0 {
+		return
+	}
+	g.mu.Lock()
+	if ack >= g.unrepliedHumanMessages {
+		g.unrepliedHumanMessages = 0
+	} else {
+		g.unrepliedHumanMessages -= ack
 	}
 	g.mu.Unlock()
-	return items, nil
 }
 
 // PreToolUse enforces Gates 1-4 on non-host built-in and MCP tools.
@@ -379,13 +469,13 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 	}
 
 	g.mu.Lock()
+	events := g.recordInterjectionsLocked(items)
+	g.mu.Unlock()
+	g.emitEvents(events)
+
+	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	for _, item := range items {
-		if item.WaitForConfirmation {
-			g.mustPauseForHuman = true
-		}
-	}
 	additionalCtx := formatInterjectionsContext(items)
 
 	// Gate 3: roundComplete blocks trailing tool calls.
@@ -518,11 +608,11 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 		}
 
 		g.mu.Lock()
-		for _, item := range items {
-			if item.WaitForConfirmation {
-				g.mustPauseForHuman = true
-			}
-		}
+		events := g.recordInterjectionsLocked(items)
+		g.mu.Unlock()
+		g.emitEvents(events)
+
+		g.mu.Lock()
 		interjectionCtx := formatInterjectionsContext(items)
 
 		// Gate 3: roundComplete blocks trailing tool calls.
@@ -542,6 +632,14 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 		if g.mustPauseForHuman && !isAllowedDuringHumanPause(toolName, kind) {
 			g.mu.Unlock()
 			return gateDenyFailure(appendContext("human confirmation required: answer the human's question and call sofa_pause_for_human before making changes", interjectionCtx)), nil
+		}
+
+		// Unreplied board-message hard gate: completion and termination stay blocked until the Agent
+		// replies to every human message on the node board.
+		if isCompletionKind(kind) && g.unrepliedHumanMessages > 0 {
+			g.mu.Unlock()
+			g.recordRejectedHandoff()
+			return modelProtocolRejection(appendContext(unansweredHumanBoardMessageRejection, interjectionCtx)), nil
 		}
 
 		// Gate 3 concurrent barrier for handoff/termination tools (activeHostTools + nonHostInFlightLocked includes this call).
@@ -573,7 +671,7 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 			return out, callErr
 		}
 
-		if kind == HostToolBusiness || kind == HostToolReadOnly {
+		if kind == HostToolBusiness || kind == HostToolReadOnly || kind == HostToolBoardReply {
 			g.mu.Lock()
 			g.recordBusinessToolCallLocked()
 			g.mu.Unlock()
@@ -635,6 +733,7 @@ func (g *GateController) completeRound(outcome PhaseOutcome) {
 	g.mu.Lock()
 	if outcome.Status == OutcomeWaitingHuman {
 		g.mustPauseForHuman = false
+		g.unrepliedHumanMessages = 0
 	}
 	g.roundComplete = true
 	g.hasOutcome = true
@@ -646,11 +745,16 @@ func isHandoffKind(kind HostToolKind) bool {
 	return kind == HostToolHandoff || kind == HostToolCompleteWork || kind == HostToolCustomTerminate
 }
 
+func isCompletionKind(kind HostToolKind) bool {
+	return kind == HostToolCompleteWork || kind == HostToolCustomTerminate
+}
+
 func isAllowedDuringHumanPause(toolName string, kind HostToolKind) bool {
-	if kind == HostToolCheckpoint || kind == HostToolReadOnly {
+	if kind == HostToolCheckpoint || kind == HostToolReadOnly || kind == HostToolBoardReply {
 		return true
 	}
-	return toolName == ToolSofaPauseForHuman || toolName == ToolSofaCheckpoint || toolName == "sofa_read_mcp_resource"
+	return toolName == ToolSofaPauseForHuman || toolName == ToolSofaCheckpoint ||
+		toolName == ToolSofaPostMessage || toolName == "sofa_read_mcp_resource"
 }
 
 func isReadOnlyBuiltInTool(toolName string) bool {
