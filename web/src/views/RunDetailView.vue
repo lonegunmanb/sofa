@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import {
   connectWS,
   deleteRun,
@@ -22,13 +22,17 @@ const emit = defineEmits<{
   (e: 'back'): void
 }>()
 
-const run = ref<RunDetailResponse | null>(null)
+const run = shallowRef<RunDetailResponse | null>(null)
 const loading = ref(false)
 const errorMessage = ref('')
 const revealSensitive = ref(false)
 const selectedNodeAddr = ref('')
 const wsStatus = ref<'connecting' | 'open' | 'closed' | 'error'>('closed')
-const liveLogsByNode = ref<Record<string, LogEvent[]>>({})
+// In-place append buckets: streaming deltas must never rebuild an O(n) array per event.
+const liveLogsByNode = shallowRef<Record<string, LogEvent[]>>({})
+// Monotonic counter the drawer watches to refresh the board conversation on server-side changes.
+const drawerRefreshSeq = ref(0)
+let logFlushScheduled = false
 
 let wsHandle: WSConnectionHandle | null = null
 
@@ -45,16 +49,48 @@ async function loadRun() {
   }
 }
 
+// Board messages and human interjections are persisted in the node conversation, so the drawer
+// must re-read the server projection; a WS frame alone cannot reconstruct them.
+const BOARD_REFRESH_KINDS = new Set(['board_message', 'human_interjection'])
+
+function logBucketKeys(nodeAddr: string): string[] {
+  const keys = new Set<string>()
+  if (nodeAddr) keys.add(nodeAddr)
+  for (const n of run.value?.nodes ?? []) {
+    if (n.address === nodeAddr || n.canonical_address === nodeAddr) {
+      if (n.address) keys.add(n.address)
+      if (n.canonical_address) keys.add(n.canonical_address)
+    }
+  }
+  return [...keys]
+}
+
+function appendLiveLog(ev: LogEvent) {
+  const keys = logBucketKeys(ev.node_addr)
+  if (!keys.length) return
+  const buckets = liveLogsByNode.value
+  for (const key of keys) {
+    const bucket = buckets[key] ?? (buckets[key] = [])
+    bucket.push(ev)
+  }
+  if (logFlushScheduled) return
+  logFlushScheduled = true
+  // Swap the map reference once per microtask so streamed deltas cost one render per batch
+  // instead of one full array copy per event. Microtasks flush before `flushPromises()`.
+  queueMicrotask(() => {
+    logFlushScheduled = false
+    liveLogsByNode.value = { ...liveLogsByNode.value }
+  })
+}
+
 function handleWSEvent(ev: WSEvent) {
   const payload = (ev.payload ?? {}) as Record<string, unknown>
   if (ev.topic === 'sofa-events') {
     const logEv = logEventFromWSEvent(ev, props.runId)
     if (!logEv) return
-    const nodeAddr = logEv.node_addr
-    const existing = liveLogsByNode.value[nodeAddr] ?? []
-    liveLogsByNode.value = {
-      ...liveLogsByNode.value,
-      [nodeAddr]: [...existing, logEv]
+    appendLiveLog(logEv)
+    if (BOARD_REFRESH_KINDS.has(logEv.kind) || BOARD_REFRESH_KINDS.has(String(ev.type ?? ''))) {
+      drawerRefreshSeq.value += 1
     }
     return
   }
@@ -65,22 +101,24 @@ function handleWSEvent(ev: WSEvent) {
     const nextEpoch = Number(payload.epoch ?? ev.epoch ?? 0)
     if (nodeAddr && run.value.nodes) {
       let updated = false
+      let changed = false
       run.value = {
         ...run.value,
         nodes: run.value.nodes.map((n) => {
           if (n.canonical_address === nodeAddr || n.address === nodeAddr) {
             updated = true
-            return {
-              ...n,
-              status: (nextStatus || n.status) as NodeStatus,
-              current_epoch: nextEpoch > 0 ? nextEpoch : n.current_epoch
-            }
+            const status = (nextStatus || n.status) as NodeStatus
+            const epoch = nextEpoch > 0 ? nextEpoch : n.current_epoch
+            if (status !== n.status || epoch !== n.current_epoch) changed = true
+            return { ...n, status, current_epoch: epoch }
           }
           return n
         })
       }
       if (!updated) {
         void loadRun()
+      } else if (changed) {
+        drawerRefreshSeq.value += 1
       }
     } else if (nextStatus) {
       run.value = {
@@ -157,9 +195,25 @@ function toggleSensitive() {
 }
 
 const outputEntries = computed(() => Object.values(run.value?.outputs ?? {}))
-const selectedNodeLiveLogs = computed(() =>
-  selectedNodeAddr.value ? liveLogsByNode.value[selectedNodeAddr.value] ?? [] : []
-)
+const selectedNodeLiveLogs = computed(() => {
+  if (!selectedNodeAddr.value) return []
+  const buckets = liveLogsByNode.value
+  const keys = logBucketKeys(selectedNodeAddr.value)
+  if (keys.length <= 1) return buckets[selectedNodeAddr.value] ?? []
+  const seen = new Set<string>()
+  const out: LogEvent[] = []
+  for (const key of keys) {
+    for (const ev of buckets[key] ?? []) {
+      const id = ev.event_id
+        ? `${ev.epoch}|${ev.event_id}`
+        : `${ev.timestamp}|${ev.epoch}|${ev.kind}|${ev.text ?? ''}`
+      if (seen.has(id)) continue
+      seen.add(id)
+      out.push(ev)
+    }
+  }
+  return out
+})
 </script>
 
 <template>
@@ -201,6 +255,7 @@ const selectedNodeLiveLogs = computed(() =>
       :run-id="runId"
       :node-addr="selectedNodeAddr"
       :live-logs="selectedNodeLiveLogs"
+      :refresh-seq="drawerRefreshSeq"
       @close="selectedNodeAddr = ''"
       @mutated="loadRun"
     />

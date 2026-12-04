@@ -1,4 +1,6 @@
 import type {
+  BoardConversationResponse,
+  BoardMessageResponse,
   ConfigScope,
   DecisionCard,
   DecisionCardStatus,
@@ -135,25 +137,21 @@ export async function getNode(runId: string, nodeAddr: string): Promise<NodeDeta
 export async function getNodeLogs(
   runId: string,
   nodeAddr: string,
-  epoch?: number
+  opts: { epoch?: number; tailLines?: number } = {}
 ): Promise<LogEvent[]> {
-  const q = epoch && epoch > 0 ? `?epoch=${epoch}` : ''
+  const q = new URLSearchParams()
+  if (opts.epoch && opts.epoch > 0) {
+    q.set('epoch', String(opts.epoch))
+  }
+  if (opts.tailLines && opts.tailLines > 0) {
+    q.set('tail_lines', String(opts.tailLines))
+  }
+  const qs = q.toString()
   try {
     const resp = await apiRequest(
-      `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/logs${q}`
+      `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/logs${qs ? `?${qs}` : ''}`
     )
-    const raw = await resp.text()
-    const events: LogEvent[] = []
-    for (const line of raw.split('\n')) {
-      const trimmed = line.trim()
-      if (!trimmed) continue
-      try {
-        events.push(JSON.parse(trimmed) as LogEvent)
-      } catch {
-        // skip malformed line
-      }
-    }
-    return events
+    return parseNDJSON(await resp.text())
   } catch (err) {
     if (err instanceof ApiError && err.status === 404) {
       return []
@@ -162,16 +160,66 @@ export async function getNodeLogs(
   }
 }
 
-export async function rerunNode(runId: string, nodeAddr: string, reason?: string): Promise<void> {
+export function parseNDJSON(raw: string): LogEvent[] {
+  const events: LogEvent[] = []
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim()
+    if (!trimmed) continue
+    try {
+      events.push(JSON.parse(trimmed) as LogEvent)
+    } catch {
+      // skip malformed line
+    }
+  }
+  return events
+}
+
+export async function rerunNode(
+  runId: string,
+  nodeAddr: string,
+  opts: { reason?: string; clearConversation?: boolean } = {}
+): Promise<void> {
+  const body: { reason?: string; clear_conversation?: boolean } = {}
+  if (opts.reason) body.reason = opts.reason
+  if (opts.clearConversation) body.clear_conversation = true
   await apiJSON(
     `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/rerun`,
     {
       method: 'POST',
-      body: JSON.stringify(reason ? { reason } : {})
+      body: JSON.stringify(body)
     }
   )
 }
 
+export async function getNodeMessages(
+  runId: string,
+  nodeAddr: string
+): Promise<BoardConversationResponse> {
+  const data = await apiJSON<BoardConversationResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/messages`
+  )
+  return {
+    conversation: data.conversation ?? [],
+    pending_unreplied_human_count: data.pending_unreplied_human_count ?? 0
+  }
+}
+
+export async function postBoardMessage(
+  runId: string,
+  nodeAddr: string,
+  message: string,
+  waitForConfirmation = false
+): Promise<BoardMessageResponse> {
+  return apiJSON<BoardMessageResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/messages`,
+    {
+      method: 'POST',
+      body: JSON.stringify({ message, wait_for_confirmation: waitForConfirmation })
+    }
+  )
+}
+
+/** Backwards-compatible alias of {@link postBoardMessage} on the legacy `diary-messages` route. */
 export async function postDiaryMessage(
   runId: string,
   nodeAddr: string,
