@@ -7,6 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -420,4 +423,84 @@ worker "build" {
 	extBytes, err := os.ReadFile(filepath.Join(loaded.ExtractDir, "external_skills", expectedHash, "ext-skill", "SKILL.md"))
 	require.NoError(t, err)
 	assert.Equal(t, "# External\n", string(extBytes))
+}
+
+type capturedHTTPRequest struct {
+	method string
+	path   string
+	body   string
+}
+
+func newBoardCLIServer(t *testing.T, statusCode int, response string) (*httptest.Server, *[]capturedHTTPRequest) {
+	t.Helper()
+	var captured []capturedHTTPRequest
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		captured = append(captured, capturedHTTPRequest{method: r.Method, path: r.URL.Path, body: string(raw)})
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		_, _ = w.Write([]byte(response))
+	}))
+	t.Cleanup(ts.Close)
+	return ts, &captured
+}
+
+func TestRerunCommandClearChatFlag(t *testing.T) {
+	ts, captured := newBoardCLIServer(t, http.StatusOK, `{"accepted":true,"run_status":"RUNNING"}`)
+
+	var stdout, stderr bytes.Buffer
+	code := cli.Run(context.Background(), []string{
+		"rerun", "run-1", "worker.a", "--reason", "fix", "--clear-chat", "--server", ts.URL,
+	}, nil, &stdout, &stderr, cli.Options{})
+	require.Equal(t, cli.ExitSuccess, code, stderr.String())
+
+	require.Len(t, *captured, 1)
+	assert.Equal(t, http.MethodPost, (*captured)[0].method)
+	assert.Equal(t, "/api/v1/runs/run-1/nodes/worker.a/rerun", (*captured)[0].path)
+	var body map[string]any
+	require.NoError(t, json.Unmarshal([]byte((*captured)[0].body), &body))
+	assert.Equal(t, "fix", body["reason"])
+	assert.Equal(t, true, body["clear_conversation"])
+	assert.Contains(t, stdout.String(), "Rerun accepted for worker.a")
+}
+
+func TestInterjectCommandAliases(t *testing.T) {
+	for _, alias := range []string{"comment", "msg"} {
+		t.Run(alias, func(t *testing.T) {
+			var captured []capturedHTTPRequest
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				raw, _ := io.ReadAll(r.Body)
+				captured = append(captured, capturedHTTPRequest{method: r.Method, path: r.URL.Path, body: string(raw)})
+				w.Header().Set("Content-Type", "application/json")
+				if strings.HasSuffix(r.URL.Path, "/diary-messages") {
+					_, _ = w.Write([]byte(`{"id":"inj-1","wait_for_confirmation":false,"status":"PENDING","queued_count":1,"epoch":2}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"run_id":"run-1","node_addr":"worker.a","status":"QUEUED_SLOT","current_epoch":2,"manual_paused":false}`))
+			}))
+			t.Cleanup(ts.Close)
+
+			var stdout, stderr bytes.Buffer
+			code := cli.Run(context.Background(), []string{
+				alias, "run-1", "worker.a", "-m", "请汇报进度", "--server", ts.URL,
+			}, nil, &stdout, &stderr, cli.Options{})
+			require.Equal(t, cli.ExitSuccess, code, stderr.String())
+
+			var post *capturedHTTPRequest
+			for i := range captured {
+				if captured[i].method == http.MethodPost {
+					post = &captured[i]
+				}
+			}
+			require.NotNil(t, post)
+			assert.Equal(t, "/api/v1/runs/run-1/nodes/worker.a/diary-messages", post.path)
+			var body map[string]any
+			require.NoError(t, json.Unmarshal([]byte(post.body), &body))
+			assert.Equal(t, "请汇报进度", body["message"])
+			out := stdout.String()
+			assert.Contains(t, out, "auto_resumed=true")
+			assert.Contains(t, out, "epoch=2")
+			assert.Contains(t, out, "status=QUEUED_SLOT")
+		})
+	}
 }

@@ -149,7 +149,9 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 			authed.Get("/runs/{run_id}/nodes/{node_id}", s.handleGetNode)
 			authed.Get("/runs/{run_id}/nodes/{node_id}/logs", s.handleGetNodeLogs)
 			authed.Post("/runs/{run_id}/nodes/{node_id}/rerun", s.handleRerunNode)
-			authed.Post("/runs/{run_id}/nodes/{node_id}/diary-messages", s.handlePostDiaryMessage)
+			authed.Get("/runs/{run_id}/nodes/{node_id}/messages", s.handleListBoardMessages)
+			authed.Post("/runs/{run_id}/nodes/{node_id}/messages", s.handlePostBoardMessage)
+			authed.Post("/runs/{run_id}/nodes/{node_id}/diary-messages", s.handlePostBoardMessage)
 
 			authed.Post("/runs/{run_id}/artifacts/{artifact_id}/preview-ticket", s.handleMintPreviewTicket)
 

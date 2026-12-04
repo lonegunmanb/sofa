@@ -373,6 +373,15 @@ type NodeDetailResponse struct {
 	Artifacts            []artifact.PublishedArtifact  `json:"artifacts,omitempty"`
 	Outcome              *runner.NodeOutcome           `json:"outcome,omitempty"`
 	AfterSteps           []AfterStepView               `json:"after_steps,omitempty"`
+	// Conversation is the cross-epoch board conversation projection (060d).
+	Conversation               []session.ConversationEntry `json:"conversation,omitempty"`
+	PendingUnrepliedHumanCount int                         `json:"pending_unreplied_human_count"`
+}
+
+// BoardConversationResponse is the REST projection of GET /api/v1/runs/{run_id}/nodes/{node_id}/messages.
+type BoardConversationResponse struct {
+	Conversation               []session.ConversationEntry `json:"conversation"`
+	PendingUnrepliedHumanCount int                         `json:"pending_unreplied_human_count"`
 }
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
@@ -983,8 +992,10 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 		AfterSteps:   formatAfterSteps(sum.AfterSteps, reveal),
 	}
 
-	if sum.Kind == "worker" {
-		if ns, nErr := s.cfg.Backend.GetNodeState(r.Context(), runID, canonical); nErr == nil && ns != nil {
+	if ns, nErr := s.cfg.Backend.GetNodeState(r.Context(), runID, canonical); nErr == nil && ns != nil {
+		detail.Conversation = ns.Conversation
+		detail.PendingUnrepliedHumanCount = ns.PendingUnrepliedHumanCount
+		if sum.Kind == "worker" {
 			detail.CurrentEpoch = ns.CurrentEpoch
 			detail.Status = ns.Status
 			detail.ManualPaused = ns.ManualPaused
@@ -1014,6 +1025,68 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
+// normalizeNDJSONShard appends a trailing newline when a shard does not end with one, so
+// concatenated shards can never fuse two JSON documents into an invalid line.
+func normalizeNDJSONShard(shard []byte) []byte {
+	if len(shard) == 0 || shard[len(shard)-1] == '\n' {
+		return shard
+	}
+	out := make([]byte, len(shard)+1)
+	copy(out, shard)
+	out[len(shard)] = '\n'
+	return out
+}
+
+// concatNDJSONShards merges chronological shards. When tailLines > 0 only the newest
+// tailLines NDJSON records are emitted and truncated reports whether older records were dropped.
+func concatNDJSONShards(shards [][]byte, tailLines int) (body []byte, truncated bool) {
+	if tailLines <= 0 {
+		var buf bytes.Buffer
+		for _, shard := range shards {
+			buf.Write(normalizeNDJSONShard(shard))
+		}
+		return buf.Bytes(), false
+	}
+	var lines []string
+	for _, shard := range shards {
+		for _, line := range strings.Split(string(normalizeNDJSONShard(shard)), "\n") {
+			if line == "" {
+				continue
+			}
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) > tailLines {
+		lines = lines[len(lines)-tailLines:]
+		truncated = true
+	}
+	if len(lines) == 0 {
+		return nil, false
+	}
+	return []byte(strings.Join(lines, "\n") + "\n"), truncated
+}
+
+func (s *Server) readNodeLogShard(ctx context.Context, runID, nodeAddr string, epoch uint64) ([]byte, error) {
+	rc, _, err := s.cfg.BlobStore.Get(ctx, daemon.NodeLogBlobKey(runID, nodeAddr, epoch), "")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rc.Close() }()
+	return io.ReadAll(rc)
+}
+
+func writeNodeLogs(w http.ResponseWriter, body []byte, truncated bool) {
+	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if truncated {
+		w.Header().Set("X-Sofa-Logs-Truncated", "true")
+	}
+	w.WriteHeader(http.StatusOK)
+	if len(body) > 0 {
+		_, _ = w.Write(body)
+	}
+}
+
 func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.BlobStore == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "blob store unavailable")
@@ -1022,58 +1095,108 @@ func (s *Server) handleGetNodeLogs(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
 
-	var epoch uint64
+	runState, err := s.cfg.Backend.GetRunState(r.Context(), runID)
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	sum := findNodeSummary(runState, nodeAddr)
+	if sum == nil {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))
+		return
+	}
+	canonical := sum.CanonicalAddress
+	if canonical == "" {
+		canonical = nodeAddr
+	}
+	currentEpoch := sum.CurrentEpoch
+	if ns, nErr := s.cfg.Backend.GetNodeState(r.Context(), runID, canonical); nErr == nil && ns != nil && ns.CurrentEpoch > 0 {
+		currentEpoch = ns.CurrentEpoch
+	}
+	if currentEpoch == 0 {
+		currentEpoch = 1
+	}
+
+	// Explicit ?epoch= keeps single-shard semantics (404 for an unarchived shard).
 	if rawEpoch := strings.TrimSpace(r.URL.Query().Get("epoch")); rawEpoch != "" {
-		parsed, err := strconv.ParseUint(rawEpoch, 10, 64)
-		if err != nil || parsed == 0 {
+		epoch, parseErr := strconv.ParseUint(rawEpoch, 10, 64)
+		if parseErr != nil || epoch == 0 {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid epoch %q", rawEpoch))
 			return
 		}
-		epoch = parsed
-	} else {
-		runState, err := s.cfg.Backend.GetRunState(r.Context(), runID)
-		if err != nil {
-			decodeRunBackendError(w, err)
+		body, readErr := s.readNodeLogShard(r.Context(), runID, canonical, epoch)
+		if readErr != nil {
+			if errors.Is(readErr, blob.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, fmt.Sprintf("logs not found for %s epoch %d", canonical, epoch))
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, readErr.Error())
 			return
 		}
-		sum := findNodeSummary(runState, nodeAddr)
-		if sum == nil {
-			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))
-			return
-		}
-		nodeAddr = sum.CanonicalAddress
-		epoch = sum.CurrentEpoch
-		if ns, err := s.cfg.Backend.GetNodeState(r.Context(), runID, nodeAddr); err == nil && ns != nil && ns.CurrentEpoch > 0 {
-			epoch = ns.CurrentEpoch
-		}
-		if epoch == 0 {
-			epoch = 1
-		}
-	}
-
-	logKey := daemon.NodeLogBlobKey(runID, nodeAddr, epoch)
-	rc, _, err := s.cfg.BlobStore.Get(r.Context(), logKey, "")
-	if err != nil {
-		if errors.Is(err, blob.ErrNotFound) {
-			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("logs not found for %s epoch %d", nodeAddr, epoch))
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		writeNodeLogs(w, normalizeNDJSONShard(body), false)
 		return
 	}
-	defer func() { _ = rc.Close() }()
 
-	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
-	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.WriteHeader(http.StatusOK)
-	_, _ = io.Copy(w, rc)
+	tailLines := 0
+	if rawTail := strings.TrimSpace(r.URL.Query().Get("tail_lines")); rawTail != "" {
+		parsed, parseErr := strconv.Atoi(rawTail)
+		if parseErr != nil || parsed < 0 {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid tail_lines %q", rawTail))
+			return
+		}
+		tailLines = parsed
+	}
+
+	// Seamless cross-epoch view: unarchived shards are skipped, never surfaced as 404.
+	var shards [][]byte
+	truncatedEarly := false
+	if tailLines > 0 {
+		collected := 0
+		for epoch := int64(currentEpoch); epoch >= 1; epoch-- {
+			body, readErr := s.readNodeLogShard(r.Context(), runID, canonical, uint64(epoch))
+			if readErr != nil {
+				if errors.Is(readErr, blob.ErrNotFound) {
+					continue
+				}
+				writeJSONError(w, http.StatusInternalServerError, readErr.Error())
+				return
+			}
+			shards = append(shards, body)
+			collected += bytes.Count(normalizeNDJSONShard(body), []byte("\n"))
+			if collected >= tailLines {
+				// Older epochs remain unread, so the window is a truncation even when the
+				// newest shards happen to hold exactly tailLines records.
+				truncatedEarly = epoch > 1
+				break
+			}
+		}
+		for i, j := 0, len(shards)-1; i < j; i, j = i+1, j-1 {
+			shards[i], shards[j] = shards[j], shards[i]
+		}
+	} else {
+		for epoch := uint64(1); epoch <= currentEpoch; epoch++ {
+			body, readErr := s.readNodeLogShard(r.Context(), runID, canonical, epoch)
+			if readErr != nil {
+				if errors.Is(readErr, blob.ErrNotFound) {
+					continue
+				}
+				writeJSONError(w, http.StatusInternalServerError, readErr.Error())
+				return
+			}
+			shards = append(shards, body)
+		}
+	}
+
+	body, truncated := concatNDJSONShards(shards, tailLines)
+	writeNodeLogs(w, body, truncated || truncatedEarly)
 }
 
 func (s *Server) handleRerunNode(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
 	var body struct {
-		Reason string `json:"reason"`
+		Reason            string `json:"reason"`
+		ClearConversation bool   `json:"clear_conversation"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
@@ -1082,8 +1205,9 @@ func (s *Server) handleRerunNode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	resp, err := s.cfg.Backend.RerunNode(r.Context(), runID, &run.RerunNodeReq{
-		NodeAddr: nodeAddr,
-		Reason:   body.Reason,
+		NodeAddr:          nodeAddr,
+		Reason:            body.Reason,
+		ClearConversation: body.ClearConversation,
 	})
 	if err != nil {
 		decodeRunBackendError(w, err)
@@ -1092,7 +1216,52 @@ func (s *Server) handleRerunNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, resp)
 }
 
-func (s *Server) handlePostDiaryMessage(w http.ResponseWriter, r *http.Request) {
+// decodeBoardMessageError maps the NodeActor wake-matrix refusals onto REST contracts:
+// missing run/node is 404, and a fail-closed state/decision refusal is 409 Conflict.
+func decodeBoardMessageError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, node.ErrInvalidState),
+		errors.Is(err, node.ErrInvalidDecision),
+		errors.Is(err, node.ErrInvalidInput),
+		errors.Is(err, run.ErrRunConflict):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+func (s *Server) handleListBoardMessages(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	nodeAddr := decodeNodeIDParam(r)
+
+	runState, err := s.cfg.Backend.GetRunState(r.Context(), runID)
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	sum := findNodeSummary(runState, nodeAddr)
+	if sum == nil {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))
+		return
+	}
+	canonical := sum.CanonicalAddress
+	if canonical == "" {
+		canonical = nodeAddr
+	}
+	ns, err := s.cfg.Backend.GetNodeState(r.Context(), runID, canonical)
+	if err != nil {
+		decodeBoardMessageError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, BoardConversationResponse{
+		Conversation:               ns.Conversation,
+		PendingUnrepliedHumanCount: ns.PendingUnrepliedHumanCount,
+	})
+}
+
+func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
 	var req node.EnqueueInterjectionReq
@@ -1117,9 +1286,12 @@ func (s *Server) handlePostDiaryMessage(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	// RunPaused is derived server-side from RunState.ManualPaused; the client can never spoof it.
+	req.RunPaused = runState.ManualPaused
+
 	resp, err := s.cfg.Backend.EnqueueInterjection(r.Context(), runID, sum.CanonicalAddress, &req)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		decodeBoardMessageError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, resp)

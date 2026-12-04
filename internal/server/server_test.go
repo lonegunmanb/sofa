@@ -210,6 +210,20 @@ func (b *memBackend) RerunNode(_ context.Context, runID string, req *run.RerunNo
 		// ErrRunConflict contract (056b narrowed the guard to external PR merges only).
 		return nil, fmt.Errorf("%w: node %s was merged externally and is irreversible", run.ErrRunConflict, req.NodeAddr)
 	}
+	if n, ok := b.nodes[runID+"\x00"+req.NodeAddr]; ok && req.ClearConversation {
+		// Mirror NodeActor archival so the passthrough test observes the conversation split.
+		for i := range n.Conversation {
+			n.Conversation[i].Archived = true
+		}
+		n.Conversation = append(n.Conversation, session.ConversationEntry{
+			ID:          fmt.Sprintf("divider-%d", len(n.Conversation)+1),
+			TimelineSeq: uint64(len(n.Conversation) + 1),
+			Epoch:       n.CurrentEpoch,
+			Kind:        session.ConversationKindRerunDivider,
+			Text:        req.Reason,
+			CreatedAt:   time.Now().UTC(),
+		})
+	}
 	st.Status = run.RunStatusRunning
 	return &run.RerunNodeResp{Accepted: true, RunStatus: run.RunStatusRunning}, nil
 }
@@ -248,7 +262,52 @@ func (b *memBackend) EnqueueInterjection(_ context.Context, runID, nodeAddr stri
 	if !ok {
 		return nil, run.ErrNodeNotFound
 	}
+	// Mirror NodeActor.EnqueueInterjection's fail-closed wake matrix so handler tests exercise
+	// the real 409/200 contracts instead of a permissive stub.
+	if n.Status == node.StatusSucceeded || n.Status == node.StatusFallbackTriggered {
+		return nil, fmt.Errorf("%w: node status %s cannot accept a board message", node.ErrInvalidState, n.Status)
+	}
+	if n.Status == node.StatusWaitingHuman {
+		for i := range n.DecisionCards {
+			card := n.DecisionCards[i]
+			if card.Status != node.DecisionStatusPending {
+				continue
+			}
+			if card.Kind == node.DecisionKindTrapHuman || card.Kind == node.DecisionKindTrapPRClosed {
+				return nil, fmt.Errorf("%w: pending %s decision %q must be resolved with SubmitDecision", node.ErrInvalidDecision, card.Kind, card.CardID)
+			}
+		}
+	}
 	b.interjectCalls = append(b.interjectCalls, *req)
+	now := time.Now().UTC()
+	n.Conversation = append(n.Conversation, session.ConversationEntry{
+		ID:          fmt.Sprintf("conv-%d", len(n.Conversation)+1),
+		TimelineSeq: uint64(len(n.Conversation) + 1),
+		Epoch:       n.CurrentEpoch,
+		Kind:        session.ConversationKindHumanMessage,
+		Text:        req.Message,
+		CreatedAt:   now,
+	})
+	n.PendingUnrepliedHumanCount++
+	if !req.RunPaused && !n.ManualPaused && n.Status != node.StatusPaused {
+		if n.Status == node.StatusFailed || n.Status == node.StatusWaitingHuman {
+			n.CurrentEpoch++
+			n.Status = node.StatusQueuedSlot
+			for i := range n.DecisionCards {
+				if n.DecisionCards[i].Status == node.DecisionStatusPending {
+					n.DecisionCards[i].Status = node.DecisionStatusAnswered
+					n.DecisionCards[i].SelectedOption = req.Message
+				}
+			}
+		}
+		if st, ok := b.runs[runID]; ok {
+			st.Status = run.RunStatusRunning
+			if summary, ok := b.runSummaries[runID]; ok {
+				summary.Status = run.RunStatusRunning
+				b.runSummaries[runID] = summary
+			}
+		}
+	}
 	rec := node.InterjectionRecord{
 		ID:                  "inj-1",
 		Message:             req.Message,
@@ -935,13 +994,22 @@ func TestNodes_LogsRerunDiaryDecisionsAndConfigsCRUD(t *testing.T) {
 		Namespace:    "default",
 		Status:       run.RunStatusWaitingHuman,
 		ManualPaused: false,
-		Nodes: []run.NodeRunSummary{{
-			Address:          `dynamic_worker.b[k]`,
-			CanonicalAddress: dynAddr,
-			Kind:             "worker",
-			Status:           node.StatusWaitingHuman,
-			CurrentEpoch:     2,
-		}},
+		Nodes: []run.NodeRunSummary{
+			{
+				Address:          `dynamic_worker.b[k]`,
+				CanonicalAddress: dynAddr,
+				Kind:             "worker",
+				Status:           node.StatusWaitingHuman,
+				CurrentEpoch:     2,
+			},
+			{
+				Address:          "worker.chat",
+				CanonicalAddress: "worker.chat",
+				Kind:             "worker",
+				Status:           node.StatusWaitingHuman,
+				CurrentEpoch:     1,
+			},
+		},
 	}
 	backend.runSummaries["run-n1"] = run.RunSummary{
 		RunID:     "run-n1",
@@ -969,6 +1037,12 @@ func TestNodes_LogsRerunDiaryDecisionsAndConfigsCRUD(t *testing.T) {
 			Question: "Pick DB?",
 			Options:  []string{"postgres", "sqlite"},
 		}},
+	}
+	backend.nodes["run-n1\x00worker.chat"] = &node.GetNodeStateResp{
+		RunID:        "run-n1",
+		NodeAddr:     "worker.chat",
+		CurrentEpoch: 1,
+		Status:       node.StatusWaitingHuman,
 	}
 	backend.externallyMerged["run-n1\x00"+dynAddr] = true
 	backend.invalidDecision["card-stale"] = fmt.Errorf("%w: commit_sha mismatch", node.ErrInvalidDecision)
@@ -1012,8 +1086,8 @@ func TestNodes_LogsRerunDiaryDecisionsAndConfigsCRUD(t *testing.T) {
 	// The removed shared-target error code must never resurface; the refusal is a generic CONFLICT.
 	assert.NotContains(t, string(rrBody), "ALREADY_MERGED")
 
-	// 4. Diary interjection
-	dmReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs/run-n1/nodes/"+encodedAddr+"/diary-messages", strings.NewReader(`{"message":"focus on tests","wait_for_confirmation":true}`))
+	// 4. Diary interjection (posted to a card-free node so the pending decision card survives for step 5)
+	dmReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs/run-n1/nodes/worker.chat/diary-messages", strings.NewReader(`{"message":"focus on tests","wait_for_confirmation":true}`))
 	dmReq.Header.Set("Authorization", "Bearer test-secret-token-123")
 	dmResp, err := http.DefaultClient.Do(dmReq)
 	require.NoError(t, err)
@@ -1911,4 +1985,288 @@ func TestServer_NodeDetailToleratesUndecodableAfterStepOutput(t *testing.T) {
 	require.Len(t, detail.AfterSteps, 1)
 	assert.Equal(t, "action.tool.broken", detail.AfterSteps[0].Address)
 	assert.Empty(t, detail.AfterSteps[0].Output, "undecodable output must be omitted, got: %s", string(body))
+}
+
+func newBoardTestServer(t *testing.T, runStatus run.RunStatus, manualPaused bool) (*server.Server, *memBackend, blob.Store) {
+	t.Helper()
+	srv, backend, store := newTestServer(t, nil)
+	backend.runs["run-board"] = &run.GetRunStateResp{
+		RunID:        "run-board",
+		Namespace:    "default",
+		Status:       runStatus,
+		ManualPaused: manualPaused,
+	}
+	backend.runSummaries["run-board"] = run.RunSummary{
+		RunID:     "run-board",
+		Namespace: "default",
+		Status:    runStatus,
+	}
+	return srv, backend, store
+}
+
+func putBoardNode(backend *memBackend, nodeAddr string, status node.NodeStatus, epoch uint64, cards ...node.DecisionCard) *node.GetNodeStateResp {
+	detail := &node.GetNodeStateResp{
+		RunID:         "run-board",
+		NodeAddr:      nodeAddr,
+		CurrentEpoch:  epoch,
+		Status:        status,
+		DecisionCards: cards,
+	}
+	backend.nodes["run-board\x00"+nodeAddr] = detail
+	if st, ok := backend.runs["run-board"]; ok {
+		found := false
+		for _, s := range st.Nodes {
+			if s.CanonicalAddress == nodeAddr || s.Address == nodeAddr {
+				found = true
+			}
+		}
+		if !found {
+			st.Nodes = append(st.Nodes, run.NodeRunSummary{
+				Address:          nodeAddr,
+				CanonicalAddress: nodeAddr,
+				Kind:             "worker",
+				Status:           status,
+				CurrentEpoch:     epoch,
+			})
+		}
+	}
+	return detail
+}
+
+func doBoardRequest(t *testing.T, ts *httptest.Server, method, path, body string) (*http.Response, []byte) {
+	t.Helper()
+	var reader io.Reader
+	if body != "" {
+		reader = strings.NewReader(body)
+	}
+	req, err := http.NewRequest(method, ts.URL+path, reader)
+	require.NoError(t, err)
+	req.Header.Set("Authorization", "Bearer test-secret-token-123")
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	return resp, raw
+}
+
+func TestGetNodeLogsConcatenatesAcrossEpochsWithout404(t *testing.T) {
+	srv, backend, store := newBoardTestServer(t, run.RunStatusRunning, false)
+	putBoardNode(backend, "worker.a", node.StatusRunning, 2)
+	ctx := context.Background()
+
+	_, err := store.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.a", 1), strings.NewReader(`{"kind":"assistant_message","text":"e1-first"}`+"\n"+`{"kind":"assistant_message","text":"e1-second"}`+"\n"), "")
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(srv.PublicHandler())
+	defer ts.Close()
+
+	// epoch-2 shard is still unarchived: the seamless view must not 404.
+	resp, raw := doBoardRequest(t, ts, http.MethodGet, "/api/v1/runs/run-board/nodes/worker.a/logs", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.Equal(t, "application/x-ndjson; charset=utf-8", resp.Header.Get("Content-Type"))
+	assert.Equal(t, "nosniff", resp.Header.Get("X-Content-Type-Options"))
+	lines := nonEmptyLines(string(raw))
+	require.Len(t, lines, 2, string(raw))
+	assert.Contains(t, lines[0], "e1-first")
+	assert.Contains(t, lines[1], "e1-second")
+
+	_, err = store.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.a", 2), strings.NewReader(`{"kind":"assistant_message","text":"e2-first"}`+"\n"), "")
+	require.NoError(t, err)
+
+	resp, raw = doBoardRequest(t, ts, http.MethodGet, "/api/v1/runs/run-board/nodes/worker.a/logs", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	lines = nonEmptyLines(string(raw))
+	require.Len(t, lines, 3, string(raw))
+	assert.Contains(t, lines[0], "e1-first")
+	assert.Contains(t, lines[1], "e1-second")
+	assert.Contains(t, lines[2], "e2-first")
+
+	// Explicit ?epoch= keeps single-shard semantics.
+	resp, raw = doBoardRequest(t, ts, http.MethodGet, "/api/v1/runs/run-board/nodes/worker.a/logs?epoch=2", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	lines = nonEmptyLines(string(raw))
+	require.Len(t, lines, 1, string(raw))
+	assert.Contains(t, lines[0], "e2-first")
+
+	// A missing shard under an explicit epoch still 404s.
+	resp, _ = doBoardRequest(t, ts, http.MethodGet, "/api/v1/runs/run-board/nodes/worker.a/logs?epoch=9", "")
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+
+	// Unknown node still 404s.
+	resp, _ = doBoardRequest(t, ts, http.MethodGet, "/api/v1/runs/run-board/nodes/worker.missing/logs", "")
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+
+	// Unknown run still 404s.
+	resp, _ = doBoardRequest(t, ts, http.MethodGet, "/api/v1/runs/run-missing/nodes/worker.a/logs", "")
+	assert.Equal(t, http.StatusNotFound, resp.StatusCode)
+}
+
+func TestGetNodeLogsTailLinesTruncatesAndSetsHeader(t *testing.T) {
+	srv, backend, store := newBoardTestServer(t, run.RunStatusRunning, false)
+	putBoardNode(backend, "worker.a", node.StatusRunning, 3)
+	ctx := context.Background()
+	for epoch := uint64(1); epoch <= 3; epoch++ {
+		line := fmt.Sprintf(`{"kind":"assistant_message","text":"e%d"}`+"\n", epoch)
+		_, err := store.Put(ctx, daemon.NodeLogBlobKey("run-board", "worker.a", epoch), strings.NewReader(line), "")
+		require.NoError(t, err)
+	}
+
+	ts := httptest.NewServer(srv.PublicHandler())
+	defer ts.Close()
+
+	resp, raw := doBoardRequest(t, ts, http.MethodGet, "/api/v1/runs/run-board/nodes/worker.a/logs?tail_lines=2", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.Equal(t, "true", resp.Header.Get("X-Sofa-Logs-Truncated"))
+	lines := nonEmptyLines(string(raw))
+	require.Len(t, lines, 2, string(raw))
+	assert.Contains(t, lines[0], `"e2"`)
+	assert.Contains(t, lines[1], `"e3"`)
+
+	// Requesting more lines than archived must not claim truncation.
+	resp, raw = doBoardRequest(t, ts, http.MethodGet, "/api/v1/runs/run-board/nodes/worker.a/logs?tail_lines=10", "")
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	assert.Empty(t, resp.Header.Get("X-Sofa-Logs-Truncated"))
+	assert.Len(t, nonEmptyLines(string(raw)), 3)
+}
+
+func TestPostBoardMessageRoutesAndAutoWake(t *testing.T) {
+	srv, backend, _ := newBoardTestServer(t, run.RunStatusWaitingHuman, false)
+	waiting := putBoardNode(backend, "worker.a", node.StatusWaitingHuman, 1, node.DecisionCard{
+		CardID:   "card-1",
+		RunID:    "run-board",
+		NodeAddr: "worker.a",
+		Epoch:    1,
+		Kind:     node.DecisionKindRequestDecision,
+		Status:   node.DecisionStatusPending,
+		Question: "Pick DB?",
+		Options:  []string{"postgres", "sqlite"},
+	})
+	failed := putBoardNode(backend, "worker.b", node.StatusFailed, 1)
+	paused := putBoardNode(backend, "worker.c", node.StatusRunning, 1)
+
+	ts := httptest.NewServer(srv.PublicHandler())
+	defer ts.Close()
+
+	resp, raw := doBoardRequest(t, ts, http.MethodPost, "/api/v1/runs/run-board/nodes/worker.a/messages", `{"message":"please use postgres"}`)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	require.Len(t, backend.interjectCalls, 1)
+	assert.Equal(t, "please use postgres", backend.interjectCalls[0].Message)
+	assert.False(t, backend.interjectCalls[0].RunPaused)
+	assert.Equal(t, node.StatusQueuedSlot, waiting.Status)
+	assert.Equal(t, uint64(2), waiting.CurrentEpoch)
+	assert.Equal(t, run.RunStatusRunning, backend.runs["run-board"].Status)
+	assert.Equal(t, run.RunStatusRunning, backend.runSummaries["run-board"].Status)
+	require.Len(t, waiting.Conversation, 1)
+	assert.Equal(t, session.ConversationKindHumanMessage, waiting.Conversation[0].Kind)
+	assert.Equal(t, 1, waiting.PendingUnrepliedHumanCount)
+
+	// The legacy /diary-messages alias shares the same handler and wakes a FAILED node.
+	resp, raw = doBoardRequest(t, ts, http.MethodPost, "/api/v1/runs/run-board/nodes/worker.b/diary-messages", `{"message":"resume please","wait_for_confirmation":true}`)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	require.Len(t, backend.interjectCalls, 2)
+	assert.True(t, backend.interjectCalls[1].WaitForConfirmation)
+	assert.Equal(t, node.StatusQueuedSlot, failed.Status)
+	assert.Equal(t, uint64(2), failed.CurrentEpoch)
+
+	// RunPaused is derived from RunState.ManualPaused, never from the client payload.
+	backend.runs["run-board"].ManualPaused = true
+	resp, raw = doBoardRequest(t, ts, http.MethodPost, "/api/v1/runs/run-board/nodes/worker.c/messages", `{"message":"audit only","run_paused":false}`)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	require.Len(t, backend.interjectCalls, 3)
+	assert.True(t, backend.interjectCalls[2].RunPaused)
+	assert.Equal(t, node.StatusRunning, paused.Status, "a manually paused run must never wake the node")
+	assert.Equal(t, uint64(1), paused.CurrentEpoch)
+}
+
+func TestPostBoardMessageRejectsSucceededAndTrap(t *testing.T) {
+	srv, backend, _ := newBoardTestServer(t, run.RunStatusSucceeded, false)
+	succeeded := putBoardNode(backend, "worker.done", node.StatusSucceeded, 3)
+	trapHuman := putBoardNode(backend, "worker.trap", node.StatusWaitingHuman, 2, node.DecisionCard{
+		CardID:   "card-trap",
+		RunID:    "run-board",
+		NodeAddr: "worker.trap",
+		Epoch:    2,
+		Kind:     node.DecisionKindTrapHuman,
+		Status:   node.DecisionStatusPending,
+		Question: "Approve the release?",
+	})
+	trapPR := putBoardNode(backend, "worker.pr", node.StatusWaitingHuman, 2, node.DecisionCard{
+		CardID:   "card-pr",
+		RunID:    "run-board",
+		NodeAddr: "worker.pr",
+		Epoch:    2,
+		Kind:     node.DecisionKindTrapPRClosed,
+		Status:   node.DecisionStatusPending,
+		Question: "PR was closed",
+	})
+
+	ts := httptest.NewServer(srv.PublicHandler())
+	defer ts.Close()
+
+	beforeSucceeded := mustJSON(t, succeeded)
+	beforeTrapHuman := mustJSON(t, trapHuman)
+	beforeTrapPR := mustJSON(t, trapPR)
+
+	for _, tc := range []struct {
+		name string
+		addr string
+		want string
+	}{
+		{name: "succeeded", addr: "worker.done", want: "SUCCEEDED"},
+		{name: "trap_human", addr: "worker.trap", want: "trap_human"},
+		{name: "trap_pr_closed", addr: "worker.pr", want: "trap_pr_closed"},
+	} {
+		resp, raw := doBoardRequest(t, ts, http.MethodPost, "/api/v1/runs/run-board/nodes/"+tc.addr+"/messages", `{"message":"hello?"}`)
+		require.Equal(t, http.StatusConflict, resp.StatusCode, "%s: %s", tc.name, string(raw))
+		assert.Contains(t, string(raw), tc.want)
+	}
+	assert.Empty(t, backend.interjectCalls, "rejected board messages must never reach the node queue")
+	assert.Equal(t, beforeSucceeded, mustJSON(t, succeeded))
+	assert.Equal(t, beforeTrapHuman, mustJSON(t, trapHuman))
+	assert.Equal(t, beforeTrapPR, mustJSON(t, trapPR))
+}
+
+func TestRerunNodeClearConversationPassthrough(t *testing.T) {
+	srv, backend, _ := newBoardTestServer(t, run.RunStatusRunning, false)
+	detail := putBoardNode(backend, "worker.a", node.StatusRunning, 1)
+	detail.Conversation = []session.ConversationEntry{{
+		ID:          "conv-1",
+		TimelineSeq: 1,
+		Epoch:       1,
+		Kind:        session.ConversationKindHumanMessage,
+		Text:        "old context",
+	}}
+
+	ts := httptest.NewServer(srv.PublicHandler())
+	defer ts.Close()
+
+	resp, raw := doBoardRequest(t, ts, http.MethodPost, "/api/v1/runs/run-board/nodes/worker.a/rerun", `{"reason":"重来","clear_conversation":true}`)
+	require.Equal(t, http.StatusOK, resp.StatusCode, string(raw))
+	require.Len(t, backend.rerunCalls, 1)
+	assert.Equal(t, "重来", backend.rerunCalls[0].Reason)
+	assert.True(t, backend.rerunCalls[0].ClearConversation)
+	require.Len(t, detail.Conversation, 2)
+	assert.True(t, detail.Conversation[0].Archived)
+	assert.Equal(t, session.ConversationKindRerunDivider, detail.Conversation[1].Kind)
+}
+
+func nonEmptyLines(s string) []string {
+	var out []string
+	for _, line := range strings.Split(s, "\n") {
+		if strings.TrimSpace(line) != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	require.NoError(t, err)
+	return string(raw)
 }
