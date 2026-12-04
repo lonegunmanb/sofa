@@ -40,6 +40,7 @@ import (
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
@@ -2980,6 +2981,101 @@ func TestWorkerDaemon_RedactsSecretsFromNodeLogsAndNodeReport(t *testing.T) {
 	assert.True(t, json.Valid([]byte(report.Outcome.ResultJSON)), "redacted ResultJSON must stay valid JSON")
 }
 
+// TestWorkerDaemon_RedactsSensitivePlanVarValues proves slice-075 hand-off: sensitive input
+// variable values travel as SecretValues (never ResolvedEnv) and are scrubbed from the stream, the
+// archived JSONL and the node report, while public values survive.
+func TestWorkerDaemon_RedactsSensitivePlanVarValues(t *testing.T) {
+	const (
+		varSecret   = "sk-plan-var-secret-value-042"
+		publicValue = "public-plan-value"
+	)
+
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+	reg := &fakeRegistryClient{}
+	pubsub := &fakePubSub{}
+	nodeRep := &fakeNodeReporter{}
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:         "proc-plan-var",
+		AppID:             "sofa-worker-proc-plan-var",
+		Registry:          reg,
+		PubSub:            pubsub,
+		BlobStore:         store,
+		NodeReporter:      nodeRep,
+		HeartbeatInterval: 10 * time.Second,
+		NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			require.NotNil(t, req.OnEvent)
+			req.OnEvent(harnessruntime.Event{
+				EventID: "ev-var",
+				Kind:    harnessruntime.EventToolShellOutput,
+				Text:    "harness echoed " + varSecret + " while " + publicValue + " stays",
+			})
+			req.OnEvent(harnessruntime.Event{
+				EventID:  "ev-ckpt-var",
+				Kind:     harnessruntime.EventToolExecutionComplete,
+				ToolName: "sofa_checkpoint",
+			})
+			return runner.NodeOutcome{
+				Status:        runner.StatusFailed,
+				FailureReason: "failed with " + varSecret,
+				PauseReason:   "paused on " + varSecret,
+				ResultJSON:    json.RawMessage(`{"note":"` + varSecret + `","ok":true}`),
+			}, errors.New("executor blew up on " + varSecret)
+		}),
+	})
+	require.NoError(t, err)
+
+	svc := &fakeService{}
+	require.NoError(t, d.RegisterHandlers(svc))
+
+	startResp, err := invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+		ProcessID:    "proc-plan-var",
+		LeaseID:      "lease-plan-var",
+		RunID:        "run-plan-var",
+		NodeAddr:     "worker.build",
+		Epoch:        1,
+		RepoURL:      "https://example.com/repo.git",
+		ResolvedEnv:  map[string]string{"PUBLIC_VALUE": publicValue},
+		SecretValues: []string{varSecret},
+	})
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted)
+
+	require.Eventually(t, func() bool {
+		return len(nodeRep.Reports()) == 1
+	}, 5*time.Second, 15*time.Millisecond, "node outcome report must be delivered")
+
+	records := pubsub.Records()
+	require.NotEmpty(t, records)
+	for _, rec := range records {
+		assertNoPlaintext(t, string(rec.Raw), varSecret)
+	}
+	assert.Contains(t, records[0].Event.Text, "[redacted]")
+	assert.Contains(t, records[0].Event.Text, publicValue)
+
+	logKey := daemon.NodeLogBlobKey("run-plan-var", "worker.build", 1)
+	require.Eventually(t, func() bool {
+		_, statErr := store.Stat(context.Background(), logKey)
+		return statErr == nil
+	}, 5*time.Second, 15*time.Millisecond, "checkpoint must flush the JSONL archive")
+
+	rc, _, err := store.Get(context.Background(), logKey, "")
+	require.NoError(t, err)
+	archived, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assertNoPlaintext(t, string(archived), varSecret)
+	assert.Contains(t, string(archived), "[redacted]", "the archived JSONL must carry the placeholder")
+
+	report := nodeRep.Reports()[0]
+	assertNoPlaintext(t, report.Outcome.FailureReason, varSecret)
+	assertNoPlaintext(t, report.Outcome.PauseReason, varSecret)
+	assertNoPlaintext(t, string(report.Outcome.ResultJSON), varSecret)
+	assertNoPlaintext(t, report.ErrMessage, varSecret)
+	assert.True(t, json.Valid([]byte(report.Outcome.ResultJSON)), "redacted ResultJSON must stay valid JSON")
+}
+
 // T013 — ResultJSON is scrubbed token-wise so non-string tokens stay valid JSON and JSON-escaped
 // values are still redacted. Secret-free payloads must round-trip byte-identically.
 func TestWorkerDaemon_RedactsResultJSONTokens(t *testing.T) {
@@ -4016,6 +4112,93 @@ func TestWorkerDaemonRegistrationCarriesCapacityAndAttributes(t *testing.T) {
 		assert.Equal(t, uint64(63<<30), req.AllocatableMemoryBytes, "registration %d allocatable memory", i)
 		assert.Equal(t, "gpu-ci", req.Attributes["meta.pool"], "registration %d meta label", i)
 		assert.Equal(t, "linux", req.Attributes["os"], "registration %d os attribute", i)
+	}
+	assert.NotEqual(t, regs[0].ProcessID, regs[1].ProcessID,
+		"second registration must be the post-fence rotated process id")
+}
+
+func TestWorkerDaemonRegistrationCarriesDeviceGroups(t *testing.T) {
+	t.Parallel()
+
+	devices := []wontonsched.NodeDeviceGroup{
+		{
+			Vendor:     "nvidia",
+			Type:       "gpu",
+			Model:      "NVIDIA GeForce RTX 4090",
+			Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+			Instances:  []wontonsched.DeviceInstance{{ID: "GPU-11111111", Healthy: true}},
+		},
+		{
+			Vendor:     "nvidia",
+			Type:       "gpu",
+			Model:      "NVIDIA A100-SXM4-80GB",
+			Attributes: map[string]string{"memory": "10737418240", "is_mig": "true"},
+			Instances: []wontonsched.DeviceInstance{
+				{ID: "MIG-aaaaaaaa", Healthy: true},
+				{ID: "MIG-bbbbbbbb", Healthy: false, HealthDesc: "Unknown Error"},
+			},
+		},
+	}
+
+	reg := &fakeRegistryClient{}
+	reg.onHeartbeat = func(req registry.HeartbeatReq) registry.HeartbeatResp {
+		if req.ProcessID == "proc-devices" {
+			return registry.HeartbeatResp{Status: registry.StatusDead, FenceRequired: true}
+		}
+		return registry.HeartbeatResp{Status: registry.StatusHealthy}
+	}
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:              "proc-devices",
+		AppID:                  "sofa-worker-proc-devices",
+		MaxConcurrency:         registry.DefaultWorkerMaxConcurrency,
+		Arch:                   "linux/amd64",
+		Registry:               reg,
+		BlobStore:              store,
+		TotalMilliCPU:          16000,
+		AllocatableMilliCPU:    15000,
+		TotalMemoryBytes:       64 << 30,
+		AllocatableMemoryBytes: 63 << 30,
+		Attributes:             map[string]string{"os": "linux"},
+		Devices:                devices,
+		HeartbeatInterval:      25 * time.Millisecond,
+		OnFence:                func(context.Context, string) {},
+		NodeExecutor: funcNodeExecutor(func(context.Context, runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		}),
+		MergeExecutor: funcMergeExecutor(func(context.Context, runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+			return runner.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
+		}),
+	})
+	require.NoError(t, err)
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	require.NoError(t, d.Start(runCtx))
+	defer func() {
+		_ = d.Stop(context.Background())
+	}()
+
+	require.Eventually(t, func() bool {
+		return len(reg.Registrations()) >= 2
+	}, 3*time.Second, 15*time.Millisecond)
+
+	regs := reg.Registrations()
+	require.GreaterOrEqual(t, len(regs), 2)
+	for i, req := range regs {
+		require.Len(t, req.Devices, 2, "registration %d must carry device groups", i)
+		assert.Equal(t, "nvidia", req.Devices[0].Vendor, "registration %d vendor", i)
+		assert.Equal(t, "NVIDIA GeForce RTX 4090", req.Devices[0].Model, "registration %d model", i)
+		assert.Equal(t, "25757220864", req.Devices[0].Attributes["memory"], "registration %d memory", i)
+		assert.Equal(t, "false", req.Devices[0].Attributes["is_mig"], "registration %d is_mig", i)
+		require.Len(t, req.Devices[0].Instances, 1, "registration %d instances", i)
+		assert.Equal(t, "GPU-11111111", req.Devices[0].Instances[0].ID, "registration %d instance id", i)
+		assert.Equal(t, "true", req.Devices[1].Attributes["is_mig"], "registration %d mig flag", i)
+		require.Len(t, req.Devices[1].Instances, 2, "registration %d mig instances", i)
+		assert.False(t, req.Devices[1].Instances[1].Healthy, "registration %d unhealthy instance", i)
+		assert.Equal(t, "Unknown Error", req.Devices[1].Instances[1].HealthDesc, "registration %d health desc", i)
 	}
 	assert.NotEqual(t, regs[0].ProcessID, regs[1].ProcessID,
 		"second registration must be the post-fence rotated process id")

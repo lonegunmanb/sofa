@@ -30,6 +30,7 @@ import (
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	"github.com/lonegunmanb/sofa/internal/webui"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
@@ -92,6 +93,7 @@ func newServerCommand(opts Options) *cobra.Command {
 		memoryReserve  string
 		cpuReserve     string
 		metaFlags      []string
+		ignoredGPUIDs  []string
 		bf             blobStoreFlags
 	)
 
@@ -138,6 +140,7 @@ func newServerCommand(opts Options) *cobra.Command {
 					MemoryReserve: memoryReserve,
 					CPUReserve:    cpuReserve,
 					Meta:          metaFlags,
+					IgnoredGPUIDs: ignoredGPUIDs,
 					Reader:        opts.HostReader,
 				})
 				if err != nil {
@@ -162,6 +165,7 @@ func newServerCommand(opts Options) *cobra.Command {
 					TotalMemoryBytes:       resolvedHost.Capacity.TotalMemoryBytes,
 					AllocatableMemoryBytes: resolvedHost.Capacity.AllocatableMemoryBytes,
 					Attributes:             resolvedHost.Attributes,
+					Devices:                resolvedHost.Devices,
 				})
 			}
 
@@ -201,6 +205,7 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&memoryReserve, "memory-reserve", "", "memory reserved for the host; auto: min(1GiB, 10% of total RAM)")
 	cmd.Flags().StringVar(&cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host (decimal, e.g. 0.5)")
 	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "node label key=value (repeatable)")
+	cmd.Flags().StringSliceVar(&ignoredGPUIDs, "ignored-gpu-ids", nil, "GPU device UUIDs to skip for the --dev worker, comma-separated or repeated (case-insensitive)")
 	cmd.Flags().DurationVar(&stallTimeout, "stall-timeout", server.DefaultStallTimeout, "harness stall watchdog threshold; 0 disables it (env: SOFA_STALL_TIMEOUT)")
 	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "worker scratch directory for --dev mode (defaults to <state-dir>/worker-tmp)")
 	cmd.Flags().StringVar(&apiToken, "api-token", "", "API Bearer token (env: SOFA_API_TOKEN)")
@@ -266,6 +271,7 @@ type devServerConfig struct {
 	TotalMemoryBytes       uint64
 	AllocatableMemoryBytes uint64
 	Attributes             map[string]string
+	Devices                []wontonsched.NodeDeviceGroup
 }
 
 func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg devServerConfig) error {
@@ -326,6 +332,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		TotalMemoryBytes:       cfg.TotalMemoryBytes,
 		AllocatableMemoryBytes: cfg.AllocatableMemoryBytes,
 		Attributes:             cfg.Attributes,
+		Devices:                cfg.Devices,
 		Registry:               adapter,
 		PubSub:                 adapter,
 		BlobStore:              blobStore,

@@ -990,6 +990,30 @@ func TestNodeActor_OnWorkerDeadTakeover(t *testing.T) {
 		"a node without resolved config keys must dispatch no secret keys")
 }
 
+func TestNodeActor_ForwardsSensitiveVarValuesOutOfEnv(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-sensitive-vars"
+	nodeAddr := "worker.vars"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	const planVarSecret = "sk-plan-var-secret-value-1"
+	req := baseStartReq(runID, nodeAddr)
+	req.SensitiveVarValues = []string{planVarSecret}
+
+	resp, err := rig.actor.StartOrResume(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, node.StatusRunning, resp.Status)
+
+	require.Len(t, rig.workers.startCalls, 1)
+	dispatched := rig.workers.startCalls[0].Req
+	assert.Equal(t, []string{planVarSecret}, dispatched.SecretValues,
+		"sensitive plan variable values must reach the worker redactor")
+	for name, value := range dispatched.ResolvedEnv {
+		assert.NotEqual(t, planVarSecret, value,
+			"sensitive plan variable %q must never leak into ResolvedEnv", name)
+	}
+}
+
 func TestNodeActor_GitCredentialMaterialization(t *testing.T) {
 	ctx := context.Background()
 	runID := "run-creds"

@@ -26,6 +26,7 @@ import (
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/sysinfo"
+	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -46,6 +47,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 		memoryReserve  string
 		cpuReserve     string
 		metaFlags      []string
+		ignoredGPUIDs  []string
 		bf             blobStoreFlags
 	)
 
@@ -61,6 +63,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				MemoryReserve: memoryReserve,
 				CPUReserve:    cpuReserve,
 				Meta:          metaFlags,
+				IgnoredGPUIDs: ignoredGPUIDs,
 				Reader:        opts.HostReader,
 			})
 			if err != nil {
@@ -167,6 +170,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				TotalMemoryBytes:       resolvedHost.Capacity.TotalMemoryBytes,
 				AllocatableMemoryBytes: resolvedHost.Capacity.AllocatableMemoryBytes,
 				Attributes:             resolvedHost.Attributes,
+				Devices:                resolvedHost.Devices,
 				Registry:               adapter,
 				PubSub:                 adapter,
 				BlobStore:              blobStore,
@@ -281,6 +285,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&memoryReserve, "memory-reserve", "", "memory reserved for the host; auto: min(1GiB, 10% of total RAM)")
 	cmd.Flags().StringVar(&cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host (decimal, e.g. 0.5)")
 	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "node label key=value (repeatable)")
+	cmd.Flags().StringSliceVar(&ignoredGPUIDs, "ignored-gpu-ids", nil, "GPU device UUIDs to skip, comma-separated or repeated (case-insensitive)")
 	bindBlobStoreFlags(cmd, &bf)
 	return cmd
 }
@@ -347,7 +352,11 @@ type hostCapacityFlags struct {
 	CPUReserve       string
 	Meta             []string
 	AllowHostSandbox bool
-	Reader           sysinfo.HostReader
+	// IgnoredGPUIDs skips probed GPU device instances by index/UUID (case-insensitive).
+	IgnoredGPUIDs []string
+	Reader        sysinfo.HostReader
+	// GPUProbe overrides the zero-CGo GPU probe. Nil falls back to hostGPUProbe.
+	GPUProbe func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error)
 }
 
 // resolvedHostCapacity is the probe result. CapacityKnown is false when the host memory
@@ -355,9 +364,17 @@ type hostCapacityFlags struct {
 type resolvedHostCapacity struct {
 	Capacity      sysinfo.Capacity
 	Attributes    map[string]string
+	Devices       []wontonsched.NodeDeviceGroup
 	CapacityKnown bool
 	Warning       string
 }
+
+// hostGPUProbe is the default zero-CGo GPU probe. Tests swap it to stay hardware-free.
+var hostGPUProbe = sysinfo.ProbeGPUs
+
+// gpuProbeTimeout bounds the startup GPU probe. A GPU in an error state can make nvidia-smi
+// hang, and startup must never wait on it indefinitely; the probe degrades to a warning.
+var gpuProbeTimeout = 10 * time.Second
 
 // resolveHostCapacity validates --meta and reserve literals and probes the host. Flag and
 // validation errors are fatal; a failing host reader becomes a warning so the worker can
@@ -381,14 +398,19 @@ func resolveHostCapacity(ctx context.Context, flags hostCapacityFlags) (resolved
 		Meta:             meta,
 		AllowHostSandbox: flags.AllowHostSandbox,
 	})
-	resolved := resolvedHostCapacity{Attributes: info.Attributes}
+	devices, gpuErr := probeHostDevices(ctx, flags)
+	resolved := resolvedHostCapacity{Attributes: info.Attributes, Devices: devices}
+	if gpuErr != nil {
+		// A GPU probe failure is a degradation, never a startup blocker.
+		resolved.Warning = gpuErr.Error()
+	}
 	if probeErr != nil {
 		// Memory is unavailable, but a known CPU total can still reject a reserve that
 		// leaves no allocatable CPU.
 		if err := sysinfo.ValidateCPUReserve(info.TotalMilliCPU, flags.CPUReserve); err != nil {
 			return resolvedHostCapacity{}, err
 		}
-		resolved.Warning = probeErr.Error()
+		resolved.Warning = joinCapacityWarnings(resolved.Warning, probeErr.Error())
 		return resolved, nil
 	}
 	capacity, err := sysinfo.ComputeCapacity(info, reserveOpts)
@@ -398,4 +420,34 @@ func resolveHostCapacity(ctx context.Context, flags hostCapacityFlags) (resolved
 	resolved.Capacity = capacity
 	resolved.CapacityKnown = true
 	return resolved, nil
+}
+
+// probeHostDevices reports the host GPU devices. Missing vendor tools return no devices and
+// no error; genuine probe failures are surfaced so the caller can downgrade them to warning.
+func probeHostDevices(ctx context.Context, flags hostCapacityFlags) ([]wontonsched.NodeDeviceGroup, error) {
+	probe := flags.GPUProbe
+	if probe == nil {
+		probe = hostGPUProbe
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	// Deriving from the caller context keeps interrupt cancellation immediate while adding
+	// the startup deadline that stops a wedged nvidia-smi from blocking the worker.
+	probeCtx, cancel := context.WithTimeout(ctx, gpuProbeTimeout)
+	defer cancel()
+	return probe(probeCtx, sysinfo.GPUProbeOptions{
+		AllowHostSandbox: flags.AllowHostSandbox,
+		IgnoredGPUIDs:    flags.IgnoredGPUIDs,
+	})
+}
+
+func joinCapacityWarnings(existing, next string) string {
+	if existing == "" {
+		return next
+	}
+	if next == "" {
+		return existing
+	}
+	return existing + "; " + next
 }

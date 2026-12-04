@@ -1,0 +1,914 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick, reactive } from 'vue'
+import type {
+  ConversationEntry,
+  DecisionCard,
+  LogEvent,
+  NodeDetailResponse
+} from '../api/types'
+
+const apiMocks = vi.hoisted(() => ({
+  getNode: vi.fn(),
+  apiRequest: vi.fn(),
+  listDecisions: vi.fn(),
+  postBoardMessage: vi.fn(),
+  rerunNode: vi.fn(),
+  respondDecision: vi.fn(),
+  mintPreviewUrl: vi.fn()
+}))
+
+vi.mock('../api/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../api/client')>()
+  return { ...actual, ...apiMocks }
+})
+
+import { listDecisions } from '../api/client'
+import NodeInlinePanel from './NodeInlinePanel.vue'
+import LogTable from './LogTable.vue'
+
+function logEvent(index: number, overrides: Partial<LogEvent> = {}): LogEvent {
+  return {
+    timestamp: `2026-12-04T10:00:${String(index % 60).padStart(2, '0')}Z`,
+    run_id: 'run-1',
+    node_addr: 'worker.a',
+    epoch: 2,
+    process_id: 'proc-1',
+    kind: 'system',
+    text: `history ${index}`,
+    ...overrides
+  }
+}
+
+function delta(text: string): LogEvent {
+  return logEvent(0, {
+    kind: 'assistant_message_delta',
+    session_role: 'worker',
+    session_id: 'sess-1',
+    tool_call_id: 'call-1',
+    text
+  })
+}
+
+function logsResponse(events: LogEvent[], truncated = false) {
+  return {
+    headers: {
+      get: (name: string) =>
+        name.toLowerCase() === 'x-sofa-logs-truncated' && truncated ? 'true' : null
+    },
+    text: async () => events.map((event) => JSON.stringify(event)).join('\n')
+  } as unknown as Response
+}
+
+function conversationEntry(
+  partial: Partial<ConversationEntry> & { id: string; timeline_seq: number }
+): ConversationEntry {
+  return {
+    epoch: 2,
+    kind: 'human_message',
+    created_at: '2026-12-04T10:00:00Z',
+    ...partial
+  }
+}
+
+function decisionCard(overrides: Partial<DecisionCard> = {}): DecisionCard {
+  return {
+    card_id: 'dec-1',
+    run_id: 'run-1',
+    node_addr: 'worker.a',
+    epoch: 2,
+    kind: 'request_decision',
+    status: 'PENDING',
+    question: 'Ship this revision?',
+    options: ['approve', 'rework'],
+    created_at: '2026-12-04T10:00:00Z',
+    updated_at: '2026-12-04T10:00:00Z',
+    ...overrides
+  }
+}
+
+function nodeDetail(overrides: Partial<NodeDetailResponse> = {}): NodeDetailResponse {
+  return {
+    run_id: 'run-1',
+    node_addr: 'worker.a',
+    current_epoch: 2,
+    status: 'WAITING_HUMAN',
+    manual_paused: false,
+    checkpoints: [
+      {
+        seq: 1,
+        epoch: 1,
+        branch: 'sofa/run-1/worker.a',
+        initial_sha: 'aaaa111',
+        final_sha: 'bbbb222',
+        status: 'COMPLETE',
+        diary: { completed: ['wired the panel'], next_steps: ['wire the canvas'] }
+      }
+    ],
+    outcome: { status: 'WAITING_HUMAN', work_branch: 'sofa/run-1/worker.a' },
+    artifacts: [],
+    decision_cards: [decisionCard()],
+    conversation: [
+      conversationEntry({ id: 'c2', timeline_seq: 2, kind: 'agent_reply', text: 'on it' }),
+      conversationEntry({ id: 'c1', timeline_seq: 1, kind: 'human_message', text: 'hello' }),
+      conversationEntry({
+        id: 'c3',
+        timeline_seq: 3,
+        kind: 'decision_request',
+        card_id: 'dec-1',
+        question: 'Ship this revision?'
+      })
+    ],
+    ...overrides
+  }
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void
+  const promise = new Promise<T>((res) => {
+    resolve = res
+  })
+  return { promise, resolve }
+}
+
+function logLines(wrapper: ReturnType<typeof mount>) {
+  const table = wrapper.findComponent(LogTable)
+  const lines = table.exists() ? (table.props('lines') as Array<{ text: string }>) : []
+  return lines.length ? lines : wrapper.findAll('.log-message').map((node) => ({ text: node.text() }))
+}
+
+function mountPanel(props: Record<string, unknown> = {}) {
+  return mount(NodeInlinePanel, {
+    props: { runId: 'run-1', nodeAddr: 'worker.a', ...props }
+  })
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  apiMocks.getNode.mockResolvedValue(nodeDetail())
+  apiMocks.apiRequest.mockResolvedValue(logsResponse([logEvent(1), logEvent(2)]))
+  apiMocks.postBoardMessage.mockResolvedValue({ id: 'msg-1' })
+  apiMocks.rerunNode.mockResolvedValue(undefined)
+  apiMocks.respondDecision.mockResolvedValue(undefined)
+  apiMocks.mintPreviewUrl.mockResolvedValue('/preview/ticket')
+})
+
+describe('NodeInlinePanel request surface', () => {
+  it('requests only getNode and the node tail logs', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(apiMocks.getNode).toHaveBeenCalledTimes(1)
+    expect(apiMocks.getNode).toHaveBeenCalledWith('run-1', 'worker.a')
+    expect(apiMocks.apiRequest).toHaveBeenCalledTimes(1)
+    expect(String(apiMocks.apiRequest.mock.calls[0][0])).toContain(
+      '/api/v1/runs/run-1/nodes/worker.a/logs?tail_lines=500'
+    )
+
+    expect(listDecisions).not.toHaveBeenCalled()
+    const urls = [
+      ...apiMocks.apiRequest.mock.calls.map((call) => String(call[0])),
+      ...apiMocks.getNode.mock.calls.map((call) => String(call[0]))
+    ]
+    expect(urls.some((url) => url.includes('/api/v1/decisions'))).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('offers a full-archive load only when the tail fetch was truncated', async () => {
+    apiMocks.apiRequest.mockResolvedValue(logsResponse([logEvent(1)], true))
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const button = wrapper.find('[data-testid="log-load-all"]')
+    expect(button.exists()).toBe(true)
+
+    await button.trigger('click')
+    await flushPromises()
+    expect(apiMocks.apiRequest).toHaveBeenCalledTimes(2)
+    expect(String(apiMocks.apiRequest.mock.calls[1][0])).not.toContain('tail_lines')
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel conversation stream', () => {
+  it('renders conversation by timeline_seq with an inline decision card', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const humans = wrapper.findAll('[data-testid="inline-conversation-human"]')
+    const agents = wrapper.findAll('[data-testid="inline-conversation-agent"]')
+    expect(humans).toHaveLength(1)
+    expect(agents).toHaveLength(1)
+    expect(humans[0].text()).toContain('hello')
+    expect(agents[0].text()).toContain('on it')
+
+    const html = wrapper.html()
+    expect(html.indexOf('hello')).toBeLessThan(html.indexOf('on it'))
+
+    const card = wrapper.find('[data-decision-id="dec-1"]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('Ship this revision?')
+    // The frozen DOM contract also requires the `inline-decision-<card_id>` selector.
+    expect(wrapper.find('[data-testid="inline-decision-dec-1"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps archived entries in a collapsed details disclosure outside the stream', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        conversation: [
+          conversationEntry({ id: 'c1', timeline_seq: 1, kind: 'human_message', text: 'hello' }),
+          conversationEntry({ id: 'c2', timeline_seq: 2, kind: 'agent_reply', text: 'on it' }),
+          conversationEntry({
+            id: 'c4',
+            timeline_seq: 4,
+            kind: 'agent_reply',
+            text: 'archived note',
+            archived: true
+          })
+        ]
+      })
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const details = wrapper.find('details[data-testid="inline-archived-toggle"]')
+    expect(details.exists()).toBe(true)
+    // Collapsed by default: no `open` attribute means the disclosure is shut on mount.
+    expect(details.attributes('open')).toBeUndefined()
+
+    const mainStream = wrapper.findAll('.conversation-stream')[0]
+    expect(mainStream.text()).not.toContain('archived note')
+    expect(mainStream.findAll('[data-testid="inline-conversation-agent"]')).toHaveLength(1)
+    expect(details.text()).toContain('archived note')
+    expect(details.find('[data-testid="inline-conversation-agent"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('renders an unmatched decision_request as a read-only bubble', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        decision_cards: [],
+        conversation: [
+          conversationEntry({ id: 'c1', timeline_seq: 1, kind: 'human_message', text: 'hi' }),
+          conversationEntry({
+            id: 'c9',
+            timeline_seq: 2,
+            kind: 'decision_request',
+            card_id: 'missing-card',
+            question: 'Legacy question'
+          })
+        ]
+      })
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-decision-id="missing-card"]').exists()).toBe(false)
+    const readonly = wrapper.find('[data-testid="inline-decision-readonly"]')
+    expect(readonly.exists()).toBe(true)
+    expect(readonly.text()).toContain('Legacy question')
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel generation fence', () => {
+  it('discards stale responses after unmount', async () => {
+    const pending = deferred<NodeDetailResponse>()
+    apiMocks.getNode.mockReturnValue(pending.promise)
+    // Vue logs an "update after unmount" style error if a fenced write ever reaches the renderer.
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined)
+
+    const wrapper = mountPanel()
+    await nextTick()
+    const before = wrapper.html()
+    wrapper.unmount()
+
+    pending.resolve(nodeDetail())
+    await flushPromises()
+
+    expect(wrapper.html()).toBe(before)
+    expect(wrapper.html()).not.toContain('hello')
+    expect(errorSpy).not.toHaveBeenCalled()
+    errorSpy.mockRestore()
+  })
+
+  it('keeps the newest load when an older detail response resolves late', async () => {
+    const first = deferred<NodeDetailResponse>()
+    const second = deferred<NodeDetailResponse>()
+    apiMocks.getNode.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+
+    const wrapper = mountPanel()
+    await nextTick()
+
+    await wrapper.setProps({ nodeAddr: 'worker.b' })
+    second.resolve(
+      nodeDetail({
+        node_addr: 'worker.b',
+        conversation: [
+          conversationEntry({ id: 'b1', timeline_seq: 1, kind: 'human_message', text: 'second node' })
+        ]
+      })
+    )
+    await flushPromises()
+
+    first.resolve(
+      nodeDetail({
+        conversation: [
+          conversationEntry({ id: 'a1', timeline_seq: 1, kind: 'human_message', text: 'stale node' })
+        ]
+      })
+    )
+    await flushPromises()
+
+    expect(wrapper.html()).toContain('second node')
+    expect(wrapper.html()).not.toContain('stale node')
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel incremental log aggregation', () => {
+  it('aggregates 100 delta frames without reprocessing the baseline', async () => {
+    const wrapper = mountPanel({ liveLogs: [] })
+    await flushPromises()
+    expect(wrapper.findAll('.log-message')).toHaveLength(2)
+    const historyNodes = wrapper.findAll('.log-message').map((node) => node.text())
+
+    let frames: LogEvent[] = []
+    for (let i = 0; i < 100; i += 1) {
+      frames = [...frames, delta('x')]
+      await wrapper.setProps({ liveLogs: frames })
+      await nextTick()
+    }
+    await flushPromises()
+
+    const messages = wrapper.findAll('.log-message').map((node) => node.text())
+    expect(messages.slice(0, historyNodes.length)).toEqual(historyNodes)
+    expect(messages[messages.length - 1]).toBe('x'.repeat(100))
+    expect(apiMocks.apiRequest).toHaveBeenCalledTimes(1)
+    expect(apiMocks.getNode).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel log gating', () => {
+  it('does not auto-scroll when the panel itself is inactive', async () => {
+    const wrapper = mountPanel({ active: false, liveLogs: [] })
+    await flushPromises()
+
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+    Object.defineProperty(viewer, 'scrollHeight', { value: 1000, configurable: true })
+    Object.defineProperty(viewer, 'clientHeight', { value: 100, configurable: true })
+    viewer.scrollTop = 0
+
+    await wrapper.setProps({ liveLogs: [logEvent(3), logEvent(4)] })
+    await nextTick()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    expect(viewer.scrollTop).toBe(0)
+    wrapper.unmount()
+  })
+
+  it('pauses the embedded table while the fullscreen terminal is open', async () => {
+    const wrapper = mountPanel({ liveLogs: [] })
+    await flushPromises()
+
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+    Object.defineProperty(viewer, 'scrollHeight', { value: 1000, configurable: true })
+    Object.defineProperty(viewer, 'clientHeight', { value: 100, configurable: true })
+    viewer.scrollTop = 0
+
+    await wrapper.find('[data-testid="log-fullscreen"]').trigger('click')
+    await nextTick()
+
+    await wrapper.setProps({ liveLogs: [logEvent(3)] })
+    await nextTick()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    // The fullscreen terminal is the only live follower; the panel table must not move.
+    expect(viewer.scrollTop).toBe(0)
+
+    // Close the modal before unmounting so no teleported node leaks into the next test's `body`.
+    const close = document.body.querySelector(
+      '[data-testid="log-fullscreen-close"]'
+    ) as HTMLButtonElement | null
+    close?.click()
+    await nextTick()
+    wrapper.unmount()
+    expect(document.body.querySelector('[data-testid="log-fullscreen-modal"]')).toBeNull()
+  })
+
+  it('auto-scrolls the embedded table when the panel is active', async () => {
+    const wrapper = mountPanel({ liveLogs: [] })
+    await flushPromises()
+
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+    Object.defineProperty(viewer, 'scrollHeight', { value: 1000, configurable: true })
+    Object.defineProperty(viewer, 'clientHeight', { value: 100, configurable: true })
+    viewer.scrollTop = 0
+
+    await wrapper.setProps({ liveLogs: [logEvent(3)] })
+    await nextTick()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    expect(viewer.scrollTop).toBe(1000)
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel actions', () => {
+  it('submits the interject form through postBoardMessage with the wait flag', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    await wrapper.find('[data-testid="inline-message-input"]').setValue('please retry the merge')
+    await wrapper.find('[data-testid="inline-wait-for-confirmation"]').setValue(true)
+    await wrapper.find('form.interject-form').trigger('submit')
+    await flushPromises()
+
+    expect(apiMocks.postBoardMessage).toHaveBeenCalledWith(
+      'run-1',
+      'worker.a',
+      'please retry the merge',
+      true
+    )
+    expect(
+      (wrapper.find('[data-testid="inline-message-input"]').element as HTMLTextAreaElement).value
+    ).toBe('')
+    wrapper.unmount()
+  })
+
+  it('reruns with clearConversation and a required reason', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const rerunButton = wrapper.find('[data-testid="inline-rerun"]')
+    expect((rerunButton.element as HTMLButtonElement).disabled).toBe(true)
+
+    await wrapper.find('[data-testid="inline-rerun-reason"]').setValue('tests were flaky')
+    await wrapper.find('[data-testid="inline-clear-conversation"]').setValue(true)
+    await wrapper.find('form.rerun-form').trigger('submit')
+    await flushPromises()
+
+    expect(apiMocks.rerunNode).toHaveBeenCalledWith('run-1', 'worker.a', {
+      reason: 'tests were flaky',
+      clearConversation: true
+    })
+    wrapper.unmount()
+  })
+
+  it('teleports the fullscreen terminal into document.body', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(document.body.querySelector('[data-testid="log-fullscreen-modal"]')).toBeNull()
+    await wrapper.find('[data-testid="log-fullscreen"]').trigger('click')
+    await nextTick()
+
+    const modal = document.body.querySelector('[data-testid="log-fullscreen-modal"]')
+    expect(modal).not.toBeNull()
+    expect(modal?.querySelector('table.log-table')).not.toBeNull()
+    wrapper.unmount()
+    expect(document.body.querySelector('[data-testid="log-fullscreen-modal"]')).toBeNull()
+  })
+
+  it('debounces a board projection refresh for human interjections', async () => {
+    const wrapper = mountPanel({ liveLogs: [] })
+    await flushPromises()
+
+    await wrapper.setProps({
+      liveLogs: [logEvent(9, { kind: 'human_interjection', text: 'hello agent' })]
+    })
+    await nextTick()
+
+    expect(apiMocks.getNode).toHaveBeenCalledTimes(1)
+    await new Promise((resolve) => setTimeout(resolve, 220))
+    await flushPromises()
+
+    expect(apiMocks.getNode).toHaveBeenCalledTimes(2)
+    expect(apiMocks.getNode).toHaveBeenLastCalledWith('run-1', 'worker.a', {
+      projection: 'board'
+    })
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel archive retention', () => {
+  it('keeps every row of an explicitly loaded archive reachable', { timeout: 30000 }, async () => {
+    apiMocks.apiRequest.mockResolvedValueOnce(logsResponse([logEvent(1)], true))
+    const archive = Array.from({ length: 5001 }, (_, i) => logEvent(i))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    apiMocks.apiRequest.mockResolvedValueOnce(logsResponse(archive))
+    await wrapper.find('[data-testid="log-load-all"]').trigger('click')
+    await flushPromises()
+
+    // The explicit archive is unbounded: the oldest row survives the load even though the live tail
+    // accumulator caps at 5,000.
+    const published = logLines(wrapper)
+    expect(published).toHaveLength(5001)
+    expect(published[0].text).toBe('history 0')
+
+    // ... and the windowed table can still walk all the way back to it.
+    for (let i = 0; i < 40 && wrapper.find('[data-testid="log-load-older"]').exists(); i += 1) {
+      await wrapper.find('[data-testid="log-load-older"]').trigger('click')
+      await nextTick()
+    }
+    const texts = wrapper.findAll('.log-message').map((node) => node.text())
+    expect(texts[0]).toBe('history 0')
+    expect(texts).toHaveLength(5001)
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel archive live reconciliation', () => {
+  it('deduplicates events the fetch and the live buffer both delivered', async () => {
+    const shared = [logEvent(1), logEvent(2)]
+    apiMocks.apiRequest.mockResolvedValue(logsResponse(shared))
+    const wrapper = mountPanel({ liveLogs: shared })
+    await flushPromises()
+
+    const texts = wrapper.findAll('.log-message').map((node) => node.text())
+    expect(texts).toEqual(['history 1', 'history 2'])
+    wrapper.unmount()
+  })
+
+  it('deduplicates the overlap during a full-archive reload', async () => {
+    const shared = [logEvent(1), logEvent(2)]
+    apiMocks.apiRequest.mockResolvedValueOnce(logsResponse([logEvent(2)], true))
+    const wrapper = mountPanel({ liveLogs: shared })
+    await flushPromises()
+
+    apiMocks.apiRequest.mockResolvedValueOnce(logsResponse(shared))
+    await wrapper.find('[data-testid="log-load-all"]').trigger('click')
+    await flushPromises()
+
+    const texts = wrapper.findAll('.log-message').map((node) => node.text())
+    expect(texts).toEqual(['history 1', 'history 2'])
+    wrapper.unmount()
+  })
+
+  it('consumes an in-place push into a reactive live bucket', async () => {
+    const bucket = reactive<LogEvent[]>([])
+    const wrapper = mountPanel({ liveLogs: bucket })
+    await flushPromises()
+
+    bucket.push(logEvent(7))
+    await nextTick()
+    await flushPromises()
+
+    expect(wrapper.findAll('.log-message').map((node) => node.text())).toContain('history 7')
+    wrapper.unmount()
+  })
+
+  it('consumes a batch announced only by a revision bump on a shallow bucket', async () => {
+    const bucket: LogEvent[] = []
+    const wrapper = mountPanel({ liveLogs: bucket, liveLogsRevision: 0 })
+    await flushPromises()
+
+    bucket.push(logEvent(8))
+    await wrapper.setProps({ liveLogsRevision: 1 })
+    await flushPromises()
+
+    expect(wrapper.findAll('.log-message').map((node) => node.text())).toContain('history 8')
+    wrapper.unmount()
+  })
+
+  it('publishes into a stable array so a live frame never re-copies retained history', async () => {
+    apiMocks.apiRequest.mockResolvedValue(
+      logsResponse(Array.from({ length: 50 }, (_, i) => logEvent(i)))
+    )
+    const wrapper = mountPanel({ liveLogs: [] })
+    await flushPromises()
+
+    const published = wrapper.findComponent(LogTable).props('lines') as Array<{ text: string }>
+    const retained = published.slice()
+    expect(retained).toHaveLength(50)
+
+    await wrapper.setProps({ liveLogs: [delta('a')] })
+    await nextTick()
+    await flushPromises()
+    const firstFrame = (wrapper.findComponent(LogTable).props('lines') as Array<{ text: string }>).slice()
+    expect(firstFrame).toHaveLength(51)
+
+    await wrapper.setProps({ liveLogs: [delta('a'), delta('b')] })
+    await nextTick()
+    await flushPromises()
+
+    const after = wrapper.findComponent(LogTable).props('lines') as Array<{ text: string }>
+    // Same published array, retained rows keep their identity and only the streaming tail row is
+    // re-created, so a frame costs O(new rows) instead of O(history) copies.
+    expect(after).toBe(published)
+    expect(after).toHaveLength(51)
+    expect(after.slice(0, 50)).toEqual(retained)
+    for (let i = 0; i < 50; i += 1) expect(after[i]).toBe(retained[i])
+    expect(after[50]).not.toBe(firstFrame[50])
+    expect(after[50].text).toBe('ab')
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel decision answers', () => {
+  it('renders one card and one read-only answer for a request/response pair', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        conversation: [
+          conversationEntry({
+            id: 'req',
+            timeline_seq: 1,
+            kind: 'decision_request',
+            card_id: 'dec-1',
+            question: 'Ship this revision?'
+          }),
+          conversationEntry({
+            id: 'ans',
+            timeline_seq: 2,
+            kind: 'decision_response',
+            card_id: 'dec-1',
+            selected_option: 'approve',
+            text: 'approved by operator'
+          })
+        ]
+      })
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    // The actor stamps the same card_id on the answer, so only the request may render the card.
+    expect(wrapper.findAll('[data-testid="inline-decision-dec-1"]')).toHaveLength(1)
+    const answers = wrapper.findAll('[data-testid="inline-conversation-decision-response"]')
+    expect(answers).toHaveLength(1)
+    expect(answers[0].text()).toContain('approve')
+
+    const html = wrapper.html()
+    expect(html.indexOf('Ship this revision?')).toBeLessThan(html.indexOf('approve'))
+    expect(html.match(/inline-decision-dec-1/g)?.length).toBe(1)
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel checkpoint diary groups', () => {
+  it('exposes recorded decisions and test evidence per checkpoint', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        checkpoints: [
+          {
+            seq: 1,
+            epoch: 1,
+            branch: 'sofa/run-1/worker.a',
+            initial_sha: 'aaaa111',
+            final_sha: 'bbbb222',
+            status: 'COMPLETE',
+            diary: {
+              completed: ['wired the panel'],
+              decisions: ['kept the bounded window'],
+              test_evidence: ['vitest 12/12 green'],
+              next_steps: ['wire the canvas']
+            }
+          }
+        ]
+      })
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="diary-completed"]').text()).toContain('wired the panel')
+    expect(wrapper.find('[data-testid="diary-decisions"]').text()).toContain(
+      'kept the bounded window'
+    )
+    expect(wrapper.find('[data-testid="diary-test-evidence"]').text()).toContain(
+      'vitest 12/12 green'
+    )
+    expect(wrapper.find('[data-testid="diary-next-steps"]').text()).toContain('wire the canvas')
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel load errors', () => {
+  it('keeps a log failure when the node detail succeeds afterwards', async () => {
+    apiMocks.apiRequest.mockRejectedValue(new Error('logs exploded'))
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-log-error"]').text()).toContain('logs exploded')
+    expect(wrapper.find('[data-testid="inline-detail-error"]').exists()).toBe(false)
+    expect(wrapper.html()).toContain('hello')
+    wrapper.unmount()
+  })
+
+  it('keeps a detail failure when the logs succeed afterwards', async () => {
+    apiMocks.getNode.mockRejectedValue(new Error('detail exploded'))
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-detail-error"]').text()).toContain('detail exploded')
+    expect(wrapper.find('[data-testid="inline-log-error"]').exists()).toBe(false)
+    expect(wrapper.findAll('.log-message')).toHaveLength(2)
+    wrapper.unmount()
+  })
+
+  it('clears the log error when a full-archive retry succeeds', async () => {
+    apiMocks.apiRequest.mockResolvedValueOnce(logsResponse([logEvent(1)], true))
+    apiMocks.apiRequest.mockRejectedValueOnce(new Error('archive failed'))
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    await wrapper.find('[data-testid="log-load-all"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('[data-testid="inline-log-error"]').text()).toContain('archive failed')
+
+    apiMocks.apiRequest.mockResolvedValueOnce(
+      logsResponse([logEvent(1), logEvent(2), logEvent(3)])
+    )
+    await wrapper.find('[data-testid="log-load-all"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-log-error"]').exists()).toBe(false)
+    expect(wrapper.findAll('.log-message')).toHaveLength(3)
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel board refresh debounce', () => {
+  it('waits a full 150ms after the last event of a burst', async () => {
+    const wrapper = mountPanel({ liveLogs: [] })
+    await flushPromises()
+
+    vi.useFakeTimers()
+    try {
+      await wrapper.setProps({
+        liveLogs: [logEvent(11, { kind: 'human_interjection', text: 'first' })]
+      })
+      await nextTick()
+      await vi.advanceTimersByTimeAsync(100)
+      await wrapper.setProps({
+        liveLogs: [
+          logEvent(11, { kind: 'human_interjection', text: 'first' }),
+          logEvent(12, { kind: 'human_interjection', text: 'second' })
+        ]
+      })
+      await nextTick()
+      await vi.advanceTimersByTimeAsync(100)
+      // 200ms after the first event: a throttle armed by the first event would already have fired.
+      expect(apiMocks.getNode).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(60)
+      expect(apiMocks.getNode).toHaveBeenCalledTimes(2)
+      expect(apiMocks.getNode).toHaveBeenLastCalledWith('run-1', 'worker.a', {
+        projection: 'board'
+      })
+    } finally {
+      vi.useRealTimers()
+    }
+    wrapper.unmount()
+  })
+
+  it('cancels a pending refresh when the selection changes', async () => {
+    const interjection = logEvent(13, { kind: 'human_interjection', text: 'switch now' })
+    apiMocks.apiRequest.mockResolvedValueOnce(logsResponse([]))
+    const wrapper = mountPanel({ liveLogs: [] })
+    await flushPromises()
+
+    vi.useFakeTimers()
+    try {
+      // The frame arms a timer for worker.a.
+      await wrapper.setProps({ liveLogs: [interjection] })
+      await nextTick()
+
+      // The new selection's archive already contains the frame, so it is consumed as archived and
+      // cannot arm a second timer: any board read from here on would be the stale one.
+      apiMocks.apiRequest.mockResolvedValueOnce(logsResponse([interjection]))
+      await wrapper.setProps({ nodeAddr: 'worker.b' })
+      await nextTick()
+      await vi.advanceTimersByTimeAsync(400)
+
+      const boardCalls = apiMocks.getNode.mock.calls.filter(
+        (call) => (call[2] as { projection?: string } | undefined)?.projection === 'board'
+      )
+      expect(boardCalls).toHaveLength(0)
+    } finally {
+      vi.useRealTimers()
+    }
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel stale log responses', () => {
+  it('ignores a late tail response for the previous node', async () => {
+    const stale = deferred<Response>()
+    apiMocks.apiRequest.mockReturnValueOnce(stale.promise)
+    apiMocks.apiRequest.mockResolvedValueOnce(logsResponse([logEvent(4)]))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.setProps({ nodeAddr: 'worker.b' })
+    await flushPromises()
+
+    stale.resolve(logsResponse([logEvent(1, { text: 'stale worker a line' })]))
+    await flushPromises()
+
+    const texts = wrapper.findAll('.log-message').map((node) => node.text())
+    expect(texts).toContain('history 4')
+    expect(texts).not.toContain('stale worker a line')
+    wrapper.unmount()
+  })
+
+  it('ignores a late full-archive response for the previous node', async () => {
+    apiMocks.apiRequest.mockResolvedValueOnce(logsResponse([logEvent(1)], true))
+    const stale = deferred<Response>()
+    apiMocks.apiRequest.mockReturnValueOnce(stale.promise)
+    apiMocks.apiRequest.mockResolvedValueOnce(logsResponse([logEvent(5)]))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.find('[data-testid="log-load-all"]').trigger('click')
+    await flushPromises()
+    await wrapper.setProps({ nodeAddr: 'worker.b' })
+    await flushPromises()
+
+    stale.resolve(logsResponse([logEvent(1, { text: 'stale archive line' })]))
+    await flushPromises()
+
+    const texts = wrapper.findAll('.log-message').map((node) => node.text())
+    expect(texts).toContain('history 5')
+    expect(texts).not.toContain('stale archive line')
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel artifact previews', () => {
+  function artifact(id: string, relPath: string) {
+    return {
+      id,
+      name: relPath,
+      type: 'file',
+      rel_path: relPath,
+      container_path: `/workspace/${relPath}`,
+      blob_key: `blob-${id}`,
+      sha256: 'deadbeef',
+      size_bytes: 12
+    }
+  }
+
+  it('routes html, text and link artifacts into the teleported modal', async () => {
+    apiMocks.apiRequest.mockImplementation(async (url: string) => {
+      if (String(url).includes('/logs')) return logsResponse([logEvent(1)])
+      return {
+        body: null,
+        headers: { get: () => null },
+        text: async () => 'preview body text'
+      } as unknown as Response
+    })
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        artifacts: [
+          artifact('a-html', 'report.html'),
+          artifact('a-text', 'notes.md'),
+          artifact('a-link', 'bundle.zip')
+        ]
+      })
+    )
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(wrapper.findAll('.artifact-item')).toHaveLength(3)
+
+    // The modal is teleported to `body`, so it is queried there rather than through the wrapper.
+    async function openAndClose(itemIndex: number) {
+      await wrapper.findAll('.artifact-item')[itemIndex].find('button').trigger('click')
+      await flushPromises()
+      const open = document.body.querySelector('[data-testid="artifact-preview-modal"]')
+      expect(open).not.toBeNull()
+      return open as HTMLElement
+    }
+
+    async function closeModal() {
+      const button = document.body.querySelector(
+        '[data-testid="artifact-preview-close"]'
+      ) as HTMLButtonElement | null
+      expect(button).not.toBeNull()
+      button?.click()
+      await nextTick()
+    }
+
+    const htmlModal = await openAndClose(0)
+    const frame = htmlModal.querySelector('iframe.sandbox-frame') as HTMLIFrameElement | null
+    expect(frame).not.toBeNull()
+    // Untrusted agent HTML runs only in a null-origin sandbox inside the body-level modal.
+    expect(frame?.getAttribute('sandbox')).toBe('allow-scripts')
+    expect(frame?.getAttribute('sandbox')).not.toContain('allow-same-origin')
+    await closeModal()
+
+    const textModal = await openAndClose(1)
+    expect(textModal.querySelector('[data-testid="artifact-text-preview"]')).not.toBeNull()
+    await closeModal()
+
+    const linkModal = await openAndClose(2)
+    expect(linkModal.querySelector('[data-testid="artifact-link-actions"]')).not.toBeNull()
+    await closeModal()
+    expect(document.body.querySelector('[data-testid="artifact-preview-modal"]')).toBeNull()
+
+    wrapper.unmount()
+  })
+})

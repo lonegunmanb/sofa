@@ -83,6 +83,12 @@ type Server struct {
 	sessionRuntimeMu      sync.Mutex
 	sessionRuntimeEntries map[string]sessionRuntimeCacheEntry
 	sessionRuntimeOrder   []string
+
+	// planVarsMu guards the bounded immutable per-PlanSHA256 input-variable projection cache. It is
+	// never held across blob I/O: lookups and stores are short critical sections.
+	planVarsMu      sync.Mutex
+	planVarsEntries map[string]planVarsEntry
+	planVarsOrder   []string
 }
 
 // New validates security invariants and builds the dual-port Server without binding sockets yet.
@@ -175,6 +181,12 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 			authed.Put("/secrets/{name}", s.handleUpsertSecrets)
 			authed.Delete("/secrets", s.handleDeleteSecrets)
 			authed.Delete("/secrets/{name}", s.handleDeleteSecrets)
+
+			authed.Get("/vars", s.handleListVars)
+			authed.Put("/vars", s.handleUpsertVars)
+			authed.Delete("/vars/{name}", s.handleDeleteVar)
+			authed.Get("/runs/{run_id}/vars", s.handleGetRunVars)
+			authed.Post("/runs/{run_id}/fork", s.handleForkRun)
 		})
 	})
 

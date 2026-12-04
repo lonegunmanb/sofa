@@ -15,7 +15,10 @@ import (
 	"time"
 
 	runtimepb "github.com/dapr/dapr/pkg/proto/runtime/v1"
+	"github.com/lonegunmanb/sofa/internal/sysinfo"
+	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
@@ -766,4 +769,351 @@ func TestWorkerValidatesFlagsEvenWhenMemoryProbeFails(t *testing.T) {
 			assert.Contains(t, err.Error(), tc.want)
 		})
 	}
+}
+
+func stubHostGPUProbe(t *testing.T, probe func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error)) {
+	t.Helper()
+	original := hostGPUProbe
+	hostGPUProbe = probe
+	t.Cleanup(func() { hostGPUProbe = original })
+}
+
+func cliSampleDeviceGroups() []wontonsched.NodeDeviceGroup {
+	return []wontonsched.NodeDeviceGroup{
+		{
+			Vendor:     "nvidia",
+			Type:       "gpu",
+			Model:      "NVIDIA GeForce RTX 4090",
+			Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+			Instances:  []wontonsched.DeviceInstance{{ID: "GPU-11111111", Healthy: true}},
+		},
+		{
+			Vendor:     "nvidia",
+			Type:       "gpu",
+			Model:      "NVIDIA A100-SXM4-80GB",
+			Attributes: map[string]string{"memory": "10737418240", "is_mig": "true"},
+			Instances: []wontonsched.DeviceInstance{
+				{ID: "MIG-aaaaaaaa", Healthy: true},
+				{ID: "MIG-bbbbbbbb", Healthy: false, HealthDesc: "Unknown Error"},
+			},
+		},
+	}
+}
+
+func TestWorkerAcceptsIgnoredGPUIDsFlag(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	var gotOpts sysinfo.GPUProbeOptions
+	calls := 0
+	stubHostGPUProbe(t, func(_ context.Context, opts sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		calls++
+		gotOpts = opts
+		return cliSampleDeviceGroups(), nil
+	})
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{numCPU: 4, totalMem: 8 << 30},
+	},
+		"worker",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+		"--ignored-gpu-ids", "gpu-aaaa,GPU-BBBB",
+		"--ignored-gpu-ids", "gpu-cccc",
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	require.Equal(t, 1, calls, "the worker must probe GPUs exactly once at startup")
+	assert.Equal(t, []string{"gpu-aaaa", "GPU-BBBB", "gpu-cccc"}, gotOpts.IgnoredGPUIDs)
+	assert.False(t, gotOpts.AllowHostSandbox, "slice 061 owns --allow-host-sandbox; the value stays false until it lands")
+
+	require.Len(t, captured.Devices, 2)
+	assert.Equal(t, "nvidia", captured.Devices[0].Vendor)
+	assert.Equal(t, "NVIDIA GeForce RTX 4090", captured.Devices[0].Model)
+	assert.Equal(t, "25757220864", captured.Devices[0].Attributes["memory"])
+	require.Len(t, captured.Devices[1].Instances, 2)
+	assert.False(t, captured.Devices[1].Instances[1].Healthy)
+	assert.Equal(t, "Unknown Error", captured.Devices[1].Instances[1].HealthDesc)
+
+	// Capacity attributes stay intact next to the device list.
+	assert.Equal(t, int64(4000), captured.TotalMilliCPU)
+	assert.Equal(t, uint64(8<<30), captured.TotalMemoryBytes)
+}
+
+func TestWorkerDegradesWhenGPUProbeFails(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	stubHostGPUProbe(t, func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		return []wontonsched.NodeDeviceGroup{
+			{
+				Vendor:     "nvidia",
+				Type:       "gpu",
+				Model:      "NVIDIA L4",
+				Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+				Instances:  []wontonsched.DeviceInstance{{ID: "GPU-99999999", Healthy: true}},
+			},
+		}, errors.New("nvidia-smi: unexpected MIG listing")
+	})
+
+	stderr, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{numCPU: 8, totalMem: 16 << 30, hostname: "gpu-node"},
+	},
+		"worker",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+		"--meta", "pool=gpu-ci",
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop, "a GPU probe failure must never block startup")
+	assert.Contains(t, stderr.String(), "warning")
+	assert.Contains(t, stderr.String(), "unexpected MIG listing")
+
+	// Partially parsed devices are still registered, capacity and labels survive.
+	require.Len(t, captured.Devices, 1)
+	assert.Equal(t, "NVIDIA L4", captured.Devices[0].Model)
+	assert.Equal(t, int64(8000), captured.TotalMilliCPU)
+	assert.Equal(t, uint64(16<<30), captured.TotalMemoryBytes)
+	assert.Equal(t, "gpu-ci", captured.Attributes["meta.pool"])
+	assert.Equal(t, "gpu-node", captured.Attributes["hostname"])
+}
+
+func TestWorkerSilentWhenNoGPUProbeError(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	stubHostGPUProbe(t, func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		return nil, nil
+	})
+
+	stderr, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{numCPU: 4, totalMem: 8 << 30},
+	},
+		"worker",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.NotContains(t, stderr.String(), "warning")
+	assert.Empty(t, captured.Devices)
+}
+
+func TestServerDevRegistrationCarriesDeviceGroups(t *testing.T) {
+	captured := captureDaemonOptions(t)
+	var seen []sysinfo.GPUProbeOptions
+	stubHostGPUProbe(t, func(_ context.Context, opts sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		seen = append(seen, opts)
+		return cliSampleDeviceGroups(), nil
+	})
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{numCPU: 8, totalMem: 32 << 30, hostname: "dev-node"},
+	},
+		"server", "--dev",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", t.TempDir(),
+		"--blob-dir", t.TempDir(),
+		"--ignored-gpu-ids", "GPU-GPU-1,GPU-GPU-2",
+		"--ignored-gpu-ids", "GPU-GPU-3",
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+
+	// The dev-server probe must receive the flattened mixed repeated/comma-separated list.
+	require.Len(t, seen, 1, "server --dev must probe the host exactly once")
+	assert.Equal(t, []string{"GPU-GPU-1", "GPU-GPU-2", "GPU-GPU-3"}, seen[0].IgnoredGPUIDs)
+	assert.False(t, seen[0].AllowHostSandbox, "slice 061 owns --allow-host-sandbox; 063 must not enable it")
+
+	require.Len(t, captured.Devices, 2)
+	assert.Equal(t, "nvidia", captured.Devices[0].Vendor)
+	assert.Equal(t, "NVIDIA GeForce RTX 4090", captured.Devices[0].Model)
+	assert.Equal(t, "25757220864", captured.Devices[0].Attributes["memory"])
+	assert.Equal(t, "false", captured.Devices[0].Attributes["is_mig"])
+	assert.Equal(t, "true", captured.Devices[1].Attributes["is_mig"])
+	require.Len(t, captured.Devices[1].Instances, 2)
+	assert.Equal(t, "MIG-aaaaaaaa", captured.Devices[1].Instances[0].ID)
+	assert.False(t, captured.Devices[1].Instances[1].Healthy)
+}
+
+func TestGPUFlagsRegisteredOnWorkerAndServer(t *testing.T) {
+	t.Parallel()
+
+	cmd := NewCommand(Options{LookupEnv: func(string) (string, bool) { return "", false }})
+	find := func(name string) *cobra.Command {
+		for _, sub := range cmd.Commands() {
+			if sub.Name() == name {
+				return sub
+			}
+		}
+		return nil
+	}
+
+	for _, name := range []string{"worker", "server"} {
+		sub := find(name)
+		require.NotNil(t, sub, "command %q must exist", name)
+		flag := sub.Flags().Lookup("ignored-gpu-ids")
+		require.NotNil(t, flag, "command %q must expose --ignored-gpu-ids", name)
+		assert.Equal(t, "stringSlice", flag.Value.Type(),
+			"command %q --ignored-gpu-ids must accept comma-separated and repeatable values", name)
+		assert.Equal(t, "[]", flag.DefValue, "command %q --ignored-gpu-ids defaults to no ignored IDs", name)
+	}
+}
+
+// A wedged nvidia-smi must never block startup: the probe is bounded and degrades to a warning.
+func TestWorkerDegradesWhenGPUProbeHangs(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	originalTimeout := gpuProbeTimeout
+	gpuProbeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { gpuProbeTimeout = originalTimeout })
+
+	returned := make(chan struct{})
+	stubHostGPUProbe(t, func(ctx context.Context, _ sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		defer close(returned)
+		<-ctx.Done()
+		return []wontonsched.NodeDeviceGroup{
+			{
+				Vendor:     "nvidia",
+				Type:       "gpu",
+				Model:      "NVIDIA L4",
+				Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+				Instances:  []wontonsched.DeviceInstance{{ID: "GPU-99999999", Healthy: true}},
+			},
+		}, ctx.Err()
+	})
+
+	stderr, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{numCPU: 8, totalMem: 16 << 30},
+	},
+		"worker",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop, "a hung GPU probe must never block startup")
+	select {
+	case <-returned:
+	default:
+		t.Fatal("the GPU probe must be cancelled by the startup deadline")
+	}
+	assert.Contains(t, stderr.String(), "warning")
+	assert.Contains(t, stderr.String(), "deadline exceeded")
+
+	// The groups parsed before the deadline still reach the daemon.
+	require.Len(t, captured.Devices, 1)
+	assert.Equal(t, "NVIDIA L4", captured.Devices[0].Model)
+	assert.Equal(t, int64(8000), captured.TotalMilliCPU, "capacity must survive a hung GPU probe")
+}
+
+// The same bound applies to the co-located dev worker.
+func TestDevServerDegradesWhenGPUProbeHangs(t *testing.T) {
+	captured := captureDaemonOptions(t)
+	originalTimeout := gpuProbeTimeout
+	gpuProbeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { gpuProbeTimeout = originalTimeout })
+
+	stubHostGPUProbe(t, func(ctx context.Context, _ sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		<-ctx.Done()
+		return []wontonsched.NodeDeviceGroup{
+			{
+				Vendor:     "nvidia",
+				Type:       "gpu",
+				Model:      "NVIDIA L4",
+				Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+				Instances:  []wontonsched.DeviceInstance{{ID: "GPU-99999999", Healthy: true}},
+			},
+		}, ctx.Err()
+	})
+
+	stderr, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{numCPU: 8, totalMem: 32 << 30},
+	},
+		"server", "--dev",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", t.TempDir(),
+		"--blob-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Contains(t, stderr.String(), "warning")
+	assert.Contains(t, stderr.String(), "deadline exceeded")
+	require.Len(t, captured.Devices, 1)
+	assert.Equal(t, "NVIDIA L4", captured.Devices[0].Model)
+}
+
+// A concurrently failing memory probe and GPU probe must both surface as warnings, and the
+// partially parsed devices must still reach the daemon.
+func TestWorkerDegradesWhenGPUAndMemoryProbesBothFail(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	stubHostGPUProbe(t, func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		return []wontonsched.NodeDeviceGroup{
+			{
+				Vendor:     "nvidia",
+				Type:       "gpu",
+				Model:      "NVIDIA L4",
+				Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+				Instances:  []wontonsched.DeviceInstance{{ID: "GPU-99999999", Healthy: true}},
+			},
+		}, errors.New("nvidia-smi: device query failed")
+	})
+
+	stderr, err := runCLIForTest(t, Options{
+		LookupEnv: func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{
+			numCPU:   8,
+			cpuModel: "AMD EPYC 7B13",
+			memErr:   errors.New("virtual memory unavailable"),
+		},
+	},
+		"worker",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+		"--meta", "pool=gpu-ci",
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop, "concurrent probe failures must never block startup")
+
+	// Neither warning may overwrite the other.
+	assert.Contains(t, stderr.String(), "warning")
+	assert.Contains(t, stderr.String(), "nvidia-smi: device query failed")
+	assert.Contains(t, stderr.String(), "virtual memory unavailable")
+
+	// Memory is unknown, so capacity stays unset, but identity attributes and the partially
+	// parsed devices still register.
+	assert.Zero(t, captured.TotalMilliCPU)
+	assert.Zero(t, captured.TotalMemoryBytes)
+	assert.Equal(t, "AMD EPYC 7B13", captured.Attributes["cpu.model"])
+	assert.Equal(t, "8", captured.Attributes["cpu.cores"])
+	assert.Equal(t, "gpu-ci", captured.Attributes["meta.pool"])
+	require.Len(t, captured.Devices, 1)
+	assert.Equal(t, "NVIDIA L4", captured.Devices[0].Model)
+	assert.Equal(t, "25757220864", captured.Devices[0].Attributes["memory"])
+}
+
+// A control-plane-only server launches no co-located worker, so it must never probe GPUs.
+func TestServerWithoutDevNeverProbesGPUs(t *testing.T) {
+	probes := 0
+	stubHostGPUProbe(t, func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		probes++
+		return cliSampleDeviceGroups(), nil
+	})
+
+	// An unparsable sidecar address fails after the dev branch, so reaching it proves the
+	// non-dev path never probed hardware on the way.
+	_, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{numCPU: 8, totalMem: 32 << 30},
+	},
+		"server",
+		"--listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--dapr-grpc-port", "not-a-port",
+		"--state-dir", t.TempDir(),
+		"--blob-dir", t.TempDir(),
+		"--ignored-gpu-ids", "GPU-GPU-1",
+	)
+	require.Error(t, err)
+	assert.Equal(t, 0, probes, "a non-dev server must never probe the host GPU")
 }

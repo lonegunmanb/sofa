@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/dapr/go-sdk/actor"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -778,4 +780,253 @@ func TestRegistryReadsLegacyRecordWithoutCapacityFields(t *testing.T) {
 	assert.Equal(t, uint64(0), got.TotalMemoryBytes)
 	assert.Equal(t, uint64(0), got.AllocatableMemoryBytes)
 	assert.Empty(t, got.Attributes)
+}
+
+func sampleDeviceGroups() []wontonsched.NodeDeviceGroup {
+	return []wontonsched.NodeDeviceGroup{
+		{
+			Vendor:     "nvidia",
+			Type:       "gpu",
+			Model:      "NVIDIA GeForce RTX 4090",
+			Attributes: map[string]string{"memory": "25757220864", "is_mig": "false"},
+			Instances:  []wontonsched.DeviceInstance{{ID: "GPU-11111111", Healthy: true}},
+		},
+		{
+			Vendor:     "nvidia",
+			Type:       "gpu",
+			Model:      "NVIDIA A100-SXM4-80GB",
+			Attributes: map[string]string{"memory": "10737418240", "is_mig": "true"},
+			Instances: []wontonsched.DeviceInstance{
+				{ID: "MIG-aaaaaaaa", Healthy: true},
+				{ID: "MIG-bbbbbbbb", Healthy: false, HealthDesc: "Unknown Error"},
+			},
+		},
+	}
+}
+
+func TestRegisterProcessPersistsDeviceGroups(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	actor, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	req := &registry.RegisterProcessReq{
+		ProcessID: "proc-devices",
+		AppID:     "app-devices",
+		Devices:   sampleDeviceGroups(),
+	}
+	_, err := actor.RegisterProcess(ctx, req)
+	require.NoError(t, err)
+
+	resp, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, resp.Processes, 1)
+	got := resp.Processes[0].Devices
+	require.Len(t, got, 2)
+
+	assert.Equal(t, "nvidia", got[0].Vendor)
+	assert.Equal(t, "gpu", got[0].Type)
+	assert.Equal(t, "NVIDIA GeForce RTX 4090", got[0].Model)
+	assert.Equal(t, "25757220864", got[0].Attributes["memory"])
+	assert.Equal(t, "false", got[0].Attributes["is_mig"])
+	require.Len(t, got[0].Instances, 1)
+	assert.Equal(t, "GPU-11111111", got[0].Instances[0].ID)
+	assert.True(t, got[0].Instances[0].Healthy)
+
+	assert.Equal(t, "NVIDIA A100-SXM4-80GB", got[1].Model)
+	assert.Equal(t, "true", got[1].Attributes["is_mig"])
+	require.Len(t, got[1].Instances, 2)
+	assert.True(t, got[1].Instances[0].Healthy)
+	assert.False(t, got[1].Instances[1].Healthy)
+	assert.Equal(t, "Unknown Error", got[1].Instances[1].HealthDesc)
+
+	raw, err := json.Marshal(resp.Processes[0])
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"devices"`)
+	assert.Contains(t, string(raw), `"healthy":false`)
+	assert.Contains(t, string(raw), `"health_desc":"Unknown Error"`)
+}
+
+func TestRegisterProcessOmitsDevicesWhenAbsent(t *testing.T) {
+	t.Parallel()
+	raw, err := json.Marshal(registry.ProcessRecord{ProcessID: "p", AppID: "a"})
+	require.NoError(t, err)
+	assert.NotContains(t, string(raw), `"devices"`)
+}
+
+func TestRegisterProcessIsolatesDeviceGroups(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	sm := newAliasingStateManager()
+	actor := newAliasingRegistryActor(sm)
+
+	req := &registry.RegisterProcessReq{
+		ProcessID: "proc-devices-alias",
+		AppID:     "app-devices-alias",
+		Devices:   sampleDeviceGroups(),
+	}
+	_, err := actor.RegisterProcess(ctx, req)
+	require.NoError(t, err)
+
+	req.Devices[0].Attributes["memory"] = "mutated-after-register"
+	req.Devices[0].Instances[0].ID = "GPU-mutated"
+	req.Devices[1].Instances[1].HealthDesc = "mutated"
+	req.Devices[1].Instances = append(req.Devices[1].Instances, wontonsched.DeviceInstance{ID: "MIG-appended", Healthy: true})
+	req.Devices[0].Vendor = "mutated"
+
+	resp, err := newAliasingRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, resp.Processes, 1)
+	got := resp.Processes[0].Devices
+	require.Len(t, got, 2)
+	assert.Equal(t, "nvidia", got[0].Vendor, "registry must clone devices on write")
+	assert.Equal(t, "25757220864", got[0].Attributes["memory"], "registry must deep-clone device attribute maps on write")
+	assert.Equal(t, "GPU-11111111", got[0].Instances[0].ID, "registry must deep-clone device instances on write")
+	assert.Equal(t, "Unknown Error", got[1].Instances[1].HealthDesc)
+	require.Len(t, got[1].Instances, 2)
+
+	got[0].Attributes["memory"] = "mutated-snapshot"
+	got[0].Instances[0].Healthy = false
+	resp, err = newAliasingRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	got = resp.Processes[0].Devices
+	assert.Equal(t, "25757220864", got[0].Attributes["memory"], "registry must clone devices on read")
+	assert.True(t, got[0].Instances[0].Healthy, "registry must clone device instances on read")
+
+	// The update path must isolate just like the create path.
+	req.Devices = sampleDeviceGroups()
+	req.Devices[0].Model = "NVIDIA L4"
+	_, err = actor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID: "proc-devices-alias",
+		AppID:     "app-devices-alias",
+		Devices:   req.Devices,
+	})
+	require.NoError(t, err)
+	req.Devices[0].Model = "mutated-after-update"
+
+	resp, err = newAliasingRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, resp.Processes, 1)
+	require.Len(t, resp.Processes[0].Devices, 2)
+	assert.Equal(t, "NVIDIA L4", resp.Processes[0].Devices[0].Model)
+}
+
+func TestRegistryReadsLegacyRecordWithoutDevices(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	legacy := []byte(`{"processes":{"proc-legacy-gpu":{"process_id":"proc-legacy-gpu","app_id":"app-legacy-gpu","max_concurrency":2,"active_slots":0,"arch":"amd64","status":"HEALTHY","registered_at":"2026-01-01T00:00:00Z","last_heartbeat_at":"2026-01-01T00:00:00Z","consecutive_failures":0}}}`)
+	sm.mu.Lock()
+	sm.persisted["process_registry_v1"] = legacy
+	sm.mu.Unlock()
+
+	resp, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, resp.Processes, 1)
+	assert.Empty(t, resp.Processes[0].Devices)
+}
+
+// aliasingStateManager persists state by reference so clone-on-write and clone-on-read
+// guarantees are observable; the JSON-backed memoryStateManager would hide aliasing bugs.
+type aliasingStateManager struct {
+	mu        sync.Mutex
+	persisted map[string]reflect.Value
+	staged    map[string]reflect.Value
+}
+
+func newAliasingStateManager() *aliasingStateManager {
+	return &aliasingStateManager{
+		persisted: make(map[string]reflect.Value),
+		staged:    make(map[string]reflect.Value),
+	}
+}
+
+func (m *aliasingStateManager) Add(_ context.Context, stateName string, value any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.staged[stateName] = reflect.ValueOf(value)
+	return nil
+}
+
+func (m *aliasingStateManager) Get(_ context.Context, stateName string, reply any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	value, ok := m.staged[stateName]
+	if !ok {
+		value, ok = m.persisted[stateName]
+	}
+	if !ok {
+		return fmt.Errorf("state %q not found", stateName)
+	}
+	target := reflect.ValueOf(reply)
+	if target.Kind() != reflect.Pointer || target.IsNil() {
+		return fmt.Errorf("reply for state %q must be a non-nil pointer", stateName)
+	}
+	if target.Elem().Type() != value.Type() {
+		return fmt.Errorf("state %q expects %s, got %s", stateName, value.Type(), target.Elem().Type())
+	}
+	if value.IsZero() {
+		return nil
+	}
+	target.Elem().Set(value)
+	return nil
+}
+
+func (m *aliasingStateManager) Set(_ context.Context, stateName string, value any) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.staged[stateName] = reflect.ValueOf(value)
+	return nil
+}
+
+func (m *aliasingStateManager) SetWithTTL(ctx context.Context, stateName string, value any, _ time.Duration) error {
+	return m.Set(ctx, stateName, value)
+}
+
+func (m *aliasingStateManager) Remove(_ context.Context, stateName string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	delete(m.staged, stateName)
+	delete(m.persisted, stateName)
+	return nil
+}
+
+func (m *aliasingStateManager) Contains(_ context.Context, stateName string) (bool, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if _, ok := m.staged[stateName]; ok {
+		return true, nil
+	}
+	_, ok := m.persisted[stateName]
+	return ok, nil
+}
+
+func (m *aliasingStateManager) Save(_ context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for name, value := range m.staged {
+		m.persisted[name] = value
+	}
+	m.staged = make(map[string]reflect.Value)
+	return nil
+}
+
+func (m *aliasingStateManager) Flush(_ context.Context) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.staged = make(map[string]reflect.Value)
+}
+
+var _ actor.StateManagerContext = (*aliasingStateManager)(nil)
+
+func newAliasingRegistryActor(sm *aliasingStateManager) *registry.ProcessRegistryActor {
+	a := registry.NewProcessRegistryActor(registry.Options{
+		Clock:          time.Now,
+		SuspectTimeout: 15 * time.Second,
+		ProbeInterval:  3 * time.Second,
+		DeadThreshold:  3,
+	})
+	a.SetID(registry.GlobalActorID)
+	a.SetStateManager(sm)
+	return a
 }
