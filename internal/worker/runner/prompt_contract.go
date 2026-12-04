@@ -111,6 +111,9 @@ type workRuntimeContractInput struct {
 	Fallbacks        []workerspec.FallbackConfig
 	ContainerNesting *sandboxspec.ContainerNestingSpec
 	QCLedger         *session.QCLedger
+	// BoardConversation is the node board conversation rendered read-only so an audit cannot
+	// contradict a decision the human already made.
+	BoardConversation []session.ConversationEntry
 }
 
 // qcRuntimeContractInput captures the host-owned runtime facts rendered into
@@ -120,6 +123,9 @@ type qcRuntimeContractInput struct {
 	WorkingDir       string
 	Artifacts        map[string]workerspec.Artifact
 	ContainerNesting *sandboxspec.ContainerNestingSpec
+	// BoardConversation is the node board conversation rendered read-only so an audit cannot
+	// contradict a decision the human already made.
+	BoardConversation []session.ConversationEntry
 }
 
 // buildWorkRuntimeContractPrompt renders the host-owned runtime environment and
@@ -200,7 +206,73 @@ func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
+// boardDecisionReadOnlyMarker makes the authority of human board decisions explicit and states
+// that the rendered conversation is context only: an agent may never answer itself on the board.
+const boardDecisionReadOnlyMarker = "Treat this as read-only context: human decisions are authoritative and win " +
+	"over your own reasoning, and you must never post a board message to answer a human. " +
+	"Never flag a choice the human already made as a blocker."
+
+// boardConversationKinds are the entry kinds a board decision summary renders. Agent replies are
+// omitted because they are the machine's own output, not human authority.
+func isBoardDecisionEntry(kind session.ConversationKind) bool {
+	switch kind {
+	case session.ConversationKindHumanMessage, session.ConversationKindDecisionResponse, session.ConversationKindRerunDivider:
+		return true
+	default:
+		return false
+	}
+}
+
+// formatBoardDecisionContext renders the still-open board conversation oldest first, so every
+// downstream prompt shares the same human decisions instead of re-deriving them.
+func formatBoardDecisionContext(entries []session.ConversationEntry) string {
+	ordered := make([]session.ConversationEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.Archived || !isBoardDecisionEntry(entry.Kind) {
+			continue
+		}
+		ordered = append(ordered, entry)
+	}
+	if len(ordered) == 0 {
+		return ""
+	}
+	sort.SliceStable(ordered, func(i, j int) bool { return ordered[i].TimelineSeq < ordered[j].TimelineSeq })
+
+	var b strings.Builder
+	b.WriteString("## Human Board Decisions\n\n")
+	b.WriteString(boardDecisionReadOnlyMarker)
+	b.WriteString("\n\n")
+	for _, entry := range ordered {
+		switch entry.Kind {
+		case session.ConversationKindHumanMessage:
+			text := strings.TrimSpace(entry.Text)
+			if text == "" {
+				continue
+			}
+			fmt.Fprintf(&b, "- [seq %d, epoch %d] human message: %s\n", entry.TimelineSeq, entry.Epoch, text)
+		case session.ConversationKindDecisionResponse:
+			answer := strings.TrimSpace(entry.SelectedOption)
+			if answer == "" {
+				answer = strings.TrimSpace(entry.Text)
+			}
+			fmt.Fprintf(&b, "- [seq %d, epoch %d] human decision", entry.TimelineSeq, entry.Epoch)
+			if question := strings.TrimSpace(entry.Question); question != "" {
+				fmt.Fprintf(&b, " on %q", question)
+			}
+			fmt.Fprintf(&b, ": %s\n", answer)
+		case session.ConversationKindRerunDivider:
+			reason := strings.TrimSpace(entry.Text)
+			if reason == "" {
+				reason = "operator rerun"
+			}
+			fmt.Fprintf(&b, "- [seq %d, epoch %d] operator rerun: %s\n", entry.TimelineSeq, entry.Epoch, reason)
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
 // buildWorkNegotiationSystemPrompt adds the Worker-only critical review contract and
+
 // complete historical ledger to the resumed Work session's system prompt.
 func buildWorkNegotiationSystemPrompt(base string, ledger *session.QCLedger) string {
 	var b strings.Builder
@@ -220,7 +292,7 @@ func buildWorkNegotiationSystemPrompt(base string, ledger *session.QCLedger) str
 }
 
 // buildWorkNegotiationPrompt renders the exact blocker set the Worker must answer.
-func buildWorkNegotiationPrompt(pending []session.QCIssue, ledger *session.QCLedger, round, maxRounds int) string {
+func buildWorkNegotiationPrompt(pending []session.QCIssue, ledger *session.QCLedger, conversation []session.ConversationEntry, round, maxRounds int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "QC Negotiation Round %d of at most %d\n\n", round, maxRounds)
 	b.WriteString("Respond to every pending open blocker exactly once using `sofa_qc_respond_review`:\n")
@@ -235,6 +307,10 @@ func buildWorkNegotiationPrompt(pending []session.QCIssue, ledger *session.QCLed
 		b.WriteByte('\n')
 	}
 	b.WriteString("\nDispute with concrete historical or source evidence when the finding is not a real blocker. Accept only genuine defects.")
+	if board := formatBoardDecisionContext(conversation); board != "" {
+		b.WriteString("\n\n")
+		b.WriteString(board)
+	}
 	if ledger != nil {
 		b.WriteString("\n\n")
 		b.WriteString(ledger.FormatHistoryForPrompt())
@@ -262,7 +338,7 @@ func buildQCNegotiationSystemPrompt(base string, ledger *session.QCLedger) strin
 }
 
 // buildQCNegotiationPrompt injects the disputed set and Worker rebuttals.
-func buildQCNegotiationPrompt(disputed []session.QCIssue, ledger *session.QCLedger, round int) string {
+func buildQCNegotiationPrompt(disputed []session.QCIssue, ledger *session.QCLedger, conversation []session.ConversationEntry, round int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "QC Negotiation Adjudication Round %d\n\n", round)
 	b.WriteString("Adjudicate every disputed blocker exactly once with `sofa_qc_resolve_disputes`:\n")
@@ -280,6 +356,10 @@ func buildQCNegotiationPrompt(disputed []session.QCIssue, ledger *session.QCLedg
 		b.WriteByte('\n')
 	}
 	b.WriteString("\nInspect the frozen source as needed before ruling. Use the complete ledger below to detect duplicates and contradictions.")
+	if board := formatBoardDecisionContext(conversation); board != "" {
+		b.WriteString("\n\n")
+		b.WriteString(board)
+	}
 	if ledger != nil {
 		b.WriteString("\n\n")
 		b.WriteString(ledger.FormatHistoryForPrompt())
@@ -333,6 +413,12 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 		for _, art := range arts {
 			b.WriteString(renderArtifactLine(art, layout.artifactPath(art)))
 		}
+	}
+
+	if board := formatBoardDecisionContext(in.BoardConversation); board != "" {
+		b.WriteString("\n")
+		b.WriteString(board)
+		b.WriteByte('\n')
 	}
 
 	b.WriteString("\n### QC protocol tools\n")

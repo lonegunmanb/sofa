@@ -24,6 +24,7 @@ import (
 	mcppkg "github.com/lonegunmanb/sofa/internal/mcp"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/provider"
+	"github.com/lonegunmanb/sofa/internal/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -31,6 +32,27 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
 )
+
+// secretRedactorKey scopes the per-execution secret redactor on the runner context, so the single
+// trusted checkpoint writer can scrub agent-authored diary text before it is persisted.
+type secretRedactorKey struct{}
+
+// WithSecretRedactor attaches the execution redactor to ctx. A nil redactor leaves ctx untouched.
+func WithSecretRedactor(ctx context.Context, r *redact.Redactor) context.Context {
+	if r == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, secretRedactorKey{}, r)
+}
+
+// SecretRedactorFromContext returns the redactor attached by WithSecretRedactor, if any.
+func SecretRedactorFromContext(ctx context.Context) *redact.Redactor {
+	if ctx == nil {
+		return nil
+	}
+	r, _ := ctx.Value(secretRedactorKey{}).(*redact.Redactor)
+	return r
+}
 
 // WorkerRunner orchestrates single-node Work -> Freeze -> Gatekeeper -> Read-Only QC -> Publish execution.
 type WorkerRunner struct {
@@ -321,24 +343,18 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	baseSHA := strings.TrimSpace(req.BaseSHA)
 	var diaryContext string
 	var recoveredQCPrompt string
+	var restoredCheckpointSeq uint64
 	recRes, recErr := ckptMgr.RecoverLatestAligned(ctx, req.Epoch, workspaceDir, artifactsDir)
 	switch {
 	case recErr == nil:
+		// The watermark is the checkpoint recovery actually aligned the workspace to. It may be older
+		// than the newest complete ordinal: RecoverLatestAligned deliberately falls back when the
+		// newest candidate lost its branch or its artifact snapshot, and the replayed timeline must
+		// only describe the tree the agent is really standing on.
+		restoredCheckpointSeq = recRes.Record.Seq
+		// Pre-060c context: replaced by the interleaved timeline below, but kept so a control plane
+		// without BootstrapSessionContext still recovers its diary history.
 		diaryContext = recRes.DiaryPromptContext
-		if qcLedger != nil {
-			snapBytes, snapErr := r.deps.ControlPlane.LoadQCLedgerSnapshot(ctx)
-			if snapErr != nil {
-				return NodeOutcome{Status: StatusFailed, FailureReason: snapErr.Error()}, snapErr
-			}
-			if len(snapBytes) > 0 {
-				if restErr := qcLedger.Restore(snapBytes); restErr != nil {
-					return NodeOutcome{Status: StatusFailed, FailureReason: restErr.Error()}, restErr
-				}
-				if len(qcLedger.OpenBlockerIssuesSnapshot()) > 0 {
-					recoveredQCPrompt = formatRecoveredQCPrompt(qcLedger)
-				}
-			}
-		}
 	case errors.Is(recErr, checkpoint.ErrNoAlignedCheckpoint):
 		if baseSHA == "" {
 			baseSHA, err = r.deps.GitAdapter.ResolveBranchSHA(ctx, req.RepoURL, basedSource, req.Auth)
@@ -352,6 +368,58 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 
 	default:
 		return NodeOutcome{Status: StatusFailed, FailureReason: recErr.Error()}, recErr
+	}
+
+	// The QC ledger snapshot lives on the node, not in the workspace, so it is restored on every
+	// epoch: a node that failed with qc_exhausted before writing its first complete checkpoint still
+	// owes the human the blockers it opened, and the recovered prompt tells the agent to close them.
+	if qcLedger != nil {
+		snapBytes, snapErr := r.deps.ControlPlane.LoadQCLedgerSnapshot(ctx)
+		if snapErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: snapErr.Error()}, snapErr
+		}
+		if len(snapBytes) > 0 {
+			if restErr := qcLedger.Restore(snapBytes); restErr != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: restErr.Error()}, restErr
+			}
+			if len(qcLedger.OpenBlockerIssuesSnapshot()) > 0 {
+				recoveredQCPrompt = formatRecoveredQCPrompt(qcLedger)
+			}
+		}
+	}
+
+	// One bootstrap read is the single source of the persisted timeline: checkpoints, board
+	// conversation and the not-yet-drained interjections all arrive together, so the runner can
+	// never double-deliver a human message by mixing a recovery read with a separate diary read.
+	bootstrap, bootErr := r.deps.ControlPlane.BootstrapSessionContext(ctx, req.Epoch)
+	switch {
+	case bootErr != nil:
+		// A control plane that predates BootstrapSessionContext keeps the pre-060c behaviour and
+		// falls back to the recovered diary. A fenced epoch is not a missing feature though: it means
+		// another epoch already owns this node, so it must never be downgraded to that fallback.
+		if errors.Is(bootErr, checkpoint.ErrStaleEpoch) {
+			return NodeOutcome{Status: StatusFailed, FailureReason: bootErr.Error()}, bootErr
+		}
+	case bootstrap.StaleEpoch:
+		err := fmt.Errorf("worker runner: bootstrap session context rejected epoch %d as stale", req.Epoch)
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+	default:
+		// Only a restored workspace ahead of the persisted timeline is a real divergence; a timeline
+		// ahead of the restored checkpoint is the normal fallback case above.
+		if restoredCheckpointSeq > bootstrap.RestoredCheckpointSeq {
+			err := fmt.Errorf(
+				"worker runner: restored checkpoint seq %d is newer than the bootstrap timeline watermark %d",
+				restoredCheckpointSeq, bootstrap.RestoredCheckpointSeq,
+			)
+			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+		}
+		if timeline := session.FormatInterleavedTimeline(
+			timelineCheckpointsFromRecords(bootstrap.Checkpoints, restoredCheckpointSeq),
+			mergePendingInterjections(bootstrap.Conversation, bootstrap.PendingInterjections, bootstrap.NextTimelineSeq),
+			restoredCheckpointSeq,
+		); timeline != "" {
+			diaryContext = timeline
+		}
 	}
 
 	if workIsHost {
@@ -388,7 +456,13 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	// saveCheckpoint is the only path that writes checkpoints on the trusted repo. With nesting it
 	// first mirrors the (untrusted) work worktree into the trusted repo and then re-points the work
 	// workspace at the new commit so the next round starts from published state.
+	//
+	// Every diary field is scrubbed here, because the trusted repo is the durable copy: an agent
+	// question carrying a credential would otherwise be replayed from a checkpoint in a later epoch
+	// even though the reported decision card was scrubbed.
+	runRedactor := SecretRedactorFromContext(ctx)
 	saveCheckpoint := func(cctx context.Context, diary session.DiaryInput) (checkpoint.CheckpointRecord, error) {
+		diary = scrubDiaryInput(runRedactor, diary)
 		if syncErr := nesting.SyncWorktree(cctx); syncErr != nil {
 			return checkpoint.CheckpointRecord{}, syncErr
 		}
@@ -550,22 +624,38 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		qcContainerSkillsRoot = dirJoin(sandboxruntime.ContainerSkillsDir, sandboxruntime.NodeQCRole)
 	}
 
+	// The board snapshot is re-read at every phase boundary: a human can post while the epoch is
+	// running, and a reply settled by an earlier attempt must never be demanded again by a rework.
+	boardConversation := bootstrap.Conversation
+	boardUnreplied := bootstrap.UnrepliedHumanCount
+	refreshBoard := func() {
+		entries, pending, listErr := r.deps.ControlPlane.ListConversation(ctx, 0)
+		if listErr != nil {
+			// A read failure keeps the last snapshot: the bootstrap already fenced this epoch, and a
+			// transient control-plane error must never downgrade the board to an empty history.
+			return
+		}
+		boardConversation = entries
+		boardUnreplied = pending
+	}
+
 	// Step 2: Main Work -> Freeze -> Artifact Validate -> Gatekeeper -> Read-Only QC rework loop.
 workQCLoop:
 	for {
+		refreshBoard()
 		workAttempt++
 		effectiveSysPrompt := systemPrompt
 		turnPrompt := initialPrompt
 		resumeID := ""
-		diaryForPrompt := ""
 		if lastWorkSessionID != "" {
 			resumeID = lastWorkSessionID
 			turnPrompt = reworkPrompt
 		} else {
-			diaryForPrompt = diaryContext
-			turnPrompt = appendPromptSection(initialPrompt, recoveredQCPrompt)
+			// The interleaved timeline is the single diary view: it replaces journalDiaryPrompt
+			// entirely, so HistorySummaryStyle text and the timeline can never both appear.
+			turnPrompt = appendPromptSection(appendPromptSection(initialPrompt, recoveredQCPrompt), diaryContext)
 		}
-		effectiveSysPrompt = composeWorkSystemPrompt(effectiveSysPrompt, diaryForPrompt, buildWorkRuntimeContractPrompt(workRuntimeContractInput{
+		effectiveSysPrompt = composeWorkSystemPrompt(effectiveSysPrompt, "", buildWorkRuntimeContractPrompt(workRuntimeContractInput{
 			SandboxRuntime:   workSandbox.Runtime,
 			WorkingDir:       workWorkspaceDir,
 			WritablePaths:    req.Worker.WritablePaths,
@@ -652,31 +742,33 @@ workQCLoop:
 		lastWorkBase = workBaseSession
 
 		workRes, workErr := r.runWorkAttempt(ctx, workAttemptParams{
-			Req:                  req,
-			Sandbox:              workSandbox,
-			Harness:              workHarness,
-			MountLayout:          workLayout,
-			GoTools:              workGoTools,
-			Platform:             workPlatform,
-			BaseSession:          workBaseSession,
-			Prompt:               turnPrompt,
-			DiarySummary:         diaryContext,
-			ToolBindings:         workBindings,
-			MCPResources:         workMCPResources,
-			RetryPolicy:          workRetry,
-			WorkspaceDir:         workWorkspaceDir,
-			VerdictDir:           workspaceDir,
-			SyncVerdictState:     nesting.SyncWorktree,
-			RecoverUnauthorized:  handoffRecover,
-			NestingStorageVolume: workStoreVolume,
-			ImportsDir:           importsDir,
-			ArtifactsDir:         artifactsDir,
-			ForbiddenPrefixes:    forbiddenPrefixes,
-			HostMode:             workIsHost,
-			HostToolsDir:         workToolsDir,
-			ContainerToolsDir:    workContainerToolsDir,
-			SkillDirs:            absoluteSkillDirs(workSkills.SkillDirectories),
-			Round:                workAttempt,
+			Req:                        req,
+			Sandbox:                    workSandbox,
+			Harness:                    workHarness,
+			MountLayout:                workLayout,
+			GoTools:                    workGoTools,
+			Platform:                   workPlatform,
+			BaseSession:                workBaseSession,
+			Prompt:                     turnPrompt,
+			DiarySummary:               "",
+			InitialUnrepliedHumanCount: boardUnreplied,
+			ControlPlane:               r.deps.ControlPlane,
+			ToolBindings:               workBindings,
+			MCPResources:               workMCPResources,
+			RetryPolicy:                workRetry,
+			WorkspaceDir:               workWorkspaceDir,
+			VerdictDir:                 workspaceDir,
+			SyncVerdictState:           nesting.SyncWorktree,
+			RecoverUnauthorized:        handoffRecover,
+			NestingStorageVolume:       workStoreVolume,
+			ImportsDir:                 importsDir,
+			ArtifactsDir:               artifactsDir,
+			ForbiddenPrefixes:          forbiddenPrefixes,
+			HostMode:                   workIsHost,
+			HostToolsDir:               workToolsDir,
+			ContainerToolsDir:          workContainerToolsDir,
+			SkillDirs:                  absoluteSkillDirs(workSkills.SkillDirectories),
+			Round:                      workAttempt,
 			CheckpointFn: func(cctx context.Context, d session.DiaryInput) error {
 				_, saveErr := saveCheckpoint(cctx, d)
 				return saveErr
@@ -705,7 +797,7 @@ workQCLoop:
 
 		switch workRes.Outcome.Status {
 		case session.OutcomeWaitingHuman:
-			pauseDiary := effectiveCheckpointDiary(lastDiary, "paused for human input", "resume after human decision")
+			pauseDiary := pauseCheckpointDiary(lastDiary, workRes.Outcome.DecisionRequest, workRes.Outcome.PauseReason)
 			if _, ckptErr := saveCheckpoint(ctx, pauseDiary); ckptErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: ckptErr.Error()}, ckptErr
 			}
@@ -914,6 +1006,7 @@ workQCLoop:
 
 		// Step 2d: Independent read-only container QC session (only when criteria present).
 		if req.Worker.QC != nil && len(qcCriteria) > 0 {
+			refreshBoard()
 			qcRound++
 			qcLedger.SetCurrentRound(qcRound)
 			containerQC, guardErr := captureContainerQCGuard(nodeContainer, workWorkspaceDir, hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}, qcRound)
@@ -922,6 +1015,7 @@ workQCLoop:
 			}
 			qcRes, qcErr := r.runQCRound(ctx, req, qcRoundParams{
 				Round:               qcRound,
+				BoardConversation:   boardConversation,
 				Req:                 req,
 				Criteria:            qcCriteria,
 				Ledger:              qcLedger,
@@ -972,9 +1066,11 @@ workQCLoop:
 				if qcRound < req.Worker.QC.MaxQCRounds {
 					maxNegotiationRounds := req.Worker.QC.MaxQCNegotiationRounds
 					if maxNegotiationRounds > 0 {
+						refreshBoard()
 						directPass, negotiatedRework, negErr := runQCNegotiationLoop(ctx, qcNegotiationLoopConfig{
-							Ledger:    qcLedger,
-							MaxRounds: maxNegotiationRounds,
+							Ledger:       qcLedger,
+							Conversation: boardConversation,
+							MaxRounds:    maxNegotiationRounds,
 							WorkTurn: func(turnCtx context.Context, pendingIDs []string, round int, prompt string) (session.NegotiationResult, error) {
 								return r.runWorkNegotiationAttempt(turnCtx, workNegotiationParams{
 									Req:              req,
@@ -1151,6 +1247,10 @@ type workAttemptParams struct {
 	BaseSession  harnessruntime.SessionConfig
 	Prompt       string
 	DiarySummary string
+	// InitialUnrepliedHumanCount seeds the unreplied board-message hard gate from the bootstrap.
+	InitialUnrepliedHumanCount int
+	// ControlPlane persists sofa_post_message replies as agent conversation entries.
+	ControlPlane NodeControlPlane
 	ToolBindings []toolruntime.ToolBinding
 	MCPResources []toolruntime.MCPResourceSpec
 	RetryPolicy  provider.RetryPolicy
@@ -1219,11 +1319,14 @@ type qcNegotiationParams struct {
 var errQCNegotiationExhausted = errors.New("qc negotiation exhausted")
 
 type qcNegotiationLoopConfig struct {
-	Ledger    *session.QCLedger
-	MaxRounds int
-	WorkTurn  func(context.Context, []string, int, string) (session.NegotiationResult, error)
-	QCTurn    func(context.Context, []string, int, string) (session.NegotiationResult, error)
-	Persist   func(context.Context) error
+	Ledger *session.QCLedger
+	// Conversation is the node board conversation, rendered read-only into both negotiation
+	// prompts so neither side re-litigates a decision the human already made.
+	Conversation []session.ConversationEntry
+	MaxRounds    int
+	WorkTurn     func(context.Context, []string, int, string) (session.NegotiationResult, error)
+	QCTurn       func(context.Context, []string, int, string) (session.NegotiationResult, error)
+	Persist      func(context.Context) error
 }
 
 func runQCNegotiationLoop(ctx context.Context, cfg qcNegotiationLoopConfig) (bool, string, error) {
@@ -1243,7 +1346,7 @@ func runQCNegotiationLoop(ctx context.Context, cfg qcNegotiationLoopConfig) (boo
 
 	for negRound := 1; ; negRound++ {
 		pendingIssues := ledgerIssuesByIDs(cfg.Ledger, pendingDisputeIDs)
-		workPrompt := buildWorkNegotiationPrompt(pendingIssues, cfg.Ledger, negRound, cfg.MaxRounds)
+		workPrompt := buildWorkNegotiationPrompt(pendingIssues, cfg.Ledger, cfg.Conversation, negRound, cfg.MaxRounds)
 		workResult, err := cfg.WorkTurn(ctx, slices.Clone(pendingDisputeIDs), negRound, workPrompt)
 		if err != nil {
 			return false, "", err
@@ -1269,7 +1372,7 @@ func runQCNegotiationLoop(ctx context.Context, cfg qcNegotiationLoopConfig) (boo
 		}
 
 		disputedIssues := ledgerIssuesByIDs(cfg.Ledger, disputedIDs)
-		qcPrompt := buildQCNegotiationPrompt(disputedIssues, cfg.Ledger, negRound)
+		qcPrompt := buildQCNegotiationPrompt(disputedIssues, cfg.Ledger, cfg.Conversation, negRound)
 		qcResult, qcErr := cfg.QCTurn(ctx, slices.Clone(disputedIDs), negRound, qcPrompt)
 		// The turn mutates the ledger in place, so a rejected turn (for example a tampered container
 		// round) must not be persisted: its rulings never took effect.
@@ -1596,29 +1699,31 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 	}
 
 	res, runErr := session.RunWorkPhase(ctx, session.WorkSessionConfig{
-		Opener:                handle.Opener(),
-		BaseSession:           p.BaseSession,
-		Prompt:                p.Prompt,
-		DiarySummary:          p.DiarySummary,
-		ToolExecutor:          toolExec,
-		ToolBindings:          p.ToolBindings,
-		MCPResources:          p.MCPResources,
-		WritablePaths:         p.Req.Worker.WritablePaths,
-		CheckpointEveryRounds: p.Req.Worker.CheckpointRounds,
-		CheckpointToolCalls:   checkpointToolCallsOrDefault(p.Req.Worker.CheckpointToolCalls),
-		CheckpointInterval:    checkpointIntervalOrDefault(p.Req.Worker.CheckpointInterval),
-		MaxProtocolAttempts:   p.Req.Worker.MaxProtocolAttempts,
-		ToolCallQuota:         p.Req.Worker.ToolCallQuota,
-		Fallbacks:             p.Req.Worker.Fallbacks,
-		RetryPolicy:           p.RetryPolicy,
-		StallTimeout:          p.Req.StallTimeout,
-		WatchdogCheckInterval: p.Req.WatchdogCheckInterval,
-		OnEvent:               p.Req.OnEvent,
-		SessionRole:           "worker",
-		Round:                 p.Round,
-		Model:                 p.Req.Worker.Model,
-		Sleep:                 p.Req.Sleep,
-		Jitter:                p.Req.Jitter,
+		Opener:                     handle.Opener(),
+		BaseSession:                p.BaseSession,
+		Prompt:                     p.Prompt,
+		DiarySummary:               p.DiarySummary,
+		ToolExecutor:               toolExec,
+		ToolBindings:               p.ToolBindings,
+		MCPResources:               p.MCPResources,
+		WritablePaths:              p.Req.Worker.WritablePaths,
+		CheckpointEveryRounds:      p.Req.Worker.CheckpointRounds,
+		CheckpointToolCalls:        checkpointToolCallsOrDefault(p.Req.Worker.CheckpointToolCalls),
+		CheckpointInterval:         checkpointIntervalOrDefault(p.Req.Worker.CheckpointInterval),
+		MaxProtocolAttempts:        p.Req.Worker.MaxProtocolAttempts,
+		ToolCallQuota:              p.Req.Worker.ToolCallQuota,
+		Fallbacks:                  p.Req.Worker.Fallbacks,
+		RetryPolicy:                p.RetryPolicy,
+		StallTimeout:               p.Req.StallTimeout,
+		WatchdogCheckInterval:      p.Req.WatchdogCheckInterval,
+		OnEvent:                    p.Req.OnEvent,
+		SessionRole:                "worker",
+		Round:                      p.Round,
+		Model:                      p.Req.Worker.Model,
+		Sleep:                      p.Req.Sleep,
+		Jitter:                     p.Req.Jitter,
+		InitialUnrepliedHumanCount: p.InitialUnrepliedHumanCount,
+		BoardHooks:                 boardHooks{p.ControlPlane},
 		Hooks: &workerControlHooks{
 			cp:                  r.deps.ControlPlane,
 			gitAdapter:          r.deps.GitAdapter,
@@ -1643,6 +1748,102 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 	return res, runErr
 }
 
+// boardHooks adapts the node control plane to the session board tool so a sofa_post_message
+// reply is persisted as an agent_reply conversation entry, which is what clears the hard gate.
+type boardHooks struct {
+	cp NodeControlPlane
+}
+
+func (h boardHooks) PostBoardMessage(ctx context.Context, message string) error {
+	if h.cp == nil {
+		return errors.New("worker runner: no node control plane for board messages")
+	}
+	_, err := h.cp.PostBoardMessage(ctx, message)
+	return err
+}
+
+// timelineCheckpointsFromRecords projects the persisted checkpoint records that were actually
+// restored onto the interleaved timeline view, preserving TimelineSeq so the timeline order never
+// depends on per-node Seq. Unfinished records and records newer than the aligned watermark are
+// dropped: replaying them would describe work whose commits the agent can no longer see.
+func timelineCheckpointsFromRecords(records []checkpoint.CheckpointRecord, restoredCheckpointSeq uint64) []session.TimelineCheckpoint {
+	out := make([]session.TimelineCheckpoint, 0, len(records))
+	for _, rec := range records {
+		if rec.Status != checkpoint.StatusComplete || !git.IsValidCommitSHA(rec.FinalSHA) {
+			continue
+		}
+		if rec.Seq > restoredCheckpointSeq {
+			continue
+		}
+		out = append(out, session.TimelineCheckpoint{
+			Seq:         rec.Seq,
+			TimelineSeq: rec.TimelineSeq,
+			Epoch:       rec.Epoch,
+			FinalSHA:    rec.FinalSHA,
+			Diary:       rec.Diary,
+		})
+	}
+	return out
+}
+
+// mergePendingInterjections folds human messages that were drained out of the FIFO but never made it
+// onto the persisted timeline back into the Turn-1 conversation. Both control planes clear the queue
+// they hand out, so dropping them here would lose them forever.
+//
+// The match is by identity, never by text: a timeline entry records the queue identity it stands for
+// (chat interjection ID, or "decision:<card id>" for an answered card), and a drained record is
+// consumed only when exactly that identity is present. Text matching would swallow a legacy
+// FIFO-only message whose words happen to repeat an unrelated historical entry, and would let an
+// answered card render a second synthetic copy of its own answer.
+func mergePendingInterjections(entries []session.ConversationEntry, pending []session.HumanInterjection, nextSeq uint64) []session.ConversationEntry {
+	if len(pending) == 0 {
+		return entries
+	}
+	mirrored := make(map[string]struct{}, len(entries))
+	for _, entry := range entries {
+		if entry.Archived {
+			continue
+		}
+		if identity, ok := conversationEntryIdentity(entry); ok {
+			mirrored[identity] = struct{}{}
+		}
+	}
+	if nextSeq == 0 {
+		for _, entry := range entries {
+			if entry.TimelineSeq >= nextSeq {
+				nextSeq = entry.TimelineSeq + 1
+			}
+		}
+		if nextSeq == 0 {
+			nextSeq = 1
+		}
+	}
+	out := append([]session.ConversationEntry(nil), entries...)
+	for _, item := range pending {
+		text := strings.TrimSpace(item.Message)
+		if text == "" {
+			continue
+		}
+		identity := strings.TrimSpace(item.ID)
+		if _, ok := mirrored[identity]; ok && identity != "" {
+			delete(mirrored, identity)
+			continue
+		}
+		if identity == "" {
+			identity = fmt.Sprintf("pending-%d", nextSeq)
+		}
+		out = append(out, session.ConversationEntry{
+			ID:                  identity,
+			TimelineSeq:         nextSeq,
+			Kind:                session.ConversationKindHumanMessage,
+			Text:                text,
+			WaitForConfirmation: item.WaitForConfirmation,
+		})
+		nextSeq++
+	}
+	return out
+}
+
 func checkpointToolCallsOrDefault(configured int) int {
 	if configured == 0 {
 		return workerspec.DefaultCheckpointToolCalls
@@ -1658,23 +1859,25 @@ func checkpointIntervalOrDefault(configured time.Duration) time.Duration {
 }
 
 type qcRoundParams struct {
-	Round           int
-	Criteria        map[string]string
-	Ledger          *session.QCLedger
-	Platform        harnessinstaller.Platform
-	HostOS          string
-	LookupEnv       func(string) (string, bool)
-	QCSandbox       sandboxspec.SandboxConfig
-	WorkHarness     harnessspec.HarnessConfig
-	HasWorkProvider bool
-	WorkProvider    provider.Config
-	WorkRetry       provider.RetryPolicy
-	WorkspaceDir    string
-	ImportsDir      string
-	ArtifactsDir    string
-	ToolsDir        string
-	SessionStoreDir string
-	ExecRoot        string
+	Round int
+	// BoardConversation is rendered read-only into the QC audit prompt.
+	BoardConversation []session.ConversationEntry
+	Criteria          map[string]string
+	Ledger            *session.QCLedger
+	Platform          harnessinstaller.Platform
+	HostOS            string
+	LookupEnv         func(string) (string, bool)
+	QCSandbox         sandboxspec.SandboxConfig
+	WorkHarness       harnessspec.HarnessConfig
+	HasWorkProvider   bool
+	WorkProvider      provider.Config
+	WorkRetry         provider.RetryPolicy
+	WorkspaceDir      string
+	ImportsDir        string
+	ArtifactsDir      string
+	ToolsDir          string
+	SessionStoreDir   string
+	ExecRoot          string
 	// HostQC is non-nil when the QC sandbox runs on the host runtime and QC must use the isolated
 	// shallow clone instead of the main workspace.
 	HostQC *hostQCWorkspace
@@ -1856,10 +2059,11 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		Profile:         qcProfile,
 		ReasoningEffort: qcEffort,
 		SystemPrompt: buildQCSystemPrompt(qcRuntimeContractInput{
-			SandboxRuntime:   qcSandbox.Runtime,
-			WorkingDir:       p.WorkspaceDir,
-			Artifacts:        req.Worker.Artifacts,
-			ContainerNesting: qcSandbox.ContainerNesting,
+			SandboxRuntime:    qcSandbox.Runtime,
+			WorkingDir:        p.WorkspaceDir,
+			Artifacts:         req.Worker.Artifacts,
+			ContainerNesting:  qcSandbox.ContainerNesting,
+			BoardConversation: p.BoardConversation,
 		}),
 		WorkingDirectory:      qcWorkingDir,
 		SessionStoreDirectory: qcSessionStoreDir,
@@ -2406,6 +2610,56 @@ func effectiveCheckpointDiary(last *session.DiaryInput, completed, next string) 
 		Completed: []string{completed},
 		NextSteps: []string{next},
 	}
+}
+
+// pauseCheckpointDiary builds the auto-checkpoint diary taken right before a human pause. When the
+// turn never called sofa_checkpoint the diary is synthesized, and the asked question must land in
+// OpenQuestions so the pause is always reconstructible from the checkpoint branch alone.
+func pauseCheckpointDiary(last *session.DiaryInput, decision *session.DecisionRequest, pauseReason string) session.DiaryInput {
+	diary := effectiveCheckpointDiary(last, "paused for human input", "resume after human decision")
+	if last != nil {
+		return diary
+	}
+	question := ""
+	if decision != nil {
+		question = strings.TrimSpace(decision.Question)
+	}
+	open := make([]string, 0, 2)
+	if question != "" {
+		open = append(open, question)
+	}
+	if reason := strings.TrimSpace(pauseReason); reason != "" && reason != question {
+		open = append(open, reason)
+	}
+	if len(open) > 0 {
+		diary.OpenQuestions = open
+	}
+	return diary
+}
+
+// scrubDiaryInput redacts every free-text diary field with the execution redactor. A nil redactor is
+// an exact pass-through, so callers without a secret set keep the pre-068 behaviour.
+func scrubDiaryInput(r *redact.Redactor, diary session.DiaryInput) session.DiaryInput {
+	if r == nil {
+		return diary
+	}
+	scrub := func(in []string) []string {
+		if len(in) == 0 {
+			return in
+		}
+		out := make([]string, len(in))
+		for i, line := range in {
+			out[i] = r.Scrub(line)
+		}
+		return out
+	}
+	diary.Completed = scrub(diary.Completed)
+	diary.Hypotheses = scrub(diary.Hypotheses)
+	diary.Decisions = scrub(diary.Decisions)
+	diary.TestEvidence = scrub(diary.TestEvidence)
+	diary.OpenQuestions = scrub(diary.OpenQuestions)
+	diary.NextSteps = scrub(diary.NextSteps)
+	return diary
 }
 
 func findFallback(fallbacks []workerspec.FallbackConfig, reason, preferredName string) (workerspec.FallbackConfig, bool) {

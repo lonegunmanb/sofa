@@ -66,6 +66,9 @@ type persistedNodeState struct {
 	LastError                    string                           `json:"last_error,omitempty"`
 	PendingEventAcks             []NodeEventNotification          `json:"pending_event_acks,omitempty"`
 	AfterSteps                   []AfterStepRecord                `json:"after_steps,omitempty"`
+	NextTimelineSeq              uint64                           `json:"next_timeline_seq,omitempty"`
+	Conversation                 []session.ConversationEntry      `json:"conversation,omitempty"`
+	PendingUnrepliedHumanCount   int                              `json:"pending_unreplied_human_count,omitempty"`
 }
 
 func defaultNodeState(actorID string) persistedNodeState {
@@ -107,6 +110,28 @@ func (s *persistedNodeState) ensureDefaults(actorID string) {
 	if s.RegisteredWorkBranches == nil {
 		s.RegisteredWorkBranches = make(map[string]registeredBranchEntry)
 	}
+	// A legacy state file predates TimelineSeq, so the next position must be repaired from the
+	// highest persisted value instead of restarting at 1 and re-using a sequence number.
+	if highest := highestTimelineSeq(s); s.NextTimelineSeq <= highest {
+		s.NextTimelineSeq = highest + 1
+	}
+}
+
+// highestTimelineSeq returns the largest TimelineSeq already persisted in checkpoints or the
+// board conversation.
+func highestTimelineSeq(s *persistedNodeState) uint64 {
+	var highest uint64
+	for i := range s.Checkpoints {
+		if s.Checkpoints[i].TimelineSeq > highest {
+			highest = s.Checkpoints[i].TimelineSeq
+		}
+	}
+	for i := range s.Conversation {
+		if s.Conversation[i].TimelineSeq > highest {
+			highest = s.Conversation[i].TimelineSeq
+		}
+	}
+	return highest
 }
 
 func (s persistedNodeState) clone() persistedNodeState {
@@ -716,7 +741,12 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	}
 
 	if reason := strings.TrimSpace(req.Reason); reason != "" {
-		appendInterjectionLocked(&state, "", "[Rework Required] "+reason, false, now)
+		rec := appendInterjectionLocked(&state, "", "[Rework Required] "+reason, false, now)
+		// A rework instruction is host-originated, so it is recorded on the timeline for replay but
+		// never counted as an unanswered human message. The entry carries the queue identity it
+		// mirrors, exactly like EnqueueInterjection, so the bootstrap consumes the FIFO record
+		// instead of rendering the same instruction a second time.
+		a.appendConversationEntryWithIdentityLocked(&state, session.ConversationKindHumanMessage, rec.Message, rec.ID, false, now)
 	}
 
 	if err := a.saveStateLocked(ctx, state); err != nil {
@@ -814,6 +844,22 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 		if src := strings.TrimSpace(req.BasedSource); src != "" {
 			state.Dispatch.BasedSource = src
 		}
+	}
+
+	// The timeline is append-only, so a cleared conversation is archived instead of deleted. A
+	// retained conversation gets a divider that pins where the rerun starts, and the operator reason
+	// in both modes is a fresh human message the agent must still answer.
+	reason := strings.TrimSpace(req.Reason)
+	if req.ClearConversation {
+		archiveConversationLocked(&state)
+		state.PendingInterjections = nil
+		state.PendingUnrepliedHumanCount = 0
+	} else {
+		a.appendConversationEntryLocked(&state, session.ConversationKindRerunDivider,
+			"rerun: workspace reset to the base revision, earlier conversation retained", false, now)
+	}
+	if reason != "" {
+		a.appendConversationEntryLocked(&state, session.ConversationKindHumanMessage, reason, true, now)
 	}
 
 	if err := a.saveStateLocked(ctx, state); err != nil {
@@ -928,6 +974,7 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 
 		card := buildDecisionCard(state.RunID, state.NodeAddr, state.CurrentEpoch, req.Outcome, now)
 		state.DecisionCards = append(state.DecisionCards, card)
+		a.appendDecisionRequestEntryLocked(&state, card, now)
 		copied := cloneDecisionCard(card)
 		createdCard = &copied
 
@@ -1113,6 +1160,7 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 		card.UpdatedAt = now
 		card.AnsweredAt = &now
 		state.DecisionCards[cardIdx] = card
+		a.appendDecisionResponseEntryLocked(&state, card, now)
 		if state.Status == StatusWaitingHuman {
 			state.Status = StatusRunning
 		}
@@ -1167,9 +1215,10 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 		card.UpdatedAt = now
 		card.AnsweredAt = &now
 		state.DecisionCards[cardIdx] = card
+		a.appendDecisionResponseEntryLocked(&state, card, now)
 
 		msg := formatDecisionInterjection(card)
-		appendInterjectionLocked(&state, "", msg, false, now)
+		appendInterjectionLocked(&state, decisionInterjectionID(card.CardID), msg, false, now)
 		confirmAwaitingInterjectionsLocked(&state, now)
 
 	default:
@@ -1296,24 +1345,26 @@ func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeS
 	workerSession, qcSession := sessionSummariesFromDispatch(state.Dispatch)
 
 	return &GetNodeStateResp{
-		RunID:                state.RunID,
-		NodeAddr:             state.NodeAddr,
-		CurrentEpoch:         state.CurrentEpoch,
-		Status:               state.Status,
-		ManualPaused:         state.ManualPaused,
-		LeaseID:              state.LeaseID,
-		LeaseKey:             state.LeaseKey,
-		WorkerProcessID:      state.WorkerProcessID,
-		WorkerAppID:          state.WorkerAppID,
-		LastError:            state.LastError,
-		WorkerSession:        workerSession,
-		QCSession:            qcSession,
-		Checkpoints:          ckpts,
-		PendingInterjections: slices.Clone(state.PendingInterjections),
-		InterjectionLog:      cloneInterjectionLog(state.InterjectionLog),
-		DecisionCards:        cloneDecisionCards(state.DecisionCards),
-		Outcome:              cloneNodeOutcome(state.Outcome),
-		AfterSteps:           cloneAfterStepRecords(state.AfterSteps),
+		RunID:                      state.RunID,
+		NodeAddr:                   state.NodeAddr,
+		CurrentEpoch:               state.CurrentEpoch,
+		Status:                     state.Status,
+		ManualPaused:               state.ManualPaused,
+		LeaseID:                    state.LeaseID,
+		LeaseKey:                   state.LeaseKey,
+		WorkerProcessID:            state.WorkerProcessID,
+		WorkerAppID:                state.WorkerAppID,
+		LastError:                  state.LastError,
+		WorkerSession:              workerSession,
+		QCSession:                  qcSession,
+		Checkpoints:                ckpts,
+		PendingInterjections:       slices.Clone(state.PendingInterjections),
+		InterjectionLog:            cloneInterjectionLog(state.InterjectionLog),
+		DecisionCards:              cloneDecisionCards(state.DecisionCards),
+		Outcome:                    cloneNodeOutcome(state.Outcome),
+		AfterSteps:                 cloneAfterStepRecords(state.AfterSteps),
+		Conversation:               slices.Clone(state.Conversation),
+		PendingUnrepliedHumanCount: state.PendingUnrepliedHumanCount,
 	}, nil
 }
 
@@ -1496,13 +1547,15 @@ func (a *NodeActor) BeginCheckpoint(ctx context.Context, req *BeginCheckpointReq
 
 	seq := state.NextCheckpointSeq
 	state.NextCheckpointSeq++
+	timelineSeq := a.nextTimelineSeqLocked(&state)
 	state.Checkpoints = append(state.Checkpoints, checkpoint.CheckpointRecord{
-		Seq:        seq,
-		Epoch:      req.Epoch,
-		Branch:     cleanBranch,
-		InitialSHA: req.InitialSHA,
-		Diary:      cloneDiaryInput(req.Diary),
-		Status:     checkpoint.StatusPending,
+		Seq:         seq,
+		TimelineSeq: timelineSeq,
+		Epoch:       req.Epoch,
+		Branch:      cleanBranch,
+		InitialSHA:  req.InitialSHA,
+		Diary:       cloneDiaryInput(req.Diary),
+		Status:      checkpoint.StatusPending,
 	})
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		return nil, err
@@ -1622,7 +1675,34 @@ func (a *NodeActor) ListCheckpoints(ctx context.Context, _ *ListCheckpointsReq) 
 	return &ListCheckpointsResp{Records: out}, nil
 }
 
-// EnqueueInterjection appends a live human interjection to the FIFO queue and audit log.
+// drainInterjectionsLocked empties the pending FIFO queue and stamps the audit log entries it
+// handed out. Callers must hold a.mu and must persist the returned state.
+func drainInterjectionsLocked(state *persistedNodeState, now time.Time) []session.HumanInterjection {
+	if len(state.PendingInterjections) == 0 {
+		return nil
+	}
+	drained := slices.Clone(state.PendingInterjections)
+	state.PendingInterjections = nil
+	drainedIDs := make(map[string]struct{}, len(drained))
+	for _, item := range drained {
+		drainedIDs[item.ID] = struct{}{}
+	}
+	for i := range state.InterjectionLog {
+		if _, ok := drainedIDs[state.InterjectionLog[i].ID]; ok {
+			state.InterjectionLog[i].DrainedAt = &now
+			if state.InterjectionLog[i].WaitForConfirmation {
+				state.InterjectionLog[i].Status = InterjectionStatusAwaitingConfirmation
+			} else {
+				state.InterjectionLog[i].Status = InterjectionStatusDrained
+			}
+		}
+	}
+	return drained
+}
+
+// EnqueueInterjection appends a live human interjection to the FIFO queue and audit log, and picks
+// the wake path mandated by the node status. Every state mutation happens inside one critical
+// section, so a rejected wake leaves the state untouched.
 func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterjectionReq) (*EnqueueInterjectionResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1636,22 +1716,261 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 	}
 
 	a.mu.Lock()
+
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	now := a.clock()
+	status := state.Status
+	paused := req.RunPaused || state.ManualPaused || status == StatusPaused
+
+	// 1. A terminal node can never be woken by chat and never records a message, regardless of the
+	// pause flags: a pause may not re-open a finished node.
+	if isTerminalStatus(status) {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("%w: node status %s cannot be woken by a board message", ErrInvalidState, status)
+	}
+	// 2. A pending trap card is the only legal way to resolve a human gate; chat must not bypass it.
+	if status == StatusWaitingHuman {
+		if card := pendingTrapCardLocked(&state); card != nil {
+			a.mu.Unlock()
+			return nil, fmt.Errorf("%w: pending %s decision %q must be resolved with SubmitDecision",
+				ErrInvalidDecision, card.Kind, card.CardID)
+		}
+	}
+
+	rec := appendInterjectionLocked(&state, req.ID, msg, req.WaitForConfirmation, now)
+	// The human message belongs to the epoch the human wrote it in, so it is recorded before any
+	// epoch bump of the resume path below. The entry is tagged with the queue identity so a later
+	// bootstrap consumes the FIFO record instead of delivering the same message twice.
+	a.appendConversationEntryWithIdentityLocked(&state, session.ConversationKindHumanMessage, msg, rec.ID, true, now)
+
+	wake := false
+	var newEpoch uint64
+	switch {
+	case paused:
+		// Record-only: keep status, epoch and lease, and never dispatch.
+	case status == StatusFailed:
+		// Recovery mirrors OnWorkerDead: epoch++, pruned events, cleared lease, QUEUED_SLOT. The QC
+		// ledger snapshot is deliberately retained so the resumed agent keeps its review history.
+		newEpoch = a.prepareHumanWakeLocked(&state, now)
+		wake = true
+	case status == StatusWaitingHuman:
+		// The chat reply settles the pending (non-trap) card itself, so the card can never be
+		// answered twice: the human text becomes the recorded answer and the node resumes.
+		answerPendingCardsWithMessageLocked(&state, msg, now)
+		newEpoch = a.prepareHumanWakeLocked(&state, now)
+		wake = true
+	default:
+		// RUNNING keeps the existing mid-flight injection behaviour: the message waits in the FIFO
+		// queue and is drained by the live session. PENDING/QUEUED_SLOT just queue it.
+	}
+
+	resp := &EnqueueInterjectionResp{
+		ID:                  rec.ID,
+		WaitForConfirmation: rec.WaitForConfirmation,
+		Status:              rec.Status,
+		QueuedCount:         len(state.PendingInterjections),
+		Epoch:               state.CurrentEpoch,
+	}
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	a.mu.Unlock()
+
+	if wake {
+		a.deliverPendingNodeEvents(ctx)
+		// Dispatch is best effort: the QUEUED_SLOT retry reminder re-drives it, and returning an
+		// error here would make the caller retry a message that is already persisted.
+		_, _ = a.dispatchCurrentEpoch(ctx, newEpoch, true)
+	}
+	return resp, nil
+}
+
+// prepareHumanWakeLocked advances the execution epoch and parks the node in QUEUED_SLOT. Callers
+// must hold a.mu, must already have appended the human conversation entry, and must save the state
+// before unlocking. It mirrors the SubmitDecision / OnWorkerDead resume path exactly.
+func (a *NodeActor) prepareHumanWakeLocked(state *persistedNodeState, now time.Time) uint64 {
+	state.CurrentEpoch++
+	prunePendingIntermediateEventsBelowEpoch(state, state.CurrentEpoch)
+	clearLeaseLocked(state)
+	state.Status = StatusQueuedSlot
+	state.ManualPaused = false
+	state.Outcome = nil
+	state.LastError = ""
+	upsertPendingEventAck(state, NodeEventNotification{
+		RunID:      state.RunID,
+		NodeAddr:   state.NodeAddr,
+		Epoch:      state.CurrentEpoch,
+		Status:     StatusQueuedSlot,
+		OccurredAt: now,
+	})
+	return state.CurrentEpoch
+}
+
+// PostBoardMessage records the agent reply posted through sofa_post_message under epoch fencing and
+// settles the unreplied human counter. A stale epoch, a blank message or a terminal node mutates
+// nothing, so a late reply can never corrupt a superseded epoch.
+func (a *NodeActor) PostBoardMessage(ctx context.Context, req *PostBoardMessageReq) (*PostBoardMessageResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return nil, errors.New("node: post board message request is nil")
+	}
+
+	a.mu.Lock()
+
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	if req.Epoch != state.CurrentEpoch {
+		resp := &PostBoardMessageResp{
+			StaleEpoch:   true,
+			CurrentEpoch: state.CurrentEpoch,
+			ErrorCode:    errCodeStaleEpoch,
+			ErrorMessage: "stale execution epoch",
+		}
+		a.mu.Unlock()
+		return resp, nil
+	}
+	text := strings.TrimSpace(req.Text)
+	if text == "" {
+		resp := &PostBoardMessageResp{CurrentEpoch: state.CurrentEpoch, ErrorCode: errCodeInvalidInput, ErrorMessage: "text is required"}
+		a.mu.Unlock()
+		return resp, nil
+	}
+	if isTerminalStatus(state.Status) {
+		resp := &PostBoardMessageResp{
+			CurrentEpoch: state.CurrentEpoch,
+			ErrorCode:    errCodeInvalidState,
+			ErrorMessage: fmt.Sprintf("node status %s cannot accept a board message", state.Status),
+		}
+		a.mu.Unlock()
+		return resp, nil
+	}
+	// A pending trap card is unanswerable by the agent: only SubmitDecision may clear the gate, so a
+	// board reply here would settle the message behind a gate that is still open.
+	if card := pendingTrapCardLocked(&state); card != nil {
+		resp := &PostBoardMessageResp{
+			CurrentEpoch: state.CurrentEpoch,
+			ErrorCode:    errCodeInvalidState,
+			ErrorMessage: fmt.Sprintf("pending %s decision %q must be resolved with SubmitDecision", card.Kind, card.CardID),
+		}
+		a.mu.Unlock()
+		return resp, nil
+	}
+	// This is the Agent replying on the node board (sofa_post_message), not a human message: the
+	// reply lands as an agent_reply entry and settles every human message it answers. A crash after
+	// this point is harmless because the timeline already shows the reply, so the next epoch never
+	// has to force the agent to post again.
+	now := a.clock()
+	entry := a.appendConversationEntryLocked(&state, session.ConversationKindAgentReply, text, false, now)
+	state.PendingUnrepliedHumanCount = 0
+
+	resp := &PostBoardMessageResp{
+		OK:           true,
+		CurrentEpoch: state.CurrentEpoch,
+		Seq:          entry.TimelineSeq,
+		Reply:        text,
+	}
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	a.mu.Unlock()
+	return resp, nil
+}
+
+// ListConversation returns entries after the exclusive AfterSeq cursor in ascending timeline order.
+// It is a read-only, epoch-agnostic projection of the append-only board conversation.
+func (a *NodeActor) ListConversation(ctx context.Context, req *ListConversationReq) (*ListConversationResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var afterSeq uint64
+	if req != nil {
+		afterSeq = req.AfterSeq
+	}
+
+	a.mu.Lock()
 	defer a.mu.Unlock()
 
 	state, err := a.loadStateLocked(ctx)
 	if err != nil {
 		return nil, err
 	}
-	rec := appendInterjectionLocked(&state, req.ID, msg, req.WaitForConfirmation, a.clock())
-	if err := a.saveStateLocked(ctx, state); err != nil {
+	entries := make([]session.ConversationEntry, 0, len(state.Conversation))
+	for _, entry := range state.Conversation {
+		if entry.TimelineSeq > afterSeq {
+			entries = append(entries, entry)
+		}
+	}
+	sort.Slice(entries, func(i, j int) bool { return entries[i].TimelineSeq < entries[j].TimelineSeq })
+	return &ListConversationResp{
+		OK:                         true,
+		Entries:                    entries,
+		PendingUnrepliedHumanCount: state.PendingUnrepliedHumanCount,
+		CurrentEpoch:               state.CurrentEpoch,
+	}, nil
+}
+
+// BootstrapSessionContext returns checkpoints, board conversation and the still-pending human
+// interjections in ONE atomic read, and drains the interjection queue it returns. A second call
+// therefore can never deliver the same message again. A stale epoch returns a lossless fence and
+// leaves the queue untouched.
+func (a *NodeActor) BootstrapSessionContext(ctx context.Context, req *BootstrapSessionContextReq) (*BootstrapSessionContextResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return nil, errors.New("node: bootstrap session context request is nil")
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
 		return nil, err
 	}
-	return &EnqueueInterjectionResp{
-		ID:                  rec.ID,
-		WaitForConfirmation: rec.WaitForConfirmation,
-		Status:              rec.Status,
-		QueuedCount:         len(state.PendingInterjections),
-	}, nil
+	// Draining the queue is a state mutation, so an unspecified epoch (0) is a fence failure here,
+	// never a synonym for "the current epoch": no other mutating RPC accepts it either. The check is
+	// explicit so the rule holds even if a state store ever reports a zero epoch.
+	if req.Epoch == 0 || req.Epoch != state.CurrentEpoch {
+		return &BootstrapSessionContextResp{
+			StaleEpoch:   true,
+			CurrentEpoch: state.CurrentEpoch,
+		}, nil
+	}
+
+	checkpointsOut := cloneCheckpointRecords(state.Checkpoints)
+	sort.Slice(checkpointsOut, func(i, j int) bool { return checkpointsOut[i].Seq < checkpointsOut[j].Seq })
+	conversationOut := slices.Clone(state.Conversation)
+	sort.Slice(conversationOut, func(i, j int) bool { return conversationOut[i].TimelineSeq < conversationOut[j].TimelineSeq })
+	pending := drainInterjectionsLocked(&state, a.clock())
+
+	resp := &BootstrapSessionContextResp{
+		OK:                    true,
+		CurrentEpoch:          state.CurrentEpoch,
+		Checkpoints:           checkpointsOut,
+		Conversation:          conversationOut,
+		UnrepliedHumanCount:   state.PendingUnrepliedHumanCount,
+		RestoredCheckpointSeq: latestCompletedCheckpointSeq(&state),
+		NextTimelineSeq:       state.NextTimelineSeq,
+		PendingInterjections:  pending,
+	}
+	if len(pending) > 0 {
+		if err := a.saveStateLocked(ctx, state); err != nil {
+			return nil, err
+		}
+	}
+	return resp, nil
 }
 
 // DrainInterjections atomically drains pending human interjections; when req.Epoch > 0, enforces epoch fencing.
@@ -1676,23 +1995,7 @@ func (a *NodeActor) DrainInterjections(ctx context.Context, req *DrainInterjecti
 		return &DrainInterjectionsResp{CurrentEpoch: state.CurrentEpoch}, nil
 	}
 
-	drained := slices.Clone(state.PendingInterjections)
-	state.PendingInterjections = nil
-	now := a.clock()
-	drainedIDs := make(map[string]struct{}, len(drained))
-	for _, item := range drained {
-		drainedIDs[item.ID] = struct{}{}
-	}
-	for i := range state.InterjectionLog {
-		if _, ok := drainedIDs[state.InterjectionLog[i].ID]; ok {
-			state.InterjectionLog[i].DrainedAt = &now
-			if state.InterjectionLog[i].WaitForConfirmation {
-				state.InterjectionLog[i].Status = InterjectionStatusAwaitingConfirmation
-			} else {
-				state.InterjectionLog[i].Status = InterjectionStatusDrained
-			}
-		}
-	}
+	drained := drainInterjectionsLocked(&state, a.clock())
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		return nil, err
 	}
@@ -2293,6 +2596,22 @@ func invalidatePendingCardsLocked(state *persistedNodeState, now time.Time, reas
 	}
 }
 
+// answerPendingCardsWithMessageLocked settles every still-PENDING card with the human chat reply so
+// a superseded card can never be answered a second time through SubmitDecision.
+func answerPendingCardsWithMessageLocked(state *persistedNodeState, answer string, now time.Time) {
+	answeredAt := now
+	for i := range state.DecisionCards {
+		card := &state.DecisionCards[i]
+		if card.Status != DecisionStatusPending {
+			continue
+		}
+		card.Status = DecisionStatusAnswered
+		card.AnswerText = answer
+		card.AnsweredAt = &answeredAt
+		card.UpdatedAt = now
+	}
+}
+
 func findPendingDecisionCardIndex(cards []DecisionCard, cardID string) (int, error) {
 	trimmedID := strings.TrimSpace(cardID)
 	if trimmedID != "" {
@@ -2339,6 +2658,159 @@ func formatDecisionInterjection(card DecisionCard) string {
 		return fmt.Sprintf("Human decision (%s): selected option %q", nonEmpty(card.Question, card.PauseReason), card.SelectedOption)
 	default:
 		return fmt.Sprintf("Human response (%s): %s", nonEmpty(card.Question, card.PauseReason), card.AnswerText)
+	}
+}
+
+// conversationEntryID builds the persisted entry ID. A mirror entry carries the queue identity it
+// stands for, so the bootstrap can associate a drained FIFO record with its authoritative entry
+// without ever comparing message text.
+func conversationEntryID(seq uint64, identity string) string {
+	id := fmt.Sprintf("conv-%d", seq)
+	if trimmed := strings.TrimSpace(identity); trimmed != "" {
+		id += conversationIdentityTag + trimmed
+	}
+	return id
+}
+
+// decisionInterjectionID is the queue identity shared by an answered card's decision_response entry
+// and the compatibility interjection SubmitDecision queues for the live session.
+func decisionInterjectionID(cardID string) string {
+	return "decision:" + strings.TrimSpace(cardID)
+}
+
+// nextTimelineSeqLocked allocates the next node-wide timeline position shared by checkpoints and
+// board conversation entries. Callers must already hold a.mu.
+func (a *NodeActor) nextTimelineSeqLocked(state *persistedNodeState) uint64 {
+	if state.NextTimelineSeq == 0 {
+		state.NextTimelineSeq = highestTimelineSeq(state) + 1
+	}
+	seq := state.NextTimelineSeq
+	state.NextTimelineSeq++
+	return seq
+}
+
+// latestCompletedCheckpointSeq reports the newest completed checkpoint Seq, or 0 when none exists.
+func latestCompletedCheckpointSeq(state *persistedNodeState) uint64 {
+	var latest uint64
+	for i := range state.Checkpoints {
+		rec := state.Checkpoints[i]
+		if rec.Status == checkpoint.StatusComplete && rec.Seq > latest {
+			latest = rec.Seq
+		}
+	}
+	return latest
+}
+
+// conversationIdentityTag delimits the queue identity a mirrored timeline entry stands for. It is
+// carried inside ConversationEntry.ID because the entry itself (internal/session) is a frozen
+// contract: text is not an identity, so a drained FIFO record is consumed only when an entry
+// on the timeline was written *for that record*, never because some entry happens to read alike.
+const conversationIdentityTag = "#int="
+
+// conversationEntryIdentity returns the queue identity a timeline entry mirrors, if any.
+func conversationEntryIdentity(entry session.ConversationEntry) (string, bool) {
+	idx := strings.Index(entry.ID, conversationIdentityTag)
+	if idx < 0 {
+		return "", false
+	}
+	identity := strings.TrimSpace(entry.ID[idx+len(conversationIdentityTag):])
+	return identity, identity != ""
+}
+
+// appendConversationEntryLocked appends one board conversation entry on the timeline. Only a
+// human_message increments the unreplied counter; host-generated instructions pass counted=false.
+func (a *NodeActor) appendConversationEntryLocked(state *persistedNodeState, kind session.ConversationKind, text string, counted bool, now time.Time) *session.ConversationEntry {
+	return a.appendConversationEntryWithIdentityLocked(state, kind, text, "", counted, now)
+}
+
+// appendConversationEntryWithIdentityLocked is appendConversationEntryLocked for an entry that
+// mirrors a queued human input: identity names the FIFO record this entry stands for, so the
+// bootstrap can tell "already on the timeline" apart from "same words, different message".
+func (a *NodeActor) appendConversationEntryWithIdentityLocked(state *persistedNodeState, kind session.ConversationKind, text, identity string, counted bool, now time.Time) *session.ConversationEntry {
+	seq := a.nextTimelineSeqLocked(state)
+	entry := session.ConversationEntry{
+		ID:            conversationEntryID(seq, identity),
+		TimelineSeq:   seq,
+		Epoch:         state.CurrentEpoch,
+		CheckpointSeq: latestCompletedCheckpointSeq(state),
+		Kind:          kind,
+		Text:          strings.TrimSpace(text),
+		CreatedAt:     now,
+	}
+	state.Conversation = append(state.Conversation, entry)
+	if counted && kind == session.ConversationKindHumanMessage {
+		state.PendingUnrepliedHumanCount++
+	}
+	return &state.Conversation[len(state.Conversation)-1]
+}
+
+// appendDecisionRequestEntryLocked mirrors a freshly created DecisionCard onto the timeline.
+func (a *NodeActor) appendDecisionRequestEntryLocked(state *persistedNodeState, card DecisionCard, now time.Time) *session.ConversationEntry {
+	entry := a.appendConversationEntryLocked(state, session.ConversationKindDecisionRequest, card.Question, false, now)
+	entry.CardID = card.CardID
+	entry.DecisionKind = string(card.Kind)
+	entry.Question = card.Question
+	entry.Context = card.Context
+	entry.Options = slices.Clone(card.Options)
+	entry.Recommended = card.Recommended
+	entry.WaitForConfirmation = isTrapDecisionKind(card.Kind)
+	if strings.TrimSpace(entry.Text) == "" {
+		entry.Text = card.PauseReason
+	}
+	return entry
+}
+
+// appendDecisionResponseEntryLocked records an answered card as a decision_response entry.
+func (a *NodeActor) appendDecisionResponseEntryLocked(state *persistedNodeState, card DecisionCard, now time.Time) *session.ConversationEntry {
+	text := card.AnswerText
+	if strings.TrimSpace(text) == "" {
+		text = card.SelectedOption
+	}
+	// The card answer is also queued for the live session as a compatibility interjection keyed on
+	// decisionInterjectionID; tagging the entry with that key keeps the answer from being rendered a
+	// second time when the queue is replayed at bootstrap.
+	entry := a.appendConversationEntryWithIdentityLocked(
+		state, session.ConversationKindDecisionResponse, text, decisionInterjectionID(card.CardID), false, now,
+	)
+	entry.CardID = card.CardID
+	entry.DecisionKind = string(card.Kind)
+	entry.Question = card.Question
+	entry.SelectedOption = card.SelectedOption
+	return entry
+}
+
+// isTrapDecisionKind reports whether a card kind must be resolved through SubmitDecision only.
+func isTrapDecisionKind(kind DecisionCardKind) bool {
+	return kind == DecisionKindTrapHuman || kind == DecisionKindTrapPRClosed
+}
+
+// pendingTrapCardLocked returns the still-PENDING trap card of this node, if any.
+func pendingTrapCardLocked(state *persistedNodeState) *DecisionCard {
+	for i := range state.DecisionCards {
+		card := &state.DecisionCards[i]
+		if card.Status == DecisionStatusPending && isTrapDecisionKind(card.Kind) {
+			return card
+		}
+	}
+	return nil
+}
+
+// latestAgentReplyLocked returns the newest non-archived agent reply text.
+func latestAgentReplyLocked(state *persistedNodeState) string {
+	for i := len(state.Conversation) - 1; i >= 0; i-- {
+		entry := state.Conversation[i]
+		if entry.Kind == session.ConversationKindAgentReply && !entry.Archived {
+			return entry.Text
+		}
+	}
+	return ""
+}
+
+// archiveConversationLocked marks every existing entry archived so the replay hides it without
+// rewriting the append-only history.
+func archiveConversationLocked(state *persistedNodeState) {
+	for i := range state.Conversation {
+		state.Conversation[i].Archived = true
 	}
 }
 
@@ -3188,6 +3660,9 @@ type ClientStub struct {
 	RecordAfterSteps         func(context.Context, *RecordAfterStepsReq) (*RecordAfterStepsResp, error)
 	RaiseTrapDecision        func(context.Context, *RaiseTrapDecisionReq) (*RaiseTrapDecisionResp, error)
 	MintScopedBlobURL        func(context.Context, *MintScopedBlobURLReq) (*MintScopedBlobURLResp, error)
+	ListConversation         func(context.Context, *ListConversationReq) (*ListConversationResp, error)
+	PostBoardMessage         func(context.Context, *PostBoardMessageReq) (*PostBoardMessageResp, error)
+	BootstrapSessionContext  func(context.Context, *BootstrapSessionContextReq) (*BootstrapSessionContextResp, error)
 }
 
 // Type implements actor.Client.

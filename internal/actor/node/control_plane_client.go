@@ -290,6 +290,86 @@ func (c *RemoteNodeControlPlane) MintScopedBlobURL(ctx context.Context, req Mint
 	}, nil
 }
 
+// ListConversation reads the append-only board conversation after an exclusive TimelineSeq cursor.
+func (c *RemoteNodeControlPlane) ListConversation(ctx context.Context, afterSeq uint64) ([]session.ConversationEntry, int, error) {
+	if err := checkCtx(ctx); err != nil {
+		return nil, 0, err
+	}
+	resp, err := c.stub.ListConversation(ensureCtx(ctx), &ListConversationReq{AfterSeq: afterSeq})
+	if err != nil {
+		return nil, 0, err
+	}
+	if resp == nil {
+		return nil, 0, errors.New("node: nil actor response")
+	}
+	if resp.ErrorCode != "" {
+		return nil, 0, mapErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	}
+	return resp.Entries, resp.PendingUnrepliedHumanCount, nil
+}
+
+// PostBoardMessage appends a human board message and surfaces the actor's wake decision. A stale
+// epoch is mapped to checkpoint.ErrStaleEpoch so the caller can rebootstrap instead of retrying.
+func (c *RemoteNodeControlPlane) PostBoardMessage(ctx context.Context, text string) (runner.BoardPostResult, error) {
+	if err := checkCtx(ctx); err != nil {
+		return runner.BoardPostResult{}, err
+	}
+	resp, err := c.stub.PostBoardMessage(ensureCtx(ctx), &PostBoardMessageReq{Epoch: c.epoch, Text: text})
+	if err != nil {
+		return runner.BoardPostResult{}, err
+	}
+	if resp == nil {
+		return runner.BoardPostResult{}, errors.New("node: nil actor response")
+	}
+	result := runner.BoardPostResult{
+		Seq:          resp.Seq,
+		CurrentEpoch: resp.CurrentEpoch,
+		Reply:        resp.Reply,
+	}
+	if resp.StaleEpoch || resp.ErrorCode == errCodeStaleEpoch {
+		return result, checkpoint.ErrStaleEpoch
+	}
+	if resp.ErrorCode != "" {
+		return result, mapErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	}
+	if !resp.OK {
+		return result, errors.New("node: post board message rejected")
+	}
+	return result, nil
+}
+
+// BootstrapSessionContext fetches checkpoints, conversation and the drained pending
+// interjections in one fenced call, guaranteeing single delivery of human messages.
+func (c *RemoteNodeControlPlane) BootstrapSessionContext(ctx context.Context, epoch uint64) (runner.SessionBootstrap, error) {
+	if err := checkCtx(ctx); err != nil {
+		return runner.SessionBootstrap{}, err
+	}
+	// The epoch is passed through verbatim: the actor fences the drain, so silently substituting a
+	// guessed epoch would let a caller with no epoch drain another epoch's queue.
+	resp, err := c.stub.BootstrapSessionContext(ensureCtx(ctx), &BootstrapSessionContextReq{Epoch: epoch})
+	if err != nil {
+		return runner.SessionBootstrap{}, err
+	}
+	if resp == nil {
+		return runner.SessionBootstrap{}, errors.New("node: nil actor response")
+	}
+	if resp.StaleEpoch {
+		return runner.SessionBootstrap{}, checkpoint.ErrStaleEpoch
+	}
+	if !resp.OK {
+		return runner.SessionBootstrap{}, errors.New("node: bootstrap session context rejected")
+	}
+	return runner.SessionBootstrap{
+		CurrentEpoch:          resp.CurrentEpoch,
+		Checkpoints:           cloneCheckpointRecords(resp.Checkpoints),
+		Conversation:          resp.Conversation,
+		UnrepliedHumanCount:   resp.UnrepliedHumanCount,
+		RestoredCheckpointSeq: resp.RestoredCheckpointSeq,
+		NextTimelineSeq:       resp.NextTimelineSeq,
+		PendingInterjections:  resp.PendingInterjections,
+	}, nil
+}
+
 func decodeFencedResp(resp *EpochFencedResp) error {
 	if resp == nil {
 		return errors.New("node: nil actor response")

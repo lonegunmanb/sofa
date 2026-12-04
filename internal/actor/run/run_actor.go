@@ -2845,8 +2845,19 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		switch notice.Status {
 		case node.StatusQueuedSlot, node.StatusRunning:
 			rec.Status = notice.Status
-			if st.Status == RunStatusWaitingHuman && !hasWaitingHuman(&st) {
+			if notice.Status == node.StatusRunning {
+				rec.ErrorMessage = ""
+			}
+			switch {
+			case st.Status == RunStatusWaitingHuman && !hasWaitingHuman(&st):
 				st.Status = RunStatusRunning
+			case st.Status == RunStatusFailed && !st.ManualPaused:
+				// A targeted wake re-opens ONLY the notified node. Siblings that stayed FAILED keep
+				// their own status and error message; the Run just becomes schedulable again.
+				st.Status = RunStatusRunning
+				st.ErrorMessage = ""
+				rec.ErrorMessage = ""
+				shouldReconcile = true
 			}
 
 		case node.StatusWaitingHuman:
@@ -3941,10 +3952,19 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		_, _ = a.opts.MergeController.CancelByRun(ctx, cm.repoURL, cm.targetBranch, cm.req)
 	}
 	for _, addr := range resetNodes {
+		// Reason and ClearConversation are operator intents aimed at the requested node only; a
+		// cascaded sibling must never inherit them or the same divider would be recorded N times.
+		reason := ""
+		clearConversation := false
+		if addr == targetAddr {
+			reason = req.Reason
+			clearConversation = req.ClearConversation
+		}
 		resp, rErr := a.opts.NodeController.ResetForRerun(ctx, st.RunID, addr, &node.ResetForRerunReq{
 			ClearBaseSHA:       addr != targetAddr || forceClearBase[addr],
 			ClearInterjections: true,
-			Reason:             req.Reason,
+			ClearConversation:  clearConversation,
+			Reason:             reason,
 		})
 		if rErr == nil && resp != nil {
 			a.updateNodeEpochFromRPC(ctx, addr, resp.Epoch, node.StatusPending)
@@ -3963,6 +3983,209 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 		Accepted:  true,
 		RunStatus: recResp.Status,
 	}, nil
+}
+
+// WakeFailedNode re-opens one FAILED node without touching its failed siblings. The wake is
+// non-destructive and epoch-fenced: the node keeps its checkpoint history and QC ledger, opens a
+// fresh epoch through the same human-wake path as a board message, and the Run only returns to
+// RUNNING once that node-side wake has been accepted. A manually paused Run stays paused, because
+// the pause is the operator's strongest statement and a node event must never override it.
+func (a *RunActor) WakeFailedNode(ctx context.Context, req *WakeFailedNodeReq) (*WakeFailedNodeResp, error) {
+	if req == nil {
+		return &WakeFailedNodeResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "wake request is nil"}, nil
+	}
+	addr := strings.TrimSpace(req.NodeAddr)
+	if req.ClearConversation {
+		// Clearing the board is a destructive rerun, not a failed-node recovery: routing it here would
+		// silently discard the conversation that explains why the node failed.
+		return &WakeFailedNodeResp{
+			Accepted:     false,
+			ErrorCode:    ErrCodeInvalidInput,
+			ErrorMessage: "a failed-node wake never clears the conversation; use RerunNode with clear_conversation to start over",
+		}, nil
+	}
+
+	a.mu.Lock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	if !exists {
+		a.mu.Unlock()
+		return &WakeFailedNodeResp{Accepted: false, RunStatus: RunStatusFailed, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	rec, ok := st.Nodes[addr]
+	if !ok {
+		a.mu.Unlock()
+		return &WakeFailedNodeResp{Accepted: false, RunStatus: st.Status, ErrorCode: ErrCodeNotFound, ErrorMessage: "node not found"}, nil
+	}
+	if req.Epoch != 0 && req.Epoch != rec.CurrentEpoch {
+		resp := &WakeFailedNodeResp{
+			Accepted:     false,
+			StaleEpoch:   true,
+			RunStatus:    st.Status,
+			NodeStatus:   rec.Status,
+			Epoch:        rec.CurrentEpoch,
+			ErrorCode:    ErrCodeStaleEpoch,
+			ErrorMessage: "stale node epoch",
+		}
+		a.mu.Unlock()
+		return resp, nil
+	}
+	if st.ManualPaused {
+		resp := &WakeFailedNodeResp{
+			Accepted:     false,
+			RunStatus:    st.Status,
+			NodeStatus:   rec.Status,
+			Epoch:        rec.CurrentEpoch,
+			ErrorCode:    ErrCodeInvalidState,
+			ErrorMessage: "run is manually paused; resume it before waking a failed node",
+		}
+		a.mu.Unlock()
+		return resp, nil
+	}
+	if rec.Status != node.StatusFailed {
+		resp := &WakeFailedNodeResp{
+			Accepted:     false,
+			RunStatus:    st.Status,
+			NodeStatus:   rec.Status,
+			Epoch:        rec.CurrentEpoch,
+			ErrorCode:    ErrCodeInvalidState,
+			ErrorMessage: fmt.Sprintf("node %s is %s, only FAILED nodes can be woken", addr, rec.Status),
+		}
+		a.mu.Unlock()
+		return resp, nil
+	}
+	runID := st.RunID
+	priorStatus := st.Status
+	a.mu.Unlock()
+
+	// The node-side wake comes first and is the only mutation until it is accepted: EnqueueInterjection
+	// records the operator reason on the board and lets the node open a fresh epoch without clearing
+	// checkpoints or the QC ledger. RunPaused carries an operator pause the Run cannot see (a node-level
+	// pause), so the actor records the message instead of dispatching it.
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = fmt.Sprintf("Operator woke failed node %s for a fresh attempt.", addr)
+	}
+	enq, enqErr := a.opts.NodeController.EnqueueInterjection(ctx, runID, addr, &node.EnqueueInterjectionReq{
+		Message:   reason,
+		RunPaused: st.ManualPaused,
+	})
+	if enqErr != nil {
+		return &WakeFailedNodeResp{
+			Accepted:     false,
+			RunStatus:    priorStatus,
+			NodeStatus:   rec.Status,
+			Epoch:        rec.CurrentEpoch,
+			ErrorCode:    ErrCodeInvalidState,
+			ErrorMessage: enqErr.Error(),
+		}, nil
+	}
+	// A rejected or record-only wake leaves the node in its old epoch. Publishing RUNNING anyway would
+	// claim a recovery that never happened, so the transition is refused unless the node moved.
+	if enq == nil || enq.Epoch <= rec.CurrentEpoch {
+		return &WakeFailedNodeResp{
+			Accepted:   false,
+			RunStatus:  priorStatus,
+			NodeStatus: rec.Status,
+			Epoch:      rec.CurrentEpoch,
+			ErrorCode:  ErrCodeInvalidState,
+			ErrorMessage: fmt.Sprintf(
+				"node %s stayed in epoch %d; the wake was recorded but the node was not resumed", addr, rec.CurrentEpoch),
+		}, nil
+	}
+	wokenEpoch := enq.Epoch
+
+	// EnqueueInterjection delivers the node's queued notifications and dispatches synchronously, so an
+	// authoritative RUNNING — or a fresh FAILED from a turn that failed immediately — can already have
+	// reached the Run for this epoch. The synthetic QUEUED_SLOT below only covers a wake that produced
+	// no notification of its own; publishing it over an authoritative status would regress the read
+	// model to QUEUED_SLOT or silently re-open a node that just failed again.
+	if !a.nodeMirrorMovedSince(ctx, addr, rec.CurrentEpoch, rec.Status) {
+		// The Run transition runs through the one node-event implementation, so the wake can never
+		// drift from the worker-driven path (manual pause, targeted revival, reconcile scheduling).
+		evt, evtErr := a.OnNodeEvent(ctx, &node.NodeEventNotification{
+			RunID:      runID,
+			NodeAddr:   addr,
+			Epoch:      wokenEpoch,
+			Status:     node.StatusQueuedSlot,
+			OccurredAt: time.Now().UTC(),
+		})
+		if evtErr != nil {
+			return nil, evtErr
+		}
+		if evt == nil || !evt.Accepted {
+			code := ErrCodeInvalidState
+			if evt != nil && evt.ErrorCode != "" {
+				code = evt.ErrorCode
+			}
+			return &WakeFailedNodeResp{
+				Accepted:     false,
+				StaleEpoch:   evt != nil && evt.StaleEpoch,
+				RunStatus:    priorStatus,
+				NodeStatus:   rec.Status,
+				Epoch:        wokenEpoch,
+				ErrorCode:    code,
+				ErrorMessage: "the node-event transition rejected the wake",
+			}, nil
+		}
+
+		// An already-RUNNING Run keeps its status, so the shared transition does not schedule the
+		// recovered node on its own; the retry still has to be dispatched.
+		if evt.RunStatus == priorStatus {
+			if a.opts.ReminderScheduler != nil && a.ID() != "" {
+				_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
+			}
+			if _, recErr := a.Reconcile(ctx, &ReconcileReq{Reason: "wake_failed:" + addr}); recErr != nil {
+				return nil, recErr
+			}
+		}
+	}
+
+	a.mu.Lock()
+	runStatus := st.Status
+	nodeStatus := node.StatusQueuedSlot
+	if latestState, ok, loadErr := a.loadStateLocked(ctx); loadErr == nil && ok {
+		runStatus = latestState.Status
+		if latest, ok := latestState.Nodes[addr]; ok {
+			nodeStatus = latest.Status
+		}
+	}
+	a.mu.Unlock()
+
+	return &WakeFailedNodeResp{
+		Accepted:   true,
+		RunStatus:  runStatus,
+		NodeStatus: nodeStatus,
+		Epoch:      wokenEpoch,
+	}, nil
+}
+
+// nodeMirrorMovedSince reports whether the Run already mirrors a state other than the pre-wake
+// (epoch, status) pair for the node, i.e. an authoritative node notification superseded the wake.
+func (a *RunActor) nodeMirrorMovedSince(ctx context.Context, addr string, epoch uint64, status node.NodeStatus) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	latestState, ok, err := a.loadStateLocked(ctx)
+	if err != nil || !ok {
+		return false
+	}
+	latest, ok := latestState.Nodes[addr]
+	if !ok {
+		return true
+	}
+	return latest.CurrentEpoch != epoch || latest.Status != status
+}
+
+// NotifyNodeEvent applies one NodeEventNotification through the same targeted state machine as
+// OnNodeEvent, so an explicit wake can never diverge from the worker-driven event path.
+func (a *RunActor) NotifyNodeEvent(ctx context.Context, req *NotifyNodeEventReq) (*OnNodeEventResp, error) {
+	if req == nil || req.Notification == nil {
+		return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "notification is nil"}, nil
+	}
+	return a.OnNodeEvent(ctx, req.Notification)
 }
 
 // DeleteRun fences active execution and destroys all non-preserved managed branches,

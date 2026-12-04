@@ -3785,6 +3785,18 @@ func TestWorkerDaemon_GlobalBlobStoreStillUsedWithoutPresignedURLs(t *testing.T)
 // constructed without a live Dapr actor client.
 type stubNodeControlPlane struct{}
 
+func (stubNodeControlPlane) BootstrapSessionContext(context.Context, uint64) (runner.SessionBootstrap, error) {
+	return runner.SessionBootstrap{}, nil
+}
+
+func (stubNodeControlPlane) PostBoardMessage(context.Context, string) (runner.BoardPostResult, error) {
+	return runner.BoardPostResult{}, nil
+}
+
+func (stubNodeControlPlane) ListConversation(context.Context, uint64) ([]session.ConversationEntry, int, error) {
+	return nil, 0, nil
+}
+
 func (stubNodeControlPlane) RegisterCheckpointBranch(context.Context, uint64, string, string, string) error {
 	return nil
 }

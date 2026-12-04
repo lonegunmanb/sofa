@@ -27,7 +27,11 @@ var (
 
 // CheckpointRecord stores metadata and structured diary context for a single two-phase checkpoint.
 type CheckpointRecord struct {
-	Seq               uint64             `json:"seq"`
+	Seq uint64 `json:"seq"`
+	// TimelineSeq is a node-wide monotonic position shared by checkpoints and node board
+	// conversation entries, so a replayed timeline is strictly ordered. It is unrelated to Seq,
+	// which stays the 1-based per-node checkpoint ordinal.
+	TimelineSeq       uint64             `json:"timeline_seq,omitempty"`
 	Epoch             uint64             `json:"epoch"`
 	Branch            string             `json:"branch"`
 	InitialSHA        string             `json:"initial_sha"`
