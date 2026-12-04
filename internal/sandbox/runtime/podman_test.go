@@ -185,8 +185,31 @@ func TestBuildRunArgsMatrixAndGuards(t *testing.T) {
 	// Verify base flags & zero secret env vars.
 	assert.Equal(t, "run", args[0])
 	assert.Contains(t, args, "--rm")
-	assert.Contains(t, args, "--init")
+	// Detached containers run the keeper script as PID 1, so --init must be omitted.
+	assert.NotContains(t, args, "--init", "detached container must not insert catatonit at PID 1")
 	assert.Contains(t, args, "-d")
+
+	// Foreground sessions keep --init for zombie reaping.
+	fgArgs, fgErr := runtime.BuildRunArgs(runtime.SessionMountLayout{
+		Sandbox:          cfg,
+		HostOS:           "windows",
+		ForAgentSession:  true,
+		Entrypoint:       "/.sofa/harness/sofa-harness-copilot",
+		WorkingDir:       ".",
+		Args:             []string{"--stdio"},
+		HostWorkspaceDir: ws,
+		WritablePaths:    []string{"docs/spec.md", "internal/**"},
+		BundleDir:        bundleDir,
+		SkillsDir:        skillsDir,
+		ImportsDir:       importsDir,
+		ArtifactsDir:     artifactsDir,
+		ToolsDir:         toolsDir,
+		HarnessDir:       harnessDir,
+		SessionStoreDir:  sessionStoreDir,
+		PluginSocketDir:  pluginSockDir,
+	})
+	require.NoError(t, fgErr)
+	assert.Contains(t, fgArgs, "--init", "foreground sessions must keep --init")
 
 	envVars := collectFlagValues(args, "-e")
 	assert.Equal(t, []string{
