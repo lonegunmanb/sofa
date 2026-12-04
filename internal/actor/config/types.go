@@ -158,7 +158,10 @@ type ResolveForNodeReq struct {
 }
 
 // ResolveForNodeResp returns plaintext values strictly scoped to the requested Keys.
+// SecretKeys names the resolved keys that are flagged IsSecret in at least one scope, so the
+// worker can scrub those values from logs and reports without guessing from key names.
 type ResolveForNodeResp struct {
 	Values      map[string]string `json:"values"`
 	MissingKeys []string          `json:"missing_keys,omitempty"`
+	SecretKeys  []string          `json:"secret_keys,omitempty"`
 }

@@ -12,6 +12,7 @@ import (
 	"unicode"
 
 	"github.com/lonegunmanb/golden"
+	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	"github.com/zclconf/go-cty/cty"
 )
 
@@ -34,9 +35,35 @@ type MountSpec struct {
 	ReadOnly bool
 }
 
+// ConstraintSpec is one hard scheduling predicate over a node or device attribute.
+type ConstraintSpec struct {
+	Attribute string `json:"attribute"`
+	Operator  string `json:"operator,omitempty"`
+	Value     string `json:"value,omitempty"`
+}
+
+// AffinitySpec is one weighted soft scheduling preference. Weight is a required
+// non-zero value inside [-100, 100].
+type AffinitySpec struct {
+	Attribute string `json:"attribute"`
+	Operator  string `json:"operator,omitempty"`
+	Value     string `json:"value,omitempty"`
+	Weight    int    `json:"weight"`
+}
+
+// DeviceSpec requests Count identical devices matching the hierarchical device
+// name grammar: "gpu", "<vendor>/gpu" or "<vendor>/gpu/<model>".
+type DeviceSpec struct {
+	Name        string           `json:"name"`
+	Count       int              `json:"count"`
+	Constraints []ConstraintSpec `json:"constraints,omitempty"`
+	Affinities  []AffinitySpec   `json:"affinities,omitempty"`
+}
+
 type ResourcesSpec struct {
-	CPUs   string `json:"cpus"`
-	Memory string `json:"memory"`
+	CPUs    string       `json:"cpus"`
+	Memory  string       `json:"memory"`
+	Devices []DeviceSpec `json:"devices,omitempty"`
 }
 
 // ContainerNestingSpec is the resolved nested container engine contract for a
@@ -56,6 +83,8 @@ type SandboxConfig struct {
 	Image            string
 	Network          string
 	Mounts           []MountSpec
+	Constraints      []ConstraintSpec `json:"constraints,omitempty"`
+	Affinities       []AffinitySpec   `json:"affinities,omitempty"`
 	Resources        *ResourcesSpec
 	ContainerNesting *ContainerNestingSpec `json:"ContainerNesting,omitempty"`
 }
@@ -74,13 +103,10 @@ func (c SandboxConfig) Validate() error {
 		if len(c.Mounts) > 0 {
 			return fmt.Errorf("sandbox with runtime %q must not declare mount blocks", c.Runtime)
 		}
-		if c.Resources != nil {
-			return fmt.Errorf("sandbox with runtime %q must not declare resources", c.Runtime)
-		}
 		if c.Network != "host" {
 			return fmt.Errorf("sandbox with runtime %q only supports network = %q", c.Runtime, "host")
 		}
-		return nil
+		return c.validateScheduling()
 	case "podman", "docker", "nerdctl", "kirk":
 	default:
 		return fmt.Errorf("sandbox runtime must be podman, docker, nerdctl, kirk, or host")
@@ -120,7 +146,180 @@ func (c SandboxConfig) Validate() error {
 			return fmt.Errorf("sandbox mount %q must set read_only = true", target)
 		}
 	}
-	return validateResources(c.Resources)
+	return c.validateScheduling()
+}
+
+// validateScheduling is the single source of truth for resources plus the
+// constraint/affinity/device contract. Container and host sandboxes share it.
+func (c SandboxConfig) validateScheduling() error {
+	if err := validateResources(c.Resources); err != nil {
+		return err
+	}
+	for _, constraint := range c.Constraints {
+		if err := validateConstraintSpec("constraint", "node", constraint); err != nil {
+			return err
+		}
+	}
+	for _, affinity := range c.Affinities {
+		if err := validateAffinitySpec("affinity", "node", affinity); err != nil {
+			return err
+		}
+	}
+	if c.Resources == nil {
+		return nil
+	}
+	return validateDeviceSpecs(c.Runtime, c.Resources.Devices)
+}
+
+// Scheduling attribute allowlists. Node constraints may additionally use any
+// "meta.<key>" attribute with a non-empty key.
+var (
+	nodeConstraintAttributes = map[string]struct{}{
+		"os":           {},
+		"arch":         {},
+		"hostname":     {},
+		"cpu.model":    {},
+		"cpu.cores":    {},
+		"memory.total": {},
+		"runtime":      {},
+	}
+	deviceConstraintAttributes = map[string]struct{}{
+		"vendor": {},
+		"type":   {},
+		"model":  {},
+		"memory": {},
+		"is_mig": {},
+	}
+)
+
+func schedulingAttributes(domain string) map[string]struct{} {
+	if domain == "device" {
+		return deviceConstraintAttributes
+	}
+	return nodeConstraintAttributes
+}
+
+// validateConstraintAttribute enforces the non-empty/no-interpolation/no-whitespace
+// rules plus the frozen per-domain attribute allowlist.
+func validateConstraintAttribute(kind, domain, attribute string) error {
+	if attribute == "" {
+		return fmt.Errorf("sandbox %s attribute must not be empty", kind)
+	}
+	if strings.Contains(attribute, "${") {
+		return fmt.Errorf("sandbox %s attribute %q must not use ${...} interpolation; write the bare attribute name", kind, attribute)
+	}
+	if strings.IndexFunc(attribute, unicode.IsSpace) >= 0 {
+		return fmt.Errorf("sandbox %s attribute %q must not contain whitespace", kind, attribute)
+	}
+	if _, ok := schedulingAttributes(domain)[attribute]; ok {
+		return nil
+	}
+	if domain != "device" && strings.HasPrefix(attribute, "meta.") && strings.TrimPrefix(attribute, "meta.") != "" {
+		return nil
+	}
+	return fmt.Errorf("sandbox %s attribute %q is not a supported %s attribute", kind, attribute, domain)
+}
+
+// normalizeSchedulingOperator returns the effective operator, defaulting to "=".
+func normalizeSchedulingOperator(operator string) string {
+	if strings.TrimSpace(operator) == "" {
+		return "="
+	}
+	return operator
+}
+
+func validateConstraintSpec(kind, domain string, spec ConstraintSpec) error {
+	if err := validateConstraintAttribute(kind, domain, spec.Attribute); err != nil {
+		return err
+	}
+	operator := normalizeSchedulingOperator(spec.Operator)
+	switch operator {
+	case "is_set", "is_not_set":
+		if strings.TrimSpace(spec.Value) != "" {
+			return fmt.Errorf("sandbox %s operator %q does not take a value", kind, operator)
+		}
+	default:
+		if strings.TrimSpace(spec.Value) == "" {
+			return fmt.Errorf("sandbox %s operator %q requires a value", kind, operator)
+		}
+	}
+	// Delegate operator syntax plus regexp/version compilation to wontonsched so
+	// the scheduler and the plan validator can never disagree.
+	constraint := wontonsched.Constraint{LTarget: spec.Attribute, Operand: operator, RTarget: spec.Value}
+	if err := constraint.Validate(); err != nil {
+		return fmt.Errorf("sandbox %s: %w", kind, err)
+	}
+	return nil
+}
+
+func validateAffinitySpec(kind, domain string, spec AffinitySpec) error {
+	constraint := ConstraintSpec{Attribute: spec.Attribute, Operator: spec.Operator, Value: spec.Value}
+	if err := validateConstraintSpec(kind, domain, constraint); err != nil {
+		return err
+	}
+	if spec.Weight == 0 {
+		return fmt.Errorf("sandbox affinity weight must not be zero")
+	}
+	if spec.Weight < -100 || spec.Weight > 100 {
+		return fmt.Errorf("sandbox affinity weight %d must be within [-100, 100]", spec.Weight)
+	}
+	return nil
+}
+
+// validateDeviceName enforces the hierarchical device grammar documented by
+// wontonsched: "gpu", "<vendor>/gpu" or "<vendor>/gpu/<model>".
+func validateDeviceName(name string) error {
+	malformed := fmt.Errorf("sandbox resources device name %q must be \"gpu\", \"<vendor>/gpu\", or \"<vendor>/gpu/<model>\"", name)
+	parts := strings.Split(name, "/")
+	if len(parts) < 1 || len(parts) > 3 {
+		return malformed
+	}
+	for _, part := range parts {
+		if strings.TrimSpace(part) == "" {
+			return malformed
+		}
+	}
+	typ := parts[0]
+	if len(parts) > 1 {
+		typ = parts[1]
+	}
+	if typ != "gpu" {
+		return fmt.Errorf("sandbox resources device %q must use device type %q", name, "gpu")
+	}
+	return nil
+}
+
+func validateDeviceSpecs(runtimeName string, devices []DeviceSpec) error {
+	if len(devices) == 0 {
+		return nil
+	}
+	if runtimeName == "kirk" {
+		return fmt.Errorf("sandbox runtime %q does not support resources.device blocks", runtimeName)
+	}
+	seen := make(map[string]struct{}, len(devices))
+	for _, device := range devices {
+		if err := validateDeviceName(device.Name); err != nil {
+			return err
+		}
+		if _, exists := seen[device.Name]; exists {
+			return fmt.Errorf("sandbox resources device %q is duplicated", device.Name)
+		}
+		seen[device.Name] = struct{}{}
+		if device.Count < 1 {
+			return fmt.Errorf("sandbox resources device %q count must be at least 1", device.Name)
+		}
+		for _, constraint := range device.Constraints {
+			if err := validateConstraintSpec("constraint", "device", constraint); err != nil {
+				return err
+			}
+		}
+		for _, affinity := range device.Affinities {
+			if err := validateAffinitySpec("affinity", "device", affinity); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // validateResources applies the frozen CPUs/Memory checks. Outer sandbox
@@ -151,6 +350,10 @@ func (c SandboxConfig) validateContainerNesting() error {
 		return fmt.Errorf("sandbox container_nesting is only supported with runtime podman, docker, or nerdctl (got %q)", c.Runtime)
 	}
 	nesting := c.ContainerNesting
+	// Nested engine resources only carry the sidecar CPU/memory quota.
+	if nesting.Resources != nil && len(nesting.Resources.Devices) > 0 {
+		return fmt.Errorf("sandbox container_nesting resources must not declare device blocks")
+	}
 	switch nesting.Runtime {
 	case "podman", "docker":
 	default:
@@ -196,8 +399,34 @@ type MountBlock struct {
 }
 
 type ResourcesBlock struct {
-	CPUs   string `hcl:"cpus,optional"`
-	Memory string `hcl:"memory,optional"`
+	CPUs         string        `hcl:"cpus,optional"`
+	Memory       string        `hcl:"memory,optional"`
+	DeviceBlocks []DeviceBlock `hcl:"device,block"`
+}
+
+// ConstraintBlock decodes one `constraint {}` block.
+type ConstraintBlock struct {
+	Attribute string  `hcl:"attribute"`
+	Operator  *string `hcl:"operator,optional"`
+	Value     *string `hcl:"value,optional"`
+}
+
+// AffinityBlock decodes one `affinity {}` block.
+type AffinityBlock struct {
+	Attribute string  `hcl:"attribute"`
+	Operator  *string `hcl:"operator,optional"`
+	Value     *string `hcl:"value,optional"`
+	Weight    int     `hcl:"weight"`
+}
+
+// DeviceBlock decodes one labeled `device "<name>"` block. `dynamic "device"` is
+// intentionally unsupported: golden expands dynamic blocks without the label,
+// which would lose the device name.
+type DeviceBlock struct {
+	Name             string            `hcl:",label"`
+	Count            *int              `hcl:"count,optional"`
+	ConstraintBlocks []ConstraintBlock `hcl:"constraint,block"`
+	AffinityBlocks   []AffinityBlock   `hcl:"affinity,block"`
 }
 
 type ContainerNestingBlock struct {
@@ -211,14 +440,16 @@ type ContainerNestingBlock struct {
 
 type SandboxBlock struct {
 	*golden.BaseBlock
-	Runtime        string                  `hcl:"runtime"`
-	Image          *string                 `hcl:"image,optional"`
-	Network        *string                 `hcl:"network,optional"`
-	MountBlocks    []MountBlock            `hcl:"mount,block"`
-	ResourceBlocks []ResourcesBlock        `hcl:"resources,block"`
-	NestingBlocks  []ContainerNestingBlock `hcl:"container_nesting,block"`
-	planned        cty.Value
-	plannedConfig  *SandboxConfig
+	Runtime          string                  `hcl:"runtime"`
+	Image            *string                 `hcl:"image,optional"`
+	Network          *string                 `hcl:"network,optional"`
+	MountBlocks      []MountBlock            `hcl:"mount,block"`
+	ConstraintBlocks []ConstraintBlock       `hcl:"constraint,block"`
+	AffinityBlocks   []AffinityBlock         `hcl:"affinity,block"`
+	ResourceBlocks   []ResourcesBlock        `hcl:"resources,block"`
+	NestingBlocks    []ContainerNestingBlock `hcl:"container_nesting,block"`
+	planned          cty.Value
+	plannedConfig    *SandboxConfig
 }
 
 func (b *SandboxBlock) Type() string            { return "" }
@@ -300,12 +531,98 @@ func containerNestingSpec(b *SandboxBlock) (*ContainerNestingSpec, error) {
 		spec.RegistryMirror = *nesting.RegistryMirror
 	}
 	if len(nesting.ResourceBlocks) == 1 {
+		if len(nesting.ResourceBlocks[0].DeviceBlocks) > 0 {
+			return nil, fmt.Errorf("sandbox container_nesting resources must not declare device blocks")
+		}
 		spec.Resources = &ResourcesSpec{
 			CPUs:   nesting.ResourceBlocks[0].CPUs,
 			Memory: nesting.ResourceBlocks[0].Memory,
 		}
 	}
 	return spec, nil
+}
+
+// operatorOrDefault resolves an optional operator attribute, defaulting to "=".
+func operatorOrDefault(operator *string) string {
+	if operator == nil {
+		return "="
+	}
+	return normalizeSchedulingOperator(*operator)
+}
+
+func stringOrDefault(value *string) string {
+	if value == nil {
+		return ""
+	}
+	return *value
+}
+
+// constraintSpecs resolves constraint blocks into planned specs. It is the single
+// source of truth shared by ExecuteDuringPlan and SandboxConfig.
+func constraintSpecs(blocks []ConstraintBlock) []ConstraintSpec {
+	if len(blocks) == 0 {
+		return nil
+	}
+	specs := make([]ConstraintSpec, len(blocks))
+	for index, block := range blocks {
+		specs[index] = ConstraintSpec{
+			Attribute: block.Attribute,
+			Operator:  operatorOrDefault(block.Operator),
+			Value:     stringOrDefault(block.Value),
+		}
+	}
+	return specs
+}
+
+func affinitySpecs(blocks []AffinityBlock) []AffinitySpec {
+	if len(blocks) == 0 {
+		return nil
+	}
+	specs := make([]AffinitySpec, len(blocks))
+	for index, block := range blocks {
+		specs[index] = AffinitySpec{
+			Attribute: block.Attribute,
+			Operator:  operatorOrDefault(block.Operator),
+			Value:     stringOrDefault(block.Value),
+			Weight:    block.Weight,
+		}
+	}
+	return specs
+}
+
+// deviceSpecs resolves labeled device blocks into planned specs, defaulting an
+// omitted count to 1 while keeping an explicit `count = 0` so validation rejects it.
+func deviceSpecs(blocks []DeviceBlock) []DeviceSpec {
+	if len(blocks) == 0 {
+		return nil
+	}
+	specs := make([]DeviceSpec, len(blocks))
+	for index, block := range blocks {
+		count := 1
+		if block.Count != nil {
+			count = *block.Count
+		}
+		specs[index] = DeviceSpec{
+			Name:        block.Name,
+			Count:       count,
+			Constraints: constraintSpecs(block.ConstraintBlocks),
+			Affinities:  affinitySpecs(block.AffinityBlocks),
+		}
+	}
+	return specs
+}
+
+// resourcesSpec resolves the single outer resources block for both the planned
+// and unplanned paths.
+func resourcesSpec(blocks []ResourcesBlock) *ResourcesSpec {
+	if len(blocks) != 1 {
+		return nil
+	}
+	return &ResourcesSpec{
+		CPUs:    blocks[0].CPUs,
+		Memory:  blocks[0].Memory,
+		Devices: deviceSpecs(blocks[0].DeviceBlocks),
+	}
 }
 
 func (b *SandboxBlock) ExecuteDuringPlan() error {
@@ -315,9 +632,6 @@ func (b *SandboxBlock) ExecuteDuringPlan() error {
 		}
 		if len(b.MountBlocks) > 0 {
 			return fmt.Errorf("sandbox with runtime %q must not declare mount blocks", b.Runtime)
-		}
-		if len(b.ResourceBlocks) > 0 {
-			return fmt.Errorf("sandbox with runtime %q must not declare resources", b.Runtime)
 		}
 	}
 	if len(b.ResourceBlocks) > 1 {
@@ -336,19 +650,14 @@ func (b *SandboxBlock) ExecuteDuringPlan() error {
 		}
 		mounts[index] = MountSpec{Source: mount.Source, Target: mount.Target, ReadOnly: readOnly}
 	}
-	var resources *ResourcesSpec
-	if len(b.ResourceBlocks) == 1 {
-		resources = &ResourcesSpec{
-			CPUs:   b.ResourceBlocks[0].CPUs,
-			Memory: b.ResourceBlocks[0].Memory,
-		}
-	}
 	config := SandboxConfig{
 		Runtime:          b.Runtime,
 		Image:            b.image(),
 		Network:          network,
 		Mounts:           mounts,
-		Resources:        resources,
+		Constraints:      constraintSpecs(b.ConstraintBlocks),
+		Affinities:       affinitySpecs(b.AffinityBlocks),
+		Resources:        resourcesSpec(b.ResourceBlocks),
 		ContainerNesting: nesting,
 	}
 	if err := config.Validate(); err != nil {
@@ -397,10 +706,6 @@ func (b *SandboxBlock) SandboxConfig() SandboxConfig {
 		}
 		mounts[index] = MountSpec{Source: mount.Source, Target: mount.Target, ReadOnly: readOnly}
 	}
-	var resources *ResourcesSpec
-	if len(b.ResourceBlocks) == 1 {
-		resources = &ResourcesSpec{CPUs: b.ResourceBlocks[0].CPUs, Memory: b.ResourceBlocks[0].Memory}
-	}
 	// SandboxConfig has no error channel; the authoritative rejection path is
 	// ExecuteDuringPlan. An unresolvable nesting block simply yields nil here.
 	nesting, err := containerNestingSpec(b)
@@ -409,7 +714,10 @@ func (b *SandboxBlock) SandboxConfig() SandboxConfig {
 	}
 	return SandboxConfig{
 		Runtime: b.Runtime, Image: b.image(),
-		Network: network, Mounts: mounts, Resources: resources,
+		Network: network, Mounts: mounts,
+		Constraints:      constraintSpecs(b.ConstraintBlocks),
+		Affinities:       affinitySpecs(b.AffinityBlocks),
+		Resources:        resourcesSpec(b.ResourceBlocks),
 		ContainerNesting: nesting,
 	}
 }
@@ -417,9 +725,38 @@ func (b *SandboxBlock) SandboxConfig() SandboxConfig {
 func cloneSandboxConfig(config SandboxConfig) SandboxConfig {
 	result := config
 	result.Mounts = append([]MountSpec{}, config.Mounts...)
+	result.Constraints = cloneConstraintSpecs(config.Constraints)
+	result.Affinities = cloneAffinitySpecs(config.Affinities)
 	result.Resources = cloneResourcesSpec(config.Resources)
 	result.ContainerNesting = cloneContainerNestingSpec(config.ContainerNesting)
 	return result
+}
+
+func cloneConstraintSpecs(specs []ConstraintSpec) []ConstraintSpec {
+	if specs == nil {
+		return nil
+	}
+	return append([]ConstraintSpec{}, specs...)
+}
+
+func cloneAffinitySpecs(specs []AffinitySpec) []AffinitySpec {
+	if specs == nil {
+		return nil
+	}
+	return append([]AffinitySpec{}, specs...)
+}
+
+func cloneDeviceSpecs(specs []DeviceSpec) []DeviceSpec {
+	if specs == nil {
+		return nil
+	}
+	cloned := make([]DeviceSpec, len(specs))
+	for index, spec := range specs {
+		cloned[index] = spec
+		cloned[index].Constraints = cloneConstraintSpecs(spec.Constraints)
+		cloned[index].Affinities = cloneAffinitySpecs(spec.Affinities)
+	}
+	return cloned
 }
 
 func cloneResourcesSpec(resources *ResourcesSpec) *ResourcesSpec {
@@ -427,6 +764,7 @@ func cloneResourcesSpec(resources *ResourcesSpec) *ResourcesSpec {
 		return nil
 	}
 	cloned := *resources
+	cloned.Devices = cloneDeviceSpecs(resources.Devices)
 	return &cloned
 }
 

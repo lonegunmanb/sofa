@@ -337,9 +337,13 @@ func (a *ConfigActor) ResolveForNode(ctx context.Context, req *ResolveForNodeReq
 
 	values := make(map[string]string, len(req.Keys))
 	missingSet := make(map[string]struct{})
+	secretSet := make(map[string]struct{})
 	for _, key := range req.Keys {
 		if val, ok := store.resolveOne(ns, runID, req.RunOverrides, key); ok {
 			values[key] = val
+			if store.isSecretInAnyScope(ns, runID, key) {
+				secretSet[key] = struct{}{}
+			}
 		} else {
 			missingSet[key] = struct{}{}
 		}
@@ -348,6 +352,7 @@ func (a *ConfigActor) ResolveForNode(ctx context.Context, req *ResolveForNodeReq
 	return &ResolveForNodeResp{
 		Values:      values,
 		MissingKeys: sortedKeys(missingSet),
+		SecretKeys:  sortedKeys(secretSet),
 	}, nil
 }
 
@@ -478,6 +483,31 @@ func (s persistedStore) resolveOne(ns, runID string, runOverrides map[string]str
 		return item.Value, true
 	}
 	return "", false
+}
+
+// isSecretInAnyScope reports whether key is flagged IsSecret in any of the Run, Namespace or
+// Global buckets. Any-scope matching is deliberate: a secret stored globally stays a secret even
+// when a higher-precedence scope overrode its value with a non-secret entry, and a value supplied
+// by RunOverrides is still a credential when the same key is flagged anywhere else.
+func (s persistedStore) isSecretInAnyScope(ns, runID, key string) bool {
+	if runID != "" && s.Runs != nil {
+		if bucket, ok := s.Runs[runID]; ok {
+			if item, found := bucket.Items[key]; found && item.IsSecret {
+				return true
+			}
+		}
+	}
+	if s.Namespaces != nil {
+		if bucket, ok := s.Namespaces[ns]; ok {
+			if item, found := bucket.Items[key]; found && item.IsSecret {
+				return true
+			}
+		}
+	}
+	if item, found := s.Global.Items[key]; found && item.IsSecret {
+		return true
+	}
+	return false
 }
 
 func normalizeAndValidateScope(scope Scope, ns, runID string) (Scope, string, string, error) {

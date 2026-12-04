@@ -150,10 +150,11 @@ func (m *memoryStateManager) SaveCount() int {
 }
 
 type fakeConfigResolver struct {
-	mu     sync.Mutex
-	values map[string]string
-	err    error
-	calls  []config.ResolveForNodeReq
+	mu         sync.Mutex
+	values     map[string]string
+	secretKeys []string
+	err        error
+	calls      []config.ResolveForNodeReq
 }
 
 func (f *fakeConfigResolver) ResolveForNode(_ context.Context, req *config.ResolveForNodeReq) (*config.ResolveForNodeResp, error) {
@@ -175,6 +176,7 @@ func (f *fakeConfigResolver) ResolveForNode(_ context.Context, req *config.Resol
 	return &config.ResolveForNodeResp{
 		Values:      out,
 		MissingKeys: missing,
+		SecretKeys:  slices.Clone(f.secretKeys),
 	}, nil
 }
 
@@ -814,6 +816,8 @@ func TestNodeActor_OnWorkerDeadTakeover(t *testing.T) {
 	require.Len(t, rig.workers.startCalls, 2)
 	assert.Equal(t, uint64(2), rig.workers.startCalls[1].Req.Epoch)
 	assert.Equal(t, "proc-2", rig.workers.startCalls[1].Req.ProcessID)
+	assert.Nil(t, rig.workers.startCalls[0].Req.SecretKeys,
+		"a node without resolved config keys must dispatch no secret keys")
 }
 
 func TestNodeActor_GitCredentialMaterialization(t *testing.T) {
@@ -828,6 +832,7 @@ func TestNodeActor_GitCredentialMaterialization(t *testing.T) {
 		"GITHUB_TOKEN":   "ghp-secret-val",
 		"UNRELATED_KEY":  "must-not-leak",
 	}
+	rig.cfg.secretKeys = []string{"GEMINI_API_KEY", "GITHUB_TOKEN"}
 
 	req := baseStartReq(runID, nodeAddr)
 	req.RequiredEnvKeys = []string{"GEMINI_API_KEY"}
@@ -843,6 +848,8 @@ func TestNodeActor_GitCredentialMaterialization(t *testing.T) {
 		"GEMINI_API_KEY": "gem-secret-val",
 		"GITHUB_TOKEN":   "ghp-secret-val",
 	}, dispatched.ResolvedEnv)
+	assert.Equal(t, []string{"GEMINI_API_KEY", "GITHUB_TOKEN"}, dispatched.SecretKeys,
+		"the config resolver's secret key set must reach the worker so it can scrub those values")
 	require.NotNil(t, dispatched.Auth.TokenRef)
 	assert.Equal(t, "GITHUB_TOKEN", *dispatched.Auth.TokenRef)
 	assert.Nil(t, dispatched.Auth.SSHKeyRef)

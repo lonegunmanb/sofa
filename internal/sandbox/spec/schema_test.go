@@ -161,17 +161,6 @@ func TestSandboxBlockHostRuntimeSchema(t *testing.T) {
 }`,
 			want: `sandbox with runtime "host" must not declare mount blocks`,
 		},
-		"resources block": {
-			src: `sandbox "host_dev" {
-  runtime = "host"
-
-  resources {
-    cpus   = "2"
-    memory = "4g"
-  }
-}`,
-			want: `sandbox with runtime "host" must not declare resources`,
-		},
 		"bridge network": {
 			src: `sandbox "host_dev" {
   runtime = "host"
@@ -231,7 +220,7 @@ func TestSandboxBlockHostValidationOrder(t *testing.T) {
 			want: `sandbox with runtime "host" must not set image`,
 		},
 		{
-			name: "multiple resources reported as host resources exclusion",
+			name: "multiple resources reported as duplicate resources",
 			src: `sandbox "host_dev" {
   runtime = "host"
 
@@ -243,14 +232,13 @@ func TestSandboxBlockHostValidationOrder(t *testing.T) {
     cpus = "4"
   }
 }`,
-			want: `sandbox with runtime "host" must not declare resources`,
+			want: `sandbox must have at most one resources block`,
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := decodeSandboxBlock(t, tt.src)
 			require.ErrorContains(t, err, tt.want)
-			require.NotContains(t, err.Error(), "at most one resources block")
 		})
 	}
 
@@ -958,4 +946,479 @@ func TestSandboxBlockContainerNestingPreservesDeclaredStringsVerbatim(t *testing
 	require.Equal(t, " 45s ", derived.StartupTimeout)
 	require.ErrorContains(t, unplanned.ExecuteDuringPlan(), "sandbox container_nesting runtime must be podman or docker")
 	require.Nil(t, unplanned.plannedConfig)
+}
+
+func TestSandboxBlockSchedulingDecode(t *testing.T) {
+	block, err := decodeSandboxBlock(t, `sandbox "gpu_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  constraint {
+    attribute = "os"
+    value     = "linux"
+  }
+
+  constraint {
+    attribute = "meta.pool"
+    operator  = "!="
+    value     = "spot"
+  }
+
+  affinity {
+    attribute = "cpu.model"
+    operator  = "regexp"
+    value     = "EPYC"
+    weight    = 40
+  }
+
+  resources {
+    cpus   = "8"
+    memory = "32g"
+
+    device "nvidia/gpu" {
+      count = 2
+
+      constraint {
+        attribute = "memory"
+        operator  = ">="
+        value     = "40g"
+      }
+
+      affinity {
+        attribute = "model"
+        operator  = "regexp"
+        value     = "H100"
+        weight    = 80
+      }
+    }
+
+    device "apple/gpu" {}
+  }
+}`)
+	require.NoError(t, err)
+
+	cfg := block.SandboxConfig()
+	require.Equal(t, []ConstraintSpec{
+		{Attribute: "os", Operator: "=", Value: "linux"},
+		{Attribute: "meta.pool", Operator: "!=", Value: "spot"},
+	}, cfg.Constraints)
+	require.Equal(t, []AffinitySpec{
+		{Attribute: "cpu.model", Operator: "regexp", Value: "EPYC", Weight: 40},
+	}, cfg.Affinities)
+	require.NotNil(t, cfg.Resources)
+	require.Equal(t, "8", cfg.Resources.CPUs)
+	require.Equal(t, "32g", cfg.Resources.Memory)
+	require.Equal(t, []DeviceSpec{
+		{
+			Name:        "nvidia/gpu",
+			Count:       2,
+			Constraints: []ConstraintSpec{{Attribute: "memory", Operator: ">=", Value: "40g"}},
+			Affinities:  []AffinitySpec{{Attribute: "model", Operator: "regexp", Value: "H100", Weight: 80}},
+		},
+		{Name: "apple/gpu", Count: 1},
+	}, cfg.Resources.Devices)
+}
+
+func TestSandboxBlockSchedulingDefaults(t *testing.T) {
+	block, err := decodeSandboxBlock(t, `sandbox "gpu_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  constraint {
+    attribute = "os"
+    value     = "linux"
+  }
+
+  affinity {
+    attribute = "arch"
+    value     = "arm64"
+    weight    = 5
+  }
+
+  resources {
+    device "gpu" {}
+  }
+}`)
+	require.NoError(t, err)
+
+	cfg := block.SandboxConfig()
+	require.Equal(t, "=", cfg.Constraints[0].Operator)
+	require.Equal(t, "=", cfg.Affinities[0].Operator)
+	require.Equal(t, []DeviceSpec{{Name: "gpu", Count: 1}}, cfg.Resources.Devices)
+
+	// An explicit count = 0 must stay 0 in the spec so validation rejects it.
+	zero, err := decodeSandboxBlock(t, `sandbox "gpu_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  resources {
+    device "gpu" {
+      count = 0
+    }
+  }
+}`)
+	require.ErrorContains(t, err, "count must be at least 1")
+	require.Equal(t, 0, zero.SandboxConfig().Resources.Devices[0].Count)
+}
+
+func TestSandboxBlockSchedulingKeepsValueShape(t *testing.T) {
+	block, err := decodeSandboxBlock(t, `sandbox "gpu_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  constraint {
+    attribute = "os"
+    value     = "linux"
+  }
+
+  affinity {
+    attribute = "arch"
+    value     = "arm64"
+    weight    = 5
+  }
+
+  resources {
+    cpus = "4"
+
+    device "gpu" {
+      count = 2
+    }
+  }
+}`)
+	require.NoError(t, err)
+
+	value := block.Value()
+	require.Equal(t, cty.Object(map[string]cty.Type{
+		"address": cty.String,
+		"kind":    cty.String,
+		"name":    cty.String,
+		"runtime": cty.String,
+		"image":   cty.String,
+		"network": cty.String,
+	}), value.Type())
+}
+
+func TestSandboxBlockHostSchedulingAccepted(t *testing.T) {
+	block, err := decodeSandboxBlock(t, `sandbox "host_dev" {
+  runtime = "host"
+
+  constraint {
+    attribute = "os"
+    value     = "darwin"
+  }
+
+  affinity {
+    attribute = "arch"
+    value     = "arm64"
+    weight    = 30
+  }
+
+  resources {
+    cpus   = "8"
+    memory = "32g"
+
+    device "apple/gpu" {
+      count = 2
+    }
+  }
+}`)
+	require.NoError(t, err)
+
+	cfg := block.SandboxConfig()
+	require.Equal(t, "host", cfg.Runtime)
+	require.Equal(t, "host", cfg.Network)
+	require.Equal(t, []ConstraintSpec{{Attribute: "os", Operator: "=", Value: "darwin"}}, cfg.Constraints)
+	require.Equal(t, []AffinitySpec{{Attribute: "arch", Operator: "=", Value: "arm64", Weight: 30}}, cfg.Affinities)
+	require.NotNil(t, cfg.Resources)
+	require.Equal(t, "8", cfg.Resources.CPUs)
+	require.Equal(t, "32g", cfg.Resources.Memory)
+	require.Equal(t, []DeviceSpec{{Name: "apple/gpu", Count: 2}}, cfg.Resources.Devices)
+}
+
+func TestSandboxBlockHostSchedulingRejections(t *testing.T) {
+	tests := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{
+			name: "image",
+			src: `sandbox "host_dev" {
+  runtime = "host"
+  image   = "alpine:latest"
+
+  resources {
+    cpus = "2"
+  }
+}`,
+			want: `sandbox with runtime "host" must not set image`,
+		},
+		{
+			name: "mount",
+			src: `sandbox "host_dev" {
+  runtime = "host"
+
+  mount {
+    source = "/var/cache"
+    target = "/go/pkg/mod"
+  }
+}`,
+			want: `sandbox with runtime "host" must not declare mount blocks`,
+		},
+		{
+			name: "bridge network",
+			src: `sandbox "host_dev" {
+  runtime = "host"
+  network = "bridge"
+}`,
+			want: `sandbox with runtime "host" only supports network = "host"`,
+		},
+		{
+			name: "multiple resources",
+			src: `sandbox "host_dev" {
+  runtime = "host"
+
+  resources {
+    cpus = "2"
+  }
+
+  resources {
+    cpus = "4"
+  }
+}`,
+			want: `sandbox must have at most one resources block`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := decodeSandboxBlock(t, tt.src)
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
+}
+
+func TestSandboxConfigValidateScheduling(t *testing.T) {
+	valid := func() SandboxConfig {
+		return SandboxConfig{
+			Runtime: "podman",
+			Image:   "ghcr.io/example/go:1.27",
+			Network: "none",
+			Constraints: []ConstraintSpec{
+				{Attribute: "os", Operator: "=", Value: "linux"},
+				{Attribute: "meta.pool", Operator: "is_set"},
+			},
+			Affinities: []AffinitySpec{
+				{Attribute: "meta.pool", Operator: "=", Value: "gpu-ci", Weight: 50},
+			},
+			Resources: &ResourcesSpec{
+				CPUs:   "4",
+				Memory: "8g",
+				Devices: []DeviceSpec{{
+					Name:        "nvidia/gpu",
+					Count:       1,
+					Constraints: []ConstraintSpec{{Attribute: "memory", Operator: ">=", Value: "40g"}},
+					Affinities:  []AffinitySpec{{Attribute: "model", Operator: "regexp", Value: "H100", Weight: 80}},
+				}},
+			},
+		}
+	}
+	require.NoError(t, valid().Validate())
+
+	tests := []struct {
+		name   string
+		mutate func(*SandboxConfig)
+		want   string
+	}{
+		{
+			name:   "interpolated attribute",
+			mutate: func(c *SandboxConfig) { c.Constraints[0].Attribute = "${node.os}" },
+			want:   "must not use ${...} interpolation",
+		},
+		{
+			name:   "empty attribute",
+			mutate: func(c *SandboxConfig) { c.Constraints[0].Attribute = "" },
+			want:   "must not be empty",
+		},
+		{
+			name:   "whitespace attribute",
+			mutate: func(c *SandboxConfig) { c.Constraints[0].Attribute = "cpu model" },
+			want:   "must not contain whitespace",
+		},
+		{
+			name:   "unknown node attribute",
+			mutate: func(c *SandboxConfig) { c.Constraints[0].Attribute = "cpu.vendor" },
+			want:   "not a supported node attribute",
+		},
+		{
+			name:   "empty meta key",
+			mutate: func(c *SandboxConfig) { c.Constraints[0].Attribute = "meta." },
+			want:   "not a supported node attribute",
+		},
+		{
+			name:   "unknown device attribute",
+			mutate: func(c *SandboxConfig) { c.Resources.Devices[0].Constraints[0].Attribute = "cores" },
+			want:   "not a supported device attribute",
+		},
+		{
+			name: "invalid regexp",
+			mutate: func(c *SandboxConfig) {
+				c.Affinities[0] = AffinitySpec{Attribute: "os", Operator: "regexp", Value: "[", Weight: 10}
+			},
+			want: "does not compile",
+		},
+		{
+			name: "invalid version",
+			mutate: func(c *SandboxConfig) {
+				c.Constraints[0] = ConstraintSpec{Attribute: "os", Operator: "version", Value: "!!!"}
+			},
+			want: "is invalid",
+		},
+		{
+			name: "unsupported operator",
+			mutate: func(c *SandboxConfig) {
+				c.Constraints[0] = ConstraintSpec{Attribute: "os", Operator: "~~", Value: "linux"}
+			},
+			want: "unsupported constraint operator",
+		},
+		{
+			name:   "weight above range",
+			mutate: func(c *SandboxConfig) { c.Affinities[0].Weight = 120 },
+			want:   "must be within [-100, 100]",
+		},
+		{
+			name:   "zero weight",
+			mutate: func(c *SandboxConfig) { c.Affinities[0].Weight = 0 },
+			want:   "must not be zero",
+		},
+		{
+			name:   "zero device count",
+			mutate: func(c *SandboxConfig) { c.Resources.Devices[0].Count = 0 },
+			want:   "count must be at least 1",
+		},
+		{
+			name:   "empty device name",
+			mutate: func(c *SandboxConfig) { c.Resources.Devices[0].Name = "" },
+			want:   "must be \"gpu\", \"<vendor>/gpu\", or \"<vendor>/gpu/<model>\"",
+		},
+		{
+			name:   "leading slash device name",
+			mutate: func(c *SandboxConfig) { c.Resources.Devices[0].Name = "/gpu" },
+			want:   "must be \"gpu\", \"<vendor>/gpu\", or \"<vendor>/gpu/<model>\"",
+		},
+		{
+			name:   "doubled slash device name",
+			mutate: func(c *SandboxConfig) { c.Resources.Devices[0].Name = "nvidia//gpu" },
+			want:   "must be \"gpu\", \"<vendor>/gpu\", or \"<vendor>/gpu/<model>\"",
+		},
+		{
+			name:   "four segment device name",
+			mutate: func(c *SandboxConfig) { c.Resources.Devices[0].Name = "nvidia/gpu/x/y" },
+			want:   "must be \"gpu\", \"<vendor>/gpu\", or \"<vendor>/gpu/<model>\"",
+		},
+		{
+			name:   "non gpu device type",
+			mutate: func(c *SandboxConfig) { c.Resources.Devices[0].Name = "nvidia/cpu" },
+			want:   "must use device type \"gpu\"",
+		},
+		{
+			name:   "duplicated device",
+			mutate: func(c *SandboxConfig) { c.Resources.Devices = append(c.Resources.Devices, c.Resources.Devices[0]) },
+			want:   "is duplicated",
+		},
+		{
+			name:   "kirk devices",
+			mutate: func(c *SandboxConfig) { c.Runtime = "kirk" },
+			want:   "runtime \"kirk\" does not support resources.device blocks",
+		},
+		{
+			name:   "is_set with value",
+			mutate: func(c *SandboxConfig) { c.Constraints[1].Value = "linux" },
+			want:   "does not take a value",
+		},
+		{
+			name:   "equals with empty value",
+			mutate: func(c *SandboxConfig) { c.Constraints[0].Value = "" },
+			want:   "requires a value",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := valid()
+			tt.mutate(&cfg)
+			err := cfg.Validate()
+			require.Error(t, err)
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
+}
+
+func TestSandboxConfigValidateNestedResourcesDevice(t *testing.T) {
+	nested := func(devices []DeviceSpec) SandboxConfig {
+		return SandboxConfig{
+			Runtime: "podman",
+			Image:   "ghcr.io/example/go:1.27",
+			Network: "none",
+			ContainerNesting: &ContainerNestingSpec{
+				Runtime:        "podman",
+				Image:          DefaultNestedPodmanImage,
+				Privileged:     true,
+				StartupTimeout: DefaultNestingStartupTimeout,
+				Resources:      &ResourcesSpec{CPUs: "2", Devices: devices},
+			},
+		}
+	}
+	err := nested([]DeviceSpec{{Name: "gpu", Count: 1}}).Validate()
+	require.ErrorContains(t, err, "sandbox container_nesting resources must not declare device blocks")
+	require.NoError(t, nested(nil).Validate())
+
+	_, err = decodeSandboxBlock(t, `sandbox "nesting_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+
+  container_nesting {
+    resources {
+      cpus = "2"
+
+      device "gpu" {
+        count = 1
+      }
+    }
+  }
+}`)
+	require.ErrorContains(t, err, "sandbox container_nesting resources must not declare device blocks")
+}
+
+func TestCloneSandboxConfigDeepCopiesScheduling(t *testing.T) {
+	original := SandboxConfig{
+		Runtime: "podman",
+		Image:   "ghcr.io/example/go:1.27",
+		Constraints: []ConstraintSpec{
+			{Attribute: "os", Operator: "=", Value: "linux"},
+		},
+		Affinities: []AffinitySpec{
+			{Attribute: "arch", Operator: "=", Value: "arm64", Weight: 10},
+		},
+		Resources: &ResourcesSpec{
+			CPUs: "4",
+			Devices: []DeviceSpec{{
+				Name:        "nvidia/gpu",
+				Count:       2,
+				Constraints: []ConstraintSpec{{Attribute: "memory", Operator: ">=", Value: "40g"}},
+				Affinities:  []AffinitySpec{{Attribute: "model", Operator: "=", Value: "H100", Weight: 20}},
+			}},
+		},
+	}
+
+	cloned := cloneSandboxConfig(original)
+	cloned.Constraints[0].Attribute = "arch"
+	cloned.Affinities[0].Weight = 99
+	cloned.Resources.Devices[0].Name = "gpu"
+	cloned.Resources.Devices[0].Constraints[0].Value = "8g"
+	cloned.Resources.Devices[0].Affinities[0].Value = "A100"
+
+	require.Equal(t, "os", original.Constraints[0].Attribute)
+	require.Equal(t, 10, original.Affinities[0].Weight)
+	require.Equal(t, "nvidia/gpu", original.Resources.Devices[0].Name)
+	require.Equal(t, "40g", original.Resources.Devices[0].Constraints[0].Value)
+	require.Equal(t, "H100", original.Resources.Devices[0].Affinities[0].Value)
 }

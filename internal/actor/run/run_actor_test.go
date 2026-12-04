@@ -2570,3 +2570,55 @@ worker "w2" {
 	assert.False(t, h.remSched.isRegistered(w2Reminder),
 		"terminating the run must sweep the poll reminder of every other armed host")
 }
+
+// TestRunActor_AfterStepDispatchesSecretKeys proves the after-step payload tells the worker which
+// env refs and source credentials it must scrub from action logs and errors.
+func TestRunActor_AfterStepDispatchesSecretKeys(t *testing.T) {
+	t.Parallel()
+
+	runID := "run-after-secret-keys"
+	h := newRunHarness(t, runID)
+	h.cfgMgr.values["PROJECT_TOKEN"] = "ghp-project-token-value"
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": afterRunRoots + `
+source "private" {
+  url       = "https://github.com/example/private.git"
+  branch    = "main"
+  token_ref = "PROJECT_TOKEN"
+}
+
+action "github_pr" "open" {
+  env_refs = { GITHUB_TOKEN = "PROJECT_TOKEN" }
+  config {
+    title = "Release"
+  }
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [action.github_pr.open]
+}
+`,
+	})
+	resp, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	require.Equal(t, run.RunStatusRunning, resp.Status)
+
+	release, _ := blockActionDispatches(h)
+	defer close(release)
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+
+	calls := awaitAfterDispatches(t, h, 1)
+	require.Len(t, calls, 1)
+	assert.Equal(t, map[string]string{"GITHUB_TOKEN": "PROJECT_TOKEN"}, calls[0].Req.EnvRefs)
+	assert.Equal(t, []string{"GITHUB_TOKEN", "PROJECT_TOKEN"}, calls[0].Req.SecretKeys,
+		"env refs names/values and source credential refs must all be declared secret")
+}

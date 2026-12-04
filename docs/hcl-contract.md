@@ -132,7 +132,7 @@ harness "agy" {
 | --- | --- |
 | `image` | 必须省略；显式写出（即使 `""`）报错 `sandbox with runtime "host" must not set image` |
 | `mount {}` | 不允许，报错 `sandbox with runtime "host" must not declare mount blocks` |
-| `resources {}` | 不允许，报错 `sandbox with runtime "host" must not declare resources` |
+| `resources {}` | 允许；与容器 sandbox 复用同一套 `cpus` / `memory` / `device` 与 `constraint` / `affinity` 校验（见下方「sandbox 调度契约」），至多 1 个 |
 | `network` | 可省略，默认 `"host"`；显式非 `"host"` 值报错 `sandbox with runtime "host" only supports network = "host"` |
 | 工件路径 | `artifact("<name>").path` 为相对路径 `.sofa/artifacts/<rel_path>`，其中 `<rel_path>` 是 `artifact` 的 `path`（如 `path = "logs/summary.md"` → `.sofa/artifacts/logs/summary.md`）；`import_artifact("<name>").path` 为 `.sofa/imports/<rel_path>`，`<rel_path>` 是 `import_artifact` 的 `path`，省略时默认取导入名 `<name>`（容器 runtime 仍为绝对路径 `/.sofa/artifacts/<rel_path>`、`/.sofa/imports/<rel_path>`） |
 | 允许范围 | 仅单节点 `sofa server --dev`；分布式服务端提交计划返回 `422 sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`，非 dev 的 worker daemon 拒绝 `start_node` / `run_merge_candidate` |
@@ -213,6 +213,67 @@ sandbox "go_env" {
 权限不变量：Worker / Gatekeeper / QC 主容器**始终非特权**；只有隔离 Sidecar（承载嵌套 `podman` / `docker` 引擎）可以 `privileged = true`，且该特权边界不向主容器扩散。`container_nesting` 不进入 `sandbox.<name>.Value()` 的 `cty.ObjectVal` 形状（保持 `address` / `kind` / `name` / `runtime` / `image` / `network` 六个属性的稳定兼容），计划序列化通过 `SandboxConfig.ContainerNesting` 的 `container_nesting` 属性无损往返。
 
 `ContainerNesting != nil` 时，Work 与 QC 的系统提示词在运行时契约章节内自动注入确定性的嵌套引擎说明：预连接的 `unix:///.sofa/engine/engine.sock`（`podman` 模式 `CONTAINER_HOST` 与 `DOCKER_HOST` 同时指向；`docker` 模式仅 `DOCKER_HOST`）、`/workspace` 与 `/tmp` 与嵌套引擎共享、以及嵌套引擎内服务可在 `127.0.0.1:<port>` 直通；同时明确禁止 agent 自行启动常驻后台容器引擎守护进程。
+
+##### `sandbox` 调度契约：`constraint` / `affinity` / `resources.device`
+
+`sandbox` 块（容器 runtime 与 `runtime = "host"` 一致）可声明 `0..N` 个无标签 `constraint {}`、`0..N` 个无标签 `affinity {}`，以及 OUTER `resources {}` 内 `0..N` 个带标签的 `device "<name>" {}`：
+
+```hcl
+sandbox "gpu_env" {
+  runtime = "podman"
+  image   = "ghcr.io/lonegunmanb/sofa-go:1.27"
+
+  constraint {
+    attribute = "os"          # 无标签块
+    value     = "linux"
+  }
+
+  affinity {
+    attribute = "meta.pool"
+    value     = "gpu-ci"
+    weight    = 50
+  }
+
+  resources {
+    cpus   = "4"
+    memory = "8g"
+
+    device "nvidia/gpu" {     # 标签必填
+      count = 2
+
+      constraint {
+        attribute = "memory"
+        operator  = ">="
+        value     = "40g"
+      }
+
+      affinity {
+        attribute = "model"
+        operator  = "regexp"
+        value     = "H100"
+        weight    = 80
+      }
+    }
+  }
+}
+```
+
+| 项 | 规则 |
+| --- | --- |
+| `constraint` / `affinity` 标签 | 均无标签；`dynamic "constraint"` / `dynamic "affinity"` 可正常使用 |
+| `device` 标签 | **恰好 1 个**（`device "<name>"`）；`dynamic "device"` **不支持**——`golden` 原生展开会丢弃块标签，导致解码报错 `Missing  for device; All device blocks must have 1 labels ().`，请改用静态带标签 `device` 块 |
+| `device` 嵌套块 | 仅 `constraint` / `affinity`（同样无标签）；不允许再嵌套 `device` |
+| `operator` | 省略或空白 → `"="`；支持 `=` / `!=` / `>` / `>=` / `<` / `<=` / `regexp` / `set_contains` / `version` / `is_set` / `is_not_set` |
+| 节点属性白名单 | `os` / `arch` / `hostname` / `cpu.model` / `cpu.cores` / `memory.total` / `runtime` / `meta.<非空键>` |
+| 设备属性白名单 | `vendor` / `type` / `model` / `memory` / `is_mig` |
+| `weight` | 必填，非 0 且位于 `[-100, 100]` |
+| `count` | 可省略，默认 `1`；必须 `>= 1` |
+| 设备名语法 | `gpu`、`<vendor>/gpu` 或 `<vendor>/gpu/<model>`；同一 `resources` 内设备名不得重复 |
+| 嵌套 `container_nesting.resources` | 仅 `cpus` / `memory`，声明 `device` 报错 `sandbox container_nesting resources must not declare device blocks` |
+| `runtime = "kirk"` | 声明任何 `device` 报错 `sandbox runtime "kirk" does not support resources.device blocks` |
+| 属性值 | 禁止 `${...}` 插值；属性名不得为空或包含空白 |
+
+校验在 Plan 期由 `SandboxConfig.Validate()` 与 `SandboxBlock.ExecuteDuringPlan` 共享同一套 helper 完成（`regexp` / `version` 编译委托 `wontonsched.Constraint.Validate`），因此程序化构造的 `SandboxConfig` 与 HCL 报错逐字一致。`.sofaplan` 在节点配置上无损往返 `constraints` / `affinities` / `resources.devices`（含设备级 `constraints` / `affinities`，空列表编码为 typed empty list）；旧计划缺少这些键时解码为空切片。`sandbox.<name>.Value()` 仍保持 `address` / `kind` / `name` / `runtime` / `image` / `network` 六个属性，**不**新增调度属性。
 
 #### 3) `worker "<name>"`
 

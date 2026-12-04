@@ -41,6 +41,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/provider"
+	"github.com/lonegunmanb/sofa/internal/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
@@ -151,31 +152,34 @@ type StartNodeRequest struct {
 	Epoch     uint64 `json:"epoch"`
 	RepoURL   string `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource           string                                  `json:"based_source,omitempty"`
-	BaseSHA               string                                  `json:"base_sha,omitempty"`
-	Auth                  git.AuthConfig                          `json:"auth,omitempty"`
-	Worker                workerspec.Config                       `json:"worker"`
-	SystemPrompt          string                                  `json:"system_prompt,omitempty"`
-	Prompt                string                                  `json:"prompt,omitempty"`
-	QCPrompt              string                                  `json:"qc_prompt,omitempty"`
-	Sandboxes             map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
-	Harnesses             map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
-	ModelProviders        map[string]provider.Config              `json:"model_providers,omitempty"`
-	MCPServers            []mcppkg.Config                         `json:"mcp_servers,omitempty"`
-	MCPResources          []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
-	Tools                 map[string]plan.ToolSpec                `json:"tools,omitempty"`
-	ToolEnvs              map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
-	Imports               []artifact.ImportRequest                `json:"imports,omitempty"`
-	ResolvedEnv           map[string]string                       `json:"resolved_env,omitempty"`
-	PlanBlobKey           string                                  `json:"plan_blob_key,omitempty"`
-	PlanSHA256            string                                  `json:"plan_sha256,omitempty"`
-	BundlePath            string                                  `json:"bundle_path,omitempty"`
-	TargetPlatform        *harnessinstaller.Platform              `json:"target_platform,omitempty"`
-	PluginResolve         PluginResolveConfig                     `json:"plugin_resolve,omitempty"`
-	MaxGatekeeperReworks  int                                     `json:"max_gatekeeper_reworks,omitempty"`
-	MaxArtifactReworks    int                                     `json:"max_artifact_reworks,omitempty"`
-	StallTimeout          time.Duration                           `json:"stall_timeout,omitempty"`
-	WatchdogCheckInterval time.Duration                           `json:"watchdog_check_interval,omitempty"`
+	BasedSource    string                                  `json:"based_source,omitempty"`
+	BaseSHA        string                                  `json:"base_sha,omitempty"`
+	Auth           git.AuthConfig                          `json:"auth,omitempty"`
+	Worker         workerspec.Config                       `json:"worker"`
+	SystemPrompt   string                                  `json:"system_prompt,omitempty"`
+	Prompt         string                                  `json:"prompt,omitempty"`
+	QCPrompt       string                                  `json:"qc_prompt,omitempty"`
+	Sandboxes      map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
+	Harnesses      map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
+	ModelProviders map[string]provider.Config              `json:"model_providers,omitempty"`
+	MCPServers     []mcppkg.Config                         `json:"mcp_servers,omitempty"`
+	MCPResources   []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
+	Tools          map[string]plan.ToolSpec                `json:"tools,omitempty"`
+	ToolEnvs       map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
+	Imports        []artifact.ImportRequest                `json:"imports,omitempty"`
+	ResolvedEnv    map[string]string                       `json:"resolved_env,omitempty"`
+	// SecretKeys names the ResolvedEnv entries that are credentials, so the worker can scrub them
+	// from streaming logs, archived JSONL and failure reports (slice 068).
+	SecretKeys            []string                   `json:"secret_keys,omitempty"`
+	PlanBlobKey           string                     `json:"plan_blob_key,omitempty"`
+	PlanSHA256            string                     `json:"plan_sha256,omitempty"`
+	BundlePath            string                     `json:"bundle_path,omitempty"`
+	TargetPlatform        *harnessinstaller.Platform `json:"target_platform,omitempty"`
+	PluginResolve         PluginResolveConfig        `json:"plugin_resolve,omitempty"`
+	MaxGatekeeperReworks  int                        `json:"max_gatekeeper_reworks,omitempty"`
+	MaxArtifactReworks    int                        `json:"max_artifact_reworks,omitempty"`
+	StallTimeout          time.Duration              `json:"stall_timeout,omitempty"`
+	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
 }
 
 // StartNodeResponse acknowledges asynchronous acceptance of a node task.
@@ -219,17 +223,19 @@ type RunMergeCandidateRequest struct {
 	Epoch         uint64 `json:"epoch"`
 	RepoURL       string `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource     string                        `json:"based_source,omitempty"`
-	BaseSHA         string                        `json:"base_sha,omitempty"`
-	CandidateBranch string                        `json:"candidate_branch"`
-	Auth            git.AuthConfig                `json:"auth,omitempty"`
-	ResolvedEnv     map[string]string             `json:"resolved_env,omitempty"`
-	Sandbox         sandboxspec.SandboxConfig     `json:"sandbox"`
-	Gatekeepers     []workerspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
-	PlanBlobKey     string                        `json:"plan_blob_key,omitempty"`
-	PlanSHA256      string                        `json:"plan_sha256,omitempty"`
-	BundlePath      string                        `json:"bundle_path,omitempty"`
-	ImportsDir      string                        `json:"imports_dir,omitempty"`
+	BasedSource     string            `json:"based_source,omitempty"`
+	BaseSHA         string            `json:"base_sha,omitempty"`
+	CandidateBranch string            `json:"candidate_branch"`
+	Auth            git.AuthConfig    `json:"auth,omitempty"`
+	ResolvedEnv     map[string]string `json:"resolved_env,omitempty"`
+	// SecretKeys marks which ResolvedEnv entries are credentials (slice 068 redaction).
+	SecretKeys  []string                      `json:"secret_keys,omitempty"`
+	Sandbox     sandboxspec.SandboxConfig     `json:"sandbox"`
+	Gatekeepers []workerspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
+	PlanBlobKey string                        `json:"plan_blob_key,omitempty"`
+	PlanSHA256  string                        `json:"plan_sha256,omitempty"`
+	BundlePath  string                        `json:"bundle_path,omitempty"`
+	ImportsDir  string                        `json:"imports_dir,omitempty"`
 }
 
 // RunMergeCandidateResponse acknowledges asynchronous acceptance of a merge candidate execution.
@@ -764,6 +770,8 @@ func (d *WorkerDaemon) runNodeTask(
 	defer d.removeNodeTask(taskKey, generation)
 
 	logKey := NodeLogBlobKey(req.RunID, req.NodeAddr, req.Epoch)
+	// Known secrets must never reach the stream, the JSONL archive, or the outcome report.
+	redactor := buildRequestRedactor(req.SecretKeys, req.ResolvedEnv, req.Auth, req.ModelProviders)
 	pipeline := newNodeLogPipeline(logPipelineConfig{
 		RunID:      req.RunID,
 		NodeAddr:   req.NodeAddr,
@@ -776,6 +784,7 @@ func (d *WorkerDaemon) runNodeTask(
 		PubSubName: d.pubsubName,
 		Topic:      d.eventsTopic,
 		BlobStore:  d.opts.BlobStore,
+		Redactor:   redactor,
 	})
 	defer pipeline.FlushAndClose()
 
@@ -848,6 +857,11 @@ func (d *WorkerDaemon) runNodeTask(
 	}
 	pipeline.FlushAndClose()
 
+	outcome.FailureReason = redactor.Scrub(outcome.FailureReason)
+	outcome.FallbackReason = redactor.Scrub(outcome.FallbackReason)
+	outcome.PauseReason = redactor.Scrub(outcome.PauseReason)
+	outcome.ResultJSON = scrubResultJSON(redactor, outcome.ResultJSON)
+
 	if !d.isGenerationCurrent(generation) {
 		// Daemon was self-fenced as DEAD; do not report stale outcomes or touch leases.
 		return
@@ -865,7 +879,7 @@ func (d *WorkerDaemon) runNodeTask(
 			Outcome:   outcome,
 		}
 		if execErr != nil {
-			report.ErrMessage = execErr.Error()
+			report.ErrMessage = redactor.Scrub(execErr.Error())
 		}
 		if d.deliverWithAckRetry(generation, func(stepCtx context.Context) error {
 			return d.opts.NodeReporter.ReportNodeOutcome(stepCtx, report)
@@ -1001,6 +1015,8 @@ func (d *WorkerDaemon) runMergeTask(
 	defer cancel()
 	defer d.removeMergeTask(requestID, generation)
 
+	redactor := buildRequestRedactor(req.SecretKeys, req.ResolvedEnv, req.Auth, nil)
+
 	var (
 		res     runner.MergeCandidateResult
 		execErr error
@@ -1042,6 +1058,7 @@ func (d *WorkerDaemon) runMergeTask(
 
 		res, execErr = d.opts.MergeExecutor.ExecuteMergeCandidate(ctx, mergeReq)
 	}
+	res = scrubMergeResult(redactor, res)
 	if !d.isGenerationCurrent(generation) {
 		return
 	}
@@ -1061,7 +1078,7 @@ func (d *WorkerDaemon) runMergeTask(
 			Result:          res,
 		}
 		if execErr != nil {
-			report.ErrMessage = execErr.Error()
+			report.ErrMessage = redactor.Scrub(execErr.Error())
 		}
 		if d.deliverWithAckRetry(generation, func(stepCtx context.Context) error {
 			return d.opts.MergeReporter.ReportCandidateResult(stepCtx, report)
@@ -1305,6 +1322,8 @@ type logPipelineConfig struct {
 	PubSubName string
 	Topic      string
 	BlobStore  blob.Store
+	// Redactor scrubs known secrets before they leave the process (slice 068).
+	Redactor *redact.Redactor
 }
 
 type nodeLogPipeline struct {
@@ -1352,8 +1371,8 @@ func (p *nodeLogPipeline) Emit(ev harnessruntime.Event) {
 		Kind:        eventKindLabel(ev.Kind),
 		ToolCallID:  ev.ToolCallID,
 		ToolName:    ev.ToolName,
-		Text:        ev.Text,
-		Error:       ev.ErrorMessage,
+		Text:        p.cfg.Redactor.Scrub(ev.Text),
+		Error:       p.cfg.Redactor.Scrub(ev.ErrorMessage),
 		Usage:       ev.Usage,
 		SessionRole: ev.SessionRole,
 		Round:       ev.Round,
@@ -1915,6 +1934,9 @@ type ExecuteActionRequest struct {
 	Config  ActionWireValue   `json:"config"`
 	Caller  *ActionWireValue  `json:"caller,omitempty"`
 	EnvRefs map[string]string `json:"env_refs,omitempty"` // names only; values are resolved locally
+	// SecretKeys names the env/credential refs the daemon must scrub from action output and errors
+	// (slice 068). Values themselves never cross the wire.
+	SecretKeys []string `json:"secret_keys,omitempty"`
 
 	TimeoutNanos *int64      `json:"timeout_nanoseconds,omitempty"`
 	Retry        ActionRetry `json:"retry,omitempty"`
@@ -2046,11 +2068,14 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 		)
 	}
 
+	// Every secret known to this request is scrubbed from returned errors and hand-off fields.
+	reqRedactor := d.actionRequestRedactor(req)
+
 	config := cty.EmptyObjectVal
 	if !req.Config.isEmpty() {
 		decoded, err := req.Config.decodeActionWireValue()
 		if err != nil {
-			return ExecuteActionResponse{}, fmt.Errorf("daemon: execute_action decode config: %w", err)
+			return ExecuteActionResponse{}, scrubError(reqRedactor, fmt.Errorf("daemon: execute_action decode config: %w", err))
 		}
 		if decoded != cty.NilVal {
 			config = decoded
@@ -2060,7 +2085,7 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 	if req.Caller != nil {
 		decoded, err := req.Caller.decodeActionWireValue()
 		if err != nil {
-			return ExecuteActionResponse{}, fmt.Errorf("daemon: execute_action decode caller: %w", err)
+			return ExecuteActionResponse{}, scrubError(reqRedactor, fmt.Errorf("daemon: execute_action decode caller: %w", err))
 		}
 		caller = decoded
 	}
@@ -2138,12 +2163,12 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 		Git:       d.opts.GitAdapter,
 	})
 	if err != nil {
-		return ExecuteActionResponse{}, err
+		return ExecuteActionResponse{}, scrubError(reqRedactor, err)
 	}
 
 	output, err := encodeActionWireValue(result.Output)
 	if err != nil {
-		return ExecuteActionResponse{}, fmt.Errorf("daemon: execute_action encode output: %w", err)
+		return ExecuteActionResponse{}, scrubError(reqRedactor, fmt.Errorf("daemon: execute_action encode output: %w", err))
 	}
 
 	resp := ExecuteActionResponse{
@@ -2158,7 +2183,171 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 		DurationNanos: result.Duration.Nanoseconds(),
 	}
 	resp.UpdatedURL, resp.UpdatedBranch, resp.UpdatedSHA = actionUpdatedFields(result.Output)
+	resp.UpdatedURL = reqRedactor.Scrub(resp.UpdatedURL)
+	resp.UpdatedBranch = reqRedactor.Scrub(resp.UpdatedBranch)
+	resp.UpdatedSHA = reqRedactor.Scrub(resp.UpdatedSHA)
 	return resp, nil
+}
+
+// scrubResultJSON redacts known secrets inside a JSON document without breaking its shape: string
+// values are scrubbed in place and any scalar token whose literal form equals a secret becomes the
+// placeholder *string*, so the payload stays valid JSON. Secret-free bytes are returned untouched.
+func scrubResultJSON(r *redact.Redactor, raw json.RawMessage) json.RawMessage {
+	if r == nil || len(raw) == 0 {
+		return raw
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc any
+	if err := dec.Decode(&doc); err != nil {
+		// Not a single JSON document: fall back to text replacement so secrets still cannot pass.
+		return json.RawMessage(r.Scrub(string(raw)))
+	}
+	scrubbed, changed := scrubJSONValue(r, doc)
+	if !changed {
+		return raw
+	}
+	encoded, err := json.Marshal(scrubbed)
+	if err != nil {
+		return json.RawMessage(r.Scrub(string(raw)))
+	}
+	return encoded
+}
+
+// scrubJSONValue walks a decoded JSON value, reporting whether anything was redacted.
+func scrubJSONValue(r *redact.Redactor, v any) (any, bool) {
+	switch typed := v.(type) {
+	case string:
+		scrubbed := r.Scrub(typed)
+		return scrubbed, scrubbed != typed
+	case json.Number:
+		literal := typed.String()
+		if r.Scrub(literal) != literal {
+			// A numeric token equal to a secret cannot be scrubbed in place without leaving invalid
+			// JSON, so the token becomes the placeholder string.
+			return redact.Placeholder, true
+		}
+		return typed, false
+	case []any:
+		changed := false
+		for i := range typed {
+			if replaced, ok := scrubJSONValue(r, typed[i]); ok {
+				typed[i] = replaced
+				changed = true
+			}
+		}
+		return typed, changed
+	case map[string]any:
+		changed := false
+		for key, item := range typed {
+			if replaced, ok := scrubJSONValue(r, item); ok {
+				typed[key] = replaced
+				changed = true
+			}
+		}
+		return typed, changed
+	default:
+		return v, false
+	}
+}
+
+// scrubError rewrites an error message only when a known secret was actually present, so error
+// identity and exact text stay untouched for secret-free failures.
+func scrubError(r *redact.Redactor, err error) error {
+	if err == nil {
+		return nil
+	}
+	if msg := r.Scrub(err.Error()); msg != err.Error() {
+		return errors.New(msg)
+	}
+	return err
+}
+
+// scrubMergeResult removes known secrets from every free-text field of a merge outcome.
+func scrubMergeResult(r *redact.Redactor, res runner.MergeCandidateResult) runner.MergeCandidateResult {
+	res.FailureReport = r.Scrub(res.FailureReport)
+	if res.GatekeeperFailure != nil {
+		gk := res.GatekeeperFailure
+		gk.Name = r.Scrub(gk.Name)
+		for i := range gk.Command {
+			gk.Command[i] = r.Scrub(gk.Command[i])
+		}
+		for i := range gk.DirtyFiles {
+			gk.DirtyFiles[i] = r.Scrub(gk.DirtyFiles[i])
+		}
+		gk.Stdout = r.Scrub(gk.Stdout)
+		gk.Stderr = r.Scrub(gk.Stderr)
+	}
+	return res
+}
+
+// buildRequestRedactor collects the credential *values* a dispatched node/merge request already
+// knows: the explicitly declared secret keys, the Git auth refs (even when absent from
+// SecretKeys), and inline provider credentials.
+func buildRequestRedactor(secretKeys []string, resolvedEnv map[string]string, auth git.AuthConfig, providers map[string]provider.Config) *redact.Redactor {
+	var secrets []string
+	addEnv := func(ref string) {
+		if ref = strings.TrimSpace(ref); ref == "" {
+			return
+		}
+		if value, ok := resolvedEnv[ref]; ok && strings.TrimSpace(value) != "" {
+			secrets = append(secrets, value)
+		}
+	}
+	for _, key := range secretKeys {
+		addEnv(key)
+	}
+	if auth.TokenRef != nil {
+		addEnv(*auth.TokenRef)
+	}
+	if auth.SSHKeyRef != nil {
+		addEnv(*auth.SSHKeyRef)
+	}
+	for _, cfg := range providers {
+		if cfg.APIKey != nil {
+			secrets = append(secrets, *cfg.APIKey)
+		}
+		if cfg.BearerToken != nil {
+			secrets = append(secrets, *cfg.BearerToken)
+		}
+		if cfg.APIKeyRef != nil {
+			addEnv(*cfg.APIKeyRef)
+		}
+		if cfg.BearerTokenRef != nil {
+			addEnv(*cfg.BearerTokenRef)
+		}
+	}
+	return redact.New(secrets)
+}
+
+// actionRequestRedactor resolves every ref an `execute_action` request carries through the same
+// isolated lookup the executor uses, so failures never echo a credential value.
+func (d *WorkerDaemon) actionRequestRedactor(req ExecuteActionRequest) *redact.Redactor {
+	lookup := d.actionLookupEnv()
+	var secrets []string
+	addRef := func(ref string) {
+		if ref = strings.TrimSpace(ref); ref == "" {
+			return
+		}
+		if value, ok := lookup(ref); ok && strings.TrimSpace(value) != "" {
+			secrets = append(secrets, value)
+		}
+	}
+	for _, key := range req.SecretKeys {
+		addRef(key)
+	}
+	for _, ref := range req.EnvRefs {
+		addRef(ref)
+	}
+	for _, cred := range req.SourceCredentials {
+		if cred.TokenRef != nil {
+			addRef(*cred.TokenRef)
+		}
+		if cred.SSHKeyRef != nil {
+			addRef(*cred.SSHKeyRef)
+		}
+	}
+	return redact.New(secrets)
 }
 
 // actionUpdatedFields derives the 050 hand-off fields from an output object. Only known,

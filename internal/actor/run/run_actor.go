@@ -5756,6 +5756,12 @@ func decodeSandboxFromPlanConfig(val cty.Value) (sandboxspec.SandboxConfig, erro
 	if resVal := getCtyAttr(val, "resources"); resVal != cty.NilVal && !resVal.IsNull() && resVal.IsKnown() && resVal.Type().IsObjectType() {
 		cfg.Resources = decodeResourcesFromPlanConfig(resVal)
 	}
+	if constraintsVal := getCtyAttr(val, "constraints"); constraintsVal != cty.NilVal {
+		cfg.Constraints = decodeConstraintSpecsFromPlanConfig(constraintsVal)
+	}
+	if affinitiesVal := getCtyAttr(val, "affinities"); affinitiesVal != cty.NilVal {
+		cfg.Affinities = decodeAffinitySpecsFromPlanConfig(affinitiesVal)
+	}
 	if nestingVal := getCtyAttr(val, "container_nesting"); nestingVal != cty.NilVal && !nestingVal.IsNull() && nestingVal.IsKnown() && nestingVal.Type().IsObjectType() {
 		nesting := &sandboxspec.ContainerNestingSpec{
 			Runtime:        readCtyStringAttr(nestingVal, "runtime"),
@@ -5776,9 +5782,111 @@ func decodeSandboxFromPlanConfig(val cty.Value) (sandboxspec.SandboxConfig, erro
 
 func decodeResourcesFromPlanConfig(val cty.Value) *sandboxspec.ResourcesSpec {
 	return &sandboxspec.ResourcesSpec{
-		CPUs:   readCtyStringAttr(val, "cpus"),
-		Memory: readCtyStringAttr(val, "memory"),
+		CPUs:    readCtyStringAttr(val, "cpus"),
+		Memory:  readCtyStringAttr(val, "memory"),
+		Devices: decodeDeviceSpecsFromPlanConfig(getCtyAttr(val, "devices")),
 	}
+}
+
+// decodeConstraintSpecsFromPlanConfig restores sandbox/node scheduling
+// constraints. Plans written before slice 060 lack these attributes entirely or
+// store an empty list; both decode to a nil slice.
+func decodeConstraintSpecsFromPlanConfig(val cty.Value) []sandboxspec.ConstraintSpec {
+	if val == cty.NilVal {
+		return nil
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
+		return nil
+	}
+	var specs []sandboxspec.ConstraintSpec
+	for it := unmarked.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		specs = append(specs, sandboxspec.ConstraintSpec{
+			Attribute: readCtyStringAttr(elem, "attribute"),
+			Operator:  defaultPlanOperator(readCtyStringAttr(elem, "operator")),
+			Value:     readCtyStringAttr(elem, "value"),
+		})
+	}
+	return specs
+}
+
+// decodeAffinitySpecsFromPlanConfig restores weighted affinities while keeping
+// plans produced before slice 060 loadable.
+func decodeAffinitySpecsFromPlanConfig(val cty.Value) []sandboxspec.AffinitySpec {
+	if val == cty.NilVal {
+		return nil
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
+		return nil
+	}
+	var specs []sandboxspec.AffinitySpec
+	for it := unmarked.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		weight, _ := readCtyIntAttr(elem, "weight")
+		specs = append(specs, sandboxspec.AffinitySpec{
+			Attribute: readCtyStringAttr(elem, "attribute"),
+			Operator:  defaultPlanOperator(readCtyStringAttr(elem, "operator")),
+			Value:     readCtyStringAttr(elem, "value"),
+			Weight:    weight,
+		})
+	}
+	return specs
+}
+
+// decodeDeviceSpecsFromPlanConfig restores outer resources.device declarations.
+// A device without an explicit count defaults to one device, matching the HCL
+// default that the planner applies before exporting.
+func decodeDeviceSpecsFromPlanConfig(val cty.Value) []sandboxspec.DeviceSpec {
+	if val == cty.NilVal {
+		return nil
+	}
+	unmarked, _ := val.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.CanIterateElements() {
+		return nil
+	}
+	var specs []sandboxspec.DeviceSpec
+	for it := unmarked.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		count, ok := readCtyIntAttr(elem, "count")
+		if !ok {
+			count = 1
+		}
+		specs = append(specs, sandboxspec.DeviceSpec{
+			Name:        readCtyStringAttr(elem, "name"),
+			Count:       count,
+			Constraints: decodeConstraintSpecsFromPlanConfig(getCtyAttr(elem, "constraints")),
+			Affinities:  decodeAffinitySpecsFromPlanConfig(getCtyAttr(elem, "affinities")),
+		})
+	}
+	return specs
+}
+
+// defaultPlanOperator mirrors the HCL default when a plan omits the operator.
+func defaultPlanOperator(operator string) string {
+	if operator == "" {
+		return "="
+	}
+	return operator
+}
+
+// readCtyIntAttr reads an integral cty number attribute, reporting whether it
+// was present and known.
+func readCtyIntAttr(val cty.Value, attr string) (int, bool) {
+	v := getCtyAttr(val, attr)
+	if v == cty.NilVal {
+		return 0, false
+	}
+	unmarked, _ := v.UnmarkDeep()
+	if unmarked.IsNull() || !unmarked.IsKnown() || !unmarked.Type().Equals(cty.Number) {
+		return 0, false
+	}
+	i64, accuracy := unmarked.AsBigFloat().Int64()
+	if accuracy != big.Exact {
+		return 0, false
+	}
+	return int(i64), true
 }
 
 func decodeHarnessFromPlanConfig(val cty.Value, fallbackName string) harnessspec.HarnessConfig {
