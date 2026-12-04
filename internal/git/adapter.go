@@ -1,6 +1,9 @@
 package git
 
-import "context"
+import (
+	"context"
+	"strings"
+)
 
 // AuthConfig configures transient host-memory authentication for remote Git commands.
 type AuthConfig struct {
@@ -31,3 +34,40 @@ type Adapter interface {
 	DeleteRemoteBranch(ctx context.Context, repoURL, remoteBranch string, auth AuthConfig) error
 	RebaseCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, workDir string, auth AuthConfig) (RebaseOutcome, error)
 }
+
+// QCBoundary is the pre-round restore anchor of one audited container QC window.
+//
+// Anchor is the commit whose tree is exactly the pre-round worktree. When the worktree was dirty,
+// Anchor is a local synthetic commit created for the window only; RestoreWorkspaceToCommit rewinds
+// the branch pointer back to PreHead afterwards, so a boundary commit never enters the ancestry that
+// checkpoints and work-branch publication push.
+type QCBoundary struct {
+	Anchor  string
+	PreHead string
+	// Synthetic reports whether Anchor is a boundary commit created for this window, i.e. whether
+	// the restore must rewind HEAD back to PreHead to keep the anchor unpublished.
+	Synthetic bool
+}
+
+// Empty reports whether the boundary has no usable restore target.
+func (b QCBoundary) Empty() bool { return strings.TrimSpace(b.Anchor) == "" }
+
+// QCWorkspaceRestorer is the narrow consumer-boundary surface the worker runner needs to audit a
+// read-only container QC round: materialize the current worktree as a local QC boundary commit
+// before the round, then restore the audited workspace to it afterwards.
+//
+// It is deliberately not part of Adapter so host-only fakes of Adapter stay untouched.
+type QCWorkspaceRestorer interface {
+	// CommitQCBoundary materializes the exact current worktree of workspaceDir as a local commit and
+	// returns the resulting restore anchor, so it can later be used as a `git reset --hard` target
+	// that preserves uncommitted Work changes. A clean worktree yields the unchanged HEAD SHA.
+	CommitQCBoundary(ctx context.Context, workspaceDir string, round int) (QCBoundary, error)
+	// RestoreWorkspaceToCommit reverts tracked edits and removes untracked non-ignored paths in
+	// workspaceDir down to boundary.Anchor, returns the reverted workspace-relative paths, and
+	// rewinds HEAD to boundary.PreHead so the anchor stays out of every published history.
+	// `gitignore`d paths are preserved: the clean step never runs with -x/-X, so build and test
+	// caches written by tooling survive the restore.
+	RestoreWorkspaceToCommit(ctx context.Context, workspaceDir string, boundary QCBoundary) ([]string, error)
+}
+
+var _ QCWorkspaceRestorer = (*CLIAdapter)(nil)

@@ -10,7 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
+	"time"
 
+	"github.com/lonegunmanb/sofa/internal/git"
+	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 )
 
@@ -81,6 +85,10 @@ type hostSnapshotEntry struct {
 // hostWorkspaceSnapshot is a deterministic digest of a QC workspace worktree.
 type hostWorkspaceSnapshot struct {
 	Entries map[string]hostSnapshotEntry
+	// Root records the identity of the snapshot root itself. It is only populated for the
+	// container-mode protected roots, where mutating or removing the root is fatal even when every
+	// entry below it stays the same.
+	Root *hostSnapshotEntry
 }
 
 // prepareHostQCWorkspace builds the isolated QC workspace for a nesting-disabled run:
@@ -198,12 +206,22 @@ func (w *hostQCWorkspace) verifyIsolation() error {
 // captureHostQCSourceBaseline snapshots the Work workspace and the artifact/import directories it
 // will publish. Duplicate directories are snapshotted once, keeping the first (workspace) label.
 func captureHostQCSourceBaseline(workspaceDir string, state hostQCStateDirs) (*hostQCSourceBaseline, error) {
-	baseline := &hostQCSourceBaseline{}
-	for _, candidate := range []hostQCSourceRoot{
+	return captureHostQCSourceRoots([]hostQCSourceRoot{
 		{Label: hostQCWorkspaceRootLabel, Dir: workspaceDir},
 		{Label: hostQCArtifactsRootLabel, Dir: state.ArtifactsDir},
 		{Label: hostQCImportsRootLabel, Dir: state.ImportsDir},
-	} {
+	}, false)
+}
+
+// captureHostQCSourceRoots snapshots an ordered candidate set, skipping empty and duplicate
+// directories so a state directory nested inside the workspace is never watched twice.
+//
+// withRootMetadata additionally records each root's own type and permission bits. Container QC uses
+// it for the protected artifact/import roots: a chmod of the root, or replacing an empty root with a
+// differently typed empty node, leaves every descendant entry identical but is still tampering.
+func captureHostQCSourceRoots(candidates []hostQCSourceRoot, withRootMetadata bool) (*hostQCSourceBaseline, error) {
+	baseline := &hostQCSourceBaseline{}
+	for _, candidate := range candidates {
 		cleaned := filepath.Clean(candidate.Dir)
 		if cleaned == "" || cleaned == "." {
 			continue
@@ -222,11 +240,46 @@ func captureHostQCSourceBaseline(workspaceDir string, state hostQCStateDirs) (*h
 		if err != nil {
 			return nil, err
 		}
+		if withRootMetadata {
+			rootEntry, rootErr := hostRootSnapshotEntry(cleaned)
+			if rootErr != nil {
+				return nil, rootErr
+			}
+			snapshot.Root = &rootEntry
+		}
 		candidate.Dir = cleaned
 		candidate.Snapshot = snapshot
 		baseline.Roots = append(baseline.Roots, candidate)
 	}
 	return baseline, nil
+}
+
+// hostRootSnapshotEntry records the type, content identity and permission bits of one protected root
+// itself, never dereferencing a symlink.
+func hostRootSnapshotEntry(dir string) (hostSnapshotEntry, error) {
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return hostSnapshotEntry{}, err
+	}
+	mode := info.Mode()
+	switch {
+	case mode&os.ModeSymlink != 0:
+		target, linkErr := os.Readlink(dir)
+		if linkErr != nil {
+			return hostSnapshotEntry{}, linkErr
+		}
+		return hostSnapshotEntry{Kind: hostEntrySymlink, SHA256: digestString(target), Target: target}, nil
+	case mode.IsDir():
+		return hostSnapshotEntry{Kind: hostEntryDir, Mode: mode.Perm()}, nil
+	case mode.IsRegular():
+		sum, sumErr := digestHostFile(dir)
+		if sumErr != nil {
+			return hostSnapshotEntry{}, sumErr
+		}
+		return hostSnapshotEntry{Kind: hostEntryFile, SHA256: sum, Mode: mode.Perm()}, nil
+	default:
+		return hostSnapshotEntry{Kind: hostEntryOther, Mode: mode.Perm()}, nil
+	}
 }
 
 // copyHostStateDir copies a state directory into the clone. A missing source is an error rather
@@ -415,39 +468,101 @@ func firstHostSnapshotOffender(before, after *hostWorkspaceSnapshot) (string, bo
 	return offenders[0], true
 }
 
-// containerQCWorkspace guards a container-mode read-only QC round. A container-mode node audits the
+// qcWorkspaceRestorer is the narrow consumer boundary the container QC guard needs to roll a dirty
+// audited workspace back to its pre-round state. The runner never execs Git itself; the host-side
+// implementation lives in internal/git.
+type qcWorkspaceRestorer interface {
+	// CommitQCBoundary materializes the exact pre-round worktree and returns its restore anchor.
+	CommitQCBoundary(ctx context.Context, workspaceDir string, round int) (git.QCBoundary, error)
+	// RestoreWorkspaceToCommit resets the workspace to boundary.Anchor, preserving ignored caches,
+	// rewinds HEAD to boundary.PreHead, and returns the reverted workspace-relative paths.
+	RestoreWorkspaceToCommit(ctx context.Context, workspaceDir string, boundary git.QCBoundary) ([]string, error)
+}
+
+// errQCRestoreUnavailable reports a node whose Git adapter cannot restore the audited workspace. The
+// guard still verifies the protected roots, and the missing restore is reported as a C7 warning so a
+// silent skip can never look like a clean window.
+var errQCRestoreUnavailable = errors.New("git adapter does not support container qc workspace restore")
+
+// qcWorkspaceRestorerFor returns the restore surface of adapter, or nil when the adapter cannot
+// restore (host-only fakes and pre-restore implementations).
+func qcWorkspaceRestorerFor(adapter git.Adapter) qcWorkspaceRestorer {
+	if adapter == nil {
+		return nil
+	}
+	restorer, ok := adapter.(qcWorkspaceRestorer)
+	if !ok {
+		return nil
+	}
+	return restorer
+}
+
+// containerQCWorkspace guards a container-mode audited QC window. A container-mode node audits the
 // shared node workspace in place instead of a disposable clone, because every session of the epoch
-// execs into the same container. The guard therefore snapshots the host-mounted trees the QC round
-// can reach - the node workspace plus the artifact and import directories - before the round runs
-// and compares them afterwards, so a gatekeeper or QC session that writes through the mount is
-// rejected before anything is published.
+// execs into the same container. Two different rules apply to the trees the round can reach:
+//
+//   - the artifact and import directories are measurement state: any change there is tampering and
+//     fails the node with the frozen error;
+//   - the workspace is a worktree whose tooling legitimately writes `.gitignore`d build and test
+//     caches, so its mutations are never fatal: the host restore rolls tracked edits and untracked
+//     source files back to the pre-round QC boundary commit and only warns.
 type containerQCWorkspace struct {
 	Round        int
 	WorkspaceDir string
 	State        hostQCStateDirs
-	Baseline     *hostQCSourceBaseline
+	// Baseline covers the artifact and import roots only; the workspace is restored, not compared.
+	Baseline *hostQCSourceBaseline
+	// Boundary is the pre-round restore anchor. It preserves the exact pre-round worktree, including
+	// uncommitted Work changes, and keeps the synthetic boundary commit out of published history.
+	Boundary git.QCBoundary
+	// Restorer performs the host-side restore. Nil disables the restore (no Git restore surface).
+	Restorer qcWorkspaceRestorer
+	// BoundaryErr records why no restore anchor could be materialized. It is never fatal, but it is
+	// always reported: the window ran without a trusted restore target.
+	BoundaryErr error
 }
 
-// captureContainerQCGuard snapshots the container-mode QC window. A nil target (host runtime) or nil
-// guard verifies nothing, so host-runtime nodes keep using hostQCWorkspace.
-func captureContainerQCGuard(target *NodeContainerTarget, workspaceDir string, state hostQCStateDirs, round int) (*containerQCWorkspace, error) {
+// captureContainerQCGuard captures the container-mode QC window. A nil target (host runtime) or nil
+// guard verifies nothing, so host-runtime nodes keep using hostQCWorkspace. The boundary commit runs
+// before the round so the restore target describes exactly the state the round is about to audit.
+func captureContainerQCGuard(target *NodeContainerTarget, workspaceDir string, state hostQCStateDirs, round int, restorer qcWorkspaceRestorer) (*containerQCWorkspace, error) {
 	if target == nil {
 		return nil, nil
 	}
-	baseline, err := captureHostQCSourceBaseline(workspaceDir, state)
+	baseline, err := captureHostQCSourceRoots([]hostQCSourceRoot{
+		{Label: hostQCArtifactsRootLabel, Dir: state.ArtifactsDir},
+		{Label: hostQCImportsRootLabel, Dir: state.ImportsDir},
+	}, true)
 	if err != nil {
 		return nil, fmt.Errorf("worker runner: snapshot container qc round %d: %w", round, err)
 	}
-	return &containerQCWorkspace{
+	guard := &containerQCWorkspace{
 		Round:        round,
 		WorkspaceDir: workspaceDir,
 		State:        state,
 		Baseline:     baseline,
-	}, nil
+		Restorer:     restorer,
+	}
+	if restorer == nil {
+		guard.BoundaryErr = errQCRestoreUnavailable
+		return guard, nil
+	}
+	boundary, boundaryErr := restorer.CommitQCBoundary(context.Background(), workspaceDir, round)
+	if boundaryErr != nil {
+		// A node must never fail because the reset anchor could not be materialized.
+		guard.BoundaryErr = boundaryErr
+		return guard, nil
+	}
+	if boundary.Empty() {
+		guard.BoundaryErr = errors.New("git qc boundary commit: no restore anchor returned")
+		return guard, nil
+	}
+	guard.Boundary = boundary
+	return guard, nil
 }
 
-// verify reports the frozen tamper error when the shared workspace, the artifact directory or the
-// import directory changed during the guarded window.
+// verify reports the frozen tamper error when the artifact or import directory changed during the
+// guarded window. It never reports on the workspace: workspace mutations are restored instead.
 func (w *containerQCWorkspace) verify() error {
 	if w == nil || w.Baseline == nil {
 		return nil
@@ -460,6 +575,18 @@ func (w *containerQCWorkspace) verify() error {
 			}
 			return err
 		}
+		if root.Snapshot != nil && root.Snapshot.Root != nil {
+			currentRoot, rootErr := hostRootSnapshotEntry(root.Dir)
+			if rootErr != nil {
+				if errors.Is(rootErr, os.ErrNotExist) {
+					return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s: .", w.Round, root.Label)
+				}
+				return rootErr
+			}
+			if currentRoot != *root.Snapshot.Root {
+				return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s: .", w.Round, root.Label)
+			}
+		}
 		offender, changed := firstHostSnapshotOffender(root.Snapshot, current)
 		if !changed {
 			continue
@@ -467,4 +594,105 @@ func (w *containerQCWorkspace) verify() error {
 		return fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s: %s", w.Round, root.Label, offender)
 	}
 	return nil
+}
+
+// qcRestoreTimeout bounds one host-side workspace restore so a stuck Git command can never hang the
+// node teardown.
+const qcRestoreTimeout = 2 * time.Minute
+
+// qcRestoreContext detaches the audited-window cleanup from the node context: a cancelled or stalled
+// round must still get its workspace restored before the next phase publishes anything.
+func qcRestoreContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithTimeout(context.WithoutCancel(ctx), qcRestoreTimeout)
+}
+
+// containerQCRestoreWarningKind labels the non-fatal restore warnings emitted through the session
+// warning channel.
+const containerQCRestoreWarningKind = "container_qc_workspace_restore"
+
+// qcRestoreOutcome reports what one container-mode window restore achieved.
+type qcRestoreOutcome struct {
+	// Restored lists the workspace-relative paths the host rolled back.
+	Restored []string
+	// Failed reports that the workspace was not rolled back: the boundary commit, the restore
+	// surface or the restore itself was unavailable. It is always accompanied by one C7 warning and
+	// never fails the node.
+	Failed bool
+}
+
+// restoreWorkspace rolls the audited workspace back to the pre-round QC boundary commit and returns
+// the restore outcome. Workspace mutations are never fatal: a failed or unavailable restore only
+// warns, because ignored build and test caches, and even a wrong-epoch worktree, must not kill a
+// healthy node. Every unavailable or failed path emits exactly one C7 warning, so a skipped restore
+// can never be mistaken for a clean window.
+func (w *containerQCWorkspace) restoreWorkspace(ctx context.Context, round int, warn func(kind, text string)) qcRestoreOutcome {
+	if w == nil {
+		return qcRestoreOutcome{}
+	}
+	failed := func(err error) qcRestoreOutcome {
+		emitQCWorkspaceWarning(warn, fmt.Sprintf("worker runner: container qc round %d: restore workspace failed: %v", round, err))
+		return qcRestoreOutcome{Failed: true}
+	}
+	if w.BoundaryErr != nil {
+		return failed(w.BoundaryErr)
+	}
+	if w.Restorer == nil {
+		return failed(errQCRestoreUnavailable)
+	}
+	if w.Boundary.Empty() {
+		return failed(errors.New("git qc boundary commit: no restore anchor returned"))
+	}
+	restoreCtx, cancel := qcRestoreContext(ctx)
+	defer cancel()
+	restored, err := w.Restorer.RestoreWorkspaceToCommit(restoreCtx, w.WorkspaceDir, w.Boundary)
+	if err != nil {
+		return failed(err)
+	}
+	emitRestoredWorkspaceWarning(round, restored, warn)
+	return qcRestoreOutcome{Restored: restored}
+}
+
+// emitRestoredWorkspaceWarning reports exactly one warning listing the reverted paths, sorted and
+// de-duplicated, so the operator sees what the QC round touched without failing the node.
+func emitRestoredWorkspaceWarning(round int, restored []string, warn func(kind, text string)) {
+	if len(restored) == 0 {
+		return
+	}
+	paths := make([]string, 0, len(restored))
+	seen := make(map[string]struct{}, len(restored))
+	for _, path := range restored {
+		if _, dup := seen[path]; dup {
+			continue
+		}
+		seen[path] = struct{}{}
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	emitQCWorkspaceWarning(warn, fmt.Sprintf("worker runner: container qc round %d restored workspace changes: %s", round, strings.Join(paths, ", ")))
+}
+
+func emitQCWorkspaceWarning(warn func(kind, text string), text string) {
+	if warn == nil {
+		return
+	}
+	warn(containerQCRestoreWarningKind, text)
+}
+
+// qcWorkspaceWarnFunc adapts a node execution request to the non-fatal QC restore warning sink. The
+// text is emitted verbatim as a session warning so the operator sees who was reverted without the
+// node failing.
+func qcWorkspaceWarnFunc(req NodeExecutionRequest) func(kind, text string) {
+	return func(_ string, text string) {
+		if req.OnEvent == nil || strings.TrimSpace(text) == "" {
+			return
+		}
+		req.OnEvent(harnessruntime.Event{
+			TimestampUnixNano: time.Now().UnixNano(),
+			Kind:              harnessruntime.EventSessionWarning,
+			ErrorMessage:      text,
+		})
+	}
 }

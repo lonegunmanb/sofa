@@ -920,8 +920,8 @@ workQCLoop:
 			var gkErr error
 			for _, gatekeeper := range req.Worker.QC.Gatekeepers {
 				// Container mode audits the shared node workspace in place, so the pre-command state
-				// is snapshotted here and compared as soon as that command returns.
-				gatekeeperQCGuard, guardErr := captureContainerQCGuard(nodeContainer, workWorkspaceDir, hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}, gatekeeperAttempt)
+				// is anchored here and restored as soon as that command returns.
+				gatekeeperQCGuard, guardErr := captureContainerQCGuard(nodeContainer, workWorkspaceDir, hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}, gatekeeperAttempt, qcWorkspaceRestorerFor(r.deps.GitAdapter))
 				if guardErr != nil {
 					return NodeOutcome{Status: StatusFailed, FailureReason: guardErr.Error()}, guardErr
 				}
@@ -952,14 +952,9 @@ workQCLoop:
 				if tamperErr := gatekeeperQCGuard.verify(); tamperErr != nil {
 					return NodeOutcome{Status: StatusFailed, FailureReason: tamperErr.Error()}, tamperErr
 				}
-				// A clean-tree gatekeeper restores the writes it detected before reporting them, so the
-				// snapshot guard can no longer observe them: the engine's own dirty-file report is the
-				// remaining tamper evidence and must fail the node instead of turning into a rework.
-				if nodeContainer != nil && gkFail != nil && len(gkFail.DirtyFiles) > 0 {
-					tamperErr := fmt.Errorf("worker runner: qc workspace tampered during read-only QC round %d: %s: %s",
-						gatekeeperAttempt, hostQCWorkspaceRootLabel, gkFail.DirtyFiles[0])
-					return NodeOutcome{Status: StatusFailed, FailureReason: tamperErr.Error()}, tamperErr
-				}
+				// Workspace writes by a gatekeeper command are never fatal: the host restore rolls them
+				// back, warns about the reverted paths and lets the command keep its own verdict.
+				gatekeeperQCGuard.restoreWorkspace(ctx, gatekeeperAttempt, qcWorkspaceWarnFunc(req))
 				if gkErr != nil || gkFail != nil {
 					break
 				}
@@ -1009,7 +1004,7 @@ workQCLoop:
 			refreshBoard()
 			qcRound++
 			qcLedger.SetCurrentRound(qcRound)
-			containerQC, guardErr := captureContainerQCGuard(nodeContainer, workWorkspaceDir, hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}, qcRound)
+			containerQC, guardErr := captureContainerQCGuard(nodeContainer, workWorkspaceDir, hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}, qcRound, qcWorkspaceRestorerFor(r.deps.GitAdapter))
 			if guardErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: guardErr.Error()}, guardErr
 			}
@@ -1045,6 +1040,9 @@ workQCLoop:
 					lastQCRetry = retry
 				},
 			})
+			// Workspace writes are restored, never fatal: ignored caches survive while tracked edits
+			// and stray source files are reverted before the artifact/import comparison runs.
+			containerQC.restoreWorkspace(ctx, qcRound, qcWorkspaceWarnFunc(req))
 			// The in-place audit is verified before the verdict is interpreted, so a QC session that
 			// wrote through the mount can never pass or rework the node.
 			if tamperErr := containerQC.verify(); tamperErr != nil {
@@ -1525,7 +1523,7 @@ func (r *WorkerRunner) runQCNegotiationAttempt(ctx context.Context, p qcNegotiat
 	// The negotiation runs in the shared writable epoch container exactly like the QC round it
 	// belongs to, so it needs the same read-only guard: snapshot the protected roots first, then
 	// close, reap and verify before the result can be persisted or turned into a direct pass.
-	containerGuard, guardErr := captureContainerQCGuard(p.Req.NodeContainer, p.WorkspaceDir, hostQCStateDirs{ArtifactsDir: p.ArtifactsDir, ImportsDir: p.ImportsDir}, p.QCRound)
+	containerGuard, guardErr := captureContainerQCGuard(p.Req.NodeContainer, p.WorkspaceDir, hostQCStateDirs{ArtifactsDir: p.ArtifactsDir, ImportsDir: p.ImportsDir}, p.QCRound, qcWorkspaceRestorerFor(r.deps.GitAdapter))
 	if guardErr != nil {
 		return session.NegotiationResult{}, guardErr
 	}
@@ -1599,6 +1597,9 @@ func (r *WorkerRunner) runQCNegotiationAttempt(ctx context.Context, p qcNegotiat
 		// daemon it left behind could otherwise rewrite the audited trees after verification.
 		r.reapNodeContainerProcesses(p.Req)
 	}
+	// Workspace writes during the negotiation attempt are restored, never fatal; the artifact and
+	// import trees stay strictly compared below.
+	containerGuard.restoreWorkspace(ctx, p.QCRound, qcWorkspaceWarnFunc(p.Req))
 	if tamperErr := containerGuard.verify(); tamperErr != nil {
 		return res, tamperErr
 	}

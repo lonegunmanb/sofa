@@ -52,6 +52,10 @@ type nestingOptions struct {
 	// afterWorkTurn runs once a Work turn has handed off, modelling an inner container that keeps
 	// mutating the worktree after the harness reported completion.
 	afterWorkTurn func(*fakeGitAdapter)
+	// workNegotiationScript and qcNegotiationScript play the two negotiation phases; nil falls back
+	// to the Work/QC script of the same role.
+	workNegotiationScript nestingSessionScript
+	qcNegotiationScript   nestingSessionScript
 }
 
 func nestingSpec() *sandboxspec.ContainerNestingSpec {
@@ -108,6 +112,14 @@ func newNestingHarness(t *testing.T, opts nestingOptions) *nestingHarness {
 	if qcScript == nil {
 		qcScript = nestingQCScript
 	}
+	workNegotiationScript := opts.workNegotiationScript
+	if workNegotiationScript == nil {
+		workNegotiationScript = workScript
+	}
+	qcNegotiationScript := opts.qcNegotiationScript
+	if qcNegotiationScript == nil {
+		qcNegotiationScript = qcScript
+	}
 	baseWorkScript, baseQCScript := workScript, qcScript
 	workScript = func(t *testing.T, cfg harnessruntime.SessionConfig, req runner.SessionLaunchRequest) (harnessruntime.TurnSummary, error) {
 		h.workTurns = append(h.workTurns, req)
@@ -138,8 +150,13 @@ func newNestingHarness(t *testing.T, opts nestingOptions) *nestingHarness {
 	for range pool {
 		openers = append(openers, func(phase string, req runner.SessionLaunchRequest) harnessruntime.Opener {
 			script := workScript
-			if phase == "qc" {
+			switch phase {
+			case "qc":
 				script = qcScript
+			case "work-negotiation":
+				script = workNegotiationScript
+			case "qc-negotiation":
+				script = qcNegotiationScript
 			}
 			return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 				return &scriptedSession{
@@ -438,14 +455,18 @@ func TestRunnerTrustedRepoSurvivesCorruptedWorkGitAndBlocksUnauthorizedWrites(t 
 	assert.Equal(t, workClones[0].dst, lastFF.dst)
 }
 
-// TestRunnerContainerQCAuditIsInPlaceAndTamperRejected covers the shared-container read-only QC
-// window: the epoch container has exactly one workspace mount, so QC audits the Work workspace in
-// place and the snapshot guard is what makes that safe. A QC write is rejected with the frozen
-// tamper text and the trusted repo is never touched.
-func TestRunnerContainerQCAuditIsInPlaceAndTamperRejected(t *testing.T) {
+// TestRunnerContainerQCAuditIsInPlaceAndRestored covers the shared-container read-only QC window:
+// the epoch container has exactly one workspace mount, so QC audits the Work workspace in place and
+// the snapshot guard is what makes artifacts/imports safe. A workspace write is restored on the
+// host instead of failing the node, and the trusted repo is never touched.
+func TestRunnerContainerQCAuditIsInPlaceAndRestored(t *testing.T) {
 	var qcDir string
+	var warnings []string
 	h := newNestingHarness(t, nestingOptions{
 		workNesting: true,
+		setup: func(g *fakeGitAdapter) {
+			g.qcRestorePaths = []string{"qc-scratch.txt"}
+		},
 		qcScript: func(t *testing.T, cfg harnessruntime.SessionConfig, req runner.SessionLaunchRequest) (harnessruntime.TurnSummary, error) {
 			qcDir = req.MountLayout.HostWorkspaceDir
 			require.NoError(t, os.WriteFile(filepath.Join(qcDir, "qc-scratch.txt"), []byte("scratch"), 0o644))
@@ -453,10 +474,14 @@ func TestRunnerContainerQCAuditIsInPlaceAndTamperRejected(t *testing.T) {
 			return harnessruntime.TurnSummary{FinalContent: "ok"}, nil
 		},
 	})
+	h.request.OnEvent = func(ev harnessruntime.Event) {
+		if ev.Kind == harnessruntime.EventSessionWarning {
+			warnings = append(warnings, ev.ErrorMessage)
+		}
+	}
 	outcome, err := h.run(t)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "worker runner: qc workspace tampered during read-only QC round 1: workspace: qc-scratch.txt")
-	assert.Equal(t, runner.StatusFailed, outcome.Status)
+	require.NoError(t, err)
+	assert.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
 
 	require.NotEmpty(t, h.git.cloneCalls, "nesting must still clone the work workspace out of the trusted repo")
 	trustedDir := h.git.cloneCalls[0].src
@@ -465,13 +490,30 @@ func TestRunnerContainerQCAuditIsInPlaceAndTamperRejected(t *testing.T) {
 	assert.Equal(t, workDir, qcDir, "container-mode QC must audit the shared epoch workspace in place")
 	assert.NotEqual(t, trustedDir, qcDir, "QC must never audit inside the trusted repo")
 	assert.Len(t, h.git.cloneCalls, 1, "container-mode QC must not build a per-round clone")
+
+	boundaries := h.git.qcBoundarySnapshot()
+	require.NotEmpty(t, boundaries, "the QC boundary commit must be recorded before the round")
+	restores := h.git.qcRestoreSnapshot()
+	require.NotEmpty(t, restores, "a QC workspace write must trigger a host restore")
+	lastBoundary := boundaries[len(boundaries)-1]
+	lastRestore := restores[len(restores)-1]
+	assert.Equal(t, workDir, lastRestore.workspaceDir)
+	assert.Equal(t, lastBoundary.headSHA, lastRestore.commitSHA)
+	assert.Equal(t, []string{
+		"worker runner: container qc round 1 restored workspace changes: qc-scratch.txt",
+	}, warnings)
 }
 
-// TestRunnerContainerQCGatekeeperWritesAreTamperRejected covers the second guarded window: a
-// deterministic gatekeeper that writes through the shared mount is rejected before its exit code is
-// interpreted, so a mutating gatekeeper can never become the audited state.
-func TestRunnerContainerQCGatekeeperWritesAreTamperRejected(t *testing.T) {
-	h := newNestingHarness(t, nestingOptions{workNesting: true})
+// TestRunnerContainerQCGatekeeperWritesAreRestored covers the second guarded window: a
+// deterministic gatekeeper that writes through the shared mount is rolled back before its exit code
+// is interpreted, so a mutating gatekeeper can never become the audited state.
+func TestRunnerContainerQCGatekeeperWritesAreRestored(t *testing.T) {
+	h := newNestingHarness(t, nestingOptions{
+		workNesting: true,
+		setup: func(g *fakeGitAdapter) {
+			g.qcRestorePaths = []string{"forged.txt"}
+		},
+	})
 	h.engine.calls = nil
 	h.engine.onRun = func(spec sandboxruntime.GatekeeperRunSpec) {
 		// The gatekeeper execs inside the epoch container, so its write lands on the host-mounted
@@ -486,11 +528,23 @@ func TestRunnerContainerQCGatekeeperWritesAreTamperRejected(t *testing.T) {
 	}}
 	h.request.Worker.QC.Criteria = cty.MapVal(map[string]cty.Value{"c": cty.StringVal("ok")})
 
+	var warnings []string
+	h.request.OnEvent = func(ev harnessruntime.Event) {
+		if ev.Kind == harnessruntime.EventSessionWarning {
+			warnings = append(warnings, ev.ErrorMessage)
+		}
+	}
+
 	outcome, err := h.run(t)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "worker runner: qc workspace tampered during read-only QC round 1: workspace: forged.txt")
-	assert.Equal(t, runner.StatusFailed, outcome.Status)
-	assert.Empty(t, h.qcTurns, "a tampering gatekeeper must stop the node before the QC session runs")
+	require.NoError(t, err)
+	assert.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
+	require.NotEmpty(t, h.qcTurns, "a restored gatekeeper write must not stop the QC session")
+	restores := h.git.qcRestoreSnapshot()
+	require.NotEmpty(t, restores, "the gatekeeper write must trigger a host restore")
+	assert.Equal(t, h.git.cloneCalls[0].dst, restores[0].workspaceDir)
+	assert.Equal(t, []string{
+		"worker runner: container qc round 1 restored workspace changes: forged.txt",
+	}, warnings)
 }
 
 func TestRunnerWorkWorkspaceFastForwardKeepsCleanStatus(t *testing.T) {

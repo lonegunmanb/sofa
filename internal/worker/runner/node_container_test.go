@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/blob"
@@ -168,6 +169,135 @@ func TestWorkerRunnerSharedEpochContainerQCTamperIsRejected(t *testing.T) {
 	require.Len(t, h.engine.stoppedContainers, 1, "a tampered node must still be torn down")
 }
 
+// TestWorkerRunnerSharedEpochContainerQCImportsTamperIsRejected pins the second fatal root: an
+// imports mutation still fails the node with the frozen text, because the verdict reads them.
+func TestWorkerRunnerSharedEpochContainerQCImportsTamperIsRejected(t *testing.T) {
+	h := newNestingHarness(t, nestingOptions{
+		qcScript: func(t *testing.T, cfg harnessruntime.SessionConfig, req runner.SessionLaunchRequest) (harnessruntime.TurnSummary, error) {
+			t.Helper()
+			require.NoError(t, os.WriteFile(filepath.Join(req.MountLayout.ImportsDir, "forged.txt"), []byte("x"), 0o644))
+			invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{"decision": "pass", "summary": "ok"})
+			return harnessruntime.TurnSummary{FinalContent: "ok"}, nil
+		},
+	})
+
+	outcome, err := h.run(t)
+	require.Error(t, err)
+	assert.Equal(t, "worker runner: qc workspace tampered during read-only QC round 1: imports: forged.txt", err.Error())
+	assert.Equal(t, runner.StatusFailed, outcome.Status)
+	require.Len(t, h.engine.stoppedContainers, 1, "a tampered node must still be torn down")
+}
+
+// TestWorkerRunnerContainerQCWorkspaceWritesAreRestored pins issue-15: a QC round that writes an
+// ignored cache and an untracked source file no longer fails the node. The workspace is restored to
+// the recorded pre-QC boundary commit and the reverted paths surface as one session warning.
+func TestWorkerRunnerContainerQCWorkspaceWritesAreRestored(t *testing.T) {
+	var warnings []string
+	var cachePath string
+	h := newNestingHarness(t, nestingOptions{
+		qcScript: func(t *testing.T, cfg harnessruntime.SessionConfig, req runner.SessionLaunchRequest) (harnessruntime.TurnSummary, error) {
+			t.Helper()
+			cacheDir := filepath.Join(req.MountLayout.HostWorkspaceDir, "web", "node_modules", ".vite", "vitest")
+			require.NoError(t, os.MkdirAll(cacheDir, 0o755))
+			cachePath = filepath.Join(cacheDir, "results.json")
+			require.NoError(t, os.WriteFile(cachePath, []byte("{}"), 0o644))
+			require.NoError(t, os.WriteFile(filepath.Join(req.MountLayout.HostWorkspaceDir, "qc_scratch.go"), []byte("package scratch\n"), 0o644))
+			invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{"decision": "pass", "summary": "ok"})
+			return harnessruntime.TurnSummary{FinalContent: "ok"}, nil
+		},
+	})
+	// Only the untracked source file is reverted: the `.gitignore`d cache is not even reported by the
+	// restore, exactly like the real `git clean -fd` restore.
+	h.git.qcRestorePaths = []string{"qc_scratch.go"}
+	// The runner deletes the ephemeral exec root when the node returns, so the on-disk state is
+	// inspected while the restore warning is emitted, i.e. right after the restore ran.
+	var cacheSurvived, scratchGone bool
+	h.request.OnEvent = func(ev harnessruntime.Event) {
+		if ev.Kind != harnessruntime.EventSessionWarning {
+			return
+		}
+		warnings = append(warnings, ev.ErrorMessage)
+		if _, statErr := os.Stat(cachePath); statErr == nil {
+			cacheSurvived = true
+		}
+		if _, statErr := os.Stat(filepath.Join(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(filepath.Dir(cachePath))))), "qc_scratch.go")); os.IsNotExist(statErr) {
+			scratchGone = true
+		}
+	}
+
+	outcome, err := h.run(t)
+	require.NoError(t, err)
+	assert.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
+
+	boundaries := h.git.qcBoundarySnapshot()
+	require.NotEmpty(t, boundaries, "the pre-QC boundary commit must be recorded before the round")
+	lastBoundary := boundaries[len(boundaries)-1]
+	restores := h.git.qcRestoreSnapshot()
+	require.NotEmpty(t, restores, "the QC workspace write must trigger a host restore")
+	lastRestore := restores[len(restores)-1]
+	assert.Equal(t, lastBoundary.headSHA, lastRestore.commitSHA, "the restore must target the recorded pre-QC SHA")
+	assert.Equal(t, lastBoundary.workspaceDir, lastRestore.workspaceDir)
+	assert.Equal(t, []string{
+		"worker runner: container qc round 1 restored workspace changes: qc_scratch.go",
+	}, warnings)
+
+	require.NotEmpty(t, cachePath)
+	assert.True(t, strings.HasPrefix(cachePath, lastRestore.workspaceDir+string(os.PathSeparator)),
+		"the cache must be written inside the workspace that is restored")
+	assert.True(t, cacheSurvived, "the ignored tool cache written during the round must survive the restore")
+	assert.True(t, scratchGone, "the untracked source file must be restored away")
+}
+
+// TestWorkerRunnerContainerQCRestoreFailuresNeverFailTheNode pins C7: an unavailable boundary commit,
+// an unavailable restore surface and a failing restore each warn exactly once and let the node finish
+// with its normal verdict.
+func TestWorkerRunnerContainerQCRestoreFailuresNeverFailTheNode(t *testing.T) {
+	cases := []struct {
+		name          string
+		arrange       func(*nestingHarness)
+		expected      string
+		restoreRanFor bool
+	}{
+		{
+			name:     "boundary commit failure",
+			arrange:  func(h *nestingHarness) { h.git.qcBoundaryErr = errors.New("git qc boundary commit: index locked") },
+			expected: "worker runner: container qc round 1: restore workspace failed: git qc boundary commit: index locked",
+		},
+		{
+			name: "restore error",
+			arrange: func(h *nestingHarness) {
+				h.git.qcRestoreErr = errors.New("git qc workspace restore: 1 workspace path(s) survived")
+			},
+			expected:      "worker runner: container qc round 1: restore workspace failed: git qc workspace restore: 1 workspace path(s) survived",
+			restoreRanFor: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var warnings []string
+			h := newNestingHarness(t, nestingOptions{})
+			// Drop the gatekeeper so exactly one audited window (the QC round) is under test.
+			h.request.Worker.QC.Gatekeepers = nil
+			tc.arrange(h)
+			h.request.OnEvent = func(ev harnessruntime.Event) {
+				if ev.Kind == harnessruntime.EventSessionWarning {
+					warnings = append(warnings, ev.ErrorMessage)
+				}
+			}
+
+			outcome, err := h.run(t)
+			require.NoError(t, err, "an unrestorable QC window must never fail the node")
+			assert.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
+			assert.Equal(t, []string{tc.expected}, warnings,
+				"every unavailable restore must warn exactly once")
+			if !tc.restoreRanFor {
+				assert.Empty(t, h.git.qcRestoreSnapshot(), "no restore may run without a trusted anchor")
+			}
+		})
+	}
+}
+
 // TestWorkerRunnerSharedEpochContainerReapFailureIsAWarning pins that a failed reap never invalidates
 // a node: the container is destroyed with the epoch, so the failure is only a session warning.
 func TestWorkerRunnerSharedEpochContainerReapFailureIsAWarning(t *testing.T) {
@@ -264,25 +394,37 @@ func TestWorkerRunnerHostRuntimeSkipsNodeContainer(t *testing.T) {
 	assert.NotEqual(t, workReq.MountLayout.HostWorkspaceDir, qcWS)
 }
 
-// TestWorkerRunnerContainerGatekeeperCleanTreeTamperIsRejected pins QC-003's masking case: a
-// clean-tree gatekeeper restores the write it detected before reporting it, so only the engine's
-// dirty-file report still carries the evidence. Container mode must fail the node immediately with
-// the frozen text instead of degrading the violation into an ordinary rework round.
-func TestWorkerRunnerContainerGatekeeperCleanTreeTamperIsRejected(t *testing.T) {
-	h := newNestingHarness(t, nestingOptions{
-		gatekeeperFailures: []*sandboxruntime.GatekeeperFailure{{
-			Name:       "unit",
-			DirtyFiles: []string{"allowed/forged.txt"},
-		}},
-		maxGatekeeperReworks: 2,
-	})
+// TestWorkerRunnerContainerGatekeeperWorkspaceWritesAreRestored pins QC-003: a container gatekeeper
+// that writes the workspace and still exits as expected is not a gatekeeper failure, so it must not
+// consume a rework. The restore still rolls the write back and warns once.
+func TestWorkerRunnerContainerGatekeeperWorkspaceWritesAreRestored(t *testing.T) {
+	var warnings []string
+	h := newNestingHarness(t, nestingOptions{maxGatekeeperReworks: 1})
+	var forgedPath string
+	h.engine.onRun = func(spec sandboxruntime.GatekeeperRunSpec) {
+		forgedPath = filepath.Join(spec.HostWorkspaceDir, "allowed", "forged.txt")
+		require.NoError(t, os.MkdirAll(filepath.Dir(forgedPath), 0o755))
+		require.NoError(t, os.WriteFile(forgedPath, []byte("forged"), 0o644))
+	}
+	h.git.qcRestorePaths = []string{"allowed/forged.txt"}
+	h.request.OnEvent = func(ev harnessruntime.Event) {
+		if ev.Kind == harnessruntime.EventSessionWarning {
+			warnings = append(warnings, ev.ErrorMessage)
+		}
+	}
 
 	outcome, err := h.run(t)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "worker runner: qc workspace tampered during read-only QC round 1: workspace: allowed/forged.txt")
-	assert.Equal(t, runner.StatusFailed, outcome.Status)
-	require.Len(t, h.engine.calls, 1, "a restored clean-tree violation must fail before another gatekeeper command or rework round")
-	require.Len(t, h.engine.stoppedContainers, 1, "a tampered node must still be torn down")
+	require.NoError(t, err)
+	assert.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
+	require.NotEmpty(t, forgedPath, "the gatekeeper must have run")
+	require.Len(t, h.engine.batches, 1,
+		"a gatekeeper that only wrote the workspace must not consume a rework budget")
+	assert.Len(t, h.workTurns, 1, "a workspace write must not send the node back to Work")
+	require.Len(t, h.engine.stoppedContainers, 1, "the epoch container must be stopped exactly once")
+	assert.Equal(t, []string{
+		"worker runner: container qc round 1 restored workspace changes: allowed/forged.txt",
+	}, warnings, "a gatekeeper workspace write must surface exactly one restore warning")
+	require.NotEmpty(t, h.git.qcRestoreSnapshot(), "the workspace write must trigger a host restore")
 }
 
 // TestWorkerRunnerContainerGatekeepersAreGuardedPerCommand pins QC-003's ordering guarantee: every
@@ -351,4 +493,101 @@ func TestWorkerRunnerSharedEpochContainerStopsOnCancellation(t *testing.T) {
 	assert.Equal(t, h.engine.nodeContainers[0].ContainerName, h.engine.stoppedContainers[0])
 	require.Len(t, h.engine.stopNodeCtxErrs, 1)
 	assert.NoError(t, h.engine.stopNodeCtxErrs[0], "teardown must run on a fresh context the caller cancellation cannot poison")
+}
+
+// TestWorkerRunnerContainerQCNegotiationWorkspaceWritesAreRestored pins issue-15 for the negotiation
+// window: a QC-negotiation turn that writes the epoch workspace is rolled back with exactly one
+// warning, the node keeps its normal verdict, and the ruling it made is still persisted.
+func TestWorkerRunnerContainerQCNegotiationWorkspaceWritesAreRestored(t *testing.T) {
+	var warnings []string
+	qcTurns := 0
+	negotiationWorkTurns := 0
+	h := newNestingHarness(t, nestingOptions{
+		maxQCReworks: 2,
+		workSessions: 4,
+		qcSessions:   3,
+		workNegotiationScript: func(t *testing.T, cfg harnessruntime.SessionConfig, _ runner.SessionLaunchRequest) (harnessruntime.TurnSummary, error) {
+			negotiationWorkTurns++
+			// Round 1 disputes the blocker, round 2 accepts it so the node reworks instead of
+			// exhausting the negotiation budget.
+			action := "dispute"
+			if negotiationWorkTurns > 1 {
+				action = "accept"
+			}
+			invokeToolMustOK(t, cfg, session.ToolSofaQCRespondReview, map[string]any{
+				"decisions": []map[string]any{{
+					"issue_id":  "QC-001",
+					"action":    action,
+					"rationale": "worker analysis of QC-001",
+				}},
+			})
+			return harnessruntime.TurnSummary{FinalContent: action}, nil
+		},
+		qcNegotiationScript: func(t *testing.T, cfg harnessruntime.SessionConfig, req runner.SessionLaunchRequest) (harnessruntime.TurnSummary, error) {
+			// The negotiation turn writes one untracked source file into the epoch workspace. This runs
+			// on the session goroutine, so failures are reported without t.FailNow.
+			if err := os.WriteFile(filepath.Join(req.MountLayout.HostWorkspaceDir, "negotiation_scratch.go"), []byte("package negotiation\n"), 0o644); err != nil {
+				t.Errorf("write negotiation scratch file: %v", err)
+			}
+			invokeToolMustOK(t, cfg, session.ToolSofaQCResolveDisputes, map[string]any{
+				"rulings": []map[string]any{{
+					"issue_id":  "QC-001",
+					"ruling":    "uphold",
+					"rationale": "the blocker remains valid",
+				}},
+			})
+			return harnessruntime.TurnSummary{FinalContent: "upheld"}, nil
+		},
+		qcScript: func(t *testing.T, cfg harnessruntime.SessionConfig, _ runner.SessionLaunchRequest) (harnessruntime.TurnSummary, error) {
+			qcTurns++
+			if qcTurns == 1 {
+				invokeToolMustOK(t, cfg, session.ToolSofaQCOpenIssues, map[string]any{
+					"issues": []map[string]any{{
+						"criterion": "c",
+						"code":      "blocker",
+						"message":   "real blocker",
+					}},
+				})
+				invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{
+					"decision": "revise",
+					"summary":  "blocker found",
+				})
+				return harnessruntime.TurnSummary{FinalContent: "revise"}, nil
+			}
+			invokeToolMustOK(t, cfg, session.ToolSofaQCResolveIssues, map[string]any{
+				"ids":                 []string{"QC-001"},
+				"resolution_evidence": "verified repair",
+			})
+			invokeToolMustOK(t, cfg, session.ToolSofaQCSubmitVerdict, map[string]any{
+				"decision": "pass",
+				"summary":  "all blockers fixed",
+			})
+			return harnessruntime.TurnSummary{FinalContent: "pass"}, nil
+		},
+	})
+	// The gatekeeper window is not the subject here, so only the QC windows are under test.
+	h.request.Worker.QC.Gatekeepers = nil
+	h.request.Worker.QC.MaxQCNegotiationRounds = 2
+	h.request.OnEvent = func(ev harnessruntime.Event) {
+		if ev.Kind == harnessruntime.EventSessionWarning {
+			warnings = append(warnings, ev.ErrorMessage)
+		}
+	}
+	h.git.qcRestorePaths = []string{"negotiation_scratch.go"}
+
+	outcome, err := h.run(t)
+	require.NoError(t, err)
+	assert.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
+	require.Len(t, h.phases("qc-negotiation"), 1, "one negotiation window must have been audited")
+
+	boundaries := h.git.qcBoundarySnapshot()
+	require.Len(t, boundaries, 3, "QC round 1, negotiation and QC round 2 each need an anchor")
+	assert.Equal(t, 2, boundaries[2].round, "the final anchor belongs to QC round 2")
+	restores := h.git.qcRestoreSnapshot()
+	require.Len(t, restores, 3, "every audited window must restore")
+	assert.Equal(t, boundaries[1].headSHA, restores[1].commitSHA,
+		"the negotiation restore must target its own pre-round anchor")
+	assert.Equal(t, []string{
+		"worker runner: container qc round 1 restored workspace changes: negotiation_scratch.go",
+	}, warnings, "only the negotiation write must surface a restore warning")
 }
