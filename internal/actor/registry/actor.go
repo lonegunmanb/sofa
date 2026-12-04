@@ -195,6 +195,11 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *Registe
 		if arch != "" {
 			existing.Arch = arch
 		}
+		existing.TotalMilliCPU = req.TotalMilliCPU
+		existing.AllocatableMilliCPU = req.AllocatableMilliCPU
+		existing.TotalMemoryBytes = req.TotalMemoryBytes
+		existing.AllocatableMemoryBytes = req.AllocatableMemoryBytes
+		existing.Attributes = cloneAttributes(req.Attributes)
 		existing.Status = StatusHealthy
 		existing.LastHeartbeatAt = a.clock()
 		existing.ConsecutiveFailures = 0
@@ -203,13 +208,18 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *Registe
 	} else {
 		now := a.clock()
 		state.Processes[processID] = ProcessRecord{
-			ProcessID:       processID,
-			AppID:           appID,
-			MaxConcurrency:  maxConc,
-			Arch:            arch,
-			Status:          StatusHealthy,
-			RegisteredAt:    now,
-			LastHeartbeatAt: now,
+			ProcessID:              processID,
+			AppID:                  appID,
+			MaxConcurrency:         maxConc,
+			Arch:                   arch,
+			TotalMilliCPU:          req.TotalMilliCPU,
+			AllocatableMilliCPU:    req.AllocatableMilliCPU,
+			TotalMemoryBytes:       req.TotalMemoryBytes,
+			AllocatableMemoryBytes: req.AllocatableMemoryBytes,
+			Attributes:             cloneAttributes(req.Attributes),
+			Status:                 StatusHealthy,
+			RegisteredAt:           now,
+			LastHeartbeatAt:        now,
 		}
 	}
 
@@ -439,6 +449,7 @@ func (a *ProcessRegistryActor) ListProcesses(ctx context.Context, _ *ListProcess
 
 	procs := make([]ProcessRecord, 0, len(state.Processes))
 	for _, p := range state.Processes {
+		p.Attributes = cloneAttributes(p.Attributes)
 		procs = append(procs, p)
 	}
 	sort.Slice(procs, func(i, j int) bool {
@@ -853,4 +864,16 @@ func NewClientStub(client daprclient.Client) *ClientStub {
 		client.ImplActorClientStub(stub)
 	}
 	return stub
+}
+
+// cloneAttributes returns an independent copy so callers cannot mutate persisted state.
+func cloneAttributes(attributes map[string]string) map[string]string {
+	if len(attributes) == 0 {
+		return nil
+	}
+	cloned := make(map[string]string, len(attributes))
+	for key, value := range attributes {
+		cloned[key] = value
+	}
+	return cloned
 }

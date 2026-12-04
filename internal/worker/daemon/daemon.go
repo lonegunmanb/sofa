@@ -296,8 +296,14 @@ type Options struct {
 	DevMode        bool
 	MaxConcurrency int
 	Arch           string
-	Registry       RegistryClient
-	PubSub         PubSubPublisher
+	// Host capacity and labels forwarded verbatim into every RegisterProcessReq.
+	TotalMilliCPU          int64
+	AllocatableMilliCPU    int64
+	TotalMemoryBytes       uint64
+	AllocatableMemoryBytes uint64
+	Attributes             map[string]string
+	Registry               RegistryClient
+	PubSub                 PubSubPublisher
 	// BlobStore is the optional process-wide store. When it is nil the daemon runs in
 	// zero-credential mode and builds one presigned store per task from the URLs carried
 	// by the task request; a non-nil store always wins (single-node and explicit
@@ -553,10 +559,15 @@ func (d *WorkerDaemon) Start(ctx context.Context) error {
 	d.mu.Unlock()
 
 	if _, err := d.opts.Registry.RegisterProcess(ctx, &registry.RegisterProcessReq{
-		ProcessID:      pid,
-		AppID:          appID,
-		MaxConcurrency: d.opts.MaxConcurrency,
-		Arch:           d.opts.Arch,
+		ProcessID:              pid,
+		AppID:                  appID,
+		MaxConcurrency:         d.opts.MaxConcurrency,
+		Arch:                   d.opts.Arch,
+		TotalMilliCPU:          d.opts.TotalMilliCPU,
+		AllocatableMilliCPU:    d.opts.AllocatableMilliCPU,
+		TotalMemoryBytes:       d.opts.TotalMemoryBytes,
+		AllocatableMemoryBytes: d.opts.AllocatableMemoryBytes,
+		Attributes:             d.opts.Attributes,
 	}); err != nil {
 		return fmt.Errorf("daemon: initial register process: %w", err)
 	}
@@ -660,10 +671,15 @@ func (d *WorkerDaemon) selfFenceAndRotate(ctx context.Context, deadPID string) {
 
 	regCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	_, _ = d.opts.Registry.RegisterProcess(regCtx, &registry.RegisterProcessReq{
-		ProcessID:      newPID,
-		AppID:          newAppID,
-		MaxConcurrency: d.opts.MaxConcurrency,
-		Arch:           d.opts.Arch,
+		ProcessID:              newPID,
+		AppID:                  newAppID,
+		MaxConcurrency:         d.opts.MaxConcurrency,
+		Arch:                   d.opts.Arch,
+		TotalMilliCPU:          d.opts.TotalMilliCPU,
+		AllocatableMilliCPU:    d.opts.AllocatableMilliCPU,
+		TotalMemoryBytes:       d.opts.TotalMemoryBytes,
+		AllocatableMemoryBytes: d.opts.AllocatableMemoryBytes,
+		Attributes:             d.opts.Attributes,
 	})
 	cancel()
 }

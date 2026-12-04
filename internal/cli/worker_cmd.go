@@ -25,6 +25,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	"github.com/lonegunmanb/sofa/internal/sysinfo"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -42,6 +43,9 @@ func newWorkerCommand(opts Options) *cobra.Command {
 		stateDir       string
 		tempDir        string
 		runtimeBin     string
+		memoryReserve  string
+		cpuReserve     string
+		metaFlags      []string
 		bf             blobStoreFlags
 	)
 
@@ -52,6 +56,19 @@ func newWorkerCommand(opts Options) *cobra.Command {
 		RunE: func(command *cobra.Command, _ []string) error {
 			ctx := command.Context()
 			lookup := lookupEnvFunc(opts)
+
+			resolvedHost, err := resolveHostCapacity(ctx, hostCapacityFlags{
+				MemoryReserve: memoryReserve,
+				CPUReserve:    cpuReserve,
+				Meta:          metaFlags,
+				Reader:        opts.HostReader,
+			})
+			if err != nil {
+				return err
+			}
+			if resolvedHost.Warning != "" && command.ErrOrStderr() != nil {
+				_, _ = fmt.Fprintf(command.ErrOrStderr(), "sofa worker: warning: %s\n", resolvedHost.Warning)
+			}
 
 			resolvedListen := strings.TrimSpace(listen)
 			if resolvedListen == "" {
@@ -140,19 +157,24 @@ func newWorkerCommand(opts Options) *cobra.Command {
 			platform := detectTargetPlatformBestEffort(ctx, containerEng)
 
 			adapter := &daprControlPlaneAdapter{provider: cpClientProvider}
-			wd, err := daemon.New(daemon.Options{
-				AppID:          resolvedAppID,
-				DevMode:        false,
-				MaxConcurrency: maxConcurrency,
-				Arch:           platform.Key(),
-				Registry:       adapter,
-				PubSub:         adapter,
-				BlobStore:      blobStore,
-				SandboxEngine:  eng,
-				NodeReporter:   adapter,
-				MergeReporter:  adapter,
-				TempDir:        resolvedTempDir,
-				PluginDir:      strings.TrimSpace(pluginDir),
+			wd, err := workerDaemonNew(daemon.Options{
+				AppID:                  resolvedAppID,
+				DevMode:                false,
+				MaxConcurrency:         maxConcurrency,
+				Arch:                   platform.Key(),
+				TotalMilliCPU:          resolvedHost.Capacity.TotalMilliCPU,
+				AllocatableMilliCPU:    resolvedHost.Capacity.AllocatableMilliCPU,
+				TotalMemoryBytes:       resolvedHost.Capacity.TotalMemoryBytes,
+				AllocatableMemoryBytes: resolvedHost.Capacity.AllocatableMemoryBytes,
+				Attributes:             resolvedHost.Attributes,
+				Registry:               adapter,
+				PubSub:                 adapter,
+				BlobStore:              blobStore,
+				SandboxEngine:          eng,
+				NodeReporter:           adapter,
+				MergeReporter:          adapter,
+				TempDir:                resolvedTempDir,
+				PluginDir:              strings.TrimSpace(pluginDir),
 				TaskBlobURLMinter: func(ctx context.Context, runID, nodeAddr string, epoch uint64) (presigned.URLMinter, error) {
 					remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(cpClientProvider(), runID, nodeAddr, epoch)
 					if cpErr != nil {
@@ -256,6 +278,9 @@ func newWorkerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&stateDir, "state-dir", "", "optional worker state/cache directory")
 	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "temporary workspace root")
 	cmd.Flags().StringVar(&runtimeBin, "runtime-bin", "podman", "container runtime CLI binary (podman, docker, nerdctl)")
+	cmd.Flags().StringVar(&memoryReserve, "memory-reserve", "", "memory reserved for the host; auto: min(1GiB, 10% of total RAM)")
+	cmd.Flags().StringVar(&cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host (decimal, e.g. 0.5)")
+	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "node label key=value (repeatable)")
 	bindBlobStoreFlags(cmd, &bf)
 	return cmd
 }
@@ -311,3 +336,66 @@ var (
 	_ = merge.ActorType
 	_ = node.ActorType
 )
+
+// workerDaemonNew makes daemon construction injectable so startup tests can capture the
+// resolved capacity/labels without a live Dapr sidecar.
+var workerDaemonNew = daemon.New
+
+// hostCapacityFlags are the startup knobs that shape the reported node capacity.
+type hostCapacityFlags struct {
+	MemoryReserve    string
+	CPUReserve       string
+	Meta             []string
+	AllowHostSandbox bool
+	Reader           sysinfo.HostReader
+}
+
+// resolvedHostCapacity is the probe result. CapacityKnown is false when the host memory
+// reader failed; startup then continues with attributes only and a warning.
+type resolvedHostCapacity struct {
+	Capacity      sysinfo.Capacity
+	Attributes    map[string]string
+	CapacityKnown bool
+	Warning       string
+}
+
+// resolveHostCapacity validates --meta and reserve literals and probes the host. Flag and
+// validation errors are fatal; a failing host reader becomes a warning so the worker can
+// still register its attributes.
+func resolveHostCapacity(ctx context.Context, flags hostCapacityFlags) (resolvedHostCapacity, error) {
+	meta, err := sysinfo.ParseMeta(flags.Meta)
+	if err != nil {
+		return resolvedHostCapacity{}, err
+	}
+	reserveOpts := sysinfo.ReserveOptions{
+		MemoryReserve: flags.MemoryReserve,
+		CPUReserve:    flags.CPUReserve,
+	}
+	// Flag validity must never depend on hardware availability: reject bad literals before
+	// probing so a degrading host reader cannot turn `--memory-reserve=abc` into a warning.
+	if err := sysinfo.ValidateReserveLiterals(reserveOpts); err != nil {
+		return resolvedHostCapacity{}, err
+	}
+	info, probeErr := sysinfo.Probe(ctx, sysinfo.ProbeOptions{
+		Reader:           flags.Reader,
+		Meta:             meta,
+		AllowHostSandbox: flags.AllowHostSandbox,
+	})
+	resolved := resolvedHostCapacity{Attributes: info.Attributes}
+	if probeErr != nil {
+		// Memory is unavailable, but a known CPU total can still reject a reserve that
+		// leaves no allocatable CPU.
+		if err := sysinfo.ValidateCPUReserve(info.TotalMilliCPU, flags.CPUReserve); err != nil {
+			return resolvedHostCapacity{}, err
+		}
+		resolved.Warning = probeErr.Error()
+		return resolved, nil
+	}
+	capacity, err := sysinfo.ComputeCapacity(info, reserveOpts)
+	if err != nil {
+		return resolvedHostCapacity{}, err
+	}
+	resolved.Capacity = capacity
+	resolved.CapacityKnown = true
+	return resolved, nil
+}

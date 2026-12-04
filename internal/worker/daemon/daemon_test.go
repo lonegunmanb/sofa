@@ -3959,3 +3959,64 @@ func TestWorkerDaemon_RunMergeCandidateForwardsStrategy(t *testing.T) {
 			"daemon must normalize the strategy to one of the canonical values before dispatch")
 	}
 }
+
+func TestWorkerDaemonRegistrationCarriesCapacityAndAttributes(t *testing.T) {
+	t.Parallel()
+
+	reg := &fakeRegistryClient{}
+	reg.onHeartbeat = func(req registry.HeartbeatReq) registry.HeartbeatResp {
+		if req.ProcessID == "proc-capacity" {
+			return registry.HeartbeatResp{Status: registry.StatusDead, FenceRequired: true}
+		}
+		return registry.HeartbeatResp{Status: registry.StatusHealthy}
+	}
+	store, err := blob.NewLocalStore(t.TempDir())
+	require.NoError(t, err)
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:              "proc-capacity",
+		AppID:                  "sofa-worker-proc-capacity",
+		MaxConcurrency:         registry.DefaultWorkerMaxConcurrency,
+		Arch:                   "linux/amd64",
+		Registry:               reg,
+		BlobStore:              store,
+		TotalMilliCPU:          16000,
+		AllocatableMilliCPU:    15000,
+		TotalMemoryBytes:       64 << 30,
+		AllocatableMemoryBytes: 63 << 30,
+		Attributes:             map[string]string{"meta.pool": "gpu-ci", "os": "linux"},
+		HeartbeatInterval:      25 * time.Millisecond,
+		OnFence:                func(context.Context, string) {},
+		NodeExecutor: funcNodeExecutor(func(context.Context, runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+			return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+		}),
+		MergeExecutor: funcMergeExecutor(func(context.Context, runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+			return runner.MergeCandidateResult{Status: runner.MergeStatusSucceeded}, nil
+		}),
+	})
+	require.NoError(t, err)
+
+	runCtx, cancelRun := context.WithCancel(context.Background())
+	defer cancelRun()
+	require.NoError(t, d.Start(runCtx))
+	defer func() {
+		_ = d.Stop(context.Background())
+	}()
+
+	require.Eventually(t, func() bool {
+		return len(reg.Registrations()) >= 2
+	}, 3*time.Second, 15*time.Millisecond)
+
+	regs := reg.Registrations()
+	require.GreaterOrEqual(t, len(regs), 2)
+	for i, req := range regs {
+		assert.Equal(t, int64(16000), req.TotalMilliCPU, "registration %d total cpu", i)
+		assert.Equal(t, int64(15000), req.AllocatableMilliCPU, "registration %d allocatable cpu", i)
+		assert.Equal(t, uint64(64<<30), req.TotalMemoryBytes, "registration %d total memory", i)
+		assert.Equal(t, uint64(63<<30), req.AllocatableMemoryBytes, "registration %d allocatable memory", i)
+		assert.Equal(t, "gpu-ci", req.Attributes["meta.pool"], "registration %d meta label", i)
+		assert.Equal(t, "linux", req.Attributes["os"], "registration %d os attribute", i)
+	}
+	assert.NotEqual(t, regs[0].ProcessID, regs[1].ProcessID,
+		"second registration must be the post-fence rotated process id")
+}

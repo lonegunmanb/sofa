@@ -631,3 +631,151 @@ func TestProcessRegistryActor_ThreeStateLivenessRecoveryAndDeadNotification(t *t
 	assert.Equal(t, "p2", reclaim.ProcessID)
 	assert.NotEqual(t, l1.LeaseID, reclaim.LeaseID)
 }
+
+func reloadRegistryActor(sm *memoryStateManager) *registry.ProcessRegistryActor {
+	a := registry.NewProcessRegistryActor(registry.Options{
+		Clock:          time.Now,
+		SuspectTimeout: 15 * time.Second,
+		ProbeInterval:  3 * time.Second,
+		DeadThreshold:  3,
+	})
+	a.SetID(registry.GlobalActorID)
+	a.SetStateManager(sm)
+	return a
+}
+
+func TestRegisterProcessStoresCapacityAndAttributes(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	actor, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	req := &registry.RegisterProcessReq{
+		ProcessID:              "proc-capacity",
+		AppID:                  "app-capacity",
+		MaxConcurrency:         4,
+		Arch:                   "amd64",
+		TotalMilliCPU:          16000,
+		AllocatableMilliCPU:    15000,
+		TotalMemoryBytes:       64 << 30,
+		AllocatableMemoryBytes: 63 << 30,
+		Attributes:             map[string]string{"os": "linux", "meta.pool": "gpu-ci"},
+	}
+	_, err := actor.RegisterProcess(ctx, req)
+	require.NoError(t, err)
+
+	resp, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, resp.Processes, 1)
+	got := resp.Processes[0]
+	assert.Equal(t, int64(16000), got.TotalMilliCPU)
+	assert.Equal(t, int64(15000), got.AllocatableMilliCPU)
+	assert.Equal(t, uint64(64<<30), got.TotalMemoryBytes)
+	assert.Equal(t, uint64(63<<30), got.AllocatableMemoryBytes)
+	assert.Equal(t, map[string]string{"os": "linux", "meta.pool": "gpu-ci"}, got.Attributes)
+
+	req.Attributes["meta.pool"] = "mutated-after-register"
+	resp, err = reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	assert.Equal(t, "gpu-ci", resp.Processes[0].Attributes["meta.pool"], "registry must clone attributes on write")
+
+	_, err = actor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:              "proc-capacity",
+		AppID:                  "app-capacity",
+		MaxConcurrency:         8,
+		Arch:                   "arm64",
+		TotalMilliCPU:          8000,
+		AllocatableMilliCPU:    7000,
+		TotalMemoryBytes:       32 << 30,
+		AllocatableMemoryBytes: 31 << 30,
+		Attributes:             map[string]string{"os": "linux", "meta.pool": "cpu-ci"},
+	})
+	require.NoError(t, err)
+
+	resp, err = reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	got = resp.Processes[0]
+	assert.Equal(t, int64(8000), got.TotalMilliCPU)
+	assert.Equal(t, int64(7000), got.AllocatableMilliCPU)
+	assert.Equal(t, uint64(32<<30), got.TotalMemoryBytes)
+	assert.Equal(t, uint64(31<<30), got.AllocatableMemoryBytes)
+	assert.Equal(t, "cpu-ci", got.Attributes["meta.pool"])
+	assert.Equal(t, 8, got.MaxConcurrency)
+	assert.Equal(t, "arm64", got.Arch)
+}
+
+func TestRegistryCapacityWireNames(t *testing.T) {
+	t.Parallel()
+
+	req := registry.RegisterProcessReq{
+		ProcessID:              "proc-wire",
+		AppID:                  "app-wire",
+		TotalMilliCPU:          16000,
+		AllocatableMilliCPU:    15000,
+		TotalMemoryBytes:       64 << 30,
+		AllocatableMemoryBytes: 63 << 30,
+		Attributes:             map[string]string{"meta.pool": "gpu-ci"},
+	}
+	rawReq, err := json.Marshal(req)
+	require.NoError(t, err)
+	var reqKeys map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(rawReq, &reqKeys))
+	for _, key := range []string{
+		"total_milli_cpu", "allocatable_milli_cpu",
+		"total_memory_bytes", "allocatable_memory_bytes", "attributes",
+	} {
+		_, ok := reqKeys[key]
+		assert.True(t, ok, "RegisterProcessReq JSON must use the frozen wire name %q: %s", key, rawReq)
+	}
+
+	rec := registry.ProcessRecord{
+		ProcessID:              "proc-wire",
+		AppID:                  "app-wire",
+		TotalMilliCPU:          16000,
+		AllocatableMilliCPU:    15000,
+		TotalMemoryBytes:       64 << 30,
+		AllocatableMemoryBytes: 63 << 30,
+		Attributes:             map[string]string{"meta.pool": "gpu-ci"},
+	}
+	rawRec, err := json.Marshal(rec)
+	require.NoError(t, err)
+	var recKeys map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(rawRec, &recKeys))
+	for _, key := range []string{
+		"total_milli_cpu", "allocatable_milli_cpu",
+		"total_memory_bytes", "allocatable_memory_bytes", "attributes",
+	} {
+		_, ok := recKeys[key]
+		assert.True(t, ok, "ProcessRecord JSON must use the frozen wire name %q: %s", key, rawRec)
+	}
+
+	// attributes is omitempty: a record without attributes must not emit the key.
+	noAttrs, err := json.Marshal(registry.ProcessRecord{ProcessID: "p", AppID: "a"})
+	require.NoError(t, err)
+	var noAttrsKeys map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(noAttrs, &noAttrsKeys))
+	_, present := noAttrsKeys["attributes"]
+	assert.False(t, present, "attributes must be omitted when nil: %s", noAttrs)
+}
+
+func TestRegistryReadsLegacyRecordWithoutCapacityFields(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	_, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	// Seed a payload that predates slice 062: no capacity keys and no attributes.
+	legacy := []byte(`{"processes":{"proc-legacy":{"process_id":"proc-legacy","app_id":"app-legacy","max_concurrency":2,"active_slots":0,"arch":"amd64","status":"HEALTHY","registered_at":"2026-01-01T00:00:00Z","last_heartbeat_at":"2026-01-01T00:00:00Z","consecutive_failures":0}}}`)
+	sm.mu.Lock()
+	sm.persisted["process_registry_v1"] = legacy
+	sm.mu.Unlock()
+
+	resp, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, resp.Processes, 1)
+	got := resp.Processes[0]
+	assert.Equal(t, "proc-legacy", got.ProcessID)
+	assert.Equal(t, int64(0), got.TotalMilliCPU)
+	assert.Equal(t, int64(0), got.AllocatableMilliCPU)
+	assert.Equal(t, uint64(0), got.TotalMemoryBytes)
+	assert.Equal(t, uint64(0), got.AllocatableMemoryBytes)
+	assert.Empty(t, got.Attributes)
+}

@@ -89,6 +89,9 @@ func newServerCommand(opts Options) *cobra.Command {
 		appAPIToken    string
 		daprGRPCPort   string
 		stallTimeout   time.Duration
+		memoryReserve  string
+		cpuReserve     string
+		metaFlags      []string
 		bf             blobStoreFlags
 	)
 
@@ -128,17 +131,37 @@ func newServerCommand(opts Options) *cobra.Command {
 			}
 
 			if dev {
+				// Worker capacity belongs to the co-located WorkerDaemon only. A
+				// control-plane-only server launches no worker, so it must never probe
+				// hardware or validate worker reserve/label flags.
+				resolvedHost, err := resolveHostCapacity(ctx, hostCapacityFlags{
+					MemoryReserve: memoryReserve,
+					CPUReserve:    cpuReserve,
+					Meta:          metaFlags,
+					Reader:        opts.HostReader,
+				})
+				if err != nil {
+					return err
+				}
+				if resolvedHost.Warning != "" && command.ErrOrStderr() != nil {
+					_, _ = fmt.Fprintf(command.ErrOrStderr(), "sofa server: warning: %s\n", resolvedHost.Warning)
+				}
 				return runDevServer(ctx, command, opts, devServerConfig{
-					PublicAddr:     resolvedPublic,
-					InternalAddr:   resolvedInternal,
-					APIToken:       resolvedToken,
-					StateDir:       stateDir,
-					MaxConcurrency: maxConcurrency,
-					PluginDir:      pluginDir,
-					TempDir:        tempDir,
-					RuntimeBin:     runtimeBin,
-					StallTimeout:   resolvedStallTimeout,
-					BlobFlags:      bf,
+					PublicAddr:             resolvedPublic,
+					InternalAddr:           resolvedInternal,
+					APIToken:               resolvedToken,
+					StateDir:               stateDir,
+					MaxConcurrency:         maxConcurrency,
+					PluginDir:              pluginDir,
+					TempDir:                tempDir,
+					RuntimeBin:             runtimeBin,
+					StallTimeout:           resolvedStallTimeout,
+					BlobFlags:              bf,
+					TotalMilliCPU:          resolvedHost.Capacity.TotalMilliCPU,
+					AllocatableMilliCPU:    resolvedHost.Capacity.AllocatableMilliCPU,
+					TotalMemoryBytes:       resolvedHost.Capacity.TotalMemoryBytes,
+					AllocatableMemoryBytes: resolvedHost.Capacity.AllocatableMemoryBytes,
+					Attributes:             resolvedHost.Attributes,
 				})
 			}
 
@@ -175,6 +198,9 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().IntVar(&maxConcurrency, "max-concurrency", 2, "maximum concurrent node tasks for co-located --dev worker")
 	cmd.Flags().StringVar(&pluginDir, "plugin-dir", "", "local harness plugin discovery directory")
 	cmd.Flags().StringVar(&runtimeBin, "runtime-bin", "podman", "container runtime CLI binary (podman, docker, nerdctl)")
+	cmd.Flags().StringVar(&memoryReserve, "memory-reserve", "", "memory reserved for the host; auto: min(1GiB, 10% of total RAM)")
+	cmd.Flags().StringVar(&cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host (decimal, e.g. 0.5)")
+	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "node label key=value (repeatable)")
 	cmd.Flags().DurationVar(&stallTimeout, "stall-timeout", server.DefaultStallTimeout, "harness stall watchdog threshold; 0 disables it (env: SOFA_STALL_TIMEOUT)")
 	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "worker scratch directory for --dev mode (defaults to <state-dir>/worker-tmp)")
 	cmd.Flags().StringVar(&apiToken, "api-token", "", "API Bearer token (env: SOFA_API_TOKEN)")
@@ -234,6 +260,12 @@ type devServerConfig struct {
 	RuntimeBin     string
 	StallTimeout   time.Duration
 	BlobFlags      blobStoreFlags
+
+	TotalMilliCPU          int64
+	AllocatableMilliCPU    int64
+	TotalMemoryBytes       uint64
+	AllocatableMemoryBytes uint64
+	Attributes             map[string]string
 }
 
 func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg devServerConfig) error {
@@ -283,20 +315,25 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	}
 
 	adapter := &daprControlPlaneAdapter{provider: cpClientProvider}
-	wd, err := daemon.New(daemon.Options{
-		AppID:          "sofa-dev",
-		FixedAppID:     "sofa-dev",
-		DevMode:        true,
-		MaxConcurrency: maxConc,
-		Arch:           platform.Key(),
-		Registry:       adapter,
-		PubSub:         adapter,
-		BlobStore:      blobStore,
-		SandboxEngine:  eng,
-		NodeReporter:   adapter,
-		MergeReporter:  adapter,
-		TempDir:        DevWorkerTempDir(absStateDir, cfg.TempDir),
-		PluginDir:      strings.TrimSpace(cfg.PluginDir),
+	wd, err := workerDaemonNew(daemon.Options{
+		AppID:                  "sofa-dev",
+		FixedAppID:             "sofa-dev",
+		DevMode:                true,
+		MaxConcurrency:         maxConc,
+		Arch:                   platform.Key(),
+		TotalMilliCPU:          cfg.TotalMilliCPU,
+		AllocatableMilliCPU:    cfg.AllocatableMilliCPU,
+		TotalMemoryBytes:       cfg.TotalMemoryBytes,
+		AllocatableMemoryBytes: cfg.AllocatableMemoryBytes,
+		Attributes:             cfg.Attributes,
+		Registry:               adapter,
+		PubSub:                 adapter,
+		BlobStore:              blobStore,
+		SandboxEngine:          eng,
+		NodeReporter:           adapter,
+		MergeReporter:          adapter,
+		TempDir:                DevWorkerTempDir(absStateDir, cfg.TempDir),
+		PluginDir:              strings.TrimSpace(cfg.PluginDir),
 		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
 			c := cpClientProvider()
 			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
