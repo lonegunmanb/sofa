@@ -611,6 +611,7 @@ type RegisterManagedBranchResp struct {
 // OnNodeEventResp acknowledges a NodeActor lifecycle notification.
 type OnNodeEventResp struct {
 	Accepted     bool      `json:"accepted"`
+	Duplicate    bool      `json:"duplicate,omitempty"`
 	StaleEpoch   bool      `json:"stale_epoch,omitempty"`
 	RunStatus    RunStatus `json:"run_status"`
 	ErrorCode    string    `json:"error_code,omitempty"`
