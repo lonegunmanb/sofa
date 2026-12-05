@@ -1959,3 +1959,149 @@ func TestProcessRegistryActor_AsyncProbeDispatcherDoesNotBlockAllocateSlotAndHon
 	assert.Equal(t, 0, byID["p1"].ConsecutiveFailures)
 	assert.NotEqual(t, uint64(0), byID["p1"].ProbeNonce)
 }
+
+// deadOutboxFixture is one actor whose single-lease worker was just declared DEAD, leaving exactly one
+// durable PendingDeadAcks item behind because the relay publisher is failing.
+type deadOutboxFixture struct {
+	actor     *registry.ProcessRegistryActor
+	state     *memoryStateManager
+	publisher *fakeRelayPublisher
+	messageID string
+}
+
+func seedRegistryDeadOutbox(t *testing.T) deadOutboxFixture {
+	t.Helper()
+	ctx := context.Background()
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+
+	publisher := &fakeRelayPublisher{fail: true}
+	prober := &fakeProber{}
+	sm := newMemoryStateManager()
+	a := newRelayRegistryActor(t, clock, registry.Options{
+		Prober:         prober,
+		DeadThreshold:  1,
+		RelayPublisher: publisher,
+	}, sm)
+
+	_, err := a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "p1",
+		AppID:          "sofa-worker-p1",
+		MaxConcurrency: 1,
+		Arch:           "linux/amd64",
+	})
+	require.NoError(t, err)
+
+	lease, err := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+		LeaseKey:       "run-1/worker.step1/e1",
+		OwnerActorType: "NodeActor",
+		OwnerActorID:   "run-1__step1",
+	})
+	require.NoError(t, err)
+	require.True(t, lease.Granted)
+
+	prober.setErr("p1", errors.New("connection refused"))
+	clockMu.Lock()
+	now = now.Add(16 * time.Second)
+	clockMu.Unlock()
+	a.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+
+	require.Eventually(t, func() bool {
+		return len(readPersistedPendingDeadAcks(t, sm)) == 1
+	}, 2*time.Second, 10*time.Millisecond, "the DEAD transition must persist exactly one durable notice")
+
+	persisted := readPersistedPendingDeadAcks(t, sm)
+	require.Equal(t, registry.PendingDeadMessageID("NodeActor", "run-1__step1", persisted[0].Notice), persisted[0].MessageID)
+	assert.Empty(t, publisher.Envelopes(), "a failing relay publisher must not surface a delivery")
+
+	return deadOutboxFixture{actor: a, state: sm, publisher: publisher, messageID: persisted[0].MessageID}
+}
+
+// TestProcessRegistryActor_AckOutboxSettlesEveryVerdict pins the actor-level persistence semantics of
+// every ACK verdict on BoundaryRegistryToOwner: settled verdicts delete the durable item, while a
+// retryable verdict must leave it in place for the next ReminderCall sweep.
+func TestProcessRegistryActor_AckOutboxSettlesEveryVerdict(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	cases := []struct {
+		name        string
+		verdict     protocol.AckVerdict
+		wantCleared bool
+		wantEmpty   bool
+	}{
+		{"accepted clears the notice", protocol.AckAccepted, true, true},
+		{"duplicate no-op clears the notice", protocol.AckDuplicateNoOp, true, true},
+		{"stale or deleted clears the notice", protocol.AckStaleOrDeleted, true, true},
+		{"retryable retains the notice", protocol.AckRetryableError, false, false},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			fixture := seedRegistryDeadOutbox(t)
+
+			resp, err := fixture.actor.AckOutbox(ctx, &protocol.AckOutboxReq{
+				MessageID: fixture.messageID,
+				Verdict:   tc.verdict,
+			})
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantCleared, resp.Cleared, "Cleared for verdict %s", tc.verdict)
+			assert.Equal(t, tc.wantEmpty, resp.Empty, "Empty for verdict %s", tc.verdict)
+
+			persisted := readPersistedPendingDeadAcks(t, fixture.state)
+			if tc.wantCleared {
+				assert.Empty(t, persisted, "verdict %s must delete the durable notice", tc.verdict)
+			} else {
+				require.Len(t, persisted, 1, "verdict %s must retain the durable notice", tc.verdict)
+				assert.Equal(t, fixture.messageID, persisted[0].MessageID)
+			}
+		})
+	}
+}
+
+// TestProcessRegistryActor_AckOutboxRetryableThenAcceptedSettles proves a retryable verdict is a true
+// no-op that still republishes on the next sweep, and that the later settled verdict clears the item.
+func TestProcessRegistryActor_AckOutboxRetryableThenAcceptedSettles(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	fixture := seedRegistryDeadOutbox(t)
+
+	retryable, err := fixture.actor.AckOutbox(ctx, &protocol.AckOutboxReq{
+		MessageID: fixture.messageID,
+		Verdict:   protocol.AckRetryableError,
+	})
+	require.NoError(t, err)
+	assert.False(t, retryable.Cleared)
+	assert.False(t, retryable.Empty)
+	require.Len(t, readPersistedPendingDeadAcks(t, fixture.state), 1)
+
+	// The retained item must be retried by the periodic liveness Reminder once the target recovers.
+	fixture.publisher.setFail(false)
+	fixture.actor.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+	require.Eventually(t, func() bool {
+		for _, env := range fixture.publisher.Envelopes() {
+			if env.MessageID == fixture.messageID {
+				return true
+			}
+		}
+		return false
+	}, 2*time.Second, 10*time.Millisecond, "a retained notice must be republished by the next ReminderCall")
+
+	settled, err := fixture.actor.AckOutbox(ctx, &protocol.AckOutboxReq{
+		MessageID: fixture.messageID,
+		Verdict:   protocol.AckAccepted,
+	})
+	require.NoError(t, err)
+	assert.True(t, settled.Cleared)
+	assert.True(t, settled.Empty)
+	assert.Empty(t, readPersistedPendingDeadAcks(t, fixture.state))
+}

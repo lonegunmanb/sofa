@@ -59,6 +59,31 @@ FAIL	github.com/lonegunmanb/sofa/internal/actor/registry [build failed]
 - [x] T025 `go test ./... -count=1` (full Tier 1).
 - [x] T026 Confirm `internal/actor/node` and `internal/actor/run` untouched; no git commands run by the agent.
 
+## Phase 5 — QC-002 rework: full ACK verdict coverage
+
+- [x] T027 (test) `TestProcessRegistryActor_AckOutboxSettlesEveryVerdict` — table-driven over
+  `ACK_ACCEPTED`, `ACK_DUPLICATE_NO_OP`, `ACK_STALE_OR_DELETED` (all `Cleared && Empty`, durable item deleted)
+  and `ACK_RETRYABLE_ERROR` (`!Cleared && !Empty`, durable item retained with the same `MessageID`).
+- [x] T028 (test) `TestProcessRegistryActor_AckOutboxRetryableThenAcceptedSettles` — retryable no-op followed by a
+  republish on the next `ReminderCall` (publish-error retry), then a settled verdict clears the item.
+- [x] T029 (impl) no production change required: `AckOutbox` already routes every verdict through
+  `protocol.LookupOutboxTransition(BoundaryRegistryToOwner, OutboxPendingAck, verdict)`.
+- [x] T030 Re-run focused tests, `registry`/`relay`/`protocol`, `gofmt`, `go vet ./...` and full `go test ./... -count=1`.
+
+### QC-002 RED evidence (mutation check proving the new tests are not vacuous)
+
+Temporarily narrowing `AckOutbox` to `directive.ClearOutboxItem && req.Verdict == protocol.AckAccepted`
+(change since reverted) produced:
+
+```
+--- FAIL: TestProcessRegistryActor_AckOutboxSettlesEveryVerdict/duplicate_no-op_clears_the_notice
+    Messages: verdict ACK_DUPLICATE_NO_OP must delete the durable notice
+--- FAIL: TestProcessRegistryActor_AckOutboxSettlesEveryVerdict/stale_or_deleted_clears_the_notice
+FAIL	github.com/lonegunmanb/sofa/internal/actor/registry	0.019s
+```
+
+With the implementation restored: `ok github.com/lonegunmanb/sofa/internal/actor/registry 0.011s`.
+
 ## Gate evidence
 
 Focused GREEN (`registry` package, `-count=1`):
@@ -83,6 +108,10 @@ ok  	github.com/lonegunmanb/sofa/internal/protocol	0.088s
 
 G4 `go test ./... -count=1` → all packages `ok` (exit code `0`), including
 `internal/actor/node` `ok 1.330s` and `internal/actor/run` `ok 2.244s`.
+
+Post-QC-002 re-run: `TestProcessRegistryActor_AckOutbox*` `ok 0.021s`;
+`registry/relay/protocol` `ok 0.074s / 0.106s / 0.084s`; `gofmt -l .` empty; `go vet ./...` clean;
+full `go test ./... -count=1` produced no failures.
 
 G5 Changed files: `internal/actor/registry/types.go`, `internal/actor/registry/actor.go`,
 `internal/actor/registry/registry_test.go`, plus this `specs/109-…/` directory.
