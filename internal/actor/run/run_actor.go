@@ -28,6 +28,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
@@ -55,6 +56,7 @@ const runStateKey = "run_actor_v1"
 // RunOptions configures RunActor dependencies and defaults.
 type RunOptions struct {
 	ClientProvider       func() daprclient.Client
+	RelayPublisher       relay.Publisher
 	BlobStore            blob.Store
 	BundleCacheRoot      string
 	NodeController       NodeController
@@ -166,7 +168,10 @@ type nodeStateRecord struct {
 	FallbackAdvancing        *fallbackAdvanceGuard          `json:"fallback_advancing,omitempty"`
 	LastAckedEventEpoch      uint64                         `json:"last_acked_event_epoch,omitempty"`
 	LastAckedEventStatus     node.NodeStatus                `json:"last_acked_event_status,omitempty"`
-	AfterSteps               []AfterStepRecord              `json:"after_steps,omitempty"`
+	// LastAckedTrapCardID makes a redelivered trap answer idempotent: the same card id is
+	// acknowledged as a duplicate instead of consuming a second rework budget round.
+	LastAckedTrapCardID string            `json:"last_acked_trap_card_id,omitempty"`
+	AfterSteps          []AfterStepRecord `json:"after_steps,omitempty"`
 	// AfterChainResolved latches the after chain evaluation of a host so an empty chain is
 	// not re-evaluated on every reconcile.
 	AfterChainResolved bool `json:"after_chain_resolved,omitempty"`
@@ -574,19 +579,70 @@ func (a *RunActor) runIDFallback(reqRunID string) string {
 
 func (a *RunActor) syncOperatorAndEvents(ctx context.Context, st persistedRunState) {
 	if a.opts.OperatorIndex != nil && st.Status != RunStatusDeleted {
-		_, _ = a.opts.OperatorIndex.UpsertRun(ctx, &UpsertRunReq{
+		opCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+		_, _ = a.opts.OperatorIndex.UpsertRun(opCtx, &UpsertRunReq{
 			Summary: summaryFromState(st),
 		})
+		cancel()
 	}
-	if a.opts.EventPublisher != nil {
-		_ = a.opts.EventPublisher.PublishEvent(ctx, a.opts.PubSubName, a.opts.EventsTopic, map[string]any{
-			"run_id":        st.RunID,
-			"namespace":     st.Namespace,
-			"status":        st.Status,
-			"error_message": st.ErrorMessage,
-			"updated_at":    st.UpdatedAt,
+	a.publishRunProjectionEvent(ctx, st)
+}
+
+// isAsyncMode reports whether this RunActor must reduce inbound callbacks into persisted state and
+// hand the next step to a follow-up turn (relay wake or reminder) instead of calling Node, Merge or
+// Reconcile inline. Embedded Dapr (ClientProvider only) keeps the reminder fallback so a run can
+// never stall, while a relay deployment publishes a wake envelope.
+func (a *RunActor) isAsyncMode() bool {
+	return a.opts.RelayPublisher != nil || a.opts.ClientProvider != nil
+}
+
+// wakeReconcileAsync schedules the next Reconcile turn without running it on the caller's turn. The
+// relay wake is preferred; the reminder is the embedded-Dapr fallback so async mode never stalls.
+func (a *RunActor) wakeReconcileAsync(ctx context.Context, reason string) {
+	runID := a.ID()
+	if strings.TrimSpace(runID) == "" {
+		return
+	}
+	wakeCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+	defer cancel()
+	if a.opts.RelayPublisher != nil {
+		_ = a.opts.RelayPublisher.PublishWake(wakeCtx, protocol.WakeEnvelope{
+			TargetActorType: RunActorType,
+			TargetActorID:   runID,
+			TargetMethod:    "Reconcile",
+			Reason:          reason,
 		})
+		return
 	}
+	if a.opts.ReminderScheduler != nil {
+		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
+			wakeCtx,
+			RunActorType,
+			runID,
+			a.opts.ReconcileReminder,
+			protocol.DefaultRelayWakeDelay,
+			a.opts.ReconcileInterval,
+		)
+	}
+}
+
+// publishRunProjectionEvent announces the run-level projection on the events topic. It must never
+// be called while a.mu is held: the publish is a bus call, never a critical section. It never
+// touches OperatorIndex, so a node-local progress event cannot turn into a cross-actor write.
+func (a *RunActor) publishRunProjectionEvent(ctx context.Context, st persistedRunState) {
+	if a.opts.EventPublisher == nil {
+		return
+	}
+	pubCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultRelayPublishTimeout)
+	defer cancel()
+	err := a.opts.EventPublisher.PublishEvent(pubCtx, a.opts.PubSubName, a.opts.EventsTopic, map[string]any{
+		"run_id":        st.RunID,
+		"namespace":     st.Namespace,
+		"status":        st.Status,
+		"error_message": st.ErrorMessage,
+		"updated_at":    st.UpdatedAt,
+	})
+	logRunEventPublishFailure("run_projection", st.RunID, err)
 }
 
 // topologyAddedNode is one node address that appeared because the planner expanded a coordinator
@@ -1694,6 +1750,9 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			} else {
 				a.syncOperatorAndEvents(ctx, st)
 			}
+		} else if planResult.mutated {
+			// The run projection moved (new node state, artifacts) without a status transition.
+			a.publishRunProjectionEvent(ctx, st)
 		}
 		// The graph itself grew: announce every expanded instance so a dashboard that only holds a
 		// node list can reload the run instead of showing a stale DAG.
@@ -1818,13 +1877,11 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 			resp, eErr := a.opts.MergeController.EnqueueCandidate(stepCtx, enq.repoURL, enq.targetBranch, enq.req)
 			cancelStep()
+			// The completion ticket already carries the merged tip, so the reducer never needs a
+			// second cross-actor GetMergeState round trip on the enqueue path.
 			latestTip := ""
 			if eErr == nil && resp != nil && resp.Ticket.Status == merge.TicketStatusCompleted && !enq.sharedTarget {
-				stateCtx, cancelState := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-				if mergeState, stateErr := a.opts.MergeController.GetMergeState(stateCtx, enq.repoURL, enq.targetBranch); stateErr == nil && mergeState != nil {
-					latestTip = strings.TrimSpace(mergeState.LatestTargetSHA)
-				}
-				cancelState()
+				latestTip = strings.TrimSpace(resp.Ticket.LatestTargetSHA)
 			}
 			var mergeChanged *nodeStateRecord
 			var mergeChangedRunID string
@@ -3802,7 +3859,16 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	if notice.TrapAnswer == nil && isDuplicateAckedNodeEvent(rec, notice) {
 		guard := cloneFallbackAdvanceGuard(rec.FallbackAdvancing)
 		runStatus := st.Status
+		manualPaused := st.ManualPaused
+		async := a.isAsyncMode()
 		a.mu.Unlock()
+		if async {
+			// A pure reducer must not run the advance RPC on this turn; the wake replays it.
+			if notice.Status == node.StatusFallbackTriggered && guard != nil && !manualPaused {
+				a.wakeReconcileAsync(ctx, "fallback_retry")
+			}
+			return &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: runStatus}, nil
+		}
 		if notice.Status == node.StatusFallbackTriggered && guard != nil {
 			a.retryFallbackAdvance(ctx, guard, notice)
 		}
@@ -3815,6 +3881,11 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			StaleEpoch: true,
 			RunStatus:  st.Status,
 		}, nil
+	}
+	if isSupersededSameEpochProgressEvent(rec, notice) {
+		runStatus := st.Status
+		a.mu.Unlock()
+		return &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: runStatus}, nil
 	}
 
 	loaded, err := a.ensureArchiveLoadedNoLockHint(&st)
@@ -3845,7 +3916,16 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	if notice.TrapAnswer == nil && isDuplicateAckedNodeEvent(rec, notice) {
 		guard := cloneFallbackAdvanceGuard(rec.FallbackAdvancing)
 		runStatus := st.Status
+		manualPaused := st.ManualPaused
+		async := a.isAsyncMode()
 		a.mu.Unlock()
+		if async {
+			// A pure reducer must not run the advance RPC on this turn; the wake replays it.
+			if notice.Status == node.StatusFallbackTriggered && guard != nil && !manualPaused {
+				a.wakeReconcileAsync(ctx, "fallback_retry")
+			}
+			return &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: runStatus}, nil
+		}
 		if notice.Status == node.StatusFallbackTriggered && guard != nil {
 			a.retryFallbackAdvance(ctx, guard, notice)
 		}
@@ -3859,6 +3939,11 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			RunStatus:  st.Status,
 		}, nil
 	}
+	if isSupersededSameEpochProgressEvent(rec, notice) {
+		runStatus := st.Status
+		a.mu.Unlock()
+		return &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: runStatus}, nil
+	}
 	if notice.Epoch > rec.CurrentEpoch {
 		rec.CurrentEpoch = notice.Epoch
 	}
@@ -3869,11 +3954,31 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	var nodeTopologyTouched bool
 
 	if notice.TrapAnswer != nil {
+		cardID := strings.TrimSpace(notice.TrapAnswer.CardID)
+		if cardID != "" && rec.LastAckedTrapCardID == cardID {
+			runStatus := st.Status
+			a.mu.Unlock()
+			return &OnNodeEventResp{Accepted: true, Duplicate: true, RunStatus: runStatus}, nil
+		}
 		trapAct, tErr := applyTrapAnswerLocked(&st, loaded, rec, notice)
 		if tErr != nil {
-			// A rejected trap answer leaves the card PENDING and the chain parked.
+			// A rejected trap answer leaves the card PENDING and the chain parked. In async mode the
+			// error is absorbed as a semantic response so the redelivery does not poison the turn.
+			if a.isAsyncMode() && (errors.Is(tErr, node.ErrInvalidInput) || errors.Is(tErr, node.ErrInvalidDecision)) {
+				runStatus := st.Status
+				a.mu.Unlock()
+				return &OnNodeEventResp{
+					Accepted:     false,
+					RunStatus:    runStatus,
+					ErrorCode:    ErrCodeInvalidInput,
+					ErrorMessage: tErr.Error(),
+				}, nil
+			}
 			a.mu.Unlock()
 			return nil, tErr
+		}
+		if cardID != "" {
+			rec.LastAckedTrapCardID = cardID
 		}
 		resetActs = trapAct.resetActs
 		cancelMerges = trapAct.cancelMerges
@@ -4148,19 +4253,18 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	if nodeEventChanged != nil && nodeTopologyTouched {
 		a.publishTopologyFor(ctx, st.RunID, topologyReasonNodeEvent, nodeEventChanged.CurrentEpoch)
 	}
+	if !statusChanged && nodeEventChanged != nil {
+		// Node-local progress: the dashboard needs the run frame, but no OperatorActor write.
+		a.publishRunProjectionEvent(ctx, st)
+	}
 	if isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 	}
-	if a.opts.ClientProvider != nil && shouldReconcile {
-		if a.opts.ReminderScheduler != nil && a.ID() != "" {
-			_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
-				ctx,
-				RunActorType,
-				a.ID(),
-				a.opts.ReconcileReminder,
-				protocol.DefaultRelayWakeDelay,
-				a.opts.ReconcileInterval,
-			)
+	if a.isAsyncMode() {
+		// Async reducers never run Node/Merge/Reconcile RPCs on this turn; the persisted guard and
+		// the wake are the whole contract.
+		if shouldReconcile && !isTerminalRunStatus(st.Status) && st.Status != RunStatusDeleted {
+			a.wakeReconcileAsync(ctx, "node_event:"+string(notice.Status))
 		}
 		return &OnNodeEventResp{
 			Accepted:  true,
@@ -4217,6 +4321,25 @@ func isDuplicateAckedNodeEvent(rec *nodeStateRecord, notice *node.NodeEventNotif
 		rec.LastAckedEventEpoch != 0 &&
 		rec.LastAckedEventEpoch == notice.Epoch &&
 		rec.LastAckedEventStatus == notice.Status
+}
+
+// isSupersededSameEpochProgressEvent reports whether a plain progress notification for the same
+// epoch must not drag an already parked or settled node back into RUNNING. A trap pass (an answer
+// carrying `TrapAnswer`) is always authoritative, mirroring the `StatusSucceeded`/`StatusFailed`
+// idempotency rule of `applyTrapAnswerLocked`.
+func isSupersededSameEpochProgressEvent(rec *nodeStateRecord, notice *node.NodeEventNotification) bool {
+	if rec == nil || notice == nil || notice.TrapAnswer != nil || notice.Epoch != rec.CurrentEpoch {
+		return false
+	}
+	if notice.Status != node.StatusQueuedSlot && notice.Status != node.StatusRunning {
+		return false
+	}
+	switch rec.Status {
+	case node.StatusSucceeded, node.StatusFailed, node.StatusFallbackTriggered,
+		node.StatusWaitingHuman, node.StatusPaused:
+		return true
+	}
+	return rec.AfterChainResolved
 }
 
 func cloneFallbackAdvanceGuard(guard *fallbackAdvanceGuard) *fallbackAdvanceGuard {
@@ -4628,13 +4751,18 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 		a.publishNodeStateEvent(ctx, st.RunID, mergeRecCopy, mergeRecCopy.Status, mergePrevStatus, mergePrevErr, mergeRecCopy.ErrorMessage)
 		a.publishTopologyFor(ctx, st.RunID, topologyReasonMergeCandidateResult, mergeRecCopy.CurrentEpoch)
 	}
+	if !statusChanged && (mergeChanged || advanceAction != nil) {
+		a.publishRunProjectionEvent(ctx, st)
+	}
 	if isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 	}
 
-	if a.opts.ClientProvider != nil {
+	if a.isAsyncMode() {
+		// A merge delivery turn must never nest Node/Merge/Reconcile calls (issue #16); the woken
+		// Reconcile turn replays the persisted merge tracks and rework advances instead.
 		if !isTerminalRunStatus(st.Status) && st.Status != RunStatusDeleted {
-			a.scheduleReconcileReminder(ctx)
+			a.wakeReconcileAsync(ctx, "merge_candidate_result")
 		}
 		return &OnMergeCandidateResultResp{Accepted: true, Duplicate: duplicate, RunStatus: st.Status}, nil
 	}
@@ -7949,6 +8077,9 @@ type trapAnswerActions struct {
 	cancelMerges []cancelMergeAction
 	reconcile    bool
 	resetReason  string
+	// sourceEpoch binds the advanced "single fallback advance" guard to the notification epoch
+	// that authorized it, so a stale completion cannot clear a newer guard.
+	sourceEpoch uint64
 	// pollReminder (un)registers the periodic reminder of a polling trap step.
 	pollReminder *trapPollReminderAction
 	// terminalPublish publishes a run driven to a terminal status outside the plan loop (a human
@@ -7981,7 +8112,8 @@ func applyTrapAnswerLocked(
 		return act, nil
 	}
 	step := &rec.AfterSteps[index]
-	if step.Status == node.StatusSucceeded {
+	// A settled step already consumed its answer; a redelivery must not re-run the rework budget.
+	if step.Status == node.StatusSucceeded || step.Status == node.StatusFailed {
 		return act, nil
 	}
 	trapNode, err := findTrapPlanNodeOrErr(loaded.Plan, notice.NodeAddr, step.Address)
@@ -8129,6 +8261,17 @@ func routeTrapReworkLocked(
 			updateDynamicAggregateStatus(st, suffixParent)
 		}
 		expectedEpoch := rec.CurrentEpoch + 1
+		// The guard is what lets a later async Reconcile turn replay the advance after the
+		// reducer returned; without it a pure reducer would lose the pending rework.
+		rec.FallbackAdvancing = &fallbackAdvanceGuard{
+			FallbackName:    "trap:" + rework.name,
+			TriggerNodeAddr: rec.CanonicalAddress,
+			SourceEpoch:     sourceEpoch,
+			TargetNodeAddr:  rec.CanonicalAddress,
+			ExpectedEpoch:   expectedEpoch,
+			Reason:          reason,
+			ResetNodeAddrs:  slices.Clone(suffix),
+		}
 		act.advance = &struct {
 			canonAddr string
 			req       *node.AdvanceForReworkReq
@@ -8141,7 +8284,9 @@ func routeTrapReworkLocked(
 				ExpectedEpoch: expectedEpoch,
 			},
 		}
-		act.reconcile = true
+		act.sourceEpoch = sourceEpoch
+		act.resetActs = slices.Clone(suffix)
+		act.reconcile = !st.ManualPaused
 		act.resetReason = reason
 		return act, nil
 	}
@@ -8257,6 +8402,7 @@ func routeTrapReworkLocked(
 	}
 	act.resetActs = resetActs
 	act.cancelMerges = cancelMerges
+	act.sourceEpoch = sourceEpoch
 	act.reconcile = !st.ManualPaused
 	act.resetReason = reason
 	return act, nil
@@ -8464,6 +8610,23 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 	}
 	a.mu.Unlock()
 
+	if a.isAsyncMode() {
+		// Pure reducer: persist the answer, tear down what can be torn down safely, and let the
+		// woken Reconcile turn replay the resets and the rework advance.
+		if act.pollReminder != nil && act.pollReminder.unregister && a.opts.ReminderScheduler != nil && a.ID() != "" {
+			stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+			_ = a.opts.ReminderScheduler.UnregisterStepReminder(stepCtx, RunActorType, a.ID(), act.pollReminder.name)
+			cancel()
+		}
+		if act.terminalPublish {
+			a.publishTerminalRun(ctx)
+		}
+		if act.reconcile && !isTerminalRunStatus(runStatus) {
+			a.wakeReconcileAsync(ctx, "trap_decision")
+		}
+		return &SubmitTrapDecisionResp{Accepted: true, Card: *card, TrapAnswer: &answer, RunStatus: runStatus}, nil
+	}
+
 	a.applyTrapAnswerActions(ctx, runID, hostAddr, act)
 	return &SubmitTrapDecisionResp{Accepted: true, Card: *card, TrapAnswer: &answer, RunStatus: runStatus}, nil
 }
@@ -8524,6 +8687,30 @@ func applyTrapPRClosedAnswerLocked(
 		if rec.CurrentEpoch == 0 {
 			rec.CurrentEpoch = 1
 		}
+		// Another rework round re-serializes the chain from this caller, so the dispatched
+		// suffixes must be reset exactly once (before the advance is replayed).
+		suffixParent, _, suffix := serializedSliceSuffix(st, rec.CanonicalAddress)
+		for _, addr := range suffix {
+			inst := st.Nodes[addr]
+			if inst == nil || inst.Kind != "worker" {
+				continue
+			}
+			resetWorkerRecordForCascade(inst, true)
+			inst.WorkBranch = ""
+		}
+		if suffixParent != nil && len(suffix) > 0 {
+			updateDynamicAggregateStatus(st, suffixParent)
+		}
+		expectedEpoch := rec.CurrentEpoch + 1
+		rec.FallbackAdvancing = &fallbackAdvanceGuard{
+			FallbackName:    "trap_pr_closed:" + card.TrapName,
+			TriggerNodeAddr: rec.CanonicalAddress,
+			SourceEpoch:     card.Epoch,
+			TargetNodeAddr:  rec.CanonicalAddress,
+			ExpectedEpoch:   expectedEpoch,
+			Reason:          reason,
+			ResetNodeAddrs:  slices.Clone(suffix),
+		}
 		act.advance = &struct {
 			canonAddr string
 			req       *node.AdvanceForReworkReq
@@ -8533,9 +8720,11 @@ func applyTrapPRClosedAnswerLocked(
 				BaseSHA:       rec.BaseSHA,
 				BasedSource:   rec.BasedSource,
 				Reason:        reason,
-				ExpectedEpoch: rec.CurrentEpoch + 1,
+				ExpectedEpoch: expectedEpoch,
 			},
 		}
+		act.sourceEpoch = card.Epoch
+		act.resetActs = slices.Clone(suffix)
 		act.reconcile = true
 		act.resetReason = reason
 		return act, nil
@@ -8639,7 +8828,7 @@ func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr s
 		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, act.advance.canonAddr, act.advance.req)
 		cancel()
 		if aErr == nil && resp != nil {
-			a.completeFallbackAdvance(ctx, hostAddr, 0, act.advance.canonAddr, act.advance.req.ExpectedEpoch, resp.Epoch)
+			a.completeFallbackAdvance(ctx, hostAddr, act.sourceEpoch, act.advance.canonAddr, act.advance.req.ExpectedEpoch, resp.Epoch)
 		}
 	}
 	if act.terminalPublish {

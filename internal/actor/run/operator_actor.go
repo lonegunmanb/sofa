@@ -11,7 +11,9 @@ import (
 
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
+	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 )
 
 const operatorStateKey = "operator_actor_v1"
@@ -23,8 +25,12 @@ type persistedOperatorState struct {
 // OperatorOptions configures OperatorActor("global") dependencies.
 type OperatorOptions struct {
 	ClientProvider func() daprclient.Client
-	RunReconciler  RunReconciler
-	Clock          func() time.Time
+	// RelayPublisher publishes the wake envelope that replaces the blocking recovery Reconcile RPC.
+	RelayPublisher relay.Publisher
+	// ReminderScheduler is the embedded-Dapr fallback wake so recovery never stalls without a relay.
+	ReminderScheduler ReminderScheduler
+	RunReconciler     RunReconciler
+	Clock             func() time.Time
 }
 
 // OperatorActor maintains the persistent Run index and wakes active Runs on control-plane recovery.
@@ -253,10 +259,38 @@ func (a *OperatorActor) RecoverActiveRuns(ctx context.Context, req *RecoverActiv
 	}
 	sort.Strings(toWake)
 	reconciler := a.opts.RunReconciler
+	publisher := a.opts.RelayPublisher
+	reminders := a.opts.ReminderScheduler
 	a.mu.Unlock()
 
 	resp := &RecoverActiveRunsResp{}
 	for _, runID := range toWake {
+		if publisher != nil || reminders != nil {
+			// Dual wake: the relay wake is the primary path, the reminder guarantees progress in a
+			// deployment that has no relay bus. Neither is allowed to block recovery.
+			wakeCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+			if publisher != nil {
+				_ = publisher.PublishWake(wakeCtx, protocol.WakeEnvelope{
+					TargetActorType: RunActorType,
+					TargetActorID:   runID,
+					TargetMethod:    "Reconcile",
+					Reason:          reason,
+				})
+			}
+			if reminders != nil {
+				_ = reminders.EnsureReconcileReminder(
+					wakeCtx,
+					RunActorType,
+					runID,
+					DefaultReconcileReminderName,
+					protocol.DefaultRelayWakeDelay,
+					DefaultReconcileInterval,
+				)
+			}
+			cancel()
+			resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
+			continue
+		}
 		if reconciler == nil {
 			resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
 			continue
