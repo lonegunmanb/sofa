@@ -401,11 +401,14 @@ func (f *fakeNodeController) snapshot(runID, addr string) fakeNodeRecord {
 }
 
 type fakeMergeController struct {
-	mu           sync.Mutex
-	enqueued     []merge.EnqueueCandidateReq
-	cancelCalls  []merge.CancelByRunReq
-	targetStates map[string]*merge.GetMergeStateResp
-	enqueueHook  func(req merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error, bool)
+	mu            sync.Mutex
+	enqueued      []merge.EnqueueCandidateReq
+	cancelCalls   []merge.CancelByRunReq
+	targetStates  map[string]*merge.GetMergeStateResp
+	enqueueHook   func(req merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error, bool)
+	enqueueCalls  int
+	getStateCalls int
+	getStateHook  func()
 }
 
 func newFakeMergeController() *fakeMergeController {
@@ -415,6 +418,7 @@ func newFakeMergeController() *fakeMergeController {
 func (f *fakeMergeController) EnqueueCandidate(_ context.Context, repoURL, effectiveTargetBranch string, req *merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.enqueueCalls++
 	if f.enqueueHook != nil {
 		if resp, err, handled := f.enqueueHook(*req); handled {
 			return resp, err
@@ -469,12 +473,39 @@ func (f *fakeMergeController) CancelByRun(_ context.Context, _, _ string, req *m
 
 func (f *fakeMergeController) GetMergeState(_ context.Context, repoURL, effectiveTargetBranch string) (*merge.GetMergeStateResp, error) {
 	f.mu.Lock()
+	f.getStateCalls++
+	hook := f.getStateHook
+	f.mu.Unlock()
+
+	if hook != nil {
+		hook()
+	}
+
+	f.mu.Lock()
 	defer f.mu.Unlock()
 	k := git.NormalizeRepoURL(repoURL) + "\x00" + effectiveTargetBranch
 	if st, ok := f.targetStates[k]; ok {
 		return st, nil
 	}
 	return &merge.GetMergeStateResp{RepoURL: repoURL, TargetBranch: effectiveTargetBranch}, nil
+}
+
+func (f *fakeMergeController) enqueueCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.enqueueCalls
+}
+
+func (f *fakeMergeController) getStateCallCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.getStateCalls
+}
+
+func (f *fakeMergeController) setGetStateHook(hook func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.getStateHook = hook
 }
 
 func (f *fakeMergeController) enqueuedSnapshots() []merge.EnqueueCandidateReq {
@@ -1070,6 +1101,22 @@ func (h *runHarness) rebuildColdRunActor(t *testing.T) {
 	h.runClient = run.NewDirectRunClient(fresh)
 }
 
+// pumpReconcile plays the reconcile reminder tick that the actor schedules after a merge
+// notification. The handler never reconciles inline (issue #16 / FR-001), so the direct-mode harness
+// drains the pending reminder explicitly, exactly like a Dapr reminder invocation would.
+func (h *runHarness) pumpReconcile(t *testing.T) {
+	t.Helper()
+	key := run.RunActorType + "/" + h.runID + "/" + run.DefaultReconcileReminderName
+	h.remSched.mu.Lock()
+	pending := h.remSched.registered[key]
+	h.remSched.mu.Unlock()
+	if !pending {
+		return
+	}
+	_, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "merge_result"})
+	require.NoError(t, err)
+}
+
 func (h *runHarness) useDaprRelayMode(t *testing.T) {
 	t.Helper()
 	fresh := run.NewRunActor(run.RunOptions{
@@ -1345,6 +1392,7 @@ output "merged_branch" {
 			OccurredAt: time.Now().UTC(),
 		})
 		require.NoError(t, mErr)
+		h.pumpReconcile(t)
 	}
 
 	// Verify Run reached SUCCEEDED and top-level outputs (including Sensitive metadata) are evaluated.
@@ -1477,6 +1525,7 @@ output "integrated" {
 		OccurredAt: time.Now().UTC(),
 	})
 	require.NoError(t, err)
+	h.pumpReconcile(t)
 
 	enq = h.mergeCtrl.enqueuedSnapshots()
 	require.Len(t, enq, 3, "merge.pre must stream into merge.integrate as a candidate")
@@ -1513,6 +1562,7 @@ output "integrated" {
 			OccurredAt: time.Now().UTC(),
 		})
 		require.NoError(t, mErr)
+		h.pumpReconcile(t)
 	}
 
 	stateResp, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
@@ -1957,6 +2007,7 @@ merge "integrate" {
 		},
 	})
 	require.NoError(t, err)
+	h.pumpReconcile(t)
 
 	// Sibling "b" hits conflict -> ONLY "b" must advance to epoch=2 with BaseSHA = shaMerge; "a" stays untouched at epoch=1!
 	_, err = h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
@@ -1974,6 +2025,7 @@ merge "integrate" {
 		},
 	})
 	require.NoError(t, err)
+	h.pumpReconcile(t)
 
 	aRec := h.nodeCtrl.snapshot(h.runID, aAddr)
 	bRec := h.nodeCtrl.snapshot(h.runID, bAddr)
@@ -2010,6 +2062,7 @@ merge "integrate" {
 		},
 	})
 	require.NoError(t, err)
+	h.pumpReconcile(t)
 
 	st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
 	require.NoError(t, err)
@@ -3145,6 +3198,7 @@ func deliverMergeSuccess(t *testing.T, h *runHarness, srcAddr string, srcEpoch u
 		},
 	})
 	require.NoError(t, err)
+	h.pumpReconcile(t)
 }
 
 func deliverMergeRework(t *testing.T, h *runHarness, srcAddr string, srcEpoch uint64, targetBranch, latestSHA, failure string) {
@@ -3171,6 +3225,7 @@ func deliverMergeReworkNotice(t *testing.T, h *runHarness, srcAddr string, srcEp
 		},
 	})
 	require.NoError(t, err)
+	h.pumpReconcile(t)
 }
 
 // prepareConflictRework starts the basepair topology, lets 048b merge cleanly into merge.integrate
@@ -3356,6 +3411,7 @@ func deliverMergeOutcomeNotice(t *testing.T, h *runHarness, srcAddr string, srcE
 		},
 	})
 	require.NoError(t, err)
+	h.pumpReconcile(t)
 }
 
 // TestRunActor_MergeSuccessKeepsNotificationMetadataVerbatim pins the pre-slice success path: the
@@ -3662,6 +3718,7 @@ func TestRunActor_MergeReworkFallsBackToEffectiveTargetBranchWhenTargetBranchBla
 		},
 	})
 	require.NoError(t, err)
+	h.pumpReconcile(t)
 
 	state := loadPersistedRunStateMap(t, h.runSM)
 	srcRec := persistedNodeRecord(t, state, dAddr)
@@ -4290,6 +4347,7 @@ func TestRunActor_MergeReworkDuplicateDeliveryAndFailedAdvanceNeverDoubleCountsO
 			},
 		})
 		require.NoError(t, err)
+		h.pumpReconcile(t)
 	}
 
 	persisted := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "merge.integrate")
@@ -4304,6 +4362,271 @@ func TestRunActor_MergeReworkDuplicateDeliveryAndFailedAdvanceNeverDoubleCountsO
 	assert.Equal(t, uint64(2), dRec.advanceCalls[1].ExpectedEpoch)
 	assert.Equal(t, mergeBranch, dRec.lastReq.BasedSource)
 	assert.Equal(t, shaMerge, dRec.lastReq.BaseSHA)
+}
+
+// TestRunActor_MergeCandidateNotificationNeverCallsMergeActor pins the Issue #16 invariant: a merge
+// candidate notification must be consumed without any RunActor -> MergeActor RPC, because MergeActor
+// delivers it from inside its own turn and cannot release that turn until this reply returns.
+func TestRunActor_MergeCandidateNotificationNeverCallsMergeActor(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-no-callback")
+	startMergeReworkRun(t, h, "048b", "048d")
+
+	bAddr := implementInstanceAddr("048b")
+	bBranch := git.WorkBranchName(h.runID, bAddr)
+	h.completeNode(t, bAddr, bBranch, shaW1, nil)
+
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	// LIFO: the hook is detached before the release channel closes, and the channel closes before
+	// the leaked-but-harmless blocked goroutine could outlive the test binary.
+	t.Cleanup(func() { h.mergeCtrl.setGetStateHook(nil) })
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	h.mergeCtrl.setGetStateHook(func() { <-release })
+
+	type notifyResult struct {
+		resp *run.OnMergeCandidateResultResp
+		err  error
+	}
+	done := make(chan notifyResult, 1)
+	go func() {
+		resp, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+			RunID:          h.runID,
+			MergeNodeAddr:  "merge.integrate",
+			MergeEpoch:     1,
+			SourceNodeAddr: bAddr,
+			SourceEpoch:    1,
+			TargetBranch:   git.WorkBranchName(h.runID, "merge.integrate"),
+			Result: runner.MergeCandidateResult{
+				Status:          runner.MergeStatusSucceeded,
+				TargetBranch:    git.WorkBranchName(h.runID, "merge.integrate"),
+				LatestTargetSHA: shaMerge,
+				MergedCommitSHA: shaMerge,
+			},
+		})
+		done <- notifyResult{resp: resp, err: err}
+	}()
+
+	select {
+	case got := <-done:
+		require.NoError(t, got.err)
+		require.NotNil(t, got.resp)
+		assert.True(t, got.resp.Accepted)
+	case <-time.After(2 * time.Second):
+		t.Fatal("OnMergeCandidateResult blocked on a synchronous MergeActor callback (issue #16 deadlock)")
+	}
+
+	assert.Equal(t, 0, h.mergeCtrl.getStateCallCount(),
+		"RunActor must never call back into MergeActor while handling a merge candidate notification")
+	persisted := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "merge.integrate")
+	assert.Equal(t, shaMerge, persisted["latest_target_sha"],
+		"the persisted tip must come from the notification itself")
+}
+
+func TestRunActor_MergeCandidateTipPrecedence(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		latest string
+		merged string
+		want   string
+	}{
+		{name: "merged-commit-fallback", latest: "", merged: shaMerge, want: shaMerge},
+		{name: "latest-target-wins", latest: shaMerge2, merged: shaMerge, want: shaMerge2},
+		{name: "latest-target-blank-fallback", latest: "   ", merged: shaW3, want: shaW3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newRunHarness(t, "run-merge-tip-"+tc.name)
+			startMergeReworkRun(t, h, "048b", "048d")
+			bAddr := implementInstanceAddr("048b")
+			bBranch := git.WorkBranchName(h.runID, bAddr)
+			h.completeNode(t, bAddr, bBranch, shaW1, nil)
+
+			resp, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+				RunID:          h.runID,
+				MergeNodeAddr:  "merge.integrate",
+				MergeEpoch:     1,
+				SourceNodeAddr: bAddr,
+				SourceEpoch:    1,
+				TargetBranch:   git.WorkBranchName(h.runID, "merge.integrate"),
+				Result: runner.MergeCandidateResult{
+					Status:          runner.MergeStatusSucceeded,
+					TargetBranch:    git.WorkBranchName(h.runID, "merge.integrate"),
+					LatestTargetSHA: tc.latest,
+					MergedCommitSHA: tc.merged,
+				},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.True(t, resp.Accepted)
+			assert.Equal(t, 0, h.mergeCtrl.getStateCallCount(),
+				"tip precedence must be resolved from the notification, never from MergeActor")
+
+			persisted := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "merge.integrate")
+			assert.Equal(t, tc.want, persisted["latest_target_sha"])
+			assert.Equal(t, tc.want, persisted["commit_sha"])
+		})
+	}
+}
+
+// TestRunActor_MergeCandidateBlankTipKeepsPersistedTarget pins the consumer side of the notification
+// contract's first-non-blank precedence: whitespace-only notification values are never written over
+// the tip that the merge record already carries.
+func TestRunActor_MergeCandidateBlankTipKeepsPersistedTarget(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		latest string
+		merged string
+	}{
+		{name: "whitespace-latest-blank-merged", latest: "   ", merged: ""},
+		{name: "blank-latest-whitespace-merged", latest: "", merged: "\t"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			h := newRunHarness(t, "run-merge-blank-tip-"+tc.name)
+			startMergeReworkRun(t, h, "048b", "048d")
+			bAddr := implementInstanceAddr("048b")
+			bBranch := git.WorkBranchName(h.runID, bAddr)
+			mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+			h.completeNode(t, bAddr, bBranch, shaW1, nil)
+
+			patchPersistedRunState(t, h.runSM, func(state map[string]any) {
+				rec := persistedNodeRecord(t, state, "merge.integrate")
+				rec["latest_target_sha"] = shaMerge
+				rec["commit_sha"] = shaMerge
+			})
+
+			resp, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+				RunID:          h.runID,
+				MergeNodeAddr:  "merge.integrate",
+				MergeEpoch:     1,
+				SourceNodeAddr: bAddr,
+				SourceEpoch:    1,
+				TargetBranch:   mergeBranch,
+				Result: runner.MergeCandidateResult{
+					Status:          runner.MergeStatusSucceeded,
+					TargetBranch:    mergeBranch,
+					LatestTargetSHA: tc.latest,
+					MergedCommitSHA: tc.merged,
+				},
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.True(t, resp.Accepted)
+			assert.Equal(t, 0, h.mergeCtrl.getStateCallCount(),
+				"tip precedence must never fall back to a MergeActor RPC")
+
+			persisted := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "merge.integrate")
+			assert.Equal(t, shaMerge, persisted["latest_target_sha"],
+				"a whitespace-only notification tip must not overwrite the persisted target tip")
+			assert.Equal(t, shaMerge, persisted["commit_sha"],
+				"CommitSHA must retain the persisted target tip as well")
+		})
+	}
+}
+
+// TestRunActor_MergeNotificationDefersEveryMergeActorCall pins FR-001 for the direct/embedded
+// configuration: the handler returns without touching MergeActor even when the follow-up reconcile has
+// enqueue work ready, and the deferred reconcile still streams that candidate afterwards.
+func TestRunActor_MergeNotificationDefersEveryMergeActorCall(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-deferred-merge-actor")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+
+merge "pre" {
+  upstream = worker.a
+  sources  = [worker.b]
+  strategy = "merge"
+}
+
+merge "integrate" {
+  upstream = worker.a
+  sources  = [worker.b, merge.pre]
+  strategy = "squash"
+}
+`,
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		Namespace:   "default",
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	aBranch := git.WorkBranchName(h.runID, "worker.a")
+	bBranch := git.WorkBranchName(h.runID, "worker.b")
+	h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+	h.completeNode(t, "worker.b", bBranch, shaW2, nil)
+
+	// merge.pre now provides a candidate for merge.integrate, so the post-notification reconcile has
+	// enqueue work ready and would have to call MergeActor if it still ran inside the handler.
+	enqBefore := h.mergeCtrl.enqueueCallCount()
+	getBefore := h.mergeCtrl.getStateCallCount()
+
+	preBranch := git.WorkBranchName(h.runID, "merge.pre")
+	_, err = h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:           h.runID,
+		MergeNodeAddr:   "merge.pre",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.b",
+		SourceEpoch:     1,
+		CandidateBranch: bBranch,
+		TargetBranch:    preBranch,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusSucceeded,
+			TargetBranch:    preBranch,
+			LatestTargetSHA: shaMerge,
+			MergedCommitSHA: shaMerge,
+		},
+		OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, enqBefore, h.mergeCtrl.enqueueCallCount(),
+		"the notification handler must not enqueue merge candidates")
+	assert.Equal(t, getBefore, h.mergeCtrl.getStateCallCount(),
+		"the notification handler must not read merge state")
+
+	h.pumpReconcile(t)
+	assert.Greater(t, h.mergeCtrl.enqueueCallCount(), enqBefore,
+		"the deferred reconcile must still stream the ready candidate")
+	var streamed bool
+	for _, e := range h.mergeCtrl.enqueuedSnapshots() {
+		if e.MergeNodeAddr == "merge.integrate" && e.SourceNodeAddr == "merge.pre" {
+			streamed = true
+			assert.Equal(t, preBranch, e.CandidateBranch)
+		}
+	}
+	assert.True(t, streamed, "merge.pre must reach merge.integrate after the reminder tick")
 }
 
 func TestRunActor_OutOfOrderMergeRecoveryPreservesLatestTargetSHA(t *testing.T) {
@@ -4361,28 +4684,26 @@ merge "integrate" {
 	require.NoError(t, err)
 
 	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
-	h.mergeCtrl.mu.Lock()
-	h.mergeCtrl.targetStates[git.NormalizeRepoURL("https://github.com/example/sofa.git")+"\x00"+mergeBranch] = &merge.GetMergeStateResp{
-		RepoURL:         "https://github.com/example/sofa.git",
-		TargetBranch:    mergeBranch,
-		LatestTargetSHA: shaMerge2,
-	}
-	h.mergeCtrl.mu.Unlock()
 
 	for _, addr := range []string{"worker.a", "worker.b", "worker.c", "worker.d"} {
 		branch := git.WorkBranchName(h.runID, addr)
 		h.completeNode(t, addr, branch, shaW1, nil)
 	}
 
+	// MergeActor stamps Result.LatestTargetSHA from its persisted state at delivery time, so a notice
+	// that is delivered after the queue already reached shaMerge2 carries shaMerge2 even when the
+	// candidate's own merge commit is older. That producer-side stamp — not a RunActor callback — is
+	// what keeps a late out-of-order notice from regressing the tip (issue #16).
 	for _, item := range []struct {
 		src  string
 		sha  string
+		tip  string
 		rank int
 	}{
-		{"worker.c", shaW2, 2},
-		{"worker.d", shaMerge2, 4},
-		{"worker.a", shaMerge, 3},
-		{"worker.b", shaBase, 1},
+		{"worker.c", shaW2, shaW2, 2},
+		{"worker.d", shaMerge2, shaMerge2, 4},
+		{"worker.a", shaMerge, shaMerge2, 3},
+		{"worker.b", shaBase, shaMerge2, 1},
 	} {
 		resp, mErr := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
 			RunID:          h.runID,
@@ -4394,14 +4715,18 @@ merge "integrate" {
 			Result: runner.MergeCandidateResult{
 				Status:          runner.MergeStatusSucceeded,
 				TargetBranch:    mergeBranch,
-				LatestTargetSHA: item.sha,
+				LatestTargetSHA: item.tip,
 				MergedCommitSHA: item.sha,
 			},
 		})
 		require.NoError(t, mErr)
 		require.NotNil(t, resp)
 		require.True(t, resp.Accepted, "item %d must be acknowledged", item.rank)
+		h.pumpReconcile(t)
 	}
+
+	assert.Equal(t, 0, h.mergeCtrl.getStateCallCount(),
+		"out-of-order recovery must not reintroduce the RunActor -> MergeActor callback")
 
 	state, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
 	require.NoError(t, err)

@@ -754,6 +754,17 @@ func (a *MergeActor) flushPendingAcks(ctx context.Context) protocol.AckVerdict {
 			return protocol.AckAccepted
 		}
 		notice := state.PendingAcks[0]
+		// Stamp the authoritative target tip on the delivered copy. MergeActor owns
+		// state.LatestTargetSHA and RunActor must never call back into MergeActor (issue #16);
+		// the durable PendingAcks row stays untouched so RequestID clearing is unchanged.
+		outgoing := notice
+		if notice.Result.Status == runner.MergeStatusSucceeded {
+			// TrimSpace only decides whether the tip is blank; the authoritative SHA is
+			// delivered byte-for-byte so the consumer's verbatim-tip invariant holds.
+			if strings.TrimSpace(state.LatestTargetSHA) != "" {
+				outgoing.Result.LatestTargetSHA = state.LatestTargetSHA
+			}
+		}
 		notifier := a.runNotifier
 		a.mu.Unlock()
 
@@ -763,7 +774,7 @@ func (a *MergeActor) flushPendingAcks(ctx context.Context) protocol.AckVerdict {
 		}
 
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		resp, notifyErr := notifier.OnMergeCandidateResult(stepCtx, notice)
+		resp, notifyErr := notifier.OnMergeCandidateResult(stepCtx, outgoing)
 		cancel()
 		verdict := ClassifyMergeAck(resp, notifyErr)
 		directive := protocol.LookupOutboxTransition(
