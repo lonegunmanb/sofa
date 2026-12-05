@@ -39,6 +39,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -642,6 +643,60 @@ func (i *itActorInvoker) InvokeActor(ctx context.Context, actorType, actorID, me
 	return resp.Data, nil
 }
 
+// recordingRelayBus wraps the real relay bus so the test can observe how many outbox/wake
+// envelopes were published and consumed. It delegates every call unchanged.
+type recordingRelayBus struct {
+	bus *relay.DaprRelayBus
+
+	outboxPubs atomic.Int64
+	wakePubs   atomic.Int64
+	outboxRecv atomic.Int64
+	wakeRecv   atomic.Int64
+	mu         sync.Mutex
+	errs       []string
+}
+
+func (r *recordingRelayBus) errf(format string, args ...any) {
+	r.mu.Lock()
+	r.errs = append(r.errs, fmt.Sprintf(format, args...))
+	r.mu.Unlock()
+}
+
+func (r *recordingRelayBus) recordErr(prefix string, err error) error {
+	if err != nil {
+		r.errf("%s: %v", prefix, err)
+	}
+	return err
+}
+
+func (r *recordingRelayBus) Errors() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]string(nil), r.errs...)
+}
+
+func (r *recordingRelayBus) PublishOutbox(ctx context.Context, env protocol.OutboxEnvelope) error {
+	r.outboxPubs.Add(1)
+	return r.recordErr("PublishOutbox", r.bus.PublishOutbox(ctx, env))
+}
+
+func (r *recordingRelayBus) PublishWake(ctx context.Context, env protocol.WakeEnvelope) error {
+	r.wakePubs.Add(1)
+	return r.recordErr("PublishWake", r.bus.PublishWake(ctx, env))
+}
+
+func (r *recordingRelayBus) HandleOutboxEvent(ctx context.Context, e *common.TopicEvent) (bool, error) {
+	r.outboxRecv.Add(1)
+	retry, err := r.bus.HandleOutboxEvent(ctx, e)
+	return retry, r.recordErr("HandleOutboxEvent", err)
+}
+
+func (r *recordingRelayBus) HandleWakeEvent(ctx context.Context, e *common.TopicEvent) (bool, error) {
+	r.wakeRecv.Add(1)
+	retry, err := r.bus.HandleWakeEvent(ctx, e)
+	return retry, r.recordErr("HandleWakeEvent", err)
+}
+
 // itRunCallbackInvoker records every task-dispatch callback failure so the test can assert that no
 // relay settle/classification error surfaced during the quiet period.
 type itRunCallbackInvoker struct {
@@ -957,9 +1012,9 @@ sandbox "sb" {
 }
 
 model_provider "gemini" {
-  type        = "openai"
-  endpoint    = "https://generativelanguage.googleapis.com"
-  api_key_ref = "GEMINI_API_KEY"
+  type     = "openai"
+  endpoint = "https://generativelanguage.googleapis.com"
+  api_key  = "it-async-gemini-key"
 }
 
 harness "copilot" {}
@@ -1015,6 +1070,7 @@ output "merged_branch" {
 		return client
 	}, &itActorInvoker{provider: cpClientProvider})
 	require.NoError(t, err)
+	recorder := &recordingRelayBus{bus: relayBus}
 
 	callbacks := &itRunCallbackInvoker{provider: cpClientProvider}
 	tasks := run.NewDefaultTaskDispatcher(run.TaskDispatcherOptions{
@@ -1103,7 +1159,7 @@ output "merged_branch" {
 		InternalAddr: fmt.Sprintf("127.0.0.1:%d", cpInternalPort),
 		APIToken:     apiToken,
 		Backend:      caching,
-		RelayBus:     relayBus,
+		RelayBus:     recorder,
 		BlobStore:    blobStore,
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch: "linux/amd64",
@@ -1115,28 +1171,28 @@ output "merged_branch" {
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 				return registry.NewProcessRegistryActor(registry.Options{
 					ClientProvider:  cpClientProvider,
-					RelayPublisher:  relayBus,
+					RelayPublisher:  recorder,
 					ProbeDispatcher: probes.dispatch,
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 				return node.NewNodeActor(node.Options{
 					ClientProvider:    cpClientProvider,
-					RelayPublisher:    relayBus,
+					RelayPublisher:    recorder,
 					SlotRetryInterval: 150 * time.Millisecond,
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 				return merge.NewMergeActor(merge.Options{
 					ClientProvider:    cpClientProvider,
-					RelayPublisher:    relayBus,
+					RelayPublisher:    recorder,
 					SlotRetryInterval: 150 * time.Millisecond,
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 				return run.NewOperatorActor(run.OperatorOptions{
 					ClientProvider: cpClientProvider,
-					RelayPublisher: relayBus,
+					RelayPublisher: recorder,
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
@@ -1144,7 +1200,7 @@ output "merged_branch" {
 					ClientProvider:    cpClientProvider,
 					BlobStore:         blobStore,
 					BundleCacheRoot:   filepath.Join(rootDir, "bundle-cache"),
-					RelayPublisher:    relayBus,
+					RelayPublisher:    recorder,
 					TaskDispatcher:    drainable,
 					ReconcileInterval: 250 * time.Millisecond,
 				})
@@ -1179,13 +1235,6 @@ output "merged_branch" {
 		req.Header.Set("Authorization", "Bearer "+apiToken)
 		return http.DefaultClient.Do(req)
 	}
-
-	putSecReq, _ := http.NewRequest(http.MethodPut, publicBase+"/api/v1/secrets", strings.NewReader(`{"scope":"global","name":"GEMINI_API_KEY","value":"it-async-gemini-key"}`))
-	putSecReq.Header.Set("Authorization", "Bearer "+apiToken)
-	putSecResp, err := http.DefaultClient.Do(putSecReq)
-	require.NoError(t, err)
-	_ = putSecResp.Body.Close()
-	require.Equal(t, http.StatusOK, putSecResp.StatusCode)
 
 	runID := "run-srv-async-it-1"
 	var buf bytes.Buffer
@@ -1244,6 +1293,7 @@ output "merged_branch" {
 	{
 		deadline := time.Now().Add(4 * time.Minute)
 		lastStatus := ""
+		loggedErrs := 0
 		for {
 			resp, gErr := authGet("/api/v1/runs/" + runID)
 			if gErr == nil {
@@ -1262,13 +1312,19 @@ output "merged_branch" {
 			if runDetail.Status == run.RunStatusSucceeded {
 				break
 			}
+			if errs := callbacks.Errors(); len(errs) > 0 && len(errs) != loggedErrs {
+				loggedErrs = len(errs)
+				t.Logf("task-dispatch errors so far: %v", errs)
+			}
 			if time.Now().After(deadline) {
 				var sb strings.Builder
 				for _, n := range runDetail.Nodes {
 					fmt.Fprintf(&sb, "%s=%s ", n.CanonicalAddress, n.Status)
 				}
-				t.Fatalf("run must reach SUCCEEDED through the async relay bus; last status=%q err=%q nodes=[%s]",
-					runDetail.Status, runDetail.ErrorMessage, sb.String())
+				t.Fatalf("run must reach SUCCEEDED through the async relay bus; last status=%q err=%q nodes=[%s] relay: outbox_pub=%d wake_pub=%d outbox_recv=%d wake_recv=%d errs=%v",
+					runDetail.Status, runDetail.ErrorMessage, sb.String(),
+					recorder.outboxPubs.Load(), recorder.wakePubs.Load(),
+					recorder.outboxRecv.Load(), recorder.wakeRecv.Load(), recorder.Errors())
 			}
 			time.Sleep(200 * time.Millisecond)
 		}
