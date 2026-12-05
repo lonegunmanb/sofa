@@ -215,6 +215,16 @@ function ensureSelection() {
   }
 }
 
+/**
+ * The URL belongs to the queue only while it points at the current selection or at nothing. A
+ * foreign `decisionId` (a deep link pinned or still resolving) must never be rewritten by a funnel
+ * change, otherwise copying the link back would silently drop the operator's target.
+ */
+function ownsDecisionUrl(): boolean {
+  const routeId = (currentRoute.value.decisionId ?? '').trim()
+  return !routeId || routeId === selectedCardId.value
+}
+
 function focusCard(card: DecisionCard, syncUrl = true) {
   pinnedCard.value = null
   selectedCardId.value = card.card_id
@@ -475,6 +485,31 @@ watch(
   }
 )
 
+// Any funnel change (pill, chip, search, status) re-derives `filteredCards`; if the focused card
+// drops out, the cockpit must hand focus to the first/highest-priority survivor instead of going
+// blank while the queue still has rows.
+watch(
+  () => filteredCards.value.map((card) => card.card_id).join('|'),
+  () => {
+    if (pinnedCard.value) return
+    const list = filteredCards.value
+    if (list.some((card) => card.card_id === selectedCardId.value)) return
+    const ownsUrl = ownsDecisionUrl()
+    const target = list[0]
+    if (!target) {
+      selectedCardId.value = ''
+      if (ownsUrl) {
+        replaceDecisionUrl()
+      }
+      return
+    }
+    selectedCardId.value = target.card_id
+    if (ownsUrl) {
+      replaceDecisionUrl(target.card_id, target.run_id, target.node_addr)
+    }
+  }
+)
+
 onUnmounted(() => {
   clearRefreshTimer()
   wsHandle?.close()
@@ -728,7 +763,7 @@ onUnmounted(() => {
           <div
             v-if="!pinnedCard && !activeCard && !loading"
             class="card muted"
-            data-testid="decision-empty"
+            data-testid="decision-cockpit-empty"
           >
             队列已清空，暂无待办决策。
           </div>

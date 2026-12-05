@@ -85,3 +85,20 @@ pinnedCard ───────────────────────
 Guarantees:
 - Exactly one `decision-cockpit-card` node exists (the active queue card) unless a pin is shown.
 - At most one `DecisionCardItem` receives `visible=true` at any time → at most one widget iframe.
+
+## 6. Funnel ↔ selection invariant (QC-001)
+
+`filteredCards` is the single source of truth for what the cockpit may show, so the selection is a
+*derived* value with one legality rule:
+
+- If `filteredCards` still contains `selectedCardId`, nothing happens (this is what keeps `j`/`k`,
+  draft preservation and WebSocket refreshes stable — a newly arrived P0 never steals focus).
+- Otherwise the selection re-anchors to `filteredCards[0]`, i.e. the highest-priority survivor under
+  the active funnel ordering (P0 > P1 > P2 → `blocking_count` desc → `created_at` asc → `card_id`).
+- An empty funnel clears the selection.
+
+The re-anchor is mirrored into the URL **only when the page owns it** — `ownsDecisionUrl()` is true
+when the route carries no `decisionId` or carries exactly the current `selectedCardId`. A foreign
+`decisionId` (a pinned read-only card, or one still being fetched) is never rewritten, otherwise a
+funnel change would silently corrupt a shareable deep link. `pinnedCard` short-circuits the whole
+rule: only the explicit `decision-deeplink-back` button clears a pin.

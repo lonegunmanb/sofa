@@ -250,6 +250,104 @@ describe('DecisionsView.vue — triage funnel filters', () => {
   })
 })
 
+describe('DecisionsView.vue — funnel changes re-anchor the cockpit', () => {
+  // QC-001: a funnel must never strand the cockpit on a card the operator just filtered away.
+  const funnelCards = () => [
+    card({
+      card_id: 'sec-p0',
+      namespace: 'payments',
+      priority: 'P0',
+      category: 'security',
+      tags: ['s3-zero-cred'],
+      blocking_count: 9
+    }),
+    card({
+      card_id: 'arch-p1',
+      namespace: 'gateway',
+      priority: 'P1',
+      category: 'architecture',
+      tags: ['actor-topology'],
+      blocking_count: 2
+    }),
+    card({
+      card_id: 'ux-p2',
+      namespace: 'dashboard',
+      priority: 'P2',
+      category: 'product-ux',
+      tags: ['canvas'],
+      blocking_count: 0
+    })
+  ]
+
+  it('moves the cockpit to the first remaining card when a pill excludes the focused one', async () => {
+    mocks.listDecisions.mockResolvedValue(funnelCards())
+
+    await mountView()
+    byTestId('decision-queue-row-ux-p2')?.click()
+    await flushPromises()
+    expect(cockpitCardId()).toBe('ux-p2')
+
+    byTestId('decision-namespace-payments')?.click()
+    await flushPromises()
+
+    expect(rowIds()).toEqual(['sec-p0'])
+    expect(allByTestId('decision-cockpit-card')).toHaveLength(1)
+    expect(cockpitCardId()).toBe('sec-p0')
+    expect(document.querySelector('[data-testid="decision-empty"]')).toBeNull()
+    expect(currentRoute.value.decisionId).toBe('sec-p0')
+    expect(window.location.pathname).toBe('/decisions/sec-p0')
+  })
+
+  it('re-anchors after a search and a category chip exclude the focused card', async () => {
+    mocks.listDecisions.mockResolvedValue(funnelCards())
+
+    await mountView()
+    byTestId('decision-queue-row-sec-p0')?.click()
+    await flushPromises()
+    expect(cockpitCardId()).toBe('sec-p0')
+
+    const search = byTestId('decision-search') as HTMLInputElement
+    search.value = 'canvas'
+    search.dispatchEvent(new Event('input'))
+    await flushPromises()
+
+    expect(rowIds()).toEqual(['ux-p2'])
+    expect(cockpitCardId()).toBe('ux-p2')
+    expect(currentRoute.value.decisionId).toBe('ux-p2')
+
+    search.value = ''
+    search.dispatchEvent(new Event('input'))
+    await flushPromises()
+    byTestId('decision-category-architecture')?.click()
+    await flushPromises()
+
+    expect(rowIds()).toEqual(['arch-p1'])
+    expect(cockpitCardId()).toBe('arch-p1')
+    expect(window.location.pathname).toBe('/decisions/arch-p1')
+  })
+
+  it('clears the cockpit and the URL when the funnel empties the queue', async () => {
+    mocks.listDecisions.mockResolvedValue(funnelCards())
+
+    await mountView()
+    byTestId('decision-queue-row-ux-p2')?.click()
+    await flushPromises()
+    expect(currentRoute.value.decisionId).toBe('ux-p2')
+
+    const search = byTestId('decision-search') as HTMLInputElement
+    search.value = 'no-such-decision-anywhere'
+    search.dispatchEvent(new Event('input'))
+    await flushPromises()
+
+    expect(rowIds()).toEqual([])
+    expect(allByTestId('decision-cockpit-card')).toHaveLength(0)
+    expect(byTestId('decision-empty')).toBeTruthy()
+    expect(currentRoute.value.decisionId).toBeUndefined()
+    expect(window.location.pathname).toBe('/decisions')
+    expect(window.location.search).toBe('')
+  })
+})
+
 describe('DecisionsView.vue — keyboard navigation', () => {
   const threeCards = () => [
     card({ card_id: 'card-1', node_addr: 'worker.a', priority: 'P0', blocking_count: 3 }),

@@ -50,12 +50,18 @@ before the matching GREEN implementation was written. All tasks are complete.
 
 - [x] T023 `npm --prefix web install --no-audit --no-fund` (`web/node_modules` was absent; lockfile unchanged).
 - [x] T024 `npm --prefix web run typecheck` → clean (`tsc --noEmit`).
-- [x] T025 `npm --prefix web test -- --run src/router.spec.ts src/views/DecisionsView.spec.ts` → 41 passed.
-- [x] T026 `npm --prefix web test -- --run` → 27 files / 471 tests passed.
+- [x] T025 `npm --prefix web test -- --run src/router.spec.ts src/views/DecisionsView.spec.ts` → 44 passed (27 router + 17 view).
+- [x] T026 `npm --prefix web test -- --run` → 27 files / 474 tests passed.
 - [x] T027 `npm --prefix web run build` + `go run ./scripts/build-webui.go` → `Synced /workspace/web/dist -> /workspace/internal/webui/dist`; `internal/webui/dist/.keep` survives.
 - [x] T028 `gofmt -l .` → no output; `go vet ./...` → clean.
 - [x] T029 `go test ./... -count=1` → every package `ok`, no failures.
 - [x] T030 Write `/.sofa/artifacts/summary.md` with modified files, commands and the one deliberate deviation.
+
+- [x] T031 **RED** (QC-001) Add `DecisionsView.spec.ts` — "funnel changes re-anchor the cockpit": focus `ux-p2`, click the `payments` namespace pill; focus `sec-p0`, search `canvas`; focus `ux-p2`, search a never-matching needle.
+  - Observed failure: `Tests 3 failed | 14 passed (17)` — `AssertionError: expected [] to have a length of 1 but got +0` (zero `decision-cockpit-card` while the queue still had rows), `expected '' to be 'ux-p2'`, and `expected 'ux-p2' to be undefined` (the URL stayed stranded on the filtered-out card). Exactly the QC-001 defect.
+- [x] T032 **GREEN** Add `ownsDecisionUrl()` plus a watcher on the filtered-card identity that re-anchors `selectedCardId` to the first/highest-priority survivor and mirrors it through `replaceDecisionUrl`, clears selection + URL when the funnel empties, and never rewrites a foreign (pinned/pending) deep link; the pinned read-only card is exempt so only `decision-deeplink-back` clears it.
+  - Result: `src/views/DecisionsView.spec.ts — 17 passed (17)`; no draft loss because the fallback card is an already-mounted stash slot.
+- [x] T033 **REFACTOR** Give the cockpit's empty state its own `decision-cockpit-empty` test id so `decision-empty` is not duplicated when the queue is empty; no behavioural change (17 still green).
 
 ## Deliberate deviation
 
