@@ -5,13 +5,19 @@ import type {
   DecisionCard,
   DecisionCardStatus,
   EnvEntry,
+  ForkRunPayload,
+  ForkRunResponse,
   LogEvent,
   NodeDetailResponse,
   RespondDecisionPayload,
   RunDetailResponse,
   RunStatus,
   RunSummary,
+  RunVariablesResponse,
   SecretMeta,
+  VarEntryView,
+  VarScope,
+  VarUpsertEntry,
   WSEvent
 } from './types'
 
@@ -400,6 +406,75 @@ export async function deleteSecret(
     `/api/v1/secrets/${encodeURIComponent(name)}?${buildScopeQuery(scope, namespace)}`,
     { method: 'DELETE' }
   )
+}
+
+export async function getRunVars(runId: string): Promise<RunVariablesResponse> {
+  const data = await apiJSON<RunVariablesResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/vars`
+  )
+  return { run_id: data.run_id, namespace: data.namespace, vars: data.vars ?? [] }
+}
+
+function buildVarsScopeQuery(scope: VarScope, opts?: { namespace?: string; runId?: string }): string {
+  const q = new URLSearchParams()
+  q.set('scope', scope)
+  if (scope === 'namespace') {
+    q.set('namespace', opts?.namespace?.trim() || 'default')
+  }
+  if (scope === 'run' || opts?.runId?.trim()) {
+    q.set('run_id', opts?.runId?.trim() || '')
+  }
+  return q.toString()
+}
+
+export async function listVars(
+  scope: VarScope,
+  opts: { namespace?: string; runId?: string } = {}
+): Promise<VarEntryView[]> {
+  const data = await apiJSON<{ vars?: VarEntryView[] }>(
+    `/api/v1/vars?${buildVarsScopeQuery(scope, opts)}`
+  )
+  return data.vars ?? []
+}
+
+export async function upsertVars(
+  scope: VarScope,
+  entries: VarUpsertEntry[],
+  opts: { namespace?: string; runId?: string } = {}
+): Promise<void> {
+  const body: {
+    scope: VarScope
+    namespace?: string
+    run_id?: string
+    entries: VarUpsertEntry[]
+  } = { scope, entries }
+  if (scope === 'namespace') {
+    body.namespace = opts.namespace?.trim() || 'default'
+  }
+  if (scope === 'run' && opts.runId?.trim()) {
+    body.run_id = opts.runId.trim()
+  }
+  await apiJSON('/api/v1/vars', {
+    method: 'PUT',
+    body: JSON.stringify(body)
+  })
+}
+
+export async function deleteVar(
+  name: string,
+  scope: VarScope,
+  opts: { namespace?: string; runId?: string } = {}
+): Promise<void> {
+  await apiJSON(`/api/v1/vars/${encodeURIComponent(name)}?${buildVarsScopeQuery(scope, opts)}`, {
+    method: 'DELETE'
+  })
+}
+
+export async function forkRun(runId: string, payload: ForkRunPayload): Promise<ForkRunResponse> {
+  return apiJSON<ForkRunResponse>(`/api/v1/runs/${encodeURIComponent(runId)}/fork`, {
+    method: 'POST',
+    body: JSON.stringify(payload)
+  })
 }
 
 export interface WSConnectionHandle {

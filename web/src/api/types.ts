@@ -357,3 +357,67 @@ export interface RespondDecisionPayload {
   selected_option?: string
   answer_text?: string
 }
+
+/** UI-facing shape of a top-level HCL `variable` (`planner.VariableUIKind`). */
+export type VariableUIKind = 'string' | 'number' | 'bool' | 'complex'
+
+/** Storage tier of an Input Variable (`global -> namespace -> run -> request`). */
+export type VarScope = 'global' | 'namespace' | 'run'
+
+/** Tier a fork may persist into; the run tier is never persisted by a fork. */
+export type PersistScope = 'none' | 'namespace' | 'global'
+
+/** `GET /api/v1/runs/{run_id}/vars` row. `value` is never present for a sensitive variable. */
+export interface RunVariableItemView {
+  name: string
+  kind: VariableUIKind
+  type_expr: string
+  description?: string
+  sensitive: boolean
+  nullable: boolean
+  has_default: boolean
+  is_custom?: boolean
+  is_set: boolean
+  source_scope: string
+  value?: unknown
+}
+
+export interface RunVariablesResponse {
+  run_id: string
+  namespace: string
+  vars: RunVariableItemView[]
+}
+
+/** `PUT /api/v1/vars` entry. `value` is raw JSON (`json.RawMessage` on the server). */
+export interface VarUpsertEntry {
+  name: string
+  value: unknown
+  sensitive: boolean
+}
+
+export interface ForkRunPayload {
+  namespace?: string
+  persist_scope?: PersistScope
+  /** Raw JSON per variable name; only values the operator actually changed. */
+  vars?: Record<string, unknown>
+  new_custom?: VarUpsertEntry[]
+}
+
+export interface ForkRunResponse {
+  run_id: string
+  namespace: string
+  status: RunStatus
+  plan_sha256: string
+}
+
+/** Stored Input Variable row (`config.VarEntryView`); sensitive rows omit `value`. */
+export interface VarEntryView {
+  name: string
+  value?: unknown
+  sensitive: boolean
+  is_set: boolean
+  scope: VarScope
+  namespace?: string
+  run_id?: string
+  updated_at: string
+}
