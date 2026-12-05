@@ -3273,7 +3273,11 @@ serialized_worker "impl" {
 // trap case exercises the whole branch.
 func TestRunActor_AsyncSelfReworkInBothHumanTrapAndPRClosedPersistsGuard(t *testing.T) {
 	t.Parallel()
-	humanTrap := `
+	// The planner always emits `target = "caller"`, but a hand-written plan may omit it (or spell
+	// the defensive `""` arm), so both spellings must reach the same persisted guard and the same
+	// reset behaviour. Blueprint section 4 requires the explicit form to be exercised.
+	humanTrap := func(targetAttr string) string {
+		return `
 trap "human" "review" {
   prompt  = "Ship this revision?"
   pass_on = ["approve"]
@@ -3288,68 +3292,77 @@ trap "human" "review" {
 
   rework "revise" {
     on          = ["reject"]
-    max_reworks = 2
+    max_reworks = 2` + targetAttr + `
   }
 }
 `
+	}
+	for _, arm := range []struct {
+		name       string
+		targetAttr string
+	}{
+		{name: "human_rework_caller_omitted"},
+		{name: "human_rework_caller_explicit", targetAttr: "\n    target      = \"caller\""},
+	} {
+		arm := arm
+		t.Run(arm.name, func(t *testing.T) {
+			t.Parallel()
+			pub := &relayAsyncPublisher{}
+			var guard *guardedNodeController
+			h := newRunHarnessWithNodeController(t, "run-110-async-"+arm.name, func(f *fakeNodeController) run.NodeController {
+				guard = &guardedNodeController{fakeNodeController: f, t: t}
+				return guard
+			})
+			meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+				"main.sofa.hcl": strings.NewReplacer("%TRAP%", "human", "%NAME%", "review").
+					Replace(selfReworkRoots(humanTrap(arm.targetAttr))),
+			})
+			_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+				RunID:       h.runID,
+				PlanBlobKey: meta.Key,
+				PlanSHA256:  meta.SHA256,
+			})
+			require.NoError(t, err)
+			h.useRelayAsyncMode(t, pub, guard, nil)
 
-	t.Run("human_rework_caller", func(t *testing.T) {
-		t.Parallel()
-		pub := &relayAsyncPublisher{}
-		var guard *guardedNodeController
-		h := newRunHarnessWithNodeController(t, "run-110-async-human-rework", func(f *fakeNodeController) run.NodeController {
-			guard = &guardedNodeController{fakeNodeController: f, t: t}
-			return guard
+			sliceOne := serializedAddr("one")
+			h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
+			h.pumpAsync(t, "node_event")
+			awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+			require.NotNil(t, pendingTrapCard(h, sliceOne))
+
+			advanceBefore := len(h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls)
+			guard.arm(true)
+			resp, err := answerTrap(t, h, sliceOne, "review", "reject", "please split the commit", "revise")
+			guard.arm(false)
+			require.NoError(t, err)
+			assert.True(t, resp.Accepted)
+			assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore,
+				"an async callback must not advance the node inline")
+			assert.Empty(t, h.nodeCtrl.snapshot(h.runID, serializedAddr("two")).resetCalls,
+				"an async callback must not reset the rolling suffix inline")
+
+			// The persisted guard drives exactly one reset per later slice and one advance.
+			h.pumpAsync(t, "trap_answer")
+			sliceTwo := h.nodeCtrl.snapshot(h.runID, serializedAddr("two"))
+			sliceThree := h.nodeCtrl.snapshot(h.runID, serializedAddr("three"))
+			host := h.nodeCtrl.snapshot(h.runID, sliceOne)
+			assert.Len(t, sliceTwo.resetCalls, 1, "a caller rework must reset the next slice exactly once")
+			assert.Len(t, sliceThree.resetCalls, 1, "a caller rework must reset the last slice exactly once")
+			assert.Len(t, host.advanceCalls, advanceBefore+1, "a caller rework must advance the host exactly once")
+			assert.Contains(t, host.advanceCalls[len(host.advanceCalls)-1].Reason, "please split the commit")
+
+			// Re-delivering the same card must not double count the rework budget or reset twice.
+			resp, err = answerTrap(t, h, sliceOne, "review", "reject", "please split the commit", "revise")
+			require.NoError(t, err)
+			assert.True(t, resp.Duplicate, "a replayed card must be acknowledged as a duplicate")
+			h.pumpAsync(t, "trap_answer")
+			assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore+1,
+				"a replayed card must not advance the host twice")
+			assert.Len(t, h.nodeCtrl.snapshot(h.runID, serializedAddr("two")).resetCalls, 1,
+				"a replayed card must not reset the suffix twice")
 		})
-		meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
-			"main.sofa.hcl": strings.NewReplacer("%TRAP%", "human", "%NAME%", "review").
-				Replace(selfReworkRoots(humanTrap)),
-		})
-		_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
-			RunID:       h.runID,
-			PlanBlobKey: meta.Key,
-			PlanSHA256:  meta.SHA256,
-		})
-		require.NoError(t, err)
-		h.useRelayAsyncMode(t, pub, guard, nil)
-
-		sliceOne := serializedAddr("one")
-		h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
-		h.pumpAsync(t, "node_event")
-		awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
-		require.NotNil(t, pendingTrapCard(h, sliceOne))
-
-		advanceBefore := len(h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls)
-		guard.arm(true)
-		resp, err := answerTrap(t, h, sliceOne, "review", "reject", "please split the commit", "revise")
-		guard.arm(false)
-		require.NoError(t, err)
-		assert.True(t, resp.Accepted)
-		assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore,
-			"an async callback must not advance the node inline")
-		assert.Empty(t, h.nodeCtrl.snapshot(h.runID, serializedAddr("two")).resetCalls,
-			"an async callback must not reset the rolling suffix inline")
-
-		// The persisted guard drives exactly one reset per later slice and one advance.
-		h.pumpAsync(t, "trap_answer")
-		sliceTwo := h.nodeCtrl.snapshot(h.runID, serializedAddr("two"))
-		sliceThree := h.nodeCtrl.snapshot(h.runID, serializedAddr("three"))
-		host := h.nodeCtrl.snapshot(h.runID, sliceOne)
-		assert.Len(t, sliceTwo.resetCalls, 1, "a caller rework must reset the next slice exactly once")
-		assert.Len(t, sliceThree.resetCalls, 1, "a caller rework must reset the last slice exactly once")
-		assert.Len(t, host.advanceCalls, advanceBefore+1, "a caller rework must advance the host exactly once")
-		assert.Contains(t, host.advanceCalls[len(host.advanceCalls)-1].Reason, "please split the commit")
-
-		// Re-delivering the same card must not double count the rework budget or reset twice.
-		resp, err = answerTrap(t, h, sliceOne, "review", "reject", "please split the commit", "revise")
-		require.NoError(t, err)
-		assert.True(t, resp.Duplicate, "a replayed card must be acknowledged as a duplicate")
-		h.pumpAsync(t, "trap_answer")
-		assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore+1,
-			"a replayed card must not advance the host twice")
-		assert.Len(t, h.nodeCtrl.snapshot(h.runID, serializedAddr("two")).resetCalls, 1,
-			"a replayed card must not reset the suffix twice")
-	})
+	}
 
 	t.Run("pr_closed_continue_rework_resets_suffix", func(t *testing.T) {
 		t.Parallel()
@@ -4082,7 +4095,8 @@ trap "human" "review" {
 		PlanSHA256:  meta.SHA256,
 	})
 	require.NoError(t, err)
-	h.useRelayAsyncMode(t, &relayAsyncPublisher{}, flaky, nil)
+	pub := &relayAsyncPublisher{}
+	h.useRelayAsyncMode(t, pub, flaky, nil)
 
 	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
 	h.pumpAsync(t, "node_event")
@@ -4101,6 +4115,8 @@ trap "human" "review" {
 	h.pumpAsync(t, "trap_answer")
 	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore,
 		"a partial reset cascade must never advance the caller")
+	assert.Contains(t, wakeReasons(pub), "fallback_reset_retry",
+		"a partial reset cascade must publish the retry wake, otherwise the guard strands forever")
 	assert.Equal(t, []string{sliceThree}, persistedFallbackResetAddrs(t, h, sliceOne),
 		"a confirmed reset must be pruned and the failed one kept pending")
 	_, twoOK := flaky.counters(sliceTwo)
@@ -4729,40 +4745,67 @@ worker "w1" {
 	h.useRelayAsyncMode(t, &relayAsyncPublisher{}, nil, index)
 
 	rec := h.nodeCtrl.snapshot(h.runID, "worker.w1")
+	host := "worker.w1"
+	branch := git.WorkBranchName(h.runID, host)
 	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
 		RunID:      h.runID,
-		NodeAddr:   "worker.w1",
-		Epoch:      rec.epoch,
-		Status:     node.StatusRunning,
-		OccurredAt: time.Now().UTC(),
-	})
-	require.NoError(t, err)
-	statusBefore := afterChainNode(t, h, "worker.w1").Status
-	require.Equal(t, node.StatusRunning, statusBefore)
-	framesBefore := len(runProjectionFrames(h))
-	upsertsBefore := index.count()
-
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-		RunID:      h.runID,
-		NodeAddr:   "worker.w1",
+		NodeAddr:   host,
 		Epoch:      rec.epoch,
 		Status:     node.StatusSucceeded,
 		OccurredAt: time.Now().UTC(),
-		Outcome: &runner.NodeOutcome{
-			WorkBranch: git.WorkBranchName(h.runID, "worker.w1"),
-			CommitSHA:  shaW2,
-		},
+		Outcome:    &runner.NodeOutcome{WorkBranch: branch, CommitSHA: shaW1},
+	})
+	require.NoError(t, err)
+	statusBefore := afterChainNode(t, h, host).Status
+	require.Equal(t, node.StatusRunning, statusBefore,
+		"the first completion must arm the chain and keep the host RUNNING")
+	framesBefore := len(runProjectionFrames(h))
+	upsertsBefore := index.count()
+
+	// Re-reporting the completion at a NEW epoch with a new tip cannot move the status (the chain is
+	// already materialized and armed), so the only observable change is the published commit.
+	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:      h.runID,
+		NodeAddr:   host,
+		Epoch:      rec.epoch + 1,
+		Status:     node.StatusSucceeded,
+		OccurredAt: time.Now().UTC(),
+		Outcome:    &runner.NodeOutcome{WorkBranch: branch, CommitSHA: shaW2},
 	})
 	require.NoError(t, err)
 
-	host := afterChainNode(t, h, "worker.w1")
-	assert.Equal(t, statusBefore, host.Status,
+	after := afterChainNode(t, h, host)
+	assert.Equal(t, statusBefore, after.Status,
 		"the host must stay RUNNING while its chain drains, so the status gate cannot fire")
-	assert.Equal(t, shaW2, host.CommitSHA, "the commit tip must actually have advanced")
+	assert.Equal(t, shaW2, after.CommitSHA, "the commit tip must actually have advanced")
 	assert.Equal(t, framesBefore+1, len(runProjectionFrames(h)),
 		"a commit-tip-only change must publish exactly one run projection frame")
 	assert.Equal(t, upsertsBefore, index.count(),
 		"a payload-only projection change must never upsert the global operator index")
+}
+
+// useLegacyMode swaps the harness onto a RunActor with neither RelayPublisher nor ClientProvider
+// so `isAsyncMode` is false and the inline `applyTrapAnswerActions` loop is the one under test.
+func (h *runHarness) useLegacyMode(t *testing.T) {
+	t.Helper()
+	fresh := run.NewRunActor(run.RunOptions{
+		BlobStore:         h.blobStore,
+		BundleCacheRoot:   filepath.Join(t.TempDir(), "legacy-bundles"),
+		NodeController:    h.nodeCtrl,
+		MergeController:   h.mergeCtrl,
+		OperatorIndex:     &operatorAdapter{op: h.opActor},
+		ConfigManager:     h.cfgMgr,
+		EventPublisher:    h.events,
+		ReminderScheduler: h.remSched,
+		GitAdapter:        h.gitAdapter,
+		ProcessLister:     h.procLister,
+		ActionDispatcher:  h.actionDisp,
+		Clock:             h.clock.Now,
+	})
+	fresh.SetID(h.runID)
+	fresh.SetStateManager(h.runSM)
+	h.runActor = fresh
+	h.runClient = run.NewDirectRunClient(fresh)
 }
 
 // TestRunActor_LegacyAdvanceFailureDoesNotRepeatSuffixResets covers the second half of the suffix
@@ -4795,6 +4838,7 @@ trap "human" "review" {
 	sliceThree := serializedAddr("three")
 
 	h := newRunHarness(t, "run-110-qc4-legacy-advance")
+	h.useLegacyMode(t)
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
 		"main.sofa.hcl": strings.NewReplacer("%TRAP%", "human", "%NAME%", "review").Replace(selfReworkRoots(trap)),
 	})
@@ -4808,28 +4852,46 @@ trap "human" "review" {
 	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
 	awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
 	require.NotNil(t, pendingTrapCard(h, sliceOne))
-
-	// The legacy action loop runs inline: every suffix reset succeeds, then the caller advance fails.
-	h.nodeCtrl.failNextAdvance()
-	resp, err := answerTrap(t, h, sliceOne, "review", "reject", "please split the commit", "revise")
+	// The host keeps RUNNING while its chain executes, so the pending card is only discoverable
+	// once the node-level WAITING_HUMAN state is delivered (ListDecisions prunes live workers).
+	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:      h.runID,
+		NodeAddr:   sliceOne,
+		Epoch:      h.nodeCtrl.snapshot(h.runID, sliceOne).epoch,
+		Status:     node.StatusWaitingHuman,
+		OccurredAt: time.Now().UTC(),
+	})
 	require.NoError(t, err)
-	require.True(t, resp.Accepted)
+	awaitRunStatus(t, h, run.RunStatusWaitingHuman)
 
-	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceTwo).resetCalls, 1)
-	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceThree).resetCalls, 1)
-	host := h.nodeCtrl.snapshot(h.runID, sliceOne)
-	require.Len(t, host.advanceCalls, 1, "the first advance attempt is the injected failure")
-	assert.Equal(t, []string{sliceTwo, sliceThree}, persistedFallbackResetAddrs(t, h, sliceOne),
-		"the guard must survive a failed advance, otherwise the rework intent is lost")
+	// A dashboard/card answer reaches `applyTrapAnswerActions`, the inline legacy action loop: every
+	// suffix reset succeeds, then the caller advance fails once.
+	card := pendingTrapCard(h, sliceOne)
+	require.NotNil(t, card)
+	h.nodeCtrl.failNextAdvance()
+	answer, err := h.runActor.SubmitTrapDecision(h.ctx, &run.SubmitTrapDecisionReq{
+		CardID:         card.CardID,
+		SelectedOption: "reject",
+		AnswerText:     "please split the commit",
+	})
+	require.NoError(t, err)
+	require.True(t, answer.Accepted, "code=%s msg=%s", answer.ErrorCode, answer.ErrorMessage)
 
-	// The following Reconcile retries only the advance: the resets were already checkpointed.
-	h.pumpAsync(t, "trap_answer")
+	// The legacy action loop ends with its own follow-up Reconcile, so the injected advance failure is
+	// retried inside the same SubmitTrapDecision turn. That retry must replay ONLY the advance: the
+	// suffix resets were already checkpointed into the guard before the first attempt.
 	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceTwo).resetCalls, 1,
 		"a confirmed suffix reset must never be repeated (ResetForRerun bumps the epoch)")
 	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceThree).resetCalls, 1,
 		"a confirmed suffix reset must never be repeated (ResetForRerun bumps the epoch)")
 	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, 2,
-		"the caller must be advanced again once the guard is replayed")
+		"the failed advance must be retried exactly once by the follow-up Reconcile")
 	assert.Empty(t, persistedFallbackResetAddrs(t, h, sliceOne),
 		"the guard must be cleared once the advance is confirmed")
+
+	// A later reminder-driven Reconcile must be a no-op for both the resets and the advance.
+	h.pumpAsync(t, "trap_answer")
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceTwo).resetCalls, 1)
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceThree).resetCalls, 1)
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, 2)
 }
