@@ -1776,9 +1776,16 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		wake := a.reconcileWake
 		a.reconcileWake = false
 		a.mu.Unlock()
-		if wake {
-			go func() { _, _ = a.Reconcile(context.WithoutCancel(ctx), req) }()
+		if !wake {
+			return
 		}
+		if a.isAsyncMode() {
+			// Async mode never re-enters the turn on its own stack: the wake (or its reminder
+			// fallback) replays the pass so the Dapr turn lock is released first.
+			a.wakeReconcileAsync(context.WithoutCancel(ctx), "reconcile_wake")
+			return
+		}
+		go func() { _, _ = a.Reconcile(context.WithoutCancel(ctx), req) }()
 	}()
 
 	var totalDispatched, totalEnqueued int
@@ -1864,7 +1871,8 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		}
 
 		if planResult.statusChanged || len(planResult.dispatches) > 0 || len(planResult.enqueues) > 0 ||
-			len(planResult.afterDispatches) > 0 || len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 ||
+			len(planResult.gitTasks) > 0 || len(planResult.afterDispatches) > 0 ||
+			len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 ||
 			len(planResult.trapPolls) > 0 || len(planResult.trapPollReminders) > 0 ||
 			planResult.mutated || planResult.persist {
 			if err := a.saveStateLocked(ctx, st); err != nil {
@@ -1873,6 +1881,10 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			}
 		}
 		a.mu.Unlock()
+
+		// The pending Git operations are durable now: hand them to the dispatcher so the slow
+		// remote work happens outside this turn and the callback resumes the node.
+		a.dispatchGitTasks(ctx, planResult.gitTasks)
 
 		if len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 ||
 			len(planResult.trapPolls) > 0 || len(planResult.trapPollReminders) > 0 {
@@ -1931,10 +1943,13 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 
 		dispatchedNow := 0
 		failedRun := false
-		for _, act := range planResult.dispatches {
-			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-			resp, dErr := a.opts.NodeController.StartOrResume(stepCtx, st.RunID, act.canonAddr, act.req)
-			cancelStep()
+		outcomes := a.dispatchNodes(ctx, st.RunID, planResult.dispatches)
+		// The calls ran concurrently, but the write-back is serialized in plan order: every node is
+		// folded into the same persisted state, so a fast neighbour can never be overwritten by a
+		// slow one, and a single failing node never cancels the batch.
+		for i, act := range planResult.dispatches {
+			out := outcomes[i]
+			dErr, resp := out.err, out.resp
 			// The transition snapshot is captured under the lock and published only after it is
 			// released: the event bus must never be called inside the critical section.
 			var changed *nodeStateRecord
@@ -1963,12 +1978,9 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 							rec.ErrorMessage = resp.ErrorMessage
 						}
 					} else {
-						if resp.Epoch > rec.CurrentEpoch {
-							rec.CurrentEpoch = resp.Epoch
-						}
-						if resp.Status != "" {
-							rec.Status = resp.Status
-						}
+						// Monotonic write-back: a node that already reported progress through
+						// OnNodeEvent while the RPC was in flight must never regress.
+						applyDispatchStatusLocked(rec, resp)
 						rec.ErrorMessage = ""
 						dispatchedNow++
 					}
@@ -1992,19 +2004,6 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			if failedRun {
 				break
 			}
-		}
-		if failedRun {
-			a.syncOperatorAndEvents(ctx, st)
-			if a.opts.ReminderScheduler != nil && a.ID() != "" {
-				_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
-			}
-			return &ReconcileResp{
-				RunID:           st.RunID,
-				Status:          st.Status,
-				DispatchedNodes: totalDispatched + dispatchedNow,
-				EnqueuedMerges:  totalEnqueued,
-				ErrorMessage:    st.ErrorMessage,
-			}, nil
 		}
 		totalDispatched += dispatchedNow
 
@@ -2264,6 +2263,16 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 
 		// After chain steps run outside the actor turn; the callback re-enters Reconcile.
 		for _, act := range planResult.afterDispatches {
+			if a.opts.TaskDispatcher != nil {
+				a.opts.TaskDispatcher.DispatchAfterStep(ctx, AfterStepTaskRequest{
+					RunID:        act.req.RunID,
+					HostNodeAddr: act.hostCanon,
+					Epoch:        act.epoch,
+					StepIndex:    act.stepIndex,
+					Req:          act.req,
+				})
+				continue
+			}
 			go a.dispatchAfterStep(ctx, act)
 		}
 
@@ -2286,6 +2295,40 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		DispatchedNodes: totalDispatched,
 		EnqueuedMerges:  totalEnqueued,
 	}, nil
+}
+
+// dispatchNodes fans the pass' StartOrResume calls out concurrently, bounded by
+// defaultConcurrentDispatchLimit. The group is deliberately built without a derived context and
+// every call gets its own fast timeout: a transient failure of one node must never cancel its
+// neighbours' dispatches.
+func (a *RunActor) dispatchNodes(ctx context.Context, runID string, actions []dispatchNodeAction) []dispatchCallOutcome {
+	outs := make([]dispatchCallOutcome, len(actions))
+	if len(actions) == 0 || a.opts.NodeController == nil {
+		return outs
+	}
+	limit := defaultConcurrentDispatchLimit
+	if limit > len(actions) {
+		limit = len(actions)
+	}
+	g := new(errgroup.Group)
+	g.SetLimit(limit)
+	for i := range actions {
+		idx := i
+		g.Go(func() error {
+			outs[idx] = a.startOrResumeNode(ctx, runID, actions[idx])
+			return nil
+		})
+	}
+	_ = g.Wait()
+	return outs
+}
+
+// startOrResumeNode performs one StartOrResume call with its own timeout budget.
+func (a *RunActor) startOrResumeNode(ctx context.Context, runID string, act dispatchNodeAction) dispatchCallOutcome {
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
+	defer cancelStep()
+	resp, err := a.opts.NodeController.StartOrResume(stepCtx, runID, act.canonAddr, act.req)
+	return dispatchCallOutcome{resp: resp, err: err}
 }
 
 type reconcilePlanResult struct {
@@ -3600,10 +3643,11 @@ func resolveWorkerBasePair(
 	mat workerspec.Config,
 	resolveSHA func(basedSource string) (string, error),
 ) (string, string, error) {
-	return resolveWorkerBasePairPending(rec, mat, func(basedSource string) (string, bool, error) {
-		sha, err := resolveSHA(basedSource)
-		return sha, false, err
+	src, sha, _, err := resolveWorkerBasePairPending(rec, mat, func(basedSource string) (string, bool, error) {
+		sha, rerr := resolveSHA(basedSource)
+		return sha, false, rerr
 	})
+	return src, sha, err
 }
 
 // resolveWorkerBasePairPending is resolveWorkerBasePair with an out-of-turn resolver: the resolver
@@ -9178,6 +9222,11 @@ func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr s
 		a.publishTerminalRun(ctx, true)
 	}
 	if act.reconcile {
+		if a.isAsyncMode() {
+			// The answer is durable; the follow-up turn replays the plan off this turn's stack.
+			a.wakeReconcileAsync(ctx, "trap_answer")
+			return
+		}
 		_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "trap_answer"})
 	}
 }
