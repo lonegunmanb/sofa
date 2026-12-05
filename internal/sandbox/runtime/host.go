@@ -307,7 +307,10 @@ func (e *HostEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec,
 	}
 
 	ga := e.gitAdapter()
-	baseEnv := SanitizeHostBaseEnv(e.baseEnv())
+	baseEnv, err := ApplyHostDeviceVisibility(SanitizeHostBaseEnv(e.baseEnv()), spec.AllocatedDevices)
+	if err != nil {
+		return nil, fmt.Errorf("gatekeeper device visibility: %w", err)
+	}
 	for _, gk := range gatekeepers {
 		if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
 			return nil, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)

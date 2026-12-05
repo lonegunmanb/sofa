@@ -96,6 +96,7 @@ func newServerCommand(opts Options) *cobra.Command {
 		ignoredGPUIDs  []string
 		disableGPU     bool
 		allowHost      bool
+		schedulerAlg   string
 		bf             blobStoreFlags
 	)
 
@@ -113,6 +114,11 @@ func newServerCommand(opts Options) *cobra.Command {
 			}
 
 			resolvedAllowHostSandbox, err := ResolveAllowHostSandbox(allowHost, dev, lookup)
+			if err != nil {
+				return err
+			}
+
+			resolvedSchedulerAlg, err := ResolveSchedulerAlg(schedulerAlg)
 			if err != nil {
 				return err
 			}
@@ -181,6 +187,7 @@ func newServerCommand(opts Options) *cobra.Command {
 					Devices:                resolvedHost.Devices,
 					DeviceProbe:            deviceHealthProbe(capacityFlags, resolvedHost.Devices),
 					AllowHostSandbox:       resolvedAllowHostSandbox,
+					SchedulerAlg:           resolvedSchedulerAlg,
 				})
 			}
 
@@ -208,11 +215,13 @@ func newServerCommand(opts Options) *cobra.Command {
 				BlobFlags:    bf,
 
 				AllowHostSandbox: resolvedAllowHostSandbox,
+				SchedulerAlg:     resolvedSchedulerAlg,
 			})
 		},
 	}
 
 	cmd.Flags().BoolVar(&dev, "dev", false, "run all-in-one local mode (embedded Dapr scheduler/daprd + local WorkerDaemon; implies --allow-host-sandbox)")
+	cmd.Flags().StringVar(&schedulerAlg, "scheduler-alg", DefaultSchedulerAlg, "multi-dimensional placement strategy: binpack (prefer fuller workers) or spread (prefer emptier workers)")
 	cmd.Flags().BoolVar(&allowHost, "allow-host-sandbox", false, `accept plans that declare "sandbox { runtime = \"host\" }" (env SOFA_ALLOW_HOST_SANDBOX; the serving worker must also pass --allow-host-sandbox)`)
 	cmd.Flags().StringVar(&listen, "listen", "127.0.0.1:8080", "public HTTP/WebSocket listen address")
 	cmd.Flags().StringVar(&internalListen, "internal-listen", "", "internal Dapr callback listen address (loopback)")
@@ -280,6 +289,28 @@ var (
 	runDistributedServerFn = runDistributedServer
 )
 
+const (
+	// SchedulerAlgBinPack packs claims onto the fullest feasible worker.
+	SchedulerAlgBinPack = "binpack"
+	// SchedulerAlgSpread spreads claims across the emptiest feasible workers.
+	SchedulerAlgSpread = "spread"
+	// DefaultSchedulerAlg is the control-plane default placement strategy.
+	DefaultSchedulerAlg = SchedulerAlgBinPack
+)
+
+// ResolveSchedulerAlg validates the --scheduler-alg flag. Blank falls back to the default so an
+// explicitly empty value cannot silently select an undocumented strategy.
+func ResolveSchedulerAlg(value string) (string, error) {
+	switch normalized := strings.ToLower(strings.TrimSpace(value)); normalized {
+	case "", SchedulerAlgBinPack:
+		return SchedulerAlgBinPack, nil
+	case SchedulerAlgSpread:
+		return SchedulerAlgSpread, nil
+	default:
+		return "", fmt.Errorf("--scheduler-alg must be one of %s, %s (got %q)", SchedulerAlgBinPack, SchedulerAlgSpread, value)
+	}
+}
+
 // ResolveAllowHostSandbox resolves the effective control-plane host-sandbox policy.
 // `--dev` always wins because single-node deployments relied on host sandboxes before this
 // gate existed. Otherwise an explicit --allow-host-sandbox beats SOFA_ALLOW_HOST_SANDBOX, and
@@ -321,6 +352,7 @@ type devServerConfig struct {
 	RuntimeBin     string
 	StallTimeout   time.Duration
 	BlobFlags      blobStoreFlags
+	SchedulerAlg   string
 
 	TotalMilliCPU          int64
 	AllocatableMilliCPU    int64
@@ -450,7 +482,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 			WatchdogCheckInterval: server.DefaultWatchdogCheckInterval,
 		},
 		RegisterInternal: func(svc common.Service) error {
-			registerControlPlaneActors(svc, cpClientProvider, blobStore, filepath.Join(absStateDir, "bundle-cache"))
+			registerControlPlaneActors(svc, cpClientProvider, blobStore, filepath.Join(absStateDir, "bundle-cache"), cfg.SchedulerAlg)
 			return wd.RegisterHandlers(svc)
 		},
 	})
@@ -558,6 +590,7 @@ type distributedServerConfig struct {
 	RuntimeBin   string
 	StallTimeout time.Duration
 	BlobFlags    blobStoreFlags
+	SchedulerAlg string
 }
 
 func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg distributedServerConfig) error {
@@ -626,7 +659,7 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 			WatchdogCheckInterval: server.DefaultWatchdogCheckInterval,
 		},
 		RegisterInternal: func(svc common.Service) error {
-			registerControlPlaneActors(svc, cpClientProvider, blobStore, bundleCacheRoot)
+			registerControlPlaneActors(svc, cpClientProvider, blobStore, bundleCacheRoot, cfg.SchedulerAlg)
 			return nil
 		},
 	})
@@ -665,6 +698,7 @@ func registerControlPlaneActors(
 	cpClientProvider func() daprclient.Client,
 	blobStore blob.Store,
 	bundleCacheRoot string,
+	schedulerAlg string,
 ) {
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return actorcfg.NewConfigActor(cpClientProvider)
@@ -672,6 +706,7 @@ func registerControlPlaneActors(
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return registry.NewProcessRegistryActor(registry.Options{
 			ClientProvider: cpClientProvider,
+			SchedulerAlg:   wontonsched.ScoringStrategy(schedulerAlg),
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {

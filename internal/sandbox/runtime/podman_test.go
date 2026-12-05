@@ -1833,3 +1833,128 @@ func TestPodmanEngineStartNodeContainerRunFailureLeavesNothingBehind(t *testing.
 		assert.NotEqual(t, "rm", rec.args[0], "a container that never started must not be removed")
 	}
 }
+
+// TestBuildRunArgsInjectsOnlyAssignedDevices proves the runtime receives exactly the device IDs
+// the registry granted (slice 066 handoff into slice 065's CDI boundary) and refuses to start a
+// device workload whose assignment is missing rather than exposing the whole host device set.
+func TestBuildRunArgsInjectsOnlyAssignedDevices(t *testing.T) {
+	t.Parallel()
+
+	ws := t.TempDir()
+	bundleDir := t.TempDir()
+
+	deviceSandbox := func() sandboxspec.SandboxConfig {
+		return sandboxspec.SandboxConfig{
+			Runtime: "podman",
+			Image:   "alpine:latest",
+			Network: "bridge",
+			Resources: &sandboxspec.ResourcesSpec{
+				CPUs:    "2",
+				Memory:  "4g",
+				Devices: []sandboxspec.DeviceSpec{{Name: "nvidia/gpu", Count: 2}},
+			},
+		}
+	}
+
+	args, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
+		Sandbox:          deviceSandbox(),
+		HostOS:           "linux",
+		HostWorkspaceDir: ws,
+		BundleDir:        bundleDir,
+		AllocatedDevices: []string{"GPU-1", "GPU-3"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, 2, runtime.RequestedDeviceCount(deviceSandbox()))
+
+	var injected []string
+	for index, arg := range args {
+		if arg != "--device" {
+			continue
+		}
+		require.Less(t, index+1, len(args), "--device must carry a value")
+		injected = append(injected, args[index+1])
+	}
+	assert.Equal(t, []string{"nvidia.com/gpu=GPU-1", "nvidia.com/gpu=GPU-3"}, injected,
+		"only the two granted device IDs may be injected, never the full host device set")
+	assert.Contains(t, args, "--cpus")
+	assert.Contains(t, args, "--memory")
+
+	_, missingErr := runtime.BuildRunArgs(runtime.SessionMountLayout{
+		Sandbox:          deviceSandbox(),
+		HostOS:           "linux",
+		HostWorkspaceDir: ws,
+		BundleDir:        bundleDir,
+	})
+	require.Error(t, missingErr, "a device workload without an assignment must fail loudly")
+	assert.Contains(t, missingErr.Error(), "assigned none")
+
+	_, partialErr := runtime.BuildRunArgs(runtime.SessionMountLayout{
+		Sandbox:          deviceSandbox(),
+		HostOS:           "linux",
+		HostWorkspaceDir: ws,
+		BundleDir:        bundleDir,
+		AllocatedDevices: []string{"GPU-1"},
+	})
+	require.Error(t, partialErr, "a partial assignment must not silently under-provision")
+	assert.Contains(t, partialErr.Error(), "request of 2")
+
+	plain, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
+		Sandbox: sandboxspec.SandboxConfig{
+			Runtime:   "podman",
+			Image:     "alpine:latest",
+			Network:   "bridge",
+			Resources: &sandboxspec.ResourcesSpec{CPUs: "1", Memory: "1g"},
+		},
+		HostOS:           "linux",
+		HostWorkspaceDir: ws,
+		BundleDir:        bundleDir,
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, plain, "--device", "a CPU-only workload must not gain device access")
+}
+
+// TestBuildRunArgsRejectsInvalidDeviceAssignments pins QC-018's negative half for the container
+// path: a malformed or duplicated grant must abort the launch instead of being forwarded to the
+// runtime, where it would either corrupt the argument list or repeat a device the lease does not
+// exclusively own.
+func TestBuildRunArgsRejectsInvalidDeviceAssignments(t *testing.T) {
+	t.Parallel()
+
+	ws := t.TempDir()
+	layout := func(allocated []string) runtime.SessionMountLayout {
+		return runtime.SessionMountLayout{
+			Sandbox: sandboxspec.SandboxConfig{
+				Runtime: "podman",
+				Image:   "alpine:latest",
+				Network: "bridge",
+				Resources: &sandboxspec.ResourcesSpec{
+					CPUs:    "2",
+					Memory:  "4g",
+					Devices: []sandboxspec.DeviceSpec{{Name: "nvidia/gpu", Count: 2}},
+				},
+			},
+			HostOS:           "linux",
+			HostWorkspaceDir: ws,
+			BundleDir:        ws,
+			AllocatedDevices: allocated,
+		}
+	}
+
+	for _, tc := range []struct {
+		name      string
+		allocated []string
+		want      string
+	}{
+		{name: "blank id", allocated: []string{"GPU-1", "  "}, want: "blank"},
+		{name: "argument injection", allocated: []string{"GPU-1", "GPU-2 --privileged"}, want: "charset"},
+		{name: "duplicate id", allocated: []string{"GPU-1", "GPU-1"}, want: "more than once"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			args, err := runtime.BuildRunArgs(layout(tc.allocated))
+			require.Error(t, err, "an invalid assignment must refuse to start the container")
+			assert.Contains(t, err.Error(), tc.want)
+			assert.NotContains(t, args, "--device")
+		})
+	}
+}

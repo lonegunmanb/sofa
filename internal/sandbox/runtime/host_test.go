@@ -472,3 +472,58 @@ func TestHostEngineStopNodeContainerBlankIsANoOp(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "host engine cannot stop container")
 }
+
+// TestHostEngineRunGatekeepersPinAllocatedDeviceVisibility pins QC-018's host half: the gatekeeper
+// subprocess of a lease must observe exactly the assigned NVIDIA device IDs, and a CPU-only lease
+// must observe none, even when the node's own environment already exports the full device set.
+func TestHostEngineRunGatekeepersPinAllocatedDeviceVisibility(t *testing.T) {
+	t.Parallel()
+	requireHostShell(t)
+
+	ws := t.TempDir()
+	inherited := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"CUDA_VISIBLE_DEVICES=0,1,2,3",
+		"NVIDIA_VISIBLE_DEVICES=all",
+	}
+	eng := hostTestEngine(inherited)
+
+	probe := func(t *testing.T, allocated []string) string {
+		t.Helper()
+		failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+			Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
+			HostWorkspaceDir: ws,
+			AllocatedDevices: allocated,
+		}, []workerspec.GatekeeperConfig{{
+			Name: "device-visibility",
+			Command: []string{"sh", "-c",
+				`printf '%s|%s' "${CUDA_VISIBLE_DEVICES-<unset>}" "${NVIDIA_VISIBLE_DEVICES-<unset>}"; exit 7`},
+			WorkingDir:     ".",
+			Timeout:        "20s",
+			ExpectExitCode: 0,
+		}})
+		require.NoError(t, err)
+		require.NotNil(t, failure, "the probe exits 7 on purpose so its environment is captured")
+		return failure.Stdout
+	}
+
+	assert.Equal(t, "GPU-111,MIG-222|all", probe(t, []string{"GPU-111", "MIG-222"}),
+		"an assigned lease must see only the granted devices, never the inherited 0,1,2,3")
+	assert.Equal(t, "|none", probe(t, nil),
+		"a CPU-only lease must not observe any accelerator")
+
+	failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+		Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
+		HostWorkspaceDir: ws,
+		AllocatedDevices: []string{"GPU-111", "GPU-111"},
+	}, []workerspec.GatekeeperConfig{{
+		Name:           "duplicate-assignment",
+		Command:        []string{"sh", "-c", "exit 0"},
+		WorkingDir:     ".",
+		Timeout:        "20s",
+		ExpectExitCode: 0,
+	}})
+	require.Error(t, err, "an invalid assignment must refuse to run the gatekeeper")
+	assert.Nil(t, failure)
+	assert.Contains(t, err.Error(), "more than once")
+}

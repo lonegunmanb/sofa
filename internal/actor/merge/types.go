@@ -28,6 +28,17 @@ const (
 	DefaultSlotRetryReminderName = "merge-slot-retry"
 	// DefaultAckRetryReminderName is the persistent Dapr reminder name driving merge result acknowledgement retries.
 	DefaultAckRetryReminderName = "merge-ack-retry"
+	// mergeReleaseClaimAttempts bounds the immediate retries of one registry claim release. A key
+	// that still fails after this many attempts is retained and retried on the next dispatch.
+	mergeReleaseClaimAttempts = 3
+	// DefaultClaimReleaseRetryReminderName is the persistent Dapr reminder name that retries a
+	// cancelled ticket's unconfirmed registry claim release. It is independent of the slot retry
+	// reminder: a cancelled merge queue keeps no dispatch loop, yet the claim must still be released
+	// long before the registry's pending-claim TTL expires (FR-019).
+	DefaultClaimReleaseRetryReminderName = "merge-claim-release-retry"
+	// mergeClaimReleaseRetryInterval is the retained-release sweep cadence, kept far shorter than
+	// registry.DefaultPendingClaimTTL and far longer than the immediate retry loop.
+	mergeClaimReleaseRetryInterval = 2 * time.Second
 )
 
 var (
@@ -112,11 +123,14 @@ type CandidateTicket struct {
 	LeaseKey        string                        `json:"lease_key,omitempty"`
 	WorkerProcessID string                        `json:"worker_process_id,omitempty"`
 	WorkerAppID     string                        `json:"worker_app_id,omitempty"`
-	MergedCommitSHA string                        `json:"merged_commit_sha,omitempty"`
-	LatestTargetSHA string                        `json:"latest_target_sha,omitempty"`
-	ErrorMessage    string                        `json:"error_message,omitempty"`
-	EnqueuedAt      time.Time                     `json:"enqueued_at"`
-	UpdatedAt       time.Time                     `json:"updated_at"`
+	// AllocatedDevices records the device IDs the registry scheduler granted for this ticket's
+	// lease (slice 066), so the dispatch payload forwards exactly what was assigned.
+	AllocatedDevices []string  `json:"allocated_devices,omitempty"`
+	MergedCommitSHA  string    `json:"merged_commit_sha,omitempty"`
+	LatestTargetSHA  string    `json:"latest_target_sha,omitempty"`
+	ErrorMessage     string    `json:"error_message,omitempty"`
+	EnqueuedAt       time.Time `json:"enqueued_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
 }
 
 // ConfigResolver resolves scoped minimal Env/Secret keys via ConfigActor.

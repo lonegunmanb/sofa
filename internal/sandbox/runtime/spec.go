@@ -34,6 +34,10 @@ const (
 	// NodeWorkRole and NodeQCRole are the role directory names of the shared node container.
 	NodeWorkRole = "work"
 	NodeQCRole   = "qc"
+	// CDIGPUDeviceKind is the CDI kind the process registry allocates GPU devices from (slice
+	// 065 publishes the host NVIDIA devices under this kind). Only the device IDs the scheduler
+	// granted are ever injected, so a lease cannot observe a device it does not own.
+	CDIGPUDeviceKind = "nvidia.com/gpu"
 	// ContainerHarnessDir, ContainerSkillsDir, ContainerToolsDir and ContainerSessionStoreDir are
 	// the in-container roots of the per-role trees mounted into a shared node container.
 	ContainerHarnessDir      = "/.sofa/harness"
@@ -94,6 +98,10 @@ type SessionMountLayout struct {
 	NestingStorageVolume string
 	HandshakeEnv         []string
 	Env                  []string
+	// AllocatedDevices carries the exact device IDs the process registry granted for this
+	// workload's lease (slice 066). Only these devices are injected into the container: an
+	// empty assignment never widens access to the whole host device set (slice 065 boundary).
+	AllocatedDevices []string
 	// RoleMounts are additional non-role-scoped bind mounts rendered after the single-role
 	// system mounts and before the workspace mounts. The shared node container uses them to
 	// carry both the work and the qc harness/skills/tools/session-store trees at once.
@@ -127,6 +135,9 @@ type NodeContainerSpec struct {
 	PublishPluginPort    bool
 	Entrypoint           string
 	NestingStorageVolume string
+	// AllocatedDevices are the device IDs the registry granted for this (node, epoch) lease;
+	// the container is started with exactly these and nothing wider.
+	AllocatedDevices []string
 }
 
 // NodeContainerHandle exposes the started node container plus the optional nesting sidecar.
@@ -156,6 +167,9 @@ type GatekeeperRunSpec struct {
 	// command inside the already-running node container instead of starting one short-lived
 	// container per gatekeeper.
 	ExistingContainerName string
+	// AllocatedDevices are the device IDs the registry granted for the lease that owns this
+	// gatekeeper run; short-lived gatekeeper containers are created with exactly these.
+	AllocatedDevices []string
 }
 
 // GatekeeperFailure captures deterministic evidence when a gatekeeper command fails, times out,
@@ -337,6 +351,55 @@ func ComputeWorkspaceMounts(hostWorkspace string, readOnlyWorkspace bool, writab
 	return mounts, nil
 }
 
+// RequestedDeviceCount returns how many devices a sandbox asks the scheduler to allocate.
+// An omitted or non-positive count asks for a single device, matching the sandbox schema
+// default; a sandbox without a resources block requests none.
+func RequestedDeviceCount(sandbox sandboxspec.SandboxConfig) int {
+	if sandbox.Resources == nil {
+		return 0
+	}
+	total := 0
+	for _, device := range sandbox.Resources.Devices {
+		if device.Count <= 0 {
+			total++
+			continue
+		}
+		total += device.Count
+	}
+	return total
+}
+
+// deviceRunArgs renders the CDI device flags for the registry's assignment. The granted device
+// IDs are the ONLY ones a workload may observe, so a sandbox that requests devices but carries
+// no assignment is refused instead of silently starting with unrestricted host device access
+// (the failure mode slice 065's isolation boundary exists to prevent).
+func deviceRunArgs(layout SessionMountLayout) ([]string, error) {
+	requested := RequestedDeviceCount(layout.Sandbox)
+	allocated, err := NormalizeAllocatedDevices(layout.AllocatedDevices)
+	if err != nil {
+		return nil, fmt.Errorf("container refuses to start: %w", err)
+	}
+	switch {
+	case requested == 0 && len(allocated) == 0:
+		return nil, nil
+	case len(allocated) == 0:
+		return nil, fmt.Errorf(
+			"container refuses to start: the sandbox requests %d device(s) but the scheduler assigned none, so injecting devices would expose the whole host device set",
+			requested,
+		)
+	case len(allocated) < requested:
+		return nil, fmt.Errorf(
+			"container refuses to start: the scheduler assigned %d device(s) for a request of %d",
+			len(allocated), requested,
+		)
+	}
+	args := make([]string, 0, 2*len(allocated))
+	for _, id := range allocated {
+		args = append(args, "--device", CDIGPUDeviceKind+"="+id)
+	}
+	return args, nil
+}
+
 // BuildRunArgs builds the container CLI `run` argument list while enforcing the zero-secret-env
 // invariant, verbatim explicit Env forwarding, the Podman --http-proxy=false guard,
 // cross-platform Agent network guard, and trailing /workspace/.git:ro mount protection.
@@ -447,6 +510,12 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 			args = append(args, "--memory", layout.Sandbox.Resources.Memory)
 		}
 	}
+
+	deviceArgs, err := deviceRunArgs(layout)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, deviceArgs...)
 
 	if name := strings.TrimSpace(layout.ContainerName); name != "" {
 		args = append(args, "--name", name)

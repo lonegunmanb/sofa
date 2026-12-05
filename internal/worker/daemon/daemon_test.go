@@ -4783,3 +4783,112 @@ func TestDaemonFenceReRegistersRefreshedDeviceHealth(t *testing.T) {
 	assert.False(t, postFence.Devices[1].Instances[0].Healthy,
 		"the post-fence registration must re-register the refreshed health, not the startup values")
 }
+
+// TestDaemonForwardsAssignedDevicesToExecutors pins the outer hops of the slice 066 device
+// handoff: the granted device IDs carried by start_node and run_merge_candidate reach the node and
+// merge executors unchanged, so the container specs are built from exactly the assigned IDs.
+func TestDaemonForwardsAssignedDevicesToExecutors(t *testing.T) {
+	t.Parallel()
+
+	t.Run("start_node forwards granted devices", func(t *testing.T) {
+		t.Parallel()
+		reg := &fakeRegistryClient{}
+		nodeRep := &fakeNodeReporter{}
+		store, err := blob.NewLocalStore(t.TempDir())
+		require.NoError(t, err)
+
+		reqs := make(chan runner.NodeExecutionRequest, 1)
+		d, err := daemon.New(daemon.Options{
+			ProcessID:    "proc-dev-1",
+			AppID:        "sofa-worker-proc-dev-1",
+			Registry:     reg,
+			BlobStore:    store,
+			NodeReporter: nodeRep,
+			NodeExecutor: funcNodeExecutor(func(_ context.Context, req runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
+				select {
+				case reqs <- req:
+				default:
+				}
+				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
+			}),
+		})
+		require.NoError(t, err)
+		svc := &fakeService{}
+		require.NoError(t, d.RegisterHandlers(svc))
+
+		_, err = invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", daemon.StartNodeRequest{
+			LeaseID:          "lease-dev-1",
+			RunID:            "run-dev-1",
+			NodeAddr:         "worker.dev",
+			Epoch:            1,
+			RepoURL:          "https://example.com/repo.git",
+			AllocatedDevices: []string{"GPU-1", "GPU-3"},
+		})
+		require.NoError(t, err)
+
+		select {
+		case got := <-reqs:
+			assert.Equal(t, []string{"GPU-1", "GPU-3"}, got.AllocatedDevices)
+		case <-time.After(5 * time.Second):
+			t.Fatal("node executor was never invoked")
+		}
+		// The executor runs asynchronously inside the daemon; wait for the outcome report so the
+		// handler has finished with the blob store before TempDir cleanup runs.
+		waitForNodeReports(t, nodeRep, 1)
+	})
+
+	t.Run("run_merge_candidate forwards granted devices", func(t *testing.T) {
+		t.Parallel()
+		reg := &fakeRegistryClient{}
+		mergeRep := &fakeMergeReporter{}
+		store, err := blob.NewLocalStore(t.TempDir())
+		require.NoError(t, err)
+
+		reqs := make(chan runner.MergeCandidateRequest, 1)
+		d, err := daemon.New(daemon.Options{
+			ProcessID:     "proc-dev-2",
+			AppID:         "sofa-worker-proc-dev-2",
+			Registry:      reg,
+			BlobStore:     store,
+			MergeReporter: mergeRep,
+			MergeExecutor: funcMergeExecutor(func(_ context.Context, req runner.MergeCandidateRequest) (runner.MergeCandidateResult, error) {
+				select {
+				case reqs <- req:
+				default:
+				}
+				return runner.MergeCandidateResult{
+					Status:          runner.MergeStatusSucceeded,
+					LatestTargetSHA: strings.Repeat("c", 40),
+					MergedCommitSHA: strings.Repeat("c", 40),
+				}, nil
+			}),
+		})
+		require.NoError(t, err)
+		svc := &fakeService{}
+		require.NoError(t, d.RegisterHandlers(svc))
+
+		_, err = invokeFakeHandler[daemon.RunMergeCandidateRequest, daemon.RunMergeCandidateResponse](t, svc, "run_merge_candidate", daemon.RunMergeCandidateRequest{
+			ProcessID:        "proc-dev-2",
+			RequestID:        "mreq-dev",
+			LeaseID:          "lease-merge-dev",
+			LeaseKey:         "merge/dev/e1",
+			RunID:            "run-merge-dev",
+			MergeNodeAddr:    "merge.int",
+			Epoch:            1,
+			RepoURL:          "https://example.com/repo.git",
+			CandidateBranch:  "sofa/work/run-merge-dev/w1",
+			AllocatedDevices: []string{"GPU-1", "GPU-3"},
+		})
+		require.NoError(t, err)
+
+		select {
+		case got := <-reqs:
+			assert.Equal(t, []string{"GPU-1", "GPU-3"}, got.AllocatedDevices)
+		case <-time.After(5 * time.Second):
+			t.Fatal("merge executor was never invoked")
+		}
+		require.Eventually(t, func() bool {
+			return len(mergeRep.Reports()) == 1
+		}, 5*time.Second, 15*time.Millisecond)
+	})
+}

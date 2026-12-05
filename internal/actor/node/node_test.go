@@ -190,20 +190,51 @@ func (f *fakeConfigResolver) ResolveForNode(_ context.Context, req *config.Resol
 
 type fakeSlotManager struct {
 	mu             sync.Mutex
+	beforeClaim    func()
+	releaseErrs    []error
 	claimResponses []registry.ClaimSlotResp
 	claimCalls     []registry.ClaimSlotReq
 	releaseCalls   []registry.ReleaseSlotReq
 	suspectCalls   []registry.ReportSuspectReq
 	nextLeaseSeq   int
+	// pending models the registry's pending-claim set, so a release that never lands is visible
+	// as a queued claim still denying capacity.
+	pending map[string]bool
+}
+
+// livePendingClaims lists the pending claims the registry still holds.
+func (f *fakeSlotManager) livePendingClaims() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	keys := make([]string, 0, len(f.pending))
+	for key := range f.pending {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func (f *fakeSlotManager) ClaimSlot(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.claimCalls = append(f.claimCalls, *req)
+	hook := f.beforeClaim
+	f.mu.Unlock()
+	if hook != nil {
+		// Run the hook without the fake's lock: it models an operator cancelling the attempt while
+		// the registry claim is still in flight, which the actor must detect and clean up.
+		hook()
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	if len(f.claimResponses) > 0 {
 		resp := f.claimResponses[0]
 		f.claimResponses = f.claimResponses[1:]
+		if resp.Pending {
+			if f.pending == nil {
+				f.pending = make(map[string]bool)
+			}
+			f.pending[req.LeaseKey] = true
+		}
 		return &resp, nil
 	}
 	f.nextLeaseSeq++
@@ -220,6 +251,16 @@ func (f *fakeSlotManager) ReleaseSlot(_ context.Context, req *registry.ReleaseSl
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.releaseCalls = append(f.releaseCalls, *req)
+	if len(f.releaseErrs) > 0 {
+		err := f.releaseErrs[0]
+		f.releaseErrs = f.releaseErrs[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
+	if req.LeaseKey != "" {
+		delete(f.pending, req.LeaseKey)
+	}
 	return &registry.ReleaseSlotResp{Released: true}, nil
 }
 
@@ -3501,4 +3542,560 @@ func TestNodeActor_ClaimRequestsHostCapabilityForHostSandbox(t *testing.T) {
 			assert.Equal(t, tc.wantRequiredArch, claim.RequiredArch)
 		})
 	}
+}
+
+// TestStartOrResumePropagatesRunIDNodeAddrAndResourceDemand pins the slice-066 demand contract:
+// the node claim carries run/node identity plus the sandbox resources aggregated with container
+// nesting, and a queued (Pending) response drives the retry path with the registry's RetryAfter.
+func TestStartOrResumePropagatesRunIDNodeAddrAndResourceDemand(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-demand"
+	nodeAddr := "worker.demand"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	const funnel = "queued: no fit (unhealthy_or_dead=0 host_disabled=0 constraint=0 cpu_memory=1 device=0 active_drain=0)"
+	rig.slots.claimResponses = []registry.ClaimSlotResp{{
+		Granted:         false,
+		Pending:         true,
+		RetryAfter:      45 * time.Second,
+		Reason:          funnel,
+		Rejections:      registry.PlacementRejections{CPUMemory: 1},
+		PendingQueueLen: 1,
+	}}
+
+	req := baseStartReq(runID, nodeAddr)
+	req.RequiredArch = "linux/amd64"
+	req.Sandboxes = map[string]sandboxspec.SandboxConfig{
+		"sandbox.work": {
+			Runtime: "podman",
+			Image:   "alpine:latest",
+			Network: "none",
+			Resources: &sandboxspec.ResourcesSpec{
+				CPUs:   "1",
+				Memory: "1GiB",
+				Devices: []sandboxspec.DeviceSpec{
+					{Name: "gpu", Count: 2},
+				},
+			},
+			ContainerNesting: &sandboxspec.ContainerNestingSpec{
+				Resources: &sandboxspec.ResourcesSpec{CPUs: "2", Memory: "2GiB"},
+			},
+			Constraints: []sandboxspec.ConstraintSpec{
+				{Attribute: "meta.pool", Operator: "=", Value: "gpu-ci"},
+			},
+			Affinities: []sandboxspec.AffinitySpec{
+				{Attribute: "zone", Operator: "=", Value: "a", Weight: 5},
+			},
+		},
+	}
+	req.Worker = workerspec.Config{
+		Sandbox: cty.ObjectVal(map[string]cty.Value{
+			"address": cty.StringVal("sandbox.work"),
+			"kind":    cty.StringVal("sandbox"),
+			"name":    cty.StringVal("work"),
+		}),
+	}
+
+	resp, err := rig.actor.StartOrResume(ctx, req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	require.True(t, resp.Accepted)
+	require.Equal(t, node.StatusQueuedSlot, resp.Status)
+	assert.Contains(t, resp.ErrorMessage, "cpu_memory=1", "the queue reason must carry the funnel summary")
+
+	require.Len(t, rig.slots.claimCalls, 1)
+	claim := rig.slots.claimCalls[0]
+	assert.Equal(t, runID, claim.RunID)
+	assert.Equal(t, nodeAddr, claim.NodeAddr)
+	assert.Equal(t, "linux/amd64", claim.RequiredArch)
+	assert.Equal(t, int64(3000), claim.MilliCPU, "1 cpu + 2 nesting cpus must aggregate")
+	assert.Equal(t, uint64(3<<30), claim.MemoryBytes, "1Gi + 2Gi nesting must aggregate")
+	require.Len(t, claim.RequestedDevices, 1)
+	assert.Equal(t, "gpu", claim.RequestedDevices[0].Name)
+	assert.Equal(t, 2, claim.RequestedDevices[0].Count)
+	require.Len(t, claim.Constraints, 1)
+	assert.Equal(t, "meta.pool", claim.Constraints[0].LTarget)
+	assert.Equal(t, "=", claim.Constraints[0].Operand)
+	assert.Equal(t, "gpu-ci", claim.Constraints[0].RTarget)
+	require.Len(t, claim.Affinities, 1)
+	assert.Equal(t, "zone", claim.Affinities[0].LTarget)
+	assert.Equal(t, 5, claim.Affinities[0].Weight)
+
+	// The registry's RetryAfter (45s) is clamped to the claim retry interval, which stays strictly
+	// inside the 30s pending TTL so an on-time retry renews the drain reservation before expiry.
+	require.NotEmpty(t, rig.reminders.registeredDue)
+	assert.Equal(t, registry.DefaultClaimRetryInterval, rig.reminders.registeredDue[0])
+	assert.Less(t, rig.reminders.registeredDue[0], registry.DefaultPendingClaimTTL)
+}
+
+// TestStartOrResumeAppliesSandboxFloorBeforeNesting pins the blueprint §3.1 aggregation order
+// through the production claim builder: each MAIN dimension resolves to its explicit value or the
+// wontonsched floor FIRST, and only explicitly declared container-nesting resources are added on
+// top (an omitted nesting dimension never contributes a second floor).
+func TestStartOrResumeAppliesSandboxFloorBeforeNesting(t *testing.T) {
+	tests := []struct {
+		name        string
+		resources   *sandboxspec.ResourcesSpec
+		nesting     *sandboxspec.ResourcesSpec
+		wantMilli   int64
+		wantMemoryB uint64
+	}{
+		{
+			name:        "nothing declared charges the floor",
+			wantMilli:   500,
+			wantMemoryB: 1 << 30,
+		},
+		{
+			name:        "nesting only adds to the main floor",
+			nesting:     &sandboxspec.ResourcesSpec{CPUs: "2", Memory: "4g"},
+			wantMilli:   2500,
+			wantMemoryB: 5 << 30,
+		},
+		{
+			name:        "explicit cpu with omitted memory still floors memory",
+			resources:   &sandboxspec.ResourcesSpec{CPUs: "1"},
+			wantMilli:   1000,
+			wantMemoryB: 1 << 30,
+		},
+		{
+			name:        "explicit memory with omitted cpu still floors cpu",
+			resources:   &sandboxspec.ResourcesSpec{Memory: "2GiB"},
+			wantMilli:   500,
+			wantMemoryB: 2 << 30,
+		},
+		{
+			name:        "explicit cpu plus nesting cpu and memory",
+			resources:   &sandboxspec.ResourcesSpec{CPUs: "1"},
+			nesting:     &sandboxspec.ResourcesSpec{CPUs: "2", Memory: "4g"},
+			wantMilli:   3000,
+			wantMemoryB: 5 << 30,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			runID := "run-floor"
+			nodeAddr := "worker.floor"
+			rig := newTestRig(t, runID, nodeAddr)
+			rig.slots.claimResponses = []registry.ClaimSlotResp{{
+				Granted: false,
+				Pending: true,
+				Reason:  "queued: no fit (cpu_memory=1)",
+			}}
+
+			req := baseStartReq(runID, nodeAddr)
+			cfg := sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"}
+			cfg.Resources = tc.resources
+			if tc.nesting != nil {
+				cfg.ContainerNesting = &sandboxspec.ContainerNestingSpec{Resources: tc.nesting}
+			}
+			req.Sandboxes = map[string]sandboxspec.SandboxConfig{"sandbox.work": cfg}
+			req.Worker = workerspec.Config{
+				Sandbox: cty.ObjectVal(map[string]cty.Value{
+					"address": cty.StringVal("sandbox.work"),
+					"kind":    cty.StringVal("sandbox"),
+					"name":    cty.StringVal("work"),
+				}),
+			}
+
+			resp, err := rig.actor.StartOrResume(ctx, req)
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			require.Len(t, rig.slots.claimCalls, 1)
+			claim := rig.slots.claimCalls[0]
+			assert.Equal(t, tc.wantMilli, claim.MilliCPU, "milli-CPU demand")
+			assert.Equal(t, tc.wantMemoryB, claim.MemoryBytes, "memory demand")
+		})
+	}
+}
+
+// TestNodeActor_PauseReleasesQueuedRegistryClaim pins QC-007: a queued attempt owns a registry
+// PENDING claim (not a lease), so pausing must cancel that claim or the cancelled head keeps
+// denying capacity until the pending TTL expires.
+func TestNodeActor_PauseReleasesQueuedRegistryClaim(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-pause-claim"
+	nodeAddr := "worker.queue"
+	pendingKey := runID + "/" + nodeAddr + "/e1"
+
+	for _, mode := range []string{"planned", "immediate"} {
+		t.Run(mode+" pause cancels the queued claim", func(t *testing.T) {
+			rig := newTestRig(t, runID, nodeAddr)
+			rig.slots.claimResponses = []registry.ClaimSlotResp{{
+				Granted:         false,
+				Pending:         true,
+				RetryAfter:      registry.DefaultClaimRetryInterval,
+				Reason:          "queued: no fit (cpu_memory=1)",
+				Rejections:      registry.PlacementRejections{CPUMemory: 1},
+				PendingQueueLen: 1,
+			}}
+
+			resp, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+			require.NoError(t, err)
+			require.Equal(t, node.StatusQueuedSlot, resp.Status)
+
+			queued, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+			require.NoError(t, err)
+			require.Equal(t, pendingKey, queued.LeaseKey, "a queued attempt must record its pending claim key")
+			assert.Empty(t, queued.LeaseID, "a queued attempt must not pretend to own a lease")
+
+			pauseResp, err := rig.actor.PauseNode(ctx, &node.PauseNodeReq{Mode: mode, Reason: "operator pause"})
+			require.NoError(t, err)
+			require.True(t, pauseResp.Paused)
+
+			require.Len(t, rig.slots.releaseCalls, 1, "pausing a queued node must release its pending claim")
+			assert.Equal(t, pendingKey, rig.slots.releaseCalls[0].LeaseKey)
+			assert.Empty(t, rig.slots.releaseCalls[0].LeaseID)
+
+			paused, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+			require.NoError(t, err)
+			assert.Equal(t, node.StatusPaused, paused.Status)
+			assert.Empty(t, paused.LeaseKey, "the cancelled claim must never be retried under the pause")
+			assert.Empty(t, rig.workers.startCalls, "a paused node must never dispatch the worker")
+		})
+	}
+}
+
+// TestStartOrResumeForwardsGrantedDevicesToWorker pins QC-009's handoff boundary: the device IDs
+// the registry scheduler granted must reach the worker dispatch payload, and only those IDs.
+func TestStartOrResumeForwardsGrantedDevicesToWorker(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-gpu-dispatch"
+	nodeAddr := "worker.gpu"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	rig.slots.claimResponses = []registry.ClaimSlotResp{{
+		Granted:   true,
+		LeaseID:   "lease-gpu",
+		LeaseKey:  runID + "/" + nodeAddr + "/e1",
+		ProcessID: "proc-gpu",
+		AppID:     "sofa-worker-proc-gpu",
+		DeviceIDs: []string{"GPU-1", "GPU-3"},
+	}}
+
+	req := baseStartReq(runID, nodeAddr)
+	req.Sandboxes = map[string]sandboxspec.SandboxConfig{
+		"sandbox.gpu": {
+			Runtime: "podman",
+			Image:   "alpine:latest",
+			Network: "none",
+			Resources: &sandboxspec.ResourcesSpec{
+				CPUs:    "1",
+				Memory:  "1GiB",
+				Devices: []sandboxspec.DeviceSpec{{Name: "gpu", Count: 2}},
+			},
+		},
+	}
+	req.Worker = workerspec.Config{
+		Sandbox: cty.ObjectVal(map[string]cty.Value{
+			"address": cty.StringVal("sandbox.gpu"),
+			"kind":    cty.StringVal("sandbox"),
+			"name":    cty.StringVal("gpu"),
+		}),
+	}
+
+	resp, err := rig.actor.StartOrResume(ctx, req)
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	require.Equal(t, node.StatusRunning, resp.Status)
+
+	require.Len(t, rig.slots.claimCalls, 1)
+	require.Len(t, rig.slots.claimCalls[0].RequestedDevices, 1)
+	assert.Equal(t, "gpu", rig.slots.claimCalls[0].RequestedDevices[0].Name)
+	assert.Equal(t, 2, rig.slots.claimCalls[0].RequestedDevices[0].Count)
+
+	require.Len(t, rig.workers.startCalls, 1)
+	assert.Equal(t, []string{"GPU-1", "GPU-3"}, rig.workers.startCalls[0].Req.AllocatedDevices,
+		"the worker must receive exactly the device IDs the registry granted")
+}
+
+// TestStartOrResumeChargesNestingOnlyDemandOnTopOfFloor pins QC-001 through the real caller: a
+// sandbox that declares ONLY container-nesting resources must be charged the main floor plus the
+// explicit nesting, and an omitted main dimension must independently fall back to its floor.
+func TestStartOrResumeChargesNestingOnlyDemandOnTopOfFloor(t *testing.T) {
+	ctx := context.Background()
+	const gib = 1024 * 1024 * 1024
+
+	cases := []struct {
+		name        string
+		resources   *sandboxspec.ResourcesSpec
+		nesting     *sandboxspec.ResourcesSpec
+		wantMilli   int64
+		wantMemory  uint64
+		description string
+	}{
+		{
+			name:       "nesting only",
+			nesting:    &sandboxspec.ResourcesSpec{CPUs: "2", Memory: "4g"},
+			wantMilli:  2500,
+			wantMemory: 5 * gib,
+		},
+		{
+			name:       "main cpus only, nesting memory only",
+			resources:  &sandboxspec.ResourcesSpec{CPUs: "1"},
+			nesting:    &sandboxspec.ResourcesSpec{Memory: "4g"},
+			wantMilli:  1000,
+			wantMemory: 5 * gib,
+		},
+		{
+			name:       "main memory only, nesting cpus only",
+			resources:  &sandboxspec.ResourcesSpec{Memory: "2g"},
+			nesting:    &sandboxspec.ResourcesSpec{CPUs: "2"},
+			wantMilli:  2500,
+			wantMemory: 2 * gib,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			runID := "run-nesting-demand"
+			nodeAddr := "worker.nesting"
+			rig := newTestRig(t, runID, nodeAddr)
+			rig.slots.claimResponses = []registry.ClaimSlotResp{{
+				Granted:   true,
+				LeaseID:   "lease-nesting",
+				LeaseKey:  runID + "/" + nodeAddr + "/e1",
+				ProcessID: "proc-nesting",
+				AppID:     "sofa-worker-proc-nesting",
+			}}
+
+			req := baseStartReq(runID, nodeAddr)
+			req.Sandboxes = map[string]sandboxspec.SandboxConfig{
+				"sandbox.nesting": {
+					Runtime:          "podman",
+					Image:            "alpine:latest",
+					Network:          "none",
+					Resources:        tc.resources,
+					ContainerNesting: &sandboxspec.ContainerNestingSpec{Runtime: "podman", Resources: tc.nesting},
+				},
+			}
+			req.Worker = workerspec.Config{
+				Sandbox: cty.ObjectVal(map[string]cty.Value{
+					"address": cty.StringVal("sandbox.nesting"),
+					"kind":    cty.StringVal("sandbox"),
+					"name":    cty.StringVal("nesting"),
+				}),
+			}
+
+			_, err := rig.actor.StartOrResume(ctx, req)
+			require.NoError(t, err)
+
+			require.Len(t, rig.slots.claimCalls, 1)
+			assert.Equal(t, tc.wantMilli, rig.slots.claimCalls[0].MilliCPU)
+			assert.Equal(t, tc.wantMemory, rig.slots.claimCalls[0].MemoryBytes)
+		})
+	}
+}
+
+// persistedPendingReleaseKeys reads the retained claim keys straight out of the actor's persisted
+// state so the durability contract is asserted against storage, not an in-memory field.
+func persistedPendingReleaseKeys(t *testing.T, sm *memoryStateManager) []string {
+	t.Helper()
+	var doc struct {
+		PendingReleaseKeys []string `json:"pending_release_keys"`
+	}
+	if err := sm.Get(context.Background(), "node_actor_v1", &doc); err != nil {
+		require.NoError(t, err)
+	}
+	return doc.PendingReleaseKeys
+}
+
+// TestNodeActor_PauseRetriesQueuedClaimReleaseAfterTransientRegistryFailure pins QC-007's
+// durability half: the release of a cancelled pending claim is retried, so one failed registry
+// write cannot leave the cancelled head denying capacity until the pending TTL expires.
+func TestNodeActor_PauseRetriesQueuedClaimReleaseAfterTransientRegistryFailure(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-pause-retry"
+	nodeAddr := "worker.retry"
+	pendingKey := runID + "/" + nodeAddr + "/e1"
+
+	rig := newTestRig(t, runID, nodeAddr)
+	rig.slots.claimResponses = []registry.ClaimSlotResp{{
+		Granted:         false,
+		Pending:         true,
+		RetryAfter:      registry.DefaultClaimRetryInterval,
+		Reason:          "queued: no fit (cpu_memory=1)",
+		Rejections:      registry.PlacementRejections{CPUMemory: 1},
+		PendingQueueLen: 1,
+	}}
+	_, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+
+	rig.slots.releaseErrs = []error{errors.New("registry write unavailable")}
+
+	pauseResp, err := rig.actor.PauseNode(ctx, &node.PauseNodeReq{Mode: "planned", Reason: "operator pause"})
+	require.NoError(t, err)
+	require.True(t, pauseResp.Paused)
+
+	require.Len(t, rig.slots.releaseCalls, 2, "a failed release must be retried, not dropped")
+	assert.Equal(t, pendingKey, rig.slots.releaseCalls[0].LeaseKey)
+	assert.Equal(t, pendingKey, rig.slots.releaseCalls[1].LeaseKey)
+	assert.Empty(t, persistedPendingReleaseKeys(t, rig.sm),
+		"a release that eventually succeeded must not be retained for a later sweep")
+}
+
+// TestNodeActor_RetainsAndFlushesQueuedClaimRelease pins QC-007's retry-until-confirmed half: when
+// every immediate attempt fails the key is retained in persisted state and the next slot path
+// retries it, so the claim is ultimately released instead of lost.
+func TestNodeActor_RetainsAndFlushesQueuedClaimRelease(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-pause-retain"
+	nodeAddr := "worker.retain"
+	pendingKey := runID + "/" + nodeAddr + "/e1"
+
+	rig := newTestRig(t, runID, nodeAddr)
+	rig.slots.claimResponses = []registry.ClaimSlotResp{{
+		Granted:         false,
+		Pending:         true,
+		RetryAfter:      registry.DefaultClaimRetryInterval,
+		Reason:          "queued: no fit (cpu_memory=1)",
+		Rejections:      registry.PlacementRejections{CPUMemory: 1},
+		PendingQueueLen: 1,
+	}}
+	_, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+
+	rig.slots.releaseErrs = []error{
+		errors.New("registry write unavailable"),
+		errors.New("registry write unavailable"),
+		errors.New("registry write unavailable"),
+	}
+	_, err = rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{Reason: "rework"})
+	require.NoError(t, err)
+	require.Len(t, rig.slots.releaseCalls, 3, "the claim release must be retried before giving up")
+	assert.Equal(t, []string{pendingKey}, persistedPendingReleaseKeys(t, rig.sm),
+		"an unconfirmed release must be retained so a later sweep can retry it")
+
+	// The registry recovers: the next slot path retires the retained key.
+	rig.slots.claimResponses = []registry.ClaimSlotResp{{
+		Granted:         false,
+		Pending:         true,
+		RetryAfter:      registry.DefaultClaimRetryInterval,
+		Reason:          "queued: no fit (cpu_memory=1)",
+		Rejections:      registry.PlacementRejections{CPUMemory: 1},
+		PendingQueueLen: 1,
+	}}
+	_, err = rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+
+	assert.Empty(t, persistedPendingReleaseKeys(t, rig.sm),
+		"the retained claim key must be released by the next slot path, not left forever")
+	released := false
+	for _, call := range rig.slots.releaseCalls {
+		if call.LeaseKey == pendingKey {
+			released = true
+		}
+	}
+	assert.True(t, released, "the retained claim key must be retried: %+v", rig.slots.releaseCalls)
+}
+
+// TestNodeActor_PauseDuringInFlightClaimReleasesLatePendingClaim pins QC-007's race: when the
+// operator pauses the node while ClaimSlot is in flight, the pending claim the registry created is
+// released instead of being leaked by the early return.
+func TestNodeActor_PauseDuringInFlightClaimReleasesLatePendingClaim(t *testing.T) {
+	for _, mode := range []string{"planned", "immediate"} {
+		t.Run(mode+" pause races the claim", func(t *testing.T) {
+			ctx := context.Background()
+			runID := "run-race-" + mode
+			nodeAddr := "worker.race"
+			pendingKey := runID + "/" + nodeAddr + "/e1"
+
+			rig := newTestRig(t, runID, nodeAddr)
+			rig.slots.claimResponses = []registry.ClaimSlotResp{{
+				Granted:         false,
+				Pending:         true,
+				RetryAfter:      registry.DefaultClaimRetryInterval,
+				Reason:          "queued: no fit (cpu_memory=1)",
+				Rejections:      registry.PlacementRejections{CPUMemory: 1},
+				PendingQueueLen: 1,
+			}}
+			rig.slots.beforeClaim = func() {
+				_, pauseErr := rig.actor.PauseNode(ctx, &node.PauseNodeReq{Mode: mode, Reason: "operator cancel"})
+				require.NoError(t, pauseErr)
+			}
+
+			resp, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+			require.NoError(t, err)
+			require.NotNil(t, resp)
+			assert.False(t, resp.Accepted, "a cancelled attempt must not be accepted")
+
+			require.Len(t, rig.slots.releaseCalls, 1,
+				"the pending claim created by the in-flight ClaimSlot must be released")
+			assert.Equal(t, pendingKey, rig.slots.releaseCalls[0].LeaseKey)
+			assert.Empty(t, rig.slots.releaseCalls[0].LeaseID, "a queued attempt never owned a lease")
+
+			state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+			require.NoError(t, err)
+			assert.Equal(t, node.StatusPaused, state.Status, "the pause must win over QUEUED_SLOT")
+			assert.Empty(t, state.LeaseKey)
+			assert.Empty(t, rig.workers.startCalls, "a cancelled attempt must never dispatch the worker")
+			assert.Empty(t, persistedPendingReleaseKeys(t, rig.sm))
+		})
+	}
+}
+
+// TestNodeActorIdleCancelledNodeReleasesRetainedClaim pins QC-017: a paused node keeps no slot
+// reminder (PauseNode unregisters it and the reminder handler itself holds on a paused node), so
+// the retained claim release needs its own driver. Every immediate attempt fails here, the node is
+// left paused and idle, the registry recovers, and only the actor-owned sweep runs.
+func TestNodeActorIdleCancelledNodeReleasesRetainedClaim(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-idle-release"
+	nodeAddr := "worker.idle-release"
+	pendingKey := runID + "/" + nodeAddr + "/e1"
+
+	rig := newTestRig(t, runID, nodeAddr)
+	rig.slots.claimResponses = []registry.ClaimSlotResp{{
+		Granted:         false,
+		Pending:         true,
+		RetryAfter:      registry.DefaultClaimRetryInterval,
+		Reason:          "queued: no fit (cpu_memory=1)",
+		Rejections:      registry.PlacementRejections{CPUMemory: 1},
+		PendingQueueLen: 1,
+	}}
+	_, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	require.Equal(t, []string{pendingKey}, rig.slots.livePendingClaims())
+
+	outage := make([]error, 0, 8)
+	for range 8 {
+		outage = append(outage, errors.New("registry write unavailable"))
+	}
+	rig.slots.mu.Lock()
+	rig.slots.releaseErrs = outage
+	rig.slots.mu.Unlock()
+
+	_, err = rig.actor.PauseNode(ctx, &node.PauseNodeReq{Mode: "planned", Reason: "operator cancel"})
+	require.NoError(t, err)
+	require.Equal(t, []string{pendingKey}, persistedPendingReleaseKeys(t, rig.sm),
+		"a release that fails every immediate attempt must be retained")
+	require.Equal(t, []string{pendingKey}, rig.slots.livePendingClaims(),
+		"the cancelled claim is still held by the registry while the release is unconfirmed")
+	require.Equal(t, 1, rig.reminders.registeredCount(node.DefaultClaimReleaseRetryReminderName),
+		"the actor must arm its own release sweep; the paused node keeps no slot reminder")
+
+	// The node stays paused and idle: no StartOrResume, no rework, no dispatch.
+	paused, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Equal(t, node.StatusPaused, paused.Status)
+
+	// The registry recovers; only the armed sweep runs.
+	rig.slots.mu.Lock()
+	rig.slots.releaseErrs = nil
+	rig.slots.mu.Unlock()
+
+	rig.actor.ReminderCall(node.DefaultClaimReleaseRetryReminderName, nil, "", "")
+
+	assert.Empty(t, persistedPendingReleaseKeys(t, rig.sm),
+		"the idle sweep must retire the retained claim key")
+	assert.Empty(t, rig.slots.livePendingClaims(),
+		"the cancelled claim must be gone from the registry long before its TTL")
+	assert.Equal(t, 1, rig.reminders.unregisteredCount(node.DefaultClaimReleaseRetryReminderName),
+		"the sweep must disarm itself once nothing is retained")
+	assert.Empty(t, rig.workers.startCalls, "a cancelled attempt must never dispatch the worker")
+
+	after, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, node.StatusPaused, after.Status, "the sweep must not resume a paused node")
 }

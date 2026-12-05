@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	goruntime "runtime"
+	"slices"
 	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/git"
@@ -151,6 +152,7 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 			BundleDir:        req.BundleDir,
 			ImportsDir:       req.ImportsDir,
 			HostOS:           hostOS,
+			AllocatedDevices: slices.Clone(req.AllocatedDevices),
 		}, req.Gatekeepers)
 		if gkErr != nil {
 			return MergeCandidateResult{}, fmt.Errorf("run merge gatekeepers: %w", gkErr)

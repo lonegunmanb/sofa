@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -82,6 +83,34 @@ const nodeContainerTeardownTimeout = 2 * time.Minute
 // nodeReapTimeout bounds one orphan-process reap.
 const nodeReapTimeout = 30 * time.Second
 
+// nodeContainerSpecFor renders the node container specification from the epoch parameters whose
+// directories were already resolved. It is separated from the start sequence so the registry
+// device assignment (slice 066) reaches the runtime through exactly one mapping.
+func nodeContainerSpecFor(p nodeContainerStartParams, workHarnessDir, qcHarnessDir, pluginSocketDir string, publishPluginPort bool) sandboxruntime.NodeContainerSpec {
+	return sandboxruntime.NodeContainerSpec{
+		Sandbox:              p.Sandbox,
+		HostOS:               p.HostOS,
+		ContainerName:        "sofa-node-" + uuid.NewString()[:12],
+		HostWorkspaceDir:     p.HostWorkspaceDir,
+		WritablePaths:        p.WritablePaths,
+		BundleDir:            p.BundleDir,
+		ImportsDir:           p.ImportsDir,
+		ArtifactsDir:         p.ArtifactsDir,
+		WorkToolsDir:         p.WorkToolsDir,
+		QCToolsDir:           p.QCToolsDir,
+		WorkSkillsDir:        dirJoin(p.SkillsRootDir, sandboxruntime.NodeWorkRole),
+		QCSkillsDir:          dirJoin(p.SkillsRootDir, sandboxruntime.NodeQCRole),
+		WorkSessionStoreDir:  p.WorkStoreDir,
+		QCSessionStoreDir:    p.QCStoreDir,
+		WorkHarnessDir:       workHarnessDir,
+		QCHarnessDir:         qcHarnessDir,
+		PluginSocketDir:      pluginSocketDir,
+		PublishPluginPort:    publishPluginPort,
+		NestingStorageVolume: p.NestingStorageVolume,
+		AllocatedDevices:     slices.Clone(p.Req.AllocatedDevices),
+	}
+}
+
 // startNodeContainerForEpoch starts the single long-lived container of this (node, epoch)
 // execution and returns the target every later session appends to its launch request.
 func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeContainerStartParams) (*NodeContainerTarget, error) {
@@ -103,27 +132,7 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		pluginSocketDir = p.PluginSocketDir
 	}
 
-	spec := sandboxruntime.NodeContainerSpec{
-		Sandbox:              p.Sandbox,
-		HostOS:               p.HostOS,
-		ContainerName:        "sofa-node-" + uuid.NewString()[:12],
-		HostWorkspaceDir:     p.HostWorkspaceDir,
-		WritablePaths:        p.WritablePaths,
-		BundleDir:            p.BundleDir,
-		ImportsDir:           p.ImportsDir,
-		ArtifactsDir:         p.ArtifactsDir,
-		WorkToolsDir:         p.WorkToolsDir,
-		QCToolsDir:           p.QCToolsDir,
-		WorkSkillsDir:        dirJoin(p.SkillsRootDir, sandboxruntime.NodeWorkRole),
-		QCSkillsDir:          dirJoin(p.SkillsRootDir, sandboxruntime.NodeQCRole),
-		WorkSessionStoreDir:  p.WorkStoreDir,
-		QCSessionStoreDir:    p.QCStoreDir,
-		WorkHarnessDir:       workHarnessDir,
-		QCHarnessDir:         qcHarnessDir,
-		PluginSocketDir:      pluginSocketDir,
-		PublishPluginPort:    publishPluginPort,
-		NestingStorageVolume: p.NestingStorageVolume,
-	}
+	spec := nodeContainerSpecFor(p, workHarnessDir, qcHarnessDir, pluginSocketDir, publishPluginPort)
 
 	startCtx, cancel := context.WithTimeout(ctx, nodeContainerTimeout)
 	defer cancel()

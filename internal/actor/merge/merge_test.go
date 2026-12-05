@@ -173,7 +173,12 @@ func (f *fakeConfigResolver) ResolveForNode(_ context.Context, req *config.Resol
 }
 
 type fakeSlotManager struct {
-	mu       sync.Mutex
+	mu          sync.Mutex
+	beforeClaim func()
+	releaseErrs []error
+	// pending models the registry's pending-claim set, so a release that races ahead of the claim
+	// it is meant to cancel is visible as a claim left behind.
+	pending  map[string]bool
 	capacity int
 	active   map[string]registry.SlotLease
 	suspects []registry.ReportSuspectReq
@@ -182,21 +187,66 @@ type fakeSlotManager struct {
 	seq      int
 	nextPID  string
 	nextApp  string
+	devices  []string
 }
 
 func newFakeSlotManager(capacity int) *fakeSlotManager {
 	return &fakeSlotManager{
 		capacity: capacity,
 		active:   make(map[string]registry.SlotLease),
+		pending:  make(map[string]bool),
 		nextPID:  "proc-1",
 		nextApp:  "sofa-worker-proc-1",
 	}
+}
+
+// livePendingClaims lists the pending claims the registry still holds for a lease key.
+func (m *fakeSlotManager) livePendingClaims() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	keys := make([]string, 0, len(m.pending))
+	for key := range m.pending {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// releaseCallsSnapshot copies the recorded release attempts under the fake's lock.
+func (m *fakeSlotManager) releaseCallsSnapshot() []registry.ReleaseSlotReq {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.releases)
+}
+
+// setCapacity changes the registry's free-slot count mid-test, modelling capacity being released
+// while another claim is still in flight.
+func (m *fakeSlotManager) setCapacity(n int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.capacity = n
+}
+
+// activeLeasesSnapshot copies the leases the registry still considers live.
+func (m *fakeSlotManager) activeLeasesSnapshot() map[string]registry.SlotLease {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]registry.SlotLease, len(m.active))
+	for id, lease := range m.active {
+		out[id] = lease
+	}
+	return out
 }
 
 func (m *fakeSlotManager) ClaimSlot(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.claims = append(m.claims, *req)
+	if hook := m.beforeClaim; hook != nil {
+		m.mu.Unlock()
+		hook()
+		m.mu.Lock()
+	}
 	for _, l := range m.active {
 		if l.LeaseKey == req.LeaseKey {
 			return &registry.ClaimSlotResp{
@@ -209,9 +259,16 @@ func (m *fakeSlotManager) ClaimSlot(_ context.Context, req *registry.ClaimSlotRe
 		}
 	}
 	if len(m.active) >= m.capacity {
+		// Mirror the registry contract: an unsatisfiable claim is queued with an advertised
+		// retry hint, never granted.
+		m.pending[req.LeaseKey] = true
 		return &registry.ClaimSlotResp{
-			Granted: false,
-			Reason:  "no healthy worker with available capacity",
+			Granted:         false,
+			Pending:         true,
+			RetryAfter:      registry.DefaultClaimRetryInterval,
+			Reason:          "no healthy worker with available capacity",
+			Rejections:      registry.PlacementRejections{CPUMemory: 1},
+			PendingQueueLen: len(m.active) + 1,
 		}, nil
 	}
 	m.seq++
@@ -223,6 +280,7 @@ func (m *fakeSlotManager) ClaimSlot(_ context.Context, req *registry.ClaimSlotRe
 		AppID:          m.nextApp,
 		OwnerActorType: req.OwnerActorType,
 		OwnerActorID:   req.OwnerActorID,
+		DeviceIDs:      slices.Clone(m.devices),
 	}
 	m.active[lid] = lease
 	return &registry.ClaimSlotResp{
@@ -231,6 +289,7 @@ func (m *fakeSlotManager) ClaimSlot(_ context.Context, req *registry.ClaimSlotRe
 		LeaseKey:  lease.LeaseKey,
 		ProcessID: lease.ProcessID,
 		AppID:     lease.AppID,
+		DeviceIDs: slices.Clone(lease.DeviceIDs),
 	}, nil
 }
 
@@ -238,6 +297,16 @@ func (m *fakeSlotManager) ReleaseSlot(_ context.Context, req *registry.ReleaseSl
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.releases = append(m.releases, *req)
+	if len(m.releaseErrs) > 0 {
+		err := m.releaseErrs[0]
+		m.releaseErrs = m.releaseErrs[1:]
+		if err != nil {
+			return nil, err
+		}
+	}
+	if req.LeaseKey != "" {
+		delete(m.pending, req.LeaseKey)
+	}
 	released := false
 	if req.LeaseID != "" {
 		if _, ok := m.active[req.LeaseID]; ok {
@@ -383,12 +452,16 @@ type fakeReminderScheduler struct {
 	mu           sync.Mutex
 	registered   []string
 	unregistered []string
+	delays       []time.Duration
+	periods      []time.Duration
 }
 
-func (r *fakeReminderScheduler) RegisterSlotRetryReminder(_ context.Context, actorType, actorID, reminderName string, _, _ time.Duration) error {
+func (r *fakeReminderScheduler) RegisterSlotRetryReminder(_ context.Context, actorType, actorID, reminderName string, delay, period time.Duration) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.registered = append(r.registered, actorType+"/"+actorID+"/"+reminderName)
+	r.delays = append(r.delays, delay)
+	r.periods = append(r.periods, period)
 	return nil
 }
 
@@ -397,6 +470,46 @@ func (r *fakeReminderScheduler) UnregisterSlotRetryReminder(_ context.Context, a
 	defer r.mu.Unlock()
 	r.unregistered = append(r.unregistered, actorType+"/"+actorID+"/"+reminderName)
 	return nil
+}
+
+// registeredCount counts the registrations of one reminder name, matching the recorded
+// actorType/actorID/name suffix.
+func (r *fakeReminderScheduler) registeredCount(reminderName string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, entry := range r.registered {
+		if strings.HasSuffix(entry, "/"+reminderName) {
+			count++
+		}
+	}
+	return count
+}
+
+// unregisteredCount counts the unregistrations of one reminder name.
+func (r *fakeReminderScheduler) unregisteredCount(reminderName string) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	count := 0
+	for _, entry := range r.unregistered {
+		if strings.HasSuffix(entry, "/"+reminderName) {
+			count++
+		}
+	}
+	return count
+}
+
+// delaysFor returns the due times recorded for one reminder name, in registration order.
+func (r *fakeReminderScheduler) delaysFor(reminderName string) []time.Duration {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]time.Duration, 0, len(r.registered))
+	for i, entry := range r.registered {
+		if strings.HasSuffix(entry, "/"+reminderName) && i < len(r.delays) {
+			out = append(out, r.delays[i])
+		}
+	}
+	return out
 }
 
 func newTestMergeActor(t *testing.T, actorID string, slotMgr *fakeSlotManager, disp *fakeMergeWorkerDispatcher, cfg *fakeConfigResolver, notifier *fakeRunMergeNotifier, rem *fakeReminderScheduler) (*merge.MergeActor, *memoryStateManager) {
@@ -1503,4 +1616,687 @@ func TestMergeActor_ClaimRequestsHostCapabilityForHostSandbox(t *testing.T) {
 			assert.Equal(t, tc.wantRequiredArch, claims[0].RequiredArch)
 		})
 	}
+}
+
+// TestMergeClaimPropagatesRunIDNodeAddrAndResourceDemand pins the slice-066 merge demand contract.
+func TestMergeClaimPropagatesRunIDNodeAddrAndResourceDemand(t *testing.T) {
+	ctx := context.Background()
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName("run-demand", "merge.int"))
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(2)
+	a, _ := newTestMergeActor(t, actorID, slots, &fakeMergeWorkerDispatcher{}, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{})
+
+	resp, err := a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:           "run-demand",
+		MergeNodeAddr:   "merge.int",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.a",
+		SourceEpoch:     1,
+		RepoURL:         "https://example.com/org/repo.git",
+		BasedSource:     "main",
+		BaseSHA:         sha1,
+		CandidateBranch: "sofa/work/run-demand/a",
+		RequiredArch:    "linux/amd64",
+		Sandbox: sandboxspec.SandboxConfig{
+			Runtime: "podman",
+			Image:   "alpine:latest",
+			Network: "none",
+			Resources: &sandboxspec.ResourcesSpec{
+				CPUs:   "1",
+				Memory: "1GiB",
+				Devices: []sandboxspec.DeviceSpec{
+					{Name: "gpu", Count: 2},
+				},
+			},
+			ContainerNesting: &sandboxspec.ContainerNestingSpec{
+				Resources: &sandboxspec.ResourcesSpec{CPUs: "2", Memory: "2GiB"},
+			},
+			Constraints: []sandboxspec.ConstraintSpec{
+				{Attribute: "meta.pool", Operator: "=", Value: "gpu-ci"},
+			},
+			Affinities: []sandboxspec.AffinitySpec{
+				{Attribute: "zone", Operator: "=", Value: "a", Weight: 5},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+
+	claims := slots.Claims()
+	require.Len(t, claims, 1)
+	claim := claims[0]
+	assert.Equal(t, "run-demand", claim.RunID)
+	assert.Equal(t, "merge.int", claim.NodeAddr)
+	assert.Equal(t, "linux/amd64", claim.RequiredArch)
+	assert.Equal(t, int64(3000), claim.MilliCPU)
+	assert.Equal(t, uint64(3<<30), claim.MemoryBytes)
+	require.Len(t, claim.RequestedDevices, 1)
+	assert.Equal(t, "gpu", claim.RequestedDevices[0].Name)
+	assert.Equal(t, 2, claim.RequestedDevices[0].Count)
+	require.Len(t, claim.Constraints, 1)
+	assert.Equal(t, "meta.pool", claim.Constraints[0].LTarget)
+	assert.Equal(t, "gpu-ci", claim.Constraints[0].RTarget)
+	require.Len(t, claim.Affinities, 1)
+	assert.Equal(t, "zone", claim.Affinities[0].LTarget)
+	assert.Equal(t, 5, claim.Affinities[0].Weight)
+}
+
+// TestMergeClaimAppliesSandboxFloorBeforeNesting pins the blueprint §3.1 aggregation order on the
+// merge dispatch surface: each MAIN dimension resolves to its explicit value or the wontonsched
+// floor FIRST, and only explicitly declared container-nesting resources are added on top.
+func TestMergeClaimAppliesSandboxFloorBeforeNesting(t *testing.T) {
+	tests := []struct {
+		name        string
+		resources   *sandboxspec.ResourcesSpec
+		nesting     *sandboxspec.ResourcesSpec
+		wantMilli   int64
+		wantMemoryB uint64
+	}{
+		{
+			name:        "nothing declared charges the floor",
+			wantMilli:   500,
+			wantMemoryB: 1 << 30,
+		},
+		{
+			name:        "nesting only adds to the main floor",
+			nesting:     &sandboxspec.ResourcesSpec{CPUs: "2", Memory: "4g"},
+			wantMilli:   2500,
+			wantMemoryB: 5 << 30,
+		},
+		{
+			name:        "explicit cpu with omitted memory still floors memory",
+			resources:   &sandboxspec.ResourcesSpec{CPUs: "1"},
+			wantMilli:   1000,
+			wantMemoryB: 1 << 30,
+		},
+		{
+			name:        "explicit memory with omitted cpu still floors cpu",
+			resources:   &sandboxspec.ResourcesSpec{Memory: "2GiB"},
+			wantMilli:   500,
+			wantMemoryB: 2 << 30,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName("run-floor", "merge.int"))
+			require.NoError(t, err)
+
+			slots := newFakeSlotManager(2)
+			a, _ := newTestMergeActor(t, actorID, slots, &fakeMergeWorkerDispatcher{}, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{})
+
+			cfg := sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"}
+			cfg.Resources = tc.resources
+			if tc.nesting != nil {
+				cfg.ContainerNesting = &sandboxspec.ContainerNestingSpec{Resources: tc.nesting}
+			}
+
+			resp, err := a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+				RunID:           "run-floor",
+				MergeNodeAddr:   "merge.int",
+				MergeEpoch:      1,
+				SourceNodeAddr:  "worker.a",
+				SourceEpoch:     1,
+				RepoURL:         "https://example.com/org/repo.git",
+				BasedSource:     "main",
+				BaseSHA:         sha1,
+				CandidateBranch: "sofa/work/run-floor/a",
+				RequiredArch:    "linux/amd64",
+				Sandbox:         cfg,
+			})
+			require.NoError(t, err)
+			require.True(t, resp.Accepted)
+
+			claims := slots.Claims()
+			require.Len(t, claims, 1)
+			assert.Equal(t, tc.wantMilli, claims[0].MilliCPU, "milli-CPU demand")
+			assert.Equal(t, tc.wantMemoryB, claims[0].MemoryBytes, "memory demand")
+		})
+	}
+}
+
+// TestMergeCancelByRunReleasesQueuedTicketClaim pins QC-007: a queued ticket owns a registry
+// PENDING claim, so cancelling it must release that claim instead of letting the cancelled head
+// deny capacity until the pending TTL expires.
+func TestMergeCancelByRunReleasesQueuedTicketClaim(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	actorID, err := merge.MergeActorID("https://example.com/repo.git", "integration")
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(0)
+	disp := &fakeMergeWorkerDispatcher{}
+	a, _ := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{})
+
+	enq, err := a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:           "run-cancel-claim",
+		MergeNodeAddr:   "merge.int",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.w1",
+		SourceEpoch:     1,
+		RepoURL:         "https://example.com/repo.git",
+		CandidateBranch: "sofa/work/run-cancel-claim/w1",
+		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+	})
+	require.NoError(t, err)
+	require.True(t, enq.Accepted)
+	assert.Empty(t, disp.Started(), "a saturated cluster must leave the ticket queued")
+
+	claims := slots.Claims()
+	require.Len(t, claims, 1)
+	pendingKey := claims[0].LeaseKey
+	require.NotEmpty(t, pendingKey, "the queued attempt must claim a registry pending key")
+
+	cancelResp, err := a.CancelByRun(ctx, &merge.CancelByRunReq{
+		RunID:         "run-cancel-claim",
+		MergeNodeAddr: "merge.int",
+		Reason:        "operator cancelled the run",
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, cancelResp.CancelledPending)
+	assert.False(t, cancelResp.CancelledInFlight)
+
+	slots.mu.Lock()
+	releases := slices.Clone(slots.releases)
+	slots.mu.Unlock()
+	require.Len(t, releases, 1, "cancelling a queued ticket must release its pending claim")
+	assert.Equal(t, pendingKey, releases[0].LeaseKey)
+	assert.Empty(t, releases[0].LeaseID, "a queued ticket never owned a lease")
+
+	state, err := a.GetState(ctx, &merge.GetMergeStateReq{})
+	require.NoError(t, err)
+	assert.Empty(t, state.Queue)
+	assert.Nil(t, state.InFlight)
+	assert.Empty(t, disp.Started(), "a cancelled ticket must never dispatch the worker")
+}
+
+// TestMergeDispatchForwardsGrantedDevicesToWorker pins QC-009's handoff boundary for the merge
+// path: the device IDs the registry granted must reach the worker dispatch payload.
+func TestMergeDispatchForwardsGrantedDevicesToWorker(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	actorID, err := merge.MergeActorID("https://example.com/repo.git", "integration")
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(1)
+	slots.devices = []string{"GPU-1", "GPU-3"}
+	disp := &fakeMergeWorkerDispatcher{}
+	a, _ := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{})
+
+	enq, err := a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:           "run-gpu-merge",
+		MergeNodeAddr:   "merge.int",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.w1",
+		SourceEpoch:     1,
+		RepoURL:         "https://example.com/repo.git",
+		CandidateBranch: "sofa/work/run-gpu-merge/w1",
+		Sandbox: sandboxspec.SandboxConfig{
+			Runtime: "podman",
+			Image:   "alpine:latest",
+			Network: "none",
+			Resources: &sandboxspec.ResourcesSpec{
+				CPUs:    "1",
+				Memory:  "1GiB",
+				Devices: []sandboxspec.DeviceSpec{{Name: "gpu", Count: 2}},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, enq.Accepted)
+
+	claims := slots.Claims()
+	require.Len(t, claims, 1)
+	require.Len(t, claims[0].RequestedDevices, 1)
+	assert.Equal(t, "gpu", claims[0].RequestedDevices[0].Name)
+	assert.Equal(t, 2, claims[0].RequestedDevices[0].Count)
+
+	started := disp.Started()
+	require.Len(t, started, 1)
+	assert.Equal(t, []string{"GPU-1", "GPU-3"}, started[0].Req.AllocatedDevices,
+		"the merge worker must receive exactly the device IDs the registry granted")
+}
+
+// TestMergeClaimChargesNestingOnlyDemandOnTopOfFloor pins QC-001 through the merge caller: a
+// sandbox that declares ONLY container-nesting resources must be charged the main floor plus the
+// explicit nesting, and an omitted main dimension must independently fall back to its floor.
+func TestMergeClaimChargesNestingOnlyDemandOnTopOfFloor(t *testing.T) {
+	t.Parallel()
+	const gib = 1024 * 1024 * 1024
+
+	cases := []struct {
+		name       string
+		resources  *sandboxspec.ResourcesSpec
+		nesting    *sandboxspec.ResourcesSpec
+		wantMilli  int64
+		wantMemory uint64
+	}{
+		{
+			name:       "nesting only",
+			nesting:    &sandboxspec.ResourcesSpec{CPUs: "2", Memory: "4g"},
+			wantMilli:  2500,
+			wantMemory: 5 * gib,
+		},
+		{
+			name:       "main cpus only, nesting memory only",
+			resources:  &sandboxspec.ResourcesSpec{CPUs: "1"},
+			nesting:    &sandboxspec.ResourcesSpec{Memory: "4g"},
+			wantMilli:  1000,
+			wantMemory: 5 * gib,
+		},
+		{
+			name:       "main memory only, nesting cpus only",
+			resources:  &sandboxspec.ResourcesSpec{Memory: "2g"},
+			nesting:    &sandboxspec.ResourcesSpec{CPUs: "2"},
+			wantMilli:  2500,
+			wantMemory: 2 * gib,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			actorID, err := merge.MergeActorID("https://example.com/repo.git", "integration")
+			require.NoError(t, err)
+
+			slots := newFakeSlotManager(1)
+			disp := &fakeMergeWorkerDispatcher{}
+			a, _ := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{})
+
+			_, err = a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+				RunID:           "run-merge-nesting",
+				MergeNodeAddr:   "merge.int",
+				MergeEpoch:      1,
+				SourceNodeAddr:  "worker.w1",
+				SourceEpoch:     1,
+				RepoURL:         "https://example.com/repo.git",
+				CandidateBranch: "sofa/work/run-merge-nesting/w1",
+				Sandbox: sandboxspec.SandboxConfig{
+					Runtime:          "podman",
+					Image:            "alpine:latest",
+					Network:          "none",
+					Resources:        tc.resources,
+					ContainerNesting: &sandboxspec.ContainerNestingSpec{Runtime: "podman", Resources: tc.nesting},
+				},
+			})
+			require.NoError(t, err)
+
+			claims := slots.Claims()
+			require.Len(t, claims, 1)
+			assert.Equal(t, tc.wantMilli, claims[0].MilliCPU)
+			assert.Equal(t, tc.wantMemory, claims[0].MemoryBytes)
+		})
+	}
+}
+
+// persistedMergePendingReleaseKeys reads retained claim keys from the actor's persisted state.
+func persistedMergePendingReleaseKeys(t *testing.T, sm *memoryStateManager) []string {
+	t.Helper()
+	var doc struct {
+		PendingReleaseKeys []string `json:"pending_release_keys"`
+	}
+	require.NoError(t, sm.Get(context.Background(), "merge_actor_v1", &doc))
+	return doc.PendingReleaseKeys
+}
+
+// TestMergeCancelByRunRetriesQueuedTicketClaimRelease pins QC-007's durability half for the merge
+// path: a cancelled queued ticket must have its pending claim released even when the registry write
+// fails transiently, and an unconfirmed key must be retained and retried by a later dispatch.
+func TestMergeCancelByRunRetriesQueuedTicketClaimRelease(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	actorID, err := merge.MergeActorID("https://example.com/repo.git", "integration")
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(0)
+	disp := &fakeMergeWorkerDispatcher{}
+	a, sm := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{})
+
+	enq, err := a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:           "run-merge-retry",
+		MergeNodeAddr:   "merge.int",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.w1",
+		SourceEpoch:     1,
+		RepoURL:         "https://example.com/repo.git",
+		CandidateBranch: "sofa/work/run-merge-retry/w1",
+		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+	})
+	require.NoError(t, err)
+	require.True(t, enq.Accepted)
+	pendingKey := slots.Claims()[0].LeaseKey
+	require.NotEmpty(t, pendingKey)
+
+	slots.mu.Lock()
+	slots.releaseErrs = []error{errors.New("registry write unavailable")}
+	slots.mu.Unlock()
+
+	_, err = a.CancelByRun(ctx, &merge.CancelByRunReq{RunID: "run-merge-retry", MergeNodeAddr: "merge.int"})
+	require.NoError(t, err)
+
+	attempts := 0
+	for _, call := range slots.releaseCallsSnapshot() {
+		if call.LeaseKey == pendingKey {
+			attempts++
+		}
+	}
+	assert.Equal(t, 2, attempts, "a failed release must be retried, not dropped")
+	assert.Empty(t, persistedMergePendingReleaseKeys(t, sm),
+		"a release that eventually succeeded must not be retained for a later sweep")
+}
+
+// TestMergeRetainsAndFlushesQueuedTicketClaimRelease proves an unconfirmed cancel release is
+// retained in persisted state and retired by the next dispatch flush.
+func TestMergeRetainsAndFlushesQueuedTicketClaimRelease(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	actorID, err := merge.MergeActorID("https://example.com/repo.git", "integration")
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(0)
+	disp := &fakeMergeWorkerDispatcher{}
+	a, sm := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{})
+
+	_, err = a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:           "run-merge-retain",
+		MergeNodeAddr:   "merge.int",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.w1",
+		SourceEpoch:     1,
+		RepoURL:         "https://example.com/repo.git",
+		CandidateBranch: "sofa/work/run-merge-retain/w1",
+		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+	})
+	require.NoError(t, err)
+	pendingKey := slots.Claims()[0].LeaseKey
+
+	slots.mu.Lock()
+	// CancelByRun retries three times and then retries again through the dispatch flush, so the
+	// registry has to fail every attempt before the key is retained.
+	slots.releaseErrs = []error{
+		errors.New("registry write unavailable"),
+		errors.New("registry write unavailable"),
+		errors.New("registry write unavailable"),
+		errors.New("registry write unavailable"),
+		errors.New("registry write unavailable"),
+		errors.New("registry write unavailable"),
+	}
+	slots.mu.Unlock()
+
+	_, err = a.CancelByRun(ctx, &merge.CancelByRunReq{RunID: "run-merge-retain", MergeNodeAddr: "merge.int"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{pendingKey}, persistedMergePendingReleaseKeys(t, sm),
+		"an unconfirmed release must be retained so a later dispatch can retry it")
+
+	// The registry recovers: the next dispatch flush retires the retained key.
+	_, err = a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:           "run-merge-retain",
+		MergeNodeAddr:   "merge.int",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.w2",
+		SourceEpoch:     1,
+		RepoURL:         "https://example.com/repo.git",
+		CandidateBranch: "sofa/work/run-merge-retain/w2",
+		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+	})
+	require.NoError(t, err)
+
+	assert.Empty(t, persistedMergePendingReleaseKeys(t, sm),
+		"the dispatch flush must retire a retained claim key once the registry recovers")
+}
+
+// TestMergeCancelDuringInFlightClaimReleasesLatePendingClaim pins QC-007's merge race: when
+// CancelByRun lands while ClaimSlot is in flight, the pending claim the registry created is
+// released instead of leaked.
+func TestMergeCancelDuringInFlightClaimReleasesLatePendingClaim(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	actorID, err := merge.MergeActorID("https://example.com/repo.git", "integration")
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(0)
+	disp := &fakeMergeWorkerDispatcher{}
+	a, sm := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{})
+	slots.mu.Lock()
+	slots.beforeClaim = func() {
+		_, cancelErr := a.CancelByRun(ctx, &merge.CancelByRunReq{RunID: "run-merge-race", MergeNodeAddr: "merge.int", Reason: "operator cancel"})
+		require.NoError(t, cancelErr)
+	}
+	slots.mu.Unlock()
+
+	_, err = a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:           "run-merge-race",
+		MergeNodeAddr:   "merge.int",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.w1",
+		SourceEpoch:     1,
+		RepoURL:         "https://example.com/repo.git",
+		CandidateBranch: "sofa/work/run-merge-race/w1",
+		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+	})
+	require.NoError(t, err)
+
+	pendingKey := slots.Claims()[0].LeaseKey
+	require.NotEmpty(t, pendingKey)
+	// The cancellation ran while the claim was in flight, so its own release could only have been a
+	// no-op: what matters is that the registry holds no pending claim afterwards.
+	assert.Empty(t, slots.livePendingClaims(),
+		"the pending claim created by the in-flight ClaimSlot must be released: %+v", slots.releaseCallsSnapshot())
+
+	state, err := a.GetState(ctx, &merge.GetMergeStateReq{})
+	require.NoError(t, err)
+	assert.Empty(t, state.Queue)
+	assert.Nil(t, state.InFlight)
+	assert.Empty(t, disp.Started(), "a cancelled ticket must never dispatch the worker")
+	assert.Empty(t, persistedMergePendingReleaseKeys(t, sm))
+}
+
+// TestMergeUsesRegistryRetryHintForPendingClaim pins QC-013: a queued merge ticket must schedule
+// its retry from the registry's advertised hint, clamped inside the pending-claim TTL, instead of
+// the actor's own configured interval.
+func TestMergeUsesRegistryRetryHintForPendingClaim(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	actorID, err := merge.MergeActorID("https://example.com/repo.git", "integration")
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(0)
+	disp := &fakeMergeWorkerDispatcher{}
+	rem := &fakeReminderScheduler{}
+	a, _ := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, rem)
+
+	_, err = a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:           "run-merge-hint",
+		MergeNodeAddr:   "merge.int",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.w1",
+		SourceEpoch:     1,
+		RepoURL:         "https://example.com/repo.git",
+		CandidateBranch: "sofa/work/run-merge-hint/w1",
+		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+	})
+	require.NoError(t, err)
+
+	rem.mu.Lock()
+	delays := slices.Clone(rem.delays)
+	periods := slices.Clone(rem.periods)
+	rem.mu.Unlock()
+	require.Len(t, delays, 1, "a queued merge ticket must schedule a slot retry reminder")
+	assert.Equal(t, registry.DefaultClaimRetryInterval, delays[0],
+		"the reminder must follow the registry hint, not the local 50ms test cadence")
+	assert.Equal(t, registry.DefaultClaimRetryInterval, periods[0])
+	assert.LessOrEqual(t, periods[0], registry.DefaultClaimRetryInterval,
+		"the renewal cadence must stay strictly inside the pending-claim TTL")
+	assert.Empty(t, disp.Started())
+}
+
+// TestMergeDispatchOwnershipHeldAcrossCancelledClaim pins QC-016: a pending claim that comes back
+// for a ticket cancelled while ClaimSlot was in flight must not surrender dispatch ownership.
+// Giving the flag up mid-loop let a queued-slot reminder start a second loop, claim the next
+// ticket first and commit it; the original loop then saw IN_FLIGHT for that ticket and released
+// the lease the winner was actively using.
+func TestMergeDispatchOwnershipHeldAcrossCancelledClaim(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	actorID, err := merge.MergeActorID("https://example.com/repo.git", "integration")
+	require.NoError(t, err)
+
+	// No free capacity, so the first ticket's claim comes back Pending.
+	slots := newFakeSlotManager(0)
+	disp := &fakeMergeWorkerDispatcher{}
+	a, _ := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{})
+
+	enqueue := func(runID, sourceNode, candidate string) {
+		t.Helper()
+		_, enqErr := a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+			RunID:           runID,
+			MergeNodeAddr:   "merge.int",
+			MergeEpoch:      1,
+			SourceNodeAddr:  sourceNode,
+			SourceEpoch:     1,
+			RepoURL:         "https://example.com/repo.git",
+			CandidateBranch: candidate,
+			Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+		})
+		require.NoError(t, enqErr)
+	}
+
+	var (
+		claims    int
+		reentered bool
+	)
+	slots.mu.Lock()
+	slots.beforeClaim = func() {
+		claims++
+		switch claims {
+		case 1:
+			// While the first claim is in flight the head ticket is cancelled and a second ticket
+			// is queued behind it.
+			enqueue("run-owner-b", "worker.w2", "sofa/work/run-owner-b/w2")
+			_, cancelErr := a.CancelByRun(ctx, &merge.CancelByRunReq{
+				RunID:         "run-owner-a",
+				MergeNodeAddr: "merge.int",
+				Reason:        "operator cancel",
+			})
+			require.NoError(t, cancelErr)
+		case 2:
+			if reentered {
+				return
+			}
+			reentered = true
+			// A queued-slot reminder tick now sees free capacity. It must not start a competing
+			// dispatch loop while the outer loop still owns dispatch.
+			slots.setCapacity(1)
+			a.ReminderCall(merge.DefaultSlotRetryReminderName, nil, "", "")
+		}
+	}
+	slots.mu.Unlock()
+
+	enqueue("run-owner-a", "worker.w1", "sofa/work/run-owner-a/w1")
+
+	require.True(t, reentered, "the second claim must be attempted after the cancelled head was skipped")
+	state, err := a.GetState(ctx, &merge.GetMergeStateReq{})
+	require.NoError(t, err)
+	require.NotNil(t, state.InFlight, "the surviving ticket must be dispatched by the owning loop")
+	assert.Equal(t, "run-owner-b", state.InFlight.RunID)
+	assert.Empty(t, state.Queue)
+
+	active := slots.activeLeasesSnapshot()
+	require.Len(t, active, 1, "the winning ticket's lease must stay active, got %+v", active)
+	var winner registry.SlotLease
+	for _, lease := range active {
+		winner = lease
+	}
+	for _, call := range slots.releaseCallsSnapshot() {
+		assert.NotEqual(t, winner.LeaseID, call.LeaseID,
+			"the lease the winner is running on must never be released by a losing loop")
+	}
+	require.Len(t, disp.Started(), 1)
+}
+
+// TestMergeIdleCancelledQueueReleasesRetainedClaim pins QC-017 for the merge path: after every
+// immediate release attempt fails the claim key is retained, and the actor-owned sweep retires it
+// while the queue stays cancelled and empty - no new ticket, reminder hint or dispatch is supplied.
+func TestMergeIdleCancelledQueueReleasesRetainedClaim(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	actorID, err := merge.MergeActorID("https://example.com/repo.git", "integration")
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(0)
+	disp := &fakeMergeWorkerDispatcher{}
+	rem := &fakeReminderScheduler{}
+	a, sm := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, rem)
+
+	_, err = a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:           "run-merge-idle",
+		MergeNodeAddr:   "merge.int",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.w1",
+		SourceEpoch:     1,
+		RepoURL:         "https://example.com/repo.git",
+		CandidateBranch: "sofa/work/run-merge-idle/w1",
+		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+	})
+	require.NoError(t, err)
+	pendingKey := slots.Claims()[0].LeaseKey
+	require.NotEmpty(t, pendingKey)
+	require.Equal(t, []string{pendingKey}, slots.livePendingClaims())
+
+	outage := make([]error, 0, 8)
+	for range 8 {
+		outage = append(outage, errors.New("registry write unavailable"))
+	}
+	slots.mu.Lock()
+	slots.releaseErrs = outage
+	slots.mu.Unlock()
+
+	_, err = a.CancelByRun(ctx, &merge.CancelByRunReq{RunID: "run-merge-idle", MergeNodeAddr: "merge.int"})
+	require.NoError(t, err)
+	require.Equal(t, []string{pendingKey}, persistedMergePendingReleaseKeys(t, sm),
+		"a release that fails every immediate attempt must be retained")
+	require.Equal(t, []string{pendingKey}, slots.livePendingClaims(),
+		"the cancelled claim is still held by the registry while the release is unconfirmed")
+	require.Equal(t, 1, rem.registeredCount(merge.DefaultClaimReleaseRetryReminderName),
+		"the actor must arm its own release sweep; the queued-slot reminder is not enough")
+	due := rem.delaysFor(merge.DefaultClaimReleaseRetryReminderName)
+	require.Len(t, due, 1)
+	assert.Less(t, due[0], registry.DefaultPendingClaimTTL,
+		"the sweep must run well before the pending claim would expire")
+
+	// The actor stays idle: the queue is cancelled and empty, and nothing new is enqueued.
+	state, err := a.GetState(ctx, &merge.GetMergeStateReq{})
+	require.NoError(t, err)
+	require.Empty(t, state.Queue)
+	require.Nil(t, state.InFlight)
+
+	// The registry recovers; only the armed sweep runs.
+	slots.mu.Lock()
+	slots.releaseErrs = nil
+	slots.mu.Unlock()
+
+	a.ReminderCall(merge.DefaultClaimReleaseRetryReminderName, nil, "", "")
+
+	assert.Empty(t, persistedMergePendingReleaseKeys(t, sm),
+		"the idle sweep must retire the retained claim key")
+	assert.Empty(t, slots.livePendingClaims(),
+		"the cancelled claim must be gone from the registry long before its TTL")
+	assert.Equal(t, 1, rem.unregisteredCount(merge.DefaultClaimReleaseRetryReminderName),
+		"the sweep must disarm itself once nothing is retained")
+	assert.Empty(t, disp.Started(), "a cancelled ticket must never dispatch the worker")
 }

@@ -374,6 +374,10 @@ type NodeExecutionRequest struct {
 	// single long-lived container Work, Gatekeeper and QC exec into. It is nil for host-runtime
 	// sandboxes and must never be set by callers.
 	NodeContainer *NodeContainerTarget
+	// AllocatedDevices are the device IDs the registry granted for this node's lease (slice 066);
+	// the runtime injects exactly these and refuses to start when the sandbox requests devices
+	// but none were assigned.
+	AllocatedDevices []string
 }
 
 // WorkerRunnerDeps injects external boundaries into WorkerRunner.
@@ -417,6 +421,9 @@ type MergeCandidateRequest struct {
 	ImportsDir    string
 	HostOS        string
 	TempRoot      string
+	// AllocatedDevices are the device IDs the registry granted for this merge lease (slice 066);
+	// gatekeeper containers are created with exactly these.
+	AllocatedDevices []string
 }
 
 // MergeCandidateResult captures the deterministic result of ExecuteMergeCandidate.

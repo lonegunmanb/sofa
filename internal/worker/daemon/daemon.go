@@ -195,6 +195,9 @@ type StartNodeRequest struct {
 	// PresignedGetURLs maps blob keys to short-lived read URLs minted by the node actor
 	// when its blob store supports presigning; workers consume them in slice 070.
 	PresignedGetURLs map[string]string `json:"presigned_get_urls,omitempty"`
+	// AllocatedDevices carries the exact device IDs the registry scheduler granted for this
+	// lease (slice 066), so the worker can expose only those devices to the sandbox runtime.
+	AllocatedDevices []string `json:"allocated_devices,omitempty"`
 }
 
 // StartNodeResponse acknowledges asynchronous acceptance of a node task.
@@ -256,6 +259,9 @@ type RunMergeCandidateRequest struct {
 	// PresignedGetURLs maps blob keys to short-lived read URLs minted by the merge actor
 	// when its blob store supports presigning; workers consume them in slice 070.
 	PresignedGetURLs map[string]string `json:"presigned_get_urls,omitempty"`
+	// AllocatedDevices carries the exact device IDs the registry scheduler granted for this
+	// lease (slice 066), so the worker can expose only those devices to the sandbox runtime.
+	AllocatedDevices []string `json:"allocated_devices,omitempty"`
 }
 
 // RunMergeCandidateResponse acknowledges asynchronous acceptance of a merge candidate execution.
@@ -1032,6 +1038,7 @@ func (d *WorkerDaemon) runNodeTask(
 			OnEvent: func(ev harnessruntime.Event) {
 				pipeline.Emit(ev)
 			},
+			AllocatedDevices: slices.Clone(req.AllocatedDevices),
 		}
 
 		execCtx := WithSecretRedactor(WithTaskBlobStore(ctx, taskStore), redactor)
@@ -1239,23 +1246,24 @@ func (d *WorkerDaemon) runMergeTask(
 		}
 
 		mergeReq := runner.MergeCandidateRequest{
-			RunID:           req.RunID,
-			MergeNodeAddr:   req.MergeNodeAddr,
-			Epoch:           req.Epoch,
-			RepoURL:         req.RepoURL,
-			BasedSource:     req.BasedSource,
-			BaseSHA:         req.BaseSHA,
-			CandidateBranch: req.CandidateBranch,
-			Strategy:        string(git.NormalizeMergeStrategy(req.Strategy)),
-			Auth:            req.Auth,
-			Sandbox:         req.Sandbox,
-			Gatekeepers:     req.Gatekeepers,
-			GitAdapter:      gitAdapter,
-			SandboxEngine:   d.opts.SandboxEngine,
-			BundleDir:       bundleDir,
-			ImportsDir:      req.ImportsDir,
-			HostOS:          runtime.GOOS,
-			TempRoot:        strings.TrimSpace(d.opts.TempDir),
+			RunID:            req.RunID,
+			MergeNodeAddr:    req.MergeNodeAddr,
+			Epoch:            req.Epoch,
+			RepoURL:          req.RepoURL,
+			BasedSource:      req.BasedSource,
+			BaseSHA:          req.BaseSHA,
+			CandidateBranch:  req.CandidateBranch,
+			Strategy:         string(git.NormalizeMergeStrategy(req.Strategy)),
+			Auth:             req.Auth,
+			Sandbox:          req.Sandbox,
+			Gatekeepers:      req.Gatekeepers,
+			GitAdapter:       gitAdapter,
+			SandboxEngine:    d.opts.SandboxEngine,
+			BundleDir:        bundleDir,
+			ImportsDir:       req.ImportsDir,
+			HostOS:           runtime.GOOS,
+			TempRoot:         strings.TrimSpace(d.opts.TempDir),
+			AllocatedDevices: slices.Clone(req.AllocatedDevices),
 		}
 
 		res, execErr = d.opts.MergeExecutor.ExecuteMergeCandidate(ctx, mergeReq)

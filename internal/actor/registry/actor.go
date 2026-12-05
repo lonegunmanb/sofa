@@ -22,16 +22,20 @@ import (
 const registryStateKey = "process_registry_v1"
 
 type persistedRegistryState struct {
-	Processes map[string]ProcessRecord `json:"processes,omitempty"`
-	Leases    map[string]SlotLease     `json:"leases,omitempty"`
-	LeaseKeys map[string]string        `json:"lease_keys,omitempty"`
+	Processes    map[string]ProcessRecord `json:"processes,omitempty"`
+	Leases       map[string]SlotLease     `json:"leases,omitempty"`
+	LeaseKeys    map[string]string        `json:"lease_keys,omitempty"`
+	PendingQueue []PendingClaim           `json:"pending_queue,omitempty"`
+	ActiveDrain  *DrainReservation        `json:"active_drain,omitempty"`
 }
 
 func (s persistedRegistryState) clone() persistedRegistryState {
 	return persistedRegistryState{
-		Processes: maps.Clone(s.Processes),
-		Leases:    maps.Clone(s.Leases),
-		LeaseKeys: maps.Clone(s.LeaseKeys),
+		Processes:    maps.Clone(s.Processes),
+		Leases:       maps.Clone(s.Leases),
+		LeaseKeys:    maps.Clone(s.LeaseKeys),
+		PendingQueue: clonePendingQueue(s.PendingQueue),
+		ActiveDrain:  cloneDrainReservation(s.ActiveDrain),
 	}
 }
 
@@ -54,6 +58,12 @@ type Options struct {
 	DeadNotifier      DeadNotifier
 	ReminderScheduler ReminderScheduler
 	Clock             func() time.Time
+	// Now overrides Clock for scheduler bookkeeping (pending queue, drain reservations, DEAD
+	// retention). Tests inject it for deterministic placement.
+	Now func() time.Time
+	// SchedulerAlg selects the wontonsched placement strategy. Empty falls back to
+	// DefaultSchedulerAlg (spread); unknown values are normalized instead of failing.
+	SchedulerAlg      wontonsched.ScoringStrategy
 	HeartbeatInterval time.Duration
 	SuspectTimeout    time.Duration
 	ProbeInterval     time.Duration
@@ -73,6 +83,8 @@ type ProcessRegistryActor struct {
 	deadNotifier      DeadNotifier
 	reminderScheduler ReminderScheduler
 	clock             func() time.Time
+	nowFn             func() time.Time
+	schedulerAlg      wontonsched.ScoringStrategy
 	heartbeatInterval time.Duration
 	suspectTimeout    time.Duration
 	probeInterval     time.Duration
@@ -122,6 +134,8 @@ func NewProcessRegistryActor(opts Options) *ProcessRegistryActor {
 		deadNotifier:      opts.DeadNotifier,
 		reminderScheduler: opts.ReminderScheduler,
 		clock:             clock,
+		nowFn:             opts.Now,
+		schedulerAlg:      normalizeSchedulerAlg(opts.SchedulerAlg),
 		heartbeatInterval: hb,
 		suspectTimeout:    suspect,
 		probeInterval:     probe,
@@ -144,6 +158,14 @@ func NewProcessRegistryActor(opts Options) *ProcessRegistryActor {
 // Type implements actor.ServerContext.
 func (a *ProcessRegistryActor) Type() string {
 	return ActorType
+}
+
+// now returns the scheduler clock, preferring the explicit Now hook for testability.
+func (a *ProcessRegistryActor) now() time.Time {
+	if a.nowFn != nil {
+		return a.nowFn()
+	}
+	return a.clock()
 }
 
 // SetStateManager binds state persistence to daprhost.NewActorStateManager when clientProvider
@@ -186,6 +208,7 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *Registe
 		return nil, err
 	}
 	state.ensureMaps()
+	pruneDeadRecords(&state, a.now())
 
 	if existing, ok := state.Processes[processID]; ok {
 		if existing.Status == StatusDead {
@@ -313,16 +336,21 @@ func (a *ProcessRegistryActor) ReportSuspect(ctx context.Context, req *ReportSus
 	if err != nil {
 		return nil, err
 	}
+	state.ensureMaps()
 	proc, exists := state.Processes[processID]
 	if !exists {
 		return &ReportSuspectResp{Status: StatusDead}, nil
 	}
+	changed := clearDrainFor(&state, "", processID)
 	if proc.Status == StatusHealthy {
 		proc.Status = StatusSuspect
 		if reason := strings.TrimSpace(req.Reason); reason != "" {
 			proc.LastProbeError = reason
 		}
 		state.Processes[processID] = proc
+		changed = true
+	}
+	if changed {
 		if err := a.saveState(ctx, state); err != nil {
 			return nil, err
 		}
@@ -330,8 +358,9 @@ func (a *ProcessRegistryActor) ReportSuspect(ctx context.Context, req *ReportSus
 	return &ReportSuspectResp{Status: proc.Status}, nil
 }
 
-// ClaimSlot idempotently returns an existing valid lease for LeaseKey or allocates one on
-// the HEALTHY matching-arch worker with the lowest utilization ratio (ActiveSlots / MaxConcurrency).
+// ClaimSlot idempotently returns an existing valid lease for LeaseKey or places the claim on
+// the best-scoring worker across the six-dimension funnel. When nothing fits, the claim joins
+// the FIFO pending queue and the response reports the rejection funnel plus a retry hint.
 func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *ClaimSlotReq) (*ClaimSlotResp, error) {
 	if req == nil {
 		return nil, errors.New("registry: claim slot request is nil")
@@ -356,6 +385,10 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *ClaimSlotReq)
 	}
 	state.ensureMaps()
 
+	now := a.now()
+	pruneDeadRecords(&state, now)
+	a.prunePendingClaims(&state, now)
+
 	// Idempotent lookup by LeaseKey when the owning worker is still non-DEAD.
 	if existingLeaseID, ok := state.LeaseKeys[leaseKey]; ok {
 		if existingLease, found := state.Leases[existingLeaseID]; found {
@@ -373,13 +406,11 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *ClaimSlotReq)
 						Reason:  hostSandboxClaimDeniedReason,
 					}, nil
 				}
-				return &ClaimSlotResp{
-					Granted:   true,
-					LeaseID:   existingLease.LeaseID,
-					LeaseKey:  existingLease.LeaseKey,
-					ProcessID: existingLease.ProcessID,
-					AppID:     existingLease.AppID,
-				}, nil
+				clearDrainFor(&state, existingLease.LeaseKey, "")
+				if err := a.saveState(ctx, state); err != nil {
+					return nil, err
+				}
+				return leaseResponse(existingLease, 0), nil
 			}
 			// Stale lease referencing a DEAD or missing worker: clean it up before fresh allocation.
 			a.removeLeaseLocked(&state, existingLeaseID)
@@ -388,47 +419,100 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *ClaimSlotReq)
 		}
 	}
 
-	selected, found := selectLeastLoadedWorker(state.Processes, claimFilter{
-		requiredArch:       requiredArch,
-		requireHostSandbox: req.RequireHostSandbox,
-	})
-	if !found {
-		reason := "no healthy worker with available capacity"
-		if req.RequireHostSandbox {
-			// Never fall back to a container-only worker: the caller keeps the node QUEUED_SLOT
-			// and retries, so a worker upgraded with --allow-host-sandbox can serve it later.
-			reason = hostSandboxClaimDeniedReason
+	milliCPU, memoryBytes := resolveDemand(req.MilliCPU, req.MemoryBytes)
+	outcome := a.rankCandidates(&state, req, milliCPU, memoryBytes, requiredArch)
+	if outcome.found {
+		lease := SlotLease{
+			LeaseID:        uuid.NewString(),
+			LeaseKey:       leaseKey,
+			ProcessID:      outcome.process.ProcessID,
+			AppID:          outcome.process.AppID,
+			OwnerActorType: ownerType,
+			OwnerActorID:   ownerID,
+			RunID:          req.RunID,
+			NodeAddr:       req.NodeAddr,
+			MilliCPU:       milliCPU,
+			MemoryBytes:    memoryBytes,
+			DeviceIDs:      cloneStrings(outcome.deviceIDs),
+			AcquiredAt:     now,
 		}
-		return &ClaimSlotResp{
-			Granted: false,
-			Reason:  reason,
-		}, nil
+		selected := outcome.process
+		selected.ActiveSlots++
+		state.Processes[selected.ProcessID] = selected
+		state.Leases[lease.LeaseID] = lease
+		state.LeaseKeys[lease.LeaseKey] = lease.LeaseID
+		removePendingClaim(&state, leaseKey)
+		clearDrainFor(&state, leaseKey, "")
+
+		if err := a.saveState(ctx, state); err != nil {
+			return nil, err
+		}
+		return leaseResponse(lease, 0), nil
 	}
 
-	lease := SlotLease{
-		LeaseID:        uuid.NewString(),
-		LeaseKey:       leaseKey,
-		ProcessID:      selected.ProcessID,
-		AppID:          selected.AppID,
-		OwnerActorType: ownerType,
-		OwnerActorID:   ownerID,
-		AcquiredAt:     a.clock(),
+	claim := upsertPendingClaim(&state, req, milliCPU, memoryBytes, now, outcome.rejections)
+	a.ensureDrainReservation(&state, a.drainEligibleClaim(&state), now)
+
+	reason := "queued: no fit (" + outcome.rejections.Summary() + ")"
+	if req.RequireHostSandbox && outcome.rejections.HostDisabled > 0 && !hasHostCapableWorker(state.Processes) {
+		// Keep the operator-facing remedy for the pure capability-miss case; the funnel summary
+		// would otherwise blame capacity that is not the actual blocker.
+		reason = hostSandboxClaimDeniedReason + "; " + outcome.rejections.Summary()
+	} else if _, satisfiable := a.findDrainTarget(&state, claim); !satisfiable {
+		reason = "insufficient cluster capacity: " + reason
 	}
-	selected.ActiveSlots++
-	state.Processes[selected.ProcessID] = selected
-	state.Leases[lease.LeaseID] = lease
-	state.LeaseKeys[lease.LeaseKey] = lease.LeaseID
 
 	if err := a.saveState(ctx, state); err != nil {
 		return nil, err
 	}
 	return &ClaimSlotResp{
-		Granted:   true,
-		LeaseID:   lease.LeaseID,
-		LeaseKey:  lease.LeaseKey,
-		ProcessID: lease.ProcessID,
-		AppID:     lease.AppID,
+		Granted:         false,
+		LeaseKey:        leaseKey,
+		RunID:           req.RunID,
+		NodeAddr:        req.NodeAddr,
+		MilliCPU:        milliCPU,
+		MemoryBytes:     memoryBytes,
+		Pending:         true,
+		RetryAfter:      DefaultClaimRetryInterval,
+		Rejections:      outcome.rejections,
+		PendingQueueLen: len(state.PendingQueue),
+		Reason:          reason,
 	}, nil
+}
+
+// leaseResponse renders a granted claim from its persisted lease.
+func leaseResponse(lease SlotLease, pendingQueueLen int) *ClaimSlotResp {
+	return &ClaimSlotResp{
+		Granted:         true,
+		LeaseID:         lease.LeaseID,
+		LeaseKey:        lease.LeaseKey,
+		ProcessID:       lease.ProcessID,
+		AppID:           lease.AppID,
+		RunID:           lease.RunID,
+		NodeAddr:        lease.NodeAddr,
+		MilliCPU:        lease.MilliCPU,
+		MemoryBytes:     lease.MemoryBytes,
+		DeviceIDs:       cloneStrings(lease.DeviceIDs),
+		PendingQueueLen: pendingQueueLen,
+	}
+}
+
+func hasHostCapableWorker(processes map[string]ProcessRecord) bool {
+	for _, proc := range processes {
+		if proc.Status == StatusHealthy && proc.AllowHostSandbox {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneStrings(in []string) []string {
+	if in == nil {
+		return nil
+	}
+	out := make([]string, len(in))
+	copy(out, in)
+	return out
 }
 
 // ReleaseSlot idempotently releases an active slot lease by LeaseID or LeaseKey.
@@ -455,6 +539,19 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *ReleaseSlot
 		leaseID = state.LeaseKeys[leaseKey]
 	}
 	if leaseID == "" {
+		// A caller may cancel a still-queued claim before it is granted: drop its queue entry
+		// and any head-of-line reservation it owns so it can never wedge the cluster.
+		if leaseKey != "" && pendingClaimExists(&state, leaseKey) {
+			removePendingClaim(&state, leaseKey)
+			clearDrainFor(&state, leaseKey, "")
+			// The cancelled claim may have been the drain-eligible head; hand the reservation to
+			// the next satisfiable claim so capacity is not held for work nobody wants.
+			a.ensureDrainReservation(&state, a.drainEligibleClaim(&state), a.now())
+			if err := a.saveState(ctx, state); err != nil {
+				return nil, err
+			}
+			return &ReleaseSlotResp{Released: true}, nil
+		}
 		return &ReleaseSlotResp{Released: false}, nil
 	}
 	if _, exists := state.Leases[leaseID]; !exists {
@@ -477,6 +574,22 @@ func (a *ProcessRegistryActor) ListProcesses(ctx context.Context, _ *ListProcess
 	if err != nil {
 		return nil, err
 	}
+	state.ensureMaps()
+	now := a.now()
+	// Reconcile restored state: a snapshot loaded from the store may still carry expired or
+	// over-cap DEAD records and stale queue entries, so the observability read must reconcile
+	// them exactly like the sweep does and persist the result.
+	changed := pruneDeadRecords(&state, now)
+	pendingBefore, drainBefore := len(state.PendingQueue), state.ActiveDrain != nil
+	a.prunePendingClaims(&state, now)
+	if len(state.PendingQueue) != pendingBefore || (state.ActiveDrain != nil) != drainBefore {
+		changed = true
+	}
+	if changed {
+		if err := a.saveState(ctx, state); err != nil {
+			return nil, err
+		}
+	}
 
 	procs := make([]ProcessRecord, 0, len(state.Processes))
 	for _, p := range state.Processes {
@@ -496,9 +609,19 @@ func (a *ProcessRegistryActor) ListProcesses(ctx context.Context, _ *ListProcess
 		return leases[i].LeaseID < leases[j].LeaseID
 	})
 
+	pending := clonePendingQueue(state.PendingQueue)
+	sort.SliceStable(pending, func(i, j int) bool {
+		if !pending[i].RequestedAt.Equal(pending[j].RequestedAt) {
+			return pending[i].RequestedAt.Before(pending[j].RequestedAt)
+		}
+		return pending[i].LeaseKey < pending[j].LeaseKey
+	})
+
 	return &ListProcessesResp{
-		Processes: procs,
-		Leases:    leases,
+		Processes:    procs,
+		Leases:       leases,
+		PendingQueue: pending,
+		ActiveDrain:  cloneDrainReservation(state.ActiveDrain),
 	}, nil
 }
 
@@ -526,13 +649,20 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 	state.ensureMaps()
 
 	now := a.clock()
-	changed := false
+	// Prune BEFORE status marking so a record that becomes DEAD in this same sweep can never be
+	// evicted by the retention pass it just triggered. The result seeds the dirty flag: a
+	// prune-only sweep (nothing to probe, no transition) must still be persisted, otherwise the
+	// eviction is silently discarded on the next load.
+	changed := pruneDeadRecords(&state, now)
 	targets := make([]probeTarget, 0)
 
 	for pid, proc := range state.Processes {
 		if proc.Status == StatusHealthy && now.Sub(proc.LastHeartbeatAt) >= a.suspectTimeout {
 			proc.Status = StatusSuspect
 			state.Processes[pid] = proc
+			// A reservation is only justified while its target is HEALTHY: clear it on every
+			// transition that leaves HEALTHY so a later probe recovery cannot revive a stale drain.
+			clearDrainFor(&state, "", pid)
 			changed = true
 		}
 		if proc.Status == StatusSuspect {
@@ -542,6 +672,13 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 				snapshotHeartbeated: proc.LastHeartbeatAt,
 			})
 		}
+	}
+
+	// The sweep is the authoritative expiry tick for queue entries and their reservation.
+	pendingBefore, drainBefore := len(state.PendingQueue), state.ActiveDrain != nil
+	a.prunePendingClaims(&state, now)
+	if len(state.PendingQueue) != pendingBefore || (state.ActiveDrain != nil) != drainBefore {
+		changed = true
 	}
 	if changed {
 		_ = a.saveState(ctx, state)
@@ -617,7 +754,10 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 		if proc.ConsecutiveFailures >= a.deadThreshold {
 			proc.Status = StatusDead
 			proc.ActiveSlots = 0
+			deadAt := probeTime
+			proc.DeadAt = &deadAt
 			state.Processes[proc.ProcessID] = proc
+			clearDrainFor(&state, "", proc.ProcessID)
 
 			reason := fmt.Sprintf("probe threshold exceeded (%d): %s", a.deadThreshold, out.err.Error())
 			purged := purgeProcessLeasesLocked(&state, proc.ProcessID)
@@ -654,57 +794,9 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 	}
 }
 
-// claimFilter carries the capability constraints a slot claim must satisfy. It is a struct
-// rather than positional parameters so a new constraint never silently shifts an existing one.
-type claimFilter struct {
-	requiredArch       string
-	requireHostSandbox bool
-}
-
 // hostSandboxClaimDeniedReason is the retry reason reported when a host-sandbox claim finds no
 // capability-advertising worker. It names the operator remedy instead of blaming capacity.
 const hostSandboxClaimDeniedReason = "no healthy worker allows host sandbox execution (requires --allow-host-sandbox)"
-
-func selectLeastLoadedWorker(processes map[string]ProcessRecord, filter claimFilter) (ProcessRecord, bool) {
-	var (
-		best  ProcessRecord
-		found bool
-	)
-	for _, proc := range processes {
-		if proc.Status != StatusHealthy {
-			continue
-		}
-		if proc.MaxConcurrency <= 0 || proc.ActiveSlots >= proc.MaxConcurrency {
-			continue
-		}
-		if filter.requireHostSandbox && !proc.AllowHostSandbox {
-			continue
-		}
-		if filter.requiredArch != "" && !strings.EqualFold(strings.TrimSpace(proc.Arch), filter.requiredArch) {
-			continue
-		}
-		if !found || isBetterWorker(proc, best) {
-			best = proc
-			found = true
-		}
-	}
-	return best, found
-}
-
-func isBetterWorker(candidate, current ProcessRecord) bool {
-	// Compare utilization ratios candidate.ActiveSlots/candidate.MaxConcurrency < current.ActiveSlots/current.MaxConcurrency
-	lhs := int64(candidate.ActiveSlots) * int64(current.MaxConcurrency)
-	rhs := int64(current.ActiveSlots) * int64(candidate.MaxConcurrency)
-	if lhs != rhs {
-		return lhs < rhs
-	}
-	remCand := candidate.MaxConcurrency - candidate.ActiveSlots
-	remCurr := current.MaxConcurrency - current.ActiveSlots
-	if remCand != remCurr {
-		return remCand > remCurr
-	}
-	return candidate.ProcessID < current.ProcessID
-}
 
 func (a *ProcessRegistryActor) removeLeaseLocked(state *persistedRegistryState, leaseID string) {
 	lease, ok := state.Leases[leaseID]

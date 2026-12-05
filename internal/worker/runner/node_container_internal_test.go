@@ -66,3 +66,29 @@ func TestShortNodePluginSocketDirBridgesLongEpochPaths(t *testing.T) {
 	require.NoError(t, conn.Close())
 	require.NoError(t, <-accepted)
 }
+
+// TestNodeContainerSpecForCarriesAssignedDevices pins the slice 066 device handoff: the node
+// container is created with exactly the device IDs the registry granted for this lease, so the
+// runtime never widens a workload to the host's full device set.
+func TestNodeContainerSpecForCarriesAssignedDevices(t *testing.T) {
+	t.Parallel()
+
+	spec := nodeContainerSpecFor(nodeContainerStartParams{
+		Req: NodeExecutionRequest{
+			AllocatedDevices: []string{"GPU-1", "GPU-3"},
+		},
+		HostOS: "linux",
+	}, "/harness/work", "/harness/qc", "/sock", false)
+
+	require.Equal(t, []string{"GPU-1", "GPU-3"}, spec.AllocatedDevices)
+
+	// The assignment must be a defensive copy: later mutation of the request cannot leak a
+	// different device set into the started container.
+	req := NodeExecutionRequest{AllocatedDevices: []string{"GPU-1"}}
+	bare := nodeContainerSpecFor(nodeContainerStartParams{Req: req, HostOS: "linux"}, "/h/w", "/h/q", "/s", false)
+	req.AllocatedDevices[0] = "GPU-9"
+	require.Equal(t, []string{"GPU-1"}, bare.AllocatedDevices)
+
+	cpuOnly := nodeContainerSpecFor(nodeContainerStartParams{Req: NodeExecutionRequest{}, HostOS: "linux"}, "/h/w", "/h/q", "/s", false)
+	require.Empty(t, cpuOnly.AllocatedDevices, "a CPU-only lease must not gain devices")
+}

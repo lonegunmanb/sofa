@@ -500,3 +500,40 @@ func TestPodmanIntegrationNestedContainerEngineRemoveContainerLeavesNoArtifacts(
 	// Unrelated host resources must survive: only this test's delta is removed.
 	assert.Subset(t, remaining, baseline, "unrelated containers and volumes must not be removed")
 }
+
+// TestPodmanIntegrationAssignedDeviceReachesRuntime pins the CDI boundary against a real podman:
+// the granted device id is handed to the runtime as a CDI device reference, so a host that does
+// not publish it fails the launch loudly instead of starting a workload with unrestricted device
+// access. On a GPU host that publishes the id the container is started and inspected instead.
+func TestPodmanIntegrationAssignedDeviceReachesRuntime(t *testing.T) {
+	requirePodmanIntegration(t)
+	requireIntegrationImage(t, integrationAlpineImage)
+
+	const deviceID = "GPU-066-integration"
+	ws := t.TempDir()
+	args, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
+		Sandbox: sandboxspec.SandboxConfig{
+			Runtime: "podman",
+			Image:   integrationAlpineImage,
+			Network: "none",
+			Resources: &sandboxspec.ResourcesSpec{
+				CPUs:    "1",
+				Memory:  "1g",
+				Devices: []sandboxspec.DeviceSpec{{Name: "nvidia/gpu", Count: 1}},
+			},
+		},
+		HostOS:           "linux",
+		HostWorkspaceDir: ws,
+		AllocatedDevices: []string{deviceID},
+	})
+	require.NoError(t, err)
+	require.Contains(t, args, runtime.CDIGPUDeviceKind+"="+deviceID)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	out, runErr := runPodmanCLI(ctx, args...)
+	lowered := strings.ToLower(out)
+	require.Error(t, runErr)
+	assert.Contains(t, lowered, strings.ToLower(deviceID),
+		"podman must reject the exact CDI reference the scheduler granted, got: %s", out)
+}

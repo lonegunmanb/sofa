@@ -34,6 +34,13 @@ func (l *HostSessionLauncher) baseEnv() []string {
 	return sandboxruntime.SanitizeHostBaseEnv(os.Environ())
 }
 
+// hostHarnessEnv resolves the environment of the host harness subprocess: the launcher's base
+// environment with accelerator visibility pinned to the lease's assignment (slice 065 §3.2). The
+// pins replace inherited values so a host workload can never observe a device it was not granted.
+func hostHarnessEnv(baseEnv []string, allocated []string) ([]string, error) {
+	return sandboxruntime.ApplyHostDeviceVisibility(baseEnv, allocated)
+}
+
 // Launch prepares the harness plugin for the host platform, compiles go_tools natively, and starts
 // the plugin subprocess rooted at the phase workspace directory.
 func (l *HostSessionLauncher) Launch(ctx context.Context, req SessionLaunchRequest) (SessionHandle, error) {
@@ -83,10 +90,17 @@ func (l *HostSessionLauncher) Launch(ctx context.Context, req SessionLaunchReque
 	if timeout <= 0 {
 		timeout = defaultHostStartTimeout
 	}
+	// The host harness subprocess inherits the base environment, so accelerator visibility has to
+	// be pinned here: an unassigned lease must not see the node's physical GPUs and an assigned
+	// lease must see exactly the granted IDs (never the inherited full device set).
+	baseEnv, err := hostHarnessEnv(l.baseEnv(), req.MountLayout.AllocatedDevices)
+	if err != nil {
+		return nil, fmt.Errorf("host harness %q device visibility: %w", req.Harness.Name, err)
+	}
 	opener, err := harnessruntime.NewHostSubprocessOpener(
 		prepared.HostPath,
 		req.MountLayout.HostWorkspaceDir,
-		l.baseEnv(),
+		baseEnv,
 		harnessruntime.OpenerOptions{
 			Logger:       req.PluginLogger,
 			SyncStderr:   req.PluginStderr,

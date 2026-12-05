@@ -4242,3 +4242,62 @@ func TestExecuteMergeCandidateStrategyPassthrough(t *testing.T) {
 		})
 	}
 }
+
+// TestMergeCandidateForwardsAssignedDevicesToGatekeepers pins the merge half of the slice 066
+// device handoff: gatekeeper containers created for a merge ticket receive exactly the device IDs
+// the registry granted for that ticket's lease.
+func TestMergeCandidateForwardsAssignedDevicesToGatekeepers(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	repoURL := "https://github.com/acme/repo.git"
+
+	ledger := git.NewLedger(git.SourceRef{URL: repoURL, Branch: "main"})
+	fakeGit := newFakeGitAdapter(shaBase)
+	fakeGit.rebaseOutcomes = []git.RebaseOutcome{{
+		TargetSHA:  shaBase,
+		RebasedSHA: shaRebase,
+	}}
+	gkEngine := &mockSandboxEngine{failures: []*sandboxruntime.GatekeeperFailure{nil}}
+
+	res, err := runner.ExecuteMergeCandidate(ctx, runner.MergeCandidateRequest{
+		RunID:            "run-gpu",
+		MergeNodeAddr:    "merge.int",
+		Epoch:            1,
+		RepoURL:          repoURL,
+		BasedSource:      "main",
+		CandidateBranch:  "sofa/work/run-gpu/w1",
+		Sandbox:          testSandboxes()["sandbox.qc"],
+		Gatekeepers:      []workerspec.GatekeeperConfig{{Name: "reg", Command: []string{"true"}, WorkingDir: ".", Timeout: "1m"}},
+		GitAdapter:       fakeGit,
+		Ledger:           ledger,
+		SandboxEngine:    gkEngine,
+		AllocatedDevices: []string{"GPU-1", "GPU-3"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, runner.MergeStatusSucceeded, res.Status)
+
+	require.Len(t, gkEngine.calls, 1, "the merge gatekeeper must run once")
+	require.Equal(t, []string{"GPU-1", "GPU-3"}, gkEngine.calls[0].AllocatedDevices,
+		"the gatekeeper container must receive exactly the granted device IDs")
+
+	// A ticket without a grant must not gain device access.
+	plainGit := newFakeGitAdapter(shaBase)
+	plainGit.rebaseOutcomes = []git.RebaseOutcome{{TargetSHA: shaBase, RebasedSHA: shaRebase}}
+	plainEngine := &mockSandboxEngine{failures: []*sandboxruntime.GatekeeperFailure{nil}}
+	_, err = runner.ExecuteMergeCandidate(ctx, runner.MergeCandidateRequest{
+		RunID:           "run-cpu",
+		MergeNodeAddr:   "merge.int",
+		Epoch:           1,
+		RepoURL:         repoURL,
+		BasedSource:     "main",
+		CandidateBranch: "sofa/work/run-cpu/w1",
+		Sandbox:         testSandboxes()["sandbox.qc"],
+		Gatekeepers:     []workerspec.GatekeeperConfig{{Name: "reg", Command: []string{"true"}, WorkingDir: ".", Timeout: "1m"}},
+		GitAdapter:      plainGit,
+		Ledger:          git.NewLedger(git.SourceRef{URL: repoURL, Branch: "main"}),
+		SandboxEngine:   plainEngine,
+	})
+	require.NoError(t, err)
+	require.Len(t, plainEngine.calls, 1)
+	require.Empty(t, plainEngine.calls[0].AllocatedDevices)
+}

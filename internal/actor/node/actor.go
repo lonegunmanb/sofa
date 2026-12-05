@@ -45,15 +45,18 @@ type registeredBranchEntry struct {
 }
 
 type persistedNodeState struct {
-	RunID                        string                           `json:"run_id,omitempty"`
-	NodeAddr                     string                           `json:"node_addr,omitempty"`
-	CurrentEpoch                 uint64                           `json:"current_epoch"`
-	Status                       NodeStatus                       `json:"status"`
-	ManualPaused                 bool                             `json:"manual_paused,omitempty"`
-	LeaseID                      string                           `json:"lease_id,omitempty"`
-	LeaseKey                     string                           `json:"lease_key,omitempty"`
-	WorkerProcessID              string                           `json:"worker_process_id,omitempty"`
-	WorkerAppID                  string                           `json:"worker_app_id,omitempty"`
+	RunID           string     `json:"run_id,omitempty"`
+	NodeAddr        string     `json:"node_addr,omitempty"`
+	CurrentEpoch    uint64     `json:"current_epoch"`
+	Status          NodeStatus `json:"status"`
+	ManualPaused    bool       `json:"manual_paused,omitempty"`
+	LeaseID         string     `json:"lease_id,omitempty"`
+	LeaseKey        string     `json:"lease_key,omitempty"`
+	WorkerProcessID string     `json:"worker_process_id,omitempty"`
+	WorkerAppID     string     `json:"worker_app_id,omitempty"`
+	// AllocatedDevices records the device IDs the registry scheduler granted for the active
+	// lease, so the dispatch payload and post-mortem state agree on what was assigned.
+	AllocatedDevices             []string                         `json:"allocated_devices,omitempty"`
 	Dispatch                     *DispatchSpec                    `json:"dispatch,omitempty"`
 	NextCheckpointSeq            uint64                           `json:"next_checkpoint_seq"`
 	Checkpoints                  []checkpoint.CheckpointRecord    `json:"checkpoints,omitempty"`
@@ -71,6 +74,9 @@ type persistedNodeState struct {
 	Conversation                 []session.ConversationEntry      `json:"conversation,omitempty"`
 	PendingUnrepliedHumanCount   int                              `json:"pending_unreplied_human_count,omitempty"`
 	ReusedFrom                   *ReusedNodeOrigin                `json:"reused_from,omitempty"`
+	// PendingReleaseKeys keeps registry claim keys whose release kept failing, so a cancelled
+	// queued node is retried on the next sweep instead of silently holding capacity to TTL.
+	PendingReleaseKeys []string `json:"pending_release_keys,omitempty"`
 }
 
 func defaultNodeState(actorID string) persistedNodeState {
@@ -423,6 +429,13 @@ func (a *NodeActor) ReminderCall(reminderName string, _ []byte, _ string, _ stri
 		a.flushPendingNodeEventAcks(ctx)
 		return
 	}
+	// The retained-release sweep runs before the slot reminder guard and before every paused/
+	// non-queued hold below: it must work for a node that cancelled its attempt and will never
+	// schedule another one, which is exactly when no other code path would retry the release.
+	if reminderName == DefaultClaimReleaseRetryReminderName {
+		a.sweepPendingReleases(ctx)
+		return
+	}
 	if reminderName != "" && reminderName != a.reminderName {
 		return
 	}
@@ -600,6 +613,12 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 		// planned pause: let RUNNING node finish its current execution, halt queued or pending work.
 		if state.Status == StatusQueuedSlot || state.Status == StatusPending {
 			stopReminder = state.Status == StatusQueuedSlot
+			if state.LeaseID == "" && state.LeaseKey != "" {
+				// A queued attempt owns a registry pending claim, not a lease: cancel the claim so
+				// a paused node cannot keep a head-of-line reservation alive.
+				releaseKey = state.LeaseKey
+				state.LeaseKey = ""
+			}
 			state.Status = StatusPaused
 		}
 	}
@@ -627,11 +646,8 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 	if needAbort && dispatcher != nil {
 		_, _ = dispatcher.AbortNode(ctx, abortAppID, abortReq)
 	}
-	if (releaseLease != "" || releaseKey != "") && slotMgr != nil {
-		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{
-			LeaseID:  releaseLease,
-			LeaseKey: releaseKey,
-		})
+	if releaseLease != "" || releaseKey != "" {
+		a.releaseSlotClaim(ctx, slotMgr, releaseLease, releaseKey)
 	}
 	if notifyEvent != nil {
 		a.deliverPendingNodeEvents(ctx)
@@ -782,11 +798,8 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	if needAbort && dispatcher != nil {
 		_, _ = dispatcher.AbortNode(ctx, abortAppID, abortReq)
 	}
-	if (releaseLease != "" || releaseKey != "") && slotMgr != nil {
-		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{
-			LeaseID:  releaseLease,
-			LeaseKey: releaseKey,
-		})
+	if releaseLease != "" || releaseKey != "" {
+		a.releaseSlotClaim(ctx, slotMgr, releaseLease, releaseKey)
 	}
 
 	return resp, nil
@@ -998,11 +1011,8 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	if needAbort && dispatcher != nil {
 		_, _ = dispatcher.AbortNode(ctx, abortAppID, abortReq)
 	}
-	if (releaseLease != "" || releaseKey != "") && slotMgr != nil {
-		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{
-			LeaseID:  releaseLease,
-			LeaseKey: releaseKey,
-		})
+	if releaseLease != "" || releaseKey != "" {
+		a.releaseSlotClaim(ctx, slotMgr, releaseLease, releaseKey)
 	}
 
 	return resp, nil
@@ -1135,11 +1145,8 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 	if remSched != nil && actorID != "" {
 		_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, remName)
 	}
-	if (releaseLease != "" || releaseKey != "") && slotMgr != nil {
-		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{
-			LeaseID:  releaseLease,
-			LeaseKey: releaseKey,
-		})
+	if releaseLease != "" || releaseKey != "" {
+		a.releaseSlotClaim(ctx, slotMgr, releaseLease, releaseKey)
 	}
 	a.deliverPendingNodeEvents(ctx)
 	return resp, nil
@@ -2208,6 +2215,10 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 	remName := a.reminderName
 	a.mu.Unlock()
 
+	// Retry claim releases that a previous cancellation could not confirm, so a transient registry
+	// failure delays a cancelled claim's release by one sweep instead of until the pending TTL.
+	a.flushPendingReleases(ctx, slotMgr)
+
 	// Step 1: Resolve minimal managed env + Git credentials outside actor mutex.
 	keys := collectRequiredKeys(spec)
 	var resolvedEnv map[string]string
@@ -2248,12 +2259,20 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		// meaningless: the worker's own GOOS/GOARCH is what serves it.
 		requiredArch = ""
 	}
+	demand := sandboxResourceDemand(spec.Sandboxes, spec.Worker)
 	claimResp, claimErr := slotMgr.ClaimSlot(ctx, &registry.ClaimSlotReq{
 		LeaseKey:           leaseKey,
 		OwnerActorType:     ActorType,
 		OwnerActorID:       actorID,
 		RequiredArch:       requiredArch,
 		RequireHostSandbox: requireHostSandbox,
+		RunID:              runID,
+		NodeAddr:           nodeAddr,
+		MilliCPU:           demand.MilliCPU,
+		MemoryBytes:        demand.MemoryBytes,
+		RequestedDevices:   demand.Devices,
+		Constraints:        demand.Constraints,
+		Affinities:         demand.Affinities,
 	})
 	if claimErr != nil || claimResp == nil || !claimResp.Granted {
 		reason := "no healthy worker with available capacity"
@@ -2262,7 +2281,10 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		} else if claimResp != nil && claimResp.Reason != "" {
 			reason = claimResp.Reason
 		}
-		return a.enterQueuedSlot(ctx, expectedEpoch, reason, remSched, notifyRun, actorID, remName, retryInterval)
+		if claimResp != nil && claimResp.Pending && claimResp.RetryAfter > 0 {
+			retryInterval = clampSlotRetry(claimResp.RetryAfter)
+		}
+		return a.enterQueuedSlot(ctx, expectedEpoch, reason, leaseKey, slotMgr, remSched, notifyRun, actorID, remName, retryInterval)
 	}
 
 	// Step 3: Commit RUNNING + lease info BEFORE calling StartNode so concurrent Outcome callbacks match.
@@ -2289,6 +2311,7 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 	state.LeaseKey = claimResp.LeaseKey
 	state.WorkerProcessID = claimResp.ProcessID
 	state.WorkerAppID = claimResp.AppID
+	state.AllocatedDevices = slices.Clone(claimResp.DeviceIDs)
 	state.LastError = ""
 	if notifyRun {
 		upsertPendingEventAck(&state, NodeEventNotification{
@@ -2320,7 +2343,7 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		}
 		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
 		_, _ = slotMgr.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: claimResp.ProcessID, Reason: errMsg})
-		return a.enterQueuedSlot(ctx, expectedEpoch, errMsg, remSched, notifyRun, actorID, remName, retryInterval)
+		return a.enterQueuedSlot(ctx, expectedEpoch, errMsg, leaseKey, slotMgr, remSched, notifyRun, actorID, remName, retryInterval)
 	}
 
 	if remSched != nil && actorID != "" {
@@ -2344,6 +2367,8 @@ func (a *NodeActor) enterQueuedSlot(
 	ctx context.Context,
 	expectedEpoch uint64,
 	reason string,
+	pendingKey string,
+	slotMgr SlotManager,
 	remSched ReminderScheduler,
 	notifyRun bool,
 	actorID, remName string,
@@ -2355,16 +2380,25 @@ func (a *NodeActor) enterQueuedSlot(
 		a.mu.Unlock()
 		return nil, err
 	}
-	if state.CurrentEpoch != expectedEpoch || state.ManualPaused || isTerminalStatus(state.Status) {
+	if state.CurrentEpoch != expectedEpoch || state.ManualPaused || isTerminalStatus(state.Status) ||
+		state.Status == StatusPaused {
+		// The attempt was cancelled, fenced by a newer epoch, or already finished while ClaimSlot
+		// was in flight, so the pending claim this call just created has no owner left. Release it
+		// rather than walk away from it (FR-019), and never resurrect QUEUED_SLOT over a pause.
 		resp := &StartOrResumeResp{
 			Accepted: false,
 			Epoch:    state.CurrentEpoch,
 			Status:   state.Status,
 		}
 		a.mu.Unlock()
+		a.releaseSlotClaim(ctx, slotMgr, "", pendingKey)
 		return resp, nil
 	}
+	// Keep the pending claim key (never the lease ID: the claim was NOT granted) so pausing,
+	// resetting, or reworking the node can cancel the queued claim instead of leaving it to
+	// deny other work until the pending TTL expires.
 	clearLeaseLocked(&state)
+	state.LeaseKey = pendingKey
 	state.Status = StatusQueuedSlot
 	state.LastError = reason
 	if notifyRun {
@@ -2503,6 +2537,33 @@ func dispatchRequiresHostSandbox(catalog map[string]sandboxspec.SandboxConfig, w
 		return false
 	}
 	return strings.TrimSpace(cfg.Runtime) == sandboxspec.HostRuntime
+}
+
+// sandboxResourceDemand resolves the selected sandbox's scheduler demand through the shared
+// sandbox-spec mapper, so the node and merge dispatch surfaces can never drift.
+func sandboxResourceDemand(catalog map[string]sandboxspec.SandboxConfig, worker workerspec.Config) sandboxspec.SchedulerDemand {
+	addr := workerspec.BlockAddress(worker.Sandbox)
+	if addr == "" {
+		return sandboxspec.DefaultSchedulerDemand()
+	}
+	cfg, ok := catalog[addr]
+	if !ok {
+		return sandboxspec.DefaultSchedulerDemand()
+	}
+	return sandboxspec.SchedulerDemandFor(cfg)
+}
+
+// clampSlotRetry keeps registry-advised backoff inside [1s, DefaultClaimRetryInterval] so a
+// queued node neither busy-spins nor retries at (or after) the pending TTL, which would race the
+// registry expiry and lose its FIFO position and drain reservation.
+func clampSlotRetry(d time.Duration) time.Duration {
+	if d < time.Second {
+		return time.Second
+	}
+	if d > registry.DefaultClaimRetryInterval {
+		return registry.DefaultClaimRetryInterval
+	}
+	return d
 }
 
 func mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string, req *StartOrResumeReq) *DispatchSpec {
@@ -2690,6 +2751,7 @@ func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *regist
 		ProcessID:             claim.ProcessID,
 		LeaseID:               claim.LeaseID,
 		LeaseKey:              claim.LeaseKey,
+		AllocatedDevices:      slices.Clone(claim.DeviceIDs),
 		RunID:                 spec.RunID,
 		NodeAddr:              spec.NodeAddr,
 		Epoch:                 epoch,
@@ -3006,11 +3068,164 @@ func confirmAwaitingInterjectionsLocked(state *persistedNodeState, now time.Time
 	}
 }
 
+// releaseSlotClaim releases one registry claim, retrying transient failures. A cancelled or
+// paused node whose claim outlives the cancellation would keep denying capacity until the pending
+// TTL (FR-019), so a release that keeps failing is retained in actor state and retried on the next
+// scheduling sweep instead of being dropped together with its error.
+func (a *NodeActor) releaseSlotClaim(ctx context.Context, slotMgr SlotManager, leaseID, leaseKey string) bool {
+	if leaseID == "" && leaseKey == "" {
+		return true
+	}
+	if slotMgr == nil {
+		a.retainPendingRelease(ctx, leaseKey)
+		return false
+	}
+	var err error
+	for attempt := 0; attempt < releaseClaimAttempts; attempt++ {
+		_, err = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: leaseID, LeaseKey: leaseKey})
+		if err == nil {
+			a.clearPendingRelease(ctx, leaseKey)
+			return true
+		}
+	}
+	a.retainPendingRelease(ctx, leaseKey)
+	return false
+}
+
+// retainPendingRelease records a claim key whose release still failed so a later sweep retries it.
+func (a *NodeActor) retainPendingRelease(ctx context.Context, leaseKey string) {
+	if leaseKey == "" {
+		return
+	}
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return
+	}
+	for _, existing := range state.PendingReleaseKeys {
+		if existing == leaseKey {
+			a.mu.Unlock()
+			a.scheduleClaimReleaseRetry(ctx)
+			return
+		}
+	}
+	state.PendingReleaseKeys = append(state.PendingReleaseKeys, leaseKey)
+	_ = a.saveStateLocked(ctx, state)
+	a.mu.Unlock()
+	a.scheduleClaimReleaseRetry(ctx)
+}
+
+// scheduleClaimReleaseRetry arms the retained-release sweep. It is registered from the release
+// path rather than the slot path so a cancelled node that stays paused - and therefore keeps no
+// slot reminder - still hands its claim back well inside the pending-claim TTL (FR-019).
+func (a *NodeActor) scheduleClaimReleaseRetry(ctx context.Context) {
+	a.mu.Lock()
+	remSched := a.reminderScheduler
+	actorID := a.effectiveActorID()
+	a.mu.Unlock()
+	if remSched == nil || actorID == "" {
+		return
+	}
+	_ = remSched.RegisterSlotRetryReminder(
+		ctx,
+		ActorType,
+		actorID,
+		DefaultClaimReleaseRetryReminderName,
+		claimReleaseRetryInterval,
+		claimReleaseRetryInterval,
+	)
+}
+
+// sweepPendingReleases retries the retained claim releases and disarms the sweep reminder once
+// every key is confirmed gone, so an idle cancelled node does not keep ticking forever.
+func (a *NodeActor) sweepPendingReleases(ctx context.Context) {
+	a.mu.Lock()
+	slotMgr := a.slotManager
+	a.mu.Unlock()
+	a.flushPendingReleases(ctx, slotMgr)
+
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	drained := err == nil && len(state.PendingReleaseKeys) == 0
+	remSched := a.reminderScheduler
+	actorID := a.effectiveActorID()
+	a.mu.Unlock()
+	if !drained || remSched == nil || actorID == "" {
+		return
+	}
+	_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, DefaultClaimReleaseRetryReminderName)
+}
+
+// clearPendingRelease drops a retained key once its claim is confirmed gone.
+func (a *NodeActor) clearPendingRelease(ctx context.Context, leaseKey string) {
+	if leaseKey == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return
+	}
+	kept := state.PendingReleaseKeys[:0]
+	removed := false
+	for _, existing := range state.PendingReleaseKeys {
+		if existing == leaseKey {
+			removed = true
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	if !removed {
+		return
+	}
+	state.PendingReleaseKeys = kept
+	_ = a.saveStateLocked(ctx, state)
+}
+
+// flushPendingReleases retries retained claim releases and keeps only the keys the registry still
+// rejects. Every slot path calls it first, so a transient registry failure can only delay a
+// cancelled claim's release by one sweep instead of handing capacity back only when the pending
+// TTL expires.
+func (a *NodeActor) flushPendingReleases(ctx context.Context, slotMgr SlotManager) {
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	keys := append([]string(nil), state.PendingReleaseKeys...)
+	a.mu.Unlock()
+	if err != nil || len(keys) == 0 {
+		return
+	}
+	remaining := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if slotMgr == nil {
+			remaining = append(remaining, key)
+			continue
+		}
+		var releaseErr error
+		for attempt := 0; attempt < releaseClaimAttempts; attempt++ {
+			if _, releaseErr = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseKey: key}); releaseErr == nil {
+				break
+			}
+		}
+		if releaseErr != nil {
+			remaining = append(remaining, key)
+		}
+	}
+	a.mu.Lock()
+	if latest, loadErr := a.loadStateLocked(ctx); loadErr == nil {
+		latest.PendingReleaseKeys = remaining
+		_ = a.saveStateLocked(ctx, latest)
+	}
+	a.mu.Unlock()
+}
+
 func clearLeaseLocked(state *persistedNodeState) {
 	state.LeaseID = ""
 	state.LeaseKey = ""
 	state.WorkerProcessID = ""
 	state.WorkerAppID = ""
+	state.AllocatedDevices = nil
 }
 
 func isTerminalStatus(st NodeStatus) bool {

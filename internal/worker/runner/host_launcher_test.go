@@ -358,3 +358,27 @@ func TestContainerSessionLauncherExecsIntoSharedNodeContainer(t *testing.T) {
 	assert.Same(t, logger, observedOpts.Logger)
 	assert.Equal(t, 5*time.Second, observedOpts.StartTimeout)
 }
+
+// TestHostHarnessEnvPinsAllocatedDevices pins QC-009/QC-018 on the host launch path: the harness
+// subprocess environment is the launcher's base environment with accelerator visibility replaced
+// by the lease's assignment, so a host workload can never observe a GPU it was not granted.
+func TestHostHarnessEnvPinsAllocatedDevices(t *testing.T) {
+	t.Parallel()
+
+	inherited := []string{
+		"PATH=/usr/bin",
+		"CUDA_VISIBLE_DEVICES=0,1,2,3",
+		"NVIDIA_VISIBLE_DEVICES=all",
+	}
+
+	assigned, err := hostHarnessEnv(inherited, []string{"GPU-111"})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"PATH=/usr/bin", "NVIDIA_VISIBLE_DEVICES=all", "CUDA_VISIBLE_DEVICES=GPU-111"}, assigned)
+
+	cpuOnly, err := hostHarnessEnv(inherited, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=", "NVIDIA_VISIBLE_DEVICES=none"}, cpuOnly)
+
+	_, err = hostHarnessEnv(inherited, []string{"GPU-111 --privileged"})
+	require.Error(t, err, "a malformed grant must refuse the launch instead of degrading visibility")
+}

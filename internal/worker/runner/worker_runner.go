@@ -707,6 +707,7 @@ workQCLoop:
 			ReadOnlyArtifacts: false,
 			ToolsDir:          workToolsDir,
 			SessionStoreDir:   workStoreDir,
+			AllocatedDevices:  slices.Clone(req.AllocatedDevices),
 		}
 
 		workWorkingDir := sandboxruntime.DefaultContainerWorkingDir
@@ -938,6 +939,7 @@ workQCLoop:
 					// In container mode the gatekeepers exec into the epoch container instead of
 					// starting short-lived containers, so they observe the same toolchain state as Work.
 					ExistingContainerName: nodeContainerName(nodeContainer),
+					AllocatedDevices:      slices.Clone(req.AllocatedDevices),
 				}, []workerspec.GatekeeperConfig{gatekeeper})
 				if nodeContainer != nil {
 					r.reapNodeContainerProcesses(req)
@@ -2001,6 +2003,7 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		// QC sidecars are always clean: the per-node work image store must never be mounted into a
 		// session that produces a verdict, so rework-round container image state cannot leak into QC.
 		NestingStorageVolume: "",
+		AllocatedDevices:     slices.Clone(req.AllocatedDevices),
 	}
 
 	qcSink, _ := newRoundPluginLogSink(req, "qc", p.Round)
