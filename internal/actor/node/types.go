@@ -635,6 +635,9 @@ type GetNodeStateResp struct {
 	LastError                  string                        `json:"last_error,omitempty"`
 	WorkerSession              *SessionConfigSummary         `json:"worker_session,omitempty"`
 	QCSession                  *SessionConfigSummary         `json:"qc_session,omitempty"`
+	// WorkerConfig is the sanitized effective configuration projection. It is nil until the node
+	// has been dispatched (see slice 113).
+	WorkerConfig *WorkerConfigSummary `json:"worker_config,omitempty"`
 	Checkpoints                []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
 	PendingInterjections       []session.HumanInterjection   `json:"pending_interjections,omitempty"`
 	InterjectionLog            []InterjectionRecord          `json:"interjection_log,omitempty"`

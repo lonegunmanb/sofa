@@ -1792,6 +1792,7 @@ func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeS
 	ckpts := cloneCheckpointRecords(state.Checkpoints)
 	sort.Slice(ckpts, func(i, j int) bool { return ckpts[i].Seq > ckpts[j].Seq })
 	workerSession, qcSession := sessionSummariesFromDispatch(state.Dispatch)
+	workerConfig := workerConfigSummaryFromDispatch(state.Dispatch)
 
 	return &GetNodeStateResp{
 		RunID:                      state.RunID,
@@ -1806,6 +1807,7 @@ func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeS
 		LastError:                  state.LastError,
 		WorkerSession:              workerSession,
 		QCSession:                  qcSession,
+		WorkerConfig:               workerConfig,
 		Checkpoints:                ckpts,
 		PendingInterjections:       slices.Clone(state.PendingInterjections),
 		InterjectionLog:            cloneInterjectionLog(state.InterjectionLog),
