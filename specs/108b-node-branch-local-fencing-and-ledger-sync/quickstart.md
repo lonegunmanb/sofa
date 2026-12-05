@@ -10,11 +10,11 @@ go test ./internal/actor/run/...  -run 'TestRunActor_DeleteRunCollectsUnsyncedBr
 
 Expected evidence per scenario:
 
-| Scenario | RED (before implementation) | GREEN (after implementation) |
+| Scenario | RED (observed, before implementation) | GREEN (observed, after implementation) |
 | --- | --- | --- |
-| A — local fencing | `registering the protected source branch must be rejected locally: got ok=true error_code=""` | all four assertions pass, `RunNotifier` bomb never fires, `PendingBranchRegs` drained |
-| B — monotonic recovery | `expected a clean merge, got conflict: branch "sofa/ckpt/..." already registered at epoch 1 with base_sha ...` | ledger holds `e1` (base `shaBase`) + `e2` (base `shaCkpt1`), no `e3` |
-| C — DeleteRun collection | `expected the running node's registered checkpoint branch to be deleted, deleted=[...]` | both nodes' `sofa/ckpt` branches appear in `DeletedBranches` |
+| A — local fencing | `branch_local_fence_test.go:221: expected: []git.SourceRef{{URL:"https://example.com/fenced.git", Branch:"main"}} actual: []git.SourceRef(nil) — the protected sources must be persisted into the dispatch spec` | `ok github.com/lonegunmanb/sofa/internal/actor/node 0.012s` — protected source rejected with `PROTECTED_SOURCE_BRANCH`, foreign `work_branch` with `BRANCH_OWNERSHIP_CONFLICT`, both own registrations accepted under the 5 ms turn budget, `RunNotifier` bomb never fired, `PendingBranchRegs` drained, both entries landed in the Run stub ledger |
+| B — monotonic recovery | `branch_sync_test.go:173: map[...] does not contain "sofa/ckpt/run-branch-merge-recover/worker_w1_76242a18/e1" — the interrupted epoch checkpoint must stay in the ledger` | `ok github.com/lonegunmanb/sofa/internal/actor/run 0.021s` — ledger holds `e1` (base `shaBase`) + `e2` (base `shaCkpt1`), no `e3`, replay is a no-op success |
+| C — DeleteRun collection | `branch_sync_test.go:239/240: []string{"sofa/base/run-branch-delete-unsynced/worker_w1_76242a18"} does not contain "sofa/ckpt/run-branch-delete-unsynced/worker_w{1,2}_*/e1"` | `ok github.com/lonegunmanb/sofa/internal/actor/run 0.021s` — both nodes' `sofa/ckpt` branches appear in `DeletedBranches`, `main` is preserved, run blobs are gone |
 
 ## 2. Regression suites
 
@@ -37,3 +37,6 @@ go test ./... -count=1
   behind `!a.asyncBranchOutbox()`.
 - `grep -rn "BRANCH|" internal/actor/node/types.go` — the message-ID template exists exactly once.
 - `grep -rn "PlanCleanup" internal/actor/run/run_actor.go` — `DeleteRun` calls it only in phase 3.
+- `grep -rn "KindCheckpointBranch" internal/actor/run/run_actor.go` — no `ckpt_branch` is
+  pre-registered from the initial `rec.BaseSHA` (only the pre-existing diverge seed validator
+  matches, blueprint §3.2.8).
