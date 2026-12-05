@@ -587,12 +587,16 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	cleanupMgr = false
 	// Ordered, lossless drain: stop new public work, stop local workers, drain async side effects,
 	// then close the internal Dapr callback service and the sidecar.
+	stopRelayBus := func() error {
+		relayBus.Shutdown()
+		return nil
+	}
 	return errors.Join(
 		srv.StopPublic(shutCtx),
 		wd.Stop(shutCtx),
 		taskDispatcher.Shutdown(shutCtx),
 		probeDispatcher.Shutdown(shutCtx),
-		relayBus.Shutdown(),
+		stopRelayBus(),
 		srv.Stop(shutCtx),
 		mgr.Stop(shutCtx),
 	)
@@ -741,13 +745,21 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	cleanupDaprClient = false
 	// Ordered, lossless drain: public port first, then async side effects, then the internal
 	// Dapr callback service, and only then the sidecar connection that feeds it.
+	stopRelayBus := func() error {
+		relayBus.Shutdown()
+		return nil
+	}
+	closeDaprClient := func() error {
+		daprClient.Close()
+		return nil
+	}
 	return errors.Join(
 		srv.StopPublic(shutCtx),
 		taskDispatcher.Shutdown(shutCtx),
 		probeDispatcher.Shutdown(shutCtx),
-		relayBus.Shutdown(),
+		stopRelayBus(),
 		srv.Stop(shutCtx),
-		daprClient.Close(),
+		closeDaprClient(),
 	)
 }
 
@@ -944,7 +956,7 @@ func (d *daprProbeDispatcher) Shutdown(ctx context.Context) error {
 // drainableTaskDispatcher adapts run.TaskDispatcher to a context-bounded shutdown without editing
 // the actor package: it fences new admissions, drains admitted submissions, then joins inner work.
 type drainableTaskDispatcher struct {
-	inner run.TaskDispatcher
+	inner *run.DefaultTaskDispatcher
 
 	mu     sync.RWMutex
 	closed bool
