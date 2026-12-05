@@ -67,4 +67,109 @@ internal/actor/run/run_actor_test.go:3042:3: unknown field RelayPublisher in str
 
 ## Verification evidence
 
-See "Verification evidence" section appended below after the gates run.
+### Commands and results
+
+```text
+$ gofmt -l .
+(no output)
+
+$ go vet ./...
+(no output; exit 0)
+
+$ go test ./internal/actor/run/ -run 'TestRunActor_OnMergeCandidateResultNeverCallsGetMergeState|TestRunActor_AsyncSelfRework|TestRunActor_OnNodeEventProtectsWaitingHuman|TestRunActor_NodeProgressPublishes|TestOperatorActor_RecoverActiveRuns' -count=1
+ok  	github.com/lonegunmanb/sofa/internal/actor/run	0.034s
+```
+
+Focused gate, verbose (all five stories + all subtests):
+
+```text
+--- PASS: TestRunActor_OnMergeCandidateResultNeverCallsGetMergeState (0.01s)
+--- PASS: TestRunActor_AsyncSelfReworkInBothHumanTrapAndPRClosedPersistsGuard (0.00s)
+    --- PASS: .../human_rework_caller
+    --- PASS: .../pr_closed_continue_rework_resets_suffix
+--- PASS: TestRunActor_OnNodeEventProtectsWaitingHumanAndPausedFromLateRunningWhileAllowingTrapPass (0.00s)
+    --- PASS: .../late_running_is_duplicate
+    --- PASS: .../paused_applies
+    --- PASS: .../trap_pass_applies
+--- PASS: TestRunActor_NodeProgressPublishesRunEventOutsideLockWithoutCallingOperatorUpsert (0.01s)
+--- PASS: TestOperatorActor_RecoverActiveRunsDualWakesAsyncRuns (0.00s)
+ok  	github.com/lonegunmanb/sofa/internal/actor/run	0.031s
+```
+
+```text
+$ go test ./internal/actor/run/ -count=1
+ok  	github.com/lonegunmanb/sofa/internal/actor/run	1.046s
+
+$ go test ./internal/actor/run/ -count=1 -race
+ok  	github.com/lonegunmanb/sofa/internal/actor/run	6.030s
+
+$ go test ./... -count=1
+exit=0; 57 packages reported ok; zero FAIL / --- FAIL lines.
+
+$ grep -rn "GetMergeState" internal/actor/run/*.go
+internal/actor/run/types.go:946   (interface method, kept for bomb stubs)
+internal/actor/run/types.go:1389  (daprMergeController adapter, kept for the interface)
+internal/actor/run/types.go:1394  (adapter body)
+```
+
+No production **call site** remains: the only `a.opts.MergeController.GetMergeState` invocation
+(the `Reconcile` completed-ticket enqueue branch) was replaced by
+`strings.TrimSpace(resp.Ticket.LatestTargetSHA)`. The interface method and the Dapr adapter are
+intentionally retained so tests can still inject a `t.Fatal` bomb stub.
+
+### Changed files
+
+Production (3):
+
+- `internal/actor/run/types.go`
+- `internal/actor/run/run_actor.go`
+- `internal/actor/run/operator_actor.go`
+
+Test (1):
+
+- `internal/actor/run/run_actor_test.go`
+
+Spec directory: `specs/110-run-actor-pure-reducers-and-self-rework-fix/`.
+
+Nothing outside the allowlist was touched, and no Git command was run by the agent.
+
+### Documented deviation from the blueprint (D6)
+
+The blueprint's `isSupersededSameEpochProgressEvent` ends with `return rec.AfterChainResolved`.
+That fall-through is unsatisfiable together with the "legacy behaviour stays byte-compatible"
+constraint: `applyAfterChain` latches `AfterChainResolved = true` as soon as the chain is
+*evaluated/materialized* (an empty `after` chain latches it immediately, even while the node is
+still `QUEUED_SLOT`). Returning it therefore marks every live host node as "parked", and a
+legitimate `QUEUED_SLOT -> RUNNING` progress event is swallowed. Measured evidence:
+
+```text
+--- FAIL: TestRunActor_DynamicWorkerQueuedSlotSiblingsHoldSlotsAcrossReconciles
+    expected: "RUNNING"
+    actual  : "QUEUED_SLOT"
+    Messages: unexpected persisted status for dynamic_worker.checks[k1]
+```
+
+The helper now returns `false` after the explicit `Succeeded | Failed | FallbackTriggered |
+WaitingHuman | Paused` status set (all four P0-3 protections intact), with an inline comment
+recording that `AfterChainResolved` is a materialization latch, not a terminality signal.
+
+### Final re-verification after the Step 4 refactor
+
+```text
+$ gofmt -l .
+(no output)
+
+$ go vet ./...
+(no output; exit 0)
+
+$ go test ./internal/actor/run/ -count=1
+ok  	github.com/lonegunmanb/sofa/internal/actor/run	0.958s
+
+$ go test ./... -count=1
+exit=0; 57 packages ok; zero FAIL / --- FAIL lines
+```
+
+Step 4 cleanup applied inside the four allowed files only: the redundant nested
+`if publisher != nil` inside `OperatorActor.RecoverActiveRuns` is gone (the outer branch already
+guarantees a publisher), and `wakeReconcileAsync` relies on `applyDefaults` having normalized
+`RunOptions.ReconcileReminder` to `DefaultReconcileReminderName` instead of re-defaulting it.

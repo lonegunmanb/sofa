@@ -71,3 +71,21 @@ interface and `t.Fatal`s, which keeps the compile-time interface complete while 
 deterministic `ErrInvalidInput`/`ErrInvalidDecision` trap answer would loop forever. Returning
 `{Accepted: false, ErrorCode: ErrCodeInvalidInput}` with `nil` error acknowledges the envelope while
 keeping the card pending. Legacy tests assert the Go error, so this conversion is async-only.
+
+## R9 — `AfterChainResolved` is not a terminality signal (deviation D6)
+
+The blueprint's monotonicity helper closes with `return rec.AfterChainResolved`. That cannot be
+implemented verbatim without breaking legacy behaviour: `applyAfterChain` sets
+`rec.AfterChainResolved = true` at **materialization** time — the empty-chain branch latches it while
+the node is still `QUEUED_SLOT`, and the non-empty branch latches it while every after step is still
+`PENDING`. Treating it as "the host is finished" makes `isSupersededSameEpochProgressEvent` return
+true for any live host, so a legitimate `QUEUED_SLOT -> RUNNING` transition is dropped. Observed
+failure: `TestRunActor_DynamicWorkerQueuedSlotSiblingsHoldSlotsAcrossReconciles` expected `RUNNING`
+but persisted `QUEUED_SLOT`.
+
+Decision: keep the explicit parked/terminal status set (`SUCCEEDED`, `FAILED`,
+`FALLBACK_TRIGGERED`, `WAITING_HUMAN`, `PAUSED`) — which is what P0-3 actually protects — and return
+`false` otherwise, with an inline comment pointing at the materialization semantics. A node parked by
+an after-chain trap is `WAITING_HUMAN` at the node level once the host reports the park, so it is
+still covered; the after-step park alone leaves `rec.Status == RUNNING`, so the test parks the node
+record explicitly before delivering the late `RUNNING`.

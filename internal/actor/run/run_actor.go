@@ -1878,7 +1878,7 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			resp, eErr := a.opts.MergeController.EnqueueCandidate(stepCtx, enq.repoURL, enq.targetBranch, enq.req)
 			cancelStep()
 			// The completion ticket already carries the merged tip, so the reducer never needs a
-			// second cross-actor GetMergeState round trip on the enqueue path.
+			// second cross-actor merge-state round trip on the enqueue path.
 			latestTip := ""
 			if eErr == nil && resp != nil && resp.Ticket.Status == merge.TicketStatusCompleted && !enq.sharedTarget {
 				latestTip = strings.TrimSpace(resp.Ticket.LatestTargetSHA)

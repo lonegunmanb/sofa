@@ -3489,6 +3489,9 @@ worker "w1" {
 			"a duplicate progress event must never regress the parked node")
 		assert.NotNil(t, pendingTrapCard(h, "worker.w1"),
 			"a duplicate progress event must never hide the pending decision card")
+		pending, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{Status: node.DecisionStatusPending})
+		require.NoError(t, err)
+		assert.NotEmpty(t, pending.Decisions, "the parked decision must stay discoverable through ListDecisions")
 	})
 
 	t.Run("paused_applies", func(t *testing.T) {
@@ -3519,7 +3522,7 @@ worker "w1" {
 		// not the node-side card snapshot - is the observable contract here.
 		step := afterChainNode(t, h, "worker.w1").AfterSteps[0]
 		assert.Equal(t, node.StatusSucceeded, step.Status, "an explicit trap pass must settle the parked step")
-		})
+	})
 }
 
 // TestRunActor_NodeProgressPublishesRunEventOutsideLockWithoutCallingOperatorUpsert pins P2-4: child

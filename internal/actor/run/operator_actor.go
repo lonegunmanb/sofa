@@ -269,14 +269,12 @@ func (a *OperatorActor) RecoverActiveRuns(ctx context.Context, req *RecoverActiv
 			// Dual wake: the relay wake is the primary path, the reminder guarantees progress for
 			// an embedded deployment that has no relay bus. Neither may block recovery.
 			wakeCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
-			if publisher != nil {
-				_ = publisher.PublishWake(wakeCtx, protocol.WakeEnvelope{
-					TargetActorType: RunActorType,
-					TargetActorID:   runID,
-					TargetMethod:    "Reconcile",
-					Reason:          reason,
-				})
-			}
+			_ = publisher.PublishWake(wakeCtx, protocol.WakeEnvelope{
+				TargetActorType: RunActorType,
+				TargetActorID:   runID,
+				TargetMethod:    "Reconcile",
+				Reason:          reason,
+			})
 			if reminders != nil {
 				_ = reminders.EnsureReconcileReminder(
 					wakeCtx,
