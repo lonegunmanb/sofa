@@ -6,16 +6,19 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
@@ -2949,4 +2952,704 @@ worker "w1" {
 		h.nodeCtrl.snapshot(h.runID, "worker.w1").status)
 	assert.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.w1").resetCalls, 0,
 		"a queue notification must never reset the node")
+}
+
+// ---------------------------------------------------------------------------
+// Slice 110 — RunActor pure reducers, self-rework guard fix, GetMergeState removal.
+// ---------------------------------------------------------------------------
+
+// relayAsyncPublisher records the wake envelopes an async RunActor publishes to the relay bus.
+type relayAsyncPublisher struct {
+	mu    sync.Mutex
+	wakes []protocol.WakeEnvelope
+}
+
+func (p *relayAsyncPublisher) PublishOutbox(context.Context, protocol.OutboxEnvelope) error {
+	return nil
+}
+
+func (p *relayAsyncPublisher) PublishWake(_ context.Context, wake protocol.WakeEnvelope) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.wakes = append(p.wakes, wake)
+	return nil
+}
+
+func (p *relayAsyncPublisher) wakeSnapshot() []protocol.WakeEnvelope {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.wakes)
+}
+
+// countingOperatorIndex records how often the global OperatorActor index is written.
+type countingOperatorIndex struct {
+	inner   run.OperatorIndex
+	mu      sync.Mutex
+	upserts int
+}
+
+func (c *countingOperatorIndex) UpsertRun(ctx context.Context, req *run.UpsertRunReq) (*run.UpsertRunResp, error) {
+	c.mu.Lock()
+	c.upserts++
+	c.mu.Unlock()
+	return c.inner.UpsertRun(ctx, req)
+}
+
+func (c *countingOperatorIndex) RemoveRun(ctx context.Context, req *run.RemoveRunReq) (*run.RemoveRunResp, error) {
+	return c.inner.RemoveRun(ctx, req)
+}
+
+func (c *countingOperatorIndex) count() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.upserts
+}
+
+// runProjectionFrames returns the run-level `sofa.run.events` frames. Node and topology frames
+// carry a `kind`, the run projection never does.
+func runProjectionFrames(h *runHarness) []map[string]any {
+	h.events.mu.Lock()
+	defer h.events.mu.Unlock()
+	out := make([]map[string]any, 0, len(h.events.events))
+	for _, raw := range h.events.events {
+		frame, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if _, hasKind := frame["kind"]; hasKind {
+			continue
+		}
+		if _, hasRunID := frame["run_id"]; !hasRunID {
+			continue
+		}
+		out = append(out, frame)
+	}
+	return out
+}
+
+// useRelayAsyncMode swaps the harness RunActor for one in async mode: a RelayPublisher is injected,
+// so the inbound callbacks only reduce state and wake Reconcile instead of invoking the Node/Merge
+// controllers on the actor turn.
+func (h *runHarness) useRelayAsyncMode(t *testing.T, pub *relayAsyncPublisher, nodeCtrl run.NodeController, index run.OperatorIndex) {
+	t.Helper()
+	if nodeCtrl == nil {
+		nodeCtrl = h.nodeCtrl
+	}
+	if index == nil {
+		index = &operatorAdapter{op: h.opActor}
+	}
+	fresh := run.NewRunActor(run.RunOptions{
+		RelayPublisher:    pub,
+		BlobStore:         h.blobStore,
+		BundleCacheRoot:   filepath.Join(t.TempDir(), "async-bundles"),
+		NodeController:    nodeCtrl,
+		MergeController:   h.mergeCtrl,
+		OperatorIndex:     index,
+		ConfigManager:     h.cfgMgr,
+		EventPublisher:    h.events,
+		ReminderScheduler: h.remSched,
+		GitAdapter:        h.gitAdapter,
+		ProcessLister:     h.procLister,
+		ActionDispatcher:  h.actionDisp,
+		Clock:             h.clock.Now,
+	})
+	fresh.SetID(h.runID)
+	fresh.SetStateManager(h.runSM)
+	h.runActor = fresh
+	h.runClient = run.NewDirectRunClient(fresh)
+}
+
+// pumpAsync plays the wake the async actor published: the reducer never reconciles inline.
+func (h *runHarness) pumpAsync(t *testing.T, reason string) *run.ReconcileResp {
+	t.Helper()
+	resp, err := h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: reason})
+	require.NoError(t, err)
+	return resp
+}
+
+// guardedNodeController fails the test when the RunActor invokes a rework RPC while an async
+// callback is running instead of persisting the guard and waking Reconcile.
+type guardedNodeController struct {
+	*fakeNodeController
+	t     *testing.T
+	mu    sync.Mutex
+	armed bool
+}
+
+func (g *guardedNodeController) arm(armed bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.armed = armed
+}
+
+func (g *guardedNodeController) check(name string) {
+	g.mu.Lock()
+	armed := g.armed
+	g.mu.Unlock()
+	if armed {
+		g.t.Fatalf("%s must not run inside an async reducer callback", name)
+	}
+}
+
+func (g *guardedNodeController) AdvanceForRework(ctx context.Context, runID, addr string, req *node.AdvanceForReworkReq) (*node.AdvanceForReworkResp, error) {
+	g.check("AdvanceForRework")
+	return g.fakeNodeController.AdvanceForRework(ctx, runID, addr, req)
+}
+
+func (g *guardedNodeController) ResetForRerun(ctx context.Context, runID, addr string, req *node.ResetForRerunReq) (*node.ResetForRerunResp, error) {
+	g.check("ResetForRerun")
+	return g.fakeNodeController.ResetForRerun(ctx, runID, addr, req)
+}
+
+// answerTrap delivers one trap answer through the NodeActor answer path and returns the response.
+func answerTrap(t *testing.T, h *runHarness, hostCanon, trapName, option, feedback, outcome string) (*run.OnNodeEventResp, error) {
+	t.Helper()
+	card := pendingTrapCard(h, hostCanon)
+	require.NotNil(t, card, "no pending trap card on %s", hostCanon)
+	rec := h.nodeCtrl.snapshot(h.runID, hostCanon)
+	return h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:    h.runID,
+		NodeAddr: hostCanon,
+		Epoch:    rec.epoch,
+		Status:   node.StatusRunning,
+		TrapAnswer: &node.TrapAnswer{
+			CardID:         card.CardID,
+			TrapType:       "human",
+			TrapName:       trapName,
+			SelectedOption: option,
+			AnswerText:     feedback,
+			Outcome:        outcome,
+			Epoch:          card.Epoch,
+		},
+		OccurredAt: time.Now().UTC(),
+	})
+}
+
+// TestRunActor_OnMergeCandidateResultNeverCallsGetMergeState pins H2/issue #16: neither the merge
+// notification nor Reconcile's completed-ticket enqueue branch may round-trip to MergeActor, so a
+// completed ticket whose LatestTargetSHA is blank must still settle from MergedCommitSHA.
+func TestRunActor_OnMergeCandidateResultNeverCallsGetMergeState(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-110-no-merge-state")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = [worker.a]
+}
+`,
+	})
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	// Bomb: any GetMergeState round trip to MergeActor fails the test instead of deadlocking it.
+	h.mergeCtrl.setGetStateHook(func() { t.Fatal("GetMergeState must not be called") })
+
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+	h.mergeCtrl.mu.Lock()
+	h.mergeCtrl.enqueueHook = func(req merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error, bool) {
+		return &merge.EnqueueCandidateResp{
+			Accepted:     true,
+			Deduplicated: true,
+			Ticket: merge.CandidateTicket{
+				RequestID:       "req-110-completed",
+				RunID:           req.RunID,
+				MergeNodeAddr:   req.MergeNodeAddr,
+				MergeEpoch:      req.MergeEpoch,
+				SourceNodeAddr:  req.SourceNodeAddr,
+				SourceEpoch:     req.SourceEpoch,
+				TargetBranch:    mergeBranch,
+				CandidateBranch: req.CandidateBranch,
+				Status:          merge.TicketStatusCompleted,
+				MergedCommitSHA: shaMerge,
+			},
+		}, nil, true
+	}
+	h.mergeCtrl.mu.Unlock()
+
+	aBranch := git.WorkBranchName(h.runID, "worker.a")
+	h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "110 completed enqueue"})
+	require.NoError(t, err)
+
+	// A duplicate successful notification must not read merge state either.
+	_, err = h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RequestID:       "req-110-completed",
+		RunID:           h.runID,
+		MergeNodeAddr:   "merge.integrate",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.a",
+		SourceEpoch:     1,
+		CandidateBranch: aBranch,
+		TargetBranch:    mergeBranch,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusSucceeded,
+			TargetBranch:    mergeBranch,
+			MergedCommitSHA: shaMerge,
+		},
+		OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+
+	assert.Zero(t, h.mergeCtrl.getStateCallCount(),
+		"no production GetMergeState call site may remain in internal/actor/run")
+	state, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	mergeRec := findRunNodeSummary(t, state, "merge.integrate")
+	assert.Equal(t, shaMerge, mergeRec.CommitSHA,
+		"a completed ticket must supply the tip from MergedCommitSHA without a GetMergeState round trip")
+}
+
+// selfReworkRoots is a rolling chain whose first slice parks on one trap: a caller rework must reset
+// every later slice so the chain re-serializes from the new commit.
+func selfReworkRoots(trapBody string) string {
+	return `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+` + trapBody + `
+serialized_worker "impl" {
+  upstream = source.project
+  workers = [
+    {
+      name          = "one"
+      model         = "gpt-5"
+      system_prompt = "One"
+      prompt        = "Run one"
+      after         = [trap.%TRAP%.%NAME%]
+    },
+    {
+      name          = "two"
+      model         = "gpt-5"
+      system_prompt = "Two"
+      prompt        = "Run two"
+    },
+    {
+      name          = "three"
+      model         = "gpt-5"
+      system_prompt = "Three"
+      prompt        = "Run three"
+    },
+  ]
+}
+`
+}
+
+// TestRunActor_AsyncSelfReworkInBothHumanTrapAndPRClosedPersistsGuard covers both self-rework bugs
+// in async mode: the callback must persist FallbackAdvancing (and reset the rolling suffix) without
+// invoking a single Node RPC, and the following Reconcile must apply exactly one reset per suffix
+// slice plus exactly one AdvanceForRework. Both `target == "caller"` and the defensive
+// `target == ""` arm share this one code block (the planner always emits "caller"), so the human
+// trap case exercises the whole branch.
+func TestRunActor_AsyncSelfReworkInBothHumanTrapAndPRClosedPersistsGuard(t *testing.T) {
+	t.Parallel()
+	humanTrap := `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label = "Reject"
+  }
+
+  rework "revise" {
+    on          = ["reject"]
+    max_reworks = 2
+  }
+}
+`
+
+	t.Run("human_rework_caller", func(t *testing.T) {
+		t.Parallel()
+		pub := &relayAsyncPublisher{}
+		var guard *guardedNodeController
+		h := newRunHarnessWithNodeController(t, "run-110-async-human-rework", func(f *fakeNodeController) run.NodeController {
+			guard = &guardedNodeController{fakeNodeController: f, t: t}
+			return guard
+		})
+		meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+			"main.sofa.hcl": strings.NewReplacer("%TRAP%", "human", "%NAME%", "review").
+				Replace(selfReworkRoots(humanTrap)),
+		})
+		_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+			RunID:       h.runID,
+			PlanBlobKey: meta.Key,
+			PlanSHA256:  meta.SHA256,
+		})
+		require.NoError(t, err)
+		h.useRelayAsyncMode(t, pub, guard, nil)
+
+		sliceOne := serializedAddr(`"one"`)
+		h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
+		h.pumpAsync(t, "node_event")
+		awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+		require.NotNil(t, pendingTrapCard(h, sliceOne))
+
+		advanceBefore := len(h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls)
+		guard.arm(true)
+		resp, err := answerTrap(t, h, sliceOne, "review", "reject", "please split the commit", "revise")
+		guard.arm(false)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+		assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore,
+			"an async callback must not advance the node inline")
+		assert.Empty(t, h.nodeCtrl.snapshot(h.runID, serializedAddr(`"two"`)).resetCalls,
+			"an async callback must not reset the rolling suffix inline")
+
+		// The persisted guard drives exactly one reset per later slice and one advance.
+		h.pumpAsync(t, "trap_answer")
+		sliceTwo := h.nodeCtrl.snapshot(h.runID, serializedAddr(`"two"`))
+		sliceThree := h.nodeCtrl.snapshot(h.runID, serializedAddr(`"three"`))
+		host := h.nodeCtrl.snapshot(h.runID, sliceOne)
+		assert.Len(t, sliceTwo.resetCalls, 1, "a caller rework must reset the next slice exactly once")
+		assert.Len(t, sliceThree.resetCalls, 1, "a caller rework must reset the last slice exactly once")
+		assert.Len(t, host.advanceCalls, advanceBefore+1, "a caller rework must advance the host exactly once")
+		assert.Contains(t, host.advanceCalls[len(host.advanceCalls)-1].Reason, "please split the commit")
+
+		// Re-delivering the same card must not double count the rework budget or reset twice.
+		resp, err = answerTrap(t, h, sliceOne, "review", "reject", "please split the commit", "revise")
+		require.NoError(t, err)
+		assert.True(t, resp.Duplicate, "a replayed card must be acknowledged as a duplicate")
+		h.pumpAsync(t, "trap_answer")
+		assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore+1,
+			"a replayed card must not advance the host twice")
+		assert.Len(t, h.nodeCtrl.snapshot(h.runID, serializedAddr(`"two"`)).resetCalls, 1,
+			"a replayed card must not reset the suffix twice")
+	})
+
+	t.Run("pr_closed_continue_rework_resets_suffix", func(t *testing.T) {
+		t.Parallel()
+		prTrap := `
+trap "github_pr" "ship" {
+  source    = source.project
+  pr_number = 42
+  pass_on   = ["merged"]
+
+  rework "improve" {
+    on          = ["changes_requested"]
+    max_reworks = 1
+  }
+}
+`
+		pub := &relayAsyncPublisher{}
+		h := newRunHarness(t, "run-110-async-pr-closed-rework")
+		meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+			"main.sofa.hcl": strings.NewReplacer("%TRAP%", "github_pr", "%NAME%", "ship").
+				Replace(selfReworkRoots(prTrap)),
+		})
+		_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+			RunID:       h.runID,
+			PlanBlobKey: meta.Key,
+			PlanSHA256:  meta.SHA256,
+		})
+		require.NoError(t, err)
+		h.useRelayAsyncMode(t, pub, nil, nil)
+
+		sliceOne := serializedAddr(`"one"`)
+		h.actionDisp.queuePolls(prClosedResponse())
+		h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
+		h.pumpAsync(t, "node_event")
+		awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+		card := pendingPRClosedCard(t, h)
+		require.NotNil(t, card)
+
+		advanceBefore := len(h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls)
+		answer, err := h.runActor.SubmitTrapDecision(h.ctx, &run.SubmitTrapDecisionReq{
+			CardID:         card.CardID,
+			SelectedOption: "continue_rework",
+		})
+		require.NoError(t, err)
+		assert.True(t, answer.Accepted)
+		assert.Empty(t, h.nodeCtrl.snapshot(h.runID, serializedAddr(`"two"`)).resetCalls,
+			"an async trap decision must not reset the rolling suffix inline")
+
+		h.pumpAsync(t, "trap_decision")
+		assert.Len(t, h.nodeCtrl.snapshot(h.runID, serializedAddr(`"two"`)).resetCalls, 1,
+			"continue_rework must persist the guard and reset the next slice exactly once")
+		assert.Len(t, h.nodeCtrl.snapshot(h.runID, serializedAddr(`"three"`)).resetCalls, 1,
+			"continue_rework must reset the last slice exactly once")
+		host := h.nodeCtrl.snapshot(h.runID, sliceOne)
+		assert.Len(t, host.advanceCalls, advanceBefore+1, "continue_rework must advance the host exactly once")
+		assert.Contains(t, host.advanceCalls[len(host.advanceCalls)-1].Reason, "human requested another rework round")
+	})
+}
+
+// TestRunActor_OnNodeEventProtectsWaitingHumanAndPausedFromLateRunningWhileAllowingTrapPass pins the
+// same-epoch monotonicity rule: a late plain progress event must never regress a parked node, while
+// PAUSED and an explicit trap pass still apply.
+func TestRunActor_OnNodeEventProtectsWaitingHumanAndPausedFromLateRunningWhileAllowingTrapPass(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-110-monotonic", `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label = "Reject"
+  }
+
+  rework "revise" {
+    on = ["reject"]
+  }
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [trap.human.review]
+}
+`)
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	host := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	require.NotNil(t, pendingTrapCard(h, "worker.w1"), "the parked card must exist before the duplicate")
+	epoch := host.CurrentEpoch
+	require.NotZero(t, epoch)
+
+	// (a) a late plain RUNNING for a parked node is a duplicate, not a regression.
+	resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID: h.runID, NodeAddr: "worker.w1", Epoch: epoch,
+		Status: node.StatusRunning, OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	assert.True(t, resp.Duplicate, "a same-epoch late RUNNING after WAITING_HUMAN must be a duplicate")
+	assert.Equal(t, run.RunStatusWaitingHuman, resp.RunStatus)
+	assert.NotNil(t, pendingTrapCard(h, "worker.w1"),
+		"a duplicate progress event must never hide the pending decision card")
+	assert.Equal(t, node.StatusWaitingHuman, afterChainNode(t, h, "worker.w1").Status)
+
+	// (b) a same-epoch PAUSED still applies.
+	resp, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID: h.runID, NodeAddr: "worker.w1", Epoch: epoch,
+		Status: node.StatusPaused, OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	assert.False(t, resp.Duplicate, "PAUSED is never superseded by the guarded status set")
+	assert.Equal(t, node.StatusPaused, afterChainNode(t, h, "worker.w1").Status)
+
+	// (c) a RUNNING carrying a TrapAnswer is an explicit human pass and always applies.
+	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID: h.runID, NodeAddr: "worker.w1", Epoch: epoch,
+		Status: node.StatusWaitingHuman, OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, pendingTrapCard(h, "worker.w1"))
+	_, err = answerTrap(t, h, "worker.w1", "review", "approve", "", "pass")
+	require.NoError(t, err)
+	assert.Nil(t, pendingTrapCard(h, "worker.w1"), "an explicit trap pass must resolve the card")
+}
+
+// TestRunActor_NodeProgressPublishesRunEventOutsideLockWithoutCallingOperatorUpsert pins P2-4: child
+// progress must reach the dashboard through `sofa.run.events` without touching the global
+// OperatorActor index, and Reconcile must publish after its own mutation.
+func TestRunActor_NodeProgressPublishesRunEventOutsideLockWithoutCallingOperatorUpsert(t *testing.T) {
+	t.Parallel()
+	pub := &relayAsyncPublisher{}
+	idx := &countingOperatorIndex{}
+	h := newRunHarness(t, "run-110-projection")
+	idx.inner = &operatorAdapter{op: h.opActor}
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = [worker.a]
+}
+`,
+	})
+	h.useRelayAsyncMode(t, pub, nil, idx)
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	upsertsBefore := idx.count()
+	framesBefore := len(runProjectionFrames(h))
+	epoch := h.nodeCtrl.snapshot(h.runID, "worker.a").epoch
+	resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID: h.runID, NodeAddr: "worker.a", Epoch: epoch,
+		Status: node.StatusPaused, OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	assert.True(t, resp.Accepted)
+	assert.Equal(t, run.RunStatusRunning, resp.RunStatus, "a single node pause must not pause the run")
+
+	assert.Equal(t, upsertsBefore, idx.count(),
+		"child progress must never write the global OperatorActor index")
+	frames := runProjectionFrames(h)
+	require.Greater(t, len(frames), framesBefore,
+		"child progress must publish a sofa.run.events projection frame")
+	last := frames[len(frames)-1]
+	assert.Equal(t, h.runID, last["run_id"])
+	assert.Equal(t, run.RunStatusRunning, last["status"])
+
+	wakes := pub.wakeSnapshot()
+	require.NotEmpty(t, wakes, "an async reducer must wake Reconcile for outstanding work")
+	assert.Equal(t, "Reconcile", wakes[len(wakes)-1].TargetMethod)
+	assert.Equal(t, run.RunActorType, wakes[len(wakes)-1].TargetActorType)
+
+	// Reconcile must publish its own mutation to the same topic.
+	h.mergeCtrl.mu.Lock()
+	h.mergeCtrl.enqueueHook = func(req merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error, bool) {
+		return &merge.EnqueueCandidateResp{
+			Accepted: true,
+			Ticket: merge.CandidateTicket{
+				RequestID:       "req-110-projection",
+				RunID:           req.RunID,
+				MergeNodeAddr:   req.MergeNodeAddr,
+				MergeEpoch:      req.MergeEpoch,
+				SourceNodeAddr:  req.SourceNodeAddr,
+				SourceEpoch:     req.SourceEpoch,
+				TargetBranch:    git.WorkBranchName(h.runID, "merge.integrate"),
+				CandidateBranch: req.CandidateBranch,
+				Status:          merge.TicketStatusPending,
+			},
+		}, nil, true
+	}
+	h.mergeCtrl.mu.Unlock()
+
+	h.mergeCtrl.mu.Lock()
+	h.mergeCtrl.targetStates[git.NormalizeRepoURL("https://github.com/example/sofa.git")+"\x00"+
+		git.WorkBranchName(h.runID, "merge.integrate")] = &merge.GetMergeStateResp{
+		LatestTargetSHA: shaMerge,
+	}
+	h.mergeCtrl.mu.Unlock()
+
+	h.completeNode(t, "worker.a", git.WorkBranchName(h.runID, "worker.a"), shaW1, nil)
+	framesBefore = len(runProjectionFrames(h))
+	h.pumpAsync(t, "merge_candidate")
+	assert.Greater(t, len(runProjectionFrames(h)), framesBefore,
+		"Reconcile must publish a projection frame after it mutates the run")
+}
+
+// TestOperatorActor_RecoverActiveRunsDualWakesAsyncRuns pins the dual wake: relay publisher plus
+// reminder fallback per recovered run, with the legacy reconciler path preserved when no publisher
+// exists.
+func TestOperatorActor_RecoverActiveRunsDualWakesAsyncRuns(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	newOperator := func(opts run.OperatorOptions) *run.OperatorActor {
+		op := run.NewOperatorActor(opts)
+		op.SetID(run.GlobalOperatorActorID)
+		op.SetStateManager(newMemoryStateManager())
+		for _, item := range []run.RunSummary{
+			{RunID: "run-110-a", Namespace: "prod", Status: run.RunStatusRunning, CreatedAt: now.Add(-3 * time.Minute)},
+			{RunID: "run-110-b", Namespace: "prod", Status: run.RunStatusPausing, CreatedAt: now.Add(-2 * time.Minute)},
+			{RunID: "run-110-c", Namespace: "prod", Status: run.RunStatusPaused, CreatedAt: now.Add(-time.Minute)},
+			{RunID: "run-110-d", Namespace: "dev", Status: run.RunStatusSucceeded, CreatedAt: now},
+		} {
+			_, err := op.UpsertRun(ctx, &run.UpsertRunReq{Summary: item})
+			require.NoError(t, err)
+		}
+		return op
+	}
+
+	pub := &relayAsyncPublisher{}
+	rem := newFakeReminderScheduler()
+	asyncOp := newOperator(run.OperatorOptions{
+		RelayPublisher:    pub,
+		ReminderScheduler: rem,
+		RunReconciler: &funcReconciler{fn: func(context.Context, string, *run.ReconcileReq) (*run.ReconcileResp, error) {
+			return nil, errors.New("the legacy reconciler must not run when a relay publisher is configured")
+		}},
+	})
+	recResp, err := asyncOp.RecoverActiveRuns(ctx, &run.RecoverActiveRunsReq{Reason: "restart"})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"run-110-a", "run-110-b"}, recResp.RecoveredRunIDs)
+	assert.Empty(t, recResp.FailedRuns)
+
+	wakes := pub.wakeSnapshot()
+	require.Len(t, wakes, 2, "every recovered run must be woken exactly once")
+	wokenIDs := make([]string, 0, len(wakes))
+	for _, wake := range wakes {
+		assert.Equal(t, run.RunActorType, wake.TargetActorType)
+		assert.Equal(t, "Reconcile", wake.TargetMethod)
+		assert.Equal(t, "restart", wake.Reason)
+		wokenIDs = append(wokenIDs, wake.TargetActorID)
+	}
+	assert.ElementsMatch(t, []string{"run-110-a", "run-110-b"}, wokenIDs)
+
+	rem.mu.Lock()
+	registered := len(rem.registered)
+	dueTimes := slices.Clone(rem.dueTimes)
+	rem.mu.Unlock()
+	assert.Equal(t, 2, registered, "every recovered run must keep a reconcile reminder fallback")
+	for _, id := range wokenIDs {
+		assert.True(t, rem.isRegistered(run.RunActorType+"/"+id+"/"+run.DefaultReconcileReminderName))
+	}
+	for _, due := range dueTimes {
+		assert.Equal(t, protocol.DefaultRelayWakeDelay, due)
+	}
+
+	// Legacy path: no relay publisher, so the reconciler still drives every recovered run.
+	woken := make([]string, 0, 2)
+	legacyOp := newOperator(run.OperatorOptions{
+		RunReconciler: &funcReconciler{fn: func(_ context.Context, runID string, _ *run.ReconcileReq) (*run.ReconcileResp, error) {
+			woken = append(woken, runID)
+			return &run.ReconcileResp{RunID: runID}, nil
+		}},
+	})
+	legacyResp, err := legacyOp.RecoverActiveRuns(ctx, &run.RecoverActiveRunsReq{})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"run-110-a", "run-110-b"}, legacyResp.RecoveredRunIDs)
+	assert.ElementsMatch(t, []string{"run-110-a", "run-110-b"}, woken)
 }
