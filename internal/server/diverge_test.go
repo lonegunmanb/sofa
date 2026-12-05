@@ -386,16 +386,19 @@ func TestDivergeEndpoint_ClonesUpstreamAppliesHCLOverrideAndSurvivesSourceDelete
 
 	// Blobs for the reused upstream were copied under the NEW run id.
 	newArtifactKey := fmt.Sprintf("runs/%s/artifacts/art-plan.zip", created.RunID)
-	_, _, err := store.Store.Get(context.Background(), newArtifactKey, "")
+	rc, _, err := store.Store.Get(context.Background(), newArtifactKey, "")
 	require.NoError(t, err, "the reused upstream artifact blob must exist under the new run id")
+	_ = rc.Close()
 	newLogKey := daemon.NodeLogBlobKey(created.RunID, "worker.plan", 1)
-	_, _, err = store.Store.Get(context.Background(), newLogKey, "")
+	rc, _, err = store.Store.Get(context.Background(), newLogKey, "")
 	require.NoError(t, err, "the reused upstream log stream must exist under the new run id")
+	_ = rc.Close()
 
 	// The new run's own plan archive was copied rather than shared.
 	newPlanKey := fmt.Sprintf("runs/%s/plan/plan.sofaplan", created.RunID)
-	_, _, err = store.Store.Get(context.Background(), newPlanKey, "")
+	rc, _, err = store.Store.Get(context.Background(), newPlanKey, "")
 	require.NoError(t, err, "the diverged run needs its own plan archive copy")
+	_ = rc.Close()
 }
 
 func TestDivergeEndpoint_GuardsUnfinishedUpstreamInvalidHCLAndHostSandbox(t *testing.T) {
