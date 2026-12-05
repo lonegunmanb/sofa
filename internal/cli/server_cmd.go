@@ -473,6 +473,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		DevMode:          true,
 		AllowHostSandbox: cfg.AllowHostSandbox,
 		Backend:          server.NewDaprBackend(cpClientProvider),
+		Workers:          adapter,
 		BlobStore:        blobStore,
 		UIHandler:        resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
@@ -650,6 +651,7 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 		DevMode:          false,
 		AllowHostSandbox: cfg.AllowHostSandbox,
 		Backend:          server.NewDaprBackend(cpClientProvider),
+		Workers:          &daprControlPlaneAdapter{provider: cpClientProvider},
 		BlobStore:        blobStore,
 		UIHandler:        resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{

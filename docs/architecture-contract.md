@@ -150,3 +150,10 @@ CLI、Vue 3 看板与外部系统（如 `The Machine`）共用同一套 API：
 
 ### 7.3 Agent 生成 HTML 原型的强安全隔离
 - 看板渲染 Agent 生成的 HTML 材料时，预览端点必须下发严格 `Content-Security-Policy` 响应头，且前端必须置于**不带 `allow-same-origin`** 的 `<iframe sandbox="allow-scripts">` 中（强制浏览器赋予不透明 `null` 源），从浏览器同源策略层彻底阻断其读取看板凭据、访问父窗口 DOM 或代替人类调用决策 API。
+
+### 7.4 工作进程（Workers）只读观测
+- `GET /api/v1/workers`（需 `Authorization: Bearer <SOFA_API_TOKEN>`；默认隐藏 `DEAD`，`?include_dead=true` 才返回三态全集）：只读投影 `ProcessRegistryActor.ListProcesses`，供看板 `Workers` 页与终端排障共用。响应含 `workers[]`（`process_id` / `app_id` / `status` / `allow_host_sandbox` / `attributes` / `resources` / `active_leases[]` / `devices[]` / `reserved_for_drain`）、`pending_queue_depth`、`pending_claims[]`（每条含六维 `last_rejections` 漏斗计数）与 `active_drain`。
+- 不变量：`workers[]` 按 `process_id` 稳定升序；`active_leases[]` 按 `acquired_at` 升序；`devices[]` 由 `wontonsched.NodeDeviceGroup.Instances` 展开，`memory_bytes` / `is_mig` 取自设备组属性；`reserved_for_drain` 仅出现在 `process_id == active_drain.target_process_id` 的进程上，且界面文案恒为 `Reserved for Queue #1`，不使用裸 `Draining`。
+- 安全边界：`attributes` 仅透传 `os` / `arch` / `hostname` / `runtime` 与 `meta.*`，`env.*`、凭据与任意其他键一律丢弃；处理器在注册表依赖缺失时返回 `503`，未授权返回 `401`，注册表报错返回 `500`。
+- CLI `sofa workers list [--all] [--json]` 复用同一端点（`--all` 即 `include_dead=true`），表格列固定为 `PROCESS_ID / HOST/OS / STATUS / CPU (USED/ALLOC) / MEMORY (USED/ALLOC) / GPUS (USED/HEALTHY/TOTAL) / NOTES`；待处理队列非空时追加 `Pending Queue` 段与六维漏斗摘要。
+- 看板 `Workers` 视图按 5000ms 轮询并在 `document.hidden` 时暂停、恢复可见即刷新一次，**不**订阅全局 `sofa-events` WebSocket，避免无过滤的全局流进入纯只读页面。

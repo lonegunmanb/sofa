@@ -21,7 +21,8 @@ import type {
   VarEntryView,
   VarScope,
   VarUpsertEntry,
-  WSEvent
+  WSEvent,
+  WorkersResponse
 } from './types'
 
 const TOKEN_STORAGE_KEY = 'sofa_api_token'
@@ -144,6 +145,17 @@ export async function deleteRun(runId: string): Promise<void> {
 
 /** Fetch the HCL that produced one node. Rejects with `ApiError(404)` when the node has no
  * persisted HCL, which callers must treat as a graceful "editor unavailable" state. */
+export async function listWorkers(includeDead = false): Promise<WorkersResponse> {
+  const q = includeDead ? '?include_dead=true' : ''
+  const data = await apiJSON<Partial<WorkersResponse>>(`/api/v1/workers${q}`)
+  return {
+    workers: data?.workers ?? [],
+    pending_queue_depth: data?.pending_queue_depth ?? 0,
+    pending_claims: data?.pending_claims ?? [],
+    active_drain: data?.active_drain
+  }
+}
+
 export async function getNodeHCL(
   runId: string,
   nodeAddr: string,

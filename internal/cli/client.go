@@ -133,6 +133,15 @@ func (c *apiClient) doJSON(ctx context.Context, method, path string, reqBody, re
 	return nil
 }
 
+// listWorkers fetches the read-only process-fleet snapshot backing `sofa workers list`.
+func (c *apiClient) listWorkers(includeDead bool, out any) error {
+	path := "/api/v1/workers"
+	if includeDead {
+		path += "?include_dead=true"
+	}
+	return c.doJSON(context.Background(), http.MethodGet, path, nil, out)
+}
+
 func (c *apiClient) getBytes(ctx context.Context, path string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {

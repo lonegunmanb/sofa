@@ -498,3 +498,102 @@ export interface VarEntryView {
   run_id?: string
   updated_at: string
 }
+
+/** `GET /api/v1/workers` — read-only registry projection for the workers dashboard. */
+export interface ResourceView {
+  total_milli_cpu: number
+  allocatable_milli_cpu: number
+  used_milli_cpu: number
+  total_memory_bytes: number
+  allocatable_memory_bytes: number
+  used_memory_bytes: number
+  active_slots: number
+  max_concurrency: number
+}
+
+export interface LeaseView {
+  lease_key: string
+  run_id?: string
+  node_addr?: string
+  milli_cpu: number
+  memory_bytes: number
+  device_ids?: string[]
+}
+
+export interface DeviceView {
+  vendor?: string
+  type?: string
+  model?: string
+  id: string
+  memory_bytes?: number
+  is_mig?: boolean
+  healthy: boolean
+  health_desc?: string
+  leased_by_key?: string
+  run_id?: string
+  node_addr?: string
+}
+
+export interface ReservedForDrainView {
+  lease_key: string
+  run_id?: string
+  node_addr?: string
+  milli_cpu: number
+  memory_bytes: number
+  requested_gpu_count: number
+}
+
+export interface WorkerView {
+  process_id: string
+  app_id?: string
+  status: WorkerStatus
+  allow_host_sandbox: boolean
+  attributes?: Record<string, string>
+  resources: ResourceView
+  active_leases: LeaseView[]
+  devices: DeviceView[]
+  reserved_for_drain?: ReservedForDrainView
+}
+
+export type WorkerStatus = 'HEALTHY' | 'SUSPECT' | 'DEAD'
+
+export interface PlacementRejectionsView {
+  unhealthy_or_dead: number
+  host_disabled: number
+  constraint: number
+  cpu_memory: number
+  device: number
+  active_drain: number
+}
+
+export interface PendingClaimView {
+  lease_key: string
+  run_id?: string
+  node_addr?: string
+  milli_cpu: number
+  memory_bytes: number
+  requested_gpu_count: number
+  required_arch?: string
+  require_host_sandbox: boolean
+  requested_at: string
+  attempts: number
+  last_rejections: PlacementRejectionsView
+}
+
+export interface ActiveDrainView {
+  lease_key: string
+  run_id?: string
+  node_addr?: string
+  target_process_id: string
+  milli_cpu: number
+  memory_bytes: number
+  requested_gpu_count: number
+  reserved_at: string
+}
+
+export interface WorkersResponse {
+  workers: WorkerView[]
+  pending_queue_depth: number
+  pending_claims: PendingClaimView[]
+  active_drain?: ActiveDrainView
+}

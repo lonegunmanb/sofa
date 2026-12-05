@@ -54,6 +54,9 @@ type Config struct {
 	MaxUploadBytes   int64
 	Backend          Backend
 	BlobStore        blob.Store
+	// Workers is the read-only ProcessRegistryActor boundary backing GET /api/v1/workers.
+	// A nil lister is a first-class 503 state (distributed mode without a reachable sidecar).
+	Workers          WorkerLister
 	UIHandler        http.Handler
 	RegisterInternal func(svc common.Service) error
 	RunDefaults      RunStartDefaults
@@ -169,6 +172,8 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 			authed.Post("/runs/{run_id}/nodes/{node_id}/diary-messages", s.handlePostBoardMessage)
 
 			authed.Post("/runs/{run_id}/artifacts/{artifact_id}/preview-ticket", s.handleMintPreviewTicket)
+
+			authed.Get("/workers", s.handleListWorkers)
 
 			authed.Get("/decisions", s.handleListDecisions)
 			authed.Post("/decisions/{id}/respond", s.handleRespondDecision)

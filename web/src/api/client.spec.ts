@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, apiRequest, divergeNode, getNodeHCL } from './client'
+import { ApiError, apiRequest, divergeNode, getNodeHCL, listWorkers } from './client'
 
 function jsonResponse(body: unknown, status: number): Response {
   return {
@@ -122,5 +122,41 @@ describe('getNodeHCL / divergeNode', () => {
     expect(fetchMock.mock.calls[0][0]).toBe(
       '/api/v1/runs/run%2F1/nodes/dynamic_worker.s%5B%2201%22%5D/diverge'
     )
+  })
+})
+
+describe('listWorkers', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('GETs the workers endpoint without a filter by default', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        jsonResponse({ workers: [], pending_queue_depth: 0, pending_claims: [] }, 200)
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const data = await listWorkers()
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/workers')
+    expect(fetchMock.mock.calls[0][1]?.method).toBeUndefined()
+    expect(data.pending_queue_depth).toBe(0)
+    expect(data.workers).toEqual([])
+  })
+
+  it('appends include_dead=true when requested', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        jsonResponse({ workers: [{ process_id: 'dead-1', status: 'DEAD' }], pending_queue_depth: 0 }, 200)
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const data = await listWorkers(true)
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/workers?include_dead=true')
+    expect(data.workers).toHaveLength(1)
+    expect(data.workers[0].process_id).toBe('dead-1')
+    expect(data.pending_claims).toEqual([])
   })
 })
