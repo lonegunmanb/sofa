@@ -98,19 +98,58 @@ func (r *WorkerRunner) sessionLauncher() SessionLauncher {
 	}
 }
 
-func (r *WorkerRunner) toolExecForContainer(containerID string) toolruntime.ContainerExecFunc {
+func (r *WorkerRunner) toolExecForContainer(containerID string, devices []sandboxspec.AllocatedDevice) toolruntime.ContainerExecFunc {
+	exec := r.resolveToolExec(containerID)
+	// A blank container id dispatches to the host engine, so the child process would otherwise
+	// inherit the parent's CUDA_VISIBLE_DEVICES. The overlay is resolved after selection so a
+	// configured ToolExecFactory (the production wiring) cannot bypass it.
+	if strings.TrimSpace(containerID) != "" {
+		return exec
+	}
+	return withHostDeviceEnv(exec, devices)
+}
+
+// resolveToolExec selects the tool exec implementation without applying any device scoping.
+func (r *WorkerRunner) resolveToolExec(containerID string) toolruntime.ContainerExecFunc {
 	if r.deps.ToolExecFactory != nil {
 		return r.deps.ToolExecFactory(containerID)
 	}
 	if strings.TrimSpace(containerID) == "" {
 		if dispatcher, ok := r.deps.SandboxEngine.(*sandboxruntime.DispatchEngine); ok && dispatcher != nil {
-			// A blank container id dispatches to the host engine, so host go_tools and
-			// external_tools never need a direct os/exec call in the runner.
+			// Host go_tools and external_tools never need a direct os/exec call in the runner.
 			return toolruntime.NewPodmanContainerExec(dispatcher, "")
 		}
 		return nil
 	}
 	return toolruntime.NewPodmanContainerExec(r.sandboxEngine(), containerID)
+}
+
+// withHostDeviceEnv overlays the lease's CUDA visibility onto a host tool subprocess env. The host
+// engine merges the overlay last, so an inherited CUDA_VISIBLE_DEVICES from the parent process can
+// never widen a tool's GPU view. Container exec is untouched (the CDI flags already scope it).
+func withHostDeviceEnv(exec toolruntime.ContainerExecFunc, devices []sandboxspec.AllocatedDevice) toolruntime.ContainerExecFunc {
+	if exec == nil {
+		return nil
+	}
+	return func(ctx context.Context, workDir string, command []string, env map[string]string, stdin []byte) (string, string, int, error) {
+		overlay := sandboxruntime.HostDeviceEnv(devices, goruntime.GOOS)
+		if len(overlay) > 0 {
+			merged := make(map[string]string, len(env)+len(overlay))
+			for key, value := range env {
+				merged[key] = value
+			}
+			for key := range merged {
+				if strings.EqualFold(key, "CUDA_VISIBLE_DEVICES") {
+					delete(merged, key)
+				}
+			}
+			for key, value := range overlay {
+				merged[key] = value
+			}
+			env = merged
+		}
+		return exec(ctx, workDir, command, env, stdin)
+	}
 }
 
 // Run executes a single static or dynamically-expanded worker node end-to-end.
@@ -707,6 +746,7 @@ workQCLoop:
 			ReadOnlyArtifacts: false,
 			ToolsDir:          workToolsDir,
 			SessionStoreDir:   workStoreDir,
+			AllocatedDevices:  req.AllocatedDevices,
 		}
 
 		workWorkingDir := sandboxruntime.DefaultContainerWorkingDir
@@ -938,6 +978,7 @@ workQCLoop:
 					// In container mode the gatekeepers exec into the epoch container instead of
 					// starting short-lived containers, so they observe the same toolchain state as Work.
 					ExistingContainerName: nodeContainerName(nodeContainer),
+					AllocatedDevices:      req.AllocatedDevices,
 				}, []workerspec.GatekeeperConfig{gatekeeper})
 				if nodeContainer != nil {
 					r.reapNodeContainerProcesses(req)
@@ -1542,6 +1583,7 @@ func (r *WorkerRunner) runQCNegotiationAttempt(ctx context.Context, p qcNegotiat
 		ReadOnlyArtifacts: true,
 		ToolsDir:          p.ToolsDir,
 		SessionStoreDir:   p.SessionStoreDir,
+		AllocatedDevices:  p.Req.AllocatedDevices,
 	}
 	sink, _ := newRoundPluginLogSink(p.Req, "qc-negotiation", p.NegotiationRound)
 	defer func() { _ = sink.Close() }()
@@ -1690,7 +1732,7 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 			WorkspaceDir:      p.WorkspaceDir,
 			ImportsDir:        p.ImportsDir,
 			BundleDir:         p.Req.BundleDir,
-			Exec:              r.toolExecForContainer(handle.ContainerID()),
+			Exec:              r.toolExecForContainer(handle.ContainerID(), p.Req.AllocatedDevices),
 			LookupEnv:         p.Req.LookupEnv,
 			HostMode:          p.HostMode,
 			HostToolsDir:      p.HostToolsDir,
@@ -2001,6 +2043,7 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		// QC sidecars are always clean: the per-node work image store must never be mounted into a
 		// session that produces a verdict, so rework-round container image state cannot leak into QC.
 		NestingStorageVolume: "",
+		AllocatedDevices:     req.AllocatedDevices,
 	}
 
 	qcSink, _ := newRoundPluginLogSink(req, "qc", p.Round)
@@ -2036,7 +2079,7 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 			WorkspaceDir:      p.WorkspaceDir,
 			ImportsDir:        p.ImportsDir,
 			BundleDir:         req.BundleDir,
-			Exec:              r.toolExecForContainer(handle.ContainerID()),
+			Exec:              r.toolExecForContainer(handle.ContainerID(), p.Req.AllocatedDevices),
 			LookupEnv:         p.LookupEnv,
 			HostMode:          qcIsHost,
 			HostToolsDir:      p.ToolsDir,

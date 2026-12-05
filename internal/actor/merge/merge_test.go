@@ -1504,3 +1504,216 @@ func TestMergeActor_ClaimRequestsHostCapabilityForHostSandbox(t *testing.T) {
 		})
 	}
 }
+
+// =============================================================================
+// Issue #16 — MergeActor stamps the authoritative target tip on (re)delivery.
+// =============================================================================
+
+// persistedMergeStateKey mirrors the unexported MergeActor state key so a test can stage outbox rows
+// that the frozen enqueue, report, and failure paths would not naturally produce.
+const persistedMergeStateKey = "merge_actor_v1"
+
+func seedPersistedMergeState(t *testing.T, sm *memoryStateManager, state map[string]any) {
+	t.Helper()
+	raw, err := json.Marshal(state)
+	require.NoError(t, err)
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	sm.persisted[persistedMergeStateKey] = raw
+}
+
+func loadPersistedMergeStateMap(t *testing.T, sm *memoryStateManager) map[string]any {
+	t.Helper()
+	sm.mu.Lock()
+	raw := append([]byte(nil), sm.persisted[persistedMergeStateKey]...)
+	sm.mu.Unlock()
+	require.NotEmpty(t, raw, "the merge actor state must be persisted")
+	var out map[string]any
+	require.NoError(t, json.Unmarshal(raw, &out))
+	return out
+}
+
+func stagedAckMergeState(runID, latestTip string) map[string]any {
+	target := git.WorkBranchName(runID, "merge.int")
+	return map[string]any{
+		"repo_url":            "https://example.com/org/repo.git",
+		"target_branch":       target,
+		"latest_target_sha":   latestTip,
+		"latest_target_epoch": 1,
+		"pending_acks": []any{map[string]any{
+			"request_id":       "req-staged",
+			"run_id":           runID,
+			"merge_node_addr":  "merge.int",
+			"merge_epoch":      1,
+			"source_node_addr": "worker.a",
+			"source_epoch":     1,
+			"candidate_branch": git.WorkBranchName(runID, "worker.a"),
+			"target_branch":    target,
+			"result": map[string]any{
+				"Status":          string(runner.MergeStatusSucceeded),
+				"TargetBranch":    target,
+				"LatestTargetSHA": "",
+				"MergedCommitSHA": "shaOld",
+			},
+			"occurred_at": "2026-12-05T00:00:00Z",
+		}},
+	}
+}
+
+func TestMergeActor_FlushPendingAcksStampsLatestTargetSHA(t *testing.T) {
+	t.Parallel()
+	runID := "run-ack-stamp"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	notifier := &fakeRunMergeNotifier{}
+	a, sm := newTestMergeActor(t, actorID, newFakeSlotManager(1), &fakeMergeWorkerDispatcher{}, &fakeConfigResolver{}, notifier, &fakeReminderScheduler{})
+	seedPersistedMergeState(t, sm, stagedAckMergeState(runID, "shaNew"))
+
+	a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
+
+	delivered := notifier.Notifications()
+	require.Len(t, delivered, 1)
+	assert.Equal(t, "shaNew", delivered[0].Result.LatestTargetSHA,
+		"the producer must stamp the persisted authoritative tip before delivery")
+	assert.Equal(t, "req-staged", delivered[0].RequestID,
+		"stamping must not rewrite the outbox clear key")
+	assert.Equal(t, "shaOld", delivered[0].Result.MergedCommitSHA,
+		"the candidate's own merge commit must stay untouched")
+}
+
+func TestMergeActor_FlushPendingAcksClearsOnAccepted(t *testing.T) {
+	t.Parallel()
+	runID := "run-ack-clear"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	notifier := &fakeRunMergeNotifier{}
+	rem := &fakeReminderScheduler{}
+	a, sm := newTestMergeActor(t, actorID, newFakeSlotManager(1), &fakeMergeWorkerDispatcher{}, &fakeConfigResolver{}, notifier, rem)
+	seedPersistedMergeState(t, sm, stagedAckMergeState(runID, "shaNew"))
+
+	a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
+
+	assert.Equal(t, 0, ackCount(t, loadPersistedMergeStateMap(t, sm)),
+		"an accepted acknowledgement must clear the outbox row by request id")
+	assert.Contains(t, rem.unregistered, merge.ActorType+"/"+actorID+"/"+merge.DefaultAckRetryReminderName,
+		"an empty outbox must unregister the ack retry reminder")
+}
+
+func ackCount(t *testing.T, state map[string]any) int {
+	t.Helper()
+	raw, ok := state["pending_acks"]
+	if !ok {
+		return 0
+	}
+	acks, ok := raw.([]any)
+	require.True(t, ok, "pending_acks must decode as a JSON array")
+	return len(acks)
+}
+
+// TestMergeActor_FlushPendingAcksPreservesPaddedLatestTargetSHA pins the producer side of the
+// verbatim-tip contract: whitespace in the persisted SHA is used only to decide whether the tip is
+// blank, never stripped from the delivered field. Trimming here would make the producer and the
+// consumer disagree about the authoritative tip and regress the verbatim-success invariant.
+func TestMergeActor_FlushPendingAcksPreservesPaddedLatestTargetSHA(t *testing.T) {
+	t.Parallel()
+	runID := "run-ack-padded"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	paddedTip := " " + sha2 + "  "
+	notifier := &fakeRunMergeNotifier{}
+	a, sm := newTestMergeActor(t, actorID, newFakeSlotManager(1), &fakeMergeWorkerDispatcher{}, &fakeConfigResolver{}, notifier, &fakeReminderScheduler{})
+	seedPersistedMergeState(t, sm, stagedAckMergeState(runID, paddedTip))
+
+	a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
+
+	delivered := notifier.Notifications()
+	require.Len(t, delivered, 1)
+	assert.Equal(t, paddedTip, delivered[0].Result.LatestTargetSHA,
+		"the delivered tip must be byte-for-byte identical to the persisted authoritative SHA")
+	assert.Equal(t, "req-staged", delivered[0].RequestID,
+		"stamping must not rewrite the outbox clear key")
+}
+
+// stagedTwoAckMergeState stages two durable outbox rows with distinct request ids so a test can
+// prove that clearing is request-id scoped and that stamping never rewrites the durable payload.
+func stagedTwoAckMergeState(runID, latestTip string) map[string]any {
+	target := git.WorkBranchName(runID, "merge.int")
+	row := func(requestID string) map[string]any {
+		return map[string]any{
+			"request_id":       requestID,
+			"run_id":           runID,
+			"merge_node_addr":  "merge.int",
+			"merge_epoch":      1,
+			"source_node_addr": "worker.a",
+			"source_epoch":     1,
+			"candidate_branch": git.WorkBranchName(runID, "worker.a"),
+			"target_branch":    target,
+			"result": map[string]any{
+				"Status":          string(runner.MergeStatusSucceeded),
+				"TargetBranch":    target,
+				"LatestTargetSHA": "",
+				"MergedCommitSHA": "shaOld",
+			},
+			"occurred_at": "2026-12-05T00:00:00Z",
+		}
+	}
+	return map[string]any{
+		"repo_url":            "https://example.com/org/repo.git",
+		"target_branch":       target,
+		"latest_target_sha":   latestTip,
+		"latest_target_epoch": 1,
+		"pending_acks":        []any{row("req-a"), row("req-b")},
+	}
+}
+
+// TestMergeActor_FlushPendingAcksClearsOnlyAcknowledgedRequestID pins producer obligations 3 and 4:
+// an accepted acknowledgement clears exactly its own request id, and a retryable acknowledgement
+// leaves the durable row byte-for-byte unchanged even though the delivered copy was stamped.
+func TestMergeActor_FlushPendingAcksClearsOnlyAcknowledgedRequestID(t *testing.T) {
+	t.Parallel()
+	runID := "run-ack-scoped"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	notifier := &fakeRunMergeNotifier{}
+	notifier.resultFn = func(notice merge.MergeCandidateNotification) (*merge.MergeAckResult, error) {
+		if notice.RequestID == "req-b" {
+			return nil, errors.New("run actor unavailable")
+		}
+		return &merge.MergeAckResult{Accepted: true}, nil
+	}
+	rem := &fakeReminderScheduler{}
+	a, sm := newTestMergeActor(t, actorID, newFakeSlotManager(1), &fakeMergeWorkerDispatcher{}, &fakeConfigResolver{}, notifier, rem)
+	seedPersistedMergeState(t, sm, stagedTwoAckMergeState(runID, "shaNew"))
+
+	a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
+
+	state := loadPersistedMergeStateMap(t, sm)
+	require.Equal(t, 1, ackCount(t, state), "only the acknowledged request id may leave the outbox")
+	remaining := state["pending_acks"].([]any)[0].(map[string]any)
+	assert.Equal(t, "req-b", remaining["request_id"],
+		"the retryable row must be the one that survives")
+	durableTip, _ := remaining["result"].(map[string]any)["latest_target_sha"].(string)
+	assert.Equal(t, "", durableTip,
+		"stamping the delivered copy must never rewrite the durable outbox row")
+	assert.Equal(t, "shaNew", state["latest_target_sha"],
+		"the persisted authoritative tip must be untouched by delivery")
+	reminderKey := merge.ActorType + "/" + actorID + "/" + merge.DefaultAckRetryReminderName
+	assert.Contains(t, rem.registered, reminderKey,
+		"a retryable acknowledgement must keep the ack retry reminder registered")
+	assert.NotContains(t, rem.unregistered, reminderKey,
+		"the ack retry reminder must survive while a durable row is still pending")
+
+	notifier.resultFn = func(merge.MergeCandidateNotification) (*merge.MergeAckResult, error) {
+		return &merge.MergeAckResult{Accepted: true}, nil
+	}
+	a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
+
+	assert.Equal(t, 0, ackCount(t, loadPersistedMergeStateMap(t, sm)),
+		"redelivery acceptance must drain the remaining row")
+	assert.Contains(t, rem.unregistered, reminderKey,
+		"the ack retry reminder must be unregistered once the outbox empties")
+}

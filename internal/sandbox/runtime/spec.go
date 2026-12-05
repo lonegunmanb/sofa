@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"strings"
@@ -94,6 +95,9 @@ type SessionMountLayout struct {
 	NestingStorageVolume string
 	HandshakeEnv         []string
 	Env                  []string
+	// AllocatedDevices are the concrete devices leased to this execution. Empty preserves the
+	// unconstrained behaviour; each NVIDIA GPU becomes one CDI --device flag.
+	AllocatedDevices []sandboxspec.AllocatedDevice
 	// RoleMounts are additional non-role-scoped bind mounts rendered after the single-role
 	// system mounts and before the workspace mounts. The shared node container uses them to
 	// carry both the work and the qc harness/skills/tools/session-store trees at once.
@@ -127,6 +131,7 @@ type NodeContainerSpec struct {
 	PublishPluginPort    bool
 	Entrypoint           string
 	NestingStorageVolume string
+	AllocatedDevices     []sandboxspec.AllocatedDevice
 }
 
 // NodeContainerHandle exposes the started node container plus the optional nesting sidecar.
@@ -156,6 +161,9 @@ type GatekeeperRunSpec struct {
 	// command inside the already-running node container instead of starting one short-lived
 	// container per gatekeeper.
 	ExistingContainerName string
+	// AllocatedDevices drives both the container CDI flags and the host CUDA_VISIBLE_DEVICES
+	// overlay, so a gatekeeper can never see a card the worker was not leased.
+	AllocatedDevices []sandboxspec.AllocatedDevice
 }
 
 // GatekeeperFailure captures deterministic evidence when a gatekeeper command fails, times out,
@@ -542,8 +550,39 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 		args = append(args, "-v", wm.FlagValue())
 	}
 
+	deviceArgs, err := deviceRunArgs(layout.AllocatedDevices)
+	if err != nil {
+		return nil, err
+	}
+	args = append(args, deviceArgs...)
+
 	args = append(args, layout.Sandbox.Image)
 	args = append(args, layout.Args...)
+	return args, nil
+}
+
+// cdiDeviceIDPattern is the frozen alphabet for an NVIDIA CDI device id. A value outside it is
+// rejected before it can reach a container runtime argv.
+var cdiDeviceIDPattern = regexp.MustCompile(`^[A-Za-z0-9_.:-]+$`)
+
+// deviceRunArgs renders one "--device nvidia.com/gpu=<id>" pair per allocated NVIDIA GPU, in
+// allocation order. Apple GPUs (unified memory, no CDI vendor spec) and any other vendor/type are
+// skipped: emitting a flag for them would make the container fail to start. An id that does not
+// match cdiDeviceIDPattern aborts the whole arg list rather than silently widening the GPU view.
+func deviceRunArgs(devices []sandboxspec.AllocatedDevice) ([]string, error) {
+	if len(devices) == 0 {
+		return nil, nil
+	}
+	args := make([]string, 0, 2*len(devices))
+	for _, device := range devices {
+		if device.Vendor != "nvidia" || device.Type != "gpu" {
+			continue
+		}
+		if !cdiDeviceIDPattern.MatchString(device.ID) {
+			return nil, fmt.Errorf("allocated %s/%s device id %q is not a valid CDI device id", device.Vendor, device.Type, device.ID)
+		}
+		args = append(args, "--device", "nvidia.com/gpu="+device.ID)
+	}
 	return args, nil
 }
 

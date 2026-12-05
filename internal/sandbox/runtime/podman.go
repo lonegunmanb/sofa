@@ -707,6 +707,7 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 		// A gatekeeper always runs against a fresh engine: a persistent Work image store supplied
 		// by the caller must never influence the gate.
 		NestingStorageVolume: "",
+		AllocatedDevices:     spec.AllocatedDevices,
 	})
 	if err != nil {
 		return nil, err
@@ -1231,6 +1232,7 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 		ReadOnlyArtifacts:    false,
 		NestingStorageVolume: spec.NestingStorageVolume,
 		RoleMounts:           nodeContainerRoleMounts(spec),
+		AllocatedDevices:     spec.AllocatedDevices,
 	}
 	// On Linux the plugin socket directory is bind-mounted, so every round can create a fresh
 	// unix socket without restarting the container. Other hosts publish one TCP port instead.

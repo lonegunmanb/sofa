@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/git"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 )
 
@@ -96,9 +97,29 @@ type HostEngineOptions struct {
 
 // HostEngine implements Engine by running commands directly on the host without a container.
 type HostEngine struct {
-	GitAdapter     git.Adapter
-	BaseEnv        func() []string
-	DefaultTimeout time.Duration
+	GitAdapter git.Adapter
+	BaseEnv    func() []string
+	// allocatedDevices/deviceScoped carry the lease this engine executes under (see
+	// WithAllocatedDevices). They stay unexported so a scoped engine is only ever produced through
+	// the builder, which keeps value clones made by callers scoped too.
+	allocatedDevices []sandboxspec.AllocatedDevice
+	deviceScoped     bool
+	DefaultTimeout   time.Duration
+}
+
+// WithAllocatedDevices returns a copy of the engine scoped to devices. A scoped engine forces
+// CUDA_VISIBLE_DEVICES to exactly the leased ids on Linux (and to the empty string when nothing was
+// leased), applied after both base-env sanitisation and the caller's env map, so neither an
+// inherited parent value nor a tool env_ref can widen or hide the device set. An unscoped engine
+// leaves the device view to its caller (the runner overlays host tool exec via WithHostDeviceEnv).
+func (e *HostEngine) WithAllocatedDevices(devices []sandboxspec.AllocatedDevice) *HostEngine {
+	if e == nil {
+		return nil
+	}
+	clone := *e
+	clone.allocatedDevices = append([]sandboxspec.AllocatedDevice(nil), devices...)
+	clone.deviceScoped = true
+	return &clone
 }
 
 // NewHostEngine constructs a HostEngine with git CLI default and os.Environ base env defaults.
@@ -187,7 +208,7 @@ func (e *HostEngine) Exec(ctx context.Context, containerName, workDir string, co
 
 	cmd := exec.CommandContext(runCtx, command[0], command[1:]...)
 	cmd.Dir = dir
-	cmd.Env = mergeHostEnv(SanitizeHostBaseEnv(e.baseEnv()), env)
+	cmd.Env = mergeHostEnv(mergeHostEnv(SanitizeHostBaseEnv(e.baseEnv()), env), e.deviceEnv())
 	cmd.WaitDelay = 2 * time.Second
 	if stdin != nil {
 		cmd.Stdin = stdin
@@ -267,6 +288,41 @@ func mergeHostEnv(base []string, overlay map[string]string) []string {
 	return out
 }
 
+// HostDeviceEnv derives the CUDA device visibility overlay for a host-runtime execution. Only
+// Linux is isolated: on Linux the key is always present, so a lease without an NVIDIA GPU sees
+// zero cards instead of every card on the machine (an absent CUDA_VISIBLE_DEVICES means "all").
+// Apple GPUs and any other vendor/type contribute no ids. Non-Linux hosts return nil so their
+// environment is untouched.
+func HostDeviceEnv(devices []sandboxspec.AllocatedDevice, hostOS string) map[string]string {
+	if hostOS != "linux" {
+		return nil
+	}
+	ids := make([]string, 0, len(devices))
+	for _, device := range devices {
+		if device.Vendor != "nvidia" || device.Type != "gpu" {
+			continue
+		}
+		ids = append(ids, device.ID)
+	}
+	return map[string]string{"CUDA_VISIBLE_DEVICES": strings.Join(ids, ",")}
+}
+
+// WithHostDeviceEnv returns base with its inherited CUDA_VISIBLE_DEVICES replaced (never
+// duplicated) by HostDeviceEnv's derivation. The comparison is case-insensitive so a lowercase
+// parent entry cannot survive next to the injected one and leak the host GPU set.
+func WithHostDeviceEnv(base []string, devices []sandboxspec.AllocatedDevice, hostOS string) []string {
+	return mergeHostEnv(base, HostDeviceEnv(devices, hostOS))
+}
+
+// deviceEnv is the lease overlay Exec applies last, so neither an inherited variable nor a tool's
+// own env_refs can widen or hide the leased device set.
+func (e *HostEngine) deviceEnv() map[string]string {
+	if e == nil || !e.deviceScoped {
+		return nil
+	}
+	return HostDeviceEnv(e.allocatedDevices, goruntime.GOOS)
+}
+
 // RunGatekeepers sequentially executes each gatekeeper directly on the host. Semantics mirror
 // PodmanEngine.RunGatekeepers: per-gatekeeper timeout and ExpectExitCode, and for
 // RequireCleanTree a pre/post snapshot that rejects and restores any introduced workspace change.
@@ -307,7 +363,7 @@ func (e *HostEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec,
 	}
 
 	ga := e.gitAdapter()
-	baseEnv := SanitizeHostBaseEnv(e.baseEnv())
+	baseEnv := WithHostDeviceEnv(SanitizeHostBaseEnv(e.baseEnv()), spec.AllocatedDevices, goruntime.GOOS)
 	for _, gk := range gatekeepers {
 		if len(gk.Command) == 0 || strings.TrimSpace(gk.Command[0]) == "" {
 			return nil, fmt.Errorf("gatekeeper %q command must not be empty", gk.Name)

@@ -83,10 +83,10 @@ func (l *HostSessionLauncher) Launch(ctx context.Context, req SessionLaunchReque
 	if timeout <= 0 {
 		timeout = defaultHostStartTimeout
 	}
-	opener, err := harnessruntime.NewHostSubprocessOpener(
+	opener, err := newHostSubprocessOpener(
 		prepared.HostPath,
 		req.MountLayout.HostWorkspaceDir,
-		l.baseEnv(),
+		sandboxruntime.WithHostDeviceEnv(l.baseEnv(), req.MountLayout.AllocatedDevices, goruntime.GOOS),
 		harnessruntime.OpenerOptions{
 			Logger:       req.PluginLogger,
 			SyncStderr:   req.PluginStderr,

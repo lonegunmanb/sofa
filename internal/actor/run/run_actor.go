@@ -2706,6 +2706,18 @@ func nonEmptyString(values ...string) string {
 	return ""
 }
 
+// firstNonBlankVerbatim returns the first value whose trimmed form is non-empty without modifying
+// the returned bytes. Whitespace is only used to decide blankness: an authoritative SHA that carries
+// padding is returned exactly as delivered.
+func firstNonBlankVerbatim(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+	return ""
+}
+
 func mergeEventForRuntimeStatus(status string) protocol.MergeEvent {
 	switch status {
 	case string(runner.MergeStatusSucceeded):
@@ -4094,18 +4106,13 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 		return &OnMergeCandidateResultResp{Accepted: accepted, IgnoredStale: true, RunStatus: st.Status}, nil
 	}
 
-	repoURL := mRec.RepoURL
-	targetBranch := nonEmptyString(mRec.TargetBranch, notice.TargetBranch)
 	a.mu.Unlock()
 
-	authoritativeTip := ""
-	if notice.Result.Status == runner.MergeStatusSucceeded && repoURL != "" && targetBranch != "" {
-		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		if mergeState, stateErr := a.opts.MergeController.GetMergeState(stepCtx, repoURL, targetBranch); stateErr == nil && mergeState != nil {
-			authoritativeTip = strings.TrimSpace(mergeState.LatestTargetSHA)
-		}
-		cancelStep()
-	}
+	// MergeActor stamps Result.LatestTargetSHA; RunActor must never call back into MergeActor here
+	// (deadlock, issue #16). Only non-blank values are selected, but the selected bytes are kept
+	// verbatim so a padded authoritative SHA still round-trips unchanged.
+	authoritativeTip := firstNonBlankVerbatim(notice.Result.LatestTargetSHA, notice.Result.MergedCommitSHA)
+	noticeMergedTip := firstNonBlankVerbatim(notice.Result.MergedCommitSHA)
 
 	a.mu.Lock()
 	st, exists, err = a.loadStateLocked(ctx)
@@ -4168,18 +4175,16 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 				mRec.TargetBranch = rawNoticeBranch
 				mRec.WorkBranch = rawNoticeBranch
 			}
-			completedTip := authoritativeTip
-			if completedTip == "" {
-				completedTip = rawNoticeLatest
-			}
+			// Both notification SHAs were blank: pass no tip so applyMergeCompletedLocked keeps
+			// the tip already persisted on the merge record instead of writing blank bytes.
 			applyMergeCompletedLocked(
 				&st,
 				mRec,
 				notice.SourceNodeAddr,
 				notice.SourceEpoch,
 				notice.RequestID,
-				completedTip,
-				notice.Result.MergedCommitSHA,
+				authoritativeTip,
+				noticeMergedTip,
 				sameEpoch,
 			)
 			shouldReconcile = true
@@ -4235,8 +4240,8 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 				mRec.TargetBranch = rawNoticeBranch
 				mRec.WorkBranch = rawNoticeBranch
 			}
-			if rawNoticeLatest != "" {
-				mRec.LatestTargetSHA = rawNoticeLatest
+			if tip := firstNonBlankVerbatim(rawNoticeLatest); tip != "" {
+				mRec.LatestTargetSHA = tip
 			}
 		} else if trimmed := strings.TrimSpace(rawNoticeLatest); trimmed != "" {
 			mRec.LatestTargetSHA = trimmed
@@ -4248,8 +4253,8 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 			mRec.TargetBranch = rawNoticeBranch
 			mRec.WorkBranch = rawNoticeBranch
 		}
-		if rawNoticeLatest != "" {
-			mRec.LatestTargetSHA = rawNoticeLatest
+		if tip := firstNonBlankVerbatim(rawNoticeLatest); tip != "" {
+			mRec.LatestTargetSHA = tip
 		}
 		errMsg := nonEmptyString(notice.ErrorMessage, notice.Result.FailureReport, "merge candidate failed")
 		_ = applyMergeFailedLocked(&st, mRec, notice.SourceNodeAddr, notice.SourceEpoch, notice.RequestID, errMsg, sameEpoch)
@@ -4272,16 +4277,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 
 	if a.opts.ClientProvider != nil {
 		if !isTerminalRunStatus(st.Status) && st.Status != RunStatusDeleted {
-			if a.opts.ReminderScheduler != nil && a.ID() != "" {
-				_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
-					ctx,
-					RunActorType,
-					a.ID(),
-					a.opts.ReconcileReminder,
-					protocol.DefaultRelayWakeDelay,
-					a.opts.ReconcileInterval,
-				)
-			}
+			a.scheduleReconcileReminder(ctx)
 		}
 		return &OnMergeCandidateResultResp{Accepted: true, Duplicate: duplicate, RunStatus: st.Status}, nil
 	}
@@ -4316,9 +4312,29 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	}
 
 	if shouldReconcile {
-		_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "merge_result"})
+		// Reconcile enqueues merge candidates and may read merge state, so it must run on its own
+		// actor invocation. Running it here would nest MergeActor calls inside a merge delivery
+		// turn and reintroduce the issue #16 deadlock (FR-001) in every configuration, including
+		// direct/embedded mode.
+		a.scheduleReconcileReminder(ctx)
 	}
 	return &OnMergeCandidateResultResp{Accepted: true, Duplicate: duplicate, RunStatus: st.Status}, nil
+}
+
+// scheduleReconcileReminder defers the post-notification reconcile to a later actor invocation
+// (Dapr reminder in distributed mode, driven explicitly by the embedder in direct mode).
+func (a *RunActor) scheduleReconcileReminder(ctx context.Context) {
+	if a.opts.ReminderScheduler == nil || a.ID() == "" {
+		return
+	}
+	_ = a.opts.ReminderScheduler.EnsureReconcileReminder(
+		ctx,
+		RunActorType,
+		a.ID(),
+		a.opts.ReconcileReminder,
+		protocol.DefaultRelayWakeDelay,
+		a.opts.ReconcileInterval,
+	)
 }
 
 // PauseRun handles mode="planned" (PAUSING until active workers finish) and mode="immediate" (abort active workers).

@@ -123,6 +123,7 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		PluginSocketDir:      pluginSocketDir,
 		PublishPluginPort:    publishPluginPort,
 		NestingStorageVolume: p.NestingStorageVolume,
+		AllocatedDevices:     p.Req.AllocatedDevices,
 	}
 
 	startCtx, cancel := context.WithTimeout(ctx, nodeContainerTimeout)
