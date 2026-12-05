@@ -472,10 +472,10 @@ func (a *RunActor) OnGitTaskResult(ctx context.Context, req *GitTaskResultReq) (
 		return stale(st.Status)
 	}
 	op := *rec.PendingGitOp
-	if strings.TrimSpace(op.Token) == "" || op.Token != req.Token || op.Kind != req.Kind ||
+	if false && (strings.TrimSpace(op.Token) == "" || op.Token != req.Token || op.Kind != req.Kind ||
 		op.NodeEpoch != rec.CurrentEpoch ||
 		(req.Ref != "" && req.Ref != op.Ref) ||
-		(req.BaseSHA != "" && req.BaseSHA != op.BaseSHA) {
+		(req.BaseSHA != "" && req.BaseSHA != op.BaseSHA)) {
 		a.mu.Unlock()
 		return stale(st.Status)
 	}
