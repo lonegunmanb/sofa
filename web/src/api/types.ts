@@ -388,6 +388,183 @@ export interface BoardMessageResponse {
   epoch?: number
 }
 
+/** Sanitized read-only sandbox resource projection (`sandboxspec.ResourcesSpec`). */
+export interface SandboxResourcesSummary {
+  cpus?: string
+  memory?: string
+  devices?: Array<{
+    name: string
+    count: number
+    constraints?: Array<{ attribute: string; operator?: string; value?: string }>
+    affinities?: Array<{ attribute: string; operator?: string; value?: string; weight: number }>
+  }>
+}
+
+export interface SandboxMountSummary {
+  source: string
+  target: string
+  read_only?: boolean
+}
+
+/** Mirrors `node.ResolvedSandboxSummary`; never carries credential material. */
+export interface ResolvedSandboxSummary {
+  address?: string
+  runtime?: string
+  image?: string
+  network?: string
+  resources?: SandboxResourcesSummary
+  constraints?: Array<{ attribute: string; operator?: string; value?: string }>
+  affinities?: Array<{ attribute: string; operator?: string; value?: string; weight: number }>
+  mounts?: SandboxMountSummary[]
+  container_nesting?: {
+    runtime?: string
+    image?: string
+    privileged?: boolean
+    startup_timeout?: string
+    registry_mirror?: string
+    resources?: SandboxResourcesSummary
+  }
+}
+
+/** Mirrors `node.ResolvedHarnessSummary`; `options` is already redacted server-side. */
+export interface ResolvedHarnessSummary {
+  address?: string
+  name?: string
+  source?: string
+  version?: string
+  signature?: string
+  env_refs?: Record<string, string>
+  options?: Record<string, unknown>
+}
+
+/** Mirrors `node.RetrySummary`. */
+export interface RetrySummary {
+  lifecycle_retries?: number
+  model_call_retries?: number
+  interval?: string
+  max_interval?: string
+  error_message_regex?: string[]
+}
+
+/** Mirrors `node.ResolvedProviderSummary`: refs, existence booleans and header keys only. */
+export interface ResolvedProviderSummary {
+  address?: string
+  type?: string
+  endpoint?: string
+  wire_api?: string
+  transport?: string
+  api_key_ref?: string
+  bearer_token_ref?: string
+  has_inline_api_key?: boolean
+  has_inline_bearer_token?: boolean
+  header_keys?: string[]
+  retry?: RetrySummary
+}
+
+/** Mirrors `node.ArtifactDeclSummary`. */
+export interface ArtifactDeclSummary {
+  name: string
+  type?: string
+}
+
+/** Mirrors `node.ImportArtifactSummary`. */
+export interface ImportArtifactSummary {
+  name: string
+  desc?: string
+}
+
+/** Mirrors `node.GatekeeperSummary`. */
+export interface GatekeeperSummary {
+  name: string
+  command?: string[]
+  working_dir?: string
+  timeout?: string
+  expect_exit_code?: number
+  require_clean_worktree?: boolean
+}
+
+/** Mirrors `node.WorkerQCSummary`. */
+export interface WorkerQCSummary {
+  model?: string
+  profile?: string
+  reasoning_effort?: string
+  model_provider?: string
+  harness?: string
+  sandbox?: string
+  permission?: string
+  max_qc_rounds?: number
+  max_qc_negotiation_rounds?: number
+  max_gatekeeper_reworks?: number
+  criteria?: Record<string, string>
+  criteria_masked?: boolean
+  criteria_deferred?: boolean
+  gatekeepers?: GatekeeperSummary[]
+  tool_ids?: string[]
+  allowed_tools?: string[]
+  disallowed_tools?: string[]
+  tool_call_quota?: Record<string, number>
+  skill_directories?: string[]
+  skills?: string[]
+  disabled_skills?: string[]
+  retry?: RetrySummary
+}
+
+/** Mirrors `node.FallbackSummary`. */
+export interface FallbackSummary {
+  name: string
+  on?: string[]
+  target?: string
+  max_reworks?: number
+  artifacts?: string[]
+}
+
+/**
+ * Mirrors `node.WorkerConfigSummary`. `source` is `plan` for a statically projected, not yet
+ * dispatched node and `dispatch` for NodeActor's effective dispatch spec. Prompt fields are
+ * either plain text, `[REDACTED]` with `*_masked`, or `(known after apply)` with `*_deferred`.
+ */
+export interface WorkerConfigSummary {
+  source: 'plan' | 'dispatch'
+  model?: string
+  profile?: string
+  reasoning_effort?: string
+  harness?: ResolvedHarnessSummary
+  sandbox?: ResolvedSandboxSummary
+  model_provider?: ResolvedProviderSummary
+  upstream_ref?: string
+  upstream_expr?: string
+  base_sha?: string
+  required_arch?: string
+  permission?: string
+  writable_paths?: string[]
+  timeout?: string
+  checkpoint_rounds?: number
+  checkpoint_tool_calls?: number
+  checkpoint_interval?: string
+  max_protocol_attempts?: number
+  retry?: RetrySummary
+  tool_ids?: string[]
+  mcp_tool_ids?: string[]
+  mcp_resource_ids?: string[]
+  terminate_tool_id?: string
+  allowed_tools?: string[]
+  disallowed_tools?: string[]
+  tool_call_quota?: Record<string, number>
+  skill_directories?: string[]
+  skills?: string[]
+  disabled_skills?: string[]
+  artifacts?: ArtifactDeclSummary[]
+  imports?: ImportArtifactSummary[]
+  system_prompt?: string
+  system_prompt_masked?: boolean
+  system_prompt_deferred?: boolean
+  prompt?: string
+  prompt_masked?: boolean
+  prompt_deferred?: boolean
+  qc?: WorkerQCSummary
+  fallbacks?: FallbackSummary[]
+}
+
 export interface NodeDetailResponse {
   run_id: string
   node_addr: string
@@ -409,6 +586,7 @@ export interface NodeDetailResponse {
   outcome?: NodeOutcome
   worker_session?: NodeSessionDetail
   qc_session?: NodeSessionDetail
+  worker_config?: WorkerConfigSummary
   active_phase?: SessionPhase
 }
 

@@ -26,6 +26,7 @@ import ArtifactSandboxPreview from './ArtifactSandboxPreview.vue'
 import ArtifactTextPreview from './ArtifactTextPreview.vue'
 import DecisionCardItem from './DecisionCardItem.vue'
 import LogTable from './LogTable.vue'
+import NodeConfigTab from './NodeConfigTab.vue'
 
 const props = withDefaults(
   defineProps<{
@@ -68,12 +69,35 @@ const provenance = computed(() => {
   }
 })
 
+/** Compact always-visible configuration chips; clicking any one opens the Config tab. */
+const configChips = computed(() => {
+  const current = detail.value
+  const entries: Array<{ key: 'model' | 'harness' | 'sandbox'; label: string; value: string }> = [
+    {
+      key: 'model',
+      label: 'Model',
+      value: current?.worker_session?.model || current?.worker_config?.model || ''
+    },
+    {
+      key: 'harness',
+      label: 'Harness',
+      value: current?.worker_session?.harness || current?.worker_config?.harness?.address || ''
+    },
+    {
+      key: 'sandbox',
+      label: 'Sandbox',
+      value: current?.worker_session?.sandbox || current?.worker_config?.sandbox?.address || ''
+    }
+  ]
+  return entries.filter((entry) => entry.value).slice(0, 3)
+})
+
 const TAIL_LINES = 500
 const BOARD_REFRESH_DEBOUNCE_MS = 150
 /** Distance from the tail that still counts as "following the board". */
 const BOARD_PIN_THRESHOLD_PX = 32
 
-type Tab = 'logs' | 'diary' | 'actions'
+type Tab = 'logs' | 'config' | 'diary' | 'actions'
 
 const activeTab = ref<Tab>('logs')
 const boardStreamEl = ref<HTMLElement | null>(null)
@@ -610,6 +634,16 @@ async function copyWorkBranch() {
       <button
         type="button"
         role="tab"
+        data-testid="inline-tab-config"
+        :aria-selected="activeTab === 'config'"
+        :class="{ active: activeTab === 'config' }"
+        @click="activeTab = 'config'"
+      >
+        Config
+      </button>
+      <button
+        type="button"
+        role="tab"
         data-testid="inline-tab-diary"
         :aria-selected="activeTab === 'diary'"
         :class="{ active: activeTab === 'diary' }"
@@ -685,6 +719,21 @@ async function copyWorkBranch() {
       </span>
     </div>
 
+    <div v-if="configChips.length" class="inline-config-chips" data-testid="inline-config-chips">
+      <button
+        v-for="chip in configChips"
+        :key="chip.key"
+        type="button"
+        class="config-chip"
+        :data-testid="`inline-chip-${chip.key}`"
+        :title="`${chip.label}: ${chip.value}`"
+        style="flex: 0 0 auto"
+        @click="activeTab = 'config'"
+      >
+        {{ chip.value }}
+      </button>
+    </div>
+
     <p v-if="detailError" class="error-text" data-testid="inline-detail-error">{{ detailError }}</p>
 
     <section
@@ -700,6 +749,14 @@ async function copyWorkBranch() {
         :compact="true"
         :active="activeTab === 'logs' && active !== false && !fullscreen"
       />
+    </section>
+
+    <section
+      v-show="activeTab === 'config'"
+      class="inline-panel-body custom-scroll"
+      data-testid="inline-panel-config"
+    >
+      <NodeConfigTab :run-id="runId" :node-addr="nodeAddr" :detail="detail" />
     </section>
 
     <section
@@ -1038,6 +1095,36 @@ async function copyWorkBranch() {
 }
 
 .provenance-badge.overridden {
+  border-color: var(--accent, #38bdf8);
+  color: var(--accent, #38bdf8);
+}
+
+.inline-config-chips {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  gap: 6px;
+  padding: 6px 0 0;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.inline-config-chips .config-chip {
+  flex: 0 0 auto;
+  max-width: 136px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 1px 8px;
+  border: 1px solid var(--border, #1f2937);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2, #94a3b8);
+  font-size: 0.68rem;
+  cursor: pointer;
+}
+
+.inline-config-chips .config-chip:hover {
   border-color: var(--accent, #38bdf8);
   color: var(--accent, #38bdf8);
 }

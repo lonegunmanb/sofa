@@ -663,14 +663,16 @@ func selectHealthyWorker(procs []registry.ProcessRecord) (registry.ProcessRecord
 	return best, found
 }
 
-// mirrorAfterSteps best-effort publishes the chain to the host NodeActor read model.
-// Merge hosts have no NodeActor, so their chain stays authoritative in the RunActor only.
-func (a *RunActor) mirrorAfterSteps(ctx context.Context, st *persistedRunState, rec *nodeStateRecord) {
-	if rec == nil || a.opts.NodeController == nil || len(rec.AfterSteps) == 0 {
-		return
+// afterStepsMirrorOf renders the host read-model request of a chain. It only reads the record, so
+// a caller may render it under the actor lock and perform the RPC once the lock is released.
+// Merge and dynamic_worker hosts have no NodeActor, so their chain stays authoritative in the
+// RunActor only.
+func afterStepsMirrorOf(rec *nodeStateRecord) *node.RecordAfterStepsReq {
+	if rec == nil || len(rec.AfterSteps) == 0 {
+		return nil
 	}
 	if rec.Kind == "merge" || rec.Kind == "dynamic_worker" {
-		return
+		return nil
 	}
 	req := &node.RecordAfterStepsReq{AfterSteps: make([]node.AfterStepRecord, 0, len(rec.AfterSteps))}
 	for _, step := range rec.AfterSteps {
@@ -696,10 +698,19 @@ func (a *RunActor) mirrorAfterSteps(ctx context.Context, st *persistedRunState, 
 		}
 		req.AfterSteps = append(req.AfterSteps, mirror)
 	}
-	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	return req
+}
+
+// recordAfterStepsMirror best-effort publishes a rendered chain to the host NodeActor read model.
+// It is never called with a.mu held: the callback re-enters this very actor (or its host) and the
+// mirror is only a convenience, so a failure must never fail the run.
+func (a *RunActor) recordAfterStepsMirror(ctx context.Context, runID, canon string, req *node.RecordAfterStepsReq) {
+	if req == nil || a.opts.NodeController == nil || canon == "" {
+		return
+	}
+	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
 	defer cancel()
-	// The mirror is a read-model convenience: a failure must never fail the run.
-	_, _ = a.opts.NodeController.RecordAfterSteps(stepCtx, st.RunID, rec.CanonicalAddress, req)
+	_, _ = a.opts.NodeController.RecordAfterSteps(stepCtx, runID, canon, req)
 }
 
 // clearAfterStepsMirror best-effort clears the NodeActor read model of a host whose chain
@@ -785,13 +796,14 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 	}
 
 	if st.Status == RunStatusFailed {
-		a.mirrorAfterSteps(ctx, &st, rec)
+		mirrorReq := afterStepsMirrorOf(rec)
 		hostRecCopy = snapshotNodeState(rec)
 		if err := a.saveStateLocked(ctx, st); err != nil {
 			a.mu.Unlock()
 			return nil, err
 		}
 		a.mu.Unlock()
+		a.recordAfterStepsMirror(ctx, st.RunID, hostRecCopy.CanonicalAddress, mirrorReq)
 		a.syncOperatorAndEvents(ctx, st)
 		a.publishNodeStateEvent(ctx, st.RunID, hostRecCopy, hostRecCopy.Status, hostPrevStatus, hostPrevErr, hostRecCopy.ErrorMessage)
 		if a.opts.ReminderScheduler != nil && a.ID() != "" {
@@ -808,8 +820,10 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 	if (st.ManualPaused || st.Status == RunStatusPausing) && !hasInFlightExecution(&st) {
 		st.Status = RunStatusPaused
 	}
-	a.mirrorAfterSteps(ctx, &st, rec)
+	mirrorReq := afterStepsMirrorOf(rec)
 	hostRecCopy = snapshotNodeState(rec)
+	mirrorCanon := hostRecCopy.CanonicalAddress
+	mirrorRunID := st.RunID
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -817,10 +831,22 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 	statusChanged := st.Status != prevStatus
 	a.mu.Unlock()
 
+	// The mirror runs after the unlock: RecordAfterSteps re-enters the host NodeActor, which can
+	// synchronously call back into this RunActor, so it must never hold a.mu.
+	a.recordAfterStepsMirror(ctx, mirrorRunID, mirrorCanon, mirrorReq)
 	if statusChanged {
 		a.syncOperatorAndEvents(ctx, st)
+	} else {
+		// The run-level projection still moved (a step settled) without a status transition.
+		a.publishRunProjectionEvent(ctx, st)
 	}
 	a.publishNodeStateEvent(ctx, st.RunID, hostRecCopy, hostRecCopy.Status, hostPrevStatus, hostPrevErr, hostRecCopy.ErrorMessage)
+	if a.isAsyncMode() {
+		// The follow-up turn replays the plan; re-entering Reconcile on this callback turn would
+		// hold the Dapr turn lock across the whole next pass.
+		a.wakeReconcileAsync(ctx, "after_step")
+		return &OnAfterStepResultResp{Accepted: true, RunStatus: st.Status}, nil
+	}
 	_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "after_step"})
 	return &OnAfterStepResultResp{Accepted: true, RunStatus: st.Status}, nil
 }
@@ -1264,6 +1290,18 @@ func (a *RunActor) applyTrapSuspensionActions(ctx context.Context, st persistedR
 	}
 	// Polls run outside the lock and never gate the caller; each dispatch owns its own fencing.
 	for _, act := range res.trapPolls {
+		if a.opts.TaskDispatcher != nil {
+			a.opts.TaskDispatcher.DispatchTrapPoll(ctx, TrapPollTaskRequest{
+				RunID:        st.RunID,
+				HostNodeAddr: act.hostCanon,
+				Epoch:        act.epoch,
+				StepIndex:    act.stepIndex,
+				Token:        act.token,
+				Reason:       act.reason,
+				Req:          act.req,
+			})
+			continue
+		}
 		go a.dispatchTrapPoll(ctx, act)
 	}
 }
@@ -1429,45 +1467,8 @@ func (a *RunActor) dispatchAfterStep(ctx context.Context, act afterStepDispatch)
 	_, _ = a.OnAfterStepResult(ctx, notice)
 }
 
-// executeAfterStep selects a healthy worker and invokes `execute_action`. Transport failures
-// are reported as step failures rather than silently retried; the operator can resume.
+// executeAfterStep delegates to the shared executor so the in-process and the dispatched path run
+// exactly the same selection and invocation logic.
 func (a *RunActor) executeAfterStep(ctx context.Context, act afterStepDispatch) *AfterStepResultNotification {
-	notice := &AfterStepResultNotification{
-		RunID:        act.req.RunID,
-		HostNodeAddr: act.hostCanon,
-		Epoch:        act.epoch,
-		StepIndex:    act.stepIndex,
-	}
-	if a.opts.ActionDispatcher == nil || a.opts.ProcessLister == nil {
-		notice.ErrorMessage = "after chain dispatch is not configured"
-		return notice
-	}
-	listCtx, cancelList := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
-	procs, listErr := a.opts.ProcessLister.ListProcesses(listCtx, &registry.ListProcessesReq{})
-	cancelList()
-	if listErr != nil {
-		notice.ErrorMessage = fmt.Sprintf("list worker processes: %v", listErr)
-		return notice
-	}
-	proc, ok := selectHealthyWorker(procs.Processes)
-	if !ok {
-		notice.ErrorMessage = "no healthy worker available for after chain step"
-		return notice
-	}
-	stepCtx, cancelStep := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
-	resp, execErr := a.opts.ActionDispatcher.ExecuteAction(stepCtx, proc.AppID, act.req)
-	cancelStep()
-	if execErr != nil {
-		notice.ErrorMessage = fmt.Sprintf("execute_action on %s: %v", proc.AppID, execErr)
-		return notice
-	}
-	notice.Succeeded = resp.Accepted
-	notice.Output = afterStepOutputOf(resp.Output)
-	notice.UpdatedURL = resp.UpdatedURL
-	notice.UpdatedBranch = resp.UpdatedBranch
-	notice.UpdatedSHA = resp.UpdatedSHA
-	if !resp.Accepted {
-		notice.ErrorMessage = "worker rejected the after chain step"
-	}
-	return notice
+	return executeAfterStepTask(ctx, a.opts.ActionDispatcher, a.opts.ProcessLister, act)
 }
