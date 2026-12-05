@@ -267,39 +267,43 @@ func (a *OperatorActor) RecoverActiveRuns(ctx context.Context, req *RecoverActiv
 	for _, runID := range toWake {
 		if publisher != nil {
 			// Dual wake: the relay wake is the primary path, the reminder guarantees progress for
-			// an embedded deployment that has no relay bus. Neither may block recovery.
-			wakeCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
-			_ = publisher.PublishWake(wakeCtx, protocol.WakeEnvelope{
+			// an embedded deployment that has no relay bus. The two paths get INDEPENDENT deadlines,
+			// so a publish that burns its whole budget can never leave the fallback with an expired
+			// context, and neither may block recovery.
+			pubCtx, cancelPub := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+			_ = publisher.PublishWake(pubCtx, protocol.WakeEnvelope{
 				TargetActorType: RunActorType,
 				TargetActorID:   runID,
 				TargetMethod:    "Reconcile",
 				Reason:          reason,
 			})
+			cancelPub()
 			if reminders != nil {
+				remCtx, cancelRem := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
 				_ = reminders.EnsureReconcileReminder(
-					wakeCtx,
+					remCtx,
 					RunActorType,
 					runID,
 					DefaultReconcileReminderName,
 					protocol.DefaultRelayWakeDelay,
 					DefaultReconcileInterval,
 				)
+				cancelRem()
 			}
-			cancel()
 			resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
 			continue
 		}
 		if reconciler == nil && reminders != nil {
-			wakeCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+			remCtx, cancelRem := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
 			_ = reminders.EnsureReconcileReminder(
-				wakeCtx,
+				remCtx,
 				RunActorType,
 				runID,
 				DefaultReconcileReminderName,
 				protocol.DefaultRelayWakeDelay,
 				DefaultReconcileInterval,
 			)
-			cancel()
+			cancelRem()
 			resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
 			continue
 		}

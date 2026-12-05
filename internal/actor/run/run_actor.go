@@ -766,6 +766,58 @@ func (a *RunActor) publishTopologyFor(ctx context.Context, runID string, reason 
 }
 
 // snapshotNodeState copies a node record so a post-unlock publish can never read actor state.
+// nodeProjectionFingerprint captures the parts of a node/merge record that the dashboard renders
+// even when the node's own status and error text are unchanged: after-chain step progress, the
+// rework budget and the merge tip. Without it a payload-only mutation (a multi-source merge that
+// only advances its candidate track, or a trap step that settles under a RUNNING host) would leave
+// the cached projection stale because the status-based gate never fires.
+func nodeProjectionFingerprint(rec *nodeStateRecord) string {
+	if rec == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(rec.LatestTargetSHA)
+	b.WriteByte('|')
+	b.WriteString(rec.TargetBranch)
+	b.WriteByte('|')
+	if rec.Result != nil {
+		b.WriteString(*rec.Result)
+	}
+	b.WriteByte('|')
+	for _, art := range rec.Artifacts {
+		b.WriteString(art.ID)
+		b.WriteByte(':')
+		b.WriteString(art.SHA256)
+		b.WriteByte(',')
+	}
+	b.WriteByte('|')
+	keys := make([]string, 0, len(rec.TrapReworkCounts))
+	for k := range rec.TrapReworkCounts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(strconv.Itoa(rec.TrapReworkCounts[k]))
+		b.WriteByte(',')
+	}
+	b.WriteByte('|')
+	for _, step := range rec.AfterSteps {
+		b.WriteString(strconv.Itoa(step.Index))
+		b.WriteByte(':')
+		b.WriteString(string(step.Status))
+		b.WriteByte(':')
+		b.WriteString(step.Outcome)
+		b.WriteByte(':')
+		b.WriteString(step.ErrorMessage)
+		b.WriteByte(':')
+		b.WriteString(step.TrapCardID)
+		b.WriteByte(';')
+	}
+	return b.String()
+}
+
 func snapshotNodeState(rec *nodeStateRecord) *nodeStateRecord {
 	if rec == nil {
 		return nil
@@ -2054,6 +2106,11 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 				_, _ = a.opts.MergeController.CancelByRun(stepCtx, cm.RepoURL, cm.TargetBranch, &cm.Request)
 				cancelStep()
 			}
+			// Every suffix reset is fenced individually: a confirmed reset is pruned from the
+			// persisted guard right away (ResetForRerun bumps the NodeActor epoch, so repeating it
+			// is not harmless) and a failed one stays pending. The caller is advanced only once the
+			// whole list is confirmed, so a transient failure can never lose the rework intent.
+			resetFailures := 0
 			for _, nodeAddr := range advance.resetNodeAddrs {
 				stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 				resp, resetErr := a.opts.NodeController.ResetForRerun(stepCtx, advance.runID, nodeAddr, &node.ResetForRerunReq{
@@ -2061,9 +2118,19 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 					Reason:       "upstream fallback cascade",
 				})
 				cancelStep()
-				if resetErr == nil && resp != nil {
-					a.updateNodeEpochFromRPC(ctx, nodeAddr, resp.Epoch, node.StatusPending)
+				if resetErr != nil || resp == nil {
+					resetFailures++
+					continue
 				}
+				a.updateNodeEpochFromRPC(ctx, nodeAddr, resp.Epoch, node.StatusPending)
+				a.confirmFallbackReset(ctx, advance.triggerNodeAddr, advance.sourceEpoch, advance.targetNodeAddr, nodeAddr)
+			}
+			if resetFailures > 0 {
+				// The guard stays armed and only the unconfirmed resets are retried later. The retry
+				// must NOT be scheduled through a.reconcileWake: that flag re-runs this very turn, so
+				// a persistently failing NodeActor would spin the actor forever.
+				a.wakeReconcileAsync(ctx, "fallback_reset_retry")
+				continue
 			}
 			if len(advance.cancelMerges) > 0 || len(advance.resetNodeAddrs) > 0 {
 				a.clearFallbackCascadeActions(ctx, advance.triggerNodeAddr, advance.sourceEpoch, advance.targetNodeAddr)
@@ -3950,6 +4017,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	prevStatus := st.Status
 	nodePrevStatus := rec.Status
 	nodePrevErr := rec.ErrorMessage
+	nodePrevProjection := nodeProjectionFingerprint(rec)
 	var nodeEventChanged *nodeStateRecord
 	var nodeTopologyTouched bool
 
@@ -4232,7 +4300,8 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	if st.Status != prevStatus {
 		statusChanged = true
 	}
-	if rec.Status != nodePrevStatus || strings.TrimSpace(rec.ErrorMessage) != strings.TrimSpace(nodePrevErr) {
+	if rec.Status != nodePrevStatus || strings.TrimSpace(rec.ErrorMessage) != strings.TrimSpace(nodePrevErr) ||
+		nodeProjectionFingerprint(rec) != nodePrevProjection {
 		nodeEventChanged = snapshotNodeState(rec)
 	}
 	if rec.ParentDynamicAddr != "" || len(resetActs) > 0 || advanceAct != nil || len(cancelMerges) > 0 {
@@ -4257,12 +4326,13 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		// Node-local progress: the dashboard needs the run frame, but no OperatorActor write.
 		a.publishRunProjectionEvent(ctx, st)
 	}
-	if isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
+	if !a.isAsyncMode() && isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 	}
 	if a.isAsyncMode() {
 		// Async reducers never run Node/Merge/Reconcile RPCs on this turn; the persisted guard and
-		// the wake are the whole contract.
+		// the wake are the whole contract. Terminal reminder teardown is deferred to the woken
+		// Reconcile turn, which already sweeps it (plus the trap poll reminders).
 		if shouldReconcile && !isTerminalRunStatus(st.Status) && st.Status != RunStatusDeleted {
 			a.wakeReconcileAsync(ctx, "node_event:"+string(notice.Status))
 		}
@@ -4277,6 +4347,9 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		_, _ = a.opts.MergeController.CancelByRun(stepCtx, cm.repoURL, cm.targetBranch, cm.req)
 		cancelStep()
 	}
+	// Same fencing as the Reconcile replay path: checkpoint each confirmed reset, keep a failed one
+	// pending and never advance the caller on a partial cascade.
+	resetFailures := 0
 	for _, rs := range resetActs {
 		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		resp, rErr := a.opts.NodeController.ResetForRerun(stepCtx, st.RunID, rs, &node.ResetForRerunReq{
@@ -4284,8 +4357,13 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			Reason:       resetReason,
 		})
 		cancelStep()
-		if rErr == nil && resp != nil {
-			a.updateNodeEpochFromRPC(ctx, rs, resp.Epoch, node.StatusPending)
+		if rErr != nil || resp == nil {
+			resetFailures++
+			continue
+		}
+		a.updateNodeEpochFromRPC(ctx, rs, resp.Epoch, node.StatusPending)
+		if advanceAct != nil {
+			a.confirmFallbackReset(ctx, notice.NodeAddr, notice.Epoch, advanceAct.canonAddr, rs)
 		}
 		if notice.TrapAnswer != nil {
 			a.clearAfterStepsMirror(ctx, st, rs)
@@ -4294,10 +4372,10 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	if notice.TrapAnswer != nil && advanceAct != nil {
 		a.clearAfterStepsMirror(ctx, st, advanceAct.canonAddr)
 	}
-	if advanceAct != nil && (len(cancelMerges) > 0 || len(resetActs) > 0) {
+	if resetFailures == 0 && advanceAct != nil && (len(cancelMerges) > 0 || len(resetActs) > 0) {
 		a.clearFallbackCascadeActions(ctx, notice.NodeAddr, notice.Epoch, advanceAct.canonAddr)
 	}
-	if advanceAct != nil {
+	if resetFailures == 0 && advanceAct != nil {
 		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, st.RunID, advanceAct.canonAddr, advanceAct.req)
 		cancelStep()
@@ -4342,7 +4420,12 @@ func isSupersededSameEpochProgressEvent(rec *nodeStateRecord, notice *node.NodeE
 	// AfterChainResolved is NOT a terminality signal: applyAfterChain latches it as soon as the
 	// chain is materialized (an empty chain latches it immediately), so treating it as "finished"
 	// would swallow legitimate QUEUED_SLOT/SCHEDULED -> RUNNING progress for every host node.
-	return false
+	//
+	// AfterChainArmed is the right discriminator: it is only latched once the host's own work
+	// finished with a real chain, and OnNodeEvent keeps such a host RUNNING while the chain runs.
+	// Both rework paths clear it together with AfterChainResolved, so a reworked host is
+	// dispatchable again.
+	return rec.Status == node.StatusRunning && rec.AfterChainArmed
 }
 
 func cloneFallbackAdvanceGuard(guard *fallbackAdvanceGuard) *fallbackAdvanceGuard {
@@ -4393,6 +4476,37 @@ func (a *RunActor) clearFallbackCascadeActions(
 	}
 	guard.ResetNodeAddrs = nil
 	guard.CancelMerges = nil
+	_ = a.saveStateLocked(ctx, st)
+}
+
+// confirmFallbackReset prunes one confirmed suffix reset from the persisted guard. A successful
+// ResetForRerun bumps the NodeActor epoch, so re-running it is NOT idempotent: pruning it here is
+// what lets the retry path re-drive only the resets that still need it.
+func (a *RunActor) confirmFallbackReset(
+	ctx context.Context,
+	triggerAddr string,
+	sourceEpoch uint64,
+	targetAddr string,
+	nodeAddr string,
+) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return
+	}
+	triggerRec := st.Nodes[triggerAddr]
+	if triggerRec == nil || triggerRec.FallbackAdvancing == nil {
+		return
+	}
+	guard := triggerRec.FallbackAdvancing
+	if guard.SourceEpoch != sourceEpoch || guard.TargetNodeAddr != targetAddr {
+		return
+	}
+	if !slices.Contains(guard.ResetNodeAddrs, nodeAddr) {
+		return
+	}
+	guard.ResetNodeAddrs = slices.DeleteFunc(guard.ResetNodeAddrs, func(addr string) bool { return addr == nodeAddr })
 	_ = a.saveStateLocked(ctx, st)
 }
 
@@ -4629,6 +4743,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	prevStatus := st.Status
 	mergePrevStatus := mRec.Status
 	mergePrevErr := mRec.ErrorMessage
+	mergePrevProjection := nodeProjectionFingerprint(mRec)
 	track := lookupMergeTrack(mRec, notice.SourceNodeAddr, notice.SourceEpoch)
 	sameEpoch := track.SourceEpoch == 0 || notice.SourceEpoch >= track.SourceEpoch
 	rawNoticeBranch := notice.Result.TargetBranch
@@ -4740,7 +4855,8 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 
 	statusChanged := st.Status != prevStatus
 	mergeRecCopy := snapshotNodeState(mRec)
-	mergeChanged := mRec.Status != mergePrevStatus || strings.TrimSpace(mRec.ErrorMessage) != strings.TrimSpace(mergePrevErr)
+	mergeChanged := mRec.Status != mergePrevStatus || strings.TrimSpace(mRec.ErrorMessage) != strings.TrimSpace(mergePrevErr) ||
+		nodeProjectionFingerprint(mRec) != mergePrevProjection
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -4757,13 +4873,14 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	if !statusChanged && (mergeChanged || advanceAction != nil) {
 		a.publishRunProjectionEvent(ctx, st)
 	}
-	if isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
+	if !a.isAsyncMode() && isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 	}
 
 	if a.isAsyncMode() {
 		// A merge delivery turn must never nest Node/Merge/Reconcile calls (issue #16); the woken
-		// Reconcile turn replays the persisted merge tracks and rework advances instead.
+		// Reconcile turn replays the persisted merge tracks, rework advances and terminal reminder
+		// teardown instead.
 		if !isTerminalRunStatus(st.Status) && st.Status != RunStatusDeleted {
 			a.wakeReconcileAsync(ctx, "merge_candidate_result")
 		}
@@ -8800,6 +8917,9 @@ func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr s
 		_, _ = a.opts.MergeController.CancelByRun(stepCtx, cm.repoURL, cm.targetBranch, cm.req)
 		cancel()
 	}
+	// A confirmed reset is checkpointed before the caller is advanced: if the advance below fails,
+	// the persisted guard no longer contains this address, so nothing resets it a second time.
+	resetFailures := 0
 	for _, rs := range act.resetActs {
 		if a.opts.NodeController == nil {
 			continue
@@ -8810,8 +8930,13 @@ func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr s
 			Reason:       act.resetReason,
 		})
 		cancel()
-		if rErr == nil && resp != nil {
-			a.updateNodeEpochFromRPC(ctx, rs, resp.Epoch, node.StatusPending)
+		if rErr != nil || resp == nil {
+			resetFailures++
+			continue
+		}
+		a.updateNodeEpochFromRPC(ctx, rs, resp.Epoch, node.StatusPending)
+		if act.advance != nil {
+			a.confirmFallbackReset(ctx, hostAddr, act.sourceEpoch, act.advance.canonAddr, rs)
 		}
 	}
 	if act.pollReminder != nil && a.opts.ReminderScheduler != nil && a.ID() != "" {
@@ -8826,7 +8951,7 @@ func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr s
 		}
 		cancel()
 	}
-	if act.advance != nil {
+	if act.advance != nil && resetFailures == 0 {
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 		resp, aErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, act.advance.canonAddr, act.advance.req)
 		cancel()
