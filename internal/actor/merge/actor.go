@@ -22,6 +22,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -967,11 +968,19 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 		}
 		nextAttempt := ticket.Attempt + 1
 		leaseKey := fmt.Sprintf("merge/%s/%s/a%d", nonEmpty(actorID, "merge"), ticket.RequestID, nextAttempt)
+		requireHostSandbox := strings.TrimSpace(ticket.Sandbox.Runtime) == sandboxspec.HostRuntime
+		requiredArch := ticket.RequiredArch
+		if requireHostSandbox {
+			// The merge runs directly on the worker machine, so the container platform arch does
+			// not constrain which worker may serve it.
+			requiredArch = ""
+		}
 		claimResp, claimErr := slotMgr.ClaimSlot(ctx, &registry.ClaimSlotReq{
-			LeaseKey:       leaseKey,
-			OwnerActorType: ActorType,
-			OwnerActorID:   actorID,
-			RequiredArch:   ticket.RequiredArch,
+			LeaseKey:           leaseKey,
+			OwnerActorType:     ActorType,
+			OwnerActorID:       actorID,
+			RequiredArch:       requiredArch,
+			RequireHostSandbox: requireHostSandbox,
 		})
 		if claimErr != nil || claimResp == nil || !claimResp.Granted {
 			if remSched != nil && actorID != "" {

@@ -46,15 +46,18 @@ type Config struct {
 	AppAPIToken         string
 	AppAPITokenProvider func() string
 	DevMode             bool
-	PreviewSecret       []byte
-	PreviewTicketTTL    time.Duration
-	MaxUploadBytes      int64
-	Backend             Backend
-	BlobStore           blob.Store
-	UIHandler           http.Handler
-	RegisterInternal    func(svc common.Service) error
-	RunDefaults         RunStartDefaults
-	Clock               func() time.Time
+	// AllowHostSandbox opts a distributed (non-dev) server into accepting plans that declare a
+	// `runtime = "host"` sandbox. It is always true in dev mode; see hostSandboxAllowed.
+	AllowHostSandbox bool
+	PreviewSecret    []byte
+	PreviewTicketTTL time.Duration
+	MaxUploadBytes   int64
+	Backend          Backend
+	BlobStore        blob.Store
+	UIHandler        http.Handler
+	RegisterInternal func(svc common.Service) error
+	RunDefaults      RunStartDefaults
+	Clock            func() time.Time
 }
 
 // Server manages physically isolated public REST/WebSocket and internal Dapr callback listeners.

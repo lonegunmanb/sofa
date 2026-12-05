@@ -827,7 +827,7 @@ func TestWorkerAcceptsIgnoredGPUIDsFlag(t *testing.T) {
 	require.ErrorIs(t, err, errDaemonCaptureStop)
 	require.Equal(t, 1, calls, "the worker must probe GPUs exactly once at startup")
 	assert.Equal(t, []string{"gpu-aaaa", "GPU-BBBB", "gpu-cccc"}, gotOpts.IgnoredGPUIDs)
-	assert.False(t, gotOpts.AllowHostSandbox, "slice 061 owns --allow-host-sandbox; the value stays false until it lands")
+	assert.False(t, gotOpts.AllowHostSandbox, "a worker without --allow-host-sandbox must not advertise the host capability")
 
 	require.Len(t, captured.Devices, 2)
 	assert.Equal(t, "nvidia", captured.Devices[0].Vendor)
@@ -925,7 +925,8 @@ func TestServerDevRegistrationCarriesDeviceGroups(t *testing.T) {
 	// The dev-server probe must receive the flattened mixed repeated/comma-separated list.
 	require.Len(t, seen, 1, "server --dev must probe the host exactly once")
 	assert.Equal(t, []string{"GPU-GPU-1", "GPU-GPU-2", "GPU-GPU-3"}, seen[0].IgnoredGPUIDs)
-	assert.False(t, seen[0].AllowHostSandbox, "slice 061 owns --allow-host-sandbox; 063 must not enable it")
+	assert.True(t, seen[0].AllowHostSandbox, "sofa server --dev forces the host-sandbox capability on unconditionally")
+	assert.True(t, captured.AllowHostSandbox, "the co-located dev worker must allow host sandboxes exactly like before slice 061")
 
 	require.Len(t, captured.Devices, 2)
 	assert.Equal(t, "nvidia", captured.Devices[0].Vendor)
@@ -1356,4 +1357,83 @@ func TestServerDevDisableGPUCutsProbeAndReProbe(t *testing.T) {
 	assert.Nil(t, captured.DeviceProbe, "a CPU-only dev worker must not schedule the 30s GPU re-probe")
 	assert.NotContains(t, stderr.String(), "nvidia-ctk", "no CDI validation may run when GPUs are disabled")
 	assert.NotContains(t, stderr.String(), "warning", "a disabled GPU is not a degradation and must not warn")
+}
+
+// Slice 061: `sofa worker --allow-host-sandbox` must both advertise the `host` runtime in the
+// registered attributes and reach the daemon so the execution gates open.
+func TestWorkerAllowHostSandboxFlagWiresDaemonAndCapability(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	var gotOpts sysinfo.GPUProbeOptions
+	stubHostGPUProbe(t, func(_ context.Context, opts sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		gotOpts = opts
+		return nil, nil
+	})
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{numCPU: 4, totalMem: 8 << 30, lookPath: map[string]bool{"podman": true}},
+	},
+		"worker",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+		"--allow-host-sandbox",
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+
+	assert.True(t, captured.AllowHostSandbox, "the flag must reach daemon.Options so every host gate opens")
+	assert.True(t, gotOpts.AllowHostSandbox, "the flag must reach the host probe options")
+	assert.Contains(t, runtimeSet(captured.Attributes["runtime"]), "host",
+		"a host-capable worker must advertise the host runtime capability, got %q", captured.Attributes["runtime"])
+}
+
+// Slice 061: without the flag a worker must stay container-only (fail closed) and never
+// advertise the host capability.
+func TestWorkerDefaultDoesNotAllowHostSandbox(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	var gotOpts sysinfo.GPUProbeOptions
+	stubHostGPUProbe(t, func(_ context.Context, opts sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error) {
+		gotOpts = opts
+		return nil, nil
+	})
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: &cliFakeReader{numCPU: 4, totalMem: 8 << 30, lookPath: map[string]bool{"podman": true}},
+	},
+		"worker",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+
+	assert.False(t, captured.AllowHostSandbox)
+	assert.False(t, gotOpts.AllowHostSandbox)
+	assert.NotContains(t, runtimeSet(captured.Attributes["runtime"]), "host",
+		"a default worker must not advertise the host capability, got %q", captured.Attributes["runtime"])
+}
+
+// runtimeSet splits the comma-joined `runtime` attribute into a lookup set.
+func runtimeSet(value string) map[string]bool {
+	out := make(map[string]bool)
+	for _, part := range strings.Split(value, ",") {
+		if trimmed := strings.TrimSpace(part); trimmed != "" {
+			out[trimmed] = true
+		}
+	}
+	return out
+}
+
+func TestWorkerHelpExposesAllowHostSandboxFlag(t *testing.T) {
+	t.Parallel()
+
+	cmd := NewCommand(Options{
+		WorkingDir: t.TempDir(),
+		LookupEnv:  func(string) (string, bool) { return "", false },
+	})
+	workerCmd, _, err := cmd.Find([]string{"worker"})
+	require.NoError(t, err)
+	require.NotNil(t, workerCmd.Flags().Lookup("allow-host-sandbox"), "sofa worker must expose --allow-host-sandbox")
+	assert.Equal(t, "false", workerCmd.Flags().Lookup("allow-host-sandbox").DefValue)
 }

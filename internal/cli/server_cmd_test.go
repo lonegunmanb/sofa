@@ -358,3 +358,54 @@ func TestDistributedServerRestoresPreexistingDaprEnv(t *testing.T) {
 	assert.Equal(t, "original-port", os.Getenv("DAPR_GRPC_PORT"))
 	assert.Equal(t, "original-token", os.Getenv("DAPR_API_TOKEN"))
 }
+
+// Slice 061: the control-plane host-sandbox policy resolves flag > env > false, then --dev
+// forces it on so single-node behaviour stays 100% backward compatible.
+func TestResolveAllowHostSandbox(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		dev     bool
+		flag    bool
+		env     map[string]string
+		want    bool
+		wantErr bool
+	}{
+		{name: "distributed default is off", want: false},
+		{name: "flag enables", flag: true, want: true},
+		{name: "env enables", env: map[string]string{"SOFA_ALLOW_HOST_SANDBOX": "true"}, want: true},
+		{name: "env accepts 1", env: map[string]string{"SOFA_ALLOW_HOST_SANDBOX": "1"}, want: true},
+		{name: "env false keeps it off", env: map[string]string{"SOFA_ALLOW_HOST_SANDBOX": "false"}, want: false},
+		{name: "flag wins over env false", flag: true, env: map[string]string{"SOFA_ALLOW_HOST_SANDBOX": "false"}, want: true},
+		{name: "dev forces on", dev: true, want: true},
+		{name: "dev forces on despite env false", dev: true, env: map[string]string{"SOFA_ALLOW_HOST_SANDBOX": "false"}, want: true},
+		{name: "invalid env is rejected", env: map[string]string{"SOFA_ALLOW_HOST_SANDBOX": "yes-please"}, wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := cli.ResolveAllowHostSandbox(tc.flag, tc.dev, mapLookupEnv(tc.env))
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// Slice 061: `sofa server --dev` help must expose the new flag so operators can discover it.
+func TestServerHelpExposesAllowHostSandboxFlag(t *testing.T) {
+	t.Parallel()
+
+	var outBuf, errBuf bytes.Buffer
+	code := cli.Run(t.Context(), []string{"server", "--help"}, strings.NewReader(""), &outBuf, &errBuf, cli.Options{
+		WorkingDir: t.TempDir(),
+		LookupEnv:  mapLookupEnv(map[string]string{}),
+	})
+	require.Equal(t, cli.ExitSuccess, code, errBuf.String())
+	assert.Contains(t, outBuf.String(), "--allow-host-sandbox")
+}

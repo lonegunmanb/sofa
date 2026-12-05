@@ -453,6 +453,17 @@ func decodeRunBackendError(w http.ResponseWriter, err error) {
 	}
 }
 
+// hostSandboxRejection is the single frozen admission message for a host sandbox the control
+// plane was not explicitly configured to accept.
+const hostSandboxRejection = `sandbox runtime "host" requires "sofa server --dev" or "--allow-host-sandbox"`
+
+// hostSandboxAllowed reports whether this control plane accepts `runtime = "host"` sandboxes.
+// `--dev` implies it (single-node deployments stay 100% backward compatible); a distributed
+// server must opt in explicitly, which is the control-plane half of the dual safety gate.
+func (s *Server) hostSandboxAllowed() bool {
+	return s.cfg.DevMode || s.cfg.AllowHostSandbox
+}
+
 // planHasHostSandbox reports whether the plan, or any nested module plan, declares a host sandbox.
 func planHasHostSandbox(planned *plan.Plan) bool {
 	if planned == nil {
@@ -570,9 +581,8 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid .sofaplan archive: %v", err))
 		return
 	}
-	if !s.cfg.DevMode && planHasHostSandbox(loaded.Plan) {
-		writeJSONError(w, http.StatusUnprocessableEntity,
-			`sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`)
+	if !s.hostSandboxAllowed() && planHasHostSandbox(loaded.Plan) {
+		writeJSONError(w, http.StatusUnprocessableEntity, hostSandboxRejection)
 		return
 	}
 

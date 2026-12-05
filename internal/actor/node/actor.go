@@ -27,6 +27,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -2240,11 +2241,19 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		return a.failDispatch(ctx, expectedEpoch, notifyRun, "node: slot manager unavailable")
 	}
 	leaseKey := fmt.Sprintf("%s/%s/e%d", runID, nodeAddr, expectedEpoch)
+	requireHostSandbox := dispatchRequiresHostSandbox(spec.Sandboxes, spec.Worker)
+	requiredArch := spec.RequiredArch
+	if requireHostSandbox {
+		// A host sandbox runs directly on the worker machine, so the container platform arch is
+		// meaningless: the worker's own GOOS/GOARCH is what serves it.
+		requiredArch = ""
+	}
 	claimResp, claimErr := slotMgr.ClaimSlot(ctx, &registry.ClaimSlotReq{
-		LeaseKey:       leaseKey,
-		OwnerActorType: ActorType,
-		OwnerActorID:   actorID,
-		RequiredArch:   spec.RequiredArch,
+		LeaseKey:           leaseKey,
+		OwnerActorType:     ActorType,
+		OwnerActorID:       actorID,
+		RequiredArch:       requiredArch,
+		RequireHostSandbox: requireHostSandbox,
 	})
 	if claimErr != nil || claimResp == nil || !claimResp.Granted {
 		reason := "no healthy worker with available capacity"
@@ -2479,6 +2488,21 @@ func (a *NodeActor) saveStateLocked(ctx context.Context, state persistedNodeStat
 		return fmt.Errorf("node: save actor state: %w", err)
 	}
 	return nil
+}
+
+// dispatchRequiresHostSandbox reports whether the node's selected sandbox runs on the host, so
+// the claim can require a worker that opted into host execution. The catalog is keyed by every
+// canonical/raw address and simple name, matching whatever address the worker reference holds.
+func dispatchRequiresHostSandbox(catalog map[string]sandboxspec.SandboxConfig, worker workerspec.Config) bool {
+	addr := workerspec.BlockAddress(worker.Sandbox)
+	if addr == "" {
+		return false
+	}
+	cfg, ok := catalog[addr]
+	if !ok {
+		return false
+	}
+	return strings.TrimSpace(cfg.Runtime) == sandboxspec.HostRuntime
 }
 
 func mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string, req *StartOrResumeReq) *DispatchSpec {

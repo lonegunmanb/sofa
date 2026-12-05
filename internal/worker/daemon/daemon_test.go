@@ -1453,17 +1453,18 @@ func TestWorkerDaemon_HostSandboxGuard(t *testing.T) {
 
 	hostSandbox := sandboxspec.SandboxConfig{Runtime: "host", Network: "host"}
 
-	newHarness := func(t *testing.T, devMode bool) (*fakeService, *fakeNodeReporter, *fakeMergeReporter) {
+	newHarness := func(t *testing.T, devMode, allowHostSandbox bool) (*fakeService, *fakeNodeReporter, *fakeMergeReporter) {
 		t.Helper()
 		nodeRep := &fakeNodeReporter{}
 		mergeRep := &fakeMergeReporter{}
 		d, err := daemon.New(daemon.Options{
-			ProcessID:     "proc-host-guard",
-			AppID:         "sofa-worker-proc-host-guard",
-			Registry:      &fakeRegistryClient{},
-			NodeReporter:  nodeRep,
-			MergeReporter: mergeRep,
-			DevMode:       devMode,
+			ProcessID:        "proc-host-guard",
+			AppID:            "sofa-worker-proc-host-guard",
+			Registry:         &fakeRegistryClient{},
+			NodeReporter:     nodeRep,
+			MergeReporter:    mergeRep,
+			DevMode:          devMode,
+			AllowHostSandbox: allowHostSandbox,
 			NodeExecutor: funcNodeExecutor(func(_ context.Context, _ runner.NodeExecutionRequest) (runner.NodeOutcome, error) {
 				return runner.NodeOutcome{Status: runner.StatusSucceeded}, nil
 			}),
@@ -1509,7 +1510,7 @@ func TestWorkerDaemon_HostSandboxGuard(t *testing.T) {
 
 	t.Run("start_node rejects host sandbox when not dev mode", func(t *testing.T) {
 		t.Parallel()
-		svc, nodeRep, _ := newHarness(t, false)
+		svc, nodeRep, _ := newHarness(t, false, false)
 
 		_, err := invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", startReq())
 		require.Error(t, err)
@@ -1520,7 +1521,7 @@ func TestWorkerDaemon_HostSandboxGuard(t *testing.T) {
 
 	t.Run("run_merge_candidate rejects host sandbox when not dev mode", func(t *testing.T) {
 		t.Parallel()
-		svc, _, mergeRep := newHarness(t, false)
+		svc, _, mergeRep := newHarness(t, false, false)
 
 		_, err := invokeFakeHandler[daemon.RunMergeCandidateRequest, daemon.RunMergeCandidateResponse](t, svc, "run_merge_candidate", mergeReq())
 		require.Error(t, err)
@@ -1531,7 +1532,7 @@ func TestWorkerDaemon_HostSandboxGuard(t *testing.T) {
 
 	t.Run("start_node rejects host-only qc sandbox when worker sandbox is container", func(t *testing.T) {
 		t.Parallel()
-		svc, nodeRep, _ := newHarness(t, false)
+		svc, nodeRep, _ := newHarness(t, false, false)
 
 		req := startReq()
 		req.Sandboxes = map[string]sandboxspec.SandboxConfig{
@@ -1549,7 +1550,7 @@ func TestWorkerDaemon_HostSandboxGuard(t *testing.T) {
 
 	t.Run("dev mode accepts host sandbox", func(t *testing.T) {
 		t.Parallel()
-		svc, nodeRep, mergeRep := newHarness(t, true)
+		svc, nodeRep, mergeRep := newHarness(t, true, false)
 
 		startResp, err := invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", startReq())
 		require.NoError(t, err)
@@ -1562,6 +1563,53 @@ func TestWorkerDaemon_HostSandboxGuard(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return len(nodeRep.Reports()) == 1 && len(mergeRep.Reports()) == 1
 		}, 2*time.Second, 15*time.Millisecond)
+	})
+
+	// Slice 061: a distributed worker that opts in with --allow-host-sandbox must accept host
+	// dispatch without --dev mode.
+	t.Run("allow-host-sandbox accepts host start_node and merge", func(t *testing.T) {
+		t.Parallel()
+		svc, nodeRep, mergeRep := newHarness(t, false, true)
+
+		startResp, err := invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", startReq())
+		require.NoError(t, err)
+		assert.True(t, startResp.Accepted)
+
+		mergeResp, err := invokeFakeHandler[daemon.RunMergeCandidateRequest, daemon.RunMergeCandidateResponse](t, svc, "run_merge_candidate", mergeReq())
+		require.NoError(t, err)
+		assert.True(t, mergeResp.Accepted)
+
+		require.Eventually(t, func() bool {
+			return len(nodeRep.Reports()) == 1 && len(mergeRep.Reports()) == 1
+		}, 2*time.Second, 15*time.Millisecond)
+	})
+
+	t.Run("allow-host-sandbox accepts a host-only qc sandbox next to a container worker sandbox", func(t *testing.T) {
+		t.Parallel()
+		svc, nodeRep, _ := newHarness(t, false, true)
+
+		req := startReq()
+		req.Sandboxes = map[string]sandboxspec.SandboxConfig{
+			"go_env":    {Runtime: "podman", Image: "ghcr.io/example/go:1.27"},
+			"sec_audit": hostSandbox,
+		}
+
+		resp, err := invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", req)
+		require.NoError(t, err)
+		assert.True(t, resp.Accepted)
+
+		require.Eventually(t, func() bool {
+			return len(nodeRep.Reports()) == 1
+		}, 2*time.Second, 15*time.Millisecond)
+	})
+
+	t.Run("rejection reason names the --allow-host-sandbox remedy", func(t *testing.T) {
+		t.Parallel()
+		svc, _, _ := newHarness(t, false, false)
+
+		_, err := invokeFakeHandler[daemon.StartNodeRequest, daemon.StartNodeResponse](t, svc, "start_node", startReq())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), `--allow-host-sandbox`)
 	})
 }
 
@@ -1912,6 +1960,34 @@ func TestWorkerDaemon_ExecuteActionRejectsHostToolSandboxWhenNotDevMode(t *testi
 	assert.Contains(t, err.Error(), `runtime "host"`)
 	assert.Contains(t, err.Error(), "sofa server --dev")
 	assert.NoFileExists(t, marker, "the guard must run before any host engine touches the tool program")
+
+	// Slice 061: --allow-host-sandbox on a distributed worker is equivalent to --dev for the
+	// tool host gate, so the tool must actually run.
+	t.Run("allow-host-sandbox executes the host tool", func(t *testing.T) {
+		allowedMarker := filepath.Join(t.TempDir(), "allowed.marker")
+		allowedTool := hostGreetTool(t)
+		allowedTool.Program = []string{"/bin/sh", "-c", "touch " + allowedMarker + `; printf '{"echo":"hello"}'`}
+
+		_, svc := newActionDaemon(t, daemon.Options{
+			GitAdapter:       &fakeActionGitAdapter{},
+			ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+			AllowHostSandbox: true,
+		})
+
+		resp, err := invokeFakeHandler[daemon.ExecuteActionRequest, daemon.ExecuteActionResponse](t, svc, "execute_action", daemon.ExecuteActionRequest{
+			RunID:          "run-1",
+			Action:         daemon.ActionNodeAddress{Type: "tool", Name: "notify"},
+			ToolID:         "greet",
+			Tool:           allowedTool,
+			SandboxAddress: "tools",
+			Sandbox:        sandboxspec.SandboxConfig{Runtime: "host", Network: "host"},
+			BundleDir:      t.TempDir(),
+			WorkspaceDir:   t.TempDir(),
+		})
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+		assert.FileExists(t, allowedMarker, "--allow-host-sandbox must let the host tool run")
+	})
 
 	t.Run("non-tool action with host sandbox is not guard-rejected", func(t *testing.T) {
 		fake := &fakeActionGitAdapter{}
@@ -2559,23 +2635,47 @@ func TestWorkerDaemon_PollTrapProbeRejectsHostSandboxOutsideDevMode(t *testing.T
 	if runtime.GOOS == "windows" {
 		t.Skip("host tool fixture requires a POSIX shell")
 	}
-	marker := filepath.Join(t.TempDir(), "executed.marker")
-	tool := hostProbeTool(t, "touch "+marker+`; printf '{"status":"ready","summary":"ok"}'`)
 
-	d, svc := newActionDaemon(t, daemon.Options{
-		ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+	t.Run("default worker rejects a host probe sandbox", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "executed.marker")
+		tool := hostProbeTool(t, "touch "+marker+`; printf '{"status":"ready","summary":"ok"}'`)
+
+		_, svc := newActionDaemon(t, daemon.Options{
+			ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+		})
+
+		req := probeTrapRequest(t, tool, "")
+		req.BundleDir = t.TempDir()
+		req.WorkspaceDir = t.TempDir()
+
+		_, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", req)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "trap.probe.gate")
+		assert.Contains(t, err.Error(), "sofa server --dev")
+		assert.Contains(t, err.Error(), "--allow-host-sandbox")
+		assert.NoFileExists(t, marker, "the guard must run before any host engine touches the tool program")
 	})
-	_ = d
 
-	req := probeTrapRequest(t, tool, "")
-	req.BundleDir = t.TempDir()
-	req.WorkspaceDir = t.TempDir()
+	// Slice 061: --allow-host-sandbox is an equivalent opt-in for the trap probe gate.
+	t.Run("allow-host-sandbox runs the host probe sandbox", func(t *testing.T) {
+		marker := filepath.Join(t.TempDir(), "allowed.marker")
+		tool := hostProbeTool(t, "touch "+marker+`; printf '{"status":"ready","summary":"ok"}'`)
 
-	_, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", req)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "trap.probe.gate")
-	assert.Contains(t, err.Error(), "sofa server --dev")
-	assert.NoFileExists(t, marker, "the guard must run before any host engine touches the tool program")
+		_, svc := newActionDaemon(t, daemon.Options{
+			ActionHostEngine: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{}),
+			AllowHostSandbox: true,
+		})
+
+		req := probeTrapRequest(t, tool, "")
+		req.BundleDir = t.TempDir()
+		req.WorkspaceDir = t.TempDir()
+
+		resp, err := invokeFakeHandler[daemon.PollTrapRequest, daemon.PollTrapResponse](t, svc, "poll_trap", req)
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+		assert.Equal(t, "PASS", resp.State)
+		assert.FileExists(t, marker, "--allow-host-sandbox must let the host probe run")
+	})
 }
 
 // T008 — `poll_trap` github_pr reads one GitHub API pull request and maps merged/closed.

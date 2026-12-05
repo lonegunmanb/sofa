@@ -299,13 +299,18 @@ type LogEvent struct {
 
 // Options configures a WorkerDaemon instance.
 type Options struct {
-	ProcessID      string
-	AppID          string
-	AppIDPrefix    string
-	FixedAppID     string
-	DevMode        bool
-	MaxConcurrency int
-	Arch           string
+	ProcessID   string
+	AppID       string
+	AppIDPrefix string
+	FixedAppID  string
+	DevMode     bool
+	// AllowHostSandbox opts this worker into `sandbox { runtime = "host" }` execution even
+	// outside dev mode. It is the worker half of the dual safety gate: the control plane must
+	// also accept host sandboxes, and the registry only schedules host claims onto workers that
+	// advertise this capability.
+	AllowHostSandbox bool
+	MaxConcurrency   int
+	Arch             string
 	// Host capacity and labels forwarded verbatim into every RegisterProcessReq.
 	TotalMilliCPU          int64
 	AllocatableMilliCPU    int64
@@ -625,6 +630,7 @@ func (d *WorkerDaemon) Start(ctx context.Context) error {
 		AllocatableMemoryBytes: d.opts.AllocatableMemoryBytes,
 		Devices:                d.snapshotDevices(),
 		Attributes:             d.opts.Attributes,
+		AllowHostSandbox:       d.opts.AllowHostSandbox,
 	}); err != nil {
 		return fmt.Errorf("daemon: initial register process: %w", err)
 	}
@@ -802,6 +808,7 @@ func (d *WorkerDaemon) selfFenceAndRotate(ctx context.Context, deadPID string) {
 		AllocatableMemoryBytes: d.opts.AllocatableMemoryBytes,
 		Devices:                d.snapshotDevices(),
 		Attributes:             d.opts.Attributes,
+		AllowHostSandbox:       d.opts.AllowHostSandbox,
 	})
 	cancel()
 }
@@ -845,17 +852,23 @@ func (d *WorkerDaemon) handlePingInvocation(_ context.Context, in *common.Invoca
 	})
 }
 
-// rejectHostSandboxes enforces that `sandbox { runtime = "host" }` can only be
-// dispatched to single-node dev workers.
+// hostSandboxAllowed reports whether this worker may execute host sandboxes, either because it
+// runs in single-node dev mode or because the operator passed --allow-host-sandbox.
+func (d *WorkerDaemon) hostSandboxAllowed() bool {
+	return d.opts.DevMode || d.opts.AllowHostSandbox
+}
+
+// rejectHostSandboxes enforces that `sandbox { runtime = "host" }` is only dispatched to workers
+// that opted in via --dev or --allow-host-sandbox.
 func (d *WorkerDaemon) rejectHostSandboxes(sandboxes map[string]sandboxspec.SandboxConfig) error {
-	if d.opts.DevMode {
+	if d.hostSandboxAllowed() {
 		return nil
 	}
 	for _, name := range slices.Sorted(maps.Keys(sandboxes)) {
 		if strings.TrimSpace(sandboxes[name].Runtime) != sandboxspec.HostRuntime {
 			continue
 		}
-		return fmt.Errorf("daemon: sandbox %q uses runtime %q, which is only allowed in single-node \"sofa server --dev\" mode", name, sandboxspec.HostRuntime)
+		return fmt.Errorf("daemon: sandbox %q uses runtime %q, which requires \"sofa worker --allow-host-sandbox\" (or single-node \"sofa server --dev\" mode)", name, sandboxspec.HostRuntime)
 	}
 	return nil
 }
@@ -2432,9 +2445,9 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 	}
 
 	want := actionruntime.ActionAddress{Type: req.Action.Type, Name: req.Action.Name, Key: req.Action.Key}
-	if !d.opts.DevMode && req.Action.Type == actionspec.TypeTool && strings.TrimSpace(req.Sandbox.Runtime) == sandboxspec.HostRuntime {
+	if !d.hostSandboxAllowed() && req.Action.Type == actionspec.TypeTool && strings.TrimSpace(req.Sandbox.Runtime) == sandboxspec.HostRuntime {
 		return ExecuteActionResponse{}, fmt.Errorf(
-			"daemon: action %s: sandbox %q uses runtime %q, which is only allowed in single-node \"sofa server --dev\" mode",
+			"daemon: action %s: sandbox %q uses runtime %q, which requires \"sofa worker --allow-host-sandbox\" (or single-node \"sofa server --dev\" mode)",
 			want.String(), req.SandboxAddress, sandboxspec.HostRuntime,
 		)
 	}
@@ -2512,7 +2525,7 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 			WorkspaceDir: req.WorkspaceDir,
 			SkillDirs:    req.SkillDirs,
 			LookupEnv:    d.actionLookupEnv(),
-			AllowHost:    d.opts.DevMode,
+			AllowHost:    d.hostSandboxAllowed(),
 		}),
 	}
 
@@ -3152,9 +3165,9 @@ func (d *WorkerDaemon) pollTrapOnce(ctx context.Context, req PollTrapRequest, re
 		if strings.TrimSpace(req.ToolID) == "" || strings.TrimSpace(req.Tool.ID) == "" || strings.TrimSpace(req.SandboxAddress) == "" {
 			return PollTrapResponse{}, errors.New("daemon: poll_trap probe requires tool and sandbox")
 		}
-		if !d.opts.DevMode && req.Sandbox.Runtime == sandboxspec.HostRuntime {
+		if !d.hostSandboxAllowed() && req.Sandbox.Runtime == sandboxspec.HostRuntime {
 			return PollTrapResponse{}, fmt.Errorf(
-				"daemon: trap %q with sandbox %q is only allowed in single-node \"sofa server --dev\" mode",
+				"daemon: trap %q with sandbox %q requires \"sofa worker --allow-host-sandbox\" (or single-node \"sofa server --dev\" mode)",
 				req.Address, req.SandboxAddress,
 			)
 		}
@@ -3303,7 +3316,7 @@ func (d *WorkerDaemon) newProbeRunner(req PollTrapRequest) (trapruntime.ProbeRun
 		WorkspaceDir: req.WorkspaceDir,
 		SkillDirs:    req.SkillDirs,
 		LookupEnv:    d.actionLookupEnv(),
-		AllowHost:    d.opts.DevMode,
+		AllowHost:    d.hostSandboxAllowed(),
 	})
 }
 

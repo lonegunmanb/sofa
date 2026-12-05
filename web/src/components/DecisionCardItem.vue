@@ -20,6 +20,10 @@ const emit = defineEmits<{
   (e: 'respond', cardId: string, payload: RespondDecisionPayload): void
 }>()
 
+// Sentinel radio value for a free-form answer that must never be routed as a declared
+// `trap_options[].id`.
+const CUSTOM_OPTION_ID = '__sofa_custom__'
+
 // `trap_options` is the authoritative shape; `options` is the plain id list of the generic
 // request_decision / pause_for_human cards, so it degrades into label == id.
 const trapOptions = computed<TrapOption[]>(() => {
@@ -36,7 +40,11 @@ const initialOption = computed(() => {
 })
 
 const selectedOption = ref(initialOption.value)
+// Custom mode is tracked as an independent UI-only flag so a declared option whose literal id
+// happens to equal `CUSTOM_OPTION_ID` remains an ordinary, routable declared choice.
+const customSelected = ref(false)
 watch(trapOptions, (options) => {
+  if (customSelected.value && !isTrap.value) return
   if (!options.some((opt) => opt.id === selectedOption.value)) {
     selectedOption.value = initialOption.value
   }
@@ -57,10 +65,26 @@ const isPRClosed = computed(() => props.card.kind === 'trap_pr_closed')
 const feedbackRequired = computed(() => Boolean(selectedTrapOption.value?.require_feedback))
 const feedbackMissing = computed(() => feedbackRequired.value && !answerText.value.trim())
 
+// Trap routing depends on declared `trap_options[].id`, so the custom sentinel is strictly
+// limited to non-trap cards that actually declared options.
+const showCustomOption = computed(() => !isTrap.value && trapOptions.value.length > 0)
+const useCustomAnswer = computed(() => !isTrap.value && customSelected.value)
+const customAnswerMissing = computed(
+  () => useCustomAnswer.value && !answerText.value.trim()
+)
+
+const answeredOptionLabel = computed(() => {
+  const selected = props.card.selected_option
+  if (!selected) return ''
+  return trapOptions.value.find((opt) => opt.id === selected)?.label ?? selected
+})
+
 const canSubmit = computed(() => {
   if (props.submitting) return false
   if (feedbackMissing.value) return false
+  if (customAnswerMissing.value) return false
   if (isTrap.value) return Boolean(selectedOption.value)
+  if (useCustomAnswer.value) return true
   return Boolean(selectedOption.value) || Boolean(answerText.value.trim())
 })
 
@@ -96,11 +120,26 @@ function openArtifactDownload(art: PublishedArtifact) {
   openArtifact(art)
 }
 
+function selectCustomOption() {
+  customSelected.value = true
+  selectedOption.value = ''
+}
+
 function submitChoice(optionId?: string) {
   if (props.submitting) return
   const selected = optionId ?? selectedOption.value
   if (isTrap.value && !selected) return
   if (!optionId && feedbackMissing.value) return
+  if (!optionId && customAnswerMissing.value) return
+  if (!optionId && useCustomAnswer.value) {
+    emit('respond', props.card.card_id, {
+      run_id: props.card.run_id,
+      node_addr: props.card.node_addr,
+      selected_option: undefined,
+      answer_text: answerText.value.trim()
+    })
+    return
+  }
   emit('respond', props.card.card_id, {
     run_id: props.card.run_id,
     node_addr: props.card.node_addr,
@@ -229,10 +268,24 @@ function submitChoice(optionId?: string) {
               :name="`opt-${card.card_id}`"
               :value="opt.id"
               :data-testid="`trap-option-${card.card_id}-${opt.id}`"
+              @change="customSelected = false"
             />
             <span :data-testid="`trap-option-label-${card.card_id}-${opt.id}`">{{ opt.label }}</span>
             <span v-if="opt.require_feedback" class="badge">feedback required</span>
             <span v-if="opt.id === card.recommended" class="badge">recommended</span>
+          </label>
+          <label v-if="showCustomOption" class="row option-item">
+            <input
+              :checked="customSelected"
+              type="radio"
+              :name="`opt-${card.card_id}`"
+              :value="CUSTOM_OPTION_ID"
+              :data-testid="`decision-option-custom-${card.card_id}`"
+              @change="selectCustomOption"
+            />
+            <span :data-testid="`decision-option-custom-label-${card.card_id}`">
+              Other (Custom answer)
+            </span>
           </label>
         </div>
 
@@ -251,6 +304,14 @@ function submitChoice(optionId?: string) {
           This option requires a reason before it can be submitted.
         </p>
 
+        <p
+          v-if="customAnswerMissing"
+          class="hint"
+          :data-testid="`custom-answer-required-${card.card_id}`"
+        >
+          Please enter your custom answer before submitting.
+        </p>
+
         <div class="row">
           <button
             type="button"
@@ -264,6 +325,37 @@ function submitChoice(optionId?: string) {
         </div>
       </template>
     </template>
+
+    <div
+      v-else-if="card.status === 'ANSWERED'"
+      class="answered-summary"
+      :data-testid="`decision-answered-summary-${card.card_id}`"
+    >
+      <template v-if="card.selected_option">
+        <div class="row">
+          <span class="badge">Selected</span>
+          <span class="mono">{{ answeredOptionLabel }}</span>
+        </div>
+        <p v-if="card.answer_text" class="muted">{{ card.answer_text }}</p>
+      </template>
+      <template v-else-if="card.answer_text">
+        <div class="row">
+          <span class="badge">Custom answer</span>
+        </div>
+        <p class="muted">{{ card.answer_text }}</p>
+      </template>
+    </div>
+
+    <div
+      v-else-if="card.status === 'INVALIDATED' && card.invalidated_reason"
+      class="answered-summary invalidated-summary"
+      :data-testid="`decision-invalidated-summary-${card.card_id}`"
+    >
+      <div class="row">
+        <span class="badge">INVALIDATED</span>
+      </div>
+      <p class="muted">{{ card.invalidated_reason }}</p>
+    </div>
   </article>
 </template>
 
@@ -310,6 +402,23 @@ function submitChoice(optionId?: string) {
   color: #fbbf24;
   margin: 0;
   font-size: 0.85rem;
+}
+
+.answered-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 0.65rem 0.8rem;
+}
+
+.invalidated-summary {
+  border-color: #b45309;
+}
+
+.answered-summary p {
+  margin: 0;
 }
 
 .error-text {

@@ -653,7 +653,7 @@ worker "step1" {
 		Error string `json:"error"`
 	}
 	require.NoError(t, json.Unmarshal(raw, &hostErr))
-	assert.Contains(t, hostErr.Error, `sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`)
+	assert.Contains(t, hostErr.Error, `sandbox runtime "host" requires "sofa server --dev" or "--allow-host-sandbox"`)
 }
 
 // TestForkRunPreflightUsesNewRunScope proves the old run-scoped secret cannot satisfy the new run.

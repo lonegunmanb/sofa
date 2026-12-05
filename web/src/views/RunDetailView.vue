@@ -23,6 +23,7 @@ import { buildRunNodeShareUrl, currentRoute, replaceRunNodeQuery } from '../rout
 import DagCanvas from '../components/DagCanvas.vue'
 import NodeInlinePanel from '../components/NodeInlinePanel.vue'
 import NodeInspectorDrawer from '../components/NodeInspectorDrawer.vue'
+import RunSideDrawer from '../components/RunSideDrawer.vue'
 
 const props = defineProps<{
   runId: string
@@ -60,7 +61,7 @@ const isNarrow = ref(false)
 const sheetNodeAddr = ref('')
 const sheetExpanded = ref(false)
 const mobileMenuOpen = ref(false)
-const outputsOpen = ref(true)
+const sideDrawerRef = ref<InstanceType<typeof RunSideDrawer> | null>(null)
 
 const deepLinkInput = ref('')
 const deepLinkCopied = ref(false)
@@ -530,6 +531,10 @@ function toggleSensitive() {
   void loadRun()
 }
 
+function toggleSideDrawer() {
+  sideDrawerRef.value?.toggle()
+}
+
 const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
 </script>
 
@@ -568,6 +573,9 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
         <button type="button" data-testid="collapse-cards" @click="collapseAllCards">
           Collapse Cards
         </button>
+        <button type="button" data-testid="side-drawer-toggle" @click="toggleSideDrawer">
+          Variables / Outputs
+        </button>
         <button type="button" class="warn" @click="handlePause('planned')">Pause (Planned)</button>
         <button type="button" class="danger" @click="handlePause('immediate')">
           Pause (Immediate)
@@ -597,6 +605,9 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
             </button>
             <button type="button" data-testid="deep-link-copy" @click="copyDeepLink(); mobileMenuOpen = false">
               {{ deepLinkCopied ? 'Copied' : 'Copy Link' }}
+            </button>
+            <button type="button" data-testid="side-drawer-toggle-mobile" @click="toggleSideDrawer(); mobileMenuOpen = false">
+              Variables / Outputs
             </button>
             <button type="button" class="warn" @click="handlePause('planned')">Pause (Planned)</button>
             <button type="button" class="danger" @click="handlePause('immediate')">
@@ -665,42 +676,15 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
         </DagCanvas>
       </div>
 
-      <aside class="outputs-rail" :class="{ 'is-collapsed': !outputsOpen }">
-        <div class="row outputs-head">
-          <h3 data-testid="run-outputs" style="margin: 0">Run Outputs</h3>
-          <button
-            type="button"
-            class="ghost"
-            data-testid="run-outputs-toggle"
-            @click="outputsOpen = !outputsOpen"
-          >
-            {{ outputsOpen ? '▾' : '▸' }}
-          </button>
-        </div>
-        <template v-if="outputsOpen">
-          <button type="button" data-testid="toggle-sensitive" @click="toggleSensitive">
-            {{ revealSensitive ? 'Mask Sensitive' : 'Reveal Sensitive' }}
-          </button>
-          <div v-if="outputEntries.length === 0" class="muted">No outputs evaluated yet.</div>
-          <table v-else class="outputs-table">
-            <thead>
-              <tr>
-                <th>Name</th>
-                <th>Value</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="out in outputEntries" :key="out.name">
-                <td class="mono">
-                  {{ out.name }}
-                  <span class="badge">{{ out.sensitive ? 'sensitive' : 'plain' }}</span>
-                </td>
-                <td class="mono">{{ out.unknown ? '(unknown)' : JSON.stringify(out.value) }}</td>
-              </tr>
-            </tbody>
-          </table>
-        </template>
-      </aside>
+      <RunSideDrawer
+        ref="sideDrawerRef"
+        :run-id="runId"
+        :namespace="run?.namespace ?? ''"
+        :outputs="outputEntries"
+        :reveal-sensitive="revealSensitive"
+        :narrow="isNarrow"
+        @toggle-sensitive="toggleSensitive"
+      />
     </div>
 
     <NodeInspectorDrawer
@@ -875,31 +859,6 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
   background: var(--bg-1);
 }
 
-.outputs-rail {
-  flex: 0 0 20rem;
-  display: flex;
-  flex-direction: column;
-  gap: 0.5rem;
-  padding: 0.65rem;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--bg-1);
-  overflow: auto;
-}
-
-.outputs-rail.is-collapsed {
-  flex-basis: 5rem;
-}
-
-.outputs-head {
-  justify-content: space-between;
-}
-
-.outputs-table :deep(th),
-.outputs-table :deep(td) {
-  font-size: 0.8rem;
-}
-
 .sheet-menu-anchor {
   position: relative;
 }
@@ -1002,12 +961,6 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
 
   .workspace-body {
     flex-direction: column;
-  }
-
-  .outputs-rail,
-  .outputs-rail.is-collapsed {
-    flex: 0 0 auto;
-    max-height: 30dvh;
   }
 }
 </style>

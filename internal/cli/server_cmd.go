@@ -95,6 +95,7 @@ func newServerCommand(opts Options) *cobra.Command {
 		metaFlags      []string
 		ignoredGPUIDs  []string
 		disableGPU     bool
+		allowHost      bool
 		bf             blobStoreFlags
 	)
 
@@ -107,6 +108,11 @@ func newServerCommand(opts Options) *cobra.Command {
 			lookup := lookupEnvFunc(opts)
 
 			resolvedStallTimeout, err := ResolveStallTimeout(stallTimeout, command.Flags().Changed("stall-timeout"), lookup)
+			if err != nil {
+				return err
+			}
+
+			resolvedAllowHostSandbox, err := ResolveAllowHostSandbox(allowHost, dev, lookup)
 			if err != nil {
 				return err
 			}
@@ -145,8 +151,9 @@ func newServerCommand(opts Options) *cobra.Command {
 					DisableGPU:    disableGPU,
 					// The dev stack must boot on a laptop whose runtime cannot see the GPU:
 					// warn and degrade the embedded worker to CPU-only instead of failing.
-					CDIDegrade: true,
-					Reader:     opts.HostReader,
+					CDIDegrade:       true,
+					AllowHostSandbox: resolvedAllowHostSandbox,
+					Reader:           opts.HostReader,
 				}
 				resolvedHost, err := resolveHostCapacity(ctx, capacityFlags)
 				if err != nil {
@@ -155,7 +162,7 @@ func newServerCommand(opts Options) *cobra.Command {
 				if resolvedHost.Warning != "" && command.ErrOrStderr() != nil {
 					_, _ = fmt.Fprintf(command.ErrOrStderr(), "sofa server: warning: %s\n", resolvedHost.Warning)
 				}
-				return runDevServer(ctx, command, opts, devServerConfig{
+				return runDevServerFn(ctx, command, opts, devServerConfig{
 					PublicAddr:             resolvedPublic,
 					InternalAddr:           resolvedInternal,
 					APIToken:               resolvedToken,
@@ -173,6 +180,7 @@ func newServerCommand(opts Options) *cobra.Command {
 					Attributes:             resolvedHost.Attributes,
 					Devices:                resolvedHost.Devices,
 					DeviceProbe:            deviceHealthProbe(capacityFlags, resolvedHost.Devices),
+					AllowHostSandbox:       resolvedAllowHostSandbox,
 				})
 			}
 
@@ -186,7 +194,7 @@ func newServerCommand(opts Options) *cobra.Command {
 			}
 			resolvedDaprAPIToken := envOrDefault(lookup, "DAPR_API_TOKEN", "")
 
-			return runDistributedServer(ctx, command, opts, distributedServerConfig{
+			return runDistributedServerFn(ctx, command, opts, distributedServerConfig{
 				PublicAddr:   resolvedPublic,
 				InternalAddr: resolvedInternal,
 				APIToken:     resolvedToken,
@@ -198,11 +206,14 @@ func newServerCommand(opts Options) *cobra.Command {
 				RuntimeBin:   runtimeBin,
 				StallTimeout: resolvedStallTimeout,
 				BlobFlags:    bf,
+
+				AllowHostSandbox: resolvedAllowHostSandbox,
 			})
 		},
 	}
 
-	cmd.Flags().BoolVar(&dev, "dev", false, "run all-in-one local mode (embedded Dapr scheduler/daprd + local WorkerDaemon)")
+	cmd.Flags().BoolVar(&dev, "dev", false, "run all-in-one local mode (embedded Dapr scheduler/daprd + local WorkerDaemon; implies --allow-host-sandbox)")
+	cmd.Flags().BoolVar(&allowHost, "allow-host-sandbox", false, `accept plans that declare "sandbox { runtime = \"host\" }" (env SOFA_ALLOW_HOST_SANDBOX; the serving worker must also pass --allow-host-sandbox)`)
 	cmd.Flags().StringVar(&listen, "listen", "127.0.0.1:8080", "public HTTP/WebSocket listen address")
 	cmd.Flags().StringVar(&internalListen, "internal-listen", "", "internal Dapr callback listen address (loopback)")
 	cmd.Flags().StringVar(&stateDir, "state-dir", "", "persistent state directory (defaults to ~/.sofa/dev-state in --dev mode)")
@@ -262,7 +273,44 @@ func ResolveStallTimeout(flagValue time.Duration, flagChanged bool, lookup func(
 	return server.DefaultStallTimeout, nil
 }
 
+// runDevServerFn / runDistributedServerFn are test seams so the resolved host-sandbox policy can
+// be asserted without booting daprd or the embedded scheduler.
+var (
+	runDevServerFn         = runDevServer
+	runDistributedServerFn = runDistributedServer
+)
+
+// ResolveAllowHostSandbox resolves the effective control-plane host-sandbox policy.
+// `--dev` always wins because single-node deployments relied on host sandboxes before this
+// gate existed. Otherwise an explicit --allow-host-sandbox beats SOFA_ALLOW_HOST_SANDBOX, and
+// absent both the policy stays off (fail closed).
+func ResolveAllowHostSandbox(flagValue, dev bool, lookup func(string) (string, bool)) (bool, error) {
+	if dev || flagValue {
+		return true, nil
+	}
+	if lookup == nil {
+		return false, nil
+	}
+	raw, ok := lookup("SOFA_ALLOW_HOST_SANDBOX")
+	if !ok {
+		return false, nil
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return false, nil
+	}
+	parsed, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("invalid SOFA_ALLOW_HOST_SANDBOX %q: expected a boolean such as true or false", raw)
+	}
+	return parsed, nil
+}
+
 type devServerConfig struct {
+	// AllowHostSandbox is always true here: --dev implies it, which keeps single-node
+	// deployments 100% backward compatible.
+	AllowHostSandbox bool
+
 	PublicAddr     string
 	InternalAddr   string
 	APIToken       string
@@ -334,6 +382,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		AppID:                  "sofa-dev",
 		FixedAppID:             "sofa-dev",
 		DevMode:                true,
+		AllowHostSandbox:       cfg.AllowHostSandbox,
 		MaxConcurrency:         maxConc,
 		Arch:                   platform.Key(),
 		TotalMilliCPU:          cfg.TotalMilliCPU,
@@ -386,13 +435,14 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	}
 
 	srv, err := server.New(server.Config{
-		PublicAddr:   cfg.PublicAddr,
-		InternalAddr: cfg.InternalAddr,
-		APIToken:     cfg.APIToken,
-		DevMode:      true,
-		Backend:      server.NewDaprBackend(cpClientProvider),
-		BlobStore:    blobStore,
-		UIHandler:    resolveUIHandler(opts.UIHandler),
+		PublicAddr:       cfg.PublicAddr,
+		InternalAddr:     cfg.InternalAddr,
+		APIToken:         cfg.APIToken,
+		DevMode:          true,
+		AllowHostSandbox: cfg.AllowHostSandbox,
+		Backend:          server.NewDaprBackend(cpClientProvider),
+		BlobStore:        blobStore,
+		UIHandler:        resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch:          platform.Key(),
 			TargetPlatform:        &platform,
@@ -494,6 +544,9 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 }
 
 type distributedServerConfig struct {
+	// AllowHostSandbox is the resolved control-plane policy for `runtime = "host"` sandboxes.
+	AllowHostSandbox bool
+
 	PublicAddr   string
 	InternalAddr string
 	APIToken     string
@@ -557,14 +610,15 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	platform := detectTargetPlatformBestEffort(ctx, eng)
 
 	srv, err := server.New(server.Config{
-		PublicAddr:   cfg.PublicAddr,
-		InternalAddr: cfg.InternalAddr,
-		APIToken:     cfg.APIToken,
-		AppAPIToken:  cfg.AppAPIToken,
-		DevMode:      false,
-		Backend:      server.NewDaprBackend(cpClientProvider),
-		BlobStore:    blobStore,
-		UIHandler:    resolveUIHandler(opts.UIHandler),
+		PublicAddr:       cfg.PublicAddr,
+		InternalAddr:     cfg.InternalAddr,
+		APIToken:         cfg.APIToken,
+		AppAPIToken:      cfg.AppAPIToken,
+		DevMode:          false,
+		AllowHostSandbox: cfg.AllowHostSandbox,
+		Backend:          server.NewDaprBackend(cpClientProvider),
+		BlobStore:        blobStore,
+		UIHandler:        resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch:          platform.Key(),
 			TargetPlatform:        &platform,

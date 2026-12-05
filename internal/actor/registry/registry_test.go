@@ -1332,3 +1332,218 @@ func TestHeartbeatTwoCardHealthWithActiveLease(t *testing.T) {
 	assert.Equal(t, "node-lease-e2e", list.Leases[0].LeaseKey)
 	assert.Equal(t, "proc-hb-e2e", list.Leases[0].ProcessID)
 }
+
+// Slice 061: the host-sandbox capability must round-trip through actor state so it survives
+// failover, and a refresh must overwrite it with the worker's current options.
+func TestRegisterProcessPersistsHostSandboxCapability(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	actor, sm := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	_, err := actor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:        "proc-host-capable",
+		AppID:            "app-host-capable",
+		MaxConcurrency:   4,
+		Arch:             "darwin/arm64",
+		AllowHostSandbox: true,
+	})
+	require.NoError(t, err)
+
+	list, err := reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Processes, 1)
+	assert.True(t, list.Processes[0].AllowHostSandbox, "registration must persist the capability advertisement")
+
+	// A worker restarted without the flag must lose the capability on refresh.
+	_, err = actor.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:        "proc-host-capable",
+		AppID:            "app-host-capable",
+		MaxConcurrency:   4,
+		Arch:             "darwin/arm64",
+		AllowHostSandbox: false,
+	})
+	require.NoError(t, err)
+
+	list, err = reloadRegistryActor(sm).ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Processes, 1)
+	assert.False(t, list.Processes[0].AllowHostSandbox, "the latest registration is authoritative")
+}
+
+// Slice 061: a RequireHostSandbox claim must never fall back to a container-only worker,
+// even when that worker is the least loaded (or the only) candidate.
+func TestClaimSlotRequireHostSandboxSelectsOnlyCapableWorker(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	a, _ := newTestActor(t, func() time.Time { return now }, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	// Load the host-capable worker while it is the only registered worker, so the load is
+	// deterministic; the container-only worker is registered afterwards and is unambiguously
+	// less loaded (0/10 versus 5/10) while the capable worker still has a free slot.
+	_, err := a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:        "host-capable",
+		AppID:            "app-host-capable",
+		MaxConcurrency:   10,
+		Arch:             "linux/amd64",
+		AllowHostSandbox: true,
+	})
+	require.NoError(t, err)
+	for i := range 5 {
+		resp, cerr := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+			LeaseKey:       fmt.Sprintf("load-capable-%d", i),
+			OwnerActorType: "NodeActor",
+			OwnerActorID:   fmt.Sprintf("filler-%d", i),
+			RequiredArch:   "linux/amd64",
+		})
+		require.NoError(t, cerr)
+		require.True(t, resp.Granted)
+		require.Equal(t, "host-capable", resp.ProcessID)
+	}
+	_, err = a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:        "container-only",
+		AppID:            "app-container-only",
+		MaxConcurrency:   10,
+		Arch:             "linux/amd64",
+		AllowHostSandbox: false,
+	})
+	require.NoError(t, err)
+
+	// A host claim must skip the idle container-only worker.
+	hostClaim, err := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+		LeaseKey:           "run/run-1/node/worker.dev/epoch/1",
+		OwnerActorType:     "NodeActor",
+		OwnerActorID:       "run-1:worker.dev",
+		RequiredArch:       "",
+		RequireHostSandbox: true,
+	})
+	require.NoError(t, err)
+	require.True(t, hostClaim.Granted)
+	assert.Equal(t, "host-capable", hostClaim.ProcessID, "host claims must never land on a container-only worker")
+
+	// A non-host claim still prefers the least loaded worker, capability irrelevant.
+	plainClaim, err := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+		LeaseKey:       "run/run-1/node/worker.container/epoch/1",
+		OwnerActorType: "NodeActor",
+		OwnerActorID:   "run-1:worker.container",
+		RequiredArch:   "linux/amd64",
+	})
+	require.NoError(t, err)
+	require.True(t, plainClaim.Granted)
+	assert.Equal(t, "container-only", plainClaim.ProcessID, "non-host claims keep the pre-slice least-loaded behaviour")
+}
+
+func TestClaimSlotRequireHostSandboxDeniedWithoutCapableWorker(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	a, _ := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	_, err := a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "container-only-1",
+		AppID:          "app-1",
+		MaxConcurrency: 8,
+		Arch:           "linux/amd64",
+	})
+	require.NoError(t, err)
+	_, err = a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "container-only-2",
+		AppID:          "app-2",
+		MaxConcurrency: 8,
+		Arch:           "linux/amd64",
+	})
+	require.NoError(t, err)
+
+	resp, err := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+		LeaseKey:           "run/run-2/node/worker.dev/epoch/1",
+		OwnerActorType:     "NodeActor",
+		OwnerActorID:       "run-2:worker.dev",
+		RequireHostSandbox: true,
+	})
+	require.NoError(t, err)
+	assert.False(t, resp.Granted, "no capable worker ⇒ the claim must queue instead of running on a container-only worker")
+	assert.Empty(t, resp.LeaseID)
+	assert.Empty(t, resp.ProcessID)
+	assert.Contains(t, resp.Reason, "host sandbox", "the reason must tell the operator the host capability is missing")
+
+	// Nothing was allocated as a side effect.
+	list, err := a.ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Leases, 0, "a denied claim must not create a lease")
+	for _, proc := range list.Processes {
+		assert.Equal(t, 0, proc.ActiveSlots, "a denied claim must not consume a slot")
+	}
+}
+
+// TestClaimSlotRequireHostSandboxRejectsIdempotentLeaseOnWithdrawnCapability pins QC-001: the
+// idempotent LeaseKey reuse path must apply the SAME host-capability predicate as fresh
+// allocation. A lease granted to a capable worker must be returned unchanged while the worker
+// still advertises the capability, but once the capability is withdrawn a RequireHostSandbox
+// claim for that same LeaseKey must fail closed instead of handing the lease back.
+func TestClaimSlotRequireHostSandboxRejectsIdempotentLeaseOnWithdrawnCapability(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	a, _ := newTestActor(t, time.Now, &fakeProber{}, &fakeDeadNotifier{}, nil)
+
+	const processID = "w1"
+	register := func(allowHost bool) {
+		t.Helper()
+		_, err := a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+			ProcessID:        processID,
+			AppID:            "app-w1",
+			MaxConcurrency:   8,
+			Arch:             "linux/amd64",
+			AllowHostSandbox: allowHost,
+		})
+		require.NoError(t, err)
+	}
+
+	const leaseKey = "run-1/worker.dev/e1"
+	hostClaim := func() (*registry.ClaimSlotResp, error) {
+		return a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+			LeaseKey:           leaseKey,
+			OwnerActorType:     "NodeActor",
+			OwnerActorID:       "run-1:worker.dev",
+			RequireHostSandbox: true,
+		})
+	}
+
+	register(true)
+
+	first, err := hostClaim()
+	require.NoError(t, err)
+	require.True(t, first.Granted)
+	require.Equal(t, processID, first.ProcessID)
+
+	// Idempotency for a still-capable worker must be byte-identical: same lease, still granted.
+	repeat, err := hostClaim()
+	require.NoError(t, err)
+	require.True(t, repeat.Granted, "a still-capable worker must stay idempotently granted")
+	assert.Equal(t, first.LeaseID, repeat.LeaseID)
+	assert.Equal(t, processID, repeat.ProcessID)
+
+	// Withdraw the capability through a re-registration of the SAME process (same ProcessID).
+	register(false)
+
+	denied, err := hostClaim()
+	require.NoError(t, err)
+	require.False(t, denied.Granted, "a host claim must never reuse a lease held by a non-capable worker")
+	assert.Equal(t, "no healthy worker allows host sandbox execution (requires --allow-host-sandbox)", denied.Reason)
+	assert.Empty(t, denied.LeaseID)
+
+	// The lease must NOT be stolen or deleted: the worker may still be executing the task, so
+	// releasing it here would risk double execution. A non-host claim on the same key therefore
+	// still resolves to the original lease.
+	plain, err := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+		LeaseKey:       leaseKey,
+		OwnerActorType: "NodeActor",
+		OwnerActorID:   "run-1:worker.dev",
+	})
+	require.NoError(t, err)
+	require.True(t, plain.Granted, "a fail-closed host denial must leave the existing lease intact")
+	assert.Equal(t, first.LeaseID, plain.LeaseID, "the original lease must survive the denial")
+	assert.Equal(t, processID, plain.ProcessID)
+
+	list, err := a.ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Leases, 1, "a denied reuse must not create a second lease")
+}
