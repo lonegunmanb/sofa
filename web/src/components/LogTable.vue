@@ -229,8 +229,12 @@ onUnmounted(() => {
 <style scoped>
 .log-viewer {
   width: 100%;
-  max-height: 420px;
-  overflow: auto;
+  /* Inside a panel the viewer must shrink with its flex parent; standalone it keeps a 420px cap. */
+  flex: 1 1 auto;
+  min-height: 0;
+  max-height: var(--log-viewer-max-height, 420px);
+  overflow-y: auto;
+  overflow-x: auto;
   font-size: 0.78rem;
   line-height: 1.45;
 }

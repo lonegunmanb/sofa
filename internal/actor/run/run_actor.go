@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"maps"
 	"math/big"
 	"os"
@@ -586,6 +587,135 @@ func (a *RunActor) syncOperatorAndEvents(ctx context.Context, st persistedRunSta
 			"updated_at":    st.UpdatedAt,
 		})
 	}
+}
+
+// topologyAddedNode is one node address that appeared because the planner expanded a coordinator
+// block (dynamic_worker / serialized_worker) into its child instances.
+type topologyAddedNode struct {
+	NodeAddr string
+	NodeID   string
+	Kind     string
+	Parent   string
+}
+
+// topologySnapshot is one pending `kind=topology_changed` publish: why the graph changed, which
+// addresses appeared and the epoch the children were created at.
+type topologySnapshot struct {
+	Reason string
+	Added  []topologyAddedNode
+	Epoch  uint64
+}
+
+const (
+	topologyReasonDynamicWorkerExpanded    = "dynamic_worker_expanded"
+	topologyReasonSerializedWorkerExpanded = "serialized_worker_expanded"
+	topologyReasonNodeEvent                = "node_event"
+	topologyReasonMergeCandidateResult     = "merge_candidate_result"
+	topologyReasonMergeCandidateEnqueued   = "merge_candidate_enqueued"
+)
+
+// runEventTimestamp renders the event clock the same way for every run event frame.
+func runEventTimestamp(now time.Time) string {
+	return now.UTC().Format(time.RFC3339Nano)
+}
+
+// logRunEventPublishFailure keeps the event bus strictly best effort: a dashboard that cannot be
+// notified must never fail a reconciliation or panic a run.
+func logRunEventPublishFailure(kind, runID string, err error) {
+	if err == nil {
+		return
+	}
+	slog.Warn("run: publish event failed", "kind", kind, "run_id", runID, "error", err)
+}
+
+// publishNodeStateEvent announces one node status transition on the run events topic. It must be
+// called with the actor mutex released: the publish is a bus call, never a critical section.
+func (a *RunActor) publishNodeStateEvent(ctx context.Context, runID string, rec *nodeStateRecord, status, priorStatus node.NodeStatus, priorErr, errMsg string) {
+	if a.opts.EventPublisher == nil || rec == nil {
+		return
+	}
+	addr := strings.TrimSpace(rec.Address)
+	if addr == "" {
+		addr = strings.TrimSpace(rec.CanonicalAddress)
+	}
+	if addr == "" {
+		return
+	}
+	// A status that did not move and an error that did not change carry no new information, so the
+	// dashboard must not be woken for it. The prior error must be compared against the new one; the
+	// record already holds the post-transition value, so comparing it to itself would suppress every
+	// error-only transition (a re-failure that keeps its status but changes its message).
+	if priorStatus == status && strings.TrimSpace(priorErr) == strings.TrimSpace(errMsg) {
+		return
+	}
+	payload := map[string]any{
+		"kind":         "node_status",
+		"run_id":       runID,
+		"node_addr":    addr,
+		"block_kind":   rec.Kind,
+		"status":       string(status),
+		"prior_status": string(priorStatus),
+		// The epoch is always present so the WebUI can render `e0` instead of hiding the badge.
+		"epoch": int(rec.CurrentEpoch),
+		"ts":    runEventTimestamp(a.opts.Clock()),
+	}
+	if nodeID := strings.TrimSpace(rec.CanonicalAddress); nodeID != "" && nodeID != addr {
+		payload["node_id"] = nodeID
+	}
+	if trimmed := strings.TrimSpace(errMsg); trimmed != "" {
+		payload["error"] = trimmed
+	}
+	if err := a.opts.EventPublisher.PublishEvent(ctx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
+		logRunEventPublishFailure("node_status", runID, err)
+	}
+}
+
+// publishTopologyChangedEvent announces that the run graph itself changed, so a client that only
+// holds a node list must reload the run.
+func (a *RunActor) publishTopologyChangedEvent(ctx context.Context, runID string, snapshot topologySnapshot) {
+	if a.opts.EventPublisher == nil {
+		return
+	}
+	added := make([]any, 0, len(snapshot.Added))
+	for _, item := range snapshot.Added {
+		entry := map[string]any{"node_addr": item.NodeAddr}
+		if nodeID := strings.TrimSpace(item.NodeID); nodeID != "" && nodeID != item.NodeAddr {
+			entry["node_id"] = nodeID
+		}
+		if kind := strings.TrimSpace(item.Kind); kind != "" {
+			entry["kind"] = kind
+		}
+		if parent := strings.TrimSpace(item.Parent); parent != "" {
+			entry["parent"] = parent
+		}
+		added = append(added, entry)
+	}
+	payload := map[string]any{
+		"kind":   "topology_changed",
+		"run_id": runID,
+		"reason": snapshot.Reason,
+		"added":  added,
+		"epoch":  int(snapshot.Epoch),
+		"ts":     runEventTimestamp(a.opts.Clock()),
+	}
+	if err := a.opts.EventPublisher.PublishEvent(ctx, a.opts.PubSubName, a.opts.EventsTopic, payload); err != nil {
+		logRunEventPublishFailure("topology_changed", runID, err)
+	}
+}
+
+// publishTopologyChangedEvent for a bare snapshot value (helper overload used at call sites that
+// only know the run ID).
+func (a *RunActor) publishTopologyFor(ctx context.Context, runID string, reason string, epoch uint64) {
+	a.publishTopologyChangedEvent(ctx, runID, topologySnapshot{Reason: reason, Epoch: epoch})
+}
+
+// snapshotNodeState copies a node record so a post-unlock publish can never read actor state.
+func snapshotNodeState(rec *nodeStateRecord) *nodeStateRecord {
+	if rec == nil {
+		return nil
+	}
+	cp := *rec
+	return &cp
 }
 
 // publishTerminalRun publishes a run that reached a terminal status outside the plan loop and
@@ -1512,6 +1642,15 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 				a.syncOperatorAndEvents(ctx, st)
 			}
 		}
+		// The graph itself grew: announce every expanded instance so a dashboard that only holds a
+		// node list can reload the run instead of showing a stale DAG.
+		for _, snapshot := range planResult.topology {
+			if req != nil && req.Reason == "operator-recovery" {
+				go a.publishTopologyChangedEvent(context.Background(), st.RunID, snapshot)
+				continue
+			}
+			a.publishTopologyChangedEvent(ctx, st.RunID, snapshot)
+		}
 		if isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
 			_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 			// A run can terminate while other hosts are still armed on a polling trap: sweep
@@ -1548,10 +1687,17 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 			resp, dErr := a.opts.NodeController.StartOrResume(stepCtx, st.RunID, act.canonAddr, act.req)
 			cancelStep()
+			// The transition snapshot is captured under the lock and published only after it is
+			// released: the event bus must never be called inside the critical section.
+			var changed *nodeStateRecord
+			var changedStatus, changedPriorStatus node.NodeStatus
+			var changedErr, changedPriorErr, changedRunID string
 			a.mu.Lock()
 			cur, ok, lErr := a.loadStateLocked(ctx)
 			if lErr == nil && ok {
 				if rec, exists := cur.Nodes[act.canonAddr]; exists {
+					priorStatus := rec.Status
+					priorErr := rec.ErrorMessage
 					if dErr == nil && resp != nil && resp.Status == node.StatusFailed {
 						rec.Status = node.StatusFailed
 						rec.ErrorMessage = resp.ErrorMessage
@@ -1579,9 +1725,22 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 						dispatchedNow++
 					}
 					_ = a.saveStateLocked(ctx, cur)
+					if priorStatus != rec.Status || priorErr != rec.ErrorMessage {
+						changed = snapshotNodeState(rec)
+						changedStatus = rec.Status
+						changedPriorStatus = priorStatus
+						changedErr = rec.ErrorMessage
+						changedPriorErr = priorErr
+						changedRunID = cur.RunID
+					}
 				}
 			}
 			a.mu.Unlock()
+			if changed != nil {
+				// Publish immediately after the unlock and before the failure early return, so a
+				// terminal dispatch failure is still streamed to the dashboard.
+				a.publishNodeStateEvent(ctx, changedRunID, changed, changedStatus, changedPriorStatus, changedPriorErr, changedErr)
+			}
 			if failedRun {
 				break
 			}
@@ -1614,10 +1773,15 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 				}
 				cancelState()
 			}
+			var mergeChanged *nodeStateRecord
+			var mergeChangedRunID string
+			var mergePriorStatus node.NodeStatus
 			a.mu.Lock()
 			cur, ok, lErr := a.loadStateLocked(ctx)
 			if lErr == nil && ok {
 				if mRec, exists := cur.Nodes[enq.mergeCanonAddr]; exists {
+					mergePriorStatus = mRec.Status
+					mergePriorErr := mRec.ErrorMessage
 					ensureMergeCandidateTracking(mRec)
 					if eErr != nil || resp == nil || !resp.Accepted {
 						applyMergeTrackTransition(
@@ -1711,9 +1875,18 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 						st = cur
 					}
 					_ = a.saveStateLocked(ctx, cur)
+					if mergePriorStatus != mRec.Status || mergePriorErr != mRec.ErrorMessage {
+						mergeChanged = snapshotNodeState(mRec)
+						mergeChangedRunID = cur.RunID
+					}
 				}
 			}
 			a.mu.Unlock()
+			if mergeChanged != nil {
+				// A settled merge candidate can unlock downstream nodes and always moves the merge
+				// host, so the graph is re-announced rather than patched.
+				a.publishTopologyFor(ctx, mergeChangedRunID, topologyReasonMergeCandidateEnqueued, mergeChanged.CurrentEpoch)
+			}
 			if failedRun {
 				break
 			}
@@ -1878,6 +2051,42 @@ type reconcilePlanResult struct {
 	// survive a crash but must never spin `Reconcile`.
 	persist       bool
 	statusChanged bool
+	// topology holds the graph expansions discovered while planning. They are published only
+	// after the actor mutex is released so no bus call ever runs inside the critical section.
+	topology []topologySnapshot
+}
+
+// addTopologyNode records one expanded instance under its reason so the reconciler can publish a
+// single `topology_changed` frame per reason after the lock is released.
+func (r *reconcilePlanResult) addTopologyNode(reason string, rec *nodeStateRecord) {
+	if r == nil || rec == nil {
+		return
+	}
+	addr := strings.TrimSpace(rec.Address)
+	if addr == "" {
+		return
+	}
+	entry := topologyAddedNode{
+		NodeAddr: addr,
+		NodeID:   strings.TrimSpace(rec.CanonicalAddress),
+		Kind:     strings.TrimSpace(rec.Kind),
+		Parent:   strings.TrimSpace(rec.ParentDynamicAddr),
+	}
+	for i := range r.topology {
+		if r.topology[i].Reason != reason {
+			continue
+		}
+		r.topology[i].Added = append(r.topology[i].Added, entry)
+		if rec.CurrentEpoch > r.topology[i].Epoch {
+			r.topology[i].Epoch = rec.CurrentEpoch
+		}
+		return
+	}
+	r.topology = append(r.topology, topologySnapshot{
+		Reason: reason,
+		Added:  []topologyAddedNode{entry},
+		Epoch:  rec.CurrentEpoch,
+	})
 }
 
 // trapReminderAction (un)registers one per-step trap-timer reminder outside the actor lock.
@@ -2117,6 +2326,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 							Status:            node.StatusPending,
 							CurrentEpoch:      1,
 						}
+						res.addTopologyNode(topologyReasonDynamicWorkerExpanded, st.Nodes[instCanon])
 					}
 					// Capture the instance `after` chain while the bound workers value is
 					// still in scope; it is armed once the instance completes.
@@ -2280,6 +2490,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 							CurrentEpoch:      1,
 							MergeEpoch:        1,
 						}
+						res.addTopologyNode(topologyReasonSerializedWorkerExpanded, st.Nodes[instCanon])
 					}
 					// Capture the instance `after` chain while the bound workers value is
 					// still in scope; it is armed once the instance completes.
@@ -3585,6 +3796,10 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		rec.CurrentEpoch = notice.Epoch
 	}
 	prevStatus := st.Status
+	nodePrevStatus := rec.Status
+	nodePrevErr := rec.ErrorMessage
+	var nodeEventChanged *nodeStateRecord
+	var nodeTopologyTouched bool
 
 	if notice.TrapAnswer != nil {
 		trapAct, tErr := applyTrapAnswerLocked(&st, loaded, rec, notice)
@@ -3845,6 +4060,12 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	if st.Status != prevStatus {
 		statusChanged = true
 	}
+	if rec.Status != nodePrevStatus || strings.TrimSpace(rec.ErrorMessage) != strings.TrimSpace(nodePrevErr) {
+		nodeEventChanged = snapshotNodeState(rec)
+	}
+	if rec.ParentDynamicAddr != "" || len(resetActs) > 0 || advanceAct != nil || len(cancelMerges) > 0 {
+		nodeTopologyTouched = true
+	}
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -3853,6 +4074,12 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 
 	if statusChanged {
 		a.syncOperatorAndEvents(ctx, st)
+	}
+	if nodeEventChanged != nil {
+		a.publishNodeStateEvent(ctx, st.RunID, nodeEventChanged, nodeEventChanged.Status, nodePrevStatus, nodePrevErr, nodeEventChanged.ErrorMessage)
+	}
+	if nodeEventChanged != nil && nodeTopologyTouched {
+		a.publishTopologyFor(ctx, st.RunID, topologyReasonNodeEvent, nodeEventChanged.CurrentEpoch)
 	}
 	if isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
@@ -4207,6 +4434,8 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	}
 
 	prevStatus := st.Status
+	mergePrevStatus := mRec.Status
+	mergePrevErr := mRec.ErrorMessage
 	track := lookupMergeTrack(mRec, notice.SourceNodeAddr, notice.SourceEpoch)
 	sameEpoch := track.SourceEpoch == 0 || notice.SourceEpoch >= track.SourceEpoch
 	rawNoticeBranch := notice.Result.TargetBranch
@@ -4317,6 +4546,8 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	finalizeMergedTracksLocked(&st)
 
 	statusChanged := st.Status != prevStatus
+	mergeRecCopy := snapshotNodeState(mRec)
+	mergeChanged := mRec.Status != mergePrevStatus || strings.TrimSpace(mRec.ErrorMessage) != strings.TrimSpace(mergePrevErr)
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -4325,6 +4556,10 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 
 	if statusChanged {
 		a.syncOperatorAndEvents(ctx, st)
+	}
+	if mergeChanged {
+		a.publishNodeStateEvent(ctx, st.RunID, mergeRecCopy, mergeRecCopy.Status, mergePrevStatus, mergePrevErr, mergeRecCopy.ErrorMessage)
+		a.publishTopologyFor(ctx, st.RunID, topologyReasonMergeCandidateResult, mergeRecCopy.CurrentEpoch)
 	}
 	if isTerminalRunStatus(st.Status) && a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)

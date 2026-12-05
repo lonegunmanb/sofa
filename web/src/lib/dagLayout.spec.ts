@@ -5,6 +5,8 @@ import {
   buildDagLayout,
   buildDagGeometryKey,
   computeCausalSubgraph,
+  inferEdgeState,
+  inferEdgeStates,
   CARD_COLLAPSED_W,
   CARD_COLLAPSED_H,
   CARD_EXPANDED_W,
@@ -570,5 +572,180 @@ describe('dagLayout.ts — causal tracing through cycles with an outgoing tail',
       'cycle.ancestor->cycle.tail',
       'cycle.focus->cycle.ancestor'
     ])
+  })
+})
+
+describe('dagLayout.ts — serialized_worker chain routing', () => {
+  const PIPE = 'serialized_worker.pipe'
+  const S0 = `${PIPE}[s0]`
+  const S1 = `${PIPE}[s1]`
+  const S2 = `${PIPE}[s2]`
+
+  function serializedNodes(): NodeRunSummary[] {
+    return [
+      node('worker.a'),
+      node(PIPE, { kind: 'serialized_worker', status: 'RUNNING', depends_on: ['worker.a'] }),
+      node(S0, { kind: 'serialized_worker', status: 'SUCCEEDED', parent_dynamic_addr: PIPE }),
+      node(S1, {
+        kind: 'serialized_worker',
+        status: 'RUNNING',
+        parent_dynamic_addr: PIPE,
+        depends_on: [S0]
+      }),
+      node(S2, {
+        kind: 'serialized_worker',
+        status: 'PENDING',
+        parent_dynamic_addr: PIPE,
+        depends_on: [S1]
+      }),
+      node(MERGE, { kind: 'merge', status: 'PENDING', depends_on: [PIPE] })
+    ]
+  }
+
+  it('hangs a downstream node off the last serialized slice, not the coordinator', () => {
+    const layout = buildDagLayout(serializedNodes())
+    const pairs = layout.edges.map((edge) => `${edge.sourceId}->${edge.targetId}`)
+
+    expect(pairs).toContain(`${S2}->${MERGE}`)
+    expect(pairs).not.toContain(`${PIPE}->${MERGE}`)
+    expect(layout.boxes.get(MERGE)!.rank).toBe(layout.boxes.get(S2)!.rank + 1)
+  })
+
+  it('keeps the chain linear and never fans the coordinator out to every slice', () => {
+    const layout = buildDagLayout(serializedNodes())
+    const pairs = layout.edges.map((edge) => `${edge.sourceId}->${edge.targetId}`)
+
+    expect(pairs).toContain(`${S0}->${S1}`)
+    expect(pairs).toContain(`${S1}->${S2}`)
+    expect(pairs.filter((pair) => pair.startsWith(`${PIPE}->`))).toEqual([`${PIPE}->${S0}`])
+  })
+})
+
+describe('dagLayout.ts — source-status-aware edge state inference', () => {
+  it('returns no states for an empty graph', () => {
+    expect(inferEdgeStates([]).size).toBe(0)
+  })
+
+  it('returns no states for a start-node-only graph', () => {
+    const layout = buildDagLayout([node('worker.start', { status: 'PENDING' })])
+    expect(layout.edges).toHaveLength(0)
+    expect(inferEdgeStates(layout.edges).size).toBe(0)
+  })
+
+  it('classifies empty and unknown statuses as pending', () => {
+    expect(inferEdgeState(undefined, undefined).state).toBe('pending')
+    expect(inferEdgeState('', '').state).toBe('pending')
+    expect(inferEdgeState('NOT_A_STATUS', 'PENDING').state).toBe('pending')
+    expect(inferEdgeState('PENDING', 'NOT_A_STATUS').state).toBe('pending')
+  })
+
+  it('follows the canvas edge contract for both endpoints', () => {
+    // Both endpoints must be SUCCEEDED before the edge reads as done: a producer that is still
+    // pending has not delivered the artifact even if the consumer is already SUCCEEDED.
+    expect(inferEdgeState('SUCCEEDED', 'SUCCEEDED').state).toBe('done')
+    expect(inferEdgeState('PENDING', 'SUCCEEDED').state).toBe('pending')
+    expect(inferEdgeState('RUNNING', 'SUCCEEDED').state).toBe('pending')
+    expect(inferEdgeState('PENDING', 'PENDING').state).toBe('pending')
+    expect(inferEdgeState('QUEUED_SLOT', 'PENDING').state).toBe('pending')
+    // A failed consumer poisons the edge; a failed producer can never feed it.
+    expect(inferEdgeState('RUNNING', 'FAILED').state).toBe('failed')
+    expect(inferEdgeState('FAILED', 'PENDING').state).toBe('failed')
+    expect(inferEdgeState('SUCCEEDED', 'FALLBACK_TRIGGERED').state).toBe('failed')
+    // A gate that is holding for a human is its own painted state.
+    expect(inferEdgeState('SUCCEEDED', 'WAITING_HUMAN').state).toBe('waiting')
+    expect(inferEdgeState('SUCCEEDED', 'ARMED').state).toBe('waiting')
+  })
+
+  it('marks only a started producer feeding a live consumer as a running inflow', () => {
+    expect(inferEdgeState('SUCCEEDED', 'RUNNING').running).toBe(true)
+    expect(inferEdgeState('RUNNING', 'RUNNING').running).toBe(true)
+    // A live consumer whose producer never started is not an artifact in flight.
+    expect(inferEdgeState('PENDING', 'RUNNING').running).toBe(false)
+    expect(inferEdgeState('FAILED', 'RUNNING').running).toBe(false)
+    expect(inferEdgeState('SUCCEEDED', 'SUCCEEDED').running).toBe(false)
+    expect(inferEdgeState('SUCCEEDED', 'WAITING_HUMAN').running).toBe(false)
+  })
+
+  it('maps every layout edge to exactly one paint, keyed by edge key', () => {
+    const layout = buildDagLayout([
+      node('worker.a', { status: 'SUCCEEDED' }),
+      node('worker.b', { status: 'RUNNING', depends_on: ['worker.a'] }),
+      node('worker.c', { status: 'FAILED', depends_on: ['worker.b'] })
+    ])
+    const states = inferEdgeStates(layout.edges)
+
+    expect(states.size).toBe(layout.edges.length)
+    expect(states.get('worker.a->worker.b')).toEqual({ state: 'pending', running: true })
+    expect(states.get('worker.b->worker.c')?.state).toBe('failed')
+  })
+
+  it('classifies a serialized_worker tail edge from the chain, not the coordinator', () => {
+    const PIPE = 'serialized_worker.pipe'
+    const layout = buildDagLayout([
+      node(PIPE, { kind: 'serialized_worker', status: 'RUNNING' }),
+      node(`${PIPE}[s0]`, {
+        kind: 'serialized_worker',
+        status: 'SUCCEEDED',
+        parent_dynamic_addr: PIPE
+      }),
+      node(`${PIPE}[s1]`, {
+        kind: 'serialized_worker',
+        status: 'SUCCEEDED',
+        parent_dynamic_addr: PIPE,
+        depends_on: [`${PIPE}[s0]`]
+      }),
+      node(MERGE, { kind: 'merge', status: 'RUNNING', depends_on: [PIPE] })
+    ])
+    const states = inferEdgeStates(layout.edges)
+
+    expect(states.get(`${PIPE}[s0]->${PIPE}[s1]`)).toEqual({ state: 'done', running: false })
+    // The tail finished and the merge is live: the artifact is actively flowing on this edge.
+    expect(states.get(`${PIPE}[s1]->${MERGE}`)).toEqual({ state: 'pending', running: true })
+  })
+
+  it('classifies dynamic_worker tail edges and stays deterministic across calls', () => {
+    const layout = buildDagLayout(fanOutNodes())
+    const first = inferEdgeStates(layout.edges)
+    const second = inferEdgeStates(layout.edges)
+
+    expect([...first.entries()].sort()).toEqual([...second.entries()].sort())
+    expect(first.get(`${PARENT}[run]->${MERGE}`)?.state).toBe('pending')
+  })
+
+  it('never mutates the edges it classifies', () => {
+    const layout = buildDagLayout([
+      node('worker.a', { status: 'SUCCEEDED' }),
+      node(MERGE, { kind: 'merge', status: 'RUNNING', depends_on: ['worker.a'] })
+    ])
+    const frozen = layout.edges.map((edge) => Object.freeze({ ...edge }))
+    Object.freeze(frozen)
+
+    expect(() => inferEdgeStates(frozen)).not.toThrow()
+    expect(frozen.map((edge) => edge.key)).toEqual(layout.edges.map((edge) => edge.key))
+    expect(frozen[0].sourceStatus).toBe('SUCCEEDED')
+  })
+
+  it('handles a mixed graph of worker, action, dynamic, serialized and merge kinds', () => {
+    const PIPE = 'serialized_worker.pipe'
+    const layout = buildDagLayout([
+      node('worker.a', { status: 'SUCCEEDED' }),
+      node('action.publish', { kind: 'action', status: 'RUNNING', depends_on: ['worker.a'] }),
+      node(PARENT, { kind: 'dynamic_worker', status: 'RUNNING', depends_on: ['action.publish'] }),
+      node(`${PARENT}[k00]`, {
+        kind: 'dynamic_worker',
+        status: 'RUNNING',
+        parent_dynamic_addr: PARENT
+      }),
+      node(PIPE, { kind: 'serialized_worker', status: 'PENDING', depends_on: [PARENT] }),
+      node(MERGE, { kind: 'merge', status: 'PENDING', depends_on: [PIPE] })
+    ])
+    const states = inferEdgeStates(layout.edges)
+    const allowed = new Set(['pending', 'waiting', 'done', 'failed'])
+
+    expect(states.size).toBe(layout.edges.length)
+    for (const paint of states.values()) {
+      expect(allowed.has(paint.state)).toBe(true)
+    }
+    expect(states.get('worker.a->action.publish')).toEqual({ state: 'pending', running: true })
   })
 })

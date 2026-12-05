@@ -2,6 +2,7 @@ package protocol
 
 import (
 	"context"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -357,4 +358,151 @@ func TestStepContext_DefaultsNonPositiveTimeout(t *testing.T) {
 	remaining := time.Until(deadline)
 	assert.Greater(t, remaining, 25*time.Second)
 	assert.LessOrEqual(t, remaining, DefaultStepRPCTimeout)
+}
+
+func TestRegistryToOwner_BoundaryMetadataAndCoverage(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, HandoffBoundary("REGISTRY_TO_OWNER"), BoundaryRegistryToOwner)
+
+	found := false
+	for _, boundary := range allHandoffBoundaries {
+		if boundary == BoundaryRegistryToOwner {
+			found = true
+			break
+		}
+	}
+	assert.True(t, found, "BoundaryRegistryToOwner must be part of allHandoffBoundaries")
+
+	tables := DefaultTables()
+	seen := make(map[OutboxTransitionKey]struct{}, len(allOutboxStates)*len(allAckVerdicts))
+	for _, state := range allOutboxStates {
+		for _, verdict := range allAckVerdicts {
+			key := OutboxTransitionKey{
+				Boundary:     BoundaryRegistryToOwner,
+				CurrentState: state,
+				Verdict:      verdict,
+			}
+			directive, ok := tables.Outbox[key]
+			require.True(t, ok, "missing RegistryToOwner row %s/%s", state, verdict)
+			seen[key] = struct{}{}
+
+			assert.False(t, directive.ReleaseWorkerLease,
+				"%s/%s must never release a worker lease", state, verdict)
+
+			switch verdict {
+			case AckAccepted, AckDuplicateNoOp, AckStaleOrDeleted:
+				assert.Equal(t, OutboxSettled, directive.NextState)
+				assert.True(t, directive.ClearOutboxItem)
+				assert.True(t, directive.UnregisterTimer)
+				assert.False(t, directive.EnsureRetryTimer)
+			case AckRetryableError:
+				assert.Equal(t, state, directive.NextState)
+				assert.False(t, directive.ClearOutboxItem)
+				assert.True(t, directive.EnsureRetryTimer)
+			}
+		}
+	}
+	assert.Len(t, seen, 12)
+	assert.Equal(t, 12, countOutboxRows(tables.Outbox, BoundaryRegistryToOwner))
+}
+
+func countOutboxRows(table OutboxTable, boundary HandoffBoundary) int {
+	count := 0
+	for key := range table {
+		if key.Boundary == boundary {
+			count++
+		}
+	}
+	return count
+}
+
+func TestRelayEnvelopes_StableJSONRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	createdAt := time.Date(2026, 12, 5, 9, 55, 0, 0, time.UTC)
+	envelope := OutboxEnvelope{
+		MessageID:       "msg-1",
+		Boundary:        BoundaryRegistryToOwner,
+		SenderActorType: "ProcessRegistryActor",
+		SenderActorID:   "registry",
+		TargetActorType: "NodeActor",
+		TargetActorID:   "node-1",
+		TargetMethod:    "OnWorkerDead",
+		Payload:         json.RawMessage(`{"lease_id":"lease-1"}`),
+		CreatedAt:       createdAt,
+	}
+
+	raw, err := json.Marshal(envelope)
+	require.NoError(t, err)
+
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(raw, &fields))
+	for _, name := range []string{
+		"message_id",
+		"boundary",
+		"sender_actor_type",
+		"sender_actor_id",
+		"target_actor_type",
+		"target_actor_id",
+		"target_method",
+		"payload",
+		"created_at",
+	} {
+		assert.Contains(t, fields, name)
+	}
+
+	var decoded OutboxEnvelope
+	require.NoError(t, json.Unmarshal(raw, &decoded))
+	assert.Equal(t, envelope.MessageID, decoded.MessageID)
+	assert.Equal(t, envelope.Boundary, decoded.Boundary)
+	assert.Equal(t, envelope.TargetActorID, decoded.TargetActorID)
+	assert.JSONEq(t, string(envelope.Payload), string(decoded.Payload))
+	assert.True(t, envelope.CreatedAt.Equal(decoded.CreatedAt))
+
+	wake := WakeEnvelope{
+		TargetActorType: "RunActor",
+		TargetActorID:   "run-1",
+		TargetMethod:    "Reconcile",
+		Reason:          "node_event",
+	}
+	wakeRaw, err := json.Marshal(wake)
+	require.NoError(t, err)
+	var wakeFields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(wakeRaw, &wakeFields))
+	assert.Contains(t, wakeFields, "target_actor_type")
+	assert.Contains(t, wakeFields, "target_actor_id")
+	assert.Contains(t, wakeFields, "target_method")
+	assert.Contains(t, wakeFields, "reason")
+
+	var decodedWake WakeEnvelope
+	require.NoError(t, json.Unmarshal(wakeRaw, &decodedWake))
+	assert.Equal(t, wake, decodedWake)
+
+	ack := AckOutboxReq{MessageID: "msg-1", Verdict: AckStaleOrDeleted}
+	ackRaw, err := json.Marshal(ack)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"message_id":"msg-1","verdict":"ACK_STALE_OR_DELETED"}`, string(ackRaw))
+	var decodedAck AckOutboxReq
+	require.NoError(t, json.Unmarshal(ackRaw, &decodedAck))
+	assert.Equal(t, ack, decodedAck)
+
+	resp := AckOutboxResp{Cleared: true, Empty: false}
+	respRaw, err := json.Marshal(resp)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"cleared":true,"empty":false}`, string(respRaw))
+	var decodedResp AckOutboxResp
+	require.NoError(t, json.Unmarshal(respRaw, &decodedResp))
+	assert.Equal(t, resp, decodedResp)
+}
+
+func TestProtocolRelayTimeoutsAndTopics(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, 5*time.Second, DefaultFastActorRPCTimeout)
+	assert.Equal(t, 2*time.Second, DefaultRelayPublishTimeout)
+	assert.Equal(t, 30*time.Second, DefaultStepRPCTimeout)
+	assert.Equal(t, 5*time.Second, DefaultOutboxRetryPeriod)
+	assert.Equal(t, "sofa.actor.bus", TopicActorBus)
+	assert.Equal(t, "sofa.actor.wake", TopicActorWake)
 }

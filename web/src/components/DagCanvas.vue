@@ -5,9 +5,11 @@ import {
   buildDagGeometryKey,
   buildDagLayout,
   computeCausalSubgraph,
+  type DagEdgePaint,
   type DagLayoutEdge,
   type DagLayoutNode,
-  type DagLayoutResult
+  type DagLayoutResult,
+  inferEdgeStates
 } from '../lib/dagLayout'
 
 const props = withDefaults(
@@ -222,16 +224,92 @@ function edgeDimClass(edge: DagLayoutEdge): string {
   return causal.value.connectedEdgeKeys.has(edge.key) ? 'edge-causal' : 'edge-dimmed'
 }
 
+function edgeSourceStatus(edge: DagLayoutEdge): NodeStatus {
+  return liveNodes.value.get(edge.sourceId)?.status ?? edge.sourceStatus
+}
+
 function edgeTargetStatus(edge: DagLayoutEdge): NodeStatus {
   return liveNodes.value.get(edge.targetId)?.status ?? edge.targetStatus
 }
 
-const staticEdges = computed(() =>
-  layout.value.edges.filter((edge) => edgeTargetStatus(edge) !== 'RUNNING')
+/**
+ * Every edge is painted by the shared `dagLayout` classifier, so the canvas can never drift from the
+ * unit-tested rules. Live node statuses are resolved here and only here.
+ */
+const edgePaints = computed(() =>
+  inferEdgeStates(
+    layout.value.edges.map((edge) => ({
+      key: edge.key,
+      sourceStatus: edgeSourceStatus(edge),
+      targetStatus: edgeTargetStatus(edge)
+    }))
+  )
 )
-const activeEdges = computed(() =>
-  layout.value.edges.filter((edge) => edgeTargetStatus(edge) === 'RUNNING')
-)
+
+function edgePaintOf(edge: DagLayoutEdge): DagEdgePaint {
+  return edgePaints.value.get(edge.key) ?? { state: 'pending', running: false }
+}
+
+function isRunningFlowEdge(edge: DagLayoutEdge): boolean {
+  return edgePaintOf(edge).running
+}
+
+function edgeStateClass(edge: DagLayoutEdge): string {
+  return `edge-${edgePaintOf(edge).state}`
+}
+
+function edgeMarkerUrl(edge: DagLayoutEdge): string {
+  if (edgeDimClass(edge) === 'edge-causal') return 'url(#dag-arrow-focus)'
+  switch (edgePaintOf(edge).state) {
+    case 'done':
+      return 'url(#dag-arrow-done)'
+    case 'failed':
+      return 'url(#dag-arrow-failed)'
+    case 'waiting':
+      return 'url(#dag-arrow-waiting)'
+    default:
+      return 'url(#dag-arrow-pending)'
+  }
+}
+
+const staticEdges = computed(() => layout.value.edges.filter((edge) => !isRunningFlowEdge(edge)))
+const activeEdges = computed(() => layout.value.edges.filter((edge) => isRunningFlowEdge(edge)))
+
+function shortMetaTagOf(item: DagLayoutNode): string {
+  if (item.isCompoundGroup) return `${item.groupedNodes?.length ?? 0} 切片`
+  const n = liveNode(item)
+  if (n?.dynamic_keys?.length) return `${n.dynamic_keys.length} 路扇出`
+  if (n?.commit_sha) return n.commit_sha.slice(0, 7)
+  return item.modulePrefix || ''
+}
+
+interface CardSummary {
+  text: string
+  tone: 'error' | 'warn' | 'muted'
+}
+
+function summaryLineOf(item: DagLayoutNode): CardSummary {
+  if (item.isCompoundGroup) {
+    return { text: `已收拢 ${item.groupedNodes?.length ?? 0} 个已完成切片`, tone: 'muted' }
+  }
+  const n = liveNode(item)
+  if (n?.error_message) return { text: n.error_message, tone: 'error' }
+  const activeStep = n?.after_steps?.find(
+    (step) => step.status === 'WAITING_HUMAN' || step.status === 'ARMED' || step.status === 'RUNNING'
+  )
+  if (activeStep) {
+    const label = activeStep.trap_name || activeStep.address || activeStep.kind || 'after'
+    return { text: `门禁: ${label} (${activeStep.status})`, tone: 'warn' }
+  }
+  if (n?.work_branch) {
+    return { text: n.work_branch.replace(/^sofa\/work\/[^/]+\//, '⎇ '), tone: 'muted' }
+  }
+  if (n?.dynamic_keys?.length) {
+    return { text: `并行实例: ${n.dynamic_keys.length}`, tone: 'muted' }
+  }
+  if (item.deps.length > 0) return { text: `← ${item.deps.join(', ')}`, tone: 'muted' }
+  return { text: item.modulePrefix || item.id, tone: 'muted' }
+}
 
 function measureViewport(): void {
   const el = viewportRef.value
@@ -945,12 +1023,71 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
         :viewBox="`0 0 ${layout.worldWidth} ${layout.worldHeight}`"
         aria-hidden="true"
       >
+        <defs>
+          <!-- Arrowheads are polygons on purpose: QC-001 counts `.dag-edges-static path`. -->
+          <marker
+            id="dag-arrow-done"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto"
+          >
+            <polygon points="1,1.5 8.5,5 1,8.5" fill="#10b981" fill-opacity="0.85" />
+          </marker>
+          <marker
+            id="dag-arrow-focus"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6.5"
+            markerHeight="6.5"
+            orient="auto"
+          >
+            <polygon points="1,1.5 8.5,5 1,8.5" fill="#facc15" />
+          </marker>
+          <marker
+            id="dag-arrow-failed"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto"
+          >
+            <polygon points="1,1.5 8.5,5 1,8.5" fill="#f43f5e" />
+          </marker>
+          <marker
+            id="dag-arrow-waiting"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto"
+          >
+            <polygon points="1,1.5 8.5,5 1,8.5" fill="#f59e0b" />
+          </marker>
+          <marker
+            id="dag-arrow-pending"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6"
+            markerHeight="6"
+            orient="auto"
+          >
+            <polygon points="1,1.5 8.5,5 1,8.5" fill="#64748b" />
+          </marker>
+        </defs>
         <path
           v-for="edge in staticEdges"
           :key="edge.key"
-          v-memo="[edge.key, edge.path, geometryVersion, edgeDimClass(edge)]"
+          v-memo="[edge.key, edge.path, geometryVersion, edgeStateClass(edge), edgeDimClass(edge)]"
           class="dag-edge"
-          :class="edgeDimClass(edge)"
+          :class="[edgeStateClass(edge), edgeDimClass(edge)]"
+          :marker-end="edgeMarkerUrl(edge)"
           :d="edge.path"
         />
       </svg>
@@ -961,12 +1098,26 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
         :viewBox="`0 0 ${layout.worldWidth} ${layout.worldHeight}`"
         aria-hidden="true"
       >
+        <defs>
+          <marker
+            id="dag-arrow-running"
+            viewBox="0 0 10 10"
+            refX="8"
+            refY="5"
+            markerWidth="6.5"
+            markerHeight="6.5"
+            orient="auto"
+          >
+            <polygon points="1,1.5 8.5,5 1,8.5" fill="#38bdf8" />
+          </marker>
+        </defs>
         <path
           v-for="edge in activeEdges"
           :key="edge.key"
           v-memo="[edge.key, edge.path, geometryVersion, edgeDimClass(edge)]"
           class="dag-edge edge-running-flow"
           :class="edgeDimClass(edge)"
+          marker-end="url(#dag-arrow-running)"
           :d="edge.path"
         />
       </svg>
@@ -991,6 +1142,7 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
         class="dag-node-card"
         :class="[
           dimClassOf(item),
+          `card-status-${statusOf(item)}`,
           {
             'is-focused': item.id === focusedNodeAddr,
             'is-expanded': isExpanded(item.id),
@@ -1008,13 +1160,37 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
         }"
         @click="onCardClick(item)"
       >
-        <div class="dag-card-head row">
-          <span class="badge kind-badge">{{ item.kind }}</span>
-          <span v-if="item.modulePrefix" class="badge mod-badge mono">{{ item.modulePrefix }}</span>
-          <span class="badge status-badge" :class="`status-${statusOf(item)}`">
-            {{ statusOf(item) }}
+        <div class="dag-card-head">
+          <span class="dag-card-badges">
+            <span class="status-dot" :class="`dot-${statusOf(item)}`" />
+            <span class="card-pill kind-badge mono">{{ item.kind }}</span>
+            <span class="card-pill epoch-badge mono">e{{ epochOf(item) }}</span>
+            <span v-if="item.modulePrefix" class="card-pill mod-badge mono">{{
+              item.modulePrefix
+            }}</span>
+            <button
+              v-if="provenanceOf(item)?.reusedFrom"
+              type="button"
+              class="card-pill provenance-pill reused"
+              data-testid="dag-node-reused"
+              :title="`source run ${provenanceOf(item)!.reusedFrom!.source_run_id}`"
+              @click.stop="
+                emit('open-reused-node', {
+                  runId: provenanceOf(item)!.reusedFrom!.source_run_id,
+                  nodeAddr: item.id
+                })
+              "
+            >
+              Reused
+            </button>
+            <span
+              v-if="provenanceOf(item)?.overridden"
+              class="card-pill provenance-pill overridden"
+              data-testid="dag-node-overridden"
+            >
+              Overridden
+            </span>
           </span>
-          <span class="badge mono epoch-badge">e{{ epochOf(item) }}</span>
           <span class="dag-card-actions">
             <button
               v-if="item.isCompoundGroup"
@@ -1040,41 +1216,29 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
                 data-testid="dag-node-expand-toggle"
                 @click.stop="onToggleExpand(item)"
               >
-                {{ isExpanded(item.id) ? '收起 ▲' : '展开输出 ▼' }}
+                {{ isExpanded(item.id) ? '收起 ▲' : '展开 ▼' }}
               </button>
             </template>
           </span>
         </div>
-        <div v-if="provenanceOf(item)" class="dag-card-provenance">
-          <button
-            v-if="provenanceOf(item).reusedFrom"
-            type="button"
-            class="provenance-badge reused"
-            data-testid="dag-node-reused"
-            :title="`source run ${provenanceOf(item).reusedFrom.source_run_id}`"
-            @click.stop="
-              emit('open-reused-node', {
-                runId: provenanceOf(item).reusedFrom.source_run_id,
-                nodeAddr: item.id
-              })
-            "
-          >
-            Reused
-          </button>
+        <div class="dag-card-title-row">
+          <div class="node-title mono" :title="item.id">{{ item.label }}</div>
+          <span v-if="shortMetaTagOf(item)" class="node-meta-tag mono">{{
+            shortMetaTagOf(item)
+          }}</span>
+        </div>
+        <div class="dag-card-foot">
           <span
-            v-if="provenanceOf(item).overridden"
-            class="provenance-badge overridden"
-            data-testid="dag-node-overridden"
+            class="node-sub mono"
+            :class="`tone-${summaryLineOf(item).tone}`"
+            :title="summaryLineOf(item).text"
+            data-testid="dag-node-summary"
           >
-            Overridden
+            {{ summaryLineOf(item).text }}
           </span>
-        </div>
-        <div class="node-title mono">{{ item.label }}</div>
-        <div v-if="!isExpanded(item.id)" class="node-sub muted mono">
-          {{ item.modulePrefix || item.id }}
-        </div>
-        <div v-if="item.deps.length > 0" class="node-deps muted mono">
-          ← {{ item.deps.join(', ') }}
+          <span class="status-badge mono" :class="`status-${statusOf(item)}`">{{
+            statusOf(item)
+          }}</span>
         </div>
         <div
           v-if="!item.isCompoundGroup && item.node && isExpanded(item.id)"
@@ -1217,28 +1381,66 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
 
 .dag-edge {
   fill: none;
-  stroke: #335074;
+  stroke: #475569;
+  stroke-width: 1.75;
+}
+
+/* Finished edge: emerald solid. */
+.dag-edge.edge-done {
+  stroke: #10b981;
   stroke-width: 2;
+  stroke-dasharray: none;
+  stroke-opacity: 0.88;
 }
 
+/* Queued / not started: slate dashes. */
+.dag-edge.edge-pending {
+  stroke: #475569;
+  stroke-dasharray: 6 5;
+  stroke-opacity: 0.78;
+}
+
+/* Waiting on a human or a timer: amber dashes. */
+.dag-edge.edge-waiting {
+  stroke: #f59e0b;
+  stroke-width: 1.9;
+  stroke-dasharray: 6 5;
+  stroke-opacity: 0.88;
+}
+
+/* Failed / fallback: rose dashes. */
+.dag-edge.edge-failed {
+  stroke: #f43f5e;
+  stroke-width: 1.9;
+  stroke-dasharray: 6 5;
+  stroke-opacity: 0.9;
+}
+
+/* Live inflow into a running node: cyan flow, 8 + 6 = 14 with a 28 offset is a seamless loop. */
 .edge-running-flow {
-  stroke: #22d3ee;
-  stroke-dasharray: 10 6;
-  animation: dag-edge-flow 900ms linear infinite;
+  stroke: #38bdf8;
+  stroke-width: 2.4;
+  stroke-dasharray: 8 6;
+  stroke-opacity: 0.95;
+  animation: dag-edge-flow 750ms linear infinite;
 }
 
-.edge-causal {
-  stroke: #fbbf24;
-  stroke-width: 2.5;
+.dag-edge.edge-causal {
+  stroke: #facc15;
+  stroke-width: 2.6;
+  stroke-opacity: 0.98;
 }
 
-.edge-dimmed {
-  opacity: 0.18;
+.dag-edge.edge-dimmed {
+  stroke-opacity: 0.18;
 }
 
 @keyframes dag-edge-flow {
+  from {
+    stroke-dashoffset: 28;
+  }
   to {
-    stroke-dashoffset: -32;
+    stroke-dashoffset: 0;
   }
 }
 
@@ -1247,14 +1449,52 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
   box-sizing: border-box;
   display: flex;
   flex-direction: column;
-  gap: 0.3rem;
-  padding: 0.6rem 0.7rem;
-  border: 1px solid #263449;
+  gap: 0.22rem;
+  padding: 0.5rem 0.65rem;
+  border: 1.5px solid #263449;
   border-radius: 10px;
   background: #0f172a;
   overflow: hidden;
   cursor: pointer;
-  transition: opacity 120ms linear;
+  transition:
+    opacity 120ms linear,
+    border-color 140ms linear,
+    background 140ms linear;
+}
+
+.card-status-RUNNING {
+  border-color: #38bdf8;
+  background: #0d1829;
+}
+
+.card-status-WAITING_HUMAN,
+.card-status-ARMED {
+  border-color: rgba(251, 191, 36, 0.9);
+  background: #19150d;
+  box-shadow: 0 0 18px rgba(245, 158, 11, 0.22);
+}
+
+.card-status-FAILED,
+.card-status-FALLBACK_TRIGGERED {
+  border-color: rgba(244, 63, 94, 0.9);
+  background: #1c0f14;
+  box-shadow: 0 0 18px rgba(244, 63, 94, 0.24);
+}
+
+.card-status-QUEUED_SLOT {
+  border-color: rgba(192, 132, 252, 0.8);
+  background: #141024;
+}
+
+.card-status-SUCCEEDED {
+  border-color: rgba(16, 185, 129, 0.48);
+  background: #0c1622;
+}
+
+.card-status-PENDING,
+.card-status-PAUSED {
+  border-color: rgba(51, 65, 85, 0.85);
+  background: #0b111d;
 }
 
 .dag-node-card:hover {
@@ -1283,46 +1523,81 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
   opacity: 1;
 }
 
-.dag-card-provenance {
+.dag-card-head {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-  margin-top: 2px;
+  flex-wrap: nowrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.25rem;
+  flex-shrink: 0;
+  min-width: 0;
 }
 
-.provenance-badge {
-  display: inline-flex;
+.dag-card-badges {
+  display: flex;
   align-items: center;
-  padding: 0 6px;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  background: transparent;
-  color: var(--text-2);
-  font-size: 0.62rem;
-  line-height: 1.5;
+  gap: 0.25rem;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.card-pill {
+  font-size: 0.64rem;
+  padding: 0.05rem 0.35rem;
+  border-radius: 4px;
+  background: #090e1a;
+  border: 1px solid #263449;
   white-space: nowrap;
 }
 
-.provenance-badge.reused {
+.provenance-pill.reused {
   border-color: var(--purple);
   color: var(--purple);
-  cursor: pointer;
 }
 
-.provenance-badge.reused:hover {
-  background: color-mix(in srgb, var(--purple) 14%, transparent);
-}
-
-.provenance-badge.overridden {
+.provenance-pill.overridden {
   border-color: var(--accent);
   color: var(--accent);
 }
 
-.dag-card-head {
+.status-dot {
+  flex: 0 0 auto;
+  width: 7px;
+  height: 7px;
+  border-radius: 999px;
+  background: #64748b;
+}
+
+.dot-RUNNING {
+  background: #38bdf8;
+}
+
+.dot-WAITING_HUMAN,
+.dot-ARMED {
+  background: #f59e0b;
+}
+
+.dot-FAILED,
+.dot-FALLBACK_TRIGGERED {
+  background: #f43f5e;
+}
+
+.dot-SUCCEEDED {
+  background: #10b981;
+}
+
+.dot-QUEUED_SLOT {
+  background: #c084fc;
+}
+
+.dag-card-title-row,
+.dag-card-foot {
   display: flex;
-  flex-wrap: wrap;
-  align-items: center;
+  align-items: baseline;
+  justify-content: space-between;
   gap: 0.35rem;
+  flex-shrink: 0;
+  min-width: 0;
 }
 
 .row {
@@ -1332,6 +1607,7 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
 
 .dag-card-actions {
   display: flex;
+  flex-shrink: 0;
   gap: 0.25rem;
   margin-left: auto;
 }
@@ -1352,14 +1628,37 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
 
 .node-title {
   font-weight: 600;
-  font-size: 0.9rem;
-  word-break: break-all;
+  font-size: 0.86rem;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.node-sub,
-.node-deps {
-  font-size: 0.74rem;
-  word-break: break-all;
+.node-meta-tag {
+  flex: 0 0 auto;
+  font-size: 0.64rem;
+  opacity: 0.7;
+  white-space: nowrap;
+}
+
+.node-sub {
+  font-size: 0.7rem;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  opacity: 0.78;
+}
+
+.tone-error {
+  color: #fda4af;
+  opacity: 1;
+}
+
+.tone-warn {
+  color: #fde68a;
+  opacity: 1;
 }
 
 .status-badge {
@@ -1422,11 +1721,16 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
 }
 
 .dag-card-expanded-body {
+  display: flex;
+  flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
   overflow: hidden;
   border-top: 1px solid #263449;
   padding-top: 0.35rem;
+  margin-top: 0.15rem;
+  user-select: text;
+  cursor: default;
 }
 
 /* Slotted scroller: only vertical scrolling inside an expanded card, never canvas zoom. */
@@ -1439,7 +1743,8 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
 
 .lod-far .node-sub,
 .lod-far .node-deps,
-.lod-far .dag-card-action,
+.lod-far .node-meta-tag,
+.lod-far .dag-card-actions,
 .lod-far .dag-card-expanded-body {
   display: none;
 }

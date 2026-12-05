@@ -1,7 +1,14 @@
-import { describe, it, expect } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { describe, it, expect, vi, afterEach } from 'vitest'
+import { flushPromises, mount } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import DecisionCardItem from './DecisionCardItem.vue'
-import type { DecisionCard, RespondDecisionPayload, TrapOption } from '../api/types'
+import type {
+  DecisionCard,
+  DecisionContextSnapshot,
+  DecisionQuestion,
+  RespondDecisionPayload,
+  TrapOption
+} from '../api/types'
 
 function requestCard(overrides: Partial<DecisionCard> = {}): DecisionCard {
   return {
@@ -565,3 +572,444 @@ describe('DecisionCardItem custom answer eligibility', () => {
     expect(summary.text()).toContain('Use plan C')
   })
 })
+
+// ---------------------------------------------------------------------------------------------
+// 081a — self-contained brief, structured multi-question forms and ticketed sandbox widget
+// ---------------------------------------------------------------------------------------------
+
+function jsonResponse(data: unknown): {
+  ok: boolean
+  status: number
+  json: () => Promise<unknown>
+} {
+  return { ok: true, status: 200, json: async () => data }
+}
+
+function briefCard(overrides: Partial<DecisionCard> = {}): DecisionCard {
+  return requestCard({
+    card_id: 'dec-brief-1',
+    category: 'schema-api',
+    tags: ['db', 'migration'],
+    priority: 'P1',
+    namespace: 'team-a',
+    context: 'The migration failed with duplicate column "email".',
+    recommended_reason: 'Option A preserves backward compatibility.',
+    blocking_count: 4,
+    blocking_nodes: ['merge.main', 'qc.verify'],
+    snapshot: {
+      node_kind: 'worker',
+      work_branch: 'sofa/work/abc',
+      commit_sha: 'abcdef1234567890',
+      last_checkpoint_seq: 7,
+      completed: ['Added migration', 'Updated model'],
+      test_evidence: ['go test ./... PASS'],
+      recent_human_context: 'Please keep the old column.'
+    },
+    ...overrides
+  })
+}
+
+const multiQuestions: DecisionQuestion[] = [
+  {
+    id: 'q1',
+    question: 'Which layers does this touch?',
+    options: ['api', 'db', 'ui'],
+    option_hints: { api: 'Touches the public API', db: 'Requires a schema migration' },
+    multi_select: true
+  },
+  {
+    id: 'q2',
+    question: 'How should we roll it out?',
+    options: ['canary', 'all'],
+    option_hints: { canary: 'Safer blast radius' },
+    multi_select: false
+  }
+]
+
+function multiQuestionCard(overrides: Partial<DecisionCard> = {}): DecisionCard {
+  return requestCard({
+    card_id: 'dec-multi-1',
+    context: 'Two downstream nodes are waiting on this schema decision.',
+    questions: multiQuestions,
+    ...overrides
+  })
+}
+
+function widgetCard(overrides: Partial<DecisionCard> = {}): DecisionCard {
+  return requestCard({
+    card_id: 'dec-widget-1',
+    has_widget: true,
+    ...overrides
+  })
+}
+
+afterEach(() => {
+  document.body.innerHTML = ''
+  vi.useRealTimers()
+  vi.unstubAllGlobals()
+})
+
+describe('DecisionCardItem self-contained brief', () => {
+  it('renders category, tags, context, recommended reason, blocking chain and snapshot evidence', () => {
+    const wrapper = mount(DecisionCardItem, { props: { card: briefCard() } })
+
+    const brief = wrapper.find('[data-testid="decision-brief-dec-brief-1"]')
+    expect(brief.exists()).toBe(true)
+    expect(brief.text()).toContain('schema-api')
+    expect(brief.text()).toContain('db')
+    expect(brief.text()).toContain('migration')
+    expect(brief.text()).toContain('P1')
+    expect(brief.text()).toContain('team-a')
+    expect(brief.text()).toContain('The migration failed with duplicate column "email".')
+    expect(brief.text()).toContain('Option A preserves backward compatibility.')
+    expect(brief.text()).toContain('merge.main')
+    expect(brief.text()).toContain('qc.verify')
+    expect(brief.text()).toContain('worker')
+    expect(brief.text()).toContain('sofa/work/abc')
+    expect(brief.text()).toContain('Added migration')
+    expect(brief.text()).toContain('Updated model')
+    expect(brief.text()).toContain('go test ./... PASS')
+    expect(brief.text()).toContain('Please keep the old column.')
+
+    const sha = wrapper.find('[data-testid="decision-brief-commit-dec-brief-1"]')
+    expect(sha.text()).toBe('abcdef1')
+  })
+
+  it('renders the zero downstream hint when there is no blast radius', () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: {
+        card: briefCard({
+          card_id: 'dec-brief-2',
+          blocking_count: 0,
+          blocking_nodes: undefined
+        })
+      }
+    })
+
+    const brief = wrapper.find('[data-testid="decision-brief-dec-brief-2"]')
+    expect(brief.text()).toContain('0 downstream')
+  })
+})
+
+describe('DecisionCardItem structured multi-question form', () => {
+  it('blocks submit until every question is answered and emits answers keyed by question id', async () => {
+    const wrapper = mount(DecisionCardItem, { props: { card: multiQuestionCard() } })
+
+    expect(wrapper.find('[data-testid="decision-multi-form-dec-multi-1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="question-hint-dec-multi-1-q1-api"]').text()).toBe(
+      'Touches the public API'
+    )
+
+    const submit = wrapper.find('[data-testid="submit-decision-dec-multi-1"]')
+    expect(submit.attributes('disabled')).toBeDefined()
+
+    await wrapper.find('[data-testid="question-option-dec-multi-1-q1-api"]').setValue(true)
+    await wrapper.find('[data-testid="question-option-dec-multi-1-q1-db"]').setValue(true)
+    await wrapper.find('[data-testid="question-note-dec-multi-1-q1"]').setValue('  staged  ')
+    expect(submit.attributes('disabled')).toBeDefined()
+
+    await wrapper.find('[data-testid="question-option-dec-multi-1-q2-canary"]').setValue()
+    expect(submit.attributes('disabled')).toBeUndefined()
+    await submit.trigger('click')
+
+    const { cardId, payload } = emittedPayload(wrapper)
+    expect(cardId).toBe('dec-multi-1')
+    expect(payload).toEqual({
+      run_id: 'run-custom',
+      node_addr: 'worker.a',
+      answers: {
+        q1: { selected_options: ['api', 'db'], text: 'staged' },
+        q2: { selected_options: ['canary'] }
+      }
+    })
+  })
+
+  it('echoes structured answers on an ANSWERED card', () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: {
+        card: multiQuestionCard({
+          status: 'ANSWERED',
+          answers: {
+            q1: { selected_options: ['api'], text: 'note q1' },
+            q2: { selected_options: ['canary'] }
+          }
+        })
+      }
+    })
+
+    const summary = wrapper.find('[data-testid="decision-answers-dec-multi-1"]')
+    expect(summary.exists()).toBe(true)
+    expect(summary.text()).toContain('api')
+    expect(summary.text()).toContain('note q1')
+    expect(summary.text()).toContain('canary')
+    expect(wrapper.find('[data-testid="decision-multi-form-dec-multi-1"]').exists()).toBe(false)
+  })
+})
+
+describe('DecisionCardItem ticketed sandbox widget', () => {
+  it('mints a ticket and mounts a sandboxed iframe with no same-origin', async () => {
+    const fetchMock = vi.fn(async (url: string) => {
+      expect(url).toContain('/widget-ticket')
+      return jsonResponse({ ticket: 'tkt-123', expires_at: '2026-12-05T10:05:00Z' })
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: widgetCard() },
+      attachTo: document.body
+    })
+    await flushPromises()
+
+    const box = wrapper.find('[data-testid="decision-widget-box"]')
+    expect(box.exists()).toBe(true)
+    expect(box.text()).toContain("connect-src 'none'")
+
+    const frame = wrapper.find('[data-testid="decision-widget-iframe"]')
+    expect(frame.exists()).toBe(true)
+    expect(frame.attributes('sandbox')).toBe('allow-scripts')
+    expect(frame.attributes('sandbox')).not.toContain('allow-same-origin')
+    expect(frame.attributes('referrerpolicy')).toBe('no-referrer')
+    expect(frame.attributes('loading')).toBe('lazy')
+    expect(frame.attributes('src')).toBe(
+      '/api/v1/runs/run-custom/decisions/dec-widget-1/widget?ticket=tkt-123'
+    )
+  })
+
+  it('never mints for a hidden card and unmounts the iframe when it becomes hidden', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ ticket: 'tkt-123', expires_at: '2026-12-05T10:05:00Z' })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: widgetCard(), visible: false },
+      attachTo: document.body
+    })
+    await flushPromises()
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="decision-widget-iframe"]').exists()).toBe(false)
+
+    await wrapper.setProps({ visible: true })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="decision-widget-iframe"]').exists()).toBe(true)
+
+    await wrapper.setProps({ visible: false })
+    await nextTick()
+    expect(wrapper.find('[data-testid="decision-widget-iframe"]').exists()).toBe(false)
+  })
+
+  it('keeps an ANSWERED card dormant until the operator expands it', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse({ ticket: 'tkt-answered', expires_at: '2026-12-05T10:05:00Z' })
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: widgetCard({ status: 'ANSWERED' }) },
+      attachTo: document.body
+    })
+    await flushPromises()
+    expect(fetchMock).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="decision-widget-iframe"]').exists()).toBe(false)
+
+    await wrapper.find('[data-testid="btn-toggle-widget-preview"]').trigger('click')
+    await flushPromises()
+    expect(fetchMock).toHaveBeenCalledTimes(1)
+    expect(wrapper.find('[data-testid="decision-widget-iframe"]').exists()).toBe(true)
+  })
+
+  it('falls back to sandboxed srcdoc when minting fails, else shows unavailable', async () => {
+    const fetchMock = vi.fn(async () => {
+      throw new Error('mint exploded')
+    })
+    vi.stubGlobal('fetch', fetchMock)
+
+    const wrapper = mount(DecisionCardItem, {
+      props: {
+        card: widgetCard({
+          card_id: 'dec-widget-fallback',
+          widget_html: '<p>duplicate column</p>'
+        })
+      },
+      attachTo: document.body
+    })
+    await flushPromises()
+
+    const frame = wrapper.find('[data-testid="decision-widget-iframe"]')
+    expect(frame.exists()).toBe(true)
+    const srcdoc = frame.attributes('srcdoc') ?? ''
+    expect(srcdoc).toContain('duplicate column')
+    expect(srcdoc).toContain("connect-src 'none'")
+    expect(frame.attributes('sandbox')).toBe('allow-scripts')
+
+    const unavailable = mount(DecisionCardItem, {
+      props: { card: widgetCard({ card_id: 'dec-widget-none' }) },
+      attachTo: document.body
+    })
+    await flushPromises()
+    expect(unavailable.find('[data-testid="decision-widget-unavailable-dec-widget-none"]').exists()).toBe(
+      true
+    )
+    expect(unavailable.find('[data-testid="decision-widget-iframe"]').exists()).toBe(false)
+  })
+
+  it('applies only the exact source+origin+type resize message with clamp and throttle', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({ ticket: 'tkt-123', expires_at: '2026-12-05T10:05:00Z' })
+      )
+    )
+
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: widgetCard() },
+      attachTo: document.body
+    })
+    await flushPromises()
+
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-05T10:00:00Z'))
+
+    const frame = wrapper.find('[data-testid="decision-widget-iframe"]')
+      .element as HTMLIFrameElement
+    const send = (data: unknown, origin = 'null', source: MessageEventSource | null = frame.contentWindow) =>
+      window.dispatchEvent(new MessageEvent('message', { data, origin, source }))
+
+    send({ type: 'sofa-widget-resize', height: 900 })
+    await nextTick()
+    expect(frame.style.height).toBe('560px')
+
+    // Under the 150ms throttle: dropped even though the delta is large.
+    send({ type: 'sofa-widget-resize', height: 200 })
+    await nextTick()
+    expect(frame.style.height).toBe('560px')
+
+    vi.setSystemTime(new Date('2026-12-05T10:00:01Z'))
+    send({ type: 'sofa-widget-resize', height: 300.6 })
+    await nextTick()
+    expect(frame.style.height).toBe('301px')
+
+    // 3px delta is below the deadband.
+    vi.setSystemTime(new Date('2026-12-05T10:00:02Z'))
+    send({ type: 'sofa-widget-resize', height: 303 })
+    await nextTick()
+    expect(frame.style.height).toBe('301px')
+
+    vi.setSystemTime(new Date('2026-12-05T10:00:03Z'))
+    send({ type: 'sofa-widget-resize', height: 50 })
+    await nextTick()
+    expect(frame.style.height).toBe('140px')
+  })
+
+  it('ignores hostile resize and respond messages', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({ ticket: 'tkt-123', expires_at: '2026-12-05T10:05:00Z' })
+      )
+    )
+
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: widgetCard() },
+      attachTo: document.body
+    })
+    await flushPromises()
+
+    vi.useFakeTimers()
+    vi.setSystemTime(new Date('2026-12-05T10:00:00Z'))
+
+    const frame = wrapper.find('[data-testid="decision-widget-iframe"]')
+      .element as HTMLIFrameElement
+    const initialHeight = frame.style.height
+
+    // Wrong origin.
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: 'sofa-widget-resize', height: 400 },
+        origin: 'https://evil.example',
+        source: frame.contentWindow
+      })
+    )
+    // Wrong source (the dashboard window itself).
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: 'sofa-widget-resize', height: 400 },
+        origin: 'null',
+        source: window
+      })
+    )
+    // Correct source+origin but a forged decision message.
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: 'respond', selected_option: 'approve' },
+        origin: 'null',
+        source: frame.contentWindow
+      })
+    )
+    // Non-numeric height.
+    window.dispatchEvent(
+      new MessageEvent('message', {
+        data: { type: 'sofa-widget-resize', height: '9999' },
+        origin: 'null',
+        source: frame.contentWindow
+      })
+    )
+    await nextTick()
+
+    expect(frame.style.height).toBe(initialHeight)
+    expect(wrapper.emitted('respond')).toBeFalsy()
+  })
+})
+
+describe('DecisionCardItem recommended quick-adopt', () => {
+  it('shows the recommendation reason and only submits when the operator clicks adopt', async () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: { card: briefCard({ card_id: 'dec-adopt-1' }) }
+    })
+
+    expect(wrapper.text()).toContain('Option A preserves backward compatibility.')
+    expect(wrapper.emitted('respond')).toBeFalsy()
+
+    const adopt = wrapper.find('[data-testid="quick-adopt-recommended-dec-adopt-1"]')
+    expect(adopt.exists()).toBe(true)
+    await adopt.trigger('click')
+
+    expect(emittedPayload(wrapper).payload).toEqual({
+      run_id: 'run-custom',
+      node_addr: 'worker.a',
+      selected_option: 'Option A',
+      answer_text: ''
+    })
+  })
+
+  it('keeps the legacy single-question selected_option/answer_text contract', async () => {
+    const wrapper = mount(DecisionCardItem, { props: { card: requestCard() } })
+
+    await wrapper.find('[data-testid="trap-option-dec-custom-1-Option B"]').setValue()
+    await wrapper.find('[data-testid="feedback-dec-custom-1"]').setValue('  keep me  ')
+    await wrapper.find('[data-testid="submit-decision-dec-custom-1"]').trigger('click')
+
+    expect(emittedPayload(wrapper).payload).toEqual({
+      run_id: 'run-custom',
+      node_addr: 'worker.a',
+      selected_option: 'Option B',
+      answer_text: '  keep me  '
+    })
+  })
+
+  it('never renders quick-adopt on trap cards', () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: {
+        card: trapHumanCard({
+          recommended: 'approve',
+          recommended_reason: 'Looks safe'
+        })
+      }
+    })
+
+    expect(wrapper.find('[data-testid="quick-adopt-recommended-dec-trap-custom-1"]').exists()).toBe(
+      false
+    )
+  })
+})
+

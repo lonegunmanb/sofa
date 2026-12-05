@@ -183,6 +183,42 @@ export function buildDagLayout(
     visibleChildrenByParent.set(parentId, visible)
   }
 
+  // A serialized coordinator expands into an ordered chain, so everything downstream of the
+  // coordinator must hang off the LAST slice instead of fanning in from the coordinator itself.
+  const serializedTailByParent = new Map<string, string>()
+  for (const parentId of [...childrenByParent.keys()].sort(compareIds)) {
+    const parent = byId.get(parentId)
+    if (!parent || parent.kind !== 'serialized_worker') {
+      continue
+    }
+    const children = childrenByParent.get(parentId) ?? []
+    if (children.length === 0) {
+      continue
+    }
+    let tailId = ''
+    const declared = (parent as NodeRunSummary & { slices?: { address?: string }[] }).slices
+    if (declared && declared.length > 0) {
+      const lastAddr = declared[declared.length - 1]?.address ?? ''
+      if (lastAddr && byId.has(lastAddr)) {
+        tailId = lastAddr
+      }
+    }
+    if (!tailId) {
+      const childIds = children.map(nodeId)
+      const dependedOn = new Set<string>()
+      for (const child of children) {
+        for (const dep of child.depends_on ?? []) {
+          dependedOn.add(dep)
+        }
+      }
+      const sinks = childIds.filter((id) => !dependedOn.has(id)).sort(compareIds)
+      tailId = sinks[sinks.length - 1] ?? childIds[childIds.length - 1]
+    }
+    if (tailId) {
+      serializedTailByParent.set(parentId, tailId)
+    }
+  }
+
   const work = new Map<string, WorkNode>()
   for (const n of byId.values()) {
     const id = nodeId(n)
@@ -226,6 +262,11 @@ export function buildDagLayout(
     if (!parent || !work.has(parent) || entry.deps.includes(parent)) {
       continue
     }
+    // A serialized slice after the first already depends on its predecessor; forcing another edge
+    // from the coordinator would draw a redundant cross-column fan-out.
+    if (byId.get(parent)?.kind === 'serialized_worker' && entry.deps.length > 0) {
+      continue
+    }
     entry.deps.push(parent)
   }
 
@@ -244,6 +285,16 @@ export function buildDagLayout(
         rewritten.add(visibleId)
       }
       entry.deps = [...rewritten]
+    }
+  }
+
+  for (const [parentId, tailId] of serializedTailByParent) {
+    const childSet = new Set((childrenByParent.get(parentId) ?? []).map(nodeId))
+    for (const entry of work.values()) {
+      if (entry.id === parentId || childSet.has(entry.id) || !entry.deps.includes(parentId)) {
+        continue
+      }
+      entry.deps = entry.deps.map((dep) => (dep === parentId ? tailId : dep))
     }
   }
 
@@ -539,4 +590,57 @@ export function computeCausalSubgraph(
   }
 
   return { connectedNodeIds, connectedEdgeKeys }
+}
+
+/** How an edge reads on the canvas: the stroke style, plus whether it is a live inflow. */
+export type DagEdgeState = 'pending' | 'waiting' | 'done' | 'failed'
+
+export interface DagEdgePaint {
+  /** Painted stroke style, decided from BOTH endpoints (canvas contract, blueprint Step 4.1). */
+  state: DagEdgeState
+  /** A live inflow: a running consumer fed by a started producer animates on its own layer. */
+  running: boolean
+}
+
+function normalizeEdgeStatus(status?: string | null): string {
+  const trimmed = typeof status === 'string' ? status.trim().toUpperCase() : ''
+  return trimmed === '' ? 'PENDING' : trimmed
+}
+
+/**
+ * The single production edge classifier. Both endpoints decide: only a producer AND consumer that
+ * both succeeded is a finished edge, a failure on either end poisons the edge, and a consumer that
+ * is holding a gate reads as waiting. Pure: it only reads its arguments.
+ */
+export function inferEdgeState(
+  sourceStatus?: string | null,
+  targetStatus?: string | null
+): DagEdgePaint {
+  const source = normalizeEdgeStatus(sourceStatus)
+  const target = normalizeEdgeStatus(targetStatus)
+  const running = target === 'RUNNING' && (source === 'SUCCEEDED' || source === 'RUNNING')
+  if (source === 'SUCCEEDED' && target === 'SUCCEEDED') {
+    return { state: 'done', running }
+  }
+  if (source === 'FAILED' || target === 'FAILED' || target === 'FALLBACK_TRIGGERED') {
+    return { state: 'failed', running }
+  }
+  if (target === 'WAITING_HUMAN' || target === 'ARMED') {
+    return { state: 'waiting', running }
+  }
+  return { state: 'pending', running }
+}
+
+/**
+ * Maps every layout edge key to its paint. Pure: the input array and its members are only read, and
+ * the result follows the edge order so callers get deterministic iteration.
+ */
+export function inferEdgeStates(
+  edges: readonly Pick<DagLayoutEdge, 'key' | 'sourceStatus' | 'targetStatus'>[]
+): Map<string, DagEdgePaint> {
+  const states = new Map<string, DagEdgePaint>()
+  for (const edge of edges) {
+    states.set(edge.key, inferEdgeState(edge.sourceStatus, edge.targetStatus))
+  }
+  return states
 }
