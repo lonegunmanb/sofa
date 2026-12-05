@@ -114,7 +114,11 @@ let archiveMode = false
 // One monotonic event array backs the accumulator: `push` only consumes the entries after its own
 // cursor, so appending live frames keeps every scrape O(new events) instead of O(history).
 const eventLog: LogEvent[] = []
-let liveCursor = 0
+// Identity of the last consumed live item. The parent's ring buffer splices from the front once it is
+// full, so a pure length-based cursor would stall forever at exactly `LIVE_LOG_LIMIT`; the length is
+// only kept as a fallback for parents that hand over a fresh array with re-created objects.
+let lastLiveItem: LogEvent | FormattedLogLine | null = null
+let lastLiveCount = 0
 const extraLines: FormattedLogLine[] = []
 const extraKeys = new Set<string>()
 // Occurrences delivered by the last fetch, per event identity. A live frame that is also present in
@@ -249,7 +253,8 @@ async function loadLogs(tail: boolean) {
     archiveMode = !tail
     accumulator = createLogStreamAccumulator(tail ? {} : { maxLines: 0 })
     resetPublished()
-    liveCursor = 0
+    lastLiveItem = null
+    lastLiveCount = 0
     const fetched = parseNDJSON(raw)
     replaceEventLog(fetched)
     // The live buffer usually still holds the frames the fetch just returned; remember their
@@ -319,13 +324,31 @@ function cancelBoardRefresh() {
   boardRefreshTimer = null
 }
 
-// Only the tail of the live array is processed: `liveCursor` remembers how many entries were
-// already folded into the accumulator, so replaying the whole array every frame stays O(new).
+// Only the tail of the live array is processed: the last consumed item is remembered by identity, so
+// replaying a bucket the parent spliced from the front stays O(new frames) instead of stalling.
 function ingestLive() {
   const items = props.liveLogs ?? []
-  if (items.length < liveCursor) liveCursor = 0
-  const fresh = items.slice(liveCursor)
-  liveCursor = items.length
+  if (!items.length) {
+    lastLiveItem = null
+    lastLiveCount = 0
+    return
+  }
+  let startIdx = 0
+  if (lastLiveItem !== null) {
+    let found = -1
+    for (let index = items.length - 1; index >= 0; index -= 1) {
+      if (items[index] === lastLiveItem) {
+        found = index
+        break
+      }
+    }
+    if (found >= 0) startIdx = found + 1
+    else startIdx = items.length >= lastLiveCount ? lastLiveCount : 0
+  }
+  lastLiveItem = items[items.length - 1]
+  lastLiveCount = items.length
+  if (startIdx >= items.length) return
+  const fresh = items.slice(startIdx)
   if (!fresh.length) return
 
   const events: LogEvent[] = []
@@ -391,7 +414,8 @@ watch(
     accumulator = createLogStreamAccumulator()
     resetPublished()
     eventLog.length = 0
-    liveCursor = 0
+    lastLiveItem = null
+    lastLiveCount = 0
     void loadDetail()
     void loadLogs(true)
   }
@@ -603,16 +627,37 @@ async function copyWorkBranch() {
       >
         Actions
       </button>
-      <button
-        type="button"
-        class="inline-refresh"
-        data-testid="inline-refresh"
-        title="Refresh node detail"
-        :disabled="loadingLogs || loadingDetail"
-        @click="refreshNow"
-      >
-        Refresh
-      </button>
+      <div class="inline-tab-tools">
+        <span v-show="activeTab === 'logs'" class="inline-tab-log-tools">
+          <button
+            v-if="logsTruncated"
+            type="button"
+            class="inline-tool-btn"
+            data-testid="log-load-all"
+            @click="loadLogs(false)"
+          >
+            Load full archive
+          </button>
+          <button
+            type="button"
+            class="inline-tool-btn"
+            data-testid="log-fullscreen"
+            @click="fullscreen = true"
+          >
+            Fullscreen
+          </button>
+        </span>
+        <button
+          type="button"
+          class="inline-tool-btn inline-refresh"
+          data-testid="inline-refresh"
+          title="Refresh node detail"
+          :disabled="loadingLogs || loadingDetail"
+          @click="refreshNow"
+        >
+          Refresh
+        </button>
+      </div>
     </div>
 
     <div v-if="provenance" class="inline-provenance">
@@ -647,25 +692,12 @@ async function copyWorkBranch() {
       class="inline-panel-body inline-panel-logs-body"
       data-testid="inline-panel-logs"
     >
-      <div class="logs-toolbar">
-        <span class="muted mono">{{ nodeAddr }}</span>
-        <button
-          v-if="logsTruncated"
-          type="button"
-          data-testid="log-load-all"
-          @click="loadLogs(false)"
-        >
-          Load full archive
-        </button>
-        <button type="button" data-testid="log-fullscreen" @click="fullscreen = true">
-          Fullscreen
-        </button>
-      </div>
       <p v-if="logError" class="error-text" data-testid="inline-log-error">{{ logError }}</p>
       <!-- While the fullscreen terminal is open the embedded table must stop following: two live
            followers on the same stream would keep moving each other's viewport. -->
       <LogTable
         :lines="logs"
+        :compact="true"
         :active="activeTab === 'logs' && active !== false && !fullscreen"
       />
     </section>
@@ -913,7 +945,7 @@ async function copyWorkBranch() {
             Close
           </button>
         </header>
-        <LogTable :lines="logs" :active="false" />
+        <LogTable :lines="logs" :active="fullscreen" />
       </div>
     </Teleport>
 
@@ -963,11 +995,16 @@ async function copyWorkBranch() {
   flex: 1 1 auto;
   display: flex;
   flex-direction: column;
-  gap: 0.5rem;
+  gap: 0.35rem;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
   --log-viewer-max-height: none;
+}
+
+.node-inline-panel button {
+  font-size: 0.74rem;
+  padding: 0.2rem 0.5rem;
 }
 
 .inline-provenance {
@@ -1013,24 +1050,51 @@ async function copyWorkBranch() {
   border-bottom: 1px solid var(--border, #1f2937);
 }
 
-.inline-tabs .inline-refresh {
+.inline-tab-tools {
   margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  padding-bottom: 0.18rem;
 }
 
-.inline-tabs button {
+.inline-tab-log-tools {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.inline-tabs button[role='tab'] {
   background: transparent;
   border: 0;
   border-bottom: 2px solid transparent;
+  border-radius: 0;
   color: inherit;
-  opacity: 0.7;
+  opacity: 0.72;
   cursor: pointer;
-  padding: 0.3rem 0.6rem;
-  font-size: 0.8rem;
+  padding: 0.26rem 0.55rem;
+  font-size: 0.76rem;
 }
 
-.inline-tabs button.active {
+.inline-tabs button[role='tab'].active {
   opacity: 1;
   border-bottom-color: #38bdf8;
+}
+
+.inline-tabs .inline-tool-btn {
+  font-size: 0.68rem;
+  padding: 0.12rem 0.42rem;
+  border-radius: 5px;
+  background: #16233a;
+  border: 1px solid #263449;
+  color: #cbd5f5;
+  opacity: 0.92;
+  white-space: nowrap;
+}
+
+.inline-tabs .inline-tool-btn:hover:not(:disabled) {
+  border-color: #38bdf8;
+  opacity: 1;
 }
 
 .inline-panel-body {
@@ -1050,21 +1114,6 @@ async function copyWorkBranch() {
 
 .inline-panel-logs-body {
   overflow: hidden;
-}
-
-.inline-panel-logs-body :deep(.log-table) {
-  display: flex;
-  flex: 1 1 auto;
-  flex-direction: column;
-  min-height: 0;
-}
-
-.logs-toolbar {
-  display: flex;
-  align-items: center;
-  gap: 0.5rem;
-  justify-content: flex-end;
-  flex-wrap: wrap;
 }
 
 .branch-row {
@@ -1247,10 +1296,10 @@ async function copyWorkBranch() {
   overflow: hidden;
 }
 
-.inline-terminal-modal :deep(.log-viewer),
-.inline-terminal-modal :deep(.log-table) {
+.inline-terminal-modal :deep(.log-viewer) {
   max-height: none;
-  flex: 1;
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 .modal-header {

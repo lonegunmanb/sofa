@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
-import { nextTick, reactive } from 'vue'
+import { defineComponent, h, nextTick, reactive } from 'vue'
 import type {
   ConversationEntry,
   DecisionCard,
@@ -1089,5 +1089,151 @@ describe('NodeInlinePanel layout contract (issue #17)', () => {
     await flushPromises()
     expect(stream.scrollTop).toBe(100)
     wrapper.unmount()
+  })
+})
+
+const panelSource =
+  (Object.values(
+    import.meta.glob('./NodeInlinePanel.vue', { query: '?raw', import: 'default', eager: true }) as Record<
+      string,
+      string
+    >
+  )[0] ?? '')
+
+// Probe standing in for the real table so the fullscreen call site's props can be asserted without
+// reaching into teleported DOM.
+const LogTableProbe = defineComponent({
+  name: 'LogTable',
+  props: {
+    lines: { type: Array, default: () => [] },
+    active: { type: Boolean, default: true },
+    compact: { type: Boolean, default: false },
+    windowSize: { type: Number, default: 300 }
+  },
+  setup(props) {
+    return () =>
+      h('div', {
+        class: 'log-table-probe',
+        'data-active': String(props.active),
+        'data-compact': String(props.compact)
+      })
+  }
+})
+
+describe('NodeInlinePanel ring buffer (issue #17b)', () => {
+  it('keeps ingesting frames after the 2000-frame live bucket starts splicing', async () => {
+    const wrapper = mountPanel({ liveLogs: [] })
+    await flushPromises()
+
+    const bucket: LogEvent[] = []
+    const push = (event: LogEvent) => {
+      bucket.push(event)
+      if (bucket.length > 2000) bucket.splice(0, bucket.length - 2000)
+    }
+
+    for (let index = 1; index <= 2000; index += 1) {
+      push(logEvent(index, { text: `frame ${index}` }))
+    }
+    await wrapper.setProps({ liveLogs: bucket.slice(), liveLogsRevision: 1 })
+    await nextTick()
+
+    for (let index = 2001; index <= 2100; index += 1) {
+      push(logEvent(index, { text: `frame ${index}` }))
+      await wrapper.setProps({ liveLogs: bucket.slice(), liveLogsRevision: index })
+      await nextTick()
+    }
+    await flushPromises()
+
+    const messages = wrapper.findAll('[data-testid="log-message"]').map((node) => node.text())
+    expect(messages).toContain('frame 2001')
+    expect(messages).toContain('frame 2050')
+    expect(messages).toContain('frame 2100')
+    expect(apiMocks.apiRequest).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  }, 60000)
+})
+
+describe('NodeInlinePanel compact terminal wiring (issue #17b)', () => {
+  it('drops the legacy logs toolbar and feeds a compact inline table', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('.logs-toolbar').exists()).toBe(false)
+    const inline = wrapper.findAllComponents(LogTable)
+    expect(inline.length).toBe(1)
+    expect(inline[0].props('compact')).toBe(true)
+    expect(inline[0].props('active')).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('never unmounts the fullscreen button while the Logs tab is active', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="log-fullscreen"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="inline-tab-diary"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="log-fullscreen"]').exists()).toBe(true)
+    await wrapper.find('[data-testid="inline-tab-logs"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="log-fullscreen"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps all three tab bodies mounted and only toggles their display', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const logs = wrapper.find('[data-testid="inline-panel-logs"]')
+    const diary = wrapper.find('[data-testid="inline-panel-diary"]')
+    const actions = wrapper.find('[data-testid="inline-panel-actions"]')
+    expect(logs.exists()).toBe(true)
+    expect(diary.exists()).toBe(true)
+    expect(actions.exists()).toBe(true)
+
+    const displayOf = (selector: string) =>
+      (wrapper.find(selector).element as HTMLElement).style.display
+    expect(displayOf('[data-testid="inline-panel-logs"]')).not.toBe('none')
+    expect(displayOf('[data-testid="inline-panel-diary"]')).toBe('none')
+
+    await wrapper.find('[data-testid="inline-tab-diary"]').trigger('click')
+    await nextTick()
+    expect(displayOf('[data-testid="inline-panel-logs"]')).toBe('none')
+    expect(displayOf('[data-testid="inline-panel-diary"]')).not.toBe('none')
+    wrapper.unmount()
+  })
+
+  it('activates the fullscreen table in non-compact mode and pauses the inline one', async () => {
+    const wrapper = mount(NodeInlinePanel, {
+      props: { runId: 'run-1', nodeAddr: 'worker.a' },
+      global: { stubs: { LogTable: LogTableProbe } }
+    })
+    await flushPromises()
+
+    const inlineProbe = wrapper.find('[data-testid="inline-panel-logs"] .log-table-probe')
+    expect(inlineProbe.exists()).toBe(true)
+    expect(inlineProbe.attributes('data-active')).toBe('true')
+    expect(inlineProbe.attributes('data-compact')).toBe('true')
+
+    await wrapper.find('[data-testid="log-fullscreen"]').trigger('click')
+    await nextTick()
+
+    const modalProbe = document.body.querySelector(
+      '[data-testid="log-fullscreen-modal"] .log-table-probe'
+    )
+    expect(modalProbe).not.toBeNull()
+    expect(modalProbe?.getAttribute('data-active')).toBe('true')
+    expect(modalProbe?.getAttribute('data-compact')).toBe('false')
+    expect(wrapper.find('[data-testid="inline-panel-logs"] .log-table-probe').attributes('data-active')).toBe('false')
+
+    const close = document.body.querySelector('[data-testid="log-fullscreen-close"]') as HTMLButtonElement | null
+    close?.click()
+    await nextTick()
+    wrapper.unmount()
+  })
+
+  it('ships no legacy toolbar or deep .log-table display override', () => {
+    expect(panelSource).not.toContain('logs-toolbar')
+    expect(panelSource).not.toMatch(/:deep\(\.log-table\)\s*\{[^}]*display\s*:/)
   })
 })

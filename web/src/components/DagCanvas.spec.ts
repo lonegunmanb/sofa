@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, type VueWrapper } from '@vue/test-utils'
-import { nextTick } from 'vue'
+import { h, nextTick } from 'vue'
 import type { NodeRunSummary } from '../api/types'
 
 // Spy on the geometry module without losing its real implementation: story 5 asserts that a pure
@@ -30,6 +30,7 @@ interface CanvasProps {
   unfoldSucceededGroups?: boolean
   pathSpotlight?: boolean
   searchQuery?: string
+  expandedRevisions?: Record<string, number>
 }
 
 function node(id: string, overrides: Partial<NodeRunSummary> = {}): NodeRunSummary {
@@ -1413,5 +1414,54 @@ describe('DagCanvas.vue — edge state classes, arrow markers and card density (
     const todo = card(wrapper, 'worker.todo')
     expect(todo.classes()).toContain('card-status-PENDING')
     expect(todo.find('[data-testid="dag-node-summary"]').text()).toContain('worker.done')
+  })
+})
+
+describe('DagCanvas module badges and expanded revisions (issue #17b)', () => {
+  it('renders a module badge only for namespaced nodes', () => {
+    const wrapper = mountCanvas({
+      nodes: [
+        node('worker.plain'),
+        node('dynamic_worker.fanout2', { kind: 'dynamic_worker' }),
+        node('module.webui.worker.dag_canvas_view')
+      ]
+    })
+
+    expect(card(wrapper, 'worker.plain').find('.mod-badge').exists()).toBe(false)
+    expect(card(wrapper, 'dynamic_worker.fanout2').find('.mod-badge').exists()).toBe(false)
+
+    const mod = card(wrapper, 'module.webui.worker.dag_canvas_view').find('.mod-badge')
+    expect(mod.exists()).toBe(true)
+    expect(mod.text()).toBe('module.webui')
+    expect(card(wrapper, 'module.webui.worker.dag_canvas_view').find('.node-title').text()).toBe(
+      'dag_canvas_view'
+    )
+    wrapper.unmount()
+  })
+
+  it('re-renders the expanded slot when the node revision bumps', async () => {
+    let renders = 0
+    const wrapper = mount(DagCanvas, {
+      props: {
+        nodes: [node('worker.a'), node('worker.b')],
+        expandedNodeAddrs: new Set(['worker.a'])
+      } as never,
+      slots: {
+        expanded: () => {
+          renders += 1
+          return h('div', { class: 'rev-probe' }, `rev-${renders}`)
+        }
+      }
+    })
+    await nextTick()
+    const before = wrapper.find('.rev-probe').text()
+    expect(before).toMatch(/^rev-\d+$/)
+
+    await wrapper.setProps({ expandedRevisions: { 'worker.a': 1 } } as never)
+    await nextTick()
+
+    expect(wrapper.find('.rev-probe').text()).not.toBe(before)
+    expect(wrapper.findAll('.rev-probe')).toHaveLength(1)
+    wrapper.unmount()
   })
 })

@@ -2,8 +2,8 @@ import type { NodeRunSummary, NodeStatus } from '../api/types'
 
 export const CARD_COLLAPSED_W = 258
 export const CARD_COLLAPSED_H = 88
-export const CARD_EXPANDED_W = 456
-export const CARD_EXPANDED_H = 336
+export const CARD_EXPANDED_W = 640
+export const CARD_EXPANDED_H = 460
 // Fixed in the header band centre so expanding a card never swings its incoming/outgoing edges.
 export const PORT_OFFSET_Y = 44
 export const RANK_GAP_X = 96
@@ -87,14 +87,60 @@ function compareIds(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0
 }
 
-function labelOf(id: string): string {
-  const at = id.lastIndexOf('.')
-  return at < 0 ? id : id.slice(at + 1)
+/**
+ * Splits an HCL address on depth-0 dots only: dots inside `[...]` dynamic keys (which may themselves
+ * contain quoted dots such as `files["cmd/main.go"]`) are part of the segment, never separators.
+ */
+function splitAddressSegments(id: string): string[] {
+  const segments: string[] = []
+  let current = ''
+  let bracketDepth = 0
+  let inQuotes = false
+  for (let index = 0; index < id.length; index += 1) {
+    const char = id[index]
+    if (inQuotes) {
+      current += char
+      if (char === '\\') {
+        index += 1
+        if (index < id.length) current += id[index]
+        continue
+      }
+      if (char === '"') inQuotes = false
+      continue
+    }
+    if (char === '"') {
+      inQuotes = true
+      current += char
+      continue
+    }
+    if (char === '[') bracketDepth += 1
+    if (char === ']') bracketDepth = Math.max(0, bracketDepth - 1)
+    if (char === '.' && bracketDepth === 0) {
+      segments.push(current)
+      current = ''
+      continue
+    }
+    current += char
+  }
+  segments.push(current)
+  return segments
 }
 
+function labelOf(id: string): string {
+  const segments = splitAddressSegments(id)
+  return segments.length > 1 ? segments[segments.length - 1] : id
+}
+
+/** Only the leading consecutive `module` `<name>` pairs form the namespace; everything else is '' . */
 function prefixOf(id: string): string {
-  const at = id.lastIndexOf('.')
-  return at < 0 ? '' : id.slice(0, at)
+  const segments = splitAddressSegments(id)
+  const prefix: string[] = []
+  let index = 0
+  while (segments[index] === 'module' && index + 1 < segments.length) {
+    prefix.push('module', segments[index + 1])
+    index += 2
+  }
+  return prefix.join('.')
 }
 
 function indexMap(ids: string[]): Map<string, number> {

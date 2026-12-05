@@ -112,14 +112,64 @@ describe('dagLayout.ts — exported geometry constants', () => {
   it('pins the card, port, gap and padding constants', () => {
     expect(CARD_COLLAPSED_W).toBe(258)
     expect(CARD_COLLAPSED_H).toBe(88)
-    expect(CARD_EXPANDED_W).toBe(456)
-    expect(CARD_EXPANDED_H).toBe(336)
+    expect(CARD_EXPANDED_W).toBe(640)
+    expect(CARD_EXPANDED_H).toBe(460)
     expect(PORT_OFFSET_Y).toBe(44)
     expect(RANK_GAP_X).toBe(96)
     expect(NODE_GAP_Y).toBe(22)
     expect(PADDING_LEFT).toBe(80)
     expect(PADDING_TOP).toBe(76)
     expect(COMPOUND_THRESHOLD).toBe(6)
+  })
+})
+
+describe('dagLayout.ts — module address segmentation (issue #17b)', () => {
+  function layoutOf(ids: string[]) {
+    return buildDagLayout(
+      ids.map((id) => node(id)),
+      new Set<string>(),
+      false
+    )
+  }
+
+  it('returns an empty module prefix for every non-module top-level node', () => {
+    const ids = [
+      'worker.a',
+      'dynamic_worker.implement_slices[108-node-actor]',
+      'serialized_worker.chain[0]',
+      'trap.human.gate',
+      'action.github_pr.publish',
+      'merge.target',
+      'source.origin'
+    ]
+    const layout = layoutOf(ids)
+    for (const id of ids) {
+      const box = layout.boxes.get(id)
+      expect(box, `missing layout box for ${id}`).toBeDefined()
+      expect(box!.modulePrefix, `unexpected module prefix for ${id}`).toBe('')
+    }
+  })
+
+  it('extracts only leading consecutive module name pairs', () => {
+    const layout = layoutOf([
+      'module.webui.worker.dag_canvas_view',
+      'module.a["x.y"].module.b.worker.c'
+    ])
+
+    const single = layout.boxes.get('module.webui.worker.dag_canvas_view')!
+    expect(single.modulePrefix).toBe('module.webui')
+    expect(single.label).toBe('dag_canvas_view')
+
+    const nested = layout.boxes.get('module.a["x.y"].module.b.worker.c')!
+    expect(nested.modulePrefix).toBe('module.a["x.y"].module.b')
+    expect(nested.label).toBe('c')
+  })
+
+  it('keeps dotted dynamic keys in the node label', () => {
+    const id = 'dynamic_worker.files["cmd/sofa/main.go"]'
+    const box = layoutOf([id]).boxes.get(id)!
+    expect(box.label).toBe('files["cmd/sofa/main.go"]')
+    expect(box.modulePrefix).toBe('')
   })
 })
 
@@ -222,7 +272,7 @@ describe('dagLayout.ts — zero overlap under multi-card expansion', () => {
     const expanded = buildDagLayout(multiColumnNodes(), new Set(['worker.a', 'worker.c', 'worker.d']), false)
 
     const shift = CARD_EXPANDED_W - CARD_COLLAPSED_W
-    expect(shift).toBe(198)
+    expect(shift).toBe(382)
     expect(collapsed.boxes.get('worker.a')!.x).toBe(PADDING_LEFT)
     expect(expanded.boxes.get('worker.a')!.x).toBe(PADDING_LEFT)
 
