@@ -75,6 +75,10 @@ type RunOptions struct {
 	ReconcileInterval    time.Duration
 	ReconcileReminder    string
 	Clock                func() time.Time
+	// TaskDispatcher, when set, moves the slow external side effects of a turn (branch SHA
+	// resolution, `sofa/base` anchor publication, `after` step execution and trap polling) out of
+	// the actor lock. A nil TaskDispatcher keeps every legacy synchronous path.
+	TaskDispatcher TaskDispatcher
 }
 
 type sourceRecord struct {
@@ -195,6 +199,10 @@ type nodeStateRecord struct {
 	// BasePairPinned latches a seeded (BasedSource, BaseSHA) pair: reconcile must never re-derive
 	// the ref from the plan while the pair is pinned, otherwise the ref and the SHA tear apart.
 	BasePairPinned bool `json:"base_pair_pinned,omitempty"`
+	// PendingGitOp is the single outstanding out-of-turn Git operation this node is suspended on.
+	// It carries only ConfigActor key names, never a resolved credential, so the durable record can
+	// never leak a token. A nil value means the node is not waiting on Git.
+	PendingGitOp *PendingGitOpRecord `json:"pending_git_op,omitempty"`
 	// TrapReworkCounts enforces `rework.max_reworks`. Keys are
 	// "canonicalHost|trapAddress|reworkName" and the counters are deliberately NEVER cleared by
 	// rerun/reset/cascade, otherwise an operator rerun would reset the rework budget.
@@ -1768,9 +1776,16 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		wake := a.reconcileWake
 		a.reconcileWake = false
 		a.mu.Unlock()
-		if wake {
-			go func() { _, _ = a.Reconcile(context.WithoutCancel(ctx), req) }()
+		if !wake {
+			return
 		}
+		if a.isAsyncMode() {
+			// Async mode never re-enters the turn on its own stack: the wake (or its reminder
+			// fallback) replays the pass so the Dapr turn lock is released first.
+			a.wakeReconcileAsync(context.WithoutCancel(ctx), "reconcile_wake")
+			return
+		}
+		go func() { _, _ = a.Reconcile(context.WithoutCancel(ctx), req) }()
 	}()
 
 	var totalDispatched, totalEnqueued int
@@ -1856,7 +1871,8 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		}
 
 		if planResult.statusChanged || len(planResult.dispatches) > 0 || len(planResult.enqueues) > 0 ||
-			len(planResult.afterDispatches) > 0 || len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 ||
+			len(planResult.gitTasks) > 0 || len(planResult.afterDispatches) > 0 ||
+			len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 ||
 			len(planResult.trapPolls) > 0 || len(planResult.trapPollReminders) > 0 ||
 			planResult.mutated || planResult.persist {
 			if err := a.saveStateLocked(ctx, st); err != nil {
@@ -1865,6 +1881,10 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			}
 		}
 		a.mu.Unlock()
+
+		// The pending Git operations are durable now: hand them to the dispatcher so the slow
+		// remote work happens outside this turn and the callback resumes the node.
+		a.dispatchGitTasks(ctx, planResult.gitTasks)
 
 		if len(planResult.trapCards) > 0 || len(planResult.trapReminders) > 0 ||
 			len(planResult.trapPolls) > 0 || len(planResult.trapPollReminders) > 0 {
@@ -1923,10 +1943,13 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 
 		dispatchedNow := 0
 		failedRun := false
-		for _, act := range planResult.dispatches {
-			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-			resp, dErr := a.opts.NodeController.StartOrResume(stepCtx, st.RunID, act.canonAddr, act.req)
-			cancelStep()
+		outcomes := a.dispatchNodes(ctx, st.RunID, planResult.dispatches)
+		// The calls ran concurrently, but the write-back is serialized in plan order: every node is
+		// folded into the same persisted state, so a fast neighbour can never be overwritten by a
+		// slow one, and a single failing node never cancels the batch.
+		for i, act := range planResult.dispatches {
+			out := outcomes[i]
+			dErr, resp := out.err, out.resp
 			// The transition snapshot is captured under the lock and published only after it is
 			// released: the event bus must never be called inside the critical section.
 			var changed *nodeStateRecord
@@ -1955,12 +1978,9 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 							rec.ErrorMessage = resp.ErrorMessage
 						}
 					} else {
-						if resp.Epoch > rec.CurrentEpoch {
-							rec.CurrentEpoch = resp.Epoch
-						}
-						if resp.Status != "" {
-							rec.Status = resp.Status
-						}
+						// Monotonic write-back: a node that already reported progress through
+						// OnNodeEvent while the RPC was in flight must never regress.
+						applyDispatchStatusLocked(rec, resp)
 						rec.ErrorMessage = ""
 						dispatchedNow++
 					}
@@ -1984,19 +2004,6 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			if failedRun {
 				break
 			}
-		}
-		if failedRun {
-			a.syncOperatorAndEvents(ctx, st)
-			if a.opts.ReminderScheduler != nil && a.ID() != "" {
-				_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
-			}
-			return &ReconcileResp{
-				RunID:           st.RunID,
-				Status:          st.Status,
-				DispatchedNodes: totalDispatched + dispatchedNow,
-				EnqueuedMerges:  totalEnqueued,
-				ErrorMessage:    st.ErrorMessage,
-			}, nil
 		}
 		totalDispatched += dispatchedNow
 
@@ -2256,6 +2263,16 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 
 		// After chain steps run outside the actor turn; the callback re-enters Reconcile.
 		for _, act := range planResult.afterDispatches {
+			if a.opts.TaskDispatcher != nil {
+				a.opts.TaskDispatcher.DispatchAfterStep(ctx, AfterStepTaskRequest{
+					RunID:        act.req.RunID,
+					HostNodeAddr: act.hostCanon,
+					Epoch:        act.epoch,
+					StepIndex:    act.stepIndex,
+					Req:          act.req,
+				})
+				continue
+			}
 			go a.dispatchAfterStep(ctx, act)
 		}
 
@@ -2280,6 +2297,40 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 	}, nil
 }
 
+// dispatchNodes fans the pass' StartOrResume calls out concurrently, bounded by
+// defaultConcurrentDispatchLimit. The group is deliberately built without a derived context and
+// every call gets its own fast timeout: a transient failure of one node must never cancel its
+// neighbours' dispatches.
+func (a *RunActor) dispatchNodes(ctx context.Context, runID string, actions []dispatchNodeAction) []dispatchCallOutcome {
+	outs := make([]dispatchCallOutcome, len(actions))
+	if len(actions) == 0 || a.opts.NodeController == nil {
+		return outs
+	}
+	limit := defaultConcurrentDispatchLimit
+	if limit > len(actions) {
+		limit = len(actions)
+	}
+	g := new(errgroup.Group)
+	g.SetLimit(limit)
+	for i := range actions {
+		idx := i
+		g.Go(func() error {
+			outs[idx] = a.startOrResumeNode(ctx, runID, actions[idx])
+			return nil
+		})
+	}
+	_ = g.Wait()
+	return outs
+}
+
+// startOrResumeNode performs one StartOrResume call with its own timeout budget.
+func (a *RunActor) startOrResumeNode(ctx context.Context, runID string, act dispatchNodeAction) dispatchCallOutcome {
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
+	defer cancelStep()
+	resp, err := a.opts.NodeController.StartOrResume(stepCtx, runID, act.canonAddr, act.req)
+	return dispatchCallOutcome{resp: resp, err: err}
+}
+
 type reconcilePlanResult struct {
 	dispatches       []dispatchNodeAction
 	enqueues         []enqueueMergeAction
@@ -2299,7 +2350,10 @@ type reconcilePlanResult struct {
 	// anchors are base-branch anchors registered during planning and pushed after the lock is
 	// released, before any pinned node is dispatched.
 	anchors []baseAnchorAction
-	mutated bool
+	// gitTasks are the out-of-turn Git operations queued by this pass (async mode only). They are
+	// dispatched right after the actor lock is released; the durable intent lives in PendingGitOp.
+	gitTasks []gitTaskAction
+	mutated  bool
 	// persist forces a state write without waking the reconciler loop. Arming a trap step must
 	// survive a crash but must never spin `Reconcile`.
 	persist       bool
@@ -2534,8 +2588,14 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			if err != nil {
 				return err
 			}
-			if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, rec, mat, nil, res); err != nil {
+			ready, err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, rec, mat, nil, res)
+			if err != nil {
 				return err
+			}
+			if !ready {
+				// Suspended on an out-of-turn Git operation: the node stays PENDING and consumes no
+				// parallelism budget until the callback re-plans it.
+				continue
 			}
 			rec.Status = node.StatusQueuedSlot
 			activeInModule++
@@ -2667,8 +2727,12 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				if !ok {
 					return fmt.Errorf("dynamic_worker %s: worker %q is missing from the evaluated workers list", canon, k)
 				}
-				if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, nil, res); err != nil {
+				ready, err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, nil, res)
+				if err != nil {
 					return err
+				}
+				if !ready {
+					continue
 				}
 				inst.Status = node.StatusQueuedSlot
 				activeInModule++
@@ -2710,9 +2774,16 @@ func (a *RunActor) reconcilePlanScopeLocked(
 					continue
 				}
 				if rec.InitialBaseSHA == "" && rec.InitialRepoURL != "" && rec.InitialRef != "" {
-					pinnedSHA, pinErr := a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, rec.InitialRepoURL, rec.InitialRef)
+					pinnedSHA, pinPending, pinErr := a.tryResolveBranchBaseSHALocked(ctx, st, currentPlan, parentPlans,
+						rec.InitialRepoURL, rec.InitialRef, rec, GitOpResolveInitialRef, res)
 					if pinErr != nil {
 						return fmt.Errorf("serialized_worker %s: resolve initial upstream %s@%s: %w", canon, rec.InitialRepoURL, rec.InitialRef, pinErr)
+					}
+					if pinPending {
+						// The rolling chain stays un-expanded until the resolution lands: expanding
+						// now would freeze slice 0 onto an empty baseline.
+						rec.Status = node.StatusPending
+						continue
 					}
 					if pinnedSHA == "" {
 						return fmt.Errorf("serialized_worker %s: initial upstream %s@%s resolved to an empty commit", canon, rec.InitialRepoURL, rec.InitialRef)
@@ -2855,8 +2926,14 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				inst.RepoURL = locked.repoURL
 				inst.BasedSource = locked.ref
 				inst.BaseSHA = locked.sha
-				if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, &locked, res); err != nil {
+				ready, err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, &locked, res)
+				if err != nil {
 					return err
+				}
+				if !ready {
+					// A suspended slice parks the whole chain: slice i+1 must never start before
+					// slice i published its (work_branch, commit_sha) pair.
+					break
 				}
 				inst.Status = node.StatusQueuedSlot
 				activeInModule++
@@ -3017,9 +3094,16 @@ func (a *RunActor) reconcileMergeNodeLocked(
 			if rec.BasePairPinned && rec.BasedSource != "" {
 				resolveRef = rec.BasedSource
 			}
-			baseSHA, err = a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, resolveRef)
+			var pending bool
+			baseSHA, pending, err = a.tryResolveBranchBaseSHALocked(ctx, st, currentPlan, parentPlans,
+				repoURL, resolveRef, rec, GitOpResolveRef, res)
 			if err != nil {
 				return err
+			}
+			if pending {
+				// The merge base is unresolved: anchoring or streaming candidates from an empty base
+				// would publish a merge result nobody authorised.
+				return nil
 			}
 		}
 		rec.BaseSHA = baseSHA
@@ -3047,6 +3131,11 @@ func (a *RunActor) reconcileMergeNodeLocked(
 
 	// Handle 0-candidate merge (e.g., empty dynamic_worker) immediately when SourcesKnown and empty.
 	if rec.SourcesKnown && len(rec.ExpectedSources) == 0 {
+		if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
+			// The pass-through publishes BaseSHA as the merge output, so the anchor that keeps it
+			// alive must be on the remote first. A pending publication parks the node.
+			return nil
+		}
 		rec.CommitSHA = rec.BaseSHA
 		rec.LatestTargetSHA = rec.BaseSHA
 		if !hasIncompleteAfterChain(rec) {
@@ -3554,6 +3643,21 @@ func resolveWorkerBasePair(
 	mat workerspec.Config,
 	resolveSHA func(basedSource string) (string, error),
 ) (string, string, error) {
+	src, sha, _, err := resolveWorkerBasePairPending(rec, mat, func(basedSource string) (string, bool, error) {
+		sha, rerr := resolveSHA(basedSource)
+		return sha, false, rerr
+	})
+	return src, sha, err
+}
+
+// resolveWorkerBasePairPending is resolveWorkerBasePair with an out-of-turn resolver: the resolver
+// may report that the node is now suspended on a pending Git operation instead of answering. In
+// that case the pair is left unresolved and the caller must not pin, anchor or dispatch the node.
+func resolveWorkerBasePairPending(
+	rec *nodeStateRecord,
+	mat workerspec.Config,
+	resolveSHA func(basedSource string) (sha string, pending bool, err error),
+) (string, string, bool, error) {
 	lockedBaseSHA := strings.TrimSpace(rec.BaseSHA)
 	basedSource := ""
 	if lockedBaseSHA != "" {
@@ -3566,7 +3670,7 @@ func resolveWorkerBasePair(
 		basedSource = strings.TrimSpace(mat.UpstreamSHA)
 	}
 	if basedSource == "" {
-		return "", "", fmt.Errorf("%s upstream must resolve to a branch/tag ref or commit SHA", rec.CanonicalAddress)
+		return "", "", false, fmt.Errorf("%s upstream must resolve to a branch/tag ref or commit SHA", rec.CanonicalAddress)
 	}
 
 	baseSHA := lockedBaseSHA
@@ -3574,14 +3678,17 @@ func resolveWorkerBasePair(
 		if pinned := strings.TrimSpace(mat.UpstreamSHA); pinned != "" {
 			baseSHA = pinned
 		} else {
-			resolvedSHA, rerr := resolveSHA(basedSource)
+			resolvedSHA, pending, rerr := resolveSHA(basedSource)
 			if rerr != nil {
-				return "", "", rerr
+				return "", "", false, rerr
+			}
+			if pending {
+				return "", "", true, nil
 			}
 			baseSHA = resolvedSHA
 		}
 	}
-	return basedSource, baseSHA, nil
+	return basedSource, baseSHA, false, nil
 }
 
 // ensureBaseAnchorLocked registers the durable `sofa/base/<run>/<node>` anti-GC anchor for the
@@ -3620,11 +3727,20 @@ func (a *RunActor) ensureBaseAnchorLocked(ctx context.Context, st *persistedRunS
 		authResolved = true
 		return pubAuth, nil
 	}
+	// In async mode the anchor push is dispatched outside the turn, so the credential is NEVER
+	// resolved here: only the configured key names travel with the pending record, and the
+	// dispatcher decrypts them in its own goroutine.
+	async := a.opts.TaskDispatcher != nil
 	anchorRef := git.BaseBranchName(st.RunID, rec.CanonicalAddress)
 	if rec.BaseAnchorRef == anchorRef && rec.BaseAnchorSHA == baseSHA {
 		// The same commit is already anchored for this epoch: an idempotent retry only needs the
 		// publication step if the previous attempt never reached the remote.
 		if !rec.BaseAnchorPublished {
+			if async {
+				a.queueGitTaskLocked(st, rec, GitOpPublishAnchor, repoURL, anchorRef, baseSHA,
+					rec.BaseAnchorExpectedOldSHA, auth.TokenRef, auth.SSHKeyRef, res)
+				return anchorRef, nil
+			}
 			pubAuth, aerr := resolvePubAuth()
 			if aerr != nil {
 				return "", aerr
@@ -3670,11 +3786,16 @@ func (a *RunActor) ensureBaseAnchorLocked(ctx context.Context, st *persistedRunS
 	// push cannot lose the lease: the replay rebuilds the action from the record and still moves
 	// the ref as a compare-and-swap against the tip the ledger authorised.
 	rec.BaseAnchorExpectedOldSHA = expectedOldSHA
+	res.mutated = true
+	if async {
+		a.queueGitTaskLocked(st, rec, GitOpPublishAnchor, repoURL, anchorRef, baseSHA,
+			expectedOldSHA, auth.TokenRef, auth.SSHKeyRef, res)
+		return anchorRef, nil
+	}
 	pubAuth, aerr := resolvePubAuth()
 	if aerr != nil {
 		return "", aerr
 	}
-	res.mutated = true
 	res.anchors = append(res.anchors, baseAnchorAction{
 		canonAddr:      rec.CanonicalAddress,
 		repoURL:        repoURL,
@@ -3788,7 +3909,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	mat workerspec.Config,
 	locked *workerDispatchBaseline,
 	res *reconcilePlanResult,
-) error {
+) (bool, error) {
 	out := &res.dispatches
 	// An operator node override replaces the planned declaration with an audited effective one for
 	// this dispatch only. It must be applied before anything derives from mat - the resource catalog,
@@ -3799,11 +3920,11 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	if override, ok := nodeOverrideForNode(st, rec); ok {
 		derived := applyNodeOverrideDerivation(plannedNode, rec, evalCtx, override)
 		if err := overrideDiagnosticsError(rec.CanonicalAddress, derived.Diagnostics); err != nil {
-			return err
+			return false, err
 		}
 		effective, err := effectiveWorkerFromOverride(derived, rec)
 		if err != nil {
-			return err
+			return false, err
 		}
 		persistMergedOverrideHCL(st, rec.CanonicalAddress, derived.MergedHCL, res)
 		mat = *effective
@@ -3841,15 +3962,22 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 			basedSource = baseSHA
 		}
 		if baseSHA == "" {
-			return fmt.Errorf("%s rolling baseline has no commit: the predecessor published no (work_branch, commit_sha) pair", rec.CanonicalAddress)
+			return false, fmt.Errorf("%s rolling baseline has no commit: the predecessor published no (work_branch, commit_sha) pair", rec.CanonicalAddress)
 		}
 	} else {
 		var pairErr error
-		basedSource, baseSHA, pairErr = resolveWorkerBasePair(rec, mat, func(source string) (string, error) {
-			return a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, source)
+		var pending bool
+		basedSource, baseSHA, pending, pairErr = resolveWorkerBasePairPending(rec, mat, func(source string) (string, bool, error) {
+			return a.tryResolveBranchBaseSHALocked(ctx, st, currentPlan, parentPlans, repoURL, source,
+				rec, GitOpResolveRef, res)
 		})
 		if pairErr != nil {
-			return pairErr
+			return false, pairErr
+		}
+		if pending {
+			// The node is suspended on an out-of-turn ref resolution: it must stay PENDING, and no
+			// baseline may be pinned before the resolution lands.
+			return false, nil
 		}
 	}
 
@@ -3860,21 +3988,21 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 
 	sysPrompt, err := optionalCtyString(mat.SystemPrompt, rec.CanonicalAddress+".system_prompt")
 	if err != nil {
-		return err
+		return false, err
 	}
 	promptStr, err := optionalCtyString(mat.Prompt, rec.CanonicalAddress+".prompt")
 	if err != nil {
-		return err
+		return false, err
 	}
 	qcPromptStr := ""
 
 	sandboxes, harnesses, providers, mcpServers, mcpResources, toolsMap, toolEnvs, err := extractNodeResourceCatalog(loaded.Plan, currentPlan, parentPlans)
 	if err != nil {
-		return fmt.Errorf("extract resource catalog for %s: %w", rec.CanonicalAddress, err)
+		return false, fmt.Errorf("extract resource catalog for %s: %w", rec.CanonicalAddress, err)
 	}
 	imports, err := resolveWorkerImports(st, mat)
 	if err != nil {
-		return fmt.Errorf("resolve imports for %s: %w", rec.CanonicalAddress, err)
+		return false, fmt.Errorf("resolve imports for %s: %w", rec.CanonicalAddress, err)
 	}
 	envKeys, _ := actorcfg.ExtractNodeEnvRefs(loaded.Plan, rec.CanonicalAddress)
 	if hasNodeOverride {
@@ -3900,7 +4028,12 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	// be a Run-owned `sofa/base/...` branch, never a source ref the host may force-rewrite.
 	// Publishing it is a precondition of dispatching this node.
 	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
-		return anchorErr
+		return false, anchorErr
+	}
+	if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
+		// Async anchor publication is outstanding: cloning from an unpublished `sofa/base` ref
+		// would let a forced source rewrite break the very retry the anchor defends.
+		return false, nil
 	}
 
 	// The node fences branch registrations locally (slice 108b), so it needs the same protected
@@ -3950,7 +4083,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	_ = evalCtx
 	_ = evalOpts
 	_ = plannedNode
-	return nil
+	return true, nil
 }
 
 // OnNodeEvent handles NodeActor lifecycle transitions and fallback rework cascades.
@@ -6231,6 +6364,50 @@ func (a *RunActor) resolveGitAuth(
 	return out, nil
 }
 
+// tryResolveBranchBaseSHALocked resolves the base SHA of a node whose dispatch needs `branch`.
+//
+// The two in-memory paths of resolveBranchBaseSHA (a pinned source branch, a completed upstream
+// node publishing the same work branch) are always answered inside the turn. Only the external
+// `git ls-remote` path may be moved out of the turn: in async mode the node is suspended on a
+// pending Git op and `pending` reports that the caller must not pin, anchor or dispatch it.
+func (a *RunActor) tryResolveBranchBaseSHALocked(
+	ctx context.Context,
+	st *persistedRunState,
+	currentPlan *plan.Plan,
+	parentPlans []*plan.Plan,
+	repoURL, branch string,
+	rec *nodeStateRecord,
+	kind GitOpKind,
+	res *reconcilePlanResult,
+) (string, bool, error) {
+	if st == nil || rec == nil {
+		return "", false, nil
+	}
+	// 1. Pinned source branches.
+	for _, s := range st.Sources {
+		if s.Branch == branch && (repoURL == "" || git.NormalizeRepoURL(s.URL) == git.NormalizeRepoURL(repoURL)) {
+			return s.CommitSHA, false, nil
+		}
+	}
+	// 2. Completed upstream worker or merge nodes producing work_branch == branch.
+	for _, other := range st.Nodes {
+		if other.WorkBranch == branch && other.CommitSHA != "" &&
+			(repoURL == "" || other.RepoURL == "" || git.NormalizeRepoURL(other.RepoURL) == git.NormalizeRepoURL(repoURL)) {
+			return other.CommitSHA, false, nil
+		}
+	}
+	// 3. Explicit external branch: the only path that leaves the process.
+	if a.opts.TaskDispatcher == nil || res == nil {
+		sha, err := a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, branch)
+		return sha, false, err
+	}
+	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
+	if a.queueGitTaskLocked(st, rec, kind, repoURL, branch, "", "", tokenRef, sshKeyRef, res) {
+		return "", true, nil
+	}
+	return "", false, nil
+}
+
 func (a *RunActor) resolveBranchBaseSHA(
 	ctx context.Context,
 	st *persistedRunState,
@@ -7250,6 +7427,9 @@ func resetMergeRecordForCascade(rec *nodeStateRecord) {
 	rec.MergeCandidates = make(map[string]MergeCandidateTrack)
 	rec.ReworkCounts = nil
 	rec.FallbackAdvancing = nil
+	// A cascade invalidates the epoch and the baseline, so it also invalidates the Git operation
+	// that was answering for them: the late reply is fenced out by the token it no longer owns.
+	rec.PendingGitOp = nil
 	rec.ErrorMessage = ""
 }
 
@@ -7291,6 +7471,7 @@ func resetSerializedParentForCascade(st *persistedRunState, rec *nodeStateRecord
 	rec.RepoURL = ""
 	rec.WorkBranch = ""
 	rec.CommitSHA = ""
+	rec.PendingGitOp = nil
 	rec.ErrorMessage = ""
 }
 
@@ -7313,6 +7494,7 @@ func resetWorkerRecordForCascade(rec *nodeStateRecord, clearBase bool) {
 	rec.Result = nil
 	rec.Artifacts = nil
 	rec.FallbackAdvancing = nil
+	rec.PendingGitOp = nil
 	rec.ErrorMessage = ""
 }
 
@@ -9040,6 +9222,11 @@ func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr s
 		a.publishTerminalRun(ctx, true)
 	}
 	if act.reconcile {
+		if a.isAsyncMode() {
+			// The answer is durable; the follow-up turn replays the plan off this turn's stack.
+			a.wakeReconcileAsync(ctx, "trap_answer")
+			return
+		}
 		_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "trap_answer"})
 	}
 }

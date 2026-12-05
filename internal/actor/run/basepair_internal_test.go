@@ -142,7 +142,7 @@ func TestPrepareWorkerDispatchLocked_ResolverErrorLeavesRecordUntouched(t *testi
 	res := &reconcilePlanResult{}
 	out := res.dispatches
 
-	err := actor.prepareWorkerDispatchLocked(context.Background(), st, nil, nil, nil, nil, nil,
+	_, err := actor.prepareWorkerDispatchLocked(context.Background(), st, nil, nil, nil, nil, nil,
 		plan.NodeSpec{}, rec, workerspec.Config{UpstreamRef: "  refs/heads/unknown  "}, nil, res)
 
 	require.Error(t, err)
@@ -165,7 +165,7 @@ func TestPrepareWorkerDispatchLocked_UnresolvableUpstreamLeavesRecordUntouched(t
 	res := &reconcilePlanResult{}
 	out := res.dispatches
 
-	err := actor.prepareWorkerDispatchLocked(context.Background(), st, nil, nil, nil, nil, nil,
+	_, err := actor.prepareWorkerDispatchLocked(context.Background(), st, nil, nil, nil, nil, nil,
 		plan.NodeSpec{}, rec, workerspec.Config{UpstreamRef: "  ", UpstreamSHA: "\t"}, nil, res)
 
 	require.EqualError(t, err, "worker.demo upstream must resolve to a branch/tag ref or commit SHA")
