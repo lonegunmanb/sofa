@@ -424,6 +424,7 @@ func TestNodeActorAndRemoteControlPlane_RealDaprPauseAndCrossEpochResume(t *test
 										})
 										invokeToolJSON(t, scfg, session.ToolSofaRequestDecision, session.DecisionRequest{
 											Question:    "Which format should we write?",
+											Context:     "The downstream consumer accepts exactly one serialization format.",
 											Options:     []string{"json", "yaml"},
 											Recommended: "yaml",
 										})

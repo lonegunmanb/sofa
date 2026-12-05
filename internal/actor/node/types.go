@@ -184,6 +184,30 @@ const (
 	DecisionStatusInvalidated DecisionCardStatus = "INVALIDATED"
 )
 
+// DecisionCategory aliases the session protocol classification so a card field reads naturally
+// without duplicating the frozen enum.
+type DecisionCategory = session.DecisionCategory
+
+// DecisionAnswer is the operator's structured answer for one question of a multi-question card.
+type DecisionAnswer struct {
+	SelectedOptions []string `json:"selected_options,omitempty"`
+	Text            string   `json:"text,omitempty"`
+}
+
+// DecisionContextSnapshot is the objective, host-observed context attached to every decision card so
+// an operator never has to reconstruct what the node looked like when it asked. It deliberately
+// excludes prompt, system-prompt, QC-prompt, resolved-env, and secret material: those channels can
+// carry credentials, and a decision card is shown to humans and persisted into the board timeline.
+type DecisionContextSnapshot struct {
+	NodeKind           string   `json:"node_kind"`
+	WorkBranch         string   `json:"work_branch,omitempty"`
+	CommitSHA          string   `json:"commit_sha,omitempty"`
+	LastCheckpointSeq  uint64   `json:"last_checkpoint_seq"`
+	Completed          []string `json:"completed,omitempty"`
+	TestEvidence       []string `json:"test_evidence,omitempty"`
+	RecentHumanContext string   `json:"recent_human_context,omitempty"`
+}
+
 // DecisionCard represents an actionable human decision or version-bound approval card.
 type DecisionCard struct {
 	CardID            string                       `json:"card_id"`
@@ -207,9 +231,24 @@ type DecisionCard struct {
 	SelectedOption    string                       `json:"selected_option,omitempty"`
 	AnswerText        string                       `json:"answer_text,omitempty"`
 	InvalidatedReason string                       `json:"invalidated_reason,omitempty"`
-	CreatedAt         time.Time                    `json:"created_at"`
-	UpdatedAt         time.Time                    `json:"updated_at"`
-	AnsweredAt        *time.Time                   `json:"answered_at,omitempty"`
+	// Category is the machine-triageable classification (see session.DecisionCategory).
+	Category DecisionCategory `json:"category,omitempty"`
+	// Tags are normalized kebab-case labels.
+	Tags              []string                   `json:"tags,omitempty"`
+	RecommendedReason string                     `json:"recommended_reason,omitempty"`
+	OptionHints       map[string]string          `json:"option_hints,omitempty"`
+	Questions         []session.DecisionQuestion `json:"questions,omitempty"`
+	Answers           map[string]DecisionAnswer  `json:"answers,omitempty"`
+	HasWidget         bool                       `json:"has_widget,omitempty"`
+	// WidgetBlobKey/WidgetSHA256 locate the offloaded widget HTML; WidgetHTML is the in-memory
+	// fallback used only when the actor has no BlobStore or the upload failed.
+	WidgetBlobKey string                   `json:"widget_blob_key,omitempty"`
+	WidgetSHA256  string                   `json:"widget_sha256,omitempty"`
+	WidgetHTML    string                   `json:"widget_html,omitempty"`
+	Snapshot      *DecisionContextSnapshot `json:"snapshot,omitempty"`
+	CreatedAt     time.Time                `json:"created_at"`
+	UpdatedAt     time.Time                `json:"updated_at"`
+	AnsweredAt    *time.Time               `json:"answered_at,omitempty"`
 }
 
 // InterjectionStatus tracks delivery and wait_for_confirmation acknowledgment for human interjections.
@@ -496,11 +535,14 @@ type ReportNodeOutcomeResp struct {
 }
 
 // SubmitDecisionReq submits an operator answer or version-bound approval for a DecisionCard.
+// Answers carries the structured per-question response for multi-question cards; SelectedOption and
+// AnswerText remain the legacy single-question (and trap) wire format.
 type SubmitDecisionReq struct {
-	CardID         string `json:"card_id,omitempty"`
-	SelectedOption string `json:"selected_option,omitempty"`
-	AnswerText     string `json:"answer_text,omitempty"`
-	RunPaused      bool   `json:"run_paused,omitempty"`
+	CardID         string                    `json:"card_id,omitempty"`
+	SelectedOption string                    `json:"selected_option,omitempty"`
+	AnswerText     string                    `json:"answer_text,omitempty"`
+	Answers        map[string]DecisionAnswer `json:"answers,omitempty"`
+	RunPaused      bool                      `json:"run_paused,omitempty"`
 }
 
 // SubmitDecisionResp returns the updated DecisionCard and whether execution auto-resumed.

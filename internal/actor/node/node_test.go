@@ -3502,3 +3502,627 @@ func TestNodeActor_ClaimRequestsHostCapabilityForHostSandbox(t *testing.T) {
 		})
 	}
 }
+
+// capturingBlobStore records every Put so the decision-widget offload can be asserted end to end.
+type capturingBlobStore struct {
+	mu      sync.Mutex
+	objects map[string][]byte
+	digests map[string]string
+	puts    []string
+	failPut error
+}
+
+func newCapturingBlobStore() *capturingBlobStore {
+	return &capturingBlobStore{objects: map[string][]byte{}, digests: map[string]string{}}
+}
+
+func (s *capturingBlobStore) Put(_ context.Context, key string, r io.Reader, expectedSHA256 string) (blob.ObjectMeta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.failPut != nil {
+		return blob.ObjectMeta{}, s.failPut
+	}
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return blob.ObjectMeta{}, err
+	}
+	sum := sha256.Sum256(raw)
+	digest := hex.EncodeToString(sum[:])
+	if expectedSHA256 != "" && expectedSHA256 != digest {
+		return blob.ObjectMeta{}, blob.ErrDigestMismatch
+	}
+	s.objects[key] = raw
+	s.digests[key] = digest
+	s.puts = append(s.puts, key)
+	return blob.ObjectMeta{Key: key, SHA256: digest, SizeBytes: int64(len(raw))}, nil
+}
+
+func (s *capturingBlobStore) Get(_ context.Context, key, _ string) (io.ReadCloser, blob.ObjectMeta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, ok := s.objects[key]
+	if !ok {
+		return nil, blob.ObjectMeta{}, blob.ErrNotFound
+	}
+	return io.NopCloser(strings.NewReader(string(raw))), blob.ObjectMeta{
+		Key: key, SHA256: s.digests[key], SizeBytes: int64(len(raw)),
+	}, nil
+}
+
+func (s *capturingBlobStore) Stat(_ context.Context, key string) (blob.ObjectMeta, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	raw, ok := s.objects[key]
+	if !ok {
+		return blob.ObjectMeta{}, blob.ErrNotFound
+	}
+	return blob.ObjectMeta{Key: key, SHA256: s.digests[key], SizeBytes: int64(len(raw))}, nil
+}
+
+func (s *capturingBlobStore) Delete(_ context.Context, key string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.objects, key)
+	return nil
+}
+
+func (s *capturingBlobStore) DeletePrefix(_ context.Context, prefix string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for key := range s.objects {
+		if strings.HasPrefix(key, prefix) {
+			delete(s.objects, key)
+		}
+	}
+	return nil
+}
+
+func (s *capturingBlobStore) putKeys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]string(nil), s.puts...)
+}
+
+func (s *capturingBlobStore) bytes(key string) []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]byte(nil), s.objects[key]...)
+}
+
+const bigWidgetHTML = "<html><body><h1>layout a</h1><p>presigned, zero-credential, no static key</p></body></html>"
+
+func TestReportNodeOutcomeOffloadsWidgetToBlobStore(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("widget is uploaded and cleared from persisted state", func(t *testing.T) {
+		runID := "run-widget-offload"
+		nodeAddr := "worker.widget"
+		store := newCapturingBlobStore()
+		rig := newTestRigWithStore(t, runID, nodeAddr, store)
+		epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+		outResp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+			RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
+			Outcome: runner.NodeOutcome{
+				Status: runner.StatusWaitingHuman,
+				DecisionRequest: &session.DecisionRequest{
+					Question:   "Which layout wins?",
+					Context:    "Two candidate layout mockups are attached as widget HTML documents.",
+					Category:   session.DecisionCategoryProductUX,
+					WidgetHTML: bigWidgetHTML,
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, outResp.DecisionCard)
+		card := outResp.DecisionCard
+
+		sum := sha256.Sum256([]byte(bigWidgetHTML))
+		wantSHA := hex.EncodeToString(sum[:])
+		wantKey := "runs/" + runID + "/decisions/" + card.CardID + "/widget.html"
+
+		assert.True(t, card.HasWidget)
+		assert.Equal(t, wantKey, card.WidgetBlobKey)
+		assert.Equal(t, wantSHA, card.WidgetSHA256)
+		assert.Empty(t, card.WidgetHTML, "the persisted card must never carry the widget bytes")
+		assert.Equal(t, []string{wantKey}, store.putKeys())
+
+		rc, meta, err := store.Get(ctx, wantKey, wantSHA)
+		require.NoError(t, err)
+		raw, err := io.ReadAll(rc)
+		require.NoError(t, err)
+		require.NoError(t, rc.Close())
+		assert.Equal(t, bigWidgetHTML, string(raw))
+		assert.Equal(t, wantSHA, meta.SHA256)
+
+		state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+		require.NoError(t, err)
+		require.Len(t, state.DecisionCards, 1)
+		persisted := state.DecisionCards[0]
+		assert.True(t, persisted.HasWidget)
+		assert.Equal(t, wantKey, persisted.WidgetBlobKey)
+		assert.Equal(t, wantSHA, persisted.WidgetSHA256)
+		assert.Empty(t, persisted.WidgetHTML)
+
+		// A fresh actor loading the same state manager must see identical fields (JSON round-trip).
+		reloaded, err := rig.newDaprModeActor().GetState(ctx, &node.GetNodeStateReq{})
+		require.NoError(t, err)
+		require.Len(t, reloaded.DecisionCards, 1)
+		assert.Equal(t, wantKey, reloaded.DecisionCards[0].WidgetBlobKey)
+		assert.Equal(t, wantSHA, reloaded.DecisionCards[0].WidgetSHA256)
+		assert.True(t, reloaded.DecisionCards[0].HasWidget)
+		assert.Empty(t, reloaded.DecisionCards[0].WidgetHTML)
+	})
+
+	t.Run("nil blob store keeps the inline widget as the documented fallback", func(t *testing.T) {
+		runID := "run-widget-inline"
+		nodeAddr := "worker.widget-inline"
+		rig := newTestRig(t, runID, nodeAddr)
+		epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+		outResp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+			RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
+			Outcome: runner.NodeOutcome{
+				Status: runner.StatusWaitingHuman,
+				DecisionRequest: &session.DecisionRequest{
+					Question:   "Which layout wins?",
+					Context:    "Two candidate layout mockups are attached as widget HTML documents.",
+					WidgetHTML: bigWidgetHTML,
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, outResp.DecisionCard)
+		assert.Equal(t, bigWidgetHTML, outResp.DecisionCard.WidgetHTML)
+		assert.Empty(t, outResp.DecisionCard.WidgetBlobKey)
+		assert.Empty(t, outResp.DecisionCard.WidgetSHA256)
+	})
+
+	t.Run("a failed upload never loses the decision", func(t *testing.T) {
+		runID := "run-widget-fail"
+		nodeAddr := "worker.widget-fail"
+		store := newCapturingBlobStore()
+		store.failPut = errors.New("bucket unavailable")
+		rig := newTestRigWithStore(t, runID, nodeAddr, store)
+		epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+		outResp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+			RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
+			Outcome: runner.NodeOutcome{
+				Status: runner.StatusWaitingHuman,
+				DecisionRequest: &session.DecisionRequest{
+					Question:   "Which layout wins?",
+					Context:    "Two candidate layout mockups are attached as widget HTML documents.",
+					WidgetHTML: bigWidgetHTML,
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, outResp.DecisionCard, "a blob failure must not drop the decision card")
+		assert.Equal(t, node.StatusWaitingHuman, outResp.Status)
+		assert.Equal(t, bigWidgetHTML, outResp.DecisionCard.WidgetHTML)
+		assert.False(t, outResp.DecisionCard.HasWidget)
+		assert.Empty(t, outResp.DecisionCard.WidgetBlobKey)
+
+		state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+		require.NoError(t, err)
+		assert.Contains(t, state.LastError, "widget upload failed")
+	})
+}
+
+const (
+	promptMarker      = "PROMPT_MARKER_SECRET_9f13"
+	systemMarker      = "SYSTEM_MARKER_SECRET_5a02"
+	qcMarker          = "QC_MARKER_SECRET_77bd"
+	sensitiveMarker   = "SENSITIVE_VAR_SECRET_3c41"
+	recentHumanMarker = "please keep the zero-credential isolation"
+)
+
+func TestDecisionContextSnapshotExcludesPromptSecrets(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-snapshot"
+	nodeAddr := "worker.snapshot"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	startReq := baseStartReq(runID, nodeAddr)
+	startReq.SystemPrompt = "system says " + systemMarker
+	startReq.Prompt = "prompt says " + promptMarker
+	startReq.QCPrompt = "qc says " + qcMarker
+	startReq.SensitiveVarValues = []string{sensitiveMarker}
+	startResp, err := rig.actor.StartOrResume(ctx, startReq)
+	require.NoError(t, err)
+	epoch := startResp.Epoch
+
+	workBranch := git.WorkBranchName(runID, nodeAddr)
+	cp, err := node.NewRemoteNodeControlPlane(rig.stub, epoch)
+	require.NoError(t, err)
+	require.NoError(t, cp.RegisterWorkBranch(ctx, epoch, "https://example.com/repo.git", workBranch, sha1))
+
+	longCompleted := []string{
+		strings.Repeat("a", 260),
+		"second completed item",
+		"third completed item",
+		"fourth completed item",
+		strings.Repeat("b", 260),
+	}
+	seq, err := rig.actor.BeginCheckpoint(ctx, &node.BeginCheckpointReq{
+		Epoch:      epoch,
+		Branch:     git.CheckpointBranchName(runID, nodeAddr, epoch),
+		InitialSHA: sha1,
+		Diary: session.DiaryInput{
+			Completed:    longCompleted,
+			TestEvidence: []string{strings.Repeat("t", 260), "second evidence", strings.Repeat("u", 260)},
+			NextSteps:    []string{"ask the operator"},
+		},
+	})
+	require.NoError(t, err)
+	_, err = rig.actor.CompleteCheckpoint(ctx, &node.CompleteCheckpointReq{Epoch: epoch, Seq: seq.Seq, FinalSHA: sha3})
+	require.NoError(t, err)
+
+	_, err = rig.actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{
+		Message: recentHumanMarker + " — " + strings.Repeat("z", 260),
+	})
+	require.NoError(t, err)
+
+	outResp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
+		Outcome: runner.NodeOutcome{
+			Status: runner.StatusWaitingHuman,
+			DecisionRequest: &session.DecisionRequest{
+				Question: "Which storage backend ships?",
+				Context:  "The migration needs one backend choice before the artifact upload path lands.",
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, outResp.DecisionCard)
+	card := outResp.DecisionCard
+	require.NotNil(t, card.Snapshot, "every decision card carries an objective context snapshot")
+
+	snapshot := card.Snapshot
+	assert.Equal(t, "worker", snapshot.NodeKind)
+	assert.Equal(t, workBranch, snapshot.WorkBranch)
+	assert.Equal(t, sha3, snapshot.CommitSHA, "the newest complete checkpoint FinalSHA wins")
+	assert.Equal(t, seq.Seq, snapshot.LastCheckpointSeq)
+	require.LessOrEqual(t, len(snapshot.Completed), 3)
+	assert.LessOrEqual(t, len(snapshot.TestEvidence), 2)
+	assert.Equal(t, []string{"third completed item", "fourth completed item", strings.Repeat("b", 200)},
+		snapshot.Completed, "only the newest three diary entries survive, byte-truncated")
+	for _, item := range append(slices.Clone(snapshot.Completed), snapshot.TestEvidence...) {
+		assert.LessOrEqual(t, len(item), 200, "snapshot entries are truncated to 200 bytes")
+	}
+	require.NotEmpty(t, snapshot.RecentHumanContext)
+	assert.Contains(t, snapshot.RecentHumanContext, recentHumanMarker)
+	assert.LessOrEqual(t, len(snapshot.RecentHumanContext), 200)
+
+	raw, err := json.Marshal(card)
+	require.NoError(t, err)
+	for _, marker := range []string{promptMarker, systemMarker, qcMarker, sensitiveMarker} {
+		assert.NotContains(t, string(raw), marker,
+			"snapshot provenance must never read prompts, QC prompts, or sensitive variable values")
+	}
+}
+
+func TestRaiseTrapDecisionSetsReleaseGateCategory(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-trap-category"
+	nodeAddr := "worker.trap-category"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	resp, err := rig.actor.RaiseTrapDecision(ctx, &node.RaiseTrapDecisionReq{
+		CardID:      "trap-card-release-gate",
+		Prompt:      "Ship this revision?",
+		Context:     "QC is green but the artifact has not been signed by a human yet.",
+		TrapType:    "human",
+		TrapName:    "release",
+		CommitSHA:   sha2,
+		TrapOptions: trapHumanOptions(),
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp.Card)
+	assert.Equal(t, session.DecisionCategoryReleaseGate, resp.Card.Category,
+		"a human trap is always a release gate, and only the host may declare it")
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Len(t, state.DecisionCards, 1)
+	assert.Equal(t, session.DecisionCategoryReleaseGate, state.DecisionCards[0].Category)
+	assert.Equal(t, epoch, state.CurrentEpoch)
+}
+
+// multiQuestionRequest builds the two-question card used by the validation matrix.
+func multiQuestionRequest() *session.DecisionRequest {
+	return &session.DecisionRequest{
+		Question: "Two decisions are needed before the migration can continue.",
+		Context:  "The migration touches both the storage backend and the cache invalidation guards.",
+		Category: session.DecisionCategorySchemaAPI,
+		Tags:     []string{"#Migration", "storage"},
+		Options:  []string{"proceed", "hold"},
+		OptionHints: map[string]string{
+			"proceed": "keeps the schedule",
+		},
+		Recommended:       "proceed",
+		RecommendedReason: "Both open questions are reversible.",
+		Questions: []session.DecisionQuestion{
+			{
+				ID:          "storage",
+				Question:    "Where do artifacts live?",
+				Options:     []string{"s3", "local"},
+				OptionHints: map[string]string{"s3": "zero-credential presigned URLs"},
+				MultiSelect: false,
+			},
+			{
+				ID:          "guards",
+				Question:    "Which guards do we enable?",
+				Options:     []string{"csp", "ticket", "origin-cluster"},
+				OptionHints: map[string]string{"ticket": "requires the fiddly handshake"},
+				MultiSelect: true,
+			},
+		},
+	}
+}
+
+func TestSubmitDecisionValidatesMultiQuestionAnswers(t *testing.T) {
+	ctx := context.Background()
+
+	raiseMultiQuestionNode := func(t *testing.T, runID, nodeAddr string) *testRig {
+		t.Helper()
+		rig := newTestRig(t, runID, nodeAddr)
+		epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+		outResp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+			RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
+			Outcome: runner.NodeOutcome{
+				Status:          runner.StatusWaitingHuman,
+				DecisionRequest: multiQuestionRequest(),
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, outResp.DecisionCard)
+		require.Len(t, outResp.DecisionCard.Questions, 2)
+		assert.Equal(t, []string{"migration", "storage"}, outResp.DecisionCard.Tags,
+			"the card carries normalized tags")
+		return rig
+	}
+
+	cardID := func(t *testing.T, rig *testRig) string {
+		t.Helper()
+		state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+		require.NoError(t, err)
+		require.NotEmpty(t, state.DecisionCards)
+		return state.DecisionCards[0].CardID
+	}
+
+	t.Run("unknown question id is rejected", func(t *testing.T) {
+		rig := raiseMultiQuestionNode(t, "run-mq-unknown", "worker.mq-unknown")
+		_, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+			CardID: cardID(t, rig),
+			Answers: map[string]node.DecisionAnswer{
+				"nope": {Text: "hello"},
+			},
+		})
+		require.ErrorIs(t, err, node.ErrInvalidDecision)
+		assert.Contains(t, err.Error(), "unknown question ID")
+		assert.Contains(t, err.Error(), "nope")
+	})
+
+	t.Run("oversized note is rejected", func(t *testing.T) {
+		rig := raiseMultiQuestionNode(t, "run-mq-note", "worker.mq-note")
+		_, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+			CardID: cardID(t, rig),
+			Answers: map[string]node.DecisionAnswer{
+				"storage": {SelectedOptions: []string{"s3"}, Text: strings.Repeat("n", 4097)},
+			},
+		})
+		require.ErrorIs(t, err, node.ErrInvalidDecision)
+		assert.Contains(t, err.Error(), "4096")
+	})
+
+	t.Run("undeclared selected option is rejected", func(t *testing.T) {
+		rig := raiseMultiQuestionNode(t, "run-mq-option", "worker.mq-option")
+		_, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+			CardID: cardID(t, rig),
+			Answers: map[string]node.DecisionAnswer{
+				"storage": {SelectedOptions: []string{"gcs"}},
+			},
+		})
+		require.ErrorIs(t, err, node.ErrInvalidDecision)
+		assert.Contains(t, err.Error(), "not declared for question")
+	})
+
+	t.Run("two selections on a single-select question are rejected", func(t *testing.T) {
+		rig := raiseMultiQuestionNode(t, "run-mq-single", "worker.mq-single")
+		_, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+			CardID: cardID(t, rig),
+			Answers: map[string]node.DecisionAnswer{
+				"storage": {SelectedOptions: []string{"s3", "local"}},
+			},
+		})
+		require.ErrorIs(t, err, node.ErrInvalidDecision)
+		assert.Contains(t, err.Error(), "single-select")
+	})
+
+	t.Run("all-empty answers are rejected", func(t *testing.T) {
+		rig := raiseMultiQuestionNode(t, "run-mq-empty", "worker.mq-empty")
+		_, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+			CardID: cardID(t, rig),
+			Answers: map[string]node.DecisionAnswer{
+				"storage": {Text: "   "},
+				"guards":  {},
+			},
+		})
+		require.ErrorIs(t, err, node.ErrInvalidDecision)
+		assert.Contains(t, err.Error(), "at least one answer")
+		assert.Contains(t, err.Error(), "storage")
+		assert.Contains(t, err.Error(), "guards")
+	})
+
+	t.Run("valid mixed answers wake the node with exactly one fenced block", func(t *testing.T) {
+		runID := "run-mq-valid"
+		nodeAddr := "worker.mq-valid"
+		rig := raiseMultiQuestionNode(t, runID, nodeAddr)
+		deckID := cardID(t, rig)
+
+		resp, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+			CardID: deckID,
+			Answers: map[string]node.DecisionAnswer{
+				"storage": {SelectedOptions: []string{"s3"}},
+				"guards":  {SelectedOptions: []string{"csp", "ticket"}, Text: "also keep no-referrer"},
+			},
+		})
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+		require.NotNil(t, resp.Card)
+		assert.Equal(t, node.DecisionStatusAnswered, resp.Card.Status)
+		require.Len(t, resp.Card.Answers, 2)
+		assert.Equal(t, []string{"s3"}, resp.Card.Answers["storage"].SelectedOptions)
+		assert.Equal(t, "also keep no-referrer", resp.Card.Answers["guards"].Text)
+
+		state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+		require.NoError(t, err)
+		var messages []string
+		for _, item := range state.PendingInterjections {
+			messages = append(messages, item.Message)
+		}
+		require.NotEmpty(t, messages, "the answered card must wake the node with a decision interjection")
+
+		fenced := strings.Join(messages, "\n")
+		assert.Equal(t, 1, strings.Count(fenced, "<human_decision_response card_id=\""+deckID+"\">"),
+			"multi-question answers must emit exactly one fence")
+		assert.Equal(t, 1, strings.Count(fenced, "</human_decision_response>"))
+		assert.NotContains(t, fenced, "Human decision (")
+		assert.NotContains(t, fenced, "Human response (")
+
+		storageIdx := strings.Index(fenced, "question_id: storage")
+		guardsIdx := strings.Index(fenced, "question_id: guards")
+		require.GreaterOrEqual(t, storageIdx, 0)
+		require.GreaterOrEqual(t, guardsIdx, 0)
+		assert.Less(t, storageIdx, guardsIdx, "answers keep the declared question order")
+		assert.Contains(t, fenced, "question: Where do artifacts live?")
+		assert.Contains(t, fenced, "answer: s3")
+		assert.Contains(t, fenced, "question: Which guards do we enable?")
+		assert.Contains(t, fenced, "answer: csp, ticket — also keep no-referrer")
+
+		// The answered card can never be raised or answered twice.
+		_, err = rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+			CardID:  deckID,
+			Answers: map[string]node.DecisionAnswer{"storage": {Text: "again"}},
+		})
+		require.ErrorIs(t, err, node.ErrInvalidDecision)
+	})
+}
+
+// QC-001: the legacy top-level answer text is the operator's free-form reply and carries the
+// declared 16 KiB quota, so an oversized answer must never be persisted or re-injected.
+func TestSubmitDecisionRejectsOversizedAnswerText(t *testing.T) {
+	ctx := context.Background()
+
+	raiseLegacyCard := func(t *testing.T, runID, nodeAddr string) (*testRig, string) {
+		t.Helper()
+		rig := newTestRig(t, runID, nodeAddr)
+		epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+		outResp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+			RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
+			Outcome: runner.NodeOutcome{
+				Status: runner.StatusWaitingHuman,
+				DecisionRequest: &session.DecisionRequest{
+					Question: "REST or gRPC?",
+					Context:  "Both transports pass the frozen contract tests today.",
+					Options:  []string{"REST", "gRPC"},
+				},
+			},
+		})
+		require.NoError(t, err)
+		require.NotNil(t, outResp.DecisionCard)
+		require.Empty(t, outResp.DecisionCard.Questions, "this exercises the legacy single-question path")
+		return rig, outResp.DecisionCard.CardID
+	}
+
+	t.Run("an answer of exactly the quota is accepted", func(t *testing.T) {
+		rig, cardID := raiseLegacyCard(t, "run-answer-limit-ok", "worker.answer-limit-ok")
+		atLimit := strings.Repeat("a", session.MaxDecisionAnswerTextBytes)
+		resp, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{CardID: cardID, AnswerText: atLimit})
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+		require.NotNil(t, resp.Card)
+		assert.Equal(t, atLimit, resp.Card.AnswerText)
+		assert.Equal(t, node.DecisionStatusAnswered, resp.Card.Status)
+	})
+
+	t.Run("one byte over the quota is rejected before anything is persisted", func(t *testing.T) {
+		rig, cardID := raiseLegacyCard(t, "run-answer-limit-over", "worker.answer-limit-over")
+		oversized := strings.Repeat("a", session.MaxDecisionAnswerTextBytes+1)
+		_, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{CardID: cardID, AnswerText: oversized})
+		require.ErrorIs(t, err, node.ErrInvalidDecision)
+		assert.Contains(t, err.Error(), "answer_text")
+		assert.Contains(t, err.Error(), strconv.Itoa(session.MaxDecisionAnswerTextBytes))
+
+		state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+		require.NoError(t, err)
+		require.Len(t, state.DecisionCards, 1)
+		assert.Equal(t, node.DecisionStatusPending, state.DecisionCards[0].Status,
+			"a rejected answer must leave the card pending")
+		assert.Empty(t, state.DecisionCards[0].AnswerText)
+		assert.Empty(t, state.PendingInterjections,
+			"a rejected answer must not be re-injected into the node diary")
+	})
+}
+
+// QC-002: blob writes are durable side effects, so a report that outcome handling is about to
+// reject must never reach the blob store.
+func TestReportNodeOutcomeSkipsWidgetUploadForRejectedReports(t *testing.T) {
+	ctx := context.Background()
+	widgetReq := func() *session.DecisionRequest {
+		return &session.DecisionRequest{
+			Question:   "Which layout wins?",
+			Context:    "Two candidate layout mockups are attached as widget HTML documents.",
+			WidgetHTML: bigWidgetHTML,
+		}
+	}
+
+	t.Run("an aborted report writes no blob", func(t *testing.T) {
+		runID := "run-widget-aborted"
+		nodeAddr := "worker.widget-aborted"
+		store := newCapturingBlobStore()
+		rig := newTestRigWithStore(t, runID, nodeAddr, store)
+		epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+		resp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+			RunID: runID, NodeAddr: nodeAddr, Epoch: epoch, Aborted: true,
+			Outcome: runner.NodeOutcome{
+				Status:          runner.StatusWaitingHuman,
+				DecisionRequest: widgetReq(),
+			},
+		})
+		require.NoError(t, err)
+		require.True(t, resp.IgnoredAborted)
+
+		assert.Empty(t, store.putKeys(), "an ignored abort must not leave an orphaned widget blob")
+		state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+		require.NoError(t, err)
+		assert.Empty(t, state.DecisionCards, "an ignored abort must not create a decision card")
+	})
+
+	t.Run("a stale-epoch report writes no blob", func(t *testing.T) {
+		runID := "run-widget-stale"
+		nodeAddr := "worker.widget-stale"
+		store := newCapturingBlobStore()
+		rig := newTestRigWithStore(t, runID, nodeAddr, store)
+		epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+		resp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+			RunID: runID, NodeAddr: nodeAddr, Epoch: epoch + 1,
+			Outcome: runner.NodeOutcome{
+				Status:          runner.StatusWaitingHuman,
+				DecisionRequest: widgetReq(),
+			},
+		})
+		require.NoError(t, err)
+		require.True(t, resp.StaleEpoch)
+
+		assert.Empty(t, store.putKeys(), "a fenced-out epoch must not leave an orphaned widget blob")
+		state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+		require.NoError(t, err)
+		assert.Empty(t, state.DecisionCards, "a stale-epoch report must not create a decision card")
+	})
+}

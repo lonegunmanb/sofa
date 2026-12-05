@@ -2589,18 +2589,8 @@ func scrubDecisionRequest(r *redact.Redactor, dr *session.DecisionRequest) *sess
 	if dr == nil || r == nil {
 		return dr
 	}
-	out := *dr
-	out.Question = r.Scrub(out.Question)
-	out.Context = r.Scrub(out.Context)
-	out.Recommended = r.Scrub(out.Recommended)
-	if len(out.Options) > 0 {
-		options := make([]string, len(out.Options))
-		for i, option := range out.Options {
-			options[i] = r.Scrub(option)
-		}
-		out.Options = options
-	}
-	return &out
+	scrubbed := dr.Scrub(r.Scrub)
+	return &scrubbed
 }
 
 func scrubResultJSON(r *redact.Redactor, raw json.RawMessage) json.RawMessage {

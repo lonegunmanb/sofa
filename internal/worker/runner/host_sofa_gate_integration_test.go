@@ -92,6 +92,7 @@ func TestWorkerRunnerHostAutomaticCheckpointsNeverCommitSofaIntegration(t *testi
 								} else {
 									invokeToolMustOK(t, cfg, session.ToolSofaRequestDecision, map[string]any{
 										"question": "Use SQLite or Postgres?",
+										"context":  "Both engines satisfy the workload; the choice decides the local test harness.",
 										"options":  []string{"sqlite", "postgres"},
 									})
 								}
