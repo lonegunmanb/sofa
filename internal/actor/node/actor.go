@@ -71,11 +71,15 @@ type persistedNodeState struct {
 	Outcome                      *runner.NodeOutcome              `json:"outcome,omitempty"`
 	LastError                    string                           `json:"last_error,omitempty"`
 	PendingEventAcks             []NodeEventNotification          `json:"pending_event_acks,omitempty"`
-	AfterSteps                   []AfterStepRecord                `json:"after_steps,omitempty"`
-	NextTimelineSeq              uint64                           `json:"next_timeline_seq,omitempty"`
-	Conversation                 []session.ConversationEntry      `json:"conversation,omitempty"`
-	PendingUnrepliedHumanCount   int                              `json:"pending_unreplied_human_count,omitempty"`
-	ReusedFrom                   *ReusedNodeOrigin                `json:"reused_from,omitempty"`
+	// PendingBranchRegs is the durable, FIFO branch-registration outbox of slice 108b. A row is
+	// appended and persisted inside the registration turn and only removed once the RunActor has
+	// accepted it, so a crash can never lose a branch the node already created.
+	PendingBranchRegs          []RegisterManagedBranchReq  `json:"pending_branch_regs,omitempty"`
+	AfterSteps                 []AfterStepRecord           `json:"after_steps,omitempty"`
+	NextTimelineSeq            uint64                      `json:"next_timeline_seq,omitempty"`
+	Conversation               []session.ConversationEntry `json:"conversation,omitempty"`
+	PendingUnrepliedHumanCount int                         `json:"pending_unreplied_human_count,omitempty"`
+	ReusedFrom                 *ReusedNodeOrigin           `json:"reused_from,omitempty"`
 	// PendingReleaseKeys keeps registry claim keys whose release kept failing, so a cancelled
 	// queued node is retried on the next sweep instead of silently holding capacity to TTL.
 	PendingReleaseKeys []string `json:"pending_release_keys,omitempty"`
@@ -156,6 +160,7 @@ func (s persistedNodeState) clone() persistedNodeState {
 	out.DecisionCards = cloneDecisionCards(s.DecisionCards)
 	out.Outcome = cloneNodeOutcome(s.Outcome)
 	out.PendingEventAcks = cloneNodeEventNotifications(s.PendingEventAcks)
+	out.PendingBranchRegs = slices.Clone(s.PendingBranchRegs)
 	out.ReusedFrom = cloneReusedNodeOrigin(s.ReusedFrom)
 	return out
 }
@@ -291,7 +296,7 @@ func (a *NodeActor) deliverPendingNodeEvents(ctx context.Context) {
 	if a.clientProvider != nil {
 		a.mu.Lock()
 		state, err := a.loadStateLocked(ctx)
-		hasPending := err == nil && len(state.PendingEventAcks) > 0
+		hasPending := err == nil && (!isNodeOutboxEmpty(&state))
 		a.mu.Unlock()
 		if hasPending {
 			a.ensureEventAckReminder(ctx, protocol.DefaultRelayWakeDelay)
@@ -322,26 +327,66 @@ func (a *NodeActor) publishPendingNodeEventsAsync(ctx context.Context) {
 		a.mu.Unlock()
 		return
 	}
-	if len(state.PendingEventAcks) == 0 {
+	if isNodeOutboxEmpty(&state) {
 		// Only a successful read of an actually empty outbox may retire the retry.
 		a.mu.Unlock()
 		a.unregisterEventAckReminder(ctx)
 		return
 	}
-	head := cloneNodeEventNotification(state.PendingEventAcks[0])
+	// Head of line: a branch registration must reach the RunActor before the node event that
+	// describes the state it produced, otherwise the event could be reduced against a ledger that
+	// does not know the branch yet.
+	var (
+		envelope protocol.OutboxEnvelope
+		built    bool
+	)
+	senderID := a.effectiveActorID()
+	if len(state.PendingBranchRegs) > 0 {
+		envelope, built = branchOutboxEnvelope(state.PendingBranchRegs[0], senderID, a.clock())
+	} else {
+		envelope, built = nodeEventOutboxEnvelope(cloneNodeEventNotification(state.PendingEventAcks[0]), senderID)
+	}
 	a.mu.Unlock()
-
-	a.ensureEventAckReminder(ctx, protocol.DefaultOutboxRetryPeriod)
-
-	payload, marshalErr := json.Marshal(head)
-	if marshalErr != nil {
+	if !built {
 		return
 	}
-	senderID := a.effectiveActorID()
+
+	a.ensureEventAckReminder(ctx, protocol.DefaultOutboxRetryPeriod)
+	_ = pub.PublishOutbox(ctx, envelope)
+}
+
+// branchOutboxEnvelope builds the RelayBus envelope of one durable branch registration.
+func branchOutboxEnvelope(req RegisterManagedBranchReq, senderID string, createdAt time.Time) (protocol.OutboxEnvelope, bool) {
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return protocol.OutboxEnvelope{}, false
+	}
+	if senderID == "" {
+		senderID, _ = EncodeNodeActorID(req.RunID, req.NodeAddr)
+	}
+	return protocol.OutboxEnvelope{
+		MessageID:       BranchOutboxMessageID(req),
+		Boundary:        protocol.BoundaryNodeToRun,
+		SenderActorType: ActorType,
+		SenderActorID:   senderID,
+		TargetActorType: "RunActor",
+		TargetActorID:   req.RunID,
+		TargetMethod:    "RegisterManagedBranch",
+		Payload:         payload,
+		CreatedAt:       createdAt,
+	}, true
+}
+
+// nodeEventOutboxEnvelope builds the RelayBus envelope of one durable node state event.
+func nodeEventOutboxEnvelope(head NodeEventNotification, senderID string) (protocol.OutboxEnvelope, bool) {
+	payload, err := json.Marshal(head)
+	if err != nil {
+		return protocol.OutboxEnvelope{}, false
+	}
 	if senderID == "" {
 		senderID, _ = EncodeNodeActorID(head.RunID, head.NodeAddr)
 	}
-	_ = pub.PublishOutbox(ctx, protocol.OutboxEnvelope{
+	return protocol.OutboxEnvelope{
 		MessageID:       NodeOutboxMessageID(head),
 		Boundary:        protocol.BoundaryNodeToRun,
 		SenderActorType: ActorType,
@@ -351,7 +396,7 @@ func (a *NodeActor) publishPendingNodeEventsAsync(ctx context.Context) {
 		TargetMethod:    "OnNodeEvent",
 		Payload:         payload,
 		CreatedAt:       head.OccurredAt,
-	})
+	}, true
 }
 
 func (a *NodeActor) flushPendingNodeEventAcks(ctx context.Context) {
@@ -362,21 +407,50 @@ func (a *NodeActor) flushPendingNodeEventAcks(ctx context.Context) {
 			a.mu.Unlock()
 			return
 		}
-		if len(state.PendingEventAcks) == 0 {
+		if isNodeOutboxEmpty(&state) {
 			a.mu.Unlock()
 			a.unregisterEventAckReminder(ctx)
 			return
 		}
-		event := cloneNodeEventNotification(state.PendingEventAcks[0])
+		var (
+			branchHead *RegisterManagedBranchReq
+			eventHead  NodeEventNotification
+		)
+		if len(state.PendingBranchRegs) > 0 {
+			req := state.PendingBranchRegs[0]
+			branchHead = &req
+		} else {
+			eventHead = cloneNodeEventNotification(state.PendingEventAcks[0])
+		}
 		notifier := a.runNotifier
 		a.mu.Unlock()
 		if notifier == nil {
 			return
 		}
 
+		var (
+			msgID     string
+			verdict   protocol.AckVerdict
+			delivered bool
+		)
 		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-		verdict := notifier.NotifyNodeEvent(stepCtx, event)
+		if branchHead != nil {
+			msgID = BranchOutboxMessageID(*branchHead)
+			// This flush only runs off-turn (reminder tick or a turn that is not holding the lock),
+			// so the historical notifier call is safe here even without a relay publisher.
+			delivered = notifier.RegisterManagedBranch(stepCtx, *branchHead) == nil
+		} else {
+			msgID = NodeOutboxMessageID(eventHead)
+			verdict = notifier.NotifyNodeEvent(stepCtx, eventHead)
+			delivered = true
+		}
 		cancel()
+		if branchHead != nil {
+			verdict = protocol.AckAccepted
+			if !delivered {
+				verdict = protocol.AckRetryableError
+			}
+		}
 		directive := protocol.LookupOutboxTransition(protocol.BoundaryNodeToRun, protocol.OutboxPendingAck, verdict)
 
 		a.mu.Lock()
@@ -387,12 +461,15 @@ func (a *NodeActor) flushPendingNodeEventAcks(ctx context.Context) {
 		}
 		changed := false
 		if directive.ClearOutboxItem {
-			changed = removePendingEventAckByID(&state, NodeOutboxMessageID(event))
+			changed = removePendingBranchRegByID(&state, msgID)
+			if !changed {
+				changed = removePendingEventAckByID(&state, msgID)
+			}
 		}
 		if changed {
 			_ = a.saveStateLocked(ctx, state)
 		}
-		empty := len(state.PendingEventAcks) == 0
+		empty := isNodeOutboxEmpty(&state)
 		a.mu.Unlock()
 
 		if empty {
@@ -426,18 +503,22 @@ func (a *NodeActor) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) (
 	}
 	if !directive.ClearOutboxItem {
 		// A retryable verdict keeps the row exactly where it is: the reminder owns the retry cadence.
-		empty := len(state.PendingEventAcks) == 0
+		empty := isNodeOutboxEmpty(&state)
 		a.mu.Unlock()
 		return &protocol.AckOutboxResp{Cleared: false, Empty: empty}, nil
 	}
-	changed := removePendingEventAckByID(&state, strings.TrimSpace(req.MessageID))
+	msgID := strings.TrimSpace(req.MessageID)
+	changed := removePendingBranchRegByID(&state, msgID)
+	if !changed {
+		changed = removePendingEventAckByID(&state, msgID)
+	}
 	if changed {
 		if err := a.saveStateLocked(ctx, state); err != nil {
 			a.mu.Unlock()
 			return nil, err
 		}
 	}
-	empty := len(state.PendingEventAcks) == 0
+	empty := isNodeOutboxEmpty(&state)
 	a.mu.Unlock()
 
 	if empty {
@@ -762,9 +843,10 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 	state.ManualPaused = true
 	if isTerminalStatus(state.Status) {
 		resp := &PauseNodeResp{
-			Paused: true,
-			Epoch:  state.CurrentEpoch,
-			Status: state.Status,
+			Paused:             true,
+			Epoch:              state.CurrentEpoch,
+			Status:             state.Status,
+			RegisteredBranches: collectRegisteredBranchesLocked(&state),
 		}
 		if err := a.saveStateLocked(ctx, state); err != nil {
 			a.mu.Unlock()
@@ -825,10 +907,11 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 		return nil, err
 	}
 	resp := &PauseNodeResp{
-		Paused:        true,
-		Epoch:         state.CurrentEpoch,
-		Status:        state.Status,
-		AbortedWorker: needAbort,
+		Paused:             true,
+		Epoch:              state.CurrentEpoch,
+		Status:             state.Status,
+		AbortedWorker:      needAbort,
+		RegisteredBranches: collectRegisteredBranchesLocked(&state),
 	}
 	dispatcher := a.workerDispatcher
 	slotMgr := a.slotManager
@@ -1732,6 +1815,7 @@ func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeS
 		Conversation:               slices.Clone(state.Conversation),
 		PendingUnrepliedHumanCount: state.PendingUnrepliedHumanCount,
 		ReusedFrom:                 cloneReusedNodeOrigin(state.ReusedFrom),
+		RegisteredBranches:         collectRegisteredBranchesLocked(&state),
 	}, nil
 }
 
@@ -1786,7 +1870,8 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if strings.TrimSpace(repoURL) == "" {
+	repoURL = strings.TrimSpace(repoURL)
+	if repoURL == "" {
 		return errorResp(errCodeInvalidInput, "repository url is required"), nil
 	}
 	cleanBranch, err := git.NormalizeBranchName(branch)
@@ -1795,6 +1880,10 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 	}
 	if !git.IsValidCommitSHA(baseSHA) {
 		return errorResp(errCodeInvalidBaseSHA, baseSHA), nil
+	}
+
+	if a.asyncBranchOutbox() {
+		return a.registerManagedBranchLocally(ctx, reqEpoch, repoURL, cleanBranch, baseSHA, kind)
 	}
 
 	a.mu.Lock()
@@ -1836,7 +1925,7 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 			RunID:    runID,
 			NodeAddr: nodeAddr,
 			Epoch:    reqEpoch,
-			RepoURL:  strings.TrimSpace(repoURL),
+			RepoURL:  repoURL,
 			Branch:   cleanBranch,
 			BaseSHA:  baseSHA,
 			Kind:     kind,
@@ -1855,8 +1944,119 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 		return staleEpochResp(state.CurrentEpoch), nil
 	}
 
+	if err := a.recordRegisteredBranchLocked(&state, repoURL, cleanBranch, baseSHA, kind, reqEpoch); err != nil {
+		return nil, err
+	}
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		return nil, err
+	}
+	return &EpochFencedResp{OK: true, CurrentEpoch: state.CurrentEpoch}, nil
+}
+
+// registerManagedBranchLocally is the slice-108b async mode: the registration is fenced, recorded and
+// queued inside this turn and only published afterwards, so the node never blocks on the RunActor.
+func (a *NodeActor) registerManagedBranchLocally(ctx context.Context, reqEpoch uint64, repoURL, cleanBranch, baseSHA string, kind git.BranchKind) (*EpochFencedResp, error) {
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	if resp := a.validateLocalManagedBranch(state, repoURL, cleanBranch, baseSHA, kind, reqEpoch); resp != nil {
+		a.mu.Unlock()
+		return resp, nil
+	}
+
+	branchMap := state.RegisteredWorkBranches
+	if kind == git.KindCheckpointBranch {
+		branchMap = state.RegisteredCheckpointBranches
+	}
+	if existing, ok := branchMap[branchRegistrationKey(repoURL, cleanBranch)]; ok {
+		if reqEpoch < existing.Epoch {
+			resp := staleEpochResp(state.CurrentEpoch)
+			a.mu.Unlock()
+			return resp, nil
+		}
+		if existing.Epoch == reqEpoch && existing.BaseSHA != baseSHA {
+			a.mu.Unlock()
+			return errorResp(errCodeConflict, fmt.Sprintf("branch %q already registered at epoch %d with base_sha %s (got %s)",
+				cleanBranch, reqEpoch, existing.BaseSHA, baseSHA)), nil
+		}
+	}
+
+	if err := a.recordRegisteredBranchLocked(&state, repoURL, cleanBranch, baseSHA, kind, reqEpoch); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	queueWasEmpty := len(state.PendingBranchRegs) == 0
+	appendPendingBranchReg(&state, RegisterManagedBranchReq{
+		RunID:    state.RunID,
+		NodeAddr: state.NodeAddr,
+		Epoch:    reqEpoch,
+		RepoURL:  repoURL,
+		Branch:   cleanBranch,
+		BaseSHA:  baseSHA,
+		Kind:     kind,
+	})
+	// The trailing node event carries the full branch snapshot, so refreshing it here is what lets
+	// the RunActor converge without a per-registration RPC.
+	stampRegisteredBranchSnapshot(&state)
+	currentEpoch := state.CurrentEpoch
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	a.mu.Unlock()
+
+	// Only a row that just became the head may be published: re-publishing an in-flight head would
+	// duplicate a delivery the ack path already owns.
+	if queueWasEmpty {
+		a.deliverPendingNodeEvents(ctx)
+	}
+	return &EpochFencedResp{OK: true, CurrentEpoch: currentEpoch}, nil
+}
+
+// asyncBranchOutbox reports whether branch registrations travel through the durable node outbox
+// instead of the historical inline RunActor RPC.
+func (a *NodeActor) asyncBranchOutbox() bool {
+	return a.relayPublisher != nil || a.clientProvider != nil
+}
+
+// validateLocalManagedBranch applies the epoch fence, the protected-source/base-SHA fencing and the
+// exact managed-branch ownership rule of the Run ledger inside the node's own turn. It returns nil
+// when the registration is legal.
+func (a *NodeActor) validateLocalManagedBranch(state persistedNodeState, repoURL, cleanBranch, baseSHA string, kind git.BranchKind, reqEpoch uint64) *EpochFencedResp {
+	if reqEpoch != state.CurrentEpoch {
+		return staleEpochResp(state.CurrentEpoch)
+	}
+	var expected string
+	switch kind {
+	case git.KindWorkBranch:
+		expected = git.WorkBranchName(state.RunID, state.NodeAddr)
+	case git.KindCheckpointBranch:
+		expected = git.CheckpointBranchName(state.RunID, state.NodeAddr, reqEpoch)
+	default:
+		return errorResp(errCodeInvalidInput, fmt.Sprintf("unsupported branch kind %q", kind))
+	}
+	// The protected-source / base-SHA verdict is decided first: a protected source branch can never
+	// carry a managed name, so classifying it as an ownership conflict would hide the real reason.
+	var sources []git.SourceRef
+	if state.Dispatch != nil {
+		sources = state.Dispatch.ProtectedSources
+	}
+	if err := git.NewLedger(sources...).Register(repoURL, cleanBranch, baseSHA, kind, state.NodeAddr, reqEpoch); err != nil {
+		return mapDomainErrToResp(err)
+	}
+	if cleanBranch != expected {
+		return errorResp(errCodeBranchOwnershipConflict, fmt.Sprintf("branch %q is not the managed branch %q of node %q",
+			cleanBranch, expected, state.NodeAddr))
+	}
+	return nil
+}
+
+func (a *NodeActor) recordRegisteredBranchLocked(state *persistedNodeState, repoURL, cleanBranch, baseSHA string, kind git.BranchKind, reqEpoch uint64) error {
 	entry := registeredBranchEntry{
-		RepoURL: strings.TrimSpace(repoURL),
+		RepoURL: repoURL,
 		Branch:  cleanBranch,
 		BaseSHA: baseSHA,
 		Epoch:   reqEpoch,
@@ -1865,17 +2065,14 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 		if state.RegisteredCheckpointBranches == nil {
 			state.RegisteredCheckpointBranches = make(map[string]registeredBranchEntry)
 		}
-		state.RegisteredCheckpointBranches[key] = entry
-	} else {
-		if state.RegisteredWorkBranches == nil {
-			state.RegisteredWorkBranches = make(map[string]registeredBranchEntry)
-		}
-		state.RegisteredWorkBranches[key] = entry
+		state.RegisteredCheckpointBranches[branchRegistrationKey(repoURL, cleanBranch)] = entry
+		return nil
 	}
-	if err := a.saveStateLocked(ctx, state); err != nil {
-		return nil, err
+	if state.RegisteredWorkBranches == nil {
+		state.RegisteredWorkBranches = make(map[string]registeredBranchEntry)
 	}
-	return &EpochFencedResp{OK: true, CurrentEpoch: state.CurrentEpoch}, nil
+	state.RegisteredWorkBranches[branchRegistrationKey(repoURL, cleanBranch)] = entry
+	return nil
 }
 
 // BeginCheckpoint verifies req.Epoch == CurrentEpoch, allocates a monotonic Seq, and persists a StatusPending record.
@@ -2833,6 +3030,9 @@ func mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string, req *StartOrR
 	}
 	if req.RequiredEnvKeys != nil {
 		out.RequiredEnvKeys = slices.Clone(req.RequiredEnvKeys)
+	}
+	if req.ProtectedSources != nil {
+		out.ProtectedSources = slices.Clone(req.ProtectedSources)
 	}
 	if req.TokenRef != nil {
 		out.TokenRef = cloneStrPtr(req.TokenRef)
@@ -4351,6 +4551,9 @@ func isTerminalNodeEventStatus(status NodeStatus) bool {
 // Plain status events keep the historical replace/merge rules among themselves only.
 func upsertPendingEventAck(state *persistedNodeState, event NodeEventNotification) {
 	event = cloneNodeEventNotification(event)
+	// Every queued node event carries the node's full branch snapshot: this is how the RunActor
+	// ledger converges without one upward RPC per registration (slice 108b).
+	event.RegisteredBranches = collectRegisteredBranchesLocked(state)
 
 	if event.TrapAnswer != nil {
 		cardID := strings.TrimSpace(event.TrapAnswer.CardID)
@@ -4451,6 +4654,83 @@ func removePendingEventAckByID(state *persistedNodeState, msgID string) bool {
 	return false
 }
 
+// appendPendingBranchReg queues one branch registration at the tail of the durable outbox. Rows are
+// deduplicated by BranchOutboxMessageID so a retried turn cannot duplicate a delivery.
+func appendPendingBranchReg(state *persistedNodeState, req RegisterManagedBranchReq) bool {
+	msgID := BranchOutboxMessageID(req)
+	for _, queued := range state.PendingBranchRegs {
+		if BranchOutboxMessageID(queued) == msgID {
+			return false
+		}
+	}
+	state.PendingBranchRegs = append(state.PendingBranchRegs, req)
+	return true
+}
+
+func removePendingBranchRegByID(state *persistedNodeState, msgID string) bool {
+	if msgID == "" {
+		return false
+	}
+	for i, req := range state.PendingBranchRegs {
+		if BranchOutboxMessageID(req) != msgID {
+			continue
+		}
+		state.PendingBranchRegs = append(state.PendingBranchRegs[:i], state.PendingBranchRegs[i+1:]...)
+		return true
+	}
+	return false
+}
+
+// isNodeOutboxEmpty reports whether both durable outbox queues are drained.
+func isNodeOutboxEmpty(state *persistedNodeState) bool {
+	return len(state.PendingBranchRegs) == 0 && len(state.PendingEventAcks) == 0
+}
+
+// collectRegisteredBranchesLocked returns the full branch snapshot the node has registered locally.
+// The snapshot is stable (sorted by repo URL, branch, then epoch) so the RunActor can merge it
+// monotonically and two consecutive snapshots never disagree on ordering.
+func collectRegisteredBranchesLocked(state *persistedNodeState) []git.BranchEntry {
+	total := len(state.RegisteredCheckpointBranches) + len(state.RegisteredWorkBranches)
+	if total == 0 {
+		return nil
+	}
+	out := make([]git.BranchEntry, 0, total)
+	appendEntries := func(entries map[string]registeredBranchEntry, kind git.BranchKind) {
+		for _, entry := range entries {
+			out = append(out, git.BranchEntry{
+				RepoURL:    entry.RepoURL,
+				Branch:     entry.Branch,
+				BaseSHA:    entry.BaseSHA,
+				Kind:       kind,
+				OwnerNode:  state.NodeAddr,
+				Epoch:      entry.Epoch,
+				Registered: true,
+			})
+		}
+	}
+	appendEntries(state.RegisteredCheckpointBranches, git.KindCheckpointBranch)
+	appendEntries(state.RegisteredWorkBranches, git.KindWorkBranch)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RepoURL != out[j].RepoURL {
+			return out[i].RepoURL < out[j].RepoURL
+		}
+		if out[i].Branch != out[j].Branch {
+			return out[i].Branch < out[j].Branch
+		}
+		return out[i].Epoch < out[j].Epoch
+	})
+	return out
+}
+
+// stampRegisteredBranchSnapshot refreshes the branch snapshot of every queued node event, so the
+// next delivered event already carries the branches the node registered since it was queued.
+func stampRegisteredBranchSnapshot(state *persistedNodeState) {
+	snapshot := collectRegisteredBranchesLocked(state)
+	for i := range state.PendingEventAcks {
+		state.PendingEventAcks[i].RegisteredBranches = slices.Clone(snapshot)
+	}
+}
+
 func cloneDispatchSpec(d *DispatchSpec) *DispatchSpec {
 	if d == nil {
 		return nil
@@ -4458,6 +4738,7 @@ func cloneDispatchSpec(d *DispatchSpec) *DispatchSpec {
 	cp := *d
 	cp.RunOverrides = maps.Clone(d.RunOverrides)
 	cp.RequiredEnvKeys = slices.Clone(d.RequiredEnvKeys)
+	cp.ProtectedSources = slices.Clone(d.ProtectedSources)
 	cp.SensitiveVarValues = slices.Clone(d.SensitiveVarValues)
 	cp.TokenRef = cloneStrPtr(d.TokenRef)
 	cp.SSHKeyRef = cloneStrPtr(d.SSHKeyRef)
