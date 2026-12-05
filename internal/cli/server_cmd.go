@@ -2,6 +2,7 @@ package cli
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -11,6 +12,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -21,6 +23,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
@@ -410,6 +413,17 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	}
 
 	adapter := &daprControlPlaneAdapter{provider: cpClientProvider}
+
+	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: lookupEnvFunc(opts)})
+	relayBus, taskDispatcher, probeDispatcher, err := newControlPlaneWiring(cpClientProvider, gitAdapter)
+	if err != nil {
+		return err
+	}
+	wiring := controlPlaneWiring{
+		relayPublisher:  relayBus,
+		taskDispatcher:  taskDispatcher,
+		probeDispatcher: probeDispatcher.dispatch,
+	}
 	wd, err := workerDaemonNew(daemon.Options{
 		AppID:                  "sofa-dev",
 		FixedAppID:             "sofa-dev",
@@ -472,10 +486,11 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		APIToken:         cfg.APIToken,
 		DevMode:          true,
 		AllowHostSandbox: cfg.AllowHostSandbox,
-		Backend:          server.NewDaprBackend(cpClientProvider),
+		Backend:          server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
+		RelayBus:         relayBus,
 		Workers:          adapter,
 		BlobStore:        blobStore,
-		BranchAnchorer:   git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: lookupEnvFunc(opts)}),
+		BranchAnchorer:   gitAdapter,
 		UIHandler:        resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch:          platform.Key(),
@@ -484,7 +499,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 			WatchdogCheckInterval: server.DefaultWatchdogCheckInterval,
 		},
 		RegisterInternal: func(svc common.Service) error {
-			registerControlPlaneActors(svc, cpClientProvider, blobStore, filepath.Join(absStateDir, "bundle-cache"), cfg.SchedulerAlg)
+			registerControlPlaneActors(svc, cpClientProvider, blobStore, filepath.Join(absStateDir, "bundle-cache"), cfg.SchedulerAlg, gitAdapter, wiring)
 			return wd.RegisterHandlers(svc)
 		},
 	})
@@ -564,17 +579,28 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 
 	<-ctx.Done()
 
-	shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer shutCancel()
 
+	// The explicit stages below own every stop, so the deferred fallbacks must stay inert.
 	cleanupWD = false
 	cleanupSrv = false
 	cleanupMgr = false
-	return errors.Join(
-		wd.Stop(shutCtx),
-		srv.Stop(shutCtx),
-		mgr.Stop(shutCtx),
-	)
+
+	var shutErrs []error
+	// Stage 1: close the public port first so no new request observes a half-torn control plane.
+	shutErrs = appendIfErr(shutErrs, srv.StopPublic(shutCtx))
+	// Stage 2: stop the co-located worker daemon (dev only) so no new node work starts.
+	shutErrs = appendIfErr(shutErrs, wd.Stop(shutCtx))
+	// Stage 3: drain detached work and the relay bus before the actor host goes away.
+	shutErrs = appendIfErr(shutErrs, taskDispatcher.Shutdown(shutCtx))
+	shutErrs = appendIfErr(shutErrs, probeDispatcher.Shutdown(shutCtx))
+	relayBus.Shutdown()
+	// Stage 4: stop the internal Dapr callback service and the HTTP control plane.
+	shutErrs = appendIfErr(shutErrs, srv.Stop(shutCtx))
+	// Stage 5: stop the embedded Dapr sidecar manager last.
+	shutErrs = appendIfErr(shutErrs, mgr.Stop(shutCtx))
+	return errors.Join(shutErrs...)
 }
 
 type distributedServerConfig struct {
@@ -625,7 +651,12 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	if err != nil {
 		return fmt.Errorf("connect external Dapr sidecar: %w", err)
 	}
-	defer daprClient.Close()
+	cleanupDapr := true
+	defer func() {
+		if cleanupDapr {
+			daprClient.Close()
+		}
+	}()
 
 	var cpClientRef atomic.Pointer[daprclient.Client]
 	cpClientRef.Store(&daprClient)
@@ -644,6 +675,17 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: runtimeBin})
 	platform := detectTargetPlatformBestEffort(ctx, eng)
 
+	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: lookupEnvFunc(opts)})
+	relayBus, taskDispatcher, probeDispatcher, err := newControlPlaneWiring(cpClientProvider, gitAdapter)
+	if err != nil {
+		return err
+	}
+	wiring := controlPlaneWiring{
+		relayPublisher:  relayBus,
+		taskDispatcher:  taskDispatcher,
+		probeDispatcher: probeDispatcher.dispatch,
+	}
+
 	srv, err := server.New(server.Config{
 		PublicAddr:       cfg.PublicAddr,
 		InternalAddr:     cfg.InternalAddr,
@@ -651,10 +693,11 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 		AppAPIToken:      cfg.AppAPIToken,
 		DevMode:          false,
 		AllowHostSandbox: cfg.AllowHostSandbox,
-		Backend:          server.NewDaprBackend(cpClientProvider),
+		Backend:          server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
+		RelayBus:         relayBus,
 		Workers:          &daprControlPlaneAdapter{provider: cpClientProvider},
 		BlobStore:        blobStore,
-		BranchAnchorer:   git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: lookupEnvFunc(opts)}),
+		BranchAnchorer:   gitAdapter,
 		UIHandler:        resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch:          platform.Key(),
@@ -663,7 +706,7 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 			WatchdogCheckInterval: server.DefaultWatchdogCheckInterval,
 		},
 		RegisterInternal: func(svc common.Service) error {
-			registerControlPlaneActors(svc, cpClientProvider, blobStore, bundleCacheRoot, cfg.SchedulerAlg)
+			registerControlPlaneActors(svc, cpClientProvider, blobStore, bundleCacheRoot, cfg.SchedulerAlg, gitAdapter, wiring)
 			return nil
 		},
 	})
@@ -674,7 +717,11 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	if err := srv.StartInternal(ctx); err != nil {
 		return fmt.Errorf("start internal server: %w", err)
 	}
+	cleanupSrv := true
 	defer func() {
+		if !cleanupSrv {
+			return
+		}
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer shutCancel()
 		_ = srv.Stop(shutCtx)
@@ -694,7 +741,72 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "sofa server listening on http://%s\n", srv.PublicAddr())
 
 	<-ctx.Done()
-	return nil
+
+	shutCtx, shutCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer shutCancel()
+
+	// The explicit stages below own every stop; the deferred fallbacks stay inert on clean exit.
+	cleanupSrv = false
+	cleanupDapr = false
+
+	var shutErrs []error
+	// Stage 1: stop accepting public traffic before tearing anything down.
+	shutErrs = appendIfErr(shutErrs, srv.StopPublic(shutCtx))
+	// Stage 2 is dev-only (worker daemon); in distributed mode workers have their own lifecycle.
+	// Stage 3: drain detached task/probe work and the relay bus while actors are still reachable.
+	shutErrs = appendIfErr(shutErrs, taskDispatcher.Shutdown(shutCtx))
+	shutErrs = appendIfErr(shutErrs, probeDispatcher.Shutdown(shutCtx))
+	relayBus.Shutdown()
+	// Stage 4: stop the internal Dapr callback service and the HTTP control plane.
+	shutErrs = appendIfErr(shutErrs, srv.Stop(shutCtx))
+	// Stage 5: close the external Dapr sidecar connection last, exactly once.
+	daprClient.Close()
+	return errors.Join(shutErrs...)
+}
+
+// appendIfErr keeps shutdown errors ordered while ignoring nil stages.
+func appendIfErr(errs []error, err error) []error {
+	if err != nil {
+		errs = append(errs, err)
+	}
+	return errs
+}
+
+// newControlPlaneWiring builds the relay bus and the two drainable dispatchers shared by every
+// control-plane actor. Both server modes inject the same instances so shutdown can drain them.
+func newControlPlaneWiring(
+	cpClientProvider func() daprclient.Client,
+	gitAdapter git.Adapter,
+) (*relay.DaprRelayBus, *drainableTaskDispatcher, *daprProbeDispatcher, error) {
+	relayBus, err := relay.NewDaprRelayBus(func() relay.EventPublisher {
+		if cpClientProvider == nil {
+			return nil
+		}
+		c := cpClientProvider()
+		if c == nil {
+			return nil
+		}
+		return c
+	}, &daprActorInvoker{provider: cpClientProvider})
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("create relay bus: %w", err)
+	}
+	taskDispatcher := newDrainableTaskDispatcher(run.NewDefaultTaskDispatcher(run.TaskDispatcherOptions{
+		GitAdapter:       gitAdapter,
+		ConfigManager:    run.NewDaprConfigManager(cpClientProvider),
+		ActionDispatcher: run.NewDaprWorkerActionDispatcher(cpClientProvider),
+		ProcessLister:    run.NewDaprProcessLister(cpClientProvider),
+		Callbacks:        &daprRunCallbackInvoker{provider: cpClientProvider},
+	}))
+	return relayBus, taskDispatcher, newDaprProbeDispatcher(cpClientProvider), nil
+}
+
+// controlPlaneWiring carries the async primitives every control-plane actor shares. A zero value
+// keeps the legacy synchronous behaviour, which is what an embedded deployment without Dapr uses.
+type controlPlaneWiring struct {
+	relayPublisher  relay.Publisher
+	taskDispatcher  run.TaskDispatcher
+	probeDispatcher func([]registry.ProbeTargetSnapshot)
 }
 
 func registerControlPlaneActors(
@@ -703,39 +815,48 @@ func registerControlPlaneActors(
 	blobStore blob.Store,
 	bundleCacheRoot string,
 	schedulerAlg string,
+	gitAdapter git.Adapter,
+	wiring controlPlaneWiring,
 ) {
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return actorcfg.NewConfigActor(cpClientProvider)
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return registry.NewProcessRegistryActor(registry.Options{
-			ClientProvider: cpClientProvider,
-			SchedulerAlg:   wontonsched.ScoringStrategy(schedulerAlg),
+			ClientProvider:  cpClientProvider,
+			SchedulerAlg:    wontonsched.ScoringStrategy(schedulerAlg),
+			RelayPublisher:  wiring.relayPublisher,
+			ProbeDispatcher: wiring.probeDispatcher,
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return node.NewNodeActor(node.Options{
 			ClientProvider: cpClientProvider,
 			BlobStore:      blobStore,
+			RelayPublisher: wiring.relayPublisher,
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return merge.NewMergeActor(merge.Options{
 			ClientProvider: cpClientProvider,
 			BlobStore:      blobStore,
+			RelayPublisher: wiring.relayPublisher,
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return run.NewOperatorActor(run.OperatorOptions{
 			ClientProvider: cpClientProvider,
+			RelayPublisher: wiring.relayPublisher,
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return run.NewRunActor(run.RunOptions{
 			ClientProvider:  cpClientProvider,
+			RelayPublisher:  wiring.relayPublisher,
 			BlobStore:       blobStore,
 			BundleCacheRoot: bundleCacheRoot,
-			GitAdapter:      git.NewCLIAdapter(git.CLIAdapterOptions{}),
+			GitAdapter:      gitAdapter,
+			TaskDispatcher:  wiring.taskDispatcher,
 		})
 	})
 }
@@ -889,4 +1010,300 @@ func (a *daprControlPlaneAdapter) ReportCandidateResult(ctx context.Context, rep
 	stub := merge.NewClientStub(report.MergeActorID, a.provider())
 	_, err := stub.ReportCandidateResult(ctx, &report)
 	return err
+}
+
+// *relay.DaprRelayBus already implements both relay handlers the server subscribes to.
+var _ server.RelaySubscriber = (*relay.DaprRelayBus)(nil)
+
+// daprActorInvoker routes relay outbox/wake turns to Dapr actors over the control-plane client.
+type daprActorInvoker struct {
+	provider func() daprclient.Client
+}
+
+func (i *daprActorInvoker) InvokeActor(ctx context.Context, actorType, actorID, method string, payload []byte) ([]byte, error) {
+	c, err := resolveDaprClient(i.provider, "invoke actor "+actorType+"/"+method)
+	if err != nil {
+		return nil, err
+	}
+	resp, err := c.InvokeActor(ctx, &daprclient.InvokeActorRequest{
+		ActorType: actorType,
+		ActorID:   actorID,
+		Method:    method,
+		Data:      payload,
+	})
+	if err != nil {
+		return nil, err
+	}
+	if resp == nil {
+		return nil, nil
+	}
+	return resp.Data, nil
+}
+
+// daprRunCallbackInvoker re-enters a RunActor with the outcome of a dispatched task.
+type daprRunCallbackInvoker struct {
+	provider func() daprclient.Client
+}
+
+func (i *daprRunCallbackInvoker) stub(runID string) (*run.RunClientStub, error) {
+	trimmed := strings.TrimSpace(runID)
+	if trimmed == "" {
+		return nil, errors.New("cli: run callback requires a run id")
+	}
+	c, err := resolveDaprClient(i.provider, "run callback for "+trimmed)
+	if err != nil {
+		return nil, err
+	}
+	return run.NewRunClientStub(trimmed, c), nil
+}
+
+func (i *daprRunCallbackInvoker) InvokeOnGitTaskResult(ctx context.Context, runID string, req *run.GitTaskResultReq) (*run.GitTaskResultResp, error) {
+	stub, err := i.stub(runID)
+	if err != nil {
+		return nil, err
+	}
+	if stub.OnGitTaskResult == nil {
+		return nil, errors.New("cli: OnGitTaskResult callback is not wired on the run stub")
+	}
+	return stub.OnGitTaskResult(ctx, req)
+}
+
+func (i *daprRunCallbackInvoker) InvokeOnAfterStepResult(ctx context.Context, runID string, req *run.AfterStepResultNotification) (*run.OnAfterStepResultResp, error) {
+	stub, err := i.stub(runID)
+	if err != nil {
+		return nil, err
+	}
+	if stub.OnAfterStepResult == nil {
+		return nil, errors.New("cli: OnAfterStepResult callback is not wired on the run stub")
+	}
+	return stub.OnAfterStepResult(ctx, req)
+}
+
+func (i *daprRunCallbackInvoker) InvokeOnTrapPollResult(ctx context.Context, runID string, req *run.TrapPollResultReq) (*run.TrapPollResultResp, error) {
+	stub, err := i.stub(runID)
+	if err != nil {
+		return nil, err
+	}
+	if stub.OnTrapPollResult == nil {
+		return nil, errors.New("cli: OnTrapPollResult callback is not wired on the run stub")
+	}
+	return stub.OnTrapPollResult(ctx, req)
+}
+
+// daprProbeDispatchTimeout bounds one detached SUSPECT-probe round.
+const daprProbeDispatchTimeout = 10 * time.Second
+
+// daprProbeDispatcher probes SUSPECT workers off-turn and reports the fenced outcomes back to the
+// registry actor. dispatch MUST return promptly: the registry calls it right after releasing its
+// mutex, so the pings always run on a detached goroutine.
+type daprProbeDispatcher struct {
+	provider func() daprclient.Client
+	timeout  time.Duration
+
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+}
+
+func newDaprProbeDispatcher(provider func() daprclient.Client) *daprProbeDispatcher {
+	return &daprProbeDispatcher{provider: provider, timeout: daprProbeDispatchTimeout}
+}
+
+func (d *daprProbeDispatcher) dispatch(snapshots []registry.ProbeTargetSnapshot) {
+	if d == nil || len(snapshots) == 0 {
+		return
+	}
+	pending := make([]registry.ProbeTargetSnapshot, len(snapshots))
+	copy(pending, snapshots)
+
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	d.wg.Add(1)
+	d.mu.Unlock()
+
+	go func() {
+		defer d.wg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), d.timeout)
+		defer cancel()
+		d.report(ctx, pending)
+	}()
+}
+
+func (d *daprProbeDispatcher) report(ctx context.Context, snapshots []registry.ProbeTargetSnapshot) {
+	c, err := resolveDaprClient(d.provider, "probe dispatch")
+	if err != nil {
+		return
+	}
+	results := make([]registry.ProbeResultItem, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		item := registry.ProbeResultItem{
+			ProcessID:           snapshot.ProcessID,
+			ProbeNonce:          snapshot.ProbeNonce,
+			SnapshotHeartbeated: snapshot.SnapshotHeartbeated,
+		}
+		if probeErr := probeProcess(ctx, c, snapshot); probeErr != nil {
+			item.Healthy = false
+			item.ErrorMessage = probeErr.Error()
+		} else {
+			item.Healthy = true
+		}
+		results = append(results, item)
+	}
+	body, marshalErr := json.Marshal(registry.ReportProbeResultsReq{Results: results})
+	if marshalErr != nil {
+		return
+	}
+	_, _ = c.InvokeActor(ctx, &daprclient.InvokeActorRequest{
+		ActorType: registry.ActorType,
+		ActorID:   registry.GlobalActorID,
+		Method:    "ReportProbeResults",
+		Data:      body,
+	})
+}
+
+func probeProcess(ctx context.Context, c daprclient.Client, snapshot registry.ProbeTargetSnapshot) error {
+	payload, err := json.Marshal(registry.PingRequest{ProcessID: snapshot.ProcessID})
+	if err != nil {
+		return err
+	}
+	raw, err := c.InvokeMethodWithContent(ctx, snapshot.AppID, "ping", "POST", &daprclient.DataContent{
+		ContentType: "application/json",
+		Data:        payload,
+	})
+	if err != nil {
+		return err
+	}
+	var resp registry.PingResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return fmt.Errorf("decode ping response from %s: %w", snapshot.AppID, err)
+	}
+	if !resp.OK || resp.ProcessID != snapshot.ProcessID {
+		return fmt.Errorf("ping mismatch from %s: ok=%v got_process_id=%q want=%q", snapshot.AppID, resp.OK, resp.ProcessID, snapshot.ProcessID)
+	}
+	return nil
+}
+
+// Shutdown fences new dispatches and waits for the in-flight probe rounds, bounded by ctx.
+func (d *daprProbeDispatcher) Shutdown(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	d.closed = true
+	d.mu.Unlock()
+
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := make(chan struct{})
+	go func() {
+		d.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// drainableTaskDispatcher fences new task dispatches once Shutdown starts and then waits for the
+// in-flight detached work, giving the process a bounded, lossless drain window.
+type drainableTaskDispatcher struct {
+	inner run.TaskDispatcher
+
+	mu     sync.RWMutex
+	closed bool
+}
+
+func newDrainableTaskDispatcher(inner run.TaskDispatcher) *drainableTaskDispatcher {
+	return &drainableTaskDispatcher{inner: inner}
+}
+
+func (d *drainableTaskDispatcher) DispatchGitOp(ctx context.Context, req run.GitTaskRequest) {
+	if d == nil || d.inner == nil {
+		return
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed {
+		return
+	}
+	d.inner.DispatchGitOp(ctx, req)
+}
+
+func (d *drainableTaskDispatcher) DispatchAfterStep(ctx context.Context, req run.AfterStepTaskRequest) {
+	if d == nil || d.inner == nil {
+		return
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed {
+		return
+	}
+	d.inner.DispatchAfterStep(ctx, req)
+}
+
+func (d *drainableTaskDispatcher) DispatchTrapPoll(ctx context.Context, req run.TrapPollTaskRequest) {
+	if d == nil || d.inner == nil {
+		return
+	}
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	if d.closed {
+		return
+	}
+	d.inner.DispatchTrapPoll(ctx, req)
+}
+
+// Shutdown stops accepting new dispatches, then waits for the inner dispatcher's work queue.
+func (d *drainableTaskDispatcher) Shutdown(ctx context.Context) error {
+	if d == nil {
+		return nil
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	d.closed = true
+	d.mu.Unlock()
+
+	waiter, ok := d.inner.(interface{ Wait() })
+	if !ok {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done := make(chan struct{})
+	go func() {
+		waiter.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func resolveDaprClient(provider func() daprclient.Client, purpose string) (daprclient.Client, error) {
+	if provider == nil {
+		return nil, fmt.Errorf("cli: dapr client provider is not configured for %s", purpose)
+	}
+	c := provider()
+	if c == nil {
+		return nil, fmt.Errorf("cli: dapr client is not connected for %s", purpose)
+	}
+	return c, nil
 }

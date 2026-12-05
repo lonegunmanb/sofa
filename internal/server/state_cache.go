@@ -1,0 +1,423 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lonegunmanb/sofa/internal/actor/config"
+	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/protocol"
+	"golang.org/x/sync/singleflight"
+)
+
+const (
+	defaultStateCacheActiveTTL   = 2 * time.Second
+	defaultStateCacheTerminalTTL = 30 * time.Second
+	defaultStateCacheMaxEntries  = 512
+)
+
+// StateCacheOptions configures the read-side run projection cache. The zero value selects the
+// production defaults, so callers can express "cache with no tuning" as StateCacheOptions{}.
+type StateCacheOptions struct {
+	// ActiveTTL bounds how long a non-terminal projection may be reused.
+	ActiveTTL time.Duration
+	// TerminalTTL bounds how long a SUCCEEDED/FAILED/DELETED projection may be reused.
+	TerminalTTL time.Duration
+	// MaxEntries bounds the number of cached runs; the earliest-expiring entry is evicted.
+	MaxEntries int
+	// Clock overrides the time source so tests can advance time deterministically.
+	Clock func() time.Time
+}
+
+// RunCacheInvalidator is implemented by backends that cache per-run projections. Handlers use it to
+// force a refresh after a write or when a cached snapshot is missing a just-materialised object.
+type RunCacheInvalidator interface {
+	InvalidateRun(runID string)
+}
+
+type cachedRunEntry struct {
+	resp      *run.GetRunStateResp
+	expiresAt time.Time
+}
+
+// CachingBackend decorates a Backend with a TTL- and generation-fenced cache for GetRunState.
+// Every other method delegates so the readable projection is the only cached object.
+type CachingBackend struct {
+	inner Backend
+	opts  StateCacheOptions
+
+	mu      sync.Mutex
+	entries map[string]cachedRunEntry
+	gens    map[string]uint64
+	sf      singleflight.Group
+}
+
+var _ Backend = (*CachingBackend)(nil)
+var _ RunCacheInvalidator = (*CachingBackend)(nil)
+
+// NewCachingBackend wraps inner with a run projection cache.
+func NewCachingBackend(inner Backend, opts StateCacheOptions) *CachingBackend {
+	if opts.ActiveTTL <= 0 {
+		opts.ActiveTTL = defaultStateCacheActiveTTL
+	}
+	if opts.TerminalTTL <= 0 {
+		opts.TerminalTTL = defaultStateCacheTerminalTTL
+	}
+	if opts.MaxEntries <= 0 {
+		opts.MaxEntries = defaultStateCacheMaxEntries
+	}
+	if opts.Clock == nil {
+		opts.Clock = func() time.Time { return time.Now().UTC() }
+	}
+	return &CachingBackend{
+		inner:   inner,
+		opts:    opts,
+		entries: make(map[string]cachedRunEntry),
+		gens:    make(map[string]uint64),
+	}
+}
+
+// InvalidateRun fences any in-flight populate for runID and drops its cached projection.
+func (c *CachingBackend) InvalidateRun(runID string) {
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return
+	}
+	c.mu.Lock()
+	c.gens[runID]++
+	delete(c.entries, runID)
+	c.mu.Unlock()
+	c.sf.Forget(runID)
+}
+
+func (c *CachingBackend) innerOrErr() (Backend, error) {
+	if c.inner == nil {
+		return nil, errors.New("server: caching backend has no inner backend")
+	}
+	return c.inner, nil
+}
+
+// GetRunState serves a cached projection when one is fresh, otherwise coalesces a single fetch.
+func (c *CachingBackend) GetRunState(ctx context.Context, runID string) (*run.GetRunStateResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	runID = strings.TrimSpace(runID)
+	if runID == "" {
+		return inner.GetRunState(ctx, runID)
+	}
+
+	now := c.opts.Clock()
+	c.mu.Lock()
+	entry, ok := c.entries[runID]
+	if ok {
+		if now.Before(entry.expiresAt) {
+			cached := entry.resp
+			c.mu.Unlock()
+			// Clone outside the lock so a large projection never blocks other readers.
+			return cloneRunState(cached)
+		}
+		delete(c.entries, runID)
+	}
+	c.mu.Unlock()
+
+	ch := c.sf.DoChan(runID, func() (any, error) {
+		return c.fetchAndStore(ctx, inner, runID)
+	})
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		resp, ok := res.Val.(*run.GetRunStateResp)
+		if !ok || resp == nil {
+			return nil, errors.New("server: run state cache returned an unexpected value")
+		}
+		return cloneRunState(resp)
+	}
+}
+
+// fetchAndStore performs the single shared fetch for runID and stores a deep-cloned projection
+// only when no invalidation happened while it was in flight.
+func (c *CachingBackend) fetchAndStore(ctx context.Context, inner Backend, runID string) (*run.GetRunStateResp, error) {
+	c.mu.Lock()
+	fetchGen := c.gens[runID]
+	c.mu.Unlock()
+
+	// The shared fetch must outlive the caller that happened to start it: cancelling one HTTP
+	// request must not cancel the projection every other waiter depends on.
+	fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
+	defer cancel()
+
+	resp, err := inner.GetRunState(fetchCtx, runID)
+	if err != nil || resp == nil {
+		// Errors and empty responses are never cached.
+		return resp, err
+	}
+
+	stored, cloneErr := cloneRunState(resp)
+	if cloneErr != nil {
+		return nil, cloneErr
+	}
+
+	ttl := c.opts.ActiveTTL
+	switch resp.Status {
+	case run.RunStatusSucceeded, run.RunStatusFailed, run.RunStatusDeleted:
+		ttl = c.opts.TerminalTTL
+	}
+
+	c.mu.Lock()
+	if c.gens[runID] != fetchGen {
+		// A write or PubSub invalidation landed mid-flight; this snapshot is already stale.
+		c.mu.Unlock()
+		return resp, nil
+	}
+	c.evictLocked(len(c.entries) >= c.opts.MaxEntries, runID)
+	c.entries[runID] = cachedRunEntry{resp: stored, expiresAt: c.opts.Clock().Add(ttl)}
+	c.mu.Unlock()
+
+	return resp, nil
+}
+
+// evictLocked drops the earliest-expiring entry so the cache never exceeds MaxEntries. When the
+// incoming run is already present the insert replaces it and needs no eviction.
+func (c *CachingBackend) evictLocked(full bool, incoming string) {
+	if !full {
+		return
+	}
+	if _, exists := c.entries[incoming]; exists {
+		return
+	}
+	victim := ""
+	var victimExpiry time.Time
+	for id, entry := range c.entries {
+		if victim == "" || entry.expiresAt.Before(victimExpiry) {
+			victim = id
+			victimExpiry = entry.expiresAt
+		}
+	}
+	if victim != "" {
+		delete(c.entries, victim)
+	}
+}
+
+// cloneRunState deep-clones a projection through JSON so callers can never mutate cached state.
+// Every field of run.GetRunStateResp and its nested types is JSON-tagged.
+func cloneRunState(resp *run.GetRunStateResp) (*run.GetRunStateResp, error) {
+	if resp == nil {
+		return nil, nil
+	}
+	raw, err := json.Marshal(resp)
+	if err != nil {
+		return nil, err
+	}
+	var out run.GetRunStateResp
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// ListRuns delegates to the inner backend.
+func (c *CachingBackend) ListRuns(ctx context.Context, req *run.ListRunsReq) (*run.ListRunsResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.ListRuns(ctx, req)
+}
+
+// StartRun delegates and invalidates both the requested and the materialised run ID.
+func (c *CachingBackend) StartRun(ctx context.Context, req *run.StartRunReq) (*run.StartRunResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	if req != nil {
+		// Fence before the call so a fetch racing the write cannot repopulate a stale snapshot.
+		defer c.InvalidateRun(req.RunID)
+	}
+	resp, err := inner.StartRun(ctx, req)
+	if resp != nil {
+		defer c.InvalidateRun(resp.RunID)
+	}
+	return resp, err
+}
+
+// PauseRun delegates and invalidates the run projection.
+func (c *CachingBackend) PauseRun(ctx context.Context, runID string, req *run.PauseRunReq) (*run.PauseRunResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	defer c.InvalidateRun(runID)
+	return inner.PauseRun(ctx, runID, req)
+}
+
+// ResumeRun delegates and invalidates the run projection.
+func (c *CachingBackend) ResumeRun(ctx context.Context, runID string) (*run.ResumeRunResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	defer c.InvalidateRun(runID)
+	return inner.ResumeRun(ctx, runID)
+}
+
+// DeleteRun delegates and invalidates the run projection.
+func (c *CachingBackend) DeleteRun(ctx context.Context, runID string) (*run.DeleteRunResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	defer c.InvalidateRun(runID)
+	return inner.DeleteRun(ctx, runID)
+}
+
+// RerunNode delegates and invalidates the run projection.
+func (c *CachingBackend) RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	defer c.InvalidateRun(runID)
+	return inner.RerunNode(ctx, runID, req)
+}
+
+// ListDecisions delegates to the inner backend.
+func (c *CachingBackend) ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.ListDecisions(ctx, runID, req)
+}
+
+// ListNodeTrapDecisions delegates to the inner backend.
+func (c *CachingBackend) ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr string) (*run.ListDecisionsResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.ListNodeTrapDecisions(ctx, runID, nodeAddr)
+}
+
+// GetNodeState delegates to the inner backend.
+func (c *CachingBackend) GetNodeState(ctx context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.GetNodeState(ctx, runID, nodeAddr)
+}
+
+// EnqueueInterjection delegates and invalidates the run projection.
+func (c *CachingBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	defer c.InvalidateRun(runID)
+	return inner.EnqueueInterjection(ctx, runID, nodeAddr, req)
+}
+
+// SubmitDecision delegates and invalidates the run projection.
+func (c *CachingBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	defer c.InvalidateRun(runID)
+	return inner.SubmitDecision(ctx, runID, nodeAddr, req)
+}
+
+// PreflightCheck delegates to the inner backend.
+func (c *CachingBackend) PreflightCheck(ctx context.Context, req *config.PreflightCheckReq) (*config.PreflightCheckResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.PreflightCheck(ctx, req)
+}
+
+// UpsertConfig delegates to the inner backend.
+func (c *CachingBackend) UpsertConfig(ctx context.Context, req *config.UpsertEntriesReq) (*config.UpsertEntriesResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.UpsertConfig(ctx, req)
+}
+
+// DeleteConfig delegates to the inner backend.
+func (c *CachingBackend) DeleteConfig(ctx context.Context, req *config.DeleteEntryReq) (*config.DeleteEntryResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.DeleteConfig(ctx, req)
+}
+
+// ListConfig delegates to the inner backend.
+func (c *CachingBackend) ListConfig(ctx context.Context, req *config.ListMetadataReq) (*config.ListMetadataResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.ListConfig(ctx, req)
+}
+
+// DeleteRunScope delegates and invalidates the run projection.
+func (c *CachingBackend) DeleteRunScope(ctx context.Context, runID string) (*config.DeleteRunScopeResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	defer c.InvalidateRun(runID)
+	return inner.DeleteRunScope(ctx, runID)
+}
+
+// ListVars delegates to the inner backend.
+func (c *CachingBackend) ListVars(ctx context.Context, req *config.ListVarsReq) (*config.ListVarsResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.ListVars(ctx, req)
+}
+
+// UpsertVars delegates to the inner backend.
+func (c *CachingBackend) UpsertVars(ctx context.Context, req *config.UpsertVarsReq) (*config.UpsertVarsResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.UpsertVars(ctx, req)
+}
+
+// DeleteVar delegates to the inner backend.
+func (c *CachingBackend) DeleteVar(ctx context.Context, req *config.DeleteVarReq) (*config.DeleteVarResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.DeleteVar(ctx, req)
+}
+
+// ResolveVarsForPlan delegates to the inner backend.
+func (c *CachingBackend) ResolveVarsForPlan(ctx context.Context, req *config.ResolveVarsForPlanReq) (*config.ResolveVarsForPlanResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	return inner.ResolveVarsForPlan(ctx, req)
+}
