@@ -270,11 +270,18 @@ func (s *Server) registerPubSubHandlers(svc common.Service) error {
 		{topic: protocol.TopicActorWake, route: "/pubsub/sofa-actor-wake", handler: s.cfg.RelayBus.HandleWakeEvent},
 	}
 	for _, sub := range relaySubs {
+		handler := sub.handler
+		// Relay envelopes are delivered off the publisher's turn: Dapr's in-memory pubsub is
+		// synchronous, so an inline actor invocation here would block the publishing actor — and a
+		// self-addressed wake could only ever time out.
 		if err := svc.AddTopicEventHandler(&common.Subscription{
 			PubsubName: daprhost.PubSubComponentName,
 			Topic:      sub.topic,
 			Route:      sub.route,
-		}, sub.handler); err != nil {
+		}, func(ctx context.Context, e *common.TopicEvent) (bool, error) {
+			s.enqueueRelay(handler, ctx, e)
+			return false, nil
+		}); err != nil {
 			return fmt.Errorf("server: subscribe relay topic %q: %w", sub.topic, err)
 		}
 	}

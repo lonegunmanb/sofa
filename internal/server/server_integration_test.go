@@ -1312,6 +1312,8 @@ output "merged_branch" {
 	var (
 		latMu     sync.Mutex
 		latencies []time.Duration
+		slowDiag  []string
+		pollReads atomic.Int64
 	)
 	stopPoll := make(chan struct{})
 	var pollWG sync.WaitGroup
@@ -1329,13 +1331,22 @@ output "merged_branch" {
 				}
 				start := time.Now()
 				resp, rErr := authGet("/api/v1/runs/" + runID)
+				status := ""
 				if rErr == nil {
-					_, _ = io.Copy(io.Discard, resp.Body)
+					var body struct {
+						Status string `json:"status"`
+					}
+					_ = json.NewDecoder(resp.Body).Decode(&body)
 					_ = resp.Body.Close()
+					status = body.Status
 				}
 				elapsed := time.Since(start)
+				pollReads.Add(1)
 				latMu.Lock()
 				latencies = append(latencies, elapsed)
+				if elapsed > 200*time.Millisecond {
+					slowDiag = append(slowDiag, fmt.Sprintf("%s status=%q err=%v at %s", elapsed, status, rErr, time.Now().Format("15:04:05.000")))
+				}
 				latMu.Unlock()
 				time.Sleep(20 * time.Millisecond)
 			}
@@ -1399,7 +1410,12 @@ output "merged_branch" {
 
 	latMu.Lock()
 	collected := append([]time.Duration(nil), latencies...)
+	diag := append([]string(nil), slowDiag...)
 	latMu.Unlock()
+	t.Logf("DIAG poll: reads=%d inner=%d slow=%d", pollReads.Load(), counting.getRunStateCalls.Load(), len(diag))
+	for _, d := range diag {
+		t.Logf("DIAG slow: %s", d)
+	}
 	require.NotEmpty(t, collected)
 	for _, d := range collected {
 		assert.Less(t, d, 200*time.Millisecond, "concurrent GET /api/v1/runs/{id} must stay under 200ms")

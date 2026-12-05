@@ -79,6 +79,10 @@ type Config struct {
 }
 
 // Server manages physically isolated public REST/WebSocket and internal Dapr callback listeners.
+// relayDispatchQueueCapacity bounds the async relay delivery backlog. Overflow falls back to an
+// inline delivery so an envelope is never dropped.
+const relayDispatchQueueCapacity = 1024
+
 type Server struct {
 	cfg           Config
 	hub           *WSHub
@@ -116,6 +120,23 @@ type Server struct {
 	planArchiveMu      sync.Mutex
 	planArchiveEntries map[string]planArchiveEntry
 	planArchiveOrder   []string
+
+	// relayQueue serialises relay envelope delivery off the publisher's actor turn. Dapr's
+	// in-memory pubsub delivers synchronously, so invoking the target actor inline from the
+	// subscription handler blocks the publisher, and a self-addressed wake can only time out.
+	relayOnce   sync.Once
+	relayMu     sync.Mutex
+	relayCancel context.CancelFunc
+	relayWG     sync.WaitGroup
+	relayQueue  chan relayJob
+}
+
+// relayJob is one relay envelope waiting to be handled out of the publisher's turn. ctx is detached
+// from the delivery request so the handler is not cancelled the moment Dapr has been acknowledged.
+type relayJob struct {
+	ctx     context.Context
+	event   *common.TopicEvent
+	handler func(context.Context, *common.TopicEvent) (bool, error)
 }
 
 // New validates security invariants and builds the dual-port Server without binding sockets yet.
@@ -146,6 +167,7 @@ func New(cfg Config) (*Server, error) {
 		hub:          NewWSHub(defaultWSClientBuffer),
 		ticketSigner: signer,
 		internalAddr: strings.TrimSpace(cfg.InternalAddr),
+		relayQueue:   make(chan relayJob, relayDispatchQueueCapacity),
 	}
 	s.appTokenValue.Store(cfg.AppAPIToken)
 
@@ -512,6 +534,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Lock()
 	if !s.started && !s.publicStarted && !s.internalStarted {
 		s.mu.Unlock()
+		s.stopRelay(ctx)
 		s.hub.Close()
 		return nil
 	}
@@ -527,6 +550,8 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.publicHTTP = nil
 	s.mu.Unlock()
 
+	// The relay worker must finish while the internal Dapr app is still serving actor invocations.
+	s.stopRelay(ctx)
 	s.hub.Close()
 
 	var errs []error
@@ -563,6 +588,78 @@ func (s *Server) Stop(ctx context.Context) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// enqueueRelay hands one relay envelope to the serial delivery worker so the publishing actor turn
+// never waits for the target actor. A saturated queue falls back to an inline delivery: correctness
+// (an envelope must reach its target) outranks latency under backpressure.
+func (s *Server) enqueueRelay(handler func(context.Context, *common.TopicEvent) (bool, error), ctx context.Context, event *common.TopicEvent) {
+	if handler == nil || event == nil {
+		return
+	}
+	s.relayOnce.Do(s.startRelayWorker)
+	job := relayJob{ctx: context.WithoutCancel(ctx), event: event, handler: handler}
+	select {
+	case s.relayQueue <- job:
+	default:
+		_, _ = job.handler(job.ctx, job.event)
+	}
+}
+
+func (s *Server) startRelayWorker() {
+	ctx, cancel := context.WithCancel(context.Background())
+	s.relayMu.Lock()
+	s.relayCancel = cancel
+	s.relayMu.Unlock()
+
+	s.relayWG.Add(1)
+	go func() {
+		defer s.relayWG.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				s.drainRelayQueue()
+				return
+			case job := <-s.relayQueue:
+				_, _ = job.handler(job.ctx, job.event)
+			}
+		}
+	}()
+}
+
+// drainRelayQueue delivers whatever was already accepted before shutdown. It never blocks on new
+// work: the worker is the only consumer and no producer can enqueue once Stop has been entered.
+func (s *Server) drainRelayQueue() {
+	for {
+		select {
+		case job := <-s.relayQueue:
+			_, _ = job.handler(job.ctx, job.event)
+		default:
+			return
+		}
+	}
+}
+
+// stopRelay stops accepting deliveries and waits for the in-flight one, bounded by ctx.
+func (s *Server) stopRelay(ctx context.Context) {
+	s.relayMu.Lock()
+	cancel := s.relayCancel
+	s.relayCancel = nil
+	s.relayMu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+
+	done := make(chan struct{})
+	go func() {
+		s.relayWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
 }
 
 func reserveLoopbackPort() (int, error) {
