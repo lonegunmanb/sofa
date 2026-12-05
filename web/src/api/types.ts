@@ -35,6 +35,41 @@ export interface TrapOption {
 export type DecisionCardStatus = 'PENDING' | 'ANSWERED' | 'INVALIDATED'
 export type ConfigScope = 'global' | 'namespace'
 
+/** Machine-triageable card domain (`session.DecisionCategory`). `release-gate` is host-only. */
+export type DecisionCategory =
+  | 'security'
+  | 'architecture'
+  | 'schema-api'
+  | 'env-compat'
+  | 'product-ux'
+  | 'release-gate'
+
+/** One question of a structured multi-question decision card (`session.DecisionQuestion`). */
+export interface DecisionQuestion {
+  id: string
+  question: string
+  options?: string[]
+  option_hints?: Record<string, string>
+  multi_select?: boolean
+}
+
+/** Operator answer for one question (`node.DecisionAnswer`). */
+export interface DecisionAnswer {
+  selected_options?: string[]
+  text?: string
+}
+
+/** Objective host-observed context attached to every card (`node.DecisionContextSnapshot`). */
+export interface DecisionContextSnapshot {
+  node_kind: string
+  work_branch?: string
+  commit_sha?: string
+  last_checkpoint_seq: number
+  completed?: string[]
+  test_evidence?: string[]
+  recent_human_context?: string
+}
+
 export interface RunSummary {
   run_id: string
   namespace: string
@@ -264,6 +299,30 @@ export interface DecisionCard {
   selected_option?: string
   answer_text?: string
   invalidated_reason?: string
+  /** 080a: machine-triageable domain. */
+  category?: DecisionCategory
+  /** 080a: normalized kebab-case labels. */
+  tags?: string[]
+  /** 080a: agent-provided rationale for `recommended`. */
+  recommended_reason?: string
+  /** 080a: per-option risk/impact subtitles keyed by option id. */
+  option_hints?: Record<string, string>
+  /** 080a: structured multi-question form. */
+  questions?: DecisionQuestion[]
+  /** 080a: structured answers keyed by question id. */
+  answers?: Record<string, DecisionAnswer>
+  /** 080b: the agent-authored concept widget is available. */
+  has_widget?: boolean
+  widget_blob_key?: string
+  widget_sha256?: string
+  /** In-memory fallback only; never injected through `v-html`. */
+  widget_html?: string
+  snapshot?: DecisionContextSnapshot
+  /** 080b server read model: run namespace / triage priority / downstream blast radius. */
+  namespace?: string
+  priority?: 'P0' | 'P1' | 'P2' | string
+  blocking_count?: number
+  blocking_nodes?: string[]
   created_at: string
   updated_at: string
   answered_at?: string
@@ -433,6 +492,8 @@ export interface RespondDecisionPayload {
   node_addr?: string
   selected_option?: string
   answer_text?: string
+  /** 080a structured answers keyed by question id. */
+  answers?: Record<string, DecisionAnswer>
 }
 
 /** UI-facing shape of a top-level HCL `variable` (`planner.VariableUIKind`). */

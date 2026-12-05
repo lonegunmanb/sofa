@@ -4,6 +4,7 @@ import type {
   ConfigScope,
   DecisionCard,
   DecisionCardStatus,
+  DecisionCategory,
   DivergeRunRequest,
   DivergeRunResponse,
   EnvEntry,
@@ -321,6 +322,12 @@ export async function mintPreviewUrl(runId: string, artifactId: string): Promise
 export async function listDecisions(params?: {
   run_id?: string
   status?: DecisionCardStatus | ''
+  namespace?: string
+  category?: DecisionCategory | ''
+  tag?: string
+  priority?: string
+  /** Strip `widget_html` from the list payload; the preview loads through a ticket instead. */
+  excludeWidgets?: boolean
 }): Promise<DecisionCard[]> {
   const q = new URLSearchParams()
   if (params?.run_id?.trim()) {
@@ -329,11 +336,78 @@ export async function listDecisions(params?: {
   if (params?.status) {
     q.set('status', params.status)
   }
+  if (params?.namespace?.trim()) {
+    q.set('namespace', params.namespace.trim())
+  }
+  if (params?.category) {
+    q.set('category', params.category)
+  }
+  if (params?.tag?.trim()) {
+    q.set('tag', params.tag.trim())
+  }
+  if (params?.priority?.trim()) {
+    q.set('priority', params.priority.trim())
+  }
+  if (params?.excludeWidgets) {
+    q.set('exclude_widgets', 'true')
+  }
   const qs = q.toString()
   const data = await apiJSON<{ decisions: DecisionCard[] }>(
     `/api/v1/decisions${qs ? `?${qs}` : ''}`
   )
   return data.decisions ?? []
+}
+
+/** Response of the short-lived decision-widget ticket mint (`080b`). */
+export interface DecisionWidgetTicket {
+  ticket: string
+  expires_at: string
+}
+
+/**
+ * O(1) single-card deep link. The `run`/`node` aliases are exactly what
+ * `handleGetDecision` accepts, and they let the server skip the full run sweep.
+ */
+export async function getDecision(
+  id: string,
+  opts: { runId?: string; nodeAddr?: string } = {}
+): Promise<DecisionCard> {
+  const q = new URLSearchParams()
+  if (opts.runId?.trim()) {
+    q.set('run', opts.runId.trim())
+  }
+  if (opts.nodeAddr?.trim()) {
+    q.set('node', opts.nodeAddr.trim())
+  }
+  const qs = q.toString()
+  return apiJSON<DecisionCard>(
+    `/api/v1/decisions/${encodeURIComponent(id)}${qs ? `?${qs}` : ''}`
+  )
+}
+
+/** Mint a ticket scoped to exactly `(run_id, card_id)` for the ticketed widget content route. */
+export async function mintDecisionWidgetTicket(
+  runId: string,
+  cardId: string,
+  nodeAddr?: string
+): Promise<DecisionWidgetTicket> {
+  const q = new URLSearchParams()
+  if (nodeAddr?.trim()) {
+    q.set('node_addr', nodeAddr.trim())
+  }
+  const qs = q.toString()
+  return apiJSON<DecisionWidgetTicket>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/decisions/${encodeURIComponent(cardId)}/widget-ticket${
+      qs ? `?${qs}` : ''
+    }`,
+    { method: 'POST' }
+  )
+}
+
+/** Relative content URL for the sandboxed iframe; never hard-codes a host. */
+export function buildDecisionWidgetUrl(runId: string, cardId: string, ticket?: string): string {
+  const base = `/api/v1/runs/${encodeURIComponent(runId)}/decisions/${encodeURIComponent(cardId)}/widget`
+  return ticket ? `${base}?ticket=${encodeURIComponent(ticket)}` : base
 }
 
 /**
