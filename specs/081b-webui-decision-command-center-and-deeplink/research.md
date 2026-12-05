@@ -84,3 +84,22 @@ removes the listener in `onUnmounted`. Tests stub a minimal `MediaQueryList` (`{
 | `v-if` per card in the cockpit | Destroys the component instance → half-typed draft lost, violating FR-081b-6/10. |
 | Server-side search on every keystroke | Adds latency behind an `exclude_widgets` fetch and a new API parameter; not needed for ≤ hundreds of cards. |
 | Fetch the whole queue for a pinned deep link | Violates the `O(1)` deep-link goal; a single `getDecision` with `run`+`node` is strictly cheaper. |
+
+## 8. Deliberate deviations from the blueprint text
+
+1. **Cockpit `:visible` gating.** The blueprint spells
+   `:visible="card.card_id === selectedCardId && mobilePane === 'detail'"`. `mobilePane` is a
+   *narrow-only* pane selector and stays `'list'` on desktop, so the literal expression keeps every
+   desktop widget dormant and contradicts required test §6.1 (“expand the widget on the focused
+   card”). Implemented instead as
+   `isCockpitActive(card) = !pinned && card_id === selected && cockpitVisible`, where
+   `cockpitVisible = !isNarrow || mobilePane === 'detail'` collapses to `true` on desktop. The
+   single-iframe cap is unchanged: exactly one slot is active at a time and `visible=false` destroys
+   081a's iframe.
+2. **Pane hiding uses `v-show` + conditional testid, not `v-if`.** Destroying the cockpit subtree when
+   returning to the narrow list pane would throw away half-typed drafts (FR-081b-6/10), so both panes
+   stay mounted and the `data-testid` (`decision-queue` / `decision-cockpit`) is only exposed while the
+   pane is on screen. Tests therefore still observe exactly one visible pane.
+3. **Tag chips drive the search box.** §5.1 declares no `tagFilter`, and §5.2 already makes `#tags`
+   searchable, so clicking a `#tag` chip writes the tag into `searchQuery` (click again to clear)
+   instead of introducing an eleventh piece of filter state.
