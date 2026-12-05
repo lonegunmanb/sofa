@@ -788,6 +788,49 @@ func (i *itRunCallbackInvoker) Errors() []string {
 
 // itProbeDispatcher proves the out-of-turn SUSPECT probe path is wired: it pings every snapshot and
 // reports the outcomes back through a direct ReportProbeResults actor invocation.
+// itMergeReporter forwards worker merge outcomes to the merge actor exactly as
+// cli.daprControlPlaneAdapter does in production. Without it the daemon silently drops the
+// outcome and the merge ticket stays IN_FLIGHT forever.
+type itMergeReporter struct {
+	provider func() daprclient.Client
+
+	mu      sync.Mutex
+	reports []daemon.MergeOutcomeReport
+	errs    []error
+}
+
+func (r *itMergeReporter) ReportCandidateResult(ctx context.Context, report daemon.MergeOutcomeReport) error {
+	client := r.provider()
+	if client == nil {
+		return fmt.Errorf("integration: dapr client unavailable for merge report")
+	}
+	stub := merge.NewClientStub(report.MergeActorID, client)
+	_, err := stub.ReportCandidateResult(ctx, &report)
+	r.mu.Lock()
+	r.reports = append(r.reports, report)
+	if err != nil {
+		r.errs = append(r.errs, err)
+	}
+	r.mu.Unlock()
+	return err
+}
+
+func (r *itMergeReporter) Reports() []daemon.MergeOutcomeReport {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]daemon.MergeOutcomeReport, len(r.reports))
+	copy(out, r.reports)
+	return out
+}
+
+func (r *itMergeReporter) Errors() []error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]error, len(r.errs))
+	copy(out, r.errs)
+	return out
+}
+
 type itProbeDispatcher struct {
 	provider func() daprclient.Client
 
@@ -974,11 +1017,19 @@ func (d *itDrainableDispatcher) Shutdown(ctx context.Context) error {
 type countingBackend struct {
 	server.Backend
 	getRunStateCalls atomic.Int64
+	slowLog          *testing.T
 }
 
 func (b *countingBackend) GetRunState(ctx context.Context, runID string) (*run.GetRunStateResp, error) {
 	b.getRunStateCalls.Add(1)
-	return b.Backend.GetRunState(ctx, runID)
+	start := time.Now()
+	resp, err := b.Backend.GetRunState(ctx, runID)
+	if b.slowLog != nil {
+		if d := time.Since(start); d > 150*time.Millisecond {
+			b.slowLog.Logf("DIAG inner GetRunState took %s (err=%v)", d, err)
+		}
+	}
+	return resp, err
 }
 
 // TestDaprServer_AsyncActorBusStreamingMergeZeroDeadlockAndFastReads drives a dynamic_worker +
@@ -1083,6 +1134,7 @@ output "merged_branch" {
 	drainable := &itDrainableDispatcher{inner: tasks}
 	probes := &itProbeDispatcher{provider: cpClientProvider}
 
+	mergeReporter := &itMergeReporter{provider: cpClientProvider}
 	var sliceSeq atomic.Int64
 	wd, err := daemon.New(daemon.Options{
 		ProcessID:         "proc-srv-async-it-1",
@@ -1095,6 +1147,7 @@ output "merged_branch" {
 		PubSub:            cpAdapter,
 		BlobStore:         blobStore,
 		NodeReporter:      cpAdapter,
+		MergeReporter:     mergeReporter,
 		HeartbeatInterval: 200 * time.Millisecond,
 		TempDir:           filepath.Join(rootDir, "worker-tmp"),
 		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
@@ -1149,7 +1202,7 @@ output "merged_branch" {
 	})
 	require.NoError(t, err)
 
-	counting := &countingBackend{Backend: server.NewDaprBackend(cpClientProvider)}
+	counting := &countingBackend{Backend: server.NewDaprBackend(cpClientProvider), slowLog: t}
 	caching := server.NewCachingBackend(counting, server.StateCacheOptions{})
 
 	cpInternalPort := reserveITPort(t)
@@ -1294,6 +1347,7 @@ output "merged_branch" {
 		deadline := time.Now().Add(4 * time.Minute)
 		lastStatus := ""
 		loggedErrs := 0
+		nextMergeDump := time.Now()
 		for {
 			resp, gErr := authGet("/api/v1/runs/" + runID)
 			if gErr == nil {
@@ -1311,6 +1365,16 @@ output "merged_branch" {
 			}
 			if runDetail.Status == run.RunStatusSucceeded {
 				break
+			}
+			if time.Now().After(nextMergeDump) {
+				nextMergeDump = time.Now().Add(5 * time.Second)
+				if mStub, mErr := merge.NewClientStubForTarget(bareDir, git.WorkBranchName(runID, "merge.integrate"), cpClientProvider()); mErr == nil {
+					if mState, gErr := mStub.GetState(ctx, &merge.GetMergeStateReq{}); gErr == nil && mState != nil {
+						t.Logf("merge state: target=%q latest=%q in_flight=%+v queue=%d history=%d", mState.TargetBranch, mState.LatestTargetSHA, mState.InFlight, len(mState.Queue), len(mState.History))
+					} else if gErr != nil {
+						t.Logf("merge state error: %v", gErr)
+					}
+				}
 			}
 			if errs := callbacks.Errors(); len(errs) > 0 && len(errs) != loggedErrs {
 				loggedErrs = len(errs)
