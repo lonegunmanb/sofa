@@ -88,6 +88,7 @@ func TestWorkerCommandStateDirOnlySkipsBlobStore(t *testing.T) {
 	cmd.SetErr(&bytes.Buffer{})
 	cmd.SetArgs([]string{
 		"worker",
+		"--disable-gpu",
 		"--state-dir", stateDir,
 		"--dapr-grpc-port", port,
 		"--listen", closedLoopbackAddr(t),
@@ -246,7 +247,7 @@ func TestWorkerExportsResolvedDaprEnvWhileRunning(t *testing.T) {
 		})})
 		cmd.SetOut(out)
 		cmd.SetErr(errBuf)
-		cmd.SetArgs([]string{"worker", "--listen", listenAddr})
+		cmd.SetArgs([]string{"worker", "--disable-gpu", "--listen", listenAddr})
 		errCh <- cmd.ExecuteContext(ctx)
 	}()
 	defer cancel()
@@ -291,7 +292,7 @@ func TestWorkerBlankTokenPreservesAmbientDaprEnv(t *testing.T) {
 		})})
 		cmd.SetOut(out)
 		cmd.SetErr(errBuf)
-		cmd.SetArgs([]string{"worker", "--listen", listenAddr})
+		cmd.SetArgs([]string{"worker", "--disable-gpu", "--listen", listenAddr})
 		errCh <- cmd.ExecuteContext(ctx)
 	}()
 	defer cancel()
@@ -323,7 +324,7 @@ func TestWorkerRestoresDaprEnvAfterConnectionError(t *testing.T) {
 	})})
 	cmd.SetOut(&bytes.Buffer{})
 	cmd.SetErr(&bytes.Buffer{})
-	cmd.SetArgs([]string{"worker", "--listen", closedLoopbackAddr(t)})
+	cmd.SetArgs([]string{"worker", "--disable-gpu", "--listen", closedLoopbackAddr(t)})
 
 	err := cmd.ExecuteContext(context.Background())
 	require.Error(t, err)
@@ -445,6 +446,7 @@ func TestWorkerAcceptsCapacityAndMetaFlags(t *testing.T) {
 	t.Parallel()
 	const total = uint64(16 << 30)
 	resolved, err := resolveHostCapacity(context.Background(), hostCapacityFlags{
+		DisableGPU: true,
 		MemoryReserve: "0",
 		CPUReserve:    "0",
 		Meta:          []string{"pool=gpu-ci"},
@@ -520,6 +522,7 @@ func TestWorkerRegistrationCarriesCapacityAndLabels(t *testing.T) {
 		HostReader: reader,
 	},
 		"worker",
+		"--disable-gpu",
 		"--dapr-grpc-port", port,
 		"--state-dir", t.TempDir(),
 		"--memory-reserve", "2g",
