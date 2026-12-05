@@ -205,7 +205,7 @@ describe('RunDetailView live WebSocket DAG & incremental log stream', () => {
     // Send human interjection with wait_for_confirmation=true
     const textarea = wrapper.find('textarea')
     await textarea.setValue('focus on edge cases')
-    const waitCheckbox = wrapper.find('[data-testid="wait-for-confirmation"]')
+    const waitCheckbox = wrapper.find('[data-testid="inline-wait-for-confirmation"]')
     await waitCheckbox.setValue(true)
     await wrapper.find('form.interject-form').trigger('submit')
     await flushPromises()

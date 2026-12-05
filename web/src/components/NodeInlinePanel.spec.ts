@@ -951,3 +951,143 @@ describe('NodeInlinePanel artifact previews', () => {
     wrapper.unmount()
   })
 })
+
+describe('NodeInlinePanel layout contract (issue #17)', () => {
+  it('makes each tab body the only vertical scroller inside the panel', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-panel-diary"]').classes()).toContain('custom-scroll')
+    expect(wrapper.find('[data-testid="inline-panel-actions"]').classes()).toContain(
+      'custom-scroll'
+    )
+    expect(wrapper.find('[data-testid="inline-panel-logs"]').classes()).toContain(
+      'inline-panel-logs-body'
+    )
+    wrapper.unmount()
+  })
+
+  it('keeps every tab mounted (v-show) and the interject form always in the DOM', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const actions = wrapper.find('[data-testid="inline-panel-actions"]')
+    expect(actions.exists()).toBe(true)
+    const form = wrapper.find('form.interject-form')
+    expect(form.exists()).toBe(true)
+    expect(actions.element.contains(form.element)).toBe(true)
+
+    await wrapper.find('[data-testid="inline-tab-logs"]').trigger('click')
+    await nextTick()
+    // Switching tabs must not unmount the form or its confirmation switch.
+    expect(wrapper.find('[data-testid="inline-wait-for-confirmation"]').exists()).toBe(true)
+    expect(wrapper.find('form.interject-form').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('renders the decision_response answer together with its annotation', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        conversation: [
+          conversationEntry({
+            id: 'response-1',
+            timeline_seq: 1,
+            kind: 'decision_response',
+            card_id: 'dec-1',
+            selected_option: 'rework',
+            text: 'needs another test'
+          })
+        ]
+      })
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const bubble = wrapper.find('[data-testid="inline-conversation-decision-response"]')
+    expect(bubble.exists()).toBe(true)
+    expect(bubble.text()).toContain('rework')
+    expect(bubble.text()).toContain('needs another test')
+    wrapper.unmount()
+  })
+
+  it('never drops the annotation when it repeats the selected option', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        conversation: [
+          conversationEntry({
+            id: 'response-2',
+            timeline_seq: 1,
+            kind: 'decision_response',
+            card_id: 'dec-1',
+            selected_option: 'approve',
+            text: 'approve'
+          })
+        ]
+      })
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const bubble = wrapper.find('[data-testid="inline-conversation-decision-response"]')
+    expect(bubble.text()).toContain('approve')
+    expect(bubble.text()).not.toContain('approve — approve')
+    wrapper.unmount()
+  })
+
+  it('re-reads the board projection on refreshSeq without re-fetching logs', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(apiMocks.getNode).toHaveBeenCalledTimes(1)
+    expect(apiMocks.apiRequest).toHaveBeenCalledTimes(1)
+
+    vi.useFakeTimers()
+    try {
+      await wrapper.setProps({ refreshSeq: 1 })
+      await vi.advanceTimersByTimeAsync(200)
+    } finally {
+      vi.useRealTimers()
+    }
+    await flushPromises()
+
+    expect(apiMocks.getNode).toHaveBeenCalledTimes(2)
+    expect(apiMocks.getNode).toHaveBeenLastCalledWith('run-1', 'worker.a', {
+      projection: 'board'
+    })
+    expect(apiMocks.apiRequest).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('scrolls the board stream to the bottom on refreshSeq only when already pinned', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.find('[data-testid="inline-tab-actions"]').trigger('click')
+
+    const stream = wrapper.find('[data-testid="inline-board-stream"]').element as HTMLElement
+    Object.defineProperty(stream, 'scrollHeight', { value: 1000, configurable: true })
+    Object.defineProperty(stream, 'clientHeight', { value: 200, configurable: true })
+
+    stream.scrollTop = 800
+    vi.useFakeTimers()
+    try {
+      await wrapper.setProps({ refreshSeq: 1 })
+      await vi.advanceTimersByTimeAsync(200)
+    } finally {
+      vi.useRealTimers()
+    }
+    await flushPromises()
+    expect(stream.scrollTop).toBeGreaterThanOrEqual(800)
+
+    // A reader who scrolled up must never be yanked back to the tail.
+    stream.scrollTop = 100
+    vi.useFakeTimers()
+    try {
+      await wrapper.setProps({ refreshSeq: 2 })
+      await vi.advanceTimersByTimeAsync(200)
+    } finally {
+      vi.useRealTimers()
+    }
+    await flushPromises()
+    expect(stream.scrollTop).toBe(100)
+    wrapper.unmount()
+  })
+})

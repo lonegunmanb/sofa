@@ -40,8 +40,13 @@ const props = withDefaults(
      */
     liveLogsRevision?: number
     active?: boolean
+    /**
+     * Monotonic refresh request from the run stream. A bump re-reads the board projection only (the
+     * log tail has its own live channel) and restores the pinned scroll position.
+     */
+    refreshSeq?: number
   }>(),
-  { liveLogs: () => [], liveLogsRevision: 0, active: true }
+  { liveLogs: () => [], liveLogsRevision: 0, active: true, refreshSeq: 0 }
 )
 
 const emit = defineEmits<{
@@ -65,10 +70,13 @@ const provenance = computed(() => {
 
 const TAIL_LINES = 500
 const BOARD_REFRESH_DEBOUNCE_MS = 150
+/** Distance from the tail that still counts as "following the board". */
+const BOARD_PIN_THRESHOLD_PX = 32
 
 type Tab = 'logs' | 'diary' | 'actions'
 
 const activeTab = ref<Tab>('logs')
+const boardStreamEl = ref<HTMLElement | null>(null)
 const detail = shallowRef<NodeDetailResponse | null>(null)
 // Published rows are a stable array mutated in place: only the changed tail identity is written, so
 // a live frame never re-copies retained history. `shallowReactive` makes those index writes visible
@@ -236,7 +244,8 @@ async function loadLogs(tail: boolean) {
     const raw = await resp.text()
     if (unmounted || gen !== logGen) return
     // A full archive is complete by definition, so it never keeps the tail truncation banner.
-    logsTruncated.value = tail && resp.headers.get('X-Sofa-Logs-Truncated') === 'true'
+    logsTruncated.value =
+      tail && resp.headers?.get('X-Sofa-Logs-Truncated') === 'true'
     archiveMode = !tail
     accumulator = createLogStreamAccumulator(tail ? {} : { maxLines: 0 })
     resetPublished()
@@ -281,11 +290,27 @@ async function loadDetail(opts: { projection?: 'board' } = {}) {
 // full 150 ms after the last event instead of once per event.
 function scheduleBoardRefresh() {
   if (boardRefreshTimer !== null) clearTimeout(boardRefreshTimer)
+  const keepPinned = isBoardStreamPinned()
   boardRefreshTimer = setTimeout(() => {
     boardRefreshTimer = null
     if (unmounted) return
-    void loadDetail({ projection: 'board' })
+    void loadDetail({ projection: 'board' }).finally(() => {
+      if (keepPinned && !unmounted) scrollBoardToBottom()
+    })
   }, BOARD_REFRESH_DEBOUNCE_MS)
+}
+
+/** True when the operator is reading the live tail rather than scrolling back through history. */
+function isBoardStreamPinned(): boolean {
+  const el = boardStreamEl.value
+  if (!el) return false
+  return el.scrollHeight - el.scrollTop - el.clientHeight <= BOARD_PIN_THRESHOLD_PX
+}
+
+function scrollBoardToBottom() {
+  const el = boardStreamEl.value
+  if (!el) return
+  el.scrollTop = el.scrollHeight
 }
 
 function cancelBoardRefresh() {
@@ -340,6 +365,20 @@ const liveSignature = computed(() => {
 watch(liveSignature, () => {
   ingestLive()
 })
+
+watch(
+  () => props.refreshSeq,
+  () => {
+    scheduleBoardRefresh()
+  }
+)
+
+/** Manual refresh: re-read the board and the log tail once, cancelling any armed debounce. */
+function refreshNow() {
+  cancelBoardRefresh()
+  void loadDetail()
+  void loadLogs(true)
+}
 
 watch(
   () => [props.runId, props.nodeAddr],
@@ -452,7 +491,12 @@ function bubbleMeta(entry: ConversationEntry): string {
 }
 
 function bubbleText(entry: ConversationEntry): string | undefined {
-  if (entry.kind === 'decision_response') return entry.selected_option || entry.text
+  if (entry.kind === 'decision_response') {
+    const option = (entry.selected_option ?? '').trim()
+    const note = (entry.text ?? '').trim()
+    if (option && note && note !== option) return `${option} — ${note}`
+    return option || note || undefined
+  }
   return entry.text
 }
 
@@ -559,6 +603,16 @@ async function copyWorkBranch() {
       >
         Actions
       </button>
+      <button
+        type="button"
+        class="inline-refresh"
+        data-testid="inline-refresh"
+        title="Refresh node detail"
+        :disabled="loadingLogs || loadingDetail"
+        @click="refreshNow"
+      >
+        Refresh
+      </button>
     </div>
 
     <div v-if="provenance" class="inline-provenance">
@@ -588,7 +642,11 @@ async function copyWorkBranch() {
 
     <p v-if="detailError" class="error-text" data-testid="inline-detail-error">{{ detailError }}</p>
 
-    <section v-show="activeTab === 'logs'" class="inline-panel-body" data-testid="inline-panel-logs">
+    <section
+      v-show="activeTab === 'logs'"
+      class="inline-panel-body inline-panel-logs-body"
+      data-testid="inline-panel-logs"
+    >
       <div class="logs-toolbar">
         <span class="muted mono">{{ nodeAddr }}</span>
         <button
@@ -614,7 +672,7 @@ async function copyWorkBranch() {
 
     <section
       v-show="activeTab === 'diary'"
-      class="inline-panel-body"
+      class="inline-panel-body custom-scroll"
       data-testid="inline-panel-diary"
     >
       <div class="branch-row">
@@ -691,7 +749,7 @@ async function copyWorkBranch() {
 
     <section
       v-show="activeTab === 'actions'"
-      class="inline-panel-body"
+      class="inline-panel-body custom-scroll"
       data-testid="inline-panel-actions"
     >
       <div class="inline-actions-bar">
@@ -704,7 +762,11 @@ async function copyWorkBranch() {
           Diverge from this node
         </button>
       </div>
-      <div class="conversation-stream">
+      <div
+        ref="boardStreamEl"
+        class="conversation-stream"
+        data-testid="inline-board-stream"
+      >
         <p v-if="!streamRows.length" class="muted">No conversation yet.</p>
         <template v-for="row in streamRows" :key="row.entry.id">
           <div v-if="row.card" class="bubble decision">
@@ -796,22 +858,6 @@ async function copyWorkBranch() {
         </div>
       </details>
 
-      <form class="rerun-form" @submit.prevent="submitRerun">
-        <label class="field">
-          <span>Rerun reason (required)</span>
-          <input v-model="rerunReason" type="text" data-testid="inline-rerun-reason" />
-        </label>
-        <label class="checkbox">
-          <input v-model="clearConversation" type="checkbox" data-testid="inline-clear-conversation" />
-          <span>Clear conversation</span>
-        </label>
-        <button type="submit" data-testid="inline-rerun" :disabled="!rerunReason.trim() || rerunning">
-          {{ rerunning ? 'Rerunning…' : 'Rerun node' }}
-        </button>
-        <p v-if="rerunError" class="error-text">{{ rerunError }}</p>
-      </form>
-    </section>
-
     <form class="interject-form" @submit.prevent="submitInterject">
       <textarea
         v-model="draft"
@@ -836,6 +882,22 @@ async function copyWorkBranch() {
       <p v-if="boardDisabled" class="muted">This node is finished; board messages are disabled.</p>
       <p v-if="sendError" class="error-text">{{ sendError }}</p>
     </form>
+
+      <form class="rerun-form" @submit.prevent="submitRerun">
+        <label class="field">
+          <span>Rerun reason (required)</span>
+          <input v-model="rerunReason" type="text" data-testid="inline-rerun-reason" />
+        </label>
+        <label class="checkbox">
+          <input v-model="clearConversation" type="checkbox" data-testid="inline-clear-conversation" />
+          <span>Clear conversation</span>
+        </label>
+        <button type="submit" data-testid="inline-rerun" :disabled="!rerunReason.trim() || rerunning">
+          {{ rerunning ? 'Rerunning…' : 'Rerun node' }}
+        </button>
+        <p v-if="rerunError" class="error-text">{{ rerunError }}</p>
+      </form>
+    </section>
 
     <Teleport to="body">
       <div
@@ -894,15 +956,23 @@ async function copyWorkBranch() {
 
 <style scoped>
 .node-inline-panel {
+  /* The panel is the last flex child of the inline card: it must own its scroll, never grow the
+     page. `min-height: 0` on every ancestor of the scroll container makes the chain real. */
   width: 100%;
+  height: 100%;
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
   min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+  --log-viewer-max-height: none;
 }
 
 .inline-provenance {
   display: flex;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   gap: 6px;
   padding: 6px 0 0;
@@ -937,8 +1007,14 @@ async function copyWorkBranch() {
 
 .inline-tabs {
   display: flex;
+  flex: 0 0 auto;
+  align-items: center;
   gap: 0.25rem;
   border-bottom: 1px solid var(--border, #1f2937);
+}
+
+.inline-tabs .inline-refresh {
+  margin-left: auto;
 }
 
 .inline-tabs button {
@@ -959,9 +1035,28 @@ async function copyWorkBranch() {
 
 .inline-panel-body {
   display: flex;
+  flex: 1 1 auto;
   flex-direction: column;
   gap: 0.5rem;
   min-width: 0;
+  min-height: 0;
+}
+
+/* Exactly one vertical scroller per tab: the body, never the card around it. */
+.inline-panel-body.custom-scroll {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.inline-panel-logs-body {
+  overflow: hidden;
+}
+
+.inline-panel-logs-body :deep(.log-table) {
+  display: flex;
+  flex: 1 1 auto;
+  flex-direction: column;
+  min-height: 0;
 }
 
 .logs-toolbar {
@@ -1028,8 +1123,7 @@ async function copyWorkBranch() {
   display: flex;
   flex-direction: column;
   gap: 0.45rem;
-  max-height: 340px;
-  overflow: auto;
+  min-height: 0;
 }
 
 .bubble {
@@ -1092,6 +1186,7 @@ async function copyWorkBranch() {
 .rerun-form,
 .interject-form {
   display: flex;
+  flex: 0 0 auto;
   flex-direction: column;
   gap: 0.4rem;
   border-top: 1px solid var(--border, #1f2937);

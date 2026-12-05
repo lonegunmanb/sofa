@@ -4,6 +4,16 @@ import { nextTick } from 'vue'
 import LogTable from './LogTable.vue'
 import type { FormattedLogLine } from '../lib/logStream'
 
+// jsdom computes no layout, so the flex scroll contract is asserted against the SFC stylesheet,
+// imported as raw text through Vite (the repo has no Node type definitions for `node:fs`).
+const logTableSource =
+  (Object.values(
+    import.meta.glob('./LogTable.vue', { query: '?raw', import: 'default', eager: true }) as Record<
+      string,
+      string
+    >
+  )[0] ?? '')
+
 function line(index: number, overrides: Partial<FormattedLogLine> = {}): FormattedLogLine {
   return {
     key: `stream#${index}`,
@@ -280,5 +290,36 @@ describe('LogTable auto-scroll', () => {
 
     expect(viewer.scrollTop).toBe(1000)
     wrapper.unmount()
+  })
+})
+
+describe('LogTable flex scroll chain (issue #17)', () => {
+  it('opts into the panel scroll contract instead of an independent scroller', () => {
+    const wrapper = mount(LogTable, { props: { lines: [line(1)] } })
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]')
+
+    expect(viewer.classes()).toContain('log-viewer')
+    // The panel's wheel guard keys off `.custom-scroll`, so the viewer must keep the opt-in class.
+    expect(viewer.classes()).toContain('custom-scroll')
+  })
+
+  it('lets the viewer shrink inside a flex column while keeping its standalone cap', () => {
+    const css = logTableSource.slice(logTableSource.indexOf('.log-viewer {'))
+    const body = css.slice(0, css.indexOf('}'))
+
+    expect(body).toContain('flex: 1 1 auto')
+    expect(body).toContain('min-height: 0')
+    expect(body).toContain('max-height: var(--log-viewer-max-height, 420px)')
+    expect(body).toContain('overflow-y: auto')
+  })
+
+  it('keeps the virtualization window and existing testids intact', async () => {
+    const lines = Array.from({ length: 40 }, (_, index) => line(index))
+    const wrapper = mount(LogTable, { props: { lines, windowSize: 5 } })
+    await nextTick()
+
+    expect(wrapper.findAll('.log-row')).toHaveLength(5)
+    expect(wrapper.find('[data-testid="log-load-older"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="log-message"]').exists()).toBe(true)
   })
 })

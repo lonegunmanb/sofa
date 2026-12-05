@@ -203,22 +203,22 @@ describe('NodeInspectorDrawer Board Conversation', () => {
     await nodeCard.trigger('click')
     await flushPromises()
 
-    expect(wrapper.find('[data-testid="board-conversation"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="inline-panel-actions"]').exists()).toBe(true)
 
-    const human = wrapper.find('[data-testid="conversation-human"]')
-    const agent = wrapper.find('[data-testid="conversation-agent"]')
-    expect(human.text()).toContain('[Human]')
+    const human = wrapper.find('[data-testid="inline-conversation-human"]')
+    const agent = wrapper.find('[data-testid="inline-conversation-agent"]')
+    expect(human.text()).toContain('you')
     expect(human.text()).toContain('please implement')
-    expect(agent.text()).toContain('[Agent]')
+    expect(agent.text()).toContain('agent')
     expect(agent.text()).toContain('implemented')
 
     // The answered decision keeps the historical question, the chosen option and the operator's
     // supplemental explanation, all in timeline order.
-    const answeredQuestion = wrapper.find('[data-testid="conversation-decision-dec-answered"]')
+    const answeredQuestion = wrapper.find('[data-testid="inline-decision-readonly"]')
     expect(answeredQuestion.exists()).toBe(true)
     expect(answeredQuestion.text()).toContain('Add the smoke test?')
 
-    const answered = wrapper.find('[data-testid="conversation-response-dec-answered"]')
+    const answered = wrapper.find('[data-testid="inline-conversation-decision-response"]')
     expect(answered.exists()).toBe(true)
     expect(answered.text()).toContain('add')
     expect(answered.text()).toContain('please also cover the retry path')
@@ -230,7 +230,7 @@ describe('NodeInspectorDrawer Board Conversation', () => {
     // The pending card is rendered inline as a live DecisionCardItem.
     expect(wrapper.find('[data-decision-id="dec-pending"]').exists()).toBe(true)
 
-    const divider = wrapper.find('[data-testid="rerun-divider"]')
+    const divider = wrapper.find('[data-testid="inline-rerun-divider"]')
     expect(divider.exists()).toBe(true)
     expect(divider.text()).toContain('rerun after QC')
 
@@ -465,13 +465,13 @@ describe('NodeInspectorDrawer Board Conversation', () => {
     expect(wrapper.find('.error-banner').exists()).toBe(false)
     expect(wrapper.text()).toContain('epoch one history')
     expect(wrapper.text()).toContain('agent live reply')
-    expect(wrapper.find('[data-testid="conversation-agent"]').text()).toContain('agent live reply')
+    expect(wrapper.find('[data-testid="inline-conversation-agent"]').text()).toContain('agent live reply')
     // The e2 delta is rendered from the streamed batch, not from the refreshed REST conversation.
     const logViewer = wrapper.find('[data-testid="node-log-viewer"]').text()
     expect(logViewer).toContain('epoch one history')
     expect(logViewer).toContain('epoch two live delta')
     // The human post lands in the transcript, and both frames were served without a log re-read.
-    expect(wrapper.find('[data-testid="board-stream"]').text()).toContain('status?')
+    expect(wrapper.find('[data-testid="inline-board-stream"]').text()).toContain('status?')
     expect(logRequests.length).toBe(logsBeforeBoard)
     // Every refresh after the first load uses the archive-free board projection.
     expect(boardProjectionRequests.length).toBeGreaterThan(0)
@@ -545,8 +545,7 @@ describe('NodeInspectorDrawer Board Conversation', () => {
     await flushPromises()
 
     // The history download is still in flight, so the drawer is loading and Refresh is disabled.
-    const refreshButton = () =>
-      wrapper.find('[data-testid="node-inspector-drawer"] .drawer-header button')
+    const refreshButton = () => wrapper.find('[data-testid="inline-refresh"]')
     expect(logRequests.length).toBe(1)
     expect(refreshButton().attributes('disabled')).toBeDefined()
 
@@ -572,7 +571,7 @@ describe('NodeInspectorDrawer Board Conversation', () => {
       }
     })
     await waitForBoardRefresh()
-    expect(wrapper.find('[data-testid="board-stream"]').text()).toContain('agent answered while loading')
+    expect(wrapper.find('[data-testid="inline-board-stream"]').text()).toContain('agent answered while loading')
 
     // The deferred history still lands when it resolves, and the load finalizes its own loading
     // flag so the drawer is usable again.
@@ -595,10 +594,10 @@ describe('NodeInspectorDrawer Board Conversation', () => {
     expect(wrapper.find('[data-testid="node-log-viewer"]').text()).toContain('deferred history')
     expect(refreshButton().attributes('disabled')).toBeUndefined()
     // The refreshed projection must not be clobbered by the older, slower load.
-    expect(wrapper.find('[data-testid="board-stream"]').text()).toContain('agent answered while loading')
+    expect(wrapper.find('[data-testid="inline-board-stream"]').text()).toContain('agent answered while loading')
   })
 
-  it('falls back to a single run-wide decision query only for a non-worker trap host', async () => {
+  it('surfaces a non-worker trap card from the node projection without any run-wide decision scan', async () => {
     let decisionQueries = 0
     const detail: NodeDetailResponse = {
       run_id: 'run-board',
@@ -613,8 +612,19 @@ describe('NodeInspectorDrawer Board Conversation', () => {
         status: 'WAITING_HUMAN',
         current_epoch: 1
       },
-      conversation: [],
-      decision_cards: [],
+      conversation: [
+        entry({
+          id: 'gate-c1',
+          timeline_seq: 1,
+          kind: 'decision_request',
+          card_id: 'trap-1',
+          question: 'Approve the gate?',
+          options: ['approve', 'rework']
+        })
+      ],
+      decision_cards: [
+        pendingCard({ card_id: 'trap-1', node_addr: 'action.gate', kind: 'trap_human' })
+      ],
       pending_unreplied_human_count: 0,
       artifacts: []
     }
@@ -623,11 +633,7 @@ describe('NodeInspectorDrawer Board Conversation', () => {
       const url = String(input)
       if (url.startsWith('/api/v1/decisions?')) {
         decisionQueries += 1
-        return jsonResponse({
-          decisions: [
-            pendingCard({ card_id: 'trap-1', node_addr: 'action.gate', kind: 'trap_human' })
-          ]
-        })
+        return jsonResponse({ decisions: [] })
       }
       if (url.startsWith('/api/v1/runs/run-board/nodes/action.gate/logs')) {
         return ndjsonResponse('')
@@ -658,8 +664,9 @@ describe('NodeInspectorDrawer Board Conversation', () => {
     await wrapper.find('[data-node-addr="action.gate"]').trigger('click')
     await flushPromises()
 
-    // The trap card must still surface, but through exactly one bounded fallback query.
-    expect(decisionQueries).toBe(1)
+    // The trap card surfaces from the node's own projection; the panel never enumerates run-wide
+    // pending decisions, so a worker/dynamic_worker/serialized_worker node cannot trigger a scan.
     expect(wrapper.find('[data-decision-id="trap-1"]').exists()).toBe(true)
+    expect(decisionQueries).toBe(0)
   })
 })

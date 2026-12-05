@@ -765,6 +765,9 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 	}
 
 	prevStatus := st.Status
+	hostPrevStatus := rec.Status
+	hostPrevErr := rec.ErrorMessage
+	var hostRecCopy *nodeStateRecord
 	if notice.Succeeded {
 		step.Status = node.StatusSucceeded
 		step.Output = notice.Output
@@ -783,12 +786,14 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 
 	if st.Status == RunStatusFailed {
 		a.mirrorAfterSteps(ctx, &st, rec)
+		hostRecCopy = snapshotNodeState(rec)
 		if err := a.saveStateLocked(ctx, st); err != nil {
 			a.mu.Unlock()
 			return nil, err
 		}
 		a.mu.Unlock()
 		a.syncOperatorAndEvents(ctx, st)
+		a.publishNodeStateEvent(ctx, st.RunID, hostRecCopy, hostRecCopy.Status, hostPrevStatus, hostPrevErr, hostRecCopy.ErrorMessage)
 		if a.opts.ReminderScheduler != nil && a.ID() != "" {
 			_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 		}
@@ -804,6 +809,7 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 		st.Status = RunStatusPaused
 	}
 	a.mirrorAfterSteps(ctx, &st, rec)
+	hostRecCopy = snapshotNodeState(rec)
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -814,6 +820,7 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 	if statusChanged {
 		a.syncOperatorAndEvents(ctx, st)
 	}
+	a.publishNodeStateEvent(ctx, st.RunID, hostRecCopy, hostRecCopy.Status, hostPrevStatus, hostPrevErr, hostRecCopy.ErrorMessage)
 	_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "after_step"})
 	return &OnAfterStepResultResp{Accepted: true, RunStatus: st.Status}, nil
 }

@@ -348,3 +348,297 @@ describe('RunDetailView diverge modal ownership', () => {
     wrapper.unmount()
   })
 })
+
+/** Issue #17 — full run id, clipboard fallback, and debounced live topology refresh. */
+describe('RunDetailView run header and live run events (issue #17)', () => {
+  const RUN_ID = 'run-abcdef0123456789abcdef'
+
+  async function mountWithRun(overrides: Partial<RunDetailResponse> = {}) {
+    apiMocks.getRun.mockResolvedValue(runDetail({ run_id: RUN_ID, ...overrides }))
+    const wrapper = mount(RunDetailView, { props: { runId: RUN_ID } })
+    await flushPromises()
+    return wrapper
+  }
+
+  function eventHandler(): (ev: unknown) => void {
+    const call = apiMocks.connectWS.mock.calls.at(-1) as unknown as [
+      string,
+      { onEvent: (ev: unknown) => void }
+    ]
+    return call[1].onEvent
+  }
+
+  it('renders the complete run id and never truncates it on desktop', async () => {
+    const wrapper = await mountWithRun()
+
+    const header = wrapper.find('[data-testid="run-id-header"]')
+    expect(header.exists()).toBe(true)
+    expect(header.text()).toBe(RUN_ID)
+    expect(header.attributes('title')).toBe(RUN_ID)
+    wrapper.unmount()
+  })
+
+  it('copies the run id through navigator.clipboard when it exists', async () => {
+    const writeText = vi.fn(async () => {})
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+
+    const wrapper = await mountWithRun()
+    const button = wrapper.find('[data-testid="copy-run-id"]')
+    expect(button.exists()).toBe(true)
+    await button.trigger('click')
+    await flushPromises()
+
+    expect(writeText).toHaveBeenCalledWith(RUN_ID)
+    expect(wrapper.find('[data-testid="copy-run-id"]').text()).toBe('Copied')
+    wrapper.unmount()
+    Reflect.deleteProperty(navigator, 'clipboard')
+  })
+
+  it('falls back silently when the clipboard API is missing', async () => {
+    Object.defineProperty(navigator, 'clipboard', { value: undefined, configurable: true })
+
+    const wrapper = await mountWithRun()
+    await expect(wrapper.find('[data-testid="copy-run-id"]').trigger('click')).resolves.toBeUndefined()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="run-id-header"]').text()).toBe(RUN_ID)
+    wrapper.unmount()
+    Reflect.deleteProperty(navigator, 'clipboard')
+  })
+
+  it('subscribes to the run feed without a topics filter', async () => {
+    const wrapper = await mountWithRun()
+    const call = apiMocks.connectWS.mock.calls.at(-1) as unknown as [string, Record<string, unknown>]
+    expect(Object.keys(call[1])).not.toContain('topics')
+    wrapper.unmount()
+  })
+
+  it('coalesces a run-event burst into one refresh and stops after unmount', async () => {
+    const wrapper = await mountWithRun({ nodes: [node('worker.a')] })
+    expect(apiMocks.getRun).toHaveBeenCalledTimes(1)
+    const onEvent = eventHandler()
+
+    vi.useFakeTimers()
+    try {
+      for (let i = 0; i < 5; i += 1) {
+        onEvent({
+          topic: 'sofa.run.events',
+          node_addr: 'dynamic_worker.fan["slice-1"]',
+          payload: { kind: 'topology_changed', reason: 'dynamic_worker_expanded', epoch: 0 }
+        })
+      }
+      await vi.advanceTimersByTimeAsync(100)
+      expect(apiMocks.getRun).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(100)
+    } finally {
+      vi.useRealTimers()
+    }
+    await flushPromises()
+    expect(apiMocks.getRun).toHaveBeenCalledTimes(2)
+
+    vi.useFakeTimers()
+    try {
+      onEvent({
+        topic: 'sofa.run.events',
+        node_addr: 'dynamic_worker.fan["slice-2"]',
+        payload: { kind: 'topology_changed', reason: 'dynamic_worker_expanded', epoch: 0 }
+      })
+      wrapper.unmount()
+      await vi.advanceTimersByTimeAsync(400)
+    } finally {
+      vi.useRealTimers()
+    }
+    expect(apiMocks.getRun).toHaveBeenCalledTimes(2)
+  })
+
+  it('applies a node status event in place and refreshes on a terminal status', async () => {
+    const wrapper = await mountWithRun({
+      nodes: [node('worker.a', { status: 'RUNNING', current_epoch: 1 })]
+    })
+    const onEvent = eventHandler()
+
+    vi.useFakeTimers()
+    try {
+      onEvent({
+        topic: 'sofa.run.events',
+        node_addr: 'worker.a',
+        payload: {
+          kind: 'node_status',
+          node_addr: 'worker.a',
+          status: 'SUCCEEDED',
+          prior_status: 'RUNNING',
+          epoch: 2
+        }
+      })
+      await flushPromises()
+
+      const card = wrapper.find('[data-node-addr="worker.a"]')
+      expect(card.text()).toContain('SUCCEEDED')
+      expect(card.text()).toContain('e2')
+
+      await vi.advanceTimersByTimeAsync(200)
+      await flushPromises()
+    } finally {
+      vi.useRealTimers()
+    }
+    // A terminal status re-reads the run so outputs and downstream cards catch up.
+    expect(apiMocks.getRun).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('refreshes when a status event names an unknown dynamic slice', async () => {
+    const wrapper = await mountWithRun({ nodes: [node('worker.a')] })
+    const onEvent = eventHandler()
+
+    vi.useFakeTimers()
+    try {
+      onEvent({
+        topic: 'sofa.run.events',
+        node_addr: 'dynamic_worker.fan["new-slice"]',
+        payload: { kind: 'node_status', status: 'RUNNING', epoch: 0 }
+      })
+      await vi.advanceTimersByTimeAsync(200)
+    } finally {
+      vi.useRealTimers()
+    }
+    await flushPromises()
+    expect(apiMocks.getRun).toHaveBeenCalledTimes(2)
+    wrapper.unmount()
+  })
+
+  it('honours an explicit epoch 0 instead of treating it as missing', async () => {
+    const wrapper = await mountWithRun({
+      nodes: [node('worker.a', { status: 'RUNNING', current_epoch: 2 })]
+    })
+    const onEvent = eventHandler()
+
+    expect(wrapper.find('[data-node-addr="worker.a"]').text()).toContain('e2')
+
+    onEvent({
+      topic: 'sofa.run.events',
+      node_addr: 'worker.a',
+      payload: { kind: 'node_status', node_addr: 'worker.a', status: 'RUNNING', epoch: 0 }
+    })
+    await flushPromises()
+
+    // e0 is a real epoch, not an absent field: the badge must roll back to it.
+    expect(wrapper.find('[data-node-addr="worker.a"]').text()).toContain('e0')
+    wrapper.unmount()
+  })
+
+  it('applies the live node error carried in the contract `error` field', async () => {
+    const wrapper = await mountWithRun({
+      nodes: [node('worker.a', { status: 'RUNNING', current_epoch: 1 })]
+    })
+    const onEvent = eventHandler()
+
+    onEvent({
+      topic: 'sofa.run.events',
+      node_addr: 'worker.a',
+      payload: {
+        kind: 'node_status',
+        node_addr: 'worker.a',
+        status: 'FAILED',
+        prior_status: 'RUNNING',
+        epoch: 1,
+        error: 'smoke test exploded'
+      }
+    })
+    await flushPromises()
+
+    // The publisher puts failure text in `error`; reading only the legacy `error_message` would
+    // leave the card's error summary stale.
+    expect(wrapper.find('[data-node-addr="worker.a"]').text()).toContain('smoke test exploded')
+    wrapper.unmount()
+  })
+
+  it('clears a stale failure when a contract frame omits `error` after a status change', async () => {
+    const wrapper = await mountWithRun({
+      nodes: [
+        node('worker.a', {
+          status: 'FAILED',
+          current_epoch: 2,
+          error_message: 'smoke test exploded'
+        })
+      ]
+    })
+    const onEvent = eventHandler()
+
+    expect(wrapper.find('[data-node-addr="worker.a"]').text()).toContain('smoke test exploded')
+
+    onEvent({
+      topic: 'sofa.run.events',
+      node_addr: 'worker.a',
+      payload: {
+        kind: 'node_status',
+        node_addr: 'worker.a',
+        status: 'RUNNING',
+        prior_status: 'FAILED',
+        epoch: 3
+      }
+    })
+    await flushPromises()
+
+    // The worker woke up, so the publisher omits `error`: absence means the node is clean now.
+    const card = wrapper.find('[data-node-addr="worker.a"]')
+    expect(card.text()).toContain('RUNNING')
+    expect(card.text()).not.toContain('smoke test exploded')
+    wrapper.unmount()
+  })
+
+  it('clears a stale failure when a contract frame clears the error only', async () => {
+    const wrapper = await mountWithRun({
+      nodes: [
+        node('worker.a', {
+          status: 'FAILED',
+          current_epoch: 2,
+          error_message: 'smoke test exploded'
+        })
+      ]
+    })
+    const onEvent = eventHandler()
+
+    onEvent({
+      topic: 'sofa.run.events',
+      node_addr: 'worker.a',
+      payload: {
+        kind: 'node_status',
+        node_addr: 'worker.a',
+        status: 'FAILED',
+        prior_status: 'FAILED',
+        epoch: 3
+      }
+    })
+    await flushPromises()
+
+    // Same status, new epoch, no `error`: this frame exists only because the failure text cleared.
+    const card = wrapper.find('[data-node-addr="worker.a"]')
+    expect(card.text()).toContain('FAILED')
+    expect(card.text()).not.toContain('smoke test exploded')
+    wrapper.unmount()
+  })
+
+  it('keeps the cached error for a legacy partial frame that predates the contract fields', async () => {
+    const wrapper = await mountWithRun({
+      nodes: [
+        node('worker.a', {
+          status: 'FAILED',
+          current_epoch: 2,
+          error_message: 'smoke test exploded'
+        })
+      ]
+    })
+    const onEvent = eventHandler()
+
+    onEvent({
+      topic: 'sofa.run.events',
+      node_addr: 'worker.a',
+      payload: { status: 'FAILED' }
+    })
+    await flushPromises()
+
+    // A frame without `node_addr`/`prior_status`/`epoch` is not a contract node_status frame, so an
+    // absent `error` cannot be read as "cleared" without wiping a real failure summary.
+    expect(wrapper.find('[data-node-addr="worker.a"]').text()).toContain('smoke test exploded')
+    wrapper.unmount()
+  })
+})

@@ -23,7 +23,6 @@ import { buildRunNodeShareUrl, currentRoute, navigateTo, replaceRunNodeQuery } f
 import DagCanvas from '../components/DagCanvas.vue'
 import NodeDivergeModal from '../components/NodeDivergeModal.vue'
 import NodeInlinePanel from '../components/NodeInlinePanel.vue'
-import NodeInspectorDrawer from '../components/NodeInspectorDrawer.vue'
 import RunSideDrawer from '../components/RunSideDrawer.vue'
 
 const props = defineProps<{
@@ -100,10 +99,8 @@ const searchQuery = ref('')
 const unfoldSucceededGroups = ref(false)
 const dagCanvasRef = ref<InstanceType<typeof DagCanvas> | null>(null)
 
-const drawerNodeAddr = ref('')
-const drawerLogs = shallowRef<LogEvent[]>(EMPTY_LOGS)
-const drawerLogsSeq = ref(0)
-const drawerRefreshSeq = ref(0)
+/** Per-node panel refresh revisions, bumped when the server projection changed under a panel. */
+const nodeRefreshSeqByAddr = shallowRef<Record<string, number>>({})
 
 const isNarrow = ref(false)
 const sheetNodeAddr = ref('')
@@ -113,6 +110,7 @@ const sideDrawerRef = ref<InstanceType<typeof RunSideDrawer> | null>(null)
 
 const deepLinkInput = ref('')
 const deepLinkCopied = ref(false)
+const runIdCopied = ref(false)
 
 const sheetLogsSeq = ref(0)
 
@@ -127,7 +125,16 @@ const sheetLogsSeq = ref(0)
 const rawLogsByNode = new Map<string, LogEvent[]>()
 const liveLogSeqByNode = shallowRef<Record<string, number>>({})
 
+const RUN_REFRESH_DEBOUNCE_MS = 150
+const TERMINAL_NODE_STATUSES: ReadonlySet<string> = new Set([
+  'SUCCEEDED',
+  'FAILED',
+  'FALLBACK_TRIGGERED'
+])
+const FAN_OUT_NODE_KINDS: ReadonlySet<string> = new Set(['dynamic_worker', 'serialized_worker'])
+
 let wsHandle: WSConnectionHandle | null = null
+let runRefreshTimer: ReturnType<typeof setTimeout> | null = null
 let narrowQuery: MediaQueryList | null = null
 let logFlushScheduled = false
 const dirtyLogNodes = new Set<string>()
@@ -209,7 +216,7 @@ function scheduleLogFlush() {
     let changed = false
     const expanded = expandedNodeAddrs.value
     for (const key of dirtyLogNodes) {
-      if (expanded.has(key) || key === sheetNodeAddr.value || key === drawerNodeAddr.value) {
+      if (expanded.has(key) || key === sheetNodeAddr.value) {
         nextSeq[key] = (nextSeq[key] ?? 0) + 1
         changed = true
       }
@@ -217,10 +224,6 @@ function scheduleLogFlush() {
     dirtyLogNodes.clear()
     if (changed) {
       liveLogSeqByNode.value = nextSeq
-      if (drawerNodeAddr.value && nextSeq[drawerNodeAddr.value]) {
-        drawerLogs.value = logsFor(drawerNodeAddr.value)
-        drawerLogsSeq.value += 1
-      }
       if (sheetNodeAddr.value && nextSeq[sheetNodeAddr.value]) {
         sheetLogsSeq.value += 1
       }
@@ -265,11 +268,39 @@ async function loadRun() {
 // inspector must re-read the server projection; a WS frame alone cannot reconstruct them.
 const BOARD_REFRESH_KINDS = new Set(['board_message', 'human_interjection'])
 
-function isDrawerNode(nodeAddr: string): boolean {
-  const current = drawerNodeAddr.value
-  if (!current || !nodeAddr) return false
-  if (nodeAddr === current) return true
-  return logBucketKeys(current).includes(nodeAddr)
+function nodeRefreshFor(nodeAddr: string): number {
+  return nodeRefreshSeqByAddr.value[nodeAddr] ?? 0
+}
+
+function bumpExpandedNodeRefresh(nodeAddr: string) {
+  const keys = logBucketKeys(nodeAddr)
+  const next = { ...nodeRefreshSeqByAddr.value }
+  let hit = false
+  for (const key of keys) {
+    if (expandedNodeAddrs.value.has(key) || key === sheetNodeAddr.value) {
+      next[key] = (next[key] ?? 0) + 1
+      hit = true
+    }
+  }
+  if (hit) nodeRefreshSeqByAddr.value = next
+}
+
+function clearRunRefreshTimer() {
+  if (runRefreshTimer === null) return
+  clearTimeout(runRefreshTimer)
+  runRefreshTimer = null
+}
+
+/**
+ * Trailing debounce for the full snapshot: a topology or status burst re-reads the run once, a
+ * whole window after the last frame, instead of once per frame.
+ */
+function scheduleRunRefresh() {
+  if (runRefreshTimer !== null) clearTimeout(runRefreshTimer)
+  runRefreshTimer = setTimeout(() => {
+    runRefreshTimer = null
+    void loadRun()
+  }, RUN_REFRESH_DEBOUNCE_MS)
 }
 
 function handleWSEvent(ev: WSEvent) {
@@ -279,46 +310,103 @@ function handleWSEvent(ev: WSEvent) {
     if (!logEv) return
     appendLiveLog(logEv)
     if (
-      isDrawerNode(logEv.node_addr) &&
-      (BOARD_REFRESH_KINDS.has(logEv.kind) || BOARD_REFRESH_KINDS.has(String(ev.type ?? '')))
+      BOARD_REFRESH_KINDS.has(logEv.kind) ||
+      BOARD_REFRESH_KINDS.has(String(ev.type ?? ''))
     ) {
-      drawerRefreshSeq.value += 1
+      bumpExpandedNodeRefresh(logEv.node_addr)
+    }
+    const local = findNode(logEv.node_addr)
+    if (!local) {
+      // A slice that just fanned out logs before its summary reached this page: re-read the run.
+      scheduleRunRefresh()
+      return
+    }
+    if (local.status === 'PENDING' || local.status === 'QUEUED_SLOT') {
+      // Proof of life: the node is emitting, so it is running whatever the cached summary said.
+      run.value = {
+        ...run.value!,
+        nodes: (run.value?.nodes ?? []).map((n) =>
+          nodeId(n) === nodeId(local) ? { ...n, status: 'RUNNING' as NodeStatus } : n
+        )
+      }
     }
     return
   }
 
-  if (ev.topic === 'sofa.run.events' && run.value) {
-    const nodeAddr = String(ev.node_addr || payload.node_addr || '')
-    const nextStatus = payload.status ? String(payload.status) : ''
-    const nextEpoch = Number(payload.epoch ?? ev.epoch ?? 0)
-    if (nodeAddr && run.value.nodes) {
-      let updated = false
-      let changed = false
-      run.value = {
-        ...run.value,
-        nodes: run.value.nodes.map((n) => {
-          if (n.canonical_address === nodeAddr || n.address === nodeAddr) {
-            updated = true
-            const status = (nextStatus || n.status) as NodeStatus
-            const epoch = nextEpoch > 0 ? nextEpoch : n.current_epoch
-            if (status !== n.status || epoch !== n.current_epoch) changed = true
-            return { ...n, status, current_epoch: epoch }
-          }
-          return n
-        })
-      }
-      if (!updated) {
-        void loadRun()
-      } else if (changed && isDrawerNode(nodeAddr)) {
-        drawerRefreshSeq.value += 1
-      }
-    } else if (nextStatus) {
-      run.value = {
-        ...run.value,
-        status: nextStatus as RunStatus
-      }
-    }
+  if (ev.topic !== 'sofa.run.events' || !run.value) return
+
+  const kind = String(payload.kind || ev.type || '')
+  const nodeAddr = String(ev.node_addr || payload.node_addr || '')
+  const nextStatus = payload.status ? String(payload.status) : ''
+  const nextRunStatus = payload.run_status ? String(payload.run_status) : ''
+  // Keep "no epoch supplied" distinct from the meaningful explicit value 0: `e0` is a real epoch
+  // the dashboard must be able to render, so only absence or a non-numeric value falls back.
+  const rawEpoch = payload.epoch ?? ev.epoch
+  const nextEpoch =
+    typeof rawEpoch === 'number' && Number.isFinite(rawEpoch) ? rawEpoch : undefined
+
+  if (kind === 'topology_changed') {
+    if (nextStatus) run.value = { ...run.value, status: nextStatus as RunStatus }
+    scheduleRunRefresh()
+    return
   }
+
+  if (!nodeAddr) {
+    if (kind === 'node_status') return
+    if (nextStatus) run.value = { ...run.value, status: nextStatus as RunStatus }
+    // A run-level status event also changes downstream cards and outputs, not just the badge.
+    scheduleRunRefresh()
+    return
+  }
+
+  // Contract frames are complete: `error` is omitted precisely when the node has no failure, so an
+  // absent `error` must clear the cached text. Legacy partial frames carry neither `prior_status`
+  // nor a numeric `epoch`, and there an absent `error` still means "unchanged".
+  const isContractFrame =
+    typeof payload.prior_status === 'string' || typeof payload.epoch === 'number'
+
+  const current = run.value
+  let updated = false
+  let changed = false
+  let fanOut = false
+  const nodes = (current.nodes ?? []).map((n) => {
+    if (nodeId(n) !== nodeAddr && n.address !== nodeAddr) return n
+    updated = true
+    const status = (nextStatus || n.status) as NodeStatus
+    const epoch = nextEpoch ?? n.current_epoch
+    if (status !== n.status || epoch !== n.current_epoch) changed = true
+    if (FAN_OUT_NODE_KINDS.has(n.kind)) fanOut = true
+    return {
+      ...n,
+      status,
+      current_epoch: epoch,
+      work_branch: typeof payload.work_branch === 'string' ? payload.work_branch : n.work_branch,
+      commit_sha: typeof payload.commit_sha === 'string' ? payload.commit_sha : n.commit_sha,
+      // The node_status contract carries failure text in `error`; `error_message` is the legacy
+      // field kept for older publishers. An omitted `error` on a contract frame means "clean".
+      error_message:
+        typeof payload.error === 'string'
+          ? payload.error
+          : typeof payload.error_message === 'string'
+            ? payload.error_message
+            : isContractFrame
+              ? ''
+              : n.error_message
+    }
+  })
+  run.value = {
+    ...current,
+    status: nextRunStatus ? (nextRunStatus as RunStatus) : current.status,
+    nodes
+  }
+
+  if (!updated) {
+    // A newly expanded dynamic slice: the local list cannot infer it, so re-read the topology.
+    scheduleRunRefresh()
+    return
+  }
+  if (changed) bumpExpandedNodeRefresh(nodeAddr)
+  if (fanOut || TERMINAL_NODE_STATUSES.has(nextStatus)) scheduleRunRefresh()
 }
 
 function reconnectWS() {
@@ -337,9 +425,8 @@ function resetLiveLogs() {
   rawLogsByNode.clear()
   dirtyLogNodes.clear()
   liveLogSeqByNode.value = {}
-  drawerLogs.value = EMPTY_LOGS
-  drawerLogsSeq.value = 0
   sheetLogsSeq.value = 0
+  nodeRefreshSeqByAddr.value = {}
 }
 
 watch(
@@ -347,8 +434,9 @@ watch(
   () => {
     focusedNodeAddr.value = ''
     expandedNodeAddrs.value = new Set<string>()
-    drawerNodeAddr.value = ''
     sheetNodeAddr.value = ''
+    clearRunRefreshTimer()
+    nodeRefreshSeqByAddr.value = {}
     // The diverge modal belongs to the run it was opened from. Left open across a run change it
     // would rebind to the destination run with the old node address and launch a diverge for a
     // node the operator never selected there.
@@ -384,6 +472,7 @@ onUnmounted(() => {
   narrowQuery = null
   wsHandle?.close()
   wsHandle = null
+  clearRunRefreshTimer()
   rawLogsByNode.clear()
   dirtyLogNodes.clear()
 })
@@ -441,8 +530,7 @@ function focusNode(nodeAddr: string, options: { syncUrl?: boolean } = {}) {
 
 function handleFocusNode(nodeAddr: string) {
   // The canvas emits `focus-node` immediately followed by `toggle-expand` for a card click; the
-  // click is resolved in the toggle handler so it can open the inspector without also mounting an
-  // inline panel (which would double every node query).
+  // click is resolved in the toggle handler so one click never mounts two panels.
   cardClickPending = true
   queueMicrotask(() => {
     cardClickPending = false
@@ -456,22 +544,23 @@ function handleFocusNode(nodeAddr: string) {
 function handleToggleExpand(nodeAddr: string) {
   const node = findNode(nodeAddr)
   const id = node ? nodeId(node) : nodeAddr
-  if (cardClickPending) {
+  if (isNarrow.value) {
     cardClickPending = false
     focusedNodeAddr.value = id
-    if (isNarrow.value) {
-      openSheet(id)
-    } else {
-      // Wide viewports keep the legacy inspector drawer on a plain card click.
-      drawerNodeAddr.value = id
-      drawerLogs.value = logsFor(id)
-    }
-    return
-  }
-  if (isNarrow.value) {
     openSheet(id)
     return
   }
+  if (cardClickPending) {
+    cardClickPending = false
+    focusedNodeAddr.value = id
+    // A plain card click focuses ONE node: patrolling the graph must not stack panels.
+    if (!expandedNodeAddrs.value.has(id) || expandedNodeAddrs.value.size > 1) {
+      expandedNodeAddrs.value = new Set([id])
+      void primePanelLogs(id)
+    }
+    return
+  }
+  // The card's own expand toggle keeps the incremental add/delete semantics (side-by-side panels).
   focusedNodeAddr.value = id
   if (expandedNodeAddrs.value.has(id)) {
     collapseNode(id)
@@ -514,6 +603,42 @@ function applyDeepLinkInput() {
   errorMessage.value = ''
   urlOwnedNodeAddr = ''
   replaceRunNodeQuery(props.runId, trimmed)
+}
+
+/** Clipboard write with a `document.execCommand` fallback: the API is absent on insecure origins. */
+async function copyText(text: string): Promise<boolean> {
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text)
+      return true
+    }
+  } catch {
+    // Fall through to the legacy path instead of throwing at the operator.
+  }
+  try {
+    const area = document.createElement('textarea')
+    area.value = text
+    area.setAttribute('readonly', '')
+    area.style.position = 'fixed'
+    area.style.opacity = '0'
+    document.body.appendChild(area)
+    area.select()
+    const ok = typeof document.execCommand === 'function' ? document.execCommand('copy') : false
+    document.body.removeChild(area)
+    return ok
+  } catch {
+    return false
+  }
+}
+
+async function copyRunId() {
+  if (!props.runId) return
+  const ok = await copyText(props.runId)
+  runIdCopied.value = ok
+  if (!ok) return
+  setTimeout(() => {
+    runIdCopied.value = false
+  }, 1200)
 }
 
 async function copyDeepLink() {
@@ -607,7 +732,16 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
         <button type="button" class="ghost" data-testid="back-to-runs" @click="emit('back')">
           ← All Runs
         </button>
-        <strong class="mono run-id" :title="runId">{{ runId }}</strong>
+        <strong class="mono run-id" data-testid="run-id-header" :title="runId">{{ runId }}</strong>
+        <button
+          type="button"
+          class="ghost copy-run-id-btn"
+          data-testid="copy-run-id"
+          :title="`Copy ${runId}`"
+          @click="copyRunId"
+        >
+          {{ runIdCopied ? 'Copied' : 'Copy ID' }}
+        </button>
         <span v-if="run" class="badge">{{ run.namespace }}</span>
         <span v-if="run" class="badge" :class="`status-${run.status}`">{{ run.status }}</span>
         <a
@@ -743,6 +877,7 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
               :node-addr="node.canonical_address || node.address"
               :live-logs="logsFor(node.canonical_address || node.address)"
               :live-logs-revision="logRevisionFor(node.canonical_address || node.address)"
+              :refresh-seq="nodeRefreshFor(node.canonical_address || node.address)"
               :active="true"
               @diverge="openDivergeModal"
               @open-reused-node="openReusedNode"
@@ -761,17 +896,6 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
         @toggle-sensitive="toggleSensitive"
       />
     </div>
-
-    <NodeInspectorDrawer
-      v-if="drawerNodeAddr"
-      :run-id="runId"
-      :node-addr="drawerNodeAddr"
-      :live-logs="drawerLogs"
-      :live-logs-seq="drawerLogsSeq"
-      :refresh-seq="drawerRefreshSeq"
-      @close="drawerNodeAddr = ''"
-      @mutated="loadRun"
-    />
 
     <Teleport to="body">
       <div
@@ -813,6 +937,7 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
               :node-addr="sheetNodeAddr"
               :live-logs="sheetLogs"
               :live-logs-revision="sheetLogsSeq"
+              :refresh-seq="nodeRefreshFor(sheetNodeAddr)"
               :active="true"
               @diverge="openDivergeModal"
               @open-reused-node="openReusedNode"
@@ -860,9 +985,13 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
 }
 
 .run-id {
-  max-width: 16rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  white-space: nowrap;
+  user-select: text;
+}
+
+.copy-run-id-btn {
+  padding: 0.15rem 0.45rem;
+  font-size: 0.72rem;
   white-space: nowrap;
 }
 
@@ -1042,13 +1171,22 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
 }
 
 .mobile-sheet-body {
+  display: flex;
+  flex-direction: column;
   flex: 1 1 auto;
   min-height: 0;
-  overflow: auto;
-  padding: 0 0.5rem;
+  overflow: hidden;
+  padding: 0 0.5rem 0.5rem;
 }
 
 @media (max-width: 767px) {
+  /* Only the narrow bar truncates: on desktop the operator must read (and copy) the whole id. */
+  .run-id {
+    max-width: 13rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .run-workspace {
     padding: 0.5rem 0.5rem calc(0.5rem + var(--safe-bottom));
   }

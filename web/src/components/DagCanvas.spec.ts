@@ -1018,9 +1018,55 @@ describe('DagCanvas.vue — cancel demotes the animation promotion (QC-008)', ()
 })
 
 describe('DagCanvas.vue — one frame publisher for manual and animated input (QC-009)', () => {
+  // The camera ease reads `performance.now()` and drives itself through `requestAnimationFrame`.
+  // Both are replaced with a manual clock/frame queue here so the assertions never depend on the
+  // real-clock frame pacing that made this spec flake (QC-009).
+  const CAMERA_ANIM_MS = 380
+  const FRAME_MS = 16
+
+  let clock = 0
+  let nextHandle = 0
+  let frameQueue = new Map<number, FrameRequestCallback>()
+  let originalRaf: typeof window.requestAnimationFrame
+  let originalCancelRaf: typeof window.cancelAnimationFrame
+  let nowSpy: ReturnType<typeof vi.spyOn>
+
   beforeEach(() => {
     vi.clearAllMocks()
+    clock = 0
+    nextHandle = 0
+    frameQueue = new Map()
+    originalRaf = window.requestAnimationFrame
+    originalCancelRaf = window.cancelAnimationFrame
+    window.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+      nextHandle += 1
+      frameQueue.set(nextHandle, cb)
+      return nextHandle
+    }) as typeof window.requestAnimationFrame
+    window.cancelAnimationFrame = ((handle: number) => {
+      frameQueue.delete(handle)
+    }) as typeof window.cancelAnimationFrame
+    nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => clock)
   })
+
+  afterEach(() => {
+    nowSpy.mockRestore()
+    window.requestAnimationFrame = originalRaf
+    window.cancelAnimationFrame = originalCancelRaf
+  })
+
+  /** Advance the manual clock and run exactly the frames that were queued before it advanced. */
+  async function tick(deltaMs: number): Promise<void> {
+    clock += deltaMs
+    const due = [...frameQueue.values()]
+    frameQueue.clear()
+    for (const cb of due) cb(clock)
+    await nextTick()
+  }
+
+  function easeAt(elapsedMs: number): number {
+    return 1 - Math.pow(1 - Math.min(1, elapsedMs / CAMERA_ANIM_MS), 3)
+  }
 
   it('starts an ease from the queued manual move and commits once for the frame', async () => {
     const wrapper = mountCanvas({ nodes: fanOutFixture() })
@@ -1033,11 +1079,26 @@ describe('DagCanvas.vue — one frame publisher for manual and animated input (Q
 
     const before = vm.cameraCommitCount
     vm.focusNode(MERGE, true)
-    await nextFrame()
+    await tick(FRAME_MS)
 
+    // One queued frame ran (the stale pointer flush plus the first ease step) and it published once.
     expect(vm.cameraCommitCount - before).toBe(1)
+    const firstFramePan = vm.panX
     // The ease interpolates from the pointer's logical camera (panX 160), not the stale committed 0.
-    expect(vm.panX).toBeGreaterThan(0)
+    expect(firstFramePan).toBeGreaterThan(0)
+
+    // Drain the rest of the ease with fixed 16 ms frames and read the exact target it settles on.
+    let elapsed = FRAME_MS
+    while (elapsed < CAMERA_ANIM_MS) {
+      elapsed += FRAME_MS
+      await tick(FRAME_MS)
+    }
+    const settledPan = vm.panX
+    expect(frameQueue.size).toBe(0)
+
+    // The first published frame is the exact cubic ease value on the manual clock, which is what
+    // makes this assertion deterministic instead of racing the real rAF scheduler.
+    expect(firstFramePan).toBeCloseTo(160 + (settledPan - 160) * easeAt(FRAME_MS), 6)
   })
 })
 
@@ -1217,5 +1278,140 @@ describe('DagCanvas.vue — remaining contract branches (QC-011)', () => {
     wrapper.unmount()
     await sleep(320)
     expect(vm.cameraCommitCount).toBe(commitsBeforeUnmount)
+  })
+})
+
+/**
+ * Issue #17 — edge states are classified from BOTH endpoints, arrowheads are `<polygon>` markers
+ * (QC-001 counts `.dag-edges-static path`, so a marker `<path>` would corrupt that contract) and a
+ * collapsed card is exactly three dense rows.
+ */
+describe('DagCanvas.vue — edge state classes, arrow markers and card density (issue #17)', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+  })
+
+  function edgePath(
+    wrapper: VueWrapper,
+    from: string,
+    to: string
+  ): { classes: string[]; markerEnd: string } | undefined {
+    const layout = buildDagLayout(
+      (wrapper.props() as CanvasProps).nodes,
+      (wrapper.props() as CanvasProps).expandedNodeAddrs ?? new Set()
+    )
+    const edge = layout.edges.find((e) => e.sourceId === from && e.targetId === to)
+    if (!edge) return undefined
+    const svgClass = wrapper.findAll('.dag-edges-active path').some((p) => p.attributes('d') === edge.path)
+      ? '.dag-edges-active path'
+      : '.dag-edges-static path'
+    const el = wrapper.findAll(svgClass).find((p) => p.attributes('d') === edge.path)
+    if (!el) return undefined
+    return { classes: el.classes(), markerEnd: el.attributes('marker-end') ?? '' }
+  }
+
+  it('derives the edge class from the source and target status', () => {
+    const nodes: NodeRunSummary[] = [
+      node('worker.a', { status: 'SUCCEEDED' }),
+      node('worker.b', { status: 'SUCCEEDED', depends_on: ['worker.a'] }),
+      node('worker.c', { status: 'PENDING', depends_on: ['worker.b'] }),
+      node('worker.bad', { status: 'FAILED' }),
+      node('worker.after-bad', { status: 'PENDING', depends_on: ['worker.bad'] }),
+      node('worker.gate', { status: 'WAITING_HUMAN', depends_on: ['worker.c'] })
+    ]
+    const wrapper = mountCanvas({ nodes })
+
+    expect(edgePath(wrapper, 'worker.a', 'worker.b')?.classes ?? []).toContain('edge-done')
+    expect(edgePath(wrapper, 'worker.b', 'worker.c')?.classes ?? []).toContain('edge-pending')
+    expect(edgePath(wrapper, 'worker.bad', 'worker.after-bad')?.classes ?? []).toContain(
+      'edge-failed'
+    )
+    expect(edgePath(wrapper, 'worker.c', 'worker.gate')?.classes ?? []).toContain('edge-waiting')
+
+    expect(edgePath(wrapper, 'worker.a', 'worker.b')?.markerEnd).toBe('url(#dag-arrow-done)')
+    expect(edgePath(wrapper, 'worker.b', 'worker.c')?.markerEnd).toBe('url(#dag-arrow-pending)')
+    expect(edgePath(wrapper, 'worker.bad', 'worker.after-bad')?.markerEnd).toBe(
+      'url(#dag-arrow-failed)'
+    )
+    expect(edgePath(wrapper, 'worker.c', 'worker.gate')?.markerEnd).toBe(
+      'url(#dag-arrow-waiting)'
+    )
+  })
+
+  it('paints the reconciled rules the shared classifier owns, not a canvas-local copy', () => {
+    const nodes: NodeRunSummary[] = [
+      // A producer that has not started cannot have delivered the artifact, so the edge stays
+      // pending even though the consumer already reports SUCCEEDED.
+      node('worker.pending-producer', { status: 'PENDING' }),
+      node('worker.succeeded-consumer', {
+        status: 'SUCCEEDED',
+        depends_on: ['worker.pending-producer']
+      }),
+      // Only a failed consumer poisons the edge; a FALLBACK_TRIGGERED producer is a lane change.
+      node('worker.fell-back', { status: 'FALLBACK_TRIGGERED' }),
+      node('worker.after-fallback', { status: 'PENDING', depends_on: ['worker.fell-back'] })
+    ]
+    const wrapper = mountCanvas({ nodes })
+
+    expect(
+      edgePath(wrapper, 'worker.pending-producer', 'worker.succeeded-consumer')?.classes ?? []
+    ).toContain('edge-pending')
+    expect(edgePath(wrapper, 'worker.fell-back', 'worker.after-fallback')?.classes ?? []).toContain(
+      'edge-pending'
+    )
+  })
+
+  it('keeps every arrowhead inside <marker> as a polygon, never a path', () => {
+    const wrapper = mountCanvas({ nodes: fanOutFixture() })
+
+    const staticMarkers = wrapper.findAll('.dag-edges-static marker')
+    expect(staticMarkers.length).toBeGreaterThanOrEqual(4)
+    expect(wrapper.findAll('.dag-edges-static marker polygon').length).toBeGreaterThanOrEqual(4)
+    // QC-001 counts `.dag-edges-static path`; a marker path would be counted as a graph edge.
+    expect(wrapper.findAll('.dag-edges-static marker path')).toHaveLength(0)
+
+    const activeSvg = wrapper.find('.dag-edges-active')
+    expect(activeSvg.findAll('marker polygon').length).toBeGreaterThanOrEqual(1)
+    expect(activeSvg.findAll('marker path')).toHaveLength(0)
+    expect(
+      wrapper
+        .findAll('.dag-edges-active path')
+        .every((p) => (p.attributes('marker-end') ?? '').startsWith('url(#dag-arrow-'))
+    ).toBe(true)
+  })
+
+  it('renders a three-row collapsed card with a status border class and a summary line', () => {
+    const wrapper = mountCanvas({
+      nodes: [
+        node('worker.done', { commit_sha: 'abcdef1234567' }),
+        node('worker.broken', { status: 'FAILED', error_message: 'boom: test failed' }),
+        node('worker.todo', { status: 'PENDING', depends_on: ['worker.done'] })
+      ]
+    })
+
+    const done = card(wrapper, 'worker.done')
+    expect(done.classes()).toContain('card-status-SUCCEEDED')
+    expect(done.find('.dag-card-head').exists()).toBe(true)
+    expect(done.find('.dag-card-head .status-dot').exists()).toBe(true)
+    // The label is the address tail (the HCL node name); the full address stays in the tooltip.
+    expect(done.find('.dag-card-title-row .node-title').text()).toBe('done')
+    expect(done.find('.dag-card-title-row .node-title').attributes('title')).toBe('worker.done')
+    expect(done.find('.dag-card-title-row .node-meta-tag').text()).toBe('abcdef1')
+    expect(done.find('.dag-card-title-row .node-meta-tag').classes()).toContain('mono')
+    const doneSummary = done.find('[data-testid="dag-node-summary"]')
+    expect(doneSummary.exists()).toBe(true)
+    expect(done.find('.dag-card-foot .status-badge').text()).toBe('SUCCEEDED')
+    // Still exactly one epoch badge, rendering `e0` literally when that is the epoch.
+    expect(done.findAll('.epoch-badge')).toHaveLength(1)
+
+    const broken = card(wrapper, 'worker.broken')
+    expect(broken.classes()).toContain('card-status-FAILED')
+    const brokenSummary = broken.find('[data-testid="dag-node-summary"]')
+    expect(brokenSummary.text()).toContain('boom')
+    expect(brokenSummary.classes()).toContain('tone-error')
+
+    const todo = card(wrapper, 'worker.todo')
+    expect(todo.classes()).toContain('card-status-PENDING')
+    expect(todo.find('[data-testid="dag-node-summary"]').text()).toContain('worker.done')
   })
 })
