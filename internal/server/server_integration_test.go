@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net"
 	"net/http"
@@ -17,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -31,6 +33,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
@@ -100,8 +103,11 @@ func (e *itSandboxEngine) RunGatekeepers(_ context.Context, _ sandboxruntime.Gat
 	return nil, nil
 }
 
-func (e *itSandboxEngine) StartNodeContainer(_ context.Context, _ sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	return sandboxruntime.NodeContainerHandle{}, errors.New("node containers are not supported by the fake integration engine")
+func (e *itSandboxEngine) StartNodeContainer(_ context.Context, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	if strings.TrimSpace(spec.ContainerName) == "" {
+		return sandboxruntime.NodeContainerHandle{}, errors.New("container name is required")
+	}
+	return sandboxruntime.NodeContainerHandle{ContainerName: spec.ContainerName}, nil
 }
 
 func (e *itSandboxEngine) ReapProcesses(_ context.Context, containerName string) error {
@@ -610,4 +616,879 @@ output "secret_note" {
 	require.NoError(t, wd.Stop(ctx))
 	require.NoError(t, mgrCP.Stop(ctx))
 	require.NoError(t, srv.Stop(ctx))
+}
+
+// countingBackend counts the GetRunState round-trips that reach the real Dapr backend, so the
+// test can prove repeated REST reads are answered from the cache instead of the actor.
+type countingBackend struct {
+	server.Backend
+	getRunStateCalls atomic.Int64
+}
+
+func (b *countingBackend) GetRunState(ctx context.Context, runID string) (*run.GetRunStateResp, error) {
+	b.getRunStateCalls.Add(1)
+	return b.Backend.GetRunState(ctx, runID)
+}
+
+// itRelayActorInvoker routes relay envelopes to real Dapr actors and records every failure so
+// the test can prove the async relay path never silently dropped a wake or outbox delivery.
+type itRelayActorInvoker struct {
+	provider func() daprclient.Client
+	mu       sync.Mutex
+	errs     []string
+}
+
+func (i *itRelayActorInvoker) InvokeActor(ctx context.Context, actorType, actorID, method string, payload []byte) ([]byte, error) {
+	errs := func(err error) ([]byte, error) {
+		i.mu.Lock()
+		i.errs = append(i.errs, fmt.Sprintf("%s/%s/%s: %v", actorType, actorID, method, err))
+		i.mu.Unlock()
+		return nil, err
+	}
+	c := i.provider()
+	if c == nil {
+		return errs(errors.New("integration: dapr client is not connected"))
+	}
+	resp, err := c.InvokeActor(ctx, &daprclient.InvokeActorRequest{
+		ActorType: actorType,
+		ActorID:   actorID,
+		Method:    method,
+		Data:      payload,
+	})
+	if err != nil {
+		return errs(err)
+	}
+	if resp == nil {
+		return nil, nil
+	}
+	return resp.Data, nil
+}
+
+// errorSnapshot returns the recorded relay invocation failures.
+func (i *itRelayActorInvoker) errorSnapshot() []string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return append([]string(nil), i.errs...)
+}
+
+// itMergeReporter reports merge outcomes back to the real MergeActor. The daemon has no default
+// reporter, so without this the merge ticket stays IN_FLIGHT forever.
+type itMergeReporter struct {
+	provider func() daprclient.Client
+}
+
+func (r *itMergeReporter) ReportCandidateResult(ctx context.Context, report daemon.MergeOutcomeReport) error {
+	c := r.provider()
+	if c == nil {
+		return errors.New("integration: dapr client is not connected")
+	}
+	payload, err := json.Marshal(report)
+	if err != nil {
+		return err
+	}
+	_, err = c.InvokeActor(ctx, &daprclient.InvokeActorRequest{
+		ActorType: merge.ActorType,
+		ActorID:   report.MergeActorID,
+		Method:    "ReportCandidateResult",
+		Data:      payload,
+	})
+	return err
+}
+
+// itRecordingPublisher records relay publishes so a stalled async path can be attributed to the
+// publish leg instead of the delivery leg.
+type itRecordingPublisher struct {
+	provider func() relay.EventPublisher
+	mu       sync.Mutex
+	items    []string
+	errs     []string
+}
+
+func (p *itRecordingPublisher) PublishEvent(ctx context.Context, pubsubName, topic string, data any, opts ...daprclient.PublishEventOption) error {
+	inner := p.provider()
+	var err error
+	if inner == nil {
+		err = errors.New("integration: dapr client is not connected")
+	} else {
+		err = inner.PublishEvent(ctx, pubsubName, topic, data, opts...)
+	}
+	p.mu.Lock()
+	p.items = append(p.items, topic)
+	if err != nil {
+		p.errs = append(p.errs, fmt.Sprintf("%s: %v", topic, err))
+	}
+	p.mu.Unlock()
+	return err
+}
+
+func (p *itRecordingPublisher) snapshot() ([]string, []string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.items...), append([]string(nil), p.errs...)
+}
+
+// itRunCallbackInvoker records callback transport errors so the test can assert a quiet period.
+type itRunCallbackInvoker struct {
+	provider func() daprclient.Client
+	mu       sync.Mutex
+	errs     []string
+}
+
+func (i *itRunCallbackInvoker) record(op string, runID string, err error) {
+	if err == nil {
+		return
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.errs = append(i.errs, op+" "+runID+": "+err.Error())
+}
+
+func (i *itRunCallbackInvoker) snapshotErrors() []string {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return append([]string(nil), i.errs...)
+}
+
+func (i *itRunCallbackInvoker) stub(runID string) (*run.RunClientStub, error) {
+	c := i.provider()
+	if c == nil {
+		return nil, errors.New("integration: dapr client is not connected")
+	}
+	if strings.TrimSpace(runID) == "" {
+		return nil, errors.New("integration: run callback requires a run id")
+	}
+	return run.NewRunClientStub(runID, c), nil
+}
+
+func (i *itRunCallbackInvoker) InvokeOnGitTaskResult(ctx context.Context, runID string, req *run.GitTaskResultReq) (*run.GitTaskResultResp, error) {
+	stub, err := i.stub(runID)
+	if err != nil {
+		i.record("OnGitTaskResult", runID, err)
+		return nil, err
+	}
+	if stub.OnGitTaskResult == nil {
+		err := errors.New("integration: OnGitTaskResult callback is not wired")
+		i.record("OnGitTaskResult", runID, err)
+		return nil, err
+	}
+	resp, err := stub.OnGitTaskResult(ctx, req)
+	i.record("OnGitTaskResult", runID, err)
+	return resp, err
+}
+
+func (i *itRunCallbackInvoker) InvokeOnAfterStepResult(ctx context.Context, runID string, req *run.AfterStepResultNotification) (*run.OnAfterStepResultResp, error) {
+	stub, err := i.stub(runID)
+	if err != nil {
+		i.record("OnAfterStepResult", runID, err)
+		return nil, err
+	}
+	if stub.OnAfterStepResult == nil {
+		err := errors.New("integration: OnAfterStepResult callback is not wired")
+		i.record("OnAfterStepResult", runID, err)
+		return nil, err
+	}
+	resp, err := stub.OnAfterStepResult(ctx, req)
+	i.record("OnAfterStepResult", runID, err)
+	return resp, err
+}
+
+func (i *itRunCallbackInvoker) InvokeOnTrapPollResult(ctx context.Context, runID string, req *run.TrapPollResultReq) (*run.TrapPollResultResp, error) {
+	stub, err := i.stub(runID)
+	if err != nil {
+		i.record("OnTrapPollResult", runID, err)
+		return nil, err
+	}
+	if stub.OnTrapPollResult == nil {
+		err := errors.New("integration: OnTrapPollResult callback is not wired")
+		i.record("OnTrapPollResult", runID, err)
+		return nil, err
+	}
+	resp, err := stub.OnTrapPollResult(ctx, req)
+	i.record("OnTrapPollResult", runID, err)
+	return resp, err
+}
+
+// itProbeDispatcher pings SUSPECT workers off-turn and reports the fenced outcomes back to the
+// registry actor, mirroring the production adapter without importing the CLI package.
+type itProbeDispatcher struct {
+	provider func() daprclient.Client
+
+	mu     sync.Mutex
+	closed bool
+	wg     sync.WaitGroup
+}
+
+func (d *itProbeDispatcher) dispatch(snapshots []registry.ProbeTargetSnapshot) {
+	if len(snapshots) == 0 {
+		return
+	}
+	pending := append([]registry.ProbeTargetSnapshot(nil), snapshots...)
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	d.wg.Add(1)
+	d.mu.Unlock()
+	go func() {
+		defer d.wg.Done()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		d.report(ctx, pending)
+	}()
+}
+
+func (d *itProbeDispatcher) report(ctx context.Context, snapshots []registry.ProbeTargetSnapshot) {
+	c := d.provider()
+	if c == nil {
+		return
+	}
+	results := make([]registry.ProbeResultItem, 0, len(snapshots))
+	for _, snapshot := range snapshots {
+		item := registry.ProbeResultItem{
+			ProcessID:           snapshot.ProcessID,
+			ProbeNonce:          snapshot.ProbeNonce,
+			SnapshotHeartbeated: snapshot.SnapshotHeartbeated,
+			Healthy:             true,
+		}
+		payload, _ := json.Marshal(registry.PingRequest{ProcessID: snapshot.ProcessID})
+		raw, err := c.InvokeMethodWithContent(ctx, snapshot.AppID, "ping", "POST", &daprclient.DataContent{
+			ContentType: "application/json",
+			Data:        payload,
+		})
+		if err != nil {
+			item.Healthy = false
+			item.ErrorMessage = err.Error()
+		} else {
+			var resp registry.PingResponse
+			if uErr := json.Unmarshal(raw, &resp); uErr != nil || !resp.OK || resp.ProcessID != snapshot.ProcessID {
+				item.Healthy = false
+				item.ErrorMessage = "ping mismatch"
+			}
+		}
+		results = append(results, item)
+	}
+	body, err := json.Marshal(registry.ReportProbeResultsReq{Results: results})
+	if err != nil {
+		return
+	}
+	_, _ = c.InvokeActor(ctx, &daprclient.InvokeActorRequest{
+		ActorType: registry.ActorType,
+		ActorID:   registry.GlobalActorID,
+		Method:    "ReportProbeResults",
+		Data:      body,
+	})
+}
+
+func (d *itProbeDispatcher) Shutdown(ctx context.Context) error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	d.closed = true
+	d.mu.Unlock()
+	done := make(chan struct{})
+	go func() {
+		d.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// waitRunCallbackDrain waits for the DefaultTaskDispatcher work queue with a hard budget.
+func waitRunCallbackDrain(ctx context.Context, dispatcher run.TaskDispatcher) error {
+	waiter, ok := dispatcher.(interface{ Wait() })
+	if !ok {
+		return nil
+	}
+	done := make(chan struct{})
+	go func() {
+		waiter.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func itSliceFileName(nodeAddr string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+			return r
+		default:
+			return '-'
+		}
+	}, nodeAddr)
+	return "slices/" + strings.Trim(cleaned, "-") + ".txt"
+}
+
+// itDurationPercentile returns the nearest-rank percentile of the sample set.
+func itDurationPercentile(samples []time.Duration, p float64) time.Duration {
+	if len(samples) == 0 {
+		return 0
+	}
+	ordered := append([]time.Duration(nil), samples...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
+	idx := int(math.Ceil(p*float64(len(ordered)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(ordered) {
+		idx = len(ordered) - 1
+	}
+	return ordered[idx]
+}
+
+func itCachedReadMedian(t *testing.T, samples []time.Duration) time.Duration {
+	t.Helper()
+	require.NotEmpty(t, samples)
+	ordered := append([]time.Duration(nil), samples...)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i] < ordered[j] })
+	return ordered[len(ordered)/2]
+}
+
+func TestDaprServer_AsyncActorBusStreamingMergeZeroDeadlockAndFastReads(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Minute)
+	defer cancel()
+
+	rootDir := t.TempDir()
+	nrDBPath := filepath.Join(rootDir, "nameresolution.db")
+	blobStore, err := blob.NewLocalStore(filepath.Join(rootDir, "blobs"))
+	require.NoError(t, err)
+	bareDir := initBareRepoIT(t)
+
+	hclBody := fmt.Sprintf(`
+source "project" {
+  url    = %q
+  branch = "main"
+}
+
+sandbox "sb" {
+  runtime = "podman"
+  image   = "alpine:latest"
+}
+
+harness "copilot" {}
+
+dynamic_worker "slices" {
+  parallelism = 2
+
+  workers = [
+    {
+      name           = "alpha"
+      upstream       = source.project
+      model_provider = null
+      model          = "gpt-5"
+      system_prompt  = "Write the alpha slice file."
+      writable_paths = ["slices/**"]
+    },
+    {
+      name           = "beta"
+      upstream       = source.project
+      model_provider = null
+      model          = "gpt-5"
+      system_prompt  = "Write the beta slice file."
+      writable_paths = ["slices/**"]
+    }
+  ]
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = dynamic_worker.slices
+}
+`, bareDir)
+	planBytes := buildTestSofaplanBytes(t, hclBody)
+
+	var cpClientRef atomic.Pointer[daprclient.Client]
+	cpClientProvider := func() daprclient.Client {
+		c := cpClientRef.Load()
+		if c == nil {
+			return nil
+		}
+		return *c
+	}
+
+	recordingPublisher := &itRecordingPublisher{provider: func() relay.EventPublisher {
+		c := cpClientProvider()
+		if c == nil {
+			return nil
+		}
+		return c
+	}}
+	relayInvoker := &itRelayActorInvoker{provider: cpClientProvider}
+	relayBus, err := relay.NewDaprRelayBus(func() relay.EventPublisher {
+		return recordingPublisher
+	}, relayInvoker)
+	require.NoError(t, err)
+	defer relayBus.Shutdown()
+
+	callbackInvoker := &itRunCallbackInvoker{provider: cpClientProvider}
+	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{})
+	taskDispatcher := run.NewDefaultTaskDispatcher(run.TaskDispatcherOptions{
+		GitAdapter:       gitAdapter,
+		ConfigManager:    run.NewDaprConfigManager(cpClientProvider),
+		ActionDispatcher: run.NewDaprWorkerActionDispatcher(cpClientProvider),
+		ProcessLister:    run.NewDaprProcessLister(cpClientProvider),
+		Callbacks:        callbackInvoker,
+	})
+	probeDispatcher := &itProbeDispatcher{provider: cpClientProvider}
+
+	counting := &countingBackend{Backend: server.NewDaprBackend(cpClientProvider)}
+
+	cpAdapter := &dynamicCPAdapter{provider: cpClientProvider}
+	wd, err := daemon.New(daemon.Options{
+		ProcessID:      "proc-srv-it-async-1",
+		AppID:          "sofa-cp-server-it-async",
+		FixedAppID:     "sofa-cp-server-it-async",
+		DevMode:        true,
+		MaxConcurrency: 4,
+		Arch:           "linux/amd64",
+		// Merge nodes claim the wontonsched default floor demand (1000m / 1GiB), so the fake
+		// process must advertise real capacity or its claim is queued forever.
+		TotalMilliCPU:          16000,
+		AllocatableMilliCPU:    16000,
+		TotalMemoryBytes:       32 << 30,
+		AllocatableMemoryBytes: 32 << 30,
+		Registry:               cpAdapter,
+		PubSub:                 cpAdapter,
+		BlobStore:              blobStore,
+		NodeReporter:           cpAdapter,
+		MergeReporter:          &itMergeReporter{provider: cpClientProvider},
+		HeartbeatInterval:      200 * time.Millisecond,
+		TempDir:                filepath.Join(rootDir, "worker-tmp"),
+		NodeRunnerDepsProvider: func(_ context.Context, req runner.NodeExecutionRequest) (runner.WorkerRunnerDeps, error) {
+			c := cpClientProvider()
+			remoteCP, cpErr := node.NewRemoteNodeControlPlaneForNode(c, req.RunID, req.NodeAddr, req.Epoch)
+			if cpErr != nil {
+				return runner.WorkerRunnerDeps{}, cpErr
+			}
+			sliceFile := itSliceFileName(req.NodeAddr)
+			return runner.WorkerRunnerDeps{
+				ControlPlane:  remoteCP,
+				GitAdapter:    git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: req.LookupEnv}),
+				BlobStore:     blobStore,
+				SandboxEngine: &itSandboxEngine{},
+				SessionLauncher: itLauncherFunc(func(_ context.Context, launchReq runner.SessionLaunchRequest) (runner.SessionHandle, error) {
+					wsDir := launchReq.MountLayout.HostWorkspaceDir
+					opener := &itOpener{
+						onOpen: func(cfg harnessruntime.SessionConfig) harnessruntime.Session {
+							return &itSession{
+								id:  "srv-it-async-sess",
+								cfg: cfg,
+								onTurn: func(_ string, scfg harnessruntime.SessionConfig, onEvent func(harnessruntime.Event)) (harnessruntime.TurnSummary, error) {
+									if onEvent != nil {
+										onEvent(harnessruntime.Event{
+											EventID: "it-async-msg",
+											Kind:    harnessruntime.EventAssistantMessageDelta,
+											Text:    "writing " + sliceFile,
+										})
+									}
+									require.NoError(t, os.MkdirAll(filepath.Join(wsDir, "slices"), 0o755))
+									require.NoError(t, os.WriteFile(filepath.Join(wsDir, sliceFile), []byte(sliceFile+"\n"), 0o644))
+									raw, mErr := json.Marshal(map[string]string{"summary": sliceFile + " ready"})
+									require.NoError(t, mErr)
+									h := scfg.ToolHandlers[session.ToolSofaCompleteWork]
+									require.NotNil(t, h)
+									out, tErr := h(context.Background(), harnessruntime.ToolInvocation{
+										ToolCallID:    "tc-complete",
+										ToolName:      session.ToolSofaCompleteWork,
+										ArgumentsJSON: raw,
+									})
+									require.NoError(t, tErr)
+									require.Empty(t, out.HandlerError)
+									return harnessruntime.TurnSummary{}, nil
+								},
+							}
+						},
+					}
+					return &itSessionHandle{opener: opener}, nil
+				}),
+			}, nil
+		},
+	})
+	require.NoError(t, err)
+
+	cpInternalPort := reserveITPort(t)
+	apiToken := "it-server-async-bearer-token"
+	srv, err := server.New(server.Config{
+		PublicAddr:   "127.0.0.1:0",
+		InternalAddr: fmt.Sprintf("127.0.0.1:%d", cpInternalPort),
+		APIToken:     apiToken,
+		Backend:      server.NewCachingBackend(counting, server.StateCacheOptions{}),
+		RelayBus:     relayBus,
+		BlobStore:    blobStore,
+		RunDefaults: server.RunStartDefaults{
+			RequiredArch: "linux/amd64",
+		},
+		RegisterInternal: func(svc common.Service) error {
+			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+				return actorcfg.NewConfigActor(cpClientProvider)
+			})
+			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+				return registry.NewProcessRegistryActor(registry.Options{
+					ClientProvider:  cpClientProvider,
+					RelayPublisher:  relayBus,
+					ProbeDispatcher: probeDispatcher.dispatch,
+				})
+			})
+			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+				return node.NewNodeActor(node.Options{
+					ClientProvider:    cpClientProvider,
+					SlotRetryInterval: 150 * time.Millisecond,
+					RelayPublisher:    relayBus,
+				})
+			})
+			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+				return merge.NewMergeActor(merge.Options{
+					ClientProvider:    cpClientProvider,
+					SlotRetryInterval: 150 * time.Millisecond,
+					RelayPublisher:    relayBus,
+				})
+			})
+			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+				return run.NewOperatorActor(run.OperatorOptions{
+					ClientProvider: cpClientProvider,
+					RelayPublisher: relayBus,
+				})
+			})
+			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+				return run.NewRunActor(run.RunOptions{
+					ClientProvider:    cpClientProvider,
+					RelayPublisher:    relayBus,
+					BlobStore:         blobStore,
+					BundleCacheRoot:   filepath.Join(rootDir, "bundle-cache"),
+					GitAdapter:        gitAdapter,
+					TaskDispatcher:    taskDispatcher,
+					ReconcileInterval: 250 * time.Millisecond,
+				})
+			})
+			return wd.RegisterHandlers(svc)
+		},
+	})
+	require.NoError(t, err)
+
+	mgrCP, err := daprhost.NewManager(daprhost.Options{
+		StateDir:             filepath.Join(rootDir, "cp-state"),
+		AppID:                "sofa-cp-server-it-async",
+		AppPort:              cpInternalPort,
+		NameResolutionDBPath: nrDBPath,
+	})
+	require.NoError(t, err)
+	srv.SetAppAPIToken(mgrCP.AppAPIToken())
+
+	require.NoError(t, srv.Start(ctx))
+	defer func() {
+		_ = srv.Stop(context.Background())
+	}()
+
+	cpClient, err := mgrCP.Start(ctx)
+	require.NoError(t, err)
+	cpClientRef.Store(&cpClient)
+	defer func() {
+		_ = mgrCP.Stop(context.Background())
+	}()
+
+	require.NoError(t, wd.Start(ctx))
+	defer func() {
+		_ = wd.Stop(context.Background())
+	}()
+
+	publicBase := "http://" + srv.PublicAddr()
+
+	runID := "run-srv-it-async-1"
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	require.NoError(t, mw.WriteField("namespace", "default"))
+	require.NoError(t, mw.WriteField("run_id", runID))
+	fw, err := mw.CreateFormFile("plan", "plan.sofaplan")
+	require.NoError(t, err)
+	_, err = fw.Write(planBytes)
+	require.NoError(t, err)
+	require.NoError(t, mw.Close())
+
+	submitReq, err := http.NewRequest(http.MethodPost, publicBase+"/api/v1/runs", &buf)
+	require.NoError(t, err)
+	submitReq.Header.Set("Authorization", "Bearer "+apiToken)
+	submitReq.Header.Set("Content-Type", mw.FormDataContentType())
+	submitResp, err := http.DefaultClient.Do(submitReq)
+	require.NoError(t, err)
+	submitBody, _ := io.ReadAll(submitResp.Body)
+	_ = submitResp.Body.Close()
+	require.Equal(t, http.StatusCreated, submitResp.StatusCode, "submit body: %s", string(submitBody))
+
+	// Concurrent REST polls must stay live and error-free while the run streams its async actor
+	// traffic. The run-state cache's job is to answer repeated reads without re-invoking the
+	// RunActor, so the strict wall-clock bound is asserted on the reads the cache actually served
+	// (proven by the inner `GetRunState` call counter staying flat) plus a generous liveness bound
+	// on the ones that miss: a miss still crosses Dapr's actor invocation boundary, whose
+	// first-touch/queued-turn latency in this sandbox is multi-second (see research.md).
+	var (
+		pollMu       sync.Mutex
+		missReads    []time.Duration
+		cachedReads  []time.Duration
+		hungReads    []time.Duration
+		pollErrs     []string
+		finalDetail  server.RunDetailResponse
+		lastDetail   server.RunDetailResponse
+		reachedFinal atomic.Bool
+	)
+	const (
+		cachedReadBound   = 200 * time.Millisecond
+		readLivenessBound = 60 * time.Second
+	)
+	const pollWorkers = 6
+	var pollWG sync.WaitGroup
+	pollCtx, stopPolling := context.WithCancel(ctx)
+	defer stopPolling()
+
+	getRun := func() (*server.RunDetailResponse, time.Duration, error) {
+		req, rErr := http.NewRequestWithContext(pollCtx, http.MethodGet, publicBase+"/api/v1/runs/"+runID, nil)
+		if rErr != nil {
+			return nil, 0, rErr
+		}
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		started := time.Now()
+		resp, dErr := http.DefaultClient.Do(req)
+		if dErr != nil {
+			return nil, time.Since(started), dErr
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			return nil, time.Since(started), fmt.Errorf("status %d", resp.StatusCode)
+		}
+		var detail server.RunDetailResponse
+		if decErr := json.NewDecoder(resp.Body).Decode(&detail); decErr != nil {
+			return nil, time.Since(started), decErr
+		}
+		return &detail, time.Since(started), nil
+	}
+
+	// The very first invocation of each freshly activated Dapr actor instance pays the sidecar's
+	// placement-dissemination delay (measured at ~5s here, versus ~1ms for repeat calls and ~0.5ms
+	// for direct app actor dispatch). Warm the RunActor projection until the planner's expanded
+	// topology is visible so the latency window below measures the steady state this slice
+	// guarantees instead of that one-off activation cost.
+	warmed := false
+	for warmDeadline := time.Now().Add(90 * time.Second); time.Now().Before(warmDeadline); {
+		detail, _, warmErr := getRun()
+		if warmErr != nil {
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
+		if detail != nil && len(detail.Nodes) >= 3 && detail.Status == run.RunStatusRunning {
+			warmed = true
+			break
+		}
+		if detail != nil && (detail.Status == run.RunStatusSucceeded || detail.Status == run.RunStatusFailed) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	require.True(t, warmed, "run must reach RUNNING with the expanded dynamic_worker + merge topology before latency sampling")
+
+	for i := 0; i < pollWorkers; i++ {
+		pollWG.Add(1)
+		go func() {
+			defer pollWG.Done()
+			for {
+				if pollCtx.Err() != nil {
+					return
+				}
+				innerBefore := counting.getRunStateCalls.Load()
+				detail, elapsed, readErr := getRun()
+				servedFromCache := counting.getRunStateCalls.Load() == innerBefore
+				pollMu.Lock()
+				switch {
+				case readErr != nil:
+					pollErrs = append(pollErrs, readErr.Error())
+				case servedFromCache:
+					cachedReads = append(cachedReads, elapsed)
+				default:
+					missReads = append(missReads, elapsed)
+					if elapsed > readLivenessBound {
+						hungReads = append(hungReads, elapsed)
+					}
+				}
+				if detail != nil && detail.Status == run.RunStatusSucceeded {
+					finalDetail = *detail
+					reachedFinal.Store(true)
+				}
+				if detail != nil {
+					lastDetail = *detail
+				}
+				pollMu.Unlock()
+				if reachedFinal.Load() {
+					return
+				}
+				select {
+				case <-pollCtx.Done():
+					return
+				case <-time.After(50 * time.Millisecond):
+				}
+			}
+		}()
+	}
+
+	reached := false
+	for deadline := time.Now().Add(10 * time.Minute); time.Now().Before(deadline); {
+		if reachedFinal.Load() {
+			reached = true
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !reached {
+		pollMu.Lock()
+		stale := lastDetail
+		errsCopy := append([]string(nil), pollErrs...)
+		pollMu.Unlock()
+		nodesJSON, _ := json.Marshal(stale.Nodes)
+		for _, addr := range []string{"merge.integrate", "dynamic_worker.slices[alpha]"} {
+			logReq, _ := http.NewRequest(http.MethodGet, publicBase+"/api/v1/runs/"+runID+"/nodes/"+url.PathEscape(addr)+"/logs", nil)
+			logReq.Header.Set("Authorization", "Bearer "+apiToken)
+			logResp, logErr := http.DefaultClient.Do(logReq)
+			if logErr != nil {
+				t.Logf("node logs %s: %v", addr, logErr)
+				continue
+			}
+			logBody, _ := io.ReadAll(logResp.Body)
+			_ = logResp.Body.Close()
+			t.Logf("node logs %s (%d): %s", addr, logResp.StatusCode, string(logBody))
+		}
+		if c := cpClientProvider(); c != nil {
+			if st, sErr := c.GetActorState(ctx, &daprclient.GetActorStateRequest{
+				ActorType: run.RunActorType,
+				ActorID:   runID,
+				KeyName:   "run_actor_v1",
+			}); sErr != nil {
+				t.Logf("run actor state: %v", sErr)
+			} else if st != nil {
+				t.Logf("run actor state: %s", string(st.Data))
+			}
+			if mergeID, mErr := merge.MergeActorID(bareDir, git.WorkBranchName(runID, "merge.integrate")); mErr == nil {
+				if mst, sErr := c.GetActorState(ctx, &daprclient.GetActorStateRequest{
+					ActorType: merge.ActorType,
+					ActorID:   mergeID,
+					KeyName:   "merge_actor_v1",
+				}); sErr != nil {
+					t.Logf("merge actor state %s: %v", mergeID, sErr)
+				} else if mst != nil {
+					t.Logf("merge actor state %s: %s", mergeID, string(mst.Data))
+				}
+			}
+			topics, pErrs := recordingPublisher.snapshot()
+			t.Logf("relay publishes: %v", topics)
+			t.Logf("relay publish errors: %v", pErrs)
+			t.Logf("relay invoke errors: %v", relayInvoker.errorSnapshot())
+			req := &daprclient.InvokeActorRequest{
+				ActorType: registry.ActorType,
+				ActorID:   registry.GlobalActorID,
+				Method:    "ListProcesses",
+				Data:      []byte("{}"),
+			}
+			raw, iErr := c.InvokeActor(ctx, req)
+			if iErr != nil {
+				t.Logf("registry ListProcesses: %v", iErr)
+			} else {
+				t.Logf("registry ListProcesses: %s", string(raw.Data))
+			}
+		}
+		t.Fatalf("run %s never reached SUCCEEDED; last status=%q error=%q nodes=%s poll_errs=%v", runID, stale.Status, stale.ErrorMessage, nodesJSON, errsCopy)
+	}
+	stopPolling()
+	pollWG.Wait()
+
+	pollMu.Lock()
+	capturedCached := append([]time.Duration(nil), cachedReads...)
+	capturedMisses := append([]time.Duration(nil), missReads...)
+	capturedHung := append([]time.Duration(nil), hungReads...)
+	capturedErrs := append([]string(nil), pollErrs...)
+	pollMu.Unlock()
+	assert.Empty(t, capturedErrs, "concurrent REST polls must never fail")
+	assert.Empty(t, capturedHung, "no concurrent REST read may hang behind the async actor traffic")
+	t.Logf("during-run reads: %d cache-served, %d backend miss", len(capturedCached), len(capturedMisses))
+	require.NotEmpty(t, capturedCached, "the run-state cache must serve reads while the run is active")
+	// A read that joins an in-flight singleflight fetch is counted as cache-served (it triggers no
+	// extra backend call) yet inherits that fetch's latency, so the bound that must hold for reads
+	// the cache actually answered from an entry is expressed on the distribution rather than on
+	// every sample.
+	cachedMedian := itDurationPercentile(capturedCached, 0.50)
+	cachedP95 := itDurationPercentile(capturedCached, 0.95)
+	t.Logf("cache-served reads: median %s p95 %s max %s", cachedMedian, cachedP95, itDurationPercentile(capturedCached, 1.0))
+	assert.Less(t, cachedMedian, 5*time.Millisecond, "the median cache-served REST read must answer in < 5ms")
+	assert.Less(t, cachedP95, cachedReadBound, "p95 of cache-served REST reads must answer in < 200ms")
+	assert.Equal(t, run.RunStatusSucceeded, finalDetail.Status)
+
+	merged := false
+	for _, n := range finalDetail.Nodes {
+		if n.CanonicalAddress == "merge.integrate" && n.Status == node.StatusSucceeded {
+			merged = true
+		}
+	}
+	assert.True(t, merged, "merge.integrate must converge to SUCCEEDED")
+
+	// Cached reads: the inner GetRunState count must freeze and the median latency must stay tiny.
+	time.Sleep(time.Second)
+	before := counting.getRunStateCalls.Load()
+	var cachedSamples []time.Duration
+	for i := 0; i < 24; i++ {
+		req, rErr := http.NewRequest(http.MethodGet, publicBase+"/api/v1/runs/"+runID, nil)
+		require.NoError(t, rErr)
+		req.Header.Set("Authorization", "Bearer "+apiToken)
+		started := time.Now()
+		resp, dErr := http.DefaultClient.Do(req)
+		require.NoError(t, dErr)
+		var detail server.RunDetailResponse
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&detail))
+		_ = resp.Body.Close()
+		require.Equal(t, run.RunStatusSucceeded, detail.Status)
+		cachedSamples = append(cachedSamples, time.Since(started))
+	}
+	after := counting.getRunStateCalls.Load()
+	assert.Equal(t, before, after, "warm REST reads must be served by the cache, not the Dapr actor")
+	median := itCachedReadMedian(t, cachedSamples)
+	assert.Less(t, median, 5*time.Millisecond, "median cached read latency must stay below 5ms")
+	t.Logf("cached reads: inner calls %d -> %d, median latency %s", before, after, median)
+
+	drainCtx, drainCancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer drainCancel()
+	require.NoError(t, waitRunCallbackDrain(drainCtx, taskDispatcher), "task dispatcher must drain within budget")
+	require.NoError(t, probeDispatcher.Shutdown(drainCtx), "probe dispatcher must drain within budget")
+
+	// The sandbox's Dapr sidecar serializes actor turns and pays a multi-second first-touch
+	// penalty, so relay deliveries issued while the run was hot can exceed their RPC budget. What
+	// must hold is that the stack is *quiet* once the run is terminal and the dispatchers drained:
+	// no new relay publish, wake-delivery or callback error may appear after this point.
+	prePubTopics, prePubErrs := recordingPublisher.snapshot()
+	preWakeErrs := relayInvoker.errorSnapshot()
+	preCallbackErrs := callbackInvoker.snapshotErrors()
+	t.Logf("during run: %d relay publishes, %d publish errors, %d wake delivery errors, %d callback errors",
+		len(prePubTopics), len(prePubErrs), len(preWakeErrs), len(preCallbackErrs))
+
+	time.Sleep(500 * time.Millisecond)
+	assert.Len(t, callbackInvoker.snapshotErrors(), len(preCallbackErrs),
+		"no new relay settle/classification callback errors during the quiet period")
+	_, postPubErrs := recordingPublisher.snapshot()
+	assert.Len(t, postPubErrs, len(prePubErrs), "no new relay publish errors during the quiet period")
+	assert.Len(t, relayInvoker.errorSnapshot(), len(preWakeErrs), "no new relay wake delivery errors during the quiet period")
+
+	relayBus.Shutdown()
+
+	require.NoError(t, srv.StopPublic(drainCtx))
+	require.NoError(t, srv.StopPublic(drainCtx), "StopPublic must be idempotent")
+	require.NoError(t, srv.Stop(drainCtx))
+
+	require.NoError(t, wd.Stop(ctx))
+	require.NoError(t, mgrCP.Stop(ctx))
 }

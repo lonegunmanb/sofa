@@ -13,6 +13,7 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 )
 
@@ -229,29 +230,44 @@ func (h *WSHub) HandlePubSubEvent(_ context.Context, topic string, rawData []byt
 	return nil
 }
 
-// registerPubSubHandlers subscribes the internal Dapr service to sofa-events and sofa.run.events.
+// pubSubSubscription is one internal-topic handler registration.
+type pubSubSubscription struct {
+	topic  string
+	route  string
+	handle func(ctx context.Context, e *common.TopicEvent) (bool, error)
+}
+
+// registerPubSubHandlers subscribes the internal Dapr service to sofa-events, sofa.run.events and,
+// when a relay bus is configured, the actor outbox/wake topics. Every handler is mounted on the
+// internal callback service only.
 func (s *Server) registerPubSubHandlers(svc common.Service) error {
-	subs := []struct {
-		topic string
-		route string
-	}{
-		{topic: daemon.EventsTopic, route: "/pubsub/sofa-events"},
-		{topic: run.DefaultRunEventsTopic, route: "/pubsub/sofa-run-events"},
+	subs := []pubSubSubscription{
+		{topic: daemon.EventsTopic, route: "/pubsub/sofa-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
+			return false, s.HandlePubSubEvent(ctx, daemon.EventsTopic, e.RawData)
+		}},
+		{topic: run.DefaultRunEventsTopic, route: "/pubsub/sofa-run-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
+			return false, s.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic, e.RawData)
+		}},
+	}
+	if s.cfg.RelayBus != nil {
+		subs = append(subs,
+			pubSubSubscription{topic: protocol.TopicActorBus, route: "/pubsub/sofa-actor-bus", handle: s.cfg.RelayBus.HandleOutboxEvent},
+			pubSubSubscription{topic: protocol.TopicActorWake, route: "/pubsub/sofa-actor-wake", handle: s.cfg.RelayBus.HandleWakeEvent},
+		)
 	}
 	for _, sub := range subs {
-		topic := sub.topic
+		handler := sub.handle
 		if err := svc.AddTopicEventHandler(&common.Subscription{
 			PubsubName: daprhost.PubSubComponentName,
-			Topic:      topic,
+			Topic:      sub.topic,
 			Route:      sub.route,
 		}, func(ctx context.Context, e *common.TopicEvent) (bool, error) {
 			if e == nil {
 				return false, nil
 			}
-			_ = s.hub.HandlePubSubEvent(ctx, topic, e.RawData)
-			return false, nil
+			return handler(ctx, e)
 		}); err != nil {
-			return fmt.Errorf("server: subscribe topic %q: %w", topic, err)
+			return fmt.Errorf("server: subscribe topic %q: %w", sub.topic, err)
 		}
 	}
 	return nil
