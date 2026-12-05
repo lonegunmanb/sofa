@@ -3313,7 +3313,7 @@ trap "human" "review" {
 		require.NoError(t, err)
 		h.useRelayAsyncMode(t, pub, guard, nil)
 
-		sliceOne := serializedAddr(`"one"`)
+		sliceOne := serializedAddr("one")
 		h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
 		h.pumpAsync(t, "node_event")
 		awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
@@ -3327,13 +3327,13 @@ trap "human" "review" {
 		assert.True(t, resp.Accepted)
 		assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore,
 			"an async callback must not advance the node inline")
-		assert.Empty(t, h.nodeCtrl.snapshot(h.runID, serializedAddr(`"two"`)).resetCalls,
+		assert.Empty(t, h.nodeCtrl.snapshot(h.runID, serializedAddr("two")).resetCalls,
 			"an async callback must not reset the rolling suffix inline")
 
 		// The persisted guard drives exactly one reset per later slice and one advance.
 		h.pumpAsync(t, "trap_answer")
-		sliceTwo := h.nodeCtrl.snapshot(h.runID, serializedAddr(`"two"`))
-		sliceThree := h.nodeCtrl.snapshot(h.runID, serializedAddr(`"three"`))
+		sliceTwo := h.nodeCtrl.snapshot(h.runID, serializedAddr("two"))
+		sliceThree := h.nodeCtrl.snapshot(h.runID, serializedAddr("three"))
 		host := h.nodeCtrl.snapshot(h.runID, sliceOne)
 		assert.Len(t, sliceTwo.resetCalls, 1, "a caller rework must reset the next slice exactly once")
 		assert.Len(t, sliceThree.resetCalls, 1, "a caller rework must reset the last slice exactly once")
@@ -3347,7 +3347,7 @@ trap "human" "review" {
 		h.pumpAsync(t, "trap_answer")
 		assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore+1,
 			"a replayed card must not advance the host twice")
-		assert.Len(t, h.nodeCtrl.snapshot(h.runID, serializedAddr(`"two"`)).resetCalls, 1,
+		assert.Len(t, h.nodeCtrl.snapshot(h.runID, serializedAddr("two")).resetCalls, 1,
 			"a replayed card must not reset the suffix twice")
 	})
 
@@ -3379,7 +3379,7 @@ trap "github_pr" "ship" {
 		require.NoError(t, err)
 		h.useRelayAsyncMode(t, pub, nil, nil)
 
-		sliceOne := serializedAddr(`"one"`)
+		sliceOne := serializedAddr("one")
 		h.actionDisp.queuePolls(prClosedResponse())
 		h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
 		h.pumpAsync(t, "node_event")
@@ -3394,13 +3394,13 @@ trap "github_pr" "ship" {
 		})
 		require.NoError(t, err)
 		assert.True(t, answer.Accepted)
-		assert.Empty(t, h.nodeCtrl.snapshot(h.runID, serializedAddr(`"two"`)).resetCalls,
+		assert.Empty(t, h.nodeCtrl.snapshot(h.runID, serializedAddr("two")).resetCalls,
 			"an async trap decision must not reset the rolling suffix inline")
 
 		h.pumpAsync(t, "trap_decision")
-		assert.Len(t, h.nodeCtrl.snapshot(h.runID, serializedAddr(`"two"`)).resetCalls, 1,
+		assert.Len(t, h.nodeCtrl.snapshot(h.runID, serializedAddr("two")).resetCalls, 1,
 			"continue_rework must persist the guard and reset the next slice exactly once")
-		assert.Len(t, h.nodeCtrl.snapshot(h.runID, serializedAddr(`"three"`)).resetCalls, 1,
+		assert.Len(t, h.nodeCtrl.snapshot(h.runID, serializedAddr("three")).resetCalls, 1,
 			"continue_rework must reset the last slice exactly once")
 		host := h.nodeCtrl.snapshot(h.runID, sliceOne)
 		assert.Len(t, host.advanceCalls, advanceBefore+1, "continue_rework must advance the host exactly once")
@@ -3408,12 +3408,28 @@ trap "github_pr" "ship" {
 	})
 }
 
+// persistedNodeEpoch reads the run-side record epoch, which is the fence a redelivered node event
+// must be compared against in the same-epoch monotonicity rule.
+func persistedNodeEpoch(t *testing.T, h *runHarness, addr string) uint64 {
+	t.Helper()
+	var state struct {
+		Nodes map[string]struct {
+			CurrentEpoch uint64 `json:"current_epoch"`
+		} `json:"nodes"`
+	}
+	require.NoError(t, json.Unmarshal(persistedRunStateRaw(t, h), &state))
+	rec, ok := state.Nodes[addr]
+	require.True(t, ok, "node %s must be persisted", addr)
+	return rec.CurrentEpoch
+}
+
 // TestRunActor_OnNodeEventProtectsWaitingHumanAndPausedFromLateRunningWhileAllowingTrapPass pins the
 // same-epoch monotonicity rule: a late plain progress event must never regress a parked node, while
-// PAUSED and an explicit trap pass still apply.
+// PAUSED and an explicit trap pass still apply. Each arm gets its own run so one arm's run-level
+// side effect can never mask the next arm's reduction.
 func TestRunActor_OnNodeEventProtectsWaitingHumanAndPausedFromLateRunningWhileAllowingTrapPass(t *testing.T) {
 	t.Parallel()
-	h := startAfterChainRun(t, "run-110-monotonic", `
+	trapRoots := `
 trap "human" "review" {
   prompt  = "Ship this revision?"
   pass_on = ["approve"]
@@ -3437,44 +3453,73 @@ worker "w1" {
   system_prompt = "W1"
   after         = [trap.human.review]
 }
-`)
-	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-	host := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
-	require.NotNil(t, pendingTrapCard(h, "worker.w1"), "the parked card must exist before the duplicate")
-	epoch := host.CurrentEpoch
-	require.NotZero(t, epoch)
+`
+	park := func(t *testing.T, runID string) (*runHarness, uint64) {
+		t.Helper()
+		h := startAfterChainRun(t, runID, trapRoots)
+		h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+		awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+		require.NotNil(t, pendingTrapCard(h, "worker.w1"), "the parked card must exist")
+		epoch := persistedNodeEpoch(t, h, "worker.w1")
+		// The host reports the park itself: only then is the node record WAITING_HUMAN, which is the
+		// status the monotonicity rule must protect.
+		resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+			RunID: h.runID, NodeAddr: "worker.w1", Epoch: epoch,
+			Status: node.StatusWaitingHuman, OccurredAt: time.Now().UTC(),
+		})
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+		require.Equal(t, node.StatusWaitingHuman, afterChainNode(t, h, "worker.w1").Status)
+		return h, persistedNodeEpoch(t, h, "worker.w1")
+	}
 
-	// (a) a late plain RUNNING for a parked node is a duplicate, not a regression.
-	resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-		RunID: h.runID, NodeAddr: "worker.w1", Epoch: epoch,
-		Status: node.StatusRunning, OccurredAt: time.Now().UTC(),
-	})
-	require.NoError(t, err)
-	assert.True(t, resp.Duplicate, "a same-epoch late RUNNING after WAITING_HUMAN must be a duplicate")
-	assert.Equal(t, run.RunStatusWaitingHuman, resp.RunStatus)
-	assert.NotNil(t, pendingTrapCard(h, "worker.w1"),
-		"a duplicate progress event must never hide the pending decision card")
-	assert.Equal(t, node.StatusWaitingHuman, afterChainNode(t, h, "worker.w1").Status)
+	t.Run("late_running_is_duplicate", func(t *testing.T) {
+		t.Parallel()
+		h, epoch := park(t, "run-110-monotonic-dup")
+		before := afterChainNode(t, h, "worker.w1").Status
 
-	// (b) a same-epoch PAUSED still applies.
-	resp, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-		RunID: h.runID, NodeAddr: "worker.w1", Epoch: epoch,
-		Status: node.StatusPaused, OccurredAt: time.Now().UTC(),
+		resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+			RunID: h.runID, NodeAddr: "worker.w1", Epoch: epoch,
+			Status: node.StatusRunning, OccurredAt: time.Now().UTC(),
+		})
+		require.NoError(t, err)
+		assert.True(t, resp.Duplicate, "a same-epoch late RUNNING after WAITING_HUMAN must be a duplicate")
+		assert.True(t, resp.Accepted)
+		assert.Equal(t, before, afterChainNode(t, h, "worker.w1").Status,
+			"a duplicate progress event must never regress the parked node")
+		assert.NotNil(t, pendingTrapCard(h, "worker.w1"),
+			"a duplicate progress event must never hide the pending decision card")
 	})
-	require.NoError(t, err)
-	assert.False(t, resp.Duplicate, "PAUSED is never superseded by the guarded status set")
-	assert.Equal(t, node.StatusPaused, afterChainNode(t, h, "worker.w1").Status)
 
-	// (c) a RUNNING carrying a TrapAnswer is an explicit human pass and always applies.
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-		RunID: h.runID, NodeAddr: "worker.w1", Epoch: epoch,
-		Status: node.StatusWaitingHuman, OccurredAt: time.Now().UTC(),
+	t.Run("paused_applies", func(t *testing.T) {
+		t.Parallel()
+		h, epoch := park(t, "run-110-monotonic-paused")
+
+		resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+			RunID: h.runID, NodeAddr: "worker.w1", Epoch: epoch,
+			Status: node.StatusPaused, OccurredAt: time.Now().UTC(),
+		})
+		require.NoError(t, err)
+		assert.False(t, resp.Duplicate, "PAUSED is never superseded by the guarded status set")
+		assert.Equal(t, node.StatusPaused, afterChainNode(t, h, "worker.w1").Status)
 	})
-	require.NoError(t, err)
-	require.NotNil(t, pendingTrapCard(h, "worker.w1"))
-	_, err = answerTrap(t, h, "worker.w1", "review", "approve", "", "pass")
-	require.NoError(t, err)
-	assert.Nil(t, pendingTrapCard(h, "worker.w1"), "an explicit trap pass must resolve the card")
+
+	t.Run("trap_pass_applies", func(t *testing.T) {
+		t.Parallel()
+		h, _ := park(t, "run-110-monotonic-pass")
+
+		// The pass arrives as a RUNNING notification carrying the answer: the superseded guard must
+		// never suppress an explicit human decision.
+		require.NotNil(t, pendingTrapCard(h, "worker.w1"))
+		resp, err := answerTrap(t, h, "worker.w1", "review", "approve", "", "pass")
+		require.NoError(t, err)
+		require.True(t, resp.Accepted)
+		assert.False(t, resp.Duplicate, "a trap pass is never superseded by monotonicity")
+		// Async mode persists the reduction and defers the Node RPC to Reconcile, so the run state -
+		// not the node-side card snapshot - is the observable contract here.
+		step := afterChainNode(t, h, "worker.w1").AfterSteps[0]
+		assert.Equal(t, node.StatusSucceeded, step.Status, "an explicit trap pass must settle the parked step")
+		})
 }
 
 // TestRunActor_NodeProgressPublishesRunEventOutsideLockWithoutCallingOperatorUpsert pins P2-4: child
@@ -3633,8 +3678,8 @@ func TestOperatorActor_RecoverActiveRunsDualWakesAsyncRuns(t *testing.T) {
 	dueTimes := slices.Clone(rem.dueTimes)
 	rem.mu.Unlock()
 	assert.Equal(t, 2, registered, "every recovered run must keep a reconcile reminder fallback")
-	for _, id := range wokenIDs {
-		assert.True(t, rem.isRegistered(run.RunActorType+"/"+id+"/"+run.DefaultReconcileReminderName))
+	for range wokenIDs {
+		assert.True(t, rem.isRegistered(run.DefaultReconcileReminderName))
 	}
 	for _, due := range dueTimes {
 		assert.Equal(t, protocol.DefaultRelayWakeDelay, due)

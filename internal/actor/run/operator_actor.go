@@ -265,9 +265,9 @@ func (a *OperatorActor) RecoverActiveRuns(ctx context.Context, req *RecoverActiv
 
 	resp := &RecoverActiveRunsResp{}
 	for _, runID := range toWake {
-		if publisher != nil || reminders != nil {
-			// Dual wake: the relay wake is the primary path, the reminder guarantees progress in a
-			// deployment that has no relay bus. Neither is allowed to block recovery.
+		if publisher != nil {
+			// Dual wake: the relay wake is the primary path, the reminder guarantees progress for
+			// an embedded deployment that has no relay bus. Neither may block recovery.
 			wakeCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
 			if publisher != nil {
 				_ = publisher.PublishWake(wakeCtx, protocol.WakeEnvelope{
@@ -287,6 +287,20 @@ func (a *OperatorActor) RecoverActiveRuns(ctx context.Context, req *RecoverActiv
 					DefaultReconcileInterval,
 				)
 			}
+			cancel()
+			resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
+			continue
+		}
+		if reconciler == nil && reminders != nil {
+			wakeCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+			_ = reminders.EnsureReconcileReminder(
+				wakeCtx,
+				RunActorType,
+				runID,
+				DefaultReconcileReminderName,
+				protocol.DefaultRelayWakeDelay,
+				DefaultReconcileInterval,
+			)
 			cancel()
 			resp.RecoveredRunIDs = append(resp.RecoveredRunIDs, runID)
 			continue

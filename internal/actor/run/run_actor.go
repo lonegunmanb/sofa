@@ -4339,7 +4339,10 @@ func isSupersededSameEpochProgressEvent(rec *nodeStateRecord, notice *node.NodeE
 		node.StatusWaitingHuman, node.StatusPaused:
 		return true
 	}
-	return rec.AfterChainResolved
+	// AfterChainResolved is NOT a terminality signal: applyAfterChain latches it as soon as the
+	// chain is materialized (an empty chain latches it immediately), so treating it as "finished"
+	// would swallow legitimate QUEUED_SLOT/SCHEDULED -> RUNNING progress for every host node.
+	return false
 }
 
 func cloneFallbackAdvanceGuard(guard *fallbackAdvanceGuard) *fallbackAdvanceGuard {
