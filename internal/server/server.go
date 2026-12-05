@@ -61,6 +61,9 @@ type Config struct {
 	RegisterInternal func(svc common.Service) error
 	RunDefaults      RunStartDefaults
 	Clock            func() time.Time
+	// BranchAnchorer materializes the branch pointers a diverged Run depends on. It is nil when the
+	// deployment cannot reach a Git remote, in which case `POST .../diverge` answers 503.
+	BranchAnchorer BranchAnchorer
 }
 
 // Server manages physically isolated public REST/WebSocket and internal Dapr callback listeners.
@@ -95,6 +98,12 @@ type Server struct {
 	planVarsMu      sync.Mutex
 	planVarsEntries map[string]planVarsEntry
 	planVarsOrder   []string
+
+	// planArchiveMu guards the bounded per-PlanSHA256 compiled-archive cache so opening the node
+	// editor twice never re-downloads or re-unpacks the same plan. It is never held across blob I/O.
+	planArchiveMu      sync.Mutex
+	planArchiveEntries map[string]planArchiveEntry
+	planArchiveOrder   []string
 }
 
 // New validates security invariants and builds the dual-port Server without binding sockets yet.
@@ -169,6 +178,8 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 
 			authed.Get("/runs/{run_id}/nodes/{node_id}", s.handleGetNode)
 			authed.Get("/runs/{run_id}/nodes/{node_id}/logs", s.handleGetNodeLogs)
+			authed.Get("/runs/{run_id}/nodes/{node_id}/hcl", s.handleNodeHCL)
+			authed.Post("/runs/{run_id}/nodes/{node_id}/diverge", s.handleDivergeRun)
 			authed.Post("/runs/{run_id}/nodes/{node_id}/rerun", s.handleRerunNode)
 			authed.Get("/runs/{run_id}/nodes/{node_id}/messages", s.handleListBoardMessages)
 			authed.Post("/runs/{run_id}/nodes/{node_id}/messages", s.handlePostBoardMessage)

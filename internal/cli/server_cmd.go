@@ -475,6 +475,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		Backend:          server.NewDaprBackend(cpClientProvider),
 		Workers:          adapter,
 		BlobStore:        blobStore,
+		BranchAnchorer:   git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: lookupEnvFunc(opts)}),
 		UIHandler:        resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch:          platform.Key(),
@@ -653,6 +654,7 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 		Backend:          server.NewDaprBackend(cpClientProvider),
 		Workers:          &daprControlPlaneAdapter{provider: cpClientProvider},
 		BlobStore:        blobStore,
+		BranchAnchorer:   git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: lookupEnvFunc(opts)}),
 		UIHandler:        resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch:          platform.Key(),

@@ -1,0 +1,1356 @@
+package server
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/google/uuid"
+	"github.com/hashicorp/hcl/v2"
+	"github.com/lonegunmanb/sofa/internal/actor/config"
+	actornode "github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/applyeval"
+	"github.com/lonegunmanb/sofa/internal/artifact"
+	"github.com/lonegunmanb/sofa/internal/blob"
+	"github.com/lonegunmanb/sofa/internal/diverge"
+	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/zclconf/go-cty/cty"
+	"golang.org/x/sync/errgroup"
+)
+
+const (
+	// planArchiveCacheCapacity bounds the compiled-archive cache so repeated node-editor opens never
+	// re-download or re-unpack the same plan, while a long-lived control plane cannot grow unbounded.
+	planArchiveCacheCapacity = 64
+	// divergeCopyConcurrency bounds the blob fan-out of a self-contained clone.
+	divergeCopyConcurrency = 8
+)
+
+// BranchAnchorer is the narrow git boundary the diverge handler needs to materialize the branch
+// pointers a self-contained clone depends on. *git.CLIAdapter implements it. The handler anchors
+// exactly once per repository so a wide clone still costs a single push.
+type BranchAnchorer interface {
+	AnchorBranchesAtCommits(ctx context.Context, repoURL string, specs []git.BranchAnchorSpec, auth git.AuthConfig) error
+}
+
+// planArchiveEntry is the in-memory projection of one compiled archive. The extraction directory
+// is removed before the entry is cached, so a cached entry owns no temporary path.
+type planArchiveEntry struct {
+	loaded *plan.LoadedArchive
+}
+
+// PlanArchiveCacheSize reports how many compiled archives are cached (diagnostics + tests).
+func (s *Server) PlanArchiveCacheSize() int {
+	s.planArchiveMu.Lock()
+	defer s.planArchiveMu.Unlock()
+	return len(s.planArchiveEntries)
+}
+
+func (s *Server) cachedPlanArchive(key string) (*plan.LoadedArchive, bool) {
+	if strings.TrimSpace(key) == "" {
+		return nil, false
+	}
+	s.planArchiveMu.Lock()
+	defer s.planArchiveMu.Unlock()
+	entry, ok := s.planArchiveEntries[key]
+	if !ok || entry.loaded == nil {
+		return nil, false
+	}
+	return entry.loaded, true
+}
+
+// storePlanArchive installs entry and evicts in FIFO order so the map never exceeds the hard cap.
+func (s *Server) storePlanArchive(key string, loaded *plan.LoadedArchive) {
+	if strings.TrimSpace(key) == "" || loaded == nil {
+		return
+	}
+	s.planArchiveMu.Lock()
+	defer s.planArchiveMu.Unlock()
+	if s.planArchiveEntries == nil {
+		s.planArchiveEntries = make(map[string]planArchiveEntry)
+	}
+	if _, exists := s.planArchiveEntries[key]; !exists {
+		s.planArchiveOrder = append(s.planArchiveOrder, key)
+	}
+	s.planArchiveEntries[key] = planArchiveEntry{loaded: loaded}
+	for len(s.planArchiveOrder) > planArchiveCacheCapacity {
+		oldest := s.planArchiveOrder[0]
+		s.planArchiveOrder = s.planArchiveOrder[1:]
+		if oldest != key {
+			delete(s.planArchiveEntries, oldest)
+		}
+	}
+}
+
+// loadPlanArchive serves the compiled archive of a Run, downloading and unpacking it at most once
+// per PlanSHA256. The mutex is never held across blob I/O: two concurrent misses may each download,
+// but a slow object store can never serialize the control plane.
+func (s *Server) loadPlanArchive(ctx context.Context, state *run.GetRunStateResp) (*plan.LoadedArchive, error) {
+	if state == nil {
+		return nil, errors.New("run state is nil")
+	}
+	cacheKey := planCacheKey(state)
+	if loaded, ok := s.cachedPlanArchive(cacheKey); ok {
+		return loaded, nil
+	}
+	blobKey := strings.TrimSpace(state.PlanBlobKey)
+	if blobKey == "" {
+		return nil, errors.New("run has no plan archive")
+	}
+	tmpDir, err := os.MkdirTemp("", "sofa-diverge-plan-*")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	rc, _, err := s.cfg.BlobStore.Get(ctx, blobKey, strings.TrimSpace(state.PlanSHA256))
+	if err != nil {
+		return nil, err
+	}
+	planPath := filepath.Join(tmpDir, "plan.sofaplan")
+	f, err := os.OpenFile(planPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+	_, copyErr := io.Copy(f, rc)
+	closeErr := f.Close()
+	_ = rc.Close()
+	if err := errors.Join(copyErr, closeErr); err != nil {
+		return nil, err
+	}
+	loaded, err := plan.LoadArchive(planPath, filepath.Join(tmpDir, "extract"), plan.LoadArchiveOptions{})
+	if err != nil {
+		return nil, err
+	}
+	s.storePlanArchive(cacheKey, loaded)
+	return loaded, nil
+}
+
+// planNodeCanonical is the canonical address of a plan node declared under modulePrefix.
+func planNodeCanonical(n plan.NodeSpec, modulePrefix string) string {
+	if canon := strings.TrimSpace(n.CanonicalAddress); canon != "" {
+		return canon
+	}
+	if modulePrefix != "" {
+		return modulePrefix + "." + n.Address
+	}
+	return n.Address
+}
+
+// planBlockAddr strips the expanded instance key of a dynamic shard, yielding the address of the
+// block that declares it.
+func planBlockAddr(addr string) string {
+	if idx := strings.Index(addr, "["); idx >= 0 {
+		return strings.TrimSpace(addr[:idx])
+	}
+	return strings.TrimSpace(addr)
+}
+
+// locatePlanNode resolves the plan node a canonical address (or an expanded dynamic instance of it)
+// refers to, together with the module plan that declares it.
+func locatePlanNode(root *plan.Plan, canon string) (plan.NodeSpec, *plan.Plan, []*plan.Plan, string, bool) {
+	if root == nil || strings.TrimSpace(canon) == "" {
+		return plan.NodeSpec{}, nil, nil, "", false
+	}
+	var (
+		found   plan.NodeSpec
+		scope   *plan.Plan
+		parents []*plan.Plan
+		prefix  string
+		ok      bool
+	)
+	var search func(p *plan.Plan, ancestors []*plan.Plan, modulePrefix string)
+	search = func(p *plan.Plan, ancestors []*plan.Plan, modulePrefix string) {
+		if p == nil || ok {
+			return
+		}
+		for _, n := range p.Nodes() {
+			nodeCanon := planNodeCanonical(n, modulePrefix)
+			if nodeCanon == canon || strings.HasPrefix(canon, nodeCanon+"[") {
+				found, scope, parents, prefix, ok = n, p, ancestors, modulePrefix, true
+				return
+			}
+			if n.Kind == "module" && n.Module != nil && n.Module.Plan != nil {
+				search(n.Module.Plan, append(append([]*plan.Plan{}, ancestors...), p), nodeCanon)
+			}
+		}
+	}
+	search(root, nil, "")
+	return found, scope, parents, prefix, ok
+}
+
+// planEditableKind normalizes a plan node kind to one of the three kinds diverge can export and
+// override. An unknown kind is inferred from the address prefix.
+func planEditableKind(kind, canon string) string {
+	if kind = strings.TrimSpace(kind); kind != "" {
+		return kind
+	}
+	block := planBlockAddr(canon)
+	for _, candidate := range []string{"dynamic_worker", "serialized_worker", "worker", "merge"} {
+		if strings.HasPrefix(block, candidate+".") {
+			return candidate
+		}
+	}
+	return ""
+}
+
+// dynamicInstanceKey extracts the shard key of an expanded dynamic instance address
+// (`dynamic_worker.tasks["build"]` -> `build`).
+func dynamicInstanceKey(addr string) string {
+	open := strings.Index(addr, "[")
+	if open < 0 || !strings.HasSuffix(addr, "]") {
+		return ""
+	}
+	key := strings.TrimSpace(addr[open+1 : len(addr)-1])
+	return strings.Trim(key, `"'`)
+}
+
+// planShortName resolves the block-local label of a node address (`worker.impl` -> `impl`).
+func planShortName(addr string) string {
+	name := planBlockAddr(addr)
+	if idx := strings.LastIndex(name, "."); idx >= 0 {
+		name = name[idx+1:]
+	}
+	return name
+}
+
+// scopeEvalContext builds the read-only evaluation context of one module scope. Only plan-derived
+// values are projected, which is exactly what an HCL override may reference: `var.*`, `local.*` and
+// the module's own resource addresses.
+func scopeEvalContext(scope *plan.Plan, parents []*plan.Plan) (*hcl.EvalContext, error) {
+	if scope == nil {
+		return nil, errors.New("plan scope is nil")
+	}
+	opts := []applyeval.EvalOption{applyeval.WithPlan(scope)}
+	if len(parents) > 0 {
+		opts = append(opts, applyeval.WithParentPlans(parents...))
+	}
+	return applyeval.BuildEvalContext(scope, applyeval.RuntimeState{}, opts...)
+}
+
+// divergeWorkHead resolves the (sha, ok) pair a `base_mode = "work_head"` diverge starts from. The
+// final committed SHA wins, otherwise the latest checkpoint is used. A SHA still equal to the
+// untouched base with no checkpoint behind it is not a work head: restarting from it would silently
+// discard the operator's intent to keep the node's actual work.
+func divergeWorkHead(summary *run.NodeRunSummary, nodeState *actornode.GetNodeStateResp) (string, bool) {
+	if summary == nil {
+		return "", false
+	}
+	baseSHA := strings.TrimSpace(summary.BaseSHA)
+	checkpoints := 0
+	candidate := strings.TrimSpace(summary.CommitSHA)
+	if nodeState != nil {
+		for _, cp := range nodeState.Checkpoints {
+			if strings.TrimSpace(cp.FinalSHA) == "" {
+				continue
+			}
+			checkpoints++
+			candidate = strings.TrimSpace(cp.FinalSHA)
+		}
+	}
+	if candidate == "" {
+		return "", false
+	}
+	if candidate == baseSHA && checkpoints == 0 {
+		return "", false
+	}
+	return candidate, true
+}
+
+// handleNodeHCL serves GET /api/v1/runs/{run_id}/nodes/{node_id}/hcl.
+func (s *Server) handleNodeHCL(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "server backend or blob store unavailable")
+		return
+	}
+	runID := chi.URLParam(r, "run_id")
+	nodeAddr := decodeNodeIDParam(r)
+	state, err := s.cfg.Backend.GetRunState(r.Context(), runID)
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	summary := findNodeSummary(state, nodeAddr)
+	if summary == nil {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))
+		return
+	}
+	canon := strings.TrimSpace(summary.CanonicalAddress)
+	if canon == "" {
+		canon = strings.TrimSpace(summary.Address)
+	}
+	loaded, err := s.loadPlanArchive(r.Context(), state)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, redactText(err.Error(), nil))
+		return
+	}
+	planned, scope, parents, prefix, ok := locatePlanNode(loaded.Plan, canon)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q is not part of the compiled plan", canon))
+		return
+	}
+	kind := planEditableKind(planned.Kind, canon)
+	shortName := planShortName(canon)
+	var dynamicItem *workerspec.NamedWorkerItem
+	if parent := strings.TrimSpace(summary.ParentDynamicAddr); parent != "" {
+		// An expanded shard is exported from its own declaration, so the editor shows the shard the
+		// operator selected instead of the whole fan-out block.
+		kind = "dynamic_worker"
+		shortName = planShortName(parent)
+		if item, itemOK := dynamicWorkerItem(scope, parents, planned, dynamicInstanceKey(canon)); itemOK {
+			dynamicItem = &item
+		}
+	}
+	if kind != "worker" && kind != "dynamic_worker" && kind != "merge" {
+		writeJSONError(w, http.StatusUnprocessableEntity,
+			fmt.Sprintf("node %q has kind %q and no editable HCL", canon, planned.Kind))
+		return
+	}
+	effective := ""
+	if override, hasOverride := state.NodeOverrides[canon]; hasOverride {
+		// Reopening the editor must show the source that actually runs, not the pristine block.
+		effective = strings.TrimSpace(override.MergedHCL)
+		if effective == "" {
+			effective = strings.TrimSpace(override.OverlayHCL)
+		}
+	}
+	exported := diverge.ExportNodeHCL(diverge.ExportNodeHCLRequest{
+		NodeAddr:          canon,
+		Kind:              kind,
+		ShortName:         shortName,
+		OriginSource:      planned.Origin.Source,
+		EffectiveOverride: effective,
+		ModulePrefix:      prefix,
+		DynamicItem:       dynamicItem,
+		Symbols:           diverge.SymbolsFromPlan(scope),
+	})
+	if len(exported.Diagnostics) > 0 {
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			"error":       "node HCL cannot be exported",
+			"diagnostics": exported.Diagnostics,
+		})
+		return
+	}
+
+	var nodeState *actornode.GetNodeStateResp
+	if ns, nsErr := s.cfg.Backend.GetNodeState(r.Context(), runID, canon); nsErr == nil {
+		nodeState = ns
+	}
+	workHeadSHA, hasWorkHead := divergeWorkHead(summary, nodeState)
+
+	writeJSON(w, http.StatusOK, run.NodeHCLResponse{
+		RunID:            runID,
+		NodeAddr:         canon,
+		Kind:             kind,
+		HCL:              exported.HCL,
+		HasWorkHead:      hasWorkHead,
+		WorkHeadSHA:      workHeadSHA,
+		BaseSHA:          strings.TrimSpace(summary.BaseSHA),
+		AvailableSymbols: exported.Symbols,
+	})
+}
+
+// dynamicWorkerItem reverse-renders the shard named by key from its parent dynamic_worker block.
+func dynamicWorkerItem(scope *plan.Plan, parents []*plan.Plan, parent plan.NodeSpec, key string) (workerspec.NamedWorkerItem, bool) {
+	if scope == nil || strings.TrimSpace(key) == "" || parent.Kind != "dynamic_worker" {
+		return workerspec.NamedWorkerItem{}, false
+	}
+	evalCtx, err := scopeEvalContext(scope, parents)
+	if err != nil {
+		return workerspec.NamedWorkerItem{}, false
+	}
+	items, err := applyeval.EvalDynamicWorkerList(evalCtx, parent,
+		workerspec.ResolveInheritedWorkerDefaults(evalCtx), applyeval.WithPlan(scope))
+	if err != nil {
+		return workerspec.NamedWorkerItem{}, false
+	}
+	for _, item := range items {
+		if item.Name == key {
+			return item, true
+		}
+	}
+	return workerspec.NamedWorkerItem{}, false
+}
+
+// handleDivergeRun serves POST /api/v1/runs/{run_id}/nodes/{node_id}/diverge.
+func (s *Server) handleDivergeRun(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "server backend or blob store unavailable")
+		return
+	}
+	runID := chi.URLParam(r, "run_id")
+	nodeAddr := decodeNodeIDParam(r)
+	var body run.DivergeRunRequest
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
+		return
+	}
+	state, err := s.cfg.Backend.GetRunState(r.Context(), runID)
+	if err != nil {
+		decodeRunBackendError(w, err)
+		return
+	}
+	summary := findNodeSummary(state, nodeAddr)
+	if summary == nil {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))
+		return
+	}
+	targetAddr := strings.TrimSpace(summary.CanonicalAddress)
+	if targetAddr == "" {
+		targetAddr = strings.TrimSpace(summary.Address)
+	}
+
+	loaded, err := s.loadPlanArchive(r.Context(), state)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, redactText(err.Error(), nil))
+		return
+	}
+	targetNode, _, _, _, ok := locatePlanNode(loaded.Plan, targetAddr)
+	if !ok {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q is not part of the compiled plan", targetAddr))
+		return
+	}
+	targetKind := planEditableKind(targetNode.Kind, targetAddr)
+	if targetKind != "worker" && targetKind != "dynamic_worker" && targetKind != "merge" {
+		writeJSONError(w, http.StatusUnprocessableEntity,
+			fmt.Sprintf("node %q has kind %q and cannot be diverged", targetAddr, targetNode.Kind))
+		return
+	}
+
+	// Guard 1: every transitive upstream must have succeeded, or the clone would seed a broken DAG.
+	upstream := transitiveUpstream(loaded.Plan, targetAddr)
+	if unfinished := unfinishedUpstreamNodes(state, upstream); len(unfinished) > 0 {
+		writeJSONError(w, http.StatusConflict,
+			fmt.Sprintf("cannot diverge %q: upstream node(s) %s have not succeeded",
+				targetAddr, strings.Join(unfinished, ", ")))
+		return
+	}
+	baseMode, baseErr := parseDivergeBaseMode(body.BaseMode)
+	if baseErr != nil {
+		writeJSONError(w, http.StatusUnprocessableEntity, baseErr.Error())
+		return
+	}
+	overrideMode, modeErr := parseDivergeOverrideMode(body.OverrideMode)
+	if modeErr != nil {
+		writeJSONError(w, http.StatusUnprocessableEntity, modeErr.Error())
+		return
+	}
+	var targetNodeState *actornode.GetNodeStateResp
+	if ns, nsErr := s.cfg.Backend.GetNodeState(r.Context(), runID, targetAddr); nsErr == nil {
+		targetNodeState = ns
+	}
+	workHeadSHA, hasWorkHead := divergeWorkHead(summary, targetNodeState)
+	if baseMode == run.DivergeBaseModeWorkHead && !hasWorkHead {
+		writeJSONError(w, http.StatusConflict,
+			fmt.Sprintf("cannot diverge %q from work_head: the node has not committed any work", targetAddr))
+		return
+	}
+
+	// Guard 2: resolve the overlays of the diverged reset subgraph only.
+	resetSet := resolveResetSet(loaded.Plan, state, targetAddr)
+	overlays, overrideErr := collectDivergeOverlays(&body, targetAddr, resetSet)
+	if overrideErr != nil {
+		writeJSONError(w, http.StatusUnprocessableEntity, overrideErr.Error())
+		return
+	}
+
+	// Guard 3: preflight every overlay against the immutable origin source; the merger itself
+	// refuses a retarget of upstream / terminate_tool_id / artifact.
+	preflight, pfErr := s.preflightDivergeOverlays(loaded.Plan, resetSet, overlays, overrideMode)
+	if pfErr != nil {
+		var diagErr *divergeDiagnosticsError
+		if errors.As(pfErr, &diagErr) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"error":       diagErr.Error(),
+				"diagnostics": diagErr.Diagnostics,
+			})
+			return
+		}
+		writeJSONError(w, http.StatusUnprocessableEntity, redactText(pfErr.Error(), nil))
+		return
+	}
+
+	// Guard 4: an override may not smuggle in host execution the control plane has not accepted.
+	// This is deliberately 403 (not the 422 handleForkRun uses) because the request is well formed
+	// and the operator is simply not allowed to run on the host here.
+	if preflight.hasHostSandbox && !s.hostSandboxAllowed() {
+		writeJSONError(w, http.StatusForbidden, hostSandboxRejection)
+		return
+	}
+
+	// Guard 5: credentials. Only the target namespace, the global tier and this request's explicit
+	// Envs/Secrets may satisfy a required key: the source Run's override and secret scope is never
+	// copied, so a diverged Run cannot inherit a temporary credential.
+	targetNS := config.NormalizeNamespace(body.Namespace)
+	if strings.TrimSpace(body.Namespace) == "" {
+		targetNS = config.NormalizeNamespace(state.Namespace)
+	}
+	newRunID := "run-" + uuid.NewString()
+	provided := make(map[string]struct{}, len(body.Envs)+len(body.Secrets))
+	for name := range body.Envs {
+		provided[name] = struct{}{}
+	}
+	for name := range body.Secrets {
+		provided[name] = struct{}{}
+	}
+	pending := make([]string, 0, len(preflight.requiredEnvKeys))
+	for _, key := range preflight.requiredEnvKeys {
+		if _, supplied := provided[key]; !supplied {
+			pending = append(pending, key)
+		}
+	}
+	if len(pending) > 0 {
+		pf, checkErr := s.cfg.Backend.PreflightCheck(r.Context(), &config.PreflightCheckReq{
+			Namespace:    targetNS,
+			RunID:        newRunID,
+			RequiredKeys: pending,
+		})
+		if checkErr != nil {
+			writeVarsBackendError(w, checkErr)
+			return
+		}
+		if pf != nil && (!pf.OK || len(pf.MissingKeys) > 0) {
+			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+				"error":        "missing required environment variables or secrets",
+				"missing_keys": pf.MissingKeys,
+			})
+			return
+		}
+	}
+
+	// Configuration precondition, checked only after every request guard: an unconfigured anchorer is
+	// a server-side problem, so it must never mask a 404/409/422/403 that describes the request.
+	if s.cfg.BranchAnchorer == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "branch anchoring is not configured on this server")
+		return
+	}
+
+	sensitiveValues := append(sortedMapValues(body.Envs), sortedMapValues(body.Secrets)...)
+	clone, cloneErr := s.cloneDivergeRun(r.Context(), divergeCloneInput{
+		source:       state,
+		newRunID:     newRunID,
+		namespace:    targetNS,
+		targetAddr:   targetAddr,
+		resetSet:     resetSet,
+		overlays:     overlays,
+		merged:       preflight.merged,
+		baseMode:     baseMode,
+		overrideMode: overrideMode,
+		workHeadSHA:  workHeadSHA,
+		envs:         body.Envs,
+		secrets:      body.Secrets,
+		sensitive:    sensitiveValues,
+	})
+	if cloneErr != nil {
+		writeJSONError(w, http.StatusBadRequest, redactText(cloneErr.Error(), sensitiveValues))
+		return
+	}
+	writeJSON(w, http.StatusCreated, run.DivergeRunResponse{
+		RunID:            clone.runID,
+		ParentRunID:      runID,
+		DivergedFromNode: targetAddr,
+		BaseMode:         baseMode,
+		Namespace:        targetNS,
+		Status:           clone.status,
+	})
+}
+
+func sortedMapValues(in map[string]string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(in))
+	for _, value := range in {
+		if value != "" {
+			out = append(out, value)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+func sortedSet(in map[string]struct{}) []string {
+	out := make([]string, 0, len(in))
+	for value := range in {
+		out = append(out, value)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// parseDivergeBaseMode normalizes the documented base_mode values.
+func parseDivergeBaseMode(raw string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "", run.DivergeBaseModeBase:
+		return run.DivergeBaseModeBase, nil
+	case run.DivergeBaseModeWorkHead:
+		return run.DivergeBaseModeWorkHead, nil
+	default:
+		return "", fmt.Errorf("unsupported base_mode %q: expected %q or %q",
+			raw, run.DivergeBaseModeBase, run.DivergeBaseModeWorkHead)
+	}
+}
+
+// parseDivergeOverrideMode validates the requested merge strategy; an empty value keeps the safe
+// default of merging over the original body.
+func parseDivergeOverrideMode(raw string) (diverge.OverrideMode, error) {
+	switch diverge.OverrideMode(strings.ToLower(strings.TrimSpace(raw))) {
+	case "", diverge.OverrideModeMerge:
+		return diverge.OverrideModeMerge, nil
+	case diverge.OverrideModeReplace:
+		return diverge.OverrideModeReplace, nil
+	default:
+		return "", fmt.Errorf("unsupported override_mode %q: expected %q or %q",
+			raw, diverge.OverrideModeMerge, diverge.OverrideModeReplace)
+	}
+}
+
+// divergeDiagnosticsError carries positional override diagnostics to the 422 response.
+type divergeDiagnosticsError struct {
+	message string
+	// Diagnostics is the positional detail rendered into the response body.
+	Diagnostics []diverge.Diagnostic
+}
+
+func (e *divergeDiagnosticsError) Error() string { return e.message }
+
+// planWorkKind reports whether a plan kind performs DAG work, as opposed to declaring a reusable
+// resource (source, sandbox, harness, model_provider, tool, mcp_server). Only work nodes gate a
+// diverge: a sandbox block has no outcome of its own.
+func planWorkKind(kind string) bool {
+	switch kind {
+	case "worker", "dynamic_worker", "serialized_worker", "merge", "action":
+		return true
+	}
+	return false
+}
+
+// transitiveUpstream lists every work node the target transitively depends on.
+func transitiveUpstream(root *plan.Plan, target string) []string {
+	deps, kinds := planGraph(root)
+	seen := make(map[string]struct{})
+	queue := append([]string(nil), deps[target]...)
+	for len(queue) > 0 {
+		addr := queue[0]
+		queue = queue[1:]
+		if addr == target {
+			continue
+		}
+		if _, visited := seen[addr]; visited {
+			continue
+		}
+		if !planWorkKind(kinds[addr]) {
+			continue
+		}
+		seen[addr] = struct{}{}
+		queue = append(queue, deps[addr]...)
+	}
+	return sortedSet(seen)
+}
+
+// resolveResetSet returns the diverged subgraph: the target plus every transitive dependent. Nodes
+// outside it are reused verbatim, so an override on one of them could never take effect.
+func resolveResetSet(root *plan.Plan, state *run.GetRunStateResp, target string) map[string]struct{} {
+	deps, _ := planGraph(root)
+	set := map[string]struct{}{target: {}}
+	for changed := true; changed; {
+		changed = false
+		for addr, addrDeps := range deps {
+			if _, reset := set[addr]; reset {
+				continue
+			}
+			for _, dep := range addrDeps {
+				if _, upstreamReset := set[dep]; upstreamReset {
+					set[addr] = struct{}{}
+					changed = true
+					break
+				}
+			}
+		}
+	}
+	if state == nil {
+		return set
+	}
+	// An expanded dynamic instance shares the fate of the block that declares it, and a block is
+	// reset as soon as one of its shards is.
+	for _, summary := range state.Nodes {
+		addr := strings.TrimSpace(summary.CanonicalAddress)
+		if addr == "" {
+			addr = strings.TrimSpace(summary.Address)
+		}
+		parent := strings.TrimSpace(summary.ParentDynamicAddr)
+		if parent == "" {
+			continue
+		}
+		if _, parentReset := set[parent]; parentReset {
+			set[addr] = struct{}{}
+			continue
+		}
+		if _, shardReset := set[addr]; shardReset {
+			set[parent] = struct{}{}
+		}
+	}
+	return set
+}
+
+// planGraph maps every canonical plan address to its canonical direct dependencies and its kind.
+func planGraph(root *plan.Plan) (map[string][]string, map[string]string) {
+	index := make(map[string][]string)
+	kinds := make(map[string]string)
+	if root == nil {
+		return index, kinds
+	}
+	known := make(map[string]struct{})
+	var walk func(p *plan.Plan, modulePrefix string)
+	walk = func(p *plan.Plan, modulePrefix string) {
+		if p == nil {
+			return
+		}
+		for _, n := range p.Nodes() {
+			canon := planNodeCanonical(n, modulePrefix)
+			known[canon] = struct{}{}
+			kinds[canon] = n.Kind
+			deps := make([]string, 0, len(n.Dependencies))
+			for _, dep := range n.Dependencies {
+				depCanon := dep
+				if modulePrefix != "" && !strings.Contains(dep, ".") {
+					depCanon = modulePrefix + "." + dep
+				}
+				deps = append(deps, depCanon)
+			}
+			index[canon] = deps
+			if n.Kind == "module" && n.Module != nil && n.Module.Plan != nil {
+				walk(n.Module.Plan, canon)
+			}
+		}
+	}
+	walk(root, "")
+	// A dependency that is not itself a planned block cannot gate anything.
+	for addr, deps := range index {
+		kept := deps[:0]
+		for _, dep := range deps {
+			if _, isBlock := known[dep]; isBlock {
+				kept = append(kept, dep)
+			}
+		}
+		index[addr] = kept
+	}
+	return index, kinds
+}
+
+// unfinishedUpstreamNodes names the upstream nodes that are not SUCCEEDED.
+func unfinishedUpstreamNodes(state *run.GetRunStateResp, upstream []string) []string {
+	unfinished := make([]string, 0, len(upstream))
+	for _, addr := range upstream {
+		summary := findNodeSummary(state, addr)
+		if summary == nil || summary.Status != actornode.StatusSucceeded {
+			unfinished = append(unfinished, addr)
+		}
+	}
+	return unfinished
+}
+
+// collectDivergeOverlays resolves the overlay of every reset-set node from the three accepted
+// inputs, rejecting an override that targets a reused node.
+func collectDivergeOverlays(body *run.DivergeRunRequest, target string, resetSet map[string]struct{}) (map[string]string, error) {
+	overlays := make(map[string]string, len(body.Overrides)+1)
+	addrs := make([]string, 0, len(body.Overrides))
+	for addr := range body.Overrides {
+		addrs = append(addrs, addr)
+	}
+	sort.Strings(addrs)
+	for _, rawAddr := range addrs {
+		canon := strings.TrimSpace(rawAddr)
+		if canon == "" {
+			return nil, errors.New("overrides: node address must not be empty")
+		}
+		text := body.Overrides[rawAddr]
+		if strings.TrimSpace(text) == "" {
+			continue
+		}
+		if _, reset := resetSet[canon]; !reset {
+			return nil, fmt.Errorf("overrides: %q is not in the diverged reset subgraph (%s and its downstream); reused nodes keep their original HCL",
+				canon, target)
+		}
+		overlays[canon] = text
+	}
+	inline := body.InlineHCL
+	if strings.TrimSpace(inline) == "" {
+		inline = body.OverrideFile
+	}
+	if strings.TrimSpace(inline) != "" {
+		if existing, duplicated := overlays[target]; duplicated && strings.TrimSpace(existing) != strings.TrimSpace(inline) {
+			return nil, fmt.Errorf("overrides: %q was supplied twice (inline_hcl/override_file and overrides)", target)
+		}
+		overlays[target] = inline
+	}
+	return overlays, nil
+}
+
+// divergePreflight is the typed result of validating every overlay of one diverge request.
+type divergePreflight struct {
+	// requiredEnvKeys is the credential set the reset subgraph needs, recomputed from the effective
+	// (overridden) configuration of every node that will actually run.
+	requiredEnvKeys []string
+	// merged is the audited effective HCL of every overridden node.
+	merged map[string]string
+	// hasHostSandbox reports whether an effective sandbox of the reset subgraph runs on the host.
+	hasHostSandbox bool
+}
+
+// preflightDivergeOverlays runs the frozen merger over each overlay and projects the resulting
+// effective configuration. Diagnostics stay positional so the editor can underline them.
+func (s *Server) preflightDivergeOverlays(root *plan.Plan, resetSet map[string]struct{}, overlays map[string]string, mode diverge.OverrideMode) (*divergePreflight, error) {
+	result := &divergePreflight{merged: make(map[string]string, len(overlays))}
+	refs := make(map[string]struct{})
+	for _, addr := range sortedSet(copySet(resetSet)) {
+		blockAddr := planBlockAddr(addr)
+		overlay, overridden := overlays[addr]
+		if !overridden {
+			if overlay, overridden = overlays[blockAddr]; overridden {
+				addr = blockAddr
+			}
+		}
+		if !overridden {
+			if nodeRefs, err := config.ExtractNodeEnvRefs(root, blockAddr); err == nil {
+				for _, ref := range nodeRefs {
+					refs[ref] = struct{}{}
+				}
+			}
+			continue
+		}
+		planned, scope, parents, prefix, located := locatePlanNode(root, addr)
+		if !located {
+			return nil, &divergeDiagnosticsError{
+				message:     fmt.Sprintf("node %q is not part of the compiled plan", addr),
+				Diagnostics: []diverge.Diagnostic{{NodeAddr: addr, Summary: "unknown node"}},
+			}
+		}
+		evalCtx, err := scopeEvalContext(scope, parents)
+		if err != nil {
+			return nil, err
+		}
+		applied := diverge.ApplyHCLOverride(diverge.ApplyHCLOverrideRequest{
+			NodeAddr:     addr,
+			Kind:         planEditableKind(planned.Kind, addr),
+			ShortName:    planShortName(addr),
+			ModulePrefix: prefix,
+			OriginalHCL:  planned.Origin.Source,
+			Override:     overlay,
+			Mode:         mode,
+			EvalCtx:      evalCtx,
+			Self:         cty.NilVal,
+			Inherited:    workerspec.ResolveInheritedWorkerDefaults(evalCtx),
+		})
+		if len(applied.Diagnostics) > 0 {
+			return nil, &divergeDiagnosticsError{
+				message:     fmt.Sprintf("node override for %q is invalid", addr),
+				Diagnostics: applied.Diagnostics,
+			}
+		}
+		result.merged[addr] = applied.MergedHCL
+		// A merge block keeps its (read-only) upstream and source credentials; only the sandbox is
+		// editable, so both halves are unioned.
+		if nodeRefs, err := config.ExtractNodeEnvRefs(root, blockAddr); err == nil {
+			for _, ref := range nodeRefs {
+				refs[ref] = struct{}{}
+			}
+		}
+		var effective []*workerspec.Config
+		var sandboxes []cty.Value
+		if applied.Worker != nil {
+			effective = append(effective, applied.Worker)
+		}
+		for i := range applied.DynamicWorkers {
+			effective = append(effective, &applied.DynamicWorkers[i].Config)
+		}
+		if applied.Merge != nil {
+			sandboxes = append(sandboxes, applied.Merge.Sandbox)
+		}
+		for _, cfg := range effective {
+			// The overlay may widen or narrow the credential set: recompute it from the effective
+			// configuration so a switched harness pulls its own refs.
+			for _, ref := range config.WorkerConfigResourceAddresses(cfg) {
+				resourceRefs, err := config.ExtractNodeEnvRefs(root, ref)
+				if err != nil {
+					continue
+				}
+				for _, one := range resourceRefs {
+					refs[one] = struct{}{}
+				}
+			}
+			sandboxes = append(sandboxes, cfg.Sandbox)
+		}
+		for _, sandbox := range sandboxes {
+			if sandboxIsHost(root, sandbox) {
+				result.hasHostSandbox = true
+			}
+		}
+	}
+	result.requiredEnvKeys = sortedSet(refs)
+	return result, nil
+}
+
+func copySet(in map[string]struct{}) map[string]struct{} {
+	out := make(map[string]struct{}, len(in))
+	for key := range in {
+		out[key] = struct{}{}
+	}
+	return out
+}
+
+// sandboxIsHost reports whether a sandbox reference resolves to a host-runtime sandbox block.
+func sandboxIsHost(root *plan.Plan, sandbox cty.Value) bool {
+	if root == nil {
+		return false
+	}
+	address := config.CtyResourceAddress(sandbox)
+	if address == "" {
+		return false
+	}
+	for _, node := range root.Nodes() {
+		if node.Kind != "sandbox" {
+			continue
+		}
+		if node.Address == address || planNodeCanonical(node, "") == address {
+			return workerspec.SandboxRuntimeIsHost(node.Config)
+		}
+	}
+	return false
+}
+
+// divergeCloneInput is the resolved, preflighted payload of one diverge request.
+type divergeCloneInput struct {
+	source       *run.GetRunStateResp
+	newRunID     string
+	namespace    string
+	targetAddr   string
+	resetSet     map[string]struct{}
+	overlays     map[string]string
+	merged       map[string]string
+	baseMode     string
+	overrideMode diverge.OverrideMode
+	workHeadSHA  string
+	envs         map[string]string
+	secrets      map[string]string
+	sensitive    []string
+}
+
+// divergeCloneResult reports the started Run.
+type divergeCloneResult struct {
+	runID  string
+	status run.RunStatus
+}
+
+// cloneDivergeRun materializes a self-contained clone of the source Run: its own plan archive,
+// artifact and log blobs, one anchored branch per referenced commit, and a seeded DAG where the
+// reset subgraph re-executes from the chosen baseline.
+func (s *Server) cloneDivergeRun(ctx context.Context, in divergeCloneInput) (*divergeCloneResult, error) {
+	sourcePlanKey := strings.TrimSpace(in.source.PlanBlobKey)
+	if sourcePlanKey == "" {
+		return nil, errors.New("source run has no plan archive")
+	}
+	newPlanKey := fmt.Sprintf("runs/%s/plan/plan.sofaplan", in.newRunID)
+	if err := blob.ValidateKey(newPlanKey); err != nil {
+		return nil, err
+	}
+
+	// 1. The clone owns its own plan archive so a source Run deletion can never strand it.
+	planSHA, err := s.copyBlob(ctx, sourcePlanKey, newPlanKey, strings.TrimSpace(in.source.PlanSHA256))
+	if err != nil {
+		return nil, fmt.Errorf("copy plan archive: %w", err)
+	}
+	// 2. Reused nodes keep their published artifacts and winning-round logs under the new Run id.
+	reused := reusedNodeSummaries(in.source, in.resetSet)
+	seededArtifacts, err := s.copyReusedBlobs(ctx, in, reused)
+	if err != nil {
+		return nil, err
+	}
+	// 3. Anchor every branch the clone depends on, exactly once per repository.
+	anchors, ledgerEntries, err := buildDivergeAnchors(in, reused)
+	if err != nil {
+		return nil, err
+	}
+	repos := make([]string, 0, len(anchors))
+	for repoURL := range anchors {
+		repos = append(repos, repoURL)
+	}
+	sort.Strings(repos)
+	for _, repoURL := range repos {
+		if err := s.cfg.BranchAnchorer.AnchorBranchesAtCommits(ctx, repoURL, anchors[repoURL], git.AuthConfig{}); err != nil {
+			return nil, fmt.Errorf("anchor branches on %s: %w", repoURL, err)
+		}
+	}
+
+	// 4. Request secrets live only in the NEW Run scope, and only if the Run actually starts.
+	scopedSecrets, err := s.writeDivergeSecrets(ctx, in)
+	if err != nil {
+		return nil, err
+	}
+
+	startReq := &run.StartRunReq{
+		RunID:                 in.newRunID,
+		Namespace:             in.namespace,
+		PlanBlobKey:           newPlanKey,
+		PlanSHA256:            planSHA,
+		RunOverrides:          cloneStringMap(in.envs),
+		RequiredArch:          s.cfg.RunDefaults.RequiredArch,
+		TargetPlatform:        s.cfg.RunDefaults.TargetPlatform,
+		MaxGatekeeperReworks:  s.cfg.RunDefaults.MaxGatekeeperReworks,
+		MaxArtifactReworks:    s.cfg.RunDefaults.MaxArtifactReworks,
+		StallTimeout:          s.cfg.RunDefaults.StallTimeout,
+		WatchdogCheckInterval: s.cfg.RunDefaults.WatchdogCheckInterval,
+		Lineage: &run.DivergeLineage{
+			ParentRunID:      strings.TrimSpace(in.source.RunID),
+			DivergedFromNode: in.targetAddr,
+			BaseMode:         in.baseMode,
+		},
+		SeededNodes:         buildSeededNodes(in, reused),
+		SeededArtifacts:     seededArtifacts,
+		SeededLedgerEntries: ledgerEntries,
+		PinnedNodeBases:     buildPinnedBases(in),
+		NodeOverrides:       buildNodeOverrides(in),
+	}
+	startResp, startErr := s.cfg.Backend.StartRun(ctx, startReq)
+	if startErr != nil || startResp == nil || !startResp.Accepted {
+		_ = s.cfg.BlobStore.DeletePrefix(ctx, fmt.Sprintf("runs/%s/", in.newRunID))
+		s.cleanupDivergeSecrets(ctx, scopedSecrets, in.newRunID)
+		if startErr != nil {
+			return nil, startErr
+		}
+		msg := "failed to start diverged run"
+		if startResp != nil && startResp.ErrorMessage != "" {
+			msg = startResp.ErrorMessage
+		}
+		return nil, errors.New(msg)
+	}
+	return &divergeCloneResult{runID: startResp.RunID, status: startResp.Status}, nil
+}
+
+func cloneStringMap(in map[string]string) map[string]string {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(in))
+	for key, value := range in {
+		out[key] = value
+	}
+	return out
+}
+
+// copyBlob duplicates one blob under a new key and returns the sha256 of the copied bytes.
+func (s *Server) copyBlob(ctx context.Context, sourceKey, targetKey, expectedSHA string) (string, error) {
+	rc, meta, err := s.cfg.BlobStore.Get(ctx, sourceKey, expectedSHA)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = rc.Close() }()
+	written, putErr := s.cfg.BlobStore.Put(ctx, targetKey, rc, meta.SHA256)
+	if putErr != nil {
+		return "", putErr
+	}
+	if strings.TrimSpace(written.SHA256) != "" {
+		return written.SHA256, nil
+	}
+	return meta.SHA256, nil
+}
+
+// reusedNodeSummaries lists the succeeded nodes outside the reset subgraph: they are seeded instead
+// of re-executed.
+func reusedNodeSummaries(state *run.GetRunStateResp, resetSet map[string]struct{}) []run.NodeRunSummary {
+	if state == nil {
+		return nil
+	}
+	reused := make([]run.NodeRunSummary, 0, len(state.Nodes))
+	for _, summary := range state.Nodes {
+		addr := strings.TrimSpace(summary.CanonicalAddress)
+		if addr == "" {
+			addr = strings.TrimSpace(summary.Address)
+		}
+		if _, reset := resetSet[addr]; reset {
+			continue
+		}
+		if summary.Status != actornode.StatusSucceeded {
+			continue
+		}
+		reused = append(reused, summary)
+	}
+	sort.SliceStable(reused, func(i, j int) bool {
+		return reused[i].CanonicalAddress < reused[j].CanonicalAddress
+	})
+	return reused
+}
+
+// copyReusedBlobs copies the artifacts and the winning-round log stream of every reused node under
+// the new Run id. A bounded fan-out keeps a wide DAG from stampeding the object store.
+func (s *Server) copyReusedBlobs(ctx context.Context, in divergeCloneInput, reused []run.NodeRunSummary) (map[string]artifact.PublishedArtifact, error) {
+	seeded := make(map[string]artifact.PublishedArtifact)
+	if len(reused) == 0 {
+		return seeded, nil
+	}
+	var mu sync.Mutex
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(divergeCopyConcurrency)
+	for _, summary := range reused {
+		addr := strings.TrimSpace(summary.CanonicalAddress)
+		if addr == "" {
+			addr = strings.TrimSpace(summary.Address)
+		}
+		for _, art := range summary.Artifacts {
+			group.Go(func() error {
+				copied, err := s.copyArtifactBlob(groupCtx, in, addr, art)
+				if err != nil {
+					return err
+				}
+				mu.Lock()
+				seeded[copied.ID] = copied
+				mu.Unlock()
+				return nil
+			})
+		}
+		epoch := summary.CurrentEpoch
+		if epoch == 0 {
+			epoch = 1
+		}
+		group.Go(func() error {
+			sourceKey := daemon.NodeLogBlobKey(in.source.RunID, addr, epoch)
+			targetKey := daemon.NodeLogBlobKey(in.newRunID, addr, 1)
+			if err := s.copyBlobIfPresent(groupCtx, sourceKey, targetKey); err != nil {
+				return fmt.Errorf("copy log stream of %s: %w", addr, err)
+			}
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+	return seeded, nil
+}
+
+// copyArtifactBlob duplicates one published artifact under the new Run's artifact namespace.
+func (s *Server) copyArtifactBlob(ctx context.Context, in divergeCloneInput, addr string, art artifact.PublishedArtifact) (artifact.PublishedArtifact, error) {
+	sourceKey := strings.TrimSpace(art.BlobKey)
+	if sourceKey == "" {
+		sourceKey = fmt.Sprintf("runs/%s/artifacts/%s.zip", in.source.RunID, art.ID)
+	}
+	targetKey := rewriteRunScopedKey(sourceKey, in.source.RunID, in.newRunID)
+	if targetKey == "" {
+		return art, nil
+	}
+	sha, err := s.copyBlob(ctx, sourceKey, targetKey, strings.TrimSpace(art.SHA256))
+	if err != nil {
+		return art, fmt.Errorf("copy artifact %s of %s: %w", art.ID, addr, err)
+	}
+	copied := art
+	copied.BlobKey = targetKey
+	if sha != "" {
+		copied.SHA256 = sha
+	}
+	return copied, nil
+}
+
+// copyBlobIfPresent copies a blob that may legitimately be absent (a node without a log stream).
+func (s *Server) copyBlobIfPresent(ctx context.Context, sourceKey, targetKey string) error {
+	if _, err := s.copyBlob(ctx, sourceKey, targetKey, ""); err != nil {
+		if errors.Is(err, blob.ErrNotFound) {
+			return nil
+		}
+		return err
+	}
+	return nil
+}
+
+// rewriteRunScopedKey moves a `runs/<old>/...` blob key into the new Run's namespace.
+func rewriteRunScopedKey(key, oldRunID, newRunID string) string {
+	prefix := fmt.Sprintf("runs/%s/", oldRunID)
+	if !strings.HasPrefix(key, prefix) {
+		return ""
+	}
+	return fmt.Sprintf("runs/%s/%s", newRunID, strings.TrimPrefix(key, prefix))
+}
+
+// buildDivergeAnchors groups the branch pointers the clone needs by repository, so the whole clone
+// costs exactly one push per repository. A reused node only needs its work branch (nothing reads
+// its base again); the diverged node needs both refs pinned to the chosen baseline.
+func buildDivergeAnchors(in divergeCloneInput, reused []run.NodeRunSummary) (map[string][]git.BranchAnchorSpec, []git.BranchEntry, error) {
+	anchors := make(map[string][]git.BranchAnchorSpec)
+	ledger := make([]git.BranchEntry, 0, len(reused)+2)
+	for _, summary := range reused {
+		repoURL := strings.TrimSpace(summary.RepoURL)
+		commitSHA := strings.TrimSpace(summary.CommitSHA)
+		if repoURL == "" || commitSHA == "" {
+			continue
+		}
+		addr := strings.TrimSpace(summary.CanonicalAddress)
+		if addr == "" {
+			addr = strings.TrimSpace(summary.Address)
+		}
+		workBranch := git.WorkBranchName(in.newRunID, addr)
+		anchors[repoURL] = append(anchors[repoURL], git.BranchAnchorSpec{
+			CommitSHA:    commitSHA,
+			TargetBranch: workBranch,
+		})
+		ledger = append(ledger, git.BranchEntry{
+			RepoURL:    repoURL,
+			Branch:     workBranch,
+			BaseSHA:    commitSHA,
+			Kind:       git.KindWorkBranch,
+			OwnerNode:  addr,
+			Epoch:      1,
+			Registered: true,
+		})
+	}
+	// The diverged node starts from the chosen baseline, which must exist as Run-owned refs before
+	// the first dispatch pins anything to it.
+	if targetSummary := findNodeSummary(in.source, in.targetAddr); targetSummary != nil {
+		repoURL := strings.TrimSpace(targetSummary.RepoURL)
+		baseline := strings.TrimSpace(targetSummary.BaseSHA)
+		if in.baseMode == run.DivergeBaseModeWorkHead && in.workHeadSHA != "" {
+			baseline = in.workHeadSHA
+		}
+		if repoURL != "" && baseline != "" {
+			for _, spec := range []struct {
+				branch string
+				kind   git.BranchKind
+			}{
+				{git.BaseBranchName(in.newRunID, in.targetAddr), git.KindBaseBranch},
+				{git.WorkBranchName(in.newRunID, in.targetAddr), git.KindWorkBranch},
+			} {
+				anchors[repoURL] = append(anchors[repoURL], git.BranchAnchorSpec{
+					CommitSHA:    baseline,
+					TargetBranch: spec.branch,
+				})
+				ledger = append(ledger, git.BranchEntry{
+					RepoURL:    repoURL,
+					Branch:     spec.branch,
+					BaseSHA:    baseline,
+					Kind:       spec.kind,
+					OwnerNode:  in.targetAddr,
+					Epoch:      1,
+					Registered: true,
+				})
+			}
+		}
+	}
+	for repoURL, specs := range anchors {
+		sort.SliceStable(specs, func(i, j int) bool { return specs[i].TargetBranch < specs[j].TargetBranch })
+		anchors[repoURL] = specs
+	}
+	sort.SliceStable(ledger, func(i, j int) bool { return ledger[i].Branch < ledger[j].Branch })
+	return anchors, ledger, nil
+}
+
+// buildSeededNodes projects the reused subgraph into the clone's seed payload.
+func buildSeededNodes(in divergeCloneInput, reused []run.NodeRunSummary) map[string]run.SeededNodeSpec {
+	if len(reused) == 0 {
+		return nil
+	}
+	seeded := make(map[string]run.SeededNodeSpec, len(reused))
+	for _, summary := range reused {
+		addr := strings.TrimSpace(summary.CanonicalAddress)
+		if addr == "" {
+			addr = strings.TrimSpace(summary.Address)
+		}
+		seeded[addr] = run.SeededNodeSpec{
+			Status:      summary.Status,
+			Kind:        summary.Kind,
+			BaseSHA:     summary.BaseSHA,
+			RepoURL:     summary.RepoURL,
+			WorkBranch:  summary.WorkBranch,
+			CommitSHA:   summary.CommitSHA,
+			Artifacts:   slices.Clone(summary.Artifacts),
+			DynamicKeys: slices.Clone(summary.DynamicKeys),
+			ReusedFrom: &actornode.ReusedNodeOrigin{
+				SourceRunID: in.source.RunID,
+				SourceEpoch: summary.CurrentEpoch,
+			},
+		}
+	}
+	return seeded
+}
+
+// buildPinnedBases pins the diverged start node to the baseline the operator chose.
+func buildPinnedBases(in divergeCloneInput) map[string]run.PinnedBaseSpec {
+	summary := findNodeSummary(in.source, in.targetAddr)
+	if summary == nil {
+		return nil
+	}
+	baseSHA := strings.TrimSpace(summary.BaseSHA)
+	if in.baseMode == run.DivergeBaseModeWorkHead && in.workHeadSHA != "" {
+		baseSHA = in.workHeadSHA
+	}
+	if baseSHA == "" {
+		return nil
+	}
+	return map[string]run.PinnedBaseSpec{
+		in.targetAddr: {
+			RepoURL: strings.TrimSpace(summary.RepoURL),
+			BaseSHA: baseSHA,
+		},
+	}
+}
+
+// buildNodeOverrides persists the audited overlay of every reset-set node.
+func buildNodeOverrides(in divergeCloneInput) map[string]run.PersistedNodeOverride {
+	if len(in.overlays) == 0 {
+		return nil
+	}
+	overrides := make(map[string]run.PersistedNodeOverride, len(in.overlays))
+	for addr, overlay := range in.overlays {
+		overrides[addr] = run.PersistedNodeOverride{
+			OverlayHCL: overlay,
+			Mode:       in.overrideMode,
+			MergedHCL:  in.merged[addr],
+		}
+	}
+	return overrides
+}
+
+// writeDivergeSecrets stores the request secrets in the NEW Run scope only.
+func (s *Server) writeDivergeSecrets(ctx context.Context, in divergeCloneInput) ([]string, error) {
+	if len(in.secrets) == 0 {
+		return nil, nil
+	}
+	names := make([]string, 0, len(in.secrets))
+	for name := range in.secrets {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	entries := make([]config.EntryInput, 0, len(names))
+	for _, name := range names {
+		entries = append(entries, config.EntryInput{Name: name, Value: in.secrets[name], IsSecret: true})
+	}
+	if _, err := s.cfg.Backend.UpsertConfig(ctx, &config.UpsertEntriesReq{
+		Scope:     config.ScopeRun,
+		Namespace: in.namespace,
+		RunID:     in.newRunID,
+		Entries:   entries,
+	}); err != nil {
+		return nil, fmt.Errorf("store run-scoped secrets: %w", err)
+	}
+	return names, nil
+}
+
+// cleanupDivergeSecrets destroys the scope of a Run that was never accepted. The scope is brand new,
+// so deleting it can only ever remove this request's own secrets.
+func (s *Server) cleanupDivergeSecrets(ctx context.Context, _ []string, runID string) {
+	if strings.TrimSpace(runID) == "" {
+		return
+	}
+	_, _ = s.cfg.Backend.DeleteRunScope(ctx, runID)
+}

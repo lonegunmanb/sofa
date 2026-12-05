@@ -16,6 +16,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/artifact"
+	"github.com/lonegunmanb/sofa/internal/diverge"
 	"github.com/lonegunmanb/sofa/internal/git"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
@@ -111,6 +112,10 @@ type NodeRunSummary struct {
 	InitialRepoURL string `json:"initial_repo_url,omitempty"`
 	InitialRef     string `json:"initial_ref,omitempty"`
 	InitialBaseSHA string `json:"initial_base_sha,omitempty"`
+	// RepoURL/BaseSHA expose the pinned upstream pair this node is dispatched from, so a diverged
+	// Run can anchor the exact commit it re-dispatches from without a second Actor round trip.
+	RepoURL string `json:"repo_url,omitempty"`
+	BaseSHA string `json:"base_sha,omitempty"`
 	// WorkBranches lists the published branch of every serialized_worker slice in
 	// declaration order as far as the rolling chain got.
 	WorkBranches []string `json:"work_branches,omitempty"`
@@ -459,6 +464,9 @@ type StartRunReq struct {
 	// PinnedNodeBases locks the (BasedSource, BaseSHA) pair of the diverged start nodes so their
 	// first dispatch can never re-resolve a moving source ref.
 	PinnedNodeBases map[string]PinnedBaseSpec `json:"pinned_node_bases,omitempty"`
+	// NodeOverrides carries the operator HCL overlay of every node in the diverged reset subgraph.
+	// Keys are canonical node addresses; a seeded/reused node may never carry one.
+	NodeOverrides map[string]PersistedNodeOverride `json:"node_overrides,omitempty"`
 }
 
 // DivergeLineage records which parent Run and node a diverged Run was cloned from.
@@ -493,6 +501,70 @@ type PinnedBaseSpec struct {
 	BasedSource string `json:"based_source,omitempty"`
 	BaseSHA     string `json:"base_sha"`
 }
+
+// PersistedNodeOverride stores the operator-authored HCL overlay of one diverged node. OverlayHCL
+// is exactly what the operator submitted; MergedHCL is the effective source the RunActor derived
+// from it, retained so a reload can re-derive the same dispatch config and so the audit trail
+// shows what actually ran.
+type PersistedNodeOverride struct {
+	OverlayHCL string               `json:"overlay_hcl"`
+	Mode       diverge.OverrideMode `json:"mode"`
+	MergedHCL  string               `json:"merged_hcl,omitempty"`
+}
+
+// Clone returns a deep copy so the persisted map never aliases a caller's value.
+func (o PersistedNodeOverride) Clone() PersistedNodeOverride { return o }
+
+// AvailableSymbols is the HCL completion symbol table offered by the node editor. It aliases the
+// diverge projection so the REST wire shape and the editor's expectation can never drift apart.
+type AvailableSymbols = diverge.AvailableSymbols
+
+// HclDiagnostic is one positional HCL validation diagnostic returned with a 422 response.
+type HclDiagnostic = diverge.Diagnostic
+
+// NodeHCLResponse is the `GET /api/v1/runs/{run_id}/nodes/{node_addr}/hcl` payload.
+type NodeHCLResponse struct {
+	RunID            string           `json:"run_id"`
+	NodeAddr         string           `json:"node_addr"`
+	Kind             string           `json:"kind"`
+	HCL              string           `json:"hcl"`
+	HasWorkHead      bool             `json:"has_work_head"`
+	WorkHeadSHA      string           `json:"work_head_sha,omitempty"`
+	BaseSHA          string           `json:"base_sha,omitempty"`
+	AvailableSymbols AvailableSymbols `json:"available_symbols,omitempty"`
+}
+
+// DivergeRunRequest is the `POST /api/v1/runs/{run_id}/nodes/{node_addr}/diverge` payload.
+// Envs and Secrets are the only credential inputs: the handler never inherits the source Run's
+// override scope or its Run-scoped secrets.
+type DivergeRunRequest struct {
+	Namespace    string `json:"namespace"`
+	BaseMode     string `json:"base_mode"`
+	OverrideMode string `json:"override_mode"`
+	// InlineHCL overrides the target node itself. OverrideFile is a server-side path holding the
+	// same content. Overrides maps a canonical node address of the reset subgraph to its overlay.
+	InlineHCL    string            `json:"inline_hcl,omitempty"`
+	OverrideFile string            `json:"override_file,omitempty"`
+	Overrides    map[string]string `json:"overrides,omitempty"`
+	Envs         map[string]string `json:"envs,omitempty"`
+	Secrets      map[string]string `json:"secrets,omitempty"`
+}
+
+// DivergeRunResponse is the `201` payload of a successful diverge.
+type DivergeRunResponse struct {
+	RunID            string    `json:"run_id"`
+	ParentRunID      string    `json:"parent_run_id,omitempty"`
+	DivergedFromNode string    `json:"diverged_from_node,omitempty"`
+	BaseMode         string    `json:"base_mode,omitempty"`
+	Namespace        string    `json:"namespace,omitempty"`
+	Status           RunStatus `json:"status,omitempty"`
+}
+
+// DivergeBaseModeBase and DivergeBaseModeWorkHead are the accepted `base_mode` values.
+const (
+	DivergeBaseModeBase     = "base"
+	DivergeBaseModeWorkHead = "work_head"
+)
 
 // StartRunResp reports whether StartRun was accepted and the resulting RunStatus.
 type StartRunResp struct {
@@ -689,6 +761,9 @@ type GetRunStateResp struct {
 	PublishedArtifacts map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"`
 	// Lineage exposes the parent Run a diverged Run was cloned from.
 	Lineage *DivergeLineage `json:"lineage,omitempty"`
+	// NodeOverrides exposes the persisted HCL overlays of the diverged nodes so an editor can
+	// reopen a node with the operator's overlay already applied.
+	NodeOverrides map[string]PersistedNodeOverride `json:"node_overrides,omitempty"`
 }
 
 // ListDecisionsReq queries human DecisionCards across a Run's nodes. When NodeAddr is set the

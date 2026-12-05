@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/spf13/cobra"
 )
 
@@ -54,6 +55,9 @@ type APIError struct {
 	StatusCode  int
 	Message     string
 	MissingKeys []string
+	// Diagnostics carries the positional HCL validation detail of a 422 diverge rejection so the CLI
+	// can render `line:column` instead of an opaque error string.
+	Diagnostics []run.HclDiagnostic
 }
 
 func (e *APIError) Error() string {
@@ -263,12 +267,14 @@ func decodeHTTPError(resp *http.Response) error {
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	apiErr := &APIError{StatusCode: resp.StatusCode}
 	var parsed struct {
-		Error       string   `json:"error"`
-		MissingKeys []string `json:"missing_keys"`
+		Error       string              `json:"error"`
+		MissingKeys []string            `json:"missing_keys"`
+		Diagnostics []run.HclDiagnostic `json:"diagnostics"`
 	}
-	if json.Unmarshal(raw, &parsed) == nil && (parsed.Error != "" || len(parsed.MissingKeys) > 0) {
+	if json.Unmarshal(raw, &parsed) == nil && (parsed.Error != "" || len(parsed.MissingKeys) > 0 || len(parsed.Diagnostics) > 0) {
 		apiErr.Message = parsed.Error
 		apiErr.MissingKeys = parsed.MissingKeys
+		apiErr.Diagnostics = parsed.Diagnostics
 		return apiErr
 	}
 	msg := strings.TrimSpace(string(raw))
@@ -293,4 +299,24 @@ func parseKeyValuePairs(items []string, flagName string) (map[string]string, err
 		out[k] = v
 	}
 	return out, nil
+}
+
+// getNodeHCL fetches the effective HCL of one node together with its available symbols.
+func (c *apiClient) getNodeHCL(ctx context.Context, runID, nodeAddr string) (*run.NodeHCLResponse, error) {
+	path := "/api/v1/runs/" + url.PathEscape(runID) + "/nodes/" + url.PathEscape(nodeAddr) + "/hcl"
+	var resp run.NodeHCLResponse
+	if err := c.doJSON(ctx, http.MethodGet, path, nil, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
+}
+
+// divergeRun starts a self-contained clone of a Run from one node.
+func (c *apiClient) divergeRun(ctx context.Context, runID, nodeAddr string, req *run.DivergeRunRequest) (*run.DivergeRunResponse, error) {
+	path := "/api/v1/runs/" + url.PathEscape(runID) + "/nodes/" + url.PathEscape(nodeAddr) + "/diverge"
+	var resp run.DivergeRunResponse
+	if err := c.doJSON(ctx, http.MethodPost, path, req, &resp); err != nil {
+		return nil, err
+	}
+	return &resp, nil
 }

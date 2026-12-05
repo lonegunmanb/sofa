@@ -26,6 +26,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	appcfg "github.com/lonegunmanb/sofa/internal/config"
+	"github.com/lonegunmanb/sofa/internal/diverge"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
@@ -5570,12 +5571,16 @@ harness "copilot" {}
 
 worker "plan" {
   upstream      = source.project
+  sandbox       = sandbox.go_env
+  harness       = harness.copilot
   model         = "gpt-5"
   system_prompt = "Plan"
 }
 
 worker "impl" {
   upstream      = worker.plan
+  sandbox       = sandbox.go_env
+  harness       = harness.copilot
   model         = "gpt-5"
   system_prompt = "Implement"
 }
@@ -6854,4 +6859,189 @@ func TestRunActor_CascadeResetReleasesPinnedRepository(t *testing.T) {
 	assert.Equal(t, divergeRepoURL, rec["repo_url"],
 		"a released baseline must be re-derived from the plan source repository")
 	assert.Equal(t, shaW2, rec["base_sha"])
+}
+
+// nodeOverridePlan declares two harnesses with distinct credential references so a node override
+// that switches `harness` provably changes the credential set the worker must receive.
+func nodeOverridePlan() string {
+	return `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {
+  env_refs = {
+    COPILOT_TOKEN = "COPILOT_TOKEN"
+  }
+}
+
+harness "alt" {
+  env_refs = {
+    ALT_HARNESS_TOKEN = "ALT_HARNESS_TOKEN"
+  }
+}
+
+worker "plan" {
+  upstream      = source.project
+  sandbox       = sandbox.go_env
+  harness       = harness.copilot
+  model         = "gpt-5"
+  system_prompt = "Plan"
+}
+
+worker "impl" {
+  upstream      = worker.plan
+  sandbox       = sandbox.go_env
+  harness       = harness.copilot
+  model         = "gpt-5"
+  system_prompt = "Implement"
+}
+`
+}
+
+// TestRunActor_NodeOverridesApplyAtDispatchAndSurviveReload proves a persisted NodeOverrides entry
+// becomes the effective worker config for its dispatch, that the credential set is recomputed from
+// that effective config instead of the immutable plan, and that the audit trail (overlay + merged
+// source) survives a cold actor activation.
+func TestRunActor_NodeOverridesApplyAtDispatchAndSurviveReload(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-3")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": nodeOverridePlan(),
+	})
+
+	overlay := "model   = \"gpt-4.1\"\nharness = harness.alt\n"
+	startResp, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+		NodeOverrides: map[string]run.PersistedNodeOverride{
+			"worker.impl": {OverlayHCL: overlay, Mode: diverge.OverrideModeMerge},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted, startResp.ErrorMessage)
+
+	// worker.impl is gated on its upstream, so it can only dispatch once worker.plan succeeds.
+	planRecBefore := h.nodeCtrl.snapshot(h.runID, "worker.plan")
+	require.Equal(t, 1, planRecBefore.startCalls, "the upstream must dispatch first")
+	require.NotNil(t, planRecBefore.lastReq)
+	assert.Equal(t, "gpt-5", planRecBefore.lastReq.Worker.Model, "an unrelated node must keep the plan model")
+	assert.NotContains(t, planRecBefore.lastReq.RequiredEnvKeys, "ALT_HARNESS_TOKEN")
+	h.completeNode(t, "worker.plan", git.WorkBranchName(h.runID, "worker.plan"), shaW1, nil)
+
+	implRec := h.nodeCtrl.snapshot(h.runID, "worker.impl")
+	require.Equal(t, 1, implRec.startCalls, "the overridden node must dispatch")
+	require.NotNil(t, implRec.lastReq)
+	assert.Equal(t, "gpt-4.1", implRec.lastReq.Worker.Model, "the override must be the effective model")
+	assert.Equal(t, "harness.alt", ctyAddress(t, implRec.lastReq.Worker.Harness),
+		"the override must be the effective harness")
+	assert.Contains(t, implRec.lastReq.RequiredEnvKeys, "ALT_HARNESS_TOKEN",
+		"a switched harness must pull its credential env refs")
+	assert.NotContains(t, implRec.lastReq.RequiredEnvKeys, "COPILOT_TOKEN",
+		"the credential set must be recomputed, not unioned with the plan's original harness")
+	// st.RunOverrides is injected into the worker container, so a node override must never be
+	// smuggled into it: the raw overlay text stays in the audit trail only.
+	for key, value := range implRec.lastReq.RunOverrides {
+		assert.NotContains(t, value, "gpt-4.1", "node override leaked into run override %q", key)
+		assert.NotContains(t, value, "harness.alt", "node override leaked into run override %q", key)
+	}
+
+	state, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	persisted, ok := state.NodeOverrides["worker.impl"]
+	require.True(t, ok, "GetRunState must project the persisted node overrides")
+	assert.Equal(t, overlay, persisted.OverlayHCL)
+	assert.Equal(t, diverge.OverrideModeMerge, persisted.Mode)
+	assert.Contains(t, persisted.MergedHCL, "gpt-4.1", "the audited merged source must be persisted")
+
+	h.rebuildColdRunActor(t)
+	reloaded, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	roundTripped, ok := reloaded.NodeOverrides["worker.impl"]
+	require.True(t, ok, "node overrides must survive a cold actor activation")
+	assert.Equal(t, overlay, roundTripped.OverlayHCL)
+	assert.Equal(t, persisted.MergedHCL, roundTripped.MergedHCL)
+}
+
+// TestRunActor_StartRunRejectsNodeOverrideTargetingReusedNode proves the actor independently
+// enforces that a seeded (reused) node can never carry an override, even if the caller asks.
+func TestRunActor_StartRunRejectsNodeOverrideTargetingReusedNode(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+
+	reusedBranch := git.WorkBranchName(h.runID, "worker.plan")
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+		SeededNodes: map[string]run.SeededNodeSpec{
+			"worker.plan": {
+				Status:      node.StatusSucceeded,
+				BasedSource: "main",
+				BaseSHA:     shaBase,
+				RepoURL:     divergeRepoURL,
+				WorkBranch:  reusedBranch,
+				CommitSHA:   shaW1,
+				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+			},
+		},
+		NodeOverrides: map[string]run.PersistedNodeOverride{
+			"worker.plan": {OverlayHCL: "model = \"gpt-4.1\"\n", Mode: diverge.OverrideModeMerge},
+		},
+	})
+	require.Error(t, err, "an override for a reused node must be rejected")
+	assert.Contains(t, err.Error(), "worker.plan")
+	assert.Contains(t, err.Error(), "reused")
+	assert.Zero(t, h.nodeCtrl.snapshot(h.runID, "worker.plan").seedCalls,
+		"a rejected StartRun must not seed anything")
+}
+
+// TestRunActor_StartRunRejectsNodeOverrideForUnknownNode proves an override key that is not a
+// canonical plan node address is rejected with a clear error.
+func TestRunActor_StartRunRejectsNodeOverrideForUnknownNode(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-4")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+		NodeOverrides: map[string]run.PersistedNodeOverride{
+			"worker.nope": {OverlayHCL: "model = \"gpt-4.1\"\n", Mode: diverge.OverrideModeMerge},
+		},
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "worker.nope")
+}
+
+// ctyAddress reads the `address` attribute of a plan resource reference value.
+func ctyAddress(t *testing.T, value cty.Value) string {
+	t.Helper()
+	if value == cty.NilVal || value.IsNull() || !value.IsKnown() {
+		return ""
+	}
+	if !value.Type().IsObjectType() || !value.Type().HasAttribute("address") {
+		return ""
+	}
+	address := value.GetAttr("address")
+	if address.IsNull() || !address.IsKnown() || !address.Type().Equals(cty.String) {
+		return ""
+	}
+	return address.AsString()
 }
