@@ -345,20 +345,34 @@ func TestMergeActor_RealDaprGitAndPodmanSerialIntegration(t *testing.T) {
 		RequireCleanTree: true,
 	}}
 
+	// RunActor owns managed-branch registration in the async contract, so the fixture registers
+	// the merge branch itself and every enqueue arrives pre-registered. MergeActor must never
+	// call back upward to register it.
+	require.NoError(t, runNotifier.RegisterManagedBranch(ctx, merge.RegisterManagedBranchReq{
+		RunID:    runID,
+		NodeAddr: mergeNodeAddr,
+		Epoch:    1,
+		RepoURL:  bareDir,
+		Branch:   targetBranch,
+		BaseSHA:  baseSHA,
+		Kind:     git.KindMergeBranch,
+	}))
+
 	enqueue := func(src, candBranch string) error {
 		resp, eErr := mergeStub.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
-			RunID:           runID,
-			MergeNodeAddr:   mergeNodeAddr,
-			MergeEpoch:      1,
-			SourceNodeAddr:  src,
-			SourceEpoch:     1,
-			RepoURL:         bareDir,
-			BasedSource:     "main",
-			BaseSHA:         baseSHA,
-			CandidateBranch: candBranch,
-			RequiredArch:    "linux/amd64",
-			Sandbox:         sb,
-			Gatekeepers:     gks,
+			RunID:               runID,
+			MergeNodeAddr:       mergeNodeAddr,
+			MergeEpoch:          1,
+			SourceNodeAddr:      src,
+			SourceEpoch:         1,
+			RepoURL:             bareDir,
+			BasedSource:         "main",
+			BaseSHA:             baseSHA,
+			BranchPreRegistered: true,
+			CandidateBranch:     candBranch,
+			RequiredArch:        "linux/amd64",
+			Sandbox:             sb,
+			Gatekeepers:         gks,
 		})
 		if eErr != nil {
 			return eErr
@@ -437,7 +451,8 @@ func TestMergeActor_RealDaprGitAndPodmanSerialIntegration(t *testing.T) {
 	assert.Equal(t, latestAfterTwo, reworked[0].Result.LatestTargetSHA,
 		"rework candidate must receive exact LatestTargetSHA after the first 2 merges")
 
-	// Verify MergeActor state and KindMergeBranch registration.
+	// Verify MergeActor state and that the fixture-owned merge branch registration is the only
+	// one on record: async mode must never register a branch from inside a dispatch turn.
 	st, err := mergeStub.GetState(ctx, &merge.GetMergeStateReq{})
 	require.NoError(t, err)
 	assert.Nil(t, st.InFlight)
@@ -445,7 +460,7 @@ func TestMergeActor_RealDaprGitAndPodmanSerialIntegration(t *testing.T) {
 	assert.Equal(t, latestAfterTwo, st.LatestTargetSHA)
 
 	regBranches := runNotifier.Branches()
-	require.Len(t, regBranches, 1)
+	require.Len(t, regBranches, 1, "only the RunActor-owned registration may exist")
 	assert.Equal(t, git.KindMergeBranch, regBranches[0].Kind)
 	assert.Equal(t, targetBranch, regBranches[0].Branch)
 	require.NoError(t, ledger.EnsureRegistered(bareDir, targetBranch))
