@@ -91,3 +91,12 @@
 | **110** | [110-run-actor-pure-reducers-and-self-rework-fix.md](./110-run-actor-pure-reducers-and-self-rework-fix.md) | `internal/actor/run`：物理删除两处 `GetMergeState`；修复 `routeTrapReworkLocked` 与 `applyTrapPRClosedAnswerLocked` 自返工 `FallbackAdvancing`；纯归约收口、防 `WAITING_HUMAN` 隐身守卫、锁外 `publishRunProjectionEvent` 与双保险 `RecoverActiveRuns` | `106` |
 | **111** | [111-run-actor-async-git-and-task-executor.md](./111-run-actor-async-git-and-task-executor.md) | `internal/actor/run`：零明文落盘 `PendingGitOp` + 锁外 `TaskDispatcher`（保持 `StatusPending` 防僵死、支持 `serialized_worker` `InitialBaseSHA`）、修复 `OnAfterStepResult` 持锁 RPC 与并发防倒退 `dispatches` | `107`, `108`, `110` |
 | **112** | [112-server-relay-wiring-and-run-state-cache.md](./112-server-relay-wiring-and-run-state-cache.md) | `internal/server` + `internal/cli`：全链路装配 `RelayBus` 与 `TaskDispatcher`，21 方法代数 `gen` 防回填 `CachingBackend` + 未命中穿透重试、`StopPublic` 五段式优雅停机及真实 Dapr 集成测试 | `107`–`111` |
+
+---
+
+## 4. 体验与可观测性增强切片（`113`+）
+
+| 编号 | 设计文档 | 核心交付物（单切片严格控制在核心文件边界内） | 前置依赖 |
+| :--- | :--- | :--- | :--- |
+| **113** | [113-node-worker-config-projection-and-webui-panel.md](./113-node-worker-config-projection-and-webui-panel.md) | `internal/actor/node` + `internal/server` + `web/src/components/{NodeConfigTab,NodeInlinePanel}.vue`：节点 Worker 完整配置结构化投影（含 `PENDING` 态 `.sofaplan` 静态解析与零密钥脱敏）、面板顶部精简芯片（`model`/`harness`/`sandbox`）、`Config` Tab 与按需懒加载 `Effective HCL` | 无 |
+| **114** | [114-worker-host-ip-and-webui-display.md](./114-worker-host-ip-and-webui-display.md) | `internal/sysinfo` + `internal/cli` + `internal/server` + `web/src/views/WorkersView.vue`：Worker 主 IP 自动探测（路由出口 + 虚拟网卡过滤）、`--advertise-ip` / `SOFA_WORKER_ADVERTISE_IP` 覆盖、`sanitizedAttributes` 白名单放行、`sofa workers` `IP` 列与 Web UI 卡片头部 `hostname` / `ip` 展示及搜索 | 无 |
