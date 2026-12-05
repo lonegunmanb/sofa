@@ -402,17 +402,20 @@ type AfterStepView struct {
 
 // NodeDetailResponse is the REST JSON representation of GET /api/v1/runs/{run_id}/nodes/{node_id}.
 type NodeDetailResponse struct {
-	RunID                string                        `json:"run_id"`
-	NodeAddr             string                        `json:"node_addr"`
-	Summary              *run.NodeRunSummary           `json:"summary,omitempty"`
-	CurrentEpoch         uint64                        `json:"current_epoch"`
-	Status               node.NodeStatus               `json:"status"`
-	ManualPaused         bool                          `json:"manual_paused"`
-	WorkerProcessID      string                        `json:"worker_process_id,omitempty"`
-	WorkerAppID          string                        `json:"worker_app_id,omitempty"`
-	LastError            string                        `json:"last_error,omitempty"`
-	WorkerSession        *NodeSessionDetail            `json:"worker_session,omitempty"`
-	QCSession            *NodeSessionDetail            `json:"qc_session,omitempty"`
+	RunID           string              `json:"run_id"`
+	NodeAddr        string              `json:"node_addr"`
+	Summary         *run.NodeRunSummary `json:"summary,omitempty"`
+	CurrentEpoch    uint64              `json:"current_epoch"`
+	Status          node.NodeStatus     `json:"status"`
+	ManualPaused    bool                `json:"manual_paused"`
+	WorkerProcessID string              `json:"worker_process_id,omitempty"`
+	WorkerAppID     string              `json:"worker_app_id,omitempty"`
+	LastError       string              `json:"last_error,omitempty"`
+	WorkerSession   *NodeSessionDetail  `json:"worker_session,omitempty"`
+	QCSession       *NodeSessionDetail  `json:"qc_session,omitempty"`
+	// WorkerConfig is the sanitized effective configuration projection (slice 113). Dispatched
+	// nodes project the actor's DispatchSpec; PENDING nodes fall back to the compiled plan.
+	WorkerConfig         *node.WorkerConfigSummary     `json:"worker_config,omitempty"`
 	ActivePhase          SessionPhase                  `json:"active_phase,omitempty"`
 	Checkpoints          []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
 	PendingInterjections []session.HumanInterjection   `json:"pending_interjections,omitempty"`
@@ -1081,6 +1084,7 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 			detail.Outcome = ns.Outcome
 			detail.WorkerSession = sessionDetailFromSummary(ns.WorkerSession)
 			detail.QCSession = sessionDetailFromSummary(ns.QCSession)
+			detail.WorkerConfig = ns.WorkerConfig
 			if digest := s.sessionRuntimeDigest(r.Context(), runID, canonical, detail.CurrentEpoch, boardOnly); digest != nil {
 				detail.ActivePhase = SessionPhase(digest.activePhase)
 				applySessionRuntime(detail.WorkerSession, "worker", digest)
@@ -1088,6 +1092,21 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 			}
 			if len(detail.Artifacts) == 0 && ns.Outcome != nil {
 				detail.Artifacts = ns.Outcome.Artifacts
+			}
+		}
+	}
+
+	// An undispatched node has no authoritative DispatchSpec yet, so the control plane projects the
+	// compiled plan instead. The board projection stays archive-free: it is refreshed by the chat
+	// poller and must never touch blob storage.
+	if detail.WorkerConfig == nil && !boardOnly && (sum.Kind == "worker" || sum.ParentDynamicAddr != "") {
+		if projected, workerSession, qcSession := s.resolveStaticWorkerConfig(r.Context(), runState, sum, canonical); projected != nil {
+			detail.WorkerConfig = projected
+			if detail.WorkerSession == nil {
+				detail.WorkerSession = workerSession
+			}
+			if detail.QCSession == nil {
+				detail.QCSession = qcSession
 			}
 		}
 	}

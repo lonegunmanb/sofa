@@ -39,16 +39,15 @@ sandbox "work" {
 model_provider "openai" {
   type        = "openai"
   endpoint    = "https://api.example/v1"
-  api_key_ref = "secret.openai"
+  api_key_ref = "OPENAI_API_KEY"
   headers = {
     "X-Tenant" = "acme"
   }
 }
 
 harness "copilot" {
-  version = "v1.2.0"
   env_refs = {
-    GITHUB_TOKEN = "secret.github"
+    GITHUB_TOKEN = "GITHUB_TOKEN"
   }
 }
 
@@ -153,14 +152,13 @@ func TestGetNode_PendingNodeFallsBackToPlanStaticConfig(t *testing.T) {
 
 	require.NotNil(t, cfg.Harness)
 	assert.Equal(t, "harness.copilot", cfg.Harness.Address)
-	assert.Equal(t, "v1.2.0", cfg.Harness.Version)
-	assert.Equal(t, map[string]string{"GITHUB_TOKEN": "secret.github"}, cfg.Harness.EnvRefs)
+	assert.Equal(t, map[string]string{"GITHUB_TOKEN": "GITHUB_TOKEN"}, cfg.Harness.EnvRefs)
 
 	require.NotNil(t, cfg.ModelProvider)
 	assert.Equal(t, "model_provider.openai", cfg.ModelProvider.Address)
 	assert.Equal(t, "openai", cfg.ModelProvider.Type)
 	assert.Equal(t, "https://api.example/v1", cfg.ModelProvider.Endpoint)
-	assert.Equal(t, "secret.openai", cfg.ModelProvider.APIKeyRef)
+	assert.Equal(t, "OPENAI_API_KEY", cfg.ModelProvider.APIKeyRef)
 	assert.False(t, cfg.ModelProvider.HasInlineAPIKey)
 	assert.Equal(t, []string{"X-Tenant"}, cfg.ModelProvider.HeaderKeys)
 
