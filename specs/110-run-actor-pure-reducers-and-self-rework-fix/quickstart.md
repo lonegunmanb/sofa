@@ -19,6 +19,18 @@ go test ./internal/actor/run/ -count=1 -run \
   'TestRunActor_AsyncTerminalNodeDeliveryDefersReminderTeardown|TestRunActor_PayloadOnlyAfterStepProgressPublishesRunProjection|TestRunActor_MultiSourceMergeCompletionPublishesProjectionWithinBudget|TestRunActor_ArmedAfterChainHostRejectsLateSameEpochProgress|TestRunActor_SelfReworkSuffixResetFailureKeepsGuardPending|TestOperatorActor_RecoverActiveRunsKeepsIndependentWakeContexts|TestRunActor_AsyncInvalidTrapAnswerIsAbsorbedAsPoisonPill|TestRunActor_DuplicateTrapCardReplayPreservesReworkBudget|TestRunActor_ProjectionPublishHoldsNoActorLock'
 ```
 
+## 2c. QC round-2 blocker regressions
+
+```bash
+go test ./internal/actor/run/ -count=1 -run \
+  'TestRunActor_CommitTipOnlyProgressPublishesRunProjection|TestRunActor_LegacyAdvanceFailureDoesNotRepeatSuffixResets|TestOperatorActor_RecoverActiveRunsArmsReminderAfterBlockedPublish|TestRunActor_AsyncTrapAbortDefersReminderTeardown|TestRunActor_SelfReworkSuffixResetFailureKeepsGuardPending|TestRunActor_AsyncSelfReworkInBothHumanTrapAndPRClosedPersistsGuard'
+```
+
+`TestOperatorActor_RecoverActiveRunsArmsReminderAfterBlockedPublish` waits out the real 5s
+`DefaultFastActorRPCTimeout` (the publisher blocks until its own context expires), so that single test
+accounts for most of the package runtime and is the only timing-shaped cost in the suite: it does not
+assert a wall-clock budget, it forces the deadline the recovery path is required to survive.
+
 ## 3. Full Tier 1
 
 ```bash

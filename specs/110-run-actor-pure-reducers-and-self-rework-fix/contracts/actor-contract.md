@@ -16,6 +16,11 @@ They MUST NOT, on the actor turn, invoke `NodeController.AdvanceForRework`,
 `MergeController.EnqueueCandidate`, any reminder RPC, or `a.Reconcile`. The `<10ms` budget applies to
 the reducer itself; only bounded publishes/wakes may leave the turn and they happen after the unlock.
 
+This covers every terminal branch, including the PR-closed `abort_run` reduction: `SubmitTrapDecision`
+publishes the terminal projection from the saved state with `publishTerminalRun(ctx, false)` and always
+wakes the follow-up turn. It MUST NOT call `UnregisterStepReminder`, and it MUST NOT call
+`publishTerminalRun` with the teardown flag set.
+
 ## C2 — Wake contract
 
 `wakeReconcileAsync(ctx, reason)` MUST:
@@ -40,6 +45,11 @@ An async delivery turn MUST NOT perform reminder RPCs. `OnNodeEvent` and `OnMerg
 unregister the reconcile reminder only when `!isAsyncMode()`; the follow-up `Reconcile` turn performs
 the teardown through `teardownTerminalReminders` (reconcile reminder under `context.WithoutCancel`, plus
 the trap-poll sweep). Legacy mode keeps the inline cleanup.
+
+The same rule applies to `SubmitTrapDecision`'s `abort_run` path: the async turn performs no reminder
+RPC and no teardown, and the woken terminal `Reconcile` reaches its fast path, calls
+`teardownTerminalReminders` and returns. `publishTerminalRun(ctx, teardownReminders bool)` is the single
+switch; only the legacy caller passes `true`.
 
 ## C3 — Idempotency contract
 
@@ -77,6 +87,9 @@ error is returned unchanged.
 - The frame is emitted when the **exposed projection** changes (`nodeProjectionFingerprint`), not when
   the status or error text changes, so a same-status merge candidate advance (`LatestTargetSHA`,
   candidate track) and an `after` step settling under a still-`RUNNING` host both invalidate the cache.
+- `nodeProjectionFingerprint` is state-aware (`st, rec`) and hashes the caller's `CommitSHA`,
+  `WorkBranch`, `DynamicKeys` and every derived instance child row, so a commit-tip-only progress event
+  and a rolling `serialized_worker` slice-state move are projection changes too.
 - A payload-only advance publishes a frame while leaving the operator's index untouched.
 
 ## C5b — Rework reset durability contract
@@ -88,6 +101,9 @@ error is returned unchanged.
   and the retry is scheduled with `wakeReconcileAsync("fallback_reset_retry")`.
 - `a.reconcileWake` MUST NOT be used for that retry: it re-runs the same turn and would spin against a
   persistently failing NodeActor.
+- The legacy inline loops obey the same order: `OnNodeEvent` and `applyTrapAnswerActions` call
+  `confirmFallbackReset` for each confirmed address **before** `AdvanceForRework`, so a failed advance
+  that the follow-up `Reconcile` replays performs zero repeated resets.
 
 ## C6 — Merge tip contract
 

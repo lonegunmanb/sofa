@@ -311,3 +311,92 @@ $ grep -rn "GetMergeState" internal/actor/run/*.go
 # only the interface declaration (types.go:946), its Dapr adapter (types.go:1389/1394) and test
 # fakes/bombs remain: zero production call sites inside RunActor.
 ```
+
+## QC round 2 — blocker repairs (all five accepted, all repaired)
+
+Round-2 ledger: QC-001/003/006 resolved, QC-002/004/005 reopened, QC-007/008 opened. Every finding was
+re-verified against the shipped source before editing; all five remaining blockers were genuine.
+
+### Red tasks (written before the repair)
+
+- [x] T-R2-01 `TestRunActor_CommitTipOnlyProgressPublishesRunProjection` — a second `SUCCEEDED` event at a
+      new epoch on an already-materialized after chain changes only `CommitSHA`/`WorkBranch`, so the frame
+      must come from the fingerprint rather than from a freshly materialized `AfterSteps` row (QC-002).
+- [x] T-R2-02 `TestRunActor_LegacyAdvanceFailureDoesNotRepeatSuffixResets` — legacy `applyTrapAnswerActions`
+      must checkpoint each confirmed suffix reset before the caller advance (QC-004).
+- [x] T-R2-03 `TestOperatorActor_RecoverActiveRunsArmsReminderAfterBlockedPublish` — a publisher that blocks
+      until its own deadline expires must not suppress the reminder fallback (QC-005).
+- [x] T-R2-04 `TestRunActor_AsyncTrapAbortDefersReminderTeardown` — a relay-mode PR-closed abort performs zero
+      reminder RPCs on the delivery turn and still wakes the teardown turn (QC-007).
+- [x] T-R2-05 Assert a `fallback_reset_retry` wake in `TestRunActor_SelfReworkSuffixResetFailureKeepsGuardPending`
+      (QC-008a).
+- [x] T-R2-06 Parameterise `TestRunActor_AsyncSelfReworkInBothHumanTrapAndPRClosedPersistsGuard` over an
+      omitted and an explicit `target = "caller"` (QC-008b).
+
+### Green tasks
+
+- [x] T-R2-07 `nodeProjectionFingerprint(st *persistedRunState, rec *nodeStateRecord)` now hashes the caller's
+      `CommitSHA`, `WorkBranch`, `DynamicKeys` and every derived instance child row
+      (`Status:WorkBranch:CommitSHA:BaseSHA`) ahead of the previously covered fields; all four call sites pass
+      the state (QC-002).
+- [x] T-R2-08 `applyTrapAnswerActions` prunes each confirmed suffix address via `confirmFallbackReset` before
+      `AdvanceForRework`, mirroring the `Reconcile` guard executor (QC-004).
+- [x] T-R2-09 `RecoverActiveRuns` keeps two independent step contexts — already shipped in round 1 — now proven
+      by a publisher that actually consumes its whole budget (QC-005).
+- [x] T-R2-10 `publishTerminalRun(ctx context.Context, teardownReminders bool)`; the async `SubmitTrapDecision`
+      tail calls it with `false`, drops the inline `UnregisterStepReminder`, and always wakes the follow-up
+      turn, terminal included (QC-007).
+- [x] T-R2-11 `useLegacyMode` harness helper (neither `RelayPublisher` nor `ClientProvider`), because
+      `newRunHarness` is always async (`run_test.go` read-only, `ClientProvider` is a non-nil closure).
+- [x] T-R2-12 Discovered while wiring T-R2-02: `SubmitTrapDecision` only resolves Run-owned cards
+      (`st.TrapDecisions`), and the only Run-owned gate that can carry a non-empty serialized suffix is a
+      PR-closed gate on the first rolling slice. The test therefore parks `trap "github_pr"` on slice one and
+      answers `continue_rework` (`research.md` R12).
+
+### Mutation verification (each row was observed, then the source was restored)
+
+```text
+# QC-002: drop CommitSHA/WorkBranch from the fingerprint
+--- FAIL: TestRunActor_CommitTipOnlyProgressPublishesRunProjection
+    expected: 4  actual: 3   (a commit-tip-only change must publish exactly one run projection frame)
+
+# QC-004: drop confirmFallbackReset from applyTrapAnswerActions
+--- FAIL: TestRunActor_LegacyAdvanceFailureDoesNotRepeatSuffixResets
+    "[...] should have 1 item(s), but has 2"   (a confirmed suffix reset must never be repeated)
+
+# QC-005: share one wakeCtx between PublishWake and EnsureReconcileReminder
+--- FAIL: TestOperatorActor_RecoverActiveRunsArmsReminderAfterBlockedPublish
+    context deadline exceeded   (an exhausted publish budget must never hand the reminder an expired context)
+
+# QC-007: async tail passes publishTerminalRun(ctx, true)
+--- FAIL: TestRunActor_AsyncTrapAbortDefersReminderTeardown
+    expected: 0  actual: 1   (an async abort must not unregister the reconcile reminder on the delivery turn)
+
+# QC-008a: delete wakeReconcileAsync(ctx, "fallback_reset_retry")
+--- FAIL: TestRunActor_SelfReworkSuffixResetFailureKeepsGuardPending
+    []string{"node_event:SUCCEEDED","node_event:RUNNING"} does not contain "fallback_reset_retry"
+
+# QC-008b: narrow routeTrapReworkLocked to `target == ""`
+--- FAIL: TestRunActor_AsyncSelfReworkInBothHumanTrapAndPRClosedPersistsGuard/human_rework_caller_explicit
+    "[]" should have 1 item(s), but has 0   (a caller rework must advance the host exactly once)
+```
+
+### Commands and results (after the QC round-2 repairs)
+
+```text
+$ gofmt -l internal/ cmd/
+(no output)
+
+$ go vet ./...
+(no output; exit 0)
+
+$ go test ./internal/actor/run/ -count=1 -race
+ok  	github.com/lonegunmanb/sofa/internal/actor/run	7.465s
+
+$ go test ./... -count=1
+exit=0; 57 packages ok; zero FAIL / --- FAIL lines
+
+$ grep -rn "GetMergeState" internal/actor/run/*.go | grep -v _test.go
+# only the interface declaration (types.go:946) and its Dapr adapter (types.go:1389/1394):
+# zero production call sites inside RunActor.
+```

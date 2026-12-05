@@ -4809,30 +4809,16 @@ func (h *runHarness) useLegacyMode(t *testing.T) {
 }
 
 // TestRunActor_LegacyAdvanceFailureDoesNotRepeatSuffixResets covers the second half of the suffix
-// reset contract: in legacy mode the action loop must checkpoint each confirmed reset BEFORE the
-// caller advance, because a failed advance re-runs the guard on the following Reconcile and
+// reset contract: in legacy mode `applyTrapAnswerActions` must checkpoint each confirmed reset BEFORE
+// the caller advance, because a failed advance re-runs the guard on the following Reconcile and
 // ResetForRerun bumps the NodeActor epoch, so a repeated reset is not harmless.
+//
+// The fixture is a PR-closed card on the first slice of a rolling chain: `SubmitTrapDecision` only
+// resolves Run-owned cards (merge hosts and PR-closed gates), and a PR-closed gate is the one of
+// those that can carry a non-empty serialized suffix, so it is the legacy route that actually runs
+// the suffix reset loop.
 func TestRunActor_LegacyAdvanceFailureDoesNotRepeatSuffixResets(t *testing.T) {
 	t.Parallel()
-	trap := `
-trap "human" "review" {
-  prompt  = "Ship this revision?"
-  pass_on = ["approve"]
-
-  option "approve" {
-    label = "Approve"
-  }
-
-  option "reject" {
-    label = "Reject"
-  }
-
-  rework "revise" {
-    on          = ["reject"]
-    max_reworks = 2
-  }
-}
-`
 	sliceOne := serializedAddr("one")
 	sliceTwo := serializedAddr("two")
 	sliceThree := serializedAddr("three")
@@ -4840,7 +4826,8 @@ trap "human" "review" {
 	h := newRunHarness(t, "run-110-qc4-legacy-advance")
 	h.useLegacyMode(t)
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
-		"main.sofa.hcl": strings.NewReplacer("%TRAP%", "human", "%NAME%", "review").Replace(selfReworkRoots(trap)),
+		"main.sofa.hcl": strings.NewReplacer("%TRAP%", "github_pr", "%NAME%", "ship").
+			Replace(selfReworkRoots(prClosedTrapRoots)),
 	})
 	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
 		RunID:       h.runID,
@@ -4849,30 +4836,18 @@ trap "human" "review" {
 	})
 	require.NoError(t, err)
 
+	h.actionDisp.queuePolls(prClosedResponse())
 	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
 	awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
-	require.NotNil(t, pendingTrapCard(h, sliceOne))
-	// The host keeps RUNNING while its chain executes, so the pending card is only discoverable
-	// once the node-level WAITING_HUMAN state is delivered (ListDecisions prunes live workers).
-	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
-		RunID:      h.runID,
-		NodeAddr:   sliceOne,
-		Epoch:      h.nodeCtrl.snapshot(h.runID, sliceOne).epoch,
-		Status:     node.StatusWaitingHuman,
-		OccurredAt: time.Now().UTC(),
-	})
-	require.NoError(t, err)
 	awaitRunStatus(t, h, run.RunStatusWaitingHuman)
-
-	// A dashboard/card answer reaches `applyTrapAnswerActions`, the inline legacy action loop: every
-	// suffix reset succeeds, then the caller advance fails once.
-	card := pendingTrapCard(h, sliceOne)
+	card := pendingPRClosedCard(t, h)
 	require.NotNil(t, card)
+
+	// The legacy action loop runs inline: every suffix reset succeeds, then the caller advance fails.
 	h.nodeCtrl.failNextAdvance()
 	answer, err := h.runActor.SubmitTrapDecision(h.ctx, &run.SubmitTrapDecisionReq{
 		CardID:         card.CardID,
-		SelectedOption: "reject",
-		AnswerText:     "please split the commit",
+		SelectedOption: "continue_rework",
 	})
 	require.NoError(t, err)
 	require.True(t, answer.Accepted, "code=%s msg=%s", answer.ErrorCode, answer.ErrorMessage)

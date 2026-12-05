@@ -171,6 +171,11 @@ As the control plane I need node progress to be observable without touching the 
 - **FR-011** A same-epoch late progress event must not regress a host whose own work succeeded and
   whose `after` chain is still draining (`RUNNING` + `AfterChainArmed`), while a host that has never
   been dispatched still accepts its first `RUNNING`.
+- **FR-012** The projection fingerprint must cover the whole exposed node summary (including the commit
+  tip, work branch and rolling-chain slice state), so payload-only progress always invalidates the run
+  frame cache.
+- **FR-013** No async-mode delivery turn — including the PR-closed `abort_run` reduction — may perform a
+  reminder RPC; the follow-up `Reconcile` owns every teardown.
 
 ## 5. Success Criteria
 
@@ -188,3 +193,10 @@ As the control plane I need node progress to be observable without touching the 
   `TestRunActor_AsyncInvalidTrapAnswerIsAbsorbedAsPoisonPill`,
   `TestRunActor_DuplicateTrapCardReplayPreservesReworkBudget`,
   `TestRunActor_ProjectionPublishHoldsNoActorLock`.
+- Every QC round-2 blocker has a test that fails against the pre-fix behaviour (mutation-verified) and
+  passes after the repair: `TestRunActor_CommitTipOnlyProgressPublishesRunProjection`,
+  `TestRunActor_LegacyAdvanceFailureDoesNotRepeatSuffixResets`,
+  `TestOperatorActor_RecoverActiveRunsArmsReminderAfterBlockedPublish`,
+  `TestRunActor_AsyncTrapAbortDefersReminderTeardown`, the `fallback_reset_retry` wake assertion inside
+  `TestRunActor_SelfReworkSuffixResetFailureKeepsGuardPending`, and the `human_rework_caller_explicit`
+  arm of `TestRunActor_AsyncSelfReworkInBothHumanTrapAndPRClosedPersistsGuard`.

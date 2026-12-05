@@ -116,11 +116,18 @@ changes. Gating it on `status`/`error_message` alone leaves two genuine stale-ca
 2. An `after` step settles while its host stays `RUNNING` (`nodeEventChanged` was derived only from
    the node's previous status/error) → no frame.
 
-Fix: `nodeProjectionFingerprint` renders every field the API exposes — `LatestTargetSHA`,
+Fix: `nodeProjectionFingerprint(st, rec)` renders every field the API exposes — the caller's own
+`CommitSHA`/`WorkBranch`/`DynamicKeys`, every derived instance child row, `LatestTargetSHA`,
 `TargetBranch`, `Result`, artifact ids/SHAs, sorted `TrapReworkCounts`, sorted `MergeCandidates`
 (`SourceEpoch`/`State`/`ReworkBaseSHA`), sorted `EnqueuedSources`, and every `AfterStep`'s
 index/status/outcome/error/`TrapCardID` — and both reducers compare the fingerprint before/after the
-mutation. The frame is still published outside `a.mu` and still never calls `OperatorIndex.UpsertRun`
+mutation.
+
+Round 2 (QC-002) extended this from a record-only render to a state-aware one: `NodeRunSummary` also
+exposes `CommitSHA`, `WorkBranch`, `WorkBranches` and `Slices`, so a commit-tip-only progress event or a
+rolling `serialized_worker` slice-state move was still invisible. `WorkBranches`/`Slices` are derived
+from the instance records under `DynamicKeys`, so hashing those child rows covers them without
+duplicating the derivation logic. The frame is still published outside `a.mu` and still never calls `OperatorIndex.UpsertRun`
 (payload-only progress must not change the operator's view of the run).
 
 ## R11 — Recovery wake paths need independent deadlines
@@ -133,3 +140,36 @@ fallback matters — while the run was still reported as recovered. Each path no
 liveness of each is asserted *in flight* (a step context is released by its own deferred `cancel` the
 moment the call returns, and `NewStepContext` drops the parent deadline, so inspecting `ctx.Err()`
 after the call would report `context.Canceled` for a perfectly healthy context).
+
+## R12 — Which legacy path a test can actually reach
+
+`SubmitTrapDecision` resolves only **Run-owned** cards: it scans `st.TrapDecisions`, and that mirror is
+appended in exactly two places — `newMergeTrapDecisionCard` (hosts with no NodeActor) and the PR-closed
+gate in `after_chain_poll.go`. Worker-host `trap "human"` cards live on the NodeActor, so they are
+answered through `OnNodeEvent`'s `TrapAnswer` field, which has its own legacy inline loop.
+
+Two consequences for the QC-004 coverage:
+
+1. `answerTrap` (the harness helper) drives `OnNodeEvent`, so a test written with it never enters
+   `applyTrapAnswerActions` — the first version of the legacy regression test proved nothing there.
+2. The only Run-owned gate that can carry a **non-empty** serialized suffix is a PR-closed gate on the
+   first slice of a rolling chain, because `serializedSliceSuffix` returns nothing for a merge host.
+
+The regression test therefore parks a `trap "github_pr"` step on slice one of a three-slice
+`serialized_worker` chain and answers it with `continue_rework` through `SubmitTrapDecision`.
+
+## R13 — Why the harness is never in legacy mode
+
+`newRunHarness` always installs `ClientProvider: func() daprclient.Client { return nil }`, so
+`isAsyncMode()` is true for every existing harness test (the blueprint defines async mode as
+`RelayPublisher != nil || ClientProvider != nil`). `run_actor_test.go` therefore adds
+`useLegacyMode`, which rebuilds the actor from the same fakes with both fields nil; every
+`NodeController`/`MergeController`/`ReminderScheduler` dependency is already injected explicitly, so no
+default Dapr adapter is constructed.
+
+## R14 — A skipped poll-reminder unregister cleans itself up
+
+QC-007 removed the inline `UnregisterStepReminder` from the async abort tail. Nothing leaks:
+`prepareTrapPollReminder` unregisters a reminder whose bound after-step no longer exists when it next
+fires, so an abort that leaves a stale registration is cleaned on the first (harmless) fire, and the
+woken `Reconcile` sweeps `TrapPollReminders` immediately anyway.

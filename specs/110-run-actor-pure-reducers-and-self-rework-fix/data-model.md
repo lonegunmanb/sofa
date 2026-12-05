@@ -59,7 +59,7 @@
 
 ## Derived Signals (not persisted)
 
-### `nodeProjectionFingerprint(rec *nodeStateRecord) string`
+### `nodeProjectionFingerprint(st *persistedRunState, rec *nodeStateRecord) string`
 
 A cheap, allocation-light rendering (`strings.Builder`) of exactly the fields `GetRunState` /
 `ListDecisions` expose for a node. It exists so the reducers can decide "did the exposed projection
@@ -68,12 +68,21 @@ requires (see `research.md` R10).
 
 Covered, in this order:
 
-1. `LatestTargetSHA`, `TargetBranch`, `Result` (nil-ness plus text)
-2. every artifact's `ID` and `SHA`
-3. `TrapReworkCounts`, sorted by key (map iteration order is not stable)
-4. `MergeCandidates`, sorted, rendering `SourceEpoch` / `State` / `ReworkBaseSHA`
-5. `EnqueuedSources`, sorted
-6. every `AfterStep` by index: status, outcome, error, `TrapCardID`
+0. the caller's own work tip — `CommitSHA`, `WorkBranch`, sorted `DynamicKeys`
+1. for every `DynamicKeys` instance, its derived child row `Status:WorkBranch:CommitSHA:BaseSHA`
+   (the rolling-chain `Slices` / `WorkBranches` the API renders are derived from these records, so
+   hashing the children is what makes a `serialized_worker` slice-state move visible)
+2. `LatestTargetSHA`, `TargetBranch`, `Result` (nil-ness plus text)
+3. every artifact's `ID` and `SHA`
+4. `TrapReworkCounts`, sorted by key (map iteration order is not stable)
+5. `MergeCandidates`, sorted, rendering `SourceEpoch` / `State` / `ReworkBaseSHA`
+6. `EnqueuedSources`, sorted
+7. every `AfterStep` by index: status, outcome, error, `TrapCardID`
+
+Groups 0–1 exist because round-2 QC (QC-002) showed that a merge-track/after-step-only fingerprint is
+not the exposed projection: an events/products update that only advances the commit tip, and a rolling
+`serialized_worker` chain whose slice state moves while the host stays `RUNNING`, both persist a change
+the API exposes. `TestRunActor_CommitTipOnlyProgressPublishesRunProjection` pins the commit-tip half.
 
 Deliberately excluded: `AfterChainResolved` / `AfterChainArmed` and other internal bookkeeping that
 the API does not expose, so an internal latch flip alone cannot force a spurious frame.
@@ -96,3 +105,14 @@ a reset that failed must stay in the list so the retry still performs it.
    it through `teardownTerminalReminders` with `context.WithoutCancel`.
 8. The recovery dual wake uses two **independent** step contexts, so neither path can consume the
    other's budget.
+
+## Invariants Added by the QC Round-2 Repairs
+
+9. No async delivery turn performs a reminder RPC, including the `abort_run` branch of
+   `applyTrapPRClosedAnswerLocked`: `SubmitTrapDecision` calls `publishTerminalRun(ctx, false)` from the
+   saved state and always wakes the follow-up turn, which owns `teardownTerminalReminders`. A skipped
+   inline `UnregisterStepReminder` leaks no cleanup, because `prepareTrapPollReminder` unregisters a
+   reminder whose step no longer exists on its next fire.
+10. The legacy inline loops (`OnNodeEvent` and `applyTrapAnswerActions`) checkpoint each confirmed suffix
+    reset **before** invoking `AdvanceForRework`, so a failed advance can be replayed by the follow-up
+    `Reconcile` without repeating a reset.
