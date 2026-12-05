@@ -425,23 +425,28 @@ type DispatchSpec struct {
 	// BaseAnchorRef is the Run-owned `sofa/base/<run>/<node>` ref that serves BaseSHA. The worker
 	// clones from it instead of the rewritable upstream ref, so a forced source rewrite can never
 	// make a pinned base unfetchable.
-	BaseAnchorRef  string                                  `json:"base_anchor_ref,omitempty"`
-	BaseSHA        string                                  `json:"base_sha,omitempty"`
-	RequiredArch   string                                  `json:"required_arch,omitempty"`
-	Worker         workerspec.Config                       `json:"worker"`
-	SystemPrompt   string                                  `json:"system_prompt,omitempty"`
-	Prompt         string                                  `json:"prompt,omitempty"`
-	QCPrompt       string                                  `json:"qc_prompt,omitempty"`
-	Sandboxes      map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
-	Harnesses      map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
-	ModelProviders map[string]provider.Config              `json:"model_providers,omitempty"`
-	MCPServers     []mcppkg.Config                         `json:"mcp_servers,omitempty"`
-	MCPResources   []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
-	Tools          map[string]plan.ToolSpec                `json:"tools,omitempty"`
-	ToolEnvs       map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
-	Imports        []artifact.ImportRequest                `json:"imports,omitempty"`
-	PlanBlobKey    string                                  `json:"plan_blob_key,omitempty"`
-	PlanSHA256     string                                  `json:"plan_sha256,omitempty"`
+	BaseAnchorRef string            `json:"base_anchor_ref,omitempty"`
+	BaseSHA       string            `json:"base_sha,omitempty"`
+	RequiredArch  string            `json:"required_arch,omitempty"`
+	Worker        workerspec.Config `json:"worker"`
+	SystemPrompt  string            `json:"system_prompt,omitempty"`
+	Prompt        string            `json:"prompt,omitempty"`
+	QCPrompt      string            `json:"qc_prompt,omitempty"`
+	// SystemPromptSensitive/PromptSensitive remember the sensitivity marks of the planned prompt
+	// values. The state store does not preserve cty value marks, so they are captured at dispatch
+	// time for the read-only config projection.
+	SystemPromptSensitive bool                                    `json:"system_prompt_sensitive,omitempty"`
+	PromptSensitive       bool                                    `json:"prompt_sensitive,omitempty"`
+	Sandboxes             map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
+	Harnesses             map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
+	ModelProviders        map[string]provider.Config              `json:"model_providers,omitempty"`
+	MCPServers            []mcppkg.Config                         `json:"mcp_servers,omitempty"`
+	MCPResources          []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
+	Tools                 map[string]plan.ToolSpec                `json:"tools,omitempty"`
+	ToolEnvs              map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
+	Imports               []artifact.ImportRequest                `json:"imports,omitempty"`
+	PlanBlobKey           string                                  `json:"plan_blob_key,omitempty"`
+	PlanSHA256            string                                  `json:"plan_sha256,omitempty"`
 	// SensitiveVarValues carries the unmarked raw values of sensitive input variables so the worker
 	// can scrub them from logs and metadata; it must never be forwarded into the container env.
 	SensitiveVarValues []string                   `json:"sensitive_var_values,omitempty"`
@@ -475,23 +480,28 @@ type StartOrResumeReq struct {
 	// BaseAnchorRef is the Run-owned `sofa/base/<run>/<node>` ref that serves BaseSHA. The worker
 	// clones from it instead of the rewritable upstream ref, so a forced source rewrite can never
 	// make a pinned base unfetchable.
-	BaseAnchorRef  string                                  `json:"base_anchor_ref,omitempty"`
-	BaseSHA        string                                  `json:"base_sha,omitempty"`
-	RequiredArch   string                                  `json:"required_arch,omitempty"`
-	Worker         workerspec.Config                       `json:"worker"`
-	SystemPrompt   string                                  `json:"system_prompt,omitempty"`
-	Prompt         string                                  `json:"prompt,omitempty"`
-	QCPrompt       string                                  `json:"qc_prompt,omitempty"`
-	Sandboxes      map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
-	Harnesses      map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
-	ModelProviders map[string]provider.Config              `json:"model_providers,omitempty"`
-	MCPServers     []mcppkg.Config                         `json:"mcp_servers,omitempty"`
-	MCPResources   []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
-	Tools          map[string]plan.ToolSpec                `json:"tools,omitempty"`
-	ToolEnvs       map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
-	Imports        []artifact.ImportRequest                `json:"imports,omitempty"`
-	PlanBlobKey    string                                  `json:"plan_blob_key,omitempty"`
-	PlanSHA256     string                                  `json:"plan_sha256,omitempty"`
+	BaseAnchorRef string            `json:"base_anchor_ref,omitempty"`
+	BaseSHA       string            `json:"base_sha,omitempty"`
+	RequiredArch  string            `json:"required_arch,omitempty"`
+	Worker        workerspec.Config `json:"worker"`
+	SystemPrompt  string            `json:"system_prompt,omitempty"`
+	Prompt        string            `json:"prompt,omitempty"`
+	QCPrompt      string            `json:"qc_prompt,omitempty"`
+	// SystemPromptSensitive/PromptSensitive remember the sensitivity marks of the planned prompt
+	// values. The state store does not preserve cty value marks, so they are captured at dispatch
+	// time for the read-only config projection.
+	SystemPromptSensitive bool                                    `json:"system_prompt_sensitive,omitempty"`
+	PromptSensitive       bool                                    `json:"prompt_sensitive,omitempty"`
+	Sandboxes             map[string]sandboxspec.SandboxConfig    `json:"sandboxes,omitempty"`
+	Harnesses             map[string]harnessspec.HarnessConfig    `json:"harnesses,omitempty"`
+	ModelProviders        map[string]provider.Config              `json:"model_providers,omitempty"`
+	MCPServers            []mcppkg.Config                         `json:"mcp_servers,omitempty"`
+	MCPResources          []toolruntime.MCPResourceSpec           `json:"mcp_resources,omitempty"`
+	Tools                 map[string]plan.ToolSpec                `json:"tools,omitempty"`
+	ToolEnvs              map[string]runner.ExternalToolEnvConfig `json:"tool_envs,omitempty"`
+	Imports               []artifact.ImportRequest                `json:"imports,omitempty"`
+	PlanBlobKey           string                                  `json:"plan_blob_key,omitempty"`
+	PlanSHA256            string                                  `json:"plan_sha256,omitempty"`
 	// SensitiveVarValues carries the unmarked raw values of sensitive input variables so the worker
 	// can scrub them from logs and metadata; it must never be forwarded into the container env.
 	SensitiveVarValues    []string                   `json:"sensitive_var_values,omitempty"`
@@ -623,21 +633,21 @@ type SessionConfigSummary struct {
 }
 
 type GetNodeStateResp struct {
-	RunID                      string                        `json:"run_id"`
-	NodeAddr                   string                        `json:"node_addr"`
-	CurrentEpoch               uint64                        `json:"current_epoch"`
-	Status                     NodeStatus                    `json:"status"`
-	ManualPaused               bool                          `json:"manual_paused"`
-	LeaseID                    string                        `json:"lease_id,omitempty"`
-	LeaseKey                   string                        `json:"lease_key,omitempty"`
-	WorkerProcessID            string                        `json:"worker_process_id,omitempty"`
-	WorkerAppID                string                        `json:"worker_app_id,omitempty"`
-	LastError                  string                        `json:"last_error,omitempty"`
-	WorkerSession              *SessionConfigSummary         `json:"worker_session,omitempty"`
-	QCSession                  *SessionConfigSummary         `json:"qc_session,omitempty"`
+	RunID           string                `json:"run_id"`
+	NodeAddr        string                `json:"node_addr"`
+	CurrentEpoch    uint64                `json:"current_epoch"`
+	Status          NodeStatus            `json:"status"`
+	ManualPaused    bool                  `json:"manual_paused"`
+	LeaseID         string                `json:"lease_id,omitempty"`
+	LeaseKey        string                `json:"lease_key,omitempty"`
+	WorkerProcessID string                `json:"worker_process_id,omitempty"`
+	WorkerAppID     string                `json:"worker_app_id,omitempty"`
+	LastError       string                `json:"last_error,omitempty"`
+	WorkerSession   *SessionConfigSummary `json:"worker_session,omitempty"`
+	QCSession       *SessionConfigSummary `json:"qc_session,omitempty"`
 	// WorkerConfig is the sanitized effective configuration projection. It is nil until the node
 	// has been dispatched (see slice 113).
-	WorkerConfig *WorkerConfigSummary `json:"worker_config,omitempty"`
+	WorkerConfig               *WorkerConfigSummary          `json:"worker_config,omitempty"`
 	Checkpoints                []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
 	PendingInterjections       []session.HumanInterjection   `json:"pending_interjections,omitempty"`
 	InterjectionLog            []InterjectionRecord          `json:"interjection_log,omitempty"`

@@ -10,7 +10,6 @@ import (
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
-	"github.com/zclconf/go-cty/cty/marks"
 )
 
 // redactedValue is the exact marker every sanitized secret renders as. It is deliberately
@@ -20,6 +19,9 @@ const redactedValue = "[REDACTED]"
 
 // deferredValue marks a plan expression that is not known until an upstream node completes.
 const deferredValue = "(known after apply)"
+
+// sensitiveMarkKey is the bare mark key used for sensitivity across golden and cty values.
+const sensitiveMarkKey = "sensitive"
 
 // WorkerConfigSummary is the sanitized, read-only configuration projection of a worker node.
 // Source is "dispatch" when derived from NodeActor's authoritative DispatchSpec, or "plan"
@@ -173,9 +175,11 @@ type FallbackSummary struct {
 }
 
 type workerConfigBuildOptions struct {
-	requiredArch string
-	systemPrompt string
-	prompt       string
+	requiredArch       string
+	systemPrompt       string
+	prompt             string
+	systemPromptMasked bool
+	promptMasked       bool
 }
 
 // WorkerConfigOption customizes BuildWorkerConfigSummary for a projection source.
@@ -192,6 +196,16 @@ func WithPromptFallbacks(systemPrompt, prompt string) WorkerConfigOption {
 	return func(o *workerConfigBuildOptions) {
 		o.systemPrompt = systemPrompt
 		o.prompt = prompt
+	}
+}
+
+// WithPromptMasks forces the prompt fields to their redacted state. Dispatch persists cty values
+// through the actor state store, which does not preserve value marks, so the NodeActor records
+// sensitivity at dispatch time and replays it here.
+func WithPromptMasks(systemPromptMasked, promptMasked bool) WorkerConfigOption {
+	return func(o *workerConfigBuildOptions) {
+		o.systemPromptMasked = systemPromptMasked
+		o.promptMasked = promptMasked
 	}
 }
 
@@ -259,6 +273,12 @@ func BuildWorkerConfigSummary(
 		promptText(worker.SystemPrompt, build.systemPrompt)
 	summary.Prompt, summary.PromptMasked, summary.PromptDeferred =
 		promptText(worker.Prompt, build.prompt)
+	if build.systemPromptMasked {
+		summary.SystemPrompt, summary.SystemPromptMasked, summary.SystemPromptDeferred = redactedValue, true, false
+	}
+	if build.promptMasked {
+		summary.Prompt, summary.PromptMasked, summary.PromptDeferred = redactedValue, true, false
+	}
 
 	summary.QC = qcSummary(worker)
 	summary.Fallbacks = fallbackSummaries(worker.Fallbacks)
@@ -279,6 +299,7 @@ func workerConfigSummaryFromDispatch(dispatch *DispatchSpec) *WorkerConfigSummar
 		dispatch.ModelProviders,
 		WithRequiredArch(dispatch.RequiredArch),
 		WithPromptFallbacks(dispatch.SystemPrompt, dispatch.Prompt),
+		WithPromptMasks(dispatch.SystemPromptSensitive, dispatch.PromptSensitive),
 	)
 }
 
@@ -512,11 +533,13 @@ func criteriaSummary(val cty.Value) (map[string]string, bool, bool) {
 	masked := false
 	for iterator := unmarked.ElementIterator(); iterator.Next(); {
 		key, value := iterator.Element()
+		criteriaKey := key.AsString()
 		text, valueMasked, _ := promptText(value, "")
-		if valueMasked {
+		if valueMasked || isSensitiveKey(criteriaKey) {
 			masked = true
+			text = redactedValue
 		}
-		out[key.AsString()] = text
+		out[criteriaKey] = text
 	}
 	return out, masked, false
 }
@@ -564,13 +587,13 @@ func sanitizeCtyToAny(val cty.Value, keyHint string) any {
 	}
 }
 
-// hasSensitiveMark accepts both marker spellings: the repository marks with golden.SensitiveMark,
-// while go-cty exposes marks.Sensitive.
+// hasSensitiveMark accepts both marker spellings used in this repository: golden.SensitiveMark and
+// the bare "sensitive" string carried by cty value marks.
 func hasSensitiveMark(val cty.Value) bool {
 	if val == cty.NilVal {
 		return false
 	}
-	return val.HasMark(golden.SensitiveMark) || val.HasMark(marks.Sensitive)
+	return val.HasMark(golden.SensitiveMark) || val.HasMark(sensitiveMarkKey)
 }
 
 func isSensitiveKey(key string) bool {

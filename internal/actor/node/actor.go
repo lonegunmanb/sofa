@@ -3076,6 +3076,8 @@ func mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string, req *StartOrR
 	if req.Prompt != "" {
 		out.Prompt = req.Prompt
 	}
+	out.SystemPromptSensitive = out.SystemPromptSensitive || hasSensitiveMark(req.Worker.SystemPrompt)
+	out.PromptSensitive = out.PromptSensitive || hasSensitiveMark(req.Worker.Prompt)
 	if req.QCPrompt != "" {
 		out.QCPrompt = req.QCPrompt
 	}
