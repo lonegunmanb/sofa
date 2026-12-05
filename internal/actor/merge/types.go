@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
@@ -280,6 +282,14 @@ type CancelByRunResp struct {
 type OnWorkerDeadResp struct {
 	Handled   bool   `json:"handled"`
 	RequestID string `json:"request_id,omitempty"`
+}
+
+// TryDispatchReq is the (empty) request of the wake-driven dispatch turn.
+type TryDispatchReq struct{}
+
+// TryDispatchResp reports that the wake-driven dispatch turn ran.
+type TryDispatchResp struct {
+	Dispatched bool `json:"dispatched"`
 }
 
 // GetMergeStateReq queries the current persistent state of a MergeActor.
