@@ -412,12 +412,12 @@ serialized_worker "chain" {
 // is exactly the regression window the monotonic guard must close.
 type asyncFaultNodeController struct {
 	*fakeNodeController
-	h             *runHarness
-	t             *testing.T
-	failAddr      string
-	transientErr  error
-	completeAddr  string
-	completeSHA   string
+	h              *runHarness
+	t              *testing.T
+	failAddr       string
+	transientErr   error
+	completeAddr   string
+	completeSHA    string
 	completeBranch string
 }
 
@@ -584,4 +584,70 @@ func TestRunActor_AsyncTrapPollPersistsReplyAndWakes(t *testing.T) {
 		reasons = append(reasons, wake.Reason)
 	}
 	assert.Contains(t, reasons, "trap_poll", "the applied poll must wake the next plan pass")
+}
+
+// TestRunActor_AsyncTrapAnswerPersistsFallbackAdvancingWithTaskDispatcher pins the trap-answer half
+// in dispatcher mode: answering a human trap card persists the rework guard and the answer itself,
+// and the actor never advances or resets a node on the callback turn.
+func TestRunActor_AsyncTrapAnswerPersistsFallbackAdvancingWithTaskDispatcher(t *testing.T) {
+	t.Parallel()
+	humanTrap := `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label = "Reject"
+  }
+
+  rework "revise" {
+    on          = ["reject"]
+    max_reworks = 2
+    target      = "caller"
+  }
+}
+`
+	pub := &relayAsyncPublisher{}
+	h := newRunHarness(t, "run-111-async-trap-answer")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": strings.NewReplacer("%TRAP%", "human", "%NAME%", "review").
+			Replace(selfReworkRoots(humanTrap)),
+	})
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	disp := &captureTaskDispatcher{autoAnchor: true}
+	h.useAsyncTaskDispatcher(t, pub, nil, disp)
+	disp.invoker = &run.LocalRunCallbackInvoker{Actor: h.runActor}
+
+	sliceOne := serializedAddr("one")
+	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
+	h.pumpAsync(t, "node_event")
+	awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+	require.NotNil(t, pendingTrapCard(h, sliceOne))
+
+	advanceBefore := len(h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls)
+	resp, err := answerTrap(t, h, sliceOne, "review", "reject", "please split the commit", "revise")
+	require.NoError(t, err)
+	require.True(t, resp.Accepted, resp.ErrorMessage)
+
+	assert.Contains(t, persistedFallbackResetAddrs(t, h, sliceOne), serializedAddr("two"),
+		"the answered card must persist the rework guard for the rolling suffix")
+	reworkKey := sliceOne + "|trap.human.review|revise"
+	assert.Equal(t, 1, persistedTrapReworkCounts(t, h, sliceOne)[reworkKey],
+		"the answered card must persist the rework budget")
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore,
+		"an async callback must not advance the node inline")
+
+	h.pumpAsync(t, "trap_answer")
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore+1,
+		"the persisted guard must advance the host exactly once on the next pass")
 }

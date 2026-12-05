@@ -681,15 +681,15 @@ type GitTaskResultResp struct {
 // TrapPollResultReq reports the outcome of one out-of-turn polling-trap attempt. The fencing token
 // is (RunID, HostNodeAddr, Epoch, StepIndex, Token).
 type TrapPollResultReq struct {
-	RunID        string                  `json:"run_id"`
-	HostNodeAddr string                  `json:"host_node_addr"`
-	Epoch        uint64                  `json:"epoch,omitempty"`
-	StepIndex    int                     `json:"step_index"`
-	Token        time.Time               `json:"token"`
-	Reason       string                  `json:"reason,omitempty"`
-	Request      daemon.PollTrapRequest  `json:"request"`
+	RunID        string                   `json:"run_id"`
+	HostNodeAddr string                   `json:"host_node_addr"`
+	Epoch        uint64                   `json:"epoch,omitempty"`
+	StepIndex    int                      `json:"step_index"`
+	Token        time.Time                `json:"token"`
+	Reason       string                   `json:"reason,omitempty"`
+	Request      daemon.PollTrapRequest   `json:"request"`
 	Response     *daemon.PollTrapResponse `json:"response,omitempty"`
-	ErrorMessage string                  `json:"error_message,omitempty"`
+	ErrorMessage string                   `json:"error_message,omitempty"`
 }
 
 // TrapPollResultResp acknowledges a trap poll callback.

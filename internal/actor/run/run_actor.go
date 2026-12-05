@@ -2353,7 +2353,7 @@ type reconcilePlanResult struct {
 	// gitTasks are the out-of-turn Git operations queued by this pass (async mode only). They are
 	// dispatched right after the actor lock is released; the durable intent lives in PendingGitOp.
 	gitTasks []gitTaskAction
-	mutated bool
+	mutated  bool
 	// persist forces a state write without waking the reconciler loop. Arming a trap step must
 	// survive a crash but must never spin `Reconcile`.
 	persist       bool

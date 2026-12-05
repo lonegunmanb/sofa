@@ -38,8 +38,10 @@ Legend: `R` = RED (failing test written and observed failing), `G` = GREEN (mini
 - [x] T025 G serialized coordinator async initial ref
 - [x] T026 R `task_dispatcher_async_test.go`: `TestRunActor_ConcurrentDispatchesIsolateErrorsAndNeverRegressFastCompletedNode` (RED)
 - [x] T027 G errgroup(8) dispatch + monotonic write-back
-- [x] T028 R `task_dispatcher_test.go`: `TestRunActor_OnTrapPollResultPersistsTrapAnswerAndFallbackAdvancing` (RED)
+- [x] T028 R `task_dispatcher_test.go`: `TestRunActor_OnTrapPollResultTransportFailureClearsInFlight` + `task_dispatcher_async_test.go`: `TestRunActor_AsyncTrapPollPersistsReplyAndWakes` (RED)
 - [x] T029 G exported `OnTrapPollResult` + dispatcher trap-poll path
+- [x] T029a R `task_dispatcher_async_test.go`: `TestRunActor_AsyncTrapAnswerPersistsFallbackAdvancingWithTaskDispatcher` (RED)
+- [x] T029b G trap-answer tail persists `FallbackAdvancing` + rework budget and defers the reset/advance to the woken pass
 
 ## Phase 4 — Verification
 
@@ -47,6 +49,18 @@ Legend: `R` = RED (failing test written and observed failing), `G` = GREEN (mini
 - [x] T031 F `go vet ./...` → clean
 - [x] T032 F `go test ./... -count=1` → all packages pass
 - [x] T033 F `quickstart.md` / this file updated with the exact commands and results
+
+## RED evidence (mutation checks)
+
+Each guard was verified by temporarily reverting production code and confirming the intended test
+fails for the expected reason, then restoring it.
+
+| Guard reverted | Command | Observed failure |
+|---|---|---|
+| `recordAfterStepsMirror` moved back under `a.mu` | `go test ./internal/actor/run/ -run TestRunActor_OnAfterStepResultUnlocksBeforeMirroringToNodeActor` | `task_dispatcher_test.go:316: Should be true … the mirror RPC must run with a.mu released` |
+| `OnGitTaskResult` token/kind/epoch fence removed | `go test ./internal/actor/run/ -run TestRunActor_GitTaskResultStaleTokenIsIgnored` | `a stale reply must never latch the anchor as published` / `must never clear the live pending record` |
+| `applyDispatchStatusLocked` monotonic guard removed | `go test ./internal/actor/run/ -run TestRunActor_ConcurrentDispatchesIsolateErrorsAndNeverRegressFastCompletedNode` | `expected: "SUCCEEDED" actual: "RUNNING" … must never regress to QUEUED_SLOT` |
+| 0-candidate merge `BaseAnchorPublished` gate removed | `go test ./internal/actor/run/ -run TestRunActor_ZeroCandidateMergeWaitsForAsyncAnchorBeforeSucceeding` | persisted record shows `"status":"SUCCEEDED"` while `pending_git_op` is still present |
 
 ## Verification Notes
 
@@ -58,6 +72,12 @@ $ go vet ./...
 (no output, exit 0)
 
 $ go test ./... -count=1
-ok  github.com/lonegunmanb/sofa/internal/actor/run        (see summary for full log)
-all packages: PASS
+all packages: PASS (no FAIL lines)
+
+$ go test ./internal/actor/run/ -count=1
+ok  github.com/lonegunmanb/sofa/internal/actor/run  5.316s
 ```
+
+`internal/actor/run/basepair_internal_test.go` carries a test-only adaptation: the two
+`prepareWorkerDispatchLocked` call sites now read `_, err :=` because the helper returns
+`(ready bool, err error)`.
