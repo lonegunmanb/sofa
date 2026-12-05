@@ -18,6 +18,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -503,7 +504,6 @@ output "secret_note" {
 			return false
 		}
 		if runDetail.Status != run.RunStatusSucceeded {
-			t.Logf("existing IT: status=%q err=%q nodes=%d", runDetail.Status, runDetail.ErrorMessage, len(runDetail.Nodes))
 		}
 		return runDetail.Status == run.RunStatusSucceeded
 	}, 20*time.Second, 200*time.Millisecond)
@@ -1017,19 +1017,11 @@ func (d *itDrainableDispatcher) Shutdown(ctx context.Context) error {
 type countingBackend struct {
 	server.Backend
 	getRunStateCalls atomic.Int64
-	slowLog          *testing.T
 }
 
 func (b *countingBackend) GetRunState(ctx context.Context, runID string) (*run.GetRunStateResp, error) {
 	b.getRunStateCalls.Add(1)
-	start := time.Now()
-	resp, err := b.Backend.GetRunState(ctx, runID)
-	if b.slowLog != nil {
-		if d := time.Since(start); d > 150*time.Millisecond {
-			b.slowLog.Logf("DIAG inner GetRunState took %s (err=%v)", d, err)
-		}
-	}
-	return resp, err
+	return b.Backend.GetRunState(ctx, runID)
 }
 
 // TestDaprServer_AsyncActorBusStreamingMergeZeroDeadlockAndFastReads drives a dynamic_worker +
@@ -1202,7 +1194,7 @@ output "merged_branch" {
 	})
 	require.NoError(t, err)
 
-	counting := &countingBackend{Backend: server.NewDaprBackend(cpClientProvider), slowLog: t}
+	counting := &countingBackend{Backend: server.NewDaprBackend(cpClientProvider)}
 	caching := server.NewCachingBackend(counting, server.StateCacheOptions{})
 
 	cpInternalPort := reserveITPort(t)
@@ -1277,6 +1269,16 @@ output "merged_branch" {
 	cpClient, err := mgr.Start(ctx)
 	require.NoError(t, err)
 	cpClientRef.Store(&cpClient)
+	// The sidecar injects these into every hosted app; the in-process harness must emulate them.
+	// go-sdk builds a lazily created default client per Actor container while holding the manager
+	// lock, and without DAPR_GRPC_PORT it dials the unused default port (50001) with a blocking
+	// 5-second dial timeout that stalls every concurrent Actor invocation.
+	if _, ok := os.LookupEnv("DAPR_GRPC_PORT"); !ok {
+		t.Setenv("DAPR_GRPC_PORT", strconv.Itoa(mgr.GRPCPort()))
+	}
+	if _, ok := os.LookupEnv("DAPR_API_TOKEN"); !ok {
+		t.Setenv("DAPR_API_TOKEN", mgr.DaprAPIToken())
+	}
 	require.NoError(t, wd.Start(ctx))
 
 	publicBase := "http://" + srv.PublicAddr()
@@ -1312,7 +1314,6 @@ output "merged_branch" {
 	var (
 		latMu     sync.Mutex
 		latencies []time.Duration
-		slowDiag  []string
 		pollReads atomic.Int64
 	)
 	stopPoll := make(chan struct{})
@@ -1331,22 +1332,14 @@ output "merged_branch" {
 				}
 				start := time.Now()
 				resp, rErr := authGet("/api/v1/runs/" + runID)
-				status := ""
 				if rErr == nil {
-					var body struct {
-						Status string `json:"status"`
-					}
-					_ = json.NewDecoder(resp.Body).Decode(&body)
+					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
-					status = body.Status
 				}
 				elapsed := time.Since(start)
 				pollReads.Add(1)
 				latMu.Lock()
 				latencies = append(latencies, elapsed)
-				if elapsed > 200*time.Millisecond {
-					slowDiag = append(slowDiag, fmt.Sprintf("%s status=%q err=%v at %s", elapsed, status, rErr, time.Now().Format("15:04:05.000")))
-				}
 				latMu.Unlock()
 				time.Sleep(20 * time.Millisecond)
 			}
@@ -1358,7 +1351,6 @@ output "merged_branch" {
 		deadline := time.Now().Add(4 * time.Minute)
 		lastStatus := ""
 		loggedErrs := 0
-		nextMergeDump := time.Now()
 		for {
 			resp, gErr := authGet("/api/v1/runs/" + runID)
 			if gErr == nil {
@@ -1376,16 +1368,6 @@ output "merged_branch" {
 			}
 			if runDetail.Status == run.RunStatusSucceeded {
 				break
-			}
-			if time.Now().After(nextMergeDump) {
-				nextMergeDump = time.Now().Add(5 * time.Second)
-				if mStub, mErr := merge.NewClientStubForTarget(bareDir, git.WorkBranchName(runID, "merge.integrate"), cpClientProvider()); mErr == nil {
-					if mState, gErr := mStub.GetState(ctx, &merge.GetMergeStateReq{}); gErr == nil && mState != nil {
-						t.Logf("merge state: target=%q latest=%q in_flight=%+v queue=%d history=%d", mState.TargetBranch, mState.LatestTargetSHA, mState.InFlight, len(mState.Queue), len(mState.History))
-					} else if gErr != nil {
-						t.Logf("merge state error: %v", gErr)
-					}
-				}
 			}
 			if errs := callbacks.Errors(); len(errs) > 0 && len(errs) != loggedErrs {
 				loggedErrs = len(errs)
@@ -1410,12 +1392,8 @@ output "merged_branch" {
 
 	latMu.Lock()
 	collected := append([]time.Duration(nil), latencies...)
-	diag := append([]string(nil), slowDiag...)
 	latMu.Unlock()
-	t.Logf("DIAG poll: reads=%d inner=%d slow=%d", pollReads.Load(), counting.getRunStateCalls.Load(), len(diag))
-	for _, d := range diag {
-		t.Logf("DIAG slow: %s", d)
-	}
+	t.Logf("live reads while RUNNING: %d, inner GetRunState calls: %d", pollReads.Load(), counting.getRunStateCalls.Load())
 	require.NotEmpty(t, collected)
 	for _, d := range collected {
 		assert.Less(t, d, 200*time.Millisecond, "concurrent GET /api/v1/runs/{id} must stay under 200ms")
@@ -1434,7 +1412,9 @@ output "merged_branch" {
 	assert.Equal(t, node.StatusSucceeded, mergedNode.Status)
 
 	// Cached reads: repeat many sequential reads and prove the inner Dapr backend stops being hit
-	// while staying fast.
+	// while staying fast. The settle window lets the terminal Run projection PubSub delivery land,
+	// so an in-flight invalidation cannot mask the cache-hit evidence below.
+	time.Sleep(time.Second)
 	beforeCalls := counting.getRunStateCalls.Load()
 	cachedLatencies := make([]time.Duration, 0, 25)
 	for i := 0; i < 25; i++ {
