@@ -61,5 +61,30 @@ FAIL	github.com/lonegunmanb/sofa/internal/actor/registry [build failed]
 
 ## Gate evidence
 
-Focused GREEN, targeted suite and full suite evidence is recorded in the implementation summary
-(`/.sofa/artifacts/summary.md`).
+Focused GREEN (`registry` package, `-count=1`):
+
+```
+ok  	github.com/lonegunmanb/sofa/internal/actor/registry	0.085s
+```
+
+Timing test stability (`-run ...AsyncProbeDispatcher... -count=20`): `ok 0.011s`.
+
+G1 `gofmt -l .` → no output.
+
+G2 `go vet ./...` → exit code `0`, no output.
+
+G3 `go test ./internal/actor/registry/... ./internal/actor/relay/... ./internal/protocol/... -count=1`
+
+```
+ok  	github.com/lonegunmanb/sofa/internal/actor/registry	0.071s
+ok  	github.com/lonegunmanb/sofa/internal/actor/relay	0.114s
+ok  	github.com/lonegunmanb/sofa/internal/protocol	0.088s
+```
+
+G4 `go test ./... -count=1` → all packages `ok` (exit code `0`), including
+`internal/actor/node` `ok 1.330s` and `internal/actor/run` `ok 2.244s`.
+
+G5 Changed files: `internal/actor/registry/types.go`, `internal/actor/registry/actor.go`,
+`internal/actor/registry/registry_test.go`, plus this `specs/109-…/` directory.
+`internal/actor/node` and `internal/actor/run` untouched; `go.mod`/`go.sum` unchanged;
+no git command was executed by the agent.
