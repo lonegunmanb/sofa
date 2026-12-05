@@ -31,13 +31,25 @@ the reducer itself; only bounded publishes/wakes may leave the turn and they hap
 `OperatorActor.RecoverActiveRuns` MUST issue one `PublishWake` with `TargetMethod: "Reconcile"` and
 one `EnsureReconcileReminder` per active run when the corresponding collaborator is configured, append
 the id to `RecoveredRunIDs`, and MUST keep the `RunReconciler` path unchanged when
-`RelayPublisher == nil`.
+`RelayPublisher == nil`. The two calls MUST NOT share a deadline: a publish that exhausts its budget
+MUST NOT be able to leave the fallback with an expired context.
+
+## C2b — Terminal teardown contract
+
+An async delivery turn MUST NOT perform reminder RPCs. `OnNodeEvent` and `OnMergeCandidateResult`
+unregister the reconcile reminder only when `!isAsyncMode()`; the follow-up `Reconcile` turn performs
+the teardown through `teardownTerminalReminders` (reconcile reminder under `context.WithoutCancel`, plus
+the trap-poll sweep). Legacy mode keeps the inline cleanup.
 
 ## C3 — Idempotency contract
 
 - A same-epoch `{QUEUED_SLOT, RUNNING}` event without `TrapAnswer` is superseded when the node is
-  `SUCCEEDED`, `FAILED`, `FALLBACK_TRIGGERED`, `WAITING_HUMAN`, `PAUSED`, or `AfterChainResolved`;
-  the response is `{Accepted: true, Duplicate: true, RunStatus: <unchanged>}`.
+  `SUCCEEDED`, `FAILED`, `FALLBACK_TRIGGERED`, `WAITING_HUMAN`, `PAUSED`, or when it is `RUNNING`
+  **with `AfterChainArmed == true`** (its own work finished and its `after` chain is draining); the
+  response is `{Accepted: true, Duplicate: true, RunStatus: <unchanged>}`. `AfterChainResolved` MUST
+  NOT be used as the discriminator: it is latched at materialization time and is `true` for live,
+  not-yet-dispatched hosts. A `QUEUED_SLOT` host with `AfterChainArmed == false` still accepts its
+  first `RUNNING`.
 - A repeated `TrapAnswer` whose `CardID` equals `rec.LastAckedTrapCardID` is
   `{Accepted: true, Duplicate: true}`; an already `SUCCEEDED`/`FAILED` trap step is a no-op.
 - A blank `CardID` preserves the pre-110 behavior (no new dedupe key).
@@ -62,6 +74,20 @@ error is returned unchanged.
 - `syncOperatorAndEvents` bounds `OperatorIndex.UpsertRun` with
   `protocol.DefaultFastActorRPCTimeout` (5s) and then delegates the event frame to
   `publishRunProjectionEvent`.
+- The frame is emitted when the **exposed projection** changes (`nodeProjectionFingerprint`), not when
+  the status or error text changes, so a same-status merge candidate advance (`LatestTargetSHA`,
+  candidate track) and an `after` step settling under a still-`RUNNING` host both invalidate the cache.
+- A payload-only advance publishes a frame while leaving the operator's index untouched.
+
+## C5b — Rework reset durability contract
+
+- Each serialized suffix reset is a separate `ResetForRerun` call; a confirmed reset is pruned from the
+  persisted `reset_node_addrs` immediately (`confirmFallbackReset`), because the call bumps that node's
+  epoch and must never be repeated.
+- While any required reset is unconfirmed, the guard survives the turn, the caller is **not** advanced,
+  and the retry is scheduled with `wakeReconcileAsync("fallback_reset_retry")`.
+- `a.reconcileWake` MUST NOT be used for that retry: it re-runs the same turn and would spin against a
+  persistently failing NodeActor.
 
 ## C6 — Merge tip contract
 

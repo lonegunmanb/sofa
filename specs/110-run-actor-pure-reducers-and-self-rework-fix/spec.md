@@ -84,9 +84,12 @@ overwrote the parked node.
 **Acceptance**
 
 - Same epoch, plain `{QUEUED_SLOT, RUNNING}` arriving after the node reached
-  `{SUCCEEDED, FAILED, FALLBACK_TRIGGERED, WAITING_HUMAN, PAUSED}` (or after `AfterChainResolved`)
-  returns `OnNodeEventResp{Accepted: true, Duplicate: true}` and leaves both node status and pending
-  cards untouched.
+  `{SUCCEEDED, FAILED, FALLBACK_TRIGGERED, WAITING_HUMAN, PAUSED}` — or while the node is `RUNNING`
+  with `AfterChainArmed` set (its own work finished, `after` chain still draining) — returns
+  `OnNodeEventResp{Accepted: true, Duplicate: true}` and leaves both node status and pending cards
+  untouched.
+- A host that has never been dispatched (`QUEUED_SLOT`, `AfterChainArmed == false`) still accepts its
+  first `RUNNING` event.
 - `WAITING_HUMAN -> PAUSED` (same epoch) applies normally.
 - `WAITING_HUMAN -> RUNNING` carrying `TrapAnswer != nil` applies normally (explicit approval).
 - A repeated `TrapAnswer` for `rec.LastAckedTrapCardID` returns `Duplicate: true` with no state
@@ -116,6 +119,14 @@ As the control plane I need node progress to be observable without touching the 
 - `OperatorActor.RecoverActiveRuns` issues one `PublishWake` and one `EnsureReconcileReminder` per
   active run and still populates `RecoveredRunIDs`; the legacy `RunReconciler` path is unchanged when
   `RelayPublisher == nil`.
+- Neither wake path may consume the other's budget: the publish and the reminder fallback each get
+  their own bounded step context, so a publish that times out can never leave the fallback expired.
+- Terminal deliveries (`node`/`merge`) perform **no** reminder RPC on the intake turn in async mode;
+  the woken `Reconcile` performs the teardown. Legacy mode keeps its inline cleanup.
+- The run frame is emitted whenever the **exposed projection** changes — not merely when the status or
+  error text changes — so a same-status merge candidate advance (`LatestTargetSHA`, candidate track)
+  or an `after` step settling under a still-`RUNNING` host cannot leave the cache stale. A payload-only
+  update must still not upsert the operator index.
 
 ## 3. In Scope / Out of Scope
 
@@ -152,7 +163,14 @@ As the control plane I need node progress to be observable without touching the 
 - **FR-008** Projection events must never call `OperatorIndex.UpsertRun` and never be published while
   `a.mu` is held.
 - **FR-009** `RecoverActiveRuns` must dual-wake (`PublishWake` + `EnsureReconcileReminder`) without
-  blocking and must keep the legacy reconciler path when no publisher exists.
+  blocking, with independent deadlines for the two paths, and must keep the legacy reconciler path
+  when no publisher exists.
+- **FR-010** Failed suffix resets must stay pending: a serialized self-rework cascade may not clear the
+  guard or advance the caller until every required suffix reset is confirmed, and a confirmed reset
+  must never be repeated (it bumps the NodeActor epoch).
+- **FR-011** A same-epoch late progress event must not regress a host whose own work succeeded and
+  whose `after` chain is still draining (`RUNNING` + `AfterChainArmed`), while a host that has never
+  been dispatched still accepts its first `RUNNING`.
 
 ## 5. Success Criteria
 
@@ -160,3 +178,13 @@ As the control plane I need node progress to be observable without touching the 
 - `go test ./... -count=1` passes.
 - `gofmt -l .` is empty and `go vet ./...` is clean.
 - The five required tests exist and fail before the implementation, then pass after.
+- Every QC round-1 blocker has a test that fails against the pre-fix behaviour (mutation-verified) and
+  passes after the repair: `TestRunActor_AsyncTerminalNodeDeliveryDefersReminderTeardown`,
+  `TestRunActor_PayloadOnlyAfterStepProgressPublishesRunProjection`,
+  `TestRunActor_MultiSourceMergeCompletionPublishesProjectionWithinBudget`,
+  `TestRunActor_ArmedAfterChainHostRejectsLateSameEpochProgress`,
+  `TestRunActor_SelfReworkSuffixResetFailureKeepsGuardPending`,
+  `TestOperatorActor_RecoverActiveRunsKeepsIndependentWakeContexts`,
+  `TestRunActor_AsyncInvalidTrapAnswerIsAbsorbedAsPoisonPill`,
+  `TestRunActor_DuplicateTrapCardReplayPreservesReworkBudget`,
+  `TestRunActor_ProjectionPublishHoldsNoActorLock`.

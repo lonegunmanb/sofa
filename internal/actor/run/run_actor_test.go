@@ -4450,3 +4450,101 @@ func TestOperatorActor_RecoverActiveRunsKeepsIndependentWakeContexts(t *testing.
 		assert.True(t, hasDeadline, "the fallback must be bounded by its own deadline")
 	}
 }
+
+// TestRunActor_MultiSourceMergeCompletionPublishesProjectionWithinBudget covers the merge half of the
+// publication contract: when one source of a multi-source merge completes, the exposed merge
+// projection changes (the candidate track advances to merged and the authoritative tip moves) while
+// the merge node itself stays RUNNING. The cache must still be invalidated, and the delivery turn must
+// stay inside the reducer budget: no MergeActor round trip and no OperatorActor index write.
+func TestRunActor_MultiSourceMergeCompletionPublishesProjectionWithinBudget(t *testing.T) {
+	t.Parallel()
+	idx := &countingOperatorIndex{}
+	h := newRunHarness(t, "run-110-qc2-merge")
+	idx.inner = &operatorAdapter{op: h.opActor}
+	h.useRelayAsyncMode(t, &relayAsyncPublisher{}, nil, idx)
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+worker "b" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "B"
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = [worker.a, worker.b]
+}
+`,
+	})
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	aBranch := git.WorkBranchName(h.runID, "worker.a")
+	bBranch := git.WorkBranchName(h.runID, "worker.b")
+	h.completeNode(t, "worker.a", aBranch, shaW1, nil)
+	h.pumpAsync(t, "node_event")
+	h.completeNode(t, "worker.b", bBranch, shaW2, nil)
+	h.pumpAsync(t, "node_event")
+
+	mergeState, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	mergeSummary := findRunNodeSummary(t, mergeState, "merge.integrate")
+	require.Equal(t, node.StatusRunning, mergeSummary.Status,
+		"a merge with two pending sources must stay RUNNING after one source completes")
+
+	framesBefore := len(runProjectionFrames(h))
+	upsertsBefore := idx.count()
+	enqueuesBefore := h.mergeCtrl.enqueueCallCount()
+	statesBefore := h.mergeCtrl.getStateCallCount()
+
+	resp, err := h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RequestID:       "req-qc2-a",
+		RunID:           h.runID,
+		MergeNodeAddr:   "merge.integrate",
+		MergeEpoch:      mergeSummary.CurrentEpoch,
+		SourceNodeAddr:  "worker.a",
+		SourceEpoch:     1,
+		CandidateBranch: aBranch,
+		TargetBranch:    mergeSummary.WorkBranch,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusSucceeded,
+			TargetBranch:    mergeSummary.WorkBranch,
+			MergedCommitSHA: shaMerge,
+			LatestTargetSHA: shaMerge,
+		},
+		OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+
+	assert.Greater(t, len(runProjectionFrames(h)), framesBefore,
+		"a same-status merge progress mutation must still invalidate the run projection cache")
+	assert.Equal(t, upsertsBefore, idx.count(),
+		"a payload-only merge progress turn must not upsert the operator index")
+	assert.Equal(t, enqueuesBefore, h.mergeCtrl.enqueueCallCount(),
+		"the reducer budget forbids enqueueing candidates on the delivery turn")
+	assert.Equal(t, statesBefore, h.mergeCtrl.getStateCallCount(),
+		"the reducer budget forbids a MergeActor state read on the delivery turn")
+}

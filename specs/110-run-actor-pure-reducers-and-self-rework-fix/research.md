@@ -83,9 +83,53 @@ true for any live host, so a legitimate `QUEUED_SLOT -> RUNNING` transition is d
 failure: `TestRunActor_DynamicWorkerQueuedSlotSiblingsHoldSlotsAcrossReconciles` expected `RUNNING`
 but persisted `QUEUED_SLOT`.
 
-Decision: keep the explicit parked/terminal status set (`SUCCEEDED`, `FAILED`,
-`FALLBACK_TRIGGERED`, `WAITING_HUMAN`, `PAUSED`) — which is what P0-3 actually protects — and return
-`false` otherwise, with an inline comment pointing at the materialization semantics. A node parked by
-an after-chain trap is `WAITING_HUMAN` at the node level once the host reports the park, so it is
-still covered; the after-step park alone leaves `rec.Status == RUNNING`, so the test parks the node
-record explicitly before delivering the late `RUNNING`.
+Decision (final, after QC-003 in round 1): keep the explicit parked/terminal status set
+(`SUCCEEDED`, `FAILED`, `FALLBACK_TRIGGERED`, `WAITING_HUMAN`, `PAUSED`) — which is what P0-3 actually
+protects — and additionally protect a **live host that already finished its own work**, using
+`rec.Status == RUNNING && rec.AfterChainArmed`, i.e. the helper closes with
+`return rec.Status == node.StatusRunning && rec.AfterChainArmed`.
+
+`AfterChainArmed` is the correct discriminator where `AfterChainResolved` is not: only
+`resolveAfterChainLocked`/`seedExpandedInstanceChainLocked` set it, and only after a `SUCCEEDED` host
+with a non-empty `after` chain. So it means exactly "the host's own work is done and it is draining
+its chain" — which is the state `OnNodeEvent` keeps `RUNNING` instead of letting the node settle. It
+is cleared together with `AfterChainResolved` on every rework/cascade path, so a reworked host is
+dispatchable again (its `AfterChainArmed` is false and its first `RUNNING` applies). A pre-seeded
+`QUEUED_SLOT` host is likewise unaffected.
+
+History: the first implementation of this slice ended with a bare `return false`. QC-003 (round 1)
+correctly showed that this loses the protection above — a delayed same-epoch `QUEUED_SLOT` rolled an
+armed host back from `RUNNING`, and a delayed same-epoch `RUNNING` was accepted as fresh progress.
+`TestRunActor_ArmedAfterChainHostRejectsLateSameEpochProgress` now pins all three cases (late
+`QUEUED_SLOT`, late `RUNNING`, and a pre-seeded host's legitimate first dispatch), and
+`TestRunActor_DynamicWorkerQueuedSlotSiblingsHoldSlotsAcrossReconciles` still pins why
+`AfterChainResolved` cannot be used.
+
+## R10 — Projection invalidation must key on the payload, not on status
+
+The publication contract says the lock-free run frame is emitted when the *exposed projection*
+changes. Gating it on `status`/`error_message` alone leaves two genuine stale-cache paths:
+
+1. A multi-source merge: one source completes, so its candidate track moves to `merged` and
+   `LatestTargetSHA` advances, while the merge node stays `RUNNING` because siblings are still
+   pending. `statusChanged == false`, `mergeChanged == false`, `advanceAction == nil` → no frame.
+2. An `after` step settles while its host stays `RUNNING` (`nodeEventChanged` was derived only from
+   the node's previous status/error) → no frame.
+
+Fix: `nodeProjectionFingerprint` renders every field the API exposes — `LatestTargetSHA`,
+`TargetBranch`, `Result`, artifact ids/SHAs, sorted `TrapReworkCounts`, sorted `MergeCandidates`
+(`SourceEpoch`/`State`/`ReworkBaseSHA`), sorted `EnqueuedSources`, and every `AfterStep`'s
+index/status/outcome/error/`TrapCardID` — and both reducers compare the fingerprint before/after the
+mutation. The frame is still published outside `a.mu` and still never calls `OperatorIndex.UpsertRun`
+(payload-only progress must not change the operator's view of the run).
+
+## R11 — Recovery wake paths need independent deadlines
+
+`RecoverActiveRuns` used to create one `wakeCtx` per run and hand it to `PublishWake` and then to
+`EnsureReconcileReminder`. Since `PublishWake` is called first and both share the same five-second
+budget, a slow or timing-out publish left the fallback with an expired context — exactly when the
+fallback matters — while the run was still reported as recovered. Each path now gets its own
+`protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)`, and the
+liveness of each is asserted *in flight* (a step context is released by its own deferred `cancel` the
+moment the call returns, and `NewStepContext` drops the parent deadline, so inspecting `ctx.Err()`
+after the call would report `context.Canceled` for a perfectly healthy context).

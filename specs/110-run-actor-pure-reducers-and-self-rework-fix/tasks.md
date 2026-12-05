@@ -149,9 +149,18 @@ legitimate `QUEUED_SLOT -> RUNNING` progress event is swallowed. Measured eviden
     Messages: unexpected persisted status for dynamic_worker.checks[k1]
 ```
 
-The helper now returns `false` after the explicit `Succeeded | Failed | FallbackTriggered |
-WaitingHuman | Paused` status set (all four P0-3 protections intact), with an inline comment
-recording that `AfterChainResolved` is a materialization latch, not a terminality signal.
+The helper originally fell through to a bare `return false`. QC-003 (round 1) showed that this
+drops protection for a host whose own work SUCCEEDED and whose `after` chain is still running:
+`OnNodeEvent` keeps such a host `RUNNING`, so a delayed same-epoch `QUEUED_SLOT` rolled it back and a
+delayed same-epoch `RUNNING` was accepted as fresh progress. `AfterChainResolved` cannot discriminate
+it (eager materialization latch), but `AfterChainArmed` can: only
+`resolveAfterChainLocked`/`seedExpandedInstanceChainLocked` set it, and only after a SUCCEEDED host
+with a real chain, so it means exactly "this host finished its own work and is draining its chain".
+
+The helper now ends with `return rec.Status == node.StatusRunning && rec.AfterChainArmed`, after the
+explicit `Succeeded | Failed | FallbackTriggered | WaitingHuman | Paused` status set (all four P0-3
+protections intact). A pre-seeded `QUEUED_SLOT` host is still dispatchable because its
+`AfterChainArmed` is false.
 
 ### Final re-verification after the Step 4 refactor
 
@@ -173,3 +182,132 @@ Step 4 cleanup applied inside the four allowed files only: the redundant nested
 `if publisher != nil` inside `OperatorActor.RecoverActiveRuns` is gone (the outer branch already
 guarantees a publisher), and `wakeReconcileAsync` relies on `applyDefaults` having normalized
 `RunOptions.ReconcileReminder` to `DefaultReconcileReminderName` instead of re-defaulting it.
+
+## QC round 1 — blocker repairs (all six accepted, all repaired)
+
+Round 1 returned `revise` with six accepted blockers. Each one was repaired inside the same four
+production/test files, and each repair is pinned by a test that was **mutation-verified** — the test
+was run against the pre-fix behaviour and confirmed to fail.
+
+### Red tasks (written/strengthened before the repair where the repair was behavioural)
+
+- [x] `T-QC-001` Red: `TestRunActor_AsyncTerminalNodeDeliveryDefersReminderTeardown` — a terminal
+      node delivery in async mode performs **zero** `UnregisterReconcileReminder` calls on the intake
+      turn and at least one after the woken `Reconcile`.
+- [x] `T-QC-002a` Red: `TestRunActor_PayloadOnlyAfterStepProgressPublishesRunProjection` — one
+      after step settles while the host stays `RUNNING`; exactly one extra run frame, operator
+      upsert count unchanged.
+- [x] `T-QC-002b` Red: `TestRunActor_MultiSourceMergeCompletionPublishesProjectionWithinBudget` —
+      one source of a two-source merge completes; the merge stays `RUNNING`, the candidate track and
+      `LatestTargetSHA` move, and the run frame is still published.
+- [x] `T-QC-003` Red: `TestRunActor_ArmedAfterChainHostRejectsLateSameEpochProgress` (three
+      subtests: `late_queued_slot_is_duplicate`, `late_running_is_duplicate`,
+      `first_dispatch_still_applies`).
+- [x] `T-QC-004` Red: `TestRunActor_SelfReworkSuffixResetFailureKeepsGuardPending` — second of two
+      suffix resets fails; the caller is not advanced, only the failed address stays pending, the
+      retry resets exactly that one, and the advance happens exactly once.
+- [x] `T-QC-005` Red: `TestOperatorActor_RecoverActiveRunsKeepsIndependentWakeContexts` — two
+      recovered runs, one publish + one reminder each, publish and reminder contexts are distinct
+      objects and both are live (sampled in flight) with their own deadline.
+- [x] `T-QC-006a` Red: `TestRunActor_AsyncInvalidTrapAnswerIsAbsorbedAsPoisonPill` — the invalid
+      answer is answered twice with `Accepted:false` / `ErrorCode: ErrCodeInvalidInput` / `err == nil`
+      and the card is still discoverable through `ListDecisions(PENDING)`.
+- [x] `T-QC-006b` Red: `TestRunActor_DuplicateTrapCardReplayPreservesReworkBudget` — the exact
+      captured envelope is redelivered; `Duplicate`, and the persisted `TrapReworkCounts` and the
+      per-suffix reset counts are unchanged.
+- [x] `T-QC-006c` Red: `TestRunActor_ProjectionPublishHoldsNoActorLock` — a re-entrant
+      `EventPublisher` calls back into the actor (`GetRunState`/`ListDecisions`) from inside
+      `PublishEvent`; a publish under `a.mu` would deadlock, so the test is run under
+      `runWithTimeout`.
+
+### Green tasks
+
+- [x] `T-QC-001` Green: `OnNodeEvent` and `OnMergeCandidateResult` gate the terminal
+      `UnregisterReconcileReminder` on `!a.isAsyncMode()`; the follow-up `Reconcile` turn owns the
+      teardown through the new `teardownTerminalReminders` helper (`context.WithoutCancel`, so an
+      inbound-call deadline cannot skip it), invoked from `Reconcile`'s terminal fast path and
+      reached because the async tail now wakes on terminal status too.
+- [x] `T-QC-002` Green: added `nodeProjectionFingerprint` (cheap `strings.Builder` over
+      `LatestTargetSHA`, `TargetBranch`, `Result`, artifact ids/SHAs, sorted `TrapReworkCounts`,
+      sorted `MergeCandidates`, sorted `EnqueuedSources`, and every after step). `OnNodeEvent` and
+      `OnMergeCandidateResult` now publish the run frame on a **projection** change instead of only
+      on a status/error change, still outside `a.mu`, still without `UpsertRun`.
+- [x] `T-QC-003` Green: see D6 above; `AfterChainArmed` is cleared wherever
+      `AfterChainResolved` is cleared so a reworked host is dispatchable again.
+- [x] `T-QC-004` Green: the fallback executor resets suffix nodes **one by one**, calls
+      `confirmFallbackReset` to prune-and-persist each confirmed address (fenced by
+      `sourceEpoch`/`targetNodeAddr` so a retry cannot redo it, which matters because
+      `ResetForRerun` bumps the NodeActor epoch), and on any failure keeps the guard, does **not**
+      call `clearFallbackCascadeActions`, does **not** advance the caller, and schedules the retry
+      through `wakeReconcileAsync` (never `a.reconcileWake`, which would re-run this turn and spin
+      against a persistently failing NodeActor). The legacy `OnNodeEvent` reset loop and
+      `applyTrapAnswerActions` use the same checkpoint-then-advance ordering.
+- [x] `T-QC-005` Green: `RecoverActiveRuns` builds an **independent** `protocol.NewStepContext` for
+      the relay publish and for the reminder fallback, so an exhausted publish can never hand the
+      fallback an expired context; the reminder-only and legacy-reconciler branches are unchanged.
+- [x] `T-QC-006` Green: tests only; no production change was required beyond the above.
+
+### Mutation verification (each row was observed, then the source was restored)
+
+```text
+# QC-001: drop the !a.isAsyncMode() gate on both terminal unregisters
+--- FAIL: TestRunActor_AsyncTerminalNodeDeliveryDefersReminderTeardown
+
+# QC-002a: drop `!statusChanged && nodeEventChanged != nil`
+--- FAIL: TestRunActor_PayloadOnlyAfterStepProgressPublishesRunProjection
+    a payload-only after-step change must publish exactly one run projection frame
+
+# QC-002b: restrict mergeChanged to status/error only
+--- FAIL: TestRunActor_MultiSourceMergeCompletionPublishesProjectionWithinBudget
+    a same-status merge progress mutation must still invalidate the run projection cache
+
+# QC-003: `return false`                              -> ArmedAfterChain... FAILS
+# QC-003: `return true`                               -> ArmedAfterChain... (first_dispatch) FAILS
+#                                                       + DynamicWorkerQueuedSlot... FAILS
+# QC-003: `return rec.Status == QUEUED_SLOT && ...`   -> ArmedAfterChain... FAILS
+# QC-003: `return rec.AfterChainResolved`             -> DynamicWorkerQueuedSlot... FAILS (D6)
+
+# QC-004: remove the `resetFailures > 0` keep-guard branch
+--- FAIL: TestRunActor_SelfReworkSuffixResetFailureKeepsGuardPending
+    a partial reset cascade must never advance the caller
+
+# QC-006a: disable the async poison-pill absorption
+--- FAIL: TestRunActor_AsyncInvalidTrapAnswerIsAbsorbedAsPoisonPill
+
+# QC-006b: disable the LastAckedTrapCardID duplicate check
+--- FAIL: TestRunActor_DuplicateTrapCardReplayPreservesReworkBudget
+```
+
+### Documented deviation from the QC-006 hint
+
+QC-006's hint offered a `testing.B` benchmark for the `<10ms` reducer budget. No benchmark was
+added: the slice harness (`newRunHarness`) takes `*testing.T` and lives in the read-only
+`run_test.go`, and `*testing.B` is not assignable to it, so a benchmark would either need a
+harness-generalizing change outside this slice's allowlist or a second, hand-built actor fixture that
+duplicates the harness. The budget is instead asserted **deterministically** — zero cross-actor RPC
+and zero lock acquisition on the delivery turn — through the guarded `NodeController`, the guarded
+`MergeController` counters (`TestRunActor_MultiSourceMergeCompletionPublishesProjectionWithinBudget`),
+the `countingOperatorIndex`, and the re-entrant `EventPublisher`. The hint's own wording
+("cover the reducer budget with a controlled test") is satisfied by that controlled test; a
+wall-clock assertion would additionally contradict the slice's "no timing-based correctness
+assertions" rule.
+
+### Commands and results (after the QC repairs)
+
+```text
+$ gofmt -l internal/ cmd/
+(no output)
+
+$ go vet ./...
+(no output; exit 0)
+
+$ go test ./internal/actor/run/ -count=1 -race
+ok  	github.com/lonegunmanb/sofa/internal/actor/run	3.675s
+
+$ go test ./... -count=1
+exit=0; 57 packages ok; zero FAIL / --- FAIL lines
+
+$ grep -rn "GetMergeState" internal/actor/run/*.go
+# only the interface declaration (types.go:946), its Dapr adapter (types.go:1389/1394) and test
+# fakes/bombs remain: zero production call sites inside RunActor.
+```
