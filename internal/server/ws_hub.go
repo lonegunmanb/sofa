@@ -13,6 +13,7 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 )
 
@@ -229,7 +230,9 @@ func (h *WSHub) HandlePubSubEvent(_ context.Context, topic string, rawData []byt
 	return nil
 }
 
-// registerPubSubHandlers subscribes the internal Dapr service to sofa-events and sofa.run.events.
+// registerPubSubHandlers subscribes the internal Dapr service to the daemon/run event topics and,
+// when a relay bus is configured, to the async actor outbox/wake topics. The public listener never
+// exposes these routes (see isReservedPublicPrefix).
 func (s *Server) registerPubSubHandlers(svc common.Service) error {
 	subs := []struct {
 		topic string
@@ -248,10 +251,31 @@ func (s *Server) registerPubSubHandlers(svc common.Service) error {
 			if e == nil {
 				return false, nil
 			}
-			_ = s.hub.HandlePubSubEvent(ctx, topic, e.RawData)
+			_ = s.HandlePubSubEvent(ctx, topic, e.RawData)
 			return false, nil
 		}); err != nil {
 			return fmt.Errorf("server: subscribe topic %q: %w", topic, err)
+		}
+	}
+
+	if s.cfg.RelayBus == nil {
+		return nil
+	}
+	relaySubs := []struct {
+		topic   string
+		route   string
+		handler func(context.Context, *common.TopicEvent) (bool, error)
+	}{
+		{topic: protocol.TopicActorBus, route: "/pubsub/sofa-actor-bus", handler: s.cfg.RelayBus.HandleOutboxEvent},
+		{topic: protocol.TopicActorWake, route: "/pubsub/sofa-actor-wake", handler: s.cfg.RelayBus.HandleWakeEvent},
+	}
+	for _, sub := range relaySubs {
+		if err := svc.AddTopicEventHandler(&common.Subscription{
+			PubsubName: daprhost.PubSubComponentName,
+			Topic:      sub.topic,
+			Route:      sub.route,
+		}, sub.handler); err != nil {
+			return fmt.Errorf("server: subscribe relay topic %q: %w", sub.topic, err)
 		}
 	}
 	return nil

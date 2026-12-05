@@ -584,7 +584,7 @@ func TestServer_GetNodeAndArtifactRetryOnStaleCacheMiss(t *testing.T) {
 		"a stale cache miss must trigger one invalidation + refetch instead of a false 404")
 
 	// Re-warm a stale snapshot, then prove the artifact preview-ticket route retries too.
-	require.NoError(t, cache.InvalidateRun("run-expand"))
+	cache.InvalidateRun("run-expand")
 	inner.setState(runningState("run-expand", run.NodeRunSummary{
 		Address:          "worker.a",
 		CanonicalAddress: "worker.a",

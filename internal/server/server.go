@@ -2,6 +2,7 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -14,6 +15,7 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	daprhttp "github.com/dapr/go-sdk/service/http"
 	"github.com/go-chi/chi/v5"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 )
@@ -38,6 +40,13 @@ type RunStartDefaults struct {
 	WatchdogCheckInterval time.Duration
 }
 
+// RelaySubscriber consumes the async Actor relay topics that arrive on the internal Dapr
+// callback listener. *relay.DaprRelayBus satisfies it; a nil value disables the subscriptions.
+type RelaySubscriber interface {
+	HandleOutboxEvent(ctx context.Context, event *common.TopicEvent) (bool, error)
+	HandleWakeEvent(ctx context.Context, event *common.TopicEvent) (bool, error)
+}
+
 // Config configures the dual-port REST/WebSocket and Dapr internal callback Server.
 type Config struct {
 	PublicAddr          string
@@ -54,6 +63,9 @@ type Config struct {
 	MaxUploadBytes   int64
 	Backend          Backend
 	BlobStore        blob.Store
+	// RelayBus consumes `sofa.actor.bus` / `sofa.actor.wake` PubSub traffic on the internal Dapr
+	// listener only. It is nil in deployments without an async relay.
+	RelayBus RelaySubscriber
 	// Workers is the read-only ProcessRegistryActor boundary backing GET /api/v1/workers.
 	// A nil lister is a first-class 503 state (distributed mode without a reachable sidecar).
 	Workers          WorkerLister
@@ -233,7 +245,7 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 }
 
 func isReservedPublicPrefix(p string) bool {
-	for _, prefix := range []string{"/api", "/actors", "/dapr"} {
+	for _, prefix := range []string{"/api", "/actors", "/dapr", "/pubsub"} {
 		if p == prefix || strings.HasPrefix(p, prefix+"/") {
 			return true
 		}
@@ -325,9 +337,30 @@ func (s *Server) InternalAddr() string {
 	return s.internalAddr
 }
 
-// HandlePubSubEvent injects a raw PubSub event payload into the WebSocket hub.
+// HandlePubSubEvent injects a raw PubSub event payload into the WebSocket hub. Run-state events
+// also invalidate the cached projection first, so the very first refetch a live dashboard makes
+// after the event already observes the new state.
 func (s *Server) HandlePubSubEvent(ctx context.Context, topic string, rawData []byte) error {
+	if topic == run.DefaultRunEventsTopic {
+		var payload struct {
+			RunID string `json:"run_id"`
+		}
+		if err := json.Unmarshal(rawData, &payload); err == nil {
+			s.invalidateRunCache(payload.RunID)
+		}
+	}
 	return s.hub.HandlePubSubEvent(ctx, topic, rawData)
+}
+
+// invalidateRunCache drops the cached projection of one Run when the backend caches at all.
+func (s *Server) invalidateRunCache(runID string) {
+	id := strings.TrimSpace(runID)
+	if id == "" {
+		return
+	}
+	if invalidator, ok := s.cfg.Backend.(RunCacheInvalidator); ok {
+		invalidator.InvalidateRun(id)
+	}
 }
 
 // MintPreviewTicket creates a short-lived HMAC-SHA256 preview ticket scoped strictly to (runID, artifactID).
@@ -432,6 +465,43 @@ func (s *Server) startInternalLocked() error {
 		s.started = true
 	}
 	return nil
+}
+
+// StopPublic gracefully closes only the public listener and the WebSocket hub, leaving the internal
+// Dapr callback server alive so in-flight async work can still report. It is idempotent.
+func (s *Server) StopPublic(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	s.mu.Lock()
+	pubHTTP := s.publicHTTP
+	pubErr := s.publicErr
+	s.publicHTTP = nil
+	s.publicLn = nil
+	s.publicErr = nil
+	s.publicStarted = false
+	s.mu.Unlock()
+
+	s.hub.Close()
+
+	var errs []error
+	if pubHTTP != nil {
+		shutCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		if err := pubHTTP.Shutdown(shutCtx); err != nil && !errors.Is(err, context.Canceled) {
+			errs = append(errs, fmt.Errorf("shutdown public server: %w", err))
+		}
+		cancel()
+		if pubErr != nil {
+			select {
+			case err := <-pubErr:
+				if err != nil {
+					errs = append(errs, err)
+				}
+			case <-time.After(2 * time.Second):
+			}
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // Stop gracefully closes WebSocket subscribers, the public listener, and the internal Dapr callback server.

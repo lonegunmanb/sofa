@@ -944,6 +944,38 @@ func findNodeSummary(st *run.GetRunStateResp, nodeAddr string) *run.NodeRunSumma
 	return nil
 }
 
+// getRunStateWithRetryOnMiss resolves one Run projection and, when the cached read is missing an
+// entity the caller requires, invalidates the cache and refetches exactly once. A cached snapshot
+// can legitimately lag a node expansion or an artifact publication by one PubSub delivery, and a
+// false 404 is far more damaging to the dashboard than one extra Actor read.
+func (s *Server) getRunStateWithRetryOnMiss(ctx context.Context, runID string, pred func(*run.GetRunStateResp) bool) (*run.GetRunStateResp, error) {
+	st, err := s.cfg.Backend.GetRunState(ctx, runID)
+	if err != nil || st == nil || pred == nil || pred(st) {
+		return st, err
+	}
+	invalidator, ok := s.cfg.Backend.(RunCacheInvalidator)
+	if !ok {
+		return st, nil
+	}
+	invalidator.InvalidateRun(runID)
+	return s.cfg.Backend.GetRunState(ctx, runID)
+}
+
+// findArtifactInState scans the artifact projections carried by one Run snapshot.
+func findArtifactInState(st *run.GetRunStateResp, artifactID string) (artifact.PublishedArtifact, bool) {
+	if st == nil {
+		return artifact.PublishedArtifact{}, false
+	}
+	for _, n := range st.Nodes {
+		for _, art := range n.Artifacts {
+			if art.ID == artifactID {
+				return art, true
+			}
+		}
+	}
+	return artifact.PublishedArtifact{}, false
+}
+
 // afterStepOutputIsSensitive reports whether a persisted after-step output carries
 // golden.SensitiveMark at the top level or on any nested path.
 func afterStepOutputIsSensitive(w *run.WireValue, val cty.Value) bool {
@@ -1029,7 +1061,9 @@ func (s *Server) handleGetNode(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
 	nodeAddr := decodeNodeIDParam(r)
 
-	runState, err := s.cfg.Backend.GetRunState(r.Context(), runID)
+	runState, err := s.getRunStateWithRetryOnMiss(r.Context(), runID, func(st *run.GetRunStateResp) bool {
+		return findNodeSummary(st, nodeAddr) != nil
+	})
 	if err != nil {
 		decodeRunBackendError(w, err)
 		return
@@ -1570,13 +1604,15 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 	}
 
 	// Verify run & node exist before enqueueing on NodeActor.
-	runState, err := s.cfg.Backend.GetRunState(r.Context(), runID)
+	runState, err := s.getRunStateWithRetryOnMiss(r.Context(), runID, func(st *run.GetRunStateResp) bool {
+		return findNodeSummary(st, nodeAddr) != nil
+	})
 	if err != nil {
 		decodeRunBackendError(w, err)
 		return
 	}
 	sum := findNodeSummary(runState, nodeAddr)
-	if sum == nil {
+	if sum == nil || runState == nil {
 		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))
 		return
 	}
@@ -2548,16 +2584,15 @@ func (s *Server) handleDeleteConfigKind(w http.ResponseWriter, r *http.Request, 
 }
 
 func (s *Server) findArtifactInRun(ctx context.Context, runID, artifactID string) (artifact.PublishedArtifact, bool, error) {
-	st, err := s.cfg.Backend.GetRunState(ctx, runID)
+	st, err := s.getRunStateWithRetryOnMiss(ctx, runID, func(st *run.GetRunStateResp) bool {
+		_, found := findArtifactInState(st, artifactID)
+		return found
+	})
 	if err != nil {
 		return artifact.PublishedArtifact{}, false, err
 	}
-	for _, n := range st.Nodes {
-		for _, art := range n.Artifacts {
-			if art.ID == artifactID {
-				return art, true, nil
-			}
-		}
+	if art, found := findArtifactInState(st, artifactID); found {
+		return art, true, nil
 	}
 	if decResp, dErr := s.cfg.Backend.ListDecisions(ctx, runID, nil); dErr == nil && decResp != nil {
 		for _, card := range decResp.Decisions {
