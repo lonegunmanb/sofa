@@ -15,8 +15,10 @@ import (
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/google/uuid"
+	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/devicehealth"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 )
@@ -29,15 +31,19 @@ type persistedRegistryState struct {
 	LeaseKeys    map[string]string        `json:"lease_keys,omitempty"`
 	PendingQueue []PendingClaim           `json:"pending_queue,omitempty"`
 	ActiveDrain  *DrainReservation        `json:"active_drain,omitempty"`
+	// PendingDeadAcks is the durable FIFO of unacknowledged OnWorkerDead deliveries. It is written
+	// in the same saveState as the DEAD transition and lease purge, so a crash can never lose it.
+	PendingDeadAcks []PendingDeadNotice `json:"pending_dead_acks,omitempty"`
 }
 
 func (s persistedRegistryState) clone() persistedRegistryState {
 	return persistedRegistryState{
-		Processes:    maps.Clone(s.Processes),
-		Leases:       maps.Clone(s.Leases),
-		LeaseKeys:    maps.Clone(s.LeaseKeys),
-		PendingQueue: clonePendingQueue(s.PendingQueue),
-		ActiveDrain:  cloneDrainReservation(s.ActiveDrain),
+		Processes:       maps.Clone(s.Processes),
+		Leases:          maps.Clone(s.Leases),
+		LeaseKeys:       maps.Clone(s.LeaseKeys),
+		PendingQueue:    clonePendingQueue(s.PendingQueue),
+		ActiveDrain:     cloneDrainReservation(s.ActiveDrain),
+		PendingDeadAcks: slices.Clone(s.PendingDeadAcks),
 	}
 }
 
@@ -63,6 +69,12 @@ type Options struct {
 	// Now overrides Clock for scheduler bookkeeping (pending queue, drain reservations, DEAD
 	// retention). Tests inject it for deterministic placement.
 	Now func() time.Time
+	// RelayPublisher, when non-nil, routes dead notices through the durable PendingDeadAcks
+	// outbox instead of the legacy fire-and-forget Dapr notifier.
+	RelayPublisher relay.Publisher
+	// ProbeDispatcher, when non-nil, receives SUSPECT snapshots after the actor mutex is released.
+	// Implementations MUST return promptly and run their pings off-turn.
+	ProbeDispatcher func([]ProbeTargetSnapshot)
 	// SchedulerAlg selects the wontonsched placement strategy. Empty falls back to
 	// DefaultSchedulerAlg (spread); unknown values are normalized instead of failing.
 	SchedulerAlg      wontonsched.ScoringStrategy
@@ -84,6 +96,8 @@ type ProcessRegistryActor struct {
 	prober            Prober
 	deadNotifier      DeadNotifier
 	reminderScheduler ReminderScheduler
+	relayPublisher    relay.Publisher
+	probeDispatcher   func([]ProbeTargetSnapshot)
 	clock             func() time.Time
 	nowFn             func() time.Time
 	schedulerAlg      wontonsched.ScoringStrategy
@@ -135,6 +149,8 @@ func NewProcessRegistryActor(opts Options) *ProcessRegistryActor {
 		prober:            opts.Prober,
 		deadNotifier:      opts.DeadNotifier,
 		reminderScheduler: opts.ReminderScheduler,
+		relayPublisher:    opts.RelayPublisher,
+		probeDispatcher:   opts.ProbeDispatcher,
 		clock:             clock,
 		nowFn:             opts.Now,
 		schedulerAlg:      normalizeSchedulerAlg(opts.SchedulerAlg),
@@ -307,6 +323,10 @@ func (a *ProcessRegistryActor) Heartbeat(ctx context.Context, req *HeartbeatReq)
 	proc.LastHeartbeatAt = a.clock()
 	proc.ConsecutiveFailures = 0
 	proc.LastProbeError = ""
+	// Invalidate any probe still in flight: a late result for the previous generation must never
+	// demote a worker that has just proven liveness.
+	proc.ProbeDispatchedAt = time.Time{}
+	proc.ProbeNonce++
 	// Device health is merged in place: absent groups/instances keep their cached health, and
 	// an unhealthy card never revokes a lease or marks the process DEAD.
 	proc.Devices = mergeDeviceHealth(proc.Devices, req.Devices)
@@ -656,10 +676,12 @@ func (a *ProcessRegistryActor) ListProcesses(ctx context.Context, _ *ListProcess
 
 // ReminderCall executes periodic liveness sweeps:
 //  1. HEALTHY workers whose heartbeat elapsed >= SuspectTimeout transition to SUSPECT.
-//  2. SUSPECT workers are actively probed via ping outside the actor mutex.
-//  3. Probe success restores HEALTHY; DeadThreshold consecutive failures transition to DEAD,
-//     purge all active leases, explicitly persist state (Set + Save, since go-sdk InvokeReminder
-//     does NOT auto-save), and dispatch OnWorkerDead notifications to affected lease owners.
+//  2. SUSPECT workers are probed. With an injected ProbeDispatcher the probe runs out of turn and
+//     results come back through ReportProbeResults; otherwise the legacy synchronous prober loop is
+//     preserved verbatim.
+//  3. Probe success restores HEALTHY; DeadThreshold consecutive failures transition to DEAD and
+//     purge all active leases.
+//  4. Every sweep is the at-least-once fallback re-publisher for unacknowledged PendingDeadAcks.
 func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ string) {
 	ctx := context.Background()
 
@@ -684,6 +706,9 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 	// eviction is silently discarded on the next load.
 	changed := pruneDeadRecords(&state, now)
 	targets := make([]probeTarget, 0)
+	var snapshots []ProbeTargetSnapshot
+	asyncProbe := a.probeDispatcher != nil
+	grace := a.probeInFlightGrace()
 
 	for pid, proc := range state.Processes {
 		if proc.Status == StatusHealthy && now.Sub(proc.LastHeartbeatAt) >= a.suspectTimeout {
@@ -694,13 +719,32 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 			clearDrainFor(&state, "", pid)
 			changed = true
 		}
-		if proc.Status == StatusSuspect {
-			targets = append(targets, probeTarget{
-				processID:           proc.ProcessID,
-				appID:               proc.AppID,
-				snapshotHeartbeated: proc.LastHeartbeatAt,
-			})
+		if proc.Status != StatusSuspect {
+			continue
 		}
+		if asyncProbe {
+			// Skip a probe that is still in flight: the previous Ping has not yet exceeded its own
+			// timeout plus a grace margin, so re-dispatching would only create overlapping results.
+			if !proc.ProbeDispatchedAt.IsZero() && now.Sub(proc.ProbeDispatchedAt) < grace {
+				continue
+			}
+			proc.ProbeNonce++
+			proc.ProbeDispatchedAt = now
+			state.Processes[pid] = proc
+			changed = true
+			snapshots = append(snapshots, ProbeTargetSnapshot{
+				ProcessID:           proc.ProcessID,
+				AppID:               proc.AppID,
+				ProbeNonce:          proc.ProbeNonce,
+				SnapshotHeartbeated: proc.LastHeartbeatAt,
+			})
+			continue
+		}
+		targets = append(targets, probeTarget{
+			processID:           proc.ProcessID,
+			appID:               proc.AppID,
+			snapshotHeartbeated: proc.LastHeartbeatAt,
+		})
 	}
 
 	// The sweep is the authoritative expiry tick for queue entries and their reservation.
@@ -714,7 +758,26 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 	}
 	prober := a.prober
 	notifier := a.deadNotifier
+	pendingDead := len(state.PendingDeadAcks)
 	a.mu.Unlock()
+
+	// The periodic sweep doubles as the fallback re-publisher for durable dead notices.
+	if a.relayPublisher != nil && pendingDead > 0 {
+		a.publishPendingDeadAcksAsync(ctx)
+	}
+
+	if asyncProbe {
+		if len(snapshots) == 0 {
+			return
+		}
+		// Call the dispatcher AFTER releasing the mutex so the network Ping never holds the
+		// cluster-wide singleton turn lock. Implementations must return promptly.
+		sort.Slice(snapshots, func(i, j int) bool {
+			return snapshots[i].ProcessID < snapshots[j].ProcessID
+		})
+		a.probeDispatcher(snapshots)
+		return
+	}
 
 	if len(targets) == 0 || prober == nil {
 		return
@@ -736,13 +799,6 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 		outcomes = append(outcomes, probeOutcome{target: tgt, err: pErr})
 	}
 
-	type pendingNotice struct {
-		ownerType string
-		ownerID   string
-		notice    WorkerDeadNotification
-	}
-	var notifications []pendingNotice
-
 	a.mu.Lock()
 	state, err = a.loadState(ctx)
 	if err != nil {
@@ -753,60 +809,29 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 
 	probeTime := a.clock()
 	stateMutated := false
+	var notices []deadNoticeTarget
 
 	for _, out := range outcomes {
-		proc, ok := state.Processes[out.target.processID]
-		if !ok || proc.Status != StatusSuspect {
-			continue
-		}
-		// If a fresh Heartbeat arrived while Ping was in flight, do not overwrite it with a stale failure.
-		if proc.LastHeartbeatAt.After(out.target.snapshotHeartbeated) {
-			continue
-		}
-
-		if out.err == nil {
-			proc.Status = StatusHealthy
-			proc.ConsecutiveFailures = 0
-			proc.LastProbeError = ""
-			if probeTime.After(proc.LastHeartbeatAt) {
-				proc.LastHeartbeatAt = probeTime
-			}
-			state.Processes[proc.ProcessID] = proc
+		mutated, _, deadNotices := a.applyProbeOutcomeLocked(
+			&state,
+			out.target.processID,
+			out.target.snapshotHeartbeated,
+			0,
+			false,
+			out.err == nil,
+			errorText(out.err),
+			probeTime,
+		)
+		if mutated {
 			stateMutated = true
-			continue
 		}
-
-		proc.ConsecutiveFailures++
-		proc.LastProbeError = out.err.Error()
+		notices = append(notices, deadNotices...)
+	}
+	if a.relayPublisher != nil && len(notices) > 0 {
+		for _, notice := range notices {
+			appendPendingDeadAckLocked(&state, notice, a.clock())
+		}
 		stateMutated = true
-
-		if proc.ConsecutiveFailures >= a.deadThreshold {
-			proc.Status = StatusDead
-			proc.ActiveSlots = 0
-			deadAt := probeTime
-			proc.DeadAt = &deadAt
-			state.Processes[proc.ProcessID] = proc
-			clearDrainFor(&state, "", proc.ProcessID)
-
-			reason := fmt.Sprintf("probe threshold exceeded (%d): %s", a.deadThreshold, out.err.Error())
-			purged := purgeProcessLeasesLocked(&state, proc.ProcessID)
-			for _, lease := range purged {
-				notifications = append(notifications, pendingNotice{
-					ownerType: lease.OwnerActorType,
-					ownerID:   lease.OwnerActorID,
-					notice: WorkerDeadNotification{
-						LeaseID:   lease.LeaseID,
-						LeaseKey:  lease.LeaseKey,
-						ProcessID: lease.ProcessID,
-						AppID:     lease.AppID,
-						Reason:    reason,
-					},
-				})
-			}
-		} else {
-			proc.Status = StatusSuspect
-			state.Processes[proc.ProcessID] = proc
-		}
 	}
 
 	if stateMutated {
@@ -814,12 +839,291 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 	}
 	a.mu.Unlock()
 
-	if notifier != nil {
-		for _, n := range notifications {
-			nCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-			_ = notifier.NotifyWorkerDead(nCtx, n.ownerType, n.ownerID, n.notice)
-			cancel()
+	if a.relayPublisher != nil {
+		if len(notices) > 0 {
+			a.publishPendingDeadAcksAsync(ctx)
 		}
+		return
+	}
+	notifyDeadTargets(ctx, notifier, notices)
+}
+
+// deadNoticeTarget binds one OnWorkerDead payload to its owning actor.
+type deadNoticeTarget struct {
+	OwnerActorType string
+	OwnerActorID   string
+	Notice         WorkerDeadNotification
+}
+
+// errorText renders a probe error, tolerating a nil error (healthy probe).
+func errorText(err error) string {
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+// probeInFlightGrace bounds how long a dispatched probe may run before the next sweep is allowed
+// to dispatch an overlapping one.
+func (a *ProcessRegistryActor) probeInFlightGrace() time.Duration {
+	if a.pingTimeout <= 0 {
+		return 5 * time.Second
+	}
+	return a.pingTimeout + 2*time.Second
+}
+
+// applyProbeOutcomeLocked applies one probe outcome to a SUSPECT record. It enforces the heartbeat
+// freshness fence and, when requireNonce is set, the one-shot ProbeNonce fence. It returns whether
+// state changed, whether the process became DEAD, and the purged-lease notices (if any).
+func (a *ProcessRegistryActor) applyProbeOutcomeLocked(
+	state *persistedRegistryState,
+	processID string,
+	snapshotHeartbeated time.Time,
+	probeNonce uint64,
+	requireNonce bool,
+	healthy bool,
+	probeErrMsg string,
+	probeTime time.Time,
+) (bool, bool, []deadNoticeTarget) {
+	proc, ok := state.Processes[processID]
+	if !ok || proc.Status != StatusSuspect {
+		return false, false, nil
+	}
+	// Fence 1: a fresh heartbeat arrived while the probe was in flight.
+	if proc.LastHeartbeatAt.After(snapshotHeartbeated) {
+		return false, false, nil
+	}
+	if requireNonce {
+		// Fence 2: the nonce must be exactly the one currently in flight and not yet consumed.
+		if probeNonce == 0 || probeNonce != proc.ProbeNonce || proc.ProbeDispatchedAt.IsZero() {
+			return false, false, nil
+		}
+		// Consume the in-flight marker so a retransmitted report can never match again.
+		proc.ProbeDispatchedAt = time.Time{}
+	}
+
+	if healthy {
+		proc.Status = StatusHealthy
+		proc.ConsecutiveFailures = 0
+		proc.LastProbeError = ""
+		if probeTime.After(proc.LastHeartbeatAt) {
+			proc.LastHeartbeatAt = probeTime
+		}
+		state.Processes[processID] = proc
+		return true, false, nil
+	}
+
+	proc.ConsecutiveFailures++
+	proc.LastProbeError = probeErrMsg
+	if proc.ConsecutiveFailures >= a.deadThreshold {
+		proc.Status = StatusDead
+		proc.ActiveSlots = 0
+		deadAt := probeTime
+		proc.DeadAt = &deadAt
+		state.Processes[processID] = proc
+		clearDrainFor(state, "", processID)
+
+		reason := fmt.Sprintf("probe threshold exceeded (%d): %s", a.deadThreshold, probeErrMsg)
+		purged := purgeProcessLeasesLocked(state, processID)
+		notices := make([]deadNoticeTarget, 0, len(purged))
+		for _, lease := range purged {
+			notices = append(notices, deadNoticeTarget{
+				OwnerActorType: lease.OwnerActorType,
+				OwnerActorID:   lease.OwnerActorID,
+				Notice: WorkerDeadNotification{
+					LeaseID:   lease.LeaseID,
+					LeaseKey:  lease.LeaseKey,
+					ProcessID: lease.ProcessID,
+					AppID:     lease.AppID,
+					Reason:    reason,
+				},
+			})
+		}
+		return true, true, notices
+	}
+
+	proc.Status = StatusSuspect
+	state.Processes[processID] = proc
+	return true, false, nil
+}
+
+// ReportProbeResults applies out-of-turn probe outcomes behind the freshness and nonce fences.
+func (a *ProcessRegistryActor) ReportProbeResults(ctx context.Context, req *ReportProbeResultsReq) (*ReportProbeResultsResp, error) {
+	if req == nil {
+		return nil, errors.New("registry: report probe results request is nil")
+	}
+
+	a.mu.Lock()
+	state, err := a.loadState(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	state.ensureMaps()
+
+	probeTime := a.clock()
+	stateMutated := false
+	deadProcesses := 0
+	var notices []deadNoticeTarget
+
+	for _, item := range req.Results {
+		mutated, becameDead, deadNotices := a.applyProbeOutcomeLocked(
+			&state,
+			item.ProcessID,
+			item.SnapshotHeartbeated,
+			item.ProbeNonce,
+			true,
+			item.Healthy,
+			item.ErrorMessage,
+			probeTime,
+		)
+		if mutated {
+			stateMutated = true
+		}
+		if becameDead {
+			deadProcesses++
+		}
+		notices = append(notices, deadNotices...)
+	}
+
+	relayMode := a.relayPublisher != nil
+	if relayMode && len(notices) > 0 {
+		for _, notice := range notices {
+			appendPendingDeadAckLocked(&state, notice, a.clock())
+		}
+		stateMutated = true
+	}
+	if stateMutated {
+		if err := a.saveState(ctx, state); err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+	}
+	notifier := a.deadNotifier
+	a.mu.Unlock()
+
+	if relayMode {
+		if len(notices) > 0 {
+			a.publishPendingDeadAcksAsync(ctx)
+		}
+	} else {
+		notifyDeadTargets(ctx, notifier, notices)
+	}
+
+	return &ReportProbeResultsResp{DeadProcesses: deadProcesses}, nil
+}
+
+// AckOutbox settles one previously published dead notice on the registry sender.
+func (a *ProcessRegistryActor) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) (*protocol.AckOutboxResp, error) {
+	if req == nil {
+		return nil, errors.New("registry: ack outbox request is nil")
+	}
+	directive := protocol.LookupOutboxTransition(protocol.BoundaryRegistryToOwner, protocol.OutboxPendingAck, req.Verdict)
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	state, err := a.loadState(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cleared := false
+	if directive.ClearOutboxItem {
+		cleared = removePendingDeadAckLocked(&state, req.MessageID)
+		if cleared {
+			if err := a.saveState(ctx, state); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return &protocol.AckOutboxResp{
+		Cleared: cleared,
+		Empty:   len(state.PendingDeadAcks) == 0,
+	}, nil
+}
+
+// publishPendingDeadAcksAsync publishes only the outbox head. A publish failure leaves the item for
+// the next periodic ReminderCall, giving at-least-once delivery without blocking the actor turn.
+func (a *ProcessRegistryActor) publishPendingDeadAcksAsync(ctx context.Context) {
+	publisher := a.relayPublisher
+	if publisher == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	a.mu.Lock()
+	state, err := a.loadState(ctx)
+	if err != nil || len(state.PendingDeadAcks) == 0 {
+		a.mu.Unlock()
+		return
+	}
+	head := state.PendingDeadAcks[0]
+	senderActorID := a.effectiveActorID()
+	a.mu.Unlock()
+
+	payload, err := json.Marshal(head.Notice)
+	if err != nil {
+		return
+	}
+	envelope := protocol.OutboxEnvelope{
+		MessageID:       head.MessageID,
+		Boundary:        protocol.BoundaryRegistryToOwner,
+		SenderActorType: ActorType,
+		SenderActorID:   senderActorID,
+		TargetActorType: head.OwnerActorType,
+		TargetActorID:   head.OwnerActorID,
+		TargetMethod:    "OnWorkerDead",
+		Payload:         payload,
+		CreatedAt:       head.CreatedAt,
+	}
+
+	go func() {
+		pubCtx, cancel := context.WithTimeout(context.Background(), protocol.DefaultRelayPublishTimeout)
+		defer cancel()
+		_ = publisher.PublishOutbox(pubCtx, envelope)
+	}()
+}
+
+// appendPendingDeadAckLocked appends a notice to the durable FIFO, deduplicating by MessageID.
+func appendPendingDeadAckLocked(state *persistedRegistryState, target deadNoticeTarget, createdAt time.Time) {
+	messageID := PendingDeadMessageID(target.OwnerActorType, target.OwnerActorID, target.Notice)
+	for _, existing := range state.PendingDeadAcks {
+		if existing.MessageID == messageID {
+			return
+		}
+	}
+	state.PendingDeadAcks = append(state.PendingDeadAcks, PendingDeadNotice{
+		MessageID:      messageID,
+		OwnerActorType: target.OwnerActorType,
+		OwnerActorID:   target.OwnerActorID,
+		Notice:         target.Notice,
+		CreatedAt:      createdAt,
+	})
+}
+
+// removePendingDeadAckLocked removes the unique outbox item, preserving FIFO order of the rest.
+func removePendingDeadAckLocked(state *persistedRegistryState, messageID string) bool {
+	for i, notice := range state.PendingDeadAcks {
+		if notice.MessageID != messageID {
+			continue
+		}
+		state.PendingDeadAcks = append(state.PendingDeadAcks[:i], state.PendingDeadAcks[i+1:]...)
+		return true
+	}
+	return false
+}
+
+// notifyDeadTargets preserves the historical synchronous legacy notification path.
+func notifyDeadTargets(ctx context.Context, notifier DeadNotifier, notices []deadNoticeTarget) {
+	if notifier == nil {
+		return
+	}
+	for _, n := range notices {
+		nCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		_ = notifier.NotifyWorkerDead(nCtx, n.OwnerActorType, n.OwnerActorID, n.Notice)
+		cancel()
 	}
 }
 

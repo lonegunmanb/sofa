@@ -313,6 +313,13 @@ type RegisterManagedBranchReq struct {
 	Kind     git.BranchKind `json:"kind"`
 }
 
+// BranchOutboxMessageID returns the deterministic outbox identity of one managed-branch
+// registration. The prefix keeps it disjoint from NodeOutboxMessageID, so an acknowledgement can
+// address a row in either outbox queue by MessageID alone.
+func BranchOutboxMessageID(req RegisterManagedBranchReq) string {
+	return fmt.Sprintf("BRANCH|%s|%s|%d|%s|%s", req.RunID, req.NodeAddr, req.Epoch, req.Kind, req.Branch)
+}
+
 // NodeEventNotification informs RunActor when a NodeActor transitions state, pauses for human input, or finishes.
 type NodeEventNotification struct {
 	RunID        string              `json:"run_id"`
@@ -324,6 +331,9 @@ type NodeEventNotification struct {
 	TrapAnswer   *TrapAnswer         `json:"trap_answer,omitempty"`
 	ErrorMessage string              `json:"error_message,omitempty"`
 	OccurredAt   time.Time           `json:"occurred_at"`
+	// RegisteredBranches piggybacks this node's managed-branch snapshot so the Run ledger converges
+	// without one cross-actor RPC per branch registration (slice 108b).
+	RegisteredBranches []git.BranchEntry `json:"registered_branches,omitempty"`
 }
 
 // TrapAnswer is the resolved answer of a `trap "human"` decision card submitted by a human.
@@ -409,6 +419,9 @@ type DispatchSpec struct {
 	RepoURL         string            `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource string `json:"based_source,omitempty"`
+	// ProtectedSources mirrors the Run ledger's protected source refs so this node can fence branch
+	// registrations locally, without an upward RunActor RPC (slice 108b).
+	ProtectedSources []git.SourceRef `json:"protected_sources,omitempty"`
 	// BaseAnchorRef is the Run-owned `sofa/base/<run>/<node>` ref that serves BaseSHA. The worker
 	// clones from it instead of the rewritable upstream ref, so a forced source rewrite can never
 	// make a pinned base unfetchable.
@@ -456,6 +469,9 @@ type StartOrResumeReq struct {
 	RepoURL         string            `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
 	BasedSource string `json:"based_source,omitempty"`
+	// ProtectedSources mirrors the Run ledger's protected source refs so this node can fence branch
+	// registrations locally, without an upward RunActor RPC (slice 108b).
+	ProtectedSources []git.SourceRef `json:"protected_sources,omitempty"`
 	// BaseAnchorRef is the Run-owned `sofa/base/<run>/<node>` ref that serves BaseSHA. The worker
 	// clones from it instead of the rewritable upstream ref, so a forced source rewrite can never
 	// make a pinned base unfetchable.
@@ -518,6 +534,8 @@ type PauseNodeResp struct {
 	Epoch         uint64     `json:"epoch"`
 	Status        NodeStatus `json:"status"`
 	AbortedWorker bool       `json:"aborted_worker,omitempty"`
+	// RegisteredBranches lets DeleteRun recover registrations that never reached the Run ledger.
+	RegisteredBranches []git.BranchEntry `json:"registered_branches,omitempty"`
 }
 
 // AdvanceForReworkReq advances epoch for fallback or MergeReworkSource repair.
@@ -627,6 +645,8 @@ type GetNodeStateResp struct {
 	PendingUnrepliedHumanCount int                           `json:"pending_unreplied_human_count"`
 	// ReusedFrom is set when this node was cloned from a diverged parent Run instead of executed.
 	ReusedFrom *ReusedNodeOrigin `json:"reused_from,omitempty"`
+	// RegisteredBranches lets DeleteRun recover registrations from a finished-but-unsynced node.
+	RegisteredBranches []git.BranchEntry `json:"registered_branches,omitempty"`
 }
 
 // ReusedNodeOrigin records the parent Run and epoch a cloned node's outcome was copied from.

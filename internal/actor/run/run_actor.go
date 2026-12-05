@@ -1420,6 +1420,13 @@ func (a *RunActor) RegisterManagedBranch(ctx context.Context, req *RegisterManag
 	if lErr != nil {
 		return &RegisterManagedBranchResp{OK: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: lErr.Error()}, nil
 	}
+	// A replay of an already-settled registration must be a no-op success: the node outbox and the
+	// RelayBus both redeliver, and a redelivery must never look like a conflict.
+	if existing, ok := ledger.Lookup(req.RepoURL, req.Branch); ok {
+		if existing.Epoch > req.Epoch || sameBranchRegistration(existing, req) {
+			return &RegisterManagedBranchResp{OK: true}, nil
+		}
+	}
 	if err := ledger.Register(req.RepoURL, req.Branch, req.BaseSHA, req.Kind, req.NodeAddr, req.Epoch); err != nil {
 		return &RegisterManagedBranchResp{
 			OK:           false,
@@ -1445,6 +1452,52 @@ func mapGitLedgerErrorCode(err error) string {
 	default:
 		return ErrCodeInvalidInput
 	}
+}
+
+// sameBranchRegistration reports whether an outbox redelivery matches the entry already recorded in
+// the ledger field by field, which makes the redelivery an idempotent no-op instead of a conflict.
+func sameBranchRegistration(existing git.BranchEntry, req *RegisterManagedBranchReq) bool {
+	return existing.Epoch == req.Epoch &&
+		existing.BaseSHA == req.BaseSHA &&
+		existing.Kind == req.Kind &&
+		existing.OwnerNode == req.NodeAddr
+}
+
+// mergeBranchEntriesIntoLedgerLocked merges a node's locally registered branches into the
+// authoritative run ledger. The merge is monotonic: entries older than what the ledger already
+// knows, and exact repeats, are skipped, so an out-of-order or duplicated node snapshot can never
+// roll the ledger back or raise a false ownership conflict.
+func mergeBranchEntriesIntoLedgerLocked(st *persistedRunState, entries []git.BranchEntry) bool {
+	if st == nil || len(entries) == 0 {
+		return false
+	}
+	ledger, err := restoreLedger(st.Ledger)
+	if err != nil {
+		return false
+	}
+	changed := false
+	for _, entry := range entries {
+		if !entry.Registered {
+			continue
+		}
+		if existing, ok := ledger.Lookup(entry.RepoURL, entry.Branch); ok {
+			if entry.Epoch < existing.Epoch {
+				continue
+			}
+			if entry.Epoch == existing.Epoch && entry.BaseSHA == existing.BaseSHA {
+				continue
+			}
+		}
+		if regErr := ledger.Register(entry.RepoURL, entry.Branch, entry.BaseSHA, entry.Kind, entry.OwnerNode, entry.Epoch); regErr != nil {
+			continue
+		}
+		changed = true
+	}
+	if !changed {
+		return false
+	}
+	st.Ledger = ledger.Snapshot()
+	return true
 }
 
 type dispatchNodeAction struct {
@@ -3650,12 +3703,17 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 		return anchorErr
 	}
 
+	// The node fences branch registrations locally (slice 108b), so it needs the same protected
+	// source set the run ledger enforces. The set is read from the authoritative ledger snapshot.
+	protectedSources := slices.Clone(st.Ledger.ProtectedSources)
+
 	*out = append(*out, dispatchNodeAction{
 		canonAddr: rec.CanonicalAddress,
 		req: &node.StartOrResumeReq{
 			RunID:                 st.RunID,
 			NodeAddr:              rec.CanonicalAddress,
 			Namespace:             st.Namespace,
+			ProtectedSources:      protectedSources,
 			RunOverrides:          maps.Clone(st.RunOverrides),
 			RequiredEnvKeys:       envKeys,
 			SensitiveVarValues:    sensitiveVarValues,
@@ -3731,6 +3789,15 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			ErrorCode:    ErrCodeNotFound,
 			ErrorMessage: fmt.Sprintf("node %q not found", notice.NodeAddr),
 		}, nil
+	}
+	// Branch registrations travel with the node event snapshot (slice 108b). Merging them before the
+	// status reduction keeps the ledger consistent for every reduction branch below, and persisting
+	// immediately makes the merge survive an early return further down.
+	if mergeBranchEntriesIntoLedgerLocked(&st, notice.RegisteredBranches) {
+		if saveErr := a.saveStateLocked(ctx, st); saveErr != nil {
+			a.mu.Unlock()
+			return nil, saveErr
+		}
 	}
 	if notice.TrapAnswer == nil && isDuplicateAckedNodeEvent(rec, notice) {
 		guard := cloneFallbackAdvanceGuard(rec.FallbackAdvancing)
@@ -5211,11 +5278,21 @@ func (a *RunActor) DeleteRun(ctx context.Context, _ *DeleteRunReq) (*DeleteRunRe
 		return &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound}, nil
 	}
 
-	var toPause []string
-	var toCancel []cancelMergeAction
+	// Phase 1 (locked): classify the nodes whose locally registered branches have not necessarily
+	// reached this ledger yet, and build the cleanup inputs. No cross-actor RPC happens here.
+	var (
+		toPause     []string
+		toSyncState []string
+		toCancel    []cancelMergeAction
+	)
 	for canon, rec := range st.Nodes {
 		if rec.Kind == "worker" && isNodeSlotActive(rec.Status) {
 			toPause = append(toPause, canon)
+			continue
+		}
+		if rec.Kind == "worker" && !isNodeSlotActive(rec.Status) && rec.CurrentEpoch > 0 {
+			toSyncState = append(toSyncState, canon)
+			continue
 		}
 		if rec.Kind == "merge" && rec.RepoURL != "" && rec.TargetBranch != "" {
 			toCancel = append(toCancel, cancelMergeAction{
@@ -5229,6 +5306,8 @@ func (a *RunActor) DeleteRun(ctx context.Context, _ *DeleteRunReq) (*DeleteRunRe
 			})
 		}
 	}
+	sort.Strings(toPause)
+	sort.Strings(toSyncState)
 
 	if loaded != nil && loaded.Plan != nil {
 		if evalCtx, eErr := buildScopeEvalContext(&st, loaded.Plan, nil, ""); eErr == nil {
@@ -5244,11 +5323,6 @@ func (a *RunActor) DeleteRun(ctx context.Context, _ *DeleteRunReq) (*DeleteRunRe
 	for _, p := range st.EvaluatedPreserves {
 		preserves = append(preserves, p)
 	}
-	ledger, lErr := restoreLedger(st.Ledger)
-	var cleanupTargets []git.BranchTarget
-	if lErr == nil {
-		cleanupTargets = ledger.PlanCleanup(sources, preserves)
-	}
 	sourceAuthByRepo := buildSourceAuthMap(&st)
 	runID := st.RunID
 	ns := st.Namespace
@@ -5256,15 +5330,52 @@ func (a *RunActor) DeleteRun(ctx context.Context, _ *DeleteRunReq) (*DeleteRunRe
 	extractDir := st.BundleExtractDir
 	a.mu.Unlock()
 
-	for _, canon := range toPause {
-		_, _ = a.opts.NodeController.PauseNode(ctx, runID, canon, &node.PauseNodeReq{
-			Mode:   "immediate",
-			Reason: "delete_run",
-		})
+	// Phase 2 (unlocked): collect the branches the nodes registered locally but never delivered.
+	// Pausing a RUNNING node returns its snapshot directly; a finished node is read through
+	// GetNodeState. Both happen outside the lock so no node turn can deadlock on this run turn.
+	collected := make([]git.BranchEntry, 0)
+	if a.opts.NodeController != nil {
+		for _, canon := range toPause {
+			pResp, pauseErr := a.opts.NodeController.PauseNode(ctx, runID, canon, &node.PauseNodeReq{
+				Mode:   "immediate",
+				Reason: "delete_run",
+			})
+			if pauseErr == nil && pResp != nil {
+				collected = append(collected, pResp.RegisteredBranches...)
+			}
+		}
+		for _, canon := range toSyncState {
+			nsResp, nsErr := a.opts.NodeController.GetNodeState(ctx, runID, canon)
+			if nsErr == nil && nsResp != nil {
+				collected = append(collected, nsResp.RegisteredBranches...)
+			}
+		}
 	}
 	for _, cm := range toCancel {
 		_, _ = a.opts.MergeController.CancelByRun(ctx, cm.repoURL, cm.targetBranch, cm.req)
 	}
+
+	// Phase 3 (re-locked): fold the collected branches into the authoritative ledger BEFORE cleanup
+	// is planned, so no branch a node created can be orphaned by the deletion.
+	a.mu.Lock()
+	st, exists, err = a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		a.mu.Unlock()
+		return &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound}, nil
+	}
+	if mergeBranchEntriesIntoLedgerLocked(&st, collected) {
+		if saveErr := a.saveStateLocked(ctx, st); saveErr != nil {
+			a.mu.Unlock()
+			return nil, saveErr
+		}
+	}
+	status := st.Status
+	ledger, lErr := restoreLedger(st.Ledger)
+	var cleanupTargets []git.BranchTarget
+	if lErr == nil {
+		cleanupTargets = ledger.PlanCleanup(sources, preserves)
+	}
+	a.mu.Unlock()
 
 	var deletedBranches []git.BranchTarget
 	for _, target := range cleanupTargets {
@@ -5273,7 +5384,7 @@ func (a *RunActor) DeleteRun(ctx context.Context, _ *DeleteRunReq) (*DeleteRunRe
 		if err != nil {
 			return &DeleteRunResp{
 				Deleted:      false,
-				Status:       st.Status,
+				Status:       status,
 				ErrorCode:    ErrCodeConflict,
 				ErrorMessage: err.Error(),
 			}, nil
@@ -5281,7 +5392,7 @@ func (a *RunActor) DeleteRun(ctx context.Context, _ *DeleteRunReq) (*DeleteRunRe
 		if err := a.opts.GitAdapter.DeleteRemoteBranch(ctx, target.RepoURL, target.Branch, resolvedAuth); err != nil {
 			return &DeleteRunResp{
 				Deleted:      false,
-				Status:       st.Status,
+				Status:       status,
 				ErrorCode:    ErrCodeConflict,
 				ErrorMessage: fmt.Sprintf("delete remote branch %s: %v", target.Branch, err),
 			}, nil
