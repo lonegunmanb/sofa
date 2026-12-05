@@ -32,6 +32,7 @@ var (
 		BoundaryWorkerToActor,
 		BoundaryNodeToRun,
 		BoundaryMergeToRun,
+		BoundaryRegistryToOwner,
 	}
 	allAckVerdicts = [...]AckVerdict{
 		AckAccepted,
@@ -156,6 +157,21 @@ func buildOutboxTable() OutboxTable {
 		{BoundaryMergeToRun, OutboxSettled, AckDuplicateNoOp}:  outboxSettled(false),
 		{BoundaryMergeToRun, OutboxSettled, AckStaleOrDeleted}: outboxSettled(false),
 		{BoundaryMergeToRun, OutboxSettled, AckRetryableError}: outboxRetry(OutboxSettled),
+
+		{BoundaryRegistryToOwner, OutboxIdle, AckAccepted}:       outboxSettled(false),
+		{BoundaryRegistryToOwner, OutboxIdle, AckDuplicateNoOp}:  outboxSettled(false),
+		{BoundaryRegistryToOwner, OutboxIdle, AckStaleOrDeleted}: outboxSettled(false),
+		{BoundaryRegistryToOwner, OutboxIdle, AckRetryableError}: outboxRetry(OutboxIdle),
+
+		{BoundaryRegistryToOwner, OutboxPendingAck, AckAccepted}:       outboxSettled(false),
+		{BoundaryRegistryToOwner, OutboxPendingAck, AckDuplicateNoOp}:  outboxSettled(false),
+		{BoundaryRegistryToOwner, OutboxPendingAck, AckStaleOrDeleted}: outboxSettled(false),
+		{BoundaryRegistryToOwner, OutboxPendingAck, AckRetryableError}: outboxRetry(OutboxPendingAck),
+
+		{BoundaryRegistryToOwner, OutboxSettled, AckAccepted}:       outboxSettled(false),
+		{BoundaryRegistryToOwner, OutboxSettled, AckDuplicateNoOp}:  outboxSettled(false),
+		{BoundaryRegistryToOwner, OutboxSettled, AckStaleOrDeleted}: outboxSettled(false),
+		{BoundaryRegistryToOwner, OutboxSettled, AckRetryableError}: outboxRetry(OutboxSettled),
 	}
 }
 

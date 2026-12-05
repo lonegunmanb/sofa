@@ -2,7 +2,10 @@
 // handoffs. It has no transport, persistence, process, or runtime dependencies.
 package protocol
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 const (
 	// DefaultStepRPCTimeout bounds one cross-actor or cross-service call.
@@ -11,6 +14,16 @@ const (
 	DefaultRelayWakeDelay = 10 * time.Millisecond
 	// DefaultOutboxRetryPeriod is the periodic resend cadence while an item lacks a settling ack.
 	DefaultOutboxRetryPeriod = 5 * time.Second
+	// DefaultFastActorRPCTimeout bounds a fast non-blocking Actor intake, reducer, or
+	// AckOutbox turn.
+	DefaultFastActorRPCTimeout = 5 * time.Second
+	// DefaultRelayPublishTimeout bounds best-effort Dapr PubSub publish inside an Actor turn.
+	DefaultRelayPublishTimeout = 2 * time.Second
+
+	// TopicActorBus carries cross-actor OutboxEnvelope deliveries.
+	TopicActorBus = "sofa.actor.bus"
+	// TopicActorWake carries coalesced WakeEnvelope turns.
+	TopicActorWake = "sofa.actor.wake"
 )
 
 // HandoffBoundary identifies one of the system's cross-role delivery boundaries.
@@ -20,6 +33,9 @@ const (
 	BoundaryWorkerToActor HandoffBoundary = "WORKER_TO_ACTOR"
 	BoundaryNodeToRun     HandoffBoundary = "NODE_TO_RUN"
 	BoundaryMergeToRun    HandoffBoundary = "MERGE_TO_RUN"
+	// BoundaryRegistryToOwner carries ProcessRegistryActor loss notices to the
+	// NodeActor/MergeActor that owns the dead worker.
+	BoundaryRegistryToOwner HandoffBoundary = "REGISTRY_TO_OWNER"
 )
 
 // AckVerdict is the receiver's decision for one delivered item.
@@ -48,6 +64,42 @@ type OutboxDirective struct {
 	ReleaseWorkerLease bool
 	EnsureRetryTimer   bool
 	UnregisterTimer    bool
+}
+
+// OutboxEnvelope carries a self-contained, idempotent event from a sender actor's
+// durable outbox to a target actor without holding the sender's Dapr turn lock.
+type OutboxEnvelope struct {
+	MessageID       string          `json:"message_id"`
+	Boundary        HandoffBoundary `json:"boundary"`
+	SenderActorType string          `json:"sender_actor_type"`
+	SenderActorID   string          `json:"sender_actor_id"`
+	TargetActorType string          `json:"target_actor_type"`
+	TargetActorID   string          `json:"target_actor_id"`
+	TargetMethod    string          `json:"target_method"`
+	Payload         json.RawMessage `json:"payload"`
+	CreatedAt       time.Time       `json:"created_at"`
+}
+
+// AckOutboxReq settles a delivered OutboxEnvelope on the sender actor.
+type AckOutboxReq struct {
+	MessageID string     `json:"message_id"`
+	Verdict   AckVerdict `json:"verdict"`
+}
+
+// AckOutboxResp reports whether the sender cleared the item and whether its
+// outbox is now empty.
+type AckOutboxResp struct {
+	Cleared bool `json:"cleared"`
+	Empty   bool `json:"empty"`
+}
+
+// WakeEnvelope triggers an asynchronous execution turn on a target actor after
+// the caller has already released its own turn lock.
+type WakeEnvelope struct {
+	TargetActorType string `json:"target_actor_type"`
+	TargetActorID   string `json:"target_actor_id"`
+	TargetMethod    string `json:"target_method"`
+	Reason          string `json:"reason,omitempty"`
 }
 
 // MergeTrackState is the controlled lifecycle of one candidate at one merge/source epoch.
