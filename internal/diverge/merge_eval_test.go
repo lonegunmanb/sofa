@@ -1,0 +1,558 @@
+package diverge
+
+import (
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+func mergeWorkerForTest(t *testing.T, original, override string) ApplyHCLOverrideResult {
+	t.Helper()
+	return ApplyHCLOverride(ApplyHCLOverrideRequest{
+		NodeAddr:    "worker.implement",
+		Kind:        "worker",
+		ShortName:   "implement",
+		OriginalHCL: original,
+		Override:    override,
+		Mode:        OverrideModeMerge,
+		EvalCtx:     testEvalContext(t),
+	})
+}
+
+func TestApplyReplaceRoundTripsExportedHCL(t *testing.T) {
+	original := decodeWorkerForTest(t, validWorkerHCL)
+
+	exported := ExportNodeHCL(ExportNodeHCLRequest{
+		NodeAddr:     "worker.implement",
+		Kind:         "worker",
+		ShortName:    "implement",
+		OriginSource: validWorkerHCL,
+	})
+	require.Empty(t, exported.Diagnostics)
+
+	out := ApplyHCLOverride(ApplyHCLOverrideRequest{
+		NodeAddr:    "worker.implement",
+		Kind:        "worker",
+		ShortName:   "implement",
+		OriginalHCL: validWorkerHCL,
+		Override:    exported.HCL,
+		Mode:        OverrideModeReplace,
+		EvalCtx:     testEvalContext(t),
+	})
+	require.Empty(t, out.Diagnostics)
+	require.NotNil(t, out.Worker)
+	require.True(t, reflect.DeepEqual(original, out.Worker), "round trip config mismatch:\noriginal=%#v\nexported=%#v", original, out.Worker)
+}
+
+func TestApplyMergeMergesSingletonQCAttributes(t *testing.T) {
+	out := mergeWorkerForTest(t, validWorkerHCL, `
+qc {
+  criteria      = { correctness = "override" }
+  max_qc_rounds = 3
+}
+`)
+	require.Empty(t, out.Diagnostics)
+	require.NotNil(t, out.Worker)
+	require.NotNil(t, out.Worker.QC)
+	require.Equal(t, "override", out.Worker.QC.Criteria.GetAttr("correctness").AsString())
+	require.Equal(t, 3, out.Worker.QC.MaxQCRounds)
+	require.Len(t, out.Worker.QC.Gatekeepers, 1)
+	require.Equal(t, "test", out.Worker.QC.Gatekeepers[0].Name)
+	require.Equal(t, []string{"go", "test", "./..."}, out.Worker.QC.Gatekeepers[0].Command)
+	// Unspecified originals stay untouched.
+	require.Equal(t, []string{"tool_logs"}, out.Worker.ToolIDs)
+	require.Equal(t, []string{"bash"}, out.Worker.DisallowedTools)
+}
+
+func TestApplyMergeEvaluatesSelfExpressions(t *testing.T) {
+	out := mergeWorkerForTest(t, validWorkerHCL, `
+prompt    = "${self.prompt}\nFollow-up"
+tool_ids  = concat(self.tool_ids, ["extra"])
+qc {
+  criteria = merge(self.qc.criteria, { coverage = "90%" })
+}
+`)
+	require.Empty(t, out.Diagnostics)
+	require.NotNil(t, out.Worker)
+	require.Equal(t, "base prompt\nFollow-up", out.Worker.Prompt.AsString())
+	require.Equal(t, []string{"tool_logs", "extra"}, out.Worker.ToolIDs)
+	require.NotNil(t, out.Worker.QC)
+	criteria := out.Worker.QC.Criteria.AsValueMap()
+	require.Equal(t, "must pass", criteria["correctness"].AsString())
+	require.Equal(t, "90%", criteria["coverage"].AsString())
+	require.Equal(t, 2, out.Worker.QC.MaxQCRounds)
+	require.Len(t, out.Worker.QC.Gatekeepers, 1)
+
+	mutation := mergeWorkerForTest(t, validWorkerHCL, `self = { prompt = "hijacked" }`)
+	require.NotEmpty(t, mutation.Diagnostics)
+	require.Nil(t, mutation.Worker)
+	require.True(t, hasDiagnostic(mutation.Diagnostics, "self"), "diagnostics: %#v", mutation.Diagnostics)
+}
+
+func TestApplyReplaceNullClearsOptionalAttribute(t *testing.T) {
+	original := decodeWorkerForTest(t, validWorkerHCL)
+	require.Equal(t, []string{"bash"}, original.DisallowedTools)
+
+	override := strings.Replace(validWorkerHCL, `disallowed_tools = ["bash"]`, `disallowed_tools = null`, 1)
+	out := ApplyHCLOverride(ApplyHCLOverrideRequest{
+		NodeAddr:    "worker.implement",
+		Kind:        "worker",
+		ShortName:   "implement",
+		OriginalHCL: validWorkerHCL,
+		Override:    override,
+		Mode:        OverrideModeReplace,
+		EvalCtx:     testEvalContext(t),
+	})
+	require.Empty(t, out.Diagnostics)
+	require.NotNil(t, out.Worker)
+	require.Empty(t, out.Worker.DisallowedTools)
+
+	// Merge mode: attr = null removes the optional attribute as well.
+	merged := mergeWorkerForTest(t, validWorkerHCL, `disallowed_tools = null`)
+	require.Empty(t, merged.Diagnostics)
+	require.NotNil(t, merged.Worker)
+	require.Empty(t, merged.Worker.DisallowedTools)
+}
+
+func TestApplyOverrideRebindsArtifactPathsOnSandboxSwitch(t *testing.T) {
+	artifactWorker := func(sandbox string) string {
+		return `
+worker "implement" {
+  upstream      = source.repo
+  sandbox       = ` + sandbox + `
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  prompt        = "${artifact("summary").path}"
+  artifact "summary" {
+    type        = "file"
+    path        = "summary.md"
+    description = "summary artifact"
+  }
+}
+`
+	}
+
+	containerToHost := mergeWorkerForTest(t,
+		artifactWorker("sandbox.go_env"),
+		`sandbox = sandbox.host_env`,
+	)
+	require.Empty(t, containerToHost.Diagnostics)
+	require.NotNil(t, containerToHost.Worker)
+	require.Equal(t, ".sofa/artifacts/summary.md", containerToHost.Worker.Prompt.AsString())
+
+	hostToContainer := mergeWorkerForTest(t,
+		artifactWorker("sandbox.host_env"),
+		`sandbox = sandbox.go_env`,
+	)
+	require.Empty(t, hostToContainer.Diagnostics)
+	require.NotNil(t, hostToContainer.Worker)
+	require.Equal(t, "/.sofa/artifacts/summary.md", hostToContainer.Worker.Prompt.AsString())
+}
+
+func TestApplyOverrideGuardsReturnAccurateDiagnostics(t *testing.T) {
+	cases := []struct {
+		name      string
+		override  string
+		summary   string
+		line, col int
+	}{
+		{
+			name:     "upstream read only",
+			override: "upstream = source.repo\nupstream = source.repo\n",
+			summary:  "upstream",
+			line:     1,
+			col:      1,
+		},
+		{
+			name:     "depends_on read only",
+			override: "depends_on = []\n",
+			summary:  "depends_on",
+			line:     1,
+			col:      1,
+		},
+		{
+			name:     "for_each rejected",
+			override: "for_each = { a = \"b\" }\n",
+			summary:  "for_each",
+			line:     1,
+			col:      1,
+		},
+		{
+			name:     "terminate tool id locked",
+			override: "terminate_tool_id = \"tool_other\"\n",
+			summary:  "terminate_tool_id",
+			line:     1,
+			col:      1,
+		},
+		{
+			name:     "unknown self attribute",
+			override: "prompt = self.nope\n",
+			summary:  "self",
+			line:     1,
+			col:      10,
+		},
+	}
+	original := strings.Replace(validWorkerHCL, `disallowed_tools = ["bash"]`, `disallowed_tools = ["bash"]
+  terminate_tool_id = "tool_done"`, 1)
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out := mergeWorkerForTest(t, original, tc.override)
+			require.NotEmpty(t, out.Diagnostics)
+			diag := findDiagnostic(out.Diagnostics, tc.summary)
+			require.NotNil(t, diag, "no diagnostic matching %q in %#v", tc.summary, out.Diagnostics)
+			require.Equal(t, "worker.implement", diag.NodeAddr)
+			require.Equal(t, tc.line, diag.Line, "diagnostic: %#v", diag)
+			require.Equal(t, tc.col, diag.Column, "diagnostic: %#v", diag)
+		})
+	}
+
+	// multi-node override files keep the original coordinates
+	out := ApplyHCLOverride(ApplyHCLOverrideRequest{
+		NodeAddr:    "worker.implement",
+		Kind:        "worker",
+		ShortName:   "implement",
+		OriginalHCL: original,
+		Override: `worker "other" {
+  upstream = source.repo
+}
+worker "implement" {
+  depends_on = []
+}
+`,
+		Mode:    OverrideModeMerge,
+		EvalCtx: testEvalContext(t),
+	})
+	diag := findDiagnostic(out.Diagnostics, "depends_on")
+	require.NotNil(t, diag, "diagnostics: %#v", out.Diagnostics)
+	require.Equal(t, 5, diag.Line)
+	require.Equal(t, 3, diag.Column)
+}
+
+func TestApplyRepeatedBlocksReplaceAsGroup(t *testing.T) {
+	original := `
+worker "implement" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  tool_use "done" {
+    tool_id   = "tool_done"
+    terminate = true
+  }
+  tool_use "extra" {
+    tool_id = "tool_extra"
+  }
+}
+`
+	dropped := mergeWorkerForTest(t, original, `
+tool_use "extra" {
+  tool_id = "tool_extra"
+}
+`)
+	require.NotEmpty(t, dropped.Diagnostics)
+	require.True(t, hasDiagnostic(dropped.Diagnostics, "terminat"), "diagnostics: %#v", dropped.Diagnostics)
+
+	kept := mergeWorkerForTest(t, original, `
+tool_use "done" {
+  tool_id   = "tool_done"
+  terminate = true
+}
+tool_use "replacement" {
+  tool_id = "tool_replacement"
+}
+`)
+	require.Empty(t, kept.Diagnostics)
+	require.NotNil(t, kept.Worker)
+	require.Len(t, kept.Worker.ToolUses, 2)
+	require.Equal(t, "done", kept.Worker.ToolUses[0].Name)
+	require.Equal(t, "replacement", kept.Worker.ToolUses[1].Name)
+}
+
+func TestApplyOverrideLocksArtifactContracts(t *testing.T) {
+	override := strings.Replace(validWorkerHCL, `path        = "summary.md"`, `path        = "other.md"`, 1)
+	out := ApplyHCLOverride(ApplyHCLOverrideRequest{
+		NodeAddr:    "worker.implement",
+		Kind:        "worker",
+		ShortName:   "implement",
+		OriginalHCL: validWorkerHCL,
+		Override:    override,
+		Mode:        OverrideModeReplace,
+		EvalCtx:     testEvalContext(t),
+	})
+	require.NotEmpty(t, out.Diagnostics)
+	require.Nil(t, out.Worker)
+	diag := findDiagnostic(out.Diagnostics, "artifact contract")
+	require.NotNil(t, diag, "diagnostics: %#v", out.Diagnostics)
+	line, col := lineColumnOf(t, override, `path        = "other.md"`)
+	require.Equal(t, "worker.implement", diag.NodeAddr)
+	require.Equal(t, line, diag.Line, "diagnostic must point at the offending path attribute: %#v", diag)
+	require.Equal(t, col, diag.Column, "diagnostic must point at the offending path attribute: %#v", diag)
+
+	// artifact dropped entirely: there is no offending token, so the diagnostic is anchored on
+	// the submitted override block header and says so.
+	deleted := strings.Replace(validWorkerHCL, `  artifact "summary" {
+    type        = "file"
+    path        = "summary.md"
+    description = "summary artifact"
+  }
+`, "", 1)
+	require.NotEqual(t, validWorkerHCL, deleted)
+	removed := ApplyHCLOverride(ApplyHCLOverrideRequest{
+		NodeAddr:    "worker.implement",
+		Kind:        "worker",
+		ShortName:   "implement",
+		OriginalHCL: validWorkerHCL,
+		Override:    deleted,
+		Mode:        OverrideModeReplace,
+		EvalCtx:     testEvalContext(t),
+	})
+	require.NotEmpty(t, removed.Diagnostics)
+	diag = findDiagnostic(removed.Diagnostics, "artifact contract")
+	require.NotNil(t, diag, "diagnostics: %#v", removed.Diagnostics)
+	headerLine, headerCol := lineColumnOf(t, deleted, `worker "implement" {`)
+	require.Equal(t, headerLine, diag.Line)
+	require.Equal(t, headerCol, diag.Column)
+	require.Contains(t, strings.ToLower(diag.Detail), "override block header")
+}
+
+func TestApplyOverrideLocksImportArtifactContract(t *testing.T) {
+	original := strings.Replace(validWorkerHCL, `  qc {`, `  import_artifact "spec" {
+    desc    = "upstream spec"
+    path    = "spec.md"
+    sources = []
+  }
+  qc {`, 1)
+	override := strings.Replace(validWorkerHCL, `  qc {`, `  import_artifact "spec" {
+    desc    = "upstream spec"
+    path    = "moved/spec.md"
+    sources = []
+  }
+  qc {`, 1)
+	out := ApplyHCLOverride(ApplyHCLOverrideRequest{
+		NodeAddr:    "worker.implement",
+		Kind:        "worker",
+		ShortName:   "implement",
+		OriginalHCL: original,
+		Override:    override,
+		Mode:        OverrideModeReplace,
+		EvalCtx:     testEvalContext(t),
+	})
+	require.NotEmpty(t, out.Diagnostics)
+	diag := findDiagnostic(out.Diagnostics, "import_artifact")
+	require.NotNil(t, diag, "diagnostics: %#v", out.Diagnostics)
+	line, col := lineColumnOf(t, override, `path    = "moved/spec.md"`)
+	require.Equal(t, line, diag.Line, "diagnostic: %#v", diag)
+	require.Equal(t, col, diag.Column, "diagnostic: %#v", diag)
+}
+
+func TestApplyOverrideAnchorsDroppedTerminatingTool(t *testing.T) {
+	original := `
+worker "implement" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  tool_use "done" {
+    tool_id   = "tool_done"
+    terminate = true
+  }
+}
+`
+	bare := `tool_use "extra" {
+  tool_id = "tool_extra"
+}
+`
+	out := mergeWorkerForTest(t, original, bare)
+	require.NotEmpty(t, out.Diagnostics)
+	diag := findDiagnostic(out.Diagnostics, "terminating tool_use")
+	require.NotNil(t, diag, "diagnostics: %#v", out.Diagnostics)
+	require.Equal(t, "worker.implement", diag.NodeAddr)
+	line, col := lineColumnOf(t, bare, `tool_use "extra" {`)
+	require.Equal(t, line, diag.Line, "diagnostic: %#v", diag)
+	require.Equal(t, col, diag.Column, "diagnostic: %#v", diag)
+	require.Contains(t, strings.ToLower(diag.Detail), "tool_use")
+}
+
+func TestApplyOverrideRejectsAddedArtifact(t *testing.T) {
+	added := `artifact "extra" {
+  type        = "file"
+  path        = "extra.md"
+  description = "extra artifact"
+}
+`
+	out := mergeWorkerForTest(t, validWorkerHCL, added)
+	require.NotEmpty(t, out.Diagnostics)
+	require.Nil(t, out.Worker)
+	diag := findDiagnostic(out.Diagnostics, "artifact contract")
+	require.NotNil(t, diag, "diagnostics: %#v", out.Diagnostics)
+	require.Equal(t, "worker.implement", diag.NodeAddr)
+	line, col := lineColumnOf(t, added, `artifact "extra" {`)
+	require.Equal(t, line, diag.Line, "diagnostic: %#v", diag)
+	require.Equal(t, col, diag.Column, "diagnostic: %#v", diag)
+	require.Contains(t, strings.ToLower(diag.Detail), "add")
+}
+
+func TestApplyOverrideRejectsAddedImportArtifact(t *testing.T) {
+	original := strings.Replace(validWorkerHCL, `  qc {`, `  import_artifact "spec" {
+    desc    = "upstream spec"
+    path    = "spec.md"
+    sources = []
+  }
+  qc {`, 1)
+	added := `import_artifact "extra" {
+  desc    = "extra"
+  path    = "extra.md"
+  sources = []
+}
+`
+	out := mergeWorkerForTest(t, original, added)
+	require.NotEmpty(t, out.Diagnostics)
+	diag := findDiagnostic(out.Diagnostics, "import_artifact contract")
+	require.NotNil(t, diag, "diagnostics: %#v", out.Diagnostics)
+	line, col := lineColumnOf(t, added, `import_artifact "extra" {`)
+	require.Equal(t, line, diag.Line, "diagnostic: %#v", diag)
+	require.Equal(t, col, diag.Column, "diagnostic: %#v", diag)
+	require.Contains(t, strings.ToLower(diag.Detail), "add")
+}
+
+func TestApplyOverrideRejectsIntroducedTerminatingTool(t *testing.T) {
+	original := `
+worker "implement" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+  tool_use "extra" {
+    tool_id = "tool_extra"
+  }
+}
+`
+	added := `tool_use "extra" {
+  tool_id = "tool_extra"
+}
+tool_use "done" {
+  tool_id   = "tool_done"
+  terminate = true
+}
+`
+	out := mergeWorkerForTest(t, original, added)
+	require.NotEmpty(t, out.Diagnostics)
+	require.Nil(t, out.Worker)
+	diag := findDiagnostic(out.Diagnostics, "introduce")
+	require.NotNil(t, diag, "diagnostics: %#v", out.Diagnostics)
+	require.Equal(t, "worker.implement", diag.NodeAddr)
+	line, col := lineColumnOf(t, added, `tool_use "done" {`)
+	require.Equal(t, line, diag.Line, "diagnostic: %#v", diag)
+	require.Equal(t, col, diag.Column, "diagnostic: %#v", diag)
+
+	// introducing the same identity is also rejected.
+	same := `tool_use "extra" {
+  tool_id   = "tool_extra"
+  terminate = true
+}
+`
+	out = mergeWorkerForTest(t, original, same)
+	require.NotEmpty(t, out.Diagnostics)
+	diag = findDiagnostic(out.Diagnostics, "introduce")
+	require.NotNil(t, diag, "diagnostics: %#v", out.Diagnostics)
+	line, col = lineColumnOf(t, same, `tool_use "extra" {`)
+	require.Equal(t, line, diag.Line, "diagnostic: %#v", diag)
+	require.Equal(t, col, diag.Column, "diagnostic: %#v", diag)
+}
+
+func TestApplyOverrideAllowsNonTerminatingToolGroup(t *testing.T) {
+	original := `
+worker "implement" {
+  upstream      = source.repo
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "sys"
+}
+`
+	out := mergeWorkerForTest(t, original, `
+tool_use "lookup" {
+  tool_id = "tool_lookup"
+}
+`)
+	require.Empty(t, out.Diagnostics)
+	require.NotNil(t, out.Worker)
+	require.Len(t, out.Worker.ToolUses, 1)
+	require.Equal(t, "lookup", out.Worker.ToolUses[0].Name)
+	require.False(t, out.Worker.ToolUses[0].Terminate)
+}
+
+func TestApplyOverrideRejectsUnknownKind(t *testing.T) {
+	out := ApplyHCLOverride(ApplyHCLOverrideRequest{
+		NodeAddr:  "worker.unknown",
+		Kind:      "serialized_worker",
+		ShortName: "unknown",
+		Override:  `model = "x"`,
+	})
+	require.NotEmpty(t, out.Diagnostics)
+	require.Nil(t, out.Worker)
+}
+
+func TestParseOverrideMode(t *testing.T) {
+	mode, err := ParseOverrideMode("")
+	require.NoError(t, err)
+	require.Equal(t, OverrideModeMerge, mode)
+
+	mode, err = ParseOverrideMode("replace")
+	require.NoError(t, err)
+	require.Equal(t, OverrideModeReplace, mode)
+
+	_, err = ParseOverrideMode("bogus")
+	require.Error(t, err)
+}
+
+func TestWrapInlineBodyIfNeeded(t *testing.T) {
+	wrapped, offset, diags := WrapInlineBodyIfNeeded("worker.implement", "worker", "implement", `model = "gpt-5"`)
+	require.Empty(t, diags)
+	require.Equal(t, 1, offset)
+	require.Contains(t, wrapped, `worker "implement"`)
+
+	unwrapped, offset, diags := WrapInlineBodyIfNeeded("worker.implement", "worker", "implement", validWorkerHCL)
+	require.Empty(t, diags)
+	require.Equal(t, 0, offset)
+	require.Equal(t, validWorkerHCL, unwrapped)
+}
+
+func hasDiagnostic(diags []Diagnostic, needle string) bool {
+	for _, diag := range diags {
+		combined := strings.ToLower(diag.Summary + " " + diag.Detail)
+		if strings.Contains(combined, strings.ToLower(needle)) {
+			return true
+		}
+	}
+	return false
+}
+
+func findDiagnostic(diags []Diagnostic, needle string) *Diagnostic {
+	for i := range diags {
+		combined := strings.ToLower(diags[i].Summary + " " + diags[i].Detail)
+		if strings.Contains(combined, strings.ToLower(needle)) {
+			return &diags[i]
+		}
+	}
+	return nil
+}
+
+// lineColumnOf returns the 1-based line and column of needle in source.
+func lineColumnOf(t *testing.T, source, needle string) (int, int) {
+	t.Helper()
+	for index, line := range strings.Split(source, "\n") {
+		if column := strings.Index(line, needle); column >= 0 {
+			return index + 1, column + 1
+		}
+	}
+	t.Fatalf("needle %q not found", needle)
+	return 0, 0
+}
