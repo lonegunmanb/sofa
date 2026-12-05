@@ -472,3 +472,149 @@ func TestHostEngineStopNodeContainerBlankIsANoOp(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "host engine cannot stop container")
 }
+
+// --- Slice 065: host-runtime GPU isolation ---------------------------------
+
+func nvidiaGPU(ids ...string) []sandboxspec.AllocatedDevice {
+	devices := make([]sandboxspec.AllocatedDevice, 0, len(ids))
+	for _, id := range ids {
+		devices = append(devices, sandboxspec.AllocatedDevice{Vendor: "nvidia", Type: "gpu", ID: id})
+	}
+	return devices
+}
+
+// TestHostDeviceEnvMatrix pins the Linux-only CUDA_VISIBLE_DEVICES derivation, including the
+// mandatory empty value that stops a CPU-only host node from seeing every card on the box.
+func TestHostDeviceEnvMatrix(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		devices []sandboxspec.AllocatedDevice
+		hostOS  string
+		want    map[string]string
+	}{
+		{name: "linux two nvidia", devices: nvidiaGPU("0", "1"), hostOS: "linux",
+			want: map[string]string{"CUDA_VISIBLE_DEVICES": "0,1"}},
+		{name: "linux one uuid", devices: nvidiaGPU("GPU-abc"), hostOS: "linux",
+			want: map[string]string{"CUDA_VISIBLE_DEVICES": "GPU-abc"}},
+		{name: "linux none", devices: nil, hostOS: "linux",
+			want: map[string]string{"CUDA_VISIBLE_DEVICES": ""}},
+		{name: "linux empty slice", devices: []sandboxspec.AllocatedDevice{}, hostOS: "linux",
+			want: map[string]string{"CUDA_VISIBLE_DEVICES": ""}},
+		{name: "linux apple only", devices: []sandboxspec.AllocatedDevice{{Vendor: "apple", Type: "gpu", ID: "0"}}, hostOS: "linux",
+			want: map[string]string{"CUDA_VISIBLE_DEVICES": ""}},
+		{name: "linux nvidia non-gpu type", devices: []sandboxspec.AllocatedDevice{{Vendor: "nvidia", Type: "mig", ID: "1"}}, hostOS: "linux",
+			want: map[string]string{"CUDA_VISIBLE_DEVICES": ""}},
+		{name: "darwin", devices: nvidiaGPU("0"), hostOS: "darwin", want: nil},
+		{name: "windows", devices: nvidiaGPU("0"), hostOS: "windows", want: nil},
+		{name: "darwin none", devices: nil, hostOS: "darwin", want: nil},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tc.want, runtime.HostDeviceEnv(tc.devices, tc.hostOS))
+		})
+	}
+}
+
+// TestHostDeviceEnvEmptyValueIsPresent proves the key is emitted with an empty value rather than
+// omitted: an unset CUDA_VISIBLE_DEVICES means "all devices" to the CUDA runtime.
+func TestHostDeviceEnvEmptyValueIsPresent(t *testing.T) {
+	t.Parallel()
+
+	env, found := runtime.HostDeviceEnv(nil, "linux")["CUDA_VISIBLE_DEVICES"]
+	assert.True(t, found, "the key must be present so CUDA sees zero devices")
+	assert.Equal(t, "", env)
+}
+
+// TestWithHostDeviceEnvReplacesInheritedValue proves the sanitized host env can never leak the
+// parent process's GPU set, and that unrelated entries are preserved verbatim.
+func TestWithHostDeviceEnvReplacesInheritedValue(t *testing.T) {
+	t.Parallel()
+
+	base := []string{"PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0,1,2,3", "HOME=/root"}
+	got := runtime.WithHostDeviceEnv(base, nvidiaGPU("2"), "linux")
+	assert.Equal(t, []string{"PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=2", "HOME=/root"}, got)
+	assert.Equal(t, 1, countEnvKey(got, "CUDA_VISIBLE_DEVICES"))
+}
+
+// TestWithHostDeviceEnvReplacesCaseInsensitively covers a lowercase inherited key, which must not
+// survive alongside the injected uppercase one.
+func TestWithHostDeviceEnvReplacesCaseInsensitively(t *testing.T) {
+	t.Parallel()
+
+	got := runtime.WithHostDeviceEnv([]string{"cuda_visible_devices=0,1,2,3"}, nil, "linux")
+	assert.Equal(t, 1, countEnvKey(got, "CUDA_VISIBLE_DEVICES"))
+	assert.Equal(t, []string{"CUDA_VISIBLE_DEVICES="}, got)
+}
+
+// TestWithHostDeviceEnvNonLinuxIsUnchanged proves macOS/Windows host runs keep their env.
+func TestWithHostDeviceEnvNonLinuxIsUnchanged(t *testing.T) {
+	t.Parallel()
+
+	base := []string{"PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0,1,2,3"}
+	for _, hostOS := range []string{"darwin", "windows"} {
+		assert.Equal(t, base, runtime.WithHostDeviceEnv(base, nvidiaGPU("0"), hostOS))
+	}
+}
+
+func countEnvKey(env []string, key string) int {
+	count := 0
+	for _, entry := range env {
+		if name, _, _ := strings.Cut(entry, "="); strings.EqualFold(name, key) {
+			count++
+		}
+	}
+	return count
+}
+
+// TestHostEngineGatekeeperChildSeesLeaseDeviceEnv pins AC2.7 at the command boundary: the child
+// process a host gatekeeper runs must observe exactly the leased devices, so an inherited
+// CUDA_VISIBLE_DEVICES from the worker process can never widen the gatekeeper's GPU view.
+func TestHostEngineGatekeeperChildSeesLeaseDeviceEnv(t *testing.T) {
+	t.Parallel()
+	requireHostShell(t)
+
+	tests := []struct {
+		name    string
+		devices []sandboxspec.AllocatedDevice
+		want    string
+	}{
+		{name: "allocated lease", devices: nvidiaGPU("0", "1"), want: "0,1"},
+		{name: "cpu only lease", devices: nil, want: ""},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			eng := hostTestEngine([]string{
+				"PATH=" + os.Getenv("PATH"),
+				"CUDA_VISIBLE_DEVICES=7,8,9",
+			})
+			ws := t.TempDir()
+			dump := filepath.Join(t.TempDir(), "gatekeeper-devices.txt")
+
+			failure, err := eng.RunGatekeepers(t.Context(), runtime.GatekeeperRunSpec{
+				Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
+				HostWorkspaceDir: ws,
+				HostOS:           "linux",
+				AllocatedDevices: tc.devices,
+			}, []workerspec.GatekeeperConfig{{
+				Name:           "dump-devices",
+				Command:        []string{"sh", "-c", `printf '%s' "$CUDA_VISIBLE_DEVICES" > ` + dump},
+				WorkingDir:     ".",
+				Timeout:        "20s",
+				ExpectExitCode: 0,
+			}})
+			require.NoError(t, err)
+			require.Nil(t, failure)
+
+			got, readErr := os.ReadFile(dump)
+			require.NoError(t, readErr)
+			assert.Equal(t, tc.want, string(got))
+		})
+	}
+}

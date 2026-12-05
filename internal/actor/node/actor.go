@@ -27,6 +27,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -2663,6 +2664,7 @@ func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *regist
 		SSHKeyRef: cloneStrPtr(spec.SSHKeyRef),
 	}
 	return daemon.StartNodeRequest{
+		AllocatedDevices:      resolveAllocatedDevices(spec, claim),
 		ProcessID:             claim.ProcessID,
 		LeaseID:               claim.LeaseID,
 		LeaseKey:              claim.LeaseKey,
@@ -2698,6 +2700,18 @@ func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *regist
 		WatchdogCheckInterval: spec.WatchdogCheckInterval,
 		PresignedGetURLs:      presignedGetURLs,
 	}
+}
+
+// resolveAllocatedDevices prefers the allocation granted with the slot claim (the live lease) and
+// falls back to the allocation stored on the dispatch spec, which is what a resume replays.
+func resolveAllocatedDevices(spec *DispatchSpec, claim *registry.ClaimSlotResp) []sandboxspec.AllocatedDevice {
+	if claim != nil && len(claim.AllocatedDevices) > 0 {
+		return slices.Clone(claim.AllocatedDevices)
+	}
+	if spec == nil {
+		return nil
+	}
+	return slices.Clone(spec.AllocatedDevices)
 }
 
 func buildDecisionCard(runID, nodeAddr string, epoch uint64, out runner.NodeOutcome, now time.Time) DecisionCard {
@@ -3584,6 +3598,7 @@ func cloneDispatchSpec(d *DispatchSpec) *DispatchSpec {
 	cp.Tools = maps.Clone(d.Tools)
 	cp.ToolEnvs = maps.Clone(d.ToolEnvs)
 	cp.Imports = slices.Clone(d.Imports)
+	cp.AllocatedDevices = slices.Clone(d.AllocatedDevices)
 	if d.TargetPlatform != nil {
 		p := *d.TargetPlatform
 		cp.TargetPlatform = &p

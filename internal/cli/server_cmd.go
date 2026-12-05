@@ -769,6 +769,16 @@ func (a *daprControlPlaneAdapter) ReleaseSlot(ctx context.Context, req *registry
 	return registry.NewClientStub(a.provider()).ReleaseSlot(ctx, req)
 }
 
+// ListProcesses exposes the live slot leases so a one-shot action, trap probe or merge can resolve
+// the allocation granted to the node execution it serves (slice 065). Optional on RegistryClient,
+// mandatory here: the daemon probes for it and would otherwise run every one-shot grantless.
+func (a *daprControlPlaneAdapter) ListProcesses(ctx context.Context, req *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
+	return daemon.ListSlotLeases(ctx, a.provider(), req)
+}
+
+// Compile-time guard: the adapter handed to the daemon must always serve the lease view.
+var _ daemon.LeaseLister = (*daprControlPlaneAdapter)(nil)
+
 func (a *daprControlPlaneAdapter) PublishEvent(ctx context.Context, pubsubName, topicName string, data any) error {
 	return a.provider().PublishEvent(ctx, pubsubName, topicName, data)
 }

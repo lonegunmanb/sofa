@@ -361,13 +361,16 @@ type DispatchSpec struct {
 	PlanSHA256     string                                  `json:"plan_sha256,omitempty"`
 	// SensitiveVarValues carries the unmarked raw values of sensitive input variables so the worker
 	// can scrub them from logs and metadata; it must never be forwarded into the container env.
-	SensitiveVarValues    []string                   `json:"sensitive_var_values,omitempty"`
-	BundlePath            string                     `json:"bundle_path,omitempty"`
-	TargetPlatform        *harnessinstaller.Platform `json:"target_platform,omitempty"`
-	MaxGatekeeperReworks  int                        `json:"max_gatekeeper_reworks,omitempty"`
-	MaxArtifactReworks    int                        `json:"max_artifact_reworks,omitempty"`
-	StallTimeout          time.Duration              `json:"stall_timeout,omitempty"`
-	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
+	SensitiveVarValues []string                   `json:"sensitive_var_values,omitempty"`
+	BundlePath         string                     `json:"bundle_path,omitempty"`
+	TargetPlatform     *harnessinstaller.Platform `json:"target_platform,omitempty"`
+	// AllocatedDevices carries the accelerator devices leased to this node execution; it is cloned
+	// into every worker dispatch and never used to derive scheduler resource limits (slice 065).
+	AllocatedDevices      []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
+	MaxGatekeeperReworks  int                           `json:"max_gatekeeper_reworks,omitempty"`
+	MaxArtifactReworks    int                           `json:"max_artifact_reworks,omitempty"`
+	StallTimeout          time.Duration                 `json:"stall_timeout,omitempty"`
+	WatchdogCheckInterval time.Duration                 `json:"watchdog_check_interval,omitempty"`
 }
 
 // StartOrResumeReq dispatches or resumes a NodeActor execution.

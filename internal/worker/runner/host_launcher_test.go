@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	goruntime "runtime"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -357,4 +359,107 @@ func TestContainerSessionLauncherExecsIntoSharedNodeContainer(t *testing.T) {
 	assert.Same(t, stderrBuf, observedOpts.SyncStderr)
 	assert.Same(t, logger, observedOpts.Logger)
 	assert.Equal(t, 5*time.Second, observedOpts.StartTimeout)
+}
+
+// TestHostSessionLauncherIsolatesCUDADevices pins slice 065's host-runtime GPU isolation: the
+// plugin subprocess env handed to the host opener carries exactly one CUDA_VISIBLE_DEVICES entry
+// derived from the lease, and an empty value when the lease has no NVIDIA GPU.
+func TestHostSessionLauncherIsolatesCUDADevices(t *testing.T) {
+	pluginDir := t.TempDir()
+	const harnessName = "gpuhelper"
+	exeName := "sofa-harness-" + harnessName
+	if goruntime.GOOS == "windows" {
+		exeName += ".exe"
+	}
+	pluginSubDir := filepath.Join(pluginDir, "sofa-harness-"+harnessName)
+	require.NoError(t, os.MkdirAll(pluginSubDir, 0o700))
+	copyTestExecutable(t, filepath.Join(pluginSubDir, exeName))
+
+	tests := []struct {
+		name        string
+		devices     []sandboxspec.AllocatedDevice
+		wantVisible string
+	}{
+		{
+			name:        "allocated gpu",
+			devices:     []sandboxspec.AllocatedDevice{{Vendor: "nvidia", Type: "gpu", ID: "2"}},
+			wantVisible: "2",
+		},
+		{
+			name:        "two allocated gpus",
+			devices:     []sandboxspec.AllocatedDevice{{Vendor: "nvidia", Type: "gpu", ID: "0"}, {Vendor: "nvidia", Type: "gpu", ID: "1"}},
+			wantVisible: "0,1",
+		},
+		{
+			name:        "no allocation",
+			devices:     nil,
+			wantVisible: "",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var observedEnv []string
+			calls := 0
+			prev := newHostSubprocessOpener
+			newHostSubprocessOpener = func(_ string, _ string, baseEnv []string, _ harnessruntime.OpenerOptions) (*harnessruntime.GRPCClientOpener, error) {
+				calls++
+				observedEnv = baseEnv
+				return nil, errors.New("host opener seam: stop before starting the plugin")
+			}
+			t.Cleanup(func() { newHostSubprocessOpener = prev })
+
+			inherited := []string{"PATH=/usr/bin", "CUDA_VISIBLE_DEVICES=0,1,2,3", "HOME=/root"}
+			launcher := &HostSessionLauncher{
+				BaseEnv:      func() []string { return slices.Clone(inherited) },
+				StartTimeout: 5 * time.Second,
+			}
+			handle, err := launcher.Launch(context.Background(), SessionLaunchRequest{
+				Phase:   "work",
+				Harness: harnessspec.HarnessConfig{Name: harnessName},
+				MountLayout: sandboxruntime.SessionMountLayout{
+					HostWorkspaceDir: t.TempDir(),
+					AllocatedDevices: tc.devices,
+				},
+				ResolveOpts: harnessinstaller.ResolveOptions{
+					PluginDir:   pluginDir,
+					UserHomeDir: t.TempDir(),
+					WorkingDir:  t.TempDir(),
+				},
+			})
+			assert.Nil(t, handle)
+			require.Error(t, err, "the seam aborts the launch")
+			require.Equal(t, 1, calls, "the launcher must reach the host opener exactly once")
+
+			if goruntime.GOOS != "linux" {
+				assert.Equal(t, inherited, observedEnv, "non-Linux hosts keep their environment untouched")
+				return
+			}
+			assert.Equal(t, 1, countHostEnvKey(observedEnv, "CUDA_VISIBLE_DEVICES"),
+				"the inherited value must be replaced, never duplicated")
+			assert.Equal(t, tc.wantVisible, hostEnvValue(observedEnv, "CUDA_VISIBLE_DEVICES"))
+			assert.Equal(t, "/usr/bin", hostEnvValue(observedEnv, "PATH"), "unrelated env entries must survive")
+			assert.Equal(t, "/root", hostEnvValue(observedEnv, "HOME"))
+		})
+	}
+}
+
+func countHostEnvKey(env []string, key string) int {
+	count := 0
+	for _, entry := range env {
+		if name, _, _ := strings.Cut(entry, "="); strings.EqualFold(name, key) {
+			count++
+		}
+	}
+	return count
+}
+
+func hostEnvValue(env []string, key string) string {
+	for _, entry := range env {
+		name, value, _ := strings.Cut(entry, "=")
+		if strings.EqualFold(name, key) {
+			return value
+		}
+	}
+	return ""
 }

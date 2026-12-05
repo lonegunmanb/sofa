@@ -1337,6 +1337,7 @@ func buildRunMergeCandidateRequest(actorID string, t CandidateTicket, claim *reg
 		SecretKeys:       slices.Clone(secretKeys),
 		Sandbox:          t.Sandbox,
 		Gatekeepers:      cloneGatekeepers(t.Gatekeepers),
+		AllocatedDevices: slices.Clone(claim.AllocatedDevices),
 		PlanBlobKey:      t.PlanBlobKey,
 		PlanSHA256:       t.PlanSHA256,
 		BundlePath:       t.BundlePath,

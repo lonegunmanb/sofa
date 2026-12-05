@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 )
 
@@ -68,6 +69,9 @@ type SlotLease struct {
 	OwnerActorType string    `json:"owner_actor_type"`
 	OwnerActorID   string    `json:"owner_actor_id"`
 	AcquiredAt     time.Time `json:"acquired_at"`
+	// AllocatedDevices carries the accelerator devices granted with this lease so the worker can
+	// isolate them per node (slice 065). Empty means "no accelerator allocation", never "all".
+	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
 }
 
 // WorkerDeadNotification is sent to each affected lease owner's OnWorkerDead Actor method.
@@ -156,6 +160,9 @@ type ClaimSlotResp struct {
 	ProcessID string `json:"process_id,omitempty"`
 	AppID     string `json:"app_id,omitempty"`
 	Reason    string `json:"reason,omitempty"`
+	// AllocatedDevices reports the accelerator devices reserved for this claim; absent in
+	// pre-065 control planes and in clusters without device scheduling.
+	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
 }
 
 // ReleaseSlotReq idempotently releases a previously claimed slot by LeaseID or LeaseKey.

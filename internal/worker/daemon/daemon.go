@@ -195,6 +195,9 @@ type StartNodeRequest struct {
 	// PresignedGetURLs maps blob keys to short-lived read URLs minted by the node actor
 	// when its blob store supports presigning; workers consume them in slice 070.
 	PresignedGetURLs map[string]string `json:"presigned_get_urls,omitempty"`
+	// AllocatedDevices carries the accelerator devices leased to this execution. It only drives
+	// per-device CDI flags and host-level CUDA_VISIBLE_DEVICES isolation (slice 065).
+	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
 }
 
 // StartNodeResponse acknowledges asynchronous acceptance of a node task.
@@ -249,10 +252,13 @@ type RunMergeCandidateRequest struct {
 	SecretKeys  []string                      `json:"secret_keys,omitempty"`
 	Sandbox     sandboxspec.SandboxConfig     `json:"sandbox"`
 	Gatekeepers []workerspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
-	PlanBlobKey string                        `json:"plan_blob_key,omitempty"`
-	PlanSHA256  string                        `json:"plan_sha256,omitempty"`
-	BundlePath  string                        `json:"bundle_path,omitempty"`
-	ImportsDir  string                        `json:"imports_dir,omitempty"`
+	// AllocatedDevices carries the accelerator devices leased for this merge execution so merge
+	// gatekeeper containers emit the same per-device CDI flags as the node container (slice 065).
+	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
+	PlanBlobKey      string                        `json:"plan_blob_key,omitempty"`
+	PlanSHA256       string                        `json:"plan_sha256,omitempty"`
+	BundlePath       string                        `json:"bundle_path,omitempty"`
+	ImportsDir       string                        `json:"imports_dir,omitempty"`
 	// PresignedGetURLs maps blob keys to short-lived read URLs minted by the merge actor
 	// when its blob store supports presigning; workers consume them in slice 070.
 	PresignedGetURLs map[string]string `json:"presigned_get_urls,omitempty"`
@@ -365,6 +371,9 @@ type Options struct {
 	ActionHostEngine *sandboxruntime.HostEngine
 	// ActionContainerRunner runs one ephemeral container per tool attempt.
 	ActionContainerRunner actionruntime.ContainerRunner
+	// ActionContainerRunnerFactory overrides how the per-action one-shot runner is created,
+	// receiving the accelerator devices leased for the action's node (slice 065).
+	ActionContainerRunnerFactory func(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner
 	// ActionLookupEnv resolves env refs and tool credentials locally.
 	ActionLookupEnv func(string) (string, bool)
 	// ActionGitHubAPIBase overrides the GitHub REST base URL (tests/enterprise).
@@ -980,29 +989,30 @@ func (d *WorkerDaemon) runNodeTask(
 		}
 
 		execReq := runner.NodeExecutionRequest{
-			RunID:          req.RunID,
-			NodeAddr:       req.NodeAddr,
-			Epoch:          req.Epoch,
-			RepoURL:        req.RepoURL,
-			BasedSource:    req.BasedSource,
-			BaseSHA:        req.BaseSHA,
-			Auth:           req.Auth,
-			Worker:         req.Worker,
-			SystemPrompt:   req.SystemPrompt,
-			Prompt:         req.Prompt,
-			QCPrompt:       req.QCPrompt,
-			Sandboxes:      req.Sandboxes,
-			Harnesses:      req.Harnesses,
-			ModelProviders: req.ModelProviders,
-			MCPServers:     req.MCPServers,
-			MCPResources:   req.MCPResources,
-			Tools:          req.Tools,
-			ToolEnvs:       req.ToolEnvs,
-			Imports:        req.Imports,
-			BundleDir:      bundleDir,
-			TempRoot:       strings.TrimSpace(d.opts.TempDir),
-			HostOS:         runtime.GOOS,
-			TargetPlatform: req.TargetPlatform,
+			RunID:            req.RunID,
+			NodeAddr:         req.NodeAddr,
+			Epoch:            req.Epoch,
+			RepoURL:          req.RepoURL,
+			BasedSource:      req.BasedSource,
+			BaseSHA:          req.BaseSHA,
+			Auth:             req.Auth,
+			Worker:           req.Worker,
+			SystemPrompt:     req.SystemPrompt,
+			Prompt:           req.Prompt,
+			QCPrompt:         req.QCPrompt,
+			Sandboxes:        req.Sandboxes,
+			Harnesses:        req.Harnesses,
+			ModelProviders:   req.ModelProviders,
+			MCPServers:       req.MCPServers,
+			MCPResources:     req.MCPResources,
+			Tools:            req.Tools,
+			ToolEnvs:         req.ToolEnvs,
+			Imports:          req.Imports,
+			AllocatedDevices: req.AllocatedDevices,
+			BundleDir:        bundleDir,
+			TempRoot:         strings.TrimSpace(d.opts.TempDir),
+			HostOS:           runtime.GOOS,
+			TargetPlatform:   req.TargetPlatform,
 			PluginResolveOpts: harnessinstaller.ResolveOptions{
 				PluginDir:          strings.TrimSpace(d.opts.PluginDir),
 				LockFile:           lockFile,
@@ -1226,23 +1236,24 @@ func (d *WorkerDaemon) runMergeTask(
 		}
 
 		mergeReq := runner.MergeCandidateRequest{
-			RunID:           req.RunID,
-			MergeNodeAddr:   req.MergeNodeAddr,
-			Epoch:           req.Epoch,
-			RepoURL:         req.RepoURL,
-			BasedSource:     req.BasedSource,
-			BaseSHA:         req.BaseSHA,
-			CandidateBranch: req.CandidateBranch,
-			Strategy:        string(git.NormalizeMergeStrategy(req.Strategy)),
-			Auth:            req.Auth,
-			Sandbox:         req.Sandbox,
-			Gatekeepers:     req.Gatekeepers,
-			GitAdapter:      gitAdapter,
-			SandboxEngine:   d.opts.SandboxEngine,
-			BundleDir:       bundleDir,
-			ImportsDir:      req.ImportsDir,
-			HostOS:          runtime.GOOS,
-			TempRoot:        strings.TrimSpace(d.opts.TempDir),
+			RunID:            req.RunID,
+			MergeNodeAddr:    req.MergeNodeAddr,
+			Epoch:            req.Epoch,
+			RepoURL:          req.RepoURL,
+			BasedSource:      req.BasedSource,
+			BaseSHA:          req.BaseSHA,
+			CandidateBranch:  req.CandidateBranch,
+			Strategy:         string(git.NormalizeMergeStrategy(req.Strategy)),
+			Auth:             req.Auth,
+			Sandbox:          req.Sandbox,
+			Gatekeepers:      req.Gatekeepers,
+			GitAdapter:       gitAdapter,
+			SandboxEngine:    d.opts.SandboxEngine,
+			BundleDir:        bundleDir,
+			ImportsDir:       req.ImportsDir,
+			HostOS:           runtime.GOOS,
+			TempRoot:         strings.TrimSpace(d.opts.TempDir),
+			AllocatedDevices: cloneAllocatedDevices(req.AllocatedDevices),
 		}
 
 		res, execErr = d.opts.MergeExecutor.ExecuteMergeCandidate(ctx, mergeReq)
@@ -1797,6 +1808,36 @@ func (c *stubRegistryClient) ReleaseSlot(ctx context.Context, req *registry.Rele
 	return c.stub.ReleaseSlot(ctx, req)
 }
 
+// ListProcesses exposes the live slot leases so a one-shot action, trap probe or merge can resolve
+// the allocation granted to the node execution it serves. It stays off RegistryClient on purpose:
+// the capability is optional, and keeping it out of the interface leaves existing fakes compatible
+// while every production adapter built by NewDaprRegistryClient satisfies it.
+func (c *stubRegistryClient) ListProcesses(ctx context.Context, req *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
+	if c.stub == nil || c.stub.ListProcesses == nil {
+		return nil, errors.New("daemon: registry client has no ListProcesses implementation")
+	}
+	return c.stub.ListProcesses(ctx, req)
+}
+
+// ListSlotLeases reads the live slot leases through client. It is the single implementation shared
+// by every production registry adapter so the fail-closed check cannot drift between them: a nil
+// client or a stub without ListProcesses returns an error instead of panicking or claiming an empty
+// lease table, which would silently disable one-shot device isolation.
+func ListSlotLeases(ctx context.Context, client daprclient.Client, req *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
+	if client == nil {
+		return nil, errors.New("daemon: dapr client unavailable for ListProcesses")
+	}
+	stub := registry.NewClientStub(client)
+	if stub.ListProcesses == nil {
+		return nil, errors.New("daemon: registry actor stub has no ListProcesses implementation")
+	}
+	return stub.ListProcesses(ctx, req)
+}
+
+// Compile-time guard: the adapter the CLI installs must always be able to serve the lease view, so
+// a signature drift cannot silently reintroduce a nil one-shot allocation.
+var _ LeaseLister = (*stubRegistryClient)(nil)
+
 type daprPubSubPublisher struct {
 	client daprclient.Client
 }
@@ -2314,6 +2355,9 @@ type ExecuteActionRequest struct {
 	Tool           plan.ToolSpec             `json:"tool,omitempty"`
 	SandboxAddress string                    `json:"sandbox_address,omitempty"`
 	Sandbox        sandboxspec.SandboxConfig `json:"sandbox,omitempty"`
+	// AllocatedDevices carries the accelerator devices leased for this action's node; when empty
+	// the daemon falls back to the allocation recorded at start_node for the same run/node.
+	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
 
 	// github_pr `into` credentials, keyed by source address (e.g. "source.repo").
 	SourceCredentials map[string]SourceCredential `json:"source_credentials,omitempty"`
@@ -2398,20 +2442,97 @@ func (d *WorkerDaemon) actionLookupEnv() func(string) (string, bool) {
 	return os.LookupEnv
 }
 
-// actionHostEngine always returns a concrete *sandboxruntime.HostEngine. Options.SandboxEngine
-// must never be used here: the tool handler only sanitizes BaseEnv for the concrete type.
-func (d *WorkerDaemon) actionHostEngine() *sandboxruntime.HostEngine {
+// actionHostEngine always returns a concrete *sandboxruntime.HostEngine carrying the accelerator
+// lease of the one-shot it serves. Options.SandboxEngine must never be used here: the tool handler
+// only sanitizes BaseEnv for the concrete type, and the host engine applies the lease overlay last
+// so host actions and trap probes cannot see unleased GPUs. The configured engine is cloned rather
+// than mutated because it is shared by concurrent handlers.
+func (d *WorkerDaemon) actionHostEngine(devices []sandboxspec.AllocatedDevice) *sandboxruntime.HostEngine {
 	if d.opts.ActionHostEngine != nil {
-		return d.opts.ActionHostEngine
+		return d.opts.ActionHostEngine.WithAllocatedDevices(devices)
 	}
-	return sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: d.opts.GitAdapter})
+	engine := sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: d.opts.GitAdapter})
+	return engine.WithAllocatedDevices(devices)
 }
 
-func (d *WorkerDaemon) actionContainerRunner() actionruntime.ContainerRunner {
+func (d *WorkerDaemon) actionContainerRunner(devices []sandboxspec.AllocatedDevice) actionruntime.ContainerRunner {
+	if d.opts.ActionContainerRunnerFactory != nil {
+		return d.opts.ActionContainerRunnerFactory(devices)
+	}
 	if d.opts.ActionContainerRunner != nil {
 		return d.opts.ActionContainerRunner
 	}
-	return NewOneShotContainerRunner()
+	return NewOneShotContainerRunner(devices)
+}
+
+// LeaseLister is the optional capability ProcessRegistryActor exposes for reading the live slot
+// leases. It is probed by type assertion so existing registry clients stay source-compatible.
+type LeaseLister interface {
+	ListProcesses(ctx context.Context, req *registry.ListProcessesReq) (*registry.ListProcessesResp, error)
+}
+
+// leaseKeyForNode mirrors the lease key a NodeActor claims so a one-shot can look up the exact
+// grant that governs the node execution it serves. The epoch fences the lease: a successor epoch
+// has a different key, so a released epoch can never lend its devices forward.
+func leaseKeyForNode(runID, nodeAddr string, epoch uint64) string {
+	return fmt.Sprintf("%s/%s/e%d", strings.TrimSpace(runID), strings.TrimSpace(nodeAddr), epoch)
+}
+
+func cloneAllocatedDevices(devices []sandboxspec.AllocatedDevice) []sandboxspec.AllocatedDevice {
+	if len(devices) == 0 {
+		return nil
+	}
+	return append([]sandboxspec.AllocatedDevice(nil), devices...)
+}
+
+// warnOneShotWithoutLeaseView reports a degradation that is safe but defeats device isolation:
+// the one-shot still runs, it simply runs without a leased allocation. Silence would make an
+// operator read "no --device flags" as "this execution leased no GPU".
+func (d *WorkerDaemon) warnOneShotWithoutLeaseView(runID, nodeAddr string, epoch uint64, reason string) {
+	if d.opts.Warnf == nil {
+		return
+	}
+	d.opts.Warnf("cannot read the live slot lease (%s); one-shot %s/%s (epoch %d) runs without a leased device allocation",
+		reason, runID, nodeAddr, epoch)
+}
+
+// resolveOneShotDevices returns the devices granted to the node execution a one-shot serves. An
+// explicit request allocation wins; otherwise the live lease held by the control plane is read, so
+// the answer is the control plane's authoritative grant and does not depend on which worker runs
+// the one-shot. An unknown or released lease, and a lease that granted nothing, both resolve to no
+// devices: a one-shot never inherits another node's or another epoch's allocation.
+func (d *WorkerDaemon) resolveOneShotDevices(ctx context.Context, runID, nodeAddr string, epoch uint64, explicit []sandboxspec.AllocatedDevice) []sandboxspec.AllocatedDevice {
+	if len(explicit) > 0 {
+		return cloneAllocatedDevices(explicit)
+	}
+	if d.opts.Registry == nil || strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" {
+		return nil
+	}
+	lister, ok := d.opts.Registry.(LeaseLister)
+	if !ok {
+		d.warnOneShotWithoutLeaseView(runID, nodeAddr, epoch, "registry client does not implement ListProcesses")
+		return nil
+	}
+	listCtx := ctx
+	if listCtx == nil {
+		listCtx = context.Background()
+	}
+	resp, err := lister.ListProcesses(listCtx, &registry.ListProcessesReq{})
+	if err != nil {
+		d.warnOneShotWithoutLeaseView(runID, nodeAddr, epoch, err.Error())
+		return nil
+	}
+	if resp == nil {
+		d.warnOneShotWithoutLeaseView(runID, nodeAddr, epoch, "registry returned no lease view")
+		return nil
+	}
+	key := leaseKeyForNode(runID, nodeAddr, epoch)
+	for _, lease := range resp.Leases {
+		if strings.TrimSpace(lease.LeaseKey) == key {
+			return cloneAllocatedDevices(lease.AllocatedDevices)
+		}
+	}
+	return nil
 }
 
 // ExecuteAction runs exactly one action step and returns its typed output. The request must
@@ -2505,8 +2626,8 @@ func (d *WorkerDaemon) ExecuteAction(ctx context.Context, req ExecuteActionReque
 				return sandboxspec.SandboxConfig{}, false
 			},
 			Compiler:     nil,
-			HostEngine:   d.actionHostEngine(),
-			Container:    d.actionContainerRunner(),
+			HostEngine:   d.actionHostEngine(d.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)),
+			Container:    d.actionContainerRunner(d.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)),
 			BundleDir:    req.BundleDir,
 			ImportsDir:   req.ImportsDir,
 			WorkspaceDir: req.WorkspaceDir,
@@ -2804,11 +2925,15 @@ type ActionContainerExecFunc func(ctx context.Context, runtimeBin string, args [
 // flags come from sandboxruntime.BuildRunArgs so the daemon never hand-rolls them.
 type OneShotContainerRunner struct {
 	Exec ActionContainerExecFunc
+	// AllocatedDevices is the lease granted to the node this one-shot container serves, so the
+	// ephemeral container gets exactly the same per-device CDI flags as the node container.
+	AllocatedDevices []sandboxspec.AllocatedDevice
 }
 
-// NewOneShotContainerRunner returns a runner backed by exec.CommandContext.
-func NewOneShotContainerRunner() *OneShotContainerRunner {
-	return &OneShotContainerRunner{}
+// NewOneShotContainerRunner returns a runner backed by exec.CommandContext for a node holding the
+// given device allocation.
+func NewOneShotContainerRunner(allocatedDevices []sandboxspec.AllocatedDevice) *OneShotContainerRunner {
+	return &OneShotContainerRunner{AllocatedDevices: append([]sandboxspec.AllocatedDevice(nil), allocatedDevices...)}
 }
 
 // RunOnce builds the ephemeral container args and executes them. A non-zero container exit
@@ -2848,6 +2973,7 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 		ImportsDir:       req.ImportsDir,
 		ToolsDir:         req.ToolsDir,
 		Env:              env,
+		AllocatedDevices: r.AllocatedDevices,
 	})
 	if err != nil {
 		return actionruntime.ContainerRunResult{}, fmt.Errorf("action tool container runner: build arguments: %w", err)
@@ -2924,9 +3050,12 @@ type PollTrapRequest struct {
 	Tool           plan.ToolSpec             `json:"tool,omitempty"`
 	SandboxAddress string                    `json:"sandbox_address,omitempty"`
 	Sandbox        sandboxspec.SandboxConfig `json:"sandbox,omitempty"`
-	SandboxRef     ActionWireValue           `json:"sandbox_ref"`
-	Input          ActionWireValue           `json:"input"`
-	EnvRefs        map[string]string         `json:"env_refs,omitempty"`
+	// AllocatedDevices carries the accelerator devices leased for this trap's node; when empty the
+	// daemon falls back to the allocation recorded at start_node for the same run/node.
+	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
+	SandboxRef       ActionWireValue               `json:"sandbox_ref"`
+	Input            ActionWireValue               `json:"input"`
+	EnvRefs          map[string]string             `json:"env_refs,omitempty"`
 
 	// `trap "github_pr"` binding.
 	Source         ActionWireValue `json:"source"`
@@ -3214,7 +3343,7 @@ func (d *WorkerDaemon) pollTrapOnce(ctx context.Context, req PollTrapRequest, re
 		config.PollInterval = &interval
 	}
 
-	runner, err := d.newProbeRunner(req)
+	runner, err := d.newProbeRunner(ctx, req)
 	if err != nil {
 		return PollTrapResponse{}, err
 	}
@@ -3282,7 +3411,7 @@ func (d *WorkerDaemon) pollTrapOnce(ctx context.Context, req PollTrapRequest, re
 // newProbeRunner builds the one-invocation probe adapter. It reuses the frozen
 // runtime.NewActionToolProbeRunner so tool compilation, staging, container execution, env
 // filtering and sandbox selection are never duplicated, and it never registers a worker slot.
-func (d *WorkerDaemon) newProbeRunner(req PollTrapRequest) (trapruntime.ProbeRunner, error) {
+func (d *WorkerDaemon) newProbeRunner(ctx context.Context, req PollTrapRequest) (trapruntime.ProbeRunner, error) {
 	return trapruntime.NewActionToolProbeRunner(trapruntime.ActionToolProbeRunnerOptions{
 		Tools: func(id string) (plan.ToolSpec, bool) {
 			if strings.TrimSpace(req.Tool.ID) != "" && strings.TrimSpace(id) == strings.TrimSpace(req.Tool.ID) {
@@ -3296,8 +3425,8 @@ func (d *WorkerDaemon) newProbeRunner(req PollTrapRequest) (trapruntime.ProbeRun
 			}
 			return sandboxspec.SandboxConfig{}, false
 		},
-		HostEngine:   d.actionHostEngine(),
-		Container:    d.actionContainerRunner(),
+		HostEngine:   d.actionHostEngine(d.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)),
+		Container:    d.actionContainerRunner(d.resolveOneShotDevices(ctx, req.RunID, req.HostNodeAddr, req.Epoch, req.AllocatedDevices)),
 		BundleDir:    req.BundleDir,
 		ImportsDir:   req.ImportsDir,
 		WorkspaceDir: req.WorkspaceDir,

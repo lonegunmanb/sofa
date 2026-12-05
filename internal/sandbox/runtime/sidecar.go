@@ -356,6 +356,23 @@ func BuildSidecarRunArgs(layout SessionMountLayout, sidecarName, sockVol, tmpVol
 		args = append(args, "-v", wm.FlagValue())
 	}
 
+	deviceArgs, err := deviceRunArgs(layout.AllocatedDevices)
+	if err != nil {
+		return nil, err
+	}
+	// --device is an allowlist only for a sidecar whose device view is otherwise empty. A
+	// privileged sidecar inherits the host device nodes wholesale, so the CDI selectors cannot
+	// restrict what the nested engine sees. Reject the unsupported combination instead of
+	// advertising an isolation boundary that does not exist (slice 065).
+	if nesting.Privileged && len(deviceArgs) > 0 {
+		return nil, fmt.Errorf(
+			"container nesting cannot isolate accelerator devices when sandbox.container_nesting.privileged is true: "+
+				"a privileged sidecar %q shares the host device namespace, so --device selectors for %d allocated device(s) "+
+				"would not constrain the nested engine; set privileged = false or remove the device lease",
+			sidecarName, len(deviceArgs)/2)
+	}
+	args = append(args, deviceArgs...)
+
 	var script, payload string
 	if runtimeName == nestedEngineDocker {
 		payload = mirror

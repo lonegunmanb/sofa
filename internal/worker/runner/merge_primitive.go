@@ -151,6 +151,7 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 			BundleDir:        req.BundleDir,
 			ImportsDir:       req.ImportsDir,
 			HostOS:           hostOS,
+			AllocatedDevices: req.AllocatedDevices,
 		}, req.Gatekeepers)
 		if gkErr != nil {
 			return MergeCandidateResult{}, fmt.Errorf("run merge gatekeepers: %w", gkErr)

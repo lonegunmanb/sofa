@@ -201,6 +201,10 @@ var newContainerOpener = harnessruntime.NewContainerOpener
 // Tests substitute it to observe the ExecRunnerSpec without starting a container runtime.
 var newExecContainerOpener = harnessruntime.NewExecContainerOpener
 
+// newHostSubprocessOpener is the host plugin opener factory. Tests substitute it to observe the
+// env the host launcher hands to the plugin subprocess without starting one.
+var newHostSubprocessOpener = harnessruntime.NewHostSubprocessOpener
+
 // sessionMountLayoutFor assembles the container mount layout for a launch request. The launcher owns
 // the derived fields (sandbox, harness dir, entrypoint, agent-session marker); everything else is
 // caller-supplied. NestingStorageVolume is forwarded so 043's sidecar path receives the
@@ -374,6 +378,10 @@ type NodeExecutionRequest struct {
 	// single long-lived container Work, Gatekeeper and QC exec into. It is nil for host-runtime
 	// sandboxes and must never be set by callers.
 	NodeContainer *NodeContainerTarget
+
+	// AllocatedDevices are the concrete devices the control plane leased to this execution. They are
+	// forwarded verbatim to the sandbox boundaries; empty keeps the unconstrained behaviour.
+	AllocatedDevices []sandboxspec.AllocatedDevice
 }
 
 // WorkerRunnerDeps injects external boundaries into WorkerRunner.
@@ -417,6 +425,9 @@ type MergeCandidateRequest struct {
 	ImportsDir    string
 	HostOS        string
 	TempRoot      string
+	// AllocatedDevices carries the accelerator devices leased for this merge execution so merge
+	// gatekeeper containers emit the same per-device CDI flags as the node container (slice 065).
+	AllocatedDevices []sandboxspec.AllocatedDevice
 }
 
 // MergeCandidateResult captures the deterministic result of ExecuteMergeCandidate.
