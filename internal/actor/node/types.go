@@ -341,6 +341,25 @@ type TrapAnswer struct {
 	AnsweredAt     time.Time `json:"answered_at,omitempty"`
 }
 
+// NodeOutboxMessageID returns the deterministic outbox identity of one node event, so an
+// acknowledgement can only ever clear the exact row it was emitted for. A trap answer is keyed by
+// card because several answers legitimately share one (epoch, status) pair; a plain status event is
+// keyed by its status.
+func NodeOutboxMessageID(ev NodeEventNotification) string {
+	if ev.TrapAnswer != nil {
+		return fmt.Sprintf("%s|%s|%d|TRAP|%s", ev.RunID, ev.NodeAddr, ev.Epoch, strings.TrimSpace(ev.TrapAnswer.CardID))
+	}
+	return fmt.Sprintf("%s|%s|%d|STATE|%s", ev.RunID, ev.NodeAddr, ev.Epoch, ev.Status)
+}
+
+// TryDispatchReq is the empty payload of the asynchronous dispatch wake.
+type TryDispatchReq struct{}
+
+// TryDispatchResp reports whether a dispatch wake found an eligible QUEUED_SLOT epoch.
+type TryDispatchResp struct {
+	Dispatched bool `json:"dispatched"`
+}
+
 // RaiseTrapDecisionReq asks the NodeActor to raise a `trap "human"` decision card and park in
 // WAITING_HUMAN without bumping the epoch, clearing the lease, or re-dispatching the worker.
 type RaiseTrapDecisionReq struct {

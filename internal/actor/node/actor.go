@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
@@ -179,6 +180,9 @@ type Options struct {
 	Clock             func() time.Time
 	SlotRetryInterval time.Duration
 	ReminderName      string
+	// RelayPublisher enables the asynchronous outbox/wake path (slice 108). It is the ONLY switch:
+	// leaving it nil keeps the synchronous legacy and Dapr reminder paths untouched.
+	RelayPublisher relay.Publisher
 }
 
 // NodeActor is the authoritative Dapr Actor state machine for a single static or dynamic_worker node.
@@ -196,6 +200,7 @@ type NodeActor struct {
 	clock             func() time.Time
 	slotRetryInterval time.Duration
 	reminderName      string
+	relayPublisher    relay.Publisher
 }
 
 // NewNodeActor constructs a NodeActor with defaults and optional test/Dapr boundary overrides.
@@ -224,6 +229,7 @@ func NewNodeActor(opts Options) *NodeActor {
 		clock:             clock,
 		slotRetryInterval: interval,
 		reminderName:      remName,
+		relayPublisher:    opts.RelayPublisher,
 	}
 	if opts.ClientProvider != nil {
 		if a.configResolver == nil {
@@ -321,7 +327,7 @@ func (a *NodeActor) flushPendingNodeEventAcks(ctx context.Context) {
 		}
 		changed := false
 		if directive.ClearOutboxItem {
-			changed = removePendingEventAck(&state, event.Epoch, event.Status)
+			changed = removePendingEventAckByID(&state, NodeOutboxMessageID(event))
 		}
 		if changed {
 			_ = a.saveStateLocked(ctx, state)
@@ -4132,17 +4138,47 @@ func isTerminalNodeEventStatus(status NodeStatus) bool {
 	}
 }
 
+// upsertPendingEventAck records one outbound node event in the durable outbox.
+//
+// A TrapAnswer is never merged into, deduplicated against, or dropped because of a plain status
+// event: trap answers are keyed by (epoch, CardID) because several answers legitimately share one
+// (epoch, RUNNING) identity, and losing one silently stalls the RunActor's `after` chain forever.
+// Plain status events keep the historical replace/merge rules among themselves only.
 func upsertPendingEventAck(state *persistedNodeState, event NodeEventNotification) {
 	event = cloneNodeEventNotification(event)
+
+	if event.TrapAnswer != nil {
+		cardID := strings.TrimSpace(event.TrapAnswer.CardID)
+		for i := range state.PendingEventAcks {
+			pending := &state.PendingEventAcks[i]
+			if pending.TrapAnswer == nil || pending.Epoch != event.Epoch {
+				continue
+			}
+			if strings.TrimSpace(pending.TrapAnswer.CardID) == cardID {
+				*pending = event
+				return
+			}
+		}
+		state.PendingEventAcks = append(state.PendingEventAcks, event)
+		return
+	}
+
 	for i := range state.PendingEventAcks {
-		pending := state.PendingEventAcks[i]
+		pending := &state.PendingEventAcks[i]
+		if pending.TrapAnswer != nil {
+			continue
+		}
 		if pending.Epoch == event.Epoch && pending.Status == event.Status {
-			state.PendingEventAcks[i] = event
+			*pending = event
 			return
 		}
 	}
 	if isIntermediateNodeEventStatus(event.Status) {
-		for i, pending := range state.PendingEventAcks {
+		for i := range state.PendingEventAcks {
+			pending := state.PendingEventAcks[i]
+			if pending.TrapAnswer != nil {
+				continue
+			}
 			if pending.Epoch == event.Epoch && isTerminalNodeEventStatus(pending.Status) {
 				return
 			}
@@ -4153,9 +4189,13 @@ func upsertPendingEventAck(state *persistedNodeState, event NodeEventNotificatio
 		}
 	}
 	if isTerminalNodeEventStatus(event.Status) {
-		out := make([]NodeEventNotification, 0, len(state.PendingEventAcks))
+		out := make([]NodeEventNotification, 0, len(state.PendingEventAcks)+1)
 		inserted := false
 		for _, pending := range state.PendingEventAcks {
+			if pending.TrapAnswer != nil {
+				out = append(out, pending)
+				continue
+			}
 			if pending.Epoch == event.Epoch && isIntermediateNodeEventStatus(pending.Status) {
 				if !inserted {
 					out = append(out, event)
@@ -4173,13 +4213,16 @@ func upsertPendingEventAck(state *persistedNodeState, event NodeEventNotificatio
 	state.PendingEventAcks = append(state.PendingEventAcks, event)
 }
 
+// prunePendingIntermediateEventsBelowEpoch drops superseded intermediate status events of an older
+// epoch. Trap answers are epoch-independent: a human answer from an older epoch still has to reach
+// the RunActor, so they are always kept.
 func prunePendingIntermediateEventsBelowEpoch(state *persistedNodeState, epoch uint64) {
 	if len(state.PendingEventAcks) == 0 {
 		return
 	}
 	out := state.PendingEventAcks[:0]
 	for _, event := range state.PendingEventAcks {
-		if event.Epoch < epoch && isIntermediateNodeEventStatus(event.Status) {
+		if event.TrapAnswer == nil && event.Epoch < epoch && isIntermediateNodeEventStatus(event.Status) {
 			continue
 		}
 		out = append(out, event)
@@ -4187,12 +4230,18 @@ func prunePendingIntermediateEventsBelowEpoch(state *persistedNodeState, epoch u
 	state.PendingEventAcks = out
 }
 
-func removePendingEventAck(state *persistedNodeState, epoch uint64, status NodeStatus) bool {
+// removePendingEventAckByID clears exactly the outbox row carrying msgID, so a duplicate or late
+// acknowledgement can never remove a different event that happens to share its epoch and status.
+func removePendingEventAckByID(state *persistedNodeState, msgID string) bool {
+	if msgID == "" {
+		return false
+	}
 	for i, event := range state.PendingEventAcks {
-		if event.Epoch == epoch && event.Status == status {
-			state.PendingEventAcks = append(state.PendingEventAcks[:i], state.PendingEventAcks[i+1:]...)
-			return true
+		if NodeOutboxMessageID(event) != msgID {
+			continue
 		}
+		state.PendingEventAcks = append(state.PendingEventAcks[:i], state.PendingEventAcks[i+1:]...)
+		return true
 	}
 	return false
 }

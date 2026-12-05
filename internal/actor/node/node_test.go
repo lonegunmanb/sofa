@@ -4126,3 +4126,95 @@ func TestReportNodeOutcomeSkipsWidgetUploadForRejectedReports(t *testing.T) {
 		assert.Empty(t, state.DecisionCards, "a stale-epoch report must not create a decision card")
 	})
 }
+
+// blockingNotifier keeps every node event durably pending by answering every delivery with a
+// retryable verdict, which is exactly the state the P0-2 trap-answer loss needs.
+func blockEventDelivery(rig *testRig, attempts int) {
+	rig.runNotify.mu.Lock()
+	defer rig.runNotify.mu.Unlock()
+	for range attempts {
+		rig.runNotify.eventErrs = append(rig.runNotify.eventErrs, errors.New("run actor unavailable"))
+	}
+}
+
+// TestNodeActor_TrapAnswerPreservedBehindUnackedSucceededInDirectMode guards the unconditional half
+// of slice 108: no plain status event may ever drop, overwrite, or prune a TrapAnswer, in every mode.
+func TestNodeActor_TrapAnswerPreservedBehindUnackedSucceededInDirectMode(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-node-trap-direct"
+	nodeAddr := "worker.trap.direct"
+	rig := newTestRig(t, runID, nodeAddr)
+	blockEventDelivery(rig, 8)
+
+	startResp, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	require.Equal(t, node.StatusRunning, startResp.Status)
+
+	outResp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID:    runID,
+		NodeAddr: nodeAddr,
+		Epoch:    startResp.Epoch,
+		LeaseID:  startResp.LeaseID,
+		Outcome:  runner.NodeOutcome{Status: runner.StatusSucceeded},
+	})
+	require.NoError(t, err)
+	require.True(t, outResp.Accepted)
+
+	committed := readCommittedNodeState(t, rig)
+	require.Len(t, committed.PendingEventAcks, 1)
+	require.Equal(t, node.StatusSucceeded, committed.PendingEventAcks[0].Status)
+
+	for _, cardID := range []string{"card-trap-a", "card-trap-b"} {
+		raiseResp, raiseErr := rig.actor.RaiseTrapDecision(ctx, &node.RaiseTrapDecisionReq{
+			RunID:       runID,
+			NodeAddr:    nodeAddr,
+			CardID:      cardID,
+			Prompt:      "release " + cardID,
+			TrapType:    "human",
+			TrapName:    "release_gate",
+			TrapOptions: []node.TrapOption{{ID: "approve", Label: "Approve"}},
+		})
+		require.NoError(t, raiseErr)
+		require.True(t, raiseResp.Accepted)
+
+		decResp, decErr := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+			CardID:         cardID,
+			SelectedOption: "approve",
+			AnswerText:     "approved " + cardID,
+		})
+		require.NoError(t, decErr)
+		require.True(t, decResp.Accepted)
+	}
+
+	committed = readCommittedNodeState(t, rig)
+	require.Len(t, committed.PendingEventAcks, 3,
+		"both trap answers must survive behind the unacked SUCCEEDED event")
+	assert.Equal(t, node.StatusSucceeded, committed.PendingEventAcks[0].Status)
+	require.NotNil(t, committed.PendingEventAcks[1].TrapAnswer)
+	require.NotNil(t, committed.PendingEventAcks[2].TrapAnswer)
+	assert.Equal(t, "card-trap-a", committed.PendingEventAcks[1].TrapAnswer.CardID)
+	assert.Equal(t, "card-trap-b", committed.PendingEventAcks[2].TrapAnswer.CardID)
+	assert.NotEqual(t, committed.PendingEventAcks[1].TrapAnswer.CardID,
+		committed.PendingEventAcks[2].TrapAnswer.CardID, "two answers must never collapse into one row")
+
+	// Clearing the injected failures drains the outbox in FIFO order: SUCCEEDED, then trap a, then
+	// trap b, each delivered exactly once.
+	rig.runNotify.mu.Lock()
+	rig.runNotify.eventErrs = nil
+	rig.runNotify.mu.Unlock()
+	rig.actor.ReminderCall(node.DefaultEventAckReminderName, nil, "", "")
+
+	committed = readCommittedNodeState(t, rig)
+	assert.Empty(t, committed.PendingEventAcks)
+
+	rig.runNotify.mu.Lock()
+	delivered := slices.Clone(rig.runNotify.events)
+	rig.runNotify.mu.Unlock()
+	require.GreaterOrEqual(t, len(delivered), 3)
+	tail := delivered[len(delivered)-3:]
+	assert.Equal(t, node.StatusSucceeded, tail[0].Status)
+	require.NotNil(t, tail[1].TrapAnswer)
+	require.NotNil(t, tail[2].TrapAnswer)
+	assert.Equal(t, "card-trap-a", tail[1].TrapAnswer.CardID)
+	assert.Equal(t, "card-trap-b", tail[2].TrapAnswer.CardID)
+}
