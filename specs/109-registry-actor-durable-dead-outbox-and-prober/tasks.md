@@ -1,0 +1,65 @@
+# Tasks: slice 109 — durable dead outbox + fenced out-of-turn probing
+
+**Feature**: `specs/109-registry-actor-durable-dead-outbox-and-prober/`
+
+Legend: `[x]` done. TDD order: every test task precedes its implementation task.
+
+## Phase 1 — Spec-first artifacts
+
+- [x] T001 Author `spec.md` (H1/H4/P1-4 problem, operator stories, acceptance, invariants INV-1..INV-5).
+- [x] T002 Author `plan.md` with Constitution Check (I–VI PASS) and the dual-mode matrix.
+- [x] T003 Author `research.md` (Dapr turn lock, `daprDeadNotifier`, `ReminderCall`, `saveState`, verdict table, fence rationale).
+- [x] T004 Author `data-model.md` (structs, deterministic MessageID, transitions, fence table, grace formula).
+- [x] T005 Author `contracts/registry-dead-outbox-and-prober.md` (envelope JSON, `AckOutbox`, fence rules, grace).
+- [x] T006 Author `quickstart.md` (focused RED/GREEN + full gates).
+- [x] T007 Author `tasks.md` (this file).
+
+## Phase 2 — RED: failing tests before production edits
+
+- [x] T008 Append `TestProcessRegistryActor_DeadWorkerOutboxSurvivesRestartAndSettlesViaAckOutbox` (relay publisher stub, restart on same `StateManager`, `AckOutbox` settle).
+- [x] T009 Append `TestProcessRegistryActor_ProbeNoncePreventsDoubleFailureOnOverlappingOrRetriedReport` (grace skip + retransmitted report fence).
+- [x] T010 Append `TestProcessRegistryActor_AsyncProbeDispatcherDoesNotBlockAllocateSlotAndHonorsFreshHeartbeat` (in-flight probe, `<5ms` claim, fresh heartbeat wins).
+- [x] T011 Run focused tests and record RED (compile failures for the new symbols).
+
+RED evidence (`go test ./internal/actor/registry/ -run 'TestProcessRegistryActor_(DeadWorkerOutboxSurvivesRestartAndSettlesViaAckOutbox|ProbeNoncePreventsDoubleFailureOnOverlappingOrRetriedReport|AsyncProbeDispatcherDoesNotBlockAllocateSlotAndHonorsFreshHeartbeat)' -count=1`):
+
+```
+internal/actor/registry/registry_test.go:1630:84: undefined: registry.PendingDeadNotice
+internal/actor/registry/registry_test.go:1639:30: undefined: registry.PendingDeadNotice
+internal/actor/registry/registry_test.go:1693:3: unknown field RelayPublisher in struct literal of type registry.Options
+internal/actor/registry/registry_test.go:1735:12: undefined: registry.PendingDeadMessageID
+internal/actor/registry/registry_test.go:1752:25: rebuilt.AckOutbox undefined (type *registry.ProcessRegistryActor has no field or method AckOutbox)
+internal/actor/registry/registry_test.go:1765:22: rebuilt.AckOutbox undefined (type *registry.ProcessRegistryActor has no field or method AckOutbox)
+internal/actor/registry/registry_test.go:1792:26: undefined: registry.ProbeTargetSnapshot
+internal/actor/registry/registry_test.go:1793:40: undefined: registry.ProbeTargetSnapshot
+internal/actor/registry/registry_test.go:1809:3: unknown field ProbeDispatcher in struct literal of type registry.Options
+internal/actor/registry/registry_test.go:1831:19: undefined: registry.ProbeResultItem
+internal/actor/registry/registry_test.go:1831:19: too many errors
+FAIL	github.com/lonegunmanb/sofa/internal/actor/registry [build failed]
+```
+
+## Phase 3 — Green: minimal implementation
+
+- [x] T012 `types.go`: add `ProcessRecord.ProbeNonce/ProbeDispatchedAt`, `PendingDeadNotice`, `ProbeTargetSnapshot`, `ProbeResultItem`, `ReportProbeResultsReq/Resp`, `PendingDeadMessageID`.
+- [x] T013 `actor.go`: add `persistedRegistryState.PendingDeadAcks` + `slices.Clone` in `clone()`.
+- [x] T014 `actor.go`: add `Options.RelayPublisher relay.Publisher`, `Options.ProbeDispatcher func([]ProbeTargetSnapshot)`, actor fields + nil-safe constructor wiring.
+- [x] T015 `actor.go`: `Heartbeat` accepted path bumps `ProbeNonce` and clears `ProbeDispatchedAt`.
+- [x] T016 `actor.go`: `ReminderCall` out-of-turn target collection with `probeInFlightGrace`, persisted nonce, fallback republish, non-blocking dispatch.
+- [x] T017 `actor.go`: `ReportProbeResults` with status/freshness/nonce fences, healthy restore, threshold DEAD + outbox append.
+- [x] T018 `actor.go`: `AckOutbox` using `protocol.LookupOutboxTransition`.
+- [x] T019 `actor.go`: `publishPendingDeadAcksAsync` head-only envelope publish.
+- [x] T020 `actor.go`: shared `applyProbeOutcomeLocked` + `appendPendingDeadAckLocked` helpers; legacy sync loop and `DeadNotifier` preserved.
+- [x] T021 Re-run focused tests → GREEN.
+
+## Phase 4 — Refactor & gates
+
+- [x] T022 `gofmt -l .` (empty).
+- [x] T023 `go vet ./...` (clean).
+- [x] T024 `go test ./internal/actor/registry/... ./internal/actor/relay/... ./internal/protocol/... -count=1`.
+- [x] T025 `go test ./... -count=1` (full Tier 1).
+- [x] T026 Confirm `internal/actor/node` and `internal/actor/run` untouched; no git commands run by the agent.
+
+## Gate evidence
+
+Focused GREEN, targeted suite and full suite evidence is recorded in the implementation summary
+(`/.sofa/artifacts/summary.md`).

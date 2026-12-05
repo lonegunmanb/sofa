@@ -12,6 +12,7 @@ import (
 
 	"github.com/dapr/go-sdk/actor"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -1584,4 +1585,377 @@ func TestClaimSlotRequireHostSandboxRejectsIdempotentLeaseOnWithdrawnCapability(
 	list, err := a.ListProcesses(ctx, &registry.ListProcessesReq{})
 	require.NoError(t, err)
 	require.Len(t, list.Leases, 1, "a denied reuse must not create a second lease")
+}
+
+// fakeRelayPublisher is a table-free relay.Publisher stub that records outbox envelopes.
+type fakeRelayPublisher struct {
+	mu     sync.Mutex
+	fail   bool
+	outbox []protocol.OutboxEnvelope
+	wakes  []protocol.WakeEnvelope
+}
+
+func (p *fakeRelayPublisher) PublishOutbox(_ context.Context, env protocol.OutboxEnvelope) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.fail {
+		return errors.New("relay: target unavailable")
+	}
+	p.outbox = append(p.outbox, env)
+	return nil
+}
+
+func (p *fakeRelayPublisher) PublishWake(_ context.Context, wake protocol.WakeEnvelope) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.wakes = append(p.wakes, wake)
+	return nil
+}
+
+func (p *fakeRelayPublisher) setFail(fail bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.fail = fail
+}
+
+func (p *fakeRelayPublisher) Envelopes() []protocol.OutboxEnvelope {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	out := make([]protocol.OutboxEnvelope, len(p.outbox))
+	copy(out, p.outbox)
+	return out
+}
+
+// readPersistedPendingDeadAcks decodes the durability-critical outbox straight from the state store.
+func readPersistedPendingDeadAcks(t *testing.T, sm *memoryStateManager) []registry.PendingDeadNotice {
+	t.Helper()
+	sm.mu.Lock()
+	raw, ok := sm.persisted["process_registry_v1"]
+	sm.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	var doc struct {
+		PendingDeadAcks []registry.PendingDeadNotice `json:"pending_dead_acks,omitempty"`
+	}
+	require.NoError(t, json.Unmarshal(raw, &doc))
+	return doc.PendingDeadAcks
+}
+
+func newRelayRegistryActor(
+	t *testing.T,
+	clock func() time.Time,
+	opts registry.Options,
+	sm *memoryStateManager,
+) *registry.ProcessRegistryActor {
+	t.Helper()
+	opts.Clock = clock
+	if opts.SuspectTimeout == 0 {
+		opts.SuspectTimeout = 15 * time.Second
+	}
+	if opts.ProbeInterval == 0 {
+		opts.ProbeInterval = 3 * time.Second
+	}
+	if opts.DeadThreshold == 0 {
+		opts.DeadThreshold = 3
+	}
+	a := registry.NewProcessRegistryActor(opts)
+	a.SetID(registry.GlobalActorID)
+	a.SetStateManager(sm)
+	return a
+}
+
+func TestProcessRegistryActor_DeadWorkerOutboxSurvivesRestartAndSettlesViaAckOutbox(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		now = now.Add(d)
+	}
+
+	publisher := &fakeRelayPublisher{fail: true}
+	prober := &fakeProber{}
+	notifier := &fakeDeadNotifier{}
+	sm := newMemoryStateManager()
+	opts := registry.Options{
+		Prober:         prober,
+		DeadNotifier:   notifier,
+		DeadThreshold:  1,
+		RelayPublisher: publisher,
+	}
+	a := newRelayRegistryActor(t, clock, opts, sm)
+
+	_, err := a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "p1",
+		AppID:          "sofa-worker-p1",
+		MaxConcurrency: 4,
+		Arch:           "linux/amd64",
+	})
+	require.NoError(t, err)
+
+	l1, err := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+		LeaseKey:       "run-1/worker.step1/e1",
+		OwnerActorType: "NodeActor",
+		OwnerActorID:   "run-1__step1",
+	})
+	require.NoError(t, err)
+	require.True(t, l1.Granted)
+	require.Equal(t, "p1", l1.ProcessID)
+
+	l2, err := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+		LeaseKey:       "run-1/merge.int/e1",
+		OwnerActorType: "MergeActor",
+		OwnerActorID:   "merge-hash-1",
+	})
+	require.NoError(t, err)
+	require.True(t, l2.Granted)
+	require.Equal(t, "p1", l2.ProcessID)
+
+	prober.setErr("p1", errors.New("connection refused"))
+	advance(16 * time.Second)
+	a.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+
+	require.Eventually(t, func() bool {
+		return len(readPersistedPendingDeadAcks(t, sm)) == 2
+	}, 2*time.Second, 10*time.Millisecond, "DEAD must atomically persist both lease notices")
+	assert.Empty(t, notifier.Calls(), "relay mode must not use the legacy fire-and-forget notifier")
+
+	releaseNotice := registry.WorkerDeadNotification{ProcessID: "p1", LeaseID: l1.LeaseID}
+	assert.Equal(t,
+		"dead|NodeActor|run-1__step1|p1|"+l1.LeaseID,
+		registry.PendingDeadMessageID("NodeActor", "run-1__step1", releaseNotice),
+	)
+
+	// The first delivery target was unavailable: rebuild the actor on the SAME StateManager and
+	// prove the notices are re-published from persisted state, not from memory.
+	publisher.setFail(false)
+	rebuilt := newRelayRegistryActor(t, clock, opts, sm)
+
+	seen := map[string]registry.WorkerDeadNotification{}
+	require.Eventually(t, func() bool {
+		rebuilt.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+		for _, env := range publisher.Envelopes() {
+			var notice registry.WorkerDeadNotification
+			if err := json.Unmarshal(env.Payload, &notice); err != nil {
+				continue
+			}
+			seen[env.MessageID] = notice
+			_, ackErr := rebuilt.AckOutbox(ctx, &protocol.AckOutboxReq{
+				MessageID: env.MessageID,
+				Verdict:   protocol.AckAccepted,
+			})
+			require.NoError(t, ackErr)
+		}
+		return len(readPersistedPendingDeadAcks(t, sm)) == 0
+	}, 3*time.Second, 20*time.Millisecond, "every persisted notice must be republished and settled")
+
+	require.Len(t, seen, 2)
+	assert.Equal(t, l1.LeaseID, seen[fmt.Sprintf("dead|NodeActor|run-1__step1|p1|%s", l1.LeaseID)].LeaseID)
+	assert.Equal(t, l2.LeaseID, seen[fmt.Sprintf("dead|MergeActor|merge-hash-1|p1|%s", l2.LeaseID)].LeaseID)
+
+	ack, err := rebuilt.AckOutbox(ctx, &protocol.AckOutboxReq{
+		MessageID: "dead|NodeActor|run-1__step1|p1|missing",
+		Verdict:   protocol.AckAccepted,
+	})
+	require.NoError(t, err)
+	assert.False(t, ack.Cleared)
+	assert.True(t, ack.Empty)
+}
+
+func TestProcessRegistryActor_ProbeNoncePreventsDoubleFailureOnOverlappingOrRetriedReport(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		now = now.Add(d)
+	}
+
+	var captureMu sync.Mutex
+	var captured []registry.ProbeTargetSnapshot
+	dispatcher := func(targets []registry.ProbeTargetSnapshot) {
+		captureMu.Lock()
+		defer captureMu.Unlock()
+		captured = append(captured, targets...)
+	}
+	capturedLen := func() int {
+		captureMu.Lock()
+		defer captureMu.Unlock()
+		return len(captured)
+	}
+
+	sm := newMemoryStateManager()
+	a := newRelayRegistryActor(t, clock, registry.Options{
+		Prober:          &fakeProber{},
+		DeadNotifier:    &fakeDeadNotifier{},
+		DeadThreshold:   2,
+		ProbeDispatcher: dispatcher,
+	}, sm)
+
+	_, err := a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "p1",
+		AppID:          "sofa-worker-p1",
+		MaxConcurrency: 4,
+	})
+	require.NoError(t, err)
+
+	advance(16 * time.Second)
+	a.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+	require.Equal(t, 1, capturedLen(), "first sweep must dispatch the SUSPECT worker")
+	captureMu.Lock()
+	target := captured[0]
+	captureMu.Unlock()
+	assert.Equal(t, uint64(1), target.ProbeNonce)
+
+	// A second sweep inside probeInFlightGrace MUST NOT dispatch the same in-flight worker.
+	a.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+	assert.Equal(t, 1, capturedLen(), "an in-flight probe must not be re-dispatched")
+
+	item := registry.ProbeResultItem{
+		ProcessID:           target.ProcessID,
+		ProbeNonce:          target.ProbeNonce,
+		SnapshotHeartbeated: target.SnapshotHeartbeated,
+		Healthy:             false,
+		ErrorMessage:        "connection refused",
+	}
+	first, err := a.ReportProbeResults(ctx, &registry.ReportProbeResultsReq{Results: []registry.ProbeResultItem{item}})
+	require.NoError(t, err)
+	assert.Equal(t, 0, first.DeadProcesses)
+
+	// Retransmitted identical report: the consumed nonce/in-flight marker must fence it.
+	second, err := a.ReportProbeResults(ctx, &registry.ReportProbeResultsReq{Results: []registry.ProbeResultItem{item}})
+	require.NoError(t, err)
+	assert.Equal(t, 0, second.DeadProcesses, "a retried report must never double-count a failure")
+
+	list, err := a.ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	require.Len(t, list.Processes, 1)
+	assert.Equal(t, registry.StatusSuspect, list.Processes[0].Status)
+	assert.Equal(t, 1, list.Processes[0].ConsecutiveFailures, "exactly one failure is counted")
+}
+
+func TestProcessRegistryActor_AsyncProbeDispatcherDoesNotBlockAllocateSlotAndHonorsFreshHeartbeat(t *testing.T) {
+	ctx := context.Background()
+
+	var clockMu sync.Mutex
+	now := time.Date(2026, 12, 5, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		clockMu.Lock()
+		defer clockMu.Unlock()
+		now = now.Add(d)
+	}
+
+	captured := make(chan []registry.ProbeTargetSnapshot, 1)
+	blocked := make(chan struct{})
+	dispatcher := func(targets []registry.ProbeTargetSnapshot) {
+		captured <- targets
+		<-blocked
+	}
+
+	sm := newMemoryStateManager()
+	a := newRelayRegistryActor(t, clock, registry.Options{
+		Prober:          &fakeProber{},
+		DeadNotifier:    &fakeDeadNotifier{},
+		DeadThreshold:   3,
+		ProbeDispatcher: dispatcher,
+	}, sm)
+
+	_, err := a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "p1",
+		AppID:          "sofa-worker-p1",
+		MaxConcurrency: 4,
+	})
+	require.NoError(t, err)
+
+	advance(16 * time.Second)
+	reminderDone := make(chan struct{})
+	go func() {
+		a.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+		close(reminderDone)
+	}()
+
+	var targets []registry.ProbeTargetSnapshot
+	select {
+	case targets = <-captured:
+	case <-time.After(2 * time.Second):
+		t.Fatal("dispatcher was never invoked")
+	}
+	require.Len(t, targets, 1)
+
+	// Register a healthy peer AFTER the sweep so allocation has a valid candidate.
+	_, err = a.RegisterProcess(ctx, &registry.RegisterProcessReq{
+		ProcessID:      "p2",
+		AppID:          "sofa-worker-p2",
+		MaxConcurrency: 4,
+	})
+	require.NoError(t, err)
+
+	// While the network probe is still in flight, slot allocation must not wait on it.
+	start := time.Now()
+	claim, err := a.ClaimSlot(ctx, &registry.ClaimSlotReq{
+		LeaseKey:       "run-2/worker.fast/e1",
+		OwnerActorType: "NodeActor",
+		OwnerActorID:   "run-2__fast",
+	})
+	elapsed := time.Since(start)
+	require.NoError(t, err)
+	require.True(t, claim.Granted)
+	assert.Equal(t, "p2", claim.ProcessID)
+	assert.Less(t, elapsed, 5*time.Millisecond, "ClaimSlot must not block on an in-flight probe")
+
+	// A fresh heartbeat during the probe invalidates it.
+	hb, err := a.Heartbeat(ctx, &registry.HeartbeatReq{ProcessID: "p1"})
+	require.NoError(t, err)
+	assert.Equal(t, registry.StatusHealthy, hb.Status)
+
+	late, err := a.ReportProbeResults(ctx, &registry.ReportProbeResultsReq{
+		Results: []registry.ProbeResultItem{{
+			ProcessID:           "p1",
+			ProbeNonce:          targets[0].ProbeNonce,
+			SnapshotHeartbeated: targets[0].SnapshotHeartbeated,
+			Healthy:             false,
+			ErrorMessage:        "late ping timeout",
+		}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 0, late.DeadProcesses, "a stale failing report must be fenced by the fresh heartbeat")
+
+	close(blocked)
+	select {
+	case <-reminderDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ReminderCall did not return after the dispatcher was released")
+	}
+
+	list, err := a.ListProcesses(ctx, &registry.ListProcessesReq{})
+	require.NoError(t, err)
+	byID := map[string]registry.ProcessRecord{}
+	for _, p := range list.Processes {
+		byID[p.ProcessID] = p
+	}
+	assert.Equal(t, registry.StatusHealthy, byID["p1"].Status)
+	assert.Equal(t, 0, byID["p1"].ConsecutiveFailures)
+	assert.NotEqual(t, uint64(0), byID["p1"].ProbeNonce)
 }

@@ -91,6 +91,12 @@ type ProcessRecord struct {
 	LastHeartbeatAt        time.Time                     `json:"last_heartbeat_at"`
 	ConsecutiveFailures    int                           `json:"consecutive_failures"`
 	LastProbeError         string                        `json:"last_probe_error,omitempty"`
+	// ProbeNonce is the monotonic one-shot generation of the currently dispatched probe. It is
+	// bumped on every dispatch and on every accepted heartbeat, so an overlapping or retried
+	// probe report can never double-count a failure.
+	ProbeNonce uint64 `json:"probe_nonce,omitempty"`
+	// ProbeDispatchedAt marks an in-flight out-of-turn probe; zero means no probe is in flight.
+	ProbeDispatchedAt time.Time `json:"probe_dispatched_at,omitempty"`
 	// DeadAt records when the process transitioned to DEAD so bounded eviction can reason
 	// about retention. Legacy records fall back to LastHeartbeatAt.
 	DeadAt *time.Time `json:"dead_at,omitempty"`
@@ -120,6 +126,50 @@ type WorkerDeadNotification struct {
 	ProcessID string `json:"process_id"`
 	AppID     string `json:"app_id"`
 	Reason    string `json:"reason,omitempty"`
+}
+
+// PendingDeadNotice persists one unacknowledged OnWorkerDead delivery to an owner actor. The
+// slice of these notices is the durable replacement for the legacy fire-and-forget goroutine.
+type PendingDeadNotice struct {
+	MessageID      string                 `json:"message_id"`
+	OwnerActorType string                 `json:"owner_actor_type"`
+	OwnerActorID   string                 `json:"owner_actor_id"`
+	Notice         WorkerDeadNotification `json:"notice"`
+	CreatedAt      time.Time              `json:"created_at"`
+}
+
+// PendingDeadMessageID derives the deterministic idempotency key for one dead notice. A lease is
+// purged at most once and belongs to exactly one owner, so the tuple is stable across retries and
+// restarts.
+func PendingDeadMessageID(ownerType, ownerID string, notice WorkerDeadNotification) string {
+	return fmt.Sprintf("dead|%s|%s|%s|%s", ownerType, ownerID, notice.ProcessID, notice.LeaseID)
+}
+
+// ProbeTargetSnapshot captures one SUSPECT worker to probe outside the actor turn.
+type ProbeTargetSnapshot struct {
+	ProcessID           string    `json:"process_id"`
+	AppID               string    `json:"app_id"`
+	ProbeNonce          uint64    `json:"probe_nonce"`
+	SnapshotHeartbeated time.Time `json:"snapshot_heartbeated"`
+}
+
+// ProbeResultItem carries one out-of-turn Ping outcome back to ReportProbeResults.
+type ProbeResultItem struct {
+	ProcessID           string    `json:"process_id"`
+	ProbeNonce          uint64    `json:"probe_nonce"`
+	SnapshotHeartbeated time.Time `json:"snapshot_heartbeated"`
+	Healthy             bool      `json:"healthy"`
+	ErrorMessage        string    `json:"error_message,omitempty"`
+}
+
+// ReportProbeResultsReq submits out-of-turn probe outcomes for fenced application.
+type ReportProbeResultsReq struct {
+	Results []ProbeResultItem `json:"results"`
+}
+
+// ReportProbeResultsResp reports how many processes transitioned to DEAD in this call.
+type ReportProbeResultsResp struct {
+	DeadProcesses int `json:"dead_processes"`
 }
 
 // PingRequest is the Dapr Service Invocation payload sent to a worker's "ping" endpoint.
