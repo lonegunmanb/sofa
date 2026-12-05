@@ -1012,6 +1012,13 @@ func evalAttrOrFallback(ctx *hcl.EvalContext, rawExpr string, fallback cty.Value
 	return cty.NilVal, fmt.Errorf("%s is missing", scope)
 }
 
+// DecodeWorkerConfigFromPlanVal decodes the statically known fields of a planned worker node. It is
+// the exported entry point for read-only projections (the control plane's PENDING-node config
+// summary); execution paths keep using the internal decoder.
+func DecodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Config, error) {
+	return decodeWorkerConfigFromPlanVal(val, scope)
+}
+
 func decodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Config, error) {
 	if !hasAttr(val, "upstream") && !hasAttr(val, "model") {
 		return workerspec.Config{}, fmt.Errorf("%s worker config is missing or invalid", scope)

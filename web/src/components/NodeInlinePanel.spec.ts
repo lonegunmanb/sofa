@@ -15,7 +15,8 @@ const apiMocks = vi.hoisted(() => ({
   postBoardMessage: vi.fn(),
   rerunNode: vi.fn(),
   respondDecision: vi.fn(),
-  mintPreviewUrl: vi.fn()
+  mintPreviewUrl: vi.fn(),
+  getNodeHCL: vi.fn()
 }))
 
 vi.mock('../api/client', async (importOriginal) => {
@@ -151,6 +152,13 @@ beforeEach(() => {
   apiMocks.rerunNode.mockResolvedValue(undefined)
   apiMocks.respondDecision.mockResolvedValue(undefined)
   apiMocks.mintPreviewUrl.mockResolvedValue('/preview/ticket')
+  apiMocks.getNodeHCL.mockResolvedValue({
+    run_id: 'run-1',
+    node_addr: 'worker.a',
+    kind: 'worker',
+    hcl: 'worker "a" {}',
+    has_work_head: false
+  })
 })
 
 describe('NodeInlinePanel request surface', () => {
@@ -1235,5 +1243,85 @@ describe('NodeInlinePanel compact terminal wiring (issue #17b)', () => {
   it('ships no legacy toolbar or deep .log-table display override', () => {
     expect(panelSource).not.toContain('logs-toolbar')
     expect(panelSource).not.toMatch(/:deep\(\.log-table\)\s*\{[^}]*display\s*:/)
+  })
+})
+
+describe('NodeInlinePanel config tab surfacing', () => {
+  const workerDetail = () =>
+    nodeDetail({
+      worker_session: {
+        configured: true,
+        model: 'gpt-5',
+        harness: 'harness.copilot',
+        sandbox: 'sandbox.work'
+      },
+      worker_config: {
+        source: 'dispatch',
+        model: 'gpt-5',
+        harness: { address: 'harness.copilot' },
+        sandbox: { address: 'sandbox.work' }
+      }
+    })
+
+  it('renders compact model, harness and sandbox chips', async () => {
+    apiMocks.getNode.mockResolvedValue(workerDetail())
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const chips = wrapper.find('[data-testid="inline-config-chips"]')
+    expect(chips.exists()).toBe(true)
+    expect(wrapper.find('[data-testid="inline-chip-model"]').text()).toContain('gpt-5')
+    expect(wrapper.find('[data-testid="inline-chip-harness"]').text()).toContain(
+      'harness.copilot'
+    )
+    expect(wrapper.find('[data-testid="inline-chip-sandbox"]').text()).toContain('sandbox.work')
+
+    const chip = wrapper.find('[data-testid="inline-chip-model"]').element as HTMLElement
+    expect(chip.style.flex || getComputedStyle(chip).flex).toContain('0 0 auto')
+    wrapper.unmount()
+  })
+
+  it('switches to the Config tab when a chip is clicked', async () => {
+    apiMocks.getNode.mockResolvedValue(workerDetail())
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    await wrapper.find('[data-testid="inline-chip-harness"]').trigger('click')
+    await nextTick()
+
+    expect(wrapper.find('[data-testid="inline-tab-config"]').attributes('aria-selected')).toBe(
+      'true'
+    )
+    const panel = wrapper.find('[data-testid="inline-panel-config"]')
+    expect(panel.exists()).toBe(true)
+    expect((panel.element as HTMLElement).style.display).toBe('')
+    expect(wrapper.find('[data-testid="config-source-dispatch"]').exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('keeps four v-show panels, defaults to Logs and makes no extra requests', async () => {
+    apiMocks.getNode.mockResolvedValue(workerDetail())
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const selectors = [
+      '[data-testid="inline-panel-logs"]',
+      '[data-testid="inline-panel-config"]',
+      '[data-testid="inline-panel-diary"]',
+      '[data-testid="inline-panel-actions"]'
+    ]
+    for (const selector of selectors) expect(wrapper.find(selector).exists()).toBe(true)
+
+    const displayOf = (selector: string) =>
+      (wrapper.find(selector).element as HTMLElement).style.display
+    expect(wrapper.find('[data-testid="inline-tab-logs"]').attributes('aria-selected')).toBe('true')
+    expect(displayOf(selectors[0])).not.toBe('none')
+    expect(displayOf(selectors[1])).toBe('none')
+    expect(displayOf(selectors[2])).toBe('none')
+    expect(displayOf(selectors[3])).toBe('none')
+
+    expect(apiMocks.getNodeHCL).not.toHaveBeenCalled()
+    expect(listDecisions).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 })
