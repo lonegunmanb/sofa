@@ -138,8 +138,10 @@ func NewCommand(opts Options) *cobra.Command {
 		newResumeCommand(opts),
 		newRerunCommand(opts),
 		newDeleteCommand(opts),
+		newDivergeCommand(opts),
 		newInterjectCommand(opts),
 		newDecisionsCommand(opts),
+		newWorkersCommand(opts),
 	)
 	return root
 }

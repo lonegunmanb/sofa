@@ -54,10 +54,16 @@ type Config struct {
 	MaxUploadBytes   int64
 	Backend          Backend
 	BlobStore        blob.Store
+	// Workers is the read-only ProcessRegistryActor boundary backing GET /api/v1/workers.
+	// A nil lister is a first-class 503 state (distributed mode without a reachable sidecar).
+	Workers          WorkerLister
 	UIHandler        http.Handler
 	RegisterInternal func(svc common.Service) error
 	RunDefaults      RunStartDefaults
 	Clock            func() time.Time
+	// BranchAnchorer materializes the branch pointers a diverged Run depends on. It is nil when the
+	// deployment cannot reach a Git remote, in which case `POST .../diverge` answers 503.
+	BranchAnchorer BranchAnchorer
 }
 
 // Server manages physically isolated public REST/WebSocket and internal Dapr callback listeners.
@@ -92,6 +98,12 @@ type Server struct {
 	planVarsMu      sync.Mutex
 	planVarsEntries map[string]planVarsEntry
 	planVarsOrder   []string
+
+	// planArchiveMu guards the bounded per-PlanSHA256 compiled-archive cache so opening the node
+	// editor twice never re-downloads or re-unpacks the same plan. It is never held across blob I/O.
+	planArchiveMu      sync.Mutex
+	planArchiveEntries map[string]planArchiveEntry
+	planArchiveOrder   []string
 }
 
 // New validates security invariants and builds the dual-port Server without binding sockets yet.
@@ -150,6 +162,9 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 		// Artifact preview content route authenticates via Bearer header or scoped ?ticket=.
 		api.Get("/runs/{run_id}/artifacts/{artifact_id}/content", s.handleArtifactContent)
 
+		// Decision widget content is agent-authored HTML and is ticket-only (zero egress).
+		api.Get("/runs/{run_id}/decisions/{card_id}/widget", s.handleDecisionWidgetContent)
+
 		// All remaining /api/v1/* endpoints strictly enforce Bearer auth when APIToken is set.
 		api.Group(func(authed chi.Router) {
 			authed.Use(bearerAuthMiddleware(s.cfg.APIToken))
@@ -163,6 +178,8 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 
 			authed.Get("/runs/{run_id}/nodes/{node_id}", s.handleGetNode)
 			authed.Get("/runs/{run_id}/nodes/{node_id}/logs", s.handleGetNodeLogs)
+			authed.Get("/runs/{run_id}/nodes/{node_id}/hcl", s.handleNodeHCL)
+			authed.Post("/runs/{run_id}/nodes/{node_id}/diverge", s.handleDivergeRun)
 			authed.Post("/runs/{run_id}/nodes/{node_id}/rerun", s.handleRerunNode)
 			authed.Get("/runs/{run_id}/nodes/{node_id}/messages", s.handleListBoardMessages)
 			authed.Post("/runs/{run_id}/nodes/{node_id}/messages", s.handlePostBoardMessage)
@@ -170,8 +187,12 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 
 			authed.Post("/runs/{run_id}/artifacts/{artifact_id}/preview-ticket", s.handleMintPreviewTicket)
 
+			authed.Get("/workers", s.handleListWorkers)
+
 			authed.Get("/decisions", s.handleListDecisions)
+			authed.Get("/decisions/{id}", s.handleGetDecision)
 			authed.Post("/decisions/{id}/respond", s.handleRespondDecision)
+			authed.Post("/runs/{run_id}/decisions/{card_id}/widget-ticket", s.handleMintDecisionWidgetTicket)
 
 			authed.Get("/envs", s.handleListEnvs)
 			authed.Put("/envs", s.handleUpsertEnvs)

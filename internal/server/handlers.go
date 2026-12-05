@@ -1602,11 +1602,247 @@ func runStatusCanOwnPendingDecision(status run.RunStatus) bool {
 	}
 }
 
+const (
+	decisionPriorityP0 = "P0"
+	decisionPriorityP1 = "P1"
+	decisionPriorityP2 = "P2"
+	// decisionBlockingSampleLimit bounds the number of downstream node addresses echoed per card.
+	decisionBlockingSampleLimit = 4
+	// decisionWidgetTicketPrefix namespaces widget tickets away from artifact preview tickets so the
+	// two scopes are cryptographically non-interchangeable.
+	decisionWidgetTicketPrefix = "decision-widget:"
+)
+
+// decisionCardView is the server-side read model shipped to the decision board. It embeds the frozen
+// 080a card and adds topology-derived triage fields the Actor state must never store.
+type decisionCardView struct {
+	node.DecisionCard
+	Namespace     string   `json:"namespace,omitempty"`
+	Priority      string   `json:"priority"`
+	BlockingCount int      `json:"blocking_count"`
+	BlockingNodes []string `json:"blocking_nodes,omitempty"`
+}
+
+// decisionTopology is the forward-adjacency graph of one Run, including the implicit
+// `dynamic_worker child -> parent` aggregation edge that makes a stalled shard's merge impact
+// visible.
+type decisionTopology struct {
+	byAddr         map[string]run.NodeRunSummary
+	dependents     map[string][]string
+	expandedParent map[string]bool
+}
+
+func buildDecisionTopology(st *run.GetRunStateResp) *decisionTopology {
+	top := &decisionTopology{
+		byAddr:         make(map[string]run.NodeRunSummary),
+		dependents:     make(map[string][]string),
+		expandedParent: make(map[string]bool),
+	}
+	if st == nil {
+		return top
+	}
+	for _, n := range st.Nodes {
+		addr := n.CanonicalAddress
+		if addr == "" {
+			addr = n.Address
+		}
+		if addr == "" {
+			continue
+		}
+		top.byAddr[addr] = n
+		if n.ParentDynamicAddr != "" {
+			// The parent placeholder is the only address declared consumers (such as merge hosts)
+			// depend on, so the aggregation edge is what makes a shard's blast radius transitive.
+			top.expandedParent[n.ParentDynamicAddr] = true
+			top.dependents[addr] = append(top.dependents[addr], n.ParentDynamicAddr)
+		}
+		for _, dep := range n.DependsOn {
+			top.dependents[dep] = append(top.dependents[dep], addr)
+		}
+	}
+	for addr := range top.dependents {
+		sort.Strings(top.dependents[addr])
+	}
+	return top
+}
+
+func isTrapDecisionKind(kind node.DecisionCardKind) bool {
+	return kind == node.DecisionKindTrapHuman || kind == node.DecisionKindTrapPRClosed
+}
+
+// mergeUpstreamSettled reports whether an upstream node can no longer hold the merge host open.
+func mergeUpstreamSettled(status node.NodeStatus) bool {
+	switch status {
+	case node.StatusSucceeded, node.StatusFailed, node.StatusFallbackTriggered:
+		return true
+	default:
+		return false
+	}
+}
+
+// decideBlastRadius BFS-walks downstream from start, counting real nodes that have not succeeded.
+// An expanded dynamic_worker placeholder is traversed but not counted, so a single stalled shard is
+// not double-counted through its own parent shell.
+func (t *decisionTopology) decideBlastRadius(start string) (int, []string, bool) {
+	if start == "" {
+		return 0, nil, false
+	}
+	visited := map[string]bool{start: true}
+	queue := []string{start}
+	blocking := make([]string, 0, 4)
+	count := 0
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		for _, next := range t.dependents[cur] {
+			if visited[next] {
+				continue
+			}
+			visited[next] = true
+			if sum, ok := t.byAddr[next]; ok {
+				placeholder := sum.Kind == "dynamic_worker" && t.expandedParent[next]
+				if !placeholder && sum.Status != node.StatusSucceeded {
+					count++
+					blocking = append(blocking, next)
+				}
+			}
+			queue = append(queue, next)
+		}
+	}
+	soleBlocker := t.soleBlockerOfMerge(start, visited)
+	sort.Strings(blocking)
+	if len(blocking) > decisionBlockingSampleLimit {
+		blocking = blocking[:decisionBlockingSampleLimit]
+	}
+	return count, blocking, soleBlocker
+}
+
+// soleBlockerOfMerge reports whether a reachable merge host is parked only on this card's chain.
+func (t *decisionTopology) soleBlockerOfMerge(start string, visited map[string]bool) bool {
+	for addr := range visited {
+		if addr == start {
+			continue
+		}
+		sum, ok := t.byAddr[addr]
+		if !ok || sum.Kind != "merge" {
+			continue
+		}
+		chainBlocker := false
+		otherPending := false
+		for _, dep := range sum.DependsOn {
+			depSum, exists := t.byAddr[dep]
+			pending := !exists || !mergeUpstreamSettled(depSum.Status)
+			if visited[dep] && pending {
+				chainBlocker = true
+				continue
+			}
+			if pending {
+				otherPending = true
+				break
+			}
+		}
+		if chainBlocker && !otherPending {
+			return true
+		}
+	}
+	return false
+}
+
+func (t *decisionTopology) priorityFor(card node.DecisionCard, blocking int, soleBlocker bool) string {
+	if isTrapDecisionKind(card.Kind) || soleBlocker || blocking >= 3 {
+		return decisionPriorityP0
+	}
+	if blocking >= 1 || card.Category == session.DecisionCategorySecurity ||
+		card.Category == session.DecisionCategoryArchitecture {
+		return decisionPriorityP1
+	}
+	return decisionPriorityP2
+}
+
+func (t *decisionTopology) view(card node.DecisionCard, st *run.GetRunStateResp, excludeWidgets bool) decisionCardView {
+	if card.Category == "" && isTrapDecisionKind(card.Kind) {
+		card.Category = session.DecisionCategoryReleaseGate
+	}
+	if card.WidgetHTML != "" {
+		card.HasWidget = true
+	}
+	// An offloaded widget must never ride the JSON board; the UI loads it through a ticket instead.
+	if excludeWidgets || card.WidgetBlobKey != "" {
+		card.WidgetHTML = ""
+	}
+	blockingCount, blockingNodes, soleBlocker := t.decideBlastRadius(card.NodeAddr)
+	namespace := ""
+	if st != nil {
+		namespace = st.Namespace
+	}
+	if namespace == "" {
+		namespace = run.DefaultNamespace
+	}
+	return decisionCardView{
+		DecisionCard:  card,
+		Namespace:     namespace,
+		Priority:      t.priorityFor(card, blockingCount, soleBlocker),
+		BlockingCount: blockingCount,
+		BlockingNodes: blockingNodes,
+	}
+}
+
+func decisionPriorityRank(priority string) int {
+	switch priority {
+	case decisionPriorityP0:
+		return 0
+	case decisionPriorityP1:
+		return 1
+	default:
+		return 2
+	}
+}
+
+func decisionCardMatchesFilters(view decisionCardView, namespace string, category session.DecisionCategory, tag, priority, status string) bool {
+	if status != "" && view.Status != node.DecisionCardStatus(status) {
+		return false
+	}
+	if namespace != "" && view.Namespace != namespace {
+		return false
+	}
+	if category != "" && view.Category != category {
+		return false
+	}
+	if priority != "" && view.Priority != priority {
+		return false
+	}
+	if tag != "" {
+		found := false
+		for _, candidate := range view.Tags {
+			if strings.EqualFold(candidate, tag) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+func queryAlias(q url.Values, primary, alias string) string {
+	if v := strings.TrimSpace(q.Get(primary)); v != "" {
+		return v
+	}
+	return strings.TrimSpace(q.Get(alias))
+}
+
 func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	runIDFilter := strings.TrimSpace(q.Get("run_id"))
+	runIDFilter := queryAlias(q, "run_id", "run")
 	statusFilter := node.DecisionCardStatus(strings.ToUpper(strings.TrimSpace(q.Get("status"))))
+	namespaceFilter := strings.TrimSpace(q.Get("namespace"))
+	categoryFilter := session.DecisionCategory(strings.TrimSpace(q.Get("category")))
+	tagFilter := strings.TrimSpace(q.Get("tag"))
+	priorityFilter := strings.ToUpper(strings.TrimSpace(q.Get("priority")))
 	countOnly := strings.EqualFold(strings.TrimSpace(q.Get("count_only")), "true")
+	excludeWidgets := strings.EqualFold(strings.TrimSpace(q.Get("exclude_widgets")), "true")
 
 	var runIDs []string
 	if runIDFilter != "" {
@@ -1636,10 +1872,9 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 	var (
 		mu        sync.Mutex
 		scopedErr error
-		// Results are written into the slot of the run that produced them, so the flattened
-		// response always follows ListRuns order instead of goroutine completion order.
-		perRun   = make([][]node.DecisionCard, len(runIDs))
-		perCount = make([]int, len(runIDs))
+		// Each slot is filled by the goroutine that owns that run, so fan-out completion order can
+		// never leak into the response; the final deterministic sort happens after the barrier.
+		perRun = make([][]decisionCardView, len(runIDs))
 	)
 	g, gctx := errgroup.WithContext(r.Context())
 	g.SetLimit(decisionFanOutLimit)
@@ -1658,28 +1893,58 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 			if resp == nil {
 				return nil
 			}
-			cards := make([]node.DecisionCard, 0, len(resp.Decisions))
+			// Exactly one run-state read per run keeps blast-radius enrichment at O(runs + nodes)
+			// instead of an N+1 `GetNodeState` sweep per card.
+			st, stateErr := s.cfg.Backend.GetRunState(gctx, rid)
+			if stateErr != nil {
+				if runIDFilter != "" {
+					// Blast radius is derived entirely from the run topology, so a run-scoped read
+					// that cannot be enriched must fail the request instead of emitting cards with
+					// bogus "default" namespace and P2 priority.
+					mu.Lock()
+					if scopedErr == nil {
+						scopedErr = stateErr
+					}
+					mu.Unlock()
+					return nil
+				}
+				st = nil
+			}
+			top := buildDecisionTopology(st)
+			cards := make([]decisionCardView, 0, len(resp.Decisions))
 			for _, card := range resp.Decisions {
 				if statusFilter != "" && card.Status != statusFilter {
 					continue
 				}
-				cards = append(cards, card)
+				view := top.view(card, st, excludeWidgets)
+				if !decisionCardMatchesFilters(view, namespaceFilter, categoryFilter, tagFilter, priorityFilter, "") {
+					continue
+				}
+				cards = append(cards, view)
 			}
 			perRun[i] = cards
-			perCount[i] = len(cards)
 			return nil
 		})
 	}
 	_ = g.Wait()
 
-	decisions := make([]node.DecisionCard, 0)
-	total := 0
+	views := make([]decisionCardView, 0)
 	for i := range perRun {
-		total += perCount[i]
-		if !countOnly {
-			decisions = append(decisions, perRun[i]...)
-		}
+		views = append(views, perRun[i]...)
 	}
+	sort.SliceStable(views, func(i, j int) bool {
+		li, lj := decisionPriorityRank(views[i].Priority), decisionPriorityRank(views[j].Priority)
+		if li != lj {
+			return li < lj
+		}
+		if views[i].BlockingCount != views[j].BlockingCount {
+			return views[i].BlockingCount > views[j].BlockingCount
+		}
+		if !views[i].CreatedAt.Equal(views[j].CreatedAt) {
+			return views[i].CreatedAt.Before(views[j].CreatedAt)
+		}
+		return views[i].CardID < views[j].CardID
+	})
 
 	mu.Lock()
 	fanOutErr := scopedErr
@@ -1689,19 +1954,20 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if countOnly {
-		writeJSON(w, http.StatusOK, map[string]any{"count": total})
+		writeJSON(w, http.StatusOK, map[string]any{"count": len(views)})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"decisions": decisions})
+	writeJSON(w, http.StatusOK, map[string]any{"decisions": views})
 }
 
 func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 	cardID := chi.URLParam(r, "id")
 	var body struct {
-		RunID          string `json:"run_id,omitempty"`
-		NodeAddr       string `json:"node_addr,omitempty"`
-		SelectedOption string `json:"selected_option,omitempty"`
-		AnswerText     string `json:"answer_text,omitempty"`
+		RunID          string                         `json:"run_id,omitempty"`
+		NodeAddr       string                         `json:"node_addr,omitempty"`
+		SelectedOption string                         `json:"selected_option,omitempty"`
+		AnswerText     string                         `json:"answer_text,omitempty"`
+		Answers        map[string]node.DecisionAnswer `json:"answers,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
@@ -1733,20 +1999,21 @@ func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 		CardID:         cardID,
 		SelectedOption: body.SelectedOption,
 		AnswerText:     body.AnswerText,
+		Answers:        body.Answers,
 		RunPaused:      runPaused,
 	})
 	if err != nil {
 		if errors.Is(err, node.ErrInvalidDecision) {
-			msg := strings.ToLower(err.Error())
-			if strings.Contains(msg, "not found") {
+			switch {
+			case invalidDecisionIsNotFound(err):
 				writeJSONError(w, http.StatusNotFound, err.Error())
-				return
-			}
-			if strings.Contains(msg, "required") || strings.Contains(msg, "cannot both") {
+			case invalidDecisionIsValidation(err):
+				// Malformed or unsatisfiable answers are the caller's fault, not a conflict with
+				// concurrent state, so they must surface as 400 rather than 409.
 				writeJSONError(w, http.StatusBadRequest, err.Error())
-				return
+			default:
+				writeJSONError(w, http.StatusConflict, err.Error())
 			}
-			writeJSONError(w, http.StatusConflict, err.Error())
 			return
 		}
 		writeJSONError(w, http.StatusInternalServerError, err.Error())
@@ -1754,6 +2021,33 @@ func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, resp)
+}
+
+func invalidDecisionIsNotFound(err error) bool {
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "not found") || strings.Contains(msg, "unknown card")
+}
+
+func invalidDecisionIsValidation(err error) bool {
+	msg := strings.ToLower(err.Error())
+	for _, marker := range []string{
+		"exceeds",
+		"unknown question",
+		"not declared",
+		"not a declared",
+		"single-select",
+		"single select",
+		"single",
+		"required",
+		"cannot both",
+		"too large",
+		"byte limit",
+	} {
+		if strings.Contains(msg, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) locateDecisionOwner(ctx context.Context, cardID string) (runID, nodeAddr string, found bool, err error) {
@@ -1787,6 +2081,237 @@ func (s *Server) locateDecisionOwner(ctx context.Context, cardID string) (runID,
 		return fallbackRun, fallbackNode, true, nil
 	}
 	return "", "", false, nil
+}
+
+// lookupDecisionCard resolves one card without sweeping every run. With a run and node address it
+// performs at most one `GetRunState` plus one `GetNodeState`, which keeps deep links O(1) even for
+// finished runs whose cards are no longer listed as pending.
+func (s *Server) lookupDecisionCard(ctx context.Context, cardID, runID, nodeAddr string) (*decisionCardView, bool, error) {
+	runID = strings.TrimSpace(runID)
+	nodeAddr = strings.TrimSpace(nodeAddr)
+	if runID == "" {
+		foundRun, foundNode, found, err := s.locateDecisionOwner(ctx, cardID)
+		if err != nil || !found {
+			return nil, false, err
+		}
+		return s.lookupDecisionCard(ctx, cardID, foundRun, foundNode)
+	}
+	st, stateErr := s.cfg.Backend.GetRunState(ctx, runID)
+	if stateErr != nil && stateErr != run.ErrRunNotFound {
+		return nil, false, stateErr
+	}
+	top := buildDecisionTopology(st)
+	if st != nil {
+		if card, ok := matchDecisionCard(st.TrapDecisions, cardID); ok {
+			view := top.view(card, st, false)
+			return &view, true, nil
+		}
+		if nodeAddr == "" {
+			decResp, err := s.cfg.Backend.ListDecisions(ctx, runID, nil)
+			if err != nil && !errors.Is(err, run.ErrRunNotFound) {
+				return nil, false, err
+			}
+			if decResp != nil {
+				if card, ok := matchDecisionCard(decResp.Decisions, cardID); ok {
+					view := top.view(card, st, false)
+					return &view, true, nil
+				}
+			}
+			return nil, false, nil
+		}
+	}
+	if nodeAddr != "" {
+		// The deep-link query may carry either an alias or the canonical address; always key the
+		// single node read on the canonical owner so aliases cannot 404 or read the wrong actor.
+		if st != nil {
+			summary := findNodeSummary(st, nodeAddr)
+			if summary == nil {
+				return nil, false, nil
+			}
+			if summary.CanonicalAddress != "" {
+				nodeAddr = summary.CanonicalAddress
+			}
+		}
+		nodeState, err := s.cfg.Backend.GetNodeState(ctx, runID, nodeAddr)
+		if err != nil {
+			if errors.Is(err, run.ErrNodeNotFound) || errors.Is(err, run.ErrRunNotFound) {
+				return nil, false, nil
+			}
+			return nil, false, err
+		}
+		if nodeState != nil {
+			if card, ok := matchDecisionCard(nodeState.DecisionCards, cardID); ok {
+				view := top.view(card, st, false)
+				return &view, true, nil
+			}
+		}
+	}
+	if st == nil {
+		return nil, false, nil
+	}
+	// The caller may not know the owning node, so fall back to a single run-scoped list read.
+	decResp, err := s.cfg.Backend.ListDecisions(ctx, runID, nil)
+	if err != nil {
+		if errors.Is(err, run.ErrRunNotFound) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if decResp != nil {
+		if card, ok := matchDecisionCard(decResp.Decisions, cardID); ok {
+			view := top.view(card, st, false)
+			return &view, true, nil
+		}
+	}
+	return nil, false, nil
+}
+
+func matchDecisionCard(cards []node.DecisionCard, cardID string) (node.DecisionCard, bool) {
+	for _, card := range cards {
+		if card.CardID == cardID {
+			return card, true
+		}
+	}
+	return node.DecisionCard{}, false
+}
+
+func (s *Server) handleGetDecision(w http.ResponseWriter, r *http.Request) {
+	cardID := chi.URLParam(r, "id")
+	q := r.URL.Query()
+	runID := queryAlias(q, "run_id", "run")
+	nodeAddr := queryAlias(q, "node_addr", "node")
+	excludeWidgets := strings.EqualFold(strings.TrimSpace(q.Get("exclude_widgets")), "true")
+
+	view, found, err := s.lookupDecisionCard(r.Context(), cardID, runID, nodeAddr)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found || view == nil {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+		return
+	}
+	if excludeWidgets {
+		view.WidgetHTML = ""
+	}
+	writeJSON(w, http.StatusOK, view)
+}
+
+// decisionWidgetCard resolves the card backing a widget request and reports whether an offloaded
+// blob exists for it.
+func (s *Server) decisionWidgetCard(ctx context.Context, cardID, runID, nodeAddr string) (*decisionCardView, bool, error) {
+	view, found, err := s.lookupDecisionCard(ctx, cardID, runID, nodeAddr)
+	if err != nil || !found || view == nil {
+		return nil, false, err
+	}
+	return view, true, nil
+}
+
+func (s *Server) handleMintDecisionWidgetTicket(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	cardID := chi.URLParam(r, "card_id")
+	nodeAddr := queryAlias(r.URL.Query(), "node_addr", "node")
+
+	view, found, err := s.decisionWidgetCard(r.Context(), cardID, runID, nodeAddr)
+	if err != nil {
+		if err == run.ErrRunNotFound || err == run.ErrNodeNotFound {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+		return
+	}
+	if !view.HasWidget && view.WidgetBlobKey == "" && view.WidgetHTML == "" {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q has no widget", cardID))
+		return
+	}
+	ticket, expiresAt, err := s.MintPreviewTicket(runID, decisionWidgetTicketPrefix+cardID, s.cfg.PreviewTicketTTL)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ticket":     ticket,
+		"expires_at": expiresAt.UTC().Format(time.RFC3339),
+	})
+}
+
+// handleDecisionWidgetContent serves agent-authored HTML under a hard zero-egress policy. The ticket
+// is the only credential accepted, and it is scoped to exactly (run_id, card_id).
+func (s *Server) handleDecisionWidgetContent(w http.ResponseWriter, r *http.Request) {
+	runID := chi.URLParam(r, "run_id")
+	cardID := chi.URLParam(r, "card_id")
+	ticket := strings.TrimSpace(r.URL.Query().Get("ticket"))
+	if ticket == "" {
+		writeJSONError(w, http.StatusUnauthorized, "widget ticket required")
+		return
+	}
+	if err := s.VerifyPreviewTicket(ticket, runID, decisionWidgetTicketPrefix+cardID); err != nil {
+		writeJSONError(w, http.StatusUnauthorized, "invalid widget ticket")
+		return
+	}
+
+	view, found, err := s.decisionWidgetCard(r.Context(), cardID, runID, "")
+	if err != nil {
+		if err == run.ErrRunNotFound || err == run.ErrNodeNotFound {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if !found {
+		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q not found", cardID))
+		return
+	}
+
+	html, err := s.decisionWidgetHTML(r.Context(), *view)
+	if err != nil {
+		if errors.Is(err, blob.ErrNotFound) {
+			writeJSONError(w, http.StatusNotFound, fmt.Sprintf("decision %q widget content not found", cardID))
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	h := w.Header()
+	h.Set("Content-Security-Policy", ArtifactPreviewCSP)
+	h.Set("Origin-Agent-Cluster", "?1")
+	h.Set("Referrer-Policy", "no-referrer")
+	h.Set("X-Content-Type-Options", "nosniff")
+	h.Set("Cache-Control", "private, no-store")
+	h.Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(html)
+}
+
+// decisionWidgetHTML returns the widget body, distinguishing "missing" (blob.ErrNotFound) from
+// genuine storage/transport faults so the caller can map them to 404 and 500 respectively.
+func (s *Server) decisionWidgetHTML(ctx context.Context, card decisionCardView) ([]byte, error) {
+	if card.WidgetBlobKey != "" {
+		if s.cfg.BlobStore == nil {
+			return nil, errors.New("decision widget blob store is not configured")
+		}
+		rc, _, err := s.cfg.BlobStore.Get(ctx, card.WidgetBlobKey, card.WidgetSHA256)
+		if err != nil {
+			return nil, err
+		}
+		defer func() { _ = rc.Close() }()
+		data, readErr := io.ReadAll(rc)
+		if readErr != nil {
+			return nil, readErr
+		}
+		return data, nil
+	}
+	if card.WidgetHTML == "" {
+		return nil, fmt.Errorf("decision widget content: %w", blob.ErrNotFound)
+	}
+	return []byte(card.WidgetHTML), nil
 }
 
 func parseConfigScope(scopeStr, nsStr string) (config.Scope, string, error) {

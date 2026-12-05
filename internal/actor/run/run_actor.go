@@ -217,6 +217,9 @@ type persistedRunState struct {
 	PublishedArtifacts    map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"`
 	// Lineage records the parent Run a diverged Run was cloned from.
 	Lineage *DivergeLineage `json:"lineage,omitempty"`
+	// NodeOverrides persists the operator HCL overlay of every node in the diverged reset
+	// subgraph, keyed by canonical node address, so an override survives an Actor reload.
+	NodeOverrides map[string]PersistedNodeOverride `json:"node_overrides,omitempty"`
 	// SeedsApplied marks the one-time NodeActor seeding phase of a diverged Run as finished. It is
 	// persisted before any other post-seed work, so a retried StartRun resumes a half-initialized
 	// Run instead of reporting acceptance for a Run whose seeded snapshots were never installed.
@@ -821,6 +824,10 @@ func applyRunSeeds(st *persistedRunState, req *StartRunReq) error {
 	if st == nil || req == nil {
 		return nil
 	}
+	if err := validateNodeOverrides(st, req); err != nil {
+		return err
+	}
+	storeNodeOverrides(st, req)
 	if len(req.SeededLedgerEntries) > 0 {
 		ledger, err := restoreLedger(st.Ledger)
 		if err != nil {
@@ -2481,6 +2488,25 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	if err != nil {
 		return err
 	}
+	// A merge node is editable through diverge exactly like a worker: the operator overlay becomes
+	// the effective merge configuration for this dispatch without touching the plan.
+	if override, ok := nodeOverrideForNode(st, rec); ok {
+		derived := applyNodeOverrideDerivation(n, rec, evalCtx, override)
+		if err := overrideDiagnosticsError(rec.CanonicalAddress, derived.Diagnostics); err != nil {
+			return err
+		}
+		if derived.Merge == nil {
+			return fmt.Errorf("node override for %s did not produce a merge configuration", rec.CanonicalAddress)
+		}
+		persistMergedOverrideHCL(st, rec.CanonicalAddress, derived.MergedHCL, res)
+		// The resolved upstream/sources stay plan-derived (diverge refuses to retarget them), so only
+		// the editable merge policy is taken from the override.
+		overridden := *derived.Merge
+		mat.Strategy = overridden.Strategy
+		mat.MaxReworks = overridden.MaxReworks
+		mat.Sandbox = overridden.Sandbox
+		mat.Gatekeepers = overridden.Gatekeepers
+	}
 	repoURL := strings.TrimSpace(mat.SourceURL)
 	if repoURL == "" {
 		repoURL = inferSingleSourceURL(st, currentPlan)
@@ -3300,6 +3326,26 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	res *reconcilePlanResult,
 ) error {
 	out := &res.dispatches
+	// An operator node override replaces the planned declaration with an audited effective one for
+	// this dispatch only. It must be applied before anything derives from mat - the resource catalog,
+	// the imports and the credential set all read the effective configuration.
+	originalMat := mat
+	var nodeOverride PersistedNodeOverride
+	hasNodeOverride := false
+	if override, ok := nodeOverrideForNode(st, rec); ok {
+		derived := applyNodeOverrideDerivation(plannedNode, rec, evalCtx, override)
+		if err := overrideDiagnosticsError(rec.CanonicalAddress, derived.Diagnostics); err != nil {
+			return err
+		}
+		effective, err := effectiveWorkerFromOverride(derived, rec)
+		if err != nil {
+			return err
+		}
+		persistMergedOverrideHCL(st, rec.CanonicalAddress, derived.MergedHCL, res)
+		mat = *effective
+		nodeOverride = override
+		hasNodeOverride = true
+	}
 	repoURL := ""
 	if locked != nil {
 		// A rolling baseline wins over the plan attributes: the slice must clone the URL its
@@ -3367,9 +3413,18 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 		return fmt.Errorf("resolve imports for %s: %w", rec.CanonicalAddress, err)
 	}
 	envKeys, _ := actorcfg.ExtractNodeEnvRefs(loaded.Plan, rec.CanonicalAddress)
+	if hasNodeOverride {
+		// The credential set belongs to the effective configuration: a switched harness /
+		// model_provider / tool must pull its own refs and drop the ones of the resource it replaced.
+		envKeys = overrideEffectiveEnvKeys(loaded.Plan, rec.CanonicalAddress, &originalMat, &mat)
+	}
 	// Sensitive input-variable values are secrets in their own right: the worker must scrub them
 	// from logs and metadata without ever putting them into the container environment.
 	sensitiveVarValues := collectSensitiveVarValues(loaded.Plan)
+	if hasNodeOverride {
+		sensitiveVarValues = append(sensitiveVarValues,
+			overrideScrubValues(evalCtx, nodeOverride.OverlayHCL)...)
+	}
 	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
 
 	if rec.CurrentEpoch == 0 {
@@ -5150,6 +5205,8 @@ func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 			InitialRepoURL:    rec.InitialRepoURL,
 			InitialRef:        rec.InitialRef,
 			InitialBaseSHA:    rec.InitialBaseSHA,
+			RepoURL:           rec.RepoURL,
+			BaseSHA:           rec.BaseSHA,
 			DependsOn:         slices.Clone(rec.DependsOn),
 			ParentDynamicAddr: rec.ParentDynamicAddr,
 		})
@@ -5203,7 +5260,21 @@ func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 
 		PublishedArtifacts: clonePublishedArtifacts(st.PublishedArtifacts),
 		Lineage:            cloneDivergeLineage(st.Lineage),
+		NodeOverrides:      cloneNodeOverrides(st.NodeOverrides),
 	}
+}
+
+// cloneNodeOverrides deep-copies the persisted node override map so a published projection never
+// aliases the actor state.
+func cloneNodeOverrides(in map[string]PersistedNodeOverride) map[string]PersistedNodeOverride {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]PersistedNodeOverride, len(in))
+	for addr, override := range in {
+		out[addr] = override.Clone()
+	}
+	return out
 }
 
 // cloneGetRunStateResp deep-copies a published projection before handing it to a caller.
@@ -5229,6 +5300,7 @@ func cloneGetRunStateResp(in *GetRunStateResp) *GetRunStateResp {
 	out.TrapDecisions = cloneDecisionCards(in.TrapDecisions)
 	out.PublishedArtifacts = clonePublishedArtifacts(in.PublishedArtifacts)
 	out.Lineage = cloneDivergeLineage(in.Lineage)
+	out.NodeOverrides = cloneNodeOverrides(in.NodeOverrides)
 	return &out
 }
 

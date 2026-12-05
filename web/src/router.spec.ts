@@ -170,3 +170,15 @@ describe('router.ts — initial address-bar deep link', () => {
     expect(fresh.currentRoute.value).toEqual({ name: 'run-detail', runId: 'run-4' })
   })
 })
+
+describe('router.ts — workers route', () => {
+  it('maps /workers (with or without a trailing slash) to the workers page', () => {
+    expect(parsePath('/workers')).toEqual({ name: 'workers' })
+    expect(parsePath('/workers/')).toEqual({ name: 'workers' })
+  })
+
+  it('does not attach run or node state to the workers page', () => {
+    expect(parsePath('/workers', '?include_dead=true')).toEqual({ name: 'workers' })
+    expect(parsePath('/workers', '?node=worker.a')).toEqual({ name: 'workers' })
+  })
+})

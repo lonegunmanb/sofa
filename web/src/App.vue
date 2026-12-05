@@ -11,6 +11,9 @@ import SettingsView from './views/SettingsView.vue'
 // stays in its own chunk and is only fetched when an operator opens a run: the shell paints and the
 // list views stay interactive while that chunk downloads.
 const RunDetailView = defineAsyncComponent(() => import('./views/RunDetailView.vue'))
+// Fleet observability is an occasional inspection surface (poll-only, no websocket), so it also
+// stays out of the shell chunk and is fetched on first navigation to `/workers`.
+const WorkersView = defineAsyncComponent(() => import('./views/WorkersView.vue'))
 // The three list/form views are deliberately part of the shell chunk. Navigation to them is
 // expected to paint within the same tick (009/QC-007 asserts the Decisions surface right after a
 // single flush), and a lazily fetched chunk can never resolve that fast.
@@ -171,6 +174,13 @@ function removeToken() {
           </button>
           <button
             type="button"
+            :class="{ primary: currentRoute.name === 'workers' }"
+            @click="navigateTo('/workers')"
+          >
+            Workers
+          </button>
+          <button
+            type="button"
             :class="{ primary: currentRoute.name === 'settings' }"
             @click="navigateTo('/settings')"
           >
@@ -223,6 +233,7 @@ function removeToken() {
         @deleted="navigateTo('/runs')"
       />
       <DecisionsView v-else-if="currentRoute.name === 'decisions'" />
+      <WorkersView v-else-if="currentRoute.name === 'workers'" />
       <SettingsView v-else-if="currentRoute.name === 'settings'" />
       <RunsView v-else />
     </main>

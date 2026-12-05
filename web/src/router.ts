@@ -1,6 +1,6 @@
 import { computed, ref, type ComputedRef, type Ref } from 'vue'
 
-export type RouteName = 'runs' | 'run-detail' | 'decisions' | 'settings'
+export type RouteName = 'runs' | 'run-detail' | 'decisions' | 'workers' | 'settings'
 
 export interface ParsedRoute {
   name: RouteName
@@ -28,6 +28,9 @@ export function parsePath(pathname: string, search = ''): ParsedRoute {
   }
   if (clean === '/decisions') {
     return { name: 'decisions' }
+  }
+  if (clean === '/workers') {
+    return { name: 'workers' }
   }
   if (clean === '/settings') {
     return { name: 'settings' }
