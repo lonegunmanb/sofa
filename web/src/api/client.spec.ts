@@ -1,0 +1,126 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ApiError, apiRequest, divergeNode, getNodeHCL } from './client'
+
+function jsonResponse(body: unknown, status: number): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: new Headers({ 'Content-Type': 'application/json' }),
+    json: async () => body,
+    text: async () => JSON.stringify(body)
+  } as unknown as Response
+}
+
+describe('ApiError payload', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('exposes the parsed JSON body on a 422', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        jsonResponse({ error: 'invalid', diagnostics: [{ line: 1, column: 1, summary: 'x' }] }, 422)
+      )
+    )
+    await expect(apiRequest('/api/v1/x')).rejects.toMatchObject({
+      status: 422,
+      payload: { error: 'invalid' }
+    })
+  })
+
+  it('never throws a parse error on a non-JSON body', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: false,
+        status: 500,
+        headers: new Headers(),
+        json: async () => {
+          throw new SyntaxError('not json')
+        },
+        text: async () => 'not json'
+      } as unknown as Response))
+    )
+    const err = await apiRequest('/api/v1/x').catch((e: unknown) => e)
+    expect(err).toBeInstanceOf(ApiError)
+    expect((err as ApiError).status).toBe(500)
+    expect((err as ApiError).payload).toBeUndefined()
+  })
+})
+
+describe('getNodeHCL / divergeNode', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('GETs the node hcl url', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        jsonResponse(
+          { run_id: 'r1', node_addr: 'worker.a', kind: 'worker', hcl: 'x', has_work_head: true },
+          200
+        )
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const data = await getNodeHCL('r1', 'worker.a')
+    expect(data.hcl).toBe('x')
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/runs/r1/nodes/worker.a/hcl')
+  })
+
+  it('POSTs the bound override to the node-scoped diverge url', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        jsonResponse(
+          {
+            run_id: 'r2',
+            parent_run_id: 'r1',
+            diverged_from_node: "worker['impl']",
+            base_mode: 'work_head',
+            namespace: 'default',
+            status: 'PENDING'
+          },
+          201
+        )
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const data = await divergeNode('r1', "worker['impl']", {
+      namespace: 'default',
+      base_mode: 'work_head',
+      override_mode: 'replace',
+      inline_hcl: 'x'
+    })
+
+    expect(data.run_id).toBe('r2')
+    expect(data.diverged_from_node).toBe("worker['impl']")
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      "/api/v1/runs/r1/nodes/worker%5B'impl'%5D/diverge"
+    )
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('POST')
+    expect(JSON.parse(String(fetchMock.mock.calls[0][1]?.body))).toEqual({
+      namespace: 'default',
+      base_mode: 'work_head',
+      override_mode: 'replace',
+      inline_hcl: 'x'
+    })
+  })
+
+  it('encodes both the run id and a dynamic node address', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse({ run_id: 'r2' }, 201)
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await divergeNode('run/1', 'dynamic_worker.s["01"]', {
+      namespace: 'default',
+      base_mode: 'base',
+      override_mode: 'replace'
+    })
+
+    expect(fetchMock.mock.calls[0][0]).toBe(
+      '/api/v1/runs/run%2F1/nodes/dynamic_worker.s%5B%2201%22%5D/diverge'
+    )
+  })
+})

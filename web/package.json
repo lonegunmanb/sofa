@@ -10,6 +10,15 @@
     "test": "vitest"
   },
   "dependencies": {
+    "@codemirror/autocomplete": "^6.20.4",
+    "@codemirror/commands": "^6.11.2",
+    "@codemirror/language": "^6.13.1",
+    "@codemirror/lint": "^6.9.8",
+    "@codemirror/state": "^6.7.6",
+    "@codemirror/view": "^6.44.2",
+    "@lezer/highlight": "^1.2.5",
+    "codemirror": "^6.0.2",
+    "codemirror-lang-hcl": "^0.2.0",
     "vue": "^3.5.13"
   },
   "devDependencies": {

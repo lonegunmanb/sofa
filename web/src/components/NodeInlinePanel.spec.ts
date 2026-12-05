@@ -417,6 +417,45 @@ describe('NodeInlinePanel log gating', () => {
 })
 
 describe('NodeInlinePanel actions', () => {
+  it('shows provenance badges and opens the reused source node', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        summary: {
+          address: 'worker.a',
+          canonical_address: 'worker.a',
+          kind: 'worker',
+          status: 'SUCCEEDED',
+          current_epoch: 1,
+          reused_from: { source_run_id: 'run-0', source_epoch: 2 },
+          overridden: true
+        }
+      })
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-node-overridden"]').exists()).toBe(true)
+
+    const reused = wrapper.find('[data-testid="inline-node-reused"]')
+    expect(reused.text()).toContain('Reused')
+
+    await reused.trigger('click')
+    expect(wrapper.emitted('open-reused-node')?.[0]).toEqual([
+      { runId: 'run-0', nodeAddr: 'worker.a' }
+    ])
+    wrapper.unmount()
+  })
+
+  it('asks the parent to open the diverge modal for the current node', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    await wrapper.find('[data-testid="inline-diverge"]').trigger('click')
+
+    expect(wrapper.emitted('diverge')?.[0]).toEqual(['worker.a'])
+    wrapper.unmount()
+  })
+
   it('submits the interject form through postBoardMessage with the wait flag', async () => {
     const wrapper = mountPanel()
     await flushPromises()

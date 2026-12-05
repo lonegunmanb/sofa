@@ -21,6 +21,103 @@
   --safe-right: env(safe-area-inset-right, 0px);
 }
 
+/* CodeMirror HCL editor tokens. Every color is a CSS variable so the editor never hard-codes a
+   palette; the `data-editor-theme` blocks re-declare the palettes on the editor host so an explicit
+   `theme` prop selects its own colors even when the root `data-theme` says otherwise. */
+:root,
+[data-theme='dark'] {
+  --cm-bg: #0b1120;
+  --cm-fg: #e2e8f0;
+  --cm-gutter-bg: #0f172a;
+  --cm-gutter-fg: #64748b;
+  --cm-selection: rgb(56 189 248 / 28%);
+  --cm-active-line: rgb(148 163 184 / 8%);
+  --cm-cursor: #38bdf8;
+  --cm-syn-keyword: #c084fc;
+  --cm-syn-string: #86efac;
+  --cm-syn-comment: #64748b;
+  --cm-syn-variable: #7dd3fc;
+  --cm-token-keyword: var(--cm-syn-keyword);
+  --cm-token-string: var(--cm-syn-string);
+  --cm-token-number: #fbbf24;
+  --cm-token-comment: var(--cm-syn-comment);
+  --cm-token-property: var(--cm-syn-variable);
+  --cm-token-label: #f0abfc;
+  --cm-token-operator: #93c5fd;
+  --cm-token-interpolation: #fda4af;
+  --cm-token-punctuation: #94a3b8;
+}
+
+/* Light palette for the HCL editor only; the rest of the dashboard ships a single dark theme. */
+[data-theme='light'] {
+  --cm-bg: #ffffff;
+  --cm-fg: #1e293b;
+  --cm-gutter-bg: #f8fafc;
+  --cm-gutter-fg: #94a3b8;
+  --cm-selection: rgb(2 132 199 / 20%);
+  --cm-active-line: rgb(148 163 184 / 16%);
+  --cm-cursor: #0284c7;
+  --cm-syn-keyword: #7c3aed;
+  --cm-syn-string: #15803d;
+  --cm-syn-comment: #94a3b8;
+  --cm-syn-variable: #0369a1;
+  --cm-token-keyword: var(--cm-syn-keyword);
+  --cm-token-string: var(--cm-syn-string);
+  --cm-token-number: #b45309;
+  --cm-token-comment: var(--cm-syn-comment);
+  --cm-token-property: var(--cm-syn-variable);
+  --cm-token-label: #a21caf;
+  --cm-token-operator: #2563eb;
+  --cm-token-interpolation: #be123c;
+  --cm-token-punctuation: #64748b;
+}
+
+.hcl-code-editor[data-editor-theme='dark'] {
+  --cm-bg: #0b1120;
+  --cm-fg: #e2e8f0;
+  --cm-gutter-bg: #0f172a;
+  --cm-gutter-fg: #64748b;
+  --cm-selection: rgb(56 189 248 / 28%);
+  --cm-active-line: rgb(148 163 184 / 8%);
+  --cm-cursor: #38bdf8;
+  --cm-syn-keyword: #c084fc;
+  --cm-syn-string: #86efac;
+  --cm-syn-comment: #64748b;
+  --cm-syn-variable: #7dd3fc;
+  --cm-token-keyword: var(--cm-syn-keyword);
+  --cm-token-string: var(--cm-syn-string);
+  --cm-token-number: #fbbf24;
+  --cm-token-comment: var(--cm-syn-comment);
+  --cm-token-property: var(--cm-syn-variable);
+  --cm-token-label: #f0abfc;
+  --cm-token-operator: #93c5fd;
+  --cm-token-interpolation: #fda4af;
+  --cm-token-punctuation: #94a3b8;
+}
+
+.hcl-code-editor[data-editor-theme='light'] {
+  --cm-bg: #ffffff;
+  --cm-fg: #1e293b;
+  --cm-gutter-bg: #f8fafc;
+  --cm-gutter-fg: #94a3b8;
+  --cm-selection: rgb(2 132 199 / 20%);
+  --cm-active-line: rgb(148 163 184 / 16%);
+  --cm-cursor: #0284c7;
+  --cm-syn-keyword: #7c3aed;
+  --cm-syn-string: #15803d;
+  --cm-syn-comment: #94a3b8;
+  --cm-syn-variable: #0369a1;
+  --cm-token-keyword: var(--cm-syn-keyword);
+  --cm-token-string: var(--cm-syn-string);
+  --cm-token-number: #b45309;
+  --cm-token-comment: var(--cm-syn-comment);
+  --cm-token-property: var(--cm-syn-variable);
+  --cm-token-label: #a21caf;
+  --cm-token-operator: #2563eb;
+  --cm-token-interpolation: #be123c;
+  --cm-token-punctuation: #64748b;
+}
+
 @supports (height: 100dvh) {
   :root {
     --app-vh: 100dvh;

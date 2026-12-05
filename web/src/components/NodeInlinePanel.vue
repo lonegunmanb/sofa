@@ -44,6 +44,25 @@ const props = withDefaults(
   { liveLogs: () => [], liveLogsRevision: 0, active: true }
 )
 
+const emit = defineEmits<{
+  (e: 'diverge', nodeAddr: string): void
+  (e: 'open-reused-node', payload: { runId: string; nodeAddr: string }): void
+}>()
+
+/** Diverge provenance of the current node, taken from the node detail summary. */
+const provenance = computed(() => {
+  const summary = detail.value?.summary
+  if (!summary) return null
+  const reusedFrom = summary.reused_from
+  const overridden = summary.overridden === true
+  if (!reusedFrom && !overridden) return null
+  return {
+    reusedFrom,
+    overridden,
+    nodeAddr: summary.canonical_address || summary.address || nodeAddr
+  }
+})
+
 const TAIL_LINES = 500
 const BOARD_REFRESH_DEBOUNCE_MS = 150
 
@@ -508,7 +527,7 @@ async function copyWorkBranch() {
 </script>
 
 <template>
-  <div class="node-inline-panel" data-testid="node-inline-panel">
+  <div class="node-inline-panel" data-testid="node-inline-panel" :data-node-addr="nodeAddr">
     <div class="inline-tabs" role="tablist">
       <button
         type="button"
@@ -540,6 +559,31 @@ async function copyWorkBranch() {
       >
         Actions
       </button>
+    </div>
+
+    <div v-if="provenance" class="inline-provenance">
+      <button
+        v-if="provenance.reusedFrom"
+        type="button"
+        class="provenance-badge reused"
+        data-testid="inline-node-reused"
+        :title="`Reused from run ${provenance.reusedFrom.source_run_id}`"
+        @click="
+          emit('open-reused-node', {
+            runId: provenance.reusedFrom.source_run_id,
+            nodeAddr: provenance.nodeAddr
+          })
+        "
+      >
+        Reused · epoch {{ provenance.reusedFrom.source_epoch }}
+      </button>
+      <span
+        v-if="provenance.overridden"
+        class="provenance-badge overridden"
+        data-testid="inline-node-overridden"
+      >
+        Overridden
+      </span>
     </div>
 
     <p v-if="detailError" class="error-text" data-testid="inline-detail-error">{{ detailError }}</p>
@@ -650,6 +694,16 @@ async function copyWorkBranch() {
       class="inline-panel-body"
       data-testid="inline-panel-actions"
     >
+      <div class="inline-actions-bar">
+        <button
+          type="button"
+          class="btn"
+          data-testid="inline-diverge"
+          @click="emit('diverge', nodeAddr)"
+        >
+          Diverge from this node
+        </button>
+      </div>
       <div class="conversation-stream">
         <p v-if="!streamRows.length" class="muted">No conversation yet.</p>
         <template v-for="row in streamRows" :key="row.entry.id">
@@ -847,6 +901,40 @@ async function copyWorkBranch() {
   min-width: 0;
 }
 
+.inline-provenance {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 0 0;
+}
+
+.provenance-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 8px;
+  border: 1px solid var(--border, #1f2937);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2, #94a3b8);
+  font-size: 0.7rem;
+  white-space: nowrap;
+}
+
+.provenance-badge.reused {
+  border-color: var(--purple, #8b5cf6);
+  color: var(--purple, #8b5cf6);
+  cursor: pointer;
+}
+
+.provenance-badge.reused:hover {
+  background: color-mix(in srgb, var(--purple, #8b5cf6) 14%, transparent);
+}
+
+.provenance-badge.overridden {
+  border-color: var(--accent, #38bdf8);
+  color: var(--accent, #38bdf8);
+}
+
 .inline-tabs {
   display: flex;
   gap: 0.25rem;
@@ -927,6 +1015,13 @@ async function copyWorkBranch() {
   align-items: center;
   gap: 0.4rem;
   flex-wrap: wrap;
+}
+
+.inline-actions-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
 }
 
 .conversation-stream {

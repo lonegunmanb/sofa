@@ -19,8 +19,9 @@ import {
 } from '../api/client'
 import type { LogEvent, NodeRunSummary, NodeStatus, RunDetailResponse, RunStatus, WSEvent } from '../api/types'
 import { logEventFromWSEvent } from '../lib/liveLog'
-import { buildRunNodeShareUrl, currentRoute, replaceRunNodeQuery } from '../router'
+import { buildRunNodeShareUrl, currentRoute, navigateTo, replaceRunNodeQuery } from '../router'
 import DagCanvas from '../components/DagCanvas.vue'
+import NodeDivergeModal from '../components/NodeDivergeModal.vue'
 import NodeInlinePanel from '../components/NodeInlinePanel.vue'
 import NodeInspectorDrawer from '../components/NodeInspectorDrawer.vue'
 import RunSideDrawer from '../components/RunSideDrawer.vue'
@@ -45,6 +46,53 @@ const loading = ref(false)
 const errorMessage = ref('')
 const revealSensitive = ref(false)
 const wsStatus = ref<'connecting' | 'open' | 'closed' | 'error'>('closed')
+
+/** Node whose diverge modal is open. Local view state; there is no global store for this. */
+const divergeNodeAddr = ref('')
+const divergeOpen = ref(false)
+
+const lineage = computed(() => run.value?.lineage)
+const hasLineage = computed(() => Boolean(lineage.value))
+const parentRunHref = computed(() =>
+  lineage.value ? `/runs/${encodeURIComponent(lineage.value.parent_run_id)}` : ''
+)
+
+const lineageText = computed(() => {
+  const current = lineage.value
+  if (!current) return ''
+  const base = `diverged from ${current.diverged_from_node}`
+  return current.base_mode ? `${base} (${current.base_mode})` : base
+})
+
+function openParentRun(): void {
+  if (lineage.value) navigateTo(parentRunHref.value)
+}
+
+/** Follow a Reused badge back to the node that produced this result in the parent run. */
+function openReusedNode(payload: { runId: string; nodeAddr: string }): void {
+  if (!payload?.runId) return
+  const node = encodeURIComponent(payload.nodeAddr)
+  navigateTo(`/runs/${encodeURIComponent(payload.runId)}?node=${node}`)
+}
+
+/** True only while the rendered payload belongs to the run the route currently names. */
+const payloadOwnsRoute = computed(
+  () => Boolean(run.value) && run.value!.run_id === props.runId
+)
+
+function openDivergeModal(nodeAddr: string): void {
+  // While `getRun` for the destination route is in flight the previous run's payload is still
+  // rendered, so its cards are clickable. Admitting one would pair the destination run id with a
+  // source-run node and could launch a diverge the operator never asked for.
+  if (!payloadOwnsRoute.value) return
+  if (!findNode(nodeAddr)) return
+  divergeNodeAddr.value = nodeAddr
+  divergeOpen.value = true
+}
+
+function closeDivergeModal(): void {
+  divergeOpen.value = false
+}
 
 const focusedNodeAddr = ref('')
 const expandedNodeAddrs = shallowRef<Set<string>>(new Set<string>())
@@ -190,17 +238,26 @@ async function primePanelLogs(nodeAddr: string) {
   }
 }
 
+/** Monotonic revision so a response for a run the route already left can never be installed. */
+let runLoadSeq = 0
+
 async function loadRun() {
   if (!props.runId) return
+  const seq = ++runLoadSeq
+  const runId = props.runId
+  const isCurrent = () => seq === runLoadSeq && runId === props.runId
   loading.value = true
   errorMessage.value = ''
   try {
-    run.value = await getRun(props.runId, revealSensitive.value)
+    const payload = await getRun(runId, revealSensitive.value)
+    if (!isCurrent()) return
+    run.value = payload
     deepLinkInput.value = buildRunNodeShareUrl(props.runId, currentRoute.value.nodeAddr)
   } catch (err) {
+    if (!isCurrent()) return
     errorMessage.value = err instanceof Error ? err.message : 'Failed to load run'
   } finally {
-    loading.value = false
+    if (isCurrent()) loading.value = false
   }
 }
 
@@ -292,6 +349,11 @@ watch(
     expandedNodeAddrs.value = new Set<string>()
     drawerNodeAddr.value = ''
     sheetNodeAddr.value = ''
+    // The diverge modal belongs to the run it was opened from. Left open across a run change it
+    // would rebind to the destination run with the old node address and launch a diverge for a
+    // node the operator never selected there.
+    divergeNodeAddr.value = ''
+    divergeOpen.value = false
     urlOwnedNodeAddr = ''
     resetLiveLogs()
     void loadRun()
@@ -548,6 +610,16 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
         <strong class="mono run-id" :title="runId">{{ runId }}</strong>
         <span v-if="run" class="badge">{{ run.namespace }}</span>
         <span v-if="run" class="badge" :class="`status-${run.status}`">{{ run.status }}</span>
+        <a
+          v-if="hasLineage"
+          class="lineage-badge"
+          data-testid="lineage-parent-link"
+          :href="parentRunHref"
+          :title="lineageText"
+          @click.prevent="openParentRun"
+        >
+          <span data-testid="lineage-badge">{{ lineageText }}</span>
+        </a>
         <span v-if="loading" class="badge loading-badge" data-testid="run-loading">Loading…</span>
         <span class="badge mono ws-badge" :title="`WebSocket ${wsStatus}`">WS: {{ wsStatus }}</span>
       </div>
@@ -661,6 +733,7 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
           @toggle-expand="handleToggleExpand"
           @share-node-url="handleShareNode"
           @toggle-unfold-groups="unfoldSucceededGroups = !unfoldSucceededGroups"
+          @open-reused-node="openReusedNode"
         >
           <template #expanded="{ node }">
             <NodeInlinePanel
@@ -671,6 +744,8 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
               :live-logs="logsFor(node.canonical_address || node.address)"
               :live-logs-revision="logRevisionFor(node.canonical_address || node.address)"
               :active="true"
+              @diverge="openDivergeModal"
+              @open-reused-node="openReusedNode"
             />
           </template>
         </DagCanvas>
@@ -739,11 +814,24 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
               :live-logs="sheetLogs"
               :live-logs-revision="sheetLogsSeq"
               :active="true"
+              @diverge="openDivergeModal"
+              @open-reused-node="openReusedNode"
             />
           </div>
         </section>
       </div>
     </Teleport>
+
+    <NodeDivergeModal
+      v-if="divergeNodeAddr"
+      :run-id="runId"
+      :node-addr="divergeNodeAddr"
+      :open="divergeOpen"
+      :namespace="run?.namespace ?? 'default'"
+      :lineage="lineage"
+      @update:open="divergeOpen = $event"
+      @created="closeDivergeModal"
+    />
   </section>
 </template>
 
@@ -776,6 +864,25 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.lineage-badge {
+  display: inline-flex;
+  padding: 0.1rem 0.5rem;
+  border: 1px solid var(--purple);
+  border-radius: 999px;
+  color: var(--purple);
+  font-size: 0.72rem;
+  max-width: 22rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.lineage-badge:hover {
+  background: color-mix(in srgb, var(--purple) 14%, transparent);
 }
 
 .workspace-controls {
