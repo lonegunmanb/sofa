@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -44,6 +45,9 @@ const (
 	shaMerge  = "5555555555555555555555555555555555555555"
 	shaRew    = "6666666666666666666666666666666666666666"
 	shaMerge2 = "7777777777777777777777777777777777777777"
+	// shaPR is the commit a trap merges a PR into: a real SHA because a pinned baseline is
+	// anchored in the git.Ledger, which rejects anything that is not 40 lowercase hex characters.
+	shaPR = "8888888888888888888888888888888888888888"
 )
 
 type memoryStateManager struct {
@@ -168,6 +172,7 @@ type fakeNodeRecord struct {
 	advanceCalls []node.AdvanceForReworkReq
 	resetCalls   []node.ResetForRerunReq
 	cards        []node.DecisionCard
+	seedCalls    []node.SeedReusedNodeReq
 	afterSteps   []node.AfterStepRecord
 }
 
@@ -176,6 +181,10 @@ type fakeNodeController struct {
 	records         map[string]*fakeNodeRecord
 	startStatus     node.NodeStatus
 	advanceFailures int
+	// seedHook injects SeedReusedNode behaviour per attempt: a non-nil error simulates an RPC
+	// failure and a non-nil response simulates a refusal (Accepted=false at a given epoch).
+	seedHook     func(runID, addr string, attempt int) (*node.SeedReusedNodeResp, error)
+	seedAttempts map[string]int
 	// onResetForRerun observes RunActor-persisted state at the moment ResetForRerun is called,
 	// i.e. after the cascade reset and before the follow-up Reconcile can re-derive any field.
 	onResetForRerun func(runID, addr string)
@@ -219,6 +228,39 @@ func (f *fakeNodeController) StartOrResume(_ context.Context, runID, canonicalNo
 		Epoch:    rec.epoch,
 		Status:   status,
 	}, nil
+}
+
+func (f *fakeNodeController) SeedReusedNode(_ context.Context, runID, canonicalNodeAddr string, req *node.SeedReusedNodeReq) (*node.SeedReusedNodeResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.seedAttempts == nil {
+		f.seedAttempts = make(map[string]int)
+	}
+	attemptKey := f.key(runID, canonicalNodeAddr)
+	f.seedAttempts[attemptKey]++
+	if f.seedHook != nil {
+		resp, err := f.seedHook(runID, canonicalNodeAddr, f.seedAttempts[attemptKey])
+		if err != nil {
+			return nil, err
+		}
+		if resp != nil {
+			return resp, nil
+		}
+	}
+	rec := f.getOrInit(runID, canonicalNodeAddr)
+	if len(rec.seedCalls) > 0 {
+		return &node.SeedReusedNodeResp{AlreadySeeded: true, Epoch: rec.epoch, Status: rec.status}, nil
+	}
+	rec.seedCalls = append(rec.seedCalls, *req)
+	rec.status = node.StatusSucceeded
+	return &node.SeedReusedNodeResp{Seeded: true, Epoch: rec.epoch, Status: node.StatusSucceeded}, nil
+}
+
+// seedAttemptCount reports how many SeedReusedNode RPCs reached a node.
+func (f *fakeNodeController) seedAttemptCount(runID, addr string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.seedAttempts[f.key(runID, addr)]
 }
 
 func (f *fakeNodeController) PauseNode(_ context.Context, runID, canonicalNodeAddr string, req *node.PauseNodeReq) (*node.PauseNodeResp, error) {
@@ -352,6 +394,7 @@ func (f *fakeNodeController) snapshot(runID, addr string) fakeNodeRecord {
 	cp.startEpochs = slices.Clone(rec.startEpochs)
 	cp.advanceCalls = slices.Clone(rec.advanceCalls)
 	cp.resetCalls = slices.Clone(rec.resetCalls)
+	cp.seedCalls = slices.Clone(rec.seedCalls)
 	cp.afterSteps = slices.Clone(rec.afterSteps)
 	cp.cards = slices.Clone(rec.cards)
 	return cp
@@ -452,6 +495,15 @@ type fakeGitAdapter struct {
 	deletedBranches []git.BranchTarget
 	pushedCommits   []string
 	resolvedRefs    []string
+	anchors         []string
+	anchorAuths     []git.AuthConfig
+	anchorExpected  []string
+	anchorErr       error
+	anchorGate      chan struct{}
+	// anchorHold lets a test block one specific publication (by target commit and/or branch) while
+	// every other publication proceeds, so a crash window can be reproduced without stalling the
+	// publications the fixture needs first.
+	anchorHold func(commitSHA, targetBranch string) (chan struct{}, bool)
 }
 
 func newFakeGitAdapter() *fakeGitAdapter {
@@ -506,14 +558,103 @@ func (g *fakeGitAdapter) DeleteRemoteBranch(_ context.Context, repoURL, remoteBr
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.deletedBranches = append(g.deletedBranches, git.BranchTarget{RepoURL: repoURL, Branch: remoteBranch})
+	delete(g.branchSHAs, repoURL+"\x00"+remoteBranch)
+	delete(g.branchSHAs, remoteBranch)
 	return nil
 }
+
+// setBranchSHA publishes a branch on the fake remote.
+func (g *fakeGitAdapter) setBranchSHA(repoURL, branch, sha string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.branchSHAs[repoURL+"\x00"+branch] = sha
+}
+
+// knownBranch reports whether the fake remote still carries (repoURL, branch).
+func (g *fakeGitAdapter) knownBranch(repoURL, branch string) (string, bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if sha, ok := g.branchSHAs[repoURL+"\x00"+branch]; ok {
+		return sha, true
+	}
+	sha, ok := g.branchSHAs[branch]
+	return sha, ok
+}
+
+// restartRemote returns an independent adapter that observes the same remote state but records its
+// own calls, so a rebuilt RunActor can be given a clean boundary without losing the published tips.
+func (g *fakeGitAdapter) restartRemote() *fakeGitAdapter {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	fresh := newFakeGitAdapter()
+	for k, v := range g.branchSHAs {
+		fresh.branchSHAs[k] = v
+	}
+	return fresh
+}
+
 func (g *fakeGitAdapter) RebaseCandidate(_ context.Context, _, _, _, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
 	return git.RebaseOutcome{}, nil
 }
 
 func (g *fakeGitAdapter) IntegrateCandidate(_ context.Context, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
 	return git.RebaseOutcome{}, nil
+}
+
+// AnchorBranchAtCommit publishes a `sofa/base/...` anchor exactly like the CLI adapter: the ref
+// then serves the pinned commit for every later fetch, even after the source branch is rewritten.
+// A non-fast-forward move is only allowed with the lease the RunActor derived from the ledger,
+// mirroring `git push --force-with-lease` on a real remote.
+func (g *fakeGitAdapter) AnchorBranchAtCommit(_ context.Context, repoURL, commitSHA, targetBranch, expectedOldSHA string, auth git.AuthConfig) error {
+	g.mu.Lock()
+	gate := g.anchorGate
+	hold := g.anchorHold
+	g.mu.Unlock()
+	if hold != nil {
+		if ch, ok := hold(commitSHA, targetBranch); ok && ch != nil {
+			<-ch
+		}
+	}
+	if gate != nil {
+		<-gate
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.anchorErr != nil {
+		return g.anchorErr
+	}
+	if tip := g.branchSHAs[repoURL+"\x00"+targetBranch]; tip != "" && tip != commitSHA {
+		if expectedOldSHA == "" {
+			return errors.New("non-fast-forward")
+		}
+		if expectedOldSHA != tip {
+			return errors.New("stale info: remote ref moved")
+		}
+	}
+	g.anchors = append(g.anchors, repoURL+"\x00"+targetBranch+"\x00"+commitSHA)
+	g.anchorAuths = append(g.anchorAuths, auth)
+	g.anchorExpected = append(g.anchorExpected, expectedOldSHA)
+	g.branchSHAs[repoURL+"\x00"+targetBranch] = commitSHA
+	g.branchSHAs[targetBranch] = commitSHA
+	return nil
+}
+
+func (g *fakeGitAdapter) anchorCredentials() []git.AuthConfig {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.anchorAuths)
+}
+
+func (g *fakeGitAdapter) anchorLeases() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.anchorExpected)
+}
+
+func (g *fakeGitAdapter) anchored() []string {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.anchors)
 }
 
 func (g *fakeGitAdapter) resolved() []string {
@@ -807,15 +948,36 @@ type runHarness struct {
 	runClient  run.RunClient
 }
 
+// sharedRunDeps lets several RunActors act on the same remote repository and blob store, which is
+// exactly what a forked Run does: deleting the parent must not take the child's refs or objects
+// with it.
+type sharedRunDeps struct {
+	blobStore  *blob.LocalStore
+	gitAdapter *fakeGitAdapter
+}
+
 func newRunHarness(t *testing.T, runID string) *runHarness {
 	t.Helper()
+	return newRunHarnessWithDeps(t, runID, nil)
+}
+
+func newRunHarnessWithDeps(t *testing.T, runID string, deps *sharedRunDeps) *runHarness {
+	t.Helper()
 	ctx := context.Background()
-	bs, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
-	require.NoError(t, err)
+	var bs *blob.LocalStore
+	var gitAdapter *fakeGitAdapter
+	if deps != nil && deps.blobStore != nil && deps.gitAdapter != nil {
+		bs = deps.blobStore
+		gitAdapter = deps.gitAdapter
+	} else {
+		var err error
+		bs, err = blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+		require.NoError(t, err)
+		gitAdapter = newFakeGitAdapter()
+	}
 
 	nodeCtrl := newFakeNodeController()
 	mergeCtrl := newFakeMergeController()
-	gitAdapter := newFakeGitAdapter()
 	cfgMgr := newFakeConfigManager()
 	remSched := newFakeReminderScheduler()
 	events := &fakeEventPublisher{}
@@ -1287,7 +1449,9 @@ output "integrated" {
 		byMerge[e.MergeNodeAddr] = e
 		assert.Equal(t, "worker.b", e.SourceNodeAddr)
 		assert.Equal(t, bBranch, e.CandidateBranch)
-		assert.Equal(t, aBranch, e.BasedSource, "base branch must stay worker.a")
+		assert.Equal(t, git.BaseBranchName(h.runID, e.MergeNodeAddr), e.BasedSource,
+			"the merge base must be the merge node's durable anti-GC anchor, never the candidate branch")
+		assert.Equal(t, shaW1, e.BaseSHA, "the merge base SHA must be pinned")
 	}
 	require.Contains(t, byMerge, "merge.pre")
 	require.Contains(t, byMerge, "merge.integrate")
@@ -2040,7 +2204,11 @@ preserve "keep_w1" {
 	}
 	assert.NotContains(t, deletedBranches, "main")
 	assert.NotContains(t, deletedBranches, w1Branch, "preserve block must protect worker.w1.work_branch")
-	assert.ElementsMatch(t, []string{ckpt1, ckpt2, w2Branch}, deletedBranches)
+	assert.ElementsMatch(t, []string{
+		ckpt1, ckpt2, w2Branch,
+		git.BaseBranchName(h.runID, "worker.w1"),
+		git.BaseBranchName(h.runID, "worker.w2"),
+	}, deletedBranches)
 
 	_, statErr := h.blobStore.Stat(h.ctx, meta.Key)
 	assert.ErrorIs(t, statErr, blob.ErrNotFound)
@@ -5057,4 +5225,1308 @@ worker "w1" {
 	}
 	require.Len(t, third.TrapDecisions, 1)
 	assert.NotEqual(t, "mutated question", third.TrapDecisions[0].Question)
+}
+
+const divergeRepoURL = "https://github.com/example/sofa.git"
+
+func divergePipelinePlan() string {
+	return `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "plan" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "Plan"
+}
+
+worker "impl" {
+  upstream      = worker.plan
+  model         = "gpt-5"
+  system_prompt = "Implement"
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = [worker.impl]
+}
+
+output "merged_sha" {
+  value = merge.integrate.commit_sha
+}
+`
+}
+
+func TestRunActor_StartRunSeededDivergedRunSkipsReusedUpstream(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+
+	// The child only ever owns refs under its own run id: the fork anchors the reused commits at
+	// `sofa/work/run-2/...` / `sofa/base/run-2/...` so the child's cleanup can never delete a
+	// parent ref.
+	reusedBranch := git.WorkBranchName(h.runID, "worker.plan")
+	reusedAnchor := git.BaseBranchName(h.runID, "worker.plan")
+	result := `{"slices":3}`
+	reusedArtifact := artifact.PublishedArtifact{
+		ID:      "art-plan-1",
+		Name:    "plan",
+		Type:    "file",
+		RelPath: "plan.json",
+	}
+
+	startResp, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+		Lineage: &run.DivergeLineage{
+			ParentRunID:      "run-1",
+			DivergedFromNode: "worker.impl",
+			BaseMode:         "work_head",
+		},
+		SeededNodes: map[string]run.SeededNodeSpec{
+			"worker.plan": {
+				Status:      node.StatusSucceeded,
+				BasedSource: "main",
+				BaseSHA:     shaBase,
+				RepoURL:     divergeRepoURL,
+				WorkBranch:  reusedBranch,
+				CommitSHA:   shaW1,
+				Result:      &result,
+				Artifacts:   []artifact.PublishedArtifact{reusedArtifact},
+				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+			},
+		},
+		SeededArtifacts: map[string]artifact.PublishedArtifact{reusedArtifact.ID: reusedArtifact},
+		SeededLedgerEntries: []git.BranchEntry{
+			{RepoURL: divergeRepoURL, Branch: reusedBranch, BaseSHA: shaBase, Kind: git.KindWorkBranch, OwnerNode: "worker.plan", Epoch: 1, Registered: true},
+			{RepoURL: divergeRepoURL, Branch: reusedAnchor, BaseSHA: shaBase, Kind: git.KindBaseBranch, OwnerNode: "worker.plan", Epoch: 1, Registered: true},
+		},
+		PinnedNodeBases: map[string]run.PinnedBaseSpec{
+			"worker.impl": {RepoURL: divergeRepoURL, BasedSource: reusedBranch, BaseSHA: shaW1},
+		},
+	})
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted, startResp.ErrorMessage)
+	assert.Equal(t, run.RunStatusRunning, startResp.Status)
+
+	planRec := h.nodeCtrl.snapshot(h.runID, "worker.plan")
+	assert.Zero(t, planRec.startCalls, "a seeded upstream must never be dispatched")
+	require.Len(t, planRec.seedCalls, 1, "the reused worker must be seeded into its NodeActor")
+	assert.Equal(t, shaW1, planRec.seedCalls[0].CommitSHA)
+	assert.Equal(t, shaBase, planRec.seedCalls[0].BaseSHA)
+	assert.Equal(t, "main", planRec.seedCalls[0].BasedSource)
+	assert.JSONEq(t, result, *planRec.seedCalls[0].Result)
+	require.Len(t, planRec.seedCalls[0].Artifacts, 1)
+	assert.Equal(t, "art-plan-1", planRec.seedCalls[0].Artifacts[0].ID)
+	assert.Equal(t, node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1}, planRec.seedCalls[0].ReusedFrom)
+
+	implRec := h.nodeCtrl.snapshot(h.runID, "worker.impl")
+	require.Equal(t, 1, implRec.startCalls, "the diverged start node must dispatch in the first reconcile")
+	require.NotNil(t, implRec.lastReq)
+	assert.Equal(t, shaW1, implRec.lastReq.BaseSHA, "the diverged node must start from its pinned base")
+	assert.Equal(t, reusedBranch, implRec.lastReq.BasedSource)
+
+	state, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	require.NotNil(t, state.Lineage)
+	assert.Equal(t, "run-1", state.Lineage.ParentRunID)
+	assert.Equal(t, "worker.impl", state.Lineage.DivergedFromNode)
+	assert.Equal(t, "work_head", state.Lineage.BaseMode)
+
+	var reused *run.NodeRunSummary
+	for i := range state.Nodes {
+		if state.Nodes[i].CanonicalAddress == "worker.plan" {
+			reused = &state.Nodes[i]
+		}
+	}
+	require.NotNil(t, reused)
+	assert.Equal(t, node.StatusSucceeded, reused.Status)
+	assert.Equal(t, shaW1, reused.CommitSHA)
+	assert.Equal(t, reusedBranch, reused.WorkBranch)
+	require.Len(t, reused.Artifacts, 1)
+
+	var anchors []string
+	for _, entry := range state.Ledger.Entries {
+		if entry.Kind == git.KindBaseBranch {
+			anchors = append(anchors, entry.Branch)
+		}
+	}
+	assert.Contains(t, anchors, reusedAnchor, "the seed ledger must carry the base anchor so DeleteRun can clean it")
+	assert.Contains(t, state.PublishedArtifacts, "art-plan-1")
+
+	implBranch := git.WorkBranchName(h.runID, "worker.impl")
+	h.completeNode(t, "worker.impl", implBranch, shaW2, nil)
+	enqueued := h.mergeCtrl.enqueuedSnapshots()
+	require.Len(t, enqueued, 1)
+	assert.Equal(t, "worker.impl", enqueued[0].SourceNodeAddr)
+	deliverMergeSuccess(t, h, "worker.impl", 1, implBranch, shaW2)
+
+	st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusSucceeded, st.Status)
+	assert.Zero(t, h.nodeCtrl.snapshot(h.runID, "worker.plan").startCalls,
+		"the reused upstream must stay skipped for the whole run")
+}
+
+func TestRunActor_StartRunSeedsExpandedDynamicChildren(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2-dyn")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+dynamic_worker "tasks" {
+  workers = [
+    for item_key in toset(["a", "b"]) : {
+      name          = item_key
+      upstream      = source.project
+      model         = "gpt-5"
+      system_prompt = "Do ${item_key}"
+    }
+  ]
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = dynamic_worker.tasks
+}
+`,
+	})
+
+	// The reused set of an expanded dynamic_worker is the aggregate node plus its completed child
+	// instances. The seeded expansion metadata is deliberately different from what the plan would
+	// evaluate (reverse key order and a marker element) so a re-expansion would be observable.
+	seededElemB, err := run.EncodeWireValue(cty.ObjectVal(map[string]cty.Value{
+		"name":          cty.StringVal("b"),
+		"system_prompt": cty.StringVal("seeded-b"),
+	}))
+	require.NoError(t, err)
+	seededElemA, err := run.EncodeWireValue(cty.ObjectVal(map[string]cty.Value{
+		"name":          cty.StringVal("a"),
+		"system_prompt": cty.StringVal("seeded-a"),
+	}))
+	require.NoError(t, err)
+	seeded := map[string]run.SeededNodeSpec{
+		"dynamic_worker.tasks": {
+			Status:          node.StatusSucceeded,
+			Kind:            "dynamic_worker",
+			DynamicExpanded: true,
+			DynamicKeys:     []string{"b", "a"},
+			DynamicElements: map[string]run.WireValue{"b": seededElemB, "a": seededElemA},
+			ReusedFrom:      &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+		},
+	}
+	for i, key := range []string{"a", "b"} {
+		addr := "dynamic_worker.tasks[" + key + "]"
+		seeded[addr] = run.SeededNodeSpec{
+			Status:      node.StatusSucceeded,
+			Kind:        "worker",
+			BasedSource: "main",
+			BaseSHA:     shaBase,
+			RepoURL:     divergeRepoURL,
+			WorkBranch:  git.WorkBranchName(h.runID, addr),
+			CommitSHA:   []string{shaW1, shaW2}[i],
+			ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+		}
+	}
+
+	_, err = h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+		Lineage: &run.DivergeLineage{
+			ParentRunID:      "run-1",
+			DivergedFromNode: "merge.integrate",
+			BaseMode:         "base",
+		},
+		SeededNodes: seeded,
+		SeededLedgerEntries: []git.BranchEntry{
+			{RepoURL: divergeRepoURL, Branch: git.BaseBranchName(h.runID, "dynamic_worker.tasks[a]"), BaseSHA: shaBase, Kind: git.KindBaseBranch, OwnerNode: "dynamic_worker.tasks[a]", Epoch: 1, Registered: true},
+		},
+	})
+	require.NoError(t, err)
+
+	parentState, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	var parentNode *run.NodeRunSummary
+	instanceAddrs := map[string]bool{}
+	for i := range parentState.Nodes {
+		switch parentState.Nodes[i].CanonicalAddress {
+		case "dynamic_worker.tasks":
+			parentNode = &parentState.Nodes[i]
+		default:
+			instanceAddrs[parentState.Nodes[i].CanonicalAddress] = true
+		}
+	}
+	require.NotNil(t, parentNode)
+	assert.Equal(t, node.StatusSucceeded, parentNode.Status,
+		"the reused expanded parent must stay SUCCEEDED")
+	assert.Equal(t, map[string]bool{
+		"dynamic_worker.tasks[a]": true,
+		"dynamic_worker.tasks[b]": true,
+		"merge.integrate":         true,
+	}, instanceAddrs,
+		"reconcile must not re-expand the reused dynamic_worker into new instances")
+
+	persisted := loadPersistedRunStateMap(t, h.runSM)
+	parentRec := persistedNodeRecord(t, persisted, "dynamic_worker.tasks")
+	assert.Equal(t, []any{"b", "a"}, parentRec["dynamic_keys"],
+		"the seeded expansion keys must not be re-evaluated from the plan")
+	elements, ok := parentRec["dynamic_elements"].(map[string]any)
+	require.True(t, ok, "the persisted parent must keep its seeded dynamic elements")
+	require.Contains(t, elements, "b")
+	expectedElem := map[string]any{}
+	rawElem, err := json.Marshal(seededElemB)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(rawElem, &expectedElem))
+	assert.Equal(t, expectedElem, elements["b"],
+		"the seeded expansion element must survive reconcile untouched")
+
+	for _, key := range []string{"a", "b"} {
+		addr := "dynamic_worker.tasks[" + key + "]"
+		rec := h.nodeCtrl.snapshot(h.runID, addr)
+		assert.Zero(t, rec.startCalls, "%s is reused and must not be dispatched", addr)
+		require.Len(t, rec.seedCalls, 1, "%s must be seeded into its NodeActor", addr)
+	}
+	enqueued := h.mergeCtrl.enqueuedSnapshots()
+	require.Len(t, enqueued, 2, "both seeded children must stream into the merge")
+	for _, e := range enqueued {
+		assert.NotEmpty(t, e.CandidateBranch)
+	}
+
+	mergeBranch := git.WorkBranchName(h.runID, "merge.integrate")
+	deliverMergeSuccess(t, h, "dynamic_worker.tasks[a]", 1, mergeBranch, shaW1)
+	deliverMergeSuccess(t, h, "dynamic_worker.tasks[b]", 1, mergeBranch, shaW2)
+
+	st, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusSucceeded, st.Status)
+	for _, key := range []string{"a", "b"} {
+		addr := "dynamic_worker.tasks[" + key + "]"
+		assert.Zero(t, h.nodeCtrl.snapshot(h.runID, addr).startCalls)
+	}
+}
+
+func TestRunActor_SeededDivergedRunSurvivesParentRunDeletion(t *testing.T) {
+	t.Parallel()
+
+	// One remote repository and one blob store shared by both Runs: this is what makes the test a
+	// self-containment proof, because deleting the parent really deletes the objects the child
+	// would otherwise be borrowing.
+	hParent := newRunHarness(t, "run-1")
+	deps := &sharedRunDeps{blobStore: hParent.blobStore, gitAdapter: hParent.gitAdapter}
+	hChild := newRunHarnessWithDeps(t, "run-2", deps)
+	require.Same(t, hParent.gitAdapter, hChild.gitAdapter, "both Runs must talk to the same remote")
+	require.Same(t, hParent.blobStore, hChild.blobStore, "both Runs must read the same blob store")
+
+	parentPlanBranch := git.WorkBranchName("run-1", "worker.plan")
+	parentAnchor := git.BaseBranchName("run-1", "worker.plan")
+	parentCkpt := git.CheckpointBranchName("run-1", "worker.plan", 1)
+	childPlanBranch := git.WorkBranchName("run-2", "worker.plan")
+	childAnchor := git.BaseBranchName("run-2", "worker.plan")
+
+	// The parent produces a real artifact object and its own refs on the shared remote.
+	parentArtifactKey := "runs/run-1/artifacts/art-plan-1"
+	childArtifactKey := "runs/run-2/artifacts/art-plan-1"
+	_, err := hParent.blobStore.Put(hParent.ctx, parentArtifactKey, strings.NewReader("parent-plan-bytes"), "")
+	// The fork copies the reused artifact under the child's own prefix before the child starts.
+	_, err = hChild.blobStore.Put(hChild.ctx, childArtifactKey, strings.NewReader("parent-plan-bytes"), "")
+	hParent.gitAdapter.setBranchSHA(divergeRepoURL, parentPlanBranch, shaW1)
+	hParent.gitAdapter.setBranchSHA(divergeRepoURL, parentAnchor, shaBase)
+	hParent.gitAdapter.setBranchSHA(divergeRepoURL, parentCkpt, shaW1)
+	hParent.gitAdapter.setBranchSHA(divergeRepoURL, childPlanBranch, shaW1)
+	hParent.gitAdapter.setBranchSHA(divergeRepoURL, childAnchor, shaW1)
+
+	metaParent, _ := buildAndStoreSofaPlan(t, hParent.ctx, hParent.blobStore, hParent.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	_, err = hParent.runClient.StartRun(hParent.ctx, &run.StartRunReq{
+		RunID:       hParent.runID,
+		PlanBlobKey: metaParent.Key,
+		PlanSHA256:  metaParent.SHA256,
+	})
+	require.NoError(t, err)
+
+	for _, entry := range []git.BranchEntry{
+		{RepoURL: divergeRepoURL, Branch: parentPlanBranch, BaseSHA: shaBase, Kind: git.KindWorkBranch, OwnerNode: "worker.plan", Epoch: 1, Registered: true},
+		{RepoURL: divergeRepoURL, Branch: parentAnchor, BaseSHA: shaBase, Kind: git.KindBaseBranch, OwnerNode: "worker.plan", Epoch: 1, Registered: true},
+		{RepoURL: divergeRepoURL, Branch: parentCkpt, BaseSHA: shaBase, Kind: git.KindCheckpointBranch, OwnerNode: "worker.plan", Epoch: 1, Registered: true},
+	} {
+		_, err := hParent.runActor.RegisterManagedBranch(hParent.ctx, &run.RegisterManagedBranchReq{
+			RunID:    hParent.runID,
+			NodeAddr: entry.OwnerNode,
+			Epoch:    entry.Epoch,
+			RepoURL:  entry.RepoURL,
+			Branch:   entry.Branch,
+			BaseSHA:  entry.BaseSHA,
+			Kind:     entry.Kind,
+		})
+		require.NoError(t, err)
+	}
+	hParent.completeNode(t, "worker.plan", parentPlanBranch, shaW1, nil)
+	parentAnchorCount := len(hParent.gitAdapter.anchored())
+
+	metaChild, _ := buildAndStoreSofaPlan(t, hChild.ctx, hChild.blobStore, hChild.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	_, err = hChild.runClient.StartRun(hChild.ctx, &run.StartRunReq{
+		RunID:       hChild.runID,
+		PlanBlobKey: metaChild.Key,
+		PlanSHA256:  metaChild.SHA256,
+		Lineage: &run.DivergeLineage{
+			ParentRunID:      "run-1",
+			DivergedFromNode: "worker.impl",
+			BaseMode:         "work_head",
+		},
+		SeededNodes: map[string]run.SeededNodeSpec{
+			"worker.plan": {
+				Status:      node.StatusSucceeded,
+				BasedSource: "main",
+				BaseSHA:     shaBase,
+				RepoURL:     divergeRepoURL,
+				// Child-owned ref that serves the parent's commit: never the parent's own branch.
+				WorkBranch: childPlanBranch,
+				CommitSHA:  shaW1,
+				Artifacts: []artifact.PublishedArtifact{{
+					ID:      "art-plan-1",
+					Name:    "plan",
+					Type:    "file",
+					RelPath: "plan.json",
+					BlobKey: childArtifactKey,
+				}},
+				ReusedFrom: &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+			},
+		},
+		SeededArtifacts: map[string]artifact.PublishedArtifact{
+			"art-plan-1": {ID: "art-plan-1", Name: "plan", Type: "file", RelPath: "plan.json", BlobKey: childArtifactKey},
+		},
+		SeededLedgerEntries: []git.BranchEntry{
+			{RepoURL: divergeRepoURL, Branch: childPlanBranch, BaseSHA: shaBase, Kind: git.KindWorkBranch, OwnerNode: "worker.plan", Epoch: 1, Registered: true},
+			{RepoURL: divergeRepoURL, Branch: childAnchor, BaseSHA: shaW1, Kind: git.KindBaseBranch, OwnerNode: "worker.plan", Epoch: 1, Registered: true},
+		},
+		PinnedNodeBases: map[string]run.PinnedBaseSpec{
+			"worker.impl": {RepoURL: divergeRepoURL, BasedSource: childPlanBranch, BaseSHA: shaW1},
+		},
+	})
+	require.NoError(t, err)
+
+	implRec := hChild.nodeCtrl.snapshot(hChild.runID, "worker.impl")
+	require.Equal(t, 1, implRec.startCalls, "the diverged start node must dispatch from its pinned base")
+	require.NotNil(t, implRec.lastReq)
+	require.Equal(t, shaW1, implRec.lastReq.BaseSHA)
+	assert.NotContains(t, implRec.lastReq.BasedSource, "/run-1/",
+		"the diverged node must dispatch from a child-owned ref")
+
+	// The child opens its own workspace from the pinned pair before the parent disappears.
+	implWS := filepath.Join(t.TempDir(), "impl-ws")
+	require.NoError(t, hChild.gitAdapter.PrepareWorkspace(hChild.ctx, divergeRepoURL,
+		git.BaseBranchName(hChild.runID, "worker.impl"), shaW1, implWS, git.AuthConfig{}))
+
+	deleteResp, err := hParent.runActor.DeleteRun(hParent.ctx, &run.DeleteRunReq{})
+	require.NoError(t, err)
+	require.True(t, deleteResp.Deleted, deleteResp.ErrorMessage)
+
+	deleted := map[string]bool{}
+	for _, target := range hChild.gitAdapter.deleted() {
+		deleted[target.Branch] = true
+	}
+	for _, branch := range []string{parentPlanBranch, parentAnchor, parentCkpt} {
+		assert.True(t, deleted[branch], "DeleteRun must clean %s", branch)
+	}
+	_, _, getErr := hParent.blobStore.Get(hParent.ctx, parentArtifactKey, "")
+	require.Error(t, getErr, "DeleteRun must wipe the parent's artifact objects")
+
+	// The child's own refs must still exist and still serve the pinned commit.
+	for _, ref := range []string{childPlanBranch, childAnchor, git.BaseBranchName(hChild.runID, "worker.impl")} {
+		sha, ok := hChild.gitAdapter.knownBranch(divergeRepoURL, ref)
+		require.True(t, ok, "the child's ref %s must survive the parent deletion", ref)
+		assert.Equal(t, shaW1, sha, "the child's ref %s must still serve the pinned commit", ref)
+	}
+	for _, ref := range []string{parentPlanBranch, parentAnchor} {
+		_, ok := hChild.gitAdapter.knownBranch(divergeRepoURL, ref)
+		assert.False(t, ok, "the deleted parent ref %s must be gone from the shared remote", ref)
+	}
+
+	// The child can still open its pinned workspace and read the reused artifact after the parent
+	// Run and all of its objects are gone.
+	retryWS := filepath.Join(t.TempDir(), "impl-retry-ws")
+	require.NoError(t, hChild.gitAdapter.PrepareWorkspace(hChild.ctx, divergeRepoURL,
+		git.BaseBranchName(hChild.runID, "worker.impl"), shaW1, retryWS, git.AuthConfig{}))
+	rc, _, err := hChild.blobStore.Get(hChild.ctx, childArtifactKey, "")
+	require.NoError(t, err, "the child's own artifact copy must survive the parent deletion")
+	body, err := io.ReadAll(rc)
+	require.NoError(t, err)
+	require.NoError(t, rc.Close())
+	assert.Equal(t, "parent-plan-bytes", string(body))
+
+	implBranch := git.WorkBranchName("run-2", "worker.impl")
+	hChild.completeNode(t, "worker.impl", implBranch, shaW2, nil)
+	deliverMergeSuccess(t, hChild, "worker.impl", 1, implBranch, shaW2)
+	st, err := hChild.runClient.GetRunState(hChild.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusSucceeded, st.Status,
+		"the diverged run must finish on its own anchors after the parent Run is deleted")
+	for _, ref := range hChild.gitAdapter.resolved() {
+		assert.NotContains(t, ref, "/run-1/", "a diverged run must never resolve the deleted parent's branches: %s", ref)
+	}
+	for _, anchor := range hChild.gitAdapter.anchored()[parentAnchorCount:] {
+		assert.NotContains(t, anchor, "/run-1/", "the child must only publish its own anchors: %s", anchor)
+	}
+}
+
+// startRunSeedReq builds the seeded diverged-fork StartRun request used by the initialization
+// recovery tests.
+func startRunSeedReq(t *testing.T, h *runHarness, meta blob.ObjectMeta) *run.StartRunReq {
+	t.Helper()
+	return &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+		Lineage: &run.DivergeLineage{
+			ParentRunID:      "run-1",
+			DivergedFromNode: "worker.impl",
+			BaseMode:         "work_head",
+		},
+		SeededNodes: map[string]run.SeededNodeSpec{
+			"worker.plan": {
+				Status:      node.StatusSucceeded,
+				BasedSource: "main",
+				BaseSHA:     shaBase,
+				RepoURL:     divergeRepoURL,
+				WorkBranch:  git.WorkBranchName(h.runID, "worker.plan"),
+				CommitSHA:   shaW1,
+				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+			},
+		},
+		SeededLedgerEntries: []git.BranchEntry{
+			{RepoURL: divergeRepoURL, Branch: git.WorkBranchName(h.runID, "worker.plan"), BaseSHA: shaBase, Kind: git.KindWorkBranch, OwnerNode: "worker.plan", Epoch: 1, Registered: true},
+		},
+		PinnedNodeBases: map[string]run.PinnedBaseSpec{
+			"worker.impl": {
+				RepoURL:     divergeRepoURL,
+				BasedSource: git.WorkBranchName(h.runID, "worker.plan"),
+				BaseSHA:     shaW1,
+			},
+		},
+	}
+}
+
+// TestRunActor_StartRunRejectsSeededLedgerEntryFromParentRun covers a child that tries to adopt a
+// ref owned by its parent Run: the entry would hand the child the authority to delete the parent's
+// branch during its own cleanup, so seeding must reject it.
+func TestRunActor_StartRunRejectsSeededLedgerEntryFromParentRun(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	req := startRunSeedReq(t, h, meta)
+	req.SeededLedgerEntries = []git.BranchEntry{
+		{
+			RepoURL:    divergeRepoURL,
+			Branch:     git.WorkBranchName("run-1", "worker.plan"),
+			BaseSHA:    shaBase,
+			Kind:       git.KindWorkBranch,
+			OwnerNode:  "worker.plan",
+			Epoch:      1,
+			Registered: true,
+		},
+	}
+
+	_, err := h.runClient.StartRun(h.ctx, req)
+	require.Error(t, err, "a seeded ledger entry owned by the parent Run must be rejected")
+	assert.Contains(t, err.Error(), git.WorkBranchName("run-1", "worker.plan"),
+		"the error must name the rejected parent-owned ref")
+}
+
+// TestRunActor_StartRunSeedRPCFailureIsRecoveredOnRetry covers the blocking half of StartRun: when
+// the NodeActor seeding fan-out fails, the Run may not be reported as accepted, and a retry must
+// finish the initialization instead of short-circuiting on the persisted RUNNING state.
+func TestRunActor_StartRunSeedRPCFailureIsRecoveredOnRetry(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	h.nodeCtrl.seedHook = func(_, _ string, attempt int) (*node.SeedReusedNodeResp, error) {
+		if attempt == 1 {
+			return nil, errors.New("node actor unavailable")
+		}
+		return nil, nil
+	}
+
+	_, err := h.runClient.StartRun(h.ctx, startRunSeedReq(t, h, meta))
+	require.Error(t, err, "a failed seed fan-out must surface, not be swallowed as acceptance")
+
+	state := loadPersistedRunStateMap(t, h.runSM)
+	assert.Equal(t, string(run.RunStatusRunning), fmt.Sprint(state["status"]))
+	assert.NotEqual(t, true, state["seeds_applied"],
+		"the initialization phase must not be latched when the seed fan-out failed")
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, "worker.impl").startCalls,
+		"nothing may dispatch before every required seed is confirmed")
+
+	// Retry: the existing-Run short circuit must resume the initialization phase.
+	resp, err := h.runClient.StartRun(h.ctx, startRunSeedReq(t, h, meta))
+	require.NoError(t, err)
+	require.True(t, resp.Accepted, resp.ErrorMessage)
+	assert.Equal(t, 2, h.nodeCtrl.seedAttemptCount(h.runID, "worker.plan"),
+		"the retry must re-issue the seed RPC instead of assuming it landed")
+	assert.True(t, loadPersistedRunStateMap(t, h.runSM)["seeds_applied"] == true)
+	require.Len(t, h.nodeCtrl.snapshot(h.runID, "worker.plan").seedCalls, 1)
+	assert.Equal(t, 1, h.nodeCtrl.snapshot(h.runID, "worker.impl").startCalls,
+		"acceptance is only reported once seeding completed and the diverged node dispatched")
+}
+
+// TestRunActor_StartRunSeedRefusalBlocksAcceptanceUntilConfirmed covers a NodeActor that answers
+// with Accepted=false, Seeded=false and AlreadySeeded=false: a refusal with a nil error is still a
+// failed initialization.
+func TestRunActor_StartRunSeedRefusalBlocksAcceptanceUntilConfirmed(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	h.nodeCtrl.seedHook = func(_, _ string, attempt int) (*node.SeedReusedNodeResp, error) {
+		if attempt == 1 {
+			return &node.SeedReusedNodeResp{Epoch: 1, Status: node.StatusPending}, nil
+		}
+		return nil, nil
+	}
+
+	_, err := h.runClient.StartRun(h.ctx, startRunSeedReq(t, h, meta))
+	require.Error(t, err, "an unconfirmed seed must not be accepted")
+
+	resp, err := h.runClient.StartRun(h.ctx, startRunSeedReq(t, h, meta))
+	require.NoError(t, err)
+	require.True(t, resp.Accepted, resp.ErrorMessage)
+	assert.True(t, loadPersistedRunStateMap(t, h.runSM)["seeds_applied"] == true)
+}
+
+// TestRunActor_StartRunSeedRefusalAtAdvancedEpochIsObsolete proves a late seed that arrives after
+// the node advanced past its initialization epoch is dropped instead of failing the Run.
+func TestRunActor_StartRunSeedRefusalAtAdvancedEpochIsObsolete(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	h.nodeCtrl.seedHook = func(_, _ string, _ int) (*node.SeedReusedNodeResp, error) {
+		return &node.SeedReusedNodeResp{Epoch: 4, Status: node.StatusPending}, nil
+	}
+
+	resp, err := h.runClient.StartRun(h.ctx, startRunSeedReq(t, h, meta))
+	require.NoError(t, err)
+	require.True(t, resp.Accepted, resp.ErrorMessage)
+	assert.True(t, loadPersistedRunStateMap(t, h.runSM)["seeds_applied"] == true)
+}
+
+// TestRunActor_PinnedMergeKeepsRefDifferentFromPlanUpstream covers a diverged Run that starts at a
+// merge node whose pinned ref is not the plan upstream: the pinned (ref, SHA) pair must survive
+// reconcile as a pair.
+func TestRunActor_PinnedMergeKeepsRefDifferentFromPlanUpstream(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	// The parent's work branch is the commit the diverged Run starts from; the plan upstream of
+	// merge.integrate is worker.plan, i.e. a *different* ref.
+	pinnedRef := git.WorkBranchName("run-2", "worker.plan")
+	h.gitAdapter.setBranchSHA(divergeRepoURL, pinnedRef, shaW1)
+
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+		Lineage: &run.DivergeLineage{
+			ParentRunID:      "run-1",
+			DivergedFromNode: "merge.integrate",
+			BaseMode:         "work_head",
+		},
+		SeededNodes: map[string]run.SeededNodeSpec{
+			"worker.plan": {
+				Status:      node.StatusSucceeded,
+				BasedSource: "main",
+				BaseSHA:     shaBase,
+				RepoURL:     divergeRepoURL,
+				WorkBranch:  pinnedRef,
+				CommitSHA:   shaW1,
+				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+			},
+		},
+		PinnedNodeBases: map[string]run.PinnedBaseSpec{
+			"merge.integrate": {RepoURL: divergeRepoURL, BasedSource: pinnedRef, BaseSHA: shaW1},
+		},
+	})
+	require.NoError(t, err)
+
+	persisted := loadPersistedRunStateMap(t, h.runSM)
+	mergeRec := persistedNodeRecord(t, persisted, "merge.integrate")
+	assert.Equal(t, pinnedRef, mergeRec["based_source"],
+		"the pinned ref must not be normalized to the plan upstream")
+	assert.Equal(t, shaW1, mergeRec["base_sha"], "the pinned SHA must be kept")
+}
+
+// TestRunActor_PinnedDynamicChildKeepsAggregateMetadata covers a diverged dynamic start instance
+// that is pinned (not reused): it must be created with its aggregate metadata, complete, and stay
+// re-runnable.
+func TestRunActor_PinnedDynamicChildKeepsAggregateMetadata(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+dynamic_worker "tasks" {
+  workers = [
+    for item_key in toset(["a", "b"]) : {
+      name          = item_key
+      upstream      = source.project
+      model         = "gpt-5"
+      system_prompt = "Do ${item_key}"
+    }
+  ]
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = dynamic_worker.tasks
+}
+`,
+	})
+	pinnedRef := git.WorkBranchName("run-2", "dynamic_worker.tasks[a]")
+	h.gitAdapter.setBranchSHA(divergeRepoURL, pinnedRef, shaW1)
+
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+		Lineage: &run.DivergeLineage{
+			ParentRunID:      "run-1",
+			DivergedFromNode: "dynamic_worker.tasks[a]",
+			BaseMode:         "work_head",
+		},
+		PinnedNodeBases: map[string]run.PinnedBaseSpec{
+			"dynamic_worker.tasks[a]": {RepoURL: divergeRepoURL, BasedSource: pinnedRef, BaseSHA: shaW1},
+		},
+	})
+	require.NoError(t, err)
+
+	persisted := loadPersistedRunStateMap(t, h.runSM)
+	instance := persistedNodeRecord(t, persisted, "dynamic_worker.tasks[a]")
+	assert.Equal(t, "dynamic_worker.tasks", instance["parent_dynamic_addr"],
+		"a pinned dynamic instance must stay attached to its aggregate")
+	assert.Equal(t, "a", instance["dynamic_key"])
+	assert.Equal(t, []any{"dynamic_worker.tasks"}, instance["depends_on"])
+
+	inst := h.nodeCtrl.snapshot(h.runID, "dynamic_worker.tasks[a]")
+	require.Equal(t, 1, inst.startCalls, "the pinned instance must dispatch immediately")
+	require.NotNil(t, inst.lastReq)
+	assert.Equal(t, shaW1, inst.lastReq.BaseSHA)
+
+	branchA := git.WorkBranchName(h.runID, "dynamic_worker.tasks[a]")
+	h.completeNode(t, "dynamic_worker.tasks[a]", branchA, shaW1, nil)
+	branchB := git.WorkBranchName(h.runID, "dynamic_worker.tasks[b]")
+	h.completeNode(t, "dynamic_worker.tasks[b]", branchB, shaW2, nil)
+
+	persisted = loadPersistedRunStateMap(t, h.runSM)
+	parentRec := persistedNodeRecord(t, persisted, "dynamic_worker.tasks")
+	assert.Equal(t, string(node.StatusSucceeded), parentRec["status"],
+		"the aggregate must converge once every instance succeeded")
+
+	rerunResp, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{
+		NodeAddr: "dynamic_worker.tasks[a]",
+		Reason:   "test rerun of a pinned instance",
+	})
+	require.NoError(t, err)
+	require.True(t, rerunResp.Accepted, rerunResp.ErrorMessage)
+	inst = h.nodeCtrl.snapshot(h.runID, "dynamic_worker.tasks[a]")
+	require.Len(t, inst.resetCalls, 1, "the pinned instance must be rerunnable")
+}
+
+// divergePipelinePlanWithTokenRef is divergePipelinePlan with an authenticated source, so a run
+// carries a configured credential key (not a literal secret) into its Git operations.
+func divergePipelinePlanWithTokenRef() string {
+	return strings.Replace(divergePipelinePlan(),
+		`  branch = "main"
+}`,
+		`  branch    = "main"
+  token_ref = "SOFA_ANCHOR_TOKEN"
+}`, 1)
+}
+
+// TestRunActor_BaseAnchorUsesResolvedCredentials covers the credential half of the anchor boundary:
+// the source declares a credential *key*, and only the run-scoped config resolution can turn it into
+// the value the Git CLI needs. Publishing the mandatory base anchor with the raw key would resolve
+// the source correctly and then fail the push that gates dispatch.
+func TestRunActor_BaseAnchorUsesResolvedCredentials(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+	const tokenKey = "SOFA_ANCHOR_TOKEN"
+	const resolvedToken = "resolved-anchor-secret"
+	// Only the resolver knows the value: the key itself is never exported as a process variable, so
+	// an unresolved AuthConfig would hand "SOFA_ANCHOR_TOKEN" to the Git CLI as the token.
+	h.cfgMgr.values[tokenKey] = resolvedToken
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlanWithTokenRef(),
+	})
+	reusedBranch := git.WorkBranchName(h.runID, "worker.plan")
+	req := startRunSeedReq(t, h, meta)
+	req.SeededNodes = map[string]run.SeededNodeSpec{
+		"worker.plan": {
+			Status:      node.StatusSucceeded,
+			BasedSource: "main",
+			BaseSHA:     shaBase,
+			RepoURL:     divergeRepoURL,
+			WorkBranch:  reusedBranch,
+			CommitSHA:   shaW1,
+			ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+		},
+	}
+	req.PinnedNodeBases = map[string]run.PinnedBaseSpec{
+		"worker.impl": {RepoURL: divergeRepoURL, BasedSource: reusedBranch, BaseSHA: shaW1},
+	}
+
+	startResp, err := h.runClient.StartRun(h.ctx, req)
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted, startResp.ErrorMessage)
+
+	creds := h.gitAdapter.anchorCredentials()
+	require.NotEmpty(t, creds, "the pinned node's baseline anchor must be published before dispatch")
+	var seen []string
+	for _, cred := range creds {
+		if cred.TokenRef == nil {
+			continue
+		}
+		seen = append(seen, *cred.TokenRef)
+		assert.NotEqual(t, tokenKey, *cred.TokenRef,
+			"the anchor must never receive the raw credential key as if it were the secret")
+		assert.Equal(t, resolvedToken, *cred.TokenRef,
+			"the anchor must publish with the run-scoped resolved credential")
+	}
+	assert.NotEmpty(t, seen, "the anchor publication must carry a resolved token")
+}
+
+// TestRunActor_PinnedMergeRerunRebaselinesCoherently covers a pinned merge start node whose upstream
+// is rerun. A cascade reset is a deliberate re-baseline of that merge, so the pin latch must be
+// released with the pair it latched: otherwise the next reconcile writes a plan-derived BaseSHA
+// while the pinned BasedSource is already gone, leaving a torn (ref, SHA) baseline in state.
+func TestRunActor_PinnedMergeRerunRebaselinesCoherently(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	// The pinned ref differs from the plan upstream of merge.integrate (source.project -> main).
+	pinnedRef := git.WorkBranchName("run-2", "worker.plan")
+	h.gitAdapter.setBranchSHA(divergeRepoURL, pinnedRef, shaW1)
+
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+		Lineage: &run.DivergeLineage{
+			ParentRunID:      "run-1",
+			DivergedFromNode: "merge.integrate",
+			BaseMode:         "work_head",
+		},
+		SeededNodes: map[string]run.SeededNodeSpec{
+			"worker.plan": {
+				Status:      node.StatusSucceeded,
+				BasedSource: "main",
+				BaseSHA:     shaBase,
+				RepoURL:     divergeRepoURL,
+				WorkBranch:  pinnedRef,
+				CommitSHA:   shaW1,
+				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+			},
+		},
+		PinnedNodeBases: map[string]run.PinnedBaseSpec{
+			"merge.integrate": {RepoURL: divergeRepoURL, BasedSource: pinnedRef, BaseSHA: shaW1},
+		},
+	})
+	require.NoError(t, err)
+
+	persisted := loadPersistedRunStateMap(t, h.runSM)
+	mergeRec := persistedNodeRecord(t, persisted, "merge.integrate")
+	assert.Equal(t, true, mergeRec["base_pair_pinned"], "a pinned merge must latch its baseline")
+	assert.Equal(t, pinnedRef, mergeRec["based_source"])
+	assert.Equal(t, shaW1, mergeRec["base_sha"])
+
+	// Rerunning the pinned merge's upstream cascades a re-baseline into the merge.
+	rerunResp, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{
+		NodeAddr: "merge.integrate",
+		Reason:   "test cascade into a pinned merge",
+	})
+	require.NoError(t, err)
+	require.True(t, rerunResp.Accepted, rerunResp.ErrorMessage)
+
+	persisted = loadPersistedRunStateMap(t, h.runSM)
+	mergeRec = persistedNodeRecord(t, persisted, "merge.integrate")
+	assert.NotEqual(t, true, mergeRec["base_pair_pinned"],
+		"a cascade reset re-baselines the merge, so the pin latch must be released with the pair")
+	basedSource, _ := mergeRec["based_source"].(string)
+	baseSHA, _ := mergeRec["base_sha"].(string)
+	require.NotEmpty(t, baseSHA, "the re-baselined merge must pin a base SHA again")
+	require.NotEmpty(t, basedSource,
+		"the re-baselined merge must keep the ref that serves its base SHA (not a torn baseline)")
+	assert.Equal(t, "main", basedSource, "the re-baseline must use the plan upstream ref")
+	assert.Equal(t, shaBase, baseSHA)
+	// The dispatch anchor must be re-derived for the new pair rather than left pointing at the
+	// pinned commit from the previous baseline.
+	assert.Equal(t, git.BaseBranchName("run-2", "merge.integrate"), mergeRec["base_anchor_ref"])
+	assert.Equal(t, shaBase, mergeRec["base_anchor_sha"])
+}
+
+// serializedAnchorPlan is a single-slice rolling chain over a mutable external source.
+const serializedAnchorPlan = `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+serialized_worker "chain" {
+  upstream = source.project
+
+  workers = [
+    {
+      name          = "slice-0"
+      model         = "gpt-5"
+      system_prompt = "Slice 0"
+    },
+  ]
+}
+`
+
+// TestRunActor_SerializedSliceZeroAnchorsRollingBaseline covers QC-001 on the serialized slice
+// path: slice zero always carries a non-nil locked baseline (the pinned upstream triple), which
+// used to skip the anchor boundary entirely, so its clone ref stayed the rewritable source ref.
+func TestRunActor_SerializedSliceZeroAnchorsRollingBaseline(t *testing.T) {
+	t.Parallel()
+	const runID = "run-ser-anchor-zero"
+	h := newRunHarness(t, runID)
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, runID, map[string]string{
+		"main.sofa.hcl": serializedAnchorPlan,
+	})
+	_, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	sliceAddr := "serialized_worker.chain[slice-0]"
+	req := h.nodeCtrl.snapshot(runID, sliceAddr).lastReq
+	require.NotNil(t, req, "slice zero must be dispatched from its pinned upstream")
+	anchorRef := git.BaseBranchName(runID, sliceAddr)
+	assert.Equal(t, anchorRef, req.BaseAnchorRef,
+		"a serialized slice must clone from its own base anchor, not the rewritable source ref")
+	assert.NotEqual(t, "main", req.BaseAnchorRef)
+	assert.Contains(t, h.gitAdapter.anchored(), divergeRepoURL+"\x00"+anchorRef+"\x00"+shaBase,
+		"the slice baseline must be published before the slice is dispatched")
+}
+
+// TestRunActor_ZeroCandidateMergeAnchorsPinnedBase covers QC-001 on the zero-candidate merge path:
+// the merge returns before any candidate is streamed, which used to skip the anchor boundary, so
+// the base it publishes as its own output was never anchored.
+func TestRunActor_ZeroCandidateMergeAnchorsPinnedBase(t *testing.T) {
+	t.Parallel()
+	const runID = "run-zerocand-anchor"
+	h := newRunHarness(t, runID)
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+dynamic_worker "checks" {
+  workers = [
+    for item_key in toset([]) : {
+      name          = item_key
+      upstream      = source.project
+      model         = "gpt-5"
+      system_prompt = "Run ${item_key}"
+    }
+  ]
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = dynamic_worker.checks
+}
+`,
+	})
+	resp, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	require.Equal(t, run.RunStatusSucceeded, resp.Status)
+
+	anchorRef := git.BaseBranchName(runID, "merge.integrate")
+	assert.Contains(t, h.gitAdapter.anchored(), divergeRepoURL+"\x00"+anchorRef+"\x00"+shaBase,
+		"a zero-candidate merge must anchor the base it publishes as its own output")
+}
+
+// TestRunActor_ReconcileRefusesToPlanBeforeSeeding completes covers QC-003: a Run whose RUNNING
+// snapshot is persisted but whose seed fan-out never finished must not be planned or dispatched by
+// an independent Reconcile, and that same Reconcile must be able to finish the initialization so
+// the Run recovers without an external StartRun retry.
+func TestRunActor_ReconcileRefusesToPlanBeforeSeeding(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	h.gitAdapter.setBranchSHA(divergeRepoURL, git.WorkBranchName("run-2", "worker.plan"), shaW1)
+
+	failing := true
+	h.nodeCtrl.seedHook = func(_, _ string, _ int) (*node.SeedReusedNodeResp, error) {
+		if failing {
+			return nil, errors.New("node actor unavailable")
+		}
+		return nil, nil
+	}
+
+	_, err := h.runClient.StartRun(h.ctx, startRunSeedReq(t, h, meta))
+	require.Error(t, err, "a failed seed fan-out must surface")
+	assert.NotEqual(t, true, loadPersistedRunStateMap(t, h.runSM)["seeds_applied"],
+		"a failed fan-out must not latch the seeding phase")
+
+	// A timer-driven reconciliation reads exactly that snapshot. It must neither plan nor dispatch
+	// while the seeding phase is unfinished.
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "reminder"})
+	require.Error(t, err, "a reconcile that cannot finish seeding must not proceed")
+	assert.Zero(t, h.nodeCtrl.snapshot(h.runID, "worker.impl").startCalls,
+		"no node may be dispatched before the seeding phase latches")
+	assert.Zero(t, h.nodeCtrl.snapshot(h.runID, "worker.plan").startCalls,
+		"a seeded upstream must never be executed")
+
+	// The same reconciliation recovers the Run once the NodeActors are reachable again: no external
+	// StartRun retry is involved.
+	failing = false
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "reminder"})
+	require.NoError(t, err)
+	assert.Equal(t, true, loadPersistedRunStateMap(t, h.runSM)["seeds_applied"],
+		"the gated reconcile must finish and latch the seeding phase")
+	require.Equal(t, 1, h.nodeCtrl.snapshot(h.runID, "worker.impl").startCalls,
+		"the pinned node must dispatch from its pinned base once seeding is complete")
+	assert.Zero(t, h.nodeCtrl.snapshot(h.runID, "worker.plan").startCalls,
+		"the reused upstream must stay skipped")
+}
+
+// pinnedRepinFixture reproduces the crash window QC-015 describes: a pinned merge is anchored at
+// shaW1, then a cascade re-baseline moves it to shaBase with an authorised lease. The re-pin
+// publication is held open inside Git, so the persisted state is exactly what a crashed actor would
+// leave behind - the new SHA plus the authorised prior tip saved, the remote still on the old tip,
+// and no push attempted.
+type pinnedRepinFixture struct {
+	h         *runHarness
+	original  *fakeGitAdapter
+	anchorRef string
+	release   func()
+}
+
+func newPinnedRepinFixture(t *testing.T) *pinnedRepinFixture {
+	t.Helper()
+	h := newRunHarness(t, "run-2")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	pinnedRef := git.WorkBranchName("run-2", "worker.plan")
+	h.gitAdapter.setBranchSHA(divergeRepoURL, pinnedRef, shaW1)
+
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+		Lineage: &run.DivergeLineage{
+			ParentRunID:      "run-1",
+			DivergedFromNode: "merge.integrate",
+			BaseMode:         "work_head",
+		},
+		SeededNodes: map[string]run.SeededNodeSpec{
+			"worker.plan": {
+				Status:      node.StatusSucceeded,
+				BasedSource: "main",
+				BaseSHA:     shaBase,
+				RepoURL:     divergeRepoURL,
+				WorkBranch:  pinnedRef,
+				CommitSHA:   shaW1,
+				ReusedFrom:  &node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+			},
+		},
+		PinnedNodeBases: map[string]run.PinnedBaseSpec{
+			"merge.integrate": {RepoURL: divergeRepoURL, BasedSource: pinnedRef, BaseSHA: shaW1},
+		},
+	})
+	require.NoError(t, err)
+
+	anchorRef := git.BaseBranchName("run-2", "merge.integrate")
+	tip, ok := h.gitAdapter.knownBranch(divergeRepoURL, anchorRef)
+	require.True(t, ok, "the first pin must publish the base anchor")
+	require.Equal(t, shaW1, tip)
+
+	hold := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(hold) }) }
+	// Only the re-pin (target commit shaBase) is held; the first pin above already went through.
+	h.gitAdapter.anchorHold = func(commitSHA, _ string) (chan struct{}, bool) {
+		if commitSHA == shaBase {
+			return hold, true
+		}
+		return nil, false
+	}
+
+	actor := h.runActor
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = actor.RerunNode(h.ctx, &run.RerunNodeReq{
+			NodeAddr: "merge.integrate",
+			Reason:   "test re-pin crash window",
+		})
+	}()
+
+	require.Eventually(t, func() bool {
+		rec := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "merge.integrate")
+		return rec["base_anchor_sha"] == shaBase && rec["base_anchor_expected_old_sha"] == shaW1
+	}, 10*time.Second, 5*time.Millisecond,
+		"the pending re-pin must be persisted together with the authorised prior tip")
+
+	f := &pinnedRepinFixture{h: h, original: h.gitAdapter, anchorRef: anchorRef, release: release}
+	t.Cleanup(func() {
+		release()
+		<-done
+	})
+	return f
+}
+
+// TestRunActor_ReplayedBaseAnchorRepinKeepsItsLease covers the recovery half of the anchor re-pin:
+// when the actor dies between persisting a divergent re-pin and pushing it, the restarted actor must
+// replay the push with the authorisation captured before the crash. A rebuild that lost the prior
+// tip would send a create-only publication to a ref that already exists and the Run would be marked
+// FAILED instead of moving the anchor.
+func TestRunActor_ReplayedBaseAnchorRepinKeepsItsLease(t *testing.T) {
+	f := newPinnedRepinFixture(t)
+	rec := persistedNodeRecord(t, loadPersistedRunStateMap(t, f.h.runSM), "merge.integrate")
+	require.NotContains(t, rec, "base_anchor_published",
+		"the crash window is exactly 'persisted but not published'")
+
+	restarted := f.original.restartRemote()
+	f.h.rebindGitAdapter(t, restarted)
+	// The remote still serves the OLD tip, which is what the persisted lease must match.
+	tip, ok := restarted.knownBranch(divergeRepoURL, f.anchorRef)
+	require.True(t, ok)
+	require.Equal(t, shaW1, tip)
+
+	_, err := f.h.runActor.Reconcile(f.h.ctx, &run.ReconcileReq{Reason: "restart-replay"})
+	require.NoError(t, err, "the replay must reuse the persisted lease instead of failing the Run")
+
+	moved, ok := restarted.knownBranch(divergeRepoURL, f.anchorRef)
+	require.True(t, ok)
+	assert.Equal(t, shaBase, moved, "the replayed publication must move the anchor to the new base")
+	leases := restarted.anchorLeases()
+	require.NotEmpty(t, leases)
+	assert.Equal(t, shaW1, leases[len(leases)-1], "the replay must use the authorised prior tip as its lease")
+
+	persisted := loadPersistedRunStateMap(t, f.h.runSM)
+	rec = persistedNodeRecord(t, persisted, "merge.integrate")
+	assert.Equal(t, true, rec["base_anchor_published"], "the confirmed replay must latch publication")
+	assert.NotContains(t, rec, "base_anchor_expected_old_sha",
+		"the lease must be consumed once the push is confirmed")
+}
+
+// TestRunActor_ReplayedBaseAnchorRepinRejectsStaleLease is the other half of the replay: if the
+// remote moved to a tip the ledger never authorised, the recovered actor must refuse the publication
+// rather than clobber the unexpected move.
+func TestRunActor_ReplayedBaseAnchorRepinRejectsStaleLease(t *testing.T) {
+	f := newPinnedRepinFixture(t)
+
+	restarted := f.original.restartRemote()
+	// An out-of-band move the ledger never approved.
+	restarted.setBranchSHA(divergeRepoURL, f.anchorRef, shaW3)
+	f.h.rebindGitAdapter(t, restarted)
+
+	resp, err := f.h.runActor.Reconcile(f.h.ctx, &run.ReconcileReq{Reason: "restart-replay"})
+	require.NoError(t, err)
+	require.NotEmpty(t, resp.ErrorMessage, "a stale lease must not be honoured")
+
+	moved, ok := restarted.knownBranch(divergeRepoURL, f.anchorRef)
+	require.True(t, ok)
+	assert.Equal(t, shaW3, moved, "the unrecorded move must not be clobbered")
+	assert.Equal(t, string(run.RunStatusFailed), loadPersistedRunStateMap(t, f.h.runSM)["status"],
+		"an unprovable re-pin must fail the Run instead of dispatching from an unanchored base")
+}
+
+// pinnedForkRepo is a second, distinct remote: the diverging caller declares it as the repository
+// that actually serves the pinned baseline, which is exactly the case a plan-derived repository
+// lookup cannot reproduce.
+const pinnedForkRepo = "https://gitlab.example.com/parent/sofa-fork.git"
+
+// TestRunActor_PinnedWorkerBaseKeepsDeclaredRepository covers the repository member of the pinned
+// `(RepoURL, BasedSource, BaseSHA)` unit for a worker baseline. The pinned commit only exists on the
+// declared fork, so re-deriving the repository from the plan would fetch and anchor it from a remote
+// that cannot serve it.
+func TestRunActor_PinnedWorkerBaseKeepsDeclaredRepository(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	pinnedRef := git.WorkBranchName(h.runID, "worker.plan")
+	h.gitAdapter.setBranchSHA(pinnedForkRepo, pinnedRef, shaW1)
+
+	req := startRunSeedReq(t, h, meta)
+	req.PinnedNodeBases = map[string]run.PinnedBaseSpec{
+		"worker.impl": {RepoURL: pinnedForkRepo, BasedSource: pinnedRef, BaseSHA: shaW1},
+	}
+	_, err := h.runClient.StartRun(h.ctx, req)
+	require.NoError(t, err)
+
+	impl := h.nodeCtrl.snapshot(h.runID, "worker.impl")
+	require.Equal(t, 1, impl.startCalls, "the pinned worker must dispatch from its declared base")
+	require.NotNil(t, impl.lastReq)
+	assert.Equal(t, pinnedForkRepo, impl.lastReq.RepoURL,
+		"the pinned base must be fetched from the repository that declares it")
+	assert.Equal(t, shaW1, impl.lastReq.BaseSHA)
+	assert.Equal(t, git.BaseBranchName(h.runID, "worker.impl"), impl.lastReq.BaseAnchorRef)
+
+	assert.Contains(t, h.gitAdapter.anchored(),
+		pinnedForkRepo+"\x00"+git.BaseBranchName(h.runID, "worker.impl")+"\x00"+shaW1,
+		"the anchor must be published to the pinned repository")
+
+	rec := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "worker.impl")
+	assert.Equal(t, pinnedForkRepo, rec["repo_url"],
+		"the pinned repository must be persisted alongside the pinned ref and SHA")
+	assert.Equal(t, pinnedRef, rec["based_source"])
+	assert.Equal(t, shaW1, rec["base_sha"])
+}
+
+// TestRunActor_PinnedMergeBaseKeepsDeclaredRepository is the merge half of the same invariant.
+func TestRunActor_PinnedMergeBaseKeepsDeclaredRepository(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	pinnedRef := git.WorkBranchName(h.runID, "worker.plan")
+	h.gitAdapter.setBranchSHA(pinnedForkRepo, pinnedRef, shaW1)
+
+	req := startRunSeedReq(t, h, meta)
+	req.Lineage.DivergedFromNode = "merge.integrate"
+	req.PinnedNodeBases = map[string]run.PinnedBaseSpec{
+		"merge.integrate": {RepoURL: pinnedForkRepo, BasedSource: pinnedRef, BaseSHA: shaW1},
+	}
+	_, err := h.runClient.StartRun(h.ctx, req)
+	require.NoError(t, err)
+
+	rec := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "merge.integrate")
+	assert.Equal(t, pinnedForkRepo, rec["repo_url"],
+		"a pinned merge baseline must keep its declared repository")
+	assert.Equal(t, pinnedRef, rec["based_source"])
+	assert.Equal(t, shaW1, rec["base_sha"])
+	assert.Contains(t, h.gitAdapter.anchored(),
+		pinnedForkRepo+"\x00"+git.BaseBranchName(h.runID, "merge.integrate")+"\x00"+shaW1,
+		"the merge anchor must be published to the pinned repository")
+
+	// The merge is enqueued against the repository that serves its baseline.
+	h.completeNode(t, "worker.impl", git.WorkBranchName(h.runID, "worker.impl"), shaW2, nil)
+	enqueued := h.mergeCtrl.enqueuedSnapshots()
+	require.NotEmpty(t, enqueued)
+	assert.Equal(t, pinnedForkRepo, enqueued[len(enqueued)-1].RepoURL,
+		"the merge candidate must target the pinned repository")
+	assert.Equal(t, shaW1, enqueued[len(enqueued)-1].BaseSHA)
+}
+
+// TestRunActor_CascadeResetReleasesPinnedRepository asserts the release half: an intentional
+// re-baseline must drop the whole pinned unit, so the next dispatch derives the repository from the
+// plan again instead of pinning a stale fork forever.
+func TestRunActor_CascadeResetReleasesPinnedRepository(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-2")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": divergePipelinePlan(),
+	})
+	pinnedRef := git.WorkBranchName(h.runID, "worker.plan")
+	h.gitAdapter.setBranchSHA(pinnedForkRepo, pinnedRef, shaW1)
+
+	req := startRunSeedReq(t, h, meta)
+	req.PinnedNodeBases = map[string]run.PinnedBaseSpec{
+		"worker.impl": {RepoURL: pinnedForkRepo, BasedSource: pinnedRef, BaseSHA: shaW1},
+	}
+	_, err := h.runClient.StartRun(h.ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, pinnedForkRepo,
+		persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "worker.impl")["repo_url"])
+
+	// Rerunning the seeded upstream cascades a reset into the pinned downstream worker.
+	resp, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{
+		NodeAddr: "worker.plan",
+		Reason:   "test cascade release of a pinned repository",
+	})
+	require.NoError(t, err)
+	require.True(t, resp.Accepted, resp.ErrorMessage)
+
+	rec := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "worker.impl")
+	assert.NotEqual(t, pinnedForkRepo, rec["repo_url"],
+		"a cascade reset must release the pinned repository with the ref and SHA")
+
+	// Re-publishing the upstream re-baselines the worker from the plan repository again.
+	h.completeNode(t, "worker.plan", git.WorkBranchName(h.runID, "worker.plan"), shaW2, nil)
+	rec = persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "worker.impl")
+	assert.Equal(t, divergeRepoURL, rec["repo_url"],
+		"a released baseline must be re-derived from the plan source repository")
+	assert.Equal(t, shaW2, rec["base_sha"])
 }

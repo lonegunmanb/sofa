@@ -172,6 +172,23 @@ type nodeStateRecord struct {
 	// AfterChainArmed marks a host whose own work finished, so its chain may dispatch.
 	AfterChainArmed bool   `json:"after_chain_armed,omitempty"`
 	ErrorMessage    string `json:"error_message,omitempty"`
+	// ReusedFrom records the parent Run node this record was seeded from by a diverged Run.
+	ReusedFrom *node.ReusedNodeOrigin `json:"reused_from,omitempty"`
+	// BaseAnchorRef/BaseAnchorSHA record the durable `sofa/base/<run>/<node>` anchor branch that
+	// serves BaseSHA, and whether that anchor has already been published to the remote. Dispatch
+	// clones from the anchor, not from the (rewritable) upstream ref, so a forced source rewrite can
+	// never invalidate a pinned base.
+	BaseAnchorRef       string `json:"base_anchor_ref,omitempty"`
+	BaseAnchorSHA       string `json:"base_anchor_sha,omitempty"`
+	BaseAnchorPublished bool   `json:"base_anchor_published,omitempty"`
+	// BaseAnchorExpectedOldSHA is the remote tip the ledger authorised the pending publication to
+	// replace. It is persisted next to BaseAnchorPublished=false because the reconcile pass saves
+	// state before it calls Git: if the actor stops in that window, the reloaded record must still
+	// be able to publish a divergent re-pin as a compare-and-swap instead of a plain push.
+	BaseAnchorExpectedOldSHA string `json:"base_anchor_expected_old_sha,omitempty"`
+	// BasePairPinned latches a seeded (BasedSource, BaseSHA) pair: reconcile must never re-derive
+	// the ref from the plan while the pair is pinned, otherwise the ref and the SHA tear apart.
+	BasePairPinned bool `json:"base_pair_pinned,omitempty"`
 	// TrapReworkCounts enforces `rework.max_reworks`. Keys are
 	// "canonicalHost|trapAddress|reworkName" and the counters are deliberately NEVER cleared by
 	// rerun/reset/cascade, otherwise an operator rerun would reset the rework budget.
@@ -198,8 +215,14 @@ type persistedRunState struct {
 	Ledger                git.LedgerSnapshot                    `json:"ledger,omitempty"`
 	Nodes                 map[string]*nodeStateRecord           `json:"nodes,omitempty"`
 	PublishedArtifacts    map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"`
-	EvaluatedPreserves    map[string]git.PreserveRef            `json:"evaluated_preserves,omitempty"`
-	Outputs               map[string]EvaluatedOutput            `json:"outputs,omitempty"`
+	// Lineage records the parent Run a diverged Run was cloned from.
+	Lineage *DivergeLineage `json:"lineage,omitempty"`
+	// SeedsApplied marks the one-time NodeActor seeding phase of a diverged Run as finished. It is
+	// persisted before any other post-seed work, so a retried StartRun resumes a half-initialized
+	// Run instead of reporting acceptance for a Run whose seeded snapshots were never installed.
+	SeedsApplied       bool                       `json:"seeds_applied,omitempty"`
+	EvaluatedPreserves map[string]git.PreserveRef `json:"evaluated_preserves,omitempty"`
+	Outputs            map[string]EvaluatedOutput `json:"outputs,omitempty"`
 	// TrapDecisions holds `trap "human"` cards raised by hosts without a NodeActor (merge hosts).
 	TrapDecisions []node.DecisionCard `json:"trap_decisions,omitempty"`
 	// TrapTimerReminders maps a registered step reminder name to the suspended timer step it
@@ -625,11 +648,9 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 		return nil, err
 	}
 	if exists && existing.Status != "" {
-		return &StartRunResp{
-			Accepted: true,
-			RunID:    existing.RunID,
-			Status:   existing.Status,
-		}, nil
+		// A previous StartRun may have committed the RUNNING state and then died mid-seed. Resume
+		// the initialization phase instead of accepting a Run that is missing its seeded outcomes.
+		return a.resumeRunInitialization(ctx, existing)
 	}
 
 	loaded, extractDir, err := a.downloadAndExtractArchive(ctx, runID, planKey, req.PlanSHA256)
@@ -681,12 +702,22 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 		UpdatedAt:             now,
 	}
 	seedPlanNodesRecursive(&st, loaded.Plan, "")
+	st.Lineage = cloneDivergeLineage(req.Lineage)
+	if err := applyRunSeeds(&st, req); err != nil {
+		return &StartRunResp{
+			Accepted:     false,
+			RunID:        runID,
+			Status:       RunStatusFailed,
+			ErrorCode:    ErrCodeInvalidInput,
+			ErrorMessage: err.Error(),
+		}, nil
+	}
 
 	a.mu.Lock()
 	// Re-check under lock in case StartRun raced with itself.
 	if again, okAgain, lErr := a.loadStateLocked(ctx); lErr == nil && okAgain && again.Status != "" {
 		a.mu.Unlock()
-		return &StartRunResp{Accepted: true, RunID: again.RunID, Status: again.Status}, nil
+		return a.resumeRunInitialization(ctx, again)
 	}
 	a.cachedArchive = loaded
 	if err := a.saveStateLocked(ctx, st); err != nil {
@@ -694,6 +725,14 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 		return nil, err
 	}
 	a.mu.Unlock()
+
+	if err := a.seedReusedNodeActors(ctx, st); err != nil {
+		return nil, err
+	}
+	st, err = a.markSeedsApplied(ctx, st)
+	if err != nil {
+		return nil, err
+	}
 
 	a.syncOperatorAndEvents(ctx, st)
 	if a.opts.ReminderScheduler != nil && a.ID() != "" {
@@ -711,6 +750,281 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 		ErrorCode:    recResp.ErrorCode,
 		ErrorMessage: recResp.ErrorMessage,
 	}, nil
+}
+
+// resumeRunInitialization finishes a StartRun that already committed its RUNNING state but never
+// completed the NodeActor seeding phase. It is idempotent: a fully initialized Run is accepted
+// as-is, and a half-initialized one re-runs the seeding fan-out before anything observes it.
+func (a *RunActor) resumeRunInitialization(ctx context.Context, st persistedRunState) (*StartRunResp, error) {
+	if !st.SeedsApplied {
+		resumed, err := a.completeSeedingPhase(ctx, st)
+		if err != nil {
+			return nil, err
+		}
+		st = resumed
+	}
+
+	a.syncOperatorAndEvents(ctx, st)
+	if a.opts.ReminderScheduler != nil && a.ID() != "" {
+		_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
+	}
+	recResp, err := a.Reconcile(ctx, &ReconcileReq{Reason: "resume_start_run"})
+	if err != nil {
+		return nil, err
+	}
+	return &StartRunResp{
+		Accepted:     true,
+		RunID:        st.RunID,
+		Status:       recResp.Status,
+		ErrorCode:    recResp.ErrorCode,
+		ErrorMessage: recResp.ErrorMessage,
+	}, nil
+}
+
+// completeSeedingPhase finishes the NodeActor seeding phase of a Run whose initialization never
+// completed and latches the marker. It is the shared recovery step of StartRun's retry path and of
+// Reconcile's seeding gate, and it is idempotent: SeedReusedNode is a no-op once a node is seeded.
+func (a *RunActor) completeSeedingPhase(ctx context.Context, st persistedRunState) (persistedRunState, error) {
+	if st.SeedsApplied {
+		return st, nil
+	}
+	if err := a.seedReusedNodeActors(ctx, st); err != nil {
+		return st, err
+	}
+	return a.markSeedsApplied(ctx, st)
+}
+
+// markSeedsApplied latches the seeding phase as finished before the Run is reconciled.
+func (a *RunActor) markSeedsApplied(ctx context.Context, st persistedRunState) (persistedRunState, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return st, err
+	}
+	if !exists {
+		return st, nil
+	}
+	if !cur.SeedsApplied {
+		cur.SeedsApplied = true
+		if err := a.saveStateLocked(ctx, cur); err != nil {
+			return st, err
+		}
+	}
+	return cur, nil
+}
+
+// applyRunSeeds overlays the reused upstream subgraph of a diverged Run onto the freshly seeded
+// plan records: restored ledger entries, seeded node snapshots, cloned published artifacts, and
+// pinned base pairs. It never dispatches anything; StartRun seeds the NodeActors afterwards.
+func applyRunSeeds(st *persistedRunState, req *StartRunReq) error {
+	if st == nil || req == nil {
+		return nil
+	}
+	if len(req.SeededLedgerEntries) > 0 {
+		ledger, err := restoreLedger(st.Ledger)
+		if err != nil {
+			return err
+		}
+		for _, entry := range req.SeededLedgerEntries {
+			// A diverged Run only ever owns refs under its own ID. Registering a parent's ref here
+			// would hand the child the authority to delete that ref on its own cleanup.
+			if err := validateSeededLedgerEntryRun(st.RunID, entry); err != nil {
+				return err
+			}
+			if err := ledger.Register(entry.RepoURL, entry.Branch, entry.BaseSHA, entry.Kind, entry.OwnerNode, entry.Epoch); err != nil {
+				return fmt.Errorf("restore seeded ledger entry %q: %w", entry.Branch, err)
+			}
+		}
+		st.Ledger = ledger.Snapshot()
+	}
+	if st.PublishedArtifacts == nil {
+		st.PublishedArtifacts = make(map[string]artifact.PublishedArtifact)
+	}
+	for addr, spec := range req.SeededNodes {
+		canon := strings.TrimSpace(addr)
+		if canon == "" {
+			continue
+		}
+		rec := st.Nodes[canon]
+		if rec == nil {
+			kind := spec.Kind
+			if kind == "" {
+				kind = "worker"
+			}
+			parentCanon, dynamicKey := resolveDynamicParent(canon, st.Nodes)
+			rec = &nodeStateRecord{
+				Address:           canon,
+				CanonicalAddress:  canon,
+				Kind:              kind,
+				ParentDynamicAddr: parentCanon,
+				DynamicKey:        dynamicKey,
+				CurrentEpoch:      1,
+				MergeEpoch:        1,
+			}
+			st.Nodes[canon] = rec
+		}
+		if spec.Kind != "" {
+			rec.Kind = spec.Kind
+		}
+		rec.Status = spec.Status
+		if rec.Status == "" {
+			rec.Status = node.StatusSucceeded
+		}
+		if rec.CurrentEpoch == 0 {
+			rec.CurrentEpoch = 1
+		}
+		rec.BasedSource = spec.BasedSource
+		rec.BaseSHA = spec.BaseSHA
+		rec.RepoURL = spec.RepoURL
+		rec.WorkBranch = spec.WorkBranch
+		rec.CommitSHA = spec.CommitSHA
+		rec.Result = spec.Result
+		rec.Artifacts = slices.Clone(spec.Artifacts)
+		rec.DynamicExpanded = spec.DynamicExpanded
+		rec.DynamicKeys = slices.Clone(spec.DynamicKeys)
+		rec.DynamicElements = maps.Clone(spec.DynamicElements)
+		rec.ModuleOutputs = maps.Clone(spec.ModuleOutputs)
+		rec.ReusedFrom = cloneReusedNodeOrigin(spec.ReusedFrom)
+		for _, art := range spec.Artifacts {
+			st.PublishedArtifacts[art.ID] = art
+		}
+	}
+	for id, art := range req.SeededArtifacts {
+		st.PublishedArtifacts[id] = art
+	}
+	for addr, base := range req.PinnedNodeBases {
+		canon := strings.TrimSpace(addr)
+		if canon == "" {
+			continue
+		}
+		rec := ensurePinnedNodeRecord(st, canon)
+		rec.BasedSource = base.BasedSource
+		rec.BaseSHA = base.BaseSHA
+		if base.RepoURL != "" {
+			rec.RepoURL = base.RepoURL
+		}
+		// Latch the seeded pair so reconcile never re-derives the ref from the plan and tears it
+		// away from the SHA it was pinned to.
+		rec.BasePairPinned = strings.TrimSpace(base.BaseSHA) != ""
+	}
+	return nil
+}
+
+// ensurePinnedNodeRecord resolves the record a pinned base applies to, initializing an absent
+// dynamic instance exactly like the dynamic_worker expansion does. Without the aggregate metadata
+// the instance would be detached from its parent: dependency gating, locate scope, module
+// resolution and the parent's fan-in all key off ParentDynamicAddr.
+func ensurePinnedNodeRecord(st *persistedRunState, canon string) *nodeStateRecord {
+	if rec, ok := st.Nodes[canon]; ok {
+		return rec
+	}
+	parentCanon, dynamicKey := resolveDynamicParent(canon, st.Nodes)
+	rec := &nodeStateRecord{
+		Address:           canon,
+		CanonicalAddress:  canon,
+		Kind:              "worker",
+		ParentDynamicAddr: parentCanon,
+		DynamicKey:        dynamicKey,
+		Status:            node.StatusPending,
+		CurrentEpoch:      1,
+		MergeEpoch:        1,
+	}
+	if parentCanon != "" {
+		if parent, ok := st.Nodes[parentCanon]; ok {
+			rec.Address = fmt.Sprintf("%s[%s]", parent.Address, dynamicKey)
+			rec.ModulePath = parent.ModulePath
+			rec.DependsOn = []string{parentCanon}
+		}
+	}
+	st.Nodes[canon] = rec
+	return rec
+}
+
+// validateSeededLedgerEntryRun rejects a seeded ledger entry whose ref is not one of the new Run's
+// own deterministic branch names for the declared kind.
+func validateSeededLedgerEntryRun(runID string, entry git.BranchEntry) error {
+	runSeg := git.RunBranchSegment(runID)
+	branch := strings.TrimSpace(entry.Branch)
+	if branch == "" {
+		return errors.New("seeded ledger entry requires a branch")
+	}
+	var prefix string
+	switch entry.Kind {
+	case git.KindBaseBranch:
+		prefix = "sofa/base/" + runSeg + "/"
+	case git.KindCheckpointBranch:
+		prefix = "sofa/ckpt/" + runSeg + "/"
+	case git.KindWorkBranch, git.KindMergeBranch:
+		prefix = "sofa/work/" + runSeg + "/"
+	default:
+		return fmt.Errorf("seeded ledger entry %q has unsupported kind %q", branch, entry.Kind)
+	}
+	if !strings.HasPrefix(branch, prefix) {
+		return fmt.Errorf("%w: seeded ledger entry %q is not owned by run %q (expected prefix %q)",
+			git.ErrBranchOwnershipConflict, branch, runID, prefix)
+	}
+	return nil
+}
+
+// seedReusedNodeActors pushes every reused worker snapshot into its NodeActor so a diverged Run
+// never re-executes upstream work. The fan-out is bounded to keep the Actor mesh from serializing
+// dozens of remote calls.
+func (a *RunActor) seedReusedNodeActors(ctx context.Context, st persistedRunState) error {
+	if a.opts.NodeController == nil || len(st.Nodes) == 0 {
+		return nil
+	}
+	type seedTarget struct {
+		canon string
+		rec   *nodeStateRecord
+	}
+	targets := make([]seedTarget, 0, len(st.Nodes))
+	for canon, rec := range st.Nodes {
+		if rec == nil || rec.ReusedFrom == nil || rec.Kind != "worker" {
+			continue
+		}
+		targets = append(targets, seedTarget{canon: canon, rec: rec})
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	sort.Slice(targets, func(i, j int) bool { return targets[i].canon < targets[j].canon })
+
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(8)
+	for _, target := range targets {
+		target := target
+		group.Go(func() error {
+			req := &node.SeedReusedNodeReq{
+				RunID:       st.RunID,
+				NodeAddr:    target.canon,
+				BasedSource: target.rec.BasedSource,
+				BaseSHA:     target.rec.BaseSHA,
+				CommitSHA:   target.rec.CommitSHA,
+				Result:      target.rec.Result,
+				Artifacts:   slices.Clone(target.rec.Artifacts),
+				ReusedFrom:  *target.rec.ReusedFrom,
+			}
+			resp, err := a.opts.NodeController.SeedReusedNode(groupCtx, st.RunID, target.canon, req)
+			if err != nil {
+				return fmt.Errorf("seed reused node %s: %w", target.canon, err)
+			}
+			if resp == nil {
+				return fmt.Errorf("seed reused node %s: empty response", target.canon)
+			}
+			if resp.Seeded || resp.AlreadySeeded {
+				return nil
+			}
+			if resp.Epoch > 1 {
+				// The node already advanced past its initialization epoch, so the seed is obsolete
+				// by design: the rerun owns the node now and must not be converted back to a reuse.
+				return nil
+			}
+			return fmt.Errorf("seed reused node %s was refused at epoch %d (status %s)",
+				target.canon, resp.Epoch, resp.Status)
+		})
+	}
+	return group.Wait()
 }
 
 func (a *RunActor) downloadAndExtractArchive(ctx context.Context, runID, planKey, expectedSHA string) (*plan.LoadedArchive, string, error) {
@@ -1001,6 +1315,26 @@ type dispatchNodeAction struct {
 	req       *node.StartOrResumeReq
 }
 
+// anchorCapableGit is the narrow consumer-boundary surface a RunActor needs to publish the durable
+// anti-GC base anchor. It is deliberately not part of git.Adapter so host-only fakes of the wider
+// interface keep compiling, and a RunActor refuses to dispatch a pinned base when its adapter does
+// not implement it.
+type anchorCapableGit interface {
+	AnchorBranchAtCommit(ctx context.Context, repoURL, commitSHA, targetBranch, expectedOldSHA string, auth git.AuthConfig) error
+}
+
+// baseAnchorAction publishes one `sofa/base/<run>/<node>` anchor after the actor lock is released.
+type baseAnchorAction struct {
+	canonAddr string
+	repoURL   string
+	baseSHA   string
+	anchorRef string
+	// expectedOldSHA is the tip the ledger authorised a re-pin to move away from. It makes the
+	// publication a compare-and-swap instead of an unconditional overwrite.
+	expectedOldSHA string
+	auth           git.AuthConfig
+}
+
 type enqueueMergeAction struct {
 	mergeCanonAddr string
 	sourceCanon    string
@@ -1095,6 +1429,19 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			}, nil
 		}
 
+		// 075b §3.2: NodeActor seeding must finish before the first reconciliation. A Run whose
+		// RUNNING snapshot is persisted but whose seed fan-out never completed (a crash or an RPC
+		// failure during StartRun) must never be planned or dispatched: finish the initialization
+		// phase here so a reminder-driven Reconcile recovers it instead of running with missing
+		// seeded outcomes.
+		if !st.SeedsApplied {
+			seeded, sErr := a.completeSeedingPhase(ctx, st)
+			if sErr != nil {
+				return nil, sErr
+			}
+			st = seeded
+		}
+
 		loaded, archErr := a.ensureArchiveLoaded(ctx, st)
 		if archErr != nil {
 			a.mu.Lock()
@@ -1163,6 +1510,29 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			// A run can terminate while other hosts are still armed on a polling trap: sweep
 			// every recorded poll reminder so nothing wakes the finished run.
 			a.sweepTrapPollReminders(ctx)
+		}
+
+		if aErr := a.publishBaseAnchors(ctx, planResult.anchors); aErr != nil {
+			a.mu.Lock()
+			failed := st
+			if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
+				cur.Status = RunStatusFailed
+				cur.ErrorMessage = aErr.Error()
+				_ = a.saveStateLocked(ctx, cur)
+				failed = cur
+			}
+			a.mu.Unlock()
+			if a.opts.ReminderScheduler != nil && a.ID() != "" {
+				_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
+			}
+			a.syncOperatorAndEvents(ctx, failed)
+			return &ReconcileResp{
+				RunID:           failed.RunID,
+				Status:          failed.Status,
+				DispatchedNodes: totalDispatched,
+				EnqueuedMerges:  totalEnqueued,
+				ErrorMessage:    failed.ErrorMessage,
+			}, nil
 		}
 
 		dispatchedNow := 0
@@ -1493,7 +1863,10 @@ type reconcilePlanResult struct {
 	trapPolls []trapPollAction
 	// trapPollReminders are periodic polling reminders to (un)register after the lock is released.
 	trapPollReminders []trapPollReminderAction
-	mutated           bool
+	// anchors are base-branch anchors registered during planning and pushed after the lock is
+	// released, before any pinned node is dispatched.
+	anchors []baseAnchorAction
+	mutated bool
 	// persist forces a state write without waking the reconciler loop. Arming a trap step must
 	// survive a crash but must never spin `Reconcile`.
 	persist       bool
@@ -1692,7 +2065,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 			if err != nil {
 				return err
 			}
-			if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, rec, mat, nil, &res.dispatches); err != nil {
+			if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, rec, mat, nil, res); err != nil {
 				return err
 			}
 			rec.Status = node.StatusQueuedSlot
@@ -1824,7 +2197,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				if !ok {
 					return fmt.Errorf("dynamic_worker %s: worker %q is missing from the evaluated workers list", canon, k)
 				}
-				if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, nil, &res.dispatches); err != nil {
+				if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, nil, res); err != nil {
 					return err
 				}
 				inst.Status = node.StatusQueuedSlot
@@ -2011,7 +2384,7 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				inst.RepoURL = locked.repoURL
 				inst.BasedSource = locked.ref
 				inst.BaseSHA = locked.sha
-				if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, &locked, &res.dispatches); err != nil {
+				if err := a.prepareWorkerDispatchLocked(ctx, st, loaded, currentPlan, parentPlans, evalCtx, evalOpts, n, inst, mat, &locked, res); err != nil {
 					return err
 				}
 				inst.Status = node.StatusQueuedSlot
@@ -2112,15 +2485,35 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	if repoURL == "" {
 		repoURL = inferSingleSourceURL(st, currentPlan)
 	}
+	// A pinned start baseline keeps the repository the diverging caller declared: the pinned commit
+	// may only be reachable there, so deriving the remote from the plan would anchor and fetch from
+	// the wrong place. clearBasePair releases it together with the ref and SHA.
+	if rec.BasePairPinned {
+		if pinned := strings.TrimSpace(rec.RepoURL); pinned != "" {
+			repoURL = pinned
+		}
+	}
 	effectiveTarget, err := merge.EffectiveTargetBranch(st.RunID, rec.CanonicalAddress)
 	if err != nil {
 		return err
 	}
 	upstreamRef := mat.Upstream.Ref
-	if rec.RepoURL != repoURL || rec.TargetBranch != effectiveTarget || rec.BasedSource != upstreamRef {
+	// A seeded merge start node carries a pinned (BasedSource, BaseSHA) pair that a diverged Run
+	// registered itself. Normalizing the ref to the plan upstream there would tear the pair apart:
+	// the pinned SHA would survive while the ref that actually serves it is replaced.
+	refDrifted := rec.BasedSource != upstreamRef
+	if rec.BasePairPinned && rec.BasedSource != "" {
+		refDrifted = false
+	}
+	if rec.RepoURL != repoURL || rec.TargetBranch != effectiveTarget || refDrifted {
 		rec.RepoURL = repoURL
 		rec.TargetBranch = effectiveTarget
-		rec.BasedSource = upstreamRef
+		// An empty ref can never be the "pinned" half of a pair: a latch without a ref serves
+		// nothing, and leaving both unset would keep refDrifted true on every pass and spin the
+		// reconcile loop, so an inconsistent record is repaired instead of honoured.
+		if !rec.BasePairPinned || rec.BasedSource == "" {
+			rec.BasedSource = upstreamRef
+		}
 		rec.WorkBranch = effectiveTarget
 		res.mutated = true
 	}
@@ -2130,7 +2523,11 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	if rec.BaseSHA == "" {
 		baseSHA := strings.TrimSpace(mat.Upstream.CommitSHA)
 		if baseSHA == "" {
-			baseSHA, err = a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, upstreamRef)
+			resolveRef := upstreamRef
+			if rec.BasePairPinned && rec.BasedSource != "" {
+				resolveRef = rec.BasedSource
+			}
+			baseSHA, err = a.resolveBranchBaseSHA(ctx, st, currentPlan, parentPlans, repoURL, resolveRef)
 			if err != nil {
 				return err
 			}
@@ -2147,6 +2544,15 @@ func (a *RunActor) reconcileMergeNodeLocked(
 
 	if rec.MergeEpoch == 0 {
 		rec.MergeEpoch = 1
+	}
+
+	// Anchor the pinned merge base before anything can consume it - and specifically before the
+	// zero-candidate pass-through below, which publishes BaseSHA as the merge output. The target
+	// branch is initialized from BasedSource@BaseSHA, so that ref must survive a source rewrite
+	// even when the merge has no candidate to stream.
+	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
+	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
+		return anchorErr
 	}
 
 	// Handle 0-candidate merge (e.g., empty dynamic_worker) immediately when SourcesKnown and empty.
@@ -2168,7 +2574,11 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		return err
 	}
 	envKeys, _ := actorcfg.ExtractNodeEnvRefs(loaded.Plan, rec.CanonicalAddress)
-	tokenRef, sshKeyRef := findSourceCredentialRefs(st, repoURL)
+
+	mergeBaseSource := dispatchBaseSource(rec, rec.BasedSource)
+	if strings.TrimSpace(mergeBaseSource) == "" {
+		mergeBaseSource = upstreamRef
+	}
 
 	// Pre-register Run-exclusive KindMergeBranch directly in st.Ledger once per (branch, epoch, baseSHA)
 	// so MergeActor.EnqueueCandidate never synchronously calls back into RunActor.RegisterManagedBranch
@@ -2218,7 +2628,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 				SourceNodeAddr:      cand.canonAddr,
 				SourceEpoch:         cand.epoch,
 				RepoURL:             repoURL,
-				BasedSource:         upstreamRef,
+				BasedSource:         mergeBaseSource,
 				BaseSHA:             rec.BaseSHA,
 				BranchPreRegistered: rec.BaseSHA != "" && repoURL != "",
 				CandidateBranch:     cand.workBranch,
@@ -2672,6 +3082,188 @@ func resolveWorkerBasePair(
 	return basedSource, baseSHA, nil
 }
 
+// ensureBaseAnchorLocked registers the durable `sofa/base/<run>/<node>` anti-GC anchor for the
+// (BasedSource, BaseSHA) pair a node just pinned and schedules its publication. It returns the
+// anchor ref the node must clone from, so dispatch never depends on the rewritable upstream ref.
+//
+// The anchor is registered in the Run's own git.Ledger before anything is published, which is what
+// authorises the push: the batch anchor boundary refuses an unregistered target even when its name
+// carries an allowed `sofa/` prefix.
+func (a *RunActor) ensureBaseAnchorLocked(ctx context.Context, st *persistedRunState, rec *nodeStateRecord, repoURL string, auth git.AuthConfig, res *reconcilePlanResult) (string, error) {
+	if st == nil || rec == nil || res == nil {
+		return "", nil
+	}
+	baseSHA := strings.TrimSpace(rec.BaseSHA)
+	repoURL = strings.TrimSpace(repoURL)
+	if baseSHA == "" || repoURL == "" {
+		return "", nil
+	}
+	// Resolve the publication credential exactly like every other RunActor Git operation. The
+	// incoming AuthConfig carries configured credential keys (source/token config names), while the
+	// Git CLI adapter resolves AuthConfig refs from the process environment; handing the config key
+	// over verbatim would only work when that key happens to also be an exported variable, and the
+	// anchor push is mandatory before dispatch. Resolution is deferred to the first publication
+	// request so an already anchored node costs no config-manager round trip per reconcile.
+	var pubAuth git.AuthConfig
+	authResolved := false
+	resolvePubAuth := func() (git.AuthConfig, error) {
+		if authResolved {
+			return pubAuth, nil
+		}
+		resolved, err := a.resolveAnchorAuth(ctx, st, auth)
+		if err != nil {
+			return git.AuthConfig{}, err
+		}
+		pubAuth = resolved
+		authResolved = true
+		return pubAuth, nil
+	}
+	anchorRef := git.BaseBranchName(st.RunID, rec.CanonicalAddress)
+	if rec.BaseAnchorRef == anchorRef && rec.BaseAnchorSHA == baseSHA {
+		// The same commit is already anchored for this epoch: an idempotent retry only needs the
+		// publication step if the previous attempt never reached the remote.
+		if !rec.BaseAnchorPublished {
+			pubAuth, aerr := resolvePubAuth()
+			if aerr != nil {
+				return "", aerr
+			}
+			res.anchors = append(res.anchors, baseAnchorAction{
+				canonAddr:      rec.CanonicalAddress,
+				repoURL:        repoURL,
+				baseSHA:        baseSHA,
+				anchorRef:      anchorRef,
+				expectedOldSHA: rec.BaseAnchorExpectedOldSHA,
+				auth:           pubAuth,
+			})
+		}
+		return anchorRef, nil
+	}
+
+	epoch := rec.CurrentEpoch
+	if epoch == 0 {
+		epoch = 1
+	}
+	ledger, err := restoreLedger(st.Ledger)
+	if err != nil {
+		return "", err
+	}
+	expectedOldSHA := ""
+	if existing, ok := ledger.Lookup(repoURL, anchorRef); ok && existing.BaseSHA != baseSHA {
+		// The Run re-pinned a node onto a different commit (cascade reset, merge rework). Moving
+		// the anchor is legitimate, but the Ledger only accepts it as an explicit epoch advance,
+		// and the publication must be authorised to replace exactly the tip it recorded.
+		expectedOldSHA = existing.BaseSHA
+		if epoch <= existing.Epoch {
+			epoch = existing.Epoch + 1
+		}
+	}
+	if err := ledger.Register(repoURL, anchorRef, baseSHA, git.KindBaseBranch, rec.CanonicalAddress, epoch); err != nil {
+		return "", fmt.Errorf("register base anchor %q: %w", anchorRef, err)
+	}
+	st.Ledger = ledger.Snapshot()
+	rec.BaseAnchorRef = anchorRef
+	rec.BaseAnchorSHA = baseSHA
+	rec.BaseAnchorPublished = false
+	// Persisted with the pending publication so a crash between the state save below and the Git
+	// push cannot lose the lease: the replay rebuilds the action from the record and still moves
+	// the ref as a compare-and-swap against the tip the ledger authorised.
+	rec.BaseAnchorExpectedOldSHA = expectedOldSHA
+	pubAuth, aerr := resolvePubAuth()
+	if aerr != nil {
+		return "", aerr
+	}
+	res.mutated = true
+	res.anchors = append(res.anchors, baseAnchorAction{
+		canonAddr:      rec.CanonicalAddress,
+		repoURL:        repoURL,
+		baseSHA:        baseSHA,
+		anchorRef:      anchorRef,
+		expectedOldSHA: expectedOldSHA,
+		auth:           pubAuth,
+	})
+	return anchorRef, nil
+}
+
+// resolveAnchorAuth maps a configured credential key onto the run-scoped resolved value using the
+// same ConfigManager path as resolveBranchBaseSHA and DeleteRun. With no key, no resolver, or an
+// unresolvable key it degrades to the raw AuthConfig, matching the rest of the actor.
+func (a *RunActor) resolveAnchorAuth(ctx context.Context, st *persistedRunState, auth git.AuthConfig) (git.AuthConfig, error) {
+	var keys []string
+	if auth.TokenRef != nil {
+		keys = append(keys, *auth.TokenRef)
+	}
+	if auth.SSHKeyRef != nil {
+		keys = append(keys, *auth.SSHKeyRef)
+	}
+	return a.resolveGitAuth(ctx, st.RunID, st.Namespace, st.RunOverrides, auth, keys)
+}
+
+// publishBaseAnchors pushes every pending base anchor and latches it as published. A failure is
+// fatal for the run: dispatching from an unpublished anchor would let the very rewrite this slice
+// defends against break the retry.
+func (a *RunActor) publishBaseAnchors(ctx context.Context, actions []baseAnchorAction) error {
+	if len(actions) == 0 {
+		return nil
+	}
+	anchorer, ok := a.opts.GitAdapter.(anchorCapableGit)
+	if !ok {
+		return fmt.Errorf("git adapter %T cannot publish base anchors", a.opts.GitAdapter)
+	}
+	published := make([]baseAnchorAction, 0, len(actions))
+	for _, act := range actions {
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		err := anchorer.AnchorBranchAtCommit(stepCtx, act.repoURL, act.baseSHA, act.anchorRef, act.expectedOldSHA, act.auth)
+		cancel()
+		if err != nil {
+			return fmt.Errorf("anchor %s at %s: %w", act.baseSHA, act.anchorRef, err)
+		}
+		published = append(published, act)
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return err
+	}
+	changed := false
+	for _, act := range published {
+		rec, ok := cur.Nodes[act.canonAddr]
+		if !ok || rec.BaseAnchorRef != act.anchorRef || rec.BaseAnchorSHA != act.baseSHA {
+			continue
+		}
+		if !rec.BaseAnchorPublished {
+			rec.BaseAnchorPublished = true
+			// The lease is consumed by the confirmed push: the next move must be authorised afresh.
+			rec.BaseAnchorExpectedOldSHA = ""
+			changed = true
+		}
+	}
+	if changed {
+		return a.saveStateLocked(ctx, cur)
+	}
+	return nil
+}
+
+// dispatchBaseAnchorRef returns the anchor ref a node may clone from, but only while it still
+// serves the pinned SHA the node is about to start from.
+func dispatchBaseAnchorRef(rec *nodeStateRecord) string {
+	if rec == nil || rec.BaseAnchorRef == "" || rec.BaseAnchorSHA != rec.BaseSHA {
+		return ""
+	}
+	return rec.BaseAnchorRef
+}
+
+// dispatchBaseSource returns the ref a pinned node must clone from. A registered anchor always
+// wins over the resolved upstream ref, because publishBaseAnchors pushes it (and blocks the run on
+// failure) before the same Reconcile turn dispatches any pinned node.
+func dispatchBaseSource(rec *nodeStateRecord, basedSource string) string {
+	if rec != nil && rec.BaseAnchorRef != "" && rec.BaseAnchorSHA == rec.BaseSHA {
+		return rec.BaseAnchorRef
+	}
+	return basedSource
+}
+
 // workerDispatchBaseline is the (repoURL, ref, sha) triple a serialized_worker slice must start
 // from. It is derived and locked before dispatch so no later step can re-derive a moving ref or
 // rebase the slice onto the original upstream.
@@ -2693,13 +3285,21 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 	rec *nodeStateRecord,
 	mat workerspec.Config,
 	locked *workerDispatchBaseline,
-	out *[]dispatchNodeAction,
+	res *reconcilePlanResult,
 ) error {
+	out := &res.dispatches
 	repoURL := ""
 	if locked != nil {
 		// A rolling baseline wins over the plan attributes: the slice must clone the URL its
 		// predecessor actually published on, never the original upstream.
 		repoURL = strings.TrimSpace(locked.repoURL)
+	}
+	// A pinned start baseline is a (repoURL, ref, SHA) unit: the commit may live on the repository
+	// the diverging caller declared and not on the plan upstream at all, so the seeded repository
+	// must survive reconcile exactly like the seeded ref and SHA. The pin latch is released with
+	// the pair by clearBasePair on an intentional re-baseline.
+	if repoURL == "" && rec.BasePairPinned {
+		repoURL = strings.TrimSpace(rec.RepoURL)
 	}
 	if repoURL == "" {
 		repoURL = strings.TrimSpace(mat.SourceURL)
@@ -2764,6 +3364,14 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 		rec.CurrentEpoch = 1
 	}
 
+	// Every node that pins a baseline anchors it before the first dispatch, including a
+	// serialized_worker slice whose baseline came from a rolling chain: the worker's clone ref must
+	// be a Run-owned `sofa/base/...` branch, never a source ref the host may force-rewrite.
+	// Publishing it is a precondition of dispatching this node.
+	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
+		return anchorErr
+	}
+
 	*out = append(*out, dispatchNodeAction{
 		canonAddr: rec.CanonicalAddress,
 		req: &node.StartOrResumeReq{
@@ -2778,6 +3386,7 @@ func (a *RunActor) prepareWorkerDispatchLocked(
 			Auth:                  git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef},
 			RepoURL:               repoURL,
 			BasedSource:           basedSource,
+			BaseAnchorRef:         dispatchBaseAnchorRef(rec),
 			BaseSHA:               baseSHA,
 			RequiredArch:          st.RequiredArch,
 			Worker:                mat,
@@ -4575,6 +5184,9 @@ func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 		CreatedAt:     st.CreatedAt,
 		UpdatedAt:     st.UpdatedAt,
 		TrapDecisions: cloneDecisionCards(st.TrapDecisions),
+
+		PublishedArtifacts: clonePublishedArtifacts(st.PublishedArtifacts),
+		Lineage:            cloneDivergeLineage(st.Lineage),
 	}
 }
 
@@ -4599,6 +5211,35 @@ func cloneGetRunStateResp(in *GetRunStateResp) *GetRunStateResp {
 	out.Preserves = slices.Clone(in.Preserves)
 	out.Ledger = cloneLedgerSnapshot(in.Ledger)
 	out.TrapDecisions = cloneDecisionCards(in.TrapDecisions)
+	out.PublishedArtifacts = clonePublishedArtifacts(in.PublishedArtifacts)
+	out.Lineage = cloneDivergeLineage(in.Lineage)
+	return &out
+}
+
+func clonePublishedArtifacts(in map[string]artifact.PublishedArtifact) map[string]artifact.PublishedArtifact {
+	if in == nil {
+		return nil
+	}
+	out := make(map[string]artifact.PublishedArtifact, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
+}
+
+func cloneReusedNodeOrigin(in *node.ReusedNodeOrigin) *node.ReusedNodeOrigin {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
+}
+
+func cloneDivergeLineage(in *DivergeLineage) *DivergeLineage {
+	if in == nil {
+		return nil
+	}
+	out := *in
 	return &out
 }
 
@@ -5822,9 +6463,17 @@ func firstExternallyMerged(st *persistedRunState, addrs []string) *nodeStateReco
 
 // clearBasePair clears the pinned (BasedSource, BaseSHA) pair atomically. The two fields are only
 // meaningful together, so a cascade reset must never leave a stale ref behind for the next dispatch.
+// clearBasePair drops a node's pinned (BasedSource, BaseSHA) baseline together with the repository
+// it was pinned on: the three fields are one unit, so releasing only some of them would leave the
+// next reconcile deriving a remote that does not serve the pinned commit. The pin latch exists to
+// protect that triple from being re-derived, so it goes with it: leaving it set would let the next
+// reconcile write a BaseSHA from the plan against an absent ref and persist a torn baseline that
+// only the enqueue-time anchor masks.
 func clearBasePair(rec *nodeStateRecord) {
 	rec.BasedSource = ""
 	rec.BaseSHA = ""
+	rec.BasePairPinned = false
+	rec.RepoURL = ""
 }
 
 func resetMergeRecordForCascade(rec *nodeStateRecord) {
@@ -6659,6 +7308,24 @@ func canonicalForNode(n plan.NodeSpec, modulePrefix string) string {
 		return modulePrefix + "." + n.Address
 	}
 	return n.Address
+}
+
+// resolveDynamicParent derives the expansion host and element key of a seeded instance address
+// ("dynamic_worker.tasks[a]") so a reused record keeps its aggregate wiring.
+func resolveDynamicParent(canon string, nodes map[string]*nodeStateRecord) (string, string) {
+	if !strings.HasSuffix(canon, "]") {
+		return "", ""
+	}
+	open := strings.LastIndex(canon, "[")
+	if open <= 0 {
+		return "", ""
+	}
+	parentCanon := canon[:open]
+	parent := nodes[parentCanon]
+	if parent == nil || (parent.Kind != "dynamic_worker" && parent.Kind != "serialized_worker") {
+		return "", ""
+	}
+	return parentCanon, canon[open+1 : len(canon)-1]
 }
 
 func dynamicInstanceCanon(dynamicCanon, key string) string {

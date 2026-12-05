@@ -331,7 +331,7 @@ serialized_worker "impl" {
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
 	awaitPolls(t, h, 1)
 	merged := awaitAfterNode(t, h, serializedAddr("slice-0"), node.StatusSucceeded)
-	require.Equal(t, "sha-pr1-merged", merged.CommitSHA)
+	require.Equal(t, shaPR, merged.CommitSHA)
 
 	resp, err := h.runActor.RerunNode(h.ctx, &run.RerunNodeReq{NodeAddr: serializedAddr("slice-0"), Reason: "test"})
 	require.NoError(t, err, "actor method returns lossless error metadata on RerunNodeResp")
@@ -340,7 +340,7 @@ serialized_worker "impl" {
 		"the refusal uses the generic CONFLICT code, not a dedicated shared-branch code")
 	require.ErrorIs(t, run.DecodeRerunNodeError(resp, err), run.ErrRunConflict)
 	assert.Contains(t, resp.ErrorMessage, "merged externally")
-	assert.Equal(t, "sha-pr1-merged", serializedNode(t, h, serializedAddr("slice-0")).CommitSHA,
+	assert.Equal(t, shaPR, serializedNode(t, h, serializedAddr("slice-0")).CommitSHA,
 		"a refused rerun must not mutate the merged slice")
 }
 
@@ -431,10 +431,10 @@ serialized_worker "impl" {
 	h.runActor.ReminderCall(run.TrapPollReminderName(serializedAddr("slice-0"), 0, 1), nil, "", "")
 	awaitPolls(t, h, 2)
 	merged := awaitAfterNode(t, h, serializedAddr("slice-0"), node.StatusSucceeded)
-	assert.Equal(t, "sha-pr1-merged", merged.CommitSHA)
+	assert.Equal(t, shaPR, merged.CommitSHA)
 
 	awaitAfterNode(t, h, serializedAddr("slice-1"), node.StatusRunning)
-	assert.Equal(t, "sha-pr1-merged", h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).lastReq.BaseSHA,
+	assert.Equal(t, shaPR, h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).lastReq.BaseSHA,
 		"the successor chains onto the merge commit published by the trap")
 }
 
@@ -504,7 +504,7 @@ func passMergedPoll(t *testing.T) daemon.PollTrapResponse {
 		Summary:       "merged",
 		UpdatedURL:    "https://github.com/example/sofa",
 		UpdatedBranch: "main",
-		UpdatedSHA:    "sha-pr1-merged",
+		UpdatedSHA:    shaPR,
 	}
 }
 

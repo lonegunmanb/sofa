@@ -23,7 +23,14 @@ const (
 	KindWorkBranch       BranchKind = "work_branch"
 	KindCheckpointBranch BranchKind = "checkpoint_branch"
 	KindMergeBranch      BranchKind = "merge_branch"
+	// KindBaseBranch anchors an already published commit so a diverged Run keeps it reachable
+	// after the Run that produced it is deleted and its work/checkpoint refs are gone.
+	KindBaseBranch BranchKind = "base_branch"
 )
+
+// managedAnchorBranchPrefixes lists the branch namespaces a base anchor may write, also used by
+// the CLI batch anchor path. Source branches must never be reachable through an anchor.
+var managedAnchorBranchPrefixes = []string{"sofa/base/", "sofa/work/", "sofa/ckpt/"}
 
 var (
 	// ErrUnregisteredBranch is returned when a remote branch operation targets an unregistered branch.
@@ -154,6 +161,18 @@ func WorkBranchName(runID, canonicalNodeAddr string) string {
 // CheckpointBranchName returns the deterministic epoch-scoped checkpoint branch name for a node.
 func CheckpointBranchName(runID, canonicalNodeAddr string, epoch uint64) string {
 	return "sofa/ckpt/" + sanitizeRefSegment(runID) + "/" + sanitizeNodeKey(canonicalNodeAddr) + "/e" + strconv.FormatUint(epoch, 10)
+}
+
+// RunBranchSegment returns the sanitized run segment every managed branch name embeds, so callers
+// can verify that a ref belongs to a given Run without re-deriving the whole branch name.
+func RunBranchSegment(runID string) string {
+	return sanitizeRefSegment(runID)
+}
+
+// BaseBranchName returns the deterministic anti-GC anchor branch name that pins the commit a
+// canonical node was reusing, so the commit survives deletion of the Run that produced it.
+func BaseBranchName(runID, canonicalNodeAddr string) string {
+	return "sofa/base/" + sanitizeRefSegment(runID) + "/" + sanitizeNodeKey(canonicalNodeAddr)
 }
 
 // NormalizeRepoURL canonicalizes repository URLs and local paths for comparison.
@@ -313,12 +332,25 @@ func (l *Ledger) Register(repoURL, branch, baseSHA string, kind BranchKind, owne
 			return fmt.Errorf("%w: branch %q is owned by %q (%s), cannot register for %q (%s)",
 				ErrBranchOwnershipConflict, cleanBranch, existing.OwnerNode, existing.Kind, ownerNode, kind)
 		}
-		if epoch < existing.Epoch {
-			return fmt.Errorf("stale epoch %d for branch %q (current epoch %d)", epoch, cleanBranch, existing.Epoch)
-		}
-		if epoch == existing.Epoch && existing.BaseSHA != baseSHA {
-			return fmt.Errorf("branch %q already registered at epoch %d with base_sha %s (got %s)",
-				cleanBranch, epoch, existing.BaseSHA, baseSHA)
+		if kind == KindBaseBranch {
+			// An anchor is idempotent for the exact (repoURL, branch, baseSHA) triple and immutable
+			// otherwise: only a merge-conflict rework that explicitly advances the owner epoch may
+			// move it to a different commit.
+			if existing.BaseSHA == baseSHA {
+				return nil
+			}
+			if epoch <= existing.Epoch {
+				return fmt.Errorf("base branch %q is immutable at epoch %d with base_sha %s (got %s at epoch %d)",
+					cleanBranch, existing.Epoch, existing.BaseSHA, baseSHA, epoch)
+			}
+		} else {
+			if epoch < existing.Epoch {
+				return fmt.Errorf("stale epoch %d for branch %q (current epoch %d)", epoch, cleanBranch, existing.Epoch)
+			}
+			if epoch == existing.Epoch && existing.BaseSHA != baseSHA {
+				return fmt.Errorf("branch %q already registered at epoch %d with base_sha %s (got %s)",
+					cleanBranch, epoch, existing.BaseSHA, baseSHA)
+			}
 		}
 	}
 
@@ -358,9 +390,10 @@ func (l *Ledger) EnsureRegistered(repoURL, branch string) error {
 	return nil
 }
 
-// EnsureDeletable verifies that (repoURL, branch) is registered in this Ledger and
-// does not match any protected source branch (even if registered as KindMergeBranch).
-func (l *Ledger) EnsureDeletable(repoURL, branch string) error {
+// EnsureWritable authorizes a mutation (anchor, push or delete) of (repoURL, branch): the branch
+// must be registered in this Ledger and must never match a protected source ref, even when a caller
+// registered it under a managed-looking name.
+func (l *Ledger) EnsureWritable(repoURL, branch string) error {
 	if err := l.EnsureRegistered(repoURL, branch); err != nil {
 		return err
 	}
@@ -375,10 +408,30 @@ func (l *Ledger) EnsureDeletable(repoURL, branch string) error {
 
 	for _, src := range l.protectedSources {
 		if refMatches(normURL, cleanBranch, src.URL, src.Branch) {
-			return fmt.Errorf("%w: refusing to delete protected source branch %q", ErrProtectedSourceBranch, cleanBranch)
+			return fmt.Errorf("%w: refusing to mutate protected source branch %q", ErrProtectedSourceBranch, cleanBranch)
 		}
 	}
 	return nil
+}
+
+// EnsureDeletable verifies that (repoURL, branch) is registered in this Ledger and
+// does not match any protected source branch (even if registered as KindMergeBranch).
+func (l *Ledger) EnsureDeletable(repoURL, branch string) error {
+	if err := l.EnsureWritable(repoURL, branch); err != nil {
+		if errors.Is(err, ErrProtectedSourceBranch) {
+			return fmt.Errorf("%w: refusing to delete protected source branch %q",
+				ErrProtectedSourceBranch, normalizedBranchOrRaw(branch))
+		}
+		return err
+	}
+	return nil
+}
+
+func normalizedBranchOrRaw(branch string) string {
+	if clean, err := NormalizeBranchName(branch); err == nil {
+		return clean
+	}
+	return branch
 }
 
 // Entries returns a deterministically sorted copy of all registered branch entries.
@@ -404,8 +457,25 @@ func (l *Ledger) Entries() []BranchEntry {
 	return out
 }
 
+// Lookup returns the ledger entry registered for (repoURL, branch), if any.
+func (l *Ledger) Lookup(repoURL, branch string) (BranchEntry, bool) {
+	if l == nil {
+		return BranchEntry{}, false
+	}
+	cleanBranch, err := NormalizeBranchName(branch)
+	if err != nil {
+		return BranchEntry{}, false
+	}
+	l.mu.RLock()
+	defer l.mu.RUnlock()
+	entry, ok := l.entries[ledgerKey{repoURL: NormalizeRepoURL(repoURL), branch: cleanBranch}]
+	return entry, ok
+}
+
 // PlanCleanup returns the deterministically sorted list of registered intermediate branches
-// to delete at Run completion/deletion, preserving all source and preserve branches.
+// to delete at Run completion/deletion, preserving all source and preserve branches. Every managed
+// kind is listed, including `sofa/base/...` anti-GC anchors: deleting a Run must not leave its
+// anchors behind, while a diverged Run's own anchors live under its own run id and stay untouched.
 func (l *Ledger) PlanCleanup(sources []SourceRef, preserves []PreserveRef) []BranchTarget {
 	if l == nil {
 		return nil
@@ -533,7 +603,18 @@ func (l *Ledger) Restore(snap LedgerSnapshot) error {
 }
 
 func isValidBranchKind(kind BranchKind) bool {
-	return kind == KindWorkBranch || kind == KindCheckpointBranch || kind == KindMergeBranch
+	return kind == KindWorkBranch || kind == KindCheckpointBranch || kind == KindMergeBranch || kind == KindBaseBranch
+}
+
+// isManagedAnchorBranch reports whether branch is inside a namespace sofa owns.
+func isManagedAnchorBranch(branch string) bool {
+	clean := canonicalBranchForMatch(branch)
+	for _, prefix := range managedAnchorBranchPrefixes {
+		if strings.HasPrefix(clean, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func refMatches(normEntryURL, entryBranch, refURL, refBranch string) bool {

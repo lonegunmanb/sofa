@@ -29,6 +29,9 @@ type CLIAdapter struct {
 	GitBin    string
 	LookupEnv func(string) (string, bool)
 	Ledger    *Ledger
+	// runGitHook is a package-internal test seam: when set it observes/replaces every git
+	// invocation, letting unit tests assert exact command shapes without spawning git.
+	runGitHook func(ctx context.Context, workDir string, env, secrets []string, args ...string) (string, string, int, error)
 }
 
 // NewCLIAdapter creates a CLIAdapter with default git binary and os.LookupEnv when omitted.
@@ -256,6 +259,9 @@ func (a *CLIAdapter) runGit(ctx context.Context, workDir string, env []string, s
 	if err := ctx.Err(); err != nil {
 		return "", "", -1, err
 	}
+	if a != nil && a.runGitHook != nil {
+		return a.runGitHook(ctx, workDir, env, secrets, args...)
+	}
 	if env == nil {
 		env = append(sanitizedGitBaseEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0")
 	}
@@ -294,6 +300,30 @@ func isolatedRepoInitCommands() [][]string {
 		{"config", "commit.gpgsign", "false"},
 		{"config", "core.autocrlf", "false"},
 	}
+}
+
+// isolatedBareRepoInitCommands is the minimal no-worktree repository used by the batch anchor
+// path: anchors only need object transfer and ref updates, never a checkout.
+func isolatedBareRepoInitCommands() [][]string {
+	return [][]string{
+		{"init", "--bare"},
+		{"config", "user.name", "sofa-worker"},
+		{"config", "user.email", "sofa-worker@sofa.local"},
+		{"config", "commit.gpgsign", "false"},
+		{"config", "core.autocrlf", "false"},
+	}
+}
+
+func (a *CLIAdapter) initIsolatedBareRepo(ctx context.Context, dir string, env []string, secrets []string) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create bare git directory %q: %w", dir, err)
+	}
+	for _, args := range isolatedBareRepoInitCommands() {
+		if _, _, _, err := a.runGit(ctx, dir, env, secrets, args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (a *CLIAdapter) initIsolatedRepo(ctx context.Context, dir string, env []string, secrets []string) error {
@@ -864,6 +894,222 @@ func (a *CLIAdapter) PushCommit(ctx context.Context, workspaceDir, repoURL, remo
 	args = append(args, cleanURL, refspec)
 	_, _, _, err = a.runGit(ctx, workspaceDir, env, secrets, args...)
 	return err
+}
+
+// BranchAnchorSpec pins one already published commit under one managed branch. It is the wire
+// shape a RunActor/CLI caller submits when it needs a reused commit to stay reachable.
+//
+// ExpectedOldSHA turns the publication into a compare-and-swap. An anchor is created once per
+// (run, node) and then only ever moved by a ledger-authorised epoch advance, which can point at a
+// commit that is not a descendant of the current tip; a plain git push rejects such a
+// non-fast-forward move and would fail the Run. Supplying the tip the ledger authorised the move
+// from lets the push use --force-with-lease, so the move succeeds while a concurrent, unrecorded
+// advance of the same ref still loses. An empty value means "create only".
+type BranchAnchorSpec struct {
+	CommitSHA      string `json:"commit_sha"`
+	TargetBranch   string `json:"target_branch"`
+	ExpectedOldSHA string `json:"expected_old_sha,omitempty"`
+}
+
+// AnchorBranchAtCommit pins commitSHA under targetBranch on repoURL. expectedOldSHA may be empty;
+// when set it is the remote tip this caller was authorised to move.
+func (a *CLIAdapter) AnchorBranchAtCommit(ctx context.Context, repoURL, commitSHA, targetBranch, expectedOldSHA string, auth AuthConfig) error {
+	return a.AnchorBranchesAtCommits(ctx, repoURL, []BranchAnchorSpec{{
+		CommitSHA:      commitSHA,
+		TargetBranch:   targetBranch,
+		ExpectedOldSHA: expectedOldSHA,
+	}}, auth)
+}
+
+// AnchorBranchesAtCommits pins many commits under managed branches using exactly one temporary
+// repository, one deduped depth-1 fetch and one multi-refspec push. Anchors are the anti-GC
+// mechanism that keeps a diverged Run's reused commits reachable after its parent Run (and every
+// `sofa/work` / `sofa/ckpt` ref of that parent) is deleted.
+func (a *CLIAdapter) AnchorBranchesAtCommits(ctx context.Context, repoURL string, specs []BranchAnchorSpec, auth AuthConfig) error {
+	cleanURL, err := validateRepoURLForCLI(repoURL)
+	if err != nil {
+		return err
+	}
+
+	type anchorPair struct {
+		sha       string
+		branch    string
+		expectOld string
+	}
+	uniqueSHAs := make([]string, 0, len(specs))
+	seenSHAs := make(map[string]struct{}, len(specs))
+	pairs := make([]anchorPair, 0, len(specs))
+	seenPairs := make(map[string]struct{}, len(specs))
+	pairSHA := make(map[string]string, len(specs))
+	for _, spec := range specs {
+		sha := strings.TrimSpace(spec.CommitSHA)
+		if !IsValidCommitSHA(sha) {
+			return fmt.Errorf("%w: commit_sha %q", ErrInvalidBaseSHA, spec.CommitSHA)
+		}
+		expectOld := strings.TrimSpace(spec.ExpectedOldSHA)
+		if expectOld != "" && !IsValidCommitSHA(expectOld) {
+			return fmt.Errorf("%w: expected_old_sha %q", ErrInvalidBaseSHA, spec.ExpectedOldSHA)
+		}
+		cleanBranch, err := validateBranchForCLI(spec.TargetBranch)
+		if err != nil {
+			return err
+		}
+		if !isManagedAnchorBranch(cleanBranch) {
+			return fmt.Errorf("anchor target %q must be a managed sofa branch (%s)",
+				cleanBranch, strings.Join(managedAnchorBranchPrefixes, ", "))
+		}
+		if _, ok := seenSHAs[sha]; !ok {
+			seenSHAs[sha] = struct{}{}
+			uniqueSHAs = append(uniqueSHAs, sha)
+		}
+		// One refspec per branch: two commits racing for the same target ref is a caller bug, and
+		// letting it through would make the push outcome depend on refspec ordering.
+		if prev, ok := pairSHA[cleanBranch]; ok && prev != sha {
+			return fmt.Errorf("anchor target %q was requested for two different commits (%s, %s)",
+				cleanBranch, prev, sha)
+		}
+		pairKey := sha + "\x00" + cleanBranch
+		if _, ok := seenPairs[pairKey]; ok {
+			continue
+		}
+		seenPairs[pairKey] = struct{}{}
+		pairSHA[cleanBranch] = sha
+		pairs = append(pairs, anchorPair{sha: sha, branch: cleanBranch, expectOld: expectOld})
+	}
+	if len(pairs) == 0 {
+		return nil
+	}
+
+	// Every batch target is authorized before any remote mutation. A managed-looking name is not
+	// evidence of ownership: a source branch may literally be named `sofa/work/run-1/example`, so
+	// the configured Ledger decides whether this adapter may write each target ref.
+	if a.Ledger != nil {
+		for _, pair := range pairs {
+			if err := a.Ledger.EnsureWritable(cleanURL, pair.branch); err != nil {
+				return err
+			}
+		}
+	}
+
+	env, secrets, cleanup, err := a.buildAuthEnv(auth)
+	if err != nil {
+		return err
+	}
+	defer cleanup()
+
+	// First publication is an explicit compare-and-swap against "ref absent". A plain
+	// `git push <sha>:refs/heads/<branch>` fast-forwards an existing ref, so an empty expected tip
+	// would silently advance a ref that no ledger entry ever authorised moving - and inside one
+	// batch the current tip can already sit in the scratch repository because another target asked
+	// the single fetch to bring it. Probe every target in one ls-remote before any mutation:
+	//   absent                 -> create-only push (a lease naming no tip, i.e. "must not exist")
+	//   tip == requested commit -> idempotent replay, skipped
+	//   any other tip          -> only an exactly matching authorised lease may move it
+	targets := make([]string, 0, len(pairs))
+	for _, pair := range pairs {
+		targets = append(targets, pair.branch)
+	}
+	tips, err := a.lsRemoteBranchTips(ctx, cleanURL, targets, env, secrets)
+	if err != nil {
+		return err
+	}
+	pending := make([]anchorPair, 0, len(pairs))
+	for _, pair := range pairs {
+		tip := tips[pair.branch]
+		switch {
+		case tip == "":
+			pending = append(pending, pair)
+		case tip == pair.sha:
+			// The ref already serves exactly the requested commit, so a replay is a no-op.
+		case pair.expectOld == "":
+			return fmt.Errorf("anchor target %q already exists at %s: an existing anchor tip must not be advanced without an authorised re-pin lease", pair.branch, tip)
+		case !strings.EqualFold(pair.expectOld, tip):
+			return fmt.Errorf("anchor target %q moved to %s while the lease expected %s: refusing a stale re-pin", pair.branch, tip, pair.expectOld)
+		default:
+			pending = append(pending, pair)
+		}
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+
+	dir, err := os.MkdirTemp("", "sofa-anchor-*")
+	if err != nil {
+		return fmt.Errorf("create anchor repository: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	if err := a.initIsolatedBareRepo(ctx, dir, env, secrets); err != nil {
+		return err
+	}
+
+	fetchArgs := make([]string, 0, len(uniqueSHAs)+3)
+	fetchArgs = append(fetchArgs, "fetch", "--depth=1", cleanURL)
+	fetchArgs = append(fetchArgs, uniqueSHAs...)
+	if _, _, _, err := a.runGit(ctx, dir, env, secrets, fetchArgs...); err != nil {
+		return err
+	}
+
+	// `git fetch --depth=1` records the anchored commits as shallow boundaries, and receive-pack
+	// rejects any push whose tip is a shallow boundary ("shallow update not allowed") unless the
+	// remote opts in. The ancestry of an anchored commit always lives on the remote already (only
+	// its refs were deleted), so dropping the marker lets the single-refspec push reuse that
+	// ancestry instead of re-transferring it.
+	if err := os.Remove(filepath.Join(dir, "shallow")); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("clear anchor shallow boundary: %w", err)
+	}
+
+	pushArgs := make([]string, 0, len(pending)+2)
+	pushArgs = append(pushArgs, "push")
+	// Every refspec carries a lease: an absent target is published create-only (an empty lease tip
+	// means "this ref must not exist"), and a ledger-authorised re-pin may move the ref to a commit
+	// that is not a descendant of the current tip, which a plain push rejects. Leasing against the
+	// tip the ledger authorised the move from keeps a concurrent advance of the same ref safe.
+	for _, pair := range pending {
+		pushArgs = append(pushArgs, fmt.Sprintf("--force-with-lease=%s:%s",
+			fullBranchRef(pair.branch), pair.expectOld))
+	}
+	pushArgs = append(pushArgs, cleanURL)
+	for _, pair := range pending {
+		pushArgs = append(pushArgs, pair.sha+":"+fullBranchRef(pair.branch))
+	}
+	_, _, _, err = a.runGit(ctx, dir, env, secrets, pushArgs...)
+	return err
+}
+
+// lsRemoteBranchTips resolves the current remote tip of every named branch in a single
+// `git ls-remote` probe. Absent branches are simply missing from the returned map.
+func (a *CLIAdapter) lsRemoteBranchTips(ctx context.Context, cleanURL string, branches []string, env []string, secrets []string) (map[string]string, error) {
+	tips := make(map[string]string, len(branches))
+	if len(branches) == 0 {
+		return tips, nil
+	}
+	args := make([]string, 0, len(branches)+2)
+	args = append(args, "ls-remote", cleanURL)
+	wanted := make(map[string]string, len(branches))
+	for _, branch := range branches {
+		fullRef := fullBranchRef(branch)
+		if _, ok := wanted[fullRef]; ok {
+			continue
+		}
+		wanted[fullRef] = branch
+		args = append(args, fullRef)
+	}
+	stdout, _, _, err := a.runGit(ctx, "", env, secrets, args...)
+	if err != nil {
+		return nil, err
+	}
+	for _, line := range strings.Split(stdout, "\n") {
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) < 2 {
+			continue
+		}
+		branch, ok := wanted[fields[1]]
+		if !ok || !IsValidCommitSHA(fields[0]) {
+			continue
+		}
+		tips[branch] = strings.ToLower(fields[0])
+	}
+	return tips, nil
 }
 
 // BranchContainsSHA reports whether remoteBranch exists on repoURL, its tip headSHA, and whether

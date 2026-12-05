@@ -1,10 +1,13 @@
 package git
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -407,4 +410,306 @@ func TestIsolatedRepoInitCommandsDisableAutoCRLF(t *testing.T) {
 	t.Parallel()
 	cmds := isolatedRepoInitCommands()
 	require.Contains(t, cmds, []string{"config", "core.autocrlf", "false"})
+}
+
+func TestLedgerBaseBranchKindAndName(t *testing.T) {
+	t.Parallel()
+	require.True(t, isValidBranchKind(KindBaseBranch), "base_branch must be a managed branch kind")
+
+	const runID = "run.1/prod"
+	const node = `worker.impl["alpha"]`
+	name := BaseBranchName(runID, node)
+	require.Equal(t, "sofa/base/run-1-prod/"+sanitizeNodeKey(node), name)
+	require.True(t, strings.HasPrefix(name, "sofa/base/"), "anchor must live under the managed prefix")
+	require.Equal(t, name, BaseBranchName(runID, node), "branch naming must be deterministic")
+	require.NotEqual(t, name, BaseBranchName(runID, `worker.impl["beta"]`), "distinct nodes must not collide")
+	require.NotEqual(t, name, BaseBranchName("run-2", node), "distinct runs must not collide")
+	require.Equal(t, "sofa/base/run/"+sanitizeNodeKey(node), BaseBranchName("", node))
+}
+
+func TestLedgerRegisterBaseBranchIdempotentAndImmutable(t *testing.T) {
+	t.Parallel()
+	const repo = "https://github.com/example/sofa.git"
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	branch := BaseBranchName("run-1", "worker.a")
+	ledger := NewLedger()
+
+	require.NoError(t, ledger.Register(repo, branch, sha1, KindBaseBranch, "worker.a", 1))
+	require.NoError(t, ledger.Register(repo, branch, sha1, KindBaseBranch, "worker.a", 1), "re-registering the same anchor must be idempotent")
+	require.NoError(t, ledger.Register(repo, branch, sha1, KindBaseBranch, "worker.a", 7), "an identical anchor is a no-op regardless of epoch")
+
+	entries := ledger.Entries()
+	require.Len(t, entries, 1)
+	require.Equal(t, sha1, entries[0].BaseSHA)
+	require.Equal(t, uint64(1), entries[0].Epoch, "idempotent re-registration must not rewrite the entry")
+
+	err := ledger.Register(repo, branch, sha2, KindBaseBranch, "worker.a", 1)
+	require.Error(t, err, "an anchor is immutable without an epoch advance")
+	require.Contains(t, strings.ToLower(err.Error()), "immutable")
+	require.Error(t, ledger.Register(repo, branch, sha2, KindBaseBranch, "worker.a", 0))
+
+	require.NoError(t, ledger.Register(repo, branch, sha2, KindBaseBranch, "worker.a", 2), "an explicit epoch advance is a merge-conflict rework anchor move")
+	entries = ledger.Entries()
+	require.Len(t, entries, 1)
+	require.Equal(t, sha2, entries[0].BaseSHA)
+	require.Equal(t, uint64(2), entries[0].Epoch)
+
+	err = ledger.Register(repo, branch, sha1, KindBaseBranch, "worker.b", 3)
+	require.ErrorIs(t, err, ErrBranchOwnershipConflict)
+}
+
+func TestLedgerPlanCleanupIncludesBaseBranches(t *testing.T) {
+	t.Parallel()
+	const repo = "https://github.com/example/sofa.git"
+	sha1 := strings.Repeat("a", 40)
+	base := BaseBranchName("run-1", "worker.a")
+	work := WorkBranchName("run-1", "worker.a")
+	ckpt := CheckpointBranchName("run-1", "worker.a", 1)
+
+	ledger := NewLedger()
+	require.NoError(t, ledger.Register(repo, base, sha1, KindBaseBranch, "worker.a", 1))
+	require.NoError(t, ledger.Register(repo, work, sha1, KindWorkBranch, "worker.a", 1))
+	require.NoError(t, ledger.Register(repo, ckpt, sha1, KindCheckpointBranch, "worker.a", 1))
+
+	cleanup := ledger.PlanCleanup(nil, nil)
+	require.Equal(t, []BranchTarget{
+		{RepoURL: repo, Branch: base},
+		{RepoURL: repo, Branch: ckpt},
+		{RepoURL: repo, Branch: work},
+	}, cleanup, "base anchors must be cleaned alongside work and checkpoint branches")
+
+	preserved := ledger.PlanCleanup(nil, []PreserveRef{{URL: repo, Branch: base}})
+	require.Equal(t, []BranchTarget{
+		{RepoURL: repo, Branch: ckpt},
+		{RepoURL: repo, Branch: work},
+	}, preserved, "an evaluated preserve must keep the anchor")
+}
+
+func TestAnchorBranchesAtCommitsSingleFetchSinglePush(t *testing.T) {
+	t.Parallel()
+	const repo = "https://github.com/example/sofa.git"
+	sha1 := strings.Repeat("1", 40)
+	sha2 := strings.Repeat("2", 40)
+	sha3 := strings.Repeat("3", 40)
+
+	type gitCall struct {
+		args  [][]string
+		count int
+	}
+	rec := &gitCall{}
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = func(_ context.Context, _ string, _, _ []string, args ...string) (string, string, int, error) {
+		rec.count++
+		rec.args = append(rec.args, append([]string(nil), args...))
+		return "", "", 0, nil
+	}
+
+	specs := make([]BranchAnchorSpec, 0, 15)
+	for i := 0; i < 15; i++ {
+		sha := sha1
+		switch i % 3 {
+		case 1:
+			sha = sha2
+		case 2:
+			sha = sha3
+		}
+		specs = append(specs, BranchAnchorSpec{
+			CommitSHA:    sha,
+			TargetBranch: BaseBranchName("run-1", "worker."+strconv.Itoa(i)),
+		})
+	}
+	specs = append(specs, BranchAnchorSpec{CommitSHA: sha1, TargetBranch: BaseBranchName("run-1", "worker.0")})
+
+	require.NoError(t, adapter.AnchorBranchesAtCommits(context.Background(), repo, specs, AuthConfig{}))
+
+	var fetches, pushes, probes [][]string
+	var sawBareInit bool
+	initIndex, probeIndex := -1, -1
+	for idx, call := range rec.args {
+		if len(call) == 0 {
+			continue
+		}
+		switch call[0] {
+		case "init":
+			require.Equal(t, []string{"init", "--bare"}, call,
+				"the batch anchor repository must be a minimal bare repository")
+			sawBareInit = true
+			initIndex = idx
+		case "ls-remote":
+			probes = append(probes, call)
+			probeIndex = idx
+		case "fetch":
+			fetches = append(fetches, call)
+		case "push":
+			pushes = append(pushes, call)
+		}
+	}
+	require.True(t, sawBareInit, "the anchor path must initialize a bare repository")
+	require.Len(t, probes, 1, "a batch of 15 anchors must cost exactly one ls-remote probe")
+	require.Less(t, probeIndex, initIndex, "every target tip must be probed before any repository mutation")
+	require.Len(t, fetches, 1, "a batch of 15 anchors must cost exactly one fetch")
+	require.Len(t, pushes, 1, "a batch of 15 anchors must cost exactly one push")
+
+	fetch := fetches[0]
+	require.Equal(t, []string{"fetch", "--depth=1", repo}, fetch[:3], "fetch must run from the temporary repo")
+	require.ElementsMatch(t, []string{sha1, sha2, sha3}, fetch[3:], "fetch must dedupe commit SHAs")
+	require.Len(t, fetch[3:], 3, "fetch must carry each unique SHA exactly once")
+
+	push := pushes[0]
+	require.Equal(t, "push", push[0])
+	var leases, refspecs []string
+	for _, arg := range push[1:] {
+		if strings.HasPrefix(arg, "--force-with-lease=") {
+			leases = append(leases, arg)
+			continue
+		}
+		if arg == repo {
+			continue
+		}
+		refspecs = append(refspecs, arg)
+	}
+	require.Len(t, refspecs, 15, "duplicate (sha, branch) pairs must be deduped")
+	require.Contains(t, refspecs, sha1+":refs/heads/"+BaseBranchName("run-1", "worker.0"))
+	// Every target is absent on the probe, so every refspec is created only: an empty lease tip is
+	// git's documented "this ref must not exist", which a plain push would not enforce.
+	require.Len(t, leases, 15, "every create-only refspec must carry an empty lease")
+	for _, lease := range leases {
+		require.True(t, strings.HasSuffix(lease, ":"), "a first publication must lease against an absent ref, got %q", lease)
+	}
+
+	require.Error(t, adapter.AnchorBranchAtCommit(context.Background(), repo, sha1, "main", "", AuthConfig{}),
+		"an anchor must never target a source branch")
+	require.Error(t, adapter.AnchorBranchAtCommit(context.Background(), repo, sha1, "refs/tags/v1", "", AuthConfig{}))
+	require.Error(t, adapter.AnchorBranchAtCommit(context.Background(), repo, "not-a-sha", BaseBranchName("run-1", "worker.a"), "", AuthConfig{}))
+	require.NoError(t, adapter.AnchorBranchesAtCommits(context.Background(), repo, nil, AuthConfig{}), "an empty batch is a no-op")
+}
+
+func TestAnchorBranchesAtCommitsRequiresLedgerAuthorization(t *testing.T) {
+	t.Parallel()
+	const repo = "https://github.com/example/sofa.git"
+	const protectedRef = "sofa/work/run-1/example"
+	sha := strings.Repeat("a", 40)
+
+	mutated := 0
+	adapter := NewCLIAdapter(CLIAdapterOptions{
+		Ledger: NewLedger(SourceRef{URL: repo, Branch: protectedRef}),
+	})
+	adapter.runGitHook = func(_ context.Context, _ string, _, _ []string, args ...string) (string, string, int, error) {
+		if len(args) > 0 && (args[0] == "fetch" || args[0] == "push") {
+			mutated++
+		}
+		return "", "", 0, nil
+	}
+
+	// A managed-looking target that the ledger does not know is not authorized.
+	err := adapter.AnchorBranchAtCommit(context.Background(), repo, sha, BaseBranchName("run-1", "worker.a"), "", AuthConfig{})
+	require.ErrorIs(t, err, ErrUnregisteredBranch)
+	require.Zero(t, mutated, "an unauthorized target must never reach the remote")
+
+	// A registered target that collides with a protected source ref is rejected even though the
+	// name looks equally managed.
+	ledger := NewLedger(SourceRef{URL: repo, Branch: protectedRef})
+	// KindMergeBranch is the one kind Register lets through for a protected ref, so authorization
+	// (not registration) must be the gate that stops the mutation.
+	require.NoError(t, ledger.Register(repo, protectedRef, sha, KindMergeBranch, "worker.example", 1))
+	adapter.Ledger = ledger
+	err = adapter.AnchorBranchAtCommit(context.Background(), repo, sha, protectedRef, "", AuthConfig{})
+	require.ErrorIs(t, err, ErrProtectedSourceBranch)
+	require.Zero(t, mutated, "a protected source target must never reach the remote")
+
+	// A registered, unprotected target is authorized and reaches the batch.
+	adapter.Ledger = NewLedger(SourceRef{URL: repo, Branch: "main"})
+	authorized := BaseBranchName("run-1", "worker.a")
+	require.NoError(t, adapter.Ledger.Register(repo, authorized, sha, KindBaseBranch, "worker.a", 1))
+	require.NoError(t, adapter.AnchorBranchAtCommit(context.Background(), repo, sha, authorized, "", AuthConfig{}))
+	require.Equal(t, 2, mutated, "exactly one fetch and one push for the authorized anchor")
+}
+
+// TestAnchorBranchesAtCommitsFirstPublicationIsCreateOnly covers QC-017: an empty expected tip must
+// enforce "the target ref does not exist yet", not fall through to a plain push. A plain
+// `git push <sha>:refs/heads/<branch>` fast-forwards an existing ref, so an anchor created for an
+// already-present tip would move a ref that no ledger entry authorised.
+func TestAnchorBranchesAtCommitsFirstPublicationIsCreateOnly(t *testing.T) {
+	t.Parallel()
+	const repo = "https://github.com/example/sofa.git"
+	oldTip := strings.Repeat("1", 40)
+	newTip := strings.Repeat("2", 40)
+	branch := BaseBranchName("run-1", "worker.a")
+	replay := BaseBranchName("run-1", "worker.replay")
+	absent := BaseBranchName("run-1", "worker.absent")
+
+	remoteTips := map[string]string{
+		branch: oldTip,
+		replay: newTip,
+	}
+	var calls [][]string
+	adapter := NewCLIAdapter(CLIAdapterOptions{})
+	adapter.runGitHook = func(_ context.Context, _ string, _, _ []string, args ...string) (string, string, int, error) {
+		calls = append(calls, append([]string(nil), args...))
+		if len(args) > 0 && args[0] == "ls-remote" {
+			var out strings.Builder
+			for name, tip := range remoteTips {
+				fmt.Fprintf(&out, "%s\trefs/heads/%s\n", tip, name)
+			}
+			return out.String(), "", 0, nil
+		}
+		return "", "", 0, nil
+	}
+
+	// An existing tip that is not the requested commit and carries no lease is refused before any
+	// repository is created: nothing may mutate the remote.
+	err := adapter.AnchorBranchesAtCommits(context.Background(), repo, []BranchAnchorSpec{
+		{CommitSHA: newTip, TargetBranch: branch},
+		{CommitSHA: newTip, TargetBranch: absent},
+	}, AuthConfig{})
+	require.Error(t, err, "an existing anchor tip must not be advanced without an authorised lease")
+	for _, call := range calls {
+		require.NotContains(t, []string{"init", "fetch", "push"}, call[0],
+			"the batch must be refused before any repository mutation, got %v", call)
+	}
+
+	// A target whose tip already equals the requested commit is an idempotent replay: the whole
+	// batch becomes a no-op, which the crash-recovery paths depend on.
+	calls = nil
+	require.NoError(t, adapter.AnchorBranchesAtCommits(context.Background(), repo, []BranchAnchorSpec{
+		{CommitSHA: newTip, TargetBranch: replay},
+	}, AuthConfig{}))
+	require.Len(t, calls, 1, "an identical-tip replay must only probe the remote")
+	require.Equal(t, "ls-remote", calls[0][0])
+
+	// A lease that matches the observed tip is the authorised re-pin and carries the lease into the
+	// single push.
+	calls = nil
+	require.NoError(t, adapter.AnchorBranchesAtCommits(context.Background(), repo, []BranchAnchorSpec{
+		{CommitSHA: newTip, TargetBranch: branch, ExpectedOldSHA: oldTip},
+	}, AuthConfig{}))
+	var push []string
+	for _, call := range calls {
+		if len(call) > 0 && call[0] == "push" {
+			push = call
+		}
+	}
+	require.NotNil(t, push, "an authorised re-pin must reach the remote")
+	require.Contains(t, push, "--force-with-lease=refs/heads/"+branch+":"+oldTip)
+
+	// A stale lease still loses.
+	require.Error(t, adapter.AnchorBranchesAtCommits(context.Background(), repo, []BranchAnchorSpec{
+		{CommitSHA: absent, TargetBranch: branch, ExpectedOldSHA: strings.Repeat("9", 40)},
+	}, AuthConfig{}), "a lease that does not match the observed tip must be refused")
+
+	// A brand-new target is published create-only: the lease tip is empty, which git rejects if the
+	// ref turns out to exist after the probe.
+	calls = nil
+	require.NoError(t, adapter.AnchorBranchesAtCommits(context.Background(), repo, []BranchAnchorSpec{
+		{CommitSHA: newTip, TargetBranch: absent},
+	}, AuthConfig{}))
+	push = nil
+	for _, call := range calls {
+		if len(call) > 0 && call[0] == "push" {
+			push = call
+		}
+	}
+	require.NotNil(t, push)
+	require.Contains(t, push, "--force-with-lease=refs/heads/"+absent+":")
 }

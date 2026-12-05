@@ -446,6 +446,52 @@ type StartRunReq struct {
 	MaxArtifactReworks    int                        `json:"max_artifact_reworks,omitempty"`
 	StallTimeout          time.Duration              `json:"stall_timeout,omitempty"`
 	WatchdogCheckInterval time.Duration              `json:"watchdog_check_interval,omitempty"`
+	// Lineage records the parent Run a diverged Run was cloned from.
+	Lineage *DivergeLineage `json:"lineage,omitempty"`
+	// SeededNodes carries the reused upstream subgraph cloned from the parent Run. Keys are
+	// canonical node addresses, including already expanded dynamic_worker child instances.
+	SeededNodes map[string]SeededNodeSpec `json:"seeded_nodes,omitempty"`
+	// SeededArtifacts holds the artifacts already copied under runs/<new_run_id>/.
+	SeededArtifacts map[string]artifact.PublishedArtifact `json:"seeded_artifacts,omitempty"`
+	// SeededLedgerEntries restores the git.Ledger entries of the branch pointers the parent
+	// Run's cleanup must never delete (sofa/base/<run>/... anchors and reused work branches).
+	SeededLedgerEntries []git.BranchEntry `json:"seeded_ledger_entries,omitempty"`
+	// PinnedNodeBases locks the (BasedSource, BaseSHA) pair of the diverged start nodes so their
+	// first dispatch can never re-resolve a moving source ref.
+	PinnedNodeBases map[string]PinnedBaseSpec `json:"pinned_node_bases,omitempty"`
+}
+
+// DivergeLineage records which parent Run and node a diverged Run was cloned from.
+type DivergeLineage struct {
+	ParentRunID      string `json:"parent_run_id"`
+	DivergedFromNode string `json:"diverged_from_node"`
+	// BaseMode is "base" for the original pinned base or "work_head" for the parent's head.
+	BaseMode string `json:"base_mode"`
+}
+
+// SeededNodeSpec is the cloned snapshot of one reused node from the parent Run.
+type SeededNodeSpec struct {
+	Status          node.NodeStatus              `json:"status,omitempty"`
+	Kind            string                       `json:"kind,omitempty"`
+	BasedSource     string                       `json:"based_source,omitempty"`
+	BaseSHA         string                       `json:"base_sha,omitempty"`
+	RepoURL         string                       `json:"repo_url,omitempty"`
+	WorkBranch      string                       `json:"work_branch,omitempty"`
+	CommitSHA       string                       `json:"commit_sha,omitempty"`
+	Result          *string                      `json:"result,omitempty"`
+	Artifacts       []artifact.PublishedArtifact `json:"artifacts,omitempty"`
+	DynamicExpanded bool                         `json:"dynamic_expanded,omitempty"`
+	DynamicKeys     []string                     `json:"dynamic_keys,omitempty"`
+	DynamicElements map[string]WireValue         `json:"dynamic_elements,omitempty"`
+	ModuleOutputs   map[string]EvaluatedOutput   `json:"module_outputs,omitempty"`
+	ReusedFrom      *node.ReusedNodeOrigin       `json:"reused_from,omitempty"`
+}
+
+// PinnedBaseSpec locks the base pair of a diverged start node.
+type PinnedBaseSpec struct {
+	RepoURL     string `json:"repo_url,omitempty"`
+	BasedSource string `json:"based_source,omitempty"`
+	BaseSHA     string `json:"base_sha"`
 }
 
 // StartRunResp reports whether StartRun was accepted and the resulting RunStatus.
@@ -639,6 +685,10 @@ type GetRunStateResp struct {
 	// TrapDecisions exposes the RunActor-owned trap cards parked on hosts without a NodeActor
 	// (merge hosts), so the decision center can list every pending gate from one projection.
 	TrapDecisions []node.DecisionCard `json:"trap_decisions,omitempty"`
+	// PublishedArtifacts projects the artifacts seeded or published by the Run, keyed by ID.
+	PublishedArtifacts map[string]artifact.PublishedArtifact `json:"published_artifacts,omitempty"`
+	// Lineage exposes the parent Run a diverged Run was cloned from.
+	Lineage *DivergeLineage `json:"lineage,omitempty"`
 }
 
 // ListDecisionsReq queries human DecisionCards across a Run's nodes. When NodeAddr is set the
@@ -802,6 +852,8 @@ type NodeController interface {
 	PauseNode(ctx context.Context, runID, canonicalNodeAddr string, req *node.PauseNodeReq) (*node.PauseNodeResp, error)
 	AdvanceForRework(ctx context.Context, runID, canonicalNodeAddr string, req *node.AdvanceForReworkReq) (*node.AdvanceForReworkResp, error)
 	ResetForRerun(ctx context.Context, runID, canonicalNodeAddr string, req *node.ResetForRerunReq) (*node.ResetForRerunResp, error)
+	// SeedReusedNode clones a reused upstream node's succeeded outcome into a pristine node.
+	SeedReusedNode(ctx context.Context, runID, canonicalNodeAddr string, req *node.SeedReusedNodeReq) (*node.SeedReusedNodeResp, error)
 	GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error)
 	RecordAfterSteps(ctx context.Context, runID, canonicalNodeAddr string, req *node.RecordAfterStepsReq) (*node.RecordAfterStepsResp, error)
 	RaiseTrapDecision(ctx context.Context, runID, canonicalNodeAddr string, req *node.RaiseTrapDecisionReq) (*node.RaiseTrapDecisionResp, error)
@@ -1136,6 +1188,14 @@ func (n *daprNodeController) EnqueueInterjection(ctx context.Context, runID, can
 		return nil, err
 	}
 	return stub.EnqueueInterjection(ctx, req)
+}
+
+func (n *daprNodeController) SeedReusedNode(ctx context.Context, runID, canonicalNodeAddr string, req *node.SeedReusedNodeReq) (*node.SeedReusedNodeResp, error) {
+	stub, err := n.stub(runID, canonicalNodeAddr)
+	if err != nil {
+		return nil, err
+	}
+	return stub.SeedReusedNode(ctx, req)
 }
 
 func (n *daprNodeController) GetNodeState(ctx context.Context, runID, canonicalNodeAddr string) (*node.GetNodeStateResp, error) {

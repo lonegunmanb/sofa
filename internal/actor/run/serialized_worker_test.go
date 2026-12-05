@@ -227,7 +227,7 @@ serialized_worker "impl" {
 		Output:        pollWireValue(t, cty.ObjectVal(map[string]cty.Value{"outcome": cty.StringVal("merged")})),
 		UpdatedURL:    "https://github.com/example/sofa",
 		UpdatedBranch: "main",
-		UpdatedSHA:    "sha-pr1-merged",
+		UpdatedSHA:    shaPR,
 	})
 
 	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
@@ -238,11 +238,11 @@ serialized_worker "impl" {
 	require.Len(t, slice0.AfterSteps, 1)
 	assert.Equal(t, node.StatusSucceeded, slice0.AfterSteps[0].Status)
 	assert.Equal(t, "main", slice0.WorkBranch)
-	assert.Equal(t, "sha-pr1-merged", slice0.CommitSHA)
+	assert.Equal(t, shaPR, slice0.CommitSHA)
 
 	awaitAfterNode(t, h, serializedAddr("slice-1"), node.StatusRunning)
 	next := h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1"))
-	assert.Equal(t, "sha-pr1-merged", next.lastReq.BaseSHA,
+	assert.Equal(t, shaPR, next.lastReq.BaseSHA,
 		"the next slice must start from the merge commit published by the trap")
 	assert.Equal(t, "main", next.lastReq.BasedSource)
 
