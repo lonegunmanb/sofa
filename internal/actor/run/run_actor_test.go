@@ -4548,3 +4548,288 @@ merge "integrate" {
 	assert.Equal(t, statesBefore, h.mergeCtrl.getStateCallCount(),
 		"the reducer budget forbids a MergeActor state read on the delivery turn")
 }
+
+// ---------------------------------------------------------------------------
+// Slice 110 QC round-2 repairs.
+// ---------------------------------------------------------------------------
+
+// stepUnregisterSnapshot reports the step reminders torn down so far. The slice-110 QC-007 test
+// needs it to prove the async abort turn performs no reminder RPC at all.
+func (r *fakeReminderScheduler) stepUnregisterSnapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.stepUnregisters)
+}
+
+// failNextAdvance makes the next AdvanceForRework fail, which reproduces the legacy action loop's
+// "every suffix reset confirmed, caller advance failed" window.
+func (f *fakeNodeController) failNextAdvance() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.advanceFailures++
+}
+
+// wakeReasons lists the published wake reasons in publication order.
+func wakeReasons(pub *relayAsyncPublisher) []string {
+	wakes := pub.wakeSnapshot()
+	out := make([]string, 0, len(wakes))
+	for _, wake := range wakes {
+		out = append(out, wake.Reason)
+	}
+	return out
+}
+
+// blockingWakePublisher burns its whole wake budget before returning, which is exactly the failure
+// mode a shared recovery deadline creates: the fallback reminder would inherit an expired context.
+type blockingWakePublisher struct {
+	mu    sync.Mutex
+	calls int
+}
+
+func (p *blockingWakePublisher) PublishOutbox(context.Context, protocol.OutboxEnvelope) error {
+	return nil
+}
+
+func (p *blockingWakePublisher) PublishWake(ctx context.Context, _ protocol.WakeEnvelope) error {
+	p.mu.Lock()
+	p.calls++
+	p.mu.Unlock()
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (p *blockingWakePublisher) count() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
+}
+
+// TestOperatorActor_RecoverActiveRunsArmsReminderAfterBlockedPublish pins the recovery fallback under
+// its real failure mode instead of only proving structural independence: a relay publish that
+// consumes its entire own deadline must still leave the reminder fallback with a live context, and
+// the run must still be reported recovered.
+func TestOperatorActor_RecoverActiveRunsArmsReminderAfterBlockedPublish(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	pub := &blockingWakePublisher{}
+	rem := &recordingReminderScheduler{fakeReminderScheduler: newFakeReminderScheduler()}
+	op := run.NewOperatorActor(run.OperatorOptions{
+		RelayPublisher:    pub,
+		ReminderScheduler: rem,
+		RunReconciler: &funcReconciler{fn: func(context.Context, string, *run.ReconcileReq) (*run.ReconcileResp, error) {
+			return nil, errors.New("the legacy reconciler must not run when a relay publisher is configured")
+		}},
+	})
+	op.SetID(run.GlobalOperatorActorID)
+	op.SetStateManager(newMemoryStateManager())
+	_, err := op.UpsertRun(ctx, &run.UpsertRunReq{Summary: run.RunSummary{
+		RunID: "run-110-blocked", Namespace: "prod", Status: run.RunStatusRunning, CreatedAt: now,
+	}})
+	require.NoError(t, err)
+
+	resp, err := op.RecoverActiveRuns(ctx, &run.RecoverActiveRunsReq{Reason: "restart"})
+	require.NoError(t, err)
+	assert.Equal(t, 1, pub.count(), "the publish must actually have been attempted and blocked")
+	assert.Equal(t, []string{"run-110-blocked"}, resp.RecoveredRunIDs,
+		"a blocked publish must not lose the recovered run")
+
+	remCtxs := rem.snapshot()
+	require.Len(t, remCtxs, 1, "the fallback reminder must still be armed after the blocked publish")
+	assert.NoError(t, remCtxs[0].err,
+		"an exhausted publish budget must never hand the reminder fallback an expired context")
+	_, hasDeadline := remCtxs[0].ctx.Deadline()
+	assert.True(t, hasDeadline, "the fallback must be bounded by its own deadline")
+}
+
+// TestRunActor_AsyncTrapAbortDefersReminderTeardown pins C1 for the third intake path: a relay-mode
+// PR-closed abort must persist and publish the terminal state without a single reminder RPC, and the
+// woken Reconcile turn must own the teardown.
+func TestRunActor_AsyncTrapAbortDefersReminderTeardown(t *testing.T) {
+	t.Parallel()
+	pub := &relayAsyncPublisher{}
+	h := startProbeTrapRun(t, "run-110-qc7-async-abort", prClosedTrapRoots, "[trap.github_pr.ship]")
+	h.useRelayAsyncMode(t, pub, nil, nil)
+
+	h.actionDisp.queuePolls(prClosedResponse())
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	h.pumpAsync(t, "node_event")
+	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	awaitRunStatus(t, h, run.RunStatusWaitingHuman)
+	card := pendingPRClosedCard(t, h)
+	require.NotNil(t, card)
+
+	unregsBefore := h.remSched.reconcileUnregisters()
+	stepUnregsBefore := len(h.remSched.stepUnregisterSnapshot())
+
+	answer, err := h.runActor.SubmitTrapDecision(h.ctx, &run.SubmitTrapDecisionReq{
+		CardID:         card.CardID,
+		SelectedOption: "abort_run",
+	})
+	require.NoError(t, err)
+	require.True(t, answer.Accepted)
+	require.Equal(t, run.RunStatusFailed, answer.RunStatus,
+		"the reducer itself must persist the abort, otherwise this assertion would be vacuous")
+
+	assert.Equal(t, unregsBefore, h.remSched.reconcileUnregisters(),
+		"an async abort must not unregister the reconcile reminder on the delivery turn")
+	assert.Equal(t, stepUnregsBefore, len(h.remSched.stepUnregisterSnapshot()),
+		"an async abort must not unregister the poll reminder on the delivery turn")
+	assert.Contains(t, wakeReasons(pub), "trap_decision",
+		"a terminal reduction must still wake the follow-up turn that owns the teardown")
+
+	// The terminal projection still publishes on the reducer turn: the delivery path never needs the
+	// follow-up turn for operator visibility.
+	summary, err := h.opActor.GetRunSummary(h.ctx, &run.GetRunSummaryReq{RunID: h.runID})
+	require.NoError(t, err)
+	require.True(t, summary.Found)
+	assert.Equal(t, run.RunStatusFailed, summary.Summary.Status,
+		"an async abort must still publish FAILED to the operator index")
+
+	h.pumpAsync(t, "trap_decision")
+	assert.Greater(t, h.remSched.reconcileUnregisters(), unregsBefore,
+		"the woken Reconcile turn must perform the terminal reminder teardown")
+	assert.False(t, h.remSched.isRegistered(run.TrapPollReminderName("worker.w1", 0, 1)),
+		"the follow-up turn must sweep the poll reminder")
+}
+
+// TestRunActor_CommitTipOnlyProgressPublishesRunProjection covers the last publication gap: an events
+// or products update that only advances the exposed commit tip leaves the node status and the error
+// text untouched, so the run frame must still be emitted and the operator index must stay unwritten.
+func TestRunActor_CommitTipOnlyProgressPublishesRunProjection(t *testing.T) {
+	t.Parallel()
+	// A two-step chain keeps the host RUNNING, so re-reporting SUCCEEDED with a new tip cannot move
+	// the status: only CommitSHA/WorkBranch change.
+	h := startAfterChainRun(t, "run-110-qc2-tip", `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+}
+
+action "tool" "notify" {
+  tool = go_tool.notify.id
+  config {
+    path = "report.md"
+  }
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [trap.human.review, action.tool.notify]
+}
+`)
+	index := &countingOperatorIndex{inner: &operatorAdapter{op: h.opActor}}
+	h.useRelayAsyncMode(t, &relayAsyncPublisher{}, nil, index)
+
+	rec := h.nodeCtrl.snapshot(h.runID, "worker.w1")
+	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:      h.runID,
+		NodeAddr:   "worker.w1",
+		Epoch:      rec.epoch,
+		Status:     node.StatusRunning,
+		OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	statusBefore := afterChainNode(t, h, "worker.w1").Status
+	require.Equal(t, node.StatusRunning, statusBefore)
+	framesBefore := len(runProjectionFrames(h))
+	upsertsBefore := index.count()
+
+	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:      h.runID,
+		NodeAddr:   "worker.w1",
+		Epoch:      rec.epoch,
+		Status:     node.StatusSucceeded,
+		OccurredAt: time.Now().UTC(),
+		Outcome: &runner.NodeOutcome{
+			WorkBranch: git.WorkBranchName(h.runID, "worker.w1"),
+			CommitSHA:  shaW2,
+		},
+	})
+	require.NoError(t, err)
+
+	host := afterChainNode(t, h, "worker.w1")
+	assert.Equal(t, statusBefore, host.Status,
+		"the host must stay RUNNING while its chain drains, so the status gate cannot fire")
+	assert.Equal(t, shaW2, host.CommitSHA, "the commit tip must actually have advanced")
+	assert.Equal(t, framesBefore+1, len(runProjectionFrames(h)),
+		"a commit-tip-only change must publish exactly one run projection frame")
+	assert.Equal(t, upsertsBefore, index.count(),
+		"a payload-only projection change must never upsert the global operator index")
+}
+
+// TestRunActor_LegacyAdvanceFailureDoesNotRepeatSuffixResets covers the second half of the suffix
+// reset contract: in legacy mode the action loop must checkpoint each confirmed reset BEFORE the
+// caller advance, because a failed advance re-runs the guard on the following Reconcile and
+// ResetForRerun bumps the NodeActor epoch, so a repeated reset is not harmless.
+func TestRunActor_LegacyAdvanceFailureDoesNotRepeatSuffixResets(t *testing.T) {
+	t.Parallel()
+	trap := `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label = "Reject"
+  }
+
+  rework "revise" {
+    on          = ["reject"]
+    max_reworks = 2
+  }
+}
+`
+	sliceOne := serializedAddr("one")
+	sliceTwo := serializedAddr("two")
+	sliceThree := serializedAddr("three")
+
+	h := newRunHarness(t, "run-110-qc4-legacy-advance")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": strings.NewReplacer("%TRAP%", "human", "%NAME%", "review").Replace(selfReworkRoots(trap)),
+	})
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
+	awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+	require.NotNil(t, pendingTrapCard(h, sliceOne))
+
+	// The legacy action loop runs inline: every suffix reset succeeds, then the caller advance fails.
+	h.nodeCtrl.failNextAdvance()
+	resp, err := answerTrap(t, h, sliceOne, "review", "reject", "please split the commit", "revise")
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceTwo).resetCalls, 1)
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceThree).resetCalls, 1)
+	host := h.nodeCtrl.snapshot(h.runID, sliceOne)
+	require.Len(t, host.advanceCalls, 1, "the first advance attempt is the injected failure")
+	assert.Equal(t, []string{sliceTwo, sliceThree}, persistedFallbackResetAddrs(t, h, sliceOne),
+		"the guard must survive a failed advance, otherwise the rework intent is lost")
+
+	// The following Reconcile retries only the advance: the resets were already checkpointed.
+	h.pumpAsync(t, "trap_answer")
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceTwo).resetCalls, 1,
+		"a confirmed suffix reset must never be repeated (ResetForRerun bumps the epoch)")
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceThree).resetCalls, 1,
+		"a confirmed suffix reset must never be repeated (ResetForRerun bumps the epoch)")
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, 2,
+		"the caller must be advanced again once the guard is replayed")
+	assert.Empty(t, persistedFallbackResetAddrs(t, h, sliceOne),
+		"the guard must be cleared once the advance is confirmed")
+}

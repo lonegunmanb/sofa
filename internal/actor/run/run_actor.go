@@ -766,16 +766,47 @@ func (a *RunActor) publishTopologyFor(ctx context.Context, runID string, reason 
 }
 
 // snapshotNodeState copies a node record so a post-unlock publish can never read actor state.
-// nodeProjectionFingerprint captures the parts of a node/merge record that the dashboard renders
-// even when the node's own status and error text are unchanged: after-chain step progress, the
-// rework budget and the merge tip. Without it a payload-only mutation (a multi-source merge that
-// only advances its candidate track, or a trap step that settles under a RUNNING host) would leave
-// the cached projection stale because the status-based gate never fires.
-func nodeProjectionFingerprint(rec *nodeStateRecord) string {
+// nodeProjectionFingerprint captures every part of a node/merge record that `GetRunState` exposes,
+// so a mutation that leaves the node status and error text untouched still counts as a projection
+// change. Without it a payload-only mutation (a multi-source merge that only advances its candidate
+// track or its target tip, a trap step that settles under a RUNNING host, a serialized_worker chain
+// whose rolling slice advances) would leave the cached projection stale, because the status-based
+// gate never fires.
+func nodeProjectionFingerprint(st *persistedRunState, rec *nodeStateRecord) string {
 	if rec == nil {
 		return ""
 	}
 	var b strings.Builder
+	b.WriteString(rec.CommitSHA)
+	b.WriteByte('|')
+	b.WriteString(rec.WorkBranch)
+	b.WriteByte('|')
+	for _, k := range rec.DynamicKeys {
+		b.WriteString(k)
+		b.WriteByte(',')
+	}
+	b.WriteByte('|')
+	// WorkBranches/Slices are derived from the child instance records (see attachSerializedSlices),
+	// so a slice advance is a change of the host's exposed projection even though the sibling record
+	// is the one that mutated.
+	if st != nil {
+		for _, k := range rec.DynamicKeys {
+			inst := st.Nodes[dynamicInstanceCanon(rec.CanonicalAddress, k)]
+			if inst == nil {
+				b.WriteByte('-')
+				continue
+			}
+			b.WriteString(string(inst.Status))
+			b.WriteByte(':')
+			b.WriteString(inst.WorkBranch)
+			b.WriteByte(':')
+			b.WriteString(inst.CommitSHA)
+			b.WriteByte(':')
+			b.WriteString(inst.BaseSHA)
+			b.WriteByte(',')
+		}
+	}
+	b.WriteByte('|')
 	b.WriteString(rec.LatestTargetSHA)
 	b.WriteByte('|')
 	b.WriteString(rec.TargetBranch)
@@ -868,22 +899,19 @@ func (a *RunActor) teardownTerminalReminders(ctx context.Context) {
 	a.sweepTrapPollReminders(ctx)
 }
 
-// publishTerminalRun publishes a run that reached a terminal status outside the plan loop and
-// runs the terminal reminder teardown (reconcile reminder plus every armed poll reminder).
-func (a *RunActor) publishTerminalRun(ctx context.Context) {
+// publishTerminalRun publishes a run that reached a terminal status outside the plan loop. The
+// terminal reminder teardown (reconcile reminder plus every armed poll reminder) is opt-in: an async
+// reducer turn must not perform reminder RPCs (C1), so it publishes with teardown=false and lets the
+// woken Reconcile turn tear the reminders down.
+func (a *RunActor) publishTerminalRun(ctx context.Context, teardownReminders bool) {
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
 	a.mu.Unlock()
 	if err != nil || !exists {
 		return
 	}
-	if isTerminalRunStatus(st.Status) {
-		if a.opts.ReminderScheduler != nil && a.ID() != "" {
-			_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(
-				context.WithoutCancel(ctx), RunActorType, a.ID(), a.opts.ReconcileReminder,
-			)
-			a.sweepTrapPollReminders(ctx)
-		}
+	if teardownReminders && isTerminalRunStatus(st.Status) {
+		a.teardownTerminalReminders(ctx)
 	}
 	a.syncOperatorAndEvents(ctx, st)
 }
@@ -4065,7 +4093,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	prevStatus := st.Status
 	nodePrevStatus := rec.Status
 	nodePrevErr := rec.ErrorMessage
-	nodePrevProjection := nodeProjectionFingerprint(rec)
+	nodePrevProjection := nodeProjectionFingerprint(&st, rec)
 	var nodeEventChanged *nodeStateRecord
 	var nodeTopologyTouched bool
 
@@ -4349,7 +4377,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		statusChanged = true
 	}
 	if rec.Status != nodePrevStatus || strings.TrimSpace(rec.ErrorMessage) != strings.TrimSpace(nodePrevErr) ||
-		nodeProjectionFingerprint(rec) != nodePrevProjection {
+		nodeProjectionFingerprint(&st, rec) != nodePrevProjection {
 		nodeEventChanged = snapshotNodeState(rec)
 	}
 	if rec.ParentDynamicAddr != "" || len(resetActs) > 0 || advanceAct != nil || len(cancelMerges) > 0 {
@@ -4791,7 +4819,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	prevStatus := st.Status
 	mergePrevStatus := mRec.Status
 	mergePrevErr := mRec.ErrorMessage
-	mergePrevProjection := nodeProjectionFingerprint(mRec)
+	mergePrevProjection := nodeProjectionFingerprint(&st, mRec)
 	track := lookupMergeTrack(mRec, notice.SourceNodeAddr, notice.SourceEpoch)
 	sameEpoch := track.SourceEpoch == 0 || notice.SourceEpoch >= track.SourceEpoch
 	rawNoticeBranch := notice.Result.TargetBranch
@@ -4904,7 +4932,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	statusChanged := st.Status != prevStatus
 	mergeRecCopy := snapshotNodeState(mRec)
 	mergeChanged := mRec.Status != mergePrevStatus || strings.TrimSpace(mRec.ErrorMessage) != strings.TrimSpace(mergePrevErr) ||
-		nodeProjectionFingerprint(mRec) != mergePrevProjection
+		nodeProjectionFingerprint(&st, mRec) != mergePrevProjection
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
@@ -8780,17 +8808,17 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 	a.mu.Unlock()
 
 	if a.isAsyncMode() {
-		// Pure reducer: persist the answer, tear down what can be torn down safely, and let the
-		// woken Reconcile turn replay the resets and the rework advance.
-		if act.pollReminder != nil && act.pollReminder.unregister && a.opts.ReminderScheduler != nil && a.ID() != "" {
-			stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
-			_ = a.opts.ReminderScheduler.UnregisterStepReminder(stepCtx, RunActorType, a.ID(), act.pollReminder.name)
-			cancel()
-		}
+		// Pure reducer (C1): persist the answer, publish the reduced state, and let the woken
+		// Reconcile turn perform EVERY reminder teardown and every rework action. No reminder RPC may
+		// run here, so a slow reminder service can never hold up the abort delivery. A poll reminder
+		// that is no longer bound to a parked step tears itself down on its next fire
+		// (prepareTrapPollReminder), and a terminal run is swept by teardownTerminalReminders.
 		if act.terminalPublish {
-			a.publishTerminalRun(ctx)
+			a.publishTerminalRun(ctx, false)
 		}
-		if act.reconcile && !isTerminalRunStatus(runStatus) {
+		if (act.reconcile || isTerminalRunStatus(runStatus)) && runStatus != RunStatusDeleted {
+			// A terminal reduction still wakes the follow-up turn: that turn owns the reminder
+			// teardown this reducer deliberately skipped.
 			a.wakeReconcileAsync(ctx, "trap_decision")
 		}
 		return &SubmitTrapDecisionResp{Accepted: true, Card: *card, TrapAnswer: &answer, RunStatus: runStatus}, nil
@@ -9009,7 +9037,7 @@ func (a *RunActor) applyTrapAnswerActions(ctx context.Context, runID, hostAddr s
 		}
 	}
 	if act.terminalPublish {
-		a.publishTerminalRun(ctx)
+		a.publishTerminalRun(ctx, true)
 	}
 	if act.reconcile {
 		_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "trap_answer"})
