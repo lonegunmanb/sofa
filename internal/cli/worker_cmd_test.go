@@ -446,7 +446,7 @@ func TestWorkerAcceptsCapacityAndMetaFlags(t *testing.T) {
 	t.Parallel()
 	const total = uint64(16 << 30)
 	resolved, err := resolveHostCapacity(context.Background(), hostCapacityFlags{
-		DisableGPU: true,
+		DisableGPU:    true,
 		MemoryReserve: "0",
 		CPUReserve:    "0",
 		Meta:          []string{"pool=gpu-ci"},
