@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/dapr/go-sdk/actor"
 	daprclient "github.com/dapr/go-sdk/client"
@@ -1017,6 +1018,11 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		return nil, errors.New("node: outcome report is nil")
 	}
 
+	// Offload an expensive widget payload before touching the actor mutex: blob I/O must never
+	// serialize every other node RPC, and a card must not persist the bytes once they are stored.
+	// The offload is fenced first, so a report that is about to be rejected never writes a blob.
+	widget := a.prepareDecisionWidget(ctx, req)
+
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
 	if err != nil {
@@ -1032,6 +1038,7 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 			Status:       state.Status,
 		}
 		a.mu.Unlock()
+		a.discardDecisionWidget(ctx, widget)
 		return resp, nil
 	}
 
@@ -1043,6 +1050,7 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 			Status:       state.Status,
 		}
 		a.mu.Unlock()
+		a.discardDecisionWidget(ctx, widget)
 		return resp, nil
 	}
 
@@ -1060,6 +1068,7 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		}
 		slotMgr := a.slotManager
 		a.mu.Unlock()
+		a.discardDecisionWidget(ctx, widget)
 		if (releaseLease != "" || releaseKey != "") && slotMgr != nil {
 			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{
 				LeaseID:  releaseLease,
@@ -1086,7 +1095,14 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		state.LastError = ""
 		invalidatePendingCardsLocked(&state, now, "superseded by new human pause")
 
-		card := buildDecisionCard(state.RunID, state.NodeAddr, state.CurrentEpoch, req.Outcome, now)
+		card := buildDecisionCard(state.RunID, state.NodeAddr, state.CurrentEpoch, req.Outcome, now, widget)
+		card.Snapshot = buildDecisionSnapshotLocked(&state, card.Kind, "")
+		if widget != nil && widget.err != nil {
+			// A failed widget upload must never lose the decision; the inline bytes stay on the card
+			// and the failure is surfaced on a field the WAITING_HUMAN branch just cleared, so it can
+			// never mask a decision or failure diagnostic.
+			state.LastError = fmt.Sprintf("decision widget upload failed: %v", widget.err)
+		}
 		state.DecisionCards = append(state.DecisionCards, card)
 		a.appendDecisionRequestEntryLocked(&state, card, now)
 		copied := cloneDecisionCard(card)
@@ -1212,8 +1228,11 @@ func (a *NodeActor) RaiseTrapDecision(ctx context.Context, req *RaiseTrapDecisio
 		Artifacts:   slices.Clone(req.Artifacts),
 		ArtifactIDs: artifactIDs,
 		TrapOptions: slices.Clone(req.TrapOptions),
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		// A human trap is by definition a release gate; only the host may declare that category.
+		Category:  session.DecisionCategoryReleaseGate,
+		Snapshot:  buildDecisionSnapshotLocked(&state, DecisionKindTrapHuman, commitSHA),
+		CreatedAt: now,
+		UpdatedAt: now,
 	}
 	state.DecisionCards = append(state.DecisionCards, card)
 	state.Status = StatusWaitingHuman
@@ -1253,6 +1272,14 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 	}
 	card := state.DecisionCards[cardIdx]
 	now := a.clock()
+
+	// The legacy top-level answer is free-form operator text and carries the same declared quota as
+	// the structured notes: reject it before either branch persists or re-injects it.
+	if answerText := strings.TrimSpace(req.AnswerText); len(answerText) > session.MaxDecisionAnswerTextBytes {
+		a.mu.Unlock()
+		return nil, fmt.Errorf("%w: answer_text exceeds %d bytes",
+			ErrInvalidDecision, session.MaxDecisionAnswerTextBytes)
+	}
 
 	switch card.Kind {
 	case DecisionKindTrapHuman:
@@ -1319,12 +1346,23 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 	case DecisionKindRequestDecision, DecisionKindPauseForHuman:
 		selected := strings.TrimSpace(req.SelectedOption)
 		answer := strings.TrimSpace(req.AnswerText)
-		if selected == "" && answer == "" {
-			a.mu.Unlock()
-			return nil, fmt.Errorf("%w: selected_option or answer_text is required", ErrInvalidDecision)
+		if len(card.Questions) > 0 {
+			answers, err := validateDecisionAnswers(card.Questions, req.Answers)
+			if err != nil {
+				a.mu.Unlock()
+				return nil, err
+			}
+			card.Answers = answers
+			card.SelectedOption = selected
+			card.AnswerText = answer
+		} else {
+			if selected == "" && answer == "" {
+				a.mu.Unlock()
+				return nil, fmt.Errorf("%w: selected_option or answer_text is required", ErrInvalidDecision)
+			}
+			card.SelectedOption = selected
+			card.AnswerText = answer
 		}
-		card.SelectedOption = selected
-		card.AnswerText = answer
 		card.Status = DecisionStatusAnswered
 		card.UpdatedAt = now
 		card.AnsweredAt = &now
@@ -2737,9 +2775,13 @@ func resolveAllocatedDevices(spec *DispatchSpec, claim *registry.ClaimSlotResp) 
 	return slices.Clone(spec.AllocatedDevices)
 }
 
-func buildDecisionCard(runID, nodeAddr string, epoch uint64, out runner.NodeOutcome, now time.Time) DecisionCard {
+func buildDecisionCard(runID, nodeAddr string, epoch uint64, out runner.NodeOutcome, now time.Time, widget *decisionWidgetUpload) DecisionCard {
+	cardID := uuid.NewString()
+	if widget != nil && widget.cardID != "" {
+		cardID = widget.cardID
+	}
 	card := DecisionCard{
-		CardID:    uuid.NewString(),
+		CardID:    cardID,
 		RunID:     runID,
 		NodeAddr:  nodeAddr,
 		Epoch:     epoch,
@@ -2749,16 +2791,276 @@ func buildDecisionCard(runID, nodeAddr string, epoch uint64, out runner.NodeOutc
 	}
 	switch {
 	case out.DecisionRequest != nil:
+		req := out.DecisionRequest
 		card.Kind = DecisionKindRequestDecision
-		card.Question = out.DecisionRequest.Question
-		card.Context = out.DecisionRequest.Context
-		card.Options = slices.Clone(out.DecisionRequest.Options)
-		card.Recommended = out.DecisionRequest.Recommended
+		card.Question = req.Question
+		card.Context = req.Context
+		card.Options = slices.Clone(req.Options)
+		card.Recommended = req.Recommended
+		card.Category = req.Category
+		card.Tags = session.NormalizeDecisionTags(req.Tags)
+		card.RecommendedReason = req.RecommendedReason
+		card.OptionHints = maps.Clone(req.OptionHints)
+		card.Questions = cloneDecisionQuestions(req.Questions)
+		if req.WidgetHTML != "" {
+			card.HasWidget = true
+			card.WidgetHTML = req.WidgetHTML
+			switch {
+			case widget != nil && widget.blobKey != "":
+				card.WidgetBlobKey = widget.blobKey
+				card.WidgetSHA256 = widget.sha256
+				card.WidgetHTML = ""
+			case widget != nil && widget.err != nil:
+				// The upload failed: keep the inline bytes so the operator can still see the widget.
+				card.HasWidget = false
+			}
+		}
 	default:
 		card.Kind = DecisionKindPauseForHuman
 		card.PauseReason = nonEmpty(out.PauseReason, "paused for human input")
 	}
 	return card
+}
+
+// decisionWidgetUpload carries the result of the pre-lock widget offload. cardID is always set for a
+// WAITING_HUMAN decision so the card and the blob key share one identity.
+type decisionWidgetUpload struct {
+	cardID  string
+	blobKey string
+	sha256  string
+	err     error
+}
+
+// decisionWidgetAcceptable fences the pre-lock widget offload: it reports whether outcome handling
+// would actually persist this report. The body only reads state, so a stale-epoch, stale-lease or
+// aborted report is discarded here before the durable blob store is touched.
+func (a *NodeActor) decisionWidgetAcceptable(ctx context.Context, req *daemon.NodeOutcomeReport) bool {
+	if req.Aborted || req.Outcome.Status != runner.StatusWaitingHuman || req.Outcome.DecisionRequest == nil {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return false
+	}
+	if req.Epoch != state.CurrentEpoch {
+		return false
+	}
+	if state.LeaseID != "" && req.LeaseID != "" && req.LeaseID != state.LeaseID {
+		return false
+	}
+	return true
+}
+
+// discardDecisionWidget removes a widget blob uploaded for a report that outcome handling rejected
+// after the upload already completed (the state advanced between the pre-lock fence and the write).
+// It is best-effort cleanup of an object that would otherwise be orphaned.
+func (a *NodeActor) discardDecisionWidget(ctx context.Context, widget *decisionWidgetUpload) {
+	if widget == nil || widget.blobKey == "" || a.blobStore == nil {
+		return
+	}
+	_ = a.blobStore.Delete(ctx, widget.blobKey)
+}
+
+// prepareDecisionWidget writes the pending card's widget HTML into the BlobStore before the actor
+// mutex is taken. It never fails the caller: a broken store or a fenced-out report degrades to the
+// inline fallback.
+func (a *NodeActor) prepareDecisionWidget(ctx context.Context, req *daemon.NodeOutcomeReport) *decisionWidgetUpload {
+	if req.Outcome.Status != runner.StatusWaitingHuman || req.Outcome.DecisionRequest == nil {
+		return nil
+	}
+	upload := &decisionWidgetUpload{cardID: uuid.NewString()}
+	raw := req.Outcome.DecisionRequest.WidgetHTML
+	if raw == "" {
+		return upload
+	}
+	if a.blobStore == nil {
+		return upload
+	}
+	// Never write a blob for a report the outcome handling is about to reject; the card keeps the
+	// inline bytes as the documented fallback instead.
+	if !a.decisionWidgetAcceptable(ctx, req) {
+		return upload
+	}
+	runID := strings.TrimSpace(req.RunID)
+	if runID == "" {
+		runID, _, _ = DecodeNodeActorID(a.effectiveActorID())
+	}
+	if runID == "" {
+		upload.err = errors.New("run id is unknown")
+		return upload
+	}
+	key := fmt.Sprintf("runs/%s/decisions/%s/widget.html", runID, upload.cardID)
+	sum := sha256.Sum256([]byte(raw))
+	digest := hex.EncodeToString(sum[:])
+	if err := blob.ValidateKey(key); err != nil {
+		upload.err = err
+		return upload
+	}
+	if _, err := a.blobStore.Put(ctx, key, strings.NewReader(raw), digest); err != nil {
+		upload.err = err
+		return upload
+	}
+	upload.blobKey = key
+	upload.sha256 = digest
+	return upload
+}
+
+// buildDecisionSnapshotLocked derives the objective context snapshot from authoritative node state.
+// Callers must hold a.mu. It performs no I/O and reads only checkpoints, branch registrations, and
+// the board timeline -- never Dispatch.Prompt, SystemPrompt, QCPrompt, ResolvedEnv, or secret values.
+func buildDecisionSnapshotLocked(state *persistedNodeState, kind DecisionCardKind, commitSHA string) *DecisionContextSnapshot {
+	snapshot := &DecisionContextSnapshot{NodeKind: "worker"}
+	if kind == DecisionKindTrapHuman || kind == DecisionKindTrapPRClosed {
+		snapshot.NodeKind = "trap.human"
+	}
+	if state == nil {
+		return snapshot
+	}
+	snapshot.WorkBranch = registeredWorkBranchLocked(state)
+
+	var newest *checkpoint.CheckpointRecord
+	for i := range state.Checkpoints {
+		rec := &state.Checkpoints[i]
+		if rec.Status != checkpoint.StatusComplete {
+			continue
+		}
+		if newest == nil || rec.Seq > newest.Seq {
+			newest = rec
+		}
+	}
+	if newest != nil {
+		snapshot.LastCheckpointSeq = newest.Seq
+		snapshot.Completed = truncateDecisionItems(newest.Diary.Completed, maxSnapshotCompleted)
+		snapshot.TestEvidence = truncateDecisionItems(newest.Diary.TestEvidence, maxSnapshotTestEvidence)
+	}
+	snapshot.CommitSHA = strings.TrimSpace(commitSHA)
+	if snapshot.CommitSHA == "" && newest != nil {
+		snapshot.CommitSHA = strings.TrimSpace(newest.FinalSHA)
+	}
+	if snapshot.CommitSHA == "" && state.Dispatch != nil {
+		snapshot.CommitSHA = strings.TrimSpace(state.Dispatch.BaseSHA)
+	}
+	snapshot.RecentHumanContext = newestHumanContextLocked(state)
+	return snapshot
+}
+
+const (
+	maxSnapshotCompleted    = 3
+	maxSnapshotTestEvidence = 2
+	maxSnapshotTextBytes    = 200
+)
+
+// registeredWorkBranchLocked resolves the work branch registered for the newest epoch that is not
+// ahead of the current one, falling back to the highest registered epoch.
+func registeredWorkBranchLocked(state *persistedNodeState) string {
+	if len(state.RegisteredWorkBranches) == 0 {
+		return ""
+	}
+	keys := make([]string, 0, len(state.RegisteredWorkBranches))
+	for key := range state.RegisteredWorkBranches {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	best := ""
+	var bestEpoch uint64
+	for _, key := range keys {
+		entry := state.RegisteredWorkBranches[key]
+		if strings.TrimSpace(entry.Branch) == "" || entry.Epoch > state.CurrentEpoch {
+			continue
+		}
+		if best == "" || entry.Epoch >= bestEpoch {
+			best = strings.TrimSpace(entry.Branch)
+			bestEpoch = entry.Epoch
+		}
+	}
+	return best
+}
+
+// newestHumanContextLocked returns the newest unarchived human board message, so the operator sees
+// the instruction the node was answering when it paused.
+func newestHumanContextLocked(state *persistedNodeState) string {
+	for i := len(state.Conversation) - 1; i >= 0; i-- {
+		entry := state.Conversation[i]
+		if entry.Archived || entry.Kind != session.ConversationKindHumanMessage {
+			continue
+		}
+		if text := strings.TrimSpace(entry.Text); text != "" {
+			return truncateDecisionText(text, maxSnapshotTextBytes)
+		}
+	}
+	return ""
+}
+
+func truncateDecisionItems(items []string, limit int) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	start := 0
+	if len(items) > limit {
+		start = len(items) - limit
+	}
+	out := make([]string, 0, len(items)-start)
+	for _, item := range items[start:] {
+		if trimmed := strings.TrimSpace(item); trimmed != "" {
+			out = append(out, truncateDecisionText(trimmed, maxSnapshotTextBytes))
+		}
+	}
+	return out
+}
+
+// truncateDecisionText cuts s to at most limit bytes without splitting a UTF-8 rune.
+func truncateDecisionText(s string, limit int) string {
+	if len(s) <= limit {
+		return s
+	}
+	cut := limit
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut]
+}
+
+func cloneDecisionQuestions(src []session.DecisionQuestion) []session.DecisionQuestion {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]session.DecisionQuestion, len(src))
+	for i, question := range src {
+		out[i] = session.DecisionQuestion{
+			ID:          question.ID,
+			Question:    question.Question,
+			Options:     slices.Clone(question.Options),
+			OptionHints: maps.Clone(question.OptionHints),
+			MultiSelect: question.MultiSelect,
+		}
+	}
+	return out
+}
+
+func cloneDecisionAnswers(src map[string]DecisionAnswer) map[string]DecisionAnswer {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string]DecisionAnswer, len(src))
+	for id, answer := range src {
+		out[id] = DecisionAnswer{
+			SelectedOptions: slices.Clone(answer.SelectedOptions),
+			Text:            answer.Text,
+		}
+	}
+	return out
+}
+
+func cloneDecisionSnapshot(src *DecisionContextSnapshot) *DecisionContextSnapshot {
+	if src == nil {
+		return nil
+	}
+	out := *src
+	out.Completed = slices.Clone(src.Completed)
+	out.TestEvidence = slices.Clone(src.TestEvidence)
+	return &out
 }
 
 func invalidatePendingCardsLocked(state *persistedNodeState, now time.Time, reason string) {
@@ -2826,6 +3128,9 @@ func lookupTrapOption(options []TrapOption, id string) (TrapOption, bool) {
 }
 
 func formatDecisionInterjection(card DecisionCard) string {
+	if len(card.Questions) > 0 {
+		return formatMultiQuestionInterjection(card)
+	}
 	switch {
 	case card.SelectedOption != "" && card.AnswerText != "":
 		return fmt.Sprintf("Human decision (%s): selected option %q — %s", nonEmpty(card.Question, card.PauseReason), card.SelectedOption, card.AnswerText)
@@ -2834,6 +3139,77 @@ func formatDecisionInterjection(card DecisionCard) string {
 	default:
 		return fmt.Sprintf("Human response (%s): %s", nonEmpty(card.Question, card.PauseReason), card.AnswerText)
 	}
+}
+
+// formatMultiQuestionInterjection renders exactly one fence so the woken session can never mistake
+// one card's answers for another's, and keeps the declared question order so the transcript matches
+// the card the operator saw. Unanswered questions are explicit instead of omitted.
+func formatMultiQuestionInterjection(card DecisionCard) string {
+	blocks := make([]string, 0, len(card.Questions))
+	for _, question := range card.Questions {
+		answer := card.Answers[question.ID]
+		parts := make([]string, 0, 2)
+		if len(answer.SelectedOptions) > 0 {
+			parts = append(parts, strings.Join(answer.SelectedOptions, ", "))
+		}
+		if text := strings.TrimSpace(answer.Text); text != "" {
+			parts = append(parts, text)
+		}
+		rendered := strings.Join(parts, " — ")
+		if rendered == "" {
+			rendered = "(blank)"
+		}
+		blocks = append(blocks, fmt.Sprintf("question_id: %s\nquestion: %s\nanswer: %s",
+			question.ID, question.Question, rendered))
+	}
+	return fmt.Sprintf("<human_decision_response card_id=%q>\n%s\n</human_decision_response>",
+		card.CardID, strings.Join(blocks, "\n\n"))
+}
+
+// validateDecisionAnswers enforces the structured multi-question answer contract and returns a
+// normalized deep copy so nothing shares state with the caller's request.
+func validateDecisionAnswers(questions []session.DecisionQuestion, answers map[string]DecisionAnswer) (map[string]DecisionAnswer, error) {
+	byID := make(map[string]session.DecisionQuestion, len(questions))
+	required := make([]string, 0, len(questions))
+	for _, question := range questions {
+		byID[question.ID] = question
+		required = append(required, question.ID)
+	}
+	out := make(map[string]DecisionAnswer, len(answers))
+	answered := false
+	for id, answer := range answers {
+		question, ok := byID[id]
+		if !ok {
+			return nil, fmt.Errorf("%w: unknown question ID %q", ErrInvalidDecision, id)
+		}
+		text := strings.TrimSpace(answer.Text)
+		if len(text) > session.MaxDecisionPerQuestionNoteByte {
+			return nil, fmt.Errorf("%w: answer for question %q exceeds %d bytes",
+				ErrInvalidDecision, id, session.MaxDecisionPerQuestionNoteByte)
+		}
+		selected := make([]string, 0, len(answer.SelectedOptions))
+		for _, option := range answer.SelectedOptions {
+			trimmed := strings.TrimSpace(option)
+			if !slices.Contains(question.Options, trimmed) {
+				return nil, fmt.Errorf("%w: selected option %q is not declared for question %q",
+					ErrInvalidDecision, trimmed, id)
+			}
+			selected = append(selected, trimmed)
+		}
+		if len(selected) > 1 && !question.MultiSelect {
+			return nil, fmt.Errorf("%w: question %q is single-select; select at most one option",
+				ErrInvalidDecision, id)
+		}
+		if len(selected) > 0 || text != "" {
+			answered = true
+		}
+		out[id] = DecisionAnswer{SelectedOptions: selected, Text: text}
+	}
+	if !answered {
+		return nil, fmt.Errorf("%w: at least one answer is required for one of: %s",
+			ErrInvalidDecision, strings.Join(required, ", "))
+	}
+	return out, nil
 }
 
 // conversationEntryID builds the persisted entry ID. A mirror entry carries the queue identity it
@@ -3470,6 +3846,11 @@ func cloneDecisionCard(c DecisionCard) DecisionCard {
 	cp.ArtifactIDs = slices.Clone(c.ArtifactIDs)
 	cp.Artifacts = slices.Clone(c.Artifacts)
 	cp.ResultJSON = append([]byte(nil), c.ResultJSON...)
+	cp.Tags = slices.Clone(c.Tags)
+	cp.OptionHints = maps.Clone(c.OptionHints)
+	cp.Questions = cloneDecisionQuestions(c.Questions)
+	cp.Answers = cloneDecisionAnswers(c.Answers)
+	cp.Snapshot = cloneDecisionSnapshot(c.Snapshot)
 	if c.AnsweredAt != nil {
 		t := *c.AnsweredAt
 		cp.AnsweredAt = &t
@@ -3497,8 +3878,7 @@ func cloneNodeOutcome(o *runner.NodeOutcome) *runner.NodeOutcome {
 	cp.Artifacts = slices.Clone(o.Artifacts)
 	cp.FallbackArtifacts = slices.Clone(o.FallbackArtifacts)
 	if o.DecisionRequest != nil {
-		dr := *o.DecisionRequest
-		dr.Options = slices.Clone(dr.Options)
+		dr := o.DecisionRequest.Scrub(nil)
 		cp.DecisionRequest = &dr
 	}
 	return &cp

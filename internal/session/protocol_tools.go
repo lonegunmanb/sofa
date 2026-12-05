@@ -352,7 +352,7 @@ func requestDecisionHandler(gates *GateController) runtime.ToolHandler {
 			gates.recordRejectedHandoff()
 			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaRequestDecision, err)), nil
 		}
-		if err := req.Validate(); err != nil {
+		if err := req.NormalizeAndValidate(true, false); err != nil {
 			gates.recordRejectedHandoff()
 			return modelProtocolRejection(err.Error()), nil
 		}
@@ -931,15 +931,61 @@ func completeWorkSchemaJSON() []byte {
 }
 
 func requestDecisionSchemaJSON() []byte {
+	categories := make([]string, 0, len(DecisionModelCategories))
+	for _, category := range DecisionModelCategories {
+		categories = append(categories, string(category))
+	}
 	return mustMarshalSchema(map[string]any{
 		"type": "object",
 		"properties": map[string]any{
-			"question":    map[string]any{"type": "string"},
-			"context":     map[string]any{"type": "string"},
-			"options":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			"question": map[string]any{"type": "string"},
+			"context": map[string]any{
+				"type":        "string",
+				"description": "Why this decision is needed now and what constrains it. Required, at least 8 characters.",
+			},
+			"category": map[string]any{
+				"type":        "string",
+				"enum":        categories,
+				"description": "Machine-triageable classification. Use architecture when unsure.",
+			},
+			"tags": map[string]any{
+				"type":        "array",
+				"items":       map[string]any{"type": "string"},
+				"maxItems":    MaxDecisionTags,
+				"description": "Up to 3 lowercase kebab-case labels, e.g. s3-zero-cred.",
+			},
+			"options":     map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": MaxDecisionOptions},
 			"recommended": map[string]any{"type": "string"},
+			"recommended_reason": map[string]any{
+				"type":        "string",
+				"description": "One sentence explaining the recommendation so the operator can judge it.",
+			},
+			"option_hints": map[string]any{
+				"type":                 "object",
+				"additionalProperties": map[string]any{"type": "string"},
+			},
+			"widget_html": map[string]any{
+				"type":        "string",
+				"description": "Optional self-contained HTML preview; it is offloaded to the blob store before persistence.",
+			},
+			"questions": map[string]any{
+				"type":     "array",
+				"maxItems": MaxDecisionQuestions,
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"id":           map[string]any{"type": "string"},
+						"question":     map[string]any{"type": "string"},
+						"options":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "maxItems": MaxDecisionOptions},
+						"option_hints": map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+						"multi_select": map[string]any{"type": "boolean"},
+					},
+					"required":             []string{"id", "question"},
+					"additionalProperties": false,
+				},
+			},
 		},
-		"required":             []string{"question"},
+		"required":             []string{"question", "context", "category"},
 		"additionalProperties": false,
 	})
 }

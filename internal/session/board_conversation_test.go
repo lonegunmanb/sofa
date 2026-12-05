@@ -707,7 +707,10 @@ func TestBoardGate_AcceptedHumanHandoffClearsPendingCount(t *testing.T) {
 			var err error
 			rejected, err = callHostTool(tctx, s.cfg, "tc-1", session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
 			require.NoError(t, err)
-			decided, err = callHostTool(tctx, s.cfg, "tc-2", session.ToolSofaRequestDecision, map[string]any{"question": "Which rollout window?"})
+			decided, err = callHostTool(tctx, s.cfg, "tc-2", session.ToolSofaRequestDecision, map[string]any{
+				"question": "Which rollout window?",
+				"context":  "The release calendar has two free windows and the rollout guard needs one.",
+			})
 			require.NoError(t, err)
 			return runtime.TurnSummary{FinalContent: "waiting"}, nil
 		})

@@ -3,9 +3,11 @@ package session
 import (
 	"context"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // DiaryInput captures the structured checkpoint diary submitted by the Agent via sofa_checkpoint.
@@ -51,23 +53,360 @@ type HumanInterjection struct {
 	WaitForConfirmation bool   `json:"wait_for_confirmation"`
 }
 
+// Decision protocol quotas. They are exported so the dashboard, the decision command center, and
+// the node-side validators all enforce one ceiling instead of drifting apart.
+const (
+	MaxDecisionWidgetHTMLBytes     = 256 << 10
+	MaxDecisionQuestionBytes       = 512
+	MaxDecisionContextBytes        = 8 << 10
+	MinDecisionContextRunes        = 8
+	MaxDecisionReasonBytes         = 1 << 10
+	MaxDecisionOptionHintBytes     = 512
+	MaxDecisionOptionBytes         = 256
+	MaxDecisionOptions             = 16
+	MaxDecisionQuestions           = 10
+	MaxDecisionTags                = 3
+	MaxDecisionAnswerTextBytes     = 16 << 10
+	MaxDecisionPerQuestionNoteByte = 4 << 10
+)
+
+// DecisionTagPattern is the only shape a decision tag may take. It is deliberately kebab-case so
+// tags stay stable identifiers across machines and UI filters.
+const DecisionTagPattern = `^[a-z0-9][a-z0-9-]{0,23}$`
+
+// DecisionQuestionIDPattern constrains the per-question answer key.
+const DecisionQuestionIDPattern = `^[a-zA-Z0-9_-]{1,64}$`
+
+// DecisionCategory classifies a decision card so a dashboard can triage it without reading prose.
+type DecisionCategory string
+
+const (
+	DecisionCategorySecurity     DecisionCategory = "security"
+	DecisionCategoryArchitecture DecisionCategory = "architecture"
+	DecisionCategorySchemaAPI    DecisionCategory = "schema-api"
+	DecisionCategoryEnvCompat    DecisionCategory = "env-compat"
+	DecisionCategoryProductUX    DecisionCategory = "product-ux"
+	// DecisionCategoryReleaseGate is host-only: only a `trap "human"` card may declare it. An Agent
+	// can never self-declare that a human is blocking a release.
+	DecisionCategoryReleaseGate DecisionCategory = "release-gate"
+)
+
+// DecisionModelCategories lists every category an Agent may set, in the order the dashboard shows.
+var DecisionModelCategories = []DecisionCategory{
+	DecisionCategorySecurity,
+	DecisionCategoryArchitecture,
+	DecisionCategorySchemaAPI,
+	DecisionCategoryEnvCompat,
+	DecisionCategoryProductUX,
+}
+
+var (
+	decisionTagPattern        = regexp.MustCompile(DecisionTagPattern)
+	decisionQuestionIDPattern = regexp.MustCompile(DecisionQuestionIDPattern)
+)
+
+// DecisionQuestion is one independently answerable question inside a decision card.
+type DecisionQuestion struct {
+	ID          string            `json:"id"`
+	Question    string            `json:"question"`
+	Options     []string          `json:"options,omitempty"`
+	OptionHints map[string]string `json:"option_hints,omitempty"`
+	MultiSelect bool              `json:"multi_select,omitempty"`
+}
+
 // DecisionRequest captures the payload submitted via sofa_request_decision.
 type DecisionRequest struct {
 	Question    string   `json:"question"`
 	Context     string   `json:"context,omitempty"`
 	Options     []string `json:"options,omitempty"`
 	Recommended string   `json:"recommended,omitempty"`
+	// Category is the machine-triageable classification; blank defaults to architecture.
+	Category DecisionCategory `json:"category,omitempty"`
+	// Tags are normalized kebab-case labels (see NormalizeDecisionTags).
+	Tags              []string          `json:"tags,omitempty"`
+	RecommendedReason string            `json:"recommended_reason,omitempty"`
+	OptionHints       map[string]string `json:"option_hints,omitempty"`
+	// WidgetHTML is an optional self-contained preview the dashboard sandboxes. It is offloaded to
+	// the BlobStore before persistence, so a card never carries the bytes in its actor state.
+	WidgetHTML string             `json:"widget_html,omitempty"`
+	Questions  []DecisionQuestion `json:"questions,omitempty"`
 }
 
-// Validate checks that DecisionRequest has a non-blank question and non-blank options.
+// Validate checks that DecisionRequest is a well-formed decision payload. It keeps the legacy value
+// receiver so every struct-literal caller keeps compiling, and validates a copy so it never mutates
+// the caller's value.
 func (r DecisionRequest) Validate() error {
+	return (&r).NormalizeAndValidate(false, false)
+}
+
+// NormalizeDecisionTags trims each tag, strips one leading '#', lowercases it, drops empties, and
+// keeps only the first occurrence so the persisted card has one canonical tag list.
+func NormalizeDecisionTags(tags []string) []string {
+	if len(tags) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(tags))
+	seen := make(map[string]struct{}, len(tags))
+	for _, tag := range tags {
+		trimmed := strings.TrimSpace(tag)
+		trimmed = strings.TrimPrefix(trimmed, "#")
+		trimmed = strings.ToLower(strings.TrimSpace(trimmed))
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := seen[trimmed]; ok {
+			continue
+		}
+		seen[trimmed] = struct{}{}
+		out = append(out, trimmed)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// NormalizeAndValidate normalizes the request in place (the caller owns the copy) and rejects any
+// payload that could break machine triage, the dashboard, or the fenced wake-up contract.
+// requireContext is set by the Agent-facing tool; forTrap is set only by host `trap "human"` cards,
+// which are the single place allowed to declare the release-gate category.
+func (r *DecisionRequest) NormalizeAndValidate(requireContext bool, forTrap bool) error {
+	if err := r.normalizeCategory(forTrap); err != nil {
+		return err
+	}
 	if strings.TrimSpace(r.Question) == "" {
 		return fmt.Errorf("decision question is required")
 	}
-	if err := validateStringSlice("options", r.Options); err != nil {
+	if err := checkDecisionTextBytes("decision question", r.Question, MaxDecisionQuestionBytes); err != nil {
 		return err
 	}
+	if err := checkDecisionContext(r.Context, requireContext); err != nil {
+		return err
+	}
+	if err := checkDecisionTextBytes("decision recommended", r.Recommended, MaxDecisionReasonBytes); err != nil {
+		return err
+	}
+	if err := checkDecisionTextBytes("decision recommended_reason", r.RecommendedReason, MaxDecisionReasonBytes); err != nil {
+		return err
+	}
+	if err := checkDecisionTextBytes("decision widget_html", r.WidgetHTML, MaxDecisionWidgetHTMLBytes); err != nil {
+		return err
+	}
+	if err := r.normalizeTags(); err != nil {
+		return err
+	}
+	if err := validateDecisionOptions("decision options", r.Options); err != nil {
+		return err
+	}
+	if err := validateDecisionOptionHints("decision option_hints", r.OptionHints, r.Options); err != nil {
+		return err
+	}
+	return r.validateQuestions()
+}
+
+func (r *DecisionRequest) normalizeCategory(forTrap bool) error {
+	category := DecisionCategory(strings.ToLower(strings.TrimSpace(string(r.Category))))
+	if category == "" {
+		r.Category = DecisionCategoryArchitecture
+		return nil
+	}
+	if category == DecisionCategoryReleaseGate {
+		if !forTrap {
+			return fmt.Errorf("decision category %q is host-only: only a host trap decision may declare it", category)
+		}
+		r.Category = category
+		return nil
+	}
+	for _, allowed := range DecisionModelCategories {
+		if category == allowed {
+			r.Category = category
+			return nil
+		}
+	}
+	return fmt.Errorf("decision category %q must be one of %s", category, joinDecisionCategories())
+}
+
+func joinDecisionCategories() string {
+	names := make([]string, 0, len(DecisionModelCategories))
+	for _, category := range DecisionModelCategories {
+		names = append(names, string(category))
+	}
+	return strings.Join(names, ", ")
+}
+
+func (r *DecisionRequest) normalizeTags() error {
+	r.Tags = NormalizeDecisionTags(r.Tags)
+	if len(r.Tags) > MaxDecisionTags {
+		return fmt.Errorf("decision accepts at most %d tags, got %d", MaxDecisionTags, len(r.Tags))
+	}
+	for _, tag := range r.Tags {
+		if !decisionTagPattern.MatchString(tag) {
+			return fmt.Errorf("decision tag %q must match %s", tag, DecisionTagPattern)
+		}
+	}
 	return nil
+}
+
+func (r *DecisionRequest) validateQuestions() error {
+	if len(r.Questions) > MaxDecisionQuestions {
+		return fmt.Errorf("decision accepts at most %d questions, got %d", MaxDecisionQuestions, len(r.Questions))
+	}
+	seen := make(map[string]struct{}, len(r.Questions))
+	for i := range r.Questions {
+		question := &r.Questions[i]
+		question.ID = strings.TrimSpace(question.ID)
+		if question.ID == "" {
+			return fmt.Errorf("decision question id is required")
+		}
+		if !decisionQuestionIDPattern.MatchString(question.ID) {
+			return fmt.Errorf("decision question id %q must match %s", question.ID, DecisionQuestionIDPattern)
+		}
+		if _, ok := seen[question.ID]; ok {
+			return fmt.Errorf("decision question id %q is duplicate", question.ID)
+		}
+		seen[question.ID] = struct{}{}
+		if strings.TrimSpace(question.Question) == "" {
+			return fmt.Errorf("decision question %q text is required", question.ID)
+		}
+		if err := checkDecisionTextBytes("decision question "+question.ID, question.Question, MaxDecisionQuestionBytes); err != nil {
+			return err
+		}
+		if err := validateDecisionOptions("decision question "+question.ID+" options", question.Options); err != nil {
+			return err
+		}
+		if len(question.Options) == 1 {
+			return fmt.Errorf("decision question %q must declare at least 2 options when options are supplied", question.ID)
+		}
+		if question.MultiSelect && len(question.Options) == 0 {
+			return fmt.Errorf("decision question %q must declare options when multi_select is set", question.ID)
+		}
+		if err := validateDecisionOptionHints("decision question "+question.ID+" option_hints", question.OptionHints, question.Options); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func checkDecisionContext(context string, required bool) error {
+	runes := 0
+	for _, r := range context {
+		if unicode.IsSpace(r) {
+			continue
+		}
+		runes++
+	}
+	if runes < MinDecisionContextRunes {
+		if required || strings.TrimSpace(context) != "" {
+			return fmt.Errorf("decision context is required: it must explain the choice in at least %d non-whitespace characters", MinDecisionContextRunes)
+		}
+		return nil
+	}
+	return checkDecisionTextBytes("decision context", context, MaxDecisionContextBytes)
+}
+
+func checkDecisionTextBytes(field, value string, limit int) error {
+	if len(value) > limit {
+		return fmt.Errorf("%s exceeds %d bytes", field, limit)
+	}
+	return nil
+}
+
+func validateDecisionOptions(field string, options []string) error {
+	if len(options) > MaxDecisionOptions {
+		return fmt.Errorf("%s accepts at most %d options, got %d", field, MaxDecisionOptions, len(options))
+	}
+	if err := validateStringSlice(field, options); err != nil {
+		return err
+	}
+	seen := make(map[string]struct{}, len(options))
+	for i, option := range options {
+		if len(option) > MaxDecisionOptionBytes {
+			return fmt.Errorf("%s[%d] exceeds %d bytes", field, i, MaxDecisionOptionBytes)
+		}
+		if _, ok := seen[option]; ok {
+			return fmt.Errorf("%s[%d] duplicates %q", field, i, option)
+		}
+		seen[option] = struct{}{}
+	}
+	return nil
+}
+
+func validateDecisionOptionHints(field string, hints map[string]string, options []string) error {
+	if len(hints) == 0 {
+		return nil
+	}
+	declared := make(map[string]struct{}, len(options))
+	for _, option := range options {
+		declared[option] = struct{}{}
+	}
+	for key, value := range hints {
+		if _, ok := declared[key]; !ok {
+			return fmt.Errorf("%s key %q is not a declared option", field, key)
+		}
+		if strings.TrimSpace(value) == "" {
+			return fmt.Errorf("%s[%q] must not be empty", field, key)
+		}
+		if len(value) > MaxDecisionOptionHintBytes {
+			return fmt.Errorf("%s[%q] exceeds %d bytes", field, key, MaxDecisionOptionHintBytes)
+		}
+	}
+	return nil
+}
+
+// Scrub returns a deep copy of the request with fn applied to every free-text surface. Option-hint
+// keys are scrubbed as well as their values because keys are user-visible and can embed a token.
+// A nil fn is identity but still yields an independent copy, so callers never share map or slice
+// state with the value they passed in.
+func (r DecisionRequest) Scrub(fn func(string) string) DecisionRequest {
+	scrub := fn
+	if scrub == nil {
+		scrub = func(s string) string { return s }
+	}
+	out := r
+	out.Question = scrub(r.Question)
+	out.Context = scrub(r.Context)
+	out.Recommended = scrub(r.Recommended)
+	out.RecommendedReason = scrub(r.RecommendedReason)
+	out.WidgetHTML = scrub(r.WidgetHTML)
+	out.Tags = scrubDecisionStrings(scrub, r.Tags)
+	out.Options = scrubDecisionStrings(scrub, r.Options)
+	out.OptionHints = scrubDecisionHintMap(scrub, r.OptionHints)
+	if len(r.Questions) > 0 {
+		questions := make([]DecisionQuestion, len(r.Questions))
+		for i, question := range r.Questions {
+			questions[i] = DecisionQuestion{
+				ID:          scrub(question.ID),
+				Question:    scrub(question.Question),
+				Options:     scrubDecisionStrings(scrub, question.Options),
+				OptionHints: scrubDecisionHintMap(scrub, question.OptionHints),
+				MultiSelect: question.MultiSelect,
+			}
+		}
+		out.Questions = questions
+	}
+	return out
+}
+
+func scrubDecisionStrings(fn func(string) string, items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	out := make([]string, len(items))
+	for i, item := range items {
+		out[i] = fn(item)
+	}
+	return out
+}
+
+func scrubDecisionHintMap(fn func(string) string, hints map[string]string) map[string]string {
+	if len(hints) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(hints))
+	for key, value := range hints {
+		out[fn(key)] = fn(value)
+	}
+	return out
 }
 
 // EscalationRequest captures the payload submitted via sofa_escalate.

@@ -1810,6 +1810,7 @@ func TestWorkerRunnerFallbacksAndDecisionPause(t *testing.T) {
 						return &scriptedSession{id: "w-dec", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 							invokeToolMustOK(t, cfg, session.ToolSofaRequestDecision, map[string]any{
 								"question": "Use SQLite or Postgres?",
+								"context":  "Both engines satisfy the workload; the choice decides the local test harness.",
 								"options":  []string{"sqlite", "postgres"},
 							})
 							return harnessruntime.TurnSummary{FinalContent: "paused"}, nil
@@ -2913,6 +2914,7 @@ func TestWorkerRunnerWaitingHumanAutoCheckpointRecordsOpenQuestion(t *testing.T)
 					return &scriptedSession{id: "w-pause", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 						invokeToolMustOK(t, cfg, session.ToolSofaRequestDecision, map[string]any{
 							"question": "Use SQLite or Postgres?",
+							"context":  "Both engines satisfy the workload; the choice decides the local test harness.",
 							"options":  []string{"sqlite", "postgres"},
 						})
 						return harnessruntime.TurnSummary{FinalContent: "paused"}, nil
@@ -2964,6 +2966,7 @@ func TestWorkerRunnerScrubsAutoPauseDiaryBeforeCheckpoint(t *testing.T) {
 					return &scriptedSession{id: "w-pause-redact", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
 						invokeToolMustOK(t, cfg, session.ToolSofaRequestDecision, map[string]any{
 							"question": "should I deploy with " + secret + "?",
+							"context":  "The deployment guard cannot resolve the credential reference for " + secret + ".",
 							"options":  []string{"yes", "no"},
 						})
 						return harnessruntime.TurnSummary{FinalContent: "paused"}, nil

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -4782,4 +4783,75 @@ func TestDaemonFenceReRegistersRefreshedDeviceHealth(t *testing.T) {
 	assert.True(t, postFence.Devices[0].Instances[0].Healthy)
 	assert.False(t, postFence.Devices[1].Instances[0].Healthy,
 		"the post-fence registration must re-register the refreshed health, not the startup values")
+}
+
+// TestScrubDecisionRequestRedactsEveryField pins the full-field redaction contract of the decision
+// protocol: every free-text surface (including option-hint keys, which the naive scrubbing loop
+// skipped) leaves the daemon scrubbed, and the caller's request is never mutated in place.
+func TestScrubDecisionRequestRedactsEveryField(t *testing.T) {
+	const secret = "DecisionLeakTok3n-That-Must-NeverPersist"
+	r := redact.New([]string{secret})
+
+	original := session.DecisionRequest{
+		Question:          "deploy with " + secret + "?",
+		Context:           "the guard cannot resolve " + secret,
+		Options:           []string{secret + "-yes", "no"},
+		Recommended:       secret,
+		Category:          session.DecisionCategorySecurity,
+		Tags:              []string{"leak", "safe"},
+		RecommendedReason: "because " + secret,
+		OptionHints:       map[string]string{secret: secret + "-hint", "no": "plain"},
+		WidgetHTML:        "<html>" + secret + "</html>",
+		Questions: []session.DecisionQuestion{{
+			ID:          secret,
+			Question:    "which " + secret + "?",
+			Options:     []string{secret + "-a", secret + "-b"},
+			OptionHints: map[string]string{secret + "-a": secret + "-a-hint"},
+			MultiSelect: true,
+		}},
+	}
+	// Snapshot the maps/slices so in-place mutation of shared state is detectable.
+	originalHints := maps.Clone(original.OptionHints)
+	originalQuestionHints := maps.Clone(original.Questions[0].OptionHints)
+
+	scrubbed := original.Scrub(r.Scrub)
+
+	assert.Contains(t, scrubbed.Question, redact.Placeholder)
+	assert.Contains(t, scrubbed.Context, redact.Placeholder)
+	assert.Contains(t, scrubbed.Recommended, redact.Placeholder)
+	assert.Contains(t, scrubbed.RecommendedReason, redact.Placeholder)
+	assert.Contains(t, scrubbed.WidgetHTML, redact.Placeholder)
+	assert.Contains(t, scrubbed.Options[0], redact.Placeholder)
+	require.Len(t, scrubbed.OptionHints, 2)
+	for key, value := range scrubbed.OptionHints {
+		assert.NotContains(t, key, secret, "option-hint keys are user-visible and must be scrubbed")
+		assert.NotContains(t, value, secret, "option-hint values must be scrubbed")
+	}
+	assert.Contains(t, scrubbed.OptionHints[redact.Placeholder], redact.Placeholder)
+
+	require.Len(t, scrubbed.Questions, 1)
+	question := scrubbed.Questions[0]
+	assert.Contains(t, question.ID, redact.Placeholder)
+	assert.Contains(t, question.Question, redact.Placeholder)
+	for _, option := range question.Options {
+		assert.NotContains(t, option, secret)
+	}
+	for key, value := range question.OptionHints {
+		assert.NotContains(t, key, secret)
+		assert.NotContains(t, value, secret)
+	}
+
+	// The original value (and its shared maps) must be untouched.
+	assert.Contains(t, original.Question, secret)
+	assert.Contains(t, original.Context, secret)
+	assert.Contains(t, original.WidgetHTML, secret)
+	assert.Equal(t, originalHints, original.OptionHints)
+	assert.Equal(t, originalQuestionHints, original.Questions[0].OptionHints)
+	assert.Contains(t, original.Options[0], secret)
+
+	// A nil scrubbing function is identity but still yields an independent copy.
+	copied := original.Scrub(nil)
+	assert.Equal(t, original.Question, copied.Question)
+	copied.Options[0] = "mutated"
+	assert.Contains(t, original.Options[0], secret)
 }
