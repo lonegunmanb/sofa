@@ -1,7 +1,11 @@
-# 阶段七（Stage 7）开发总纲：多平台 IM 零信任交互网关、分布式单活连接池与跨端审批遥控闭环
+# 阶段七（Stage 7）开发总纲：多平台 IM 零信任交互网关 & 控制面 Actor 异步消息解耦架构
 
 > **面向开发与 QC Agent 的强制阅读说明**：
-> 阶段七包含 **12 个按序/正交递进的超小粒度单职责微切片（`082`–`093`）**，底层架构与零信任安全基线已通过 6 轮 `/grill-me` 冻结。为确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付，全阶段已被精细拆解为每个仅涉及单一包层或单一组件（严格控制在 3～6 个核心文件）的保姆级微切片。在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`speckit-tasks` 或编写代码之前，**必须完整阅读本总纲、[im-gateway-architecture-and-security-design.md](./im-gateway-architecture-and-security-design.md) 及对应编号的分片蓝图**，严格按文档给定的包路径、接口签名、零信任不变量与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片合并提前实现后续功能**。
+> 阶段七包含两条正交主线，全部拆解为每个仅涉及单一包层或单一组件（严格控制在 3～6 个核心文件）的保姆级微切片，确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付：
+> 1. **主线 A — 多平台 IM 零信任交互网关（`082`–`093`，共 12 个微切片）**：必须完整阅读本总纲、[im-gateway-architecture-and-security-design.md](./im-gateway-architecture-and-security-design.md) 及对应编号分片蓝图；
+> 2. **主线 B — 控制面 Actor 异步消息解耦、短回合状态机与无锁读取投影（`106`–`112` 含 `108b`，共 8 个微切片，零前端/IM 门禁阻塞，可随时独立推进）**：必须完整阅读本总纲、[actor-async-messaging-and-lock-free-reads-design.md](./actor-async-messaging-and-lock-free-reads-design.md) 及对应编号分片蓝图。
+>
+> 在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`speckit-tasks` 或编写代码之前，严格按文档给定的包路径、接口签名、双模兼容开关与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片合并提前实现后续功能**。
 >
 > **⚠️ 强制人工门禁（IM 卡片消息交互 UI `/grill-me` 待定门禁 — NON-NEGOTIABLE）**：
 > 阶段七中 **IM 卡片与消息的具体视觉排版、字段文案、按钮布局及各平台卡片交互细节尚未最终拍板**（`082`–`085` 纯后端安全/租约底座可正常先行推进；一旦推进至 **`086`–`091` 涉及构建或渲染 IM 卡片消息 UI 的切片**，Agent **必须在执行 `/speckit-specify` 或写代码之前立即停下，主动提醒用户先对 IM 卡片消息交互 UI 做一轮 `/grill-me` 对齐定稿**，待更新蓝图并获用户确认后再继续实现！）。
@@ -70,3 +74,20 @@
 | **091** | [091-im-provider-msteams-signalr-and-oidc-webhook.md](./091-im-provider-msteams-signalr-and-oidc-webhook.md) | `internal/im/providers/msteams`：SignalR 多区域建连与过期前 60s 无缝换连、Bot Framework OIDC JWKS 强验签器、Entra `aadObjectId` 身份锁定与 Adaptive Cards 更新 | `082` |
 | **092** | [092-server-im-rest-api-and-runtime-wiring.md](./092-server-im-rest-api-and-runtime-wiring.md) | `internal/server` 组装 7 平台网关生命周期、`/api/v1/im/*` 管理 REST 接口、独立于 `SOFA_API_TOKEN` 的 Teams OIDC Webhook 路由挂载及 `docs/architecture-contract.md` 同步 | `084`–`091` |
 | **093** | [093-cli-im-commands-and-webui-settings-panel.md](./093-cli-im-commands-and-webui-settings-panel.md) | `sofa im` CLI 全家桶命令与 Vue 3 `SettingsView.vue` 的 `IM Channels & Bindings` 管理页（含 Vitest 单测与 `internal/webui/dist/` 重构建） | `092` |
+
+---
+
+## 3. 主线 B：控制面 Actor 异步消息解耦、短回合状态机与无锁读取投影（`106`–`112`，含 `108b`）
+
+完整架构审计与设计规范见 **[actor-async-messaging-and-lock-free-reads-design.md](./actor-async-messaging-and-lock-free-reads-design.md)**。本主线无需任何人工 UI `/grill-me` 门禁，旨在彻底根除 Dapr Actor 外层 Turn-Based Lock 引发的跨 Actor 同步环路死锁、读路径饥饿（`sofa runs get` 卡顿）、裸 Goroutine 越界写状态与慢速 Git I/O 锁阻塞：
+
+| 编号 | 设计文档 | 核心交付物（单切片严格控制在 3～6 个核心文件） | 前置依赖 |
+| :--- | :--- | :--- | :--- |
+| **106** | [106-actor-relay-envelope-and-bus.md](./106-actor-relay-envelope-and-bus.md) | `internal/protocol` + `internal/actor/relay`：`BoundaryRegistryToOwner`、`OutboxEnvelope`、毒丸回执分类器、`30s` 根 `ctx` 单飞合并 `WakeEnvelope` 与带 `NewTurnLockedInvoker` 的 `RelayBus` | 无 |
+| **107** | [107-merge-actor-async-outbox-and-fast-enqueue.md](./107-merge-actor-async-outbox-and-fast-enqueue.md) | `internal/actor/merge`：队首接力 `PendingAcks` + `AckOutbox`（同 `MergeEpoch` 刷新 `LatestTargetSHA`）、全 4 个入口极速唤醒 `TryDispatch` 及禁用反向 `RegisterManagedBranch` | `106` |
+| **108** | [108-node-actor-async-outbox-and-fast-intake.md](./108-node-actor-async-outbox-and-fast-intake.md) | `internal/actor/node`：修复 `upsertPendingEventAck` 吞 `TrapAnswer` 漏洞、队首接力 `PendingEventAcks` + `AckOutbox` 与全 4 个唤醒入口极速返回 `StatusQueuedSlot` | `106` |
+| **108b** | [108b-node-branch-local-fencing-and-ledger-sync.md](./108b-node-branch-local-fencing-and-ledger-sync.md) | `internal/actor/node` + `internal/actor/run`：`NodeActor` 本地零 RPC 分支归属/保护源栅栏、`NodeEvent` 原子捎带 `RegisteredBranches` 合入账本与重排 `DeleteRun` 无死角回收 | `106`, `108` |
+| **109** | [109-registry-actor-durable-dead-outbox-and-prober.md](./109-registry-actor-durable-dead-outbox-and-prober.md) | `internal/actor/registry`：持久化 `PendingDeadAcks` Outbox + `AckOutbox` 替代裸协程，及带单调 `ProbeNonce` 栅栏防重叠双扣的锁外健康探测 `ReportProbeResults` | `106` |
+| **110** | [110-run-actor-pure-reducers-and-self-rework-fix.md](./110-run-actor-pure-reducers-and-self-rework-fix.md) | `internal/actor/run`：物理删除两处 `GetMergeState`；修复 `routeTrapReworkLocked` 与 `applyTrapPRClosedAnswerLocked` 自返工 `FallbackAdvancing`；纯归约收口、防 `WAITING_HUMAN` 隐身守卫、锁外 `publishRunProjectionEvent` 与双保险 `RecoverActiveRuns` | `106` |
+| **111** | [111-run-actor-async-git-and-task-executor.md](./111-run-actor-async-git-and-task-executor.md) | `internal/actor/run`：零明文落盘 `PendingGitOp` + 锁外 `TaskDispatcher`（保持 `StatusPending` 防僵死、支持 `serialized_worker` `InitialBaseSHA`）、修复 `OnAfterStepResult` 持锁 RPC 与并发防倒退 `dispatches` | `107`, `108`, `110` |
+| **112** | [112-server-relay-wiring-and-run-state-cache.md](./112-server-relay-wiring-and-run-state-cache.md) | `internal/server` + `internal/cli`：全链路装配 `RelayBus` 与 `TaskDispatcher`，21 方法代数 `gen` 防回填 `CachingBackend` + 未命中穿透重试、`StopPublic` 五段式优雅停机及真实 Dapr 集成测试 | `107`–`111` |
