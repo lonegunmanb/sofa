@@ -199,3 +199,107 @@ A cached snapshot can legitimately lag a newly expanded child node or a freshly 
 consumed). One invalidation plus one refetch closes that window without masking a genuine absence:
 if the second read also lacks the node/artifact, the handler returns its normal `404`. Only the
 three read-through helpers are affected; no write path changes.
+
+## R-15 — `daemon.Options.MergeReporter` is mandatory for merge convergence
+
+`internal/worker/daemon/daemon.go` reports a merge outcome only when
+`d.opts.MergeReporter != nil` (`runMergeTask`, ~L1276). With a nil reporter the task simply releases
+its slot: the `MergeActor` ticket stays `IN_FLIGHT` forever with an empty `ErrorMessage`, the
+`merge.integrate` node never completes, and the run never reaches `SUCCEEDED`. This is silent by
+design (best-effort slot release), so it looks like a relay deadlock.
+
+Production passes a reporter in both `internal/cli/server_cmd.go` and
+`internal/cli/worker_cmd.go` (`daprControlPlaneAdapter.ReportCandidateResult` →
+`merge.NewClientStub(...).ReportCandidateResult`). The integration harness must do the same, so the
+new test defines `itMergeReporter` mirroring that adapter exactly. No production code changed: the
+gap was purely in the test harness.
+
+## R-16 — `pubsub.in-memory` is synchronous: the server must deliver relay envelopes off the
+publisher's turn
+
+`daprhost.WriteComponents` configures `pubsub.in-memory` named `sofa-pubsub`. An in-memory publish is
+delivered **synchronously to the subscriber HTTP endpoint**, so a handler that invokes the target
+Actor inline blocks the *publishing* Actor until that turn finishes.
+
+`RunActor.wakeReconcileAsync` (~`run_actor.go:617`) publishes a self-addressed wake from inside its
+own turn. With inline delivery the sidecar's POST to `/pubsub/sofa.actor.wake` invokes the same Run
+Actor and waits for the current turn to end, which cannot happen until the publish returns: a
+self-deadlock bounded only by `protocol.DefaultRelayPublishTimeout` (2 s), after which the wake is
+dropped and the run stalls in `RUNNING`.
+
+`Server` therefore owns a small serial delivery queue:
+
+- `relayDispatchQueueCapacity = 1024` buffered jobs (`relayJob{ctx, event, handler}`);
+- `enqueueRelay` starts a single worker via `sync.Once`, pushes the job, and returns to the sidecar
+  immediately, preserving FIFO order;
+- a *full* queue falls back to inline delivery — correctness (an envelope must reach its target)
+  outranks latency under backpressure, and dropping a wake would lose work;
+- `Stop` calls `stopRelay(ctx)` (cancel + bounded wait) *before* the internal Dapr app is stopped, so
+  every queued envelope is still delivered to a live receiver.
+
+This is behaviourally equivalent to the blueprint's intent (non-blocking, lossless relay delivery)
+while being the only variant that works with `pubsub.in-memory`; it is a `Server` concern, so it
+lives in `internal/server` and no actor/relay package was modified.
+
+## R-17 — The integration harness must emulate sidecar-injected `DAPR_GRPC_PORT` /
+`DAPR_API_TOKEN`
+
+`go-sdk` `actor/manager.NewDefaultActorContainerContext` calls `dapr.NewClient(dialOpts...)` for
+**every newly created Actor container, while holding the manager's container-map lock**, and
+`NewClient` reads only the process environment (`DAPR_GRPC_PORT`, default `50001`;
+`DAPR_API_TOKEN`; dial is `grpc.WithBlock()` with `clientDefaultTimeoutSeconds = 5`).
+
+A `daprd`-hosted app always receives those variables from the sidecar; a Go test process that hosts
+the Actor factories in-process does not. Without them the manager dialed the unused default port and
+blocked **5 s per new Actor container inside a global lock**, which stalled every concurrent Actor
+invocation — measured as two clusters of four simultaneous reads taking 5.00 s and 9.99 s (one and
+two containers) and as `stop internal dapr service: context deadline exceeded` (an in-flight Actor
+request exceeds the 5 s `http.Server.Shutdown` budget).
+
+The test therefore sets both variables from the started manager (`mgr.GRPCPort()`,
+`mgr.DaprAPIToken()`) with `t.Setenv`, guarded by "only if not already set". Afterwards the run
+completes in seconds with zero slow reads. This is harness-only fidelity, not a production change.
+
+## R-18 — `itSandboxEngine.StartNodeContainer` must return a usable handle
+
+The pre-existing real-Dapr test registers a fake sandbox engine whose `StartNodeContainer` returned
+"(node containers are not supported by the fake integration engine)". Since container-backed node
+sandboxes are the default, the pre-existing test failed before reaching any assertion. The fake now
+returns `sandboxruntime.NodeContainerHandle{ContainerName: spec.ContainerName}` — the same handle
+shape the runtime expects — so the existing assertions run unchanged.
+
+## R-19 — Host git `safe.bareRepository = explicit`
+
+The workspace host sets `safe.bareRepository = explicit`, which makes `git --git-dir`-style access to
+the test's bare repository fail ("not a git repository" / dubious ownership). Integration commands
+must be run with
+
+```bash
+GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.bareRepository GIT_CONFIG_VALUE_0=all \
+  go test -tags integration ./internal/server/ -run ... -count=1 -timeout 10m
+```
+
+This is an environment constraint, not a repository defect; `quickstart.md` records it.
+
+## R-20 — `dynamic_worker` children lose their model-provider `api_key_ref`
+
+`internal/actor/config/plan_refs.go` `collectWorkerRefs` treats a worker that sets `upstream` (or
+`source_url`) as "explicitly configured", which suppresses the model-provider reference collection,
+so a `dynamic_worker` child gets an empty `RequiredEnvKeys` and the node fails with
+`api_key_ref environment variable "GEMINI_API_KEY" is not set`. The fixture therefore uses an inline
+`api_key` on the model provider. The defect is out of this slice's file boundary and is recorded
+here for a follow-up slice instead of being "worked around" in production code.
+
+## R-21 — Read-latency and cache-hit evidence
+
+With R-16 and R-17 in place the test observes:
+
+- 80 concurrent `GET /api/v1/runs/{id}` reads during `RUNNING`, **every one < 200 ms** (previously
+  8 of them exceeded 200 ms, up to 9.99 s);
+- inner `GetRunState` calls ≈ 8 for 80 reads, i.e. most reads are served from the cache;
+- after `SUCCEEDED`, 25 sequential reads add **zero** inner calls and their median latency stays
+  under 5 ms (the terminal TTL is 30 s).
+
+The 25-read batch is preceded by a 1 s settle so an in-flight terminal `sofa-run-events` delivery
+cannot invalidate the entry mid-batch; this strengthens rather than weakens the evidence, because
+the strict `beforeCalls == afterCalls` equality is kept.

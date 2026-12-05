@@ -143,6 +143,11 @@ is only reachable on the internal callback port, never on the operator-facing pu
   dispatches after shutdown, and report a single `ReportProbeResults` Actor call.
 - **FR-017**: Shutdown MUST run the 5 documented stages in order, bound by a 30 s context, and
   return `errors.Join` of all stage errors.
+- **FR-018**: Relay envelopes MUST never be delivered on the publisher's Actor turn. When
+  `pubsub.in-memory` delivers synchronously, the server MUST hand each `TopicActorBus` /
+  `TopicActorWake` envelope to a serial delivery worker (FIFO), return to the sidecar immediately,
+  fall back to inline delivery only when the bounded queue is full (never drop), and drain the
+  worker before the internal Dapr app stops.
 
 ### Non-Goals
 
@@ -151,6 +156,11 @@ is only reachable on the internal callback port, never on the operator-facing pu
 - No cache coherency protocol across multiple server replicas (the cache is per-process).
 - No `web/` changes, no new frontend behaviour.
 - No change to the HCL contract, `golden` integration, or `sandbox`/`harness` semantics.
+- No production behaviour change for `daemon.Options.MergeReporter`, the `dynamic_worker`
+  `api_key_ref` gap (`internal/actor/config/plan_refs.go`), or `itSandboxEngine`; those are
+  integration-harness defects fixed inside the test file (R-15, R-18, R-20).
+- Emulating `DAPR_GRPC_PORT` / `DAPR_API_TOKEN` is a **test-harness fidelity** concern only: a
+  `daprd`-hosted app always receives them from the sidecar (R-17).
 
 ## Success Criteria
 
@@ -167,3 +177,5 @@ is only reachable on the internal callback port, never on the operator-facing pu
 - **SC-005**: A cancelled dashboard request never cancels another caller's shared fetch and never
   leaves a poisoned cache entry.
 - **SC-006**: `gofmt -l .` prints nothing and `go vet ./...` is clean.
+- **SC-007**: With `pubsub.in-memory`, no relay publish blocks a publisher's Actor turn
+  (`DefaultRelayPublishTimeout` never fires) and no wake envelope is dropped.

@@ -42,12 +42,27 @@ Requires `daprd` (and `scheduler` for the scheduler-backed mode) on `PATH` or in
 which daprd || ls ~/.dapr/bin/daprd
 ```
 
+This workspace host sets `safe.bareRepository = explicit`, so the test's bare fixture repository
+must be accessed with the override inherited by every `git` child process:
+
+```bash
+export GIT_CONFIG_COUNT=1
+export GIT_CONFIG_KEY_0=safe.bareRepository
+export GIT_CONFIG_VALUE_0=all
+```
+
 Then:
 
 ```bash
 go test -tags integration ./internal/server/ \
   -run TestDaprServer_AsyncActorBusStreamingMergeZeroDeadlockAndFastReads \
   -count=1 -timeout 10m -v
+```
+
+Both real-Dapr tests together (one process, singleton-safe):
+
+```bash
+go test -tags integration ./internal/server/ -count=1 -timeout 15m
 ```
 
 What it asserts:

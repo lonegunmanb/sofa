@@ -64,6 +64,37 @@ Public route contract:
 `invalidateRunCache(runID)`: trim; if `s.cfg.Backend` implements `RunCacheInvalidator`, call
 `InvalidateRun`. Otherwise no-op.
 
+## Part C2 — Relay delivery worker (server-owned)
+
+`pubsub.in-memory` delivers an in-memory publish **synchronously** to the subscriber endpoint, so
+invoking the target Actor inside the subscription handler blocks the publishing Actor. `RunActor`
+publishes self-addressed wakes from inside its own turn, which would self-deadlock for
+`protocol.DefaultRelayPublishTimeout` (2 s) and then drop the wake.
+
+Contract:
+
+- `enqueueRelay(handler, ctx, event)` MUST return to the sidecar without waiting for the target
+  Actor; delivery happens on a single serial worker so envelope order is preserved.
+- The worker is started once (`sync.Once`) on first use.
+- Queue capacity is 1024 jobs. A **full** queue falls back to inline delivery: losing an envelope
+  is worse than paying latency under extreme backpressure.
+- `handler == nil` or `event == nil` is a no-op.
+- `stopRelay(ctx)` cancels the worker, drains queued jobs, and waits with a bounded context. It MUST
+  run **before** the internal Dapr service stops, so queued envelopes still reach a live receiver.
+- `Stop` calls `stopRelay(ctx)` on every path, including the "nothing started" early return.
+
+## Part C3 — Integration-harness fidelity
+
+The harness hosts the Actor factories in-process, so it must emulate the two variables the sidecar
+injects into any hosted app:
+
+| Variable | Value | Why |
+| --- | --- | --- |
+| `DAPR_GRPC_PORT` | `mgr.GRPCPort()` | `go-sdk` creates a Dapr client per new Actor container inside the manager's global lock; without it the client blocks 5 s dialing the unused default port `50001` and stalls every concurrent Actor call |
+| `DAPR_API_TOKEN` | `mgr.DaprAPIToken()` | the client captures the token at creation; without it Actor state saves are rejected |
+
+Both are set with `t.Setenv` only when not already present, and never in production code.
+
 ## Part D — 5-stage shutdown
 
 Context: `context.WithTimeout(context.Background(), 30*time.Second)` created on signal

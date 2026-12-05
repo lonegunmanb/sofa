@@ -18,10 +18,10 @@ INT='go test -tags integration ./internal/server/ -run'
 ## Phase 0 — Spec-First artifacts
 
 - [x] **T000** Write `specs/112-server-relay-wiring-and-run-state-cache/spec.md` with 3 user
-      stories, FR-001..FR-017, SC-001..SC-006, and explicit non-goals.
+      stories, FR-001..FR-018, SC-001..SC-007, and explicit non-goals.
 - [x] **T001** Write `plan.md` (file map, CLI→actor and server→cache call graphs, 5-stage shutdown
       table, zero-change boundaries).
-- [x] **T002** Write `research.md` documenting R-1..R-14, including every blueprint/code divergence
+- [x] **T002** Write `research.md` documenting R-1..R-21, including every blueprint/code divergence
       (`NewDaprPublisher`, ctx-less `RelayBus.Shutdown`, `TaskDispatcher.Wait`, `RunClientStub`,
       `ReportProbeResults` via `InvokeActor`, missing `ProbeDispatcher`, no outbox-introspection
       API) with the behaviourally equivalent adaptation.
@@ -183,6 +183,32 @@ INT='go test -tags integration ./internal/server/ -run'
 
 ---
 
+### Harness fidelity (discovered while making the real-Dapr test deterministic)
+
+- [x] **T510** RED: the run stalls in `RUNNING` with `merge.integrate` `IN_FLIGHT` forever and an
+      empty `ErrorMessage`; the harness never reports merge outcomes. GREEN: add `itMergeReporter`
+      (mirrors `daprControlPlaneAdapter.ReportCandidateResult`) and pass it as
+      `daemon.Options.MergeReporter` (R-15).
+- [x] **T511** RED: relay publishes time out at exactly 2 s (`outbox_pub=11 wake_pub=9`,
+      `DeadlineExceeded`) and 8 concurrent reads block for 5 s / 10 s. Diagnose with an in-process
+      goroutine dump: `RunActor.wakeReconcileAsync` self-publishes while `pubsub.in-memory` delivers
+      synchronously under `DefaultRelayPublishTimeout`; and `go-sdk` builds one Dapr client per new
+      Actor container under the manager's global lock, dialing the unused default port with a
+      blocking 5 s timeout. GREEN: `Server.enqueueRelay` serial delivery worker (R-16) and harness
+      emulation of `DAPR_GRPC_PORT`/`DAPR_API_TOKEN` (R-17).
+- [x] **T512** GREEN: `itSandboxEngine.StartNodeContainer` returns a usable
+      `sandboxruntime.NodeContainerHandle` so the pre-existing real-Dapr test reaches its
+      assertions again (R-18).
+- [x] **T513** GREEN: run integration commands with
+      `GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=safe.bareRepository GIT_CONFIG_VALUE_0=all` (R-19).
+- [x] **T514** GREEN: fixture uses an inline `api_key`; the `dynamic_worker` `api_key_ref` gap in
+      `internal/actor/config/plan_refs.go` is out of boundary and recorded for follow-up (R-20).
+- [x] **T515** GREEN: measured evidence — 80 live reads, **0** above 200 ms, ≈8 inner
+      `GetRunState` calls, 25 post-terminal reads add **0** inner calls, median < 5 ms (R-21).
+- [x] **T516** Remove every temporary diagnostic (goroutine-dump helper, `DIAG` logs, merge-state
+      probe, `countingBackend.slowLog`) without weakening any assertion; no `web/`, actor-package,
+      or dependency change.
+
 ## Phase 6 — Final verification
 
 - [x] **T600** `gofmt -l .` prints nothing.
@@ -214,4 +240,6 @@ INT='go test -tags integration ./internal/server/ -run'
 | `go build ./...` | success |
 | `go test ./... -count=1` | PASS (all packages) |
 | `go test -race ./internal/server/ -run 'TestCachingBackend|TestServer_RunEventPubSub|TestServer_GetNodeAndArtifactRetry|TestServer_StopPublic|TestServer_PublicPubSub' -count=1` | PASS, no races |
-| `go test -tags integration ./internal/server/ -run TestDaprServer_AsyncActorBusStreamingMergeZeroDeadlockAndFastReads -count=1 -timeout 10m` | PASS (`ok ... 42.1s`, cached median < 5 ms, run `SUCCEEDED`) |
+| `go test -tags integration ./internal/server/ -run TestDaprServer_AsyncActorBusStreamingMergeZeroDeadlockAndFastReads -count=1 -timeout 10m` | PASS `ok github.com/lonegunmanb/sofa/internal/server 7.055s`, repeat `4.110s`; log line `live reads while RUNNING: 80, inner GetRunState calls: 8`, 0 reads ≥ 200 ms |
+| `go test -tags integration ./internal/server/ -run TestServer_RealDaprEndToEndPreflightWSRunPreviewAndDelete -count=1 -timeout 10m` | PASS `ok ... 25.799s` (pre-existing suite still green) |
+| `go test -tags integration ./internal/server/ -count=1 -timeout 15m` (both tests, one process) | PASS `ok ... 38.963s` |

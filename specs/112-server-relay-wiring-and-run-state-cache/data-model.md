@@ -128,3 +128,30 @@ target (bounded 30 s context) and reports one `registry.ReportProbeResultsReq` w
 All three `Dispatch*` methods pass through unchanged when open and are dropped when closed.
 `Shutdown(ctx)` fences, waits for admitted dispatches on a watchdog goroutine, then calls
 `inner.Wait()`; the wait is bounded by `ctx`.
+
+## `relayJob` (server-owned delivery unit)
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `ctx` | `context.Context` | the subscription request context, detached from the sidecar request lifetime by the worker |
+| `event` | `*common.TopicEvent` | one `TopicActorBus` / `TopicActorWake` envelope |
+| `handler` | `func(context.Context, *common.TopicEvent) (bool, error)` | `HandleOutboxEvent` or `HandleWakeEvent` |
+
+`Server` gains `relayOnce sync.Once`, `relayMu sync.Mutex`, `relayCancel context.CancelFunc`,
+`relayWG sync.WaitGroup`, and `relayQueue chan relayJob` (capacity
+`relayDispatchQueueCapacity = 1024`). Invariants: single worker preserves envelope order; a full
+queue falls back to inline delivery (never drop); `stopRelay(ctx)` fences new jobs, drains the queue,
+and waits with a bounded context before the internal Dapr app stops.
+
+## Test seams (integration harness only, not production API)
+
+| Type | Role |
+| --- | --- |
+| `countingBackend` | decorates `server.NewDaprBackend` and counts `GetRunState` calls, proving a read was served by the cache |
+| `recordingRelayBus` | wraps `relay.NewDaprRelayBus`, counts outbox/wake publishes and receipts, records settle/classification errors |
+| `itMergeReporter` | mirrors `cli.daprControlPlaneAdapter.ReportCandidateResult`; satisfies `daemon.Options.MergeReporter` so merge outcomes reach the `MergeActor` |
+| `itDrainableDispatcher` / `itProbeDispatcher` | joinable stand-ins for the CLI adapters so shutdown can be asserted within budget |
+| `itSandboxEngine` | fake sandbox engine whose `StartNodeContainer` returns `sandboxruntime.NodeContainerHandle{ContainerName: spec.ContainerName}` |
+
+Harness environment: `DAPR_GRPC_PORT` and `DAPR_API_TOKEN` are set from the started manager
+(`t.Setenv`, only when unset) to emulate the variables a `daprd`-hosted app always receives.

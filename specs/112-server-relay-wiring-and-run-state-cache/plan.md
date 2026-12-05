@@ -78,6 +78,25 @@ Dapr PubSub "sofa-run-events"  -> internal POST /pubsub/sofa-run-events
 Dapr PubSub "sofa-events" (daemon tool logs) -> hub only, never invalidates
 ```
 
+## Relay Delivery Off the Publisher's Turn
+
+```
+daprd (pubsub.in-memory, synchronous)
+  └─ POST /pubsub/sofa-actor-wake  ──► registerPubSubHandlers
+        └─ Server.enqueueRelay(HandleWakeEvent, ctx, event)   [returns immediately]
+              └─ relayQueue (cap 1024, FIFO; inline fallback when full)
+                    └─ single serial worker ──► DaprRelayBus.HandleWakeEvent
+                          └─ ActorInvoker.InvokeActor(target Actor)
+```
+
+Why: `RunActor.wakeReconcileAsync` publishes a self-addressed wake from inside its own turn. With
+synchronous in-memory delivery the sidecar's subscription call would invoke the same Actor and wait
+for the turn that is waiting for the publish — a self-deadlock bounded by
+`protocol.DefaultRelayPublishTimeout` (2 s) that then drops the wake.
+
+`stopRelay(ctx)` is invoked by `Stop` (all paths) **before** the internal Dapr app stops, so the
+queue always drains into a live receiver.
+
 ## 5-Stage Shutdown Sequence
 
 Triggered by `signal.NotifyContext` cancellation, wrapped in
