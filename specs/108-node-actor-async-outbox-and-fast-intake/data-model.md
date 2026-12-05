@@ -5,6 +5,10 @@ not already persisted: the outbox remains `persistedNodeState.PendingEventAcks`.
 
 ## `Options.RelayPublisher`
 
+> Implementation note: `Options` is declared in `internal/actor/node/actor.go` (not `types.go` as
+> the stage-7 blueprint states), so `RelayPublisher` is added there. `types.go` only receives the
+> new exported helpers below.
+
 ```go
 // Options (extended)
 type Options struct {

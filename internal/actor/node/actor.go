@@ -280,7 +280,14 @@ func (a *NodeActor) unregisterEventAckReminder(ctx context.Context) {
 	_ = remSched.UnregisterSlotRetryReminder(stepCtx, ActorType, actorID, DefaultEventAckReminderName)
 }
 
+// deliverPendingNodeEvents hands the outbox head to the transport. With a relay publisher the
+// publish is a non-blocking hand-off; without one it keeps the legacy synchronous delivery and the
+// Dapr reminder-only path untouched.
 func (a *NodeActor) deliverPendingNodeEvents(ctx context.Context) {
+	if a.relayPublisher != nil {
+		a.publishPendingNodeEventsAsync(ctx)
+		return
+	}
 	if a.clientProvider != nil {
 		a.mu.Lock()
 		state, err := a.loadStateLocked(ctx)
@@ -292,6 +299,51 @@ func (a *NodeActor) deliverPendingNodeEvents(ctx context.Context) {
 		return
 	}
 	a.flushPendingNodeEventAcks(ctx)
+}
+
+// publishPendingNodeEventsAsync republishes the current outbox head exactly once and returns
+// immediately. The ack-driven AckOutbox relay advances the head, so a single worker turn can never
+// spin through the whole outbox.
+func (a *NodeActor) publishPendingNodeEventsAsync(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pub := a.relayPublisher
+	if pub == nil {
+		return
+	}
+
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil || len(state.PendingEventAcks) == 0 {
+		a.mu.Unlock()
+		a.unregisterEventAckReminder(ctx)
+		return
+	}
+	head := cloneNodeEventNotification(state.PendingEventAcks[0])
+	a.mu.Unlock()
+
+	a.ensureEventAckReminder(ctx, protocol.DefaultOutboxRetryPeriod)
+
+	payload, marshalErr := json.Marshal(head)
+	if marshalErr != nil {
+		return
+	}
+	senderID := a.effectiveActorID()
+	if senderID == "" {
+		senderID, _ = EncodeNodeActorID(head.RunID, head.NodeAddr)
+	}
+	_ = pub.PublishOutbox(ctx, protocol.OutboxEnvelope{
+		MessageID:       NodeOutboxMessageID(head),
+		Boundary:        protocol.BoundaryNodeToRun,
+		SenderActorType: ActorType,
+		SenderActorID:   senderID,
+		TargetActorType: "RunActor",
+		TargetActorID:   head.RunID,
+		TargetMethod:    "OnNodeEvent",
+		Payload:         payload,
+		CreatedAt:       head.OccurredAt,
+	})
 }
 
 func (a *NodeActor) flushPendingNodeEventAcks(ctx context.Context) {
@@ -344,6 +396,109 @@ func (a *NodeActor) flushPendingNodeEventAcks(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// AckOutbox settles one delivered OutboxEnvelope on this actor and relays the next head, so the
+// outbox advances only under the sender's own turn lock and never busy-loops the transport.
+func (a *NodeActor) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) (*protocol.AckOutboxResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return nil, errors.New("node: ack outbox request is nil")
+	}
+
+	directive := protocol.LookupOutboxTransition(protocol.BoundaryNodeToRun, protocol.OutboxPendingAck, req.Verdict)
+
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	if !directive.ClearOutboxItem {
+		// A retryable verdict keeps the row exactly where it is: the reminder owns the retry cadence.
+		empty := len(state.PendingEventAcks) == 0
+		a.mu.Unlock()
+		return &protocol.AckOutboxResp{Cleared: false, Empty: empty}, nil
+	}
+	changed := removePendingEventAckByID(&state, strings.TrimSpace(req.MessageID))
+	if changed {
+		if err := a.saveStateLocked(ctx, state); err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+	}
+	empty := len(state.PendingEventAcks) == 0
+	a.mu.Unlock()
+
+	if empty {
+		if directive.UnregisterTimer {
+			a.unregisterEventAckReminder(ctx)
+		}
+	} else if changed {
+		a.publishPendingNodeEventsAsync(ctx)
+	}
+	return &protocol.AckOutboxResp{Cleared: changed, Empty: empty}, nil
+}
+
+// TryDispatch is the asynchronous wake target for a QUEUED_SLOT epoch: it dispatches only when the
+// node is still eligible, so a coalesced or late wake can never resurrect a paused/finished node.
+func (a *NodeActor) TryDispatch(ctx context.Context, _ *TryDispatchReq) (*TryDispatchResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	eligible := state.Status == StatusQueuedSlot && !state.ManualPaused && state.Dispatch != nil
+	targetEpoch := state.CurrentEpoch
+	a.mu.Unlock()
+	if !eligible {
+		return &TryDispatchResp{Dispatched: false}, nil
+	}
+
+	if _, dispErr := a.dispatchCurrentEpoch(ctx, targetEpoch, true); dispErr != nil {
+		return &TryDispatchResp{Dispatched: true}, dispErr
+	}
+	return &TryDispatchResp{Dispatched: true}, nil
+}
+
+// wakeTryDispatchAsync schedules the QUEUED_SLOT retry reminder and publishes at most one dispatch
+// wake after the caller has released its own turn lock. It never dispatches inline.
+func (a *NodeActor) wakeTryDispatchAsync(ctx context.Context, reason string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	actorID := a.effectiveActorID()
+
+	if remSched := a.reminderScheduler; remSched != nil && actorID != "" {
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		_ = remSched.RegisterSlotRetryReminder(
+			stepCtx,
+			ActorType,
+			actorID,
+			a.reminderName,
+			a.slotRetryInterval,
+			a.slotRetryInterval,
+		)
+		cancel()
+	}
+
+	pub := a.relayPublisher
+	if pub == nil || actorID == "" {
+		return
+	}
+	_ = pub.PublishWake(ctx, protocol.WakeEnvelope{
+		TargetActorType: ActorType,
+		TargetActorID:   actorID,
+		TargetMethod:    "TryDispatch",
+		Reason:          reason,
+	})
 }
 
 // Type implements actor.ServerContext.
@@ -426,6 +581,17 @@ func (a *NodeActor) StartOrResume(ctx context.Context, req *StartOrResumeReq) (*
 	}
 	a.mu.Unlock()
 
+	if a.relayPublisher != nil {
+		// Async mode: hand the dispatch to a wake so the caller returns without claiming a slot.
+		a.deliverPendingNodeEvents(ctx)
+		a.wakeTryDispatchAsync(ctx, "start_or_resume")
+		return &StartOrResumeResp{
+			Accepted: true,
+			Epoch:    targetEpoch,
+			Status:   StatusQueuedSlot,
+		}, nil
+	}
+
 	return a.dispatchCurrentEpoch(ctx, targetEpoch, false)
 }
 
@@ -433,6 +599,11 @@ func (a *NodeActor) StartOrResume(ctx context.Context, req *StartOrResumeReq) (*
 func (a *NodeActor) ReminderCall(reminderName string, _ []byte, _ string, _ string) {
 	ctx := context.Background()
 	if reminderName == DefaultEventAckReminderName {
+		if a.relayPublisher != nil {
+			// Async mode republishes the head and lets the acknowledgement advance the outbox.
+			a.publishPendingNodeEventsAsync(ctx)
+			return
+		}
 		a.flushPendingNodeEventAcks(ctx)
 		return
 	}
@@ -520,6 +691,17 @@ func (a *NodeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDea
 	a.mu.Unlock()
 
 	a.deliverPendingNodeEvents(ctx)
+
+	if a.relayPublisher != nil {
+		// The registry outbox settles on this single response, so the requeue must never surface a
+		// dispatch error here: the wake and its slot-retry reminder own the retry.
+		a.wakeTryDispatchAsync(ctx, "worker_dead")
+		return &OnWorkerDeadResp{
+			Handled: true,
+			Epoch:   newEpoch,
+			Status:  StatusQueuedSlot,
+		}, nil
+	}
 
 	dispResp, dispErr := a.dispatchCurrentEpoch(ctx, newEpoch, true)
 	if dispErr != nil {
@@ -1442,6 +1624,17 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 
 	a.deliverPendingNodeEvents(ctx)
 
+	if a.relayPublisher != nil {
+		a.wakeTryDispatchAsync(ctx, "submit_decision")
+		return &SubmitDecisionResp{
+			Accepted:    true,
+			Card:        &answeredCard,
+			Epoch:       newEpoch,
+			Status:      StatusQueuedSlot,
+			AutoResumed: true,
+		}, nil
+	}
+
 	dispResp, dispErr := a.dispatchCurrentEpoch(ctx, newEpoch, true)
 	if dispErr != nil {
 		return &SubmitDecisionResp{
@@ -1950,6 +2143,10 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 
 	if wake {
 		a.deliverPendingNodeEvents(ctx)
+		if a.relayPublisher != nil {
+			a.wakeTryDispatchAsync(ctx, "interjection_wake")
+			return resp, nil
+		}
 		// Dispatch is best effort: the QUEUED_SLOT retry reminder re-drives it, and returning an
 		// error here would make the caller retry a message that is already persisted.
 		_, _ = a.dispatchCurrentEpoch(ctx, newEpoch, true)

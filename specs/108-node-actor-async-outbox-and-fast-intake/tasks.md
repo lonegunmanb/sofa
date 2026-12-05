@@ -19,82 +19,149 @@
   `internal/actor/node/{types.go,actor.go,node_test.go}`; record the current
   `upsertPendingEventAck` / `prunePendingIntermediateEventsBelowEpoch` / `removePendingEventAck`
   semantics and the four wake-path call sites
-- [x] T003 Author `spec.md`, `plan.md`, `research.md`, `data-model.md`, `contracts/node-async-outbox.md`,
-  `quickstart.md`, `tasks.md`
+- [x] T003 Author `spec.md`, `plan.md`, `research.md`, `data-model.md`,
+  `contracts/node-async-outbox.md`, `quickstart.md`, `tasks.md`
 - [x] T004 Record the green baseline:
   `go test ./internal/protocol/... ./internal/actor/relay/... ./internal/actor/merge/... ./internal/actor/node/... -count=1`
 
-## Phase 2: `TrapAnswer` preservation (US1)
+## Phase 2: Additive API scaffolding (no behaviour change)
+
+Scaffolding lands first so the later RED tests fail on *behaviour* rather than on missing
+identifiers. It is purely additive and cannot change any existing path.
+
+- [x] T005 Add `NodeOutboxMessageID`, `TryDispatchReq`, `TryDispatchResp` to `types.go`
+- [x] T006 Add `Options.RelayPublisher relay.Publisher` (documented as the single async switch),
+  the `NodeActor.relayPublisher` field, and the constructor assignment in `actor.go`
+- [x] T007 Re-run the baseline suites and confirm still green
+
+## Phase 3: `TrapAnswer` preservation (US1)
 
 ### Tests
 
-- [x] T005 [US1] Append `TestNodeActor_TrapAnswerNotDroppedWhenPriorSucceededStillPendingInOutbox`
-  to `node_test.go`: leave `(Epoch=1, SUCCEEDED)` unacked, answer two same-epoch `trap "human"`
-  cards, assert `[SUCCEEDED, TrapAnswer#1, TrapAnswer#2]` with distinct `CardID`s and FIFO
-  acknowledgement
-- [x] T006 [US1] Run the new test and record the observed RED failure
+- [x] T008 [US1] Append `blockEventDelivery` (deterministic "RunActor is retryable" hook) and
+  `TestNodeActor_TrapAnswerPreservedBehindUnackedSucceededInDirectMode` to `node_test.go`: leave
+  `(Epoch=1, SUCCEEDED)` unacked, answer two same-epoch `trap "human"` cards, assert
+  `[SUCCEEDED, TrapAnswer#1, TrapAnswer#2]` with distinct `CardID`s and FIFO acknowledgement
+- [x] T009 [US1] Run the new test and record the observed RED failure (see RED evidence R1)
 
 ### Implementation
 
-- [x] T007 [US1] Rewrite `upsertPendingEventAck` with a dedicated `TrapAnswer` branch keyed by
+- [x] T010 [US1] Rewrite `upsertPendingEventAck` with a dedicated `TrapAnswer` branch keyed by
   `(Epoch, TrapAnswer.CardID)` and a trap-preserving plain-status branch
-- [x] T008 [US1] Rewrite `prunePendingIntermediateEventsBelowEpoch` to keep every `TrapAnswer` entry
-- [x] T009 [US1] Add `removePendingEventAckByID` and route `flushPendingNodeEventAcks` through it
-- [x] T010 [US1] Re-run the Phase 2 test and confirm green
+- [x] T011 [US1] Rewrite `prunePendingIntermediateEventsBelowEpoch` to keep every `TrapAnswer` entry
+- [x] T012 [US1] Add `removePendingEventAckByID`, route `flushPendingNodeEventAcks` through it, and
+  delete the now-dead `removePendingEventAck` (grep-confirmed: no remaining callers)
+- [x] T013 [US1] Re-run the Phase 3 test and confirm green
 
-## Phase 3: Head-of-line async outbox and `AckOutbox` (US2)
+## Phase 4: Head-of-line async outbox and `AckOutbox` (US2)
 
 ### Tests
 
-- [x] T011 [US2] Append the relay-mode rig helper (injects
-  `relay.NewInMemoryBus(relay.NewTurnLockedInvoker(invoker))` and a recording publisher) plus
+- [x] T014 [US2] Append the relay-mode rig (`recordingRelayPublisher`,
+  `rig.newRelayModeActor`, `relayNodeInvoker`, `waitBusIdle`, `outboxIDsOf`, `indexOfString`,
+  `raiseAndAnswerTrap`, `readLiveNodeState`) plus
   `TestNodeActor_AsyncOutboxHeadOfLineRelayAndExactMessageID`
-- [x] T012 [US2] Run the new test and record the observed RED failure
+- [x] T015 [US2] Run the new test and record the observed RED failure (see RED evidence R2)
 
 ### Implementation
 
-- [x] T013 [US2] Add `Options.RelayPublisher`, the `relayPublisher` field, `NodeOutboxMessageID`,
-  `TryDispatchReq`, `TryDispatchResp` in `types.go`
-- [x] T014 [US2] Add `publishPendingNodeEventsAsync` and branch `deliverPendingNodeEvents` /
-  `ReminderCall(DefaultEventAckReminderName)` on `relayPublisher != nil`
-- [x] T015 [US2] Add `AckOutbox` (verdict table, exact-ID removal, empty-timer unregister, next-head
+- [x] T016 [US2] Add `publishPendingNodeEventsAsync` (clone head → `ensureEventAckReminder` →
+  `OutboxEnvelope` → `PublishOutbox`, unregister the reminder when the outbox drains) and branch
+  `deliverPendingNodeEvents` / `ReminderCall(DefaultEventAckReminderName)` on `relayPublisher != nil`
+- [x] T017 [US2] Add `AckOutbox` (verdict table, exact-ID removal, empty-timer unregister, next-head
   relay)
-- [x] T016 [US2] Re-run the Phase 3 test and confirm green
+- [x] T018 [US2] Re-run the Phase 4 test and confirm green
 
-## Phase 4: Four wake paths + `TryDispatch` (US3)
+## Phase 5: Four wake paths + `TryDispatch` (US3)
 
 ### Tests
 
-- [x] T017 [US3] Append `TestNodeActor_AllFourWakePathsReturnImmediatelyUnderSlowDispatcher` with a
-  300 ms-blocking `StartNode` and per-call `time.Since` latency assertions
-- [x] T018 [US3] Run the new test and record the observed RED failure
+- [x] T019 [US3] Append `slowWorkerDispatcher` and
+  `TestNodeActor_AllFourWakePathsReturnImmediatelyUnderSlowDispatcher` with a 300 ms-blocking
+  `StartNode` and per-call `time.Since` latency assertions
+- [x] T020 [US3] Run the new test and record the observed RED failure (see RED evidence R3)
 
 ### Implementation
 
-- [x] T019 [US3] Add `wakeTryDispatchAsync` and `TryDispatch`
-- [x] T020 [US3] Switch `StartOrResume`, `OnWorkerDead`, `SubmitDecision` and `EnqueueInterjection`
-  to the async wake branch when `relayPublisher != nil`
-- [x] T021 [US3] Re-run the Phase 4 test and confirm green
+- [x] T021 [US3] Add `wakeTryDispatchAsync` (slot-retry reminder + `PublishWake`) and `TryDispatch`
+  (precondition `StatusQueuedSlot && !ManualPaused && Dispatch != nil`)
+- [x] T022 [US3] Switch `StartOrResume`, `OnWorkerDead`, `SubmitDecision` (resume branch) and
+  `EnqueueInterjection` (wake branch) to the async wake branch when `relayPublisher != nil`
+- [x] T023 [US3] Re-run the Phase 5 test and confirm green
 
-## Phase 5: Regression and gates (US4)
+## Phase 6: Regression and gates (US4)
 
-- [x] T022 [US4] Run `go test ./internal/actor/node/... -count=1 -run 'TestNodeActor'` and confirm
-  every pre-existing test (including the Dapr-mode and outbox guards) passes unmodified
-- [x] T023 [US4] Run `gofmt -l .`, `go vet ./...`, `go test ./internal/actor/node/... -count=1`,
+- [x] T024 [US4] Run `go test ./internal/actor/node/... -count=1 -run 'TestNodeActor'` and confirm
+  every pre-existing test (including `TestNodeActor_DaprModePersistsAndSchedulesAckRelayWithoutCallingRunActor`
+  and the outbox guards) passes unmodified
+- [x] T025 [US4] Run `gofmt -l .`, `go vet ./...`, `go test ./internal/actor/node/... -count=1`,
   `go test ./... -count=1`
-- [x] T024 Confirm `git status --porcelain` lists only the whitelist paths
-- [x] T025 Record the RED evidence and the final gate outputs in this file and in the slice summary
+- [x] T026 Confirm `git status --porcelain` lists only the whitelist paths
+- [x] T027 Record the RED evidence and the final gate outputs in this file and in the slice summary
 
 ## RED evidence (observed, not assumed)
 
-- **T006** — `TestNodeActor_TrapAnswerNotDroppedWhenPriorSucceededStillPendingInOutbox`:
-  `PendingEventAcks` had length 1 (`[SUCCEEDED]`) instead of 3: both trap answers were dropped by the
-  legacy intermediate-status branch because the same epoch already held a terminal `SUCCEEDED`, and
-  the two `trap "human"` notifications also controlled no state change (`Status` stayed `Succeeded`
-  before the trap was raised, so the second `SubmitDecision` was rejected as "no pending card" —
-  see notes below).
-- **T012** — `TestNodeActor_AsyncOutboxHeadOfLineRelayAndExactMessageID`: the test did not compile
-  before the implementation (`node.Options{RelayPublisher: ...}` / `node.NodeOutboxMessageID` /
-  `NodeActor.AckOutbox` did not exist), which is the expected compile-level RED for a new public API.
-- **T018** — `TestNodeActor_AllFourWakePathsReturnImmediatelyUnderSlowDispatcher`: same compile-level
-  RED (`node.TryDispatchReq`, `(*NodeActor).TryDispatch` missing) before Phase 4.
+### R1 — `T008` / `TestNodeActor_TrapAnswerPreservedBehindUnackedSucceededInDirectMode`
+
+Legacy (relay-less) mode, every `RunActor.OnNodeEvent` delivery retryable via `blockEventDelivery`:
+
+```
+Error: "[{run-node-trap-direct worker.trap.direct 1 SUCCEEDED ...}]" should have 3 item(s), but has 1
+```
+
+`PendingEventAcks` held only the unacked `SUCCEEDED` row: both `trap "human"` notifications were
+dropped. Root cause confirmed by reading the code — trap notifications are published with
+`Status = state.Status` (`RUNNING`) on the same epoch, so the legacy `(Epoch, Status)` merge rules
+treated them as intermediate status events superseded by the pending terminal `SUCCEEDED`, and the
+two answers then collapsed onto each other. This is P0-2.
+
+### R2 — `T015` / `TestNodeActor_AsyncOutboxHeadOfLineRelayAndExactMessageID`
+
+Compile-level RED, as expected for a brand-new public surface: the package failed to build with
+`actor.TryDispatch undefined` (the test also needed `NodeOutboxMessageID` and the relay rig, which
+did not exist yet). The test could not run at all until `AckOutbox` / `TryDispatch` / the relay rig
+existed, so the behavioural assertions were unverifiable before Phase 4.
+
+### R3 — `T020` / `TestNodeActor_AllFourWakePathsReturnImmediatelyUnderSlowDispatcher`
+
+Same compile-level RED (`node.TryDispatchReq`, `(*NodeActor).TryDispatch` missing) before Phase 5.
+
+### R3b — wrong assertion in the test itself, caught by the first green run
+
+The first green run of `TestNodeActor_AllFourWakePathsReturnImmediatelyUnderSlowDispatcher` did not
+compile: `EnqueueInterjectionResp.Status` is an `InterjectionStatus` (`PENDING`), not a
+`NodeStatus`, so it can never be compared against `StatusQueuedSlot`. The assertion was replaced
+with `assert.Greater(t, intResp.Epoch, uint64(0))` — the queued-slot outcome is already proven by
+the subsequent `TryDispatch` advancing the node to `StatusRunning`. No production code changed for
+this fix.
+
+## Verification gates (observed)
+
+```
+$ gofmt -l .
+# (no output)
+
+$ go vet ./...
+# (no output)
+
+$ go test ./internal/actor/node/... -count=1
+ok  	github.com/lonegunmanb/sofa/internal/actor/node	1.245s
+
+$ go test ./... -count=1
+ok  	github.com/lonegunmanb/sofa/internal/protocol	0.085s
+ok  	github.com/lonegunmanb/sofa/internal/server	1.361s
+ok  	github.com/lonegunmanb/sofa/internal/worker/runner	1.856s
+... (all packages ok, exit 0)
+
+$ go test ./internal/actor/node/... -count=1 -race -run 'TestNodeActor_TrapAnswer|TestNodeActor_AsyncOutbox|TestNodeActor_AllFourWakePaths|TestNodeActor_Outbox|TestNodeActor_DaprMode'
+ok  	github.com/lonegunmanb/sofa/internal/actor/node	2.302s
+```
+
+## Notes / deviations from the blueprint
+
+- `Options` is declared in `actor.go` (not `types.go` as the blueprint states), so
+  `Options.RelayPublisher` was added there; `types.go` only received the new exported helpers.
+- `NodeActorID` does not exist in the codebase; the envelope sender identity falls back to
+  `EncodeNodeActorID(head.RunID, head.NodeAddr)`.
+- `NodeActor → RunActor.RegisterManagedBranch` decoupling is explicitly **out of scope** (slice
+  `108b`); no upward RPC was added or removed here.

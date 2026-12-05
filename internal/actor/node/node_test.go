@@ -24,6 +24,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
@@ -4217,4 +4218,520 @@ func TestNodeActor_TrapAnswerPreservedBehindUnackedSucceededInDirectMode(t *test
 	require.NotNil(t, tail[2].TrapAnswer)
 	assert.Equal(t, "card-trap-a", tail[1].TrapAnswer.CardID)
 	assert.Equal(t, "card-trap-b", tail[2].TrapAnswer.CardID)
+}
+
+// recordingRelayPublisher records every publish without delivering it, so a test can prove the
+// head-of-line outbox discipline while the pending rows stay exactly where they were.
+type recordingRelayPublisher struct {
+	mu     sync.Mutex
+	outbox []protocol.OutboxEnvelope
+	wakes  []protocol.WakeEnvelope
+	pubErr error
+}
+
+func (p *recordingRelayPublisher) PublishOutbox(_ context.Context, env protocol.OutboxEnvelope) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pubErr != nil {
+		return p.pubErr
+	}
+	p.outbox = append(p.outbox, env)
+	return nil
+}
+
+func (p *recordingRelayPublisher) PublishWake(_ context.Context, wake protocol.WakeEnvelope) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pubErr != nil {
+		return p.pubErr
+	}
+	p.wakes = append(p.wakes, wake)
+	return nil
+}
+
+func (p *recordingRelayPublisher) outboxIDs() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ids := make([]string, 0, len(p.outbox))
+	for _, env := range p.outbox {
+		ids = append(ids, env.MessageID)
+	}
+	return ids
+}
+
+func (p *recordingRelayPublisher) lastOutboxID() string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.outbox) == 0 {
+		return ""
+	}
+	return p.outbox[len(p.outbox)-1].MessageID
+}
+
+func (p *recordingRelayPublisher) wakeMethods() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	methods := make([]string, 0, len(p.wakes))
+	for _, wake := range p.wakes {
+		methods = append(methods, wake.TargetMethod)
+	}
+	return methods
+}
+
+// newRelayModeActor builds a NodeActor wired to an async relay publisher, which is the only switch
+// that enables the slice-108 outbox and fast-intake behaviour.
+func (r *testRig) newRelayModeActor(pub relay.Publisher) *node.NodeActor {
+	a := node.NewNodeActor(node.Options{
+		ConfigResolver:    r.cfg,
+		SlotManager:       r.slots,
+		WorkerDispatcher:  r.workers,
+		RunNotifier:       r.runNotify,
+		ReminderScheduler: r.reminders,
+		SlotRetryInterval: 50 * time.Millisecond,
+		BlobStore:         r.store,
+		RelayPublisher:    pub,
+	})
+	a.SetID(r.actorID)
+	a.SetStateManager(r.sm)
+	return a
+}
+
+// outboxIDsOf returns the deterministic outbox identities of the committed rows, in FIFO order.
+func outboxIDsOf(state committedNodeState) []string {
+	ids := make([]string, 0, len(state.PendingEventAcks))
+	for _, ev := range state.PendingEventAcks {
+		ids = append(ids, node.NodeOutboxMessageID(ev))
+	}
+	return ids
+}
+
+func indexOfString(values []string, want string) int {
+	for i, value := range values {
+		if value == want {
+			return i
+		}
+	}
+	return -1
+}
+
+// raiseAndAnswerTrap raises one `trap "human"` card and answers it, which is the exact 060c/081a
+// operator flow that must never lose an answer.
+func raiseAndAnswerTrap(t *testing.T, actor *node.NodeActor, runID, nodeAddr, cardID string) {
+	t.Helper()
+	ctx := context.Background()
+	raiseResp, err := actor.RaiseTrapDecision(ctx, &node.RaiseTrapDecisionReq{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		CardID:      cardID,
+		Prompt:      "release " + cardID,
+		TrapType:    "human",
+		TrapName:    "release_gate",
+		TrapOptions: []node.TrapOption{{ID: "approve", Label: "Approve"}},
+	})
+	require.NoError(t, err)
+	require.True(t, raiseResp.Accepted)
+
+	decResp, err := actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID:         cardID,
+		SelectedOption: "approve",
+		AnswerText:     "approved " + cardID,
+	})
+	require.NoError(t, err)
+	require.True(t, decResp.Accepted)
+}
+
+func TestNodeActor_TrapAnswerNotDroppedWhenPriorSucceededStillPendingInOutbox(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-node-trap-outbox"
+	nodeAddr := "worker.trap.outbox"
+	rig := newTestRig(t, runID, nodeAddr)
+	pub := &recordingRelayPublisher{}
+	actor := rig.newRelayModeActor(pub)
+
+	startResp, err := actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted)
+	require.Equal(t, node.StatusQueuedSlot, startResp.Status,
+		"the async path must park in QUEUED_SLOT and wake TryDispatch instead of dispatching inline")
+
+	dispResp, err := actor.TryDispatch(ctx, &node.TryDispatchReq{})
+	require.NoError(t, err)
+	require.True(t, dispResp.Dispatched)
+
+	live, err := actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Equal(t, node.StatusRunning, live.Status)
+	epoch := live.CurrentEpoch
+	runningID := node.NodeOutboxMessageID(node.NodeEventNotification{
+		RunID: runID, NodeAddr: nodeAddr, Epoch: epoch, Status: node.StatusRunning,
+	})
+	require.Equal(t, []string{runningID}, pub.outboxIDs(),
+		"the RUNNING event must be the one and only outbox head and it stays unacked")
+
+	outResp, err := actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID:    runID,
+		NodeAddr: nodeAddr,
+		Epoch:    epoch,
+		LeaseID:  live.LeaseID,
+		Outcome:  runner.NodeOutcome{Status: runner.StatusSucceeded},
+	})
+	require.NoError(t, err)
+	require.True(t, outResp.Accepted)
+
+	committed := readCommittedNodeState(t, rig)
+	require.Len(t, committed.PendingEventAcks, 1)
+	require.Equal(t, node.StatusSucceeded, committed.PendingEventAcks[0].Status)
+	succeededID := node.NodeOutboxMessageID(committed.PendingEventAcks[0])
+	assert.NotEqual(t, runningID, succeededID, "the terminal event must publish under its own MessageID")
+
+	raiseAndAnswerTrap(t, actor, runID, nodeAddr, "card-trap-1")
+	raiseAndAnswerTrap(t, actor, runID, nodeAddr, "card-trap-2")
+
+	committed = readCommittedNodeState(t, rig)
+	require.Len(t, committed.PendingEventAcks, 3,
+		"zero trap answers may be dropped, overwritten, or pruned while SUCCEEDED is unacked")
+	assert.Equal(t, node.StatusSucceeded, committed.PendingEventAcks[0].Status)
+	require.NotNil(t, committed.PendingEventAcks[1].TrapAnswer)
+	require.NotNil(t, committed.PendingEventAcks[2].TrapAnswer)
+	assert.Equal(t, "card-trap-1", committed.PendingEventAcks[1].TrapAnswer.CardID)
+	assert.Equal(t, "card-trap-2", committed.PendingEventAcks[2].TrapAnswer.CardID)
+
+	ids := outboxIDsOf(committed)
+	assert.Len(t, map[string]struct{}{ids[0]: {}, ids[1]: {}, ids[2]: {}}, 3,
+		"every row must own a distinct deterministic MessageID")
+	assert.Equal(t, succeededID, ids[0])
+	assert.Contains(t, ids[1], "|TRAP|card-trap-1")
+	assert.Contains(t, ids[2], "|TRAP|card-trap-2")
+
+	for _, id := range pub.outboxIDs() {
+		assert.NotContains(t, id, "|TRAP|", "a trap answer must never jump the unacked outbox head")
+	}
+	assert.Empty(t, rig.runNotify.events, "async mode must never call RunActor inline")
+
+	// Clearing the head relays the next head, strictly in FIFO order.
+	ackResp, err := actor.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: ids[0], Verdict: protocol.AckAccepted})
+	require.NoError(t, err)
+	assert.True(t, ackResp.Cleared)
+	assert.False(t, ackResp.Empty)
+	assert.Equal(t, ids[1], pub.lastOutboxID(), "clearing the head must relay trap answer #1 next")
+
+	// A duplicate acknowledgement of the cleared head must never remove a trap answer.
+	dupResp, err := actor.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: ids[0], Verdict: protocol.AckAccepted})
+	require.NoError(t, err)
+	assert.False(t, dupResp.Cleared)
+	assert.False(t, dupResp.Empty)
+	committed = readCommittedNodeState(t, rig)
+	require.Len(t, committed.PendingEventAcks, 2, "a duplicate ack may never remove another row")
+
+	ackResp, err = actor.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: ids[1], Verdict: protocol.AckAccepted})
+	require.NoError(t, err)
+	assert.True(t, ackResp.Cleared)
+	assert.False(t, ackResp.Empty)
+	assert.Equal(t, ids[2], pub.lastOutboxID(), "clearing trap answer #1 must relay trap answer #2")
+
+	finalResp, err := actor.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: ids[2], Verdict: protocol.AckAccepted})
+	require.NoError(t, err)
+	assert.True(t, finalResp.Cleared)
+	assert.True(t, finalResp.Empty)
+	assert.GreaterOrEqual(t, rig.reminders.unregisteredCount(node.DefaultEventAckReminderName), 1,
+		"an empty outbox must retire the acknowledgement reminder")
+
+	committed = readCommittedNodeState(t, rig)
+	assert.Empty(t, committed.PendingEventAcks)
+
+	published := pub.outboxIDs()
+	assert.Less(t, indexOfString(published, ids[0]), indexOfString(published, ids[1]),
+		"SUCCEEDED must be relayed before trap answer #1")
+	assert.Less(t, indexOfString(published, ids[1]), indexOfString(published, ids[2]),
+		"trap answer #1 must be relayed before trap answer #2")
+}
+
+func TestNodeActor_AsyncOutboxHeadOfLineRelayAndExactMessageID(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-node-outbox-head"
+	nodeAddr := "worker.outbox.head"
+	rig := newTestRig(t, runID, nodeAddr)
+	pub := &recordingRelayPublisher{}
+	actor := rig.newRelayModeActor(pub)
+
+	startResp, err := actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	require.Equal(t, node.StatusQueuedSlot, startResp.Status)
+	dispResp, err := actor.TryDispatch(ctx, &node.TryDispatchReq{})
+	require.NoError(t, err)
+	require.True(t, dispResp.Dispatched)
+
+	live, err := actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	require.Equal(t, node.StatusRunning, live.Status)
+	echo := node.NodeEventNotification{
+		RunID: runID, NodeAddr: nodeAddr, Epoch: live.CurrentEpoch, Status: node.StatusRunning,
+	}
+	runningID := node.NodeOutboxMessageID(echo)
+	assert.Equal(t, runningID, node.NodeOutboxMessageID(echo), "the MessageID must be deterministic")
+	assert.Equal(t, runningID, pub.lastOutboxID(), "the RUNNING event must be relayed as the head")
+
+	// Race the RUNNING acknowledgement against the terminal report: the exact-MessageID fence must
+	// keep the terminal event regardless of which side wins.
+	var wg sync.WaitGroup
+	var reportErr, ackErr error
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, reportErr = actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+			RunID:    runID,
+			NodeAddr: nodeAddr,
+			Epoch:    live.CurrentEpoch,
+			LeaseID:  live.LeaseID,
+			Outcome:  runner.NodeOutcome{Status: runner.StatusSucceeded},
+		})
+	}()
+	go func() {
+		defer wg.Done()
+		_, ackErr = actor.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: runningID, Verdict: protocol.AckAccepted})
+	}()
+	wg.Wait()
+	require.NoError(t, reportErr)
+	require.NoError(t, ackErr)
+
+	committed := readCommittedNodeState(t, rig)
+	require.Len(t, committed.PendingEventAcks, 1, "exactly the terminal event must survive the race")
+	assert.Equal(t, node.StatusSucceeded, committed.PendingEventAcks[0].Status)
+	succeededID := node.NodeOutboxMessageID(committed.PendingEventAcks[0])
+	assert.NotEqual(t, runningID, succeededID)
+
+	// A duplicate acknowledgement of the RUNNING row can never clear the SUCCEEDED row.
+	dupResp, err := actor.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: runningID, Verdict: protocol.AckAccepted})
+	require.NoError(t, err)
+	assert.False(t, dupResp.Cleared)
+	assert.False(t, dupResp.Empty)
+	committed = readCommittedNodeState(t, rig)
+	require.Len(t, committed.PendingEventAcks, 1, "a stale duplicate ack must not touch another row")
+	assert.Equal(t, succeededID, node.NodeOutboxMessageID(committed.PendingEventAcks[0]))
+
+	published := pub.outboxIDs()
+	require.NotEmpty(t, published)
+	assert.Equal(t, runningID, published[0], "the RUNNING event must be relayed first")
+	assert.Contains(t, published, succeededID, "the surviving head must be relayed")
+
+	finalResp, err := actor.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: succeededID, Verdict: protocol.AckAccepted})
+	require.NoError(t, err)
+	assert.True(t, finalResp.Cleared)
+	assert.True(t, finalResp.Empty)
+	committed = readCommittedNodeState(t, rig)
+	assert.Empty(t, committed.PendingEventAcks)
+	assert.Empty(t, rig.runNotify.events, "async mode must never call RunActor inline")
+}
+
+// slowWorkerDispatcher blocks StartNode so a wake path that dispatches inline cannot hide.
+type slowWorkerDispatcher struct {
+	*fakeWorkerDispatcher
+	delay time.Duration
+}
+
+func (s *slowWorkerDispatcher) StartNode(ctx context.Context, appID string, req daemon.StartNodeRequest) (daemon.StartNodeResponse, error) {
+	if s.delay > 0 {
+		select {
+		case <-time.After(s.delay):
+		case <-ctx.Done():
+			return daemon.StartNodeResponse{}, ctx.Err()
+		}
+	}
+	return s.fakeWorkerDispatcher.StartNode(ctx, appID, req)
+}
+
+// relayNodeInvoker routes in-memory relay traffic back into the actor under test, mirroring the Dapr
+// actor invocation table: RunActor.OnNodeEvent acks, NodeActor.AckOutbox settles, and
+// NodeActor.TryDispatch runs the queued epoch.
+type relayNodeInvoker struct {
+	mu        sync.Mutex
+	actor     *node.NodeActor
+	actorID   string
+	runID     string
+	runEvents []node.NodeEventNotification
+}
+
+func (i *relayNodeInvoker) setActor(a *node.NodeActor) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	i.actor = a
+}
+
+func (i *relayNodeInvoker) nodeActor() *node.NodeActor {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return i.actor
+}
+
+func (i *relayNodeInvoker) recordedRunEvents() []node.NodeEventNotification {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	return slices.Clone(i.runEvents)
+}
+
+func (i *relayNodeInvoker) InvokeActor(ctx context.Context, actorType, actorID, method string, payload []byte) ([]byte, error) {
+	switch {
+	case actorType == "RunActor" && actorID == i.runID && method == "OnNodeEvent":
+		var ev node.NodeEventNotification
+		if err := json.Unmarshal(payload, &ev); err != nil {
+			return nil, err
+		}
+		i.mu.Lock()
+		i.runEvents = append(i.runEvents, ev)
+		i.mu.Unlock()
+		return json.Marshal(map[string]any{"accepted": true})
+	case actorType == node.ActorType && actorID == i.actorID && method == "AckOutbox":
+		var req protocol.AckOutboxReq
+		if err := json.Unmarshal(payload, &req); err != nil {
+			return nil, err
+		}
+		resp, err := i.nodeActor().AckOutbox(ctx, &req)
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(resp)
+	case actorType == node.ActorType && actorID == i.actorID && method == "TryDispatch":
+		resp, err := i.nodeActor().TryDispatch(ctx, &node.TryDispatchReq{})
+		if err != nil {
+			return nil, err
+		}
+		return json.Marshal(resp)
+	default:
+		return nil, fmt.Errorf("unexpected actor invocation %s/%s/%s", actorType, actorID, method)
+	}
+}
+
+// waitBusIdle drives the relay to quiescence with a bounded wait instead of a sleep loop.
+func waitBusIdle(t *testing.T, bus *relay.InMemoryBus) {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	require.NoError(t, bus.WaitIdle(waitCtx))
+}
+
+func readLiveNodeState(t *testing.T, actor *node.NodeActor) *node.GetNodeStateResp {
+	t.Helper()
+	state, err := actor.GetState(context.Background(), &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	return state
+}
+
+func TestNodeActor_AllFourWakePathsReturnImmediatelyUnderSlowDispatcher(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-node-fast-intake"
+	nodeAddr := "worker.fast.intake"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	invoker := &relayNodeInvoker{actorID: rig.actorID, runID: runID}
+	bus, err := relay.NewInMemoryBus(relay.NewTurnLockedInvoker(invoker))
+	require.NoError(t, err)
+	defer bus.Close()
+
+	// Every dispatch in this test takes 300 ms, so any inline dispatch path is unmissable.
+	slow := &slowWorkerDispatcher{fakeWorkerDispatcher: rig.workers, delay: 300 * time.Millisecond}
+	actor := node.NewNodeActor(node.Options{
+		ConfigResolver:    rig.cfg,
+		SlotManager:       rig.slots,
+		WorkerDispatcher:  slow,
+		RunNotifier:       rig.runNotify,
+		ReminderScheduler: rig.reminders,
+		SlotRetryInterval: 50 * time.Millisecond,
+		RelayPublisher:    bus,
+	})
+	actor.SetID(rig.actorID)
+	actor.SetStateManager(rig.sm)
+	invoker.setActor(actor)
+
+	const wakeBudget = 15 * time.Millisecond
+
+	// 1. StartOrResume parks in QUEUED_SLOT and hands the dispatch to a wake.
+	startedAt := time.Now()
+	startResp, err := actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	startElapsed := time.Since(startedAt)
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted)
+	assert.Equal(t, node.StatusQueuedSlot, startResp.Status)
+	assert.Less(t, startElapsed, wakeBudget, "StartOrResume must not block on the 300 ms dispatcher")
+
+	waitBusIdle(t, bus)
+	live := readLiveNodeState(t, actor)
+	require.Equal(t, node.StatusRunning, live.Status, "the async TryDispatch wake must dispatch the node")
+	require.Len(t, rig.workers.startCalls, 1)
+	require.NotEmpty(t, invoker.recordedRunEvents(), "the RUNNING event must reach the RunActor stub")
+
+	// 2. OnWorkerDead persists the requeue, wakes, and must return a nil error so the registry outbox
+	// settles exactly once.
+	deadStartedAt := time.Now()
+	deadResp, err := actor.OnWorkerDead(ctx, &registry.WorkerDeadNotification{
+		LeaseID:   live.LeaseID,
+		ProcessID: live.WorkerProcessID,
+		AppID:     live.WorkerAppID,
+		Reason:    "ping timeout",
+	})
+	deadElapsed := time.Since(deadStartedAt)
+	require.NoError(t, err, "OnWorkerDead must return nil so the registry outbox settles once")
+	require.True(t, deadResp.Handled)
+	assert.Equal(t, node.StatusQueuedSlot, deadResp.Status)
+	assert.Less(t, deadElapsed, wakeBudget, "OnWorkerDead must not dispatch inline")
+
+	waitBusIdle(t, bus)
+	live = readLiveNodeState(t, actor)
+	require.Equal(t, node.StatusRunning, live.Status)
+	assert.Len(t, rig.workers.startCalls, 2)
+
+	// 3. SubmitDecision on a paused card bumps the epoch, wakes, and returns immediately.
+	pauseResp, err := actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID:    runID,
+		NodeAddr: nodeAddr,
+		Epoch:    live.CurrentEpoch,
+		LeaseID:  live.LeaseID,
+		Outcome:  runner.NodeOutcome{Status: runner.StatusWaitingHuman, PauseReason: "operator gate"},
+	})
+	require.NoError(t, err)
+	require.True(t, pauseResp.Accepted)
+	live = readLiveNodeState(t, actor)
+	require.Equal(t, node.StatusWaitingHuman, live.Status)
+	require.Len(t, live.DecisionCards, 1)
+	cardID := live.DecisionCards[0].CardID
+
+	decidedAt := time.Now()
+	decResp, err := actor.SubmitDecision(ctx, &node.SubmitDecisionReq{CardID: cardID, AnswerText: "go ahead"})
+	decideElapsed := time.Since(decidedAt)
+	require.NoError(t, err)
+	require.True(t, decResp.Accepted)
+	assert.True(t, decResp.AutoResumed)
+	assert.Equal(t, node.StatusQueuedSlot, decResp.Status)
+	assert.Less(t, decideElapsed, wakeBudget, "SubmitDecision must not dispatch inline")
+
+	waitBusIdle(t, bus)
+	live = readLiveNodeState(t, actor)
+	require.Equal(t, node.StatusRunning, live.Status)
+	assert.Len(t, rig.workers.startCalls, 3)
+
+	// 4. EnqueueInterjection on a waiting node answers the card, wakes, and returns immediately.
+	pauseResp, err = actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID:    runID,
+		NodeAddr: nodeAddr,
+		Epoch:    live.CurrentEpoch,
+		LeaseID:  live.LeaseID,
+		Outcome:  runner.NodeOutcome{Status: runner.StatusWaitingHuman, PauseReason: "second gate"},
+	})
+	require.NoError(t, err)
+	require.True(t, pauseResp.Accepted)
+	live = readLiveNodeState(t, actor)
+	require.Equal(t, node.StatusWaitingHuman, live.Status)
+
+	injectedAt := time.Now()
+	intResp, err := actor.EnqueueInterjection(ctx, &node.EnqueueInterjectionReq{Message: "continue with option B"})
+	injectElapsed := time.Since(injectedAt)
+	require.NoError(t, err)
+	assert.True(t, intResp.AutoResumed)
+	assert.Greater(t, intResp.Epoch, uint64(0))
+	assert.Less(t, injectElapsed, wakeBudget, "EnqueueInterjection must not dispatch inline")
+
+	waitBusIdle(t, bus)
+	live = readLiveNodeState(t, actor)
+	require.Equal(t, node.StatusRunning, live.Status)
+	assert.Len(t, rig.workers.startCalls, 4, "each wake must dispatch the node exactly once")
+	assert.Empty(t, rig.runNotify.events, "async mode must never call RunActor inline")
 }
