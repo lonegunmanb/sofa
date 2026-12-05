@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type { FormattedLogLine } from '../lib/logStream'
 
 const props = withDefaults(
@@ -7,8 +7,10 @@ const props = withDefaults(
     lines: FormattedLogLine[]
     active?: boolean
     windowSize?: number
+    /** Two-row block terminal for the 640px inline card; `false` keeps the resizable table. */
+    compact?: boolean
   }>(),
-  { active: true, windowSize: 300 }
+  { active: true, windowSize: 300, compact: false }
 )
 
 const EXPAND_STEP = 500
@@ -62,10 +64,15 @@ function showOlder() {
 let frameId: number | null = null
 let frameKind: 'raf' | 'timeout' = 'raf'
 
+let lastScrollTop = 0
+let lastScrollHeight = 0
+
 function scrollToBottom() {
   const el = viewerEl.value
   if (!el) return
   el.scrollTop = el.scrollHeight
+  lastScrollTop = el.scrollTop
+  lastScrollHeight = el.scrollHeight
 }
 
 // The follow decision is re-checked when the frame runs, not only when it is scheduled: a pending
@@ -103,7 +110,28 @@ function onScroll() {
   const el = viewerEl.value
   if (!el) return
   const distance = el.scrollHeight - el.scrollTop - el.clientHeight
-  follow.value = distance <= FOLLOW_THRESHOLD
+  if (distance <= FOLLOW_THRESHOLD) {
+    follow.value = true
+  } else if (
+    follow.value &&
+    lastScrollHeight > 0 &&
+    el.scrollHeight > lastScrollHeight &&
+    el.scrollTop >= lastScrollTop
+  ) {
+    // The tail grew before the queued follow frame ran: this is a passive scroll, keep following.
+    scheduleScroll()
+  } else {
+    follow.value = false
+    cancelScheduledScroll()
+  }
+  lastScrollTop = el.scrollTop
+  lastScrollHeight = el.scrollHeight
+}
+
+function jumpToLatest() {
+  follow.value = true
+  scrollToBottom()
+  scheduleScroll()
 }
 
 // A growing delta or a capped buffer keeps the row count constant, so the follower tracks the
@@ -114,7 +142,7 @@ const tailSignature = computed(() => {
   return `${all.length}:${last?.key ?? ''}:${last?.text.length ?? 0}`
 })
 
-watch(tailSignature, scheduleScroll)
+watch(tailSignature, scheduleScroll, { flush: 'post' })
 watch(
   () => props.active,
   (active) => {
@@ -123,7 +151,8 @@ watch(
       return
     }
     cancelScheduledScroll()
-  }
+  },
+  { flush: 'post' }
 )
 
 type ResizeKind = 'prefix' | 'tool'
@@ -161,6 +190,14 @@ function endResize() {
   window.removeEventListener('pointercancel', endResize)
 }
 
+onMounted(() => {
+  // Opening the card or the fullscreen modal must land on the newest row on the very first frame.
+  if (props.active && follow.value) {
+    scrollToBottom()
+    scheduleScroll()
+  }
+})
+
 onUnmounted(() => {
   cancelScheduledScroll()
   endResize()
@@ -171,6 +208,7 @@ onUnmounted(() => {
   <div
     ref="viewerEl"
     class="log-viewer custom-scroll"
+    :class="{ 'is-compact': compact }"
     data-testid="node-log-viewer"
     @scroll.passive="onScroll"
   >
@@ -223,11 +261,21 @@ onUnmounted(() => {
         </tr>
       </tbody>
     </table>
+    <button
+      v-if="!follow && displayLines.length > 0"
+      type="button"
+      class="log-jump-latest"
+      data-testid="log-jump-latest"
+      @click.stop="jumpToLatest"
+    >
+      ↓ Latest
+    </button>
   </div>
 </template>
 
 <style scoped>
 .log-viewer {
+  position: relative;
   width: 100%;
   /* Inside a panel the viewer must shrink with its flex parent; standalone it keeps a 420px cap. */
   flex: 1 1 auto;
@@ -301,6 +349,7 @@ onUnmounted(() => {
 }
 
 .log-message {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   white-space: pre-wrap;
   word-break: break-word;
 }
@@ -318,6 +367,94 @@ onUnmounted(() => {
   color: inherit;
   cursor: pointer;
   padding: 0.2rem 0.7rem;
+}
+
+.log-jump-latest {
+  position: sticky;
+  bottom: 0.4rem;
+  left: 50%;
+  transform: translateX(-50%);
+  display: block;
+  margin: 0.25rem auto;
+  padding: 0.16rem 0.6rem;
+  font-size: 0.7rem;
+  border-radius: 999px;
+  background: rgba(14, 116, 144, 0.92);
+  border: 1px solid #38bdf8;
+  color: #f8fafc;
+  box-shadow: 0 4px 12px rgba(2, 6, 23, 0.5);
+  cursor: pointer;
+  z-index: 2;
+}
+
+.log-viewer.is-compact {
+  overflow-x: hidden;
+}
+
+.log-viewer.is-compact .col-resizer,
+.log-viewer.is-compact .log-table thead {
+  display: none;
+}
+
+.log-viewer.is-compact .log-table,
+.log-viewer.is-compact .log-table colgroup,
+.log-viewer.is-compact .log-table col,
+.log-viewer.is-compact .log-table tbody {
+  display: block;
+  width: 100% !important;
+}
+
+.log-viewer.is-compact .log-banner-row,
+.log-viewer.is-compact .log-banner-row td {
+  display: block;
+  width: 100%;
+  text-align: center;
+}
+
+.log-viewer.is-compact .log-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  column-gap: 0.4rem;
+  row-gap: 0.14rem;
+  padding: 0.3rem 0.45rem;
+  border-bottom: 1px solid rgba(148, 163, 184, 0.1);
+}
+
+.log-viewer.is-compact .log-table tbody td {
+  border: 0;
+  padding: 0;
+}
+
+.log-viewer.is-compact .log-prefix {
+  font-size: 0.68rem;
+  line-height: 1.25;
+  color: #64748b;
+  max-width: 72%;
+}
+
+.log-viewer.is-compact .log-tool {
+  font-size: 0.66rem;
+  line-height: 1.25;
+  padding: 0.04rem 0.35rem;
+  border-radius: 4px;
+  background: rgba(56, 189, 248, 0.14);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  color: #7dd3fc;
+  max-width: 26%;
+}
+
+.log-viewer.is-compact .log-tool:empty,
+.log-viewer.is-compact .log-message:empty {
+  display: none;
+}
+
+.log-viewer.is-compact .log-message {
+  flex: 0 0 100%;
+  width: 100%;
+  min-width: 0;
+  font-size: 0.76rem;
+  line-height: 1.45;
 }
 
 @media (max-width: 639px) {

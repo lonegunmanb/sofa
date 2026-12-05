@@ -125,6 +125,18 @@ const sheetLogsSeq = ref(0)
 const rawLogsByNode = new Map<string, LogEvent[]>()
 const liveLogSeqByNode = shallowRef<Record<string, number>>({})
 
+/**
+ * Memo key for the open cards only: a live frame or a projection refresh bumps the revision of that
+ * single expanded card, so streaming never invalidates the geometry of the collapsed ones.
+ */
+const expandedRevisions = computed<Record<string, number>>(() => {
+  const revisions: Record<string, number> = {}
+  for (const addr of expandedNodeAddrs.value) {
+    revisions[addr] = (liveLogSeqByNode.value[addr] ?? 0) + (nodeRefreshSeqByAddr.value[addr] ?? 0)
+  }
+  return revisions
+})
+
 const RUN_REFRESH_DEBOUNCE_MS = 150
 const TERMINAL_NODE_STATUSES: ReadonlySet<string> = new Set([
   'SUCCEEDED',
@@ -863,6 +875,7 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
           :expanded-node-addrs="expandedNodeAddrs"
           :unfold-succeeded-groups="unfoldSucceededGroups"
           :search-query="searchQuery"
+          :expanded-revisions="expandedRevisions"
           @focus-node="handleFocusNode"
           @toggle-expand="handleToggleExpand"
           @share-node-url="handleShareNode"

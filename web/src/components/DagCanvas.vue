@@ -20,13 +20,16 @@ const props = withDefaults(
     unfoldSucceededGroups?: boolean
     pathSpotlight?: boolean
     searchQuery?: string
+    /** Per-node live revision of the expanded body, so a streaming card repaints without a new summary. */
+    expandedRevisions?: Record<string, number>
   }>(),
   {
     focusedNodeAddr: '',
     expandedNodeAddrs: () => new Set<string>(),
     unfoldSucceededGroups: false,
     pathSpotlight: true,
-    searchQuery: ''
+    searchQuery: '',
+    expandedRevisions: () => ({})
   }
 )
 
@@ -180,6 +183,12 @@ function epochOf(item: DagLayoutNode): number {
 
 function isExpanded(nodeAddr: string): boolean {
   return expandedAddrs.value.has(nodeAddr)
+}
+
+// Collapsed cards stay at revision 0, so the memo entry costs nothing until the card is opened.
+function expandedRevisionOf(nodeAddr: string): number {
+  if (!isExpanded(nodeAddr)) return 0
+  return props.expandedRevisions?.[nodeAddr] ?? 0
 }
 
 // Keyed only on (geometry identity, focus, spotlight toggle) — never on status churn.
@@ -1137,7 +1146,8 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
           liveNode(item),
           isExpanded(item.id),
           item.id === focusedNodeAddr,
-          dimClassOf(item)
+          dimClassOf(item),
+          expandedRevisionOf(item.id)
         ]"
         class="dag-node-card"
         :class="[
