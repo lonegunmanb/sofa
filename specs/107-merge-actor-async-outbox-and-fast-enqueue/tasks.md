@@ -52,3 +52,44 @@ Legend: every RED test task precedes its GREEN implementation task. All tasks co
       pre-existing tests modified.
 - [x] T016 Repo gates: `gofmt -l .` (empty), `go vet ./...` (clean), `go test ./... -count=1`
       (all packages ok), `go build -tags integration ./internal/actor/merge/` (compiles).
+
+## Phase 4 — QC round 1 repairs (revise)
+
+- [x] T017 **RED (QC-002)** `TestMergeActor_AckOutboxReArmsRetryTimerForRetryableVerdict` — a
+      `retryable` ack must keep the durable row and re-arm `DefaultAckRetryReminderName`.
+      Reverting the `EnsureRetryTimer` branch reproduces, for real:
+      ```
+      merge_test.go:2461: Error: "2" is not greater than "2"
+      Messages: a retryable verdict must re-arm the ack retry reminder
+      ```
+- [x] T018 **GREEN (QC-002)** `AckOutbox` non-clearing branch honours
+      `directive.EnsureRetryTimer` via `scheduleAckRetry`, publishes nothing, and reports
+      `Empty` from the durable `PendingAcks` length.
+- [x] T019 **RED (QC-001)** `TestMergeActor_ProviderOnlyReminderDeliversAndSettlesAck` — the shipped
+      `ClientProvider`-only configuration (no `RelayPublisher`) must still deliver and settle the
+      durable head. Reverting the reminder branch reproduces, for real:
+      ```
+      merge_test.go:2379: Error: "[]" should have 1 item(s), but has 0
+      Messages: the reminder turn must deliver the durable head
+      ```
+- [x] T020 **GREEN (QC-001)** `ReminderCall(DefaultAckRetryReminderName)` branches on the
+      publisher: with one it republishes exactly one head; without one it runs a single
+      `flushPendingAcks` pass inside the fresh reminder turn (out-of-turn, no reverse under-turn
+      RPC). `NewMergeActor` already synthesises `daprRunMergeNotifier` from `ClientProvider`, so the
+      shipped config now settles durably.
+- [x] T021 **GREEN (QC-003)** Rewrote `TestMergeActor_AsyncAllIntakePathsReturnWithoutBlockingOnSlowSlotManager`:
+      a distinct successor ticket is queued before the measured `ReportCandidateResult`, a
+      different-`RunID` successor (`run-async-fast-other`) survives `CancelByRun`'s run-wide prune and
+      proves the `cancel_by_run` wake, and `OnWorkerDead` compares `slotsStarted()` snapshots taken
+      immediately before/after so a reused dispatch observation can no longer pass.
+- [x] T022 **GREEN (QC-004)** Added `TestMergeActor_AsyncOutboxSettlesMultipleRowsAndHandsOffHead`
+      driving two pending rows through `retryable` → unknown MessageID → accepted head →
+      replayed head → final accepted head, asserting exact durable removal, immediate next-head
+      publication, single-head reminder replay, and unregistration on empty.
+- [x] T023 **GREEN (QC-005)** Tier 2 fixture (`merge_integration_test.go`) now performs RunActor-owned
+      `RegisterManagedBranch` before enqueue and sets `BranchPreRegistered: true`, so the async
+      pre-registration gate admits every fixture ticket.
+- [x] T024 Re-ran gates: `gofmt -l .` empty, `go vet ./...` clean,
+      `go test ./internal/actor/merge/... -count=1` ok, `go test ./... -count=1` all ok,
+      `go vet -tags integration ./internal/actor/merge/` clean. Tier 2 execution remains
+      environment-blocked (no `podman` in this environment); only compilation is claimed.

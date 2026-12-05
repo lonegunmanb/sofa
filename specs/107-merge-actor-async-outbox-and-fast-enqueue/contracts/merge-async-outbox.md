@@ -14,7 +14,9 @@ Rules:
 
 1. `req == nil` ⇒ error (`merge: ack outbox request is nil`).
 2. `directive := protocol.LookupOutboxTransition(protocol.BoundaryMergeToRun, protocol.OutboxPendingAck, req.Verdict)`.
-   * `!directive.ClearOutboxItem` (e.g. `retryable`) ⇒ return `{Cleared:false, Empty:false}` without mutating state.
+   * `!directive.ClearOutboxItem` (e.g. `retryable`) ⇒ leave the durable row untouched, emit **no**
+     publish, but honour `directive.EnsureRetryTimer` by calling `scheduleAckRetry` so a consumed
+     reminder can never strand the head; return `{Cleared:false, Empty:<len(PendingAcks)==0>}`.
 3. On clear: reload state under the actor lock and remove the entry whose
    `mergeOutboxMessageID(notice) == req.MessageID`. Matching is **exact MessageID** — never
    `RequestID` alone, because several tickets of the same run share a `RunID` prefix and the
@@ -32,7 +34,7 @@ Verdict → directive table (source of truth: `internal/protocol/table.go`):
 | `accepted` | true | false | remove head, relay next or unregister |
 | `duplicate` | true | false | remove head (idempotent replay), relay next |
 | `stale` | true | false | remove head (target already advanced, superseded) |
-| `retryable` | false | true | keep head, `scheduleAckRetry` only |
+| `retryable` | false | true | keep head, `scheduleAckRetry` only (no clear, no publish) |
 
 ## 2. `merge.TryDispatch`
 
@@ -94,7 +96,7 @@ restart.
 | `ReportCandidateResult` | `tryDispatchNext` | persist, publish outbox head, wake `candidate_done` when queued |
 | `CancelByRun` | `tryDispatchNext` | release slots, publish ack head, wake `cancel_by_run` when queue remains |
 | `OnWorkerDead` | `tryDispatchNext` | requeue head, publish wake `worker_dead` |
-| `ReminderCall(ack)` | repeated inline delivery | one head publish (or `scheduleAckRetry` when no publisher) |
+| `ReminderCall(ack)` | repeated inline delivery | `relayPublisher != nil` ⇒ exactly one head publish; otherwise (`clientProvider`-only shipped config or pure legacy) ⇒ one `flushPendingAcks` pass in this fresh reminder turn, which is out-of-turn with respect to the sender and therefore restores delivery without reviving the reverse under-turn RPC |
 
 `EnqueueCandidate` additionally requires `req.BranchPreRegistered`; otherwise it returns an
 error wrapping `merge.ErrInvalidTarget` and mutates no state.

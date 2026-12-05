@@ -710,7 +710,11 @@ func (a *MergeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDe
 func (a *MergeActor) ReminderCall(reminderName string, _ []byte, _ string, _ string) {
 	ctx := context.Background()
 	if reminderName == DefaultAckRetryReminderName {
-		if a.isAsyncMode() {
+		// The reminder is a fresh actor turn, so delivering from it is out-of-turn with respect
+		// to whichever sender queued the acknowledgement. With a relay publisher the reminder
+		// only republishes the head (the relay settles it); without one the shipped
+		// ClientProvider-only configuration still needs a real delivery route, so flush here.
+		if a.relayPublisher != nil {
 			a.deliverPendingMergeAcks(ctx)
 			return
 		}
@@ -1388,7 +1392,18 @@ func (a *MergeActor) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) 
 		req.Verdict,
 	)
 	if !directive.ClearOutboxItem {
-		return &protocol.AckOutboxResp{Cleared: false}, nil
+		// A retryable verdict keeps the durable row untouched but must re-arm the retry timer,
+		// otherwise a consumed reminder can leave the head stranded forever.
+		if directive.EnsureRetryTimer {
+			a.scheduleAckRetry(ctx)
+		}
+		a.mu.Lock()
+		pending, err := a.loadStateLocked(ctx)
+		a.mu.Unlock()
+		if err != nil {
+			return nil, err
+		}
+		return &protocol.AckOutboxResp{Cleared: false, Empty: len(pending.PendingAcks) == 0}, nil
 	}
 
 	a.mu.Lock()
