@@ -102,8 +102,8 @@ func (e *itSandboxEngine) RunGatekeepers(_ context.Context, _ sandboxruntime.Gat
 	return nil, nil
 }
 
-func (e *itSandboxEngine) StartNodeContainer(_ context.Context, _ sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
-	return sandboxruntime.NodeContainerHandle{}, errors.New("node containers are not supported by the fake integration engine")
+func (e *itSandboxEngine) StartNodeContainer(_ context.Context, spec sandboxruntime.NodeContainerSpec) (sandboxruntime.NodeContainerHandle, error) {
+	return sandboxruntime.NodeContainerHandle{ContainerName: spec.ContainerName}, nil
 }
 
 func (e *itSandboxEngine) ReapProcesses(_ context.Context, containerName string) error {
@@ -500,6 +500,9 @@ output "secret_note" {
 		}
 		if dErr := json.NewDecoder(resp.Body).Decode(&runDetail); dErr != nil {
 			return false
+		}
+		if runDetail.Status != run.RunStatusSucceeded {
+			t.Logf("existing IT: status=%q err=%q nodes=%d", runDetail.Status, runDetail.ErrorMessage, len(runDetail.Nodes))
 		}
 		return runDetail.Status == run.RunStatusSucceeded
 	}, 20*time.Second, 200*time.Millisecond)
@@ -1252,9 +1255,9 @@ output "merged_branch" {
 				}
 				_ = resp.Body.Close()
 			}
-			if runDetail.Status != lastStatus {
-				t.Logf("run %s status -> %q", runID, runDetail.Status)
-				lastStatus = runDetail.Status
+			if string(runDetail.Status) != lastStatus {
+				t.Logf("run %s status -> %q (err=%q)", runID, runDetail.Status, runDetail.ErrorMessage)
+				lastStatus = string(runDetail.Status)
 			}
 			if runDetail.Status == run.RunStatusSucceeded {
 				break
