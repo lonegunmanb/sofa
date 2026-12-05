@@ -653,6 +653,54 @@ type OnAfterStepResultResp struct {
 	ErrorMessage string    `json:"error_message,omitempty"`
 }
 
+// GitTaskResultReq reports the outcome of one out-of-turn Git operation. The fencing token is
+// (RunID, NodeAddr, Kind, Token) and the node epoch carried by NodeAddr's pending record.
+type GitTaskResultReq struct {
+	RunID        string    `json:"run_id"`
+	NodeAddr     string    `json:"node_addr"`
+	Kind         GitOpKind `json:"kind"`
+	Token        string    `json:"token"`
+	Ref          string    `json:"ref,omitempty"`
+	BaseSHA      string    `json:"base_sha,omitempty"`
+	ResolvedSHA  string    `json:"resolved_sha,omitempty"`
+	ErrorMessage string    `json:"error_message,omitempty"`
+	OccurredAt   time.Time `json:"occurred_at"`
+}
+
+// GitTaskResultResp acknowledges a Git task callback. IgnoredStale marks a reply that no longer owned
+// the node's outstanding operation; it must never be retried as a failure.
+type GitTaskResultResp struct {
+	Accepted     bool            `json:"accepted"`
+	IgnoredStale bool            `json:"ignored_stale,omitempty"`
+	RunStatus    RunStatus       `json:"run_status"`
+	NodeStatus   node.NodeStatus `json:"node_status,omitempty"`
+	ErrorCode    string          `json:"error_code,omitempty"`
+	ErrorMessage string          `json:"error_message,omitempty"`
+}
+
+// TrapPollResultReq reports the outcome of one out-of-turn polling-trap attempt. The fencing token
+// is (RunID, HostNodeAddr, Epoch, StepIndex, Token).
+type TrapPollResultReq struct {
+	RunID        string                  `json:"run_id"`
+	HostNodeAddr string                  `json:"host_node_addr"`
+	Epoch        uint64                  `json:"epoch,omitempty"`
+	StepIndex    int                     `json:"step_index"`
+	Token        time.Time               `json:"token"`
+	Reason       string                  `json:"reason,omitempty"`
+	Request      daemon.PollTrapRequest  `json:"request"`
+	Response     *daemon.PollTrapResponse `json:"response,omitempty"`
+	ErrorMessage string                  `json:"error_message,omitempty"`
+}
+
+// TrapPollResultResp acknowledges a trap poll callback.
+type TrapPollResultResp struct {
+	Accepted     bool      `json:"accepted"`
+	IgnoredStale bool      `json:"ignored_stale,omitempty"`
+	RunStatus    RunStatus `json:"run_status"`
+	ErrorCode    string    `json:"error_code,omitempty"`
+	ErrorMessage string    `json:"error_message,omitempty"`
+}
+
 // PauseRunReq transitions a Run into PAUSING ("planned") or PAUSED ("immediate").
 type PauseRunReq struct {
 	Mode   string `json:"mode,omitempty"`
@@ -1045,6 +1093,9 @@ type RunClientStub struct {
 	DeleteRun              func(context.Context, *DeleteRunReq) (*DeleteRunResp, error)
 	GetRunState            func(context.Context, *GetRunStateReq) (*GetRunStateResp, error)
 	ListDecisions          func(context.Context, *ListDecisionsReq) (*ListDecisionsResp, error)
+	OnGitTaskResult        func(context.Context, *GitTaskResultReq) (*GitTaskResultResp, error)
+	OnAfterStepResult      func(context.Context, *AfterStepResultNotification) (*OnAfterStepResultResp, error)
+	OnTrapPollResult       func(context.Context, *TrapPollResultReq) (*TrapPollResultResp, error)
 }
 
 func (c *RunClientStub) Type() string { return RunActorType }

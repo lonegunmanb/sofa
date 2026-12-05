@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/node"
-	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/applyeval"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/protocol"
@@ -477,37 +476,49 @@ func (a *RunActor) failTrapPollTimeoutLocked(
 // through the fenced apply path. A missing worker or a transport error only clears the in-flight
 // marker: the periodic reminder retries and the outer timeout stays authoritative.
 func (a *RunActor) dispatchTrapPoll(ctx context.Context, act trapPollAction) {
-	if a.opts.ActionDispatcher == nil || a.opts.ProcessLister == nil {
-		a.clearTrapPollInFlight(ctx, act)
-		return
-	}
-	listCtx, cancelList := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
-	procs, listErr := a.opts.ProcessLister.ListProcesses(listCtx, &registry.ListProcessesReq{})
-	cancelList()
-	if listErr != nil {
-		a.clearTrapPollInFlight(ctx, act)
-		return
-	}
-	proc, ok := selectHealthyWorker(procs.Processes)
-	if !ok {
-		a.clearTrapPollInFlight(ctx, act)
-		return
-	}
-	// The daemon only serves the process that owns the polling container, so the request must
-	// name the selected worker; an unstamped request is rejected by the ownership check.
-	act.req.ProcessID = strings.TrimSpace(proc.ProcessID)
-	if act.req.ProcessID == "" {
-		a.clearTrapPollInFlight(ctx, act)
-		return
-	}
-	stepCtx, cancelStep := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultStepRPCTimeout)
-	resp, pollErr := a.opts.ActionDispatcher.PollTrap(stepCtx, proc.AppID, act.req)
-	cancelStep()
+	stamped, resp, pollErr := pollTrapOnce(ctx, a.opts.ActionDispatcher, a.opts.ProcessLister, act.req)
 	if pollErr != nil {
 		a.clearTrapPollInFlight(ctx, act)
 		return
 	}
+	act.req = stamped
 	a.applyTrapPollReply(ctx, act, resp)
+}
+
+// OnTrapPollResult folds one dispatched poll outcome into the parked step. The reply is fenced by
+// applyTrapPollReply; a transport failure only clears the in-flight marker so the periodic reminder
+// retries, and the outer trap timeout stays authoritative.
+func (a *RunActor) OnTrapPollResult(ctx context.Context, req *TrapPollResultReq) (*TrapPollResultResp, error) {
+	if req == nil {
+		return &TrapPollResultResp{Accepted: false, ErrorCode: ErrCodeInvalidInput, ErrorMessage: "trap poll result is nil"}, nil
+	}
+	act := trapPollAction{
+		hostCanon: strings.TrimSpace(req.HostNodeAddr),
+		stepIndex: req.StepIndex,
+		epoch:     req.Epoch,
+		token:     req.Token,
+		req:       req.Request,
+		reason:    req.Reason,
+	}
+	if req.ErrorMessage != "" || req.Response == nil {
+		a.clearTrapPollInFlight(ctx, act)
+		return &TrapPollResultResp{Accepted: false, IgnoredStale: true, RunStatus: a.currentRunStatus()}, nil
+	}
+	a.applyTrapPollReply(ctx, act, *req.Response)
+	if a.isAsyncMode() {
+		// The follow-up turn owns the reminder bookkeeping and the next plan pass; a completed
+		// FallbackAdvancing must not be re-entered on this callback turn.
+		a.wakeReconcileAsync(ctx, "trap_poll")
+	}
+	return &TrapPollResultResp{Accepted: true, RunStatus: a.currentRunStatus()}, nil
+}
+
+// currentRunStatus returns the last durably published run status without taking the actor lock.
+func (a *RunActor) currentRunStatus() RunStatus {
+	if snap := a.lastSnapshot.Load(); snap != nil {
+		return snap.Status
+	}
+	return ""
 }
 
 // clearTrapPollInFlight drops a dispatch whose outcome never arrived so the next reminder can
