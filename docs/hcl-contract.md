@@ -135,7 +135,9 @@ harness "agy" {
 | `resources {}` | 允许；与容器 sandbox 复用同一套 `cpus` / `memory` / `device` 与 `constraint` / `affinity` 校验（见下方「sandbox 调度契约」），至多 1 个 |
 | `network` | 可省略，默认 `"host"`；显式非 `"host"` 值报错 `sandbox with runtime "host" only supports network = "host"` |
 | 工件路径 | `artifact("<name>").path` 为相对路径 `.sofa/artifacts/<rel_path>`，其中 `<rel_path>` 是 `artifact` 的 `path`（如 `path = "logs/summary.md"` → `.sofa/artifacts/logs/summary.md`）；`import_artifact("<name>").path` 为 `.sofa/imports/<rel_path>`，`<rel_path>` 是 `import_artifact` 的 `path`，省略时默认取导入名 `<name>`（容器 runtime 仍为绝对路径 `/.sofa/artifacts/<rel_path>`、`/.sofa/imports/<rel_path>`） |
-| 允许范围 | 仅单节点 `sofa server --dev`；分布式服务端提交计划返回 `422 sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`，非 dev 的 worker daemon 拒绝 `start_node` / `run_merge_candidate` |
+| 允许范围（双侧闸门） | 需要**控制面**与**执行 worker** 双侧显式授权。<br>**控制面**：`sofa server --dev` 恒为允许（单节点行为 100% 向后兼容，`--dev` 最后生效、覆盖 `--allow-host-sandbox` 与环境变量）；分布式服务端必须 `--allow-host-sandbox` 或 `SOFA_ALLOW_HOST_SANDBOX=true`，否则 `POST /api/v1/runs`（含 `fork` 派生运行）返回 `422 sandbox runtime "host" requires "sofa server --dev" or "--allow-host-sandbox"`。取值优先级：`--dev` > `--allow-host-sandbox` > `SOFA_ALLOW_HOST_SANDBOX` > `false`（fail closed；环境变量非法值直接报错并指明变量名）。<br>**Worker**：`sofa worker --allow-host-sandbox`（或 dev worker）才允许执行宿主 sandbox，否则 `start_node` / `run_merge_candidate` / `execute_action` 工具 / `poll_trap` 探测一致拒绝。`sofa worker` **不读取** `SOFA_ALLOW_HOST_SANDBOX`：每台机器的授权必须由该机器操作者显式给出。 |
+| 能力广播 | 仅当 worker 被授权时才在注册的 `runtime` 属性中附带 `host`（例如 `docker,host,podman`）；registry 持久化该 `allow_host_sandbox` 能力，`RequireHostSandbox` 的槽位申领只匹配具备该能力的 worker，若池内无此类 worker 则返回 `Granted:false` 与 `no healthy worker allows host sandbox execution (requires --allow-host-sandbox)`（保持 `QUEUED_SLOT` 重试，绝不回退到仅容器 worker） |
+| 平台匹配 | 宿主 sandbox 的槽位申领会清空容器 `RequiredArch`：任务直接跑在 worker 机器上，起决定作用的是该 worker 自身的 `GOOS/GOARCH`（如 `darwin/arm64` 原生 worker），而非容器平台；非宿主申领的 `RequiredArch` 语义不变 |
 | 临时目录 | `sofa server --dev --temp-dir <path>` 覆盖 worker 临时根（默认 `<state-dir>/worker-tmp`） |
 | 执行引擎 | `sandbox.runtime = "host"` 的 `Exec` 与 `gatekeeper` 由宿主引擎执行（无容器、`detect` 返回宿主 `GOOS`/`GOARCH`）；`gatekeeper.working_dir` 相对宿主工作目录解析，绝对路径与 `..` 越界一律拒绝；参数中指向仅存在于 bundle 的 `config/...` / `modules/...` 路径会重写为宿主 bundle 路径 |
 | 宿主工作区 | 宿主 phase 的工作区为 `<execRoot>/workspace`；`imports` / `artifacts` 位于工作区内 `.sofa/imports`、`.sofa/artifacts`（均 `0700`）；初始化后幂等写入 `<workspace>/.git/info/exclude` 的 `/.sofa/` 行（保留既有行、去重、按 CRLF 归一化、临时文件 + rename 原子写入、`0644`，绝不改 `.gitignore`），使 `.sofa/**` 永不可提交 |
@@ -264,7 +266,7 @@ sandbox "gpu_env" {
 | `device` 标签 | **恰好 1 个**（`device "<name>"`）；`dynamic "device"` **不支持**——`golden` 原生展开会丢弃块标签，导致解码报错 `Missing  for device; All device blocks must have 1 labels ().`，请改用静态带标签 `device` 块 |
 | `device` 嵌套块 | 仅 `constraint` / `affinity`（同样无标签）；不允许再嵌套 `device` |
 | `operator` | 省略或空白 → `"="`；支持 `=` / `!=` / `>` / `>=` / `<` / `<=` / `regexp` / `set_contains` / `version` / `is_set` / `is_not_set` |
-| 节点属性白名单 | `os` / `arch` / `hostname` / `cpu.model` / `cpu.cores` / `memory.total` / `runtime` / `meta.<非空键>` |
+| 节点属性白名单 | `os` / `arch` / `hostname` / `cpu.model` / `cpu.cores` / `memory.total` / `runtime` / `meta.<非空键>`。`runtime` 为升序去重、逗号连接的集合（如 `docker,podman`）；`host` 只在 worker 被授权宿主执行时出现（`--allow-host-sandbox` 或 `sofa server --dev` 的内置 worker），因此 `constraint { runtime = "host" }` 天然只在被授权机器上成立 |
 | 设备属性白名单 | `vendor` / `type` / `model` / `memory` / `is_mig` |
 | `weight` | 必填，非 0 且位于 `[-100, 100]` |
 | `count` | 可省略，默认 `1`；必须 `>= 1` |

@@ -203,6 +203,7 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *Registe
 		existing.AllocatableMemoryBytes = req.AllocatableMemoryBytes
 		existing.Attributes = cloneAttributes(req.Attributes)
 		existing.Devices = devicehealth.Clone(req.Devices)
+		existing.AllowHostSandbox = req.AllowHostSandbox
 		existing.Status = StatusHealthy
 		existing.LastHeartbeatAt = a.clock()
 		existing.ConsecutiveFailures = 0
@@ -221,6 +222,7 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *Registe
 			AllocatableMemoryBytes: req.AllocatableMemoryBytes,
 			Attributes:             cloneAttributes(req.Attributes),
 			Devices:                devicehealth.Clone(req.Devices),
+			AllowHostSandbox:       req.AllowHostSandbox,
 			Status:                 StatusHealthy,
 			RegisteredAt:           now,
 			LastHeartbeatAt:        now,
@@ -358,6 +360,19 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *ClaimSlotReq)
 	if existingLeaseID, ok := state.LeaseKeys[leaseKey]; ok {
 		if existingLease, found := state.Leases[existingLeaseID]; found {
 			if proc, procOK := state.Processes[existingLease.ProcessID]; procOK && proc.Status != StatusDead {
+				// Reuse must satisfy the SAME capability predicate as fresh allocation, otherwise
+				// a lease granted before the capability was withdrawn would silently hand a host
+				// task back to a worker that no longer opted in (INV-3).
+				if req.RequireHostSandbox && !proc.AllowHostSandbox {
+					// Fail closed WITHOUT touching the lease: unlike the DEAD-owner branch above,
+					// this worker may still be executing the task, so releasing or transferring
+					// the slot here would risk double execution. The caller keeps retrying and the
+					// lease frees through the normal release/outcome flow.
+					return &ClaimSlotResp{
+						Granted: false,
+						Reason:  hostSandboxClaimDeniedReason,
+					}, nil
+				}
 				return &ClaimSlotResp{
 					Granted:   true,
 					LeaseID:   existingLease.LeaseID,
@@ -373,11 +388,20 @@ func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *ClaimSlotReq)
 		}
 	}
 
-	selected, found := selectLeastLoadedWorker(state.Processes, requiredArch)
+	selected, found := selectLeastLoadedWorker(state.Processes, claimFilter{
+		requiredArch:       requiredArch,
+		requireHostSandbox: req.RequireHostSandbox,
+	})
 	if !found {
+		reason := "no healthy worker with available capacity"
+		if req.RequireHostSandbox {
+			// Never fall back to a container-only worker: the caller keeps the node QUEUED_SLOT
+			// and retries, so a worker upgraded with --allow-host-sandbox can serve it later.
+			reason = hostSandboxClaimDeniedReason
+		}
 		return &ClaimSlotResp{
 			Granted: false,
-			Reason:  "no healthy worker with available capacity",
+			Reason:  reason,
 		}, nil
 	}
 
@@ -630,7 +654,18 @@ func (a *ProcessRegistryActor) ReminderCall(_ string, _ []byte, _ string, _ stri
 	}
 }
 
-func selectLeastLoadedWorker(processes map[string]ProcessRecord, requiredArch string) (ProcessRecord, bool) {
+// claimFilter carries the capability constraints a slot claim must satisfy. It is a struct
+// rather than positional parameters so a new constraint never silently shifts an existing one.
+type claimFilter struct {
+	requiredArch       string
+	requireHostSandbox bool
+}
+
+// hostSandboxClaimDeniedReason is the retry reason reported when a host-sandbox claim finds no
+// capability-advertising worker. It names the operator remedy instead of blaming capacity.
+const hostSandboxClaimDeniedReason = "no healthy worker allows host sandbox execution (requires --allow-host-sandbox)"
+
+func selectLeastLoadedWorker(processes map[string]ProcessRecord, filter claimFilter) (ProcessRecord, bool) {
 	var (
 		best  ProcessRecord
 		found bool
@@ -642,7 +677,10 @@ func selectLeastLoadedWorker(processes map[string]ProcessRecord, requiredArch st
 		if proc.MaxConcurrency <= 0 || proc.ActiveSlots >= proc.MaxConcurrency {
 			continue
 		}
-		if requiredArch != "" && !strings.EqualFold(strings.TrimSpace(proc.Arch), requiredArch) {
+		if filter.requireHostSandbox && !proc.AllowHostSandbox {
+			continue
+		}
+		if filter.requiredArch != "" && !strings.EqualFold(strings.TrimSpace(proc.Arch), filter.requiredArch) {
 			continue
 		}
 		if !found || isBetterWorker(proc, best) {

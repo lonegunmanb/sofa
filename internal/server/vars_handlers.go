@@ -613,9 +613,8 @@ func (s *Server) handleForkRun(w http.ResponseWriter, r *http.Request) {
 			redactText(planErr.Error(), sensitiveValues))
 		return
 	}
-	if !s.cfg.DevMode && planHasHostSandbox(newPlanned) {
-		writeJSONError(w, http.StatusUnprocessableEntity,
-			`sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`)
+	if !s.hostSandboxAllowed() && planHasHostSandbox(newPlanned) {
+		writeJSONError(w, http.StatusUnprocessableEntity, hostSandboxRejection)
 		return
 	}
 

@@ -1571,21 +1571,41 @@ worker "check" {
 		return resp, body
 	}
 
-	t.Run("non-dev rejects root host sandbox with 422", func(t *testing.T) {
+	t.Run("default distributed server rejects root host sandbox with 422 and the exact message", func(t *testing.T) {
 		srv, backend, store := newTestServer(t, nil)
 		resp, body := postRun(t, srv, "run-host-root", buildTestSofaplanBytes(t, hostRootPlan))
 		require.Equal(t, http.StatusUnprocessableEntity, resp.StatusCode)
-		require.Contains(t, decodeErrorBody(t, body), `sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`)
+		require.Equal(t, `sandbox runtime "host" requires "sofa server --dev" or "--allow-host-sandbox"`, decodeErrorBody(t, body))
 		require.Empty(t, backend.startCalls, "StartRun must NOT be called when the host sandbox guard rejects the plan")
 		_, statErr := store.Stat(context.Background(), "runs/run-host-root/plan/plan.sofaplan")
 		require.ErrorIs(t, statErr, blob.ErrNotFound)
+	})
+
+	t.Run("distributed --allow-host-sandbox accepts root host sandbox", func(t *testing.T) {
+		srv, backend, _ := newTestServer(t, func(c *server.Config) {
+			c.DevMode = false
+			c.AllowHostSandbox = true
+		})
+		resp, body := postRun(t, srv, "run-host-allowed", buildTestSofaplanBytes(t, hostRootPlan))
+		require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+		require.Len(t, backend.startCalls, 1)
+	})
+
+	t.Run("distributed --allow-host-sandbox accepts a nested module host sandbox", func(t *testing.T) {
+		srv, backend, _ := newTestServer(t, func(c *server.Config) {
+			c.DevMode = false
+			c.AllowHostSandbox = true
+		})
+		resp, body := postRun(t, srv, "run-host-nested-allowed", buildTestSofaplanBytesWithFiles(t, nestedHostPlanFiles))
+		require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+		require.Len(t, backend.startCalls, 1)
 	})
 
 	t.Run("non-dev rejects nested module host sandbox with 422", func(t *testing.T) {
 		srv, backend, _ := newTestServer(t, nil)
 		resp, body := postRun(t, srv, "run-host-nested", buildTestSofaplanBytesWithFiles(t, nestedHostPlanFiles))
 		require.Equal(t, http.StatusUnprocessableEntity, resp.StatusCode)
-		require.Contains(t, decodeErrorBody(t, body), `sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`)
+		require.Contains(t, decodeErrorBody(t, body), `sandbox runtime "host" requires "sofa server --dev" or "--allow-host-sandbox"`)
 		require.Empty(t, backend.startCalls)
 	})
 
@@ -1658,7 +1678,7 @@ action "tool" "list" {
 		srv, backend, store := newTestServer(t, nil)
 		resp, body := submitSofaplanRun(t, srv, "run-host-action", buildTestSofaplanBytes(t, hostRootPlan))
 		require.Equal(t, http.StatusUnprocessableEntity, resp.StatusCode)
-		require.Contains(t, decodeErrorBody(t, body), `sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`)
+		require.Contains(t, decodeErrorBody(t, body), `sandbox runtime "host" requires "sofa server --dev" or "--allow-host-sandbox"`)
 		require.Empty(t, backend.startCalls, "StartRun must NOT be called when the host sandbox guard rejects the plan")
 		_, statErr := store.Stat(context.Background(), "runs/run-host-action/plan/plan.sofaplan")
 		require.ErrorIs(t, statErr, blob.ErrNotFound)
@@ -1669,6 +1689,16 @@ action "tool" "list" {
 			c.DevMode = true
 		})
 		resp, body := submitSofaplanRun(t, srv, "run-host-action-dev", buildTestSofaplanBytes(t, hostRootPlan))
+		require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
+		require.Len(t, backend.startCalls, 1)
+	})
+
+	t.Run("distributed --allow-host-sandbox accepts host sandbox referenced by a tool action", func(t *testing.T) {
+		srv, backend, _ := newTestServer(t, func(c *server.Config) {
+			c.DevMode = false
+			c.AllowHostSandbox = true
+		})
+		resp, body := submitSofaplanRun(t, srv, "run-host-action-allowed", buildTestSofaplanBytes(t, hostRootPlan))
 		require.Equal(t, http.StatusCreated, resp.StatusCode, string(body))
 		require.Len(t, backend.startCalls, 1)
 	})
@@ -1738,7 +1768,7 @@ action "tool" "list" {
 	srv, backend, _ := newTestServer(t, nil)
 	resp, body := submitSofaplanRun(t, srv, "run-host-action-nested", buildTestSofaplanBytesWithFiles(t, nestedHostPlanFiles))
 	require.Equal(t, http.StatusUnprocessableEntity, resp.StatusCode)
-	require.Contains(t, decodeErrorBody(t, body), `sandbox runtime "host" is only allowed in single-node "sofa server --dev" mode`)
+	require.Contains(t, decodeErrorBody(t, body), `sandbox runtime "host" requires "sofa server --dev" or "--allow-host-sandbox"`)
 	require.Empty(t, backend.startCalls)
 }
 

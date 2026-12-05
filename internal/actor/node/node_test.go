@@ -30,6 +30,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/provider"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
@@ -3440,4 +3441,64 @@ func TestNodeActor_SeedReusedNodeResetForRerun(t *testing.T) {
 	assert.Equal(t, node.StatusPending, state.Status, "a fenced seed must leave the rerun pending")
 	assert.Nil(t, state.Outcome, "a fenced seed must not install the reused outcome")
 	assert.Nil(t, state.ReusedFrom)
+}
+
+// TestNodeActor_ClaimRequestsHostCapabilityForHostSandbox pins the claim wire contract: a node
+// whose selected sandbox runs on the host must ask the registry for a host-capable worker AND
+// drop the container platform arch restriction, because the serving worker's own GOOS/GOARCH is
+// what matters. Container sandboxes keep both behaviors unchanged.
+func TestNodeActor_ClaimRequestsHostCapabilityForHostSandbox(t *testing.T) {
+	cases := []struct {
+		name             string
+		runtime          string
+		requiredArch     string
+		wantHost         bool
+		wantRequiredArch string
+	}{
+		{
+			name:             "host sandbox claims host capability and drops the container arch",
+			runtime:          sandboxspec.HostRuntime,
+			requiredArch:     "linux/arm64",
+			wantHost:         true,
+			wantRequiredArch: "",
+		},
+		{
+			name:             "container sandbox keeps the container arch",
+			runtime:          "podman",
+			requiredArch:     "linux/arm64",
+			wantHost:         false,
+			wantRequiredArch: "linux/arm64",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			runID := "run-host-claim"
+			nodeAddr := "worker.impl"
+			rig := newTestRig(t, runID, nodeAddr)
+
+			req := baseStartReq(runID, nodeAddr)
+			req.RequiredArch = tc.requiredArch
+			req.Sandboxes = map[string]sandboxspec.SandboxConfig{
+				"sandbox.pool": {Runtime: tc.runtime},
+			}
+			req.Worker = workerspec.Config{
+				Sandbox: cty.ObjectVal(map[string]cty.Value{
+					"address": cty.StringVal("sandbox.pool"),
+					"kind":    cty.StringVal("sandbox"),
+					"name":    cty.StringVal("pool"),
+				}),
+			}
+
+			resp, err := rig.actor.StartOrResume(ctx, req)
+			require.NoError(t, err)
+			require.True(t, resp.Accepted)
+			require.Len(t, rig.slots.claimCalls, 1)
+
+			claim := rig.slots.claimCalls[0]
+			assert.Equal(t, tc.wantHost, claim.RequireHostSandbox)
+			assert.Equal(t, tc.wantRequiredArch, claim.RequiredArch)
+		})
+	}
 }

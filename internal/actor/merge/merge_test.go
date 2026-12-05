@@ -269,6 +269,12 @@ func (m *fakeSlotManager) ActiveCount() int {
 	return len(m.active)
 }
 
+func (m *fakeSlotManager) Claims() []registry.ClaimSlotReq {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return slices.Clone(m.claims)
+}
+
 type dispatchedMergeCall struct {
 	AppID string
 	Req   daemon.RunMergeCandidateRequest
@@ -1435,6 +1441,66 @@ func TestMergeActor_CandidateTicketCarriesMergeStrategy(t *testing.T) {
 			started := disp.Started()
 			require.Len(t, started, 1)
 			assert.Equal(t, tc.want, started[0].Req.Strategy, "dispatch must forward the persisted strategy")
+		})
+	}
+}
+
+// TestMergeActor_ClaimRequestsHostCapabilityForHostSandbox pins the claim wire contract for the
+// merge path: a host sandbox ticket must ask the registry for a host-capable worker and drop the
+// container platform arch restriction, while a container ticket keeps both unchanged.
+func TestMergeActor_ClaimRequestsHostCapabilityForHostSandbox(t *testing.T) {
+	cases := []struct {
+		name             string
+		sandbox          sandboxspec.SandboxConfig
+		wantHost         bool
+		wantRequiredArch string
+	}{
+		{
+			name:             "host sandbox claims host capability without a container arch",
+			sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime},
+			wantHost:         true,
+			wantRequiredArch: "",
+		},
+		{
+			name:             "container sandbox does not claim host capability",
+			sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+			wantHost:         false,
+			wantRequiredArch: "linux/arm64",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName("run-claim", "merge.int"))
+			require.NoError(t, err)
+
+			slots := newFakeSlotManager(2)
+			disp := &fakeMergeWorkerDispatcher{}
+			a, _ := newTestMergeActor(t, actorID, slots, disp, &fakeConfigResolver{}, &fakeRunMergeNotifier{}, &fakeReminderScheduler{})
+
+			resp, err := a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+				RunID:           "run-claim",
+				MergeNodeAddr:   "merge.int",
+				MergeEpoch:      1,
+				SourceNodeAddr:  "worker.a",
+				SourceEpoch:     1,
+				RepoURL:         "https://example.com/org/repo.git",
+				BasedSource:     "main",
+				BaseSHA:         sha1,
+				CandidateBranch: "sofa/work/run-claim/a",
+				RequiredArch:    "linux/arm64",
+				Sandbox:         tc.sandbox,
+			})
+			require.NoError(t, err)
+			require.True(t, resp.Accepted)
+
+			claims := slots.Claims()
+			require.Len(t, claims, 1)
+			assert.Equal(t, tc.wantHost, claims[0].RequireHostSandbox)
+			assert.Equal(t, tc.wantRequiredArch, claims[0].RequiredArch)
 		})
 	}
 }

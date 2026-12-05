@@ -49,6 +49,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 		metaFlags      []string
 		ignoredGPUIDs  []string
 		disableGPU     bool
+		allowHost      bool
 		bf             blobStoreFlags
 	)
 
@@ -61,12 +62,13 @@ func newWorkerCommand(opts Options) *cobra.Command {
 			lookup := lookupEnvFunc(opts)
 
 			capacityFlags := hostCapacityFlags{
-				MemoryReserve: memoryReserve,
-				CPUReserve:    cpuReserve,
-				Meta:          metaFlags,
-				IgnoredGPUIDs: ignoredGPUIDs,
-				DisableGPU:    disableGPU,
-				Reader:        opts.HostReader,
+				MemoryReserve:    memoryReserve,
+				CPUReserve:       cpuReserve,
+				Meta:             metaFlags,
+				IgnoredGPUIDs:    ignoredGPUIDs,
+				DisableGPU:       disableGPU,
+				AllowHostSandbox: allowHost,
+				Reader:           opts.HostReader,
 			}
 			// A standalone worker hard-fails on a missing NVIDIA CDI spec: a GPU worker that
 			// cannot start GPU containers is useless. `sofa server --dev` degrades instead.
@@ -168,6 +170,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 			wd, err := workerDaemonNew(daemon.Options{
 				AppID:                  resolvedAppID,
 				DevMode:                false,
+				AllowHostSandbox:       allowHost,
 				MaxConcurrency:         maxConcurrency,
 				Arch:                   platform.Key(),
 				TotalMilliCPU:          resolvedHost.Capacity.TotalMilliCPU,
@@ -294,6 +297,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "node label key=value (repeatable)")
 	cmd.Flags().StringSliceVar(&ignoredGPUIDs, "ignored-gpu-ids", nil, "GPU device UUIDs to skip, comma-separated or repeated (case-insensitive)")
 	cmd.Flags().BoolVar(&disableGPU, "disable-gpu", false, "run as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
+	cmd.Flags().BoolVar(&allowHost, "allow-host-sandbox", false, `accept "sandbox { runtime = \"host\" }" work on this machine (advertised as "host" in the runtime capability; the control plane must also allow it)`)
 	bindBlobStoreFlags(cmd, &bf)
 	return cmd
 }

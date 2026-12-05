@@ -52,6 +52,7 @@ type ProcessRecord struct {
 	AllocatableMemoryBytes uint64                        `json:"allocatable_memory_bytes"`
 	Attributes             map[string]string             `json:"attributes,omitempty"`
 	Devices                []wontonsched.NodeDeviceGroup `json:"devices,omitempty"`
+	AllowHostSandbox       bool                          `json:"allow_host_sandbox,omitempty"`
 	Status                 ProcessStatus                 `json:"status"`
 	RegisteredAt           time.Time                     `json:"registered_at"`
 	LastHeartbeatAt        time.Time                     `json:"last_heartbeat_at"`
@@ -105,6 +106,7 @@ type RegisterProcessReq struct {
 	AllocatableMemoryBytes uint64                        `json:"allocatable_memory_bytes"`
 	Attributes             map[string]string             `json:"attributes,omitempty"`
 	Devices                []wontonsched.NodeDeviceGroup `json:"devices,omitempty"`
+	AllowHostSandbox       bool                          `json:"allow_host_sandbox,omitempty"`
 }
 
 // RegisterProcessResp confirms process registration and health status.
@@ -146,6 +148,10 @@ type ClaimSlotReq struct {
 	OwnerActorType string `json:"owner_actor_type"`
 	OwnerActorID   string `json:"owner_actor_id"`
 	RequiredArch   string `json:"required_arch,omitempty"`
+	// RequireHostSandbox restricts the claim to workers that opted into host sandbox execution.
+	// It never falls back to a container-only worker: an ineligible pool yields Granted=false so
+	// the caller keeps retrying instead of silently running on the wrong worker.
+	RequireHostSandbox bool `json:"require_host_sandbox,omitempty"`
 }
 
 // ClaimSlotResp describes whether a slot was granted and which worker owns it.
