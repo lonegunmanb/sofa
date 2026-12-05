@@ -82,6 +82,9 @@ type branchFenceInvoker struct {
 	run     *branchLedgerRunStub
 	events  []node.NodeEventNotification
 	methods []string
+	// branchGate holds every RunActor.RegisterManagedBranch delivery until the test closes it, so
+	// the durable outbox can be observed while the first row is still unacknowledged.
+	branchGate chan struct{}
 }
 
 func (i *branchFenceInvoker) setActor(a *node.NodeActor) {
@@ -122,6 +125,13 @@ func (i *branchFenceInvoker) InvokeActor(ctx context.Context, actorType, actorID
 		var req node.RegisterManagedBranchReq
 		if err := json.Unmarshal(payload, &req); err != nil {
 			return nil, err
+		}
+		if gate := i.branchGate; gate != nil {
+			select {
+			case <-gate:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
 		}
 		if err := i.run.register(req); err != nil {
 			return json.Marshal(map[string]any{"ok": false, "error_code": "CONFLICT", "error_message": err.Error()})
@@ -189,7 +199,12 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 	rig := newTestRig(t, runID, nodeAddr)
 	bomb := &bombRunNotifier{fakeRunNotifier: rig.runNotify, t: t}
 	runStub := &branchLedgerRunStub{runID: runID, ledger: git.NewLedger(git.SourceRef{URL: repo, Branch: "main"})}
-	invoker := &branchFenceInvoker{actorID: rig.actorID, runID: runID, run: runStub}
+	invoker := &branchFenceInvoker{
+		actorID:    rig.actorID,
+		runID:      runID,
+		run:        runStub,
+		branchGate: make(chan struct{}),
+	}
 
 	bus, err := relay.NewInMemoryBus(relay.NewTurnLockedInvoker(invoker))
 	require.NoError(t, err)
@@ -260,11 +275,13 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 	require.True(t, workResp.OK, "own work branch must register locally: %+v", workResp)
 	assert.Less(t, workElapsed, registerBudget, "work-branch registration must not block on a RunActor turn")
 
-	// Both rows are durable before the first publish, so a crash cannot lose them.
+	// Both rows are durable before the first delivery is acknowledged, so a crash cannot lose them.
 	queued := readBranchOutbox(t, rig)
 	require.Len(t, queued.PendingBranchRegs, 2, "every accepted registration must be queued durably")
 
-	// The relay delivers both rows to the RunActor and the ack path drains the queue.
+	// Release the delivery gate: the relay delivers both rows to the RunActor and the ack path
+	// drains the queue.
+	close(invoker.branchGate)
 	waitBusIdle(t, bus)
 
 	bomb.mu.Lock()
@@ -291,15 +308,22 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 	assert.Equal(t, git.KindWorkBranch, workEntry.Kind)
 	assert.Equal(t, sha1, workEntry.BaseSHA)
 
-	// The state event that trails the registrations carries the branch snapshot, which is how the
+	// Any node event emitted after the registrations carries the branch snapshot, which is how the
 	// RunActor converges without one RPC per registration.
+	wantSnapshot := []git.BranchEntry{
+		{RepoURL: repo, Branch: ckptBranch, BaseSHA: sha1, Kind: git.KindCheckpointBranch, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
+		{RepoURL: repo, Branch: workBranch, BaseSHA: sha1, Kind: git.KindWorkBranch, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
+	}
+	pauseResp, err := actor.PauseNode(ctx, &node.PauseNodeReq{Mode: "immediate", Reason: "fence check"})
+	require.NoError(t, err)
+	assert.Equal(t, wantSnapshot, pauseResp.RegisteredBranches,
+		"the pause response must expose the branches the node registered locally")
+	waitBusIdle(t, bus)
+
 	events := invoker.recordedEvents()
 	require.NotEmpty(t, events, "the node event must still reach the RunActor")
 	last := events[len(events)-1]
-	assert.Equal(t, []git.BranchEntry{
-		{RepoURL: repo, Branch: ckptBranch, BaseSHA: sha1, Kind: git.KindCheckpointBranch, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
-		{RepoURL: repo, Branch: workBranch, BaseSHA: sha1, Kind: git.KindWorkBranch, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
-	}, last.RegisteredBranches)
+	assert.Equal(t, wantSnapshot, last.RegisteredBranches)
 
 	// Head-of-line: the branch rows were published before the state event.
 	methods := invoker.recordedMethods()
