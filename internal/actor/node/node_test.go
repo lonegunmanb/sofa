@@ -52,6 +52,16 @@ type memoryStateManager struct {
 	persisted map[string][]byte
 	staged    map[string]stagedEntry
 	saveCount int
+	// failReads makes every read fail, so the outbox retry path can be exercised under a
+	// transient state-store error.
+	failReads bool
+}
+
+// setFailReads toggles transient read failures for the outbox retry tests.
+func (m *memoryStateManager) setFailReads(fail bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.failReads = fail
 }
 
 type stagedEntry struct {
@@ -86,6 +96,9 @@ func (m *memoryStateManager) Add(_ context.Context, stateName string, value any)
 func (m *memoryStateManager) Get(_ context.Context, stateName string, reply any) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failReads {
+		return errors.New("transient state read failure")
+	}
 	if entry, ok := m.staged[stateName]; ok {
 		if entry.remove {
 			return fmt.Errorf("state %q marked for removal", stateName)
@@ -124,6 +137,9 @@ func (m *memoryStateManager) Remove(_ context.Context, stateName string) error {
 func (m *memoryStateManager) Contains(_ context.Context, stateName string) (bool, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.failReads {
+		return false, errors.New("transient state read failure")
+	}
 	if entry, ok := m.staged[stateName]; ok {
 		return !entry.remove, nil
 	}
@@ -339,6 +355,12 @@ func (f *fakeReminderScheduler) UnregisterSlotRetryReminder(_ context.Context, _
 	defer f.mu.Unlock()
 	f.unregistered = append(f.unregistered, reminderName)
 	return nil
+}
+
+func (f *fakeReminderScheduler) unregisteredNames() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.unregistered...)
 }
 
 func (f *fakeReminderScheduler) registeredCount(name string) int {
@@ -4734,4 +4756,60 @@ func TestNodeActor_AllFourWakePathsReturnImmediatelyUnderSlowDispatcher(t *testi
 	require.Equal(t, node.StatusRunning, live.Status)
 	assert.Len(t, rig.workers.startCalls, 4, "each wake must dispatch the node exactly once")
 	assert.Empty(t, rig.runNotify.events, "async mode must never call RunActor inline")
+}
+
+// readPersistedAcks returns the durable outbox rows without requiring a dispatch spec, so the
+// retry path can be asserted on a node that has never claimed a slot.
+func readPersistedAcks(t *testing.T, rig *testRig) []node.NodeEventNotification {
+	t.Helper()
+	rig.sm.mu.Lock()
+	raw := append([]byte(nil), rig.sm.persisted["node_actor_v1"]...)
+	rig.sm.mu.Unlock()
+	require.NotEmpty(t, raw, "node state must be committed")
+	var doc committedNodeState
+	require.NoError(t, json.Unmarshal(raw, &doc))
+	return doc.PendingEventAcks
+}
+
+// TestNodeActor_AckRetryReminderSurvivesStateLoadFailure pins the QC-001 invariant: a transient
+// state read failure must never be mistaken for an empty outbox. In async mode the ack reminder is
+// the only thing that republishes a durable PendingEventAcks head, so disarming it on a failed read
+// strands the message until some unrelated event happens to deliver it.
+func TestNodeActor_AckRetryReminderSurvivesStateLoadFailure(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-node-ack-load-failure"
+	nodeAddr := "worker.ack.load"
+	rig := newTestRig(t, runID, nodeAddr)
+	pub := &recordingRelayPublisher{}
+	actor := rig.newRelayModeActor(pub)
+
+	// Stage one durable outbox row through the real 060c/081a operator flow.
+	raiseAndAnswerTrap(t, actor, runID, nodeAddr, "card-load")
+	require.Len(t, pub.outboxIDs(), 1, "the trap answer must be relayed as the outbox head")
+	require.Len(t, readPersistedAcks(t, rig), 1)
+
+	// The retry tick now hits a transient state-store failure.
+	rig.sm.setFailReads(true)
+	actor.ReminderCall(node.DefaultEventAckReminderName, nil, "", "")
+	rig.sm.setFailReads(false)
+
+	assert.NotContains(t, rig.reminders.unregisteredNames(), node.DefaultEventAckReminderName,
+		"a failed state read must never disarm the ack retry reminder")
+	require.Len(t, readPersistedAcks(t, rig), 1,
+		"the outbox row must stay durable across the failed read")
+
+	// Once the store recovers the retry republishes the identical head, so nothing is stranded.
+	actor.ReminderCall(node.DefaultEventAckReminderName, nil, "", "")
+	ids := pub.outboxIDs()
+	require.Len(t, ids, 2, "the retry must republish the head after the store recovers")
+	assert.Equal(t, ids[0], ids[1], "the retry must republish the identical MessageID")
+
+	// Positive control: a successful read of an empty outbox still unregisters the reminder.
+	ackResp, err := actor.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: ids[0], Verdict: protocol.AckAccepted})
+	require.NoError(t, err)
+	require.True(t, ackResp.Cleared)
+	require.True(t, ackResp.Empty)
+	actor.ReminderCall(node.DefaultEventAckReminderName, nil, "", "")
+	assert.Contains(t, rig.reminders.unregisteredNames(), node.DefaultEventAckReminderName,
+		"a confirmed-empty outbox must unregister the reminder")
 }

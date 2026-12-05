@@ -99,6 +99,25 @@ identifiers. It is purely additive and cannot change any existing path.
 - [x] T026 Confirm `git status --porcelain` lists only the whitelist paths
 - [x] T027 Record the RED evidence and the final gate outputs in this file and in the slice summary
 
+## Phase 7: QC rework — QC-001 (`OUTBOX_LOAD_FAILURE_DROPS_RETRY`)
+
+### Tests
+
+- [x] T028 [US2] Append `TestNodeActor_AckRetryReminderSurvivesStateLoadFailure` plus the
+  `memoryStateManager.setFailReads` toggle, `fakeReminderScheduler.unregisteredNames` and
+  `readPersistedAcks` helpers: stage one durable trap-answer row, fail every state read, fire
+  `ReminderCall(DefaultEventAckReminderName)`, and assert the ack reminder is **not** unregistered
+  and the row stays durable
+- [x] T029 [US2] Run the new test and record the observed RED failure (see RED evidence R4)
+
+### Implementation
+
+- [x] T030 [US2] Split the collapsed `err != nil || len(state.PendingEventAcks) == 0` branch in
+  `publishPendingNodeEventsAsync`: a load error unlocks and returns **without** touching the
+  reminder; only a successful read of an actually empty outbox unregisters it
+- [x] T031 [US2] Re-run the Phase 7 test and the full node suite and confirm green
+- [x] T032 [US2] Re-run all four verification gates
+
 ## RED evidence (observed, not assumed)
 
 ### R1 — `T008` / `TestNodeActor_TrapAnswerPreservedBehindUnackedSucceededInDirectMode`
@@ -135,6 +154,23 @@ with `assert.Greater(t, intResp.Epoch, uint64(0))` — the queued-slot outcome i
 the subsequent `TryDispatch` advancing the node to `StatusRunning`. No production code changed for
 this fix.
 
+### R4 — `T029` / `TestNodeActor_AckRetryReminderSurvivesStateLoadFailure` (QC-001)
+
+```
+--- FAIL: TestNodeActor_AckRetryReminderSurvivesStateLoadFailure (0.00s)
+    node_test.go:4796:
+        	Error:      	[]string{"node-ack-retry"} should not contain "node-ack-retry"
+        	Messages:   	a failed state read must never disarm the ack retry reminder
+FAIL
+```
+
+Confirmed QC-001: `publishPendingNodeEventsAsync` collapsed the load-error and empty-outbox cases
+into one branch that unconditionally called `unregisterEventAckReminder`. In async mode that reminder
+is the only recurring driver of outbox delivery, so a transient read failure disarmed the sole retry
+while the `PendingEventAcks` head stayed durable — the message was stranded until some unrelated
+event happened to deliver it. The sibling helper `flushPendingNodeEventAcks` already had the correct
+split (return on error, unregister only on a confirmed-empty read); the two now agree.
+
 ## Verification gates (observed)
 
 ```
@@ -153,8 +189,8 @@ ok  	github.com/lonegunmanb/sofa/internal/server	1.361s
 ok  	github.com/lonegunmanb/sofa/internal/worker/runner	1.856s
 ... (all packages ok, exit 0)
 
-$ go test ./internal/actor/node/... -count=1 -race -run 'TestNodeActor_TrapAnswer|TestNodeActor_AsyncOutbox|TestNodeActor_AllFourWakePaths|TestNodeActor_Outbox|TestNodeActor_DaprMode'
-ok  	github.com/lonegunmanb/sofa/internal/actor/node	2.302s
+$ go test ./internal/actor/node/... -count=1 -race -run 'TestNodeActor_(AckRetryReminder|TrapAnswer|AsyncOutbox|AllFourWakePaths|Outbox|DaprMode)'
+ok  	github.com/lonegunmanb/sofa/internal/actor/node	2.305s
 ```
 
 ## Notes / deviations from the blueprint

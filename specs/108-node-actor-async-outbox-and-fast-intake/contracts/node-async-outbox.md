@@ -56,7 +56,12 @@ Guarantees
 func (a *NodeActor) publishPendingNodeEventsAsync(ctx context.Context)
 ```
 
-1. Under `a.mu`: if `PendingEventAcks` is empty → unlock, `unregisterEventAckReminder(ctx)`, return.
+1. Under `a.mu`: load the state.
+   - **Load error** → unlock and return **without touching the reminder**. A failed read says
+     nothing about the durable outbox, and this reminder is the only thing that republishes a
+     pending head in async mode; disarming it strands the row (QC-001).
+   - **Successful read, `PendingEventAcks` empty** → unlock, `unregisterEventAckReminder(ctx)`,
+     return. Only a confirmed-empty outbox may retire the retry.
 2. Clone `head := PendingEventAcks[0]`, unlock.
 3. `ensureEventAckReminder(ctx, protocol.DefaultOutboxRetryPeriod)` (5 s fallback cadence).
 4. Publish:
@@ -111,3 +116,4 @@ with a non-matching lease still returns `Handled: false`.
 | F4 | A trap entry never mutates shape under later status upserts | status upsert replacing a trap row |
 | F5 | Outbox empty ⇒ ack reminder unregistered | reminder left armed with an empty outbox |
 | F6 | Outbox non-empty after a clear ⇒ head re-published immediately | next head waiting a full 5 s retry |
+| F7 | A failed state read never unregisters the ack reminder | reminder disarmed while `PendingEventAcks` is still durable |

@@ -315,7 +315,15 @@ func (a *NodeActor) publishPendingNodeEventsAsync(ctx context.Context) {
 
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
-	if err != nil || len(state.PendingEventAcks) == 0 {
+	if err != nil {
+		// A transient read failure says nothing about the durable outbox, and this reminder is the
+		// only thing that republishes a pending head in async mode. Keep it armed so the row is
+		// retried instead of being stranded behind a silent disarm.
+		a.mu.Unlock()
+		return
+	}
+	if len(state.PendingEventAcks) == 0 {
+		// Only a successful read of an actually empty outbox may retire the retry.
 		a.mu.Unlock()
 		a.unregisterEventAckReminder(ctx)
 		return
