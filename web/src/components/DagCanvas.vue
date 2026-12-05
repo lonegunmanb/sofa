@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, onUpdated, ref, shallowRef, watch } from 'vue'
-import type { NodeRunSummary, NodeStatus } from '../api/types'
+import type { NodeRunSummary, NodeStatus, ReusedNodeOrigin } from '../api/types'
 import {
   buildDagGeometryKey,
   buildDagLayout,
@@ -33,6 +33,7 @@ const emit = defineEmits<{
   (e: 'toggle-expand', nodeAddr: string): void
   (e: 'share-node-url', nodeAddr: string): void
   (e: 'toggle-unfold-groups'): void
+  (e: 'open-reused-node', payload: { runId: string; nodeAddr: string }): void
 }>()
 
 const MIN_ZOOM = 0.18
@@ -154,6 +155,17 @@ const liveNodes = computed(() => {
 function liveNode(item: DagLayoutNode): NodeRunSummary | undefined {
   if (!item.node) return undefined
   return liveNodes.value.get(item.id) ?? item.node
+}
+
+/** Diverge provenance carried by the live node summary, if any. */
+function provenanceOf(
+  item: DagLayoutNode
+): { reusedFrom?: ReusedNodeOrigin; overridden: boolean } | null {
+  const node = liveNode(item)
+  if (!node) return null
+  const reusedFrom = node.reused_from
+  const overridden = node.overridden === true
+  return reusedFrom || overridden ? { reusedFrom, overridden } : null
 }
 
 function statusOf(item: DagLayoutNode): NodeStatus {
@@ -1033,6 +1045,30 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
             </template>
           </span>
         </div>
+        <div v-if="provenanceOf(item)" class="dag-card-provenance">
+          <button
+            v-if="provenanceOf(item).reusedFrom"
+            type="button"
+            class="provenance-badge reused"
+            data-testid="dag-node-reused"
+            :title="`source run ${provenanceOf(item).reusedFrom.source_run_id}`"
+            @click.stop="
+              emit('open-reused-node', {
+                runId: provenanceOf(item).reusedFrom.source_run_id,
+                nodeAddr: item.id
+              })
+            "
+          >
+            Reused
+          </button>
+          <span
+            v-if="provenanceOf(item).overridden"
+            class="provenance-badge overridden"
+            data-testid="dag-node-overridden"
+          >
+            Overridden
+          </span>
+        </div>
         <div class="node-title mono">{{ item.label }}</div>
         <div v-if="!isExpanded(item.id)" class="node-sub muted mono">
           {{ item.modulePrefix || item.id }}
@@ -1245,6 +1281,41 @@ defineExpose({ focusNode, fitGraph, panX, panY, zoom, cameraCommitCount })
 
 .is-hot-live {
   opacity: 1;
+}
+
+.dag-card-provenance {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.provenance-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 0.62rem;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.provenance-badge.reused {
+  border-color: var(--purple);
+  color: var(--purple);
+  cursor: pointer;
+}
+
+.provenance-badge.reused:hover {
+  background: color-mix(in srgb, var(--purple) 14%, transparent);
+}
+
+.provenance-badge.overridden {
+  border-color: var(--accent);
+  color: var(--accent);
 }
 
 .dag-card-head {

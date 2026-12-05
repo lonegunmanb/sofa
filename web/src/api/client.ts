@@ -4,9 +4,12 @@ import type {
   ConfigScope,
   DecisionCard,
   DecisionCardStatus,
+  DivergeRunRequest,
+  DivergeRunResponse,
   EnvEntry,
   LogEvent,
   NodeDetailResponse,
+  NodeHCLResponse,
   RespondDecisionPayload,
   RunDetailResponse,
   RunStatus,
@@ -19,9 +22,12 @@ const TOKEN_STORAGE_KEY = 'sofa_api_token'
 
 export class ApiError extends Error {
   status: number
-  constructor(status: number, message: string) {
+  /** JSON-parsed error body when the response carried one. Undefined for non-JSON bodies. */
+  payload?: unknown
+  constructor(status: number, message: string, payload?: unknown) {
     super(message)
     this.status = status
+    this.payload = payload
   }
 }
 
@@ -70,15 +76,17 @@ export async function apiRequest(path: string, init: RequestInit = {}): Promise<
   })
   if (!resp.ok) {
     let msg = `HTTP ${resp.status}`
+    let payload: unknown
     try {
       const parsed = (await resp.json()) as { error?: string }
+      payload = parsed
       if (parsed?.error) {
         msg = parsed.error
       }
     } catch {
-      // ignore parse failure
+      // ignore parse failure — the body simply is not JSON
     }
-    throw new ApiError(resp.status, msg)
+    throw new ApiError(resp.status, msg, payload)
   }
   return resp
 }
@@ -126,6 +134,35 @@ export async function deleteRun(runId: string): Promise<void> {
   await apiJSON(`/api/v1/runs/${encodeURIComponent(runId)}`, {
     method: 'DELETE'
   })
+}
+
+/** Fetch the HCL that produced one node. Rejects with `ApiError(404)` when the node has no
+ * persisted HCL, which callers must treat as a graceful "editor unavailable" state. */
+export async function getNodeHCL(
+  runId: string,
+  nodeAddr: string,
+  signal?: AbortSignal
+): Promise<NodeHCLResponse> {
+  return apiJSON<NodeHCLResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/hcl`,
+    { signal }
+  )
+}
+
+/** Create a diverged run from one node of `runId`. A `422` rejects with `ApiError` whose
+ * `payload` carries the `diagnostics` array used for inline editor highlighting. */
+export async function divergeNode(
+  runId: string,
+  nodeAddr: string,
+  body: DivergeRunRequest
+): Promise<DivergeRunResponse> {
+  return apiJSON<DivergeRunResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/diverge`,
+    {
+      method: 'POST',
+      body: JSON.stringify(body)
+    }
+  )
 }
 
 /**

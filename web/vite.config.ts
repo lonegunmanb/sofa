@@ -14,7 +14,28 @@ export default defineConfig({
   },
   build: {
     outDir: 'dist',
-    emptyOutDir: true
+    emptyOutDir: true,
+    // CodeMirror + the HCL grammar are only needed once a diverge modal opens, so they live in
+    // their own lazily-fetched chunk instead of the initial dashboard bundle.
+    chunkSizeWarningLimit: 900,
+    rollupOptions: {
+      output: {
+        manualChunks(id: string) {
+          if (
+            id.includes('/node_modules/codemirror/') ||
+            id.includes('/node_modules/@codemirror/') ||
+            id.includes('/node_modules/@lezer/') ||
+            id.includes('/node_modules/codemirror-lang-hcl/') ||
+            id.includes('/node_modules/style-mod/') ||
+            id.includes('/node_modules/w3c-keyname/') ||
+            id.includes('/node_modules/crelt/')
+          ) {
+            return 'hcl-editor'
+          }
+          return undefined
+        }
+      }
+    }
   },
   test: {
     environment: 'jsdom',
@@ -24,6 +45,9 @@ export default defineConfig({
       }
     },
     setupFiles: ['./src/__tests__/setup.ts'],
+    // SFC styles are injected so tests can assert the real responsive contract (100vw/100dvh,
+    // overflow-x) instead of inferring it from which branch rendered.
+    css: true,
     globals: true
   }
 })

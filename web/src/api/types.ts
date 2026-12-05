@@ -72,6 +72,10 @@ export interface NodeRunSummary {
   depends_on?: string[]
   parent_dynamic_addr?: string
   after_steps?: RunAfterStepRecord[]
+  /** Node was copied from a sibling run instead of re-executed (`sofa diverge --reuse`). */
+  reused_from?: ReusedNodeOrigin
+  /** Node HCL was replaced/merged by a `sofa diverge` override. */
+  overridden?: boolean
 }
 
 /** One `after` chain step. The REST projection is sanitized; `summary.after_steps` keeps the trap
@@ -129,6 +133,79 @@ export interface RunDetailResponse {
   outputs?: Record<string, RunOutputView>
   created_at: string
   updated_at: string
+  /** Present when this run was produced by `sofa diverge` from another run. */
+  lineage?: DivergeLineage
+}
+
+/** Provenance recorded when a SUCCEEDED node was cloned into a diverged run rather than re-run. */
+export interface ReusedNodeOrigin {
+  source_run_id: string
+  source_epoch?: number
+}
+
+/** Parent-run lineage of a diverged run (`075b` §3.2 `DivergeLineage`). */
+export interface DivergeLineage {
+  parent_run_id: string
+  diverged_from_node?: string
+  base_mode?: DivergeBaseMode
+}
+
+export type DivergeBaseMode = 'base' | 'work_head'
+export type DivergeOverrideMode = 'merge' | 'replace'
+
+/** Symbol tables offered as HCL completion candidates. Every list is optional because the
+ * server-side projection may omit tables it does not track yet. */
+export interface AvailableSymbols {
+  sandboxes?: string[]
+  harnesses?: string[]
+  model_providers?: string[]
+  tools?: string[]
+  mcp_tools?: string[]
+  mcp_resources?: string[]
+  self_attrs?: string[]
+}
+
+/** `GET /api/v1/runs/{run_id}/nodes/{node_addr}/hcl` */
+export interface NodeHCLResponse {
+  run_id: string
+  node_addr: string
+  kind: string
+  hcl: string
+  has_work_head: boolean
+  work_head_sha?: string
+  base_sha?: string
+  available_symbols?: AvailableSymbols
+}
+
+/** One 422 validation diagnostic. `line`/`column` are 1-based when present. */
+export interface HclDiagnostic {
+  node_addr?: string
+  summary: string
+  detail?: string
+  line?: number
+  column?: number
+}
+
+/** `POST /api/v1/runs/{run_id}/nodes/{node_addr}/diverge` */
+export interface DivergeRunRequest {
+  namespace: string
+  base_mode: DivergeBaseMode
+  override_mode: DivergeOverrideMode
+  inline_hcl?: string
+  override_file?: string
+  overrides?: Record<string, string>
+  envs?: Record<string, string>
+  secrets?: Record<string, string>
+}
+
+/** `201` response for `POST /api/v1/runs/{run_id}/nodes/{node_addr}/diverge`. */
+export interface DivergeRunResponse {
+  run_id: string
+  parent_run_id?: string
+  diverged_from_node?: string
+  base_mode?: DivergeBaseMode
+  namespace?: string
+  status?: RunStatus
 }
 
 export interface DiaryInput {
