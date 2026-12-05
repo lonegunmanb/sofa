@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/git"
@@ -79,6 +80,10 @@ type Options struct {
 	Clock             func() time.Time
 	SlotRetryInterval time.Duration
 	ReminderName      string
+	// RelayPublisher, when set, enables the async outbox path and fast intake: the actor
+	// publishes only the head pending acknowledgement and never delivers a cross-actor
+	// notification inside its own turn. A nil publisher keeps the legacy synchronous path.
+	RelayPublisher relay.Publisher
 }
 
 // MergeActor manages a persistent FIFO queue and strict single in-flight serial integration
@@ -99,6 +104,7 @@ type MergeActor struct {
 	clock             func() time.Time
 	slotRetryInterval time.Duration
 	reminderName      string
+	relayPublisher    relay.Publisher
 }
 
 // NewMergeActor constructs a MergeActor with defaults and optional test/Dapr boundary overrides.
@@ -127,6 +133,7 @@ func NewMergeActor(opts Options) *MergeActor {
 		clock:             clock,
 		slotRetryInterval: interval,
 		reminderName:      remName,
+		relayPublisher:    opts.RelayPublisher,
 	}
 	if opts.ClientProvider != nil {
 		if a.configResolver == nil {
@@ -198,6 +205,11 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 	targetBranch, err := EffectiveTargetBranch(runID, mergeAddr)
 	if err != nil {
 		return nil, err
+	}
+	// In async mode RunActor owns branch registration before enqueue, so MergeActor must
+	// never call back upward from its dispatch turn.
+	if a.isAsyncMode() && !req.BranchPreRegistered {
+		return nil, fmt.Errorf("%w: candidate branch must be pre-registered", ErrInvalidTarget)
 	}
 
 	mergeEpoch := req.MergeEpoch
@@ -283,6 +295,14 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 		return nil, err
 	}
 	a.mu.Unlock()
+
+	if a.isAsyncMode() {
+		a.wakeTryDispatchAsync(ctx, "enqueue")
+		return &EnqueueCandidateResp{
+			Accepted: true,
+			Ticket:   ticket,
+		}, nil
+	}
 
 	if err := a.tryDispatchNext(ctx, true); err != nil {
 		return nil, err
@@ -484,12 +504,12 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 			LeaseKey: releaseLeaseKey,
 		})
 	}
-	if a.clientProvider != nil {
+	if a.isAsyncMode() {
 		if notice != nil {
-			a.scheduleAckRetry(ctx)
+			a.deliverPendingMergeAcks(ctx)
 		}
 		if hasQueued {
-			a.scheduleSlotRetryWake(ctx)
+			a.wakeTryDispatchAsync(ctx, "candidate_done")
 		}
 	} else {
 		if notice != nil {
@@ -607,7 +627,14 @@ func (a *MergeActor) CancelByRun(ctx context.Context, req *CancelByRunReq) (*Can
 	for _, pendingKey := range pendingKeys {
 		a.releaseMergeClaim(ctx, slotMgr, "", pendingKey)
 	}
-	_ = a.tryDispatchNext(ctx, true)
+	if a.isAsyncMode() {
+		a.deliverPendingMergeAcks(ctx)
+		if cancelledInFlight && len(state.Queue) > 0 {
+			a.wakeTryDispatchAsync(ctx, "cancel_by_run")
+		}
+	} else {
+		_ = a.tryDispatchNext(ctx, true)
+	}
 
 	return &CancelByRunResp{
 		CancelledPending:  cancelledPending,
@@ -664,6 +691,14 @@ func (a *MergeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDe
 	}
 	a.mu.Unlock()
 
+	if a.isAsyncMode() {
+		a.wakeTryDispatchAsync(ctx, "worker_dead")
+		return &OnWorkerDeadResp{
+			Handled:   true,
+			RequestID: ticket.RequestID,
+		}, nil
+	}
+
 	_ = a.tryDispatchNext(ctx, false)
 	return &OnWorkerDeadResp{
 		Handled:   true,
@@ -675,6 +710,10 @@ func (a *MergeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDe
 func (a *MergeActor) ReminderCall(reminderName string, _ []byte, _ string, _ string) {
 	ctx := context.Background()
 	if reminderName == DefaultAckRetryReminderName {
+		if a.isAsyncMode() {
+			a.deliverPendingMergeAcks(ctx)
+			return
+		}
 		a.flushPendingAcks(ctx)
 		return
 	}
@@ -774,12 +813,12 @@ func (a *MergeActor) flushPendingAcks(ctx context.Context) protocol.AckVerdict {
 		// state.LatestTargetSHA and RunActor must never call back into MergeActor (issue #16);
 		// the durable PendingAcks row stays untouched so RequestID clearing is unchanged.
 		outgoing := notice
-		if notice.Result.Status == runner.MergeStatusSucceeded {
+		if notice.Result.Status == runner.MergeStatusSucceeded &&
+			strings.TrimSpace(state.LatestTargetSHA) != "" &&
+			notice.MergeEpoch == state.LatestTargetEpoch {
 			// TrimSpace only decides whether the tip is blank; the authoritative SHA is
 			// delivered byte-for-byte so the consumer's verbatim-tip invariant holds.
-			if strings.TrimSpace(state.LatestTargetSHA) != "" {
-				outgoing.Result.LatestTargetSHA = state.LatestTargetSHA
-			}
+			outgoing.Result.LatestTargetSHA = state.LatestTargetSHA
 		}
 		notifier := a.runNotifier
 		a.mu.Unlock()
@@ -912,7 +951,7 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 
 		ticket := cloneCandidateTicket(state.Queue[0])
 		regKey := branchRegKey(ticket.RunID, ticket.MergeNodeAddr, ticket.MergeEpoch)
-		needRegisterBranch := !state.RegisteredMergeBranches[regKey]
+		needRegisterBranch := !a.isAsyncMode() && !state.RegisteredMergeBranches[regKey]
 		latestSHA := state.LatestTargetSHA
 		latestEpoch := state.LatestTargetEpoch
 		actorID := a.effectiveActorID()
@@ -1121,8 +1160,8 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 			}
 			a.mu.Unlock()
 			if failedNotice != nil {
-				if a.clientProvider != nil {
-					a.scheduleAckRetry(ctx)
+				if a.isAsyncMode() {
+					a.deliverPendingMergeAcks(ctx)
 				} else {
 					a.flushPendingAcks(ctx)
 				}
@@ -1225,8 +1264,8 @@ func (a *MergeActor) failHeadTicket(ctx context.Context, expectedReqID, errMsg s
 	}
 	a.mu.Unlock()
 
-	if a.clientProvider != nil {
-		a.scheduleAckRetry(ctx)
+	if a.isAsyncMode() {
+		a.deliverPendingMergeAcks(ctx)
 	} else {
 		a.flushPendingAcks(ctx)
 	}
@@ -1257,6 +1296,146 @@ func (a *MergeActor) snapshotTicket(ctx context.Context, requestID string) (Cand
 
 func (a *MergeActor) effectiveActorID() string {
 	return strings.TrimSpace(a.ID())
+}
+
+// isAsyncMode reports whether the actor owns a relay publisher or a Dapr client. Only the
+// pure in-memory test rig (both nil) keeps the legacy synchronous dispatch/ack behaviour.
+func (a *MergeActor) isAsyncMode() bool {
+	return a.relayPublisher != nil || a.clientProvider != nil
+}
+
+// wakeTryDispatchAsync schedules the dispatch turn without running it inline. The slot retry
+// reminder is always registered as the durable fallback for a lost pubsub signal.
+func (a *MergeActor) wakeTryDispatchAsync(ctx context.Context, reason string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	a.scheduleSlotRetryWake(ctx)
+	actorID := a.effectiveActorID()
+	if a.relayPublisher != nil && actorID != "" {
+		_ = a.relayPublisher.PublishWake(ctx, protocol.WakeEnvelope{
+			TargetActorType: ActorType,
+			TargetActorID:   actorID,
+			TargetMethod:    "TryDispatch",
+			Reason:          reason,
+		})
+	}
+}
+
+// deliverPendingMergeAcks publishes exactly the head durable acknowledgement. It never loops
+// and never calls RunActor inline: the relay settles the head through AckOutbox, which relays
+// the next head. With a Dapr client but no relay publisher the reminder owns redelivery, and
+// with no async boundary at all the legacy synchronous flush is preserved.
+func (a *MergeActor) deliverPendingMergeAcks(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return
+	}
+	if len(state.PendingAcks) == 0 {
+		remSched := a.reminderScheduler
+		actorID := a.effectiveActorID()
+		a.mu.Unlock()
+		if remSched != nil && actorID != "" {
+			_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, DefaultAckRetryReminderName)
+		}
+		return
+	}
+	notice := state.PendingAcks[0]
+	latestSHA := state.LatestTargetSHA
+	latestEpoch := state.LatestTargetEpoch
+	actorID := a.effectiveActorID()
+	publisher := a.relayPublisher
+	clientProvider := a.clientProvider
+	a.mu.Unlock()
+
+	if publisher == nil {
+		if clientProvider != nil {
+			a.scheduleAckRetry(ctx)
+			return
+		}
+		a.flushPendingAcks(ctx)
+		return
+	}
+
+	a.scheduleAckRetry(ctx)
+	env, err := buildMergeOutboxEnvelope(actorID, notice, latestSHA, latestEpoch)
+	if err != nil {
+		return
+	}
+	_ = publisher.PublishOutbox(ctx, env)
+}
+
+// AckOutbox settles one delivered outbox envelope. It clears only the row whose deterministic
+// MessageID matches, relays the new head when one remains, and unregisters the retry reminder
+// once the durable outbox is empty.
+func (a *MergeActor) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) (*protocol.AckOutboxResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return nil, errors.New("merge: ack outbox request is nil")
+	}
+
+	directive := protocol.LookupOutboxTransition(
+		protocol.BoundaryMergeToRun,
+		protocol.OutboxPendingAck,
+		req.Verdict,
+	)
+	if !directive.ClearOutboxItem {
+		return &protocol.AckOutboxResp{Cleared: false}, nil
+	}
+
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	changed := false
+	filtered := make([]MergeCandidateNotification, 0, len(state.PendingAcks))
+	for _, pending := range state.PendingAcks {
+		if mergeOutboxMessageID(pending) == req.MessageID {
+			changed = true
+			continue
+		}
+		filtered = append(filtered, pending)
+	}
+	if changed {
+		state.PendingAcks = filtered
+		if err := a.saveStateLocked(ctx, state); err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+	}
+	empty := len(state.PendingAcks) == 0
+	remSched := a.reminderScheduler
+	actorID := a.effectiveActorID()
+	a.mu.Unlock()
+
+	if empty {
+		if remSched != nil && actorID != "" {
+			_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, DefaultAckRetryReminderName)
+		}
+	} else if changed {
+		a.deliverPendingMergeAcks(ctx)
+	}
+	return &protocol.AckOutboxResp{Cleared: changed, Empty: empty}, nil
+}
+
+// TryDispatch is the wake-driven dispatch turn. It runs the dispatch loop outside any
+// sender's turn lock and reports that the turn ran.
+func (a *MergeActor) TryDispatch(ctx context.Context, _ *TryDispatchReq) (*TryDispatchResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	_ = a.tryDispatchNext(ctx, false)
+	return &TryDispatchResp{Dispatched: true}, nil
 }
 
 func (a *MergeActor) loadStateLocked(ctx context.Context) (persistedMergeState, error) {

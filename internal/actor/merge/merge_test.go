@@ -1864,6 +1864,9 @@ func newAsyncMergeActorRig(t *testing.T, actorID string, slotMgr merge.SlotManag
 	a.SetID(actorID)
 	a.SetStateManager(sm)
 	invoker.mergeActor = a
+	invoker.runHandler = func(context.Context, merge.MergeCandidateNotification) (*merge.MergeAckResult, error) {
+		return &merge.MergeAckResult{Accepted: true}, nil
+	}
 	return a, sm, bus, invoker, locked
 }
 
