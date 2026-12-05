@@ -409,3 +409,36 @@ func TestServerHelpExposesAllowHostSandboxFlag(t *testing.T) {
 	require.Equal(t, cli.ExitSuccess, code, errBuf.String())
 	assert.Contains(t, outBuf.String(), "--allow-host-sandbox")
 }
+
+// Slice 066: the multi-dimensional scheduler strategy must be discoverable from help output.
+func TestServerHelpExposesSchedulerAlgFlag(t *testing.T) {
+	t.Parallel()
+
+	var outBuf, errBuf bytes.Buffer
+	code := cli.Run(t.Context(), []string{"server", "--help"}, strings.NewReader(""), &outBuf, &errBuf, cli.Options{
+		WorkingDir: t.TempDir(),
+		LookupEnv:  mapLookupEnv(map[string]string{}),
+	})
+	require.Equal(t, cli.ExitSuccess, code, errBuf.String())
+	assert.Contains(t, outBuf.String(), "--scheduler-alg")
+}
+
+// Slice 066: only binpack/spread are valid; anything else fails validation before any daemon work.
+func TestServerRejectsUnknownSchedulerAlg(t *testing.T) {
+	t.Parallel()
+
+	workDir := t.TempDir()
+	var outBuf, errBuf bytes.Buffer
+	code := cli.Run(t.Context(), []string{"server", "--dev", "--scheduler-alg=bogus"}, strings.NewReader(""), &outBuf, &errBuf, cli.Options{
+		WorkingDir: workDir,
+		LookupEnv:  mapLookupEnv(map[string]string{}),
+	})
+	assert.Equal(t, cli.ExitFailure, code, "unknown --scheduler-alg must fail")
+	assert.Contains(t, errBuf.String(), "--scheduler-alg")
+	assert.Contains(t, errBuf.String(), "binpack")
+	assert.Contains(t, errBuf.String(), "spread")
+
+	entries, err := os.ReadDir(workDir)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "validation must fail before any daemon/state directory work")
+}

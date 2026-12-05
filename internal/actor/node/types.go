@@ -37,8 +37,20 @@ const (
 	DefaultSlotRetryInterval = 1 * time.Second
 	// DefaultSlotRetryReminderName is the persistent Dapr reminder name for QUEUED_SLOT dispatch retries.
 	DefaultSlotRetryReminderName = "node-slot-retry"
+	// releaseClaimAttempts bounds the immediate retries of one registry claim release. A key that
+	// still fails after this many attempts is retained and retried on the next scheduling sweep.
+	releaseClaimAttempts = 3
 	// DefaultEventAckReminderName is the persistent Dapr reminder name for RunActor acknowledgement retries.
 	DefaultEventAckReminderName = "node-ack-retry"
+	// DefaultClaimReleaseRetryReminderName is the persistent Dapr reminder name that retries a
+	// cancelled attempt's unconfirmed registry claim release. It is independent of the slot retry
+	// reminder: a paused node keeps no queued slot and its slot reminder is unregistered, yet its
+	// claim must still be released long before the registry's pending-claim TTL expires (FR-019).
+	DefaultClaimReleaseRetryReminderName = "node-claim-release-retry"
+	// claimReleaseRetryInterval is the retained-release sweep cadence. It is deliberately far
+	// shorter than registry.DefaultPendingClaimTTL so a retained claim is handed back well inside
+	// the TTL, and far longer than the immediate retry loop so a registry outage is not hot-spun.
+	claimReleaseRetryInterval = 2 * time.Second
 )
 
 const (

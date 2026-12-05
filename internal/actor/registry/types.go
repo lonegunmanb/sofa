@@ -2,6 +2,7 @@ package registry
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
@@ -29,6 +30,37 @@ const (
 	DefaultDeadThreshold = 3
 	// DefaultReminderName is the persistent Dapr reminder name driving liveness sweeps.
 	DefaultReminderName = "process-liveness-probe"
+
+	// DefaultDrainReservationTTL bounds how long a head-of-line anti-starvation drain
+	// reservation may block new admissions on a single worker.
+	DefaultDrainReservationTTL = 30 * time.Second
+	// DefaultPendingClaimTTL bounds how long a queued claim keeps its queue position and
+	// the drain reservation it may own.
+	DefaultPendingClaimTTL = 30 * time.Second
+	// DefaultDrainRenewalMargin is held back from DefaultPendingClaimTTL when advertising the
+	// retry latency, so a queued caller refreshes its reservation strictly INSIDE the expiry
+	// window instead of exactly on the boundary (blueprint §3.2 expires after 30s without a
+	// retry; a retry fired at exactly 30s races the expiry and any reminder jitter loses the
+	// queue entry).
+	DefaultDrainRenewalMargin = 5 * time.Second
+	// DefaultClaimRetryInterval is the retry latency advertised to queued callers: the pending
+	// claim TTL minus the renewal margin.
+	DefaultClaimRetryInterval = DefaultPendingClaimTTL - DefaultDrainRenewalMargin
+	// DeadRecordRetention is how long a DEAD process record stays queryable for late
+	// heartbeats (so they observe Status DEAD + FenceRequired).
+	DeadRecordRetention = 24 * time.Hour
+	// MaxDeadRecords caps the number of retained DEAD process records.
+	MaxDeadRecords = 32
+
+	// ScoringBinPack and ScoringSpread re-export the wontonsched strategy names so callers
+	// of this package never have to import the scheduler engine directly.
+	ScoringBinPack = wontonsched.ScoringBinPack
+	ScoringSpread  = wontonsched.ScoringSpread
+
+	// DefaultSchedulerAlg is the registry-side fallback strategy. The CLI defaults to
+	// binpack, but an unset Options.SchedulerAlg keeps the historical least-loaded
+	// (spread) behavior for embedders and older call sites.
+	DefaultSchedulerAlg = wontonsched.ScoringSpread
 )
 
 // ProcessStatus represents the three-state liveness lifecycle of a registered worker process.
@@ -59,20 +91,26 @@ type ProcessRecord struct {
 	LastHeartbeatAt        time.Time                     `json:"last_heartbeat_at"`
 	ConsecutiveFailures    int                           `json:"consecutive_failures"`
 	LastProbeError         string                        `json:"last_probe_error,omitempty"`
+	// DeadAt records when the process transitioned to DEAD so bounded eviction can reason
+	// about retention. Legacy records fall back to LastHeartbeatAt.
+	DeadAt *time.Time `json:"dead_at,omitempty"`
 }
 
 // SlotLease tracks an allocated execution slot leased to a NodeActor or MergeActor.
 type SlotLease struct {
-	LeaseID        string    `json:"lease_id"`
-	LeaseKey       string    `json:"lease_key"`
-	ProcessID      string    `json:"process_id"`
-	AppID          string    `json:"app_id"`
-	OwnerActorType string    `json:"owner_actor_type"`
-	OwnerActorID   string    `json:"owner_actor_id"`
-	AcquiredAt     time.Time `json:"acquired_at"`
-	// AllocatedDevices carries the accelerator devices granted with this lease so the worker can
-	// isolate them per node (slice 065). Empty means "no accelerator allocation", never "all".
+	LeaseID          string                        `json:"lease_id"`
+	LeaseKey         string                        `json:"lease_key"`
+	ProcessID        string                        `json:"process_id"`
+	AppID            string                        `json:"app_id"`
+	OwnerActorType   string                        `json:"owner_actor_type"`
+	OwnerActorID     string                        `json:"owner_actor_id"`
+	RunID            string                        `json:"run_id,omitempty"`
+	NodeAddr         string                        `json:"node_addr,omitempty"`
+	MilliCPU         int64                         `json:"milli_cpu,omitempty"`
+	MemoryBytes      uint64                        `json:"memory_bytes,omitempty"`
+	DeviceIDs        []string                      `json:"device_ids,omitempty"`
 	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
+	AcquiredAt       time.Time                     `json:"acquired_at"`
 }
 
 // WorkerDeadNotification is sent to each affected lease owner's OnWorkerDead Actor method.
@@ -156,19 +194,87 @@ type ClaimSlotReq struct {
 	// It never falls back to a container-only worker: an ineligible pool yields Granted=false so
 	// the caller keeps retrying instead of silently running on the wrong worker.
 	RequireHostSandbox bool `json:"require_host_sandbox,omitempty"`
+
+	// Multi-dimensional demand (slice 066). All fields are additive and optional: a zero
+	// MilliCPU/MemoryBytes resolves through the sandbox resources or the wontonsched floor.
+	RunID            string                        `json:"run_id,omitempty"`
+	NodeAddr         string                        `json:"node_addr,omitempty"`
+	MilliCPU         int64                         `json:"milli_cpu,omitempty"`
+	MemoryBytes      uint64                        `json:"memory_bytes,omitempty"`
+	RequestedDevices []wontonsched.RequestedDevice `json:"requested_devices,omitempty"`
+	Constraints      []wontonsched.Constraint      `json:"constraints,omitempty"`
+	Affinities       []wontonsched.Affinity        `json:"affinities,omitempty"`
 }
 
-// ClaimSlotResp describes whether a slot was granted and which worker owns it.
+// ClaimSlotResp describes whether a slot was granted and which worker owns it. When no
+// worker fits, Pending is true and the response carries the rejection funnel plus retry hint.
 type ClaimSlotResp struct {
-	Granted   bool   `json:"granted"`
-	LeaseID   string `json:"lease_id,omitempty"`
-	LeaseKey  string `json:"lease_key,omitempty"`
-	ProcessID string `json:"process_id,omitempty"`
-	AppID     string `json:"app_id,omitempty"`
-	Reason    string `json:"reason,omitempty"`
-	// AllocatedDevices reports the accelerator devices reserved for this claim; absent in
-	// pre-065 control planes and in clusters without device scheduling.
+	Granted          bool                          `json:"granted"`
+	LeaseID          string                        `json:"lease_id,omitempty"`
+	LeaseKey         string                        `json:"lease_key,omitempty"`
+	ProcessID        string                        `json:"process_id,omitempty"`
+	AppID            string                        `json:"app_id,omitempty"`
+	RunID            string                        `json:"run_id,omitempty"`
+	NodeAddr         string                        `json:"node_addr,omitempty"`
+	MilliCPU         int64                         `json:"milli_cpu,omitempty"`
+	MemoryBytes      uint64                        `json:"memory_bytes,omitempty"`
+	DeviceIDs        []string                      `json:"device_ids,omitempty"`
 	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
+	Reason           string                        `json:"reason,omitempty"`
+	Pending          bool                          `json:"pending,omitempty"`
+	RetryAfter       time.Duration                 `json:"retry_after,omitempty"`
+	Rejections       PlacementRejections           `json:"rejections,omitempty"`
+	PendingQueueLen  int                           `json:"pending_queue_len,omitempty"`
+}
+
+// PlacementRejections counts, per candidate worker, the FIRST failing placement dimension.
+// The funnel is fixed at six dimensions and is reported verbatim to callers.
+type PlacementRejections struct {
+	UnhealthyOrDead int `json:"unhealthy_or_dead,omitempty"`
+	HostDisabled    int `json:"host_disabled,omitempty"`
+	Constraint      int `json:"constraint,omitempty"`
+	CPUMemory       int `json:"cpu_memory,omitempty"`
+	Device          int `json:"device,omitempty"`
+	ActiveDrain     int `json:"active_drain,omitempty"`
+}
+
+// Summary renders the compact funnel summary embedded in a queued claim's Reason.
+func (r PlacementRejections) Summary() string {
+	return fmt.Sprintf("unhealthy_or_dead=%d host_disabled=%d constraint=%d cpu_memory=%d device=%d active_drain=%d",
+		r.UnhealthyOrDead, r.HostDisabled, r.Constraint, r.CPUMemory, r.Device, r.ActiveDrain)
+}
+
+// PendingClaim is a queued multi-dimensional claim awaiting cluster capacity.
+type PendingClaim struct {
+	LeaseKey           string                        `json:"lease_key"`
+	OwnerActorType     string                        `json:"owner_actor_type"`
+	OwnerActorID       string                        `json:"owner_actor_id"`
+	RunID              string                        `json:"run_id,omitempty"`
+	NodeAddr           string                        `json:"node_addr,omitempty"`
+	MilliCPU           int64                         `json:"milli_cpu"`
+	MemoryBytes        uint64                        `json:"memory_bytes"`
+	RequestedDevices   []wontonsched.RequestedDevice `json:"requested_devices,omitempty"`
+	Constraints        []wontonsched.Constraint      `json:"constraints,omitempty"`
+	Affinities         []wontonsched.Affinity        `json:"affinities,omitempty"`
+	RequiredArch       string                        `json:"required_arch,omitempty"`
+	RequireHostSandbox bool                          `json:"require_host_sandbox,omitempty"`
+	RequestedAt        time.Time                     `json:"requested_at"`
+	LastAttemptAt      time.Time                     `json:"last_attempt_at"`
+	Attempts           int                           `json:"attempts"`
+	LastRejections     PlacementRejections           `json:"last_rejections,omitempty"`
+}
+
+// DrainReservation is the single head-of-line reservation that keeps one worker from
+// admitting conflicting leases until the queued head claim can be honoured.
+type DrainReservation struct {
+	LeaseKey         string                        `json:"lease_key"`
+	RunID            string                        `json:"run_id,omitempty"`
+	NodeAddr         string                        `json:"node_addr,omitempty"`
+	TargetProcessID  string                        `json:"target_process_id"`
+	MilliCPU         int64                         `json:"milli_cpu"`
+	MemoryBytes      uint64                        `json:"memory_bytes"`
+	RequestedDevices []wontonsched.RequestedDevice `json:"requested_devices,omitempty"`
+	ReservedAt       time.Time                     `json:"reserved_at"`
 }
 
 // ReleaseSlotReq idempotently releases a previously claimed slot by LeaseID or LeaseKey.
@@ -187,8 +293,10 @@ type ListProcessesReq struct{}
 
 // ListProcessesResp returns sorted snapshots of registered workers and active slot leases.
 type ListProcessesResp struct {
-	Processes []ProcessRecord `json:"processes"`
-	Leases    []SlotLease     `json:"leases,omitempty"`
+	Processes    []ProcessRecord   `json:"processes"`
+	Leases       []SlotLease       `json:"leases,omitempty"`
+	PendingQueue []PendingClaim    `json:"pending_queue,omitempty"`
+	ActiveDrain  *DrainReservation `json:"active_drain,omitempty"`
 }
 
 // Prober checks whether the worker identified by (appID, processID) is still alive.

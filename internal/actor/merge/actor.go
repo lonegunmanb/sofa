@@ -40,6 +40,9 @@ type persistedMergeState struct {
 	History                 []CandidateTicket            `json:"history,omitempty"`
 	RegisteredMergeBranches map[string]bool              `json:"registered_merge_branches,omitempty"`
 	PendingAcks             []MergeCandidateNotification `json:"pending_acks,omitempty"`
+	// PendingReleaseKeys keeps registry claim keys whose release kept failing, so a cancelled
+	// merge ticket is retried on the next dispatch instead of holding capacity until the TTL.
+	PendingReleaseKeys []string `json:"pending_release_keys,omitempty"`
 }
 
 func (s *persistedMergeState) ensureDefaults() {
@@ -526,6 +529,7 @@ func (a *MergeActor) CancelByRun(ctx context.Context, req *CancelByRunReq) (*Can
 		abortReqID     string
 		releaseLeaseID string
 		releaseKey     string
+		pendingKeys    []string
 	)
 
 	a.mu.Lock()
@@ -536,11 +540,15 @@ func (a *MergeActor) CancelByRun(ctx context.Context, req *CancelByRunReq) (*Can
 	}
 
 	now := a.clock()
+	effectiveActorID := a.effectiveActorID()
 	remaining := make([]CandidateTicket, 0, len(state.Queue))
 	cancelledPending := 0
 	for _, t := range state.Queue {
 		if matchesCancelFilter(t, runID, mergeAddr, sourceAddr) {
 			cancelledPending++
+			// The queued ticket's last attempt may still own a registry pending claim; release it
+			// so a cancelled head cannot keep denying capacity until the pending TTL expires.
+			pendingKeys = append(pendingKeys, mergePendingLeaseKey(effectiveActorID, t))
 			c := cloneCandidateTicket(t)
 			c.Status = TicketStatusCancelled
 			c.ErrorMessage = reason
@@ -593,11 +601,11 @@ func (a *MergeActor) CancelByRun(ctx context.Context, req *CancelByRunReq) (*Can
 			abortedWorker = true
 		}
 	}
-	if (releaseLeaseID != "" || releaseKey != "") && slotMgr != nil {
-		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{
-			LeaseID:  releaseLeaseID,
-			LeaseKey: releaseKey,
-		})
+	if releaseLeaseID != "" || releaseKey != "" {
+		a.releaseMergeClaim(ctx, slotMgr, releaseLeaseID, releaseKey)
+	}
+	for _, pendingKey := range pendingKeys {
+		a.releaseMergeClaim(ctx, slotMgr, "", pendingKey)
 	}
 	_ = a.tryDispatchNext(ctx, true)
 
@@ -668,6 +676,13 @@ func (a *MergeActor) ReminderCall(reminderName string, _ []byte, _ string, _ str
 	ctx := context.Background()
 	if reminderName == DefaultAckRetryReminderName {
 		a.flushPendingAcks(ctx)
+		return
+	}
+	// The retained-release sweep runs before the queued-dispatch holds below: it must work for a
+	// merge queue that was cancelled and stays empty, which is exactly when nothing else would
+	// retry the release.
+	if reminderName == DefaultClaimReleaseRetryReminderName {
+		a.sweepPendingReleases(ctx)
 		return
 	}
 
@@ -862,7 +877,12 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 		return nil
 	}
 	a.dispatching = true
+	slotMgr := a.slotManager
 	a.mu.Unlock()
+
+	// Retry claim releases that a previous cancellation could not confirm, so a transient registry
+	// failure delays a cancelled claim's release by one dispatch instead of until the pending TTL.
+	a.flushPendingReleases(ctx, slotMgr)
 
 	for {
 		a.mu.Lock()
@@ -978,7 +998,7 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 			continue
 		}
 		nextAttempt := ticket.Attempt + 1
-		leaseKey := fmt.Sprintf("merge/%s/%s/a%d", nonEmpty(actorID, "merge"), ticket.RequestID, nextAttempt)
+		leaseKey := mergePendingLeaseKey(actorID, ticket)
 		requireHostSandbox := strings.TrimSpace(ticket.Sandbox.Runtime) == sandboxspec.HostRuntime
 		requiredArch := ticket.RequiredArch
 		if requireHostSandbox {
@@ -986,32 +1006,50 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 			// not constrain which worker may serve it.
 			requiredArch = ""
 		}
+		demand := mergeSandboxResourceDemand(ticket.Sandbox)
 		claimResp, claimErr := slotMgr.ClaimSlot(ctx, &registry.ClaimSlotReq{
 			LeaseKey:           leaseKey,
 			OwnerActorType:     ActorType,
 			OwnerActorID:       actorID,
 			RequiredArch:       requiredArch,
 			RequireHostSandbox: requireHostSandbox,
+			RunID:              ticket.RunID,
+			NodeAddr:           ticket.MergeNodeAddr,
+			MilliCPU:           demand.MilliCPU,
+			MemoryBytes:        demand.MemoryBytes,
+			RequestedDevices:   demand.Devices,
+			Constraints:        demand.Constraints,
+			Affinities:         demand.Affinities,
 		})
 		if claimErr != nil || claimResp == nil || !claimResp.Granted {
-			if remSched != nil && actorID != "" {
-				_ = remSched.RegisterSlotRetryReminder(ctx, ActorType, actorID, remName, retryInterval, retryInterval)
-			}
 			a.mu.Lock()
-			wake := a.dispatchWake
 			headChanged := false
-			if wake {
-				if stCheck, sErr := a.loadStateLocked(ctx); sErr == nil {
-					headChanged = len(stCheck.Queue) > 0 && stCheck.Queue[0].RequestID != ticket.RequestID
-				}
+			stillQueued := true
+			if stCheck, sErr := a.loadStateLocked(ctx); sErr == nil {
+				stillQueued = mergeTicketQueued(stCheck, ticket.RequestID)
+				headChanged = len(stCheck.Queue) > 0 && stCheck.Queue[0].RequestID != ticket.RequestID
 			}
 			a.dispatchWake = false
+			a.mu.Unlock()
+			if !stillQueued {
+				// The ticket was cancelled while ClaimSlot was in flight, so the pending claim this
+				// call just created has no owner left to release it: release it here (FR-019).
+				// Dispatch ownership must be held until the loop exits: clearing `dispatching` here
+				// lets a second loop request the same idempotent claim key for the next ticket, and
+				// whichever loop loses then releases the lease the winner is actively using.
+				a.releaseMergeClaim(ctx, slotMgr, "", leaseKey)
+				continue
+			}
+			if remSched != nil && actorID != "" {
+				retryDelay := mergeSlotRetryDelay(claimResp, retryInterval)
+				_ = remSched.RegisterSlotRetryReminder(ctx, ActorType, actorID, remName, retryDelay, retryDelay)
+			}
 			if !headChanged {
+				a.mu.Lock()
 				a.dispatching = false
 				a.mu.Unlock()
 				return nil
 			}
-			a.mu.Unlock()
 			continue
 		}
 
@@ -1044,6 +1082,7 @@ func (a *MergeActor) tryDispatchNext(ctx context.Context, asyncNotify bool) erro
 		committed.LeaseKey = claimResp.LeaseKey
 		committed.WorkerProcessID = claimResp.ProcessID
 		committed.WorkerAppID = claimResp.AppID
+		committed.AllocatedDevices = slices.Clone(claimResp.DeviceIDs)
 		committed.ErrorMessage = ""
 		committed.UpdatedAt = a.clock()
 		state.InFlight = &committed
@@ -1638,4 +1677,197 @@ func NewClientStubForTarget(repoURL, effectiveTargetBranch string, client daprcl
 		return nil, err
 	}
 	return NewClientStub(actorID, client), nil
+}
+
+// mergeTicketQueued reports whether requestID is still a pending ticket in the queue. It is the
+// cancellation race guard: a claim created for a ticket that left the queue has no owner left to
+// release it.
+func mergeTicketQueued(state persistedMergeState, requestID string) bool {
+	for _, t := range state.Queue {
+		if t.RequestID == requestID {
+			return true
+		}
+	}
+	return false
+}
+
+// releaseMergeClaim releases one registry claim, retrying transient failures. A cancelled ticket
+// whose claim outlives the cancellation would keep denying capacity until the pending TTL (FR-019),
+// so a release that keeps failing is retained in actor state and retried on the next dispatch.
+func (a *MergeActor) releaseMergeClaim(ctx context.Context, slotMgr SlotManager, leaseID, leaseKey string) bool {
+	if leaseID == "" && leaseKey == "" {
+		return true
+	}
+	if slotMgr == nil {
+		a.retainPendingRelease(ctx, leaseKey)
+		return false
+	}
+	var err error
+	for attempt := 0; attempt < mergeReleaseClaimAttempts; attempt++ {
+		_, err = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: leaseID, LeaseKey: leaseKey})
+		if err == nil {
+			a.clearPendingRelease(ctx, leaseKey)
+			return true
+		}
+	}
+	a.retainPendingRelease(ctx, leaseKey)
+	return false
+}
+
+// retainPendingRelease records a claim key whose release still failed so a later dispatch retries it.
+func (a *MergeActor) retainPendingRelease(ctx context.Context, leaseKey string) {
+	if leaseKey == "" {
+		return
+	}
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return
+	}
+	for _, existing := range state.PendingReleaseKeys {
+		if existing == leaseKey {
+			a.mu.Unlock()
+			a.scheduleClaimReleaseRetry(ctx)
+			return
+		}
+	}
+	state.PendingReleaseKeys = append(state.PendingReleaseKeys, leaseKey)
+	_ = a.saveStateLocked(ctx, state)
+	a.mu.Unlock()
+	a.scheduleClaimReleaseRetry(ctx)
+}
+
+// scheduleClaimReleaseRetry arms the retained-release sweep so a cancelled queue that stays empty
+// still hands its claim back inside the pending-claim TTL instead of waiting for unrelated work.
+func (a *MergeActor) scheduleClaimReleaseRetry(ctx context.Context) {
+	a.mu.Lock()
+	remSched := a.reminderScheduler
+	actorID := a.effectiveActorID()
+	a.mu.Unlock()
+	if remSched == nil || actorID == "" {
+		return
+	}
+	_ = remSched.RegisterSlotRetryReminder(
+		ctx,
+		ActorType,
+		actorID,
+		DefaultClaimReleaseRetryReminderName,
+		mergeClaimReleaseRetryInterval,
+		mergeClaimReleaseRetryInterval,
+	)
+}
+
+// sweepPendingReleases retries retained claim releases and disarms the sweep reminder once every
+// key is confirmed gone.
+func (a *MergeActor) sweepPendingReleases(ctx context.Context) {
+	a.mu.Lock()
+	slotMgr := a.slotManager
+	a.mu.Unlock()
+	a.flushPendingReleases(ctx, slotMgr)
+
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	drained := err == nil && len(state.PendingReleaseKeys) == 0
+	remSched := a.reminderScheduler
+	actorID := a.effectiveActorID()
+	a.mu.Unlock()
+	if !drained || remSched == nil || actorID == "" {
+		return
+	}
+	_ = remSched.UnregisterSlotRetryReminder(ctx, ActorType, actorID, DefaultClaimReleaseRetryReminderName)
+}
+
+// clearPendingRelease drops a retained key once its claim is confirmed gone.
+func (a *MergeActor) clearPendingRelease(ctx context.Context, leaseKey string) {
+	if leaseKey == "" {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return
+	}
+	kept := state.PendingReleaseKeys[:0]
+	removed := false
+	for _, existing := range state.PendingReleaseKeys {
+		if existing == leaseKey {
+			removed = true
+			continue
+		}
+		kept = append(kept, existing)
+	}
+	if !removed {
+		return
+	}
+	state.PendingReleaseKeys = kept
+	_ = a.saveStateLocked(ctx, state)
+}
+
+// flushPendingReleases retries retained claim releases and keeps only the keys the registry still
+// rejects, so a transient failure delays a cancelled claim's release by one dispatch at most.
+func (a *MergeActor) flushPendingReleases(ctx context.Context, slotMgr SlotManager) {
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	keys := append([]string(nil), state.PendingReleaseKeys...)
+	a.mu.Unlock()
+	if err != nil || len(keys) == 0 {
+		return
+	}
+	remaining := make([]string, 0, len(keys))
+	for _, key := range keys {
+		if slotMgr == nil {
+			remaining = append(remaining, key)
+			continue
+		}
+		var releaseErr error
+		for attempt := 0; attempt < mergeReleaseClaimAttempts; attempt++ {
+			if _, releaseErr = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseKey: key}); releaseErr == nil {
+				break
+			}
+		}
+		if releaseErr != nil {
+			remaining = append(remaining, key)
+		}
+	}
+	a.mu.Lock()
+	if latest, loadErr := a.loadStateLocked(ctx); loadErr == nil {
+		latest.PendingReleaseKeys = remaining
+		_ = a.saveStateLocked(ctx, latest)
+	}
+	a.mu.Unlock()
+}
+
+// mergePendingLeaseKey derives the registry claim key for a ticket's next attempt. Deriving it
+// (instead of persisting it) keeps cancellation and dispatch in lockstep: a queued ticket can
+// always release the claim its last attempt created.
+func mergePendingLeaseKey(actorID string, t CandidateTicket) string {
+	return fmt.Sprintf("merge/%s/%s/a%d", nonEmpty(actorID, "merge"), t.RequestID, t.Attempt+1)
+}
+
+// mergeSlotRetryDelay mirrors the node retry policy for a queued claim. The registry advertises a
+// renewal hint strictly inside the pending-claim TTL; using the configured interval instead (the
+// old behaviour) either busy-spun at 1s or, when configured at/after the TTL, let the claim expire
+// and lose its FIFO position and drain reservation. The hint is clamped into
+// [1s, registry.DefaultClaimRetryInterval] and the configured interval is only a fallback for a
+// response that advertises nothing.
+func mergeSlotRetryDelay(claimResp *registry.ClaimSlotResp, fallback time.Duration) time.Duration {
+	delay := fallback
+	if claimResp != nil && claimResp.Pending && claimResp.RetryAfter > 0 {
+		delay = claimResp.RetryAfter
+	}
+	if delay < time.Second {
+		return time.Second
+	}
+	if delay > registry.DefaultClaimRetryInterval {
+		return registry.DefaultClaimRetryInterval
+	}
+	return delay
+}
+
+// mergeSandboxResourceDemand resolves the merge sandbox's scheduler demand through the shared
+// sandbox-spec mapper, so the merge and node dispatch surfaces can never drift.
+func mergeSandboxResourceDemand(cfg sandboxspec.SandboxConfig) sandboxspec.SchedulerDemand {
+	return sandboxspec.SchedulerDemandFor(cfg)
 }

@@ -757,6 +757,44 @@ func TestRegistryCapacityWireNames(t *testing.T) {
 	require.NoError(t, json.Unmarshal(noAttrs, &noAttrsKeys))
 	_, present := noAttrsKeys["attributes"]
 	assert.False(t, present, "attributes must be omitted when nil: %s", noAttrs)
+
+	// Slice 066: the scheduler decision payload keeps the same frozen snake_case wire names.
+	claimRaw, err := json.Marshal(registry.ClaimSlotResp{
+		Granted:         false,
+		Pending:         true,
+		RetryAfter:      registry.DefaultPendingClaimTTL,
+		Rejections:      registry.PlacementRejections{CPUMemory: 2, ActiveDrain: 1},
+		PendingQueueLen: 1,
+	})
+	require.NoError(t, err)
+	var claimKeys map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(claimRaw, &claimKeys))
+	for _, key := range []string{"pending", "retry_after", "rejections", "pending_queue_len"} {
+		_, ok := claimKeys[key]
+		assert.True(t, ok, "ClaimSlotResp JSON must use the frozen wire name %q: %s", key, claimRaw)
+	}
+	var rejectionKeys map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(claimKeys["rejections"], &rejectionKeys))
+	for _, key := range []string{"cpu_memory", "active_drain"} {
+		_, ok := rejectionKeys[key]
+		assert.True(t, ok, "PlacementRejections JSON must use the frozen wire name %q: %s", key, claimRaw)
+	}
+	assert.JSONEq(t, "2", string(rejectionKeys["cpu_memory"]))
+	_, zeroPresent := rejectionKeys["device"]
+	assert.False(t, zeroPresent, "zero counters are omitted per the blueprint: %s", claimRaw)
+
+	listRaw, err := json.Marshal(registry.ListProcessesResp{
+		Processes:    []registry.ProcessRecord{},
+		PendingQueue: []registry.PendingClaim{{LeaseKey: "run-1/node.a/e1"}},
+		ActiveDrain:  &registry.DrainReservation{LeaseKey: "run-1/node.a/e1", TargetProcessID: "proc-1"},
+	})
+	require.NoError(t, err)
+	var listKeys map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(listRaw, &listKeys))
+	for _, key := range []string{"pending_queue", "active_drain"} {
+		_, ok := listKeys[key]
+		assert.True(t, ok, "ListProcessesResp JSON must use the frozen wire name %q: %s", key, listRaw)
+	}
 }
 
 func TestRegistryReadsLegacyRecordWithoutCapacityFields(t *testing.T) {
