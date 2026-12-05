@@ -23,6 +23,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
@@ -179,6 +180,9 @@ type Options struct {
 	Clock             func() time.Time
 	SlotRetryInterval time.Duration
 	ReminderName      string
+	// RelayPublisher enables the asynchronous outbox/wake path (slice 108). It is the ONLY switch:
+	// leaving it nil keeps the synchronous legacy and Dapr reminder paths untouched.
+	RelayPublisher relay.Publisher
 }
 
 // NodeActor is the authoritative Dapr Actor state machine for a single static or dynamic_worker node.
@@ -196,6 +200,7 @@ type NodeActor struct {
 	clock             func() time.Time
 	slotRetryInterval time.Duration
 	reminderName      string
+	relayPublisher    relay.Publisher
 }
 
 // NewNodeActor constructs a NodeActor with defaults and optional test/Dapr boundary overrides.
@@ -224,6 +229,7 @@ func NewNodeActor(opts Options) *NodeActor {
 		clock:             clock,
 		slotRetryInterval: interval,
 		reminderName:      remName,
+		relayPublisher:    opts.RelayPublisher,
 	}
 	if opts.ClientProvider != nil {
 		if a.configResolver == nil {
@@ -274,7 +280,14 @@ func (a *NodeActor) unregisterEventAckReminder(ctx context.Context) {
 	_ = remSched.UnregisterSlotRetryReminder(stepCtx, ActorType, actorID, DefaultEventAckReminderName)
 }
 
+// deliverPendingNodeEvents hands the outbox head to the transport. With a relay publisher the
+// publish is a non-blocking hand-off; without one it keeps the legacy synchronous delivery and the
+// Dapr reminder-only path untouched.
 func (a *NodeActor) deliverPendingNodeEvents(ctx context.Context) {
+	if a.relayPublisher != nil {
+		a.publishPendingNodeEventsAsync(ctx)
+		return
+	}
 	if a.clientProvider != nil {
 		a.mu.Lock()
 		state, err := a.loadStateLocked(ctx)
@@ -286,6 +299,59 @@ func (a *NodeActor) deliverPendingNodeEvents(ctx context.Context) {
 		return
 	}
 	a.flushPendingNodeEventAcks(ctx)
+}
+
+// publishPendingNodeEventsAsync republishes the current outbox head exactly once and returns
+// immediately. The ack-driven AckOutbox relay advances the head, so a single worker turn can never
+// spin through the whole outbox.
+func (a *NodeActor) publishPendingNodeEventsAsync(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pub := a.relayPublisher
+	if pub == nil {
+		return
+	}
+
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		// A transient read failure says nothing about the durable outbox, and this reminder is the
+		// only thing that republishes a pending head in async mode. Keep it armed so the row is
+		// retried instead of being stranded behind a silent disarm.
+		a.mu.Unlock()
+		return
+	}
+	if len(state.PendingEventAcks) == 0 {
+		// Only a successful read of an actually empty outbox may retire the retry.
+		a.mu.Unlock()
+		a.unregisterEventAckReminder(ctx)
+		return
+	}
+	head := cloneNodeEventNotification(state.PendingEventAcks[0])
+	a.mu.Unlock()
+
+	a.ensureEventAckReminder(ctx, protocol.DefaultOutboxRetryPeriod)
+
+	payload, marshalErr := json.Marshal(head)
+	if marshalErr != nil {
+		return
+	}
+	senderID := a.effectiveActorID()
+	if senderID == "" {
+		senderID, _ = EncodeNodeActorID(head.RunID, head.NodeAddr)
+	}
+	_ = pub.PublishOutbox(ctx, protocol.OutboxEnvelope{
+		MessageID:       NodeOutboxMessageID(head),
+		Boundary:        protocol.BoundaryNodeToRun,
+		SenderActorType: ActorType,
+		SenderActorID:   senderID,
+		TargetActorType: "RunActor",
+		TargetActorID:   head.RunID,
+		TargetMethod:    "OnNodeEvent",
+		Payload:         payload,
+		CreatedAt:       head.OccurredAt,
+	})
 }
 
 func (a *NodeActor) flushPendingNodeEventAcks(ctx context.Context) {
@@ -321,7 +387,7 @@ func (a *NodeActor) flushPendingNodeEventAcks(ctx context.Context) {
 		}
 		changed := false
 		if directive.ClearOutboxItem {
-			changed = removePendingEventAck(&state, event.Epoch, event.Status)
+			changed = removePendingEventAckByID(&state, NodeOutboxMessageID(event))
 		}
 		if changed {
 			_ = a.saveStateLocked(ctx, state)
@@ -338,6 +404,109 @@ func (a *NodeActor) flushPendingNodeEventAcks(ctx context.Context) {
 			return
 		}
 	}
+}
+
+// AckOutbox settles one delivered OutboxEnvelope on this actor and relays the next head, so the
+// outbox advances only under the sender's own turn lock and never busy-loops the transport.
+func (a *NodeActor) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) (*protocol.AckOutboxResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return nil, errors.New("node: ack outbox request is nil")
+	}
+
+	directive := protocol.LookupOutboxTransition(protocol.BoundaryNodeToRun, protocol.OutboxPendingAck, req.Verdict)
+
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	if !directive.ClearOutboxItem {
+		// A retryable verdict keeps the row exactly where it is: the reminder owns the retry cadence.
+		empty := len(state.PendingEventAcks) == 0
+		a.mu.Unlock()
+		return &protocol.AckOutboxResp{Cleared: false, Empty: empty}, nil
+	}
+	changed := removePendingEventAckByID(&state, strings.TrimSpace(req.MessageID))
+	if changed {
+		if err := a.saveStateLocked(ctx, state); err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+	}
+	empty := len(state.PendingEventAcks) == 0
+	a.mu.Unlock()
+
+	if empty {
+		if directive.UnregisterTimer {
+			a.unregisterEventAckReminder(ctx)
+		}
+	} else if changed {
+		a.publishPendingNodeEventsAsync(ctx)
+	}
+	return &protocol.AckOutboxResp{Cleared: changed, Empty: empty}, nil
+}
+
+// TryDispatch is the asynchronous wake target for a QUEUED_SLOT epoch: it dispatches only when the
+// node is still eligible, so a coalesced or late wake can never resurrect a paused/finished node.
+func (a *NodeActor) TryDispatch(ctx context.Context, _ *TryDispatchReq) (*TryDispatchResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	eligible := state.Status == StatusQueuedSlot && !state.ManualPaused && state.Dispatch != nil
+	targetEpoch := state.CurrentEpoch
+	a.mu.Unlock()
+	if !eligible {
+		return &TryDispatchResp{Dispatched: false}, nil
+	}
+
+	if _, dispErr := a.dispatchCurrentEpoch(ctx, targetEpoch, true); dispErr != nil {
+		return &TryDispatchResp{Dispatched: true}, dispErr
+	}
+	return &TryDispatchResp{Dispatched: true}, nil
+}
+
+// wakeTryDispatchAsync schedules the QUEUED_SLOT retry reminder and publishes at most one dispatch
+// wake after the caller has released its own turn lock. It never dispatches inline.
+func (a *NodeActor) wakeTryDispatchAsync(ctx context.Context, reason string) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	actorID := a.effectiveActorID()
+
+	if remSched := a.reminderScheduler; remSched != nil && actorID != "" {
+		stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+		_ = remSched.RegisterSlotRetryReminder(
+			stepCtx,
+			ActorType,
+			actorID,
+			a.reminderName,
+			a.slotRetryInterval,
+			a.slotRetryInterval,
+		)
+		cancel()
+	}
+
+	pub := a.relayPublisher
+	if pub == nil || actorID == "" {
+		return
+	}
+	_ = pub.PublishWake(ctx, protocol.WakeEnvelope{
+		TargetActorType: ActorType,
+		TargetActorID:   actorID,
+		TargetMethod:    "TryDispatch",
+		Reason:          reason,
+	})
 }
 
 // Type implements actor.ServerContext.
@@ -420,6 +589,17 @@ func (a *NodeActor) StartOrResume(ctx context.Context, req *StartOrResumeReq) (*
 	}
 	a.mu.Unlock()
 
+	if a.relayPublisher != nil {
+		// Async mode: hand the dispatch to a wake so the caller returns without claiming a slot.
+		a.deliverPendingNodeEvents(ctx)
+		a.wakeTryDispatchAsync(ctx, "start_or_resume")
+		return &StartOrResumeResp{
+			Accepted: true,
+			Epoch:    targetEpoch,
+			Status:   StatusQueuedSlot,
+		}, nil
+	}
+
 	return a.dispatchCurrentEpoch(ctx, targetEpoch, false)
 }
 
@@ -427,6 +607,11 @@ func (a *NodeActor) StartOrResume(ctx context.Context, req *StartOrResumeReq) (*
 func (a *NodeActor) ReminderCall(reminderName string, _ []byte, _ string, _ string) {
 	ctx := context.Background()
 	if reminderName == DefaultEventAckReminderName {
+		if a.relayPublisher != nil {
+			// Async mode republishes the head and lets the acknowledgement advance the outbox.
+			a.publishPendingNodeEventsAsync(ctx)
+			return
+		}
 		a.flushPendingNodeEventAcks(ctx)
 		return
 	}
@@ -514,6 +699,17 @@ func (a *NodeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDea
 	a.mu.Unlock()
 
 	a.deliverPendingNodeEvents(ctx)
+
+	if a.relayPublisher != nil {
+		// The registry outbox settles on this single response, so the requeue must never surface a
+		// dispatch error here: the wake and its slot-retry reminder own the retry.
+		a.wakeTryDispatchAsync(ctx, "worker_dead")
+		return &OnWorkerDeadResp{
+			Handled: true,
+			Epoch:   newEpoch,
+			Status:  StatusQueuedSlot,
+		}, nil
+	}
 
 	dispResp, dispErr := a.dispatchCurrentEpoch(ctx, newEpoch, true)
 	if dispErr != nil {
@@ -1436,6 +1632,17 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 
 	a.deliverPendingNodeEvents(ctx)
 
+	if a.relayPublisher != nil {
+		a.wakeTryDispatchAsync(ctx, "submit_decision")
+		return &SubmitDecisionResp{
+			Accepted:    true,
+			Card:        &answeredCard,
+			Epoch:       newEpoch,
+			Status:      StatusQueuedSlot,
+			AutoResumed: true,
+		}, nil
+	}
+
 	dispResp, dispErr := a.dispatchCurrentEpoch(ctx, newEpoch, true)
 	if dispErr != nil {
 		return &SubmitDecisionResp{
@@ -1944,6 +2151,10 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 
 	if wake {
 		a.deliverPendingNodeEvents(ctx)
+		if a.relayPublisher != nil {
+			a.wakeTryDispatchAsync(ctx, "interjection_wake")
+			return resp, nil
+		}
 		// Dispatch is best effort: the QUEUED_SLOT retry reminder re-drives it, and returning an
 		// error here would make the caller retry a message that is already persisted.
 		_, _ = a.dispatchCurrentEpoch(ctx, newEpoch, true)
@@ -4132,17 +4343,47 @@ func isTerminalNodeEventStatus(status NodeStatus) bool {
 	}
 }
 
+// upsertPendingEventAck records one outbound node event in the durable outbox.
+//
+// A TrapAnswer is never merged into, deduplicated against, or dropped because of a plain status
+// event: trap answers are keyed by (epoch, CardID) because several answers legitimately share one
+// (epoch, RUNNING) identity, and losing one silently stalls the RunActor's `after` chain forever.
+// Plain status events keep the historical replace/merge rules among themselves only.
 func upsertPendingEventAck(state *persistedNodeState, event NodeEventNotification) {
 	event = cloneNodeEventNotification(event)
+
+	if event.TrapAnswer != nil {
+		cardID := strings.TrimSpace(event.TrapAnswer.CardID)
+		for i := range state.PendingEventAcks {
+			pending := &state.PendingEventAcks[i]
+			if pending.TrapAnswer == nil || pending.Epoch != event.Epoch {
+				continue
+			}
+			if strings.TrimSpace(pending.TrapAnswer.CardID) == cardID {
+				*pending = event
+				return
+			}
+		}
+		state.PendingEventAcks = append(state.PendingEventAcks, event)
+		return
+	}
+
 	for i := range state.PendingEventAcks {
-		pending := state.PendingEventAcks[i]
+		pending := &state.PendingEventAcks[i]
+		if pending.TrapAnswer != nil {
+			continue
+		}
 		if pending.Epoch == event.Epoch && pending.Status == event.Status {
-			state.PendingEventAcks[i] = event
+			*pending = event
 			return
 		}
 	}
 	if isIntermediateNodeEventStatus(event.Status) {
-		for i, pending := range state.PendingEventAcks {
+		for i := range state.PendingEventAcks {
+			pending := state.PendingEventAcks[i]
+			if pending.TrapAnswer != nil {
+				continue
+			}
 			if pending.Epoch == event.Epoch && isTerminalNodeEventStatus(pending.Status) {
 				return
 			}
@@ -4153,9 +4394,13 @@ func upsertPendingEventAck(state *persistedNodeState, event NodeEventNotificatio
 		}
 	}
 	if isTerminalNodeEventStatus(event.Status) {
-		out := make([]NodeEventNotification, 0, len(state.PendingEventAcks))
+		out := make([]NodeEventNotification, 0, len(state.PendingEventAcks)+1)
 		inserted := false
 		for _, pending := range state.PendingEventAcks {
+			if pending.TrapAnswer != nil {
+				out = append(out, pending)
+				continue
+			}
 			if pending.Epoch == event.Epoch && isIntermediateNodeEventStatus(pending.Status) {
 				if !inserted {
 					out = append(out, event)
@@ -4173,13 +4418,16 @@ func upsertPendingEventAck(state *persistedNodeState, event NodeEventNotificatio
 	state.PendingEventAcks = append(state.PendingEventAcks, event)
 }
 
+// prunePendingIntermediateEventsBelowEpoch drops superseded intermediate status events of an older
+// epoch. Trap answers are epoch-independent: a human answer from an older epoch still has to reach
+// the RunActor, so they are always kept.
 func prunePendingIntermediateEventsBelowEpoch(state *persistedNodeState, epoch uint64) {
 	if len(state.PendingEventAcks) == 0 {
 		return
 	}
 	out := state.PendingEventAcks[:0]
 	for _, event := range state.PendingEventAcks {
-		if event.Epoch < epoch && isIntermediateNodeEventStatus(event.Status) {
+		if event.TrapAnswer == nil && event.Epoch < epoch && isIntermediateNodeEventStatus(event.Status) {
 			continue
 		}
 		out = append(out, event)
@@ -4187,12 +4435,18 @@ func prunePendingIntermediateEventsBelowEpoch(state *persistedNodeState, epoch u
 	state.PendingEventAcks = out
 }
 
-func removePendingEventAck(state *persistedNodeState, epoch uint64, status NodeStatus) bool {
+// removePendingEventAckByID clears exactly the outbox row carrying msgID, so a duplicate or late
+// acknowledgement can never remove a different event that happens to share its epoch and status.
+func removePendingEventAckByID(state *persistedNodeState, msgID string) bool {
+	if msgID == "" {
+		return false
+	}
 	for i, event := range state.PendingEventAcks {
-		if event.Epoch == epoch && event.Status == status {
-			state.PendingEventAcks = append(state.PendingEventAcks[:i], state.PendingEventAcks[i+1:]...)
-			return true
+		if NodeOutboxMessageID(event) != msgID {
+			continue
 		}
+		state.PendingEventAcks = append(state.PendingEventAcks[:i], state.PendingEventAcks[i+1:]...)
+		return true
 	}
 	return false
 }

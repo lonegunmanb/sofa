@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -282,6 +283,14 @@ type OnWorkerDeadResp struct {
 	RequestID string `json:"request_id,omitempty"`
 }
 
+// TryDispatchReq is the (empty) request of the wake-driven dispatch turn.
+type TryDispatchReq struct{}
+
+// TryDispatchResp reports that the wake-driven dispatch turn ran.
+type TryDispatchResp struct {
+	Dispatched bool `json:"dispatched"`
+}
+
 // GetMergeStateReq queries the current persistent state of a MergeActor.
 type GetMergeStateReq struct{}
 
@@ -293,4 +302,54 @@ type GetMergeStateResp struct {
 	InFlight        *CandidateTicket  `json:"in_flight,omitempty"`
 	Queue           []CandidateTicket `json:"queue,omitempty"`
 	History         []CandidateTicket `json:"history,omitempty"`
+}
+
+const mergeOutboxMessageIDPrefix = "merge-to-run:"
+
+// mergeOutboxMessageID derives the deterministic sender-side identity of one durable
+// pending acknowledgement. It is stable across re-publishes of the same row and always
+// distinct per ticket, so an acknowledgement can only ever clear its own row.
+func mergeOutboxMessageID(notice MergeCandidateNotification) string {
+	id := strings.TrimSpace(notice.RequestID)
+	if id == "" {
+		id = fmt.Sprintf("%s|%s|%d|%s|%d",
+			strings.TrimSpace(notice.RunID),
+			strings.TrimSpace(notice.MergeNodeAddr),
+			notice.MergeEpoch,
+			strings.TrimSpace(notice.SourceNodeAddr),
+			notice.SourceEpoch,
+		)
+	}
+	return mergeOutboxMessageIDPrefix + id
+}
+
+// buildMergeOutboxEnvelope snapshots the delivered copy of one pending acknowledgement.
+// The authoritative target tip is refreshed only when the notice belongs to the same
+// merge epoch that produced it; a late notice from an older epoch keeps its own tip.
+func buildMergeOutboxEnvelope(
+	actorID string,
+	notice MergeCandidateNotification,
+	latestTargetSHA string,
+	latestTargetEpoch uint64,
+) (protocol.OutboxEnvelope, error) {
+	if notice.Result.Status == runner.MergeStatusSucceeded &&
+		strings.TrimSpace(latestTargetSHA) != "" &&
+		notice.MergeEpoch == latestTargetEpoch {
+		notice.Result.LatestTargetSHA = latestTargetSHA
+	}
+	raw, err := json.Marshal(notice)
+	if err != nil {
+		return protocol.OutboxEnvelope{}, err
+	}
+	return protocol.OutboxEnvelope{
+		MessageID:       mergeOutboxMessageID(notice),
+		Boundary:        protocol.BoundaryMergeToRun,
+		SenderActorType: ActorType,
+		SenderActorID:   actorID,
+		TargetActorType: "RunActor",
+		TargetActorID:   notice.RunID,
+		TargetMethod:    "OnMergeCandidateResult",
+		Payload:         raw,
+		CreatedAt:       notice.OccurredAt,
+	}, nil
 }

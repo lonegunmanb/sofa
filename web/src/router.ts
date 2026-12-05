@@ -6,6 +6,26 @@ export interface ParsedRoute {
   name: RouteName
   runId?: string
   nodeAddr?: string
+  decisionId?: string
+}
+
+/** `decodeURIComponent` that degrades to the raw input instead of throwing on stray '%'. */
+function safeDecode(value: string): string {
+  try {
+    return decodeURIComponent(value)
+  } catch {
+    return value
+  }
+}
+
+function firstQueryValue(params: URLSearchParams, keys: string[]): string {
+  for (const key of keys) {
+    const trimmed = (params.get(key) ?? '').trim()
+    if (trimmed) {
+      return trimmed
+    }
+  }
+  return ''
 }
 
 export function parsePath(pathname: string, search = ''): ParsedRoute {
@@ -28,6 +48,24 @@ export function parsePath(pathname: string, search = ''): ParsedRoute {
   }
   if (clean === '/decisions') {
     return { name: 'decisions' }
+  }
+  if (clean.startsWith('/decisions/')) {
+    // Same single-decode rationale as the /runs/ branch above.
+    const decisionId = safeDecode(clean.slice('/decisions/'.length)).trim()
+    if (!decisionId) {
+      return { name: 'decisions' }
+    }
+    const params = new URLSearchParams(search)
+    const runId = firstQueryValue(params, ['run', 'run_id'])
+    const nodeAddr = firstQueryValue(params, ['node', 'node_addr'])
+    const route: ParsedRoute = { name: 'decisions', decisionId }
+    if (runId) {
+      route.runId = runId
+    }
+    if (nodeAddr) {
+      route.nodeAddr = nodeAddr
+    }
+    return route
   }
   if (clean === '/workers') {
     return { name: 'workers' }
@@ -108,6 +146,41 @@ export function replaceRunNodeQuery(runId: string, nodeAddr?: string): void {
 
 export function buildRunNodeShareUrl(runId: string, nodeAddr?: string): string {
   const target = runNodeHref(runId, nodeAddr)
+  if (typeof window !== 'undefined') {
+    return `${window.location.origin}${target}`
+  }
+  return target
+}
+
+/** Single source of truth for the cockpit deep link, shared by mutation and copy-to-clipboard. */
+function decisionHref(cardId?: string, runId?: string, nodeAddr?: string): string {
+  const card = cardId?.trim() ?? ''
+  if (!card) {
+    return '/decisions'
+  }
+  const base = `/decisions/${encodeURIComponent(card)}`
+  const params: string[] = []
+  const run = runId?.trim() ?? ''
+  if (run) {
+    params.push(`run=${encodeURIComponent(run)}`)
+  }
+  const node = nodeAddr?.trim() ?? ''
+  if (node) {
+    params.push(`node=${encodeURIComponent(node)}`)
+  }
+  return params.length ? `${base}?${params.join('&')}` : base
+}
+
+export function replaceDecisionUrl(cardId?: string, runId?: string, nodeAddr?: string): void {
+  const target = decisionHref(cardId, runId, nodeAddr)
+  if (typeof window !== 'undefined') {
+    window.history.replaceState({}, '', target)
+  }
+  currentHref.value = target
+}
+
+export function buildDecisionShareUrl(cardId: string, runId: string, nodeAddr?: string): string {
+  const target = decisionHref(cardId, runId, nodeAddr)
   if (typeof window !== 'undefined') {
     return `${window.location.origin}${target}`
   }

@@ -17,14 +17,18 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/protocol"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	daprclient "github.com/dapr/go-sdk/client"
 )
 
 const (
@@ -1716,4 +1720,890 @@ func TestMergeActor_FlushPendingAcksClearsOnlyAcknowledgedRequestID(t *testing.T
 		"redelivery acceptance must drain the remaining row")
 	assert.Contains(t, rem.unregistered, reminderKey,
 		"the ack retry reminder must be unregistered once the outbox empties")
+}
+
+// --- Slice 107 async outbox / fast-intake rig ---------------------------------
+
+type recordingRelayPublisher struct {
+	mu     sync.Mutex
+	outbox []protocol.OutboxEnvelope
+	wakes  []protocol.WakeEnvelope
+}
+
+func (p *recordingRelayPublisher) PublishOutbox(_ context.Context, env protocol.OutboxEnvelope) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.outbox = append(p.outbox, env)
+	return nil
+}
+
+func (p *recordingRelayPublisher) PublishWake(_ context.Context, wake protocol.WakeEnvelope) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.wakes = append(p.wakes, wake)
+	return nil
+}
+
+func (p *recordingRelayPublisher) Outbox() []protocol.OutboxEnvelope {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.outbox)
+}
+
+type mergeRigInvoker struct {
+	mergeActor *merge.MergeActor
+	runHandler func(ctx context.Context, notice merge.MergeCandidateNotification) (*merge.MergeAckResult, error)
+}
+
+func (i *mergeRigInvoker) InvokeActor(ctx context.Context, actorType, actorID, method string, payload []byte) ([]byte, error) {
+	switch actorType {
+	case merge.ActorType:
+		switch method {
+		case "AckOutbox":
+			var req protocol.AckOutboxReq
+			if err := json.Unmarshal(payload, &req); err != nil {
+				return nil, err
+			}
+			resp, err := i.mergeActor.AckOutbox(ctx, &req)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(resp)
+		case "TryDispatch":
+			var req merge.TryDispatchReq
+			if len(payload) > 0 {
+				if err := json.Unmarshal(payload, &req); err != nil {
+					return nil, err
+				}
+			}
+			resp, err := i.mergeActor.TryDispatch(ctx, &req)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(resp)
+		case "EnqueueCandidate":
+			var req merge.EnqueueCandidateReq
+			if err := json.Unmarshal(payload, &req); err != nil {
+				return nil, err
+			}
+			resp, err := i.mergeActor.EnqueueCandidate(ctx, &req)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(resp)
+		case "ReportCandidateResult":
+			var report daemon.MergeOutcomeReport
+			if err := json.Unmarshal(payload, &report); err != nil {
+				return nil, err
+			}
+			resp, err := i.mergeActor.ReportCandidateResult(ctx, &report)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(resp)
+		case "GetState":
+			resp, err := i.mergeActor.GetState(ctx, &merge.GetMergeStateReq{})
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(resp)
+		}
+	case "RunActor":
+		switch method {
+		case "OnMergeCandidateResult":
+			var notice merge.MergeCandidateNotification
+			if err := json.Unmarshal(payload, &notice); err != nil {
+				return nil, err
+			}
+			resp, err := i.runHandler(ctx, notice)
+			if err != nil {
+				return nil, err
+			}
+			return json.Marshal(resp)
+		case "RegisterManagedBranch":
+			return []byte(`{}`), nil
+		}
+	}
+	return nil, fmt.Errorf("unexpected relay invocation %s/%s/%s", actorType, actorID, method)
+}
+
+type slowSlotManager struct {
+	inner *fakeSlotManager
+	delay time.Duration
+}
+
+func (s *slowSlotManager) ClaimSlot(ctx context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+	time.Sleep(s.delay)
+	return s.inner.ClaimSlot(ctx, req)
+}
+
+func (s *slowSlotManager) ReleaseSlot(ctx context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error) {
+	return s.inner.ReleaseSlot(ctx, req)
+}
+
+func (s *slowSlotManager) ReportSuspect(ctx context.Context, req *registry.ReportSuspectReq) (*registry.ReportSuspectResp, error) {
+	return s.inner.ReportSuspect(ctx, req)
+}
+
+func newAsyncMergeActorRig(t *testing.T, actorID string, slotMgr merge.SlotManager, disp *fakeMergeWorkerDispatcher, notifier *fakeRunMergeNotifier, rem *fakeReminderScheduler) (*merge.MergeActor, *memoryStateManager, *relay.InMemoryBus, *mergeRigInvoker, relay.ActorInvoker) {
+	t.Helper()
+	sm := newMemoryStateManager()
+	invoker := &mergeRigInvoker{}
+	locked := relay.NewTurnLockedInvoker(invoker)
+	bus, err := relay.NewInMemoryBus(locked, relay.WithPublishTimeout(2*time.Second))
+	require.NoError(t, err)
+	t.Cleanup(bus.Close)
+
+	a := merge.NewMergeActor(merge.Options{
+		ConfigResolver:    &fakeConfigResolver{},
+		SlotManager:       slotMgr,
+		WorkerDispatcher:  disp,
+		RunNotifier:       notifier,
+		ReminderScheduler: rem,
+		SlotRetryInterval: 50 * time.Millisecond,
+		RelayPublisher:    bus,
+	})
+	a.SetID(actorID)
+	a.SetStateManager(sm)
+	invoker.mergeActor = a
+	invoker.runHandler = func(context.Context, merge.MergeCandidateNotification) (*merge.MergeAckResult, error) {
+		return &merge.MergeAckResult{Accepted: true}, nil
+	}
+	return a, sm, bus, invoker, locked
+}
+
+func invokeMergeMethod(t *testing.T, invoker relay.ActorInvoker, actorID, method string, payload any, reply any) {
+	t.Helper()
+	var raw []byte
+	if payload != nil {
+		var err error
+		raw, err = json.Marshal(payload)
+		require.NoError(t, err)
+	}
+	out, err := invoker.InvokeActor(context.Background(), merge.ActorType, actorID, method, raw)
+	require.NoError(t, err)
+	if reply != nil {
+		require.NoError(t, json.Unmarshal(out, reply))
+	}
+}
+
+func TestMergeActor_AsyncOutboxSettlesViaTurnLockedRelayWithoutDeadlock(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-async-settle"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(2)
+	disp := &fakeMergeWorkerDispatcher{}
+	notifier := &fakeRunMergeNotifier{}
+	rem := &fakeReminderScheduler{}
+	a, _, bus, invoker, locked := newAsyncMergeActorRig(t, actorID, slots, disp, notifier, rem)
+
+	var reverseCalls int
+	invoker.runHandler = func(ctx context.Context, notice merge.MergeCandidateNotification) (*merge.MergeAckResult, error) {
+		// Reverse call into the merge actor from the target's handler. With a synchronous
+		// in-turn delivery this blocks on the merge turn lock for the full RPC timeout.
+		var state merge.GetMergeStateResp
+		invokeMergeMethod(t, locked, actorID, "GetState", nil, &state)
+		if state.LatestTargetSHA != sha2 {
+			return nil, fmt.Errorf("expected latest target sha %s, got %q", sha2, state.LatestTargetSHA)
+		}
+		reverseCalls++
+		return &merge.MergeAckResult{Accepted: true}, nil
+	}
+
+	var enqResp merge.EnqueueCandidateResp
+	invokeMergeMethod(t, locked, actorID, "EnqueueCandidate", &merge.EnqueueCandidateReq{
+		RunID:               runID,
+		MergeNodeAddr:       "merge.int",
+		MergeEpoch:          1,
+		SourceNodeAddr:      "worker.a",
+		SourceEpoch:         1,
+		RepoURL:             "https://example.com/org/repo.git",
+		BasedSource:         "main",
+		BaseSHA:             sha1,
+		BranchPreRegistered: true,
+		CandidateBranch:     "sofa/work/" + runID + "/a",
+		Sandbox:             sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+	}, &enqResp)
+	require.True(t, enqResp.Accepted)
+
+	waitCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	require.NoError(t, bus.WaitIdle(waitCtx))
+	cancel()
+
+	started := disp.Started()
+	require.Len(t, started, 1)
+	req := started[0].Req
+
+	start := time.Now()
+	invokeMergeMethod(t, locked, actorID, "ReportCandidateResult", &daemon.MergeOutcomeReport{
+		RequestID:       req.RequestID,
+		RunID:           runID,
+		MergeNodeAddr:   "merge.int",
+		Epoch:           1,
+		CandidateBranch: req.CandidateBranch,
+		LeaseID:         req.LeaseID,
+		ProcessID:       req.ProcessID,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusSucceeded,
+			TargetBranch:    git.WorkBranchName(runID, "merge.int"),
+			LatestTargetSHA: sha2,
+			MergedCommitSHA: sha2,
+		},
+	}, nil)
+	waitCtx, cancel = context.WithTimeout(ctx, 5*time.Second)
+	require.NoError(t, bus.WaitIdle(waitCtx))
+	cancel()
+	settle := time.Since(start)
+	require.Less(t, settle, 30*time.Millisecond,
+		"the async outbox must settle through the turn-locked relay in under 30ms, took %s", settle)
+	assert.Equal(t, 1, reverseCalls, "the RunActor stub must observe exactly one delivery")
+
+	ackResp, err := a.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: "merge-to-run:unknown", Verdict: protocol.AckAccepted})
+	require.NoError(t, err)
+	assert.False(t, ackResp.Cleared)
+	assert.True(t, ackResp.Empty, "an accepted delivery must leave the durable outbox empty")
+	assert.Contains(t, rem.unregistered, merge.ActorType+"/"+actorID+"/"+merge.DefaultAckRetryReminderName,
+		"the ack retry reminder must be unregistered once the outbox settles")
+}
+
+func TestMergeActor_RetryRefreshesLatestTargetSHAOnlyForMatchingMergeEpoch(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-async-epoch"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(2)
+	disp := &fakeMergeWorkerDispatcher{}
+	notifier := &fakeRunMergeNotifier{}
+	rem := &fakeReminderScheduler{}
+	publisher := &recordingRelayPublisher{}
+	sm := newMemoryStateManager()
+	a := merge.NewMergeActor(merge.Options{
+		ConfigResolver:    &fakeConfigResolver{},
+		SlotManager:       slots,
+		WorkerDispatcher:  disp,
+		RunNotifier:       notifier,
+		ReminderScheduler: rem,
+		SlotRetryInterval: 50 * time.Millisecond,
+		RelayPublisher:    publisher,
+	})
+	a.SetID(actorID)
+	a.SetStateManager(sm)
+
+	enqueue := func(source string, mergeEpoch uint64) {
+		t.Helper()
+		resp, eErr := a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+			RunID:               runID,
+			MergeNodeAddr:       "merge.int",
+			MergeEpoch:          mergeEpoch,
+			SourceNodeAddr:      source,
+			SourceEpoch:         1,
+			RepoURL:             "https://example.com/org/repo.git",
+			BasedSource:         "main",
+			BaseSHA:             sha1,
+			BranchPreRegistered: true,
+			CandidateBranch:     "sofa/work/" + runID + "/" + strings.TrimPrefix(source, "worker."),
+			Sandbox:             sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+		})
+		require.NoError(t, eErr)
+		require.True(t, resp.Accepted)
+		_, dErr := a.TryDispatch(ctx, &merge.TryDispatchReq{})
+		require.NoError(t, dErr)
+	}
+	startedFor := func(source string) daemon.RunMergeCandidateRequest {
+		t.Helper()
+		for _, call := range disp.Started() {
+			if call.Req.CandidateBranch == "sofa/work/"+runID+"/"+strings.TrimPrefix(source, "worker.") {
+				return call.Req
+			}
+		}
+		require.FailNow(t, "expected a dispatched ticket", "source %s", source)
+		return daemon.RunMergeCandidateRequest{}
+	}
+	reportSuccess := func(req daemon.RunMergeCandidateRequest, mergeEpoch uint64, tip string) {
+		t.Helper()
+		resp, rErr := a.ReportCandidateResult(ctx, &daemon.MergeOutcomeReport{
+			RequestID:       req.RequestID,
+			RunID:           runID,
+			MergeNodeAddr:   "merge.int",
+			Epoch:           mergeEpoch,
+			CandidateBranch: req.CandidateBranch,
+			LeaseID:         req.LeaseID,
+			ProcessID:       req.ProcessID,
+			Result: runner.MergeCandidateResult{
+				Status:          runner.MergeStatusSucceeded,
+				TargetBranch:    git.WorkBranchName(runID, "merge.int"),
+				LatestTargetSHA: tip,
+				MergedCommitSHA: tip,
+			},
+		})
+		require.NoError(t, rErr)
+		require.True(t, resp.Accepted)
+	}
+
+	// t1 succeeds at MergeEpoch 1 with sha2 and stays at the head of the outbox.
+	enqueue("worker.t1", 1)
+	reportSuccess(startedFor("worker.t1"), 1, sha2)
+	sent := publisher.Outbox()
+	require.Len(t, sent, 1)
+	var first merge.MergeCandidateNotification
+	require.NoError(t, json.Unmarshal(sent[0].Payload, &first))
+	require.Equal(t, "t1", first.SourceNodeAddr[len(first.SourceNodeAddr)-2:])
+	assert.Equal(t, sha2, first.Result.LatestTargetSHA)
+	require.NotEmpty(t, first.RequestID)
+
+	// t2 succeeds in the same MergeEpoch: the unacknowledged t1 head is refreshed to sha3.
+	enqueue("worker.t2", 1)
+	reportSuccess(startedFor("worker.t2"), 1, sha3)
+	sent = publisher.Outbox()
+	require.Len(t, sent, 2)
+	var sameEpoch merge.MergeCandidateNotification
+	require.NoError(t, json.Unmarshal(sent[1].Payload, &sameEpoch))
+	assert.Equal(t, first.RequestID, sameEpoch.RequestID, "the head must still be the t1 ticket")
+	assert.Equal(t, uint64(1), sameEpoch.MergeEpoch)
+	assert.Equal(t, sha3, sameEpoch.Result.LatestTargetSHA,
+		"a same-epoch retry must carry the newest authoritative tip")
+
+	// Bump the merge node to MergeEpoch 2 with sha4: the late epoch-1 head keeps its own tip.
+	enqueue("worker.t3", 2)
+	reportSuccess(startedFor("worker.t3"), 2, sha4)
+	sent = publisher.Outbox()
+	require.Len(t, sent, 3)
+	var staleEpoch merge.MergeCandidateNotification
+	require.NoError(t, json.Unmarshal(sent[2].Payload, &staleEpoch))
+	assert.Equal(t, first.RequestID, staleEpoch.RequestID)
+	assert.Equal(t, uint64(1), staleEpoch.MergeEpoch)
+	assert.Equal(t, sha2, staleEpoch.Result.LatestTargetSHA,
+		"an epoch-1 notice must never be refreshed with an epoch-2 tip")
+
+	state, err := a.GetState(ctx, &merge.GetMergeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, sha4, state.LatestTargetSHA)
+}
+
+func TestMergeActor_AsyncAllIntakePathsReturnWithoutBlockingOnSlowSlotManager(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-async-fast"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	slow := &slowSlotManager{inner: newFakeSlotManager(2), delay: 300 * time.Millisecond}
+	disp := &fakeMergeWorkerDispatcher{}
+	notifier := &fakeRunMergeNotifier{}
+	rem := &fakeReminderScheduler{}
+	a, _, bus, _, _ := newAsyncMergeActorRig(t, actorID, slow, disp, notifier, rem)
+
+	const intakeBudget = 15 * time.Millisecond
+	enqueueReq := func(run string, source string) *merge.EnqueueCandidateReq {
+		return &merge.EnqueueCandidateReq{
+			RunID:               run,
+			MergeNodeAddr:       "merge.int",
+			MergeEpoch:          1,
+			SourceNodeAddr:      source,
+			SourceEpoch:         1,
+			RepoURL:             "https://example.com/org/repo.git",
+			BasedSource:         "main",
+			BaseSHA:             sha1,
+			BranchPreRegistered: true,
+			CandidateBranch:     "sofa/work/" + run + "/" + source,
+			Sandbox:             sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+		}
+	}
+	waitIdle := func() {
+		t.Helper()
+		wctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		require.NoError(t, bus.WaitIdle(wctx))
+	}
+	inFlightReq := func() daemon.RunMergeCandidateRequest {
+		t.Helper()
+		state, sErr := a.GetState(ctx, &merge.GetMergeStateReq{})
+		require.NoError(t, sErr)
+		require.NotNil(t, state.InFlight)
+		started := disp.Started()
+		require.NotEmpty(t, started)
+		return started[len(started)-1].Req
+	}
+
+	start := time.Now()
+	_, err = a.EnqueueCandidate(ctx, enqueueReq(runID, "a"))
+	enqueueDur := time.Since(start)
+	require.NoError(t, err)
+	require.Less(t, enqueueDur, intakeBudget, "EnqueueCandidate must not block on slot allocation, took %s", enqueueDur)
+	waitIdle()
+
+	first := inFlightReq()
+
+	// Queue a distinct successor before measuring ReportCandidateResult. With an empty queue a
+	// dropped wake is invisible, because there is nothing left for the wake to dispatch.
+	start = time.Now()
+	_, err = a.EnqueueCandidate(ctx, enqueueReq(runID, "b"))
+	enqueueSecondDur := time.Since(start)
+	require.NoError(t, err)
+	require.Less(t, enqueueSecondDur, intakeBudget, "the second EnqueueCandidate must stay fast, took %s", enqueueSecondDur)
+	waitIdle()
+	require.Empty(t, dispatchFor(disp, "sofa/work/"+runID+"/b"),
+		"the successor must wait while the first ticket is still in flight")
+
+	start = time.Now()
+	_, err = a.ReportCandidateResult(ctx, &daemon.MergeOutcomeReport{
+		RequestID:       first.RequestID,
+		RunID:           runID,
+		MergeNodeAddr:   "merge.int",
+		Epoch:           1,
+		CandidateBranch: first.CandidateBranch,
+		LeaseID:         first.LeaseID,
+		ProcessID:       first.ProcessID,
+		Result: runner.MergeCandidateResult{
+			Status:        runner.MergeStatusReworkSource,
+			TargetBranch:  first.CandidateBranch,
+			FailureReport: "rework pending",
+		},
+	})
+	reportDur := time.Since(start)
+	require.NoError(t, err)
+	require.Less(t, reportDur, intakeBudget, "ReportCandidateResult must not block on slot allocation, took %s", reportDur)
+	waitIdle()
+
+	dispatchedSuccessor := dispatchFor(disp, "sofa/work/"+runID+"/b")
+	require.NotEmpty(t, dispatchedSuccessor.RequestID,
+		"the report wake must dispatch the queued successor")
+	assert.NotEqual(t, first.RequestID, dispatchedSuccessor.RequestID)
+
+	second := inFlightReq()
+	require.Equal(t, dispatchedSuccessor.RequestID, second.RequestID)
+
+	startedBeforeDead := len(disp.Started())
+	start = time.Now()
+	deadResp, err := a.OnWorkerDead(ctx, &registry.WorkerDeadNotification{
+		LeaseID:   second.LeaseID,
+		Reason:    "worker heartbeat lost",
+		ProcessID: second.ProcessID,
+	})
+	deadDur := time.Since(start)
+	require.NoError(t, err)
+	require.True(t, deadResp.Handled)
+	require.Less(t, deadDur, intakeBudget, "OnWorkerDead must not run dispatch inline, took %s", deadDur)
+	waitIdle()
+
+	startedAfterDead := disp.Started()
+	require.Greater(t, len(startedAfterDead), startedBeforeDead,
+		"the worker-dead wake must start a fresh dispatch attempt")
+	assert.Equal(t, second.RequestID, startedAfterDead[len(startedAfterDead)-1].Req.RequestID)
+
+	third := inFlightReq()
+	// CancelByRun removes every ticket of the cancelled run, so the observable successor must
+	// belong to a different run; otherwise the queue is empty and the wake cannot be verified.
+	const otherRunID = "run-async-fast-other"
+	_, err = a.EnqueueCandidate(ctx, enqueueReq(otherRunID, "c"))
+	require.NoError(t, err)
+	waitIdle()
+	require.Empty(t, dispatchFor(disp, "sofa/work/"+otherRunID+"/c"),
+		"the cross-run successor must wait while the cancelled run is still in flight")
+
+	startedBeforeCancel := len(disp.Started())
+	start = time.Now()
+	cancelResp, err := a.CancelByRun(ctx, &merge.CancelByRunReq{RunID: runID, Reason: "test cancel"})
+	cancelDur := time.Since(start)
+	require.NoError(t, err)
+	require.True(t, cancelResp.CancelledInFlight)
+	require.Less(t, cancelDur, intakeBudget, "CancelByRun must not run dispatch inline, took %s", cancelDur)
+	waitIdle()
+
+	assert.Equal(t, third.RequestID, cancelResp.InFlightRequestID)
+	require.Greater(t, len(disp.Started()), startedBeforeCancel,
+		"the cancel wake must dispatch the surviving successor")
+	require.NotEmpty(t, dispatchFor(disp, "sofa/work/"+otherRunID+"/c"))
+
+	// The slow slot manager did confirm a dispatched ticket for every enqueue.
+	branches := map[string]bool{}
+	for _, call := range disp.Started() {
+		branches[call.Req.CandidateBranch] = true
+	}
+	assert.True(t, branches["sofa/work/"+runID+"/a"], "the first ticket must eventually dispatch")
+	assert.True(t, branches["sofa/work/"+runID+"/b"], "the second ticket must eventually dispatch")
+	assert.Greater(t, slotsStarted(disp), 3)
+}
+
+func slotsStarted(disp *fakeMergeWorkerDispatcher) int {
+	return len(disp.Started())
+}
+
+func dispatchFor(disp *fakeMergeWorkerDispatcher, branch string) daemon.RunMergeCandidateRequest {
+	for _, call := range disp.Started() {
+		if call.Req.CandidateBranch == branch {
+			return call.Req
+		}
+	}
+	return daemon.RunMergeCandidateRequest{}
+}
+
+func TestMergeActor_AsyncModeRejectsUnpreRegisteredBranchAndNeverCallsRunActor(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-async-pre-reg"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(2)
+	disp := &fakeMergeWorkerDispatcher{}
+	notifier := &fakeRunMergeNotifier{}
+	rem := &fakeReminderScheduler{}
+	publisher := &recordingRelayPublisher{}
+	sm := newMemoryStateManager()
+	a := merge.NewMergeActor(merge.Options{
+		ConfigResolver:    &fakeConfigResolver{},
+		SlotManager:       slots,
+		WorkerDispatcher:  disp,
+		RunNotifier:       notifier,
+		ReminderScheduler: rem,
+		RelayPublisher:    publisher,
+	})
+	a.SetID(actorID)
+	a.SetStateManager(sm)
+
+	_, err = a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:           runID,
+		MergeNodeAddr:   "merge.int",
+		MergeEpoch:      1,
+		SourceNodeAddr:  "worker.a",
+		SourceEpoch:     1,
+		RepoURL:         "https://example.com/org/repo.git",
+		BasedSource:     "main",
+		BaseSHA:         sha1,
+		CandidateBranch: "sofa/work/" + runID + "/a",
+		Sandbox:         sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+	})
+	require.Error(t, err)
+	assert.ErrorIs(t, err, merge.ErrInvalidTarget)
+
+	state, stErr := a.GetState(ctx, &merge.GetMergeStateReq{})
+	require.NoError(t, stErr)
+	assert.Empty(t, state.Queue, "an unprepared async enqueue must never be queued")
+	assert.Empty(t, state.History)
+	assert.Nil(t, state.InFlight)
+	assert.Empty(t, notifier.Branches(), "no branch may be registered for a rejected enqueue")
+	assert.Empty(t, disp.Started())
+	assert.Empty(t, publisher.Outbox())
+}
+
+func pendingAckRequestIDs(t *testing.T, sm *memoryStateManager) []string {
+	t.Helper()
+	state := loadPersistedMergeStateMap(t, sm)
+	raw, ok := state["pending_acks"]
+	if !ok {
+		return nil
+	}
+	items, ok := raw.([]any)
+	require.True(t, ok, "pending_acks must decode as a JSON array")
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		entry, ok := item.(map[string]any)
+		require.True(t, ok, "each pending ack must decode as a JSON object")
+		id, _ := entry["request_id"].(string)
+		ids = append(ids, id)
+	}
+	return ids
+}
+
+func TestMergeActor_ProviderOnlyReminderDeliversAndSettlesAck(t *testing.T) {
+	// server_cmd.go ships MergeActor with a ClientProvider and (until slice 112 wires the relay
+	// bus) no RelayPublisher. That configuration must still deliver and settle merge results,
+	// otherwise every merge result is stranded behind an outbox nothing ever drains.
+	ctx := context.Background()
+	runID := "run-provider-only"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(2)
+	disp := &fakeMergeWorkerDispatcher{}
+	notifier := &fakeRunMergeNotifier{}
+	rem := &fakeReminderScheduler{}
+	sm := newMemoryStateManager()
+	a := merge.NewMergeActor(merge.Options{
+		ClientProvider:    func() daprclient.Client { return nil },
+		ConfigResolver:    &fakeConfigResolver{},
+		SlotManager:       slots,
+		WorkerDispatcher:  disp,
+		RunNotifier:       notifier,
+		ReminderScheduler: rem,
+		SlotRetryInterval: 50 * time.Millisecond,
+	})
+	a.SetID(actorID)
+	a.SetStateManager(sm)
+
+	_, err = a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:               runID,
+		MergeNodeAddr:       "merge.int",
+		MergeEpoch:          1,
+		SourceNodeAddr:      "worker.a",
+		SourceEpoch:         1,
+		RepoURL:             "https://example.com/org/repo.git",
+		BasedSource:         "main",
+		BaseSHA:             sha1,
+		BranchPreRegistered: true,
+		CandidateBranch:     "sofa/work/" + runID + "/a",
+		Sandbox:             sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+	})
+	require.NoError(t, err)
+	_, err = a.TryDispatch(ctx, &merge.TryDispatchReq{})
+	require.NoError(t, err)
+	started := disp.Started()
+	require.Len(t, started, 1)
+
+	_, err = a.ReportCandidateResult(ctx, &daemon.MergeOutcomeReport{
+		RequestID:       started[0].Req.RequestID,
+		RunID:           runID,
+		MergeNodeAddr:   "merge.int",
+		Epoch:           1,
+		CandidateBranch: started[0].Req.CandidateBranch,
+		LeaseID:         started[0].Req.LeaseID,
+		ProcessID:       started[0].Req.ProcessID,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusSucceeded,
+			TargetBranch:    git.WorkBranchName(runID, "merge.int"),
+			LatestTargetSHA: sha2,
+			MergedCommitSHA: sha2,
+		},
+	})
+	require.NoError(t, err)
+
+	assert.Empty(t, notifier.Notifications(), "intake must not deliver inline without a relay publisher")
+	require.Equal(t, []string{started[0].Req.RequestID}, pendingAckRequestIDs(t, sm),
+		"the durable acknowledgement must be queued and awaited")
+
+	a.ReminderCall(merge.DefaultAckRetryReminderName, nil, "", "")
+
+	notices := notifier.Notifications()
+	require.Len(t, notices, 1, "the reminder turn must deliver the durable head")
+	assert.Equal(t, started[0].Req.RequestID, notices[0].RequestID)
+	assert.Equal(t, sha2, notices[0].Result.LatestTargetSHA)
+	assert.Empty(t, pendingAckRequestIDs(t, sm), "a settled acknowledgement must clear the durable row")
+	assert.Contains(t, rem.unregistered, merge.ActorType+"/"+actorID+"/"+merge.DefaultAckRetryReminderName)
+}
+
+func TestMergeActor_AckOutboxReArmsRetryTimerForRetryableVerdict(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-ack-retryable"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(2)
+	disp := &fakeMergeWorkerDispatcher{}
+	notifier := &fakeRunMergeNotifier{}
+	rem := &fakeReminderScheduler{}
+	publisher := &recordingRelayPublisher{}
+	sm := newMemoryStateManager()
+	a := merge.NewMergeActor(merge.Options{
+		ConfigResolver:    &fakeConfigResolver{},
+		SlotManager:       slots,
+		WorkerDispatcher:  disp,
+		RunNotifier:       notifier,
+		ReminderScheduler: rem,
+		SlotRetryInterval: 50 * time.Millisecond,
+		RelayPublisher:    publisher,
+	})
+	a.SetID(actorID)
+	a.SetStateManager(sm)
+
+	_, err = a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:               runID,
+		MergeNodeAddr:       "merge.int",
+		MergeEpoch:          1,
+		SourceNodeAddr:      "worker.a",
+		SourceEpoch:         1,
+		RepoURL:             "https://example.com/org/repo.git",
+		BasedSource:         "main",
+		BaseSHA:             sha1,
+		BranchPreRegistered: true,
+		CandidateBranch:     "sofa/work/" + runID + "/a",
+		Sandbox:             sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+	})
+	require.NoError(t, err)
+	_, err = a.TryDispatch(ctx, &merge.TryDispatchReq{})
+	require.NoError(t, err)
+	started := disp.Started()
+	require.Len(t, started, 1)
+	_, err = a.ReportCandidateResult(ctx, &daemon.MergeOutcomeReport{
+		RequestID:       started[0].Req.RequestID,
+		RunID:           runID,
+		MergeNodeAddr:   "merge.int",
+		Epoch:           1,
+		CandidateBranch: started[0].Req.CandidateBranch,
+		LeaseID:         started[0].Req.LeaseID,
+		ProcessID:       started[0].Req.ProcessID,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusSucceeded,
+			TargetBranch:    git.WorkBranchName(runID, "merge.int"),
+			LatestTargetSHA: sha2,
+			MergedCommitSHA: sha2,
+		},
+	})
+	require.NoError(t, err)
+
+	sent := publisher.Outbox()
+	require.Len(t, sent, 1)
+	registeredBefore := len(rem.registered)
+
+	resp, err := a.AckOutbox(ctx, &protocol.AckOutboxReq{
+		MessageID: sent[0].MessageID,
+		Verdict:   protocol.AckRetryableError,
+	})
+	require.NoError(t, err)
+	assert.False(t, resp.Cleared, "a retryable verdict must not clear the durable row")
+	assert.False(t, resp.Empty)
+	assert.Equal(t, []string{started[0].Req.RequestID}, pendingAckRequestIDs(t, sm),
+		"the durable row must survive a retryable verdict")
+	assert.Len(t, publisher.Outbox(), 1, "a retryable verdict must not republish the head")
+
+	registered := rem.registered
+	require.Greater(t, len(registered), registeredBefore,
+		"a retryable verdict must re-arm the ack retry reminder")
+	assert.Contains(t, registered[len(registered)-1], merge.DefaultAckRetryReminderName)
+}
+
+func TestMergeActor_AsyncOutboxSettlesMultipleRowsAndHandsOffHead(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-outbox-multi"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(2)
+	disp := &fakeMergeWorkerDispatcher{}
+	notifier := &fakeRunMergeNotifier{}
+	rem := &fakeReminderScheduler{}
+	publisher := &recordingRelayPublisher{}
+	sm := newMemoryStateManager()
+	a := merge.NewMergeActor(merge.Options{
+		ConfigResolver:    &fakeConfigResolver{},
+		SlotManager:       slots,
+		WorkerDispatcher:  disp,
+		RunNotifier:       notifier,
+		ReminderScheduler: rem,
+		SlotRetryInterval: 50 * time.Millisecond,
+		RelayPublisher:    publisher,
+	})
+	a.SetID(actorID)
+	a.SetStateManager(sm)
+
+	enqueue := func(source string) {
+		t.Helper()
+		_, eErr := a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+			RunID:               runID,
+			MergeNodeAddr:       "merge.int",
+			MergeEpoch:          1,
+			SourceNodeAddr:      "worker." + source,
+			SourceEpoch:         1,
+			RepoURL:             "https://example.com/org/repo.git",
+			BasedSource:         "main",
+			BaseSHA:             sha1,
+			BranchPreRegistered: true,
+			CandidateBranch:     "sofa/work/" + runID + "/" + source,
+			Sandbox:             sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+		})
+		require.NoError(t, eErr)
+		_, dErr := a.TryDispatch(ctx, &merge.TryDispatchReq{})
+		require.NoError(t, dErr)
+	}
+	inflightFor := func(source string) daemon.RunMergeCandidateRequest {
+		t.Helper()
+		req := dispatchFor(disp, "sofa/work/"+runID+"/"+source)
+		require.NotEmpty(t, req.RequestID, "expected a dispatched ticket for %s", source)
+		return req
+	}
+	reportSuccess := func(req daemon.RunMergeCandidateRequest, tip string) {
+		t.Helper()
+		_, rErr := a.ReportCandidateResult(ctx, &daemon.MergeOutcomeReport{
+			RequestID:       req.RequestID,
+			RunID:           runID,
+			MergeNodeAddr:   "merge.int",
+			Epoch:           1,
+			CandidateBranch: req.CandidateBranch,
+			LeaseID:         req.LeaseID,
+			ProcessID:       req.ProcessID,
+			Result: runner.MergeCandidateResult{
+				Status:          runner.MergeStatusSucceeded,
+				TargetBranch:    git.WorkBranchName(runID, "merge.int"),
+				LatestTargetSHA: tip,
+				MergedCommitSHA: tip,
+			},
+		})
+		require.NoError(t, rErr)
+	}
+
+	// Two succeeding reports before any acknowledgement leave two durable rows.
+	enqueue("t1")
+	t1 := inflightFor("t1")
+	reportSuccess(t1, sha2)
+	enqueue("t2")
+	t2 := inflightFor("t2")
+	reportSuccess(t2, sha3)
+
+	sent := publisher.Outbox()
+	require.Len(t, sent, 2)
+	headID := sent[0].MessageID
+	require.NotEmpty(t, headID)
+	assert.Equal(t, headID, sent[1].MessageID, "the republished head must keep its deterministic id")
+	var refreshed merge.MergeCandidateNotification
+	require.NoError(t, json.Unmarshal(sent[1].Payload, &refreshed))
+	assert.Equal(t, t1.RequestID, refreshed.RequestID)
+	assert.Equal(t, sha3, refreshed.Result.LatestTargetSHA, "the head must carry the newest tip")
+	require.Equal(t, []string{t1.RequestID, t2.RequestID}, pendingAckRequestIDs(t, sm))
+
+	// Retryable: keep both rows, publish nothing.
+	resp, err := a.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: headID, Verdict: protocol.AckRetryableError})
+	require.NoError(t, err)
+	assert.False(t, resp.Cleared)
+	assert.False(t, resp.Empty)
+	assert.Len(t, publisher.Outbox(), 2, "a retryable verdict must not republish the head")
+	require.Equal(t, []string{t1.RequestID, t2.RequestID}, pendingAckRequestIDs(t, sm))
+
+	// Unknown id: clear nothing, publish nothing.
+	resp, err = a.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: "merge-to-run:unknown", Verdict: protocol.AckAccepted})
+	require.NoError(t, err)
+	assert.False(t, resp.Cleared)
+	assert.False(t, resp.Empty)
+	assert.Len(t, publisher.Outbox(), 2)
+	require.Equal(t, []string{t1.RequestID, t2.RequestID}, pendingAckRequestIDs(t, sm))
+
+	// Accepting the head removes exactly that row and hands off the new head immediately.
+	resp, err = a.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: headID, Verdict: protocol.AckAccepted})
+	require.NoError(t, err)
+	assert.True(t, resp.Cleared)
+	assert.False(t, resp.Empty)
+	require.Equal(t, []string{t2.RequestID}, pendingAckRequestIDs(t, sm),
+		"only the acknowledged row may be cleared")
+	sent = publisher.Outbox()
+	require.Len(t, sent, 3, "settling the head must publish the next head immediately")
+	var handoff merge.MergeCandidateNotification
+	require.NoError(t, json.Unmarshal(sent[2].Payload, &handoff))
+	assert.Equal(t, t2.RequestID, handoff.RequestID)
+	tailID := sent[2].MessageID
+	require.NotEqual(t, headID, tailID, "each ticket must have its own message id")
+
+	// Replaying the already cleared id is a no-op.
+	resp, err = a.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: headID, Verdict: protocol.AckAccepted})
+	require.NoError(t, err)
+	assert.False(t, resp.Cleared)
+	assert.False(t, resp.Empty)
+	assert.Len(t, publisher.Outbox(), 3, "a replayed ack must not publish anything")
+	require.Equal(t, []string{t2.RequestID}, pendingAckRequestIDs(t, sm))
+
+	// One reminder replay publishes exactly one head, never the whole queue.
+	a.ReminderCall(merge.DefaultAckRetryReminderName, nil, "", "")
+	sent = publisher.Outbox()
+	require.Len(t, sent, 4, "the reminder must replay a single head")
+	var replayed merge.MergeCandidateNotification
+	require.NoError(t, json.Unmarshal(sent[3].Payload, &replayed))
+	assert.Equal(t, t2.RequestID, replayed.RequestID)
+
+	// Settling the final head empties the outbox and unregisters the retry reminder.
+	resp, err = a.AckOutbox(ctx, &protocol.AckOutboxReq{MessageID: tailID, Verdict: protocol.AckAccepted})
+	require.NoError(t, err)
+	assert.True(t, resp.Cleared)
+	assert.True(t, resp.Empty)
+	assert.Empty(t, pendingAckRequestIDs(t, sm))
+	assert.Len(t, publisher.Outbox(), 4)
+	assert.Contains(t, rem.unregistered, merge.ActorType+"/"+actorID+"/"+merge.DefaultAckRetryReminderName)
 }
