@@ -519,6 +519,7 @@ func newDirectStub(actorID string, a *node.NodeActor) *node.ClientStub {
 		PauseNode:                a.PauseNode,
 		AdvanceForRework:         a.AdvanceForRework,
 		ResetForRerun:            a.ResetForRerun,
+		SeedReusedNode:           a.SeedReusedNode,
 		ReportNodeOutcome:        a.ReportNodeOutcome,
 		SubmitDecision:           a.SubmitDecision,
 		GetState:                 a.GetState,
@@ -3303,4 +3304,140 @@ func TestNodeActor_CrossCrashTimelineReplayDeliversEveryMessageOnce(t *testing.T
 	drained, err := remote.DrainInterjections(ctx)
 	require.NoError(t, err)
 	assert.Empty(t, drained, "the crash must not leave a duplicate delivery behind")
+}
+
+func TestNodeActor_SeedReusedNodeIdempotent(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-2"
+	nodeAddr := "worker.plan"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	result := `{"slices":3}`
+	req := &node.SeedReusedNodeReq{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		BasedSource: "main",
+		BaseSHA:     sha1,
+		CommitSHA:   sha2,
+		Result:      &result,
+		Artifacts: []artifact.PublishedArtifact{{
+			ID:      "art-1",
+			Name:    "plan",
+			RelPath: "plan.json",
+			SHA256:  "deadbeef",
+		}},
+		ReusedFrom: node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 3},
+	}
+
+	before := rig.sm.SaveCount()
+	resp, err := rig.actor.SeedReusedNode(ctx, req)
+	require.NoError(t, err)
+	require.True(t, resp.Seeded)
+	assert.False(t, resp.AlreadySeeded)
+	assert.Equal(t, uint64(1), resp.Epoch)
+	assert.Equal(t, node.StatusSucceeded, resp.Status)
+	afterFirst := rig.sm.SaveCount()
+	assert.Equal(t, before+1, afterFirst, "a successful seed persists exactly once")
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, node.StatusSucceeded, state.Status)
+	assert.Equal(t, uint64(1), state.CurrentEpoch)
+	require.NotNil(t, state.Outcome)
+	assert.Equal(t, runner.StatusSucceeded, state.Outcome.Status)
+	assert.Equal(t, git.WorkBranchName(runID, nodeAddr), state.Outcome.WorkBranch)
+	assert.Equal(t, sha2, state.Outcome.CommitSHA)
+	assert.JSONEq(t, result, string(state.Outcome.ResultJSON))
+	require.Len(t, state.Outcome.Artifacts, 1)
+	assert.Equal(t, "art-1", state.Outcome.Artifacts[0].ID)
+	require.NotNil(t, state.ReusedFrom)
+	assert.Equal(t, node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 3}, *state.ReusedFrom)
+
+	repeated, err := rig.actor.SeedReusedNode(ctx, req)
+	require.NoError(t, err)
+	assert.False(t, repeated.Seeded)
+	assert.True(t, repeated.AlreadySeeded)
+	assert.Equal(t, uint64(1), repeated.Epoch)
+	assert.Equal(t, node.StatusSucceeded, repeated.Status)
+	assert.Equal(t, afterFirst, rig.sm.SaveCount(), "a repeated seed must not write state again")
+}
+
+func TestNodeActor_SeedReusedNodeRejectsExecutedNode(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-3"
+	nodeAddr := "worker.impl"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	_, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+
+	resp, err := rig.actor.SeedReusedNode(ctx, &node.SeedReusedNodeReq{
+		RunID:      runID,
+		NodeAddr:   nodeAddr,
+		CommitSHA:  sha2,
+		ReusedFrom: node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+	})
+	require.NoError(t, err)
+	assert.False(t, resp.Seeded)
+	assert.Equal(t, node.StatusRunning, resp.Status)
+
+	otherRig := newTestRig(t, runID, nodeAddr)
+	_, err = otherRig.actor.SeedReusedNode(ctx, &node.SeedReusedNodeReq{
+		RunID:      "run-other",
+		NodeAddr:   nodeAddr,
+		CommitSHA:  sha2,
+		ReusedFrom: node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 1},
+	})
+	require.Error(t, err, "seeding another run's node identity must fail")
+}
+
+func TestNodeActor_SeedReusedNodeResetForRerun(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-2"
+	nodeAddr := "worker.plan"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	_, err := rig.actor.SeedReusedNode(ctx, &node.SeedReusedNodeReq{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		BasedSource: "main",
+		BaseSHA:     sha1,
+		CommitSHA:   sha2,
+		ReusedFrom:  node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 3},
+	})
+	require.NoError(t, err)
+
+	reset, err := rig.actor.ResetForRerun(ctx, &node.ResetForRerunReq{BaseSHA: sha3, BasedSource: "main"})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), reset.Epoch)
+	assert.Equal(t, node.StatusPending, reset.Status)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), state.CurrentEpoch)
+	assert.Equal(t, node.StatusPending, state.Status)
+	assert.Nil(t, state.Outcome)
+	assert.Nil(t, state.ReusedFrom, "a rerun must clear the reuse provenance")
+
+	// A delayed retry of the original seed must not resurrect the reused snapshot and turn the
+	// pending rerun into a SUCCEEDED node before its worker ever dispatches.
+	late, err := rig.actor.SeedReusedNode(ctx, &node.SeedReusedNodeReq{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		BasedSource: "main",
+		BaseSHA:     sha1,
+		CommitSHA:   sha2,
+		ReusedFrom:  node.ReusedNodeOrigin{SourceRunID: "run-1", SourceEpoch: 3},
+	})
+	require.NoError(t, err)
+	assert.False(t, late.Seeded, "seeding must be fenced to the initialization epoch")
+	assert.False(t, late.AlreadySeeded)
+	assert.Equal(t, uint64(2), late.Epoch)
+
+	state, err = rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), state.CurrentEpoch, "a fenced seed must not advance the epoch")
+	assert.Equal(t, node.StatusPending, state.Status, "a fenced seed must leave the rerun pending")
+	assert.Nil(t, state.Outcome, "a fenced seed must not install the reused outcome")
+	assert.Nil(t, state.ReusedFrom)
 }

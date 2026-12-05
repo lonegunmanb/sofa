@@ -69,6 +69,7 @@ type persistedNodeState struct {
 	NextTimelineSeq              uint64                           `json:"next_timeline_seq,omitempty"`
 	Conversation                 []session.ConversationEntry      `json:"conversation,omitempty"`
 	PendingUnrepliedHumanCount   int                              `json:"pending_unreplied_human_count,omitempty"`
+	ReusedFrom                   *ReusedNodeOrigin                `json:"reused_from,omitempty"`
 }
 
 func defaultNodeState(actorID string) persistedNodeState {
@@ -146,7 +147,16 @@ func (s persistedNodeState) clone() persistedNodeState {
 	out.DecisionCards = cloneDecisionCards(s.DecisionCards)
 	out.Outcome = cloneNodeOutcome(s.Outcome)
 	out.PendingEventAcks = cloneNodeEventNotifications(s.PendingEventAcks)
+	out.ReusedFrom = cloneReusedNodeOrigin(s.ReusedFrom)
 	return out
+}
+
+func cloneReusedNodeOrigin(in *ReusedNodeOrigin) *ReusedNodeOrigin {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	return &out
 }
 
 // Options configures a NodeActor's external boundaries, clocks, and retry cadence.
@@ -781,6 +791,108 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	return resp, nil
 }
 
+// SeedReusedNode clones a reused upstream node's succeeded outcome into this pristine NodeActor.
+// It is the control-plane half of a diverged Run: downstream nodes dispatch immediately while the
+// reused upstream nodes stay on their parent Run's pinned commits.
+func (a *NodeActor) SeedReusedNode(ctx context.Context, req *SeedReusedNodeReq) (*SeedReusedNodeResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return nil, errors.New("node: SeedReusedNode request is required")
+	}
+	actorRunID, actorNodeAddr, err := DecodeNodeActorID(a.effectiveActorID())
+	if err != nil {
+		return nil, fmt.Errorf("node: SeedReusedNode actor id: %w", err)
+	}
+	if req.RunID != actorRunID || req.NodeAddr != actorNodeAddr {
+		return nil, fmt.Errorf("node: SeedReusedNode identity mismatch: request %q/%q, actor %q/%q",
+			req.RunID, req.NodeAddr, actorRunID, actorNodeAddr)
+	}
+	if strings.TrimSpace(req.ReusedFrom.SourceRunID) == "" {
+		return nil, errors.New("node: SeedReusedNode requires reused_from.source_run_id")
+	}
+	if req.CommitSHA != "" && !git.IsValidCommitSHA(req.CommitSHA) {
+		return nil, fmt.Errorf("%w: commit_sha %q", git.ErrInvalidBaseSHA, req.CommitSHA)
+	}
+	if req.BaseSHA != "" && !git.IsValidCommitSHA(req.BaseSHA) {
+		return nil, fmt.Errorf("%w: base_sha %q", git.ErrInvalidBaseSHA, req.BaseSHA)
+	}
+	resultJSON, err := normalizedSeedResultJSON(req.Result)
+	if err != nil {
+		return nil, err
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if state.ReusedFrom != nil {
+		return &SeedReusedNodeResp{AlreadySeeded: true, Epoch: state.CurrentEpoch, Status: state.Status}, nil
+	}
+	// Seeding is an initialization-only phase: a node that already advanced past its first epoch
+	// was reset for a rerun and must never be converted back into a reused SUCCEEDED snapshot by a
+	// delayed retry of the original seed.
+	if state.CurrentEpoch > 1 {
+		return &SeedReusedNodeResp{Epoch: state.CurrentEpoch, Status: state.Status}, nil
+	}
+	if !isPristineNodeState(state) {
+		return &SeedReusedNodeResp{Epoch: state.CurrentEpoch, Status: state.Status}, nil
+	}
+
+	if state.CurrentEpoch == 0 {
+		state.CurrentEpoch = 1
+	}
+	state.RunID = actorRunID
+	state.NodeAddr = actorNodeAddr
+	state.Status = StatusSucceeded
+	state.Outcome = &runner.NodeOutcome{
+		Status:     runner.StatusSucceeded,
+		WorkBranch: git.WorkBranchName(actorRunID, actorNodeAddr),
+		CommitSHA:  strings.TrimSpace(req.CommitSHA),
+		ResultJSON: resultJSON,
+		Artifacts:  slices.Clone(req.Artifacts),
+	}
+	origin := req.ReusedFrom
+	state.ReusedFrom = cloneReusedNodeOrigin(&origin)
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		return nil, err
+	}
+	return &SeedReusedNodeResp{Seeded: true, Epoch: state.CurrentEpoch, Status: state.Status}, nil
+}
+
+// isPristineNodeState reports whether a node never executed, so a clone seed may own it.
+func isPristineNodeState(state persistedNodeState) bool {
+	if state.Dispatch != nil || state.Outcome != nil || len(state.Checkpoints) > 0 {
+		return false
+	}
+	if state.LeaseID != "" || state.LeaseKey != "" || state.WorkerAppID != "" || state.WorkerProcessID != "" {
+		return false
+	}
+	return state.Status == "" || state.Status == StatusPending
+}
+
+// normalizedSeedResultJSON keeps already-JSON results intact and quotes plain text results.
+func normalizedSeedResultJSON(result *string) (json.RawMessage, error) {
+	if result == nil {
+		return nil, nil
+	}
+	raw := strings.TrimSpace(*result)
+	if raw == "" {
+		return nil, nil
+	}
+	if json.Valid([]byte(raw)) {
+		return json.RawMessage(raw), nil
+	}
+	quoted, err := json.Marshal(raw)
+	if err != nil {
+		return nil, fmt.Errorf("node: encode reused node result: %w", err)
+	}
+	return json.RawMessage(quoted), nil
+}
+
 // ResetForRerun increments epoch, aborts any in-flight worker, and clears execution state for a fresh rerun.
 func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*ResetForRerunResp, error) {
 	if ctx == nil {
@@ -827,6 +939,7 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	state.QCLedgerSnapshot = nil
 	state.Outcome = nil
 	state.LastError = ""
+	state.ReusedFrom = nil
 	if req.ClearInterjections {
 		state.PendingInterjections = nil
 	}
@@ -1365,6 +1478,7 @@ func (a *NodeActor) GetState(ctx context.Context, _ *GetNodeStateReq) (*GetNodeS
 		AfterSteps:                 cloneAfterStepRecords(state.AfterSteps),
 		Conversation:               slices.Clone(state.Conversation),
 		PendingUnrepliedHumanCount: state.PendingUnrepliedHumanCount,
+		ReusedFrom:                 cloneReusedNodeOrigin(state.ReusedFrom),
 	}, nil
 }
 
@@ -2405,6 +2519,12 @@ func mergeDispatchSpec(prev *DispatchSpec, runID, nodeAddr string, req *StartOrR
 	if s := strings.TrimSpace(req.BasedSource); s != "" {
 		out.BasedSource = s
 	}
+	if s := strings.TrimSpace(req.BaseAnchorRef); s != "" {
+		out.BaseAnchorRef = s
+	} else if sha := strings.TrimSpace(req.BaseSHA); sha != "" && sha != strings.TrimSpace(out.BaseSHA) {
+		// A new base without an anchor must not inherit the previous base's anchor ref.
+		out.BaseAnchorRef = ""
+	}
 	if s := strings.TrimSpace(req.BaseSHA); s != "" {
 		out.BaseSHA = s
 	}
@@ -2524,6 +2644,19 @@ func collectRequiredKeys(spec *DispatchSpec) []string {
 	return keys
 }
 
+// workerCloneRef is the ref the worker clones: the Run-owned base anchor when the Run published
+// one, otherwise the resolved upstream ref. BaseSHA still pins the exact commit, so the anchor can
+// only ever serve that commit.
+func workerCloneRef(spec *DispatchSpec) string {
+	if spec == nil {
+		return ""
+	}
+	if anchor := strings.TrimSpace(spec.BaseAnchorRef); anchor != "" {
+		return anchor
+	}
+	return spec.BasedSource
+}
+
 func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string) daemon.StartNodeRequest {
 	auth := git.AuthConfig{
 		TokenRef:  cloneStrPtr(spec.TokenRef),
@@ -2537,7 +2670,7 @@ func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *regist
 		NodeAddr:              spec.NodeAddr,
 		Epoch:                 epoch,
 		RepoURL:               spec.RepoURL,
-		BasedSource:           spec.BasedSource,
+		BasedSource:           workerCloneRef(spec),
 		BaseSHA:               spec.BaseSHA,
 		Auth:                  auth,
 		Worker:                spec.Worker,
@@ -3649,6 +3782,7 @@ type ClientStub struct {
 	PauseNode                func(context.Context, *PauseNodeReq) (*PauseNodeResp, error)
 	AdvanceForRework         func(context.Context, *AdvanceForReworkReq) (*AdvanceForReworkResp, error)
 	ResetForRerun            func(context.Context, *ResetForRerunReq) (*ResetForRerunResp, error)
+	SeedReusedNode           func(context.Context, *SeedReusedNodeReq) (*SeedReusedNodeResp, error)
 	ReportNodeOutcome        func(context.Context, *daemon.NodeOutcomeReport) (*ReportNodeOutcomeResp, error)
 	SubmitDecision           func(context.Context, *SubmitDecisionReq) (*SubmitDecisionResp, error)
 	GetState                 func(context.Context, *GetNodeStateReq) (*GetNodeStateResp, error)

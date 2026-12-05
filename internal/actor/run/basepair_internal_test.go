@@ -139,10 +139,11 @@ func TestPrepareWorkerDispatchLocked_ResolverErrorLeavesRecordUntouched(t *testi
 
 	st := &persistedRunState{RunID: "run-dispatch-error"}
 	rec := &nodeStateRecord{CanonicalAddress: "worker.demo"}
-	var out []dispatchNodeAction
+	res := &reconcilePlanResult{}
+	out := res.dispatches
 
 	err := actor.prepareWorkerDispatchLocked(context.Background(), st, nil, nil, nil, nil, nil,
-		plan.NodeSpec{}, rec, workerspec.Config{UpstreamRef: "  refs/heads/unknown  "}, nil, &out)
+		plan.NodeSpec{}, rec, workerspec.Config{UpstreamRef: "  refs/heads/unknown  "}, nil, res)
 
 	require.Error(t, err)
 	require.Equal(t, resolveErr, err, "the resolver error must surface unchanged")
@@ -161,10 +162,11 @@ func TestPrepareWorkerDispatchLocked_UnresolvableUpstreamLeavesRecordUntouched(t
 
 	st := &persistedRunState{RunID: "run-dispatch-missing"}
 	rec := &nodeStateRecord{CanonicalAddress: "worker.demo"}
-	var out []dispatchNodeAction
+	res := &reconcilePlanResult{}
+	out := res.dispatches
 
 	err := actor.prepareWorkerDispatchLocked(context.Background(), st, nil, nil, nil, nil, nil,
-		plan.NodeSpec{}, rec, workerspec.Config{UpstreamRef: "  ", UpstreamSHA: "\t"}, nil, &out)
+		plan.NodeSpec{}, rec, workerspec.Config{UpstreamRef: "  ", UpstreamSHA: "\t"}, nil, res)
 
 	require.EqualError(t, err, "worker.demo upstream must resolve to a branch/tag ref or commit SHA")
 	assert.Empty(t, out)

@@ -338,7 +338,11 @@ type DispatchSpec struct {
 	SSHKeyRef       *string           `json:"ssh_key_ref,omitempty"`
 	RepoURL         string            `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource    string                                  `json:"based_source,omitempty"`
+	BasedSource string `json:"based_source,omitempty"`
+	// BaseAnchorRef is the Run-owned `sofa/base/<run>/<node>` ref that serves BaseSHA. The worker
+	// clones from it instead of the rewritable upstream ref, so a forced source rewrite can never
+	// make a pinned base unfetchable.
+	BaseAnchorRef  string                                  `json:"base_anchor_ref,omitempty"`
 	BaseSHA        string                                  `json:"base_sha,omitempty"`
 	RequiredArch   string                                  `json:"required_arch,omitempty"`
 	Worker         workerspec.Config                       `json:"worker"`
@@ -378,7 +382,11 @@ type StartOrResumeReq struct {
 	Auth            git.AuthConfig    `json:"auth,omitempty"`
 	RepoURL         string            `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource    string                                  `json:"based_source,omitempty"`
+	BasedSource string `json:"based_source,omitempty"`
+	// BaseAnchorRef is the Run-owned `sofa/base/<run>/<node>` ref that serves BaseSHA. The worker
+	// clones from it instead of the rewritable upstream ref, so a forced source rewrite can never
+	// make a pinned base unfetchable.
+	BaseAnchorRef  string                                  `json:"base_anchor_ref,omitempty"`
 	BaseSHA        string                                  `json:"base_sha,omitempty"`
 	RequiredArch   string                                  `json:"required_arch,omitempty"`
 	Worker         workerspec.Config                       `json:"worker"`
@@ -541,6 +549,36 @@ type GetNodeStateResp struct {
 	AfterSteps                 []AfterStepRecord             `json:"after_steps,omitempty"`
 	Conversation               []session.ConversationEntry   `json:"conversation,omitempty"`
 	PendingUnrepliedHumanCount int                           `json:"pending_unreplied_human_count"`
+	// ReusedFrom is set when this node was cloned from a diverged parent Run instead of executed.
+	ReusedFrom *ReusedNodeOrigin `json:"reused_from,omitempty"`
+}
+
+// ReusedNodeOrigin records the parent Run and epoch a cloned node's outcome was copied from.
+type ReusedNodeOrigin struct {
+	SourceRunID string `json:"source_run_id"`
+	SourceEpoch uint64 `json:"source_epoch"`
+}
+
+// SeedReusedNodeReq clones the succeeded outcome of a parent Run's node into this pristine
+// NodeActor so a diverged Run can start downstream without re-executing reused upstream nodes.
+type SeedReusedNodeReq struct {
+	RunID       string                       `json:"run_id"`
+	NodeAddr    string                       `json:"node_addr"`
+	BasedSource string                       `json:"based_source,omitempty"`
+	BaseSHA     string                       `json:"base_sha,omitempty"`
+	CommitSHA   string                       `json:"commit_sha,omitempty"`
+	Result      *string                      `json:"result,omitempty"`
+	Artifacts   []artifact.PublishedArtifact `json:"artifacts,omitempty"`
+	ReusedFrom  ReusedNodeOrigin             `json:"reused_from"`
+}
+
+// SeedReusedNodeResp reports whether the seed was applied, was already applied, or was refused
+// because the node already holds real execution state.
+type SeedReusedNodeResp struct {
+	Seeded        bool       `json:"seeded"`
+	AlreadySeeded bool       `json:"already_seeded,omitempty"`
+	Epoch         uint64     `json:"epoch"`
+	Status        NodeStatus `json:"status"`
 }
 
 // AfterStepRecord is the read-model mirror of one `after` chain step owned by the RunActor.

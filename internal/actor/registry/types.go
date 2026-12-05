@@ -114,10 +114,13 @@ type RegisterProcessResp struct {
 	HeartbeatIntervalMs int64         `json:"heartbeat_interval_ms,omitempty"`
 }
 
-// HeartbeatReq reports liveness from a registered worker process.
+// HeartbeatReq reports liveness from a registered worker process together with the latest
+// host device snapshot. Only per-instance health is authoritative; every other device field
+// is informational and never overwrites the cached record.
 type HeartbeatReq struct {
-	ProcessID   string `json:"process_id"`
-	ActiveTasks int    `json:"active_tasks,omitempty"`
+	ProcessID   string                        `json:"process_id"`
+	ActiveTasks int                           `json:"active_tasks,omitempty"`
+	Devices     []wontonsched.NodeDeviceGroup `json:"devices,omitempty"`
 }
 
 // HeartbeatResp returns the worker's authoritative health status and whether it must self-fence.

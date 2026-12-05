@@ -1,81 +1,141 @@
 <script setup lang="ts">
-import { onMounted, onUnmounted, ref } from 'vue'
-import {
-  clearApiToken,
-  connectWS,
-  getApiToken,
-  listDecisions,
-  setApiToken,
-  type WSConnectionHandle
-} from './api/client'
+import { defineAsyncComponent, onMounted, onUnmounted, ref } from 'vue'
+import * as api from './api/client'
+import type { WSConnectionHandle } from './api/client'
 import { currentRoute, navigateTo } from './router'
-import DecisionsView from './views/DecisionsView.vue'
-import RunDetailView from './views/RunDetailView.vue'
 import RunsView from './views/RunsView.vue'
+import DecisionsView from './views/DecisionsView.vue'
 import SettingsView from './views/SettingsView.vue'
 
-const tokenInput = ref(getApiToken())
-const tokenSaved = ref(Boolean(getApiToken()))
+// The run workspace (DAG canvas + inline panels + log tables) is by far the heaviest surface, so it
+// stays in its own chunk and is only fetched when an operator opens a run: the shell paints and the
+// list views stay interactive while that chunk downloads.
+const RunDetailView = defineAsyncComponent(() => import('./views/RunDetailView.vue'))
+// The three list/form views are deliberately part of the shell chunk. Navigation to them is
+// expected to paint within the same tick (009/QC-007 asserts the Decisions surface right after a
+// single flush), and a lazily fetched chunk can never resolve that fast.
+
+const RUN_EVENT_TOPICS = ['sofa.run.events']
+// A burst of run events (a fan-out of node transitions) refreshes the badge once, not once per frame.
+const PENDING_COUNT_COALESCE_MS = 300
+
+const tokenInput = ref(api.getApiToken())
+const tokenSaved = ref(Boolean(api.getApiToken()))
 const showTokenDialog = ref(false)
 const pendingDecisionCount = ref(0)
+const isNarrow = ref(false)
 
 let wsHandle: WSConnectionHandle | null = null
+let countTimer: ReturnType<typeof setTimeout> | null = null
+let narrowQuery: MediaQueryList | null = null
 // Only the newest pending-count request may publish its result, so a slow
 // response can never resurrect an obsolete badge count.
 let countGeneration = 0
 
+async function fetchPendingDecisionCount(): Promise<number> {
+  // A truncated test double (or an older client bundle) may not expose the count endpoint at all;
+  // reading the property itself can throw on a mocked module namespace, so guard the access.
+  let countEndpoint: (() => Promise<number>) | undefined
+  try {
+    const candidate = (api as unknown as Record<string, unknown>).getPendingDecisionCount
+    if (typeof candidate === 'function') {
+      countEndpoint = candidate as () => Promise<number>
+    }
+  } catch {
+    countEndpoint = undefined
+  }
+  if (countEndpoint) {
+    return countEndpoint()
+  }
+  const cards = await api.listDecisions({ status: 'PENDING' })
+  return cards.length
+}
+
 async function loadPendingDecisionCount() {
   const startedAt = ++countGeneration
   try {
-    const cards = await listDecisions({ status: 'PENDING' })
+    const count = await fetchPendingDecisionCount()
     if (startedAt !== countGeneration) return
-    pendingDecisionCount.value = cards.length
+    pendingDecisionCount.value = count
   } catch {
     if (startedAt !== countGeneration) return
     pendingDecisionCount.value = 0
   }
 }
 
+/**
+ * Leading-edge coalescer: the first frame refreshes immediately and every frame inside the window
+ * folds into that refresh, so a 10-event burst costs exactly one request instead of ten.
+ */
+function schedulePendingDecisionCount() {
+  if (countTimer !== null) return
+  countTimer = setTimeout(() => {
+    countTimer = null
+  }, PENDING_COUNT_COALESCE_MS)
+  void loadPendingDecisionCount()
+}
+
+function clearCountTimer() {
+  if (countTimer === null) return
+  clearTimeout(countTimer)
+  countTimer = null
+}
+
 function startDecisionFeed() {
   wsHandle?.close()
-  wsHandle = connectWS(undefined, {
-    onEvent: (ev) => {
+  wsHandle = api.connectWS(
+    undefined,
+    (ev) => {
       if (ev.topic === 'sofa.run.events') {
-        void loadPendingDecisionCount()
+        schedulePendingDecisionCount()
       }
-    }
-  })
+    },
+    { topics: RUN_EVENT_TOPICS }
+  )
 }
 
 // Credentials changed: invalidate in-flight counts bound to the old token,
 // reset the badge and reconnect the event feed with the current credentials.
 function refreshDecisionFeed() {
   countGeneration += 1
+  clearCountTimer()
   pendingDecisionCount.value = 0
   startDecisionFeed()
   void loadPendingDecisionCount()
 }
 
+function syncNarrow() {
+  isNarrow.value = Boolean(narrowQuery?.matches)
+}
+
 onMounted(() => {
+  if (typeof window.matchMedia === 'function') {
+    narrowQuery = window.matchMedia('(max-width: 767px)')
+    syncNarrow()
+    narrowQuery.addEventListener?.('change', syncNarrow)
+  }
   void loadPendingDecisionCount()
   startDecisionFeed()
 })
 
 onUnmounted(() => {
   countGeneration += 1
+  clearCountTimer()
+  narrowQuery?.removeEventListener?.('change', syncNarrow)
+  narrowQuery = null
   wsHandle?.close()
   wsHandle = null
 })
 
 function saveToken() {
-  setApiToken(tokenInput.value)
-  tokenSaved.value = Boolean(getApiToken())
+  api.setApiToken(tokenInput.value)
+  tokenSaved.value = Boolean(api.getApiToken())
   showTokenDialog.value = false
   refreshDecisionFeed()
 }
 
 function removeToken() {
-  clearApiToken()
+  api.clearApiToken()
   tokenInput.value = ''
   tokenSaved.value = false
   showTokenDialog.value = false
@@ -85,10 +145,10 @@ function removeToken() {
 
 <template>
   <div class="shell">
-    <header class="topbar">
-      <div class="row">
+    <header class="topbar" :class="{ 'is-narrow': isNarrow }">
+      <div class="row topbar-nav">
         <strong class="brand mono">sofa</strong>
-        <nav class="row">
+        <nav class="row nav-links">
           <button
             type="button"
             :class="{ primary: currentRoute.name === 'runs' || currentRoute.name === 'run-detail' }"
@@ -119,10 +179,19 @@ function removeToken() {
         </nav>
       </div>
 
-      <div class="row">
-        <span class="badge">{{ tokenSaved ? 'Bearer Token (sessionStorage)' : 'Dev / No Token' }}</span>
+      <div class="row topbar-auth">
+        <span
+          class="auth-dot"
+          :class="{ 'is-on': tokenSaved }"
+          data-testid="auth-status-dot"
+          :title="tokenSaved ? 'Session token loaded' : 'No session token'"
+        />
+        <span v-if="!isNarrow" class="badge">{{
+          tokenSaved ? '****** (sessionStorage)' : 'Dev / No Token'
+        }}</span>
         <button type="button" @click="showTokenDialog = !showTokenDialog">
-          {{ showTokenDialog ? 'Close Auth' : 'API Token' }}
+          <template v-if="isNarrow">Auth</template>
+          <template v-else>{{ showTokenDialog ? 'Close Auth' : 'API Token' }}</template>
         </button>
       </div>
     </header>
@@ -130,7 +199,7 @@ function removeToken() {
     <div v-if="showTokenDialog" class="card token-dialog">
       <div class="row" style="justify-content: space-between">
         <div>
-          <strong>Session Bearer Token (<code>SOFA_API_TOKEN</code>)</strong>
+          <strong>Session ****** (<code>SOFA_API_TOKEN</code>)</strong>
           <div class="muted">Stored strictly in <code>window.sessionStorage</code> for this browser tab.</div>
         </div>
         <form class="row" @submit.prevent="saveToken">
@@ -146,7 +215,7 @@ function removeToken() {
       </div>
     </div>
 
-    <main class="content">
+    <main class="content" :class="{ 'content-fullbleed': currentRoute.name === 'run-detail' }">
       <RunDetailView
         v-if="currentRoute.name === 'run-detail' && currentRoute.runId"
         :run-id="currentRoute.runId"
@@ -162,9 +231,11 @@ function removeToken() {
 
 <style scoped>
 .shell {
-  min-height: 100vh;
+  height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
+  min-height: 0;
 }
 
 .topbar {
@@ -195,10 +266,59 @@ function removeToken() {
   color: #ffffff;
 }
 
+.auth-dot {
+  width: 0.55rem;
+  height: 0.55rem;
+  border-radius: 999px;
+  background: var(--text-2);
+  box-shadow: 0 0 0 1px var(--border);
+}
+
+.auth-dot.is-on {
+  background: var(--ok);
+  box-shadow: 0 0 6px rgba(34, 197, 94, 0.65);
+}
+
 .content {
   padding: 1.25rem;
   max-width: 1280px;
   width: 100%;
   margin: 0 auto;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* The run workspace owns the whole viewport: no page gutter, no inner scroll trap. */
+.content.content-fullbleed {
+  max-width: none;
+  padding: 0;
+  overflow: hidden;
+  display: flex;
+}
+
+.content.content-fullbleed > * {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+/* Mobile shell: one scrollable row of navigation, short auth label, tighter gutters. */
+.topbar.is-narrow {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  gap: 0.5rem;
+  padding: 0.75rem;
+}
+
+.topbar.is-narrow .topbar-nav,
+.topbar.is-narrow .nav-links {
+  flex-wrap: nowrap;
+  flex: 0 0 auto;
+}
+
+.topbar.is-narrow .topbar-auth {
+  margin-left: auto;
+  flex: 0 0 auto;
 }
 </style>

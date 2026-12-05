@@ -33,6 +33,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/blob/presigned"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
+	"github.com/lonegunmanb/sofa/internal/devicehealth"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/harness"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
@@ -63,11 +64,16 @@ const (
 	// EventsTopic is the Dapr PubSub topic carrying structured worker node log events.
 	EventsTopic = "sofa-events"
 	// DefaultMaxLogBufferBytes bounds the per-task local JSONL spool file before capping writes.
-	DefaultMaxLogBufferBytes   int64 = 16 * 1024 * 1024
-	bundleMarkerFile                 = ".bundle-ready.json"
-	cleanupAbortGraceTimeout         = 1500 * time.Millisecond
-	defaultOutcomeRetryInitial       = protocol.DefaultOutboxRetryPeriod / 10
-	defaultOutcomeRetryMax           = protocol.DefaultOutboxRetryPeriod
+	DefaultMaxLogBufferBytes int64 = 16 * 1024 * 1024
+	// DefaultDeviceHealthInterval is the GPU health re-probe period. It is intentionally much
+	// slower than the heartbeat: nvidia-smi is comparatively expensive and a dying GPU shows up
+	// within one heartbeat once a probe has run.
+	DefaultDeviceHealthInterval = 30 * time.Second
+	deviceProbeTimeout          = 10 * time.Second
+	bundleMarkerFile            = ".bundle-ready.json"
+	cleanupAbortGraceTimeout    = 1500 * time.Millisecond
+	defaultOutcomeRetryInitial  = protocol.DefaultOutboxRetryPeriod / 10
+	defaultOutcomeRetryMax      = protocol.DefaultOutboxRetryPeriod
 )
 
 // RegistryClient abstracts ProcessRegistryActor calls made by WorkerDaemon.
@@ -306,11 +312,20 @@ type Options struct {
 	TotalMemoryBytes       uint64
 	AllocatableMemoryBytes uint64
 	Attributes             map[string]string
-	// Devices carries the host GPU device groups probed at startup. Slice 063 only
-	// registers them; heartbeat health refresh and CDI wiring land in slice 064.
-	Devices  []wontonsched.NodeDeviceGroup
-	Registry RegistryClient
-	PubSub   PubSubPublisher
+	// Devices carries the host GPU device groups probed at startup. Slice 063 registers them;
+	// slice 064 refreshes their health from DeviceProbe on DeviceHealthInterval and ships the
+	// latest snapshot on every heartbeat.
+	Devices []wontonsched.NodeDeviceGroup
+	// DeviceProbe re-probes the host GPUs for the periodic health refresh. Nil disables the
+	// refresh loop entirely (CPU-only nodes and --disable-gpu), leaving Devices untouched.
+	DeviceProbe func(ctx context.Context) ([]wontonsched.NodeDeviceGroup, error)
+	// Warnf surfaces non-fatal runtime degradations (for example a partial GPU probe whose
+	// usable groups were still applied). Nil drops the warning.
+	Warnf func(format string, args ...any)
+	// DeviceHealthInterval overrides DefaultDeviceHealthInterval; <= 0 means the default.
+	DeviceHealthInterval time.Duration
+	Registry             RegistryClient
+	PubSub               PubSubPublisher
 	// BlobStore is the optional process-wide store. When it is nil the daemon runs in
 	// zero-credential mode and builds one presigned store per task from the URLs carried
 	// by the task request; a non-nil store always wins (single-node and explicit
@@ -382,18 +397,24 @@ type WorkerDaemon struct {
 	maxLogBufferBytes int64
 	heartbeatInterval time.Duration
 
+	// deviceHealthInterval drives the GPU health re-probe; deviceProbeTimeout bounds one probe
+	// so a wedged nvidia-smi can never pin the loop goroutine.
+	deviceHealthInterval time.Duration
+
 	mu           sync.Mutex
 	processID    string
 	appID        string
 	generation   uint64
 	generationCh chan struct{}
-	nodeTasks    map[string]activeTask
-	mergeTasks   map[string]activeTask
-	nextTaskSeq  uint64
-	liveTasks    map[uint64]liveRunTask
-	liveTaskCh   chan struct{}
-	stopCtx      context.Context
-	stopCancel   context.CancelFunc
+	// devices is the latest GPU snapshot; guarded by mu and never mutated in place.
+	devices     []wontonsched.NodeDeviceGroup
+	nodeTasks   map[string]activeTask
+	mergeTasks  map[string]activeTask
+	nextTaskSeq uint64
+	liveTasks   map[uint64]liveRunTask
+	liveTaskCh  chan struct{}
+	stopCtx     context.Context
+	stopCancel  context.CancelFunc
 
 	bundleSF     singleflight.Group
 	bundleLockMu sync.Mutex
@@ -446,6 +467,11 @@ func New(opts Options) (*WorkerDaemon, error) {
 	if hb <= 0 {
 		hb = registry.DefaultHeartbeatInterval
 	}
+	deviceHealth := opts.DeviceHealthInterval
+	if deviceHealth <= 0 {
+		deviceHealth = DefaultDeviceHealthInterval
+	}
+	opts.DeviceHealthInterval = deviceHealth
 	if opts.OutcomeReportTimeout <= 0 {
 		opts.OutcomeReportTimeout = protocol.DefaultStepRPCTimeout
 	}
@@ -480,23 +506,46 @@ func New(opts Options) (*WorkerDaemon, error) {
 
 	stopCtx, stopCancel := context.WithCancel(context.Background())
 	return &WorkerDaemon{
-		opts:              opts,
-		pubsubName:        pubsubName,
-		eventsTopic:       topic,
-		maxLogBufferBytes: maxBuf,
-		heartbeatInterval: hb,
-		processID:         pid,
-		appID:             appID,
-		generation:        1,
-		generationCh:      make(chan struct{}),
-		nodeTasks:         make(map[string]activeTask),
-		mergeTasks:        make(map[string]activeTask),
-		liveTasks:         make(map[uint64]liveRunTask),
-		liveTaskCh:        make(chan struct{}),
-		stopCtx:           stopCtx,
-		stopCancel:        stopCancel,
-		bundleLocks:       make(map[string]*sync.Mutex),
+		opts:                 opts,
+		pubsubName:           pubsubName,
+		eventsTopic:          topic,
+		maxLogBufferBytes:    maxBuf,
+		heartbeatInterval:    hb,
+		deviceHealthInterval: deviceHealth,
+		devices:              devicehealth.Clone(opts.Devices),
+		processID:            pid,
+		appID:                appID,
+		generation:           1,
+		generationCh:         make(chan struct{}),
+		nodeTasks:            make(map[string]activeTask),
+		mergeTasks:           make(map[string]activeTask),
+		liveTasks:            make(map[uint64]liveRunTask),
+		liveTaskCh:           make(chan struct{}),
+		stopCtx:              stopCtx,
+		stopCancel:           stopCancel,
+		bundleLocks:          make(map[string]*sync.Mutex),
 	}, nil
+}
+
+// Devices returns a copy of the latest GPU snapshot reported to the registry.
+func (d *WorkerDaemon) Devices() []wontonsched.NodeDeviceGroup {
+	return d.snapshotDevices()
+}
+
+// snapshotDevices is the single read accessor used by Devices, the heartbeat and both
+// registration paths. The clone covers the nested state (attribute maps and instance slices)
+// so a consumer can never mutate the cache or race its serialisation.
+func (d *WorkerDaemon) snapshotDevices() []wontonsched.NodeDeviceGroup {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return devicehealth.Clone(d.devices)
+}
+
+// setDevices replaces the cached snapshot with an independent deep copy.
+func (d *WorkerDaemon) setDevices(devices []wontonsched.NodeDeviceGroup) {
+	d.mu.Lock()
+	d.devices = devicehealth.Clone(devices)
+	d.mu.Unlock()
 }
 
 // ProcessID returns the daemon's current active process ID.
@@ -574,7 +623,7 @@ func (d *WorkerDaemon) Start(ctx context.Context) error {
 		AllocatableMilliCPU:    d.opts.AllocatableMilliCPU,
 		TotalMemoryBytes:       d.opts.TotalMemoryBytes,
 		AllocatableMemoryBytes: d.opts.AllocatableMemoryBytes,
-		Devices:                d.opts.Devices,
+		Devices:                d.snapshotDevices(),
 		Attributes:             d.opts.Attributes,
 	}); err != nil {
 		return fmt.Errorf("daemon: initial register process: %w", err)
@@ -588,6 +637,13 @@ func (d *WorkerDaemon) Start(ctx context.Context) error {
 	d.mu.Unlock()
 
 	go d.heartbeatLoop(loopCtx, done)
+	if d.opts.DeviceProbe != nil {
+		d.wg.Add(1)
+		go func() {
+			defer d.wg.Done()
+			d.deviceHealthLoop(loopCtx)
+		}()
+	}
 	return nil
 }
 
@@ -639,6 +695,7 @@ func (d *WorkerDaemon) heartbeatLoop(ctx context.Context, done chan struct{}) {
 			resp, err := d.opts.Registry.Heartbeat(hbCtx, &registry.HeartbeatReq{
 				ProcessID:   pid,
 				ActiveTasks: active,
+				Devices:     d.snapshotDevices(),
 			})
 			hbCancel()
 			if err != nil {
@@ -649,6 +706,62 @@ func (d *WorkerDaemon) heartbeatLoop(ctx context.Context, done chan struct{}) {
 			}
 		}
 	}
+}
+
+// deviceHealthLoop re-probes the host GPUs on its own goroutine so a slow or wedged probe can
+// never delay the 5s heartbeat. A failing probe keeps the previous snapshot: a transient
+// nvidia-smi hiccup must not make the node look GPU-less (and must not free its devices).
+func (d *WorkerDaemon) deviceHealthLoop(ctx context.Context) {
+	ticker := time.NewTicker(d.deviceHealthInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			d.refreshDeviceHealth(ctx)
+		}
+	}
+}
+
+// refreshDeviceHealth runs one probe under a bounded context and publishes the result.
+//
+// The slice-063 probe returns its parsed groups *together with* a degradation error when it
+// could only partially query the driver. Treating any error as "keep the previous snapshot"
+// would hide a card the driver just reported unhealthy, so a non-empty payload is overlaid onto
+// the cached inventory and the degradation is surfaced as a warning. Only a total failure (no
+// groups at all) keeps the previous snapshot, so a transient hiccup never makes the node look
+// GPU-less and never frees its devices.
+func (d *WorkerDaemon) refreshDeviceHealth(ctx context.Context) {
+	probe := d.opts.DeviceProbe
+	if probe == nil {
+		return
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, deviceProbeTimeout)
+	defer cancel()
+	devices, err := probe(probeCtx)
+	if err != nil {
+		if len(devices) == 0 {
+			return
+		}
+		d.setDevices(overlayDeviceHealth(d.snapshotDevices(), devices))
+		if d.opts.Warnf != nil {
+			d.opts.Warnf("GPU health probe degraded, applying the devices it could report: %v", err)
+		}
+		return
+	}
+	d.setDevices(devices)
+}
+
+// overlayDeviceHealth applies a degraded probe's usable observations to the cached snapshot.
+// Seeding an empty cache from the report is daemon-specific policy (a worker that has no baseline
+// yet still reports what the probe could see); the identity rule itself lives in devicehealth so
+// the daemon and the registry cannot drift apart.
+func overlayDeviceHealth(cached, reported []wontonsched.NodeDeviceGroup) []wontonsched.NodeDeviceGroup {
+	if len(cached) == 0 {
+		return devicehealth.Clone(reported)
+	}
+	return devicehealth.OverlayHealth(cached, reported)
 }
 
 func (d *WorkerDaemon) selfFenceAndRotate(ctx context.Context, deadPID string) {
@@ -687,7 +800,7 @@ func (d *WorkerDaemon) selfFenceAndRotate(ctx context.Context, deadPID string) {
 		AllocatableMilliCPU:    d.opts.AllocatableMilliCPU,
 		TotalMemoryBytes:       d.opts.TotalMemoryBytes,
 		AllocatableMemoryBytes: d.opts.AllocatableMemoryBytes,
-		Devices:                d.opts.Devices,
+		Devices:                d.snapshotDevices(),
 		Attributes:             d.opts.Attributes,
 	})
 	cancel()

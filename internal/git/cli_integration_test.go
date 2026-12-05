@@ -7,6 +7,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -887,4 +889,235 @@ func TestCLIAdapterIntegrateCandidateIntegration(t *testing.T) {
 		_, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", MergeStrategy("fast-forward"), workDir, AuthConfig{})
 		require.ErrorContains(t, err, "unsupported merge strategy")
 	})
+}
+
+// TestCLIAdapter_AnchorBranchesKeepsRewrittenCommitReachable proves the anti-GC contract end to
+// end: an anchor created while the commit is still reachable from main survives a force-rewrite that
+// makes it unreachable from every user branch, and a diverged Run can still open a workspace from
+// the anchor and derive its own branch from the pinned commit.
+func TestCLIAdapter_AnchorBranchesKeepsRewrittenCommitReachable(t *testing.T) {
+	bareDir, seedDir, _ := initBareRepoWithBaseCommit(t)
+	ctx := context.Background()
+	adapter := NewCLIAdapter(CLIAdapterOptions{GitBin: "git"})
+
+	// C1 is a real non-root commit on top of the seeded base, so the anchor has to preserve a
+	// parent-bearing commit whose ancestry only exists on the remote.
+	require.NoError(t, os.WriteFile(filepath.Join(seedDir, "anchored.txt"), []byte("anchored\n"), 0o644))
+	runTestGit(t, seedDir, "add", "-A")
+	runTestGit(t, seedDir, "commit", "-m", "C1")
+	runTestGit(t, seedDir, "push", bareDir, "HEAD:refs/heads/main")
+	c1 := runTestGit(t, seedDir, "rev-parse", "HEAD")
+	require.NotEqual(t, runTestGit(t, seedDir, "rev-parse", "HEAD~1"), c1, "C1 must not be a root commit")
+
+	// Anchor C1 while main still serves it: this is the first-pin ordering a RunActor follows.
+	anchorBranch := BaseBranchName("run-1", "worker_a")
+	require.NoError(t, adapter.AnchorBranchAtCommit(ctx, bareDir, c1, anchorBranch, "", AuthConfig{}))
+
+	// Force-rewrite main to a completely unrelated history so C1 is unreachable from main.
+	runTestGit(t, seedDir, "checkout", "--orphan", "rewritten")
+	runTestGit(t, seedDir, "rm", "-rf", "--cached", ".")
+	require.NoError(t, os.WriteFile(filepath.Join(seedDir, "unrelated.txt"), []byte("unrelated\n"), 0o644))
+	runTestGit(t, seedDir, "add", "-A")
+	runTestGit(t, seedDir, "commit", "-m", "unrelated rewrite")
+	runTestGit(t, seedDir, "push", "--force", bareDir, "HEAD:refs/heads/main")
+
+	// The source no longer serves the pinned commit at all.
+	_, served, err := adapter.BranchContainsSHA(ctx, bareDir, "main", c1, AuthConfig{})
+	require.NoError(t, err)
+	require.False(t, served, "main must no longer serve the rewritten commit")
+
+	// The anchor still does: reopen a workspace from it and derive a diverged Run branch.
+	workspaceDir := filepath.Join(t.TempDir(), "run-2-workspace")
+	require.NoError(t, adapter.PrepareWorkspace(ctx, bareDir, anchorBranch, c1, workspaceDir, AuthConfig{}))
+	require.Equal(t, c1, runTestGit(t, workspaceDir, "rev-parse", "HEAD"),
+		"a workspace opened from the anchor must check out the pinned commit")
+	require.FileExists(t, filepath.Join(workspaceDir, "anchored.txt"),
+		"the pinned commit's tree must be fully materialized from the anchor")
+
+	workBranch := WorkBranchName("run-2", "worker_a")
+	require.NoError(t, adapter.AnchorBranchAtCommit(ctx, bareDir, c1, workBranch, "", AuthConfig{}))
+	require.Equal(t, c1, runTestGit(t, bareDir, "rev-parse", "refs/heads/"+workBranch),
+		"a diverged Run must still be able to branch from the anchored commit")
+	require.Equal(t, "unrelated", runTestGit(t, bareDir, "show", "refs/heads/main:unrelated.txt"))
+
+	// Closing the loop on the GC premise: the anchored commit is still a first-class object even
+	// though main was rewritten, so a retry can rebuild the workspace from it again.
+	secondWorkspace := filepath.Join(t.TempDir(), "run-2-retry")
+	require.NoError(t, adapter.PrepareWorkspace(ctx, bareDir, workBranch, c1, secondWorkspace, AuthConfig{}))
+	require.Equal(t, c1, runTestGit(t, secondWorkspace, "rev-parse", "HEAD"),
+		"a retry must be able to re-open the pinned workspace from the run's own anchor branch")
+}
+
+// TestCLIAdapter_AnchorBranchBatchUsesOneFetchAndOnePush asserts the batched command shape against
+// a real bare repository through a recording git wrapper.
+func TestCLIAdapter_AnchorBranchBatchUsesOneFetchAndOnePush(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the recording git wrapper is a POSIX shell script")
+	}
+	bareDir, _, baseSHA := initBareRepoWithBaseCommit(t)
+
+	realGit, err := exec.LookPath("git")
+	require.NoError(t, err)
+	recordDir := t.TempDir()
+	logPath := filepath.Join(recordDir, "git.log")
+	wrapper := filepath.Join(recordDir, "git")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + logPath + "\nexec " + realGit + " \"$@\"\n"
+	require.NoError(t, os.WriteFile(wrapper, []byte(script), 0o755))
+
+	adapter := NewCLIAdapter(CLIAdapterOptions{GitBin: wrapper})
+	specs := make([]BranchAnchorSpec, 0, 15)
+	for i := 0; i < 15; i++ {
+		specs = append(specs, BranchAnchorSpec{
+			CommitSHA:    baseSHA,
+			TargetBranch: BaseBranchName("run-1", "worker."+strconv.Itoa(i)),
+		})
+	}
+	require.NoError(t, adapter.AnchorBranchesAtCommits(context.Background(), bareDir, specs, AuthConfig{}))
+
+	raw, err := os.ReadFile(logPath)
+	require.NoError(t, err)
+	var fetchCount, pushCount int
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "fetch ") {
+			fetchCount++
+		}
+		if strings.HasPrefix(line, "push ") {
+			pushCount++
+		}
+	}
+	require.Equal(t, 1, fetchCount, "a 15-branch batch must issue exactly one fetch")
+	require.Equal(t, 1, pushCount, "a 15-branch batch must issue exactly one push")
+	for i := 0; i < 15; i++ {
+		branch := BaseBranchName("run-1", "worker."+strconv.Itoa(i))
+		require.Equal(t, baseSHA, strings.TrimSpace(runTestGit(t, bareDir, "rev-parse", "refs/heads/"+branch)))
+	}
+}
+
+// TestCLIAdapter_AnchorBranchRepinMovesDivergentTip covers a ledger-authorised re-pin: an anchor is
+// created once per (run, node), and when a merge-conflict rework advances the epoch the RunActor
+// re-anchors the same branch at a commit that is NOT a descendant of the current anchor tip. A
+// plain push rejects that as non-fast-forward, so the anchor path must publish re-pins with a
+// compare-and-swap on the tip it was authorised to move.
+func TestCLIAdapter_AnchorBranchRepinMovesDivergentTip(t *testing.T) {
+	bareDir, seedDir, baseSHA := initBareRepoWithBaseCommit(t)
+	ctx := context.Background()
+	adapter := NewCLIAdapter(CLIAdapterOptions{GitBin: "git"})
+
+	require.NoError(t, os.WriteFile(filepath.Join(seedDir, "c1.txt"), []byte("c1\n"), 0o644))
+	runTestGit(t, seedDir, "add", "-A")
+	runTestGit(t, seedDir, "commit", "-m", "C1")
+	runTestGit(t, seedDir, "push", bareDir, "HEAD:refs/heads/main")
+	c1 := runTestGit(t, seedDir, "rev-parse", "HEAD")
+
+	anchorBranch := BaseBranchName("run-1", "worker_a")
+	require.NoError(t, adapter.AnchorBranchAtCommit(ctx, bareDir, c1, anchorBranch, "", AuthConfig{}))
+	require.Equal(t, c1, runTestGit(t, bareDir, "rev-parse", "refs/heads/"+anchorBranch))
+
+	// C2 is an unrelated root commit, so it can never be a fast-forward of C1.
+	runTestGit(t, seedDir, "checkout", "--orphan", "rework")
+	runTestGit(t, seedDir, "rm", "-rf", "--cached", ".")
+	require.NoError(t, os.WriteFile(filepath.Join(seedDir, "rework.txt"), []byte("rework\n"), 0o644))
+	runTestGit(t, seedDir, "add", "-A")
+	runTestGit(t, seedDir, "commit", "-m", "C2 rework")
+	runTestGit(t, seedDir, "push", bareDir, "HEAD:refs/heads/rework")
+	c2 := runTestGit(t, seedDir, "rev-parse", "HEAD")
+	require.NotEqual(t, c1, c2)
+
+	// Without a lease the move is a non-fast-forward push and must be rejected: this is the exact
+	// failure the repair removes.
+	err := adapter.AnchorBranchAtCommit(ctx, bareDir, c2, anchorBranch, "", AuthConfig{})
+	require.Error(t, err, "an unleased divergent re-pin must be rejected by the remote")
+	require.Equal(t, c1, runTestGit(t, bareDir, "rev-parse", "refs/heads/"+anchorBranch),
+		"a rejected re-pin must leave the authorised anchor tip untouched")
+
+	// Leasing against the tip the ledger holds lets the authorised re-pin move the ref.
+	require.NoError(t, adapter.AnchorBranchAtCommit(ctx, bareDir, c2, anchorBranch, c1, AuthConfig{}))
+	require.Equal(t, c2, runTestGit(t, bareDir, "rev-parse", "refs/heads/"+anchorBranch),
+		"an epoch-authorised re-pin must move the anchor to the new pinned commit")
+
+	// The moved anchor is the durable fetch ref the next dispatch opens its workspace from.
+	workspaceDir := filepath.Join(t.TempDir(), "repin-workspace")
+	require.NoError(t, adapter.PrepareWorkspace(ctx, bareDir, anchorBranch, c2, workspaceDir, AuthConfig{}))
+	require.Equal(t, c2, runTestGit(t, workspaceDir, "rev-parse", "HEAD"),
+		"a workspace must open at the re-pinned commit through the anchor ref")
+	require.FileExists(t, filepath.Join(workspaceDir, "rework.txt"))
+
+	// A stale lease must still lose: another caller already moved the ref to C2, so a caller that
+	// only knows about c1 cannot move it again.
+	err = adapter.AnchorBranchAtCommit(ctx, bareDir, c1, anchorBranch, baseSHA, AuthConfig{})
+	require.Error(t, err, "a stale lease must protect the ref from an out-of-date move")
+	require.Equal(t, c2, runTestGit(t, bareDir, "rev-parse", "refs/heads/"+anchorBranch),
+		"a stale lease rejection must not change the anchor tip")
+}
+
+// TestCLIAdapter_AnchorBranchFirstPublicationRejectsFastForwardTip covers QC-017 against real Git.
+// An empty expected tip must mean "this ref does not exist yet", not "whatever push the remote
+// accepts": a plain `git push` fast-forwards an existing ref, so a batch that happens to fetch the
+// current tip for another target could silently advance an anchor no ledger entry authorised moving.
+// The refusal must also happen before any mutation, so a rejected batch cannot half-publish.
+func TestCLIAdapter_AnchorBranchFirstPublicationRejectsFastForwardTip(t *testing.T) {
+	bareDir, seedDir, baseSHA := initBareRepoWithBaseCommit(t)
+	ctx := context.Background()
+	adapter := NewCLIAdapter(CLIAdapterOptions{GitBin: "git"})
+
+	require.NoError(t, os.WriteFile(filepath.Join(seedDir, "c1.txt"), []byte("c1\n"), 0o644))
+	runTestGit(t, seedDir, "add", "-A")
+	runTestGit(t, seedDir, "commit", "-m", "C1")
+	runTestGit(t, seedDir, "push", bareDir, "HEAD:refs/heads/main")
+	c1 := runTestGit(t, seedDir, "rev-parse", "HEAD")
+
+	anchorBranch := BaseBranchName("run-1", "worker_ff")
+	siblingBranch := BaseBranchName("run-1", "worker_sibling")
+	require.NoError(t, adapter.AnchorBranchAtCommit(ctx, bareDir, c1, anchorBranch, "", AuthConfig{}))
+	require.Equal(t, c1, runTestGit(t, bareDir, "rev-parse", "refs/heads/"+anchorBranch))
+
+	// C2 is a direct descendant of C1, so the remote would happily fast-forward the anchor to it.
+	require.NoError(t, os.WriteFile(filepath.Join(seedDir, "c2.txt"), []byte("c2\n"), 0o644))
+	runTestGit(t, seedDir, "add", "-A")
+	runTestGit(t, seedDir, "commit", "-m", "C2")
+	runTestGit(t, seedDir, "push", bareDir, "HEAD:refs/heads/main")
+	c2 := runTestGit(t, seedDir, "rev-parse", "HEAD")
+	require.NotEqual(t, c1, c2)
+
+	// The sibling asks the batch to fetch the root base commit, which is C1's parent - fetching it
+	// is exactly what can put an existing anchor tip in the scratch repository, so a plain push of
+	// C2 would fast-forward the anchor instead of failing.
+	err := adapter.AnchorBranchesAtCommits(ctx, bareDir, []BranchAnchorSpec{
+		{CommitSHA: c2, TargetBranch: anchorBranch},
+		{CommitSHA: baseSHA, TargetBranch: siblingBranch},
+	}, AuthConfig{})
+	require.Error(t, err, "an existing anchor tip must not be fast-forwarded without an authorised lease")
+	require.Contains(t, err.Error(), "authorised re-pin lease")
+	require.Equal(t, c1, runTestGit(t, bareDir, "rev-parse", "refs/heads/"+anchorBranch),
+		"a refused create-only publication must leave the anchor tip untouched")
+	siblingSHA, siblingErr := adapter.ResolveBranchSHA(ctx, bareDir, siblingBranch, AuthConfig{})
+	require.Error(t, siblingErr, "the refused batch must not publish any of its other targets")
+	require.Empty(t, siblingSHA)
+
+	// A single unleased publication against an existing tip is refused for the same reason.
+	err = adapter.AnchorBranchAtCommit(ctx, bareDir, c2, anchorBranch, "", AuthConfig{})
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "authorised re-pin lease")
+	require.Equal(t, c1, runTestGit(t, bareDir, "rev-parse", "refs/heads/"+anchorBranch))
+
+	// The same move carrying the tip the ledger recorded is authorised: it fast-forwards the anchor
+	// because that is exactly what the lease permits.
+	require.NoError(t, adapter.AnchorBranchAtCommit(ctx, bareDir, c2, anchorBranch, c1, AuthConfig{}))
+	require.Equal(t, c2, runTestGit(t, bareDir, "rev-parse", "refs/heads/"+anchorBranch))
+	require.NoError(t, adapter.AnchorBranchAtCommit(ctx, bareDir, baseSHA, siblingBranch, "", AuthConfig{}))
+	require.Equal(t, baseSHA, runTestGit(t, bareDir, "rev-parse", "refs/heads/"+siblingBranch))
+
+	// Replaying a confirmed publication is an idempotent no-op: the crash-recovery paths re-run a
+	// push that may already have landed, with or without the lease it consumed.
+	require.NoError(t, adapter.AnchorBranchAtCommit(ctx, bareDir, c2, anchorBranch, "", AuthConfig{}),
+		"an identical-tip replay must be idempotent even without a lease")
+	require.NoError(t, adapter.AnchorBranchAtCommit(ctx, bareDir, c2, anchorBranch, c1, AuthConfig{}),
+		"a replay that still carries its consumed lease must also be idempotent")
+	require.Equal(t, c2, runTestGit(t, bareDir, "rev-parse", "refs/heads/"+anchorBranch))
+
+	// A stale lease still loses: the ref already moved past the tip this caller knows about.
+	err = adapter.AnchorBranchAtCommit(ctx, bareDir, c1, anchorBranch, c1, AuthConfig{})
+	require.Error(t, err, "a stale lease must not move a ref that already moved")
+	require.Equal(t, c2, runTestGit(t, bareDir, "rev-parse", "refs/heads/"+anchorBranch))
 }
