@@ -3701,3 +3701,752 @@ func TestOperatorActor_RecoverActiveRunsDualWakesAsyncRuns(t *testing.T) {
 	assert.ElementsMatch(t, []string{"run-110-a", "run-110-b"}, legacyResp.RecoveredRunIDs)
 	assert.ElementsMatch(t, []string{"run-110-a", "run-110-b"}, woken)
 }
+
+// ---------------------------------------------------------------------------
+// Slice 110 QC round-1 repairs.
+// ---------------------------------------------------------------------------
+
+// useRelayAsyncModeWithEvents mirrors useRelayAsyncMode but lets a test inject its own
+// EventPublisher, which is how the lock-freedom of the projection publish is proven.
+func (h *runHarness) useRelayAsyncModeWithEvents(t *testing.T, pub *relayAsyncPublisher, nodeCtrl run.NodeController, index run.OperatorIndex, events run.EventPublisher) {
+	t.Helper()
+	if nodeCtrl == nil {
+		nodeCtrl = h.nodeCtrl
+	}
+	if index == nil {
+		index = &operatorAdapter{op: h.opActor}
+	}
+	if events == nil {
+		events = h.events
+	}
+	fresh := run.NewRunActor(run.RunOptions{
+		RelayPublisher:    pub,
+		BlobStore:         h.blobStore,
+		BundleCacheRoot:   filepath.Join(t.TempDir(), "async-bundles"),
+		NodeController:    nodeCtrl,
+		MergeController:   h.mergeCtrl,
+		OperatorIndex:     index,
+		ConfigManager:     h.cfgMgr,
+		EventPublisher:    events,
+		ReminderScheduler: h.remSched,
+		GitAdapter:        h.gitAdapter,
+		ProcessLister:     h.procLister,
+		ActionDispatcher:  h.actionDisp,
+		Clock:             h.clock.Now,
+	})
+	fresh.SetID(h.runID)
+	fresh.SetStateManager(h.runSM)
+	h.runActor = fresh
+	h.runClient = run.NewDirectRunClient(fresh)
+}
+
+// parkHumanTrapOnRollingChain completes slice "one" of a rolling chain whose first slice parks on a
+// human trap, so the host keeps the slot (RUNNING) while the after chain waits for the operator.
+func parkHumanTrapOnRollingChain(t *testing.T, runID string) *runHarness {
+	t.Helper()
+	trap := `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label = "Reject"
+  }
+
+  rework "revise" {
+    on          = ["reject"]
+    max_reworks = 2
+  }
+}
+`
+	h := newRunHarness(t, runID)
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": strings.NewReplacer("%TRAP%", "human", "%NAME%", "review").Replace(selfReworkRoots(trap)),
+	})
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	return h
+}
+
+// persistedFallbackResetAddrs returns the suffix addresses still recorded in the persisted
+// FallbackAdvancing guard of the given trigger node.
+func persistedFallbackResetAddrs(t *testing.T, h *runHarness, addr string) []string {
+	t.Helper()
+	var state struct {
+		Nodes map[string]struct {
+			FallbackAdvancing *struct {
+				ResetNodeAddrs []string `json:"reset_node_addrs"`
+			} `json:"fallback_advancing"`
+		} `json:"nodes"`
+	}
+	require.NoError(t, json.Unmarshal(persistedRunStateRaw(t, h), &state))
+	rec, ok := state.Nodes[addr]
+	require.True(t, ok, "node %s must be persisted", addr)
+	if rec.FallbackAdvancing == nil {
+		return nil
+	}
+	return rec.FallbackAdvancing.ResetNodeAddrs
+}
+
+// persistedTrapReworkCounts returns the persisted per-host trap rework budget counters.
+func persistedTrapReworkCounts(t *testing.T, h *runHarness, addr string) map[string]int {
+	t.Helper()
+	var state struct {
+		Nodes map[string]struct {
+			TrapReworkCounts map[string]int `json:"trap_rework_counts"`
+		} `json:"nodes"`
+	}
+	require.NoError(t, json.Unmarshal(persistedRunStateRaw(t, h), &state))
+	rec, ok := state.Nodes[addr]
+	require.True(t, ok, "node %s must be persisted", addr)
+	return rec.TrapReworkCounts
+}
+
+// TestRunActor_AsyncTerminalNodeDeliveryDefersReminderTeardown pins the async reducer tail for a
+// terminal delivery: the RunActor must persist the failure and return, and the woken Reconcile turn
+// owns the reconcile-reminder teardown. Unregistering on the intake turn would let a slow reminder
+// service stall the callback even when a relay publisher is configured.
+func TestRunActor_AsyncTerminalNodeDeliveryDefersReminderTeardown(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-110-qc1-terminal", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+`)
+	h.useRelayAsyncMode(t, &relayAsyncPublisher{}, nil, nil)
+	unregistersBefore := h.remSched.reconcileUnregisters()
+
+	rec := h.nodeCtrl.snapshot(h.runID, "worker.w1")
+	_, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:        h.runID,
+		NodeAddr:     "worker.w1",
+		Epoch:        rec.epoch,
+		Status:       node.StatusFailed,
+		ErrorMessage: "unit tests failed",
+		OccurredAt:   time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	require.Equal(t, run.RunStatusFailed, afterChainState(t, h).Status,
+		"the delivery itself must make the run terminal, otherwise this assertion would be vacuous")
+	assert.Equal(t, unregistersBefore, h.remSched.reconcileUnregisters(),
+		"an async terminal delivery must not unregister the reconcile reminder on the intake turn")
+
+	h.pumpAsync(t, "node_event")
+	assert.Greater(t, h.remSched.reconcileUnregisters(), unregistersBefore,
+		"the woken Reconcile turn must perform the terminal reminder teardown")
+}
+
+// TestRunActor_PayloadOnlyAfterStepProgressPublishesRunProjection pins the publication contract for
+// the node tail: a trap step that settles while its host stays RUNNING changes the exposed
+// projection even though the node status and error text are identical, so the lock-free run frame
+// must still be published - and the global OperatorActor index must not be written.
+func TestRunActor_PayloadOnlyAfterStepProgressPublishesRunProjection(t *testing.T) {
+	t.Parallel()
+	// A two-step chain keeps the host RUNNING after the trap settles, so the only observable change
+	// of the pass is the settled after step itself.
+	h := startAfterChainRun(t, "run-110-qc2-payload", `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+}
+
+action "tool" "notify" {
+  tool = go_tool.notify.id
+  config {
+    path = "report.md"
+  }
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [trap.human.review, action.tool.notify]
+}
+`)
+	index := &countingOperatorIndex{inner: &operatorAdapter{op: h.opActor}}
+	h.useRelayAsyncMode(t, &relayAsyncPublisher{}, nil, index)
+
+	sliceOne := "worker.w1"
+	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
+	h.pumpAsync(t, "node_event")
+	awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+	require.NotNil(t, pendingTrapCard(h, sliceOne))
+
+	// The host keeps the slot while its after chain runs, so the pass below cannot change the node
+	// status: only the after-step payload moves.
+	statusBefore := afterChainNode(t, h, sliceOne).Status
+	require.Equal(t, node.StatusRunning, statusBefore)
+	framesBefore := len(runProjectionFrames(h))
+	upsertsBefore := index.count()
+
+	resp, err := answerTrap(t, h, sliceOne, "review", "approve", "", "pass")
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	assert.Equal(t, statusBefore, afterChainNode(t, h, sliceOne).Status,
+		"the trap pass must not change the host status, otherwise the status gate would be enough")
+	assert.Equal(t, framesBefore+1, len(runProjectionFrames(h)),
+		"a payload-only after-step change must publish exactly one run projection frame")
+	assert.Equal(t, upsertsBefore, index.count(),
+		"a payload-only projection change must never upsert the global operator index")
+}
+
+// TestRunActor_ArmedAfterChainHostRejectsLateSameEpochProgress pins the monotonicity rule for a host
+// whose own work finished: AfterChainArmed marks that the host is draining its after chain, so a
+// delayed same-epoch QUEUED_SLOT or RUNNING can never regress it. A host that has not finished its
+// own work must still accept its first RUNNING.
+func TestRunActor_ArmedAfterChainHostRejectsLateSameEpochProgress(t *testing.T) {
+	t.Parallel()
+	park := func(t *testing.T, runID string) *runHarness {
+		t.Helper()
+		h := parkHumanTrapOnRollingChain(t, runID)
+		h.useRelayAsyncMode(t, &relayAsyncPublisher{}, nil, nil)
+		sliceOne := serializedAddr("one")
+		h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
+		h.pumpAsync(t, "node_event")
+		awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+		require.Equal(t, node.StatusRunning, afterChainNode(t, h, sliceOne).Status,
+			"the armed host must keep the slot while the chain drains")
+		return h
+	}
+
+	t.Run("late_queued_slot_is_duplicate", func(t *testing.T) {
+		t.Parallel()
+		h := park(t, "run-110-qc3-queued")
+		sliceOne := serializedAddr("one")
+		epoch := persistedNodeEpoch(t, h, sliceOne)
+
+		resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+			RunID: h.runID, NodeAddr: sliceOne, Epoch: epoch,
+			Status: node.StatusQueuedSlot, OccurredAt: time.Now().UTC(),
+		})
+		require.NoError(t, err)
+		assert.True(t, resp.Duplicate, "a late same-epoch QUEUED_SLOT must not regress an armed host")
+		assert.Equal(t, node.StatusRunning, afterChainNode(t, h, sliceOne).Status)
+	})
+
+	t.Run("late_running_is_duplicate", func(t *testing.T) {
+		t.Parallel()
+		h := park(t, "run-110-qc3-running")
+		sliceOne := serializedAddr("one")
+		epoch := persistedNodeEpoch(t, h, sliceOne)
+
+		resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+			RunID: h.runID, NodeAddr: sliceOne, Epoch: epoch,
+			Status: node.StatusRunning, OccurredAt: time.Now().UTC(),
+		})
+		require.NoError(t, err)
+		assert.True(t, resp.Duplicate, "a late same-epoch RUNNING must not be treated as fresh progress")
+		assert.Equal(t, node.StatusRunning, afterChainNode(t, h, sliceOne).Status)
+	})
+
+	t.Run("first_dispatch_still_applies", func(t *testing.T) {
+		t.Parallel()
+		h := startAfterChainRun(t, "run-110-qc3-first-dispatch", `
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  depends_on    = [source.project]
+}
+
+worker "w2" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W2"
+  depends_on    = [worker.w1]
+}
+`)
+		h.useRelayAsyncMode(t, &relayAsyncPublisher{}, nil, nil)
+		h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+		h.pumpAsync(t, "node_event")
+
+		epoch := persistedNodeEpoch(t, h, "worker.w2")
+		resp, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+			RunID: h.runID, NodeAddr: "worker.w2", Epoch: epoch,
+			Status: node.StatusQueuedSlot, OccurredAt: time.Now().UTC(),
+		})
+		require.NoError(t, err)
+		assert.False(t, resp.Duplicate, "a first QUEUED_SLOT is real progress")
+		assert.Equal(t, node.StatusQueuedSlot, afterChainNode(t, h, "worker.w2").Status)
+
+		resp, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+			RunID: h.runID, NodeAddr: "worker.w2", Epoch: epoch,
+			Status: node.StatusRunning, OccurredAt: time.Now().UTC(),
+		})
+		require.NoError(t, err)
+		assert.False(t, resp.Duplicate,
+			"a host that has not finished its own work must still accept its first RUNNING")
+		assert.Equal(t, node.StatusRunning, afterChainNode(t, h, "worker.w2").Status)
+	})
+}
+
+// flakyResetController fails ResetForRerun for one address until the test allows it again, and counts
+// attempts versus confirmed resets per address.
+type flakyResetController struct {
+	*fakeNodeController
+	mu       sync.Mutex
+	failAddr string
+	failing  bool
+	attempts map[string]int
+	oks      map[string]int
+}
+
+func newFlakyResetController(inner *fakeNodeController, failAddr string) *flakyResetController {
+	return &flakyResetController{
+		fakeNodeController: inner,
+		failAddr:           failAddr,
+		failing:            true,
+		attempts:           make(map[string]int),
+		oks:                make(map[string]int),
+	}
+}
+
+func (f *flakyResetController) ResetForRerun(ctx context.Context, runID, addr string, req *node.ResetForRerunReq) (*node.ResetForRerunResp, error) {
+	f.mu.Lock()
+	f.attempts[addr]++
+	if f.failing && addr == f.failAddr {
+		f.mu.Unlock()
+		return nil, errors.New("node actor unavailable")
+	}
+	f.oks[addr]++
+	f.mu.Unlock()
+	return f.fakeNodeController.ResetForRerun(ctx, runID, addr, req)
+}
+
+func (f *flakyResetController) setFailing(failing bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.failing = failing
+}
+
+func (f *flakyResetController) counters(addr string) (attempts, oks int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.attempts[addr], f.oks[addr]
+}
+
+// TestRunActor_SelfReworkSuffixResetFailureKeepsGuardPending pins the fencing of the persisted
+// self-rework guard: a confirmed suffix reset is pruned immediately, a failed one stays pending, the
+// caller is NOT advanced on a partial cascade, and the retry resets each address exactly once.
+func TestRunActor_SelfReworkSuffixResetFailureKeepsGuardPending(t *testing.T) {
+	t.Parallel()
+	trap := `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label = "Reject"
+  }
+
+  rework "revise" {
+    on          = ["reject"]
+    max_reworks = 2
+  }
+}
+`
+	sliceOne := serializedAddr("one")
+	sliceTwo := serializedAddr("two")
+	sliceThree := serializedAddr("three")
+
+	var flaky *flakyResetController
+	h := newRunHarnessWithNodeController(t, "run-110-qc4-partial-reset", func(f *fakeNodeController) run.NodeController {
+		flaky = newFlakyResetController(f, sliceThree)
+		return flaky
+	})
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": strings.NewReplacer("%TRAP%", "human", "%NAME%", "review").Replace(selfReworkRoots(trap)),
+	})
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	h.useRelayAsyncMode(t, &relayAsyncPublisher{}, flaky, nil)
+
+	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
+	h.pumpAsync(t, "node_event")
+	awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+	require.NotNil(t, pendingTrapCard(h, sliceOne))
+
+	advanceBefore := len(h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls)
+	resp, err := answerTrap(t, h, sliceOne, "review", "reject", "please split the commit", "revise")
+	require.NoError(t, err)
+	require.True(t, resp.Accepted)
+	require.ElementsMatch(t, []string{sliceTwo, sliceThree}, persistedFallbackResetAddrs(t, h, sliceOne),
+		"the caller rework must persist the whole serialized suffix as the reset list")
+
+	// First replay: the last slice fails, so the caller must stay unadvanced and that address must
+	// stay pending while the confirmed one is already pruned.
+	h.pumpAsync(t, "trap_answer")
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore,
+		"a partial reset cascade must never advance the caller")
+	assert.Equal(t, []string{sliceThree}, persistedFallbackResetAddrs(t, h, sliceOne),
+		"a confirmed reset must be pruned and the failed one kept pending")
+	_, twoOK := flaky.counters(sliceTwo)
+	threeAttempts, threeOK := flaky.counters(sliceThree)
+	assert.Equal(t, 1, twoOK, "the confirmed slice must be reset exactly once")
+	assert.Equal(t, 1, threeAttempts)
+	assert.Zero(t, threeOK, "the failing slice must not be confirmed")
+
+	// Retry: only the pending address is reset, then the caller advances exactly once.
+	flaky.setFailing(false)
+	h.pumpAsync(t, "fallback_reset_retry")
+	twoAttemptsAfter, twoOKAfter := flaky.counters(sliceTwo)
+	threeAttemptsAfter, threeOKAfter := flaky.counters(sliceThree)
+	assert.Equal(t, 1, twoOKAfter, "a confirmed reset must never be repeated (ResetForRerun bumps the epoch)")
+	assert.Equal(t, 1, twoAttemptsAfter)
+	assert.Equal(t, 2, threeAttemptsAfter)
+	assert.Equal(t, 1, threeOKAfter)
+	assert.Empty(t, persistedFallbackResetAddrs(t, h, sliceOne), "the guard must be cleared once every reset is confirmed")
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceOne).advanceCalls, advanceBefore+1,
+		"the caller must advance exactly once, after the whole suffix is confirmed")
+}
+
+// TestRunActor_AsyncInvalidTrapAnswerIsAbsorbedAsPoisonPill pins the poison-pill contract: an invalid
+// trap answer is a semantic rejection (nil Go error, structured ErrorCode) that leaves the card
+// PENDING and the chain parked, and a redelivery of the same poison envelope is rejected the same way
+// instead of faulting the actor.
+func TestRunActor_AsyncInvalidTrapAnswerIsAbsorbedAsPoisonPill(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-110-qc6-poison", `
+trap "human" "review" {
+  prompt  = "Ship this revision?"
+  pass_on = ["approve"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label            = "Reject"
+    require_feedback = true
+  }
+
+  rework "revise" {
+    on = ["reject"]
+  }
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  after         = [trap.human.review]
+}
+`)
+	h.useRelayAsyncMode(t, &relayAsyncPublisher{}, nil, nil)
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	h.pumpAsync(t, "node_event")
+	awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusWaitingHuman)
+	require.NotNil(t, pendingTrapCard(h, "worker.w1"))
+
+	// The host reports the park itself, which is what makes the card discoverable through a
+	// PENDING listing (only WAITING_HUMAN/PAUSED hosts are fanned out).
+	parked, err := h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID: h.runID, NodeAddr: "worker.w1", Epoch: persistedNodeEpoch(t, h, "worker.w1"),
+		Status: node.StatusWaitingHuman, OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	require.True(t, parked.Accepted)
+
+	for attempt := 1; attempt <= 2; attempt++ {
+		resp, err := answerTrap(t, h, "worker.w1", "review", "reject", "   ", "revise")
+		require.NoError(t, err, "attempt %d: an invalid answer must never surface as a Go error in async mode", attempt)
+		require.NotNil(t, resp)
+		assert.False(t, resp.Accepted, "attempt %d", attempt)
+		assert.Equal(t, run.ErrCodeInvalidInput, resp.ErrorCode, "attempt %d", attempt)
+		assert.Contains(t, resp.ErrorMessage, "required", "attempt %d", attempt)
+
+		card := pendingTrapCard(h, "worker.w1")
+		require.NotNil(t, card, "attempt %d: the rejected card must stay PENDING", attempt)
+		assert.Equal(t, node.DecisionStatusPending, card.Status, "attempt %d", attempt)
+		pending, err := h.runActor.ListDecisions(h.ctx, &run.ListDecisionsReq{Status: node.DecisionStatusPending})
+		require.NoError(t, err)
+		assert.NotEmpty(t, pending.Decisions, "attempt %d: the card must stay discoverable", attempt)
+	}
+	assert.Equal(t, node.StatusWaitingHuman, afterChainNode(t, h, "worker.w1").AfterSteps[0].Status,
+		"an invalid answer must never advance the chain")
+}
+
+// TestRunActor_DuplicateTrapCardReplayPreservesReworkBudget pins trap idempotency on the exact
+// redelivered envelope: replaying the original node event (same epoch, same card id) must not consume
+// a second rework-budget round and must not reset the serialized suffix again.
+func TestRunActor_DuplicateTrapCardReplayPreservesReworkBudget(t *testing.T) {
+	t.Parallel()
+	h := parkHumanTrapOnRollingChain(t, "run-110-qc6-duplicate-budget")
+	h.useRelayAsyncMode(t, &relayAsyncPublisher{}, nil, nil)
+	sliceOne := serializedAddr("one")
+	sliceTwo := serializedAddr("two")
+	sliceThree := serializedAddr("three")
+
+	h.completeNode(t, sliceOne, git.WorkBranchName(h.runID, sliceOne), shaW1, nil)
+	h.pumpAsync(t, "node_event")
+	awaitAfterStepStatus(t, h, sliceOne, 0, node.StatusWaitingHuman)
+	card := pendingTrapCard(h, sliceOne)
+	require.NotNil(t, card)
+
+	// The envelope is captured once: a replay must be the ORIGINAL event, not a re-read of the
+	// node-side epoch (which moves when ResetForRerun bumps it).
+	notice := &node.NodeEventNotification{
+		RunID:    h.runID,
+		NodeAddr: sliceOne,
+		Epoch:    h.nodeCtrl.snapshot(h.runID, sliceOne).epoch,
+		Status:   node.StatusRunning,
+		TrapAnswer: &node.TrapAnswer{
+			CardID:         card.CardID,
+			TrapType:       "human",
+			TrapName:       "review",
+			SelectedOption: "reject",
+			AnswerText:     "please split the commit",
+			Outcome:        "revise",
+			Epoch:          card.Epoch,
+		},
+		OccurredAt: time.Now().UTC(),
+	}
+
+	first, err := h.runActor.OnNodeEvent(h.ctx, notice)
+	require.NoError(t, err)
+	require.True(t, first.Accepted)
+	assert.False(t, first.Duplicate)
+
+	// A redelivery arriving before the follow-up turn still sees the same epoch, so the per-card
+	// latch (not the epoch fence) has to answer it.
+	immediate, err := h.runActor.OnNodeEvent(h.ctx, notice)
+	require.NoError(t, err)
+	assert.True(t, immediate.Duplicate, "a replayed card must be acknowledged as a duplicate")
+
+	h.pumpAsync(t, "trap_answer")
+
+	budgetAfterFirst := persistedTrapReworkCounts(t, h, sliceOne)
+	require.Len(t, budgetAfterFirst, 1, "the rework must consume exactly one budget counter")
+	for _, used := range budgetAfterFirst {
+		require.Equal(t, 1, used, "a replayed card must not consume a second rework budget round")
+	}
+	twoResetsAfterFirst := len(h.nodeCtrl.snapshot(h.runID, sliceTwo).resetCalls)
+	threeResetsAfterFirst := len(h.nodeCtrl.snapshot(h.runID, sliceThree).resetCalls)
+	require.Equal(t, 1, twoResetsAfterFirst)
+	require.Equal(t, 1, threeResetsAfterFirst)
+
+	// A replay that lands after the rework advanced the run-side epoch is fenced as stale instead;
+	// either way the persisted budget and the serialized suffix must not move again.
+	late, err := h.runActor.OnNodeEvent(h.ctx, notice)
+	require.NoError(t, err)
+	assert.True(t, late.Duplicate || late.StaleEpoch,
+		"a replay after the rework must be rejected as a duplicate or as a stale epoch")
+	h.pumpAsync(t, "trap_answer")
+
+	assert.Equal(t, budgetAfterFirst, persistedTrapReworkCounts(t, h, sliceOne),
+		"a replayed card must not consume a second rework budget round")
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceTwo).resetCalls, twoResetsAfterFirst,
+		"a replayed card must not reset the suffix again")
+	assert.Len(t, h.nodeCtrl.snapshot(h.runID, sliceThree).resetCalls, threeResetsAfterFirst,
+		"a replayed card must not reset the suffix again")
+}
+
+// TestRunActor_ProjectionPublishHoldsNoActorLock pins the publication contract deterministically: the
+// delivery turn performs no cross-actor Node RPC (the guarded controller fails the test if it does)
+// and the projection publish runs outside a.mu, proven by a publisher that re-enters the actor. A
+// timing-based latency assertion would violate the slice's no-wall-clock rule, so the budget is
+// asserted as "zero Node/Merge RPC and zero lock acquisition" instead.
+func TestRunActor_ProjectionPublishHoldsNoActorLock(t *testing.T) {
+	t.Parallel()
+	var guard *guardedNodeController
+	h := newRunHarnessWithNodeController(t, "run-110-qc6-lockfree", func(f *fakeNodeController) run.NodeController {
+		guard = &guardedNodeController{fakeNodeController: f, t: t}
+		return guard
+	})
+	events := &reentrantEventPublisher{}
+	index := &countingOperatorIndex{inner: &operatorAdapter{op: h.opActor}}
+	h.useRelayAsyncModeWithEvents(t, &relayAsyncPublisher{}, guard, index, events)
+	events.actor = h.runActor
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+}
+
+worker "w2" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W2"
+  depends_on    = [worker.w1]
+}
+`,
+	})
+	_, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+
+	upsertsBefore := index.count()
+	startsBefore := h.nodeCtrl.snapshot(h.runID, "worker.w2").startCalls
+	rec := h.nodeCtrl.snapshot(h.runID, "worker.w1")
+	notice := &node.NodeEventNotification{
+		RunID:    h.runID,
+		NodeAddr: "worker.w1",
+		Epoch:    rec.epoch,
+		Status:   node.StatusSucceeded,
+		Outcome: &runner.NodeOutcome{
+			Status:     runner.StatusSucceeded,
+			WorkBranch: git.WorkBranchName(h.runID, "worker.w1"),
+			CommitSHA:  shaW1,
+		},
+		OccurredAt: time.Now().UTC(),
+	}
+
+	// Arm the guard: any Node/Merge RPC on the delivery turn fails the run.
+	guard.arm(true)
+	var callErr error
+	runWithTimeout(t, 30*time.Second, func() {
+		_, callErr = h.runActor.OnNodeEvent(context.Background(), notice)
+	})
+	guard.arm(false)
+	require.NoError(t, callErr)
+
+	events.mu.Lock()
+	published := len(events.events)
+	events.mu.Unlock()
+	assert.Greater(t, published, 0, "the delivery must publish the run projection")
+	assert.Equal(t, upsertsBefore, index.count(),
+		"the reducer budget forbids a cross-actor OperatorIndex write on the delivery turn")
+	assert.Equal(t, startsBefore, h.nodeCtrl.snapshot(h.runID, "worker.w2").startCalls,
+		"the reducer budget forbids dispatching the next node on the delivery turn")
+}
+
+// wakeCallContext samples a wake context at the moment it is handed to the stub, together with the
+// error it had at that instant. Liveness has to be sampled in flight: every step context is released
+// by its own deferred cancel as soon as the call returns.
+type wakeCallContext struct {
+	ctx context.Context
+	err error
+}
+
+// recordingWakePublisher captures the exact context handed to every relay wake.
+type recordingWakePublisher struct {
+	mu   sync.Mutex
+	ctxs []wakeCallContext
+}
+
+func (p *recordingWakePublisher) PublishOutbox(context.Context, protocol.OutboxEnvelope) error {
+	return nil
+}
+
+func (p *recordingWakePublisher) PublishWake(ctx context.Context, _ protocol.WakeEnvelope) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.ctxs = append(p.ctxs, wakeCallContext{ctx: ctx, err: ctx.Err()})
+	return nil
+}
+
+func (p *recordingWakePublisher) snapshot() []wakeCallContext {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return slices.Clone(p.ctxs)
+}
+
+// recordingReminderScheduler captures the exact context handed to every reconcile-reminder
+// registration.
+type recordingReminderScheduler struct {
+	*fakeReminderScheduler
+	mu   sync.Mutex
+	ctxs []wakeCallContext
+}
+
+func (r *recordingReminderScheduler) EnsureReconcileReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error {
+	r.mu.Lock()
+	r.ctxs = append(r.ctxs, wakeCallContext{ctx: ctx, err: ctx.Err()})
+	r.mu.Unlock()
+	return r.fakeReminderScheduler.EnsureReconcileReminder(ctx, actorType, actorID, reminderName, dueTime, period)
+}
+
+func (r *recordingReminderScheduler) snapshot() []wakeCallContext {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.ctxs)
+}
+
+// TestOperatorActor_RecoverActiveRunsKeepsIndependentWakeContexts pins the recovery dual wake: the
+// relay publish and the reminder fallback must own INDEPENDENT deadlines, so a publish that burns its
+// whole budget can never hand the fallback an expired context, and every recovered run gets exactly
+// one wake plus one reminder. The contexts are compared by identity, which is what actually
+// discriminates the shared-context regression without waiting out a real five-second expiry.
+func TestOperatorActor_RecoverActiveRunsKeepsIndependentWakeContexts(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Now().UTC()
+
+	pub := &recordingWakePublisher{}
+	rem := &recordingReminderScheduler{fakeReminderScheduler: newFakeReminderScheduler()}
+	op := run.NewOperatorActor(run.OperatorOptions{
+		RelayPublisher:    pub,
+		ReminderScheduler: rem,
+		RunReconciler: &funcReconciler{fn: func(context.Context, string, *run.ReconcileReq) (*run.ReconcileResp, error) {
+			return nil, errors.New("the legacy reconciler must not run when a relay publisher is configured")
+		}},
+	})
+	op.SetID(run.GlobalOperatorActorID)
+	op.SetStateManager(newMemoryStateManager())
+	for _, item := range []run.RunSummary{
+		{RunID: "run-110-w1", Namespace: "prod", Status: run.RunStatusRunning, CreatedAt: now},
+		{RunID: "run-110-w2", Namespace: "prod", Status: run.RunStatusRunning, CreatedAt: now},
+		{RunID: "run-110-w3", Namespace: "prod", Status: run.RunStatusPaused, CreatedAt: now},
+	} {
+		_, err := op.UpsertRun(ctx, &run.UpsertRunReq{Summary: item})
+		require.NoError(t, err)
+	}
+
+	resp, err := op.RecoverActiveRuns(ctx, &run.RecoverActiveRunsReq{Reason: "restart"})
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"run-110-w1", "run-110-w2"}, resp.RecoveredRunIDs)
+
+	pubCtxs := pub.snapshot()
+	remCtxs := rem.snapshot()
+	require.Len(t, pubCtxs, 2, "every recovered run must get exactly one relay wake")
+	require.Len(t, remCtxs, 2, "every recovered run must keep exactly one reminder fallback")
+	for i := range pubCtxs {
+		assert.False(t, pubCtxs[i].ctx == remCtxs[i].ctx,
+			"the reminder fallback must not reuse the publish context: an exhausted publish would leave it expired")
+		assert.NoError(t, pubCtxs[i].err, "the publish context must be live when it is used")
+		assert.NoError(t, remCtxs[i].err, "the reminder context must be live when it is used")
+		_, hasDeadline := remCtxs[i].ctx.Deadline()
+		assert.True(t, hasDeadline, "the fallback must be bounded by its own deadline")
+	}
+}

@@ -803,6 +803,35 @@ func nodeProjectionFingerprint(rec *nodeStateRecord) string {
 		b.WriteByte(',')
 	}
 	b.WriteByte('|')
+	trackKeys := make([]string, 0, len(rec.MergeCandidates))
+	for k := range rec.MergeCandidates {
+		trackKeys = append(trackKeys, k)
+	}
+	sort.Strings(trackKeys)
+	for _, k := range trackKeys {
+		track := rec.MergeCandidates[k]
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(strconv.FormatUint(track.SourceEpoch, 10))
+		b.WriteByte(':')
+		b.WriteString(string(track.State))
+		b.WriteByte(':')
+		b.WriteString(track.ReworkBaseSHA)
+		b.WriteByte(',')
+	}
+	b.WriteByte('|')
+	srcKeys := make([]string, 0, len(rec.EnqueuedSources))
+	for k := range rec.EnqueuedSources {
+		srcKeys = append(srcKeys, k)
+	}
+	sort.Strings(srcKeys)
+	for _, k := range srcKeys {
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(rec.EnqueuedSources[k])
+		b.WriteByte(',')
+	}
+	b.WriteByte('|')
 	for _, step := range rec.AfterSteps {
 		b.WriteString(strconv.Itoa(step.Index))
 		b.WriteByte(':')
@@ -824,6 +853,19 @@ func snapshotNodeState(rec *nodeStateRecord) *nodeStateRecord {
 	}
 	cp := *rec
 	return &cp
+}
+
+// teardownTerminalReminders unregisters the reconcile reminder and sweeps every armed poll reminder
+// of a run that already reached a terminal status. It is idempotent, so both the terminal delivery
+// tail (legacy mode) and the follow-up Reconcile turn (async mode) may call it.
+func (a *RunActor) teardownTerminalReminders(ctx context.Context) {
+	if a.opts.ReminderScheduler == nil || a.ID() == "" {
+		return
+	}
+	_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(
+		context.WithoutCancel(ctx), RunActorType, a.ID(), a.opts.ReconcileReminder,
+	)
+	a.sweepTrapPollReminders(ctx)
 }
 
 // publishTerminalRun publishes a run that reached a terminal status outside the plan loop and
@@ -1719,6 +1761,12 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		lastSt = st
 
 		if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused {
+			if a.isAsyncMode() && isTerminalRunStatus(st.Status) {
+				// Async deliveries deliberately skip the teardown on the intake turn, so this
+				// follow-up turn owns it: without this sweep a run that went terminal inside a
+				// reducer would keep a live reconcile/poll reminder forever.
+				a.teardownTerminalReminders(ctx)
+			}
 			return &ReconcileResp{
 				RunID:           st.RunID,
 				Status:          st.Status,
@@ -4331,9 +4379,9 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	}
 	if a.isAsyncMode() {
 		// Async reducers never run Node/Merge/Reconcile RPCs on this turn; the persisted guard and
-		// the wake are the whole contract. Terminal reminder teardown is deferred to the woken
-		// Reconcile turn, which already sweeps it (plus the trap poll reminders).
-		if shouldReconcile && !isTerminalRunStatus(st.Status) && st.Status != RunStatusDeleted {
+		// the wake are the whole contract. A terminal delivery still wakes the follow-up turn,
+		// because that turn owns the reminder teardown this tail deliberately skipped.
+		if (shouldReconcile || isTerminalRunStatus(st.Status)) && st.Status != RunStatusDeleted {
 			a.wakeReconcileAsync(ctx, "node_event:"+string(notice.Status))
 		}
 		return &OnNodeEventResp{
@@ -4881,7 +4929,8 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 		// A merge delivery turn must never nest Node/Merge/Reconcile calls (issue #16); the woken
 		// Reconcile turn replays the persisted merge tracks, rework advances and terminal reminder
 		// teardown instead.
-		if !isTerminalRunStatus(st.Status) && st.Status != RunStatusDeleted {
+		if st.Status != RunStatusDeleted {
+			// A terminal merge delivery still wakes the turn that owns the reminder teardown.
 			a.wakeReconcileAsync(ctx, "merge_candidate_result")
 		}
 		return &OnMergeCandidateResultResp{Accepted: true, Duplicate: duplicate, RunStatus: st.Status}, nil
