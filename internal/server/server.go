@@ -153,6 +153,9 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 		// Artifact preview content route authenticates via Bearer header or scoped ?ticket=.
 		api.Get("/runs/{run_id}/artifacts/{artifact_id}/content", s.handleArtifactContent)
 
+		// Decision widget content is agent-authored HTML and is ticket-only (zero egress).
+		api.Get("/runs/{run_id}/decisions/{card_id}/widget", s.handleDecisionWidgetContent)
+
 		// All remaining /api/v1/* endpoints strictly enforce Bearer auth when APIToken is set.
 		api.Group(func(authed chi.Router) {
 			authed.Use(bearerAuthMiddleware(s.cfg.APIToken))
@@ -176,7 +179,9 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 			authed.Get("/workers", s.handleListWorkers)
 
 			authed.Get("/decisions", s.handleListDecisions)
+			authed.Get("/decisions/{id}", s.handleGetDecision)
 			authed.Post("/decisions/{id}/respond", s.handleRespondDecision)
+			authed.Post("/runs/{run_id}/decisions/{card_id}/widget-ticket", s.handleMintDecisionWidgetTicket)
 
 			authed.Get("/envs", s.handleListEnvs)
 			authed.Put("/envs", s.handleUpsertEnvs)
