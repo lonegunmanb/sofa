@@ -836,14 +836,32 @@ func collectAgentEscalatedFallbacks(fallbacks []workerspec.FallbackConfig) []str
 	return names
 }
 
-// mergePreTurnInterjections appends every drained human board message to the scheduled prompt and
-// adds the confirmation instruction when the human is still waiting for an answer.
+// mergePreTurnInterjections appends every drained board message to the scheduled prompt and
+// adds the confirmation instruction when the human is still waiting for an answer. MCP-authored
+// messages are fenced and switch the section header to the neutral board wording.
 func mergePreTurnInterjections(initialPrompt string, items []HumanInterjection, waitForConfirmation bool) string {
+	header := "## Latest Human Board Messages"
+	for _, item := range items {
+		if item.Source.EffectiveKind() == CallerKindMCP {
+			header = "## Latest Board Messages"
+			break
+		}
+	}
 	var b strings.Builder
 	b.WriteString(initialPrompt)
-	b.WriteString("\n\n## Latest Human Board Messages\n")
+	b.WriteString("\n\n")
+	b.WriteString(header)
+	b.WriteString("\n")
 	for _, item := range items {
-		fmt.Fprintf(&b, "- %s\n", strings.TrimSpace(item.Message))
+		b.WriteString("- ")
+		if item.ID != "" {
+			fmt.Fprintf(&b, "(%s) ", item.ID)
+		}
+		b.WriteString(FormatInterjectionForLLM(item))
+		if item.WaitForConfirmation {
+			b.WriteString(" [WAIT_FOR_CONFIRMATION: answer the human and call sofa_pause_for_human]")
+		}
+		b.WriteString("\n")
 	}
 	if waitForConfirmation {
 		b.WriteString("\nConfirmation is required: answer the human using read-only inspection only and then call sofa_pause_for_human. Do not modify files or complete work yet.")

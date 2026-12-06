@@ -780,14 +780,21 @@ func formatInterjectionsContext(items []HumanInterjection) string {
 	if len(items) == 0 {
 		return ""
 	}
+	header := "[Human Interjection]"
+	for _, item := range items {
+		if item.Source.EffectiveKind() == CallerKindMCP {
+			header = "[Board Interjection]"
+			break
+		}
+	}
 	var b strings.Builder
-	b.WriteString("[Human Interjection]")
+	b.WriteString(header)
 	for _, item := range items {
 		b.WriteString("\n- ")
 		if item.ID != "" {
 			fmt.Fprintf(&b, "(%s) ", item.ID)
 		}
-		b.WriteString(item.Message)
+		b.WriteString(FormatInterjectionForLLM(item))
 		if item.WaitForConfirmation {
 			b.WriteString(" [WAIT_FOR_CONFIRMATION: answer the human and call sofa_pause_for_human]")
 		}

@@ -4245,3 +4245,53 @@ func TestExecuteMergeCandidateStrategyPassthrough(t *testing.T) {
 		})
 	}
 }
+
+// TestMergePendingInterjectionsPreservesCallerSource pins the recovery contract: a drained but
+// unpersisted board message keeps its structured provenance, its raw display text, and its
+// identity-deduplication semantics. Dropping Source here would resurrect MCP guidance as if a
+// human had written it.
+func TestMergePendingInterjectionsPreservesCallerSource(t *testing.T) {
+	t.Run("mcp source is normalized and text stays raw", func(t *testing.T) {
+		entries := runner.MergePendingInterjectionsForTest(nil, []session.HumanInterjection{{
+			ID:      "ij-mcp",
+			Message: "please rotate keys",
+			Source:  session.CallerSource{Kind: session.CallerKindMCP, ClientName: `evil"><script>`},
+		}}, 1)
+		require.Len(t, entries, 1)
+		assert.Equal(t, session.CallerKindMCP, entries[0].Source.Kind)
+		assert.Equal(t, "evilscript", entries[0].Source.ClientName)
+		assert.Equal(t, "please rotate keys", entries[0].Text)
+		assert.NotContains(t, entries[0].Text, "<mcp_agent_guidance")
+		assert.Equal(t, uint64(1), entries[0].TimelineSeq)
+	})
+
+	t.Run("zero value pending item is human and drops client name", func(t *testing.T) {
+		entries := runner.MergePendingInterjectionsForTest(nil, []session.HumanInterjection{{
+			ID:      "ij-human",
+			Message: "ship it",
+		}}, 1)
+		require.Len(t, entries, 1)
+		assert.Equal(t, session.CallerSource{Kind: session.CallerKindHuman}, entries[0].Source)
+		assert.Equal(t, session.CallerKindHuman, entries[0].Source.EffectiveKind())
+	})
+
+	t.Run("already mirrored identity is not duplicated", func(t *testing.T) {
+		entries := runner.MergePendingInterjectionsForTest(
+			[]session.ConversationEntry{{
+				ID:          "human#int=ij-mcp",
+				TimelineSeq: 4,
+				Kind:        session.ConversationKindHumanMessage,
+				Text:        "please rotate keys",
+				Source:      session.CallerSource{Kind: session.CallerKindMCP, ClientName: "cursor"},
+			}},
+			[]session.HumanInterjection{{
+				ID:      "ij-mcp",
+				Message: "please rotate keys",
+				Source:  session.CallerSource{Kind: session.CallerKindMCP, ClientName: "cursor"},
+			}},
+			5,
+		)
+		require.Len(t, entries, 1)
+		assert.Equal(t, "human#int=ij-mcp", entries[0].ID)
+	})
+}

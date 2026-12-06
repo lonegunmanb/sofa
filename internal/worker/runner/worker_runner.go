@@ -1881,6 +1881,7 @@ func mergePendingInterjections(entries []session.ConversationEntry, pending []se
 			Kind:                session.ConversationKindHumanMessage,
 			Text:                text,
 			WaitForConfirmation: item.WaitForConfirmation,
+			Source:              item.Source.Normalize(),
 		})
 		nextSeq++
 	}
