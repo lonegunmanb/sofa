@@ -2,6 +2,8 @@ package cli
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -133,6 +135,27 @@ func newApplyCommand(opts Options) *cobra.Command {
 	return cmd
 }
 
+// compiledSofaplanArchive is a packaged `.sofaplan` produced from a configuration directory. Close
+// removes the temporary directory that backs Path, so callers must keep the archive alive only as
+// long as they still need to read or upload it.
+type compiledSofaplanArchive struct {
+	Path      string
+	SHA256    string
+	NodeCount int
+
+	cleanup func()
+}
+
+// Close releases the temporary archive. It is safe to call more than once.
+func (a *compiledSofaplanArchive) Close() {
+	if a == nil || a.cleanup == nil {
+		return
+	}
+	cleanup := a.cleanup
+	a.cleanup = nil
+	cleanup()
+}
+
 func compileDirToSofaplanBytes(
 	ctx context.Context,
 	configDir string,
@@ -140,6 +163,24 @@ func compileDirToSofaplanBytes(
 	opts Options,
 	stderr io.Writer,
 ) ([]byte, error) {
+	archive, err := compileDirToSofaplanArchive(ctx, configDir, bindings, opts, stderr)
+	if err != nil {
+		return nil, err
+	}
+	defer archive.Close()
+	return os.ReadFile(archive.Path)
+}
+
+// compileDirToSofaplanArchive runs the exact `sofa apply` compile pipeline and keeps the packaged
+// archive on disk, so the stdio local-authoring tools can hash it, expose it, or stream it to an
+// upload ticket without ever holding the whole archive in memory.
+func compileDirToSofaplanArchive(
+	ctx context.Context,
+	configDir string,
+	bindings []varBinding,
+	opts Options,
+	stderr io.Writer,
+) (*compiledSofaplanArchive, error) {
 	tmpStateDir, err := os.MkdirTemp("", "sofa-apply-state-*")
 	if err != nil {
 		return nil, fmt.Errorf("create temporary state directory: %w", err)
@@ -209,7 +250,7 @@ func compileDirToSofaplanBytes(
 	if err != nil {
 		return nil, fmt.Errorf("create temporary plan directory: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(tmpArchiveDir) }()
+	cleanup := func() { _ = os.RemoveAll(tmpArchiveDir) }
 
 	archivePath := filepath.Join(tmpArchiveDir, "apply.sofaplan")
 	if err := plan.SaveArchive(archivePath, planned, plan.ArchiveSource{
@@ -218,12 +259,37 @@ func compileDirToSofaplanBytes(
 		RootSourceDir: configDir,
 		PluginLock:    &lockFile,
 	}); err != nil {
+		cleanup()
 		return nil, fmt.Errorf("package .sofaplan archive: %w", err)
 	}
 	if plan.ContainsSensitiveValues(planned) && stderr != nil {
 		_, _ = fmt.Fprintf(stderr, "warning: compiled plan contains sensitive values\n")
 	}
-	return os.ReadFile(archivePath)
+	sum, err := hashFileSHA256(archivePath)
+	if err != nil {
+		cleanup()
+		return nil, err
+	}
+	return &compiledSofaplanArchive{
+		Path:      archivePath,
+		SHA256:    sum,
+		NodeCount: len(planned.Nodes()),
+		cleanup:   cleanup,
+	}, nil
+}
+
+// hashFileSHA256 renders the lowercase hex digest of a file without reading it all into memory.
+func hashFileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", fmt.Errorf("open %q for hashing: %w", path, err)
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", fmt.Errorf("hash %q: %w", path, err)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func seedExistingPluginLock(dstStateDir, configDir, workingDir string) {

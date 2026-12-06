@@ -142,6 +142,7 @@ func NewCommand(opts Options) *cobra.Command {
 		newInterjectCommand(opts),
 		newDecisionsCommand(opts),
 		newWorkersCommand(opts),
+		newMCPCommand(opts),
 	)
 	return root
 }
