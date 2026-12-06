@@ -138,6 +138,14 @@ func (a *OperatorActor) UpsertRun(ctx context.Context, req *UpsertRunReq) (*Upse
 		if summary.PlanSHA256 == "" {
 			summary.PlanSHA256 = existing.PlanSHA256
 		}
+		// The creator identity is minted once at StartRun and is never part of a status-only
+		// upsert, so a later projection must inherit it instead of erasing it.
+		if summary.CreatedBy.Kind == "" {
+			summary.CreatedBy = existing.CreatedBy
+		}
+		if summary.MCPLineageDepth == 0 {
+			summary.MCPLineageDepth = existing.MCPLineageDepth
+		}
 	}
 	if summary.CreatedAt.IsZero() {
 		summary.CreatedAt = now

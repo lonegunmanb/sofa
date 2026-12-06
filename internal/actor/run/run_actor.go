@@ -41,6 +41,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/internal/session"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
@@ -254,10 +255,14 @@ type persistedRunState struct {
 	TrapReworkSHAs map[string]string `json:"trap_rework_shas,omitempty"`
 	// AwaitedStepCanon / AwaitedStepIndex bind a RunActor-owned human card to the exact after
 	// step that is parked on it, so the answer resolves the right step after a cold start.
-	AwaitedStepCanon string    `json:"awaited_step_canon,omitempty"`
-	AwaitedStepIndex int       `json:"awaited_step_index,omitempty"`
-	CreatedAt        time.Time `json:"created_at"`
-	UpdatedAt        time.Time `json:"updated_at"`
+	AwaitedStepCanon string `json:"awaited_step_canon,omitempty"`
+	AwaitedStepIndex int    `json:"awaited_step_index,omitempty"`
+	// CreatedBy records the trusted caller identity minted by the server at StartRun.
+	CreatedBy session.CallerSource `json:"created_by,omitempty"`
+	// MCPLineageDepth is the agent self-replication depth of the Run.
+	MCPLineageDepth uint32    `json:"mcp_lineage_depth,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
 }
 
 // trapTimerReminderRecord binds one per-step Dapr reminder to its suspended timer trap step.
@@ -926,14 +931,16 @@ func (a *RunActor) publishTerminalRun(ctx context.Context, teardownReminders boo
 
 func summaryFromState(st persistedRunState) RunSummary {
 	return RunSummary{
-		RunID:        st.RunID,
-		Namespace:    st.Namespace,
-		Status:       st.Status,
-		PlanBlobKey:  st.PlanBlobKey,
-		PlanSHA256:   st.PlanSHA256,
-		ErrorMessage: st.ErrorMessage,
-		CreatedAt:    st.CreatedAt,
-		UpdatedAt:    st.UpdatedAt,
+		RunID:           st.RunID,
+		Namespace:       st.Namespace,
+		Status:          st.Status,
+		PlanBlobKey:     st.PlanBlobKey,
+		PlanSHA256:      st.PlanSHA256,
+		ErrorMessage:    st.ErrorMessage,
+		CreatedAt:       st.CreatedAt,
+		UpdatedAt:       st.UpdatedAt,
+		CreatedBy:       st.CreatedBy,
+		MCPLineageDepth: st.MCPLineageDepth,
 	}
 }
 
@@ -967,6 +974,18 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 		return nil, err
 	}
 	if exists && existing.Status != "" {
+		// A pre-allocated run_id (upload ticket) is single-use: once its Run is initialized the
+		// RunActor lock is the only authority that can cancel a replay, and it must do so on every
+		// replica without an in-memory used-ticket table.
+		if req.SingleUse && existing.SeedsApplied {
+			return &StartRunResp{
+				Accepted:     false,
+				RunID:        existing.RunID,
+				Status:       existing.Status,
+				ErrorCode:    ErrCodeConflict,
+				ErrorMessage: fmt.Sprintf("run %q was already created by a spent upload ticket", existing.RunID),
+			}, nil
+		}
 		// A previous StartRun may have committed the RUNNING state and then died mid-seed. Resume
 		// the initialization phase instead of accepting a Run that is missing its seeded outcomes.
 		return a.resumeRunInitialization(ctx, existing)
@@ -1019,6 +1038,8 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 		Outputs:               make(map[string]EvaluatedOutput),
 		CreatedAt:             now,
 		UpdatedAt:             now,
+		CreatedBy:             req.CreatedBy,
+		MCPLineageDepth:       req.MCPLineageDepth,
 	}
 	seedPlanNodesRecursive(&st, loaded.Plan, "")
 	st.Lineage = cloneDivergeLineage(req.Lineage)
@@ -1036,6 +1057,15 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 	// Re-check under lock in case StartRun raced with itself.
 	if again, okAgain, lErr := a.loadStateLocked(ctx); lErr == nil && okAgain && again.Status != "" {
 		a.mu.Unlock()
+		if req.SingleUse && again.SeedsApplied {
+			return &StartRunResp{
+				Accepted:     false,
+				RunID:        again.RunID,
+				Status:       again.Status,
+				ErrorCode:    ErrCodeConflict,
+				ErrorMessage: fmt.Sprintf("run %q was already created by a spent upload ticket", again.RunID),
+			}, nil
+		}
 		return a.resumeRunInitialization(ctx, again)
 	}
 	a.cachedArchive = loaded
@@ -6066,6 +6096,8 @@ func buildRunStateRespLocked(st *persistedRunState) *GetRunStateResp {
 		PublishedArtifacts: clonePublishedArtifacts(st.PublishedArtifacts),
 		Lineage:            cloneDivergeLineage(st.Lineage),
 		NodeOverrides:      cloneNodeOverrides(st.NodeOverrides),
+		CreatedBy:          st.CreatedBy,
+		MCPLineageDepth:    st.MCPLineageDepth,
 	}
 }
 

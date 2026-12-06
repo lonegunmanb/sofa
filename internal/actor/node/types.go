@@ -605,6 +605,9 @@ type SubmitDecisionReq struct {
 	AnswerText     string                    `json:"answer_text,omitempty"`
 	Answers        map[string]DecisionAnswer `json:"answers,omitempty"`
 	RunPaused      bool                      `json:"run_paused,omitempty"`
+	// Source is the trusted caller provenance, persisted on the answer record so the transcript
+	// records whether a human or an MCP client resolved the card.
+	Source session.CallerSource `json:"source,omitempty"`
 }
 
 // SubmitDecisionResp returns the updated DecisionCard and whether execution auto-resumed.
@@ -876,6 +879,9 @@ type EnqueueInterjectionReq struct {
 	// RunPaused marks the Run as manually paused, so the interjection is recorded for audit only and
 	// must never wake or dispatch the node.
 	RunPaused bool `json:"run_paused,omitempty"`
+	// Source is the trusted caller provenance. An MCP-authored message is fenced in the worker
+	// prompt exactly like every other MCP record.
+	Source session.CallerSource `json:"source,omitempty"`
 }
 
 // EnqueueInterjectionResp returns the assigned interjection ID and queue status.

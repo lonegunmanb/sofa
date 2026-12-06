@@ -20,6 +20,7 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
+	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
@@ -99,6 +100,9 @@ func newServerCommand(opts Options) *cobra.Command {
 		ignoredGPUIDs  []string
 		disableGPU     bool
 		allowHost      bool
+		mcpMaxLineage  int
+		mcpMaxActive   int
+		mcpAllowHTTP   bool
 		advertiseIP    string
 		schedulerAlg   string
 		bf             blobStoreFlags
@@ -187,25 +191,28 @@ func newServerCommand(opts Options) *cobra.Command {
 					_, _ = fmt.Fprintf(command.ErrOrStderr(), "sofa server: warning: %s\n", resolvedHost.Warning)
 				}
 				return runDevServerFn(ctx, command, opts, devServerConfig{
-					PublicAddr:             resolvedPublic,
-					InternalAddr:           resolvedInternal,
-					APIToken:               resolvedToken,
-					StateDir:               stateDir,
-					MaxConcurrency:         maxConcurrency,
-					PluginDir:              pluginDir,
-					TempDir:                tempDir,
-					RuntimeBin:             runtimeBin,
-					StallTimeout:           resolvedStallTimeout,
-					BlobFlags:              bf,
-					TotalMilliCPU:          resolvedHost.Capacity.TotalMilliCPU,
-					AllocatableMilliCPU:    resolvedHost.Capacity.AllocatableMilliCPU,
-					TotalMemoryBytes:       resolvedHost.Capacity.TotalMemoryBytes,
-					AllocatableMemoryBytes: resolvedHost.Capacity.AllocatableMemoryBytes,
-					Attributes:             resolvedHost.Attributes,
-					Devices:                resolvedHost.Devices,
-					DeviceProbe:            deviceHealthProbe(capacityFlags, resolvedHost.Devices),
-					AllowHostSandbox:       resolvedAllowHostSandbox,
-					SchedulerAlg:           resolvedSchedulerAlg,
+					PublicAddr:               resolvedPublic,
+					InternalAddr:             resolvedInternal,
+					APIToken:                 resolvedToken,
+					StateDir:                 stateDir,
+					MaxConcurrency:           maxConcurrency,
+					PluginDir:                pluginDir,
+					TempDir:                  tempDir,
+					RuntimeBin:               runtimeBin,
+					StallTimeout:             resolvedStallTimeout,
+					BlobFlags:                bf,
+					TotalMilliCPU:            resolvedHost.Capacity.TotalMilliCPU,
+					AllocatableMilliCPU:      resolvedHost.Capacity.AllocatableMilliCPU,
+					TotalMemoryBytes:         resolvedHost.Capacity.TotalMemoryBytes,
+					AllocatableMemoryBytes:   resolvedHost.Capacity.AllocatableMemoryBytes,
+					Attributes:               resolvedHost.Attributes,
+					Devices:                  resolvedHost.Devices,
+					DeviceProbe:              deviceHealthProbe(capacityFlags, resolvedHost.Devices),
+					AllowHostSandbox:         resolvedAllowHostSandbox,
+					MCPMaxLineageDepth:       mcpMaxLineage,
+					MCPMaxActiveRuns:         mcpMaxActive,
+					MCPAllowInsecureWebhooks: mcpAllowHTTP,
+					SchedulerAlg:             resolvedSchedulerAlg,
 				})
 			}
 
@@ -232,14 +239,20 @@ func newServerCommand(opts Options) *cobra.Command {
 				StallTimeout: resolvedStallTimeout,
 				BlobFlags:    bf,
 
-				AllowHostSandbox: resolvedAllowHostSandbox,
-				SchedulerAlg:     resolvedSchedulerAlg,
+				AllowHostSandbox:         resolvedAllowHostSandbox,
+				MCPMaxLineageDepth:       mcpMaxLineage,
+				MCPMaxActiveRuns:         mcpMaxActive,
+				MCPAllowInsecureWebhooks: mcpAllowHTTP,
+				SchedulerAlg:             resolvedSchedulerAlg,
 			})
 		},
 	}
 
 	cmd.Flags().BoolVar(&dev, "dev", false, "run all-in-one local mode (embedded Dapr scheduler/daprd + local WorkerDaemon; implies --allow-host-sandbox)")
 	cmd.Flags().StringVar(&schedulerAlg, "scheduler-alg", DefaultSchedulerAlg, "multi-dimensional placement strategy: binpack (prefer fuller workers) or spread (prefer emptier workers)")
+	cmd.Flags().IntVar(&mcpMaxLineage, "mcp-max-lineage-depth", 0, "opt-in run-away fuse: reject agent-created runs whose self-replication depth would exceed N (0 disables)")
+	cmd.Flags().IntVar(&mcpMaxActive, "mcp-max-active-runs", 0, "opt-in run-away fuse: reject new agent-created runs while N non-terminal agent-created runs are active (0 disables)")
+	cmd.Flags().BoolVar(&mcpAllowHTTP, "mcp-allow-insecure-webhooks", false, "allow plaintext http:// SEP-3415 webhook callback URLs outside --dev (loopback targets stay blocked outside --dev)")
 	cmd.Flags().BoolVar(&allowHost, "allow-host-sandbox", false, `accept plans that declare "sandbox { runtime = \"host\" }" (env SOFA_ALLOW_HOST_SANDBOX; the serving worker must also pass --allow-host-sandbox)`)
 	cmd.Flags().StringVar(&listen, "listen", "127.0.0.1:8080", "public HTTP/WebSocket listen address")
 	cmd.Flags().StringVar(&internalListen, "internal-listen", "", "internal Dapr callback listen address (loopback)")
@@ -360,6 +373,11 @@ type devServerConfig struct {
 	// AllowHostSandbox is always true here: --dev implies it, which keeps single-node
 	// deployments 100% backward compatible.
 	AllowHostSandbox bool
+	// MCPMaxLineageDepth and MCPMaxActiveRuns are the opt-in MCP runaway fuses (0 = disabled).
+	MCPMaxLineageDepth int
+	MCPMaxActiveRuns   int
+	// MCPAllowInsecureWebhooks permits plaintext http:// SEP-3415 webhook callback URLs.
+	MCPAllowInsecureWebhooks bool
 
 	PublicAddr     string
 	InternalAddr   string
@@ -496,18 +514,26 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		return fmt.Errorf("create co-located WorkerDaemon: %w", err)
 	}
 
+	var sidecarMgr atomic.Pointer[daprhost.Manager]
+
 	srv, err := server.New(server.Config{
-		PublicAddr:       cfg.PublicAddr,
-		InternalAddr:     cfg.InternalAddr,
-		APIToken:         cfg.APIToken,
-		DevMode:          true,
-		AllowHostSandbox: cfg.AllowHostSandbox,
-		Backend:          server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
-		RelayBus:         relayBus,
-		Workers:          adapter,
-		BlobStore:        blobStore,
-		BranchAnchorer:   gitAdapter,
-		UIHandler:        resolveUIHandler(opts.UIHandler),
+		PublicAddr:         cfg.PublicAddr,
+		InternalAddr:       cfg.InternalAddr,
+		APIToken:           cfg.APIToken,
+		DevMode:            true,
+		AllowHostSandbox:   cfg.AllowHostSandbox,
+		MCPMaxLineageDepth: cfg.MCPMaxLineageDepth,
+		MCPMaxActiveRuns:   cfg.MCPMaxActiveRuns,
+
+		MCPAllowInsecureWebhooks: cfg.MCPAllowInsecureWebhooks,
+		MCPBlockedLocalPorts:     localBlockedWebhookPorts(&sidecarMgr, nil),
+		Backend:                  server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
+		MCPJournal:               mcpjournal.NewDaprClient(cpClientProvider),
+		RelayBus:                 relayBus,
+		Workers:                  adapter,
+		BlobStore:                blobStore,
+		BranchAnchorer:           gitAdapter,
+		UIHandler:                resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch:          platform.Key(),
 			TargetPlatform:        &platform,
@@ -541,6 +567,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	if err != nil {
 		return fmt.Errorf("create daprhost manager: %w", err)
 	}
+	sidecarMgr.Store(mgr)
 	srv.SetAppAPIToken(mgr.AppAPIToken())
 
 	if err := srv.StartInternal(ctx); err != nil {
@@ -611,6 +638,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	// Stage 3: drain detached work and the relay bus before the actor host goes away.
 	shutErrs = appendIfErr(shutErrs, taskDispatcher.Shutdown(shutCtx))
 	shutErrs = appendIfErr(shutErrs, probeDispatcher.Shutdown(shutCtx))
+	shutErrs = appendIfErr(shutErrs, shutdownWebhookDispatcher(shutCtx, srv))
 	relayBus.Shutdown()
 	// Stage 4: stop the internal Dapr callback service and the HTTP control plane.
 	shutErrs = appendIfErr(shutErrs, srv.Stop(shutCtx))
@@ -622,6 +650,11 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 type distributedServerConfig struct {
 	// AllowHostSandbox is the resolved control-plane policy for `runtime = "host"` sandboxes.
 	AllowHostSandbox bool
+	// MCPMaxLineageDepth and MCPMaxActiveRuns are the opt-in MCP runaway fuses (0 = disabled).
+	MCPMaxLineageDepth int
+	MCPMaxActiveRuns   int
+	// MCPAllowInsecureWebhooks permits plaintext http:// SEP-3415 webhook callback URLs.
+	MCPAllowInsecureWebhooks bool
 
 	PublicAddr   string
 	InternalAddr string
@@ -703,18 +736,24 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	}
 
 	srv, err := server.New(server.Config{
-		PublicAddr:       cfg.PublicAddr,
-		InternalAddr:     cfg.InternalAddr,
-		APIToken:         cfg.APIToken,
-		AppAPIToken:      cfg.AppAPIToken,
-		DevMode:          false,
-		AllowHostSandbox: cfg.AllowHostSandbox,
-		Backend:          server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
-		RelayBus:         relayBus,
-		Workers:          &daprControlPlaneAdapter{provider: cpClientProvider},
-		BlobStore:        blobStore,
-		BranchAnchorer:   gitAdapter,
-		UIHandler:        resolveUIHandler(opts.UIHandler),
+		PublicAddr:         cfg.PublicAddr,
+		InternalAddr:       cfg.InternalAddr,
+		APIToken:           cfg.APIToken,
+		AppAPIToken:        cfg.AppAPIToken,
+		DevMode:            false,
+		AllowHostSandbox:   cfg.AllowHostSandbox,
+		MCPMaxLineageDepth: cfg.MCPMaxLineageDepth,
+		MCPMaxActiveRuns:   cfg.MCPMaxActiveRuns,
+
+		MCPAllowInsecureWebhooks: cfg.MCPAllowInsecureWebhooks,
+		MCPBlockedLocalPorts:     localBlockedWebhookPorts(nil, nil),
+		Backend:                  server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
+		MCPJournal:               mcpjournal.NewDaprClient(cpClientProvider),
+		RelayBus:                 relayBus,
+		Workers:                  &daprControlPlaneAdapter{provider: cpClientProvider},
+		BlobStore:                blobStore,
+		BranchAnchorer:           gitAdapter,
+		UIHandler:                resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch:          platform.Key(),
 			TargetPlatform:        &platform,
@@ -772,6 +811,7 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	// Stage 3: drain detached task/probe work and the relay bus while actors are still reachable.
 	shutErrs = appendIfErr(shutErrs, taskDispatcher.Shutdown(shutCtx))
 	shutErrs = appendIfErr(shutErrs, probeDispatcher.Shutdown(shutCtx))
+	shutErrs = appendIfErr(shutErrs, shutdownWebhookDispatcher(shutCtx, srv))
 	relayBus.Shutdown()
 	// Stage 4: stop the internal Dapr callback service and the HTTP control plane.
 	shutErrs = appendIfErr(shutErrs, srv.Stop(shutCtx))
@@ -781,6 +821,48 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 }
 
 // appendIfErr keeps shutdown errors ordered while ignoring nil stages.
+// localBlockedWebhookPorts returns the live blocked-port policy for the SEP-3415 webhook dialer.
+// The embedded daprd ports only exist after mgr.Start, so a nil-safe closure reads them at dial
+// time instead of snapshotting zero ports before startup.
+func localBlockedWebhookPorts(mgrRef *atomic.Pointer[daprhost.Manager], extra []int) func() []int {
+	return func() []int {
+		ports := make([]int, 0, len(extra)+2)
+		ports = append(ports, extra...)
+		if mgrRef != nil {
+			if mgr := mgrRef.Load(); mgr != nil {
+				return append(ports, mgr.GRPCPort(), mgr.HTTPPort())
+			}
+		}
+		return append(ports, daprPortFromEnv("DAPR_GRPC_PORT", 0), daprPortFromEnv("DAPR_HTTP_PORT", 3500))
+	}
+}
+
+// daprPortFromEnv mirrors daprd's own default when an external sidecar port is not exported here.
+func daprPortFromEnv(name string, fallback int) int {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	port, err := strconv.Atoi(raw)
+	if err != nil || port <= 0 {
+		return fallback
+	}
+	return port
+}
+
+// shutdownWebhookDispatcher drains Stage 3 of the graceful shutdown: in-flight SEP-3415 webhook
+// deliveries settle while the actor host is still reachable.
+func shutdownWebhookDispatcher(ctx context.Context, srv *server.Server) error {
+	if srv == nil {
+		return nil
+	}
+	dispatcher := srv.MCPWebhookDispatcher()
+	if dispatcher == nil {
+		return nil
+	}
+	return dispatcher.Shutdown(ctx)
+}
+
 func appendIfErr(errs []error, err error) []error {
 	if err != nil {
 		errs = append(errs, err)
@@ -858,6 +940,11 @@ func registerControlPlaneActors(
 			BlobStore:      blobStore,
 			RelayPublisher: wiring.relayPublisher,
 		})
+	})
+	// The SEP-3415 event journal is a singleton control-plane actor: one bounded, idempotent ledger
+	// shared by every replica so poll and push observe the same cursors.
+	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+		return mcpjournal.NewJournalActor(cpClientProvider)
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return run.NewOperatorActor(run.OperatorOptions{

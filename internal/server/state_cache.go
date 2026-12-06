@@ -340,6 +340,17 @@ func (c *CachingBackend) SubmitDecision(ctx context.Context, runID, nodeAddr str
 	return inner.SubmitDecision(ctx, runID, nodeAddr, req)
 }
 
+// SubmitTrapDecision delegates to the inner backend and invalidates the run projection: a resolved
+// RunActor-owned trap card changes the Run's status and pending-gate projection.
+func (c *CachingBackend) SubmitTrapDecision(ctx context.Context, runID string, req *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return nil, err
+	}
+	defer c.InvalidateRun(runID)
+	return inner.SubmitTrapDecision(ctx, runID, req)
+}
+
 // PreflightCheck delegates to the inner backend.
 func (c *CachingBackend) PreflightCheck(ctx context.Context, req *config.PreflightCheckReq) (*config.PreflightCheckResp, error) {
 	inner, err := c.innerOrErr()

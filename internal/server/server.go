@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,10 +16,20 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	daprhttp "github.com/dapr/go-sdk/service/http"
 	"github.com/go-chi/chi/v5"
+	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
+	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 )
+
+// daemonEventsTopicName is the WorkerDaemon streaming topic the board-chat frames arrive on.
+const daemonEventsTopicName = daemon.EventsTopic
+
+// errRunObservationUnavailable is the best-effort sentinel for a frame that cannot be projected
+// into a run snapshot. The ingestor is an observability sidecar, so this is never surfaced.
+var errRunObservationUnavailable = errors.New("server: run observation unavailable")
 
 // RelaySubscriber receives the detached actor outbox/wake deliveries. It is implemented by
 // relay.DaprRelayBus and only ever mounted on the internal Dapr callback listener.
@@ -58,11 +69,18 @@ type Config struct {
 	// AllowHostSandbox opts a distributed (non-dev) server into accepting plans that declare a
 	// `runtime = "host"` sandbox. It is always true in dev mode; see hostSandboxAllowed.
 	AllowHostSandbox bool
-	PreviewSecret    []byte
-	PreviewTicketTTL time.Duration
-	MaxUploadBytes   int64
-	Backend          Backend
-	BlobStore        blob.Store
+	// MCPMaxLineageDepth and MCPMaxActiveRuns are the opt-in MCP runaway fuses. Both default to 0
+	// (disabled), so existing deployments keep their exact behaviour until an operator opts in.
+	MCPMaxLineageDepth int
+	MCPMaxActiveRuns   int
+	// MCPSessionTimeout bounds how long an idle MCP Streamable HTTP session is retained before the
+	// transport closes it. Zero keeps the 30-minute default.
+	MCPSessionTimeout time.Duration
+	PreviewSecret     []byte
+	PreviewTicketTTL  time.Duration
+	MaxUploadBytes    int64
+	Backend           Backend
+	BlobStore         blob.Store
 	// Workers is the read-only ProcessRegistryActor boundary backing GET /api/v1/workers.
 	// A nil lister is a first-class 503 state (distributed mode without a reachable sidecar).
 	Workers          WorkerLister
@@ -76,17 +94,45 @@ type Config struct {
 	// RelayBus subscribes the internal listener to the actor outbox/wake topics. A nil bus keeps the
 	// legacy single-hop behaviour: no relay routes are registered at all.
 	RelayBus RelaySubscriber
+	// MCPJournal is the SEP-3415 event ledger. Nil falls back to the in-process memory ledger so a
+	// single-node server still serves events/list, events/poll and events/stream.
+	MCPJournal mcpjournal.JournalClient
+	// MCPAllowInsecureWebhooks opts a non-dev server into plaintext SEP-3415 webhook callbacks.
+	// Loopback targets stay blocked outside DevMode regardless of this flag.
+	MCPAllowInsecureWebhooks bool
+	// MCPBlockedLocalPorts reports additional control-plane ports a dev-mode loopback webhook must
+	// never reach (the Dapr sidecar gRPC and HTTP ports). It is evaluated at dial time because the
+	// sidecar ports only exist after the manager starts.
+	MCPBlockedLocalPorts func() []int
 }
 
 // Server manages physically isolated public REST/WebSocket and internal Dapr callback listeners.
 type Server struct {
-	cfg           Config
-	hub           *WSHub
-	ticketSigner  *previewTicketSigner
-	publicRouter  *chi.Mux
-	internalMux   *chi.Mux
-	internalSvc   common.Service
-	appTokenValue atomic.Value
+	cfg                Config
+	hub                *WSHub
+	ticketSigner       *previewTicketSigner
+	uploadTicketSigner *planUploadTicketSigner
+	publicRouter       *chi.Mux
+	internalMux        *chi.Mux
+
+	// mcp serves the Streamable HTTP MCP endpoint. It is nil when no Actor backend is configured,
+	// which makes `/mcp` a plain 503 rather than a half-working endpoint.
+	mcp          *mcpserver.Handler
+	mcpEvents    *mcpserver.EventIngestor
+	stopCapacity func()
+	// blockedWebhookPorts is the live loopback port policy handed to the webhook dialer. It is kept
+	// here so BlockedWebhookLocalPorts can report the exact policy the dialer enforces.
+	blockedWebhookPorts func() []int
+	internalSvc         common.Service
+	appTokenValue       atomic.Value
+
+	// mcpQuotaMu serializes the fuse check *and* the slot reservation so two concurrent MCP tool
+	// calls cannot both slip under the same active-run limit.
+	//
+	// mcpQuotaReservations holds the run ids admitted but not yet visible in the durable run list.
+	// It is guarded by mcpQuotaMu and drains itself on the first check that sees the run durably.
+	mcpQuotaMu           sync.Mutex
+	mcpQuotaReservations map[string]struct{}
 
 	mu              sync.Mutex
 	started         bool
@@ -140,14 +186,40 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	uploadTickets, err := newPlanUploadTicketSigner(cfg.PreviewSecret, cfg.APIToken, cfg.Clock)
+	if err != nil {
+		return nil, err
+	}
 
 	s := &Server{
-		cfg:          cfg,
-		hub:          NewWSHub(defaultWSClientBuffer),
-		ticketSigner: signer,
-		internalAddr: strings.TrimSpace(cfg.InternalAddr),
+		cfg:                cfg,
+		hub:                NewWSHub(defaultWSClientBuffer),
+		ticketSigner:       signer,
+		uploadTicketSigner: uploadTickets,
+		internalAddr:       strings.TrimSpace(cfg.InternalAddr),
 	}
 	s.appTokenValue.Store(cfg.AppAPIToken)
+
+	if cfg.Backend != nil {
+		// The ingestor is mounted before the MCP handler so every transport path — REST poll and SSE
+		// stream — reads the same journal-backed mirror.
+		s.mcpEvents = mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{Journal: cfg.MCPJournal})
+		s.stopCapacity = s.mcpEvents.StartCapacitySampler(context.Background(), cfg.Workers)
+		s.blockedWebhookPorts = s.mcpBlockedLocalPorts(cfg)
+		mcpHandler, mcpErr := mcpserver.New(mcpserver.Config{
+			Service:               s,
+			BlobStore:             cfg.BlobStore,
+			SessionTimeout:        cfg.MCPSessionTimeout,
+			Events:                s.mcpEvents,
+			DevMode:               cfg.DevMode,
+			AllowInsecureWebhooks: cfg.MCPAllowInsecureWebhooks,
+			BlockedLocalPorts:     s.blockedWebhookPorts,
+		})
+		if mcpErr != nil {
+			return nil, fmt.Errorf("server: build mcp endpoint: %w", mcpErr)
+		}
+		s.mcp = mcpHandler
+	}
 
 	s.publicRouter = s.buildPublicRouter()
 
@@ -165,6 +237,11 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 	r.HandleFunc("/actors/*", http.NotFound)
 	r.HandleFunc("/dapr/*", http.NotFound)
 
+	// The MCP Streamable HTTP endpoint lives outside /api/v1 so MCP clients can use the canonical
+	// `/mcp` path. It is token-gated (401) whenever APIToken is set and rejects cross-origin
+	// requests on every method, including GET and DELETE session traffic.
+	r.Handle(mcpserver.MCPEndpointPath, mcpOriginMiddleware(bearerAuthMiddleware(s.cfg.APIToken)(s.mcpHandler())))
+
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Use(originAntiCSRFMiddleware())
 
@@ -176,6 +253,10 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 
 		// Decision widget content is agent-authored HTML and is ticket-only (zero egress).
 		api.Get("/runs/{run_id}/decisions/{card_id}/widget", s.handleDecisionWidgetContent)
+
+		// Agent `.sofaplan` uploads authenticate with the single-use HMAC ticket only: the caller
+		// never holds a bearer token and can never pass envs/secrets alongside the archive.
+		api.Post("/runs/upload-tickets/{ticket}", s.handleRedeemUploadTicket)
 
 		// All remaining /api/v1/* endpoints strictly enforce Bearer auth when APIToken is set.
 		api.Group(func(authed chi.Router) {
@@ -244,8 +325,144 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 	return r
 }
 
+// mcpHandler returns the mounted MCP handler, or a JSON 503 shim when the control plane has no
+// Actor backend so MCP clients get a clean protocol-level failure instead of SPA HTML.
+func (s *Server) mcpHandler() http.Handler {
+	if s.mcp != nil {
+		return s.mcp
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONError(w, http.StatusServiceUnavailable, "mcp backend unavailable")
+	})
+}
+
+// closeMCP terminates every live MCP session and the capacity sampler. It is idempotent and safe
+// on nil wiring.
+//
+// MCP teardown runs first: it writes each SSE stream's final StreamEventsResult, and StopPublic
+// budgets the whole drain well under 100ms, so no sampler wait may sit in front of it. The sampler
+// stop is still synchronous but only after the streams are already closed.
+func (s *Server) closeMCP() {
+	if s.mcp != nil {
+		s.mcp.Close()
+	}
+	if s.stopCapacity != nil {
+		s.stopCapacity()
+		s.stopCapacity = nil
+	}
+}
+
+// MCPEventIngestor exposes the SEP-3415 ingestor for observability and tests. It is nil when the
+// server was built without an Actor backend.
+func (s *Server) MCPEventIngestor() *mcpserver.EventIngestor {
+	return s.mcpEvents
+}
+
+// MCPWebhookDispatcher exposes the SEP-3415 webhook dispatcher so the CLI can drain it in the
+// Stage 3 shutdown step. It is nil when the endpoint is disabled.
+func (s *Server) MCPWebhookDispatcher() *mcpserver.MCPWebhookDispatcher {
+	if s.mcp == nil {
+		return nil
+	}
+	return s.mcp.Webhooks()
+}
+
+// mcpBlockedLocalPorts composes the live port policy handed to the webhook dialer. The public and
+// internal listener ports are read from the bound listeners at dial time, because the dev CLI binds
+// both on port 0: only the resolved address in s.publicAddr/s.internalAddr names the real
+// control-plane port (FR-014). The configured addresses are still included for the window before the
+// listeners bind, and the CLI supplies the Dapr sidecar ports through MCPBlockedLocalPorts.
+func (s *Server) mcpBlockedLocalPorts(cfg Config) func() []int {
+	extra := cfg.MCPBlockedLocalPorts
+	return func() []int {
+		s.mu.Lock()
+		bound := []string{s.publicAddr, s.internalAddr}
+		s.mu.Unlock()
+		ports := make([]int, 0, 4)
+		for _, addr := range bound {
+			ports = append(ports, listenerPort(addr))
+		}
+		for _, addr := range []string{cfg.PublicAddr, cfg.InternalAddr} {
+			ports = append(ports, listenerPort(addr))
+		}
+		if extra != nil {
+			ports = append(ports, extra()...)
+		}
+		return dedupeListenerPorts(ports)
+	}
+}
+
+// BlockedWebhookLocalPorts reports the loopback control-plane ports the SEP-3415 webhook dialer
+// refuses. It evaluates the same live policy the dialer uses, so callers (and tests) observe the
+// bound listener ports rather than the configured ones.
+func (s *Server) BlockedWebhookLocalPorts() []int {
+	if s.blockedWebhookPorts == nil {
+		return nil
+	}
+	return s.blockedWebhookPorts()
+}
+
+// listenerPort extracts the port from a "host:port" listener address, returning 0 when the address
+// is empty or unbounded (port 0), which is never a real control-plane port.
+func listenerPort(addr string) int {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return 0
+	}
+	_, port, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return 0
+	}
+	value, err := strconv.Atoi(port)
+	if err != nil || value <= 0 {
+		return 0
+	}
+	return value
+}
+
+// dedupeListenerPorts drops zero and repeated ports while preserving order.
+func dedupeListenerPorts(ports []int) []int {
+	seen := make(map[int]struct{}, len(ports))
+	out := make([]int, 0, len(ports))
+	for _, port := range ports {
+		if port <= 0 {
+			continue
+		}
+		if _, ok := seen[port]; ok {
+			continue
+		}
+		seen[port] = struct{}{}
+		out = append(out, port)
+	}
+	return out
+}
+
+// MCPHandler exposes the MCP endpoint handler for observability and tests. It is nil when the
+// endpoint is disabled.
+func (s *Server) MCPHandler() *mcpserver.Handler {
+	return s.mcp
+}
+
+// MCPSessionCount reports how many live MCP sessions the endpoint currently tracks. It exists for
+// observability and tests, and is 0 when the endpoint is disabled.
+func (s *Server) MCPSessionCount() int {
+	if s.mcp == nil {
+		return 0
+	}
+	return s.mcp.SessionCount()
+}
+
+// MCPSessionInfo reports the authenticated identity recorded for an MCP session id, so callers can
+// audit who is attached to a session without ever materialising the credential itself.
+func (s *Server) MCPSessionInfo(sessionID string) (mcpserver.SessionInfo, bool) {
+	if s.mcp == nil {
+		return mcpserver.SessionInfo{}, false
+	}
+	return s.mcp.SessionInfo(sessionID)
+}
+
 func isReservedPublicPrefix(p string) bool {
-	for _, prefix := range []string{"/api", "/actors", "/dapr", "/pubsub"} {
+	for _, prefix := range []string{"/api", "/actors", "/dapr", "/pubsub", "/mcp"} {
 		if p == prefix || strings.HasPrefix(p, prefix+"/") {
 			return true
 		}
@@ -349,6 +566,7 @@ func (s *Server) HandlePubSubEvent(ctx context.Context, topic string, rawData []
 			s.invalidateRunCache(meta.RunID)
 		}
 	}
+	s.observeForEvents(ctx, topic, rawData)
 	return s.hub.HandlePubSubEvent(ctx, topic, rawData)
 }
 
@@ -487,6 +705,9 @@ func (s *Server) StopPublic(ctx context.Context) error {
 	s.mu.Unlock()
 
 	s.hub.Close()
+	// MCP sessions are pinned to the public listener's lifetime: closing them here guarantees that a
+	// StopPublic drain also terminates every in-flight Streamable HTTP session instead of leaking it.
+	s.closeMCP()
 
 	var errs []error
 	if pubHTTP != nil {
@@ -517,6 +738,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	if !s.started && !s.publicStarted && !s.internalStarted {
 		s.mu.Unlock()
 		s.hub.Close()
+		s.closeMCP()
 		return nil
 	}
 	pubHTTP := s.publicHTTP
@@ -532,6 +754,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Unlock()
 
 	s.hub.Close()
+	s.closeMCP()
 
 	var errs []error
 	if pubHTTP != nil {

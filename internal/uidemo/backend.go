@@ -404,6 +404,66 @@ func (b *DemoBackend) ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr
 	return &run.ListDecisionsResp{RunID: runID, Decisions: out}, nil
 }
 
+// SubmitTrapDecision answers a RunActor-owned trap card (for example a `trap "human"` gate).
+func (b *DemoBackend) SubmitTrapDecision(ctx context.Context, runID string, req *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: trap decision request is nil", node.ErrInvalidDecision)
+	}
+	b.mu.Lock()
+	st, ok := b.runs[runID]
+	if !ok {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
+	}
+	now := b.now()
+	var updated *node.DecisionCard
+	var epoch uint64 = 1
+	for i := range st.TrapDecisions {
+		c := &st.TrapDecisions[i]
+		if c.Status != node.DecisionStatusPending {
+			continue
+		}
+		if req.CardID != "" && c.CardID != req.CardID {
+			continue
+		}
+		c.Status = node.DecisionStatusAnswered
+		c.SelectedOption = req.SelectedOption
+		c.AnswerText = req.AnswerText
+		c.UpdatedAt = now
+		tCopy := now
+		c.AnsweredAt = &tCopy
+		epoch = c.Epoch
+		cp, err := cloneJSON(c)
+		if err != nil {
+			b.mu.Unlock()
+			return nil, err
+		}
+		updated = cp
+		b.setSummaryStatusLocked(st, c.NodeAddr, node.StatusSucceeded)
+		break
+	}
+	if updated == nil {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: no matching pending trap decision card", node.ErrInvalidDecision)
+	}
+	if !st.ManualPaused {
+		st.Status = b.recomputeRunStatusLocked(st)
+	}
+	st.UpdatedAt = now
+	runStatus := st.Status
+	b.mu.Unlock()
+
+	b.emitRunEvent(ctx, "decision.answered", runID, updated.NodeAddr, epoch, map[string]any{
+		"card_id": updated.CardID,
+		"status":  node.StatusSucceeded,
+	})
+	return &run.SubmitTrapDecisionResp{
+		Accepted:  true,
+		Card:      *updated,
+		RunStatus: runStatus,
+	}, nil
+}
+
 func (b *DemoBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()

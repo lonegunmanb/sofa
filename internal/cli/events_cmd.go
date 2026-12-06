@@ -1,0 +1,1020 @@
+package cli
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net/http"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/spf13/cobra"
+)
+
+// SEP-3415 event names. They are duplicated here on purpose: the CLI is a wire client and must not
+// import the server-side mcpserver package (or its MCP SDK) just to share string constants.
+const (
+	eventRunStateChanged   = "sofa.run.state_changed"
+	eventDecisionRequested = "sofa.decision.requested"
+	eventDecisionResolved  = "sofa.decision.resolved"
+	eventNodeAttention     = "sofa.node.attention_needed"
+	eventNodeBoardReplied  = "sofa.node.board_replied"
+	eventClusterCapacity   = "sofa.cluster.capacity_alert"
+	eventControlAggregate  = "sofa.control.event"
+)
+
+func knownEventName(name string) bool {
+	switch name {
+	case eventRunStateChanged, eventDecisionRequested, eventDecisionResolved,
+		eventNodeAttention, eventNodeBoardReplied, eventClusterCapacity, eventControlAggregate:
+		return true
+	}
+	return false
+}
+
+type pollResult struct {
+	ResultType string            `json:"resultType"`
+	Events     []eventOccurrence `json:"events"`
+	Cursor     string            `json:"cursor"`
+	Truncated  bool              `json:"truncated"`
+	HasMore    bool              `json:"hasMore"`
+	NextPollMs int               `json:"nextPollMs"`
+}
+
+// eventOccurrence is one SEP-3415 event. Cursor is present on stream frames; poll results carry the
+// shared page cursor, which the client attaches to each occurrence.
+type eventOccurrence struct {
+	EventID   string          `json:"eventId"`
+	Name      string          `json:"name"`
+	Timestamp time.Time       `json:"timestamp"`
+	Cursor    string          `json:"cursor"`
+	Data      json.RawMessage `json:"data"`
+}
+
+type eventRPCError struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+}
+
+type eventRPCResponse struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Result  json.RawMessage `json:"result"`
+	Error   *eventRPCError  `json:"error"`
+}
+
+// JSON-RPC codes the frozen /mcp events handler can answer with. A refusal is not a transport
+// failure: the response is a well-formed JSON-RPC error carried by an HTTP 200.
+const (
+	rpcInvalidParamsCode      = -32602
+	rpcInvalidRequestCode     = -32600
+	rpcHeaderMismatchCode     = -32020
+	rpcMethodNotFoundCode     = -32601
+	rpcInternalErrorCode      = -32603
+	rpcServiceUnavailableCode = -32000
+)
+
+// eventProtocolError is a JSON-RPC level refusal of an events/* call. Fatal marks refusals that can
+// never succeed by retrying the same request (a malformed cursor, a mismatched MCP header), so the
+// caller must report them instead of looping or falling back.
+type eventProtocolError struct {
+	Method  string
+	Code    int
+	Message string
+	Fatal   bool
+}
+
+func (e *eventProtocolError) Error() string {
+	return fmt.Sprintf("%s refused (%d): %s", e.Method, e.Code, e.Message)
+}
+
+// handlerError marks an error raised by the caller's own event handler. It must propagate instead of
+// being mistaken for a transport failure and retried or downgraded to polling.
+type handlerError struct {
+	err error
+}
+
+func (e *handlerError) Error() string { return e.err.Error() }
+
+func (e *handlerError) Unwrap() error { return e.err }
+
+func wrapHandlerError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &handlerError{err: err}
+}
+
+// requestIDFallback is only consulted when the system entropy source fails; the counter keeps two
+// clients in the same process from deriving the same fallback seed.
+var requestIDFallback atomic.Int64
+
+// newRequestIDSeed seeds one client's JSON-RPC request ids with 62 random bits. Sessionless calls
+// admit events/stream under the key (session="", requestID), so a per-process counter or a
+// per-process random base would let concurrent CLI invocations collide; the frozen server answers
+// such a collision with an HTTP 200 JSON-RPC refusal that looks like a clean disconnect.
+func newRequestIDSeed() int64 {
+	var seed [8]byte
+	if _, err := rand.Read(seed[:]); err == nil {
+		return int64(binary.BigEndian.Uint64(seed[:]) & (1<<62 - 1))
+	}
+	return (time.Now().UnixNano() & 0x3fffffffffffffff) ^ (requestIDFallback.Add(1) << 20)
+}
+
+type eventStreamClient struct {
+	api          *apiClient
+	streamClient *http.Client
+	nextID       atomic.Int64
+}
+
+func newEventStreamClient(api *apiClient) *eventStreamClient {
+	// Phase 4 of the wait protocol is an open-ended SSE response, so it cannot share the
+	// apiClient's 30s timeout; cancellation comes from the command context.
+	client := &eventStreamClient{api: api, streamClient: &http.Client{Timeout: 0}}
+	client.nextID.Store(newRequestIDSeed())
+	return client
+}
+
+func (c *eventStreamClient) requestID() int64 {
+	return c.nextID.Add(1)
+}
+
+// isFatalEventsRefusal reports whether an events/* JSON-RPC refusal can never succeed on retry.
+func isFatalEventsRefusal(code int) bool {
+	switch code {
+	case rpcInvalidParamsCode, rpcHeaderMismatchCode:
+		return true
+	}
+	return false
+}
+
+// poll calls events/poll. A nil cursor anchors the current journal tail without replaying history.
+// A positive maxEvents bounds the page so its single cursor belongs to the last returned event.
+func (c *eventStreamClient) poll(
+	ctx context.Context,
+	name string,
+	args map[string]any,
+	cursor *string,
+	maxEvents int,
+) (*pollResult, error) {
+	params := map[string]any{
+		"name":      name,
+		"arguments": args,
+		"cursor":    cursor, // nil marshals to null, which is the tail anchor
+	}
+	if maxEvents > 0 {
+		params["maxEvents"] = maxEvents
+	}
+	body := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      c.requestID(),
+		"method":  "events/poll",
+		"params":  params,
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("encode events/poll request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.api.baseURL+"/mcp", bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("build events/poll request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	c.api.applyAuth(req.Header)
+
+	resp, err := c.api.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 {
+		return nil, decodeHTTPError(resp)
+	}
+	var envelope eventRPCResponse
+	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil {
+		return nil, fmt.Errorf("decode events/poll response: %w", err)
+	}
+	if envelope.Error != nil {
+		return nil, &eventProtocolError{
+			Method:  "events/poll",
+			Code:    envelope.Error.Code,
+			Message: envelope.Error.Message,
+			Fatal:   isFatalEventsRefusal(envelope.Error.Code),
+		}
+	}
+	var result pollResult
+	if err := json.Unmarshal(envelope.Result, &result); err != nil {
+		return nil, fmt.Errorf("decode events/poll result: %w", err)
+	}
+	if result.Events == nil {
+		result.Events = []eventOccurrence{}
+	}
+	return &result, nil
+}
+
+// tail anchors the current journal tail for a filtered subscription.
+func (c *eventStreamClient) tail(ctx context.Context, name string, args map[string]any) (string, error) {
+	result, err := c.poll(ctx, name, args, nil, 0)
+	if err != nil {
+		return "", err
+	}
+	return result.Cursor, nil
+}
+
+func (c *eventStreamClient) openStream(ctx context.Context, name string, args map[string]any, cursor string) (*http.Response, error) {
+	params := map[string]any{
+		"name":      name,
+		"arguments": args,
+	}
+	if strings.TrimSpace(cursor) == "" {
+		params["cursor"] = nil
+	} else {
+		params["cursor"] = cursor
+	}
+	body := map[string]any{
+		"jsonrpc": "2.0",
+		"id":      c.requestID(),
+		"method":  "events/stream",
+		"params":  params,
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return nil, fmt.Errorf("encode events/stream request: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.api.baseURL+"/mcp", bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("build events/stream request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Mcp-Name", name)
+	c.api.applyAuth(req.Header)
+	return c.streamClient.Do(req)
+}
+
+func isEventStreamContentType(header string) bool {
+	mediaType, _, err := mime.ParseMediaType(header)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "text/event-stream")
+}
+
+// decodeEventStreamRefusal turns a non-SSE events/stream response into a classified error. The
+// frozen handler answers a refused admission, a malformed cursor or a header mismatch with an
+// HTTP 200 JSON-RPC error, so the body has to be read rather than skipped.
+func decodeEventStreamRefusal(resp *http.Response) error {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return fmt.Errorf("read events/stream response: %w", err)
+	}
+	var envelope eventRPCResponse
+	if json.Unmarshal(body, &envelope) == nil && envelope.Error != nil {
+		return &eventProtocolError{
+			Method:  "events/stream",
+			Code:    envelope.Error.Code,
+			Message: envelope.Error.Message,
+			Fatal:   isFatalEventsRefusal(envelope.Error.Code),
+		}
+	}
+	return fmt.Errorf("events/stream answered %q instead of text/event-stream",
+		resp.Header.Get("Content-Type"))
+}
+
+type eventHandlers struct {
+	onEvent    func(eventOccurrence) (stop bool, err error)
+	onProgress func(cursor string, truncated bool) (stop bool, err error)
+}
+
+// consume follows one SEP-3415 subscription. It keeps a single contiguous cursor across reconnects
+// and falls back to events/poll when the stream endpoint is unavailable.
+func (c *eventStreamClient) consume(
+	ctx context.Context,
+	name string,
+	args map[string]any,
+	cursor string,
+	handlers eventHandlers,
+) error {
+	pollOnly := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if !pollOnly {
+			stop, next, err := c.streamOnce(ctx, name, args, cursor, handlers)
+			// Adopt the cursor the transport reached before any decision: it is the last event the
+			// handler actually saw, and dropping it would replay delivered events or skip the ones
+			// queued during the disconnect.
+			if next != "" {
+				cursor = next
+			}
+			if err == nil {
+				if stop {
+					return nil
+				}
+				// The stream closed cleanly. Reconnect from the last cursor so events published in
+				// the disconnect window are replayed exactly once.
+				if !sleepContext(ctx, 25*time.Millisecond) {
+					return ctx.Err()
+				}
+				continue
+			}
+			var handlerFailure *handlerError
+			if errors.As(err, &handlerFailure) {
+				return handlerFailure.err
+			}
+			var refusal *eventProtocolError
+			if errors.As(err, &refusal) && refusal.Fatal {
+				// A malformed cursor or a mismatched MCP header fails identically on every retry, so
+				// report it instead of looping or silently degrading to polling.
+				return refusal
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// The stream is unavailable or refused for a recoverable reason: keep the same cursor and
+			// finish the subscription on events/poll.
+			pollOnly = true
+		}
+		stop, next, hasMore, err := c.pollOnce(ctx, name, args, cursor, handlers)
+		if next != "" {
+			cursor = next
+		}
+		if err != nil {
+			var handlerFailure *handlerError
+			if errors.As(err, &handlerFailure) {
+				return handlerFailure.err
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return err
+		}
+		if stop {
+			return nil
+		}
+		if hasMore {
+			continue
+		}
+		if !sleepContext(ctx, pollInterval) {
+			return ctx.Err()
+		}
+	}
+}
+
+func (c *eventStreamClient) streamOnce(
+	ctx context.Context,
+	name string,
+	args map[string]any,
+	cursor string,
+	handlers eventHandlers,
+) (bool, string, error) {
+	resp, err := c.openStream(ctx, name, args, cursor)
+	if err != nil {
+		return false, cursor, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 {
+		return false, cursor, decodeHTTPError(resp)
+	}
+	// A refused stream is answered with an HTTP 200 JSON-RPC error instead of an event-stream
+	// body. Such a body has no `data:` line, so scanning it would look like a clean close and the
+	// caller would reconnect forever; the refusal has to be decoded and classified here.
+	if !isEventStreamContentType(resp.Header.Get("Content-Type")) {
+		return false, cursor, decodeEventStreamRefusal(resp)
+	}
+	next := cursor
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 0, 64*1024), 4<<20)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" {
+			continue
+		}
+		var frame struct {
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(payload), &frame); err != nil {
+			continue
+		}
+		switch frame.Method {
+		case "notifications/events/event":
+			var occurrence eventOccurrence
+			if err := json.Unmarshal(frame.Params, &occurrence); err != nil {
+				continue
+			}
+			if occurrence.Cursor != "" {
+				next = occurrence.Cursor
+			}
+			if handlers.onEvent != nil {
+				stop, hErr := handlers.onEvent(occurrence)
+				if hErr != nil {
+					return false, next, wrapHandlerError(hErr)
+				}
+				if stop {
+					return true, next, nil
+				}
+			}
+		case "notifications/events/active", "notifications/events/heartbeat":
+			var progress struct {
+				Cursor    string `json:"cursor"`
+				Truncated bool   `json:"truncated"`
+			}
+			if err := json.Unmarshal(frame.Params, &progress); err != nil {
+				continue
+			}
+			if progress.Cursor != "" {
+				next = progress.Cursor
+			}
+			// The active frame only announces the resumed position, so it is not a reconciliation
+			// trigger by itself; a heartbeat or a truncation notice is (blueprint step 3).
+			isHeartbeat := frame.Method == "notifications/events/heartbeat"
+			if !isHeartbeat && !progress.Truncated {
+				continue
+			}
+			stop, hErr := handleProgress(handlers, next, progress.Truncated)
+			if hErr != nil {
+				return false, next, wrapHandlerError(hErr)
+			}
+			if stop {
+				return true, next, nil
+			}
+		default:
+			if len(frame.Result) == 0 {
+				continue
+			}
+			var final struct {
+				Cursor    string `json:"cursor"`
+				Truncated bool   `json:"truncated"`
+			}
+			if err := json.Unmarshal(frame.Result, &final); err != nil {
+				continue
+			}
+			if final.Cursor != "" {
+				next = final.Cursor
+			}
+			if final.Truncated {
+				stop, hErr := handleProgress(handlers, next, true)
+				if hErr != nil {
+					return false, next, wrapHandlerError(hErr)
+				}
+				if stop {
+					return true, next, nil
+				}
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		if ctx.Err() != nil {
+			return false, next, ctx.Err()
+		}
+		return false, next, err
+	}
+	return false, next, nil
+}
+
+func handleProgress(handlers eventHandlers, cursor string, truncated bool) (bool, error) {
+	if handlers.onProgress == nil {
+		return false, nil
+	}
+	return handlers.onProgress(cursor, truncated)
+}
+
+func (c *eventStreamClient) pollOnce(
+	ctx context.Context,
+	name string,
+	args map[string]any,
+	cursor string,
+	handlers eventHandlers,
+) (stop bool, next string, hasMore bool, err error) {
+	var cursorPtr *string
+	if strings.TrimSpace(cursor) != "" {
+		cursorPtr = &cursor
+	}
+	// One event per page: events/poll publishes only a page-level cursor, so a multi-event page
+	// would let the client stamp a checkpoint past events it never emitted. With maxEvents=1 the
+	// returned cursor is exactly the cursor of the single event in the page.
+	result, err := c.poll(ctx, name, args, cursorPtr, 1)
+	if err != nil {
+		return false, cursor, false, err
+	}
+	next = result.Cursor
+	if next == "" {
+		next = cursor
+	}
+	if result.Truncated {
+		stop, hErr := handleProgress(handlers, next, true)
+		if hErr != nil {
+			return false, next, false, wrapHandlerError(hErr)
+		}
+		if stop {
+			return true, next, false, nil
+		}
+	}
+	for _, occurrence := range result.Events {
+		if occurrence.Cursor == "" {
+			occurrence.Cursor = next
+		}
+		if handlers.onEvent == nil {
+			continue
+		}
+		stop, hErr := handlers.onEvent(occurrence)
+		if hErr != nil {
+			return false, next, false, wrapHandlerError(hErr)
+		}
+		if stop {
+			return true, next, false, nil
+		}
+	}
+	if len(result.Events) == 0 {
+		if stop, hErr := handleProgress(handlers, next, false); hErr != nil || stop {
+			return stop, next, false, wrapHandlerError(hErr)
+		}
+	}
+	return false, next, result.HasMore, nil
+}
+
+// pollInterval is the idle backoff of the events/poll fallback. A page that reports hasMore is
+// drained immediately so catch-up speed is not limited by this backoff.
+const pollInterval = 500 * time.Millisecond
+
+func sleepContext(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func isTerminalRunStatus(status run.RunStatus) bool {
+	return status == run.RunStatusSucceeded || status == run.RunStatusFailed || status == run.RunStatusDeleted
+}
+
+func isAPINotFound(err error) bool {
+	var apiErr *APIError
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound
+}
+
+// fetchRunSnapshot reads GET /api/v1/runs/{run_id} with Cache-Control: no-cache so the server
+// invalidates its two-second projection and the CLI observes the authoritative state.
+func fetchRunSnapshot(ctx context.Context, client *apiClient, runID string, reveal bool) (*server.RunDetailResponse, error) {
+	path := "/api/v1/runs/" + url.PathEscape(runID)
+	if reveal {
+		path += "?reveal_sensitive=true"
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, client.baseURL+path, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build run snapshot request: %w", err)
+	}
+	req.Header.Set("Cache-Control", "no-cache")
+	client.applyAuth(req.Header)
+
+	resp, err := client.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 400 {
+		return nil, decodeHTTPError(resp)
+	}
+	var detail server.RunDetailResponse
+	if err := json.NewDecoder(resp.Body).Decode(&detail); err != nil {
+		return nil, fmt.Errorf("decode run snapshot: %w", err)
+	}
+	return &detail, nil
+}
+
+func resolveWaitRunID(command *cobra.Command, args []string) (string, error) {
+	raw := ""
+	if len(args) > 0 {
+		raw = strings.TrimSpace(args[0])
+	}
+	if raw == "" || raw == "-" {
+		raw = firstNonEmptyLine(command.InOrStdin())
+	}
+	if raw == "" {
+		return "", &usageError{err: errors.New("run_id is required: pass <run_id> or pipe it on stdin")}
+	}
+	if strings.HasPrefix(raw, "{") {
+		var payload struct {
+			RunID string `json:"run_id"`
+		}
+		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
+			return "", &usageError{err: fmt.Errorf("invalid run_id JSON on stdin: %w", err)}
+		}
+		raw = strings.TrimSpace(payload.RunID)
+	}
+	if raw == "" {
+		return "", &usageError{err: errors.New("run_id on stdin is empty")}
+	}
+	return raw, nil
+}
+
+func firstNonEmptyLine(reader io.Reader) string {
+	if reader == nil {
+		return ""
+	}
+	scanner := bufio.NewScanner(reader)
+	for scanner.Scan() {
+		if line := strings.TrimSpace(scanner.Text()); line != "" {
+			return line
+		}
+	}
+	return ""
+}
+
+// runRunsWait implements the linearizable Subscribe-Before-Snapshot wait protocol.
+func runRunsWait(
+	command *cobra.Command,
+	opts Options,
+	cf clientFlags,
+	output string,
+	reveal bool,
+	timeout time.Duration,
+) error {
+	output = strings.ToLower(strings.TrimSpace(output))
+	if output == "" {
+		output = "json"
+	}
+	if output != "json" && output != "outputs" {
+		return &usageError{err: fmt.Errorf("invalid --output %q (expected json or outputs)", output)}
+	}
+
+	client, err := newAPIClient(cf, opts)
+	if err != nil {
+		return err
+	}
+	runID, err := resolveWaitRunID(command, command.Flags().Args())
+	if err != nil {
+		return err
+	}
+
+	ctx := command.Context()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	timeoutErr := func(err error) error {
+		if err == nil {
+			return nil
+		}
+		if timeout > 0 && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+			return &timeoutError{err: fmt.Errorf("timed out after %s waiting for run %s", timeout, runID)}
+		}
+		return err
+	}
+
+	events := newEventStreamClient(client)
+	subscription := map[string]any{"run_id": runID}
+
+	tail, err := events.tail(ctx, eventRunStateChanged, subscription)
+	if err != nil {
+		return timeoutErr(err)
+	}
+
+	detail, err := fetchRunSnapshot(ctx, client, runID, reveal)
+	if err != nil {
+		if isAPINotFound(err) {
+			return fmt.Errorf("run %s not found", runID)
+		}
+		return timeoutErr(err)
+	}
+	if isTerminalRunStatus(detail.Status) {
+		return settleRunWait(command.OutOrStdout(), output, runID, detail, false)
+	}
+
+	var terminal *server.RunDetailResponse
+	// deleted marks a run that was removed while waiting: the blueprint prints a compact
+	// {run_id,status} object for it instead of a full (all-zero) RunDetailResponse.
+	deleted := false
+	// observed holds the status reported by the terminal event that ended the wait, used when the
+	// final read races with a projection that has not caught up yet.
+	var observed run.RunStatus
+
+	// checkSnapshot re-reads the run with no-cache: a mid-wait 404 means DeleteRun removed it and a
+	// terminal status settles the wait even when the terminal event was lost.
+	checkSnapshot := func() (bool, error) {
+		current, err := fetchRunSnapshot(ctx, client, runID, reveal)
+		if err != nil {
+			if isAPINotFound(err) {
+				deleted = true
+				return true, nil
+			}
+			return false, err
+		}
+		if isTerminalRunStatus(current.Status) {
+			terminal = current
+			return true, nil
+		}
+		return false, nil
+	}
+
+	err = events.consume(ctx, eventRunStateChanged, subscription, tail, eventHandlers{
+		onEvent: func(occurrence eventOccurrence) (bool, error) {
+			var data struct {
+				Status run.RunStatus `json:"status"`
+			}
+			if json.Unmarshal(occurrence.Data, &data) != nil {
+				return false, nil
+			}
+			if !isTerminalRunStatus(data.Status) {
+				return false, nil
+			}
+			// The event settles the wait; the single final read below completes Outputs. Reading the
+			// snapshot here would issue a second GET and could not report a deadline as 124.
+			observed = data.Status
+			return true, nil
+		},
+		onProgress: func(string, bool) (bool, error) {
+			// A heartbeat or a truncation notice is a cheap excuse to re-read the run: it turns a
+			// missed terminal event into a bounded delay rather than an indefinite wait.
+			return checkSnapshot()
+		},
+	})
+	if err != nil {
+		return timeoutErr(err)
+	}
+	if terminal == nil && !deleted {
+		if observed == "" {
+			return timeoutErr(context.DeadlineExceeded)
+		}
+		// Exactly one final no-cache read after the terminal event, so Outputs are the settled ones.
+		final, readErr := fetchRunSnapshot(ctx, client, runID, reveal)
+		switch {
+		case readErr == nil:
+			if !isTerminalRunStatus(final.Status) {
+				// The projection has not caught up with the event that already settled the run; the
+				// event status is authoritative and no outputs exist to print yet.
+				final.Status = observed
+			}
+			terminal = final
+		case isAPINotFound(readErr):
+			deleted = true
+		default:
+			// A deadline here is still a wait timeout, not a generic failure: report it as 124.
+			return timeoutErr(readErr)
+		}
+	}
+	return settleRunWait(command.OutOrStdout(), output, runID, terminal, deleted)
+}
+
+// deletedRunWaitResult is the compact document for a run removed while waiting. A synthetic result
+// has no namespace, plan hash or timestamps, so marshalling a zero RunDetailResponse would emit a
+// document that never appears on the wire.
+type deletedRunWaitResult struct {
+	RunID  string        `json:"run_id"`
+	Status run.RunStatus `json:"status"`
+}
+
+func settleRunWait(
+	w io.Writer,
+	output string,
+	runID string,
+	detail *server.RunDetailResponse,
+	deleted bool,
+) error {
+	var status run.RunStatus
+	var payload any
+	switch {
+	case deleted:
+		status = run.RunStatusDeleted
+		if output == "outputs" {
+			payload = map[string]server.RunOutputView{}
+		} else {
+			payload = deletedRunWaitResult{RunID: runID, Status: run.RunStatusDeleted}
+		}
+	case output == "outputs":
+		status = detail.Status
+		outputs := detail.Outputs
+		if outputs == nil {
+			outputs = map[string]server.RunOutputView{}
+		}
+		payload = outputs
+	default:
+		status = detail.Status
+		payload = detail
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("encode run result: %w", err)
+	}
+	if _, err := fmt.Fprintf(w, "%s\n", encoded); err != nil {
+		return fmt.Errorf("write run result: %w", err)
+	}
+
+	switch status {
+	case run.RunStatusSucceeded:
+		return nil
+	case run.RunStatusFailed:
+		if detail != nil {
+			if message := strings.TrimSpace(detail.ErrorMessage); message != "" {
+				return fmt.Errorf("run %s FAILED: %s", runID, message)
+			}
+		}
+		return fmt.Errorf("run %s FAILED", runID)
+	case run.RunStatusDeleted:
+		return fmt.Errorf("run %s was deleted", runID)
+	default:
+		return fmt.Errorf("run %s ended in unexpected status %s", runID, status)
+	}
+}
+
+type watchOptions struct {
+	events       []string
+	namespace    string
+	runID        string
+	targetStates []string
+	cursor       string
+	once         bool
+	count        int
+	timeout      time.Duration
+}
+
+func newEventsCommand(opts Options) *cobra.Command {
+	eventsCmd := &cobra.Command{
+		Use:   "events",
+		Short: "Stream control-plane events over SEP-3415",
+		Args:  usageArgs(cobra.NoArgs),
+	}
+
+	var (
+		cf clientFlags
+		wo watchOptions
+	)
+	watchCmd := &cobra.Command{
+		Use:   "watch",
+		Short: "Follow control-plane events as cursor-tagged NDJSON",
+		Args:  usageArgs(cobra.NoArgs),
+		RunE: func(command *cobra.Command, _ []string) error {
+			return runEventsWatch(command, opts, cf, wo)
+		},
+	}
+	bindClientFlags(watchCmd, &cf)
+	watchCmd.Flags().StringArrayVar(&wo.events, "event", nil, "event name (repeatable or comma-separated)")
+	watchCmd.Flags().StringVar(&wo.namespace, "namespace", "", "filter by namespace")
+	watchCmd.Flags().StringVar(&wo.runID, "run", "", "filter by run_id")
+	watchCmd.Flags().StringArrayVar(&wo.targetStates, "target-state", nil, "filter run state changes by target status")
+	watchCmd.Flags().StringVar(&wo.cursor, "cursor", "", "resume from a v1:<epoch>:<seq> cursor")
+	watchCmd.Flags().BoolVar(&wo.once, "once", false, "exit after the first matching event (same as --count 1)")
+	watchCmd.Flags().IntVar(&wo.count, "count", 0, "exit after N matching events (0 = follow forever)")
+	watchCmd.Flags().DurationVar(&wo.timeout, "timeout", 0, "maximum time to wait for events (0 = no limit)")
+
+	eventsCmd.AddCommand(watchCmd)
+	return eventsCmd
+}
+
+func runEventsWatch(command *cobra.Command, opts Options, cf clientFlags, wo watchOptions) error {
+	names, err := normalizeEventNames(command, wo.events)
+	if err != nil {
+		return err
+	}
+	targetStates, err := splitList(command, "target-state", wo.targetStates)
+	if err != nil {
+		return err
+	}
+	if wo.count < 0 {
+		return &usageError{err: errors.New("--count must be >= 0")}
+	}
+	limit := wo.count
+	if wo.once && (limit == 0 || limit > 1) {
+		limit = 1
+	}
+
+	client, err := newAPIClient(cf, opts)
+	if err != nil {
+		return err
+	}
+
+	ctx := command.Context()
+	if wo.timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, wo.timeout)
+		defer cancel()
+	}
+
+	name, arguments := eventSubscription(names, strings.TrimSpace(wo.namespace), strings.TrimSpace(wo.runID), targetStates)
+	events := newEventStreamClient(client)
+	emitted := 0
+	err = events.consume(ctx, name, arguments, strings.TrimSpace(wo.cursor), eventHandlers{
+		onEvent: func(occurrence eventOccurrence) (bool, error) {
+			line := struct {
+				EventID   string          `json:"eventId"`
+				Name      string          `json:"name"`
+				Timestamp time.Time       `json:"timestamp"`
+				Cursor    string          `json:"cursor"`
+				Data      json.RawMessage `json:"data"`
+			}{
+				EventID:   occurrence.EventID,
+				Name:      occurrence.Name,
+				Timestamp: occurrence.Timestamp,
+				Cursor:    occurrence.Cursor,
+				Data:      occurrence.Data,
+			}
+			encoded, err := json.Marshal(line)
+			if err != nil {
+				return false, fmt.Errorf("encode event: %w", err)
+			}
+			if _, err := fmt.Fprintf(command.OutOrStdout(), "%s\n", encoded); err != nil {
+				return false, fmt.Errorf("write event: %w", err)
+			}
+			emitted++
+			return limit > 0 && emitted >= limit, nil
+		},
+	})
+	if err != nil {
+		if wo.timeout > 0 && (errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+			return &timeoutError{err: fmt.Errorf("timed out after %s waiting for events", wo.timeout)}
+		}
+		return err
+	}
+	return nil
+}
+
+// normalizeEventNames validates every --event value before any network call. An explicitly supplied
+// empty value (--event=, --event=,) is rejected rather than dropped: dropping it would silently turn
+// a filtered subscription into the unfiltered aggregate stream.
+func normalizeEventNames(command *cobra.Command, raw []string) ([]string, error) {
+	names, err := splitList(command, "event", raw)
+	if err != nil {
+		return nil, err
+	}
+	for _, name := range names {
+		if !knownEventName(name) {
+			return nil, &usageError{err: fmt.Errorf("unknown event %q", name)}
+		}
+	}
+	return names, nil
+}
+
+// splitList splits repeatable/comma-separated flag values. Empty elements are only tolerated when
+// the flag was not supplied at all, so an explicit empty selection is a usage error.
+func splitList(command *cobra.Command, flagName string, raw []string) ([]string, error) {
+	supplied := command.Flags().Changed(flagName)
+	var out []string
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			part = strings.TrimSpace(part)
+			if part == "" {
+				if supplied {
+					return nil, &usageError{err: fmt.Errorf("invalid --%s value %q", flagName, item)}
+				}
+				continue
+			}
+			out = append(out, part)
+		}
+	}
+	return out, nil
+}
+
+// eventSubscription picks the single stream that keeps one contiguous cursor: one fine-grained
+// event subscribes directly, while the default, multiple names, or a target-state filter use the
+// aggregate sofa.control.event with an event_names filter.
+func eventSubscription(names []string, namespace, runID string, targetStates []string) (string, map[string]any) {
+	arguments := map[string]any{}
+	if namespace != "" {
+		arguments["namespace"] = namespace
+	}
+	if runID != "" {
+		arguments["run_id"] = runID
+	}
+
+	fine := make([]string, 0, len(names))
+	for _, name := range names {
+		if name != eventControlAggregate {
+			fine = append(fine, name)
+		}
+	}
+
+	if len(names) == 1 && names[0] != eventControlAggregate && len(targetStates) == 0 {
+		return names[0], arguments
+	}
+	if len(targetStates) > 0 {
+		arguments["target_states"] = targetStates
+	}
+	if len(fine) > 0 {
+		arguments["event_names"] = fine
+	}
+	return eventControlAggregate, arguments
+}

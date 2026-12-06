@@ -19,6 +19,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/diverge"
 	"github.com/lonegunmanb/sofa/internal/git"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
+	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/zclconf/go-cty/cty"
 	ctyjson "github.com/zclconf/go-cty/cty/json"
@@ -91,6 +92,12 @@ type RunSummary struct {
 	ErrorMessage string    `json:"error_message,omitempty"`
 	CreatedAt    time.Time `json:"created_at"`
 	UpdatedAt    time.Time `json:"updated_at"`
+	// CreatedBy records which trusted caller created the Run, so the control plane can tell an
+	// agent-created Run from an operator-created one without trusting the agent.
+	CreatedBy session.CallerSource `json:"created_by,omitempty"`
+	// MCPLineageDepth is 1 for an MCP-created Run and parent+1 for a Run it spawned, which bounds
+	// runaway agent self-replication.
+	MCPLineageDepth uint32 `json:"mcp_lineage_depth,omitempty"`
 }
 
 // NodeRunSummary provides an authoritative snapshot of one Run DAG node for REST/UI queries.
@@ -467,6 +474,14 @@ type StartRunReq struct {
 	// NodeOverrides carries the operator HCL overlay of every node in the diverged reset subgraph.
 	// Keys are canonical node addresses; a seeded/reused node may never carry one.
 	NodeOverrides map[string]PersistedNodeOverride `json:"node_overrides,omitempty"`
+	// CreatedBy records the trusted caller identity that created the Run. It is minted by the
+	// server (never by the caller of the API) and inherited unchanged by every later projection.
+	CreatedBy session.CallerSource `json:"created_by,omitempty"`
+	// MCPLineageDepth is the agent self-replication depth; 0 means "not an MCP-created Run".
+	MCPLineageDepth uint32 `json:"mcp_lineage_depth,omitempty"`
+	// SingleUse makes this start request refuse to resume an already initialized Run, so a
+	// pre-allocated run_id can only ever be redeemed once.
+	SingleUse bool `json:"single_use,omitempty"`
 }
 
 // DivergeLineage records which parent Run and node a diverged Run was cloned from.
@@ -813,6 +828,9 @@ type GetRunStateResp struct {
 	// NodeOverrides exposes the persisted HCL overlays of the diverged nodes so an editor can
 	// reopen a node with the operator's overlay already applied.
 	NodeOverrides map[string]PersistedNodeOverride `json:"node_overrides,omitempty"`
+	// CreatedBy/MCPLineageDepth project the Run's trusted creator identity and agent depth.
+	CreatedBy       session.CallerSource `json:"created_by,omitempty"`
+	MCPLineageDepth uint32               `json:"mcp_lineage_depth,omitempty"`
 }
 
 // ListDecisionsReq queries human DecisionCards across a Run's nodes. When NodeAddr is set the
@@ -839,6 +857,9 @@ type SubmitTrapDecisionReq struct {
 	CardID         string `json:"card_id"`
 	SelectedOption string `json:"selected_option"`
 	AnswerText     string `json:"answer_text,omitempty"`
+	// Source records the trusted caller that answered the card, so a `trap "human"` gate keeps its
+	// human-in-the-loop evidence even when the answer arrives through an agent tool.
+	Source session.CallerSource `json:"source,omitempty"`
 }
 
 // SubmitTrapDecisionResp reports the resolved trap decision card and the Run status.
@@ -880,6 +901,28 @@ func DecodeRunStateError(resp *GetRunStateResp, err error) error {
 		return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
 	}
 	return nil
+}
+
+// DecodeSubmitTrapDecisionError translates SubmitTrapDecisionResp error fields into Go sentinel
+// errors. An INVALID_INPUT answer surfaces as node.ErrInvalidDecision so the REST layer keeps its
+// 400-vs-409 split without re-parsing free-form messages.
+func DecodeSubmitTrapDecisionError(resp *SubmitTrapDecisionResp, err error) error {
+	if err != nil {
+		return err
+	}
+	if resp == nil {
+		return errors.New("run: nil SubmitTrapDecision response")
+	}
+	if resp.ErrorCode == "" {
+		return nil
+	}
+	if resp.ErrorCode == ErrCodeInvalidInput {
+		if resp.ErrorMessage != "" {
+			return fmt.Errorf("%w: %s", node.ErrInvalidDecision, resp.ErrorMessage)
+		}
+		return node.ErrInvalidDecision
+	}
+	return mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
 }
 
 // DecodePauseRunError translates PauseRunResp error fields into Go sentinel errors.
@@ -1055,6 +1098,7 @@ type RunClient interface {
 	DeleteRun(ctx context.Context, req *DeleteRunReq) (*DeleteRunResp, error)
 	GetRunState(ctx context.Context, req *GetRunStateReq) (*GetRunStateResp, error)
 	ListDecisions(ctx context.Context, req *ListDecisionsReq) (*ListDecisionsResp, error)
+	SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisionReq) (*SubmitTrapDecisionResp, error)
 }
 
 // OperatorClientStub wraps Dapr Actor RPCs for OperatorActor("global").
@@ -1093,6 +1137,7 @@ type RunClientStub struct {
 	DeleteRun              func(context.Context, *DeleteRunReq) (*DeleteRunResp, error)
 	GetRunState            func(context.Context, *GetRunStateReq) (*GetRunStateResp, error)
 	ListDecisions          func(context.Context, *ListDecisionsReq) (*ListDecisionsResp, error)
+	SubmitTrapDecision     func(context.Context, *SubmitTrapDecisionReq) (*SubmitTrapDecisionResp, error)
 	OnGitTaskResult        func(context.Context, *GitTaskResultReq) (*GitTaskResultResp, error)
 	OnAfterStepResult      func(context.Context, *AfterStepResultNotification) (*OnAfterStepResultResp, error)
 	OnTrapPollResult       func(context.Context, *TrapPollResultReq) (*TrapPollResultResp, error)
@@ -1181,6 +1226,14 @@ func (c *directRunClient) ListDecisions(ctx context.Context, req *ListDecisionsR
 	return resp, nil
 }
 
+func (c *directRunClient) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisionReq) (*SubmitTrapDecisionResp, error) {
+	resp, err := c.actor.SubmitTrapDecision(ctx, req)
+	if decErr := DecodeSubmitTrapDecisionError(resp, err); decErr != nil {
+		return resp, decErr
+	}
+	return resp, nil
+}
+
 type daprRunClient struct {
 	stub *RunClientStub
 }
@@ -1254,6 +1307,14 @@ func (c *daprRunClient) ListDecisions(ctx context.Context, req *ListDecisionsReq
 	}
 	if resp != nil && resp.ErrorCode != "" {
 		return resp, mapRunErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	}
+	return resp, nil
+}
+
+func (c *daprRunClient) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisionReq) (*SubmitTrapDecisionResp, error) {
+	resp, err := c.stub.SubmitTrapDecision(ctx, req)
+	if decErr := DecodeSubmitTrapDecisionError(resp, err); decErr != nil {
+		return resp, decErr
 	}
 	return resp, nil
 }

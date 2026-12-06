@@ -27,6 +27,7 @@ const (
 	ExitSuccess   = 0
 	ExitFailure   = 1
 	ExitUsage     = 2
+	ExitTimeout   = 124
 	ExitInterrupt = 130
 )
 
@@ -51,6 +52,16 @@ func (e *usageError) Error() string { return e.err.Error() }
 
 func (e *usageError) Unwrap() error { return e.err }
 
+// timeoutError marks a wait whose --timeout elapsed before the observed condition settled. It is a
+// distinct type so the process can return 124 without parsing error text.
+type timeoutError struct {
+	err error
+}
+
+func (e *timeoutError) Error() string { return e.err.Error() }
+
+func (e *timeoutError) Unwrap() error { return e.err }
+
 // ExitCode maps CLI errors to standard process exit codes.
 func ExitCode(err error) int {
 	if err == nil {
@@ -59,6 +70,10 @@ func ExitCode(err error) int {
 	var usage *usageError
 	if errors.As(err, &usage) {
 		return ExitUsage
+	}
+	var timeout *timeoutError
+	if errors.As(err, &timeout) {
+		return ExitTimeout
 	}
 	return ExitFailure
 }
@@ -133,6 +148,7 @@ func NewCommand(opts Options) *cobra.Command {
 		newEnvCommand(opts),
 		newSecretCommand(opts),
 		newRunsCommand(opts),
+		newEventsCommand(opts),
 		newLogsCommand(opts),
 		newPauseCommand(opts),
 		newResumeCommand(opts),
@@ -142,6 +158,7 @@ func NewCommand(opts Options) *cobra.Command {
 		newInterjectCommand(opts),
 		newDecisionsCommand(opts),
 		newWorkersCommand(opts),
+		newMCPCommand(opts),
 	)
 	return root
 }

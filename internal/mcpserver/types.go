@@ -1,0 +1,353 @@
+// Package mcpserver exposes the sofa control plane over the Model Context Protocol Streamable
+// HTTP transport.
+//
+// The package owns the MCP surface only: it never talks to Dapr or the actor runtime directly.
+// Every read is delegated to the Service port, which internal/server implements on top of the very
+// same projections the REST API uses, so the MCP view can never drift away from the dashboard.
+//
+// Import direction is deliberate: internal/server imports this package to mount /mcp, therefore
+// this package must never import internal/server.
+package mcpserver
+
+import (
+	"context"
+	"encoding/json"
+	"time"
+
+	"github.com/lonegunmanb/sofa/internal/actor/config"
+	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/artifact"
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
+	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/session"
+)
+
+const (
+	// ServerName is the MCP server identity announced during initialize.
+	ServerName = "sofa"
+	// DevPrincipal is the principal recorded for tokenless dev-loopback sessions.
+	DevPrincipal = "dev-loopback"
+	// TokenPrincipalPrefix namespaces token-derived principals to their first 16 hex digits.
+	TokenPrincipalPrefix = "token:"
+	// sensitiveMaskLiteral is the exact placeholder emitted for every masked value. It matches the
+	// REST projection so a client sees the same literal on both surfaces.
+	sensitiveMaskLiteral = "<sensitive>"
+)
+
+// Service is the control-plane port the MCP surface needs. Every method is a projection of state the
+// REST API already serves, so callers keep a single source of truth.
+//
+// The port is consumer-owned on purpose: internal/server imports this package to mount /mcp, so this
+// package must never import internal/server. The write methods therefore live here and are
+// implemented by *server.Server on top of the very same orchestration the REST handlers use.
+//
+// The MCP prefix keeps the port methods distinguishable from the REST handlers they delegate to.
+type Service interface {
+	MCPListRuns(ctx context.Context, q RunListQuery) ([]run.RunSummary, error)
+	MCPRunDetail(ctx context.Context, q RunDetailQuery) (*RunProjection, error)
+	MCPNodeDetail(ctx context.Context, q NodeDetailQuery) (*NodeProjection, error)
+	MCPNodeLogs(ctx context.Context, q NodeLogsQuery) (*NodeLogsPage, error)
+	MCPDecisions(ctx context.Context, q DecisionsQuery) ([]DecisionView, error)
+	MCPDecisionBrief(ctx context.Context, q DecisionBriefQuery) (*DecisionView, error)
+	MCPListVars(ctx context.Context, q ScopeVarsQuery) ([]config.VarEntryView, error)
+	MCPFindArtifact(ctx context.Context, q ArtifactQuery) (*ArtifactProjection, error)
+	MCPSensitiveValues(ctx context.Context, runID string) ([]string, error)
+	MCPWorkerCapacity(ctx context.Context) (json.RawMessage, error)
+
+	MCPMintPlanUpload(ctx context.Context, q MintUploadQuery) (*MintUploadResult, error)
+	MCPForkRun(ctx context.Context, q ForkRunQuery) (*ForkRunResult, error)
+	MCPPauseRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
+	MCPResumeRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
+	MCPDeleteRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
+	MCPRerunNode(ctx context.Context, q RerunNodeQuery) (*RerunNodeResult, error)
+	MCPDivergeNode(ctx context.Context, q DivergeNodeQuery) (*DivergeNodeResult, error)
+	MCPPostBoardMessage(ctx context.Context, q BoardMessageQuery) (*BoardMessageResult, error)
+	MCPRespondDecision(ctx context.Context, q RespondDecisionQuery) (*DecisionResolutionView, error)
+	MCPUpsertVars(ctx context.Context, q UpsertVarsQuery) (*VarsWriteResult, error)
+	MCPDeleteVar(ctx context.Context, q DeleteVarQuery) (*VarsWriteResult, error)
+}
+
+// CallerIdentity is the trusted caller provenance derived from the MCP handshake. The server port
+// turns it into a session.CallerSource, so an MCP-authored board message or decision answer is
+// fenced in the worker prompt exactly like every other MCP record.
+type CallerIdentity struct {
+	Kind       session.CallerKind `json:"kind,omitempty"`
+	ClientName string             `json:"client_name,omitempty"`
+}
+
+// MintUploadQuery requests a single-use `.sofaplan` upload ticket.
+type MintUploadQuery struct {
+	Namespace string         `json:"namespace,omitempty"`
+	Caller    CallerIdentity `json:"caller,omitempty"`
+}
+
+// MintUploadResult is the ticket envelope returned to the client.
+type MintUploadResult struct {
+	UploadURL string    `json:"upload_url"`
+	RunID     string    `json:"run_id"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// ForkRunQuery selects the parent Run and the variable overrides of a fork. The namespace is always
+// inherited from the parent, so there is deliberately no namespace field here.
+type ForkRunQuery struct {
+	RunID  string                     `json:"run_id"`
+	Vars   map[string]json.RawMessage `json:"vars,omitempty"`
+	Caller CallerIdentity             `json:"caller,omitempty"`
+}
+
+// ForkRunResult reports the derived Run.
+type ForkRunResult struct {
+	RunID      string        `json:"run_id"`
+	Namespace  string        `json:"namespace,omitempty"`
+	Status     run.RunStatus `json:"status,omitempty"`
+	PlanSHA256 string        `json:"plan_sha256,omitempty"`
+}
+
+// RunLifecycleQuery addresses one pause/resume/delete operation. Mode is only meaningful for pause.
+type RunLifecycleQuery struct {
+	RunID  string         `json:"run_id"`
+	Mode   string         `json:"mode,omitempty"`
+	Caller CallerIdentity `json:"caller,omitempty"`
+}
+
+// RunLifecycleResult reports the resulting run status.
+type RunLifecycleResult struct {
+	RunID  string        `json:"run_id"`
+	Status run.RunStatus `json:"status,omitempty"`
+}
+
+// RerunNodeQuery selects one node to re-execute.
+type RerunNodeQuery struct {
+	RunID    string         `json:"run_id"`
+	NodeAddr string         `json:"node_addr"`
+	Caller   CallerIdentity `json:"caller,omitempty"`
+}
+
+// RerunNodeResult reports the re-queued node.
+type RerunNodeResult struct {
+	RunID    string `json:"run_id"`
+	NodeAddr string `json:"node_addr"`
+	Status   string `json:"status,omitempty"`
+}
+
+// DivergeNodeQuery selects one node to branch into a self-contained clone.
+type DivergeNodeQuery struct {
+	RunID        string         `json:"run_id"`
+	NodeAddr     string         `json:"node_addr"`
+	OverrideMode string         `json:"override_mode,omitempty"`
+	HCLOverride  string         `json:"hcl_override,omitempty"`
+	BaseMode     string         `json:"base_mode,omitempty"`
+	Caller       CallerIdentity `json:"caller,omitempty"`
+}
+
+// DivergeNodeResult reports the derived Run.
+type DivergeNodeResult struct {
+	RunID            string        `json:"run_id"`
+	ParentRunID      string        `json:"parent_run_id,omitempty"`
+	DivergedFromNode string        `json:"diverged_from_node,omitempty"`
+	BaseMode         string        `json:"base_mode,omitempty"`
+	Namespace        string        `json:"namespace,omitempty"`
+	Status           run.RunStatus `json:"status,omitempty"`
+}
+
+// BoardMessageQuery posts one human-visible message onto a node's board conversation.
+type BoardMessageQuery struct {
+	RunID               string         `json:"run_id"`
+	NodeAddr            string         `json:"node_addr"`
+	Message             string         `json:"message"`
+	WaitForConfirmation bool           `json:"wait_for_confirmation,omitempty"`
+	Caller              CallerIdentity `json:"caller,omitempty"`
+}
+
+// BoardMessageResult reports the queued interjection.
+type BoardMessageResult struct {
+	ID          string `json:"id"`
+	Status      string `json:"status,omitempty"`
+	Epoch       uint64 `json:"epoch,omitempty"`
+	AutoResumed bool   `json:"auto_resumed,omitempty"`
+}
+
+// RespondDecisionQuery answers exactly one decision card. NodeAddr may be empty: the server resolves
+// the owning node (including a RunActor-owned merge trap) from the card id.
+type RespondDecisionQuery struct {
+	RunID          string                         `json:"run_id"`
+	CardID         string                         `json:"card_id"`
+	NodeAddr       string                         `json:"node_addr,omitempty"`
+	SelectedOption string                         `json:"selected_option,omitempty"`
+	AnswerText     string                         `json:"answer_text,omitempty"`
+	Answers        map[string]node.DecisionAnswer `json:"answers,omitempty"`
+	Caller         CallerIdentity                 `json:"caller,omitempty"`
+}
+
+// DecisionResolutionView reports which Actor resolved the card.
+type DecisionResolutionView struct {
+	RunID    string `json:"run_id"`
+	NodeAddr string `json:"node_addr,omitempty"`
+	Target   string `json:"target"`
+	Payload  any    `json:"payload,omitempty"`
+}
+
+// VarWriteEntry is one variable to upsert.
+type VarWriteEntry struct {
+	Name      string          `json:"name"`
+	Value     json.RawMessage `json:"value"`
+	Sensitive bool            `json:"sensitive,omitempty"`
+}
+
+// UpsertVarsQuery writes variables at the global or namespace tier only.
+type UpsertVarsQuery struct {
+	Scope     string          `json:"scope"`
+	Namespace string          `json:"namespace,omitempty"`
+	Entries   []VarWriteEntry `json:"entries"`
+	Caller    CallerIdentity  `json:"caller,omitempty"`
+}
+
+// DeleteVarQuery removes one variable at the global or namespace tier only.
+type DeleteVarQuery struct {
+	Scope     string         `json:"scope"`
+	Namespace string         `json:"namespace,omitempty"`
+	Name      string         `json:"name"`
+	Caller    CallerIdentity `json:"caller,omitempty"`
+}
+
+// VarsWriteResult reports the scope that was written and the affected names.
+type VarsWriteResult struct {
+	Scope     string   `json:"scope"`
+	Namespace string   `json:"namespace,omitempty"`
+	Names     []string `json:"names"`
+}
+
+// RunListQuery filters the run list projection.
+type RunListQuery struct {
+	Namespace string
+	Status    string
+}
+
+// RunDetailQuery selects one run projection. RevealSensitive is always false for MCP callers.
+type RunDetailQuery struct {
+	RunID           string
+	RevealSensitive bool
+}
+
+// NodeDetailQuery selects one node projection, optionally including the editable HCL export.
+type NodeDetailQuery struct {
+	RunID      string
+	NodeAddr   string
+	IncludeHCL bool
+}
+
+// NodeLogsQuery selects a bounded newest-lines window of one node's cross-epoch log archive.
+type NodeLogsQuery struct {
+	RunID     string
+	NodeAddr  string
+	Epoch     uint64
+	EventKind string
+	TailLines int
+}
+
+// DecisionsQuery filters the decision-board projection.
+type DecisionsQuery struct {
+	RunID          string
+	Namespace      string
+	Status         string
+	Category       string
+	Tag            string
+	Priority       string
+	ExcludeWidgets bool
+}
+
+// DecisionBriefQuery selects exactly one card.
+type DecisionBriefQuery struct {
+	RunID    string
+	CardID   string
+	NodeAddr string
+}
+
+// ScopeVarsQuery selects one variable scope.
+type ScopeVarsQuery struct {
+	Scope     string
+	Namespace string
+	RunID     string
+}
+
+// ArtifactQuery selects one published artifact of a run.
+type ArtifactQuery struct {
+	RunID      string
+	ArtifactID string
+}
+
+// OutputView is the always-masked projection of one run output value.
+type OutputView struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Sensitive   bool   `json:"sensitive"`
+	Unknown     bool   `json:"unknown,omitempty"`
+	Value       any    `json:"value"`
+}
+
+// RunProjection mirrors the REST run detail with a list-shaped, always-masked output projection.
+type RunProjection struct {
+	RunID           string               `json:"run_id"`
+	Namespace       string               `json:"namespace"`
+	Status          run.RunStatus        `json:"status"`
+	ManualPaused    bool                 `json:"manual_paused"`
+	PlanSHA256      string               `json:"plan_sha256,omitempty"`
+	ErrorMessage    string               `json:"error_message,omitempty"`
+	MCPLineageDepth uint32               `json:"mcp_lineage_depth,omitempty"`
+	Outputs         []OutputView         `json:"outputs"`
+	Nodes           []run.NodeRunSummary `json:"nodes"`
+	ManagedBranches []git.BranchEntry    `json:"managed_branches,omitempty"`
+	CreatedAt       time.Time            `json:"created_at"`
+	UpdatedAt       time.Time            `json:"updated_at"`
+}
+
+// NodeProjection merges the run-plan node summary with the NodeActor state projection. It carries
+// no widget HTML and no host-only session/interjection detail: the MCP surface is text-only.
+type NodeProjection struct {
+	RunID                      string                        `json:"run_id"`
+	NodeAddr                   string                        `json:"node_addr"`
+	Kind                       string                        `json:"kind,omitempty"`
+	Status                     node.NodeStatus               `json:"status"`
+	CurrentEpoch               uint64                        `json:"current_epoch"`
+	ManualPaused               bool                          `json:"manual_paused,omitempty"`
+	LastError                  string                        `json:"last_error,omitempty"`
+	WorkerProcessID            string                        `json:"worker_process_id,omitempty"`
+	WorkerAppID                string                        `json:"worker_app_id,omitempty"`
+	WorkerConfig               *node.WorkerConfigSummary     `json:"worker_config,omitempty"`
+	ActivePhase                string                        `json:"active_phase,omitempty"`
+	Checkpoints                []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
+	Conversation               []session.ConversationEntry   `json:"conversation,omitempty"`
+	PendingUnrepliedHumanCount int                           `json:"pending_unreplied_human_count"`
+	DecisionCards              []node.DecisionCard           `json:"decision_cards,omitempty"`
+	Artifacts                  []artifact.PublishedArtifact  `json:"artifacts,omitempty"`
+	Summary                    *run.NodeRunSummary           `json:"summary,omitempty"`
+	HCL                        *run.NodeHCLResponse          `json:"hcl,omitempty"`
+	HCLError                   string                        `json:"hcl_error,omitempty"`
+}
+
+// DecisionView is one decision-board card enriched with topology-derived triage fields.
+type DecisionView struct {
+	Card          node.DecisionCard
+	Namespace     string
+	Priority      string
+	BlockingCount int
+	BlockingNodes []string
+	RunID         string
+}
+
+// NodeLogsPage is one bounded newest-lines window of a node's log archive.
+type NodeLogsPage struct {
+	NodeAddr  string
+	Epoch     uint64
+	Lines     []string
+	Truncated bool
+}
+
+// ArtifactProjection locates one published artifact and the node that published it.
+type ArtifactProjection struct {
+	RunID    string
+	NodeAddr string
+	Artifact artifact.PublishedArtifact
+}

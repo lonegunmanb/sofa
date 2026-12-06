@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -35,6 +36,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	appcfg "github.com/lonegunmanb/sofa/internal/config"
+	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	"github.com/lonegunmanb/sofa/internal/planner"
 	"github.com/lonegunmanb/sofa/internal/server"
@@ -51,19 +53,22 @@ const expectedCSPHeader = "sandbox allow-scripts; default-src 'none'; script-src
 type memBackend struct {
 	mu sync.Mutex
 
-	runs           map[string]*run.GetRunStateResp
-	runSummaries   map[string]run.RunSummary
-	nodes          map[string]*node.GetNodeStateResp // key: runID + "\x00" + nodeAddr
-	envs           map[string]config.EnvEntry        // key: scope|ns|runID|name
-	secrets        map[string]secretRecord           // key: scope|ns|runID|name
-	vars           map[string]storedTestVar          // key: scope|ns|runID|name
-	startCalls     []run.StartRunReq
-	pauseCalls     []string
-	resumeCalls    []string
-	deleteCalls    []string
-	rerunCalls     []run.RerunNodeReq
-	submitCalls    []node.SubmitDecisionReq
-	interjectCalls []node.EnqueueInterjectionReq
+	runs         map[string]*run.GetRunStateResp
+	runSummaries map[string]run.RunSummary
+	nodes        map[string]*node.GetNodeStateResp // key: runID + "\x00" + nodeAddr
+	envs         map[string]config.EnvEntry        // key: scope|ns|runID|name
+	secrets      map[string]secretRecord           // key: scope|ns|runID|name
+	vars         map[string]storedTestVar          // key: scope|ns|runID|name
+	startCalls   []run.StartRunReq
+	pauseCalls   []string
+	resumeCalls  []string
+	deleteCalls  []string
+	rerunCalls   []run.RerunNodeReq
+	submitCalls  []node.SubmitDecisionReq
+	// submitTrapCalls records RunActor-owned trap replies, which must never travel the node path.
+	submitTrapCalls []run.SubmitTrapDecisionReq
+	interjectCalls  []node.EnqueueInterjectionReq
+	listRunCalls    int
 	// getRunStateCalls / getNodeStateCalls record the exact single-card read path exercised by the
 	// O(1) deep-link lookup so the test can prove no ListDecisions fan-out occurred.
 	getRunStateCalls  []string
@@ -90,6 +95,8 @@ type memBackend struct {
 	// runStateErr injects a message-only transport failure for GetRunState so the scoped error
 	// policy is provable without a real Dapr sidecar.
 	runStateErr map[string]error
+	// listRunsErr injects a registry failure so the unscoped decision fan-out contract is provable.
+	listRunsErr error
 }
 
 type secretRecord struct {
@@ -128,6 +135,10 @@ func cfgKey(scope config.Scope, ns, runID, name string) string {
 func (b *memBackend) ListRuns(_ context.Context, req *run.ListRunsReq) (*run.ListRunsResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.listRunCalls++
+	if b.listRunsErr != nil {
+		return nil, b.listRunsErr
+	}
 	out := make([]run.RunSummary, 0, len(b.runSummaries))
 	for _, s := range b.runSummaries {
 		if req != nil && req.Namespace != "" && s.Namespace != req.Namespace {
@@ -145,28 +156,37 @@ func (b *memBackend) StartRun(_ context.Context, req *run.StartRunReq) (*run.Sta
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.startCalls = append(b.startCalls, *req)
+	if req.SingleUse {
+		if _, exists := b.runs[req.RunID]; exists {
+			return nil, fmt.Errorf("%w: run %q was already created by a spent upload ticket", run.ErrRunConflict, req.RunID)
+		}
+	}
 	ns := req.Namespace
 	if ns == "" {
 		ns = run.DefaultNamespace
 	}
 	now := time.Now().UTC()
 	b.runSummaries[req.RunID] = run.RunSummary{
-		RunID:       req.RunID,
-		Namespace:   ns,
-		Status:      run.RunStatusRunning,
-		PlanBlobKey: req.PlanBlobKey,
-		PlanSHA256:  req.PlanSHA256,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		RunID:           req.RunID,
+		Namespace:       ns,
+		Status:          run.RunStatusRunning,
+		PlanBlobKey:     req.PlanBlobKey,
+		PlanSHA256:      req.PlanSHA256,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		CreatedBy:       req.CreatedBy,
+		MCPLineageDepth: req.MCPLineageDepth,
 	}
 	b.runs[req.RunID] = &run.GetRunStateResp{
-		RunID:       req.RunID,
-		Namespace:   ns,
-		Status:      run.RunStatusRunning,
-		PlanBlobKey: req.PlanBlobKey,
-		PlanSHA256:  req.PlanSHA256,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		RunID:           req.RunID,
+		Namespace:       ns,
+		Status:          run.RunStatusRunning,
+		PlanBlobKey:     req.PlanBlobKey,
+		PlanSHA256:      req.PlanSHA256,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		CreatedBy:       req.CreatedBy,
+		MCPLineageDepth: req.MCPLineageDepth,
 	}
 	return &run.StartRunResp{
 		Accepted: true,
@@ -453,6 +473,46 @@ func (b *memBackend) SubmitDecision(_ context.Context, runID, nodeAddr string, r
 				Epoch:       n.CurrentEpoch,
 				Status:      n.Status,
 				AutoResumed: autoResumed,
+			}, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: decision card %q not found", node.ErrInvalidDecision, req.CardID)
+}
+
+func (b *memBackend) SubmitTrapDecision(_ context.Context, runID string, req *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.submitTrapCalls = append(b.submitTrapCalls, *req)
+	if _, ok := b.runs[runID]; !ok {
+		return nil, run.ErrRunNotFound
+	}
+	for host, parked := range b.runTrapCards {
+		for i := range parked {
+			if parked[i].CardID != req.CardID {
+				continue
+			}
+			if parked[i].Status != node.DecisionStatusPending {
+				return nil, fmt.Errorf("%w: decision card %q already %s", node.ErrInvalidDecision, req.CardID, parked[i].Status)
+			}
+			now := time.Now().UTC()
+			parked[i].Status = node.DecisionStatusAnswered
+			parked[i].SelectedOption = req.SelectedOption
+			parked[i].AnswerText = req.AnswerText
+			parked[i].AnsweredAt = &now
+			b.runTrapCards[host] = parked
+			if st, ok := b.runs[runID]; ok {
+				for j := range st.TrapDecisions {
+					if st.TrapDecisions[j].CardID == req.CardID {
+						st.TrapDecisions[j] = parked[i]
+					}
+				}
+			}
+			cardCopy := parked[i]
+			return &run.SubmitTrapDecisionResp{
+				Accepted:   true,
+				Card:       cardCopy,
+				RunStatus:  run.RunStatusRunning,
+				TrapAnswer: &node.TrapAnswer{CardID: req.CardID, SelectedOption: req.SelectedOption, AnswerText: req.AnswerText},
 			}, nil
 		}
 	}
@@ -947,7 +1007,11 @@ worker "step1" {
 	require.NoError(t, json.NewDecoder(resp201.Body).Decode(&created))
 	assert.Equal(t, "run-mp-1", created.RunID)
 	assert.Equal(t, run.RunStatusRunning, created.Status)
-	_, statErr = store.Stat(context.Background(), "runs/run-mp-1/plan/plan.sofaplan")
+	// Each upload attempt stores its archive under an attempt-unique key so a rejected replay can
+	// never delete a committed one; the key is handed to RunActor via PlanBlobKey.
+	require.NotEmpty(t, backend.startCalls)
+	require.NotEmpty(t, backend.startCalls[0].PlanBlobKey)
+	_, statErr = store.Stat(context.Background(), backend.startCalls[0].PlanBlobKey)
 	require.NoError(t, statErr)
 }
 
@@ -4108,4 +4172,173 @@ func TestDecisionWidgetDistinguishesMissingBlobFromStorageFailure(t *testing.T) 
 	resp, raw = doBoardRequest(t, ts, http.MethodGet,
 		"/api/v1/runs/"+runID+"/decisions/card-gone/widget?ticket="+url.QueryEscape(mint("card-gone")), "")
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode, string(raw))
+}
+
+// --- 116 QC-008: the shared decision-list extraction must not swallow a registry failure ----
+
+func TestListDecisionsSurfacesUnscopedListRunsFailure(t *testing.T) {
+	srv, backend, _ := newTestServer(t, nil)
+	seedDecisionRun(backend, "run-listfail", run.RunStatusRunning, pendingBadgeCard("run-listfail", "card-listfail"))
+	backend.mu.Lock()
+	backend.listRunsErr = errors.New("registry unavailable")
+	backend.mu.Unlock()
+
+	ts := httptest.NewServer(srv.PublicHandler())
+	defer ts.Close()
+
+	for _, query := range []string{
+		"/api/v1/decisions?status=PENDING",
+		"/api/v1/decisions?status=PENDING&count_only=true",
+	} {
+		resp, err := http.DefaultClient.Do(authJSONRequest(t, ts, query))
+		require.NoError(t, err)
+		raw, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode,
+			"%s must report the backend failure instead of an empty board: %s", query, raw)
+		assert.NotContains(t, string(raw), `"decisions"`, "%s must not look like a successful read", query)
+		assert.NotContains(t, string(raw), `"count"`, "%s must not look like a successful count", query)
+		assert.Contains(t, string(raw), "registry unavailable")
+	}
+
+	// The run-scoped path never sweeps ListRuns, so it keeps its own 200 answer.
+	resp, err := http.DefaultClient.Do(authJSONRequest(t, ts, "/api/v1/decisions?run_id=run-listfail&status=PENDING"))
+	require.NoError(t, err)
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "a run-scoped read is unaffected by the sweep: %s", raw)
+}
+
+// TestMCPWebhookPolicy_BlocksBoundListenerPorts pins FR-014 at the production wiring level: the dev
+// CLI binds both listeners on port 0, so the only correct control-plane ports are the ones the
+// listeners actually bound, not the configured ":0" placeholders.
+func TestMCPWebhookPolicy_BlocksBoundListenerPorts(t *testing.T) {
+	ctx := context.Background()
+	srv, _, _ := newTestServer(t, func(c *server.Config) {
+		c.DevMode = true
+		c.APIToken = ""
+		c.InternalAddr = "127.0.0.1:0"
+		c.MCPAllowInsecureWebhooks = true
+	})
+	require.NoError(t, srv.Start(ctx))
+	t.Cleanup(func() { _ = srv.Stop(ctx) })
+
+	publicPort := boundPort(t, srv.PublicAddr())
+	internalPort := boundPort(t, srv.InternalAddr())
+	require.NotZero(t, publicPort)
+	require.NotZero(t, internalPort)
+	require.NotEqual(t, publicPort, internalPort)
+
+	blocked := srv.BlockedWebhookLocalPorts()
+	assert.Contains(t, blocked, publicPort, "the bound public listener port must be blocked")
+	assert.Contains(t, blocked, internalPort, "the bound internal listener port must be blocked")
+
+	// The policy the dialer enforces must refuse a webhook pointed at the control plane, which is the
+	// behaviour the port list exists for.
+	disp := srv.MCPWebhookDispatcher()
+	require.NotNil(t, disp)
+	_, err := disp.Subscribe(ctx, mcpserver.WebhookSubscribeRequest{
+		Principal: mcpserver.DevPrincipal,
+		Name:      mcpserver.EventControlAggregate,
+		URL:       fmt.Sprintf("http://127.0.0.1:%d/webhook", publicPort),
+		Secret:    "whsec_" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{7}, 32)),
+	})
+	require.Error(t, err, "a webhook targeting the control-plane listener must never be accepted")
+	var rpcErr *mcpserver.WebhookRPCError
+	require.ErrorAs(t, err, &rpcErr)
+	assert.Equal(t, -32027, rpcErr.Code)
+	assert.Empty(t, disp.ActiveSubscriptions(), "a refused callback must not leave a subscription behind")
+}
+
+// TestMCPWebhookDispatcherDrainsInShutdownStageThree pins FR-017: StopPublic tears down public
+// admission and sessions only, so late callbacks keep flowing until the stage-3 drain.
+func TestMCPWebhookDispatcherDrainsInShutdownStageThree(t *testing.T) {
+	ctx := context.Background()
+	srv, _, _ := newTestServer(t, func(c *server.Config) {
+		c.DevMode = true
+		c.APIToken = ""
+		c.MCPAllowInsecureWebhooks = true
+	})
+	require.NoError(t, srv.Start(ctx))
+	t.Cleanup(func() { _ = srv.Stop(ctx) })
+
+	var mu sync.Mutex
+	var delivered []string
+	endpoint := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var payload struct {
+			Type      string         `json:"type"`
+			Data      map[string]any `json:"data"`
+			Challenge string         `json:"challenge"`
+		}
+		_ = json.Unmarshal(body, &payload)
+		if payload.Type == "verification" {
+			w.Header().Set("Content-Type", "application/json")
+			_ = json.NewEncoder(w).Encode(map[string]string{"challenge": payload.Challenge})
+			return
+		}
+		mu.Lock()
+		delivered = append(delivered, fmt.Sprint(payload.Data["status"]))
+		mu.Unlock()
+	}))
+	t.Cleanup(endpoint.Close)
+
+	disp := srv.MCPWebhookDispatcher()
+	require.NotNil(t, disp)
+	_, err := disp.Subscribe(ctx, mcpserver.WebhookSubscribeRequest{
+		Principal: mcpserver.DevPrincipal,
+		Name:      mcpserver.EventControlAggregate,
+		URL:       endpoint.URL,
+		Secret:    "whsec_" + base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{9}, 32)),
+	})
+	require.NoError(t, err)
+
+	ingestor := srv.MCPEventIngestor()
+	require.NotNil(t, ingestor)
+	observe := func(status string) {
+		t.Helper()
+		require.NoError(t, ingestor.ObserveRun(ctx, mcpserver.RunObservation{
+			RunID: "run-1", Namespace: "default", Status: status, PlanSHA: "sha-1",
+		}))
+	}
+	// The first observation of a run only seeds the baseline; the second one is a real transition.
+	observe("RUNNING")
+	observe("WAITING_HUMAN")
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(delivered) == 1
+	}, 10*time.Second, 20*time.Millisecond, "the live subscription must receive the first transition")
+
+	require.NoError(t, srv.StopPublic(ctx))
+	assert.Equal(t, 1, disp.ActiveSubscriptions(),
+		"StopPublic must not drain the webhook dispatcher: that is the stage-3 step")
+
+	observe("SUCCEEDED")
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(delivered) == 2 && delivered[1] == "SUCCEEDED"
+	}, 10*time.Second, 20*time.Millisecond, "delivery must keep working between StopPublic and stage 3")
+
+	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, disp.Shutdown(shutCtx), "the stage-3 drain must report its own result")
+	assert.Zero(t, disp.ActiveSubscriptions(), "the stage-3 drain must empty the soft-state table")
+}
+
+func boundPort(t *testing.T, addr string) int {
+	t.Helper()
+	_, port, err := net.SplitHostPort(addr)
+	require.NoError(t, err, "address %q", addr)
+	value, err := strconv.Atoi(port)
+	require.NoError(t, err, "address %q", addr)
+	return value
 }
