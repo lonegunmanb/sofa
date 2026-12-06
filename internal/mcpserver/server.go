@@ -44,6 +44,17 @@ type Config struct {
 	// Events supplies the SEP-3415 ingestor. A nil value builds an isolated in-process ingestor so
 	// the MCP surface is always functional, even in single-node and unit-test wiring.
 	Events *EventIngestor
+	// Webhooks supplies a pre-built SEP-3415 webhook dispatcher. A nil value builds one over Events
+	// using the policy fields below.
+	Webhooks *MCPWebhookDispatcher
+	// DevMode allows plaintext callback URLs and loopback callback targets.
+	DevMode bool
+	// AllowInsecureWebhooks opts a non-dev server into plaintext callback URLs. Loopback stays
+	// blocked outside DevMode regardless of this flag.
+	AllowInsecureWebhooks bool
+	// BlockedLocalPorts is evaluated at dial time and reports control-plane ports that a loopback
+	// callback must never reach (Dapr sidecar gRPC/HTTP). It may be nil.
+	BlockedLocalPorts func() []int
 }
 
 // Handler serves the MCP Streamable HTTP endpoint mounted at /mcp.
@@ -61,7 +72,8 @@ type Handler struct {
 	httpHandler    *mcp.StreamableHTTPHandler
 	sessionTimeout time.Duration
 
-	events *EventIngestor
+	events   *EventIngestor
+	webhooks *MCPWebhookDispatcher
 
 	mu       sync.Mutex
 	closed   bool
@@ -105,10 +117,20 @@ func New(cfg Config) (*Handler, error) {
 	if events == nil {
 		events = NewEventIngestor(EventIngestorOptions{})
 	}
+	webhooks := cfg.Webhooks
+	if webhooks == nil {
+		webhooks = NewMCPWebhookDispatcher(MCPWebhookDispatcherOptions{
+			Ingestor:              events,
+			DevMode:               cfg.DevMode,
+			AllowInsecureWebhooks: cfg.AllowInsecureWebhooks,
+			BlockedLocalPorts:     cfg.BlockedLocalPorts,
+		})
+	}
 	h := &Handler{
 		svc:            cfg.Service,
 		blobs:          cfg.BlobStore,
 		events:         events,
+		webhooks:       webhooks,
 		sessionTimeout: timeout,
 		sessions:       make(map[string]*sessionRecord),
 		streams:        make(map[eventStreamKey]*eventStream),
@@ -144,6 +166,15 @@ func New(cfg Config) (*Handler, error) {
 	)
 	go h.reapIdleSessions()
 	return h, nil
+}
+
+// Webhooks exposes the SEP-3415 webhook dispatcher so the CLI can drain it in the Stage 3 shutdown
+// step. Handler.Close intentionally leaves it running for that step (FR-017).
+func (h *Handler) Webhooks() *MCPWebhookDispatcher {
+	if h == nil {
+		return nil
+	}
+	return h.webhooks
 }
 
 // reapIdleSessions drops registry entries for sessions the transport closed on idle timeout. The
@@ -378,6 +409,10 @@ func (h *Handler) Close() error {
 		return nil
 	}
 	h.closed = true
+	// Public admission, live MCP sessions and event streams end here, but SEP-3415 webhook delivery
+	// deliberately survives: the ordered CLI shutdown drains it in stage 3, after the public API and
+	// before the Dapr sidecar goes away (FR-017). Draining it here would move the real drain into
+	// stage 1 and leave stage 3 reporting a short-circuit instead of the actual result.
 	sessions := h.sessions
 	h.sessions = nil
 	streams := h.streams

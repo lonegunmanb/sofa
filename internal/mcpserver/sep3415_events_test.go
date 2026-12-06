@@ -325,7 +325,7 @@ func TestSEP3415_PollStreamUmbrellaEventAndStopPublicDrain(t *testing.T) {
 		for _, raw := range events {
 			desc := raw.(map[string]any)
 			names = append(names, desc["name"].(string))
-			assert.Equal(t, []any{"poll", "push"}, desc["delivery"])
+			assert.Equal(t, []any{"poll", "push", "webhook"}, desc["delivery"])
 			assert.NotContains(t, desc, "x-mcp-header")
 			assert.NotNil(t, desc["inputSchema"])
 		}

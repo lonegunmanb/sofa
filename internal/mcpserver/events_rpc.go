@@ -52,7 +52,7 @@ type eventDescriptor struct {
 
 // eventsCatalog is the frozen 6+1 catalogue from the Stage 8 design.
 func eventsCatalog() []eventDescriptor {
-	push := []string{"poll", "push"}
+	push := []string{"poll", "push", "webhook"}
 	filter := func(properties map[string]any) map[string]any {
 		return map[string]any{
 			"type":                 "object",
@@ -148,17 +148,23 @@ type eventsRPCRequest struct {
 }
 
 type eventsRPCParams struct {
-	Name        string         `json:"name"`
-	Arguments   map[string]any `json:"arguments"`
-	Cursor      *string        `json:"cursor"`
-	MaxAgeMs    int64          `json:"maxAgeMs"`
-	MaxEvents   int            `json:"maxEvents"`
-	HeartbeatMs int            `json:"heartbeatMs"`
+	Name        string                 `json:"name"`
+	Arguments   map[string]any         `json:"arguments"`
+	Cursor      *string                `json:"cursor"`
+	MaxAgeMs    int64                  `json:"maxAgeMs"`
+	MaxEvents   int                    `json:"maxEvents"`
+	HeartbeatMs int                    `json:"heartbeatMs"`
+	Delivery    *webhookDeliveryParams `json:"delivery"`
+	// TTLMs stays raw so events/subscribe can tell an omitted ttlMs (15m default) from an explicit
+	// ttlMs: null (30m grant).
+	TTLMs json.RawMessage `json:"ttlMs"`
 }
 
 type eventsRPCError struct {
 	Code    int    `json:"code"`
 	Message string `json:"message"`
+	// Data carries the -32027 reason enumeration. No other error populates it.
+	Data map[string]any `json:"data,omitempty"`
 }
 
 var (
@@ -278,6 +284,12 @@ func (h *Handler) handleEventsRequest(w http.ResponseWriter, r *http.Request) bo
 		return true
 	case "events/stream":
 		h.serveEventsStream(w, r, req, params)
+		return true
+	case "events/subscribe":
+		h.serveEventsSubscribe(w, r, req, params)
+		return true
+	case "events/unsubscribe":
+		h.serveEventsUnsubscribe(w, r, req, params)
 		return true
 	default:
 		writeEventsRPCError(w, http.StatusOK, req.ID, methodNotFoundCode,

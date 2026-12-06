@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -96,6 +97,13 @@ type Config struct {
 	// MCPJournal is the SEP-3415 event ledger. Nil falls back to the in-process memory ledger so a
 	// single-node server still serves events/list, events/poll and events/stream.
 	MCPJournal mcpjournal.JournalClient
+	// MCPAllowInsecureWebhooks opts a non-dev server into plaintext SEP-3415 webhook callbacks.
+	// Loopback targets stay blocked outside DevMode regardless of this flag.
+	MCPAllowInsecureWebhooks bool
+	// MCPBlockedLocalPorts reports additional control-plane ports a dev-mode loopback webhook must
+	// never reach (the Dapr sidecar gRPC and HTTP ports). It is evaluated at dial time because the
+	// sidecar ports only exist after the manager starts.
+	MCPBlockedLocalPorts func() []int
 }
 
 // Server manages physically isolated public REST/WebSocket and internal Dapr callback listeners.
@@ -109,11 +117,14 @@ type Server struct {
 
 	// mcp serves the Streamable HTTP MCP endpoint. It is nil when no Actor backend is configured,
 	// which makes `/mcp` a plain 503 rather than a half-working endpoint.
-	mcp           *mcpserver.Handler
-	mcpEvents     *mcpserver.EventIngestor
-	stopCapacity  func()
-	internalSvc   common.Service
-	appTokenValue atomic.Value
+	mcp          *mcpserver.Handler
+	mcpEvents    *mcpserver.EventIngestor
+	stopCapacity func()
+	// blockedWebhookPorts is the live loopback port policy handed to the webhook dialer. It is kept
+	// here so BlockedWebhookLocalPorts can report the exact policy the dialer enforces.
+	blockedWebhookPorts func() []int
+	internalSvc         common.Service
+	appTokenValue       atomic.Value
 
 	// mcpQuotaMu serializes the fuse check *and* the slot reservation so two concurrent MCP tool
 	// calls cannot both slip under the same active-run limit.
@@ -194,11 +205,15 @@ func New(cfg Config) (*Server, error) {
 		// stream — reads the same journal-backed mirror.
 		s.mcpEvents = mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{Journal: cfg.MCPJournal})
 		s.stopCapacity = s.mcpEvents.StartCapacitySampler(context.Background(), cfg.Workers)
+		s.blockedWebhookPorts = s.mcpBlockedLocalPorts(cfg)
 		mcpHandler, mcpErr := mcpserver.New(mcpserver.Config{
-			Service:        s,
-			BlobStore:      cfg.BlobStore,
-			SessionTimeout: cfg.MCPSessionTimeout,
-			Events:         s.mcpEvents,
+			Service:               s,
+			BlobStore:             cfg.BlobStore,
+			SessionTimeout:        cfg.MCPSessionTimeout,
+			Events:                s.mcpEvents,
+			DevMode:               cfg.DevMode,
+			AllowInsecureWebhooks: cfg.MCPAllowInsecureWebhooks,
+			BlockedLocalPorts:     s.blockedWebhookPorts,
 		})
 		if mcpErr != nil {
 			return nil, fmt.Errorf("server: build mcp endpoint: %w", mcpErr)
@@ -341,6 +356,85 @@ func (s *Server) closeMCP() {
 // server was built without an Actor backend.
 func (s *Server) MCPEventIngestor() *mcpserver.EventIngestor {
 	return s.mcpEvents
+}
+
+// MCPWebhookDispatcher exposes the SEP-3415 webhook dispatcher so the CLI can drain it in the
+// Stage 3 shutdown step. It is nil when the endpoint is disabled.
+func (s *Server) MCPWebhookDispatcher() *mcpserver.MCPWebhookDispatcher {
+	if s.mcp == nil {
+		return nil
+	}
+	return s.mcp.Webhooks()
+}
+
+// mcpBlockedLocalPorts composes the live port policy handed to the webhook dialer. The public and
+// internal listener ports are read from the bound listeners at dial time, because the dev CLI binds
+// both on port 0: only the resolved address in s.publicAddr/s.internalAddr names the real
+// control-plane port (FR-014). The configured addresses are still included for the window before the
+// listeners bind, and the CLI supplies the Dapr sidecar ports through MCPBlockedLocalPorts.
+func (s *Server) mcpBlockedLocalPorts(cfg Config) func() []int {
+	extra := cfg.MCPBlockedLocalPorts
+	return func() []int {
+		s.mu.Lock()
+		bound := []string{s.publicAddr, s.internalAddr}
+		s.mu.Unlock()
+		ports := make([]int, 0, 4)
+		for _, addr := range bound {
+			ports = append(ports, listenerPort(addr))
+		}
+		for _, addr := range []string{cfg.PublicAddr, cfg.InternalAddr} {
+			ports = append(ports, listenerPort(addr))
+		}
+		if extra != nil {
+			ports = append(ports, extra()...)
+		}
+		return dedupeListenerPorts(ports)
+	}
+}
+
+// BlockedWebhookLocalPorts reports the loopback control-plane ports the SEP-3415 webhook dialer
+// refuses. It evaluates the same live policy the dialer uses, so callers (and tests) observe the
+// bound listener ports rather than the configured ones.
+func (s *Server) BlockedWebhookLocalPorts() []int {
+	if s.blockedWebhookPorts == nil {
+		return nil
+	}
+	return s.blockedWebhookPorts()
+}
+
+// listenerPort extracts the port from a "host:port" listener address, returning 0 when the address
+// is empty or unbounded (port 0), which is never a real control-plane port.
+func listenerPort(addr string) int {
+	trimmed := strings.TrimSpace(addr)
+	if trimmed == "" {
+		return 0
+	}
+	_, port, err := net.SplitHostPort(trimmed)
+	if err != nil {
+		return 0
+	}
+	value, err := strconv.Atoi(port)
+	if err != nil || value <= 0 {
+		return 0
+	}
+	return value
+}
+
+// dedupeListenerPorts drops zero and repeated ports while preserving order.
+func dedupeListenerPorts(ports []int) []int {
+	seen := make(map[int]struct{}, len(ports))
+	out := make([]int, 0, len(ports))
+	for _, port := range ports {
+		if port <= 0 {
+			continue
+		}
+		if _, ok := seen[port]; ok {
+			continue
+		}
+		seen[port] = struct{}{}
+		out = append(out, port)
+	}
+	return out
 }
 
 // MCPHandler exposes the MCP endpoint handler for observability and tests. It is nil when the
