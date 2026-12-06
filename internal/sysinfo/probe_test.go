@@ -885,3 +885,210 @@ func TestPinnedHostRootsPreservesCallerContext(t *testing.T) {
 		t.Fatalf("pinning dropped parent cancellation: %v", err)
 	}
 }
+
+// ipReaderFake is a HostReader that also implements the optional IPReader, recording how often
+// the probe consulted it.
+type ipReaderFake struct {
+	fakeReader
+	ip    string
+	ipErr error
+	calls int
+}
+
+func (f *ipReaderFake) IPAddress() (string, error) {
+	f.calls++
+	return f.ip, f.ipErr
+}
+
+func newIPReaderFake(ip string) *ipReaderFake {
+	return &ipReaderFake{
+		fakeReader: fakeReader{numCPU: 4, hostname: "node-ip", totalMem: 1 << 30, cpuModel: "Fake CPU"},
+		ip:         ip,
+	}
+}
+
+func TestProbe_AdvertiseIPOverridesAutoDetection(t *testing.T) {
+	t.Parallel()
+
+	for _, advertise := range []string{"10.20.30.40", "fd00::1"} {
+		reader := newIPReaderFake("192.0.2.7")
+		info, err := Probe(context.Background(), ProbeOptions{Reader: reader, AdvertiseIP: advertise})
+		if err != nil {
+			t.Fatalf("Probe(%q): %v", advertise, err)
+		}
+		if got := info.Attributes["ip"]; got != advertise {
+			t.Fatalf("ip = %q, want the advertised %q", got, advertise)
+		}
+		if reader.calls != 0 {
+			t.Fatalf("IPAddress() called %d times, want 0 when an explicit IP is configured", reader.calls)
+		}
+		for _, warning := range info.Warnings {
+			if strings.HasPrefix(warning, "ip:") {
+				t.Fatalf("unexpected ip warning with a valid advertised IP: %q", warning)
+			}
+		}
+	}
+}
+
+func TestProbe_InvalidAdvertiseIPWarnsAndOmitsIP(t *testing.T) {
+	t.Parallel()
+
+	reader := newIPReaderFake("192.0.2.7")
+	info, err := Probe(context.Background(), ProbeOptions{Reader: reader, AdvertiseIP: "not-an-ip"})
+	if err != nil {
+		t.Fatalf("Probe must tolerate an invalid advertised IP, got %v", err)
+	}
+	if got, ok := info.Attributes["ip"]; ok {
+		t.Fatalf("ip must be omitted for an invalid advertised IP, got %q", got)
+	}
+	if reader.calls != 0 {
+		t.Fatalf("IPAddress() called %d times, want 0 for an explicit (even invalid) IP", reader.calls)
+	}
+	found := false
+	for _, warning := range info.Warnings {
+		if strings.HasPrefix(warning, "ip:") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("warnings %#v must contain an ip: entry", info.Warnings)
+	}
+}
+
+func TestProbe_UsesIPReaderWhenAdvertiseIPUnset(t *testing.T) {
+	t.Parallel()
+
+	t.Run("detected", func(t *testing.T) {
+		t.Parallel()
+		reader := newIPReaderFake("192.0.2.7")
+		info, err := Probe(context.Background(), ProbeOptions{Reader: reader})
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if got := info.Attributes["ip"]; got != "192.0.2.7" {
+			t.Fatalf("ip = %q, want %q", got, "192.0.2.7")
+		}
+		if reader.calls != 1 {
+			t.Fatalf("IPAddress() called %d times, want 1", reader.calls)
+		}
+	})
+
+	t.Run("reader error warns", func(t *testing.T) {
+		t.Parallel()
+		reader := newIPReaderFake("")
+		reader.ipErr = errors.New("no non-loopback host IP found")
+		info, err := Probe(context.Background(), ProbeOptions{Reader: reader})
+		if err != nil {
+			t.Fatalf("Probe must tolerate a detection failure, got %v", err)
+		}
+		if _, ok := info.Attributes["ip"]; ok {
+			t.Fatal("ip must be omitted when detection fails")
+		}
+		var match string
+		for _, warning := range info.Warnings {
+			if strings.HasPrefix(warning, "ip:") {
+				match = warning
+			}
+		}
+		if match == "" {
+			t.Fatalf("warnings %#v must contain an ip: entry", info.Warnings)
+		}
+		if !strings.Contains(match, "no non-loopback host IP found") {
+			t.Fatalf("warning %q must carry the reader failure", match)
+		}
+	})
+
+	t.Run("blank result omits key", func(t *testing.T) {
+		t.Parallel()
+		reader := newIPReaderFake("   ")
+		info, err := Probe(context.Background(), ProbeOptions{Reader: reader})
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if _, ok := info.Attributes["ip"]; ok {
+			t.Fatal("a blank detected IP must omit the key")
+		}
+		for _, warning := range info.Warnings {
+			if strings.HasPrefix(warning, "ip:") {
+				t.Fatalf("a blank detection is not an error, got warning %q", warning)
+			}
+		}
+	})
+
+	t.Run("mapped ipv4 is canonicalized", func(t *testing.T) {
+		t.Parallel()
+		reader := newIPReaderFake("::ffff:10.0.0.7")
+		info, err := Probe(context.Background(), ProbeOptions{Reader: reader})
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if got := info.Attributes["ip"]; got != "10.0.0.7" {
+			t.Fatalf("ip = %q, want the unmapped %q", got, "10.0.0.7")
+		}
+		for _, warning := range info.Warnings {
+			if strings.HasPrefix(warning, "ip:") {
+				t.Fatalf("a mapped IPv4 is valid, got warning %q", warning)
+			}
+		}
+	})
+
+	t.Run("invalid reader output warns and omits key", func(t *testing.T) {
+		t.Parallel()
+		reader := newIPReaderFake("not-an-ip")
+		info, err := Probe(context.Background(), ProbeOptions{Reader: reader})
+		if err != nil {
+			t.Fatalf("Probe must tolerate an invalid detected IP, got %v", err)
+		}
+		if got, ok := info.Attributes["ip"]; ok {
+			t.Fatalf("ip must be omitted for invalid reader output, got %q", got)
+		}
+		found := false
+		for _, warning := range info.Warnings {
+			if strings.HasPrefix(warning, "ip:") {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("warnings %#v must contain an ip: entry for invalid reader output", info.Warnings)
+		}
+	})
+}
+
+func TestProbe_NoIPAttributeWithoutIPReader(t *testing.T) {
+	t.Parallel()
+
+	// Injected fakes must never trigger real host detection.
+	info, err := Probe(context.Background(), ProbeOptions{Reader: &fakeReader{
+		numCPU:   4,
+		hostname: "node-plain",
+		totalMem: 1 << 30,
+		cpuModel: "Fake CPU",
+	}})
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if got, ok := info.Attributes["ip"]; ok {
+		t.Fatalf("ip must be omitted for a plain HostReader, got %q", got)
+	}
+	for _, warning := range info.Warnings {
+		if strings.HasPrefix(warning, "ip:") {
+			t.Fatalf("a plain HostReader must not produce an ip warning, got %q", warning)
+		}
+	}
+}
+
+func TestProbe_BlankAdvertiseIPFallsBackToReader(t *testing.T) {
+	t.Parallel()
+
+	reader := newIPReaderFake("192.0.2.9")
+	info, err := Probe(context.Background(), ProbeOptions{Reader: reader, AdvertiseIP: "   "})
+	if err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+	if got := info.Attributes["ip"]; got != "192.0.2.9" {
+		t.Fatalf("ip = %q, want the detected %q", got, "192.0.2.9")
+	}
+	if reader.calls != 1 {
+		t.Fatalf("IPAddress() called %d times, want 1", reader.calls)
+	}
+}

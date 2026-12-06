@@ -22,8 +22,11 @@ const loading = ref(true)
 const funnelCollapsed = ref(false)
 
 const inFlight = ref(false)
+const copiedIPWorkerId = ref('')
 let disposed = false
 let timer: number | undefined
+let copyResetTimer: number | undefined
+let copyRequestSeq = 0
 
 /** `hover: hover` distinguishes a precise pointer from a touch surface without probing events. */
 const isHoverDevice = ref(
@@ -92,6 +95,10 @@ onUnmounted(() => {
     window.clearInterval(timer)
     timer = undefined
   }
+  if (copyResetTimer !== undefined) {
+    window.clearTimeout(copyResetTimer)
+    copyResetTimer = undefined
+  }
   document.removeEventListener('visibilitychange', onVisibilityChange)
 })
 
@@ -102,6 +109,50 @@ watch(includeDead, () => {
 
 function stringAttr(worker: WorkerView, key: string): string {
   return worker.attributes?.[key] ?? ''
+}
+
+function workerHostname(worker: WorkerView): string {
+  return stringAttr(worker, 'hostname').trim()
+}
+
+function workerIP(worker: WorkerView): string {
+  return stringAttr(worker, 'ip').trim()
+}
+
+/** Copying is a convenience: an insecure context or unsupported browser must stay silent. */
+async function copyWorkerIP(worker: WorkerView): Promise<void> {
+  const ip = workerIP(worker)
+  const writeText = navigator.clipboard?.writeText
+  if (!ip || typeof writeText !== 'function') {
+    return
+  }
+  // C5: the previous reset is cancelled before the new write starts, so a slow or
+  // rejected second copy can never let the stale deadline revert the label.
+  if (copyResetTimer !== undefined) {
+    window.clearTimeout(copyResetTimer)
+    copyResetTimer = undefined
+  }
+  // Overlapping writes: only the newest request may publish. A superseded write can
+  // settle at any time and would otherwise overwrite the single timer handle, leaving
+  // an orphan reset that reverts the label early and outlives unmount.
+  const request = ++copyRequestSeq
+  try {
+    await writeText.call(navigator.clipboard, ip)
+  } catch {
+    return
+  }
+  // A copy that settles after unmount must not touch disposed state or schedule a
+  // timer the cleanup already ran past; a superseded copy must stay inert as well.
+  // Only the newest request reaches this point, and every new request clears the
+  // handle before its write starts, so at most one reset is ever live.
+  if (disposed || request !== copyRequestSeq) {
+    return
+  }
+  copiedIPWorkerId.value = worker.process_id
+  copyResetTimer = window.setTimeout(() => {
+    copiedIPWorkerId.value = ''
+    copyResetTimer = undefined
+  }, 1500)
 }
 
 function runtimeTokens(worker: WorkerView): string[] {
@@ -159,6 +210,7 @@ const visibleWorkers = computed(() => {
       stringAttr(worker, 'os'),
       stringAttr(worker, 'arch'),
       stringAttr(worker, 'hostname'),
+      stringAttr(worker, 'ip'),
       stringAttr(worker, 'runtime'),
       ...metaPills(worker).map((pill) => `${pill.key} ${pill.value}`)
     ]
@@ -378,7 +430,7 @@ function formatDeviceMemory(bytes: number | undefined): string {
             v-model="keyword"
             data-testid="keyword-filter"
             type="search"
-            placeholder="hostname, runtime, pool…"
+            placeholder="hostname, ip, runtime, pool…"
           />
         </label>
         <label class="control">
@@ -464,9 +516,25 @@ function formatDeviceMemory(bytes: number | undefined): string {
         :data-testid="`worker-card-${worker.process_id}`"
       >
         <header class="worker-head">
-          <div>
+          <div class="worker-head-main">
             <div class="mono worker-id">{{ worker.process_id }}</div>
             <div class="muted worker-app">{{ worker.app_id || '—' }}</div>
+            <div v-if="workerHostname(worker) || workerIP(worker)" class="worker-host-meta" data-testid="worker-host-meta">
+              <span v-if="workerHostname(worker)" class="mono worker-hostname" data-testid="worker-hostname">{{
+                workerHostname(worker)
+              }}</span>
+              <span v-if="workerHostname(worker) && workerIP(worker)" class="worker-host-sep">·</span>
+              <button
+                v-if="workerIP(worker)"
+                type="button"
+                class="mono worker-ip-copy link"
+                data-testid="worker-ip"
+                :title="`Copy IP ${workerIP(worker)}`"
+                @click="copyWorkerIP(worker)"
+              >
+                {{ copiedIPWorkerId === worker.process_id ? 'Copied' : workerIP(worker) }}
+              </button>
+            </div>
           </div>
           <span class="status" :class="`status-${worker.status.toLowerCase()}`">{{ worker.status }}</span>
         </header>
@@ -785,6 +853,38 @@ function formatDeviceMemory(bytes: number | undefined): string {
   align-items: flex-start;
   justify-content: space-between;
   gap: 8px;
+}
+
+.worker-head-main {
+  min-width: 0;
+}
+
+.worker-host-meta {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  font-size: 11px;
+  min-width: 0;
+}
+
+.worker-hostname {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.worker-host-sep {
+  color: var(--text-2);
+  font-size: 11px;
+}
+
+.worker-ip-copy {
+  background: none;
+  border: 0;
+  padding: 0;
+  font-size: 11px;
+  cursor: pointer;
+  white-space: nowrap;
 }
 
 .worker-id {

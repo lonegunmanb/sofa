@@ -324,7 +324,7 @@ func sanitizedAttributes(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for key, value := range in {
 		switch key {
-		case "os", "arch", "hostname", "runtime":
+		case "os", "arch", "hostname", "ip", "runtime":
 			out[key] = value
 		default:
 			if strings.HasPrefix(key, "meta.") {

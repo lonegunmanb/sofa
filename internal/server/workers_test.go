@@ -56,6 +56,7 @@ func workersFixture() *registry.ListProcessesResp {
 					"os":                    "linux",
 					"arch":                  "amd64",
 					"hostname":              "gpu-1-host",
+					"ip":                    "10.0.0.11",
 					"runtime":               "docker,podman",
 					"cpu.cores":             "8",
 					"memory.total":          "34359738368",
@@ -253,9 +254,10 @@ func TestListWorkersSnapshot(t *testing.T) {
 	require.Equal(t, "ecc error", unhealthy.HealthDesc)
 	require.Empty(t, unhealthy.LeasedByKey)
 
-	// attributes allow-list: runtime + meta.* survive, credentials and unrelated keys do not.
+	// attributes allow-list: ip + runtime + meta.* survive, credentials and unrelated keys do not.
 	require.Equal(t, "docker,podman", gpu.Attributes["runtime"])
 	require.Equal(t, "gpu-ci", gpu.Attributes["meta.pool"])
+	require.Equal(t, "10.0.0.11", gpu.Attributes["ip"])
 	for _, forbidden := range []string{"env.SECRET_TOKEN", "AWS_SECRET_ACCESS_KEY", "cpu.cores", "memory.total"} {
 		require.NotContains(t, gpu.Attributes, forbidden)
 	}

@@ -50,6 +50,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 		ignoredGPUIDs  []string
 		disableGPU     bool
 		allowHost      bool
+		advertiseIP    string
 		bf             blobStoreFlags
 	)
 
@@ -61,6 +62,13 @@ func newWorkerCommand(opts Options) *cobra.Command {
 			ctx := command.Context()
 			lookup := lookupEnvFunc(opts)
 
+			// An operator-supplied IP must fail as a usage error before any Dapr, blob store,
+			// or state-dir work; only auto-detection is allowed to degrade to a warning.
+			resolvedAdvertiseIP, advErr := ResolveWorkerAdvertiseIP(advertiseIP, lookup)
+			if advErr != nil {
+				return &usageError{err: advErr}
+			}
+
 			capacityFlags := hostCapacityFlags{
 				MemoryReserve:    memoryReserve,
 				CPUReserve:       cpuReserve,
@@ -68,6 +76,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				IgnoredGPUIDs:    ignoredGPUIDs,
 				DisableGPU:       disableGPU,
 				AllowHostSandbox: allowHost,
+				AdvertiseIP:      resolvedAdvertiseIP,
 				Reader:           opts.HostReader,
 			}
 			// A standalone worker hard-fails on a missing NVIDIA CDI spec: a GPU worker that
@@ -298,8 +307,37 @@ func newWorkerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringSliceVar(&ignoredGPUIDs, "ignored-gpu-ids", nil, "GPU device UUIDs to skip, comma-separated or repeated (case-insensitive)")
 	cmd.Flags().BoolVar(&disableGPU, "disable-gpu", false, "run as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
 	cmd.Flags().BoolVar(&allowHost, "allow-host-sandbox", false, `accept "sandbox { runtime = \"host\" }" work on this machine (advertised as "host" in the runtime capability; the control plane must also allow it)`)
+	cmd.Flags().StringVar(&advertiseIP, "advertise-ip", "", "IP address advertised to the control plane and UI (overrides auto-detection; env SOFA_WORKER_ADVERTISE_IP)")
 	bindBlobStoreFlags(cmd, &bf)
 	return cmd
+}
+
+// EnvWorkerAdvertiseIP is the environment twin of --advertise-ip.
+const EnvWorkerAdvertiseIP = "SOFA_WORKER_ADVERTISE_IP"
+
+// ResolveWorkerAdvertiseIP applies the documented precedence: an explicit flag beats the
+// environment, which beats auto-detection. Only an operator-supplied value is validated here;
+// auto-detection failures stay non-fatal warnings inside sysinfo.Probe.
+func ResolveWorkerAdvertiseIP(flagValue string, lookup func(string) (string, bool)) (string, error) {
+	if flag := strings.TrimSpace(flagValue); flag != "" {
+		normalized, err := sysinfo.NormalizeAdvertiseIP(flag)
+		if err != nil {
+			return "", fmt.Errorf("invalid --advertise-ip %q: %w", flag, err)
+		}
+		return normalized, nil
+	}
+	if lookup == nil {
+		return "", nil
+	}
+	raw, ok := lookup(EnvWorkerAdvertiseIP)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	normalized, err := sysinfo.NormalizeAdvertiseIP(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s %q: %w", EnvWorkerAdvertiseIP, strings.TrimSpace(raw), err)
+	}
+	return normalized, nil
 }
 
 // resolveWorkerBlobFlags decides whether `sofa worker` builds a single global blob store.
@@ -373,7 +411,9 @@ type hostCapacityFlags struct {
 	CDIDegrade bool
 	// CDISearchDirs overrides the CDI spec lookup directories. Empty uses hostCDISearchDirs.
 	CDISearchDirs []string
-	Reader        sysinfo.HostReader
+	// AdvertiseIP is the already-validated operator IP override. Empty means auto-detect.
+	AdvertiseIP string
+	Reader      sysinfo.HostReader
 	// GPUProbe overrides the zero-CGo GPU probe. Nil falls back to hostGPUProbe.
 	GPUProbe func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error)
 }
@@ -420,6 +460,7 @@ func resolveHostCapacity(ctx context.Context, flags hostCapacityFlags) (resolved
 		Reader:           flags.Reader,
 		Meta:             meta,
 		AllowHostSandbox: flags.AllowHostSandbox,
+		AdvertiseIP:      flags.AdvertiseIP,
 	})
 	devices, gpuErr := probeHostDevices(ctx, flags)
 	resolved := resolvedHostCapacity{Attributes: info.Attributes, Devices: devices}

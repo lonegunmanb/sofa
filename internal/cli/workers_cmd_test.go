@@ -25,6 +25,7 @@ const workersCLIFixture = `{
         "os": "linux",
         "arch": "amd64",
         "hostname": "cpu-1-host",
+        "ip": "10.0.0.11",
         "runtime": "docker,podman",
         "meta.pool": "cpu-ci"
       },
@@ -152,11 +153,12 @@ func TestWorkersListTable(t *testing.T) {
 
 	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
 	require.GreaterOrEqual(t, len(lines), 3)
-	assert.Equal(t, "PROCESS_ID HOST/OS STATUS CPU (USED/ALLOC) MEMORY (USED/ALLOC) GPUS (USED/HEALTHY/TOTAL) NOTES", compactFields(lines[0]))
+	assert.Equal(t, "PROCESS_ID HOST/OS IP STATUS CPU (USED/ALLOC) MEMORY (USED/ALLOC) GPUS (USED/HEALTHY/TOTAL) NOTES", compactFields(lines[0]))
 
 	cpuRow := compactFields(lines[1])
 	assert.Contains(t, cpuRow, "cpu-1")
 	assert.Contains(t, cpuRow, "cpu-1-host/linux")
+	assert.Contains(t, cpuRow, "10.0.0.11")
 	assert.Contains(t, cpuRow, "HEALTHY")
 	assert.Contains(t, cpuRow, "3.5 / 16.0")
 	assert.Contains(t, cpuRow, "3.0 / 16.0")
@@ -166,6 +168,8 @@ func TestWorkersListTable(t *testing.T) {
 	gpuRow := compactFields(lines[2])
 	assert.Contains(t, gpuRow, "gpu-1")
 	assert.Contains(t, gpuRow, "gpu-1-host/linux")
+	// gpu-1 advertises no IP, so the column renders a dash between HOST/OS and STATUS.
+	assert.Contains(t, gpuRow, "gpu-1-host/linux - SUSPECT")
 	assert.Contains(t, gpuRow, "SUSPECT")
 	assert.Contains(t, gpuRow, "0.5 / 8.0")
 	assert.Contains(t, gpuRow, "8.0 / 32.0")
@@ -222,4 +226,23 @@ func TestWorkersListUnauthorized(t *testing.T) {
 	assert.Empty(t, stdout)
 	assert.Contains(t, stderr, "401")
 	assert.Contains(t, stderr, "unauthorized")
+}
+
+func TestWorkersListIPColumnMissingShowsDash(t *testing.T) {
+	ts, _ := newWorkersCLIServer(t, http.StatusOK, workersCLIFixture)
+
+	code, stdout, stderr := runWorkersCLI(t, ts.URL)
+	require.Equal(t, cli.ExitSuccess, code, stderr)
+
+	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
+	require.GreaterOrEqual(t, len(lines), 3)
+
+	gpuFields := strings.Fields(compactFields(lines[2]))
+	require.GreaterOrEqual(t, len(gpuFields), 3)
+	assert.Equal(t, "gpu-1-host/linux", gpuFields[1])
+	assert.Equal(t, "-", gpuFields[2], "a worker without an ip attribute renders a dash")
+
+	cpuFields := strings.Fields(compactFields(lines[1]))
+	require.GreaterOrEqual(t, len(cpuFields), 3)
+	assert.Equal(t, "10.0.0.11", cpuFields[2])
 }

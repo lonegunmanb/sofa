@@ -163,11 +163,12 @@ func listWorkers(command *cobra.Command, opts Options, cf clientFlags, includeDe
 
 func writeWorkersTable(w io.Writer, resp workersListResponse) error {
 	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "PROCESS_ID\tHOST/OS\tSTATUS\tCPU (USED/ALLOC)\tMEMORY (USED/ALLOC)\tGPUS (USED/HEALTHY/TOTAL)\tNOTES")
+	_, _ = fmt.Fprintln(tw, "PROCESS_ID\tHOST/OS\tIP\tSTATUS\tCPU (USED/ALLOC)\tMEMORY (USED/ALLOC)\tGPUS (USED/HEALTHY/TOTAL)\tNOTES")
 	for _, worker := range resp.Workers {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s / %s\t%s / %s\t%s\t%s\n",
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s / %s\t%s / %s\t%s\t%s\n",
 			worker.ProcessID,
 			workerHostOS(worker),
+			workerIP(worker),
 			worker.Status,
 			formatWorkerCPU(worker.Resources.UsedMilliCPU),
 			formatWorkerCPU(worker.Resources.AllocatableMilliCPU),
@@ -217,6 +218,14 @@ func workerHostOS(worker workerListEntry) string {
 		osName = "-"
 	}
 	return host + "/" + osName
+}
+
+// workerIP renders the advertised host IP, or a dash when the worker has none.
+func workerIP(worker workerListEntry) string {
+	if ip := strings.TrimSpace(worker.Attributes["ip"]); ip != "" {
+		return ip
+	}
+	return "-"
 }
 
 func formatWorkerCPU(milliCPU int64) string {

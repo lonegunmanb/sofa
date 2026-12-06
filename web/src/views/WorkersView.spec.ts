@@ -17,6 +17,7 @@ function workersFixture() {
           os: 'linux',
           arch: 'amd64',
           hostname: 'cpu-1-host',
+          ip: '10.0.0.11',
           runtime: 'docker,podman',
           'meta.pool': 'cpu-ci'
         },
@@ -546,5 +547,387 @@ describe('WorkersView.vue — visibility-aware polling', () => {
     await settle()
     await vi.advanceTimersByTimeAsync(5000)
     expect(fetchMock).toHaveBeenCalledTimes(2)
+  })
+})
+
+function hostMetaFixture(hostname?: string, ip?: string, workerIndex = 0) {
+  const body = workersFixture()
+  const attrs = body.workers[workerIndex].attributes as Record<string, string>
+  delete attrs.hostname
+  delete attrs.ip
+  if (hostname !== undefined) {
+    attrs.hostname = hostname
+  }
+  if (ip !== undefined) {
+    attrs.ip = ip
+  }
+  return body
+}
+
+describe('WorkersView.vue — worker host identity', () => {
+  beforeEach(() => {
+    stubHoverCapability(true)
+    window.history.replaceState({}, '', '/')
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+    Reflect.deleteProperty(navigator, 'clipboard')
+  })
+
+  it('renders hostname and IP in the worker card header', async () => {
+    const { wrapper } = await mountView()
+    const meta = card(wrapper, 'cpu-1').get('[data-testid="worker-host-meta"]')
+
+    expect(meta.get('[data-testid="worker-hostname"]').text()).toBe('cpu-1-host')
+    const button = meta.get('[data-testid="worker-ip"]')
+    expect(button.text()).toBe('10.0.0.11')
+    expect(meta.text()).toContain('·')
+
+    // C5: the IP is an actionable control, not plain text.
+    expect(button.element.tagName).toBe('BUTTON')
+    expect(button.attributes('type')).toBe('button')
+    expect(button.attributes('title')).toBe('Copy IP 10.0.0.11')
+  })
+
+  it('titles the copy control with the address of its own worker', async () => {
+    const { wrapper } = await mountView(hostMetaFixture('solo-host', '192.168.7.42'))
+    const button = card(wrapper, 'cpu-1').get('[data-testid="worker-ip"]')
+
+    // Interpolated rather than a constant string shared by every card.
+    expect(button.attributes('title')).toBe('Copy IP 192.168.7.42')
+  })
+
+  it('omits the separator when only one identity value exists', async () => {
+    const hostnameOnly = await mountView(hostMetaFixture('solo-host', undefined))
+    const hostnameMeta = card(hostnameOnly.wrapper, 'cpu-1').get('[data-testid="worker-host-meta"]')
+    expect(hostnameMeta.text()).toContain('solo-host')
+    expect(hostnameMeta.text()).not.toContain('·')
+    expect(hostnameMeta.find('[data-testid="worker-ip"]').exists()).toBe(false)
+
+    const ipOnly = await mountView(hostMetaFixture(undefined, '10.9.9.9'))
+    const ipMeta = card(ipOnly.wrapper, 'cpu-1').get('[data-testid="worker-host-meta"]')
+    expect(ipMeta.get('[data-testid="worker-ip"]').text()).toBe('10.9.9.9')
+    expect(ipMeta.text()).not.toContain('·')
+    expect(ipMeta.find('[data-testid="worker-hostname"]').exists()).toBe(false)
+  })
+
+  it('omits worker-host-meta when both are missing', async () => {
+    const body = hostMetaFixture('cpu-1-host', '10.0.0.11')
+    delete (body.workers[1].attributes as Record<string, string>).hostname
+    const { wrapper } = await mountView(body)
+
+    expect(card(wrapper, 'gpu-1').find('[data-testid="worker-host-meta"]').exists()).toBe(false)
+    expect(card(wrapper, 'cpu-1').find('[data-testid="worker-host-meta"]').exists()).toBe(true)
+  })
+
+  it('filters workers by IP fragment', async () => {
+    const { wrapper } = await mountView()
+
+    const search = wrapper.get('[data-testid="keyword-filter"]')
+    // C5/US4: the placeholder advertises what the search actually matches.
+    expect(search.attributes('placeholder')).toBe('hostname, ip, runtime, pool…')
+
+    await search.setValue('0.0.1')
+    await settle()
+
+    expect(wrapper.find('[data-testid="worker-card-cpu-1"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="worker-card-gpu-1"]').exists()).toBe(false)
+  })
+
+  it('copies the IP and resets the label after 1.5s', async () => {
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    vi.useFakeTimers()
+
+    const { wrapper } = await mountView()
+    const button = card(wrapper, 'cpu-1').get('[data-testid="worker-ip"]')
+
+    await button.trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    expect(writeText).toHaveBeenCalledWith('10.0.0.11')
+    expect(button.text()).toBe('Copied')
+
+    vi.advanceTimersByTime(1500)
+    await nextTick()
+
+    expect(button.text()).toBe('10.0.0.11')
+  })
+
+  it('does nothing when the clipboard API is unavailable', async () => {
+    Reflect.deleteProperty(navigator, 'clipboard')
+    vi.useFakeTimers()
+
+    const { wrapper } = await mountView()
+    const button = card(wrapper, 'cpu-1').get('[data-testid="worker-ip"]')
+
+    await button.trigger('click')
+    await flushPromises()
+    await nextTick()
+
+    // The label stays the raw IP and no reset timer is scheduled (only the poll interval).
+    expect(button.text()).toBe('10.0.0.11')
+    expect(vi.getTimerCount()).toBe(1)
+
+    vi.advanceTimersByTime(2000)
+    await nextTick()
+    expect(button.text()).toBe('10.0.0.11')
+  })
+
+  it('restarts the confirmation window when the IP is copied again', async () => {
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    vi.useFakeTimers()
+
+    const { wrapper } = await mountView()
+    const button = card(wrapper, 'cpu-1').get('[data-testid="worker-ip"]')
+
+    await button.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+
+    vi.advanceTimersByTime(1000)
+    await nextTick()
+
+    await button.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(writeText).toHaveBeenCalledTimes(2)
+
+    // Crossing the first deadline must not revert: the first reset was cancelled.
+    vi.advanceTimersByTime(600)
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+
+    // The second copy earned a full new 1500 ms window.
+    vi.advanceTimersByTime(1000)
+    await nextTick()
+    expect(button.text()).toBe('10.0.0.11')
+  })
+
+  it('ignores a clipboard write that settles after unmount', async () => {
+    let resolveWrite: (() => void) | undefined
+    const writeText = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveWrite = resolve
+        }),
+    )
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    vi.useFakeTimers()
+
+    const { wrapper } = await mountView()
+    const button = card(wrapper, 'cpu-1').get('[data-testid="worker-ip"]')
+
+    await button.trigger('click')
+    expect(writeText).toHaveBeenCalledTimes(1)
+
+    wrapper.unmount()
+    resolveWrite?.()
+    await flushPromises()
+    await nextTick()
+
+    // No state write and no reset timer may happen after disposal; only a live view
+    // would keep a timer here.
+    expect(vi.getTimerCount()).toBe(0)
+    expect(button.text()).toBe('10.0.0.11')
+  })
+
+  it('clears an already-scheduled reset timer on unmount', async () => {
+    const writeText = vi.fn(async () => undefined)
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    vi.useFakeTimers()
+
+    const { wrapper } = await mountView()
+    const button = card(wrapper, 'cpu-1').get('[data-testid="worker-ip"]')
+
+    await button.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+    // poll interval + the 1500 ms copy reset.
+    expect(vi.getTimerCount()).toBe(2)
+
+    wrapper.unmount()
+
+    // Removing `clearTimeout(copyResetTimer)` from the unmount hook must fail here.
+    expect(vi.getTimerCount()).toBe(0)
+    vi.advanceTimersByTime(5000)
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+  })
+
+  it('keeps the label confirmed while a second copy is still pending', async () => {
+    const resolvers: Array<() => void> = []
+    const writeText = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvers.push(resolve)
+        }),
+    )
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    vi.useFakeTimers()
+
+    const { wrapper } = await mountView()
+    const button = card(wrapper, 'cpu-1').get('[data-testid="worker-ip"]')
+
+    await button.trigger('click')
+    resolvers.shift()?.()
+    await flushPromises()
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+
+    vi.advanceTimersByTime(1000)
+    await nextTick()
+
+    // Second copy starts at t=1000 and stays in flight past the original deadline.
+    await button.trigger('click')
+    expect(writeText).toHaveBeenCalledTimes(2)
+    expect(vi.getTimerCount()).toBe(1) // only the poll interval: the reset was pre-cleared
+
+    vi.advanceTimersByTime(1000)
+    await nextTick()
+    // t=2000, past the first deadline: the stale reset must not have reverted the label.
+    expect(button.text()).toBe('Copied')
+
+    resolvers.shift()?.()
+    await flushPromises()
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+
+    // The second copy earned a full new 1500 ms window from its own completion.
+    vi.advanceTimersByTime(1499)
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+    vi.advanceTimersByTime(1)
+    await nextTick()
+    expect(button.text()).toBe('10.0.0.11')
+  })
+
+  it('keeps a single reset when overlapping clipboard writes settle', async () => {
+    const resolvers: Array<() => void> = []
+    const writeText = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvers.push(resolve)
+        }),
+    )
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    vi.useFakeTimers()
+
+    const { wrapper } = await mountView()
+    const button = card(wrapper, 'cpu-1').get('[data-testid="worker-ip"]')
+
+    // Two writes are in flight at once: neither has settled when the second starts.
+    await button.trigger('click')
+    await button.trigger('click')
+    expect(writeText).toHaveBeenCalledTimes(2)
+
+    // The superseded write is the first to settle: it must publish nothing at all.
+    resolvers[0]?.()
+    await flushPromises()
+    await nextTick()
+    expect(button.text()).toBe('10.0.0.11')
+    expect(vi.getTimerCount()).toBe(1) // the poll interval only
+
+    vi.advanceTimersByTime(500)
+    await nextTick()
+
+    resolvers[1]?.()
+    await flushPromises()
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+    // poll interval + exactly one copy reset; an orphaned second handle must not exist.
+    expect(vi.getTimerCount()).toBe(2)
+
+    // t=1500 is where the superseded copy's own deadline would have fired.
+    vi.advanceTimersByTime(1000)
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+
+    // The surviving reset belongs to the newest completion, which settled at t=500.
+    vi.advanceTimersByTime(499)
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+    vi.advanceTimersByTime(1)
+    await nextTick()
+    expect(button.text()).toBe('10.0.0.11')
+  })
+
+  it('keeps no orphan reset when a stale write settles after the newest one', async () => {
+    const resolvers: Array<() => void> = []
+    const writeText = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolvers.push(resolve)
+        }),
+    )
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    vi.useFakeTimers()
+
+    const { wrapper } = await mountView()
+    const button = card(wrapper, 'cpu-1').get('[data-testid="worker-ip"]')
+
+    await button.trigger('click')
+    await button.trigger('click')
+    expect(writeText).toHaveBeenCalledTimes(2)
+
+    // The newest write settles first and owns the confirmation window.
+    resolvers[1]?.()
+    await flushPromises()
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+    expect(vi.getTimerCount()).toBe(2)
+
+    // The older write settles afterwards: it must not re-arm or replace the reset.
+    vi.advanceTimersByTime(500)
+    await nextTick()
+    resolvers[0]?.()
+    await flushPromises()
+    await nextTick()
+    expect(vi.getTimerCount()).toBe(2)
+
+    // Unmounting before the deadline must leave nothing behind, orphan included.
+    wrapper.unmount()
+    expect(vi.getTimerCount()).toBe(0)
+    vi.advanceTimersByTime(5000)
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+  })
+
+  it('cancels the previous reset even when the second copy is rejected', async () => {
+    const writeText = vi
+      .fn<() => Promise<void>>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error('denied'))
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true })
+    vi.useFakeTimers()
+
+    const { wrapper } = await mountView()
+    const button = card(wrapper, 'cpu-1').get('[data-testid="worker-ip"]')
+
+    await button.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(button.text()).toBe('Copied')
+
+    vi.advanceTimersByTime(1000)
+    await nextTick()
+
+    await button.trigger('click')
+    await flushPromises()
+    await nextTick()
+    expect(writeText).toHaveBeenCalledTimes(2)
+
+    // The failed second write still cleared the first deadline, so nothing re-arms
+    // a reset and the label keeps the state it had.
+    expect(vi.getTimerCount()).toBe(1) // the poll interval only
+    vi.advanceTimersByTime(2000)
+    await nextTick()
+    expect(button.text()).toBe('Copied')
   })
 })
