@@ -134,6 +134,11 @@ func (f *fakeRunBackend) SubmitDecision(context.Context, string, string, *node.S
 	return &node.SubmitDecisionResp{}, nil
 }
 
+func (f *fakeRunBackend) SubmitTrapDecision(context.Context, string, *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error) {
+	f.recordWrite("SubmitTrapDecision")
+	return &run.SubmitTrapDecisionResp{}, nil
+}
+
 func (f *fakeRunBackend) StartRun(_ context.Context, req *run.StartRunReq) (*run.StartRunResp, error) {
 	f.recordWrite("StartRun")
 	resp := &run.StartRunResp{Accepted: true}

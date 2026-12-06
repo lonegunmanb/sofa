@@ -51,19 +51,22 @@ const expectedCSPHeader = "sandbox allow-scripts; default-src 'none'; script-src
 type memBackend struct {
 	mu sync.Mutex
 
-	runs           map[string]*run.GetRunStateResp
-	runSummaries   map[string]run.RunSummary
-	nodes          map[string]*node.GetNodeStateResp // key: runID + "\x00" + nodeAddr
-	envs           map[string]config.EnvEntry        // key: scope|ns|runID|name
-	secrets        map[string]secretRecord           // key: scope|ns|runID|name
-	vars           map[string]storedTestVar          // key: scope|ns|runID|name
-	startCalls     []run.StartRunReq
-	pauseCalls     []string
-	resumeCalls    []string
-	deleteCalls    []string
-	rerunCalls     []run.RerunNodeReq
-	submitCalls    []node.SubmitDecisionReq
-	interjectCalls []node.EnqueueInterjectionReq
+	runs         map[string]*run.GetRunStateResp
+	runSummaries map[string]run.RunSummary
+	nodes        map[string]*node.GetNodeStateResp // key: runID + "\x00" + nodeAddr
+	envs         map[string]config.EnvEntry        // key: scope|ns|runID|name
+	secrets      map[string]secretRecord           // key: scope|ns|runID|name
+	vars         map[string]storedTestVar          // key: scope|ns|runID|name
+	startCalls   []run.StartRunReq
+	pauseCalls   []string
+	resumeCalls  []string
+	deleteCalls  []string
+	rerunCalls   []run.RerunNodeReq
+	submitCalls  []node.SubmitDecisionReq
+	// submitTrapCalls records RunActor-owned trap replies, which must never travel the node path.
+	submitTrapCalls []run.SubmitTrapDecisionReq
+	interjectCalls  []node.EnqueueInterjectionReq
+	listRunCalls    int
 	// getRunStateCalls / getNodeStateCalls record the exact single-card read path exercised by the
 	// O(1) deep-link lookup so the test can prove no ListDecisions fan-out occurred.
 	getRunStateCalls  []string
@@ -128,6 +131,7 @@ func cfgKey(scope config.Scope, ns, runID, name string) string {
 func (b *memBackend) ListRuns(_ context.Context, req *run.ListRunsReq) (*run.ListRunsResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.listRunCalls++
 	out := make([]run.RunSummary, 0, len(b.runSummaries))
 	for _, s := range b.runSummaries {
 		if req != nil && req.Namespace != "" && s.Namespace != req.Namespace {
@@ -145,28 +149,37 @@ func (b *memBackend) StartRun(_ context.Context, req *run.StartRunReq) (*run.Sta
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.startCalls = append(b.startCalls, *req)
+	if req.SingleUse {
+		if _, exists := b.runs[req.RunID]; exists {
+			return nil, fmt.Errorf("%w: run %q was already created by a spent upload ticket", run.ErrRunConflict, req.RunID)
+		}
+	}
 	ns := req.Namespace
 	if ns == "" {
 		ns = run.DefaultNamespace
 	}
 	now := time.Now().UTC()
 	b.runSummaries[req.RunID] = run.RunSummary{
-		RunID:       req.RunID,
-		Namespace:   ns,
-		Status:      run.RunStatusRunning,
-		PlanBlobKey: req.PlanBlobKey,
-		PlanSHA256:  req.PlanSHA256,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		RunID:           req.RunID,
+		Namespace:       ns,
+		Status:          run.RunStatusRunning,
+		PlanBlobKey:     req.PlanBlobKey,
+		PlanSHA256:      req.PlanSHA256,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		CreatedBy:       req.CreatedBy,
+		MCPLineageDepth: req.MCPLineageDepth,
 	}
 	b.runs[req.RunID] = &run.GetRunStateResp{
-		RunID:       req.RunID,
-		Namespace:   ns,
-		Status:      run.RunStatusRunning,
-		PlanBlobKey: req.PlanBlobKey,
-		PlanSHA256:  req.PlanSHA256,
-		CreatedAt:   now,
-		UpdatedAt:   now,
+		RunID:           req.RunID,
+		Namespace:       ns,
+		Status:          run.RunStatusRunning,
+		PlanBlobKey:     req.PlanBlobKey,
+		PlanSHA256:      req.PlanSHA256,
+		CreatedAt:       now,
+		UpdatedAt:       now,
+		CreatedBy:       req.CreatedBy,
+		MCPLineageDepth: req.MCPLineageDepth,
 	}
 	return &run.StartRunResp{
 		Accepted: true,
@@ -453,6 +466,46 @@ func (b *memBackend) SubmitDecision(_ context.Context, runID, nodeAddr string, r
 				Epoch:       n.CurrentEpoch,
 				Status:      n.Status,
 				AutoResumed: autoResumed,
+			}, nil
+		}
+	}
+	return nil, fmt.Errorf("%w: decision card %q not found", node.ErrInvalidDecision, req.CardID)
+}
+
+func (b *memBackend) SubmitTrapDecision(_ context.Context, runID string, req *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.submitTrapCalls = append(b.submitTrapCalls, *req)
+	if _, ok := b.runs[runID]; !ok {
+		return nil, run.ErrRunNotFound
+	}
+	for host, parked := range b.runTrapCards {
+		for i := range parked {
+			if parked[i].CardID != req.CardID {
+				continue
+			}
+			if parked[i].Status != node.DecisionStatusPending {
+				return nil, fmt.Errorf("%w: decision card %q already %s", node.ErrInvalidDecision, req.CardID, parked[i].Status)
+			}
+			now := time.Now().UTC()
+			parked[i].Status = node.DecisionStatusAnswered
+			parked[i].SelectedOption = req.SelectedOption
+			parked[i].AnswerText = req.AnswerText
+			parked[i].AnsweredAt = &now
+			b.runTrapCards[host] = parked
+			if st, ok := b.runs[runID]; ok {
+				for j := range st.TrapDecisions {
+					if st.TrapDecisions[j].CardID == req.CardID {
+						st.TrapDecisions[j] = parked[i]
+					}
+				}
+			}
+			cardCopy := parked[i]
+			return &run.SubmitTrapDecisionResp{
+				Accepted:   true,
+				Card:       cardCopy,
+				RunStatus:  run.RunStatusRunning,
+				TrapAnswer: &node.TrapAnswer{CardID: req.CardID, SelectedOption: req.SelectedOption, AnswerText: req.AnswerText},
 			}, nil
 		}
 	}
@@ -947,7 +1000,11 @@ worker "step1" {
 	require.NoError(t, json.NewDecoder(resp201.Body).Decode(&created))
 	assert.Equal(t, "run-mp-1", created.RunID)
 	assert.Equal(t, run.RunStatusRunning, created.Status)
-	_, statErr = store.Stat(context.Background(), "runs/run-mp-1/plan/plan.sofaplan")
+	// Each upload attempt stores its archive under an attempt-unique key so a rejected replay can
+	// never delete a committed one; the key is handed to RunActor via PlanBlobKey.
+	require.NotEmpty(t, backend.startCalls)
+	require.NotEmpty(t, backend.startCalls[0].PlanBlobKey)
+	_, statErr = store.Stat(context.Background(), backend.startCalls[0].PlanBlobKey)
 	require.NoError(t, statErr)
 }
 

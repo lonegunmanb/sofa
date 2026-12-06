@@ -58,11 +58,15 @@ type Config struct {
 	// AllowHostSandbox opts a distributed (non-dev) server into accepting plans that declare a
 	// `runtime = "host"` sandbox. It is always true in dev mode; see hostSandboxAllowed.
 	AllowHostSandbox bool
-	PreviewSecret    []byte
-	PreviewTicketTTL time.Duration
-	MaxUploadBytes   int64
-	Backend          Backend
-	BlobStore        blob.Store
+	// MCPMaxLineageDepth and MCPMaxActiveRuns are the opt-in MCP runaway fuses. Both default to 0
+	// (disabled), so existing deployments keep their exact behaviour until an operator opts in.
+	MCPMaxLineageDepth int
+	MCPMaxActiveRuns   int
+	PreviewSecret      []byte
+	PreviewTicketTTL   time.Duration
+	MaxUploadBytes     int64
+	Backend            Backend
+	BlobStore          blob.Store
 	// Workers is the read-only ProcessRegistryActor boundary backing GET /api/v1/workers.
 	// A nil lister is a first-class 503 state (distributed mode without a reachable sidecar).
 	Workers          WorkerLister
@@ -80,13 +84,22 @@ type Config struct {
 
 // Server manages physically isolated public REST/WebSocket and internal Dapr callback listeners.
 type Server struct {
-	cfg           Config
-	hub           *WSHub
-	ticketSigner  *previewTicketSigner
-	publicRouter  *chi.Mux
-	internalMux   *chi.Mux
-	internalSvc   common.Service
-	appTokenValue atomic.Value
+	cfg                Config
+	hub                *WSHub
+	ticketSigner       *previewTicketSigner
+	uploadTicketSigner *planUploadTicketSigner
+	publicRouter       *chi.Mux
+	internalMux        *chi.Mux
+	internalSvc        common.Service
+	appTokenValue      atomic.Value
+
+	// mcpQuotaMu serializes the fuse check *and* the slot reservation so two concurrent MCP tool
+	// calls cannot both slip under the same active-run limit.
+	//
+	// mcpQuotaReservations holds the run ids admitted but not yet visible in the durable run list.
+	// It is guarded by mcpQuotaMu and drains itself on the first check that sees the run durably.
+	mcpQuotaMu           sync.Mutex
+	mcpQuotaReservations map[string]struct{}
 
 	mu              sync.Mutex
 	started         bool
@@ -140,12 +153,17 @@ func New(cfg Config) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	uploadTickets, err := newPlanUploadTicketSigner(cfg.PreviewSecret, cfg.APIToken, cfg.Clock)
+	if err != nil {
+		return nil, err
+	}
 
 	s := &Server{
-		cfg:          cfg,
-		hub:          NewWSHub(defaultWSClientBuffer),
-		ticketSigner: signer,
-		internalAddr: strings.TrimSpace(cfg.InternalAddr),
+		cfg:                cfg,
+		hub:                NewWSHub(defaultWSClientBuffer),
+		ticketSigner:       signer,
+		uploadTicketSigner: uploadTickets,
+		internalAddr:       strings.TrimSpace(cfg.InternalAddr),
 	}
 	s.appTokenValue.Store(cfg.AppAPIToken)
 
@@ -176,6 +194,10 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 
 		// Decision widget content is agent-authored HTML and is ticket-only (zero egress).
 		api.Get("/runs/{run_id}/decisions/{card_id}/widget", s.handleDecisionWidgetContent)
+
+		// Agent `.sofaplan` uploads authenticate with the single-use HMAC ticket only: the caller
+		// never holds a bearer token and can never pass envs/secrets alongside the archive.
+		api.Post("/runs/upload-tickets/{ticket}", s.handleRedeemUploadTicket)
 
 		// All remaining /api/v1/* endpoints strictly enforce Bearer auth when APIToken is set.
 		api.Group(func(authed chi.Router) {

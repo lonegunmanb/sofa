@@ -99,6 +99,8 @@ func newServerCommand(opts Options) *cobra.Command {
 		ignoredGPUIDs  []string
 		disableGPU     bool
 		allowHost      bool
+		mcpMaxLineage  int
+		mcpMaxActive   int
 		advertiseIP    string
 		schedulerAlg   string
 		bf             blobStoreFlags
@@ -205,6 +207,8 @@ func newServerCommand(opts Options) *cobra.Command {
 					Devices:                resolvedHost.Devices,
 					DeviceProbe:            deviceHealthProbe(capacityFlags, resolvedHost.Devices),
 					AllowHostSandbox:       resolvedAllowHostSandbox,
+					MCPMaxLineageDepth:     mcpMaxLineage,
+					MCPMaxActiveRuns:       mcpMaxActive,
 					SchedulerAlg:           resolvedSchedulerAlg,
 				})
 			}
@@ -232,14 +236,18 @@ func newServerCommand(opts Options) *cobra.Command {
 				StallTimeout: resolvedStallTimeout,
 				BlobFlags:    bf,
 
-				AllowHostSandbox: resolvedAllowHostSandbox,
-				SchedulerAlg:     resolvedSchedulerAlg,
+				AllowHostSandbox:   resolvedAllowHostSandbox,
+				MCPMaxLineageDepth: mcpMaxLineage,
+				MCPMaxActiveRuns:   mcpMaxActive,
+				SchedulerAlg:       resolvedSchedulerAlg,
 			})
 		},
 	}
 
 	cmd.Flags().BoolVar(&dev, "dev", false, "run all-in-one local mode (embedded Dapr scheduler/daprd + local WorkerDaemon; implies --allow-host-sandbox)")
 	cmd.Flags().StringVar(&schedulerAlg, "scheduler-alg", DefaultSchedulerAlg, "multi-dimensional placement strategy: binpack (prefer fuller workers) or spread (prefer emptier workers)")
+	cmd.Flags().IntVar(&mcpMaxLineage, "mcp-max-lineage-depth", 0, "opt-in run-away fuse: reject agent-created runs whose self-replication depth would exceed N (0 disables)")
+	cmd.Flags().IntVar(&mcpMaxActive, "mcp-max-active-runs", 0, "opt-in run-away fuse: reject new agent-created runs while N non-terminal agent-created runs are active (0 disables)")
 	cmd.Flags().BoolVar(&allowHost, "allow-host-sandbox", false, `accept plans that declare "sandbox { runtime = \"host\" }" (env SOFA_ALLOW_HOST_SANDBOX; the serving worker must also pass --allow-host-sandbox)`)
 	cmd.Flags().StringVar(&listen, "listen", "127.0.0.1:8080", "public HTTP/WebSocket listen address")
 	cmd.Flags().StringVar(&internalListen, "internal-listen", "", "internal Dapr callback listen address (loopback)")
@@ -360,6 +368,9 @@ type devServerConfig struct {
 	// AllowHostSandbox is always true here: --dev implies it, which keeps single-node
 	// deployments 100% backward compatible.
 	AllowHostSandbox bool
+	// MCPMaxLineageDepth and MCPMaxActiveRuns are the opt-in MCP runaway fuses (0 = disabled).
+	MCPMaxLineageDepth int
+	MCPMaxActiveRuns   int
 
 	PublicAddr     string
 	InternalAddr   string
@@ -497,17 +508,19 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	}
 
 	srv, err := server.New(server.Config{
-		PublicAddr:       cfg.PublicAddr,
-		InternalAddr:     cfg.InternalAddr,
-		APIToken:         cfg.APIToken,
-		DevMode:          true,
-		AllowHostSandbox: cfg.AllowHostSandbox,
-		Backend:          server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
-		RelayBus:         relayBus,
-		Workers:          adapter,
-		BlobStore:        blobStore,
-		BranchAnchorer:   gitAdapter,
-		UIHandler:        resolveUIHandler(opts.UIHandler),
+		PublicAddr:         cfg.PublicAddr,
+		InternalAddr:       cfg.InternalAddr,
+		APIToken:           cfg.APIToken,
+		DevMode:            true,
+		AllowHostSandbox:   cfg.AllowHostSandbox,
+		MCPMaxLineageDepth: cfg.MCPMaxLineageDepth,
+		MCPMaxActiveRuns:   cfg.MCPMaxActiveRuns,
+		Backend:            server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
+		RelayBus:           relayBus,
+		Workers:            adapter,
+		BlobStore:          blobStore,
+		BranchAnchorer:     gitAdapter,
+		UIHandler:          resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch:          platform.Key(),
 			TargetPlatform:        &platform,
@@ -622,6 +635,9 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 type distributedServerConfig struct {
 	// AllowHostSandbox is the resolved control-plane policy for `runtime = "host"` sandboxes.
 	AllowHostSandbox bool
+	// MCPMaxLineageDepth and MCPMaxActiveRuns are the opt-in MCP runaway fuses (0 = disabled).
+	MCPMaxLineageDepth int
+	MCPMaxActiveRuns   int
 
 	PublicAddr   string
 	InternalAddr string
@@ -703,18 +719,20 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	}
 
 	srv, err := server.New(server.Config{
-		PublicAddr:       cfg.PublicAddr,
-		InternalAddr:     cfg.InternalAddr,
-		APIToken:         cfg.APIToken,
-		AppAPIToken:      cfg.AppAPIToken,
-		DevMode:          false,
-		AllowHostSandbox: cfg.AllowHostSandbox,
-		Backend:          server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
-		RelayBus:         relayBus,
-		Workers:          &daprControlPlaneAdapter{provider: cpClientProvider},
-		BlobStore:        blobStore,
-		BranchAnchorer:   gitAdapter,
-		UIHandler:        resolveUIHandler(opts.UIHandler),
+		PublicAddr:         cfg.PublicAddr,
+		InternalAddr:       cfg.InternalAddr,
+		APIToken:           cfg.APIToken,
+		AppAPIToken:        cfg.AppAPIToken,
+		DevMode:            false,
+		AllowHostSandbox:   cfg.AllowHostSandbox,
+		MCPMaxLineageDepth: cfg.MCPMaxLineageDepth,
+		MCPMaxActiveRuns:   cfg.MCPMaxActiveRuns,
+		Backend:            server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
+		RelayBus:           relayBus,
+		Workers:            &daprControlPlaneAdapter{provider: cpClientProvider},
+		BlobStore:          blobStore,
+		BranchAnchorer:     gitAdapter,
+		UIHandler:          resolveUIHandler(opts.UIHandler),
 		RunDefaults: server.RunStartDefaults{
 			RequiredArch:          platform.Key(),
 			TargetPlatform:        &platform,

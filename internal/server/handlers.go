@@ -67,6 +67,7 @@ type Backend interface {
 	GetNodeState(ctx context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error)
 	EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error)
 	SubmitDecision(ctx context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error)
+	SubmitTrapDecision(ctx context.Context, runID string, req *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error)
 	PreflightCheck(ctx context.Context, req *config.PreflightCheckReq) (*config.PreflightCheckResp, error)
 	UpsertConfig(ctx context.Context, req *config.UpsertEntriesReq) (*config.UpsertEntriesResp, error)
 	DeleteConfig(ctx context.Context, req *config.DeleteEntryReq) (*config.DeleteEntryResp, error)
@@ -253,6 +254,18 @@ func (b *daprBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string
 		return resp, translateNodeError(err)
 	}
 	return resp, nil
+}
+
+func (b *daprBackend) SubmitTrapDecision(ctx context.Context, runID string, req *run.SubmitTrapDecisionReq) (*run.SubmitTrapDecisionResp, error) {
+	c, err := b.client()
+	if err != nil {
+		return nil, err
+	}
+	rc, err := run.NewDaprRunClient(runID, c)
+	if err != nil {
+		return nil, err
+	}
+	return rc.SubmitTrapDecision(ctx, req)
 }
 
 func (b *daprBackend) PreflightCheck(ctx context.Context, req *config.PreflightCheckReq) (*config.PreflightCheckResp, error) {
@@ -579,84 +592,121 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		entries = append(entries, config.EntryInput{Name: k, Value: v, IsSecret: true})
 	}
 
-	loaded, err := plan.LoadArchive(planPath, filepath.Join(tmpDir, "extract"), plan.LoadArchiveOptions{})
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid .sofaplan archive: %v", err))
-		return
-	}
-	if !s.hostSandboxAllowed() && planHasHostSandbox(loaded.Plan) {
-		writeJSONError(w, http.StatusUnprocessableEntity, hostSandboxRejection)
-		return
-	}
-
-	reqKeys := config.ExtractPlanEnvRefs(loaded.Plan)
-	pf, err := s.cfg.Backend.PreflightCheck(r.Context(), &config.PreflightCheckReq{
+	payload, status, startErr := s.startRunFromPlan(r.Context(), planStartRequest{
+		PlanPath:     planPath,
+		ExtractDir:   filepath.Join(tmpDir, "extract"),
 		Namespace:    namespace,
 		RunID:        runID,
 		RunOverrides: runOverrides,
-		RequiredKeys: reqKeys,
+		Entries:      entries,
+	})
+	if startErr != nil {
+		writeJSON(w, startErr.Status, startErr.Payload)
+		return
+	}
+	writeJSON(w, status, payload)
+}
+
+// planStartRequest is the shared `.sofaplan -> Run` tail of every upload entry point: the
+// operator-facing POST /api/v1/runs and the ticket-only agent upload route.
+type planStartRequest struct {
+	PlanPath        string
+	ExtractDir      string
+	Namespace       string
+	RunID           string
+	RunOverrides    map[string]string
+	Entries         []config.EntryInput
+	CreatedBy       session.CallerSource
+	MCPLineageDepth uint32
+	SingleUse       bool
+}
+
+// planStartError carries the exact HTTP status and body an upload failure must surface, so both
+// upload entry points share one response contract instead of duplicating the error policy.
+type planStartError struct {
+	Status  int
+	Payload any
+}
+
+func errorPayload(msg string) map[string]any { return map[string]any{"error": msg} }
+
+// planBlobKeyForAttempt returns a plan blob key unique to one upload attempt. RunActor downloads the
+// archive during StartRun, so an accepted attempt must have already stored its bytes; giving every
+// attempt its own key means a losing redemption (a replayed single-use upload ticket, on any replica)
+// can never overwrite or delete the archive that the winning redemption committed.
+func planBlobKeyForAttempt(runID string) string {
+	return fmt.Sprintf("runs/%s/plan/plan-%s.sofaplan", runID, uuid.NewString())
+}
+
+// startRunFromPlan validates, preflights, stores, and starts one uploaded plan archive. It never
+// writes to the response: the caller owns the status code and the body.
+func (s *Server) startRunFromPlan(ctx context.Context, in planStartRequest) (map[string]any, int, *planStartError) {
+	loaded, err := plan.LoadArchive(in.PlanPath, in.ExtractDir, plan.LoadArchiveOptions{})
+	if err != nil {
+		return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(fmt.Sprintf("invalid .sofaplan archive: %v", err))}
+	}
+	if !s.hostSandboxAllowed() && planHasHostSandbox(loaded.Plan) {
+		return nil, 0, &planStartError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(hostSandboxRejection)}
+	}
+
+	pf, err := s.cfg.Backend.PreflightCheck(ctx, &config.PreflightCheckReq{
+		Namespace:    in.Namespace,
+		RunID:        in.RunID,
+		RunOverrides: in.RunOverrides,
+		RequiredKeys: config.ExtractPlanEnvRefs(loaded.Plan),
 	})
 	if err != nil {
 		if errors.Is(err, config.ErrInvalidKeyName) {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
+			return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
 		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
 	}
 	if pf != nil && (!pf.OK || len(pf.MissingKeys) > 0) {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+		return nil, 0, &planStartError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
 			"error":        "missing required environment variables or secrets",
 			"missing_keys": pf.MissingKeys,
-		})
-		return
+		}}
 	}
 
-	if len(entries) > 0 {
-		if _, err := s.cfg.Backend.UpsertConfig(r.Context(), &config.UpsertEntriesReq{
+	releaseRunScope := func() {
+		if len(in.Entries) > 0 {
+			_, _ = s.cfg.Backend.DeleteRunScope(ctx, in.RunID)
+		}
+	}
+	if len(in.Entries) > 0 {
+		if _, err := s.cfg.Backend.UpsertConfig(ctx, &config.UpsertEntriesReq{
 			Scope:   config.ScopeRun,
-			RunID:   runID,
-			Entries: entries,
+			RunID:   in.RunID,
+			Entries: in.Entries,
 		}); err != nil {
 			if errors.Is(err, config.ErrKindConflict) {
-				writeJSONError(w, http.StatusConflict, err.Error())
-				return
+				return nil, 0, &planStartError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
 			}
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
+			return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
 		}
 	}
 
-	planSHA, err := sha256HexFile(planPath)
+	planSHA, err := sha256HexFile(in.PlanPath)
 	if err != nil {
-		if len(entries) > 0 {
-			_, _ = s.cfg.Backend.DeleteRunScope(r.Context(), runID)
-		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		releaseRunScope()
+		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
 	}
-	f, err := os.Open(planPath)
+	f, err := os.Open(in.PlanPath)
 	if err != nil {
-		if len(entries) > 0 {
-			_, _ = s.cfg.Backend.DeleteRunScope(r.Context(), runID)
-		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		releaseRunScope()
+		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error())}
 	}
-	planKey := fmt.Sprintf("runs/%s/plan/plan.sofaplan", runID)
-	meta, putErr := s.cfg.BlobStore.Put(r.Context(), planKey, f, planSHA)
+	planKey := planBlobKeyForAttempt(in.RunID)
+	meta, putErr := s.cfg.BlobStore.Put(ctx, planKey, f, planSHA)
 	_ = f.Close()
 	if putErr != nil {
-		if len(entries) > 0 {
-			_, _ = s.cfg.Backend.DeleteRunScope(r.Context(), runID)
-		}
-		writeJSONError(w, http.StatusInternalServerError, putErr.Error())
-		return
+		releaseRunScope()
+		return nil, 0, &planStartError{Status: http.StatusInternalServerError, Payload: errorPayload(putErr.Error())}
 	}
 
-	startResp, err := s.cfg.Backend.StartRun(r.Context(), &run.StartRunReq{
-		RunID:                 runID,
-		Namespace:             namespace,
+	startResp, err := s.cfg.Backend.StartRun(ctx, &run.StartRunReq{
+		RunID:                 in.RunID,
+		Namespace:             in.Namespace,
 		PlanBlobKey:           meta.Key,
 		PlanSHA256:            meta.SHA256,
 		RequiredArch:          s.cfg.RunDefaults.RequiredArch,
@@ -665,29 +715,33 @@ func (s *Server) handleCreateRun(w http.ResponseWriter, r *http.Request) {
 		MaxArtifactReworks:    s.cfg.RunDefaults.MaxArtifactReworks,
 		StallTimeout:          s.cfg.RunDefaults.StallTimeout,
 		WatchdogCheckInterval: s.cfg.RunDefaults.WatchdogCheckInterval,
+		CreatedBy:             in.CreatedBy,
+		MCPLineageDepth:       in.MCPLineageDepth,
+		SingleUse:             in.SingleUse,
 	})
-	if err != nil || startResp == nil || !startResp.Accepted {
-		_ = s.cfg.BlobStore.Delete(r.Context(), meta.Key)
-		if len(entries) > 0 {
-			_, _ = s.cfg.Backend.DeleteRunScope(r.Context(), runID)
-		}
-		if err != nil {
-			writeJSONError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		msg := "failed to start run"
-		if startResp != nil && startResp.ErrorMessage != "" {
-			msg = startResp.ErrorMessage
-		}
-		writeJSONError(w, http.StatusBadRequest, msg)
-		return
+	if err == nil && startResp != nil && startResp.Accepted {
+		return map[string]any{
+			"run_id":    startResp.RunID,
+			"namespace": in.Namespace,
+			"status":    startResp.Status,
+		}, http.StatusCreated, nil
 	}
 
-	writeJSON(w, http.StatusCreated, map[string]any{
-		"run_id":    startResp.RunID,
-		"namespace": namespace,
-		"status":    startResp.Status,
-	})
+	// Only this attempt's own staging key is removed. A rejected replay therefore cannot delete the
+	// archive an accepted attempt already committed at its own, attempt-unique key.
+	_ = s.cfg.BlobStore.Delete(ctx, meta.Key)
+	releaseRunScope()
+	switch {
+	case errors.Is(err, run.ErrRunConflict):
+		return nil, 0, &planStartError{Status: http.StatusConflict, Payload: errorPayload(err.Error())}
+	case err != nil:
+		return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error())}
+	}
+	msg := "failed to start run"
+	if startResp != nil && startResp.ErrorMessage != "" {
+		msg = startResp.ErrorMessage
+	}
+	return nil, 0, &planStartError{Status: http.StatusBadRequest, Payload: errorPayload(msg)}
 }
 
 func copyBoundedToFile(src io.Reader, dstPath string, maxBytes int64) error {
@@ -722,6 +776,25 @@ func sha256HexFile(filePath string) (string, error) {
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
+// runStateFreshnessRequested reports whether the caller explicitly demanded a non-cached snapshot:
+// either a `Cache-Control: no-cache` directive or the `?fresh=true` query escape hatch.
+func runStateFreshnessRequested(r *http.Request) bool {
+	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("fresh")), "true") {
+		return true
+	}
+	// HTTP allows repeated field lines, and net/http keeps them as separate values. `Header.Get`
+	// only returns the first one, so every line must be inspected: `no-cache` on a later line has
+	// exactly the same meaning as on the first.
+	for _, field := range r.Header.Values("Cache-Control") {
+		for _, directive := range strings.Split(field, ",") {
+			if strings.EqualFold(strings.TrimSpace(directive), "no-cache") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 	ns := strings.TrimSpace(r.URL.Query().Get("namespace"))
 	status := run.RunStatus(strings.TrimSpace(r.URL.Query().Get("status")))
@@ -742,6 +815,11 @@ func (s *Server) handleListRuns(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleGetRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
+	// An explicit no-cache read must observe state written after the cached snapshot was taken, so
+	// the invalidation has to happen before the read and not after it.
+	if runStateFreshnessRequested(r) {
+		s.invalidateRunCache(runID)
+	}
 	st, err := s.cfg.Backend.GetRunState(r.Context(), runID)
 	if err != nil {
 		decodeRunBackendError(w, err)
@@ -2029,37 +2107,126 @@ func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
 		nodeAddr = foundNode
 	}
 
-	runPaused := false
-	if st, err := s.cfg.Backend.GetRunState(r.Context(), runID); err == nil && st != nil {
-		runPaused = st.ManualPaused || st.Status == run.RunStatusPaused || st.Status == run.RunStatusPausing
-	}
-
-	resp, err := s.cfg.Backend.SubmitDecision(r.Context(), runID, nodeAddr, &node.SubmitDecisionReq{
+	resolution, err := s.RespondDecision(r.Context(), RespondDecisionRequest{
+		RunID:          runID,
+		NodeAddr:       nodeAddr,
 		CardID:         cardID,
 		SelectedOption: body.SelectedOption,
 		AnswerText:     body.AnswerText,
 		Answers:        body.Answers,
+	})
+	if err != nil {
+		writeDecisionResponseError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, resolution.Payload)
+}
+
+// writeDecisionResponseError maps a decision write failure onto its REST status.
+func writeDecisionResponseError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, node.ErrInvalidDecision):
+		switch {
+		case invalidDecisionIsNotFound(err):
+			writeJSONError(w, http.StatusNotFound, err.Error())
+		case invalidDecisionIsValidation(err):
+			// Malformed or unsatisfiable answers are the caller's fault, not a conflict with
+			// concurrent state, so they must surface as 400 rather than 409.
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+		default:
+			writeJSONError(w, http.StatusConflict, err.Error())
+		}
+	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
+		writeJSONError(w, http.StatusNotFound, err.Error())
+	case errors.Is(err, run.ErrRunConflict):
+		writeJSONError(w, http.StatusConflict, err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+	}
+}
+
+// DecisionTarget identifies which Actor owns the card that a decision answer addressed.
+type DecisionTarget string
+
+const (
+	// DecisionTargetNode is a card parked on a NodeActor.
+	DecisionTargetNode DecisionTarget = "node"
+	// DecisionTargetRunTrap is a card owned by the RunActor (merge hosts and closed-PR workers).
+	DecisionTargetRunTrap DecisionTarget = "run_trap"
+)
+
+// RespondDecisionRequest is the transport-neutral decision answer shape shared by the REST handler
+// and (in slice 117) the MCP tool surface.
+type RespondDecisionRequest struct {
+	RunID          string
+	NodeAddr       string
+	CardID         string
+	SelectedOption string
+	AnswerText     string
+	Answers        map[string]node.DecisionAnswer
+}
+
+// DecisionResolution reports which Actor resolved the card and the payload to project back.
+type DecisionResolution struct {
+	RunID    string
+	NodeAddr string
+	Target   DecisionTarget
+	Payload  any
+}
+
+// RespondDecision routes one human answer to the Actor that actually owns the card. Trap cards
+// parked on a merge host have no NodeActor, so probing the RunActor's trap projection first is what
+// keeps the REST decision center and the MCP tool surface from mis-routing a merge gate.
+func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest) (*DecisionResolution, error) {
+	runID := strings.TrimSpace(req.RunID)
+	nodeAddr := strings.TrimSpace(req.NodeAddr)
+	cardID := strings.TrimSpace(req.CardID)
+	if runID == "" || nodeAddr == "" || cardID == "" {
+		return nil, fmt.Errorf("%w: run_id, node_addr and card_id are required", node.ErrInvalidDecision)
+	}
+
+	if s.runTrapOwnsCard(ctx, runID, nodeAddr, cardID) {
+		resp, err := s.cfg.Backend.SubmitTrapDecision(ctx, runID, &run.SubmitTrapDecisionReq{
+			CardID:         cardID,
+			SelectedOption: req.SelectedOption,
+			AnswerText:     req.AnswerText,
+		})
+		if err != nil {
+			return nil, err
+		}
+		return &DecisionResolution{RunID: runID, NodeAddr: nodeAddr, Target: DecisionTargetRunTrap, Payload: resp}, nil
+	}
+
+	runPaused := false
+	if st, err := s.cfg.Backend.GetRunState(ctx, runID); err == nil && st != nil {
+		runPaused = st.ManualPaused || st.Status == run.RunStatusPaused || st.Status == run.RunStatusPausing
+	}
+	resp, err := s.cfg.Backend.SubmitDecision(ctx, runID, nodeAddr, &node.SubmitDecisionReq{
+		CardID:         cardID,
+		SelectedOption: req.SelectedOption,
+		AnswerText:     req.AnswerText,
+		Answers:        req.Answers,
 		RunPaused:      runPaused,
 	})
 	if err != nil {
-		if errors.Is(err, node.ErrInvalidDecision) {
-			switch {
-			case invalidDecisionIsNotFound(err):
-				writeJSONError(w, http.StatusNotFound, err.Error())
-			case invalidDecisionIsValidation(err):
-				// Malformed or unsatisfiable answers are the caller's fault, not a conflict with
-				// concurrent state, so they must surface as 400 rather than 409.
-				writeJSONError(w, http.StatusBadRequest, err.Error())
-			default:
-				writeJSONError(w, http.StatusConflict, err.Error())
-			}
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, err.Error())
-		return
+		return nil, err
 	}
+	return &DecisionResolution{RunID: runID, NodeAddr: nodeAddr, Target: DecisionTargetNode, Payload: resp}, nil
+}
 
-	writeJSON(w, http.StatusOK, resp)
+// runTrapOwnsCard reports whether cardID is one of the RunActor-owned trap cards parked for host.
+// A lookup failure is treated as "not a trap card": the node path re-surfaces the same error.
+func (s *Server) runTrapOwnsCard(ctx context.Context, runID, nodeAddr, cardID string) bool {
+	resp, err := s.cfg.Backend.ListNodeTrapDecisions(ctx, runID, nodeAddr)
+	if err != nil || resp == nil {
+		return false
+	}
+	for _, card := range resp.Decisions {
+		if card.CardID == cardID {
+			return true
+		}
+	}
+	return false
 }
 
 func invalidDecisionIsNotFound(err error) bool {

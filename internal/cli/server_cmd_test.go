@@ -410,6 +410,30 @@ func TestServerHelpExposesAllowHostSandboxFlag(t *testing.T) {
 	assert.Contains(t, outBuf.String(), "--allow-host-sandbox")
 }
 
+// Slice 115b: both opt-in MCP fuses must be discoverable from help output and default to 0.
+func TestServerHelpExposesMCPFuseFlags(t *testing.T) {
+	t.Parallel()
+
+	var outBuf, errBuf bytes.Buffer
+	code := cli.Run(t.Context(), []string{"server", "--help"}, strings.NewReader(""), &outBuf, &errBuf, cli.Options{
+		WorkingDir: t.TempDir(),
+		LookupEnv:  mapLookupEnv(map[string]string{}),
+	})
+	require.Equal(t, cli.ExitSuccess, code, errBuf.String())
+	assert.Contains(t, outBuf.String(), "--mcp-max-lineage-depth")
+	assert.Contains(t, outBuf.String(), "--mcp-max-active-runs")
+
+	cmd := cli.NewCommand(cli.Options{WorkingDir: t.TempDir(), LookupEnv: func(string) (string, bool) { return "", false }})
+	serverCmd, _, err := cmd.Find([]string{"server"})
+	require.NoError(t, err)
+	lineage := serverCmd.Flags().Lookup("mcp-max-lineage-depth")
+	require.NotNil(t, lineage)
+	assert.Equal(t, "0", lineage.DefValue, "the lineage-depth fuse must stay opt-in")
+	active := serverCmd.Flags().Lookup("mcp-max-active-runs")
+	require.NotNil(t, active)
+	assert.Equal(t, "0", active.DefValue, "the active-run fuse must stay opt-in")
+}
+
 // Slice 066: the multi-dimensional scheduler strategy must be discoverable from help output.
 func TestServerHelpExposesSchedulerAlgFlag(t *testing.T) {
 	t.Parallel()
