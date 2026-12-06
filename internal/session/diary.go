@@ -46,11 +46,86 @@ func (d DiaryInput) Validate() error {
 	return nil
 }
 
+// CallerKind classifies who authored a board message or a decision response.
+type CallerKind string
+
+const (
+	// CallerKindHuman covers the CLI, the Web UI and every historical record that predates the
+	// structured source. It is also the meaning of the zero value.
+	CallerKindHuman CallerKind = "human"
+	// CallerKindMCP marks guidance produced by an external MCP control-plane client.
+	CallerKindMCP CallerKind = "mcp"
+)
+
+// CallerSource is the structured audit provenance of one board message or decision response.
+// It travels with the record into persisted state and into the sandbox prompt, where MCP-authored
+// content is fenced so the worker never mistakes automated guidance for operator authority.
+type CallerSource struct {
+	Kind       CallerKind `json:"kind,omitempty"`
+	ClientName string     `json:"client_name,omitempty"`
+}
+
+// EffectiveKind maps every value except the explicit MCP kind to human, so historical records
+// without a source field keep behaving exactly as before.
+func (s CallerSource) EffectiveKind() CallerKind {
+	if s.Kind == CallerKindMCP {
+		return CallerKindMCP
+	}
+	return CallerKindHuman
+}
+
+// Normalize materializes the effective kind and sanitizes the client name for MCP sources.
+// Human sources never carry a client name.
+func (s CallerSource) Normalize() CallerSource {
+	if s.EffectiveKind() == CallerKindMCP {
+		return CallerSource{
+			Kind:       CallerKindMCP,
+			ClientName: SanitizeClientName(s.ClientName),
+		}
+	}
+	return CallerSource{Kind: CallerKindHuman}
+}
+
+// SanitizeClientName keeps only [A-Za-z0-9._-], caps the result at 64 bytes and falls back to
+// "unknown" when nothing survives. Bytes outside that set are dropped wholesale, so truncation can
+// never split a UTF-8 sequence.
+func SanitizeClientName(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	var b strings.Builder
+	b.Grow(len(trimmed))
+	for i := 0; i < len(trimmed) && b.Len() < 64; i++ {
+		c := trimmed[i]
+		switch {
+		case c >= 'a' && c <= 'z',
+			c >= 'A' && c <= 'Z',
+			c >= '0' && c <= '9',
+			c == '.', c == '-', c == '_':
+			b.WriteByte(c)
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
+}
+
 // HumanInterjection represents a live operator message injected into an active session.
 type HumanInterjection struct {
-	ID                  string `json:"id"`
-	Message             string `json:"message"`
-	WaitForConfirmation bool   `json:"wait_for_confirmation"`
+	ID                  string       `json:"id"`
+	Message             string       `json:"message"`
+	WaitForConfirmation bool         `json:"wait_for_confirmation"`
+	Source              CallerSource `json:"source,omitempty"`
+}
+
+// FormatInterjectionForLLM returns the prompt body for one interjection. MCP-authored guidance is
+// wrapped in a provenance fence; human messages stay raw. Persisted records never store the fence.
+func FormatInterjectionForLLM(item HumanInterjection) string {
+	message := strings.TrimSpace(item.Message)
+	if item.Source.EffectiveKind() == CallerKindMCP {
+		return fmt.Sprintf("<mcp_agent_guidance client=%q>\n%s\n</mcp_agent_guidance>",
+			SanitizeClientName(item.Source.ClientName), message)
+	}
+	return message
 }
 
 // Decision protocol quotas. They are exported so the dashboard, the decision command center, and
@@ -479,6 +554,7 @@ type ConversationEntry struct {
 	SelectedOption      string           `json:"selected_option,omitempty"`
 	Archived            bool             `json:"archived,omitempty"`
 	CreatedAt           time.Time        `json:"created_at"`
+	Source              CallerSource     `json:"source,omitempty"`
 }
 
 // TimelineCheckpoint projects checkpoint metadata needed for chronological prompt interleaving
@@ -588,7 +664,11 @@ func writeConversationEntry(b *strings.Builder, entry ConversationEntry) {
 			fmt.Fprintf(b, "Recommended: %s\n", recommended)
 		}
 	case ConversationKindDecisionResponse:
-		b.WriteString("### [Human Decision Reply]\n")
+		title := "Human Decision Reply"
+		if entry.Source.EffectiveKind() == CallerKindMCP {
+			title = fmt.Sprintf("MCP: %s Decision Reply", SanitizeClientName(entry.Source.ClientName))
+		}
+		fmt.Fprintf(b, "### [%s]\n", title)
 		if selected := strings.TrimSpace(entry.SelectedOption); selected != "" {
 			fmt.Fprintf(b, "Selected: %s\n", selected)
 		}
@@ -596,7 +676,11 @@ func writeConversationEntry(b *strings.Builder, entry ConversationEntry) {
 			fmt.Fprintf(b, "Answer: %s\n", text)
 		}
 	case ConversationKindHumanMessage:
-		writePlainConversationEntry(b, "Human Message", entry.Text)
+		title := "Human Message"
+		if entry.Source.EffectiveKind() == CallerKindMCP {
+			title = fmt.Sprintf("[MCP: %s]", SanitizeClientName(entry.Source.ClientName))
+		}
+		writePlainConversationEntry(b, title, entry.Text)
 	case ConversationKindAgentReply:
 		writePlainConversationEntry(b, "Agent Reply", entry.Text)
 	case ConversationKindRerunDivider:

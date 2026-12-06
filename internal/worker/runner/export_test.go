@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/session"
 )
 
 // FormatSquashCommitMessageForTest exposes the deterministic publication message helper to the
@@ -100,4 +101,10 @@ func NewHostQCGuardForTest(workspaceDir, artifactsDir, importsDir string, round 
 // Verify runs the host-runtime Work-state comparison.
 func (g *HostQCGuardForTest) Verify() error {
 	return g.guard.verifySourceUnchanged()
+}
+
+// MergePendingInterjectionsForTest exposes the recovery merge helper so the external test package
+// can assert that caller provenance survives a drained-but-unpersisted message.
+func MergePendingInterjectionsForTest(entries []session.ConversationEntry, pending []session.HumanInterjection, nextSeq uint64) []session.ConversationEntry {
+	return mergePendingInterjections(entries, pending, nextSeq)
 }

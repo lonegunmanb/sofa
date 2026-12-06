@@ -336,3 +336,241 @@ func TestRequestDecisionSchemaAdvertisesProtocolFields(t *testing.T) {
 	required := schema["required"].([]any)
 	assert.ElementsMatch(t, []any{"question", "context", "category"}, required)
 }
+
+// TestCallerSource_SanitizeAndInterjectionPromptFencing pins the single source of truth for
+// MCP provenance: the sanitizer, the zero-value compatibility rule, and the exact fence strings the
+// sandboxed LLM sees at both prompt-assembly seams. Persisted display text is out of scope here —
+// it must never carry XML (see the node tests).
+func TestCallerSource_SanitizeAndInterjectionPromptFencing(t *testing.T) {
+	t.Run("(i) sanitize client name", func(t *testing.T) {
+		assert.Equal(t, "evilscript", session.SanitizeClientName(`evil"><script>`))
+		assert.Equal(t, "unknown", session.SanitizeClientName(""))
+		assert.Equal(t, "unknown", session.SanitizeClientName("   \t\n "))
+		assert.Equal(t, "cursor-ide", session.SanitizeClientName("cursor-ide"))
+		assert.Equal(t, "caf", session.SanitizeClientName("café"))
+		assert.Len(t, session.SanitizeClientName(strings.Repeat("a", 80)), 64)
+		assert.Equal(t, strings.Repeat("a", 64), session.SanitizeClientName(strings.Repeat("a", 80)))
+		// Trimming happens before filtering, so a long padded name keeps its first 64 allowed bytes.
+		assert.Equal(t, "b", session.SanitizeClientName("   b   "))
+	})
+
+	t.Run("(ii) effective kind and normalize", func(t *testing.T) {
+		assert.Equal(t, session.CallerKindHuman, session.CallerSource{}.EffectiveKind())
+		assert.Equal(t, session.CallerKindHuman, session.CallerSource{Kind: "human"}.EffectiveKind())
+		assert.Equal(t, session.CallerKindHuman, session.CallerSource{Kind: "bogus"}.EffectiveKind())
+		assert.Equal(t, session.CallerKindMCP, session.CallerSource{Kind: session.CallerKindMCP}.EffectiveKind())
+
+		assert.Equal(t, session.CallerSource{Kind: session.CallerKindHuman},
+			session.CallerSource{Kind: "", ClientName: "dropped"}.Normalize())
+		assert.Equal(t, session.CallerSource{Kind: session.CallerKindHuman, ClientName: ""},
+			session.CallerSource{}.Normalize())
+		assert.Equal(t, session.CallerSource{Kind: session.CallerKindMCP, ClientName: "evilscript"},
+			session.CallerSource{Kind: session.CallerKindMCP, ClientName: `evil"><script>`}.Normalize())
+		assert.Equal(t, session.CallerSource{Kind: session.CallerKindMCP, ClientName: "unknown"},
+			session.CallerSource{Kind: session.CallerKindMCP}.Normalize())
+	})
+
+	t.Run("(iii) mcp interjection is fenced exactly in pre-tool-use context", func(t *testing.T) {
+		hooks := &mockHooks{interjections: [][]session.HumanInterjection{{
+			{
+				ID:                  "ij-mcp",
+				Message:             "please rotate keys",
+				WaitForConfirmation: true,
+				// Deliberately unsanitized: the seam must sanitize on render.
+				Source: session.CallerSource{Kind: session.CallerKindMCP, ClientName: `evil"><script>`},
+			},
+			{ID: "ij-human", Message: "ship it"},
+		}}}
+		gates := session.NewGateController(session.GateControllerConfig{Hooks: hooks})
+		out, err := gates.PreToolUse(context.Background(), runtime.PreToolUseInput{
+			ToolName:   "view",
+			ToolCallID: "tc-mcp",
+		})
+		require.NoError(t, err)
+		require.True(t, out.Allow)
+
+		expected := "[Board Interjection]\n" +
+			"- (ij-mcp) <mcp_agent_guidance client=\"evilscript\">\nplease rotate keys\n</mcp_agent_guidance> [WAIT_FOR_CONFIRMATION: answer the human and call sofa_pause_for_human]\n" +
+			"- (ij-human) ship it"
+		assert.Equal(t, expected, out.AdditionalContext,
+			"mixed batches must fence per item and keep per-item provenance")
+		assert.NotContains(t, out.AdditionalContext, `"><script>`)
+	})
+
+	t.Run("(iv) human interjection keeps the legacy header and raw text", func(t *testing.T) {
+		hooks := &mockHooks{interjections: [][]session.HumanInterjection{
+			{{ID: "ij-human", Message: "please rotate keys"}},
+		}}
+		gates := session.NewGateController(session.GateControllerConfig{Hooks: hooks})
+		out, err := gates.PreToolUse(context.Background(), runtime.PreToolUseInput{
+			ToolName:   "view",
+			ToolCallID: "tc-human",
+		})
+		require.NoError(t, err)
+		require.True(t, out.Allow)
+
+		assert.Equal(t, "[Human Interjection]\n- (ij-human) please rotate keys", out.AdditionalContext,
+			"human batches must keep the byte-exact legacy header and unwrapped text")
+		assert.NotContains(t, out.AdditionalContext, "<mcp_agent_guidance")
+	})
+
+	t.Run("(v) pre-turn merge fences and preserves per-item metadata", func(t *testing.T) {
+		mcpPrompt := runPreTurnPrompt(t, []session.HumanInterjection{
+			{
+				ID:                  "ij-mcp",
+				Message:             "please rotate keys",
+				WaitForConfirmation: true,
+				Source:              session.CallerSource{Kind: session.CallerKindMCP, ClientName: `evil"><script>`},
+			},
+			{ID: "ij-human", Message: "ship it"},
+		}, true)
+		expected := "INITIAL_TASK_PROMPT\n\n## Latest Board Messages\n" +
+			"- (ij-mcp) <mcp_agent_guidance client=\"evilscript\">\nplease rotate keys\n</mcp_agent_guidance> [WAIT_FOR_CONFIRMATION: answer the human and call sofa_pause_for_human]\n" +
+			"- (ij-human) ship it\n\n" +
+			"Confirmation is required: answer the human using read-only inspection only and then call sofa_pause_for_human. Do not modify files or complete work yet."
+		assert.Equal(t, expected, mcpPrompt,
+			"the pre-turn seam must emit the exact fence on the sanitized client and keep per-item provenance")
+
+		humanPrompt := runPreTurnPrompt(t, []session.HumanInterjection{
+			{ID: "ij-human", Message: "please rotate keys"},
+		}, false)
+		expectedHuman := "INITIAL_TASK_PROMPT\n\n## Latest Human Board Messages\n" +
+			"- (ij-human) please rotate keys\n\n" +
+			"Respond to each message with sofa_post_message before completing work."
+		assert.Equal(t, expectedHuman, humanPrompt,
+			"human-only batches must keep the byte-exact legacy header and unwrapped text")
+	})
+}
+
+// TestCallerSource_TimelineHeadingsAndLegacyJSONDecoding pins FR-010 and SC-004: MCP-authored
+// entries keep their body unwrapped but get a provenance heading, and persisted records written
+// before the source field existed still decode as human.
+func TestCallerSource_TimelineHeadingsAndLegacyJSONDecoding(t *testing.T) {
+	t.Run("mcp timeline headings keep bodies unwrapped", func(t *testing.T) {
+		entries := []session.ConversationEntry{
+			{
+				ID:          "m-msg",
+				TimelineSeq: 1,
+				Kind:        session.ConversationKindHumanMessage,
+				Text:        "MCP_MESSAGE_BODY",
+				Source:      session.CallerSource{Kind: session.CallerKindMCP, ClientName: "cursor"},
+			},
+			{
+				ID:             "m-answer",
+				TimelineSeq:    2,
+				Kind:           session.ConversationKindDecisionResponse,
+				SelectedOption: "opt-a",
+				Text:           "MCP_ANSWER_BODY",
+				Source:         session.CallerSource{Kind: session.CallerKindMCP, ClientName: "cursor"},
+			},
+			{
+				ID:          "h-msg",
+				TimelineSeq: 3,
+				Kind:        session.ConversationKindHumanMessage,
+				Text:        "HUMAN_MESSAGE_BODY",
+			},
+		}
+		got := session.FormatInterleavedTimeline(nil, entries, 0)
+		assert.Contains(t, got, "### [MCP: cursor]\nMCP_MESSAGE_BODY")
+		assert.Contains(t, got, "### [MCP: cursor Decision Reply]\nSelected: opt-a\nAnswer: MCP_ANSWER_BODY")
+		assert.Contains(t, got, "### Human Message\nHUMAN_MESSAGE_BODY")
+		assert.NotContains(t, got, "<mcp_agent_guidance",
+			"the display channel must never carry the prompt fence")
+		assert.NotContains(t, got, "mcp_agent_decision_response")
+	})
+
+	t.Run("mcp heading sanitizes the client name", func(t *testing.T) {
+		got := session.FormatInterleavedTimeline(nil, []session.ConversationEntry{{
+			ID:          "m-evil",
+			TimelineSeq: 1,
+			Kind:        session.ConversationKindHumanMessage,
+			Text:        "BODY",
+			Source:      session.CallerSource{Kind: session.CallerKindMCP, ClientName: `evil"><script>`},
+		}}, 0)
+		assert.Contains(t, got, "### [MCP: evilscript]\nBODY")
+		assert.NotContains(t, got, `"><script>`)
+	})
+
+	t.Run("historical json without source decodes as human", func(t *testing.T) {
+		var interjection session.HumanInterjection
+		require.NoError(t, json.Unmarshal([]byte(`{"id":"legacy-1","message":"old message","wait_for_confirmation":false}`), &interjection))
+		assert.Equal(t, session.CallerKindHuman, interjection.Source.EffectiveKind())
+		assert.Equal(t, session.CallerSource{Kind: session.CallerKindHuman}, interjection.Source.Normalize())
+		assert.Equal(t, "old message", interjection.Message,
+			"unwrapping is a render-time concern; the persisted message stays raw")
+
+		var entry session.ConversationEntry
+		require.NoError(t, json.Unmarshal([]byte(`{"id":"legacy-2","timeline_seq":2,"epoch":1,"kind":"human_message","text":"old text","created_at":"2026-01-01T00:00:00Z"}`), &entry))
+		assert.Equal(t, session.CallerKindHuman, entry.Source.EffectiveKind())
+		assert.Equal(t, session.CallerSource{Kind: session.CallerKindHuman}, entry.Source.Normalize())
+		rendered := session.FormatInterleavedTimeline(nil, []session.ConversationEntry{entry}, 0)
+		assert.Contains(t, rendered, "### Human Message\nold text")
+	})
+
+	t.Run("mcp source survives a json round trip", func(t *testing.T) {
+		raw, err := json.Marshal(session.ConversationEntry{
+			ID:     "m-round",
+			Kind:   session.ConversationKindHumanMessage,
+			Text:   "BODY",
+			Source: session.CallerSource{Kind: session.CallerKindMCP, ClientName: "cursor"},
+		})
+		require.NoError(t, err)
+		var decoded session.ConversationEntry
+		require.NoError(t, json.Unmarshal(raw, &decoded))
+		assert.Equal(t, session.CallerKindMCP, decoded.Source.EffectiveKind())
+		assert.Equal(t, "cursor", decoded.Source.ClientName)
+	})
+}
+
+// runPreTurnPrompt drives one full work phase whose only input is the given pre-turn board batch and
+// returns the prompt of the first turn. When wantPaused is true, the worker acknowledges on the
+// board and pauses for confirmation; otherwise it acknowledges and completes.
+func runPreTurnPrompt(t *testing.T, items []session.HumanInterjection, wantPaused bool) string {
+	t.Helper()
+	hooks := &mockHooks{interjections: [][]session.HumanInterjection{items}}
+	board := &recordingBoardHooks{}
+	var firstPrompt string
+	var doneOut runtime.ToolOutput
+	ack := func(tctx context.Context, s *scriptedSession, prompt string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
+		firstPrompt = prompt
+		out, err := callHostTool(tctx, s.cfg, "tc-1", session.ToolSofaPostMessage, map[string]any{"message": "acknowledged the guidance"})
+		require.NoError(t, err)
+		require.Equal(t, runtime.HostToolResultSuccess, out.ResultType)
+		if wantPaused {
+			pauseOut, err := callHostTool(tctx, s.cfg, "tc-2", session.ToolSofaPauseForHuman, map[string]any{"reason": "acknowledged the guidance; awaiting confirmation"})
+			require.NoError(t, err)
+			require.Equal(t, runtime.HostToolResultSuccess, pauseOut.ResultType)
+		}
+		return runtime.TurnSummary{FinalContent: "acknowledged"}, nil
+	}
+	complete := func(tctx context.Context, s *scriptedSession, prompt string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
+		var err error
+		doneOut, err = callHostTool(tctx, s.cfg, "tc-2", session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
+		require.NoError(t, err)
+		return runtime.TurnSummary{FinalContent: "done"}, nil
+	}
+	actions := []scriptedTurnAction{ack}
+	if !wantPaused {
+		actions = append(actions, complete)
+	}
+	sess := newScriptedSession("s-caller-source", runtime.SessionConfig{}, actions...)
+	opener := &scriptedOpener{openFn: func(_ context.Context, cfg runtime.SessionConfig, _ int) (runtime.Session, error) {
+		sess.cfg = cfg
+		return sess, nil
+	}}
+	res, err := session.RunWorkPhase(context.Background(), session.WorkSessionConfig{
+		Opener:                opener,
+		Prompt:                "INITIAL_TASK_PROMPT",
+		Hooks:                 hooks,
+		BoardHooks:            board,
+		CheckpointEveryRounds: 5,
+	})
+	require.NoError(t, err)
+	if wantPaused {
+		require.Equal(t, session.OutcomeWaitingHuman, res.Outcome.Status)
+	} else {
+		require.Equal(t, session.OutcomeSucceeded, res.Outcome.Status)
+		require.Contains(t, doneOut.TextResultForLLM, `"accepted":true`)
+	}
+	return firstPrompt
+}
