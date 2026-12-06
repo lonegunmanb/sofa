@@ -313,6 +313,97 @@ output "merged" {
 }
 `
 
+// TestRunActor_NonEmptyMergeWaitsForAsyncAnchorBeforeEnqueueing pins issue #20: a merge with real
+// candidates publishes its own `sofa/base` anchor before streaming them to MergeActor. Because that
+// publication is asynchronous under a TaskDispatcher, the pass must park instead of enqueueing a
+// candidate whose `BasedSource` ref does not exist on the remote yet.
+func TestRunActor_NonEmptyMergeWaitsForAsyncAnchorBeforeEnqueueing(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-async-merge-enqueue")
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": asyncNonEmptyMergePlan,
+	})
+
+	hold := make(chan struct{})
+	var release sync.Once
+	defer release.Do(func() { close(hold) })
+	h.gitAdapter.anchorHold = func(_, targetBranch string) (chan struct{}, bool) {
+		if strings.Contains(targetBranch, "merge_integrate") {
+			return hold, true
+		}
+		return nil, false
+	}
+
+	pub := &relayAsyncPublisher{}
+	bindLocalDispatcher(t, h, pub, nil)
+
+	startResp, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted, startResp.ErrorMessage)
+
+	require.Eventually(t, func() bool {
+		h.pumpAsync(t, "worker_anchor")
+		return h.nodeCtrl.snapshot(h.runID, "worker.a").startCalls > 0
+	}, 10*time.Second, 2*time.Millisecond, "the worker must be dispatched once its anchor is published")
+
+	h.completeNode(t, "worker.a", git.WorkBranchName(h.runID, "worker.a"), shaW1, nil)
+
+	// The merge pass reaches ensureBaseAnchorLocked and queues its own PublishAnchor, which the hold
+	// keeps in flight. No candidate may leave for MergeActor during that window.
+	require.Eventually(t, func() bool {
+		h.pumpAsync(t, "merge_anchor")
+		rec := persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "merge.integrate")
+		pending, ok := rec["pending_git_op"].(map[string]any)
+		return ok && pending["kind"] == string(run.GitOpPublishAnchor)
+	}, 10*time.Second, 2*time.Millisecond,
+		"the non-empty merge must suspend on its async anchor publication")
+	assert.NotEqual(t, true,
+		persistedNodeRecord(t, loadPersistedRunStateMap(t, h.runSM), "merge.integrate")["base_anchor_published"])
+	assert.Zero(t, h.mergeCtrl.enqueueCallCount(),
+		"a candidate must never be enqueued before the merge base anchor is published")
+
+	release.Do(func() { close(hold) })
+	require.Eventually(t, func() bool {
+		h.pumpAsync(t, "merge_anchor_done")
+		return h.mergeCtrl.enqueueCallCount() > 0
+	}, 10*time.Second, 2*time.Millisecond,
+		"OnGitTaskResult must resume the parked merge and enqueue its candidate")
+
+	enqueued := h.mergeCtrl.enqueuedSnapshots()
+	require.NotEmpty(t, enqueued)
+	assert.Equal(t, git.BaseBranchName(h.runID, "merge.integrate"), enqueued[0].BasedSource,
+		"the candidate must clone from the published sofa/base anchor")
+}
+
+const asyncNonEmptyMergePlan = `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "copilot" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+merge "integrate" {
+  upstream = source.project
+  sources  = [worker.a]
+}
+`
+
 // TestRunActor_SerializedWorkerResolvesInitialBaseSHAAsync pins the rolling-chain half: a
 // branch-only upstream has no commit SHA, so the coordinator must suspend (never expand) until the
 // out-of-turn resolution lands, and only then may slice 0 be materialized.

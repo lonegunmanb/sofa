@@ -3128,14 +3128,15 @@ func (a *RunActor) reconcileMergeNodeLocked(
 	if _, anchorErr := a.ensureBaseAnchorLocked(ctx, st, rec, repoURL, git.AuthConfig{TokenRef: tokenRef, SSHKeyRef: sshKeyRef}, res); anchorErr != nil {
 		return anchorErr
 	}
+	if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
+		// Async anchor publication is outstanding: every consumer below - the 0-candidate
+		// pass-through and the candidate stream alike - clones from `sofa/base`, so an
+		// unpublished anchor would make the very fetch that defends the pinned base fail.
+		return nil
+	}
 
 	// Handle 0-candidate merge (e.g., empty dynamic_worker) immediately when SourcesKnown and empty.
 	if rec.SourcesKnown && len(rec.ExpectedSources) == 0 {
-		if a.opts.TaskDispatcher != nil && !rec.BaseAnchorPublished {
-			// The pass-through publishes BaseSHA as the merge output, so the anchor that keeps it
-			// alive must be on the remote first. A pending publication parks the node.
-			return nil
-		}
 		rec.CommitSHA = rec.BaseSHA
 		rec.LatestTargetSHA = rec.BaseSHA
 		if !hasIncompleteAfterChain(rec) {
