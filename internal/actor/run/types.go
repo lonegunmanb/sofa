@@ -39,6 +39,11 @@ const (
 	DefaultWorkerCleanupTimeout = 3 * time.Second
 	// DefaultReconcileReminderName is the persistent reminder name used by RunActor.
 	DefaultReconcileReminderName = "run-reconcile"
+	// DefaultDeleteReminderName is the deterministic reminder that retries an async DeleteRun until
+	// the Run reaches DELETED, including across process restarts.
+	DefaultDeleteReminderName = "run-delete"
+	// DefaultDeleteReminderInterval is the delete reminder's retry cadence.
+	DefaultDeleteReminderInterval = 30 * time.Second
 
 	// DefaultNamespace normalizes blank Run namespaces.
 	DefaultNamespace = "default"
@@ -79,6 +84,7 @@ const (
 	RunStatusPaused       RunStatus = "PAUSED"
 	RunStatusSucceeded    RunStatus = "SUCCEEDED"
 	RunStatusFailed       RunStatus = "FAILED"
+	RunStatusDeleting     RunStatus = "DELETING"
 	RunStatusDeleted      RunStatus = "DELETED"
 )
 
@@ -787,7 +793,11 @@ type NotifyNodeEventReq struct {
 }
 
 // DeleteRunReq triggers deferred branch, blob, ConfigActor scope, and OperatorActor cleanup.
-type DeleteRunReq struct{}
+type DeleteRunReq struct {
+	// NoWait returns as soon as the Run is marked DELETING and the cleanup continues in the
+	// background, driven by the Dapr delete reminder. A zero value keeps the synchronous contract.
+	NoWait bool `json:"no_wait,omitempty"`
+}
 
 // DeleteRunResp reports cleanup results for DeleteRun.
 type DeleteRunResp struct {
@@ -796,6 +806,10 @@ type DeleteRunResp struct {
 	Status          RunStatus          `json:"status"`
 	ErrorCode       string             `json:"error_code,omitempty"`
 	ErrorMessage    string             `json:"error_message,omitempty"`
+	// Warning reports a degraded acknowledgement: the delete is running but one supporting
+	// mechanism (such as the durable retry reminder) could not be armed. It is never an error
+	// because the requested cleanup is still in progress.
+	Warning string `json:"warning,omitempty"`
 }
 
 // GetRunStateReq queries the authoritative snapshot of a RunActor.
@@ -1064,6 +1078,10 @@ type ReminderScheduler interface {
 	// EnsurePeriodicStepReminder registers a repeating per-step reminder used to drive
 	// polling trap after steps at their `poll_interval` cadence.
 	EnsurePeriodicStepReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error
+	// EnsureDeleteReminder arms the deterministic retry reminder of an async DeleteRun.
+	EnsureDeleteReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error
+	// UnregisterDeleteReminder removes the async DeleteRun retry reminder.
+	UnregisterDeleteReminder(ctx context.Context, actorType, actorID, reminderName string) error
 }
 
 // RunReconciler wakes active RunActors during OperatorActor recovery.
@@ -1641,6 +1659,38 @@ func (r *daprReminderScheduler) EnsureReconcileReminder(ctx context.Context, act
 }
 
 func (r *daprReminderScheduler) UnregisterReconcileReminder(ctx context.Context, actorType, actorID, reminderName string) error {
+	c := r.clientProvider()
+	if c == nil {
+		return errors.New("run: dapr client unavailable")
+	}
+	return c.UnregisterActorReminder(ctx, &daprclient.UnregisterActorReminderRequest{
+		ActorType: actorType,
+		ActorID:   actorID,
+		Name:      reminderName,
+	})
+}
+
+func (r *daprReminderScheduler) EnsureDeleteReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error {
+	c := r.clientProvider()
+	if c == nil {
+		return errors.New("run: dapr client unavailable")
+	}
+	if dueTime < 0 {
+		dueTime = 0
+	}
+	if period < 0 {
+		period = 0
+	}
+	return c.RegisterActorReminder(ctx, &daprclient.RegisterActorReminderRequest{
+		ActorType: actorType,
+		ActorID:   actorID,
+		Name:      reminderName,
+		DueTime:   dueTime.String(),
+		Period:    period.String(),
+	})
+}
+
+func (r *daprReminderScheduler) UnregisterDeleteReminder(ctx context.Context, actorType, actorID, reminderName string) error {
 	c := r.clientProvider()
 	if c == nil {
 		return errors.New("run: dapr client unavailable")

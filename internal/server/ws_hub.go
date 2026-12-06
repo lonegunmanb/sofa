@@ -280,13 +280,22 @@ func (s *Server) observeForEvents(ctx context.Context, topic string, rawData []b
 // widget HTML are intentionally never copied: they must not be able to reach an event payload.
 func (s *Server) runObservation(ctx context.Context, rawData []byte) (mcpserver.RunObservation, error) {
 	var meta struct {
-		RunID string `json:"run_id"`
+		RunID  string `json:"run_id"`
+		Status string `json:"status"`
 	}
 	if err := json.Unmarshal(rawData, &meta); err != nil || strings.TrimSpace(meta.RunID) == "" {
 		return mcpserver.RunObservation{}, errRunObservationUnavailable
 	}
 	if s.cfg.Backend == nil {
 		return mcpserver.RunObservation{}, errRunObservationUnavailable
+	}
+	// DELETING and DELETED must never be masked by the active-run TTL: an async (no_wait) deletion
+	// publishes DELETING before the cleanup finishes, and the DELETED transition has to be visible to
+	// the event journal, otherwise `sofa events watch` never sees the run terminate.
+	if status := run.RunStatus(strings.ToUpper(strings.TrimSpace(meta.Status))); status == run.RunStatusDeleting || status == run.RunStatusDeleted {
+		if invalidator, ok := s.cfg.Backend.(RunCacheInvalidator); ok {
+			invalidator.InvalidateRun(meta.RunID)
+		}
 	}
 	state, err := s.cfg.Backend.GetRunState(ctx, meta.RunID)
 	if err != nil || state == nil {

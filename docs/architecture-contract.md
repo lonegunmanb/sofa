@@ -136,7 +136,7 @@ CLI、Vue 3 看板与外部系统（如 `The Machine`）共用同一套 API：
   - `POST /api/v1/runs/{run_id}/pause`：支持 `mode = "planned"`（当前运行中工序继续，不派发新节点）与 `mode = "immediate"`（递增在途节点 `epoch` 立即停止容器并舍弃未保存进度）。
   - `POST /api/v1/runs/{run_id}/resume`：解除手动暂停，或让报错/中断节点从最近完整检查点继续。
   - `POST /api/v1/runs/{run_id}/fork`：基于原 `.sofaplan` 源码包与合并后的三级 `Input Variables` 离线重编译生成新 `.sofaplan` 并从头拉起全新 `run_id`。
-  - `DELETE /api/v1/runs/{run_id}`：停止并隔离残留执行，按登记账本清理本 Run 创建的中间 Git 分支（`sofa/base/*`、`sofa/work/*`、`sofa/ckpt/*`）与临时 Artifacts（保留 `source` 与 `preserve` 匹配分支）。
+  - `DELETE /api/v1/runs/{run_id}`：停止并隔离残留执行，按登记账本清理本 Run 创建的中间 Git 分支（`sofa/base/*`、`sofa/work/*`、`sofa/ckpt/*`）与临时 Artifacts（保留 `source` 与 `preserve` 匹配分支）。可选 `?no_wait=true`（`sofa delete --no-wait`）先把 Run 持久化为 `DELETING` 并在脱离请求上下文的限时上下文（`context.WithoutCancel` + 5s 步超时）上注册确定性 Dapr delete reminder 后立即返回，清理同样在脱离请求上下文的后台继续；注册失败不会中断清理，而是以非致命的 `warning` 字段回传（CLI 打印到 stderr）；无论同步还是异步，删除成功都会注销 delete/reconcile reminder 并发布 `DELETED` 状态事件（`sofa events watch` 可见）。`sofa delete --timeout <duration>` 可覆盖默认 30s 的 HTTP 客户端超时。
 - **节点操作、分叉演进（`diverge`）、日记插话与人工决策**：
   - `GET /api/v1/runs/{run_id}/nodes/{node_id}`：获取节点轮次历史、检查点列表、结构化日记、分级日志与产物列表。
   - `POST /api/v1/runs/{run_id}/nodes/{node_id}/rerun`：不改动任何配置，推倒当前节点进度从其锁定的 `BaseSHA`（受 `sofa/base/<run>/<node>` 分支防 GC 保护）从头原地重试（递增自身及本 Run 内所有传递下游节点 `epoch` / `merge_epoch` 级联作废待重跑）。

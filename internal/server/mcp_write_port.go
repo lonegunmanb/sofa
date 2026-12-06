@@ -231,7 +231,7 @@ func (s *Server) MCPDeleteRun(ctx context.Context, q mcpserver.RunLifecycleQuery
 	if err != nil {
 		return nil, err
 	}
-	resp, err := s.cfg.Backend.DeleteRun(ctx, runID)
+	resp, err := s.cfg.Backend.DeleteRun(ctx, runID, q.NoWait)
 	if err != nil {
 		return nil, mcpBackendError(err)
 	}

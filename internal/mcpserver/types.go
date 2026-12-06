@@ -109,6 +109,7 @@ type ForkRunResult struct {
 type RunLifecycleQuery struct {
 	RunID  string         `json:"run_id"`
 	Mode   string         `json:"mode,omitempty"`
+	NoWait bool           `json:"no_wait,omitempty"`
 	Caller CallerIdentity `json:"caller,omitempty"`
 }
 

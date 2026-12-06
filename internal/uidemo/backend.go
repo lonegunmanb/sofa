@@ -235,7 +235,7 @@ func (b *DemoBackend) ResumeRun(ctx context.Context, runID string) (*run.ResumeR
 	return &run.ResumeRunResp{Resumed: true, RunID: runID, Status: nextStatus}, nil
 }
 
-func (b *DemoBackend) DeleteRun(ctx context.Context, runID string) (*run.DeleteRunResp, error) {
+func (b *DemoBackend) DeleteRun(ctx context.Context, runID string, _ bool) (*run.DeleteRunResp, error) {
 	b.mu.Lock()
 	if _, ok := b.runs[runID]; !ok {
 		b.mu.Unlock()

@@ -274,13 +274,13 @@ func (c *CachingBackend) ResumeRun(ctx context.Context, runID string) (*run.Resu
 }
 
 // DeleteRun delegates and invalidates the run projection.
-func (c *CachingBackend) DeleteRun(ctx context.Context, runID string) (*run.DeleteRunResp, error) {
+func (c *CachingBackend) DeleteRun(ctx context.Context, runID string, noWait bool) (*run.DeleteRunResp, error) {
 	inner, err := c.innerOrErr()
 	if err != nil {
 		return nil, err
 	}
 	defer c.InvalidateRun(runID)
-	return inner.DeleteRun(ctx, runID)
+	return inner.DeleteRun(ctx, runID, noWait)
 }
 
 // RerunNode delegates and invalidates the run projection.
