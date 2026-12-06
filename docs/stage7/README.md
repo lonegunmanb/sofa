@@ -1,18 +1,19 @@
-# 阶段七（Stage 7）开发总纲：多平台 IM 零信任交互网关 & 控制面 Actor 异步消息解耦架构
+# 阶段七（Stage 7）开发总纲：控制面 Actor 异步消息解耦架构（注：主线 A `082`–`093` IM 网关已挂起 SUSPENDED）
+
+> [!WARNING]
+> **主线 A（`082`–`093` 多平台 IM 零信任交互网关）状态：`SUSPENDED`（已挂起）**
+> 用户尚未决定是否内置支持 IM，**`082`–`093` 全部切片与 [im-gateway-architecture-and-security-design.md](./im-gateway-architecture-and-security-design.md) 当前处于挂起冻结状态**。在未收到用户显式解冻指令前，**严禁开发 `082`–`093`，且任何新功能（如 MCP Server / SEP-3415）均严禁引用、复用或依赖 `082`–`093` 中的任何设计、类型或 Actor**。
 
 > **面向开发与 QC Agent 的强制阅读说明**：
-> 阶段七包含两条正交主线，全部拆解为每个仅涉及单一包层或单一组件（严格控制在 3～6 个核心文件）的保姆级微切片，确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付：
-> 1. **主线 A — 多平台 IM 零信任交互网关（`082`–`093`，共 12 个微切片）**：必须完整阅读本总纲、[im-gateway-architecture-and-security-design.md](./im-gateway-architecture-and-security-design.md) 及对应编号分片蓝图；
+> 阶段七包含以下主线，全部拆解为每个仅涉及单一包层或单一组件（严格控制在 3～6 个核心文件）的保姆级微切片，确保自举开发 Agent（含中小上下文编码模型）在有限上下文内高成功率交付：
+> 1. **主线 A — `[SUSPENDED]` 多平台 IM 零信任交互网关（`082`–`093`，共 12 个微切片 — 已挂起冻结，禁止执行或依赖）**：详见 [im-gateway-architecture-and-security-design.md](./im-gateway-architecture-and-security-design.md)（仅作归档备查）；
 > 2. **主线 B — 控制面 Actor 异步消息解耦、短回合状态机与无锁读取投影（`106`–`112` 含 `108b`，共 8 个微切片，零前端/IM 门禁阻塞，可随时独立推进）**：必须完整阅读本总纲、[actor-async-messaging-and-lock-free-reads-design.md](./actor-async-messaging-and-lock-free-reads-design.md) 及对应编号分片蓝图。
 >
-> 在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`speckit-tasks` 或编写代码之前，严格按文档给定的包路径、接口签名、双模兼容开关与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片合并提前实现后续功能**。
->
-> **⚠️ 强制人工门禁（IM 卡片消息交互 UI `/grill-me` 待定门禁 — NON-NEGOTIABLE）**：
-> 阶段七中 **IM 卡片与消息的具体视觉排版、字段文案、按钮布局及各平台卡片交互细节尚未最终拍板**（`082`–`085` 纯后端安全/租约底座可正常先行推进；一旦推进至 **`086`–`091` 涉及构建或渲染 IM 卡片消息 UI 的切片**，Agent **必须在执行 `/speckit-specify` 或写代码之前立即停下，主动提醒用户先对 IM 卡片消息交互 UI 做一轮 `/grill-me` 对齐定稿**，待更新蓝图并获用户确认后再继续实现！）。
+> 在为任一活跃切片执行 `/speckit-specify`、`/speckit-plan`、`speckit-tasks` 或编写代码之前，严格按文档给定的包路径、接口签名、双模兼容开关与 Red → Green TDD 用例落地，**严禁自行发明替代架构或跨分片合并提前实现后续功能**。
 
 ---
 
-## 1. `/grill-me` 与零信任安全冻结的 12 条核心设计契约
+## 1. `[SUSPENDED]` 主线 A 归档：`/grill-me` 与零信任安全冻结的 12 条核心设计契约（已挂起）
 
 1. **单二进制内置 + `IMLeaseActor`（纯状态短租约）与 `IMConnectionManager`（进程级连接池）物理拆层**：
    - IM 网关直接内置于 `sofa server`，兼容单机 SQLite 与多副本分布式部署；
@@ -58,7 +59,7 @@
 
 ---
 
-## 2. 阶段七微切片索引（`082`–`093`）
+## 2. `[SUSPENDED]` 阶段七主线 A 微切片索引（`082`–`093` — 全部挂起冻结，禁止执行或引用）
 
 | 编号 | 设计文档 | 核心交付物（单切片严格控制在 3～6 个核心文件） | 前置依赖 |
 | :--- | :--- | :--- | :--- |
