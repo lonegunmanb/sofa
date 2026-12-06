@@ -26,6 +26,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/diverge"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
@@ -453,6 +454,16 @@ func dynamicWorkerItem(scope *plan.Plan, parents []*plan.Plan, parent plan.NodeS
 	return workerspec.NamedWorkerItem{}, false
 }
 
+// DivergeInput is one diverge request plus the trusted caller provenance and the lineage depth
+// assigned to the clone. The HTTP entry point passes the zero caller source and depth 0.
+type DivergeInput struct {
+	RunID            string
+	NodeAddr         string
+	Body             run.DivergeRunRequest
+	Caller           session.CallerSource
+	NextLineageDepth uint32
+}
+
 // handleDivergeRun serves POST /api/v1/runs/{run_id}/nodes/{node_id}/diverge.
 func (s *Server) handleDivergeRun(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
@@ -466,73 +477,94 @@ func (s *Server) handleDivergeRun(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid request body: %v", err))
 		return
 	}
-	state, err := s.cfg.Backend.GetRunState(r.Context(), runID)
-	if err != nil {
-		decodeRunBackendError(w, err)
+	resp, apiErr := s.DivergeNode(r.Context(), DivergeInput{
+		RunID:    runID,
+		NodeAddr: nodeAddr,
+		Body:     body,
+	})
+	if apiErr != nil {
+		writeJSON(w, apiErr.Status, apiErr.Payload)
 		return
+	}
+	writeJSON(w, http.StatusCreated, resp)
+}
+
+// DivergeNode branches a Run into a self-contained clone. It is the single orchestration entry shared
+// by the REST handler and the MCP `sofa_diverge_node` tool, so every admission guard, overlay preflight
+// and credential probe can never diverge between the two surfaces.
+func (s *Server) DivergeNode(ctx context.Context, in DivergeInput) (*run.DivergeRunResponse, *apiError) {
+	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
+		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload("server backend or blob store unavailable")}
+	}
+	runID := strings.TrimSpace(in.RunID)
+	nodeAddr := strings.TrimSpace(in.NodeAddr)
+	body := in.Body
+	caller := in.Caller.Normalize()
+	mcpCaller := caller.EffectiveKind() == session.CallerKindMCP
+
+	state, err := s.cfg.Backend.GetRunState(ctx, runID)
+	if err != nil {
+		return nil, runBackendAPIError(err)
+	}
+	if mcpCaller {
+		if quotaErr := s.CheckMCPRunQuota(ctx, int(in.NextLineageDepth)); quotaErr != nil {
+			return nil, &apiError{Status: http.StatusTooManyRequests, Payload: mcpQuotaPayload(quotaErr), Cause: quotaErr}
+		}
 	}
 	summary := findNodeSummary(state, nodeAddr)
 	if summary == nil {
-		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))
-		return
+		return nil, &apiError{Status: http.StatusNotFound,
+			Payload: errorPayload(fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))}
 	}
 	targetAddr := strings.TrimSpace(summary.CanonicalAddress)
 	if targetAddr == "" {
 		targetAddr = strings.TrimSpace(summary.Address)
 	}
 
-	loaded, err := s.loadPlanArchive(r.Context(), state)
+	loaded, err := s.loadPlanArchive(ctx, state)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, redactText(err.Error(), nil))
-		return
+		return nil, &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(redactText(err.Error(), nil))}
 	}
 	targetNode, _, _, _, ok := locatePlanNode(loaded.Plan, targetAddr)
 	if !ok {
-		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q is not part of the compiled plan", targetAddr))
-		return
+		return nil, &apiError{Status: http.StatusNotFound,
+			Payload: errorPayload(fmt.Sprintf("node %q is not part of the compiled plan", targetAddr))}
 	}
 	targetKind := planEditableKind(targetNode.Kind, targetAddr)
 	if targetKind != "worker" && targetKind != "dynamic_worker" && targetKind != "merge" {
-		writeJSONError(w, http.StatusUnprocessableEntity,
-			fmt.Sprintf("node %q has kind %q and cannot be diverged", targetAddr, targetNode.Kind))
-		return
+		return nil, &apiError{Status: http.StatusUnprocessableEntity,
+			Payload: errorPayload(fmt.Sprintf("node %q has kind %q and cannot be diverged", targetAddr, targetNode.Kind))}
 	}
 
 	// Guard 1: every transitive upstream must have succeeded, or the clone would seed a broken DAG.
 	upstream := transitiveUpstream(loaded.Plan, targetAddr)
 	if unfinished := unfinishedUpstreamNodes(state, upstream); len(unfinished) > 0 {
-		writeJSONError(w, http.StatusConflict,
-			fmt.Sprintf("cannot diverge %q: upstream node(s) %s have not succeeded",
-				targetAddr, strings.Join(unfinished, ", ")))
-		return
+		return nil, &apiError{Status: http.StatusConflict, Payload: errorPayload(fmt.Sprintf(
+			"cannot diverge %q: upstream node(s) %s have not succeeded", targetAddr, strings.Join(unfinished, ", ")))}
 	}
 	baseMode, baseErr := parseDivergeBaseMode(body.BaseMode)
 	if baseErr != nil {
-		writeJSONError(w, http.StatusUnprocessableEntity, baseErr.Error())
-		return
+		return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(baseErr.Error())}
 	}
 	overrideMode, modeErr := parseDivergeOverrideMode(body.OverrideMode)
 	if modeErr != nil {
-		writeJSONError(w, http.StatusUnprocessableEntity, modeErr.Error())
-		return
+		return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(modeErr.Error())}
 	}
 	var targetNodeState *actornode.GetNodeStateResp
-	if ns, nsErr := s.cfg.Backend.GetNodeState(r.Context(), runID, targetAddr); nsErr == nil {
+	if ns, nsErr := s.cfg.Backend.GetNodeState(ctx, runID, targetAddr); nsErr == nil {
 		targetNodeState = ns
 	}
 	workHeadSHA, hasWorkHead := divergeWorkHead(summary, targetNodeState)
 	if baseMode == run.DivergeBaseModeWorkHead && !hasWorkHead {
-		writeJSONError(w, http.StatusConflict,
-			fmt.Sprintf("cannot diverge %q from work_head: the node has not committed any work", targetAddr))
-		return
+		return nil, &apiError{Status: http.StatusConflict, Payload: errorPayload(fmt.Sprintf(
+			"cannot diverge %q from work_head: the node has not committed any work", targetAddr))}
 	}
 
 	// Guard 2: resolve the overlays of the diverged reset subgraph only.
 	resetSet := resolveResetSet(loaded.Plan, state, targetAddr)
 	overlays, overrideErr := collectDivergeOverlays(&body, targetAddr, resetSet)
 	if overrideErr != nil {
-		writeJSONError(w, http.StatusUnprocessableEntity, overrideErr.Error())
-		return
+		return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(overrideErr.Error())}
 	}
 
 	// Guard 3: preflight every overlay against the immutable origin source; the merger itself
@@ -541,22 +573,19 @@ func (s *Server) handleDivergeRun(w http.ResponseWriter, r *http.Request) {
 	if pfErr != nil {
 		var diagErr *divergeDiagnosticsError
 		if errors.As(pfErr, &diagErr) {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
 				"error":       diagErr.Error(),
 				"diagnostics": diagErr.Diagnostics,
-			})
-			return
+			}}
 		}
-		writeJSONError(w, http.StatusUnprocessableEntity, redactText(pfErr.Error(), nil))
-		return
+		return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: errorPayload(redactText(pfErr.Error(), nil))}
 	}
 
 	// Guard 4: an override may not smuggle in host execution the control plane has not accepted.
 	// This is deliberately 403 (not the 422 handleForkRun uses) because the request is well formed
 	// and the operator is simply not allowed to run on the host here.
 	if preflight.hasHostSandbox && !s.hostSandboxAllowed() {
-		writeJSONError(w, http.StatusForbidden, hostSandboxRejection)
-		return
+		return nil, &apiError{Status: http.StatusForbidden, Payload: errorPayload(hostSandboxRejection)}
 	}
 
 	// Guard 5: credentials. Only the target namespace, the global tier and this request's explicit
@@ -581,33 +610,30 @@ func (s *Server) handleDivergeRun(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if len(pending) > 0 {
-		pf, checkErr := s.cfg.Backend.PreflightCheck(r.Context(), &config.PreflightCheckReq{
+		pf, checkErr := s.cfg.Backend.PreflightCheck(ctx, &config.PreflightCheckReq{
 			Namespace:    targetNS,
 			RunID:        newRunID,
 			RequiredKeys: pending,
 		})
 		if checkErr != nil {
-			writeVarsBackendError(w, checkErr)
-			return
+			return nil, varsBackendAPIError(checkErr)
 		}
 		if pf != nil && (!pf.OK || len(pf.MissingKeys) > 0) {
-			writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			return nil, &apiError{Status: http.StatusUnprocessableEntity, Payload: map[string]any{
 				"error":        "missing required environment variables or secrets",
 				"missing_keys": pf.MissingKeys,
-			})
-			return
+			}}
 		}
 	}
 
 	// Configuration precondition, checked only after every request guard: an unconfigured anchorer is
 	// a server-side problem, so it must never mask a 404/409/422/403 that describes the request.
 	if s.cfg.BranchAnchorer == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "branch anchoring is not configured on this server")
-		return
+		return nil, &apiError{Status: http.StatusServiceUnavailable, Payload: errorPayload("branch anchoring is not configured on this server")}
 	}
 
 	sensitiveValues := append(sortedMapValues(body.Envs), sortedMapValues(body.Secrets)...)
-	clone, cloneErr := s.cloneDivergeRun(r.Context(), divergeCloneInput{
+	clone, cloneErr := s.cloneDivergeRun(ctx, divergeCloneInput{
 		source:       state,
 		newRunID:     newRunID,
 		namespace:    targetNS,
@@ -621,19 +647,20 @@ func (s *Server) handleDivergeRun(w http.ResponseWriter, r *http.Request) {
 		envs:         body.Envs,
 		secrets:      body.Secrets,
 		sensitive:    sensitiveValues,
+		caller:       caller,
+		lineageDepth: in.NextLineageDepth,
 	})
 	if cloneErr != nil {
-		writeJSONError(w, http.StatusBadRequest, redactText(cloneErr.Error(), sensitiveValues))
-		return
+		return nil, &apiError{Status: http.StatusBadRequest, Payload: errorPayload(redactText(cloneErr.Error(), sensitiveValues))}
 	}
-	writeJSON(w, http.StatusCreated, run.DivergeRunResponse{
+	return &run.DivergeRunResponse{
 		RunID:            clone.runID,
 		ParentRunID:      runID,
 		DivergedFromNode: targetAddr,
 		BaseMode:         baseMode,
 		Namespace:        targetNS,
 		Status:           clone.status,
-	})
+	}, nil
 }
 
 func sortedMapValues(in map[string]string) []string {
@@ -1015,6 +1042,8 @@ type divergeCloneInput struct {
 	envs         map[string]string
 	secrets      map[string]string
 	sensitive    []string
+	caller       session.CallerSource
+	lineageDepth uint32
 }
 
 // divergeCloneResult reports the started Run.
@@ -1086,6 +1115,8 @@ func (s *Server) cloneDivergeRun(ctx context.Context, in divergeCloneInput) (*di
 			DivergedFromNode: in.targetAddr,
 			BaseMode:         in.baseMode,
 		},
+		CreatedBy:           in.caller.Normalize(),
+		MCPLineageDepth:     in.lineageDepth,
 		SeededNodes:         buildSeededNodes(in, reused),
 		SeededArtifacts:     seededArtifacts,
 		SeededLedgerEntries: ledgerEntries,

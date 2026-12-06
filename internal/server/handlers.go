@@ -628,6 +628,42 @@ type planStartError struct {
 	Payload any
 }
 
+// apiError is a transport-neutral HTTP-shaped failure produced by a shared orchestration entry. The
+// REST handler writes Status/Payload verbatim, while the MCP port inspects Cause to decide whether the
+// failure must surface as JSON-RPC `-32024` or `-32025` instead of a business-text tool error.
+type apiError struct {
+	Status  int
+	Payload any
+	Cause   error
+}
+
+// runBackendAPIError maps a run backend failure onto the REST contract, preserving the typed cause so
+// the MCP port can react to it.
+func runBackendAPIError(err error) *apiError {
+	switch {
+	case errors.Is(err, run.ErrRunNotFound), errors.Is(err, run.ErrNodeNotFound):
+		return &apiError{Status: http.StatusNotFound, Payload: errorPayload(err.Error()), Cause: err}
+	case errors.Is(err, run.ErrRunConflict):
+		return &apiError{Status: http.StatusConflict, Payload: errorPayload(err.Error()), Cause: err}
+	default:
+		return &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error()), Cause: err}
+	}
+}
+
+// varsBackendAPIError maps a variable backend failure onto the REST contract, preserving the cause.
+func varsBackendAPIError(err error) *apiError {
+	switch {
+	case errors.Is(err, config.ErrKindConflict):
+		return &apiError{Status: http.StatusConflict, Payload: errorPayload(err.Error()), Cause: err}
+	case errors.Is(err, config.ErrInvalidKeyName),
+		errors.Is(err, config.ErrInvalidScope),
+		errors.Is(err, config.ErrInvalidVarValue):
+		return &apiError{Status: http.StatusBadRequest, Payload: errorPayload(err.Error()), Cause: err}
+	default:
+		return &apiError{Status: http.StatusInternalServerError, Payload: errorPayload(err.Error()), Cause: err}
+	}
+}
+
 func errorPayload(msg string) map[string]any { return map[string]any{"error": msg} }
 
 // planBlobKeyForAttempt returns a plan blob key unique to one upload attempt. RunActor downloads the
@@ -2229,6 +2265,8 @@ type RespondDecisionRequest struct {
 	SelectedOption string
 	AnswerText     string
 	Answers        map[string]node.DecisionAnswer
+	// Source is the trusted caller provenance forwarded to the owning Actor.
+	Source session.CallerSource
 }
 
 // DecisionResolution reports which Actor resolved the card and the payload to project back.
@@ -2255,6 +2293,7 @@ func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest
 			CardID:         cardID,
 			SelectedOption: req.SelectedOption,
 			AnswerText:     req.AnswerText,
+			Source:         req.Source.Normalize(),
 		})
 		if err != nil {
 			return nil, err
@@ -2272,6 +2311,7 @@ func (s *Server) RespondDecision(ctx context.Context, req RespondDecisionRequest
 		AnswerText:     req.AnswerText,
 		Answers:        req.Answers,
 		RunPaused:      runPaused,
+		Source:         req.Source.Normalize(),
 	})
 	if err != nil {
 		return nil, err

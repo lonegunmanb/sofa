@@ -121,8 +121,9 @@ func New(cfg Config) (*Handler, error) {
 		Title:   "sofa control plane",
 		Version: Version,
 	}, &mcp.ServerOptions{
-		Instructions: "Read-only observability over sofaware factory runs. " +
-			"Sensitive values are always masked and artifact HTML is never returned.",
+		Instructions: "Control plane for sofaware factory runs. Sensitive values are always masked, " +
+			"artifact HTML is never returned, and sensitive variables are never writable. Write tools " +
+			"return JSON-RPC -32024 when a capability ceiling is crossed and -32025 when an opt-in fuse trips.",
 		InitializedHandler: h.onInitialized,
 		Capabilities: &mcp.ServerCapabilities{
 			// SEP-3415 is negotiated as an extension; Experimental mirrors the same settings for
@@ -134,6 +135,8 @@ func New(cfg Config) (*Handler, error) {
 
 	registerResources(server, h)
 	registerReadTools(server, h)
+	registerWriteTools(server, h)
+	server.AddReceivingMiddleware(protocolErrorMiddleware)
 
 	h.httpHandler = mcp.NewStreamableHTTPHandler(
 		func(*http.Request) *mcp.Server { return server },

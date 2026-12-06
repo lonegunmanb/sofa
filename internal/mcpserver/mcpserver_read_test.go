@@ -1307,16 +1307,20 @@ func TestMCPReadTools_LogTailCapSensitiveMaskAndDecisionDeeplink(t *testing.T) {
 	cs := connectMCP(t, f, mcpTestToken)
 	ctx := context.Background()
 
-	t.Run("tool list is exactly the seven read-only tools", func(t *testing.T) {
+	t.Run("tool list is the seven read-only tools plus the eleven write tools", func(t *testing.T) {
 		res, err := cs.ListTools(ctx, nil)
 		require.NoError(t, err)
-		names := make([]string, 0, len(res.Tools))
+		var readOnly, writable []string
 		for _, tool := range res.Tools {
-			names = append(names, tool.Name)
 			require.NotNil(t, tool.Annotations, "tool %s must declare annotations", tool.Name)
-			assert.True(t, tool.Annotations.ReadOnlyHint, "tool %s must be read-only", tool.Name)
+			if tool.Annotations.ReadOnlyHint {
+				readOnly = append(readOnly, tool.Name)
+			} else {
+				writable = append(writable, tool.Name)
+			}
 		}
-		sort.Strings(names)
+		sort.Strings(readOnly)
+		sort.Strings(writable)
 		assert.Equal(t, []string{
 			"sofa_get_decision_brief",
 			"sofa_get_node",
@@ -1325,7 +1329,22 @@ func TestMCPReadTools_LogTailCapSensitiveMaskAndDecisionDeeplink(t *testing.T) {
 			"sofa_list_runs",
 			"sofa_list_vars",
 			"sofa_query_node_logs",
-		}, names)
+		}, readOnly)
+		// Slice 117 adds exactly eleven control-plane write tools; none of them may claim to be
+		// read-only, otherwise a client could auto-approve a mutation.
+		assert.Equal(t, []string{
+			"sofa_delete_run",
+			"sofa_delete_var",
+			"sofa_diverge_node",
+			"sofa_fork_run",
+			"sofa_mint_plan_upload",
+			"sofa_pause_run",
+			"sofa_post_board_message",
+			"sofa_rerun_node",
+			"sofa_respond_decision",
+			"sofa_resume_run",
+			"sofa_upsert_vars",
+		}, writable)
 	})
 
 	t.Run("list runs clamps the limit", func(t *testing.T) {

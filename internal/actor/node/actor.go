@@ -1048,7 +1048,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	}
 
 	if reason := strings.TrimSpace(req.Reason); reason != "" {
-		rec := appendInterjectionLocked(&state, "", "[Rework Required] "+reason, false, now)
+		rec := appendInterjectionLocked(&state, "", "[Rework Required] "+reason, false, session.CallerSource{}, now)
 		// A rework instruction is host-originated, so it is recorded on the timeline for replay but
 		// never counted as an unanswered human message. The entry carries the queue identity it
 		// mirrors, exactly like EnqueueInterjection, so the bootstrap consumes the FIFO record
@@ -1587,7 +1587,7 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 		card.UpdatedAt = now
 		card.AnsweredAt = &now
 		state.DecisionCards[cardIdx] = card
-		a.appendDecisionResponseEntryLocked(&state, card, now)
+		a.appendDecisionResponseEntryLocked(&state, card, req.Source, now)
 		if state.Status == StatusWaitingHuman {
 			state.Status = StatusRunning
 		}
@@ -1653,10 +1653,10 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 		card.UpdatedAt = now
 		card.AnsweredAt = &now
 		state.DecisionCards[cardIdx] = card
-		a.appendDecisionResponseEntryLocked(&state, card, now)
+		a.appendDecisionResponseEntryLocked(&state, card, req.Source, now)
 
 		msg := formatDecisionInterjection(card)
-		appendInterjectionLocked(&state, decisionInterjectionID(card.CardID), msg, false, now)
+		appendInterjectionLocked(&state, decisionInterjectionID(card.CardID), msg, false, req.Source, now)
 		confirmAwaitingInterjectionsLocked(&state, now)
 
 	default:
@@ -2307,7 +2307,7 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 		}
 	}
 
-	rec := appendInterjectionLocked(&state, req.ID, msg, req.WaitForConfirmation, now)
+	rec := appendInterjectionLocked(&state, req.ID, msg, req.WaitForConfirmation, req.Source, now)
 	// The human message belongs to the epoch the human wrote it in, so it is recorded before any
 	// epoch bump of the resume path below. The entry is tagged with the queue identity so a later
 	// bootstrap consumes the FIFO record instead of delivering the same message twice.
@@ -3788,7 +3788,7 @@ func (a *NodeActor) appendDecisionRequestEntryLocked(state *persistedNodeState, 
 }
 
 // appendDecisionResponseEntryLocked records an answered card as a decision_response entry.
-func (a *NodeActor) appendDecisionResponseEntryLocked(state *persistedNodeState, card DecisionCard, now time.Time) *session.ConversationEntry {
+func (a *NodeActor) appendDecisionResponseEntryLocked(state *persistedNodeState, card DecisionCard, source session.CallerSource, now time.Time) *session.ConversationEntry {
 	text := card.AnswerText
 	if strings.TrimSpace(text) == "" {
 		text = card.SelectedOption
@@ -3803,6 +3803,7 @@ func (a *NodeActor) appendDecisionResponseEntryLocked(state *persistedNodeState,
 	entry.DecisionKind = string(card.Kind)
 	entry.Question = card.Question
 	entry.SelectedOption = card.SelectedOption
+	entry.Source = source.Normalize()
 	return entry
 }
 
@@ -3841,7 +3842,7 @@ func archiveConversationLocked(state *persistedNodeState) {
 	}
 }
 
-func appendInterjectionLocked(state *persistedNodeState, explicitID, message string, waitForConfirmation bool, now time.Time) InterjectionRecord {
+func appendInterjectionLocked(state *persistedNodeState, explicitID, message string, waitForConfirmation bool, source session.CallerSource, now time.Time) InterjectionRecord {
 	id := strings.TrimSpace(explicitID)
 	if id == "" {
 		id = uuid.NewString()
@@ -3850,6 +3851,7 @@ func appendInterjectionLocked(state *persistedNodeState, explicitID, message str
 		ID:                  id,
 		Message:             message,
 		WaitForConfirmation: waitForConfirmation,
+		Source:              source.Normalize(),
 	})
 	rec := InterjectionRecord{
 		ID:                  id,

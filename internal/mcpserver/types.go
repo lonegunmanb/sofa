@@ -35,8 +35,12 @@ const (
 	sensitiveMaskLiteral = "<sensitive>"
 )
 
-// Service is the read-only control-plane port the MCP surface needs. Every method is a projection
-// of state the REST API already serves, so callers keep a single source of truth.
+// Service is the control-plane port the MCP surface needs. Every method is a projection of state the
+// REST API already serves, so callers keep a single source of truth.
+//
+// The port is consumer-owned on purpose: internal/server imports this package to mount /mcp, so this
+// package must never import internal/server. The write methods therefore live here and are
+// implemented by *server.Server on top of the very same orchestration the REST handlers use.
 //
 // The MCP prefix keeps the port methods distinguishable from the REST handlers they delegate to.
 type Service interface {
@@ -50,6 +54,169 @@ type Service interface {
 	MCPFindArtifact(ctx context.Context, q ArtifactQuery) (*ArtifactProjection, error)
 	MCPSensitiveValues(ctx context.Context, runID string) ([]string, error)
 	MCPWorkerCapacity(ctx context.Context) (json.RawMessage, error)
+
+	MCPMintPlanUpload(ctx context.Context, q MintUploadQuery) (*MintUploadResult, error)
+	MCPForkRun(ctx context.Context, q ForkRunQuery) (*ForkRunResult, error)
+	MCPPauseRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
+	MCPResumeRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
+	MCPDeleteRun(ctx context.Context, q RunLifecycleQuery) (*RunLifecycleResult, error)
+	MCPRerunNode(ctx context.Context, q RerunNodeQuery) (*RerunNodeResult, error)
+	MCPDivergeNode(ctx context.Context, q DivergeNodeQuery) (*DivergeNodeResult, error)
+	MCPPostBoardMessage(ctx context.Context, q BoardMessageQuery) (*BoardMessageResult, error)
+	MCPRespondDecision(ctx context.Context, q RespondDecisionQuery) (*DecisionResolutionView, error)
+	MCPUpsertVars(ctx context.Context, q UpsertVarsQuery) (*VarsWriteResult, error)
+	MCPDeleteVar(ctx context.Context, q DeleteVarQuery) (*VarsWriteResult, error)
+}
+
+// CallerIdentity is the trusted caller provenance derived from the MCP handshake. The server port
+// turns it into a session.CallerSource, so an MCP-authored board message or decision answer is
+// fenced in the worker prompt exactly like every other MCP record.
+type CallerIdentity struct {
+	Kind       session.CallerKind `json:"kind,omitempty"`
+	ClientName string             `json:"client_name,omitempty"`
+}
+
+// MintUploadQuery requests a single-use `.sofaplan` upload ticket.
+type MintUploadQuery struct {
+	Namespace string         `json:"namespace,omitempty"`
+	Caller    CallerIdentity `json:"caller,omitempty"`
+}
+
+// MintUploadResult is the ticket envelope returned to the client.
+type MintUploadResult struct {
+	UploadURL string    `json:"upload_url"`
+	RunID     string    `json:"run_id"`
+	ExpiresAt time.Time `json:"expires_at"`
+}
+
+// ForkRunQuery selects the parent Run and the variable overrides of a fork. The namespace is always
+// inherited from the parent, so there is deliberately no namespace field here.
+type ForkRunQuery struct {
+	RunID  string                     `json:"run_id"`
+	Vars   map[string]json.RawMessage `json:"vars,omitempty"`
+	Caller CallerIdentity             `json:"caller,omitempty"`
+}
+
+// ForkRunResult reports the derived Run.
+type ForkRunResult struct {
+	RunID      string        `json:"run_id"`
+	Namespace  string        `json:"namespace,omitempty"`
+	Status     run.RunStatus `json:"status,omitempty"`
+	PlanSHA256 string        `json:"plan_sha256,omitempty"`
+}
+
+// RunLifecycleQuery addresses one pause/resume/delete operation. Mode is only meaningful for pause.
+type RunLifecycleQuery struct {
+	RunID  string         `json:"run_id"`
+	Mode   string         `json:"mode,omitempty"`
+	Caller CallerIdentity `json:"caller,omitempty"`
+}
+
+// RunLifecycleResult reports the resulting run status.
+type RunLifecycleResult struct {
+	RunID  string        `json:"run_id"`
+	Status run.RunStatus `json:"status,omitempty"`
+}
+
+// RerunNodeQuery selects one node to re-execute.
+type RerunNodeQuery struct {
+	RunID    string         `json:"run_id"`
+	NodeAddr string         `json:"node_addr"`
+	Caller   CallerIdentity `json:"caller,omitempty"`
+}
+
+// RerunNodeResult reports the re-queued node.
+type RerunNodeResult struct {
+	RunID    string `json:"run_id"`
+	NodeAddr string `json:"node_addr"`
+	Status   string `json:"status,omitempty"`
+}
+
+// DivergeNodeQuery selects one node to branch into a self-contained clone.
+type DivergeNodeQuery struct {
+	RunID        string         `json:"run_id"`
+	NodeAddr     string         `json:"node_addr"`
+	OverrideMode string         `json:"override_mode,omitempty"`
+	HCLOverride  string         `json:"hcl_override,omitempty"`
+	BaseMode     string         `json:"base_mode,omitempty"`
+	Caller       CallerIdentity `json:"caller,omitempty"`
+}
+
+// DivergeNodeResult reports the derived Run.
+type DivergeNodeResult struct {
+	RunID            string        `json:"run_id"`
+	ParentRunID      string        `json:"parent_run_id,omitempty"`
+	DivergedFromNode string        `json:"diverged_from_node,omitempty"`
+	BaseMode         string        `json:"base_mode,omitempty"`
+	Namespace        string        `json:"namespace,omitempty"`
+	Status           run.RunStatus `json:"status,omitempty"`
+}
+
+// BoardMessageQuery posts one human-visible message onto a node's board conversation.
+type BoardMessageQuery struct {
+	RunID               string         `json:"run_id"`
+	NodeAddr            string         `json:"node_addr"`
+	Message             string         `json:"message"`
+	WaitForConfirmation bool           `json:"wait_for_confirmation,omitempty"`
+	Caller              CallerIdentity `json:"caller,omitempty"`
+}
+
+// BoardMessageResult reports the queued interjection.
+type BoardMessageResult struct {
+	ID          string `json:"id"`
+	Status      string `json:"status,omitempty"`
+	Epoch       uint64 `json:"epoch,omitempty"`
+	AutoResumed bool   `json:"auto_resumed,omitempty"`
+}
+
+// RespondDecisionQuery answers exactly one decision card. NodeAddr may be empty: the server resolves
+// the owning node (including a RunActor-owned merge trap) from the card id.
+type RespondDecisionQuery struct {
+	RunID          string                         `json:"run_id"`
+	CardID         string                         `json:"card_id"`
+	NodeAddr       string                         `json:"node_addr,omitempty"`
+	SelectedOption string                         `json:"selected_option,omitempty"`
+	AnswerText     string                         `json:"answer_text,omitempty"`
+	Answers        map[string]node.DecisionAnswer `json:"answers,omitempty"`
+	Caller         CallerIdentity                 `json:"caller,omitempty"`
+}
+
+// DecisionResolutionView reports which Actor resolved the card.
+type DecisionResolutionView struct {
+	RunID    string `json:"run_id"`
+	NodeAddr string `json:"node_addr,omitempty"`
+	Target   string `json:"target"`
+	Payload  any    `json:"payload,omitempty"`
+}
+
+// VarWriteEntry is one variable to upsert.
+type VarWriteEntry struct {
+	Name      string          `json:"name"`
+	Value     json.RawMessage `json:"value"`
+	Sensitive bool            `json:"sensitive,omitempty"`
+}
+
+// UpsertVarsQuery writes variables at the global or namespace tier only.
+type UpsertVarsQuery struct {
+	Scope     string          `json:"scope"`
+	Namespace string          `json:"namespace,omitempty"`
+	Entries   []VarWriteEntry `json:"entries"`
+	Caller    CallerIdentity  `json:"caller,omitempty"`
+}
+
+// DeleteVarQuery removes one variable at the global or namespace tier only.
+type DeleteVarQuery struct {
+	Scope     string         `json:"scope"`
+	Namespace string         `json:"namespace,omitempty"`
+	Name      string         `json:"name"`
+	Caller    CallerIdentity `json:"caller,omitempty"`
+}
+
+// VarsWriteResult reports the scope that was written and the affected names.
+type VarsWriteResult struct {
+	Scope     string   `json:"scope"`
+	Namespace string   `json:"namespace,omitempty"`
+	Names     []string `json:"names"`
 }
 
 // RunListQuery filters the run list projection.
