@@ -1,0 +1,869 @@
+package uidemo
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/lonegunmanb/sofa/internal/actor/config"
+	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+)
+
+// EventPublisher receives JSON-encoded PubSub payloads to fan out over the server's WSHub.
+type EventPublisher func(ctx context.Context, topic string, payload []byte) error
+
+type storedConfigVar struct {
+	Value     json.RawMessage
+	Sensitive bool
+	UpdatedAt time.Time
+}
+
+// DemoBackend is a thread-safe in-memory implementation of server.Backend supporting interactive
+// mutations and WebSocket event notifications for local Web UI inspection.
+type DemoBackend struct {
+	mu      sync.Mutex
+	now     func() time.Time
+	blobs   *MemBlobStore
+	publish EventPublisher
+
+	runs         map[string]*run.GetRunStateResp
+	runOrder     []string
+	nodes        map[string]*node.GetNodeStateResp // key: runID + "\x00" + canonicalNodeAddr
+	envs         map[string]config.EnvEntry        // key: scope|ns|runID|name
+	secrets      map[string]config.SecretMeta      // key: scope|ns|runID|name
+	vars         map[string]storedConfigVar        // key: scope|ns|runID|name
+	nextMsgSeq   uint64
+	nextEventSeq uint64
+}
+
+// NewDemoBackend creates an empty DemoBackend wired to blobs.
+func NewDemoBackend(blobs *MemBlobStore, now func() time.Time) *DemoBackend {
+	if now == nil {
+		now = func() time.Time { return time.Now().UTC() }
+	}
+	return &DemoBackend{
+		now:        now,
+		blobs:      blobs,
+		runs:       make(map[string]*run.GetRunStateResp),
+		nodes:      make(map[string]*node.GetNodeStateResp),
+		envs:       make(map[string]config.EnvEntry),
+		secrets:    make(map[string]config.SecretMeta),
+		vars:       make(map[string]storedConfigVar),
+		nextMsgSeq: 100,
+	}
+}
+
+// SetPublisher attaches the WebSocket event publisher (typically Server.HandlePubSubEvent).
+func (b *DemoBackend) SetPublisher(pub EventPublisher) {
+	b.mu.Lock()
+	b.publish = pub
+	b.mu.Unlock()
+}
+
+func nodeKey(runID, addr string) string {
+	return runID + "\x00" + addr
+}
+
+func scopeKey(scope config.Scope, ns, runID, name string) string {
+	return string(scope) + "|" + config.NormalizeNamespace(ns) + "|" + runID + "|" + name
+}
+
+func cloneJSON[T any](src *T) (*T, error) {
+	raw, err := json.Marshal(src)
+	if err != nil {
+		return nil, err
+	}
+	var dst T
+	if err := json.Unmarshal(raw, &dst); err != nil {
+		return nil, err
+	}
+	return &dst, nil
+}
+
+func (b *DemoBackend) emitRunEvent(ctx context.Context, evType, runID, nodeAddr string, epoch uint64, extra map[string]any) {
+	b.mu.Lock()
+	pub := b.publish
+	b.nextEventSeq++
+	now := b.now()
+	b.mu.Unlock()
+	if pub == nil {
+		return
+	}
+	payload := map[string]any{
+		"type":      evType,
+		"run_id":    runID,
+		"node_addr": nodeAddr,
+		"epoch":     epoch,
+		"timestamp": now,
+	}
+	for k, v := range extra {
+		payload[k] = v
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	_ = pub(ctx, run.DefaultRunEventsTopic, raw)
+}
+
+func (b *DemoBackend) ListRuns(_ context.Context, req *run.ListRunsReq) (*run.ListRunsResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	out := make([]run.RunSummary, 0, len(b.runOrder))
+	for _, id := range b.runOrder {
+		st, ok := b.runs[id]
+		if !ok {
+			continue
+		}
+		if req != nil {
+			if ns := strings.TrimSpace(req.Namespace); ns != "" && st.Namespace != ns {
+				continue
+			}
+			if req.Status != "" && st.Status != req.Status {
+				continue
+			}
+		}
+		out = append(out, run.RunSummary{
+			RunID:        st.RunID,
+			Namespace:    st.Namespace,
+			Status:       st.Status,
+			PlanBlobKey:  st.PlanBlobKey,
+			PlanSHA256:   st.PlanSHA256,
+			ErrorMessage: st.ErrorMessage,
+			CreatedAt:    st.CreatedAt,
+			UpdatedAt:    st.UpdatedAt,
+		})
+	}
+	return &run.ListRunsResp{Runs: out}, nil
+}
+
+func (b *DemoBackend) StartRun(ctx context.Context, req *run.StartRunReq) (*run.StartRunResp, error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: start request is nil", run.ErrRunConflict)
+	}
+	b.mu.Lock()
+	now := b.now()
+	runID := strings.TrimSpace(req.RunID)
+	if runID == "" {
+		runID = fmt.Sprintf("demo-run-%d", now.UnixNano())
+	}
+	ns := config.NormalizeNamespace(req.Namespace)
+	st := &run.GetRunStateResp{
+		RunID:       runID,
+		Namespace:   ns,
+		Status:      run.RunStatusRunning,
+		PlanBlobKey: req.PlanBlobKey,
+		PlanSHA256:  req.PlanSHA256,
+		CreatedAt:   now,
+		UpdatedAt:   now,
+		Nodes: []run.NodeRunSummary{
+			{
+				Address:          "worker.submitted_entry",
+				CanonicalAddress: "worker.submitted_entry",
+				Kind:             "worker",
+				Status:           node.StatusRunning,
+				CurrentEpoch:     1,
+			},
+		},
+	}
+	b.runs[runID] = st
+	b.runOrder = append([]string{runID}, b.runOrder...)
+	b.nodes[nodeKey(runID, "worker.submitted_entry")] = &node.GetNodeStateResp{
+		RunID:        runID,
+		NodeAddr:     "worker.submitted_entry",
+		CurrentEpoch: 1,
+		Status:       node.StatusRunning,
+	}
+	b.mu.Unlock()
+
+	b.emitRunEvent(ctx, "run.started", runID, "", 0, map[string]any{"status": run.RunStatusRunning})
+	return &run.StartRunResp{
+		Accepted: true,
+		RunID:    runID,
+		Status:   run.RunStatusRunning,
+	}, nil
+}
+
+func (b *DemoBackend) GetRunState(_ context.Context, runID string) (*run.GetRunStateResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, ok := b.runs[runID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
+	}
+	return cloneJSON(st)
+}
+
+func (b *DemoBackend) PauseRun(ctx context.Context, runID string, _ *run.PauseRunReq) (*run.PauseRunResp, error) {
+	b.mu.Lock()
+	st, ok := b.runs[runID]
+	if !ok {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
+	}
+	st.ManualPaused = true
+	st.Status = run.RunStatusPaused
+	st.UpdatedAt = b.now()
+	b.mu.Unlock()
+
+	b.emitRunEvent(ctx, "run.paused", runID, "", 0, map[string]any{"status": run.RunStatusPaused})
+	return &run.PauseRunResp{Paused: true, RunID: runID, Status: run.RunStatusPaused}, nil
+}
+
+func (b *DemoBackend) ResumeRun(ctx context.Context, runID string) (*run.ResumeRunResp, error) {
+	b.mu.Lock()
+	st, ok := b.runs[runID]
+	if !ok {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
+	}
+	st.ManualPaused = false
+	nextStatus := b.recomputeRunStatusLocked(st)
+	st.Status = nextStatus
+	st.UpdatedAt = b.now()
+	b.mu.Unlock()
+
+	b.emitRunEvent(ctx, "run.resumed", runID, "", 0, map[string]any{"status": nextStatus})
+	return &run.ResumeRunResp{Resumed: true, RunID: runID, Status: nextStatus}, nil
+}
+
+func (b *DemoBackend) DeleteRun(ctx context.Context, runID string) (*run.DeleteRunResp, error) {
+	b.mu.Lock()
+	if _, ok := b.runs[runID]; !ok {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
+	}
+	delete(b.runs, runID)
+	filtered := make([]string, 0, len(b.runOrder))
+	for _, id := range b.runOrder {
+		if id != runID {
+			filtered = append(filtered, id)
+		}
+	}
+	b.runOrder = filtered
+	for k := range b.nodes {
+		if strings.HasPrefix(k, runID+"\x00") {
+			delete(b.nodes, k)
+		}
+	}
+	b.mu.Unlock()
+
+	b.emitRunEvent(ctx, "run.deleted", runID, "", 0, map[string]any{"status": run.RunStatusDeleted})
+	return &run.DeleteRunResp{Deleted: true, Status: run.RunStatusDeleted}, nil
+}
+
+func (b *DemoBackend) RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error) {
+	if req == nil || strings.TrimSpace(req.NodeAddr) == "" {
+		return nil, fmt.Errorf("%w: node_addr is required", run.ErrNodeNotFound)
+	}
+	b.mu.Lock()
+	st, ok := b.runs[runID]
+	if !ok {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
+	}
+	idx := -1
+	canonical := req.NodeAddr
+	for i := range st.Nodes {
+		if st.Nodes[i].CanonicalAddress == req.NodeAddr || st.Nodes[i].Address == req.NodeAddr {
+			idx = i
+			if st.Nodes[i].CanonicalAddress != "" {
+				canonical = st.Nodes[i].CanonicalAddress
+			}
+			break
+		}
+	}
+	if idx < 0 {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", run.ErrNodeNotFound, req.NodeAddr)
+	}
+	now := b.now()
+	newEpoch := st.Nodes[idx].CurrentEpoch + 1
+	st.Nodes[idx].CurrentEpoch = newEpoch
+	st.Nodes[idx].Status = node.StatusRunning
+	st.Nodes[idx].ErrorMessage = ""
+	if !st.ManualPaused {
+		st.Status = b.recomputeRunStatusLocked(st)
+	}
+	st.UpdatedAt = now
+
+	ns, ok := b.nodes[nodeKey(runID, canonical)]
+	if !ok {
+		ns = &node.GetNodeStateResp{RunID: runID, NodeAddr: canonical}
+		b.nodes[nodeKey(runID, canonical)] = ns
+	}
+	ns.CurrentEpoch = newEpoch
+	ns.Status = node.StatusRunning
+	ns.LastError = ""
+	if req.ClearConversation {
+		ns.Conversation = nil
+		ns.PendingUnrepliedHumanCount = 0
+	} else {
+		b.nextMsgSeq++
+		ns.Conversation = append(ns.Conversation, session.ConversationEntry{
+			ID:          fmt.Sprintf("rerun-%d", b.nextMsgSeq),
+			TimelineSeq: nextTimelineSeq(ns.Conversation),
+			Epoch:       newEpoch,
+			Kind:        session.ConversationKindRerunDivider,
+			Text:        fmt.Sprintf("Operator triggered rerun (epoch %d): %s", newEpoch, strings.TrimSpace(req.Reason)),
+			CreatedAt:   now,
+		})
+	}
+	runStatus := st.Status
+	b.mu.Unlock()
+
+	// Write an initial log shard for the new epoch so cross-epoch log view shows the transition.
+	if b.blobs != nil {
+		ev := daemon.LogEvent{
+			Timestamp:   now,
+			RunID:       runID,
+			NodeAddr:    canonical,
+			Epoch:       newEpoch,
+			ProcessID:   "worker-gpu-h100-01",
+			EventID:     fmt.Sprintf("rerun-start-%d", newEpoch),
+			Kind:        "system",
+			Text:        fmt.Sprintf("Started rerun epoch %d (reason: %s)", newEpoch, strings.TrimSpace(req.Reason)),
+			SessionRole: "worker",
+			Round:       1,
+		}
+		if line, err := json.Marshal(ev); err == nil {
+			_ = b.blobs.AppendBytes(daemon.NodeLogBlobKey(runID, canonical, newEpoch), append(line, '\n'))
+		}
+	}
+
+	b.emitRunEvent(ctx, "node.rerun", runID, canonical, newEpoch, map[string]any{"status": node.StatusRunning})
+	return &run.RerunNodeResp{
+		Accepted:  true,
+		RunStatus: runStatus,
+	}, nil
+}
+
+func (b *DemoBackend) ListDecisions(_ context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, ok := b.runs[runID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
+	}
+	var out []node.DecisionCard
+	collect := func(cards []node.DecisionCard) {
+		for _, c := range cards {
+			if req != nil {
+				if req.NodeAddr != "" && c.NodeAddr != req.NodeAddr {
+					continue
+				}
+				if req.Status != "" && c.Status != req.Status {
+					continue
+				}
+			}
+			cp, err := cloneJSON(&c)
+			if err == nil && cp != nil {
+				out = append(out, *cp)
+			}
+		}
+	}
+	collect(st.TrapDecisions)
+	for _, n := range st.Nodes {
+		canonical := n.CanonicalAddress
+		if canonical == "" {
+			canonical = n.Address
+		}
+		if ns, ok := b.nodes[nodeKey(runID, canonical)]; ok {
+			collect(ns.DecisionCards)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].CreatedAt.After(out[j].CreatedAt)
+	})
+	return &run.ListDecisionsResp{RunID: runID, Decisions: out}, nil
+}
+
+func (b *DemoBackend) ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr string) (*run.ListDecisionsResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	st, ok := b.runs[runID]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
+	}
+	var out []node.DecisionCard
+	for _, c := range st.TrapDecisions {
+		if c.NodeAddr == nodeAddr {
+			if cp, err := cloneJSON(&c); err == nil && cp != nil {
+				out = append(out, *cp)
+			}
+		}
+	}
+	return &run.ListDecisionsResp{RunID: runID, Decisions: out}, nil
+}
+
+func (b *DemoBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*node.GetNodeStateResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.runs[runID]; !ok {
+		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
+	}
+	ns, ok := b.nodes[nodeKey(runID, nodeAddr)]
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", run.ErrNodeNotFound, nodeAddr)
+	}
+	return cloneJSON(ns)
+}
+
+func (b *DemoBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
+	if req == nil || strings.TrimSpace(req.Message) == "" {
+		return nil, fmt.Errorf("%w: message is required", node.ErrInvalidInput)
+	}
+	b.mu.Lock()
+	st, ok := b.runs[runID]
+	if !ok {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
+	}
+	ns, ok := b.nodes[nodeKey(runID, nodeAddr)]
+	if !ok {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", run.ErrNodeNotFound, nodeAddr)
+	}
+	now := b.now()
+	b.nextMsgSeq++
+	humanID := strings.TrimSpace(req.ID)
+	if humanID == "" {
+		humanID = fmt.Sprintf("msg-human-%d", b.nextMsgSeq)
+	}
+	seq := nextTimelineSeq(ns.Conversation)
+	ns.Conversation = append(ns.Conversation, session.ConversationEntry{
+		ID:                  humanID,
+		TimelineSeq:         seq,
+		Epoch:               ns.CurrentEpoch,
+		Kind:                session.ConversationKindHumanMessage,
+		Text:                strings.TrimSpace(req.Message),
+		WaitForConfirmation: req.WaitForConfirmation,
+		CreatedAt:           now,
+	})
+
+	// Append a simulated agent reply so the operator can verify bidirectional board UX immediately.
+	b.nextMsgSeq++
+	ns.Conversation = append(ns.Conversation, session.ConversationEntry{
+		ID:          fmt.Sprintf("msg-agent-%d", b.nextMsgSeq),
+		TimelineSeq: seq + 1,
+		Epoch:       ns.CurrentEpoch,
+		Kind:        session.ConversationKindAgentReply,
+		Text:        fmt.Sprintf("Acknowledged (%s). I have incorporated your note into epoch %d and will validate it in the next checkpoint.", nodeAddr, ns.CurrentEpoch),
+		CreatedAt:   now.Add(150 * time.Millisecond),
+	})
+	ns.PendingUnrepliedHumanCount = 0
+	st.UpdatedAt = now
+	epoch := ns.CurrentEpoch
+	b.mu.Unlock()
+
+	b.emitRunEvent(ctx, "node.board.message", runID, nodeAddr, epoch, map[string]any{
+		"message_id": humanID,
+	})
+	return &node.EnqueueInterjectionResp{
+		ID:                  humanID,
+		WaitForConfirmation: req.WaitForConfirmation,
+		Status:              node.InterjectionStatusConfirmed,
+		QueuedCount:         0,
+		Epoch:               epoch,
+		AutoResumed:         false,
+	}, nil
+}
+
+func (b *DemoBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error) {
+	if req == nil {
+		return nil, fmt.Errorf("%w: decision request is nil", node.ErrInvalidDecision)
+	}
+	b.mu.Lock()
+	st, ok := b.runs[runID]
+	if !ok {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: %s", run.ErrRunNotFound, runID)
+	}
+	now := b.now()
+	var updated *node.DecisionCard
+	var epoch uint64 = 1
+	var nextNodeStatus node.NodeStatus = node.StatusRunning
+
+	// 1. Check NodeActor-owned decision cards first.
+	if ns, ok := b.nodes[nodeKey(runID, nodeAddr)]; ok {
+		for i := range ns.DecisionCards {
+			c := &ns.DecisionCards[i]
+			if c.Status != node.DecisionStatusPending {
+				continue
+			}
+			if req.CardID != "" && c.CardID != req.CardID {
+				continue
+			}
+			c.Status = node.DecisionStatusAnswered
+			c.SelectedOption = req.SelectedOption
+			c.AnswerText = req.AnswerText
+			c.Answers = req.Answers
+			c.UpdatedAt = now
+			tCopy := now
+			c.AnsweredAt = &tCopy
+			updated, _ = cloneJSON(c)
+			epoch = ns.CurrentEpoch
+
+			// Record the answer in the board conversation too.
+			ns.Conversation = append(ns.Conversation, session.ConversationEntry{
+				ID:             fmt.Sprintf("dec-ans-%s", c.CardID),
+				TimelineSeq:    nextTimelineSeq(ns.Conversation),
+				Epoch:          ns.CurrentEpoch,
+				Kind:           session.ConversationKindDecisionResponse,
+				CardID:         c.CardID,
+				SelectedOption: req.SelectedOption,
+				Text:           req.AnswerText,
+				CreatedAt:      now,
+			})
+
+			if !hasPendingCard(ns.DecisionCards) && !req.RunPaused {
+				ns.Status = node.StatusRunning
+				nextNodeStatus = node.StatusRunning
+				b.setSummaryStatusLocked(st, nodeAddr, node.StatusRunning)
+			} else {
+				nextNodeStatus = ns.Status
+			}
+			break
+		}
+	}
+
+	// 2. Check RunActor-owned trap cards (e.g. merge host trap_human).
+	if updated == nil {
+		for i := range st.TrapDecisions {
+			c := &st.TrapDecisions[i]
+			if c.Status != node.DecisionStatusPending {
+				continue
+			}
+			if req.CardID != "" && c.CardID != req.CardID {
+				continue
+			}
+			if nodeAddr != "" && c.NodeAddr != nodeAddr {
+				continue
+			}
+			c.Status = node.DecisionStatusAnswered
+			c.SelectedOption = req.SelectedOption
+			c.AnswerText = req.AnswerText
+			c.Answers = req.Answers
+			c.UpdatedAt = now
+			tCopy := now
+			c.AnsweredAt = &tCopy
+			updated, _ = cloneJSON(c)
+			nextNodeStatus = node.StatusSucceeded
+			b.setSummaryStatusLocked(st, c.NodeAddr, node.StatusSucceeded)
+			break
+		}
+	}
+
+	if updated == nil {
+		b.mu.Unlock()
+		return nil, fmt.Errorf("%w: no matching pending decision card", node.ErrInvalidDecision)
+	}
+	if !st.ManualPaused {
+		st.Status = b.recomputeRunStatusLocked(st)
+	}
+	st.UpdatedAt = now
+	b.mu.Unlock()
+
+	b.emitRunEvent(ctx, "decision.answered", runID, nodeAddr, epoch, map[string]any{
+		"card_id": updated.CardID,
+		"status":  nextNodeStatus,
+	})
+	return &node.SubmitDecisionResp{
+		Accepted:    true,
+		Card:        updated,
+		Epoch:       epoch,
+		Status:      nextNodeStatus,
+		AutoResumed: !req.RunPaused,
+	}, nil
+}
+
+func (b *DemoBackend) setSummaryStatusLocked(st *run.GetRunStateResp, nodeAddr string, status node.NodeStatus) {
+	for i := range st.Nodes {
+		if st.Nodes[i].CanonicalAddress == nodeAddr || st.Nodes[i].Address == nodeAddr {
+			st.Nodes[i].Status = status
+			return
+		}
+	}
+}
+
+func (b *DemoBackend) recomputeRunStatusLocked(st *run.GetRunStateResp) run.RunStatus {
+	hasWaiting := false
+	hasRunning := false
+	hasFailed := false
+	for _, n := range st.Nodes {
+		switch n.Status {
+		case node.StatusWaitingHuman:
+			hasWaiting = true
+		case node.StatusRunning, node.StatusQueuedSlot, node.StatusArmed, node.StatusPending:
+			hasRunning = true
+		case node.StatusFailed:
+			hasFailed = true
+		}
+	}
+	if hasWaiting {
+		return run.RunStatusWaitingHuman
+	}
+	if hasRunning {
+		return run.RunStatusRunning
+	}
+	if hasFailed {
+		return run.RunStatusFailed
+	}
+	return run.RunStatusSucceeded
+}
+
+func hasPendingCard(cards []node.DecisionCard) bool {
+	for _, c := range cards {
+		if c.Status == node.DecisionStatusPending {
+			return true
+		}
+	}
+	return false
+}
+
+func nextTimelineSeq(entries []session.ConversationEntry) uint64 {
+	var maxSeq uint64
+	for _, e := range entries {
+		if e.TimelineSeq > maxSeq {
+			maxSeq = e.TimelineSeq
+		}
+	}
+	return maxSeq + 1
+}
+
+// --- ConfigActor methods (Envs, Secrets, Vars) ---
+
+func (b *DemoBackend) PreflightCheck(_ context.Context, _ *config.PreflightCheckReq) (*config.PreflightCheckResp, error) {
+	return &config.PreflightCheckResp{OK: true}, nil
+}
+
+func (b *DemoBackend) UpsertConfig(_ context.Context, req *config.UpsertEntriesReq) (*config.UpsertEntriesResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	var updated []string
+	for _, e := range req.Entries {
+		k := scopeKey(req.Scope, req.Namespace, req.RunID, e.Name)
+		if e.IsSecret {
+			delete(b.envs, k)
+			b.secrets[k] = config.SecretMeta{
+				Name:      e.Name,
+				Scope:     req.Scope,
+				Namespace: config.NormalizeNamespace(req.Namespace),
+				RunID:     req.RunID,
+				UpdatedAt: now,
+			}
+		} else {
+			delete(b.secrets, k)
+			b.envs[k] = config.EnvEntry{
+				Name:      e.Name,
+				Value:     e.Value,
+				Scope:     req.Scope,
+				Namespace: config.NormalizeNamespace(req.Namespace),
+				RunID:     req.RunID,
+				UpdatedAt: now,
+			}
+		}
+		updated = append(updated, e.Name)
+	}
+	sort.Strings(updated)
+	return &config.UpsertEntriesResp{Updated: updated}, nil
+}
+
+func (b *DemoBackend) DeleteConfig(_ context.Context, req *config.DeleteEntryReq) (*config.DeleteEntryResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	k := scopeKey(req.Scope, req.Namespace, req.RunID, req.Name)
+	_, okEnv := b.envs[k]
+	_, okSec := b.secrets[k]
+	delete(b.envs, k)
+	delete(b.secrets, k)
+	return &config.DeleteEntryResp{Deleted: okEnv || okSec}, nil
+}
+
+func (b *DemoBackend) ListConfig(_ context.Context, req *config.ListMetadataReq) (*config.ListMetadataResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ns := config.NormalizeNamespace(req.Namespace)
+	envs := make([]config.EnvEntry, 0)
+	secrets := make([]config.SecretMeta, 0)
+	for _, e := range b.envs {
+		if e.Scope == req.Scope && (req.Scope == config.ScopeGlobal || e.Namespace == ns) && e.RunID == req.RunID {
+			envs = append(envs, e)
+		}
+	}
+	for _, s := range b.secrets {
+		if s.Scope == req.Scope && (req.Scope == config.ScopeGlobal || s.Namespace == ns) && s.RunID == req.RunID {
+			secrets = append(secrets, s)
+		}
+	}
+	sort.Slice(envs, func(i, j int) bool { return envs[i].Name < envs[j].Name })
+	sort.Slice(secrets, func(i, j int) bool { return secrets[i].Name < secrets[j].Name })
+	return &config.ListMetadataResp{
+		Scope:     req.Scope,
+		Namespace: ns,
+		RunID:     req.RunID,
+		Envs:      envs,
+		Secrets:   secrets,
+	}, nil
+}
+
+func (b *DemoBackend) DeleteRunScope(_ context.Context, runID string) (*config.DeleteRunScopeResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	deleted := 0
+	for k, e := range b.envs {
+		if e.Scope == config.ScopeRun && e.RunID == runID {
+			delete(b.envs, k)
+			deleted++
+		}
+	}
+	for k, s := range b.secrets {
+		if s.Scope == config.ScopeRun && s.RunID == runID {
+			delete(b.secrets, k)
+			deleted++
+		}
+	}
+	return &config.DeleteRunScopeResp{DeletedCount: deleted}, nil
+}
+
+func (b *DemoBackend) ListVars(_ context.Context, req *config.ListVarsReq) (*config.ListVarsResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	ns := config.NormalizeNamespace(req.Namespace)
+	prefix := string(req.Scope) + "|" + ns + "|" + req.RunID + "|"
+	out := make([]config.VarEntryView, 0)
+	for k, v := range b.vars {
+		if !strings.HasPrefix(k, prefix) {
+			continue
+		}
+		name := strings.TrimPrefix(k, prefix)
+		var val json.RawMessage
+		if !v.Sensitive {
+			val = append(json.RawMessage(nil), v.Value...)
+		}
+		out = append(out, config.VarEntryView{
+			Name:      name,
+			Value:     val,
+			Sensitive: v.Sensitive,
+			IsSet:     true,
+			Scope:     req.Scope,
+			Namespace: ns,
+			RunID:     req.RunID,
+			UpdatedAt: v.UpdatedAt,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return &config.ListVarsResp{
+		Scope:     req.Scope,
+		Namespace: ns,
+		RunID:     req.RunID,
+		Vars:      out,
+	}, nil
+}
+
+func (b *DemoBackend) UpsertVars(_ context.Context, req *config.UpsertVarsReq) (*config.UpsertVarsResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	now := b.now()
+	updated := make([]string, 0, len(req.Entries))
+	for _, e := range req.Entries {
+		k := scopeKey(req.Scope, req.Namespace, req.RunID, e.Name)
+		b.vars[k] = storedConfigVar{
+			Value:     append(json.RawMessage(nil), e.Value...),
+			Sensitive: e.Sensitive,
+			UpdatedAt: now,
+		}
+		updated = append(updated, e.Name)
+	}
+	sort.Strings(updated)
+	return &config.UpsertVarsResp{Updated: updated}, nil
+}
+
+func (b *DemoBackend) DeleteVar(_ context.Context, req *config.DeleteVarReq) (*config.DeleteVarResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	k := scopeKey(req.Scope, req.Namespace, req.RunID, req.Name)
+	_, ok := b.vars[k]
+	delete(b.vars, k)
+	return &config.DeleteVarResp{Deleted: ok}, nil
+}
+
+func (b *DemoBackend) ResolveVarsForPlan(_ context.Context, req *config.ResolveVarsForPlanReq) (*config.ResolveVarsForPlanResp, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	values := make(map[string]json.RawMessage)
+	sources := make(map[string]config.Scope)
+	sensSet := make(map[string]struct{})
+	ns := config.NormalizeNamespace(req.Namespace)
+
+	applyPrefix := func(scope config.Scope, prefix string) {
+		for k, v := range b.vars {
+			if !strings.HasPrefix(k, prefix) {
+				continue
+			}
+			name := strings.TrimPrefix(k, prefix)
+			values[name] = append(json.RawMessage(nil), v.Value...)
+			sources[name] = scope
+			if v.Sensitive {
+				sensSet[name] = struct{}{}
+			}
+		}
+	}
+	applyPrefix(config.ScopeGlobal, string(config.ScopeGlobal)+"|"+config.DefaultNamespace+"||")
+	applyPrefix(config.ScopeNamespace, string(config.ScopeNamespace)+"|"+ns+"||")
+	if req.RunID != "" {
+		applyPrefix(config.ScopeRun, string(config.ScopeRun)+"|"+ns+"|"+req.RunID+"|")
+	}
+	sens := make([]string, 0, len(sensSet))
+	for name := range sensSet {
+		sens = append(sens, name)
+	}
+	sort.Strings(sens)
+	return &config.ResolveVarsForPlanResp{
+		Values:         values,
+		SensitiveNames: sens,
+		SourceScopes:   sources,
+	}, nil
+}
+
+// ActiveRunningTargets returns (runID, nodeAddr, epoch) pairs for currently RUNNING nodes so the
+// live-log ticker can emit realistic incremental WebSocket frames.
+func (b *DemoBackend) ActiveRunningTargets() []runningLogTarget {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var targets []runningLogTarget
+	for _, st := range b.runs {
+		if st.ManualPaused || st.Status == run.RunStatusPaused {
+			continue
+		}
+		for _, n := range st.Nodes {
+			if n.Status == node.StatusRunning {
+				addr := n.CanonicalAddress
+				if addr == "" {
+					addr = n.Address
+				}
+				targets = append(targets, runningLogTarget{
+					RunID:    st.RunID,
+					NodeAddr: addr,
+					Epoch:    n.CurrentEpoch,
+				})
+			}
+		}
+	}
+	return targets
+}
+
+type runningLogTarget struct {
+	RunID    string
+	NodeAddr string
+	Epoch    uint64
+}
