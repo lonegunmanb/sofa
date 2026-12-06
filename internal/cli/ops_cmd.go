@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
@@ -82,7 +83,26 @@ func newRunsCommand(opts Options) *cobra.Command {
 	bindClientFlags(getCmd, &getCF)
 	getCmd.Flags().BoolVar(&reveal, "reveal-sensitive", false, "reveal sensitive output values")
 
-	runsCmd.AddCommand(listCmd, getCmd)
+	var waitCF clientFlags
+	var waitOutput string
+	var waitReveal bool
+	var waitTimeout time.Duration
+	waitCmd := &cobra.Command{
+		Use:   "wait [run_id]",
+		Short: "Block until a run reaches a terminal state and print its result",
+		Long: "Block until one run settles, using a cursor-anchored SEP-3415 stream and " +
+			"`Cache-Control: no-cache` snapshots. Reads run_id from stdin when omitted or `-`.",
+		Args: usageArgs(cobra.MaximumNArgs(1)),
+		RunE: func(command *cobra.Command, _ []string) error {
+			return runRunsWait(command, opts, waitCF, waitOutput, waitReveal, waitTimeout)
+		},
+	}
+	bindClientFlags(waitCmd, &waitCF)
+	waitCmd.Flags().StringVar(&waitOutput, "output", "json", "output format: json or outputs")
+	waitCmd.Flags().BoolVar(&waitReveal, "reveal-sensitive", false, "reveal sensitive output values in the snapshot")
+	waitCmd.Flags().DurationVar(&waitTimeout, "timeout", 0, "maximum time to wait for a terminal state (0 = no limit)")
+
+	runsCmd.AddCommand(listCmd, getCmd, waitCmd)
 	return runsCmd
 }
 
