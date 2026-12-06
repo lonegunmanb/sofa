@@ -15,6 +15,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/diverge"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/zclconf/go-cty/cty"
@@ -122,6 +123,128 @@ func seedLogShard(ctx context.Context, blobs *MemBlobStore, runID, nodeAddr stri
 	}
 	_, err := blobs.Put(ctx, daemon.NodeLogBlobKey(runID, nodeAddr, epoch), &buf, "")
 	return err
+}
+
+func intPtr(v int) *int { return &v }
+
+func makeRichWorkerConfig(model, prompt, upstreamRef string, withQC bool) *node.WorkerConfigSummary {
+	cfg := &node.WorkerConfigSummary{
+		Source:          "dispatch",
+		Model:           model,
+		Profile:         "engineering-default",
+		ReasoningEffort: "high",
+		Sandbox: &node.ResolvedSandboxSummary{
+			Address: "sandbox.podman_ci",
+			Runtime: "podman",
+			Image:   "ghcr.io/lonegunmanb/sofa-dev:go1.24-node22",
+			Network: "bridge",
+			Resources: &sandboxspec.ResourcesSpec{
+				CPUs:   "4",
+				Memory: "8Gi",
+			},
+			Mounts: []node.SandboxMountSummary{
+				{Source: "/var/cache/go-build", Target: "/root/.cache/go-build", ReadOnly: false},
+				{Source: "/etc/ssl/certs", Target: "/etc/ssl/certs", ReadOnly: true},
+			},
+		},
+		Harness: &node.ResolvedHarnessSummary{
+			Address: "harness.copilot",
+			Name:    "sofa-harness-copilot",
+			Source:  "github.com/lonegunmanb/sofa-harness-copilot",
+			Version: "0.4.2",
+		},
+		ModelProvider: &node.ResolvedProviderSummary{
+			Address:   "model_provider.anthropic",
+			Type:      "anthropic",
+			Endpoint:  "https://api.anthropic.com",
+			WireAPI:   "messages",
+			Transport: "http",
+			APIKeyRef: "secret.ANTHROPIC_API_KEY",
+		},
+		UpstreamRef:         upstreamRef,
+		BaseSHA:             "7a9f2c1b88d04e11",
+		RequiredArch:        "linux/amd64",
+		Permission:          "workspace_write",
+		WritablePaths:       []string{"web/src/**", "internal/**"},
+		Timeout:             "45m",
+		CheckpointRounds:    4,
+		CheckpointToolCalls: 25,
+		CheckpointInterval:  "5m",
+		MaxProtocolAttempts: 3,
+		Retry: &node.RetrySummary{
+			LifecycleRetries:  intPtr(2),
+			ModelCallRetries:  intPtr(4),
+			Interval:          "3s",
+			MaxInterval:       "30s",
+			ErrorMessageRegex: []string{"rate_limit_exceeded", "503 Service Unavailable"},
+		},
+		AllowedTools:    []string{"read_file", "edit_file", "write_file", "run_command", "sofa_post_message"},
+		DisallowedTools: []string{"git_push_force"},
+		ToolCallQuota:   map[string]int{"run_command": 80, "edit_file": 120},
+		Skills:          []string{"speckit-implement", "vue-testing"},
+		Artifacts:       []node.ArtifactDeclSummary{{Name: "architecture-spec.md", Type: "markdown"}, {Name: "layout-benchmarks.json", Type: "json"}},
+		Imports:         []node.ImportArtifactSummary{{Name: "architecture-spec.md", Desc: "Approved DAG layout specification from upstream planner"}},
+		SystemPrompt:    "Follow AGENTS.md, keep changes TDD-verified, and post concise board updates before asking for human review.",
+		Prompt:          prompt,
+		Fallbacks: []node.FallbackSummary{
+			{Name: "replan_on_qc_exhausted", On: []string{"qc_failed", "gatekeeper_failed"}, Target: "worker.plan_architecture", MaxReworks: 2, Artifacts: []string{"architecture-spec.md"}},
+		},
+	}
+	if withQC {
+		cfg.QC = &node.WorkerQCSummary{
+			Model:                  "claude-opus-4",
+			Profile:                "strict-reviewer",
+			ReasoningEffort:        "high",
+			ModelProvider:          "model_provider.anthropic",
+			Harness:                "harness.copilot",
+			Sandbox:                "sandbox.podman_ci",
+			Permission:             "read_only",
+			MaxQCRounds:            3,
+			MaxQCNegotiationRounds: 2,
+			MaxGatekeeperReworks:   2,
+			Criteria: map[string]string{
+				"layout_determinism": "DagLayout produces byte-identical coordinates across reloads and compound folds.",
+				"csp_isolation":      "Sandboxed HTML previews never relax connect-src 'none' or allow-same-origin.",
+				"test_coverage":      "All new components and composables ship with Vitest specs.",
+			},
+			Gatekeepers: []node.GatekeeperSummary{
+				{
+					Name:             "frontend_vitest",
+					Command:          []string{"npm", "--prefix", "web", "test", "--", "--run"},
+					WorkingDir:       "/workspace",
+					Timeout:          "5m",
+					ExpectExitCode:   0,
+					RequireCleanTree: false,
+				},
+				{
+					Name:             "go_vet_and_unit",
+					Command:          []string{"go", "test", "./internal/server/...", "-count=1"},
+					WorkingDir:       "/workspace",
+					Timeout:          "8m",
+					ExpectExitCode:   0,
+					RequireCleanTree: true,
+				},
+			},
+			AllowedTools: []string{"read_file", "run_command"},
+		}
+	}
+	return cfg
+}
+
+func makeDecisionRequestEntry(id string, seq uint64, card node.DecisionCard) session.ConversationEntry {
+	return session.ConversationEntry{
+		ID:           id,
+		TimelineSeq:  seq,
+		Epoch:        card.Epoch,
+		Kind:         session.ConversationKindDecisionRequest,
+		CardID:       card.CardID,
+		DecisionKind: string(card.Kind),
+		Question:     card.Question,
+		Context:      card.Context,
+		Options:      card.Options,
+		Recommended:  card.Recommended,
+		CreatedAt:    card.CreatedAt,
+	}
 }
 
 func makeEvaluatedOutput(name, desc string, val cty.Value, sensitive bool) run.EvaluatedOutput {
@@ -421,10 +544,13 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 		Status:          node.StatusSucceeded,
 		WorkerProcessID: "worker-cpu-build-02",
 		WorkerSession:   &node.SessionConfigSummary{Model: "claude-sonnet-4", Harness: "copilot", Sandbox: "podman"},
+		QCSession:       &node.SessionConfigSummary{Model: "claude-opus-4", Harness: "copilot", Sandbox: "podman", MaxQCRounds: 2},
+		WorkerConfig:    makeRichWorkerConfig("claude-sonnet-4", "Inspect the repository and emit an architecture design document with an HTML diagram.", "refs/heads/main", true),
 		DecisionCards:   []node.DecisionCard{answeredArchCard},
 		Conversation: []session.ConversationEntry{
 			{ID: "c1", TimelineSeq: 1, Epoch: 1, Kind: session.ConversationKindAgentReply, Text: "Drafted DAG architecture spec and benchmark report.", CreatedAt: now.Add(-34 * time.Minute)},
-			{ID: "c2", TimelineSeq: 2, Epoch: 1, Kind: session.ConversationKindDecisionResponse, CardID: answeredArchCard.CardID, SelectedOption: answeredArchCard.SelectedOption, Text: answeredArchCard.AnswerText, CreatedAt: answeredAt},
+			makeDecisionRequestEntry("c1b", 2, answeredArchCard),
+			{ID: "c2", TimelineSeq: 3, Epoch: 1, Kind: session.ConversationKindDecisionResponse, CardID: answeredArchCard.CardID, SelectedOption: answeredArchCard.SelectedOption, Text: answeredArchCard.AnswerText, CreatedAt: answeredAt},
 		},
 	}
 
@@ -435,7 +561,8 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 		Status:          node.StatusRunning,
 		WorkerProcessID: "worker-gpu-h100-01",
 		WorkerSession:   &node.SessionConfigSummary{Model: "claude-sonnet-4", ReasoningEffort: "high", Harness: "copilot", Sandbox: "podman", MaxQCRounds: 3},
-		QCSession:       &node.SessionConfigSummary{Model: "claude-opus-4", Harness: "copilot", Sandbox: "podman"},
+		QCSession:       &node.SessionConfigSummary{Model: "claude-opus-4", Profile: "strict-reviewer", ReasoningEffort: "high", ModelProvider: "model_provider.anthropic", Harness: "copilot", Sandbox: "podman", MaxQCRounds: 3},
+		WorkerConfig:    makeRichWorkerConfig("claude-sonnet-4", "Implement the pan/zoom DAG canvas, compound group folding, and live log streaming.", "sofa/work/plan-architecture", true),
 		Checkpoints: []checkpoint.CheckpointRecord{
 			{Seq: 1, TimelineSeq: 1, Epoch: 1, Branch: "sofa/work/implement-dag-renderer", FinalSHA: "aa11bb22cc33", Status: checkpoint.StatusComplete, Diary: session.DiaryInput{Completed: []string{"Initial DAG pan/zoom implementation (QC rejected compound height)"}}},
 			{Seq: 2, TimelineSeq: 4, Epoch: 2, Branch: "sofa/work/implement-dag-renderer", FinalSHA: "b21e44d901a3", Status: checkpoint.StatusComplete, Diary: session.DiaryInput{Completed: []string{"Fixed compound group height & pinned PORT_OFFSET_Y=44; running Vitest suite"}}},
@@ -455,9 +582,12 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 		Status:          node.StatusWaitingHuman,
 		WorkerProcessID: "worker-cpu-build-02",
 		WorkerSession:   &node.SessionConfigSummary{Model: "claude-opus-4", ReasoningEffort: "high", Harness: "copilot", Sandbox: "podman"},
+		QCSession:       &node.SessionConfigSummary{Model: "claude-opus-4", Profile: "security-reviewer", ReasoningEffort: "high", ModelProvider: "model_provider.anthropic", Harness: "copilot", Sandbox: "podman", MaxQCRounds: 2},
+		WorkerConfig:    makeRichWorkerConfig("claude-opus-4", "Audit the iframe sandbox CSP headers, preview ticket scoping, and token storage.", "sofa/work/implement-dag-renderer", true),
 		DecisionCards:   []node.DecisionCard{pendingSecCard},
 		Conversation: []session.ConversationEntry{
-			{ID: "s1", TimelineSeq: 1, Epoch: 1, Kind: session.ConversationKindAgentReply, Text: "Completed CSP & preview-ticket audit. Raised decision card dec-sec-csp-01 with interactive matrix.", CreatedAt: now.Add(-6 * time.Minute)},
+			{ID: "s1", TimelineSeq: 1, Epoch: 1, Kind: session.ConversationKindAgentReply, Text: "Completed CSP & preview-ticket audit. Raised decision card dec-sec-csp-01 with interactive matrix.", CreatedAt: now.Add(-7 * time.Minute)},
+			makeDecisionRequestEntry("s2", 2, pendingSecCard),
 		},
 	}
 
@@ -687,8 +817,16 @@ func seedComplexRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, no
 			WorkerProcessID: "worker-gpu-h100-01",
 			WorkerSession:   &node.SessionConfigSummary{Model: "claude-sonnet-4", Harness: "copilot", Sandbox: "podman"},
 		}
+		if n.Kind == "worker" || n.Kind == "dynamic_worker" || n.Kind == "serialized_worker" {
+			ns.QCSession = &node.SessionConfigSummary{Model: "claude-opus-4", Profile: "strict-reviewer", ReasoningEffort: "high", ModelProvider: "model_provider.anthropic", Harness: "copilot", Sandbox: "podman", MaxQCRounds: 3}
+			ns.WorkerConfig = makeRichWorkerConfig("claude-sonnet-4", "Execute "+n.CanonicalAddress+" and satisfy all QC gatekeepers.", "refs/heads/main", true)
+		}
 		if n.CanonicalAddress == "module.backend.worker.schema_migration" {
 			ns.DecisionCards = []node.DecisionCard{multiQCard}
+			ns.Conversation = []session.ConversationEntry{
+				{ID: "mig-1", TimelineSeq: 1, Epoch: 2, Kind: session.ConversationKindAgentReply, Text: "Prepared v2 events table migration plan; need rollout confirmation before applying.", CreatedAt: now.Add(-12 * time.Minute)},
+				makeDecisionRequestEntry("mig-2", 2, multiQCard),
+			}
 		}
 		b.nodes[nodeKey(RunIDComplex, n.CanonicalAddress)] = ns
 		if n.CurrentEpoch > 0 {
@@ -856,7 +994,7 @@ func seedScaleRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now 
 	b.runOrder = append(b.runOrder, RunIDScale)
 
 	for _, n := range nodes {
-		b.nodes[nodeKey(RunIDScale, n.CanonicalAddress)] = &node.GetNodeStateResp{
+		ns := &node.GetNodeStateResp{
 			RunID:           RunIDScale,
 			NodeAddr:        n.CanonicalAddress,
 			CurrentEpoch:    n.CurrentEpoch,
@@ -865,6 +1003,33 @@ func seedScaleRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now 
 			WorkerProcessID: "worker-cpu-build-02",
 			WorkerSession:   &node.SessionConfigSummary{Model: "claude-sonnet-4", Harness: "copilot", Sandbox: "podman"},
 		}
+		if n.Kind == "worker" || n.Kind == "dynamic_worker" {
+			ns.QCSession = &node.SessionConfigSummary{Model: "claude-opus-4", Profile: "strict-reviewer", Harness: "copilot", Sandbox: "podman", MaxQCRounds: 2}
+			ns.WorkerConfig = makeRichWorkerConfig("claude-sonnet-4", "Compile and validate "+n.CanonicalAddress+".", "refs/heads/main", true)
+		}
+		if n.Status == node.StatusWaitingHuman {
+			shardCard := node.DecisionCard{
+				CardID:      "dec-scale-shard-11",
+				RunID:       RunIDScale,
+				NodeAddr:    n.CanonicalAddress,
+				Epoch:       1,
+				Kind:        node.DecisionKindRequestDecision,
+				Status:      node.DecisionStatusPending,
+				Category:    session.DecisionCategoryEnvCompat,
+				Tags:        []string{"scale-shard", "abi-compat"},
+				Question:    "shard-11 detected a CGO dependency on libsqlite3. Switch to pure-Go modernc.org/sqlite or keep CGO disabled?",
+				Context:     "All other 11 shards build with CGO_ENABLED=0 for cross-arch container parity.",
+				Options:     []string{"Use pure-Go driver (Recommended)", "Enable CGO for shard-11 only"},
+				Recommended: "Use pure-Go driver (Recommended)",
+				CreatedAt:   now.Add(-5 * time.Minute),
+				UpdatedAt:   now.Add(-5 * time.Minute),
+			}
+			ns.DecisionCards = []node.DecisionCard{shardCard}
+			ns.Conversation = []session.ConversationEntry{
+				makeDecisionRequestEntry("scale-s11-req", 1, shardCard),
+			}
+		}
+		b.nodes[nodeKey(RunIDScale, n.CanonicalAddress)] = ns
 		if n.CurrentEpoch > 0 {
 			_ = seedLogShard(ctx, blobs, RunIDScale, n.CanonicalAddress, n.CurrentEpoch, []daemon.LogEvent{
 				{Timestamp: now.Add(-4 * time.Minute), RunID: RunIDScale, NodeAddr: n.CanonicalAddress, Epoch: n.CurrentEpoch, ProcessID: "worker-cpu-build-02", Kind: "system", Text: "Running scale-test node " + n.CanonicalAddress, Error: n.ErrorMessage},
@@ -957,6 +1122,8 @@ func seedDivergedRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, p
 		Status:          node.StatusSucceeded,
 		WorkerProcessID: "worker-arm64-mac-03",
 		WorkerSession:   &node.SessionConfigSummary{Model: "claude-opus-4", Harness: "copilot", Sandbox: "podman"},
+		QCSession:       &node.SessionConfigSummary{Model: "claude-opus-4", Profile: "strict-reviewer", Harness: "copilot", Sandbox: "podman", MaxQCRounds: 3},
+		WorkerConfig:    makeRichWorkerConfig("claude-opus-4", "Hotfix: tighten RANK_GAP_X and add fit-to-selection shortcut.", "sofa/work/implement-dag-renderer", true),
 	}
 	b.nodes[nodeKey(RunIDDiverged, "worker.verify_override_patch")] = &node.GetNodeStateResp{
 		RunID:           RunIDDiverged,
@@ -965,6 +1132,8 @@ func seedDivergedRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, p
 		Status:          node.StatusRunning,
 		WorkerProcessID: "worker-arm64-mac-03",
 		WorkerSession:   &node.SessionConfigSummary{Model: "claude-sonnet-4", Harness: "copilot", Sandbox: "podman"},
+		QCSession:       &node.SessionConfigSummary{Model: "claude-opus-4", Profile: "strict-reviewer", Harness: "copilot", Sandbox: "podman", MaxQCRounds: 2},
+		WorkerConfig:    makeRichWorkerConfig("claude-sonnet-4", "Verify diverged HCL override patch against parent run.", "sofa/diverge/implement-dag-renderer", true),
 	}
 	b.nodes[nodeKey(RunIDDiverged, "merge.hotfix_merge")] = &node.GetNodeStateResp{
 		RunID:        RunIDDiverged,

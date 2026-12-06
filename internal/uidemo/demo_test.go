@@ -203,7 +203,32 @@ func TestDemoServerRichSurfacesLogsVarsHCLPreviewsAndWorkers(t *testing.T) {
 	hclResp := getJSON[run.NodeHCLResponse](t, baseURL+"/api/v1/runs/"+uidemo.RunIDInteractive+"/nodes/"+nodeParam+"/hcl")
 	assert.NotEmpty(t, hclResp.HCL)
 
-	// 3. Artifact preview ticket + sandboxed HTML content.
+	// 3. Artifact preview ticket + sandboxed HTML content + WorkerConfig/QC + decision_request board join.
+	runningDetail := getJSON[struct {
+		WorkerConfig *node.WorkerConfigSummary `json:"worker_config"`
+	}](t, baseURL+"/api/v1/runs/"+uidemo.RunIDInteractive+"/nodes/"+nodeParam)
+	require.NotNil(t, runningDetail.WorkerConfig, "expected rich worker_config on running node")
+	require.NotNil(t, runningDetail.WorkerConfig.QC, "expected QC config block")
+	assert.NotEmpty(t, runningDetail.WorkerConfig.QC.Criteria)
+	assert.NotEmpty(t, runningDetail.WorkerConfig.QC.Gatekeepers)
+	assert.NotNil(t, runningDetail.WorkerConfig.Sandbox)
+	assert.NotEmpty(t, runningDetail.WorkerConfig.Fallbacks)
+
+	waitingBoard := getJSON[struct {
+		Conversation []struct {
+			Kind   string `json:"kind"`
+			CardID string `json:"card_id"`
+		} `json:"conversation"`
+	}](t, baseURL+"/api/v1/runs/"+uidemo.RunIDInteractive+"/nodes/"+b64Node(uidemo.InteractiveWaitingNode)+"/messages")
+	hasDecisionRequestEntry := false
+	for _, entry := range waitingBoard.Conversation {
+		if entry.Kind == "decision_request" && entry.CardID == "dec-sec-csp-01" {
+			hasDecisionRequestEntry = true
+			break
+		}
+	}
+	assert.True(t, hasDecisionRequestEntry, "expected decision_request conversation entry for NodeInlinePanel join")
+
 	nodeDetail := getJSON[struct {
 		Summary run.NodeRunSummary `json:"summary"`
 	}](t, baseURL+"/api/v1/runs/"+uidemo.RunIDInteractive+"/nodes/"+b64Node(uidemo.InteractiveWaitingNode))
