@@ -378,9 +378,14 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			toolName = "edit_file"
 			text = "Applied patch cleanly. Authorization header redacted: Bearer [REDACTED] | Long line stress test: " + strings.Repeat("segment_alpha_beta_gamma_", 6)
 		case i%50 == 0:
-			kind = "usage"
+			kind = "assistant_usage"
 			text = fmt.Sprintf("Turn %d completed with 0 warnings", i/50)
-			usage = &harnessruntime.TokenUsage{InputTokens: 14200 + int64(i*10), OutputTokens: 1850 + int64(i*3)}
+			usage = &harnessruntime.TokenUsage{
+				InputTokens:     14200 + int64(i*10),
+				OutputTokens:    1850 + int64(i*3),
+				ReasoningTokens: 920 + int64(i),
+				CacheReadTokens: 8400 + int64(i*4),
+			}
 		}
 		ep2Logs = append(ep2Logs, daemon.LogEvent{
 			Timestamp:   now.Add(-12*time.Minute + time.Duration(i)*time.Second),
@@ -399,6 +404,77 @@ button{margin-top:10px;background:#2563eb;color:#fff;border:none;border-radius:6
 			Model:       "claude-sonnet-4",
 		})
 	}
+	ep2Logs = append(ep2Logs,
+		daemon.LogEvent{
+			Timestamp:   now.Add(-90 * time.Second),
+			RunID:       RunIDInteractive,
+			NodeAddr:    InteractiveRunningNode,
+			Epoch:       2,
+			ProcessID:   "worker-gpu-h100-01",
+			EventID:     "ep2-gk-1",
+			Kind:        "tool_result",
+			ToolName:    "frontend_vitest",
+			Text:        "Gatekeeper frontend_vitest exited 0 (18/18 passed)",
+			SessionRole: "gatekeeper",
+			Round:       1,
+		},
+		daemon.LogEvent{
+			Timestamp:   now.Add(-75 * time.Second),
+			RunID:       RunIDInteractive,
+			NodeAddr:    InteractiveRunningNode,
+			Epoch:       2,
+			ProcessID:   "worker-gpu-h100-01",
+			EventID:     "ep2-qc-r1",
+			Kind:        "assistant_delta",
+			Text:        "QC round 1 review: layout determinism looks solid; requesting one extra test for narrow viewport.",
+			SessionRole: "qc",
+			Round:       1,
+			SessionID:   "sess-qc-dag-01",
+			Model:       "claude-opus-4",
+		},
+		daemon.LogEvent{
+			Timestamp:   now.Add(-70 * time.Second),
+			RunID:       RunIDInteractive,
+			NodeAddr:    InteractiveRunningNode,
+			Epoch:       2,
+			ProcessID:   "worker-gpu-h100-01",
+			EventID:     "ep2-qc-r1-usage",
+			Kind:        "assistant_usage",
+			Usage:       &harnessruntime.TokenUsage{InputTokens: 18400, OutputTokens: 2150, ReasoningTokens: 1640, CacheReadTokens: 12000},
+			SessionRole: "qc",
+			Round:       1,
+			SessionID:   "sess-qc-dag-01",
+			Model:       "claude-opus-4",
+		},
+		daemon.LogEvent{
+			Timestamp:   now.Add(-30 * time.Second),
+			RunID:       RunIDInteractive,
+			NodeAddr:    InteractiveRunningNode,
+			Epoch:       2,
+			ProcessID:   "worker-gpu-h100-01",
+			EventID:     "ep2-qc-r2",
+			Kind:        "assistant_delta",
+			Text:        "QC round 2 review in progress: verifying updated responsive snapshot.",
+			SessionRole: "qc",
+			Round:       2,
+			SessionID:   "sess-qc-dag-02",
+			Model:       "claude-opus-4",
+		},
+		daemon.LogEvent{
+			Timestamp:   now.Add(-25 * time.Second),
+			RunID:       RunIDInteractive,
+			NodeAddr:    InteractiveRunningNode,
+			Epoch:       2,
+			ProcessID:   "worker-gpu-h100-01",
+			EventID:     "ep2-qc-r2-usage",
+			Kind:        "assistant_usage",
+			Usage:       &harnessruntime.TokenUsage{InputTokens: 9600, OutputTokens: 1120, ReasoningTokens: 880, CacheReadTokens: 6400},
+			SessionRole: "qc",
+			Round:       2,
+			SessionID:   "sess-qc-dag-02",
+			Model:       "claude-opus-4",
+		},
+	)
 	if err := seedLogShard(ctx, blobs, RunIDInteractive, InteractiveRunningNode, 2, ep2Logs); err != nil {
 		return err
 	}
@@ -830,10 +906,8 @@ func seedComplexRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, no
 		}
 		b.nodes[nodeKey(RunIDComplex, n.CanonicalAddress)] = ns
 		if n.CurrentEpoch > 0 {
-			_ = seedLogShard(ctx, blobs, RunIDComplex, n.CanonicalAddress, n.CurrentEpoch, []daemon.LogEvent{
-				{Timestamp: now.Add(-10 * time.Minute), RunID: RunIDComplex, NodeAddr: n.CanonicalAddress, Epoch: n.CurrentEpoch, ProcessID: "worker-gpu-h100-01", Kind: "system", Text: fmt.Sprintf("Dispatched %s (kind=%s, status=%s)", n.CanonicalAddress, n.Kind, n.Status), SessionRole: "worker", Round: 1},
-				{Timestamp: now.Add(-5 * time.Minute), RunID: RunIDComplex, NodeAddr: n.CanonicalAddress, Epoch: n.CurrentEpoch, ProcessID: "worker-gpu-h100-01", Kind: "assistant_delta", Text: fmt.Sprintf("Completed step telemetry for %s", n.CanonicalAddress), Error: n.ErrorMessage, SessionRole: "worker", Round: 1},
-			})
+			_ = seedLogShard(ctx, blobs, RunIDComplex, n.CanonicalAddress, n.CurrentEpoch,
+				makeRuntimeLogEvents(RunIDComplex, n.CanonicalAddress, n.CurrentEpoch, "worker-gpu-h100-01", now, 2, n.ErrorMessage))
 		}
 	}
 	return nil
@@ -1031,9 +1105,12 @@ func seedScaleRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now 
 		}
 		b.nodes[nodeKey(RunIDScale, n.CanonicalAddress)] = ns
 		if n.CurrentEpoch > 0 {
-			_ = seedLogShard(ctx, blobs, RunIDScale, n.CanonicalAddress, n.CurrentEpoch, []daemon.LogEvent{
-				{Timestamp: now.Add(-4 * time.Minute), RunID: RunIDScale, NodeAddr: n.CanonicalAddress, Epoch: n.CurrentEpoch, ProcessID: "worker-cpu-build-02", Kind: "system", Text: "Running scale-test node " + n.CanonicalAddress, Error: n.ErrorMessage},
-			})
+			qcRounds := 1
+			if n.Status == node.StatusRunning || n.Status == node.StatusFailed {
+				qcRounds = 2
+			}
+			_ = seedLogShard(ctx, blobs, RunIDScale, n.CanonicalAddress, n.CurrentEpoch,
+				makeRuntimeLogEvents(RunIDScale, n.CanonicalAddress, n.CurrentEpoch, "worker-cpu-build-02", now, qcRounds, n.ErrorMessage))
 		}
 	}
 	return nil
@@ -1141,8 +1218,95 @@ func seedDivergedRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, p
 		CurrentEpoch: 0,
 		Status:       node.StatusPending,
 	}
-	_ = seedLogShard(ctx, blobs, RunIDDiverged, "worker.verify_override_patch", 1, []daemon.LogEvent{
-		{Timestamp: now.Add(-3 * time.Minute), RunID: RunIDDiverged, NodeAddr: "worker.verify_override_patch", Epoch: 1, ProcessID: "worker-arm64-mac-03", Kind: "assistant_delta", Text: "Verifying diverged HCL override patch against parent run demo-interactive-full..."},
-	})
+	_ = seedLogShard(ctx, blobs, RunIDDiverged, "worker.verify_override_patch", 1,
+		makeRuntimeLogEvents(RunIDDiverged, "worker.verify_override_patch", 1, "worker-arm64-mac-03", now, 1, ""))
 	return nil
+}
+
+func makeRuntimeLogEvents(runID, nodeAddr string, epoch uint64, processID string, now time.Time, qcRounds int, errMsg string) []daemon.LogEvent {
+	events := []daemon.LogEvent{
+		{
+			Timestamp:   now.Add(-8 * time.Minute),
+			RunID:       runID,
+			NodeAddr:    nodeAddr,
+			Epoch:       epoch,
+			ProcessID:   processID,
+			Kind:        "system",
+			Text:        fmt.Sprintf("Dispatched %s (epoch %d)", nodeAddr, epoch),
+			SessionRole: "worker",
+			Round:       1,
+			SessionID:   fmt.Sprintf("sess-w-%s-e%d", sanitizeSlug(nodeAddr), epoch),
+			Model:       "claude-sonnet-4",
+		},
+		{
+			Timestamp:   now.Add(-6 * time.Minute),
+			RunID:       runID,
+			NodeAddr:    nodeAddr,
+			Epoch:       epoch,
+			ProcessID:   processID,
+			Kind:        "assistant_usage",
+			Usage:       &harnessruntime.TokenUsage{InputTokens: 24500, OutputTokens: 3200, ReasoningTokens: 1400, CacheReadTokens: 16200},
+			SessionRole: "worker",
+			Round:       1,
+			SessionID:   fmt.Sprintf("sess-w-%s-e%d", sanitizeSlug(nodeAddr), epoch),
+			Model:       "claude-sonnet-4",
+		},
+		{
+			Timestamp:   now.Add(-5 * time.Minute),
+			RunID:       runID,
+			NodeAddr:    nodeAddr,
+			Epoch:       epoch,
+			ProcessID:   processID,
+			Kind:        "tool_result",
+			ToolName:    "go_vet_and_unit",
+			Text:        "Gatekeeper passed (0 warnings)",
+			SessionRole: "gatekeeper",
+			Round:       1,
+		},
+	}
+	for r := 1; r <= qcRounds; r++ {
+		events = append(events,
+			daemon.LogEvent{
+				Timestamp:   now.Add(-time.Duration(4-r) * time.Minute),
+				RunID:       runID,
+				NodeAddr:    nodeAddr,
+				Epoch:       epoch,
+				ProcessID:   processID,
+				Kind:        "assistant_delta",
+				Text:        fmt.Sprintf("QC round %d verification for %s", r, nodeAddr),
+				Error:       errMsg,
+				SessionRole: "qc",
+				Round:       r,
+				SessionID:   fmt.Sprintf("sess-qc-%s-r%d", sanitizeSlug(nodeAddr), r),
+				Model:       "claude-opus-4",
+			},
+			daemon.LogEvent{
+				Timestamp:   now.Add(-time.Duration(4-r)*time.Minute + 15*time.Second),
+				RunID:       runID,
+				NodeAddr:    nodeAddr,
+				Epoch:       epoch,
+				ProcessID:   processID,
+				Kind:        "assistant_usage",
+				Usage:       &harnessruntime.TokenUsage{InputTokens: int64(11200 * r), OutputTokens: int64(1450 * r), ReasoningTokens: int64(780 * r), CacheReadTokens: int64(7100 * r)},
+				SessionRole: "qc",
+				Round:       r,
+				SessionID:   fmt.Sprintf("sess-qc-%s-r%d", sanitizeSlug(nodeAddr), r),
+				Model:       "claude-opus-4",
+			},
+		)
+	}
+	return events
+}
+
+func sanitizeSlug(s string) string {
+	var b strings.Builder
+	for i := 0; i < len(s) && b.Len() < 16; i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			b.WriteByte(c)
+		} else {
+			b.WriteByte('-')
+		}
+	}
+	return strings.Trim(b.String(), "-")
 }

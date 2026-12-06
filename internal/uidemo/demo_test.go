@@ -281,7 +281,15 @@ func TestDemoServerRichSurfacesLogsVarsHCLPreviewsAndWorkers(t *testing.T) {
 	assert.Equal(t, http.StatusOK, widgetContentResp.StatusCode)
 	assert.Contains(t, widgetContentResp.Header.Get("Content-Security-Policy"), "sandbox allow-scripts")
 
-	// 5. Workers fleet view populated with GPU/drain/pending claims.
+	// 5. Workers fleet view populated with GPU/drain/pending claims, plus QC runtime round on scale events node.
+	scaleEventsDetail := getJSON[struct {
+		QCSession *server.NodeSessionDetail `json:"qc_session"`
+	}](t, baseURL+"/api/v1/runs/"+uidemo.RunIDScale+"/nodes/"+b64Node("module.services.worker.events"))
+	require.NotNil(t, scaleEventsDetail.QCSession)
+	require.NotNil(t, scaleEventsDetail.QCSession.Runtime, "expected qc_session.runtime derived from JSONL logs")
+	assert.Equal(t, 2, scaleEventsDetail.QCSession.Runtime.Round)
+	assert.NotNil(t, scaleEventsDetail.QCSession.Runtime.Usage)
+
 	workers := getJSON[server.WorkersResponse](t, baseURL+"/api/v1/workers")
 	require.GreaterOrEqual(t, len(workers.Workers), 3)
 	assert.NotNil(t, workers.ActiveDrain)
