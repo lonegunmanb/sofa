@@ -99,6 +99,7 @@ func newServerCommand(opts Options) *cobra.Command {
 		ignoredGPUIDs  []string
 		disableGPU     bool
 		allowHost      bool
+		advertiseIP    string
 		schedulerAlg   string
 		bf             blobStoreFlags
 	)
@@ -110,6 +111,19 @@ func newServerCommand(opts Options) *cobra.Command {
 		RunE: func(command *cobra.Command, _ []string) error {
 			ctx := command.Context()
 			lookup := lookupEnvFunc(opts)
+
+			// The advertised IP is a worker knob: it is resolved (and can fail) only when
+			// this process actually launches a worker. Resolving it before every other
+			// validation keeps an invalid --advertise-ip / SOFA_WORKER_ADVERTISE_IP a
+			// deterministic usage error instead of letting an unrelated failure mask it.
+			resolvedAdvertiseIP := ""
+			if dev {
+				var advertiseErr error
+				resolvedAdvertiseIP, advertiseErr = ResolveWorkerAdvertiseIP(advertiseIP, lookup)
+				if advertiseErr != nil {
+					return &usageError{err: advertiseErr}
+				}
+			}
 
 			resolvedStallTimeout, err := ResolveStallTimeout(stallTimeout, command.Flags().Changed("stall-timeout"), lookup)
 			if err != nil {
@@ -162,6 +176,7 @@ func newServerCommand(opts Options) *cobra.Command {
 					// warn and degrade the embedded worker to CPU-only instead of failing.
 					CDIDegrade:       true,
 					AllowHostSandbox: resolvedAllowHostSandbox,
+					AdvertiseIP:      resolvedAdvertiseIP,
 					Reader:           opts.HostReader,
 				}
 				resolvedHost, err := resolveHostCapacity(ctx, capacityFlags)
@@ -237,6 +252,7 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "node label key=value (repeatable)")
 	cmd.Flags().StringSliceVar(&ignoredGPUIDs, "ignored-gpu-ids", nil, "GPU device UUIDs to skip for the --dev worker, comma-separated or repeated (case-insensitive)")
 	cmd.Flags().BoolVar(&disableGPU, "disable-gpu", false, "run the --dev worker as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
+	cmd.Flags().StringVar(&advertiseIP, "advertise-ip", "", "IP address the co-located --dev worker advertises to the UI (overrides auto-detection; env SOFA_WORKER_ADVERTISE_IP)")
 	cmd.Flags().DurationVar(&stallTimeout, "stall-timeout", server.DefaultStallTimeout, "harness stall watchdog threshold; 0 disables it (env: SOFA_STALL_TIMEOUT)")
 	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "worker scratch directory for --dev mode (defaults to <state-dir>/worker-tmp)")
 	cmd.Flags().StringVar(&apiToken, "api-token", "", "API Bearer token (env: SOFA_API_TOKEN)")

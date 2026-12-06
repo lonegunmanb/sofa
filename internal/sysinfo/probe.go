@@ -35,6 +35,8 @@ type ProbeOptions struct {
 	Meta map[string]string
 	// AllowHostSandbox appends "host" to the runtime attribute. Slice 061 owns the flag.
 	AllowHostSandbox bool
+	// AdvertiseIP overrides automatic host IP detection when non-empty.
+	AdvertiseIP string
 }
 
 // HostInfo is the probed hardware plus its attribute dictionary.
@@ -85,6 +87,26 @@ func Probe(ctx context.Context, opts ProbeOptions) (HostInfo, error) {
 		info.Warnings = append(info.Warnings, fmt.Sprintf("hostname: %v", err))
 	} else if h := strings.TrimSpace(hostname); h != "" {
 		attrs["hostname"] = h
+	}
+
+	if adv := strings.TrimSpace(opts.AdvertiseIP); adv != "" {
+		if normalized, err := NormalizeAdvertiseIP(adv); err != nil {
+			info.Warnings = append(info.Warnings, fmt.Sprintf("ip: %v", err))
+		} else if normalized != "" {
+			attrs["ip"] = normalized
+		}
+	} else if ipReader, ok := reader.(IPReader); ok {
+		if ip, err := ipReader.IPAddress(); err != nil {
+			info.Warnings = append(info.Warnings, fmt.Sprintf("ip: %v", err))
+		} else if trimmed := strings.TrimSpace(ip); trimmed != "" {
+			// Reader output goes through the same canonicalization as an explicit
+			// override: attributes["ip"] must never carry a mapped or non-IP value.
+			if normalized, normErr := NormalizeAdvertiseIP(trimmed); normErr != nil {
+				info.Warnings = append(info.Warnings, fmt.Sprintf("ip: %v", normErr))
+			} else if normalized != "" {
+				attrs["ip"] = normalized
+			}
+		}
 	}
 
 	cores := reader.NumCPU()

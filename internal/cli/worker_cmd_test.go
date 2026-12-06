@@ -1437,3 +1437,254 @@ func TestWorkerHelpExposesAllowHostSandboxFlag(t *testing.T) {
 	require.NotNil(t, workerCmd.Flags().Lookup("allow-host-sandbox"), "sofa worker must expose --allow-host-sandbox")
 	assert.Equal(t, "false", workerCmd.Flags().Lookup("allow-host-sandbox").DefValue)
 }
+
+func TestResolveWorkerAdvertiseIP(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		flag    string
+		env     map[string]string
+		want    string
+		wantErr string
+	}{
+		{name: "flag wins over env", flag: "10.0.0.2", env: map[string]string{EnvWorkerAdvertiseIP: "10.0.0.3"}, want: "10.0.0.2"},
+		{name: "env only", env: map[string]string{EnvWorkerAdvertiseIP: "10.0.0.3"}, want: "10.0.0.3"},
+		{name: "both empty", want: ""},
+		{name: "blank flag falls back to env", flag: "   ", env: map[string]string{EnvWorkerAdvertiseIP: "10.0.0.3"}, want: "10.0.0.3"},
+		{name: "whitespace is trimmed", flag: "  10.0.0.9  ", want: "10.0.0.9"},
+		{name: "ipv6 canonicalised", flag: "::ffff:10.0.0.7", want: "10.0.0.7"},
+		{name: "invalid flag", flag: "not-an-ip", wantErr: "--advertise-ip"},
+		{name: "invalid env", env: map[string]string{EnvWorkerAdvertiseIP: "not-an-ip"}, wantErr: EnvWorkerAdvertiseIP},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			lookup := func(key string) (string, bool) {
+				value, ok := tc.env[key]
+				return value, ok
+			}
+			got, err := ResolveWorkerAdvertiseIP(tc.flag, lookup)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				assert.Empty(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("nil lookup is safe", func(t *testing.T) {
+		t.Parallel()
+		got, err := ResolveWorkerAdvertiseIP("", nil)
+		require.NoError(t, err)
+		assert.Empty(t, got)
+
+		got, err = ResolveWorkerAdvertiseIP("10.0.0.5", nil)
+		require.NoError(t, err)
+		assert.Equal(t, "10.0.0.5", got)
+	})
+}
+
+func runCLIExitCodeForTest(t *testing.T, opts Options, args ...string) (int, string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	code := Run(context.Background(), args, nil, &stdout, &stderr, opts)
+	return code, stderr.String()
+}
+
+func TestWorkerRejectsInvalidAdvertiseIP(t *testing.T) {
+	code, stderr := runCLIExitCodeForTest(t, Options{
+		LookupEnv: func(string) (string, bool) { return "", false },
+	}, "worker", "--advertise-ip=not-an-ip")
+
+	assert.Equal(t, ExitUsage, code)
+	assert.Contains(t, stderr, "advertise-ip")
+	// The invalid value must fail before any Dapr / connection work is attempted.
+	assert.NotContains(t, strings.ToLower(stderr), "dapr")
+	assert.NotContains(t, stderr, "connect")
+}
+
+func TestWorkerRejectsInvalidAdvertiseIPEnv(t *testing.T) {
+	code, stderr := runCLIExitCodeForTest(t, Options{
+		LookupEnv: func(key string) (string, bool) {
+			if key == EnvWorkerAdvertiseIP {
+				return "not-an-ip", true
+			}
+			return "", false
+		},
+	}, "worker")
+
+	assert.Equal(t, ExitUsage, code)
+	assert.Contains(t, stderr, EnvWorkerAdvertiseIP)
+	assert.NotContains(t, strings.ToLower(stderr), "dapr")
+}
+
+func TestWorkerAdvertiseIPFeedsRegistration(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	reader := &cliFakeReader{
+		numCPU:   8,
+		hostname: "ip-node",
+		totalMem: 16 << 30,
+		cpuModel: "Fake CPU",
+	}
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: reader,
+	},
+		"worker",
+		"--disable-gpu",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+		"--advertise-ip", "10.20.30.40",
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Equal(t, "10.20.30.40", captured.Attributes["ip"])
+}
+
+func TestWorkerAdvertiseIPEnvFeedsRegistration(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	reader := &cliFakeReader{
+		numCPU:   8,
+		hostname: "ip-node",
+		totalMem: 16 << 30,
+		cpuModel: "Fake CPU",
+	}
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv: func(key string) (string, bool) {
+			if key == EnvWorkerAdvertiseIP {
+				return "10.20.30.41", true
+			}
+			return "", false
+		},
+		HostReader: reader,
+	},
+		"worker",
+		"--disable-gpu",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Equal(t, "10.20.30.41", captured.Attributes["ip"])
+}
+
+func TestDevServerAdvertiseIPFeedsRegistration(t *testing.T) {
+	captured := captureDaemonOptions(t)
+	reader := &cliFakeReader{
+		numCPU:   8,
+		hostname: "dev-node",
+		totalMem: 32 << 30,
+		cpuModel: "Dev CPU",
+	}
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: reader,
+	},
+		"server", "--dev",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", t.TempDir(),
+		"--blob-dir", t.TempDir(),
+		"--advertise-ip", "10.20.30.42",
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Equal(t, "10.20.30.42", captured.Attributes["ip"])
+}
+
+func TestDevServerRejectsInvalidAdvertiseIP(t *testing.T) {
+	// An invalid advertised IP must be the first usage error, even when another
+	// startup validation (here the non-loopback internal Dapr listener) would also fail.
+	code, stderr := runCLIExitCodeForTest(t, Options{
+		LookupEnv: func(string) (string, bool) { return "", false },
+	}, "server", "--dev",
+		"--internal-listen", "0.0.0.0:50051",
+		"--advertise-ip=not-an-ip",
+	)
+
+	assert.Equal(t, ExitUsage, code)
+	assert.Contains(t, stderr, "advertise-ip")
+	assert.NotContains(t, stderr, "internal dapr callback")
+	assert.NotContains(t, strings.ToLower(stderr), "dapr")
+}
+
+func TestDevServerRejectsInvalidAdvertiseIPEnv(t *testing.T) {
+	code, stderr := runCLIExitCodeForTest(t, Options{
+		LookupEnv: func(key string) (string, bool) {
+			if key == EnvWorkerAdvertiseIP {
+				return "not-an-ip", true
+			}
+			return "", false
+		},
+	}, "server", "--dev",
+		"--internal-listen", "0.0.0.0:50051",
+	)
+
+	assert.Equal(t, ExitUsage, code)
+	assert.Contains(t, stderr, EnvWorkerAdvertiseIP)
+	assert.NotContains(t, stderr, "internal dapr callback")
+}
+
+func TestDevServerAdvertiseIPEnvFeedsRegistration(t *testing.T) {
+	captured := captureDaemonOptions(t)
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv: func(key string) (string, bool) {
+			if key == EnvWorkerAdvertiseIP {
+				return "10.20.30.43", true
+			}
+			return "", false
+		},
+		HostReader: &cliFakeReader{numCPU: 8, hostname: "dev-node", totalMem: 32 << 30, cpuModel: "Dev CPU"},
+	},
+		"server", "--dev",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", t.TempDir(),
+		"--blob-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Equal(t, "10.20.30.43", captured.Attributes["ip"])
+}
+
+func TestControlPlaneServerIgnoresInvalidAdvertiseIP(t *testing.T) {
+	notADir := filepath.Join(t.TempDir(), "state-file")
+	require.NoError(t, os.WriteFile(notADir, []byte("x"), 0o600))
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv: func(key string) (string, bool) {
+			if key == EnvWorkerAdvertiseIP {
+				return "not-an-ip", true
+			}
+			return "", false
+		},
+		HostReader: &cliFakeReader{numCPU: 4, totalMem: 8 << 30},
+	},
+		"server",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", notADir,
+		"--advertise-ip", "not-an-ip",
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "state-dir")
+	assert.NotContains(t, err.Error(), "advertise-ip")
+	assert.NotContains(t, err.Error(), EnvWorkerAdvertiseIP)
+}
+
+func TestWorkerAdvertiseIPFlagRegistered(t *testing.T) {
+	cmd := newWorkerCommand(Options{})
+	flag := cmd.Flags().Lookup("advertise-ip")
+	require.NotNil(t, flag, "worker must register --advertise-ip")
+	assert.Contains(t, flag.Usage, "SOFA_WORKER_ADVERTISE_IP")
+}
