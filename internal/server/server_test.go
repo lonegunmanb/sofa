@@ -93,6 +93,8 @@ type memBackend struct {
 	// runStateErr injects a message-only transport failure for GetRunState so the scoped error
 	// policy is provable without a real Dapr sidecar.
 	runStateErr map[string]error
+	// listRunsErr injects a registry failure so the unscoped decision fan-out contract is provable.
+	listRunsErr error
 }
 
 type secretRecord struct {
@@ -132,6 +134,9 @@ func (b *memBackend) ListRuns(_ context.Context, req *run.ListRunsReq) (*run.Lis
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.listRunCalls++
+	if b.listRunsErr != nil {
+		return nil, b.listRunsErr
+	}
 	out := make([]run.RunSummary, 0, len(b.runSummaries))
 	for _, s := range b.runSummaries {
 		if req != nil && req.Namespace != "" && s.Namespace != req.Namespace {
@@ -4165,4 +4170,42 @@ func TestDecisionWidgetDistinguishesMissingBlobFromStorageFailure(t *testing.T) 
 	resp, raw = doBoardRequest(t, ts, http.MethodGet,
 		"/api/v1/runs/"+runID+"/decisions/card-gone/widget?ticket="+url.QueryEscape(mint("card-gone")), "")
 	assert.Equal(t, http.StatusNotFound, resp.StatusCode, string(raw))
+}
+
+// --- 116 QC-008: the shared decision-list extraction must not swallow a registry failure ----
+
+func TestListDecisionsSurfacesUnscopedListRunsFailure(t *testing.T) {
+	srv, backend, _ := newTestServer(t, nil)
+	seedDecisionRun(backend, "run-listfail", run.RunStatusRunning, pendingBadgeCard("run-listfail", "card-listfail"))
+	backend.mu.Lock()
+	backend.listRunsErr = errors.New("registry unavailable")
+	backend.mu.Unlock()
+
+	ts := httptest.NewServer(srv.PublicHandler())
+	defer ts.Close()
+
+	for _, query := range []string{
+		"/api/v1/decisions?status=PENDING",
+		"/api/v1/decisions?status=PENDING&count_only=true",
+	} {
+		resp, err := http.DefaultClient.Do(authJSONRequest(t, ts, query))
+		require.NoError(t, err)
+		raw, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+
+		assert.Equal(t, http.StatusInternalServerError, resp.StatusCode,
+			"%s must report the backend failure instead of an empty board: %s", query, raw)
+		assert.NotContains(t, string(raw), `"decisions"`, "%s must not look like a successful read", query)
+		assert.NotContains(t, string(raw), `"count"`, "%s must not look like a successful count", query)
+		assert.Contains(t, string(raw), "registry unavailable")
+	}
+
+	// The run-scoped path never sweeps ListRuns, so it keeps its own 200 answer.
+	resp, err := http.DefaultClient.Do(authJSONRequest(t, ts, "/api/v1/decisions?run_id=run-listfail&status=PENDING"))
+	require.NoError(t, err)
+	raw, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	_ = resp.Body.Close()
+	assert.Equal(t, http.StatusOK, resp.StatusCode, "a run-scoped read is unaffected by the sweep: %s", raw)
 }

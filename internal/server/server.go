@@ -18,6 +18,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
+	"github.com/lonegunmanb/sofa/internal/mcpserver"
 )
 
 // RelaySubscriber receives the detached actor outbox/wake deliveries. It is implemented by
@@ -62,11 +63,14 @@ type Config struct {
 	// (disabled), so existing deployments keep their exact behaviour until an operator opts in.
 	MCPMaxLineageDepth int
 	MCPMaxActiveRuns   int
-	PreviewSecret      []byte
-	PreviewTicketTTL   time.Duration
-	MaxUploadBytes     int64
-	Backend            Backend
-	BlobStore          blob.Store
+	// MCPSessionTimeout bounds how long an idle MCP Streamable HTTP session is retained before the
+	// transport closes it. Zero keeps the 30-minute default.
+	MCPSessionTimeout time.Duration
+	PreviewSecret     []byte
+	PreviewTicketTTL  time.Duration
+	MaxUploadBytes    int64
+	Backend           Backend
+	BlobStore         blob.Store
 	// Workers is the read-only ProcessRegistryActor boundary backing GET /api/v1/workers.
 	// A nil lister is a first-class 503 state (distributed mode without a reachable sidecar).
 	Workers          WorkerLister
@@ -90,8 +94,12 @@ type Server struct {
 	uploadTicketSigner *planUploadTicketSigner
 	publicRouter       *chi.Mux
 	internalMux        *chi.Mux
-	internalSvc        common.Service
-	appTokenValue      atomic.Value
+
+	// mcp serves the Streamable HTTP MCP endpoint. It is nil when no Actor backend is configured,
+	// which makes `/mcp` a plain 503 rather than a half-working endpoint.
+	mcp           *mcpserver.Handler
+	internalSvc   common.Service
+	appTokenValue atomic.Value
 
 	// mcpQuotaMu serializes the fuse check *and* the slot reservation so two concurrent MCP tool
 	// calls cannot both slip under the same active-run limit.
@@ -167,6 +175,18 @@ func New(cfg Config) (*Server, error) {
 	}
 	s.appTokenValue.Store(cfg.AppAPIToken)
 
+	if cfg.Backend != nil {
+		mcpHandler, mcpErr := mcpserver.New(mcpserver.Config{
+			Service:        s,
+			BlobStore:      cfg.BlobStore,
+			SessionTimeout: cfg.MCPSessionTimeout,
+		})
+		if mcpErr != nil {
+			return nil, fmt.Errorf("server: build mcp endpoint: %w", mcpErr)
+		}
+		s.mcp = mcpHandler
+	}
+
 	s.publicRouter = s.buildPublicRouter()
 
 	if err := s.initInternalService(); err != nil {
@@ -182,6 +202,11 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 	// Explicitly block Dapr actor/runtime paths on the public listener even when UIHandler is set.
 	r.HandleFunc("/actors/*", http.NotFound)
 	r.HandleFunc("/dapr/*", http.NotFound)
+
+	// The MCP Streamable HTTP endpoint lives outside /api/v1 so MCP clients can use the canonical
+	// `/mcp` path. It is token-gated (401) whenever APIToken is set and rejects cross-origin
+	// requests on every method, including GET and DELETE session traffic.
+	r.Handle(mcpserver.MCPEndpointPath, mcpOriginMiddleware(bearerAuthMiddleware(s.cfg.APIToken)(s.mcpHandler())))
 
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Use(originAntiCSRFMiddleware())
@@ -266,8 +291,44 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 	return r
 }
 
+// mcpHandler returns the mounted MCP handler, or a JSON 503 shim when the control plane has no
+// Actor backend so MCP clients get a clean protocol-level failure instead of SPA HTML.
+func (s *Server) mcpHandler() http.Handler {
+	if s.mcp != nil {
+		return s.mcp
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONError(w, http.StatusServiceUnavailable, "mcp backend unavailable")
+	})
+}
+
+// closeMCP terminates every live MCP session. It is idempotent and safe on a nil handler.
+func (s *Server) closeMCP() {
+	if s.mcp != nil {
+		s.mcp.Close()
+	}
+}
+
+// MCPSessionCount reports how many live MCP sessions the endpoint currently tracks. It exists for
+// observability and tests, and is 0 when the endpoint is disabled.
+func (s *Server) MCPSessionCount() int {
+	if s.mcp == nil {
+		return 0
+	}
+	return s.mcp.SessionCount()
+}
+
+// MCPSessionInfo reports the authenticated identity recorded for an MCP session id, so callers can
+// audit who is attached to a session without ever materialising the credential itself.
+func (s *Server) MCPSessionInfo(sessionID string) (mcpserver.SessionInfo, bool) {
+	if s.mcp == nil {
+		return mcpserver.SessionInfo{}, false
+	}
+	return s.mcp.SessionInfo(sessionID)
+}
+
 func isReservedPublicPrefix(p string) bool {
-	for _, prefix := range []string{"/api", "/actors", "/dapr", "/pubsub"} {
+	for _, prefix := range []string{"/api", "/actors", "/dapr", "/pubsub", "/mcp"} {
 		if p == prefix || strings.HasPrefix(p, prefix+"/") {
 			return true
 		}
@@ -509,6 +570,9 @@ func (s *Server) StopPublic(ctx context.Context) error {
 	s.mu.Unlock()
 
 	s.hub.Close()
+	// MCP sessions are pinned to the public listener's lifetime: closing them here guarantees that a
+	// StopPublic drain also terminates every in-flight Streamable HTTP session instead of leaking it.
+	s.closeMCP()
 
 	var errs []error
 	if pubHTTP != nil {
@@ -539,6 +603,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	if !s.started && !s.publicStarted && !s.internalStarted {
 		s.mu.Unlock()
 		s.hub.Close()
+		s.closeMCP()
 		return nil
 	}
 	pubHTTP := s.publicHTTP
@@ -554,6 +619,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.mu.Unlock()
 
 	s.hub.Close()
+	s.closeMCP()
 
 	var errs []error
 	if pubHTTP != nil {

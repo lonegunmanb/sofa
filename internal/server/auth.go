@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/dapr/go-sdk/service/common"
+	"github.com/lonegunmanb/sofa/internal/mcpserver"
 )
 
 const (
@@ -135,16 +136,39 @@ func decodeBase64URLToken(encoded string) (string, error) {
 func bearerAuthMiddleware(apiToken string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// The authenticated caller identity is stamped onto the context so MCP tool calls can
+			// attribute work to a non-repudiable principal: a truncated SHA-256 of the presented
+			// token when one is configured, or the explicit `--dev` principal in tokenless local
+			// mode. The raw token never reaches the context.
+			principal := mcpserver.DevPrincipal
 			if apiToken != "" {
 				tok, ok := extractBearerToken(r)
 				if !ok || !constantTimeEqual(tok, apiToken) {
 					writeJSONError(w, http.StatusUnauthorized, "unauthorized")
 					return
 				}
+				principal = mcpserver.TokenPrincipal(tok)
 			}
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r.WithContext(mcpserver.WithPrincipal(r.Context(), principal)))
 		})
 	}
+}
+
+// mcpOriginMiddleware rejects Origin: null and cross-origin requests with 403 Forbidden for every
+// MCP method. Streamable HTTP clients legitimately use GET, POST and DELETE, and each of them can
+// carry or open browser-reachable session state, so the check must not be method-limited like the
+// REST mutating-route anti-CSRF middleware.
+func mcpOriginMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet, http.MethodPost, http.MethodDelete:
+			if err := validateSameOriginHeader(r); err != nil {
+				writeJSONError(w, http.StatusForbidden, err.Error())
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // originAntiCSRFMiddleware rejects Origin: null and cross-origin requests with 403 Forbidden

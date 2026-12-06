@@ -273,36 +273,66 @@ func divergeWorkHead(summary *run.NodeRunSummary, nodeState *actornode.GetNodeSt
 }
 
 // handleNodeHCL serves GET /api/v1/runs/{run_id}/nodes/{node_id}/hcl.
-func (s *Server) handleNodeHCL(w http.ResponseWriter, r *http.Request) {
+// Node HCL projection failures. Every failure class is typed so the REST editor endpoint and the
+// MCP `sofa_get_node` tool render the same diagnosis instead of each re-deriving its own wording.
+var (
+	errNodeHCLUnavailable = errors.New("node HCL export unavailable")
+	errNodeHCLBackend     = errors.New("node HCL backend failure")
+	errNodeHCLRunNotFound = errors.New("node HCL run not found")
+	errNodeHCLNodeMissing = errors.New("node HCL node missing from run")
+	errNodeHCLPlanMissing = errors.New("node HCL plan archive missing")
+	errNodeHCLNotEditable = errors.New("node HCL node is not editable")
+	errNodeHCLDiagnostics = errors.New("node HCL export produced diagnostics")
+)
+
+// nodeHCLFailure carries the classified cause of a failed projection.
+type nodeHCLFailure struct {
+	kind        error
+	message     string
+	diagnostics []diverge.Diagnostic
+	backendErr  error
+}
+
+func (e *nodeHCLFailure) Error() string { return e.message }
+
+// Unwrap exposes the failure class so callers can dispatch with errors.Is.
+func (e *nodeHCLFailure) Unwrap() error { return e.kind }
+
+func newNodeHCLFailure(kind error, format string, args ...any) *nodeHCLFailure {
+	return &nodeHCLFailure{kind: kind, message: fmt.Sprintf(format, args...)}
+}
+
+// projectNodeHCL is the single HCL export projection shared by the REST node editor and the MCP
+// read-only tool: it resolves the run summary, the compiled plan node (including dynamic shards),
+// the effective operator override and the work-head, and reports export diagnostics verbatim.
+func (s *Server) projectNodeHCL(ctx context.Context, runID, nodeAddr string) (*run.NodeHCLResponse, error) {
 	if s.cfg.Backend == nil || s.cfg.BlobStore == nil {
-		writeJSONError(w, http.StatusServiceUnavailable, "server backend or blob store unavailable")
-		return
+		return nil, newNodeHCLFailure(errNodeHCLUnavailable, "server backend or blob store unavailable")
 	}
-	runID := chi.URLParam(r, "run_id")
-	nodeAddr := decodeNodeIDParam(r)
-	state, err := s.cfg.Backend.GetRunState(r.Context(), runID)
+	state, err := s.cfg.Backend.GetRunState(ctx, runID)
 	if err != nil {
-		decodeRunBackendError(w, err)
-		return
+		failure := newNodeHCLFailure(errNodeHCLBackend, "%s", err.Error())
+		if errors.Is(err, run.ErrRunNotFound) {
+			failure.kind = errNodeHCLRunNotFound
+		}
+		failure.backendErr = err
+		return nil, failure
 	}
 	summary := findNodeSummary(state, nodeAddr)
 	if summary == nil {
-		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q not found in run %q", nodeAddr, runID))
-		return
+		return nil, newNodeHCLFailure(errNodeHCLNodeMissing, "node %q not found in run %q", nodeAddr, runID)
 	}
 	canon := strings.TrimSpace(summary.CanonicalAddress)
 	if canon == "" {
 		canon = strings.TrimSpace(summary.Address)
 	}
-	loaded, err := s.loadPlanArchive(r.Context(), state)
+	loaded, err := s.loadPlanArchive(ctx, state)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, redactText(err.Error(), nil))
-		return
+		return nil, newNodeHCLFailure(errNodeHCLPlanMissing, "%s", err.Error())
 	}
 	planned, scope, parents, prefix, ok := locatePlanNode(loaded.Plan, canon)
 	if !ok {
-		writeJSONError(w, http.StatusNotFound, fmt.Sprintf("node %q is not part of the compiled plan", canon))
-		return
+		return nil, newNodeHCLFailure(errNodeHCLNodeMissing, "node %q is not part of the compiled plan", canon)
 	}
 	kind := planEditableKind(planned.Kind, canon)
 	shortName := planShortName(canon)
@@ -317,9 +347,7 @@ func (s *Server) handleNodeHCL(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if kind != "worker" && kind != "dynamic_worker" && kind != "merge" {
-		writeJSONError(w, http.StatusUnprocessableEntity,
-			fmt.Sprintf("node %q has kind %q and no editable HCL", canon, planned.Kind))
-		return
+		return nil, newNodeHCLFailure(errNodeHCLNotEditable, "node %q has kind %q and no editable HCL", canon, planned.Kind)
 	}
 	effective := ""
 	if override, hasOverride := state.NodeOverrides[canon]; hasOverride {
@@ -340,20 +368,20 @@ func (s *Server) handleNodeHCL(w http.ResponseWriter, r *http.Request) {
 		Symbols:           diverge.SymbolsFromPlan(scope),
 	})
 	if len(exported.Diagnostics) > 0 {
-		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
-			"error":       "node HCL cannot be exported",
-			"diagnostics": exported.Diagnostics,
-		})
-		return
+		summaries := make([]string, 0, len(exported.Diagnostics))
+		for _, diag := range exported.Diagnostics {
+			summaries = append(summaries, diag.Error())
+		}
+		failure := newNodeHCLFailure(errNodeHCLDiagnostics, "node %q HCL cannot be exported: %s", canon, strings.Join(summaries, "; "))
+		failure.diagnostics = exported.Diagnostics
+		return nil, failure
 	}
-
 	var nodeState *actornode.GetNodeStateResp
-	if ns, nsErr := s.cfg.Backend.GetNodeState(r.Context(), runID, canon); nsErr == nil {
+	if ns, nsErr := s.cfg.Backend.GetNodeState(ctx, runID, canon); nsErr == nil {
 		nodeState = ns
 	}
 	workHeadSHA, hasWorkHead := divergeWorkHead(summary, nodeState)
-
-	writeJSON(w, http.StatusOK, run.NodeHCLResponse{
+	return &run.NodeHCLResponse{
 		RunID:            runID,
 		NodeAddr:         canon,
 		Kind:             kind,
@@ -362,7 +390,45 @@ func (s *Server) handleNodeHCL(w http.ResponseWriter, r *http.Request) {
 		WorkHeadSHA:      workHeadSHA,
 		BaseSHA:          strings.TrimSpace(summary.BaseSHA),
 		AvailableSymbols: exported.Symbols,
-	})
+	}, nil
+}
+
+// handleNodeHCL serves GET /api/v1/runs/{run_id}/nodes/{node_id}/hcl.
+func (s *Server) handleNodeHCL(w http.ResponseWriter, r *http.Request) {
+	projection, err := s.projectNodeHCL(r.Context(), chi.URLParam(r, "run_id"), decodeNodeIDParam(r))
+	if err != nil {
+		writeNodeHCLFailure(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, *projection)
+}
+
+// writeNodeHCLFailure maps a projection failure onto the frozen REST status contract.
+func writeNodeHCLFailure(w http.ResponseWriter, err error) {
+	var failure *nodeHCLFailure
+	if !errors.As(err, &failure) {
+		writeJSONError(w, http.StatusInternalServerError, redactText(err.Error(), nil))
+		return
+	}
+	switch {
+	case failure.kind == errNodeHCLUnavailable:
+		writeJSONError(w, http.StatusServiceUnavailable, failure.message)
+	case failure.backendErr != nil:
+		decodeRunBackendError(w, failure.backendErr)
+	case errors.Is(failure.kind, errNodeHCLNodeMissing):
+		writeJSONError(w, http.StatusNotFound, failure.message)
+	case errors.Is(failure.kind, errNodeHCLPlanMissing):
+		writeJSONError(w, http.StatusInternalServerError, redactText(failure.message, nil))
+	case errors.Is(failure.kind, errNodeHCLNotEditable):
+		writeJSONError(w, http.StatusUnprocessableEntity, failure.message)
+	case errors.Is(failure.kind, errNodeHCLDiagnostics):
+		writeJSON(w, http.StatusUnprocessableEntity, map[string]any{
+			"error":       "node HCL cannot be exported",
+			"diagnostics": failure.diagnostics,
+		})
+	default:
+		writeJSONError(w, http.StatusInternalServerError, redactText(failure.message, nil))
+	}
 }
 
 // dynamicWorkerItem reverse-renders the shard named by key from its parent dynamic_worker block.

@@ -1349,6 +1349,19 @@ func (s *Server) readNodeLogShard(ctx context.Context, runID, nodeAddr string, e
 	return io.ReadAll(rc)
 }
 
+// tailNodeLogShard returns the newest maxRecords records of one shard, the total number of records
+// it holds, and whether any retained record exceeded the per-record ceiling. The shard is streamed
+// through a reusable chunk buffer, so the read costs memory proportional to the window rather than
+// to the shard, and no single record can break that bound.
+func (s *Server) tailNodeLogShard(ctx context.Context, runID, nodeAddr string, epoch uint64, maxRecords int) ([]string, int, bool, error) {
+	rc, err := s.openNodeLogShard(ctx, runID, nodeAddr, epoch)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer func() { _ = rc.Close() }()
+	return tailRecordWindow(rc, maxRecords)
+}
+
 func writeNodeLogHeaders(w http.ResponseWriter, truncated bool) {
 	w.Header().Set("Content-Type", "application/x-ndjson; charset=utf-8")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -1489,6 +1502,21 @@ func (s *Server) streamNodeLogs(ctx context.Context, w http.ResponseWriter, runI
 // value, and sizing the window from the request would allocate (or panic) before a single record
 // is read.
 func (s *Server) writeNodeLogTail(ctx context.Context, w http.ResponseWriter, runID, nodeAddr string, currentEpoch uint64, tailLines int) {
+	window, _, truncated, err := s.nodeLogTailWindow(ctx, runID, nodeAddr, currentEpoch, tailLines)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	var body []byte
+	if len(window) > 0 {
+		body = []byte(strings.Join(window, "\n") + "\n")
+	}
+	writeNodeLogs(w, body, truncated)
+}
+
+// nodeLogTailWindow collects the newest tailLines records across epochs, newest-first, and reports
+// the newest epoch that actually contributed a read plus whether older records were dropped.
+func (s *Server) nodeLogTailWindow(ctx context.Context, runID, nodeAddr string, currentEpoch uint64, tailLines int) ([]string, uint64, bool, error) {
 	initialCapacity := tailLines
 	if initialCapacity > tailWindowInitialCapacity {
 		initialCapacity = tailWindowInitialCapacity
@@ -1497,20 +1525,22 @@ func (s *Server) writeNodeLogTail(ctx context.Context, w http.ResponseWriter, ru
 	readRecords := 0
 	var newestReadEpoch uint64
 	stoppedEarly := false
+	clipped := false
 
 	for epoch := currentEpoch; epoch >= 1; epoch-- {
-		shard, readErr := s.readNodeLogShard(ctx, runID, nodeAddr, epoch)
+		// The shard is streamed, never buffered: only the newest tailLines records survive the
+		// read, so a huge archive costs no more memory than a tiny one.
+		shardLines, shardRecords, shardClipped, readErr := s.tailNodeLogShard(ctx, runID, nodeAddr, epoch, tailLines)
 		if readErr != nil {
 			if errors.Is(readErr, blob.ErrNotFound) {
 				continue
 			}
-			writeJSONError(w, http.StatusInternalServerError, readErr.Error())
-			return
+			return nil, 0, false, readErr
 		}
 		newestReadEpoch = epoch
-		shardLines := splitNDJSONLines(shard)
-		readRecords += len(shardLines)
-		window = append(shardLines, window...)
+		readRecords += shardRecords
+		clipped = clipped || shardClipped
+		window = append(append(make([]string, 0, len(shardLines)+len(window)), shardLines...), window...)
 		if len(window) > tailLines {
 			window = window[len(window)-tailLines:]
 		}
@@ -1521,18 +1551,14 @@ func (s *Server) writeNodeLogTail(ctx context.Context, w http.ResponseWriter, ru
 		}
 	}
 
-	// Truncation is reported only when records really were dropped: either a read shard
-	// contained more records than the window holds, or an older shard still holds records.
-	truncated := readRecords > len(window)
+	// Truncation is reported only when content really was dropped: either a read shard contained
+	// more records than the window holds, a retained record exceeded the per-record ceiling, or an
+	// older shard still holds records.
+	truncated := readRecords > len(window) || clipped
 	if !truncated && stoppedEarly {
 		truncated = s.hasNodeLogRecordsBefore(ctx, runID, nodeAddr, newestReadEpoch)
 	}
-
-	var body []byte
-	if len(window) > 0 {
-		body = []byte(strings.Join(window, "\n") + "\n")
-	}
-	writeNodeLogs(w, body, truncated)
+	return window, newestReadEpoch, truncated, nil
 }
 
 // hasNodeLogRecordsBefore reports whether any archived shard strictly older than newestEpoch still
@@ -1552,12 +1578,13 @@ func (s *Server) hasNodeLogRecordsBefore(ctx context.Context, runID, nodeAddr st
 			continue
 		}
 		// Metadata is unavailable, so an unarchived shard would otherwise be indistinguishable from
-		// an unreadable one. Read it: the header may only be set for omitted records.
-		shard, readErr := s.readNodeLogShard(ctx, runID, nodeAddr, older)
+		// an unreadable one. Read it: the header may only be set for omitted records. Only one
+		// record has to be retained to answer the question, so the shard is still streamed.
+		_, total, _, readErr := s.tailNodeLogShard(ctx, runID, nodeAddr, older, 1)
 		if readErr != nil {
 			continue
 		}
-		if len(splitNDJSONLines(shard)) > 0 {
+		if total > 0 {
 			return true
 		}
 	}
@@ -1950,25 +1977,68 @@ func queryAlias(q url.Values, primary, alias string) string {
 	return strings.TrimSpace(q.Get(alias))
 }
 
+// decisionQuery is the transport-neutral form of a decision-list read, shared by the REST handler
+// and the MCP read-only tools.
+type decisionQuery struct {
+	RunID          string
+	Status         node.DecisionCardStatus
+	Namespace      string
+	Category       session.DecisionCategory
+	Tag            string
+	Priority       string
+	ExcludeWidgets bool
+}
+
 func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	runIDFilter := queryAlias(q, "run_id", "run")
-	statusFilter := node.DecisionCardStatus(strings.ToUpper(strings.TrimSpace(q.Get("status"))))
-	namespaceFilter := strings.TrimSpace(q.Get("namespace"))
-	categoryFilter := session.DecisionCategory(strings.TrimSpace(q.Get("category")))
-	tagFilter := strings.TrimSpace(q.Get("tag"))
-	priorityFilter := strings.ToUpper(strings.TrimSpace(q.Get("priority")))
 	countOnly := strings.EqualFold(strings.TrimSpace(q.Get("count_only")), "true")
-	excludeWidgets := strings.EqualFold(strings.TrimSpace(q.Get("exclude_widgets")), "true")
+	query := decisionQuery{
+		RunID:          queryAlias(q, "run_id", "run"),
+		Status:         node.DecisionCardStatus(strings.ToUpper(strings.TrimSpace(q.Get("status")))),
+		Namespace:      strings.TrimSpace(q.Get("namespace")),
+		Category:       session.DecisionCategory(strings.TrimSpace(q.Get("category"))),
+		Tag:            strings.TrimSpace(q.Get("tag")),
+		Priority:       strings.ToUpper(strings.TrimSpace(q.Get("priority"))),
+		ExcludeWidgets: strings.EqualFold(strings.TrimSpace(q.Get("exclude_widgets")), "true"),
+	}
+
+	views, fanOutErr := s.buildDecisionViews(r.Context(), query)
+	if fanOutErr != nil {
+		// A run-scoped read keeps its 404/500 disambiguation; an unscoped sweep has no single run
+		// to blame, so it must still surface the backend failure instead of masquerading as an
+		// empty result set.
+		if query.RunID != "" {
+			decodeRunBackendError(w, fanOutErr)
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, fanOutErr.Error())
+		return
+	}
+	if countOnly {
+		writeJSON(w, http.StatusOK, map[string]any{"count": len(views)})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"decisions": views})
+}
+
+// buildDecisionViews fans out over the runs that can own a matching card and returns the
+// deterministically sorted, blast-radius enriched decision views.
+func (s *Server) buildDecisionViews(ctx context.Context, query decisionQuery) ([]decisionCardView, error) {
+	runIDFilter := query.RunID
+	statusFilter := query.Status
+	namespaceFilter := query.Namespace
+	categoryFilter := query.Category
+	tagFilter := query.Tag
+	priorityFilter := query.Priority
+	excludeWidgets := query.ExcludeWidgets
 
 	var runIDs []string
 	if runIDFilter != "" {
 		runIDs = []string{runIDFilter}
 	} else {
-		listResp, err := s.cfg.Backend.ListRuns(r.Context(), &run.ListRunsReq{})
+		listResp, err := s.cfg.Backend.ListRuns(ctx, &run.ListRunsReq{})
 		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, err.Error())
-			return
+			return nil, err
 		}
 		// A pending-badge query only cares about runs that can still own a pending card, so skip
 		// terminal runs before fanning out. Every other status filter keeps the full run sweep.
@@ -1993,7 +2063,7 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 		// never leak into the response; the final deterministic sort happens after the barrier.
 		perRun = make([][]decisionCardView, len(runIDs))
 	)
-	g, gctx := errgroup.WithContext(r.Context())
+	g, gctx := errgroup.WithContext(ctx)
 	g.SetLimit(decisionFanOutLimit)
 	for i, rid := range runIDs {
 		i, rid := i, rid
@@ -2067,14 +2137,9 @@ func (s *Server) handleListDecisions(w http.ResponseWriter, r *http.Request) {
 	fanOutErr := scopedErr
 	mu.Unlock()
 	if runIDFilter != "" && fanOutErr != nil {
-		decodeRunBackendError(w, fanOutErr)
-		return
+		return nil, fanOutErr
 	}
-	if countOnly {
-		writeJSON(w, http.StatusOK, map[string]any{"count": len(views)})
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"decisions": views})
+	return views, nil
 }
 
 func (s *Server) handleRespondDecision(w http.ResponseWriter, r *http.Request) {
