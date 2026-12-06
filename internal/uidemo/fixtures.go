@@ -874,7 +874,7 @@ func seedComplexRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, no
 
 	b.runs[RunIDComplex] = &run.GetRunStateResp{
 		RunID:         RunIDComplex,
-		Namespace:     "ui-demo",
+		Namespace:     "prod-release",
 		Status:        run.RunStatusWaitingHuman,
 		CreatedAt:     now.Add(-55 * time.Minute),
 		UpdatedAt:     now.Add(-2 * time.Minute),
@@ -1059,7 +1059,7 @@ func seedScaleRun(ctx context.Context, b *DemoBackend, blobs *MemBlobStore, now 
 
 	b.runs[RunIDScale] = &run.GetRunStateResp{
 		RunID:     RunIDScale,
-		Namespace: "ui-demo",
+		Namespace: "scale-test",
 		Status:    run.RunStatusRunning,
 		CreatedAt: now.Add(-20 * time.Minute),
 		UpdatedAt: now.Add(-30 * time.Second),
