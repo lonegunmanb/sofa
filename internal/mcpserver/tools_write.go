@@ -243,8 +243,9 @@ func encodeVariableOverrides(in map[string]any) (map[string]json.RawMessage, err
 // --------------------------------------------------------------------------- pause / resume / delete
 
 type runLifecycleIn struct {
-	RunID string `json:"run_id" jsonschema:"run id"`
-	Mode  string `json:"mode,omitempty" jsonschema:"pause mode: planned (default) or immediate"`
+	RunID  string `json:"run_id" jsonschema:"run id"`
+	Mode   string `json:"mode,omitempty" jsonschema:"pause mode: planned (default) or immediate"`
+	NoWait bool   `json:"no_wait,omitempty" jsonschema:"return immediately after marking the run DELETING; cleanup continues in the background"`
 }
 
 func (h *Handler) pauseRunTool(ctx context.Context, request *mcp.CallToolRequest, in runLifecycleIn) (*mcp.CallToolResult, RunLifecycleResult, error) {
@@ -284,7 +285,7 @@ func (h *Handler) deleteRunTool(ctx context.Context, request *mcp.CallToolReques
 	if err != nil {
 		return nil, RunLifecycleResult{}, err
 	}
-	result, err := h.svc.MCPDeleteRun(ctx, RunLifecycleQuery{RunID: runID, Caller: callerIdentity(request)})
+	result, err := h.svc.MCPDeleteRun(ctx, RunLifecycleQuery{RunID: runID, NoWait: in.NoWait, Caller: callerIdentity(request)})
 	if err != nil {
 		return nil, RunLifecycleResult{}, toJSONRPCError(err)
 	}

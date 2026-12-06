@@ -285,6 +285,9 @@ type RunActor struct {
 	// GetRunState serves it without taking mu, so a slow Reconcile (a merge upstream resolution,
 	// a dispatch) can never stall a state read. It is only ever replaced, never mutated.
 	lastSnapshot atomic.Pointer[GetRunStateResp]
+	// deleteInFlight fences the async DeleteRun goroutine against a concurrently firing delete
+	// reminder so the destructive cleanup can never run twice at the same time.
+	deleteInFlight atomic.Bool
 }
 
 var _ actor.ReminderCallee = (*RunActor)(nil)
@@ -364,17 +367,34 @@ func (a *RunActor) SetStateManager(sm actor.StateManagerContext) {
 // ReminderCall implements actor.ReminderCallee. State mutations are saved explicitly.
 func (a *RunActor) ReminderCall(reminderName string, _ []byte, _, _ string) {
 	pollReminder := isTrapPollReminderName(reminderName)
-	if reminderName != a.opts.ReconcileReminder && !isTrapTimerReminderName(reminderName) && !pollReminder {
+	deleteReminder := reminderName == DefaultDeleteReminderName
+	if !deleteReminder && reminderName != a.opts.ReconcileReminder && !isTrapTimerReminderName(reminderName) && !pollReminder {
 		return
 	}
 	ctx := context.Background()
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
 	a.mu.Unlock()
-	if err != nil || !exists {
+	if err != nil {
+		// A transient state read error must keep the reminder armed so Dapr retries it.
 		return
 	}
-	if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleted {
+	if !exists {
+		// The run is gone, so its reminders must unregister themselves instead of firing forever.
+		a.unregisterFiredReminder(ctx, reminderName, pollReminder, deleteReminder)
+		return
+	}
+	if deleteReminder {
+		if st.Status == RunStatusDeleting {
+			// Retry the detached cleanup; the in-flight fence makes a concurrent background
+			// attempt a cheap no-op, so the reminder can safely fire during normal cleanup.
+			_, _ = a.DeleteRun(context.WithoutCancel(ctx), &DeleteRunReq{})
+			return
+		}
+		a.unregisterDeleteReminder(ctx)
+		return
+	}
+	if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
 		a.unregisterReminder(ctx, reminderName, pollReminder)
 		return
 	}
@@ -384,6 +404,50 @@ func (a *RunActor) ReminderCall(reminderName string, _ []byte, _, _ string) {
 	// A trap reminder only wakes the reconciler: the planning pass itself decides whether the
 	// deadline elapsed or a poll is really due, which keeps duplicate fires idempotent.
 	_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "reminder"})
+}
+
+// unregisterFiredReminder tears down a reminder whose Run state no longer exists.
+func (a *RunActor) unregisterFiredReminder(ctx context.Context, reminderName string, isStepReminder, isDeleteReminder bool) {
+	if isDeleteReminder {
+		a.unregisterDeleteReminder(ctx)
+		return
+	}
+	a.unregisterReminder(ctx, reminderName, isStepReminder)
+}
+
+// unregisterDeleteReminder removes the deterministic async-delete retry reminder.
+func (a *RunActor) unregisterDeleteReminder(ctx context.Context) {
+	if a.opts.ReminderScheduler == nil || a.ID() == "" {
+		return
+	}
+	_ = a.opts.ReminderScheduler.UnregisterDeleteReminder(ctx, RunActorType, a.ID(), DefaultDeleteReminderName)
+}
+
+// ensureDeleteReminder arms the retry reminder of an async DeleteRun.
+//
+// The reminder is the only thing that can resume a run parked in DELETING after the acknowledging
+// request is gone, so it is armed on a detached, bounded context: a client disconnect or CLI
+// timeout must never cancel the registration mid-flight. Failures are logged and returned to the
+// caller instead of being swallowed, because the acknowledgement then advertises a retry that does
+// not exist.
+func (a *RunActor) ensureDeleteReminder(ctx context.Context) error {
+	if a.opts.ReminderScheduler == nil || a.ID() == "" {
+		return nil
+	}
+	armCtx, cancel := protocol.NewStepContext(context.WithoutCancel(ctx), protocol.DefaultFastActorRPCTimeout)
+	defer cancel()
+	if err := a.opts.ReminderScheduler.EnsureDeleteReminder(
+		armCtx,
+		RunActorType,
+		a.ID(),
+		DefaultDeleteReminderName,
+		DefaultDeleteReminderInterval,
+		DefaultDeleteReminderInterval,
+	); err != nil {
+		slog.Warn("run: arm delete reminder failed", "run_id", a.ID(), "error", err)
+		return fmt.Errorf("arm delete reminder: %w", err)
+	}
+	return nil
 }
 
 // unregisterReminder tears down a fired reminder that must not survive the run or its step.
@@ -974,6 +1038,15 @@ func (a *RunActor) StartRun(ctx context.Context, req *StartRunReq) (*StartRunRes
 		return nil, err
 	}
 	if exists && existing.Status != "" {
+		if existing.Status == RunStatusDeleting || existing.Status == RunStatusDeleted {
+			return &StartRunResp{
+				Accepted:     false,
+				RunID:        existing.RunID,
+				Status:       existing.Status,
+				ErrorCode:    ErrCodeConflict,
+				ErrorMessage: fmt.Sprintf("cannot start run in state %s", existing.Status),
+			}, nil
+		}
 		// A pre-allocated run_id (upload ticket) is single-use: once its Run is initialized the
 		// RunActor lock is the only authority that can cancel a replay, and it must do so on every
 		// replica without an in-memory used-ticket table.
@@ -1833,7 +1906,7 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		}
 		lastSt = st
 
-		if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused {
+		if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
 			if a.isAsyncMode() && isTerminalRunStatus(st.Status) {
 				// Async deliveries deliberately skip the teardown on the intake turn, so this
 				// follow-up turn owns it: without this sweep a run that went terminal inside a
@@ -1884,7 +1957,7 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			a.mu.Unlock()
 			return nil, err
 		}
-		if !exists || isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused {
+		if !exists || isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
 			a.mu.Unlock()
 			return &ReconcileResp{RunID: st.RunID, Status: st.Status, DispatchedNodes: totalDispatched, EnqueuedMerges: totalEnqueued}, nil
 		}
@@ -4143,6 +4216,16 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		a.mu.Unlock()
 		return &OnNodeEventResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
+	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+		status := st.Status
+		a.mu.Unlock()
+		return &OnNodeEventResp{
+			Accepted:     false,
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: fmt.Sprintf("run is %s; node events are no longer accepted", status),
+		}, nil
+	}
 
 	rec, ok := st.Nodes[notice.NodeAddr]
 	if !ok {
@@ -5206,6 +5289,15 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 		a.mu.Unlock()
 		return &PauseRunResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
+	if st.Status == RunStatusDeleting {
+		a.mu.Unlock()
+		return &PauseRunResp{
+			RunID:        st.RunID,
+			Status:       st.Status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: "cannot pause a run that is being deleted",
+		}, nil
+	}
 	if isTerminalRunStatus(st.Status) {
 		a.mu.Unlock()
 		return &PauseRunResp{
@@ -5309,7 +5401,7 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 		a.mu.Unlock()
 		return &ResumeRunResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
-	if st.Status == RunStatusDeleted || st.Status == RunStatusSucceeded {
+	if st.Status == RunStatusDeleted || st.Status == RunStatusDeleting || st.Status == RunStatusSucceeded {
 		a.mu.Unlock()
 		return &ResumeRunResp{
 			RunID:        st.RunID,
@@ -5379,6 +5471,16 @@ func (a *RunActor) RerunNode(ctx context.Context, req *RerunNodeReq) (*RerunNode
 	if !exists {
 		a.mu.Unlock()
 		return &RerunNodeResp{Accepted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+		status := st.Status
+		a.mu.Unlock()
+		return &RerunNodeResp{
+			Accepted:     false,
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: fmt.Sprintf("cannot rerun a node of a run in state %s", status),
+		}, nil
 	}
 
 	loaded, err := a.ensureArchiveLoadedNoLockHint(&st)
@@ -5567,6 +5669,16 @@ func (a *RunActor) WakeFailedNode(ctx context.Context, req *WakeFailedNodeReq) (
 		a.mu.Unlock()
 		return &WakeFailedNodeResp{Accepted: false, RunStatus: RunStatusFailed, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
+	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+		status := st.Status
+		a.mu.Unlock()
+		return &WakeFailedNodeResp{
+			Accepted:     false,
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: fmt.Sprintf("cannot wake a node of a run in state %s", status),
+		}, nil
+	}
 	rec, ok := st.Nodes[addr]
 	if !ok {
 		a.mu.Unlock()
@@ -5742,7 +5854,12 @@ func (a *RunActor) NotifyNodeEvent(ctx context.Context, req *NotifyNodeEventReq)
 
 // DeleteRun fences active execution and destroys all non-preserved managed branches,
 // Run BlobStore objects, Run-scoped ConfigActor entries, and the OperatorActor index entry.
-func (a *RunActor) DeleteRun(ctx context.Context, _ *DeleteRunReq) (*DeleteRunResp, error) {
+//
+// With NoWait the Run is durably marked DELETING, a deterministic delete reminder is armed and the
+// destructive cleanup runs on a detached goroutine, so a slow delete never blocks (or gets aborted
+// by) the caller. Without NoWait the cleanup runs synchronously and the caller sees the outcome.
+func (a *RunActor) DeleteRun(ctx context.Context, req *DeleteRunReq) (*DeleteRunResp, error) {
+	noWait := req != nil && req.NoWait
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
 	if err != nil {
@@ -5751,6 +5868,73 @@ func (a *RunActor) DeleteRun(ctx context.Context, _ *DeleteRunReq) (*DeleteRunRe
 	}
 	if !exists {
 		a.mu.Unlock()
+		return &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if st.Status == RunStatusDeleted {
+		// Deletion is already complete: report it idempotently and make sure no reminder survives.
+		a.mu.Unlock()
+		a.unregisterDeleteReminder(ctx)
+		return &DeleteRunResp{Deleted: true, Status: RunStatusDeleted}, nil
+	}
+	if !noWait {
+		a.mu.Unlock()
+		return a.finishDelete(ctx)
+	}
+
+	st.Status = RunStatusDeleting
+	if err := a.saveStateLocked(ctx, st); err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	a.mu.Unlock()
+
+	// Announce DELETING before the cleanup can announce DELETED so observers always see the
+	// intermediate state, then arm the retry reminder before acknowledging the request. The
+	// reminder must be armed before the cleanup starts, otherwise the cleanup could unregister it
+	// and leave a zombie reminder behind.
+	a.syncOperatorAndEvents(ctx, st)
+	resp := &DeleteRunResp{Deleted: false, Status: RunStatusDeleting}
+	if err := a.ensureDeleteReminder(ctx); err != nil {
+		// The cleanup continues; only the durable retry is missing, so degrade the acknowledgement.
+		resp.Warning = err.Error()
+	}
+	go func() {
+		if _, err := a.finishDelete(context.WithoutCancel(ctx)); err != nil {
+			slog.Warn("run: async delete failed", "run_id", st.RunID, "error", err)
+		}
+	}()
+	return resp, nil
+}
+
+// loadCurrentRunStatus reads the latest persisted status without mutating state.
+func (a *RunActor) loadCurrentRunStatus(ctx context.Context) RunStatus {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil || !exists {
+		return RunStatusDeleted
+	}
+	return st.Status
+}
+
+// finishDelete performs the destructive cleanup. It is entered by the synchronous caller, the
+// detached async goroutine and the delete reminder, and the in-flight fence guarantees only one of
+// them actually deletes branches, blobs and index entries at a time.
+func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
+	if !a.deleteInFlight.CompareAndSwap(false, true) {
+		return &DeleteRunResp{Deleted: false, Status: a.loadCurrentRunStatus(ctx)}, nil
+	}
+	defer a.deleteInFlight.Store(false)
+
+	a.mu.Lock()
+	st, exists, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	if !exists {
+		a.mu.Unlock()
+		a.unregisterDeleteReminder(ctx)
 		return &DeleteRunResp{Deleted: false, ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 	}
 
@@ -5907,6 +6091,9 @@ func (a *RunActor) DeleteRun(ctx context.Context, _ *DeleteRunReq) (*DeleteRunRe
 	if a.opts.ReminderScheduler != nil && a.ID() != "" {
 		_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
 	}
+	// Deletion succeeded, so the delete reminder must never survive, on the sync and the async path
+	// alike. Any zombie reminder would keep invoking DeleteRun forever.
+	a.unregisterDeleteReminder(ctx)
 	a.sweepTrapPollReminders(ctx)
 	if extractDir != "" {
 		_ = os.RemoveAll(extractDir)
@@ -8948,6 +9135,15 @@ func (a *RunActor) SubmitTrapDecision(ctx context.Context, req *SubmitTrapDecisi
 	if !exists {
 		a.mu.Unlock()
 		return &SubmitTrapDecisionResp{ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
+	}
+	if st.Status == RunStatusDeleting || st.Status == RunStatusDeleted {
+		status := st.Status
+		a.mu.Unlock()
+		return &SubmitTrapDecisionResp{
+			RunStatus:    status,
+			ErrorCode:    ErrCodeConflict,
+			ErrorMessage: fmt.Sprintf("cannot answer a trap decision of a run in state %s", status),
+		}, nil
 	}
 	cardIdx := -1
 	for i := range st.TrapDecisions {

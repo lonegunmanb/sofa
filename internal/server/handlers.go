@@ -60,7 +60,7 @@ type Backend interface {
 	GetRunState(ctx context.Context, runID string) (*run.GetRunStateResp, error)
 	PauseRun(ctx context.Context, runID string, req *run.PauseRunReq) (*run.PauseRunResp, error)
 	ResumeRun(ctx context.Context, runID string) (*run.ResumeRunResp, error)
-	DeleteRun(ctx context.Context, runID string) (*run.DeleteRunResp, error)
+	DeleteRun(ctx context.Context, runID string, noWait bool) (*run.DeleteRunResp, error)
 	RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error)
 	ListDecisions(ctx context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error)
 	ListNodeTrapDecisions(ctx context.Context, runID, nodeAddr string) (*run.ListDecisionsResp, error)
@@ -158,7 +158,7 @@ func (b *daprBackend) ResumeRun(ctx context.Context, runID string) (*run.ResumeR
 	return rc.ResumeRun(ctx, &run.ResumeRunReq{})
 }
 
-func (b *daprBackend) DeleteRun(ctx context.Context, runID string) (*run.DeleteRunResp, error) {
+func (b *daprBackend) DeleteRun(ctx context.Context, runID string, noWait bool) (*run.DeleteRunResp, error) {
 	c, err := b.client()
 	if err != nil {
 		return nil, err
@@ -167,7 +167,7 @@ func (b *daprBackend) DeleteRun(ctx context.Context, runID string) (*run.DeleteR
 	if err != nil {
 		return nil, err
 	}
-	return rc.DeleteRun(ctx, &run.DeleteRunReq{})
+	return rc.DeleteRun(ctx, &run.DeleteRunReq{NoWait: noWait})
 }
 
 func (b *daprBackend) RerunNode(ctx context.Context, runID string, req *run.RerunNodeReq) (*run.RerunNodeResp, error) {
@@ -1029,7 +1029,16 @@ func (s *Server) handleResumeRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleDeleteRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
-	resp, err := s.cfg.Backend.DeleteRun(r.Context(), runID)
+	noWait := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("no_wait")); raw != "" {
+		parsed, perr := strconv.ParseBool(raw)
+		if perr != nil {
+			writeJSONError(w, http.StatusBadRequest, "no_wait must be a boolean")
+			return
+		}
+		noWait = parsed
+	}
+	resp, err := s.cfg.Backend.DeleteRun(r.Context(), runID, noWait)
 	if err != nil {
 		decodeRunBackendError(w, err)
 		return

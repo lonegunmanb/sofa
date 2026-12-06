@@ -29,16 +29,17 @@ type writeFakeService struct {
 	mu      sync.Mutex
 	queries []any
 
-	forbidden   *mcpserver.ProtocolError
-	fuse        *mcpserver.ProtocolError
-	boardErr    error
-	decideErr   error
-	lastBoard   mcpserver.BoardMessageQuery
-	lastRespond mcpserver.RespondDecisionQuery
-	lastFork    mcpserver.ForkRunQuery
-	lastDiverge mcpserver.DivergeNodeQuery
-	lastUpsert  mcpserver.UpsertVarsQuery
-	lastDelete  mcpserver.DeleteVarQuery
+	forbidden     *mcpserver.ProtocolError
+	fuse          *mcpserver.ProtocolError
+	boardErr      error
+	decideErr     error
+	lastBoard     mcpserver.BoardMessageQuery
+	lastRespond   mcpserver.RespondDecisionQuery
+	lastFork      mcpserver.ForkRunQuery
+	lastDiverge   mcpserver.DivergeNodeQuery
+	lastUpsert    mcpserver.UpsertVarsQuery
+	lastDelete    mcpserver.DeleteVarQuery
+	lastRunDelete mcpserver.RunLifecycleQuery
 }
 
 // writeFakeReadService satisfies the ten read methods slice 116 needs. The write tests never read.
@@ -122,7 +123,14 @@ func (f *writeFakeService) MCPResumeRun(_ context.Context, q mcpserver.RunLifecy
 
 func (f *writeFakeService) MCPDeleteRun(_ context.Context, q mcpserver.RunLifecycleQuery) (*mcpserver.RunLifecycleResult, error) {
 	f.record(q)
-	return &mcpserver.RunLifecycleResult{RunID: q.RunID, Status: run.RunStatusDeleted}, nil
+	f.mu.Lock()
+	f.lastRunDelete = q
+	f.mu.Unlock()
+	status := run.RunStatusDeleted
+	if q.NoWait {
+		status = run.RunStatusDeleting
+	}
+	return &mcpserver.RunLifecycleResult{RunID: q.RunID, Status: status}, nil
 }
 
 func (f *writeFakeService) MCPRerunNode(_ context.Context, q mcpserver.RerunNodeQuery) (*mcpserver.RerunNodeResult, error) {
@@ -340,6 +348,11 @@ func TestMCPWriteTools_LifecycleToolsDelegateAllEleven(t *testing.T) {
 
 	deleted := callTool(t, session, "sofa_delete_run", map[string]any{"run_id": "run-1"})
 	assert.Equal(t, "DELETED", deleted["status"])
+	assert.False(t, svc.lastRunDelete.NoWait)
+
+	asyncDeleted := callTool(t, session, "sofa_delete_run", map[string]any{"run_id": "run-1", "no_wait": true})
+	assert.Equal(t, "DELETING", asyncDeleted["status"])
+	assert.True(t, svc.lastRunDelete.NoWait)
 
 	rerun := callTool(t, session, "sofa_rerun_node", map[string]any{"run_id": "run-1", "node_addr": "worker.impl"})
 	assert.Equal(t, "worker.impl", rerun["node_addr"])
@@ -388,8 +401,8 @@ func TestMCPWriteTools_LifecycleToolsDelegateAllEleven(t *testing.T) {
 	assert.Equal(t, "log_level", svc.lastDelete.Name)
 	assert.Equal(t, []any{"log_level"}, deletedVar["names"])
 
-	// Every tool must have reached exactly one port method.
-	assert.Equal(t, 11, svc.callCount())
+	// Every tool reached its port method; sofa_delete_run is called twice to cover no_wait.
+	assert.Equal(t, 12, svc.callCount())
 }
 
 // TestMCPWriteTools_ForbiddenAndFuseAreTopLevelJSONRPCErrors pins the protocol-level error contract.

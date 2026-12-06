@@ -114,7 +114,7 @@ func (f *fakeRunBackend) ResumeRun(context.Context, string) (*run.ResumeRunResp,
 	return &run.ResumeRunResp{}, nil
 }
 
-func (f *fakeRunBackend) DeleteRun(context.Context, string) (*run.DeleteRunResp, error) {
+func (f *fakeRunBackend) DeleteRun(context.Context, string, bool) (*run.DeleteRunResp, error) {
 	f.recordWrite("DeleteRun")
 	return &run.DeleteRunResp{}, nil
 }
@@ -314,7 +314,7 @@ func TestCachingBackend_WriteMethodsInvalidateRun(t *testing.T) {
 			return err
 		}},
 		{"DeleteRun", func(ctx context.Context, c *server.CachingBackend) error {
-			_, err := c.DeleteRun(ctx, "run-1")
+			_, err := c.DeleteRun(ctx, "run-1", false)
 			return err
 		}},
 		{"RerunNode", func(ctx context.Context, c *server.CachingBackend) error {

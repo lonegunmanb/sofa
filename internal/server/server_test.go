@@ -63,8 +63,10 @@ type memBackend struct {
 	pauseCalls   []string
 	resumeCalls  []string
 	deleteCalls  []string
-	rerunCalls   []run.RerunNodeReq
-	submitCalls  []node.SubmitDecisionReq
+	// deleteNoWaitCalls records the async flag forwarded by the REST/MCP surface.
+	deleteNoWaitCalls []bool
+	rerunCalls        []run.RerunNodeReq
+	submitCalls       []node.SubmitDecisionReq
 	// submitTrapCalls records RunActor-owned trap replies, which must never travel the node path.
 	submitTrapCalls []run.SubmitTrapDecisionReq
 	interjectCalls  []node.EnqueueInterjectionReq
@@ -252,13 +254,18 @@ func (b *memBackend) ResumeRun(_ context.Context, runID string) (*run.ResumeRunR
 	return &run.ResumeRunResp{Resumed: true, RunID: runID, Status: st.Status}, nil
 }
 
-func (b *memBackend) DeleteRun(_ context.Context, runID string) (*run.DeleteRunResp, error) {
+func (b *memBackend) DeleteRun(_ context.Context, runID string, noWait bool) (*run.DeleteRunResp, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if _, ok := b.runs[runID]; !ok {
 		return nil, run.ErrRunNotFound
 	}
 	b.deleteCalls = append(b.deleteCalls, runID)
+	b.deleteNoWaitCalls = append(b.deleteNoWaitCalls, noWait)
+	if noWait {
+		b.runs[runID].Status = run.RunStatusDeleting
+		return &run.DeleteRunResp{Deleted: false, Status: run.RunStatusDeleting}, nil
+	}
 	delete(b.runs, runID)
 	delete(b.runSummaries, runID)
 	return &run.DeleteRunResp{Deleted: true, Status: run.RunStatusDeleted}, nil

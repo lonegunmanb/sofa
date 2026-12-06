@@ -27,6 +27,9 @@ const (
 type clientFlags struct {
 	Server string
 	Token  string
+	// Timeout overrides defaultHTTPTimeout for commands that opt into a --timeout flag. Zero keeps
+	// the default so unrelated commands are unaffected.
+	Timeout time.Duration
 }
 
 func bindClientFlags(cmd *cobra.Command, cf *clientFlags) {
@@ -93,10 +96,15 @@ func newAPIClient(cf clientFlags, opts Options) (*apiClient, error) {
 		token = envOrDefault(lookup, "SOFA_API_TOKEN", "")
 	}
 
+	timeout := cf.Timeout
+	if timeout <= 0 {
+		timeout = defaultHTTPTimeout
+	}
+
 	return &apiClient{
 		baseURL:    baseURL,
 		token:      token,
-		httpClient: &http.Client{Timeout: defaultHTTPTimeout},
+		httpClient: &http.Client{Timeout: timeout},
 	}, nil
 }
 

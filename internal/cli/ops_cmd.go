@@ -267,7 +267,10 @@ func newRerunCommand(opts Options) *cobra.Command {
 }
 
 func newDeleteCommand(opts Options) *cobra.Command {
-	var cf clientFlags
+	var (
+		cf     clientFlags
+		noWait bool
+	)
 	cmd := &cobra.Command{
 		Use:   "delete <run_id>",
 		Short: "Stop and delete a run, cleaning up intermediate Git branches and blobs",
@@ -277,15 +280,26 @@ func newDeleteCommand(opts Options) *cobra.Command {
 			if err != nil {
 				return err
 			}
+			path := "/api/v1/runs/" + url.PathEscape(args[0])
+			if noWait {
+				path += "?no_wait=true"
+			}
 			var resp run.DeleteRunResp
-			if err := client.doJSON(command.Context(), http.MethodDelete, "/api/v1/runs/"+url.PathEscape(args[0]), nil, &resp); err != nil {
+			if err := client.doJSON(command.Context(), http.MethodDelete, path, nil, &resp); err != nil {
 				return err
 			}
 			_, _ = fmt.Fprintf(command.OutOrStdout(), "Deleted run %s (deleted=%v, status=%s)\n", args[0], resp.Deleted, resp.Status)
+			if resp.Warning != "" {
+				// A degraded acknowledgement is not a failure: the cleanup is running, only the
+				// durable retry could not be armed. Surface it without masking the deletion.
+				_, _ = fmt.Fprintf(command.ErrOrStderr(), "warning: %s\n", resp.Warning)
+			}
 			return nil
 		},
 	}
 	bindClientFlags(cmd, &cf)
+	cmd.Flags().BoolVar(&noWait, "no-wait", false, "mark the run DELETING and return immediately; cleanup continues in the background")
+	cmd.Flags().DurationVar(&cf.Timeout, "timeout", defaultHTTPTimeout, "HTTP request timeout (for example 90s)")
 	return cmd
 }
 

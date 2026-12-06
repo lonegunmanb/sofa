@@ -536,6 +536,12 @@ type fakeGitAdapter struct {
 	// every other publication proceeds, so a crash window can be reproduced without stalling the
 	// publications the fixture needs first.
 	anchorHold func(commitSHA, targetBranch string) (chan struct{}, bool)
+	// deleteGate blocks DeleteRemoteBranch until closed, so an async delete can be observed while
+	// cleanup is still in flight. deleteAttempts counts every attempt (including failed ones) and
+	// deleteFailures makes the next N attempts fail without deleting anything.
+	deleteGate     chan struct{}
+	deleteAttempts int
+	deleteFailures int
 }
 
 func newFakeGitAdapter() *fakeGitAdapter {
@@ -586,13 +592,52 @@ func (g *fakeGitAdapter) SquashCommitsSinceBase(_ context.Context, _, baseSHA, h
 	}
 	return headSHA, true, nil
 }
-func (g *fakeGitAdapter) DeleteRemoteBranch(_ context.Context, repoURL, remoteBranch string, _ git.AuthConfig) error {
+func (g *fakeGitAdapter) DeleteRemoteBranch(ctx context.Context, repoURL, remoteBranch string, _ git.AuthConfig) error {
+	g.mu.Lock()
+	gate := g.deleteGate
+	g.deleteAttempts++
+	shouldFail := g.deleteFailures > 0
+	if shouldFail {
+		g.deleteFailures--
+	}
+	g.mu.Unlock()
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if shouldFail {
+		return errors.New("fake remote branch deletion failure")
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.deletedBranches = append(g.deletedBranches, git.BranchTarget{RepoURL: repoURL, Branch: remoteBranch})
 	delete(g.branchSHAs, repoURL+"\x00"+remoteBranch)
 	delete(g.branchSHAs, remoteBranch)
 	return nil
+}
+
+// setDeleteGate makes every following remote branch deletion block until the gate is closed.
+func (g *fakeGitAdapter) setDeleteGate(gate chan struct{}) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.deleteGate = gate
+}
+
+// setDeleteFailures makes the next n remote branch deletions fail.
+func (g *fakeGitAdapter) setDeleteFailures(n int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.deleteFailures = n
+}
+
+// deleteAttemptCount reports how many remote branch deletions were attempted.
+func (g *fakeGitAdapter) deleteAttemptCount() int {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.deleteAttempts
 }
 
 // setBranchSHA publishes a branch on the fake remote.
@@ -750,6 +795,17 @@ type fakeReminderScheduler struct {
 	// failPeriodic makes every EnsurePeriodicStepReminder fail without registering anything, which
 	// lets a test reproduce a scheduler outage across several reconciles.
 	failPeriodic bool
+
+	// deleteEnsureGate blocks EnsureDeleteReminder until it is closed, and deleteEnsureEntered
+	// signals that the registration attempt started. Together they let a test cancel the caller
+	// context in the middle of the async acknowledgement deterministically.
+	deleteEnsureGate    chan struct{}
+	deleteEnsureEntered chan struct{}
+	// deleteEnsureCtxErrs records the context error seen at registration time: a non-nil value
+	// proves the reminder was armed on a context the caller could cancel.
+	deleteEnsureCtxErrs []error
+	// failDeleteEnsure injects a scheduler outage for the delete reminder only.
+	failDeleteEnsure error
 }
 
 // periodicReminderUnavailable is the injected scheduler outage of the periodic reminder fake.
@@ -823,6 +879,49 @@ func (r *fakeReminderScheduler) UnregisterStepReminder(_ context.Context, actorT
 	return nil
 }
 
+func (r *fakeReminderScheduler) EnsureDeleteReminder(ctx context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error {
+	r.mu.Lock()
+	gate := r.deleteEnsureGate
+	entered := r.deleteEnsureEntered
+	fail := r.failDeleteEnsure
+	r.mu.Unlock()
+
+	if entered != nil {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+	}
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			r.mu.Lock()
+			r.deleteEnsureCtxErrs = append(r.deleteEnsureCtxErrs, ctx.Err())
+			r.mu.Unlock()
+			return ctx.Err()
+		}
+	}
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.deleteEnsureCtxErrs = append(r.deleteEnsureCtxErrs, ctx.Err())
+	if fail != nil {
+		return fail
+	}
+	r.registered[actorType+"/"+actorID+"/"+reminderName] = true
+	r.dueTimes = append(r.dueTimes, dueTime)
+	r.periods = append(r.periods, period)
+	return nil
+}
+
+func (r *fakeReminderScheduler) UnregisterDeleteReminder(_ context.Context, actorType, actorID, reminderName string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	delete(r.registered, actorType+"/"+actorID+"/"+reminderName)
+	return nil
+}
+
 func (r *fakeReminderScheduler) EnsurePeriodicStepReminder(_ context.Context, actorType, actorID, reminderName string, dueTime, period time.Duration) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -884,6 +983,29 @@ func (r *fakeReminderScheduler) isRegistered(reminderName string) bool {
 		}
 	}
 	return false
+}
+
+// setDeleteEnsureGate makes the next EnsureDeleteReminder block until the returned gate is closed,
+// signalling started before it blocks so a test can cancel the caller context mid-registration.
+func (r *fakeReminderScheduler) setDeleteEnsureGate(gate chan struct{}, started chan struct{}) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.deleteEnsureGate = gate
+	r.deleteEnsureEntered = started
+}
+
+// setDeleteEnsureFailure makes every EnsureDeleteReminder fail without registering anything.
+func (r *fakeReminderScheduler) setDeleteEnsureFailure(err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.failDeleteEnsure = err
+}
+
+// deleteReminderCtxErrors returns the context error observed by every delete reminder registration.
+func (r *fakeReminderScheduler) deleteReminderCtxErrors() []error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.deleteEnsureCtxErrs)
 }
 
 // stepReminderSnapshot returns the step reminder names registered so far.
