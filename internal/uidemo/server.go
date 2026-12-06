@@ -175,7 +175,7 @@ func (d *DemoServer) runLiveLogLoop(stopCh <-chan struct{}) {
 					continue
 				}
 				_ = d.blobs.AppendBytes(daemon.NodeLogBlobKey(tgt.RunID, tgt.NodeAddr, tgt.Epoch), append(raw, '\n'))
-				_ = d.srv.HandlePubSubEvent(context.Background(), "sofa.daemon.logs", raw)
+				_ = d.srv.HandlePubSubEvent(context.Background(), daemon.EventsTopic, raw)
 			}
 		}
 	}

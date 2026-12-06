@@ -17,6 +17,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/server"
 	"github.com/lonegunmanb/sofa/internal/uidemo"
+	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -304,7 +305,7 @@ func TestDemoServerInteractiveMutationsAndWebSocketEvents(t *testing.T) {
 		require.NoError(t, readErr)
 		var ev server.WSEvent
 		require.NoError(t, json.Unmarshal(data, &ev))
-		if ev.Topic == "sofa.daemon.logs" {
+		if ev.Topic == daemon.EventsTopic {
 			gotLogEvent = true
 			break
 		}
