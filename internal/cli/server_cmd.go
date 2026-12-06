@@ -20,6 +20,7 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
+	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
@@ -516,6 +517,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		MCPMaxLineageDepth: cfg.MCPMaxLineageDepth,
 		MCPMaxActiveRuns:   cfg.MCPMaxActiveRuns,
 		Backend:            server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
+		MCPJournal:         mcpjournal.NewDaprClient(cpClientProvider),
 		RelayBus:           relayBus,
 		Workers:            adapter,
 		BlobStore:          blobStore,
@@ -728,6 +730,7 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 		MCPMaxLineageDepth: cfg.MCPMaxLineageDepth,
 		MCPMaxActiveRuns:   cfg.MCPMaxActiveRuns,
 		Backend:            server.NewCachingBackend(server.NewDaprBackend(cpClientProvider), server.StateCacheOptions{}),
+		MCPJournal:         mcpjournal.NewDaprClient(cpClientProvider),
 		RelayBus:           relayBus,
 		Workers:            &daprControlPlaneAdapter{provider: cpClientProvider},
 		BlobStore:          blobStore,
@@ -876,6 +879,11 @@ func registerControlPlaneActors(
 			BlobStore:      blobStore,
 			RelayPublisher: wiring.relayPublisher,
 		})
+	})
+	// The SEP-3415 event journal is a singleton control-plane actor: one bounded, idempotent ledger
+	// shared by every replica so poll and push observe the same cursors.
+	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
+		return mcpjournal.NewJournalActor(cpClientProvider)
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return run.NewOperatorActor(run.OperatorOptions{

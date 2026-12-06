@@ -122,6 +122,12 @@ type mcpFakeBackend struct {
 	decisionRuns []string
 	decisionReqs []run.ListDecisionsReq
 	listRunReqs  []run.ListRunsReq
+
+	// runStateReads counts every GetRunState round trip. The event projection must stay a pure
+	// state diff: a non-run frame may not read a run at all.
+	runStateReads int
+	// decisionErr injects a transient decision-read failure.
+	decisionErr error
 }
 
 func newMCPFakeBackend() *mcpFakeBackend {
@@ -135,6 +141,13 @@ func (f *mcpFakeBackend) ListRuns(_ context.Context, req *run.ListRunsReq) (*run
 		f.listRunReqs = append(f.listRunReqs, *req)
 	}
 	return &run.ListRunsResp{Runs: append([]run.RunSummary(nil), f.runs...)}, nil
+}
+
+// runStateReadCount returns how many GetRunState calls the boundary has seen.
+func (f *mcpFakeBackend) runStateReadCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.runStateReads
 }
 
 // resetCallLog clears the recorded boundary calls so one subtest cannot inherit another's.
@@ -163,6 +176,7 @@ func (f *mcpFakeBackend) listRunCallLog() []run.ListRunsReq {
 func (f *mcpFakeBackend) GetRunState(_ context.Context, runID string) (*run.GetRunStateResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.runStateReads++
 	if f.runState == nil || f.runState.RunID != runID {
 		return nil, run.ErrRunNotFound
 	}
@@ -181,6 +195,9 @@ func (f *mcpFakeBackend) GetNodeState(_ context.Context, _, nodeAddr string) (*n
 func (f *mcpFakeBackend) ListDecisions(_ context.Context, runID string, req *run.ListDecisionsReq) (*run.ListDecisionsResp, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.decisionErr != nil {
+		return nil, f.decisionErr
+	}
 	f.decisionRuns = append(f.decisionRuns, runID)
 	if req != nil {
 		f.decisionReqs = append(f.decisionReqs, *req)
@@ -1550,6 +1567,14 @@ func (s *stubWorkerLister) callCount() int {
 	return s.calls
 }
 
+// resetCalls forgets the boot-time capacity sample so a test can pin the calls made by one
+// request.
+func (s *stubWorkerLister) resetCalls() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.calls = 0
+}
+
 func TestMCPReadTools_BackendBoundaryFiltersAndCapacity(t *testing.T) {
 	lister := &stubWorkerLister{resp: &registry.ListProcessesResp{Processes: []registry.ProcessRecord{{
 		ProcessID:              "proc-1",
@@ -1568,6 +1593,7 @@ func TestMCPReadTools_BackendBoundaryFiltersAndCapacity(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("workers capacity projects the live registry fleet", func(t *testing.T) {
+		lister.resetCalls()
 		res, err := cs.ReadResource(ctx, &mcp.ReadResourceParams{URI: "sofa://workers/capacity"})
 		require.NoError(t, err)
 		require.Len(t, res.Contents, 1)

@@ -13,6 +13,7 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
+	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 )
@@ -228,6 +229,110 @@ func (h *WSHub) HandlePubSubEvent(_ context.Context, topic string, rawData []byt
 		Payload:   json.RawMessage(trimmed),
 	})
 	return nil
+}
+
+// observeForEvents maps one raw pubsub frame onto the ingestor's projections. It is deliberately
+// best-effort: the journal is an observability sidecar, not a control-plane dependency, so a decode
+// or actor error is swallowed instead of redelivering the whole topic message.
+func (s *Server) observeForEvents(ctx context.Context, topic string, rawData []byte) {
+	if s.mcpEvents == nil {
+		return
+	}
+	switch topic {
+	case daemonEventsTopicName:
+		var frame struct {
+			Kind                string     `json:"kind"`
+			RunID               string     `json:"run_id"`
+			NodeAddr            string     `json:"node_addr"`
+			Epoch               uint64     `json:"epoch"`
+			TimelineSeq         int64      `json:"timeline_seq"`
+			EntryID             string     `json:"entry_id"`
+			EventID             string     `json:"event_id"`
+			WaitForConfirmation bool       `json:"wait_for_confirmation"`
+			Timestamp           *time.Time `json:"timestamp"`
+		}
+		if err := json.Unmarshal(rawData, &frame); err != nil || frame.Kind != "board_message" {
+			return
+		}
+		obs := mcpserver.BoardMessageObservation{
+			RunID:               frame.RunID,
+			NodeAddr:            frame.NodeAddr,
+			Epoch:               frame.Epoch,
+			TimelineSeq:         frame.TimelineSeq,
+			EventID:             frame.EventID,
+			EntryID:             frame.EntryID,
+			WaitForConfirmation: frame.WaitForConfirmation,
+		}
+		if frame.Timestamp != nil {
+			obs.Timestamp = frame.Timestamp.UTC()
+		}
+		_ = s.mcpEvents.ObserveBoardMessage(ctx, obs)
+	case run.DefaultRunEventsTopic:
+		obs, err := s.runObservation(ctx, rawData)
+		if err != nil {
+			return
+		}
+		_ = s.mcpEvents.ObserveRun(ctx, obs)
+	}
+}
+
+// runObservation builds the minimal run projection the ingestor diffs. Card question, context and
+// widget HTML are intentionally never copied: they must not be able to reach an event payload.
+func (s *Server) runObservation(ctx context.Context, rawData []byte) (mcpserver.RunObservation, error) {
+	var meta struct {
+		RunID string `json:"run_id"`
+	}
+	if err := json.Unmarshal(rawData, &meta); err != nil || strings.TrimSpace(meta.RunID) == "" {
+		return mcpserver.RunObservation{}, errRunObservationUnavailable
+	}
+	if s.cfg.Backend == nil {
+		return mcpserver.RunObservation{}, errRunObservationUnavailable
+	}
+	state, err := s.cfg.Backend.GetRunState(ctx, meta.RunID)
+	if err != nil || state == nil {
+		return mcpserver.RunObservation{}, errRunObservationUnavailable
+	}
+	obs := mcpserver.RunObservation{
+		RunID:     meta.RunID,
+		Namespace: state.Namespace,
+		Status:    string(state.Status),
+		PlanSHA:   state.PlanSHA256,
+	}
+	for _, nodeState := range state.Nodes {
+		addr := strings.TrimSpace(nodeState.CanonicalAddress)
+		if addr == "" {
+			addr = strings.TrimSpace(nodeState.Address)
+		}
+		obs.Nodes = append(obs.Nodes, mcpserver.NodeObservation{
+			NodeAddr: addr,
+			Status:   string(nodeState.Status),
+			Epoch:    nodeState.CurrentEpoch,
+			// The Run snapshot carries the execution epoch, and every rework bumps it by one, so the
+			// rework count is derived instead of paying a per-node Actor read just to observe it.
+			ReworkCount: int(nodeState.CurrentEpoch) - 1,
+		})
+	}
+	// A run with no cards yet answers an empty page. A failed read is not an empty page: treating it
+	// as one would forget the pending cards this process already knew about and silently drop their
+	// later resolution, so the observation is skipped and the previous state survives.
+	decisions, err := s.cfg.Backend.ListDecisions(ctx, meta.RunID, &run.ListDecisionsReq{})
+	if err != nil {
+		return mcpserver.RunObservation{}, errRunObservationUnavailable
+	}
+	if decisions != nil {
+		for _, card := range decisions.Decisions {
+			obs.Decisions = append(obs.Decisions, mcpserver.DecisionObservation{
+				CardID:    card.CardID,
+				NodeAddr:  card.NodeAddr,
+				Kind:      string(card.Kind),
+				Category:  string(card.Category),
+				Tags:      append([]string(nil), card.Tags...),
+				HasWidget: card.HasWidget || card.WidgetBlobKey != "" || card.WidgetHTML != "",
+				Status:    string(card.Status),
+			})
+		}
+	}
+	return obs, nil
 }
 
 // pubSubSubscription is one internal-topic handler registration.

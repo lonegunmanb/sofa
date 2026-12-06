@@ -15,11 +15,20 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	daprhttp "github.com/dapr/go-sdk/service/http"
 	"github.com/go-chi/chi/v5"
+	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
+	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 )
+
+// daemonEventsTopicName is the WorkerDaemon streaming topic the board-chat frames arrive on.
+const daemonEventsTopicName = daemon.EventsTopic
+
+// errRunObservationUnavailable is the best-effort sentinel for a frame that cannot be projected
+// into a run snapshot. The ingestor is an observability sidecar, so this is never surfaced.
+var errRunObservationUnavailable = errors.New("server: run observation unavailable")
 
 // RelaySubscriber receives the detached actor outbox/wake deliveries. It is implemented by
 // relay.DaprRelayBus and only ever mounted on the internal Dapr callback listener.
@@ -84,6 +93,9 @@ type Config struct {
 	// RelayBus subscribes the internal listener to the actor outbox/wake topics. A nil bus keeps the
 	// legacy single-hop behaviour: no relay routes are registered at all.
 	RelayBus RelaySubscriber
+	// MCPJournal is the SEP-3415 event ledger. Nil falls back to the in-process memory ledger so a
+	// single-node server still serves events/list, events/poll and events/stream.
+	MCPJournal mcpjournal.JournalClient
 }
 
 // Server manages physically isolated public REST/WebSocket and internal Dapr callback listeners.
@@ -98,6 +110,8 @@ type Server struct {
 	// mcp serves the Streamable HTTP MCP endpoint. It is nil when no Actor backend is configured,
 	// which makes `/mcp` a plain 503 rather than a half-working endpoint.
 	mcp           *mcpserver.Handler
+	mcpEvents     *mcpserver.EventIngestor
+	stopCapacity  func()
 	internalSvc   common.Service
 	appTokenValue atomic.Value
 
@@ -176,10 +190,15 @@ func New(cfg Config) (*Server, error) {
 	s.appTokenValue.Store(cfg.AppAPIToken)
 
 	if cfg.Backend != nil {
+		// The ingestor is mounted before the MCP handler so every transport path — REST poll and SSE
+		// stream — reads the same journal-backed mirror.
+		s.mcpEvents = mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{Journal: cfg.MCPJournal})
+		s.stopCapacity = s.mcpEvents.StartCapacitySampler(context.Background(), cfg.Workers)
 		mcpHandler, mcpErr := mcpserver.New(mcpserver.Config{
 			Service:        s,
 			BlobStore:      cfg.BlobStore,
 			SessionTimeout: cfg.MCPSessionTimeout,
+			Events:         s.mcpEvents,
 		})
 		if mcpErr != nil {
 			return nil, fmt.Errorf("server: build mcp endpoint: %w", mcpErr)
@@ -302,11 +321,32 @@ func (s *Server) mcpHandler() http.Handler {
 	})
 }
 
-// closeMCP terminates every live MCP session. It is idempotent and safe on a nil handler.
+// closeMCP terminates every live MCP session and the capacity sampler. It is idempotent and safe
+// on nil wiring.
+//
+// MCP teardown runs first: it writes each SSE stream's final StreamEventsResult, and StopPublic
+// budgets the whole drain well under 100ms, so no sampler wait may sit in front of it. The sampler
+// stop is still synchronous but only after the streams are already closed.
 func (s *Server) closeMCP() {
 	if s.mcp != nil {
 		s.mcp.Close()
 	}
+	if s.stopCapacity != nil {
+		s.stopCapacity()
+		s.stopCapacity = nil
+	}
+}
+
+// MCPEventIngestor exposes the SEP-3415 ingestor for observability and tests. It is nil when the
+// server was built without an Actor backend.
+func (s *Server) MCPEventIngestor() *mcpserver.EventIngestor {
+	return s.mcpEvents
+}
+
+// MCPHandler exposes the MCP endpoint handler for observability and tests. It is nil when the
+// endpoint is disabled.
+func (s *Server) MCPHandler() *mcpserver.Handler {
+	return s.mcp
 }
 
 // MCPSessionCount reports how many live MCP sessions the endpoint currently tracks. It exists for
@@ -432,6 +472,7 @@ func (s *Server) HandlePubSubEvent(ctx context.Context, topic string, rawData []
 			s.invalidateRunCache(meta.RunID)
 		}
 	}
+	s.observeForEvents(ctx, topic, rawData)
 	return s.hub.HandlePubSubEvent(ctx, topic, rawData)
 }
 

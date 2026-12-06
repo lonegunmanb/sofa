@@ -230,7 +230,9 @@ func TestMCPSessionLifecycle_HandshakeDeleteShutdownAndStream(t *testing.T) {
 
 	t.Run("idle sessions are reaped when the transport times them out", func(t *testing.T) {
 		f := newMCPFixture(t, func(c *server.Config) {
-			c.MCPSessionTimeout = 120 * time.Millisecond
+			// Long enough that a loaded test machine cannot reap the session between the handshake
+			// returning and the assertion below, short enough to stay well inside the wait budget.
+			c.MCPSessionTimeout = 2 * time.Second
 		})
 		cs := connectMCP(t, f, mcpTestToken)
 		require.Equal(t, 1, f.srv.MCPSessionCount())

@@ -41,6 +41,9 @@ type Config struct {
 	// same value is handed to the SDK transport and used to reap registry entries the SDK closed
 	// on idle timeout, so the registry cannot retain dead sessions forever.
 	SessionTimeout time.Duration
+	// Events supplies the SEP-3415 ingestor. A nil value builds an isolated in-process ingestor so
+	// the MCP surface is always functional, even in single-node and unit-test wiring.
+	Events *EventIngestor
 }
 
 // Handler serves the MCP Streamable HTTP endpoint mounted at /mcp.
@@ -58,10 +61,15 @@ type Handler struct {
 	httpHandler    *mcp.StreamableHTTPHandler
 	sessionTimeout time.Duration
 
+	events *EventIngestor
+
 	mu       sync.Mutex
 	closed   bool
 	requests uint64
 	sessions map[string]*sessionRecord
+	// streams tracks open SEP-3415 SSE subscriptions so shutdown can write their final result and
+	// close them deterministically instead of relying on the HTTP client to disconnect.
+	streams map[eventStreamKey]*eventStream
 
 	stopReaper chan struct{}
 	reaperDone chan struct{}
@@ -93,11 +101,17 @@ func New(cfg Config) (*Handler, error) {
 	if timeout <= 0 {
 		timeout = defaultSessionIdleTimeout
 	}
+	events := cfg.Events
+	if events == nil {
+		events = NewEventIngestor(EventIngestorOptions{})
+	}
 	h := &Handler{
 		svc:            cfg.Service,
 		blobs:          cfg.BlobStore,
+		events:         events,
 		sessionTimeout: timeout,
 		sessions:       make(map[string]*sessionRecord),
+		streams:        make(map[eventStreamKey]*eventStream),
 		stopReaper:     make(chan struct{}),
 		reaperDone:     make(chan struct{}),
 	}
@@ -110,6 +124,12 @@ func New(cfg Config) (*Handler, error) {
 		Instructions: "Read-only observability over sofaware factory runs. " +
 			"Sensitive values are always masked and artifact HTML is never returned.",
 		InitializedHandler: h.onInitialized,
+		Capabilities: &mcp.ServerCapabilities{
+			// SEP-3415 is negotiated as an extension; Experimental mirrors the same settings for
+			// older clients that only understand the legacy field.
+			Extensions:   map[string]any{EventsExtension: eventsExtensionSettings()},
+			Experimental: map[string]any{EventsExtension: eventsExtensionSettings()},
+		},
 	})
 
 	registerResources(server, h)
@@ -201,6 +221,9 @@ func (h *Handler) onInitialized(ctx context.Context, req *mcp.InitializedRequest
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if h.isClosed() {
 		writeJSONError(w, http.StatusServiceUnavailable, "mcp server is shutting down")
+		return
+	}
+	if h.handleEventsRequest(w, r) {
 		return
 	}
 
@@ -354,7 +377,36 @@ func (h *Handler) Close() error {
 	h.closed = true
 	sessions := h.sessions
 	h.sessions = nil
+	streams := h.streams
+	h.streams = nil
 	h.mu.Unlock()
+
+	// Event streams first: each one writes its final StreamEventsResult before exiting, and the
+	// bounded wait keeps Server.StopPublic well under its 100ms drain budget.
+	streamCancels := make([]context.CancelFunc, 0, len(streams))
+	streamDones := make([]chan struct{}, 0, len(streams))
+	for _, stream := range streams {
+		if stream == nil {
+			continue
+		}
+		stream.endReason("server_shutdown")
+		streamCancels = append(streamCancels, stream.cancel)
+		streamDones = append(streamDones, stream.done)
+	}
+	for _, cancel := range streamCancels {
+		cancel()
+	}
+	deadline := time.Now().Add(streamDrainTimeout)
+	for _, done := range streamDones {
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			break
+		}
+		select {
+		case <-done:
+		case <-time.After(remaining):
+		}
+	}
 
 	close(h.stopReaper)
 	<-h.reaperDone
@@ -439,6 +491,14 @@ func (h *Handler) SessionCount() int {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	return len(h.sessions)
+}
+
+// ActiveEventStreams reports how many SEP-3415 SSE subscriptions are currently admitted. It exists
+// for tests and observability: a cancelled, disconnected or drained stream must leave this set.
+func (h *Handler) ActiveEventStreams() int {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.streams)
 }
 
 // SessionInfo reports the identity recorded for a session. It exists for observability and

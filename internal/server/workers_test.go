@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ import (
 
 // fakeWorkerLister is the consumer-owned test double for server.WorkerLister.
 type fakeWorkerLister struct {
+	mu    sync.Mutex
 	resp  *registry.ListProcessesResp
 	err   error
 	reqs  []*registry.ListProcessesReq
@@ -24,18 +26,21 @@ type fakeWorkerLister struct {
 }
 
 func (f *fakeWorkerLister) ListProcesses(ctx context.Context, req *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
+	f.mu.Lock()
 	f.reqs = append(f.reqs, req)
-	if f.block != nil {
+	block, err, resp := f.block, f.err, f.resp
+	f.mu.Unlock()
+	if block != nil {
 		select {
-		case <-f.block:
+		case <-block:
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		}
 	}
-	if f.err != nil {
-		return nil, f.err
+	if err != nil {
+		return nil, err
 	}
-	return f.resp, nil
+	return resp, nil
 }
 
 func workersFixture() *registry.ListProcessesResp {
