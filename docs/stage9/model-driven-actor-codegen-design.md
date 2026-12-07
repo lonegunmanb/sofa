@@ -4,21 +4,24 @@
 
 本规格书定义 `sofa` 控制面 Dapr Actor 的**受限原生 Go 语法双端同构编译体系（Model-Driven Dual Codegen）**。核心目标是在不引入任何运行时反射/状态机解释器黑盒、不重写复杂业务算法的前提下，彻底根除“TLA+ 形式化模型与线上 Go 生产代码的语义漂移（Model-Code Drift）”。
 
-通过一份合法、受 `gopls` 补全与 `go/types` 类型检查保护的原生 Go 规格文件（`contracts/actors/*_spec.go`），编译器 `cmd/sofa-spec-gen` 从**同一棵 Go AST** 同时编译输出两套严格同构的目标产物：
+通过一份合法、受 `gopls` 补全与 `go/types` 类型检查保护的原生 Go 规格文件（`contracts/actors/*_spec.go`），编译器 `cmd/sofa-spec-gen` 从**同一棵 Go AST** 同时编译输出两套目标产物：
 
-1. **面向人类阅读与生产运行的普通风格 Go 代码（`*_actor.gen.go` + `domain_iface.gen.go`）**：展开为平铺直叙的原生 `if` 守卫、`switch` 分支、结构体字段赋值、锁外 `Effects` 切点重入控制，以及基于 `internal/actorrt` 的 **`Control + Domain + Outbox` 单键单次 `Save` 原子提交**，支持直观的单步断点调试。
-2. **面向形式化检验的标准 TLA+ 规约（`*.tla` + `*.cfg`）**：提取控制态演进、多分支非确定性析取（`\/`）、`SingleFlight` 跨锁切点子动作、无序可重投 `network` 集合、持久化 `outbox` 与 `reminders`，交由容器化官方 TLC 模型检验器穷举并发交错，数学级证明安全性（Safety）与活性（Liveness）。
+1. **面向人类阅读与生产运行的普通风格 Go 代码（`*_actor.gen.go` + `domain_iface.gen.go`）**：展开为平铺直叙的原生 `if` 守卫、`switch` 分支、结构体字段赋值、单栈帧 `SingleFlight` 进程内锁切点控制，以及基于 `internal/actorrt` 的 **`Control + Domain + Outbox` 单键单次 `Save` 原子提交（失败强制 `Flush`）**，支持直观的单步断点调试。
+2. **面向形式化检验的标准 TLA+ 规约（`*.tla` + `*.cfg`）**：提取控制态演进、多分支非确定性析取（`\/`）、`SingleFlight` 跨切点子动作（含显式 `sf_wake` 唤醒位）、队首有序消费型 `outbox`/`network` 与 `reminders`，交由容器化官方 TLC 模型检验器穷举并发交错，数学级证明安全性（Safety）与活性（Liveness）。
 
-存量复杂 Actor 的迁移采用 **“生成时序外壳（Generated Shell）+ 纯领域逻辑（`Domain`）+ 薄外部副作用适配器（`Effects`）”** 三明治分层：
-- **时序与并发骨架（`Control`）**：由 `*_spec.go` 建模并参与 TLC 穷举；
-- **重度业务数据结构与算法（`Domain`）**：如 `CandidateTicket` 详情、`wontonsched` 多维打分、GPU/MIG 拓扑账本，原封不动保留在 `internal/actor/<name>/domain/`，由静态纯度检查器 `hookspurity` 在编译期锁死零 I/O、零锁、零时钟、零可变接收者字段；
-- **跨网络慢速调用（`Effects`）**：如 `ConfigResolver`、`ClaimSlot`、`RunMergeCandidate`、`ProbeDispatcher`，通过薄适配器注入生成外壳，在锁外安全执行。
+### 1.1 锁语义与形式化完备性边界（`a.turnMu` vs `daprd` 回合锁）
+
+- 在生产与 Stage 7 架构中，高频入口（`EnqueueCandidate`、`ReportCandidateResult`、`CancelByRun`、`OnWorkerDead`、`AckOutbox`）均为毫秒级单步原子跃迁，通过 `PublishWake` 异步唤醒后台 `s.SingleFlight()` 编排方法（如 `MergeActor.TryDispatch`）。
+- **`TryDispatch` 保持在单次 `HandleWake` RPC 调用栈帧内跑完多阶段切点**：
+  1. 切点间释放**进程内 `a.turnMu` 状态锁**（不拆分为跨回合 `Resume` RPC）：确保从 `ConfigActor` 解出的明文 `resolvedEnv` / `secretKeys` 仅驻留 Go 函数局部变量栈帧、绝不落盘或挂在接收者字段上；`relay.InMemoryBus.WaitIdle()` 自然覆盖完整派发周期；进程崩溃重启后内存栈帧自然消失并由持久化 Reminder 从 `"IDLE"` 安全重跑，绝不卡死持久化 `PC`。
+  2. 线上非重入 `daprd`（及 `relay.NewTurnLockedInvoker`）在 `TryDispatch` 返回前仍持有边车级 Actor 回合锁（由编译期规则 **`[SPEC006]`** 严禁 `Effects` 同步回调本 Actor 自身以消除非重入自死锁）。
+  3. TLA+ 在 `WAIT_*` 切点允许外部动作交错的状态轨迹集 $B_{\text{TLA}}$，既是进程内直调并发测试的**精确同构模型**，又是线上 `daprd` 串行化回合轨迹集 $B_{\text{daprd}}$ 的**严格安全性超集（$B_{\text{daprd}} \subseteq B_{\text{TLA}}$，Sound Over-Approximation）**——超集安全性不变量全绿，线上子集必然安全。
 
 ---
 
 ## 2. 全量目录与包边界总表
 
-下游 Agent 必须严格按以下路径创建或修改文件，**严禁自创目录名（尤其严禁把 `internal/actor/` 错写成复数 `internal/actors/`）**：
+下游 Agent 必须严格按以下路径创建或修改文件，**严禁自创目录名（严禁把 `internal/actor/` 错写成复数 `internal/actors/`）**：
 
 | 相对文件路径 | Go 包名 | 所属切片 | 职责边界说明 |
 | :--- | :--- | :---: | :--- |
@@ -26,121 +29,126 @@
 | `tools/linters/hookspurity/analyzer_test.go` | `hookspurity_test` | `122` | 基于 `analysistest.Run` 的五条规则正反例单测 |
 | `tools/linters/hookspurity/testdata/src/...` | 测试夹具 | `122` | 纯度检查器测试夹具源码树 |
 | `cmd/hookspurity/main.go` | `main` | `122` | `singlechecker.Main(hookspurity.Analyzer)` 独立门禁 CLI |
-| `internal/actorspec/markers.go` | `actorspec` | `123` | 仅供 `contracts/actors` 导入的编译期标记接口与容器/逻辑辅助函数 |
-| `internal/actorrt/envelope.go` | `actorrt` | `123` | `PersistedEnvelope[TCtrl, TDom]`、`ReminderEnvelope`、错误哨兵与集合/序列运行时辅助函数 |
-| `internal/actorrt/runtime.go` | `actorrt` | `123` | `Runtime[TCtrl, TDom]`：`LoadEnvelope`、`SaveAtomic`、`CloneDomain`、`AckOutbox`、`relay.Publisher` 投递与同步回环 |
-| `internal/actorrt/mem_harness.go` | `actorrt` | `123` | 免 `daprd` 内存确定性测试底座（钝化清空内存、乱序投递、手动触发 Reminder） |
-| `internal/actorrt/trace_nop.go` | `actorrt` | `123` | 默认构建（`!with_tla`）下的零开销空内联追踪函数 |
-| `internal/actorrt/trace_tla.go` | `actorrt` | `123` | 测试构建（`with_tla`）下的 NDJSON 状态跃迁轨迹输出器 |
-| `internal/specgen/ir.go` | `specgen` | `124` | 规格编译器中间表示（IR）：`ActorSpecIR`、`FieldIR`、`ActionIR`、`StepBlockIR`、`ExprIR` |
-| `internal/specgen/parser.go` | `specgen` | `124` | 基于 `golang.org/x/tools/go/packages` 加载 AST、`tla` Tag 与 `Domain`/`Effects` 接口方法 |
-| `internal/specgen/validate.go` | `specgen` | `124` | 受限 AST 白名单、`switch` 枚举完备性、`SingleFlight` 与跨 `Effects` 切点快照逃逸静态检查 |
-| `internal/specgen/gen_go.go` | `specgen` | `125` | 生成 `domain_iface.gen.go` 与平铺直叙的 `*_actor.gen.go`（含 `SingleFlight` 多段切点代码） |
-| `internal/specgen/gen_tla.go` | `specgen` | `126` | 生成单 Actor 标准 `*.tla` 与 `*.cfg`（含 `EXCEPT`、`UNCHANGED`、环境动作与 `WF_vars`） |
-| `internal/specgen/gen_compose.go` | `specgen` | `129` | 多规格联合分簇编译（`--compose`），闭合跨 Actor `Effects` RPC 与 `Outbox` 路由 |
-| `cmd/sofa-spec-gen/main.go` | `main` | `124`–`129` | 双端代码生成 CLI（支持 `--check`、`--spec`/`--go-out`/`--tla-out` 与 `--compose`） |
-| `internal/tlcrunner/runner.go` | `tlcrunner` | `126` | 封装 Podman/Docker 运行 `eclipse-temurin:21-jre-alpine` 官方 `tlc2.TLC` 的测试执行器 |
-| `tools/tla/README.md` + `scripts/verify-tla.*` | 脚本/工具 | `126` | `tla2tools.jar` 获取校验脚本与本地/CI 一键容器化模型检验入口 |
-| `contracts/actors/merge_spec.go` | `actors` | `127` | M1：`MergeActor` 原生 Go 时序规格、安全与活性断言 |
-| `internal/actor/merge/domain/*.go` | `domain` | `127` | M1：剥离 Dapr 后的合并队列纯领域逻辑（通过 `hookspurity`） |
-| `internal/actor/merge/*.gen.go` + `effects.go` | `merge` | `127` | M1：生成的 `MergeActor` 生产外壳 + 薄外部适配器与 `NewMergeActor(Options)` 兼容包装 |
-| `contracts/actors/registry_spec.go` | `actors` | `128` | M2a：`ProcessRegistryActor` 原生 Go 时序规格、多机状态账本与排空活性断言 |
-| `internal/actor/registry/domain/*.go` | `domain` | `128` | M2a：封装 `wontonsched` 与设备/槽位账本的纯领域实现（通过 `hookspurity`） |
-| `internal/actor/registry/*.gen.go` + `effects.go` | `registry` | `128` | M2a：生成的 `ProcessRegistryActor` 生产外壳 + 探测派发适配器与 `NewProcessRegistryActor(Options)` 包装 |
-| `contracts/actors/merge_registry_compose.go` | `actors` | `129` | M2b：`MergeActor` ⨯ `ProcessRegistryActor` 跨组件绑定规格与全局不变量 |
+| `internal/actorspec/markers.go` | `actorspec` | `123` | 仅供 `contracts/actors` 导入的编译期标记接口、`PinID` 与容器/逻辑原语 |
+| `internal/actorrt/envelope.go` | `actorrt` | `123` | `PersistedEnvelope[TCtrl, TDom]`、`ReminderEnvelope`、错误哨兵、`SortedKeys` 与容器纯函数 |
+| `internal/actorrt/runtime.go` | `actorrt` | `123` | `Runtime[TCtrl, TDom]`：`LoadEnvelope`、`SaveAtomic`（失败强制 `sm.Flush`）、可配 `AckOutbox`、`TransformOutgoing` 与同步回环 |
+| `internal/daprhost/state_manager.go` | `daprhost` | `123` | 修复 `cachedStateManager.Flush` 在冷键 `opAdd`（`rawBytes == nil`）失败冲洗时的残留问题 |
+| `internal/actorrt/mem_harness.go` | `actorrt` | `123` | 免 `daprd` 内存测试底座（复刻未 `Flush` 脏读拦截、`SimulateDeactivate`、乱序投递、手动触发 Reminder） |
+| `internal/actorrt/trace_nop.go` / `trace_tla.go` | `actorrt` | `123` | 默认零开销空追踪函数 / `-tags with_tla` NDJSON 状态跃迁轨迹输出器 |
+| `internal/specgen/ir.go` | `specgen` | `124` | 规格编译器中间表示（IR）：`ActorSpecIR`、`ModelBoundIR`、`RPCMethodBinding`、`ActionIR`、`StageIR` |
+| `internal/specgen/parser.go` | `specgen` | `124` | 基于 `golang.org/x/tools/go/packages` 解析 `//sofa:rpc`、`//tla:bound`、`tla` Tag 与 `Domain`/`Effects` 接口 |
+| `internal/specgen/validate.go` | `specgen` | `124` | `[SPEC001]`–`[SPEC007]` 静态校验（有界 `range`、`switch` 穷尽性、切点快照安全、禁自回调、禁业务守卫引用模型小常数） |
+| `internal/specgen/gen_go.go` | `specgen` | `125` | 生成 `domain_iface.gen.go` 与指针签名 `*_actor.gen.go`（`nextCtrl` 链式容器更新、`SortedKeys` 遍历、单栈帧 `SingleFlight`） |
+| `internal/specgen/gen_tla.go` | `specgen` | `126` | 生成单 Actor `*.tla`/`.cfg`（显式 `sf_wake`、队首消费型 `outbox`、环境集合判空零 ABA 世代归约、函数推导 `range`、`WF_vars`） |
+| `internal/tlcrunner/runner.go` | `tlcrunner` | `126` | 向上查找 `go.mod` 定位仓库根路径，挂载 `/opt/tla/tla2tools.jar` 运行 `eclipse-temurin:21-jre-alpine` 官方 `tlc2.TLC` |
+| `scripts/fetch-tla2tools.*` + `scripts/verify-tla.*` | 脚本 | `126` | `tla2tools.jar` 拉取校验与本地/CI 一键容器化模型检验脚本 |
+| `contracts/actors/merge_spec.go` | `actors` | `127` | M1：`MergeActor` 时序规格（按 `ClaimKey` 追踪释放、全回退分支 `WakeSelf` 防饿死） |
+| `internal/actor/merge/domain/*.go` + `*.gen.go` + `effects.go` | `domain` / `merge` | `127` | M1：纯合并领域逻辑 + 生成 `MergeActor` + 薄外部适配器（`TransformOutgoing` 刷同世代 SHA） |
+| `contracts/actors/registry_spec.go` | `actors` | `128` | M2a：`ProcessRegistryActor` 多机规格（`WorkerMaxSlots`、`DEAD` 禁重注册、`OnReportSuspect`、排空活性） |
+| `internal/actor/registry/domain/*.go` + `*.gen.go` + `effects.go` | `domain` / `registry` | `128` | M2a：零改动封装 `wontonsched` + 生成 `ProcessRegistryActor` + 同步/异步探测适配器 |
+| `internal/specgen/gen_compose.go` + `contracts/actors/merge_registry_compose.go` | `specgen` / `actors` | `129` | M2b：双步在途 RPC 通道 + 消费型 Outbox 跨组件联合编译与 `MergeRegistryCluster.tla` 验证 |
 | `verification/tla/generated/*` | TLA+ | `127`–`129` | 生成的 `Merge.tla`/`.cfg`、`ProcessRegistry.tla`/`.cfg` 与 `MergeRegistryCluster.tla`/`.cfg` |
 
 ---
 
 ## 3. 原生语法规格契约（`internal/actorspec` 与 `contracts/actors`）
 
-### 3.1 `internal/actorspec/markers.go` 标准签名
+### 3.1 `internal/actorspec/markers.go` 标准签名（全切片统一精确类型约束）
 
 ```go
 package actorspec
 
-import "time"
+import (
+	"cmp"
+	"time"
+)
 
-// Domain 标记锁内同步纯内存计算接口（不释放 Actor 锁，实现包必须通过 hookspurity 检查）。
+// Domain 标记锁内同步纯内存计算接口（不释放 a.turnMu，实现包必须通过 hookspurity 检查）。
 type Domain interface{ IsActorDomain() }
 
-// Effects 标记锁外慢速外部 I/O 接口。
-// 规格函数内每次调用 Effects 接口方法均构成一个编译期“松锁切点（Cut-Point）”：
-// 1) 若此前对 ctrl / domain / outbox 有未提交修改，编译器自动在解锁前插入 SaveAtomic；
-// 2) 释放 Actor 回合锁，在锁外调用外部 Effects 实现；
-// 3) 重新获取 Actor 回合锁并自动调用 LoadEnvelope 刷新最新 ctrl 与 domain。
+// Effects 标记释放进程内 a.turnMu 后在当前调用栈帧内执行的外部慢速 I/O 接口：
+// 1) 若此前对 ctrl / domain / outbox 有未提交脏修改，编译器在释放 a.turnMu 前自动插入 SaveAtomic；
+// 2) 释放 a.turnMu，在当前栈帧执行外部 Effects 方法；
+// 3) 重新获取 a.turnMu 并自动调用 LoadEnvelope 刷新最新 ctrl 与 domain。
 type Effects interface{ IsActorEffects() }
 
-// Ctx 仅在规格函数中作为编译期 AST 锚点使用，不在生产运行时实例化。
 type Ctx struct{}
 
-func (c *Ctx) Require(cond bool)                                            {}
-func (c *Ctx) BranchRequire(cond bool)                                      {}
-func (c *Ctx) SingleFlight()                                                {}
+func (c *Ctx) Require(cond bool)                                                    {}
+func (c *Ctx) BranchRequire(cond bool)                                              {}
+func (c *Ctx) SingleFlight()                                                        {}
 func (c *Ctx) Emit(boundary, targetActor, targetID, targetMethod string, kv ...any) {}
-func (c *Ctx) WakeSelf(targetMethod, reason string)                         {}
-func (c *Ctx) ScheduleReminder(name string, ttl time.Duration, bind ...any) {}
-func (c *Ctx) CancelReminder(name string)                                   {}
+func (c *Ctx) WakeSelf(targetMethod, reason string)                                 {}
+func (c *Ctx) ScheduleReminder(name string, ttl time.Duration, bind ...any)         {}
+func (c *Ctx) CancelReminder(name string)                                           {}
 
-// Eval 标记调用 Domain 接口方法并提取有限分支枚举 TOut（用于 switch 完备性检查）。
+// Eval 标记调用 Domain 接口方法并提取有限分支枚举 TOut（强制 switch 100% 完备覆盖）。
 func Eval[TOut comparable](call TOut) TOut { return call }
 
-// 1) 无序有限集合原语（底层 Go []T 排序去重切片 <-> TLA+ SUBSET Domain）
-func SetHas[T comparable](set []T, item T) bool { return false }
-func SetLen[T comparable](set []T) int          { return 0 }
-func SetAdd[T comparable](set *[]T, item T)     {}
-func SetDel[T comparable](set *[]T, item T)     {}
+// PinID 显式钉住跨 Effects 切点保持不变的业务主键标量（如队首提取的 ticketID / claimKey），与可变状态快照区分。
+func PinID[T comparable](id T) T { return id }
 
-// 2) 有序 FIFO 序列原语（底层 Go []T 切片 <-> TLA+ BoundedSeq(Domain, MaxLen)）
-func SeqLen[T comparable](seq []T) int                    { return 0 }
-func SeqHas[T comparable](seq []T, item T) bool           { return false }
-func SeqHead[T comparable](seq []T) T                     { var z T; return z }
-func SeqTail[T comparable](seq []T) []T                   { return nil }
-func SeqAppend[T comparable](seq []T, item T) []T         { return nil }
-func SeqPrepend[T comparable](item T, seq []T) []T        { return nil }
-func SeqRemove[T comparable](seq []T, item T) []T         { return nil }
+// 1) 无序有限集合原语（统一约束 T cmp.Ordered，底层排序去重 []T <-> TLA+ SUBSET Domain）
+func SetHas[T cmp.Ordered](set []T, item T) bool { return false }
+func SetLen[T cmp.Ordered](set []T) int          { return 0 }
+func SetAdd[T cmp.Ordered](set *[]T, item T)     {}
+func SetDel[T cmp.Ordered](set *[]T, item T)     {}
 
-// 3) 有限域映射原语（底层 Go map[K]V <-> TLA+ [KeySet -> ValDomain]）
-func MapGet[K comparable, V any](m map[K]V, key K) V      { var z V; return z }
-func MapSet[K comparable, V any](m *map[K]V, key K, val V) {}
+// 2) 有序 FIFO 序列原语（底层 []T <-> TLA+ BoundedSeq(Domain, MaxLen)）
+func SeqLen[T comparable](seq []T) int             { return 0 }
+func SeqHas[T comparable](seq []T, item T) bool    { return false }
+func SeqHead[T comparable](seq []T) T              { var z T; return z }
+func SeqTail[T comparable](seq []T) []T            { return nil }
+func SeqAppend[T comparable](seq []T, item T) []T  { return nil }
+func SeqPrepend[T comparable](item T, seq []T) []T { return nil }
+func SeqRemove[T comparable](seq []T, item T) []T  { return nil }
+
+// 3) 有限域映射原语（底层 map[K]V <-> TLA+ [KeySet -> ValDomain]）
+func MapGet[K cmp.Ordered, V any](m map[K]V, key K) V      { var z V; return z }
+func MapSet[K cmp.Ordered, V any](m *map[K]V, key K, val V) {}
 
 // 4) 逻辑谓词辅助原语（用于 Inv_* 与 Live_*）
 func Implies(lhs, rhs bool) bool { return !lhs || rhs }
 func OutboxEmpty() bool          { return true }
 ```
 
-### 3.2 规格函数类别与命名约定
+### 3.2 规格指令注释与方法签名映射约定
 
-每个 `contracts/actors/<name>_spec.go` 通过文件级指令注释声明元数据：
-```go
-//sofa:actor name=MergeActor type="MergeActor" package=merge domain_type=MergeDomain
-//tla:model_set Tickets = {t1, t2}
-//tla:model_set Leases  = {l1, l2}
-```
-支持五类顶层规格函数：
-1. **常规命令动作（单步原子跃迁）**：`func On<MethodName>(s *actorspec.Ctx, ctrl *<Ctrl>, req <Req>, biz <DomainIface>)`（可选第 5 参数 `ext <EffectsIface>` 仅允许在函数末尾落盘后执行尾调用通知/释放，不得在函数中间跨切点改状态）。
-2. **单飞多阶段编排动作（含跨锁 `Effects` 切点）**：函数首行调用 `s.SingleFlight()`，签名为 `func On<MethodName>(s *actorspec.Ctx, ctrl *<Ctrl>, req <Req>, biz <DomainIface>, ext <EffectsIface>)`。同一 Actor 实例同一时刻最多运行 1 个该动作协程（重入请求置 `wakePending = true` 并在当前轮结束后自动重跑一轮）。
-3. **定时器动作**：`func OnReminder_<RemName>(s *actorspec.Ctx, ctrl *<Ctrl>, rem <RemBoundType>, biz <DomainIface>)`（同样支持 `s.WakeSelf` 或触发 `SingleFlight` 动作）。
-4. **只读查询动作**：`func Query_<MethodName>(ctrl <Ctrl>, biz <DomainIface>)` —— 生成代码仅加读/回合锁执行 `LoadEnvelope` 并调用 `biz.Query<MethodName>(env.Control, cloneDomain(env.Domain), req)`，零写盘，在 TLA+ 中因不改变任何状态自动忽略。
-5. **安全性不变量与活性属性**：`func Inv_<Name>(ctrl <Ctrl>) bool` 与 `func Live_<Name>(ctrl <Ctrl>) bool`（在 TLA+ 中映射为 `INVARIANT` 与带 `WF_vars` 的 `PROPERTY` `P ~> Q`）。
+1. **文件头元数据与 TLA+ 专用有界指令**：
+   ```go
+   //sofa:actor name=MergeActor type="MergeActor" package=merge domain_type=MergeDomain
+   //tla:model_set Tickets = {t1, t2}
+   //tla:bound MaxEpoch = 2
+   ```
+   - `//tla:bound Name = Int` **仅由 `gen_tla.go` 读取用于限定 TLA+ 整数状态域上界**，在规格 Go 代码中不声明为业务常量，更严禁出现在 `s.Require` / `s.BranchRequire` 中（违反由 `[SPEC007]` 报错）。
+2. **精确对外 RPC 方法名与指针签名绑定（`//sofa:rpc`）**：
+   - 每个规格动作函数上方通过 `//sofa:rpc` 显式声明生产 Actor 导出的方法名及请求/响应指针类型（避免把 `OnWorkerDead` 误剥 `"On"` 前缀变成 `WorkerDead`，也精确保留现有 `(*Req) (*Resp, error)` 指针签名）：
+     ```go
+     //sofa:rpc method=EnqueueCandidate req=*EnqueueCandidateReq resp=*EnqueueCandidateResp
+     func OnEnqueueCandidate(s *actorspec.Ctx, ctrl *MergeCtrl, req SpecEnqueueReq, biz MergeDomainLogic) { ... }
+
+     //sofa:rpc method=OnWorkerDead req=*registry.WorkerDeadNotification resp=*OnWorkerDeadResp
+     func OnWorkerDead(s *actorspec.Ctx, ctrl *MergeCtrl, req SpecWorkerDeadReq, biz MergeDomainLogic) { ... }
+
+     //sofa:rpc method=TryDispatch req=*TryDispatchReq resp=*TryDispatchResp coalesced_resp= coalescedTryDispatchResp
+     func OnTryDispatch(s *actorspec.Ctx, ctrl *MergeCtrl, req SpecTryDispatchReq, biz MergeDomainLogic, ext MergeEffects) { ... }
+     ```
 
 ### 3.3 受限 Go AST 双端同构映射规则
 
 | 规格 Go 写法 | 生成的生产 Go 代码（`*_actor.gen.go`） | 生成的 TLA+ 表达式 / 动作（`*.tla`） | 编译期静态校验 |
 | :--- | :--- | :--- | :--- |
-| `s.Require(E)` | `if !(E_go) { return zeroResp, actorrt.ErrGuardRejected }` | 动作顶层合取前置条件 `E_tla` | 必须位于任何状态赋值、`biz` 或 `ext` 调用之前 |
-| `switch actorspec.Eval(biz.M(...)) { case C1: ... }` | `nextDom, out, resp, err := a.biz.M(env.Control, domCopy, req)` + `switch out { ... }` | 析取子动作 `Action_C1(m) \/ Action_C2(m)` | `case` 必须 100% 穷尽 `TOut` 同包全部常量 |
-| `s.BranchRequire(E)` | 分支首行 `if !(E_go) { return zeroResp, actorrt.ErrBranchContractViolation }` | 合取入该分支子动作前置谓词 `E_tla` | 仅允许出现在 `switch` 的 `case` 首部 |
-| `out := ext.M(arg)`（`ext` 实现 `actorspec.Effects`） | 若脏则先 `SaveAtomic` → 解锁调 `a.ext.M(ctx, arg)` → 重加锁 `LoadEnvelope` 刷新 `env` | 将函数按切点拆分为 `PC="IDLE" -> PC="WAIT_1"` 与 `PC="WAIT_1" -> ...` 子动作 | 非尾调用必须声明 `s.SingleFlight()`；严禁切点后读取切点前缓存的 `ctrl` 字段快照 |
-| `actorspec.SeqHead(ctrl.Q)` / `SeqTail` / `SeqPrepend` / `SeqAppend` | `actorrt.SeqHead(env.Control.Q)` 等泛型纯切片函数 | `Head(state.q)` / `Tail(state.q)` / `<<x>> \o state.q` / `Append(state.q, x)` | `tla` Tag 必须声明 `max_len=K` 有界长度 |
-| `actorspec.MapGet(ctrl.M, k)` / `MapSet(&ctrl.M, k, v)` | `env.Control.M[k]` / `actorrt.MapSet(&nextCtrl.M, k, v)` | `state.m[k]` / `[state.m EXCEPT ![k] = v]` | `K`、`V` 均为有限域标量 |
-| `s.Emit(boundary, dstType, dstID, dstMethod, ...)` | 构造确定性 `MessageID` 的 `protocol.OutboxEnvelope` 追加至 `nextEnv.Outbox` | `outbox' = Append(outbox, [...])` | `SaveAtomic` 成功后自动触发队首 `PublishOutbox` |
+| `s.Require(E)` | `if !(E_go) { a.turnMu.Unlock(); return nil, actorrt.ErrGuardRejected }` | 动作顶层合取前置条件 `E_tla` | 禁含 `//tla:bound` 模型上界（`[SPEC007]`） |
+| `switch actorspec.Eval(biz.M(...))` | `nextDom, out, resp, err := a.biz.M(prevCtrl, domCopy, req)` + `switch out` | 析取子动作 `Action_C1(m) \/ Action_C2(m)` | `case` 必须 100% 穷尽 `TOut` 全部枚举常量（`[SPEC003]`） |
+| `s.BranchRequire(E)` | 分支首行 `if !(E_go) { a.turnMu.Unlock(); return nil, actorrt.ErrBranchContractViolation }` | 合取入分支前置谓词 `E_tla` | 禁含 `//tla:bound` 模型上界 |
+| 标量赋值 vs 容器连续写（`SetAdd`/`MapSet`/`Seq*`） | 标量右值读阶段入口快照 `prevCtrl`；容器修改在 `nextCtrl.<F>` 上链式累积（`nextCtrl.M = actorrt.MapSet(nextCtrl.M, k, v)`），同分支多次写绝不互相覆盖 | `[state EXCEPT !.f = ...]` | 防止第二次 `MapSet` 读旧 `prevCtrl` 冲掉第一次写入 |
+| 无嵌套有界遍历 `for k, v := range ctrl.M` | `for _, k := range actorrt.SortedKeys(nextCtrl.M)`（按键排序保证 `Outbox` 顺序确定） | 函数推导 `[k \in KeyDom |-> IF ... THEN ... ELSE state.m[k]]`（**严禁**生成恒假 `\A k : state' = ...`） | 仅允许单层遍历 `ctrl` 映射/序列字段（`[SPEC001]`） |
+| `out := ext.M(arg)`（`Effects` 调用） | 若脏则先 `SaveAtomic` → 解 `a.turnMu` → 栈帧内调 `a.ext.M(ctx, ...)` → 重加 `a.turnMu` + `LoadEnvelope` | 切分为 `PC="IDLE" -> PC="WAIT_1"` 与 `PC="WAIT_1" -> ...` | 必须标 `s.SingleFlight()`（`[SPEC004]`）、禁跨切点读旧 `ctrl`（`[SPEC005]`）、禁同步自回调（`[SPEC006]`） |
+| `s.WakeSelf("TryDispatch", reason)` | 落盘解锁后调 `a.rt.PublishWake`（或置位同进程 `sfWake`） | `sf_try_dispatch_wake' = TRUE`（驱动 `Stage 0` 启动） | 消除漏写 `WakeSelf` 时的 TLC 活性假阳性 |
 
 ---
 
-## 4. 受控运行时底座（`internal/actorrt`）与既有 `relay` 总线融合
-
-### 4.1 单键同框持久化信封
+## 4. 受控运行时底座（`internal/actorrt`）与 `daprhost` 协同契约
 
 ```go
 package actorrt
@@ -156,21 +164,21 @@ type PersistedEnvelope[TCtrl any, TDom any] struct {
 }
 ```
 
-- **一刀切单键单次提交**：每次状态变更仅调用 `sm.Set(ctx, KeyActorEnvelope, nextEnv)` + `sm.Save(ctx)` 一次原子落盘，不维护旧格式转换逻辑。
-- **防脏内存隔离**：进入任何 `biz` 方法前，若 `TDom` 实现 `Clone() TDom` 则调用 `.Clone()`，否则通过 JSON 编解码生成独立副本；一旦 `biz` 返回 `err != nil` 或违反 `BranchRequire`，直接丢弃副本返回错误。
-- **队首有序 Outbox 与测试回环**：
-  - 生成的 Actor 默认实现 `AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) (*protocol.AckOutboxResp, error)`：仅当队首 `Outbox[0].MessageID == req.MessageID` 且 `Verdict` 为终态（`AckAccepted` / `AckDuplicateNoOp` / `AckStaleOrDeleted`）时弹出队首；若剩余非空则立即向 `relay.Publisher` 投递新队首，若为空则注销 `ack-retry` Reminder。
-  - 当单测未注入 `RelayPublisher` 且未注入 Dapr `ClientProvider` 时，允许通过 `FallbackDeliver` 同步回环回调直接消费队首 `Outbox` 与 `Wake`，使规格层零分支兼容全部内存单测。
+1. **单键单次 `Save` + 失败强制 `sm.Flush(ctx)`**：
+   - `SaveAtomic` 执行 `sm.Set(ctx, KeyActorEnvelope, nextEnv)` 与 `sm.Save(ctx)`；**任一步返回非 `nil` 错误时，立即调用 `sm.Flush(ctx)`** 丢弃 `daprhost.cachedStateManager` 中暂存的脏 `entry.value`；
+   - 同步修复 `internal/daprhost/state_manager.go` 的 `Flush`：当 `entry.kind == opAdd && len(entry.rawBytes) == 0` 时执行 `delete(s.entries, stateName)`（不写入 `s.absent`），防止冷键首次保存失败冲洗后永久报 `"state is not loaded"`。
+2. **可定制队首 Outbox 投递与结算**：
+   - `RuntimeConfig` 支持按 Actor 配置 `AckReminderName`（例如 `MergeActor` 设为 `"merge-ack-retry"`，`ProcessRegistryActor` 设为空并由 `"process-liveness-probe"` 周期触发 `FlushHeadOutbox`）；
+   - `AckOutbox` 收到终态 Verdict 时按 `MessageID` 移除条目并续投剩余队首（空则注销 `AckReminderName`）；收到 `protocol.AckRetryableError` 时**重挂 `AckReminderName` 重试定时器**；
+   - 支持可选钩子 `TransformOutgoing func(ctrl TCtrl, dom TDom, env protocol.OutboxEnvelope) protocol.OutboxEnvelope`，在每次（含重试）向 `RelayPublisher` 或 `Fallback` 发出前动态刷新同世代字段（如 `MergeActor` 同 `MergeEpoch` 下刷新 `LatestTargetSHA`）。
 
 ---
 
-## 5. 容器化 TLC 检验与双试点 + `--compose` 闭环
+## 5. 容器化 TLC 检验、零 ABA 世代归约与 `--compose` 双组件联调
 
-1. **零本地 Java 依赖**：`scripts/verify-tla.ps1` / `scripts/verify-tla.sh` 与 `internal/tlcrunner`（仅在 `//go:build formal` 下编译）自动检测 `podman` 或 `docker`，启动 `eclipse-temurin:21-jre-alpine` 只读挂载 `tools/tla/tla2tools.jar` 与 `verification/tla/` 执行 `java -XX:+UseParallelGC -cp /tla/tla2tools.jar tlc2.TLC -deadlock -workers auto`。
-2. **M1 `MergeActor` 验证目标**：证明在任意并发 `Enqueue`、`CancelByRun`、`OnWorkerDead`、`ReportCandidateResult` 与三阶段 `TryDispatch` 交错下：
-   - 严格单飞（`InFlight != "none"` 时绝无第二个候选分支进入 Worker）；
-   - 派发拒收或 Worker 宕机时票据退回队首且 FIFO 顺序不乱；
-   - 抢槽期间被 `CancelByRun` 取消的租约必定释放或进入 `PendingReleases`，零租约泄漏。
-3. **M2 `ProcessRegistryActor` + `--compose` 联合验证目标**：
-   - 单组件证明：多机器池下 `UsedSlots[w] <= MaxSlots`（零超卖）、过期 `ProbeNonce` 绝不误杀已恢复机器、`ActiveDrain == "RESERVED"` 在超时或任务释放后必然回到 `"IDLE"`（`Live_DrainEventuallyClears` 活性无死锁）；
-   - `--compose` 跨组件联合证明：`MergeActor` 借/还槽位与 `ProcessRegistryActor` 机器宕机发 `OnWorkerDead` 全交错下，两边租约持有关系在所有稳态下严格一致（无悬空死租约、无双重归属）。
+1. **仓库根路径自动定位与容器隔离**：`internal/tlcrunner`（`//go:build formal`）从工作目录向上查找 `go.mod` 解析仓库根绝对路径，统一将 `<repoRoot>/tools/tla/tla2tools.jar` 只读挂载至容器 `eclipse-temurin:21-jre-alpine` 的 **`/opt/tla/tla2tools.jar`**，兼容从根目录或任意子包运行 `go test -tags formal`。
+2. **TLA+ 端联合环境集合判空的零 ABA 世代归约**：
+   - 生产 Go 代码中 `ProbeNonce`、`LatestEpoch`、`DrainEpoch` 等 `uint64` 字段只增不减；
+   - 在 `gen_tla.go` 生成的 `.tla` 中，探测信道 `probes` 与消息信道 `network` 在消费时移除对应报文，限定单 Worker 在途未消费探测上界 `MaxInFlightProbes = 1`、`MaxNonce = 3`；**仅当 `state.worker_status[w] \in {"NONE", "HEALTHY"} /\ ~(\E p \in probes : p.worker = w)` 时**，TLA+ 将 `probe_nonce[w]` 归约为 `0`（同理仅当 `drain_phase = "IDLE" /\ ~(\E r \in reminders : r.name = "drain-ttl")` 时将 `drain_epoch` 归约为 `0`），100% 杜绝伪 ABA 与 `TypeOK` 溢出。
+3. **`--compose` 真实在途通道联合建模**：
+   - `cmd/sofa-spec-gen --compose` 将跨组件 `Effects` RPC 建模为两步请求/响应在途通道（而非单步原子 `/\` 合取），真实保留“调度中心刚批出租约、响应回传途中机器瞬间 `DEAD`”以及“锁外 `ReleaseClaim` 瞬时失败落入 `PendingReleases` 重试”的完整并发交错，配合队首有序消费型 `outbox -> network -> AckOutbox` 闭环验证跨组件全局安全性与无泄漏活性。

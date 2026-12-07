@@ -1,16 +1,16 @@
-# 分片 126：`internal/specgen` TLA+ 生成器、容器化官方 TLC 执行器与负向对照门禁
+# 分片 126：`internal/specgen` TLA+ 生成器、零 ABA 归约、容器化 TLC 执行器与负向对照门禁
 
-> **上位规范**：执行本分片前必须完整通读 [README.md](./README.md) 与 [model-driven-actor-codegen-design.md](./model-driven-actor-codegen-design.md) §3.3、§5。
+> **上位规范**：执行本分片前必须完整通读 [README.md](./README.md) 与 [model-driven-actor-codegen-design.md](./model-driven-actor-codegen-design.md) §1.1、§3.3、§5。
 > **前置依赖**：`124`（`specgen.ActorSpecIR`）。
 
 ---
 
 ## 1. 目标与严格边界
 
-本分片完成单 Actor 形式化验证闭环的另一翼：
-1. **`internal/specgen/gen_tla.go`**：从与分片 `125` **完全同一份 `ActorSpecIR`** 生成标准 TLA+ 模型 `<Module>.tla` 与模型检验配置 `<Module>.cfg`，并接入 `cmd/sofa-spec-gen --tla-out <prefix>`。
-2. **容器化无头官方 TLC 执行器（`internal/tlcrunner` + `scripts/verify-tla.*`）**：本地无需安装 Java，自动通过 `podman` 或 `docker` 启动 `eclipse-temurin:21-jre-alpine` 挂载 `tools/tla/tla2tools.jar` 执行官方 `tlc2.TLC`；所有调用容器 TLC 的 Go 测试一律带 `//go:build formal` 标签，确保日常 `go test ./...` 零外部依赖、毫秒级跑完！
-3. **必做负向对照测试（Negative Control）**：在 `formal` 测试中证明故意删掉世代守卫（`rem.Epoch == ctrl.Epoch`）的坏规格生成的 `.tla` 必定被 TLC 抓出脑裂反例并以非零退出码拦截。
+本分片完成单 Actor 形式化验证闭环：
+1. **`internal/specgen/gen_tla.go`**：从 `ActorSpecIR` 生成标准 `<Module>.tla` 与 `<Module>.cfg`，精确建模**显式 `sf_wake` 唤醒位**、**队首有序消费型 `outbox` / `network`**、**有界 `range` 函数推导**以及**联合环境集合判空的零 ABA 世代归约**。
+2. **仓库根自适应容器化 TLC 执行器（`internal/tlcrunner`）**：通过向上查找 `go.mod` 解析仓库根绝对路径，挂载 `<repoRoot>/tools/tla/tla2tools.jar` 至 `eclipse-temurin:21-jre-alpine` 的 `/opt/tla/tla2tools.jar:ro` 运行 `tlc2.TLC`（所有调用容器的 Go 测试一律置于 `//go:build formal` 下）。
+3. **必做负向对照测试（Negative Control）**：证明漏写世代守卫或漏写 `s.WakeSelf` 的坏规格生成的 `.tla` 必定被 TLC 抓出反例并以非零退出码拦截！
 
 ---
 
@@ -18,102 +18,94 @@
 
 | 操作 | 相对路径 | 包名 | 职责说明 |
 | :---: | :--- | :--- | :--- |
-| Create | `internal/specgen/gen_tla.go` | `specgen` | 从 `ActorSpecIR` 生成 `<Module>.tla` 与 `<Module>.cfg`（纯 Go 字符串/AST 渲染，零外部进程） |
-| Create | `internal/specgen/gen_tla_test.go` | `specgen_test` | Tier 1 纯单元测试（无 `formal` 标签）：校验生成的 `.tla`/`.cfg` 语法结构、`EXCEPT`、`UNCHANGED`、`SingleFlight` PC 拆分与 `WF_vars` |
-| Create | `internal/tlcrunner/runner.go` | `tlcrunner` | 查找 `podman`/`docker`、校验 `tools/tla/tla2tools.jar` SHA-256、运行容器化 `tlc2.TLC` 并解析状态数与反例输出 |
-| Create | `internal/specgen/formal_negative_control_test.go` | `specgen_test` | **首行必须写 `//go:build formal`**：正例全绿检验 + 故意漏守卫的负向对照拦截测试 |
-| Create | `scripts/fetch-tla2tools.ps1`、`scripts/fetch-tla2tools.sh` | 脚本 | 按固定版本号（如 TLA+ `v1.8.0` 官方 GitHub Release）下载并校验 `tools/tla/tla2tools.jar` SHA-256（将 `tools/tla/*.jar` 加入 `.gitignore` 避免二进制大文件入库） |
-| Create | `scripts/verify-tla.ps1`、`scripts/verify-tla.sh` | 脚本 | 本地与 CI 一键容器化运行 TLC 检验 `verification/tla/generated/*.tla` |
-| Modify | `cmd/sofa-spec-gen/main.go`、`.gitignore` | — | 接入 `--tla-out <path_prefix>` 写出 `<prefix>.tla` 与 `<prefix>.cfg`；忽略 `tools/tla/*.jar` 与 TLC 临时目录 `states/` |
+| Create | `internal/specgen/gen_tla.go` | `specgen` | 从 `ActorSpecIR` 生成 `<Module>.tla` 与 `<Module>.cfg` |
+| Create | `internal/specgen/gen_tla_test.go` | `specgen_test` | Tier 1 纯 Go 单测：校验 `sf_wake`、消费型 `network`、函数推导 `range`、零 ABA 归约算子与 `WF_vars` |
+| Create | `internal/tlcrunner/runner.go` | `tlcrunner` | 向上查找 `go.mod` 定位仓库根，调用 `podman`/`docker` 执行容器化 `tlc2.TLC` |
+| Create | `internal/specgen/formal_negative_control_test.go` | `specgen_test` | **首行 `//go:build formal`**：正例通过 + 漏世代守卫 Safety 负向对照 + 漏 `WakeSelf` Liveness 负向对照 |
+| Create | `scripts/fetch-tla2tools.ps1`、`scripts/fetch-tla2tools.sh` | 脚本 | 下载并校验固定版本 `tools/tla/tla2tools.jar` SHA-256 |
+| Create | `scripts/verify-tla.ps1`、`scripts/verify-tla.sh` | 脚本 | 一键容器化 TLC 检验入口 |
+| Modify | `cmd/sofa-spec-gen/main.go`、`.gitignore` | — | 接入 `--tla-out <prefix>`；`.gitignore` 加入 `tools/tla/*.jar` |
 
 ---
 
-## 3. 保姆级实现细则
+## 3. 保姆级 TLA+ 生成细则（彻底堵死假阳性与语法坑！）
 
-### 3.1 生成的 `<Module>.tla` 精确结构（`gen_tla.go`）
+### 3.1 显式 `sf_<act>_wake` 唤醒建模（堵死漏写 `WakeSelf` 假阳性！）
 
-生成的 `.tla` 模块必须包含以下 7 个标准段落：
-
-1. **模块头与有界辅助算子**：
+对每个 `s.SingleFlight()` 动作 `<act>`，顶层生成三个变量：`sf_<act>_pc`（初值 `"IDLE"`）、`sf_<act>_wake`（初值 `FALSE`）与跨阶段绑定主键 `sf_<act>_arg`：
+1. 任意动作调用 `s.WakeSelf("<Act>", ...)` 时：在 TLA+ 中生成 `sf_<act>_wake' = TRUE`（其他未调 `WakeSelf` 的动作归入 `UNCHANGED sf_<act>_wake`）；
+2. **`Stage 0` 启动前置条件（严禁无条件从 `"IDLE"` 凭空自启！）**：
    ```tla
-   ---- MODULE <ModuleName> ----
-   EXTENDS Naturals, Integers, Sequences, FiniteSets, TLC
-
-   BoundedSeq(S, maxLen) == UNION {[1..n -> S] : n \in 0..maxLen}
-   SeqRemoveItem(seq, x) == SelectSeq(seq, LAMBDA e : e # x)
-   SeqContains(seq, x)   == \E i \in 1..Len(seq) : seq[i] = x
+   /\ sf_try_dispatch_pc = "IDLE"
+   /\ (sf_try_dispatch_wake = TRUE \/ (\E r \in reminders : r.name = "merge-slot-retry"))
+   /\ <Require_tla>
+   /\ sf_try_dispatch_wake' = FALSE
+   /\ sf_try_dispatch_pc' = "WAIT_1"
    ```
-2. **常量与顶层状态变量**：
-   - 输出所有 `//tla:model_set` 与顶层整数 `const` 为 `CONSTANTS ...`；
-   - 输出 `VARIABLES state, outbox, network, reminders`（若存在 `s.SingleFlight()` 多阶段动作 `<Act>`，额外生成 `sf_<act>_pc` 及跨阶段绑定主键变量 `sf_<act>_arg`，归入 `vars == <<state, outbox, network, reminders, ...>>`）。
-3. **`TypeOK` 类型不变量（自动生成并加入 `.cfg` 的 `INVARIANT TypeOK`！）**：
-   - 根据每个 `*Ctrl` 字段的 `tla:"domain=..."` 自动生成 `state.<field> \in <domain>`（有界序列生成 `state.<q> \in BoundedSeq(<elemDomain>, <maxLen>)`），能第一时间抓出越界算术 Bug（例如 `UsedSlots - 1` 变成 `-1` 不属于 `0..MaxSlots`！）。
-4. **`Init` 初始谓词**：
-   - `state = [f1 |-> <init1>, f2 |-> <init2>, ...]`、`outbox = <<>>`、`network = {}`、`reminders = {}`（及 `sf_<act>_pc = "IDLE"`）。
-5. **自动推导 `EXCEPT` 与 `UNCHANGED` 的动作生成算法（严禁漏写任何变量导致 TLC 报 `variable X is not assigned`！）**：
-   - 维护固定全集 `allTopVars := []string{"state", "outbox", "network", "reminders", ...}`；
-   - 对每个子动作分支（例如 `OnAcquire_Granted(m)`）：
-     - 前置合取项：`/\\ <Require_tla>` + `/\\ <BranchRequire_tla>`；
-     - 若修改了任何 `ctrl` 字段：生成 `state' = [state EXCEPT !.f1 = <expr1>, !.f2 = <expr2>]`，并标记 `"state"` 已赋值；若未修改任何 `ctrl` 字段，则 `"state"` 归入 `unchangedVars`！
-     - 若调用了 `s.Emit(...)`：要求 `Len(outbox) < MaxOutboxMsgs`，生成 `outbox' = Append(outbox, [...])`，标记 `"outbox"` 已赋值；
-     - 若调用了 `s.ScheduleReminder` / `s.CancelReminder`：更新集合 `reminders' = (reminders \ {r \in reminders : r.name = "X"}) \cup {[name |-> "X", ...]}`；
-     - 收集所有未标记赋值的顶层变量，在动作末尾生成一行 `/\\ UNCHANGED <<v1, v2, ...>>`！
-6. **`s.SingleFlight()` 跨切点动作在 TLA+ 中的拆分规则**：
-   - `Stage 0`（从 `"IDLE"` 启动到第 1 个 `Effects` 调用前）：前置条件 `sf_pc = "IDLE" /\ <Require>`，若有脏修改则更新 `state'`，并将 `sf_pc' = "WAIT_1"`、绑定主键存入 `sf_arg'`；
-   - `Stage 1`（`Effects` 返回枚举常量 `C_i`）：为 `Effects` 返回枚举的每个常量生成非确定性并列分支 `Act_Stage1_C1 \/ Act_Stage1_C2`（模拟外部世界可能返回成功或失败！），前置条件 `sf_pc = "WAIT_1"`，直接读取**当前** `state`（这正是松锁期间可能已被并发 `Cancel` 改过的状态！），执行后续分支直至 `sf_pc' = "IDLE"`。
-7. **环境动作、公平性与 `.cfg` 文件**：
-   - 自动合成 `FlushOutbox`（当 `Len(outbox) > 0 /\ Cardinality(network) < MaxNetworkMsgs` 时，将 `Head(outbox)` 并入集合 `network` 并 `outbox' = Tail(outbox)`，使 `network` 作为无序 Set 天然覆盖乱序与重复投递！）；
-   - 为每个外部请求类型 `<Req>` 合成有界非确定性调用 `\E req \in <ReqDomain> : On<Action>(req)`；
-   - 若规格定义了 `Live_*` 活性函数：生成 `Spec == Init /\ [][Next]_vars /\ WF_vars(InternalProgress)`（对内部消费、Reminder 触发、`SingleFlight` 推进与 `FlushOutbox` 施加弱公平性，不对外部故障注入加公平性！），并在 `.cfg` 中使用 `SPECIFICATION Spec` + `PROPERTY Live_<Name>`；若无 `Live_*` 则使用 `INIT Init` + `NEXT Next`。
+   如此一来，一旦规格在放弃当前队首时漏写了 `s.WakeSelf` 且无重试 Reminder，TLC 会立刻抓出队列非空却永远无法进入 `Stage 0` 的活性反例！
 
-### 3.2 容器化 TLC 执行器（`internal/tlcrunner/runner.go`）
+### 3.2 队首有序消费型 `outbox` 与 `network`（严禁只增不减集合使不变量恒真！）
+
+为忠实复刻 `actorrt` 的 **“队首未 `AckOutbox` 绝不发第 2 条 + 消息消费后离网”** 语义：
+1. **`PublishHeadOutbox`**：仅当 `Len(outbox) > 0` 且 `Head(outbox) \notin network` 时，将队首 `Head(outbox)` 拷贝加入集合 `network`（`network' = network \cup {Head(outbox)}`，**注意此时 `outbox` 保持 `UNCHANGED`，队首仍在 `outbox[1]` 等待结算！**）；
+2. **`SettleNetworkMsg(m)`**（单组件下模拟下游消费并回调 `AckOutbox`，联合模式下由下游处理触发）：
+   - 前置：`m \in network`；
+   - 更新：**从 `network` 移除已消费消息** `network' = network \ {m}`，且若 `Len(outbox) > 0 /\ Head(outbox) = m` 则弹出队首 `outbox' = Tail(outbox)`！（另保留一条幂等重投动作模拟 `PublishHeadOutbox` 在 `AckRetryableError` 下重发队首，确保 `network` 中仅驻留当前真正在途未消费的报文！）
+
+### 3.3 有界 `for ... range` 的确定性 TLA+ 翻译模板（严禁生成恒假合取 `EXCEPT`！）
+
+> **[!CAUTION] 致命大坑警告**：
+> 绝对禁止把 `for k, v := range ctrl.LeaseWorker { if v == w { MapSet(&ctrl.LeaseWorker, k, "none") } }` 翻译成 `\A k \in Leases : state' = [state EXCEPT !.lease_worker[k] = ...]`！在 TLA+ 中当 `Leases` 含 2 个元素且均需修改时，该合取式要求同一个 `state'` 同时等于两个不同记录，恒为 `FALSE`，会导致死机驱逐分支静默变成死代码！
+
+**必须按以下两条确定性函数/递归推导模板生成**：
+1. **循环内修改 `ctrl.<MapField>`**：合并为单条 TLA+ 函数推导表达式放入外层单次 `EXCEPT`：
+   ```tla
+   !.lease_worker = [k \in Leases |-> IF state.lease_worker[k] = w THEN "none" ELSE state.lease_worker[k]]
+   ```
+2. **循环内过滤 `ctrl.<SeqField>` 或追加 `s.Emit`**：在模块顶部生成辅助递归算子（基于预定义的模型集固定有序序列 `OrderedLeases == <<l1, l2>>`），将批量 `Emit` 折叠拼接为 `outbox' = outbox \o EmittedForDeadWorker(state, w)`！
+
+### 3.4 联合环境集合判空的零 ABA 世代归约（仅在 `gen_tla.go` 合成！）
+
+针对标记了 `//tla:bound` 的单调递增 `uint64` 世代字段（如 `probe_nonce`、`drain_epoch`、`latest_epoch`）：
+1. **探测信道 `probes` 建模**：
+   - 派发探测时向 `probes` 加入 `[worker |-> w, nonce |-> nextNonce]`，并施加在途防重上界 `Cardinality({p \in probes : p.worker = w}) < MaxInFlightProbes`（默认 `MaxInFlightProbes = 1`，对齐生产 `ProbeDispatchedAt` 宽限期，且令 `MaxNonce = MaxInFlightProbes + 2 = 3`）；
+   - `OnReportProbeResults` 触发时**从 `probes` 中消费移除该探测包** `probes' = probes \ {p}`！
+   - 当 `w` 已经处于 `"HEALTHY"` 且 `~(\E p \in probes : p.worker = w)` 时，`OnHeartbeat` 在 TLA+ 中保持 `probe_nonce[w]` 不变（无需空转递增）。
+2. **环境静默点归零包装算子 `CanonicalizeState(nextState, nextProbes, nextReminders)`**：
+   - 在每个动作计算出 `rawState'`、`nextProbes`、`nextReminders` 后，统一令 `state' = CanonicalizeState(rawState', nextProbes, nextReminders)`：
+     - 仅当 `rawState'.worker_status[w] \in {"NONE", "HEALTHY"} /\ ~(\E p \in nextProbes : p.worker = w)` 时，将 `probe_nonce[w]` 归约为 `0`；
+     - 仅当 `rawState'.drain_phase = "IDLE" /\ ~(\E r \in nextReminders : r.name = "drain-ttl")` 时，将 `drain_epoch` 归约为 `0`。
+   - 由于归零瞬间 `nextProbes` / `nextReminders` 中**不存在任何引用旧编号的报文**，数学上 **100% 零伪 ABA、零 `TypeOK` 越界、且有限图上活性 `~>` 完备可证**！
+
+### 3.5 `internal/tlcrunner/runner.go` 仓库根绝对路径解析
 
 ```go
-type Result struct {
-    ExitCode       int
-    DistinctStates int64
-    Stdout         string
-    Stderr         string
-}
-
-func RunTLC(ctx context.Context, tlaFile, cfgFile string) (Result, error)
+func findRepoRoot() (string, error) // 从 os.Getwd() 逐级向上查找包含 go.mod 的目录并转为 filepath.Abs
 ```
-- **容器命令构造**：
-  1. 优先查找 `podman`，不存在则查找 `docker`（均不存在时返回明确错误指引）；
-  2. 挂载宿主机 `tools/tla/tla2tools.jar` 到 `/opt/tla/tla2tools.jar:ro`，挂载 `.tla` 所在目录到 `/work:ro`，容器内工作目录设为 `/tmp/tlc-work`（把 TLC 产生的临时 `states/` 留在容器内存/临时目录，绝不污染宿主机 Git 工作区！）；
-  3. 执行镜像 `eclipse-temurin:21-jre-alpine`，参数：
-     `java -XX:+UseParallelGC -cp /opt/tla/tla2tools.jar tlc2.TLC -deadlock -cleanup -workers auto -metadir /tmp/tlc-states -config /work/<base>.cfg /work/<base>.tla`。
+- 统一将 `<repoRoot>/tools/tla/tla2tools.jar` 只读挂载到容器内固定路径 **`/opt/tla/tla2tools.jar:ro`**（全仓文档统一此路径！），将目标 `.tla`/`.cfg` 所在目录只读挂载到 `/work:ro`，容器内运行：
+  `java -XX:+UseParallelGC -cp /opt/tla/tla2tools.jar tlc2.TLC -deadlock -cleanup -workers auto -metadir /tmp/tlc-states -config /work/<base>.cfg /work/<base>.tla`
+  从而保证无论在仓库根目录还是在 `internal/actor/merge` 子目录执行 `go test -tags formal` 均 100% 正常工作！
 
 ---
 
-## 4. 下游 Agent 防踩坑清单
+## 4. 必测 TDD 用例与验收门禁命令
 
-1. **TLA+ 语法细节防错**：
-   - TLA+ 不等于号是 `#`（或 `/=`），**绝对不是 `!=`**！取反是 `~`，合取是 `/\`，析取是 `\/`，赋值是 `=`（在 `Init` 中）或 `x' = ...`（在动作中）！
-   - TLA+ 标识符不能含下划线开头，结构体字段转 TLA+ 记录键名统一转为 `lower_snake_case`；
-   - `.cfg` 中对称模型集（如 `Workers = {w1, w2}`）声明为 `CONSTANTS w1 = w1  w2 = w2  Workers = {w1, w2}`（Model Values）。
-2. **`formal` 构建标签隔离红线**：`formal_negative_control_test.go` 文件第一行必须是 `//go:build formal`（空一行再写 `package specgen_test`），确保无容器环境跑 `go test ./...` 绝对不调 `podman`/`docker`！
-
----
-
-## 5. 必测 TDD 用例与验收门禁命令
-
-1. **Tier 1 纯 Go 单测（`gen_tla_test.go`，日常必跑）**：
-   - `TestGenTLA_ValidLeaseSpecStructure`：验证生成的 `.tla` 含 `TypeOK`、完整 `UNCHANGED`、无 `!=`/`&&`/`||` 等 Go 残留运算符；
-   - `TestGenTLA_SingleFlightEffectsSplitsIntoPCStages`：验证含 `s.SingleFlight()` + `Effects` 的动作正确拆出 `IDLE -> WAIT_1 -> IDLE` 子动作；
-   - `TestGenTLA_LivenessGeneratesWeakFairnessSpec`：验证含 `Live_*` 时自动生成 `WF_vars` 与 `.cfg` `PROPERTY`。
+1. **Tier 1 纯 Go 单测（`gen_tla_test.go`）**：
+   - `TestGenTLA_ExplicitWakeSelfAndConsumingNetwork`：验证 `Stage 0` 包含 `sf_*_wake = TRUE` 前置条件，`SettleNetworkMsg` 执行 `network \ {m}`；
+   - `TestGenTLA_BoundedRangeUsesFunctionComprehensionNeverQuantifiedExcept`：断言生成的 `.tla` 使用 `[k \in ... |-> IF ...]` 且不包含 `\A` 包裹 `state'`；
+   - `TestGenTLA_CanonicalizeStateGuardsOnEmptyProbesAndReminders`：验证归零条件显式包含 `~(\E p \in nextProbes ...)`。
 2. **Formal 容器化 TLC 检验单测（`formal_negative_control_test.go`，`//go:build formal`）**：
-   - `TestFormal_PositiveLeaseSpecPassesTLC`：正例规格跑通容器化 TLC，`ExitCode == 0` 且 `DistinctStates > 0`；
-   - **`TestFormal_NegativeControlMissingEpochGuardCaughtByTLC`（硬性必做！）**：构造一份故意去掉 `OnReminder_LeaseTTL` 中 `rem.Epoch == ctrl.Epoch` 守卫并带防脑裂不变量的坏规格 → 生成 `.tla` → 调 `tlcrunner.RunTLC` → **断言 `ExitCode != 0` 且输出包含 `"Error: Invariant"` 反例轨迹**！
+   - `TestFormal_PositiveSpecPassesSafetyAndLiveness`：`ExitCode == 0`；
+   - **`TestFormal_NegativeControlMissingEpochGuardCaughtByTLC`**：删掉 `rem.Epoch == ctrl.Epoch` → 断言 TLC `ExitCode != 0` 报 Invariant 违例；
+   - **`TestFormal_NegativeControlMissingWakeSelfCaughtByTLC`**：删掉回退分支的 `s.WakeSelf` 并带队列非空必推进活性断言 → 断言 TLC `ExitCode != 0` 抓出活性饥饿死锁！
 
 ```powershell
-# 日常零依赖快速门禁（必须秒级全绿）
 gofmt -w ./internal/specgen ./internal/tlcrunner ./cmd/sofa-spec-gen
 go vet ./internal/specgen/... ./internal/tlcrunner/... ./cmd/sofa-spec-gen/...
 go test -v ./internal/specgen/... ./internal/tlcrunner/... ./cmd/sofa-spec-gen/... -count=1
 go test ./... -count=1
 
-# 容器化形式化验证门禁（需本地已拉取 tla2tools.jar 且运行 Podman/Docker）
+# 容器化形式化验证门禁
 powershell -ExecutionPolicy Bypass -File ./scripts/fetch-tla2tools.ps1
 go test -v -tags formal ./internal/specgen/... -count=1
 ```

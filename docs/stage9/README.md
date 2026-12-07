@@ -16,32 +16,35 @@
 
 1. **单一受限 Go 事实源（`contracts/actors/*_spec.go`）**：
    - 规格文件是合法、可通过 `go build` 与 `gopls` 类型检查的标准 Go 源码，通过 `internal/actorspec` 标记接口/函数与结构体 `tla:"..."` Tag 表达状态域、前置守卫、有限分支、容器操作、不变量（`Inv_*`）与活性断言（`Live_*`）。
+   - **生产代码无界单调 vs TLA+ 环境静默归约隔离**：模型规模上界（`//tla:bound`）仅供 TLA+ 生成器使用，**严禁写进 `s.Require` / `s.BranchRequire`**；生产 Go 代码中 `uint64` 世代计数单调递增永不归零、永不检查模型小常数上限；TLA+ 侧仅当关联环境集合（如 `probes`、`reminders`）中无任何该主体的在途报文时自动归约回 `0`，从数学上同时杜绝线上阈值熔断、伪 ABA 碰撞与活性边界停滞。
 2. **双内嵌标记接口（`actorspec.Domain` vs `actorspec.Effects`）与零包装原生调用语法**：
    - 锁内同步纯计算接口内嵌 `actorspec.Domain`（实现包受 `hookspurity` 强制扫描）；
-   - 锁外慢速外部网络/I/O 接口内嵌 `actorspec.Effects`（规格内直接写最自然的普通 Go 方法调用，**不套泛型 `Future/.Await()` 包装**）；
-   - 编译器 `sofa-spec-gen` 通过 `go/types` 的 `types.Implements` 静态识别每一处 `Effects` 方法调用并将其作为**松锁切点（Cut-Point）**：切点前若状态已脏则自动生成 `SaveAtomic` → 释放 Actor 回合锁调用外部适配器 → 重新加锁并 `LoadEnvelope` 刷新最新状态。
-3. **`s.SingleFlight()` 单飞后台协程约束与跨切点快照逃逸拦截**：
-   - 仅声明了 `s.SingleFlight()` 的后台编排动作（如 `MergeActor.TryDispatch`）允许包含多阶段状态修改与 `Effects` 切点（重入唤醒自动合并为尾部重跑，对应 TLA+ 单标量 `pc` 帧，彻底杜绝状态空间爆炸）；
-   - 编译器在 AST/SSA 层静态拦截“将切点前读取的 `ctrl.X` 存入局部变量并在切点后继续使用”的过期快照 Bug，强制切点后一律通过 `ctrl.*` 读取重载后的最新状态。
-4. **完备的受限容器原语（集合 `Set` + 有序队列 `Seq` + 有限映射 `Map`）**：
-   - 除无序去重集合 `SetHas`/`SetAdd`/`SetDel`/`SetLen`（映射 TLA+ `SUBSET`）外，原生提供有序 FIFO 序列 `SeqLen`/`SeqHead`/`SeqTail`/`SeqAppend`/`SeqPrepend`/`SeqRemove`/`SeqHas`（映射 TLA+ 有界 `Seq`）与有限域映射 `MapGet`/`MapSet`（映射 TLA+ 函数 `[K -> V]` 与 `EXCEPT ![k] = v`），满足 `MergeActor` 单飞 FIFO 队列与 `ProcessRegistryActor` 多机器状态账本的精确建模。
-5. **一刀切统一 `PersistedEnvelope` 单键原子落盘（不留旧格式迁移包袱）**：
-   - 每个迁移后的 Actor 在 Dapr `StateManager` 中固定使用唯一状态键 `"sofa:actor:envelope"`，保存 `actorrt.PersistedEnvelope[TCtrl, TDom]{Control, Domain, Outbox}`，在单次 `sm.Set` + 单次 `sm.Save` 中完成控制态、领域态与待发 Outbox 的原子提交；
-   - 调 `Domain` 方法前强制对 `Domain` 执行深拷贝（优先调用 `Clone() TDom`，否则 JSON 深拷贝），任何错误返回或违反 `s.BranchRequire`（返回 `actorrt.ErrBranchContractViolation`）均保证内存与磁盘零污染；
-   - 一刀切不写旧状态键（`"merge_actor_v1"` / `"process_registry_v1"`）兼容翻译代码，同步更新对应包单测中的存档构造辅助函数。
-6. **直接对接既有 `protocol.OutboxEnvelope` 与 Stage 7 `relay.Publisher`**：
-   - 不另造第二套 Outbox 电文结构，`PersistedEnvelope.Outbox` 直接存储 `[]protocol.OutboxEnvelope`，生成标准 `AckOutbox(ctx, *protocol.AckOutboxReq) (*protocol.AckOutboxResp, error)` 队首确认与续传方法；
-   - 对未注入 `RelayPublisher` 且无 `ClientProvider` 的存量内存单测，`actorrt` 提供内置同步回环适配钩子，使规格文件始终保持唯一一套纯异步 Outbox 与 `PublishWake` 语义。
+   - 锁外慢速外部网络/I/O 接口内嵌 `actorspec.Effects`（规格内直接写普通 Go 方法调用，不套泛型 `Future/.Await()` 包装）；
+   - 编译器 `sofa-spec-gen` 通过 `go/types` 的 `types.Implements` 静态识别每一处 `Effects` 调用并将其作为**进程内状态锁切点（Cut-Point）**：切点前若状态已脏则自动生成 `SaveAtomic` → **释放进程内 `a.turnMu` 状态锁**并在当前调用栈帧内执行外部适配器（保证明文凭据如 `resolvedEnv` 仅驻留局部变量栈帧、绝不落盘或跨回合滞留，且 `InMemoryBus.WaitIdle()` 自然覆盖全程）→ 重新获取 `a.turnMu` 并 `LoadEnvelope` 刷新最新状态。
+3. **`s.SingleFlight()` 单栈帧协程、防自死锁门禁与安全性超集（Sound Over-Approximation）保证**：
+   - 仅声明了 `s.SingleFlight()` 的后台编排动作（如 `MergeActor.TryDispatch`）允许包含多阶段状态修改与 `Effects` 切点（重入时置 `sfWake = true` 并返回规格声明的合并响应如 `&TryDispatchResp{Dispatched: true}, nil`；`PC` 仅驻留调用栈帧，进程崩溃重启天然从 `"IDLE"` 经持久化 Reminder 恢复，永不卡死状态）；
+   - 编译器强制执行 **`[SPEC005]`**（禁止切点后读取切点前缓存的 `ctrl` 字段快照，不变业务主键须经 `actorspec.PinID` 显式钉住）与 **`[SPEC006]`**（严禁 `SingleFlight` 内的 `Effects` 同步回调本 Actor 自身，防止非重入 `daprd` 边车回合锁自死锁）；
+   - TLA+ 在 `WAIT_*` 切点允许外部动作交错的状态轨迹集（配显式 `sf_<act>_wake` 唤醒位建模），既是进程内直调并发测试的**精确同构模型**，又是线上非重入 `daprd` 串行化回合轨迹集的**严格安全性超集（Sound Over-Approximation）**。
+4. **完备的受限容器原语与有界确定性遍历（`Set` + `Seq` + `Map` + 有界 `range`）**：
+   - 提供有序比较去重集合 `SetHas`/`SetAdd`/`SetDel`/`SetLen`（`cmp.Ordered`，映射 TLA+ `SUBSET`）、有序 FIFO 序列 `SeqLen`/`SeqHead`/`SeqTail`/`SeqAppend`/`SeqPrepend`/`SeqRemove`/`SeqHas`（映射 TLA+ 有界 `Seq`）与有限域映射 `MapGet`/`MapSet`（映射 TLA+ 函数 `[K -> V]`）；
+   - 允许对 `*Ctrl` 容器字段执行**无嵌套有界 `for ... range` 遍历**（Go 端对 Map 强制经 `actorrt.SortedKeys` 确定性遍历，TLA+ 端编译为函数推导与确定性序列折叠，严禁生成恒假合取 `EXCEPT`）。
+5. **一刀切统一 `PersistedEnvelope` 单键原子落盘与 `Flush` 防脏缓存铁律**：
+   - 每个迁移后的 Actor 在 Dapr `StateManager` 中固定使用唯一状态键 `"sofa:actor:envelope"`，保存 `actorrt.PersistedEnvelope[TCtrl, TDom]{Control, Domain, Outbox}`，在单次 `sm.Set` + 单次 `sm.Save` 中完成原子提交；
+   - **`SaveAtomic` 失败强制冲洗缓存**：一旦 `sm.Set` 或 `sm.Save` 返回错误，必须立即调用 `sm.Flush(ctx)`（并同步修复 `daprhost.cachedStateManager.Flush` 冷键 `opAdd` 清理），杜绝脏缓存跨回合泄漏；
+   - 调 `Domain` 方法前强制对 `Domain` 执行深拷贝（优先调用 `Clone() TDom`，否则 JSON 深拷贝），违反 `s.BranchRequire` 返回 `actorrt.ErrBranchContractViolation` 且内存/磁盘零污染；一刀切不写旧状态键兼容翻译代码。
+6. **无损对接既有 `protocol.OutboxEnvelope`、`relay.Publisher` 与存量回归细节**：
+   - `PersistedEnvelope.Outbox` 直接存储 `[]protocol.OutboxEnvelope`，支持按 Actor 配置 `AckReminderName`（如 `"merge-ack-retry"`，或随业务周期 Reminder 顺带 `FlushHeadOutbox`）、`AckRetryableError` 自动重挂重试定时器、以及 `TransformOutgoing` 发送前动态载荷刷新钩子（满足同世代 `LatestTargetSHA` 动态刷新）；
+   - 对未注入 `RelayPublisher` 且无 `ClientProvider` 的存量内存单测，`actorrt` 提供内置同步回环适配钩子。
 7. **`hookspurity` 五条铁律（`HP001`–`HP005`）锁死 `domain/` 纯度边界**：
-   - 基于 `golang.org/x/tools/go/analysis` 扫描 `internal/actor/*/domain` 包，拦截并发原语/锁（`HP001`）、外部 I/O 与 Dapr/`context`/`os`/`net` 导入（`HP002`，放行纯算法包如 `internal/third_party/wontonsched` 与 `log/slog`）、包级可变变量（`HP003`）、物理时钟与随机数（`HP004`）、以及接收者可变字段与方法内接收者字段修改（`HP005`，保留构造期只读配置注入）；所有报错固定输出 `[HP00X] <reason> | FIX: <actionable instruction>`。
-8. **容器化官方 TLC 检验器 + 负向对照（Negative Control）硬门禁**：
-   - 统一通过无头容器 `eclipse-temurin:21-jre-alpine` 挂载 `tools/tla/tla2tools.jar` 与 `verification/tla/` 运行官方 `tlc2.TLC`（本地无需安装 Java），封装于 `//go:build formal` 测试与 `scripts/verify-tla.ps1` / `scripts/verify-tla.sh`；
-   - 编译器测试必须包含**负向对照用例**：故意移除世代守卫生成坏 `.tla` 模型，断言 TLC 必定以非零退出码拦截并输出反例轨迹，证明形式化验证闭环真实有效。
-9. **双试点真实生产替换（M1 `MergeActor` + M2 `ProcessRegistryActor`）**：
-   - **M1（`MergeActor`）**：完整建模严格单飞 `InFlight`、FIFO `Queue`、三阶段 `TryDispatch`（`ClaimSlot` → 落盘 `IN_FLIGHT` → `RunMergeCandidate` / 拒收退回队首）、`CancelByRun` 租约补偿释放、`OnWorkerDead` 重排与 `BoundaryMergeToRun` Outbox；保持 `merge.NewMergeActor(merge.Options)` 与全部对外 RPC 签名 100% 兼容；
-   - **M2（`ProcessRegistryActor`）**：在不改一行 `internal/third_party/wontonsched` 源码的前提下，控制态建模多 Worker 节点池（`HEALTHY -> SUSPECT -> DEAD`、`ProbeNonce` 防重计、每机已用槽位、`ActiveDrain` 清场防饿死锁与 `BoundaryRegistryToOwner` `OnWorkerDead` Outbox），领域态保留硬件/GPU/MIG 拓扑与 `wontonsched` 打分，验证零超卖（Safety）与排空必恢复（Liveness `WF_vars`）。
-10. **`--compose` 跨组件双人联调验证（`MergeActor` ⨯ `ProcessRegistryActor`）**：
-    - `cmd/sofa-spec-gen --compose` 支持读取绑定清单将 `MergeEffects.{ClaimSlot,ReleaseSlot,ReportSuspect}` 与 `ProcessRegistryActor` 对应动作及 `OnWorkerDead` 异步 Outbox 闭合拼接为联合模型 `MergeRegistryCluster.tla`，数学级证明“抢槽途中取消、派发失败回滚、机器突发宕机驱逐”全交错下跨组件租约账本恒一致、零孤儿槽位泄漏。
+   - 扫描 `internal/actor/*/domain` 包，拦截并发原语/锁（`HP001`）、外部 I/O 与 Dapr/`context`/`os`/`net`/`log`/`hash/maphash`/`runtime`/`plugin` 导入（`HP002`，放行 `wontonsched` 与 `log/slog`）、包级可变变量（`HP003`）、物理时钟与随机数（`HP004`）、以及实现了 `Domain` 业务方法的服务接收者结构体上的可变字段（`map`/`chan`/`slice`/函数/非 `*slog.Logger` 指针）与方法内接收者字段修改（`HP005`，豁免纯数据值状态结构体的 `Clone()` 方法）。
+8. **容器化官方 TLC 检验器 + 仓库根绝对路径解析 + 负向对照硬门禁**：
+   - `internal/tlcrunner`（`//go:build formal`）通过向上定位 `go.mod` 解析仓库根绝对路径（兼容任意子包 `go test` 工作目录），挂载 `<repoRoot>/tools/tla/tla2tools.jar` 至无头容器 `eclipse-temurin:21-jre-alpine` `/opt/tla/tla2tools.jar:ro` 执行官方 `tlc2.TLC`；
+   - 必须包含**负向对照用例**：故意移除世代守卫生成坏 `.tla` 模型，断言 TLC 必定返回非零退出码并输出反例轨迹。
+9. **双试点真实生产替换（M1 `MergeActor` + M2a `ProcessRegistryActor`）**：
+   - **M1（`MergeActor`）**：按确定性 `ClaimKey`（而非可能为空的 `LeaseID`）追踪排队与在途租约释放，所有放弃当前队首但队列非空的分支强制触发 `s.WakeSelf` 杜绝后续票据饿死，保留指针签名与 `OnWorkerDead` 精确方法名；
+   - **M2a（`ProcessRegistryActor`）**：零改动封装 `wontonsched`，`RegistryCtrl` 显式维护每机动态上限 `WorkerMaxSlots`（杜绝并发锁死为 `1`），严格拒绝未过保留期的 `DEAD` 进程重注册复活，并兼容旧同步 `Prober` 锁外 Ping 后携 `ProbeNonce` 同步回调 `ReportProbeResults`。
+10. **`--compose` 跨组件双回合 RPC / 消费型 Outbox 联合验证（`MergeActor` ⨯ `ProcessRegistryActor`）**：
+    - `cmd/sofa-spec-gen --compose` 通过类型化请求/响应通道闭合连接 `MergeEffects.{ClaimSlot,ReleaseClaim,ReportSuspect}` 与 `ProcessRegistryActor.{OnClaimSlot,OnReleaseSlot,OnReportSuspect}` 及消费型 `OnWorkerDead` Outbox（真实保留 RPC 在途期间机器突发 `DEAD` 与释放失败重试窗口），并配置覆盖业务与规格全路径的 GitHub Actions 门禁。
 
 ---
 
@@ -50,12 +53,12 @@
 > **执行铁律**：下游 Agent 必须严格按下表拓扑顺序**逐个切片独立开发、独立通过验收命令、独立提交并推送 Git**（见 `AGENTS.md` §3 Per-Slice Commit & Push Gate），严禁把多个切片混在一次提交里开发！
 
 | 切片编号 | 蓝图文档 | 核心交付范围（严格限制单切片文件数与认知负荷） | 前置依赖 |
-| :--- | :--- | :--- | :--- |
+| :--- | :--- | :--- | :---: |
 | **`122`** | [122-hookspurity-domain-static-linter.md](./122-hookspurity-domain-static-linter.md) | `tools/linters/hookspurity` + `cmd/hookspurity`：实现 `HP001`–`HP005` 静态纯度分析器、`analysistest` 全正反例夹具与独立 CLI | 无 |
-| **`123`** | [123-actorspec-markers-and-actorrt-envelope.md](./123-actorspec-markers-and-actorrt-envelope.md) | `internal/actorspec` + `internal/actorrt`：规格标记接口/容器原语、`PersistedEnvelope` 单次 `SaveAtomic`、深拷贝隔离、`relay.Publisher` 对接与同步回环、`MemHarness` 及 `with_tla` 轨迹器 | 无 |
-| **`124`** | [124-specgen-ast-parser-and-validator.md](./124-specgen-ast-parser-and-validator.md) | `internal/specgen`（前端）+ `cmd/sofa-spec-gen --check`：基于 `go/packages` 解析 `tla` Tag、`Domain`/`Effects` 接口识别、受限 AST 白名单、`switch` 枚举完备性与跨 `Effects` 切点快照安全校验 | `123` |
-| **`125`** | [125-specgen-idiomatic-go-codegen.md](./125-specgen-idiomatic-go-codegen.md) | `internal/specgen`（Go 后端）：生成 `domain_iface.gen.go` 与平铺直叙 `*_actor.gen.go`（含单步跃迁、`BranchRequire` 防火墙、只读查询、`AckOutbox` 与 `SingleFlight` 多阶段 `Effects` 自动脏落盘状态机） | `124` |
-| **`126`** | [126-specgen-tla-codegen-and-tlc-runner.md](./126-specgen-tla-codegen-and-tlc-runner.md) | `internal/specgen`（TLA+ 单模型后端）+ `internal/tlcrunner` + `scripts/verify-tla.*`：生成 `.tla`/`.cfg`、容器化官方 TLC 执行器（`//go:build formal`）与必过负向对照（Negative Control）测试 | `124` |
-| **`127`** | [127-merge-actor-spec-and-migration.md](./127-merge-actor-spec-and-migration.md) | **M1 试点落地**：`contracts/actors/merge_spec.go` + `internal/actor/merge/domain` + 生成替换 `internal/actor/merge` + `verification/tla/generated/Merge.tla` 全绿闭环 | `122`, `125`, `126` |
-| **`128`** | [128-process-registry-spec-and-migration.md](./128-process-registry-spec-and-migration.md) | **M2a 试点落地**：`contracts/actors/registry_spec.go` + `internal/actor/registry/domain`（零改动封装 `wontonsched`）+ 生成替换 `internal/actor/registry` + `ProcessRegistry.tla` 安全与活性验证闭环 | `122`, `125`, `126` |
-| **`129`** | [129-specgen-compose-merge-registry-cluster.md](./129-specgen-compose-merge-registry-cluster.md) | **M2b 跨组件联调收官**：`internal/specgen/gen_compose.go`（`--compose`）+ `contracts/actors/merge_registry_compose.go` + `MergeRegistryCluster.tla` 联合模型验证与 CI 按需触发工作流 | `127`, `128` |
+| **`123`** | [123-actorspec-markers-and-actorrt-envelope.md](./123-actorspec-markers-and-actorrt-envelope.md) | `internal/actorspec` + `internal/actorrt` + `daprhost` 冷键 `Flush` 修复：规格标记/原语、`PersistedEnvelope` 单次 `SaveAtomic`（失败强制 `Flush`）、可配 `AckOutbox`/`TransformOutgoing`、`MemHarness` 与 `with_tla` 轨迹器 | 无 |
+| **`124`** | [124-specgen-ast-parser-and-validator.md](./124-specgen-ast-parser-and-validator.md) | `internal/specgen`（前端）+ `cmd/sofa-spec-gen --check`：解析 `tla` Tag/`//tla:bound`、`//sofa:rpc`、有界 `range`、`switch` 穷尽性与 `[SPEC001]`–`[SPEC007]` 校验 | `123` |
+| **`125`** | [125-specgen-idiomatic-go-codegen.md](./125-specgen-idiomatic-go-codegen.md) | `internal/specgen`（Go 后端）：生成指针签名 `*_actor.gen.go`（含 `nextCtrl` 容器链式累积、`SortedKeys` 遍历、`BranchRequire` 防火墙与单栈帧 `SingleFlight` 切点） | `124` |
+| **`126`** | [126-specgen-tla-codegen-and-tlc-runner.md](./126-specgen-tla-codegen-and-tlc-runner.md) | `internal/specgen`（TLA+ 单模型后端）+ `internal/tlcrunner` + `scripts/verify-tla.*`：显式 `sf_wake`、消费型队首 Outbox、环境判空零 ABA 世代归约、函数推导 `range`、容器化 TLC 与负向对照门禁 | `124` |
+| **`127`** | [127-merge-actor-spec-and-migration.md](./127-merge-actor-spec-and-migration.md) | **M1 试点落地**：`contracts/actors/merge_spec.go`（`ClaimKey` 追踪 + 防饿死 `WakeSelf`）+ `internal/actor/merge/domain` + 生成替换 `internal/actor/merge` + `Merge.tla` 全绿闭环 | `122`, `125`, `126` |
+| **`128`** | [128-process-registry-spec-and-migration.md](./128-process-registry-spec-and-migration.md) | **M2a 试点落地**：`contracts/actors/registry_spec.go`（动态 `WorkerMaxSlots` + `DEAD` 禁重注册 + `OnReportSuspect`）+ `registry/domain` + 生成替换与安全/活性验证闭环 | `122`, `125`, `126` |
+| **`129`** | [129-specgen-compose-merge-registry-cluster.md](./129-specgen-compose-merge-registry-cluster.md) | **M2b 跨组件联调收官**：`internal/specgen/gen_compose.go`（双步在途 RPC 通道 + 消费型 Outbox 路由）+ `MergeRegistryCluster.tla` 联合验证与全路径 CI 门禁 | `127`, `128` |
