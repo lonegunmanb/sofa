@@ -142,8 +142,12 @@ type RPCBindingIR struct {
 	Resp          string `json:"resp"`
 	CoalescedResp string `json:"coalesced_resp,omitempty"`
 	RetryReminder string `json:"retry_reminder,omitempty"`
-	Line          int    `json:"line"`
-	Col           int    `json:"col"`
+	// Reminder names the durable reminder this action handles. The TLA+ backend
+	// binds the request from the `reminders` channel and consumes it, so a
+	// stale-epoch delivery is modelled as a real interleaving.
+	Reminder string `json:"reminder,omitempty"`
+	Line     int    `json:"line"`
+	Col      int    `json:"col"`
 }
 
 // CtrlFieldIR is one field of the *Ctrl control-state struct.
@@ -172,6 +176,24 @@ type EnumIR struct {
 	Name       string        `json:"name"`
 	Underlying string        `json:"underlying"`
 	Consts     []EnumConstIR `json:"consts,omitempty"`
+}
+
+// StructFieldIR is one field of a spec-declared struct type. The TLA+ backend
+// needs the field list of structs stored inside ctrl containers (for example a
+// `map[string]Lease`) because the AST-level type name alone cannot describe the
+// record shape it must generate.
+type StructFieldIR struct {
+	Name   string `json:"name"`
+	GoType string `json:"go_type"`
+}
+
+// StructIR is one spec-declared struct type. Only structs whose fields are all
+// base types or other spec-declared structs are useful to the TLA+ backend; the
+// parser records every struct verbatim and the backend fails closed when it
+// meets a shape it cannot model.
+type StructIR struct {
+	Name   string          `json:"name"`
+	Fields []StructFieldIR `json:"fields,omitempty"`
 }
 
 // ParamIR classifies one spec action parameter.
@@ -345,6 +367,7 @@ type ActionIR struct {
 	Resp           string        `json:"resp"`
 	CoalescedResp  string        `json:"coalesced_resp,omitempty"`
 	RetryReminder  string        `json:"retry_reminder,omitempty"`
+	Reminder       string        `json:"reminder,omitempty"`
 	SingleFlight   bool          `json:"single_flight"`
 	Params         []ParamIR     `json:"params,omitempty"`
 	Requires       []GuardIR     `json:"requires,omitempty"`
@@ -395,7 +418,8 @@ type ActorSpecIR struct {
 	ModelSets   []ModelSetIR   `json:"model_sets,omitempty"`
 	ModelBounds []ModelBoundIR `json:"model_bounds,omitempty"`
 
-	Enums []EnumIR `json:"enums,omitempty"`
+	Enums   []EnumIR   `json:"enums,omitempty"`
+	Structs []StructIR `json:"structs,omitempty"`
 
 	DomainMethods  []MethodSignatureIR `json:"domain_methods,omitempty"`
 	EffectsMethods []MethodSignatureIR `json:"effects_methods,omitempty"`
@@ -432,6 +456,16 @@ func (ir *ActorSpecIR) Enum(name string) (*EnumIR, bool) {
 	for i := range ir.Enums {
 		if ir.Enums[i].Name == name {
 			return &ir.Enums[i], true
+		}
+	}
+	return nil, false
+}
+
+// Struct returns the spec-declared struct type by name.
+func (ir *ActorSpecIR) Struct(name string) (*StructIR, bool) {
+	for i := range ir.Structs {
+		if ir.Structs[i].Name == name {
+			return &ir.Structs[i], true
 		}
 	}
 	return nil, false

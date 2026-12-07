@@ -217,6 +217,7 @@ func buildIR(p *parsedSpec) (*ActorSpecIR, error) {
 		return nil, err
 	}
 	p.collectEnums(ir)
+	p.collectStructs(ir)
 	if err := p.collectInterfaces(ir); err != nil {
 		return nil, err
 	}
@@ -619,6 +620,42 @@ func (p *parsedSpec) collectEnums(ir *ActorSpecIR) {
 	}
 }
 
+// collectStructs records the field shape of every struct type declared in the
+// spec file, in source order. The TLA+ backend needs them to model record
+// values stored in ctrl containers; the Go backend ignores them because the
+// spec-declared type is re-emitted verbatim by collectEnums/anonymous handling.
+func (p *parsedSpec) collectStructs(ir *ActorSpecIR) {
+	index := map[string]int{}
+	for _, decl := range p.file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			typeSpec, ok := spec.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			structType, ok := typeSpec.Type.(*ast.StructType)
+			if !ok {
+				continue
+			}
+			if _, dup := index[typeSpec.Name.Name]; dup {
+				continue
+			}
+			fields := make([]StructFieldIR, 0, len(structType.Fields.List))
+			for _, field := range structType.Fields.List {
+				typeName := p.renderNode(field.Type)
+				for _, name := range field.Names {
+					fields = append(fields, StructFieldIR{Name: name.Name, GoType: typeName})
+				}
+			}
+			index[typeSpec.Name.Name] = len(ir.Structs)
+			ir.Structs = append(ir.Structs, StructIR{Name: typeSpec.Name.Name, Fields: fields})
+		}
+	}
+}
+
 // findTypeSpec locates a type declaration in the file, then anywhere in the
 // package.
 func (p *parsedSpec) findTypeSpec(name string) *ast.TypeSpec {
@@ -819,6 +856,7 @@ func (p *parsedSpec) actionBinding(fn *ast.FuncDecl) (RPCBindingIR, error) {
 		Resp:          kv["resp"],
 		CoalescedResp: kv["coalesced_resp"],
 		RetryReminder: kv["retry_reminder"],
+		Reminder:      kv["reminder"],
 	}
 	binding.Line, binding.Col = p.lineCol(fn.Pos())
 	for _, required := range []string{"method", "req", "resp"} {
@@ -862,6 +900,7 @@ func (p *parsedSpec) buildAction(fn *ast.FuncDecl, binding RPCBindingIR) (Action
 		Resp:          binding.Resp,
 		CoalescedResp: binding.CoalescedResp,
 		RetryReminder: binding.RetryReminder,
+		Reminder:      binding.Reminder,
 		Line:          line,
 		Col:           col,
 	}

@@ -8,20 +8,31 @@
 //
 //	go run ./cmd/sofa-spec-gen --spec contracts/actors/merge_spec.go --go-out internal/actor/merge
 //
-// The --tla-out / --compose (slice 126+) backends are reserved here so the CLI
-// surface is frozen before they land.
+// Slice 126 adds the TLA+ backend and the containerised TLC gate. --spec is
+// repeatable and the gate must see the complete actor set in one invocation:
+// the shared proofs.lock.json is only self-consistent as a whole.
+//
+//	go run ./cmd/sofa-spec-gen --spec A_spec.go --spec B_spec.go --tla-out verification/tla/generated
+//	go run ./cmd/sofa-spec-gen --spec A_spec.go --spec B_spec.go --verify --check-lock
+//
+// The --compose (slice 129) backend is still reserved so the CLI surface is
+// frozen before it lands.
 package main
 
 import (
+	"bytes"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/specgen"
+	"github.com/lonegunmanb/sofa/internal/tlcrunner"
 )
 
 const (
@@ -38,17 +49,23 @@ func run(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("sofa-spec-gen", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 
-	spec := flags.String("spec", "", "path to the Go actor spec file (or the spec directory)")
+	var specs stringList
+	flags.Var(&specs, "spec", "path to the Go actor spec file (or the spec directory); repeatable, one per actor")
 	check := flags.Bool("check", false, "parse and enforce [SPEC001]-[SPEC007] without writing any file")
 	goOut := flags.String("go-out", "", "directory to write the generated *.gen.go files into")
-	tlaOut := flags.String("tla-out", "", "prefix for generated *.tla files (reserved for slice 126)")
+	tlaOut := flags.String("tla-out", "", "directory to write <Module>.tla / <Module>.cfg into")
+	verify := flags.Bool("verify", false, "run the containerised TLC gate over the generated models")
+	updateLock := flags.Bool("update-lock", false, "refresh proofs.lock.json after a passing --verify run")
+	checkLock := flags.Bool("check-lock", false, "refuse to continue when generated artifacts drifted from proofs.lock.json")
+	baseRef := flags.String("base-ref", "", "git ref providing the baseline proofs.lock.json for incremental CI runs")
+	force := flags.Bool("force", false, "re-verify every model regardless of the committed fingerprint")
 	compose := flags.Bool("compose", false, "emit compose-mode verification artifacts (reserved for slice 129)")
-	// Registered so the CLI surface is frozen ahead of slices 126/129. Their
-	// values are intentionally ignored: the guard keys on flag presence.
-	var _ = []any{tlaOut, compose}
+	// Registered so the CLI surface is frozen ahead of slice 129. The value is
+	// intentionally ignored: the guard keys on flag presence.
+	var _ = compose
 
 	flags.Usage = func() {
-		fmt.Fprintf(stderr, "usage: sofa-spec-gen --spec <file> [--check] [--go-out <dir>] [--tla-out <prefix>] [--compose]\n\n")
+		fmt.Fprintf(stderr, "usage: sofa-spec-gen --spec <file> [--spec <file>...] [--check] [--go-out <dir>] [--tla-out <dir>] [--verify] [--update-lock] [--check-lock] [--base-ref <ref>] [--force] [--compose]\n\n")
 		flags.PrintDefaults()
 	}
 
@@ -57,84 +74,318 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	supplied := map[string]bool{}
 	flags.Visit(func(f *flag.Flag) { supplied[f.Name] = true })
-	if *spec == "" {
+	if len(specs) == 0 {
 		fmt.Fprintln(stderr, "sofa-spec-gen: --spec is required")
 		flags.Usage()
 		return exitUsage
 	}
 
-	// Reserved flags fail closed on presence, not on value: explicitly passing
-	// --go-out= or --compose=false must never be silently accepted.
-	switch {
-	case supplied["tla-out"]:
-		fmt.Fprintln(stderr, "sofa-spec-gen: --tla-out is not implemented yet (slice 126)")
+	// One --go-out directory holds one Go package, so an explicit directory only
+	// makes sense for a single spec. --verify resolves each actor's own package
+	// instead, which is why multi-spec invocations must not pass --go-out.
+	if supplied["go-out"] && len(specs) > 1 {
+		fmt.Fprintln(stderr, "sofa-spec-gen: --go-out requires a single --spec")
 		return exitUsage
+	}
+	// Reserved flags fail closed on presence, not on value: explicitly passing
+	// --compose=false must never be silently accepted.
+	switch {
 	case supplied["compose"]:
 		fmt.Fprintln(stderr, "sofa-spec-gen: --compose is not implemented yet (slice 129)")
 		return exitUsage
 	}
-
-	ir, issues, err := specgen.Check(*spec)
-	if err != nil {
-		var issue specgen.Issue
-		if errors.As(err, &issue) {
-			fmt.Fprintln(stderr, issue.String())
-			return exitFinding
-		}
-		fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
-		return exitFinding
-	}
-
-	for _, issue := range issues {
-		fmt.Fprintln(stderr, issue.String())
-	}
-	if len(issues) > 0 {
-		fmt.Fprintf(stderr, "sofa-spec-gen: %d violation(s) in %s\n", len(issues), *spec)
-		return exitFinding
-	}
-
-	written, err := writeGoBackend(ir, *goOut, supplied["go-out"], *check, stdout)
-	if err != nil {
-		fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
+	// The ledger flags only make sense together with a real TLC run.
+	if (*updateLock || *checkLock || *baseRef != "" || *force) && !*verify {
+		fmt.Fprintln(stderr, "sofa-spec-gen: --update-lock, --check-lock, --base-ref and --force require --verify")
 		return exitUsage
 	}
-	if !*check && !written {
-		fmt.Fprintf(stderr, "sofa-spec-gen: no output backend requested; %s passed validation only\n", *spec)
+	if supplied["go-out"] && *goOut == "" {
+		fmt.Fprintln(stderr, "sofa-spec-gen: --go-out requires a non-empty directory")
+		return exitUsage
 	}
-	fmt.Fprintf(stdout, "%s: %s OK (%d action(s), %d ctrl field(s), %d Domain method(s), %d Effects method(s))\n",
-		ir.Name, ir.File, len(ir.Actions), len(ir.CtrlFields), len(ir.DomainMethods), len(ir.EffectsMethods))
+	if supplied["tla-out"] && *tlaOut == "" {
+		fmt.Fprintln(stderr, "sofa-spec-gen: --tla-out requires a non-empty directory")
+		return exitUsage
+	}
+
+	units := make([]specUnit, 0, len(specs))
+	for _, spec := range specs {
+		ir, issues, err := specgen.Check(spec)
+		if err != nil {
+			var issue specgen.Issue
+			if errors.As(err, &issue) {
+				fmt.Fprintln(stderr, issue.String())
+				return exitFinding
+			}
+			fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
+			return exitFinding
+		}
+		for _, issue := range issues {
+			fmt.Fprintln(stderr, issue.String())
+		}
+		if len(issues) > 0 {
+			fmt.Fprintf(stderr, "sofa-spec-gen: %d violation(s) in %s\n", len(issues), spec)
+			return exitFinding
+		}
+		units = append(units, specUnit{spec: spec, ir: ir})
+	}
+
+	tlaOptions := tlaOptions{
+		verify:     *verify,
+		updateLock: *updateLock,
+		checkLock:  *checkLock,
+		baseRef:    *baseRef,
+		force:      *force,
+		supplied:   supplied["tla-out"],
+		outDir:     *tlaOut,
+	}
+
+	// Both backends are generated and compared in memory before the first byte
+	// is written: a drift report must never leave a half-regenerated tree behind
+	// with a ledger that describes the old one.
+	needGo := !*check && (supplied["go-out"] || *verify)
+	var goOutputs []goOutput
+	if needGo {
+		root, err := tlcrunner.FindRepoRoot()
+		if err != nil {
+			fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
+			return exitUsage
+		}
+		goOutputs, err = buildGoBackends(root, units, *goOut, supplied["go-out"], *checkLock)
+		if err != nil {
+			fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
+			return exitUsage
+		}
+	}
+
+	tlaWritten, genErr := writeTLABackend(units, goOutputs, tlaOptions, *check, stdout)
+	if genErr != nil {
+		var usage *usageError
+		if errors.As(genErr, &usage) {
+			fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", usage.err)
+			return exitUsage
+		}
+		fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", genErr)
+		return exitFinding
+	}
+	written := tlaWritten
+	if needGo && supplied["go-out"] && !*check {
+		if err := writeGoFiles(goOutputs, stdout); err != nil {
+			fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
+			return exitUsage
+		}
+		written = true
+	}
+	if !*check && !written {
+		fmt.Fprintf(stderr, "sofa-spec-gen: no output backend requested; %d spec(s) passed validation only\n", len(units))
+	}
+	for _, unit := range units {
+		fmt.Fprintf(stdout, "%s: %s OK (%d action(s), %d ctrl field(s), %d Domain method(s), %d Effects method(s))\n",
+			unit.ir.Name, unit.ir.File, len(unit.ir.Actions), len(unit.ir.CtrlFields), len(unit.ir.DomainMethods), len(unit.ir.EffectsMethods))
+	}
 	return exitOK
 }
 
-// writeGoBackend writes the generated *.gen.go files when --go-out is supplied.
-// An empty directory is rejected on presence, not on output dispatch: a bare
-// --go-out must never silently write into the current working directory, and
-// --check must not mask the usage error either.
-func writeGoBackend(ir *specgen.ActorSpecIR, dir string, supplied, check bool, stdout io.Writer) (bool, error) {
+// specUnit is one parsed spec file together with its IR.
+type specUnit struct {
+	spec string
+	ir   *specgen.ActorSpecIR
+}
+
+// stringList is a repeatable string flag.
+type stringList []string
+
+func (l *stringList) String() string { return strings.Join(*l, ",") }
+
+func (l *stringList) Set(value string) error {
+	if strings.TrimSpace(value) == "" {
+		return errors.New("--spec requires a non-empty path")
+	}
+	*l = append(*l, value)
+	return nil
+}
+
+// goOutput is the generated Go backend of one spec unit.
+type goOutput struct {
+	// dir is the absolute package directory the generated files belong to. It is
+	// empty when the actor does not ship a generated package yet.
+	dir string
+	// files maps the generated file name to its bytes.
+	files map[string][]byte
+	// rel is dir's generated files, repository-relative, recorded in the TLA+
+	// ledger so a Go-only change still selects the model.
+	rel []string
+}
+
+// buildGoBackends generates the Go backend of every spec unit in memory and,
+// for the incremental gate, compares it against the package already on disk.
+//
+// Nothing is written here: --check-lock has to reject a hand-edited *.gen.go
+// before the TLA+ backend overwrites its own artifacts, so the comparison must
+// happen for every actor before the first write of the run.
+func buildGoBackends(root string, units []specUnit, dir string, supplied, drift bool) ([]goOutput, error) {
 	if supplied && dir == "" {
-		return false, errors.New("--go-out requires a non-empty directory")
+		return nil, errors.New("--go-out requires a non-empty directory")
 	}
-	if !supplied || check {
-		return false, nil
+	outputs := make([]goOutput, 0, len(units))
+	var problems []string
+	for _, unit := range units {
+		files, err := specgen.GenerateGo(unit.ir, specgen.GoGenOptions{Package: unit.ir.Package})
+		if err != nil {
+			return nil, err
+		}
+		target := dir
+		if !supplied {
+			target, err = resolveActorGoPackage(root, unit.ir, files)
+			if err != nil {
+				return nil, err
+			}
+		}
+		if target != "" && drift {
+			// An explicitly supplied directory may be a fresh package, so absent
+			// files are tolerated there; a resolved package already ships the
+			// generated files, so a missing one is drift like any hand edit.
+			found, err := generatedFileDrift(target, files, !supplied)
+			if err != nil {
+				return nil, err
+			}
+			problems = append(problems, found...)
+		}
+		outputs = append(outputs, goOutput{dir: target, files: files, rel: repoRelativeFiles(root, target, files)})
 	}
-	files, err := specgen.GenerateGo(ir, specgen.GoGenOptions{Package: ir.Package})
+	if len(problems) > 0 {
+		sort.Strings(problems)
+		return nil, fmt.Errorf("generated Go drifted from the spec, regenerate and re-verify with --update-lock:\n  %s",
+			strings.Join(problems, "\n  "))
+	}
+	return outputs, nil
+}
+
+// resolveActorGoPackage finds the package that already ships this actor's
+// generated Go. Resolution is driven by the generated file names themselves, so
+// the gate never guesses a directory from the actor name and never writes into a
+// package that has not opted into code generation yet. An empty result means the
+// actor has no generated package, which is the state of every actor until its
+// slice lands the Go backend.
+func resolveActorGoPackage(root string, ir *specgen.ActorSpecIR, files map[string][]byte) (string, error) {
+	names := sortedKeys(files)
+	actorRoot := filepath.Join(root, "internal", "actor")
+	entries, err := os.ReadDir(actorRoot)
 	if err != nil {
-		return false, err
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
 	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return false, err
+	var candidates []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		candidate := filepath.Join(actorRoot, entry.Name())
+		for _, name := range names {
+			if info, statErr := os.Stat(filepath.Join(candidate, name)); statErr == nil && !info.IsDir() {
+				candidates = append(candidates, candidate)
+				break
+			}
+		}
 	}
+	switch len(candidates) {
+	case 0:
+		return "", nil
+	case 1:
+		if base := filepath.Base(candidates[0]); base != ir.Package {
+			return "", fmt.Errorf("actor %s: generated package %q does not match the resolved directory %s; move the spec or fix its package directive",
+				ir.Name, ir.Package, filepath.ToSlash(repoRelative(root, candidates[0])))
+		}
+		return candidates[0], nil
+	default:
+		sort.Strings(candidates)
+		return "", fmt.Errorf("actor %s: generated Go exists in more than one package, so the drift gate is ambiguous:\n  %s",
+			ir.Name, strings.Join(candidates, "\n  "))
+	}
+}
+
+// repoRelativeFiles renders the generated file paths of one package for the
+// ledger. Every generated name is recorded, including one that is not on disk
+// yet, so adding a generated file also selects the model.
+func repoRelativeFiles(root, dir string, files map[string][]byte) []string {
+	if dir == "" {
+		return nil
+	}
+	names := sortedKeys(files)
+	rel := make([]string, 0, len(names))
+	for _, name := range names {
+		rel = append(rel, filepath.ToSlash(filepath.Join(repoRelative(root, dir), name)))
+	}
+	return rel
+}
+
+// writeGoFiles writes the generated packages resolved by buildGoBackends.
+func writeGoFiles(outputs []goOutput, stdout io.Writer) error {
+	for _, output := range outputs {
+		if output.dir == "" {
+			continue
+		}
+		if err := os.MkdirAll(output.dir, 0o755); err != nil {
+			return err
+		}
+		for _, name := range sortedKeys(output.files) {
+			path := filepath.Join(output.dir, name)
+			if err := os.WriteFile(path, output.files[name], 0o644); err != nil {
+				return err
+			}
+			fmt.Fprintf(stdout, "wrote %s\n", path)
+		}
+	}
+	return nil
+}
+
+func sortedKeys(files map[string][]byte) []string {
 	names := make([]string, 0, len(files))
 	for name := range files {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	for _, name := range names {
-		path := filepath.Join(dir, name)
-		if err := os.WriteFile(path, files[name], 0o644); err != nil {
-			return false, err
-		}
-		fmt.Fprintf(stdout, "wrote %s\n", path)
+	return names
+}
+
+// checkGeneratedFileDrift refuses to overwrite a generated *.gen.go that no
+// longer matches what the spec would produce. Without it a hand edit could
+// change runtime behaviour behind the back of the verified TLA+ model.
+func checkGeneratedFileDrift(dir string, files map[string][]byte) error {
+	problems, err := generatedFileDrift(dir, files, false)
+	if err != nil {
+		return err
 	}
-	return true, nil
+	if len(problems) == 0 {
+		return nil
+	}
+	sort.Strings(problems)
+	return fmt.Errorf("hand-edited generated file(s) detected, regenerate and re-verify with --update-lock:\n  %s",
+		strings.Join(problems, "\n  "))
+}
+
+// generatedFileDrift lists the generated files that are missing from dir or that
+// no longer match the spec. A package that already ships some generated files
+// must ship all of them: a deleted *.gen.go compiles differently, so it is drift
+// exactly like a hand edit.
+func generatedFileDrift(dir string, files map[string][]byte, strict bool) ([]string, error) {
+	var problems []string
+	for _, name := range sortedKeys(files) {
+		got, err := os.ReadFile(filepath.Join(dir, name))
+		if errors.Is(err, fs.ErrNotExist) {
+			if strict {
+				problems = append(problems, filepath.ToSlash(filepath.Join(dir, name))+" (missing)")
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(got, files[name]) {
+			problems = append(problems, filepath.ToSlash(filepath.Join(dir, name)))
+		}
+	}
+	return problems, nil
 }
