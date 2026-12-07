@@ -23,6 +23,7 @@ const (
 	ExprSlice        ExprKind = "slice"
 	ExprStar         ExprKind = "star"
 	ExprCompositeLit ExprKind = "composite_lit"
+	ExprKeyValue     ExprKind = "key_value"
 	ExprOther        ExprKind = "other"
 )
 
@@ -89,6 +90,8 @@ func (e ExprIR) GoString() string {
 		return e.leftString() + "[" + low + ":" + high + max + "]"
 	case ExprStar:
 		return "*" + e.leftString()
+	case ExprKeyValue:
+		return e.leftString() + ": " + e.rightString()
 	case ExprCompositeLit:
 		parts := make([]string, len(e.Args))
 		for i := range e.Args {
@@ -152,6 +155,23 @@ type CtrlFieldIR struct {
 	JSONTag  string            `json:"json_tag,omitempty"`
 	Line     int               `json:"line"`
 	Col      int               `json:"col"`
+}
+
+// EnumConstIR is one declared constant of a spec-local enum type.
+type EnumConstIR struct {
+	Name  string `json:"name"`
+	Value string `json:"value"`
+	Line  int    `json:"line"`
+	Col   int    `json:"col"`
+}
+
+// EnumIR is one spec-local named enum. The Go backend re-declares it so
+// generated actorspec.Eval switch cases can reference the very same constant
+// names the spec used.
+type EnumIR struct {
+	Name       string        `json:"name"`
+	Underlying string        `json:"underlying"`
+	Consts     []EnumConstIR `json:"consts,omitempty"`
 }
 
 // ParamIR classifies one spec action parameter.
@@ -359,13 +379,23 @@ type ActorSpecIR struct {
 	ActorType  string `json:"actor_type"`
 	Package    string `json:"package"`
 	DomainType string `json:"domain_type"`
-	File       string `json:"file"`
+	// EffectsType is the spec-declared boundary interface name. The Go backend
+	// re-declares it verbatim in the generated package.
+	EffectsType string `json:"effects_type,omitempty"`
+	File        string `json:"file"`
+	// Imports maps a qualifier used by a spec-declared type to its import path,
+	// e.g. {"time": "time", "registry": "example.com/mod/registry"}. The Go
+	// backend resolves the generated import blocks from it so a qualified
+	// pointer RPC or a qualified Effects signature stays compilable.
+	Imports map[string]string `json:"imports,omitempty"`
 
 	CtrlType   string        `json:"ctrl_type"`
 	CtrlFields []CtrlFieldIR `json:"ctrl_fields,omitempty"`
 
 	ModelSets   []ModelSetIR   `json:"model_sets,omitempty"`
 	ModelBounds []ModelBoundIR `json:"model_bounds,omitempty"`
+
+	Enums []EnumIR `json:"enums,omitempty"`
 
 	DomainMethods  []MethodSignatureIR `json:"domain_methods,omitempty"`
 	EffectsMethods []MethodSignatureIR `json:"effects_methods,omitempty"`
@@ -395,6 +425,16 @@ func (ir *ActorSpecIR) Bound(name string) (int, bool) {
 		}
 	}
 	return 0, false
+}
+
+// Enum returns the declared enum by type name.
+func (ir *ActorSpecIR) Enum(name string) (*EnumIR, bool) {
+	for i := range ir.Enums {
+		if ir.Enums[i].Name == name {
+			return &ir.Enums[i], true
+		}
+	}
+	return nil, false
 }
 
 // CtrlField returns the control-state field declaration by name.

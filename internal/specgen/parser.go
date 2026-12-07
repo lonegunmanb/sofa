@@ -216,14 +216,54 @@ func buildIR(p *parsedSpec) (*ActorSpecIR, error) {
 	if err := p.collectCtrlFields(ir); err != nil {
 		return nil, err
 	}
+	p.collectEnums(ir)
 	if err := p.collectInterfaces(ir); err != nil {
 		return nil, err
 	}
+	ir.EffectsType = p.effectsIface
 	if err := p.collectActions(ir); err != nil {
 		return nil, err
 	}
 	p.collectPredicates(ir)
+	p.collectImports(ir)
 	return ir, nil
+}
+
+// collectImports records the qualifier -> import path map of every package the
+// spec file imports. The Go backend needs it to emit a complete, content-scanned
+// import block for spec-declared types such as time.Duration or
+// registry.WorkerDeadNotification, and to fail closed on an unresolvable
+// qualifier instead of writing unbuildable Go.
+func (p *parsedSpec) collectImports(ir *ActorSpecIR) {
+	byPath := map[string]string{}
+	if p.pkg.Types != nil {
+		for _, imported := range p.pkg.Types.Imports() {
+			byPath[imported.Path()] = imported.Name()
+		}
+	}
+	out := map[string]string{}
+	for _, spec := range p.file.Imports {
+		path, err := strconv.Unquote(spec.Path.Value)
+		if err != nil {
+			continue
+		}
+		// internal/actorspec is a marker package the generated code must never
+		// import (blueprint §3.1.2), so it never enters the resolution map.
+		if path == actorspecImportPath {
+			continue
+		}
+		qualifier := byPath[path]
+		if spec.Name != nil {
+			qualifier = spec.Name.Name
+		}
+		if qualifier == "" || qualifier == "_" || qualifier == "." {
+			continue
+		}
+		out[qualifier] = path
+	}
+	if len(out) > 0 {
+		ir.Imports = out
+	}
 }
 
 // errorf renders a positioned parse error.
@@ -507,6 +547,76 @@ func (p *parsedSpec) collectCtrlFields(ir *ActorSpecIR) error {
 		}
 	}
 	return nil
+}
+
+// collectEnums records spec-local named enums together with their declared
+// constants, in source order. The Go backend re-declares them verbatim so a
+// generated actorspec.Eval switch keeps the spec's constant names.
+func (p *parsedSpec) collectEnums(ir *ActorSpecIR) {
+	index := map[string]int{}
+	var collected []EnumIR
+	for _, decl := range p.file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.TYPE {
+			continue
+		}
+		for _, spec := range gen.Specs {
+			typeSpec, ok := spec.(*ast.TypeSpec)
+			if !ok {
+				continue
+			}
+			switch typeSpec.Type.(type) {
+			case *ast.StructType, *ast.InterfaceType, *ast.MapType, *ast.ArrayType, *ast.ChanType, *ast.FuncType:
+				continue
+			}
+			if _, dup := index[typeSpec.Name.Name]; dup {
+				continue
+			}
+			index[typeSpec.Name.Name] = len(collected)
+			collected = append(collected, EnumIR{Name: typeSpec.Name.Name, Underlying: p.renderNode(typeSpec.Type)})
+		}
+	}
+	for _, decl := range p.file.Decls {
+		gen, ok := decl.(*ast.GenDecl)
+		if !ok || gen.Tok != token.CONST {
+			continue
+		}
+		inherited := ""
+		for _, spec := range gen.Specs {
+			valueSpec, ok := spec.(*ast.ValueSpec)
+			if !ok {
+				continue
+			}
+			typeName := inherited
+			if valueSpec.Type != nil {
+				typeName = identName(valueSpec.Type)
+				inherited = typeName
+			}
+			position, ok := index[typeName]
+			if !ok {
+				continue
+			}
+			for i, name := range valueSpec.Names {
+				value := ""
+				if i < len(valueSpec.Values) {
+					value = p.renderNode(valueSpec.Values[i])
+				}
+				line, col := p.lineCol(name.Pos())
+				collected[position].Consts = append(collected[position].Consts, EnumConstIR{
+					Name:  name.Name,
+					Value: value,
+					Line:  line,
+					Col:   col,
+				})
+			}
+		}
+	}
+	for _, enum := range collected {
+		if len(enum.Consts) == 0 {
+			continue
+		}
+		ir.Enums = append(ir.Enums, enum)
+	}
 }
 
 // findTypeSpec locates a type declaration in the file, then anywhere in the
@@ -1228,6 +1338,10 @@ func (p *parsedSpec) expr(node ast.Expr) ExprIR {
 	case *ast.StarExpr:
 		inner := p.expr(e.X)
 		return ExprIR{Kind: ExprStar, X: &inner, Line: line, Col: col}
+	case *ast.KeyValueExpr:
+		key := p.expr(e.Key)
+		value := p.expr(e.Value)
+		return ExprIR{Kind: ExprKeyValue, X: &key, Y: &value, Line: line, Col: col}
 	case *ast.CompositeLit:
 		out := ExprIR{Kind: ExprCompositeLit, Line: line, Col: col}
 		if e.Type != nil {
