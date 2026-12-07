@@ -7,22 +7,26 @@
 
 ## 1. 目标与严格边界
 
-本分片完成 `go_tool` 与 `external_tool` **结构化控制返回值与标准流（`stdout`/`stderr`）的物理分离**，并在跨信任域边界补齐八重安全围栏：
+本分片完成 `go_tool` 与 `external_tool` **结构化控制返回值与标准流（`stdout`/`stderr`）的物理分离**，并在跨信任域边界补齐八重安全围栏与跨运行时（非 root 镜像 / Linux Rootless Podman / Windows Host）权限兼容：
 
-1. **沙箱挂载层与宿主机环境净化（`internal/sandbox/runtime`）**：
-   - 新增常量 `ContainerToolIPCDir = "/.sofa/tool-ipc"`；
+1. **沙箱挂载层、宿主机环境净化与 `4 MiB + 1` 有界捕获（`internal/sandbox/runtime`）**：
+   - 新增常量 `ContainerToolIPCDir = "/.sofa/tool-ipc"` 与 `DefaultMaxCapturedStdioBytes = 4 << 20`；
    - `SessionMountLayout` 新增 `ToolIPCDir`（非空时挂载 `/.sofa/tool-ipc:rw`，不受 `ReadOnlyWorkspace` 影响）；
    - `NodeContainerSpec` 新增角色物理分卷 `WorkToolIPCDir`（`/.sofa/tool-ipc/work:rw`）与 `QCToolIPCDir`（`/.sofa/tool-ipc/qc:rw`），确保共享节点容器内 `work` 与 `qc` 物理隔离且 `/workspace/.git:ro` 始终保持在挂载列表最末尾；
    - `SanitizeHostBaseEnv` 大小写不敏感剥离一切继承自宿主机父进程的 `SOFA_TOOL_*` 变量；
-   - 将 `PodmanEngine`（`execCommandRunner`）与 `HostEngine.Exec` 中的无界 `bytes.Buffer` 替换为 `4 MiB` 有界 `cappedBuffer`，并统一补齐 `cmd.WaitDelay = 2 * time.Second` 防孤儿孙进程占管挂死。
-2. **`os.OpenRoot` 内核囚禁与单次密码学随机结果信道（`internal/tool/runtime/ipc*.go`）**：
-   - 基于 Go 1.27 `os.OpenRoot` + `128-bit` `crypto/rand` 单次子目录 `call-<32-hex>` + Unix `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + 双重 `Stat` 常规文件核验 + `4 MiB` `io.LimitReader` + `defer Close()` 零残留销毁，彻底阻断符号链接逃逸、FIFO 阻塞挂死、跨轮次篡改、半成品走私与巨型文件 OOM。
-3. **`go_tool` 透明原子落盘与 `external_tool` Fail-Closed 双模提取（`internal/tool/runtime/{compiler,executor}.go`）**：
-   - `GenerateGoToolWrapper` 优先向 `SOFA_TOOL_RESULT_PATH` 执行同目录临时文件 `0600` + `os.Rename` 原子写入（未设置时回退 `os.Stdout`），存量 `.sofa.hcl` 零改动自动免疫 `fmt.Println` / 子进程 `stdout` 杂音；
-   - `Executor.Invoke` 强制拦截用户 `Env`/`EnvRefs` 中的 `(?i)^SOFA_TOOL_*` 保留键，统一收集 `go_tool` 与 `external_tool` 的全部 `secrets` 执行错误脱敏且绝不暴露宿主机 `hostRootDir` 路径，按 [上位设计 §3.3 决策矩阵](./tool-out-of-band-ipc-and-stream-separation-design.md) 执行 Fail-Closed 提取与存量无痕 `stdout` 回退。
-4. **全执行拓扑打通（`WorkerRunner`、`action "tool"`、`trap "probe"`、`OneShotContainerRunner`）**：
-   - `WorkerRunner` 为 `work` 与 `qc` 分别创建 `<execRoot>/tool-ipc/{work,qc}`（`0700`，每轮启动前清空残留）并注入 `ExecutorOptions`；
-   - 修复 `internal/action/runtime/tool_handler.go` 中 `hostExec`/`containerExec` 原先丢弃 `Executor` 计算环境导致 `SOFA_TOOL_RESULT_PATH` 丢失的问题：在 **`req.WorkDir` 之外**分配独立 `0700` 临时 IPC 目录（防止污染容器 `/workspace` 视图），拦截 `action "tool"` `env_refs` 中的 `(?i)^SOFA_TOOL_*`，并经 `ContainerRunRequest.ToolIPCDir` → `OneShotContainerRunner.RunOnce`（同时有界化 `defaultActionContainerExec` 输出缓冲）完整打通 `action "tool"` 与 `trap "probe"`。
+   - 将 `PodmanEngine`（`execCommandRunner`）、`HostEngine.Exec` 与 `OneShotContainerRunner` 中的无界 `bytes.Buffer` 替换为上限 **`DefaultMaxCapturedStdioBytes + 1`（`4 MiB + 1` 字节）** 的 `cappedBuffer`，并统一补齐 `cmd.WaitDelay = 2 * time.Second`——**零修改 `ContainerExecFunc` / `ToolExecFactory` / `ContainerRunResult` 签名**，即可凭 `len(stdout) > DefaultMaxCapturedStdioBytes` 精确判定标准流截断。
+2. **`os.OpenRoot` 内核囚禁与兼容 Rootless / 非 root 镜像的分层权限模型（`internal/tool/runtime/ipc*.go`）**：
+   - 宿主机多租户隔离由未挂载的外层 `0700` 父目录（以及**仅限 `HostMode` 的** Windows 当前用户 `PROTECTED_DACL`）承担；
+   - 容器可见挂载根显式 `Chmod(0o711)`（防枚举 + 允许非 root 穿越），容器模式下 `call-<32-hex>` 在 `Mkdir` 后**显式 `Chmod(0o777)`** 抵消 Unix `umask 0022`（`HostMode` 保持 `0700`）；
+   - 宿主机读取全程走 Go 1.27 `os.OpenRoot` + Unix `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + 双重 `Stat` 常规文件核验 + Unix `uint64(st.Nlink) != 1` 防硬链接别名 + `Readdirnames` 错误严检（防 `chmod 0100` 绕过）+ `4 MiB` `io.LimitReader` + `defer Close()` 零残留销毁；
+   - `ScrubToolIPCDir` 在删除前对非符号链接子目录递归 `Chmod(0o700)` 恢复权限（防共享容器 `work` 轮次 `chmod 0000` 跨轮次 DoS），完成后恢复挂载根权限，调用方 **Fail-Closed 校验返回错误**。
+3. **`go_tool` 原子落盘（`0644`）与 `external_tool` Fail-Closed 双模提取（`internal/tool/runtime/{compiler,executor}.go`）**：
+   - `GenerateGoToolWrapper` 优先向 `SOFA_TOOL_RESULT_PATH` 执行同目录临时文件 **`Chmod(0o644)`** + `os.Rename` 原子写入（兼容 Linux Rootless Podman 非 root 容器 subuid 写盘、宿主机非特权进程读盘；未设置时回退 `os.Stdout`）；
+   - `Executor.Invoke` 拦截用户 `Env`/`EnvRefs` 中的 `(?i)^SOFA_TOOL_*`，确保容器态 `go_tool` 初始化非 `nil` `env` Map（防 Panic），采用**先 `redactSecrets`（保留存量 `"[REDACTED]"` 契约）再叠 `Redactor.Scrub`（补编码态/PEM/节点级 `sensitive` 变量）**双层脱敏，且全链路报错（含 `openPerCallResultChannel`）严禁泄露宿主机 `hostRootDir` 路径。
+4. **全执行拓扑打通与 `trap "probe"` 分类器对齐（`WorkerRunner`、`action "tool"`、`trap "probe"`、`OneShotContainerRunner`）**：
+   - `WorkerRunner` 为 `work` 与 `qc` 在 `<execRoot>/tool-ipc`（`0700`）下分别创建 `work`/`qc` 挂载子目录（容器 `0711` / Host `0700`），轮前执行 `ScrubToolIPCDir`（Fail-Closed）并向 `NewExecutor` 传入 `HostToolIPCDir`、`ContainerToolIPCDir` 与 `Redactor: SecretRedactorFromContext(ctx)`；
+   - `action "tool"` 在 `req.WorkDir` 外部创建 `outerDir`（`0700`）+ `filepath.Join(outerDir, "ipc")`（容器 `0711`），保留 `tool_handler.go:40` 既有 `SOFA_*` 对 `req.EnvVars` 的拦截（**严禁触碰 `req.EnvRefs`**），并在 `hostExec`/`containerExec` 中合并转发 `SOFA_TOOL_RESULT_PATH`；
+   - `internal/trap/runtime/probe_handler.go` 同步补齐 `probeToolOutputViolationMarkers`（`"invalid out-of-band result: "` 与 `"stdout exceeds maximum captured size"`），并同步更新 `probe_handler_test.go`、`tool_handler_test.go` 与 `action_integration_test.go`。
 
 - **本分片禁止事项**：**严禁**在本分片混入实时流式 `EventToolShellOutput` 推送（属于分片 `134`）；**严禁**触碰 `internal/actor/*`、`internal/config/*`、`internal/planner/*` 或 `web/*`。
 
@@ -32,84 +36,95 @@
 
 | 操作 | 相对路径 | 职责说明 |
 | :---: | :--- | :--- |
-| Modify | `internal/sandbox/runtime/spec.go` | 新增 `ContainerToolIPCDir`、`DefaultMaxCapturedStdioBytes`、`SessionMountLayout.ToolIPCDir`、`NodeContainerSpec.{WorkToolIPCDir,QCToolIPCDir}`、`ExecResult.{StdoutTruncated,StderrTruncated}` 与 `BuildRunArgs` 挂载渲染 |
-| Create | `internal/sandbox/runtime/capped_buffer.go` | 有界 `cappedBuffer`（上限 `4 MiB`，超出后静默丢弃后续字节并置 `Truncated() == true`，永不阻塞子进程管道写端） |
-| Modify | `internal/sandbox/runtime/podman.go` | `execCommandRunner.Run` 改用 `cappedBuffer` + `cmd.WaitDelay = 2 * time.Second`；`PodmanEngine.Exec` 透传截断标志；`nodeContainerRoleMounts` 按非空条件追加 `/.sofa/tool-ipc/{work,qc}:rw` |
-| Modify | `internal/sandbox/runtime/host.go` | `shouldStripHostEnvKey` 追加 `strings.HasPrefix(upper, "SOFA_TOOL_")`；`HostEngine.Exec` 改用 `cappedBuffer` 透传截断标志 |
-| Modify | `internal/sandbox/runtime/podman_test.go`、`host_test.go` | 单测 `ToolIPCDir` / `WorkToolIPCDir` / `QCToolIPCDir` 挂载顺序（始终位于 `/workspace/.git:ro` 之前）、`SOFA_TOOL_*` 大小写剥离与 `4 MiB` `cappedBuffer` 截断防 OOM |
-| Create | `internal/tool/runtime/ipc.go` | `ToolResultPathEnv`、`ReservedToolEnvPrefix`、`DefaultMaxToolResultBytes`、`IsReservedToolEnvKey`、`ScrubToolIPCDir` 与 `perCallResultChannel`（`os.OpenRoot`、`128-bit` `call-<32-hex>`、空目录/残留 `.tmp` 探测、`4 MiB` `LimitReader`、`Close`） |
-| Create | `internal/tool/runtime/ipc_unix.go` | `//go:build !windows`：`openRegularNoFollow` 使用 `os.O_RDONLY \| syscall.O_NOFOLLOW \| syscall.O_NONBLOCK` |
-| Create | `internal/tool/runtime/ipc_windows.go` | `//go:build windows`：`openRegularNoFollow` 使用 `root.OpenFile(relPath, os.O_RDONLY, 0)` |
-| Create | `internal/tool/runtime/ipc_test.go`、`ipc_unix_test.go` | 单测随机目录唯一性、即时清理、符号链接拒绝、目录篡改拒绝、Unix `syscall.Mkfifo` `<100ms` 非阻塞拒绝、残留 `.tmp` 拒绝、`4 MiB` 超限拒绝与零宿主机路径暴露 |
-| Modify | `internal/tool/runtime/compiler.go` | `GenerateGoToolWrapper` 实现 `SOFA_TOOL_RESULT_PATH` 同目录 `CreateTemp` + `Chmod(0600)` + `Rename` 原子落盘与未设置时 `Stdout` 回退 |
-| Create | `internal/tool/runtime/compiler_test.go` | 编译真实 `go_tool` 二进制校验带 ANSI/多行 `fmt.Println` 杂音下的原子落盘、零 `.tmp` 残留及无环境变量时的 `Stdout` 回退 |
-| Modify | `internal/tool/runtime/executor.go` | 扩展 `ContainerExecResult` / `ExecutorOptions.{HostToolIPCDir,ContainerToolIPCDir,MaxResultBytes}`；拦截 `(?i)^SOFA_TOOL_*`；统一 `go_tool`/`external_tool` 密钥脱敏与 Fail-Closed 双模读取 |
-| Modify | `internal/tool/runtime/executor_test.go`、`host_mode_test.go` | 全矩阵功能与对抗安全单测（`go_tool` 接受/拒绝杂音免疫、`external_tool` 双模、`0` 字节/尾随垃圾/非零退出码/符号链接/超限文件/`SOFA_TOOL_*` 劫持/密钥脱敏/工作区零污染） |
-| Modify | `internal/action/runtime/tool_handler.go`、`tool_handler_test.go` | `ContainerRunRequest.ToolIPCDir`；校验拒绝 `action` `env_refs` 中的 `(?i)^SOFA_TOOL_*`；在 `req.WorkDir` 外部创建 `0700` 临时 IPC 目录并在 `hostExec`/`containerExec` 中合并转发 `SOFA_TOOL_RESULT_PATH` |
-| Modify | `internal/worker/daemon/daemon.go`、`daemon_test.go` | `OneShotContainerRunner.RunOnce` 透传 `ToolIPCDir: req.ToolIPCDir` 至 `SessionMountLayout`，并将 `defaultActionContainerExec` 升级为有界 `cappedBuffer` |
-| Modify | `internal/worker/runner/node_container.go`、`worker_runner.go`、`node_container_test.go` | 创建 `<execRoot>/tool-ipc/{work,qc}`（`0700`），挂载至共享节点容器与单会话 `MountLayout`，每轮执行前调用 `toolruntime.ScrubToolIPCDir` 清空残留，并向 Work/QC `NewExecutor` 传入 `HostToolIPCDir` 与 `ContainerToolIPCDir` |
-| Modify | `internal/tool/runtime/executor_integration_test.go`、`internal/action/runtime/action_integration_test.go` | `//go:build integration`：真实 Podman 容器下含 `stdout` 杂音的 `go_tool`/`external_tool`、容器内符号链接逃逸阻断与 `/workspace` Git 工作树零脏文件验证 |
+| Modify | `internal/sandbox/runtime/spec.go` | 新增 `ContainerToolIPCDir`、`DefaultMaxCapturedStdioBytes`、`SessionMountLayout.ToolIPCDir`、`NodeContainerSpec.{WorkToolIPCDir,QCToolIPCDir}` 与 `BuildRunArgs` 挂载渲染 |
+| Create | `internal/sandbox/runtime/capped_buffer.go` | 导出 `NewCappedBuffer(limit int)`（上限 `DefaultMaxCapturedStdioBytes + 1`；`Write` 恒返 `len(p), nil` 永不触发子进程 `SIGPIPE`） |
+| Modify | `internal/sandbox/runtime/podman.go` | `execCommandRunner.Run` 改用 `NewCappedBuffer(DefaultMaxCapturedStdioBytes + 1)` + `cmd.WaitDelay = 2 * time.Second`；`nodeContainerRoleMounts` 按非空条件追加 `/.sofa/tool-ipc/{work,qc}:rw` |
+| Modify | `internal/sandbox/runtime/host.go` | `shouldStripHostEnvKey` 追加 `strings.HasPrefix(upper, "SOFA_TOOL_")`；`HostEngine.Exec` 改用 `NewCappedBuffer(DefaultMaxCapturedStdioBytes + 1)` |
+| Modify | `internal/sandbox/runtime/podman_test.go`、`host_test.go` | 单测 `ToolIPCDir` / `WorkToolIPCDir` / `QCToolIPCDir` 挂载顺序（始终位于 `/workspace/.git:ro` 之前）、`SOFA_TOOL_*` 大小写剥离与 `4 MiB + 1` `cappedBuffer` 截断防 OOM |
+| Create | `internal/tool/runtime/ipc.go` | `ToolResultPathEnv`、`ReservedToolEnvPrefix`、`DefaultMaxToolResultBytes`、`IsReservedToolEnvKey`、`ScrubToolIPCDir`（递归 `Chmod(0o700)` 恢复后清理）与 `perCallResultChannel`（`os.OpenRoot`、`128-bit` `call-<32-hex>`、显式 `Chmod`、`Readdirnames` 严检、`4 MiB` `LimitReader`、`Close`） |
+| Create | `internal/tool/runtime/ipc_unix.go` | `//go:build !windows`：`openRegularNoFollow`（`os.O_RDONLY \| syscall.O_NOFOLLOW \| syscall.O_NONBLOCK`）、`checkRegularSingleLink`（`uint64(st.Nlink) != 1`）、`restrictHostIPCRoot`（`os.Chmod(dir, 0o700)`） |
+| Create | `internal/tool/runtime/ipc_windows.go` | `//go:build windows`：`openRegularNoFollow`（`os.O_RDONLY`）、`checkRegularSingleLink`（空操作）、`restrictHostIPCRoot`（**仅限 `HostMode`** 调用当前用户 `D:P(A;;FA;;;<CurrentUserSID>)` `PROTECTED_DACL`，与 `daemon/permissions_windows.go` 一致） |
+| Create | `internal/tool/runtime/ipc_test.go`、`ipc_unix_test.go` | 单测随机目录唯一性、即时清理、显式 `0711`/`0777` 权限（不受 `umask` 掩码）、符号链接拒绝、目录篡改与 `chmod 0100` 拒绝、Unix `syscall.Mkfifo` 非阻塞拒绝、Unix 硬链接（`Nlink > 1`）拒绝、`ScrubToolIPCDir` 清理 `chmod 0000` 子树、残留 `.tmp` 拒绝、`4 MiB` 超限拒绝与全路径零宿主机路径暴露 |
+| Modify | `internal/tool/runtime/compiler.go` | `GenerateGoToolWrapper` 实现 `SOFA_TOOL_RESULT_PATH` 同目录 `CreateTemp` + **`Chmod(0o644)`** + `Rename` 原子落盘与未设置时 `Stdout` 回退 |
+| Create | `internal/tool/runtime/compiler_test.go` | 编译真实 `go_tool` 二进制校验带 ANSI/多行 `fmt.Println` 杂音下的原子落盘、`0644` 权限（Unix）、零 `.tmp` 残留及无环境变量时的 `Stdout` 回退 |
+| Modify | `internal/tool/runtime/executor.go` | `ExecutorOptions` 新增 `HostToolIPCDir`、`ContainerToolIPCDir`、`MaxResultBytes`、`Redactor *redact.Redactor`；拦截 `(?i)^SOFA_TOOL_*`；初始化容器 `go_tool` 非 `nil` `env` Map；双层脱敏（`redactSecrets` → `Redactor.Scrub`）；`len(stdout) > DefaultMaxCapturedStdioBytes` 截断拦截与 Fail-Closed 双模读取 |
+| Modify | `internal/tool/runtime/executor_test.go`、`host_mode_test.go` | 全矩阵功能与对抗安全单测（`go_tool` 接受/拒绝杂音免疫、`external_tool` 双模、`0` 字节/尾随垃圾/非零退出码/符号链接/超限文件/`SOFA_TOOL_*` 劫持/双层脱敏/工作区零污染） |
+| Modify | `internal/action/runtime/tool_handler.go`、`tool_handler_test.go` | `ContainerRunRequest.ToolIPCDir`；在 `req.WorkDir` 外部创建 `outerDir`（`0700`）+ `ipc` 子目录（容器 `0711` / Host `0700` + Windows `PROTECTED_DACL`）并在 `hostExec`/`containerExec` 仅合并转发 `SOFA_TOOL_RESULT_PATH`；同步更新 `tool_handler_test.go:480,504,898` 精确 `env` 断言（验证存在合法 `SOFA_TOOL_RESULT_PATH` 且剥离后其余用户 `env` 完全一致） |
+| Modify | `internal/trap/runtime/probe_handler.go`、`probe_handler_test.go` | `probeToolOutputViolationMarkers` 追加 `"invalid out-of-band result: "` 与 `"stdout exceeds maximum captured size"`；同步更新 `probe_handler_test.go:1449` 断言并补测探针带外畸形输出归类为 `ErrProbeOutput` |
+| Modify | `internal/worker/daemon/daemon.go`、`daemon_test.go` | `OneShotContainerRunner.RunOnce` 透传 `ToolIPCDir: req.ToolIPCDir` 至 `SessionMountLayout`，并将 `defaultActionContainerExec` 升级为 `sandboxruntime.NewCappedBuffer(DefaultMaxCapturedStdioBytes + 1)` |
+| Modify | `internal/worker/runner/node_container.go`、`worker_runner.go`、`node_container_test.go` | 创建 `<execRoot>/tool-ipc`（`0700`）及 `{work,qc}` 子目录（容器 `0711` / Host `0700`），挂载至共享节点容器与单会话 `MountLayout`，每轮执行前调用 `toolruntime.ScrubToolIPCDir`（Fail-Closed 校验错误），并向 Work/QC `NewExecutor` 传入 `HostToolIPCDir`、`ContainerToolIPCDir` 与 `Redactor: SecretRedactorFromContext(ctx)` |
+| Modify | `internal/tool/runtime/executor_integration_test.go`、`internal/action/runtime/action_integration_test.go` | `//go:build integration`：`action_integration_test.go:236` 补齐 `ToolIPCDir: req.ToolIPCDir`；新增真实 Podman 容器下含 `stdout` 杂音的 `go_tool`/`external_tool`、非 root 镜像兼容、容器内符号链接逃逸阻断与 `/workspace` Git 工作树零脏文件验证 |
 
 ---
 
 ## 3. 保姆级实现细则
 
-### 3.1 `internal/sandbox/runtime` 有界捕获与角色分卷挂载
+### 3.1 `internal/sandbox/runtime` 有界捕获（`4 MiB + 1`）与角色分卷挂载
 
 1. **`cappedBuffer`（`internal/sandbox/runtime/capped_buffer.go`）**：
-   - 常量 `DefaultMaxCapturedStdioBytes = 4 << 20`（定义在 `spec.go`）；
-   - `type cappedBuffer struct { buf bytes.Buffer; limit int; truncated bool }`；
-   - `Write(p []byte) (int, error)`：**必须始终返回 `len(p), nil`**（严禁向 `os/exec` 返回短写错误导致子进程 `SIGPIPE` 或提前终止 I/O 拷贝，从而影响带外结果正常落盘！）；当 `b.buf.Len() < b.limit` 时仅追加剩余配额字节，只要发生过丢弃即置 `b.truncated = true`；
-   - `ExecResult`（`spec.go:145`）新增布尔字段 `StdoutTruncated bool` 与 `StderrTruncated bool`（零值 `false` 完全兼容既有字面量构造）；
-   - `CommandRunner` 接口保持向后兼容，可新增内部可选接口 `boundedCommandRunner`（`RunBounded(...) (ExecResult, error)`）供 `execCommandRunner` 实现（同时加 `cmd.WaitDelay = 2 * time.Second`），使现有单测中手写的 `scriptedCmdRunner` 无需改签名即可继续工作。
+   - `const DefaultMaxCapturedStdioBytes = 4 << 20`（定义在 `spec.go`）；
+   - `NewCappedBuffer(limit int) *CappedBuffer`：所有执行器传入 `DefaultMaxCapturedStdioBytes + 1`（`4,194,305` 字节）；
+   - `Write(p []byte) (int, error)`：**必须恒返 `len(p), nil`**（丢弃超出配额的字节而不报错，绝不向子进程发 `SIGPIPE` 干扰带外结果落盘）；
+   - `execCommandRunner.Run`（`podman.go:44`）补齐 `cmd.WaitDelay = 2 * time.Second` 并使用 `NewCappedBuffer(DefaultMaxCapturedStdioBytes + 1)`；`HostEngine.Exec`（`host.go:216`）与 `defaultActionContainerExec`（`daemon.go:3018`）同步替换。
 2. **`SessionMountLayout` 与 `NodeContainerSpec` 挂载顺序（`spec.go` & `podman.go`）**：
-   - `spec.go:502` 的 `systemMounts` 表在 `{layout.ToolsDir, "/.sofa/tools", true}` 后紧接追加：
-     `{layout.ToolIPCDir, ContainerToolIPCDir, false}`（注意：**绝不可受 `ReadOnlyWorkspace` 或 `ReadOnlyArtifacts` 影响**，因只读 QC 会话与 `writable_paths = []` 的 Worker 同样必须向自己的 IPC 目录写工具结果！）；
-   - `podman.go:1182` 的 `nodeContainerRoleMounts(spec NodeContainerSpec)` 仅当 `strings.TrimSpace(spec.WorkToolIPCDir) != ""` / `strings.TrimSpace(spec.QCToolIPCDir) != ""` 时分别追加 `{Source: spec.WorkToolIPCDir, Target: ContainerToolIPCDir + "/" + NodeWorkRole, ReadOnly: false}` 与 `{Source: spec.QCToolIPCDir, Target: ContainerToolIPCDir + "/" + NodeQCRole, ReadOnly: false}`（判空保证所有存量最小化构造 `NodeContainerSpec` 的单元测试零回归，且 `RoleMounts` 天然位于 `/workspace/.git:ro` 之前）。
-3. **`SanitizeHostBaseEnv`（`host.go:52`）**：
-   ```go
-   func shouldStripHostEnvKey(key string) bool {
-       upper := strings.ToUpper(key)
-       if _, found := hostEnvStripKeys[upper]; found {
-           return true
-       }
-       return strings.HasPrefix(upper, "PLUGIN_") || strings.HasPrefix(upper, "SOFA_TOOL_")
-   }
-   ```
+   - `spec.go:502` 的 `systemMounts` 在 `{layout.ToolsDir, "/.sofa/tools", true}` 后紧接追加 `{layout.ToolIPCDir, ContainerToolIPCDir, false}`（**不受 `ReadOnlyWorkspace` / `ReadOnlyArtifacts` 影响**）；
+   - `podman.go:1182` 的 `nodeContainerRoleMounts` 仅当 `strings.TrimSpace(spec.WorkToolIPCDir) != ""` / `strings.TrimSpace(spec.QCToolIPCDir) != ""` 时分别追加 `/.sofa/tool-ipc/work:rw` 与 `/.sofa/tool-ipc/qc:rw`（均在 `/workspace/.git:ro` 之前）。
+3. **`SanitizeHostBaseEnv`（`host.go:52`）**：`shouldStripHostEnvKey` 追加 `|| strings.HasPrefix(upper, "SOFA_TOOL_")`。
 
-### 3.2 `internal/tool/runtime/ipc*.go` 内核囚禁信道精确实现
+### 3.2 `internal/tool/runtime/ipc*.go` 内核囚禁与跨运行时权限实现
 
-1. **导出符号与轮前清扫函数**：
-   - `const ToolResultPathEnv = "SOFA_TOOL_RESULT_PATH"`
-   - `const ReservedToolEnvPrefix = "SOFA_TOOL_"`
-   - `const DefaultMaxToolResultBytes int64 = 4 << 20`
-   - `func IsReservedToolEnvKey(key string) bool`：`strings.HasPrefix(strings.ToUpper(strings.TrimSpace(key)), ReservedToolEnvPrefix)`；
-   - `func ScrubToolIPCDir(hostDir string) error`：当 `strings.TrimSpace(hostDir) == ""` 时返回 `nil`；否则确保 `os.MkdirAll(hostDir, 0o700)`，再通过 `root, err := os.OpenRoot(hostDir)` 读取顶层目录项并逐个 `root.RemoveAll(name)`（供 `WorkerRunner` 在每个 Work / QC 轮次启动前清扫上一轮异常崩溃可能遗留的条目，且全过程受 `os.Root` 保护不跟随越界符号链接）。
+1. **权限常量与轮前递归清扫**：
+   - `const ContainerToolIPCMountPerm fs.FileMode = 0o711`
+   - `const HostToolIPCRootPerm fs.FileMode = 0o700`
+   - `func ScrubToolIPCDir(hostDir string, hostMode bool) error`：
+     - `strings.TrimSpace(hostDir) == ""` 时返回 `nil`；
+     - 目标根权限：`targetPerm := ContainerToolIPCMountPerm`（若 `hostMode` 则为 `HostToolIPCRootPerm`）；
+     - 若目录不存在则 `os.MkdirAll(hostDir, 0o700)`；若已存在先 `os.Chmod(hostDir, 0o700)`（确保能打开被 `chmod 0000` 破坏的根）；
+     - 打开 `root, err := os.OpenRoot(hostDir)`（`defer root.Close()`），遍历顶层目录项，对每个条目先调用内部辅助函数 `restoreDirPermsInRoot(root, name)`（仅对 `Lstat` 确认非符号链接的目录递归 `Chmod(0o700)`，绝不跟随符号链接），随后执行 `root.RemoveAll(name)`；
+     - 清理完毕后显式执行 `os.Chmod(hostDir, targetPerm)`（若 `hostMode` 再调用 `restrictHostIPCRoot(hostDir)` 施加 Windows `PROTECTED_DACL`；容器模式**严禁**调用 `restrictHostIPCRoot`！）；
+     - 若任一步骤出错，返回不含 `hostDir` 绝对路径的错误，调用方（`WorkerRunner`）**必须 Fail-Closed 中止本轮**，严禁 `_ = ScrubToolIPCDir(...)` 忽略错误。
 2. **`openPerCallResultChannel(hostToolIPCDir, containerToolIPCDir string, hostMode bool, maxResultBytes int64) (*perCallResultChannel, error)`**：
-   - 若 `strings.TrimSpace(hostToolIPCDir) == ""`：
-     - 当 `!hostMode` 时返回 `(nil, nil)`（兼容纯内存桩单测）；
-     - 当 `hostMode` 时自动调用 `os.MkdirTemp("", "sofa-tool-ipc-*")` + `os.Chmod(tmpRoot, 0o700)` 创建单次私有根并标记 `ownsHostRoot = true`；
-   - 使用 `crypto/rand.Read(token[:16])` 生成 `callDirName := "call-" + hex.EncodeToString(token[:])`；
-   - 打开 `root, err := os.OpenRoot(hostRoot)` 并执行 `root.Mkdir(callDirName, 0o700)`（**不预创建 `result.json`**）；
-   - `targetEnvPath`：`hostMode` 下为 `filepath.Join(hostRoot, callDirName, "result.json")`；容器模式下为 `path.Join(effectiveContainerIPCDir, callDirName, "result.json")`（`effectiveContainerIPCDir` 默认 `sandboxruntime.ContainerToolIPCDir`）。
+   - **所有错误路径一律返回固定逻辑文案**（严禁包装携带 `hostRoot` 的 `*os.PathError`！）；
+   - 当 `strings.TrimSpace(hostToolIPCDir) == ""`：
+     - `!hostMode` → 返回 `(nil, nil)`；
+     - `hostMode` → `os.MkdirTemp("", "sofa-tool-ipc-*")` + `restrictHostIPCRoot(tmpRoot)`，置 `ownsHostRoot = true`；
+   - 当 `hostToolIPCDir != ""`：确保 `os.MkdirAll(hostRoot, 0o700)`，并按模式显式 `os.Chmod(hostRoot, 0o711)`（容器）或 `restrictHostIPCRoot(hostRoot)`（`HostMode`）；
+   - `crypto/rand.Read(token[:16])` 生成 `callDirName := "call-" + hex.EncodeToString(token[:])`；
+   - 打开 `root, err := os.OpenRoot(hostRoot)` → `root.Mkdir(callDirName, 0o700)` → 若 `!hostMode`，**立即显式调用 `root.Chmod(callDirName, 0o777)`**（抵消 Unix `umask 0022`，确保非 root 容器 `UID 1000` 可在目录内 `CreateTemp` 与 `Rename`！）。
 3. **`(c *perCallResultChannel) ReadResult() (data []byte, usedChannel bool, err error)` 严格顺序**：
-   - **所有错误文案一律不拼接 `c.hostRootDir`**，仅使用逻辑标识 `SOFA_TOOL_RESULT_PATH`；
-   - 第一步：`dirInfo, err := c.root.Lstat(c.callDirName)` → 报错或 `dirInfo.Mode()&os.ModeSymlink != 0 || !dirInfo.IsDir()` 时立即返回 `(nil, true, errors.New("SOFA_TOOL_RESULT_PATH parent directory was missing or tampered with"))`；
+   - 若 `c == nil || c.root == nil`：返回 `(nil, false, nil)`；
+   - 第一步：`dirInfo, err := c.root.Lstat(c.callDirName)` → 出错或符号链接或非目录即返回 `(nil, true, errors.New("SOFA_TOOL_RESULT_PATH parent directory is missing or tampered with"))`；
    - 第二步：`callRoot, err := c.root.OpenRoot(c.callDirName)`（`defer callRoot.Close()`）；
    - 第三步：`info, err := callRoot.Lstat("result.json")`：
-     - 若 `errors.Is(err, fs.ErrNotExist)`：打开当前目录 `dirFile, derr := callRoot.Open(".")` 读取 `names, _ := dirFile.Readdirnames(2)`（`dirFile.Close()`）——若 `len(names) > 0`（例如残留未完成重命名的 `.result-*.tmp` 或其他杂物），**立即返回 `(nil, true, errors.New("SOFA_TOOL_RESULT_PATH directory contains incomplete or unexpected artifacts"))`**；仅当目录完全为空时返回 `(nil, false, nil)` 允许回退 `stdout`！
+     - 若 `errors.Is(err, fs.ErrNotExist)`：
+       ```go
+       dirFile, derr := callRoot.Open(".")
+       if derr != nil {
+           return nil, true, errors.New("SOFA_TOOL_RESULT_PATH parent directory is not readable")
+       }
+       names, rerr := dirFile.Readdirnames(2)
+       _ = dirFile.Close()
+       if rerr != nil && !errors.Is(rerr, io.EOF) {
+           return nil, true, errors.New("inspect SOFA_TOOL_RESULT_PATH parent directory failed")
+       }
+       if len(names) > 0 {
+           return nil, true, errors.New("SOFA_TOOL_RESULT_PATH directory contains incomplete or unexpected artifacts")
+       }
+       return nil, false, nil
+       ```
+       （彻底堵死 `chmod 0100` 绕过与 `.tmp` 半成品残留！）
      - 若 `err != nil`：返回 `(nil, true, errors.New("inspect SOFA_TOOL_RESULT_PATH failed"))`；
      - 若 `info.Mode()&os.ModeSymlink != 0`：返回 `(nil, true, errors.New("SOFA_TOOL_RESULT_PATH must not be a symbolic link"))`；
-     - 若 `!info.Mode().IsRegular()`：返回 `(nil, true, errors.New("SOFA_TOOL_RESULT_PATH must be a regular file"))`（在此处即拦截 FIFO / Socket / 设备 / 目录，绝不进入 `Open`）；
+     - 若 `!info.Mode().IsRegular()`：返回 `(nil, true, errors.New("SOFA_TOOL_RESULT_PATH must be a regular file"))`；
      - 若 `info.Size() > c.maxBytes`：返回 `(nil, true, fmt.Errorf("SOFA_TOOL_RESULT_PATH exceeds maximum size of %d bytes", c.maxBytes))`；
-   - 第四步：调用平台函数 `f, err := openRegularNoFollow(callRoot, "result.json")`（Unix 下 `os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK`；Windows 下 `os.O_RDONLY`），`defer f.Close()`；
-   - 第五步：对已打开句柄二次校验 `st, err := f.Stat()`（断言 `st.Mode()&os.ModeSymlink == 0 && st.Mode().IsRegular()` 且 `st.Size() <= c.maxBytes`）；
-   - 第六步：`buf, err := io.ReadAll(io.LimitReader(f, c.maxBytes+1))`，若 `int64(len(buf)) > c.maxBytes` 返回超限错误；否则返回 `(buf, true, nil)`。
-4. **`(c *perCallResultChannel) Close()`**：无条件执行 `c.root.RemoveAll(c.callDirName)`、`c.root.Close()`，若 `c.ownsHostRoot` 则额外执行 `os.RemoveAll(c.hostRootDir)`。
+   - 第四步：`f, err := openRegularNoFollow(callRoot, "result.json")`（Unix：`os.O_RDONLY | syscall.O_NOFOLLOW | syscall.O_NONBLOCK`；Windows：`os.O_RDONLY`），`defer f.Close()`；
+   - 第五步：`openedInfo, err := f.Stat()` → 校验非符号链接、常规文件、`openedInfo.Size() <= c.maxBytes`，并在 Unix 平台调用 `checkRegularSingleLink(openedInfo)` 校验 **`uint64(st.Nlink) != 1`**（拒绝硬链接别名与并发 `unlink`）；
+   - 第六步：`buf, err := io.ReadAll(io.LimitReader(f, c.maxBytes+1))` → 超 `c.maxBytes` 报超限，否则返回 `(buf, true, nil)`。
+4. **`(c *perCallResultChannel) Close()`**：安全处理 `c == nil`；先 `restoreDirPermsInRoot(c.root, c.callDirName)` 再 `c.root.RemoveAll(c.callDirName)`、`c.root.Close()`，若 `c.ownsHostRoot` 则 `os.RemoveAll(c.hostRootDir)`。
 
 ### 3.3 `GenerateGoToolWrapper` 原子写升级（`internal/tool/runtime/compiler.go`）
 
-在生成代码的 `import` 块中补充 `_sofafilepath "path/filepath"`，并将原第 208–211 行直接写 `_sofaos.Stdout` 的代码替换为：
+在生成代码 `import` 块补充 `_sofafilepath "path/filepath"`，将第 208–211 行替换为：
 ```go
 	if _resultPath := _sofastrings.TrimSpace(_sofaos.Getenv("SOFA_TOOL_RESULT_PATH")); _resultPath != "" {
 		_payload, _encErr := _sofajson.Marshal(resp)
@@ -124,7 +139,8 @@
 			_sofaos.Exit(1)
 		}
 		_tmpName := _tmpFile.Name()
-		if _chmodErr := _tmpFile.Chmod(0o600); _chmodErr != nil {
+		// 0644 受外层 0700 宿主机父目录保护，并确保 Linux Rootless Podman 下非 root 容器 subuid 写出的文件可被宿主机非特权 sofa-worker 正常读取。
+		if _chmodErr := _tmpFile.Chmod(0o644); _chmodErr != nil {
 			_ = _tmpFile.Close()
 			_ = _sofaos.Remove(_tmpName)
 			_sofafmt.Fprintf(_sofaos.Stderr, "chmod result temp file: %v\n", _chmodErr)
@@ -154,38 +170,37 @@
 	}
 ```
 
-### 3.4 `toolruntime.Executor` 环境锁死、统一脱敏与双模提取（`internal/tool/runtime/executor.go`）
+### 3.4 `toolruntime.Executor` 环境锁死、双层脱敏与 `4 MiB + 1` 截断检测（`internal/tool/runtime/executor.go`）
 
-1. **保留环境变量前置拦截**：
-   - 在 `materializeExternalToolEnv(staticEnv, envRefs, lookupEnv)` 开头同时遍历 `staticEnv` 与 `envRefs` 的键名：凡 `IsReservedToolEnvKey(k)` 为真，立即返回 `fmt.Errorf("tool environment key %q is reserved by sofa runtime", k)`；
-   - **不论 `HostMode` 真假、不论 `Kind == "go"` 还是 `"external"`**，只要 `len(binding.Env) > 0 || len(binding.EnvRefs) > 0`，一律先调用 `materializeExternalToolEnv` 校验保留键并提取 `secrets`（修补原代码在 `!e.hostMode && Kind == "go"` 时若 `ToolBinding` 携带 `Env`/`EnvRefs` 未校验也未收集 `secrets` 的盲区！）。
-2. **有界截断感知与单次信道生命周期**：
-   - 新增内部可选包装或辅助适配使 `NewPodmanContainerExec` 能感知 `ExecResult.StdoutTruncated`（例如通过 `ExecutorOptions.ExecBounded` 或在 `stdout` 达 `DefaultMaxCapturedStdioBytes` 时校验，优先提供 `type BoundedExecResult struct { Stdout, Stderr string; ExitCode int; StdoutTruncated, StderrTruncated bool }` 与可选 `ExecutorOptions.BoundedExec`，保持原 `ExecutorOptions.Exec` `ContainerExecFunc` 签名 100% 不变以兼容全部存量调用方，并将 `NewPodmanContainerExec` 同时适配两者或提供 `NewBoundedContainerExec`）；
-   - 在 `Invoke` 进入子进程执行前调用 `ipcCh, ipcErr := openPerCallResultChannel(e.hostToolIPCDir, e.containerToolIPCDir, e.hostMode, e.maxResultBytes)`，成功则立即 `defer ipcCh.Close()`；若 `ipcCh != nil`，在传给 `execFn` 的 `env` 副本最后写入 `env[ToolResultPathEnv] = ipcCh.targetEnvPath`；
-   - 子进程返回后：
-     - 若 `execErr != nil` 或 `exitCode != 0`：不读 `ipcCh`（由 `defer ipcCh.Close()` 直接销毁），按既有脱敏错误逻辑返回；
-     - 若 `exitCode == 0`：调用 `ipcBytes, usedIPC, ipcReadErr := ipcCh.ReadResult()`：
-       - 若 `ipcReadErr != nil`：立即返回 `failureResult(redactSecrets(fmt.Sprintf("%s_tool %s invalid out-of-band result: %v", binding.Spec.Kind, binding.EffectiveName(), ipcReadErr), secrets)), nil`（Fail-Closed！）；
-       - 若 `usedIPC` 为真：以 `string(ipcBytes)` 作为唯一响应源（对 `go` 调 `parseStrictGoToolResponse(string(ipcBytes))`，对 `external` 调 `parseSingleJSONValue(string(ipcBytes))`），**哪怕解析失败也绝不回退 `stdout`**；
-       - 若 `usedIPC` 为假：若 `stdoutTruncated` 为真则立即 Fail-Closed 报 `"stdout exceeds maximum captured size without SOFA_TOOL_RESULT_PATH"`；否则走存量 `stdout` 解析。
+1. **保留键校验与 `secrets` 全覆盖**：
+   - `materializeExternalToolEnv(staticEnv, envRefs, lookupEnv)` 开头遍历 `staticEnv` 与 `envRefs` 键名：凡 `IsReservedToolEnvKey(k)` 为真，立返 `fmt.Errorf("tool environment key %q is reserved by sofa runtime", k)`；
+   - 无论 `e.hostMode` 真假、无论 `go` 还是 `external`，只要 `len(binding.Env) > 0 || len(binding.EnvRefs) > 0` 一律先执行 `materializeExternalToolEnv` 校验保留键并提取 `secrets`；
+   - 新增辅助函数 `e.scrubErrorText(text string, secrets []string) string`：先调用 `redactSecrets(text, secrets)`（保留存量 `"[REDACTED]"` 与 3 字节短值契约），再经 `e.redactor.Scrub(...)`（及针对 `secrets` 派生的 `redact.New(secrets).Scrub(...)`）清除编码态、多行 PEM 与节点级 `sensitive` 变量！
+2. **容器态 `go_tool` 非 `nil` Map 防 Panic**：
+   - 在 `case "go":` 中，当 `ipcCh != nil` 时，若 `env == nil` 必须先 `env = make(map[string]string, 1)`（若 `e.hostMode` 则克隆 `hostToolEnvMap`）再写入 `env[ToolResultPathEnv] = ipcCh.targetEnvPath`；`case "external":` 同理。
+3. **双模提取与精确 `probe` 错误前缀**：
+   - `exitCode != 0` / `execErr != nil`：直接丢弃 `ipcCh`，返回脱敏错误；
+   - `exitCode == 0`：调用 `ipcBytes, usedIPC, ipcReadErr := ipcCh.ReadResult()`：
+     - `ipcReadErr != nil`：返回 `failureResult(e.scrubErrorText(fmt.Sprintf("%s_tool %s invalid out-of-band result: %v", binding.Spec.Kind, binding.EffectiveName(), ipcReadErr), secrets)), nil`；
+     - `usedIPC == true`：以 `string(ipcBytes)` 走 `parseStrictGoToolResponse` / `parseSingleJSONValue`（失败亦绝不回退 `stdout`）；
+     - `usedIPC == false`：若 `len(stdout) > sandboxruntime.DefaultMaxCapturedStdioBytes`，返回 `failureResult(e.scrubErrorText(fmt.Sprintf("%s_tool %s stdout exceeds maximum captured size of %d bytes without SOFA_TOOL_RESULT_PATH", binding.Spec.Kind, binding.EffectiveName(), sandboxruntime.DefaultMaxCapturedStdioBytes), secrets)), nil`；否则走存量 `stdout` 解析。
 
-### 3.5 `action "tool"` / `trap "probe"` 与 `WorkerRunner` 全链路接线
+### 3.5 `action "tool"`、`trap "probe"` 与 `WorkerRunner` 全链路接线
 
-1. **`internal/action/runtime/tool_handler.go` & `internal/worker/daemon/daemon.go`**：
-   - 在 `toolActionHandler.Execute`（或物化 `req.EnvVars` 校验处）扫描 `req.EnvRefs` / `envVars` 的键名：凡 `toolruntime.IsReservedToolEnvKey(k)` 为真，立即返回 `Permanent(fmt.Errorf("action %s: env_refs key %q is reserved by sofa tool runtime", addr, k))`；
-   - `ContainerRunRequest`（`tool_handler.go:108`）新增字段 `ToolIPCDir string`；`OneShotContainerRunner.RunOnce`（`daemon.go:2967`）将 `ToolIPCDir: req.ToolIPCDir` 赋给 `sandboxruntime.SessionMountLayout`，并将 `defaultActionContainerExec`（`daemon.go:3009`）中的 `stdoutBuf`/`stderrBuf` 替换为 `4 MiB` 上限有界缓冲；
-   - 在 `invokeOnHost` 与 `invokeInContainer` 中：使用 `ipcDir, err := os.MkdirTemp("", "sofa-action-tool-ipc-*")`（显式 `os.Chmod(ipcDir, 0o700)` + `defer os.RemoveAll(ipcDir)`，**严格位于 `req.WorkDir` 之外**！）创建单次尝试的 IPC 目录，传入 `ExecutorOptions{..., HostToolIPCDir: ipcDir}`；
-   - **关键修复**：修改 `hostExec(envVars)`（第 426 行）与 `containerExec(sandbox, hostWorkspaceDir, toolsDir, ipcDir, envVars)`（第 455 行）的闭包实现——从 `toolruntime.Executor` 传入的第 4 个参数 `execEnv map[string]string` 中**仅提取 `execEnv[toolruntime.ToolResultPathEnv]`**（若非空）合并到 `toolActionCloneEnv(envVars)` 副本上（同时把 `ToolIPCDir: ipcDir` 填入 `ContainerRunRequest`），既保持 `action "tool"` 严格拒绝未声明宿主环境变量的隔离契约，又将 `SOFA_TOOL_RESULT_PATH` 准确送达工具进程！
-   - 由于 `trap "probe"` 的 `ProbeRunner` 直接复用 `action "tool"` 处理器，`trap "probe"` 自动获得完整的带外结果信道与安全围栏。
-2. **`internal/worker/runner/{node_container,worker_runner}.go`**：
-   - 在 `WorkerRunner.Run`（`worker_runner.go:293` 旁）新增：
-     - `workToolIPCDir := filepath.Join(execRoot, "tool-ipc", sandboxruntime.NodeWorkRole)`
-     - `qcToolIPCDir := filepath.Join(execRoot, "tool-ipc", sandboxruntime.NodeQCRole)`
-     将两者加入 `execRootDirs`（自动以 `0700` 创建）；
-   - `nodeContainerStartParams`（`node_container.go:48`）新增 `WorkToolIPCDir` 与 `QCToolIPCDir` 并透传给 `sandboxruntime.NodeContainerSpec`；
-   - `workLayout` 与 `qcLayout`（单会话容器回退布局）分别填入 `ToolIPCDir: workToolIPCDir` 与 `ToolIPCDir: qcToolIPCDir`；
-   - 当 `nodeContainer != nil` 时，`workContainerToolIPCDir = dirJoin(sandboxruntime.ContainerToolIPCDir, sandboxruntime.NodeWorkRole)`，`qcContainerToolIPCDir = dirJoin(sandboxruntime.ContainerToolIPCDir, sandboxruntime.NodeQCRole)`（否则为空，默认 `/.sofa/tool-ipc`）；
-   - 在 `runWorkAttempt` 与 `runQCRound` 启动前分别调用 `_ = toolruntime.ScrubToolIPCDir(...)` 清空本角色目录残留，并将 `HostToolIPCDir` 与 `ContainerToolIPCDir` 传入 `toolruntime.NewExecutor`。
+1. **`internal/action/runtime/tool_handler.go`**：
+   - **不修改既有 `req.EnvVars` 保留前缀检查**（`tool_handler.go:40` 的 `toolActionReservedEnvPrefixes` 已包含 `"SOFA_"`，天然覆盖 `SOFA_TOOL_*`），且**严禁扫描或解析 `req.EnvRefs`**（守护 `tool_handler_test.go:883` 契约）；
+   - `ContainerRunRequest`（`tool_handler.go:108`）新增 `ToolIPCDir string`；
+   - 在 `invokeOnHost` 与 `invokeInContainer` 中，在 `req.WorkDir` **之外**创建外层 `0700` 临时目录 `outerDir, err := os.MkdirTemp("", "sofa-action-tool-ipc-*")`（`defer os.RemoveAll(outerDir)`），内层 `ipcDir := filepath.Join(outerDir, "ipc")`：
+     - `invokeOnHost`：创建 `ipcDir`（`0700` + Windows `PROTECTED_DACL`）；
+     - `invokeInContainer`：创建 `ipcDir` 并显式 `os.Chmod(ipcDir, 0o711)`（**不施加 Windows `PROTECTED_DACL`**）；
+   - 修改 `hostExec(envVars)`（第 426 行）与 `containerExec(sandbox, hostWorkspaceDir, toolsDir, ipcDir, envVars)`（第 455 行）：克隆 `envVars` 后，仅当 `execEnv[toolruntime.ToolResultPathEnv] != ""` 时合入该唯一键，并将 `ToolIPCDir: ipcDir` 传入 `ContainerRunRequest`。
+2. **`internal/trap/runtime/probe_handler.go`**：
+   - 在 `probeToolOutputViolationMarkers`（第 416–421 行）追加 `"invalid out-of-band result: "` 与 `"stdout exceeds maximum captured size"`。
+3. **`internal/worker/runner/{node_container,worker_runner}.go`**：
+   - 在 `<execRoot>/tool-ipc`（`0700`）下创建 `workToolIPCDir` 与 `qcToolIPCDir`，加入 `execRootDirs` 并在非 Host 模式下显式 `os.Chmod(..., 0o711)`；
+   - 接入 `NodeContainerSpec.{WorkToolIPCDir,QCToolIPCDir}` 与单会话 `MountLayout.ToolIPCDir`；
+   - 在 `runWorkAttempt` 与 `runQCRound` 启动前调用 `if err := toolruntime.ScrubToolIPCDir(ipcDir, isHost); err != nil { return ..., err }`（Fail-Closed！），并向 `toolruntime.NewExecutor` 传入 `HostToolIPCDir`、`ContainerToolIPCDir` 与 `Redactor: SecretRedactorFromContext(ctx)`。
+4. **`internal/action/runtime/action_integration_test.go:236`**：在 `toolActionIntegrationRunner.RunOnce` 构造的 `SessionMountLayout` 中补齐 `ToolIPCDir: req.ToolIPCDir`。
 
 ---
 
@@ -193,34 +208,29 @@
 
 ### 4.1 Tier 1 必测功能与安全对抗用例
 
-1. **`go_tool` 标准流杂音免疫**：真实编译一个在 `Invoke` 内向 `os.Stdout` 打印 ANSI 进度条与多行非 JSON 文本的 `go_tool`，分别测试 `Accepted: true` 与 `Accepted: false`（携带 `Issues`），断言 100% 提取成功且目录零 `.tmp` 残留；测试未注入 `SOFA_TOOL_RESULT_PATH` 时回退 `os.Stdout`。
-2. **`external_tool` 双模与 Fail-Closed 边界**：
-   - 写 `$SOFA_TOOL_RESULT_PATH` + `stdout` 狂打进度条 → 成功提取；
-   - 不碰 `$SOFA_TOOL_RESULT_PATH` + `stdout` 打纯净 JSON → 存量回退成功；
-   - `touch "$SOFA_TOOL_RESULT_PATH"`（0 字节）或写坏 JSON + `stdout` 打合法 JSON → **必须 Fail-Closed 失败**（严禁走私 `stdout`）；
-   - 在 `call-<hex>` 目录遗留 `.result-leak.tmp` 且未写 `result.json` + `stdout` 打合法 JSON → **必须 Fail-Closed 失败**；
-   - 写合法 `$SOFA_TOOL_RESULT_PATH` 但 `exit 2` → **必须判定失败并销毁结果文件**。
-3. **八重安全围栏对抗测试**：
-   - `result.json` 为指向宿主机外部秘密文件的符号链接（及目录内相对符号链接）→ 拒绝、错误文案不含秘密内容且不含宿主机 `hostRootDir` 路径；
-   - `call-<hex>` 目录被删除并替换为普通文件或符号链接 → 拒绝；
-   - `result.json` 为子目录及（Unix 下）`syscall.Mkfifo` 命名管道 → `<100ms` 非阻塞立即拒绝；
-   - `result.json` 超过 `MaxResultBytes`（如单测设 `1024` 字节写 `1025` 字节，以及默认 `4 MiB` 常量断言）→ `LimitReader` 截停拒绝；
-   - `ToolBinding.Env`、`ToolBinding.EnvRefs`、`action "tool"` `env_refs` 含 `SOFA_TOOL_RESULT_PATH` 或小写 `sofa_tool_custom` → 启动前立即拒绝；`SanitizeHostBaseEnv` 剥离父进程 `sofa_tool_*`；
-   - `go_tool` 与 `external_tool` 携带 `EnvRefs` 密钥时触发 IPC 报错 → 错误文本中密钥字面量 100% 被替换为 `[REDACTED]`；
-   - `NodeContainerLayout` 下 `work` 与 `qc` 的 `/.sofa/tool-ipc/{work,qc}` 绑定不同宿主机目录且位于 `/workspace/.git:ro` 之前；`action "tool"` 的 `ToolIPCDir` 位于 `req.WorkDir` 之外。
+1. **`go_tool` 标准流杂音免疫**：真实编译含 ANSI 进度条与多行 `fmt.Println` 杂音的 `go_tool`，测试 `Accepted: true`/`false` 提取成功、`0644` 权限（Unix）、零 `.tmp` 残留及未设 `SOFA_TOOL_RESULT_PATH` 时的 `Stdout` 回退；补充容器态 `go_tool` 初始 `env == nil` 注入不 Panic 回归测试。
+2. **`external_tool` 双模与 Fail-Closed 边界**：带外成功忽略 `stdout` 杂音、未碰目录回退 `stdout`、`0` 字节/坏 JSON/残留 `.tmp` 拒绝、`chmod 0100` 拒绝（绝不回退 `stdout`）、`> 4 MiB` 回退 `stdout` 被 `4 MiB + 1` `cappedBuffer` 精准截断报错、非零退出码丢弃结果文件。
+3. **八重安全围栏与跨运行时权限对抗测试**：
+   - 符号链接、目录篡改、Unix `syscall.Mkfifo`（`<100ms` 非阻塞）、Unix 同卷硬链接（`uint64(Nlink) != 1`）、`> 4 MiB` `LimitReader`、全路径错误零宿主机 `hostRootDir` 泄露；
+   - `ScrubToolIPCDir` 清理被 `chmod 0000` 破坏的非空子树并恢复根为 `0711`/`0700`；`call-<32-hex>` 在 `umask 0022` 下仍保持 `0777`（容器模式）；
+   - `SOFA_TOOL_*` 大小写拦截（`ToolBinding.Env`/`EnvRefs`、`SanitizeHostBaseEnv`）；
+   - 双层脱敏验证：既有 `"[REDACTED]"`（含 `probe_handler_test.go` `QC-010` `secretValue="mismatch"`）100% 绿灯，且 Base64/URL/PEM 与节点级 `Redactor` 敏感变量同步被脱敏；
+   - `probe_handler_test.go:1449` 与 `tool_handler_test.go:480,504,898` 更新校验 `SOFA_TOOL_RESULT_PATH` 合法注入且零多余环境变量泄露；`trap "probe"` 畸形带外结果精确归类为 `ErrProbeOutput`。
 
 ### 4.2 必测验收命令清单
 
 ```powershell
-# 1. 格式与静态检查（含 Linux 交叉编译条件文件校验）
+# 1. 格式与全平台静态检查（含 linux/amd64、linux/arm64、darwin/arm64 交叉编译校验 uint64(Nlink)）
 gofmt -s -w .
 go vet ./...
 $env:GOOS='linux'; $env:GOARCH='amd64'; go vet ./internal/tool/runtime/... ./internal/sandbox/runtime/...; Remove-Item Env:\GOOS,Env:\GOARCH
+$env:GOOS='linux'; $env:GOARCH='arm64'; go vet ./internal/tool/runtime/...; Remove-Item Env:\GOOS,Env:\GOARCH
+$env:GOOS='darwin'; $env:GOARCH='arm64'; go vet ./internal/tool/runtime/...; Remove-Item Env:\GOOS,Env:\GOARCH
 
 # 2. 目标包与全仓 Tier 1 单元测试
 go test ./internal/sandbox/runtime/... ./internal/tool/runtime/... ./internal/action/runtime/... ./internal/trap/runtime/... ./internal/worker/runner/... ./internal/worker/daemon/... -count=1 -v
 go test ./... -count=1
 
-# 3. Tier 2 真实 Podman 容器联调（验证容器内杂音工具执行、符号链接逃逸阻断与 /workspace 零脏文件）
-go test -tags=integration ./internal/tool/runtime/... ./internal/action/runtime/... -run "Test.*(OutOfBand|NoisyStdout|ToolResultIPC)" -count=1 -v
+# 3. Tier 2 真实 Podman 容器联调（含 action_integration_test 回归、非 root 镜像兼容与符号链接阻断）
+go test -tags=integration ./internal/tool/runtime/... ./internal/action/runtime/... -run "Test.*(OutOfBand|NoisyStdout|ToolResultIPC|ToolAction)" -count=1 -v
 ```

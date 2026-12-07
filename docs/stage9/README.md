@@ -94,17 +94,17 @@
 
 详见上位架构与安全真源 [tool-out-of-band-ipc-and-stream-separation-design.md](./tool-out-of-band-ipc-and-stream-separation-design.md)，核心冻结安全与兼容契约如下：
 
-1. **工作区外独立挂载 + `work`/`qc` 角色物理分卷 + `128-bit` 单次随机目录**：
-   - 跨平台统一采用挂载卷文件信道（`/.sofa/tool-ipc`，共享节点容器下分设 `/.sofa/tool-ipc/work:rw` 与 `/.sofa/tool-ipc/qc:rw`；`action "tool"` 在 `req.WorkDir` 之外分配独立 `0700` 临时目录；`runtime = "host"` 自动分配私有 `0700` 临时根），既穿透 Windows/macOS Podman Machine 虚拟机边界，又在只读工作区下可写且 **100% 零 `/workspace` Git 工作树污染**；
-   - 每次工具调用生成 `128-bit` `crypto/rand` 子目录 `call-<32-hex>` 并注入 `SOFA_TOOL_RESULT_PATH=.../call-<32-hex>/result.json`，返回前无条件 `defer` 抹除；每轮 Work/QC 启动前额外执行 `ScrubToolIPCDir` 清扫残留。
-2. **`os.OpenRoot` 内核囚禁、`O_NOFOLLOW | O_NONBLOCK` 防符号链接/FIFO 挂死与 Fail-Closed 双模提取**：
-   - 宿主机读取全程走 Go 1.27 `os.OpenRoot` + `Lstat` 预检 + Unix `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + 打开后 `f.Stat()` 二次校验常规文件 + `4 MiB` `io.LimitReader`（同时将 `PodmanEngine`/`HostEngine`/`OneShotContainerRunner` 标准流捕获替换为 `4 MiB` 有界 `cappedBuffer` + `WaitDelay = 2s`）；
-   - `GenerateGoToolWrapper` 自动对 `SOFA_TOOL_RESULT_PATH` 执行同目录 `0600` 临时文件 + `os.Rename` 原子落盘（存量 `.sofa.hcl` 零改动免疫 `stdout` 杂音）；`external_tool` 在 `call-<32-hex>` 完全为空时无缝回退 `stdout` 单值 JSON，但只要目录非空或被触碰（含 `0` 字节文件、残留 `.tmp`、符号链接、超限或坏 JSON）**一律 Fail-Closed 拒绝，严禁回退 `stdout`**；非零退出码一律丢弃结果文件。
-3. **`(?i)^SOFA_TOOL_` 保留命名空间锁死、防切碎滑窗实时脱敏流与零宿主机路径暴露**：
-   - 拦截用户 `Env`/`EnvRefs` 及 `action "tool"` `env_refs` 中一切 `(?i)^SOFA_TOOL_` 键，`SanitizeHostBaseEnv` 剥离父进程继承的 `(?i)^SOFA_TOOL_` 变量；IPC 报错统一收集 `go_tool`/`external_tool` 全部 `secrets` 脱敏且严禁暴露宿主机 `hostRootDir` 路径；
-   - 切片 `134` 通过 `StreamingEngine.ExecStream` + `redactingLineStreamer`（`16 KiB` 强制切块保留 `min(maxSecretLen-1, 512)` 尾部滑窗防密钥横跨边界切碎泄漏 + 单次调用 `2 MiB` 实时流洪泛熔断）+ Context `ToolOutputObserver` → `GateController.EmitToolOutput`，将自定义工具 `stdout`/`stderr` 作为携带完整会话元数据的 `EventToolShellOutput` 实时送入 `nodeLogPipeline` 并同步刷新 `StallWatchdog`。
+1. **工作区外独立挂载 + 非 root / Rootless Podman 分层权限 + `128-bit` 单次随机目录**：
+   - 宿主机多租户隔离由未挂载的外层 `0700` 父目录（以及**仅限 `HostMode` 的** Windows 当前用户 `PROTECTED_DACL`，严禁对容器挂载目录施加）承担；容器挂载根（`/.sofa/tool-ipc`、`/.sofa/tool-ipc/{work,qc}`）显式 `Chmod(0o711)`（防枚举且允许非 root 穿越），`call-<32-hex>` 在容器模式下 `Mkdir` 后显式 `Chmod(0o777)` 抵消 `umask 0022`（`HostMode` 保持 `0700`）；`GenerateGoToolWrapper` 写盘显式 `Chmod(0o644)` 兼容 Linux Rootless Podman subuid 读取；
+   - 每次调用生成 `128-bit` `crypto/rand` 子目录 `call-<32-hex>` 并注入 `SOFA_TOOL_RESULT_PATH`，返回前无条件 `defer` 抹除；每轮 Work/QC 前执行 `ScrubToolIPCDir`（对非符号链接子目录递归 `Chmod(0o700)` 后清扫并 Fail-Closed 校验返回错误）。
+2. **`os.OpenRoot` 内核囚禁、`O_NOFOLLOW | O_NONBLOCK`、`uint64(Nlink) != 1` 与零签名破坏 `4 MiB + 1` 有界捕获**：
+   - 宿主机读取全程走 Go 1.27 `os.OpenRoot` + `Lstat` 预检 + Unix `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `f.Stat()` 常规文件与 `uint64(st.Nlink) != 1` 跨架构硬链接校验 + `Readdirnames` 严检（防 `chmod 0100` 绕过）+ `4 MiB` `io.LimitReader`；
+   - `PodmanEngine`/`HostEngine`/`OneShotContainerRunner` 标准流统一改用 `4 MiB + 1` `cappedBuffer` + `WaitDelay = 2s`（零修改 `ContainerExecFunc` / `ToolExecFactory` 签名即可精准检测 `len(stdout) > 4 MiB` 截断）；同步更新 `trap "probe"` 的 `probeToolOutputViolationMarkers` 保持 `ErrProbeOutput` 分类。
+3. **双层脱敏、`internal/redact` `ScrubStreamChunk`、`ctx` 流透传与 Work/QC 双阶段观测**：
+   - 拦截用户 `Env`/`EnvRefs` 中一切 `(?i)^SOFA_TOOL_` 键（`action "tool"` 复用既有 `req.EnvVars` 的 `SOFA_*` 拦截且不碰 `req.EnvRefs`），`SanitizeHostBaseEnv` 剥离父进程 `(?i)^SOFA_TOOL_`；报错先 `redactSecrets`（保 `"[REDACTED]"` 兼容）再叠 `Redactor.Scrub`，全路径严禁泄露宿主机 `hostRootDir`；
+   - 切片 `134` 在 `internal/redact.Redactor` 内聚 `ScrubStreamChunk`（`8 KiB` 滑窗、原始字节切分防负索引 Panic、UTF-8 最多 `3` 字节有界回退防 `0x80` 死循环、跨界慢路径沿 `patterns` 贪心步进），经 `ctx` 透传 `StreamingEngine.ExecStream`（零破坏 `withHostDeviceEnv` GPU 租约隔离），`redactingLineStreamer` 执行单次 `Write(p)` 批内多行合并 + `2 MiB`/`2048` 事件双熔断 + 完整行带尾 `\n`（对齐前端 `logStream.ts` `DELTA_KINDS`），并同步补齐 `RunQCPhase` 的 `OnEvent` 绑定使 Work 与 QC 双阶段对称流式直推 `nodeLogPipeline`。
 
 | 切片编号 | 蓝图文档 | 核心交付范围（严格限制单切片文件数与认知负荷） | 前置依赖 |
 | :--- | :--- | :--- | :---: |
-| **`133`** | [133-tool-result-ipc-and-security-fencing.md](./133-tool-result-ipc-and-security-fencing.md) | `/.sofa/tool-ipc`（含 `work`/`qc` 分卷）挂载、`4 MiB` `cappedBuffer`、`os.OpenRoot` + `O_NOFOLLOW\|O_NONBLOCK` + `4 MiB` `LimitReader`、`(?i)^SOFA_TOOL_` 锁死、`go_tool` 原子写与 `external_tool` Fail-Closed 双模、`action "tool"`/`trap "probe"`/`WorkerRunner` 全打通及安全对抗/Podman 联调测试 | 无 |
-| **`134`** | [134-tool-stdio-live-log-streaming.md](./134-tool-stdio-live-log-streaming.md) | `StreamingEngine.ExecStream`、`redactingLineStreamer`（防跨块切碎密钥滑窗 + `16 KiB` 行上限 + `2 MiB` 洪泛预算）、`GateController.EmitToolOutput`、`EventToolShellOutput` 直推 `nodeLogPipeline` 与长耗时工具 `StallWatchdog` 保活 | `133` |
+| **`133`** | [133-tool-result-ipc-and-security-fencing.md](./133-tool-result-ipc-and-security-fencing.md) | `/.sofa/tool-ipc`（外层 `0700` + 挂载 `0711` + `call-<32-hex>` `0777` + `go_tool` `0644`，Host 专属 Windows `PROTECTED_DACL`）、`4 MiB + 1` `cappedBuffer`、`os.OpenRoot` + `O_NOFOLLOW\|O_NONBLOCK` + `uint64(Nlink) != 1` + `Readdirnames` 严检、`(?i)^SOFA_TOOL_` 锁死、双层脱敏、`trap "probe"` marker 与全拓扑打通 | 无 |
+| **`134`** | [134-tool-stdio-live-log-streaming.md](./134-tool-stdio-live-log-streaming.md) | `redact.Redactor.{MaxPatternLen,Merge,ScrubStreamChunk}`（`8 KiB` 滑窗 + UTF-8 有界回退 + 贪心慢路径）、`ctx` 透传 `StreamingEngine.ExecStream`（零破坏 `withHostDeviceEnv`）、批内合并 + `2 MiB`/`2048` 事件双熔断 + 带尾 `\n` 对齐 `logStream.ts`、Work & QC 双阶段 `EmitToolOutput` 与 `LastActivity()` 验证 | `133` |
