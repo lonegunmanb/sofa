@@ -9,7 +9,7 @@
 
 本分片完成单 Actor 形式化验证闭环：
 1. **`internal/specgen/gen_tla.go`**：从 `ActorSpecIR` 生成标准 `<Module>.tla` 与 `<Module>.cfg`，精确建模**显式 `sf_wake` 唤醒位**、**队首有序消费型 `outbox` / `network`**、**有界 `range` 函数推导**以及**联合环境集合判空的零 ABA 世代归约**。
-2. **仓库根自适应容器化 TLC 执行器（`internal/tlcrunner`）**：通过向上查找 `go.mod` 解析仓库根绝对路径，挂载 `<repoRoot>/tools/tla/tla2tools.jar` 至 `eclipse-temurin:21-jre-alpine` 的 `/opt/tla/tla2tools.jar:ro` 运行 `tlc2.TLC`（所有调用容器的 Go 测试一律置于 `//go:build formal` 下）。
+2. **仓库根自适应容器化 TLC 执行器与入库指纹增量引擎（`internal/tlcrunner`）**：通过向上查找 `go.mod` 解析仓库根绝对路径，挂载 `<repoRoot>/tools/tla/tla2tools.jar` 至 `eclipse-temurin:21-jre-alpine` 的 `/opt/tla/tla2tools.jar:ro` 运行 `tlc2.TLC`；内置确定性跨平台指纹账本 **`verification/tla/generated/proofs.lock.json`** 管理（支持 `--update-lock` 本地增量盖章入库、`--check-lock --base-ref` CI 差量防伪重验与 `--force` 全量强制重验）。
 3. **必做负向对照测试（Negative Control）**：证明漏写世代守卫或漏写 `s.WakeSelf` 的坏规格生成的 `.tla` 必定被 TLC 抓出反例并以非零退出码拦截！
 
 ---
@@ -21,10 +21,12 @@
 | Create | `internal/specgen/gen_tla.go` | `specgen` | 从 `ActorSpecIR` 生成 `<Module>.tla` 与 `<Module>.cfg` |
 | Create | `internal/specgen/gen_tla_test.go` | `specgen_test` | Tier 1 纯 Go 单测：校验 `sf_wake`、消费型 `network`、函数推导 `range`、零 ABA 归约算子与 `WF_vars` |
 | Create | `internal/tlcrunner/runner.go` | `tlcrunner` | 向上查找 `go.mod` 定位仓库根，调用 `podman`/`docker` 执行容器化 `tlc2.TLC` |
+| Create | `internal/tlcrunner/smart.go` | `tlcrunner` | `proofs.lock.json` 读写（LF 归一化 SHA-256、零时间戳排序序列化）、Actor 交互依赖图推导与 `--update-lock` / `--check-lock --base-ref` 智能增量调度 |
+| Create | `internal/tlcrunner/smart_test.go` | `tlcrunner_test` | Tier 1 纯 Go 单测（注入假 TLC 执行器）：验证 CRLF/LF 指纹一致、命中缓存 `0` 调用跳过、单 Actor 变更自动波及关联 `compose` 模型、篡改锁文件拦截 |
 | Create | `internal/specgen/formal_negative_control_test.go` | `specgen_test` | **首行 `//go:build formal`**：正例通过 + 漏世代守卫 Safety 负向对照 + 漏 `WakeSelf` Liveness 负向对照 |
 | Create | `scripts/fetch-tla2tools.ps1`、`scripts/fetch-tla2tools.sh` | 脚本 | 下载并校验固定版本 `tools/tla/tla2tools.jar` SHA-256 |
 | Create | `scripts/verify-tla.ps1`、`scripts/verify-tla.sh` | 脚本 | 一键容器化 TLC 检验入口 |
-| Modify | `cmd/sofa-spec-gen/main.go`、`.gitignore` | — | 接入 `--tla-out <prefix>`；`.gitignore` 加入 `tools/tla/*.jar` |
+| Modify | `cmd/sofa-spec-gen/main.go`、`.gitignore` | — | 接入 `--tla-out <prefix>` 与 `--verify`（`--update-lock` / `--check-lock` / `--base-ref` / `--force`）；`.gitignore` 加入 `tools/tla/*.jar`（注意：**绝不可忽略 `verification/tla/generated/proofs.lock.json`，该指纹账本必须入库 Git！**） |
 
 ---
 
@@ -77,23 +79,44 @@
      - 仅当 `rawState'.drain_phase = "IDLE" /\ ~(\E r \in nextReminders : r.name = "drain-ttl")` 时，将 `drain_epoch` 归约为 `0`。
    - 由于归零瞬间 `nextProbes` / `nextReminders` 中**不存在任何引用旧编号的报文**，数学上 **100% 零伪 ABA、零 `TypeOK` 越界、且有限图上活性 `~>` 完备可证**！
 
-### 3.5 `internal/tlcrunner/runner.go` 仓库根绝对路径解析
+### 3.5 `internal/tlcrunner/runner.go` 与 `smart.go`（仓库根定位 + 入库指纹智能增量引擎）
 
-```go
-func findRepoRoot() (string, error) // 从 os.Getwd() 逐级向上查找包含 go.mod 的目录并转为 filepath.Abs
-```
-- 统一将 `<repoRoot>/tools/tla/tla2tools.jar` 只读挂载到容器内固定路径 **`/opt/tla/tla2tools.jar:ro`**（全仓文档统一此路径！），将目标 `.tla`/`.cfg` 所在目录只读挂载到 `/work:ro`，容器内运行：
-  `java -XX:+UseParallelGC -cp /opt/tla/tla2tools.jar tlc2.TLC -deadlock -cleanup -workers auto -metadir /tmp/tlc-states -config /work/<base>.cfg /work/<base>.tla`
-  从而保证无论在仓库根目录还是在 `internal/actor/merge` 子目录执行 `go test -tags formal` 均 100% 正常工作！
+1. **仓库根绝对路径解析**：
+   ```go
+   func FindRepoRoot() (string, error) // 从 os.Getwd() 逐级向上查找包含 go.mod 的目录并转为 filepath.Abs
+   ```
+   统一将 `<repoRoot>/tools/tla/tla2tools.jar` 只读挂载到容器内固定路径 **`/opt/tla/tla2tools.jar:ro`**，在根目录或任意子包执行 `go test -tags formal` 均 100% 正常工作。
+2. **跨平台确定性模型指纹计算（防 Windows CRLF vs Linux LF 哈希不一致大坑！）**：
+   ```go
+   func ComputeModelArtifactSHA256(tlaBytes, cfgBytes []byte) string {
+       normTLA := bytes.ReplaceAll(tlaBytes, []byte("\r\n"), []byte("\n"))
+       normCFG := bytes.ReplaceAll(cfgBytes, []byte("\r\n"), []byte("\n"))
+       h := sha256.New()
+       h.Write(normTLA)
+       h.Write([]byte("\n---CFG---\n"))
+       h.Write(normCFG)
+       return hex.EncodeToString(h.Sum(nil))
+   }
+   ```
+   - `verification/tla/generated/proofs.lock.json` 结构严格遵循 [model-driven-actor-codegen-design.md](./model-driven-actor-codegen-design.md) §5.2：`models` 按模型名称典序排列，**严禁记录 `verified_at` 时间戳或耗时等易变字段**，确保重复运行无变更时 `git status` 100% 干净。
+3. **智能增量判定规则 `SelectAffectedModels`（自动锁定“变更 Actor + 关联交互协议”）**：
+   - 扫描 `contracts/actors/*.go` 构建 `Actor -> Models` 反向索引：单兵模型登记其归属 `[ActorA]`，`//sofa:compose` 联合模型登记其引用的全部 `[ActorA, ActorB, ...]`。
+   - **重生成先验检查**：先在内存（或写盘）重跑全部规格的双端生成，若 `--check-lock` 模式下发现 `.gen.go`、`.tla` 或 `.cfg` 与工作区文件存在差异，立即报错阻断（彻底封死“手改 `.gen.go` 改变线上行为却逃避形式化验证”的漏洞！）。
+   - 满足以下任一条件的模型标记为 `NEEDS_VERIFY`（其余全部打印 `SKIP (proofs.lock.json fingerprint matched)` 并 0 秒跳过容器启动）：
+     1. `--force` 为 `true`；
+     2. `proofs.lock.json` 不存在、`tla2tools_sha256` 变更、模型未记录、或当前 `ComputeModelArtifactSHA256` 与 `proofs.lock.json` 中记录的 `artifact_sha256` 不一致；
+     3. 传入了 `--base-ref <gitRef>`（如 CI 传入 `origin/main`）：通过 `git show <gitRef>:verification/tla/generated/proofs.lock.json` 读取基线账本，凡相较基线新增或 `artifact_sha256` 发生变化的模型，**以及本次 `git diff --name-only <gitRef>...HEAD` 中触碰了 `contracts/actors/<x>_spec.go` 或 `internal/actor/<x>/*.gen.go` 所属 Actor 在交互依赖图中的所有关联单兵与 `compose` 协议模型**，一律纳入 `NEEDS_VERIFY` 在 CI 上真实重跑 TLC 复核！
+   - 当 `--update-lock` 开启且所有 `NEEDS_VERIFY` 模型均以 `ExitCode == 0` 通过 TLC 后，原子更新 `proofs.lock.json` 落盘供 Git 提交入库。
 
 ---
 
 ## 4. 必测 TDD 用例与验收门禁命令
 
-1. **Tier 1 纯 Go 单测（`gen_tla_test.go`）**：
+1. **Tier 1 纯 Go 单测（`gen_tla_test.go` 与 `tlcrunner/smart_test.go`）**：
    - `TestGenTLA_ExplicitWakeSelfAndConsumingNetwork`：验证 `Stage 0` 包含 `sf_*_wake = TRUE` 前置条件，`SettleNetworkMsg` 执行 `network \ {m}`；
    - `TestGenTLA_BoundedRangeUsesFunctionComprehensionNeverQuantifiedExcept`：断言生成的 `.tla` 使用 `[k \in ... |-> IF ...]` 且不包含 `\A` 包裹 `state'`；
-   - `TestGenTLA_CanonicalizeStateGuardsOnEmptyProbesAndReminders`：验证归零条件显式包含 `~(\E p \in nextProbes ...)`。
+   - `TestGenTLA_CanonicalizeStateGuardsOnEmptyProbesAndReminders`：验证归零条件显式包含 `~(\E p \in nextProbes ...)`；
+   - **`TestSmartRunner_CRLFNormalizedFingerprintAndAffectedGraph`**（在 `internal/tlcrunner/smart_test.go`）：① 验证同一 `.tla`/`.cfg` 用 `\r\n` 与 `\n` 算出的 `artifact_sha256` 100% 相等；② 构造 `A`、`B` 单兵模型与 `ABCluster` 联合模型并写入初始 `proofs.lock.json`：当未改任何规格（仅改 `domain/` 内部）时断言调用假 TLC 次数为 `0`；当修改 `A` 的状态机规格时，断言**精确只触发 `A` 与 `ABCluster` 两次 TLC 调用，且 `B` 单兵模型被自动跳过**；当 `--check-lock` 下只改 `.tla` 未更新 `proofs.lock.json` 时立即报错拦截！
 2. **Formal 容器化 TLC 检验单测（`formal_negative_control_test.go`，`//go:build formal`）**：
    - `TestFormal_PositiveSpecPassesSafetyAndLiveness`：`ExitCode == 0`；
    - **`TestFormal_NegativeControlMissingEpochGuardCaughtByTLC`**：删掉 `rem.Epoch == ctrl.Epoch` → 断言 TLC `ExitCode != 0` 报 Invariant 违例；

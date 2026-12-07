@@ -38,7 +38,7 @@
 | Modify | `internal/actor/merge/actor.go`、`types.go` | `merge` | 保留 `Options`、`NewMergeActor` 与对外类型导出，移除手写状态机代码 |
 | Modify | `internal/actor/merge/merge_test.go`、`internal/server/server_integration_test.go` | 测试 | 更新存档测试辅助函数与第 1383 行诊断日志键名，新增 `MemHarness` 钝化与防饿死单测 |
 | Create | `internal/actor/merge/formal_tlc_test.go` | `merge_test` | `//go:build formal`：调用 `tlcrunner.RunTLC` 验证 `verification/tla/generated/Merge.tla` |
-| Generate | `verification/tla/generated/Merge.tla`、`.cfg` | TLA+ | 生成的 `MergeActor` 形式化规约与配置 |
+| Generate | `verification/tla/generated/Merge.tla`、`.cfg`、`proofs.lock.json` | TLA+ / JSON | 生成的 `MergeActor` 形式化规约、配置及首次入库提交的证明指纹账本 `proofs.lock.json` |
 
 ---
 
@@ -119,6 +119,8 @@ go test -v -race ./internal/actor/merge/... -count=1
 go test -v -tags with_tla ./internal/actor/merge/... -count=1
 go test ./... -count=1
 
-# 4. 容器化 TLC 形式化穷举验证（Safety + Live_QueuedTicketEventuallyDispatched 全绿）
+# 4. 容器化智能增量 TLC 检验并写入入库指纹账本（proofs.lock.json 必须随本切片一并 git add 提交！）
+go run ./cmd/sofa-spec-gen --verify --update-lock
+go run ./cmd/sofa-spec-gen --verify --check-lock
 go test -v -tags formal ./internal/actor/merge/... -count=1
 ```

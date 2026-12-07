@@ -39,9 +39,10 @@
    - 对未注入 `RelayPublisher` 且无 `ClientProvider` 的存量内存单测，`actorrt` 提供内置同步回环适配钩子。
 7. **`hookspurity` 五条铁律（`HP001`–`HP005`）锁死 `domain/` 纯度边界**：
    - 扫描 `internal/actor/*/domain` 包，拦截并发原语/锁（`HP001`）、外部 I/O 与 Dapr/`context`/`os`/`net`/`log`/`hash/maphash`/`runtime`/`plugin` 导入（`HP002`，放行 `wontonsched` 与 `log/slog`）、包级可变变量（`HP003`）、物理时钟与随机数（`HP004`）、以及实现了 `Domain` 业务方法的服务接收者结构体上的可变字段（`map`/`chan`/`slice`/函数/非 `*slog.Logger` 指针）与方法内接收者字段修改（`HP005`，豁免纯数据值状态结构体的 `Clone()` 方法）。
-8. **容器化官方 TLC 检验器 + 仓库根绝对路径解析 + 负向对照硬门禁**：
+8. **容器化官方 TLC 检验器 + 入库指纹账本（`proofs.lock.json`）智能增量验证 + 负向对照硬门禁**：
    - `internal/tlcrunner`（`//go:build formal`）通过向上定位 `go.mod` 解析仓库根绝对路径（兼容任意子包 `go test` 工作目录），挂载 `<repoRoot>/tools/tla/tla2tools.jar` 至无头容器 `eclipse-temurin:21-jre-alpine` `/opt/tla/tla2tools.jar:ro` 执行官方 `tlc2.TLC`；
-   - 必须包含**负向对照用例**：故意移除世代守卫生成坏 `.tla` 模型，断言 TLC 必定返回非零退出码并输出反例轨迹。
+   - **入库证明指纹账本与关联协议自动勾选**：版本库持久化提交 `verification/tla/generated/proofs.lock.json`（记录每个单兵模型及 `--compose` 联合模型经 `\r\n -> \n` 归一化后的 `.tla + .cfg` SHA-256 指纹、`tla2tools_sha256`、参与 Actor 列表及 `distinct_states`，不含易变时间戳）；执行验证时一律先重跑 `sofa-spec-gen` 阻断手改 `.gen.go` 漂移，再结合指纹比对与 Actor 交互依赖图自动算出受影响子集——**仅当某 Actor 状态机行为变化时，精准触发“该 Actor 单兵模型 + 所有包含该 Actor 的 `--compose` 交互协议模型”重跑 TLC 并更新入库指纹**，未受影响的模型与纯 `domain/` 内部算法改动 `0s` 缓存秒过（CI 额外对比 `--base-ref` 差量重验本次 PR 指纹变更的模型以防手工伪造印章）；
+   - 必须包含**负向对照用例**：故意移除世代守卫或 `WakeSelf` 生成坏 `.tla` 模型，断言 TLC 必定返回非零退出码并输出反例轨迹。
 9. **双试点真实生产替换（M1 `MergeActor` + M2a `ProcessRegistryActor`）**：
    - **M1（`MergeActor`）**：按确定性 `ClaimKey`（而非可能为空的 `LeaseID`）追踪排队与在途租约释放，所有放弃当前队首但队列非空的分支强制触发 `s.WakeSelf` 杜绝后续票据饿死，保留指针签名与 `OnWorkerDead` 精确方法名；
    - **M2a（`ProcessRegistryActor`）**：零改动封装 `wontonsched`，`RegistryCtrl` 显式维护每机动态上限 `WorkerMaxSlots`（杜绝并发锁死为 `1`），严格拒绝未过保留期的 `DEAD` 进程重注册复活，并兼容旧同步 `Prober` 锁外 Ping 后携 `ProbeNonce` 同步回调 `ReportProbeResults`。
@@ -60,10 +61,10 @@
 | **`123`** | [123-actorspec-markers-and-actorrt-envelope.md](./123-actorspec-markers-and-actorrt-envelope.md) | `internal/actorspec` + `internal/actorrt` + `daprhost` 冷键 `Flush` 修复：规格标记/原语、`PersistedEnvelope` 单次 `SaveAtomic`（失败强制 `Flush`）、可配 `AckOutbox`/`TransformOutgoing`、`MemHarness` 与 `with_tla` 轨迹器 | 无 |
 | **`124`** | [124-specgen-ast-parser-and-validator.md](./124-specgen-ast-parser-and-validator.md) | `internal/specgen`（前端）+ `cmd/sofa-spec-gen --check`：解析 `tla` Tag/`//tla:bound`、`//sofa:rpc`、有界 `range`、`switch` 穷尽性与 `[SPEC001]`–`[SPEC007]` 校验 | `123` |
 | **`125`** | [125-specgen-idiomatic-go-codegen.md](./125-specgen-idiomatic-go-codegen.md) | `internal/specgen`（Go 后端）：生成指针签名 `*_actor.gen.go`（含 `nextCtrl` 容器链式累积、`SortedKeys` 遍历、`BranchRequire` 防火墙与单栈帧 `SingleFlight` 切点） | `124` |
-| **`126`** | [126-specgen-tla-codegen-and-tlc-runner.md](./126-specgen-tla-codegen-and-tlc-runner.md) | `internal/specgen`（TLA+ 单模型后端）+ `internal/tlcrunner` + `scripts/verify-tla.*`：显式 `sf_wake`、消费型队首 Outbox、环境判空零 ABA 世代归约、函数推导 `range`、容器化 TLC 与负向对照门禁 | `124` |
-| **`127`** | [127-merge-actor-spec-and-migration.md](./127-merge-actor-spec-and-migration.md) | **M1 试点落地**：`contracts/actors/merge_spec.go`（`ClaimKey` 追踪 + 防饿死 `WakeSelf`）+ `internal/actor/merge/domain` + 生成替换 `internal/actor/merge` + `Merge.tla` 全绿闭环 | `122`, `125`, `126` |
-| **`128`** | [128-process-registry-spec-and-migration.md](./128-process-registry-spec-and-migration.md) | **M2a 试点落地**：`contracts/actors/registry_spec.go`（动态 `WorkerMaxSlots` + `DEAD` 禁重注册 + `OnReportSuspect`）+ `registry/domain` + 生成替换与安全/活性验证闭环 | `122`, `125`, `126` |
-| **`129`** | [129-specgen-compose-merge-registry-cluster.md](./129-specgen-compose-merge-registry-cluster.md) | **M2b 跨组件联调收官**：`internal/specgen/gen_compose.go`（双步在途 RPC 通道 + 消费型 Outbox 路由）+ `MergeRegistryCluster.tla` 联合验证与全路径 CI 门禁 | `127`, `128` |
+| **`126`** | [126-specgen-tla-codegen-and-tlc-runner.md](./126-specgen-tla-codegen-and-tlc-runner.md) | `internal/specgen`（TLA+ 单模型后端）+ `internal/tlcrunner`（含 `proofs.lock.json` 指纹增量引擎）+ `scripts/verify-tla.*`：显式 `sf_wake`、消费型队首 Outbox、零 ABA 归约、容器化智能增量 TLC 与负向对照门禁 | `124` |
+| **`127`** | [127-merge-actor-spec-and-migration.md](./127-merge-actor-spec-and-migration.md) | **M1 试点落地**：`contracts/actors/merge_spec.go`（`ClaimKey` 追踪 + 防饿死 `WakeSelf`）+ `internal/actor/merge/domain` + 生成替换 `internal/actor/merge` + `Merge.tla` 验证及入库指纹锁闭环 | `122`, `125`, `126` |
+| **`128`** | [128-process-registry-spec-and-migration.md](./128-process-registry-spec-and-migration.md) | **M2a 试点落地**：`contracts/actors/registry_spec.go`（动态 `WorkerMaxSlots` + `DEAD` 禁重注册 + `OnReportSuspect`）+ `registry/domain` + 生成替换、安全/活性验证及入库指纹锁更新 | `122`, `125`, `126` |
+| **`129`** | [129-specgen-compose-merge-registry-cluster.md](./129-specgen-compose-merge-registry-cluster.md) | **M2b 跨组件联调收官**：`internal/specgen/gen_compose.go`（双步在途 RPC 通道 + 消费型 Outbox）+ `MergeRegistryCluster.tla` 联合验证、Actor 交互图自动增量触发与 `--base-ref` CI 差量门禁 | `127`, `128` |
 
 ---
 

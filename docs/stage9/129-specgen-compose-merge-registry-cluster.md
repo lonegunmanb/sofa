@@ -25,10 +25,10 @@
 | Create | `internal/specgen/gen_compose.go` | `specgen` | 联合 TLA+ 编译器：角色前缀状态隔离、双步在途 `rpc_chan`（含瞬时传输失败分支）与消费型 `network` 路由 |
 | Create | `internal/specgen/gen_compose_test.go` | `specgen_test` | Tier 1 纯 Go 单测（校验生成的 `MergeRegistryCluster.tla`/`.cfg` 结构） |
 | Create | `internal/specgen/formal_compose_test.go` | `specgen_test` | `//go:build formal`：运行容器化 TLC 验证 `MergeRegistryCluster.tla` + 故意漏调 `ReleaseClaim` 的跨组件租约泄漏负向对照测试 |
-| Modify | `cmd/sofa-spec-gen/main.go` | `main` | 接入 `--compose <compose_spec.go> --tla-out <prefix>` |
-| Generate | `verification/tla/generated/MergeRegistryCluster.tla`、`.cfg` | TLA+ | 生成的跨组件双人联调模型与配置 |
-| Modify | `scripts/verify-tla.ps1`、`scripts/verify-tla.sh` | 脚本 | 汇总一键重生成漂移检查 + `hookspurity` + 三模型（`Merge`、`ProcessRegistry`、`MergeRegistryCluster`）全量容器化检验 |
-| Create | `.github/workflows/formal-actor-specs.yml` | YAML | 全路径覆盖的 GitHub Actions 门禁工作流 |
+| Modify | `cmd/sofa-spec-gen/main.go`、`internal/tlcrunner/smart.go` | `main` / `tlcrunner` | 接入 `--compose` 并将 `//sofa:compose` 声明的参与 Actor 边注入 `SelectAffectedModels` 交互依赖图 |
+| Generate | `verification/tla/generated/MergeRegistryCluster.tla`、`.cfg`、`proofs.lock.json` | TLA+ / JSON | 生成的跨组件联调模型与包含全部三模型（`Merge`、`ProcessRegistry`、`MergeRegistryCluster`）入库指纹的 `proofs.lock.json` |
+| Modify | `scripts/verify-tla.ps1`、`scripts/verify-tla.sh` | 脚本 | 默认运行智能增量 `go run ./cmd/sofa-spec-gen --verify --update-lock`（仅重跑变更 Actor 及关联交互协议），支持 `--ci --base-ref <ref>` 与 `--force` |
+| Create | `.github/workflows/formal-actor-specs.yml` | YAML | 全路径覆盖 + `fetch-depth: 0` + `--check-lock --base-ref` 差量重验的 GitHub Actions 智能门禁工作流 |
 
 ---
 
@@ -92,9 +92,9 @@ func ComposeMergeAndRegistry(
    - **`ClusterLive_NoLeakedClaimWhenIdle`（Liveness，配 `WF_vars`）**：
      一旦不再有新任务注入且在途任务结束或取消，最终必然达到 `state_merge.in_flight = "none" /\ state_merge.pending_releases = {} /\ (\A c \in Claims : state_registry.claim_worker[c] = "none") /\ state_registry.drain_phase = "IDLE"`（证明在任意抢槽取消、派发回滚、网络闪断与机器死机风暴交错下，绝无一丁点槽位或排空锁永久泄漏！）。
 
-### 3.3 无盲区 GitHub Actions 工作流（`.github/workflows/formal-actor-specs.yml`）
+### 3.3 无盲区智能差量 GitHub Actions 工作流（`.github/workflows/formal-actor-specs.yml`）
 
-`on.push.paths` 与 `on.pull_request.paths` **必须同时监听规格、编译器、运行时底座与两个业务 Actor 目录**（堵死手改 `.gen.go` 或往 `domain/` 塞脏代码却不触发 CI 的盲区！）：
+1. **`on.push.paths` 与 `on.pull_request.paths` 全覆盖**（堵死手改 `.gen.go`、篡改 `proofs.lock.json` 或往 `domain/` 塞脏代码却不触发 CI 的盲区）：
 ```yaml
 paths:
   - 'contracts/actors/**'
@@ -112,6 +112,14 @@ paths:
   - 'scripts/verify-tla.*'
   - '.github/workflows/formal-actor-specs.yml'
 ```
+2. **智能差量复核流水线（防踩坑：`actions/checkout@v4` 必须配置 `fetch-depth: 0`！）**：
+   - **重要防坑提示**：GitHub Actions 默认 `fetch-depth: 1` 浅克隆找不到基线分支引用，因此 Checkout 步骤**必须写 `fetch-depth: 0`**！
+   - 步骤顺序：
+     1. `go run ./cmd/hookspurity ./internal/actor/...`（毫秒级领域纯度检查）；
+     2. `./scripts/fetch-tla2tools.sh`；
+     3. `go run ./cmd/sofa-spec-gen --verify --check-lock --base-ref origin/${{ github.base_ref || 'main' }}`：
+        - 第一阶段（0.5s）：内存重跑全部代码与 `.tla` 生成，校验 `.gen.go` 无手改漂移且当前 `.tla`/`.cfg` 的 LF 归一化 SHA-256 与提交入库的 `verification/tla/generated/proofs.lock.json` 100% 一致（若开发者改了 Actor 规格却未更新提交 `proofs.lock.json`，0.5 秒直接报错拦截）；
+        - 第二阶段（智能差量 TLC）：对比基线分支 `proofs.lock.json` 与 `git diff` 涉及的 Actor，沿 `//sofa:compose` 交互依赖图展开——若 PR 仅改了 `domain/` 内部纯逻辑则 **0 秒跳过 TLC**；若改了 `MergeActor` 状态机，则 **仅对 `Merge` 与 `MergeRegistryCluster` 运行 TLC 复核**，自动跳过未受波及的 `ProcessRegistry` 单兵模型！
 
 ---
 
@@ -135,7 +143,9 @@ go vet ./...
 go test ./... -count=1
 go test -tags with_tla ./internal/actor/merge/... ./internal/actor/registry/... -count=1
 
-# 5. 容器化官方 TLC 三模型全量穷举验证（含跨组件租约泄漏负向对照测试）
+# 5. 容器化官方 TLC 智能增量验证与全量校验（确保 proofs.lock.json 三模型指纹完整入库且二次运行 0s 全部命中缓存！）
 powershell -ExecutionPolicy Bypass -File ./scripts/verify-tla.ps1
+go run ./cmd/sofa-spec-gen --verify --check-lock
+git diff --exit-code verification/tla/generated/proofs.lock.json
 go test -v -tags formal ./internal/specgen/... ./internal/actor/merge/... ./internal/actor/registry/... -count=1
 ```

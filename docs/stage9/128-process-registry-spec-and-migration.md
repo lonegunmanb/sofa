@@ -36,7 +36,7 @@
 | Modify | `internal/actor/registry/actor.go`、`scheduler.go`、`types.go` | `registry` | 保留对外 `Options`、`NewProcessRegistryActor` 与类型导出，移除手写状态机代码 |
 | Modify | `internal/actor/registry/registry_test.go` | `registry_test` | 更新 3 处存档夹具，新增 `BranchRequire` 超卖防火墙与 `MemHarness` 钝化测试 |
 | Create | `internal/actor/registry/formal_tlc_test.go` | `registry_test` | `//go:build formal`：运行容器化 TLC 验证 `ProcessRegistry.tla`（Safety + `Live_DrainEventuallyClears`） |
-| Generate | `verification/tla/generated/ProcessRegistry.tla`、`.cfg` | TLA+ | 生成的多机器池形式化模型与配置 |
+| Generate | `verification/tla/generated/ProcessRegistry.tla`、`.cfg`、`proofs.lock.json` | TLA+ / JSON | 生成的多机器池形式化模型、配置，以及追加 `ProcessRegistry` 指纹并入库提交的 `proofs.lock.json` |
 
 ---
 
@@ -148,6 +148,8 @@ go test -v -race ./internal/actor/registry/... -count=1
 go test -v -tags with_tla ./internal/actor/registry/... -count=1
 go test ./... -count=1
 
-# 4. 容器化 TLC 检验（Safety + Live_DrainEventuallyClears 活性全绿）
+# 4. 容器化智能增量 TLC 检验（此时 Merge 指纹命中缓存自动 0s 跳过，仅跑 ProcessRegistry 并更新入库 proofs.lock.json！）
+go run ./cmd/sofa-spec-gen --verify --update-lock
+go run ./cmd/sofa-spec-gen --verify --check-lock
 go test -v -tags formal ./internal/actor/registry/... -count=1
 ```

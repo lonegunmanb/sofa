@@ -40,14 +40,14 @@
 | `internal/specgen/validate.go` | `specgen` | `124` | `[SPEC001]`–`[SPEC007]` 静态校验（有界 `range`、`switch` 穷尽性、切点快照安全、禁自回调、禁业务守卫引用模型小常数） |
 | `internal/specgen/gen_go.go` | `specgen` | `125` | 生成 `domain_iface.gen.go` 与指针签名 `*_actor.gen.go`（`nextCtrl` 链式容器更新、`SortedKeys` 遍历、单栈帧 `SingleFlight`） |
 | `internal/specgen/gen_tla.go` | `specgen` | `126` | 生成单 Actor `*.tla`/`.cfg`（显式 `sf_wake`、队首消费型 `outbox`、环境集合判空零 ABA 世代归约、函数推导 `range`、`WF_vars`） |
-| `internal/tlcrunner/runner.go` | `tlcrunner` | `126` | 向上查找 `go.mod` 定位仓库根路径，挂载 `/opt/tla/tla2tools.jar` 运行 `eclipse-temurin:21-jre-alpine` 官方 `tlc2.TLC` |
-| `scripts/fetch-tla2tools.*` + `scripts/verify-tla.*` | 脚本 | `126` | `tla2tools.jar` 拉取校验与本地/CI 一键容器化模型检验脚本 |
+| `internal/tlcrunner/runner.go`、`smart.go` | `tlcrunner` | `126`, `129` | 向上查找 `go.mod` 定位仓库根路径，管理 `proofs.lock.json` 内容指纹与 Actor 交互影响图智能增量 TLC 执行 |
+| `scripts/fetch-tla2tools.*` + `scripts/verify-tla.*` | 脚本 | `126`, `129` | `tla2tools.jar` 拉取校验与本地（`--update-lock`）/ CI（`--check-lock --base-ref`）智能增量模型检验入口 |
 | `contracts/actors/merge_spec.go` | `actors` | `127` | M1：`MergeActor` 时序规格（按 `ClaimKey` 追踪释放、全回退分支 `WakeSelf` 防饿死） |
 | `internal/actor/merge/domain/*.go` + `*.gen.go` + `effects.go` | `domain` / `merge` | `127` | M1：纯合并领域逻辑 + 生成 `MergeActor` + 薄外部适配器（`TransformOutgoing` 刷同世代 SHA） |
 | `contracts/actors/registry_spec.go` | `actors` | `128` | M2a：`ProcessRegistryActor` 多机规格（`WorkerMaxSlots`、`DEAD` 禁重注册、`OnReportSuspect`、排空活性） |
 | `internal/actor/registry/domain/*.go` + `*.gen.go` + `effects.go` | `domain` / `registry` | `128` | M2a：零改动封装 `wontonsched` + 生成 `ProcessRegistryActor` + 同步/异步探测适配器 |
 | `internal/specgen/gen_compose.go` + `contracts/actors/merge_registry_compose.go` | `specgen` / `actors` | `129` | M2b：双步在途 RPC 通道 + 消费型 Outbox 跨组件联合编译与 `MergeRegistryCluster.tla` 验证 |
-| `verification/tla/generated/*` | TLA+ | `127`–`129` | 生成的 `Merge.tla`/`.cfg`、`ProcessRegistry.tla`/`.cfg` 与 `MergeRegistryCluster.tla`/`.cfg` |
+| `verification/tla/generated/*`（含 `proofs.lock.json`） | TLA+ / JSON | `127`–`129` | 生成并提交入库的 `Merge.tla`/`.cfg`、`ProcessRegistry.tla`/`.cfg`、`MergeRegistryCluster.tla`/`.cfg` 及确定性证明指纹账本 `proofs.lock.json` |
 
 ---
 
@@ -174,11 +174,47 @@ type PersistedEnvelope[TCtrl any, TDom any] struct {
 
 ---
 
-## 5. 容器化 TLC 检验、零 ABA 世代归约与 `--compose` 双组件联调
+## 5. 容器化 TLC 检验、入库指纹智能增量引擎、零 ABA 归约与 `--compose` 联调
 
 1. **仓库根路径自动定位与容器隔离**：`internal/tlcrunner`（`//go:build formal`）从工作目录向上查找 `go.mod` 解析仓库根绝对路径，统一将 `<repoRoot>/tools/tla/tla2tools.jar` 只读挂载至容器 `eclipse-temurin:21-jre-alpine` 的 **`/opt/tla/tla2tools.jar`**，兼容从根目录或任意子包运行 `go test -tags formal`。
-2. **TLA+ 端联合环境集合判空的零 ABA 世代归约**：
+2. **入库证明指纹账本（`verification/tla/generated/proofs.lock.json`）与关联协议智能增量触发**：
+   - **确定性跨平台指纹（必须入库 Git）**：每个模型（单兵或 `--compose` 联合协议）的指纹定义为 `sha256(normalizeLF(Model.tla) + "\n---CFG---\n" + normalizeLF(Model.cfg))`（强制将 `\r\n` 归一化为 `\n` 后哈希，彻底消除 Windows `core.autocrlf` 与 Linux CI 的换行符哈希差异；账本中严禁写入当前壁钟时间戳以保持 100% 幂等无噪声 diff）：
+     ```json
+     {
+       "schema_version": 1,
+       "tla2tools_sha256": "<pinned-jar-sha256>",
+       "models": {
+         "Merge": {
+           "kind": "single",
+           "actors": ["MergeActor"],
+           "source_specs": ["contracts/actors/merge_spec.go"],
+           "tla_file": "verification/tla/generated/Merge.tla",
+           "cfg_file": "verification/tla/generated/Merge.cfg",
+           "artifact_sha256": "<hex>",
+           "distinct_states": 14820
+         },
+         "MergeRegistryCluster": {
+           "kind": "compose",
+           "actors": ["MergeActor", "ProcessRegistryActor"],
+           "source_specs": [
+             "contracts/actors/merge_registry_compose.go",
+             "contracts/actors/merge_spec.go",
+             "contracts/actors/registry_spec.go"
+           ],
+           "tla_file": "verification/tla/generated/MergeRegistryCluster.tla",
+           "cfg_file": "verification/tla/generated/MergeRegistryCluster.cfg",
+           "artifact_sha256": "<hex>",
+           "distinct_states": 89310
+         }
+       }
+     }
+     ```
+   - **三步自动增量判定流水线**：
+     1. **0.5 秒全量重生成与防绕过漂移门禁**：无论改了什么文件，验证入口第一步永远先调用 `sofa-spec-gen` 重生成所有 `.gen.go` 与 `.tla`/`.cfg` 并校验 `.gen.go` 零手改漂移；若开发者仅调整了 `domain/` 内部纯算法（如 `wontonsched` 打分权重），状态机契约未变，生成的 `.tla`/`.cfg` 指纹与 `proofs.lock.json` 完全一致，**0 秒跳过全部 TLC 容器调用**；
+     2. **Actor 交互依赖图自动传染（谁变了 → 验自己 + 所有交互协议）**：当某 Actor $A$（如 `MergeActor`）的规格发生行为变更，重生成后不仅 $A$ 自身的单兵模型（`Merge.tla`）指纹改变，所有在 `//sofa:compose` 中引用了 $A$ 的联合交互协议模型（如 `MergeRegistryCluster.tla`）也会因重生成与依赖图传播被自动标记为 `NEEDS_VERIFY`，而无关 Actor（如 `ProcessRegistry.tla` 单兵模型）指纹不变，自动 `CACHED (SKIP)`；
+     3. **本地 `--update-lock` 与 CI `--check-lock --base-ref` 双模防伪**：本地开发跑通受影响子集后自动更新 `proofs.lock.json` 并随代码提交；CI 首先在 0.5 秒内校验工作区生成的 `.tla`/`.cfg` 指纹与入库 `proofs.lock.json` 100% 吻合（漏跑本地验证直接秒挂），随后读取 `--base-ref origin/main` 的历史 `proofs.lock.json`（及 Git 变更的 Actor 集合）展开交互依赖图，**仅对本次 PR 中行为真发生变化的模型子集在 CI 容器中真实重跑一次 TLC**，既杜绝手工伪造指纹，又避免全量空跑。
+3. **TLA+ 端联合环境集合判空的零 ABA 世代归约**：
    - 生产 Go 代码中 `ProbeNonce`、`LatestEpoch`、`DrainEpoch` 等 `uint64` 字段只增不减；
    - 在 `gen_tla.go` 生成的 `.tla` 中，探测信道 `probes` 与消息信道 `network` 在消费时移除对应报文，限定单 Worker 在途未消费探测上界 `MaxInFlightProbes = 1`、`MaxNonce = 3`；**仅当 `state.worker_status[w] \in {"NONE", "HEALTHY"} /\ ~(\E p \in probes : p.worker = w)` 时**，TLA+ 将 `probe_nonce[w]` 归约为 `0`（同理仅当 `drain_phase = "IDLE" /\ ~(\E r \in reminders : r.name = "drain-ttl")` 时将 `drain_epoch` 归约为 `0`），100% 杜绝伪 ABA 与 `TypeOK` 溢出。
-3. **`--compose` 真实在途通道联合建模**：
+4. **`--compose` 真实在途通道联合建模**：
    - `cmd/sofa-spec-gen --compose` 将跨组件 `Effects` RPC 建模为两步请求/响应在途通道（而非单步原子 `/\` 合取），真实保留“调度中心刚批出租约、响应回传途中机器瞬间 `DEAD`”以及“锁外 `ReleaseClaim` 瞬时失败落入 `PendingReleases` 重试”的完整并发交错，配合队首有序消费型 `outbox -> network -> AckOutbox` 闭环验证跨组件全局安全性与无泄漏活性。
