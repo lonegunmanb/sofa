@@ -1,0 +1,161 @@
+// Package actorspec is the zero-dependency compile-time marker package that
+// spec sources under contracts/actors import. Nothing here has runtime
+// behaviour: cmd/sofa-spec-gen reads these declarations from the Go AST/types
+// and emits production Go plus TLA+. Production binaries must never import this
+// package.
+package actorspec
+
+import (
+	"cmp"
+	"slices"
+	"time"
+)
+
+// Domain marks a lock-held, synchronous, pure in-memory computation interface.
+// Implementations live under internal/actor/<name>/domain and MUST pass
+// hookspurity.
+type Domain interface{ IsActorDomain() }
+
+// Effects marks an external, slow I/O interface executed after the in-process
+// turn lock is released:
+//  1. if ctrl/domain/outbox are dirty, the generator inserts SaveAtomic before
+//     releasing the lock;
+//  2. the in-process lock is released and the Effects method runs in the current
+//     stack frame;
+//  3. the lock is reacquired and LoadEnvelope refreshes the latest state.
+type Effects interface{ IsActorEffects() }
+
+// Ctx is the spec-side receiver that the generator rewrites into the Actor
+// method's guard/branch/cut-point scaffolding.
+type Ctx struct{}
+
+// Require declares an action-level precondition.
+func (c *Ctx) Require(cond bool) {}
+
+// BranchRequire declares a per-branch precondition.
+func (c *Ctx) BranchRequire(cond bool) {}
+
+// SingleFlight declares a re-entrancy-tolerant orchestration action.
+func (c *Ctx) SingleFlight() {}
+
+// Emit declares an outward event boundary crossing.
+func (c *Ctx) Emit(boundary, targetActor, targetID, targetMethod string, kv ...any) {}
+
+// WakeSelf declares a post-unlock self wake.
+func (c *Ctx) WakeSelf(targetMethod, reason string) {}
+
+// ScheduleReminder declares a durable reminder registration.
+func (c *Ctx) ScheduleReminder(name string, ttl time.Duration, bind ...any) {}
+
+// CancelReminder declares a durable reminder cancellation.
+func (c *Ctx) CancelReminder(name string) {}
+
+// Eval marks a call to a Domain interface method whose result is a finite
+// outcome enum. The generator requires an exhaustive switch over TOut.
+func Eval[TOut comparable](call TOut) TOut { return call }
+
+// PinID pins an immutable business key (ticketID, claimKey, ...) across an
+// Effects cut point, distinguishing it from a mutable state snapshot.
+func PinID[T comparable](id T) T { return id }
+
+// SetHas reports whether the ordered set contains item.
+func SetHas[T cmp.Ordered](set []T, item T) bool { return slices.Contains(set, item) }
+
+// SetLen reports the ordered set cardinality.
+func SetLen[T cmp.Ordered](set []T) int { return len(set) }
+
+// SetAdd inserts item keeping the slice sorted and deduplicated.
+func SetAdd[T cmp.Ordered](set *[]T, item T) {
+	if set == nil || slices.Contains(*set, item) {
+		return
+	}
+	*set = append(*set, item)
+	slices.Sort(*set)
+}
+
+// SetDel removes item keeping the slice sorted.
+func SetDel[T cmp.Ordered](set *[]T, item T) {
+	if set == nil {
+		return
+	}
+	kept := make([]T, 0, len(*set))
+	for _, existing := range *set {
+		if existing != item {
+			kept = append(kept, existing)
+		}
+	}
+	*set = kept
+}
+
+// SeqLen reports the sequence length.
+func SeqLen[T comparable](seq []T) int { return len(seq) }
+
+// SeqHas reports whether the sequence contains item.
+func SeqHas[T comparable](seq []T, item T) bool { return slices.Contains(seq, item) }
+
+// SeqHead returns the first element or the zero value for an empty sequence.
+func SeqHead[T comparable](seq []T) T {
+	var zero T
+	if len(seq) == 0 {
+		return zero
+	}
+	return seq[0]
+}
+
+// SeqTail returns everything after the head.
+func SeqTail[T comparable](seq []T) []T {
+	if len(seq) <= 1 {
+		return nil
+	}
+	return seq[1:]
+}
+
+// SeqAppend appends item to the tail.
+func SeqAppend[T comparable](seq []T, item T) []T {
+	return append(slices.Clone(seq), item)
+}
+
+// SeqPrepend inserts item at the head.
+func SeqPrepend[T comparable](item T, seq []T) []T {
+	out := make([]T, 0, len(seq)+1)
+	out = append(out, item)
+	return append(out, seq...)
+}
+
+// SeqRemove drops the first occurrence of item.
+func SeqRemove[T comparable](seq []T, item T) []T {
+	out := make([]T, 0, len(seq))
+	removed := false
+	for _, existing := range seq {
+		if !removed && existing == item {
+			removed = true
+			continue
+		}
+		out = append(out, existing)
+	}
+	return out
+}
+
+// MapGet returns the value for key, or the value zero value when absent.
+func MapGet[K cmp.Ordered, V any](m map[K]V, key K) V {
+	var zero V
+	if m == nil {
+		return zero
+	}
+	if value, ok := m[key]; ok {
+		return value
+	}
+	return zero
+}
+
+// MapSet declares an in-place finite-domain map write. It is a compile-time
+// marker only: the generator rewrites it into the copy-returning
+// actorrt.MapSet so successive writes in one branch chain on nextCtrl instead
+// of clobbering each other.
+func MapSet[K cmp.Ordered, V any](m *map[K]V, key K, val V) {}
+
+// Implies is the TLA+ `=>` operator used by Inv_* and Live_* predicates.
+func Implies(lhs, rhs bool) bool { return !lhs || rhs }
+
+// OutboxEmpty marks the empty-outbox invariant hook read by the generator.
+func OutboxEmpty() bool { return true }

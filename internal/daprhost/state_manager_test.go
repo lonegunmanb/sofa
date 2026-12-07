@@ -271,3 +271,56 @@ func TestActorStateManagerNoErrorAfterSave(t *testing.T) {
 	assert.Equal(t, 0, stub.getCount(), "Get after Save must serve the saved value from cache")
 	assert.Equal(t, map[string]int{"n": 7}, got)
 }
+
+// TestCachedStateManager_ColdOpAddSaveFailureFlushDoesNotWedgeGet reproduces the latent cold-key
+// flush defect: a never-fetched key staged with Set becomes opAdd with no raw bytes. If Flush
+// coerces it to opNone instead of dropping it, Contains reports the key as present forever and Get
+// fails with "state is not loaded".
+func TestCachedStateManager_ColdOpAddSaveFailureFlushDoesNotWedgeGet(t *testing.T) {
+	stub := newCountingClient(nil)
+	stub.failSave = true
+	sm := newTestStateManager(t, stub)
+	ctx := context.Background()
+
+	require.NoError(t, sm.Set(ctx, "fresh", map[string]string{"a": "b"}))
+	require.Error(t, sm.Save(ctx), "the injected save failure must surface")
+
+	sm.Flush(ctx)
+
+	present, err := sm.Contains(ctx, "fresh")
+	require.NoError(t, err)
+	require.False(t, present, "a flushed cold key must not masquerade as present")
+
+	var dst map[string]string
+	err = sm.Get(ctx, "fresh", &dst)
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "state is not loaded",
+		"the flushed key must fall back to a real remote read instead of a poisoned cache entry")
+}
+
+// TestCachedStateManager_ColdOpAddFlushRefetchesExistingRemoteValue proves a flushed cold key is
+// neither cached as empty nor recorded as absent: a pre-existing remote value must be fetched again
+// and returned, discarding the failed staged write.
+func TestCachedStateManager_ColdOpAddFlushRefetchesExistingRemoteValue(t *testing.T) {
+	remote, err := json.Marshal(map[string]string{"a": "remote"})
+	require.NoError(t, err)
+	stub := newCountingClient(map[string][]byte{"fresh": remote})
+	stub.setFailSave(true)
+	sm := newTestStateManager(t, stub)
+	ctx := context.Background()
+
+	require.NoError(t, sm.Set(ctx, "fresh", map[string]string{"a": "staged"}))
+	require.Error(t, sm.Save(ctx), "the injected save failure must surface")
+	sm.Flush(ctx)
+
+	before := stub.getCount()
+	present, err := sm.Contains(ctx, "fresh")
+	require.NoError(t, err)
+	require.True(t, present, "the key exists remotely, so a flushed cold key must not be marked absent")
+	require.Greater(t, stub.getCount(), before, "Contains must refetch remote state after Flush")
+
+	var got map[string]string
+	require.NoError(t, sm.Get(ctx, "fresh", &got))
+	assert.Equal(t, map[string]string{"a": "remote"}, got,
+		"the failed staged write must be discarded in favour of the durable remote value")
+}
