@@ -1,8 +1,10 @@
-# 阶段九（Stage 9）开发总纲：模型驱动 Actor 双端代码生成、纯度门禁与形式化联调验证
+# 阶段九（Stage 9）开发总纲：模型驱动 Actor 双端代码生成（Track A）与 `codex` / `claude` 外部 Harness 插件扩展（Track B）
 
 > **面向下游开发与 QC Agent 的强制阅读说明（NON-NEGOTIABLE）**：
-> - 阶段九为 `sofa` 控制面 Dapr Actor 引入 **基于受限原生 Go 语法的双端同构编译体系（Model-Driven Dual Codegen）**、**领域逻辑静态纯度检查器（`hookspurity`）** 与 **容器化官方 TLC 形式化穷举验证门禁**，细粒度拆解为 **8 个单一职责、递进可测的微切片（`122`–`129`）**。
-> - 在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写任何生产/测试代码之前，下游 Agent **必须逐字通读**本总纲、[model-driven-actor-codegen-design.md](./model-driven-actor-codegen-design.md) 以及对应编号的分片蓝图，**严禁自由发挥、跳步合并切片或自创目录/接口签名**。
+> - 阶段九由两条完全正交、互不阻塞的交付轨道组成：
+>   - **Track A（`122`–`129`，共 8 个切片）**：为 `sofa` 控制面 Dapr Actor 引入 **基于受限原生 Go 语法的双端同构编译体系（Model-Driven Dual Codegen）**、**领域逻辑静态纯度检查器（`hookspurity`）** 与 **容器化官方 TLC 形式化穷举验证门禁**；
+>   - **Track B（`130`–`132`，共 3 个切片，零 `122`–`129` 依赖）**：在零修改 `harness.proto` 与主仓 `internal/` 控制面代码的前提下，同仓隔离孵化 **`sofa-harness-codex`**（Go + `codex app-server`）与 **`sofa-harness-claude`**（Python + `claude-agent-sdk`）两款外部 AgentHarness 插件，完整支持正交 `model_provider`（API Key / Bearer Token + 自定义 Endpoint / Headers）以及**严格仅限 `sandbox.runtime = "host"` 的本机已登录凭据复用**。
+> - 在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写任何生产/测试代码之前，下游 Agent **必须逐字通读**本总纲、对应轨道总设计文档（Track A：[model-driven-actor-codegen-design.md](./model-driven-actor-codegen-design.md)；Track B：[codex-and-claude-harness-plugins-design.md](./codex-and-claude-harness-plugins-design.md)）以及对应编号的分片蓝图，**严禁自由发挥、跳步合并切片或自创目录/接口签名**。
 > - **跨模块隔离与存量保护红线（违反任意一条立即阻断提交）**：
 >   1. **严禁触碰未列入本阶段的其余 6 个控制面 Actor**：`RunActor`、`OperatorActor`（`internal/actor/run`）、`NodeActor`（`internal/actor/node`）、`ConfigActor` / `VarsActor`（`internal/actor/config`）与 `MCPEventJournalActor`（`internal/actor/mcpjournal`）的源码与测试在本阶段 **一行不许改**；Stage 7 Track A（`082`–`093` IM 网关）仍处于 `SUSPENDED` 挂起状态，**严禁新建或引用任何 IM 类型**。
 >   2. **包路径遵循仓库单数惯例**：既有 Actor 统一位于 `internal/actor/<name>/`（单数 `actor`，**严禁**创建复数 `internal/actors/` 目录）；剥离 Dapr 后的纯领域实现置于 `internal/actor/<name>/domain/`。
@@ -48,7 +50,7 @@
 
 ---
 
-## 2. 阶段九微切片开发顺序与索引（`122`–`129`，共 8 个保姆级切片）
+## 2. Track A 微切片开发顺序与索引（`122`–`129`，共 8 个保姆级切片）
 
 > **执行铁律**：下游 Agent 必须严格按下表拓扑顺序**逐个切片独立开发、独立通过验收命令、独立提交并推送 Git**（见 `AGENTS.md` §3 Per-Slice Commit & Push Gate），严禁把多个切片混在一次提交里开发！
 
@@ -62,3 +64,22 @@
 | **`127`** | [127-merge-actor-spec-and-migration.md](./127-merge-actor-spec-and-migration.md) | **M1 试点落地**：`contracts/actors/merge_spec.go`（`ClaimKey` 追踪 + 防饿死 `WakeSelf`）+ `internal/actor/merge/domain` + 生成替换 `internal/actor/merge` + `Merge.tla` 全绿闭环 | `122`, `125`, `126` |
 | **`128`** | [128-process-registry-spec-and-migration.md](./128-process-registry-spec-and-migration.md) | **M2a 试点落地**：`contracts/actors/registry_spec.go`（动态 `WorkerMaxSlots` + `DEAD` 禁重注册 + `OnReportSuspect`）+ `registry/domain` + 生成替换与安全/活性验证闭环 | `122`, `125`, `126` |
 | **`129`** | [129-specgen-compose-merge-registry-cluster.md](./129-specgen-compose-merge-registry-cluster.md) | **M2b 跨组件联调收官**：`internal/specgen/gen_compose.go`（双步在途 RPC 通道 + 消费型 Outbox 路由）+ `MergeRegistryCluster.tla` 联合验证与全路径 CI 门禁 | `127`, `128` |
+
+---
+
+## 3. Track B 冻结架构契约与微切片索引（`130`–`132`，外部 Harness 插件 `codex` & `claude`）
+
+详见上位架构真源 [codex-and-claude-harness-plugins-design.md](./codex-and-claude-harness-plugins-design.md)，核心冻结约束如下：
+
+1. **本机免配凭据严格仅限 `sandbox.runtime = "host"`**：
+   - 容器沙箱（`podman`/`docker`/`nerdctl`/`kirk`）永不挂载宿主机 `~/.codex` 或 `~/.claude`，且强制将 `CODEX_HOME` / `CLAUDE_CONFIG_DIR` 重定向至 `session_store_directory` 下的会话隔离目录；若容器模式下既无 `model_provider` 也无 `harness.env_refs` 显式密钥，`OpenSession` 立即返回 `ERROR_CATEGORY_AUTHENTICATION` (`401`)。
+   - 仅当 `sandbox.runtime = "host"` 且未配置外部 `model_provider` / 显式密钥时，插件才复用宿主机 `codex login`（`~/.codex/auth.json` + 系统 Keyring）或 `claude auth login`（`~/.claude/.credentials.json` + 系统钥匙串）凭据，并前置剥离宿主机 Shell 中的野生 `OPENAI_*` / `ANTHROPIC_*` 环境变量以杜绝静默串号计费。
+2. **正交 `model_provider` 与防泄密硬隔离**：
+   - `sofa-harness-codex` 支持 `supported_provider_types = ["openai", "azure"]`（自定义 `base_url`、`wire_api`、`http_headers`、`SOFA_CODEX_PROVIDER_KEY`），强制启用 `shell_environment_policy.exclude` 防止 Shell 子进程读取模型密钥；
+   - `sofa-harness-claude` 支持 `supported_provider_types = ["anthropic"]`（自定义兼容 `/v1/messages` 的 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY` / `apiKeyHelper`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_CUSTOM_HEADERS`），**严禁使用 `bypassPermissions`**（改用容器 `root` 安全的 `permission_mode="default"` + `can_use_tool` + 链首 `PreToolUse`），并在 `mcp__sofa__<name>` 与原始 `HostToolSpec.name` 间透明映射且杜绝双重拦截。
+
+| 切片编号 | 蓝图文档 | 核心交付范围（严格限制单切片文件数与认知负荷） | 前置依赖 |
+| :--- | :--- | :--- | :---: |
+| **`130`** | [130-plugin-codex-harness.md](./130-plugin-codex-harness.md) | `plugins/sofa-harness-codex`（独立 Go 模块）：`codex app-server` JSON-RPC 2.0 驱动、自举 `--mcp-stdio-bridge`、三级凭据与 `runtime="host"` 门禁、跨平台打包器与离线 `go test ./...` | 无 |
+| **`131`** | [131-plugin-claude-harness.md](./131-plugin-claude-harness.md) | `plugins/sofa-harness-claude`（独立 Python `uv` 工程）：`AutoMTLS` DER 握手、`ClaudeSDKClient` 适配、`mcp__sofa__*` 进程内桥接、容器 `root` 安全钩子链、`runtime="host"` 门禁、`uv` Linux 打包器与离线 `pytest` | 无 |
+| **`132`** | [132-plugin-installer-and-harness-e2e.md](./132-plugin-installer-and-harness-e2e.md) | `scripts/install-local-plugins.go` 四插件扩展（支持 `-only` 与 `-host`）+ 容器/Host 双模 Tier 2 真实端到端集成测试（含容器无凭据 `401` 拦截与 Host 本机凭据放行断言）+ 契约文档更新 | `130`, `131` |
