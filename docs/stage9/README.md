@@ -1,10 +1,11 @@
-# 阶段九（Stage 9）开发总纲：模型驱动 Actor 双端代码生成（Track A）与 `codex` / `claude` 外部 Harness 插件扩展（Track B）
+# 阶段九（Stage 9）开发总纲：模型驱动 Actor 双端代码生成（Track A）、`codex` / `claude` 外部 Harness 插件扩展（Track B）与自定义工具带外控制信道及日志流分离（Track C）
 
 > **面向下游开发与 QC Agent 的强制阅读说明（NON-NEGOTIABLE）**：
-> - 阶段九由两条完全正交、互不阻塞的交付轨道组成：
+> - 阶段九由三条完全正交、互不阻塞的交付轨道组成：
 >   - **Track A（`122`–`129`，共 8 个切片）**：为 `sofa` 控制面 Dapr Actor 引入 **基于受限原生 Go 语法的双端同构编译体系（Model-Driven Dual Codegen）**、**领域逻辑静态纯度检查器（`hookspurity`）** 与 **容器化官方 TLC 形式化穷举验证门禁**；
->   - **Track B（`130`–`132`，共 3 个切片，零 `122`–`129` 依赖）**：在零修改 `harness.proto` 与主仓 `internal/` 控制面代码的前提下，同仓隔离孵化 **`sofa-harness-codex`**（Go + `codex app-server`）与 **`sofa-harness-claude`**（Python + `claude-agent-sdk`）两款外部 AgentHarness 插件，完整支持正交 `model_provider`（API Key / Bearer Token + 自定义 Endpoint / Headers）以及**严格仅限 `sandbox.runtime = "host"` 的本机已登录凭据复用**。
-> - 在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写任何生产/测试代码之前，下游 Agent **必须逐字通读**本总纲、对应轨道总设计文档（Track A：[model-driven-actor-codegen-design.md](./model-driven-actor-codegen-design.md)；Track B：[codex-and-claude-harness-plugins-design.md](./codex-and-claude-harness-plugins-design.md)）以及对应编号的分片蓝图，**严禁自由发挥、跳步合并切片或自创目录/接口签名**。
+>   - **Track B（`130`–`132`，共 3 个切片，零 `122`–`129` 依赖）**：在零修改 `harness.proto` 与主仓 `internal/` 控制面代码的前提下，同仓隔离孵化 **`sofa-harness-codex`**（Go + `codex app-server`）与 **`sofa-harness-claude`**（Python + `claude-agent-sdk`）两款外部 AgentHarness 插件，完整支持正交 `model_provider`（API Key / Bearer Token + 自定义 Endpoint / Headers）以及**严格仅限 `sandbox.runtime = "host"` 的本机已登录凭据复用**；
+>   - **Track C（`133`–`134`，共 2 个切片，零 `122`–`132` 依赖、零 `internal/actor/*` 控制面改动）**：借鉴 Dagster Pipes 架构，将自定义工具（`go_tool` / `external_tool`）的**结构化控制返回值（`/.sofa/tool-ipc` + `SOFA_TOOL_RESULT_PATH`）与标准流终端日志（`stdout`/`stderr` → 防切碎滑窗脱敏 → `EventToolShellOutput` → `nodeLogPipeline` & `StallWatchdog`）彻底物理分离**，并围绕跨信任域文件读取落实 `os.OpenRoot` 内核囚禁、`O_NOFOLLOW | O_NONBLOCK` 防符号链接/FIFO 挂死、`work`/`qc` 角色物理分卷、`128-bit` 随机单次子目录、`4 MiB` 双端 OOM 硬上限、`(?i)^SOFA_TOOL_` 保留环境变量锁死等八重纵深安全防线。
+> - 在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写任何生产/测试代码之前，下游 Agent **必须逐字通读**本总纲、对应轨道总设计文档（Track A：[model-driven-actor-codegen-design.md](./model-driven-actor-codegen-design.md)；Track B：[codex-and-claude-harness-plugins-design.md](./codex-and-claude-harness-plugins-design.md)；Track C：[tool-out-of-band-ipc-and-stream-separation-design.md](./tool-out-of-band-ipc-and-stream-separation-design.md)）以及对应编号的分片蓝图，**严禁自由发挥、跳步合并切片或自创目录/接口签名**。
 > - **跨模块隔离与存量保护红线（违反任意一条立即阻断提交）**：
 >   1. **严禁触碰未列入本阶段的其余 6 个控制面 Actor**：`RunActor`、`OperatorActor`（`internal/actor/run`）、`NodeActor`（`internal/actor/node`）、`ConfigActor` / `VarsActor`（`internal/actor/config`）与 `MCPEventJournalActor`（`internal/actor/mcpjournal`）的源码与测试在本阶段 **一行不许改**；Stage 7 Track A（`082`–`093` IM 网关）仍处于 `SUSPENDED` 挂起状态，**严禁新建或引用任何 IM 类型**。
 >   2. **包路径遵循仓库单数惯例**：既有 Actor 统一位于 `internal/actor/<name>/`（单数 `actor`，**严禁**创建复数 `internal/actors/` 目录）；剥离 Dapr 后的纯领域实现置于 `internal/actor/<name>/domain/`。
@@ -86,3 +87,24 @@
 | **`130`** | [130-plugin-codex-harness.md](./130-plugin-codex-harness.md) | `plugins/sofa-harness-codex`（独立 Go 模块）：`codex app-server` 全兜底客户端、多命名空间 `--mcp-stdio-bridge`、P3 `config.toml` 只读反污染、Host `workspace-write`、锁定 SHA-256 打包器与离线单测 | 无 |
 | **`131`** | [131-plugin-claude-harness.md](./131-plugin-claude-harness.md) | `plugins/sofa-harness-claude`（独立 Python `uv` 工程）：`AutoMTLS` 握手、`127.0.0.1:0` 零缓冲内存反向代理、真实 `ClaudeAgentOptions` 适配、`_bundled/claude` 跨平台自包含打包器与离线 `pytest` | 无 |
 | **`132`** | [132-plugin-installer-and-harness-e2e.md](./132-plugin-installer-and-harness-e2e.md) | `gates.go` 3 行大小写兼容 + `install-local-plugins.go` 四插件自包含安装（保留 `-skip-agy-sdk`）+ 容器（`golang:1.27` glibc）/Host 双模 Tier 2 联调与契约文档更新 | `130`, `131` |
+
+---
+
+## 4. Track C 冻结架构契约与微切片索引（`133`–`134`，自定义工具带外控制信道与标准流实时日志分离）
+
+详见上位架构与安全真源 [tool-out-of-band-ipc-and-stream-separation-design.md](./tool-out-of-band-ipc-and-stream-separation-design.md)，核心冻结安全与兼容契约如下：
+
+1. **工作区外独立挂载 + `work`/`qc` 角色物理分卷 + `128-bit` 单次随机目录**：
+   - 跨平台统一采用挂载卷文件信道（`/.sofa/tool-ipc`，共享节点容器下分设 `/.sofa/tool-ipc/work:rw` 与 `/.sofa/tool-ipc/qc:rw`；`action "tool"` 在 `req.WorkDir` 之外分配独立 `0700` 临时目录；`runtime = "host"` 自动分配私有 `0700` 临时根），既穿透 Windows/macOS Podman Machine 虚拟机边界，又在只读工作区下可写且 **100% 零 `/workspace` Git 工作树污染**；
+   - 每次工具调用生成 `128-bit` `crypto/rand` 子目录 `call-<32-hex>` 并注入 `SOFA_TOOL_RESULT_PATH=.../call-<32-hex>/result.json`，返回前无条件 `defer` 抹除；每轮 Work/QC 启动前额外执行 `ScrubToolIPCDir` 清扫残留。
+2. **`os.OpenRoot` 内核囚禁、`O_NOFOLLOW | O_NONBLOCK` 防符号链接/FIFO 挂死与 Fail-Closed 双模提取**：
+   - 宿主机读取全程走 Go 1.27 `os.OpenRoot` + `Lstat` 预检 + Unix `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + 打开后 `f.Stat()` 二次校验常规文件 + `4 MiB` `io.LimitReader`（同时将 `PodmanEngine`/`HostEngine`/`OneShotContainerRunner` 标准流捕获替换为 `4 MiB` 有界 `cappedBuffer` + `WaitDelay = 2s`）；
+   - `GenerateGoToolWrapper` 自动对 `SOFA_TOOL_RESULT_PATH` 执行同目录 `0600` 临时文件 + `os.Rename` 原子落盘（存量 `.sofa.hcl` 零改动免疫 `stdout` 杂音）；`external_tool` 在 `call-<32-hex>` 完全为空时无缝回退 `stdout` 单值 JSON，但只要目录非空或被触碰（含 `0` 字节文件、残留 `.tmp`、符号链接、超限或坏 JSON）**一律 Fail-Closed 拒绝，严禁回退 `stdout`**；非零退出码一律丢弃结果文件。
+3. **`(?i)^SOFA_TOOL_` 保留命名空间锁死、防切碎滑窗实时脱敏流与零宿主机路径暴露**：
+   - 拦截用户 `Env`/`EnvRefs` 及 `action "tool"` `env_refs` 中一切 `(?i)^SOFA_TOOL_` 键，`SanitizeHostBaseEnv` 剥离父进程继承的 `(?i)^SOFA_TOOL_` 变量；IPC 报错统一收集 `go_tool`/`external_tool` 全部 `secrets` 脱敏且严禁暴露宿主机 `hostRootDir` 路径；
+   - 切片 `134` 通过 `StreamingEngine.ExecStream` + `redactingLineStreamer`（`16 KiB` 强制切块保留 `min(maxSecretLen-1, 512)` 尾部滑窗防密钥横跨边界切碎泄漏 + 单次调用 `2 MiB` 实时流洪泛熔断）+ Context `ToolOutputObserver` → `GateController.EmitToolOutput`，将自定义工具 `stdout`/`stderr` 作为携带完整会话元数据的 `EventToolShellOutput` 实时送入 `nodeLogPipeline` 并同步刷新 `StallWatchdog`。
+
+| 切片编号 | 蓝图文档 | 核心交付范围（严格限制单切片文件数与认知负荷） | 前置依赖 |
+| :--- | :--- | :--- | :---: |
+| **`133`** | [133-tool-result-ipc-and-security-fencing.md](./133-tool-result-ipc-and-security-fencing.md) | `/.sofa/tool-ipc`（含 `work`/`qc` 分卷）挂载、`4 MiB` `cappedBuffer`、`os.OpenRoot` + `O_NOFOLLOW\|O_NONBLOCK` + `4 MiB` `LimitReader`、`(?i)^SOFA_TOOL_` 锁死、`go_tool` 原子写与 `external_tool` Fail-Closed 双模、`action "tool"`/`trap "probe"`/`WorkerRunner` 全打通及安全对抗/Podman 联调测试 | 无 |
+| **`134`** | [134-tool-stdio-live-log-streaming.md](./134-tool-stdio-live-log-streaming.md) | `StreamingEngine.ExecStream`、`redactingLineStreamer`（防跨块切碎密钥滑窗 + `16 KiB` 行上限 + `2 MiB` 洪泛预算）、`GateController.EmitToolOutput`、`EventToolShellOutput` 直推 `nodeLogPipeline` 与长耗时工具 `StallWatchdog` 保活 | `133` |
