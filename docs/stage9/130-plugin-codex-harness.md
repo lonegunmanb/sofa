@@ -7,15 +7,15 @@
 
 ## 1. 目标与严格边界
 
-本分片**只做一件事**：在完全独立的 Go 子模块 `plugins/sofa-harness-codex/`（模块名 `github.com/lonegunmanb/sofa-harness-codex`，`CGO_ENABLED=0`）中实现基于官方 `codex app-server`（JSON-RPC 2.0 over `stdio`）的 OpenAI Codex AgentHarness 插件与跨平台自包含打包器。
+本分片**只做一件事**：在完全独立的 Go 子模块 `plugins/sofa-harness-codex/`（模块名 `github.com/lonegunmanb/sofa-harness-codex`，`CGO_ENABLED=0`）中实现基于官方 `codex app-server`（JSON-RPC 2.0 over `stdio`）的 OpenAI Codex AgentHarness 插件与带版本/SHA-256 锁定的跨平台自包含打包器。
 
-- **严禁触碰的文件**：本分片**严禁修改**根目录 `go.mod`、`internal/`、`scripts/install-local-plugins.go` 或其他插件目录！所有新建文件严格收敛在 `plugins/sofa-harness-codex/` 内（安装器与跨包 E2E 统一归属分片 `132`）。
+- **严禁触碰的文件**：本分片**严禁修改**根目录 `go.mod`、`internal/`、`scripts/install-local-plugins.go` 或其他插件目录！所有新建文件严格收敛在 `plugins/sofa-harness-codex/` 内（安装器、主仓 `gates.go` 微调与跨包 E2E 统一归属分片 `132`）。
 - **核心能力要求**：
-  1. 复用公开包 `github.com/lonegunmanb/sofa/pkg/harnessplugin` 完成 `AutoMTLS` 握手与 `PLUGIN_*` 环境变量擦除；
-  2. 单一静态二进制同时承载 gRPC 插件主入口与 `--mcp-stdio-bridge` 回环宿主工具桥接子命令（容器内无需 Python/Node 即可暴露 `sofa_*` / `go_tool` / `external_tool`）；
-  3. 严格执行 [codex-and-claude-harness-plugins-design.md](./codex-and-claude-harness-plugins-design.md) §2 的三级凭据与 **`runtime = "host"` 本机登录态独占门禁**（容器模式下无外部 `provider` 且无 API Key 时立即返回 `401 AUTHENTICATION`；`runtime = "host"` 下复用 `~/.codex/auth.json` 与系统 Keyring 并保持 `~/.codex/config.toml` 零写入污染）；
-  4. 完整支持 `model_provider`（`type = "openai" | "azure"`，自定义 `base_url`、`wire_api`、自定义 `headers`、`api_key` / `bearer_token`）与 `[shell_environment_policy]` 子进程防泄密；
-  5. 提供 `scripts/build-bundle.go`，支持下载缓存 `openai/codex` 官方静态二进制或通过 `-codexbin` / `-codexsrc` 编译注入离线确定性测试桩。
+  1. 复用公开包 `github.com/lonegunmanb/sofa/pkg/harnessplugin` 完成 `AutoMTLS` 握手与 `PLUGIN_*` 环境变量擦除，并提供插件侧本地凭据/Token 脱敏器（擦除 `stderr` 与 `ErrorDetail.message`）；
+  2. 单一静态二进制同时承载 gRPC 插件主入口、`--mcp-stdio-bridge`（按独立 `--server <name>` 命名空间桥接 `sofa` 宿主工具与外部 `mcp_servers`）与 `--hook-bridge`（承接 P1/P2 `hooks.json` 的 `PreToolUse`/`PostToolUse`）；
+  3. 严格执行顶层 `options.auth_mode` 冲突预检、三级凭据矩阵与 **`runtime = "host"` 原生 `CODEX_HOME` Keyring 保活 + 只读 `config.toml` 反污染门禁**；
+  4. 仅支持 `wire_api` 为 `""` 或 `"responses"`（传入已移除的 `"completions"` 立返 `400 UNSUPPORTED_CAPABILITY`），强制 `shell_environment_policy.exclude` 且严禁 `-c` 命令行出现任何敏感值；
+  5. `scripts/build-bundle.go` 锁定经过协议验证的 `defaultCodexCLIVersion` 与 6 平台静态归档 SHA-256 摘要表，并支持 `-codexbin` / `-codexsrc` 离线确定性测试桩编译。
 
 ---
 
@@ -27,117 +27,120 @@ plugins/sofa-harness-codex/
 ├── go.sum
 ├── cmd/
 │   └── sofa-harness-codex/
-│       └── main.go                             # 识别 --mcp-stdio-bridge 分支；默认调 harnessplugin.Serve(server.New())
+│       └── main.go                             # 分发 --mcp-stdio-bridge / --hook-bridge；默认调 harnessplugin.Serve
 ├── internal/
 │   ├── appserver/
-│   │   ├── client.go                           # codex app-server NDJSON/JSON-RPC 2.0 双向客户端与审批/事件分发
+│   │   ├── client.go                           # codex app-server JSON-RPC 2.0 双向客户端、已知/未知服务端请求全兜底
 │   │   ├── protocol.go                         # initialize, thread/start, thread/resume, turn/start, turn/interrupt 等结构体
-│   │   └── client_test.go                      # 内存管道 / Fake 进程协议单测
+│   │   └── client_test.go                      # 服务端请求兜底（elicitation/permissions/-32601）与流式解析单测
 │   ├── bridge/
-│   │   ├── host_bridge.go                      # 127.0.0.1:0 随机端口 + 随机 Token 宿主工具回调服务端 & --mcp-stdio-bridge 客户端
-│   │   ├── mcp_resource.go                     # ReadMCPResource 轻量 MCP stdio/http resources/read 客户端
-│   │   └── bridge_test.go                      # Content-Length 与 NDJSON 双帧格式 MCP 桥接与鉴权单测
+│   │   ├── host_bridge.go                      # Unix 0700 UDS / Windows 127.0.0.1:0 多 Server 命名空间桥接与 Hook 回调器
+│   │   ├── upstream_mcp.go                     # 外部 stdio/http MCP 客户端连接池（同时供外部工具转发与 ReadMCPResource 复用）
+│   │   └── bridge_test.go                      # 多 Server 同名工具隔离、PreToolUse 拒绝回传、ConstantTimeCompare 鉴权单测
 │   └── server/
-│       ├── auth.go                             # 容器 vs Host 判定、野生环境变量剥离、三级凭据矩阵、TOML/CLI -c 参数生成
+│       ├── auth.go                             # 容器检测注入、auth_mode 顶层预检、P3 config.toml 只读扫描、TOML/-c 生成
+│       ├── scrub.go                            # 插件侧本地凭据字面量 + Bearer/sk-* 模式脱敏器
 │       ├── errors.go                           # JSON-RPC / HTTP / stderr 错误到 ErrorCategory 的确定性归一化
-│       ├── server.go                           # 7-RPC AgentHarnessServer 完整实现（会话管理、Skills 裁剪、钩子与流控）
-│       └── server_test.go                      # 覆盖全部 7 个 RPC、凭据门禁、PreToolUse/PostToolUse、Abort/Resume 的 Tier 1 单测
+│       ├── server.go                           # 7-RPC AgentHarnessServer 完整实现（会话、模型优先级、沙箱、钩子与流控）
+│       └── server_test.go                      # 覆盖 7 个 RPC、全部安全门禁、钩子去重、Abort/Resume 的离线单测
 └── scripts/
-    ├── build-bundle.go                         # 跨平台打包器（支持 -os/-arch/-cache-dir/-cli-version/-codexbin/-codexsrc）
+    ├── build-bundle.go                         # 锁定 defaultCodexCLIVersion + SHA-256 表的打包器（含 -codexbin/-codexsrc）
     └── testdata/
         └── fakecodex/
-            └── main.go                         # 零外部依赖的确定性 codex app-server 协议桩（供单测与 132 容器联调复用）
+            └── main.go                         # 零外网依赖的确定性 codex app-server 协议桩（供单测与 132 联调复用）
 ```
 
 ---
 
 ## 3. 保姆级实现细则
 
-### 3.1 自举入口与 CLI 探测（`cmd/sofa-harness-codex/main.go` + `resolveCLIPath`）
-1. `main.go` 启动最前端检查 `len(os.Args) > 1 && os.Args[1] == "--mcp-stdio-bridge"`：若命中则直接运行 `bridge.RunMCPStdioBridge(os.Args[2:])` 并 `os.Exit`（**绝不进入 `go-plugin` 握手**）；否则调用 `harnessplugin.Serve(server.New())`。
-2. `resolveCLIPath(optionsJSON []byte)` 探测底层 `codex` 可执行文件的固定优先级：
-   - 优先级 1：`options.cli_path` 非空时校验该常规文件存在；
-   - 优先级 2：插件自身所在目录下的同级 `bin/codex`（Windows 为 `bin\codex.exe`）；
-   - 优先级 3：`exec.LookPath("codex")`（Windows 兼容 `codex.exe` / `codex.cmd`）；
-   - 均未命中时返回明确错误 `"codex CLI executable not found; bundle bin/codex, install codex on PATH, or set harness options.cli_path"`。
+### 3.1 自举多模式入口、CLI 探测与统一模型优先级
+1. `main.go` 启动最前端检查子命令开关（命中时直接执行对应桥接逻辑并退出，**绝不进入 `go-plugin` 握手**）：
+   - `os.Args[1] == "--mcp-stdio-bridge"` → `bridge.RunMCPStdioBridge(os.Args[2:])`（参数：`--addr <uds_or_tcp> --server <srv_name>`，从环境变量 `SOFA_MCP_BRIDGE_TOKEN` 读取鉴权令牌）；
+   - `os.Args[1] == "--hook-bridge"` → `bridge.RunHookBridge(os.Args[2:])`（参数：`--addr <uds_or_tcp> --event <PreToolUse|PostToolUse>`，从 `stdin` 读 Codex Hook JSON、向 `stdout` 输出决策 JSON）。
+2. `resolveCLIPath` 按 `options.cli_path` → 插件同目录 `bin/codex[.exe]` → `exec.LookPath("codex")` 顺序解析常规文件（拒绝符号链接）。
+3. **统一模型 ID 优先级（对齐主仓 `worker_runner.go:594`）**：
+   - 发往 `codex app-server` 的有效模型名固定按 **`wireModel := firstNonEmpty(req.GetProvider().GetWireModel(), req.GetModel(), req.GetProfile())`** 计算，确保切换 `model_provider = null` 前后 `model` 与 `profile` 语义不反转。
 
-### 3.2 环境净化、容器门禁与 `config.toml` / `-c` 生成（`internal/server/auth.go`）
-1. **容器态检测 `detectContainerRuntime(execPath, sessionStoreDir string, opts map[string]any) bool`**：
-   - 若 `opts["_test_runtime_mode"] == "container"` 返回 `true`，`== "host"` 返回 `false`；
-   - 若 `filepath.ToSlash(execPath)` 以 `"/.sofa/harness/"` 开头，或 `filepath.ToSlash(sessionStoreDir)` 以 `"/.sofa/"` 开头，或 `os.Stat("/.sofa/harness")` 成功，返回 `true`；否则返回 `false`。
-2. **野生凭据剥离 `scrubAmbientCodexEnv(environ []string) map[string]string`**：
-   - 将输入环境变量转为键值表，大小写不敏感剔除：`OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_ORG_ID`、`OPENAI_PROJECT_ID`、`AZURE_OPENAI_API_KEY`、`CODEX_API_KEY`、`CODEX_HOME`、`SOFA_CODEX_PROVIDER_KEY`、`SOFA_MCP_BRIDGE_TOKEN`、`SOFA_HARNESS_PLUGIN` 及所有 `PLUGIN_*`；
-   - 再叠加 `req.GetHarnessEnv()`。
-3. **三级凭据与配置落地**：
-   - **当 `req.GetProvider() != nil && strings.TrimSpace(req.GetProvider().GetType()) != ""`**：
-     - 仅允许 `type` 为 `"openai"` 或 `"azure"`；传入 `"anthropic"` 等其他值立即返回 `ERROR_CATEGORY_UNSUPPORTED_CAPABILITY` (`http_status_code = 400`)；
-     - 若 `opts["auth_mode"] == "host"`，返回 `ERROR_CATEGORY_UNSUPPORTED_CAPABILITY` (`400`, `"harness options.auth_mode=\"host\" cannot be combined with an explicit model_provider"`)；
-     - 提取 `token := firstNonEmpty(provider.GetApiKey(), provider.GetBearerToken())`；若为空则返回 `ERROR_CATEGORY_AUTHENTICATION` (`401`, `"model_provider for codex harness requires api_key or bearer_token"`)；
-     - 创建会话私有 `codexHome := filepath.Join(sessionStoreDir, "codex-home", sessionID)`（权限 `0700`），设 `childEnv["CODEX_HOME"] = codexHome`、`childEnv["SOFA_CODEX_PROVIDER_KEY"] = token`；
-     - 校验 `provider.GetHeaders()` 所有键值不含 `\r` 或 `\n`（含则返 `400`），在 `codexHome/config.toml`（权限 `0600`，**严禁写入明文 `token`**）生成：
-       - `model_provider = "sofa_provider"`
-       - `[model_providers.sofa_provider]`：`name = "sofa"`、`base_url`（非空时写入）、`wire_api`（`provider.GetWireApi() == "completions"` 写 `"chat"`，其余默认 `"responses"`）；
-       - 若 `provider.GetType() == "azure"` 且使用 `api_key`（非 `bearer_token`），配置 `env_http_headers = { "api-key" = "SOFA_CODEX_PROVIDER_KEY" }`；否则配置 `env_key = "SOFA_CODEX_PROVIDER_KEY"`；
-       - 非空静态 `provider.GetHeaders()` 写入 `http_headers = { ... }`。
-   - **当 `req.GetProvider() == nil` 且 `harness_env` 含 `OPENAI_API_KEY` / `CODEX_API_KEY` / `AZURE_OPENAI_API_KEY`**：
-     - 同样隔离 `CODEX_HOME = filepath.Join(sessionStoreDir, "codex-home", sessionID)` (`0700`)，绝不触碰宿主机 `~/.codex`。
-   - **当 `req.GetProvider() == nil` 且未提供上述任何密钥（本机免配模式）**：
-     - 若 `isContainerRuntime == true`：**立即返回 `ERROR_CATEGORY_AUTHENTICATION` (`401`)**：
-       `"codex harness requires model_provider or OPENAI_API_KEY in container sandboxes; host logged-in ~/.codex credentials are only supported when sandbox.runtime = \"host\""`；
-     - 若 `isContainerRuntime == false`（即 `runtime = "host"`）：
-       - 保持宿主机默认 `~/.codex`（若 `req.GetHarnessEnv()["CODEX_HOME"]` 显式指定则尊重该路径），前置检查凭据可用性：若 `<codexHome>/auth.json` 非空常规文件存在则直接通过；否则执行一次带 `3s` 超时的 `<cliPath> login status` 探测系统 Keyring 登录态，仍未登录则返回 `ERROR_CATEGORY_AUTHENTICATION` (`401`, `"no host Codex login found in ~/.codex or OS keyring; run 'codex login' on the host or configure model_provider"`)；
-       - **严禁改写宿主机 `~/.codex/config.toml`**：所有会话级 MCP Server（含 `sofa` 桥接与 `req.GetMcpServers()`）及 `shell_environment_policy` 全部通过 `codex app-server -c key=value` 命令行覆盖参数注入！
-4. **强制子进程防泄密（所有模式通用）**：
-   - 始终注入 `shell_environment_policy.inherit = "core"`（`runtime = "host"` 下若需保留宿主机工具链 `PATH`/`GOPATH` 等，配置 `inherit = "all"` 配合严格 `exclude`）与 `shell_environment_policy.exclude = ["SOFA_CODEX_PROVIDER_KEY", "OPENAI_API_KEY", "AZURE_OPENAI_API_KEY", "CODEX_API_KEY", "SOFA_MCP_BRIDGE_TOKEN", "*_KEY", "*_TOKEN", "*_SECRET"]`，确保模型调用的 Shell 命令读不到任何凭据。
+### 3.2 容器检测、顶层 `auth_mode` 预检与 P1/P2/P3 配置生成（`internal/server/auth.go`）
+1. **容器态检测（严禁读 `harness.options`！）**：
+   - 默认检测器 `defaultIsContainer(execPath, sessionStoreDir string) bool`：仅当 `filepath.ToSlash(execPath)` 以 `"/.sofa/harness/"` 开头、`filepath.ToSlash(sessionStoreDir)` 以 `"/.sofa/"` 开头、或 `os.Stat("/.sofa/harness")` 成功时返回 `true`；
+   - 单测仅允许通过 `server.WithContainerDetector(fn)` 构造器 `Option` 覆盖，**严禁从 `harness_options_json` 解析任何 `_test_runtime_mode` 字段**！
+2. **顶层 `options.auth_mode` 预检（先于 P1/P2/P3 执行）**：
+   - 校验 `authMode := strings.ToLower(strings.TrimSpace(strOpt(opts, "auth_mode")))` 仅允许 `""`、`"auto"`、`"host"`，其余值立即返回 `ERROR_CATEGORY_UNSUPPORTED_CAPABILITY` (`400`)；
+   - 若 `authMode == "host"`：
+     - `isContainerRuntime == true` → **立即返回 `ERROR_CATEGORY_AUTHENTICATION` (`401`)**；
+     - `hasProvider(req)` **或** `hasExplicitCodexEnvKey(req.GetHarnessEnv())`（含 `OPENAI_API_KEY`、`CODEX_API_KEY`、`AZURE_OPENAI_API_KEY`）→ **立即返回 `ERROR_CATEGORY_UNSUPPORTED_CAPABILITY` (`400`)**，禁止在 P2 静默忽略！
+3. **野生环境变量剥离 `scrubAmbientCodexEnv`**：
+   - 从 `os.Environ()` 大小写不敏感剥离 `OPENAI_API_KEY`、`OPENAI_BASE_URL`、`OPENAI_ORG_ID`、`OPENAI_PROJECT_ID`、`AZURE_OPENAI_API_KEY`、`CODEX_API_KEY`、`CODEX_HOME`、`SOFA_CODEX_PROVIDER_KEY`、`SOFA_MCP_BRIDGE_TOKEN`、`SOFA_HARNESS_PLUGIN` 及 `PLUGIN_*`，再合并 `req.GetHarnessEnv()`。
+4. **三级凭据与防污染细则**：
+   - **P1（`req.GetProvider() != nil && type != ""`）**：
+     - `type` 仅允许 `"openai"` 或 `"azure"`（其余返 `400 UNSUPPORTED_CAPABILITY`）；
+     - **`wire_api` 硬校验**：上游 Codex 已移除 `"chat"`，仅允许 `provider.GetWireApi()` 为 `""` 或 `"responses"`；若传入 `"completions"` 或其他非空值，**立即返回 `ERROR_CATEGORY_UNSUPPORTED_CAPABILITY` (`400`, `"codex harness only supports wire_api = \"responses\"; \"completions\" is unsupported upstream"`)**；
+     - 校验 `token := firstNonEmpty(provider.GetApiKey(), provider.GetBearerToken())` 非空（否则返 `401 AUTHENTICATION`），校验 `provider.GetHeaders()` 键值不含 `\r`/`\n`（否则返 `400`）；
+     - 创建会话私有 `codexHome := filepath.Join(sessionStoreDir, "codex-home", sessionID)` (`0700`)，设 `childEnv["CODEX_HOME"] = codexHome`、`childEnv["SOFA_CODEX_PROVIDER_KEY"] = token`；
+     - 写入 `0600` `codexHome/config.toml`（**绝不写入明文密钥，且严禁写入已废弃的顶层 `approval_policy = "untrusted"`**）：配置 `model_provider = "sofa_provider"`、`[model_providers.sofa_provider]`（`wire_api = "responses"`、`base_url`、`azure`+`api_key` 用 `env_http_headers = {"api-key" = "SOFA_CODEX_PROVIDER_KEY"}` 否则 `env_key = "SOFA_CODEX_PROVIDER_KEY"`，自定义头通过 `childEnv["SOFA_CODEX_HDR_<N>"]` + `env_http_headers` 引用）、`[features] hooks = true`（注意使用新键名 `hooks` 而非旧名 `codex_hooks`）及 `[projects."<cwd>"] trust_level = "trusted"`（仅信任当前隔离 `CODEX_HOME/hooks.json` 钩子）。
+   - **P2（`provider == nil` 且 `harness_env` 含 `OPENAI_API_KEY` / `CODEX_API_KEY` / `AZURE_OPENAI_API_KEY`）**：
+     - 同样使用会话隔离 `codexHome := filepath.Join(sessionStoreDir, "codex-home", sessionID)` (`0700`)，写入隔离 `config.toml` 与受控 `hooks.json`。
+   - **P3（`provider == nil` 且无显式密钥 —— `runtime = "host"` 本机免配模式）**：
+     - `isContainerRuntime == true` → 立即返回 `401 AUTHENTICATION`；
+     - **`runtime = "host"` 下严禁重定向 `CODEX_HOME`**：`openai/codex`（`codex-rs/login/src/auth/storage.rs`）以规范化 `CODEX_HOME` 路径的 SHA-256 前 16 位作为系统 Keyring 账户键，改写 `CODEX_HOME` 会导致 Keyring 凭据 100% 丢失且跨进程回写 `auth.json` 有覆盖竞态。必须保留宿主机原 `codexHome`（默认 `~/.codex`，或 `harness_env["CODEX_HOME"]`）；
+     - 前置探测 `<codexHome>/auth.json` 存在或 `3s` 超时 `<cliPath> login status` 成功（否则返 `401 AUTHENTICATION`）；若 `auth.json` 可读，提取其中的 Token 字符串注册进会话插件侧 `Scrubber`；
+     - **只读扫描 `<codexHome>/config.toml` 阻断野生污染（零磁盘改写）**：Go 插件启动子进程前只读解析 `<codexHome>/config.toml` 中已存在的 `mcp_servers` 子表键名集合，对每个野生 `<existing>` 生成 `-c mcp_servers.<existing>.enabled=false`，并固定叠加：
+       - `-c model_provider="openai"`（覆盖用户可能配置的第三方默认 provider）；
+       - `-c features.hooks=false`（禁用宿主机全局 `~/.codex/hooks.json`）；
+       - `-c 'projects."<cwd>".trust_level="untrusted"'`（阻止加载被测工作区仓库内可能携带的 `.codex/config.toml` 或 `.codex/hooks.json`！）。
+5. **命令行零敏感值与 `shell_environment_policy`（全模式强制）**：
+   - **严禁在 `codex app-server -c ...` 命令行参数中拼入任何 Token、API Key 或敏感 Header 值**（防宿主机 `ps aux` / `/proc/<pid>/cmdline` 泄露）！
+   - `SOFA_MCP_BRIDGE_TOKEN` 通过 `childEnv` 注入，在 `-c` 中仅声明变量名白名单 `mcp_servers.<name>.env_vars=["SOFA_MCP_BRIDGE_TOKEN"]`；
+   - 统一注入 `shell_environment_policy.inherit`（容器 `"core"`，Host `"all"` 保留编译工具链 `PATH`）与 `shell_environment_policy.exclude = ["SOFA_CODEX_PROVIDER_KEY", "OPENAI_API_KEY", "AZURE_OPENAI_API_KEY", "CODEX_API_KEY", "SOFA_MCP_BRIDGE_TOKEN", "SOFA_CODEX_HDR_*", "*_KEY", "*_TOKEN", "*_SECRET"]`。
 
-### 3.3 `codex app-server` 会话、钩子与流式事件闭环（`internal/appserver/` + `internal/server/server.go`）
-1. **启动与握手**：
-   - 拉起 `<cliPath> [overrideFlags...] app-server`，依次发送 `initialize`（`clientInfo: {name: "sofa-harness-codex", version: s.version}`, `capabilities: {experimentalApi: true}`）与通知 `initialized`。
-2. **`OpenSession`（新建与恢复）**：
-   - 启动 `127.0.0.1:0` 随机端口 `HostToolBridge`（持 128-bit 随机 `bridgeToken`），将 `sofa-harness-codex --mcp-stdio-bridge --port <port>` 注册为 `mcp_servers.sofa`；
-   - 按 `020` 同款无符号链接规则过滤 `disabled_skills` 并组装技能说明与 `req.GetSystemPrompt()` 为 `developerInstructions`；
-   - 权限映射：
-     - `permission_mode == "read_only"` → `sandbox = "read-only"`, `approvalPolicy = "untrusted"`；
-     - 其他（`"approve_all"`）→ `sandbox = "danger-full-access"`, `approvalPolicy = "untrusted"`；
-   - 若 `req.GetResumeSessionId() != ""`：读取 `<session_store_directory>/<resume_id>.codex.json` 中的 `thread_id`（文件缺失立返 `ERROR_CATEGORY_SESSION_NOT_FOUND` `404`），调用 `thread/resume`；否则调用 `thread/start`，将返回的 `thread.id` 原子落盘至 `<session_store_directory>/<session_id>.codex.json`。
-3. **`RunTurn` 双向流与防双重拦截门禁**：
-   - 收到 `StartTurnRequest` 后调用 `turn/start`（传入 `threadId`, `input: [{type: "text", text: prompt}]`, `model`, `effort`）；
-   - **审批回调 → `PreToolUseRequest`**：
-     - 收到服务端请求 `item/commandExecution/requestApproval` 或 `item/fileChange/requestApproval` 时：
-       - 若 `permission_mode == "read_only"` 或命中 `available_tools` / `excluded_tools` 禁用规则，直接回复 `{"decision": "decline"}`；
-       - 否则向宿主机流发送 `PreToolUseRequest` 并等待 `PreToolUseDecision`：`allow == true` 回复 `{"decision": "accept"}`，`allow == false` 回复 `{"decision": "decline"}`（缓存 `deny_reason` 供必要时补充说明）。
-   - **宿主工具调用 → `InvokeHostToolRequest`（零双重拦截）**：
-     - `mcp_servers.sofa` 经 `HostToolBridge` 收到 `tools/call` 时，**直接发送 `InvokeHostToolRequest`** 等待 `InvokeHostToolResponse`，**绝不发送 `PreToolUseRequest` / `PostToolUseRequest`**；若 `codex` 通过 `item/tool/call` 触发 `host_tools` 同理直接走 `InvokeHostToolRequest`。
-   - **流式事件与 `PostToolUseRequest`**：
-     - `item/agentMessage/delta` → `SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA`（累加 `final_content`）；
-     - `item/reasoning/summaryTextDelta` / `item/reasoning/textDelta` → `SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA`；
-     - `item/commandExecution/outputDelta` → `SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT`；
-     - `item/started`（非 `sofa` 宿主工具的命令/文件修改/外部 MCP 工具）→ `SESSION_EVENT_KIND_TOOL_EXECUTION_START`；
-     - `item/completed`（非 `sofa` 宿主工具）→ 先发 `PostToolUseRequest(succeeded = status=="completed" && exitCode==0)` 等 `PostToolUseAck`，再发 `SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE`；
-     - `thread/tokenUsage/updated` → `SESSION_EVENT_KIND_ASSISTANT_USAGE`；
-     - `turn/completed` → 若 `turn.status == "failed"` 提取 `turn.error` 经 `classifyError` 填入 `TurnResult.Error`；否则发送 `SESSION_EVENT_KIND_SESSION_IDLE` 与 `TurnResult{TurnId, AssistantMessageId, FinalContent}` 正常结束流。
-4. **`AbortTurn` 与 `ResumeSession`**：
-   - `AbortTurn`：向 `app-server` 发送 `turn/interrupt` (`{threadId, turnId}`)，同时取消本轮挂起的 `pendingHooks` / `pendingTools` 等待通道；
-   - `ResumeSession`：若底层 `app-server` 进程已退出则自动拉起新进程，调用 `thread/resume` 重连持久化的 `thread_id`。
+### 3.3 多命名空间 MCP 桥接、沙箱策略与 JSON-RPC 闭环（`internal/bridge/` + `internal/appserver/` + `internal/server/`）
+1. **保持独立 Server 命名空间的 `HostToolBridge`**：
+   - 若 `req.GetMcpServers()` 中存在 `name == "sofa"`，在 `OpenSession` 直接返回 `400` 拒绝命名冲突；
+   - 每个会话在插件内启动单一本地监听器（Linux/macOS 优先绑定 `0700` 临时目录下的 Unix Domain Socket；Windows 绑定 `127.0.0.1:0` TCP，并使用 `crypto/subtle.ConstantTimeCompare` 校验 `SOFA_MCP_BRIDGE_TOKEN`）；
+   - 向 `codex app-server` 分别按原始名称注册：
+     - `mcp_servers.sofa` → 执行 `<selfExe> --mcp-stdio-bridge --addr <addr> --server sofa`：收到 `tools/call` 直接转 `InvokeHostToolRequest`（**零双重拦截**，顺带消费并附着会话待投递的 `pendingFeedback`）；
+     - 每个外部 `srv`（`req.GetMcpServers()`）→ 在 Go 插件进程内建立真实上游 `stdio`/`http` MCP 连接（外部 HTTP Bearer Token 与 stdio `env` **仅驻留 Go 插件内存/直连子进程，绝不上 `codex` `-c` 命令行**！），向 `codex` 注册 `mcp_servers.<srv.Name>` → `<selfExe> --mcp-stdio-bridge --addr <addr> --server <srv.Name>`：
+       - 收到 `tools/call` 时，在 Go 插件内依次校验 `permission_mode == "read_only"`、`srv.Tools`、`available_tools`/`excluded_tools`，随后发送 `PreToolUseRequest`；
+       - 若 `decision.Allow == false`：**不发 `PostToolUseRequest`**，直接向 `codex` 返回 MCP 结果 `{isError: true, content: [{type: "text", text: joinFeedback(decision.DenyReason, decision.AdditionalContext)}]}`！
+       - 若 `decision.Allow == true`：应用非空 `decision.ModifiedArgumentsJson` 调用真实上游 MCP，执行完毕发送 `PostToolUseRequest(succeeded = !upstreamIsError)`，并在返回文本末尾附着非空 `decision.AdditionalContext`；
+     - `ReadMCPResource` 直接复用同一 `upstream_mcp` 连接池调用 `resources/read`。
+2. **区分容器与 Host 的沙箱参数与 JSON-RPC `approvalPolicy`**：
+   - **`approvalPolicy = "untrusted"` 仅作为 `app-server` JSON-RPC `thread/start` 与 `turn/start` 的字段传入**，绝不写进 `config.toml`；
+   - `sandbox` 取值：
+     - `permission_mode == "read_only"`（QC）：`sandbox = "read-only"`，对一切 `commandExecution` / `fileChange` 审批一律回复 `{"decision": "decline"}`；
+     - `permission_mode != "read_only"` 且 `isContainerRuntime == true`：`sandbox = "danger-full-access"`；
+     - `permission_mode != "read_only"` 且 `isContainerRuntime == false`（Host Work）：默认采用 **`sandbox = "workspace-write"`**，并通过 `-c` 配置 `sandbox_workspace_write.writable_roots` 显式包含 `working_directory`、`<working_directory>/.sofa/artifacts` 以及会话专属缓存目录 `<sessionStoreDir>/tmp-cache`（若 `childEnv` 未显式设置 `TMPDIR`/`TEMP`/`TMP`/`GOCACHE` 则指向该目录，确保宿主机 `go test` 等工具链写缓存不报错）；仅当 `options.host_sandbox_mode == "danger-full-access"` 时才降级为 `"danger-full-access"`（未知枚举值返 `400`）。
+3. **内置工具钩子去重、服务端请求全兜底与 `PostToolUse` 精确判定**：
+   - P1/P2 下通过隔离 `CODEX_HOME/hooks.json`（`--hook-bridge`）拦截内置工具并直接回传 `deny_reason` / `updatedInput` / `additionalContext`，用 `seenPreToolCallIDs` 与 `requestApproval` 去重；P3 下 `requestApproval` 拒绝时将非空 `deny_reason` / `additional_context` 推入 `pendingFeedback`（在下一次 `sofa`/MCP 工具调用返回或轮次结果中必定送达）；
+   - **服务端带 `id` 请求全兜底（严防挂起）**：
+     - `mcpServer/elicitation/request` → 必须回复 `{"action": "decline", "content": null}`（不可回 `{}`）；
+     - `item/permissions/requestApproval` → 回复拒绝权限扩展；
+     - `item/tool/requestUserInput` → 回复空答案/取消；
+     - `account/chatgptAuthTokens/refresh` → 回复 JSON-RPC 错误触发标准鉴权失败；
+     - 其余任何未知带非空 `id` 的服务端请求 → 立即回复 JSON-RPC `-32601 Method not found`；
+   - **`PostToolUse` 判定规则**：凡在 `PreToolUse` / `requestApproval` 被拒绝的调用记录入 `declinedItemIDs`，在 `item/completed` 时**跳过不发 `PostToolUseRequest`**；其余非 `sofa` 内置调用按类型判定：`commandExecution` 为 `status == "completed" && exitCode != nil && *exitCode == 0`，`fileChange` 为 `status == "completed" && errMsg == ""`。
 
-### 3.4 跨平台自包含打包脚本（`scripts/build-bundle.go`）
-- 参数完全对齐 `sofa-harness-copilot/scripts/build-bundle.go`：`-out`、`-os`（`linux|darwin|windows`，默认 `linux`）、`-arch`（`amd64|arm64`）、`-cache-dir`、`-cli-version`、`-codexbin`、`-codexsrc`；
-- 默认从 `github.com/openai/codex/releases` 下载目标平台静态归档（`x86_64-unknown-linux-musl`、`aarch64-unknown-linux-musl`、`x86_64-apple-darwin`、`aarch64-apple-darwin`、`x86_64-pc-windows-msvc`、`aarch64-pc-windows-msvc`）缓存在 `<cache-dir>/codex-cli-<version>-<os>-<arch>/` 并复制到 `<out>/sofa-harness-codex/bin/codex[.exe]`；
-- 传入 `-codexsrc`（如 `./scripts/testdata/fakecodex`）时直接交叉编译 Go 测试桩为 `bin/codex[.exe]`，实现 **100% 零外网依赖构建与测试**！
+### 3.4 锁定版本与 SHA-256 的打包器（`scripts/build-bundle.go`）
+- 在源码常量中固定锁定经协议验证的 `defaultCodexCLIVersion`（如 `"rust-v0.118.0"` 或实测冻结 tag）及 `linux/darwin/windows` ⨯ `amd64/arm64` 共 6 个官方静态归档的精确 **SHA-256 校验和表**（严禁未指定版本时调 GitHub `releases/latest` API 防 403 限流与上游破坏性变更）；
+- 解压归档强制套 `io.LimitReader`（单文件上限 `256 MiB`）并校验 SHA-256 一致；显式传 `-cli-version` 覆盖默认版本时要求同时传 `-cli-sha256`；传 `-codexbin` 或 `-codexsrc`（如 `./scripts/testdata/fakecodex`）时完全离线构建。
 
 ---
 
 ## 4. 必测 TDD Red → Green 用例清单与验收门禁
 
-1. **`internal/server/auth_test.go`（凭据与 Host 隔离专项单测）**：
-   - 容器模式下 `provider == nil` 且无 `OPENAI_API_KEY` → 必返 `ERROR_CATEGORY_AUTHENTICATION` (`401`)，即使临时目录伪造了 `~/.codex/auth.json` 也绝不读取；
-   - `runtime = "host"` 模式下 `provider == nil` 且存在临时 `~/.codex/auth.json` → 成功放行、不覆盖 `~/.codex/config.toml`，且宿主机环境中混入的野生 `OPENAI_API_KEY` 被剥离；
-   - `runtime = "host"` 模式下无 `auth.json` 且 `login status` 失败 → 精确返回 `401 AUTHENTICATION`；
-   - `provider.type = "openai"` / `"azure"` + 自定义 `base_url` + `headers` → 生成 `0600` 隔离 `config.toml`（不含明文密钥）并通过 `SOFA_CODEX_PROVIDER_KEY` 注入；传入 `provider.type = "anthropic"` → 精确返回 `UNSUPPORTED_CAPABILITY` (`400`)；Header 含 `\r\n` → 拒绝报错。
-2. **`internal/bridge/bridge_test.go`**：
-   - 验证 `--mcp-stdio-bridge` 同时兼容 `Content-Length` 头帧与 NDJSON 行帧；错误 Token 被拒绝；`tools/call` 准确往返 `InvokeHostToolRequest/Response`；`ReadMCPResource` 正确读取测试 stdio/HTTP MCP 资源。
-3. **`internal/server/server_test.go`（驱动编译出的 `testdata/fakecodex` 真实子进程）**：
-   - 完整跑通 `GetCapabilities`、`OpenSession`、`RunTurn`（思考增量 + 文本增量 + Shell 输出增量 + `requestApproval` 触发 `PreToolUse` 放行与拒绝 + 失败命令触发 `PostToolUse(succeeded=false)` + `sofa_checkpoint` 走 `InvokeHostTool` 零双重拦截）、`AbortTurn`（`turn/interrupt`）、`ResumeSession`（跨进程重启恢复 `thread_id`）及 `429`/`401`/`403`/上下文超限错误分类。
+1. **`internal/server/auth_test.go` & `scrub_test.go`**：
+   - 验证 `harness.options` 传入 `{"_test_runtime_mode": "host"}` 在容器检测器下**完全无效**，仍返回 `401 AUTHENTICATION`；
+   - 验证 `options.auth_mode = "host"` 在容器下返 `401`，在 Host 下与 `provider` **或** `harness_env["OPENAI_API_KEY"]`（P2）共存均返 `400 UNSUPPORTED_CAPABILITY`；
+   - 验证 `provider.wire_api = "completions"` 立即返回 `400 UNSUPPORTED_CAPABILITY`；验证模型名严格按 `provider.wire_model > model > profile` 取值；
+   - 验证 P3（`runtime = "host"`）**保持原 `CODEX_HOME` 不变**，只读解析模拟 `<codexHome>/config.toml` 中的 `[mcp_servers.personal_db]` 并自动生成 `-c mcp_servers.personal_db.enabled=false`、`-c model_provider="openai"`、`-c features.hooks=false`、`-c 'projects."<cwd>".trust_level="untrusted"'`，且命令行参数中不含任何 Token 字面量；
+   - 验证 `Scrubber` 精确擦除模拟 `auth.json` Token、`Bearer eyJ...` 与 `sk-...`。
+2. **`internal/bridge/bridge_test.go` & `internal/appserver/client_test.go`**：
+   - 验证 `mcp_servers.sofa` 与两个包含同名工具 `query` 的外部 `mcp_servers.{alpha,beta}` 命名空间完全隔离；外部 MCP 在 `PreToolUse` `allow=false` 时直接向模型返回含 `deny_reason` + `additional_context` 的 `isError: true` 且不发 `PostToolUse`；
+   - 验证 `mcpServer/elicitation/request` 精确回复 `{"action":"decline","content":null}`、未知带 `id` 请求回复 `-32601` 不挂起；验证 `fileChange`（无 `exitCode`）成功时 `PostToolUse(succeeded=true)`。
+3. **`internal/server/server_test.go`（驱动编译的 `testdata/fakecodex` 真实子进程）**：
+   - 完整覆盖 7 个 RPC、Host `workspace-write` 沙箱 `writable_roots`、容器 `danger-full-access`、QC `read-only`、`AbortTurn` (`turn/interrupt`) 与 `ResumeSession`。
 
 ### 本切片独立验收命令
 

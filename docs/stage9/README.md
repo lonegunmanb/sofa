@@ -71,15 +71,17 @@
 
 详见上位架构真源 [codex-and-claude-harness-plugins-design.md](./codex-and-claude-harness-plugins-design.md)，核心冻结约束如下：
 
-1. **本机免配凭据严格仅限 `sandbox.runtime = "host"`**：
-   - 容器沙箱（`podman`/`docker`/`nerdctl`/`kirk`）永不挂载宿主机 `~/.codex` 或 `~/.claude`，且强制将 `CODEX_HOME` / `CLAUDE_CONFIG_DIR` 重定向至 `session_store_directory` 下的会话隔离目录；若容器模式下既无 `model_provider` 也无 `harness.env_refs` 显式密钥，`OpenSession` 立即返回 `ERROR_CATEGORY_AUTHENTICATION` (`401`)。
-   - 仅当 `sandbox.runtime = "host"` 且未配置外部 `model_provider` / 显式密钥时，插件才复用宿主机 `codex login`（`~/.codex/auth.json` + 系统 Keyring）或 `claude auth login`（`~/.claude/.credentials.json` + 系统钥匙串）凭据，并前置剥离宿主机 Shell 中的野生 `OPENAI_*` / `ANTHROPIC_*` 环境变量以杜绝静默串号计费。
-2. **正交 `model_provider` 与防泄密硬隔离**：
-   - `sofa-harness-codex` 支持 `supported_provider_types = ["openai", "azure"]`（自定义 `base_url`、`wire_api`、`http_headers`、`SOFA_CODEX_PROVIDER_KEY`），强制启用 `shell_environment_policy.exclude` 防止 Shell 子进程读取模型密钥；
-   - `sofa-harness-claude` 支持 `supported_provider_types = ["anthropic"]`（自定义兼容 `/v1/messages` 的 `ANTHROPIC_BASE_URL`、`ANTHROPIC_API_KEY` / `apiKeyHelper`、`ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_CUSTOM_HEADERS`），**严禁使用 `bypassPermissions`**（改用容器 `root` 安全的 `permission_mode="default"` + `can_use_tool` + 链首 `PreToolUse`），并在 `mcp__sofa__<name>` 与原始 `HostToolSpec.name` 间透明映射且杜绝双重拦截。
+1. **本机免配凭据严格仅限 `sandbox.runtime = "host"`（且严禁暴露 `options` 测试后门）**：
+   - 容器态判定严禁读取用户可控的 `harness.options` JSON（单测仅走代码构造器注入）；顶层最先校验 `options.auth_mode = "host"` 与容器/P1/P2 显式密钥冲突（分别立返 `401`/`400`）。
+   - 容器沙箱（`podman`/`docker`/`nerdctl`/`kirk`）永不挂载宿主机 `~/.codex` 或 `~/.claude`，强制使用 `session_store_directory` 下的隔离目录；无 `model_provider` 且无显式密钥时立即返回 `401 AUTHENTICATION`。
+   - 仅当 `sandbox.runtime = "host"` 且未配外部密钥时复用宿主机登录态：**Codex 保持原 `CODEX_HOME`**（保障基于 `CODEX_HOME` 路径哈希的系统 Keyring 键与 `auth.json` 正常解析），启动前只读扫描 `config.toml` 生成 `-c mcp_servers.<existing>.enabled=false` 及 `model_provider="openai"` / `features.hooks=false` / `projects."<cwd>".trust_level="untrusted"` 阻断野生污染；**Claude** 强制开启 `strict_mcp_config=True`、`CLAUDE_CODE_DISABLE_AUTO_MEMORY="1"` 与 `ENABLE_CLAUDEAI_MCP_SERVERS="false"`。
+2. **正交 `model_provider`、自包含打包与零泄密硬隔离**：
+   - 两款插件在容器与 `-host` 下均 **100% 自包含底层 CLI 二进制**（`codex` 内置锁定版本与 SHA-256 的官方静态 `bin/codex[.exe]`；`claude` 内置独立 CPython 3.12 与 `claude-agent-sdk` Wheel 中的 `_bundled/claude[.exe]`），用户无需预先安装 `codex` 或 `claude` Code；
+   - `sofa-harness-codex` 仅支持 `wire_api = "responses"`（`"completions"` 立返 `400`），按独立 `--server <name>` 桥接 `sofa` 与外部 `mcp_servers`（`-c` 命令行零敏感值），Host Work 默认启用带缓存 `writable_roots` 的 `workspace-write` 沙箱；
+   - `sofa-harness-claude` 在 P1/P2 下通过插件内 **`127.0.0.1:0` 内存反向代理**（`follow_redirects=False`、零缓冲流式 SSE）注入鉴权头，使 `claude` CLI 与 `Bash` 子进程零真实密钥驻留；主仓 `internal/session/gates.go` `isReadOnlyBuiltInTool` 大小写不敏感兼容 `"Read"`/`"Grep"` 等只读工具。
 
 | 切片编号 | 蓝图文档 | 核心交付范围（严格限制单切片文件数与认知负荷） | 前置依赖 |
 | :--- | :--- | :--- | :---: |
-| **`130`** | [130-plugin-codex-harness.md](./130-plugin-codex-harness.md) | `plugins/sofa-harness-codex`（独立 Go 模块）：`codex app-server` JSON-RPC 2.0 驱动、自举 `--mcp-stdio-bridge`、三级凭据与 `runtime="host"` 门禁、跨平台打包器与离线 `go test ./...` | 无 |
-| **`131`** | [131-plugin-claude-harness.md](./131-plugin-claude-harness.md) | `plugins/sofa-harness-claude`（独立 Python `uv` 工程）：`AutoMTLS` DER 握手、`ClaudeSDKClient` 适配、`mcp__sofa__*` 进程内桥接、容器 `root` 安全钩子链、`runtime="host"` 门禁、`uv` Linux 打包器与离线 `pytest` | 无 |
-| **`132`** | [132-plugin-installer-and-harness-e2e.md](./132-plugin-installer-and-harness-e2e.md) | `scripts/install-local-plugins.go` 四插件扩展（支持 `-only` 与 `-host`）+ 容器/Host 双模 Tier 2 真实端到端集成测试（含容器无凭据 `401` 拦截与 Host 本机凭据放行断言）+ 契约文档更新 | `130`, `131` |
+| **`130`** | [130-plugin-codex-harness.md](./130-plugin-codex-harness.md) | `plugins/sofa-harness-codex`（独立 Go 模块）：`codex app-server` 全兜底客户端、多命名空间 `--mcp-stdio-bridge`、P3 `config.toml` 只读反污染、Host `workspace-write`、锁定 SHA-256 打包器与离线单测 | 无 |
+| **`131`** | [131-plugin-claude-harness.md](./131-plugin-claude-harness.md) | `plugins/sofa-harness-claude`（独立 Python `uv` 工程）：`AutoMTLS` 握手、`127.0.0.1:0` 零缓冲内存反向代理、真实 `ClaudeAgentOptions` 适配、`_bundled/claude` 跨平台自包含打包器与离线 `pytest` | 无 |
+| **`132`** | [132-plugin-installer-and-harness-e2e.md](./132-plugin-installer-and-harness-e2e.md) | `gates.go` 3 行大小写兼容 + `install-local-plugins.go` 四插件自包含安装（保留 `-skip-agy-sdk`）+ 容器（`golang:1.27` glibc）/Host 双模 Tier 2 联调与契约文档更新 | `130`, `131` |
