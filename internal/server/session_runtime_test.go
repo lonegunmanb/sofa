@@ -304,3 +304,51 @@ func TestSessionRuntimeDigestCloneIsolatesCallers(t *testing.T) {
 	assert.Equal(t, int64(10), original.roles["worker"].usage.InputTokens)
 	assert.NotContains(t, original.roles, "gatekeeper")
 }
+
+// sessionRuntimeOversizedLine exceeds the digest's per-line retention ceiling. A single such line
+// used to abort bufio.Scanner with ErrTooLong and wipe the whole digest.
+func sessionRuntimeOversizedLine(prefix string) string {
+	return strings.Repeat(prefix, (4*1024*1024)/len(prefix)+1024)
+}
+
+// TestSummarizeSessionRuntime_OversizedLineIsSkippedWithoutWipingDigest proves an oversized junk
+// line never aborts the digest: the events before and after it are still reported.
+func TestSummarizeSessionRuntime_OversizedLineIsSkippedWithoutWipingDigest(t *testing.T) {
+	body := strings.Join([]string{
+		`{"kind":"assistant_usage","session_role":"worker","round":1,"session_id":"work-sess-1","usage":{"input_tokens":10,"output_tokens":2}}`,
+		sessionRuntimeOversizedLine("x"),
+		`{"kind":"assistant_usage","session_role":"qc","round":2,"session_id":"qc-sess-2","usage":{"input_tokens":4,"output_tokens":1}}`,
+	}, "\n") + "\n"
+
+	digest, err := summarizeSessionRuntime(strings.NewReader(body))
+	require.NoError(t, err, "an oversized line must be skipped, never surfaced as bufio.ErrTooLong")
+	require.NotNil(t, digest)
+	assert.Equal(t, string(SessionPhaseQC), digest.activePhase)
+
+	require.Contains(t, digest.roles, "worker")
+	assert.Equal(t, "work-sess-1", digest.roles["worker"].sessionID)
+	require.NotNil(t, digest.roles["worker"].usage)
+	assert.EqualValues(t, 10, digest.roles["worker"].usage.InputTokens)
+
+	require.Contains(t, digest.roles, "qc")
+	assert.Equal(t, 2, digest.roles["qc"].round)
+	require.NotNil(t, digest.roles["qc"].usage)
+	assert.EqualValues(t, 4, digest.roles["qc"].usage.InputTokens)
+}
+
+// TestSummarizeSessionRuntime_OversizedTrailingLineKeepsEarlierDigest covers an oversized final
+// line without a trailing newline, which is how a truncated/streaming log often ends.
+func TestSummarizeSessionRuntime_OversizedTrailingLineKeepsEarlierDigest(t *testing.T) {
+	body := `{"kind":"assistant_usage","session_role":"worker","round":3,"session_id":"work-sess-3","usage":{"input_tokens":9,"output_tokens":3}}` +
+		"\n" + sessionRuntimeOversizedLine("y")
+
+	digest, err := summarizeSessionRuntime(strings.NewReader(body))
+	require.NoError(t, err)
+	require.NotNil(t, digest)
+
+	require.Contains(t, digest.roles, "worker")
+	assert.Equal(t, "work-sess-3", digest.roles["worker"].sessionID)
+	assert.Equal(t, 3, digest.roles["worker"].round)
+	require.NotNil(t, digest.roles["worker"].usage)
+	assert.EqualValues(t, 9, digest.roles["worker"].usage.InputTokens)
+}

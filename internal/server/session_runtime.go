@@ -76,60 +76,114 @@ func phaseForSessionRole(role string) string {
 	}
 }
 
+// sessionRuntimeMaxLineBytes bounds one retained JSONL record. A longer line is skipped as a unit
+// instead of aborting the digest, matching the resilience of internal/server/log_window.go.
+const sessionRuntimeMaxLineBytes = 4 * 1024 * 1024
+
 // summarizeSessionRuntime reads a session JSONL log and returns the active phase plus per-role
-// session identity and accumulated usage. Malformed lines and unattributed events are skipped.
-// Empty or wholly unattributable input returns (nil, nil).
+// session identity and accumulated usage. Malformed lines and unattributed events are skipped, and
+// an oversized line is discarded without losing the later valid lines. Empty or wholly
+// unattributable input returns (nil, nil).
 func summarizeSessionRuntime(r io.Reader) (*runtimeDigest, error) {
 	if r == nil {
 		return nil, nil
 	}
-	scanner := bufio.NewScanner(r)
-	scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	reader := bufio.NewReaderSize(r, 64*1024)
 
 	var digest *runtimeDigest
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" {
+	for {
+		line, err := readSessionRuntimeLine(reader, sessionRuntimeMaxLineBytes)
+		if len(line) > 0 {
+			digest = accumulateSessionRuntimeLine(digest, string(line))
+		}
+		if err == nil {
 			continue
 		}
-		var ev daemon.LogEvent
-		if err := json.Unmarshal([]byte(line), &ev); err != nil {
-			continue
+		if errors.Is(err, io.EOF) {
+			return digest, nil
 		}
-		phase := phaseForSessionRole(ev.SessionRole)
-		if phase == "" {
-			continue
-		}
-		if digest == nil {
-			digest = &runtimeDigest{roles: map[string]*roleRuntimeDigest{}}
-		}
-		digest.activePhase = phase
-
-		role := digest.roles[ev.SessionRole]
-		if role == nil {
-			role = &roleRuntimeDigest{}
-			digest.roles[ev.SessionRole] = role
-		}
-		if id := strings.TrimSpace(ev.SessionID); id != "" {
-			role.sessionID = id
-		}
-		if ev.Round > 0 {
-			role.round = ev.Round
-		}
-		if ev.Kind == "assistant_usage" && ev.Usage != nil {
-			if role.usage == nil {
-				role.usage = &harnessruntime.TokenUsage{}
-			}
-			role.usage.InputTokens += ev.Usage.InputTokens
-			role.usage.OutputTokens += ev.Usage.OutputTokens
-			role.usage.ReasoningTokens += ev.Usage.ReasoningTokens
-			role.usage.CacheReadTokens += ev.Usage.CacheReadTokens
-		}
-	}
-	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	return digest, nil
+}
+
+// readSessionRuntimeLine reads one newline-terminated record, retaining at most max bytes. An
+// oversized line is consumed through its newline and reported as an empty skipped line, so a
+// single pathological record can never abort the scan with bufio.ErrTooLong.
+func readSessionRuntimeLine(r *bufio.Reader, max int) ([]byte, error) {
+	var (
+		line      []byte
+		oversized bool
+	)
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if !oversized {
+			if len(line)+len(chunk) > max {
+				oversized = true
+				line = nil
+			} else {
+				line = append(line, chunk...)
+			}
+		}
+		switch {
+		case err == nil:
+			if oversized {
+				return nil, nil
+			}
+			return line, nil
+		case errors.Is(err, bufio.ErrBufferFull):
+			continue
+		case errors.Is(err, io.EOF):
+			if oversized {
+				return nil, io.EOF
+			}
+			return line, io.EOF
+		default:
+			return nil, err
+		}
+	}
+}
+
+// accumulateSessionRuntimeLine folds one JSONL line into the digest. It preserves the last-wins
+// identity/round semantics and the accumulated usage semantics of the previous scanner loop.
+func accumulateSessionRuntimeLine(digest *runtimeDigest, raw string) *runtimeDigest {
+	line := strings.TrimSpace(raw)
+	if line == "" {
+		return digest
+	}
+	var ev daemon.LogEvent
+	if err := json.Unmarshal([]byte(line), &ev); err != nil {
+		return digest
+	}
+	phase := phaseForSessionRole(ev.SessionRole)
+	if phase == "" {
+		return digest
+	}
+	if digest == nil {
+		digest = &runtimeDigest{roles: map[string]*roleRuntimeDigest{}}
+	}
+	digest.activePhase = phase
+
+	role := digest.roles[ev.SessionRole]
+	if role == nil {
+		role = &roleRuntimeDigest{}
+		digest.roles[ev.SessionRole] = role
+	}
+	if id := strings.TrimSpace(ev.SessionID); id != "" {
+		role.sessionID = id
+	}
+	if ev.Round > 0 {
+		role.round = ev.Round
+	}
+	if ev.Kind == "assistant_usage" && ev.Usage != nil {
+		if role.usage == nil {
+			role.usage = &harnessruntime.TokenUsage{}
+		}
+		role.usage.InputTokens += ev.Usage.InputTokens
+		role.usage.OutputTokens += ev.Usage.OutputTokens
+		role.usage.ReasoningTokens += ev.Usage.ReasoningTokens
+		role.usage.CacheReadTokens += ev.Usage.CacheReadTokens
+	}
+	return digest
 }
 
 // sessionDetailFromSummary converts a persisted configured summary into its wire DTO.
