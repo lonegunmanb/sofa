@@ -1256,6 +1256,13 @@ async function copyWorkBranch() {
   overscroll-behavior: contain;
 }
 
+/* Children keep their intrinsic height and let the body scroll. Without this the flex algorithm
+   compresses the board stream (`min-height: 0`) and paints bubbles / decision cards over the
+   interject and rerun forms, so clicks land on the wrong control. */
+.inline-panel-body.custom-scroll > * {
+  flex-shrink: 0;
+}
+
 .inline-panel-logs-body {
   overflow: hidden;
 }
@@ -1307,6 +1314,7 @@ async function copyWorkBranch() {
 
 .inline-actions-bar {
   display: flex;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   gap: 0.5rem;
   margin-bottom: 0.5rem;
@@ -1314,9 +1322,9 @@ async function copyWorkBranch() {
 
 .conversation-stream {
   display: flex;
+  flex: 0 0 auto;
   flex-direction: column;
   gap: 0.45rem;
-  min-height: 0;
 }
 
 .bubble {
@@ -1374,6 +1382,10 @@ async function copyWorkBranch() {
 .archived-section .conversation-stream {
   margin-top: 0.4rem;
   max-height: 220px;
+  /* Capped height needs its own scroller now that the stream never shrinks, otherwise the
+     archived bubbles would spill over the message/rerun forms below. */
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .rerun-form,
