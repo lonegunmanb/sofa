@@ -1,7 +1,7 @@
 # 分片 146：`NodeActor`、`MergeActor` 与 `RunActor`（`after` 动作及轮询 `trap` 占槽/释放）全链路 `tolerations` 调度接线
 
 > **上位规范**：执行本分片前必须完整通读 [README.md](./README.md) 与 [worker-taints-tolerations-and-lifecycle-events-design.md](./worker-taints-tolerations-and-lifecycle-events-design.md) §2.2、§2.3。
-> **前置依赖**：`144`（全块 `applyeval` `tolerations` 动态求值）、`145`（`ProcessRegistryActor` `ClaimSlotReq.{Tolerations,TaskKind,NoQueue}` 与 `UpdateTaints`）。
+> **前置依赖**：`129c`（`MergeActor` 模型驱动生成版 `internal/actor/gen/merge` 已硬接线上线，老包 `internal/actor/merge/types.go` 提供共享协议 DTO）、`144`（全块 `applyeval` `tolerations` 动态求值）、`145`（`ProcessRegistryActor` `ClaimSlotReq.{Tolerations,TaskKind,NoQueue}` 与 `UpdateTaints`）。
 
 ---
 
@@ -10,9 +10,9 @@
 - **唯一目标**：将任务级动态求值出的 `Tolerations` 与统一的 `ClaimSlot` / `ReleaseSlot` 槽位生命周期打通至全部 4 类落 Worker 执行的任务入口：
   1. **`NodeActor`（`internal/actor/node`）**：
      - `ClaimSlotReq` 填充 `Tolerations: slices.Clone(spec.Worker.Tolerations)` 与 `TaskKind: "worker"`（`worker`、`dynamic_worker` 实例与 `serialized_worker` 实例已由 `RunActor` 调 `applyeval.EvalReadyWorker` 动态求值后填入 `StartOrResumeReq.Worker.Tolerations`）；
-  2. **`MergeActor`（`internal/actor/merge` + `internal/actor/run` 流式入队侧）**：
-     - `merge.EnqueueCandidateReq` 与持久化排队票据 `MergeTicket`（`internal/actor/merge/types.go`）新增 `Tolerations []string`；
-     - `RunActor` 流式合并（`run_actor.go:3126-3153`）：① 在 `areMergeBaseDepsSucceeded`（`run_actor.go:6952-6991`）中通过 `readCtyStringAttr(mergeNode.Config, "tolerations_expr")` 解析引用块并入必等前置依赖（防止引用了上游候选 `worker` 输出的 `tolerations` 抢跑求值失败）；② 调用 `applyeval.EvalMergeBase` 取得 `mat.Tolerations`，并在第 `3148-3153` 行 `diverge` 节点覆盖分支显式补齐 `mat.Tolerations = slices.Clone(overridden.Tolerations)`；③ 随 `EnqueueCandidateReq` 传入 `MergeActor`，`MergeActor` 在 `ClaimSlotReq` 中透传 `Tolerations: slices.Clone(ticket.Tolerations)` 与 `TaskKind: "merge"`；
+  2. **`MergeActor`（共享协议 `internal/actor/merge/types.go` + 线上生成版 `internal/actor/gen/merge` + `internal/actor/run` 流式入队侧）**：
+     - `merge.EnqueueCandidateReq` 与持久化排队票据 `CandidateTicket`（`internal/actor/merge/types.go`）新增 `Tolerations []string`；
+     - `RunActor` 流式合并（`run_actor.go:3126-3153`）：① 在 `areMergeBaseDepsSucceeded`（`run_actor.go:6952-6991`）中通过 `readCtyStringAttr(mergeNode.Config, "tolerations_expr")` 解析引用块并入必等前置依赖（防止引用了上游候选 `worker` 输出的 `tolerations` 抢跑求值失败）；② 调用 `applyeval.EvalMergeBase` 取得 `mat.Tolerations`，并在第 `3148-3153` 行 `diverge` 节点覆盖分支显式补齐 `mat.Tolerations = slices.Clone(overridden.Tolerations)`；③ 随 `EnqueueCandidateReq` 传入线上 `gen/merge`（`MergeActor`），`gen/merge/effects.go` 在 `ClaimSlotReq` 中透传 `Tolerations: slices.Clone(ticket.Tolerations)` 与 `TaskKind: "merge"`；
   3. **`RunActor` `after` 链 `action` 步骤（覆盖 `TaskDispatcher` 与内联双路径、防热自旋退避与无死信 `OwnerActorType`）**：
      - `buildAfterStepRequest` 调 `applyeval.EvalAfterActionTolerations` 求值出当步 `Tolerations`，同步填入 `afterStepDispatch.tolerations` 与 `AfterStepTaskRequest.Tolerations`（覆盖 `run_actor.go:2368-2380` 的 `TaskDispatcher.DispatchAfterStep` 生产路径与 `go a.dispatchAfterStep` 单测回退路径）；
      - **废弃无租约裸选机（三态沙箱需求映射）**：`executeAfterStepTask` 改用 `SlotManager.ClaimSlot` 申请租约键 `fmt.Sprintf("after-action/%s/%s/e%d/s%d", runID, hostCanon, epoch, stepIndex)`，固定填 `OwnerActorType: registry.EphemeralSyncOwnerActorType`（`"TaskDispatcher"`）、`OwnerActorID: runID`、`RunID: runID`、`NodeAddr: hostCanon`、`TaskKind: "action"`、`Tolerations: tolerations`；沙箱需求按三态映射：① `Sandbox.Runtime == ""`（`git_push`/`github_pr` 及合成空沙箱单测）→ `RequireHostSandbox: false, RequiredArch: ""`, 默认最小资源地板；② `Sandbox.Runtime == "host"` → `RequireHostSandbox: true, RequiredArch: ""`, `SchedulerDemandFor(Sandbox)`；③ 容器运行时 → `RequireHostSandbox: false, RequiredArch: req.RequiredArch`, `SchedulerDemandFor(Sandbox)`；
@@ -32,7 +32,7 @@
 | 操作 | 相对路径 | 修改范围 |
 | :---: | :--- | :--- |
 | Modify | `internal/actor/node/actor.go`、`node_test.go` | `ClaimSlotReq` 传入 `Tolerations: spec.Worker.Tolerations`、`TaskKind: "worker"` |
-| Modify | `internal/actor/merge/types.go`、`actor.go`、`merge_test.go` | `EnqueueCandidateReq.Tolerations`、排队票据持久化 `Tolerations`、`ClaimSlotReq` 传入 `Tolerations` 与 `TaskKind: "merge"` |
+| Modify | `internal/actor/merge/types.go`、`internal/actor/gen/merge/{domain,effects,merge_test}.go` | `EnqueueCandidateReq.Tolerations`、排队票据持久化 `Tolerations`、线上 `gen/merge` `ClaimSlotReq` 传入 `Tolerations` 与 `TaskKind: "merge"`（不动老包手写状态机） |
 | Modify | `internal/actor/run/types.go`、`run_actor.go`、`after_chain.go`、`after_chain_poll.go`、`task_dispatcher.go` | `RunActor.Options.SlotManager` 与 **`TaskDispatcherOptions.SlotManager`** 双路径注入、`AfterStepTaskRequest.Tolerations`、`TrapPollTaskRequest.Tolerations`、`areMergeBaseDepsSucceeded` `tolerations_expr` 前置门控、`diverge` `mat.Tolerations` 覆盖拷贝、`after` `action` 带退避 `QUEUED_SLOT` 重试与取消释放、`poll_trap` `NoQueue: true` 占槽即放 |
 | Modify | `internal/actor/run/run_actor_test.go`（或新建 `after_taints_test.go`） | 全链路上游动态输出 → `worker`/流式 `merge`/`diverge merge`/`action`/`poll_trap` 污点调度、耗时 `action` 防提前误报 `drained`、同步/异步双模式下全员污点 `action` `QUEUED_SLOT` 零自旋退避与取消释放单测 |
 | Modify | `internal/cli/server_cmd.go` | 将已有 `regStub` 同时赋给 `run.Options.SlotManager` 与 `NewDefaultTaskDispatcher` 的 `TaskDispatcherOptions.SlotManager` |
@@ -43,8 +43,8 @@
 
 ### Step 1（Red）：编写失败单测
 
-1. **`internal/actor/node/node_test.go` & `internal/actor/merge/merge_test.go`**：
-   - 断言 `NodeActor` 与 `MergeActor` 调用 `fakeSlotManager.ClaimSlot` 时准确携带 `Tolerations` 与 `TaskKind`（`"worker"` / `"merge"`）。
+1. **`internal/actor/node/node_test.go` & `internal/actor/gen/merge/merge_test.go`**：
+   - 断言 `NodeActor` 与线上 `gen/merge` `MergeActor` 调用 `fakeSlotManager.ClaimSlot` 时准确携带 `Tolerations` 与 `TaskKind`（`"worker"` / `"merge"`）。
 2. **`internal/actor/run/after_taints_test.go`**：
    - **场景 A（防提前排干核心回归）**：Worker `w1` 完成宿主 `worker.build` 主任务释放主槽位后，进入耗时 `after = [action.tool.deploy]`；在 `ExecuteAction` 阻塞执行期间，向 `w1` 打上 `["upgrading"]` 污点——断言此时 `w1.ActiveSlots == 1`（**绝不提前发出 `drained` 事件**！），直到 `ExecuteAction` 返回触发 `ReleaseSlot` 后，`w1.ActiveSlots` 才从 `1 -> 0` 并精确发出 1 条 `drained` 事件！
    - **场景 B（全员打污点时 `action` 零自旋退避排队、取消释放与解封自愈）**：集群唯一机器 `w1` 被打上 `["maint"]`，在同步模式（`TaskDispatcher == nil`）下派发未容忍该污点的 `action.git_push.push`——断言不会递归栈溢出或重复刷事件，step 稳定停在 `QUEUED_SLOT`（`NextSlotRetryAt > now`）；验证 `PauseRun(immediate)` / `DeleteRun` 会主动从 `ProcessRegistryActor.PendingQueue` 释放该排队项；在未取消场景下推进虚拟时钟越过 `NextSlotRetryAt` 并清空 `w1` 污点后调用 `Reconcile`，`action.git_push.push` 自动获槽成功（且 `task_started` 事件携带非空 `run_id` 与 `node_addr`），Run 转为 `SUCCEEDED`！
@@ -52,7 +52,7 @@
 
 运行红灯验证：
 ```powershell
-go test ./internal/actor/node/... ./internal/actor/merge/... ./internal/actor/run/... -count=1
+go test ./internal/actor/node/... ./internal/actor/gen/merge/... ./internal/actor/run/... -count=1
 ```
 
 ---

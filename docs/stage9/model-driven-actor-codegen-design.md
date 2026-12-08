@@ -42,10 +42,10 @@
 | `internal/specgen/gen_tla.go` | `specgen` | `126` | 生成单 Actor `*.tla`/`.cfg`（显式 `sf_wake`、队首消费型 `outbox`、环境集合判空零 ABA 世代归约、函数推导 `range`、`WF_vars`） |
 | `internal/tlcrunner/runner.go`、`smart.go` | `tlcrunner` | `126`, `129` | 向上查找 `go.mod` 定位仓库根路径，管理 `proofs.lock.json` 内容指纹与 Actor 交互影响图智能增量 TLC 执行 |
 | `scripts/fetch-tla2tools.*` + `scripts/verify-tla.*` | 脚本 | `126`, `129` | `tla2tools.jar` 拉取校验与本地（`--update-lock`）/ CI（`--check-lock --base-ref`）智能增量模型检验入口 |
-| `contracts/actors/merge_spec.go` | `actors` | `127` | M1：`MergeActor` 时序规格（按 `ClaimKey` 追踪释放、全回退分支 `WakeSelf` 防饿死） |
-| `internal/actor/merge/domain/*.go` + `*.gen.go` + `effects.go` | `domain` / `merge` | `127` | M1：纯合并领域逻辑 + 生成 `MergeActor` + 薄外部适配器（`TransformOutgoing` 刷同世代 SHA） |
-| `contracts/actors/registry_spec.go` | `actors` | `128` | M2a：`ProcessRegistryActor` 多机规格（`WorkerMaxSlots`、`DEAD` 禁重注册、`OnReportSuspect`、排空活性） |
-| `internal/actor/registry/domain/*.go` + `*.gen.go` + `effects.go` | `domain` / `registry` | `128` | M2a：零改动封装 `wontonsched` + 生成 `ProcessRegistryActor` + 同步/异步探测适配器 |
+| `contracts/actors/merge_spec.go` | `actors` | `127`, `129c` | M1：`MergeActor` 时序规格（移除 `//sofa:compose_only`，`DispatchPhase` 两阶段单切点 + `kind=Set` `PendingReleases` + `SetPeek` 补偿释放） |
+| `internal/actor/gen/merge/domain/*.go` + `*.gen.go` + `effects.go` | `domain` / `merge` | `129c` | M1 渐进双轨生产版：老包 `internal/actor/merge` 保留不动提供共享协议 DTO，生成代码落入 `gen/merge` 并在 `server_cmd.go` 硬接线接管线上 |
+| `contracts/actors/registry_spec.go` | `actors` | `128`, `129d` | M2a：`ProcessRegistryActor` 多机规格（`WorkerMaxSlots`、`DEAD` 禁重注册、`OnReportSuspect`、排空活性、富 DTO `DomainResp`） |
+| `internal/actor/gen/registry/domain/*.go` + `*.gen.go` + `effects.go` | `domain` / `registry` | `129d` | M2a 渐进双轨生产版：删除孤立影子包 `internal/actor/process`，老包 `internal/actor/registry` 保留不动提供共享协议 DTO，生成代码落入 `gen/registry` 并在 `server_cmd.go` 硬接线接管线上 |
 | `internal/specgen/gen_compose.go` + `contracts/actors/merge_registry_compose.go` | `specgen` / `actors` | `129` | M2b：双步在途 RPC 通道 + 消费型 Outbox 跨组件联合编译与 `MergeRegistryCluster.tla` 验证 |
 | `verification/tla/generated/*`（含 `proofs.lock.json`） | TLA+ / JSON | `127`–`129` | 生成并提交入库的 `Merge.tla`/`.cfg`、`ProcessRegistry.tla`/`.cfg`、`MergeRegistryCluster.tla`/`.cfg` 及确定性证明指纹账本 `proofs.lock.json` |
 
@@ -82,8 +82,11 @@ func (c *Ctx) WakeSelf(targetMethod, reason string)                             
 func (c *Ctx) ScheduleReminder(name string, ttl time.Duration, bind ...any)         {}
 func (c *Ctx) CancelReminder(name string)                                           {}
 
-// Eval 标记调用 Domain 接口方法并提取有限分支枚举 TOut（强制 switch 100% 完备覆盖）。
+// Eval 标记调用 Domain 或 Effects 接口方法并提取有限分支枚举 TOut（强制 switch 100% 完备覆盖）。
 func Eval[TOut comparable](call TOut) TOut { return call }
+
+// DomainResp 声明动作直接透传最近一次 Domain 写方法返回的富业务响应结构体 TResp（分片 129b）。
+func DomainResp[TResp any]() TResp { var z TResp; return z }
 
 // PinID 显式钉住跨 Effects 切点保持不变的业务主键标量（如队首提取的 ticketID / claimKey），与可变状态快照区分。
 func PinID[T comparable](id T) T { return id }
@@ -91,6 +94,7 @@ func PinID[T comparable](id T) T { return id }
 // 1) 无序有限集合原语（统一约束 T cmp.Ordered，底层排序去重 []T <-> TLA+ SUBSET Domain）
 func SetHas[T cmp.Ordered](set []T, item T) bool { return false }
 func SetLen[T cmp.Ordered](set []T) int          { return 0 }
+func SetPeek[T cmp.Ordered](set []T) T           { var z T; return z }
 func SetAdd[T cmp.Ordered](set *[]T, item T)     {}
 func SetDel[T cmp.Ordered](set *[]T, item T)     {}
 

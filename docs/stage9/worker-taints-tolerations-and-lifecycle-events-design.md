@@ -3,7 +3,7 @@
 > - **文档状态**：经全仓源码交叉审计与多轮 `/grill-me` 决策收敛定稿（2026-12-08）
 > - **所属阶段与轨道**：阶段九（Stage 9）**Track E（Worker 污点与任务容忍度调度、四类 Worker 生命周期事件、REST/MCP/CLI/Web UI 污点管控与零竞态排干等待，共 9 个保姆级单领域微切片 `143`–`151`）**
 > - **上位契约**：[hcl-contract.md](../hcl-contract.md)、[architecture-contract.md](../architecture-contract.md)、[mcp-and-sep3415-events-design.md](../stage8/mcp-and-sep3415-events-design.md)
-> - **覆盖包范围**：`internal/spec/`、`internal/{worker,merge,action,trap}/spec/`、`internal/planner/`、`internal/applyeval/`、`internal/diverge/`、`internal/actor/{registry,node,merge,run}/`、`internal/worker/daemon/`、`internal/server/`、`internal/mcpserver/`、`internal/cli/`、`internal/uidemo/`、`web/`
+> - **覆盖包范围**：`internal/spec/`、`internal/{worker,merge,action,trap}/spec/`、`internal/planner/`、`internal/applyeval/`、`internal/diverge/`、`internal/actor/{registry,node,merge,run}/`、`internal/actor/gen/{registry,merge}/`（`129c`/`129d` 渐进双轨硬接线生产状态机）、`internal/worker/daemon/`、`internal/server/`、`internal/mcpserver/`、`internal/cli/`、`internal/uidemo/`、`web/`
 
 ---
 

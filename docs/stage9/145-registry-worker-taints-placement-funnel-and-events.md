@@ -1,13 +1,13 @@
 # 分片 145：`ProcessRegistryActor` 污点集合状态、`Tainted` 准入漏斗、心跳污点回传与四类生命周期事件发布
 
-> **上位规范**：执行本分片前必须完整通读 [README.md](./README.md) 与 [worker-taints-tolerations-and-lifecycle-events-design.md](./worker-taints-tolerations-and-lifecycle-events-design.md) §2.1、§2.3、§2.4、§2.5。
-> **前置依赖**：`143`（`internal/spec/taints.go` 的 `NormalizeTaintSet` 与 `ToleratesAll`）。
+> **上位规范**：执行本分片前必须完整通读 [README.md](./README.md)、[129d-gen-registry-actor-cutover-and-process-cleanup.md](./129d-gen-registry-actor-cutover-and-process-cleanup.md) 与 [worker-taints-tolerations-and-lifecycle-events-design.md](./worker-taints-tolerations-and-lifecycle-events-design.md) §2.1、§2.3、§2.4、§2.5。
+> **前置依赖**：`129d`（`ProcessRegistryActor` 模型驱动生成版 `internal/actor/gen/registry` 已硬接线上线，老包 `internal/actor/registry` 仅承载共享协议 DTO 与 `ClientStub`）、`143`（`internal/spec/taints.go` 的 `NormalizeTaintSet` 与 `ToleratesAll`）。
 
 ---
 
 ## 1. 本分片唯一目标与禁区（给开发 Agent 的硬边界）
 
-- **唯一目标**：**仅修改 `internal/actor/registry/` 单包**，在生产 `ProcessRegistryActor` 中闭环实现：
+- **唯一目标**：遵循 `129d` 渐进式双轨架构——**仅在老包 `internal/actor/registry/` 中扩充共享协议 DTO（`types.go`）与 `ClientStub.UpdateTaints`（不动老手写状态机逻辑），并在模型驱动线上真源 `contracts/actors/registry_spec.go` + `internal/actor/gen/registry/` 中闭环实现**：
   1. **Worker 污点持久化与动态变更 RPC（`UpdateTaints`）**：
      - `ProcessRecord` 新增 `Taints []string`（`json:"taints,omitempty"`）；`RegisterProcessReq` 新增 `Taints []string`（新注册时校验并写入；同存活 `process_id` 重发 `RegisterProcess` 刷新容量时**保留**既有 `existing.Taints` 不被覆盖）；
      - `HeartbeatResp` 新增 `Taints []string` 与 `TaintsKnown bool`：在正常 `StatusHealthy` 以及 `exists == true && proc.Status == StatusDead`（`FenceRequired: true`）两条分支均回传该 `process_id` 的权威污点快照与 `TaintsKnown: true`，而在 `!exists` 分支返回 `TaintsKnown: false`（保护分片 `147` 旋转重注册瞬态失败时不丢失内存污点）；
@@ -32,18 +32,20 @@
           - `Heartbeat`、**同 `process_id` 重调 `RegisterProcess` 容量刷新（当原状态为 `StatusSuspect` 时）**、或 `applyProbeOutcomeLocked` 探测成功使 `SUSPECT -> HEALTHY`（自愈恢复）。
 - **严禁触碰的禁区**：
   - **严禁**修改 `internal/third_party/wontonsched/*`！
-  - **严禁**在本分片修改 `internal/actor/registry/` 以外的包（若外部测试对 `PlacementRejections.Summary()` 精确字符串有断言，先用 `Select-String "host_disabled="` 核实，仅 `internal/cli/workers_cmd.go` 自带独立镜像不受影响）。
+  - **严禁**手改 `*.gen.go`（必须更新 `contracts/actors/registry_spec.go` 后运行 `sofa-spec-gen` 与 `./scripts/verify-tla.ps1 -UpdateLock`），也**严禁**回退去维护老包 `internal/actor/registry` 中的旧手写状态机逻辑（老包仅更新共享协议 `types.go` 与 `ClientStub.UpdateTaints`）。
+  - **严禁**在本分片修改 `contracts/actors/`、`internal/actor/registry/`（仅协议类型/客户端桩）与 `internal/actor/gen/registry/` 以外的业务包。
 
 ---
 
-## 2. 精确修改文件清单（仅 `internal/actor/registry/` 单包）
+## 2. 精确修改文件清单（共享协议 DTO + 模型驱动 `gen/registry`）
 
 | 操作 | 相对路径 | 修改范围 |
 | :---: | :--- | :--- |
-| Modify | `internal/actor/registry/types.go` | `DefaultWorkerEventsTopic`、`TaintUpdateMode`、`UpdateTaintsReq`/`Resp`、`ErrWorkerNotFound`/`ErrWorkerDead`、`ProcessRecord.Taints`、`RegisterProcessReq.Taints`、`HeartbeatResp.{Taints,TaintsKnown}`、`ClaimSlotReq.{Tolerations,TaskKind,NoQueue}`、`PendingClaim.{Tolerations,TaskKind}`、`PlacementRejections.Tainted`、`WorkerLifecycleEvent` 与 `WorkerEventPublisher` |
-| Modify | `internal/actor/registry/scheduler.go` | `rankCandidates` 增加 `!corespec.ToleratesAll(req.Tolerations, proc.Taints)` → `outcome.rejections.Tainted++`；`hostsClaimOnEmpty` 与 `upsertPendingClaim` 同步纳入 `Tolerations` |
-| Modify | `internal/actor/registry/actor.go` | `UpdateTaints`、`RegisterProcess`、`Heartbeat`、`ClaimSlot`（含 `NoQueue` 与 `task_started`）、`ReleaseSlot`（`1 -> 0` `drained`）、`ReportSuspect`/`ReminderCall`/`ReportProbeResults`（`liveness_changed`，且 `DEAD` 清租约不发 `drained`）、`ClientStub.UpdateTaints` 与锁外 `publishWorkerEvents` |
-| Modify | `internal/actor/registry/scheduler_test.go`、`registry_test.go` | 全矩阵污点子集调度、排空预留驱逐、`NoQueue`、心跳回传以及 4 类生命周期事件的正反例单测 |
+| Modify | `internal/actor/registry/types.go`（及 `ClientStub` 所在文件） | 扩充全仓共享协议类型：`DefaultWorkerEventsTopic`、`TaintUpdateMode`、`UpdateTaintsReq`/`Resp`、`ErrWorkerNotFound`/`ErrWorkerDead`、`ProcessRecord.Taints`、`RegisterProcessReq.Taints`、`HeartbeatResp.{Taints,TaintsKnown}`、`ClaimSlotReq.{Tolerations,TaskKind,NoQueue}`、`PendingClaim.{Tolerations,TaskKind}`、`PlacementRejections.Tainted`、`WorkerLifecycleEvent`、`WorkerEventPublisher` 与 `ClientStub.UpdateTaints` |
+| Modify | `contracts/actors/registry_spec.go` + 生成产物 | 新增 `OnUpdateTaints` RPC 动作（联动 `DrainPhase` 复核/重设），重新生成 `internal/actor/gen/registry/*.gen.go`、`ProcessRegistry.tla` 与 `proofs.lock.json` |
+| Modify | `internal/actor/gen/registry/domain/*.go` | 纯领域 `rankCandidates` 增加 `!corespec.ToleratesAll(req.Tolerations, proc.Taints)` → `outcome.rejections.Tainted++`；`hostsClaimOnEmpty`、`upsertPendingClaim`、`UpdateTaints` 排空预留双向复核、`NoQueue`、`EphemeralSyncOwnerActorType` 与待发 `[]WorkerLifecycleEvent` 纯计算（`0` 告警通过 `cmd/hookspurity`） |
+| Modify | `internal/actor/gen/registry/effects.go`、`actor.go` | 锁外最佳努力发布 `publishWorkerEvents` 至 `sofa.worker.events` |
+| Modify | `internal/actor/gen/registry/scheduler_test.go`、`registry_test.go` | 全矩阵污点子集调度、排空预留驱逐、`NoQueue`、心跳回传以及 4 类生命周期事件的正反例单测 |
 
 ---
 
