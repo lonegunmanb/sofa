@@ -2975,6 +2975,7 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 		BundleDir:        req.BundleDir,
 		ImportsDir:       req.ImportsDir,
 		ToolsDir:         req.ToolsDir,
+		ToolIPCDir:       req.ToolIPCDir,
 		Env:              env,
 		AllocatedDevices: r.AllocatedDevices,
 	})
@@ -3015,9 +3016,10 @@ func defaultActionContainerExec(ctx context.Context, runtimeBin string, args []s
 	if len(stdin) > 0 {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	stdoutBuf := sandboxruntime.NewCappedBuffer(sandboxruntime.DefaultMaxCapturedStdioBytes + 1)
+	stderrBuf := sandboxruntime.NewCappedBuffer(sandboxruntime.DefaultMaxCapturedStdioBytes + 1)
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
 
 	runErr := cmd.Run()
 	stdout, stderr := stdoutBuf.String(), stderrBuf.String()

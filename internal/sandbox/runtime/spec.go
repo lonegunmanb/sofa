@@ -41,6 +41,13 @@ const (
 	ContainerSkillsDir       = "/.sofa/skills"
 	ContainerToolsDir        = "/.sofa/tools"
 	ContainerSessionStoreDir = "/.sofa/session-store"
+	// ContainerToolIPCDir is the workspace-external root of the out-of-band tool result channel.
+	// It is mounted writable but never part of the workspace, so a tool can hand a structured
+	// result back without it ever entering a commit or a QC diff.
+	ContainerToolIPCDir = "/.sofa/tool-ipc"
+	// NodeWorkToolIPCDir and NodeQCToolIPCDir are the per-role channels of a shared node container.
+	NodeWorkToolIPCDir = ContainerToolIPCDir + "/" + NodeWorkRole
+	NodeQCToolIPCDir   = ContainerToolIPCDir + "/" + NodeQCRole
 )
 
 // NodeContainerBlockingScript is the long-lived PID 1 of a node container: it traps
@@ -71,27 +78,30 @@ func (m BindMount) FlagValue() string {
 // secret env map: only fixed non-sensitive variables, validated HandshakeEnv entries, and
 // explicitly supplied Env (KEY=VALUE) entries for non-secret runtime plumbing are forwarded.
 type SessionMountLayout struct {
-	Sandbox              sandboxspec.SandboxConfig
-	HostOS               string
-	ContainerName        string
-	Detached             bool
-	PublishPluginPort    bool
-	ForAgentSession      bool
-	Entrypoint           string
-	WorkingDir           string
-	Args                 []string
-	HostWorkspaceDir     string
-	ReadOnlyWorkspace    bool
-	WritablePaths        []string
-	BundleDir            string
-	SkillsDir            string
-	ImportsDir           string
-	ArtifactsDir         string
-	ReadOnlyArtifacts    bool
-	ToolsDir             string
-	HarnessDir           string
-	SessionStoreDir      string
-	PluginSocketDir      string
+	Sandbox           sandboxspec.SandboxConfig
+	HostOS            string
+	ContainerName     string
+	Detached          bool
+	PublishPluginPort bool
+	ForAgentSession   bool
+	Entrypoint        string
+	WorkingDir        string
+	Args              []string
+	HostWorkspaceDir  string
+	ReadOnlyWorkspace bool
+	WritablePaths     []string
+	BundleDir         string
+	SkillsDir         string
+	ImportsDir        string
+	ArtifactsDir      string
+	ReadOnlyArtifacts bool
+	ToolsDir          string
+	HarnessDir        string
+	SessionStoreDir   string
+	PluginSocketDir   string
+	// ToolIPCDir is the host directory mounted at ContainerToolIPCDir: the workspace-external
+	// per-call result channel. It is deliberately excluded from ReadOnlyWorkspace handling.
+	ToolIPCDir           string
 	NestingStorageVolume string
 	HandshakeEnv         []string
 	Env                  []string
@@ -111,23 +121,27 @@ type SessionMountLayout struct {
 // NodeContainerSpec describes the single long-lived container that serves every Work round,
 // Gatekeeper command and QC round of one (node, epoch) execution.
 type NodeContainerSpec struct {
-	Sandbox              sandboxspec.SandboxConfig
-	HostOS               string
-	ContainerName        string
-	HostWorkspaceDir     string
-	WritablePaths        []string
-	BundleDir            string
-	ImportsDir           string
-	ArtifactsDir         string
-	WorkToolsDir         string
-	QCToolsDir           string
-	WorkSkillsDir        string
-	QCSkillsDir          string
-	WorkSessionStoreDir  string
-	QCSessionStoreDir    string
-	WorkHarnessDir       string
-	QCHarnessDir         string
-	PluginSocketDir      string
+	Sandbox             sandboxspec.SandboxConfig
+	HostOS              string
+	ContainerName       string
+	HostWorkspaceDir    string
+	WritablePaths       []string
+	BundleDir           string
+	ImportsDir          string
+	ArtifactsDir        string
+	WorkToolsDir        string
+	QCToolsDir          string
+	WorkSkillsDir       string
+	QCSkillsDir         string
+	WorkSessionStoreDir string
+	QCSessionStoreDir   string
+	WorkHarnessDir      string
+	QCHarnessDir        string
+	PluginSocketDir     string
+	// WorkToolIPCDir and QCToolIPCDir are the per-role out-of-band tool result roots. They are
+	// never role-shared: a work call must not be able to read a qc result directory.
+	WorkToolIPCDir       string
+	QCToolIPCDir         string
 	PublishPluginPort    bool
 	Entrypoint           string
 	NestingStorageVolume string
@@ -509,6 +523,7 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 		{layout.ImportsDir, "/.sofa/imports", true},
 		{layout.ArtifactsDir, "/.sofa/artifacts", artifactsRO},
 		{layout.ToolsDir, "/.sofa/tools", true},
+		{layout.ToolIPCDir, ContainerToolIPCDir, false},
 		{layout.HarnessDir, "/.sofa/harness", true},
 		{layout.SessionStoreDir, "/.sofa/session-store", false},
 		{layout.PluginSocketDir, "/.sofa/plugin", false},

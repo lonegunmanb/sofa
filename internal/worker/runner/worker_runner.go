@@ -308,7 +308,12 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	workSkillsRoot := filepath.Join(execRoot, "skills", sandboxruntime.NodeWorkRole)
 	qcSkillsRoot := filepath.Join(execRoot, "skills", sandboxruntime.NodeQCRole)
 	pluginSocketDir := filepath.Join(execRoot, "plugin-sock")
-	execRootDirs := []string{workStoreDir, qcStoreDir, workToolsDir, qcToolsDir}
+	// The out-of-band tool result channel lives outside every workspace and is split per role so a
+	// Work tool can never write into the QC channel (or the reverse).
+	toolIPCRoot := filepath.Join(execRoot, "tool-ipc")
+	workToolIPCDir := filepath.Join(toolIPCRoot, sandboxruntime.NodeWorkRole)
+	qcToolIPCDir := filepath.Join(toolIPCRoot, sandboxruntime.NodeQCRole)
+	execRootDirs := []string{workStoreDir, qcStoreDir, workToolsDir, qcToolsDir, toolIPCRoot, workToolIPCDir, qcToolIPCDir}
 	switch {
 	case !workIsHost:
 		// Container mode mounts one shared node container, so the role trees and the cross-round
@@ -324,6 +329,15 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	for _, dir := range execRootDirs {
 		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: mkErr.Error()}, fmt.Errorf("create worker temp dir %q: %w", dir, mkErr)
+		}
+	}
+	if !workIsHost {
+		// A non-root container user must be able to traverse into the channel root but never list
+		// it; the per-call directory is widened separately at call time.
+		for _, dir := range []string{toolIPCRoot, workToolIPCDir, qcToolIPCDir} {
+			if chmodErr := os.Chmod(dir, 0o711); chmodErr != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: chmodErr.Error()}, fmt.Errorf("prepare tool ipc dir %q: %w", dir, chmodErr)
+			}
 		}
 	}
 	defer func() {
@@ -559,6 +573,8 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 			SkillsRootDir:        filepath.Join(execRoot, "skills"),
 			WorkStoreDir:         workStoreDir,
 			QCStoreDir:           qcStoreDir,
+			WorkToolIPCDir:       workToolIPCDir,
+			QCToolIPCDir:         qcToolIPCDir,
 			PluginSocketDir:      pluginSocketDir,
 			PluginSocketDialDir:  pluginSocketDialDir,
 			WorkHarness:          workHarness,
@@ -746,6 +762,7 @@ workQCLoop:
 			ReadOnlyArtifacts: false,
 			ToolsDir:          workToolsDir,
 			SessionStoreDir:   workStoreDir,
+			ToolIPCDir:        workToolIPCDir,
 			AllocatedDevices:  req.AllocatedDevices,
 		}
 
@@ -808,6 +825,7 @@ workQCLoop:
 			HostToolsDir:               workToolsDir,
 			ContainerToolsDir:          workContainerToolsDir,
 			SkillDirs:                  absoluteSkillDirs(workSkills.SkillDirectories),
+			ToolIPCDir:                 workToolIPCDir,
 			Round:                      workAttempt,
 			CheckpointFn: func(cctx context.Context, d session.DiaryInput) error {
 				_, saveErr := saveCheckpoint(cctx, d)
@@ -1073,6 +1091,7 @@ workQCLoop:
 				ContainerQC:         containerQC,
 				ContainerToolsDir:   qcContainerToolsDir,
 				ContainerSkillsRoot: qcContainerSkillsRoot,
+				ToolIPCDir:          qcToolIPCDir,
 				OnSessionConfig: func(cfg harnessruntime.SessionConfig) {
 					lastQCBase = cfg
 				},
@@ -1144,6 +1163,7 @@ workQCLoop:
 									ArtifactsDir:     qcArtifactsDir,
 									ToolsDir:         qcToolsDir,
 									SessionStoreDir:  qcStoreDir,
+									ToolIPCDir:       qcToolIPCDir,
 									HostQC:           hostQC,
 									RetryPolicy:      lastQCRetry,
 									HostOS:           hostOS,
@@ -1312,8 +1332,10 @@ type workAttemptParams struct {
 	// ContainerToolsDir is the role-scoped tool directory inside the shared node container.
 	ContainerToolsDir string
 	SkillDirs         []string
-	Round             int
-	CheckpointFn      func(context.Context, session.DiaryInput) error
+	// ToolIPCDir is the host root of the Work role's out-of-band tool result channel.
+	ToolIPCDir   string
+	Round        int
+	CheckpointFn func(context.Context, session.DiaryInput) error
 }
 
 type workNegotiationParams struct {
@@ -1350,6 +1372,7 @@ type qcNegotiationParams struct {
 	ArtifactsDir    string
 	ToolsDir        string
 	SessionStoreDir string
+	ToolIPCDir      string
 	HostQC          *hostQCWorkspace
 	RetryPolicy     provider.RetryPolicy
 	HostOS          string
@@ -1583,6 +1606,7 @@ func (r *WorkerRunner) runQCNegotiationAttempt(ctx context.Context, p qcNegotiat
 		ReadOnlyArtifacts: true,
 		ToolsDir:          p.ToolsDir,
 		SessionStoreDir:   p.SessionStoreDir,
+		ToolIPCDir:        p.ToolIPCDir,
 		AllocatedDevices:  p.Req.AllocatedDevices,
 	}
 	sink, _ := newRoundPluginLogSink(p.Req, "qc-negotiation", p.NegotiationRound)
@@ -1728,16 +1752,26 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 
 	var toolExec *toolruntime.Executor
 	if len(p.ToolBindings) > 0 {
+		if scrubErr := toolruntime.ScrubToolIPCDir(p.ToolIPCDir, p.HostMode); scrubErr != nil {
+			return session.WorkResult{}, scrubErr
+		}
+		containerIPCDir := sandboxruntime.NodeWorkToolIPCDir
+		if p.HostMode {
+			containerIPCDir = ""
+		}
 		toolExec = toolruntime.NewExecutor(toolruntime.ExecutorOptions{
-			WorkspaceDir:      p.WorkspaceDir,
-			ImportsDir:        p.ImportsDir,
-			BundleDir:         p.Req.BundleDir,
-			Exec:              r.toolExecForContainer(handle.ContainerID(), p.Req.AllocatedDevices),
-			LookupEnv:         p.Req.LookupEnv,
-			HostMode:          p.HostMode,
-			HostToolsDir:      p.HostToolsDir,
-			ContainerToolsDir: p.ContainerToolsDir,
-			SkillDirs:         p.SkillDirs,
+			WorkspaceDir:        p.WorkspaceDir,
+			ImportsDir:          p.ImportsDir,
+			BundleDir:           p.Req.BundleDir,
+			Exec:                r.toolExecForContainer(handle.ContainerID(), p.Req.AllocatedDevices),
+			LookupEnv:           p.Req.LookupEnv,
+			HostMode:            p.HostMode,
+			HostToolsDir:        p.HostToolsDir,
+			ContainerToolsDir:   p.ContainerToolsDir,
+			SkillDirs:           p.SkillDirs,
+			HostToolIPCDir:      p.ToolIPCDir,
+			ContainerToolIPCDir: containerIPCDir,
+			Redactor:            SecretRedactorFromContext(ctx),
 		})
 	}
 
@@ -1932,6 +1966,8 @@ type qcRoundParams struct {
 	// node container; both are empty on the host runtime.
 	ContainerToolsDir   string
 	ContainerSkillsRoot string
+	// ToolIPCDir is the host root of the QC role's out-of-band tool result channel.
+	ToolIPCDir string
 	// Req carries the node execution request so a container-mode QC session can exec into the shared
 	// epoch container and reap its orphans.
 	Req NodeExecutionRequest
@@ -2041,6 +2077,7 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		ReadOnlyArtifacts: true,
 		ToolsDir:          p.ToolsDir,
 		SessionStoreDir:   p.SessionStoreDir,
+		ToolIPCDir:        p.ToolIPCDir,
 		// QC sidecars are always clean: the per-node work image store must never be mounted into a
 		// session that produces a verdict, so rework-round container image state cannot leak into QC.
 		NestingStorageVolume: "",
@@ -2076,16 +2113,26 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 	qcIsHost := sandboxspec.HostRuntime == qcSandbox.Runtime
 	var toolExec *toolruntime.Executor
 	if len(qcBindings) > 0 {
+		if scrubErr := toolruntime.ScrubToolIPCDir(p.ToolIPCDir, qcIsHost); scrubErr != nil {
+			return session.QCResult{}, scrubErr
+		}
+		qcContainerIPCDir := sandboxruntime.NodeQCToolIPCDir
+		if qcIsHost {
+			qcContainerIPCDir = ""
+		}
 		toolExec = toolruntime.NewExecutor(toolruntime.ExecutorOptions{
-			WorkspaceDir:      p.WorkspaceDir,
-			ImportsDir:        p.ImportsDir,
-			BundleDir:         req.BundleDir,
-			Exec:              r.toolExecForContainer(handle.ContainerID(), p.Req.AllocatedDevices),
-			LookupEnv:         p.LookupEnv,
-			HostMode:          qcIsHost,
-			HostToolsDir:      p.ToolsDir,
-			ContainerToolsDir: p.ContainerToolsDir,
-			SkillDirs:         absoluteSkillDirs(qcSkills.SkillDirectories),
+			WorkspaceDir:        p.WorkspaceDir,
+			ImportsDir:          p.ImportsDir,
+			BundleDir:           req.BundleDir,
+			Exec:                r.toolExecForContainer(handle.ContainerID(), p.Req.AllocatedDevices),
+			LookupEnv:           p.LookupEnv,
+			HostMode:            qcIsHost,
+			HostToolsDir:        p.ToolsDir,
+			ContainerToolsDir:   p.ContainerToolsDir,
+			SkillDirs:           absoluteSkillDirs(qcSkills.SkillDirectories),
+			HostToolIPCDir:      p.ToolIPCDir,
+			ContainerToolIPCDir: qcContainerIPCDir,
+			Redactor:            SecretRedactorFromContext(ctx),
 		})
 	}
 

@@ -20,6 +20,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/config"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/redact"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	toolspec "github.com/lonegunmanb/sofa/internal/tool/spec"
@@ -45,6 +46,14 @@ func NewPodmanContainerExec(engine sandboxruntime.Engine, containerName string) 
 		var stdinReader io.Reader
 		if len(stdin) > 0 {
 			stdinReader = bytes.NewReader(stdin)
+		}
+		// A streaming engine plus writers attached to ctx must see the raw output as it arrives;
+		// otherwise the buffered Exec path is exactly right.
+		if streaming, ok := engine.(sandboxruntime.StreamingEngine); ok {
+			if stdoutStream, stderrStream := sandboxruntime.ExecOutputStreamsFromContext(ctx); stdoutStream != nil || stderrStream != nil {
+				res, err := streaming.ExecStream(ctx, containerName, workDir, command, env, stdinReader, stdoutStream, stderrStream)
+				return res.Stdout, res.Stderr, res.ExitCode, err
+			}
 		}
 		res, err := engine.Exec(ctx, containerName, workDir, command, env, stdinReader)
 		return res.Stdout, res.Stderr, res.ExitCode, err
@@ -106,6 +115,15 @@ type ExecutorOptions struct {
 	// any absolute <StageRootDir>/dir-NN staged by disabled_skills handling). Only consulted when
 	// HostMode is true: QuotePaths may reference absolute paths contained in one of these dirs.
 	SkillDirs []string
+	// HostToolIPCDir is the host root of the out-of-band result channel. In HostMode it is the
+	// directory the tool writes into; in container modes it is mounted at ContainerToolIPCDir.
+	HostToolIPCDir string
+	// ContainerToolIPCDir overrides the in-container channel root; empty keeps /.sofa/tool-ipc.
+	ContainerToolIPCDir string
+	// MaxToolResultBytes caps one out-of-band payload; zero keeps DefaultMaxToolResultBytes.
+	MaxToolResultBytes int64
+	// Redactor scrubs a tool's live output stream. Nil means only env-derived secrets are scrubbed.
+	Redactor *redact.Redactor
 }
 
 // Executor validates inputs, executes go_tool/external_tool inside containers,
@@ -121,6 +139,10 @@ type Executor struct {
 	hostToolsDir      string
 	containerToolsDir string
 	skillDirs         []string
+	hostToolIPCDir    string
+	containerIPCDir   string
+	maxResultBytes    int64
+	redactor          *redact.Redactor
 }
 
 // NewExecutor constructs an Executor with defaults for LookupEnv and config.Functions.
@@ -144,6 +166,10 @@ func NewExecutor(opts ExecutorOptions) *Executor {
 		hostToolsDir:      opts.HostToolsDir,
 		containerToolsDir: opts.ContainerToolsDir,
 		skillDirs:         opts.SkillDirs,
+		hostToolIPCDir:    opts.HostToolIPCDir,
+		containerIPCDir:   opts.ContainerToolIPCDir,
+		maxResultBytes:    opts.MaxToolResultBytes,
+		redactor:          opts.Redactor,
 	}
 }
 
@@ -306,31 +332,48 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 		return failureResult(fmt.Sprintf("container exec function is not configured for tool %q", binding.EffectiveName())), nil
 	}
 
-	execCtx := ctx
-	var cancel context.CancelFunc
-	if binding.Timeout > 0 {
-		execCtx, cancel = context.WithTimeout(ctx, binding.Timeout)
-		defer cancel()
-	}
-
 	var validatedOutput cty.Value
 	var outputJSON json.RawMessage
+
+	// Declared env/env_refs are validated the same way for every kind and every runtime, so a
+	// workflow can never smuggle a reserved SOFA_TOOL_* key past the container path.
+	toolEnv := map[string]string{}
 	var secrets []string
-	var hostToolEnvMap map[string]string
-	if e.hostMode {
+	if len(binding.Env) > 0 || len(binding.EnvRefs) > 0 {
 		overrides, envSecrets, envErr := materializeExternalToolEnv(binding.Env, binding.EnvRefs, e.lookupEnv)
 		if envErr != nil {
 			return failureResult(envErr.Error()), nil
 		}
+		toolEnv = overrides
 		secrets = envSecrets
-		hostToolEnvMap = buildHostToolEnv(overrides)
+	}
+	channel, channelErr := openPerCallResultChannel(e.hostToolIPCDir, e.containerIPCDir, e.hostMode, e.maxResultBytes)
+	if channelErr != nil {
+		return failureResult(channelErr.Error()), nil
+	}
+	if channel != nil {
+		defer func() { _ = channel.Close() }()
+		toolEnv[ToolResultPathEnv] = channel.TargetPath()
+	}
+	var hostToolEnvMap map[string]string
+	if e.hostMode {
+		hostToolEnvMap = buildHostToolEnv(toolEnv)
+	}
+
+	streamCtx, flushStreams := e.attachToolOutputStreams(ctx, binding, secrets)
+	defer flushStreams()
+	execCtx := streamCtx
+	if binding.Timeout > 0 {
+		var streamCancel context.CancelFunc
+		execCtx, streamCancel = context.WithTimeout(streamCtx, binding.Timeout)
+		defer streamCancel()
 	}
 
 	switch binding.Spec.Kind {
 	case "go":
 		cmd := []string{e.containerToolsRoot() + "/" + binding.Spec.ID}
 		workDir := sandboxruntime.DefaultContainerWorkingDir
-		var env map[string]string
+		env := toolEnv
 		if e.hostMode {
 			cmd = []string{filepath.Join(e.hostToolsDir, binding.Spec.ID+executableSuffix(goruntime.GOOS))}
 			workDir = e.workspaceDir
@@ -338,19 +381,23 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 		}
 		stdout, stderr, exitCode, execErr := e.execFn(execCtx, workDir, cmd, env, canonicalInputJSON)
 		if execErr != nil {
-			return failureResult(redactSecrets(fmt.Sprintf("go_tool %s execution error: %v", binding.EffectiveName(), execErr), secrets)), nil
+			return failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s execution error: %v", binding.EffectiveName(), execErr), secrets)), nil
 		}
 		if exitCode != 0 {
 			errMsg := strings.TrimSpace(stderr)
 			if errMsg == "" {
 				errMsg = strings.TrimSpace(stdout)
 			}
-			return failureResult(redactSecrets(fmt.Sprintf("go_tool %s exited with code %d: %s", binding.EffectiveName(), exitCode, errMsg), secrets)), nil
+			return failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s exited with code %d: %s", binding.EffectiveName(), exitCode, errMsg), secrets)), nil
+		}
+
+		if stdout, err = e.resolveToolStdout(binding, channel, stdout); err != nil {
+			return failureResult(e.scrubErrorText(err.Error(), secrets)), nil
 		}
 
 		rawResp, err := parseStrictGoToolResponse(stdout)
 		if err != nil {
-			return failureResult(redactSecrets(fmt.Sprintf("go_tool %s invalid response: %v", binding.EffectiveName(), err), secrets)), nil
+			return failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s invalid response: %v", binding.EffectiveName(), err), secrets)), nil
 		}
 		if !*rawResp.Accepted {
 			return modelRejectionResult(binding.Terminate, validatedInput, rawResp.Issues), nil
@@ -358,26 +405,21 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 
 		rawOut, err := ctyjson.Unmarshal(rawResp.Output, outputType)
 		if err != nil {
-			return failureResult(redactSecrets(fmt.Sprintf("go_tool %s output type mismatch: %v", binding.EffectiveName(), err), secrets)), nil
+			return failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s output type mismatch: %v", binding.EffectiveName(), err), secrets)), nil
 		}
 		validatedOutput, err = toolspec.NewConstraint(outputType).Apply(rawOut)
 		if err != nil {
-			return failureResult(redactSecrets(fmt.Sprintf("go_tool %s output constraint failed: %v", binding.EffectiveName(), err), secrets)), nil
+			return failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s output constraint failed: %v", binding.EffectiveName(), err), secrets)), nil
 		}
 		outputJSON, err = ctyjson.Marshal(validatedOutput, outputType)
 		if err != nil {
-			return failureResult(redactSecrets(fmt.Sprintf("go_tool %s marshal output: %v", binding.EffectiveName(), err), secrets)), nil
+			return failureResult(e.scrubErrorText(fmt.Sprintf("go_tool %s marshal output: %v", binding.EffectiveName(), err), secrets)), nil
 		}
 
 	case "external":
-		var env map[string]string
+		env := toolEnv
 		if e.hostMode {
 			env = hostToolEnvMap
-		} else {
-			env, secrets, err = materializeExternalToolEnv(binding.Env, binding.EnvRefs, e.lookupEnv)
-			if err != nil {
-				return failureResult(redactSecrets(err.Error(), secrets)), nil
-			}
 		}
 
 		var workDir string
@@ -401,31 +443,35 @@ func (e *Executor) Invoke(ctx context.Context, binding ToolBinding, argumentsJSO
 		}
 		stdout, stderr, exitCode, execErr := e.execFn(execCtx, workDir, cmd, env, canonicalInputJSON)
 		if execErr != nil {
-			return failureResult(redactSecrets(fmt.Sprintf("external_tool %s execution error: %v (%s)", binding.EffectiveName(), execErr, strings.TrimSpace(stderr)), secrets)), nil
+			return failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s execution error: %v (%s)", binding.EffectiveName(), execErr, strings.TrimSpace(stderr)), secrets)), nil
 		}
 		if exitCode != 0 {
 			errMsg := strings.TrimSpace(stderr)
 			if errMsg == "" {
 				errMsg = strings.TrimSpace(stdout)
 			}
-			return failureResult(redactSecrets(fmt.Sprintf("external_tool %s exited with code %d: %s", binding.EffectiveName(), exitCode, errMsg), secrets)), nil
+			return failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s exited with code %d: %s", binding.EffectiveName(), exitCode, errMsg), secrets)), nil
+		}
+
+		if stdout, err = e.resolveToolStdout(binding, channel, stdout); err != nil {
+			return failureResult(e.scrubErrorText(err.Error(), secrets)), nil
 		}
 
 		rawOutJSON, err := parseSingleJSONValue(stdout)
 		if err != nil {
-			return failureResult(redactSecrets(fmt.Sprintf("external_tool %s invalid JSON stdout: %v", binding.EffectiveName(), err), secrets)), nil
+			return failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s invalid JSON stdout: %v", binding.EffectiveName(), err), secrets)), nil
 		}
 		rawOut, err := ctyjson.Unmarshal(rawOutJSON, outputType)
 		if err != nil {
-			return failureResult(redactSecrets(fmt.Sprintf("external_tool %s output type mismatch: %v", binding.EffectiveName(), err), secrets)), nil
+			return failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s output type mismatch: %v", binding.EffectiveName(), err), secrets)), nil
 		}
 		validatedOutput, err = toolspec.NewConstraint(outputType).Apply(rawOut)
 		if err != nil {
-			return failureResult(redactSecrets(fmt.Sprintf("external_tool %s output constraint failed: %v", binding.EffectiveName(), err), secrets)), nil
+			return failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s output constraint failed: %v", binding.EffectiveName(), err), secrets)), nil
 		}
 		outputJSON, err = ctyjson.Marshal(validatedOutput, outputType)
 		if err != nil {
-			return failureResult(redactSecrets(fmt.Sprintf("external_tool %s marshal output: %v", binding.EffectiveName(), err), secrets)), nil
+			return failureResult(e.scrubErrorText(fmt.Sprintf("external_tool %s marshal output: %v", binding.EffectiveName(), err), secrets)), nil
 		}
 
 	default:
@@ -596,12 +642,18 @@ func resolvePresetInputMap(binding ToolBinding) (map[string]any, error) {
 func materializeExternalToolEnv(staticEnv, envRefs map[string]string, lookupEnv func(string) (string, bool)) (map[string]string, []string, error) {
 	out := make(map[string]string, len(staticEnv)+len(envRefs))
 	for k, v := range staticEnv {
+		if IsReservedToolEnvKey(k) {
+			return nil, nil, fmt.Errorf("tool environment key %q is reserved by sofa runtime", k)
+		}
 		out[k] = v
 	}
 	secrets := make([]string, 0, len(envRefs))
 	for dstKey, srcEnv := range envRefs {
 		if strings.TrimSpace(dstKey) == "" || strings.TrimSpace(srcEnv) == "" {
 			return nil, secrets, fmt.Errorf("external_tool env_refs[%q] (%q) must not be empty", dstKey, srcEnv)
+		}
+		if IsReservedToolEnvKey(dstKey) {
+			return nil, secrets, fmt.Errorf("tool environment key %q is reserved by sofa runtime", dstKey)
 		}
 		val, ok := lookupEnv(srcEnv)
 		if !ok || strings.TrimSpace(val) == "" {
@@ -635,6 +687,12 @@ func buildHostToolEnv(overrides map[string]string) map[string]string {
 	return out
 }
 
+// scrubErrorText applies both redaction layers: literal env-derived secret replacement first, then
+// the caller-supplied Redactor so Workflow-declared secrets are masked too.
+func (e *Executor) scrubErrorText(text string, secrets []string) string {
+	return e.redactor.Merge(secrets).Scrub(redactSecrets(text, secrets))
+}
+
 func redactSecrets(text string, secrets []string) string {
 	redacted := text
 	for _, secret := range secrets {
@@ -643,6 +701,42 @@ func redactSecrets(text string, secrets []string) string {
 		}
 	}
 	return redacted
+}
+
+// attachToolOutputStreams wires the live stdout/stderr tee when the caller attached an observer.
+// The returned func flushes both streamers so a trailing unterminated line is never lost.
+func (e *Executor) attachToolOutputStreams(ctx context.Context, binding ToolBinding, secrets []string) (context.Context, func()) {
+	callID, observer, ok := ToolOutputObserverFromContext(ctx)
+	if !ok {
+		return ctx, func() {}
+	}
+	streamRedactor := e.redactor.Merge(secrets)
+	budget := newStreamBudget(callID, binding.EffectiveName(), observer)
+	stdout := newRedactingLineStreamerWithBudget(streamRedactor, budget)
+	stderr := newRedactingLineStreamerWithBudget(streamRedactor, budget)
+	streamCtx := sandboxruntime.WithExecOutputStreams(ctx, stdout, stderr)
+	return streamCtx, func() {
+		stdout.Flush()
+		stderr.Flush()
+	}
+}
+
+// resolveToolStdout prefers the out-of-band payload when the tool used the channel, and otherwise
+// falls back to captured stdout — but only after proving the capture was not truncated. A silently
+// truncated JSON document would be parsed as a protocol violation instead of a size violation.
+func (e *Executor) resolveToolStdout(binding ToolBinding, channel *perCallResultChannel, stdout string) (string, error) {
+	payload, used, err := channel.ReadResult()
+	if err != nil {
+		return "", fmt.Errorf("%s_tool %s invalid out-of-band result: %v", binding.Spec.Kind, binding.EffectiveName(), err)
+	}
+	if used && len(payload) > 0 {
+		return string(payload), nil
+	}
+	if len(stdout) > sandboxruntime.DefaultMaxCapturedStdioBytes {
+		return "", fmt.Errorf("%s_tool %s stdout exceeds maximum captured size of %d bytes without %s",
+			binding.Spec.Kind, binding.EffectiveName(), sandboxruntime.DefaultMaxCapturedStdioBytes, ToolResultPathEnv)
+	}
+	return stdout, nil
 }
 
 type extractedQuote struct {

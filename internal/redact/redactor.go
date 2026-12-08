@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
 // Placeholder is the exact text every matched pattern is replaced with.
@@ -21,6 +22,11 @@ const minSecretBytes = 4
 // Redactor applies a pre-computed set of patterns to strings.
 type Redactor struct {
 	replacer *strings.Replacer
+	patterns []string
+	// maxPatternLen is the byte length of the longest registered pattern. It bounds how many
+	// trailing bytes a streaming caller must hold back before it can be sure no pattern is
+	// split across the boundary.
+	maxPatternLen int
 }
 
 // New builds a Redactor for the supplied secrets. It never returns nil; a secret set with no
@@ -43,6 +49,10 @@ func New(secrets []string) *Redactor {
 	for pattern := range seen {
 		patterns = append(patterns, pattern)
 	}
+	return newRedactorFromPatterns(patterns)
+}
+
+func newRedactorFromPatterns(patterns []string) *Redactor {
 	// strings.Replacer prefers the earlier argument when several patterns match at the same
 	// position, so ordering by byte length strictly descending makes a full key always win over
 	// one of its own prefixes and leaves no suffix behind.
@@ -57,7 +67,124 @@ func New(secrets []string) *Redactor {
 	for _, pattern := range patterns {
 		pairs = append(pairs, pattern, Placeholder)
 	}
-	return &Redactor{replacer: strings.NewReplacer(pairs...)}
+	return &Redactor{
+		replacer:      strings.NewReplacer(pairs...),
+		patterns:      patterns,
+		maxPatternLen: len(patterns[0]),
+	}
+}
+
+// MaxPatternLen reports the byte length of the longest registered pattern. Streaming callers
+// use it to derive a safe hold-back window for split-secret redaction.
+func (r *Redactor) MaxPatternLen() int {
+	if r == nil {
+		return 0
+	}
+	return r.maxPatternLen
+}
+
+// Merge returns a new Redactor covering the receiver's patterns plus the patterns derived from
+// extraSecrets. The receiver is left untouched so a long-lived observer redactor never grows.
+func (r *Redactor) Merge(extraSecrets []string) *Redactor {
+	var existing []string
+	if r != nil {
+		existing = r.patterns
+	}
+	if len(extraSecrets) == 0 {
+		return r
+	}
+	seen := make(map[string]struct{}, len(existing)+len(extraSecrets)*4)
+	for _, pattern := range existing {
+		seen[pattern] = struct{}{}
+	}
+	for _, secret := range extraSecrets {
+		for _, pattern := range derivePatterns(secret) {
+			if pattern == "" || pattern == Placeholder {
+				continue
+			}
+			seen[pattern] = struct{}{}
+		}
+	}
+	if len(seen) == 0 {
+		return r
+	}
+	patterns := make([]string, 0, len(seen))
+	for pattern := range seen {
+		patterns = append(patterns, pattern)
+	}
+	return newRedactorFromPatterns(patterns)
+}
+
+// ScrubStreamChunk emits the largest prefix of raw that provably cannot contain the start of a
+// registered pattern, so a secret split across two writes can never be flushed in cleartext.
+// It returns the already-scrubbed prefix and the raw, still-unscrubbed tail that the caller must
+// prepend to the next chunk.
+//
+// The fast path scrubs both sides of the natural cut and uses it only when the result equals
+// scrubbing the whole chunk. Because replacement is context free, that equality proves no
+// pattern straddles the cut. Otherwise a greedy left-to-right scan replays exactly the matching
+// order strings.Replacer uses and stops at the first cut index that does not sit inside a match.
+func (r *Redactor) ScrubStreamChunk(raw []byte, maxHoldback int) (string, []byte) {
+	if len(raw) == 0 {
+		return "", raw
+	}
+	holdback := min(r.MaxPatternLen()-1, maxHoldback)
+	if holdback <= 0 {
+		return r.Scrub(string(raw)), raw[len(raw):]
+	}
+	if len(raw) <= holdback {
+		return "", append([]byte(nil), raw...)
+	}
+
+	cut := utf8SafeCutBefore(raw, len(raw)-holdback)
+	if cut <= 0 {
+		return "", append([]byte(nil), raw...)
+	}
+
+	rawStr := string(raw)
+	left, right := rawStr[:cut], rawStr[cut:]
+	leftScrubbed, rightScrubbed := r.Scrub(left), r.Scrub(right)
+	if full := r.Scrub(rawStr); full == leftScrubbed+rightScrubbed {
+		return leftScrubbed, append([]byte(nil), right...)
+	}
+
+	for idx := 0; idx < cut; idx++ {
+		for _, pattern := range r.patterns {
+			if idx+len(pattern) > len(rawStr) || rawStr[idx:idx+len(pattern)] != pattern {
+				continue
+			}
+			if idx >= cut {
+				return "", append([]byte(nil), raw...)
+			}
+			return r.Scrub(rawStr[:idx]), append([]byte(nil), raw[idx:]...)
+		}
+	}
+	return leftScrubbed, append([]byte(nil), right...)
+}
+
+// utf8SafeCutBefore lowers limit until it no longer sits inside a multi-byte rune, so the emitted
+// prefix is always valid UTF-8. The lookback is bounded to three bytes — the maximum size of a
+// UTF-8 continuation sequence — and only applies when the byte at the limit really is a
+// continuation byte.
+func utf8SafeCutBefore(b []byte, limit int) int {
+	if limit >= len(b) {
+		return len(b)
+	}
+	if limit <= 0 {
+		return 0
+	}
+	if b[limit]&0xC0 != 0x80 {
+		return limit
+	}
+	for k := 1; k <= 3 && limit-k >= 0; k++ {
+		if b[limit-k]&0xC0 != 0x80 {
+			if utf8.FullRune(b[limit-k : limit]) {
+				return limit
+			}
+			return limit - k
+		}
+	}
+	return limit
 }
 
 // Scrub replaces every known secret pattern in s. A nil receiver and an empty pattern set

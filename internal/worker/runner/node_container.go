@@ -60,6 +60,8 @@ type nodeContainerStartParams struct {
 	SkillsRootDir    string
 	WorkStoreDir     string
 	QCStoreDir       string
+	WorkToolIPCDir   string
+	QCToolIPCDir     string
 	// PluginSocketDir is the epoch-owned host directory bind-mounted at /.sofa/plugin.
 	PluginSocketDir string
 	// PluginSocketDialDir is the short host pathname the go-plugin client dials. It resolves to
@@ -118,6 +120,8 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		QCSkillsDir:          dirJoin(p.SkillsRootDir, sandboxruntime.NodeQCRole),
 		WorkSessionStoreDir:  p.WorkStoreDir,
 		QCSessionStoreDir:    p.QCStoreDir,
+		WorkToolIPCDir:       p.WorkToolIPCDir,
+		QCToolIPCDir:         p.QCToolIPCDir,
 		WorkHarnessDir:       workHarnessDir,
 		QCHarnessDir:         qcHarnessDir,
 		PluginSocketDir:      pluginSocketDir,

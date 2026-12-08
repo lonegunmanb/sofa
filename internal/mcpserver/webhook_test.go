@@ -358,6 +358,28 @@ func TestSEP3415Webhook_VerificationChallengeDualSignAndContiguousWatermark(t *t
 			return false
 		}, 5*time.Second, 10*time.Millisecond)
 
+		// The 200 response is recorded by the endpoint before the delivery settles, so the
+		// contiguous watermark can advance a few microseconds later. Renew until it publishes
+		// the fully settled position instead of sampling it inside the race window.
+		require.Eventually(t, func() bool {
+			probe, probeErr := disp.Subscribe(ctx, WebhookSubscribeRequest{
+				Principal: DevPrincipal,
+				Name:      EventControlAggregate,
+				URL:       endpoint.URL(),
+				Secret:    newSecret,
+				TTLMs:     int64Ptr(60_000),
+			})
+			if probeErr != nil {
+				return false
+			}
+			parts, decodeErr := mcpjournal.DecodeCursor(probe.Cursor)
+			if decodeErr != nil {
+				return false
+			}
+			return parts.Seq == baseSeq+2
+		}, 5*time.Second, 10*time.Millisecond,
+			"once event 1 succeeds the contiguous watermark advances to event 2")
+
 		renewed, err := disp.Subscribe(ctx, WebhookSubscribeRequest{
 			Principal: DevPrincipal,
 			Name:      EventControlAggregate,

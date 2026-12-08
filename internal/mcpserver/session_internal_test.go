@@ -122,3 +122,89 @@ func TestSessionTeardownIsIdempotent(t *testing.T) {
 	_ = resp.Body.Close()
 	assert.Equal(t, http.StatusServiceUnavailable, resp.StatusCode)
 }
+
+// orderedResponseWriter records the order in which the capture talks to the transport.
+type orderedResponseWriter struct {
+	*httptest.ResponseRecorder
+	events *[]string
+}
+
+func (o orderedResponseWriter) WriteHeader(status int) {
+	*o.events = append(*o.events, "transport-headers")
+	o.ResponseRecorder.WriteHeader(status)
+}
+
+func (o orderedResponseWriter) Write(p []byte) (int, error) {
+	*o.events = append(*o.events, "transport-body")
+	return o.ResponseRecorder.Write(p)
+}
+
+// TestSessionCaptureRegistersBeforeTheTransportSeesTheSessionID pins the ordering that makes a
+// handshake immediately observable: the transport flushes the initialize response before ServeHTTP
+// returns, so the registry has to learn the id while those headers are still inside the handler.
+func TestSessionCaptureRegistersBeforeTheTransportSeesTheSessionID(t *testing.T) {
+	t.Run("headers written explicitly", func(t *testing.T) {
+		var events []string
+		capture := &sessionCapture{
+			ResponseWriter: orderedResponseWriter{ResponseRecorder: httptest.NewRecorder(), events: &events},
+			onSession:      func(id string) { events = append(events, "register:"+id) },
+		}
+		capture.Header().Set(sessionIDHeader, "session-abc")
+		capture.WriteHeader(http.StatusOK)
+		_, err := capture.Write([]byte(`{"jsonrpc":"2.0"}`))
+		require.NoError(t, err)
+
+		id, status := capture.result()
+		require.Equal(t, "session-abc", id)
+		require.Equal(t, http.StatusOK, status)
+		require.Equal(t, []string{"register:session-abc", "transport-headers", "transport-body"}, events,
+			"the registry must know the id before the response leaves the handler")
+	})
+
+	t.Run("implicit headers from the first write", func(t *testing.T) {
+		var events []string
+		capture := &sessionCapture{
+			ResponseWriter: orderedResponseWriter{ResponseRecorder: httptest.NewRecorder(), events: &events},
+			onSession:      func(id string) { events = append(events, "register:"+id) },
+		}
+		capture.Header().Set(sessionIDHeader, "session-xyz")
+		_, err := capture.Write([]byte(`{"jsonrpc":"2.0"}`))
+		require.NoError(t, err)
+
+		require.Equal(t, []string{"register:session-xyz", "transport-body"}, events)
+	})
+
+	t.Run("a session id is reported exactly once", func(t *testing.T) {
+		var events []string
+		capture := &sessionCapture{
+			ResponseWriter: orderedResponseWriter{ResponseRecorder: httptest.NewRecorder(), events: &events},
+			onSession:      func(id string) { events = append(events, "register:"+id) },
+		}
+		capture.Header().Set(sessionIDHeader, "session-once")
+		capture.WriteHeader(http.StatusOK)
+		_, err := capture.Write([]byte("first"))
+		require.NoError(t, err)
+		_, err = capture.Write([]byte("second"))
+		require.NoError(t, err)
+		_, _ = capture.result()
+
+		assert.Equal(t, 1, strings.Count(strings.Join(events, ","), "register:session-once"),
+			"re-registering would refresh lastSeen on every write")
+	})
+
+	t.Run("a request without a new session id reports nothing", func(t *testing.T) {
+		var events []string
+		capture := &sessionCapture{
+			ResponseWriter: orderedResponseWriter{ResponseRecorder: httptest.NewRecorder(), events: &events},
+			onSession:      func(id string) { events = append(events, "register:"+id) },
+		}
+		capture.WriteHeader(http.StatusAccepted)
+		_, err := capture.Write([]byte("{}"))
+		require.NoError(t, err)
+
+		id, status := capture.result()
+		assert.Empty(t, id)
+		assert.Equal(t, http.StatusAccepted, status)
+		assert.Equal(t, []string{"transport-headers", "transport-body"}, events)
+	})
+}

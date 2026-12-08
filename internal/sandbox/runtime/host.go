@@ -54,6 +54,11 @@ func shouldStripHostEnvKey(key string) bool {
 	if _, found := hostEnvStripKeys[upper]; found {
 		return true
 	}
+	// SOFA_TOOL_* is a reserved namespace: a workflow-declared variable must never be able to
+	// forge the out-of-band result path.
+	if strings.HasPrefix(upper, "SOFA_TOOL_") {
+		return true
+	}
 	return strings.HasPrefix(upper, "PLUGIN_")
 }
 
@@ -181,6 +186,12 @@ func (e *HostEngine) DetectPlatform(ctx context.Context) (Platform, error) {
 // over the sanitized host base environment. Non-zero exit codes are reported in ExecResult with a
 // nil error; spawn failures and caller cancellation return an error.
 func (e *HostEngine) Exec(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader) (ExecResult, error) {
+	return e.ExecStream(ctx, containerName, workDir, command, env, stdin, nil, nil)
+}
+
+// ExecStream runs command on the host in workDir and mirrors its raw stdout/stderr into the
+// supplied writers as the process produces them. Everything else matches Exec.
+func (e *HostEngine) ExecStream(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader, stdoutStream, stderrStream io.Writer) (ExecResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -213,9 +224,18 @@ func (e *HostEngine) Exec(ctx context.Context, containerName, workDir string, co
 	if stdin != nil {
 		cmd.Stdin = stdin
 	}
-	var stdoutBuf, stderrBuf bytes.Buffer
-	cmd.Stdout = &stdoutBuf
-	cmd.Stderr = &stderrBuf
+	stdoutBuf := NewCappedBuffer(DefaultMaxCapturedStdioBytes + 1)
+	stderrBuf := NewCappedBuffer(DefaultMaxCapturedStdioBytes + 1)
+	var stdoutWriter io.Writer = stdoutBuf
+	if stdoutStream != nil {
+		stdoutWriter = io.MultiWriter(stdoutBuf, NewSafeStreamWriter(stdoutStream))
+	}
+	var stderrWriter io.Writer = stderrBuf
+	if stderrStream != nil {
+		stderrWriter = io.MultiWriter(stderrBuf, NewSafeStreamWriter(stderrStream))
+	}
+	cmd.Stdout = stdoutWriter
+	cmd.Stderr = stderrWriter
 
 	runErr := cmd.Run()
 	result := ExecResult{Stdout: stdoutBuf.String(), Stderr: stderrBuf.String()}

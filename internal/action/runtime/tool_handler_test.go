@@ -477,7 +477,7 @@ func TestToolActionHostEnvIsolation(t *testing.T) {
 	_, err := h.handler().Execute(context.Background(), req)
 	require.NoError(t, err)
 	require.Len(t, h.engine.calls, 1)
-	require.Equal(t, map[string]string{"API_KEY": "k"}, h.engine.calls[0].env)
+	require.Equal(t, map[string]string{"API_KEY": "k"}, toolActionStripResultPath(t, h.engine.calls[0].env))
 }
 
 // ---------------------------------------------------------------------------
@@ -501,7 +501,7 @@ func TestToolActionContainerEnvIsolation(t *testing.T) {
 		_, err := h.handler().Execute(context.Background(), req)
 		require.NoError(t, err)
 		require.Len(t, h.runner.runs, 1)
-		require.Equal(t, map[string]string{"API_KEY": "k"}, h.runner.runs[0].Env)
+		require.Equal(t, map[string]string{"API_KEY": "k"}, toolActionStripResultPath(t, h.runner.runs[0].Env))
 	})
 
 	t.Run("invalid key rejected before the runner", func(t *testing.T) {
@@ -895,6 +895,30 @@ func TestToolActionNeverLeaksEnvValues(t *testing.T) {
 		_, err := h.handler().Execute(context.Background(), req)
 		require.NoError(t, err)
 		require.Len(t, h.runner.runs, 1)
-		require.Empty(t, h.runner.runs[0].Env)
+		require.Empty(t, toolActionStripResultPath(t, h.runner.runs[0].Env))
 	})
+}
+
+// toolActionStripResultPath asserts the runtime-reserved out-of-band result channel is the
+// only key the action handler injects, and returns the remaining user env for exact equality.
+func toolActionStripResultPath(t *testing.T, env map[string]string) map[string]string {
+	t.Helper()
+	path, ok := env[toolruntime.ToolResultPathEnv]
+	require.True(t, ok, "tool env must carry %s", toolruntime.ToolResultPathEnv)
+	require.NotEmpty(t, path)
+	require.Equal(t, "result.json", filepath.Base(path))
+	if goruntime.GOOS == "windows" || strings.Contains(path, "sofa-action-tool-ipc-") {
+		require.True(t, filepath.IsAbs(path), "host out-of-band result path %q must be absolute", path)
+	} else {
+		require.True(t, strings.HasPrefix(path, toolruntime.ContainerToolIPCDir),
+			"out-of-band result path %q must live under the reserved container root", path)
+	}
+	stripped := make(map[string]string, len(env))
+	for key, value := range env {
+		if key == toolruntime.ToolResultPathEnv {
+			continue
+		}
+		stripped[key] = value
+	}
+	return stripped
 }

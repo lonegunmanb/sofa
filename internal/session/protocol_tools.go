@@ -234,7 +234,10 @@ func WrapCustomTerminateHandler(gates *GateController, exec *toolruntime.Executo
 				HandlerError:     msg,
 			}, nil
 		}
-		res, err := exec.Invoke(ctx, binding, call.ArgumentsJSON)
+		obsCtx := toolruntime.WithToolOutputObserver(ctx, call.ToolCallID, func(chunk toolruntime.ToolOutputChunk) {
+			gates.EmitToolOutput(chunk.CallID, chunk.ToolName, chunk.Text)
+		})
+		res, err := exec.Invoke(obsCtx, binding, call.ArgumentsJSON)
 		if err != nil {
 			return res.ToolOutput, err
 		}
