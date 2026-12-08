@@ -157,5 +157,18 @@ func MapSet[K cmp.Ordered, V any](m *map[K]V, key K, val V) {}
 // Implies is the TLA+ `=>` operator used by Inv_* and Live_* predicates.
 func Implies(lhs, rhs bool) bool { return !lhs || rhs }
 
+// Always is the TLA+ `[]` (henceforth) temporal operator used by Live_*
+// predicates. Like the other markers it is a compile-time annotation: the TLA+
+// backend rewrites it and the Go body is never executed.
+func Always(cond bool) bool { return cond }
+
+// Eventually is the TLA+ `<>` (eventually) temporal operator used by Live_*
+// predicates.
+func Eventually(cond bool) bool { return cond }
+
+// LeadsTo is the TLA+ `~>` (leads-to) temporal operator used by Live_*
+// predicates.
+func LeadsTo(lhs, rhs bool) bool { return !lhs || rhs }
+
 // OutboxEmpty marks the empty-outbox invariant hook read by the generator.
 func OutboxEmpty() bool { return true }

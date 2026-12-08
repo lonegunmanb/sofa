@@ -209,6 +209,11 @@ func (g *tlaGen) resolveCtrl(f CtrlFieldIR) (*tlaCtrl, error) {
 		case len(attrs["values"]) > 0:
 			c.Values = splitValues(attrs["values"])
 			c.ValSet = g.literalSet(c.Values)
+		case strings.HasPrefix(val, "bool"):
+			// Boolean maps model a zero-safe membership flag: Go's absent key and
+			// TLA+'s FALSE init agree, so guards never compare against a sentinel
+			// literal the Go runtime cannot represent.
+			c.ValSet = "BOOLEAN"
 		case isNumericGoType(val):
 			c.Numeric = true
 			if !c.HasBound {
@@ -1025,7 +1030,35 @@ func (g *tlaGen) translateCall(e *ExprIR, sc *tlaScope, p *tlaPath) (string, err
 		}
 		return "Len(" + inner + ")", nil
 	}
+	if e.X != nil && e.X.Kind == ExprSelector && e.X.X != nil && e.X.X.Kind == ExprIdent {
+		if op, ok := tlaPredicateOperators[e.X.Name]; ok && e.X.X.Name == "actorspec" {
+			if len(e.Args) != op.arity {
+				return "", fmt.Errorf("%s expects %d arguments", e.X.Name, op.arity)
+			}
+			args := make([]string, 0, len(e.Args))
+			for i := range e.Args {
+				text, err := g.translate(&e.Args[i], sc, p)
+				if err != nil {
+					return "", err
+				}
+				args = append(args, "("+text+")")
+			}
+			return op.render(args), nil
+		}
+	}
 	return "", fmt.Errorf("call %q has no TLA+ translation", e.GoString())
+}
+
+// tlaPredicateOperators maps the actorspec temporal/logical predicate markers
+// onto their TLA+ spelling.
+var tlaPredicateOperators = map[string]struct {
+	arity  int
+	render func([]string) string
+}{
+	"Implies":    {2, func(a []string) string { return "(" + a[0] + " => " + a[1] + ")" }},
+	"Always":     {1, func(a []string) string { return "[]" + a[0] }},
+	"Eventually": {1, func(a []string) string { return "<>" + a[0] }},
+	"LeadsTo":    {2, func(a []string) string { return a[0] + " ~> " + a[1] }},
 }
 
 func (g *tlaGen) translateCompositeLit(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
@@ -1467,7 +1500,13 @@ func (g *tlaGen) mapRange(r RangeStmtIR, c *tlaCtrl, sc *tlaScope, p *tlaPath) e
 	accessor := "state." + c.Snake + "[" + keyVar + "]"
 	sub := sc.clone()
 	if r.ValVar != "" && r.ValVar != "_" {
-		sub.valVars[r.ValVar] = accessor
+		if c.StructName != "" {
+			sub.valVars[r.ValVar] = accessor
+		} else {
+			// A scalar map value has no selector to hang the accessor on, so
+			// bind the loop variable straight to the indexed element.
+			sub.locals[r.ValVar] = accessor
+		}
 	}
 	sub.locals[keyVar] = keyVar
 	sub.localDom[keyVar] = c.KeySet
@@ -2282,6 +2321,13 @@ func (g *tlaGen) renderModule() (string, string, error) {
 		}
 		b.WriteString(text + "\n\n")
 	}
+	for _, live := range g.ir.Liveness {
+		text, err := g.renderPredicate(live)
+		if err != nil {
+			return "", "", err
+		}
+		b.WriteString(text + "\n\n")
+	}
 	for _, a := range g.actions {
 		if a.Liveness != "" {
 			b.WriteString(a.Liveness + "\n\n")
@@ -2305,6 +2351,9 @@ func (g *tlaGen) renderConfig() string {
 		if a.Liveness != "" {
 			props = append(props, "Live_"+strings.TrimPrefix(a.Method, "On")+"Progress")
 		}
+	}
+	for _, live := range g.ir.Liveness {
+		props = append(props, live.Name)
 	}
 	if len(props) > 0 {
 		b.WriteString("PROPERTIES\n")
@@ -2468,6 +2517,9 @@ func (g *tlaGen) zeroValue(c *tlaCtrl) string {
 		if len(c.Values) > 0 {
 			return strconv.Quote(c.Values[0])
 		}
+		if c.ValSet == "BOOLEAN" {
+			return "FALSE"
+		}
 		return "0"
 	}
 	switch {
@@ -2614,6 +2666,20 @@ func (g *tlaGen) renderSpec() string {
 	for _, a := range g.sfActions() {
 		line += " /\\ WF_vars(Stage0_" + a.Method + ")"
 		line += " /\\ WF_vars(" + a.Method + "_Resume)"
+	}
+	if len(g.ir.Liveness) == 0 {
+		// Without a temporal property there is nothing to prove about stuttering
+		// runs, so the safety-only spec stays exactly as slices 125/126 froze it.
+		return line
+	}
+	// A liveness claim needs per-action weak fairness: `WF_vars(Next)` alone is
+	// satisfied by any run that keeps taking some other action, so a stalled
+	// state would silently refute every `~>` property the spec asserts.
+	for _, a := range g.actions {
+		if a.SF {
+			continue
+		}
+		line += " /\\ WF_vars(" + a.Method + ")"
 	}
 	return line
 }

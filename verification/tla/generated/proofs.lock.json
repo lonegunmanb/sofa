@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "tla2tools_sha256": "d532ba31aafe17afba1130f92410d9257454ff7393d1eb2fe032f0c07f352da5",
+  "models": {
+    "ProcessRegistry": {
+      "kind": "single",
+      "actors": [
+        "ProcessRegistryActor"
+      ],
+      "source_specs": [
+        "contracts/actors/registry_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/ProcessRegistry.tla",
+      "cfg_file": "verification/tla/generated/ProcessRegistry.cfg",
+      "artifact_sha256": "551156527c783feb8a357727e3e47ede620f79441e09c2c03b6e8d8a84b0638e",
+      "distinct_states": 107364
+    }
+  }
+}
