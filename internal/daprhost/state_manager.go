@@ -245,6 +245,13 @@ func (s *cachedStateManager) Flush(_ context.Context) {
 			s.absent[stateName] = struct{}{}
 			continue
 		}
+		if entry.kind == opAdd && len(entry.rawBytes) == 0 {
+			// A never-fetched key staged only through Set has no durable bytes. Drop it
+			// entirely and never record it as absent: a direct Set may not have consulted
+			// remote state, so the next read must still perform the cold fetch.
+			delete(s.entries, stateName)
+			continue
+		}
 		entry.kind = opNone
 		entry.value = nil
 	}

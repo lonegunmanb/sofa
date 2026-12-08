@@ -275,6 +275,14 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	capture := &sessionCapture{ResponseWriter: w}
+	if reqSessionID == "" {
+		// Publish the session as soon as the transport stamps its id on the response. The transport
+		// sets Mcp-Session-Id before writing the header, so this happens-before the client can read
+		// the id: no client ever observes a session it cannot address, and a follow-up request can
+		// never slip in before the session is tracked. The post-response registration below stays as
+		// a no-op fallback for responses that never expose the header.
+		capture.onSession = func(id string) { h.registerSession(id, PrincipalFromContext(ctx)) }
+	}
 	h.httpHandler.ServeHTTP(capture, r.WithContext(ctx))
 
 	newID, status := capture.result()
@@ -356,24 +364,38 @@ type sessionCapture struct {
 	http.ResponseWriter
 	sessionID string
 	status    int
+	// onSession publishes a freshly minted session id to the registry before the response header
+	// reaches the client. published guards against firing it twice.
+	onSession func(string)
+	published bool
 }
 
 func (c *sessionCapture) WriteHeader(status int) {
 	if c.status == 0 {
 		c.status = status
 	}
-	if id := c.Header().Get(sessionIDHeader); id != "" {
-		c.sessionID = id
-	}
+	c.publish()
 	c.ResponseWriter.WriteHeader(status)
 }
 
 func (c *sessionCapture) Write(p []byte) (int, error) {
 	if c.status == 0 {
 		c.status = http.StatusOK
-		c.logSessionID()
 	}
+	c.publish()
 	return c.ResponseWriter.Write(p)
+}
+
+// publish fires onSession the first time a session id is visible on the response. It must run
+// before the header is handed to the underlying writer so the registry entry precedes the client's
+// first opportunity to read the id.
+func (c *sessionCapture) publish() {
+	c.logSessionID()
+	if c.published || c.sessionID == "" || c.onSession == nil {
+		return
+	}
+	c.published = true
+	c.onSession(c.sessionID)
 }
 
 func (c *sessionCapture) logSessionID() {

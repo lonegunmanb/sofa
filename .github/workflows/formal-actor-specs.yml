@@ -1,0 +1,105 @@
+name: Formal actor specs
+
+# Smart differential TLC gate for the model-driven Actor specs.
+#
+# Every path that can change a verified artefact re-runs the gate. That includes
+# the generator, the runtime primitives, the domain packages under each actor and
+# the committed verification tree itself, so hand-editing a generated *.gen.go or
+# silently rewriting proofs.lock.json cannot slip through with a "docs only"
+# change set.
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'contracts/actors/**'
+      - 'internal/actorspec/**'
+      - 'internal/actorrt/**'
+      - 'internal/specgen/**'
+      - 'internal/tlcrunner/**'
+      - 'cmd/sofa-spec-gen/**'
+      - 'tools/linters/hookspurity/**'
+      - 'cmd/hookspurity/**'
+      - 'internal/actor/merge/**'
+      - 'internal/actor/registry/**'
+      - 'internal/actor/process/**'
+      - 'verification/tla/**'
+      - 'scripts/fetch-tla2tools.*'
+      - 'scripts/verify-tla.*'
+      - '.github/workflows/formal-actor-specs.yml'
+  pull_request:
+    paths:
+      - 'contracts/actors/**'
+      - 'internal/actorspec/**'
+      - 'internal/actorrt/**'
+      - 'internal/specgen/**'
+      - 'internal/tlcrunner/**'
+      - 'cmd/sofa-spec-gen/**'
+      - 'tools/linters/hookspurity/**'
+      - 'cmd/hookspurity/**'
+      - 'internal/actor/merge/**'
+      - 'internal/actor/registry/**'
+      - 'internal/actor/process/**'
+      - 'verification/tla/**'
+      - 'scripts/fetch-tla2tools.*'
+      - 'scripts/verify-tla.*'
+      - '.github/workflows/formal-actor-specs.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: formal-actor-specs-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  formal:
+    name: Smart differential TLC
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      BASE_REF: origin/${{ github.base_ref || 'main' }}
+    steps:
+      # A shallow clone cannot resolve origin/<base>, and every later step diffs
+      # against it, so this checkout must stay full.
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      # Domain purity gate: milliseconds, and it fails before any container work.
+      - name: Hook purity
+        run: go run ./cmd/hookspurity ./internal/actor/...
+
+      - name: Fetch pinned TLC jar
+        run: bash scripts/fetch-tla2tools.sh
+
+      # Stage 1 (sub-second): regenerate every module in memory and compare it
+      # with the committed ledger, so a changed spec without a refreshed
+      # proofs.lock.json fails here instead of inside TLC.
+      # Stage 2 (differential): re-verify only the models whose fingerprint moved
+      # since the base ref, expanded along the //sofa:compose interaction graph -
+      # a MergeActor change re-checks MergeRegistryCluster and skips the
+      # untouched ProcessRegistry single-actor model, while a pure domain/ edit
+      # selects nothing and finishes immediately.
+      - name: Verify affected models
+        run: >-
+          go run ./cmd/sofa-spec-gen
+          --spec contracts/actors/merge_spec.go
+          --spec contracts/actors/registry_spec.go
+          --compose contracts/actors/merge_registry_compose.go
+          --verify
+          --tla-out verification/tla/generated
+          --check-lock
+          --base-ref "${BASE_REF}"
+
+      # The cluster obligations are only worth committing if a defect actually
+      # refutes them, so the negative controls run against the same pinned TLC.
+      - name: Formal negative controls
+        run: go test -tags formal ./internal/specgen/... -run TestFormal -count=1 -v

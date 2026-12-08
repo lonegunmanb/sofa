@@ -1,0 +1,172 @@
+package actorrt
+
+import (
+	"cmp"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"maps"
+	"slices"
+	"time"
+
+	"github.com/lonegunmanb/sofa/internal/protocol"
+)
+
+// KeyActorEnvelope is the single Dapr state key that holds the whole
+// Control + Domain + Outbox triple for every migrated Actor. One Set plus one
+// Save commits a full turn atomically.
+const KeyActorEnvelope = "sofa:actor:envelope"
+
+var (
+	// ErrGuardRejected signals a failed action-level precondition.
+	ErrGuardRejected = errors.New("actorrt: precondition guard rejected")
+	// ErrBranchContractViolation signals a Domain outcome that failed its
+	// BranchRequire contract.
+	ErrBranchContractViolation = errors.New("actorrt: domain outcome violated BranchRequire contract")
+	// ErrUndeclaredOutcome signals a switch that reached no declared enum case.
+	ErrUndeclaredOutcome = errors.New("actorrt: undeclared domain outcome enum value")
+)
+
+// PersistedEnvelope is the atomic persisted unit of one Actor turn. Outbox rows
+// are existing protocol.OutboxEnvelope values, kept in FIFO order.
+type PersistedEnvelope[TCtrl any, TDom any] struct {
+	Control TCtrl                     `json:"control"`
+	Domain  TDom                      `json:"domain"`
+	Outbox  []protocol.OutboxEnvelope `json:"outbox,omitempty"`
+}
+
+// ReminderEnvelope describes one durable reminder binding. It is used by the
+// in-memory harness and by generated reminder callbacks; it is never stored in
+// the actor envelope itself.
+type ReminderEnvelope struct {
+	Name      string        `json:"name"`
+	ActorType string        `json:"actor_type"`
+	ActorID   string        `json:"actor_id"`
+	DueTime   time.Time     `json:"due_time"`
+	Period    time.Duration `json:"period,omitempty"`
+}
+
+// CloneDomain deep-copies a domain value before a Domain method may mutate it.
+// A Clone() TDom method wins; otherwise the value is JSON round-tripped.
+func CloneDomain[TDom any](dom TDom) (TDom, error) {
+	if cloner, ok := any(dom).(interface{ Clone() TDom }); ok {
+		return cloner.Clone(), nil
+	}
+	raw, err := json.Marshal(dom)
+	if err != nil {
+		var zero TDom
+		return zero, fmt.Errorf("actorrt: clone domain: %w", err)
+	}
+	var out TDom
+	if err := json.Unmarshal(raw, &out); err != nil {
+		var zero TDom
+		return zero, fmt.Errorf("actorrt: clone domain: %w", err)
+	}
+	return out, nil
+}
+
+// SortedKeys returns the map keys in ascending order so generated code can walk
+// maps deterministically.
+func SortedKeys[K cmp.Ordered, V any](m map[K]V) []K {
+	keys := make([]K, 0, len(m))
+	for key := range m {
+		keys = append(keys, key)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+// SetHas reports whether the ordered set contains item.
+func SetHas[T cmp.Ordered](set []T, item T) bool { return slices.Contains(set, item) }
+
+// SetLen reports the ordered set cardinality.
+func SetLen[T cmp.Ordered](set []T) int { return len(set) }
+
+// SetInsert returns a new sorted, deduplicated slice containing item.
+func SetInsert[T cmp.Ordered](set []T, item T) []T {
+	out := slices.Clone(set)
+	if !slices.Contains(out, item) {
+		out = append(out, item)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// SetRemove returns a new sorted slice without item.
+func SetRemove[T cmp.Ordered](set []T, item T) []T {
+	out := make([]T, 0, len(set))
+	for _, existing := range set {
+		if existing != item {
+			out = append(out, existing)
+		}
+	}
+	return out
+}
+
+// SeqLen reports the sequence length.
+func SeqLen[T comparable](seq []T) int { return len(seq) }
+
+// SeqHas reports whether the sequence contains item.
+func SeqHas[T comparable](seq []T, item T) bool { return slices.Contains(seq, item) }
+
+// SeqHead returns the first element or the zero value.
+func SeqHead[T comparable](seq []T) T {
+	var zero T
+	if len(seq) == 0 {
+		return zero
+	}
+	return seq[0]
+}
+
+// SeqTail returns a copy of everything after the head.
+func SeqTail[T comparable](seq []T) []T {
+	if len(seq) <= 1 {
+		return nil
+	}
+	return slices.Clone(seq[1:])
+}
+
+// SeqAppend returns a copy of seq with item appended.
+func SeqAppend[T comparable](seq []T, item T) []T {
+	return append(slices.Clone(seq), item)
+}
+
+// SeqPrepend returns a copy of seq with item at the head.
+func SeqPrepend[T comparable](item T, seq []T) []T {
+	out := make([]T, 0, len(seq)+1)
+	out = append(out, item)
+	return append(out, seq...)
+}
+
+// SeqRemove returns a copy of seq without the first occurrence of item.
+func SeqRemove[T comparable](seq []T, item T) []T {
+	out := make([]T, 0, len(seq))
+	removed := false
+	for _, existing := range seq {
+		if !removed && existing == item {
+			removed = true
+			continue
+		}
+		out = append(out, existing)
+	}
+	return out
+}
+
+// MapGet returns the value for key or the value zero value.
+func MapGet[K cmp.Ordered, V any](m map[K]V, key K) V {
+	var zero V
+	if m == nil {
+		return zero
+	}
+	return m[key]
+}
+
+// MapSet returns a copy of m with key bound to val.
+func MapSet[K cmp.Ordered, V any](m map[K]V, key K, val V) map[K]V {
+	out := maps.Clone(m)
+	if out == nil {
+		out = make(map[K]V, 1)
+	}
+	out[key] = val
+	return out
+}
