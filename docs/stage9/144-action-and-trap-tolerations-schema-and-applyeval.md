@@ -22,8 +22,8 @@
 
 | 操作 | 相对路径 | 修改范围 |
 | :---: | :--- | :--- |
-| Modify | `internal/action/spec/schema.go`、`schema_test.go` | `actionSharedAttributes` 加入 `"tolerations"`，`forbiddenToolArguments` 加入 `"tolerations"`，`ActionConfig` 新增 `Tolerations []string` 与 `TolerationsExpr string`（`Clone()` 同步） |
-| Modify | `internal/trap/spec/schema.go`、`probe.go`、`github_pr.go`、`human.go`、`timer.go`、`schema_test.go` | 仅 `probe` 与 `github_pr` 允许属性集加入 `"tolerations"`；`human` 与 `timer` 写 `tolerations` 报明确错误；`TrapConfig` 新增 `Tolerations []string` 与 `TolerationsExpr string` |
+| Modify | `internal/action/spec/schema.go`、`tool_action.go`、`schema_test.go` | **仅**在 `actionSharedAttributes` 加入 `"tolerations"`（**严禁**加入 `forbiddenToolArguments`，否则会误杀 `git_push` 与 `github_pr`！）；`tool_action.go` 在 `config {}` 出现未声明的 `"tolerations"` 字段时附友好提示；`ActionConfig` 新增 `Tolerations []string` 与 `TolerationsExpr string`（`Clone()` 同步） |
+| Modify | `internal/trap/spec/schema.go`、`probe.go`、`github_pr.go`、`schema_test.go` | `knownTrapAttributes`、`probeAttributes`、`githubPRAttributes` 加入 `"tolerations"`；在 `schema.go:validateTrapSurface` 中对 `trap "human"` 与 `trap "timer"` 统一返回明确拒绝文案（无需改动 `human.go`/`timer.go`）；`TrapConfig` 新增 `Tolerations []string` 与 `TolerationsExpr string` |
 | Modify | `internal/planner/export.go`、`action_test.go`、`trap_test.go` | `encodeActionConfig` 与 `encodeTrapConfig` 导出 `"tolerations"` 与 `"tolerations_expr"` |
 | Modify | `internal/applyeval/after.go`、`after_test.go` | 新增 `EvalAfterActionTolerations` 与 `EvalPollTrapTolerations`：注入 `caller`、同链已完成 `predecessors` 及 `each` 上下文求值 `tolerations_expr` 并校验返回归一化 `[]string` |
 | Modify | `docs/hcl-contract.md` | 补充任务块 `tolerations` 属性规范、禁止在 `sandbox`/`dynamic_worker` 外层/`trap "human"`/`trap "timer"` 声明的边界说明 |
@@ -36,7 +36,7 @@
 
 1. **`internal/action/spec/schema_test.go`**：
    - `action "git_push" "p"`、`action "github_pr" "pr"`、`action "tool" "t"` 均支持静态 `tolerations = ["upgrading", "canary"]` 以及含 `caller.result` / `var.*` / 上游 `worker.x.result` 的未知表达式，Plan 期准确记录 `Tolerations` 与 `TolerationsExpr`；
-   - `action "tool" "t"` 在 `config { tolerations = [...] }` 内部误写 `tolerations` 时被 `forbiddenToolArguments` 拦截报错；
+   - `action "tool" "t"` 在 `config { tolerations = [...] }` 内部误写 `tolerations`（且绑定的自定义工具 `InputType` 未声明同名参数）时，被 `validateToolActionConfig` 按工具 `InputType` 拦截报错（并提示移至 `action` 块顶层），而若自定义工具显式拥有名为 `tolerations` 的业务入参则正常放行；
    - 静态非法 token（如 `tolerations = ["has space"]`）在 Plan 期直接报错。
 2. **`internal/trap/spec/schema_test.go`**：
    - `trap "probe" "ci"` 与 `trap "github_pr" "pr_gate"` 支持静态与含 `caller` / 上游输出的动态 `tolerations`；
@@ -56,12 +56,12 @@ go test ./internal/action/spec/... ./internal/trap/spec/... ./internal/planner/.
 
 ### Step 2（Green）：实现 Schema、Plan 导出与 `applyeval` 求值
 
-1. **`internal/action/spec/schema.go`**：
-   - `actionSharedAttributes` 增加 `"tolerations": {}`；`forbiddenToolArguments` 增加 `"tolerations"`；
+1. **`internal/action/spec/schema.go` & `tool_action.go`**：
+   - `actionSharedAttributes`（`schema.go:93`）增加 `"tolerations": {}`（**切勿修改 `forbiddenToolArguments`**，因 `schema.go:202` 在 `actionType != TypeTool` 时拒绝该切片内的属性！）；在 `tool_action.go:100` `validateToolActionConfig` 报 `unsupported attribute "tolerations"` 时追加 `" (move tolerations to the top level of the action block)"`；
    - `decodeAction` 中读取可选 `"tolerations"` 属性：保存 `cfg.TolerationsExpr = attr.ExprString()`，在绑定了 `caller = CallerPlaceholder()` 的子 `EvalContext` 下求值并调用 `corespec.EvalTolerationsValue(val, scope, true)`，若 `known` 则填入 `cfg.Tolerations`。
 2. **`internal/trap/spec`**：
-   - 在 `probe.go` 与 `github_pr.go` 的允许属性表中加入 `"tolerations"`，同样绑定 `caller = actionspec.CallerPlaceholder()` 求值 `corespec.EvalTolerationsValue(val, scope, true)` 并写入 `TrapConfig.{Tolerations, TolerationsExpr}`；
-   - 在 `human.go` 与 `timer.go` 的属性校验中，若检测到 `"tolerations"`，返回明确错误：`fmt.Errorf("unsupported argument \"tolerations\" in trap %q block: %s traps run on the control plane without scheduling onto a worker", trapType, trapType)`。
+   - 在 `schema.go` 的 `knownTrapAttributes`、`probeAttributes`、`githubPRAttributes` 中加入 `"tolerations"`；在 `probe.go` 与 `github_pr.go` 解码时绑定 `caller = actionspec.CallerPlaceholder()` 求值 `corespec.EvalTolerationsValue(val, scope, true)` 写入 `TrapConfig.{Tolerations, TolerationsExpr}`；
+   - 直接在 `schema.go:validateTrapSurface`（第 `352` 行分支前）拦截 `(trapType == TypeHuman || trapType == TypeTimer) && attribute == "tolerations"`，统一返回：`fmt.Errorf("unsupported argument \"tolerations\" in trap %q block: %s traps run on the control plane without scheduling onto a worker", trapType, trapType)`（避免 `validateTrapSurface` 提前报通用错误导致 `human.go`/`timer.go` 不可达）。
 3. **`internal/planner/export.go` & `internal/applyeval/after.go`**：
    - `encodeActionConfig` 与 `encodeTrapConfig` 均输出 `"tolerations": stringListVal(cfg.Tolerations)` 与 `"tolerations_expr": cty.StringVal(cfg.TolerationsExpr)`；
    - `internal/applyeval/after.go` 新增：

@@ -71,7 +71,7 @@ flowchart TB
    - 当 $W \neq \emptyset$（机器存在至少一个污点）时，任务必须显式容忍 $W$ 中的**每一个**污点（$T \supseteq W$，包含或等于）才允许准入，否则被硬性拦截并计入第 7 拒绝维度 `PlacementRejections.Tainted`（`tainted=%d`）。
 3. **非抢占（`NoSchedule`）与 `ActiveDrain` 预留防死锁**：
    - 给正在运行任务的 Worker 打上新污点**绝不终止或驱逐**已获批的在途租约（`SlotLease`）；
-   - 一旦 Worker 污点集合变更（`UpdateTaints`），`ProcessRegistryActor` 必须在同一锁回合内复核当前 `state.ActiveDrain`：若 `ActiveDrain.TargetProcessID == processID` 且队首 `PendingClaim` 不再满足 `hostsClaimOnEmpty`（含新增的 `ToleratesAll(claim.Tolerations, proc.Taints)` 校验），**立即清除该机器上的旧 `ActiveDrain` 并重新对队列执行 `ensureDrainReservation`**，杜绝被封锁机器卡死全局队首排空预留。
+   - 一旦 Worker 污点集合变更（`UpdateTaints`），`ProcessRegistryActor` 必须在同一锁回合内无条件执行 `a.reconcileDrain(&state, now)`，且当 `state.ActiveDrain == nil` 时立即调用 `a.ensureDrainReservation(&state, a.drainEligibleClaim(&state), now)`——既能在打污点封锁时撤除/迁移不再容忍该机器的旧排空预留，又能在 `untaint` 释放机器时立即为排队中的大规格任务建立 `ActiveDrain` 防饿死预留。
 
 ### 2.2 HCL `tolerations` 声明层级与全块运行期动态求值契约
 
@@ -81,35 +81,40 @@ flowchart TB
      2. `dynamic_worker "<name>"` 与 `serialized_worker "<name>"` 中 **`workers = [ { name = ..., tolerations = [...] } ]` 的单元素对象**（**外层 `dynamic_worker` / `serialized_worker` 块本身不设 `tolerations` 属性**，写了在 Plan 期按未知属性报错）；
      3. 顶层 `merge "<name>"`；
      4. 全部顶层 `action "<type>" "<name>"`（`git_push`、`github_pr`、`tool`）；
-     5. 落 Worker 执行的轮询型 `trap "<type>" "<name>"`：**仅 `trap "probe"` 与 `trap "github_pr"` 允许声明 `tolerations`**；纯控制面驻留、永不落 Worker 的 **`trap "human"` 与 `trap "timer"` 在 Plan 期显式报错拒绝 `tolerations`**（`unsupported argument "tolerations" in trap "human" block; human and timer traps run on the control plane without scheduling onto a worker`）。
+     5. 落 Worker 执行的轮询型 `trap "<type>" "<name>"`：**仅 `trap "probe"` 与 `trap "github_pr"` 允许声明 `tolerations`**；纯控制面驻留、永不落 Worker 的 **`trap "human"` 与 `trap "timer"` 在 Plan 期（`validateTrapSurface`）显式报错拒绝 `tolerations`**（`unsupported argument "tolerations" in trap "human" block: human traps run on the control plane without scheduling onto a worker`，`"timer"` 同理）。
    - **`sandbox "<name>"` 块不设 `tolerations` 属性**。
-   - **`sofa diverge` 完整支持**：`worker`、`dynamic_worker` 分片与 `merge` 的 `ExportNodeHCL` 与 `diverge` HCL 覆盖合并完整支持 `tolerations` 属性导出与覆写。
+   - **`sofa diverge` 完整支持**：`worker`、`dynamic_worker` 分片与 `merge` 的 `ExportNodeHCL`、`self.tolerations` 只读快照（含 `sensitive` 属性脱敏导出为 `self.tolerations` 与 `concat(self.tolerations, ...)`）及 `diverge` HCL 覆盖合并完整支持 `tolerations` 属性导出与覆写。
 2. **全块支持引用上游节点运行期输出（Plan 期静态早筛 + Apply 期动态求值）**：
    - 在 Plan 期：
-     - 若 `tolerations` 表达式（或其已知元素）已求值为已知值，立即执行类型校验（必须为字符串集合/列表，禁止 `null` 元素）与 `ValidateTaintToken` 格式校验，非法字符在 `sofa validate` / `sofa plan` 期直接报错；
-     - 若表达式包含未知值（`!val.IsWhollyKnown()`，例如引用了 `jsondecode(worker.decide.result).tolerations`、子模块动态输出、或 `action`/`trap` 引用了 `caller.result` 及同链前序 `action.*` 输出），Plan 期放行并持久化原始表达式源码（`worker` 复用既有 `DeferredExpression`；`merge`、`action`、`trap` 持久化 `TolerationsExpr string`）；
+     - 若 `tolerations` 表达式（或其已知元素）已求值为已知值，立即执行类型校验（必须为字符串集合/列表，禁止 `null` 元素；元素判空与判 `!elem.IsKnown()` 必须在 `elem.AsString()` 之前以避免带类型未知 `cty.UnknownVal(cty.String)` Panic）与 `ValidateTaintToken` 格式校验，非法字符在 `sofa validate` / `sofa plan` 期直接报错；
+     - 若表达式包含未知值（`!val.IsWhollyKnown()`，例如引用了 `jsondecode(worker.decide.result).tolerations`、子模块动态输出、或 `action`/`trap` 引用了 `caller.result` 及同链前序 `action.*` 输出），Plan 期放行并持久化原始表达式源码（`worker` 在 `decodeCore` 显式置 `*deferred = true` 以确保生成 `DeferredExpression`；`merge`、`action`、`trap` 持久化 `TolerationsExpr string`）；
    - 在 Apply 期（`RunActor` 每次派发前经 `internal/applyeval` 动态求值）：
-     - `worker` / `dynamic_worker` / `serialized_worker`：在 `applyeval.EvalReadyWorker` / `EvalDynamicWorkerList` / `EvalSerializedWorkerList` 中从求值后的对象解码并校验 `Config.Tolerations []string`；
-     - `merge`：在 `applyeval.EvalReadyMerge` 中求值 `TolerationsExpr` 产出 `MaterializedMerge.Tolerations []string`，随 `EnqueueCandidateReq` 传入 `MergeActor`；
+     - `worker` / `dynamic_worker` / `serialized_worker`：在 `applyeval.EvalReadyWorker`（含非延迟分支 `validateMaterializedWorker` 与延迟分支）/ `EvalDynamicWorkerList` / `EvalSerializedWorkerList` 中从求值后的对象解码并校验 `Config.Tolerations []string`；
+     - `merge`：流式合并由 `RunActor` 调用 **`applyeval.EvalMergeBase`**（`EvalReadyMerge` 委托复用其结果）求值 `TolerationsExpr` 产出 `MaterializedMerge.Tolerations []string`（`areMergeBaseDepsSucceeded` 将 `tolerations_expr` 引用的上游块并入必等前置依赖，且 `run_actor.go` 的 `diverge` 节点覆盖分支显式拷贝 `mat.Tolerations = slices.Clone(overridden.Tolerations)`），随 `EnqueueCandidateReq` 传入 `MergeActor`；
      - `action` 与 `trap`（`probe` / `github_pr`）：在 `RunActor` 构造单步执行/轮询请求时，在已绑定 `caller` 与同链前序 `action` 输出的局部 `hcl.EvalContext` 中动态求值 `TolerationsExpr`（要求此时必须 `IsWhollyKnown` 并通过 `ValidateTaintToken`），用于当步选机占槽。
 
 ### 2.3 `after` 链 `action` 与轮询 `trap` 统一纳入 `ClaimSlot` / `ReleaseSlot` 槽位生命周期
 
 为彻底消除“宿主 `worker`/`merge` 主任务结束释放槽位后，`after` 链 `action` 或 `poll_trap` 绕过 `ProcessRegistryActor` 裸跑导致正在执行 `action` 的机器被误判 `active_slots == 0` 提前发 `drained` 事件”的架构漏洞：
-1. **`action` 单步占槽与排队重试**：
-   - `RunActor` 派发 `after` 链 `action` 步骤时，通过 `ProcessRegistryActor.ClaimSlot` 申请确定性租约键 `after-action/<run_id>/<host_canon>/e<epoch>/s<step_index>`（若 `action "tool"` 绑定了 `Sandbox` 则按 `SchedulerDemandFor(req.Sandbox)` 计入真实 CPU/Memory/Device/Constraints/HostSandbox 需求，否则按默认最小 floor 计 1 个槽位，并携带动态求值出的 `Tolerations` 与 `TaskKind = "action"`）；
-   - 若所有健康机器均被污点封锁或满载（`Granted == false`），**绝不直接把 `action` 判为 `FAILED`**！而是将该 `AfterStepRecord.Status` 置为 `QUEUED_SLOT`（记录排队原因 `ErrorMessage` 供观测），由 `RunActor` 周期协调定时器按 `RetryAfter` 自动重试；
-   - 一旦 `ClaimSlot` 获批，锁定派发至获批的 `(proc.AppID, proc.ProcessID)` 执行 `WorkerDaemon.ExecuteAction`，并在单步返回后（无论成功或报错）**立即 `defer ReleaseSlot`**（若 `RunActor` 在 `QUEUED_SLOT` 期间被 `DeleteRun`、`PauseRun(immediate)` 或节点重跑取消，同步调用 `ReleaseSlot` 清理排队项）；
-2. **轮询 `trap`（`probe` / `github_pr`）单次 Tick 占槽与即用即放**：
-   - `pollTrapOnce` 每次轮询触发时，先调用 `ClaimSlot`（租约键 `after-trap/<run_id>/<host_canon>/e<epoch>/s<step_index>/t<token_nano>`，`trap "probe"` 按绑定 `Sandbox` 计需求，`trap "github_pr"` 按最小 floor 计 1 槽位，携带动态求值出的 `Tolerations` 与 `TaskKind = "trap_poll"`）；
-   - 若当前无匹配机器（`Granted == false`），本次 Tick **不入持久 `PendingQueue`**（`ClaimSlotReq.NoQueue = true`，防止短周期轮询探针污染长任务排队队列或抢占 `ActiveDrain`！），直接清除 `PollInFlight` 等待下一轮 `poll_interval` 重试；
-   - 获批后派发至获批 Worker 执行单次 `PollTrap`，并在返回前**立即 `defer ReleaseSlot`**，两轮轮询休眠间隙占用 **`0`** 个槽位！
+1. **无死信同步租约所有者哨兵与三态沙箱需求映射**：
+   - `after` 链步骤与轮询探针由控制面 `TaskDispatcher`（及单测内联回退路径）通过同步 Dapr RPC 驱动，不设独立 Actor；`ClaimSlotReq` 统一填写专用哨兵常量 `OwnerActorType = registry.EphemeralSyncOwnerActorType`（`"TaskDispatcher"`）、`OwnerActorID = runID`、`RunID = runID`、`NodeAddr = hostCanon`；当持有该租约的 Worker 崩溃转 `DEAD` 时，`ProcessRegistryActor` 正常清理槽位但**跳过写入 `PendingDeadAcks` 发件箱**（避免向不存在 `OnWorkerDead` 的目标永久死信重试，同步 RPC 断连后由 `defer ReleaseSlot` 幂等兜底）；
+   - **三态沙箱与架构约束映射**：
+     - ① 无沙箱动作/探针（`action "git_push"`、`action "github_pr"`、`trap "github_pr"`，以及合成单测中 `Sandbox.Runtime == ""`）：`RequireHostSandbox = false`、`RequiredArch = ""`、默认最小资源地板；
+     - ② 宿主沙箱（`action "tool"` / `trap "probe"` 绑定 `Sandbox.Runtime == "host"`）：`RequireHostSandbox = true`、`RequiredArch = ""`、`SchedulerDemandFor(Sandbox)`；
+     - ③ 容器沙箱（`action "tool"` / `trap "probe"` 绑定容器运行时）：`RequireHostSandbox = false`、`RequiredArch = st.RequiredArch`、`SchedulerDemandFor(Sandbox)`。
+2. **`action` 单步占槽、带退避 `QUEUED_SLOT` 防热自旋重试与取消释放**：
+   - `RunActor` 派发 `after` 链 `action` 步骤时（同时覆盖 `TaskDispatcher.DispatchAfterStep` 与 `TaskDispatcher == nil` 内联回退双路径），通过 `ProcessRegistryActor.ClaimSlot` 申请确定性租约键 `after-action/<run_id>/<host_canon>/e<epoch>/s<step_index>`（`TaskKind = "action"`，`Tolerations` 为当步动态求值结果）；
+   - 若所有健康机器均被污点封锁或满载（`Granted == false`），**绝不直接把 `action` 判为 `FAILED`，也绝不立即触发 `wakeReconcileAsync` / 同步 `Reconcile` 热自旋**！`OnAfterStepResult(SlotQueued: true)` 将 `AfterStepRecord.Status` 置为 `QUEUED_SLOT`、清除 `DispatchInFlight`、记录 `NextSlotRetryAt = now.Add(clampSlotRetry(RetryAfter))`（基于 `registry.DefaultClaimRetryInterval`）并注册退避定时器（当步骤已处于 `QUEUED_SLOT` 时抑制重复状态事件防刷屏）；`planAfterStepsForHostLocked` 仅在 `!DispatchInFlight`（配 `DispatchStartedAt` 超时自愈）且 `!now.Before(NextSlotRetryAt)` 时重新尝试派发，重试期间保持 `StatusQueuedSlot` 不提前翻回 `StatusRunning`；
+   - 一旦 `ClaimSlot` 获批，锁定派发至 `(proc.AppID, proc.ProcessID)` 执行 `WorkerDaemon.ExecuteAction`，并在单步返回后**立即 `defer ReleaseSlot`**；若宿主节点或 Run 在 `QUEUED_SLOT` 期间遭遇 `DeleteRun`、`PauseRun(immediate)`、`RerunNode` 或返工 Epoch 重置，同步调用 `ReleaseSlot` 主动清理 `PendingQueue` 排队项（消除 `30s` `DefaultPendingClaimTTL` 残留预留）；
+3. **轮询 `trap`（`probe` / `github_pr`）单次 Tick 占槽与即用即放**：
+   - `pollTrapOnce` 携带 `token` 与 `Tolerations` 调用 `ClaimSlot`（租约键 `after-trap/<run_id>/<host_canon>/e<epoch>/s<step_index>/t<token_nano>`，`TaskKind = "trap_poll"`，`NoQueue = true`）；
+   - 若 `Granted == false`，因 `NoQueue == true` 既不入持久 `PendingQueue` 也不在无状态变更时触发 `ProcessRegistryActor.saveState` 写放大，直接清除 `PollInFlight` 等待下一轮 `poll_interval` 重试；获批后执行单次 `PollTrap` 并**立即 `defer ReleaseSlot`**。
 
 ### 2.4 Worker 重启清零污点 vs 存活期 `selfFenceAndRotate` 污点无损继承
 
-1. **进程真正重启**：
-   - `sofa worker`（及 `sofa server --dev` 内嵌 Worker）新增 `--taint`（可重复或逗号分隔，对应环境变量 `SOFA_WORKER_TAINTS`）；
-   - 每次 OS 进程全新启动时分配全新 UUID `process_id`，`RegisterProcessReq.Taints` 严格等于本次命令行/环境变量解析出的 `InitialTaints`——**重启时不传 `--taint` 即天然为无污点 `[]`**；
+1. **进程真正重启与 Fail-Closed 参数解析**：
+   - `sofa worker`（及 `sofa server --dev` 内嵌 Worker；非 `--dev` 传 `sofa server --taint` 直接报用法错误退出码 `2`）新增 `--taint`（可重复或逗号分隔，对应环境变量 `SOFA_WORKER_TAINTS`）；**显式传入 `--taint` 标志时若值为空串（如 `--taint ""`）或含空段（如 `"a,,b"`），一律 Fail-Closed 返回用法错误退出码 `2`**（防脚本未定义变量静默裸奔启动；仅当未传 `--taint` 且 `SOFA_WORKER_TAINTS` 未设置/全空白时视为空集）；
+   - 每次 OS 进程全新启动时分配全新 UUID `process_id`，`RegisterProcessReq.Taints` 严格等于本次解析出的 `InitialTaints`——**重启时不传 `--taint` 即天然为无污点 `[]`**；
 2. **同一 `process_id` 存活期刷新**：
    - 正常 `Heartbeat` 与同 `process_id` 容量重注册刷新时，`ProcessRegistryActor` **保留控制面当前 `proc.Taints`** 不被覆盖；
 3. **进程未退出仅因网络抖动被判 `DEAD` 后的 `selfFenceAndRotate` 自愈旋转**：
@@ -124,15 +129,17 @@ flowchart TB
 | :--- | :--- | :--- | :--- | :--- |
 | **`sofa.worker.task_started`** | `ClaimSlot` **新分配**租约成功（`ActiveSlots: N -> N+1`；同 `LeaseKey` 幂等重放**绝不**重复触发） | `process_id?`, `run_id?`, `task_kinds?[]`, `tainted_only?` (`bool`) | `{process_id, hostname, lease_id, lease_key, task_kind, run_id, node_addr, active_slots, max_concurrency, taints[], tainted}` | `evt_wtask_<process_id>_<seq>` |
 | **`sofa.worker.drained`** | **仅限两类正向跃迁**（机器 `Status != DEAD`）：<br/>① 运行任务自然归零 `ActiveSlots: >0 -> 0`（`reason = "tasks_completed"`）；<br/>② 对当前 `ActiveSlots == 0` 的存活机器**新增了至少一个新污点**（含初始带 `--taint` 空闲注册或 `UpdateTaints` 引入新污点 token，`reason = "tainted_while_idle"`）。<br/>**硬性抑制**：幂等重打相同污点、移除部分/全部污点（`untaint`）、以及机器崩溃转 `DEAD` 清租约时**绝不触发**！ | `process_id?`, `reasons?[]`, `tainted_only?` (`bool`) | `{process_id, hostname, reason, active_slots: 0, max_concurrency, taints[], tainted}` | `evt_wdrain_<process_id>_<seq>` |
-| **`sofa.worker.taints_cleared`** | 存活机器（`Status != DEAD`）的污点集合从**非空（`len > 0`）变为空集 `[]`**（通过 `PUT` 设空或 `PATCH` 移除完最后一个污点） | `process_id?` | `{process_id, hostname, previous_taints[], active_slots, max_concurrency}` | `evt_wtclear_<process_id>_<seq>` |
-| **`sofa.worker.liveness_changed`** | Worker 健康态发生真实跃迁：<br/>① `HEALTHY -> SUSPECT`（心跳超时或派发报错失联）；<br/>② `SUSPECT/HEALTHY -> DEAD`（探测失败达阈值确认死亡）；<br/>③ `SUSPECT -> HEALTHY`（心跳或 Ping 探测成功自愈恢复） | `process_id?`, `target_statuses?[]` (`SUSPECT`\|`DEAD`\|`HEALTHY`) | `{process_id, hostname, prev_status, status, reason, active_slots, purged_leases, taints[]}` | `evt_wlive_<process_id>_<seq>` |
+| **`sofa.worker.taints_cleared`** | 存活机器（`Status != DEAD`）的污点集合从**非空（`len > 0`）变为空集 `[]`**（通过 `PUT` 设空或 `PATCH` 移除完最后一个污点） | `process_id?` | `{process_id, hostname, previous_taints[], active_slots, max_concurrency, taints: [], tainted: false}` | `evt_wtclear_<process_id>_<seq>` |
+| **`sofa.worker.liveness_changed`** | Worker 健康态发生真实跃迁：<br/>① `HEALTHY -> SUSPECT`（心跳超时或派发报错失联）；<br/>② `SUSPECT/HEALTHY -> DEAD`（探测失败达阈值确认死亡）；<br/>③ `SUSPECT -> HEALTHY`（`Heartbeat`、`RegisterProcess` 容量重刷或 Ping 探测成功自愈恢复） | `process_id?`, `target_statuses?[]` (`SUSPECT`\|`DEAD`\|`HEALTHY`) | `{process_id, hostname, prev_status, status, reason, active_slots, purged_leases, taints[], tainted}` | `evt_wlive_<process_id>_<seq>` |
+
+> **注**：`hostname` 统一从 `proc.Attributes["hostname"]` 提取；`EventIngestor.ObserveCapacity` 计算通用 `freeSlots` 时**仅累加无污点（`len(proc.Taints) == 0`）的 `HEALTHY` 节点空闲槽位**，避免维护态污点机器遮蔽普通排队任务的 `queue_blocked` 容量死锁告警；`tainted_only: true` 过滤参数仅匹配 `data.tainted == true` 的事件（故开启 `tainted_only: true` 时自然不包含 `taints_cleared`）。
 
 ### 2.6 REST API、MCP Tool 与 Web UI 污点读写契约
 
 1. **REST API（均受 `SOFA_API_TOKEN` Bearer 鉴权与 `Origin` 反 CSRF 保护）**：
    - `GET /api/v1/workers`：`WorkerView` 新增 `Taints []string`（`json:"taints"`，始终非 `nil`，无污点序列化为 `[]`），`PlacementRejectionsView` 新增 `Tainted int`（`json:"tainted"`）；
-   - `PUT /api/v1/workers/{process_id}/taints`：请求体 `{"taints": ["..."]}`（全量覆盖，传 `[]` 清空全部污点）；
-   - `PATCH /api/v1/workers/{process_id}/taints`：请求体 `{"add": ["..."], "remove": ["..."]}`（同请求内若同一 token 同时出现在 `add` 与 `remove`，直接返回 `400 Bad Request` 拒绝歧义；否则计算 `(current ∪ add) \ remove`）；
+   - `PUT /api/v1/workers/{process_id}/taints`：请求体 `{"taints": ["..."]}`（用 `*[]string` 解码：**缺省 `"taints"` 字段如 `{}` 或传 `{"taints": null}` 一律返回 `400 Bad Request`**；显式传 `{"taints": []}` 清空全部污点返回 `200 OK`）；
+   - `PATCH /api/v1/workers/{process_id}/taints`：请求体 `{"add": ["..."], "remove": ["..."]}`（同请求内若同一 token 同时出现在 `add` 与 `remove`，直接返回 `400 Bad Request` 拒绝歧义；**`add` 与 `remove` 均为空如 `{}` 时按幂等空操作直接返回当前快照 `200 OK`，不写盘、不发事件**；否则计算 `(current ∪ add) \ remove`）；
    - **统一响应体 `WorkerTaintsResponse`（HTTP `200 OK`）**：
      ```json
      {
@@ -146,42 +153,44 @@ flowchart TB
      }
      ```
      （其中 `drained` 定义为 `status != "DEAD" && active_slots == 0 && len(taints) > 0`）；
-   - **错误状态码**：非法污点名 / 超 `64` 上限 / `add` 与 `remove` 冲突 → `400 Bad Request`；`process_id` 不存在 → `404 Not Found`；目标 Worker 已处于 `DEAD` 退役态 → `409 Conflict`；`ProcessRegistryActor` 未配置 → `503 Service Unavailable`。
+   - **错误状态码**：非法污点名 / 超 `64` 上限 / `PUT` 缺 `taints` 字段 / `add` 与 `remove` 冲突 → `400 Bad Request`；`process_id` 不存在 → `404 Not Found`；目标 Worker 已处于 `DEAD` 退役态 → `409 Conflict`；`ProcessRegistryActor` 未配置 → `503 Service Unavailable`。
 2. **MCP（`/mcp`，对已鉴权客户端默认开放）**：
    - `sofa://workers/capacity` Resource：因直接复用 `GET /api/v1/workers` 视图构造器，自动透出每台机器的 `taints` 与排队漏斗 `tainted` 计数；
    - 新增控制面写工具 **`sofa_update_worker_taints`**：
      - 入参：`{ process_id: string, mode: "add" | "remove" | "set", taints?: string[] }`（`mode == "add"` 或 `"remove"` 时 `taints` 至少 1 项；`mode == "set"` 时允许空数组 `[]` 清空污点；标记 `idempotentAnnotations`）；
      - 委托 `internal/server` 共享编排方法执行，返回与 REST 完全同构的 `WorkerTaintsResult`。
 3. **Web UI（`web/src/views/WorkersView.vue`）**：
-   - 每张非 `DEAD`（及 `includeDead` 下的只读 `DEAD`）Worker 卡片展示琥珀色污点胶囊区（`data-testid="worker-taints"`），支持点击胶囊上的 `×` 一键移除单个污点、点击 `+ Taint` 内联输入并校验添加新污点、以及 `Clear All` 一键清空（`DEAD` 机器禁用编辑按钮）；
-   - 顶部工具栏支持按污点状态筛选（`All` / `Tainted Only` / `Untainted Only`）及关键字搜索污点名；`Pending Queue` 漏斗同步展示 `Tainted` 阻塞计数。
+   - 每张非 `DEAD`（及 `includeDead` 下的只读 `DEAD`）Worker 卡片展示琥珀色污点胶囊区（`data-testid="worker-taints"`），支持点击胶囊上的 `×` 一键移除单个污点、点击 `+ Taint` 内联输入（前端校验、去重并字典序 `.sort()`）添加新污点、以及当 `taints.length >= 1` 时显示 `Clear Taints`（`data-testid="clear-worker-taints"`）一键清空（`DEAD` 机器禁用编辑按钮）；写操作返回后立即使用响应乐观更新卡片 `taints` 并配合 `pendingReload` 穿透 `load()` 的 `inFlight` 守卫补拉最新列表；
+   - 顶部工具栏新增污点状态筛选 `data-testid="taint-filter"`（4 项：`All` / `Tainted Only` / `Untainted Only` / `Drained`，与分片 `142` 的 `nested-virt-filter` 并存）及关键字搜索污点名；`Pending Queue` 漏斗同步展示 `Tainted` 阻塞计数。
 
 ### 2.7 CLI 污点操控与零竞态排干等待（`sofa workers taint / untaint / wait-idle`）
 
 1. **命令集**：
-   - `sofa workers list`：新增 `TAINTS` 列（无污点显示 `-`，有污点逗号连接如 `canary,upgrading`），`Pending Queue` 漏斗摘要同步输出 `tainted=<N>`；
+   - `sofa workers list`：新增 `TAINTS` 列（紧随 `STATUS` 之后；与 Track D 分片 `141` 合入后的完整表头为 `PROCESS_ID HOST/OS IP STATUS TAINTS RUNTIMES NESTED_VIRT CPU (USED/ALLOC) MEMORY (USED/ALLOC) GPUS (USED/HEALTHY/TOTAL) NOTES`），`Pending Queue` 漏斗摘要同步输出 `tainted=<N>`；
    - `sofa workers taint <process_id> <taint>... [--replace] [--wait] [--timeout <dur>] [--json]`：默认增量 `PATCH add`，传 `--replace` 时走 `PUT` 全量替换；若传 `--wait`，在打污点成功后立即无缝进入与 `wait-idle` 完全一致的零竞态排干等待流程；
    - `sofa workers untaint <process_id> [<taint>...] [--all] [--json]`：传具体污点名走 `PATCH remove`，传 `--all`（与位置污点参数互斥）走 `PUT {"taints": []}` 一键清空；
-   - `sofa workers wait-idle <process_id> [--allow-untainted] [--timeout <dur>]`：管道友好的零竞态排干阻塞命令（`stdout` 严格只输出一行最终结算 JSON，诊断仅写 `stderr`）；
+   - `sofa workers wait-idle <process_id> [--allow-untainted] [--timeout <dur>]`：管道友好的零竞态排干阻塞命令（除参数错误退出码 `2` 与 `SIGINT` `130` 外，包括超时 `124` 在内的所有业务终态在 `stdout` 严格输出一行最终结算 JSON，诊断仅写 `stderr`）；
    - `sofa events watch`：支持 `--event` 订阅全部 4 个新事件，并新增 `--worker <process_id>` 与 `--tainted-only` 过滤标志。
 2. **`wait-idle`（及 `taint --wait`）线性化 Subscribe-Before-Snapshot 协议与退出码契约**：
-   - **Step 1**：调用 `/mcp` `events/poll`（订阅 `sofa.control.event`，`arguments: {"event_names": ["sofa.worker.drained", "sofa.worker.taints_cleared", "sofa.worker.liveness_changed"]}`，`cursor: null`）锚定事件账本尾部 `cursor`；
+   - **Step 1**：调用 `/mcp` `events/poll`（订阅 `sofa.control.event`，`arguments: {"process_id": id, "event_names": ["sofa.worker.drained", "sofa.worker.taints_cleared", "sofa.worker.liveness_changed"]}`，**注意严禁传 `tainted_only: true`** 以免服务端滤掉 `taints_cleared`，`cursor: null`）锚定事件账本尾部 `cursor`；
    - **Step 2**：立即调用 `GET /api/v1/workers?include_dead=true` 检查目标 `<process_id>` 权威快照：
-     - 未找到记录 → 输出错误 JSON 并以退出码 **`1`** 退出；
-     - `status == "DEAD"` → 输出错误 JSON 并以退出码 **`1`** 退出；
-     - `!allowUntainted && len(taints) == 0`（机器当前无任何污点，例如在 `taint` 与 `wait-idle` 两步脚本间隙被他人并发 `untaint --all` 清空，或运维忘打污点） → 输出 `{"process_id": ..., "aborted_reason": "taints_cleared", ...}` 并以专用退出码 **`3`** 退出；
-     - `active_slots == 0`（已排空！） → 输出单行结算 JSON 并以退出码 **`0`** 立即成功返回！
-   - **Step 3**：若 `active_slots > 0`，从 Step 1 锚定的 `cursor` 建立 `events/stream`（断线或不支持时自动回退 `events/poll`），仅关注 `data.process_id == <process_id>` 的事件（发生 `truncated: true` 时立即重跑 Step 2 快照对账）：
-     - 收到 `sofa.worker.drained` → 拉取最新快照复核确认后输出单行 JSON，退出码 **`0`**；
+     - 未找到记录 → `stdout` 输出 `{"process_id": id, "settled": false, "aborted_reason": "not_found"}` 并以退出码 **`1`** 退出；
+     - `status == "DEAD"` → `stdout` 输出 `{"process_id": id, "status": "DEAD", "settled": false, "aborted_reason": "worker_dead"}` 并以退出码 **`1`** 退出；
+     - `!allowUntainted && len(taints) == 0`（机器当前无任何污点，例如在 `taint` 与 `wait-idle` 两步脚本间隙被他人并发 `untaint --all` 清空，或运维忘打污点） → `stdout` 输出 `{"process_id": id, "status": status, "taints": [], "active_slots": slots, "settled": false, "aborted_reason": "taints_cleared"}` 并以专用退出码 **`3`** 退出；
+     - `active_slots == 0`（已排空！） → `stdout` 输出单行结算 JSON 并以退出码 **`0`** 立即成功返回！
+   - **Step 3**：若 `active_slots > 0`，从 Step 1 锚定的 `cursor` 建立 `events/stream`（断线或不支持时自动回退 `events/poll`，发生 `truncated: true` 时立即重跑 Step 2 快照对账）：
+     - 收到 `sofa.worker.drained` → 拉取最新快照复核：若节点已不存在或 `status == "DEAD"` 写 JSON 退 **`1`**；若 `!allowUntainted && len(taints) == 0` 写 JSON 退 **`3`**；若复核时恰好已有新容忍任务抢占槽位（`active_slots > 0`），**继续留在事件流循环等待下一次 `drained`**；确认 `active_slots == 0` 后输出单行 JSON 退 **`0`**；
      - 收到 `sofa.worker.taints_cleared`（且 `!allowUntainted`） → 输出 `aborted_reason: "taints_cleared"` 单行 JSON，退出码 **`3`**；
      - 收到 `sofa.worker.liveness_changed`：若 `status == "SUSPECT"` **继续等待自愈不退出**；若 `status == "DEAD"` → 输出 `aborted_reason: "worker_dead"` 单行 JSON，退出码 **`1`**；
-     - `--timeout` 到期 → 退出码 **`124`**；用法参数错误 → 退出码 **`2`**；`SIGINT` → 退出码 **`130`**。
+     - `--timeout` 到期 → `stdout` 输出 `{"process_id": id, "settled": false, "aborted_reason": "timeout"}` 并以退出码 **`124`** 退出；用法参数错误 → 退出码 **`2`**；`SIGINT` → 退出码 **`130`**。
 
 ---
 
 ## 3. 全量保姆级微切片拆分总表（`143`–`151`，共 9 个单领域微切片）
 
-> **执行铁律**：下游 Agent 必须严格按下表拓扑顺序**逐个切片独立走完 Spec Kit + TDD 闭环、独立通过验收命令、独立 `git commit` & `git push`**，严禁跨切片混改或将 Go 与 Vue 混在同一切片提交！
+> **执行铁律与双注册表包演进备案**：
+> 1. 下游 Agent 必须严格按下表拓扑顺序**逐个切片独立走完 Spec Kit + TDD 闭环、独立通过验收命令、独立 `git commit` & `git push`**，严禁跨切片混改或将 Go 与 Vue 混在同一切片提交！
+> 2. **与 Track A（`128`/`129` `internal/actor/process`）的双包演进同步门禁**：当前主干生产装配（`server_cmd.go`、`worker_cmd.go`、`server`、`mcpserver`、`node`、`merge`、`run`）全量绑定 `internal/actor/registry`，因此分片 `145` 直接在 `internal/actor/registry` 落地；未来若要将生产装配切换至模型生成包 `internal/actor/process`，**必须先将 `Taints`、`Tolerations`、`UpdateTaints`、`NoQueue`、`EphemeralSyncOwnerActorType` 与 4 类事件发布同步建模进 `contracts/actors/registry_spec.go` 并通过 TLC 验证**，严禁在未对齐污点能力前直接替换生产包！
 
 | 切片编号 | 蓝图文档 | 核心目录 / 文件范围（严格控单切片体积） | 前置依赖 | 核心交付物 |
 | :---: | :--- | :--- | :---: | :--- |
@@ -193,4 +202,4 @@ flowchart TB
 | **`148`** | [148-workers-taints-rest-api-and-mcp-tool.md](./148-workers-taints-rest-api-and-mcp-tool.md) | `internal/server/{server,workers_handlers,mcp_write_port}*.go`<br/>`internal/mcpserver/{types,tools_write}*.go`<br/>`internal/uidemo/workers.go` | `145` | `GET /api/v1/workers`（含 `sofa://workers/capacity`）透出 `taints` 与 `tainted` 漏斗；新增 `PUT` / `PATCH /api/v1/workers/{process_id}/taints`；新增默认开放的 MCP 写工具 `sofa_update_worker_taints` 及 `--ui-demo` 污点演示夹具 |
 | **`149`** | [149-sep3415-and-ws-worker-lifecycle-events.md](./149-sep3415-and-ws-worker-lifecycle-events.md) | `internal/mcpserver/{event_ingestor,events_rpc}*.go`<br/>`internal/server/{ws_hub,server}*.go` | `145` | `Server` 订阅 Dapr PubSub `sofa.worker.events` 扇出至 `/api/v1/ws` 与 `EventIngestor.ObserveWorkerEvent`；SEP-3415 目录正式发布 `sofa.worker.{task_started,drained,taints_cleared,liveness_changed}` 四大事件（接入 `poll`/`stream`/`webhook` 与 `sofa.control.event`） |
 | **`150`** | [150-cli-workers-taint-untaint-wait-idle-and-events-watch.md](./150-cli-workers-taint-untaint-wait-idle-and-events-watch.md) | 仅 `internal/cli/{client,workers_cmd,events_cmd}*.go`（单包） | `148`, `149` | `sofa workers list` 新增 `TAINTS` 列；实现 `sofa workers taint [--replace] [--wait]`、`untaint [--all]`、`wait-idle [--allow-untainted]`（Subscribe-Before-Snapshot 协议与 `0`/`1`/`2`/`3`/`124` 退出码）；`sofa events watch` 支持 `--worker` 与 `--tainted-only` |
-| **`151`** | [151-web-ui-workers-taints-display-filter-and-editor.md](./151-web-ui-workers-taints-display-filter-and-editor.md) | 仅 `web/src/api/{types,client}.ts`<br/>`web/src/views/WorkersView.{vue,spec.ts}`（纯前端 4 文件） | `148` | `WorkersView.vue` 污点胶囊展示、内联 `+ Taint` 添加 / `×` 单项移除 / `Clear All` 交互（调 `PATCH`/`PUT` API，`DEAD` 节点只读）、`Tainted Only` / `Untainted Only` 筛选器、`Pending Queue` `Tainted` 漏斗列及 Vitest 全覆盖单测 |
+| **`151`** | [151-web-ui-workers-taints-display-filter-and-editor.md](./151-web-ui-workers-taints-display-filter-and-editor.md) | 仅 `web/src/api/{types,client}.ts`<br/>`web/src/views/WorkersView.{vue,spec.ts}`（纯前端 4 文件） | `148` | `WorkersView.vue` 污点胶囊展示、内联 `+ Taint`（去重排序）添加 / `×` 单项移除 / `Clear Taints` 交互（乐观更新 + `pendingReload` 穿透 `inFlight` 守卫，`DEAD` 节点只读）、4 项 `taint-filter` 筛选、`Pending Queue` `Tainted` 漏斗列及 Vitest 全覆盖单测 |

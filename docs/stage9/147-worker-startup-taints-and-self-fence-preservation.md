@@ -30,7 +30,7 @@
 | Modify | `internal/worker/daemon/daemon.go` | `Options.InitialTaints`、`d.currentTaints`、首次 `Start()` `RegisterProcessReq.Taints`、`heartbeatLoop` 同步 `resp.TaintsKnown`、`selfFenceAndRotate` 继承 `currentTaints` |
 | Modify | `internal/worker/daemon/daemon_test.go` | 初始污点注册、心跳同步动态增/删污点、`selfFenceAndRotate` 继承动态污点 vs 新建 `WorkerDaemon` 实例模拟真重启清零污点单测 |
 | Modify | `internal/cli/worker_cmd.go`、`worker_cmd_test.go` | `--taint` 标志、`EnvWorkerTaints = "SOFA_WORKER_TAINTS"`、`ResolveWorkerTaints` 优先级与用法错误校验、注入 `daemon.Options.InitialTaints` |
-| Modify | `internal/cli/server_cmd.go`、`server_cmd_test.go` | `--dev` 模式下支持 `--taint` / `SOFA_WORKER_TAINTS` 透传内嵌 `WorkerDaemon`（非 `--dev` 传 `--taint` 返回明确用法错误或仅对内嵌 worker 生效） |
+| Modify | `internal/cli/server_cmd.go`、`server_cmd_test.go` | `--dev` 模式下支持 `--taint` / `SOFA_WORKER_TAINTS` 透传内嵌 `WorkerDaemon`；**非 `--dev` 模式下显式传 `--taint` 固定返回 `*usageError`（退出码 `2`）拒绝启动** |
 
 ---
 
@@ -43,11 +43,12 @@
      - 未传标志且无环境变量 → `nil, nil`；
      - `SOFA_WORKER_TAINTS="b,a,b"` → `["a", "b"], nil`；
      - 命令行 `--taint c --taint d,c` 覆盖环境变量 `SOFA_WORKER_TAINTS="a"` → `["c", "d"], nil`；
-     - 非法污点 `--taint "bad taint"` → 返回 `*usageError`（退出码 `2`）。
+     - **Fail-Closed 空段拦截**：显式传 `--taint ""`（如脚本误传未定义变量 `"$UNSET"`）、`--taint "a,,b"`、`--taint "a,"` 或非法污点 `--taint "bad taint"` → 一律返回 `*usageError`（退出码 `2`）；非 `--dev` 模式下执行 `sofa server --taint a` → 返回 `*usageError`（退出码 `2`）。
 2. **`internal/worker/daemon/daemon_test.go`**：
    - **真进程重启对照**：实例 1 无 `InitialTaints` 启动 → 控制面通过 `UpdateTaints` 动态打上 `["upgrading"]` → `Stop()` 实例 1 并新建实例 2（不传 `InitialTaints`，模拟进程重启）→ 断言实例 2 注册在 `ProcessRegistryActor` 上的 `Taints` 为空 `[]`！
-   - **进程未退出 `selfFenceAndRotate` 继承（含断网期间刚被打污点的极限竞态）**：
+   - **进程未退出 `selfFenceAndRotate` 继承（含断网期间刚被打污点与首次重注册瞬态失败两大极限竞态）**：
      - 实例 1 无 `InitialTaints` 启动 → 断网超时在 `ProcessRegistryActor` 被标为 `DEAD`（或断网前动态打上 `["upgrading"]`，甚至在 `SUSPECT` 期间被打上 `["upgrading"]` 后转 `DEAD`）→ 网络恢复后下一次 `Heartbeat` 收到 `{Status: DEAD, FenceRequired: true, TaintsKnown: true, Taints: ["upgrading"]}` → 触发 `selfFenceAndRotate` 注册 `newPID` → 断言 `ProcessRegistryActor` 中 `newPID` 的 `Taints` 精确等于 `["upgrading"]`！
+     - **首次重注册瞬态超时保护回归**：令 `selfFenceAndRotate` 中 `newPID` 的首次 `RegisterProcess` 网络超时失败 → 下一次 `Heartbeat(newPID)` 命中注册表未知记录返回 `{Status: DEAD, FenceRequired: true, TaintsKnown: false, Taints: nil}` → 断言因 `TaintsKnown == false`，`d.currentTaints` **绝不被覆盖清空**，第二次 `selfFenceAndRotate` 重试注册成功后新记录依然完整保留 `["upgrading"]`！
      - 反向验证：实例 1 带 `InitialTaints: ["boot-taint"]` 启动 → 运行期运维通过 `UpdateTaints` 清空污点为 `[]` → 心跳同步 `currentTaints = []` → 触发 `selfFenceAndRotate` → 断言 `newPID` 的 `Taints` 保持清空后的 `[]`（不会幽灵复活已取消的 `boot-taint`）！
 
 运行红灯验证：
@@ -60,8 +61,8 @@ go test ./internal/worker/daemon/... ./internal/cli/... -count=1
 ### Step 2（Green）：实现 `ResolveWorkerTaints` 与 `WorkerDaemon` 污点同步
 
 1. **`ResolveWorkerTaints(flagValues []string, flagChanged bool, lookup func(string) (string, bool)) ([]string, error)`**：
-   - 若 `flagChanged`：按逗号拆分所有 `flagValues`，去除每项首尾空白（忽略纯空段如末尾逗号，若显式传了空标志值则视为空集合），送入 `corespec.NormalizeTaintSet`；
-   - 若 `!flagChanged && lookup != nil`：读取 `SOFA_WORKER_TAINTS`，非空时按逗号拆分并调用 `corespec.NormalizeTaintSet`。
+   - 若 `flagChanged`：**严格 Fail-Closed**——若 `len(flagValues) == 0` 返回用法错误；逐项按 `strings.Split(raw, ",")` 切分，**任何子段 `strings.TrimSpace(part) == ""`（如 `--taint ""`、`--taint "gpu,,canary"`、`--taint "gpu,"`）直接返回用法错误**（绝不静默吞掉空段导致机器无污点裸奔！），全部子段送入 `corespec.NormalizeTaintSet`；
+   - 若 `!flagChanged && lookup != nil`：读取 `SOFA_WORKER_TAINTS`；若未设置或 `strings.TrimSpace(raw) == ""` 返回 `nil, nil`，若非空则同样按 `strings.Split(raw, ",")` 严检无空段后调用 `corespec.NormalizeTaintSet`。
 2. **`WorkerDaemon`（`internal/worker/daemon/daemon.go`）**：
    - `Start` 首次调用 `RegisterProcess` 时传 `Taints: slices.Clone(d.currentTaints)`；
    - `heartbeatLoop` 中：

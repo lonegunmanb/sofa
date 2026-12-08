@@ -13,10 +13,10 @@
      - `PlacementRejectionsView` 新增 `Tainted int`（`json:"tainted"`）；
      - `--ui-demo` 演示夹具（`internal/uidemo/workers.go`）支持在内存修改演示节点的 `Taints` 并为初始演示节点配置真实污点样本（如一台带 `["canary"]` 污点）。
   2. **REST 污点写端点（挂载在 `/api/v1` Bearer 鉴权与 `originAntiCSRFMiddleware` 路由组下）**：
-     - `PUT /api/v1/workers/{process_id}/taints`：请求体 `{"taints": ["..."]}`（允许空数组 `[]` 清空污点，拒绝未知 JSON 字段，请求体上限 `64 KiB`）；
-     - `PATCH /api/v1/workers/{process_id}/taints`：请求体 `{"add": ["..."], "remove": ["..."]}`（校验 `add` 与 `remove` 无交集，至少提供非空操作或幂等空操作）；
+     - `PUT /api/v1/workers/{process_id}/taints`：请求体 `{"taints": ["..."]}`（用 `Taints *[]string` 解码：**缺省 `"taints"` 字段如 `{}` 或传 `{"taints": null}` 一律返回 `400 Bad Request`**；显式传空数组 `{"taints": []}` 清空污点返回 `200 OK`；开启 `DisallowUnknownFields` 拒绝未知 JSON 字段，请求体上限 `64 KiB`）；
+     - `PATCH /api/v1/workers/{process_id}/taints`：请求体 `{"add": ["..."], "remove": ["..."]}`（校验 `add` 与 `remove` 无交集；**当 `len(add) == 0 && len(remove) == 0` 如 `{}` 时，固定按幂等空操作直接返回当前快照 `200 OK`，不写盘、不发事件**）；
      - 消费者接口平滑扩展：在 `internal/server/workers_handlers.go` 保持 `WorkerLister` 只读兼容的同时，定义可选写接口 `WorkerTaintUpdater`（或扩展接口）：若 `s.cfg.Workers` 未配置或未实现 `UpdateTaints`，写接口返回 `503 Service Unavailable`（保证全仓仅实现了只读 `ListProcesses` 的旧 `WorkerLister` 测试桩 **0 编译破坏**！）；
-     - 错误码精确映射：污点格式非法 / 超 `64` 上限 / `add ∩ remove != ∅` / 空 `process_id` → `400 Bad Request`；`errors.Is(err, registry.ErrWorkerNotFound)` → `404 Not Found`；`errors.Is(err, registry.ErrWorkerDead)` → `409 Conflict`。
+     - 错误码精确映射：污点格式非法 / 超 `64` 上限 / `PUT` 缺省或 `null` `taints` / `add ∩ remove != ∅` / 空 `process_id` → `400 Bad Request`；`errors.Is(err, registry.ErrWorkerNotFound)` → `404 Not Found`；`errors.Is(err, registry.ErrWorkerDead)` → `409 Conflict`。
   3. **MCP 控制面第 12 个写工具 `sofa_update_worker_taints`（对已鉴权 `/mcp` 客户端默认开放）**：
      - 在 `internal/mcpserver/types.go` 的 `Service` 接口新增 `MCPUpdateWorkerTaints(ctx context.Context, q UpdateWorkerTaintsQuery) (*WorkerTaintsResult, error)`；
      - 在 `internal/mcpserver/tools_write.go` 注册 `ToolUpdateWorkerTaints = "sofa_update_worker_taints"`（使用 `idempotentAnnotations("Update worker taints")`），入参 `{ process_id: string, mode: "add" | "remove" | "set", taints?: string[] }`：
@@ -46,8 +46,8 @@
 
 1. **`internal/server/workers_test.go`**：
    - `GET /api/v1/workers`：无污点机器 JSON 精确含 `"taints":[]`，有污点机器含升序 `"taints":["canary","upgrading"]`，`PendingClaims[0].LastRejections.Tainted` 准确映射；
-   - `PUT /api/v1/workers/gpu-1/taints`：设置 `["upgrading"]` 返 `200`（当 `active_slots == 0` 时 `drained: true`，当 `active_slots > 0` 时 `drained: false`）；再传 `{"taints": []}` 清空返 `200`（`taints: []`, `previous_taints: ["upgrading"]`, `drained: false`）；
-   - `PATCH /api/v1/workers/gpu-1/taints`：`{"add": ["b", "a"], "remove": ["c"]}` 原子合并；同请求 `{"add": ["a"], "remove": ["a"]}` 返 `400`；非法污点 `"bad taint"` 返 `400`；未知 `process_id` 返 `404`；`DEAD` 机器返 `409`；未携带 Bearer Token（非 `--dev`）返 `401`；跨站 `Origin: https://evil.example` 返 `403`。
+   - `PUT /api/v1/workers/gpu-1/taints`：设置 `["upgrading"]` 返 `200`（当 `active_slots == 0` 时 `drained: true`，当 `active_slots > 0` 时 `drained: false`）；再传 `{"taints": []}` 清空返 `200`（`taints: []`, `previous_taints: ["upgrading"]`, `drained: false`）；**传 `{}` 或 `{"taints": null}` 返 `400`**；
+   - `PATCH /api/v1/workers/gpu-1/taints`：`{"add": ["b", "a"], "remove": ["c"]}` 原子合并；**传空操作 `{}` 幂等返 `200`**；同请求 `{"add": ["a"], "remove": ["a"]}` 返 `400`；非法污点 `"bad taint"` 返 `400`；未知 `process_id` 返 `404`；`DEAD` 机器返 `409`；未携带 Bearer Token（非 `--dev`）返 `401`；跨站 `Origin: https://evil.example` 返 `403`。
 2. **`internal/mcpserver/mcpserver_write_test.go` & `internal/server/mcp_write_tools_test.go`**：
    - 通过真实 MCP 客户端调用 `tools/list` 确认新增 `sofa_update_worker_taints`（`readOnlyHint == false`, `idempotentHint == true`）；
    - 调用 `sofa_update_worker_taints` 依次执行 `add`、`remove`、`set`（含 `set: []` 清空），随即读取 `resources/read` `sofa://workers/capacity` 验证 `taints` 实时一致；

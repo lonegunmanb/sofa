@@ -14,13 +14,14 @@
        2. `EventWorkerDrained = "sofa.worker.drained"`：`inputSchema` 支持 `process_id` (`string`)、`reasons` (`string[]`)、`tainted_only` (`boolean`)；
        3. `EventWorkerTaintsCleared = "sofa.worker.taints_cleared"`：`inputSchema` 支持 `process_id` (`string`)；
        4. `EventWorkerLivenessChanged = "sofa.worker.liveness_changed"`：`inputSchema` 支持 `process_id` (`string`)、`target_statuses` (`string[]`)；
-     - `EventControlAggregate`（`sofa.control.event`）的 `inputSchema` 同步增加可选过滤参数 `process_id` (`string`) 与 `tainted_only` (`boolean`)，使单游标多事件订阅（如分片 `150` 的 `wait-idle` 同时监听 `drained` + `taints_cleared` + `liveness_changed`）可以直接在服务端按 `process_id` 精确过滤！
+     - `EventControlAggregate`（`sofa.control.event`）的 `inputSchema` 同步增加可选过滤参数 `process_id` (`string`) 与 `tainted_only` (`boolean`)，使单游标多事件订阅（如分片 `150` 的 `wait-idle` 同时监听 `drained` + `taints_cleared` + `liveness_changed`）可以直接在服务端按 `process_id` 精确过滤（注：`taints_cleared` 载荷显式包含 `"taints": []` 与 `"tainted": false`；开启 `tainted_only: true` 时严格仅匹配 `data.tainted == true` 的事件，因此 `wait-idle` 订阅 `sofa.control.event` 时**只传 `process_id` 而不传 `tainted_only: true`**，以免滤掉 `taints_cleared`）；
+     - **修复 `ObserveCapacity` 被污点节点致盲漏洞（`event_ingestor.go:527-545`）**：`ProcessObservation` 新增 `Taints []string`（由 `capacityFromRegistry` 填充）；`ObserveCapacity` 累加通用 `freeSlots` 时**仅统计无污点（`len(proc.Taints) == 0`）的 `HEALTHY` 节点空闲槽位**，确保当集群仅剩空闲维护态污点机器而普通无容忍任务阻塞在 `PendingQueue` 时，仍能准确触发 `sofa.cluster.capacity_alert(queue_blocked)` 告警！
      - 在 `EventIngestor` 新增 `ObserveWorkerEvent(ctx context.Context, ev registry.WorkerLifecycleEvent) error`：
-       - 将 `WorkerEventTaskStarted` / `WorkerEventDrained` / `WorkerEventTaintsCleared` / `WorkerEventLivenessChanged` 映射为对应 SEP-3415 事件名与确定性幂等 `EventID`（`evt_wtask_<pid>_<seq>`、`evt_wdrain_<pid>_<seq>`、`evt_wtclear_<pid>_<seq>`、`evt_wlive_<pid>_<seq>`），写入 `MCPEventJournalActor` 并同步刷新进程内只读镜像及唤醒 `MCPWebhookDispatcher`！
+       - 将 `WorkerEventTaskStarted` / `WorkerEventDrained` / `WorkerEventTaintsCleared` / `WorkerEventLivenessChanged` 映射为对应 SEP-3415 事件名与确定性幂等 `EventID`（`evt_wtask_<pid>_<seq>`、`evt_wdrain_<pid>_<seq>`、`evt_wtclear_<pid>_<seq>`、`evt_wlive_<pid>_<seq>`），写入 `MCPEventJournalActor` 并同步刷新进程内只读镜像（`MCPWebhookDispatcher` 已内置 `250ms` 独立轮询协程自动投递新序号事件，**无需修改 `webhook_dispatcher.go`**）。
   2. **Server Dapr PubSub 订阅与 WebSocket 扇出（`internal/server/ws_hub.go`、`internal/cli/server_cmd.go`）**：
      - `registerPubSubHandlers` 新增订阅 `{topic: registry.DefaultWorkerEventsTopic, route: "/pubsub/sofa-worker-events"}`；
-     - `Server.HandlePubSubEvent`（先检查 `server.go` 中 `HandlePubSubEvent` 如何先扇出 `s.hub` 再调 `s.observeForEvents`）：
-       - `WSHub` 向所有未限定 `run_id`（或 `ev.RunID` 匹配 `task_started`）且订阅了 `"sofa.worker.events"`（或全主题）的 `/api/v1/ws` 客户端实时推送 `WSEvent{Topic: "sofa.worker.events", Type: ev.Kind, RunID: ev.RunID, NodeAddr: ev.NodeAddr, Timestamp: ev.Timestamp, Payload: raw}`；
+     - `Server.HandlePubSubEvent`：
+       - `WSHub` 向订阅了 `"sofa.worker.events"`（或全主题）的 `/api/v1/ws` 客户端实时推送 `WSEvent{Topic: "sofa.worker.events", Type: ev.Kind, RunID: ev.RunID, NodeAddr: ev.NodeAddr, Timestamp: ev.Timestamp, Payload: raw}`（边界约定：带 `?run_id=<id>` 的单 Run 连接按 `WSHub.Publish` 既有规则仅接收 `ev.RunID == <id>` 的 `task_started` 帧，不带 `run_id` 的集群级 `drained`/`taints_cleared`/`liveness_changed` 仅向未限定 `run_id` 的全局连接推送）；
        - `observeForEvents` 新增 `case registry.DefaultWorkerEventsTopic:` 解码 `registry.WorkerLifecycleEvent` 并调用 `s.mcpEvents.ObserveWorkerEvent(ctx, ev)`；
      - 在 `internal/cli/server_cmd.go` 构建 `ProcessRegistryActor` 时，将与 `RunActor` 相同的 Dapr/内存 `EventPublisher` 注入 `registry.Options.EventPublisher`，完成单机 `--dev` 与分布式 `daprd` 100% 同构闭环！
 - **严禁触碰的禁区**：
@@ -49,8 +50,9 @@
    - 依次调用 `ingestor.ObserveWorkerEvent` 喂入 `task_started`（`w1`, `tainted: false`）、`drained`（`w1`, `reason: "tainted_while_idle"`, `tainted: true`）、`drained`（`w2`, `reason: "tasks_completed"`, `tainted: false`）、`taints_cleared`（`w1`）、`liveness_changed`（`w1`, `status: "DEAD"`）；
    - 验证 `events/poll` 订阅 `sofa.worker.drained` + `{"tainted_only": true}` **仅命中 `w1` 的排干事件**（过滤掉未打污点的 `w2` 自然空闲事件！）；
    - 验证 `events/stream` 订阅 `sofa.control.event` + `{"process_id": "w1", "event_names": ["sofa.worker.drained", "sofa.worker.taints_cleared", "sofa.worker.liveness_changed"]}` 按严格因果顺序流式收到 `w1` 的 3 条事件且每帧携带推进后的 `cursor`；
-   - 验证重复喂入相同 `(ProcessID, Seq)` 的事件被 `MCPEventJournalActor` 幂等去重，游标与镜像长度不重复增长。
-3. 在 `internal/server/ws_hub_test.go` 验证 `/api/v1/ws?topics=sofa.worker.events` 实时收到 `Type == "drained"` 的 WebSocket 帧，而 `?topics=sofa-events` 的日志流客户端不会混入该帧。
+   - 验证重复喂入相同 `(ProcessID, Seq)` 的事件被 `MCPEventJournalActor` 幂等去重，游标与镜像长度不重复增长；
+   - 验证 `ObserveCapacity`：当集群仅有 1 台 16 槽位空闲污点机器（`Taints: ["maint"]`）且 `PendingQueueDepth == 2` 时，`freeSlots == 0`，正常产出 `queue_blocked` 容量告警！
+3. 在 `internal/server/ws_hub_test.go` 验证全局 `/api/v1/ws?topics=sofa.worker.events` 实时收到 `Type == "drained"` 的 WebSocket 帧，而 `?topics=sofa-events` 或限定了 `?run_id=run-1` 的连接不会混入无 `run_id` 的 `drained` 帧。
 
 运行红灯验证：
 ```powershell
@@ -61,8 +63,8 @@ go test ./internal/mcpserver/... ./internal/server/... -count=1
 
 ### Step 2（Green）：实现 `ObserveWorkerEvent`、`matchesEventFilter` 与 `Server` 总线桥接
 
-- 在 `matchesEventFilter` 中补齐布尔参数辅助函数 `boolArg(args map[string]any, key string) (bool, bool)`：当 `tainted_only == true` 时，严格要求 `asBool(data["tainted"]) == true`（当 `tainted_only == false` 或未传时不作限制）。
-- 注意检查 `EventIngestor.ObserveWorkerEvent` 写完 `appendLocked` 后，确保任何挂载在 `/mcp` `Handler` 上的 `MCPWebhookDispatcher` 像既有 Run 事件一样在下一个投递周期自动消费新账本尾序号并向 Webhook 订阅端签名推送！
+- 在 `matchesEventFilter` 中补齐 `process_id` 过滤（`firstNonEmpty(asString(data["process_id"])) == value`）与布尔参数辅助函数 `boolArg(args map[string]any, key string) (bool, bool)`：当 `tainted_only == true` 时，严格要求 `asBool(data["tainted"]) == true`（当 `tainted_only == false` 或未传时不作限制）。
+- `MCPWebhookDispatcher` 自带每订阅 `250ms` 轮询循环消费 `EventIngestor` 账本，无需修改 `webhook_dispatcher.go`，仅在 `webhook_test.go` 验证订阅 `sofa.worker.drained` 的 Webhook 能自动收到签名回调即可。
 
 ---
 
