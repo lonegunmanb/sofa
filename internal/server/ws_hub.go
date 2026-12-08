@@ -313,9 +313,13 @@ func (s *Server) runObservation(ctx context.Context, rawData []byte) (mcpserver.
 			addr = strings.TrimSpace(nodeState.Address)
 		}
 		obs.Nodes = append(obs.Nodes, mcpserver.NodeObservation{
-			NodeAddr: addr,
-			Status:   string(nodeState.Status),
-			Epoch:    nodeState.CurrentEpoch,
+			NodeAddr:   addr,
+			NodeKind:   nodeState.Kind,
+			Status:     string(nodeState.Status),
+			Epoch:      nodeState.CurrentEpoch,
+			WorkBranch: nodeState.WorkBranch,
+			// The error message is a run summary field, not card text, so it is safe to project.
+			ErrorMessage: nodeState.ErrorMessage,
 			// The Run snapshot carries the execution epoch, and every rework bumps it by one, so the
 			// rework count is derived instead of paying a per-node Actor read just to observe it.
 			ReworkCount: int(nodeState.CurrentEpoch) - 1,

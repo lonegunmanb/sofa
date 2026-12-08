@@ -101,3 +101,41 @@ func TestRunObservationKeepsPendingCardsAcrossDecisionReadFailure(t *testing.T) 
 	require.Len(t, page.Events, 1, "the answered card must produce exactly one resolution event")
 	assert.Equal(t, "evt_decres_run_1_card_1_answered", page.Events[0].EventID)
 }
+
+// TestRunObservationProjectsNodeTransitionFields covers Issue #23: the node projection must carry
+// the kind, work branch and error message so sofa.node.state_changed is actionable, while the
+// decision card's question/context/widget text stays out of the projection entirely.
+func TestRunObservationProjectsNodeTransitionFields(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	backend := &observationBackend{
+		state: &run.GetRunStateResp{
+			RunID:     "run_1",
+			Namespace: "ns",
+			Status:    run.RunStatusRunning,
+			Nodes: []run.NodeRunSummary{{
+				Address:          "worker.alpha",
+				CanonicalAddress: "worker.alpha",
+				Kind:             "worker",
+				Status:           node.StatusFailed,
+				CurrentEpoch:     2,
+				WorkBranch:       "sofa/work/worker.alpha",
+				ErrorMessage:     "qc rejected",
+			}},
+		},
+	}
+	srv := &Server{cfg: Config{Backend: backend}}
+
+	obs, err := srv.runObservation(ctx, []byte(`{"run_id":"run_1"}`))
+	require.NoError(t, err)
+	require.Len(t, obs.Nodes, 1)
+	assert.Equal(t, mcpserver.NodeObservation{
+		NodeAddr:     "worker.alpha",
+		Status:       string(node.StatusFailed),
+		Epoch:        2,
+		ReworkCount:  1,
+		NodeKind:     "worker",
+		WorkBranch:   "sofa/work/worker.alpha",
+		ErrorMessage: "qc rejected",
+	}, obs.Nodes[0], "the node projection must carry the transition payload fields")
+}

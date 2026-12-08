@@ -30,6 +30,7 @@ const (
 	eventDecisionResolved  = "sofa.decision.resolved"
 	eventNodeAttention     = "sofa.node.attention_needed"
 	eventNodeBoardReplied  = "sofa.node.board_replied"
+	eventNodeStateChanged  = "sofa.node.state_changed"
 	eventClusterCapacity   = "sofa.cluster.capacity_alert"
 	eventControlAggregate  = "sofa.control.event"
 )
@@ -37,7 +38,8 @@ const (
 func knownEventName(name string) bool {
 	switch name {
 	case eventRunStateChanged, eventDecisionRequested, eventDecisionResolved,
-		eventNodeAttention, eventNodeBoardReplied, eventClusterCapacity, eventControlAggregate:
+		eventNodeAttention, eventNodeBoardReplied, eventNodeStateChanged,
+		eventClusterCapacity, eventControlAggregate:
 		return true
 	}
 	return false
@@ -845,6 +847,7 @@ type watchOptions struct {
 	events       []string
 	namespace    string
 	runID        string
+	nodeAddr     string
 	targetStates []string
 	cursor       string
 	once         bool
@@ -875,7 +878,9 @@ func newEventsCommand(opts Options) *cobra.Command {
 	watchCmd.Flags().StringArrayVar(&wo.events, "event", nil, "event name (repeatable or comma-separated)")
 	watchCmd.Flags().StringVar(&wo.namespace, "namespace", "", "filter by namespace")
 	watchCmd.Flags().StringVar(&wo.runID, "run", "", "filter by run_id")
-	watchCmd.Flags().StringArrayVar(&wo.targetStates, "target-state", nil, "filter run state changes by target status")
+	watchCmd.Flags().StringVar(&wo.nodeAddr, "node", "", "filter by node address (node-scoped events only)")
+	watchCmd.Flags().StringArrayVar(&wo.targetStates, "target-state", nil,
+		"filter state changes by target status (run status, or node status for node transitions)")
 	watchCmd.Flags().StringVar(&wo.cursor, "cursor", "", "resume from a v1:<epoch>:<seq> cursor")
 	watchCmd.Flags().BoolVar(&wo.once, "once", false, "exit after the first matching event (same as --count 1)")
 	watchCmd.Flags().IntVar(&wo.count, "count", 0, "exit after N matching events (0 = follow forever)")
@@ -893,6 +898,19 @@ func runEventsWatch(command *cobra.Command, opts Options, cf clientFlags, wo wat
 	targetStates, err := splitList(command, "target-state", wo.targetStates)
 	if err != nil {
 		return err
+	}
+	nodeAddr, err := nodeFilter(command, wo.nodeAddr)
+	if err != nil {
+		return err
+	}
+	if err := validateWatchFilters(names, nodeAddr, targetStates); err != nil {
+		return err
+	}
+	if nodeAddr != "" && len(names) == 0 {
+		// A node filter cannot match a run-level or decision event (their payload has no node_addr),
+		// so an unfiltered watch is narrowed to the node-scoped catalogue instead of silently
+		// subscribing to events it can never receive.
+		names = nodeScopedEventNames()
 	}
 	if wo.count < 0 {
 		return &usageError{err: errors.New("--count must be >= 0")}
@@ -914,7 +932,8 @@ func runEventsWatch(command *cobra.Command, opts Options, cf clientFlags, wo wat
 		defer cancel()
 	}
 
-	name, arguments := eventSubscription(names, strings.TrimSpace(wo.namespace), strings.TrimSpace(wo.runID), targetStates)
+	name, arguments := eventSubscription(
+		names, strings.TrimSpace(wo.namespace), strings.TrimSpace(wo.runID), nodeAddr, targetStates)
 	events := newEventStreamClient(client)
 	emitted := 0
 	err = events.consume(ctx, name, arguments, strings.TrimSpace(wo.cursor), eventHandlers{
@@ -988,10 +1007,73 @@ func splitList(command *cobra.Command, flagName string, raw []string) ([]string,
 	return out, nil
 }
 
+// nodeFilter validates --node. An explicitly empty value is rejected for the same reason an empty
+// --event is: it would silently widen a filtered watch into an unfiltered one.
+func nodeFilter(command *cobra.Command, raw string) (string, error) {
+	nodeAddr := strings.TrimSpace(raw)
+	if nodeAddr == "" && command.Flags().Changed("node") {
+		return "", &usageError{err: errors.New("invalid --node value: must not be empty")}
+	}
+	return nodeAddr, nil
+}
+
+// nodeScopedEventNames is the catalogue subset whose payload carries a node_addr.
+func nodeScopedEventNames() []string {
+	return []string{eventNodeStateChanged, eventNodeAttention, eventNodeBoardReplied}
+}
+
+// validateWatchFilters rejects filter combinations that cannot match anything. All of them are
+// detected before the first network call so a bad flag exits 2 instead of streaming nothing.
+func validateWatchFilters(names []string, nodeAddr string, targetStates []string) error {
+	if len(names) == 0 {
+		return nil
+	}
+	if nodeAddr != "" {
+		// --node narrows node-scoped events and the aggregate; the server drops every other name's
+		// occurrences. The selection is validated as a whole, so a mixed selection that still
+		// carries one node-scoped event (or the aggregate, which can carry one) stays usable.
+		accepted := append([]string{eventControlAggregate}, nodeScopedEventNames()...)
+		if !selectionMatches(names, accepted) {
+			return &usageError{err: fmt.Errorf(
+				"invalid --node with events %s: --node requires %s or a node-scoped event (%s)",
+				strings.Join(names, ","), eventControlAggregate, strings.Join(nodeScopedEventNames(), ", "))}
+		}
+	}
+	if len(targetStates) > 0 {
+		accepted := []string{eventControlAggregate, eventRunStateChanged, eventNodeStateChanged}
+		if !selectionMatches(names, accepted) {
+			return &usageError{err: fmt.Errorf(
+				"invalid --target-state with events %s: it requires %s, %s or %s",
+				strings.Join(names, ","), eventRunStateChanged, eventNodeStateChanged, eventControlAggregate)}
+		}
+	}
+	return nil
+}
+
+// selectionMatches reports whether the selection as a whole includes at least one accepted name.
+func selectionMatches(names, accepted []string) bool {
+	for _, name := range names {
+		if containsEventName(accepted, name) {
+			return true
+		}
+	}
+	return false
+}
+
+func containsEventName(names []string, target string) bool {
+	for _, name := range names {
+		if name == target {
+			return true
+		}
+	}
+	return false
+}
+
 // eventSubscription picks the single stream that keeps one contiguous cursor: one fine-grained
-// event subscribes directly, while the default, multiple names, or a target-state filter use the
-// aggregate sofa.control.event with an event_names filter.
-func eventSubscription(names []string, namespace, runID string, targetStates []string) (string, map[string]any) {
+// event subscribes directly, while the default, multiple names, or a status filter use the
+// aggregate sofa.control.event with an event_names filter. Every narrowing filter stays in the
+// subscription arguments, so the server (not the client handler) decides what matches.
+func eventSubscription(names []string, namespace, runID, nodeAddr string, targetStates []string) (string, map[string]any) {
 	arguments := map[string]any{}
 	if namespace != "" {
 		arguments["namespace"] = namespace
@@ -999,12 +1081,24 @@ func eventSubscription(names []string, namespace, runID string, targetStates []s
 	if runID != "" {
 		arguments["run_id"] = runID
 	}
+	if nodeAddr != "" {
+		arguments["node_addr"] = nodeAddr
+	}
 
 	fine := make([]string, 0, len(names))
 	for _, name := range names {
 		if name != eventControlAggregate {
 			fine = append(fine, name)
 		}
+	}
+	// --node can only ever match node-scoped occurrences, so an explicitly selected aggregate is
+	// resolved to exactly that catalogue subset. Keeping only the names selected alongside the
+	// aggregate would build a subscription the server can never satisfy - it filters every node
+	// occurrence out by name - while dropping event_names entirely is just as wrong in the other
+	// direction: decision events also carry a node_addr, so an address match would satisfy the watch
+	// with an event the contract says --node never selects.
+	if nodeAddr != "" && containsEventName(names, eventControlAggregate) {
+		fine = nodeScopedEventNames()
 	}
 
 	if len(names) == 1 && names[0] != eventControlAggregate && len(targetStates) == 0 {
