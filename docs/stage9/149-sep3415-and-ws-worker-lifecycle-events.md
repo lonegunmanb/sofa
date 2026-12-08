@@ -23,7 +23,7 @@
      - `Server.HandlePubSubEvent`：
        - `WSHub` 向订阅了 `"sofa.worker.events"`（或全主题）的 `/api/v1/ws` 客户端实时推送 `WSEvent{Topic: "sofa.worker.events", Type: ev.Kind, RunID: ev.RunID, NodeAddr: ev.NodeAddr, Timestamp: ev.Timestamp, Payload: raw}`（边界约定：带 `?run_id=<id>` 的单 Run 连接按 `WSHub.Publish` 既有规则仅接收 `ev.RunID == <id>` 的 `task_started` 帧，不带 `run_id` 的集群级 `drained`/`taints_cleared`/`liveness_changed` 仅向未限定 `run_id` 的全局连接推送）；
        - `observeForEvents` 新增 `case registry.DefaultWorkerEventsTopic:` 解码 `registry.WorkerLifecycleEvent` 并调用 `s.mcpEvents.ObserveWorkerEvent(ctx, ev)`；
-     - 在 `internal/cli/server_cmd.go` 构建 `ProcessRegistryActor` 时，将与 `RunActor` 相同的 Dapr/内存 `EventPublisher` 注入 `registry.Options.EventPublisher`，完成单机 `--dev` 与分布式 `daprd` 100% 同构闭环！
+     - 在 `internal/cli/server_cmd.go` 构建线上生成版 `ProcessRegistryActor`（`internal/actor/gen/registry`，import 别名 `genregistry`）时，将与 `RunActor` 相同的 Dapr/内存 `EventPublisher` 注入 `genregistry.Options.EventPublisher`（及测试宿主 `server_integration_test.go`），完成单机 `--dev` 与分布式 `daprd` 100% 同构闭环！
 - **严禁触碰的禁区**：
   - **严禁**修改 `internal/actor/mcpjournal/*`！
   - **严禁**将 Worker 生命周期事件标为 `isDroppableStreamingFrame`（它们是低频高价值控制面状态事件，绝不可在背压下静默丢弃）。
@@ -37,7 +37,7 @@
 | Modify | `internal/mcpserver/event_ingestor.go`、`events_rpc.go` | 4 个事件常量、`ObserveWorkerEvent`、`matchesEventFilter`（新增 `process_id`/`task_kinds`/`reasons`/`tainted_only`/`target_statuses` 过滤）、`eventsCatalog()` 扩展 |
 | Modify | `internal/mcpserver/event_ingestor_internal_test.go`、`sep3415_events_test.go`、`webhook_test.go` | 更新原事件目录条数断言（由 `7` 更新为 `11`），新增 4 类 Worker 事件的 `poll` / `stream` / `webhook` / `sofa.control.event` 过滤与幂等去重单测 |
 | Modify | `internal/server/ws_hub.go`、`ws_hub_test.go`、`mcp_event_observation_test.go` | 订阅 `/pubsub/sofa-worker-events`、WebSocket `?topics=sofa.worker.events` 扇出与 `observeForEvents` 联动测试 |
-| Modify | `internal/cli/server_cmd.go` | 将 `EventPublisher` 注入 `registry.NewProcessRegistryActor(registry.Options{..., EventPublisher: ...})` |
+| Modify | `internal/cli/server_cmd.go` | 将 `EventPublisher` 注入线上生成版 `genregistry.NewProcessRegistryActor(genregistry.Options{..., EventPublisher: ...})` |
 
 ---
 

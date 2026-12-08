@@ -42,7 +42,7 @@
 | 操作 | 相对路径 | 修改范围 |
 | :---: | :--- | :--- |
 | Modify | `internal/actor/registry/types.go`（及 `ClientStub` 所在文件） | 扩充全仓共享协议类型：`DefaultWorkerEventsTopic`、`TaintUpdateMode`、`UpdateTaintsReq`/`Resp`、`ErrWorkerNotFound`/`ErrWorkerDead`、`ProcessRecord.Taints`、`RegisterProcessReq.Taints`、`HeartbeatResp.{Taints,TaintsKnown}`、`ClaimSlotReq.{Tolerations,TaskKind,NoQueue}`、`PendingClaim.{Tolerations,TaskKind}`、`PlacementRejections.Tainted`、`WorkerLifecycleEvent`、`WorkerEventPublisher` 与 `ClientStub.UpdateTaints` |
-| Modify | `contracts/actors/registry_spec.go` + 生成产物 | 新增 `OnUpdateTaints` RPC 动作（联动 `DrainPhase` 复核/重设），重新生成 `internal/actor/gen/registry/*.gen.go`、`ProcessRegistry.tla` 与 `proofs.lock.json` |
+| Modify | `contracts/actors/registry_spec.go` + 生成产物 | 仅引入 **1-bit 零值安全布尔控制态投影**（`WorkerTainted map[string]bool` 标记 `len(proc.Taints) > 0`；完整 `[]string` 污点集合仅保存在 `RegistryDomain` 中，**严禁将 `[]string` 污点切片塞入 `RegistryCtrl` 导致 TLC 状态空间爆炸**！）；新增 `OnUpdateTaints` RPC 动作（覆盖排空预留保持/撤除迁移/解封新建三分支，确保 `DrainPhase == "RESERVED"` 时目标机器始终满足持有者容忍关系；参数非法/不存在/`DEAD` 由 `DomainLogic` 直接返回 `ErrWorkerNotFound`/`ErrWorkerDead` 精确错误哨兵而非 `s.Require`），重新生成 `internal/actor/gen/registry/*.gen.go`、`ProcessRegistry.tla` 与 `proofs.lock.json` |
 | Modify | `internal/actor/gen/registry/domain/*.go` | 纯领域 `rankCandidates` 增加 `!corespec.ToleratesAll(req.Tolerations, proc.Taints)` → `outcome.rejections.Tainted++`；`hostsClaimOnEmpty`、`upsertPendingClaim`、`UpdateTaints` 排空预留双向复核、`NoQueue`、`EphemeralSyncOwnerActorType` 与待发 `[]WorkerLifecycleEvent` 纯计算（`0` 告警通过 `cmd/hookspurity`） |
 | Modify | `internal/actor/gen/registry/effects.go`、`actor.go` | 锁外最佳努力发布 `publishWorkerEvents` 至 `sofa.worker.events` |
 | Modify | `internal/actor/gen/registry/scheduler_test.go`、`registry_test.go` | 全矩阵污点子集调度、排空预留驱逐、`NoQueue`、心跳回传以及 4 类生命周期事件的正反例单测 |
@@ -70,14 +70,14 @@
 
 运行红灯验证：
 ```powershell
-go test ./internal/actor/registry/... -count=1
+go test ./internal/actor/gen/registry/... -count=1
 ```
 
 ---
 
-### Step 2（Green）：实现 `types.go`、`scheduler.go` 与 `actor.go`
+### Step 2（Green）：实现 `registry/types.go`、`contracts/actors/registry_spec.go` 与 `internal/actor/gen/registry`
 
-1. **`WorkerLifecycleEvent` 统一总线载荷结构（`internal/actor/registry/types.go`）**：
+1. **`WorkerLifecycleEvent` 统一总线载荷结构（共享协议包 `internal/actor/registry/types.go`）**：
    ```go
    const DefaultWorkerEventsTopic = "sofa.worker.events"
 
@@ -117,17 +117,29 @@ go test ./internal/actor/registry/... -count=1
    注：`Taints` 字段在序列化前若为 `nil` 一律置为 `[]string{}`，确保 JSON 始终为 `[]` 而非 `null`。
 2. **`hasIntroducedNewTaint(prev, next []string) bool`**：
    - 遍历 `next`，只要存在任意元素不在 `prev` 中即返回 `true`，否则返回 `false`。只有当 `proc.Status != StatusDead && proc.ActiveSlots == 0 && hasIntroducedNewTaint(prev, next)` 时才触发 `reason = "tainted_while_idle"` 的 `drained` 事件！
-3. **全路径深拷贝保护（防内存快照切片别名污染）**：
-   - `persistedRegistryState.clone()`（`actor.go:39`）：`maps.Clone(s.Processes)` 仅浅拷贝结构体值，必须遍历克隆后的 map 对每条记录执行 `p.Taints = cloneStrings(p.Taints)`（及 `Attributes` / `Devices`）；
-   - `clonePendingQueue`（`scheduler.go:628`）：同步执行 `out[i].Tolerations = cloneStrings(claim.Tolerations)`；
-   - `ListProcesses`：拷贝 `ProcessRecord` 时同样执行 `p.Taints = cloneStrings(p.Taints)`。
+3. **全路径深拷贝保护（防 `actorrt.CloneDomain` 内存快照切片别名污染）**：
+   - `RegistryDomain.Clone()`（`internal/actor/gen/registry/domain/state.go`）：`maps.Clone(d.Processes)` 仅浅拷贝结构体值，必须遍历克隆后的 map 对每条记录执行 `p.Taints = slices.Clone(p.Taints)`（及 `Attributes` / `Devices`）；
+   - `clonePendingQueue`（`internal/actor/gen/registry/domain/`）：同步执行 `out[i].Tolerations = slices.Clone(claim.Tolerations)`；
+   - `QueryListProcesses`：拷贝 `ProcessRecord` 时同样执行 `p.Taints = slices.Clone(p.Taints)`。
+4. **锁外事件发布桥接（外层 `internal/actor/gen/registry/{effects,actor}.go`）**：
+   - `RegistryDomain` 维护单调递增 `NextEventSeq uint64` 并在纯领域转移中产出本回合待发事件切片（暂存于领域返回或外层回合收集槽，严禁在 `domain/` 包做 PubSub I/O），在 `SaveAtomic` 落盘成功并释放 `a.turnMu` 后由外层适配器最佳努力发布至 `sofa.worker.events`。
 
 ---
 
-### Step 3（Verify）：全套验收命令
+### Step 3（Verify）：双端生成、纯度检查、TLC 锁校验与全仓测试门禁
 
 ```powershell
-gofmt -s -w internal/actor/registry
+# 1. 重新生成生产 Go 状态机并更新/校验 TLA+ 证明指纹账本（必须先跑 --go-out 写盘，再跑 verify-tla！）
+go run ./cmd/sofa-spec-gen --spec contracts/actors/registry_spec.go --go-out internal/actor/gen/registry
+./scripts/verify-tla.ps1 -UpdateLock
+gofmt -s -w contracts/actors internal/actor/registry internal/actor/gen/registry
+./scripts/verify-tla.ps1
+
+# 2. 领域纯度静态检查（0 告警）
+go run ./cmd/hookspurity ./internal/actor/gen/registry/...
+
+# 3. 竞态与全仓回归测试
 go vet ./...
+go test -v -race ./internal/actor/gen/registry/... ./internal/actor/registry/... -count=1
 go test ./... -count=1
 ```

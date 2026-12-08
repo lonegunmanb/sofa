@@ -162,9 +162,10 @@ import "github.com/lonegunmanb/sofa/internal/protocol"
 const KeyActorEnvelope = "sofa:actor:envelope"
 
 type PersistedEnvelope[TCtrl any, TDom any] struct {
-	Control TCtrl                     `json:"control"`
-	Domain  TDom                      `json:"domain"`
-	Outbox  []protocol.OutboxEnvelope `json:"outbox,omitempty"`
+	Control       TCtrl                     `json:"control"`
+	Domain        TDom                      `json:"domain"`
+	Outbox        []protocol.OutboxEnvelope `json:"outbox,omitempty"`
+	NextOutboxSeq uint64                    `json:"next_outbox_seq,omitempty"`
 }
 ```
 
