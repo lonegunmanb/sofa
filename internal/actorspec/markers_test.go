@@ -25,7 +25,7 @@ var (
 	_ func(*actorspec.Ctx, string, time.Duration, ...any)          = (*actorspec.Ctx).ScheduleReminder
 	_ func(*actorspec.Ctx, string)                                 = (*actorspec.Ctx).CancelReminder
 
-	_ func(int) int                      = actorspec.Eval[int]
+	_ func(int, ...error) int            = actorspec.Eval[int]
 	_ func(string) string                = actorspec.PinID[string]
 	_ func([]string, string) bool        = actorspec.SetHas[string]
 	_ func([]string) int                 = actorspec.SetLen[string]
@@ -34,6 +34,8 @@ var (
 	_ func([]string) int                 = actorspec.SeqLen[string]
 	_ func([]string, string) bool        = actorspec.SeqHas[string]
 	_ func([]string) string              = actorspec.SeqHead[string]
+	_ func([]string) string              = actorspec.SetPeek[string]
+	_ func() *string                     = actorspec.DomainResp[*string]
 	_ func([]string) []string            = actorspec.SeqTail[string]
 	_ func([]string, string) []string    = actorspec.SeqAppend[string]
 	_ func(string, []string) []string    = actorspec.SeqPrepend[string]
@@ -75,4 +77,21 @@ func TestSeqPrimitives_ArePure(t *testing.T) {
 	tail := actorspec.SeqTail(seq)
 	assert.Equal(t, []string{"b"}, tail)
 	assert.Equal(t, []string{"a", "b"}, seq, "SeqTail must not mutate its input")
+}
+
+// TestSetPeek_ReturnsHeadOrZero proves the set peek marker really reads the first
+// element so the generated actor and the TLA+ model agree on which claim a flush
+// loop observes.
+func TestSetPeek_ReturnsHeadOrZero(t *testing.T) {
+	assert.Equal(t, "release-1", actorspec.SetPeek([]string{"release-1", "release-2"}))
+	assert.Equal(t, "", actorspec.SetPeek([]string{}))
+	assert.Equal(t, "", actorspec.SetPeek[string](nil))
+}
+
+// TestDomainResp_ReturnsZeroValue proves the response marker declares the shape
+// without inventing payload: the generator substitutes the Domain response, so
+// the Go body must never be the source of truth.
+func TestDomainResp_ReturnsZeroValue(t *testing.T) {
+	assert.Nil(t, actorspec.DomainResp[*string]())
+	assert.Equal(t, 0, actorspec.DomainResp[int]())
 }

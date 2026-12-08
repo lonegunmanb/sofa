@@ -481,3 +481,32 @@ func TestCommittedLedgerCoversTheComposeModel(t *testing.T) {
 	assert.Zero(t, recorded.DistinctStates,
 		"no containerised TLC ran on this host, so the record must stay unproven")
 }
+
+// TestResolveActorGoPackageFindsGenTree proves the drift gate also resolves the
+// post-cutover production package internal/actor/gen/<name> that slices 129c and
+// 129d introduce, so --verify --check-lock keeps gating the generated actors
+// after they leave internal/actor/<name>.
+func TestResolveActorGoPackageFindsGenTree(t *testing.T) {
+	root := t.TempDir()
+	units := parseUnits(t, filepath.Join("..", "..", "internal", "specgen", "testdata", "tlarange"))
+	files, err := specgen.GenerateGo(units[0].ir, specgen.GoGenOptions{Package: units[0].ir.Package})
+	require.NoError(t, err)
+
+	legacy := filepath.Join(root, "internal", "actor", units[0].ir.Package)
+	require.NoError(t, os.MkdirAll(legacy, 0o755), "the legacy tree exists but holds no generated file")
+
+	cutover := filepath.Join(root, "internal", "actor", "gen", units[0].ir.Package)
+	require.NoError(t, os.MkdirAll(cutover, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(cutover, "domain_iface.gen.go"), files["domain_iface.gen.go"], 0o644))
+
+	dir, err := resolveActorGoPackage(root, units[0].ir, files)
+	require.NoError(t, err)
+	assert.Equal(t, cutover, dir, "the cutover package must win when it is the only one holding generated code")
+
+	// A copy in the legacy tree makes the resolution ambiguous: the gate must
+	// fail closed instead of gating the stale package.
+	require.NoError(t, os.WriteFile(filepath.Join(legacy, "domain_iface.gen.go"), files["domain_iface.gen.go"], 0o644))
+	_, err = resolveActorGoPackage(root, units[0].ir, files)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "more than one package")
+}

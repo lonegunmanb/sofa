@@ -510,7 +510,9 @@ type goImportSpec struct {
 
 var goStdImportSpecs = []goImportSpec{
 	{"context", "context"},
+	{"json", "encoding/json"},
 	{"errors", "errors"},
+	{"fmt", "fmt"},
 	{"maps", "maps"},
 	{"slices", "slices"},
 	{"strconv", "strconv"},
@@ -724,6 +726,12 @@ type goActorGen struct {
 	domCalls int
 	fxName   string
 	cuts     int
+	// evalCuts counts the Effects Eval cut points of the current action so each
+	// one binds a distinct temp.
+	evalCuts int
+	// lastRespVar is the Domain mutation response sink the action forwards via
+	// actorspec.DomainResp[T]().
+	lastRespVar string
 
 	nextWritten map[string]bool
 
@@ -786,6 +794,14 @@ func (g *goActorGen) render() error {
 			g.linef("sfWake_%s bool", method)
 		}
 	}
+	if targets := crossWakeTargets(ir); len(targets) > 0 {
+		g.linef("")
+		g.linef("// loopMu guards the standalone loopback of a cross-method WakeSelf.")
+		g.linef("loopMu sync.Mutex")
+		for _, target := range targets {
+			g.linef("sfLoop_%s bool", target)
+		}
+	}
 	g.depth--
 	g.linef("}")
 	g.linef("")
@@ -800,6 +816,30 @@ func (g *goActorGen) render() error {
 		}
 	}
 	return nil
+}
+
+// reminderRoute is one durable reminder name the actor can dispatch.
+type reminderRoute struct {
+	name   string
+	method string
+	req    string
+}
+
+// reminderRoutes returns the reminder names the spec binds to an action, sorted
+// and deduplicated so the generated switch never repeats a case.
+func reminderRoutes(ir *ActorSpecIR) []reminderRoute {
+	seen := make(map[string]bool, len(ir.Actions))
+	var out []reminderRoute
+	for i := range ir.Actions {
+		action := &ir.Actions[i]
+		if action.Reminder == "" || seen[action.Reminder] {
+			continue
+		}
+		seen[action.Reminder] = true
+		out = append(out, reminderRoute{name: action.Reminder, method: action.Method, req: action.Req})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].name < out[j].name })
+	return out
 }
 
 // renderHelpers emits the persistence, transport and reminder adapters.
@@ -834,11 +874,12 @@ func (g *goActorGen) renderHelpers() {
 	g.linef("}")
 	g.linef("")
 
-	g.linef("// saveEnvelope commits control state, domain state and outbox under one key.")
-	g.linef("func (a *%s) saveEnvelope(ctx context.Context, sm actor.StateManagerContext, ctrl %s, dom %s, outbox []protocol.OutboxEnvelope) error {",
+	g.linef("// saveEnvelope commits control state, domain state, outbox and the last")
+	g.linef("// allocated outbox sequence under one key.")
+	g.linef("func (a *%s) saveEnvelope(ctx context.Context, sm actor.StateManagerContext, ctrl %s, dom %s, outbox []protocol.OutboxEnvelope, nextSeq uint64) error {",
 		ir.ActorType, ctrl, dom)
 	g.depth++
-	g.linef("return a.rt.SaveAtomic(ctx, sm, %s{Control: ctrl, Domain: dom, Outbox: outbox})", envType)
+	g.linef("return a.rt.SaveAtomic(ctx, sm, %s{Control: ctrl, Domain: dom, Outbox: outbox, NextOutboxSeq: nextSeq})", envType)
 	g.depth--
 	g.linef("}")
 	g.linef("")
@@ -904,6 +945,70 @@ func (g *goActorGen) renderHelpers() {
 	g.depth--
 	g.linef("}")
 	g.linef("")
+
+	g.linef("// AckOutbox settles one delivered outbox row from the owning instance, so the")
+	g.linef("// relay never mutates actor state through a second code path.")
+	g.linef("func (a *%s) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) (*protocol.AckOutboxResp, error) {", ir.ActorType)
+	g.depth++
+	g.linef("return a.rt.AckOutbox(ctx, &a.turnMu, a.GetStateManager(), a.ID(), default%s(), *new(%s), req)", ctrl, dom)
+	g.depth--
+	g.linef("}")
+	g.linef("")
+
+	if routes := reminderRoutes(ir); len(routes) > 0 {
+		g.linef("// DispatchReminder routes one durable reminder payload to the action the spec")
+		g.linef("// bound to that reminder name.")
+		g.linef("func (a *%s) DispatchReminder(ctx context.Context, reminderName string, raw []byte) (bool, error) {", ir.ActorType)
+		g.depth++
+		g.linef("switch reminderName {")
+		for _, route := range routes {
+			g.linef("case %q:", route.name)
+			g.depth++
+			g.linef("var req %s", route.req)
+			g.linef("if err := json.Unmarshal(raw, &req); err != nil {")
+			g.depth++
+			g.linef("return false, err")
+			g.depth--
+			g.linef("}")
+			g.linef("if _, err := a.%s(ctx, req); err != nil {", route.method)
+			g.depth++
+			g.linef("return false, err")
+			g.depth--
+			g.linef("}")
+			g.linef("return true, nil")
+			g.depth--
+		}
+		g.linef("}")
+		g.linef("return false, nil")
+		g.depth--
+		g.linef("}")
+		g.linef("")
+	}
+
+	if targets := crossWakeTargets(ir); len(targets) > 0 {
+		g.linef("// drainWakeLoop replays the cross-method wakes a turn queued while no relay")
+		g.linef("// publisher was available, so a standalone runtime never loses a wake.")
+		g.linef("func (a *%s) drainWakeLoop(ctx context.Context) {", ir.ActorType)
+		g.depth++
+		for _, target := range targets {
+			arg := "ctx"
+			if target_action, ok := g.actionByMethod(target); ok && target_action.Req != "" {
+				arg += ", *new(" + target_action.Req + ")"
+			}
+			g.linef("a.loopMu.Lock()")
+			g.linef("loop%s := a.sfLoop_%s", target, target)
+			g.linef("a.sfLoop_%s = false", target)
+			g.linef("a.loopMu.Unlock()")
+			g.linef("if loop%s {", target)
+			g.depth++
+			g.linef("_, _ = a.%s(%s)", target, arg)
+			g.depth--
+			g.linef("}")
+		}
+		g.depth--
+		g.linef("}")
+		g.linef("")
+	}
 }
 
 // renderConstructor emits New<Actor> and the Dapr actor type accessor.
@@ -923,14 +1028,30 @@ func (g *goActorGen) renderConstructor() {
 	g.linef("// New%s builds %s bound to one actor instance.", ir.ActorType, ir.ActorType)
 	g.linef("func New%s(%s) *%s {", ir.ActorType, strings.Join(params, ", "), ir.ActorType)
 	g.depth++
-	g.linef("a := &%s{rt: actorrt.NewRuntime(actorID, cfg)}", ir.ActorType)
+	g.linef("a := &%s{}", ir.ActorType)
+	// Dapr assigns a multi-instance actor id after construction, so the runtime
+	// resolves the id lazily from the embedded actor instead of the constructor
+	// argument.
+	g.linef("if cfg.ActorIDFunc == nil {")
+	g.depth++
+	g.linef("cfg.ActorIDFunc = a.ID")
+	g.depth--
+	g.linef("}")
+	g.linef("a.rt = actorrt.NewRuntime(actorID, cfg)")
 	if len(ir.DomainMethods) > 0 {
 		g.linef("a.logic = logic")
 	}
 	if g.fxEnabled() {
 		g.linef("a.fx = fx")
 	}
+	// A Dapr actor factory runs before SetID, so binding an empty id here would
+	// consume the SDK's once-guard and freeze the actor on a blank id. Only a
+	// caller-supplied id is bound; otherwise the id stays lazily resolvable.
+	g.linef("if actorID != \"\" {")
+	g.depth++
 	g.linef("a.SetID(actorID)")
+	g.depth--
+	g.linef("}")
 	g.linef("return a")
 	g.depth--
 	g.linef("}")
@@ -1040,6 +1161,8 @@ func (g *goActorGen) firstBoolField(typeName string) (string, bool) {
 func (g *goActorGen) renderAction(action ActionIR) error {
 	g.action = &action
 	g.cuts = 0
+	g.evalCuts = 0
+	g.lastRespVar = ""
 	g.nextWritten = map[string]bool{}
 	g.ctrlName, g.domName, g.fxName = "", "", ""
 	g.usePrev, g.useNext, g.useDom, g.useOutbox, g.useDirty, g.useSM = false, false, false, false, false, false
@@ -1064,6 +1187,11 @@ func (g *goActorGen) renderAction(action ActionIR) error {
 	}
 	g.linef("// %s handles one %s turn on this actor instance.", action.Method, action.Method)
 	g.linef("func (a *%s) %s(%s) (%s, error) {", g.ir.ActorType, action.Method, sig, action.Resp)
+	if len(crossWakeTargets(g.ir)) > 0 {
+		g.depth++
+		g.linef("defer a.drainWakeLoop(ctx)")
+		g.depth--
+	}
 	if err := g.renderTurn(&action); err != nil {
 		return err
 	}
@@ -1081,6 +1209,9 @@ func (g *goActorGen) renderSingleFlightAction(action ActionIR, sig, reqArg strin
 	g.linef("// control to a fresh turn in the same stack frame while a wake is pending.")
 	g.linef("func (a *%s) %s(%s) (%s, error) {", g.ir.ActorType, method, sig, action.Resp)
 	g.depth++
+	if len(crossWakeTargets(g.ir)) > 0 {
+		g.linef("defer a.drainWakeLoop(ctx)")
+	}
 	g.linef("a.sfMu.Lock()")
 	g.linef("if a.sfRunning_%s {", method)
 	g.depth++
@@ -1167,6 +1298,14 @@ func (g *goActorGen) renderTurn(action *ActionIR) error {
 	needEnv := g.usePrev || needNext || needDom || needOutbox || needDirty
 
 	g.depth = 1
+	if g.needsNilReqGuard(action) {
+		reqParam := g.reqParamName(action)
+		g.linef("if %s == nil {", reqParam)
+		g.depth++
+		g.linef("return %s, errors.New(%q)", g.zeroResp(), g.ir.ActorType+": "+action.Method+" request is nil")
+		g.depth--
+		g.linef("}")
+	}
 	g.linef("a.turnMu.Lock()")
 	if needSM {
 		g.linef("sm := a.GetStateManager()")
@@ -1189,6 +1328,9 @@ func (g *goActorGen) renderTurn(action *ActionIR) error {
 	}
 	if needOutbox {
 		g.linef("nextOutbox := env0.Outbox")
+	}
+	if needOutbox {
+		g.linef("nextOutboxSeq := env0.NextOutboxSeq")
 	}
 	if needDirty {
 		g.linef("dirty := false")
@@ -1361,12 +1503,258 @@ func (g *goActorGen) renderGuard(stage StageIR, branch bool) error {
 	return nil
 }
 
-// renderEmit appends one durable outbox row to the working copy.
-func (g *goActorGen) renderEmit(stage StageIR) error {
-	if stage.Call == nil || len(stage.Call.Args) != 4 {
-		return fmt.Errorf("specgen: Emit requires (boundary, actorType, actorID, method) at %s line %d", g.methodName(), stage.Line)
+// crossWakeTargets returns the sorted method names a spec wakes from another
+// action. A wake whose target is the waking action itself stays on the
+// SingleFlight flag path and is therefore not listed.
+func crossWakeTargets(ir *ActorSpecIR) []string {
+	methods := make(map[string]bool, len(ir.Actions))
+	for _, action := range ir.Actions {
+		methods[action.Method] = true
 	}
-	args := make([]string, 0, 4)
+	seen := make(map[string]bool)
+	var out []string
+	for i := range ir.Actions {
+		action := &ir.Actions[i]
+		for _, wake := range action.WakeSelfs {
+			if len(wake.Args) == 0 || wake.Args[0].Kind != ExprLiteral {
+				continue
+			}
+			name, err := strconv.Unquote(wake.Args[0].Value)
+			if err != nil || name == action.Method || !methods[name] || seen[name] {
+				continue
+			}
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// actionByMethod resolves the action that owns one exported method name.
+func (g *goActorGen) actionByMethod(method string) (ActionIR, bool) {
+	for i := range g.ir.Actions {
+		if g.ir.Actions[i].Method == method {
+			return g.ir.Actions[i], true
+		}
+	}
+	return ActionIR{}, false
+}
+
+// crossWakeTarget reports the method a WakeSelf stage wakes when it is another
+// action of this actor, so the loopback can be lowered in-process.
+func (g *goActorGen) crossWakeTarget(call *CallIR) string {
+	if call == nil || len(call.Args) == 0 || call.Args[0].Kind != ExprLiteral {
+		return ""
+	}
+	name, err := strconv.Unquote(call.Args[0].Value)
+	if err != nil {
+		return ""
+	}
+	if g.action != nil && name == g.action.Method {
+		return ""
+	}
+	if _, ok := g.actionByMethod(name); !ok {
+		return ""
+	}
+	return name
+}
+
+// reqParamName returns the spec-declared request parameter name.
+func (g *goActorGen) reqParamName(action *ActionIR) string {
+	for _, param := range action.Params {
+		if param.Role == RoleRequest {
+			return param.Name
+		}
+	}
+	return "req"
+}
+
+// needsNilReqGuard reports whether a pointer request is dereferenced without the
+// spec asserting it is non-nil, so the turn must reject a nil request before it
+// touches the persisted state.
+func (g *goActorGen) needsNilReqGuard(action *ActionIR) bool {
+	if !strings.HasPrefix(action.Req, "*") {
+		return false
+	}
+	name := g.reqParamName(action)
+	for _, guard := range append(append([]GuardIR{}, action.Requires...), action.BranchRequires...) {
+		if guard.Expr.Kind != ExprBinary || guard.Expr.Op != "!=" {
+			continue
+		}
+		if nilComparison(guard.Expr.X, guard.Expr.Y, name) || nilComparison(guard.Expr.Y, guard.Expr.X, name) {
+			return false
+		}
+	}
+	return stageListMentions(action.Stages, name, true)
+}
+
+// nilComparison reports whether one side of `x != nil` is a nil literal and the
+// other is the named parameter.
+func nilComparison(ident, nilLit *ExprIR, name string) bool {
+	if ident == nil || nilLit == nil {
+		return false
+	}
+	return ident.Kind == ExprIdent && ident.Name == name && nilLit.Kind == ExprIdent && nilLit.Name == "nil"
+}
+
+// stageListMentions reports whether any stage of the list mentions the named
+// binding. Guard stages are skipped when skipGuards is set, because they are the
+// nil check itself.
+func stageListMentions(stages []StageIR, name string, skipGuards bool) bool {
+	for i := range stages {
+		stage := &stages[i]
+		if !(skipGuards && (stage.Kind == StageRequire || stage.Kind == StageBranchRequire)) {
+			for _, expr := range stageExprList(stage) {
+				if exprMentions(expr, name) {
+					return true
+				}
+			}
+		}
+		for _, part := range [][]StageIR{stage.Init, stage.Body, stage.Else} {
+			if stageListMentions(part, name, skipGuards) {
+				return true
+			}
+		}
+		for _, clause := range stage.Cases {
+			if stageListMentions(clause.Body, name, skipGuards) {
+				return true
+			}
+		}
+		if stage.Range != nil && stageListMentions(stage.Range.Body, name, skipGuards) {
+			return true
+		}
+	}
+	return false
+}
+
+// stageExprList returns the expressions one stage evaluates.
+func stageExprList(stage *StageIR) []*ExprIR {
+	var out []*ExprIR
+	if stage.Expr != nil {
+		out = append(out, stage.Expr)
+	}
+	for i := range stage.Targets {
+		out = append(out, &stage.Targets[i])
+	}
+	for i := range stage.Values {
+		out = append(out, &stage.Values[i])
+	}
+	if stage.Call != nil {
+		for i := range stage.Call.Args {
+			out = append(out, &stage.Call.Args[i])
+		}
+	}
+	for _, clause := range stage.Cases {
+		for i := range clause.Values {
+			out = append(out, &clause.Values[i])
+		}
+	}
+	return out
+}
+
+// exprMentions reports whether the expression tree reads the named binding.
+func exprMentions(e *ExprIR, name string) bool {
+	if e == nil {
+		return false
+	}
+	if e.Kind == ExprIdent && e.Name == name {
+		return true
+	}
+	for _, child := range []*ExprIR{e.X, e.Y, e.Low, e.High, e.Max} {
+		if exprMentions(child, name) {
+			return true
+		}
+	}
+	for i := range e.Args {
+		if exprMentions(&e.Args[i], name) {
+			return true
+		}
+	}
+	return false
+}
+
+// isDomainRespCall reports whether the expression is the actorspec.DomainResp
+// marker, which is a marker rather than a real call.
+func (g *goActorGen) isDomainRespCall(e ExprIR) bool {
+	if e.Kind != ExprCall || len(e.Args) != 0 || e.X == nil {
+		return false
+	}
+	name, ok := actorspecCallName(e.X)
+	return ok && name == "DomainResp"
+}
+
+// evalEffectsCall reports the Effects method name when e is
+// actorspec.Eval[TOut](fx.M(...)), which the generator lowers at its own cut
+// point instead of inlining the call.
+func (g *goActorGen) evalEffectsCall(e ExprIR) (string, bool) {
+	if e.Kind != ExprCall || len(e.Args) != 1 || e.X == nil || e.X.Kind != ExprIndex {
+		return "", false
+	}
+	name, ok := actorspecCallName(e.X)
+	if !ok || name != "Eval" {
+		return "", false
+	}
+	inner := e.Args[0]
+	if inner.Kind != ExprCall || !g.isEffectsCall(inner) || inner.X == nil {
+		return "", false
+	}
+	if _, known := g.directEffectsCall(inner); !known {
+		return "", false
+	}
+	return inner.X.Name, true
+}
+
+// renderEffectsEval lowers actorspec.Eval[TOut](fx.M(...)) to save, unlock, call,
+// error-check, reload, so a slow Effects call never runs under the turn lock and
+// the outcome it returns is bound from a fresh envelope.
+func (g *goActorGen) renderEffectsEval(method string, wrapper ExprIR, line int) (string, error) {
+	inner := wrapper.Args[0]
+	results := g.effectsResults(method)
+	if len(results) == 0 {
+		return "", fmt.Errorf("specgen: Effects method %s returns nothing, so it cannot be wrapped in actorspec.Eval at %s line %d",
+			method, g.methodName(), line)
+	}
+	args := make([]string, len(inner.Args))
+	for i := range inner.Args {
+		text, err := g.prepareExpr(&inner.Args[i], "prevCtrl")
+		if err != nil {
+			return "", err
+		}
+		args[i] = text
+	}
+	callee := "a." + g.fxName + "." + method
+	if inner.X != nil {
+		callee = g.renderExpr(*inner.X, "prevCtrl")
+	}
+	text := callee + "(" + strings.Join(args, ", ") + ")"
+	g.evalCuts++
+	n := g.evalCuts
+	outVar := fmt.Sprintf("sfEval%d", n)
+	errVar := fmt.Sprintf("sfEvalErr%d", n)
+	g.emitCut()
+	if len(results) == 1 {
+		g.linef("%s := %s", outVar, text)
+	} else {
+		g.linef("%s, %s := %s", outVar, errVar, text)
+		g.linef("if %s != nil {", errVar)
+		g.depth++
+		g.linef("return %s, %s", g.zeroResp(), errVar)
+		g.depth--
+		g.linef("}")
+	}
+	g.emitReload()
+	return outVar, nil
+}
+
+// renderEmit appends one durable outbox row to the working copy. The message id
+// is derived from the persisted monotonic sequence, so two envelopes written in
+// different turns can never collide the way a slice-length id would.
+func (g *goActorGen) renderEmit(stage StageIR) error {
+	if stage.Call == nil || len(stage.Call.Args) < 4 || len(stage.Call.Args) > 5 {
+		return fmt.Errorf("specgen: Emit requires (boundary, actorType, actorID, method[, correlationID]) at %s line %d", g.methodName(), stage.Line)
+	}
+	args := make([]string, 0, 5)
 	for i := range stage.Call.Args {
 		text, err := g.prepareExpr(&stage.Call.Args[i], "prevCtrl")
 		if err != nil {
@@ -1376,15 +1764,19 @@ func (g *goActorGen) renderEmit(stage StageIR) error {
 	}
 	g.useOutbox = true
 	g.useDirty = true
+	g.linef("nextOutboxSeq++")
 	g.linef("nextOutbox = append(nextOutbox, protocol.OutboxEnvelope{")
 	g.depth++
-	g.linef("MessageID:       strconv.Itoa(len(nextOutbox)),")
+	g.linef("MessageID:       fmt.Sprintf(%q, a.Type(), a.ID(), nextOutboxSeq),", "%s|%s|%d")
 	g.linef("Boundary:        protocol.HandoffBoundary(%s),", args[0])
 	g.linef("SenderActorType: a.Type(),")
 	g.linef("SenderActorID:   a.ID(),")
 	g.linef("TargetActorType: %s,", args[1])
 	g.linef("TargetActorID:   %s,", args[2])
 	g.linef("TargetMethod:    %s,", args[3])
+	if len(args) == 5 {
+		g.linef("CorrelationID:   %s,", args[4])
+	}
 	g.linef("CreatedAt:       time.Now().UTC(),")
 	g.depth--
 	g.linef("})")
@@ -1410,7 +1802,23 @@ func (g *goActorGen) renderWakeSelf(stage StageIR) error {
 		}
 	}
 	g.emitCut()
-	g.linef("a.publishWake(ctx, %s, %s)", method, reason)
+	if target := g.crossWakeTarget(stage.Call); target != "" {
+		// A cross-method wake has to survive a standalone runtime with no relay
+		// publisher, so it degrades to an in-process loopback after the unlock.
+		g.linef("if a.rt.Config().RelayPublisher != nil {")
+		g.depth++
+		g.linef("a.publishWake(ctx, %s, %s)", method, reason)
+		g.depth--
+		g.linef("} else {")
+		g.depth++
+		g.linef("a.loopMu.Lock()")
+		g.linef("a.sfLoop_%s = true", target)
+		g.linef("a.loopMu.Unlock()")
+		g.depth--
+		g.linef("}")
+	} else {
+		g.linef("a.publishWake(ctx, %s, %s)", method, reason)
+	}
 	if g.action != nil && g.action.SingleFlight {
 		g.linef("a.sfMu.Lock()")
 		g.linef("a.sfWake_%s = true", g.action.Method)
@@ -1534,6 +1942,15 @@ func (g *goActorGen) renderAssign(stage StageIR) error {
 		}
 	}
 	if len(prepared) == 1 {
+		if method, ok := g.evalEffectsCall(prepared[0]); ok {
+			out, err := g.renderEffectsEval(method, prepared[0], stage.Line)
+			if err != nil {
+				return err
+			}
+			prepared = []ExprIR{{Kind: ExprIdent, Name: out}}
+		}
+	}
+	if len(prepared) == 1 {
 		name, ok := g.directEffectsCall(prepared[0])
 		if ok && g.effectsArity(name) > 1 {
 			expanded, err := g.hoistMultiResult(&prepared[0], g.effectsArity(name))
@@ -1602,7 +2019,13 @@ func (g *goActorGen) renderDomainMutation(sig domainProdSig, wantOutcome bool) (
 	if sig.outcome != "" {
 		binds = append(binds, outVar)
 	}
-	binds = append(binds, "_", errVar)
+	if g.action != nil && g.action.DomainResp {
+		respVar := fmt.Sprintf("sfResp%d", n)
+		binds = append(binds, respVar, errVar)
+		g.lastRespVar = respVar
+	} else {
+		binds = append(binds, "_", errVar)
+	}
 	g.emitCut()
 	// actorrt.CloneDomain is the shipped deep copy: a Clone() method wins,
 	// otherwise the domain is JSON round-tripped, so a rejected branch can never
@@ -1979,6 +2402,16 @@ func (g *goActorGen) renderRange(stage *StageIR) error {
 func (g *goActorGen) renderReturn(stage *StageIR) error {
 	values := make([]string, 0, len(stage.Values))
 	for i := range stage.Values {
+		if len(stage.Values) == 1 && g.isDomainRespCall(stage.Values[i]) {
+			// actorspec.DomainResp[T]() is a marker, not a call: the turn forwards
+			// the rich response the preceding Domain mutation produced.
+			if g.lastRespVar == "" {
+				return fmt.Errorf("specgen: actorspec.DomainResp has no preceding Domain mutation to forward at %s line %d",
+					g.methodName(), stage.Line)
+			}
+			values = append(values, g.lastRespVar)
+			continue
+		}
 		text, err := g.prepareExpr(&stage.Values[i], "prevCtrl")
 		if err != nil {
 			return err
@@ -2032,7 +2465,7 @@ func (g *goActorGen) emitSaveIfDirty() {
 	g.useNext, g.useDom, g.useOutbox = true, true, true
 	g.linef("if dirty {")
 	g.depth++
-	g.linef("if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {")
+	g.linef("if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {")
 	g.depth++
 	g.linef("a.turnMu.Unlock()")
 	g.linef("return %s, err", g.zeroResp())
@@ -2060,6 +2493,7 @@ func (g *goActorGen) emitReload() {
 	g.linef("nextCtrl = clone%s(prevCtrl)", g.ir.CtrlType)
 	g.linef("nextDom = env%d.Domain", n)
 	g.linef("nextOutbox = env%d.Outbox", n)
+	g.linef("nextOutboxSeq = env%d.NextOutboxSeq", n)
 	g.linef("dirty = false")
 	g.nextWritten = map[string]bool{}
 	g.usePrev, g.useNext, g.useDom, g.useOutbox, g.useDirty = true, true, true, true, true
@@ -2150,6 +2584,14 @@ func (g *goActorGen) effectsResults(method string) []string {
 func (g *goActorGen) renderExpr(e ExprIR, ctrlVar string) string {
 	switch e.Kind {
 	case ExprIdent:
+		// The generated turn always names its request parameter req, so a spec
+		// that called the parameter rem (a reminder payload) must still read the
+		// live argument instead of an undefined identifier.
+		if g.action != nil && g.action.Req != "" {
+			if name := g.reqParamName(g.action); name != "" && name != "req" && e.Name == name {
+				return "req"
+			}
+		}
 		switch e.Name {
 		case g.domName:
 			if g.domName != "" {
@@ -2255,7 +2697,7 @@ func (g *goActorGen) renderCall(e ExprIR, ctrlVar string) string {
 				g.useNext = true
 				return "actorrt.MapGet(" + g.renderExpr(e.Args[0], "nextCtrl") + ", " + g.renderExpr(e.Args[1], ctrlVar) + ")"
 			}
-		case "SeqHas", "SeqLen", "SeqHead", "SeqTail", "SetHas", "SetLen":
+		case "SeqHas", "SeqLen", "SeqHead", "SeqTail", "SetHas", "SetLen", "SetPeek":
 			return g.renderActorrtCall(name, e.Args, ctrlVar)
 		case "MapSet", "SeqAppend", "SeqPrepend", "SeqRemove", "SetInsert", "SetRemove":
 			return g.renderActorrtCall(name, e.Args, ctrlVar)

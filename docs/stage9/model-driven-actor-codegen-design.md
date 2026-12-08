@@ -83,7 +83,9 @@ func (c *Ctx) ScheduleReminder(name string, ttl time.Duration, bind ...any)     
 func (c *Ctx) CancelReminder(name string)                                           {}
 
 // Eval 标记调用 Domain 或 Effects 接口方法并提取有限分支枚举 TOut（强制 switch 100% 完备覆盖）。
-func Eval[TOut comparable](call TOut) TOut { return call }
+// 末尾的 ...error 仅用于同时接受单返回 M(...) TOut 与边界双返回 M(...) (TOut, error)：
+// Go 不允许多返回值展开进非可变参数，这是保留唯一标记原语的写法（分片 129b）。
+func Eval[TOut comparable](call TOut, err ...error) TOut { return call }
 
 // DomainResp 声明动作直接透传最近一次 Domain 写方法返回的富业务响应结构体 TResp（分片 129b）。
 func DomainResp[TResp any]() TResp { var z TResp; return z }

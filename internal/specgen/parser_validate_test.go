@@ -539,3 +539,72 @@ func TestIssue_StringFormatIsFrozen(t *testing.T) {
 	assert.Equal(t, issue.String(), issue.Error())
 	assert.Implements(t, (*error)(nil), issue)
 }
+
+// ---------------------------------------------------------------------------
+// Slice 129b: DomainResp forwarding, Eval(eff) cut points and kind=Set fields
+// ---------------------------------------------------------------------------
+
+func TestParserDetectsDomainRespReturn(t *testing.T) {
+	ir, issues, err := specgen.Check(filepath.Join("testdata", "dispatchactor"))
+	require.NoError(t, err)
+	assert.Empty(t, issues)
+
+	var claim, enqueue *specgen.ActionIR
+	for i := range ir.Actions {
+		switch ir.Actions[i].FuncName {
+		case "OnClaim":
+			claim = &ir.Actions[i]
+		case "OnEnqueue":
+			enqueue = &ir.Actions[i]
+		}
+	}
+	require.NotNil(t, claim, "OnClaim must lower to an action")
+	assert.True(t, claim.DomainResp, "a DomainResp return must mark the action")
+	assert.Equal(t, "*ClaimResponse", claim.DomainRespType)
+
+	require.NotNil(t, enqueue, "OnEnqueue must lower to an action")
+	assert.False(t, enqueue.DomainResp, "a literal response return must not mark the action")
+	assert.Empty(t, enqueue.DomainRespType)
+}
+
+func TestValidate_DomainRespWithoutDomainCallIsRejected(t *testing.T) {
+	_, issues, err := specgen.Check(filepath.Join("testdata", "invalid_domainresp"))
+	require.NoError(t, err)
+	forwarded := issuesWithCode(issues, "SPEC008")
+	require.Len(t, forwarded, 2, "both the mutation-less action and the Query_ action must be rejected")
+	for _, issue := range forwarded {
+		assert.Contains(t, issue.Message, "forwards no Domain mutation response")
+		assert.Greater(t, issue.Line, 0)
+	}
+}
+
+func TestParserKeepsEvalEffectsCutPoint(t *testing.T) {
+	_, issues, err := specgen.Check(filepath.Join("testdata", "valid_eval_effects"))
+	require.NoError(t, err)
+	assert.Empty(t, issues, "an Eval(eff) outcome is produced after the cut point, so binding it is not a stale ctrl snapshot read")
+}
+
+func TestValidate_EvalEffectsSwitchRequiresExhaustiveCases(t *testing.T) {
+	_, issues, err := specgen.Check(filepath.Join("testdata", "invalid_eval_effects_nonexhaustive"))
+	require.NoError(t, err)
+	incomplete := issuesWithCode(issues, "SPEC003")
+	require.Len(t, incomplete, 1)
+	assert.Contains(t, incomplete[0].Message, "not exhaustive")
+	assert.Contains(t, incomplete[0].Message, "ProbeDead")
+}
+
+func TestParserReadsSetKindCtrlField(t *testing.T) {
+	ir, issues, err := specgen.Check(filepath.Join("testdata", "tlasetactor"))
+	require.NoError(t, err)
+	assert.Empty(t, issues)
+
+	var pending *specgen.CtrlFieldIR
+	for i := range ir.CtrlFields {
+		if ir.CtrlFields[i].Name == "PendingReleases" {
+			pending = &ir.CtrlFields[i]
+		}
+	}
+	require.NotNil(t, pending, "PendingReleases must lower to a ctrl field")
+	assert.Equal(t, "Set", pending.TLAAttrs["kind"])
+	assert.Equal(t, "TicketID", pending.TLAAttrs["elem"])
+}

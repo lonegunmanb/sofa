@@ -36,6 +36,12 @@ type Config[TCtrl any, TDom any] struct {
 	// registers, re-arms and unregisters that reminder.
 	AckReminderName string
 	AckRetryPeriod  time.Duration
+	// ActorIDFunc lazily resolves the actor instance Dapr addressed. A generated
+	// Actor passes `a.ID` because the Dapr actor factory runs before SetID, so the
+	// constructor cannot know the instance id. It is only consulted while the
+	// runtime has no statically bound id, and it never writes runtime state, so
+	// concurrent turns resolve the same id without a race.
+	ActorIDFunc func() string
 	// ReminderScheduler registers the ack reminder. Nil keeps reminder calls inert.
 	ReminderScheduler ReminderScheduler
 	RelayPublisher    relay.Publisher
@@ -68,14 +74,33 @@ func (r *Runtime[TCtrl, TDom]) ActorID() string { return r.actorID }
 // act on another actor's key.
 var ErrActorIDMismatch = errors.New("actorrt: actor id does not match the bound runtime")
 
-// boundActor validates a caller-supplied actor id and returns the bound id. An
-// empty argument means "the bound actor"; any other value must match it exactly
-// and is rejected before state or transport work begins.
-func (r *Runtime[TCtrl, TDom]) boundActor(actorID string) (string, error) {
-	if actorID != "" && actorID != r.actorID {
-		return "", fmt.Errorf("%w: bound %q, got %q", ErrActorIDMismatch, r.actorID, actorID)
+// resolveActorID validates a caller-supplied actor id and returns the effective
+// id every state write and reminder call must use. An empty argument means "the
+// actor this runtime serves".
+//
+// A statically bound id is authoritative: a mismatching argument is rejected and
+// ActorIDFunc is never consulted. Otherwise the id is resolved lazily from
+// ActorIDFunc, which is what makes a Dapr-constructed Actor work even though the
+// factory runs before SetID. The bound field is only ever read here, so two
+// concurrent turns resolving the same instance cannot race.
+func (r *Runtime[TCtrl, TDom]) resolveActorID(actorID string) (string, error) {
+	if r.actorID != "" {
+		if actorID != "" && actorID != r.actorID {
+			return "", fmt.Errorf("%w: bound %q, got %q", ErrActorIDMismatch, r.actorID, actorID)
+		}
+		return r.actorID, nil
 	}
-	return r.actorID, nil
+	live := ""
+	if r.cfg.ActorIDFunc != nil {
+		live = r.cfg.ActorIDFunc()
+	}
+	if actorID != "" && live != "" && actorID != live {
+		return "", fmt.Errorf("%w: resolved %q, got %q", ErrActorIDMismatch, live, actorID)
+	}
+	if actorID != "" {
+		return actorID, nil
+	}
+	return live, nil
 }
 
 // Config returns a copy of the runtime configuration.
@@ -159,7 +184,8 @@ func (r *Runtime[TCtrl, TDom]) FlushHeadOutbox(
 	if mu == nil {
 		return errors.New("actorrt: turn mutex is required")
 	}
-	if _, err := r.boundActor(actorID); err != nil {
+	effectiveID, err := r.resolveActorID(actorID)
+	if err != nil {
 		return err
 	}
 
@@ -171,7 +197,7 @@ func (r *Runtime[TCtrl, TDom]) FlushHeadOutbox(
 	}
 	if len(env.Outbox) == 0 {
 		mu.Unlock()
-		r.unregisterAckReminder(ctx)
+		r.unregisterAckReminder(ctx, effectiveID)
 		return nil
 	}
 	head := env.Outbox[0]
@@ -180,20 +206,24 @@ func (r *Runtime[TCtrl, TDom]) FlushHeadOutbox(
 	}
 	mu.Unlock()
 
+	// An explicitly injected loopback is a stronger statement than "a Dapr client
+	// exists": a cross-package Dapr integration test injects its direct-dispatch
+	// function here, so it must be honoured before the HasDaprClient early return
+	// that expects the sidecar to own dispatch.
 	switch {
 	case r.cfg.RelayPublisher != nil:
-		r.registerAckReminder(ctx)
+		r.registerAckReminder(ctx, effectiveID)
 		_ = r.cfg.RelayPublisher.PublishOutbox(ctx, head)
 		return nil
-	case r.cfg.HasDaprClient:
-		r.registerAckReminder(ctx)
-		return nil
 	case r.cfg.Fallback.DeliverOutbox != nil:
-		return r.drainFallback(ctx, mu, sm, head)
+		return r.drainFallback(ctx, mu, sm, head, effectiveID)
+	case r.cfg.HasDaprClient:
+		r.registerAckReminder(ctx, effectiveID)
+		return nil
 	default:
 		// No transport configured: keep the row durable and arm the retry timer so a
 		// later real publisher can pick it up.
-		r.registerAckReminder(ctx)
+		r.registerAckReminder(ctx, effectiveID)
 		return nil
 	}
 }
@@ -217,7 +247,8 @@ func (r *Runtime[TCtrl, TDom]) AckOutbox(
 	if mu == nil {
 		return nil, errors.New("actorrt: turn mutex is required")
 	}
-	if _, err := r.boundActor(actorID); err != nil {
+	effectiveID, err := r.resolveActorID(actorID)
+	if err != nil {
 		return nil, err
 	}
 
@@ -232,7 +263,7 @@ func (r *Runtime[TCtrl, TDom]) AckOutbox(
 		if len(env.Outbox) > 0 {
 			// A retryable verdict keeps the durable row but must re-arm the retry
 			// timer, otherwise a consumed reminder strands the head forever.
-			r.registerAckReminder(ctx)
+			r.registerAckReminder(ctx, effectiveID)
 		}
 		return &protocol.AckOutboxResp{Cleared: false, Empty: len(env.Outbox) == 0}, nil
 	}
@@ -247,8 +278,10 @@ func (r *Runtime[TCtrl, TDom]) AckOutbox(
 	wasHead := false
 	remaining := make([]protocol.OutboxEnvelope, 0, len(env.Outbox))
 	for index, item := range env.Outbox {
-		if item.MessageID == req.MessageID {
-			if !cleared && index == 0 {
+		// Exactly one row may settle per ack: a duplicated MessageID must never let
+		// a stale ack erase a row that was never delivered.
+		if !cleared && item.MessageID == req.MessageID {
+			if index == 0 {
 				wasHead = true
 			}
 			cleared = true
@@ -267,11 +300,11 @@ func (r *Runtime[TCtrl, TDom]) AckOutbox(
 	mu.Unlock()
 
 	if empty {
-		r.unregisterAckReminder(ctx)
+		r.unregisterAckReminder(ctx, effectiveID)
 		return &protocol.AckOutboxResp{Cleared: cleared, Empty: true}, nil
 	}
 	if cleared && wasHead {
-		if flushErr := r.FlushHeadOutbox(ctx, mu, sm, r.actorID, initCtrl, initDom); flushErr != nil {
+		if flushErr := r.FlushHeadOutbox(ctx, mu, sm, effectiveID, initCtrl, initDom); flushErr != nil {
 			return nil, flushErr
 		}
 	}
@@ -310,12 +343,13 @@ func (r *Runtime[TCtrl, TDom]) drainFallback(
 	mu *sync.Mutex,
 	sm actor.StateManagerContext,
 	head protocol.OutboxEnvelope,
+	effectiveID string,
 ) error {
 	for {
 		verdict := r.cfg.Fallback.DeliverOutbox(ctx, head)
 		directive := protocol.LookupOutboxTransition(r.cfg.Boundary, protocol.OutboxPendingAck, verdict)
 		if !directive.ClearOutboxItem {
-			r.registerAckReminder(ctx)
+			r.registerAckReminder(ctx, effectiveID)
 			return nil
 		}
 
@@ -348,7 +382,7 @@ func (r *Runtime[TCtrl, TDom]) drainFallback(
 		}
 		if len(remaining) == 0 {
 			mu.Unlock()
-			r.unregisterAckReminder(ctx)
+			r.unregisterAckReminder(ctx, effectiveID)
 			return nil
 		}
 		head = remaining[0]
@@ -366,23 +400,24 @@ func (r *Runtime[TCtrl, TDom]) ackRetryPeriod() time.Duration {
 	return protocol.DefaultOutboxRetryPeriod
 }
 
-// registerAckReminder arms the ack timer for the bound actor. An empty
-// AckReminderName disables both registration and cancellation (process-registry
-// style actors drive FlushHeadOutbox from their own periodic reminder).
-func (r *Runtime[TCtrl, TDom]) registerAckReminder(ctx context.Context) {
-	if r.cfg.AckReminderName == "" || r.cfg.ReminderScheduler == nil || r.actorID == "" {
+// registerAckReminder arms the ack timer for the effective actor instance. An
+// empty AckReminderName disables both registration and cancellation
+// (process-registry style actors drive FlushHeadOutbox from their own periodic
+// reminder), and an unresolved id keeps the runtime inert.
+func (r *Runtime[TCtrl, TDom]) registerAckReminder(ctx context.Context, actorID string) {
+	if r.cfg.AckReminderName == "" || r.cfg.ReminderScheduler == nil || actorID == "" {
 		return
 	}
 	period := r.ackRetryPeriod()
 	_ = r.cfg.ReminderScheduler.RegisterReminder(
-		ctx, r.cfg.ActorType, r.actorID, r.cfg.AckReminderName, period, period,
+		ctx, r.cfg.ActorType, actorID, r.cfg.AckReminderName, period, period,
 	)
 }
 
-// unregisterAckReminder cancels the bound actor's ack timer.
-func (r *Runtime[TCtrl, TDom]) unregisterAckReminder(ctx context.Context) {
-	if r.cfg.AckReminderName == "" || r.cfg.ReminderScheduler == nil || r.actorID == "" {
+// unregisterAckReminder cancels the effective actor instance's ack timer.
+func (r *Runtime[TCtrl, TDom]) unregisterAckReminder(ctx context.Context, actorID string) {
+	if r.cfg.AckReminderName == "" || r.cfg.ReminderScheduler == nil || actorID == "" {
 		return
 	}
-	_ = r.cfg.ReminderScheduler.UnregisterReminder(ctx, r.cfg.ActorType, r.actorID, r.cfg.AckReminderName)
+	_ = r.cfg.ReminderScheduler.UnregisterReminder(ctx, r.cfg.ActorType, actorID, r.cfg.AckReminderName)
 }

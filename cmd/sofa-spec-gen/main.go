@@ -335,26 +335,9 @@ func buildGoBackends(root string, units []specUnit, dir string, supplied, drift 
 // slice lands the Go backend.
 func resolveActorGoPackage(root string, ir *specgen.ActorSpecIR, files map[string][]byte) (string, error) {
 	names := sortedKeys(files)
-	actorRoot := filepath.Join(root, "internal", "actor")
-	entries, err := os.ReadDir(actorRoot)
+	candidates, err := scanGeneratedPackages(root, names)
 	if err != nil {
-		if errors.Is(err, fs.ErrNotExist) {
-			return "", nil
-		}
 		return "", err
-	}
-	var candidates []string
-	for _, entry := range entries {
-		if !entry.IsDir() {
-			continue
-		}
-		candidate := filepath.Join(actorRoot, entry.Name())
-		for _, name := range names {
-			if info, statErr := os.Stat(filepath.Join(candidate, name)); statErr == nil && !info.IsDir() {
-				candidates = append(candidates, candidate)
-				break
-			}
-		}
 	}
 	switch len(candidates) {
 	case 0:
@@ -370,6 +353,41 @@ func resolveActorGoPackage(root string, ir *specgen.ActorSpecIR, files map[strin
 		return "", fmt.Errorf("actor %s: generated Go exists in more than one package, so the drift gate is ambiguous:\n  %s",
 			ir.Name, strings.Join(candidates, "\n  "))
 	}
+}
+
+// scanGeneratedPackages lists every package directory that already holds one of
+// the generated files. The production cutover moved the wire actors to
+// internal/actor/gen/<name>, so the legacy internal/actor/<name> tree and the
+// post-cutover tree are scanned alike; a name present in both stays ambiguous
+// instead of silently preferring one.
+func scanGeneratedPackages(root string, names []string) ([]string, error) {
+	roots := []string{
+		filepath.Join(root, "internal", "actor"),
+		filepath.Join(root, "internal", "actor", "gen"),
+	}
+	var candidates []string
+	for _, actorRoot := range roots {
+		entries, err := os.ReadDir(actorRoot)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() {
+				continue
+			}
+			candidate := filepath.Join(actorRoot, entry.Name())
+			for _, name := range names {
+				if info, statErr := os.Stat(filepath.Join(candidate, name)); statErr == nil && !info.IsDir() {
+					candidates = append(candidates, candidate)
+					break
+				}
+			}
+		}
+	}
+	return candidates, nil
 }
 
 // repoRelativeFiles renders the generated file paths of one package for the

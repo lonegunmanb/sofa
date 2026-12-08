@@ -50,13 +50,38 @@ func (c *Ctx) ScheduleReminder(name string, ttl time.Duration, bind ...any) {}
 // CancelReminder declares a durable reminder cancellation.
 func (c *Ctx) CancelReminder(name string) {}
 
-// Eval marks a call to a Domain interface method whose result is a finite
-// outcome enum. The generator requires an exhaustive switch over TOut.
-func Eval[TOut comparable](call TOut) TOut { return call }
+// Eval marks a call whose result is a finite outcome enum. It wraps either a
+// Domain method (a single TOut) or an Effects method (a (TOut, error) pair, which
+// Go expands into the variadic error slot). The generator requires an exhaustive
+// switch over TOut and lowers an Effects call at its own cut point.
+func Eval[TOut comparable](call TOut, err ...error) TOut { return call }
 
 // PinID pins an immutable business key (ticketID, claimKey, ...) across an
 // Effects cut point, distinguishing it from a mutable state snapshot.
 func PinID[T comparable](id T) T { return id }
+
+// DomainResp declares that an action returns the response object its Domain
+// decision produced instead of re-deriving it from control state. It is a
+// compile-time marker only: the generator rewrites the enclosing `return` into
+// the response binding of the preceding Domain call, so the Go body is never the
+// source of truth. A DomainResp return with no preceding Domain mutation on the
+// same path is a generation error.
+func DomainResp[TResp any]() TResp {
+	var zero TResp
+	return zero
+}
+
+// SetPeek reads the first element of an ordered set, or the zero value when the
+// set is empty. It is the only legal way for a spec to name one set member: the
+// TLA+ backend turns the read into an existential binder over the set's finite
+// domain, so TLC explores every member a real flush loop could pick.
+func SetPeek[T cmp.Ordered](set []T) T {
+	var zero T
+	if len(set) == 0 {
+		return zero
+	}
+	return set[0]
+}
 
 // SetHas reports whether the ordered set contains item.
 func SetHas[T cmp.Ordered](set []T, item T) bool { return slices.Contains(set, item) }

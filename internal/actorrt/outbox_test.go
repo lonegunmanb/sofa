@@ -123,7 +123,7 @@ func TestFlushHeadOutbox_RetryableLoopbackReArmsReminder(t *testing.T) {
 	assert.Len(t, env.Outbox, 2, "a retryable verdict keeps every durable row")
 }
 
-func TestFlushHeadOutbox_HasDaprClientSuppressesLoopback(t *testing.T) {
+func TestFlushHeadOutbox_HasDaprClientWithoutLoopbackOnlyArmsReminder(t *testing.T) {
 	ctx := context.Background()
 	h := actorrt.NewMemHarness()
 	rt := actorrt.NewRuntime[testCtrl, testDom]("merge-1", actorrt.Config[testCtrl, testDom]{
@@ -132,14 +132,13 @@ func TestFlushHeadOutbox_HasDaprClientSuppressesLoopback(t *testing.T) {
 		AckReminderName:   "merge-ack-retry",
 		ReminderScheduler: h.ReminderScheduler(),
 		HasDaprClient:     true,
-		Fallback:          h.Fallback(protocol.AckAccepted),
 	})
 	sm := h.StateManager()
 	require.NoError(t, rt.SaveAtomic(ctx, sm, testEnvelope("sha-1", "m-0")))
 
 	require.NoError(t, rt.FlushHeadOutbox(ctx, newLock(), sm, "merge-1", testCtrl{}, testDom{}))
 
-	assert.Empty(t, h.FallbackDeliveries(), "a real Dapr client owns dispatch; the loopback must stay idle")
+	assert.Empty(t, h.FallbackDeliveries(), "without a loopback the Dapr client owns dispatch")
 	assert.Empty(t, h.Publisher().PublishedOutbox())
 	_, armed := h.ReminderScheduler().ReminderFor("MergeActor", "merge-1", "merge-ack-retry")
 	assert.True(t, armed, "the Dapr-client path still arms the retry timer")

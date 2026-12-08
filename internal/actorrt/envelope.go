@@ -33,6 +33,10 @@ type PersistedEnvelope[TCtrl any, TDom any] struct {
 	Control TCtrl                     `json:"control"`
 	Domain  TDom                      `json:"domain"`
 	Outbox  []protocol.OutboxEnvelope `json:"outbox,omitempty"`
+	// NextOutboxSeq is the monotonic per-actor outbox sequence last handed out.
+	// It is committed in the same atomic save as the rows it names, so a MessageID
+	// can never be re-used after the head row is consumed.
+	NextOutboxSeq uint64 `json:"next_outbox_seq,omitempty"`
 }
 
 // ReminderEnvelope describes one durable reminder binding. It is used by the
@@ -81,6 +85,17 @@ func SetHas[T cmp.Ordered](set []T, item T) bool { return slices.Contains(set, i
 
 // SetLen reports the ordered set cardinality.
 func SetLen[T cmp.Ordered](set []T) int { return len(set) }
+
+// SetPeek returns the first element of an ordered set, or the zero value of T
+// when the set is empty. Generated turns peek a kind=Set control field at the
+// head of a flush loop, because the set itself carries no stable position.
+func SetPeek[T cmp.Ordered](set []T) T {
+	var zero T
+	if len(set) == 0 {
+		return zero
+	}
+	return set[0]
+}
 
 // SetInsert returns a new sorted, deduplicated slice containing item.
 func SetInsert[T cmp.Ordered](set []T, item T) []T {

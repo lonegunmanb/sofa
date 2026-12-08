@@ -78,6 +78,9 @@ type OutboxEnvelope struct {
 	TargetMethod    string          `json:"target_method"`
 	Payload         json.RawMessage `json:"payload"`
 	CreatedAt       time.Time       `json:"created_at"`
+	// CorrelationID ties this notification back to the turn that produced it, so
+	// a consumer's ack, log line and retry all name the same origin.
+	CorrelationID string `json:"correlation_id,omitempty"`
 }
 
 // AckOutboxReq settles a delivered OutboxEnvelope on the sender actor.

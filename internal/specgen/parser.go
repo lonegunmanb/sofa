@@ -1034,6 +1034,12 @@ func (p *parsedSpec) parseStmt(stmt ast.Stmt, ctx *lowerCtx) (StageIR, error) {
 	case *ast.ReturnStmt:
 		ret := ReturnIR{Line: line, Col: col}
 		for _, result := range s.Results {
+			if typeName, ok := p.domainRespType(result); ok {
+				ctx.action.DomainResp = true
+				if ctx.action.DomainRespType == "" {
+					ctx.action.DomainRespType = typeName
+				}
+			}
 			ret.Values = append(ret.Values, p.expr(result))
 		}
 		ctx.action.Returns = append(ctx.action.Returns, ret)
@@ -1565,6 +1571,23 @@ func (p *parsedSpec) outcomeTypeName(call *ast.CallExpr) string {
 		}
 		return pkg.Name()
 	})
+}
+
+// domainRespType reports the TResp of an `actorspec.DomainResp[TResp]()` return
+// marker, which forwards the rich response the last Domain mutation produced.
+func (p *parsedSpec) domainRespType(e ast.Expr) (string, bool) {
+	call, ok := e.(*ast.CallExpr)
+	if !ok || len(call.Args) != 0 {
+		return "", false
+	}
+	ref, ok := p.resolveCall(call)
+	if !ok || ref.recv != nil || !p.isActorspecFunc(ref, "DomainResp") {
+		return "", false
+	}
+	if index, ok := call.Fun.(*ast.IndexExpr); ok {
+		return p.renderNode(index.Index), true
+	}
+	return "", true
 }
 
 // directive returns the payload of `//<name> ...` inside a comment group.
