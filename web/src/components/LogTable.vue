@@ -15,7 +15,10 @@ const props = withDefaults(
 
 const EXPAND_STEP = 500
 const MIN_COL_WIDTH = 80
+// A dead band to re-engage follow, plus an epsilon that absorbs sub-pixel rounding, CSS transform
+// jitter and the browser clamping `scrollTop` to `scrollHeight - clientHeight`.
 const FOLLOW_THRESHOLD = 32
+const FOLLOW_EPSILON = 1
 
 const prefixWidth = ref(220)
 const toolWidth = ref(110)
@@ -66,11 +69,26 @@ let frameKind: 'raf' | 'timeout' = 'raf'
 
 let lastScrollTop = 0
 let lastScrollHeight = 0
+// Armed by our own `scrollTop` write and consumed by the first resulting `scroll` event, so the
+// echo of a programmatic jump can never be mistaken for a user scroll-away.
+let programmaticScroll = false
+// Latched on explicit upward intent (wheel-up or a genuine scroll-away). While latched, merely
+// being inside the dead band does not re-arm follow: the operator must return to the tail (or click
+// `Latest`), otherwise the next append would yank the viewport back down.
+let upwardIntent = false
 
 function scrollToBottom() {
   const el = viewerEl.value
   if (!el) return
-  el.scrollTop = el.scrollHeight
+  // Browsers clamp `scrollTop` to `scrollHeight - clientHeight`, so that clamped offset is the
+  // reachable bottom. Comparing against it keeps an already-pinned viewport from re-writing (and
+  // from arming an echo that browser clamping means will never fire).
+  const bottom = Math.max(0, el.scrollHeight - el.clientHeight)
+  if (Math.abs(el.scrollTop - bottom) > FOLLOW_EPSILON) {
+    const before = el.scrollTop
+    el.scrollTop = el.scrollHeight
+    if (el.scrollTop !== before) programmaticScroll = true
+  }
   lastScrollTop = el.scrollTop
   lastScrollHeight = el.scrollHeight
 }
@@ -109,26 +127,72 @@ function onScroll() {
   if (!props.active) return
   const el = viewerEl.value
   if (!el) return
-  const distance = el.scrollHeight - el.scrollTop - el.clientHeight
-  if (distance <= FOLLOW_THRESHOLD) {
+  const scrollTop = el.scrollTop
+  const scrollHeight = el.scrollHeight
+  const distanceFromBottom = scrollHeight - scrollTop - el.clientHeight
+  // Trimming old rows off the top shrinks the content, which must never count as a scroll-away --
+  // not even a single-pixel trim.
+  const shrank = scrollHeight < lastScrollHeight
+  const movedUp = scrollTop < lastScrollTop - FOLLOW_EPSILON
+  const movedDown = scrollTop > lastScrollTop + FOLLOW_EPSILON
+  const echo = programmaticScroll
+  programmaticScroll = false
+  // Our own write can be reported late, after the layout grew. Only a displacement close to the
+  // offset we wrote is treated as that echo, so a real scroll-away still falls through and wins.
+  const echoConsistent = echo && Math.abs(scrollTop - lastScrollTop) <= FOLLOW_THRESHOLD
+
+  if (distanceFromBottom <= FOLLOW_EPSILON) {
+    upwardIntent = false
     follow.value = true
-  } else if (
-    follow.value &&
-    lastScrollHeight > 0 &&
-    el.scrollHeight > lastScrollHeight &&
-    el.scrollTop >= lastScrollTop
-  ) {
+  } else if (echoConsistent && follow.value) {
+    // The layout shifted after our own jump: re-pin instead of treating the echo as a pause.
+    scheduleScroll()
+  } else if (!shrank && distanceFromBottom > FOLLOW_THRESHOLD && (upwardIntent || movedUp)) {
+    // Only upward intent away from the tail is a user pause; a shrink or sub-pixel jitter is not.
+    upwardIntent = true
+    follow.value = false
+    cancelScheduledScroll()
+  } else if (upwardIntent) {
+    // Latched upward intent survives the dead band; only a genuine downward return re-arms here
+    // (a full return to the bottom is handled by the first branch).
+    if (movedDown && distanceFromBottom <= FOLLOW_THRESHOLD) {
+      upwardIntent = false
+      follow.value = true
+    }
+  } else if (distanceFromBottom <= FOLLOW_THRESHOLD) {
+    follow.value = true
+  } else if (follow.value && lastScrollHeight > 0) {
     // The tail grew before the queued follow frame ran: this is a passive scroll, keep following.
     scheduleScroll()
   } else {
     follow.value = false
     cancelScheduledScroll()
   }
-  lastScrollTop = el.scrollTop
-  lastScrollHeight = el.scrollHeight
+  lastScrollTop = scrollTop
+  lastScrollHeight = scrollHeight
+}
+
+// Wheel intent arrives before the matching `scroll` event, so it is resolved immediately instead of
+// waiting for a geometry change.
+function onWheel(event: Event) {
+  if (!props.active) return
+  const delta = (event as WheelEvent).deltaY
+  if (typeof delta !== 'number' || delta === 0) return
+  const el = viewerEl.value
+  if (!el || el.scrollHeight <= el.clientHeight + FOLLOW_EPSILON) return
+  programmaticScroll = false
+  if (delta > 0) {
+    // Scrolling down is the operator coming back toward the tail; the scroll events re-arm follow.
+    upwardIntent = false
+    return
+  }
+  upwardIntent = true
+  follow.value = false
+  cancelScheduledScroll()
 }
 
 function jumpToLatest() {
+  upwardIntent = false
   follow.value = true
   scrollToBottom()
   scheduleScroll()
@@ -143,6 +207,48 @@ const tailSignature = computed(() => {
 })
 
 watch(tailSignature, scheduleScroll, { flush: 'post' })
+
+let resizeObserver: ResizeObserver | null = null
+let observedContent: Element | null = null
+
+function disconnectResizeObserver() {
+  if (!resizeObserver) return
+  resizeObserver.disconnect()
+  resizeObserver = null
+  observedContent = null
+}
+
+function onViewerResized() {
+  if (!props.active || !follow.value) return
+  scheduleScroll()
+}
+
+function syncResizeObserver() {
+  if (!props.active || !follow.value || typeof ResizeObserver === 'undefined') {
+    disconnectResizeObserver()
+    return
+  }
+  const el = viewerEl.value
+  if (!el) return
+  if (!resizeObserver) {
+    resizeObserver = new ResizeObserver(onViewerResized)
+    resizeObserver.observe(el)
+    observedContent = null
+  }
+  // The table only exists once there is at least one line. The comparison is unconditional so the
+  // detached table is released even when no replacement exists (the list went empty).
+  const content = el.querySelector('.log-table')
+  if (content !== observedContent) {
+    if (observedContent) resizeObserver.unobserve(observedContent)
+    observedContent = content
+    if (content) resizeObserver.observe(content)
+  }
+}
+
+watch([() => props.active, follow, () => displayLines.value.length], syncResizeObserver, {
+  flush: 'post'
+})
+
 watch(
   () => props.active,
   (active) => {
@@ -191,6 +297,7 @@ function endResize() {
 }
 
 onMounted(() => {
+  syncResizeObserver()
   // Opening the card or the fullscreen modal must land on the newest row on the very first frame.
   if (props.active && follow.value) {
     scrollToBottom()
@@ -199,6 +306,7 @@ onMounted(() => {
 })
 
 onUnmounted(() => {
+  disconnectResizeObserver()
   cancelScheduledScroll()
   endResize()
 })
@@ -211,6 +319,7 @@ onUnmounted(() => {
     :class="{ 'is-compact': compact }"
     data-testid="node-log-viewer"
     @scroll.passive="onScroll"
+    @wheel.passive="onWheel"
   >
     <p v-if="displayLines.length === 0" class="log-empty muted">No log events yet.</p>
     <table v-else class="log-table">
