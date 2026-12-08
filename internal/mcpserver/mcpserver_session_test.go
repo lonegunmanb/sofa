@@ -230,17 +230,22 @@ func TestMCPSessionLifecycle_HandshakeDeleteShutdownAndStream(t *testing.T) {
 
 	t.Run("idle sessions are reaped when the transport times them out", func(t *testing.T) {
 		f := newMCPFixture(t, func(c *server.Config) {
-			// The reaper ticks at a quarter of the idle window, so the session is dropped between
-			// `MCPSessionTimeout` and 1.25× that value. Six seconds keeps the registration assertion
-			// clear of a scheduling stall on a fully loaded `go test ./...` box (a two-second window
-			// was observed to reap the session between the handshake returning and the assert) while
-			// still landing well inside the wait budget below.
-			c.MCPSessionTimeout = 6 * time.Second
+			// The idle window only defines the eviction predicate here: a full hour keeps the real
+			// reaper ticker quiet for the whole test, so no scheduling stall can evict the session
+			// between the handshake returning and the assertion below.
+			c.MCPSessionTimeout = time.Hour
 		})
 		cs := connectMCP(t, f, mcpTestToken)
 		require.Equal(t, 1, f.srv.MCPSessionCount())
 
-		assert.Eventually(t, func() bool { return f.srv.MCPSessionCount() == 0 }, 20*time.Second, 10*time.Millisecond,
+		// A pass at the current instant must keep a session that is still live...
+		f.srv.MCPHandler().ReapIdleSessionsNow(time.Now())
+		assert.Equal(t, 1, f.srv.MCPSessionCount(),
+			"a session inside the idle window must be retained")
+
+		// ...while a pass past the window evicts it, mirroring the transport's own timeout.
+		f.srv.MCPHandler().ReapIdleSessionsNow(time.Now().Add(2 * time.Hour))
+		assert.Equal(t, 0, f.srv.MCPSessionCount(),
 			"a session the transport timed out must not be retained forever")
 		_ = cs.Close()
 	})

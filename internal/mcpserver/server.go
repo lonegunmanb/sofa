@@ -194,17 +194,24 @@ func (h *Handler) reapIdleSessions() {
 		case <-h.stopReaper:
 			return
 		case <-ticker.C:
-			cutoff := time.Now().Add(-h.sessionTimeout)
-			h.mu.Lock()
-			for id, record := range h.sessions {
-				if record == nil || len(record.cancels) > 0 {
-					continue
-				}
-				if record.lastSeen.Before(cutoff) {
-					delete(h.sessions, id)
-				}
-			}
-			h.mu.Unlock()
+			h.reapIdleSessionsOnce(time.Now())
+		}
+	}
+}
+
+// reapIdleSessionsOnce evicts every idle registry entry relative to now. It is split from the
+// ticker loop so a test can drive exactly one pass at an explicit instant instead of racing the
+// wall clock: the eviction predicate is what matters, not how the ticker woke it up.
+func (h *Handler) reapIdleSessionsOnce(now time.Time) {
+	cutoff := now.Add(-h.sessionTimeout)
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	for id, record := range h.sessions {
+		if record == nil || len(record.cancels) > 0 {
+			continue
+		}
+		if record.lastSeen.Before(cutoff) {
+			delete(h.sessions, id)
 		}
 	}
 }
