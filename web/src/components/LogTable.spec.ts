@@ -535,3 +535,418 @@ describe('LogTable follow engine (issue #17b)', () => {
     wrapper.unmount()
   })
 })
+
+// Issue #29: the follow engine keeps dropping out during streaming because passive/programmatic
+// scroll echoes, sub-pixel jitter and top-window trimming are misread as user scroll-aways.
+interface ViewportMetrics {
+  scrollHeight: number
+  clientHeight: number
+}
+
+function viewport(el: HTMLElement, metrics: ViewportMetrics): ViewportMetrics {
+  const state = { ...metrics }
+  Object.defineProperty(el, 'scrollHeight', { configurable: true, get: () => state.scrollHeight })
+  Object.defineProperty(el, 'clientHeight', { configurable: true, get: () => state.clientHeight })
+  return state
+}
+
+// A browser-like `scrollTop`: every write clamps to max(0, scrollHeight - clientHeight) and is
+// counted, so a no-op write on an already-pinned viewport is observable.
+function clampedScrollTop(
+  el: HTMLElement,
+  metrics: ViewportMetrics
+): { writes: () => number; top: () => number } {
+  let writes = 0
+  let top = 0
+  Object.defineProperty(el, 'scrollTop', {
+    configurable: true,
+    get: () => top,
+    set: (value: number) => {
+      writes += 1
+      top = Math.max(0, Math.min(value, Math.max(0, metrics.scrollHeight - metrics.clientHeight)))
+    }
+  })
+  return { writes: () => writes, top: () => top }
+}
+
+class FakeResizeObserver {
+  static instances: FakeResizeObserver[] = []
+
+  readonly observed: Element[] = []
+  readonly unobserved: Element[] = []
+  disconnected = false
+
+  constructor(readonly callback: ResizeObserverCallback) {
+    FakeResizeObserver.instances.push(this)
+  }
+
+  observe(target: Element): void {
+    this.observed.push(target)
+  }
+
+  unobserve(target: Element): void {
+    this.unobserved.push(target)
+  }
+
+  disconnect(): void {
+    this.disconnected = true
+  }
+
+  fire(): void {
+    this.callback([], this as unknown as ResizeObserver)
+  }
+}
+
+function installResizeObserver(): () => void {
+  const original = (globalThis as { ResizeObserver?: typeof ResizeObserver }).ResizeObserver
+  FakeResizeObserver.instances = []
+  ;(globalThis as { ResizeObserver?: unknown }).ResizeObserver = FakeResizeObserver
+  return () => {
+    if (original) (globalThis as { ResizeObserver?: unknown }).ResizeObserver = original
+    else delete (globalThis as { ResizeObserver?: unknown }).ResizeObserver
+    FakeResizeObserver.instances = []
+  }
+}
+
+function wheel(target: EventTarget, deltaY: number): void {
+  target.dispatchEvent(new WheelEvent('wheel', { deltaY, bubbles: true, cancelable: true }))
+}
+
+function pill(wrapper: ReturnType<typeof mount>) {
+  return wrapper.find('[data-testid="log-jump-latest"]')
+}
+
+describe('LogTable follow engine hardening (issue #29)', () => {
+  it('keeps following across repeated bursty appends with sub-pixel scroll jitter', async () => {
+    const wrapper = mount(LogTable, {
+      props: { lines: [line(0)], active: true },
+      attachTo: document.body
+    })
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+    const metrics = viewport(viewer, { scrollHeight: 1000, clientHeight: 100 })
+    viewer.scrollTop = 1000
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(false)
+
+    let lines = [line(0)]
+    for (let burst = 1; burst <= 5; burst += 1) {
+      lines = [...lines, line(burst)]
+      await wrapper.setProps({ lines })
+      await nextTick()
+
+      // The burst lands before the queued frame, and the passive event reports a jittered offset.
+      const previousTop = viewer.scrollTop
+      metrics.scrollHeight += 300
+      viewer.scrollTop = previousTop - 0.5
+      await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+      expect(pill(wrapper).exists()).toBe(false)
+
+      await waitForFrame()
+      expect(viewer.scrollTop).toBe(metrics.scrollHeight)
+      expect(pill(wrapper).exists()).toBe(false)
+    }
+    wrapper.unmount()
+  })
+
+  it('treats a late programmatic echo as our own write but still honours a real scroll-away', async () => {
+    const wrapper = mount(LogTable, {
+      props: { lines: [line(0)], active: true },
+      attachTo: document.body
+    })
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+    const metrics = viewport(viewer, { scrollHeight: 1000, clientHeight: 100 })
+    const counter = clampedScrollTop(viewer, metrics)
+    viewer.scrollTop = 1000
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(counter.top()).toBe(900)
+    expect(pill(wrapper).exists()).toBe(false)
+
+    // The programmatic jump lands on the clamped bottom after the content grew.
+    metrics.scrollHeight = 1300
+    await wrapper.setProps({ lines: [line(0), line(1)] })
+    await nextTick()
+    await waitForFrame()
+    expect(counter.top()).toBe(1200)
+
+    // The layout expands after our write; the echo is 2 px below the offset we wrote, which is a
+    // distinguishable displacement (beyond FOLLOW_EPSILON) but still consistent with our own jump.
+    metrics.scrollHeight = 1700
+    viewer.scrollTop = 1198
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(false)
+
+    await waitForFrame()
+    expect(counter.top()).toBe(1600)
+    expect(pill(wrapper).exists()).toBe(false)
+
+    // A displacement far from our written offset is genuine user movement and must disengage.
+    viewer.scrollTop = 900
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('does not rewrite an already-pinned, browser-clamped viewport', async () => {
+    const wrapper = mount(LogTable, {
+      props: { lines: [line(0)], active: true },
+      attachTo: document.body
+    })
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+    const metrics = viewport(viewer, { scrollHeight: 1000, clientHeight: 100 })
+    const counter = clampedScrollTop(viewer, metrics)
+    viewer.scrollTop = 1000
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    await waitForFrame()
+
+    expect(counter.top()).toBe(900)
+    const pinnedWrites = counter.writes()
+
+    // A capped buffer keeps scrollHeight/row count stable: nothing to re-pin, so nothing is written.
+    await wrapper.setProps({ lines: [line(1, { text: 'capped replacement' })] })
+    await nextTick()
+    await waitForFrame()
+    expect(counter.writes()).toBe(pinnedWrites)
+    expect(pill(wrapper).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('disengages on wheel-up and scroll-up, and Latest re-arms follow', async () => {
+    const wrapper = mount(LogTable, {
+      props: { lines: [line(0)], active: true },
+      attachTo: document.body
+    })
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+    const metrics = viewport(viewer, { scrollHeight: 2000, clientHeight: 100 })
+    viewer.scrollTop = 2000
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(false)
+
+    // A wheel-up is explicit user intent even before the matching scroll event is delivered.
+    wheel(viewer, -120)
+    await nextTick()
+    expect(pill(wrapper).exists()).toBe(true)
+
+    // The matching upward scroll lands inside the 32 px dead band (1900 - 1884 = 16 px); the latched
+    // wheel intent must keep follow off instead of re-arming on proximity alone.
+    viewer.scrollTop = 1884
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(true)
+
+    await wrapper.setProps({ lines: [line(0), line(1)] })
+    await nextTick()
+    await waitForFrame()
+    expect(viewer.scrollTop).toBe(1884)
+    expect(pill(wrapper).exists()).toBe(true)
+
+    viewer.scrollTop = 1500
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    await wrapper.setProps({ lines: [line(0), line(1), line(2)] })
+    await nextTick()
+    await waitForFrame()
+    expect(viewer.scrollTop).toBe(1500)
+    expect(pill(wrapper).exists()).toBe(true)
+
+    await pill(wrapper).trigger('click')
+    expect(pill(wrapper).exists()).toBe(false)
+    expect(viewer.scrollTop).toBe(metrics.scrollHeight)
+
+    metrics.scrollHeight = 2300
+    await wrapper.setProps({ lines: [line(0), line(1), line(2), line(3)] })
+    await nextTick()
+    await waitForFrame()
+    expect(viewer.scrollTop).toBe(2300)
+    expect(pill(wrapper).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('keeps following when top-window trimming shrinks scrollHeight and clamps scrollTop', async () => {
+    const wrapper = mount(LogTable, {
+      props: { lines: [line(0)], active: true },
+      attachTo: document.body
+    })
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+    const metrics = viewport(viewer, { scrollHeight: 2600, clientHeight: 100 })
+    viewer.scrollTop = 2600
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(false)
+
+    // Old rows leave the top window: the row count stays stable but the scroll height shrinks.
+    metrics.scrollHeight = 1600
+    viewer.scrollTop = 1400
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(false)
+
+    await waitForFrame()
+    expect(viewer.scrollTop).toBe(1600)
+    expect(pill(wrapper).exists()).toBe(false)
+
+    // Even a single-pixel trim must not be classified as a user scroll-away.
+    metrics.scrollHeight = 1599
+    viewer.scrollTop = 1440
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(false)
+
+    await waitForFrame()
+    expect(viewer.scrollTop).toBe(1599)
+    expect(pill(wrapper).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('observes container and table resizes and re-pins while follow is engaged', async () => {
+    const restore = installResizeObserver()
+    try {
+      const wrapper = mount(LogTable, {
+        props: { lines: [line(0)], active: true },
+        attachTo: document.body
+      })
+      const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+      const table = wrapper.find('table.log-table').element
+      const metrics = viewport(viewer, { scrollHeight: 1000, clientHeight: 100 })
+      const counter = clampedScrollTop(viewer, metrics)
+      viewer.scrollTop = 1000
+      await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+
+      expect(FakeResizeObserver.instances).toHaveLength(1)
+      const observer = FakeResizeObserver.instances[0]
+      expect(observer.observed).toContain(viewer)
+      expect(observer.observed).toContain(table)
+
+      metrics.scrollHeight = 1500
+      observer.fire()
+      await nextTick()
+      await waitForFrame()
+      expect(counter.top()).toBe(1400)
+      expect(pill(wrapper).exists()).toBe(false)
+
+      // A genuine scroll-away disconnects the observer and later callbacks must not re-pin.
+      metrics.scrollHeight = 2000
+      viewer.scrollTop = 600
+      await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+      expect(pill(wrapper).exists()).toBe(true)
+      await nextTick()
+      expect(observer.disconnected).toBe(true)
+
+      const pausedWrites = counter.writes()
+      observer.fire()
+      await nextTick()
+      await waitForFrame()
+      expect(counter.writes()).toBe(pausedWrites)
+      expect(counter.top()).toBe(600)
+
+      // Latest re-arms follow and re-attaches a fresh observer.
+      await pill(wrapper).trigger('click')
+      await nextTick()
+      expect(FakeResizeObserver.instances).toHaveLength(2)
+      const rearmed = FakeResizeObserver.instances[1]
+      expect(rearmed.disconnected).toBe(false)
+
+      await wrapper.setProps({ active: false })
+      await nextTick()
+      expect(rearmed.disconnected).toBe(true)
+
+      wrapper.unmount()
+    } finally {
+      restore()
+    }
+  })
+
+  it('releases the observed table when the list empties and re-observes it when rows return', async () => {
+    const restore = installResizeObserver()
+    try {
+      const wrapper = mount(LogTable, {
+        props: { lines: [line(0)], active: true },
+        attachTo: document.body
+      })
+      const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+      viewport(viewer, { scrollHeight: 1000, clientHeight: 100 })
+      await nextTick()
+
+      expect(FakeResizeObserver.instances).toHaveLength(1)
+      const observer = FakeResizeObserver.instances[0]
+      const firstTable = wrapper.find('table.log-table').element
+      expect(observer.observed).toContain(firstTable)
+
+      // The empty state drops table.log-table from the DOM: the stale target must be released even
+      // though no replacement exists.
+      await wrapper.setProps({ lines: [] })
+      await nextTick()
+      expect(wrapper.find('table.log-table').exists()).toBe(false)
+      expect(observer.unobserved).toContain(firstTable)
+
+      // Rows returning must be picked up again without creating a second observer.
+      await wrapper.setProps({ lines: [line(1)] })
+      await nextTick()
+      const secondTable = wrapper.find('table.log-table').element
+      expect(secondTable).not.toBe(firstTable)
+      expect(observer.observed).toContain(secondTable)
+      expect(FakeResizeObserver.instances).toHaveLength(1)
+
+      wrapper.unmount()
+    } finally {
+      restore()
+    }
+  })
+
+  it('disconnects the resize observer when unmounted while still following', async () => {
+    const restore = installResizeObserver()
+    try {
+      const wrapper = mount(LogTable, {
+        props: { lines: [line(0)], active: true },
+        attachTo: document.body
+      })
+      const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+      viewport(viewer, { scrollHeight: 1000, clientHeight: 100 })
+      await nextTick()
+
+      expect(FakeResizeObserver.instances).toHaveLength(1)
+      const observer = FakeResizeObserver.instances[0]
+      expect(wrapper.find('[data-testid="log-jump-latest"]').exists()).toBe(false)
+
+      wrapper.unmount()
+      expect(observer.disconnected).toBe(true)
+    } finally {
+      restore()
+    }
+  })
+
+  it('coalesces a resize callback and an append into one write per frame and never loops', async () => {
+    const restore = installResizeObserver()
+    try {
+      const wrapper = mount(LogTable, {
+        props: { lines: [line(0)], active: true },
+        attachTo: document.body
+      })
+      const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+      const metrics = viewport(viewer, { scrollHeight: 1000, clientHeight: 100 })
+      const counter = clampedScrollTop(viewer, metrics)
+      viewer.scrollTop = 1000
+      await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+      await waitForFrame()
+
+      const observer = FakeResizeObserver.instances[0]
+      const before = counter.writes()
+
+      // The observer callback and several appends inside one tick must share a single scheduled
+      // frame and therefore a single scrollTop write.
+      metrics.scrollHeight = 1300
+      observer.fire()
+      wrapper.setProps({ lines: [line(0), line(1)] })
+      wrapper.setProps({ lines: [line(0), line(1), line(2)] })
+      wrapper.setProps({ lines: [line(0), line(1), line(2), line(3)] })
+      await nextTick()
+      await waitForFrame()
+      expect(counter.writes()).toBe(before + 1)
+      expect(counter.top()).toBe(1200)
+
+      // Idle frames must not schedule or loop additional writes.
+      observer.fire()
+      await nextTick()
+      await waitForFrame()
+      expect(counter.writes()).toBe(before + 1)
+      expect(pill(wrapper).exists()).toBe(false)
+      wrapper.unmount()
+    } finally {
+      restore()
+    }
+  })
+})
