@@ -21,15 +21,17 @@ type workersListResponse struct {
 }
 
 type workerListEntry struct {
-	ProcessID        string               `json:"process_id"`
-	AppID            string               `json:"app_id"`
-	Status           string               `json:"status"`
-	AllowHostSandbox bool                 `json:"allow_host_sandbox"`
-	Attributes       map[string]string    `json:"attributes"`
-	Resources        workerResourcesEntry `json:"resources"`
-	ActiveLeases     []workerLeaseEntry   `json:"active_leases"`
-	Devices          []workerDeviceEntry  `json:"devices"`
-	ReservedForDrain *reservedDrainEntry  `json:"reserved_for_drain,omitempty"`
+	ProcessID         string               `json:"process_id"`
+	AppID             string               `json:"app_id"`
+	Status            string               `json:"status"`
+	AllowHostSandbox  bool                 `json:"allow_host_sandbox"`
+	SupportedRuntimes []string             `json:"supported_runtimes"`
+	NestedVirt        bool                 `json:"nested_virt"`
+	Attributes        map[string]string    `json:"attributes"`
+	Resources         workerResourcesEntry `json:"resources"`
+	ActiveLeases      []workerLeaseEntry   `json:"active_leases"`
+	Devices           []workerDeviceEntry  `json:"devices"`
+	ReservedForDrain  *reservedDrainEntry  `json:"reserved_for_drain,omitempty"`
 }
 
 type workerResourcesEntry struct {
@@ -163,13 +165,15 @@ func listWorkers(command *cobra.Command, opts Options, cf clientFlags, includeDe
 
 func writeWorkersTable(w io.Writer, resp workersListResponse) error {
 	tw := tabwriter.NewWriter(w, 0, 8, 2, ' ', 0)
-	_, _ = fmt.Fprintln(tw, "PROCESS_ID\tHOST/OS\tIP\tSTATUS\tCPU (USED/ALLOC)\tMEMORY (USED/ALLOC)\tGPUS (USED/HEALTHY/TOTAL)\tNOTES")
+	_, _ = fmt.Fprintln(tw, "PROCESS_ID\tHOST/OS\tIP\tSTATUS\tRUNTIMES\tNESTED_VIRT\tCPU (USED/ALLOC)\tMEMORY (USED/ALLOC)\tGPUS (USED/HEALTHY/TOTAL)\tNOTES")
 	for _, worker := range resp.Workers {
-		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s / %s\t%s / %s\t%s\t%s\n",
+		_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%s\t%s\t%s / %s\t%s / %s\t%s\t%s\n",
 			worker.ProcessID,
 			workerHostOS(worker),
 			workerIP(worker),
 			worker.Status,
+			workerRuntimes(worker),
+			workerNestedVirt(worker),
 			formatWorkerCPU(worker.Resources.UsedMilliCPU),
 			formatWorkerCPU(worker.Resources.AllocatableMilliCPU),
 			formatWorkerMemory(worker.Resources.UsedMemoryBytes),
@@ -226,6 +230,38 @@ func workerIP(worker workerListEntry) string {
 		return ip
 	}
 	return "-"
+}
+
+// workerRuntimes renders the supported sandbox runtimes, falling back to the legacy `runtime`
+// attribute for control planes that predate the typed field.
+func workerRuntimes(worker workerListEntry) string {
+	if len(worker.SupportedRuntimes) > 0 {
+		return strings.Join(worker.SupportedRuntimes, ",")
+	}
+	seen := make(map[string]bool)
+	var list []string
+	for _, part := range strings.Split(worker.Attributes["runtime"], ",") {
+		if tok := strings.TrimSpace(part); tok != "" && !seen[tok] {
+			seen[tok] = true
+			list = append(list, tok)
+		}
+	}
+	if worker.AllowHostSandbox && !seen["host"] {
+		list = append(list, "host")
+	}
+	if len(list) == 0 {
+		return "-"
+	}
+	return strings.Join(list, ",")
+}
+
+// workerNestedVirt renders the advertised nested-virtualization capability, accepting either the
+// typed field or the legacy string attribute.
+func workerNestedVirt(worker workerListEntry) string {
+	if worker.NestedVirt || strings.EqualFold(strings.TrimSpace(worker.Attributes["cpu.nested_virt"]), "true") {
+		return "yes"
+	}
+	return "no"
 }
 
 func formatWorkerCPU(milliCPU int64) string {

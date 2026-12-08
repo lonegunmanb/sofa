@@ -28,15 +28,17 @@ type WorkersResponse struct {
 
 // WorkerView is one registered process with its capacity, leases and expanded devices.
 type WorkerView struct {
-	ProcessID        string                `json:"process_id"`
-	AppID            string                `json:"app_id"`
-	Status           string                `json:"status"`
-	AllowHostSandbox bool                  `json:"allow_host_sandbox"`
-	Attributes       map[string]string     `json:"attributes"`
-	Resources        ResourcesView         `json:"resources"`
-	ActiveLeases     []LeaseView           `json:"active_leases"`
-	Devices          []DeviceView          `json:"devices"`
-	ReservedForDrain *ReservedForDrainView `json:"reserved_for_drain,omitempty"`
+	ProcessID         string                `json:"process_id"`
+	AppID             string                `json:"app_id"`
+	Status            string                `json:"status"`
+	AllowHostSandbox  bool                  `json:"allow_host_sandbox"`
+	SupportedRuntimes []string              `json:"supported_runtimes"`
+	NestedVirt        bool                  `json:"nested_virt"`
+	Attributes        map[string]string     `json:"attributes"`
+	Resources         ResourcesView         `json:"resources"`
+	ActiveLeases      []LeaseView           `json:"active_leases"`
+	Devices           []DeviceView          `json:"devices"`
+	ReservedForDrain  *ReservedForDrainView `json:"reserved_for_drain,omitempty"`
 }
 
 // ResourcesView mirrors the registry capacity fields; used_* is summed from this process's leases.
@@ -200,11 +202,13 @@ func buildWorkersResponse(snapshot *registry.ListProcessesResp, includeDead bool
 
 func buildWorkerView(record registry.ProcessRecord, leases []registry.SlotLease) WorkerView {
 	view := WorkerView{
-		ProcessID:        record.ProcessID,
-		AppID:            record.AppID,
-		Status:           string(record.Status),
-		AllowHostSandbox: record.AllowHostSandbox,
-		Attributes:       sanitizedAttributes(record.Attributes),
+		ProcessID:         record.ProcessID,
+		AppID:             record.AppID,
+		Status:            string(record.Status),
+		AllowHostSandbox:  record.AllowHostSandbox,
+		SupportedRuntimes: resolveSupportedRuntimes(record.Attributes, record.AllowHostSandbox),
+		NestedVirt:        strings.EqualFold(strings.TrimSpace(record.Attributes["cpu.nested_virt"]), "true"),
+		Attributes:        sanitizedAttributes(record.Attributes),
 		Resources: ResourcesView{
 			TotalMilliCPU:          record.TotalMilliCPU,
 			AllocatableMilliCPU:    record.AllocatableMilliCPU,
@@ -318,13 +322,40 @@ func buildPendingClaimView(claim *registry.PendingClaim) PendingClaimView {
 	}
 }
 
+// resolveSupportedRuntimes turns the operator-supplied runtime attribute into the typed,
+// deterministic runtime list served to API clients. Host sandbox support is folded in because it
+// is a scheduling capability, not a container runtime. The result is never nil so the JSON field
+// stays an array.
+func resolveSupportedRuntimes(attrs map[string]string, allowHostSandbox bool) []string {
+	seen := make(map[string]struct{})
+	if raw := attrs["runtime"]; raw != "" {
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool { return r == ',' || r == ';' }) {
+			if tok := strings.TrimSpace(part); tok != "" {
+				seen[tok] = struct{}{}
+			}
+		}
+	}
+	if allowHostSandbox {
+		seen["host"] = struct{}{}
+	}
+	if len(seen) == 0 {
+		return []string{}
+	}
+	out := make([]string, 0, len(seen))
+	for tok := range seen {
+		out = append(out, tok)
+	}
+	sort.Strings(out)
+	return out
+}
+
 // sanitizedAttributes is an allow-list: only platform facts and explicitly namespaced meta
 // values leave the process boundary. Environment/credential keys can never be serialized.
 func sanitizedAttributes(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for key, value := range in {
 		switch key {
-		case "os", "arch", "hostname", "ip", "runtime":
+		case "os", "arch", "hostname", "ip", "runtime", "cpu.nested_virt":
 			out[key] = value
 		default:
 			if strings.HasPrefix(key, "meta.") {
