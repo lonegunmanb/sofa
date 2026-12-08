@@ -13,7 +13,7 @@ import grpc
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 from cryptography.x509.oid import NameOID
 from grpc_health.v1 import health_pb2, health_pb2_grpc
 
@@ -29,11 +29,15 @@ from sofa_harness_agy.servicer import AgentHarnessServicer
 
 
 def _generate_client_cert_pair(curve=None) -> tuple[bytes, bytes]:
-    curve = curve or ec.SECP256R1()
-    key = ec.generate_private_key(curve)
+    if curve is None:
+        # Slice 139: the default harness client credential is RSA-4096 + SHA-256.
+        key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
+        hash_alg = hashes.SHA256()
+    else:
+        key = ec.generate_private_key(curve)
+        hash_alg = hashes.SHA512() if isinstance(curve, ec.SECP521R1) else hashes.SHA256()
     now = datetime.datetime.now(datetime.timezone.utc)
     subject = issuer = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "sofa-test-client")])
-    hash_alg = hashes.SHA512() if isinstance(curve, ec.SECP521R1) else hashes.SHA256()
     cert = (
         x509.CertificateBuilder()
         .subject_name(subject)
@@ -94,6 +98,9 @@ def test_prepare_handshake_scrubs_env_and_emits_unpadded_der(monkeypatch: pytest
     padded = prepared.server_cert_der_b64 + "=" * (-len(prepared.server_cert_der_b64) % 4)
     der = base64.b64decode(padded, validate=True)
     parsed = x509.load_der_x509_certificate(der)
+    # Slice 139 eliminated repo-wide ECDSA; the emitted credential is RSA-4096 + SHA-256.
+    assert isinstance(parsed.public_key(), rsa.RSAPublicKey)
+    assert parsed.public_key().key_size == 4096
     san = parsed.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert "localhost" in san.get_values_for_type(x509.DNSName)
     assert ipaddress.ip_address("127.0.0.1") in san.get_values_for_type(x509.IPAddress)

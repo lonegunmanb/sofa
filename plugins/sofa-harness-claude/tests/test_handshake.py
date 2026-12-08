@@ -9,7 +9,7 @@ import ssl
 
 import pytest
 from cryptography import x509
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID
 
 from sofa_harness_claude.handshake import (
@@ -19,7 +19,7 @@ from sofa_harness_claude.handshake import (
     HandshakeError,
     _build_openssl_client_context,
     _build_openssl_server_context,
-    _generate_p256_cert_pair,
+    _generate_rsa4096_cert_pair,
     _negotiate_protocol_version,
     prepare_handshake,
     scrub_plugin_env,
@@ -44,7 +44,7 @@ def handshake_env(monkeypatch):
     for key in list(__import__("os").environ):
         if key == MAGIC_COOKIE_KEY or key.startswith("PLUGIN_"):
             monkeypatch.delenv(key, raising=False)
-    client_cert_pem, _client_key_pem, _der = _generate_p256_cert_pair("client")
+    client_cert_pem, _client_key_pem, _der = _generate_rsa4096_cert_pair("client")
     env = dict(HANDSHAKE_ENV)
     env["PLUGIN_CLIENT_CERT"] = client_cert_pem.decode("utf-8")
     for key, value in env.items():
@@ -120,9 +120,9 @@ def test_prepare_handshake_emits_one_unpadded_base64_der_line(handshake_env):
     # hashicorp/go-plugin decodes with base64.RawStdEncoding.
     der = base64.b64decode(line + "=" * (-len(line) % 4))
     cert = x509.load_der_x509_certificate(der)
-    # go-plugin speaks TLS through grpcio, which only supports P-256 signatures here.
-    assert isinstance(cert.public_key(), ec.EllipticCurvePublicKey)
-    assert isinstance(cert.public_key().curve, ec.SECP256R1)
+    # Slice 139 eliminated repo-wide ECDSA; the emitted credential is RSA-4096 + SHA-256.
+    assert isinstance(cert.public_key(), rsa.RSAPublicKey)
+    assert cert.public_key().key_size == 4096
     sans = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
     assert "localhost" in sans.get_values_for_type(x509.DNSName)
     assert prepared.protocol_version == APP_PROTOCOL_VERSION
@@ -140,7 +140,7 @@ def test_prepare_handshake_scrubs_the_cookie_from_the_process_environment(handsh
 
 
 def test_generated_pair_is_a_24h_dual_use_certificate_authority():
-    cert_pem, key_pem, der = _generate_p256_cert_pair("localhost")
+    cert_pem, key_pem, der = _generate_rsa4096_cert_pair("localhost")
 
     cert = x509.load_pem_x509_certificate(cert_pem)
     assert x509.load_der_x509_certificate(der).serial_number == cert.serial_number
@@ -199,8 +199,8 @@ async def _tls_handshake(server_ctx: ssl.SSLContext, client_ctx: ssl.SSLContext,
 
 
 async def test_mutually_authenticated_tls_handshake_succeeds():
-    server_cert, server_key, _ = _generate_p256_cert_pair("localhost")
-    client_cert, client_key, _ = _generate_p256_cert_pair("client")
+    server_cert, server_key, _ = _generate_rsa4096_cert_pair("localhost")
+    client_cert, client_key, _ = _generate_rsa4096_cert_pair("client")
 
     server_ctx = _build_openssl_server_context(server_cert, server_key, client_cert)
     client_ctx = _build_openssl_client_context(server_cert, client_cert, client_key)
@@ -209,9 +209,9 @@ async def test_mutually_authenticated_tls_handshake_succeeds():
 
 
 async def test_a_client_certificate_signed_by_nobody_is_rejected():
-    server_cert, server_key, _ = _generate_p256_cert_pair("localhost")
-    client_cert, _client_key, _ = _generate_p256_cert_pair("client")
-    imposter_cert, imposter_key, _ = _generate_p256_cert_pair("imposter")
+    server_cert, server_key, _ = _generate_rsa4096_cert_pair("localhost")
+    client_cert, _client_key, _ = _generate_rsa4096_cert_pair("client")
+    imposter_cert, imposter_key, _ = _generate_rsa4096_cert_pair("imposter")
 
     server_ctx = _build_openssl_server_context(server_cert, server_key, client_cert)
     client_ctx = _build_openssl_client_context(server_cert, imposter_cert, imposter_key)

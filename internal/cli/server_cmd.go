@@ -435,7 +435,10 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 	}
 	runtimeBin := strings.TrimSpace(cfg.RuntimeBin)
 
-	containerEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: runtimeBin})
+	containerEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
+		RuntimeBin:  runtimeBin,
+		TLSTempRoot: DevWorkerTempDir(absStateDir, cfg.TempDir),
+	})
 	eng := devSandboxEngine(containerEng)
 	// Prefer the container runtime's platform (unchanged container behaviour); fall back to the
 	// real host platform so host-only dev workflows never require Podman.
@@ -495,8 +498,9 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 			nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
 				Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
 				Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-					RuntimeBin: runtimeBin,
-					GitAdapter: gitAdapter,
+					RuntimeBin:  runtimeBin,
+					GitAdapter:  gitAdapter,
+					TLSTempRoot: DevWorkerTempDir(absStateDir, cfg.TempDir),
 				}),
 			})
 			installer := harnessinstaller.NewInstaller()
@@ -677,6 +681,7 @@ type distributedServerConfig struct {
 func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg distributedServerConfig) error {
 	defaultBlobDir := ""
 	bundleCacheRoot := ""
+	tlsTempRoot := os.TempDir()
 	if strings.TrimSpace(cfg.StateDir) != "" {
 		absState, err := filepath.Abs(cfg.StateDir)
 		if err != nil {
@@ -687,6 +692,7 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 		}
 		defaultBlobDir = filepath.Join(absState, "blobs")
 		bundleCacheRoot = filepath.Join(absState, "bundle-cache")
+		tlsTempRoot = DevWorkerTempDir(absState, "")
 	}
 
 	blobStore, err := openBlobStore(ctx, cfg.BlobFlags, defaultBlobDir)
@@ -722,7 +728,10 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	}
 
 	runtimeBin := strings.TrimSpace(cfg.RuntimeBin)
-	eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: runtimeBin})
+	eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
+		RuntimeBin:  runtimeBin,
+		TLSTempRoot: tlsTempRoot,
+	})
 	platform := detectTargetPlatformBestEffort(ctx, eng)
 
 	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: lookupEnvFunc(opts)})

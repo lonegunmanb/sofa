@@ -96,6 +96,9 @@ type PodmanEngineOptions struct {
 	RuntimeBin string
 	GitAdapter git.Adapter
 	Runner     CommandRunner
+	// TLSTempRoot is the directory under which the two-phase container_nesting sidecar PKI
+	// stages its 0600 private keys. Empty defers to the process default temp directory.
+	TLSTempRoot string
 }
 
 // sidecarResources records the sidecar container and temporary named volumes paired with a
@@ -117,6 +120,10 @@ type PodmanEngine struct {
 	// sandbox runtime instead, so one engine drives every runtime in the same process.
 	explicitBin string
 	containers  map[string]ContainerBackend
+
+	// tlsTempRoot keeps every generated sidecar private key inside the run's temp directory so a
+	// host with a shared /tmp never exposes an engine credential to another user.
+	tlsTempRoot string
 
 	mu       sync.Mutex
 	sidecars map[string]sidecarResources
@@ -148,7 +155,16 @@ func NewPodmanEngine(opts PodmanEngineOptions) *PodmanEngine {
 		GitAdapter:  ga,
 		runner:      runner,
 		explicitBin: explicit,
+		tlsTempRoot: strings.TrimSpace(opts.TLSTempRoot),
 	}
+}
+
+// tlsRoot reports the staging root for container_nesting sidecar PKI material.
+func (e *PodmanEngine) tlsRoot() string {
+	if e == nil {
+		return ""
+	}
+	return e.tlsTempRoot
 }
 
 var _ Engine = (*PodmanEngine)(nil)

@@ -1,0 +1,325 @@
+package runtime
+
+import (
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/pem"
+	"errors"
+	"fmt"
+	"math/big"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const (
+	// ContainerNestingTLSClientDir is where the main container finds its engine credentials.
+	ContainerNestingTLSClientDir = "/.sofa/engine-tls"
+	// ContainerNestingTLSServerDir is where the DinD sidecar finds its server credentials.
+	ContainerNestingTLSServerDir = "/.sofa/engine-tls-server"
+	// ContainerNestingTCPPort is the TLS-only Docker API port exposed by the sidecar.
+	ContainerNestingTCPPort = 2376
+	// NestingTLSKeyBits is the RSA modulus size for every sidecar PKI key.
+	NestingTLSKeyBits = 4096
+)
+
+const (
+	sidecarTLSCAFile       = "ca.pem"
+	sidecarTLSServerCert   = "server-cert.pem"
+	sidecarTLSServerKey    = "server-key.pem"
+	sidecarTLSProbeCert    = "probe-cert.pem"
+	sidecarTLSProbeKey     = "probe-key.pem"
+	sidecarTLSClientCert   = "cert.pem"
+	sidecarTLSClientKey    = "key.pem"
+	sidecarTLSReadyFile    = "ready"
+	sidecarTLSReadyContent = "ok\n"
+
+	sidecarTLSServerDirName = "server"
+	sidecarTLSClientDirName = "client"
+	sidecarTLSBundlePrefix  = "sofa-etls-*"
+)
+
+// SidecarTLSBundle is the two-phase RSA-4096 PKI for an isolated-kernel container_nesting
+// sidecar. Phase one (PrepareSidecarTLSBundle) mints every private key before the sidecar
+// starts; phase two (ActivateServerCert) signs the server certificate once the sidecar IP is
+// known, so key generation never sits on the readiness critical path.
+type SidecarTLSBundle struct {
+	OuterHostDir  string // 0700 host-private root; os.RemoveAll cleans everything
+	ServerHostDir string // 0711 mounted :ro at /.sofa/engine-tls-server in sidecar
+	ClientHostDir string // 0711 mounted :ro at /.sofa/engine-tls in main container
+
+	caCert    *x509.Certificate
+	caKey     *rsa.PrivateKey
+	serverPub *rsa.PublicKey
+}
+
+// PrepareSidecarTLSBundle pre-generates the CA, server, probe and client RSA-4096 key material
+// before `nerdctl run -d` starts the sidecar. The server certificate is deliberately not written:
+// its SAN depends on the container IP that only exists after the sidecar starts.
+func PrepareSidecarTLSBundle(tempRoot string) (*SidecarTLSBundle, error) {
+	outerDir, err := os.MkdirTemp(tempRoot, sidecarTLSBundlePrefix)
+	if err != nil {
+		return nil, fmt.Errorf("create sidecar TLS bundle root: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.RemoveAll(outerDir)
+		}
+	}()
+	if err := os.Chmod(outerDir, 0o700); err != nil {
+		return nil, fmt.Errorf("restrict sidecar TLS bundle root %q: %w", outerDir, err)
+	}
+
+	serverDir := filepath.Join(outerDir, sidecarTLSServerDirName)
+	clientDir := filepath.Join(outerDir, sidecarTLSClientDirName)
+	for _, dir := range []string{serverDir, clientDir} {
+		if err := os.Mkdir(dir, 0o711); err != nil {
+			return nil, fmt.Errorf("create sidecar TLS directory %q: %w", dir, err)
+		}
+		// Mkdir honours the process umask; the mount points must stay traversable for the
+		// non-root container users while remaining unlistable.
+		if err := os.Chmod(dir, 0o711); err != nil {
+			return nil, fmt.Errorf("open sidecar TLS directory %q: %w", dir, err)
+		}
+	}
+
+	caKey, err := generateSidecarRSAKey()
+	if err != nil {
+		return nil, fmt.Errorf("generate sidecar TLS CA key: %w", err)
+	}
+	serverKey, err := generateSidecarRSAKey()
+	if err != nil {
+		return nil, fmt.Errorf("generate sidecar TLS server key: %w", err)
+	}
+	probeKey, err := generateSidecarRSAKey()
+	if err != nil {
+		return nil, fmt.Errorf("generate sidecar TLS probe key: %w", err)
+	}
+	clientKey, err := generateSidecarRSAKey()
+	if err != nil {
+		return nil, fmt.Errorf("generate sidecar TLS client key: %w", err)
+	}
+
+	now := time.Now()
+	notBefore := now.Add(-5 * time.Minute)
+	notAfter := now.Add(24 * time.Hour)
+
+	caSerial, err := newSidecarSerial()
+	if err != nil {
+		return nil, fmt.Errorf("allocate sidecar TLS CA serial: %w", err)
+	}
+	caTmpl := &x509.Certificate{
+		SerialNumber:          caSerial,
+		Subject:               pkix.Name{CommonName: "sofa-container-nesting-ca", Organization: []string{"sofa"}},
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign | x509.KeyUsageCRLSign,
+		BasicConstraintsValid: true,
+		IsCA:                  true,
+		SignatureAlgorithm:    x509.SHA256WithRSA,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, caTmpl, caTmpl, &caKey.PublicKey, caKey)
+	if err != nil {
+		return nil, fmt.Errorf("sign sidecar TLS CA certificate: %w", err)
+	}
+	caCert, err := x509.ParseCertificate(caDER)
+	if err != nil {
+		return nil, fmt.Errorf("parse sidecar TLS CA certificate: %w", err)
+	}
+
+	clientDER, err := signSidecarLeaf(caCert, caKey, &clientKey.PublicKey, pkix.Name{
+		CommonName:   "sofa-container-nesting-client",
+		Organization: []string{"sofa"},
+	}, notBefore, notAfter, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	if err != nil {
+		return nil, fmt.Errorf("sign sidecar TLS client certificate: %w", err)
+	}
+	probeDER, err := signSidecarLeaf(caCert, caKey, &probeKey.PublicKey, pkix.Name{
+		CommonName:   "sofa-container-nesting-probe",
+		Organization: []string{"sofa"},
+	}, notBefore, notAfter, []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth})
+	if err != nil {
+		return nil, fmt.Errorf("sign sidecar TLS probe certificate: %w", err)
+	}
+
+	caPEM := encodeSidecarCertificatePEM(caDER)
+	if err := writeAtomicFile(serverDir, sidecarTLSCAFile, 0o644, caPEM); err != nil {
+		return nil, fmt.Errorf("write sidecar TLS CA certificate: %w", err)
+	}
+	if err := writeAtomicFile(clientDir, sidecarTLSCAFile, 0o644, caPEM); err != nil {
+		return nil, fmt.Errorf("write container TLS CA certificate: %w", err)
+	}
+
+	serverKeyPEM, err := encodeSidecarPrivateKeyPEM(serverKey)
+	if err != nil {
+		return nil, fmt.Errorf("encode sidecar TLS server key: %w", err)
+	}
+	// Only the sidecar's own UID 0 dockerd reads this key; every other user of the shared
+	// bundle root must be denied by DAC rather than by convention.
+	if err := writeAtomicFile(serverDir, sidecarTLSServerKey, 0o600, serverKeyPEM); err != nil {
+		return nil, fmt.Errorf("write sidecar TLS server key: %w", err)
+	}
+
+	probeKeyPEM, err := encodeSidecarPrivateKeyPEM(probeKey)
+	if err != nil {
+		return nil, fmt.Errorf("encode sidecar TLS probe key: %w", err)
+	}
+	if err := writeAtomicFile(serverDir, sidecarTLSProbeCert, 0o600, encodeSidecarCertificatePEM(probeDER)); err != nil {
+		return nil, fmt.Errorf("write sidecar TLS probe certificate: %w", err)
+	}
+	if err := writeAtomicFile(serverDir, sidecarTLSProbeKey, 0o600, probeKeyPEM); err != nil {
+		return nil, fmt.Errorf("write sidecar TLS probe key: %w", err)
+	}
+
+	clientKeyPEM, err := encodeSidecarPrivateKeyPEM(clientKey)
+	if err != nil {
+		return nil, fmt.Errorf("encode container TLS client key: %w", err)
+	}
+	if err := writeAtomicFile(clientDir, sidecarTLSClientCert, 0o644, encodeSidecarCertificatePEM(clientDER)); err != nil {
+		return nil, fmt.Errorf("write container TLS client certificate: %w", err)
+	}
+	if err := writeAtomicFile(clientDir, sidecarTLSClientKey, 0o644, clientKeyPEM); err != nil {
+		return nil, fmt.Errorf("write container TLS client key: %w", err)
+	}
+
+	committed = true
+	return &SidecarTLSBundle{
+		OuterHostDir:  outerDir,
+		ServerHostDir: serverDir,
+		ClientHostDir: clientDir,
+		caCert:        caCert,
+		caKey:         caKey,
+		serverPub:     &serverKey.PublicKey,
+	}, nil
+}
+
+// ActivateServerCert signs the pre-generated server key for the observed sidecar IP. It performs
+// exactly one RSA signature, then publishes server-cert.pem followed by the ready marker.
+func (b *SidecarTLSBundle) ActivateServerCert(sidecarIP string) error {
+	if b == nil || b.caCert == nil || b.caKey == nil || b.serverPub == nil {
+		return errors.New("sidecar TLS bundle is not prepared")
+	}
+	if strings.TrimSpace(b.ServerHostDir) == "" {
+		return errors.New("sidecar TLS bundle has no server directory")
+	}
+	parsedIP := net.ParseIP(strings.TrimSpace(sidecarIP))
+	if parsedIP == nil {
+		return fmt.Errorf("invalid sidecar IP %q", sidecarIP)
+	}
+
+	serial, err := newSidecarSerial()
+	if err != nil {
+		return fmt.Errorf("allocate sidecar server serial: %w", err)
+	}
+	now := time.Now()
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               pkix.Name{CommonName: "sofa-container-nesting-server", Organization: []string{"sofa"}},
+		NotBefore:             now.Add(-5 * time.Minute),
+		NotAfter:              now.Add(24 * time.Hour),
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		IPAddresses:           []net.IP{parsedIP, net.IPv4(127, 0, 0, 1)},
+		DNSNames:              []string{"localhost"},
+		BasicConstraintsValid: true,
+		SignatureAlgorithm:    x509.SHA256WithRSA,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, b.caCert, b.serverPub, b.caKey)
+	if err != nil {
+		return fmt.Errorf("sign sidecar server certificate: %w", err)
+	}
+	if err := writeAtomicFile(b.ServerHostDir, sidecarTLSServerCert, 0o644, encodeSidecarCertificatePEM(der)); err != nil {
+		return fmt.Errorf("write sidecar server certificate: %w", err)
+	}
+	// The readiness marker is the handshake with the sidecar poller: it is written last so a
+	// consumer that observes it is guaranteed to observe a complete certificate.
+	if err := writeAtomicFile(b.ServerHostDir, sidecarTLSReadyFile, 0o644, []byte(sidecarTLSReadyContent)); err != nil {
+		return fmt.Errorf("publish sidecar TLS readiness marker: %w", err)
+	}
+	return nil
+}
+
+func generateSidecarRSAKey() (*rsa.PrivateKey, error) {
+	return rsa.GenerateKey(rand.Reader, NestingTLSKeyBits)
+}
+
+func newSidecarSerial() (*big.Int, error) {
+	limit := new(big.Int).Lsh(big.NewInt(1), 128)
+	return rand.Int(rand.Reader, limit)
+}
+
+func signSidecarLeaf(
+	caCert *x509.Certificate,
+	caKey *rsa.PrivateKey,
+	pub *rsa.PublicKey,
+	subject pkix.Name,
+	notBefore, notAfter time.Time,
+	extKeyUsage []x509.ExtKeyUsage,
+) ([]byte, error) {
+	serial, err := newSidecarSerial()
+	if err != nil {
+		return nil, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber:          serial,
+		Subject:               subject,
+		NotBefore:             notBefore,
+		NotAfter:              notAfter,
+		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage:           extKeyUsage,
+		DNSNames:              []string{"localhost"},
+		BasicConstraintsValid: true,
+		SignatureAlgorithm:    x509.SHA256WithRSA,
+	}
+	return x509.CreateCertificate(rand.Reader, tmpl, caCert, pub, caKey)
+}
+
+func encodeSidecarCertificatePEM(der []byte) []byte {
+	return pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+}
+
+func encodeSidecarPrivateKeyPEM(key *rsa.PrivateKey) ([]byte, error) {
+	der, err := x509.MarshalPKCS8PrivateKey(key)
+	if err != nil {
+		return nil, err
+	}
+	return pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}), nil
+}
+
+// writeAtomicFile publishes data at dir/name with an explicit mode. Readers can only ever
+// observe the complete file, and the mode is applied to the temporary inode before the rename so
+// a secret is never briefly world-readable.
+func writeAtomicFile(dir, name string, mode os.FileMode, data []byte) error {
+	tmp, err := os.CreateTemp(dir, "."+name+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filepath.Join(dir, name)); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}

@@ -175,7 +175,10 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				maxConcurrency = registry.DefaultWorkerMaxConcurrency
 			}
 			rtBin := strings.TrimSpace(runtimeBin)
-			containerEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: rtBin})
+			containerEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
+				RuntimeBin:  rtBin,
+				TLSTempRoot: resolvedTempDir,
+			})
 			eng := devSandboxEngine(containerEng)
 			platform := detectTargetPlatformBestEffort(ctx, containerEng)
 
@@ -219,8 +222,9 @@ func newWorkerCommand(opts Options) *cobra.Command {
 					nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
 						Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
 						Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-							RuntimeBin: rtBin,
-							GitAdapter: gitAdapter,
+							RuntimeBin:  rtBin,
+							GitAdapter:  gitAdapter,
+							TLSTempRoot: resolvedTempDir,
 						}),
 					})
 					installer := harnessinstaller.NewInstaller()
