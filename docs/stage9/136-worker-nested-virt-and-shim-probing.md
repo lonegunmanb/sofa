@@ -43,8 +43,9 @@
      - Intel 关闭：`kvm_intel/parameters/nested = "N\n"` → `HasKVM=true, NestedVirt=false`；
      - AMD：`kvm_amd/parameters/nested = "1\n"` + `/dev/kvm` 字符设备 → `NestedVirt=true`；`"0"` → `NestedVirt=false`；
      - ARM64：无 `sysfs` `nested` 文件，`arch == "arm64"`，`/proc/cpuinfo` 含 `"Features\t: fp asimd evtstrm nv2\n"` + `/dev/kvm` 字符设备 → `NestedVirt=true`；不含 `nv`/`nv2` → `NestedVirt=false`；
+     - `/opt/kata/bin` 默认安装路径回退发现：`lookPathFn` 未命中 `containerd-shim-kata-v2`（不在 `PATH` 中），但 `statFn("/opt/kata/bin/containerd-shim-kata-v2")`（或 `"/usr/local/bin/containerd-shim-kata-v2"`）返回具备执行位（`0o755`）的常规文件 → **`HasKataShim == true`**；若为目录或无执行位 `0o644` → `HasKataShim == false`；
      - `/dev/kvm` 缺失或为普通文件（非字符设备）：即使 `nested = "Y"`，`HasKVM` 与 `NestedVirt` **必须全部为 `false`**！
-   - `TestParseRdctlVMProbeOutput`：输入 `"kvm=1\nnested=1\nkata=1\ngvisor=1\n"` 解析出全 `true`；输入空或乱码安全降级为全 `false`；
+   - `TestParseRdctlVMProbeOutput`：输入 `"kvm=1\nnested=1\nkata=1\ngvisor=1\n"`（含 Apple Silicon Rancher Desktop ARM64 VM 输出场景）解析出全 `true`；同时断言 `rdctlProbeScript` 包含 `aarch64|arm64` `/proc/cpuinfo` `nv|nv2` 回退分支与 `/opt/kata/bin/containerd-shim-kata-v2` 检查；输入空或乱码安全降级为全 `false`；
    - `TestProbeEmitsNestedVirtAndDiscoversKataGVisor`：构造实现 `HostReader` + `VirtReader` 的测试桩：
      - 当 `lookPath` 含 `nerdctl` 且 `VirtReader` 返回 `{Available: true, HasKVM: true, NestedVirt: true, HasKataShim: true, HasGVisorShim: true}` 时：`info.Attributes["runtime"] == "gvisor,katacontainer,nerdctl"` 且 `info.Attributes["cpu.nested_virt"] == "true"`；
      - 当 `lookPath` **不含** `nerdctl` 时：即使 `HasKataShim`/`HasGVisorShim` 为 `true`，`runtime` 中也**绝不能出现** `katacontainer` 或 `gvisor`；
@@ -118,16 +119,23 @@ type VirtReader interface {
 1. `var linuxNestedParamPaths = []string{"/sys/module/kvm_intel/parameters/nested", "/sys/module/kvm_amd/parameters/nested", "/sys/module/kvm_hv/parameters/nested", "/sys/module/kvm/parameters/nested"}`；
 2. `probeLinuxContainerVM(arch string, statFn func(string) (fs.FileInfo, error), readFileFn func(string) ([]byte, error), lookPathFn func(string) (string, bool)) ContainerVMProbe`：
    - `HasKVM`：`info, err := statFn("/dev/kvm")` 无错且 `info.Mode()&os.ModeDevice != 0 && info.Mode()&os.ModeCharDevice != 0`；
-   - `HasKataShim`：`_, ok1 := lookPathFn("containerd-shim-kata-v2")` 或 `_, ok2 := lookPathFn("kata-runtime")`；
-   - `HasGVisorShim`：`_, ok1 := lookPathFn("containerd-shim-runsc-v1")` 或 `_, ok2 := lookPathFn("runsc")`；
+   - `HasKataShim`：`_, ok1 := lookPathFn("containerd-shim-kata-v2")` 或 `_, ok2 := lookPathFn("kata-runtime")`，**或者回退检查官方 `kata-static` / `kata-deploy` 默认路径** `isExecutableRegularFile(statFn, "/opt/kata/bin/containerd-shim-kata-v2") || isExecutableRegularFile(statFn, "/usr/local/bin/containerd-shim-kata-v2")`（其中 `isExecutableRegularFile` 要求 `err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o111 != 0`）；
+   - `HasGVisorShim`：`_, ok1 := lookPathFn("containerd-shim-runsc-v1")` 或 `_, ok2 := lookPathFn("runsc")`，或 `isExecutableRegularFile(statFn, "/usr/local/bin/containerd-shim-runsc-v1")`；
    - `NestedVirt`：仅当 `HasKVM == true` 时检查：
      - 遍历 `linuxNestedParamPaths`：若 `readFileFn(p)` 成功，置 `sawParam = true`；若 `strings.TrimSpace(string(b))` 为 `"1"`、`"Y"` 或 `"y"`，置 `NestedVirt = true` 并停止遍历；
-     - 若 `!sawParam && arch == "arm64"`：读取 `/proc/cpuinfo`，扫描以 `"Features"` 开头的行，按 `:` 切出右侧后用 `strings.Fields` 精确检查是否存在 `"nv"` 或 `"nv2"` token；
+     - 若 `!sawParam && (arch == "arm64" || arch == "aarch64")`：读取 `/proc/cpuinfo`，扫描以 `"Features"` 开头的行，按 `:` 切出右侧后用 `strings.Fields` 精确检查是否存在 `"nv"` 或 `"nv2"` token；
 3. `(r defaultHostReader) ProbeContainerVM(ctx context.Context) (ContainerVMProbe, error)`：
    - 若 `runtime.GOOS == "linux"`：直接返回 `probeLinuxContainerVM(runtime.GOARCH, os.Stat, os.ReadFile, r.LookPath), nil`（零子进程）；
-   - 若 `runtime.GOOS != "linux"`：检查 `_, hasNerdctl := r.LookPath("nerdctl")` 与 `rdctlBin, hasRdctl := r.LookPath("rdctl")`，任一缺失立即返回 `ContainerVMProbe{}, nil`；否则用 `probeCtx, cancel := context.WithTimeout(ctx, rdctlProbeTimeout)` 执行：
+   - 若 `runtime.GOOS != "linux"`：检查 `_, hasNerdctl := r.LookPath("nerdctl")` 与 `rdctlBin, hasRdctl := r.LookPath("rdctl")`，任一缺失立即返回 `ContainerVMProbe{}, nil`；否则用 `probeCtx, cancel := context.WithTimeout(ctx, rdctlProbeTimeout)` 执行（**必须包含 `saw=0` 标记与 Apple Silicon `aarch64|arm64` `/proc/cpuinfo` `nv|nv2` 回退及 `/opt/kata/bin` 发现**）：
      ```go
-     const rdctlProbeScript = `kvm=0; [ -c /dev/kvm ] && kvm=1; nv=0; for f in /sys/module/kvm_*/parameters/nested /sys/module/kvm/parameters/nested; do if [ -r "$f" ]; then v=$(tr -d "[:space:]" < "$f"); case "$v" in 1|Y|y) nv=1;; esac; fi; done; kata=0; (command -v containerd-shim-kata-v2 >/dev/null 2>&1 || command -v kata-runtime >/dev/null 2>&1) && kata=1; gv=0; (command -v containerd-shim-runsc-v1 >/dev/null 2>&1 || command -v runsc >/dev/null 2>&1) && gv=1; printf "kvm=%d\nnested=%d\nkata=%d\ngvisor=%d\n" "$kvm" "$nv" "$kata" "$gv"`
+     const rdctlProbeScript = `kvm=0; [ -c /dev/kvm ] && kvm=1; nv=0; saw=0; ` +
+     	`for f in /sys/module/kvm_*/parameters/nested /sys/module/kvm/parameters/nested; do ` +
+     	`if [ -r "$f" ]; then saw=1; v=$(tr -d "[:space:]" < "$f"); case "$v" in 1|Y|y) nv=1;; esac; fi; done; ` +
+     	`if [ "$kvm" = "1" ] && [ "$saw" = "0" ]; then case "$(uname -m)" in aarch64|arm64) ` +
+     	`awk -F: '/^Features[[:space:]]*:/ { for (i=1; i<=NF; i++) if ($i ~ /(^|[[:space:]])(nv|nv2)([[:space:]]|$)/) found=1 } END { exit(found ? 0 : 1) }' /proc/cpuinfo 2>/dev/null && nv=1 ;; esac; fi; ` +
+     	`kata=0; (command -v containerd-shim-kata-v2 >/dev/null 2>&1 || command -v kata-runtime >/dev/null 2>&1 || [ -x /opt/kata/bin/containerd-shim-kata-v2 ] || [ -x /usr/local/bin/containerd-shim-kata-v2 ]) && kata=1; ` +
+     	`gv=0; (command -v containerd-shim-runsc-v1 >/dev/null 2>&1 || command -v runsc >/dev/null 2>&1 || [ -x /usr/local/bin/containerd-shim-runsc-v1 ]) && gv=1; ` +
+     	`printf "kvm=%d\nnested=%d\nkata=%d\ngvisor=%d\n" "$kvm" "$nv" "$kata" "$gv"`
      ```
      设置 `cmd.WaitDelay = 2 * time.Second`，**只捕获并解析 `stdoutBuf`**（彻底免疫 Windows `wsl.exe` 输出到 `stderr` 的代理警告！）；若 `cmd.Run()` 报错，返回 `ContainerVMProbe{}, fmt.Errorf("rdctl probe: %w", err)`（由 `Probe` 记入 `info.Warnings` 并按 `false` 降级，绝不中断 Worker 启动）。
 

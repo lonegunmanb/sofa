@@ -1,4 +1,4 @@
-# 分片 135：`sandbox` HCL Schema 扩展（`katacontainer` / `gvisor`）与 `SchedulerDemandFor` 嵌套虚拟化防误派硬约束
+# 分片 135：`sandbox` HCL Schema 扩展（`katacontainer` / `gvisor` 隔离内核契约收敛）、`cpu.nested_virt` 约束白名单与 `SchedulerDemandFor` 运行时硬约束
 
 > **上位规范**：执行本分片前必须完整通读 [README.md](./README.md) 与 [multi-runtime-sandbox-and-nested-virt-scheduling-design.md](./multi-runtime-sandbox-and-nested-virt-scheduling-design.md) §1–§4。
 > **前置依赖**：无（**仅修改 `internal/sandbox/spec` 单包内 4 个文件**，与全仓其余所有包零耦合，零 `internal/actor/*` 与零 `wontonsched` 改动）。
@@ -8,9 +8,11 @@
 ## 1. 本分片唯一目标与禁区（给开发 Agent 的硬边界）
 
 - **唯一目标**：在 `internal/sandbox/spec` 包内完成：
-  1. 支持 `sandbox.runtime = "katacontainer"` 与 `sandbox.runtime = "gvisor"` 的 HCL 解码、默认值推导与 Plan 期校验；
-  2. 支持 `constraint` / `affinity` 使用新节点属性 `"cpu.nested_virt"`；
-  3. 在 `SchedulerDemandFor(cfg)` 中自动生成运行时匹配硬约束，且**仅当 `cfg.Runtime == "katacontainer" && cfg.ContainerNesting != nil` 时额外生成 `cpu.nested_virt = "true"` 硬约束**（没配 `container_nesting` 的 `katacontainer` **绝不**生成 `cpu.nested_virt` 约束！）。
+  1. 支持 `sandbox.runtime = "katacontainer"` 与 `sandbox.runtime = "gvisor"` 的 HCL 解码、默认值推导与 **Plan 期严格契约校验**：
+     - 隔离内核运行时（`IsIsolatedKernelRuntime`：`katacontainer` 与 `gvisor`）在 `Validate()` 中 **仅允许 `network = "bridge"`**（显式配置 `network = "host"` 或 `network = "none"` 在 Plan 期直接报错拦截，消除 Plan 期放行、Apply 期启动必崩的期次矛盾）；
+     - 隔离内核运行时开启 `container_nesting` 时，**统一默认并强制仅允许 `container_nesting.runtime = "docker"`（默认镜像 `"docker:27-dind"`）**，为分片 `140` 的双沙箱 RSA-4096 mTLS Sidecar 奠定统一契约；
+  2. 在 `nodeConstraintAttributes` 白名单中注册新节点属性 `"cpu.nested_virt"`，允许工作流显式编写 `constraint` / `affinity` 调度需要 L2 KVM 的任务；
+  3. 在 `SchedulerDemandFor(cfg)` 中对 `"docker"`、`"nerdctl"`、`"katacontainer"`、`"gvisor"` 自动注入 `{LTarget: "runtime", Operand: "set_contains", RTarget: rt}` 硬约束（**注意：双平级 L1 Kata MicroVM Sidecar 架构无需宿主机嵌套虚拟化，故严禁在 `SchedulerDemandFor` 中对 `katacontainer` 自动强加 `cpu.nested_virt = "true"`**！）。
 - **严禁触碰的禁区**：
   - **严禁**修改 `internal/sandbox/spec/` 以外的任何目录（不要改 `sysinfo`、`cli`、`sandbox/runtime`、`actor` 或 `wontonsched`）！
 
@@ -20,14 +22,14 @@
 
 | 操作 | 相对路径 | 修改范围 |
 | :---: | :--- | :--- |
-| Modify | `internal/sandbox/spec/schema.go` | 运行时常量、`IsIsolatedKernelRuntime`、`Validate()`、`containerNestingSpec()`、`validateContainerNesting()`、`nodeConstraintAttributes` |
-| Modify | `internal/sandbox/spec/schema_test.go` | 更新 4 处旧错误文案断言（第 449、458、710、715 行），新增 `katacontainer`/`gvisor`/`cpu.nested_virt` 表驱动单测 |
-| Modify | `internal/sandbox/spec/demand.go` | `SchedulerDemandFor` 注入隐式硬约束并去重 |
-| Modify | `internal/sandbox/spec/demand_test.go` | 新增 5 种运行时 × 有无 `ContainerNesting` 的约束生成与 `wontonsched` 准入评估单测 |
+| Modify | `internal/sandbox/spec/schema.go` | 运行时常量、`IsIsolatedKernelRuntime`、`Validate()`（隔离内核强制 `network == "bridge"`）、`containerNestingSpec()`、`validateContainerNesting()`（隔离内核强制 `docker` + `docker:27-dind`）、`nodeConstraintAttributes` |
+| Modify | `internal/sandbox/spec/schema_test.go` | 更新 4 处旧错误文案断言（第 449、458、710、715 行），新增 `katacontainer`/`gvisor`/`network`/`container_nesting`/`cpu.nested_virt` 表驱动单测 |
+| Modify | `internal/sandbox/spec/demand.go` | `SchedulerDemandFor` 仅注入 `runtime` 隐式硬约束并与用户显式 `Constraints` 保序去重合并 |
+| Modify | `internal/sandbox/spec/demand_test.go` | 新增 5 种运行时隐式 `runtime` 约束单测（确认不误锁 `cpu.nested_virt`）及用户显式 `constraint { attribute = "cpu.nested_virt" value = "true" }` 的 `wontonsched` 准入评估单测 |
 
 ---
 
-## 3. 手把手保姆级执行步骤（严格按 Step 1 → Step 5 顺序执行）
+## 3. 手把手保姆级执行步骤（严格按 Step 1 → Step 4 顺序执行）
 
 ### Step 1（Red）：先在 `internal/sandbox/spec/schema_test.go` 与 `demand_test.go` 写失败单测
 
@@ -37,37 +39,31 @@
        `` `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got "kirk")` ``
      - 第 `458` 行与第 `710` 行（`outer host runtime`）：将 `want` 改为：
        `` `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got "host")` ``
-   - 在 `schema_test.go` 末尾新增以下测试函数：
-     - `TestSandboxKataAndGVisorValidation`：
-       1. `runtime = "katacontainer"` + `image = "alpine:latest"`（默认 `network = "bridge"`）：解码与 `Validate()` 通过，`IsIsolatedKernelRuntime("katacontainer") == true`；
-       2. `runtime = "gvisor"` + `image = "alpine:latest"`：解码与 `Validate()` 通过，`IsIsolatedKernelRuntime("gvisor") == true`；`IsIsolatedKernelRuntime("podman") == false`；
-       3. `runtime = "katacontainer"` 或 `"gvisor"` 显式配置 `network = "host"`：Plan 期失败，错误包含 `sandbox with runtime "katacontainer" does not support network = "host"`（及 `"gvisor"` 对应文案）；`network = "none"` 与 `"bridge"` 均通过；
-       4. `runtime = "katacontainer"` 与 `"gvisor"` 配置 `resources { device "nvidia/gpu" { count = 1 } }`：均通过（仅 `"kirk"` 仍被拒绝）；
-       5. `runtime = "gvisor"` 配置空块 `container_nesting {}`：自动推导 `ContainerNesting.Runtime == "docker"`、`ContainerNesting.Image == "docker:27-dind"`；
-       6. `runtime = "gvisor"` 显式配置 `container_nesting { runtime = "podman" }`：Plan 期失败，错误为 `sandbox with runtime "gvisor" only supports container_nesting runtime "docker" (got "podman")`；
-       7. `runtime = "katacontainer"` 配置空块 `container_nesting {}`：自动推导 `ContainerNesting.Runtime == "podman"`、`ContainerNesting.Image == "quay.io/podman/stable:v5.4"`；显式配置 `container_nesting { runtime = "docker" }` 时默认镜像为 `"docker:27-dind"`；
-       8. `constraint { attribute = "cpu.nested_virt" value = "true" }`：Plan 期校验通过。
+   - 在 `schema_test.go` 末尾新增 `TestSandboxKataAndGVisorValidation`：
+     1. `runtime = "katacontainer"` + `image = "alpine:latest"`（默认 `network = "bridge"`）：解码与 `Validate()` 通过，`IsIsolatedKernelRuntime("katacontainer") == true`；
+     2. `runtime = "gvisor"` + `image = "alpine:latest"`（默认 `network = "bridge"`）：解码与 `Validate()` 通过，`IsIsolatedKernelRuntime("gvisor") == true`；`IsIsolatedKernelRuntime("podman") == false`；
+     3. **隔离内核 `network` Plan 期拦截**：`runtime = "katacontainer"` 或 `"gvisor"` 显式配置 `network = "host"` 或 `network = "none"` 时，Plan 期全部失败，错误精确匹配：
+        `sandbox with runtime "katacontainer" only supports network = "bridge" (got "none"): isolated-kernel runtimes require loopback port forwarding for harness plugins`（及 `"host"` / `"gvisor"` 对应文案）；仅 `network = "bridge"` 通过；
+     4. `runtime = "katacontainer"` 与 `"gvisor"` 配置 `resources { device "nvidia/gpu" { count = 1 } }`：均通过（仅 `"kirk"` 仍被拒绝）；
+     5. **统一隔离内核 `container_nesting` 默认推导**：`runtime = "katacontainer"` 或 `"gvisor"` 配置空块 `container_nesting {}` 时，均自动推导 `ContainerNesting.Runtime == "docker"`、`ContainerNesting.Image == "docker:27-dind"`；
+     6. **统一隔离内核 `container_nesting` 运行时限制**：`runtime = "katacontainer"` 或 `"gvisor"` 显式配置 `container_nesting { runtime = "podman" }` 时，Plan 期全部失败，错误精确为：
+        `sandbox with runtime "katacontainer" only supports container_nesting runtime "docker" (got "podman")`（及 `"gvisor"` 对应文案）；
+     7. `constraint { attribute = "cpu.nested_virt" value = "true" }` 与 `affinity { attribute = "cpu.nested_virt" value = "true" weight = 50 }`：Plan 期校验均通过。
 
-2. 打开 `internal/sandbox/spec/demand_test.go`，在文件末尾新增以下测试函数：
-   - `TestSchedulerDemandForImplicitRuntimeAndKataNestedVirtConstraints`：
-     1. `SandboxConfig{Runtime: "podman", ContainerNesting: &ContainerNestingSpec{Runtime: "podman"}}`：`demand.Constraints` **必须为空**（保护全仓存量未填 `Attributes["runtime"]` 的 `podman` 内存桩单测）；
-     2. `SandboxConfig{Runtime: "docker"}`、`{Runtime: "nerdctl"}`、`{Runtime: "gvisor", ContainerNesting: &ContainerNestingSpec{Runtime: "docker"}}`：`demand.Constraints` **恰好 1 条** `{LTarget: "runtime", Operand: "set_contains", RTarget: <runtime>}`，**不含** `cpu.nested_virt`；
-     3. `SandboxConfig{Runtime: "katacontainer"}`（**未配置** `ContainerNesting`）：`demand.Constraints` **恰好 1 条** `{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"}`，**绝不包含** `cpu.nested_virt`！
-     4. `SandboxConfig{Runtime: "katacontainer", ContainerNesting: &ContainerNestingSpec{Runtime: "podman"}}`（**配置了** `ContainerNesting`）：`demand.Constraints` **按顺序包含 2 条**：
-        - `{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"}`
-        - `{LTarget: "cpu.nested_virt", Operand: "=", RTarget: "true"}`
-     5. 用 `wontonsched.Constraint.Evaluate` 真实校验第 4 项生成的全部 `demand.Constraints`：
-        - 机器 A `map[string]string{"runtime": "katacontainer,nerdctl", "cpu.nested_virt": "false"}` → **必须有约束返回 `false`（拒绝调度）**；
-        - 机器 B `map[string]string{"runtime": "katacontainer,nerdctl"}`（无标签）→ **必须有约束返回 `false`（拒绝调度）**；
-        - 机器 C `map[string]string{"runtime": "nerdctl,podman", "cpu.nested_virt": "true"}`（无 kata）→ **必须有约束返回 `false`（拒绝调度）**；
-        - 机器 D `map[string]string{"runtime": "katacontainer,nerdctl", "cpu.nested_virt": "true"}` → **全部约束返回 `true`（允许调度）**！
-     6. 去重测试：若用户同时在 `cfg.Constraints` 手写了 `{Attribute: "cpu.nested_virt", Operator: "=", Value: "true"}`，`demand.Constraints` 中 `cpu.nested_virt` 仍只出现 1 次。
+2. 打开 `internal/sandbox/spec/demand_test.go`，在文件末尾新增 `TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints`：
+   - 子用例 1：`SandboxConfig{Runtime: "podman", ContainerNesting: &ContainerNestingSpec{Runtime: "podman"}}` → `demand.Constraints` **必须为空**（保护全仓存量未填 `Attributes["runtime"]` 的 `podman` 内存桩单测）；
+   - 子用例 2：`SandboxConfig{Runtime: "docker"}`、`{Runtime: "nerdctl"}`、`{Runtime: "katacontainer"}`、`{Runtime: "katacontainer", ContainerNesting: &ContainerNestingSpec{Runtime: "docker"}}`、`{Runtime: "gvisor", ContainerNesting: &ContainerNestingSpec{Runtime: "docker"}}` → `demand.Constraints` **均恰好只有 1 条** `{LTarget: "runtime", Operand: "set_contains", RTarget: <runtime>}`，**绝不自动附加 `cpu.nested_virt`**；
+   - 子用例 3（显式 `cpu.nested_virt` 约束 + `wontonsched` 真实评估）：`SandboxConfig{Runtime: "katacontainer", Constraints: []PlacementConstraint{{Attribute: "cpu.nested_virt", Operator: "=", Value: "true"}}}` → `demand.Constraints` 按顺序包含：
+     1. `{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"}`
+     2. `{LTarget: "cpu.nested_virt", Operand: "=", RTarget: "true"}`
+     并用 `wontonsched.Constraint.Evaluate` 断言：`{"runtime": "katacontainer,nerdctl", "cpu.nested_virt": "false"}` 拒绝、`{"runtime": "katacontainer,nerdctl", "cpu.nested_virt": "true"}` 放行；
+   - 子用例 4（去重）：若用户同时显式写了 `{Attribute: "runtime", Operator: "set_contains", Value: "katacontainer"}`，去重后 `demand.Constraints` 仍只出现 1 次。
 
 3. 运行红灯验证命令：
    ```powershell
    go test ./internal/sandbox/spec/... -count=1
    ```
-   确认编译失败或上述新测试失败（Red 阶段达成）。
+   确认编译失败或新增测试失败（Red 阶段达成）。
 
 ---
 
@@ -114,10 +110,13 @@
      default:
      	return fmt.Errorf("sandbox runtime must be podman, docker, nerdctl, katacontainer, gvisor, kirk, or host")
      ```
-   - 在 `switch c.Network` 校验通过之后（原第 `133` 行后），立即插入：
+   - 在 `switch c.Network` 校验通过之后（原第 `133` 行后），立即插入 **Plan 期隔离内核网络强制门禁**：
      ```go
-     if IsIsolatedKernelRuntime(c.Runtime) && c.Network == "host" {
-     	return fmt.Errorf("sandbox with runtime %q does not support network = %q", c.Runtime, "host")
+     if IsIsolatedKernelRuntime(c.Runtime) && c.Network != "bridge" {
+     	return fmt.Errorf(
+     		"sandbox with runtime %q only supports network = %q (got %q): isolated-kernel runtimes require loopback port forwarding for harness plugins",
+     		c.Runtime, "bridge", c.Network,
+     	)
      }
      ```
 3. 在 `nodeConstraintAttributes`（原第 `186-194` 行）中加入 `"cpu.nested_virt": {},`。
@@ -130,16 +129,16 @@
      	return fmt.Errorf("sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got %q)", c.Runtime)
      }
      ```
-   - 在 `switch nesting.Runtime`（`"podman", "docker"`）校验之后，立即插入：
+   - 在 `switch nesting.Runtime`（`"podman", "docker"`）校验之后，立即插入统一隔离内核限制：
      ```go
-     if c.Runtime == GVisorRuntime && nesting.Runtime != DockerRuntime {
-     	return fmt.Errorf("sandbox with runtime %q only supports container_nesting runtime %q (got %q)", GVisorRuntime, DockerRuntime, nesting.Runtime)
+     if IsIsolatedKernelRuntime(c.Runtime) && nesting.Runtime != DockerRuntime {
+     	return fmt.Errorf("sandbox with runtime %q only supports container_nesting runtime %q (got %q)", c.Runtime, DockerRuntime, nesting.Runtime)
      }
      ```
 5. 在 `containerNestingSpec(b *SandboxBlock)`（原第 `507-521` 行）：
    ```go
    runtimeName := PodmanRuntime
-   if b.Runtime == DockerRuntime || b.Runtime == GVisorRuntime {
+   if b.Runtime == DockerRuntime || IsIsolatedKernelRuntime(b.Runtime) {
    	runtimeName = DockerRuntime
    }
    if nesting.Runtime != nil {
@@ -168,27 +167,20 @@
    ```go
    demand.Constraints = mergeConstraints(implicitSystemConstraints(cfg), MapConstraints(cfg.Constraints))
    ```
-2. 在文件末尾新增两个纯函数：
+2. 在文件末尾新增两个纯函数（仅注入 `runtime` 约束，不绑架 `cpu.nested_virt`）：
    ```go
    func implicitSystemConstraints(cfg SandboxConfig) []wontonsched.Constraint {
    	rt := strings.TrimSpace(cfg.Runtime)
-   	var out []wontonsched.Constraint
    	switch rt {
    	case DockerRuntime, NerdctlRuntime, KataRuntime, GVisorRuntime:
-   		out = append(out, wontonsched.Constraint{
+   		return []wontonsched.Constraint{{
    			LTarget: AttrRuntime,
    			Operand: "set_contains",
    			RTarget: rt,
-   		})
+   		}}
+   	default:
+   		return nil
    	}
-   	if rt == KataRuntime && cfg.ContainerNesting != nil {
-   		out = append(out, wontonsched.Constraint{
-   			LTarget: AttrCPUNestedVirt,
-   			Operand: "=",
-   			RTarget: "true",
-   		})
-   	}
-   	return out
    }
 
    func mergeConstraints(system, user []wontonsched.Constraint) []wontonsched.Constraint {

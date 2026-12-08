@@ -52,7 +52,10 @@
      - 启动 `katacontainer` 节点容器（`HostOS: "linux"`）：断言调用 `"nerdctl"`，参数含 `"--runtime", "io.containerd.kata.v2"` 和 `"-p", "127.0.0.1::19500"`，**不含** `"--http-proxy=false"` 且**不挂载** `/.sofa/plugin`；随后对该容器调 `Exec`、`ReapProcesses`、`StopNodeContainer`，断言全部调用 `"nerdctl"` 且 `StopNodeContainer` 参数为 `["rm", "-f", "-v", name]`（**无 `"-t", "2"`**）；
      - 启动 `docker` 节点容器（`HostOS: "linux"`）：断言调用 `"docker"`，挂载 `/.sofa/plugin`，`StopNodeContainer` 参数为 `["rm", "-f", "-v", name]`；
      - 启动 `podman` 节点容器（`HostOS: "linux"`）：断言调用 `"podman"`，含 `"--http-proxy=false"`，`StopNodeContainer` 参数仍为 `["rm", "-f", "-v", "-t", "2", name]`；
-   - `TestPodmanEngineGVisorStandaloneGatekeeperUsesDetachedExec`：当 `ExistingContainerName == ""` 且 `Sandbox.Runtime == "gvisor"` 时调用 `RunGatekeepers`，断言引擎依次执行 `nerdctl run -d --log-driver=none --runtime io.containerd.runsc.v1 ...` → `nerdctl exec -i ...`（正确拿到 `ExecResult.Stdout` 与退出码）→ `nerdctl rm -f -v <gkContainer>`！
+   - `TestPodmanEngineGVisorStandaloneGatekeeperUsesDetachedExec`：
+     - 子用例 1（`ExistingContainerName == ""`、`Sandbox.Runtime == "gvisor"`、无 `ContainerNesting`）：调用 `RunGatekeepers`，断言引擎依次执行 `nerdctl run -d --log-driver=none --runtime io.containerd.runsc.v1 ...` → `nerdctl exec -i ...`（正确拿到 `ExecResult.Stdout` 与退出码）→ **在 `snap.reconcileAndRestore` 恢复脏文件之前** 同步执行 `nerdctl rm -f -v <gkContainer>`；
+     - 子用例 2（`ExistingContainerName == ""`、`Sandbox.Runtime == "gvisor"`、且 `Sandbox.ContainerNesting != nil`）：同样走后台 `run -d` + `exec -i` + 同步 `RemoveContainer` 路径（绝不因配置了 `ContainerNesting` 而退回前台 `run --rm` 丢弃输出！）；
+   - `TestPodmanEngineCrossInstanceRemoveContainerNeverSilentlyLeaks`：由引擎实例 `e1` 启动一个 `katacontainer` 容器（记录在包级进程共享账本中，或模拟进程重启后新建空账本引擎实例 `e2`）：当对 `e2.RemoveContainer(ctx, name)` 发起清理时，即使 `podman rm` 返回 `"Error: no such container"`（`isAbsentResource`），也**绝对不能提前把 `nerdctl` 管理的 Kata MicroVM 当作已删除返回 `nil`**，必须精确路由或遍历本机可用 CLI 调用 `nerdctl rm -f -v <name>` 真正销毁该容器！
 
 ---
 
@@ -211,16 +214,19 @@ func NormalizePublishedLoopbackAddr(raw string) (string, int, error) {
    - 在 `NewPodmanEngine(opts)` 中记录 `explicit := strings.TrimSpace(opts.RuntimeBin)`，当 `explicit == ""` 时 `RuntimeBin` 仍设为 `"podman"`（兼容外部字段读取），`explicitBin: explicit`！
    - 新增辅助方法 `e.effectiveExplicitBin() string`：若 `e == nil` 返回 `""`；若 `e.explicitBin != ""` 返回 `e.explicitBin`；若 `strings.TrimSpace(e.RuntimeBin) != "" && strings.TrimSpace(e.RuntimeBin) != "podman"`（兼容测试直接构造 `&PodmanEngine{RuntimeBin: "custom"}`！）返回 `strings.TrimSpace(e.RuntimeBin)`；否则返回 `""`。
    - 新增 `e.backendForSandbox(cfg sandboxspec.SandboxConfig) (ContainerBackend, error)`：调用 `ResolveContainerBackend(cfg.Runtime, e.effectiveExplicitBin())`。
-   - 新增 `e.rememberContainer(name string, b ContainerBackend)`、`e.backendForContainer(name string) ContainerBackend`（未登记时回退 `ContainerBackend{CLIBin: e.runtimeBin(), SupportsRmTimeout: e.runtimeBin() == "podman"}`）、`e.forgetContainer(name string)`（均在 `e.mu` 锁保护下读写 `e.containers`）。
-2. **替换所有硬编码 `e.runtimeBin()` 调用**：
+   - 新增包级进程内共享注册表 `var globalContainerBackends sync.Map`（键 `string` → 值 `ContainerBackend`），使同一进程内不同 `PodmanEngine` 实例（如 `WorkerRunner` 与守护清理器）100% 共享容器归属：`e.rememberContainer(name, b)` 同时写入 `e.containers[name] = b` 与 `globalContainerBackends.Store(name, b)`；`e.forgetContainer(name)` 同时从两处删除；`e.lookupContainerBackend(name) (ContainerBackend, bool)` 先查 `e.containers`，未命中再查 `globalContainerBackends`！
+2. **替换所有硬编码 `e.runtimeBin()` 调用并封堵跨实例 `isAbsentResource` 静默泄漏**：
    - `CreateVolume` / `RemoveVolume`（及新增 `removeVolumesWithBin(ctx, cliBin, names...)`）：用 `e.backendForSandbox(sandbox)` 解析 `CLIBin`；
-   - `removeContainerWithVolumes(ctx, containerName)`：通过 `b := e.backendForContainer(containerName)` 取 `b.CLIBin`；当 `b.SupportsRmTimeout` 为 `true` 时传 `[]string{"rm", "-f", "-v", "-t", "2", containerName}`，为 `false` 时传 **`[]string{"rm", "-f", "-v", containerName}`**；删除成功或 `isAbsentResource(stderr)` 时调用 `e.forgetContainer(containerName)`；
-   - `Exec`（以及若 Track C 已存在 `ExecStream` 时一并更新）、`ReapProcesses`、`Port`：均使用 `e.backendForContainer(containerName).CLIBin`；`Port` 内部改用 `NormalizePublishedLoopbackAddr(stdout)` 返回标准化 `127.0.0.1:<port>`，`StartNodeContainer` 复用 `NormalizePublishedLoopbackAddr` 解析 `HostPluginPort`；
+   - `removeContainerWithVolumes(ctx, containerName)`：
+     - 若 `b, ok := e.lookupContainerBackend(containerName); ok`：直接用 `b.CLIBin` 执行 `rm`（`b.SupportsRmTimeout == true` 时传 `[]string{"rm", "-f", "-v", "-t", "2", containerName}`，否则传 `[]string{"rm", "-f", "-v", containerName}`），成功或 `isAbsentResource(stderr)` 时调用 `e.forgetContainer(containerName)`；
+     - **兜底防泄漏（未命中账本，例如 Worker 重启后回收孤儿容器）**：若 `e.effectiveExplicitBin() != ""` 仅调该显式二进制；否则对候选列表 `[]ContainerBackend{{CLIBin: "podman", SupportsRmTimeout: true}, {CLIBin: "docker"}, {CLIBin: "nerdctl"}}` 中满足 `exec.LookPath(cand.CLIBin) == nil`（若本机均不在 `PATH` 如纯 `fakeRunner` 单测，则退回 `e.runtimeBin()`）的**每一个可用 CLI 依次执行幂等 `rm`**——**绝不允许 `podman rm` 报 `no such container` 就提前返回 `nil` 漏删 `nerdctl`/`docker` 容器**！只有全部可用 CLI 均成功或确认 `isAbsentResource` 后才返回 `nil`；
+   - `Exec`（以及若 Track C 已存在 `ExecStream` 时一并更新）、`ReapProcesses`、`Port`：优先调 `e.lookupContainerBackend(containerName)` 取 `CLIBin`（未命中回退 `e.runtimeBin()`）；`Port` 内部改用 `NormalizePublishedLoopbackAddr(stdout)` 返回标准化 `127.0.0.1:<port>`，`StartNodeContainer` 复用 `NormalizePublishedLoopbackAddr` 解析 `HostPluginPort`；
    - `StartDetached`、`StartNodeContainer`、`runGatekeeper`：在执行 `run` 之前调用 `e.rememberContainer(name, backend)`，并使用 `backend.CLIBin` 执行 `run`（`prepareNestingRunArgs` 与 `waitForSidecar` 同样传入 `backend.CLIBin`）；
    - `NodeContainerLayout`（原第 `1207` 行）：将 `publishPort := hostOS != "linux"` 替换为 `publishPort := RequiresTCPPluginTransport(hostOS, spec.Sandbox.Runtime)`；并将第 `1239` 行 `if hostOS == "linux"` 替换为 `if !publishPort`！
-   - **`runGatekeeper` 的 `gvisor` 标准流保真分支**：当 `backend.RequiresDetachedExec` 为 `true`（且 `spec.Sandbox.ContainerNesting == nil`）时：
-     1. 用 `Detached: true`、`SharedNodeContainer: true`、`Entrypoint: "/bin/sh"`、`Args: []string{"-c", NodeContainerBlockingScript}` 启动后台容器 `containerName`（注册 `defer` 在函数退出时用 5s 独立 `cleanupCtx` 调用 `e.RemoveContainer(cleanupCtx, containerName)`）；
-     2. 在 `gkCtx` 超时控制下直接调用 `e.Exec(gkCtx, containerName, gk.WorkingDir, cmd, nil, nil)` 获取 `result.Stdout`、`result.Stderr`、`result.ExitCode`，后续 `snap.reconcileAndRestore` 与 `GatekeeperFailure` 判定逻辑与原路径 100% 复用！
+   - **`runGatekeeper` 的 `gvisor` 标准流保真分支与零 TOCTOU 同步清理**：当 `backend.RequiresDetachedExec` 为 `true` 时（**注意：不加 `spec.Sandbox.ContainerNesting == nil` 限制**，使开启或未开启 `ContainerNesting` 的独立 `gvisor` Gatekeeper 一律走此保真路径）：
+     1. 用 `Detached: true`、`SharedNodeContainer: true`、`Entrypoint: "/bin/sh"`、`Args: []string{"-c", NodeContainerBlockingScript}` 经 `e.prepareNestingRunArgs(layout)` 启动后台容器 `containerName`（同时挂兜底 `removed := false; defer func() { if !removed { ... } }()` 防早退泄漏）；
+     2. 在 `gkCtx` 超时控制下调用 `e.Exec(gkCtx, containerName, gk.WorkingDir, cmd, nil, nil)` 获取 `result.Stdout`、`result.Stderr`、`result.ExitCode`；
+     3. **严格防 TOCTOU 时序（必须在 `if ctx.Err() != nil` 与 `snap.reconcileAndRestore(ctx, ga)` 之前！）**：在 `e.Exec` 返回的下一行，立即用独立 `5s` `cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)` **同步执行 `e.RemoveContainer(cleanupCtx, containerName)`**（置 `removed = true`）彻底杀死后台 gVisor 容器及其可能残留的写盘子进程（以及关联的嵌套 Sidecar），**然后再对静止的宿主机目录执行 `snap.reconcileAndRestore(ctx, ga)`** 与 `GatekeeperFailure` 判定！
    - `DetectPlatform`：若 `e.effectiveExplicitBin() != ""` 仅测该二进制；否则依次尝试 `["podman", "docker", "nerdctl"]`（对每个候选尝试 `formats` 模板，首个解析出合法 `OS/Arch` 的即返回）。
 
 ---

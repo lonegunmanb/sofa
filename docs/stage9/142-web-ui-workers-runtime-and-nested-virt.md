@@ -10,7 +10,7 @@
 - **唯一目标**：**仅在 `web/` 前端目录内修改 3 个文件**，让用户在 Web 控制台 `Workers` 页面能够直观看到并筛选每台 Worker 支持的沙箱 `runtime`（含 `podman`、`docker`、`nerdctl`、`katacontainer`、`gvisor`、`host-sandbox`）与嵌套虚拟化支持状态（`Nested Virt: On` / `Nested Virt: Off`）：
   1. 在 `web/src/api/types.ts` 的 `WorkerView` 接口补充 `supported_runtimes?: string[]` 与 `nested_virt?: boolean`；
   2. 在 `web/src/views/WorkersView.vue`：
-     - 优先消费后端结构化 `worker.supported_runtimes`（无该字段时平滑回退 `worker.attributes.runtime`，并保持与 `allow_host_sandbox` → `'host-sandbox'` 胶囊的去重兼容，**绝对不破坏**既有 `.runtime-pill` 测试契约！）；
+     - 优先消费后端结构化 `worker.supported_runtimes`（只要 `Array.isArray(worker.supported_runtimes)` 为 `true` 即直接信任该数组——包括明确返回空数组 `[]` 的场景绝不误回退到旧 `worker.attributes.runtime`！仅在 `supported_runtimes` 未定义时平滑回退 `worker.attributes.runtime`，并保持与 `allow_host_sandbox` → `'host-sandbox'` 胶囊的去重兼容，**绝对不破坏**既有 `.runtime-pill` 测试契约！）；
      - 在每张 Worker 卡片的能力区渲染独立的嵌套虚拟化状态胶囊 `data-testid="nested-virt-badge"`（`Nested Virt: On` / `Nested Virt: Off`）；
      - 在顶部筛选栏新增 `Nested Virt Only` 开关（`data-testid="nested-virt-filter"`），并支持通过搜索框检索 `katacontainer`、`gvisor`、`nested-virt` 等关键字；
   3. 在 `web/src/views/WorkersView.spec.ts` 按 TDD 先红后绿补齐完整组件单测。
@@ -42,7 +42,8 @@
    - 断言 `card(wrapper, 'kata-1').get('[data-testid="runtime-pills"]').findAll('.runtime-pill').map(p => p.text())` 精确等于 `['gvisor', 'katacontainer', 'nerdctl']`；
    - 断言 `card(wrapper, 'cpu-1').get('[data-testid="runtime-pills"]').findAll('.runtime-pill').map(p => p.text())` 精确等于 `['docker', 'podman', 'host-sandbox']`（注意：`'host'` 被归一化为末尾的 `'host-sandbox'`，绝不重复出现 `'host'` 和 `'host-sandbox'`！）；
    - 断言 `card(wrapper, 'kata-1').get('[data-testid="nested-virt-badge"]').text()` 为 `'Nested Virt: On'` 且包含 class `'is-enabled'`；
-   - 断言 `card(wrapper, 'cpu-1').get('[data-testid="nested-virt-badge"]').text()` 为 `'Nested Virt: Off'` 且包含 class `'is-disabled'`。
+   - 断言 `card(wrapper, 'cpu-1').get('[data-testid="nested-virt-badge"]').text()` 为 `'Nested Virt: Off'` 且包含 class `'is-disabled'`；
+   - 补充空数组保真断言：当某台 Worker 返回 `supported_runtimes: []`、`allow_host_sandbox: false`（即使旧 `attributes: { runtime: 'podman' }` 残留）时，`.runtime-pill` 数量必须为 `0`（绝不误回退解析旧 `attributes.runtime`）。
 2. `it('filters workers by Nested Virt Only toggle and runtime dropdown for katacontainer', ...)`：
    - 勾选 `[data-testid="nested-virt-filter"]`：断言仅 `kata-1` 可见，`cpu-1` 隐藏；
    - 取消勾选后，在 `[data-testid="runtime-filter"]` 选择 `'katacontainer'`：断言仅 `kata-1` 可见；
@@ -87,10 +88,9 @@ export interface WorkerView {
 2. **更新 `runtimeTokens`、`runtimePills` 与新增 `supportsNestedVirt`**（替换原第 `158-173` 行）：
    ```ts
    function runtimeTokens(worker: WorkerView): string[] {
-     const source =
-       Array.isArray(worker.supported_runtimes) && worker.supported_runtimes.length > 0
-         ? worker.supported_runtimes
-         : stringAttr(worker, 'runtime').split(/[,;]/)
+     const source = Array.isArray(worker.supported_runtimes)
+       ? worker.supported_runtimes
+       : stringAttr(worker, 'runtime').split(/[,;]/)
      const tokens = source
        .map((token) => token.trim())
        .filter((token) => Boolean(token) && !(worker.allow_host_sandbox && token === 'host'))

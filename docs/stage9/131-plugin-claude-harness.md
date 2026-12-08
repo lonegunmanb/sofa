@@ -11,7 +11,7 @@
 
 - **严禁触碰的文件**：本分片**严禁修改**根目录 `go.mod`、`internal/`、`scripts/install-local-plugins.go` 或其他插件目录！所有新建文件严格收敛在 `plugins/sofa-harness-claude/` 内（安装器、主仓 `gates.go` 3 行微调与跨包 E2E 统一归属分片 `132`）。
 - **核心能力要求**：
-  1. 严格实现 `hashicorp/go-plugin` 5 步 `AutoMTLS` + 单行裸 DER Base64 证书握手、`PLUGIN_*` / `SOFA_HARNESS_PLUGIN` 即时擦除、Linux 尽力 `prctl(PR_SET_DUMPABLE, 0)` 防同 UID 内存窥探以及插件侧本地凭据/Token 脱敏器；
+  1. 严格实现 `hashicorp/go-plugin` 5 步 `AutoMTLS` + **强制 `RSA-4096`（`rsa.generate_private_key(65537, 4096)`，严禁使用 `ECDSA P-256` / `SECP256R1`）** 单行裸 DER Base64 证书握手、`PLUGIN_*` / `SOFA_HARNESS_PLUGIN` 即时擦除、Linux 尽力 `prctl(PR_SET_DUMPABLE, 0)` 防同 UID 内存窥探以及插件侧本地凭据/Token 脱敏器；
   2. **彻底根除 `apiKeyHelper`/`setting_sources` 冲突与 `Bash` 环境变量泄密**：P1/P2 模式下由插件在内存启动 `127.0.0.1:0` HTTP 反向代理（强制 `follow_redirects=False`、SSE 零缓冲逐块 `flush` 且 `read_timeout=None`），向 `ClaudeAgentOptions.env` 仅传回环地址与占位符 `ANTHROPIC_API_KEY=sofa-loopback`；
   3. 严格执行顶层 `options.auth_mode` 冲突预检与 **`runtime = "host"` 本机登录态独占门禁**（严禁在 `harness.options` 暴露任何 `_test_runtime_mode` 后门），并全局开启 `strict_mcp_config=True`、`CLAUDE_CODE_DISABLE_AUTO_MEMORY="1"` 与 `ENABLE_CLAUDEAI_MCP_SERVERS="false"`；
   4. 严禁使用 `permission_mode="bypassPermissions"`，采用容器 `root` 安全的 `permission_mode="default"` + `can_use_tool` + 链首 `PreToolUse`/`PostToolUse`/`PostToolUseFailure`，同步收敛 `ClaudeAgentOptions.tools` 并在 QC 只读模式封堵 `Agent`/`Task` 子代理逃逸；
@@ -32,7 +32,7 @@ plugins/sofa-harness-claude/
 │   └── sofa_harness_claude/
 │       ├── __init__.py
 │       ├── __main__.py                         # 尽力设 PR_SET_DUMPABLE=0 + AutoMTLS 握手 + grpc.aio Server
-│       ├── handshake.py                        # go-plugin ECDSA P-256 自签证书 + 裸 DER 握手串 + PLUGIN_* 擦除
+│       ├── handshake.py                        # go-plugin RSA-4096 自签证书（严禁 ECDSA P-256）+ 裸 DER 握手串 + PLUGIN_* 擦除
 │       ├── auth.py                             # 构造注入容器判定、auth_mode 顶层预检、环境清洗与三级凭据决策
 │       ├── proxy.py                            # 127.0.0.1:0 内存鉴权反向代理 (follow_redirects=False, 零缓冲 SSE)
 │       ├── scrub.py                            # 插件侧本地凭据字面量 + Bearer/sk-ant-*/sk-* 脱敏器
@@ -111,7 +111,7 @@ plugins/sofa-harness-claude/
 
 ## 4. 必测 TDD Red → Green 用例清单与验收门禁
 
-1. **`tests/test_handshake.py`**：校验 mTLS 双向认证、单行裸 DER Base64 握手串、`PLUGIN_*` 立即从 `os.environ` 擦除。
+1. **`tests/test_handshake.py`**：校验 **RSA-4096** 服务端证书与 mTLS 双向认证（含宿主机 `go-plugin` `P-521` 客户端证书互操作，严禁 `SECP256R1`）、单行裸 DER Base64 握手串、`PLUGIN_*` 立即从 `os.environ` 擦除。
 2. **`tests/test_auth_and_proxy.py`**：
    - 校验 `harness_options={"_test_runtime_mode": "host"}` 无法绕过容器 `401` 门禁；`auth_mode="host"` 在容器、P1、P2（含 `ANTHROPIC_API_KEY`）下均精确报错；
    - 启动真实本地上游 `aiohttp`/`http.server` 桩测试 `proxy.py`：① 上游返回 `302 Location: http://evil.invalid` 时代理原样返回 `302` 绝不跟随泄漏 `Authorization`/`x-api-key`；② 上游分两块间隔发送 SSE chunk 时代理在首块到达毫秒内即零缓冲写出；③ 分别验证 `api_key` (`x-api-key`)、`bearer_token` / `CLAUDE_CODE_OAUTH_TOKEN` (`Authorization: Bearer`) 与自定义 `headers` 准确注入，且传给 `ClaudeAgentOptions.env` 的只有 `sofa-loopback` 占位符。
