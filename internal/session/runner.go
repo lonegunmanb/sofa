@@ -22,14 +22,21 @@ const (
 
 // WorkSessionConfig configures a single Work session execution loop.
 type WorkSessionConfig struct {
-	Opener                runtime.Opener
-	BaseSession           runtime.SessionConfig
-	Prompt                string
-	DiarySummary          string
-	ToolExecutor          *toolruntime.Executor
-	ToolBindings          []toolruntime.ToolBinding
-	MCPResources          []toolruntime.MCPResourceSpec
-	WritablePaths         []string
+	Opener        runtime.Opener
+	BaseSession   runtime.SessionConfig
+	Prompt        string
+	DiarySummary  string
+	ToolExecutor  *toolruntime.Executor
+	ToolBindings  []toolruntime.ToolBinding
+	MCPResources  []toolruntime.MCPResourceSpec
+	WritablePaths []string
+	// HostWorkspaceDir is the host-side Git workspace used by the Windows-only sofa_git_chmod tool.
+	// It is empty for container sessions, which disables the tool.
+	HostWorkspaceDir string
+	// HostOS overrides runtime.GOOS when resolving the sofa_git_chmod host-platform gate in tests.
+	HostOS func() string
+	// GitExecutableMode records executable bits in the host Git index. Nil disables sofa_git_chmod.
+	GitExecutableMode     GitExecutableModeSetter
 	CheckpointEveryRounds int
 	CheckpointToolCalls   int
 	CheckpointInterval    time.Duration
@@ -236,6 +243,10 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		HasCustomTerminate:      hasTerminate,
 		AgentEscalatedFallbacks: collectAgentEscalatedFallbacks(cfg.Fallbacks),
 		WritablePaths:           cfg.WritablePaths,
+		HostWorkspaceDir:        cfg.HostWorkspaceDir,
+		SessionRole:             cfg.SessionRole,
+		HostOS:                  cfg.HostOS,
+		GitExecutableMode:       cfg.GitExecutableMode,
 	})
 
 	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)

@@ -1749,6 +1749,13 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 	if verdictDir == "" {
 		verdictDir = p.WorkspaceDir
 	}
+	// The Windows executable-mode tool only makes sense when the Git repository lives on the host.
+	// Container sessions expose a container-relative WorkingDirectory that must never be staged by
+	// the host git binary.
+	hostGitWorkspaceDir := ""
+	if p.HostMode {
+		hostGitWorkspaceDir = verdictDir
+	}
 
 	var toolExec *toolruntime.Executor
 	if len(p.ToolBindings) > 0 {
@@ -1784,6 +1791,8 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		ToolBindings:               p.ToolBindings,
 		MCPResources:               p.MCPResources,
 		WritablePaths:              p.Req.Worker.WritablePaths,
+		HostWorkspaceDir:           hostGitWorkspaceDir,
+		GitExecutableMode:          gitExecutableModeSetterFor(r.deps.GitAdapter),
 		CheckpointEveryRounds:      p.Req.Worker.CheckpointRounds,
 		CheckpointToolCalls:        checkpointToolCallsOrDefault(p.Req.Worker.CheckpointToolCalls),
 		CheckpointInterval:         checkpointIntervalOrDefault(p.Req.Worker.CheckpointInterval),

@@ -77,7 +77,7 @@ flowchart TB
   2. **本地插件目录发现（同时省略 `source` 与 `version`，用于开发调试或离线环境）**：按 `--plugin-dir` > `SOFA_PLUGIN_DIR` > `./.sofa/plugins` > `~/.sofa/plugins` 查找面向目标容器架构的本地插件 `sofa-harness-{name}`。
 
 ### 4.3 Session 级强类型工具与宿主机四道门禁（100% 收敛在 Go `sofa-worker`）
-- `sofa` 提供的会话协议工具（`sofa_checkpoint`、`sofa_request_decision`、`sofa_pause_for_human`、Artifact 读取工具、QC 问题账本与裁决工具）以及 `go_tool` 的真实 Handler **全部运行在宿主机 `sofa-worker` 进程内**，仅向容器内 `AgentHarness` 下发工具名与 JSON Schema，**仅能由 LLM 对话轮次在激活的 `RunTurn` 流上发起调用，容器内任何子进程或 `bash` 脚本均无入口调用**。
+- `sofa` 提供的会话协议工具（`sofa_checkpoint`、`sofa_request_decision`、`sofa_pause_for_human`、Artifact 读取工具、QC 问题账本与裁决工具，以及仅在 Windows 宿主机 Work Session 挂载、用于在不暴露 `.git` 的前提下录制 Git 可执行位 `100755`/`100644` 的 `sofa_git_chmod`）以及 `go_tool` 的真实 Handler **全部运行在宿主机 `sofa-worker` 进程内**，仅向容器内 `AgentHarness` 下发工具名与 JSON Schema，**仅能由 LLM 对话轮次在激活的 `RunTurn` 流上发起调用，容器内任何子进程或 `bash` 脚本均无入口调用**。
 - 宿主机 `sofa-worker` 在处理 `PreToolUseCheck`（拦截内置/MCP 工具）与 `InvokeHostTool`（拦截协议/自定义工具）时统一实施四条硬约束：
   1. **每次工具调用前查插话**：每次工具执行前及发送新消息前核对 `NodeActor` 是否有新人工日记插话，有则优先注入上下文；若带“回答后等待确认”标记，锁定业务修改工具，要求 Agent 回答后调用 `sofa_pause_for_human` 进入 `WAITING_HUMAN`。
   2. **每满 N 轮强制检查点（`checkpointPending`）**：连续完成 `checkpoint_every_rounds` 轮工具调用后锁死其他工具，拒绝一切非检查点调用直至 `sofa_checkpoint` 提交结构化日记并完成远端检查点落盘。
