@@ -55,9 +55,52 @@ func SchedulerDemandFor(cfg SandboxConfig) SchedulerDemand {
 		demand.MemoryBytes += resolved
 	}
 
-	demand.Constraints = MapConstraints(cfg.Constraints)
+	demand.Constraints = mergeConstraints(implicitSystemConstraints(cfg), MapConstraints(cfg.Constraints))
 	demand.Affinities = MapAffinities(cfg.Affinities)
 	return demand
+}
+
+// implicitSystemConstraints injects the runtime placement predicate a container sandbox cannot
+// express in HCL. podman is intentionally absent: it stays the default of legacy stub tests whose
+// node attribute tables carry no "runtime" entry at all. cpu.nested_virt is NEVER injected, because
+// the two parallel L1 Kata MicroVMs and the gVisor Sentries run directly on the hypervisor.
+func implicitSystemConstraints(cfg SandboxConfig) []wontonsched.Constraint {
+	rt := strings.TrimSpace(cfg.Runtime)
+	switch rt {
+	case DockerRuntime, NerdctlRuntime, KataRuntime, GVisorRuntime:
+		return []wontonsched.Constraint{{
+			LTarget: AttrRuntime,
+			Operand: "set_contains",
+			RTarget: rt,
+		}}
+	default:
+		return nil
+	}
+}
+
+// mergeConstraints concatenates the implicit predicates with the user predicates in order,
+// dropping only exact duplicates so an explicit runtime predicate is not applied twice.
+func mergeConstraints(system, user []wontonsched.Constraint) []wontonsched.Constraint {
+	if len(system) == 0 && len(user) == 0 {
+		return nil
+	}
+	out := make([]wontonsched.Constraint, 0, len(system)+len(user))
+	seen := make(map[wontonsched.Constraint]struct{}, len(system)+len(user))
+	for _, c := range system {
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	for _, c := range user {
+		if _, dup := seen[c]; dup {
+			continue
+		}
+		seen[c] = struct{}{}
+		out = append(out, c)
+	}
+	return out
 }
 
 // MapRequestedDevices converts device specs onto wontonsched request descriptors.

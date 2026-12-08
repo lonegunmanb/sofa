@@ -446,7 +446,7 @@ func TestSandboxBlockContainerNestingRejections(t *testing.T) {
 
   container_nesting {}
 }`,
-			want: `sandbox container_nesting is only supported with runtime podman, docker, or nerdctl (got "kirk")`,
+			want: `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got "kirk")`,
 		},
 		{
 			name: "outer host runtime",
@@ -455,7 +455,7 @@ func TestSandboxBlockContainerNestingRejections(t *testing.T) {
 
   container_nesting {}
 }`,
-			want: `sandbox container_nesting is only supported with runtime podman, docker, or nerdctl (got "host")`,
+			want: `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got "host")`,
 		},
 		{
 			name: "inner nerdctl runtime",
@@ -707,12 +707,12 @@ func TestSandboxConfigValidateContainerNesting(t *testing.T) {
 				c.Network = "host"
 				c.Image = ""
 			},
-			want: `sandbox container_nesting is only supported with runtime podman, docker, or nerdctl (got "host")`,
+			want: `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got "host")`,
 		},
 		{
 			name:   "outer kirk runtime",
 			mutate: func(c *SandboxConfig) { c.Runtime = "kirk" },
-			want:   `sandbox container_nesting is only supported with runtime podman, docker, or nerdctl (got "kirk")`,
+			want:   `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got "kirk")`,
 		},
 		{
 			name:   "inner nerdctl runtime",
@@ -1421,4 +1421,144 @@ func TestCloneSandboxConfigDeepCopiesScheduling(t *testing.T) {
 	require.Equal(t, "nvidia/gpu", original.Resources.Devices[0].Name)
 	require.Equal(t, "40g", original.Resources.Devices[0].Constraints[0].Value)
 	require.Equal(t, "H100", original.Resources.Devices[0].Affinities[0].Value)
+}
+
+// TestSandboxKataAndGVisorValidation pins blueprint 135: isolated-kernel runtimes
+// (katacontainer / gvisor) are first-class container sandboxes, but the Plan phase
+// locks their network and nested-engine contract so Apply can never start a
+// sandbox that has no loopback path for harness plugins.
+func TestSandboxKataAndGVisorValidation(t *testing.T) {
+	isolatedRuntimes := []string{KataRuntime, GVisorRuntime}
+
+	t.Run("isolated kernel runtime decodes with default bridge network", func(t *testing.T) {
+		for _, runtimeName := range isolatedRuntimes {
+			block, err := decodeSandboxBlock(t, fmt.Sprintf(`sandbox "iso_env" {
+  runtime = %q
+  image   = "alpine:latest"
+}`, runtimeName))
+			require.NoError(t, err, runtimeName)
+
+			cfg := block.SandboxConfig()
+			require.Equal(t, runtimeName, cfg.Runtime)
+			require.Equal(t, "bridge", cfg.Network, "isolated kernels default to bridge")
+			require.True(t, IsIsolatedKernelRuntime(runtimeName))
+		}
+		require.True(t, IsIsolatedKernelRuntime("  KataContainer  "))
+		for _, runtimeName := range []string{"podman", "docker", "nerdctl", "host", "kirk", ""} {
+			require.False(t, IsIsolatedKernelRuntime(runtimeName), runtimeName)
+		}
+	})
+
+	t.Run("isolated kernel network is pinned to bridge at plan time", func(t *testing.T) {
+		for _, runtimeName := range isolatedRuntimes {
+			block, err := decodeSandboxBlock(t, fmt.Sprintf(`sandbox "iso_env" {
+  runtime = %q
+  image   = "alpine:latest"
+  network = "bridge"
+}`, runtimeName))
+			require.NoError(t, err, runtimeName)
+			require.Equal(t, "bridge", block.SandboxConfig().Network)
+
+			for _, network := range []string{"host", "none"} {
+				_, err := decodeSandboxBlock(t, fmt.Sprintf(`sandbox "iso_env" {
+  runtime = %q
+  image   = "alpine:latest"
+  network = %q
+}`, runtimeName, network))
+				require.Error(t, err)
+				require.EqualError(t, err, fmt.Sprintf(
+					`sandbox with runtime %q only supports network = "bridge" (got %q): isolated-kernel runtimes require loopback port forwarding for harness plugins`,
+					runtimeName, network))
+			}
+		}
+	})
+
+	t.Run("isolated kernel accepts cdi device requests while kirk stays rejected", func(t *testing.T) {
+		for _, runtimeName := range isolatedRuntimes {
+			_, err := decodeSandboxBlock(t, fmt.Sprintf(`sandbox "iso_env" {
+  runtime = %q
+  image   = "alpine:latest"
+
+  resources {
+    device "nvidia/gpu" {
+      count = 1
+    }
+  }
+}`, runtimeName))
+			require.NoError(t, err, runtimeName)
+		}
+
+		_, err := decodeSandboxBlock(t, `sandbox "kirk_env" {
+  runtime = "kirk"
+  image   = "alpine:latest"
+
+  resources {
+    device "nvidia/gpu" {
+      count = 1
+    }
+  }
+}`)
+		require.ErrorContains(t, err, `sandbox runtime "kirk" does not support resources.device blocks`)
+	})
+
+	t.Run("isolated kernel nesting defaults to the docker dind sidecar", func(t *testing.T) {
+		for _, runtimeName := range isolatedRuntimes {
+			block, err := decodeSandboxBlock(t, fmt.Sprintf(`sandbox "iso_env" {
+  runtime = %q
+  image   = "alpine:latest"
+
+  container_nesting {}
+}`, runtimeName))
+			require.NoError(t, err, runtimeName)
+
+			nesting := block.SandboxConfig().ContainerNesting
+			require.NotNil(t, nesting)
+			require.Equal(t, DockerRuntime, nesting.Runtime)
+			require.Equal(t, DefaultNestedIsolatedDockerImg, nesting.Image)
+			require.Equal(t, "docker:27-dind", nesting.Image)
+		}
+	})
+
+	t.Run("isolated kernel nesting rejects a non docker nested engine", func(t *testing.T) {
+		for _, runtimeName := range isolatedRuntimes {
+			_, err := decodeSandboxBlock(t, fmt.Sprintf(`sandbox "iso_env" {
+  runtime = %q
+  image   = "alpine:latest"
+
+  container_nesting {
+    runtime = "podman"
+  }
+}`, runtimeName))
+			require.Error(t, err)
+			require.EqualError(t, err, fmt.Sprintf(
+				`sandbox with runtime %q only supports container_nesting runtime "docker" (got "podman")`, runtimeName))
+		}
+	})
+
+	t.Run("cpu nested virt is an allowlisted scheduling attribute", func(t *testing.T) {
+		block, err := decodeSandboxBlock(t, `sandbox "iso_env" {
+  runtime = "katacontainer"
+  image   = "alpine:latest"
+
+  constraint {
+    attribute = "cpu.nested_virt"
+    value     = "true"
+  }
+
+  affinity {
+    attribute = "cpu.nested_virt"
+    value     = "true"
+    weight    = 50
+  }
+}`)
+		require.NoError(t, err)
+
+		cfg := block.SandboxConfig()
+		require.Len(t, cfg.Constraints, 1)
+		require.Equal(t, AttrCPUNestedVirt, cfg.Constraints[0].Attribute)
+		require.Equal(t, "true", cfg.Constraints[0].Value)
+		require.Len(t, cfg.Affinities, 1)
+		require.Equal(t, AttrCPUNestedVirt, cfg.Affinities[0].Attribute)
+		require.Equal(t, 50, cfg.Affinities[0].Weight)
+	})
 }

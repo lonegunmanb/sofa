@@ -136,3 +136,118 @@ func TestDefaultSchedulerDemand(t *testing.T) {
 	assert.Empty(t, demand.Constraints)
 	assert.Empty(t, demand.Affinities)
 }
+
+// TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints pins blueprint
+// 135: a container runtime is an implicit hard constraint, while L2 KVM support stays
+// an explicit, user-declared `cpu.nested_virt` predicate.
+func TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints(t *testing.T) {
+	t.Parallel()
+
+	t.Run("podman keeps the legacy empty demand", func(t *testing.T) {
+		t.Parallel()
+		demand := spec.SchedulerDemandFor(spec.SandboxConfig{
+			Runtime:          "podman",
+			ContainerNesting: &spec.ContainerNestingSpec{Runtime: "podman"},
+		})
+		assert.Empty(t, demand.Constraints,
+			"podman must not gain an implicit constraint: stub tests carry no runtime attribute")
+	})
+
+	t.Run("container runtimes inject exactly one runtime constraint", func(t *testing.T) {
+		t.Parallel()
+		cases := []struct {
+			name string
+			cfg  spec.SandboxConfig
+		}{
+			{name: "docker", cfg: spec.SandboxConfig{Runtime: "docker"}},
+			{name: "nerdctl", cfg: spec.SandboxConfig{Runtime: "nerdctl"}},
+			{name: "katacontainer", cfg: spec.SandboxConfig{Runtime: "katacontainer"}},
+			{
+				name: "katacontainer with nesting",
+				cfg: spec.SandboxConfig{
+					Runtime:          "katacontainer",
+					ContainerNesting: &spec.ContainerNestingSpec{Runtime: "docker"},
+				},
+			},
+			{
+				name: "gvisor with nesting",
+				cfg: spec.SandboxConfig{
+					Runtime:          "gvisor",
+					ContainerNesting: &spec.ContainerNestingSpec{Runtime: "docker"},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Parallel()
+				demand := spec.SchedulerDemandFor(tc.cfg)
+				require.Equal(t, []wontonsched.Constraint{{
+					LTarget: "runtime",
+					Operand: "set_contains",
+					RTarget: tc.cfg.Runtime,
+				}}, demand.Constraints, "isolated kernels must never auto-lock cpu.nested_virt")
+			})
+		}
+	})
+
+	t.Run("explicit cpu nested virt merges after the implicit runtime constraint", func(t *testing.T) {
+		t.Parallel()
+		demand := spec.SchedulerDemandFor(spec.SandboxConfig{
+			Runtime: "katacontainer",
+			Constraints: []spec.ConstraintSpec{{
+				Attribute: "cpu.nested_virt",
+				Operator:  "=",
+				Value:     "true",
+			}},
+		})
+		require.Equal(t, []wontonsched.Constraint{
+			{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"},
+			{LTarget: "cpu.nested_virt", Operand: "=", RTarget: "true"},
+		}, demand.Constraints)
+
+		runtimeConstraint := demand.Constraints[0]
+		nestedVirtConstraint := demand.Constraints[1]
+		assert.True(t, runtimeConstraint.Evaluate(map[string]string{
+			"runtime":         "katacontainer,nerdctl",
+			"cpu.nested_virt": "false",
+		}))
+		assert.False(t, nestedVirtConstraint.Evaluate(map[string]string{
+			"runtime":         "katacontainer,nerdctl",
+			"cpu.nested_virt": "false",
+		}), "a worker without L2 KVM must be rejected")
+		assert.True(t, nestedVirtConstraint.Evaluate(map[string]string{
+			"runtime":         "katacontainer,nerdctl",
+			"cpu.nested_virt": "true",
+		}), "a worker with L2 KVM must be accepted")
+	})
+
+	t.Run("an explicit duplicate runtime constraint is deduplicated", func(t *testing.T) {
+		t.Parallel()
+		demand := spec.SchedulerDemandFor(spec.SandboxConfig{
+			Runtime: "katacontainer",
+			Constraints: []spec.ConstraintSpec{{
+				Attribute: "runtime",
+				Operator:  "set_contains",
+				Value:     "katacontainer",
+			}},
+		})
+		require.Equal(t, []wontonsched.Constraint{{
+			LTarget: "runtime",
+			Operand: "set_contains",
+			RTarget: "katacontainer",
+		}}, demand.Constraints)
+
+		// A different runtime predicate is not a duplicate and keeps its user order.
+		demand = spec.SchedulerDemandFor(spec.SandboxConfig{
+			Runtime: "gvisor",
+			Constraints: []spec.ConstraintSpec{{
+				Attribute: "runtime",
+				Operator:  "is_set",
+			}},
+		})
+		require.Equal(t, []wontonsched.Constraint{
+			{LTarget: "runtime", Operand: "set_contains", RTarget: "gvisor"},
+			{LTarget: "runtime", Operand: "is_set", RTarget: ""},
+		}, demand.Constraints)
+	})
+}
