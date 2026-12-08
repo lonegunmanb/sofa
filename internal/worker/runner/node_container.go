@@ -99,10 +99,16 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		}
 	}
 
+	// An isolated kernel (Kata MicroVM, gVisor Sentry) cannot forward a host AF_UNIX connect()
+	// across its kernel boundary, so it publishes the loopback plugin port even on Linux.
+	publishPluginPort := sandboxruntime.RequiresTCPPluginTransport(p.HostOS, p.Sandbox.Runtime)
 	pluginSocketDir := ""
-	publishPluginPort := p.HostOS != "linux"
-	if p.HostOS == "linux" {
+	if !publishPluginPort {
 		pluginSocketDir = p.PluginSocketDir
+	}
+	backend, backendErr := sandboxruntime.ResolveContainerBackend(p.Sandbox.Runtime, "")
+	if backendErr != nil {
+		return nil, backendErr
 	}
 
 	spec := sandboxruntime.NodeContainerSpec{
@@ -139,19 +145,23 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		}
 		return nil, fmt.Errorf("worker runner: start shared node container: %w", err)
 	}
-	dialSocketDir := pluginSocketDir
-	if p.HostOS == "linux" {
-		dialSocketDir = p.PluginSocketDialDir
-		if strings.TrimSpace(dialSocketDir) == "" {
-			dialSocketDir = pluginSocketDir
+	dialSocketDir := ""
+	if !publishPluginPort {
+		dialSocketDir = pluginSocketDir
+		if p.HostOS == "linux" {
+			dialSocketDir = p.PluginSocketDialDir
+			if strings.TrimSpace(dialSocketDir) == "" {
+				dialSocketDir = pluginSocketDir
+			}
 		}
 	}
 	return &NodeContainerTarget{
 		ContainerName:   handle.ContainerName,
 		HostOS:          p.HostOS,
-		RuntimeBin:      p.Sandbox.Runtime,
+		RuntimeBin:      backend.CLIBin,
 		PluginSocketDir: dialSocketDir,
 		HostPluginPort:  handle.HostPluginPort,
+		UseTCPPlugin:    publishPluginPort,
 	}, nil
 }
 

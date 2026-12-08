@@ -265,7 +265,7 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&stateDir, "state-dir", "", "persistent state directory (defaults to ~/.sofa/dev-state in --dev mode)")
 	cmd.Flags().IntVar(&maxConcurrency, "max-concurrency", 2, "maximum concurrent node tasks for co-located --dev worker")
 	cmd.Flags().StringVar(&pluginDir, "plugin-dir", "", "local harness plugin discovery directory")
-	cmd.Flags().StringVar(&runtimeBin, "runtime-bin", "podman", "container runtime CLI binary (podman, docker, nerdctl)")
+	cmd.Flags().StringVar(&runtimeBin, "runtime-bin", "", "explicit container runtime CLI binary override (defaults to dynamic dispatch per sandbox.runtime)")
 	cmd.Flags().StringVar(&memoryReserve, "memory-reserve", "", "memory reserved for the host; auto: min(1GiB, 10% of total RAM)")
 	cmd.Flags().StringVar(&cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host (decimal, e.g. 0.5)")
 	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "node label key=value (repeatable)")
@@ -434,9 +434,6 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		maxConc = registry.DefaultDevMaxConcurrency
 	}
 	runtimeBin := strings.TrimSpace(cfg.RuntimeBin)
-	if runtimeBin == "" {
-		runtimeBin = "podman"
-	}
 
 	containerEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: runtimeBin})
 	eng := devSandboxEngine(containerEng)
@@ -725,9 +722,6 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	}
 
 	runtimeBin := strings.TrimSpace(cfg.RuntimeBin)
-	if runtimeBin == "" {
-		runtimeBin = "podman"
-	}
 	eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: runtimeBin})
 	platform := detectTargetPlatformBestEffort(ctx, eng)
 

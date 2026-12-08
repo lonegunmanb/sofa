@@ -12,6 +12,7 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	goruntime "runtime"
@@ -749,10 +750,19 @@ func TestExecContainerOpenerWindowsTCP(t *testing.T) {
 	assert.Equal(t, "tcp", revNet)
 	assert.Equal(t, "127.0.0.1:19500", revAddr)
 
+	// The real harness handshake advertises 0.0.0.0:19500 (pkg/harnessplugin) or [::1]:19500,
+	// so the wildcard and IPv6 loopback forms must translate to the published host port.
+	for _, wildcardAddr := range []string{"0.0.0.0:19500", "[::1]:19500", "[::]:19500", ":19500"} {
+		gotNet, gotAddr, gotErr := translator.PluginToHost("tcp", wildcardAddr)
+		require.NoError(t, gotErr, wildcardAddr)
+		assert.Equal(t, "tcp", gotNet, wildcardAddr)
+		assert.Equal(t, "127.0.0.1:49152", gotAddr, wildcardAddr)
+	}
+
 	// Anything outside the single published loopback port is preserved unchanged.
 	for _, addr := range []struct{ net, addr string }{
 		{"tcp", "127.0.0.1:19501"},
-		{"tcp", "0.0.0.0:19500"},
+		{"tcp", "0.0.0.0:19501"},
 		{"tcp", "malformed"},
 		{"unix", sandboxruntime.ContainerPluginDir + "/plugin987"},
 	} {
@@ -783,6 +793,216 @@ func TestExecContainerOpenerWindowsTCP(t *testing.T) {
 	_, macRevAddr, err := macTranslator.HostToPlugin("tcp", "127.0.0.1:49152")
 	require.NoError(t, err)
 	assert.Equal(t, "127.0.0.1:19500", macRevAddr)
+}
+
+func TestExecContainerRunnerLinuxIsolatedKernelUsesTCP(t *testing.T) {
+	t.Parallel()
+
+	spec := runtime.ExecRunnerSpec{
+		RuntimeBin:     "nerdctl",
+		HostOS:         "linux",
+		UseTCPPlugin:   true,
+		ContainerName:  "c1",
+		Entrypoint:     "/.sofa/harness/work/p",
+		HostPluginPort: 54321,
+	}
+	cfg := runtime.ExecClientConfig(spec, runtime.OpenerOptions{})
+	require.NotNil(t, cfg.RunnerFunc)
+	assert.True(t, cfg.AutoMTLS)
+
+	cmd := exec.Command("ignored")
+	cmd.Env = []string{
+		"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
+		"PLUGIN_UNIX_SOCKET_DIR=" + t.TempDir(),
+		"PLUGIN_CLIENT_CERT=cert-pem",
+		"HOST_SECRET=must-be-dropped",
+	}
+	r, err := cfg.RunnerFunc(nil, cmd, "")
+	require.NoError(t, err)
+
+	execRunner, ok := r.(*runtime.ExecContainerRunner)
+	require.True(t, ok)
+	args := execRunner.Args()
+	assert.Equal(t, "nerdctl", args[0])
+	assert.Equal(t, []string{"exec", "-i"}, args[1:3])
+	assert.Equal(t, spec.ContainerName, args[len(args)-2])
+	assert.Equal(t, spec.Entrypoint, args[len(args)-1])
+
+	joined := strings.Join(args, "\x00")
+	assert.NotContains(t, joined, "PLUGIN_UNIX_SOCKET_DIR")
+	assert.NotContains(t, joined, "HOST_SECRET")
+	assert.Contains(t, joined, "-e\x00PLUGIN_MIN_PORT=19500")
+	assert.Contains(t, joined, "-e\x00PLUGIN_MAX_PORT=19500")
+	assert.Contains(t, joined, "-e\x00PLUGIN_CLIENT_CERT=cert-pem")
+
+	// An isolated kernel on Linux cannot forward host AF_UNIX, so go-plugin must dial the
+	// published loopback port even though the harness handshake advertises a wildcard address.
+	translator, ok := r.(runner.AddrTranslator)
+	require.True(t, ok)
+	for _, pluginAddr := range []string{"0.0.0.0:19500", "127.0.0.1:19500", "[::1]:19500"} {
+		gotNet, gotAddr, gotErr := translator.PluginToHost("tcp", pluginAddr)
+		require.NoError(t, gotErr, pluginAddr)
+		assert.Equal(t, "tcp", gotNet, pluginAddr)
+		assert.Equal(t, "127.0.0.1:54321", gotAddr, pluginAddr)
+	}
+
+	// A unix handshake is never translated in TCP mode.
+	gotNet, gotAddr, gotErr := translator.PluginToHost("unix", sandboxruntime.ContainerPluginDir+"/plugin1")
+	require.NoError(t, gotErr)
+	assert.Equal(t, "unix", gotNet)
+	assert.Equal(t, sandboxruntime.ContainerPluginDir+"/plugin1", gotAddr)
+
+	revNet, revAddr, err := translator.HostToPlugin("tcp", "127.0.0.1:54321")
+	require.NoError(t, err)
+	assert.Equal(t, "tcp", revNet)
+	assert.Equal(t, "127.0.0.1:19500", revAddr)
+}
+
+func TestContainerRunnerResolvesNerdctlForKataOnLinux(t *testing.T) {
+	t.Parallel()
+
+	ws := t.TempDir()
+	layout := sandboxruntime.SessionMountLayout{
+		Sandbox: sandboxspec.SandboxConfig{
+			Runtime: "katacontainer",
+			Image:   "alpine:latest",
+			Network: "bridge",
+		},
+		HostOS:           "linux",
+		Entrypoint:       "/.sofa/harness/sofa-harness-loopback",
+		HostWorkspaceDir: ws,
+		HarnessDir:       t.TempDir(),
+	}
+
+	runnerFn := runtime.NewContainerRunnerFunc(layout, "")
+	r, err := runnerFn(nil, exec.Command("ignored"), t.TempDir())
+	require.NoError(t, err)
+
+	containerRunner, ok := r.(*runtime.ContainerRunner)
+	require.True(t, ok)
+	args := containerRunner.Args()
+	require.GreaterOrEqual(t, len(args), 2)
+	assert.Equal(t, "nerdctl", args[0], "katacontainer must dispatch to nerdctl, never to a katacontainer binary")
+	assert.Equal(t, "run", args[1])
+
+	joined := strings.Join(args, "\x00")
+	assert.Contains(t, joined, "--runtime\x00io.containerd.kata.v2")
+	// Isolated kernels lack host AF_UNIX forwarding, so the plugin port is published.
+	assert.Contains(t, joined, "-p\x00127.0.0.1::19500")
+	assert.NotContains(t, joined, "/.sofa/plugin")
+}
+
+// fakeRuntimeCLI writes a stand-in container CLI that records every argv it receives and answers
+// `port` with the supplied mapping, so the launcher wiring is observable without a real runtime.
+func fakeRuntimeCLI(t *testing.T, portOutput string) (string, func() [][]string) {
+	t.Helper()
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "argv.log")
+	binPath := filepath.Join(dir, "fake-runtime")
+	script := "#!/bin/sh\n" +
+		"{\n" +
+		"  sep=''\n" +
+		"  for arg in \"$@\"; do printf '%s%s' \"$sep\" \"$arg\"; sep='|'; done\n" +
+		"  printf '\\n'\n" +
+		"} >> " + logPath + "\n" +
+		"if [ \"$1\" = port ]; then printf '%s\\n' \"" + portOutput + "\"; fi\n"
+	require.NoError(t, os.WriteFile(binPath, []byte(script), 0o755))
+
+	calls := func() [][]string {
+		raw, err := os.ReadFile(logPath)
+		require.NoError(t, err)
+		var out [][]string
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if line == "" {
+				continue
+			}
+			out = append(out, strings.Split(line, "|"))
+		}
+		return out
+	}
+	return binPath, calls
+}
+
+func TestContainerRunnerKillSkipsRmTimeoutFlagOffPodman(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("the fixture is a POSIX shell script standing in for the container CLI")
+	}
+	t.Parallel()
+
+	cases := []struct {
+		sandboxRuntime string
+		wantBin        string
+		wantRm         []string
+	}{
+		{"podman", "podman", []string{"rm", "-f", "-t", "2"}},
+		{"docker", "docker", []string{"rm", "-f"}},
+		{"nerdctl", "nerdctl", []string{"rm", "-f"}},
+		{"katacontainer", "nerdctl", []string{"rm", "-f"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.sandboxRuntime, func(t *testing.T) {
+			t.Parallel()
+
+			fakeBin, calls := fakeRuntimeCLI(t, "19500/tcp -> 127.0.0.1:49152")
+			layout := sandboxruntime.SessionMountLayout{
+				Sandbox: sandboxspec.SandboxConfig{
+					Runtime: tc.sandboxRuntime,
+					Image:   "alpine:latest",
+					Network: "bridge",
+				},
+				HostOS:           "linux",
+				Entrypoint:       "/.sofa/harness/sofa-harness-loopback",
+				HostWorkspaceDir: t.TempDir(),
+				HarnessDir:       t.TempDir(),
+			}
+			runner, err := runtime.NewContainerRunnerFunc(layout, fakeBin)(nil, exec.Command("ignored"), t.TempDir())
+			require.NoError(t, err)
+			containerRunner, ok := runner.(*runtime.ContainerRunner)
+			require.True(t, ok)
+			require.NoError(t, containerRunner.Kill(context.Background()))
+
+			recorded := calls()
+			require.Len(t, recorded, 1)
+			assert.Equal(t, append(append([]string{}, tc.wantRm...), containerRunner.ID()), recorded[0],
+				"%s must not be handed a podman-only rm flag", tc.wantBin)
+		})
+	}
+}
+
+func TestContainerRunnerPluginToHostParsesArrowPortMapping(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("the fixture is a POSIX shell script standing in for the container CLI")
+	}
+	t.Parallel()
+
+	fakeBin, calls := fakeRuntimeCLI(t, "19500/tcp -> 127.0.0.1:49152")
+	layout := sandboxruntime.SessionMountLayout{
+		// An isolated kernel on Linux still reaches the plugin through the published port.
+		Sandbox: sandboxspec.SandboxConfig{
+			Runtime: "gvisor",
+			Image:   "alpine:latest",
+			Network: "bridge",
+		},
+		HostOS:           "linux",
+		Entrypoint:       "/.sofa/harness/sofa-harness-loopback",
+		HostWorkspaceDir: t.TempDir(),
+		HarnessDir:       t.TempDir(),
+	}
+	runner, err := runtime.NewContainerRunnerFunc(layout, fakeBin)(nil, exec.Command("ignored"), t.TempDir())
+	require.NoError(t, err)
+	containerRunner, ok := runner.(*runtime.ContainerRunner)
+	require.True(t, ok)
+
+	netType, addr, err := containerRunner.PluginToHost("tcp", "0.0.0.0:19500")
+	require.NoError(t, err)
+	assert.Equal(t, "tcp", netType)
+	assert.Equal(t, "127.0.0.1:49152", addr,
+		"a nerdctl `19500/tcp -> host:port` arrow mapping must resolve to the published loopback port")
+
+	recorded := calls()
+	require.Len(t, recorded, 1)
+	assert.Equal(t, []string{"port", containerRunner.ID(), "19500"}, recorded[0])
 }
 
 func TestExecContainerOpenerValidation(t *testing.T) {

@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	goruntime "runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,7 +32,13 @@ type ContainerRunner struct {
 	hostOS        string
 	hostTmpDir    string
 	runArgs       []string
-	logger        hclog.Logger
+	// execArgs is the `<runtime> exec -i ...` argv used instead of runArgs when the backend cannot
+	// keep a foreground run's stdio (gVisor). detachedBeforeExec marks that two-phase mode.
+	execArgs           []string
+	detachedBeforeExec bool
+	useTCP             bool
+	supportsRmTimeout  bool
+	logger             hclog.Logger
 
 	cmd        *exec.Cmd
 	stdout     io.ReadCloser
@@ -62,18 +69,24 @@ func newContainerRunner(
 	baseLayout sandboxruntime.SessionMountLayout,
 	runtimeBin string,
 ) (*ContainerRunner, error) {
-	bin := strings.TrimSpace(runtimeBin)
-	if bin == "" {
-		bin = strings.TrimSpace(baseLayout.Sandbox.Runtime)
-	}
-	if bin == "" {
-		bin = "podman"
-	}
-
 	hostOS := strings.TrimSpace(baseLayout.HostOS)
 	if hostOS == "" {
 		hostOS = goruntime.GOOS
 	}
+
+	// A caller that forwards sandbox.runtime verbatim must not turn the virtual runtime name
+	// ("katacontainer"/"gvisor") into a container CLI binary.
+	override := strings.TrimSpace(runtimeBin)
+	if strings.EqualFold(override, strings.TrimSpace(baseLayout.Sandbox.Runtime)) {
+		override = ""
+	}
+	backend, err := sandboxruntime.ResolveContainerBackend(baseLayout.Sandbox.Runtime, override)
+	if err != nil {
+		return nil, err
+	}
+	// An isolated kernel cannot forward a host AF_UNIX connect() across its own kernel boundary,
+	// so the plugin channel switches to the published loopback port even on Linux.
+	useTCP := sandboxruntime.RequiresTCPPluginTransport(hostOS, baseLayout.Sandbox.Runtime)
 
 	layout := baseLayout
 	layout.HostOS = hostOS
@@ -87,10 +100,10 @@ func newContainerRunner(
 	if cmd != nil {
 		srcEnv = cmd.Env
 	}
-	handshakeEnv := buildContainerHandshakeEnv(srcEnv, hostOS)
+	handshakeEnv := buildContainerHandshakeEnv(srcEnv, useTCP)
 	layout.HandshakeEnv = handshakeEnv
 
-	if hostOS == "linux" {
+	if !useTCP {
 		layout.PluginSocketDir = tmpDir
 		layout.PublishPluginPort = false
 	} else {
@@ -98,23 +111,73 @@ func newContainerRunner(
 		layout.PublishPluginPort = true
 	}
 
-	runArgs, err := sandboxruntime.BuildRunArgs(layout)
-	if err != nil {
-		return nil, err
+	detachedBeforeExec := backend.RequiresDetachedExec
+	var runArgs, execArgs []string
+	if detachedBeforeExec {
+		// gVisor loses the plugin handshake line when the runtime client owns the foreground
+		// stdio, so a detached keeper owns the container and the plugin runs through `exec -i`.
+		bgLayout := layout
+		bgLayout.Detached = true
+		bgLayout.SharedNodeContainer = true
+		bgLayout.HandshakeEnv = nil
+		bgLayout.Entrypoint = "/bin/sh"
+		bgLayout.Args = []string{"-c", sandboxruntime.NodeContainerBlockingScript}
+		runArgs, err = sandboxruntime.BuildRunArgs(bgLayout)
+		if err != nil {
+			return nil, err
+		}
+		execArgs, err = buildDetachedExecArgs(layout, handshakeEnv)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		runArgs, err = sandboxruntime.BuildRunArgs(layout)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	return &ContainerRunner{
-		runtimeBin:    bin,
-		containerName: layout.ContainerName,
-		hostOS:        hostOS,
-		hostTmpDir:    tmpDir,
-		runArgs:       runArgs,
-		logger:        logger,
-		waitDone:      make(chan struct{}),
+		runtimeBin:         backend.CLIBin,
+		containerName:      layout.ContainerName,
+		hostOS:             hostOS,
+		hostTmpDir:         tmpDir,
+		runArgs:            runArgs,
+		execArgs:           execArgs,
+		detachedBeforeExec: detachedBeforeExec,
+		useTCP:             useTCP,
+		supportsRmTimeout:  backend.SupportsRmTimeout,
+		logger:             logger,
+		waitDone:           make(chan struct{}),
 	}, nil
 }
 
-func buildContainerHandshakeEnv(cmdEnv []string, hostOS string) []string {
+// buildDetachedExecArgs renders the `<runtime> exec -i` argv for a detached keeper container. The
+// go-plugin handshake variables and the layout Env entries are sorted so the argv is deterministic.
+func buildDetachedExecArgs(layout sandboxruntime.SessionMountLayout, handshakeEnv []string) ([]string, error) {
+	workDir, err := sandboxruntime.ResolveContainerWorkDir(layout.WorkingDir)
+	if err != nil {
+		return nil, err
+	}
+	envEntries := make([]string, 0, len(handshakeEnv)+len(layout.Env))
+	envEntries = append(envEntries, handshakeEnv...)
+	envEntries = append(envEntries, layout.Env...)
+	sort.Strings(envEntries)
+	args := []string{"exec", "-i", "-w", workDir}
+	for _, entry := range envEntries {
+		if strings.TrimSpace(entry) == "" {
+			continue
+		}
+		args = append(args, "-e", entry)
+	}
+	args = append(args, layout.ContainerName, layout.Entrypoint)
+	return append(args, layout.Args...), nil
+}
+
+// buildContainerHandshakeEnv rewrites the go-plugin handshake variables for the container: unix
+// socket mode pins the mounted plugin directory, TCP mode strips the socket variables and pins the
+// single published container port. useTCP is true for non-Linux hosts and isolated kernels.
+func buildContainerHandshakeEnv(cmdEnv []string, useTCP bool) []string {
 	var out []string
 	for _, entry := range cmdEnv {
 		key, _, ok := strings.Cut(entry, "=")
@@ -124,7 +187,7 @@ func buildContainerHandshakeEnv(cmdEnv []string, hostOS string) []string {
 		if key != "SOFA_HARNESS_PLUGIN" && !strings.HasPrefix(key, "PLUGIN_") {
 			continue
 		}
-		if hostOS == "linux" {
+		if !useTCP {
 			if key == "PLUGIN_UNIX_SOCKET_DIR" {
 				out = append(out, "PLUGIN_UNIX_SOCKET_DIR="+containerPluginUnixDir)
 				continue
@@ -132,14 +195,14 @@ func buildContainerHandshakeEnv(cmdEnv []string, hostOS string) []string {
 			out = append(out, entry)
 			continue
 		}
-		// Non-Linux hosts (Windows/macOS) strip Unix socket env and pin the container TCP port.
+		// TCP mode strips Unix socket env and pins the container TCP port.
 		if key == "PLUGIN_UNIX_SOCKET_DIR" || key == "PLUGIN_MIN_PORT" || key == "PLUGIN_MAX_PORT" {
 			continue
 		}
 		out = append(out, entry)
 	}
 
-	if hostOS != "linux" {
+	if useTCP {
 		portStr := strconv.Itoa(sandboxruntime.ContainerPluginPort)
 		out = append(out,
 			"PLUGIN_MIN_PORT="+portStr,
@@ -157,22 +220,44 @@ func (r *ContainerRunner) Start(ctx context.Context) error {
 		}
 	}
 
+	if r.detachedBeforeExec {
+		// The keeper owns the container, so it must be reported as started before the plugin is
+		// exec'd into it; any later failure destroys it again.
+		bgCtx := context.Background()
+		if ctx != nil {
+			bgCtx = ctx
+		}
+		bgCtx, cancel := context.WithTimeout(bgCtx, 30*time.Second)
+		out, bgErr := exec.CommandContext(bgCtx, r.runtimeBin, r.runArgs...).CombinedOutput()
+		cancel()
+		if bgErr != nil {
+			return fmt.Errorf("start harness keeper container %q: %w (%s)", r.containerName, bgErr, strings.TrimSpace(string(out)))
+		}
+	}
+
 	// Do NOT use exec.CommandContext(ctx, ...) because go-plugin cancels startCtx immediately
 	// after Start returns; container shutdown is managed explicitly by Kill.
-	cmd := exec.Command(r.runtimeBin, r.runArgs...)
+	startArgs := r.runArgs
+	if r.detachedBeforeExec {
+		startArgs = r.execArgs
+	}
+	cmd := exec.Command(r.runtimeBin, startArgs...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		r.removeDetachedKeeper()
 		return fmt.Errorf("attach container stdout pipe: %w", err)
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		_ = stdout.Close()
+		r.removeDetachedKeeper()
 		return fmt.Errorf("attach container stderr pipe: %w", err)
 	}
 
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
 		_ = stderr.Close()
+		r.removeDetachedKeeper()
 		return fmt.Errorf("start harness container %q: %w", r.containerName, err)
 	}
 
@@ -209,7 +294,28 @@ func (r *ContainerRunner) doWait() {
 	r.waitOnce.Do(func() {
 		defer close(r.waitDone)
 		r.waitErr = r.cmd.Wait()
+		r.removeDetachedKeeper()
 	})
+}
+
+// removeDetachedKeeper destroys the detached keeper container of a gVisor session. A foreground
+// run removes itself through `--rm`, so the call is a no-op for every other backend.
+func (r *ContainerRunner) removeDetachedKeeper() {
+	if !r.detachedBeforeExec {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	_ = exec.CommandContext(ctx, r.runtimeBin, "rm", "-f", r.containerName).Run()
+}
+
+// Args returns the full argv (runtime binary first) of the container CLI invocation that launches
+// the harness: the `run` argv for a foreground backend and the keeper `run` argv for a detached
+// one. It never mutates the launcher.
+func (r *ContainerRunner) Args() []string {
+	out := make([]string, 0, len(r.runArgs)+1)
+	out = append(out, r.runtimeBin)
+	return append(out, r.runArgs...)
 }
 
 // Kill forcefully stops and removes the running container so zero orphan containers remain.
@@ -220,7 +326,12 @@ func (r *ContainerRunner) Kill(ctx context.Context) error {
 	rmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	out, rmErr := exec.CommandContext(rmCtx, r.runtimeBin, "rm", "-f", "-t", "2", r.containerName).CombinedOutput()
+	// `-t 2` is a Podman-only rm flag: docker and nerdctl (Kata, gVisor) reject it.
+	rmArgs := []string{"rm", "-f", r.containerName}
+	if r.supportsRmTimeout {
+		rmArgs = []string{"rm", "-f", "-t", "2", r.containerName}
+	}
+	out, rmErr := exec.CommandContext(rmCtx, r.runtimeBin, rmArgs...).CombinedOutput()
 	if r.cmd != nil && r.cmd.Process != nil {
 		select {
 		case <-r.waitDone:
@@ -270,7 +381,7 @@ func (r *ContainerRunner) Diagnose(_ context.Context) string {
 
 // PluginToHost translates a container-side plugin listener address to a host-reachable address.
 func (r *ContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string, string, error) {
-	if r.hostOS == "linux" {
+	if !r.useTCP {
 		if pluginNet != "unix" {
 			return "", "", fmt.Errorf("expected unix network on linux host, got %q (%q)", pluginNet, pluginAddr)
 		}
@@ -293,26 +404,31 @@ func (r *ContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string, st
 	portArg := strconv.Itoa(sandboxruntime.ContainerPluginPort)
 	var lastErr error
 	for attempt := 0; attempt < 10; attempt++ {
-		out, err := exec.Command(r.runtimeBin, "port", r.containerName, portArg).CombinedOutput()
+		// .Output() keeps stdout free of the runtime's own stderr: a WSL2 `wsl.exe` proxy warning
+		// mixed into the mapping would become a bogus host port.
+		out, err := exec.Command(r.runtimeBin, "port", r.containerName, portArg).Output()
 		if err == nil {
-			lines := strings.Split(strings.TrimSpace(string(out)), "\n")
-			for _, line := range lines {
-				trimmed := strings.TrimSpace(line)
-				if trimmed == "" {
-					continue
-				}
-				if strings.HasPrefix(trimmed, "0.0.0.0:") {
-					trimmed = "127.0.0.1:" + strings.TrimPrefix(trimmed, "0.0.0.0:")
-				}
-				return "tcp", trimmed, nil
+			addr, _, normErr := sandboxruntime.NormalizePublishedLoopbackAddr(string(out))
+			if normErr == nil {
+				return "tcp", addr, nil
 			}
-			lastErr = errors.New("empty podman port output")
+			lastErr = normErr
 		} else {
-			lastErr = fmt.Errorf("%w (%s)", err, strings.TrimSpace(string(out)))
+			lastErr = fmt.Errorf("%w (%s)", err, exitErrorStderr(err))
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
 	return "", "", fmt.Errorf("resolve published port %s for container %q: %w", portArg, r.containerName, lastErr)
+}
+
+// exitErrorStderr returns the stderr a failed runtime invocation captured on its own stream, so
+// the diagnostic reaches the error message without polluting the parsed stdout.
+func exitErrorStderr(err error) string {
+	var exitErr *exec.ExitError
+	if errors.As(err, &exitErr) {
+		return strings.TrimSpace(string(exitErr.Stderr))
+	}
+	return ""
 }
 
 // HostToPlugin passes host addresses through unchanged (no host-side reverse dial is used).

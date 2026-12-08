@@ -41,6 +41,16 @@ type ExecRunnerSpec struct {
 	PluginSocketDir string
 	// HostPluginPort is the discovered host port published for 127.0.0.1:19500.
 	HostPluginPort int
+	// UseTCPPlugin forces the loopback TCP plugin transport on a Linux host. It is set for
+	// isolated-kernel runtimes (Kata MicroVM, gVisor Sentry), which cannot forward a host
+	// AF_UNIX connect() across the kernel boundary.
+	UseTCPPlugin bool
+}
+
+// tcpMode reports whether the plugin handshake must use 127.0.0.1:<HostPluginPort> TCP instead of
+// a bind-mounted unix socket: every non-Linux host, plus an isolated kernel even on Linux.
+func (s ExecRunnerSpec) tcpMode() bool {
+	return s.UseTCPPlugin || s.HostOS != "linux"
 }
 
 // ExecContainerRunner implements hashicorp/go-plugin's runner.Runner and runner.AddrTranslator to
@@ -48,7 +58,7 @@ type ExecRunnerSpec struct {
 type ExecContainerRunner struct {
 	runtimeBin    string
 	containerName string
-	hostOS        string
+	useTCP        bool
 	hostSocketDir string
 	hostPort      int
 	entrypoint    string
@@ -97,10 +107,10 @@ func (s ExecRunnerSpec) normalize() (ExecRunnerSpec, error) {
 		out.HostOS = goruntime.GOOS
 	}
 	out.PluginSocketDir = strings.TrimSpace(s.PluginSocketDir)
-	if out.HostOS == "linux" && out.PluginSocketDir == "" {
+	if !out.tcpMode() && out.PluginSocketDir == "" {
 		return ExecRunnerSpec{}, errors.New("plugin socket directory is required for exec launch on linux hosts")
 	}
-	if out.HostOS != "linux" && out.HostPluginPort <= 0 {
+	if out.tcpMode() && out.HostPluginPort <= 0 {
 		return ExecRunnerSpec{}, fmt.Errorf("published plugin port is required for exec launch on %s hosts", out.HostOS)
 	}
 	return out, nil
@@ -118,8 +128,8 @@ func newExecContainerRunner(logger hclog.Logger, cmd *exec.Cmd, spec ExecRunnerS
 	if cmd != nil {
 		srcEnv = cmd.Env
 	}
-	handshakeEnv := buildContainerHandshakeEnv(srcEnv, norm.HostOS)
-	if norm.HostOS == "linux" && !hasEnvKey(handshakeEnv, "PLUGIN_UNIX_SOCKET_DIR") {
+	handshakeEnv := buildContainerHandshakeEnv(srcEnv, norm.tcpMode())
+	if !norm.tcpMode() && !hasEnvKey(handshakeEnv, "PLUGIN_UNIX_SOCKET_DIR") {
 		handshakeEnv = append(handshakeEnv, "PLUGIN_UNIX_SOCKET_DIR="+sandboxruntime.ContainerPluginDir)
 	}
 
@@ -134,7 +144,7 @@ func newExecContainerRunner(logger hclog.Logger, cmd *exec.Cmd, spec ExecRunnerS
 	return &ExecContainerRunner{
 		runtimeBin:    norm.RuntimeBin,
 		containerName: norm.ContainerName,
-		hostOS:        norm.HostOS,
+		useTCP:        norm.tcpMode(),
 		hostSocketDir: norm.PluginSocketDir,
 		hostPort:      norm.HostPluginPort,
 		entrypoint:    norm.Entrypoint,
@@ -293,7 +303,7 @@ func (r *ExecContainerRunner) Diagnose(_ context.Context) string {
 // other address is preserved unchanged so an unexpected form surfaces as a startup failure instead
 // of being silently rewritten.
 func (r *ExecContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string, string, error) {
-	if r.hostOS == "linux" {
+	if !r.useTCP {
 		if pluginNet != "unix" {
 			return pluginNet, pluginAddr, nil
 		}
@@ -308,7 +318,14 @@ func (r *ExecContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string
 	}
 	host, port, err := net.SplitHostPort(strings.TrimSpace(pluginAddr))
 	_, expectedPort, _ := net.SplitHostPort(containerPluginTCPAddr())
-	if err != nil || port != expectedPort || (host != "127.0.0.1" && host != "::" && host != "") {
+	if err != nil || port != expectedPort {
+		return pluginNet, pluginAddr, nil
+	}
+	// The harness handshake advertises the listener it binds (0.0.0.0:19500, [::1]:19500 or
+	// [::]:19500); all of them reach the same published loopback port on the host.
+	switch host {
+	case "127.0.0.1", "0.0.0.0", "::", "::1", "":
+	default:
 		return pluginNet, pluginAddr, nil
 	}
 	return "tcp", "127.0.0.1:" + strconv.Itoa(r.hostPort), nil
@@ -317,7 +334,7 @@ func (r *ExecContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string
 // HostToPlugin translates a host-reachable plugin address back to the container-side form, so a
 // harness can report an address the sandbox can dial. Unrecognised addresses are preserved.
 func (r *ExecContainerRunner) HostToPlugin(hostNet, hostAddr string) (string, string, error) {
-	if r.hostOS == "linux" {
+	if !r.useTCP {
 		if hostNet != "unix" || strings.TrimSpace(r.hostSocketDir) == "" {
 			return hostNet, hostAddr, nil
 		}

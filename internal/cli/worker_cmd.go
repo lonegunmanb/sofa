@@ -175,9 +175,6 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				maxConcurrency = registry.DefaultWorkerMaxConcurrency
 			}
 			rtBin := strings.TrimSpace(runtimeBin)
-			if rtBin == "" {
-				rtBin = "podman"
-			}
 			containerEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: rtBin})
 			eng := devSandboxEngine(containerEng)
 			platform := detectTargetPlatformBestEffort(ctx, containerEng)
@@ -307,7 +304,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&pluginDir, "plugin-dir", "", "local harness plugin discovery directory")
 	cmd.Flags().StringVar(&stateDir, "state-dir", "", "optional worker state/cache directory")
 	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "temporary workspace root")
-	cmd.Flags().StringVar(&runtimeBin, "runtime-bin", "podman", "container runtime CLI binary (podman, docker, nerdctl)")
+	cmd.Flags().StringVar(&runtimeBin, "runtime-bin", "", "explicit container runtime CLI binary override (defaults to dynamic dispatch per sandbox.runtime)")
 	cmd.Flags().StringVar(&memoryReserve, "memory-reserve", "", "memory reserved for the host; auto: min(1GiB, 10% of total RAM)")
 	cmd.Flags().StringVar(&cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host (decimal, e.g. 0.5)")
 	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "node label key=value (repeatable)")
