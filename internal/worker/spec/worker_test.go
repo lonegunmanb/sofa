@@ -2287,3 +2287,54 @@ func TestFallbackRejectsRemovedHumanReturnedUpstreamTrigger(t *testing.T) {
 	require.Error(t, err)
 	require.Contains(t, err.Error(), `has invalid trigger "human_returned_upstream"`)
 }
+
+func TestWorkerTolerationsStaticNormalizationAndValidation(t *testing.T) {
+	src := `worker "w" {` + validWorkerAttrs() + `
+  tolerations = ["canary", "gpu", "canary"]
+}`
+	w, err := decodeWorkerHCL(t, src, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"canary", "gpu"}, w.WorkerConfig().Tolerations)
+	require.Empty(t, w.WorkerConfig().DeferredExpression)
+
+	invalid := `worker "w" {` + validWorkerAttrs() + `
+  tolerations = ["bad taint!"]
+}`
+	_, err = decodeWorkerHCL(t, invalid, nil)
+	require.ErrorContains(t, err, "invalid taint/toleration token")
+
+	overCap := `worker "w" {` + validWorkerAttrs() + `
+  tolerations = [`
+	for i := 0; i < 64; i++ {
+		overCap += fmt.Sprintf(`"tok-%02d", `, i)
+	}
+	overCap += `"tok-over-limit"]
+}`
+	_, err = decodeWorkerHCL(t, overCap, nil)
+	require.ErrorContains(t, err, "exceeds maximum of 64 entries")
+}
+
+func TestWorkerTolerationsDeferUpstreamRuntimeResult(t *testing.T) {
+	src := `worker "downstream" {` + validWorkerAttrs() + `
+  prompt      = "static prompt"
+  tolerations = [worker.upstream.result]
+}`
+	w, err := decodeWorkerHCL(t, src, map[string]cty.Value{
+		"worker": cty.ObjectVal(map[string]cty.Value{
+			"upstream": cty.ObjectVal(map[string]cty.Value{
+				"result":      cty.UnknownVal(cty.String),
+				"work_branch": cty.UnknownVal(cty.String),
+			}),
+		}),
+	})
+	require.NoError(t, err, "an Apply-time unknown toleration must not fail the plan")
+	require.Empty(t, w.WorkerConfig().Tolerations)
+	require.NotEmpty(t, w.WorkerConfig().DeferredExpression, "tolerations-only unknown must still defer")
+	require.Contains(t, w.WorkerConfig().DeferredExpression, "tolerations")
+
+	badSrc := `worker "downstream" {` + validWorkerAttrs() + `
+  tolerations = ["ok", "bad taint!"]
+}`
+	_, err = decodeWorkerHCL(t, badSrc, nil)
+	require.ErrorContains(t, err, "invalid taint/toleration token")
+}

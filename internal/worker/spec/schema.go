@@ -72,6 +72,7 @@ type Config struct {
 	SystemPrompt        cty.Value
 	Prompt              cty.Value
 	WritablePaths       []string
+	Tolerations         []string
 	CheckpointRounds    int
 	CheckpointToolCalls int
 	CheckpointInterval  time.Duration
@@ -102,6 +103,7 @@ type Config struct {
 func (c Config) Clone() Config {
 	cloned := c
 	cloned.WritablePaths = slices.Clone(c.WritablePaths)
+	cloned.Tolerations = slices.Clone(c.Tolerations)
 	if c.Timeout != nil {
 		d := *c.Timeout
 		cloned.Timeout = &d
@@ -159,6 +161,7 @@ var (
 		"system_prompt":               {},
 		"prompt":                      {},
 		"writable_paths":              {},
+		"tolerations":                 {},
 		"checkpoint_every_rounds":     {},
 		"checkpoint_every_tool_calls": {},
 		"checkpoint_interval":         {},
@@ -985,6 +988,25 @@ func (w *WorkerBlock) decodeCore(block *golden.HclBlock, ctx *hcl.EvalContext, d
 	for _, candidate := range w.planned.WritablePaths {
 		if err := validateWorkspaceRelativePath(candidate, "writable_paths entry", true); err != nil {
 			return err
+		}
+	}
+
+	if tolAttr, ok := block.Attributes()["tolerations"]; ok {
+		tolVal, diags := tolAttr.Expr.Value(ctx)
+		if diags.HasErrors() {
+			return diags
+		}
+		tokens, known, tolErr := corespec.EvalTolerationsValue(tolVal, scope, true)
+		if tolErr != nil {
+			return tolErr
+		}
+		if !known {
+			// Upstream runtime output (for example worker.upstream.result) is only
+			// concrete at apply time; force DeferredExpression even when nothing else
+			// on this worker is deferred.
+			*deferred = true
+		} else {
+			w.planned.Tolerations = tokens
 		}
 	}
 

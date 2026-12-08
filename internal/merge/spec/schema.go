@@ -2,6 +2,7 @@ package spec
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/hashicorp/hcl/v2"
@@ -40,6 +41,7 @@ var (
 		"max_reworks": {},
 		"sandbox":     {},
 		"after":       {},
+		"tolerations": {},
 	}
 	mergeNestedBlockTypes = map[string]struct{}{
 		"gatekeeper": {},
@@ -56,15 +58,21 @@ type Config struct {
 	SourceURL    string
 	Sources      cty.Value
 	SourcesExpr  string
-	Strategy     string
-	MaxReworks   int
-	Sandbox      cty.Value
-	Gatekeepers  []workerspec.GatekeeperConfig
-	After        cty.Value
+	// Tolerations is the plan-time resolved set; TolerationsVal retains the raw value
+	// and TolerationsExpr the source expression for Apply-time re-evaluation.
+	Tolerations     []string
+	TolerationsVal  cty.Value
+	TolerationsExpr string
+	Strategy        string
+	MaxReworks      int
+	Sandbox         cty.Value
+	Gatekeepers     []workerspec.GatekeeperConfig
+	After           cty.Value
 }
 
 func (c Config) Clone() Config {
 	cloned := c
+	cloned.Tolerations = slices.Clone(c.Tolerations)
 	if c.Gatekeepers != nil {
 		cloned.Gatekeepers = make([]workerspec.GatekeeperConfig, len(c.Gatekeepers))
 		for i, g := range c.Gatekeepers {
@@ -150,6 +158,22 @@ func (m *MergeBlock) Decode(block *golden.HclBlock, baseCtx *hcl.EvalContext) er
 	}
 	cfg.Sources = sourcesVal
 	cfg.SourcesExpr = sourcesExpr
+
+	if tolAttr, ok := expanded.Attributes()["tolerations"]; ok {
+		tolVal, diags := tolAttr.Expr.Value(baseCtx)
+		if diags.HasErrors() {
+			return diags
+		}
+		tokens, known, tolErr := corespec.EvalTolerationsValue(tolVal, scope, true)
+		if tolErr != nil {
+			return tolErr
+		}
+		cfg.TolerationsVal = tolVal
+		cfg.TolerationsExpr = tolAttr.ExprString()
+		if known {
+			cfg.Tolerations = tokens
+		}
+	}
 
 	if strategy, set, err := workerspec.OptionalKnownString(expanded, baseCtx, "strategy", scope); err != nil {
 		return err

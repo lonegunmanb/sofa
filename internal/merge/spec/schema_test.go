@@ -673,3 +673,60 @@ merge "integrate" {
 	require.Error(t, err)
 	require.ErrorContains(t, err, `strategy must be one of "rebase", "merge", or "squash"`)
 }
+
+func TestMergeTolerationsStaticNormalizationAndValidation(t *testing.T) {
+	src := `
+merge "integrate" {
+  upstream    = worker.discover
+  sources     = [worker.a, worker.b]
+  tolerations = ["merge-node", "gpu", "merge-node"]
+}
+`
+	m, err := decodeMergeHCL(t, src, nil, nil)
+	require.NoError(t, err)
+	cfg := m.MergeConfig()
+	require.Equal(t, []string{"gpu", "merge-node"}, cfg.Tolerations)
+	require.Contains(t, cfg.TolerationsExpr, "merge-node")
+
+	invalid := `
+merge "integrate" {
+  upstream    = worker.discover
+  sources     = [worker.a, worker.b]
+  tolerations = ["bad taint!"]
+}
+`
+	_, err = decodeMergeHCL(t, invalid, nil, nil)
+	require.ErrorContains(t, err, "invalid taint/toleration token")
+}
+
+func TestMergeTolerationsDeferUpstreamRuntimeResult(t *testing.T) {
+	src := `
+merge "integrate" {
+  upstream    = worker.discover
+  sources     = [worker.a, worker.b]
+  tolerations = [worker.a.result]
+}
+`
+	workerWithResult := func(name, url string) cty.Value {
+		return cty.ObjectVal(map[string]cty.Value{
+			"address":     cty.StringVal("worker." + name),
+			"kind":        cty.StringVal("worker"),
+			"name":        cty.StringVal(name),
+			"url":         cty.StringVal(url),
+			"work_branch": cty.UnknownVal(cty.String),
+			"commit_sha":  cty.UnknownVal(cty.String),
+			"result":      cty.UnknownVal(cty.String),
+		})
+	}
+	m, err := decodeMergeHCL(t, src, map[string]cty.Value{
+		"worker": cty.ObjectVal(map[string]cty.Value{
+			"discover": workerWithResult("discover", "https://github.com/example/repo.git"),
+			"a":        workerWithResult("a", "https://github.com/example/repo.git"),
+			"b":        workerWithResult("b", "https://github.com/example/repo.git"),
+		}),
+	}, nil)
+	require.NoError(t, err, "Apply-time unknown merge tolerations must not fail the plan")
+	cfg := m.MergeConfig()
+	require.Empty(t, cfg.Tolerations)
+	require.Contains(t, cfg.TolerationsExpr, "worker.a.result")
+}

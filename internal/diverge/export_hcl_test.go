@@ -125,6 +125,7 @@ worker "implement" {
     line one
     line two
   EOT
+  tolerations   = ["gpu"]
 }
 `
 	res := ExportNodeHCL(ExportNodeHCLRequest{
@@ -138,6 +139,7 @@ worker "implement" {
 	require.Contains(t, res.HCL, "# keep this reviewer comment")
 	require.Contains(t, res.HCL, "<<-EOT")
 	require.Contains(t, res.HCL, "line one")
+	require.Contains(t, res.HCL, `tolerations   = ["gpu"]`)
 	require.Equal(t, "sandbox.go_env", res.Symbols.Sandboxes[0])
 	require.Equal(t, string(hclwrite.Format([]byte(source))), res.HCL)
 }
@@ -302,4 +304,76 @@ func TestExportDynamicShardMasksSensitiveQCCriteria(t *testing.T) {
 	require.Contains(t, res.HCL, "self.qc.criteria # sensitive")
 	require.NotContains(t, res.HCL, secret)
 	require.NotContains(t, res.HCL, base64.StdEncoding.EncodeToString([]byte(secret)))
+}
+
+func TestExportDynamicShardRendersTolerations(t *testing.T) {
+	ctx := testEvalContext(t)
+	item := workerspec.NamedWorkerItem{
+		Name: "shard",
+		Config: workerspec.Config{
+			Sandbox:      sandboxObject("go_env", "container"),
+			Harness:      harnessObject("local"),
+			Model:        "gpt-5",
+			SystemPrompt: cty.StringVal("sys"),
+			Tolerations:  []string{"canary", "gpu"},
+		},
+		Value: cty.ObjectVal(map[string]cty.Value{
+			"sandbox":       sandboxObject("go_env", "container"),
+			"harness":       harnessObject("local"),
+			"model":         cty.StringVal("gpt-5"),
+			"system_prompt": cty.StringVal("sys"),
+			"upstream":      ctx.Variables["source"].GetAttr("repo"),
+			"tolerations":   cty.ListVal([]cty.Value{cty.StringVal("canary"), cty.StringVal("gpu")}),
+		}),
+	}
+	res := ExportNodeHCL(ExportNodeHCLRequest{
+		NodeAddr:    `dynamic_worker.dynamic["shard"]`,
+		Kind:        "dynamic_worker",
+		ShortName:   "shard",
+		DynamicItem: &item,
+	})
+	require.Empty(t, res.Diagnostics)
+	require.Contains(t, res.HCL, `tolerations   = ["canary", "gpu"]`)
+
+	back := ApplyHCLOverride(ApplyHCLOverrideRequest{
+		NodeAddr:    "worker.shard",
+		Kind:        "worker",
+		ShortName:   "shard",
+		OriginalHCL: res.HCL,
+		Override:    res.HCL,
+		Mode:        OverrideModeReplace,
+		EvalCtx:     testEvalContext(t),
+		Self:        item.Value,
+	})
+	require.Empty(t, back.Diagnostics, "%#v", back.Diagnostics)
+	require.NotNil(t, back.Worker)
+	require.Equal(t, []string{"canary", "gpu"}, back.Worker.Tolerations)
+}
+
+func TestExportDynamicShardOmitsUndeclaredTolerations(t *testing.T) {
+	ctx := testEvalContext(t)
+	item := workerspec.NamedWorkerItem{
+		Name: "shard",
+		Config: workerspec.Config{
+			Sandbox:      sandboxObject("go_env", "container"),
+			Harness:      harnessObject("local"),
+			Model:        "gpt-5",
+			SystemPrompt: cty.StringVal("sys"),
+		},
+		Value: cty.ObjectVal(map[string]cty.Value{
+			"sandbox":       sandboxObject("go_env", "container"),
+			"harness":       harnessObject("local"),
+			"model":         cty.StringVal("gpt-5"),
+			"system_prompt": cty.StringVal("sys"),
+			"upstream":      ctx.Variables["source"].GetAttr("repo"),
+		}),
+	}
+	res := ExportNodeHCL(ExportNodeHCLRequest{
+		NodeAddr:    `dynamic_worker.dynamic["shard"]`,
+		Kind:        "dynamic_worker",
+		ShortName:   "shard",
+		DynamicItem: &item,
+	})
+	require.Empty(t, res.Diagnostics)
+	require.NotContains(t, res.HCL, "tolerations")
 }

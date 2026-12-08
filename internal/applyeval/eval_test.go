@@ -2931,3 +2931,181 @@ merge "default_merge" {
 	require.NoError(t, err)
 	assert.Equal(t, "rebase", mat.Strategy, "a legacy plan without strategy must default to rebase during apply")
 }
+
+func TestEvalReadyWorkerTolerationsStaticAndDeferred(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+  tolerations   = ["gpu", "canary", "gpu"]
+}
+
+worker "dynamic_taints" {
+  upstream      = worker.a
+  model         = "gpt-5"
+  system_prompt = "B"
+  tolerations   = [worker.a.work_branch]
+}
+
+worker "rejected_taints" {
+  upstream      = worker.a
+  model         = "gpt-5"
+  system_prompt = "C"
+  tolerations   = ["-${worker.a.work_branch}"]
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+	evalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Workers: map[string]applyeval.WorkerRuntimeResult{
+			"worker.a": {WorkBranch: "sofa/run-tolerations/worker.a", CommitSHA: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"},
+		},
+	})
+	require.NoError(t, err)
+
+	staticCfg, err := applyeval.EvalReadyWorker(evalCtx, nodeByAddress(t, planned, "worker.a"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"canary", "gpu"}, staticCfg.Tolerations)
+
+	deferredCfg, err := applyeval.EvalReadyWorker(evalCtx, nodeByAddress(t, planned, "worker.dynamic_taints"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"sofa/run-tolerations/worker.a"}, deferredCfg.Tolerations,
+		"an Apply-time tolerations expression must be resolved before materialization")
+
+	_, err = applyeval.EvalReadyWorker(evalCtx, nodeByAddress(t, planned, "worker.rejected_taints"))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "toleration")
+}
+
+func TestEvalMergeTolerations(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "a" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "A"
+}
+
+merge "static" {
+  upstream    = worker.a
+  sources     = [worker.a]
+  tolerations = ["merge-node", "gpu", "merge-node"]
+}
+
+merge "dynamic" {
+  upstream    = worker.a
+  sources     = [worker.a]
+  tolerations = ["merge-node", worker.a.work_branch]
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+	evalCtx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{
+		Workers: map[string]applyeval.WorkerRuntimeResult{
+			"worker.a": {WorkBranch: "sofa/run-tolerations/worker.a", CommitSHA: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"},
+		},
+	})
+	require.NoError(t, err)
+
+	staticMat, err := applyeval.EvalReadyMerge(evalCtx, nodeByAddress(t, planned, "merge.static"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"gpu", "merge-node"}, staticMat.Tolerations)
+
+	dynamicMat, err := applyeval.EvalReadyMerge(evalCtx, nodeByAddress(t, planned, "merge.dynamic"))
+	require.NoError(t, err)
+	assert.Equal(t, []string{"merge-node", "sofa/run-tolerations/worker.a"}, dynamicMat.Tolerations)
+}
+
+func TestEvalWorkerListTolerations(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	writeHCLFile(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+dynamic_worker "slices" {
+  workers = [
+    {
+      name          = "gpu"
+      upstream      = source.project
+      model         = "gpt-5"
+      system_prompt = "GPU."
+      tolerations   = ["gpu", "canary", "gpu"]
+    },
+    {
+      name          = "plain"
+      upstream      = source.project
+      model         = "gpt-5"
+      system_prompt = "Plain."
+    },
+  ]
+}
+
+serialized_worker "serial" {
+  upstream = source.project
+  workers = [
+    {
+      name          = "only"
+      model         = "gpt-5"
+      system_prompt = "Only."
+      tolerations   = ["canary"]
+    },
+  ]
+}
+`)
+
+	planned := compileTestPlan(t, rootDir)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	items, err := applyeval.EvalDynamicWorkerList(ctx, nodeByAddress(t, planned, "dynamic_worker.slices"), workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.NoError(t, err)
+	require.Len(t, items, 2)
+	assert.Equal(t, []string{"canary", "gpu"}, items[0].Config.Tolerations)
+	assert.Empty(t, items[1].Config.Tolerations)
+
+	serialized, err := applyeval.EvalSerializedWorker(ctx, nodeByAddress(t, planned, "serialized_worker.serial"), workerspec.ResolveInheritedWorkerDefaults(ctx))
+	require.NoError(t, err)
+	require.Len(t, serialized.Workers, 1)
+	assert.Equal(t, []string{"canary"}, serialized.Workers[0].Config.Tolerations)
+}

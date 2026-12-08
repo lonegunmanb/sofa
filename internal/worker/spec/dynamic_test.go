@@ -932,3 +932,33 @@ dynamic_worker "implement" {
 	_, err := decodeDynamicWorkerHCL(t, src, nil)
 	require.ErrorContains(t, err, `unsupported argument "sandbox" in qc block`)
 }
+
+func TestDynamicWorkerElementTolerationsAccepted(t *testing.T) {
+	src := fmt.Sprintf(`
+dynamic_worker "d" {
+  workers = [
+    %s,
+  ]
+}
+`, workerElement("a", `tolerations = ["gpu", "canary", "gpu"]`))
+
+	d, err := decodeDynamicWorkerHCL(t, src, nil)
+	require.NoError(t, err)
+	cfg := d.DynamicWorkerConfig()
+	require.Len(t, cfg.Items, 1)
+	require.Equal(t, []string{"canary", "gpu"}, cfg.Items[0].Config.Tolerations)
+}
+
+func TestDynamicWorkerRejectsTopLevelTolerations(t *testing.T) {
+	src := fmt.Sprintf(`
+dynamic_worker "d" {
+  tolerations = ["gpu"]
+  workers = [
+    %s,
+  ]
+}
+`, workerElement("a", ""))
+
+	_, err := decodeDynamicWorkerHCL(t, src, nil)
+	require.ErrorContains(t, err, `unsupported argument "tolerations" in dynamic_worker block`)
+}

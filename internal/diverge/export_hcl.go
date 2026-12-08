@@ -28,6 +28,7 @@ var exportAttributeOrder = []string{
 	"system_prompt",
 	"prompt",
 	"writable_paths",
+	"tolerations",
 	"tool_ids",
 	"mcp_tool_ids",
 	"mcp_resource_ids",
@@ -353,6 +354,8 @@ func shardAttributeExpression(attribute string, cfg *workerspec.Config, item *wo
 		return ctyStringExpression(itemAttribute(item, attribute))
 	case "writable_paths":
 		return stringListExpression(cfg.WritablePaths, presence.has(attribute))
+	case "tolerations":
+		return stringListExpression(cfg.Tolerations, presence.has(attribute))
 	case "tool_ids":
 		return stringListExpression(cfg.ToolIDs, presence.has(attribute))
 	case "mcp_tool_ids":
