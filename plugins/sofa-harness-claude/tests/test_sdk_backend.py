@@ -1,0 +1,345 @@
+"""ClaudeAgentBackend option construction and read-only/host-tool gating."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+
+import pytest
+from conftest import open_params, provider_config
+from sofa.harness.v1 import harness_pb2
+
+from sofa_harness_claude.auth import resolve_auth
+from sofa_harness_claude.sdk_backend import (
+    _schema_from_spec,
+    HOST_MCP_SERVER_NAME,
+    HOST_TOOL_PREFIX,
+    ClaudeAgentSession,
+    build_claude_runtime,
+    restore_host_tool_name,
+    select_disallowed_tools,
+    select_tools,
+)
+
+ALWAYS_CONTAINER = lambda _store: True  # noqa: E731
+
+
+def _runtime(**overrides):
+    params = open_params(provider=provider_config(bearer="sk-ant-secret"), **overrides)
+    resolution = resolve_auth(params, is_container_fn=ALWAYS_CONTAINER, environ={})
+    return params, build_claude_runtime(params, resolution, "http://127.0.0.1:1/s/cap")
+
+
+def _host_tool(name: str = "sofa_complete_work") -> harness_pb2.HostToolSpec:
+    return harness_pb2.HostToolSpec(
+        name=name,
+        description="finish the node",
+        parameters_json_schema=json.dumps(
+            {
+                "type": "object",
+                "properties": {"summary": {"type": "string"}, "count": {"type": "integer"}},
+            }
+        ).encode(),
+    )
+
+
+def test_runtime_pins_container_root_safe_defaults():
+    _, runtime = _runtime()
+    options = runtime.options
+    assert options.permission_mode == "default"
+    assert options.setting_sources == []
+    assert options.strict_mcp_config is True
+    assert options.include_partial_messages is True
+    # No allow-list was requested, so `tools` stays unset (None), not [].
+    assert options.tools is None
+
+
+def test_runtime_env_only_carries_loopback_credentials():
+    _, runtime = _runtime()
+    assert runtime.env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:1/s/cap"
+    assert runtime.env["ANTHROPIC_API_KEY"] == "sofa-loopback"
+    assert "sk-ant-secret" not in json.dumps(runtime.env)
+
+
+def test_model_priority_prefers_provider_wire_model():
+    _, runtime = _runtime(profile="profile-model")
+    assert runtime.options.model == "model-from-request"
+
+    params = open_params(
+        provider=provider_config(bearer="sk-ant-secret", wire_model="provider-model"),
+        model="request-model",
+        profile="profile-model",
+    )
+    resolution = resolve_auth(params, is_container_fn=ALWAYS_CONTAINER, environ={})
+    assert build_claude_runtime(params, resolution, "http://127.0.0.1:1/s/cap").options.model == "provider-model"
+
+
+def test_host_tools_are_exposed_as_a_json_serializable_mcp_server():
+    _, runtime = _runtime(host_tools=[_host_tool()])
+    servers = runtime.options.mcp_servers
+    assert HOST_MCP_SERVER_NAME in servers
+    # The CLI transport JSON-serializes every mcp_servers entry after stripping
+    # the `instance` key, so the config must be the raw McpSdkServerConfig dict
+    # and never a wrapper object around it.
+    config = servers[HOST_MCP_SERVER_NAME]
+    assert config["type"] == "sdk"
+    assert config["name"] == HOST_MCP_SERVER_NAME
+    # The SDK strips the live server object before writing --mcp-config.
+    assert json.dumps({k: v for k, v in config.items() if k != "instance"})
+    assert "instance" in config
+    assert runtime.host_tool_names == {f"{HOST_TOOL_PREFIX}sofa_complete_work": "sofa_complete_work"}
+    assert runtime.bridge is not None
+    assert runtime.options.allowed_tools == [f"{HOST_TOOL_PREFIX}sofa_complete_work"]
+
+
+def test_host_tool_schema_keeps_optional_fields_and_metadata():
+    """The host advertises full JSON Schema; the MCP tool must not flatten it.
+
+    Collapsing properties to Python types makes every parameter required and
+    drops enums, descriptions and item schemas, so a valid sofa_checkpoint call
+    (completed and next_steps only) would be rejected by the CLI before it ever
+    reached the host.
+    """
+    host_schema = {
+        "type": "object",
+        "properties": {
+            "completed": {"type": "array", "items": {"type": "string"}},
+            "decisions": {"type": "array", "items": {"type": "string"}},
+            "next_steps": {"type": "array", "items": {"type": "string"}},
+        },
+        "required": ["completed", "next_steps"],
+        "additionalProperties": False,
+    }
+    spec = harness_pb2.HostToolSpec(
+        name="sofa_checkpoint",
+        description="checkpoint",
+        parameters_json_schema=json.dumps(host_schema).encode(),
+    )
+    assert _schema_from_spec(spec) == host_schema
+
+
+def test_host_tool_schema_without_schema_stays_empty():
+    spec = harness_pb2.HostToolSpec(name="sofa_ping", description="ping")
+    assert _schema_from_spec(spec) == {"type": "object", "properties": {}}
+
+
+def test_read_only_session_denies_write_and_subagent_tools():
+    denied = select_disallowed_tools(open_params(permission_mode="read_only"))
+    for tool in ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Agent", "Task"):
+        assert tool in denied, f"{tool} must be denied in QC"
+    assert select_disallowed_tools(open_params(permission_mode="default")) == []
+
+
+def test_explicit_empty_allow_list_stays_empty():
+    assert select_tools(open_params(available_tools_configured=True, available_tools=[])) == []
+    assert select_tools(open_params()) is None
+    selected = select_tools(
+        open_params(available_tools_configured=True, available_tools=["Read", "Write", "Unknown"])
+    )
+    assert selected == ["Read", "Write"]
+
+    _, runtime = _runtime(available_tools_configured=True, available_tools=[])
+    assert runtime.options.tools == []
+
+
+@pytest.mark.asyncio
+async def test_read_only_session_blocks_write_tools_before_the_host():
+    params, runtime = _runtime(permission_mode="read_only")
+    session = ClaudeAgentSession("sess-1", params, runtime)
+    assert session._blocks_read_only("Write") is True
+    assert session._blocks_read_only("Bash") is True
+    # Host tools are sofa-side gated, so they are never blocked here.
+    assert session._blocks_read_only("mcp__sofa__sofa_complete_work") is False
+
+    from conftest import RecordingCallbacks
+
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    hook = await session._on_pre_tool_use({"tool_name": "Write", "tool_input": {}}, "call-1", None)
+    assert hook["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert callbacks.pre_calls == [], "read-only denial must not reach the sofa host"
+
+    permission = await session._allow_after_pre_hook("Write", {"file_path": "/x"}, None)
+    assert permission.behavior == "deny"
+
+
+@pytest.mark.asyncio
+async def test_pre_tool_use_forwards_host_decision_with_deny_reason():
+    _, runtime = _runtime()
+    params = open_params(provider=provider_config(bearer="sk-ant-secret"))
+    session = ClaudeAgentSession("sess-2", params, runtime)
+    from conftest import RecordingCallbacks
+
+    callbacks = RecordingCallbacks(allow=False)
+    session._callbacks = callbacks
+    hook = await session._on_pre_tool_use({"tool_name": "Bash", "tool_input": {"command": "ls"}}, "c1", None)
+    assert hook["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert "denied by host" in hook["hookSpecificOutput"]["permissionDecisionReason"]
+    assert callbacks.pre_calls == [("Bash", {"command": "ls"})]
+
+
+@pytest.mark.asyncio
+async def test_host_tool_names_skip_hooks_to_avoid_double_interception():
+    _, runtime = _runtime(host_tools=[_host_tool()])
+    params = open_params(provider=provider_config(bearer="sk-ant-secret"), host_tools=[_host_tool()])
+    session = ClaudeAgentSession("sess-3", params, runtime)
+    from conftest import RecordingCallbacks
+
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    assert session._should_skip_hook("mcp__sofa__sofa_complete_work") is True
+    await session._on_pre_tool_use({"tool_name": "mcp__sofa__sofa_complete_work", "tool_input": {}}, "c", None)
+    await session._on_post_tool_use({"tool_name": "mcp__sofa__sofa_complete_work"}, "c", None)
+    assert callbacks.pre_calls == []
+    assert callbacks.post_calls == []
+
+
+@pytest.mark.asyncio
+async def test_host_tool_bridge_routes_to_active_turn_callbacks():
+    _, runtime = _runtime(host_tools=[_host_tool("sofa_checkpoint")])
+    params = open_params(provider=provider_config(bearer="sk-ant-secret"), host_tools=[_host_tool("sofa_checkpoint")])
+    session = ClaudeAgentSession("sess-4", params, runtime)
+    from conftest import RecordingCallbacks
+
+    callbacks = RecordingCallbacks(host_result='{"ok":true,"step":"a"}')
+    session._bridge.bind(callbacks)
+    handler = session._bridge.make_handler("sofa_checkpoint")
+    result = await handler({"completed": ["a"]})
+    assert result["is_error"] is False
+    assert "step" in result["content"][0]["text"]
+    assert callbacks.host_calls == [("sofa_checkpoint", {"completed": ["a"]})]
+
+    session._bridge.bind(None)
+    unbound = await handler({})
+    assert unbound["is_error"] is True
+
+
+@pytest.mark.asyncio
+async def test_post_tool_use_failure_reports_error_to_host():
+    params = open_params(provider=provider_config(bearer="sk-ant-secret"))
+    _, runtime = _runtime()
+    session = ClaudeAgentSession("sess-5", params, runtime)
+    from conftest import RecordingCallbacks
+
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    await session._on_post_tool_use_failure(
+        {"tool_name": "Bash", "error": "boom sk-ant-api03-REALSECRETVALUE00"}, "c9", None
+    )
+    assert callbacks.post_calls == [("Bash", False, "boom [REDACTED]")]
+
+
+def test_restore_host_tool_name_strips_the_sdk_prefix():
+    assert restore_host_tool_name("mcp__sofa__sofa_request_decision") == "sofa_request_decision"
+    assert restore_host_tool_name("Bash") == "Bash"
+
+
+# ------------------------------------------------------------------------- bundler
+def _bundler_module():
+    import importlib.util
+    import pathlib
+
+    path = pathlib.Path(__file__).resolve().parent.parent / "scripts" / "build_linux_bundle.py"
+    spec = importlib.util.spec_from_file_location("build_linux_bundle", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_bundler_zip_preserves_the_execute_bit_for_every_runtime_entry(tmp_path):
+    import stat
+    import zipfile
+
+    bundler = _bundler_module()
+    root = tmp_path / "bundle"
+    for relative in (
+        "sofa-harness-claude",
+        "run_plugin.py",
+        "python/bin/python3.12",
+        "lib/site-packages/claude_agent_sdk/_bundled/claude",
+        "lib/site-packages/claude_agent_sdk/__init__.py",
+    ):
+        target = root / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text("x", encoding="utf-8")
+
+    archive_path = bundler.write_executable_zip(root, tmp_path / "release.zip", "linux")
+
+    with zipfile.ZipFile(archive_path) as archive:
+        modes = {info.filename: (info.create_system, info.external_attr >> 16) for info in archive.infolist()}
+
+    executable = {
+        "sofa-harness-claude",
+        "python/bin/python3.12",
+        "lib/site-packages/claude_agent_sdk/_bundled/claude",
+    }
+    for name, (create_system, mode) in modes.items():
+        # create_system=3 is what makes unzip honour the mode bits on NTFS.
+        assert create_system == 3, name
+        expected = 0o100755 if name in executable else 0o100644
+        assert mode == expected, name
+        assert stat.S_IMODE(mode) == (0o755 if name in executable else 0o644)
+
+
+def test_bundler_refuses_a_symlinked_bundle(tmp_path):
+    root = tmp_path / "bundle"
+    (root / "lib").mkdir(parents=True)
+    (root / "real.py").write_text("x", encoding="utf-8")
+    (root / "lib" / "link.py").symlink_to(root / "real.py")
+
+    bundler = _bundler_module()
+    with pytest.raises(bundler.BundleError, match="symlink"):
+        bundler.write_executable_zip(root, tmp_path / "release.zip", "linux")
+
+
+def test_bundler_platform_triples_target_the_manylinux_2_28_baseline():
+    bundler = _bundler_module()
+    assert bundler.python_platform("linux", "amd64") == "x86_64-manylinux_2_28"
+    assert bundler.python_platform("linux", "arm64") == "aarch64-manylinux_2_28"
+    assert bundler.launcher_name("windows") == "sofa-harness-claude.cmd"
+    assert bundler.bundled_claude_name("windows") == "claude.exe"
+    with pytest.raises(bundler.BundleError):
+        bundler.python_platform("plan9", "amd64")
+
+
+def test_bundler_requires_the_vendored_claude_binary_when_shipping_the_sdk(tmp_path):
+    bundler = _bundler_module()
+    site_packages = tmp_path / "site-packages"
+    (site_packages / "claude_agent_sdk" / "_bundled").mkdir(parents=True)
+
+    # Missing binary is fatal when the SDK is bundled: the bundle must never
+    # silently depend on a host-installed Claude Code CLI.
+    with pytest.raises(bundler.BundleError, match="_bundled"):
+        bundler.enforce_bundled_claude(site_packages, "linux", require=True)
+    assert bundler.enforce_bundled_claude(site_packages, "linux", require=False) is None
+
+
+def test_bundler_uv_commands_survive_a_slow_mirror(monkeypatch):
+    """uv's 30s default HTTP timeout aborts the 178MB claude-agent-sdk wheel.
+
+    Every uv invocation must therefore carry a generous timeout and retry budget,
+    while an operator-provided UV_HTTP_TIMEOUT still wins.
+    """
+    bundler = _bundler_module()
+    captured = []
+
+    def fake_run(cmd, **kwargs):
+        captured.append((cmd, kwargs))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(bundler.subprocess, "run", fake_run)
+    monkeypatch.delenv("UV_HTTP_TIMEOUT", raising=False)
+    monkeypatch.delenv("UV_HTTP_RETRIES", raising=False)
+
+    bundler._run(["uv", "pip", "install", "sofa-harness-claude"])
+
+    assert len(captured) == 1
+    _, kwargs = captured[0]
+    assert kwargs["check"] is True
+    env = kwargs["env"]
+    assert int(env["UV_HTTP_TIMEOUT"]) >= 60
+    assert int(env["UV_HTTP_RETRIES"]) >= 2
+
+    monkeypatch.setenv("UV_HTTP_TIMEOUT", "42")
+    bundler._run(["uv", "pip", "install", "sofa-harness-claude"])
+    assert captured[1][1]["env"]["UV_HTTP_TIMEOUT"] == "42"

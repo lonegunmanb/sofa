@@ -124,7 +124,30 @@ harness "agy" {
     mode = "auto" # "auto"(默认) | "acp" | "key"
   }
 }
+
+# OpenAI Codex CLI 插件（Stage 9 Track B，自带 rust-v 系列静态 CLI，无需宿主预装）
+harness "codex" {
+  options = {
+    auth_mode   = "host" # "host"(复用本机 `codex login` 的 CODEX_HOME/Keyring) | "provider"(注入 model_provider 凭据)
+    codex_home  = null   # 可选：覆盖宿主 CODEX_HOME 探测（仅 auth_mode = "host" 生效）
+    wire_api    = "responses" # "responses"(默认) | "completions"；"completions" 会被明确拒绝并返回 400
+  }
+}
+
+# Anthropic Claude Code 插件（Stage 9 Track B，自带 CPython + claude-agent-sdk + `_bundled/claude`）
+harness "claude" {
+  options = {
+    auth_mode = "host" # "host"(复用本机 `~/.claude` / OS Keychain 登录) | "provider"(经 loopback 认证代理注入凭据)
+  }
+}
 ```
+
+`harness "codex"` / `harness "claude"` 凭据矩阵（Stage 9 Track B 冻结契约）：
+
+- `auth_mode = "provider"`：只从 `provider` 块读取凭据，**不**触碰宿主 `~/.codex` / `~/.claude`；`harness.env_refs` 出现任何 provider 凭据键即报错，避免双重凭据来源。
+- `auth_mode = "host"`：**强制** `sandbox { runtime = "host" }`（`docs/stage9/codex-and-claude-harness-plugins-design.md` §凭据矩阵）。容器内会话直接 `401`，且 `harness options` 无法覆盖该判定（不存在 options 测试后门）。
+- Codex 宿主模式以**只读**方式复用原 `CODEX_HOME`：会话设置全部通过 `-c key=value` 传给 `codex app-server`，并对宿主 `config.toml` 中已存在的 `[mcp_servers.<name>]` 逐个追加 `-c mcp_servers.<name>.enabled=false` 做反污染；`<CODEX_HOME>/config.toml` 字节级不变。
+- Claude 插件自带 CPython 与 `_bundled/claude`（`manylinux_2_17`），因此容器基础镜像必须 **glibc**（文档/Tier 2 固定 `docker.io/library/golang:1.27`，禁止 alpine）；安装产物保证无符号链接、入口 `0755`。
 
 `runtime = "host"` 契约（宿主直跑）：
 

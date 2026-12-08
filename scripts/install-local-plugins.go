@@ -1,10 +1,13 @@
 //go:build ignore
 
 // Command install-local-plugins cross-builds and atomically installs local
-// sofa-harness-copilot and sofa-harness-agy plugin bundles into
+// sofa-harness-copilot, sofa-harness-agy, sofa-harness-codex and
+// sofa-harness-claude plugin bundles into
 // <plugin-dir>/sofa-harness-<name>/<os>_<arch>/ so sofa server --dev and
 // internal/harness/installer discover them directly in local plugin mode.
-// -host installs for the current machine (equivalent to -os runtime.GOOS -arch runtime.GOARCH).
+// -host installs for the current machine (equivalent to -os runtime.GOOS -arch runtime.GOARCH);
+// every bundle is self-contained, so neither mode needs a pre-installed codex
+// CLI, claude CLI or Python runtime.
 package main
 
 import (
@@ -22,6 +25,7 @@ import (
 	"time"
 
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	"github.com/lonegunmanb/sofa/scripts/plugininstall"
 )
 
 func main() {
@@ -44,9 +48,13 @@ func run() error {
 	runtimeBinFlag := flag.String("runtime-bin", "podman", "container runtime binary for platform detection")
 	copilotBinFlag := flag.String("copilot-linux-bin", "", "path to a pre-downloaded Linux copilot binary (overrides copilot-sdk bundler)")
 	copilotSrcFlag := flag.String("copilot-src", "", "Go package or local stub path to cross-compile as bin/copilot (overrides copilot-sdk bundler)")
-	cacheDirFlag := flag.String("cache-dir", filepath.Join(".sofa", "cache"), "cache directory for copilot-sdk bundler artifacts")
-	skipAgySDKFlag := flag.Bool("skip-agy-sdk", false, "pass --skip-sdk to build_linux_bundle.py")
-	onlyFlag := flag.String("only", "", "optional filter: copilot or agy (empty installs both)")
+	cacheDirFlag := flag.String("cache-dir", filepath.Join(".sofa", "cache"), "cache directory for plugin bundler artifacts")
+	skipAgySDKFlag := flag.Bool("skip-agy-sdk", false, "pass --skip-sdk to the sofa-harness-agy bundler")
+	codexBinFlag := flag.String("codex-linux-bin", "", "path to a pre-downloaded codex binary (overrides the pinned release download)")
+	codexSrcFlag := flag.String("codex-src", "", "Go package or local stub directory cross-compiled as bin/codex (overrides the pinned release download)")
+	skipClaudeSDKFlag := flag.Bool("skip-claude-sdk", false, "pass --skip-sdk to the sofa-harness-claude bundler")
+	onlyFlag := &plugininstall.NamesFlag{}
+	flag.Var(onlyFlag, "only", "optional filter: copilot, agy, codex, claude (repeatable or comma separated; empty installs all four)")
 	printTargetFlag := flag.Bool("print-target", false, "print the resolved <os>/<arch> target and exit without building")
 	flag.Parse()
 
@@ -54,9 +62,13 @@ func run() error {
 		return errors.New("-copilot-linux-bin and -copilot-src are mutually exclusive")
 	}
 
-	only := strings.TrimSpace(strings.ToLower(*onlyFlag))
-	if only != "" && only != "copilot" && only != "agy" {
-		return fmt.Errorf("unsupported -only %q: expected copilot, agy, or empty", *onlyFlag)
+	if strings.TrimSpace(*codexBinFlag) != "" && strings.TrimSpace(*codexSrcFlag) != "" {
+		return errors.New("-codex-linux-bin and -codex-src are mutually exclusive")
+	}
+
+	selected, err := plugininstall.ResolveSelection(*onlyFlag)
+	if err != nil {
+		return err
 	}
 
 	targetOS, arch, hostMode, err := resolveTargetPlatform(*hostFlag, strings.TrimSpace(*targetOSFlag), strings.TrimSpace(*archFlag), strings.TrimSpace(*runtimeBinFlag))
@@ -87,14 +99,24 @@ func run() error {
 
 	fmt.Printf("Target platform: %s/%s (host mode: %t)\nPlugin dir: %s\n", targetOS, arch, hostMode, pluginDir)
 
-	if only == "" || only == "copilot" {
+	if selected["copilot"] {
 		if err := buildAndInstallCopilot(repoRoot, pluginDir, cacheDir, targetOS, arch, strings.TrimSpace(*copilotBinFlag), strings.TrimSpace(*copilotSrcFlag)); err != nil {
 			return fmt.Errorf("install sofa-harness-copilot: %w", err)
 		}
 	}
-	if only == "" || only == "agy" {
+	if selected["agy"] {
 		if err := buildAndInstallAgy(repoRoot, pluginDir, targetOS, arch, hostMode, *skipAgySDKFlag); err != nil {
 			return fmt.Errorf("install sofa-harness-agy: %w", err)
+		}
+	}
+	if selected["codex"] {
+		if err := buildAndInstallCodex(repoRoot, pluginDir, targetOS, arch, strings.TrimSpace(*codexBinFlag), strings.TrimSpace(*codexSrcFlag)); err != nil {
+			return fmt.Errorf("install sofa-harness-codex: %w", err)
+		}
+	}
+	if selected["claude"] {
+		if err := buildAndInstallClaude(repoRoot, pluginDir, targetOS, arch, *skipClaudeSDKFlag); err != nil {
+			return fmt.Errorf("install sofa-harness-claude: %w", err)
 		}
 	}
 	return nil
@@ -249,7 +271,7 @@ func buildAndInstallCopilot(repoRoot, pluginDir, cacheDir, targetOS, arch, copil
 	}
 
 	copilotModuleDir := filepath.Join(repoRoot, "plugins", exeName)
-	tmpModFile, err := prepareIsolatedCopilotModFiles(repoRoot, copilotModuleDir, stageParent)
+	tmpModFile, err := prepareIsolatedGoPluginModFiles(repoRoot, copilotModuleDir, stageParent, exeName)
 	if err != nil {
 		return fmt.Errorf("prepare isolated go.mod/go.sum: %w", err)
 	}
@@ -485,6 +507,146 @@ func hostAgyLauncher(targetOS, pluginDir string) string {
 	}, "\n")
 }
 
+// buildAndInstallCodex stages the self-contained codex bundle: the plugin
+// binary plus the official static bin/codex[.exe], so neither containers nor
+// host mode needs a pre-installed codex CLI.
+func buildAndInstallCodex(repoRoot, pluginDir, targetOS, arch, codexBin, codexSrc string) error {
+	const exeName = "sofa-harness-codex"
+	entryName := plugininstall.CodexEntryName(targetOS)
+	pluginBase := filepath.Join(pluginDir, exeName)
+	if err := os.MkdirAll(pluginBase, 0o755); err != nil {
+		return fmt.Errorf("create plugin base dir %q: %w", pluginBase, err)
+	}
+
+	stageParent, err := os.MkdirTemp(pluginBase, ".stage-*")
+	if err != nil {
+		return fmt.Errorf("create staging dir: %w", err)
+	}
+	defer func() { _ = removeAllSafe(stageParent) }()
+
+	moduleDir := filepath.Join(repoRoot, "plugins", exeName)
+	// -codex-src accepts a directory or a Go package pattern; resolve both
+	// against the plugin module before handing them to the bundler.
+	if codexSrc != "" {
+		resolvedSrc, resolveErr := plugininstall.ResolveCodexSrc(moduleDir, codexSrc, exec.LookPath)
+		if resolveErr != nil {
+			return resolveErr
+		}
+		codexSrc = resolvedSrc
+	}
+	if codexBin != "" {
+		resolvedBin, resolveErr := validateExplicitBinary(codexBin, "codex")
+		if resolveErr != nil {
+			return resolveErr
+		}
+		codexBin = resolvedBin
+	}
+
+	buildArgs := plugininstall.CodexBundleArgs(stageParent, targetOS, arch, codexBin, codexSrc)
+	tmpModFile, err := prepareIsolatedGoPluginModFiles(repoRoot, moduleDir, stageParent, exeName)
+	if err != nil {
+		return fmt.Errorf("prepare isolated go.mod/go.sum: %w", err)
+	}
+
+	cmd := exec.Command("go", buildArgs...)
+	cmd.Dir = moduleDir
+	cmd.Env = withGoFlags(os.Environ(), "-modfile="+tmpModFile)
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("go %s: %w", strings.Join(buildArgs, " "), err)
+	}
+
+	destDir := plugininstall.StageDir(pluginBase, targetOS, arch)
+	if err := atomicReplaceDir(filepath.Join(stageParent, exeName), destDir); err != nil {
+		return err
+	}
+	if err := verifyRegularEntrypoint(destDir, entryName); err != nil {
+		return err
+	}
+	// The bundle must ship its own codex CLI: a host-installed one would
+	// silently change behaviour between container and host runs.
+	if err := plugininstall.VerifyRegularEntrypoint(filepath.Join(destDir, "bin"), "codex"+executableSuffix(targetOS)); err != nil {
+		return err
+	}
+	fmt.Printf("Installed %s/%s -> %s\n", targetOS, entryName, destDir)
+	return nil
+}
+
+// buildAndInstallClaude stages the self-contained claude bundle: standalone
+// CPython 3.12 plus the claude-agent-sdk wheel with its vendored Claude Code
+// binary, so no global claude CLI or Python is required.
+func buildAndInstallClaude(repoRoot, pluginDir, targetOS, arch string, skipSDK bool) error {
+	const exeName = "sofa-harness-claude"
+	entryName := plugininstall.ClaudeEntryName(targetOS)
+	pluginBase := filepath.Join(pluginDir, exeName)
+	if err := os.MkdirAll(pluginBase, 0o755); err != nil {
+		return fmt.Errorf("create plugin base dir %q: %w", pluginBase, err)
+	}
+
+	stageParent, err := os.MkdirTemp(pluginBase, ".stage-*")
+	if err != nil {
+		return fmt.Errorf("create staging dir: %w", err)
+	}
+	defer func() { _ = removeAllSafe(stageParent) }()
+
+	claudeDir := filepath.Join(repoRoot, "plugins", exeName)
+	if err := runPythonBundler(claudeDir, plugininstall.ClaudeBundleArgs(stageParent, targetOS, arch, skipSDK)); err != nil {
+		return err
+	}
+
+	destDir := plugininstall.StageDir(pluginBase, targetOS, arch)
+	if err := atomicReplaceDir(filepath.Join(stageParent, exeName), destDir); err != nil {
+		return err
+	}
+	if err := verifyRegularEntrypoint(destDir, entryName); err != nil {
+		return err
+	}
+	if err := plugininstall.VerifyTreeHasNoSymlinks(destDir); err != nil {
+		return err
+	}
+	fmt.Printf("Installed %s/%s -> %s\n", targetOS, entryName, destDir)
+	return nil
+}
+
+// runPythonBundler executes a plugin bundler script with uv when available and
+// a plain python interpreter otherwise.
+func runPythonBundler(scriptDir string, args []string) error {
+	var cmd *exec.Cmd
+	if _, err := exec.LookPath("uv"); err == nil {
+		cmd = exec.Command("uv", append([]string{"run", "python"}, args...)...)
+	} else if _, err := exec.LookPath("python3"); err == nil {
+		cmd = exec.Command("python3", args...)
+	} else if _, err := exec.LookPath("python"); err == nil {
+		cmd = exec.Command("python", args...)
+	} else {
+		return errors.New("neither uv, python3, nor python was found on PATH")
+	}
+	cmd.Dir = scriptDir
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s failed: %w", filepath.Base(args[0]), err)
+	}
+	return nil
+}
+
+// validateExplicitBinary resolves and sanity-checks an explicitly supplied binary.
+func validateExplicitBinary(explicitBin, name string) (string, error) {
+	resolved, err := filepath.Abs(strings.TrimSpace(explicitBin))
+	if err != nil {
+		return "", fmt.Errorf("resolve -%s binary: %w", name, err)
+	}
+	info, statErr := os.Stat(resolved)
+	if statErr != nil {
+		return "", fmt.Errorf("stat -%s binary %q: %w", name, resolved, statErr)
+	}
+	if !info.Mode().IsRegular() {
+		return "", fmt.Errorf("-%s binary %q must be a regular file", name, resolved)
+	}
+	return resolved, nil
+}
+
 func atomicReplaceDir(stagedDir, destDir string) error {
 	if _, err := os.Stat(stagedDir); err != nil {
 		return fmt.Errorf("staged bundle %q missing: %w", stagedDir, err)
@@ -603,13 +765,16 @@ func isWithin(root, target string) bool {
 	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
-func prepareIsolatedCopilotModFiles(repoRoot, copilotModuleDir, stageParent string) (string, error) {
-	modBytes, err := os.ReadFile(filepath.Join(copilotModuleDir, "go.mod"))
+// prepareIsolatedGoPluginModFiles rewrites the plugin module's `=> ../..`
+// replace directive to an absolute repo path so it builds from a staging dir,
+// and merges the plugin and root go.sum files into one temporary sum file.
+func prepareIsolatedGoPluginModFiles(repoRoot, pluginModuleDir, stageParent, name string) (string, error) {
+	modBytes, err := os.ReadFile(filepath.Join(pluginModuleDir, "go.mod"))
 	if err != nil {
 		return "", err
 	}
 	replaced := strings.ReplaceAll(string(modBytes), "=> ../..", "=> "+filepath.ToSlash(repoRoot))
-	tmpMod := filepath.Join(stageParent, "copilot.mod")
+	tmpMod := filepath.Join(stageParent, name+".mod")
 	if err := os.WriteFile(tmpMod, []byte(replaced), 0o644); err != nil {
 		return "", err
 	}
@@ -617,7 +782,7 @@ func prepareIsolatedCopilotModFiles(repoRoot, copilotModuleDir, stageParent stri
 	seen := make(map[string]struct{})
 	var merged strings.Builder
 	for _, sumPath := range []string{
-		filepath.Join(copilotModuleDir, "go.sum"),
+		filepath.Join(pluginModuleDir, "go.sum"),
 		filepath.Join(repoRoot, "go.sum"),
 	} {
 		data, readErr := os.ReadFile(sumPath)
@@ -641,7 +806,7 @@ func prepareIsolatedCopilotModFiles(repoRoot, copilotModuleDir, stageParent stri
 		}
 	}
 
-	tmpSum := filepath.Join(stageParent, "copilot.sum")
+	tmpSum := filepath.Join(stageParent, name+".sum")
 	if err := os.WriteFile(tmpSum, []byte(merged.String()), 0o644); err != nil {
 		return "", err
 	}

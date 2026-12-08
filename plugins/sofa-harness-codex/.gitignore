@@ -1,0 +1,4 @@
+# Build output of scripts/build-bundle.go
+/sofa-harness-codex
+/sofa-harness-codex.exe
+/dist/

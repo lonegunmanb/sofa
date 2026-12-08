@@ -1,0 +1,1245 @@
+package server
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
+	"github.com/lonegunmanb/sofa-harness-codex/internal/appserver"
+	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+)
+
+const (
+	harnessName    = "sofa-harness-codex"
+	defaultVersion = "0.1.0"
+	protocolVer    = 1
+	// hostToolTimeout bounds a blocked MCP host-tool round trip.
+	hostToolTimeout = 30 * time.Minute
+	// hookTimeout bounds a blocked PreToolUse/PostToolUse round trip.
+	hookTimeout = 10 * time.Minute
+	// eventBuffer bounds the per-turn notification queue.
+	eventBuffer = 8192
+)
+
+// Option customizes a Server for tests.
+type Option func(*Server)
+
+// WithExecPath overrides plugin executable discovery.
+func WithExecPath(fn func() (string, error)) Option {
+	return func(s *Server) {
+		if fn != nil {
+			s.execPath = fn
+		}
+	}
+}
+
+// WithLookPath overrides PATH lookup.
+func WithLookPath(fn func(string) (string, error)) Option {
+	return func(s *Server) {
+		if fn != nil {
+			s.lookPath = fn
+		}
+	}
+}
+
+// WithContainerDetector overrides sandbox-container detection.
+func WithContainerDetector(fn containerDetector) Option {
+	return func(s *Server) {
+		if fn != nil {
+			s.isContainer = fn
+		}
+	}
+}
+
+// WithVersion overrides the reported harness version.
+func WithVersion(version string) Option {
+	return func(s *Server) {
+		if strings.TrimSpace(version) != "" {
+			s.version = strings.TrimSpace(version)
+		}
+	}
+}
+
+// WithCodexResolver overrides how the bundled codex executable is located.
+func WithCodexResolver(fn codexResolver) Option {
+	return func(s *Server) {
+		if fn != nil {
+			s.resolveCodex = fn
+		}
+	}
+}
+
+// WithClock overrides the event clock.
+func WithClock(fn func() time.Time) Option {
+	return func(s *Server) {
+		if fn != nil {
+			s.clock = fn
+		}
+	}
+}
+
+// Server implements the 7-RPC AgentHarness service on top of codex app-server.
+type Server struct {
+	harnessv1.UnimplementedAgentHarnessServer
+
+	version      string
+	execPath     func() (string, error)
+	lookPath     func(string) (string, error)
+	isContainer  containerDetector
+	clock        func() time.Time
+	resolveCodex codexResolver
+
+	mu       sync.Mutex
+	sessions map[string]*session
+}
+
+// New constructs a Server.
+func New(opts ...Option) *Server {
+	s := &Server{
+		version:      defaultVersion,
+		execPath:     os.Executable,
+		lookPath:     lookPathDefault,
+		isContainer:  detectContainer,
+		clock:        time.Now,
+		resolveCodex: resolveCodexBinary,
+		sessions:     make(map[string]*session),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+// GetCapabilities implements the capability handshake.
+func (s *Server) GetCapabilities(context.Context, *harnessv1.GetCapabilitiesRequest) (*harnessv1.GetCapabilitiesResponse, error) {
+	return &harnessv1.GetCapabilitiesResponse{
+		HarnessName:            harnessName,
+		HarnessVersion:         s.version,
+		ProtocolVersion:        protocolVer,
+		SupportedProviderTypes: []string{"openai", "azure"},
+		SupportsSessionResume:  true,
+		SupportsMcpServers:     true,
+		SupportsMcpResources:   false,
+		SupportsSkills:         true,
+	}, nil
+}
+
+// sessionOptionsCarrier keeps the resolved option snapshot on the session.
+type resolvedSession struct {
+	auth    authResolution
+	opts    sessionOptions
+	exec    string
+	codex   string
+	home    string
+	dir     string
+	sandbox string
+}
+
+// OpenSession creates or resumes a codex thread.
+func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequest) (*harnessv1.OpenSessionResponse, error) {
+	opts, optErr := parseOptions(req.GetHarnessOptionsJson())
+	if optErr != nil {
+		return &harnessv1.OpenSessionResponse{Error: optErr}, nil
+	}
+	if strings.TrimSpace(req.GetModel()) == "" {
+		return &harnessv1.OpenSessionResponse{Error: invalidArgument("model is required")}, nil
+	}
+	container := s.isContainer()
+	auth, authErr := resolveAuth(req, opts, container)
+	if authErr != nil {
+		return &harnessv1.OpenSessionResponse{Error: authErr}, nil
+	}
+	execPath, err := s.execPath()
+	if err != nil {
+		return &harnessv1.OpenSessionResponse{Error: invalidArgument("resolve plugin executable: %v", err)}, nil
+	}
+	codexBin, err := s.resolveCodex(opts, s.execPath, s.lookPath)
+	if err != nil {
+		return &harnessv1.OpenSessionResponse{Error: errorDetail(
+			harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, 500,
+			"bundled codex executable is missing: %v", err)}, nil
+	}
+
+	sandboxMode := "danger-full-access"
+	if strings.EqualFold(strings.TrimSpace(req.GetPermissionMode()), "read_only") {
+		sandboxMode = "read-only"
+	}
+
+	resumeID := strings.TrimSpace(req.GetResumeSessionId())
+	storeRoot := sessionStoreRoot(req.GetSessionStoreDirectory())
+	sessDir, home, findErr := locateSession(storeRoot, resumeID, auth)
+	if findErr != nil {
+		return &harnessv1.OpenSessionResponse{Error: findErr}, nil
+	}
+	cwd := strings.TrimSpace(req.GetWorkingDirectory())
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+
+	sess := &session{
+		server:    s,
+		dir:       sessDir,
+		home:      home,
+		codexBin:  codexBin,
+		execPath:  execPath,
+		cwd:       cwd,
+		hostTools: filterHostTools(req.GetHostTools(), req.GetAvailableTools(), req.GetExcludedTools()),
+		readOnly:  sandboxMode == "read-only",
+		sandbox:   sandboxMode,
+		toolNames: map[string]string{},
+	}
+	if br, brokerErr := startBroker(sess, filepath.Join(sessDir, "run")); brokerErr != nil {
+		_ = os.RemoveAll(sessDir)
+		return &harnessv1.OpenSessionResponse{Error: errorDetail(
+			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "start bridge socket: %v", brokerErr)}, nil
+	} else {
+		sess.broker = br
+	}
+
+	cfg := codexConfig{
+		Executable:     execPath,
+		SocketPath:     sess.broker.Path(),
+		ProviderTable:  auth.ProviderConfigToml,
+		ProviderName:   auth.ProviderName,
+		Model:          req.GetModel(),
+		SandboxMode:    sandboxMode,
+		TrustedProject: cwd,
+		MCPServers:     req.GetMcpServers(),
+	}
+	appArgs := []string{"app-server"}
+	if auth.CodexHome != "" {
+		// Host login: the operator's CODEX_HOME is reused read-only so keyring
+		// and auth.json keep working, so session settings travel as -c flags
+		// and pre-existing mcp_servers tables are disabled, never rewritten.
+		appArgs = cfg.overrideArgs(rogueMCPNames(filepath.Join(home, "config.toml")))
+	} else if err := writeConfig(home, cfg); err != nil {
+		sess.cleanup()
+		return &harnessv1.OpenSessionResponse{Error: errorDetail(
+			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "write codex config: %v", err)}, nil
+	}
+
+	env := mergeEnv(sanitizeChildEnv(os.Environ()), auth.ExtraEnv)
+	env = mergeEnv(env, map[string]string{"CODEX_HOME": home, "RUST_LOG": "error", "RUST_BACKTRACE": "0"})
+
+	client, startErr := appserver.Start(ctx, appserver.Options{
+		Command:        codexBin,
+		Args:           appArgs,
+		Env:            env,
+		Dir:            cwd,
+		OnNotification: sess.onNotification,
+		OnRequest:      sess.onServerRequest,
+	})
+	if startErr != nil {
+		sess.cleanup()
+		return &harnessv1.OpenSessionResponse{Error: classifyCodexError(startErr)}, nil
+	}
+	sess.client = client
+
+	initCtx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
+	if err := client.Call(initCtx, "initialize", appserver.InitializeParams{
+		ClientInfo: appserver.ClientInfo{Name: harnessName, Title: "sofa", Version: s.version},
+		Capabilities: &appserver.InitializeCapabilities{
+			ExperimentalAPI: true,
+		},
+	}, nil); err != nil {
+		stderrTail := client.Stderr()
+		sess.cleanup()
+		detail := classifyCodexError(err)
+		if stderrTail != "" {
+			detail.Message = strings.TrimSpace(detail.Message + " | stderr: " + truncate(stderrTail, 1500))
+		}
+		return &harnessv1.OpenSessionResponse{Error: detail}, nil
+	}
+
+	model := req.GetModel()
+	if wire := strings.TrimSpace(req.GetProvider().GetWireModel()); wire != "" {
+		model = wire
+	}
+	resumed := false
+	var threadID string
+	if resumeID != "" {
+		var resumedThread appserver.ThreadStartResult
+		resumeParams := appserver.ThreadResumeParams{
+			ThreadID:       resumeID,
+			Model:          model,
+			ModelProvider:  auth.ProviderName,
+			Cwd:            cwd,
+			ApprovalPolicy: "never",
+			Sandbox:        sandboxMode,
+		}
+		if err := client.Call(initCtx, "thread/resume", resumeParams, &resumedThread); err != nil {
+			sess.cleanup()
+			detail := classifyCodexError(err)
+			if detail.Category == harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL {
+				detail = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
+					"resume codex thread %q: %s", resumeID, detail.Message)
+			}
+			return &harnessv1.OpenSessionResponse{Error: detail}, nil
+		}
+		threadID = resumedThread.Thread.ID
+		if threadID == "" {
+			threadID = resumeID
+		}
+		resumed = true
+	} else {
+		var started appserver.ThreadStartResult
+		startParams := appserver.ThreadStartParams{
+			Model:                 model,
+			ModelProvider:         auth.ProviderName,
+			Cwd:                   cwd,
+			DeveloperInstructions: req.GetSystemPrompt(),
+			ApprovalPolicy:        "never",
+			Sandbox:               sandboxMode,
+		}
+		if err := client.Call(initCtx, "thread/start", startParams, &started); err != nil {
+			sess.cleanup()
+			return &harnessv1.OpenSessionResponse{Error: classifyCodexError(err)}, nil
+		}
+		threadID = started.Thread.ID
+		if threadID == "" {
+			sess.cleanup()
+			return &harnessv1.OpenSessionResponse{Error: errorDetail(
+				harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex returned an empty thread id")}, nil
+		}
+	}
+
+	sess.id = threadID
+	sess.model = model
+	sess.effort = strings.TrimSpace(req.GetReasoningEffort())
+	if err := writeThreadRecord(sessDir, threadID); err != nil {
+		sess.cleanup()
+		return &harnessv1.OpenSessionResponse{Error: errorDetail(
+			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "persist thread record: %v", err)}, nil
+	}
+
+	s.mu.Lock()
+	s.sessions[threadID] = sess
+	s.mu.Unlock()
+
+	return &harnessv1.OpenSessionResponse{SessionId: threadID, Resumed: resumed}, nil
+}
+
+// RunTurn executes one turn and streams events back to the host.
+func (s *Server) RunTurn(stream harnessv1.AgentHarness_RunTurnServer) error {
+	first, err := stream.Recv()
+	if err != nil {
+		return err
+	}
+	start := first.GetStartTurn()
+	if start == nil {
+		return status.Error(codes.InvalidArgument, "the first RunTurn frame must be StartTurnRequest")
+	}
+	sess := s.session(start.GetSessionId())
+	if sess == nil {
+		_ = stream.Send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_TurnResult{
+			TurnResult: &harnessv1.TurnResult{
+				TurnId: start.GetTurnId(),
+				Error: errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
+					"unknown session %q", start.GetSessionId()),
+			},
+		}})
+		return nil
+	}
+
+	router := newTurnRouter()
+	sess.beginTurn(stream, router, start.GetTurnId())
+	defer sess.endTurn()
+
+	go func() {
+		for {
+			frame, recvErr := stream.Recv()
+			if recvErr != nil {
+				router.close()
+				return
+			}
+			router.deliver(frame)
+		}
+	}()
+
+	result := sess.runTurn(stream.Context(), start)
+	_ = sess.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_TurnResult{TurnResult: result}})
+	return nil
+}
+
+// AbortTurn interrupts the in-flight codex turn.
+func (s *Server) AbortTurn(ctx context.Context, req *harnessv1.AbortTurnRequest) (*harnessv1.AbortTurnResponse, error) {
+	sess := s.session(req.GetSessionId())
+	if sess == nil {
+		return &harnessv1.AbortTurnResponse{Error: errorDetail(
+			harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "unknown session %q", req.GetSessionId())}, nil
+	}
+	if err := sess.interrupt(ctx); err != nil {
+		return &harnessv1.AbortTurnResponse{Error: classifyCodexError(err)}, nil
+	}
+	return &harnessv1.AbortTurnResponse{}, nil
+}
+
+// ResumeSession acknowledges that the session is still alive.
+func (s *Server) ResumeSession(_ context.Context, req *harnessv1.ResumeSessionRequest) (*harnessv1.ResumeSessionResponse, error) {
+	if s.session(req.GetSessionId()) == nil {
+		return &harnessv1.ResumeSessionResponse{Error: errorDetail(
+			harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404, "unknown session %q", req.GetSessionId())}, nil
+	}
+	return &harnessv1.ResumeSessionResponse{}, nil
+}
+
+// ReadMCPResource is unsupported by codex; the host must handle resources.
+func (s *Server) ReadMCPResource(_ context.Context, req *harnessv1.ReadMCPResourceRequest) (*harnessv1.ReadMCPResourceResponse, error) {
+	return &harnessv1.ReadMCPResourceResponse{Error: errorDetail(
+		harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, 501,
+		"codex app-server does not expose MCP resources for %q", req.GetUri())}, nil
+}
+
+// CloseSession terminates the codex process and removes scratch state.
+func (s *Server) CloseSession(_ context.Context, req *harnessv1.CloseSessionRequest) (*harnessv1.CloseSessionResponse, error) {
+	s.mu.Lock()
+	sess := s.sessions[req.GetSessionId()]
+	delete(s.sessions, req.GetSessionId())
+	s.mu.Unlock()
+	if sess == nil {
+		return &harnessv1.CloseSessionResponse{}, nil
+	}
+	sess.shutdown()
+	return &harnessv1.CloseSessionResponse{}, nil
+}
+
+func (s *Server) session(id string) *session {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if sess, ok := s.sessions[id]; ok {
+		return sess
+	}
+	return nil
+}
+
+// ---- session -------------------------------------------------------------
+
+// session is one live codex thread plus its bridge plumbing.
+type session struct {
+	server   *Server
+	id       string
+	dir      string
+	home     string
+	execPath string
+	codexBin string
+	cwd      string
+	model    string
+	effort   string
+	sandbox  string
+	readOnly bool
+
+	client *appserver.Client
+	broker *broker
+
+	hostTools []*harnessv1.HostToolSpec
+
+	sendMu sync.Mutex
+	stream harnessv1.AgentHarness_RunTurnServer
+	router *turnRouter
+	turnID string
+	seq    int64
+
+	notes    chan appserver.Notification
+	turnDone chan appserver.TurnCompleted
+	turnErrs chan appserver.ErrorNotification
+
+	eventsMu  sync.Mutex
+	finalText strings.Builder
+	msgID     string
+	toolNames map[string]string
+	stateMu   sync.Mutex
+}
+
+// beginTurn installs the streaming state for one turn.
+func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router *turnRouter, turnID string) {
+	s.sendMu.Lock()
+	s.stream = stream
+	s.sendMu.Unlock()
+	s.notes = make(chan appserver.Notification, eventBuffer)
+	s.turnDone = make(chan appserver.TurnCompleted, 1)
+	s.turnErrs = make(chan appserver.ErrorNotification, 8)
+	s.eventsMu.Lock()
+	s.finalText.Reset()
+	s.msgID = ""
+	s.eventsMu.Unlock()
+
+	s.mu().Lock()
+	s.router = router
+	s.turnID = turnID
+	s.mu().Unlock()
+}
+
+// endTurn clears the streaming state.
+func (s *session) endTurn() {
+	s.sendMu.Lock()
+	s.stream = nil
+	s.sendMu.Unlock()
+	s.mu().Lock()
+	s.router = nil
+	s.turnID = ""
+	s.mu().Unlock()
+}
+
+func (s *session) mu() *sync.Mutex { return &s.stateMu }
+
+// send writes a frame to the host when a turn is active.
+func (s *session) send(frame *harnessv1.PluginTurnFrame) error {
+	s.sendMu.Lock()
+	defer s.sendMu.Unlock()
+	if s.stream == nil {
+		return nil
+	}
+	return s.stream.Send(frame)
+}
+
+// emitEvent sends one SessionEvent.
+func (s *session) emitEvent(mutate func(*harnessv1.SessionEvent)) error {
+	s.sendMu.Lock()
+	if s.stream == nil {
+		s.sendMu.Unlock()
+		return nil
+	}
+	s.seq++
+	event := &harnessv1.SessionEvent{
+		EventId:           fmt.Sprintf("codex-%s-%d", s.id, s.seq),
+		TimestampUnixNano: s.server.clock().UnixNano(),
+	}
+	mutate(event)
+	stream := s.stream
+	s.sendMu.Unlock()
+	return stream.Send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_Event{Event: event}})
+}
+
+// onNotification routes codex notifications into per-turn queues.
+func (s *session) onNotification(method string, params json.RawMessage) {
+	switch method {
+	case "turn/completed":
+		var payload appserver.TurnCompleted
+		if err := json.Unmarshal(params, &payload); err != nil {
+			return
+		}
+		select {
+		case s.turnDone <- payload:
+		default:
+		}
+	case "error":
+		var payload appserver.ErrorNotification
+		if err := json.Unmarshal(params, &payload); err != nil {
+			return
+		}
+		if s.turnErrs != nil {
+			select {
+			case s.turnErrs <- payload:
+			default:
+			}
+		}
+	default:
+		if s.notes == nil {
+			return
+		}
+		select {
+		case s.notes <- appserver.Notification{Method: method, Params: params}:
+		default:
+		}
+	}
+}
+
+// onServerRequest answers codex-initiated approval requests.
+func (s *session) onServerRequest(method string, _ json.RawMessage) (any, *appserver.RPCError) {
+	switch method {
+	case "item/commandExecution/requestApproval", "execCommandApproval", "applyPatchApproval",
+		"item/fileChange/requestApproval":
+		// approvals never happen with approval_policy=never; decline defensively.
+		return map[string]any{"decision": "decline"}, nil
+	case "mcpServer/elicitation/request":
+		return map[string]any{"action": "decline"}, nil
+	default:
+		return nil, &appserver.RPCError{Code: -32601, Message: "unsupported server request: " + method}
+	}
+}
+
+// runTurn drives one codex turn to completion.
+func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest) *harnessv1.TurnResult {
+	result := &harnessv1.TurnResult{TurnId: start.GetTurnId()}
+	if s.client == nil {
+		result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "session is not connected")
+		return result
+	}
+	if s.notes == nil {
+		result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "turn was not initialized")
+		return result
+	}
+
+	params := appserver.TurnStartParams{
+		ThreadID:       s.id,
+		Input:          []appserver.TextUserInput{{Type: "text", Text: start.GetPrompt()}},
+		Model:          s.model,
+		Effort:         s.effort,
+		ApprovalPolicy: "never",
+		Cwd:            s.cwd,
+		SandboxPolicy:  s.sandboxPolicyValue(),
+	}
+	var started appserver.TurnStartResult
+	if err := s.client.Call(ctx, "turn/start", params, &started); err != nil {
+		result.Error = classifyCodexError(err)
+		return result
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			_ = s.interrupt(context.Background())
+			result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, 499, "turn cancelled")
+			result.FinalContent = s.collected()
+			return result
+		case note := <-s.notes:
+			s.handleNotification(note)
+		case completed := <-s.turnDone:
+			// Notifications are queued strictly before turn/completed, so drain
+			// the remainder to keep every delta in the streamed transcript.
+			s.drainNotes()
+			return s.finishTurn(start.GetTurnId(), completed)
+		case failure := <-s.turnErrs:
+			if !failure.WillRetry && failure.Error != nil {
+				s.emitEvent(func(e *harnessv1.SessionEvent) {
+					e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
+					e.Text = truncate(failure.Error.Message, 2000)
+				})
+			}
+		}
+	}
+}
+
+// drainNotes flushes notifications that arrived before turn/completed.
+func (s *session) drainNotes() {
+	for {
+		select {
+		case note := <-s.notes:
+			s.handleNotification(note)
+		default:
+			return
+		}
+	}
+}
+
+// handleNotification converts one codex notification into sofa events.
+func (s *session) handleNotification(note appserver.Notification) {
+	switch note.Method {
+	case "item/agentMessage/delta":
+		var delta appserver.AgentMessageDelta
+		if err := json.Unmarshal(note.Params, &delta); err != nil {
+			return
+		}
+		s.eventsMu.Lock()
+		s.finalText.WriteString(delta.Delta)
+		s.eventsMu.Unlock()
+		_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
+			e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA
+			e.MessageId = delta.ItemID
+			e.Text = delta.Delta
+		})
+	case "item/reasoning/textDelta":
+		var delta appserver.ReasoningTextDelta
+		if err := json.Unmarshal(note.Params, &delta); err != nil {
+			return
+		}
+		_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
+			e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA
+			e.MessageId = delta.ItemID
+			e.Text = delta.Delta
+		})
+	case "item/started", "item/completed":
+		var payload appserver.ItemNotification
+		if err := json.Unmarshal(note.Params, &payload); err != nil {
+			return
+		}
+		s.handleItem(note.Method == "item/started", payload.Item)
+	case "thread/tokenUsage/updated":
+		var usage appserver.TokenUsageNotification
+		if err := json.Unmarshal(note.Params, &usage); err != nil {
+			return
+		}
+		last := usage.TokenUsage.LastTokenUsage
+		_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
+			e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_USAGE
+			e.Usage = &harnessv1.TokenUsage{
+				Model:           s.model,
+				InputTokens:     last.InputTokens,
+				OutputTokens:    last.OutputTokens,
+				ReasoningTokens: last.ReasoningOutputTokens,
+				CacheReadTokens: last.CachedInputTokens,
+			}
+		})
+	}
+}
+
+// handleItem converts a thread item lifecycle transition into sofa events.
+func (s *session) handleItem(started bool, item appserver.ThreadItem) {
+	toolName := itemToolName(item)
+	if toolName == "" {
+		if !started && item.Type == "agentMessage" {
+			s.eventsMu.Lock()
+			full := item.Text
+			if full == "" {
+				full = s.finalText.String()
+			}
+			s.msgID = item.ID
+			s.finalText.Reset()
+			s.finalText.WriteString(full)
+			s.eventsMu.Unlock()
+			_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
+				e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_ASSISTANT_MESSAGE
+				e.MessageId = item.ID
+				e.Text = full
+			})
+		}
+		return
+	}
+	if started {
+		s.stateMu.Lock()
+		s.toolNames[item.ID] = toolName
+		s.stateMu.Unlock()
+		args := item.Arguments
+		if len(args) == 0 && len(item.Command) > 0 {
+			args = item.Command
+		}
+		_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
+			e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
+			e.ToolCallId = item.ID
+			e.ToolName = toolName
+			e.ArgumentsJson = args
+		})
+		return
+	}
+	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
+		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
+		e.ToolCallId = item.ID
+		e.ToolName = toolName
+		e.ResultJson = item.Output
+		if item.Status == "failed" {
+			e.ErrorMessage = "tool execution failed"
+		}
+	})
+}
+
+// finishTurn builds the final result for a completed turn.
+func (s *session) finishTurn(turnID string, completed appserver.TurnCompleted) *harnessv1.TurnResult {
+	result := &harnessv1.TurnResult{TurnId: turnID}
+	s.eventsMu.Lock()
+	result.FinalContent = s.finalText.String()
+	result.AssistantMessageId = s.msgID
+	s.eventsMu.Unlock()
+	if completed.Turn.Error != nil && strings.TrimSpace(completed.Turn.Error.Message) != "" {
+		result.Error = classifyMessage(completed.Turn.Error.Message, 0)
+		return result
+	}
+	if completed.Turn.Status == "failed" {
+		result.Error = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex turn failed without an error message")
+	}
+	return result
+}
+
+// collected returns the assistant text accumulated so far.
+func (s *session) collected() string {
+	s.eventsMu.Lock()
+	defer s.eventsMu.Unlock()
+	return s.finalText.String()
+}
+
+// sandboxPolicyValue maps the session sandbox mode onto a turn sandbox policy.
+func (s *session) sandboxPolicyValue() *appserver.SandboxPolicy {
+	if s.readOnly {
+		return appserver.ReadOnlySandbox()
+	}
+	return appserver.DangerFullAccess()
+}
+
+// interrupt cancels the in-flight codex turn.
+func (s *session) interrupt(ctx context.Context) error {
+	if s.client == nil {
+		return nil
+	}
+	sendCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	return s.client.Call(sendCtx, "turn/interrupt", appserver.TurnInterruptParams{ThreadID: s.id}, nil)
+}
+
+// hostToolList renders the host tools for codex's MCP tool discovery.
+func (s *session) hostToolList() []controlTool {
+	out := make([]controlTool, 0, len(s.hostTools))
+	for _, spec := range s.hostTools {
+		schema := spec.GetParametersJsonSchema()
+		if len(schema) == 0 {
+			schema = []byte(`{"type":"object","properties":{}}`)
+		}
+		out = append(out, controlTool{
+			Name:        spec.GetName(),
+			Description: spec.GetDescription(),
+			InputSchema: json.RawMessage(schema),
+		})
+	}
+	return out
+}
+
+// findHostTool looks up a declared host tool by name.
+func (s *session) findHostTool(name string) *harnessv1.HostToolSpec {
+	for _, spec := range s.hostTools {
+		if spec.GetName() == name {
+			return spec
+		}
+	}
+	return nil
+}
+
+// callHostTool forwards an MCP tool call to the host over RunTurn.
+func (s *session) callHostTool(req controlRequest) controlResponse {
+	name := strings.TrimSpace(req.Tool)
+	if name == "" {
+		return controlResponse{Error: "call_tool requires a tool name"}
+	}
+	if s.findHostTool(name) == nil {
+		return controlResponse{Error: "unknown host tool " + name}
+	}
+	router := s.currentRouter()
+	if router == nil {
+		return controlResponse{Error: "no active turn for host tool " + name}
+	}
+	callID := strings.TrimSpace(req.CallID)
+	if callID == "" {
+		callID = newCallID("tool")
+	}
+	ch := router.registerTool(callID)
+	defer router.dropTool(callID)
+
+	args := req.Args
+	if len(args) == 0 {
+		args = []byte("{}")
+	}
+	if err := s.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_InvokeHostTool{
+		InvokeHostTool: &harnessv1.InvokeHostToolRequest{
+			ToolCallId:    callID,
+			ToolName:      name,
+			ArgumentsJson: args,
+		},
+	}}); err != nil {
+		return controlResponse{Error: "send host tool request: " + err.Error()}
+	}
+
+	select {
+	case resp := <-ch:
+		payload, err := json.Marshal(map[string]any{"text": resp.GetTextResultForLlm()})
+		if err != nil {
+			return controlResponse{Error: err.Error()}
+		}
+		return controlResponse{
+			ResultType: int32(resp.GetResultType()),
+			Text:       string(payload),
+			HandlerErr: resp.GetHandlerError(),
+			OK:         true,
+		}
+	case <-time.After(hostToolTimeout):
+		return controlResponse{Error: "host tool " + name + " timed out"}
+	case <-router.closedCh():
+		return controlResponse{Error: "turn ended before host tool " + name + " completed"}
+	}
+}
+
+// gateTool asks the host whether a built-in tool may run.
+func (s *session) gateTool(ctx context.Context, req controlRequest) controlResponse {
+	name := strings.TrimSpace(req.Tool)
+	if name == "" {
+		return controlResponse{Error: "pre_tool_use requires a tool name"}
+	}
+	if isHostTool(name) || s.findHostTool(name) != nil {
+		// Anti-double-interception: host tools never pass through agent hooks.
+		return controlResponse{Allow: true, OK: true}
+	}
+	router := s.currentRouter()
+	if router == nil {
+		return controlResponse{Allow: true, OK: true}
+	}
+	hookID := strings.TrimSpace(req.HookID)
+	if hookID == "" {
+		hookID = newCallID("hook")
+	}
+	ch := router.registerHook(hookID)
+	defer router.dropHook(hookID)
+
+	args := req.Args
+	if len(args) == 0 {
+		args = []byte("{}")
+	}
+	if err := s.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_PreToolUse{
+		PreToolUse: &harnessv1.PreToolUseRequest{
+			HookCallId:    hookID,
+			ToolCallId:    req.CallID,
+			ToolName:      name,
+			ArgumentsJson: args,
+		},
+	}}); err != nil {
+		return controlResponse{Error: "send pre-tool-use request: " + err.Error()}
+	}
+
+	select {
+	case decision := <-ch:
+		return controlResponse{
+			Allow:       decision.GetAllow(),
+			Reason:      decision.GetDenyReason(),
+			Context:     decision.GetAdditionalContext(),
+			UpdatedArgs: json.RawMessage(decision.GetModifiedArgumentsJson()),
+			OK:          true,
+		}
+	case <-time.After(hookTimeout):
+		return controlResponse{Allow: false, Reason: "sofa host did not answer the pre-tool-use gate in time"}
+	case <-router.closedCh():
+		return controlResponse{Allow: false, Reason: "sofa host turn ended before the tool gate resolved"}
+	}
+}
+
+// afterTool reports a completed tool execution to the host.
+func (s *session) afterTool(_ context.Context, req controlRequest) controlResponse {
+	name := strings.TrimSpace(req.Tool)
+	if name == "" || isHostTool(name) || s.findHostTool(name) != nil {
+		return controlResponse{OK: true}
+	}
+	router := s.currentRouter()
+	if router == nil {
+		return controlResponse{OK: true}
+	}
+	hookID := strings.TrimSpace(req.HookID)
+	if hookID == "" {
+		hookID = newCallID("hook")
+	}
+	succeeded := true
+	if req.Succeeded != nil {
+		succeeded = *req.Succeeded
+	}
+	_ = s.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_PostToolUse{
+		PostToolUse: &harnessv1.PostToolUseRequest{
+			HookCallId:   hookID,
+			ToolCallId:   req.CallID,
+			ToolName:     name,
+			Succeeded:    succeeded,
+			ErrorMessage: req.Error,
+		},
+	}})
+	waitCh := router.registerAck(hookID)
+	defer router.dropAck(hookID)
+	select {
+	case <-waitCh:
+	case <-time.After(30 * time.Second):
+	case <-router.closedCh():
+	}
+	return controlResponse{OK: true}
+}
+
+func (s *session) currentRouter() *turnRouter {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.router
+}
+
+// cleanup releases bridge resources for a failed OpenSession.
+func (s *session) cleanup() {
+	if s.client != nil {
+		_ = s.client.Close()
+		s.client = nil
+	}
+	if s.broker != nil {
+		_ = s.broker.Close()
+		s.broker = nil
+	}
+}
+
+// shutdown releases all session resources.
+func (s *session) shutdown() {
+	s.cleanup()
+	if s.dir != "" {
+		_ = os.RemoveAll(s.dir)
+	}
+}
+
+// ---- helpers -------------------------------------------------------------
+
+// turnRouter correlates host replies with plugin requests within one turn.
+type turnRouter struct {
+	mu     sync.Mutex
+	hooks  map[string]chan *harnessv1.PreToolUseDecision
+	tools  map[string]chan *harnessv1.InvokeHostToolResponse
+	acks   map[string]chan struct{}
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newTurnRouter() *turnRouter {
+	return &turnRouter{
+		hooks:  make(map[string]chan *harnessv1.PreToolUseDecision),
+		tools:  make(map[string]chan *harnessv1.InvokeHostToolResponse),
+		acks:   make(map[string]chan struct{}),
+		closed: make(chan struct{}),
+	}
+}
+
+func (r *turnRouter) closedCh() <-chan struct{} { return r.closed }
+
+func (r *turnRouter) close() {
+	if r == nil {
+		return
+	}
+	r.once.Do(func() { close(r.closed) })
+}
+
+func (r *turnRouter) registerHook(id string) chan *harnessv1.PreToolUseDecision {
+	ch := make(chan *harnessv1.PreToolUseDecision, 1)
+	r.mu.Lock()
+	r.hooks[id] = ch
+	r.mu.Unlock()
+	return ch
+}
+
+func (r *turnRouter) dropHook(id string) {
+	r.mu.Lock()
+	delete(r.hooks, id)
+	r.mu.Unlock()
+}
+
+func (r *turnRouter) registerTool(id string) chan *harnessv1.InvokeHostToolResponse {
+	ch := make(chan *harnessv1.InvokeHostToolResponse, 1)
+	r.mu.Lock()
+	r.tools[id] = ch
+	r.mu.Unlock()
+	return ch
+}
+
+func (r *turnRouter) dropTool(id string) {
+	r.mu.Lock()
+	delete(r.tools, id)
+	r.mu.Unlock()
+}
+
+func (r *turnRouter) registerAck(id string) chan struct{} {
+	ch := make(chan struct{}, 1)
+	r.mu.Lock()
+	r.acks[id] = ch
+	r.mu.Unlock()
+	return ch
+}
+
+func (r *turnRouter) dropAck(id string) {
+	r.mu.Lock()
+	delete(r.acks, id)
+	r.mu.Unlock()
+}
+
+// deliver routes one inbound host frame to the waiting caller.
+func (r *turnRouter) deliver(frame *harnessv1.HostTurnFrame) {
+	if frame == nil {
+		return
+	}
+	switch payload := frame.GetPayload().(type) {
+	case *harnessv1.HostTurnFrame_PreToolUseDecision:
+		decision := payload.PreToolUseDecision
+		r.mu.Lock()
+		ch := r.hooks[decision.GetHookCallId()]
+		r.mu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- decision:
+			default:
+			}
+		}
+	case *harnessv1.HostTurnFrame_InvokeHostToolResponse:
+		resp := payload.InvokeHostToolResponse
+		r.mu.Lock()
+		ch := r.tools[resp.GetToolCallId()]
+		r.mu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- resp:
+			default:
+			}
+		}
+	case *harnessv1.HostTurnFrame_PostToolUseAck:
+		ack := payload.PostToolUseAck
+		r.mu.Lock()
+		ch := r.acks[ack.GetHookCallId()]
+		r.mu.Unlock()
+		if ch != nil {
+			select {
+			case ch <- struct{}{}:
+			default:
+			}
+		}
+	}
+}
+
+// itemToolName maps a thread item to the tool name it represents, or "".
+func itemToolName(item appserver.ThreadItem) string {
+	switch item.Type {
+	case "commandExecution":
+		return "shell"
+	case "fileChange":
+		return "apply_patch"
+	case "mcpToolCall":
+		if item.Server != "" && item.Tool != "" {
+			return hostToolPrefix + item.Tool
+		}
+		return item.Tool
+	case "webSearch":
+		return "web_search"
+	default:
+		return ""
+	}
+}
+
+// filterHostTools applies the host's available/excluded tool filters.
+func filterHostTools(specs []*harnessv1.HostToolSpec, available, excluded *harnessv1.ToolFilter) []*harnessv1.HostToolSpec {
+	if len(specs) == 0 {
+		return nil
+	}
+	allow := map[string]struct{}{}
+	if available.GetConfigured() {
+		for _, name := range available.GetNames() {
+			allow[name] = struct{}{}
+		}
+	}
+	deny := map[string]struct{}{}
+	if excluded.GetConfigured() {
+		for _, name := range excluded.GetNames() {
+			deny[name] = struct{}{}
+		}
+	}
+	out := make([]*harnessv1.HostToolSpec, 0, len(specs))
+	for _, spec := range specs {
+		name := spec.GetName()
+		if name == "" {
+			continue
+		}
+		if len(allow) > 0 {
+			if _, ok := allow[name]; !ok {
+				continue
+			}
+		}
+		if _, blocked := deny[name]; blocked {
+			continue
+		}
+		out = append(out, spec)
+	}
+	return out
+}
+
+// sessionStoreRoot resolves where per-session state lives.
+func sessionStoreRoot(configured string) string {
+	root := strings.TrimSpace(configured)
+	if root == "" {
+		root = os.TempDir()
+	}
+	return filepath.Join(root, "harness-codex")
+}
+
+// locateSession returns the state directory and codex home for a session.
+func locateSession(storeRoot, resumeID string, auth authResolution) (string, string, *harnessv1.ErrorDetail) {
+	sessionsDir := filepath.Join(storeRoot, "sessions")
+	if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
+		return "", "", errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500,
+			"create session store %q: %v", sessionsDir, err)
+	}
+	if resumeID != "" {
+		if dir, ok := findThreadDir(sessionsDir, resumeID); ok {
+			home := auth.CodexHome
+			if home == "" {
+				home = filepath.Join(dir, "codex-home")
+			}
+			return dir, home, nil
+		}
+		return "", "", errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
+			"no local state for codex thread %q", resumeID)
+	}
+	dir := filepath.Join(sessionsDir, newSessionToken())
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500,
+			"create session dir %q: %v", dir, err)
+	}
+	home := auth.CodexHome
+	if home == "" {
+		home = filepath.Join(dir, "codex-home")
+	}
+	return dir, home, nil
+}
+
+// threadRecord is the durable thread-to-directory mapping.
+type threadRecord struct {
+	ThreadID string `json:"thread_id"`
+}
+
+func writeThreadRecord(dir, threadID string) error {
+	payload, err := json.Marshal(threadRecord{ThreadID: threadID})
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "thread.json"), payload, 0o600)
+}
+
+// findThreadDir locates the session directory that owns threadID.
+func findThreadDir(sessionsDir, threadID string) (string, bool) {
+	entries, err := os.ReadDir(sessionsDir)
+	if err != nil {
+		return "", false
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() {
+			names = append(names, entry.Name())
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		dir := filepath.Join(sessionsDir, name)
+		payload, readErr := os.ReadFile(filepath.Join(dir, "thread.json"))
+		if readErr != nil {
+			continue
+		}
+		var record threadRecord
+		if json.Unmarshal(payload, &record) == nil && record.ThreadID == threadID {
+			return dir, true
+		}
+	}
+	return "", false
+}
+
+// newSessionToken returns a random 16-byte hex token.
+func newSessionToken() string {
+	buf := make([]byte, 16)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("sess-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(buf)
+}
+
+// newCallID mints a correlation id for a hook or tool call.
+func newCallID(prefix string) string {
+	buf := make([]byte, 8)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Sprintf("%s-%d", prefix, time.Now().UnixNano())
+	}
+	return prefix + "-" + hex.EncodeToString(buf)
+}
+
+// lookPathDefault wraps exec.LookPath without importing os/exec elsewhere.
+func lookPathDefault(name string) (string, error) {
+	return execLookPath(name)
+}
