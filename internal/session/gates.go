@@ -758,8 +758,11 @@ func isAllowedDuringHumanPause(toolName string, kind HostToolKind) bool {
 }
 
 func isReadOnlyBuiltInTool(toolName string) bool {
-	switch strings.TrimSpace(toolName) {
-	case "view", "read_file", "grep", "grep_search", "glob", "glob_files", "list_dir", "find_by_name", "ls", "search":
+	// Harnesses disagree on casing for the same built-in tool (Claude Code reports
+	// Read/Grep/Glob/LS/NotebookRead, Copilot reports lowercase names), so normalize
+	// before matching to avoid locking read-only tools behind Gate 1.
+	switch strings.ToLower(strings.TrimSpace(toolName)) {
+	case "view", "read", "read_file", "notebookread", "grep", "grep_search", "glob", "glob_files", "list_dir", "find_by_name", "ls", "search":
 		return true
 	default:
 		return false

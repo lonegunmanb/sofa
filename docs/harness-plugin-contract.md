@@ -491,6 +491,27 @@ type Opener interface {
 
 ---
 
+## 6.1 四插件矩阵与 `scripts/install-local-plugins.go`
+
+`scripts/install-local-plugins.go`（`//go:build ignore`，以 `go run` 执行）与 `tflint` 式远端 `source` + `version` 下载并列，是四个内置插件的两个安装入口之一：
+
+| 插件 | 语言/运行时 | 自带 payload | 安装产物 |
+| --- | --- | --- | --- |
+| `sofa-harness-copilot` | Go（独立 Module） | 无（Node 侧由 SDK 负责） | `<plugin_dir>/sofa-harness-copilot/<os>_<arch>/sofa-harness-copilot` |
+| `sofa-harness-agy` | Python（`uv` 管理） | 依赖 `uv sync` 产物 | `<plugin_dir>/sofa-harness-agy/<os>_<arch>/…` |
+| `sofa-harness-codex` | Go（独立 Module） | 固定 `rust-v` 版本静态 `codex` CLI（SHA-256 表校验） | `<plugin_dir>/sofa-harness-codex/<os>_<arch>/{sofa-harness-codex,bin/codex}` |
+| `sofa-harness-claude` | Python（`uv` 管理） | stand-alone CPython + `claude-agent-sdk` wheel + `_bundled/claude` | `<plugin_dir>/sofa-harness-claude/<os>_<arch>/{sofa-harness-claude,_bundled/claude,…}` |
+
+安装器契约（Stage 9 Track B `132` 冻结）：
+
+- `-only <name>` 可重复，缺省安装全部四个插件；每个插件在**独立 stage 目录**构建后再重命名为 `<os>_<arch>`，失败不污染 `<plugin_dir>`。
+- `-host` 只构建当前宿主平台，用于本机 Tier 2 用例；缺省构建 Linux/amd64（容器用例）。
+- `-skip-agy-sdk` / `-skip-claude-sdk` 保留既有语义：跳过 SDK 依赖解析，仅安装插件外壳（离线/受限网络环境）。
+- `-codex-linux-bin <path>` 与 `-codex-src <pkg|dir>` 二选一：前者直接使用已下载的 `codex` 二进制，后者既接受源码目录也接受 Go 包路径（内部 `go list -f '{{.Dir}}'` 解析），产物统一落在 `bin/codex`。
+- 产物**禁止符号链接**，插件入口固定 `0755`；`_bundled/claude` 必须可执行且为 glibc（`manylinux_2_17`）二进制，因此容器基座只能用 glibc 镜像（Tier 2 固定 `docker.io/library/golang:1.27`）。
+- Claude 构建需拉取 ~178MB `claude-agent-sdk` wheel，`build_linux_bundle.py` 因此把 `uv` 的 HTTP 预算提升到 `UV_HTTP_TIMEOUT=120` / `UV_HTTP_RETRIES=2`（仍尊重显式覆盖）；包索引不可达时 Tier 2 用例按**具名 skip**跳过而非失败，其他构建错误一律 `t.Fatal`。
+
+
 ## 7. 同仓隔离孵化与零摩擦拆仓策略（In-Repo Incubation → Standalone Split）
 
 在 `harness.proto` 接口与全链路业务尚未完全稳定前，为避免每次微调协议都跨多个仓库发版联调，同时**坚守 `sofa` 引擎零内置特例、零内部耦合**的铁律，采用**“物理同仓孵化、编译与运行期严格外部化”**布局：

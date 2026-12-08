@@ -1,0 +1,585 @@
+"""ClaudeAgentBackend: real claude-agent-sdk session wiring for the sofa harness."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from dataclasses import dataclass, field
+from typing import Any, Awaitable, Callable, Protocol
+
+from sofa.harness.v1 import harness_pb2
+
+from sofa_harness_claude import HARNESS_NAME
+from sofa_harness_claude.auth import (
+    AuthResolution,
+    child_env_with_proxy,
+    default_is_container,
+    resolve_auth,
+)
+from sofa_harness_claude.backend import (
+    AgentSession,
+    AuthenticationError,
+    SessionOpenParams,
+    TurnCallbacks,
+    TurnOutcome,
+    UnsupportedCapabilityError,
+    resolve_wire_model,
+)
+from sofa_harness_claude.proxy import AuthProxy
+from sofa_harness_claude.scrub import Scrubber, default_scrubber
+
+HOST_TOOL_PREFIX = "mcp__sofa__"
+HOST_MCP_SERVER_NAME = "sofa"
+PERMISSION_MODE_DEFAULT = "default"
+PERMISSION_MODE_READ_ONLY = "read_only"
+
+# Built-in Claude Code tools the harness can allow-list.
+BUILTIN_TOOL_NAMES = (
+    "Task",
+    "Agent",
+    "Bash",
+    "BashOutput",
+    "KillBash",
+    "Glob",
+    "Grep",
+    "LS",
+    "Read",
+    "NotebookRead",
+    "Edit",
+    "MultiEdit",
+    "Write",
+    "NotebookEdit",
+    "WebFetch",
+    "WebSearch",
+    "TodoWrite",
+    "SlashCommand",
+    "ExitPlanMode",
+)
+# Tools force-denied for read-only (QC) sessions; Agent/Task are included so a
+# sub-agent can never regain write access behind the parent's back.
+READ_ONLY_DENIED_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Agent", "Task")
+WRITE_TOOL_NAMES = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookWrite"})
+
+
+class SDKUnavailableError(RuntimeError):
+    """Raised when claude-agent-sdk is not importable in the plugin runtime."""
+
+
+@dataclass(slots=True)
+class ClaudeRuntime:
+    """Everything needed to construct a Claude SDK session."""
+
+    options: Any
+    env: dict[str, str]
+    host_tool_names: dict[str, str] = field(default_factory=dict)
+    permission_mode: str = PERMISSION_MODE_DEFAULT
+    bridge: "HostToolBridge | None" = None
+
+
+def select_tools(params: SessionOpenParams) -> list[str] | None:
+    """Allow-list built-in tools; an explicit empty allow-list stays empty."""
+    if not params.available_tools_configured:
+        return None
+    requested = set(params.available_tools)
+    return [name for name in BUILTIN_TOOL_NAMES if name in requested]
+
+
+def select_disallowed_tools(params: SessionOpenParams) -> list[str]:
+    denied = set(params.excluded_tools)
+    if params.is_read_only:
+        denied.update(READ_ONLY_DENIED_TOOLS)
+    return sorted(denied)
+
+
+def is_host_tool(tool_name: str, host_tool_names: dict[str, str] | set[str]) -> bool:
+    if tool_name.startswith(HOST_TOOL_PREFIX):
+        return True
+    return tool_name in host_tool_names
+
+
+def restore_host_tool_name(tool_name: str) -> str:
+    if tool_name.startswith(HOST_TOOL_PREFIX):
+        return tool_name[len(HOST_TOOL_PREFIX) :]
+    return tool_name
+
+
+def _load_sdk() -> Any:
+    try:
+        import claude_agent_sdk  # noqa: F401
+    except ModuleNotFoundError as exc:  # pragma: no cover - exercised via monkeypatch
+        raise SDKUnavailableError(
+            "claude-agent-sdk is not installed in this plugin runtime"
+        ) from exc
+    return claude_agent_sdk
+
+
+def build_claude_runtime(
+    params: SessionOpenParams,
+    resolution: AuthResolution,
+    proxy_base_url: str,
+    scrubber: Scrubber | None = None,
+) -> ClaudeRuntime:
+    """Construct real ClaudeAgentOptions from the resolved credential plan."""
+    sdk = _load_sdk()
+    scrub = scrubber or default_scrubber
+
+    env = child_env_with_proxy(resolution, proxy_base_url) if resolution.proxy is not None else dict(resolution.child_env)
+    env["CLAUDE_CONFIG_DIR"] = resolution.claude_config_dir
+
+    host_tools = list(params.host_tools)
+    host_tool_map = {f"{HOST_TOOL_PREFIX}{spec.name}": spec.name for spec in host_tools}
+
+    mcp_servers: dict[str, Any] = {}
+    allowed_tools: list[str] = []
+    bridge: HostToolBridge | None = None
+    if host_tools:
+        server, bridge = _build_host_mcp_server(sdk, host_tools)
+        mcp_servers[HOST_MCP_SERVER_NAME] = server
+        allowed_tools.extend(host_tool_map.keys())
+    mcp_servers.update(_external_mcp_servers(params))
+
+    selected = select_tools(params)
+    options = sdk.ClaudeAgentOptions(
+        cwd=params.working_directory or None,
+        model=resolve_wire_model(params) or None,
+        system_prompt=params.system_prompt or None,
+        env=env,
+        # Container-root safe: default mode + can_use_tool instead of bypass.
+        permission_mode=PERMISSION_MODE_DEFAULT,
+        setting_sources=[],
+        strict_mcp_config=True,
+        include_partial_messages=True,
+        mcp_servers=mcp_servers,
+        allowed_tools=allowed_tools,
+        disallowed_tools=select_disallowed_tools(params),
+        max_turns=int(params.harness_options.get("max_turns") or 0) or None,
+        resume=params.resume_session_id or None,
+    )
+    if selected is not None:
+        options.tools = selected
+    return ClaudeRuntime(
+        options=options, env=env, host_tool_names=host_tool_map, bridge=bridge
+    )
+
+
+def _build_host_mcp_server(
+    sdk: Any, host_tools: list[harness_pb2.HostToolSpec]
+) -> tuple[Any, "HostToolBridge"]:
+    """Expose sofa host tools as an in-process SDK MCP server named `sofa`.
+
+    The raw McpSdkServerConfig must reach `options.mcp_servers` unwrapped: the CLI
+    transport JSON-serializes every entry, so any wrapper object is rejected.
+    """
+    bridge = HostToolBridge()
+    sdk_tools = []
+    for spec in host_tools:
+        schema = _schema_from_spec(spec)
+        sdk_tools.append(
+            sdk.tool(spec.name, spec.description or f"sofa host tool {spec.name}", schema)(
+                bridge.make_handler(spec.name)
+            )
+        )
+    server = sdk.create_sdk_mcp_server(
+        name=HOST_MCP_SERVER_NAME, version="1.0.0", tools=sdk_tools
+    )
+    return server, bridge
+
+
+def _schema_from_spec(spec: harness_pb2.HostToolSpec) -> dict[str, Any]:
+    """Return the host JSON Schema verbatim for the SDK MCP tool.
+
+    The SDK accepts a raw JSON Schema dict, which is the only form that keeps
+    `required`, `enum`, item schemas and `additionalProperties`. Flattening the
+    properties into `{name: python_type}` would silently mark every host tool
+    parameter as required, so a valid sofa_checkpoint call carrying only
+    `completed` and `next_steps` would be rejected client-side.
+    """
+    raw = getattr(spec, "parameters_json_schema", b"")
+    if raw:
+        try:
+            decoded = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            decoded = None
+        if isinstance(decoded, dict) and decoded.get("type") == "object":
+            schema = dict(decoded)
+            if not isinstance(schema.get("properties"), dict):
+                schema["properties"] = {}
+            return schema
+    return {"type": "object", "properties": {}}
+
+
+def _external_mcp_servers(params: SessionOpenParams) -> dict[str, Any]:
+    servers: dict[str, Any] = {}
+    for config in params.mcp_servers:
+        name = (config.name or "").strip()
+        if not name:
+            continue
+        transport = config.WhichOneof("transport")
+        if transport == "http":
+            servers[name] = {"type": "http", "url": config.http.url, "headers": dict(config.http.headers)}
+        elif transport == "stdio":
+            servers[name] = {
+                "type": "stdio",
+                "command": config.stdio.command,
+                "args": list(config.stdio.args),
+                "env": dict(config.stdio.env),
+            }
+    return servers
+
+
+class HostToolBridge:
+    """Routes SDK MCP tool calls onto the active turn's host-tool callbacks."""
+
+    def __init__(self) -> None:
+        self.callbacks: TurnCallbacks | None = None
+        self.calls: list[tuple[str, dict[str, Any]]] = []
+
+    def bind(self, callbacks: TurnCallbacks | None) -> None:
+        self.callbacks = callbacks
+
+    def make_handler(self, tool_name: str) -> Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]:
+        async def handler(args: dict[str, Any]) -> dict[str, Any]:
+            callbacks = self.callbacks
+            if callbacks is None:
+                return {"content": [{"type": "text", "text": "no active sofa turn"}], "is_error": True}
+            self.calls.append((tool_name, dict(args or {})))
+            response = await callbacks.invoke_host_tool(
+                "", tool_name, json.dumps(args or {}).encode("utf-8")
+            )
+            text = response.text_result_for_llm or ""
+            if response.handler_error:
+                return {"content": [{"type": "text", "text": response.handler_error}], "is_error": True}
+            return {"content": [{"type": "text", "text": text}], "is_error": False}
+
+        return handler
+
+
+ClientFactory = Callable[[Any], Any]
+
+
+class ClaudeAgentBackend:
+    """AgentBackend implementation backed by the official Claude Agent SDK."""
+
+    def __init__(
+        self,
+        is_container_fn: Callable[[str], bool] = default_is_container,
+        client_factory: ClientFactory | None = None,
+        proxy_factory: Callable[[Any], AuthProxy] = AuthProxy,
+        scrubber: Scrubber | None = None,
+    ) -> None:
+        self._is_container_fn = is_container_fn
+        self._client_factory = client_factory
+        self._proxy_factory = proxy_factory
+        self._scrubber = scrubber or default_scrubber
+
+    async def open_session(self, params: SessionOpenParams) -> tuple[str, bool, AgentSession]:
+        resolution = resolve_auth(params, is_container_fn=self._is_container_fn)
+        for secret in resolution.secrets:
+            self._scrubber.register(secret)
+
+        proxy: AuthProxy | None = None
+        base_url = ""
+        try:
+            if resolution.proxy is not None:
+                proxy = self._proxy_factory(resolution.proxy)
+                base_url = await proxy.start()
+            runtime = build_claude_runtime(params, resolution, base_url, scrubber=self._scrubber)
+        except BaseException:
+            if proxy is not None:
+                await proxy.aclose()
+            raise
+
+        session_id = params.session_id or f"sess-claude-{uuid.uuid4().hex[:16]}"
+        session = ClaudeAgentSession(
+            session_id=session_id,
+            params=params,
+            runtime=runtime,
+            proxy=proxy,
+            client_factory=self._client_factory,
+            scrubber=self._scrubber,
+        )
+        return session_id, bool(params.resume_session_id), session
+
+
+class ClaudeAgentSession:
+    """One Claude SDK client connection driving sofa turns."""
+
+    def __init__(
+        self,
+        session_id: str,
+        params: SessionOpenParams,
+        runtime: ClaudeRuntime,
+        proxy: AuthProxy | None = None,
+        client_factory: ClientFactory | None = None,
+        scrubber: Scrubber | None = None,
+    ) -> None:
+        self.session_id = session_id
+        self._params = params
+        self.runtime = runtime
+        self._proxy = proxy
+        self._client_factory = client_factory
+        self._scrubber = scrubber or default_scrubber
+        self._client: Any | None = None
+        self._callbacks: TurnCallbacks | None = None
+        self._turn_lock = asyncio.Lock()
+        self._closed = False
+        self._bridge = runtime.bridge
+
+    # ---- hooks -----------------------------------------------------------
+    async def _on_pre_tool_use(self, input_data: dict[str, Any], tool_use_id: str | None, _context: Any) -> dict[str, Any]:
+        tool_name = str(input_data.get("tool_name") or "")
+        if self._should_skip_hook(tool_name):
+            return {}
+        callbacks = self._callbacks
+        if callbacks is None:
+            return {}
+
+        if self._params.is_read_only and self._blocks_read_only(tool_name):
+            return _deny_hook(tool_name, "read-only QC session blocks write and sub-agent tools")
+
+        arguments = json.dumps(input_data.get("tool_input") or {}).encode("utf-8")
+        decision = await callbacks.pre_tool_use(tool_use_id or "", restore_host_tool_name(tool_name), arguments)
+        specific: dict[str, Any] = {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny" if not decision.allow else "allow",
+        }
+        if decision.deny_reason:
+            specific["permissionDecisionReason"] = self._scrubber.scrub(decision.deny_reason)
+        if decision.additional_context:
+            specific["additionalContext"] = self._scrubber.scrub(decision.additional_context)
+        if decision.modified_arguments_json:
+            try:
+                specific["updatedInput"] = json.loads(decision.modified_arguments_json.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                pass
+        return {"hookSpecificOutput": specific}
+
+    async def _on_post_tool_use(self, input_data: dict[str, Any], tool_use_id: str | None, _context: Any) -> dict[str, Any]:
+        tool_name = str(input_data.get("tool_name") or "")
+        if self._should_skip_hook(tool_name):
+            return {}
+        await self._report_tool_use(tool_name, tool_use_id, succeeded=True, error_message="")
+        return {}
+
+    async def _on_post_tool_use_failure(self, input_data: dict[str, Any], tool_use_id: str | None, _context: Any) -> dict[str, Any]:
+        tool_name = str(input_data.get("tool_name") or "")
+        if self._should_skip_hook(tool_name):
+            return {}
+        error = str(input_data.get("error") or input_data.get("tool_response") or "tool failed")
+        await self._report_tool_use(tool_name, tool_use_id, succeeded=False, error_message=error)
+        return {}
+
+    async def _report_tool_use(
+        self, tool_name: str, tool_use_id: str | None, *, succeeded: bool, error_message: str
+    ) -> None:
+        callbacks = self._callbacks
+        if callbacks is None:
+            return
+        await callbacks.post_tool_use(
+            tool_use_id or "", restore_host_tool_name(tool_name), succeeded, self._scrubber.scrub(error_message)
+        )
+
+    async def _allow_after_pre_hook(self, tool_name: str, input_data: dict[str, Any], _context: Any) -> Any:
+        """can_use_tool gate; the PreToolUse hook already asked the sofa host."""
+        sdk = _load_sdk()
+        if self._params.is_read_only and self._blocks_read_only(tool_name):
+            return sdk.PermissionResultDeny(message="read-only QC session blocks write tools", interrupt=False)
+        return sdk.PermissionResultAllow(updated_input=input_data)
+
+    def _blocks_read_only(self, tool_name: str) -> bool:
+        base = restore_host_tool_name(tool_name)
+        # Host tools are sofa-side gated, so they are never blocked here.
+        if tool_name.startswith(HOST_TOOL_PREFIX) or base in self.runtime.host_tool_names:
+            return False
+        if base in WRITE_TOOL_NAMES or base in READ_ONLY_DENIED_TOOLS:
+            return True
+        if base.startswith("mcp__"):
+            allowed = {
+                str(name)
+                for name in self._params.harness_options.get("readonly_mcp_tools", []) or []
+            }
+            return base not in allowed
+        return False
+
+    def _should_skip_hook(self, tool_name: str) -> bool:
+        # Anti-double-interception: host tools are already sofa-side.
+        if tool_name.startswith(HOST_TOOL_PREFIX):
+            return True
+        return tool_name in self.runtime.host_tool_names
+
+    # ---- client lifecycle ------------------------------------------------
+    def _client_options(self) -> Any:
+        options = self.runtime.options
+        sdk = _load_sdk()
+        if self._client_factory is not None:
+            return self._client_factory(options)
+        hooks = {
+            "PreToolUse": [sdk.HookMatcher(matcher=None, hooks=[self._on_pre_tool_use])],
+            "PostToolUse": [sdk.HookMatcher(matcher=None, hooks=[self._on_post_tool_use])],
+            "PostToolUseFailure": [sdk.HookMatcher(matcher=None, hooks=[self._on_post_tool_use_failure])],
+        }
+        options.hooks = hooks
+        options.can_use_tool = self._allow_after_pre_hook
+        return sdk.ClaudeSDKClient(options=options)
+
+    async def _ensure_client(self) -> Any:
+        if self._client is not None:
+            return self._client
+        client = self._client_options()
+        self._client = client
+        connect = getattr(client, "connect", None)
+        if connect is not None:
+            await connect()
+        elif hasattr(client, "__aenter__"):
+            await client.__aenter__()
+        return client
+
+    async def run_turn(self, turn_id: str, prompt: str, callbacks: TurnCallbacks) -> TurnOutcome:
+        if self._closed:
+            raise RuntimeError("session is closed")
+        async with self._turn_lock:
+            self._callbacks = callbacks
+            if self._bridge is not None:
+                self._bridge.bind(callbacks)
+            try:
+                client = await self._ensure_client()
+                await client.query(prompt)
+                return await self._consume(client, callbacks)
+            finally:
+                self._callbacks = None
+                if self._bridge is not None:
+                    self._bridge.bind(None)
+
+    async def _consume(self, client: Any, callbacks: TurnCallbacks) -> TurnOutcome:
+        sdk = _load_sdk()
+        text_parts: list[str] = []
+        message_id = ""
+        usage: Any | None = None
+        async for message in client.receive_response():
+            name = type(message).__name__
+            if isinstance(message, sdk.StreamEvent):
+                await self._emit_stream_event(message, callbacks)
+            elif isinstance(message, sdk.AssistantMessage):
+                message_id = message_id or f"msg-{uuid.uuid4().hex[:12]}"
+                for block in message.content:
+                    if isinstance(block, sdk.TextBlock):
+                        text_parts.append(block.text)
+                    elif isinstance(block, sdk.ThinkingBlock):
+                        await callbacks.emit_event(
+                            _event(
+                                harness_pb2.SESSION_EVENT_KIND_ASSISTANT_REASONING,
+                                message_id=message_id,
+                                text=self._scrubber.scrub(getattr(block, "thinking", "") or ""),
+                            )
+                        )
+                if getattr(message, "usage", None):
+                    usage = message.usage
+            elif isinstance(message, sdk.ResultMessage):
+                if getattr(message, "usage", None):
+                    usage = message.usage
+                if getattr(message, "result", None):
+                    text_parts = [message.result]
+            elif name == "SystemMessage":
+                pass
+        if usage is not None:
+            await callbacks.emit_event(_usage_event(self._scrubber, usage))
+        final = self._scrubber.scrub("".join(text_parts))
+        return TurnOutcome(assistant_message_id=message_id, final_content=final)
+
+    async def _emit_stream_event(self, message: Any, callbacks: TurnCallbacks) -> None:
+        event = getattr(message, "event", None) or {}
+        if not isinstance(event, dict):
+            return
+        if event.get("type") != "content_block_delta":
+            return
+        delta = event.get("delta") or {}
+        if not isinstance(delta, dict):
+            return
+        kind = delta.get("type")
+        if kind == "text_delta":
+            text = self._scrubber.scrub(str(delta.get("text") or ""))
+            if text:
+                await callbacks.emit_event(
+                    _event(harness_pb2.SESSION_EVENT_KIND_ASSISTANT_MESSAGE_DELTA, text=text)
+                )
+        elif kind == "thinking_delta":
+            text = self._scrubber.scrub(str(delta.get("thinking") or ""))
+            if text:
+                await callbacks.emit_event(
+                    _event(harness_pb2.SESSION_EVENT_KIND_ASSISTANT_REASONING_DELTA, text=text)
+                )
+
+    async def interrupt(self) -> None:
+        client = self._client
+        if client is not None and hasattr(client, "interrupt"):
+            try:
+                await client.interrupt()
+            except Exception:
+                pass
+
+    async def resume(self) -> None:
+        # The SDK resumes through options.resume; a live client keeps its thread.
+        return None
+
+    async def read_mcp_resource(self, server_name: str, uri: str) -> list[harness_pb2.MCPResourceContent]:
+        raise UnsupportedCapabilityError("claude harness does not expose MCP resources for reading")
+
+    async def close(self) -> None:
+        self._closed = True
+        client = self._client
+        self._client = None
+        if client is not None:
+            for method_name in ("disconnect", "close", "__aexit__"):
+                method = getattr(client, method_name, None)
+                if method is None:
+                    continue
+                try:
+                    result = method(None, None, None) if method_name == "__aexit__" else method()
+                    if asyncio.iscoroutine(result):
+                        await result
+                    break
+                except Exception:
+                    continue
+        if self._proxy is not None:
+            await self._proxy.aclose()
+            self._proxy = None
+
+
+def _deny_hook(tool_name: str, reason: str) -> dict[str, Any]:
+    return {
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": reason,
+        }
+    }
+
+
+def _event(kind: int, *, message_id: str = "", text: str = "") -> harness_pb2.SessionEvent:
+    return harness_pb2.SessionEvent(
+        event_id=f"evt-{uuid.uuid4().hex[:16]}",
+        kind=kind,
+        message_id=message_id,
+        text=text,
+    )
+
+
+def _usage_event(scrubber: Scrubber, usage: Any) -> harness_pb2.SessionEvent:
+    def pick(*names: str) -> int:
+        for name in names:
+            value = usage.get(name) if isinstance(usage, dict) else getattr(usage, name, None)
+            if isinstance(value, int):
+                return value
+        return 0
+
+    return harness_pb2.SessionEvent(
+        event_id=f"evt-{uuid.uuid4().hex[:16]}",
+        kind=harness_pb2.SESSION_EVENT_KIND_ASSISTANT_USAGE,
+        usage=harness_pb2.TokenUsage(
+            input_tokens=pick("input_tokens"),
+            output_tokens=pick("output_tokens"),
+            cache_read_tokens=pick("cache_read_input_tokens"),
+            cache_write_tokens=pick("cache_creation_input_tokens"),
+        ),
+    )

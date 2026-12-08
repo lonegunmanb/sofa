@@ -176,7 +176,10 @@ func run() error {
 		return fmt.Errorf("go vet ./...: %w", err)
 	}
 
-	testCmd := exec.Command("go", "test", "./...", "-count=1")
+	// -p 1 stops packages competing for CPU: the actor intake latency budgets
+	// (for example merge's 15ms cancel path) are wall-clock assertions that a
+	// parallel `go test ./...` across 60 packages can starve.
+	testCmd := exec.Command("go", "test", "./...", "-count=1", "-p", "1")
 	testCmd.Env = env
 	testCmd.Stdout = os.Stdout
 	testCmd.Stderr = os.Stderr

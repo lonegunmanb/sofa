@@ -1,0 +1,356 @@
+// Command build-bundle packages a self-contained sofa-harness-codex bundle for a
+// target OS/arch. The bundle contains the plugin entrypoint at its root plus the
+// official static codex CLI at bin/codex[.exe], so neither the container sandbox
+// nor a `-host` install needs a pre-existing global codex on PATH.
+//
+// By default the pure-musl/Rust static codex archive pinned by
+// defaultCodexCLIVersion is downloaded and verified against codexAssetSHA256.
+// -codexbin (copy a prebuilt binary) and -codexsrc (cross-compile a Go stub such
+// as ./scripts/testdata/fakecodex) build fully offline and deterministically.
+package main
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+// defaultCodexCLIVersion pins the protocol-verified codex CLI release. Never
+// resolve `releases/latest`: that is rate limited and silently changes protocol.
+const defaultCodexCLIVersion = "rust-v0.174.0"
+
+// maxCodexAssetBytes bounds a single decompressed archive member.
+const maxCodexAssetBytes = 256 << 20
+
+// codexAssetSHA256 pins the exact SHA-256 of every official archive for
+// defaultCodexCLIVersion, keyed by "<os>/<arch>". The digests come from the
+// GitHub release asset `digest` field, so a tampered or re-uploaded archive is
+// rejected before anything is written to the bundle.
+var codexAssetSHA256 = map[string]string{
+	"linux/amd64":   "f724403204e9c42ce4d4f7d4a3de15b1d7aadb267cd0dd86e1f8d6e6da54aca1",
+	"linux/arm64":   "0e9d1672dababe7ff0acdb78126d44faefaba7481805e7f1adad6f96e371275f",
+	"darwin/amd64":  "aa52912c59d71e6bfd61ec8af2b5da193a36a333fb54bb81cc2a51da45d5957c",
+	"darwin/arm64":  "129aec211a2fcaffc7292fca4b7d9a413daa87b1cb562b83b31ed3058bb222d0",
+	"windows/amd64": "7b56889f601a17391cbf18dbd7d6ba72df02390147e038594f3f9eda34bb554a",
+	"windows/arm64": "302ec93988aedd061cba8b73892ecc52da0d09e7b22d9baf53e1add293960157",
+}
+
+func main() {
+	outDir := flag.String("out", "./dist", "output parent directory (creates <out>/sofa-harness-codex)")
+	arch := flag.String("arch", "amd64", "target GOARCH (amd64 or arm64)")
+	targetOS := flag.String("os", "linux", "target GOOS (linux, darwin or windows)")
+	cliVersion := flag.String("cli-version", "", "override the pinned codex CLI release tag (requires -cli-sha256)")
+	cliSHA256 := flag.String("cli-sha256", "", "SHA-256 of the archive for -cli-version (required with -cli-version)")
+	codexBin := flag.String("codexbin", "", "path to a prebuilt codex binary copied into bin/codex (skips download)")
+	codexSrc := flag.String("codexsrc", "", "path to a Go package cross-compiled into bin/codex (skips download)")
+	flag.Parse()
+
+	switch *targetOS {
+	case "linux", "darwin", "windows":
+	default:
+		fatalf("unsupported -os %q: expected linux, darwin or windows", *targetOS)
+	}
+	if *arch != "amd64" && *arch != "arm64" {
+		fatalf("unsupported -arch %q: expected amd64 or arm64", *arch)
+	}
+	binFlag := strings.TrimSpace(*codexBin)
+	srcFlag := strings.TrimSpace(*codexSrc)
+	if binFlag != "" && srcFlag != "" {
+		fatalf("-codexbin and -codexsrc are mutually exclusive")
+	}
+	version := strings.TrimSpace(*cliVersion)
+	sum := strings.TrimSpace(*cliSHA256)
+	if version != "" && sum == "" {
+		fatalf("-cli-version %q requires an explicit -cli-sha256", version)
+	}
+
+	bundleRoot := filepath.Join(*outDir, "sofa-harness-codex")
+	if binFlag != "" || srcFlag != "" {
+		if err := buildOverrideBundle(bundleRoot, *targetOS, *arch, binFlag, srcFlag); err != nil {
+			fatalf("%v", err)
+		}
+		fmt.Printf("Built self-contained %s bundle at %s\n", *targetOS, bundleRoot)
+		return
+	}
+
+	if err := buildPinnedBundle(bundleRoot, *targetOS, *arch, version, sum); err != nil {
+		fatalf("%v", err)
+	}
+	fmt.Printf("Built self-contained pinned %s bundle at %s\n", *targetOS, bundleRoot)
+}
+
+// bundleEntryName returns the harness entrypoint file name for targetOS.
+func bundleEntryName(targetOS string) string {
+	if targetOS == "windows" {
+		return "sofa-harness-codex.exe"
+	}
+	return "sofa-harness-codex"
+}
+
+// embeddedCLIName returns the bundled codex CLI file name for targetOS.
+func embeddedCLIName(targetOS string) string {
+	if targetOS == "windows" {
+		return "codex.exe"
+	}
+	return "codex"
+}
+
+func buildOverrideBundle(bundleRoot, targetOS, arch, codexBin, codexSrc string) error {
+	binDir := filepath.Join(bundleRoot, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return fmt.Errorf("create bundle directory %q: %w", binDir, err)
+	}
+
+	pluginDest := filepath.Join(bundleRoot, bundleEntryName(targetOS))
+	if err := buildTargetBinary(".", "./cmd/sofa-harness-codex", pluginDest, targetOS, arch, os.Environ()); err != nil {
+		return fmt.Errorf("build sofa-harness-codex: %w", err)
+	}
+
+	codexDest := filepath.Join(binDir, embeddedCLIName(targetOS))
+	if codexSrc != "" {
+		if err := buildTargetBinary(".", codexSrc, codexDest, targetOS, arch, os.Environ()); err != nil {
+			return fmt.Errorf("build bin/codex from %q: %w", codexSrc, err)
+		}
+		return nil
+	}
+	if err := copyFile(codexBin, codexDest, 0o755); err != nil {
+		return fmt.Errorf("copy bin/codex from %q: %w", codexBin, err)
+	}
+	return nil
+}
+
+func buildPinnedBundle(bundleRoot, targetOS, arch, version, expectedSHA string) error {
+	if version == "" {
+		version = defaultCodexCLIVersion
+		expectedSHA = codexAssetSHA256[targetOS+"/"+arch]
+	}
+	if expectedSHA == "" {
+		return fmt.Errorf("no pinned SHA-256 for %s/%s: pass -codexbin or -codexsrc for an offline build", targetOS, arch)
+	}
+
+	archive, err := codexAssetURL(targetOS, arch, version)
+	if err != nil {
+		return err
+	}
+
+	tmpDir, err := os.MkdirTemp("", "sofa-codex-bundler-*")
+	if err != nil {
+		return fmt.Errorf("create staging dir: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+
+	archivePath := filepath.Join(tmpDir, path.Base(archive))
+	if err := downloadVerified(archive, archivePath, expectedSHA); err != nil {
+		return err
+	}
+
+	binDir := filepath.Join(bundleRoot, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		return fmt.Errorf("create bundle directory %q: %w", binDir, err)
+	}
+	codexDest := filepath.Join(binDir, embeddedCLIName(targetOS))
+	if err := extractCodexBinary(archivePath, codexDest, targetOS, arch); err != nil {
+		return err
+	}
+
+	pluginDest := filepath.Join(bundleRoot, bundleEntryName(targetOS))
+	if err := buildTargetBinary(".", "./cmd/sofa-harness-codex", pluginDest, targetOS, arch, os.Environ()); err != nil {
+		return fmt.Errorf("build sofa-harness-codex: %w", err)
+	}
+	return nil
+}
+
+// codexAssetURL maps a target to the official release asset name. Linux uses the
+// musl build so one archive runs on both Alpine and glibc distributions.
+func codexAssetURL(targetOS, arch, version string) (string, error) {
+	triple := map[string]string{
+		"linux/amd64":   "x86_64-unknown-linux-musl",
+		"linux/arm64":   "aarch64-unknown-linux-musl",
+		"darwin/amd64":  "x86_64-apple-darwin",
+		"darwin/arm64":  "aarch64-apple-darwin",
+		"windows/amd64": "x86_64-pc-windows-msvc.exe",
+		"windows/arm64": "aarch64-pc-windows-msvc.exe",
+	}[targetOS+"/"+arch]
+	if triple == "" {
+		return "", fmt.Errorf("unsupported release platform %s/%s", targetOS, arch)
+	}
+	ext := ".tar.gz"
+	if targetOS == "windows" {
+		ext = ".zip"
+	}
+	asset := "codex-" + triple + ext
+	return "https://github.com/openai/codex/releases/download/" + version + "/" + asset, nil
+}
+
+func downloadVerified(url, dest, expectedSHA string) error {
+	client := &http.Client{Timeout: 20 * time.Minute}
+	resp, err := client.Get(url)
+	if err != nil {
+		return fmt.Errorf("download %s: %w", url, err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("download %s: unexpected status %s", url, resp.Status)
+	}
+
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+	if err != nil {
+		return fmt.Errorf("create %q: %w", dest, err)
+	}
+	hasher := sha256.New()
+	written, copyErr := io.Copy(io.MultiWriter(out, hasher), resp.Body)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return fmt.Errorf("download %s: %w", url, copyErr)
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if written == 0 {
+		return fmt.Errorf("download %s: empty archive", url)
+	}
+	got := hex.EncodeToString(hasher.Sum(nil))
+	if !strings.EqualFold(got, expectedSHA) {
+		return fmt.Errorf("SHA-256 mismatch for %s: got %s, want %s", url, got, expectedSHA)
+	}
+	return nil
+}
+
+// extractCodexBinary writes the first regular codex binary member of the archive
+// to dest, bounded by maxCodexAssetBytes.
+func extractCodexBinary(archivePath, dest, targetOS, arch string) error {
+	if targetOS == "windows" {
+		return extractFromZip(archivePath, dest)
+	}
+	return extractFromTarGz(archivePath, dest)
+}
+
+func isCodexMember(name string) bool {
+	base := path.Base(strings.ReplaceAll(name, "\\", "/"))
+	return base == "codex" || base == "codex.exe"
+}
+
+func extractFromTarGz(archivePath, dest string) error {
+	file, err := os.Open(archivePath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = file.Close() }()
+
+	gz, err := gzip.NewReader(file)
+	if err != nil {
+		return fmt.Errorf("read gzip %q: %w", archivePath, err)
+	}
+	defer func() { _ = gz.Close() }()
+
+	reader := tar.NewReader(gz)
+	for {
+		header, err := reader.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return fmt.Errorf("read tar %q: %w", archivePath, err)
+		}
+		if header.Typeflag != tar.TypeReg || !isCodexMember(header.Name) {
+			continue
+		}
+		return writeBounded(io.LimitReader(reader, maxCodexAssetBytes), dest)
+	}
+	return fmt.Errorf("archive %q contains no codex binary", archivePath)
+}
+
+func extractFromZip(archivePath, dest string) error {
+	reader, err := zip.OpenReader(archivePath)
+	if err != nil {
+		return fmt.Errorf("read zip %q: %w", archivePath, err)
+	}
+	defer func() { _ = reader.Close() }()
+
+	for _, entry := range reader.File {
+		if entry.FileInfo().IsDir() || !isCodexMember(entry.Name) {
+			continue
+		}
+		body, err := entry.Open()
+		if err != nil {
+			return fmt.Errorf("open %q in %q: %w", entry.Name, archivePath, err)
+		}
+		writeErr := writeBounded(io.LimitReader(body, maxCodexAssetBytes), dest)
+		_ = body.Close()
+		return writeErr
+	}
+	return fmt.Errorf("archive %q contains no codex binary", archivePath)
+}
+
+func writeBounded(src io.Reader, dest string) error {
+	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return fmt.Errorf("create %q: %w", dest, err)
+	}
+	written, copyErr := io.Copy(out, src)
+	closeErr := out.Close()
+	if copyErr != nil {
+		return fmt.Errorf("extract to %q: %w", dest, copyErr)
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	if written == 0 {
+		return fmt.Errorf("extracted %q is empty", dest)
+	}
+	return os.Chmod(dest, 0o755)
+}
+
+func buildTargetBinary(workDir, pkgPath, outPath, targetOS, arch string, baseEnv []string) error {
+	cmd := exec.Command("go", "build", "-trimpath", "-o", outPath, pkgPath)
+	cmd.Dir = workDir
+	cmd.Env = append(append([]string{}, baseEnv...),
+		"CGO_ENABLED=0",
+		"GOOS="+targetOS,
+		"GOARCH="+arch,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
+	}
+	return os.Chmod(outPath, 0o755)
+}
+
+func copyFile(src, dst string, mode os.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	if err := out.Close(); err != nil {
+		return err
+	}
+	return os.Chmod(dst, mode)
+}
+
+func fatalf(format string, args ...any) {
+	fmt.Fprintf(os.Stderr, format+"\n", args...)
+	os.Exit(1)
+}

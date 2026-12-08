@@ -1,0 +1,392 @@
+package bridge
+
+import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/lonegunmanb/sofa-harness-codex/internal/serverproto"
+)
+
+// startControlServer serves one control request per connection with handler and
+// returns the socket path plus the recorded requests.
+func startControlServer(t *testing.T, handler func(serverproto.Request) serverproto.Response) (string, *[]serverproto.Request) {
+	t.Helper()
+	dir, err := os.MkdirTemp("", "sfb")
+	if err != nil {
+		t.Fatalf("temp dir: %v", err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	socket := filepath.Join(dir, "c.sock")
+	listener, err := net.Listen("unix", socket)
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	recorded := make([]serverproto.Request, 0, 4)
+	go func() {
+		for {
+			conn, acceptErr := listener.Accept()
+			if acceptErr != nil {
+				return
+			}
+			go func() {
+				defer conn.Close()
+				reader := bufio.NewReader(conn)
+				line, readErr := reader.ReadBytes('\n')
+				if readErr != nil {
+					return
+				}
+				var req serverproto.Request
+				if decodeErr := json.Unmarshal(line, &req); decodeErr != nil {
+					return
+				}
+				recorded = append(recorded, req)
+				payload, _ := json.Marshal(handler(req))
+				_, _ = conn.Write(append(payload, '\n'))
+			}()
+		}
+	}()
+	return socket, &recorded
+}
+
+func runMCP(t *testing.T, socket, input string) []map[string]any {
+	t.Helper()
+	var out strings.Builder
+	if err := RunMCPStdio(socket, strings.NewReader(input), &out); err != nil {
+		t.Fatalf("RunMCPStdio: %v", err)
+	}
+	frames := make([]map[string]any, 0, 4)
+	scanner := bufio.NewScanner(strings.NewReader(out.String()))
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		var frame map[string]any
+		if err := json.Unmarshal([]byte(line), &frame); err != nil {
+			t.Fatalf("decode frame %q: %v", line, err)
+		}
+		frames = append(frames, frame)
+	}
+	return frames
+}
+
+func TestParseArgs(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name       string
+		args       []string
+		wantMode   Mode
+		wantBridge bool
+		wantSocket string
+		wantErr    bool
+	}{
+		{name: "no args is the gRPC server", args: nil, wantMode: ModeServer},
+		{name: "unrelated flags stay server", args: []string{"--debug"}, wantMode: ModeServer},
+		{name: "mcp bridge", args: []string{"--mcp-stdio-bridge", "--socket", "/run/c.sock"}, wantMode: ModeMCP, wantBridge: true, wantSocket: "/run/c.sock"},
+		{name: "hook bridge", args: []string{"--socket", "/run/c.sock", "--hook-bridge"}, wantMode: ModeHook, wantBridge: true, wantSocket: "/run/c.sock"},
+		{name: "missing socket fails closed", args: []string{"--mcp-stdio-bridge"}, wantMode: ModeMCP, wantBridge: true, wantErr: true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			inv, bridge, err := ParseArgs(tc.args)
+			if tc.wantErr != (err != nil) {
+				t.Fatalf("err = %v, wantErr = %v", err, tc.wantErr)
+			}
+			if bridge != tc.wantBridge {
+				t.Fatalf("bridge = %v, want %v", bridge, tc.wantBridge)
+			}
+			if inv.Mode != tc.wantMode {
+				t.Fatalf("mode = %q, want %q", inv.Mode, tc.wantMode)
+			}
+			if inv.Socket != tc.wantSocket {
+				t.Fatalf("socket = %q, want %q", inv.Socket, tc.wantSocket)
+			}
+		})
+	}
+}
+
+func TestMCPStdioInitializesAndListsHostTools(t *testing.T) {
+	t.Parallel()
+	socket, recorded := startControlServer(t, func(req serverproto.Request) serverproto.Response {
+		if req.Op != "list_tools" {
+			t.Errorf("op = %q, want list_tools", req.Op)
+		}
+		return serverproto.Response{Tools: []serverproto.Tool{
+			{Name: "sofa_complete_work", Description: "finish the node", InputSchema: json.RawMessage(`{"type":"object"}`)},
+			{Name: "sofa_post_message", Description: "talk to the operator"},
+		}}
+	})
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}`,
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+		"",
+	}, "\n")
+	frames := runMCP(t, socket, input)
+	if len(frames) != 2 {
+		t.Fatalf("frames = %d, want 2: %+v", len(frames), frames)
+	}
+	initResult, _ := frames[0]["result"].(map[string]any)
+	if initResult["protocolVersion"] != mcpProtocolVersion {
+		t.Fatalf("protocolVersion = %v", initResult["protocolVersion"])
+	}
+	info, _ := initResult["serverInfo"].(map[string]any)
+	if info["name"] != "sofa" {
+		t.Fatalf("serverInfo = %+v", info)
+	}
+	listResult, _ := frames[1]["result"].(map[string]any)
+	tools, _ := listResult["tools"].([]any)
+	if len(tools) != 2 {
+		t.Fatalf("tools = %+v", listResult["tools"])
+	}
+	first, _ := tools[0].(map[string]any)
+	if first["name"] != "sofa_complete_work" || first["description"] != "finish the node" {
+		t.Fatalf("tool[0] = %+v", first)
+	}
+	if schema, ok := first["inputSchema"].(map[string]any); !ok || schema["type"] != "object" {
+		t.Fatalf("tool[0].inputSchema = %+v", first["inputSchema"])
+	}
+	// A tool without a declared schema still advertises a usable object schema.
+	second, _ := tools[1].(map[string]any)
+	if schema, ok := second["inputSchema"].(map[string]any); !ok || schema["type"] != "object" {
+		t.Fatalf("tool[1].inputSchema = %+v", second["inputSchema"])
+	}
+	if len(*recorded) != 1 {
+		t.Fatalf("control requests = %d, want 1", len(*recorded))
+	}
+}
+
+func TestMCPStdioCallsHostToolAndUnwrapsText(t *testing.T) {
+	t.Parallel()
+	socket, recorded := startControlServer(t, func(req serverproto.Request) serverproto.Response {
+		if req.Op != "call_tool" || req.Tool != "sofa_complete_work" {
+			t.Errorf("unexpected control request %+v", req)
+		}
+		if string(req.Args) != `{"summary":"done"}` {
+			t.Errorf("args = %s", req.Args)
+		}
+		return serverproto.Response{Text: `{"text":"recorded"}`, ResultType: 1}
+	})
+
+	input := `{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"sofa_complete_work","arguments":{"summary":"done"}}}` + "\n"
+	frames := runMCP(t, socket, input)
+	if len(frames) != 1 {
+		t.Fatalf("frames = %+v", frames)
+	}
+	result, _ := frames[0]["result"].(map[string]any)
+	if result["isError"] != false {
+		t.Fatalf("isError = %v", result["isError"])
+	}
+	content, _ := result["content"].([]any)
+	if len(content) != 1 {
+		t.Fatalf("content = %+v", content)
+	}
+	block, _ := content[0].(map[string]any)
+	if block["text"] != "recorded" {
+		t.Fatalf("text = %v, want the unwrapped envelope", block["text"])
+	}
+	if len(*recorded) != 1 {
+		t.Fatalf("control requests = %d, want 1", len(*recorded))
+	}
+}
+
+func TestMCPStdioReportsHandlerError(t *testing.T) {
+	t.Parallel()
+	socket, _ := startControlServer(t, func(serverproto.Request) serverproto.Response {
+		return serverproto.Response{HandlerErr: "boom", ResultType: 2}
+	})
+
+	input := `{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"sofa_complete_work","arguments":{}}}` + "\n"
+	frames := runMCP(t, socket, input)
+	result, _ := frames[0]["result"].(map[string]any)
+	if result["isError"] != true {
+		t.Fatalf("isError = %v, want true", result["isError"])
+	}
+	content, _ := result["content"].([]any)
+	block, _ := content[0].(map[string]any)
+	if block["text"] != "boom" {
+		t.Fatalf("text = %v, want boom", block["text"])
+	}
+}
+
+func TestMCPStdioRejectsUnknownMethodAndBadJSON(t *testing.T) {
+	t.Parallel()
+	socket, _ := startControlServer(t, func(serverproto.Request) serverproto.Response {
+		return serverproto.Response{}
+	})
+
+	input := strings.Join([]string{
+		`{"jsonrpc":"2.0","id":1,"method":"prompts/get"}`,
+		`not json`,
+		"",
+	}, "\n")
+	frames := runMCP(t, socket, input)
+	if len(frames) != 2 {
+		t.Fatalf("frames = %+v", frames)
+	}
+	first, _ := frames[0]["error"].(map[string]any)
+	if first["code"] != float64(-32601) {
+		t.Fatalf("unknown method code = %v", first["code"])
+	}
+	second, _ := frames[1]["error"].(map[string]any)
+	if second["code"] != float64(-32700) {
+		t.Fatalf("parse error code = %v", second["code"])
+	}
+}
+
+func TestMCPStdioFailsClosedWhenTheHostIsGone(t *testing.T) {
+	t.Parallel()
+	// No listener at this path: the bridge must report a tool error, not a pass.
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"sofa_complete_work","arguments":{}}}` + "\n"
+	frames := runMCP(t, filepath.Join(t.TempDir(), "missing.sock"), input)
+	result, _ := frames[0]["result"].(map[string]any)
+	if result["isError"] != true {
+		t.Fatalf("isError = %v, want true", result["isError"])
+	}
+}
+
+func runHook(t *testing.T, socket, input string) map[string]any {
+	t.Helper()
+	var out strings.Builder
+	if err := RunHookBridge(socket, strings.NewReader(input), &out); err != nil {
+		t.Fatalf("RunHookBridge: %v", err)
+	}
+	line := strings.TrimSpace(out.String())
+	var frame map[string]any
+	if err := json.Unmarshal([]byte(line), &frame); err != nil {
+		t.Fatalf("decode hook output %q: %v", line, err)
+	}
+	return frame
+}
+
+func TestHookBridgePreToolUseAllowsWithHostVerdict(t *testing.T) {
+	t.Parallel()
+	socket, recorded := startControlServer(t, func(req serverproto.Request) serverproto.Response {
+		if req.Op != "pre_tool_use" || req.Tool != "Bash" {
+			t.Errorf("unexpected control request %+v", req)
+		}
+		if string(req.Args) != `{"command":"ls"}` {
+			t.Errorf("args = %s", req.Args)
+		}
+		return serverproto.Response{
+			Allow:       true,
+			Reason:      "gate 1 allows read-only commands",
+			Context:     "remember the constitution",
+			UpdatedArgs: json.RawMessage(`{"command":"ls -la"}`),
+		}
+	})
+
+	frame := runHook(t, socket, `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"call-1","tool_input":{"command":"ls"}}`)
+	specific, _ := frame["hookSpecificOutput"].(map[string]any)
+	if specific["permissionDecision"] != "allow" {
+		t.Fatalf("permissionDecision = %v", specific["permissionDecision"])
+	}
+	if specific["permissionDecisionReason"] != "gate 1 allows read-only commands" {
+		t.Fatalf("reason = %v", specific["permissionDecisionReason"])
+	}
+	if specific["additionalContext"] != "remember the constitution" {
+		t.Fatalf("context = %v", specific["additionalContext"])
+	}
+	updated, _ := specific["updatedInput"].(map[string]any)
+	if updated["command"] != "ls -la" {
+		t.Fatalf("updatedInput = %+v", updated)
+	}
+	if len(*recorded) != 1 || (*recorded)[0].CallID != "call-1" {
+		t.Fatalf("recorded = %+v", *recorded)
+	}
+}
+
+func TestHookBridgePreToolUseDenies(t *testing.T) {
+	t.Parallel()
+	socket, _ := startControlServer(t, func(serverproto.Request) serverproto.Response {
+		return serverproto.Response{Allow: false, Reason: "gate 1 denies git push"}
+	})
+
+	frame := runHook(t, socket, `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"call-2","tool_input":{"command":"git push"}}`)
+	specific, _ := frame["hookSpecificOutput"].(map[string]any)
+	if specific["permissionDecision"] != "deny" {
+		t.Fatalf("permissionDecision = %v, want deny", specific["permissionDecision"])
+	}
+	if specific["permissionDecisionReason"] != "gate 1 denies git push" {
+		t.Fatalf("reason = %v", specific["permissionDecisionReason"])
+	}
+}
+
+func TestHookBridgePostToolUseReportsOutcome(t *testing.T) {
+	t.Parallel()
+	socket, recorded := startControlServer(t, func(req serverproto.Request) serverproto.Response {
+		if req.Op != "post_tool_use" {
+			t.Errorf("op = %q, want post_tool_use", req.Op)
+		}
+		if req.Succeeded == nil || !*req.Succeeded {
+			t.Errorf("succeeded = %v, want true", req.Succeeded)
+		}
+		return serverproto.Response{OK: true}
+	})
+
+	frame := runHook(t, socket, `{"hook_event_name":"PostToolUse","tool_name":"Bash","tool_use_id":"call-3","tool_input":{"command":"ls"},"tool_response":{"exit_code":0}}`)
+	if len(frame) != 0 {
+		t.Fatalf("post-tool frame = %+v, want empty object", frame)
+	}
+	if len(*recorded) != 1 {
+		t.Fatalf("control requests = %d, want 1", len(*recorded))
+	}
+}
+
+func TestHookBridgeSkipsHostTools(t *testing.T) {
+	t.Parallel()
+	// A nonexistent socket proves no control round trip happens for host tools.
+	frame := runHook(t, filepath.Join(t.TempDir(), "missing.sock"),
+		`{"hook_event_name":"PreToolUse","tool_name":"mcp__sofa__sofa_complete_work","tool_use_id":"call-4","tool_input":{}}`)
+	if len(frame) != 0 {
+		t.Fatalf("frame = %+v, want empty object (anti-double-interception)", frame)
+	}
+}
+
+func TestHookBridgeFailsClosedWhenTheHostIsGone(t *testing.T) {
+	t.Parallel()
+	var out strings.Builder
+	err := RunHookBridge(filepath.Join(t.TempDir(), "missing.sock"),
+		strings.NewReader(`{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_input":{"command":"ls"}}`), &out)
+	if err == nil {
+		t.Fatalf("expected an error so codex blocks the tool, got output %q", out.String())
+	}
+	if out.Len() != 0 {
+		t.Fatalf("unexpected hook output %q", out.String())
+	}
+}
+
+func TestHookBridgeRejectsMalformedInput(t *testing.T) {
+	t.Parallel()
+	var out strings.Builder
+	err := RunHookBridge("/nonexistent", strings.NewReader(`{`), &out)
+	if err == nil {
+		t.Fatal("expected an error for malformed hook input")
+	}
+	if !strings.Contains(err.Error(), "decode hook input") {
+		t.Fatalf("err = %v", err)
+	}
+}
+
+func TestRunDispatchesBridgeModes(t *testing.T) {
+	t.Parallel()
+	if err := Run(Invocation{Mode: ModeServer}); err != nil {
+		t.Fatalf("server mode must be a no-op here: %v", err)
+	}
+	// Run hands os.Stdin to the bridge; an empty stdin is a clean EOF.
+	if err := Run(Invocation{Mode: ModeMCP, Socket: filepath.Join(t.TempDir(), "missing.sock")}); err != nil {
+		t.Fatalf("Run(MCP): %v", err)
+	}
+	if err := Run(Invocation{Mode: ModeHook, Socket: "/nonexistent"}); err == nil {
+		t.Fatal("expected the hook bridge to fail closed on malformed stdin")
+	}
+}

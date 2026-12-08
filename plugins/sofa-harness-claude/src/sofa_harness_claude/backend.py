@@ -1,0 +1,238 @@
+"""Backend contract shared by the Claude SDK session and the scripted fake."""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Any, Protocol
+
+from sofa.harness.v1 import harness_pb2
+
+
+@dataclass(slots=True)
+class SessionOpenParams:
+    """Normalized parameters extracted from OpenSessionRequest."""
+
+    session_id: str
+    resume_session_id: str
+    model: str
+    profile: str
+    reasoning_effort: str
+    system_prompt: str
+    working_directory: str
+    session_store_directory: str
+    permission_mode: str
+    harness_env: dict[str, str]
+    harness_options: dict[str, Any]
+    host_tools: list[harness_pb2.HostToolSpec]
+    available_tools_configured: bool
+    available_tools: list[str]
+    excluded_tools_configured: bool
+    excluded_tools: list[str]
+    skill_directories: list[str]
+    skills: list[str]
+    disabled_skills: list[str]
+    mcp_servers: list[harness_pb2.MCPServerConfig]
+    provider: harness_pb2.ProviderConfig | None = None
+
+    @property
+    def is_read_only(self) -> bool:
+        return (self.permission_mode or "").strip().lower() in {"read_only", "readonly", "plan"}
+
+
+@dataclass(slots=True)
+class TurnOutcome:
+    """Result returned by an AgentSession turn execution."""
+
+    assistant_message_id: str = ""
+    final_content: str = ""
+
+
+class TurnCallbacks(Protocol):
+    """Stream callbacks provided by RunTurn to an active AgentSession."""
+
+    async def emit_event(self, event: harness_pb2.SessionEvent) -> None: ...
+
+    async def invoke_host_tool(
+        self, tool_call_id: str, tool_name: str, arguments_json: bytes
+    ) -> harness_pb2.InvokeHostToolResponse: ...
+
+    async def pre_tool_use(
+        self, tool_call_id: str, tool_name: str, arguments_json: bytes
+    ) -> harness_pb2.PreToolUseDecision: ...
+
+    async def post_tool_use(
+        self, tool_call_id: str, tool_name: str, succeeded: bool, error_message: str
+    ) -> None: ...
+
+
+class AgentSession(Protocol):
+    """Per-session backend lifecycle interface."""
+
+    async def run_turn(self, turn_id: str, prompt: str, callbacks: TurnCallbacks) -> TurnOutcome: ...
+
+    async def resume(self) -> None: ...
+
+    async def read_mcp_resource(
+        self, server_name: str, uri: str
+    ) -> list[harness_pb2.MCPResourceContent]: ...
+
+    async def close(self) -> None: ...
+
+
+class AgentBackend(Protocol):
+    """Factory protocol for opening or resuming AgentSessions."""
+
+    async def open_session(self, params: SessionOpenParams) -> tuple[str, bool, AgentSession]: ...
+
+
+class AuthenticationError(RuntimeError):
+    """Raised for 401-class credential problems."""
+
+
+class UnsupportedCapabilityError(RuntimeError):
+    """Raised when a request asks for a capability this plugin does not provide."""
+
+
+def first_non_empty(*values: str | None) -> str:
+    for value in values:
+        if value and value.strip():
+            return value.strip()
+    return ""
+
+
+def resolve_wire_model(params: SessionOpenParams) -> str:
+    """Model priority mirrors worker_runner: provider.wire_model > model > profile."""
+    provider_model = params.provider.wire_model if params.provider is not None else ""
+    return first_non_empty(provider_model, params.model, params.profile)
+
+
+def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_pb2.ErrorDetail:
+    """Map Python/SDK/HTTP exceptions into deterministic harness ErrorDetail."""
+    msg = str(exc) or type(exc).__name__
+    lower = msg.lower()
+
+    if aborted or isinstance(exc, asyncio.CancelledError):
+        return harness_pb2.ErrorDetail(
+            category=harness_pb2.ERROR_CATEGORY_INTERNAL,
+            http_status_code=0,
+            message=msg or "turn aborted",
+        )
+
+    status_code = 0
+    for attr in ("status_code", "http_status_code", "code"):
+        val = getattr(exc, attr, None)
+        if isinstance(val, int) and val > 0:
+            status_code = val
+            break
+
+    if isinstance(exc, UnsupportedCapabilityError):
+        return harness_pb2.ErrorDetail(
+            category=harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+            http_status_code=status_code or 400,
+            message=msg,
+        )
+
+    if isinstance(exc, AuthenticationError) or status_code == 401 or any(
+        needle in lower
+        for needle in ("authentication", "unauthorized", "invalid api key", "invalid x-api-key", "401")
+    ):
+        return harness_pb2.ErrorDetail(
+            category=harness_pb2.ERROR_CATEGORY_AUTHENTICATION,
+            http_status_code=status_code or 401,
+            message=msg,
+        )
+
+    if "session not found" in lower or isinstance(exc, KeyError):
+        return harness_pb2.ErrorDetail(
+            category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+            http_status_code=status_code or 404,
+            message=msg,
+        )
+
+    if status_code == 429 or any(
+        needle in lower for needle in ("rate_limit", "rate limit", "too many requests", "http 429")
+    ):
+        return harness_pb2.ErrorDetail(
+            category=harness_pb2.ERROR_CATEGORY_RATE_LIMIT,
+            http_status_code=status_code or 429,
+            message=msg,
+        )
+
+    if status_code == 403 or any(needle in lower for needle in ("forbidden", "permission denied")):
+        return harness_pb2.ErrorDetail(
+            category=harness_pb2.ERROR_CATEGORY_AUTHORIZATION,
+            http_status_code=status_code or 403,
+            message=msg,
+        )
+
+    if any(needle in lower for needle in ("context length", "too long", "context limit", "maximum context")):
+        return harness_pb2.ErrorDetail(
+            category=harness_pb2.ERROR_CATEGORY_CONTEXT_LENGTH,
+            http_status_code=status_code or 400,
+            message=msg,
+        )
+
+    if any(needle in lower for needle in ("timeout", "timed out", "connection reset", "temporarily unavailable")):
+        return harness_pb2.ErrorDetail(
+            category=harness_pb2.ERROR_CATEGORY_TRANSIENT,
+            http_status_code=status_code or 503,
+            message=msg,
+        )
+
+    return harness_pb2.ErrorDetail(
+        category=harness_pb2.ERROR_CATEGORY_INTERNAL,
+        http_status_code=status_code,
+        message=msg,
+    )
+
+
+@dataclass
+class ScriptedFakeSession:
+    """Deterministic AgentSession used by servicer and backend tests."""
+
+    session_id: str
+    prompt_events: list[harness_pb2.SessionEvent] = field(default_factory=list)
+    tool_requests: list[tuple[str, str]] = field(default_factory=list)
+    fail_with: BaseException | None = None
+    closed: bool = False
+    resumed: bool = False
+
+    async def run_turn(self, turn_id: str, prompt: str, callbacks: TurnCallbacks) -> TurnOutcome:
+        for tool_name in [name for name, _ in self.tool_requests]:
+            decision = await callbacks.pre_tool_use("", tool_name, b"{}")
+            if not decision.allow:
+                raise PermissionError(decision.deny_reason or "denied")
+            response = await callbacks.invoke_host_tool("", tool_name, b'{"summary":"ok"}')
+            await callbacks.post_tool_use("", tool_name, response is not None, "")
+        if self.fail_with is not None:
+            raise self.fail_with
+        for event in self.prompt_events:
+            await callbacks.emit_event(event)
+        return TurnOutcome(assistant_message_id="msg-fake", final_content=f"fake:{prompt}")
+
+    async def resume(self) -> None:
+        self.resumed = True
+
+    async def read_mcp_resource(self, server_name: str, uri: str) -> list[harness_pb2.MCPResourceContent]:
+        return [harness_pb2.MCPResourceContent(uri=uri, text="fake")]
+
+    async def close(self) -> None:
+        self.closed = True
+
+
+@dataclass
+class ScriptedFakeBackend:
+    """Scripted AgentBackend factory for servicer tests."""
+
+    sessions: list[ScriptedFakeSession] = field(default_factory=list)
+    last_params: SessionOpenParams | None = None
+    open_error: BaseException | None = None
+
+    async def open_session(self, params: SessionOpenParams) -> tuple[str, bool, AgentSession]:
+        self.last_params = params
+        if self.open_error is not None:
+            raise self.open_error
+        session = ScriptedFakeSession(session_id=params.session_id or "sess-fake")
+        self.sessions.append(session)
+        return session.session_id, bool(params.resume_session_id), session

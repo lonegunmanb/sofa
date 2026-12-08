@@ -3,6 +3,7 @@ package session_test
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -573,4 +574,60 @@ func runPreTurnPrompt(t *testing.T, items []session.HumanInterjection, wantPause
 		require.Contains(t, doneOut.TextResultForLLM, `"accepted":true`)
 	}
 	return firstPrompt
+}
+
+// TestGate1_ReadOnlyBuiltInToolsAreCaseInsensitive pins slice 132 FR-1: harnesses report
+// built-in tools with mixed casing (Claude Code emits Read/Grep/Glob/LS/NotebookRead), so
+// Gate 1 must normalize case before deciding whether a tool is a read-only built-in.
+func TestGate1_ReadOnlyBuiltInToolsAreCaseInsensitive(t *testing.T) {
+	ctx := context.Background()
+	hooks := &mockHooks{
+		interjections: [][]session.HumanInterjection{
+			nil, // pre-turn drain
+			{{ID: "ij-ro", Message: "Which database should we use?", WaitForConfirmation: true}},
+		},
+	}
+	deniedTools := []string{"Write", "Edit", "Bash"}
+	allowedTools := []string{"Read", "Grep", "Glob", "LS", "NotebookRead"}
+	outs := map[string]runtime.PreToolUseOutput{}
+
+	sess := newScriptedSession("s-ro", runtime.SessionConfig{}, func(ctx context.Context, s *scriptedSession, _ string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
+		callID := 0
+		// Mutating tools come first so the first call drains the WaitForConfirmation interjection.
+		for _, name := range append(append([]string{}, deniedTools...), allowedTools...) {
+			callID++
+			out, err := callBuiltInTool(ctx, s.cfg, fmt.Sprintf("tc-ro-%d", callID), name, map[string]any{"path": "README.md"}, true)
+			require.NoError(t, err)
+			outs[name] = out
+		}
+		paused, err := callHostTool(ctx, s.cfg, "tc-ro-pause", session.ToolSofaPauseForHuman, map[string]any{"reason": "answered the human; awaiting confirmation"})
+		require.NoError(t, err)
+		require.Equal(t, runtime.HostToolResultSuccess, paused.ResultType)
+		return runtime.TurnSummary{FinalContent: "waiting for human"}, nil
+	})
+	opener := &scriptedOpener{openFn: func(_ context.Context, cfg runtime.SessionConfig, _ int) (runtime.Session, error) {
+		sess.cfg = cfg
+		return sess, nil
+	}}
+
+	res, err := session.RunWorkPhase(ctx, session.WorkSessionConfig{
+		Opener:                opener,
+		Prompt:                "implement storage",
+		Hooks:                 hooks,
+		CheckpointEveryRounds: 5,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, session.OutcomeWaitingHuman, res.Outcome.Status)
+
+	for _, name := range deniedTools {
+		out, ok := outs[name]
+		require.True(t, ok, "missing result for %s", name)
+		assert.Falsef(t, out.Allow, "mutating tool %q must stay blocked while human confirmation is pending", name)
+		assert.Contains(t, out.DenyReason, "human confirmation required")
+	}
+	for _, name := range allowedTools {
+		out, ok := outs[name]
+		require.True(t, ok, "missing result for %s", name)
+		assert.Truef(t, out.Allow, "read-only built-in tool %q must stay allowed while human confirmation is pending", name)
+	}
 }

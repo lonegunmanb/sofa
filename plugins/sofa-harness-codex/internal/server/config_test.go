@@ -1,0 +1,254 @@
+package server
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
+)
+
+func TestSanitizeChildEnvScrubsProviderAndHarnessSecrets(t *testing.T) {
+	t.Parallel()
+	environ := []string{
+		"PATH=/usr/bin:/bin",
+		"HOME=/root",
+		"OPENAI_API_KEY=sk-live-openai",
+		"OPENAI_BASE_URL=https://api.example.test/v1",
+		"ANTHROPIC_AUTH_TOKEN=sk-live-anthropic",
+		"ANTHROPIC_BASE_URL=https://api.example.test",
+		"AZURE_OPENAI_API_KEY=azure-secret",
+		"CODEX_HOME=/root/.codex",
+		"CODEX_API_KEY=codex-secret",
+		"SOFA_CODEX_PROVIDER_API_KEY=provider-secret",
+		"SOFA_HARNESS_PLUGIN=sofa-harness-v1",
+		"SOFA_MCP_SESSION_TOKEN=tok",
+		"SOFA_API_TOKEN=api-token",
+		"PLUGIN_CLIENT_CERT=secret",
+		"NOT_SCRUBBED=keep-me",
+		"MALFORMED",
+	}
+	got := sanitizeChildEnv(environ)
+	joined := strings.Join(got, "\n")
+	for _, leaked := range []string{
+		"OPENAI_API_KEY", "OPENAI_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+		"AZURE_OPENAI_API_KEY", "CODEX_HOME", "CODEX_API_KEY", "SOFA_CODEX_PROVIDER_API_KEY",
+		"SOFA_HARNESS_PLUGIN", "SOFA_MCP_SESSION_TOKEN", "SOFA_API_TOKEN", "PLUGIN_CLIENT_CERT",
+		"sk-live-openai", "codex-secret", "provider-secret", "MALFORMED",
+	} {
+		if strings.Contains(joined, leaked) {
+			t.Fatalf("sanitizeChildEnv leaked %q:\n%s", leaked, joined)
+		}
+	}
+	for _, kept := range []string{"PATH=/usr/bin:/bin", "HOME=/root", "NOT_SCRUBBED=keep-me"} {
+		if !strings.Contains(joined, kept) {
+			t.Fatalf("sanitizeChildEnv dropped %q:\n%s", kept, joined)
+		}
+	}
+}
+
+func TestIsScrubbedEnvKeyIsCaseInsensitive(t *testing.T) {
+	t.Parallel()
+	for _, key := range []string{"openai_api_key", "OpenAI_Api_Key", " ANTHROPIC_AUTH_TOKEN ", "sofa_codex_provider_authorization"} {
+		if !isScrubbedEnvKey(key) {
+			t.Fatalf("isScrubbedEnvKey(%q) = false, want true", key)
+		}
+	}
+	if isScrubbedEnvKey("PATH") {
+		t.Fatal("PATH must not be scrubbed")
+	}
+	if isScrubbedEnvKey("") {
+		t.Fatal("an empty key must not be treated as a scrub match")
+	}
+}
+
+func TestMergeEnvOverridesWithoutDuplicatingKeys(t *testing.T) {
+	t.Parallel()
+	base := []string{"PATH=/bin", "SOFA_CODEX_PROVIDER_API_KEY=old", "HOME=/root"}
+	merged := mergeEnv(base, map[string]string{"SOFA_CODEX_PROVIDER_API_KEY": "new", "EXTRA": "1"})
+	var pathCount, keyCount int
+	joined := strings.Join(merged, "\n")
+	for _, entry := range merged {
+		if strings.HasPrefix(entry, "PATH=") {
+			pathCount++
+		}
+		if strings.HasPrefix(entry, "SOFA_CODEX_PROVIDER_API_KEY=") {
+			keyCount++
+		}
+	}
+	if pathCount != 1 || keyCount != 1 {
+		t.Fatalf("duplicate env keys: %s", joined)
+	}
+	if !strings.Contains(joined, "SOFA_CODEX_PROVIDER_API_KEY=new") {
+		t.Fatalf("override lost: %s", joined)
+	}
+	if strings.Contains(joined, "SOFA_CODEX_PROVIDER_API_KEY=old") {
+		t.Fatalf("stale value kept: %s", joined)
+	}
+	if !strings.Contains(joined, "EXTRA=1") {
+		t.Fatalf("extra value missing: %s", joined)
+	}
+}
+
+func TestTOMLRenderingEscapesAndQuotes(t *testing.T) {
+	t.Parallel()
+	if got := tomlString(`a"b\c` + "\n"); got != `"a\"b\\c\n"` {
+		t.Fatalf("tomlString = %s", got)
+	}
+	if got := tomlKey("openai"); got != "openai" {
+		t.Fatalf("tomlKey(openai) = %s", got)
+	}
+	if got := tomlKey("needs quotes"); got != `"needs quotes"` {
+		t.Fatalf("tomlKey(needs quotes) = %s", got)
+	}
+	if got := tomlKey("has.dot"); got != `"has.dot"` {
+		t.Fatalf("tomlKey(has.dot) = %s", got)
+	}
+	if got := tomlInlineTable(map[string]string{"b": "2", "a": "1"}); got != `{ a = "1", b = "2" }` {
+		t.Fatalf("tomlInlineTable = %s", got)
+	}
+	if got := tomlStringArray([]string{"a", "b"}); got != `["a", "b"]` {
+		t.Fatalf("tomlStringArray = %s", got)
+	}
+	if _, ok := sanitizeHeaderValue("ok-value"); !ok {
+		t.Fatal("sanitizeHeaderValue rejected a plain value")
+	}
+	if _, ok := sanitizeHeaderValue("bad\r\nvalue"); ok {
+		t.Fatal("sanitizeHeaderValue accepted a header injection")
+	}
+}
+
+func TestRenderConfigWiresBridgesHooksAndTrust(t *testing.T) {
+	t.Parallel()
+	cfg := codexConfig{
+		Executable:     "/opt/sofa/harness-codex/sofa-harness-codex",
+		SocketPath:     "/run/sessions/abc/run/control.sock",
+		ProviderTable:  renderProviderTable("custom", []string{"base_url = \"https://api.example.test/v1\"", "wire_api = \"responses\""}),
+		ProviderName:   "custom",
+		Model:          "gpt-5-codex",
+		SandboxMode:    "danger-full-access",
+		TrustedProject: "/workspace",
+		MCPServers: []*harnessv1.MCPServerConfig{{
+			Name: "ext",
+			Transport: &harnessv1.MCPServerConfig_Http{
+				Http: &harnessv1.MCPHTTPTransport{Url: "https://mcp.example.test/mcp", Headers: map[string]string{"x-api-key": "materialized"}},
+			},
+		}},
+	}
+	body := cfg.render()
+
+	for _, want := range []string{
+		`model = "gpt-5-codex"`,
+		`model_provider = "custom"`,
+		`sandbox_mode = "danger-full-access"`,
+		`approval_policy = "never"`,
+		"[features]\nhooks = true",
+		"[model_providers.custom]",
+		`base_url = "https://api.example.test/v1"`,
+		"[mcp_servers.sofa]",
+		`command = "/opt/sofa/harness-codex/sofa-harness-codex"`,
+		`--mcp-stdio-bridge`,
+		`/run/sessions/abc/run/control.sock`,
+		`[projects."/workspace"]`,
+		`trust_level = "trusted"`,
+		"[[hooks.PreToolUse]]",
+		"[[hooks.PostToolUse]]",
+		`matcher = ".*"`,
+		`--hook-bridge --socket`,
+		`onFailure = "block"`,
+		"[mcp_servers.ext]",
+		`url = "https://mcp.example.test/mcp"`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("config missing %q:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "approval_policy = \"on-request\"") {
+		t.Fatalf("approval_policy must be never:\n%s", body)
+	}
+}
+
+func TestRenderConfigOmitsProviderTableForHostLogin(t *testing.T) {
+	t.Parallel()
+	cfg := codexConfig{Executable: "/opt/plugin", SocketPath: "/run/c.sock", Model: "gpt-5-codex"}
+	body := cfg.render()
+	if strings.Contains(body, "[model_providers.") {
+		t.Fatalf("host login must not render a provider table:\n%s", body)
+	}
+	if !strings.Contains(body, "[mcp_servers.sofa]") || !strings.Contains(body, "[[hooks.PreToolUse]]") {
+		t.Fatalf("bridges must always be wired:\n%s", body)
+	}
+}
+
+func TestWriteConfigIsPrivate(t *testing.T) {
+	t.Parallel()
+	home := t.TempDir()
+	cfg := codexConfig{Executable: "/opt/plugin", SocketPath: "/run/c.sock"}
+	if err := writeConfig(home, cfg); err != nil {
+		t.Fatalf("writeConfig: %v", err)
+	}
+	path := filepath.Join(home, "config.toml")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatalf("stat config: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("config mode = %o, want 600", perm)
+	}
+	body, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read config: %v", err)
+	}
+	if !strings.Contains(string(body), "[mcp_servers.sofa]") {
+		t.Fatalf("config body = %s", body)
+	}
+}
+
+func TestRenderProviderTableRejectsBrokenNames(t *testing.T) {
+	t.Parallel()
+	table := renderProviderTable("openai", []string{`wire_api = "responses"`})
+	if !strings.Contains(table, "[model_providers.openai]") {
+		t.Fatalf("table = %s", table)
+	}
+	if !strings.Contains(table, `wire_api = "responses"`) {
+		t.Fatalf("table = %s", table)
+	}
+}
+
+// TestRenderProviderTableDeclaresAProviderName guards codex >= 0.174, which
+// rejects a [model_providers.<id>] table whose `name` field is missing with
+// "provider name must not be empty".
+func TestRenderProviderTableDeclaresAProviderName(t *testing.T) {
+	t.Parallel()
+	table := renderProviderTable("custom", []string{`wire_api = "responses"`})
+	lines := strings.Split(strings.TrimSpace(table), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("table = %q", table)
+	}
+	if lines[1] != `name = "custom"` {
+		t.Fatalf("provider table must declare its name on the first field line, got %q in:\n%s", lines[1], table)
+	}
+}
+
+func TestHostCredentialEnvFlagsEveryDualPathKey(t *testing.T) {
+	t.Parallel()
+	found := hostCredentialEnv(map[string]string{
+		"OPENAI_API_KEY":  "a",
+		"CODEX_API_KEY":   "b",
+		"OPENAI_BASE_URL": "c",
+		"PATH":            "/bin",
+	})
+	want := []string{"CODEX_API_KEY", "OPENAI_API_KEY", "OPENAI_BASE_URL"}
+	if len(found) != len(want) {
+		t.Fatalf("found = %v, want %v", found, want)
+	}
+	for i := range want {
+		if found[i] != want[i] {
+			t.Fatalf("found = %v, want %v", found, want)
+		}
+	}
+	if got := hostCredentialEnv(map[string]string{"PATH": "/bin"}); len(got) != 0 {
+		t.Fatalf("found = %v, want none", got)
+	}
+}
