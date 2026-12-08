@@ -271,6 +271,12 @@ func TestSEP3415Webhook_VerificationChallengeDualSignAndContiguousWatermark(t *t
 		ing := NewEventIngestor(EventIngestorOptions{Journal: journal})
 
 		gate := make(chan struct{})
+		var gateOnce sync.Once
+		// release is idempotent so both the happy path and the failure-safe cleanup registered after
+		// the dispatcher teardown can open the gate: otherwise an aborted assertion would leave the
+		// retry handler parked on the gate, and both Shutdown and httptest.Server.Close would wait
+		// for it forever.
+		release := func() { gateOnce.Do(func() { close(gate) }) }
 		endpoint := newWebhookEndpoint(t, func(record webhookCaptured) int {
 			if fmt.Sprint(record.Payload.Data["status"]) == "WAITING_HUMAN" {
 				if record.Attempt == 1 {
@@ -294,6 +300,10 @@ func TestSEP3415Webhook_VerificationChallengeDualSignAndContiguousWatermark(t *t
 			defer cancel()
 			_ = disp.Shutdown(shutCtx)
 		})
+		// Registered after the dispatcher teardown, so it runs first (cleanups are LIFO): any
+		// assertion failure above unblocks a retry handler parked on the gate before Shutdown and
+		// the endpoint's httptest.Server.Close wait on it.
+		t.Cleanup(release)
 
 		require.NoError(t, ing.ObserveRun(ctx, RunObservation{
 			RunID: "run_1", Namespace: "ns-1", Status: "RUNNING", PlanSHA: "sha-1",
@@ -341,14 +351,19 @@ func TestSEP3415Webhook_VerificationChallengeDualSignAndContiguousWatermark(t *t
 		assert.Equal(t, base.ID, second.SubscriptionID)
 		assert.NotEmpty(t, second.MsgID, "webhook-id is mandatory")
 
-		// Retry attempts of event 1 keep their webhook-id while regenerating the signature.
+		// Retry attempts of event 1 keep their webhook-id while regenerating the signature. Event 1's
+		// retry timer and event 2's delivery race each other on a loaded box, so wait for the second
+		// attempt instead of assuming it already happened once event 2 landed.
+		require.Eventually(t, func() bool {
+			return len(endpoint.attemptRecords(t, "WAITING_HUMAN")) >= 2
+		}, 10*time.Second, 10*time.Millisecond,
+			"the failing event must be retried while event 2 is delivered")
 		attempts := endpoint.attemptRecords(t, "WAITING_HUMAN")
-		require.GreaterOrEqual(t, len(attempts), 2)
 		assert.Equal(t, attempts[0].MsgID, attempts[1].MsgID, "retries must reuse webhook-id")
 		assert.GreaterOrEqual(t, mustCursorSeq(t, attempts[1].Payload.Cursor), baseSeq)
 
 		// Release the retry: the watermark may now jump across both events.
-		close(gate)
+		release()
 		require.Eventually(t, func() bool {
 			for _, rec := range endpoint.records() {
 				if rec.Payload.Data["status"] == "WAITING_HUMAN" && rec.Status == http.StatusOK {
@@ -1375,6 +1390,28 @@ func TestSEP3415Webhook_GapEnvelopePrecedesTruncatedReplay(t *testing.T) {
 	replayed := endpoint.firstDelivery(t, "SUCCEEDED")
 	assert.GreaterOrEqual(t, mustCursorSeq(t, replayed.Payload.Cursor), mustCursorSeq(t, gap.Payload.Cursor),
 		"an occurrence must never advertise a cursor below the announced resume point")
+	// The endpoint records the delivery before the dispatcher settles it, so the safe cursor can
+	// advance a few microseconds later. Renew until the settled position is published instead of
+	// sampling inside that race window, which a loaded box would turn into a flake.
+	require.Eventually(t, func() bool {
+		probe, probeErr := disp.Subscribe(ctx, WebhookSubscribeRequest{
+			Principal: DevPrincipal,
+			Name:      EventControlAggregate,
+			URL:       endpoint.URL(),
+			Secret:    secret,
+			TTLMs:     int64Ptr(60_000),
+		})
+		if probeErr != nil {
+			return false
+		}
+		parts, decodeErr := mcpjournal.DecodeCursor(probe.Cursor)
+		if decodeErr != nil {
+			return false
+		}
+		return parts.Seq == tailSeq+1
+	}, 10*time.Second, 10*time.Millisecond,
+		"the safe cursor must advance past the settled occurrence that followed the gap")
+
 	renewed, err := disp.Subscribe(ctx, WebhookSubscribeRequest{
 		Principal: DevPrincipal,
 		Name:      EventControlAggregate,

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -207,4 +208,25 @@ func TestSessionCaptureRegistersBeforeTheTransportSeesTheSessionID(t *testing.T)
 		assert.Equal(t, http.StatusAccepted, status)
 		assert.Equal(t, []string{"transport-headers", "transport-body"}, events)
 	})
+}
+
+// TestReaperGoroutineEvictsExpiredSessions pins the ticker wiring that the external predicate test
+// deliberately isolates: an entry backdated past the idle window must leave the registry through the
+// goroutine started by New. Deleting the reap call from the tick branch of reapIdleSessions fails
+// here immediately, while the predicate stays deterministically testable above.
+func TestReaperGoroutineEvictsExpiredSessions(t *testing.T) {
+	h, err := New(Config{Service: handshakeOnlyService{}, SessionTimeout: 80 * time.Millisecond})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = h.Close() })
+
+	h.mu.Lock()
+	h.sessions["tick-expired"] = &sessionRecord{lastSeen: time.Now().Add(-time.Hour)}
+	// Witness the insertion inside the same critical section: the reaper only mutates the registry
+	// under h.mu, so reading len(h.sessions) here cannot race the first tick.
+	registered := len(h.sessions)
+	h.mu.Unlock()
+	require.Equal(t, 1, registered, "the backdated record must be in the registry")
+
+	require.Eventually(t, func() bool { return h.SessionCount() == 0 }, 10*time.Second, 5*time.Millisecond,
+		"the reaper tick must evict a session that expired long before the test started")
 }

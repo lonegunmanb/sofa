@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
@@ -2006,22 +2007,166 @@ func (i *mergeRigInvoker) InvokeActor(ctx context.Context, actorType, actorID, m
 	return nil, fmt.Errorf("unexpected relay invocation %s/%s/%s", actorType, actorID, method)
 }
 
-type slowSlotManager struct {
+// blockingSlotManager holds every ClaimSlot on a test-controlled gate instead of sleeping. Intake
+// must never wait for slot allocation, so keeping the gate closed for the whole call proves
+// non-blocking behaviour deterministically: a blocking implementation can only time out, while the
+// gate removes any dependency on wall-clock jitter under CPU contention.
+//
+// Only Release opens the gate. A gated claim deliberately ignores context cancellation, because a
+// fake that returns on ctx.Done() would let an intake path that allocates a slot inline "pass" by
+// giving up on its own short deadline while the test gate is still held.
+type blockingSlotManager struct {
 	inner *fakeSlotManager
-	delay time.Duration
+
+	mu       sync.Mutex
+	gate     chan struct{}
+	release  *sync.Once
+	armed    bool
+	claiming int
 }
 
-func (s *slowSlotManager) ClaimSlot(ctx context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
-	time.Sleep(s.delay)
+func newBlockingSlotManager(slots int) *blockingSlotManager {
+	return &blockingSlotManager{inner: newFakeSlotManager(slots)}
+}
+
+// Arm installs a fresh closed gate. Every ClaimSlot started while armed waits for Release.
+func (s *blockingSlotManager) Arm() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.armed {
+		return
+	}
+	s.gate = make(chan struct{})
+	s.release = &sync.Once{}
+	s.armed = true
+}
+
+// Release opens the current gate. It is idempotent so both the happy path and a failure-safe
+// t.Cleanup can call it without double-closing the channel.
+func (s *blockingSlotManager) Release() {
+	s.mu.Lock()
+	gate, once := s.gate, s.release
+	s.armed = false
+	s.mu.Unlock()
+	if gate == nil || once == nil {
+		return
+	}
+	once.Do(func() { close(gate) })
+}
+
+// Armed reports whether claims are still held by the gate.
+func (s *blockingSlotManager) Armed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.armed
+}
+
+// BlockedClaims counts the claims that arrived while the gate was closed.
+func (s *blockingSlotManager) BlockedClaims() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.claiming
+}
+
+func (s *blockingSlotManager) ClaimSlot(ctx context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
+	s.mu.Lock()
+	gate, armed := s.gate, s.armed
+	if armed {
+		s.claiming++
+	}
+	s.mu.Unlock()
+	if armed {
+		<-gate
+	}
 	return s.inner.ClaimSlot(ctx, req)
 }
 
-func (s *slowSlotManager) ReleaseSlot(ctx context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error) {
+func (s *blockingSlotManager) ReleaseSlot(ctx context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error) {
 	return s.inner.ReleaseSlot(ctx, req)
 }
 
-func (s *slowSlotManager) ReportSuspect(ctx context.Context, req *registry.ReportSuspectReq) (*registry.ReportSuspectResp, error) {
+func (s *blockingSlotManager) ReportSuspect(ctx context.Context, req *registry.ReportSuspectReq) (*registry.ReportSuspectResp, error) {
 	return s.inner.ReportSuspect(ctx, req)
+}
+
+// intakeDeadline bounds how long an intake RPC may take while the slot manager is gated. It is a
+// liveness bound only: non-blocking intake returns in microseconds, so the generous budget cannot
+// fail because of scheduler pressure, while a blocking implementation hangs until it expires.
+const intakeDeadline = 30 * time.Second
+
+// requireIntakeReturnsWhileSlotManagerBlocked runs an intake RPC with the slot manager gated and
+// fails unless it returns before the gate is released. The gate is released by a t.Cleanup registered
+// here, so an aborted test can never leave a dispatch parked on the gate and wedge the relay drain.
+func requireIntakeReturnsWhileSlotManagerBlocked(t *testing.T, slots *blockingSlotManager, label string, call func() error) {
+	t.Helper()
+	slots.Arm()
+	t.Cleanup(slots.Release)
+	done := make(chan error, 1)
+	go func() {
+		done <- call()
+	}()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(intakeDeadline):
+		slots.Release()
+		t.Fatalf("%s blocked on slot allocation while the slot manager gate was held", label)
+	}
+	require.True(t, slots.Armed(), "%s must return before the blocked slot manager is released", label)
+}
+
+// TestBlockingSlotManagerGateOnlyReturnsOnRelease is the control for the intake test above: it pins
+// that a gated claim cannot be talked out of the gate by a short derived deadline. Without this a
+// best-effort inline claim that swallowed its own timeout would make the intake assertions vacuous.
+//
+// It runs on synctest's virtual clock so that nothing depends on wall-clock scheduling: `synctest.Wait`
+// only returns once the claim is durably parked on the gate, and advancing virtual time past the
+// derived deadline is an observed fact, not an assumed elapsed duration.
+func TestBlockingSlotManagerGateOnlyReturnsOnRelease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		slots := newBlockingSlotManager(1)
+		slots.Arm()
+		// Failure-safe: an aborted check must not leave the claim goroutine parked on the gate, or the
+		// bubble would deadlock during teardown instead of reporting the assertion.
+		defer slots.Release()
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+
+		returned := make(chan error, 1)
+		go func() {
+			_, err := slots.ClaimSlot(shortCtx, &registry.ClaimSlotReq{})
+			returned <- err
+		}()
+
+		// Virtual time does not advance while a bubble goroutine is runnable, so this proves the claim
+		// reached the gate instead of racing the scheduler for a fixed sampling window.
+		synctest.Wait()
+		require.Equal(t, 1, slots.BlockedClaims(), "the gated claim must be parked inside ClaimSlot")
+
+		// Advance virtual time far past the 50ms derived deadline. The deadline timer fires while every
+		// goroutine is parked, so a claim that returned on ctx.Done() has recorded its return before the
+		// Wait below completes.
+		time.Sleep(200 * time.Millisecond)
+		synctest.Wait()
+		require.ErrorIs(t, shortCtx.Err(), context.DeadlineExceeded, "the derived deadline must have fired")
+		select {
+		case err := <-returned:
+			t.Fatalf("a gated claim must return only after Release, but it returned once its derived deadline expired: %v", err)
+		default:
+		}
+		require.Equal(t, 1, slots.BlockedClaims(), "the claim must stay parked after its deadline expired")
+		require.True(t, slots.Armed(), "the gate must still be held while the claim is outstanding")
+
+		slots.Release()
+		synctest.Wait()
+		select {
+		case err := <-returned:
+			require.NoError(t, err)
+		default:
+			t.Fatal("the claim must complete once the gate is released")
+		}
+	})
 }
 
 func newAsyncMergeActorRig(t *testing.T, actorID string, slotMgr merge.SlotManager, disp *fakeMergeWorkerDispatcher, notifier *fakeRunMergeNotifier, rem *fakeReminderScheduler) (*merge.MergeActor, *memoryStateManager, *relay.InMemoryBus, *mergeRigInvoker, relay.ActorInvoker) {
@@ -2268,13 +2413,12 @@ func TestMergeActor_AsyncAllIntakePathsReturnWithoutBlockingOnSlowSlotManager(t 
 	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
 	require.NoError(t, err)
 
-	slow := &slowSlotManager{inner: newFakeSlotManager(2), delay: 300 * time.Millisecond}
+	slots := newBlockingSlotManager(2)
 	disp := &fakeMergeWorkerDispatcher{}
 	notifier := &fakeRunMergeNotifier{}
 	rem := &fakeReminderScheduler{}
-	a, _, bus, _, _ := newAsyncMergeActorRig(t, actorID, slow, disp, notifier, rem)
+	a, _, bus, _, _ := newAsyncMergeActorRig(t, actorID, slots, disp, notifier, rem)
 
-	const intakeBudget = 15 * time.Millisecond
 	enqueueReq := func(run string, source string) *merge.EnqueueCandidateReq {
 		return &merge.EnqueueCandidateReq{
 			RunID:               run,
@@ -2306,44 +2450,57 @@ func TestMergeActor_AsyncAllIntakePathsReturnWithoutBlockingOnSlowSlotManager(t 
 		return started[len(started)-1].Req
 	}
 
-	start := time.Now()
-	_, err = a.EnqueueCandidate(ctx, enqueueReq(runID, "a"))
-	enqueueDur := time.Since(start)
-	require.NoError(t, err)
-	require.Less(t, enqueueDur, intakeBudget, "EnqueueCandidate must not block on slot allocation, took %s", enqueueDur)
+	// waitForGatedClaim proves the wake really reached ClaimSlot and was held by the gate, so the
+	// released slot manager below is not merely uncontended.
+	waitForGatedClaim := func(label string, before int) {
+		t.Helper()
+		require.Eventually(t, func() bool { return slots.BlockedClaims() > before }, 30*time.Second, 5*time.Millisecond,
+			"%s must reach ClaimSlot, which the gate holds", label)
+	}
+
+	// EnqueueCandidate: the gate stays closed for the whole call, and the wake must reach ClaimSlot
+	// while the call is still outstanding. A blocking intake cannot pass either assertion.
+	requireIntakeReturnsWhileSlotManagerBlocked(t, slots, "EnqueueCandidate", func() error {
+		_, enqErr := a.EnqueueCandidate(ctx, enqueueReq(runID, "a"))
+		return enqErr
+	})
+	waitForGatedClaim("EnqueueCandidate", 0)
+	slots.Release()
 	waitIdle()
 
 	first := inFlightReq()
 
-	// Queue a distinct successor before measuring ReportCandidateResult. With an empty queue a
-	// dropped wake is invisible, because there is nothing left for the wake to dispatch.
-	start = time.Now()
-	_, err = a.EnqueueCandidate(ctx, enqueueReq(runID, "b"))
-	enqueueSecondDur := time.Since(start)
-	require.NoError(t, err)
-	require.Less(t, enqueueSecondDur, intakeBudget, "the second EnqueueCandidate must stay fast, took %s", enqueueSecondDur)
+	// Queue a distinct successor before reporting. With an empty queue a dropped wake is
+	// invisible, because there is nothing left for the wake to dispatch.
+	requireIntakeReturnsWhileSlotManagerBlocked(t, slots, "the second EnqueueCandidate", func() error {
+		_, enqErr := a.EnqueueCandidate(ctx, enqueueReq(runID, "b"))
+		return enqErr
+	})
+	slots.Release()
 	waitIdle()
 	require.Empty(t, dispatchFor(disp, "sofa/work/"+runID+"/b"),
 		"the successor must wait while the first ticket is still in flight")
 
-	start = time.Now()
-	_, err = a.ReportCandidateResult(ctx, &daemon.MergeOutcomeReport{
-		RequestID:       first.RequestID,
-		RunID:           runID,
-		MergeNodeAddr:   "merge.int",
-		Epoch:           1,
-		CandidateBranch: first.CandidateBranch,
-		LeaseID:         first.LeaseID,
-		ProcessID:       first.ProcessID,
-		Result: runner.MergeCandidateResult{
-			Status:        runner.MergeStatusReworkSource,
-			TargetBranch:  first.CandidateBranch,
-			FailureReport: "rework pending",
-		},
+	blockedBeforeReport := slots.BlockedClaims()
+	requireIntakeReturnsWhileSlotManagerBlocked(t, slots, "ReportCandidateResult", func() error {
+		_, repErr := a.ReportCandidateResult(ctx, &daemon.MergeOutcomeReport{
+			RequestID:       first.RequestID,
+			RunID:           runID,
+			MergeNodeAddr:   "merge.int",
+			Epoch:           1,
+			CandidateBranch: first.CandidateBranch,
+			LeaseID:         first.LeaseID,
+			ProcessID:       first.ProcessID,
+			Result: runner.MergeCandidateResult{
+				Status:        runner.MergeStatusReworkSource,
+				TargetBranch:  first.CandidateBranch,
+				FailureReport: "rework pending",
+			},
+		})
+		return repErr
 	})
-	reportDur := time.Since(start)
-	require.NoError(t, err)
-	require.Less(t, reportDur, intakeBudget, "ReportCandidateResult must not block on slot allocation, took %s", reportDur)
+	waitForGatedClaim("ReportCandidateResult", blockedBeforeReport)
+	slots.Release()
 	waitIdle()
 
 	dispatchedSuccessor := dispatchFor(disp, "sofa/work/"+runID+"/b")
@@ -2355,16 +2512,21 @@ func TestMergeActor_AsyncAllIntakePathsReturnWithoutBlockingOnSlowSlotManager(t 
 	require.Equal(t, dispatchedSuccessor.RequestID, second.RequestID)
 
 	startedBeforeDead := len(disp.Started())
-	start = time.Now()
-	deadResp, err := a.OnWorkerDead(ctx, &registry.WorkerDeadNotification{
-		LeaseID:   second.LeaseID,
-		Reason:    "worker heartbeat lost",
-		ProcessID: second.ProcessID,
+	blockedBeforeDead := slots.BlockedClaims()
+	var deadResp *merge.OnWorkerDeadResp
+	requireIntakeReturnsWhileSlotManagerBlocked(t, slots, "OnWorkerDead", func() error {
+		resp, deadErr := a.OnWorkerDead(ctx, &registry.WorkerDeadNotification{
+			LeaseID:   second.LeaseID,
+			Reason:    "worker heartbeat lost",
+			ProcessID: second.ProcessID,
+		})
+		deadResp = resp
+		return deadErr
 	})
-	deadDur := time.Since(start)
-	require.NoError(t, err)
+	require.NotNil(t, deadResp)
 	require.True(t, deadResp.Handled)
-	require.Less(t, deadDur, intakeBudget, "OnWorkerDead must not run dispatch inline, took %s", deadDur)
+	waitForGatedClaim("OnWorkerDead", blockedBeforeDead)
+	slots.Release()
 	waitIdle()
 
 	startedAfterDead := disp.Started()
@@ -2383,12 +2545,17 @@ func TestMergeActor_AsyncAllIntakePathsReturnWithoutBlockingOnSlowSlotManager(t 
 		"the cross-run successor must wait while the cancelled run is still in flight")
 
 	startedBeforeCancel := len(disp.Started())
-	start = time.Now()
-	cancelResp, err := a.CancelByRun(ctx, &merge.CancelByRunReq{RunID: runID, Reason: "test cancel"})
-	cancelDur := time.Since(start)
-	require.NoError(t, err)
+	blockedBeforeCancel := slots.BlockedClaims()
+	var cancelResp *merge.CancelByRunResp
+	requireIntakeReturnsWhileSlotManagerBlocked(t, slots, "CancelByRun", func() error {
+		resp, cancelErr := a.CancelByRun(ctx, &merge.CancelByRunReq{RunID: runID, Reason: "test cancel"})
+		cancelResp = resp
+		return cancelErr
+	})
+	require.NotNil(t, cancelResp)
 	require.True(t, cancelResp.CancelledInFlight)
-	require.Less(t, cancelDur, intakeBudget, "CancelByRun must not run dispatch inline, took %s", cancelDur)
+	waitForGatedClaim("CancelByRun", blockedBeforeCancel)
+	slots.Release()
 	waitIdle()
 
 	assert.Equal(t, third.RequestID, cancelResp.InFlightRequestID)
@@ -2396,7 +2563,10 @@ func TestMergeActor_AsyncAllIntakePathsReturnWithoutBlockingOnSlowSlotManager(t 
 		"the cancel wake must dispatch the surviving successor")
 	require.NotEmpty(t, dispatchFor(disp, "sofa/work/"+otherRunID+"/c"))
 
-	// The slow slot manager did confirm a dispatched ticket for every enqueue.
+	assert.Positive(t, slots.BlockedClaims(),
+		"the gated slot manager must have held at least one dispatch, otherwise the test proves nothing")
+
+	// The slot manager did confirm a dispatched ticket for every enqueue.
 	branches := map[string]bool{}
 	for _, call := range disp.Started() {
 		branches[call.Req.CandidateBranch] = true

@@ -65,6 +65,17 @@ const (
 	EventsTopic = "sofa-events"
 	// DefaultMaxLogBufferBytes bounds the per-task local JSONL spool file before capping writes.
 	DefaultMaxLogBufferBytes int64 = 16 * 1024 * 1024
+	// DefaultLogMetadataBytes is the bounded allowance layered above the primary cap. Once the
+	// delta stream fills MaxLogBufferBytes, structural events (token usage, phase/round
+	// transitions, gatekeeper results, final summaries) still reach the archive within this
+	// budget, so the Node Inspector never freezes runtime metadata at the cap.
+	DefaultLogMetadataBytes int64 = 1 * 1024 * 1024
+	// DefaultLogFlushInterval bounds how long streamed events may sit in the local spool before
+	// an incremental archive upload. QC rounds archive progress without waiting for a checkpoint.
+	DefaultLogFlushInterval = 20 * time.Second
+	// logTruncationMarkerKind labels the explicit archive marker written when the primary cap
+	// suppresses streaming text, so truncation is observable instead of a silent whole-stream drop.
+	logTruncationMarkerKind = "log_truncated"
 	// DefaultDeviceHealthInterval is the GPU health re-probe period. It is intentionally much
 	// slower than the heartbeat: nvidia-smi is comparatively expensive and a dying GPU shows up
 	// within one heartbeat once a probe has run.
@@ -364,11 +375,17 @@ type Options struct {
 	// OutcomeRetryMaxBackoff caps acknowledgement retry delays.
 	OutcomeRetryMaxBackoff time.Duration
 	MaxLogBufferBytes      int64
-	TempDir                string
-	PluginDir              string
-	PubSubName             string
-	EventsTopic            string
-	OnFence                func(ctx context.Context, deadProcessID string)
+	// LogMetadataBytes is the bounded allowance above MaxLogBufferBytes reserved for structural
+	// events. Zero uses DefaultLogMetadataBytes.
+	LogMetadataBytes int64
+	// LogFlushInterval forces an incremental archive upload while the spool is dirty. Zero uses
+	// DefaultLogFlushInterval; a negative value disables periodic flushing.
+	LogFlushInterval time.Duration
+	TempDir          string
+	PluginDir        string
+	PubSubName       string
+	EventsTopic      string
+	OnFence          func(ctx context.Context, deadProcessID string)
 
 	// ActionHostEngine isolates `action "tool"` host execution. It must stay a concrete
 	// *sandboxruntime.HostEngine so the tool handler can sanitize BaseEnv; SandboxEngine is
@@ -409,6 +426,8 @@ type WorkerDaemon struct {
 	pubsubName        string
 	eventsTopic       string
 	maxLogBufferBytes int64
+	logMetadataBytes  int64
+	logFlushInterval  time.Duration
 	heartbeatInterval time.Duration
 
 	// deviceHealthInterval drives the GPU health re-probe; deviceProbeTimeout bounds one probe
@@ -499,6 +518,14 @@ func New(opts Options) (*WorkerDaemon, error) {
 	if maxBuf <= 0 {
 		maxBuf = DefaultMaxLogBufferBytes
 	}
+	metadataBuf := opts.LogMetadataBytes
+	if metadataBuf <= 0 {
+		metadataBuf = DefaultLogMetadataBytes
+	}
+	flushInterval := opts.LogFlushInterval
+	if flushInterval == 0 {
+		flushInterval = DefaultLogFlushInterval
+	}
 	pubsubName := strings.TrimSpace(opts.PubSubName)
 	if pubsubName == "" {
 		pubsubName = PubSubComponentName
@@ -524,6 +551,8 @@ func New(opts Options) (*WorkerDaemon, error) {
 		pubsubName:           pubsubName,
 		eventsTopic:          topic,
 		maxLogBufferBytes:    maxBuf,
+		logMetadataBytes:     metadataBuf,
+		logFlushInterval:     flushInterval,
 		heartbeatInterval:    hb,
 		deviceHealthInterval: deviceHealth,
 		devices:              devicehealth.Clone(opts.Devices),
@@ -957,18 +986,20 @@ func (d *WorkerDaemon) runNodeTask(
 	// node-minted URL minter; the global store (when configured) wins unchanged.
 	taskStore, taskStoreErr := d.taskBlobStore(ctx, req.RunID, req.NodeAddr, req.Epoch, req.PresignedGetURLs)
 	pipeline := newNodeLogPipeline(logPipelineConfig{
-		RunID:      req.RunID,
-		NodeAddr:   req.NodeAddr,
-		Epoch:      req.Epoch,
-		ProcessID:  processID,
-		BlobKey:    logKey,
-		MaxBytes:   d.maxLogBufferBytes,
-		TempDir:    d.opts.TempDir,
-		PubSub:     d.opts.PubSub,
-		PubSubName: d.pubsubName,
-		Topic:      d.eventsTopic,
-		BlobStore:  taskStore,
-		Redactor:   redactor,
+		RunID:         req.RunID,
+		NodeAddr:      req.NodeAddr,
+		Epoch:         req.Epoch,
+		ProcessID:     processID,
+		BlobKey:       logKey,
+		MaxBytes:      d.maxLogBufferBytes,
+		MetadataBytes: d.logMetadataBytes,
+		FlushInterval: d.logFlushInterval,
+		TempDir:       d.opts.TempDir,
+		PubSub:        d.opts.PubSub,
+		PubSubName:    d.pubsubName,
+		Topic:         d.eventsTopic,
+		BlobStore:     taskStore,
+		Redactor:      redactor,
 	})
 	defer pipeline.FlushAndClose()
 
@@ -1524,17 +1555,21 @@ func sanitizeNodeKey(nodeAddr string) string {
 }
 
 type logPipelineConfig struct {
-	RunID      string
-	NodeAddr   string
-	Epoch      uint64
-	ProcessID  string
-	BlobKey    string
-	MaxBytes   int64
-	TempDir    string
-	PubSub     PubSubPublisher
-	PubSubName string
-	Topic      string
-	BlobStore  blob.Store
+	RunID     string
+	NodeAddr  string
+	Epoch     uint64
+	ProcessID string
+	BlobKey   string
+	MaxBytes  int64
+	// MetadataBytes is the bounded allowance above MaxBytes reserved for structural events.
+	MetadataBytes int64
+	// FlushInterval is the periodic dirty-spool upload interval; <= 0 disables the ticker.
+	FlushInterval time.Duration
+	TempDir       string
+	PubSub        PubSubPublisher
+	PubSubName    string
+	Topic         string
+	BlobStore     blob.Store
 	// Redactor scrubs known secrets before they leave the process (slice 068).
 	Redactor *redact.Redactor
 }
@@ -1550,6 +1585,24 @@ type nodeLogPipeline struct {
 	// uploadErr records the first archive failure so callers can fail closed instead of
 	// losing the log silently.
 	uploadErr error
+
+	// lastUploadedBytes fingerprints the last successful upload so periodic ticks and
+	// phase/round transitions only upload when the spool actually grew.
+	lastUploadedBytes int64
+
+	// droppedEvents counts suppressed streaming lines. The first suppression appends one explicit
+	// marker and FlushAndClose appends a summary, so truncation is never a silent stream drop.
+	droppedEvents    int64
+	truncationMarked bool
+
+	// lastRole/lastRound track session attribution so worker/QC phase and round transitions can
+	// force an incremental upload.
+	lastRole  string
+	lastRound int
+
+	stopCh     chan struct{}
+	stopOnce   sync.Once
+	tickerDone chan struct{}
 }
 
 func newNodeLogPipeline(cfg logPipelineConfig) *nodeLogPipeline {
@@ -1569,7 +1622,35 @@ func newNodeLogPipeline(cfg logPipelineConfig) *nodeLogPipeline {
 			p.filePath = f.Name()
 		}
 	}
+	p.startPeriodicFlush()
 	return p
+}
+
+// startPeriodicFlush uploads the dirty spool on a configurable interval so a long QC round
+// archives progress without waiting for a checkpoint or task completion.
+func (p *nodeLogPipeline) startPeriodicFlush() {
+	if p.file == nil || p.cfg.BlobStore == nil || p.cfg.FlushInterval <= 0 {
+		return
+	}
+	p.stopCh = make(chan struct{})
+	p.tickerDone = make(chan struct{})
+	ticker := time.NewTicker(p.cfg.FlushInterval)
+	go func() {
+		defer close(p.tickerDone)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-p.stopCh:
+				return
+			case <-ticker.C:
+				p.mu.Lock()
+				if !p.closed {
+					p.uploadIfDirtyLocked()
+				}
+				p.mu.Unlock()
+			}
+		}
+	}()
 }
 
 func (p *nodeLogPipeline) Emit(ev harnessruntime.Event) {
@@ -1613,17 +1694,115 @@ func (p *nodeLogPipeline) Emit(ev harnessruntime.Event) {
 	if p.closed || p.file == nil {
 		return
 	}
-	if p.cfg.MaxBytes <= 0 || p.writtenBytes+int64(len(line)) <= p.cfg.MaxBytes {
-		if n, werr := p.file.Write(line); werr == nil {
-			p.writtenBytes += int64(n)
-		}
+
+	if !p.writeLineLocked(line, logEventIsStructural(ev)) {
+		p.droppedEvents++
+		p.writeTruncationMarkerLocked()
 	}
-	if ev.Kind == harnessruntime.EventToolExecutionComplete && ev.ToolName == "sofa_checkpoint" {
+
+	transition := p.observeAttributionLocked(ev)
+	switch {
+	case ev.Kind == harnessruntime.EventToolExecutionComplete && ev.ToolName == "sofa_checkpoint":
 		p.uploadLocked()
+	case transition:
+		p.uploadIfDirtyLocked()
 	}
 }
 
+// writeLineLocked appends one JSONL line under the configured caps and reports whether the line
+// was persisted. Streaming text is capped by MaxBytes; structural events may overflow into the
+// bounded metadata allowance so runtime metadata survives the primary cap.
+func (p *nodeLogPipeline) writeLineLocked(line []byte, structural bool) bool {
+	maxBytes := p.cfg.MaxBytes
+	if maxBytes <= 0 {
+		return p.appendLineLocked(line)
+	}
+	total := p.writtenBytes + int64(len(line))
+	if total <= maxBytes {
+		return p.appendLineLocked(line)
+	}
+	if !structural || total-maxBytes > p.metadataAllowance() {
+		return false
+	}
+	return p.appendLineLocked(line)
+}
+
+func (p *nodeLogPipeline) appendLineLocked(line []byte) bool {
+	n, err := p.file.Write(line)
+	if err != nil {
+		return false
+	}
+	p.writtenBytes += int64(n)
+	return true
+}
+
+// metadataAllowance is the structural-event budget layered above the primary cap. Truncation
+// markers bypass it, but at most two are written per task.
+func (p *nodeLogPipeline) metadataAllowance() int64 {
+	if p.cfg.MetadataBytes <= 0 {
+		return 0
+	}
+	return p.cfg.MetadataBytes
+}
+
+// writeTruncationMarkerLocked records the first suppressed event explicitly in the archive.
+func (p *nodeLogPipeline) writeTruncationMarkerLocked() {
+	if p.truncationMarked {
+		return
+	}
+	p.truncationMarked = true
+	p.writeMarkerLocked(fmt.Sprintf(
+		"streaming log text truncated at %d bytes; structural events continue within the %d byte metadata allowance",
+		p.cfg.MaxBytes, p.metadataAllowance()))
+}
+
+// writeSuppressionSummaryLocked records how many events the cap suppressed at task teardown.
+func (p *nodeLogPipeline) writeSuppressionSummaryLocked() {
+	if p.droppedEvents == 0 {
+		return
+	}
+	p.writeMarkerLocked(fmt.Sprintf("log truncated: suppressed %d log events after the streaming cap was reached", p.droppedEvents))
+}
+
+func (p *nodeLogPipeline) writeMarkerLocked(text string) {
+	marker := LogEvent{
+		Timestamp: time.Now().UTC(),
+		RunID:     p.cfg.RunID,
+		NodeAddr:  p.cfg.NodeAddr,
+		Epoch:     p.cfg.Epoch,
+		ProcessID: p.cfg.ProcessID,
+		Kind:      logTruncationMarkerKind,
+		Text:      text,
+	}
+	line, err := json.Marshal(marker)
+	if err != nil {
+		return
+	}
+	line = append(line, '\n')
+	p.appendLineLocked(line)
+}
+
+// observeAttributionLocked records the latest session attribution and reports whether the event
+// changed worker/QC role, changed round, or crossed a gatekeeper/idle phase boundary.
+func (p *nodeLogPipeline) observeAttributionLocked(ev harnessruntime.Event) bool {
+	transition := logEventIsPhaseBoundary(ev.Kind)
+	if ev.SessionRole != "" {
+		if p.lastRole != "" && p.lastRole != ev.SessionRole {
+			transition = true
+		}
+		p.lastRole = ev.SessionRole
+	}
+	if ev.Round > 0 {
+		if p.lastRound > 0 && p.lastRound != ev.Round {
+			transition = true
+		}
+		p.lastRound = ev.Round
+	}
+	return transition
+}
+
 func (p *nodeLogPipeline) FlushAndClose() {
+	p.stopTicker()
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.closed {
@@ -1631,6 +1810,7 @@ func (p *nodeLogPipeline) FlushAndClose() {
 	}
 	p.closed = true
 	if p.file != nil {
+		p.writeSuppressionSummaryLocked()
 		p.uploadLocked()
 		_ = p.file.Close()
 		p.file = nil
@@ -1638,6 +1818,18 @@ func (p *nodeLogPipeline) FlushAndClose() {
 	if p.filePath != "" {
 		_ = os.Remove(p.filePath)
 		p.filePath = ""
+	}
+}
+
+// stopTicker cancels and joins the periodic flusher so it can never race the final upload.
+func (p *nodeLogPipeline) stopTicker() {
+	p.stopOnce.Do(func() {
+		if p.stopCh != nil {
+			close(p.stopCh)
+		}
+	})
+	if p.tickerDone != nil {
+		<-p.tickerDone
 	}
 }
 
@@ -1666,7 +1858,18 @@ func (p *nodeLogPipeline) uploadLocked() {
 	defer cancel()
 	if _, err := p.cfg.BlobStore.Put(uploadCtx, p.cfg.BlobKey, p.file, ""); err != nil {
 		p.recordUploadErr(err)
+		return
 	}
+	p.lastUploadedBytes = p.writtenBytes
+}
+
+// uploadIfDirtyLocked uploads only when the spool grew since the last successful upload, so
+// transition and periodic triggers never issue redundant archives.
+func (p *nodeLogPipeline) uploadIfDirtyLocked() {
+	if p.writtenBytes == p.lastUploadedBytes {
+		return
+	}
+	p.uploadLocked()
 }
 
 func (p *nodeLogPipeline) recordUploadErr(err error) {
@@ -1674,6 +1877,45 @@ func (p *nodeLogPipeline) recordUploadErr(err error) {
 		return
 	}
 	p.uploadErr = err
+}
+
+// logEventIsStructural reports whether ev carries runtime metadata that must survive the primary
+// streaming cap: token usage, phase/round transitions, gatekeeper results, and final summaries.
+func logEventIsStructural(ev harnessruntime.Event) bool {
+	if ev.Usage != nil {
+		return true
+	}
+	switch ev.Kind {
+	case harnessruntime.EventAssistantUsage,
+		harnessruntime.EventGatekeeperStart,
+		harnessruntime.EventGatekeeperFailure,
+		harnessruntime.EventGatekeeperResult,
+		harnessruntime.EventSessionWarning,
+		harnessruntime.EventSessionIdle,
+		harnessruntime.EventSubagentStarted,
+		harnessruntime.EventSubagentCompleted,
+		harnessruntime.EventSubagentFailed,
+		harnessruntime.EventHumanInterjection,
+		harnessruntime.EventBoardMessage,
+		harnessruntime.EventToolExecutionComplete:
+		return true
+	default:
+		return false
+	}
+}
+
+// logEventIsPhaseBoundary reports whether ev marks a worker/QC/gatekeeper phase boundary that
+// should archive the spool immediately.
+func logEventIsPhaseBoundary(k harnessruntime.EventKind) bool {
+	switch k {
+	case harnessruntime.EventGatekeeperStart,
+		harnessruntime.EventGatekeeperFailure,
+		harnessruntime.EventGatekeeperResult,
+		harnessruntime.EventSessionIdle:
+		return true
+	default:
+		return false
+	}
 }
 
 func eventKindLabel(k harnessruntime.EventKind) string {
