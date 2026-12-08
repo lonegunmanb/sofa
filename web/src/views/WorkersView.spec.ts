@@ -1,6 +1,7 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { nextTick } from 'vue'
+import type { WorkerView } from '../api/types'
 import WorkersView from './WorkersView.vue'
 
 const GiB = 1024 * 1024 * 1024
@@ -207,6 +208,48 @@ async function settle(): Promise<void> {
   await nextTick()
 }
 
+function capabilityWorker(overrides: Partial<WorkerView> & { process_id: string }): WorkerView {
+  return {
+    app_id: 'sofa-worker',
+    status: 'HEALTHY',
+    allow_host_sandbox: false,
+    attributes: {
+      os: 'linux',
+      arch: 'amd64',
+      hostname: `${overrides.process_id}-host`,
+      ip: '10.0.0.10'
+    },
+    resources: {
+      total_milli_cpu: 8000,
+      allocatable_milli_cpu: 8000,
+      used_milli_cpu: 0,
+      total_memory_bytes: 8 * GiB,
+      allocatable_memory_bytes: 8 * GiB,
+      used_memory_bytes: 0,
+      active_slots: 0,
+      max_concurrency: 4
+    },
+    active_leases: [],
+    devices: [],
+    ...overrides
+  }
+}
+
+function fleetFixture(workers: WorkerView[]) {
+  return { workers, pending_queue_depth: 0, pending_claims: [] }
+}
+
+function runtimePillText(wrapper: VueWrapper, processId: string): string[] {
+  return card(wrapper, processId)
+    .get('[data-testid="runtime-pills"]')
+    .findAll('.runtime-pill')
+    .map((pill) => pill.text())
+}
+
+function workerCardExists(wrapper: VueWrapper, processId: string): boolean {
+  return wrapper.find(`[data-testid="worker-card-${processId}"]`).exists()
+}
+
 describe('WorkersView.vue — proportional bars', () => {
   beforeEach(() => {
     stubHoverCapability(true)
@@ -329,6 +372,122 @@ describe('WorkersView.vue — GPU group and capabilities', () => {
     await flushPromises()
     expect(fetchMock).toHaveBeenCalledTimes(2)
     expect(fetchMock.mock.calls[1][0]).toBe('/api/v1/workers?include_dead=true')
+  })
+})
+
+describe('WorkersView.vue — runtime capabilities and nested virtualization', () => {
+  beforeEach(() => {
+    stubHoverCapability(true)
+    window.history.replaceState({}, '', '/')
+  })
+  afterEach(() => {
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('renders supported_runtimes (including katacontainer & gvisor) and nested virtualization badge', async () => {
+    const { wrapper } = await mountView(
+      fleetFixture([
+        capabilityWorker({
+          process_id: 'kata-1',
+          allow_host_sandbox: false,
+          supported_runtimes: ['gvisor', 'katacontainer', 'nerdctl'],
+          nested_virt: true
+        }),
+        capabilityWorker({
+          process_id: 'cpu-1',
+          allow_host_sandbox: true,
+          supported_runtimes: ['docker', 'host', 'podman'],
+          nested_virt: false,
+          attributes: {
+            os: 'linux',
+            arch: 'amd64',
+            hostname: 'cpu-1-host',
+            ip: '10.0.0.11',
+            runtime: 'docker,podman'
+          }
+        }),
+        capabilityWorker({
+          process_id: 'bare-1',
+          allow_host_sandbox: false,
+          supported_runtimes: [],
+          nested_virt: false,
+          attributes: {
+            os: 'linux',
+            arch: 'amd64',
+            hostname: 'bare-1-host',
+            ip: '10.0.0.12',
+            runtime: 'podman'
+          }
+        })
+      ])
+    )
+
+    expect(runtimePillText(wrapper, 'kata-1')).toEqual(['gvisor', 'katacontainer', 'nerdctl'])
+    // `host` is folded into the trailing `host-sandbox` pill, never duplicated.
+    expect(runtimePillText(wrapper, 'cpu-1')).toEqual(['docker', 'podman', 'host-sandbox'])
+
+    const onBadge = card(wrapper, 'kata-1').get('[data-testid="nested-virt-badge"]')
+    expect(onBadge.text()).toBe('Nested Virt: On')
+    expect(onBadge.classes()).toContain('virt-pill')
+    expect(onBadge.classes()).toContain('is-enabled')
+    expect(onBadge.classes()).not.toContain('runtime-pill')
+
+    const offBadge = card(wrapper, 'cpu-1').get('[data-testid="nested-virt-badge"]')
+    expect(offBadge.text()).toBe('Nested Virt: Off')
+    expect(offBadge.classes()).toContain('is-disabled')
+    expect(offBadge.classes()).not.toContain('runtime-pill')
+
+    // An explicit empty array is authoritative: the stale legacy attribute must not revive a pill.
+    expect(runtimePillText(wrapper, 'bare-1')).toEqual([])
+  })
+
+  it('filters workers by Nested Virt Only toggle and runtime dropdown for katacontainer', async () => {
+    const { wrapper } = await mountView(
+      fleetFixture([
+        capabilityWorker({
+          process_id: 'kata-1',
+          supported_runtimes: ['gvisor', 'katacontainer', 'nerdctl'],
+          nested_virt: true
+        }),
+        capabilityWorker({
+          process_id: 'cpu-1',
+          allow_host_sandbox: true,
+          supported_runtimes: ['docker', 'host', 'podman'],
+          nested_virt: false
+        })
+      ])
+    )
+
+    expect(workerCardExists(wrapper, 'kata-1')).toBe(true)
+    expect(workerCardExists(wrapper, 'cpu-1')).toBe(true)
+
+    await wrapper.get('[data-testid="nested-virt-filter"]').setValue(true)
+    expect(workerCardExists(wrapper, 'kata-1')).toBe(true)
+    expect(workerCardExists(wrapper, 'cpu-1')).toBe(false)
+
+    await wrapper.get('[data-testid="nested-virt-filter"]').setValue(false)
+    expect(workerCardExists(wrapper, 'cpu-1')).toBe(true)
+
+    const runtimeOptions = wrapper
+      .get('[data-testid="runtime-filter"]')
+      .findAll('option')
+      .map((option) => option.text())
+    expect(runtimeOptions).toContain('katacontainer')
+    expect(runtimeOptions).toContain('gvisor')
+
+    await wrapper.get('[data-testid="runtime-filter"]').setValue('katacontainer')
+    expect(workerCardExists(wrapper, 'kata-1')).toBe(true)
+    expect(workerCardExists(wrapper, 'cpu-1')).toBe(false)
+
+    await wrapper.get('[data-testid="runtime-filter"]').setValue('')
+    await wrapper.get('[data-testid="keyword-filter"]').setValue('nested-virt')
+    expect(workerCardExists(wrapper, 'kata-1')).toBe(true)
+    expect(workerCardExists(wrapper, 'cpu-1')).toBe(false)
+
+    await wrapper.get('[data-testid="keyword-filter"]').setValue('gvisor')
+    expect(workerCardExists(wrapper, 'kata-1')).toBe(true)
+    expect(workerCardExists(wrapper, 'cpu-1')).toBe(false)
   })
 })
 
