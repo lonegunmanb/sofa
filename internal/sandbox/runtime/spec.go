@@ -390,10 +390,14 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 	if hostOS == "" {
 		hostOS = runtime.GOOS
 	}
-	if layout.ForAgentSession && hostOS != "linux" && layout.Sandbox.Network == "none" {
+	backend, err := ResolveContainerBackend(layout.Sandbox.Runtime, "")
+	if err != nil {
+		return nil, err
+	}
+	if layout.ForAgentSession && RequiresTCPPluginTransport(hostOS, layout.Sandbox.Runtime) && layout.Sandbox.Network == "none" {
 		return nil, fmt.Errorf(
-			"agent session on host OS %q cannot use sandbox network = \"none\" (non-Linux hosts require 127.0.0.1 loopback port forwarding to reach harness plugins)",
-			hostOS,
+			"agent session on host OS %q with runtime %q cannot use sandbox network = \"none\" (loopback port forwarding is required to reach harness plugins)",
+			hostOS, layout.Sandbox.Runtime,
 		)
 	}
 
@@ -410,6 +414,12 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 	args := []string{
 		"run",
 		"--rm",
+	}
+	// The OCI runtime selector and any runtime-specific flags precede every other option so podman
+	// keeps its historical argument order.
+	args = append(args, backend.ExtraRunFlags...)
+	if backend.OCIRuntime != "" {
+		args = append(args, "--runtime", backend.OCIRuntime)
 	}
 	// The shared long-lived node container runs NodeContainerBlockingScript as PID 1 directly;
 	// adding --init would place catatonit at PID 1 and the keeper shell at PID 2, causing
@@ -432,7 +442,8 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 	// Podman defaults to --http-proxy=true, forwarding host proxy variables rewritten to
 	// http://_gateway:<port>. That address is unreachable inside Linux containers, so implicit
 	// injection would break harness plugins and gatekeepers. Explicit Env entries still apply.
-	if strings.EqualFold(strings.TrimSpace(layout.Sandbox.Runtime), "podman") {
+	// Docker and nerdctl do not inject proxies, so the flag is podman-only.
+	if backend.DisablePodmanHTTPProxy {
 		args = append(args, "--http-proxy=false")
 	}
 

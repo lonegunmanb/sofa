@@ -1833,3 +1833,282 @@ func TestPodmanEngineStartNodeContainerRunFailureLeavesNothingBehind(t *testing.
 		assert.NotEqual(t, "rm", rec.args[0], "a container that never started must not be removed")
 	}
 }
+
+// multiRuntimeCall records which CLI binary the engine dispatched one command to, which is the
+// contract the multi-runtime ledger has to prove.
+type multiRuntimeCall struct {
+	bin  string
+	args []string
+}
+
+// multiRuntimeRunner is a CommandRunner that records the binary of every call so per-runtime
+// dispatch can be asserted deterministically without a container engine.
+type multiRuntimeRunner struct {
+	calls   []multiRuntimeCall
+	handler func(ctx context.Context, bin string, args []string) (stdout, stderr string, exitCode int, err error)
+}
+
+func (r *multiRuntimeRunner) Run(ctx context.Context, bin string, args []string, _ io.Reader) (string, string, int, error) {
+	r.calls = append(r.calls, multiRuntimeCall{bin: bin, args: append([]string(nil), args...)})
+	if r.handler != nil {
+		return r.handler(ctx, bin, args)
+	}
+	return "", "", 0, nil
+}
+
+func (r *multiRuntimeRunner) find(from int, predicate func(call multiRuntimeCall) bool) int {
+	for i := from; i < len(r.calls); i++ {
+		if predicate(r.calls[i]) {
+			return i
+		}
+	}
+	return -1
+}
+
+func isContainerRunCall(call multiRuntimeCall) bool {
+	return len(call.args) > 0 && call.args[0] == "run"
+}
+
+func TestPodmanEngineMultiRuntimeDispatch(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		runtimeName     string
+		wantBin         string
+		wantOCIRuntime  string
+		wantLogDriver   bool
+		wantHTTPProxy   bool
+		wantPluginMount bool
+		wantPortPublish bool
+	}{
+		{sandboxspec.PodmanRuntime, "podman", "", false, true, true, false},
+		{sandboxspec.DockerRuntime, "docker", "", false, false, true, false},
+		{sandboxspec.NerdctlRuntime, "nerdctl", "", false, false, true, false},
+		{sandboxspec.KataRuntime, "nerdctl", runtime.KataOCIRuntime, false, false, false, true},
+		{sandboxspec.GVisorRuntime, "nerdctl", runtime.GVisorOCIRuntime, true, false, false, true},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.runtimeName, func(t *testing.T) {
+			t.Parallel()
+
+			runner := &multiRuntimeRunner{handler: func(_ context.Context, _ string, args []string) (string, string, int, error) {
+				if len(args) > 0 && args[0] == "port" {
+					return "0.0.0.0:55001\n", "", 0, nil
+				}
+				return "", "", 0, nil
+			}}
+			engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
+
+			spec := nodeContainerSpecForTest(t, "linux")
+			spec.Sandbox = sandboxspec.SandboxConfig{Runtime: tc.runtimeName, Image: "alpine:latest", Network: "bridge"}
+			spec.ContainerName = "sofa-mr-" + tc.runtimeName
+			spec.PublishPluginPort = true
+
+			handle, err := engine.StartNodeContainer(t.Context(), spec)
+			require.NoError(t, err)
+			require.NotEmpty(t, runner.calls)
+
+			run := runner.calls[0]
+			require.True(t, isContainerRunCall(run), "first dispatched command must be run, got %v", run.args)
+			assert.Equal(t, tc.wantBin, run.bin)
+			if tc.wantOCIRuntime == "" {
+				assert.NotContains(t, run.args, "--runtime")
+			} else {
+				assertFlagPair(t, run.args, "--runtime", tc.wantOCIRuntime)
+			}
+			assert.Equal(t, tc.wantLogDriver, slices.Contains(run.args, "--log-driver=none"))
+			assert.Equal(t, tc.wantHTTPProxy, slices.Contains(run.args, "--http-proxy=false"))
+
+			pluginMounted := slices.ContainsFunc(collectFlagValues(run.args, "-v"), func(mount string) bool {
+				return strings.Contains(mount, "/.sofa/plugin")
+			})
+			assert.Equal(t, tc.wantPluginMount, pluginMounted, "only runtimes sharing a bind-mounted UDS carry /.sofa/plugin")
+			if tc.wantPortPublish {
+				assertFlagPair(t, run.args, "-p", "127.0.0.1::19500")
+				assert.Equal(t, 55001, handle.HostPluginPort)
+			} else {
+				assert.Empty(t, collectFlagValues(run.args, "-p"))
+				assert.Zero(t, handle.HostPluginPort)
+			}
+
+			start := len(runner.calls)
+			_, err = engine.Exec(t.Context(), spec.ContainerName, "", []string{"true"}, nil, nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantBin, runner.calls[start].bin, "exec must use the owning CLI")
+
+			start = len(runner.calls)
+			require.NoError(t, engine.ReapProcesses(t.Context(), spec.ContainerName))
+			assert.Equal(t, tc.wantBin, runner.calls[start].bin, "reap must use the owning CLI")
+			assert.Equal(t, "exec", runner.calls[start].args[0])
+
+			start = len(runner.calls)
+			require.NoError(t, engine.StopNodeContainer(t.Context(), spec.ContainerName))
+			assert.Equal(t, tc.wantBin, runner.calls[start].bin)
+			wantRm := []string{"rm", "-f", "-v", spec.ContainerName}
+			if tc.wantBin == "podman" {
+				wantRm = []string{"rm", "-f", "-v", "-t", "2", spec.ContainerName}
+			}
+			assert.Equal(t, wantRm, runner.calls[start].args, "docker/nerdctl rm must never receive -t")
+		})
+	}
+}
+
+func TestPodmanEngineGVisorStandaloneGatekeeperUsesDetachedExec(t *testing.T) {
+	t.Parallel()
+
+	gate := func(name string) workerspec.GatekeeperConfig {
+		return workerspec.GatekeeperConfig{
+			Name:           name,
+			Command:        []string{"/bin/sh", "-c", "echo gate"},
+			WorkingDir:     ".",
+			Timeout:        "20s",
+			ExpectExitCode: 0,
+		}
+	}
+	runSpec := func(t *testing.T, cfg sandboxspec.SandboxConfig) runtime.GatekeeperRunSpec {
+		t.Helper()
+		tmp := t.TempDir()
+		return runtime.GatekeeperRunSpec{
+			Sandbox:          cfg,
+			HostOS:           "linux",
+			HostWorkspaceDir: newFakeGitDir(t),
+			BundleDir:        filepath.Join(tmp, "bundle"),
+			ImportsDir:       filepath.Join(tmp, "imports"),
+			ArtifactsDir:     filepath.Join(tmp, "artifacts"),
+		}
+	}
+	runnerWith := func(exitCode int) *multiRuntimeRunner {
+		return &multiRuntimeRunner{handler: func(_ context.Context, _ string, args []string) (string, string, int, error) {
+			if len(args) == 0 {
+				return "", "", 0, nil
+			}
+			switch {
+			case args[0] == "exec" && args[len(args)-1] == "info":
+				return "", "", 0, nil
+			case args[0] == "exec":
+				return "gvisor-out\n", "gvisor-err\n", exitCode, nil
+			default:
+				return "", "", 0, nil
+			}
+		}}
+	}
+
+	t.Run("standalone gatekeeper runs detached, execs, then removes synchronously", func(t *testing.T) {
+		t.Parallel()
+
+		runner := runnerWith(0)
+		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
+		failure, err := engine.RunGatekeepers(t.Context(), runSpec(t, sandboxspec.SandboxConfig{
+			Runtime: sandboxspec.GVisorRuntime, Image: "alpine:latest", Network: "bridge",
+		}), []workerspec.GatekeeperConfig{gate("standalone")})
+		require.NoError(t, err)
+		require.Nil(t, failure)
+		require.Len(t, runner.calls, 3, "gVisor standalone must run, exec, then remove exactly once: %v", runner.calls)
+
+		run, execCall, rm := runner.calls[0], runner.calls[1], runner.calls[2]
+		assert.True(t, isContainerRunCall(run))
+		assert.Equal(t, "nerdctl", run.bin)
+		assert.Contains(t, run.args, "-d", "gVisor gatekeepers must run detached to keep stdout")
+		assert.Contains(t, run.args, "--log-driver=none")
+		assertFlagPair(t, run.args, "--runtime", runtime.GVisorOCIRuntime)
+		assertFlagPair(t, run.args, "--entrypoint", "/bin/sh")
+		assert.Contains(t, run.args, runtime.NodeContainerBlockingScriptForTest())
+
+		names := collectFlagValues(run.args, "--name")
+		require.Len(t, names, 1)
+
+		assert.Equal(t, "nerdctl", execCall.bin)
+		assert.Equal(t, "exec", execCall.args[0])
+		assert.Contains(t, execCall.args, names[0])
+		assert.Equal(t, []string{"/bin/sh", "-c", "echo gate"}, execCall.args[len(execCall.args)-3:])
+
+		assert.Equal(t, "nerdctl", rm.bin)
+		assert.Equal(t, []string{"rm", "-f", "-v", names[0]}, rm.args,
+			"the gVisor container is destroyed before the host worktree is reconciled")
+	})
+
+	t.Run("captured stdout and exit code survive the detached hop", func(t *testing.T) {
+		t.Parallel()
+
+		runner := runnerWith(3)
+		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
+		failure, err := engine.RunGatekeepers(t.Context(), runSpec(t, sandboxspec.SandboxConfig{
+			Runtime: sandboxspec.GVisorRuntime, Image: "alpine:latest", Network: "bridge",
+		}), []workerspec.GatekeeperConfig{gate("mismatch")})
+		require.NoError(t, err)
+		require.NotNil(t, failure)
+		assert.Equal(t, 3, failure.ExitCode, "the detached exec exit code must be reported verbatim")
+		assert.Equal(t, "gvisor-out\n", failure.Stdout)
+		assert.Equal(t, "gvisor-err\n", failure.Stderr)
+		require.Len(t, runner.calls, 3, "removal must still happen after a failing gate: %v", runner.calls)
+		assert.Equal(t, "rm", runner.calls[2].args[0])
+	})
+
+	t.Run("container nesting never falls back to foreground run", func(t *testing.T) {
+		t.Parallel()
+
+		// The unified isolated-kernel sidecar lands in slice 140. What slice 137 owns is the routing
+		// decision: configuring container_nesting must never downgrade a gVisor gatekeeper back to the
+		// foreground `run --rm` form that silently discards stdout.
+		cfg := nestingSandboxConfig(sandboxspec.GVisorRuntime, sandboxspec.DockerRuntime)
+		runner := runnerWith(0)
+		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
+		_, err := engine.RunGatekeepers(t.Context(), runSpec(t, cfg), []workerspec.GatekeeperConfig{gate("nested")})
+
+		for _, call := range runner.calls {
+			if !isContainerRunCall(call) {
+				continue
+			}
+			assert.Equal(t, "nerdctl", call.bin)
+			assert.Contains(t, call.args, "-d", "gVisor containers are always started detached: %v", call.args)
+			assert.NotContains(t, call.args, "--rm", "a foreground --rm run would discard gatekeeper stdout")
+			if slices.ContainsFunc(collectFlagValues(call.args, "--name"), func(name string) bool {
+				return strings.HasPrefix(name, "sofa-gk-")
+			}) {
+				assertFlagPair(t, call.args, "--runtime", runtime.GVisorOCIRuntime)
+				assert.Contains(t, call.args, "--log-driver=none")
+			}
+		}
+		if err != nil {
+			// Pre-140 the nested DinD sidecar rejects isolated-kernel runtimes; only that gap may surface.
+			assert.Contains(t, err.Error(), "sidecar", "unexpected failure: %v", err)
+			assert.NotContains(t, err.Error(), "run --rm")
+		}
+	})
+}
+
+func TestPodmanEngineCrossInstanceRemoveContainerNeverSilentlyLeaks(t *testing.T) {
+	t.Parallel()
+
+	const name = "sofa-kata-cross-instance"
+	runner := &multiRuntimeRunner{handler: func(_ context.Context, bin string, args []string) (string, string, int, error) {
+		if len(args) > 0 && args[0] == "port" {
+			return "0.0.0.0:55002\n", "", 0, nil
+		}
+		if len(args) > 0 && args[0] == "rm" && bin == "podman" {
+			// A cleanup engine that guesses podman observes exactly this and must never call it success.
+			return "", "Error: no such container: " + name, 125, errors.New("exit status 125")
+		}
+		return "", "", 0, nil
+	}}
+
+	spec := nodeContainerSpecForTest(t, "linux")
+	spec.Sandbox = sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Image: "alpine:latest", Network: "bridge"}
+	spec.ContainerName = name
+	spec.PublishPluginPort = true
+
+	first := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
+	_, err := first.StartNodeContainer(t.Context(), spec)
+	require.NoError(t, err)
+
+	second := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
+	start := len(runner.calls)
+	require.NoError(t, second.RemoveContainer(t.Context(), name))
+
+	removals := runner.calls[start:]
+	require.Len(t, removals, 1, "the Kata MicroVM must be destroyed by exactly one precise CLI call: %v", removals)
+	assert.Equal(t, "nerdctl", removals[0].bin, "podman cannot own a nerdctl-managed Kata MicroVM")
+	assert.Equal(t, []string{"rm", "-f", "-v", name}, removals[0].args)
+}

@@ -15,7 +15,6 @@ import (
 	goruntime "runtime"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -107,20 +106,32 @@ type sidecarResources struct {
 	tmpVol      string
 }
 
-// PodmanEngine implements Engine against podman, docker, or nerdctl CLIs.
+// PodmanEngine implements Engine against podman, docker, nerdctl, katacontainer, and gvisor
+// sandbox runtimes, resolving the owning CLI per call from the sandbox runtime.
 type PodmanEngine struct {
 	RuntimeBin string
 	GitAdapter git.Adapter
 	runner     CommandRunner
 
+	// explicitBin is the caller-supplied CLI override. When empty the CLI is derived from each
+	// sandbox runtime instead, so one engine drives every runtime in the same process.
+	explicitBin string
+	containers  map[string]ContainerBackend
+
 	mu       sync.Mutex
 	sidecars map[string]sidecarResources
 }
 
+// globalContainerBackends shares container ownership across every PodmanEngine in this process.
+// A cleanup engine (a daemon reaper, or a freshly constructed engine after a worker restart) can
+// therefore never guess the wrong CLI and silently leak a container it does not own.
+var globalContainerBackends sync.Map // map[string]ContainerBackend
+
 // NewPodmanEngine constructs a PodmanEngine with defaults for RuntimeBin ("podman"),
 // GitAdapter (CLIAdapter), and Runner (os/exec).
 func NewPodmanEngine(opts PodmanEngineOptions) *PodmanEngine {
-	bin := strings.TrimSpace(opts.RuntimeBin)
+	explicit := strings.TrimSpace(opts.RuntimeBin)
+	bin := explicit
 	if bin == "" {
 		bin = "podman"
 	}
@@ -133,9 +144,10 @@ func NewPodmanEngine(opts PodmanEngineOptions) *PodmanEngine {
 		runner = execCommandRunner{}
 	}
 	return &PodmanEngine{
-		RuntimeBin: bin,
-		GitAdapter: ga,
-		runner:     runner,
+		RuntimeBin:  bin,
+		GitAdapter:  ga,
+		runner:      runner,
+		explicitBin: explicit,
 	}
 }
 
@@ -147,6 +159,97 @@ func (e *PodmanEngine) runtimeBin() string {
 		return strings.TrimSpace(e.RuntimeBin)
 	}
 	return "podman"
+}
+
+// effectiveExplicitBin reports the caller-supplied CLI override, if any. A directly constructed
+// &PodmanEngine{RuntimeBin: "custom"} counts as an override; the "podman" default does not.
+func (e *PodmanEngine) effectiveExplicitBin() string {
+	if e == nil {
+		return ""
+	}
+	if bin := strings.TrimSpace(e.explicitBin); bin != "" {
+		return bin
+	}
+	if bin := strings.TrimSpace(e.RuntimeBin); bin != "" && bin != "podman" {
+		return bin
+	}
+	return ""
+}
+
+// backendForSandbox resolves the CLI + OCI runtime that must serve cfg.
+func (e *PodmanEngine) backendForSandbox(cfg sandboxspec.SandboxConfig) (ContainerBackend, error) {
+	return ResolveContainerBackend(cfg.Runtime, e.effectiveExplicitBin())
+}
+
+// containerBin returns the CLI that owns containerName, falling back to the engine default when
+// the container was never recorded (e.g. it predates this process).
+func (e *PodmanEngine) containerBin(containerName string) string {
+	if b, ok := e.lookupContainerBackend(containerName); ok {
+		return b.CLIBin
+	}
+	return e.runtimeBin()
+}
+
+func (e *PodmanEngine) rememberContainer(name string, backend ContainerBackend) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	globalContainerBackends.Store(name, backend)
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.containers == nil {
+		e.containers = map[string]ContainerBackend{}
+	}
+	e.containers[name] = backend
+}
+
+func (e *PodmanEngine) forgetContainer(name string) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	globalContainerBackends.Delete(name)
+	if e == nil {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	delete(e.containers, name)
+}
+
+func (e *PodmanEngine) lookupContainerBackend(name string) (ContainerBackend, bool) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return ContainerBackend{}, false
+	}
+	if e != nil {
+		e.mu.Lock()
+		backend, ok := e.containers[name]
+		e.mu.Unlock()
+		if ok {
+			return backend, true
+		}
+	}
+	if value, ok := globalContainerBackends.Load(name); ok {
+		if backend, ok := value.(ContainerBackend); ok {
+			return backend, true
+		}
+	}
+	return ContainerBackend{}, false
+}
+
+// rmSupportsTimeout reports whether cliBin is podman, the only supported runtime whose `rm`
+// accepts -t <seconds>.
+func rmSupportsTimeout(cliBin string) bool {
+	base := strings.TrimSpace(cliBin)
+	if idx := strings.LastIndexAny(base, `/\`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	return strings.EqualFold(base, "podman")
 }
 
 func (e *PodmanEngine) cmdRunner() CommandRunner {
@@ -198,33 +301,40 @@ func (e *PodmanEngine) forgetSidecar(mainContainerName string) (sidecarResources
 	return res, ok
 }
 
-// CreateVolume creates a runtime-native named volume.
+// CreateVolume creates a runtime-native named volume using the CLI that owns sandbox.Runtime.
 func (e *PodmanEngine) CreateVolume(ctx context.Context, sandbox sandboxspec.SandboxConfig, name string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_ = sandbox
 	validated, err := validateNestingName(name, "volume")
 	if err != nil {
 		return err
 	}
-	_, stderr, _, err := e.cmdRunner().Run(ctx, e.runtimeBin(), []string{"volume", "create", validated}, nil)
+	backend, err := e.backendForSandbox(sandbox)
+	if err != nil {
+		return err
+	}
+	_, stderr, _, err := e.cmdRunner().Run(ctx, backend.CLIBin, []string{"volume", "create", validated}, nil)
 	if err != nil {
 		return fmt.Errorf("create volume %q: %w (%s)", validated, err, strings.TrimSpace(stderr))
 	}
 	return nil
 }
 
-// RemoveVolume force-removes a runtime-native named volume.
+// RemoveVolume force-removes a runtime-native named volume using the CLI that owns sandbox.Runtime.
 func (e *PodmanEngine) RemoveVolume(ctx context.Context, sandbox sandboxspec.SandboxConfig, name string) error {
-	if ctx == nil {
-		ctx = context.Background()
+	backend, err := e.backendForSandbox(sandbox)
+	if err != nil {
+		return err
 	}
-	_ = sandbox
-	return e.removeVolumes(ctx, name)
+	return e.removeVolumesWithBin(ctx, backend.CLIBin, name)
 }
 
 func (e *PodmanEngine) removeVolumes(ctx context.Context, names ...string) error {
+	return e.removeVolumesWithBin(ctx, e.runtimeBin(), names...)
+}
+
+func (e *PodmanEngine) removeVolumesWithBin(ctx context.Context, cliBin string, names ...string) error {
 	if len(names) == 0 {
 		return nil
 	}
@@ -240,7 +350,7 @@ func (e *PodmanEngine) removeVolumes(ctx context.Context, names ...string) error
 		validated = append(validated, v)
 	}
 	args := append([]string{"volume", "rm", "-f"}, validated...)
-	_, stderr, _, err := e.cmdRunner().Run(ctx, e.runtimeBin(), args, nil)
+	_, stderr, _, err := e.cmdRunner().Run(ctx, cliBin, args, nil)
 	if err == nil {
 		return nil
 	}
@@ -250,7 +360,7 @@ func (e *PodmanEngine) removeVolumes(ctx context.Context, names ...string) error
 	if isAbsentResource(stderr) {
 		return nil
 	}
-	return fmt.Errorf("remove volumes %v: %w (%s)", validated, err, strings.TrimSpace(stderr))
+	return fmt.Errorf("remove volumes %v via %s: %w (%s)", validated, cliBin, err, strings.TrimSpace(stderr))
 }
 
 // isAbsentResource reports whether the runtime said the resource was already gone, so repeated
@@ -272,7 +382,8 @@ func isAbsentResource(stderr string) bool {
 }
 
 // removeContainerWithVolumes force-removes a container together with the anonymous volumes it
-// owns. An already-absent container is not an error.
+// owns. The CLI is taken from the container ledger so a Kata MicroVM is never handed to podman.
+// An already-absent container is not an error.
 func (e *PodmanEngine) removeContainerWithVolumes(ctx context.Context, containerName string) error {
 	if strings.TrimSpace(containerName) == "" {
 		return nil
@@ -280,7 +391,60 @@ func (e *PodmanEngine) removeContainerWithVolumes(ctx context.Context, container
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	_, stderr, _, err := e.cmdRunner().Run(ctx, e.runtimeBin(), []string{"rm", "-f", "-v", "-t", "2", containerName}, nil)
+
+	if backend, ok := e.lookupContainerBackend(containerName); ok {
+		if err := e.removeContainerWithBin(ctx, backend, containerName); err != nil {
+			return err
+		}
+		e.forgetContainer(containerName)
+		return nil
+	}
+
+	// Orphan sweep: the owning engine is gone, so the ledger is cold. Never trust a single CLI
+	// here - `podman rm` answering "no such container" says nothing about a Kata MicroVM that only
+	// nerdctl can see. An explicit override still wins over probing.
+	if bin := e.effectiveExplicitBin(); bin != "" {
+		return e.removeContainerWithBin(ctx, ContainerBackend{CLIBin: bin, SupportsRmTimeout: rmSupportsTimeout(bin)}, containerName)
+	}
+	candidates := []ContainerBackend{
+		{CLIBin: "podman", SupportsRmTimeout: true},
+		{CLIBin: "docker"},
+		{CLIBin: "nerdctl"},
+	}
+	available := make([]ContainerBackend, 0, len(candidates))
+	for _, cand := range candidates {
+		if _, lookErr := exec.LookPath(cand.CLIBin); lookErr == nil {
+			available = append(available, cand)
+		}
+	}
+	if len(available) == 0 {
+		// No container CLI on PATH (pure fakeRunner tests, or a worker without an engine): fall back
+		// to the engine default so teardown stays observable and retryable.
+		bin := e.runtimeBin()
+		available = append(available, ContainerBackend{CLIBin: bin, SupportsRmTimeout: rmSupportsTimeout(bin)})
+	}
+	var errs []error
+	for _, cand := range available {
+		if rmErr := e.removeContainerWithBin(ctx, cand, containerName); rmErr != nil {
+			errs = append(errs, rmErr)
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
+	}
+	e.forgetContainer(containerName)
+	return nil
+}
+
+// removeContainerWithBin runs one idempotent `rm -f -v` through backend's CLI. Only podman accepts
+// -t <seconds>; docker and nerdctl reject it.
+func (e *PodmanEngine) removeContainerWithBin(ctx context.Context, backend ContainerBackend, containerName string) error {
+	args := []string{"rm", "-f", "-v"}
+	if backend.SupportsRmTimeout {
+		args = append(args, "-t", "2")
+	}
+	args = append(args, containerName)
+	_, stderr, _, err := e.cmdRunner().Run(ctx, backend.CLIBin, args, nil)
 	if err == nil {
 		return nil
 	}
@@ -290,7 +454,7 @@ func (e *PodmanEngine) removeContainerWithVolumes(ctx context.Context, container
 	if isAbsentResource(stderr) {
 		return nil
 	}
-	return fmt.Errorf("remove container %q: %w (%s)", containerName, err, strings.TrimSpace(stderr))
+	return fmt.Errorf("remove container %q via %s: %w (%s)", containerName, backend.CLIBin, err, strings.TrimSpace(stderr))
 }
 
 // releaseSidecarResources removes the primary container, its sidecar and the temporary volumes in
@@ -305,7 +469,9 @@ func (e *PodmanEngine) releaseSidecarResources(ctx context.Context, mainContaine
 	if err := e.removeContainerWithVolumes(ctx, res.sidecarName); err != nil {
 		errs = append(errs, err)
 	}
-	if err := e.removeVolumes(ctx, res.sockVol, res.tmpVol); err != nil {
+	// The temporary volumes were created by the CLI of the outer sandbox runtime, which the main
+	// container ledger still remembers here (forget happens only after a full teardown).
+	if err := e.removeVolumesWithBin(ctx, e.containerBin(mainContainerName), res.sockVol, res.tmpVol); err != nil {
 		errs = append(errs, err)
 	}
 	if len(errs) > 0 {
@@ -323,7 +489,7 @@ func (e *PodmanEngine) cleanupContext() (context.Context, context.CancelFunc) {
 // configured startup_timeout elapses. Every probe runs under a deadline derived from
 // startup_timeout, so a wedged engine command cannot outlive the deadline and a readiness signal
 // observed after the deadline is rejected.
-func (e *PodmanEngine) waitForSidecar(ctx context.Context, sandbox sandboxspec.SandboxConfig, sidecarName string) error {
+func (e *PodmanEngine) waitForSidecar(ctx context.Context, cliBin string, sandbox sandboxspec.SandboxConfig, sidecarName string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -354,7 +520,7 @@ func (e *PodmanEngine) waitForSidecar(ctx context.Context, sandbox sandboxspec.S
 		if probeCtx.Err() != nil {
 			return notReady()
 		}
-		_, stderr, exitCode, probeErr := e.cmdRunner().Run(probeCtx, e.runtimeBin(), probeArgs, nil)
+		_, stderr, exitCode, probeErr := e.cmdRunner().Run(probeCtx, cliBin, probeArgs, nil)
 		if s := strings.TrimSpace(stderr); s != "" {
 			lastStderr = s
 		}
@@ -407,6 +573,13 @@ func nestingStartupTimeoutOrEmpty(nesting *sandboxspec.ContainerNestingSpec) str
 // joins the rollback error into the returned error.
 func (e *PodmanEngine) prepareNestingRunArgs(ctx context.Context, layout SessionMountLayout) ([]string, func() error, error) {
 	noop := func() error { return nil }
+	backend, err := e.backendForSandbox(layout.Sandbox)
+	if err != nil {
+		return nil, noop, err
+	}
+	// Ownership is registered before `run` so any later teardown - including from another engine in
+	// this process - dispatches to the CLI that actually created the container.
+	e.rememberContainer(layout.ContainerName, backend)
 	if layout.Sandbox.ContainerNesting == nil {
 		args, err := BuildRunArgs(layout)
 		return args, noop, err
@@ -423,6 +596,7 @@ func (e *PodmanEngine) prepareNestingRunArgs(ctx context.Context, layout Session
 	// Ownership is registered before any resource exists so a partially created setup and a failed
 	// rollback both stay retryable through RemoveContainer.
 	e.storeSidecar(mainName, res)
+	e.rememberContainer(res.sidecarName, backend)
 	cleanup := func() error {
 		cleanupCtx, cancel := e.cleanupContext()
 		defer cancel()
@@ -445,13 +619,13 @@ func (e *PodmanEngine) prepareNestingRunArgs(ctx context.Context, layout Session
 	if err != nil {
 		return nil, noop, rollback(err)
 	}
-	if _, stderr, _, err := e.cmdRunner().Run(ctx, e.runtimeBin(), sidecarArgs, nil); err != nil {
+	if _, stderr, _, err := e.cmdRunner().Run(ctx, backend.CLIBin, sidecarArgs, nil); err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return nil, noop, rollback(ctxErr)
 		}
 		return nil, noop, rollback(fmt.Errorf("start nested engine sidecar %q: %w (%s)", res.sidecarName, err, strings.TrimSpace(stderr)))
 	}
-	if err := e.waitForSidecar(ctx, layout.Sandbox, res.sidecarName); err != nil {
+	if err := e.waitForSidecar(ctx, backend.CLIBin, layout.Sandbox, res.sidecarName); err != nil {
 		return nil, noop, rollback(err)
 	}
 	runArgs, err := buildRunArgs(layout, res.sidecarName)
@@ -462,6 +636,8 @@ func (e *PodmanEngine) prepareNestingRunArgs(ctx context.Context, layout Session
 }
 
 // DetectPlatform queries the container engine and normalizes its target Linux OS/architecture.
+// Without an explicit override it probes every supported CLI, so a box that only ships docker or
+// nerdctl still reports its platform.
 func (e *PodmanEngine) DetectPlatform(ctx context.Context) (Platform, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -471,25 +647,31 @@ func (e *PodmanEngine) DetectPlatform(ctx context.Context) (Platform, error) {
 		"{{.Host.OS}}/{{.Host.Arch}}",
 		"{{.OSType}}/{{.Architecture}}",
 	}
-	var errs []string
-	for _, tmpl := range formats {
-		stdout, stderr, _, err := e.cmdRunner().Run(ctx, e.runtimeBin(), []string{"info", "--format", tmpl}, nil)
-		if err != nil {
-			if ctx.Err() != nil {
-				return Platform{}, ctx.Err()
-			}
-			errs = append(errs, fmt.Sprintf("%s: %v (%s)", tmpl, err, strings.TrimSpace(stderr)))
-			continue
-		}
-		if p, ok := parseOSArch(stdout); ok {
-			if err := p.Validate(); err != nil {
-				return Platform{}, err
-			}
-			return p, nil
-		}
-		errs = append(errs, fmt.Sprintf("%s: unparseable output %q", tmpl, strings.TrimSpace(stdout)))
+	bins := []string{"podman", "docker", "nerdctl"}
+	if explicit := e.effectiveExplicitBin(); explicit != "" {
+		bins = []string{explicit}
 	}
-	return Platform{}, fmt.Errorf("detect container engine platform via %s: %s", e.runtimeBin(), strings.Join(errs, "; "))
+	var errs []string
+	for _, bin := range bins {
+		for _, tmpl := range formats {
+			stdout, stderr, _, err := e.cmdRunner().Run(ctx, bin, []string{"info", "--format", tmpl}, nil)
+			if err != nil {
+				if ctx.Err() != nil {
+					return Platform{}, ctx.Err()
+				}
+				errs = append(errs, fmt.Sprintf("%s %s: %v (%s)", bin, tmpl, err, strings.TrimSpace(stderr)))
+				continue
+			}
+			if p, ok := parseOSArch(stdout); ok {
+				if err := p.Validate(); err != nil {
+					return Platform{}, err
+				}
+				return p, nil
+			}
+			errs = append(errs, fmt.Sprintf("%s %s: unparseable output %q", bin, tmpl, strings.TrimSpace(stdout)))
+		}
+	}
+	return Platform{}, fmt.Errorf("detect container engine platform via %s: %s", strings.Join(bins, ", "), strings.Join(errs, "; "))
 }
 
 func parseOSArch(raw string) (Platform, bool) {
@@ -550,9 +732,10 @@ func (e *PodmanEngine) ExecStream(ctx context.Context, containerName, workDir st
 	}
 	args = append(args, containerName)
 	args = append(args, command...)
+	cliBin := e.containerBin(containerName)
 
 	if stdoutStream == nil && stderrStream == nil {
-		stdout, stderr, exitCode, runErr := e.cmdRunner().Run(ctx, e.runtimeBin(), args, stdin)
+		stdout, stderr, exitCode, runErr := e.cmdRunner().Run(ctx, cliBin, args, stdin)
 		if runErr == nil {
 			return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
 		}
@@ -580,9 +763,9 @@ func (e *PodmanEngine) ExecStream(ctx context.Context, containerName, workDir st
 	var exitCode int
 	var runErr error
 	if streamRunner, ok := e.cmdRunner().(StreamCommandRunner); ok {
-		exitCode, runErr = streamRunner.RunStream(ctx, e.runtimeBin(), args, stdin, stdoutWriter, stderrWriter)
+		exitCode, runErr = streamRunner.RunStream(ctx, cliBin, args, stdin, stdoutWriter, stderrWriter)
 	} else {
-		stdout, stderr, bufferedExit, bufferedErr := e.cmdRunner().Run(ctx, e.runtimeBin(), args, stdin)
+		stdout, stderr, bufferedExit, bufferedErr := e.cmdRunner().Run(ctx, cliBin, args, stdin)
 		_, _ = stdoutWriter.Write([]byte(stdout))
 		_, _ = stderrWriter.Write([]byte(stderr))
 		exitCode, runErr = bufferedExit, bufferedErr
@@ -616,12 +799,18 @@ func (e *PodmanEngine) StartDetached(ctx context.Context, layout SessionMountLay
 		layoutCopy.ContainerName = "sofa-" + uuid.NewString()[:12]
 	}
 	if layoutCopy.Sandbox.ContainerNesting == nil {
+		backend, err := e.backendForSandbox(layoutCopy.Sandbox)
+		if err != nil {
+			return "", err
+		}
 		runArgs, err := BuildRunArgs(layoutCopy)
 		if err != nil {
 			return "", err
 		}
-		_, stderr, _, err := e.cmdRunner().Run(ctx, e.runtimeBin(), runArgs, nil)
+		e.rememberContainer(layoutCopy.ContainerName, backend)
+		_, stderr, _, err := e.cmdRunner().Run(ctx, backend.CLIBin, runArgs, nil)
 		if err != nil {
+			e.forgetContainer(layoutCopy.ContainerName)
 			return "", fmt.Errorf("start detached container %q: %w (%s)", layoutCopy.ContainerName, err, strings.TrimSpace(stderr))
 		}
 		return layoutCopy.ContainerName, nil
@@ -644,7 +833,12 @@ func (e *PodmanEngine) StartDetached(ctx context.Context, layout SessionMountLay
 		}
 	}()
 
-	if _, stderr, _, err := e.cmdRunner().Run(ctx, e.runtimeBin(), runArgs, nil); err != nil {
+	backend, err := e.backendForSandbox(layoutCopy.Sandbox)
+	if err != nil {
+		return "", err
+	}
+	if _, stderr, _, err := e.cmdRunner().Run(ctx, backend.CLIBin, runArgs, nil); err != nil {
+		e.forgetContainer(mainName)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return "", ctxErr
 		}
@@ -685,15 +879,15 @@ func (e *PodmanEngine) Port(ctx context.Context, containerName string, container
 	if res, ok := e.lookupSidecar(containerName); ok && strings.TrimSpace(res.sidecarName) != "" {
 		target = res.sidecarName
 	}
-	stdout, stderr, _, err := e.cmdRunner().Run(ctx, e.runtimeBin(), []string{"port", target, fmt.Sprintf("%d", containerPort)}, nil)
+	stdout, stderr, _, err := e.cmdRunner().Run(ctx, e.containerBin(target), []string{"port", target, fmt.Sprintf("%d", containerPort)}, nil)
 	if err != nil {
 		return "", fmt.Errorf("inspect port %d on container %q: %w (%s)", containerPort, target, err, strings.TrimSpace(stderr))
 	}
-	line := strings.TrimSpace(strings.Split(strings.TrimSpace(stdout), "\n")[0])
-	if line == "" {
-		return "", fmt.Errorf("container %q returned empty port mapping for %d", target, containerPort)
+	addr, _, err := NormalizePublishedLoopbackAddr(stdout)
+	if err != nil {
+		return "", fmt.Errorf("inspect port %d on container %q: %w", containerPort, target, err)
 	}
-	return line, nil
+	return addr, nil
 }
 
 // RunGatekeepers sequentially executes each gatekeeper in an isolated short-lived container.
@@ -765,14 +959,21 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 	ga := e.gitAdapter()
 	cmd := RelocateBundleCommandArgs(gk.Command, spec.BundleDir, spec.HostWorkspaceDir)
 	containerName := "sofa-gk-" + uuid.NewString()[:12]
-	runArgs, cleanup, err := e.prepareNestingRunArgs(ctx, SessionMountLayout{
+	backend, err := e.backendForSandbox(spec.Sandbox)
+	if err != nil {
+		return nil, err
+	}
+	// gVisor's containerd-shim-runsc-v1 loses stdout when a foreground `run --log-driver=none`
+	// exits, so such gatekeepers always start detached with a blocking keeper and then exec the
+	// command. The choice is intentionally independent of container_nesting.
+	detachedExec := backend.RequiresDetachedExec
+	layout := SessionMountLayout{
 		Sandbox:           spec.Sandbox,
 		HostOS:            spec.HostOS,
 		ContainerName:     containerName,
+		Detached:          detachedExec,
 		ForAgentSession:   false,
-		Entrypoint:        cmd[0],
 		WorkingDir:        gk.WorkingDir,
-		Args:              cmd[1:],
 		HostWorkspaceDir:  spec.HostWorkspaceDir,
 		ReadOnlyWorkspace: false,
 		WritablePaths:     nil,
@@ -784,11 +985,63 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 		// by the caller must never influence the gate.
 		NestingStorageVolume: "",
 		AllocatedDevices:     spec.AllocatedDevices,
-	})
+	}
+	if detachedExec {
+		layout.SharedNodeContainer = true
+		layout.Entrypoint = "/bin/sh"
+		layout.Args = []string{"-c", NodeContainerBlockingScript}
+	} else {
+		layout.Entrypoint = cmd[0]
+		layout.Args = cmd[1:]
+	}
+	runArgs, cleanup, err := e.prepareNestingRunArgs(ctx, layout)
 	if err != nil {
 		return nil, err
 	}
+	if !detachedExec {
+		defer func() {
+			if cleanupErr := cleanup(); cleanupErr != nil {
+				cleanupErr = fmt.Errorf("clean up nested sidecar for gatekeeper %q: %w", gk.Name, cleanupErr)
+				if err == nil {
+					err = cleanupErr
+				} else {
+					err = errors.Join(err, cleanupErr)
+				}
+			}
+		}()
+	}
+
+	var snap *workspaceSnapshot
+	if gk.RequireCleanTree {
+		snap, err = captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
+		if err != nil {
+			return nil, fmt.Errorf("snapshot pre-gatekeeper workspace for %q: %w", gk.Name, err)
+		}
+	}
+
+	var stdout, stderr string
+	var exitCode int
+	var runErr error
+	timedOut := false
+	detachedStarted := false
+	removed := false
+	// The detached container is torn down synchronously below; this only covers early returns.
 	defer func() {
+		if !detachedExec || !detachedStarted || removed {
+			return
+		}
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		removeErr := e.RemoveContainer(cleanupCtx, containerName)
+		cleanupCancel()
+		if removeErr != nil {
+			removeErr = fmt.Errorf("remove gatekeeper %q container: %w", gk.Name, removeErr)
+			if err == nil {
+				err = removeErr
+			} else {
+				err = errors.Join(err, removeErr)
+			}
+			return
+		}
 		if cleanupErr := cleanup(); cleanupErr != nil {
 			cleanupErr = fmt.Errorf("clean up nested sidecar for gatekeeper %q: %w", gk.Name, cleanupErr)
 			if err == nil {
@@ -799,20 +1052,48 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 		}
 	}()
 
-	var snap *workspaceSnapshot
-	if gk.RequireCleanTree {
-		snap, err = captureWorkspaceSnapshot(ctx, ga, spec.HostWorkspaceDir)
-		if err != nil {
-			return nil, fmt.Errorf("snapshot pre-gatekeeper workspace for %q: %w", gk.Name, err)
+	gkCtx, cancel := context.WithTimeout(ctx, timeout)
+	if detachedExec {
+		if _, startStderr, _, startErr := e.cmdRunner().Run(gkCtx, backend.CLIBin, runArgs, nil); startErr != nil {
+			cancel()
+			e.forgetContainer(containerName)
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, fmt.Errorf("start gatekeeper %q container: %w (%s)", gk.Name, startErr, strings.TrimSpace(startStderr))
 		}
+		detachedStarted = true
+		result, execErr := e.Exec(gkCtx, containerName, gk.WorkingDir, cmd, nil, nil)
+		stdout, stderr, exitCode, runErr = result.Stdout, result.Stderr, result.ExitCode, execErr
+		timedOut = errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		cancel()
+		// Kill the container (and any background writer it spawned) before the host worktree is
+		// reconciled, so reconciliation never races a live process still writing files.
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		removeErr := e.RemoveContainer(cleanupCtx, containerName)
+		cleanupCancel()
+		if removeErr != nil {
+			if snap != nil {
+				_, _ = snap.reconcileAndRestore(context.Background(), ga)
+				snap.cleanup()
+			}
+			return nil, fmt.Errorf("remove gatekeeper %q container: %w", gk.Name, removeErr)
+		}
+		removed = true
+		if cleanupErr := cleanup(); cleanupErr != nil {
+			if snap != nil {
+				_, _ = snap.reconcileAndRestore(context.Background(), ga)
+				snap.cleanup()
+			}
+			return nil, fmt.Errorf("clean up nested sidecar for gatekeeper %q: %w", gk.Name, cleanupErr)
+		}
+	} else {
+		stdout, stderr, exitCode, runErr = e.cmdRunner().Run(gkCtx, backend.CLIBin, runArgs, nil)
+		timedOut = errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+		cancel()
 	}
 
-	gkCtx, cancel := context.WithTimeout(ctx, timeout)
-	stdout, stderr, exitCode, runErr := e.cmdRunner().Run(gkCtx, e.runtimeBin(), runArgs, nil)
-	timedOut := errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
-	cancel()
-
-	if timedOut || (runErr != nil && exitCode < 0) {
+	if !detachedExec && (timedOut || (runErr != nil && exitCode < 0)) {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = e.RemoveContainer(cleanupCtx, containerName)
 		cleanupCancel()
@@ -1290,16 +1571,19 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 	if entrypoint == "" {
 		entrypoint = "/bin/sh"
 	}
-	// The cross-round go-plugin channel is mandatory: non-Linux hosts publish the loopback port
-	// once for the whole container, Linux bind-mounts a shared socket directory instead.
-	publishPort := hostOS != "linux"
+	// The cross-round go-plugin channel is mandatory: non-Linux hosts and isolated-kernel runtimes
+	// publish the loopback port once for the whole container, every other Linux runtime bind-mounts
+	// a shared socket directory (AF_UNIX cannot cross a Kata virtiofs or gVisor Sentry boundary).
+	publishPort := RequiresTCPPluginTransport(hostOS, spec.Sandbox.Runtime)
 	if publishPort && !spec.PublishPluginPort {
 		return SessionMountLayout{}, fmt.Errorf(
-			"node container on host OS %q must publish the plugin port %d (the go-plugin channel is required)",
-			hostOS, ContainerPluginPort)
+			"node container on host OS %q with runtime %q must publish the plugin port %d (the go-plugin channel is required)",
+			hostOS, spec.Sandbox.Runtime, ContainerPluginPort)
 	}
 	if !publishPort && strings.TrimSpace(spec.PluginSocketDir) == "" {
-		return SessionMountLayout{}, errors.New("node container plugin socket directory is required on linux")
+		return SessionMountLayout{}, fmt.Errorf(
+			"node container plugin socket directory is required for host OS %q with runtime %q",
+			hostOS, spec.Sandbox.Runtime)
 	}
 	layout := SessionMountLayout{
 		Sandbox:              spec.Sandbox,
@@ -1322,9 +1606,9 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 		RoleMounts:           nodeContainerRoleMounts(spec),
 		AllocatedDevices:     spec.AllocatedDevices,
 	}
-	// On Linux the plugin socket directory is bind-mounted, so every round can create a fresh
-	// unix socket without restarting the container. Other hosts publish one TCP port instead.
-	if hostOS == "linux" {
+	// When the port is published the container cannot see the host socket directory, so the mount
+	// is dropped; every other runtime bind-mounts it and creates a fresh unix socket per round.
+	if !publishPort {
 		layout.PluginSocketDir = spec.PluginSocketDir
 	}
 	return layout, nil
@@ -1381,7 +1665,12 @@ func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContaine
 		}
 	}()
 
-	if _, stderr, _, runErr := e.cmdRunner().Run(ctx, e.runtimeBin(), runArgs, nil); runErr != nil {
+	backend, backendErr := e.backendForSandbox(spec.Sandbox)
+	if backendErr != nil {
+		return NodeContainerHandle{}, backendErr
+	}
+	if _, stderr, _, runErr := e.cmdRunner().Run(ctx, backend.CLIBin, runArgs, nil); runErr != nil {
+		e.forgetContainer(name)
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return NodeContainerHandle{}, ctxErr
 		}
@@ -1398,7 +1687,7 @@ func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContaine
 		if portErr != nil {
 			return NodeContainerHandle{}, portErr
 		}
-		port, portErr := parseHostPort(addr)
+		_, port, portErr := NormalizePublishedLoopbackAddr(addr)
 		if portErr != nil {
 			return NodeContainerHandle{}, portErr
 		}
@@ -1406,20 +1695,6 @@ func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContaine
 	}
 	committed = true
 	return handle, nil
-}
-
-// parseHostPort extracts the port from a "host:port" mapping reported by the container runtime.
-func parseHostPort(addr string) (int, error) {
-	trimmed := strings.TrimSpace(addr)
-	idx := strings.LastIndex(trimmed, ":")
-	if idx < 0 || idx == len(trimmed)-1 {
-		return 0, fmt.Errorf("container runtime reported malformed port mapping %q", addr)
-	}
-	port, err := strconv.Atoi(strings.TrimSpace(trimmed[idx+1:]))
-	if err != nil || port <= 0 || port > 65535 {
-		return 0, fmt.Errorf("container runtime reported malformed port mapping %q", addr)
-	}
-	return port, nil
 }
 
 // StopNodeContainer removes the node container together with its nesting sidecar and temporary
@@ -1488,7 +1763,7 @@ func (e *PodmanEngine) ReapProcesses(ctx context.Context, containerName string) 
 		return errors.New("container name is required to reap processes")
 	}
 	script := nodeReapScript("/proc", "kill")
-	_, stderr, _, runErr := e.cmdRunner().Run(ctx, e.runtimeBin(), []string{"exec", name, "/bin/sh", "-c", script}, nil)
+	_, stderr, _, runErr := e.cmdRunner().Run(ctx, e.containerBin(name), []string{"exec", name, "/bin/sh", "-c", script}, nil)
 	if runErr == nil {
 		return nil
 	}
