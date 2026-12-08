@@ -335,7 +335,7 @@ func buildGoBackends(root string, units []specUnit, dir string, supplied, drift 
 // slice lands the Go backend.
 func resolveActorGoPackage(root string, ir *specgen.ActorSpecIR, files map[string][]byte) (string, error) {
 	names := sortedKeys(files)
-	candidates, err := scanGeneratedPackages(root, names)
+	candidates, err := scanGeneratedPackages(root, names, generatedActorFileName(names), ir.Package)
 	if err != nil {
 		return "", err
 	}
@@ -355,12 +355,32 @@ func resolveActorGoPackage(root string, ir *specgen.ActorSpecIR, files map[strin
 	}
 }
 
+// generatedActorFileName picks the file that identifies one actor's package: the
+// <snake>_actor.gen.go emitted next to the shared domain_iface.gen.go. The
+// interface file is written for every actor, so matching on it alone would make
+// two actors' packages indistinguishable. An empty result falls back to a
+// plain any-file match for a spec that generates no actor file.
+func generatedActorFileName(names []string) string {
+	for _, name := range names {
+		if name != specgen.GoIfaceFileName {
+			return name
+		}
+	}
+	return ""
+}
+
 // scanGeneratedPackages lists every package directory that already holds one of
 // the generated files. The production cutover moved the wire actors to
 // internal/actor/gen/<name>, so the legacy internal/actor/<name> tree and the
 // post-cutover tree are scanned alike; a name present in both stays ambiguous
 // instead of silently preferring one.
-func scanGeneratedPackages(root string, names []string) ([]string, error) {
+//
+// A directory named after the spec's package always counts, so a package holding
+// only some generated files still fails the gate on the missing ones. A
+// directory under any other name only counts when it holds the actor-specific
+// generated file: domain_iface.gen.go is emitted for every actor, so matching on
+// it alone would let one actor's package masquerade as another's.
+func scanGeneratedPackages(root string, names []string, anchor, pkg string) ([]string, error) {
 	roots := []string{
 		filepath.Join(root, "internal", "actor"),
 		filepath.Join(root, "internal", "actor", "gen"),
@@ -379,11 +399,19 @@ func scanGeneratedPackages(root string, names []string) ([]string, error) {
 				continue
 			}
 			candidate := filepath.Join(actorRoot, entry.Name())
+			seen, anchored := false, false
 			for _, name := range names {
-				if info, statErr := os.Stat(filepath.Join(candidate, name)); statErr == nil && !info.IsDir() {
-					candidates = append(candidates, candidate)
-					break
+				info, statErr := os.Stat(filepath.Join(candidate, name))
+				if statErr != nil || info.IsDir() {
+					continue
 				}
+				seen = true
+				if anchor != "" && name == anchor {
+					anchored = true
+				}
+			}
+			if seen && (anchored || entry.Name() == pkg) {
+				candidates = append(candidates, candidate)
 			}
 		}
 	}

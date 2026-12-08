@@ -30,6 +30,7 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
+	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
@@ -349,7 +350,7 @@ output "secret_note" {
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-				return merge.NewMergeActor(merge.Options{
+				return genmerge.NewMergeActor(genmerge.Options{
 					ClientProvider:    cpClientProvider,
 					SlotRetryInterval: 150 * time.Millisecond,
 				})
@@ -1151,7 +1152,7 @@ merge "integrate" {
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-				return merge.NewMergeActor(merge.Options{
+				return genmerge.NewMergeActor(genmerge.Options{
 					ClientProvider:    cpClientProvider,
 					SlotRetryInterval: 150 * time.Millisecond,
 					RelayPublisher:    relayBus,

@@ -323,6 +323,7 @@ const (
 	OpSeqAppend  = "seq_append"
 	OpSeqPrepend = "seq_prepend"
 	OpSeqRemove  = "seq_remove"
+	OpSeqTail    = "seq_tail"
 )
 
 // StageIR is one lowered statement of a spec action.

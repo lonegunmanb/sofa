@@ -1148,6 +1148,8 @@ var tlaSetOperators = map[string]struct {
 	"SetHas":  {2, func(a []string) string { return "(" + a[1] + " \\in " + a[0] + ")" }},
 	"SetLen":  {1, func(a []string) string { return "Cardinality(" + a[0] + ")" }},
 	"SetPeek": {1, func(a []string) string { return "CHOOSE x \\in " + a[0] + " : TRUE" }},
+	"SeqHas":  {2, func(a []string) string { return "(\\E i \\in DOMAIN " + a[0] + " : " + a[0] + "[i] = " + a[1] + ")" }},
+	"SeqLen":  {1, func(a []string) string { return "Len(" + a[0] + ")" }},
 	"SeqHead": {1, func(a []string) string { return "Head(" + a[0] + ")" }},
 	"MapGet":  {2, func(a []string) string { return a[0] + "[" + a[1] + "]" }},
 }
@@ -1489,6 +1491,15 @@ func (g *tlaGen) applyContainerOp(c *tlaCtrl, op string, args []ExprIR, sc *tlaS
 			return err
 		}
 		p.pending[c.GoName] = "SelectSeq(" + cur + ", LAMBDA x : x # " + val + ")"
+		return nil
+	case OpSeqTail:
+		if c.Kind != "Seq" {
+			return fmt.Errorf("SeqTail on non-sequence field %s", c.GoName)
+		}
+		if len(args) != 0 {
+			return fmt.Errorf("SeqTail on %s expects 0 arguments, got %d", c.GoName, len(args))
+		}
+		p.pending[c.GoName] = "Tail(" + cur + ")"
 		return nil
 	case OpSetAdd, OpSetDel:
 		if c.Kind != "Set" {
@@ -1853,12 +1864,15 @@ func (g *tlaGen) emitStage(call *CallIR, sc *tlaScope, p *tlaPath) error {
 }
 
 func (g *tlaGen) messageRecord(call *CallIR, sc *tlaScope, p *tlaPath) (string, error) {
-	if call == nil || len(call.Args) != 4 {
-		return "", fmt.Errorf("s.Emit expects 4 arguments (kind, actor, subject, event)")
+	// The optional fifth argument is a transport-only correlation id: the
+	// abstract message record keeps its four-field shape so the model never
+	// carries runtime bookkeeping.
+	if call == nil || len(call.Args) < 4 || len(call.Args) > 5 {
+		return "", fmt.Errorf("s.Emit expects (kind, actor, subject, event[, correlationID])")
 	}
 	names := []string{"kind", "actor", "subject", "event"}
 	parts := make([]string, 4)
-	for i := range call.Args {
+	for i := range names {
 		val, err := g.translate(&call.Args[i], sc, p)
 		if err != nil {
 			return "", err
@@ -1915,6 +1929,16 @@ func (g *tlaGen) domainOf(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
 	case ExprSelector:
 		if e.X != nil && e.X.Kind == ExprIdent && sc.binders != nil && e.X.Name == sc.binders.reqParam {
 			return g.requestFieldDomain(sc.binders.reqType, e.Name)
+		}
+		return "", fmt.Errorf("cannot infer the domain of %q", e.GoString())
+	case ExprCall:
+		// A message subject read out of a control map inherits the map's declared
+		// value domain, e.g. actorspec.MapGet(ctrl.TicketRuns, ticketID).
+		if e.X != nil && e.X.Kind == ExprSelector && e.X.Name == "MapGet" &&
+			e.X.X != nil && e.X.X.Kind == ExprIdent && e.X.X.Name == "actorspec" && len(e.Args) == 2 {
+			if c := g.ctrlFieldOfExpr(&e.Args[0], sc); c != nil && c.Kind == "Map" {
+				return c.ValSet, nil
+			}
 		}
 		return "", fmt.Errorf("cannot infer the domain of %q", e.GoString())
 	}
@@ -2093,7 +2117,7 @@ func (g *tlaGen) renderAction(a *ActionIR) (tlaAction, error) {
 			pinLines = append(pinLines, "\\E "+pin.PeekVar+" \\in state."+pin.Peek+" : (Cardinality(state."+pin.Peek+") > 0 /\\ "+pin.Var+"' = "+pin.PeekVar+")")
 			continue
 		}
-		pinLines = append(pinLines, pin.Var+"' = "+pin.Pin)
+		pinLines = append(pinLines, pin.Var+"' = "+primePriorPins(pin.Pin, out.Args, i))
 	}
 	if len(pinLines) == 0 {
 		pinLines = append(pinLines, argVar+"' = "+tlaInitialSFArg)
@@ -2212,8 +2236,12 @@ func (g *tlaGen) renderLiveness(a *ActionIR, sfName string, preGuards []string, 
 	if trigger == "" {
 		trigger = "TRUE"
 	}
+	// The action must either start, or lose its own business precondition
+	// because another RPC settled the outstanding work first (for example a
+	// queued merge ticket cancelled before the dispatch loop reached it).
+	// Without the second disjunct such a trace would be a false violation.
 	return "Live_" + strings.TrimPrefix(a.Method, "On") + "Progress ==\n" +
-		"  [](((" + trigger + ") /\\ " + sfName + `_pc = "IDLE") => <>(` + sfName + `_pc # "IDLE"))`
+		"  [](((" + trigger + ") /\\ " + sfName + `_pc = "IDLE") => <>(` + sfName + `_pc # "IDLE" \/ ~(` + trigger + ")))"
 }
 
 // sfTransition carries the single-flight continuation of one resume disjunct.
@@ -2469,6 +2497,52 @@ func (g *tlaGen) buildPin(arg *ExprIR, argVars []string, idx int, sc *tlaScope) 
 	pin.Pin = inner
 	pin.Domain = dom
 	return pin, nil
+}
+
+// primePriorPins rewrites the expression of argument slot upTo so every
+// reference to an earlier slot reads the value that slot pins in the very same
+// Stage0 conjunct. A second actorspec.PinID derived from the first one (for
+// example a claim key read out of the map the first slot addresses) otherwise
+// reads the stale pre-state variable, which makes TLC apply a control map to the
+// previous turn's "none" marker and abort the model.
+func primePriorPins(expr string, pins []tlaPin, upTo int) string {
+	for i := 0; i < upTo && i < len(pins); i++ {
+		if pins[i].Peek != "" {
+			continue
+		}
+		expr = primeIdentifier(expr, pins[i].Var)
+	}
+	return expr
+}
+
+// primeIdentifier suffixes every standalone occurrence of name with a prime.
+func primeIdentifier(expr, name string) string {
+	if expr == "" || name == "" {
+		return expr
+	}
+	var b strings.Builder
+	for i := 0; i < len(expr); {
+		idx := strings.Index(expr[i:], name)
+		if idx < 0 {
+			b.WriteString(expr[i:])
+			break
+		}
+		start := i + idx
+		end := start + len(name)
+		b.WriteString(expr[i:start])
+		if (start > 0 && isIdentByte(expr[start-1])) || (end < len(expr) && isIdentByte(expr[end])) {
+			b.WriteString(name)
+		} else {
+			b.WriteString(name + "'")
+		}
+		i = end
+	}
+	return b.String()
+}
+
+// isIdentByte reports whether c can continue a TLA+ identifier.
+func isIdentByte(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 func tlaSortedKeys[V any](m map[string]V) []string {

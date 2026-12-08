@@ -437,7 +437,7 @@ func TestResolveActorGoPackageRejectsAmbiguity(t *testing.T) {
 	for _, name := range []string{units[0].ir.Package, "copy" + units[0].ir.Package} {
 		dir := filepath.Join(root, "internal", "actor", name)
 		require.NoError(t, os.MkdirAll(dir, 0o755))
-		require.NoError(t, os.WriteFile(filepath.Join(dir, "domain_iface.gen.go"), files["domain_iface.gen.go"], 0o644))
+		writeGeneratedFiles(t, dir, files)
 	}
 
 	_, err = resolveActorGoPackage(root, units[0].ir, files)
@@ -482,6 +482,15 @@ func TestCommittedLedgerCoversTheComposeModel(t *testing.T) {
 		"no containerised TLC ran on this host, so the record must stay unproven")
 }
 
+// writeGeneratedFiles materialises a spec's whole generated set, so a package
+// under test looks like a real actor package rather than one stray file.
+func writeGeneratedFiles(t *testing.T, dir string, files map[string][]byte) {
+	t.Helper()
+	for name, content := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), content, 0o644))
+	}
+}
+
 // TestResolveActorGoPackageFindsGenTree proves the drift gate also resolves the
 // post-cutover production package internal/actor/gen/<name> that slices 129c and
 // 129d introduce, so --verify --check-lock keeps gating the generated actors
@@ -497,7 +506,7 @@ func TestResolveActorGoPackageFindsGenTree(t *testing.T) {
 
 	cutover := filepath.Join(root, "internal", "actor", "gen", units[0].ir.Package)
 	require.NoError(t, os.MkdirAll(cutover, 0o755))
-	require.NoError(t, os.WriteFile(filepath.Join(cutover, "domain_iface.gen.go"), files["domain_iface.gen.go"], 0o644))
+	writeGeneratedFiles(t, cutover, files)
 
 	dir, err := resolveActorGoPackage(root, units[0].ir, files)
 	require.NoError(t, err)
@@ -505,8 +514,70 @@ func TestResolveActorGoPackageFindsGenTree(t *testing.T) {
 
 	// A copy in the legacy tree makes the resolution ambiguous: the gate must
 	// fail closed instead of gating the stale package.
-	require.NoError(t, os.WriteFile(filepath.Join(legacy, "domain_iface.gen.go"), files["domain_iface.gen.go"], 0o644))
+	writeGeneratedFiles(t, legacy, files)
 	_, err = resolveActorGoPackage(root, units[0].ir, files)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "more than one package")
+}
+
+// TestCommittedLedgerCoversTheMergeSingleModel proves slice 129c's promotion of
+// MergeActor out of //sofa:compose_only is reflected in the shared ledger: the
+// single-actor model must be recorded with the fingerprint this invocation
+// regenerates, so --verify --check-lock gates it instead of reporting the model
+// as missing. Like the cluster record, it stays unproven on an authoring host
+// without a container runtime: distinct_states = 0 is the documented
+// placeholder SelectAffectedModels re-verifies, never a claim of a proof.
+func TestCommittedLedgerCoversTheMergeSingleModel(t *testing.T) {
+	root, err := tlcrunner.FindRepoRoot()
+	require.NoError(t, err)
+	outDir := filepath.Join(root, "verification", "tla", "generated")
+	spec := filepath.Join(root, "contracts", "actors", "merge_spec.go")
+
+	models, err := buildTLAModels(root, outDir, parseUnits(t, spec), nil, nil)
+	require.NoError(t, err)
+	require.Len(t, models, 1, "a spec without //sofa:compose_only is one single-actor model")
+	assert.Equal(t, "Merge", models[0].Name)
+	assert.Equal(t, []string{"MergeActor"}, models[0].Actors)
+
+	lock, err := tlcrunner.LoadLock(filepath.Join(outDir, "proofs.lock.json"))
+	require.NoError(t, err)
+	recorded, ok := lock.Models["Merge"]
+	require.True(t, ok, "the promoted single model must be recorded in the committed ledger")
+
+	assert.Equal(t, "single", recorded.Kind)
+	assert.Equal(t, models[0].Actors, recorded.Actors)
+	assert.Equal(t, models[0].SourceSpecs, recorded.SourceSpecs)
+	assert.Equal(t, models[0].TLAFile, recorded.TLAFile)
+	assert.Equal(t, models[0].CFGFile, recorded.CFGFile)
+	assert.Equal(t, models[0].Fingerprint(), recorded.ArtifactSHA256,
+		"the committed fingerprint must match the regenerated model")
+	assert.Zero(t, recorded.DistinctStates,
+		"no containerised TLC ran on this host, so the record must stay unproven")
+}
+
+// TestResolveActorGoPackageIgnoresForeignInterfaceFile covers the regression
+// slice 129c's cutover exposed: domain_iface.gen.go is emitted for every actor,
+// so a file-name match alone counts another actor's package as a second home for
+// this one. Only the actor-specific <snake>_actor.gen.go identifies a package;
+// without that rule the merge cutover could not resolve its own package while
+// the legacy internal/actor/process tree still existed.
+func TestResolveActorGoPackageIgnoresForeignInterfaceFile(t *testing.T) {
+	root := t.TempDir()
+	units := parseUnits(t, filepath.Join("..", "..", "internal", "specgen", "testdata", "tlarange"))
+	files, err := specgen.GenerateGo(units[0].ir, specgen.GoGenOptions{Package: units[0].ir.Package})
+	require.NoError(t, err)
+
+	foreign := filepath.Join(root, "internal", "actor", "process")
+	require.NoError(t, os.MkdirAll(foreign, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(foreign, specgen.GoIfaceFileName), files[specgen.GoIfaceFileName], 0o644))
+
+	cutover := filepath.Join(root, "internal", "actor", "gen", units[0].ir.Package)
+	require.NoError(t, os.MkdirAll(cutover, 0o755))
+	for name, content := range files {
+		require.NoError(t, os.WriteFile(filepath.Join(cutover, name), content, 0o644))
+	}
+
+	dir, err := resolveActorGoPackage(root, units[0].ir, files)
+	require.NoError(t, err, "another actor's shared interface file must not make the package ambiguous")
+	assert.Equal(t, cutover, dir)
 }

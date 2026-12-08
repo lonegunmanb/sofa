@@ -29,6 +29,7 @@ import (
 	daprhttp "github.com/dapr/go-sdk/service/http"
 	"github.com/go-chi/chi/v5"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
+	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
@@ -409,7 +410,7 @@ output "final_branch" {
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-				return merge.NewMergeActor(merge.Options{
+				return genmerge.NewMergeActor(genmerge.Options{
 					ClientProvider:    cpClientProvider,
 					SlotRetryInterval: 150 * time.Millisecond,
 				})
@@ -1008,7 +1009,7 @@ func startAfterChainITEnvWithOptions(
 		})
 	})
 	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return merge.NewMergeActor(merge.Options{
+		return genmerge.NewMergeActor(genmerge.Options{
 			ClientProvider:    cpClientProvider,
 			SlotRetryInterval: 150 * time.Millisecond,
 		})

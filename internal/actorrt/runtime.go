@@ -126,7 +126,41 @@ func LoadEnvelope[TCtrl any, TDom any](ctx context.Context, sm actor.StateManage
 	if err := sm.Get(ctx, KeyActorEnvelope, &env); err != nil {
 		return env, err
 	}
+	// json:"payload" without omitempty round-trips an absent payload as the
+	// literal token null, which is non-empty bytes. Normalise it so callers can
+	// keep using len(Payload) == 0 to mean "no payload yet".
+	for i := range env.Outbox {
+		if string(env.Outbox[i].Payload) == "null" {
+			env.Outbox[i].Payload = nil
+		}
+	}
 	return env, nil
+}
+
+// LoadEnvelopeSeeded reads the single actor envelope like LoadEnvelope, but an
+// absent key yields the supplied initial control and domain values instead of a
+// zero envelope. Generated actors use it so their persisted control state starts
+// from the same defaults the TLA+ model seeds in Init.
+func LoadEnvelopeSeeded[TCtrl any, TDom any](
+	ctx context.Context,
+	sm actor.StateManagerContext,
+	initCtrl TCtrl,
+	initDom TDom,
+) (PersistedEnvelope[TCtrl, TDom], error) {
+	if sm == nil {
+		return PersistedEnvelope[TCtrl, TDom]{}, errors.New("actorrt: state manager is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	present, err := sm.Contains(ctx, KeyActorEnvelope)
+	if err != nil {
+		return PersistedEnvelope[TCtrl, TDom]{}, err
+	}
+	if !present {
+		return PersistedEnvelope[TCtrl, TDom]{Control: initCtrl, Domain: initDom}, nil
+	}
+	return LoadEnvelope[TCtrl, TDom](ctx, sm)
 }
 
 // SaveAtomic commits Control + Domain + Outbox under the single envelope key in
@@ -160,6 +194,16 @@ func SaveAtomic[TCtrl any, TDom any](
 // LoadEnvelope reads the bound actor's envelope.
 func (r *Runtime[TCtrl, TDom]) LoadEnvelope(ctx context.Context, sm actor.StateManagerContext) (PersistedEnvelope[TCtrl, TDom], error) {
 	return LoadEnvelope[TCtrl, TDom](ctx, sm)
+}
+
+// LoadEnvelopeSeeded reads the bound actor's envelope, seeding absent state.
+func (r *Runtime[TCtrl, TDom]) LoadEnvelopeSeeded(
+	ctx context.Context,
+	sm actor.StateManagerContext,
+	initCtrl TCtrl,
+	initDom TDom,
+) (PersistedEnvelope[TCtrl, TDom], error) {
+	return LoadEnvelopeSeeded[TCtrl, TDom](ctx, sm, initCtrl, initDom)
 }
 
 // SaveAtomic commits the envelope atomically for the bound actor identity.

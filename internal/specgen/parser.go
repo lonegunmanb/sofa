@@ -1103,6 +1103,9 @@ func (p *parsedSpec) parseAssignParts(targets, values []ast.Expr, operator strin
 			if op, field, ok := p.containerOp(call, ctx.roles); ok {
 				stage.ContainerOp = op
 				stage.Field = field
+				if op == OpSeqPrepend && len(stage.Values) == 1 && stage.Values[0].Kind == ExprCall {
+					p.normalizeSeqPrepend(stage.Values[0].Args, call, ctx.roles)
+				}
 			}
 		}
 	}
@@ -1239,6 +1242,9 @@ func (p *parsedSpec) parseCallStmt(call *ast.CallExpr, ctx *lowerCtx, line, col 
 		return StageIR{Kind: StageEffectsCall, Call: &record, Role: RoleEffects, Line: line, Col: col}
 	}
 	if op, field, ok := p.containerOp(call, ctx.roles); ok {
+		if op == OpSeqPrepend {
+			p.normalizeSeqPrepend(record.Args, call, ctx.roles)
+		}
 		return StageIR{Kind: StageContainerOp, Call: &record, ContainerOp: op, Field: field, Line: line, Col: col}
 	}
 	return StageIR{Kind: StageExpr, Call: &record, Line: line, Col: col}
@@ -1288,11 +1294,29 @@ func (p *parsedSpec) containerOp(call *ast.CallExpr, roles *declRoles) (string, 
 	if !known || len(call.Args) == 0 {
 		return "", "", false
 	}
-	field, ok := p.ctrlFieldOf(roles, call.Args[0])
-	if !ok {
-		return "", "", false
+	if field, ok := p.ctrlFieldOf(roles, call.Args[0]); ok {
+		return op, field, true
 	}
-	return op, field, true
+	// actorspec.SeqPrepend keeps its idiomatic item-first Go signature, so the
+	// mutated control sequence may be the second argument.
+	if op == OpSeqPrepend && len(call.Args) == 2 {
+		if field, ok := p.ctrlFieldOf(roles, call.Args[1]); ok {
+			return op, field, true
+		}
+	}
+	return "", "", false
+}
+
+// normalizeSeqPrepend reorders an item-first actorspec.SeqPrepend call into the
+// container-first argument order every container-write backend expects.
+func (p *parsedSpec) normalizeSeqPrepend(args []ExprIR, call *ast.CallExpr, roles *declRoles) {
+	if len(args) != 2 || len(call.Args) != 2 {
+		return
+	}
+	if _, ok := p.ctrlFieldOf(roles, call.Args[0]); ok {
+		return
+	}
+	args[0], args[1] = args[1], args[0]
 }
 
 var containerOpNames = map[string]string{
@@ -1302,6 +1326,7 @@ var containerOpNames = map[string]string{
 	"SeqAppend":  OpSeqAppend,
 	"SeqPrepend": OpSeqPrepend,
 	"SeqRemove":  OpSeqRemove,
+	"SeqTail":    OpSeqTail,
 }
 
 func (p *parsedSpec) callIR(call *ast.CallExpr, line, col int) CallIR {

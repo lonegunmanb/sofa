@@ -4,6 +4,7 @@ package process
 
 import (
 	"context"
+	"encoding/json"
 	"maps"
 	"sync"
 	"time"
@@ -45,12 +46,13 @@ func cloneRegistryCtrl(in RegistryCtrl) RegistryCtrl {
 
 // loadEnvelope reads the single actor envelope of this actor instance.
 func (a *ProcessRegistryActor) loadEnvelope(ctx context.Context) (actorrt.PersistedEnvelope[RegistryCtrl, RegistryDomain], error) {
-	return a.rt.LoadEnvelope(ctx, a.GetStateManager())
+	return a.rt.LoadEnvelopeSeeded(ctx, a.GetStateManager(), defaultRegistryCtrl(), *new(RegistryDomain))
 }
 
-// saveEnvelope commits control state, domain state and outbox under one key.
-func (a *ProcessRegistryActor) saveEnvelope(ctx context.Context, sm actor.StateManagerContext, ctrl RegistryCtrl, dom RegistryDomain, outbox []protocol.OutboxEnvelope) error {
-	return a.rt.SaveAtomic(ctx, sm, actorrt.PersistedEnvelope[RegistryCtrl, RegistryDomain]{Control: ctrl, Domain: dom, Outbox: outbox})
+// saveEnvelope commits control state, domain state, outbox and the last
+// allocated outbox sequence under one key.
+func (a *ProcessRegistryActor) saveEnvelope(ctx context.Context, sm actor.StateManagerContext, ctrl RegistryCtrl, dom RegistryDomain, outbox []protocol.OutboxEnvelope, nextSeq uint64) error {
+	return a.rt.SaveAtomic(ctx, sm, actorrt.PersistedEnvelope[RegistryCtrl, RegistryDomain]{Control: ctrl, Domain: dom, Outbox: outbox, NextOutboxSeq: nextSeq})
 }
 
 // flushOutbox delivers the durable outbox head after the turn lock is released.
@@ -93,11 +95,40 @@ func (a *ProcessRegistryActor) cancelReminder(ctx context.Context, name string) 
 	return scheduler.UnregisterReminder(ctx, a.Type(), a.ID(), name)
 }
 
+// AckOutbox settles one delivered outbox row from the owning instance, so the
+// relay never mutates actor state through a second code path.
+func (a *ProcessRegistryActor) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) (*protocol.AckOutboxResp, error) {
+	return a.rt.AckOutbox(ctx, &a.turnMu, a.GetStateManager(), a.ID(), defaultRegistryCtrl(), *new(RegistryDomain), req)
+}
+
+// DispatchReminder routes one durable reminder payload to the action the spec
+// bound to that reminder name.
+func (a *ProcessRegistryActor) DispatchReminder(ctx context.Context, reminderName string, raw []byte) (bool, error) {
+	switch reminderName {
+	case "process-liveness-probe":
+		var req LivenessSweepRequest
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return false, err
+		}
+		if _, err := a.OnLivenessSweep(ctx, req); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+	return false, nil
+}
+
 // NewProcessRegistryActor builds ProcessRegistryActor bound to one actor instance.
 func NewProcessRegistryActor(actorID string, cfg actorrt.Config[RegistryCtrl, RegistryDomain], logic RegistryDomainLogic) *ProcessRegistryActor {
-	a := &ProcessRegistryActor{rt: actorrt.NewRuntime(actorID, cfg)}
+	a := &ProcessRegistryActor{}
+	if cfg.ActorIDFunc == nil {
+		cfg.ActorIDFunc = a.ID
+	}
+	a.rt = actorrt.NewRuntime(actorID, cfg)
 	a.logic = logic
-	a.SetID(actorID)
+	if actorID != "" {
+		a.SetID(actorID)
+	}
 	return a
 }
 
@@ -119,38 +150,22 @@ func (a *ProcessRegistryActor) OnRegisterProcess(ctx context.Context, req Regist
 	nextCtrl := cloneRegistryCtrl(prevCtrl)
 	nextDom := env0.Domain
 	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
 	if !(req.WorkerID != "") {
 		a.turnMu.Unlock()
 		return RegisterProcessAck{}, actorrt.ErrGuardRejected
 	}
-	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
-			a.turnMu.Unlock()
-			return RegisterProcessAck{}, err
-		}
-		dirty = false
-	}
-	a.turnMu.Unlock()
 	sfDomIn1, sfCloneErr1 := actorrt.CloneDomain(nextDom)
 	if sfCloneErr1 != nil {
+		a.turnMu.Unlock()
 		return RegisterProcessAck{}, sfCloneErr1
 	}
 	sfDom1, sfOut1, _, sfErr1 := a.logic.ClassifyRegister(prevCtrl, sfDomIn1, req)
 	if sfErr1 != nil {
+		a.turnMu.Unlock()
 		return RegisterProcessAck{}, sfErr1
 	}
-	a.turnMu.Lock()
-	env1, err := a.loadEnvelope(ctx)
-	if err != nil {
-		a.turnMu.Unlock()
-		return RegisterProcessAck{}, err
-	}
-	prevCtrl = env1.Control
-	nextCtrl = cloneRegistryCtrl(prevCtrl)
-	nextDom = env1.Domain
-	nextOutbox = env1.Outbox
-	dirty = false
 	nextDom = sfDom1
 	dirty = true
 	outcome := sfOut1
@@ -163,7 +178,7 @@ func (a *ProcessRegistryActor) OnRegisterProcess(ctx context.Context, req Regist
 			return RegisterProcessAck{}, actorrt.ErrBranchContractViolation
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return RegisterProcessAck{}, err
 			}
@@ -190,7 +205,7 @@ func (a *ProcessRegistryActor) OnRegisterProcess(ctx context.Context, req Regist
 		nextCtrl.ProbeNonce = actorrt.MapSet(nextCtrl.ProbeNonce, req.WorkerID, 0)
 		dirty = true
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return RegisterProcessAck{}, err
 			}
@@ -213,7 +228,7 @@ func (a *ProcessRegistryActor) OnRegisterProcess(ctx context.Context, req Regist
 		nextCtrl.WorkerMaxSlots = actorrt.MapSet(nextCtrl.WorkerMaxSlots, req.WorkerID, req.MaxConcurrency)
 		dirty = true
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return RegisterProcessAck{}, err
 			}
@@ -226,7 +241,7 @@ func (a *ProcessRegistryActor) OnRegisterProcess(ctx context.Context, req Regist
 		return RegisterProcessAck{Accepted: true, Code: "refreshed"}, nil
 	}
 	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 			a.turnMu.Unlock()
 			return RegisterProcessAck{}, err
 		}
@@ -252,38 +267,22 @@ func (a *ProcessRegistryActor) OnHeartbeat(ctx context.Context, req HeartbeatReq
 	nextCtrl := cloneRegistryCtrl(prevCtrl)
 	nextDom := env0.Domain
 	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
 	if !(req.WorkerID != "") {
 		a.turnMu.Unlock()
 		return HeartbeatAck{}, actorrt.ErrGuardRejected
 	}
-	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
-			a.turnMu.Unlock()
-			return HeartbeatAck{}, err
-		}
-		dirty = false
-	}
-	a.turnMu.Unlock()
 	sfDomIn2, sfCloneErr2 := actorrt.CloneDomain(nextDom)
 	if sfCloneErr2 != nil {
+		a.turnMu.Unlock()
 		return HeartbeatAck{}, sfCloneErr2
 	}
 	sfDom2, sfOut2, _, sfErr2 := a.logic.ClassifyHeartbeat(prevCtrl, sfDomIn2, req)
 	if sfErr2 != nil {
+		a.turnMu.Unlock()
 		return HeartbeatAck{}, sfErr2
 	}
-	a.turnMu.Lock()
-	env1, err := a.loadEnvelope(ctx)
-	if err != nil {
-		a.turnMu.Unlock()
-		return HeartbeatAck{}, err
-	}
-	prevCtrl = env1.Control
-	nextCtrl = cloneRegistryCtrl(prevCtrl)
-	nextDom = env1.Domain
-	nextOutbox = env1.Outbox
-	dirty = false
 	nextDom = sfDom2
 	dirty = true
 	outcome := sfOut2
@@ -296,7 +295,7 @@ func (a *ProcessRegistryActor) OnHeartbeat(ctx context.Context, req HeartbeatReq
 			return HeartbeatAck{}, actorrt.ErrBranchContractViolation
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return HeartbeatAck{}, err
 			}
@@ -308,22 +307,22 @@ func (a *ProcessRegistryActor) OnHeartbeat(ctx context.Context, req HeartbeatReq
 		}
 		return HeartbeatAck{Accepted: false}, nil
 	case HeartbeatUnknown:
-		sfBool2 := nextCtrl.WorkerStatus[req.WorkerID] != "HEALTHY"
+		sfBool1 := nextCtrl.WorkerStatus[req.WorkerID] != "HEALTHY"
+		if sfBool1 {
+			sfBool1 = nextCtrl.WorkerStatus[req.WorkerID] != "SUSPECT"
+		}
+		sfBool2 := sfBool1
 		if sfBool2 {
-			sfBool2 = nextCtrl.WorkerStatus[req.WorkerID] != "SUSPECT"
+			sfBool2 = nextCtrl.WorkerStatus[req.WorkerID] != "DEAD"
 		}
-		sfBool3 := sfBool2
-		if sfBool3 {
-			sfBool3 = nextCtrl.WorkerStatus[req.WorkerID] != "DEAD"
-		}
-		if !(sfBool3) {
+		if !(sfBool2) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
 			return HeartbeatAck{}, actorrt.ErrBranchContractViolation
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return HeartbeatAck{}, err
 			}
@@ -346,7 +345,7 @@ func (a *ProcessRegistryActor) OnHeartbeat(ctx context.Context, req HeartbeatReq
 		nextCtrl.ProbeNonce = actorrt.MapSet(nextCtrl.ProbeNonce, req.WorkerID, nextCtrl.ProbeNonce[req.WorkerID]+1)
 		dirty = true
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return HeartbeatAck{}, err
 			}
@@ -359,7 +358,7 @@ func (a *ProcessRegistryActor) OnHeartbeat(ctx context.Context, req HeartbeatReq
 		return HeartbeatAck{Accepted: true, ProbeNonce: nextCtrl.ProbeNonce[req.WorkerID]}, nil
 	}
 	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 			a.turnMu.Unlock()
 			return HeartbeatAck{}, err
 		}
@@ -385,38 +384,22 @@ func (a *ProcessRegistryActor) OnReportSuspect(ctx context.Context, req ReportSu
 	nextCtrl := cloneRegistryCtrl(prevCtrl)
 	nextDom := env0.Domain
 	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
 	if !(req.WorkerID != "") {
 		a.turnMu.Unlock()
 		return ReportSuspectAck{}, actorrt.ErrGuardRejected
 	}
-	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
-			a.turnMu.Unlock()
-			return ReportSuspectAck{}, err
-		}
-		dirty = false
-	}
-	a.turnMu.Unlock()
 	sfDomIn3, sfCloneErr3 := actorrt.CloneDomain(nextDom)
 	if sfCloneErr3 != nil {
+		a.turnMu.Unlock()
 		return ReportSuspectAck{}, sfCloneErr3
 	}
 	sfDom3, sfOut3, _, sfErr3 := a.logic.ClassifySuspect(prevCtrl, sfDomIn3, req)
 	if sfErr3 != nil {
+		a.turnMu.Unlock()
 		return ReportSuspectAck{}, sfErr3
 	}
-	a.turnMu.Lock()
-	env1, err := a.loadEnvelope(ctx)
-	if err != nil {
-		a.turnMu.Unlock()
-		return ReportSuspectAck{}, err
-	}
-	prevCtrl = env1.Control
-	nextCtrl = cloneRegistryCtrl(prevCtrl)
-	nextDom = env1.Domain
-	nextOutbox = env1.Outbox
-	dirty = false
 	nextDom = sfDom3
 	dirty = true
 	outcome := sfOut3
@@ -429,7 +412,7 @@ func (a *ProcessRegistryActor) OnReportSuspect(ctx context.Context, req ReportSu
 			return ReportSuspectAck{}, actorrt.ErrBranchContractViolation
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ReportSuspectAck{}, err
 			}
@@ -452,7 +435,7 @@ func (a *ProcessRegistryActor) OnReportSuspect(ctx context.Context, req ReportSu
 		nextCtrl.ProbeNonce = actorrt.MapSet(nextCtrl.ProbeNonce, req.WorkerID, nextCtrl.ProbeNonce[req.WorkerID]+1)
 		dirty = true
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ReportSuspectAck{}, err
 			}
@@ -465,7 +448,7 @@ func (a *ProcessRegistryActor) OnReportSuspect(ctx context.Context, req ReportSu
 		return ReportSuspectAck{Marked: true}, nil
 	}
 	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 			a.turnMu.Unlock()
 			return ReportSuspectAck{}, err
 		}
@@ -491,55 +474,39 @@ func (a *ProcessRegistryActor) OnClaimSlot(ctx context.Context, req ClaimSlotReq
 	nextCtrl := cloneRegistryCtrl(prevCtrl)
 	nextDom := env0.Domain
 	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
 	if !(req.Claim != "") {
 		a.turnMu.Unlock()
 		return ClaimSlotAck{}, actorrt.ErrGuardRejected
 	}
-	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
-			a.turnMu.Unlock()
-			return ClaimSlotAck{}, err
-		}
-		dirty = false
-	}
-	a.turnMu.Unlock()
 	sfDomIn4, sfCloneErr4 := actorrt.CloneDomain(nextDom)
 	if sfCloneErr4 != nil {
+		a.turnMu.Unlock()
 		return ClaimSlotAck{}, sfCloneErr4
 	}
 	sfDom4, sfOut4, _, sfErr4 := a.logic.ClassifyClaim(prevCtrl, sfDomIn4, req)
 	if sfErr4 != nil {
+		a.turnMu.Unlock()
 		return ClaimSlotAck{}, sfErr4
 	}
-	a.turnMu.Lock()
-	env1, err := a.loadEnvelope(ctx)
-	if err != nil {
-		a.turnMu.Unlock()
-		return ClaimSlotAck{}, err
-	}
-	prevCtrl = env1.Control
-	nextCtrl = cloneRegistryCtrl(prevCtrl)
-	nextDom = env1.Domain
-	nextOutbox = env1.Outbox
-	dirty = false
 	nextDom = sfDom4
 	dirty = true
 	outcome := sfOut4
 	switch outcome {
 	case ClaimIdempotent:
-		sfBool2 := nextCtrl.ClaimHeld[req.Claim] == true
-		if sfBool2 {
-			sfBool2 = nextCtrl.ClaimWorker[req.Claim] == req.WorkerID
+		sfBool1 := nextCtrl.ClaimHeld[req.Claim] == true
+		if sfBool1 {
+			sfBool1 = nextCtrl.ClaimWorker[req.Claim] == req.WorkerID
 		}
-		if !(sfBool2) {
+		if !(sfBool1) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
 			return ClaimSlotAck{}, actorrt.ErrBranchContractViolation
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ClaimSlotAck{}, err
 			}
@@ -558,7 +525,7 @@ func (a *ProcessRegistryActor) OnClaimSlot(ctx context.Context, req ClaimSlotReq
 			return ClaimSlotAck{}, actorrt.ErrBranchContractViolation
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ClaimSlotAck{}, err
 			}
@@ -570,19 +537,19 @@ func (a *ProcessRegistryActor) OnClaimSlot(ctx context.Context, req ClaimSlotReq
 		}
 		return ClaimSlotAck{Granted: false, Reason: "drain_reserved"}, nil
 	case ClaimGranted:
-		sfBool3 := prevCtrl.DrainActive == false
+		sfBool2 := prevCtrl.DrainActive == false
+		if sfBool2 {
+			sfBool2 = nextCtrl.WorkerStatus[req.WorkerID] == "HEALTHY"
+		}
+		sfBool3 := sfBool2
 		if sfBool3 {
-			sfBool3 = nextCtrl.WorkerStatus[req.WorkerID] == "HEALTHY"
+			sfBool3 = nextCtrl.WorkerSlots[req.WorkerID] < nextCtrl.WorkerMaxSlots[req.WorkerID]
 		}
 		sfBool4 := sfBool3
 		if sfBool4 {
-			sfBool4 = nextCtrl.WorkerSlots[req.WorkerID] < nextCtrl.WorkerMaxSlots[req.WorkerID]
+			sfBool4 = nextCtrl.ClaimHeld[req.Claim] == false
 		}
-		sfBool5 := sfBool4
-		if sfBool5 {
-			sfBool5 = nextCtrl.ClaimHeld[req.Claim] == false
-		}
-		if !(sfBool5) {
+		if !(sfBool4) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -595,7 +562,7 @@ func (a *ProcessRegistryActor) OnClaimSlot(ctx context.Context, req ClaimSlotReq
 		nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, req.WorkerID, nextCtrl.WorkerSlots[req.WorkerID]+1)
 		dirty = true
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ClaimSlotAck{}, err
 			}
@@ -607,22 +574,22 @@ func (a *ProcessRegistryActor) OnClaimSlot(ctx context.Context, req ClaimSlotReq
 		}
 		return ClaimSlotAck{Granted: true, Reason: "granted"}, nil
 	case ClaimRejected:
-		sfBool6 := nextCtrl.WorkerStatus[req.WorkerID] != "HEALTHY"
+		sfBool5 := nextCtrl.WorkerStatus[req.WorkerID] != "HEALTHY"
+		if !sfBool5 {
+			sfBool5 = nextCtrl.WorkerSlots[req.WorkerID] >= nextCtrl.WorkerMaxSlots[req.WorkerID]
+		}
+		sfBool6 := sfBool5
 		if !sfBool6 {
-			sfBool6 = nextCtrl.WorkerSlots[req.WorkerID] >= nextCtrl.WorkerMaxSlots[req.WorkerID]
+			sfBool6 = nextCtrl.ClaimHeld[req.Claim] == true
 		}
-		sfBool7 := sfBool6
-		if !sfBool7 {
-			sfBool7 = nextCtrl.ClaimHeld[req.Claim] == true
-		}
-		if !(sfBool7) {
+		if !(sfBool6) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
 			return ClaimSlotAck{}, actorrt.ErrBranchContractViolation
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ClaimSlotAck{}, err
 			}
@@ -635,7 +602,7 @@ func (a *ProcessRegistryActor) OnClaimSlot(ctx context.Context, req ClaimSlotReq
 		return ClaimSlotAck{Granted: false, Reason: "no_capacity"}, nil
 	}
 	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 			a.turnMu.Unlock()
 			return ClaimSlotAck{}, err
 		}
@@ -661,48 +628,32 @@ func (a *ProcessRegistryActor) OnReleaseSlot(ctx context.Context, req ReleaseSlo
 	nextCtrl := cloneRegistryCtrl(prevCtrl)
 	nextDom := env0.Domain
 	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
 	if !(req.Claim != "") {
 		a.turnMu.Unlock()
 		return ReleaseSlotAck{}, actorrt.ErrGuardRejected
 	}
-	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
-			a.turnMu.Unlock()
-			return ReleaseSlotAck{}, err
-		}
-		dirty = false
-	}
-	a.turnMu.Unlock()
 	sfDomIn5, sfCloneErr5 := actorrt.CloneDomain(nextDom)
 	if sfCloneErr5 != nil {
+		a.turnMu.Unlock()
 		return ReleaseSlotAck{}, sfCloneErr5
 	}
 	sfDom5, sfOut5, _, sfErr5 := a.logic.ClassifyRelease(prevCtrl, sfDomIn5, req)
 	if sfErr5 != nil {
+		a.turnMu.Unlock()
 		return ReleaseSlotAck{}, sfErr5
 	}
-	a.turnMu.Lock()
-	env1, err := a.loadEnvelope(ctx)
-	if err != nil {
-		a.turnMu.Unlock()
-		return ReleaseSlotAck{}, err
-	}
-	prevCtrl = env1.Control
-	nextCtrl = cloneRegistryCtrl(prevCtrl)
-	nextDom = env1.Domain
-	nextOutbox = env1.Outbox
-	dirty = false
 	nextDom = sfDom5
 	dirty = true
 	outcome := sfOut5
 	switch outcome {
 	case ReleaseReservation:
-		sfBool2 := prevCtrl.DrainActive == true
-		if sfBool2 {
-			sfBool2 = prevCtrl.DrainHolder == req.Claim
+		sfBool1 := prevCtrl.DrainActive == true
+		if sfBool1 {
+			sfBool1 = prevCtrl.DrainHolder == req.Claim
 		}
-		if !(sfBool2) {
+		if !(sfBool1) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -719,7 +670,7 @@ func (a *ProcessRegistryActor) OnReleaseSlot(ctx context.Context, req ReleaseSlo
 		nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 		dirty = true
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ReleaseSlotAck{}, err
 			}
@@ -746,7 +697,7 @@ func (a *ProcessRegistryActor) OnReleaseSlot(ctx context.Context, req ReleaseSlo
 			dirty = true
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ReleaseSlotAck{}, err
 			}
@@ -765,7 +716,7 @@ func (a *ProcessRegistryActor) OnReleaseSlot(ctx context.Context, req ReleaseSlo
 			return ReleaseSlotAck{}, actorrt.ErrBranchContractViolation
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ReleaseSlotAck{}, err
 			}
@@ -778,7 +729,7 @@ func (a *ProcessRegistryActor) OnReleaseSlot(ctx context.Context, req ReleaseSlo
 		return ReleaseSlotAck{Released: false}, nil
 	}
 	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 			a.turnMu.Unlock()
 			return ReleaseSlotAck{}, err
 		}
@@ -804,38 +755,22 @@ func (a *ProcessRegistryActor) OnReportProbeResults(ctx context.Context, req Pro
 	nextCtrl := cloneRegistryCtrl(prevCtrl)
 	nextDom := env0.Domain
 	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
 	if !(req.WorkerID != "") {
 		a.turnMu.Unlock()
 		return ProbeResultAck{}, actorrt.ErrGuardRejected
 	}
-	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
-			a.turnMu.Unlock()
-			return ProbeResultAck{}, err
-		}
-		dirty = false
-	}
-	a.turnMu.Unlock()
 	sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
 	if sfCloneErr6 != nil {
+		a.turnMu.Unlock()
 		return ProbeResultAck{}, sfCloneErr6
 	}
 	sfDom6, sfOut6, _, sfErr6 := a.logic.ClassifyProbe(prevCtrl, sfDomIn6, req)
 	if sfErr6 != nil {
+		a.turnMu.Unlock()
 		return ProbeResultAck{}, sfErr6
 	}
-	a.turnMu.Lock()
-	env1, err := a.loadEnvelope(ctx)
-	if err != nil {
-		a.turnMu.Unlock()
-		return ProbeResultAck{}, err
-	}
-	prevCtrl = env1.Control
-	nextCtrl = cloneRegistryCtrl(prevCtrl)
-	nextDom = env1.Domain
-	nextOutbox = env1.Outbox
-	dirty = false
 	nextDom = sfDom6
 	dirty = true
 	outcome := sfOut6
@@ -848,7 +783,7 @@ func (a *ProcessRegistryActor) OnReportProbeResults(ctx context.Context, req Pro
 			return ProbeResultAck{}, actorrt.ErrBranchContractViolation
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ProbeResultAck{}, err
 			}
@@ -867,7 +802,7 @@ func (a *ProcessRegistryActor) OnReportProbeResults(ctx context.Context, req Pro
 			return ProbeResultAck{}, actorrt.ErrBranchContractViolation
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ProbeResultAck{}, err
 			}
@@ -879,11 +814,11 @@ func (a *ProcessRegistryActor) OnReportProbeResults(ctx context.Context, req Pro
 		}
 		return ProbeResultAck{Accepted: false, Status: nextCtrl.WorkerStatus[req.WorkerID]}, nil
 	case ProbeHealed:
-		sfBool2 := req.Nonce == nextCtrl.ProbeNonce[req.WorkerID]
-		if sfBool2 {
-			sfBool2 = nextCtrl.WorkerStatus[req.WorkerID] == "SUSPECT"
+		sfBool1 := req.Nonce == nextCtrl.ProbeNonce[req.WorkerID]
+		if sfBool1 {
+			sfBool1 = nextCtrl.WorkerStatus[req.WorkerID] == "SUSPECT"
 		}
-		if !(sfBool2) {
+		if !(sfBool1) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -892,7 +827,7 @@ func (a *ProcessRegistryActor) OnReportProbeResults(ctx context.Context, req Pro
 		nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.WorkerID, "HEALTHY")
 		dirty = true
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ProbeResultAck{}, err
 			}
@@ -904,11 +839,11 @@ func (a *ProcessRegistryActor) OnReportProbeResults(ctx context.Context, req Pro
 		}
 		return ProbeResultAck{Accepted: true, Status: "HEALTHY"}, nil
 	case ProbeFailed:
-		sfBool3 := req.Nonce == nextCtrl.ProbeNonce[req.WorkerID]
-		if sfBool3 {
-			sfBool3 = nextCtrl.WorkerStatus[req.WorkerID] != "DEAD"
+		sfBool2 := req.Nonce == nextCtrl.ProbeNonce[req.WorkerID]
+		if sfBool2 {
+			sfBool2 = nextCtrl.WorkerStatus[req.WorkerID] != "DEAD"
 		}
-		if !(sfBool3) {
+		if !(sfBool2) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -920,11 +855,11 @@ func (a *ProcessRegistryActor) OnReportProbeResults(ctx context.Context, req Pro
 		dirty = true
 		for _, claimKey := range actorrt.SortedKeys(prevCtrl.ClaimHeld) {
 			held := prevCtrl.ClaimHeld[claimKey]
-			sfBool4 := held
-			if sfBool4 {
-				sfBool4 = nextCtrl.ClaimWorker[claimKey] == req.WorkerID
+			sfBool3 := held
+			if sfBool3 {
+				sfBool3 = nextCtrl.ClaimWorker[claimKey] == req.WorkerID
 			}
-			if sfBool4 {
+			if sfBool3 {
 				nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, claimKey, false)
 				dirty = true
 			}
@@ -942,7 +877,7 @@ func (a *ProcessRegistryActor) OnReportProbeResults(ctx context.Context, req Pro
 			dirty = true
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return ProbeResultAck{}, err
 			}
@@ -955,7 +890,7 @@ func (a *ProcessRegistryActor) OnReportProbeResults(ctx context.Context, req Pro
 		return ProbeResultAck{Accepted: true, Status: "DEAD"}, nil
 	}
 	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 			a.turnMu.Unlock()
 			return ProbeResultAck{}, err
 		}
@@ -981,59 +916,43 @@ func (a *ProcessRegistryActor) OnReserveDrain(ctx context.Context, req DrainRequ
 	nextCtrl := cloneRegistryCtrl(prevCtrl)
 	nextDom := env0.Domain
 	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
 	if !(req.Claim != "") {
 		a.turnMu.Unlock()
 		return DrainAck{}, actorrt.ErrGuardRejected
 	}
-	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
-			a.turnMu.Unlock()
-			return DrainAck{}, err
-		}
-		dirty = false
-	}
-	a.turnMu.Unlock()
 	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
 	if sfCloneErr7 != nil {
+		a.turnMu.Unlock()
 		return DrainAck{}, sfCloneErr7
 	}
 	sfDom7, sfOut7, _, sfErr7 := a.logic.ClassifyDrain(prevCtrl, sfDomIn7, req)
 	if sfErr7 != nil {
+		a.turnMu.Unlock()
 		return DrainAck{}, sfErr7
 	}
-	a.turnMu.Lock()
-	env1, err := a.loadEnvelope(ctx)
-	if err != nil {
-		a.turnMu.Unlock()
-		return DrainAck{}, err
-	}
-	prevCtrl = env1.Control
-	nextCtrl = cloneRegistryCtrl(prevCtrl)
-	nextDom = env1.Domain
-	nextOutbox = env1.Outbox
-	dirty = false
 	nextDom = sfDom7
 	dirty = true
 	outcome := sfOut7
 	switch outcome {
 	case DrainRejected:
-		sfBool2 := prevCtrl.DrainActive == true
+		sfBool1 := prevCtrl.DrainActive == true
+		if !sfBool1 {
+			sfBool1 = nextCtrl.ClaimHeld[req.Claim] == true
+		}
+		sfBool2 := sfBool1
 		if !sfBool2 {
-			sfBool2 = nextCtrl.ClaimHeld[req.Claim] == true
+			sfBool2 = nextCtrl.WorkerStatus[req.WorkerID] != "HEALTHY"
 		}
-		sfBool3 := sfBool2
-		if !sfBool3 {
-			sfBool3 = nextCtrl.WorkerStatus[req.WorkerID] != "HEALTHY"
-		}
-		if !(sfBool3) {
+		if !(sfBool2) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
 			return DrainAck{}, actorrt.ErrBranchContractViolation
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return DrainAck{}, err
 			}
@@ -1045,15 +964,15 @@ func (a *ProcessRegistryActor) OnReserveDrain(ctx context.Context, req DrainRequ
 		}
 		return DrainAck{Reserved: false}, nil
 	case DrainReserved:
-		sfBool4 := prevCtrl.DrainActive == false
+		sfBool3 := prevCtrl.DrainActive == false
+		if sfBool3 {
+			sfBool3 = nextCtrl.ClaimHeld[req.Claim] == false
+		}
+		sfBool4 := sfBool3
 		if sfBool4 {
-			sfBool4 = nextCtrl.ClaimHeld[req.Claim] == false
+			sfBool4 = nextCtrl.WorkerStatus[req.WorkerID] == "HEALTHY"
 		}
-		sfBool5 := sfBool4
-		if sfBool5 {
-			sfBool5 = nextCtrl.WorkerStatus[req.WorkerID] == "HEALTHY"
-		}
-		if !(sfBool5) {
+		if !(sfBool4) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -1070,7 +989,7 @@ func (a *ProcessRegistryActor) OnReserveDrain(ctx context.Context, req DrainRequ
 		nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 		dirty = true
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return DrainAck{}, err
 			}
@@ -1081,18 +1000,19 @@ func (a *ProcessRegistryActor) OnReserveDrain(ctx context.Context, req DrainRequ
 			return DrainAck{}, reminderErr
 		}
 		a.turnMu.Lock()
-		env6, err := a.loadEnvelope(ctx)
+		env5, err := a.loadEnvelope(ctx)
 		if err != nil {
 			a.turnMu.Unlock()
 			return DrainAck{}, err
 		}
-		prevCtrl = env6.Control
+		prevCtrl = env5.Control
 		nextCtrl = cloneRegistryCtrl(prevCtrl)
-		nextDom = env6.Domain
-		nextOutbox = env6.Outbox
+		nextDom = env5.Domain
+		nextOutbox = env5.Outbox
+		nextOutboxSeq = env5.NextOutboxSeq
 		dirty = false
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return DrainAck{}, err
 			}
@@ -1105,7 +1025,7 @@ func (a *ProcessRegistryActor) OnReserveDrain(ctx context.Context, req DrainRequ
 		return DrainAck{Reserved: true}, nil
 	}
 	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 			a.turnMu.Unlock()
 			return DrainAck{}, err
 		}
@@ -1131,51 +1051,35 @@ func (a *ProcessRegistryActor) OnLivenessSweep(ctx context.Context, req Liveness
 	nextCtrl := cloneRegistryCtrl(prevCtrl)
 	nextDom := env0.Domain
 	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
-			a.turnMu.Unlock()
-			return LivenessSweepAck{}, err
-		}
-		dirty = false
-	}
-	a.turnMu.Unlock()
 	sfDomIn8, sfCloneErr8 := actorrt.CloneDomain(nextDom)
 	if sfCloneErr8 != nil {
+		a.turnMu.Unlock()
 		return LivenessSweepAck{}, sfCloneErr8
 	}
 	sfDom8, sfOut8, _, sfErr8 := a.logic.ClassifySweep(prevCtrl, sfDomIn8, req)
 	if sfErr8 != nil {
+		a.turnMu.Unlock()
 		return LivenessSweepAck{}, sfErr8
 	}
-	a.turnMu.Lock()
-	env1, err := a.loadEnvelope(ctx)
-	if err != nil {
-		a.turnMu.Unlock()
-		return LivenessSweepAck{}, err
-	}
-	prevCtrl = env1.Control
-	nextCtrl = cloneRegistryCtrl(prevCtrl)
-	nextDom = env1.Domain
-	nextOutbox = env1.Outbox
-	dirty = false
 	nextDom = sfDom8
 	dirty = true
 	outcome := sfOut8
 	switch outcome {
 	case SweepSkipped:
-		sfBool2 := prevCtrl.DrainActive == false
-		if !sfBool2 {
-			sfBool2 = prevCtrl.DrainEpoch != req.Epoch
+		sfBool1 := prevCtrl.DrainActive == false
+		if !sfBool1 {
+			sfBool1 = prevCtrl.DrainEpoch != req.Epoch
 		}
-		if !(sfBool2) {
+		if !(sfBool1) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
 			return LivenessSweepAck{}, actorrt.ErrBranchContractViolation
 		}
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return LivenessSweepAck{}, err
 			}
@@ -1187,11 +1091,11 @@ func (a *ProcessRegistryActor) OnLivenessSweep(ctx context.Context, req Liveness
 		}
 		return LivenessSweepAck{Swept: false}, nil
 	case SweepApplied:
-		sfBool3 := prevCtrl.DrainActive == true
-		if sfBool3 {
-			sfBool3 = prevCtrl.DrainEpoch == req.Epoch
+		sfBool2 := prevCtrl.DrainActive == true
+		if sfBool2 {
+			sfBool2 = prevCtrl.DrainEpoch == req.Epoch
 		}
-		if !(sfBool3) {
+		if !(sfBool2) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -1208,7 +1112,7 @@ func (a *ProcessRegistryActor) OnLivenessSweep(ctx context.Context, req Liveness
 		nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 		dirty = true
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return LivenessSweepAck{}, err
 			}
@@ -1221,7 +1125,7 @@ func (a *ProcessRegistryActor) OnLivenessSweep(ctx context.Context, req Liveness
 		return LivenessSweepAck{Swept: true}, nil
 	}
 	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 			a.turnMu.Unlock()
 			return LivenessSweepAck{}, err
 		}
@@ -1247,45 +1151,29 @@ func (a *ProcessRegistryActor) OnAckOutbox(ctx context.Context, req AckOutboxReq
 	nextCtrl := cloneRegistryCtrl(prevCtrl)
 	nextDom := env0.Domain
 	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
 	if !(req.MessageID != "") {
 		a.turnMu.Unlock()
 		return AckOutboxAck{}, actorrt.ErrGuardRejected
 	}
-	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
-			a.turnMu.Unlock()
-			return AckOutboxAck{}, err
-		}
-		dirty = false
-	}
-	a.turnMu.Unlock()
 	sfDomIn9, sfCloneErr9 := actorrt.CloneDomain(nextDom)
 	if sfCloneErr9 != nil {
+		a.turnMu.Unlock()
 		return AckOutboxAck{}, sfCloneErr9
 	}
 	sfDom9, sfOut9, _, sfErr9 := a.logic.ClassifyAck(prevCtrl, sfDomIn9, req)
 	if sfErr9 != nil {
+		a.turnMu.Unlock()
 		return AckOutboxAck{}, sfErr9
 	}
-	a.turnMu.Lock()
-	env1, err := a.loadEnvelope(ctx)
-	if err != nil {
-		a.turnMu.Unlock()
-		return AckOutboxAck{}, err
-	}
-	prevCtrl = env1.Control
-	nextCtrl = cloneRegistryCtrl(prevCtrl)
-	nextDom = env1.Domain
-	nextOutbox = env1.Outbox
-	dirty = false
 	nextDom = sfDom9
 	dirty = true
 	outcome := sfOut9
 	switch outcome {
 	case AckDelivered:
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return AckOutboxAck{}, err
 			}
@@ -1298,7 +1186,7 @@ func (a *ProcessRegistryActor) OnAckOutbox(ctx context.Context, req AckOutboxReq
 		return AckOutboxAck{Acked: true}, nil
 	case AckStale:
 		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
 				return AckOutboxAck{}, err
 			}
@@ -1311,7 +1199,7 @@ func (a *ProcessRegistryActor) OnAckOutbox(ctx context.Context, req AckOutboxReq
 		return AckOutboxAck{Acked: false}, nil
 	}
 	if dirty {
-		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox); err != nil {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 			a.turnMu.Unlock()
 			return AckOutboxAck{}, err
 		}

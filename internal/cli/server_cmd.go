@@ -20,6 +20,7 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
+	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
@@ -935,7 +936,7 @@ func registerControlPlaneActors(
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return merge.NewMergeActor(merge.Options{
+		return genmerge.NewMergeActor(genmerge.Options{
 			ClientProvider: cpClientProvider,
 			BlobStore:      blobStore,
 			RelayPublisher: wiring.relayPublisher,

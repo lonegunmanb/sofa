@@ -26,6 +26,9 @@ func defaultRegistryCtrl() RegistryCtrl {
 	out.ProbeNonce = make(map[string]uint64)
 	out.ClaimHeld = make(map[string]bool)
 	out.ClaimWorker = make(map[string]string)
+	out.DrainPhase = "IDLE"
+	out.DrainHolder = "none"
+	out.DrainWorker = "none"
 	return out
 }
 

@@ -414,6 +414,12 @@ func genGoIfaceFile(ir *ActorSpecIR, pkg string, opts GoGenOptions, domSigs map[
 			src.WriteString("\tout." + field.Name + " = make(" + field.GoType + ")\n")
 		case strings.HasPrefix(field.GoType, "[]"):
 			src.WriteString("\tout." + field.Name + " = make(" + field.GoType + ", 0)\n")
+		case field.GoType == "string":
+			// A scalar domain seeds the first declared value so the Go zero
+			// value matches Init of the TLA+ model.
+			if values := splitValues(field.TLAAttrs["values"]); len(values) > 0 {
+				src.WriteString("\tout." + field.Name + " = " + strconv.Quote(values[0]) + "\n")
+			}
 		}
 	}
 	src.WriteString("\treturn out\n}\n")
@@ -869,7 +875,7 @@ func (g *goActorGen) renderHelpers() {
 	g.linef("// loadEnvelope reads the single actor envelope of this actor instance.")
 	g.linef("func (a *%s) loadEnvelope(ctx context.Context) (%s, error) {", ir.ActorType, envType)
 	g.depth++
-	g.linef("return a.rt.LoadEnvelope(ctx, a.GetStateManager())")
+	g.linef("return a.rt.LoadEnvelopeSeeded(ctx, a.GetStateManager(), default%s(), *new(%s))", ir.CtrlType, ir.DomainType)
 	g.depth--
 	g.linef("}")
 	g.linef("")
@@ -1229,6 +1235,8 @@ func (g *goActorGen) renderSingleFlightAction(action ActionIR, sig, reqArg strin
 	g.linef("a.sfRunning_%s = true", method)
 	g.linef("a.sfMu.Unlock()")
 	g.linef("")
+	g.linef("var lastResp %s", action.Resp)
+	g.linef("var hasLastResp bool")
 	g.linef("for {")
 	g.depth++
 	g.linef("a.sfMu.Lock()")
@@ -1241,9 +1249,20 @@ func (g *goActorGen) renderSingleFlightAction(action ActionIR, sig, reqArg strin
 	g.linef("a.sfMu.Lock()")
 	g.linef("a.sfRunning_%s = false", method)
 	g.linef("a.sfMu.Unlock()")
+	g.linef("if hasLastResp && errors.Is(err, actorrt.ErrGuardRejected) {")
+	g.depth++
+	g.linef("// A wake raised by the previous turn asked for one more pass, but the")
+	g.linef("// guard now reports that turn as already satisfied. The state it wanted")
+	g.linef("// to advance is durably committed, so this frame keeps the response it")
+	g.linef("// already produced instead of failing a turn that succeeded.")
+	g.linef("return lastResp, nil")
+	g.depth--
+	g.linef("}")
 	g.linef("return %s, err", g.zeroResp())
 	g.depth--
 	g.linef("}")
+	g.linef("lastResp = resp")
+	g.linef("hasLastResp = true")
 	g.linef("")
 	g.linef("a.sfMu.Lock()")
 	g.linef("woken := a.sfWake_%s", method)
@@ -2026,7 +2045,14 @@ func (g *goActorGen) renderDomainMutation(sig domainProdSig, wantOutcome bool) (
 	} else {
 		binds = append(binds, "_", errVar)
 	}
-	g.emitCut()
+	// Only an action that reaches a side effect needs a cut. A zero-cut action is
+	// one atomic turn: releasing the lock would let a concurrent turn advance the
+	// domain between the clone and the commit, and the whole-value domain result
+	// would silently drop that concurrent write.
+	cut := g.action == nil || len(g.action.EffectsCalls) > 0
+	if cut {
+		g.emitCut()
+	}
 	// actorrt.CloneDomain is the shipped deep copy: a Clone() method wins,
 	// otherwise the domain is JSON round-tripped, so a rejected branch can never
 	// observe a half-applied transition through an aliased map or slice.
@@ -2034,17 +2060,24 @@ func (g *goActorGen) renderDomainMutation(sig domainProdSig, wantOutcome bool) (
 	g.linef("%s, %s := actorrt.CloneDomain(nextDom)", domIn, cloneErr)
 	g.linef("if %s != nil {", cloneErr)
 	g.depth++
-	// emitCut already released the turn lock, so this path must not unlock again.
+	if !cut {
+		g.linef("a.turnMu.Unlock()")
+	}
 	g.linef("return %s, %s", g.zeroResp(), cloneErr)
 	g.depth--
 	g.linef("}")
 	g.linef("%s := a.logic.%s(%s)", strings.Join(binds, ", "), sig.method, strings.Join(args, ", "))
 	g.linef("if %s != nil {", errVar)
 	g.depth++
+	if !cut {
+		g.linef("a.turnMu.Unlock()")
+	}
 	g.linef("return %s, %s", g.zeroResp(), errVar)
 	g.depth--
 	g.linef("}")
-	g.emitReload()
+	if cut {
+		g.emitReload()
+	}
 	g.linef("nextDom = %s", domVar)
 	g.linef("dirty = true")
 	return outVar, nil
@@ -2257,6 +2290,11 @@ func (g *goActorGen) renderContainerWrite(field, op string, args []ExprIR, line 
 			return err
 		}
 		call = fmt.Sprintf("actorrt.SeqRemove(nextCtrl.%s, %s)", field, render(0))
+	case OpSeqTail:
+		if err := arity(0); err != nil {
+			return err
+		}
+		call = fmt.Sprintf("actorrt.SeqTail(nextCtrl.%s)", field)
 	case OpSetAdd:
 		if err := arity(1); err != nil {
 			return err
@@ -2845,6 +2883,8 @@ func containerOpOf(call ExprIR) (string, string, bool) {
 		op = OpSeqPrepend
 	case "SeqRemove":
 		op = OpSeqRemove
+	case "SeqTail":
+		op = OpSeqTail
 	case "SetInsert":
 		op = OpSetAdd
 	case "SetRemove":
