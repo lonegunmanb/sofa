@@ -119,6 +119,7 @@ import (
 	_sofafmt "fmt"
 	_sofaio "io"
 	_sofaos "os"
+	_sofapath "path/filepath"
 	_sofasignal "os/signal"
 	_sofastrings "strings"
 	_sofasyscall "syscall"
@@ -205,8 +206,45 @@ func main() {
 		}
 	}
 
+	if resultPath := _sofastrings.TrimSpace(_sofaos.Getenv("SOFA_TOOL_RESULT_PATH")); resultPath != "" {
+		writeOutOfBandResult(resultPath, resp)
+		return
+	}
 	if err := _sofajson.NewEncoder(_sofaos.Stdout).Encode(resp); err != nil {
 		_sofafmt.Fprintf(_sofaos.Stderr, "encode response: %v\n", err)
+		_sofaos.Exit(1)
+	}
+}
+
+// writeOutOfBandResult publishes the response atomically inside the per-call directory: the
+// payload never appears in stdout, and a same-directory rename guarantees the reader can never
+// observe a partially written file.
+func writeOutOfBandResult(resultPath string, resp any) {
+	tmp, err := _sofaos.CreateTemp(_sofapath.Dir(resultPath), "sofa-result-*.json")
+	if err != nil {
+		_sofafmt.Fprintf(_sofaos.Stderr, "create out-of-band result: %v\n", err)
+		_sofaos.Exit(1)
+	}
+	if err := _sofaos.Chmod(tmp.Name(), 0o644); err != nil {
+		_ = tmp.Close()
+		_ = _sofaos.Remove(tmp.Name())
+		_sofafmt.Fprintf(_sofaos.Stderr, "chmod out-of-band result: %v\n", err)
+		_sofaos.Exit(1)
+	}
+	if err := _sofajson.NewEncoder(tmp).Encode(resp); err != nil {
+		_ = tmp.Close()
+		_ = _sofaos.Remove(tmp.Name())
+		_sofafmt.Fprintf(_sofaos.Stderr, "encode out-of-band result: %v\n", err)
+		_sofaos.Exit(1)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = _sofaos.Remove(tmp.Name())
+		_sofafmt.Fprintf(_sofaos.Stderr, "close out-of-band result: %v\n", err)
+		_sofaos.Exit(1)
+	}
+	if err := _sofaos.Rename(tmp.Name(), resultPath); err != nil {
+		_ = _sofaos.Remove(tmp.Name())
+		_sofafmt.Fprintf(_sofaos.Stderr, "publish out-of-band result: %v\n", err)
 		_sofaos.Exit(1)
 	}
 }

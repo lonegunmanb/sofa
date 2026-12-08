@@ -234,6 +234,7 @@ func (r *toolActionIntegrationRunner) RunOnce(ctx context.Context, req Container
 		BundleDir:        req.BundleDir,
 		ImportsDir:       req.ImportsDir,
 		ToolsDir:         req.ToolsDir,
+		ToolIPCDir:       req.ToolIPCDir,
 		Env:              toolActionIntegrationEnvEntries(req.Env),
 	}
 	args, err := sandboxruntime.BuildRunArgs(layout)

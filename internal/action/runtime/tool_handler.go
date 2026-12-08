@@ -107,6 +107,9 @@ type ContainerRunRequest struct {
 	Command          []string
 	WorkingDir       string
 	Stdin            []byte
+	// ToolIPCDir is the per-call out-of-band tool result root, created by the handler
+	// outside the workspace so a tool can never write its result inside the work tree.
+	ToolIPCDir string
 }
 
 // ContainerRunResult captures the captured output of the single command.
@@ -297,16 +300,22 @@ func (h *toolActionHandler) invokeOnHost(
 	if err != nil {
 		return toolruntime.InvocationResult{}, err
 	}
+	ipcDir, cleanupIPC, err := h.toolActionToolIPCDir(true)
+	if err != nil {
+		return toolruntime.InvocationResult{}, err
+	}
+	defer cleanupIPC()
 
 	executor := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
-		WorkspaceDir: req.WorkDir,
-		ImportsDir:   h.opts.ImportsDir,
-		BundleDir:    h.opts.BundleDir,
-		Exec:         h.hostExec(envVars),
-		LookupEnv:    toolActionScopedLookup(envVars),
-		HostMode:     true,
-		HostToolsDir: toolsDir,
-		SkillDirs:    h.opts.SkillDirs,
+		WorkspaceDir:   req.WorkDir,
+		ImportsDir:     h.opts.ImportsDir,
+		BundleDir:      h.opts.BundleDir,
+		Exec:           h.hostExec(envVars),
+		HostToolIPCDir: ipcDir,
+		LookupEnv:      toolActionScopedLookup(envVars),
+		HostMode:       true,
+		HostToolsDir:   toolsDir,
+		SkillDirs:      h.opts.SkillDirs,
 	})
 	return executor.Invoke(ctx, toolruntime.ToolBinding{
 		Spec: toolSpec,
@@ -343,13 +352,20 @@ func (h *toolActionHandler) invokeInContainer(
 	if err != nil {
 		return toolruntime.InvocationResult{}, err
 	}
+	ipcDir, cleanupIPC, err := h.toolActionToolIPCDir(false)
+	if err != nil {
+		return toolruntime.InvocationResult{}, err
+	}
+	defer cleanupIPC()
 
 	executor := toolruntime.NewExecutor(toolruntime.ExecutorOptions{
-		WorkspaceDir: req.WorkDir,
-		ImportsDir:   h.opts.ImportsDir,
-		BundleDir:    h.opts.BundleDir,
-		Exec:         h.containerExec(sandbox, req.WorkDir, toolsDir, envVars),
-		LookupEnv:    toolActionScopedLookup(envVars),
+		WorkspaceDir:        req.WorkDir,
+		ImportsDir:          h.opts.ImportsDir,
+		BundleDir:           h.opts.BundleDir,
+		Exec:                h.containerExec(sandbox, req.WorkDir, toolsDir, ipcDir, envVars),
+		LookupEnv:           toolActionScopedLookup(envVars),
+		HostToolIPCDir:      ipcDir,
+		ContainerToolIPCDir: toolruntime.ContainerToolIPCDir,
 	})
 	return executor.Invoke(ctx, toolruntime.ToolBinding{
 		Spec: toolSpec,
@@ -428,14 +444,15 @@ func (h *toolActionHandler) hostExec(envVars map[string]string) toolruntime.Cont
 		ctx context.Context,
 		workDir string,
 		command []string,
-		_ map[string]string,
+		execEnv map[string]string,
 		stdin []byte,
 	) (string, string, int, error) {
 		var reader io.Reader
 		if len(stdin) > 0 {
 			reader = bytes.NewReader(stdin)
 		}
-		result, err := h.hostEngine().Exec(ctx, "", workDir, command, toolActionCloneEnv(envVars), reader)
+		merged := toolActionMergeToolResultPath(toolActionCloneEnv(envVars), execEnv)
+		result, err := h.hostEngine().Exec(ctx, "", workDir, command, merged, reader)
 		return result.Stdout, result.Stderr, result.ExitCode, err
 	}
 }
@@ -454,29 +471,80 @@ func (h *toolActionHandler) hostEngine() sandboxruntime.Engine {
 // containerExec adapts ContainerRunner.RunOnce into toolruntime's ContainerExecFunc.
 func (h *toolActionHandler) containerExec(
 	sandbox sandboxspec.SandboxConfig,
-	hostWorkspaceDir, toolsDir string,
+	hostWorkspaceDir, toolsDir, toolIPCDir string,
 	envVars map[string]string,
 ) toolruntime.ContainerExecFunc {
 	return func(
 		ctx context.Context,
 		workDir string,
 		command []string,
-		_ map[string]string,
+		execEnv map[string]string,
 		stdin []byte,
 	) (string, string, int, error) {
+		merged := toolActionMergeToolResultPath(toolActionCloneEnv(envVars), execEnv)
 		result, err := h.opts.Container.RunOnce(ctx, ContainerRunRequest{
 			Sandbox:          sandbox,
 			HostWorkspaceDir: hostWorkspaceDir,
 			BundleDir:        h.opts.BundleDir,
 			ImportsDir:       h.opts.ImportsDir,
 			ToolsDir:         toolsDir,
-			Env:              toolActionCloneEnv(envVars),
+			Env:              merged,
 			Command:          append([]string{}, command...),
 			WorkingDir:       workDir,
 			Stdin:            stdin,
+			ToolIPCDir:       toolIPCDir,
 		})
 		return result.Stdout, result.Stderr, result.ExitCode, err
 	}
+}
+
+// toolActionMergeToolResultPath forwards exactly the runtime-reserved out-of-band result
+// path into the tool env. Every other key of the executor-computed env stays dropped so an
+// action tool can never observe or override variables outside its declared env_refs.
+func toolActionMergeToolResultPath(base, execEnv map[string]string) map[string]string {
+	if len(execEnv) == 0 {
+		return base
+	}
+	if path := strings.TrimSpace(execEnv[toolruntime.ToolResultPathEnv]); path != "" {
+		if base == nil {
+			base = map[string]string{}
+		}
+		base[toolruntime.ToolResultPathEnv] = path
+	}
+	return base
+}
+
+// toolActionToolIPCDir creates the per-call out-of-band tool result root outside the work
+// tree and returns it with a cleanup func. Role permissions follow the sandbox: a container
+// call needs a world-writable (0711) channel so non-root images can write a result file,
+// while a host call stays private to the current user (0700 + Windows PROTECTED_DACL).
+func (h *toolActionHandler) toolActionToolIPCDir(hostMode bool) (string, func(), error) {
+	outerDir, err := os.MkdirTemp("", "sofa-action-tool-ipc-*")
+	if err != nil {
+		return "", nil, Permanent(fmt.Errorf("create tool out-of-band result root: %w", err))
+	}
+	cleanup := func() { _ = os.RemoveAll(outerDir) }
+	if err := os.Chmod(outerDir, 0o700); err != nil {
+		cleanup()
+		return "", nil, Permanent(fmt.Errorf("restrict tool out-of-band result root: %w", err))
+	}
+	ipcDir := filepath.Join(outerDir, "ipc")
+	if err := os.Mkdir(ipcDir, 0o700); err != nil {
+		cleanup()
+		return "", nil, Permanent(fmt.Errorf("create tool out-of-band result channel: %w", err))
+	}
+	if hostMode {
+		if err := toolruntime.RestrictHostToolIPCDir(ipcDir); err != nil {
+			cleanup()
+			return "", nil, Permanent(fmt.Errorf("restrict tool out-of-band result channel: %w", err))
+		}
+		return ipcDir, cleanup, nil
+	}
+	if err := os.Chmod(ipcDir, 0o711); err != nil {
+		cleanup()
+		return "", nil, Permanent(fmt.Errorf("open tool out-of-band result channel: %w", err))
+	}
+	return ipcDir, cleanup, nil
 }
 
 // toolActionConfigJSON marshals the evaluated config {} object into the tool's single

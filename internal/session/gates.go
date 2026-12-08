@@ -191,6 +191,28 @@ func (g *GateController) TouchActivity() {
 	}
 }
 
+// EmitToolOutput forwards one live chunk of a custom tool's stdio to the session event stream and
+// refreshes the stall watchdog, so a long-running tool that keeps printing is never declared stalled.
+func (g *GateController) EmitToolOutput(callID, toolName, text string) {
+	if g == nil || text == "" {
+		return
+	}
+	g.TouchActivity()
+	g.mu.Lock()
+	cb := g.onEvent
+	g.mu.Unlock()
+	if cb == nil {
+		return
+	}
+	cb(runtime.Event{
+		TimestampUnixNano: g.now().UnixNano(),
+		Kind:              runtime.EventToolShellOutput,
+		ToolCallID:        callID,
+		ToolName:          toolName,
+		Text:              text,
+	})
+}
+
 // LastActivity returns the latest recorded tool or session activity timestamp.
 func (g *GateController) LastActivity() time.Time {
 	g.mu.Lock()

@@ -37,6 +37,9 @@ func NewDispatchEngine(opts DispatchEngineOptions) *DispatchEngine {
 }
 
 var _ Engine = (*DispatchEngine)(nil)
+var _ StreamingEngine = (*DispatchEngine)(nil)
+var _ StreamingEngine = (*HostEngine)(nil)
+var _ StreamingEngine = (*PodmanEngine)(nil)
 var _ VolumeManager = (*DispatchEngine)(nil)
 
 // CreateVolume creates a named volume on the container sub-engine. Named volumes are a container
@@ -59,10 +62,15 @@ func (d *DispatchEngine) DetectPlatform(ctx context.Context) (Platform, error) {
 // Exec routes an empty/whitespace containerName to host execution and any other name to the
 // container engine, which requires a container.
 func (d *DispatchEngine) Exec(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader) (ExecResult, error) {
+	return d.ExecStream(ctx, containerName, workDir, command, env, stdin, nil, nil)
+}
+
+// ExecStream routes a streaming exec the same way Exec routes a buffered one.
+func (d *DispatchEngine) ExecStream(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader, stdoutStream, stderrStream io.Writer) (ExecResult, error) {
 	if strings.TrimSpace(containerName) == "" {
-		return d.host.Exec(ctx, containerName, workDir, command, env, stdin)
+		return d.host.ExecStream(ctx, containerName, workDir, command, env, stdin, stdoutStream, stderrStream)
 	}
-	return d.container.Exec(ctx, containerName, workDir, command, env, stdin)
+	return d.container.ExecStream(ctx, containerName, workDir, command, env, stdin, stdoutStream, stderrStream)
 }
 
 // RunGatekeepers selects host execution exactly when the sandbox runtime is host.

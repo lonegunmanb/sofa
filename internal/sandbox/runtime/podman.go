@@ -31,6 +31,12 @@ type CommandRunner interface {
 	Run(ctx context.Context, bin string, args []string, stdin io.Reader) (stdout string, stderr string, exitCode int, err error)
 }
 
+// StreamCommandRunner is the optional capability of a CommandRunner that can tee a command's raw
+// stdout and stderr into live writers while it runs.
+type StreamCommandRunner interface {
+	RunStream(ctx context.Context, bin string, args []string, stdin io.Reader, stdout, stderr io.Writer) (exitCode int, err error)
+}
+
 type execCommandRunner struct{}
 
 func (execCommandRunner) Run(ctx context.Context, bin string, args []string, stdin io.Reader) (string, string, int, error) {
@@ -59,6 +65,31 @@ func (execCommandRunner) Run(ctx context.Context, bin string, args []string, std
 		exitCode = exitErr.ExitCode()
 	}
 	return stdoutStr, stderrStr, exitCode, runErr
+}
+
+// RunStream mirrors the child's output into stdout/stderr as it arrives.
+func (execCommandRunner) RunStream(ctx context.Context, bin string, args []string, stdin io.Reader, stdout, stderr io.Writer) (int, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return -1, err
+	}
+	cmd := exec.CommandContext(ctx, bin, args...)
+	cmd.WaitDelay = 2 * time.Second
+	cmd.Stdin = stdin
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	runErr := cmd.Run()
+	if runErr == nil {
+		return 0, nil
+	}
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) {
+		return exitErr.ExitCode(), runErr
+	}
+	return -1, runErr
 }
 
 // PodmanEngineOptions configures a PodmanEngine.
@@ -485,6 +516,13 @@ func parseOSArch(raw string) (Platform, bool) {
 // Non-zero command exit codes are returned in ExecResult.ExitCode with err == nil;
 // errors are returned only on context cancellation/timeout or CLI spawn failures.
 func (e *PodmanEngine) Exec(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader) (ExecResult, error) {
+	return e.ExecStream(ctx, containerName, workDir, command, env, stdin, nil, nil)
+}
+
+// ExecStream runs command inside an already-running container via `<runtimeBin> exec -i` and
+// mirrors its raw stdout/stderr into the supplied writers as the process produces them. The
+// captured ExecResult stays bounded, so a runaway tool can never exhaust worker memory.
+func (e *PodmanEngine) ExecStream(ctx context.Context, containerName, workDir string, command []string, env map[string]string, stdin io.Reader, stdoutStream, stderrStream io.Writer) (ExecResult, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -513,18 +551,56 @@ func (e *PodmanEngine) Exec(ctx context.Context, containerName, workDir string, 
 	args = append(args, containerName)
 	args = append(args, command...)
 
-	stdout, stderr, exitCode, runErr := e.cmdRunner().Run(ctx, e.runtimeBin(), args, stdin)
+	if stdoutStream == nil && stderrStream == nil {
+		stdout, stderr, exitCode, runErr := e.cmdRunner().Run(ctx, e.runtimeBin(), args, stdin)
+		if runErr == nil {
+			return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
+		}
+		if ctx.Err() != nil {
+			return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, ctx.Err()
+		}
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) || exitCode >= 0 {
+			return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
+		}
+		return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: -1}, fmt.Errorf("container exec %q: %w", containerName, runErr)
+	}
+
+	stdoutBuf := NewCappedBuffer(DefaultMaxCapturedStdioBytes + 1)
+	stderrBuf := NewCappedBuffer(DefaultMaxCapturedStdioBytes + 1)
+	var stdoutWriter io.Writer = stdoutBuf
+	if stdoutStream != nil {
+		stdoutWriter = io.MultiWriter(stdoutBuf, NewSafeStreamWriter(stdoutStream))
+	}
+	var stderrWriter io.Writer = stderrBuf
+	if stderrStream != nil {
+		stderrWriter = io.MultiWriter(stderrBuf, NewSafeStreamWriter(stderrStream))
+	}
+
+	var exitCode int
+	var runErr error
+	if streamRunner, ok := e.cmdRunner().(StreamCommandRunner); ok {
+		exitCode, runErr = streamRunner.RunStream(ctx, e.runtimeBin(), args, stdin, stdoutWriter, stderrWriter)
+	} else {
+		stdout, stderr, bufferedExit, bufferedErr := e.cmdRunner().Run(ctx, e.runtimeBin(), args, stdin)
+		_, _ = stdoutWriter.Write([]byte(stdout))
+		_, _ = stderrWriter.Write([]byte(stderr))
+		exitCode, runErr = bufferedExit, bufferedErr
+	}
+
+	result := ExecResult{Stdout: stdoutBuf.String(), Stderr: stderrBuf.String(), ExitCode: exitCode}
 	if runErr == nil {
-		return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
+		return result, nil
 	}
 	if ctx.Err() != nil {
-		return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, ctx.Err()
+		return result, ctx.Err()
 	}
 	var exitErr *exec.ExitError
 	if errors.As(runErr, &exitErr) || exitCode >= 0 {
-		return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
+		return result, nil
 	}
-	return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: -1}, fmt.Errorf("container exec %q: %w", containerName, runErr)
+	result.ExitCode = -1
+	return result, fmt.Errorf("container exec %q: %w", containerName, runErr)
 }
 
 // StartDetached launches a detached container with a unique name and returns that container name.
@@ -1180,7 +1256,9 @@ func normalizeSlashPath(raw string) string {
 // and qc harness/skills/tools/session-store trees are mounted at distinct container paths so the
 // two roles never share state.
 func nodeContainerRoleMounts(spec NodeContainerSpec) []BindMount {
-	return []BindMount{
+	// An unconfigured tool-ipc root must not become a mount: the bind happens through the
+	// sanitized-clone path that legitimately drops every empty source.
+	mounts := []BindMount{
 		{Source: spec.WorkHarnessDir, Target: "/.sofa/harness/" + NodeWorkRole, ReadOnly: true},
 		{Source: spec.QCHarnessDir, Target: "/.sofa/harness/" + NodeQCRole, ReadOnly: true},
 		{Source: spec.WorkSkillsDir, Target: "/.sofa/skills/" + NodeWorkRole, ReadOnly: true},
@@ -1189,7 +1267,17 @@ func nodeContainerRoleMounts(spec NodeContainerSpec) []BindMount {
 		{Source: spec.QCToolsDir, Target: "/.sofa/tools/" + NodeQCRole, ReadOnly: true},
 		{Source: spec.WorkSessionStoreDir, Target: "/.sofa/session-store/" + NodeWorkRole, ReadOnly: false},
 		{Source: spec.QCSessionStoreDir, Target: "/.sofa/session-store/" + NodeQCRole, ReadOnly: false},
+		{Source: spec.WorkToolIPCDir, Target: NodeWorkToolIPCDir, ReadOnly: false},
+		{Source: spec.QCToolIPCDir, Target: NodeQCToolIPCDir, ReadOnly: false},
 	}
+	out := mounts[:0]
+	for _, m := range mounts {
+		if strings.TrimSpace(m.Source) == "" {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 // NodeContainerLayout renders the SessionMountLayout of the single long-lived node container.

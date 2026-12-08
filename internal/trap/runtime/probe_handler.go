@@ -408,7 +408,10 @@ const (
 //
 //   - `output type mismatch:` — ctyjson.Unmarshal rejected the output against output_type;
 //   - `output constraint failed:` — the decoded output broke the declared constraint;
-//   - `invalid response:` / `invalid JSON stdout:` — the success response never parsed.
+//   - `invalid response:` / `invalid JSON stdout:` — the success response never parsed;
+//   - `invalid out-of-band result: ` — the out-of-band result file was malformed;
+//   - `stdout exceeds maximum captured size` — stdout grew past the capture cap without any
+//     out-of-band result, so the payload is truncated and must never be trusted.
 //
 // Execution and exit failures occupy the same position with `execution error:` /
 // `exited with code <n>:` and only append tool-authored stderr afterwards, so a tool can
@@ -418,6 +421,8 @@ var probeToolOutputViolationMarkers = []string{
 	"output constraint failed: ",
 	"invalid response: ",
 	"invalid JSON stdout: ",
+	"invalid out-of-band result: ",
+	"stdout exceeds maximum captured size",
 }
 
 // probeToolFailureIsOutputViolation reports whether a `action "tool"` handler failure is an

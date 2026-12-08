@@ -94,6 +94,8 @@ type QCSessionConfig struct {
 	Model       string
 	Sleep       func(ctx context.Context, d time.Duration) error
 	Jitter      func(d time.Duration) time.Duration
+	// Now supplies the clock used by the gate watchdog; nil falls back to time.Now.
+	Now func() time.Time
 	// SessionCloseTimeout bounds the deferred session Close at the end of the phase.
 	// Values <= 0 fall back to defaultSessionCloseTimeout.
 	SessionCloseTimeout time.Duration
@@ -312,9 +314,25 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 	if err != nil {
 		return QCResult{}, err
 	}
+	// Custom-tool stdio is produced before the session is open, so the attributed sink is published
+	// once emit exists, mirroring RunWorkPhase.
+	var (
+		qcEventMu   sync.Mutex
+		qcEventSink func(runtime.Event)
+	)
+	qcForwardEvent := func(ev runtime.Event) {
+		qcEventMu.Lock()
+		sink := qcEventSink
+		qcEventMu.Unlock()
+		if sink != nil {
+			sink(ev)
+		}
+	}
 	gates := NewGateController(GateControllerConfig{
-		Hooks: cfg.Hooks,
-		Quota: quota,
+		Hooks:   cfg.Hooks,
+		Quota:   quota,
+		Now:     cfg.Now,
+		OnEvent: qcForwardEvent,
 	})
 
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
@@ -352,6 +370,9 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 	activeSession = sess
 	sessionMu.Unlock()
 	emit := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model)
+	qcEventMu.Lock()
+	qcEventSink = emit
+	qcEventMu.Unlock()
 	defer closeSessionBounded(sess, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
 
 	maxProto := cfg.MaxProtocolAttempts
@@ -769,7 +790,10 @@ func buildCustomAndMCPTools(
 					msg := fmt.Sprintf("tool executor is not configured for tool %q", bindingCopy.EffectiveName())
 					return runtime.ToolOutput{ResultType: runtime.HostToolResultFailure, TextResultForLLM: msg, HandlerError: msg}, nil
 				}
-				return exec.Handler(bindingCopy)(ctx, call)
+				obsCtx := toolruntime.WithToolOutputObserver(ctx, call.ToolCallID, func(chunk toolruntime.ToolOutputChunk) {
+					gates.EmitToolOutput(chunk.CallID, chunk.ToolName, chunk.Text)
+				})
+				return exec.Handler(bindingCopy)(obsCtx, call)
 			})
 		}
 	}

@@ -1446,7 +1446,8 @@ func TestActionToolProbeRunnerUsesDefaultToolHandler(t *testing.T) {
 	calls := engine.snapshot()
 	require.Len(t, calls, 1)
 	require.NotEmpty(t, calls[0].workDir)
-	require.Equal(t, env, calls[0].env, "the probe env must be forwarded verbatim")
+	require.Equal(t, env, probeTestStripResultPath(t, calls[0].env),
+		"the probe env must be forwarded verbatim apart from the reserved out-of-band result path")
 	_, statErr := os.Stat(calls[0].workDir)
 	require.True(t, os.IsNotExist(statErr), "temp work dir must be removed after Invoke")
 }
@@ -2167,4 +2168,21 @@ func TestProbeHandlerClassifiesMalformedSuccessfulToolResponse(t *testing.T) {
 			require.NotContains(t, err.Error(), "invalid JSON stdout")
 		})
 	}
+}
+
+// probeTestStripResultPath returns the probe env minus the runtime-reserved out-of-band
+// result channel, asserting the channel is a well-formed per-call result file.
+func probeTestStripResultPath(t *testing.T, env map[string]string) map[string]string {
+	t.Helper()
+	path, ok := env[toolruntime.ToolResultPathEnv]
+	require.True(t, ok, "probe tool env must carry %s", toolruntime.ToolResultPathEnv)
+	require.Equal(t, "result.json", filepath.Base(path))
+	stripped := make(map[string]string, len(env))
+	for key, value := range env {
+		if key == toolruntime.ToolResultPathEnv {
+			continue
+		}
+		stripped[key] = value
+	}
+	return stripped
 }

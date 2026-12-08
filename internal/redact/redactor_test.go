@@ -1,11 +1,13 @@
 package redact_test
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"net/url"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/lonegunmanb/sofa/internal/redact"
 	"github.com/stretchr/testify/assert"
@@ -195,4 +197,109 @@ func TestScrubMultilineJSONEscapedLFUnchanged(t *testing.T) {
 	require.NotContains(t, escaped, `\r\n`)
 
 	assert.Equal(t, redact.Placeholder, r.Scrub(escaped))
+}
+
+func TestMaxPatternLenReportsLongestDerivedPattern(t *testing.T) {
+	t.Parallel()
+
+	r := redact.New([]string{"tok-abcdefgh"})
+	assert.GreaterOrEqual(t, r.MaxPatternLen(), len("tok-abcdefgh"))
+
+	var nilRedactor *redact.Redactor
+	assert.Equal(t, 0, nilRedactor.MaxPatternLen())
+	assert.Equal(t, 0, redact.New(nil).MaxPatternLen())
+}
+
+func TestMergeKeepsExistingPatternsAndIsImmutable(t *testing.T) {
+	t.Parallel()
+
+	base := redact.New([]string{"first-secret"})
+	merged := base.Merge([]string{"second-secret"})
+
+	require.NotNil(t, merged)
+	assert.Equal(t, "[redacted] [redacted]", merged.Scrub("first-secret second-secret"))
+	assert.Equal(t, "second-secret", base.Scrub("second-secret"))
+	assert.GreaterOrEqual(t, merged.MaxPatternLen(), len("second-secret"))
+
+	assert.Same(t, base, base.Merge(nil))
+	assert.NotNil(t, (*redact.Redactor)(nil).Merge([]string{"only-secret"}))
+	assert.Equal(t, "[redacted]", (*redact.Redactor)(nil).Merge([]string{"only-secret"}).Scrub("only-secret"))
+}
+
+func TestScrubStreamChunkHoldsBackPartialSecret(t *testing.T) {
+	t.Parallel()
+
+	// A long companion pattern widens the hold-back window beyond the real secret, which is the
+	// realistic shape: a stream of short writes must never flush the secret before it is whole.
+	secret := "sk-live-0123456789abcdef"
+	r := redact.New([]string{strings.Repeat("dummy-token-", 8), secret})
+	require.Greater(t, r.MaxPatternLen(), len(secret))
+
+	stream := "prefix ok\n" + secret + "\nsuffix ok\n"
+	var emitted strings.Builder
+	remaining := []byte{}
+	for i := 0; i < len(stream); i += 7 {
+		end := min(i+7, len(stream))
+		chunk := append(append([]byte{}, remaining...), stream[i:end]...)
+		out, rest := r.ScrubStreamChunk(chunk, 8192)
+		assert.NotContains(t, out, secret[:12])
+		emitted.WriteString(out)
+		remaining = rest
+	}
+	out, rest := r.ScrubStreamChunk(remaining, 0)
+	emitted.WriteString(out)
+	assert.Empty(t, rest)
+	assert.NotContains(t, emitted.String(), secret[:12])
+	assert.Contains(t, emitted.String(), "[redacted]")
+}
+
+func TestScrubStreamChunkSlowPathKeepsStraddlingPattern(t *testing.T) {
+	t.Parallel()
+
+	r := redact.New([]string{"abcdef"})
+	holdback := r.MaxPatternLen() - 1
+	require.GreaterOrEqual(t, holdback, 5)
+	// cut is len-holdback; the pattern starts before cut and ends after it.
+	raw := []byte(strings.Repeat("X", 3) + "abcdef" + strings.Repeat("X", holdback-4))
+	emitted, remaining := r.ScrubStreamChunk(raw, 8192)
+	assert.Equal(t, "XXX", emitted)
+	assert.True(t, strings.HasPrefix(string(remaining), "abcdef"))
+	assert.Equal(t, raw, append([]byte(emitted), remaining...))
+}
+
+func TestScrubStreamChunkKeepsUTF8Boundary(t *testing.T) {
+	t.Parallel()
+
+	r := redact.New([]string{"0123456789"})
+	holdback := r.MaxPatternLen() - 1
+	// len-holdback == 3, which lands inside the three-byte rune 中.
+	tail := max(holdback-2, 0)
+	raw := []byte("ab" + "中" + strings.Repeat("X", tail))
+	emitted, remaining := r.ScrubStreamChunk(raw, 8192)
+	assert.Equal(t, "ab", emitted)
+	assert.True(t, strings.HasPrefix(string(remaining), "中"))
+	assert.True(t, utf8.ValidString(emitted))
+	assert.True(t, utf8.Valid(remaining))
+}
+
+func TestScrubStreamChunkAdvancesOverBinaryNoise(t *testing.T) {
+	t.Parallel()
+
+	r := redact.New([]string{"0123456789"})
+	raw := bytes.Repeat([]byte{0x80}, 24576)
+	emitted, remaining := r.ScrubStreamChunk(raw, 8192)
+	require.GreaterOrEqual(t, len(emitted), 16384)
+	assert.Equal(t, len(raw), len(emitted)+len(remaining))
+
+	nextEmitted, nextRemaining := r.ScrubStreamChunk(remaining, 8192)
+	assert.Greater(t, len(nextEmitted)+len(nextRemaining), 0)
+}
+
+func TestScrubStreamChunkWithoutPatternsEmitsEverything(t *testing.T) {
+	t.Parallel()
+
+	raw := []byte("no secrets here")
+	emitted, remaining := redact.New(nil).ScrubStreamChunk(raw, 8192)
+	assert.Equal(t, string(raw), emitted)
+	assert.Empty(t, remaining)
 }

@@ -274,7 +274,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	principal := PrincipalFromContext(ctx)
 	capture := &sessionCapture{ResponseWriter: w}
+	if reqSessionID == "" {
+		// The transport may flush the initialize response before ServeHTTP returns, and a client
+		// that holds the new session id can issue a follow-up request immediately. Registering the
+		// id as the response headers leave the handler keeps the registry ahead of the client
+		// instead of racing it.
+		capture.onSession = func(id string) { h.registerSession(id, principal) }
+	}
 	h.httpHandler.ServeHTTP(capture, r.WithContext(ctx))
 
 	newID, status := capture.result()
@@ -289,7 +297,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if newID == "" {
 		return
 	}
-	h.registerSession(newID, PrincipalFromContext(ctx))
+	h.registerSession(newID, principal)
 }
 
 // trackRequest registers an in-flight request against a session. It reports false when the
@@ -351,20 +359,22 @@ func (h *Handler) dropSession(sessionID string) {
 	}
 }
 
-// sessionCapture records the status code and the session id the SDK wrote on the response.
+// sessionCapture records the status code and the session id the SDK wrote on the response. A freshly
+// minted id is reported through onSession before the bytes reach the transport, so a client that
+// reads the initialize response can never observe a session the registry does not track yet.
 type sessionCapture struct {
 	http.ResponseWriter
-	sessionID string
-	status    int
+	sessionID  string
+	status     int
+	onSession  func(string)
+	registered bool
 }
 
 func (c *sessionCapture) WriteHeader(status int) {
 	if c.status == 0 {
 		c.status = status
 	}
-	if id := c.Header().Get(sessionIDHeader); id != "" {
-		c.sessionID = id
-	}
+	c.logSessionID()
 	c.ResponseWriter.WriteHeader(status)
 }
 
@@ -377,10 +387,17 @@ func (c *sessionCapture) Write(p []byte) (int, error) {
 }
 
 func (c *sessionCapture) logSessionID() {
-	if c.sessionID == "" {
-		if id := c.Header().Get(sessionIDHeader); id != "" {
-			c.sessionID = id
-		}
+	if c.sessionID != "" {
+		return
+	}
+	id := c.Header().Get(sessionIDHeader)
+	if id == "" {
+		return
+	}
+	c.sessionID = id
+	if c.onSession != nil && !c.registered {
+		c.registered = true
+		c.onSession(id)
 	}
 }
 
