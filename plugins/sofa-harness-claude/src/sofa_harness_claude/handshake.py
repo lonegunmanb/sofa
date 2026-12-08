@@ -447,7 +447,7 @@ async def start_grpc_server(
                 f"failed to bind AutoMTLS TCP port in range {prepared.min_port}..{prepared.max_port}: {last_exc}"
             )
         net_type = "tcp"
-        bound_addr = f"0.0.0.0:{bound_port}"
+        bound_addr = f"127.0.0.1:{bound_port}"
 
     managed = ManagedGRPCServer(
         grpc_server=grpc_server,
