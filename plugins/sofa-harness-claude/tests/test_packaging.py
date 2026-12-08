@@ -84,3 +84,30 @@ def test_handshake_survives_the_ambient_env_scrub() -> None:
     finally:
         proc.kill()
         proc.wait(timeout=30)
+
+
+def test_install_site_packages_pins_bundled_python_version(tmp_path: Path, monkeypatch) -> None:
+    # The bundled standalone CPython is pinned to PYTHON_VERSION (3.12). If uv
+    # runs on a host with Python 3.13+, omitting --python-version resolves
+    # cpython-313 wheels (e.g. cygrpc.cpython-313-*.so) that fail to import at
+    # runtime under the bundled 3.12 interpreter.
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "build_linux_bundle.py"
+    spec = importlib.util.spec_from_file_location("build_linux_bundle", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(mod, "_uv", lambda: "uv")
+    monkeypatch.setattr(mod, "_run", lambda cmd, cwd=None: recorded.append(list(cmd)))
+
+    mod.install_site_packages(tmp_path / "full", "linux", "amd64", include_sdk=True)
+    mod.install_site_packages(tmp_path / "nosdk", "linux", "amd64", include_sdk=False)
+
+    assert len(recorded) == 2
+    for cmd in recorded:
+        assert "--python-version" in cmd, f"missing --python-version in {cmd}"
+        idx = cmd.index("--python-version")
+        assert cmd[idx + 1] == mod.PYTHON_VERSION, f"expected {mod.PYTHON_VERSION}, got {cmd}"
