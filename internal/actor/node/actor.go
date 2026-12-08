@@ -1048,7 +1048,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	}
 
 	if reason := strings.TrimSpace(req.Reason); reason != "" {
-		rec := appendInterjectionLocked(&state, "", "[Rework Required] "+reason, false, session.CallerSource{}, now)
+		rec := appendInterjectionLocked(&state, "", "[Rework Required] "+reason, session.InterjectionTargetWorker, false, session.CallerSource{}, now)
 		// A rework instruction is host-originated, so it is recorded on the timeline for replay but
 		// never counted as an unanswered human message. The entry carries the queue identity it
 		// mirrors, exactly like EnqueueInterjection, so the bootstrap consumes the FIFO record
@@ -1656,7 +1656,7 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 		a.appendDecisionResponseEntryLocked(&state, card, req.Source, now)
 
 		msg := formatDecisionInterjection(card)
-		appendInterjectionLocked(&state, decisionInterjectionID(card.CardID), msg, false, req.Source, now)
+		appendInterjectionLocked(&state, decisionInterjectionID(card.CardID), msg, session.InterjectionTargetWorker, false, req.Source, now)
 		confirmAwaitingInterjectionsLocked(&state, now)
 
 	default:
@@ -2241,29 +2241,112 @@ func (a *NodeActor) ListCheckpoints(ctx context.Context, _ *ListCheckpointsReq) 
 	return &ListCheckpointsResp{Records: out}, nil
 }
 
-// drainInterjectionsLocked empties the pending FIFO queue and stamps the audit log entries it
-// handed out. Callers must hold a.mu and must persist the returned state.
-func drainInterjectionsLocked(state *persistedNodeState, now time.Time) []session.HumanInterjection {
+// drainInterjectionsLocked drains the pending FIFO queue for one session role and stamps the audit
+// log entries it handed out. A `both` message stays queued until every target role has drained it, so
+// the Worker and QC never steal each other's delivery. Callers must hold a.mu and persist the state.
+func drainInterjectionsLocked(state *persistedNodeState, role string, now time.Time) []session.HumanInterjection {
 	if len(state.PendingInterjections) == 0 {
 		return nil
 	}
-	drained := slices.Clone(state.PendingInterjections)
-	state.PendingInterjections = nil
-	drainedIDs := make(map[string]struct{}, len(drained))
-	for _, item := range drained {
-		drainedIDs[item.ID] = struct{}{}
-	}
+	role = normalizeInterjectionRole(role)
+	records := make(map[string]*InterjectionRecord, len(state.InterjectionLog))
 	for i := range state.InterjectionLog {
-		if _, ok := drainedIDs[state.InterjectionLog[i].ID]; ok {
-			state.InterjectionLog[i].DrainedAt = &now
-			if state.InterjectionLog[i].WaitForConfirmation {
-				state.InterjectionLog[i].Status = InterjectionStatusAwaitingConfirmation
-			} else {
-				state.InterjectionLog[i].Status = InterjectionStatusDrained
+		records[state.InterjectionLog[i].ID] = &state.InterjectionLog[i]
+	}
+
+	remaining := make([]session.HumanInterjection, 0, len(state.PendingInterjections))
+	var drained []session.HumanInterjection
+	for _, item := range state.PendingInterjections {
+		rec := records[item.ID]
+		target := item.Target
+		if rec != nil && rec.Target != "" {
+			target = rec.Target
+		}
+		if !session.InterjectionTargetIncludesRole(target, role) {
+			remaining = append(remaining, item)
+			continue
+		}
+		item.Target = target
+		if rec != nil {
+			if slices.Contains(rec.DeliveredTo, role) {
+				// Defensive: a already-consumed item must never be re-delivered to the same role.
+				if !interjectionFullyDelivered(rec) {
+					remaining = append(remaining, item)
+				}
+				continue
 			}
+			rec.DeliveredTo = append(rec.DeliveredTo, role)
+			markInterjectionDeliveryLocked(rec, now)
+			drained = append(drained, item)
+			if !interjectionFullyDelivered(rec) {
+				remaining = append(remaining, item)
+			}
+			continue
+		}
+		// A record-less queue item predates delivery tracking: treat the drain as final.
+		drained = append(drained, item)
+	}
+	state.PendingInterjections = remaining
+	return drained
+}
+
+func normalizeInterjectionRole(role string) string {
+	normalized, err := session.NormalizeInterjectionTarget(role)
+	if err != nil {
+		return session.InterjectionTargetWorker
+	}
+	return normalized
+}
+
+// markInterjectionDeliveryLocked derives the record status from its per-role delivery ledger.
+func markInterjectionDeliveryLocked(rec *InterjectionRecord, now time.Time) {
+	if rec.DrainedAt == nil {
+		rec.DrainedAt = &now
+	}
+	switch {
+	case !interjectionFullyDelivered(rec):
+		rec.Status = InterjectionStatusPartiallyDrained
+	case rec.WaitForConfirmation:
+		rec.Status = InterjectionStatusAwaitingConfirmation
+	default:
+		rec.Status = InterjectionStatusDrained
+	}
+}
+
+// interjectionFullyDelivered reports whether every role the target reaches has drained the record.
+func interjectionFullyDelivered(rec *InterjectionRecord) bool {
+	for _, role := range session.InterjectionDeliveryRoles(rec.Target) {
+		if !slices.Contains(rec.DeliveredTo, role) {
+			return false
 		}
 	}
-	return drained
+	return true
+}
+
+// hasPendingInterjectionForRole reports whether an undrained item targets role.
+func hasPendingInterjectionForRole(state *persistedNodeState, role string) bool {
+	if len(state.PendingInterjections) == 0 {
+		return false
+	}
+	role = normalizeInterjectionRole(role)
+	records := make(map[string]InterjectionRecord, len(state.InterjectionLog))
+	for _, rec := range state.InterjectionLog {
+		records[rec.ID] = rec
+	}
+	for _, item := range state.PendingInterjections {
+		target := item.Target
+		if rec, ok := records[item.ID]; ok && rec.Target != "" {
+			target = rec.Target
+		}
+		if !session.InterjectionTargetIncludesRole(target, role) {
+			continue
+		}
+		if rec, ok := records[item.ID]; ok && slices.Contains(rec.DeliveredTo, role) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 // EnqueueInterjection appends a live human interjection to the FIFO queue and audit log, and picks
@@ -2280,6 +2363,11 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 	if msg == "" {
 		return nil, errors.New("node: interjection message is required")
 	}
+	target, err := session.NormalizeInterjectionTarget(req.Target)
+	if err != nil {
+		return nil, err
+	}
+	workerTargeted := session.InterjectionTargetIncludesRole(target, session.InterjectionTargetWorker)
 
 	a.mu.Lock()
 
@@ -2307,11 +2395,14 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 		}
 	}
 
-	rec := appendInterjectionLocked(&state, req.ID, msg, req.WaitForConfirmation, req.Source, now)
+	rec := appendInterjectionLocked(&state, req.ID, msg, target, req.WaitForConfirmation, req.Source, now)
 	// The human message belongs to the epoch the human wrote it in, so it is recorded before any
 	// epoch bump of the resume path below. The entry is tagged with the queue identity so a later
-	// bootstrap consumes the FIFO record instead of delivering the same message twice.
-	a.appendConversationEntryWithIdentityLocked(&state, session.ConversationKindHumanMessage, msg, rec.ID, true, now)
+	// bootstrap consumes the FIFO record instead of delivering the same message twice. A QC-only
+	// message is not a Worker board message, so it never arms the Worker reply gate.
+	if entry := a.appendConversationEntryWithIdentityLocked(&state, session.ConversationKindHumanMessage, msg, rec.ID, workerTargeted, now); entry != nil {
+		entry.Target = target
+	}
 
 	wake := false
 	var newEpoch uint64
@@ -2324,6 +2415,11 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 		newEpoch = a.prepareHumanWakeLocked(&state, now)
 		wake = true
 	case status == StatusWaitingHuman:
+		if !workerTargeted {
+			// QC guidance can never answer a human gate: keep the node parked and deliver the message
+			// on its next QC round instead of settling the card or opening a new epoch.
+			break
+		}
 		// The chat reply settles the pending (non-trap) card itself, so the card can never be
 		// answered twice: the human text becomes the recorded answer and the node resumes.
 		answerPendingCardsWithMessageLocked(&state, msg, now)
@@ -2336,6 +2432,7 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 
 	resp := &EnqueueInterjectionResp{
 		ID:                  rec.ID,
+		Target:              rec.Target,
 		WaitForConfirmation: rec.WaitForConfirmation,
 		Status:              rec.Status,
 		QueuedCount:         len(state.PendingInterjections),
@@ -2522,9 +2619,10 @@ func (a *NodeActor) BootstrapSessionContext(ctx context.Context, req *BootstrapS
 
 	checkpointsOut := cloneCheckpointRecords(state.Checkpoints)
 	sort.Slice(checkpointsOut, func(i, j int) bool { return checkpointsOut[i].Seq < checkpointsOut[j].Seq })
-	conversationOut := slices.Clone(state.Conversation)
+	role := normalizeInterjectionRole(req.Role)
+	conversationOut := session.FilterConversationForRole(slices.Clone(state.Conversation), role)
 	sort.Slice(conversationOut, func(i, j int) bool { return conversationOut[i].TimelineSeq < conversationOut[j].TimelineSeq })
-	pending := drainInterjectionsLocked(&state, a.clock())
+	pending := drainInterjectionsLocked(&state, role, a.clock())
 
 	resp := &BootstrapSessionContextResp{
 		OK:                    true,
@@ -2566,7 +2664,7 @@ func (a *NodeActor) DrainInterjections(ctx context.Context, req *DrainInterjecti
 		return &DrainInterjectionsResp{CurrentEpoch: state.CurrentEpoch}, nil
 	}
 
-	drained := drainInterjectionsLocked(&state, a.clock())
+	drained := drainInterjectionsLocked(&state, req.Role, a.clock())
 	if err := a.saveStateLocked(ctx, state); err != nil {
 		return nil, err
 	}
@@ -2576,8 +2674,8 @@ func (a *NodeActor) DrainInterjections(ctx context.Context, req *DrainInterjecti
 	}, nil
 }
 
-// HasPendingInterjections reports whether undrained interjections remain in the queue.
-func (a *NodeActor) HasPendingInterjections(ctx context.Context, _ *HasPendingInterjectionsReq) (*HasPendingInterjectionsResp, error) {
+// HasPendingInterjections reports whether undrained interjections remain for the requested role.
+func (a *NodeActor) HasPendingInterjections(ctx context.Context, req *HasPendingInterjectionsReq) (*HasPendingInterjectionsResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -2588,7 +2686,11 @@ func (a *NodeActor) HasPendingInterjections(ctx context.Context, _ *HasPendingIn
 	if err != nil {
 		return nil, err
 	}
-	return &HasPendingInterjectionsResp{HasPending: len(state.PendingInterjections) > 0}, nil
+	role := ""
+	if req != nil {
+		role = req.Role
+	}
+	return &HasPendingInterjectionsResp{HasPending: hasPendingInterjectionForRole(&state, role)}, nil
 }
 
 // SaveQCLedgerSnapshot persists the cross-round QC ledger snapshot under strict epoch fencing.
@@ -3899,20 +4001,23 @@ func archiveConversationLocked(state *persistedNodeState) {
 	}
 }
 
-func appendInterjectionLocked(state *persistedNodeState, explicitID, message string, waitForConfirmation bool, source session.CallerSource, now time.Time) InterjectionRecord {
+func appendInterjectionLocked(state *persistedNodeState, explicitID, message, target string, waitForConfirmation bool, source session.CallerSource, now time.Time) InterjectionRecord {
 	id := strings.TrimSpace(explicitID)
 	if id == "" {
 		id = uuid.NewString()
 	}
+	target = normalizeInterjectionRole(target)
 	state.PendingInterjections = append(state.PendingInterjections, session.HumanInterjection{
 		ID:                  id,
 		Message:             message,
+		Target:              target,
 		WaitForConfirmation: waitForConfirmation,
 		Source:              source.Normalize(),
 	})
 	rec := InterjectionRecord{
 		ID:                  id,
 		Message:             message,
+		Target:              target,
 		WaitForConfirmation: waitForConfirmation,
 		Status:              InterjectionStatusPending,
 		CreatedAt:           now,

@@ -2160,11 +2160,13 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		Profile:         qcProfile,
 		ReasoningEffort: qcEffort,
 		SystemPrompt: buildQCSystemPrompt(qcRuntimeContractInput{
-			SandboxRuntime:    qcSandbox.Runtime,
-			WorkingDir:        p.WorkspaceDir,
-			Artifacts:         req.Worker.Artifacts,
-			ContainerNesting:  qcSandbox.ContainerNesting,
-			BoardConversation: p.BoardConversation,
+			SandboxRuntime:   qcSandbox.Runtime,
+			WorkingDir:       p.WorkspaceDir,
+			Artifacts:        req.Worker.Artifacts,
+			ContainerNesting: qcSandbox.ContainerNesting,
+			// Worker-only guidance must never leak into the audit prompt, while a `qc`/`both`
+			// message is visible to the QC session on its next round.
+			BoardConversation: session.FilterConversationForRole(p.BoardConversation, session.InterjectionTargetQC),
 		}),
 		WorkingDirectory:      qcWorkingDir,
 		SessionStoreDirectory: qcSessionStoreDir,
@@ -2201,6 +2203,7 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		Model:                 qcModel,
 		Sleep:                 req.Sleep,
 		Jitter:                req.Jitter,
+		Hooks:                 qcControlHooks{cp: r.deps.ControlPlane},
 	})
 
 	closed = true
@@ -2244,6 +2247,23 @@ type workerControlHooks struct {
 
 func (h *workerControlHooks) DrainInterjections(ctx context.Context) ([]session.HumanInterjection, error) {
 	return h.cp.DrainInterjections(ctx)
+}
+
+// qcControlHooks delivers operator guidance addressed to the QC session. The embedded no-op hooks
+// keep the QC session read-only: it has no checkpoint persistence, no handoff validation and no
+// board reply, so only the interjection queue is coupled to the control plane.
+type qcControlHooks struct {
+	session.NoopControlHooks
+	cp NodeControlPlane
+}
+
+func (h qcControlHooks) DrainInterjections(ctx context.Context) ([]session.HumanInterjection, error) {
+	if h.cp == nil {
+		return nil, nil
+	}
+	// A `both` interjection is tracked per role, so the QC session receives it even when the Worker
+	// session already consumed it.
+	return h.cp.DrainInterjectionsForRole(ctx, session.InterjectionTargetQC)
 }
 
 func (h *workerControlHooks) OnCheckpointRequested(ctx context.Context, diary session.DiaryInput) error {

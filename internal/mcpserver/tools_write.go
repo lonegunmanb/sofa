@@ -372,6 +372,7 @@ type postBoardMessageIn struct {
 	RunID               string `json:"run_id" jsonschema:"run id"`
 	NodeAddr            string `json:"node_addr" jsonschema:"target node address"`
 	Message             string `json:"message" jsonschema:"message text for the node"`
+	Target              string `json:"target,omitempty" jsonschema:"consuming session role: worker (default), qc, or both"`
 	WaitForConfirmation bool   `json:"wait_for_confirmation,omitempty" jsonschema:"hold the message until the node confirms it"`
 }
 
@@ -388,10 +389,15 @@ func (h *Handler) postBoardMessageTool(ctx context.Context, request *mcp.CallToo
 	if message == "" {
 		return nil, BoardMessageResult{}, invalidParams("message is required")
 	}
+	target, err := session.NormalizeInterjectionTarget(in.Target)
+	if err != nil {
+		return nil, BoardMessageResult{}, invalidParams("%s", err.Error())
+	}
 	result, err := h.svc.MCPPostBoardMessage(ctx, BoardMessageQuery{
 		RunID:               runID,
 		NodeAddr:            nodeAddr,
 		Message:             message,
+		Target:              target,
 		WaitForConfirmation: in.WaitForConfirmation,
 		Caller:              callerIdentity(request),
 	})

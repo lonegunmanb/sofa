@@ -268,6 +268,7 @@ type InterjectionStatus string
 
 const (
 	InterjectionStatusPending              InterjectionStatus = "PENDING"
+	InterjectionStatusPartiallyDrained     InterjectionStatus = "PARTIALLY_DRAINED"
 	InterjectionStatusDrained              InterjectionStatus = "DRAINED"
 	InterjectionStatusAwaitingConfirmation InterjectionStatus = "AWAITING_CONFIRMATION"
 	InterjectionStatusConfirmed            InterjectionStatus = "CONFIRMED"
@@ -277,11 +278,15 @@ const (
 type InterjectionRecord struct {
 	ID                  string             `json:"id"`
 	Message             string             `json:"message"`
+	Target              string             `json:"target,omitempty"`
 	WaitForConfirmation bool               `json:"wait_for_confirmation"`
 	Status              InterjectionStatus `json:"status"`
-	CreatedAt           time.Time          `json:"created_at"`
-	DrainedAt           *time.Time         `json:"drained_at,omitempty"`
-	ConfirmedAt         *time.Time         `json:"confirmed_at,omitempty"`
+	// DeliveredTo is the independent consumption ledger: one entry per session role that drained the
+	// message. A `both` interjection stays queued until every target role appears here.
+	DeliveredTo []string   `json:"delivered_to,omitempty"`
+	CreatedAt   time.Time  `json:"created_at"`
+	DrainedAt   *time.Time `json:"drained_at,omitempty"`
+	ConfirmedAt *time.Time `json:"confirmed_at,omitempty"`
 }
 
 // ConfigResolver resolves scoped minimal Env/Secret keys via ConfigActor.
@@ -855,6 +860,9 @@ type BootstrapSessionContextReq struct {
 	RunID    string `json:"run_id,omitempty"`
 	NodeAddr string `json:"node_addr,omitempty"`
 	Epoch    uint64 `json:"epoch"`
+	// Role selects whose pending interjections and conversation this bootstrap returns. It defaults
+	// to worker, because only the Worker session bootstraps an epoch.
+	Role string `json:"role,omitempty"`
 }
 
 // BootstrapSessionContextResp carries the single-shot session bootstrap payload. The pending
@@ -876,6 +884,8 @@ type EnqueueInterjectionReq struct {
 	ID                  string `json:"id,omitempty"`
 	Message             string `json:"message"`
 	WaitForConfirmation bool   `json:"wait_for_confirmation,omitempty"`
+	// Target selects the consuming session role: worker (default), qc, or both.
+	Target string `json:"target,omitempty"`
 	// RunPaused marks the Run as manually paused, so the interjection is recorded for audit only and
 	// must never wake or dispatch the node.
 	RunPaused bool `json:"run_paused,omitempty"`
@@ -887,6 +897,7 @@ type EnqueueInterjectionReq struct {
 // EnqueueInterjectionResp returns the assigned interjection ID and queue status.
 type EnqueueInterjectionResp struct {
 	ID                  string             `json:"id"`
+	Target              string             `json:"target,omitempty"`
 	WaitForConfirmation bool               `json:"wait_for_confirmation"`
 	Status              InterjectionStatus `json:"status"`
 	QueuedCount         int                `json:"queued_count"`
@@ -898,9 +909,11 @@ type EnqueueInterjectionResp struct {
 	AutoResumed bool `json:"auto_resumed"`
 }
 
-// DrainInterjectionsReq atomically drains pending interjections, optionally fenced by Epoch.
+// DrainInterjectionsReq atomically drains pending interjections. Role selects the consuming session
+// role (worker, the default, or qc); Epoch optionally fences the drain.
 type DrainInterjectionsReq struct {
 	Epoch uint64 `json:"epoch,omitempty"`
+	Role  string `json:"role,omitempty"`
 }
 
 // DrainInterjectionsResp returns drained interjections or lossless StaleEpoch fencing.
@@ -910,8 +923,10 @@ type DrainInterjectionsResp struct {
 	CurrentEpoch uint64                      `json:"current_epoch,omitempty"`
 }
 
-// HasPendingInterjectionsReq checks whether undrained interjections remain in the FIFO queue.
-type HasPendingInterjectionsReq struct{}
+// HasPendingInterjectionsReq checks whether undrained interjections remain for a session role.
+type HasPendingInterjectionsReq struct {
+	Role string `json:"role,omitempty"`
+}
 
 // HasPendingInterjectionsResp reports queue non-emptiness.
 type HasPendingInterjectionsResp struct {

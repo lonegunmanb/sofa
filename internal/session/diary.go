@@ -2,8 +2,10 @@ package session
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -113,8 +115,89 @@ func SanitizeClientName(raw string) string {
 type HumanInterjection struct {
 	ID                  string       `json:"id"`
 	Message             string       `json:"message"`
+	Target              string       `json:"target,omitempty"`
 	WaitForConfirmation bool         `json:"wait_for_confirmation"`
 	Source              CallerSource `json:"source,omitempty"`
+}
+
+// Interjection target roles select which session of a node consumes an operator message. The Worker
+// session owns code changes and the QC session owns review, so an operator often needs to steer only
+// one of them.
+const (
+	InterjectionTargetWorker = "worker"
+	InterjectionTargetQC     = "qc"
+	InterjectionTargetBoth   = "both"
+)
+
+// ErrInvalidInterjectionTarget reports an unsupported interjection target role.
+var ErrInvalidInterjectionTarget = errors.New("invalid interjection target role")
+
+// NormalizeInterjectionTarget canonicalizes an interjection target role. An empty value means the
+// Worker session, because that is the historical (and least surprising) behaviour for operators.
+func NormalizeInterjectionTarget(raw string) (string, error) {
+	switch target := strings.ToLower(strings.TrimSpace(raw)); target {
+	case "":
+		return InterjectionTargetWorker, nil
+	case InterjectionTargetWorker, InterjectionTargetQC, InterjectionTargetBoth:
+		return target, nil
+	default:
+		return "", fmt.Errorf("%w: %q (want worker, qc, or both)", ErrInvalidInterjectionTarget, raw)
+	}
+}
+
+// InterjectionDeliveryRoles lists the session roles an interjection must reach before it can leave
+// the pending queue.
+func InterjectionDeliveryRoles(target string) []string {
+	normalized, err := NormalizeInterjectionTarget(target)
+	if err != nil {
+		normalized = InterjectionTargetWorker
+	}
+	if normalized == InterjectionTargetBoth {
+		return []string{InterjectionTargetWorker, InterjectionTargetQC}
+	}
+	return []string{normalized}
+}
+
+// InterjectionTargetIncludesRole reports whether target delivers to role.
+func InterjectionTargetIncludesRole(target, role string) bool {
+	normalizedTarget, err := NormalizeInterjectionTarget(target)
+	if err != nil {
+		normalizedTarget = InterjectionTargetWorker
+	}
+	normalizedRole, err := NormalizeInterjectionTarget(role)
+	if err != nil || normalizedRole == InterjectionTargetBoth {
+		// "both" is not a session: the concrete Worker session is the safe default.
+		normalizedRole = InterjectionTargetWorker
+	}
+	return normalizedTarget == InterjectionTargetBoth || normalizedTarget == normalizedRole
+}
+
+// InterjectionTargetsFullyDelivered reports whether delivered covers every role the target reaches.
+func InterjectionTargetsFullyDelivered(target string, delivered []string) bool {
+	for _, role := range InterjectionDeliveryRoles(target) {
+		if !slices.Contains(delivered, role) {
+			return false
+		}
+	}
+	return true
+}
+
+// FilterConversationForRole drops human messages that were addressed to another session role. The
+// roles consume the same timeline, so each session must only see the guidance meant for it.
+func FilterConversationForRole(entries []ConversationEntry, role string) []ConversationEntry {
+	if len(entries) == 0 {
+		return entries
+	}
+	filtered := make([]ConversationEntry, 0, len(entries))
+	for _, entry := range entries {
+		// An entry written before target routing existed has no target, and the default target has
+		// always been the Worker session, so it stays hidden from the review session.
+		if entry.Kind == ConversationKindHumanMessage && !InterjectionTargetIncludesRole(entry.Target, role) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }
 
 // FormatInterjectionForLLM returns the prompt body for one interjection. MCP-authored guidance is
@@ -544,6 +627,7 @@ type ConversationEntry struct {
 	CheckpointSeq       uint64           `json:"checkpoint_seq,omitempty"`
 	Kind                ConversationKind `json:"kind"`
 	Text                string           `json:"text,omitempty"`
+	Target              string           `json:"target,omitempty"`
 	WaitForConfirmation bool             `json:"wait_for_confirmation,omitempty"`
 	CardID              string           `json:"card_id,omitempty"`
 	DecisionKind        string           `json:"decision_kind,omitempty"`

@@ -158,6 +158,7 @@ type BoardMessageQuery struct {
 	RunID               string         `json:"run_id"`
 	NodeAddr            string         `json:"node_addr"`
 	Message             string         `json:"message"`
+	Target              string         `json:"target,omitempty"`
 	WaitForConfirmation bool           `json:"wait_for_confirmation,omitempty"`
 	Caller              CallerIdentity `json:"caller,omitempty"`
 }
@@ -165,6 +166,7 @@ type BoardMessageQuery struct {
 // BoardMessageResult reports the queued interjection.
 type BoardMessageResult struct {
 	ID          string `json:"id"`
+	Target      string `json:"target,omitempty"`
 	Status      string `json:"status,omitempty"`
 	Epoch       uint64 `json:"epoch,omitempty"`
 	AutoResumed bool   `json:"auto_resumed,omitempty"`

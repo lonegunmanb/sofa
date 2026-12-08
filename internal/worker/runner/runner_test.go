@@ -3070,7 +3070,7 @@ func runSeededQCNegotiationScenario(
 func TestWorkerRunnerBoardDecisionsReachNegotiationAndQCPromptsReadOnly(t *testing.T) {
 	const boardText = "always use UTC timestamps"
 	seedBoardDecision := func(cp *runner.LocalNodeControlPlane) {
-		_, postErr := cp.PostHumanBoardMessage(context.Background(), boardText)
+		_, postErr := cp.PostHumanBoardMessageWithTarget(context.Background(), boardText, session.InterjectionTargetBoth)
 		require.NoError(t, postErr)
 	}
 
@@ -3226,7 +3226,7 @@ func TestWorkerRunnerQCPromptIncludesBoardMessagesPostedAfterBootstrap(t *testin
 	workWithLatePost := func(_ string, _ runner.SessionLaunchRequest) harnessruntime.Opener {
 		return &scriptedOpener{onOpen: func(cfg harnessruntime.SessionConfig) (harnessruntime.Session, error) {
 			return &scriptedSession{id: "work-sess-1", cfg: cfg, onTurn: func(_ string, cfg harnessruntime.SessionConfig) (harnessruntime.TurnSummary, error) {
-				_, postErr := cp.PostHumanBoardMessage(context.Background(), lateInstruction)
+				_, postErr := cp.PostHumanBoardMessageWithTarget(context.Background(), lateInstruction, session.InterjectionTargetBoth)
 				require.NoError(t, postErr)
 				invokeToolMustOK(t, cfg, session.ToolSofaPostMessage, map[string]any{"message": "API kept compatible"})
 				invokeToolMustOK(t, cfg, session.ToolSofaCompleteWork, map[string]any{"summary": "work complete"})
@@ -3951,10 +3951,11 @@ func TestWorkerRunnerBootstrapDeliversUnmirroredPendingInterjectionOnce(t *testi
 func TestWorkerRunnerQCExhaustionRecoveryRestoresLedgerAndFreshQuota(t *testing.T) {
 	ctx := context.Background()
 	const (
-		runID        = "run-qc-exhaustion-recovery"
-		nodeAddr     = "worker.impl"
-		repoURL      = "https://github.com/acme/qc-recovery.git"
-		humanMessage = "The QC blocker is real: add the guard before asking again."
+		runID         = "run-qc-exhaustion-recovery"
+		nodeAddr      = "worker.impl"
+		repoURL       = "https://github.com/acme/qc-recovery.git"
+		humanMessage  = "The QC blocker is real: add the guard before asking again."
+		qcOnlyMessage = "Also confirm the guard is covered by a regression test."
 	)
 	newControlPlane := func(t *testing.T) *runner.LocalNodeControlPlane {
 		cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
@@ -4022,6 +4023,12 @@ func TestWorkerRunnerQCExhaustionRecoveryRestoresLedgerAndFreshQuota(t *testing.
 	posted, postErr := cp.PostHumanBoardMessage(ctx, humanMessage)
 	require.NoError(t, postErr)
 	assert.Equal(t, uint64(2), posted.CurrentEpoch)
+	// A `qc` message reaches the audit prompt without ever reaching the Worker prompt, and the
+	// worker-only board message above must never leak into the read-only QC session.
+	require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{
+		Message: qcOnlyMessage,
+		Target:  session.InterjectionTargetQC,
+	}))
 
 	// ---- Epoch 2: the restored ledger, the fresh quota and the board message all reach the agent. ----
 	var (
@@ -4075,8 +4082,10 @@ func TestWorkerRunnerQCExhaustionRecoveryRestoresLedgerAndFreshQuota(t *testing.
 	assert.Contains(t, workPrompts[0], humanMessage,
 		"the human board message that woke the node must reach the agent")
 	require.Len(t, qcSysPrompts, 1)
-	assert.Contains(t, qcSysPrompts[0], humanMessage,
-		"the same epoch's QC audit must see the human instruction")
+	assert.Contains(t, qcSysPrompts[0], qcOnlyMessage,
+		"a `both` interjection must reach the same epoch's QC audit")
+	assert.NotContains(t, qcSysPrompts[0], humanMessage,
+		"worker-only guidance must never leak into the read-only QC audit")
 
 	snapshot, snapErr := cp.LoadQCLedgerSnapshot(ctx)
 	require.NoError(t, snapErr)
@@ -4294,4 +4303,67 @@ func TestMergePendingInterjectionsPreservesCallerSource(t *testing.T) {
 		require.Len(t, entries, 1)
 		assert.Equal(t, "human#int=ij-mcp", entries[0].ID)
 	})
+}
+
+// A `both` interjection is consumed independently per role: draining it for the Worker must leave
+// the QC delivery obligation intact, and the ledger has to survive a control-plane restart so a
+// restarted QC round cannot re-receive (or lose) the same instruction.
+func TestLocalNodeControlPlaneInterjectionTargetsAreDeliveredPerRole(t *testing.T) {
+	ctx := context.Background()
+	statePath := filepath.Join(t.TempDir(), "cp-state.json")
+	newControlPlane := func() *runner.LocalNodeControlPlane {
+		cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+			InitialEpoch: 1,
+			Ledger:       git.NewLedger(git.SourceRef{URL: "https://github.com/acme/targets.git", Branch: "main"}),
+			OwnerNode:    "worker.impl",
+			StatePath:    statePath,
+		})
+		require.NoError(t, err)
+		return cp
+	}
+
+	cp := newControlPlane()
+	require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{
+		ID: "ij-both", Message: "hand this to both roles", Target: session.InterjectionTargetBoth,
+	}))
+	require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{
+		ID: "ij-worker", Message: "worker only", Target: session.InterjectionTargetWorker,
+	}))
+	require.NoError(t, cp.EnqueueInterjection(session.HumanInterjection{
+		ID: "ij-qc", Message: "qc only", Target: session.InterjectionTargetQC,
+	}))
+
+	workerItems, err := cp.DrainInterjectionsForRole(ctx, session.InterjectionTargetWorker)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ij-both", "ij-worker"}, drainedIDs(workerItems),
+		"the Worker receives the worker-only and the both interjection")
+
+	qcItems, err := cp.DrainInterjectionsForRole(ctx, session.InterjectionTargetQC)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"ij-both", "ij-qc"}, drainedIDs(qcItems),
+		"the Worker drain must not consume the QC half of a both interjection")
+
+	again, err := cp.DrainInterjectionsForRole(ctx, session.InterjectionTargetQC)
+	require.NoError(t, err)
+	assert.Empty(t, again, "a role is never handed the same interjection twice")
+
+	restarted := newControlPlane()
+	persisted, err := restarted.DrainInterjectionsForRole(ctx, session.InterjectionTargetQC)
+	require.NoError(t, err)
+	assert.Empty(t, persisted, "the delivery ledger must survive a restart")
+
+	_, err = cp.DrainInterjectionsForRole(ctx, "team")
+	require.ErrorIs(t, err, session.ErrInvalidInterjectionTarget)
+	require.ErrorIs(t,
+		cp.EnqueueInterjection(session.HumanInterjection{Message: "bad", Target: "team"}),
+		session.ErrInvalidInterjectionTarget,
+		"an unknown target role is rejected at the queue boundary")
+}
+
+func drainedIDs(items []session.HumanInterjection) []string {
+	ids := make([]string, 0, len(items))
+	for _, item := range items {
+		ids = append(ids, item.ID)
+	}
+	return ids
 }

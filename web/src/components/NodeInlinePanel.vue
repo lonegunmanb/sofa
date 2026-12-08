@@ -11,6 +11,7 @@ import {
 import type {
   ConversationEntry,
   DecisionCard,
+  InterjectTarget,
   LogEvent,
   NodeDetailResponse,
   PublishedArtifact,
@@ -118,6 +119,7 @@ const detailError = ref('')
 const logError = ref('')
 
 const draft = ref('')
+const interjectTarget = ref<InterjectTarget>('worker')
 const waitForConfirmation = ref(false)
 const sending = ref(false)
 const sendError = ref('')
@@ -577,6 +579,14 @@ function bubbleWaits(entry: ConversationEntry): boolean {
   return entry.kind === 'human_message' && Boolean(entry.wait_for_confirmation)
 }
 
+// Only a non-default delivery target is announced: a plain Worker interjection keeps the
+// pre-target board rendering.
+function bubbleTarget(entry: ConversationEntry): string {
+  if (entry.kind !== 'human_message') return ''
+  const target = (entry.target ?? '').trim().toLowerCase()
+  return target && target !== 'worker' ? target : ''
+}
+
 
 async function onRespond(cardId: string, payload: RespondDecisionPayload) {
   await respondDecision(cardId, payload)
@@ -592,7 +602,13 @@ async function submitInterject() {
   sending.value = true
   sendError.value = ''
   try {
-    await postBoardMessage(props.runId, props.nodeAddr, text, waitForConfirmation.value)
+    await postBoardMessage(
+      props.runId,
+      props.nodeAddr,
+      text,
+      waitForConfirmation.value,
+      interjectTarget.value
+    )
     draft.value = ''
     await loadDetail()
   } catch (err) {
@@ -933,6 +949,11 @@ async function copyWorkBranch() {
             <span class="bubble-meta mono">{{ bubbleMeta(row.entry) }}</span>
             <p>{{ bubbleText(row.entry) }}</p>
             <span v-if="bubbleWaits(row.entry)" class="badge">waits for confirmation</span>
+            <span
+              v-if="bubbleTarget(row.entry)"
+              class="badge target-badge"
+              :data-testid="`inline-target-badge-${bubbleTarget(row.entry)}`"
+            >{{ bubbleTarget(row.entry) }} only</span>
           </div>
         </template>
       </div>
@@ -981,6 +1002,11 @@ async function copyWorkBranch() {
               <span class="bubble-meta mono">{{ bubbleMeta(row.entry) }}</span>
               <p>{{ bubbleText(row.entry) }}</p>
               <span v-if="bubbleWaits(row.entry)" class="badge">waits for confirmation</span>
+              <span
+                v-if="bubbleTarget(row.entry)"
+                class="badge target-badge"
+                :data-testid="`inline-target-badge-${bubbleTarget(row.entry)}`"
+              >{{ bubbleTarget(row.entry) }} only</span>
             </div>
           </template>
         </div>
@@ -995,6 +1021,14 @@ async function copyWorkBranch() {
         placeholder="Interject on the node board…"
       />
       <div class="interject-actions">
+        <label class="field interject-target">
+          <span>Target</span>
+          <select v-model="interjectTarget" data-testid="inline-interject-target">
+            <option value="worker">Worker</option>
+            <option value="qc">QC</option>
+            <option value="both">Both</option>
+          </select>
+        </label>
         <label class="checkbox">
           <input
             v-model="waitForConfirmation"

@@ -1,5 +1,6 @@
 import type {
   BoardConversationResponse,
+  BoardMessagePayload,
   BoardMessageResponse,
   ConfigScope,
   DecisionCard,
@@ -275,13 +276,24 @@ export async function postBoardMessage(
   runId: string,
   nodeAddr: string,
   message: string,
-  waitForConfirmation = false
+  waitForConfirmation = false,
+  target: string = 'worker'
 ): Promise<BoardMessageResponse> {
+  const payload: BoardMessagePayload = {
+    message,
+    wait_for_confirmation: waitForConfirmation
+  }
+  // `worker` is the server-side default, so a plain Worker interjection keeps the pre-target wire
+  // body and only an explicit QC / both delivery names its role.
+  const normalizedTarget = (target || 'worker').trim().toLowerCase()
+  if (normalizedTarget && normalizedTarget !== 'worker') {
+    payload.target = normalizedTarget
+  }
   return apiJSON<BoardMessageResponse>(
     `/api/v1/runs/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeAddr)}/messages`,
     {
       method: 'POST',
-      body: JSON.stringify({ message, wait_for_confirmation: waitForConfirmation })
+      body: JSON.stringify(payload)
     }
   )
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/spf13/cobra"
 )
 
@@ -313,6 +314,7 @@ func newInterjectCommand(opts Options) *cobra.Command {
 		cf      clientFlags
 		message string
 		wait    bool
+		target  string
 	)
 	cmd := &cobra.Command{
 		Use:     "interject <run_id> <node_id>",
@@ -322,6 +324,11 @@ func newInterjectCommand(opts Options) *cobra.Command {
 		RunE: func(command *cobra.Command, args []string) error {
 			if strings.TrimSpace(message) == "" {
 				return &usageError{err: errors.New("-m / --message is required")}
+			}
+			// An unknown role is a usage error, so it exits 2 before any request is sent.
+			normalizedTarget, err := session.NormalizeInterjectionTarget(target)
+			if err != nil {
+				return &usageError{err: err}
 			}
 			client, err := newAPIClient(cf, opts)
 			if err != nil {
@@ -343,6 +350,7 @@ func newInterjectCommand(opts Options) *cobra.Command {
 				fmt.Sprintf("/api/v1/runs/%s/nodes/%s/diary-messages", url.PathEscape(args[0]), url.PathEscape(args[1])),
 				node.EnqueueInterjectionReq{
 					Message:             message,
+					Target:              normalizedTarget,
 					WaitForConfirmation: wait,
 				},
 				&resp,
@@ -381,6 +389,12 @@ func newInterjectCommand(opts Options) *cobra.Command {
 	bindClientFlags(cmd, &cf)
 	cmd.Flags().StringVarP(&message, "message", "m", "", "interjection message")
 	cmd.Flags().BoolVar(&wait, "wait", false, "wait for human confirmation after agent responds")
+	cmd.Flags().StringVar(
+		&target,
+		"target",
+		"",
+		"consuming session role: worker (default), qc, or both",
+	)
 	return cmd
 }
 

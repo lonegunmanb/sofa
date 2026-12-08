@@ -11,11 +11,13 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/hashicorp/go-hclog"
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
@@ -70,6 +72,9 @@ type NodeOutcome struct {
 type NodeControlPlane interface {
 	checkpoint.NodeStateStore
 	DrainInterjections(ctx context.Context) ([]session.HumanInterjection, error)
+	// DrainInterjectionsForRole drains only the messages addressed to one session role (worker or
+	// qc). A `both` message is delivered to each role independently.
+	DrainInterjectionsForRole(ctx context.Context, role string) ([]session.HumanInterjection, error)
 	HasPendingInterjections(ctx context.Context) (bool, error)
 	SaveQCLedgerSnapshot(ctx context.Context, epoch uint64, snapshot []byte) error
 	LoadQCLedgerSnapshot(ctx context.Context) ([]byte, error)
@@ -465,6 +470,9 @@ type persistedControlPlaneState struct {
 	Conversation           []session.ConversationEntry          `json:"conversation,omitempty"`
 	NextTimelineSeq        uint64                               `json:"next_timeline_seq,omitempty"`
 	PendingUnrepliedCount  int                                  `json:"pending_unreplied_count,omitempty"`
+	// InterjectionDelivered is the per-role consumption ledger that keeps a `both` interjection
+	// deliverable to the QC session after the Worker session already consumed it.
+	InterjectionDelivered map[string][]string `json:"interjection_delivered,omitempty"`
 	// CheckpointTimelineSeqs maps a checkpoint Seq to the TimelineSeq it occupies, so standalone
 	// recovery interleaves checkpoints with board messages exactly like the Dapr actor.
 	CheckpointTimelineSeqs map[uint64]uint64 `json:"checkpoint_timeline_seqs,omitempty"`
@@ -485,6 +493,7 @@ type LocalNodeControlPlane struct {
 	conversation           []session.ConversationEntry
 	nextTimelineSeq        uint64
 	pendingUnrepliedCount  int
+	interjectionDelivered  map[string][]string
 	checkpointTimelineSeqs map[uint64]uint64
 }
 
@@ -515,6 +524,7 @@ func NewLocalNodeControlPlane(opts LocalNodeControlPlaneOptions) (*LocalNodeCont
 		ownerNode:              strings.TrimSpace(opts.OwnerNode),
 		statePath:              strings.TrimSpace(opts.StatePath),
 		registeredWorkBranches: make(map[string]registeredWorkBranchEntry),
+		interjectionDelivered:  make(map[string][]string),
 	}
 
 	if cp.statePath != "" {
@@ -537,6 +547,9 @@ func NewLocalNodeControlPlane(opts LocalNodeControlPlaneOptions) (*LocalNodeCont
 			cp.conversation = append([]session.ConversationEntry(nil), loaded.Conversation...)
 			cp.nextTimelineSeq = loaded.NextTimelineSeq
 			cp.pendingUnrepliedCount = loaded.PendingUnrepliedCount
+			if loaded.InterjectionDelivered != nil {
+				cp.interjectionDelivered = loaded.InterjectionDelivered
+			}
 			if loaded.CheckpointTimelineSeqs != nil {
 				cp.checkpointTimelineSeqs = loaded.CheckpointTimelineSeqs
 			}
@@ -551,39 +564,101 @@ func NewLocalNodeControlPlane(opts LocalNodeControlPlaneOptions) (*LocalNodeCont
 	return cp, nil
 }
 
-// EnqueueInterjection queues a human interjection for the active Work session.
+// EnqueueInterjection queues a human interjection for the sessions selected by its Target.
 func (c *LocalNodeControlPlane) EnqueueInterjection(item session.HumanInterjection) error {
+	target, err := session.NormalizeInterjectionTarget(item.Target)
+	if err != nil {
+		return err
+	}
+	item.Target = target
+	if strings.TrimSpace(item.ID) == "" {
+		item.ID = uuid.NewString()
+	}
+	workerTargeted := session.InterjectionTargetIncludesRole(target, session.InterjectionTargetWorker)
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	snap := c.snapshotLocked()
 	next := append(append([]session.HumanInterjection(nil), c.interjections...), item)
 	c.interjections = next
+	// A re-queued identity is a fresh delivery obligation, so a stale ledger entry must not make the
+	// new record look already consumed.
+	delete(c.interjectionDelivered, item.ID)
 	// Mirror the message onto the same timeline the Dapr actor keeps, so a message queued on the
 	// local path is visible to the prompt composition and counts against the unreplied hard gate.
-	// The entry carries the interjection identity so a later bootstrap consumes this record instead
-	// of delivering the same words a second time.
-	c.appendTimelineEntryWithIdentityLocked(session.ConversationKindHumanMessage, item.Message, item.ID)
+	// The entry carries the interjection identity and target so a later bootstrap consumes this
+	// record instead of delivering the same words a second time, and so a QC-only message is never
+	// shown to the Worker.
+	c.appendTimelineEntryWithTargetLocked(session.ConversationKindHumanMessage, item.Message, item.ID, target, workerTargeted)
 	return c.commitLocked(snap, "queued interjection")
 }
 
-// DrainInterjections atomically drains and returns queued human interjections.
+// DrainInterjections atomically drains and returns queued human interjections for the Worker session.
 func (c *LocalNodeControlPlane) DrainInterjections(ctx context.Context) ([]session.HumanInterjection, error) {
+	return c.DrainInterjectionsForRole(ctx, session.InterjectionTargetWorker)
+}
+
+// DrainInterjectionsForRole drains only the messages addressed to one session role. Delivery is
+// tracked per role, so a `both` message stays queued until the other role drains it too.
+func (c *LocalNodeControlPlane) DrainInterjectionsForRole(ctx context.Context, role string) ([]session.HumanInterjection, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	normalizedRole, roleErr := normalizeLocalInterjectionRole(role)
+	if roleErr != nil {
+		return nil, roleErr
+	}
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if len(c.interjections) == 0 {
 		return nil, nil
 	}
-	drained := append([]session.HumanInterjection(nil), c.interjections...)
-	c.interjections = nil
+	snap := c.snapshotLocked()
+	remaining := make([]session.HumanInterjection, 0, len(c.interjections))
+	drained := make([]session.HumanInterjection, 0, len(c.interjections))
+	for _, item := range c.interjections {
+		if !session.InterjectionTargetIncludesRole(item.Target, normalizedRole) {
+			remaining = append(remaining, item)
+			continue
+		}
+		if slices.Contains(c.interjectionDelivered[item.ID], normalizedRole) {
+			// Already handed to this role: never deliver the same words twice.
+			if !session.InterjectionTargetsFullyDelivered(item.Target, c.interjectionDelivered[item.ID]) {
+				remaining = append(remaining, item)
+			}
+			continue
+		}
+		c.interjectionDelivered[item.ID] = append(c.interjectionDelivered[item.ID], normalizedRole)
+		drained = append(drained, item)
+		if !session.InterjectionTargetsFullyDelivered(item.Target, c.interjectionDelivered[item.ID]) {
+			remaining = append(remaining, item)
+		}
+	}
+	if len(drained) == 0 {
+		return nil, nil
+	}
+	c.interjections = remaining
 	if err := c.persistLocked(); err != nil {
-		// Nothing was handed to the caller, so the queue has to survive the failed write.
-		c.interjections = drained
+		// Nothing was handed to the caller, so the queue and the ledger must survive the failed write.
+		c.restoreLocked(snap)
 		return nil, err
 	}
 	return drained, nil
+}
+
+// normalizeLocalInterjectionRole maps any session role spelling onto worker or qc. "both" is not a
+// session, so it falls back to the Worker; an unknown role is rejected instead of being silently
+// delivered to the Worker, which would hand QC-only instructions to the wrong session.
+func normalizeLocalInterjectionRole(role string) (string, error) {
+	normalized, err := session.NormalizeInterjectionTarget(role)
+	if err != nil {
+		return "", err
+	}
+	if normalized == session.InterjectionTargetBoth {
+		return session.InterjectionTargetWorker, nil
+	}
+	return normalized, nil
 }
 
 // controlPlaneStateSnapshot captures every field a standalone board write mutates. A write that
@@ -598,6 +673,7 @@ type controlPlaneStateSnapshot struct {
 	pendingUnrepliedCount  int
 	qcLedgerSnapshot       []byte
 	registeredWorkBranches map[string]registeredWorkBranchEntry
+	interjectionDelivered  map[string][]string
 }
 
 // snapshotLocked deep-copies the mutable state so in-place appends cannot corrupt the snapshot.
@@ -607,6 +683,10 @@ func (c *LocalNodeControlPlane) snapshotLocked() controlPlaneStateSnapshot {
 	for k, v := range c.registeredWorkBranches {
 		branches[k] = v
 	}
+	delivered := make(map[string][]string, len(c.interjectionDelivered))
+	for k, v := range c.interjectionDelivered {
+		delivered[k] = append([]string(nil), v...)
+	}
 	return controlPlaneStateSnapshot{
 		interjections:          append([]session.HumanInterjection(nil), c.interjections...),
 		conversation:           append([]session.ConversationEntry(nil), c.conversation...),
@@ -614,6 +694,7 @@ func (c *LocalNodeControlPlane) snapshotLocked() controlPlaneStateSnapshot {
 		pendingUnrepliedCount:  c.pendingUnrepliedCount,
 		qcLedgerSnapshot:       append([]byte(nil), c.qcLedgerSnapshot...),
 		registeredWorkBranches: branches,
+		interjectionDelivered:  delivered,
 	}
 }
 
@@ -625,6 +706,7 @@ func (c *LocalNodeControlPlane) restoreLocked(snap controlPlaneStateSnapshot) {
 	c.pendingUnrepliedCount = snap.pendingUnrepliedCount
 	c.qcLedgerSnapshot = snap.qcLedgerSnapshot
 	c.registeredWorkBranches = snap.registeredWorkBranches
+	c.interjectionDelivered = snap.interjectionDelivered
 }
 
 // commitLocked persists the staged state and rolls the entire mutation back when the write fails, so
@@ -647,14 +729,24 @@ func (c *LocalNodeControlPlane) AdvanceEpoch(nextEpoch uint64) error {
 	return c.LocalNodeStateStore.AdvanceEpoch(nextEpoch)
 }
 
-// HasPendingInterjections reports whether one or more operator interjections are queued.
+// HasPendingInterjections reports whether one or more operator interjections are still queued for
+// the Worker session.
 func (c *LocalNodeControlPlane) HasPendingInterjections(ctx context.Context) (bool, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return false, ctx.Err()
 	}
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return len(c.interjections) > 0, nil
+	for _, item := range c.interjections {
+		if !session.InterjectionTargetIncludesRole(item.Target, session.InterjectionTargetWorker) {
+			continue
+		}
+		if slices.Contains(c.interjectionDelivered[item.ID], session.InterjectionTargetWorker) {
+			continue
+		}
+		return true, nil
+	}
+	return false, nil
 }
 
 // SaveQCLedgerSnapshot persists the cross-round QC ledger snapshot under strict epoch fencing.
@@ -777,9 +869,22 @@ func (c *LocalNodeControlPlane) BootstrapSessionContext(ctx context.Context, epo
 		return SessionBootstrap{}, fmt.Errorf("%w: bootstrap for epoch %d, node is at %d",
 			checkpoint.ErrStaleEpoch, epoch, fresh)
 	}
-	conversationOut := append([]session.ConversationEntry(nil), c.conversation...)
-	pending := append([]session.HumanInterjection(nil), c.interjections...)
-	c.interjections = nil
+	conversationOut := session.FilterConversationForRole(append([]session.ConversationEntry(nil), c.conversation...), session.InterjectionTargetWorker)
+	pending := make([]session.HumanInterjection, 0, len(c.interjections))
+	remaining := make([]session.HumanInterjection, 0, len(c.interjections))
+	for _, item := range c.interjections {
+		if !session.InterjectionTargetIncludesRole(item.Target, session.InterjectionTargetWorker) ||
+			slices.Contains(c.interjectionDelivered[item.ID], session.InterjectionTargetWorker) {
+			remaining = append(remaining, item)
+			continue
+		}
+		c.interjectionDelivered[item.ID] = append(c.interjectionDelivered[item.ID], session.InterjectionTargetWorker)
+		pending = append(pending, item)
+		if !session.InterjectionTargetsFullyDelivered(item.Target, c.interjectionDelivered[item.ID]) {
+			remaining = append(remaining, item)
+		}
+	}
+	c.interjections = remaining
 	count := c.pendingUnrepliedCount
 	nextSeq := c.nextTimelineSeq
 	if err := c.persistLocked(); err != nil {
@@ -832,6 +937,12 @@ func (c *LocalNodeControlPlane) ListConversation(ctx context.Context, afterSeq u
 // PostBoardMessage (which records the agent reply) and is what raises the unreplied counter that
 // the hard gate reads after a bootstrap.
 func (c *LocalNodeControlPlane) PostHumanBoardMessage(ctx context.Context, text string) (BoardPostResult, error) {
+	return c.PostHumanBoardMessageWithTarget(ctx, text, session.InterjectionTargetWorker)
+}
+
+// PostHumanBoardMessageWithTarget is PostHumanBoardMessage for a message that may be addressed to the
+// QC role (or to both roles) instead of the Worker alone.
+func (c *LocalNodeControlPlane) PostHumanBoardMessageWithTarget(ctx context.Context, text, target string) (BoardPostResult, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return BoardPostResult{}, ctx.Err()
 	}
@@ -839,11 +950,21 @@ func (c *LocalNodeControlPlane) PostHumanBoardMessage(ctx context.Context, text 
 	if trimmed == "" {
 		return BoardPostResult{}, errors.New("board message text is required")
 	}
+	normalizedTarget, targetErr := session.NormalizeInterjectionTarget(target)
+	if targetErr != nil {
+		return BoardPostResult{}, targetErr
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	snap := c.snapshotLocked()
-	seq := c.appendTimelineEntryLocked(session.ConversationKindHumanMessage, trimmed)
+	seq := c.appendTimelineEntryWithTargetLocked(
+		session.ConversationKindHumanMessage,
+		trimmed,
+		"",
+		normalizedTarget,
+		session.InterjectionTargetIncludesRole(normalizedTarget, session.InterjectionTargetWorker),
+	)
 	if err := c.commitLocked(snap, "human board message"); err != nil {
 		return BoardPostResult{}, err
 	}
@@ -979,6 +1100,13 @@ func (c *LocalNodeControlPlane) appendTimelineEntryLocked(kind session.Conversat
 // appendTimelineEntryWithIdentityLocked is appendTimelineEntryLocked for an entry that mirrors a
 // queued human input, tagged with the identity of the FIFO record it stands for.
 func (c *LocalNodeControlPlane) appendTimelineEntryWithIdentityLocked(kind session.ConversationKind, text, identity string) uint64 {
+	return c.appendTimelineEntryWithTargetLocked(kind, text, identity, "", kind == session.ConversationKindHumanMessage)
+}
+
+// appendTimelineEntryWithTargetLocked appends a timeline entry carrying its interjection target and
+// whether it may arm the unreplied-human gate. A QC-only message is not a Worker board message, so it
+// must never arm that gate.
+func (c *LocalNodeControlPlane) appendTimelineEntryWithTargetLocked(kind session.ConversationKind, text, identity, target string, countsUnreplied bool) uint64 {
 	seq := c.allocateTimelineSeqLocked()
 	trimmed := strings.TrimSpace(text)
 	c.conversation = append(c.conversation, session.ConversationEntry{
@@ -987,9 +1115,10 @@ func (c *LocalNodeControlPlane) appendTimelineEntryWithIdentityLocked(kind sessi
 		Epoch:       c.CurrentEpoch(),
 		Kind:        kind,
 		Text:        trimmed,
+		Target:      target,
 		CreatedAt:   time.Now().UTC(),
 	})
-	if kind == session.ConversationKindHumanMessage {
+	if kind == session.ConversationKindHumanMessage && countsUnreplied {
 		c.pendingUnrepliedCount++
 	}
 	return seq
@@ -1008,6 +1137,7 @@ func (c *LocalNodeControlPlane) persistLocked() error {
 		Conversation:           c.conversation,
 		NextTimelineSeq:        c.nextTimelineSeq,
 		PendingUnrepliedCount:  c.pendingUnrepliedCount,
+		InterjectionDelivered:  c.interjectionDelivered,
 		CheckpointTimelineSeqs: c.checkpointTimelineSeqs,
 	}, "", "  ")
 	if err != nil {

@@ -344,6 +344,8 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 		Quota:   quota,
 		Now:     cfg.Now,
 		OnEvent: qcForwardEvent,
+		// QC guidance is review input only: the review session owns no board reply and cannot pause.
+		SuppressHumanBoardGate: true,
 	})
 
 	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
@@ -600,7 +602,7 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 				return PhaseOutcome{}, fmt.Errorf("drain pre-turn interjections: %w", err)
 			}
 			if len(drained) > 0 {
-				nextPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman())
+				nextPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.IsQC)
 			}
 			scheduledSent = true
 		}
@@ -873,8 +875,9 @@ func collectAgentEscalatedFallbacks(fallbacks []workerspec.FallbackConfig) []str
 
 // mergePreTurnInterjections appends every drained board message to the scheduled prompt and
 // adds the confirmation instruction when the human is still waiting for an answer. MCP-authored
-// messages are fenced and switch the section header to the neutral board wording.
-func mergePreTurnInterjections(initialPrompt string, items []HumanInterjection, waitForConfirmation bool) string {
+// messages are fenced and switch the section header to the neutral board wording. A QC session never
+// posts to the board and never parks for a human, so its guidance is worded as review input only.
+func mergePreTurnInterjections(initialPrompt string, items []HumanInterjection, waitForConfirmation, qc bool) string {
 	header := "## Latest Human Board Messages"
 	for _, item := range items {
 		if item.Source.EffectiveKind() == CallerKindMCP {
@@ -893,12 +896,14 @@ func mergePreTurnInterjections(initialPrompt string, items []HumanInterjection, 
 			fmt.Fprintf(&b, "(%s) ", item.ID)
 		}
 		b.WriteString(FormatInterjectionForLLM(item))
-		if item.WaitForConfirmation {
+		if item.WaitForConfirmation && !qc {
 			b.WriteString(" [WAIT_FOR_CONFIRMATION: answer the human and call sofa_pause_for_human]")
 		}
 		b.WriteString("\n")
 	}
-	if waitForConfirmation {
+	if qc {
+		b.WriteString("\nThe messages above are scoped to this review session: factor them into the audit. The QC session cannot post to the node board or pause for a human.")
+	} else if waitForConfirmation {
 		b.WriteString("\nConfirmation is required: answer the human using read-only inspection only and then call sofa_pause_for_human. Do not modify files or complete work yet.")
 	} else {
 		b.WriteString("\nRespond to each message with sofa_post_message before completing work.")

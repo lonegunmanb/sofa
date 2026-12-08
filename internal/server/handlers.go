@@ -1674,6 +1674,8 @@ func decodeBoardMessageError(w http.ResponseWriter, err error) {
 	switch {
 	case matchesSentinel(err, msg, run.ErrRunNotFound), matchesSentinel(err, msg, run.ErrNodeNotFound):
 		writeJSONError(w, http.StatusNotFound, err.Error())
+	case matchesSentinel(err, msg, session.ErrInvalidInterjectionTarget):
+		writeJSONError(w, http.StatusBadRequest, err.Error())
 	case matchesSentinel(err, msg, node.ErrInvalidState),
 		matchesSentinel(err, msg, node.ErrInvalidDecision),
 		matchesSentinel(err, msg, node.ErrInvalidInput),
@@ -1736,6 +1738,12 @@ func (s *Server) handlePostBoardMessage(w http.ResponseWriter, r *http.Request) 
 		writeJSONError(w, http.StatusBadRequest, "message is required")
 		return
 	}
+	target, err := session.NormalizeInterjectionTarget(req.Target)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	req.Target = target
 
 	// Verify run & node exist before enqueueing on NodeActor.
 	runState, err := s.getRunStateWithRetryOnMiss(r.Context(), runID, func(st *run.GetRunStateResp) bool {

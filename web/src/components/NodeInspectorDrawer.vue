@@ -12,6 +12,7 @@ import type {
   AfterStepView,
   ConversationEntry,
   DecisionCard,
+  InterjectTarget,
   LogEvent,
   LogUsage,
   NodeDetailResponse,
@@ -128,6 +129,7 @@ const conversation = ref<ConversationEntry[]>([])
 const showArchivedConversation = ref(false)
 const clearConversationOnRerun = ref(false)
 const interjectMessage = ref('')
+const interjectTarget = ref<InterjectTarget>('worker')
 const waitForConfirmation = ref(false)
 const rerunReason = ref('')
 const previewArtifact = ref<PublishedArtifact | null>(null)
@@ -382,6 +384,13 @@ const boardPostDisabledReason = computed(() => {
 
 const canPostBoardMessage = computed(() => !boardPostDisabledReason.value)
 
+// A Worker-only (default) interjection keeps the pre-target rendering, so only a QC / both
+// delivery is called out on the board.
+function interjectBadge(target?: string): string {
+  const normalized = (target ?? '').trim().toLowerCase()
+  return normalized && normalized !== 'worker' ? `${normalized} only` : ''
+}
+
 async function loadInspector() {
   if (!props.runId || !props.nodeAddr) return
   const selectionAt = selectionGeneration
@@ -616,8 +625,9 @@ async function handleSendBoardMessage() {
   errorMessage.value = ''
   const epochBefore = currentDetail.value?.current_epoch ?? 0
   const wait = waitForConfirmation.value
+  const target = interjectTarget.value
   try {
-    const resp = await postBoardMessage(props.runId, props.nodeAddr, msg, wait)
+    const resp = await postBoardMessage(props.runId, props.nodeAddr, msg, wait, target)
     interjectMessage.value = ''
     await loadInspector()
     const epochAfter = currentDetail.value?.current_epoch ?? epochBefore
@@ -625,6 +635,7 @@ async function handleSendBoardMessage() {
     const status = currentDetail.value?.status ?? resp.status ?? ''
     actionStatus.value = [
       `Board message queued (${resp.id || 'queued'})`,
+      target !== 'worker' ? `target=${target}` : '',
       status ? `status=${status}` : '',
       epochAfter ? `epoch=${epochAfter}` : '',
       autoResumed ? 'auto_resumed=true' : '',
@@ -876,6 +887,9 @@ async function handleSendBoardMessage() {
             >
               <span class="badge board-tag-human">[Human]</span>
               <span>{{ item.text }}</span>
+              <span v-if="interjectBadge(item.target)" class="badge board-tag-target">{{
+                interjectBadge(item.target)
+              }}</span>
               <span v-if="item.wait_for_confirmation" class="badge">wait_for_confirmation</span>
               <span class="muted mono">e{{ item.epoch }}</span>
             </div>
@@ -905,6 +919,14 @@ async function handleSendBoardMessage() {
             @keydown.meta.enter.prevent="handleSendBoardMessage"
           />
           <div class="row" style="justify-content: space-between">
+            <label class="row">
+              <span>Target</span>
+              <select v-model="interjectTarget" data-testid="interject-target">
+                <option value="worker">Worker</option>
+                <option value="qc">QC</option>
+                <option value="both">Both</option>
+              </select>
+            </label>
             <label class="row">
               <input
                 v-model="waitForConfirmation"

@@ -85,6 +85,9 @@ type GateControllerConfig struct {
 	// BoardHooks persists Agent board replies. When nil the controller falls back to a ControlHooks
 	// implementation of BoardMessageHooks, then to NoopControlHooks.
 	BoardHooks BoardMessageHooks
+	// SuppressHumanBoardGate keeps drained interjections out of the reply gate. A QC session has no
+	// board-reply tool and must never park for a human, so its guidance is review input only.
+	SuppressHumanBoardGate bool
 }
 
 type nonHostReservation struct {
@@ -94,17 +97,18 @@ type nonHostReservation struct {
 
 // GateController enforces the four host safety gates across PreToolUse, PostToolUse, and InvokeHostTool.
 type GateController struct {
-	hooks                 ControlHooks
-	quota                 *QuotaTracker
-	checkpointEveryRounds int
-	checkpointToolCalls   int
-	checkpointInterval    time.Duration
-	now                   func() time.Time
-	writablePaths         []string
-	onActivity            func()
-	negotiationOnly       bool
-	onEvent               func(runtime.Event)
-	boardHooks            BoardMessageHooks
+	hooks                  ControlHooks
+	quota                  *QuotaTracker
+	checkpointEveryRounds  int
+	checkpointToolCalls    int
+	checkpointInterval     time.Duration
+	now                    func() time.Time
+	writablePaths          []string
+	onActivity             func()
+	negotiationOnly        bool
+	onEvent                func(runtime.Event)
+	boardHooks             BoardMessageHooks
+	suppressHumanBoardGate bool
 
 	mu                           sync.Mutex
 	activeHostTools              int
@@ -166,6 +170,7 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		lastActivityUnixNano:   initialNow.UnixNano(),
 		lastCheckpointAt:       initialNow,
 		unrepliedHumanMessages: cfg.InitialUnrepliedHumanCount,
+		suppressHumanBoardGate: cfg.SuppressHumanBoardGate,
 		inFlightNonHost:        make(map[string]nonHostReservation),
 		anonByTool:             make(map[string]int),
 	}
@@ -420,10 +425,12 @@ func (g *GateController) recordInterjectionsLocked(items []HumanInterjection) []
 	}
 	events := make([]runtime.Event, 0, len(items))
 	for _, item := range items {
-		if item.WaitForConfirmation {
-			g.mustPauseForHuman = true
+		if !g.suppressHumanBoardGate {
+			if item.WaitForConfirmation {
+				g.mustPauseForHuman = true
+			}
+			g.unrepliedHumanMessages++
 		}
-		g.unrepliedHumanMessages++
 		events = append(events, runtime.Event{Kind: runtime.EventHumanInterjection, Text: item.Message})
 	}
 	return events

@@ -277,6 +277,7 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 			authed.Get("/runs/{run_id}/nodes/{node_id}/messages", s.handleListBoardMessages)
 			authed.Post("/runs/{run_id}/nodes/{node_id}/messages", s.handlePostBoardMessage)
 			authed.Post("/runs/{run_id}/nodes/{node_id}/diary-messages", s.handlePostBoardMessage)
+			authed.Post("/runs/{run_id}/nodes/{node_id}/interject", s.handlePostBoardMessage)
 
 			authed.Post("/runs/{run_id}/artifacts/{artifact_id}/preview-ticket", s.handleMintPreviewTicket)
 
