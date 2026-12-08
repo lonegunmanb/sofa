@@ -909,6 +909,10 @@ func (g *goActorGen) renderHelpers() {
 // renderConstructor emits New<Actor> and the Dapr actor type accessor.
 func (g *goActorGen) renderConstructor() {
 	ir := g.ir
+	if ir.ManualConstructor {
+		g.renderActorTypeAccessor()
+		return
+	}
 	params := []string{"actorID string", "cfg actorrt.Config[" + ir.CtrlType + ", " + ir.DomainType + "]"}
 	if len(ir.DomainMethods) > 0 {
 		params = append(params, "logic "+g.logicName())
@@ -932,6 +936,13 @@ func (g *goActorGen) renderConstructor() {
 	g.linef("}")
 	g.linef("")
 
+	g.renderActorTypeAccessor()
+}
+
+// renderActorTypeAccessor emits the Dapr actor type accessor shared by the
+// generated and the manual constructor modes.
+func (g *goActorGen) renderActorTypeAccessor() {
+	ir := g.ir
 	g.linef("// Type returns the Dapr actor type registered for %s.", ir.ActorType)
 	g.linef("func (a *%s) Type() string {", ir.ActorType)
 	g.depth++

@@ -402,6 +402,10 @@ type ActorSpecIR struct {
 	ActorType  string `json:"actor_type"`
 	Package    string `json:"package"`
 	DomainType string `json:"domain_type"`
+	// ManualConstructor suppresses the generated New<Actor> factory so a
+	// production package can keep an option-based constructor of its own. It is
+	// set by the `constructor=manual` spec directive.
+	ManualConstructor bool `json:"manual_constructor,omitempty"`
 	// EffectsType is the spec-declared boundary interface name. The Go backend
 	// re-declares it verbatim in the generated package.
 	EffectsType string `json:"effects_type,omitempty"`

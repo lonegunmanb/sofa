@@ -1163,3 +1163,46 @@ func compileGeneratedPackage(t *testing.T, files map[string][]byte, support stri
 		t.Fatalf("generated package does not compile: %v\n%s", err, out)
 	}
 }
+
+// TestGenGo_ManualConstructorSkipsNewAndKeepsType proves the constructor=manual
+// directive suppresses only the generated New<Actor> factory: the production
+// package keeps its own option-based constructor while every generated turn and
+// the actor type accessor still exist.
+func TestGenGo_ManualConstructorSkipsNewAndKeepsType(t *testing.T) {
+	ir, issues, err := specgen.Check(filepath.Join("testdata", "manualctor"))
+	if err != nil {
+		t.Fatalf("specgen.Check: %v", err)
+	}
+	if len(issues) != 0 {
+		t.Fatalf("fixture must be finding-free, got %v", issues)
+	}
+	if !ir.ManualConstructor {
+		t.Fatalf("constructor=manual must set ManualConstructor on the IR")
+	}
+	files, err := specgen.GenerateGo(ir, specgen.GoGenOptions{Package: "manualctor"})
+	if err != nil {
+		t.Fatalf("GenerateGo: %v", err)
+	}
+	actorSrc := string(files["manual_actor.gen.go"])
+	if strings.Contains(actorSrc, "func NewManualActor(") {
+		t.Fatalf("constructor=manual must not emit NewManualActor:\n%s", actorSrc)
+	}
+	if !strings.Contains(actorSrc, "func (a *ManualActor) Type() string") {
+		t.Fatalf("Type() must still be generated:\n%s", actorSrc)
+	}
+	if !strings.Contains(actorSrc, "func (a *ManualActor) Ping(ctx context.Context, req *PingRequest) (*PingResponse, error)") {
+		t.Fatalf("manual constructor must not change turn signatures:\n%s", actorSrc)
+	}
+}
+
+// TestGenGo_RejectsUnknownConstructorMode proves the directive fails closed on a
+// typo instead of silently falling back to the generated constructor.
+func TestGenGo_RejectsUnknownConstructorMode(t *testing.T) {
+	_, err := specgen.ParseFile(filepath.Join("testdata", "invalid_constructor", "spec.go"))
+	if err == nil {
+		t.Fatalf("constructor=automatic must be rejected")
+	}
+	if !strings.Contains(err.Error(), "constructor") {
+		t.Fatalf("error must mention the constructor directive, got %v", err)
+	}
+}

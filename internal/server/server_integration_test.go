@@ -35,6 +35,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/actorrt"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/git"
@@ -1380,7 +1381,7 @@ merge "integrate" {
 				if mst, sErr := c.GetActorState(ctx, &daprclient.GetActorStateRequest{
 					ActorType: merge.ActorType,
 					ActorID:   mergeID,
-					KeyName:   "merge_actor_v1",
+					KeyName:   actorrt.KeyActorEnvelope,
 				}); sErr != nil {
 					t.Logf("merge actor state %s: %v", mergeID, sErr)
 				} else if mst != nil {

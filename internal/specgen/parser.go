@@ -206,6 +206,13 @@ func buildIR(p *parsedSpec) (*ActorSpecIR, error) {
 	if ir.Package == "" {
 		ir.Package = p.pkg.Name
 	}
+	switch ctor := actorKV["constructor"]; ctor {
+	case "":
+	case "manual":
+		ir.ManualConstructor = true
+	default:
+		return nil, p.errorf(p.file, "specgen: //sofa:actor constructor=%s is unsupported (only constructor=manual is accepted)", ctor)
+	}
 
 	if err := p.collectFileDirectives(ir); err != nil {
 		return nil, err

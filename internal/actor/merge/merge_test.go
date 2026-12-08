@@ -18,6 +18,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
+	"github.com/lonegunmanb/sofa/internal/actorrt"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/protocol"
@@ -1515,25 +1516,84 @@ func TestMergeActor_ClaimRequestsHostCapabilityForHostSandbox(t *testing.T) {
 
 // persistedMergeStateKey mirrors the unexported MergeActor state key so a test can stage outbox rows
 // that the frozen enqueue, report, and failure paths would not naturally produce.
-const persistedMergeStateKey = "merge_actor_v1"
+const persistedMergeStateKey = actorrt.KeyActorEnvelope
 
+// seedPersistedMergeState stages a raw domain blob inside the persisted envelope. A staged
+// "pending_acks" list is lifted into envelope outbox rows, exactly where the actor persists
+// them, so a test can seed a durable acknowledgement the frozen paths would not naturally
+// produce without ever writing one into the domain blob. The control projection is left empty
+// on purpose: every reader under test re-derives it from the domain blob.
 func seedPersistedMergeState(t *testing.T, sm *memoryStateManager, state map[string]any) {
 	t.Helper()
-	raw, err := json.Marshal(state)
+	envelope := map[string]any{"domain": state}
+	if raw, ok := state["pending_acks"]; ok {
+		delete(state, "pending_acks")
+		notices, ok := raw.([]any)
+		require.True(t, ok, "pending_acks must be a list")
+		rows := make([]any, 0, len(notices))
+		for _, notice := range notices {
+			entry, ok := notice.(map[string]any)
+			require.True(t, ok, "each pending ack must be an object")
+			requestID, _ := entry["request_id"].(string)
+			rows = append(rows, map[string]any{
+				"message_id":        "merge-to-run:" + requestID,
+				"boundary":          string(protocol.BoundaryMergeToRun),
+				"sender_actor_type": merge.ActorType,
+				"target_actor_type": "RunActor",
+				"target_actor_id":   entry["run_id"],
+				"target_method":     "OnMergeCandidateResult",
+				"payload":           entry,
+				"created_at":        entry["occurred_at"],
+			})
+		}
+		envelope["outbox"] = rows
+	}
+	data, err := json.Marshal(envelope)
 	require.NoError(t, err)
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	sm.persisted[persistedMergeStateKey] = raw
+	sm.persisted[persistedMergeStateKey] = data
 }
 
-func loadPersistedMergeStateMap(t *testing.T, sm *memoryStateManager) map[string]any {
+// loadPersistedEnvelopeMap decodes the whole persisted envelope so a test can assert on the
+// outbox rows that ship atomically with the control and domain parts.
+func loadPersistedEnvelopeMap(t *testing.T, sm *memoryStateManager) map[string]any {
 	t.Helper()
 	sm.mu.Lock()
 	raw := append([]byte(nil), sm.persisted[persistedMergeStateKey]...)
 	sm.mu.Unlock()
 	require.NotEmpty(t, raw, "the merge actor state must be persisted")
-	var out map[string]any
-	require.NoError(t, json.Unmarshal(raw, &out))
+	var envelope map[string]any
+	require.NoError(t, json.Unmarshal(raw, &envelope))
+	return envelope
+}
+
+func loadPersistedMergeStateMap(t *testing.T, sm *memoryStateManager) map[string]any {
+	t.Helper()
+	envelope := loadPersistedEnvelopeMap(t, sm)
+	domainState, ok := envelope["domain"].(map[string]any)
+	require.True(t, ok, "the persisted envelope must carry the domain blob")
+	return domainState
+}
+
+// persistedOutboxNotices decodes the durable outbox rows back into notifications.
+func persistedOutboxNotices(t *testing.T, sm *memoryStateManager) []map[string]any {
+	t.Helper()
+	envelope := loadPersistedEnvelopeMap(t, sm)
+	raw, ok := envelope["outbox"]
+	if !ok {
+		return nil
+	}
+	rows, ok := raw.([]any)
+	require.True(t, ok, "outbox must decode as a JSON array")
+	out := make([]map[string]any, 0, len(rows))
+	for _, row := range rows {
+		entry, ok := row.(map[string]any)
+		require.True(t, ok, "each outbox row must be an object")
+		payload, ok := entry["payload"].(map[string]any)
+		require.True(t, ok, "each outbox row must carry a notice payload")
+		out = append(out, payload)
+	}
 	return out
 }
 
@@ -1599,21 +1659,15 @@ func TestMergeActor_FlushPendingAcksClearsOnAccepted(t *testing.T) {
 
 	a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
 
-	assert.Equal(t, 0, ackCount(t, loadPersistedMergeStateMap(t, sm)),
+	assert.Equal(t, 0, ackCount(t, sm),
 		"an accepted acknowledgement must clear the outbox row by request id")
 	assert.Contains(t, rem.unregistered, merge.ActorType+"/"+actorID+"/"+merge.DefaultAckRetryReminderName,
 		"an empty outbox must unregister the ack retry reminder")
 }
 
-func ackCount(t *testing.T, state map[string]any) int {
+func ackCount(t *testing.T, sm *memoryStateManager) int {
 	t.Helper()
-	raw, ok := state["pending_acks"]
-	if !ok {
-		return 0
-	}
-	acks, ok := raw.([]any)
-	require.True(t, ok, "pending_acks must decode as a JSON array")
-	return len(acks)
+	return len(persistedOutboxNotices(t, sm))
 }
 
 // TestMergeActor_FlushPendingAcksPreservesPaddedLatestTargetSHA pins the producer side of the
@@ -1695,9 +1749,9 @@ func TestMergeActor_FlushPendingAcksClearsOnlyAcknowledgedRequestID(t *testing.T
 
 	a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
 
+	require.Equal(t, 1, ackCount(t, sm), "only the acknowledged request id may leave the outbox")
 	state := loadPersistedMergeStateMap(t, sm)
-	require.Equal(t, 1, ackCount(t, state), "only the acknowledged request id may leave the outbox")
-	remaining := state["pending_acks"].([]any)[0].(map[string]any)
+	remaining := persistedOutboxNotices(t, sm)[0]
 	assert.Equal(t, "req-b", remaining["request_id"],
 		"the retryable row must be the one that survives")
 	durableTip, _ := remaining["result"].(map[string]any)["latest_target_sha"].(string)
@@ -1716,10 +1770,135 @@ func TestMergeActor_FlushPendingAcksClearsOnlyAcknowledgedRequestID(t *testing.T
 	}
 	a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
 
-	assert.Equal(t, 0, ackCount(t, loadPersistedMergeStateMap(t, sm)),
+	assert.Equal(t, 0, ackCount(t, sm),
 		"redelivery acceptance must drain the remaining row")
 	assert.Contains(t, rem.unregistered, reminderKey,
 		"the ack retry reminder must be unregistered once the outbox empties")
+}
+
+// stagedCorruptEnvelope writes a raw envelope with the given outbox rows and returns the exact
+// bytes so a test can prove the store was never rewritten.
+func stagedCorruptEnvelope(t *testing.T, sm *memoryStateManager, outbox []any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(map[string]any{
+		"domain": map[string]any{
+			"repo_url":            "https://example.com/org/repo.git",
+			"target_branch":       git.WorkBranchName("run-corrupt", "merge.int"),
+			"latest_target_sha":   "shaNew",
+			"latest_target_epoch": 1,
+		},
+		"outbox": outbox,
+	})
+	require.NoError(t, err)
+	sm.mu.Lock()
+	sm.persisted[persistedMergeStateKey] = raw
+	sm.mu.Unlock()
+	return raw
+}
+
+func stagedEnvelopeBytes(t *testing.T, sm *memoryStateManager) []byte {
+	t.Helper()
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	return append([]byte(nil), sm.persisted[persistedMergeStateKey]...)
+}
+
+// TestMergeActor_CorruptOutboxRowFailsClosed pins QC-002: a malformed durable acknowledgement
+// row must surface as an error and must never be silently rewritten out of the outbox.
+func TestMergeActor_CorruptOutboxRowFailsClosed(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name string
+		row  map[string]any
+	}{
+		{
+			name: "empty payload",
+			row: map[string]any{
+				"message_id": "merge-to-run:req-corrupt",
+				"boundary":   string(protocol.BoundaryMergeToRun),
+			},
+		},
+		{
+			name: "foreign boundary",
+			row: map[string]any{
+				"message_id": "merge-to-run:req-corrupt",
+				"boundary":   string(protocol.BoundaryNodeToRun),
+				"payload":    map[string]any{"request_id": "req-corrupt"},
+			},
+		},
+		{
+			name: "undecodable payload",
+			row: map[string]any{
+				"message_id": "merge-to-run:req-corrupt",
+				"boundary":   string(protocol.BoundaryMergeToRun),
+				"payload":    "not-an-object",
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			runID := "run-corrupt"
+			actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+			require.NoError(t, err)
+
+			notifier := &fakeRunMergeNotifier{}
+			rem := &fakeReminderScheduler{}
+			a, sm := newTestMergeActor(t, actorID, newFakeSlotManager(1), &fakeMergeWorkerDispatcher{}, &fakeConfigResolver{}, notifier, rem)
+			raw := stagedCorruptEnvelope(t, sm, []any{tc.row})
+
+			a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
+
+			assert.Empty(t, notifier.Notifications(),
+				"a corrupt durable row must never be delivered as if it were valid")
+			assert.Equal(t, raw, stagedEnvelopeBytes(t, sm),
+				"the corrupt durable row must survive byte-identically; no rewrite may erase it")
+			reminderKey := merge.ActorType + "/" + actorID + "/" + merge.DefaultAckRetryReminderName
+			assert.Contains(t, rem.registered, reminderKey,
+				"the retry timer must stay armed so the corruption keeps being reported")
+
+			_, rpcErr := a.EnqueueCandidate(context.Background(), &merge.EnqueueCandidateReq{
+				RunID:               runID,
+				MergeNodeAddr:       "merge.int",
+				MergeEpoch:          1,
+				SourceNodeAddr:      "worker.a",
+				SourceEpoch:         1,
+				RepoURL:             "https://example.com/org/repo.git",
+				BasedSource:         "main",
+				BaseSHA:             "0123456789abcdef0123456789abcdef01234567",
+				BranchPreRegistered: true,
+				CandidateBranch:     "sofa/work/" + runID + "/a",
+				Sandbox:             sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+			})
+			require.Error(t, rpcErr, "an RPC must surface the corrupt durable row")
+			require.ErrorIs(t, rpcErr, merge.ErrCorruptMergeOutbox)
+			assert.Equal(t, raw, stagedEnvelopeBytes(t, sm),
+				"a failing RPC must not rewrite the outbox either")
+		})
+	}
+}
+
+// TestMergeActor_EmptyOutboxIsNotCorrupt keeps the fail-closed rule total: a cold start and a
+// legitimately drained outbox must both load without error.
+func TestMergeActor_EmptyOutboxIsNotCorrupt(t *testing.T) {
+	t.Parallel()
+	runID := "run-empty-outbox"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	notifier := &fakeRunMergeNotifier{}
+	rem := &fakeReminderScheduler{}
+	a, sm := newTestMergeActor(t, actorID, newFakeSlotManager(1), &fakeMergeWorkerDispatcher{}, &fakeConfigResolver{}, notifier, rem)
+	seedPersistedMergeState(t, sm, map[string]any{
+		"repo_url":      "https://example.com/org/repo.git",
+		"target_branch": git.WorkBranchName(runID, "merge.int"),
+	})
+
+	a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
+
+	assert.Empty(t, notifier.Notifications())
+	assert.Contains(t, rem.unregistered, merge.ActorType+"/"+actorID+"/"+merge.DefaultAckRetryReminderName,
+		"an empty outbox is a normal idle state, not a corruption")
 }
 
 // --- Slice 107 async outbox / fast-intake rig ---------------------------------
@@ -2290,18 +2469,10 @@ func TestMergeActor_AsyncModeRejectsUnpreRegisteredBranchAndNeverCallsRunActor(t
 
 func pendingAckRequestIDs(t *testing.T, sm *memoryStateManager) []string {
 	t.Helper()
-	state := loadPersistedMergeStateMap(t, sm)
-	raw, ok := state["pending_acks"]
-	if !ok {
-		return nil
-	}
-	items, ok := raw.([]any)
-	require.True(t, ok, "pending_acks must decode as a JSON array")
-	ids := make([]string, 0, len(items))
-	for _, item := range items {
-		entry, ok := item.(map[string]any)
-		require.True(t, ok, "each pending ack must decode as a JSON object")
-		id, _ := entry["request_id"].(string)
+	notices := persistedOutboxNotices(t, sm)
+	ids := make([]string, 0, len(notices))
+	for _, notice := range notices {
+		id, _ := notice["request_id"].(string)
 		ids = append(ids, id)
 	}
 	return ids
@@ -2381,6 +2552,120 @@ func TestMergeActor_ProviderOnlyReminderDeliversAndSettlesAck(t *testing.T) {
 	assert.Equal(t, sha2, notices[0].Result.LatestTargetSHA)
 	assert.Empty(t, pendingAckRequestIDs(t, sm), "a settled acknowledgement must clear the durable row")
 	assert.Contains(t, rem.unregistered, merge.ActorType+"/"+actorID+"/"+merge.DefaultAckRetryReminderName)
+}
+
+// TestMergeActor_EnvelopeCarriesControlDomainAndOutbox pins MERGE-OUTBOX-ATOMICITY: the
+// control projection, the domain blob and the durable acknowledgement rows are written under
+// one envelope key, and the domain blob itself carries no acknowledgement rows.
+func TestMergeActor_EnvelopeCarriesControlDomainAndOutbox(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-envelope-outbox"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	slots := newFakeSlotManager(2)
+	disp := &fakeMergeWorkerDispatcher{}
+	notifier := &fakeRunMergeNotifier{}
+	sm := newMemoryStateManager()
+	a := merge.NewMergeActor(merge.Options{
+		ClientProvider:    func() daprclient.Client { return nil },
+		ConfigResolver:    &fakeConfigResolver{},
+		SlotManager:       slots,
+		WorkerDispatcher:  disp,
+		RunNotifier:       notifier,
+		ReminderScheduler: &fakeReminderScheduler{},
+	})
+	a.SetID(actorID)
+	a.SetStateManager(sm)
+
+	_, err = a.EnqueueCandidate(ctx, &merge.EnqueueCandidateReq{
+		RunID:               runID,
+		MergeNodeAddr:       "merge.int",
+		MergeEpoch:          1,
+		SourceNodeAddr:      "worker.a",
+		SourceEpoch:         1,
+		RepoURL:             "https://example.com/org/repo.git",
+		BasedSource:         "main",
+		BaseSHA:             sha1,
+		BranchPreRegistered: true,
+		CandidateBranch:     "sofa/work/" + runID + "/a",
+		Sandbox:             sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "none"},
+	})
+	require.NoError(t, err)
+	_, err = a.TryDispatch(ctx, &merge.TryDispatchReq{})
+	require.NoError(t, err)
+	started := disp.Started()
+	require.Len(t, started, 1)
+
+	_, err = a.ReportCandidateResult(ctx, &daemon.MergeOutcomeReport{
+		RequestID:       started[0].Req.RequestID,
+		RunID:           runID,
+		MergeNodeAddr:   "merge.int",
+		Epoch:           1,
+		CandidateBranch: started[0].Req.CandidateBranch,
+		LeaseID:         started[0].Req.LeaseID,
+		ProcessID:       started[0].Req.ProcessID,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusSucceeded,
+			TargetBranch:    git.WorkBranchName(runID, "merge.int"),
+			LatestTargetSHA: sha2,
+			MergedCommitSHA: sha2,
+		},
+	})
+	require.NoError(t, err)
+
+	envelope := loadPersistedEnvelopeMap(t, sm)
+	domainState := loadPersistedMergeStateMap(t, sm)
+	_, hasControl := envelope["control"]
+	require.True(t, hasControl, "the control projection must ship in the envelope")
+	_, legacyKey := domainState["pending_acks"]
+	require.False(t, legacyKey,
+		"acknowledgements must not be duplicated into the domain blob; the envelope outbox owns them")
+
+	rows, ok := envelope["outbox"].([]any)
+	require.True(t, ok, "the envelope must carry the durable outbox")
+	require.Len(t, rows, 1, "the reported candidate must leave exactly one durable row")
+	row := rows[0].(map[string]any)
+	assert.Equal(t, "merge-to-run:"+started[0].Req.RequestID, row["message_id"],
+		"the row identity must stay the deterministic merge-to-run id")
+	assert.Equal(t, string(protocol.BoundaryMergeToRun), row["boundary"])
+	payload, ok := row["payload"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, started[0].Req.RequestID, payload["request_id"],
+		"the row must round-trip the notice through the envelope, not the domain blob")
+	control, ok := envelope["control"].(map[string]any)
+	require.True(t, ok)
+	assert.EqualValues(t, 1, control["outbox_len"],
+		"the control projection must describe the outbox that ships in the same envelope")
+	assert.Equal(t, "merge-to-run:"+started[0].Req.RequestID, control["outbox_head"])
+}
+
+// TestMergeActor_OutboxIsTheOnlyAckSource proves the reload path reads the envelope outbox and
+// nothing else: a legacy-shaped domain blob that still carries pending_acks delivers nothing and
+// leaves the retry reminder unregistered.
+func TestMergeActor_OutboxIsTheOnlyAckSource(t *testing.T) {
+	t.Parallel()
+	runID := "run-outbox-authoritative"
+	actorID, err := merge.MergeActorID("https://example.com/org/repo.git", git.WorkBranchName(runID, "merge.int"))
+	require.NoError(t, err)
+
+	notifier := &fakeRunMergeNotifier{}
+	rem := &fakeReminderScheduler{}
+	a, sm := newTestMergeActor(t, actorID, newFakeSlotManager(1), &fakeMergeWorkerDispatcher{}, &fakeConfigResolver{}, notifier, rem)
+
+	staged := stagedAckMergeState(runID, "shaNew")
+	require.Contains(t, staged, "pending_acks", "the fixture must stage a legacy-shaped acknowledgement")
+	raw, err := json.Marshal(map[string]any{"domain": staged, "outbox": []any{}})
+	require.NoError(t, err)
+	sm.mu.Lock()
+	sm.persisted[persistedMergeStateKey] = raw
+	sm.mu.Unlock()
+
+	a.ReminderCall(merge.DefaultAckRetryReminderName, nil, merge.DefaultAckRetryReminderName, "5s")
+
+	assert.Empty(t, notifier.Notifications(),
+		"a domain-blob acknowledgement must never be delivered once the envelope outbox is authoritative")
+	assert.Empty(t, pendingAckRequestIDs(t, sm))
 }
 
 func TestMergeActor_AckOutboxReArmsRetryTimerForRetryableVerdict(t *testing.T) {

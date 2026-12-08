@@ -337,6 +337,13 @@ func buildMergeOutboxEnvelope(
 		notice.MergeEpoch == latestTargetEpoch {
 		notice.Result.LatestTargetSHA = latestTargetSHA
 	}
+	return mergeDurableOutboxRow(actorID, notice)
+}
+
+// mergeDurableOutboxRow renders the persisted form of one pending acknowledgement. It never
+// stamps the target tip: the durable row must stay byte-identical to what the producer wrote,
+// and only the delivered copy is refreshed (issue #16).
+func mergeDurableOutboxRow(actorID string, notice MergeCandidateNotification) (protocol.OutboxEnvelope, error) {
 	raw, err := json.Marshal(notice)
 	if err != nil {
 		return protocol.OutboxEnvelope{}, err
@@ -352,4 +359,55 @@ func buildMergeOutboxEnvelope(
 		Payload:         raw,
 		CreatedAt:       notice.OccurredAt,
 	}, nil
+}
+
+// mergeDurableOutboxRows renders the whole durable outbox. The slice order is the delivery
+// order, so the head of the returned slice is the row the relay publishes next.
+func mergeDurableOutboxRows(actorID string, notices []MergeCandidateNotification) ([]protocol.OutboxEnvelope, error) {
+	if len(notices) == 0 {
+		return nil, nil
+	}
+	rows := make([]protocol.OutboxEnvelope, 0, len(notices))
+	for _, notice := range notices {
+		row, err := mergeDurableOutboxRow(actorID, notice)
+		if err != nil {
+			return nil, err
+		}
+		rows = append(rows, row)
+	}
+	return rows, nil
+}
+
+// ErrCorruptMergeOutbox reports a durable acknowledgement row that cannot be rehydrated. It is
+// fail-closed on purpose: silently dropping the row would let the next save rewrite the outbox
+// without it, permanently deleting an acknowledgement nobody ever delivered.
+var ErrCorruptMergeOutbox = errors.New("merge: corrupt durable outbox row")
+
+// mergeNoticesFromOutbox rehydrates the in-memory acknowledgement queue from the persisted
+// envelope outbox. Every row must be a decodable merge notification: an empty payload, a foreign
+// boundary, or an undecodable payload is an error rather than a silent drop, so a corrupt row is
+// surfaced to the caller and left untouched in the store. A nil/empty outbox is valid and yields
+// no notices.
+func mergeNoticesFromOutbox(rows []protocol.OutboxEnvelope) ([]MergeCandidateNotification, error) {
+	if len(rows) == 0 {
+		return nil, nil
+	}
+	notices := make([]MergeCandidateNotification, 0, len(rows))
+	for i, row := range rows {
+		if row.Boundary != "" && row.Boundary != protocol.BoundaryMergeToRun {
+			return nil, fmt.Errorf("%w: row %d (message id %q) has boundary %q, want %q",
+				ErrCorruptMergeOutbox, i, row.MessageID, row.Boundary, protocol.BoundaryMergeToRun)
+		}
+		if len(row.Payload) == 0 {
+			return nil, fmt.Errorf("%w: row %d (message id %q) has an empty payload",
+				ErrCorruptMergeOutbox, i, row.MessageID)
+		}
+		var notice MergeCandidateNotification
+		if err := json.Unmarshal(row.Payload, &notice); err != nil {
+			return nil, fmt.Errorf("%w: row %d (message id %q): %v",
+				ErrCorruptMergeOutbox, i, row.MessageID, err)
+		}
+		notices = append(notices, notice)
+	}
+	return notices, nil
 }

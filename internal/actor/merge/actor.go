@@ -17,8 +17,10 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/google/uuid"
 	"github.com/lonegunmanb/sofa/internal/actor/config"
+	"github.com/lonegunmanb/sofa/internal/actor/merge/domain"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
+	"github.com/lonegunmanb/sofa/internal/actorrt"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/git"
@@ -29,18 +31,24 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 )
 
-const mergeStateKey = "merge_actor_v1"
+// mergeEnvelopeKey is the single state key MergeActor persists. The control
+// projection, the domain blob and the outbox rows travel together in one
+// actorrt.PersistedEnvelope so a snapshot can never tear across them.
+const mergeEnvelopeKey = actorrt.KeyActorEnvelope
 
 type persistedMergeState struct {
-	RepoURL                 string                       `json:"repo_url,omitempty"`
-	TargetBranch            string                       `json:"target_branch,omitempty"`
-	LatestTargetSHA         string                       `json:"latest_target_sha,omitempty"`
-	LatestTargetEpoch       uint64                       `json:"latest_target_epoch,omitempty"`
-	InFlight                *CandidateTicket             `json:"in_flight,omitempty"`
-	Queue                   []CandidateTicket            `json:"queue,omitempty"`
-	History                 []CandidateTicket            `json:"history,omitempty"`
-	RegisteredMergeBranches map[string]bool              `json:"registered_merge_branches,omitempty"`
-	PendingAcks             []MergeCandidateNotification `json:"pending_acks,omitempty"`
+	RepoURL                 string            `json:"repo_url,omitempty"`
+	TargetBranch            string            `json:"target_branch,omitempty"`
+	LatestTargetSHA         string            `json:"latest_target_sha,omitempty"`
+	LatestTargetEpoch       uint64            `json:"latest_target_epoch,omitempty"`
+	InFlight                *CandidateTicket  `json:"in_flight,omitempty"`
+	Queue                   []CandidateTicket `json:"queue,omitempty"`
+	History                 []CandidateTicket `json:"history,omitempty"`
+	RegisteredMergeBranches map[string]bool   `json:"registered_merge_branches,omitempty"`
+	// PendingAcks is the in-memory projection of the envelope outbox: it is never written to
+	// the domain blob, so the durable acknowledgement queue has exactly one source of truth
+	// (PersistedEnvelope.Outbox, staged atomically with Control and Domain).
+	PendingAcks []MergeCandidateNotification `json:"-"`
 	// PendingReleaseKeys keeps registry claim keys whose release kept failing, so a cancelled
 	// merge ticket is retried on the next dispatch instead of holding capacity until the TTL.
 	PendingReleaseKeys []string `json:"pending_release_keys,omitempty"`
@@ -396,10 +404,8 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 
 	case report.Result.Status == runner.MergeStatusSucceeded:
 		mergedSHA := nonEmpty(report.Result.MergedCommitSHA, report.Result.LatestTargetSHA)
-		if mergedSHA != "" {
-			state.LatestTargetSHA = mergedSHA
-			state.LatestTargetEpoch = ticket.MergeEpoch
-		}
+		state.LatestTargetEpoch, state.LatestTargetSHA = domain.AdvanceLatestTarget(
+			state.LatestTargetEpoch, state.LatestTargetSHA, ticket.MergeEpoch, mergedSHA)
 		ticket.Status = TicketStatusCompleted
 		ticket.MergedCommitSHA = report.Result.MergedCommitSHA
 		ticket.LatestTargetSHA = nonEmpty(report.Result.LatestTargetSHA, state.LatestTargetSHA)
@@ -428,10 +434,9 @@ func (a *MergeActor) ReportCandidateResult(ctx context.Context, report *daemon.M
 		}
 
 	case report.Result.Status == runner.MergeStatusReworkSource:
-		if sha := strings.TrimSpace(report.Result.LatestTargetSHA); sha != "" {
-			state.LatestTargetSHA = sha
-			state.LatestTargetEpoch = ticket.MergeEpoch
-		}
+		state.LatestTargetEpoch, state.LatestTargetSHA = domain.AdvanceLatestTarget(
+			state.LatestTargetEpoch, state.LatestTargetSHA, ticket.MergeEpoch,
+			strings.TrimSpace(report.Result.LatestTargetSHA))
 		ticket.Status = TicketStatusReworkRequired
 		ticket.LatestTargetSHA = nonEmpty(report.Result.LatestTargetSHA, state.LatestTargetSHA)
 		ticket.ErrorMessage = report.Result.FailureReport
@@ -800,7 +805,10 @@ func (a *MergeActor) flushPendingAcks(ctx context.Context) protocol.AckVerdict {
 		a.mu.Lock()
 		state, err := a.loadStateLocked(ctx)
 		if err != nil {
+			// A corrupt durable row is reported, never dropped: keep the retry timer armed so
+			// the next turn surfaces the same failure instead of parking the outbox.
 			a.mu.Unlock()
+			a.scheduleAckRetry(ctx)
 			return protocol.AckRetryableError
 		}
 		if len(state.PendingAcks) == 0 {
@@ -1338,7 +1346,10 @@ func (a *MergeActor) deliverPendingMergeAcks(ctx context.Context) {
 	a.mu.Lock()
 	state, err := a.loadStateLocked(ctx)
 	if err != nil {
+		// A corrupt durable row must never be rewritten away; keep the retry timer armed so the
+		// redelivery path keeps reporting the corruption instead of parking the outbox forever.
 		a.mu.Unlock()
+		a.scheduleAckRetry(ctx)
 		return
 	}
 	if len(state.PendingAcks) == 0 {
@@ -1461,7 +1472,7 @@ func (a *MergeActor) loadStateLocked(ctx context.Context) (persistedMergeState, 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	exists, err := sm.Contains(ctx, mergeStateKey)
+	exists, err := sm.Contains(ctx, mergeEnvelopeKey)
 	if err != nil {
 		return persistedMergeState{}, fmt.Errorf("merge: check actor state: %w", err)
 	}
@@ -1470,10 +1481,18 @@ func (a *MergeActor) loadStateLocked(ctx context.Context) (persistedMergeState, 
 		st.ensureDefaults()
 		return st, nil
 	}
-	var doc persistedMergeState
-	if err := sm.Get(ctx, mergeStateKey, &doc); err != nil {
+	var env actorrt.PersistedEnvelope[mergeCtrl, persistedMergeState]
+	if err := sm.Get(ctx, mergeEnvelopeKey, &env); err != nil {
 		return persistedMergeState{}, fmt.Errorf("merge: load actor state: %w", err)
 	}
+	doc := env.Domain
+	// Fail closed: a corrupt durable row must surface as a load error so no caller can save a
+	// truncated outbox over it. Nothing below writes to the store, so the row survives.
+	notices, err := mergeNoticesFromOutbox(env.Outbox)
+	if err != nil {
+		return persistedMergeState{}, err
+	}
+	doc.PendingAcks = notices
 	doc.ensureDefaults()
 	return doc.clone(), nil
 }
@@ -1486,7 +1505,18 @@ func (a *MergeActor) saveStateLocked(ctx context.Context, state persistedMergeSt
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	if err := sm.Set(ctx, mergeStateKey, state.clone()); err != nil {
+	domainState := state.clone()
+	domainState.PendingAcks = nil
+	rows, err := mergeDurableOutboxRows(a.effectiveActorID(), state.PendingAcks)
+	if err != nil {
+		return fmt.Errorf("merge: build actor outbox: %w", err)
+	}
+	env := actorrt.PersistedEnvelope[mergeCtrl, persistedMergeState]{
+		Control: mergeCtrlFromState(state),
+		Domain:  domainState,
+		Outbox:  rows,
+	}
+	if err := sm.Set(ctx, mergeEnvelopeKey, env); err != nil {
 		sm.Flush(ctx)
 		return fmt.Errorf("merge: stage actor state: %w", err)
 	}
@@ -1498,12 +1528,15 @@ func (a *MergeActor) saveStateLocked(ctx context.Context, state persistedMergeSt
 }
 
 func findActiveOrTerminalTicket(state persistedMergeState, runID, mergeAddr string, mergeEpoch uint64, sourceAddr string, sourceEpoch uint64) (CandidateTicket, bool) {
+	wanted := domain.NormalizeKey(domain.TicketKey{
+		RunID:          runID,
+		MergeNodeAddr:  mergeAddr,
+		MergeEpoch:     mergeEpoch,
+		SourceNodeAddr: sourceAddr,
+		SourceEpoch:    sourceEpoch,
+	})
 	matches := func(t CandidateTicket) bool {
-		return t.RunID == runID &&
-			t.MergeNodeAddr == mergeAddr &&
-			t.MergeEpoch == mergeEpoch &&
-			t.SourceNodeAddr == sourceAddr &&
-			t.SourceEpoch == sourceEpoch
+		return wanted.Matches(ticketKeyOf(t))
 	}
 	if state.InFlight != nil && matches(*state.InFlight) {
 		return cloneCandidateTicket(*state.InFlight), true
@@ -1523,16 +1556,19 @@ func findActiveOrTerminalTicket(state persistedMergeState, runID, mergeAddr stri
 }
 
 func matchesCancelFilter(t CandidateTicket, runID, mergeAddr, sourceAddr string) bool {
-	if t.RunID != runID {
-		return false
+	// CancelByRun always pins the run; the two node addresses are optional wildcards.
+	filter := domain.CancelFilter{RunID: runID, MergeNodeAddr: mergeAddr, SourceNodeAddr: sourceAddr}
+	return filter.Matches(ticketKeyOf(t))
+}
+
+func ticketKeyOf(t CandidateTicket) domain.TicketKey {
+	return domain.TicketKey{
+		RunID:          t.RunID,
+		MergeNodeAddr:  t.MergeNodeAddr,
+		MergeEpoch:     t.MergeEpoch,
+		SourceNodeAddr: t.SourceNodeAddr,
+		SourceEpoch:    t.SourceEpoch,
 	}
-	if mergeAddr != "" && t.MergeNodeAddr != mergeAddr {
-		return false
-	}
-	if sourceAddr != "" && t.SourceNodeAddr != sourceAddr {
-		return false
-	}
-	return true
 }
 
 func branchRegKey(runID, mergeNodeAddr string, mergeEpoch uint64) string {
@@ -2037,7 +2073,7 @@ func (a *MergeActor) flushPendingReleases(ctx context.Context, slotMgr SlotManag
 // (instead of persisting it) keeps cancellation and dispatch in lockstep: a queued ticket can
 // always release the claim its last attempt created.
 func mergePendingLeaseKey(actorID string, t CandidateTicket) string {
-	return fmt.Sprintf("merge/%s/%s/a%d", nonEmpty(actorID, "merge"), t.RequestID, t.Attempt+1)
+	return domain.NextClaimKey(nonEmpty(actorID, "merge"), t.RequestID, t.Attempt)
 }
 
 // mergeSlotRetryDelay mirrors the node retry policy for a queued claim. The registry advertises a
