@@ -114,6 +114,17 @@ func eventsCatalog() []eventDescriptor {
 			}),
 		},
 		{
+			Name:        EventNodeStateChanged,
+			Description: "A node transitioned to a new status, including its rework epoch.",
+			Delivery:    push,
+			InputSchema: filter(map[string]any{
+				"namespace":     str,
+				"run_id":        str,
+				"node_addr":     str,
+				"target_states": strList,
+			}),
+		},
+		{
 			Name:        EventClusterCapacity,
 			Description: "Worker capacity degraded or the pending queue is blocked.",
 			Delivery:    push,
@@ -129,6 +140,7 @@ func eventsCatalog() []eventDescriptor {
 				"event_names":   strList,
 				"namespace":     str,
 				"run_id":        str,
+				"node_addr":     str,
 				"target_states": strList,
 			}),
 		},

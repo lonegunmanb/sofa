@@ -10,9 +10,11 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/actor/run"
 )
 
 // Event names exposed by the SEP-3415 catalogue.
@@ -22,6 +24,7 @@ const (
 	EventDecisionResolved   = "sofa.decision.resolved"
 	EventNodeAttention      = "sofa.node.attention_needed"
 	EventNodeBoardReplied   = "sofa.node.board_replied"
+	EventNodeStateChanged   = "sofa.node.state_changed"
 	EventClusterCapacity    = "sofa.cluster.capacity_alert"
 	EventControlAggregate   = "sofa.control.event"
 	DefaultCapacityInterval = 15 * time.Second
@@ -73,13 +76,17 @@ type RunObservation struct {
 	Decisions []DecisionObservation
 }
 
-// NodeObservation is one node's status and rework epoch.
+// NodeObservation is one node's status, rework epoch and the transition context the
+// sofa.node.state_changed payload carries. Nothing here is card data.
 type NodeObservation struct {
 	NodeAddr       string
+	NodeKind       string
 	Status         string
 	Epoch          uint64
 	ReworkCount    int
 	QCOpenBlockers int
+	WorkBranch     string
+	ErrorMessage   string
 }
 
 // DecisionObservation is one card. Question/Context/WidgetHTML exist so tests can prove the
@@ -199,13 +206,66 @@ type observedRun struct {
 	planSHA   string
 	namespace string
 	statusSeq uint64
-	nodes     map[string]observedNode
-	decisions map[string]observedDecision
+	// nodeOrdinals holds the highest ordinal already used for each (address, status) pair. Keying the
+	// ordinal on the status instead of the address is what keeps a transition identity independent of
+	// the observation path: a replica that sees QUEUED_SLOT and one that skips it still compute the
+	// same ordinal for the later RUNNING->FAILED transition, so the journal stores it once.
+	nodeOrdinals map[string]uint64
+	// nodeLatest holds the ledger's last committed transition per node address. It is the authority a
+	// stale replica compares against: an exact (prev_status, status, epoch) match means the transition
+	// is already journaled, so it is not minted a second time. The entry is replaced on every publish
+	// rather than consumed, because the same transition legitimately recurs later in a run.
+	nodeLatest map[string]nodeSeed
+	// nodeRetained records which addresses still have at least one committed transition inside the
+	// journal's retention window. It scopes the high-water floor: it applies only to an address whose
+	// own history is gone, where continuing from the run-wide maximum is the only evidence available.
+	nodeRetained map[string]bool
+	// nodeHighWater is the highest ordinal this run has ever used. A rebirth of an address whose own
+	// entries have fallen out of the retention window continues above it instead of restarting at one.
+	nodeHighWater uint64
+	// nodeWatermark is the highest ledger sequence this process had already seen for an address when it
+	// took its baseline. It is the ordering evidence suppression needs: only a transition committed
+	// after the baseline is provably one this replica has not yet accounted for. A matching entry at or
+	// below the watermark predates the baseline snapshot, so publishing it is the at-least-once choice
+	// instead of silently dropping a genuine recurrence.
+	nodeWatermark map[string]uint64
+	nodes         map[string]observedNode
+	decisions     map[string]observedDecision
 }
 
 type observedNode struct {
 	status string
 	epoch  uint64
+}
+
+// nodeSeed is the durable state recovered from the ledger for one node address: the highest
+// transition ordinal already committed plus that transition's (prev_status, status, epoch) identity.
+// Comparing the whole identity is what lets a replica whose snapshot predates the commit tell
+// "already journaled" apart from a genuinely new transition, in either ordering.
+type nodeSeed struct {
+	ordinal    uint64
+	prevStatus string
+	status     string
+	epoch      uint64
+	// seq is the ledger sequence the transition was committed at, so a suppression decision can be
+	// ordered against this ingestor's own baseline instead of inferring snapshot freshness from the
+	// status alone.
+	seq uint64
+}
+
+// nodeLedgerSeed is one ledger scan projected onto what the node diff needs: the highest ordinal per
+// (address, status), the last committed transition per address, which addresses still have a retained
+// entry at all, and the run-wide high-water ordinal.
+type nodeLedgerSeed struct {
+	ordinals  map[string]uint64
+	latest    map[string]nodeSeed
+	retained  map[string]bool
+	highWater uint64
+}
+
+// nodeStatusKey scopes an ordinal to one node address and status.
+func nodeStatusKey(addr, status string) string {
+	return addr + "\x00" + status
 }
 
 type observedDecision struct {
@@ -267,16 +327,28 @@ func (i *EventIngestor) ObserveRun(ctx context.Context, obs RunObservation) erro
 		i.namespaces[obs.RunID] = obs.Namespace
 	}
 	if prev == nil {
-		// First observation is the baseline: emitting it would replay history the client never
-		// subscribed to. The transition ordinal still has to come from the durable ledger, because a
-		// process-local counter restarts at zero and would reuse evt_run_<run>_1 after a restart,
-		// letting the idempotent journal suppress a genuinely new transition.
-		seeded, err := i.seedRunStateSeqLocked(ctx, obs.RunID)
+		// First observation is the baseline: it is never replayed. The transition ordinals still come
+		// from the durable ledger, because a process-local counter restarts at zero and would reuse
+		// evt_run_<run>_1 / evt_node_<run>_<addr>_<status>_1 after a restart, letting the idempotent
+		// journal suppress a genuinely new transition.
+		seeded, nodeSeeds, err := i.seedTransitionSeqLocked(ctx, obs.RunID)
 		if err != nil {
 			return err
 		}
 		cur.statusSeq = seeded
+		cur.nodeOrdinals = nodeSeeds.ordinals
+		cur.nodeLatest = nodeSeeds.latest
+		cur.nodeRetained = nodeSeeds.retained
+		cur.nodeHighWater = nodeSeeds.highWater
+		cur.nodeWatermark = make(map[string]uint64, len(nodeSeeds.latest))
+		for addr, seed := range nodeSeeds.latest {
+			cur.nodeWatermark[addr] = seed.seq
+		}
 		for _, node := range obs.Nodes {
+			// The snapshot status is the baseline verbatim. Inferring freshness from a mismatch with
+			// the ledger is wrong in both directions: it turns an unchanged snapshot into a phantom
+			// transition and swallows a real return to the previously committed status. Replica
+			// convergence is handled per transition against the ledger instead (nodeLatest).
 			cur.nodes[node.NodeAddr] = observedNode{status: node.Status, epoch: node.Epoch}
 		}
 		for _, card := range obs.Decisions {
@@ -289,6 +361,23 @@ func (i *EventIngestor) ObserveRun(ctx context.Context, obs RunObservation) erro
 		return nil
 	}
 	cur.statusSeq = prev.statusSeq
+	cur.nodeOrdinals = make(map[string]uint64, len(prev.nodeOrdinals))
+	for key, ordinal := range prev.nodeOrdinals {
+		cur.nodeOrdinals[key] = ordinal
+	}
+	cur.nodeLatest = make(map[string]nodeSeed, len(prev.nodeLatest))
+	for addr, seed := range prev.nodeLatest {
+		cur.nodeLatest[addr] = seed
+	}
+	cur.nodeRetained = make(map[string]bool, len(prev.nodeRetained))
+	for addr, retained := range prev.nodeRetained {
+		cur.nodeRetained[addr] = retained
+	}
+	cur.nodeHighWater = prev.nodeHighWater
+	cur.nodeWatermark = make(map[string]uint64, len(prev.nodeWatermark))
+	for addr, watermark := range prev.nodeWatermark {
+		cur.nodeWatermark[addr] = watermark
+	}
 
 	var pending []mcpjournal.AppendEntry
 	if prev.status != obs.Status {
@@ -370,13 +459,77 @@ func (i *EventIngestor) ObserveRun(ctx context.Context, obs RunObservation) erro
 		}
 	}
 
+	// A run being deleted no longer owns its node instances, but its snapshots can still carry the
+	// retained summaries. Diffing those would synthesize node transitions (and rework attention) out
+	// of state the run has already given up, so the node projection is silenced for the duration of
+	// the deletion while the run-level lifecycle event keeps flowing.
+	nodeEventsSuppressed := obs.Status == string(run.RunStatusDeleting) || obs.Status == string(run.RunStatusDeleted)
+
 	for _, node := range obs.Nodes {
-		cur.nodes[node.NodeAddr] = observedNode{status: node.Status, epoch: node.Epoch}
-		reason := attentionReason(prev.nodes[node.NodeAddr], node)
-		if reason == "" {
+		if node.NodeAddr == "" {
+			// An unnamed node cannot be addressed by a consumer, so it is never journaled.
 			continue
 		}
+		prevNode := prev.nodes[node.NodeAddr]
+		next := observedNode{status: node.Status, epoch: node.Epoch}
 		namespace := firstNonEmpty(obs.Namespace, i.namespaces[obs.RunID])
+		// Every visible status change is a transition, including a node that only appears after the
+		// baseline (its prev_status is then empty). An epoch bump alone is not a status transition:
+		// sofa.node.attention_needed already reports rework for it.
+		if !nodeEventsSuppressed && prevNode.status != node.Status {
+			// Suppression compares the transition's whole identity against the ledger's last commit for
+			// this address AND orders that commit against this process's baseline watermark. Identity
+			// alone cannot tell a stale replay from a recurrence: the same (prev_status, status, epoch)
+			// recurs legitimately, so suppressing on identity would drop it. Requiring the matching entry
+			// to have been committed after the baseline is what makes the decision provable - that is the
+			// catch-up case, where the replica has simply not yet accounted for a transition the ledger
+			// already holds. An entry at or below the watermark predates the baseline snapshot, so it
+			// cannot be distinguished from a new occurrence and is published (at-least-once).
+			// The address must likewise have been present in the previous snapshot: a node that
+			// reappears repeats the birth identity of an earlier occurrence and must still be published.
+			seed, committed := cur.nodeLatest[node.NodeAddr]
+			_, existed := prev.nodes[node.NodeAddr]
+			alreadyJournaled := committed && existed &&
+				seed.prevStatus == prevNode.status && seed.status == node.Status && seed.epoch == node.Epoch &&
+				seed.seq > cur.nodeWatermark[node.NodeAddr]
+			// The state append is skipped for an already journaled transition; the attention judgement
+			// below is independent, so it still runs.
+			if !alreadyJournaled {
+				seq := cur.nextNodeOrdinalLocked(node.NodeAddr, node.Status)
+				cur.nodeRetained[node.NodeAddr] = true
+				// The locally published entry carries no ledger sequence: its commit position is not
+				// known here, and this process cannot observe the same transition twice in a row, so it
+				// is never the entry suppression needs ordering evidence for.
+				cur.nodeLatest[node.NodeAddr] = nodeSeed{
+					ordinal: seq, prevStatus: prevNode.status, status: node.Status, epoch: node.Epoch,
+				}
+				data := map[string]any{
+					"run_id":        obs.RunID,
+					"namespace":     namespace,
+					"node_addr":     node.NodeAddr,
+					"node_kind":     node.NodeKind,
+					"prev_status":   prevNode.status,
+					"status":        node.Status,
+					"epoch":         node.Epoch,
+					"work_branch":   node.WorkBranch,
+					"error_message": nodeErrorSummary(node.ErrorMessage),
+				}
+				pending = append(pending, mcpjournal.AppendEntry{
+					EventID:   fmt.Sprintf("evt_node_%s_%s_%s_%d", obs.RunID, node.NodeAddr, node.Status, seq),
+					Name:      EventNodeStateChanged,
+					Namespace: namespace,
+					RunID:     obs.RunID,
+					NodeAddr:  node.NodeAddr,
+					Timestamp: now,
+					Data:      mustJSON(data),
+				})
+			}
+		}
+		cur.nodes[node.NodeAddr] = next
+		reason := attentionReason(prevNode, node)
+		if nodeEventsSuppressed || reason == "" {
+			continue
+		}
 		data := map[string]any{
 			"run_id":           obs.RunID,
 			"namespace":        namespace,
@@ -408,40 +561,103 @@ func (i *EventIngestor) ObserveRun(ctx context.Context, obs RunObservation) erro
 	return nil
 }
 
-// seedRunStateSeqLocked recovers a run's status-transition ordinal from the shared ledger so event
-// ids stay stable across restarts and replica handoffs.
-func (i *EventIngestor) seedRunStateSeqLocked(ctx context.Context, runID string) (uint64, error) {
+// nextNodeOrdinalLocked mints the next transition ordinal for one (address, status) pair and raises
+// the run's high-water mark. The ordinal is the occurrence index of that status for that address, so
+// it does not depend on how many intermediate snapshots this replica happened to observe.
+func (r *observedRun) nextNodeOrdinalLocked(addr, status string) uint64 {
+	key := nodeStatusKey(addr, status)
+	seq := r.nodeOrdinals[key] + 1
+	// With no retained entry for the address there is no per-status history to continue from, so the
+	// run-wide high-water mark becomes the floor: a rebirth must not reuse an ordinal that has already
+	// left the retention window.
+	if !r.nodeRetained[addr] && seq <= r.nodeHighWater {
+		seq = r.nodeHighWater + 1
+	}
+	r.nodeOrdinals[key] = seq
+	if seq > r.nodeHighWater {
+		r.nodeHighWater = seq
+	}
+	return seq
+}
+
+// seedTransitionSeqLocked recovers a run's durable transition ordinals from the shared ledger so
+// event ids stay stable across restarts and replica handoffs. The run-status ordinal and the
+// per-node state come from one scan because both live in the same retained window: a process-local
+// counter would restart at zero and let the idempotent journal suppress a genuinely new transition.
+func (i *EventIngestor) seedTransitionSeqLocked(ctx context.Context, runID string) (uint64, nodeLedgerSeed, error) {
+	seed := nodeLedgerSeed{
+		ordinals: make(map[string]uint64),
+		latest:   make(map[string]nodeSeed),
+		retained: make(map[string]bool),
+	}
 	head, err := i.journal.Query(ctx, &mcpjournal.QueryReq{})
 	if err != nil {
-		return 0, err
+		return 0, seed, err
 	}
 	if head == nil || head.JournalEpoch == "" {
-		return 0, nil
+		return 0, seed, nil
 	}
 	cursor := mcpjournal.EncodeCursor(head.JournalEpoch, 0)
 	var seeded uint64
+	latestAt := make(map[string]uint64)
 	for page := 0; page < 16; page++ {
 		resp, err := i.journal.Query(ctx, &mcpjournal.QueryReq{Cursor: cursor, MaxEvents: mcpjournal.MaxPollEvents})
 		if err != nil {
-			return 0, err
+			return 0, seed, err
 		}
 		if resp == nil {
-			return seeded, nil
+			return seeded, seed, nil
 		}
 		for _, entry := range resp.Entries {
-			if entry.Name != EventRunStateChanged || entry.RunID != runID {
+			if entry.RunID != runID {
 				continue
 			}
-			if ordinal, ok := runStateOrdinal(entry.EventID); ok && ordinal > seeded {
-				seeded = ordinal
+			ordinal, ok := runStateOrdinal(entry.EventID)
+			if !ok {
+				continue
+			}
+			switch entry.Name {
+			case EventRunStateChanged:
+				if ordinal > seeded {
+					seeded = ordinal
+				}
+			case EventNodeStateChanged:
+				data := decodeData(entry.Data)
+				addr := entry.NodeAddr
+				if addr == "" {
+					addr = asString(data["node_addr"])
+				}
+				if addr == "" {
+					continue
+				}
+				status := asString(data["status"])
+				if key := nodeStatusKey(addr, status); ordinal > seed.ordinals[key] {
+					seed.ordinals[key] = ordinal
+				}
+				if ordinal > seed.highWater {
+					seed.highWater = ordinal
+				}
+				seed.retained[addr] = true
+				// The last committed transition is the newest entry in ledger order, not the one with
+				// the highest ordinal: ordinals are scoped per status now, so they are not ordered.
+				if entry.Seq >= latestAt[addr] {
+					latestAt[addr] = entry.Seq
+					seed.latest[addr] = nodeSeed{
+						ordinal:    ordinal,
+						prevStatus: asString(data["prev_status"]),
+						status:     status,
+						epoch:      asUint64(data["epoch"]),
+						seq:        entry.Seq,
+					}
+				}
 			}
 		}
 		if !resp.HasMore || resp.Cursor == "" || resp.Cursor == cursor {
-			return seeded, nil
+			return seeded, seed, nil
 		}
 		cursor = resp.Cursor
 	}
-	return seeded, nil
+	return seeded, seed, nil
 }
 
 // runStateOrdinal parses the trailing ordinal of an evt_run_<run_id>_<n> event id.
@@ -455,6 +671,84 @@ func runStateOrdinal(eventID string) (uint64, bool) {
 		return 0, false
 	}
 	return ordinal, true
+}
+
+// maxNodeErrorSummary bounds the error summary carried by a node transition, truncation marker
+// included. A gatekeeper failure reason embeds the failing step's raw stdout/stderr, so the journal
+// keeps a short summary instead of shipping stack traces and artifact excerpts through every
+// delivery path.
+const maxNodeErrorSummary = 200
+
+// nodeErrorSummaryMarker is the visible truncation marker; it is part of the published string, so it
+// is counted inside maxNodeErrorSummary rather than appended past it.
+const nodeErrorSummaryMarker = "..."
+
+// nodeErrorSummaryFallback is published when a failure reason opens straight into raw diagnostics, so
+// error_message stays present without ever forwarding captured output.
+const nodeErrorSummaryFallback = "node failed"
+
+// diagnosticBoundaryPrefixes open a machine-generated diagnostic block. Everything from such a line
+// onward is captured output, not prose, so the projection stops there instead of relying on a length
+// budget: short stdout or a stack frame near the start of the reason would otherwise survive.
+var diagnosticBoundaryPrefixes = []string{
+	"- stdout:", "- stderr:", "- output:", "- traceback", "- panic:",
+	"stdout:", "stderr:", "output:", "traceback", "panic:",
+	"goroutine ", "---", "===", "```",
+}
+
+// nodeErrorSummary projects a raw failure reason onto one bounded prose line. It keeps the
+// human-readable header a formatter put in front of the diagnostics and drops the captured
+// diagnostics themselves, so the result is independent of how much output the failing step produced.
+func nodeErrorSummary(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return ""
+	}
+	text := errorProse(raw)
+	if text == "" {
+		return nodeErrorSummaryFallback
+	}
+	if len(text) <= maxNodeErrorSummary {
+		return text
+	}
+	cut := maxNodeErrorSummary - len(nodeErrorSummaryMarker)
+	for cut > 0 && !utf8.RuneStart(text[cut]) {
+		cut--
+	}
+	return strings.TrimSpace(text[:cut]) + nodeErrorSummaryMarker
+}
+
+// errorProse keeps only the leading prose of a failure reason: it normalises line endings, stops at
+// the first structural diagnostic boundary, and collapses the surviving lines onto one line.
+func errorProse(raw string) string {
+	raw = strings.ReplaceAll(raw, "\r\n", "\n")
+	raw = strings.ReplaceAll(raw, "\r", "\n")
+	var kept []string
+	for _, line := range strings.Split(raw, "\n") {
+		if isDiagnosticLine(line) {
+			break
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(strings.Fields(strings.Join(kept, " ")), " ")
+}
+
+// isDiagnosticLine reports whether a reason line starts captured output: a blank separator, an
+// indented stack frame, an output marker, or a panic/trace header.
+func isDiagnosticLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if trimmed == "" {
+		return true
+	}
+	if strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "    ") {
+		return true
+	}
+	lower := strings.ToLower(trimmed)
+	for _, prefix := range diagnosticBoundaryPrefixes {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func attentionReason(prev observedNode, cur NodeObservation) string {
@@ -973,7 +1267,7 @@ func matchesEventFilter(entry mcpjournal.Entry, name string, args map[string]any
 		}
 	}
 	switch entry.Name {
-	case EventRunStateChanged:
+	case EventRunStateChanged, EventNodeStateChanged:
 		if states := listArg(args, "target_states"); len(states) > 0 && !containsString(states, asString(data["status"])) {
 			return false
 		}
@@ -1060,6 +1354,36 @@ func containsString(values []string, target string) bool {
 func asString(value any) string {
 	text, _ := value.(string)
 	return text
+}
+
+func asUint64(value any) uint64 {
+	switch typed := value.(type) {
+	case float64:
+		if typed < 0 {
+			return 0
+		}
+		return uint64(typed)
+	case int64:
+		if typed < 0 {
+			return 0
+		}
+		return uint64(typed)
+	case uint64:
+		return typed
+	case int:
+		if typed < 0 {
+			return 0
+		}
+		return uint64(typed)
+	case json.Number:
+		parsed, err := strconv.ParseUint(typed.String(), 10, 64)
+		if err != nil {
+			return 0
+		}
+		return parsed
+	default:
+		return 0
+	}
 }
 
 func firstNonEmpty(values ...string) string {

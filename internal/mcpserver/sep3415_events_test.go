@@ -162,8 +162,10 @@ func TestEventIngestor_StateDiffBoardReplyAndCapacityCooldown(t *testing.T) {
 	assert.Equal(t, []string{
 		"sofa.run.state_changed",
 		"sofa.decision.requested",
+		"sofa.node.state_changed",
 		"sofa.node.attention_needed",
 		"sofa.run.state_changed",
+		"sofa.node.state_changed",
 		"sofa.node.attention_needed",
 		"sofa.run.state_changed",
 		"sofa.decision.resolved",
@@ -177,7 +179,7 @@ func TestEventIngestor_StateDiffBoardReplyAndCapacityCooldown(t *testing.T) {
 		data := eventData(t, ev)
 		assert.Equal(t, ev.Name, data["event_name"])
 		raw := string(ev.Data)
-		for _, forbidden := range []string{"question", "context", "widget_html", "priority", "error_message"} {
+		for _, forbidden := range []string{"question", "context", "widget_html", "priority"} {
 			assert.NotContains(t, raw, forbidden, "event payload leaked %q", forbidden)
 		}
 	}
@@ -313,14 +315,14 @@ func TestSEP3415_PollStreamUmbrellaEventAndStopPublicDrain(t *testing.T) {
 		assert.Equal(t, false, events["listChanged"])
 	})
 
-	t.Run("events/list advertises the seven descriptors", func(t *testing.T) {
+	t.Run("events/list advertises the eight descriptors", func(t *testing.T) {
 		env := decodeMCPBody(t, postMCP(t, url, eventsHeaders(nil), `{"jsonrpc":"2.0","id":1,"method":"events/list"}`))
 		result, ok := env["result"].(map[string]any)
 		require.True(t, ok, "events/list must succeed: %v", env)
 		assert.Equal(t, "complete", result["resultType"])
 		events, ok := result["events"].([]any)
 		require.True(t, ok)
-		require.Len(t, events, 7)
+		require.Len(t, events, 8)
 		names := make([]string, 0, len(events))
 		for _, raw := range events {
 			desc := raw.(map[string]any)
@@ -335,6 +337,7 @@ func TestSEP3415_PollStreamUmbrellaEventAndStopPublicDrain(t *testing.T) {
 			"sofa.decision.resolved",
 			"sofa.node.attention_needed",
 			"sofa.node.board_replied",
+			"sofa.node.state_changed",
 			"sofa.cluster.capacity_alert",
 			"sofa.control.event",
 		}, names)
