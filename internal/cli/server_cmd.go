@@ -104,6 +104,7 @@ func newServerCommand(opts Options) *cobra.Command {
 		mcpMaxActive   int
 		mcpAllowHTTP   bool
 		advertiseIP    string
+		nestedVirt     string
 		schedulerAlg   string
 		bf             blobStoreFlags
 	)
@@ -170,6 +171,10 @@ func newServerCommand(opts Options) *cobra.Command {
 				// Worker capacity belongs to the co-located WorkerDaemon only. A
 				// control-plane-only server launches no worker, so it must never probe
 				// hardware or validate worker reserve/label flags.
+				resolvedNestedVirt, nvErr := ResolveWorkerNestedVirt(nestedVirt, lookup)
+				if nvErr != nil {
+					return &usageError{err: nvErr}
+				}
 				capacityFlags := hostCapacityFlags{
 					MemoryReserve: memoryReserve,
 					CPUReserve:    cpuReserve,
@@ -181,6 +186,7 @@ func newServerCommand(opts Options) *cobra.Command {
 					CDIDegrade:       true,
 					AllowHostSandbox: resolvedAllowHostSandbox,
 					AdvertiseIP:      resolvedAdvertiseIP,
+					NestedVirtMode:   resolvedNestedVirt,
 					Reader:           opts.HostReader,
 				}
 				resolvedHost, err := resolveHostCapacity(ctx, capacityFlags)
@@ -266,6 +272,7 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringSliceVar(&ignoredGPUIDs, "ignored-gpu-ids", nil, "GPU device UUIDs to skip for the --dev worker, comma-separated or repeated (case-insensitive)")
 	cmd.Flags().BoolVar(&disableGPU, "disable-gpu", false, "run the --dev worker as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
 	cmd.Flags().StringVar(&advertiseIP, "advertise-ip", "", "IP address the co-located --dev worker advertises to the UI (overrides auto-detection; env SOFA_WORKER_ADVERTISE_IP)")
+	cmd.Flags().StringVar(&nestedVirt, "nested-virt", "", "Host nested virtualization capability override for the co-located --dev worker (auto, true, or false; env SOFA_WORKER_NESTED_VIRT)")
 	cmd.Flags().DurationVar(&stallTimeout, "stall-timeout", server.DefaultStallTimeout, "harness stall watchdog threshold; 0 disables it (env: SOFA_STALL_TIMEOUT)")
 	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "worker scratch directory for --dev mode (defaults to <state-dir>/worker-tmp)")
 	cmd.Flags().StringVar(&apiToken, "api-token", "", "API Bearer token (env: SOFA_API_TOKEN)")

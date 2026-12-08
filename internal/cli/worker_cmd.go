@@ -51,6 +51,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 		disableGPU     bool
 		allowHost      bool
 		advertiseIP    string
+		nestedVirt     string
 		bf             blobStoreFlags
 	)
 
@@ -69,6 +70,11 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				return &usageError{err: advErr}
 			}
 
+			resolvedNestedVirt, nvErr := ResolveWorkerNestedVirt(nestedVirt, lookup)
+			if nvErr != nil {
+				return &usageError{err: nvErr}
+			}
+
 			capacityFlags := hostCapacityFlags{
 				MemoryReserve:    memoryReserve,
 				CPUReserve:       cpuReserve,
@@ -77,6 +83,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				DisableGPU:       disableGPU,
 				AllowHostSandbox: allowHost,
 				AdvertiseIP:      resolvedAdvertiseIP,
+				NestedVirtMode:   resolvedNestedVirt,
 				Reader:           opts.HostReader,
 			}
 			// A standalone worker hard-fails on a missing NVIDIA CDI spec: a GPU worker that
@@ -308,6 +315,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 	cmd.Flags().BoolVar(&disableGPU, "disable-gpu", false, "run as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
 	cmd.Flags().BoolVar(&allowHost, "allow-host-sandbox", false, `accept "sandbox { runtime = \"host\" }" work on this machine (advertised as "host" in the runtime capability; the control plane must also allow it)`)
 	cmd.Flags().StringVar(&advertiseIP, "advertise-ip", "", "IP address advertised to the control plane and UI (overrides auto-detection; env SOFA_WORKER_ADVERTISE_IP)")
+	cmd.Flags().StringVar(&nestedVirt, "nested-virt", "", "Host nested virtualization capability override (auto, true, or false; env SOFA_WORKER_NESTED_VIRT)")
 	bindBlobStoreFlags(cmd, &bf)
 	return cmd
 }
@@ -338,6 +346,33 @@ func ResolveWorkerAdvertiseIP(flagValue string, lookup func(string) (string, boo
 		return "", fmt.Errorf("invalid %s %q: %w", EnvWorkerAdvertiseIP, strings.TrimSpace(raw), err)
 	}
 	return normalized, nil
+}
+
+// EnvWorkerNestedVirt is the environment twin of --nested-virt.
+const EnvWorkerNestedVirt = "SOFA_WORKER_NESTED_VIRT"
+
+// ResolveWorkerNestedVirt applies the documented precedence: an explicit flag beats the
+// environment, which beats auto-detection.
+func ResolveWorkerNestedVirt(flagValue string, lookup func(string) (string, bool)) (sysinfo.NestedVirtMode, error) {
+	if flag := strings.TrimSpace(flagValue); flag != "" {
+		mode, err := sysinfo.ParseNestedVirtMode(flag)
+		if err != nil {
+			return "", fmt.Errorf("invalid --nested-virt %q: %w", flag, err)
+		}
+		return mode, nil
+	}
+	if lookup == nil {
+		return sysinfo.NestedVirtAuto, nil
+	}
+	raw, ok := lookup(EnvWorkerNestedVirt)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return sysinfo.NestedVirtAuto, nil
+	}
+	mode, err := sysinfo.ParseNestedVirtMode(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid %s %q: %w", EnvWorkerNestedVirt, strings.TrimSpace(raw), err)
+	}
+	return mode, nil
 }
 
 // resolveWorkerBlobFlags decides whether `sofa worker` builds a single global blob store.
@@ -413,7 +448,9 @@ type hostCapacityFlags struct {
 	CDISearchDirs []string
 	// AdvertiseIP is the already-validated operator IP override. Empty means auto-detect.
 	AdvertiseIP string
-	Reader      sysinfo.HostReader
+	// NestedVirtMode overrides the auto-detected cpu.nested_virt capability.
+	NestedVirtMode sysinfo.NestedVirtMode
+	Reader         sysinfo.HostReader
 	// GPUProbe overrides the zero-CGo GPU probe. Nil falls back to hostGPUProbe.
 	GPUProbe func(context.Context, sysinfo.GPUProbeOptions) ([]wontonsched.NodeDeviceGroup, error)
 }
@@ -461,6 +498,7 @@ func resolveHostCapacity(ctx context.Context, flags hostCapacityFlags) (resolved
 		Meta:             meta,
 		AllowHostSandbox: flags.AllowHostSandbox,
 		AdvertiseIP:      flags.AdvertiseIP,
+		NestedVirtMode:   flags.NestedVirtMode,
 	})
 	devices, gpuErr := probeHostDevices(ctx, flags)
 	resolved := resolvedHostCapacity{Attributes: info.Attributes, Devices: devices}
