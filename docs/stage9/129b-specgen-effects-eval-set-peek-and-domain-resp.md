@@ -18,13 +18,15 @@
    - **精确方案（严禁在锁外 `boundActor` 无锁改写 `r.actorID` 引发 `-race` 竞争）**：
      - `actorrt.Config` 新增可选只读回调 `ActorIDFunc func() string`（生成代码或手写构造器传入 `a.ID`）；
      - `Runtime.resolveActorID(supplied string) (string, error)`：若构造期静态 `r.actorID != ""`，要求非空 `supplied == r.actorID` 并返回 `r.actorID`；若静态 `r.actorID == ""`，通过 `r.cfg.ActorIDFunc()` 读取 Dapr 已注入的当前实例 ID `liveID`（若非空 `supplied != ""` 且 `liveID != ""` 且 `supplied != liveID` 仍返回 `ErrActorIDMismatch`），并将解析出的 `effectiveID` 显式传给 `registerAckReminder(ctx, effectiveID)` 与 `unregisterAckReminder(ctx, effectiveID)`！
-   - **标准导出 `AckOutbox` 方法**：`gen_go.go` 为每个生成 Actor 自动生成导出方法：
-     ```go
-     func (a *<ActorType>) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) (*protocol.AckOutboxResp, error) {
-         return a.rt.AckOutbox(ctx, &a.turnMu, a.GetStateManager(), a.ID(), default<CtrlType>(), *new(<DomainType>), req)
-     }
-     ```
-     确保 `RelayBus` 投递结算在所有生成 Actor 上开箱即用。
+   - **标准导出 `AckOutbox` 方法与无 `RelayPublisher` 时的 `ClientProvider` 直调回退优先级**：
+     - `gen_go.go` 为每个生成 Actor 自动生成导出方法：
+       ```go
+       func (a *<ActorType>) AckOutbox(ctx context.Context, req *protocol.AckOutboxReq) (*protocol.AckOutboxResp, error) {
+           return a.rt.AckOutbox(ctx, &a.turnMu, a.GetStateManager(), a.ID(), default<CtrlType>(), *new(<DomainType>), req)
+       }
+       ```
+       确保 `RelayBus` 投递结算在所有生成 Actor 上开箱即用；
+     - **修复 `FlushHeadOutbox` 分支优先级（`internal/actorrt/runtime.go:183-199`）**：将 `case r.cfg.Fallback.DeliverOutbox != nil:` 置于 `case r.cfg.HasDaprClient:` **之前**！这样在只注入了 `ClientProvider` 而未注入 `RelayPublisher` 的跨包 Dapr 集成测试（如 `run_integration_test`、`node_integration_test`、`daemon_integration_test`）中，Actor 可将基于 `ClientProvider` 的 Dapr 直调投递函数注入 `Fallback.DeliverOutbox`，使回合尾与 `ReminderCall` 的 `FlushHeadOutbox` 真正完成通知投递并清出 Outbox，绝不会因 `HasDaprClient` 空返回而挂死。
 
 2. **修复 `s.Emit` 使用 `len(nextOutbox)` 导致队首消费后 `MessageID` 回卷碰撞误删未发通知**：
    - **现状隐患**：`renderEmit` 原先硬编码 `MessageID: strconv.Itoa(len(nextOutbox))`。当 `"0"`、`"1"` 入队且 `"0"` 被 `AckOutbox` 移除后，下一条新通知会再次拿到 `"1"`；随后旧 `"1"` 的迟到/正常 Ack 会在 `actorrt.AckOutbox` 无 `break` 循环中把新旧两条 `"1"` 一并误删！
@@ -56,7 +58,7 @@
 
 6. **修复跨 `SingleFlight` 方法 `s.WakeSelf("OtherMethod", ...)` 的无总线同步回环 + 修复 `gen_tla.go` `Live_<Action>Progress` 硬绑首个 `Seq` 的假违例**：
    - **Go 端跨方法 `WakeSelf` 同步回环**：在 `gen_go.go` 中，`renderWakeSelf` 当目标方法就是**当前 `SingleFlight` 方法自身**时，置 `a.sfWake_<self> = true` 由同栈帧 `for` 循环继续跑并调 `a.publishWake`；当目标方法是**本 Actor 另一个 `SingleFlight` 方法**（例如 `OnTryDispatch` 占槽落盘 `"CLAIMED"` 后调 `s.WakeSelf("LaunchClaimed", ...)`，或调 `s.WakeSelf("SweepReleases", ...)`）时，若 `a.rt.Config().RelayPublisher != nil` 则走异步 `PublishWake`，**若 `RelayPublisher == nil`（无消息总线的同步模式 / 内存单测）则在释放 `a.turnMu` 后的尾钩子按方法名同步触发目标 `SingleFlight` 方法**，彻底杜绝同步单测下跨方法 `WakeSelf` 静默丢唤醒！
-   - **TLA+ 端 `renderLiveness` 精准前提修复**：修复 `gen_tla.go:2026` 硬编码把所有 `SingleFlight` 动作的 `Live_<Action>Progress` 触发条件绑在第一个 `Seq` 字段（`Len(state.queue) > 0`）上的缺陷（否则当 `Queue` 非空但 `PendingReleases == {}` 时，`Live_SweepReleasesProgress` 100% 触发 TLC 假违例！）。改为将该 `SingleFlight` 动作 **`Stage0` 自身的启用条件**（`wakePrecondition` `/\` `preGuards`，若含 `SetPeek` 量词则为其非空存在条件）作为 `Live_<Action>Progress` 的蕴含前件。
+   - **TLA+ 端 `renderLiveness` 精准业务前件修复（严禁混入 `wakePrecondition`！）**：修复 `gen_tla.go:2026` 硬编码把所有 `SingleFlight` 动作的 `Live_<Action>Progress` 触发条件绑在第一个 `Seq` 字段（`Len(state.queue) > 0`）上的缺陷（否则当 `Queue` 非空但 `PendingReleases == {}` 时，`Live_SweepReleasesProgress` 100% 触发 TLC 假违例）。改为**仅以该 `SingleFlight` 动作自身的业务状态前置守卫 `preGuards`（若含 `SetPeek(ctrl.F)` 则合取集合非空条件 `Cardinality(state.<f>) > 0`；当 `preGuards` 为空时退回首个 `Seq` 非空或 `TRUE`）作为 `Live_<Action>Progress` 的蕴含前件，严禁将 `wakePrecondition`（`sf_<act>_wake = TRUE` 或 `reminders`）放进蕴含前件**——否则一旦某分支漏写 `s.WakeSelf`，饿死状态下前件恒为 `FALSE` 会使活性公式退化为空洞恒真（Vacuously True），导致负向对照门禁 `TestFormal_NegativeControlMissingWakeSelfCaughtByTLC` 失效！
 
 7. **标准化的 `DispatchReminder` 多路路由生成**：
    - 为所有带 `//sofa:rpc ... reminder=<reminder-name>` 的动作在 `*_actor.gen.go` 中自动生成 `DispatchReminder(ctx context.Context, reminderName string, raw []byte) (bool, error)`，按 `reminderName` 精确路由至对应导出方法（自动处理 `actorrt.ReminderEnvelope` 的 `Epoch` 解码或零值指针请求 `&Req{}` 构造），手写 `ReminderCall` 仅需数行即可桥接全部业务定时器与 `FlushHeadOutbox`。

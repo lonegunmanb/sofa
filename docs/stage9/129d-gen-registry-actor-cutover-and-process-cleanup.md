@@ -21,7 +21,7 @@
    - 将完整 `wontonsched` 多维打分、GPU/MIG 设备账本、亲和性约束、`PendingQueue` 与防饿死 `ActiveDrain` 排空预留封装进 100% 纯函数包 `internal/actor/gen/registry/domain`（`0` 告警通过 `cmd/hookspurity`，**`internal/third_party/wontonsched` 一行不改**）；
    - 外层 `internal/actor/gen/registry/actor.go` 显式实现：
      - `SetStateManager(sm actor.StateManagerContext)`（当 `ClientProvider != nil` 时绑定 `daprhost.NewActorStateManager(a.Type(), a.ID(), c)`）；
-     - `ReminderCall(reminderName string, raw []byte, _, _ string)`（调用 `a.DispatchReminder` 执行存活清扫与过期 `ActiveDrain` 清理，并顺带调用 `a.flushOutbox(ctx, a.GetStateManager())` 重投未确认的 `REGISTRY_TO_OWNER` `OnWorkerDead` 通知；配置 `TransformOutgoing` 按 `CorrelationID` 填入完整 `WorkerDeadNotification` JSON 载荷，同时兼容唤醒新 `gen/merge` 与未迁移的老 `NodeActor`！）；
+     - `ReminderCall(reminderName string, raw []byte, _, _ string)`（调用 `a.DispatchReminder` 执行存活清扫与过期 `ActiveDrain` 清理，并顺带调用 `a.flushOutbox(ctx, a.GetStateManager())` 重投未确认的 `REGISTRY_TO_OWNER` `OnWorkerDead` 通知；配置 `TransformOutgoing` 按 `CorrelationID` 填入完整 `WorkerDeadNotification` JSON 载荷；且当 `opts.RelayPublisher == nil` 时，将基于 `DeadNotifier` 或 `ClientProvider` Dapr Actor 直调 `OnWorkerDead` 的投递函数注入 `actorrt.Config.Fallback.DeliverOutbox`，确保无 `RelayBus` 的 `run`/`node`/`daemon` 跨包集成测试与内存单测均能实时投递并清空死亡通知，同时兼容唤醒新 `gen/merge` 与未迁移的老 `NodeActor`！）；
      - 旧同步 `Prober` 兼容：当 `Options.ProbeDispatcher == nil && Options.Prober != nil` 时，`effects.go` 在释放 `a.turnMu` 后同步执行 `Prober.Ping` 并立即携 `ProbeNonce` 回调 `a.ReportProbeResults(ctx, ...)`；
    - **彻底删除**未接线的过渡影子目录 `internal/actor/process/`。
 3. **控制面、全仓 5 处跨包集成测试与 GitHub Actions CI 工作流全量对齐（零死角）**：

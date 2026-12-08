@@ -57,8 +57,8 @@ type MergeCtrl struct {
 为避免在单个动作的 `if/else` 嵌套分支内塞入多个切点导致 TLA+ 程序计数器复杂化，将后台编排拆为 **3 个顶层各仅含 1 个切点的 `SingleFlight` 动作**（借助分片 `129b` 已打通的跨方法 `WakeSelf` 异步总线 + 无总线同步回环双模机制，同步单测与线上异步 `RelayBus` 行为 100% 一致）：
 
 1. **`OnTryDispatch`**（`//sofa:rpc method=TryDispatch req=*mergetypes.TryDispatchReq resp=*mergetypes.TryDispatchResp coalesced_resp=coalescedTryDispatchResp reminder=merge-slot-retry`，首行 `s.SingleFlight()`）：
-   - 若 `ctrl.DispatchPhase == "CLAIMED"`：直接触发 `s.WakeSelf("LaunchClaimed", "resume_claimed")` 返回（崩溃重启后 `"merge-slot-retry"` 定时器触发时能自动恢复未完成启动的 `CLAIMED` 票据！）；
-   - 顶层前置条件：`s.Require(ctrl.DispatchPhase == "IDLE" && ctrl.InFlight == "none" && actorspec.SeqLen(ctrl.Queue) > 0)`；
+   - 顶层前置条件（严禁在 `s.Require` 前写任何 `if` 语句以免违反 `[SPEC002]` 或被 `gen_tla.go:isCutStage` 截断；进程崩溃在 `"CLAIMED"` 态的自愈唤醒统一由外层 `ReminderCall` 顺带调用 `a.LaunchClaimed(ctx, nil)` 完成）：
+     `s.Require(ctrl.DispatchPhase == "IDLE" && ctrl.InFlight == "none" && actorspec.SeqLen(ctrl.Queue) > 0)`；
    - 顶层双 `PinID`（由 `129b` 多 `PinID` 槽位支持）：
      ```go
      ticketID := actorspec.PinID(actorspec.SeqHead(ctrl.Queue))
@@ -98,10 +98,11 @@ type MergeCtrl struct {
 - **`domain` 包 100% 纯净（严禁在 `internal/actor/gen/merge/domain` 放 `sync.Map` 或可变接收者字段）**：
   - `hookspurity` 规则 `HP001` 禁止 `domain` 导入 `sync`，`HP005` 禁止领域服务结构体持有任何 `map`/指针/函数字段！
   - 因此 `internal/actor/gen/merge/domain` 只暴露纯数据结构 `MergeDomain`（含 `Clone() MergeDomain`）与纯无状态计算函数；锁外 `Effects` 产出的瞬态数据（明文 `resolvedEnv`、获批 `*registry.ClaimSlotResp`、预检 `errMsg`）保存在外层包 `internal/actor/gen/merge/effects.go`（`package merge`，不受 `hookspurity` 限制）的并发安全瞬态表中，由同属外层包的薄适配器 `mergeLogicAdapter`（实现 `MergeDomainLogic`）在 `a.turnMu` 锁内取出并作为纯值参数传给 `domain` 纯函数落入 `nextDom`！
-- **外层 `internal/actor/gen/merge/actor.go` 必须显式补齐的 3 个 Dapr 运行时桥接方法**：
+- **外层 `internal/actor/gen/merge/actor.go` 必须显式补齐的 4 项 Dapr 运行时桥接细节**：
   1. `SetStateManager(sm actor.StateManagerContext)`：当 `opts.ClientProvider != nil` 且 `c := opts.ClientProvider(); c != nil` 时，绑定 `daprhost.NewActorStateManager(a.Type(), a.ID(), c)`（保障 `sofa server --dev` 正常落盘，单测未传 `ClientProvider` 时走直接注入的 `sm`）；
-  2. `ReminderCall(reminderName string, raw []byte, dueTime string, period string)`：当 `reminderName == DefaultAckRetryReminderName` 时调用 `a.flushOutbox(ctx, a.GetStateManager())`；当 `reminderName == DefaultClaimReleaseRetryReminderName` 且 `PendingReleases` 已空时注销该定时器，否则调用生成的 `a.DispatchReminder(ctx, reminderName, raw)`；
-  3. `TransformOutgoing` 配置钩子：按 `env.CorrelationID` 从 `dom.PendingNotices` 取出 `MergeCandidateNotification`，当 `notice.MergeEpoch == ctrl.LatestEpoch && dom.LatestTargetSHA != ""` 且合并成功时动态刷新 `LatestTargetSHA` 后序列化进 `env.Payload`（严格对齐存量同世代 SHA 刷新语义）。
+  2. `ReminderCall(reminderName string, raw []byte, dueTime string, period string)`：当 `reminderName == DefaultAckRetryReminderName` 时调用 `a.flushOutbox(ctx, a.GetStateManager())`；当 `reminderName == DefaultClaimReleaseRetryReminderName` 且 `PendingReleases` 已空时注销该定时器；当 `reminderName == DefaultSlotRetryReminderName`（或自定义槽位重试定时器名）时，依次调用 `a.DispatchReminder(ctx, reminderName, raw)` 与 `_, _ = a.LaunchClaimed(ctx, nil)`（非 `"CLAIMED"` 态下首行 `s.Require` 微秒级无副作用早退，崩溃重启停在 `"CLAIMED"` 态则立即恢复阶段 2 派发！）；其余情况调用 `a.DispatchReminder(ctx, reminderName, raw)`；
+  3. `TransformOutgoing` 配置钩子：按 `env.CorrelationID` 从 `dom.PendingNotices` 取出 `MergeCandidateNotification`，当 `notice.MergeEpoch == ctrl.LatestEpoch && dom.LatestTargetSHA != ""` 且合并成功时动态刷新 `LatestTargetSHA` 后序列化进 `env.Payload`（严格对齐存量同世代 SHA 刷新语义）；
+  4. **无 `RelayPublisher` 时的 `Fallback.DeliverOutbox` 直调回退**：当 `opts.RelayPublisher == nil`（包括仅注入 `RunNotifier` 的单元测试，以及仅注入 `ClientProvider` 而未配 `RelayPublisher` 的 `run_integration_test.go` 等跨包 Dapr 集成测试）时，将基于 `runNotifier.OnMergeCandidateFinished`（由 `ClientProvider` 合成或测试注入）的同步投递适配器挂入 `actorrt.Config.Fallback.DeliverOutbox`（配合 `129b` 中 `Fallback.DeliverOutbox` 优先于 `HasDaprClient` 的分支顺序），确保无 `RelayBus` 时合并结果通知同样 100% 投递结算！
 
 ---
 
