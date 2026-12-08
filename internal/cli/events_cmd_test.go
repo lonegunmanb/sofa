@@ -1087,3 +1087,296 @@ func TestCLIEventsWatch_CursorResumeCountTimeout(t *testing.T) {
 		assert.Empty(t, stdout)
 	})
 }
+
+// waitSubscriptionNames returns the event_names the wait asked the aggregate to deliver.
+func waitSubscriptionNames(t *testing.T, fake *stage8Fake) []any {
+	t.Helper()
+	polls := fake.callsOf("events/poll")
+	require.NotEmpty(t, polls)
+	arguments, ok := polls[0].Params["arguments"].(map[string]any)
+	require.True(t, ok, "poll arguments: %v", polls[0].Params)
+	names, ok := arguments["event_names"].([]any)
+	require.True(t, ok, "the wait subscribes to the aggregate with an event_names filter: %v", arguments)
+	return names
+}
+
+func waitingHumanSnapshot(outputs map[string]any) map[string]any {
+	detail := snapshotJSON("WAITING_HUMAN", outputs)
+	detail["nodes"] = []any{map[string]any{"address": "worker.alpha", "status": "WAITING_HUMAN"}}
+	return detail
+}
+
+// TestCLIRunsWait_WaitingHumanExitCode3 covers GitHub issue #24: a run parked on a human decision
+// ends the wait promptly with the settled snapshot on stdout and the dedicated exit code 3, whether
+// it is discovered at startup, through the run projection, through a decision card, or by a
+// reconciling snapshot read.
+func TestCLIRunsWait_WaitingHumanExitCode3(t *testing.T) {
+	t.Parallel()
+
+	t.Run("already WAITING_HUMAN at startup prints the snapshot and exits 3", func(t *testing.T) {
+		t.Parallel()
+		fake := newStage8Fake(t)
+		fake.onPoll(func(map[string]any) map[string]any {
+			return map[string]any{"resultType": "complete", "events": []any{}, "cursor": "v1:ep:4"}
+		})
+		fake.onSnapshot(func(*http.Request, string) (int, any) {
+			return http.StatusOK, waitingHumanSnapshot(map[string]any{
+				"answer": map[string]any{"name": "answer", "value": "42"},
+			})
+		})
+
+		code, stdout, stderr := runWithFake(t, fake, "", "runs", "wait", "r1")
+
+		require.Equal(t, 3, code, "a parked run must exit 3; stderr=%s", stderr)
+		assert.Empty(t, stderr, "exit 3 is an outcome, not an error line")
+		payload := decodeLine(t, singleLine(t, stdout))
+		assert.Equal(t, "WAITING_HUMAN", payload["status"])
+		assert.Equal(t, "r1", payload["run_id"])
+
+		assert.Equal(t, []string{"events/poll", "snapshot"}, fake.kinds(),
+			"a run parked before the subscription opened needs no stream")
+		assert.Empty(t, fake.callsOf("events/stream"))
+		requireNoCacheSnapshots(t, fake)
+	})
+
+	t.Run("--output outputs still exits 3 with the parked outputs", func(t *testing.T) {
+		t.Parallel()
+		fake := newStage8Fake(t)
+		fake.onPoll(func(map[string]any) map[string]any {
+			return map[string]any{"resultType": "complete", "events": []any{}, "cursor": "v1:ep:4"}
+		})
+		fake.onSnapshot(func(*http.Request, string) (int, any) {
+			return http.StatusOK, waitingHumanSnapshot(map[string]any{
+				"partial": map[string]any{"name": "partial", "value": "draft"},
+			})
+		})
+
+		code, stdout, stderr := runWithFake(t, fake, "", "runs", "wait", "r1", "--output", "outputs")
+
+		require.Equal(t, 3, code, "stderr=%s", stderr)
+		assert.Empty(t, stderr)
+		outputs := decodeLine(t, singleLine(t, stdout))
+		partial, ok := outputs["partial"].(map[string]any)
+		require.True(t, ok, "outputs payload: %v", outputs)
+		assert.Equal(t, "draft", partial["value"])
+	})
+
+	t.Run("WAITING_HUMAN run state event settles after one final read", func(t *testing.T) {
+		t.Parallel()
+		fake := newStage8Fake(t)
+		fake.onPoll(func(map[string]any) map[string]any {
+			return map[string]any{"resultType": "complete", "events": []any{}, "cursor": "v1:ep:5"}
+		})
+		fake.onSnapshot(func(*http.Request, string) (int, any) {
+			if fake.snapshotCount() == 1 {
+				return http.StatusOK, snapshotJSON("RUNNING", nil)
+			}
+			return http.StatusOK, waitingHumanSnapshot(map[string]any{
+				"answer": map[string]any{"name": "answer", "value": "42"},
+			})
+		})
+		fake.onStream(func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+			sseActiveFrame(w, "v1:ep:5", false)
+			sseEventFrame(w, "evt_run_r1_6", "sofa.run.state_changed", "v1:ep:6", map[string]any{
+				"run_id": "r1", "prev_status": "RUNNING", "status": "WAITING_HUMAN",
+			})
+			blockUntilDisconnect(r)
+		})
+
+		code, stdout, stderr := runWithFake(t, fake, "", "runs", "wait", "r1")
+
+		require.Equal(t, 3, code, "stderr=%s", stderr)
+		assert.Empty(t, stderr)
+		payload := decodeLine(t, singleLine(t, stdout))
+		assert.Equal(t, "WAITING_HUMAN", payload["status"])
+		assert.Contains(t, stdout, `"answer"`, "the final read supplies the settled outputs")
+		assert.Equal(t, 2, fake.snapshotCount(), "the event is followed by exactly one final read")
+
+		streams := fake.callsOf("events/stream")
+		require.Len(t, streams, 1)
+		assert.Equal(t, "sofa.control.event", streams[0].Params["name"],
+			"the wait watches the run projection and the decision card on one cursor")
+		names := waitSubscriptionNames(t, fake)
+		assert.ElementsMatch(t, []any{"sofa.run.state_changed", "sofa.decision.requested"}, names)
+	})
+
+	t.Run("decision card event reconciles before it can settle the wait", func(t *testing.T) {
+		t.Parallel()
+		fake := newStage8Fake(t)
+		fake.onPoll(func(map[string]any) map[string]any {
+			return map[string]any{"resultType": "complete", "events": []any{}, "cursor": "v1:ep:5"}
+		})
+		fake.onSnapshot(func(*http.Request, string) (int, any) {
+			switch fake.snapshotCount() {
+			case 1:
+				return http.StatusOK, snapshotJSON("RUNNING", nil)
+			default:
+				return http.StatusOK, waitingHumanSnapshot(nil)
+			}
+		})
+		fake.onStream(func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+			sseActiveFrame(w, "v1:ep:5", false)
+			sseEventFrame(w, "evt_decreq_r1_card1", "sofa.decision.requested", "v1:ep:6", map[string]any{
+				"card_id": "card1", "run_id": "r1", "node_addr": "worker.alpha",
+				"decision_kind": "request_decision",
+			})
+			blockUntilDisconnect(r)
+		})
+
+		code, stdout, stderr := runWithFake(t, fake, "", "runs", "wait", "r1")
+
+		require.Equal(t, 3, code, "stderr=%s", stderr)
+		assert.Empty(t, stderr)
+		assert.Equal(t, "WAITING_HUMAN", decodeLine(t, singleLine(t, stdout))["status"])
+		assert.Equal(t, 2, fake.snapshotCount(),
+			"the decision card is not authoritative: it settles only after the run projection agrees")
+	})
+
+	t.Run("a heartbeat snapshot discovering WAITING_HUMAN settles with exit 3", func(t *testing.T) {
+		t.Parallel()
+		fake := newStage8Fake(t)
+		fake.onPoll(func(map[string]any) map[string]any {
+			return map[string]any{"resultType": "complete", "events": []any{}, "cursor": "v1:ep:5"}
+		})
+		fake.onSnapshot(func(*http.Request, string) (int, any) {
+			if fake.snapshotCount() == 1 {
+				return http.StatusOK, snapshotJSON("RUNNING", nil)
+			}
+			return http.StatusOK, waitingHumanSnapshot(nil)
+		})
+		fake.onStream(func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+			sseActiveFrame(w, "v1:ep:5", false)
+			sseHeartbeatFrame(w, "v1:ep:5")
+			blockUntilDisconnect(r)
+		})
+
+		code, stdout, stderr := runWithFake(t, fake, "", "runs", "wait", "r1")
+
+		require.Equal(t, 3, code, "stderr=%s", stderr)
+		assert.Empty(t, stderr)
+		assert.Equal(t, "WAITING_HUMAN", decodeLine(t, singleLine(t, stdout))["status"])
+	})
+}
+
+// TestCLIRunsWait_IgnoreWaitingHuman keeps the opt-in escape hatch: --ignore-waiting-human waits
+// past every human intervention until the run settles terminally.
+func TestCLIRunsWait_IgnoreWaitingHuman(t *testing.T) {
+	t.Parallel()
+
+	t.Run("already WAITING_HUMAN keeps waiting until SUCCEEDED", func(t *testing.T) {
+		t.Parallel()
+		fake := newStage8Fake(t)
+		fake.onPoll(func(map[string]any) map[string]any {
+			return map[string]any{"resultType": "complete", "events": []any{}, "cursor": "v1:ep:4"}
+		})
+		fake.onSnapshot(func(*http.Request, string) (int, any) {
+			if fake.snapshotCount() == 1 {
+				return http.StatusOK, waitingHumanSnapshot(nil)
+			}
+			return http.StatusOK, snapshotJSON("SUCCEEDED", map[string]any{
+				"answer": map[string]any{"name": "answer", "value": "42"},
+			})
+		})
+		fake.onStream(func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+			sseActiveFrame(w, "v1:ep:4", false)
+			sseEventFrame(w, "evt_run_r1_5", "sofa.run.state_changed", "v1:ep:5", map[string]any{
+				"run_id": "r1", "prev_status": "WAITING_HUMAN", "status": "RUNNING",
+			})
+			sseEventFrame(w, "evt_run_r1_6", "sofa.run.state_changed", "v1:ep:6", map[string]any{
+				"run_id": "r1", "prev_status": "RUNNING", "status": "SUCCEEDED",
+			})
+			blockUntilDisconnect(r)
+		})
+
+		code, stdout, stderr := runWithFake(t, fake, "", "runs", "wait", "r1", "--ignore-waiting-human")
+
+		require.Equal(t, 0, code, "stderr=%s", stderr)
+		assert.Empty(t, stderr)
+		payload := decodeLine(t, singleLine(t, stdout))
+		assert.Equal(t, "SUCCEEDED", payload["status"])
+		assert.Contains(t, stdout, `"answer"`)
+	})
+
+	t.Run("WAITING_HUMAN transitions are ignored until a terminal event", func(t *testing.T) {
+		t.Parallel()
+		fake := newStage8Fake(t)
+		fake.onPoll(func(map[string]any) map[string]any {
+			return map[string]any{"resultType": "complete", "events": []any{}, "cursor": "v1:ep:5"}
+		})
+		fake.onSnapshot(func(*http.Request, string) (int, any) {
+			if fake.snapshotCount() == 1 {
+				return http.StatusOK, snapshotJSON("RUNNING", nil)
+			}
+			return http.StatusOK, snapshotJSON("FAILED", nil)
+		})
+		fake.onStream(func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+			sseActiveFrame(w, "v1:ep:5", false)
+			sseEventFrame(w, "evt_run_r1_6", "sofa.run.state_changed", "v1:ep:6", map[string]any{
+				"run_id": "r1", "status": "WAITING_HUMAN",
+			})
+			sseEventFrame(w, "evt_run_r1_7", "sofa.run.state_changed", "v1:ep:7", map[string]any{
+				"run_id": "r1", "status": "FAILED",
+			})
+			blockUntilDisconnect(r)
+		})
+
+		code, stdout, stderr := runWithFake(t, fake, "", "runs", "wait", "r1", "--ignore-waiting-human")
+
+		assert.Equal(t, 1, code, "a FAILED run is still a failure: %s", stderr)
+		assert.Equal(t, "FAILED", decodeLine(t, singleLine(t, stdout))["status"])
+	})
+
+	t.Run("a decision card alone never reconciles or settles", func(t *testing.T) {
+		t.Parallel()
+		fake := newStage8Fake(t)
+		fake.onPoll(func(map[string]any) map[string]any {
+			return map[string]any{"resultType": "complete", "events": []any{}, "cursor": "v1:ep:5"}
+		})
+		fake.onSnapshot(func(*http.Request, string) (int, any) {
+			if fake.snapshotCount() == 1 {
+				return http.StatusOK, snapshotJSON("RUNNING", nil)
+			}
+			return http.StatusOK, snapshotJSON("SUCCEEDED", nil)
+		})
+		fake.onStream(func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+			sseActiveFrame(w, "v1:ep:5", false)
+			sseEventFrame(w, "evt_decreq_r1_card1", "sofa.decision.requested", "v1:ep:6", map[string]any{
+				"card_id": "card1", "run_id": "r1", "decision_kind": "request_decision",
+			})
+			time.Sleep(100 * time.Millisecond)
+			if fake.snapshotCount() != 1 {
+				t.Errorf("--ignore-waiting-human must not reconcile on a decision card")
+			}
+			sseEventFrame(w, "evt_run_r1_7", "sofa.run.state_changed", "v1:ep:7", map[string]any{
+				"run_id": "r1", "status": "SUCCEEDED",
+			})
+			blockUntilDisconnect(r)
+		})
+
+		code, stdout, stderr := runWithFake(t, fake, "", "runs", "wait", "r1", "--ignore-waiting-human")
+
+		require.Equal(t, 0, code, "stderr=%s", stderr)
+		assert.Equal(t, "SUCCEEDED", decodeLine(t, singleLine(t, stdout))["status"])
+	})
+
+	t.Run("still honours the timeout with 124", func(t *testing.T) {
+		t.Parallel()
+		fake := newStage8Fake(t)
+		fake.onPoll(func(map[string]any) map[string]any {
+			return map[string]any{"resultType": "complete", "events": []any{}, "cursor": "v1:ep:4"}
+		})
+		fake.onSnapshot(func(*http.Request, string) (int, any) {
+			return http.StatusOK, waitingHumanSnapshot(nil)
+		})
+		fake.onStream(func(w http.ResponseWriter, r *http.Request, _ map[string]any) {
+			sseActiveFrame(w, "v1:ep:4", false)
+			blockUntilDisconnect(r)
+		})
+
+		code, stdout, _ := runWithFake(t, fake, "", "runs", "wait", "r1",
+			"--ignore-waiting-human", "--timeout", "40ms")
+
+		assert.Equal(t, 124, code)
+		assert.Empty(t, stdout, "a timed-out wait must not write stdout")
+	})
+}

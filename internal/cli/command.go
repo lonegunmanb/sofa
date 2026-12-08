@@ -24,11 +24,15 @@ import (
 )
 
 const (
-	ExitSuccess   = 0
-	ExitFailure   = 1
-	ExitUsage     = 2
-	ExitTimeout   = 124
-	ExitInterrupt = 130
+	ExitSuccess = 0
+	ExitFailure = 1
+	ExitUsage   = 2
+	// ExitWaitingHuman tells `sofa runs wait` callers the run parked on a human decision instead of
+	// settling. It is neither success (0) nor failure (1): a worker pipeline must be able to branch
+	// on "needs a human" without parsing text.
+	ExitWaitingHuman = 3
+	ExitTimeout      = 124
+	ExitInterrupt    = 130
 )
 
 // Options injects working directory, plugin fetchers, UI handler, and environment lookups for offline testing.
@@ -62,6 +66,14 @@ func (e *timeoutError) Error() string { return e.err.Error() }
 
 func (e *timeoutError) Unwrap() error { return e.err }
 
+// waitingHumanError marks a wait that stopped because the run parked on a human decision. The
+// settled snapshot is already on stdout, so it is a distinct outcome rather than a failure.
+type waitingHumanError struct {
+	runID string
+}
+
+func (e *waitingHumanError) Error() string { return fmt.Sprintf("run %s is WAITING_HUMAN", e.runID) }
+
 // ExitCode maps CLI errors to standard process exit codes.
 func ExitCode(err error) int {
 	if err == nil {
@@ -74,6 +86,10 @@ func ExitCode(err error) int {
 	var timeout *timeoutError
 	if errors.As(err, &timeout) {
 		return ExitTimeout
+	}
+	var waitingHuman *waitingHumanError
+	if errors.As(err, &waitingHuman) {
+		return ExitWaitingHuman
 	}
 	return ExitFailure
 }
@@ -115,7 +131,10 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	if err == nil {
 		return ExitSuccess
 	}
-	if stderr != nil {
+	// A run parked on a human decision is a normal outcome carried by ExitWaitingHuman, and its
+	// settled snapshot already reached stdout; an "error:" line would misreport the signal.
+	var waitingHuman *waitingHumanError
+	if !errors.As(err, &waitingHuman) && stderr != nil {
 		writeError(stderr, err)
 	}
 	if errors.Is(ctx.Err(), context.Canceled) && errors.Is(err, context.Canceled) {

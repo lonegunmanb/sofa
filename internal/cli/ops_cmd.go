@@ -87,20 +87,25 @@ func newRunsCommand(opts Options) *cobra.Command {
 	var waitOutput string
 	var waitReveal bool
 	var waitTimeout time.Duration
+	var waitIgnoreWaitingHuman bool
 	waitCmd := &cobra.Command{
 		Use:   "wait [run_id]",
 		Short: "Block until a run reaches a terminal state and print its result",
 		Long: "Block until one run settles, using a cursor-anchored SEP-3415 stream and " +
-			"`Cache-Control: no-cache` snapshots. Reads run_id from stdin when omitted or `-`.",
+			"`Cache-Control: no-cache` snapshots. Reads run_id from stdin when omitted or `-`. " +
+			"A run that parks on a human decision prints its snapshot and exits with code 3 " +
+			"unless --ignore-waiting-human is set.",
 		Args: usageArgs(cobra.MaximumNArgs(1)),
 		RunE: func(command *cobra.Command, _ []string) error {
-			return runRunsWait(command, opts, waitCF, waitOutput, waitReveal, waitTimeout)
+			return runRunsWait(command, opts, waitCF, waitOutput, waitReveal, waitTimeout, waitIgnoreWaitingHuman)
 		},
 	}
 	bindClientFlags(waitCmd, &waitCF)
 	waitCmd.Flags().StringVar(&waitOutput, "output", "json", "output format: json or outputs")
 	waitCmd.Flags().BoolVar(&waitReveal, "reveal-sensitive", false, "reveal sensitive output values in the snapshot")
 	waitCmd.Flags().DurationVar(&waitTimeout, "timeout", 0, "maximum time to wait for a terminal state (0 = no limit)")
+	waitCmd.Flags().BoolVar(&waitIgnoreWaitingHuman, "ignore-waiting-human", false,
+		"keep waiting past WAITING_HUMAN until a terminal state")
 
 	runsCmd.AddCommand(listCmd, getCmd, waitCmd)
 	return runsCmd
