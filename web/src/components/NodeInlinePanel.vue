@@ -100,6 +100,9 @@ const BOARD_PIN_THRESHOLD_PX = 32
 type Tab = 'logs' | 'config' | 'diary' | 'actions'
 
 const activeTab = ref<Tab>('logs')
+// The waiting-human default is a *default*: once the operator clicks a tab, that choice owns the
+// panel for the rest of the mount and no board refresh may pull the view away.
+let tabChosenByOperator = false
 const boardStreamEl = ref<HTMLElement | null>(null)
 const detail = shallowRef<NodeDetailResponse | null>(null)
 // Published rows are a stable array mutated in place: only the changed tail identity is written, so
@@ -306,6 +309,7 @@ async function loadDetail(opts: { projection?: 'board' } = {}) {
       : await getNode(props.runId, props.nodeAddr)
     if (unmounted || gen !== detailGen) return
     detail.value = data
+    if (!tabChosenByOperator) activeTab.value = shouldDefaultToActions.value ? 'actions' : 'logs'
     detailError.value = ''
   } catch (err) {
     if (unmounted || gen !== detailGen) return
@@ -431,6 +435,9 @@ watch(
   () => [props.runId, props.nodeAddr],
   () => {
     detail.value = null
+    // A different node re-evaluates the waiting-human default from scratch.
+    tabChosenByOperator = false
+    activeTab.value = 'logs'
     // A timer armed by the previous selection must never read the new node on its behalf.
     cancelBoardRefresh()
     pendingArchive.clear()
@@ -498,6 +505,24 @@ const boardDisabled = computed(
   () => nodeStatus.value === 'SUCCEEDED' || nodeStatus.value === 'FALLBACK_TRIGGERED'
 )
 
+/** Cards still waiting on a human answer; Issue #18 runs project their trap gates in here too. */
+const pendingDecisionCount = computed(
+  () => (detail.value?.decision_cards ?? []).filter((card) => card.status === 'PENDING').length
+)
+
+/**
+ * A parked node, or any node carrying a pending card, opens on the Actions/Board tab so the
+ * question is visible without a second click.
+ */
+const shouldDefaultToActions = computed(
+  () => nodeStatus.value === 'WAITING_HUMAN' || pendingDecisionCount.value > 0
+)
+
+function selectTab(tab: Tab) {
+  tabChosenByOperator = true
+  activeTab.value = tab
+}
+
 function cardFor(entry: ConversationEntry): DecisionCard | undefined {
   // The actor stamps the same `card_id` on the request and on the answer, so joining any entry that
   // carries one would render a second interactive card instead of the read-only answer note.
@@ -555,6 +580,8 @@ function bubbleWaits(entry: ConversationEntry): boolean {
 
 async function onRespond(cardId: string, payload: RespondDecisionPayload) {
   await respondDecision(cardId, payload)
+  // Answering the question pins the board: the node may resume on this same refresh.
+  tabChosenByOperator = true
   await loadDetail()
   await loadLogs(true)
 }
@@ -627,7 +654,7 @@ async function copyWorkBranch() {
         data-testid="inline-tab-logs"
         :aria-selected="activeTab === 'logs'"
         :class="{ active: activeTab === 'logs' }"
-        @click="activeTab = 'logs'"
+        @click="selectTab('logs')"
       >
         Logs
       </button>
@@ -637,7 +664,7 @@ async function copyWorkBranch() {
         data-testid="inline-tab-config"
         :aria-selected="activeTab === 'config'"
         :class="{ active: activeTab === 'config' }"
-        @click="activeTab = 'config'"
+        @click="selectTab('config')"
       >
         Config
       </button>
@@ -647,7 +674,7 @@ async function copyWorkBranch() {
         data-testid="inline-tab-diary"
         :aria-selected="activeTab === 'diary'"
         :class="{ active: activeTab === 'diary' }"
-        @click="activeTab = 'diary'"
+        @click="selectTab('diary')"
       >
         Diary &amp; Artifacts
       </button>
@@ -657,9 +684,21 @@ async function copyWorkBranch() {
         data-testid="inline-tab-actions"
         :aria-selected="activeTab === 'actions'"
         :class="{ active: activeTab === 'actions' }"
-        @click="activeTab = 'actions'"
+        @click="selectTab('actions')"
+        :title="
+          pendingDecisionCount
+            ? `Actions (${pendingDecisionCount} pending decision${
+                pendingDecisionCount === 1 ? '' : 's'
+              })`
+            : 'Actions'
+        "
       >
         Actions
+        <span
+          v-if="pendingDecisionCount"
+          class="tab-badge"
+          data-testid="inline-actions-badge"
+        >{{ pendingDecisionCount }}</span>
       </button>
       <div class="inline-tab-tools">
         <span v-show="activeTab === 'logs'" class="inline-tab-log-tools">
@@ -728,7 +767,7 @@ async function copyWorkBranch() {
         :data-testid="`inline-chip-${chip.key}`"
         :title="`${chip.label}: ${chip.value}`"
         style="flex: 0 0 auto"
-        @click="activeTab = 'config'"
+        @click="selectTab('config')"
       >
         {{ chip.value }}
       </button>
@@ -1161,6 +1200,24 @@ async function copyWorkBranch() {
   cursor: pointer;
   padding: 0.26rem 0.55rem;
   font-size: 0.76rem;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.inline-tabs .tab-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.05rem;
+  height: 1.05rem;
+  padding: 0 0.28rem;
+  border-radius: 999px;
+  background: #f59e0b;
+  color: #1b1204;
+  font-size: 0.62rem;
+  font-weight: 700;
+  line-height: 1;
 }
 
 .inline-tabs button[role='tab'].active {

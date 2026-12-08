@@ -26,6 +26,7 @@ vi.mock('../api/client', async (importOriginal) => {
 
 import { listDecisions } from '../api/client'
 import NodeInlinePanel from './NodeInlinePanel.vue'
+import DecisionCardItem from './DecisionCardItem.vue'
 import LogTable from './LogTable.vue'
 
 function logEvent(index: number, overrides: Partial<LogEvent> = {}): LogEvent {
@@ -378,6 +379,8 @@ describe('NodeInlinePanel log gating', () => {
   })
 
   it('pauses the embedded table while the fullscreen terminal is open', async () => {
+    // Not waiting on a human: the embedded LogTable must be the active follower for this assertion.
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'RUNNING', decision_cards: [] }))
     const wrapper = mountPanel({ liveLogs: [] })
     await flushPromises()
 
@@ -407,6 +410,8 @@ describe('NodeInlinePanel log gating', () => {
   })
 
   it('auto-scrolls the embedded table when the panel is active', async () => {
+    // A waiting node now opens on Actions, so pin the follow-the-log contract on a plain run.
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'RUNNING', decision_cards: [] }))
     const wrapper = mountPanel({ liveLogs: [] })
     await flushPromises()
 
@@ -1163,6 +1168,8 @@ describe('NodeInlinePanel ring buffer (issue #17b)', () => {
 
 describe('NodeInlinePanel compact terminal wiring (issue #17b)', () => {
   it('drops the legacy logs toolbar and feeds a compact inline table', async () => {
+    // The embedded table's `active` flag only holds while Logs is the visible tab.
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'RUNNING', decision_cards: [] }))
     const wrapper = mountPanel()
     await flushPromises()
 
@@ -1189,6 +1196,7 @@ describe('NodeInlinePanel compact terminal wiring (issue #17b)', () => {
   })
 
   it('keeps all three tab bodies mounted and only toggles their display', async () => {
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'RUNNING', decision_cards: [] }))
     const wrapper = mountPanel()
     await flushPromises()
 
@@ -1212,6 +1220,7 @@ describe('NodeInlinePanel compact terminal wiring (issue #17b)', () => {
   })
 
   it('activates the fullscreen table in non-compact mode and pauses the inline one', async () => {
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'RUNNING', decision_cards: [] }))
     const wrapper = mount(NodeInlinePanel, {
       props: { runId: 'run-1', nodeAddr: 'worker.a' },
       global: { stubs: { LogTable: LogTableProbe } }
@@ -1299,8 +1308,10 @@ describe('NodeInlinePanel config tab surfacing', () => {
     wrapper.unmount()
   })
 
-  it('keeps four v-show panels, defaults to Logs and makes no extra requests', async () => {
-    apiMocks.getNode.mockResolvedValue(workerDetail())
+  it('keeps four v-show panels and defaults to Logs when the node is not waiting', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({ status: 'RUNNING', decision_cards: [] })
+    )
     const wrapper = mountPanel()
     await flushPromises()
 
@@ -1322,6 +1333,209 @@ describe('NodeInlinePanel config tab surfacing', () => {
 
     expect(apiMocks.getNodeHCL).not.toHaveBeenCalled()
     expect(listDecisions).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})
+
+describe('NodeInlinePanel waiting-human default tab (issue #19)', () => {
+  function panelDisplay(wrapper: ReturnType<typeof mountPanel>, selector: string) {
+    return (wrapper.find(selector).element as HTMLElement).style.display
+  }
+
+  function selectedTabIds(wrapper: ReturnType<typeof mountPanel>) {
+    return wrapper
+      .findAll('[role="tab"][aria-selected="true"]')
+      .map((tab) => tab.attributes('data-testid'))
+  }
+
+  it('opens on Actions and badges the pending count for a WAITING_HUMAN node', async () => {
+    apiMocks.getNode.mockResolvedValue(nodeDetail())
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-tab-actions"]').attributes('aria-selected')).toBe(
+      'true'
+    )
+    expect(selectedTabIds(wrapper)).toEqual(['inline-tab-actions'])
+    expect(panelDisplay(wrapper, '[data-testid="inline-panel-actions"]')).not.toBe('none')
+    expect(panelDisplay(wrapper, '[data-testid="inline-panel-logs"]')).toBe('none')
+
+    const badge = wrapper.find('[data-testid="inline-actions-badge"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toBe('1')
+    wrapper.unmount()
+  })
+
+  it('opens on Actions for a RUNNING node carrying a RunActor-owned trap card', async () => {
+    // Issue #18 projects merge-host / closed-PR trap gates into `detail.decision_cards`; the node
+    // itself is not parked in WAITING_HUMAN, so only the pending card can select the tab.
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        status: 'RUNNING',
+        summary: {
+          address: 'worker.a',
+          canonical_address: 'worker.a',
+          kind: 'worker',
+          status: 'RUNNING',
+          current_epoch: 2
+        },
+        decision_cards: [
+          decisionCard({
+            card_id: 'trap-1',
+            kind: 'trap_human',
+            trap_type: 'human',
+            trap_name: 'release_gate',
+            question: 'Approve the release?'
+          })
+        ]
+      })
+    )
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-tab-actions"]').attributes('aria-selected')).toBe(
+      'true'
+    )
+    expect(wrapper.find('[data-testid="inline-actions-badge"]').text()).toBe('1')
+    wrapper.unmount()
+  })
+
+  it('counts only PENDING cards in the badge', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        decision_cards: [
+          decisionCard({ card_id: 'dec-1' }),
+          decisionCard({ card_id: 'dec-2', kind: 'trap_human' }),
+          decisionCard({ card_id: 'dec-3', status: 'ANSWERED', selected_option: 'approve' }),
+          decisionCard({ card_id: 'dec-4', status: 'INVALIDATED', invalidated_reason: 'rerun' })
+        ]
+      })
+    )
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-actions-badge"]').text()).toBe('2')
+    wrapper.unmount()
+  })
+
+  it('keeps Logs and renders no badge when the node is not waiting', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        status: 'SUCCEEDED',
+        decision_cards: [
+          decisionCard({ card_id: 'dec-1', status: 'ANSWERED', selected_option: 'approve' })
+        ]
+      })
+    )
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-tab-logs"]').attributes('aria-selected')).toBe('true')
+    expect(panelDisplay(wrapper, '[data-testid="inline-panel-logs"]')).not.toBe('none')
+    expect(wrapper.find('[data-testid="inline-actions-badge"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('lets an explicit tab choice survive a refresh that is still waiting', async () => {
+    apiMocks.getNode.mockResolvedValue(nodeDetail())
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="inline-tab-actions"]').attributes('aria-selected')).toBe(
+      'true'
+    )
+
+    await wrapper.find('[data-testid="inline-tab-logs"]').trigger('click')
+    await nextTick()
+    await wrapper.find('[data-testid="inline-refresh"]').trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-tab-logs"]').attributes('aria-selected')).toBe('true')
+    expect(wrapper.find('[data-testid="inline-tab-actions"]').attributes('aria-selected')).toBe(
+      'false'
+    )
+    // The count keeps reporting the still-pending question even while Logs is shown.
+    expect(wrapper.find('[data-testid="inline-actions-badge"]').text()).toBe('1')
+    wrapper.unmount()
+  })
+
+  it('re-arms the default when a different node is selected', async () => {
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'SUCCEEDED', decision_cards: [] }))
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    await wrapper.find('[data-testid="inline-tab-diary"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="inline-tab-diary"]').attributes('aria-selected')).toBe('true')
+
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ node_addr: 'worker.b' }))
+    await wrapper.setProps({ nodeAddr: 'worker.b' })
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-tab-actions"]').attributes('aria-selected')).toBe(
+      'true'
+    )
+    expect(wrapper.find('[data-testid="inline-actions-badge"]').text()).toBe('1')
+    wrapper.unmount()
+  })
+
+  it('still allows free switching between every tab after the default', async () => {
+    apiMocks.getNode.mockResolvedValue(nodeDetail())
+
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    await wrapper.find('[data-testid="inline-tab-diary"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="inline-tab-diary"]').attributes('aria-selected')).toBe('true')
+    expect(panelDisplay(wrapper, '[data-testid="inline-panel-diary"]')).not.toBe('none')
+
+    await wrapper.find('[data-testid="inline-tab-config"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="inline-tab-config"]').attributes('aria-selected')).toBe(
+      'true'
+    )
+
+    await wrapper.find('[data-testid="inline-tab-actions"]').trigger('click')
+    await nextTick()
+    expect(wrapper.find('[data-testid="inline-tab-actions"]').attributes('aria-selected')).toBe(
+      'true'
+    )
+    expect(panelDisplay(wrapper, '[data-testid="inline-panel-actions"]')).not.toBe('none')
+    wrapper.unmount()
+  })
+
+  it('keeps the board open after the operator answers the pending card', async () => {
+    apiMocks.getNode.mockResolvedValueOnce(nodeDetail())
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        status: 'RUNNING',
+        decision_cards: [decisionCard({ status: 'ANSWERED', selected_option: 'approve' })]
+      })
+    )
+
+    const wrapper = mountPanel()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="inline-tab-actions"]').attributes('aria-selected')).toBe(
+      'true'
+    )
+
+    const item = wrapper.findAllComponents(DecisionCardItem)[0]
+    item.vm.$emit('respond', 'dec-1', { selected_option: 'approve' })
+    await flushPromises()
+
+    expect(apiMocks.respondDecision).toHaveBeenCalledWith('dec-1', {
+      selected_option: 'approve'
+    })
+    // Answering is an operator interaction with the board: the resumed node must not yank Logs
+    // into view underneath the click that just answered the question.
+    expect(wrapper.find('[data-testid="inline-tab-actions"]').attributes('aria-selected')).toBe(
+      'true'
+    )
     wrapper.unmount()
   })
 })
