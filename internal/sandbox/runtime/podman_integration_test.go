@@ -524,10 +524,11 @@ func TestPodmanIntegrationAssignedDeviceReachesRuntime(t *testing.T) {
 		},
 		HostOS:           "linux",
 		HostWorkspaceDir: ws,
-		AllocatedDevices: []string{deviceID},
+		AllocatedDevices: []sandboxspec.AllocatedDevice{{Vendor: "nvidia", Type: "gpu", ID: deviceID}},
 	})
 	require.NoError(t, err)
-	require.Contains(t, args, runtime.CDIGPUDeviceKind+"="+deviceID)
+	require.Contains(t, args, "--device")
+	require.Contains(t, args, "nvidia.com/gpu="+deviceID)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()

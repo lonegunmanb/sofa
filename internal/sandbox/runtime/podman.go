@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"os/exec"
 	"path"
@@ -107,6 +108,14 @@ type sidecarResources struct {
 	sidecarName string
 	sockVol     string
 	tmpVol      string
+	// networkName is the dedicated CNI bridge of an isolated-kernel sidecar. It stays empty for the
+	// shared-network-namespace UDS path, which reuses the sandbox network instead.
+	networkName string
+	// tlsOuterDir is the host-private 0700 root of the RSA-4096 sidecar PKI.
+	tlsOuterDir string
+	// isolatedBridge marks a sidecar whose primary container keeps its own network namespace and
+	// therefore still owns the published plugin port.
+	isolatedBridge bool
 }
 
 // PodmanEngine implements Engine against podman, docker, nerdctl, katacontainer, and gvisor
@@ -386,6 +395,7 @@ func isAbsentResource(stderr string) bool {
 	for _, marker := range []string{
 		"no such container",
 		"no such volume",
+		"no such network",
 		"no such object",
 		"does not exist",
 		"not found",
@@ -478,23 +488,105 @@ func (e *PodmanEngine) removeContainerWithBin(ctx context.Context, backend Conta
 // confirmed removed, so a transient or canceled teardown stays retryable through RemoveContainer.
 // A caller-supplied image-store volume is never touched.
 func (e *PodmanEngine) releaseSidecarResources(ctx context.Context, mainContainerName string, res sidecarResources) error {
+	// Removing the primary container drops its ledger entry, so the CLI that owns every sidecar
+	// resource is captured before the first teardown step.
+	cliBin := e.containerBin(mainContainerName)
 	var errs []error
 	if err := e.removeContainerWithVolumes(ctx, mainContainerName); err != nil {
 		errs = append(errs, err)
 	}
-	if err := e.removeContainerWithVolumes(ctx, res.sidecarName); err != nil {
+	if name := strings.TrimSpace(res.sidecarName); name != "" {
+		if res.isolatedBridge {
+			// A rootful sidecar runs inner containers as UID 0 over the shared workspace, so it may
+			// leave 0000 subdirectories that block a non-root worker's host-side cleanup.
+			e.releaseWorkspaceOwnership(cliBin, name)
+		}
+		if err := e.removeContainerWithVolumes(ctx, name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	volumes := make([]string, 0, 2)
+	for _, vol := range []string{res.sockVol, res.tmpVol} {
+		if strings.TrimSpace(vol) != "" {
+			volumes = append(volumes, vol)
+		}
+	}
+	// The temporary volumes were created by the CLI of the outer sandbox runtime.
+	if err := e.removeVolumesWithBin(ctx, cliBin, volumes...); err != nil {
 		errs = append(errs, err)
 	}
-	// The temporary volumes were created by the CLI of the outer sandbox runtime, which the main
-	// container ledger still remembers here (forget happens only after a full teardown).
-	if err := e.removeVolumesWithBin(ctx, e.containerBin(mainContainerName), res.sockVol, res.tmpVol); err != nil {
-		errs = append(errs, err)
+	if network := strings.TrimSpace(res.networkName); network != "" {
+		if err := e.removeNetwork(ctx, cliBin, network); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if dir := strings.TrimSpace(res.tlsOuterDir); dir != "" {
+		if err := os.RemoveAll(dir); err != nil {
+			errs = append(errs, fmt.Errorf("remove sidecar TLS bundle %q: %w", dir, err))
+		}
 	}
 	if len(errs) > 0 {
 		return errors.Join(errs...)
 	}
 	e.forgetSidecar(mainContainerName)
 	return nil
+}
+
+// releaseWorkspaceOwnership best-effort hands /workspace back to the worker uid after an isolated
+// sidecar ran inner containers as root. The two-second budget is independent from the caller's
+// context so an already-cancelled teardown still attempts the hand-back, and every error is
+// ignored: a failed chmod must never block resource reclamation.
+func (e *PodmanEngine) releaseWorkspaceOwnership(cliBin, sidecarName string) {
+	permCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_, _, _, _ = e.cmdRunner().Run(permCtx, cliBin,
+		[]string{"exec", sidecarName, "chmod", "-R", "u+rwX,go+rX", DefaultContainerWorkingDir}, nil)
+}
+
+// createNetwork creates the dedicated isolated-kernel CNI bridge. An already-existing bridge is
+// treated as success so a retried start stays idempotent.
+func (e *PodmanEngine) createNetwork(ctx context.Context, cliBin, name string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	validated, err := validateNestingName(name, "network")
+	if err != nil {
+		return err
+	}
+	_, stderr, _, err := e.cmdRunner().Run(ctx, cliBin, []string{"network", "create", validated}, nil)
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if strings.Contains(strings.ToLower(stderr), "already exists") {
+		return nil
+	}
+	return fmt.Errorf("create network %q via %s: %w (%s)", validated, cliBin, err, strings.TrimSpace(stderr))
+}
+
+// removeNetwork deletes the dedicated isolated-kernel CNI bridge, tolerating an absent bridge so
+// repeated teardown stays idempotent.
+func (e *PodmanEngine) removeNetwork(ctx context.Context, cliBin, name string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	validated, err := validateNestingName(name, "network")
+	if err != nil {
+		return err
+	}
+	_, stderr, _, err := e.cmdRunner().Run(ctx, cliBin, []string{"network", "rm", validated}, nil)
+	if err == nil {
+		return nil
+	}
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return ctxErr
+	}
+	if isAbsentResource(stderr) {
+		return nil
+	}
+	return fmt.Errorf("remove network %q via %s: %w (%s)", validated, cliBin, err, strings.TrimSpace(stderr))
 }
 
 func (e *PodmanEngine) cleanupContext() (context.Context, context.CancelFunc) {
@@ -604,6 +696,11 @@ func (e *PodmanEngine) prepareNestingRunArgs(ctx context.Context, layout Session
 	if mainName == "" {
 		return nil, noop, errors.New("container name is required when container nesting is enabled")
 	}
+	// An isolated kernel (Kata dual MicroVM / gVisor DinG) cannot share a network namespace or a
+	// unix socket, so it runs the dedicated CNI bridge + mTLS sidecar orchestration instead.
+	if sandboxspec.IsIsolatedKernelRuntime(layout.Sandbox.Runtime) {
+		return e.prepareIsolatedNestingRunArgs(ctx, layout, backend)
+	}
 	res := sidecarResources{
 		sidecarName: nestingSidecarName(mainName),
 	}
@@ -645,6 +742,175 @@ func (e *PodmanEngine) prepareNestingRunArgs(ctx context.Context, layout Session
 		return nil, noop, rollback(err)
 	}
 	runArgs, err := buildRunArgs(layout, res.sidecarName)
+	if err != nil {
+		return nil, noop, rollback(err)
+	}
+	return runArgs, cleanup, nil
+}
+
+// isolatedSidecarIPFormat renders the bridge address of a sidecar. A Kata MicroVM reports its
+// address only through NetworkSettings.Networks, so stdout is read (never stderr) and the
+// top-level IPAddress is kept as a fallback.
+const isolatedSidecarIPFormat = "{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}{{.NetworkSettings.IPAddress}}"
+
+// parseIsolatedSidecarIP returns the first usable, non-loopback address of an inspect reply.
+func parseIsolatedSidecarIP(raw string) (string, bool) {
+	for _, field := range strings.Fields(raw) {
+		ip := net.ParseIP(field)
+		if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+			continue
+		}
+		return ip.String(), true
+	}
+	return "", false
+}
+
+// pollIsolatedSidecar runs attempt until it reports ready or the startup deadline elapses. The
+// deadline context is derived from startup_timeout once, so both the address and readiness phases
+// share one budget and no wedge can outlive it.
+func (e *PodmanEngine) pollIsolatedSidecar(startCtx, probeCtx context.Context, sidecarName, what string,
+	attempt func(context.Context) (string, bool, string)) (string, error) {
+	var lastDetail string
+	notReady := func() error {
+		if lastDetail != "" {
+			return fmt.Errorf("isolated-kernel sidecar %q %s within the startup timeout: %s", sidecarName, what, lastDetail)
+		}
+		return fmt.Errorf("isolated-kernel sidecar %q %s within the startup timeout", sidecarName, what)
+	}
+	for {
+		if ctxErr := startCtx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if probeCtx.Err() != nil {
+			return "", notReady()
+		}
+		value, ready, detail := attempt(probeCtx)
+		// Cancellation of the caller's context always wins over a readiness result.
+		if ctxErr := startCtx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if probeCtx.Err() != nil {
+			return "", notReady()
+		}
+		if ready {
+			return value, nil
+		}
+		if detail != "" {
+			lastDetail = detail
+		}
+		timer := time.NewTimer(nestingProbeInterval)
+		select {
+		case <-startCtx.Done():
+			timer.Stop()
+			return "", startCtx.Err()
+		case <-probeCtx.Done():
+			timer.Stop()
+			return "", notReady()
+		case <-timer.C:
+		}
+	}
+}
+
+// prepareIsolatedNestingRunArgs starts the dedicated CNI bridge, the RSA-4096 mTLS engine sidecar
+// and the 0600 probe, activates the server certificate for the observed sidecar address, and only
+// then renders the zero-privilege primary container arguments. Every step failure rolls the whole
+// partial setup back in reverse order; nothing is leaked.
+func (e *PodmanEngine) prepareIsolatedNestingRunArgs(ctx context.Context, layout SessionMountLayout, backend ContainerBackend) ([]string, func() error, error) {
+	noop := func() error { return nil }
+	mainName := strings.TrimSpace(layout.ContainerName)
+	if mainName == "" {
+		return nil, noop, errors.New("container name is required when container nesting is enabled")
+	}
+	// Phase one mints every RSA-4096 private key before the sidecar starts, so key generation never
+	// sits on the readiness critical path.
+	tlsBundle, err := PrepareSidecarTLSBundle(e.tlsTempRoot)
+	if err != nil {
+		return nil, noop, err
+	}
+	_, tmpVol := nestingVolumeNames(mainName)
+	res := sidecarResources{
+		sidecarName:    nestingSidecarName(mainName),
+		tmpVol:         tmpVol,
+		networkName:    nestingNetworkName(mainName),
+		tlsOuterDir:    tlsBundle.OuterHostDir,
+		isolatedBridge: true,
+	}
+	// Ownership is registered before any resource exists so a partially created setup and a failed
+	// rollback both stay retryable through RemoveContainer.
+	e.storeSidecar(mainName, res)
+	e.rememberContainer(res.sidecarName, backend)
+	cleanup := func() error {
+		cleanupCtx, cancel := e.cleanupContext()
+		defer cancel()
+		return e.releaseSidecarResources(cleanupCtx, mainName, res)
+	}
+	rollback := func(cause error) error {
+		if cleanupErr := cleanup(); cleanupErr != nil {
+			return errors.Join(cause, fmt.Errorf("roll back isolated nested sidecar for %q: %w", mainName, cleanupErr))
+		}
+		return cause
+	}
+
+	if err := e.createNetwork(ctx, backend.CLIBin, res.networkName); err != nil {
+		return nil, noop, rollback(err)
+	}
+	if err := e.CreateVolume(ctx, layout.Sandbox, res.tmpVol); err != nil {
+		return nil, noop, rollback(err)
+	}
+	sidecarArgs, err := BuildIsolatedSidecarRunArgs(layout, res.sidecarName, res.networkName, res.tmpVol, tlsBundle.ServerHostDir)
+	if err != nil {
+		return nil, noop, rollback(err)
+	}
+	if _, stderr, _, runErr := e.cmdRunner().Run(ctx, backend.CLIBin, sidecarArgs, nil); runErr != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, noop, rollback(ctxErr)
+		}
+		return nil, noop, rollback(fmt.Errorf("start isolated-kernel sidecar %q: %w (%s)", res.sidecarName, runErr, strings.TrimSpace(stderr)))
+	}
+
+	timeout, err := parseNestingStartupTimeout(nestingStartupTimeoutOrEmpty(layout.Sandbox.ContainerNesting))
+	if err != nil {
+		return nil, noop, rollback(err)
+	}
+	probeCtx, cancelProbe := context.WithTimeout(ctx, timeout)
+	defer cancelProbe()
+
+	inspectArgs := []string{"inspect", "--format", isolatedSidecarIPFormat, res.sidecarName}
+	sidecarIP, err := e.pollIsolatedSidecar(ctx, probeCtx, res.sidecarName, "did not publish a bridge address",
+		func(pc context.Context) (string, bool, string) {
+			stdout, stderr, _, inspectErr := e.cmdRunner().Run(pc, backend.CLIBin, inspectArgs, nil)
+			if inspectErr != nil {
+				return "", false, strings.TrimSpace(stderr)
+			}
+			ip, ok := parseIsolatedSidecarIP(stdout)
+			return ip, ok, ""
+		})
+	if err != nil {
+		return nil, noop, rollback(err)
+	}
+	// Phase two performs exactly one RSA signature for the observed address, then publishes the
+	// ready marker the sidecar entrypoint is waiting on.
+	if err := tlsBundle.ActivateServerCert(sidecarIP); err != nil {
+		return nil, noop, rollback(err)
+	}
+	probeArgs := isolatedSidecarProbeArgs(res.sidecarName)
+	if _, err := e.pollIsolatedSidecar(ctx, probeCtx, res.sidecarName, "did not become ready",
+		func(pc context.Context) (string, bool, string) {
+			_, stderr, exitCode, probeErr := e.cmdRunner().Run(pc, backend.CLIBin, probeArgs, nil)
+			if probeErr == nil && exitCode == 0 {
+				return "", true, ""
+			}
+			return "", false, strings.TrimSpace(stderr)
+		}); err != nil {
+		return nil, noop, rollback(err)
+	}
+
+	runArgs, err := buildRunArgsWithNesting(layout, "", &isolatedNestingAttach{
+		networkName:      res.networkName,
+		tmpVol:           res.tmpVol,
+		tlsClientHostDir: tlsBundle.ClientHostDir,
+		sidecarIP:        sidecarIP,
+	})
 	if err != nil {
 		return nil, noop, rollback(err)
 	}
@@ -892,7 +1158,9 @@ func (e *PodmanEngine) Port(ctx context.Context, containerName string, container
 		ctx = context.Background()
 	}
 	target := containerName
-	if res, ok := e.lookupSidecar(containerName); ok && strings.TrimSpace(res.sidecarName) != "" {
+	// Only a sidecar that shares the primary network namespace owns the publication. An isolated
+	// kernel keeps two network namespaces, so the primary container publishes the port itself.
+	if res, ok := e.lookupSidecar(containerName); ok && !res.isolatedBridge && strings.TrimSpace(res.sidecarName) != "" {
 		target = res.sidecarName
 	}
 	stdout, stderr, _, err := e.cmdRunner().Run(ctx, e.containerBin(target), []string{"port", target, fmt.Sprintf("%d", containerPort)}, nil)

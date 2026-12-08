@@ -2112,3 +2112,359 @@ func TestPodmanEngineCrossInstanceRemoveContainerNeverSilentlyLeaks(t *testing.T
 	assert.Equal(t, "nerdctl", removals[0].bin, "podman cannot own a nerdctl-managed Kata MicroVM")
 	assert.Equal(t, []string{"rm", "-f", "-v", name}, removals[0].args)
 }
+
+// ---------------------------------------------------------------------------
+// Slice 140 — isolated-kernel (Kata dual-MicroVM / gVisor DinG) RSA-4096 mTLS sidecar
+// ---------------------------------------------------------------------------
+
+// isolatedNestingRunner answers the documented isolated-kernel CLI sequence. The inspect reply is
+// stdout-only because a Kata MicroVM reports its bridge address nowhere else.
+func isolatedNestingRunner(t *testing.T, mainName string, failMainRun bool) *multiRuntimeRunner {
+	t.Helper()
+	return &multiRuntimeRunner{handler: func(_ context.Context, _ string, args []string) (string, string, int, error) {
+		if len(args) == 0 {
+			return "", "", 0, nil
+		}
+		switch args[0] {
+		case "network", "volume":
+			return "", "", 0, nil
+		case "inspect":
+			return "10.89.0.2\n", "", 0, nil
+		case "run":
+			if failMainRun && slices.Contains(args, mainName) {
+				return "", "cannot start the primary sandbox", 125, errors.New("exit status 125")
+			}
+			return "c0ffee\n", "", 0, nil
+		case "exec":
+			if args[len(args)-1] == "info" {
+				return "Server Version: 27.0\n", "", 0, nil
+			}
+			return "", "", 0, nil
+		case "port":
+			return "19500/tcp -> 0.0.0.0:56789\n", "", 0, nil
+		default:
+			return "", "", 0, nil
+		}
+	}}
+}
+
+// sidecarScriptArg extracts the `-euc <script>` payload from a sidecar argv.
+func sidecarScriptArg(t *testing.T, args []string) string {
+	t.Helper()
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "-euc" {
+			return args[i+1]
+		}
+	}
+	t.Fatalf("sidecar argv carries no -euc script: %v", args)
+	return ""
+}
+
+func collectMountTarget(t *testing.T, args []string, target string) string {
+	t.Helper()
+	for _, mount := range collectFlagValues(args, "-v") {
+		if idx := strings.LastIndex(mount, ":"+target+":"); idx >= 0 {
+			return mount
+		}
+	}
+	t.Fatalf("no mount targets %q in %v", target, collectFlagValues(args, "-v"))
+	return ""
+}
+
+func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name              string
+		sandboxRuntime    string
+		wantOCIRuntime    string
+		wantLogDriverNone bool
+	}{
+		{"katacontainer", sandboxspec.KataRuntime, "io.containerd.kata.v2", false},
+		{"gvisor", sandboxspec.GVisorRuntime, "io.containerd.runsc.v1", true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name+" lifecycle and port routing", func(t *testing.T) {
+			t.Parallel()
+
+			ws := newFakeGitDir(t)
+			mainName := "sofa-worker-iso-" + tc.name
+			cfg := nestingSandboxConfig(tc.sandboxRuntime, "docker")
+			cfg.ContainerNesting.Image = sandboxspec.DefaultNestedIsolatedDockerImg
+			// A config that still claims privileged must be neutralised: the isolated kernel has a
+			// hard, hardware-verified red line against --privileged.
+			cfg.ContainerNesting.Privileged = true
+			layout := nestingLayout(cfg, ws, mainName)
+			layout.NestingStorageVolume = "sofa-work-store-abc"
+			tlsRoot := t.TempDir()
+
+			runner := isolatedNestingRunner(t, mainName, false)
+			engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner, TLSTempRoot: tlsRoot})
+
+			name, err := engine.StartDetached(t.Context(), layout)
+			require.NoError(t, err)
+			require.Equal(t, mainName, name)
+
+			networkIdx := runner.find(0, func(call multiRuntimeCall) bool {
+				return len(call.args) >= 3 && call.args[0] == "network" && call.args[1] == "create"
+			})
+			require.NotEqual(t, -1, networkIdx, "the dedicated bridge must be created: %v", runner.calls)
+			assert.Equal(t, "nerdctl", runner.calls[networkIdx].bin)
+			netName := runner.calls[networkIdx].args[2]
+			require.Regexp(t, `^sofa-net-[0-9a-f]{12}$`, netName)
+			suffix := strings.TrimPrefix(netName, "sofa-net-")
+
+			tmpVolIdx := runner.find(0, func(call multiRuntimeCall) bool {
+				return len(call.args) >= 3 && call.args[0] == "volume" && call.args[1] == "create" &&
+					strings.HasPrefix(call.args[2], "sofa-tmp-")
+			})
+			require.NotEqual(t, -1, tmpVolIdx, "the shared /tmp volume must be created: %v", runner.calls)
+			tmpVol := runner.calls[tmpVolIdx].args[2]
+			assert.Equal(t, "sofa-tmp-"+suffix, tmpVol)
+			assert.False(t, slices.ContainsFunc(recordedIsolatedArgs(runner), func(args []string) bool {
+				return slices.ContainsFunc(args, func(a string) bool { return strings.HasPrefix(a, "sofa-sock-") })
+			}), "an isolated kernel has no cross-kernel unix socket volume")
+
+			sidecarName := "sofa-sc-" + suffix
+			sidecarIdx := runner.find(0, func(call multiRuntimeCall) bool {
+				return len(call.args) > 0 && call.args[0] == "run" && slices.Contains(call.args, sidecarName)
+			})
+			require.NotEqual(t, -1, sidecarIdx, "the engine sidecar must start: %v", runner.calls)
+			assert.Less(t, networkIdx, sidecarIdx, "the bridge exists before the sidecar joins it")
+			assert.Less(t, tmpVolIdx, sidecarIdx, "the /tmp volume exists before the sidecar mounts it")
+
+			sidecarCall := runner.calls[sidecarIdx]
+			sidecarArgs := sidecarCall.args
+			assert.Equal(t, "nerdctl", sidecarCall.bin, "only nerdctl can start an isolated-kernel sidecar")
+			assert.Contains(t, sidecarArgs, "-d")
+			assertFlagPair(t, sidecarArgs, "--name", sidecarName)
+			assertFlagPair(t, sidecarArgs, "--network", netName)
+			assertFlagPair(t, sidecarArgs, "--runtime", tc.wantOCIRuntime)
+			assertFlagPair(t, sidecarArgs, "--cap-add", "all")
+			assertFlagPair(t, sidecarArgs, "--security-opt", "seccomp=unconfined")
+			assert.NotContains(t, sidecarArgs, "--privileged", "hard red line: Kata/gVisor crash on privileged")
+			assert.NotContains(t, sidecarArgs, "/dev/fuse", "no host FUSE node may cross the kernel boundary")
+			assert.Equal(t, tc.wantLogDriverNone, slices.Contains(sidecarArgs, "--log-driver=none"))
+			assertFlagPair(t, sidecarArgs, "-e", "HOME=/tmp/sofa-home")
+			assertFlagPair(t, sidecarArgs, "-e", "TMPDIR=/tmp")
+			assert.Contains(t, sidecarArgs, sandboxspec.DefaultNestedIsolatedDockerImg)
+
+			tlsServerMount := collectMountTarget(t, sidecarArgs, "/.sofa/engine-tls-server")
+			assert.True(t, strings.HasSuffix(tlsServerMount, ":/.sofa/engine-tls-server:ro"))
+			assert.Contains(t, tlsServerMount, "sofa-etls-")
+			assert.Contains(t, collectFlagValues(sidecarArgs, "-v"), tmpVol+":/tmp:rw")
+
+			mounts := collectFlagValues(sidecarArgs, "-v")
+			script := sidecarScriptArg(t, sidecarArgs)
+			assert.Contains(t, script, "sleep 0.05")
+			assert.Contains(t, script, "/.sofa/engine-tls-server/ready")
+			assert.Contains(t, script, "--host=tcp://0.0.0.0:2376")
+			assert.Contains(t, script, "--tlsverify")
+			assert.Contains(t, script, "--tlscacert=/.sofa/engine-tls-server/ca.pem")
+			assert.Contains(t, script, "--tlscert=/.sofa/engine-tls-server/server-cert.pem")
+			assert.Contains(t, script, "--tlskey=/.sofa/engine-tls-server/server-key.pem")
+
+			if tc.sandboxRuntime == sandboxspec.GVisorRuntime {
+				assertFlagPair(t, sidecarArgs, "--tmpfs", "/var/lib/docker:exec")
+				assert.False(t, slices.ContainsFunc(mounts, func(m string) bool {
+					return strings.Contains(m, "sofa-work-store-abc")
+				}), "gVisor's gofer mount breaks overlay2, so the backing volume must be ignored")
+				assert.Contains(t, script, "exec dockerd --iptables=false --ip6tables=false")
+				assert.NotContains(t, script, "dind dockerd")
+				assert.NotContains(t, script, "mount -o remount,rw /proc/sys")
+				assert.NotContains(t, script, "truncate -s 64G")
+			} else {
+				assert.Contains(t, mounts, "sofa-work-store-abc:/.sofa/docker-backing:rw",
+					"the backing volume is mounted under /.sofa, never on /var/lib/docker")
+				assert.False(t, slices.ContainsFunc(mounts, func(m string) bool {
+					return strings.Contains(m, ":/var/lib/docker")
+				}), "virtiofs cannot host overlay2")
+				assert.NotContains(t, sidecarArgs, "--tmpfs")
+				assert.Contains(t, script, "mount -o remount,rw /proc/sys")
+				assert.Contains(t, script, "mount -o remount,rw /sys/fs/cgroup")
+				assert.Contains(t, script, "/sys/fs/cgroup/init")
+				assert.Contains(t, script, "cgroup.subtree_control")
+				assert.Contains(t, script, "mkdir -p /sys/fs/cgroup/init")
+				assert.Contains(t, script, "mknod -m 0660 /dev/loop-control c 10 237")
+				assert.Contains(t, script, `"/dev/loop$n"`)
+				assert.Contains(t, script, "truncate -s 64G")
+				assert.Contains(t, script, "mkfs.ext4 -F -q")
+				assert.Contains(t, script, "e2fsck -pf")
+				assert.Contains(t, script, "falling back to volatile tmpfs")
+				assert.Contains(t, script, "mount -t tmpfs -o exec tmpfs /var/lib/docker")
+				assert.Contains(t, script, "if command -v dind >/dev/null 2>&1")
+				assert.Contains(t, script, "exec dind dockerd")
+				assert.NotContains(t, script, "--iptables=false",
+					"Kata keeps the guest kernel's full bridge networking")
+			}
+
+			// ⑤ inspect must read stdout only and ⑦ must probe before the primary container starts.
+			inspectIdx := runner.find(sidecarIdx, func(call multiRuntimeCall) bool {
+				return len(call.args) > 0 && call.args[0] == "inspect"
+			})
+			require.NotEqual(t, -1, inspectIdx)
+			assert.Equal(t, []string{
+				"inspect",
+				"--format",
+				"{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}{{.NetworkSettings.IPAddress}}",
+				sidecarName,
+			}, runner.calls[inspectIdx].args)
+			probeIdx := runner.find(inspectIdx, func(call multiRuntimeCall) bool {
+				return len(call.args) > 0 && call.args[0] == "exec" && call.args[len(call.args)-1] == "info"
+			})
+			require.NotEqual(t, -1, probeIdx, "the sidecar must be probed for readiness")
+			assert.Equal(t, []string{
+				"exec",
+				sidecarName,
+				"docker",
+				"--host=tcp://127.0.0.1:2376",
+				"--tlsverify",
+				"--tlscacert=/.sofa/engine-tls-server/ca.pem",
+				"--tlscert=/.sofa/engine-tls-server/probe-cert.pem",
+				"--tlskey=/.sofa/engine-tls-server/probe-key.pem",
+				"info",
+			}, runner.calls[probeIdx].args)
+
+			primaryIdx := runner.find(probeIdx, func(call multiRuntimeCall) bool {
+				return len(call.args) > 0 && call.args[0] == "run" && slices.Contains(call.args, mainName)
+			})
+			require.NotEqual(t, -1, primaryIdx, "the primary container starts only after the probe")
+			primaryCall := runner.calls[primaryIdx]
+			assert.Equal(t, "nerdctl", primaryCall.bin)
+			primaryArgs := primaryCall.args
+			assertFlagPair(t, primaryArgs, "--network", netName)
+			assert.False(t, slices.ContainsFunc(primaryArgs, func(a string) bool {
+				return strings.HasPrefix(a, "--network=container:")
+			}), "two MicroVMs cannot share one network namespace")
+			assertFlagPair(t, primaryArgs, "-p", "127.0.0.1::19500")
+			assert.NotContains(t, primaryArgs, "--privileged")
+			assert.NotContains(t, primaryArgs, "--cap-add", "the primary sandbox stays zero-privilege")
+			// The primary sandbox itself still runs on the isolated kernel.
+			assertFlagPair(t, primaryArgs, "--runtime", tc.wantOCIRuntime)
+
+			envEntries := collectFlagValues(primaryArgs, "-e")
+			assert.Contains(t, envEntries, "DOCKER_HOST=tcp://10.89.0.2:2376")
+			assert.Contains(t, envEntries, "DOCKER_TLS_VERIFY=1")
+			assert.Contains(t, envEntries, "DOCKER_CERT_PATH=/.sofa/engine-tls")
+			assert.Contains(t, envEntries, "SOFA_NESTING_HOST=10.89.0.2")
+			assert.Contains(t, envEntries, "TESTCONTAINERS_HOST_OVERRIDE=10.89.0.2")
+			assert.Contains(t, envEntries, "TESTCONTAINERS_RYUK_DISABLED=true")
+			assert.NotContains(t, envEntries, "DOCKER_HOST=unix:///.sofa/engine/engine.sock")
+
+			primaryMounts := collectFlagValues(primaryArgs, "-v")
+			clientMount := collectMountTarget(t, primaryArgs, "/.sofa/engine-tls")
+			assert.True(t, strings.HasSuffix(clientMount, ":/.sofa/engine-tls:ro"))
+			assert.Contains(t, clientMount, "sofa-etls-")
+			assert.Contains(t, primaryMounts, tmpVol+":/tmp:rw")
+			assert.Equal(t, filepath.Join(ws, ".git")+":/workspace/.git:ro", primaryMounts[len(primaryMounts)-1],
+				"the /workspace/.git:ro mask must stay the final mount")
+
+			// Port() must query the primary container: the isolated sidecar shares no netns.
+			portStart := len(runner.calls)
+			addr, err := engine.Port(t.Context(), mainName, 19500)
+			require.NoError(t, err)
+			assert.Equal(t, "127.0.0.1:56789", addr)
+			require.Len(t, runner.calls, portStart+1)
+			assert.Equal(t, "port", runner.calls[portStart].args[0])
+			assert.Equal(t, mainName, runner.calls[portStart].args[1],
+				"the primary container owns the published plugin port")
+
+			// Five-step reverse teardown with the /workspace permission hand-back.
+			teardownStart := len(runner.calls)
+			require.NoError(t, engine.StopNodeContainer(t.Context(), mainName))
+			teardown := runner.calls[teardownStart:]
+
+			findIn := func(predicate func(multiRuntimeCall) bool) int {
+				for i, call := range teardown {
+					if predicate(call) {
+						return i
+					}
+				}
+				t.Fatalf("expected teardown command missing from %v", teardown)
+				return -1
+			}
+			mainRmIdx := findIn(func(call multiRuntimeCall) bool {
+				return len(call.args) >= 2 && call.args[0] == "rm" && call.args[len(call.args)-1] == mainName
+			})
+			chmodIdx := findIn(func(call multiRuntimeCall) bool {
+				return len(call.args) >= 2 && call.args[0] == "exec" && call.args[1] == sidecarName &&
+					slices.Contains(call.args, "chmod")
+			})
+			assert.Equal(t, []string{"exec", sidecarName, "chmod", "-R", "u+rwX,go+rX", "/workspace"},
+				teardown[chmodIdx].args, "the rootful sidecar must hand /workspace back to the worker")
+			assert.Equal(t, "nerdctl", teardown[chmodIdx].bin)
+			sidecarRmIdx := findIn(func(call multiRuntimeCall) bool {
+				return len(call.args) >= 2 && call.args[0] == "rm" && call.args[len(call.args)-1] == sidecarName
+			})
+			volumeRmIdx := findIn(func(call multiRuntimeCall) bool {
+				return len(call.args) > 0 && call.args[0] == "volume" && call.args[1] == "rm" &&
+					slices.Contains(call.args, tmpVol)
+			})
+			networkRmIdx := findIn(func(call multiRuntimeCall) bool {
+				return len(call.args) > 0 && call.args[0] == "network" && call.args[1] == "rm" &&
+					slices.Contains(call.args, netName)
+			})
+			assert.Less(t, mainRmIdx, chmodIdx, "the primary container is removed first")
+			assert.Less(t, chmodIdx, sidecarRmIdx, "the permission hand-back precedes sidecar removal")
+			assert.Less(t, sidecarRmIdx, volumeRmIdx, "temporary volumes are removed after the sidecar")
+			assert.Less(t, volumeRmIdx, networkRmIdx, "the bridge is removed after its consumers")
+			assert.Equal(t, "nerdctl", teardown[networkRmIdx].bin)
+
+			entries, err := os.ReadDir(tlsRoot)
+			require.NoError(t, err)
+			assert.Empty(t, entries, "the host-side sofa-etls-* PKI directory must be removed")
+		})
+
+		t.Run(tc.name+" primary run failure rolls back every resource", func(t *testing.T) {
+			t.Parallel()
+
+			ws := newFakeGitDir(t)
+			mainName := "sofa-worker-iso-fail-" + tc.name
+			cfg := nestingSandboxConfig(tc.sandboxRuntime, "docker")
+			cfg.ContainerNesting.Image = sandboxspec.DefaultNestedIsolatedDockerImg
+			layout := nestingLayout(cfg, ws, mainName)
+			layout.NestingStorageVolume = "sofa-work-store-abc"
+			tlsRoot := t.TempDir()
+
+			runner := isolatedNestingRunner(t, mainName, true)
+			engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner, TLSTempRoot: tlsRoot})
+
+			_, err := engine.StartDetached(t.Context(), layout)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "cannot start the primary sandbox")
+
+			netName := ""
+			for _, call := range runner.calls {
+				if len(call.args) >= 3 && call.args[0] == "network" && call.args[1] == "create" {
+					netName = call.args[2]
+				}
+			}
+			require.NotEmpty(t, netName)
+			sidecarName := "sofa-sc-" + strings.TrimPrefix(netName, "sofa-net-")
+			tmpVol := "sofa-tmp-" + strings.TrimPrefix(netName, "sofa-net-")
+
+			assert.True(t, slices.ContainsFunc(recordedIsolatedArgs(runner), func(args []string) bool {
+				return len(args) >= 2 && args[0] == "rm" && args[len(args)-1] == sidecarName
+			}), "the sidecar must be rolled back: %v", recordedIsolatedArgs(runner))
+			assert.True(t, slices.ContainsFunc(recordedIsolatedArgs(runner), func(args []string) bool {
+				return len(args) > 0 && args[0] == "volume" && args[1] == "rm" && slices.Contains(args, tmpVol)
+			}), "the temp volume must be rolled back: %v", recordedIsolatedArgs(runner))
+			assert.True(t, slices.ContainsFunc(recordedIsolatedArgs(runner), func(args []string) bool {
+				return len(args) > 0 && args[0] == "network" && args[1] == "rm" && slices.Contains(args, netName)
+			}), "the bridge must be rolled back: %v", recordedIsolatedArgs(runner))
+
+			entries, readErr := os.ReadDir(tlsRoot)
+			require.NoError(t, readErr)
+			assert.Empty(t, entries, "the host PKI directory must be rolled back")
+		})
+	}
+}
+
+func recordedIsolatedArgs(runner *multiRuntimeRunner) [][]string {
+	out := make([][]string, 0, len(runner.calls))
+	for _, call := range runner.calls {
+		out = append(out, call.args)
+	}
+	return out
+}

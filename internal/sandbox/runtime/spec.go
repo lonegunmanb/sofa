@@ -5,12 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/lonegunmanb/sofa/internal/harness/installer"
@@ -366,9 +368,27 @@ func BuildRunArgs(layout SessionMountLayout) ([]string, error) {
 	return buildRunArgs(layout, "")
 }
 
-// buildRunArgs renders the primary container arguments. A non-empty sidecarName makes the
-// container join the sidecar network namespace and mount the shared engine/tmp volumes.
+// isolatedNestingAttach carries the isolated-kernel (Kata dual-MicroVM / gVisor DinG) nesting
+// facts a primary container needs. Unlike the shared-network-namespace UDS path, the primary
+// kernel keeps its own network namespace and reaches the sidecar at its bridge address over
+// mutual TLS.
+type isolatedNestingAttach struct {
+	networkName      string
+	tmpVol           string
+	tlsClientHostDir string
+	sidecarIP        string
+}
+
+// buildRunArgs renders the primary container arguments for a nested-engine sidecar that shares its
+// network namespace.
 func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, error) {
+	return buildRunArgsWithNesting(layout, sidecarName, nil)
+}
+
+// buildRunArgsWithNesting renders the primary container arguments. A non-empty sidecarName makes
+// the container join the sidecar network namespace and mount the shared engine/tmp volumes; a
+// non-nil iso attaches it to the dedicated isolated-kernel bridge instead.
+func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso *isolatedNestingAttach) ([]string, error) {
 	if err := layout.Sandbox.Validate(); err != nil {
 		return nil, err
 	}
@@ -383,6 +403,24 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 		}
 		if strings.TrimSpace(layout.ContainerName) == "" {
 			return nil, errors.New("container name is required when attaching to a sidecar")
+		}
+	}
+	if iso != nil {
+		if _, err := validateNestingSpec(layout.Sandbox.ContainerNesting); err != nil {
+			return nil, err
+		}
+		if _, err := validateNestingName(iso.networkName, "network"); err != nil {
+			return nil, err
+		}
+		if _, err := validateNestingName(iso.tmpVol, "temporary volume"); err != nil {
+			return nil, err
+		}
+		sidecarIP := strings.TrimSpace(iso.sidecarIP)
+		if net.ParseIP(sidecarIP) == nil {
+			return nil, fmt.Errorf("isolated nesting sidecar address %q must be an IP address", iso.sidecarIP)
+		}
+		if strings.TrimSpace(iso.tlsClientHostDir) == "" {
+			return nil, errors.New("isolated nesting requires the sidecar TLS client directory")
 		}
 	}
 
@@ -428,9 +466,14 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 		args = append(args, "--init")
 	}
 	args = append(args, "-w", workDir)
-	if sidecarName != "" {
+	switch {
+	case sidecarName != "":
 		args = append(args, "--network=container:"+sidecarName)
-	} else {
+	case iso != nil:
+		// Two sibling kernels cannot share one network namespace, so the primary joins the
+		// dedicated CNI bridge and dials the sidecar by address.
+		args = append(args, "--network", iso.networkName)
+	default:
 		args = append(args, "--network", layout.Sandbox.Network)
 	}
 	args = append(args,
@@ -448,10 +491,15 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 	}
 
 	// Nested engine plumbing is injected before HandshakeEnv/Env so explicit entries still win.
-	if sidecarName != "" {
-		envEntries, err := nestingEnvEntries(layout.Sandbox.ContainerNesting)
-		if err != nil {
-			return nil, err
+	if sidecarName != "" || iso != nil {
+		var envEntries []string
+		if iso != nil {
+			envEntries = isolatedNestingEnvEntries(strings.TrimSpace(iso.sidecarIP))
+		} else {
+			envEntries, err = nestingEnvEntries(layout.Sandbox.ContainerNesting)
+			if err != nil {
+				return nil, err
+			}
 		}
 		for _, entry := range envEntries {
 			args = append(args, "-e", entry)
@@ -487,7 +535,9 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 	if layout.Detached {
 		args = append(args, "-d")
 	}
-	if layout.PublishPluginPort && sidecarName == "" {
+	// An isolated-kernel primary keeps its own network namespace, so it publishes the plugin port
+	// itself; only the shared-netns sidecar path owns that publication.
+	if layout.PublishPluginPort && (sidecarName == "" || iso != nil) {
 		args = append(args, "-p", fmt.Sprintf("127.0.0.1::%d", ContainerPluginPort))
 	}
 	if ep := strings.TrimSpace(layout.Entrypoint); ep != "" {
@@ -570,6 +620,17 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 			"-v", BindMount{Source: tmpVol, Target: "/tmp", ReadOnly: false}.FlagValue(),
 		)
 	}
+	// The mTLS client PKI and the shared /tmp volume must also precede the workspace mounts.
+	if iso != nil {
+		absTLSClientDir, err := filepath.Abs(strings.TrimSpace(iso.tlsClientHostDir))
+		if err != nil {
+			return nil, fmt.Errorf("resolve sidecar TLS client directory %q: %w", iso.tlsClientHostDir, err)
+		}
+		args = append(args,
+			"-v", BindMount{Source: filepath.Clean(absTLSClientDir), Target: ContainerNestingTLSClientDir, ReadOnly: true}.FlagValue(),
+			"-v", BindMount{Source: iso.tmpVol, Target: "/tmp", ReadOnly: false}.FlagValue(),
+		)
+	}
 
 	// Workspace mounts go last so /workspace/.git:ro is always the final protective mount.
 	for _, wm := range workspaceMounts {
@@ -585,6 +646,21 @@ func buildRunArgs(layout SessionMountLayout, sidecarName string) ([]string, erro
 	args = append(args, layout.Sandbox.Image)
 	args = append(args, layout.Args...)
 	return args, nil
+}
+
+// isolatedNestingEnvEntries renders the mutual-TLS client plumbing of an isolated-kernel primary
+// container. Every entry points at the sidecar bridge address; no unix socket crosses the kernel
+// boundary.
+func isolatedNestingEnvEntries(sidecarIP string) []string {
+	endpoint := "tcp://" + sidecarIP + ":" + strconv.Itoa(ContainerNestingTCPPort)
+	return []string{
+		"DOCKER_HOST=" + endpoint,
+		"DOCKER_TLS_VERIFY=1",
+		"DOCKER_CERT_PATH=" + ContainerNestingTLSClientDir,
+		"SOFA_NESTING_HOST=" + sidecarIP,
+		"TESTCONTAINERS_HOST_OVERRIDE=" + sidecarIP,
+		"TESTCONTAINERS_RYUK_DISABLED=true",
+	}
 }
 
 // cdiDeviceIDPattern is the frozen alphabet for an NVIDIA CDI device id. A value outside it is

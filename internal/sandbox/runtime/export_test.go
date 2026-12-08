@@ -10,3 +10,9 @@ func NodeReapScriptForTest(procRoot, killCmd string) string {
 func NodeContainerBlockingScriptForTest() string {
 	return NodeContainerBlockingScript
 }
+
+// IsolatedNestingBackingImageForTest exposes the sidecar-visible path of the Kata 64G sparse ext4
+// image so the Tier 2 test can assert the loop mount without duplicating the constant.
+func IsolatedNestingBackingImageForTest() string {
+	return isolatedNestingBackingDir + "/docker.ext4"
+}
