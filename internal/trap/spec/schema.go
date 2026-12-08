@@ -13,6 +13,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
+	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
 	"github.com/zclconf/go-cty/cty/function"
@@ -85,6 +86,11 @@ type TrapConfig struct {
 	PRNumberExpr string
 	// ChecksFailFast stops PR checks polling on the first failure.
 	ChecksFailFast bool
+	// Tolerations lists the normalized `tolerations` tokens when the declared set is
+	// wholly known during plan; empty when it is deferred to Apply.
+	Tolerations []string
+	// TolerationsExpr is the raw `tolerations` source, empty when unset.
+	TolerationsExpr string
 }
 
 // ReworkConfig is one decoded `rework` nested block.
@@ -136,6 +142,7 @@ func (c TrapConfig) Clone() TrapConfig {
 	}
 	cloned.PassOn = slices.Clone(c.PassOn)
 	cloned.Options = slices.Clone(c.Options)
+	cloned.Tolerations = slices.Clone(c.Tolerations)
 	if c.Reworks != nil {
 		cloned.Reworks = make([]ReworkConfig, len(c.Reworks))
 		for i, rework := range c.Reworks {
@@ -220,6 +227,7 @@ var (
 		"env_refs":      {},
 		"poll_interval": {},
 		"pass_on":       {},
+		"tolerations":   {},
 	}
 	githubPRAttributes = map[string]struct{}{
 		"source":           {},
@@ -228,6 +236,7 @@ var (
 		"poll_interval":    {},
 		"checks_fail_fast": {},
 		"pass_on":          {},
+		"tolerations":      {},
 	}
 
 	// knownTrapAttributes is the union of every trap attribute, so a type can tell
@@ -247,6 +256,7 @@ var (
 		"source":           {},
 		"pr_number":        {},
 		"checks_fail_fast": {},
+		"tolerations":      {},
 	}
 
 	humanNestedBlocks = map[string]struct{}{
@@ -349,6 +359,9 @@ func validateTrapSurface(block *golden.HclBlock, trapType, name string) error {
 		if golden.MetaAttributeNames.Contains(attribute) {
 			continue
 		}
+		if attribute == "tolerations" && (trapType == TypeHuman || trapType == TypeTimer) {
+			return fmt.Errorf("unsupported argument %q in trap %q block: %s traps run on the control plane without scheduling onto a worker", attribute, trapType, trapType)
+		}
 		if _, known := knownTrapAttributes[attribute]; known {
 			return fmt.Errorf("%s does not accept the %s argument", trapQuotedScope(trapType, name), attribute)
 		}
@@ -442,6 +455,25 @@ func evalContextWithCaller(base *hcl.EvalContext) *hcl.EvalContext {
 	}
 	merged.Variables["caller"] = actionspec.CallerPlaceholder()
 	return merged
+}
+
+// decodePollTrapTolerations decodes the optional `tolerations` argument of a polling trap.
+// A set that depends on a runtime-only value is deferred: the tokens stay empty and Apply
+// re-evaluates TolerationsExpr.
+func decodePollTrapTolerations(block *golden.HclBlock, ctx *hcl.EvalContext, scope string, cfg *TrapConfig) error {
+	value, attribute, set, err := trapAttributeValue(block, ctx, "tolerations")
+	if err != nil || !set {
+		return err
+	}
+	tokens, known, err := corespec.EvalTolerationsValue(value, scope, true)
+	if err != nil {
+		return err
+	}
+	cfg.TolerationsExpr = attribute.ExprString()
+	if known {
+		cfg.Tolerations = tokens
+	}
+	return nil
 }
 
 // trapAttributeValue evaluates an attribute, normalizing null to "not set".

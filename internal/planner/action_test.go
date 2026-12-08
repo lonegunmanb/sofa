@@ -1020,3 +1020,40 @@ worker "w" {
 	_, ok := actionNodesByAddress(t, exported)["worker.w"]
 	require.True(t, ok, "missing exported worker node")
 }
+
+func TestPlanActionExportsTolerations(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, `
+action "git_push" "push" {
+  tolerations = ["upgrading", "canary", "upgrading"]
+}
+
+action "github_pr" "open" {
+  tolerations = [action.git_push.push.commit_sha]
+  config {
+    title = "Release"
+  }
+}
+`)
+	byAddr := actionNodesByAddress(t, exported)
+
+	pushNode := byAddr["action.git_push.push"]
+	assert.Equal(t, []string{"canary", "upgrading"}, stringList(t, pushNode.Config.GetAttr("tolerations")))
+	assert.Contains(t, pushNode.Config.GetAttr("tolerations_expr").AsString(), "upgrading")
+
+	openNode := byAddr["action.github_pr.open"]
+	assert.Empty(t, stringList(t, openNode.Config.GetAttr("tolerations")),
+		"a deferred toleration set must export an empty static list")
+	assert.Contains(t, openNode.Config.GetAttr("tolerations_expr").AsString(), "action.git_push.push.commit_sha")
+}
+
+func stringList(t *testing.T, val cty.Value) []string {
+	t.Helper()
+	require.True(t, val.Type().IsListType() || val.Type().IsTupleType(), "expected a list, got %s", val.Type().FriendlyName())
+	items := make([]string, 0, val.LengthInt())
+	for _, item := range val.AsValueSlice() {
+		items = append(items, item.AsString())
+	}
+	return items
+}

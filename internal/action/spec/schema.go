@@ -5,6 +5,7 @@ import (
 	"math"
 	"math/big"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
 	"github.com/lonegunmanb/sofa/internal/provider"
+	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -46,6 +48,11 @@ type ActionConfig struct {
 	ConfigExpr string
 	// HasConfig reports whether the block declared `config {}`.
 	HasConfig bool
+	// Tolerations lists the normalized `tolerations` tokens when the declared set is
+	// wholly known during plan; empty when it is deferred to Apply.
+	Tolerations []string
+	// TolerationsExpr is the raw `tolerations` source, empty when unset.
+	TolerationsExpr string
 }
 
 // Clone deep-copies the config so callers cannot mutate the block's snapshot.
@@ -62,6 +69,7 @@ func (c ActionConfig) Clone() ActionConfig {
 		}
 	}
 	cloned.Retry = cloneRetryOverride(c.Retry)
+	cloned.Tolerations = slices.Clone(c.Tolerations)
 	return cloned
 }
 
@@ -91,8 +99,9 @@ var (
 	envVarPattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 	actionSharedAttributes = map[string]struct{}{
-		"timeout":  {},
-		"env_refs": {},
+		"timeout":     {},
+		"env_refs":    {},
+		"tolerations": {},
 	}
 	toolActionAttributes = map[string]struct{}{
 		"tool":    {},
@@ -218,6 +227,10 @@ func decodeAction(block *golden.HclBlock, baseCtx *hcl.EvalContext, actionType s
 	if err != nil {
 		return err
 	}
+	tolerations, tolerationsExpr, err := decodeActionTolerations(expanded, baseCtx, actionType, name)
+	if err != nil {
+		return err
+	}
 	retry, hasRetry, err := decodeRetryBlock(expanded, baseCtx)
 	if err != nil {
 		return err
@@ -228,17 +241,19 @@ func decodeAction(block *golden.HclBlock, baseCtx *hcl.EvalContext, actionType s
 	}
 
 	cfg := ActionConfig{
-		Type:       actionType,
-		Name:       name,
-		Timeout:    timeout,
-		TimeoutRaw: timeoutRaw,
-		EnvRefs:    envRefs,
-		Sandbox:    cty.NullVal(cty.EmptyObject),
-		Retry:      retry,
-		HasRetry:   hasRetry,
-		ConfigType: configType,
-		ConfigExpr: configExpr,
-		HasConfig:  hasConfig,
+		Type:            actionType,
+		Name:            name,
+		Timeout:         timeout,
+		TimeoutRaw:      timeoutRaw,
+		EnvRefs:         envRefs,
+		Sandbox:         cty.NullVal(cty.EmptyObject),
+		Retry:           retry,
+		HasRetry:        hasRetry,
+		ConfigType:      configType,
+		ConfigExpr:      configExpr,
+		HasConfig:       hasConfig,
+		Tolerations:     tolerations,
+		TolerationsExpr: tolerationsExpr,
 	}
 
 	if actionType == TypeTool {
@@ -269,6 +284,40 @@ func decodeAction(block *golden.HclBlock, baseCtx *hcl.EvalContext, actionType s
 
 	*out = cfg
 	return nil
+}
+
+// decodeActionTolerations decodes the optional `tolerations` argument. A set that depends
+// on a runtime-only value is deferred: the tokens stay empty and Apply re-evaluates
+// TolerationsExpr.
+func decodeActionTolerations(block *golden.HclBlock, baseCtx *hcl.EvalContext, actionType, name string) ([]string, string, error) {
+	attribute, ok := block.Attributes()["tolerations"]
+	if !ok {
+		return nil, "", nil
+	}
+	value, diags := attribute.Expr.Value(actionContextWithCaller(baseCtx))
+	if diags.HasErrors() {
+		return nil, "", diags
+	}
+	scope := fmt.Sprintf("action %s %s", actionType, name)
+	tokens, known, err := corespec.EvalTolerationsValue(value, scope, true)
+	if err != nil {
+		return nil, "", err
+	}
+	if !known {
+		return nil, attribute.ExprString(), nil
+	}
+	return tokens, attribute.ExprString(), nil
+}
+
+// actionContextWithCaller binds the unknown `caller` placeholder so a top-level action
+// attribute can reference runtime `caller.*` fields.
+func actionContextWithCaller(baseCtx *hcl.EvalContext) *hcl.EvalContext {
+	if baseCtx == nil {
+		return &hcl.EvalContext{Variables: map[string]cty.Value{"caller": CallerPlaceholder()}}
+	}
+	child := baseCtx.NewChild()
+	child.Variables = map[string]cty.Value{"caller": CallerPlaceholder()}
+	return child
 }
 
 func decodeActionTimeout(block *golden.HclBlock, ctx *hcl.EvalContext) (*time.Duration, string, error) {

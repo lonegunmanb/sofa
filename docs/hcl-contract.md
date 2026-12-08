@@ -574,7 +574,7 @@ merge "integrate" {
 | `git_push` | 无 |
 | `github_pr` | 无 |
 
-**外层属性**：所有类型共享 `timeout`（正 duration 字符串）与 `env_refs`（`map(string)`，键值均为合法环境变量名）；仅 `tool` 接受 `tool` 与 `sandbox`。`golden` 元属性（`for_each`、`depends_on`）与元嵌套块 `precondition` 允许使用。嵌套块只有 `config {}`（0..1，无标签）与 `retry {}`（0..1，无标签）。`enabled` 等未支持参数一律拒绝，精确报错：
+**外层属性**：所有类型共享 `timeout`（正 duration 字符串）、`env_refs`（`map(string)`，键值均为合法环境变量名）与 `tolerations`（可选 `list(string)`，任务级容忍度，语义见 `#### 9)`）；仅 `tool` 接受 `tool` 与 `sandbox`。`tolerations` 只能写在 action 块**顶层**，写在 `config {}` 内会按工具输入类型校验失败，并追加提示 `(move tolerations to the top level of the action block)`。`golden` 元属性（`for_each`、`depends_on`）与元嵌套块 `precondition` 允许使用。嵌套块只有 `config {}`（0..1，无标签）与 `retry {}`（0..1，无标签）。`enabled` 等未支持参数一律拒绝，精确报错：
 
 - `unsupported argument "enabled" in action block`（其它未知属性为 `unsupported argument "<name>" in action block`）
 - `unregistered action: <type>`（未注册类型）
@@ -587,6 +587,7 @@ merge "integrate" {
 - `action timeout must not be empty`；`action timeout must be a positive duration: "<raw>" is not a valid duration`；`action timeout must be a positive duration: "<raw>" is not positive`
 - `action env_refs key "<key>" is not a valid environment variable name`；`action env_refs value "<value>" for key "<key>" is not a valid environment variable name`
 - `action timeout must be known during plan` / `action env_refs must be known during plan`
+- `action <type> <name> tolerations must be a list of strings`、`action <type> <name> tolerations elements must be strings`、`action <type> <name> tolerations elements must not be null`、`action <type> <name> tolerations: invalid taint/toleration token "<token>": must match <pattern>`（详见 `#### 9)`）
 - `retry` 内：`unsupported argument "<name>" in retry block`、`retry block does not allow nested blocks`、`action retry lifecycle_retries must be a finite whole integer`、`action retry interval_seconds is out of range`、`action retry error_message_regex must not contain blank entries`
 - `sandbox` 引用：`action sandbox must reference a sandbox object`、`action sandbox must reference a sandbox block`、`action sandbox must reference a sandbox block (got "<kind>")`
 
@@ -721,6 +722,91 @@ worker "w" {
   - 显式 `worker.<name>` 目标校验失败报 `trap <trap-address> rework "<name>": trap rework target <target> is not a positive ancestor of <host-address>: <cause>`，`<cause>` 为 `worker <host-address> fallback target <target> does not exist` 或 `... is not a positive ancestor`。
 - **`trap "human"` 专属字段**：必填 `prompt`（字符串，可引用 `caller.*` 与前序 `action.*` / `trap.*`），可选 `bind_sha`（字符串）、`artifacts`（artifact 对象列表，条目须含非空 `name` / `path`）；至少 1 个 `option`；必填非空 `pass_on`（条目必须在已声明 `option` id 集合内）。`Value()`：`{ address, kind = "trap", type = "human", name, outcome = string, feedback = string }`。
 - **`trap "timer"` 专属字段**：必填 `duration`（正 Go duration）；不支持 `pass_on` / `rework` / `option`。`Value()`：`{ address, kind = "trap", type = "timer", name, completed_at = string }`。
-- **`trap "probe"` 专属字段**：必填 `tool`（纯字符串 id）与 `pass_on`；可选 `sandbox`（块引用；省略时按 `0 / 1 / >=2` 规则从根模块 `sandbox` 推导：根模块无 `sandbox` 报 `trap "probe" "<name>" requires a sandbox, but the root module declares no sandbox block`，多个报 `trap "probe" "<name>" encounters multiple sandbox blocks in <module> (<names>); set sandbox explicitly`，恰好一个则自动绑定；嵌套模块继承正交单例），可选 `input`（对象）、`env_refs`（环境变量名 → 变量名的字符串 map）、`poll_interval`（正 Go duration，默认 `1m`）。`Value()`：`{ address, kind = "trap", type = "probe", name, outcome, summary, payload }`。
-- **`trap "github_pr"` 专属字段**：必填 `source`（块引用）、`pr_number`（正整数）、`pass_on`（子集 `merged` / `approved` / `checks_passed`）；可选 `checks_fail_fast`（bool，默认 `false`）、`env_refs`、`poll_interval`（默认 `1m`）。`Value()`：`{ address, kind = "trap", type = "github_pr", name, pr_number, outcome, state, merge_commit_sha, url, branch, commit_sha }`。
-- **`.sofaplan` 导出契约**：`trap` 节点 `kind == "trap"`，地址为 `trap.<type>.<name>`（`for_each` 实例追加 `[<key>]`），`config` 固定 29 个键，见 `specs/051b-planner-trap-validation-and-export/contracts/trap-plan-export.md`。
+- **`trap "probe"` 专属字段**：必填 `tool`（纯字符串 id）与 `pass_on`；可选 `sandbox`（块引用；省略时按 `0 / 1 / >=2` 规则从根模块 `sandbox` 推导：根模块无 `sandbox` 报 `trap "probe" "<name>" requires a sandbox, but the root module declares no sandbox block`，多个报 `trap "probe" "<name>" encounters multiple sandbox blocks in <module> (<names>); set sandbox explicitly`，恰好一个则自动绑定；嵌套模块继承正交单例），可选 `input`（对象）、`env_refs`（环境变量名 → 变量名的字符串 map）、`poll_interval`（正 Go duration，默认 `1m`）、`tolerations`（可选 `list(string)`，任务级容忍度，见 `#### 9)`）。`Value()`：`{ address, kind = "trap", type = "probe", name, outcome, summary, payload }`。
+- **`trap "github_pr"` 专属字段**：必填 `source`（块引用）、`pr_number`（正整数）、`pass_on`（子集 `merged` / `approved` / `checks_passed`）；可选 `checks_fail_fast`（bool，默认 `false`）、`env_refs`、`poll_interval`（默认 `1m`）、`tolerations`（可选 `list(string)`，任务级容忍度，见 `#### 9)`）。`Value()`：`{ address, kind = "trap", type = "github_pr", name, pr_number, outcome, state, merge_commit_sha, url, branch, commit_sha }`。
+- **`.sofaplan` 导出契约**：`trap` 节点 `kind == "trap"`，地址为 `trap.<type>.<name>`（`for_each` 实例追加 `[<key>]`），`config` 固定 31 个键，见 `specs/051b-planner-trap-validation-and-export/contracts/trap-plan-export.md`。
+
+#### 9) 任务层 `tolerations = [...]` 契约
+
+`tolerations` 是**任务级容忍度**声明：它声明「该任务可以落在哪些带污点（taint）的 worker 上」。污点由 worker 侧 `taints` 声明，准入关系是**子集判定**（详见 `docs/stage9/worker-taints-tolerations-and-lifecycle-events-design.md` §2.1–§2.2）。本切片只冻结语法、Plan 期导出与 Apply 期求值；槽位租约与派发属于 146。
+
+**声明层级**：
+
+| 声明位置 | 语法 | 说明 |
+| --- | --- | --- |
+| `worker "<name>"` | 块顶层属性 `tolerations = [...]` | 整台/整轮任务的默认容忍度 |
+| `dynamic_worker "<name>"` | **`workers` 元素对象内**的属性 `tolerations = [...]` | 外层块本身不接受该属性 |
+| `serialized_worker "<name>"` | **`workers` 元素对象内**的属性 `tolerations = [...]` | 外层块本身不接受该属性 |
+| `merge "<name>"` | 块顶层属性 | 合并任务的容忍度 |
+| `action "<type>" "<name>"` | 块顶层属性，`tool` / `git_push` / `github_pr` 全部支持 | 不允许写进 `config {}` |
+| `trap "probe"` / `trap "github_pr"` | 平铺属性 | 轮询类 trap 会占用 worker 槽位 |
+| `trap "human"` / `trap "timer"` | **拒绝** | 见下方错误文案 |
+
+**取值形态**：`list(string)`（`set(string)` / tuple 亦可，元素必须是字符串）；省略或 `null` 等价于「未声明」；`[]` 等价于「无容忍度」。声明后 Plan 期会**去重 + 升序排序**后再冻结，因此 `["upgrading", "canary", "upgrading"]` 与 `["canary", "upgrading"]` 等价。
+
+**词法**：单个 token 必须匹配 `^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$`（首字符字母数字，其余允许字母数字与 `.`、`_`、`:`、`/`、`-`，总长 ≤ 128）；同一实体的 token 数量上限为 `64`（去重后计数）。worker 的 `taints` 与任务的 `tolerations` 共用同一套语法与上限。
+
+**准入语义**：设 worker 污点集合为 `W`、任务容忍度集合为 `T`，则任务可调度当且仅当 `W ⊆ T`；`W` 为空（无污点 worker）时任何任务都可调度。
+
+**Plan 期 vs Apply 期**：
+
+- `tolerations` 的源码**永远**以 `tolerations_expr` 原样写入 `.sofaplan`（动作与 trap 的 `config` 均新增 `tolerations` + `tolerations_expr` 两个键）。
+- 当取值在 Plan 期**完全已知**时，去重排序后的结果同时写入 `tolerations`，`tolerations_expr` 保留原始源码。
+- 当取值引用了 Plan 期未知的运行时数据（典型：`action.tool.decide_target.target_taints`、`jsondecode(caller.result).probe_tolerations`）时，`tolerations` 导出为**空列表**，只保留 `tolerations_expr`，不报错、也不缓存部分结果。
+- Apply 期由 `applyeval.EvalAfterActionTolerations` / `applyeval.EvalPollTrapTolerations` 决定最终集合：`tolerations_expr` 为空则直接返回静态 `tolerations`；否则在 `caller` + 同链前驱 + `each` 上下文中**严格**重新求值（不允许未知值），非法 token 或未知值一律失败（fail closed），不会静默降级到「无容忍度」。
+
+**精确错误文案**（`<scope>` 为 `action <type> <name>` 或 `trap <type> <name>`）：
+
+```
+<scope> tolerations must be a list of strings
+<scope> tolerations elements must be strings
+<scope> tolerations elements must not be null
+<scope> tolerations: invalid taint/toleration token "<token>": must match ^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$
+<scope> tolerations: taint/toleration token "<token>" exceeds 128 characters
+<scope> tolerations: taint/toleration set size <n> exceeds maximum of 64 entries
+<scope> tolerations must be wholly known            # 仅 Apply 期
+```
+
+`action "tool"` 的 `config {}` 若出现 `tolerations`，按工具输入类型校验失败并追加迁移提示：
+
+```
+action "tool" "<name>" config does not match tool "<tool_id>" input type: unsupported attribute "tolerations" (move tolerations to the top level of the action block)
+```
+
+工具自身声明了同名输入参数（`tolerations = list(string)`）时该 `config` 属性照常合法，提示不会出现。
+
+`trap "human"` / `trap "timer"` 是**控制面挂起节点**，永远不会被调度到 worker 上，因此拒绝该属性：
+
+```
+unsupported argument "tolerations" in trap "human" block: human traps run on the control plane without scheduling onto a worker
+unsupported argument "tolerations" in trap "timer" block: timer traps run on the control plane without scheduling onto a worker
+```
+
+**示例**（静态 + 延迟求值混用）：
+
+```hcl
+worker "build" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "sys"
+  tolerations   = ["canary"]        # 任务级默认容忍度
+}
+
+action "tool" "decide_target" {
+  tool = go_tool.list.id
+  config {
+    path = "docs"
+  }
+}
+
+action "git_push" "push_branch" {
+  tolerations = ["upgrading", "canary"]
+  config { from = "main", into = "release" }
+}
+
+trap "probe" "smoke" {
+  tool        = "go_tool.check"
+  pass_on     = ["ok"]
+  tolerations = action.tool.decide_target.result.taints   # Plan 期未知 → 延迟到 Apply
+}
+```

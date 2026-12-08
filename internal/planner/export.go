@@ -1045,6 +1045,8 @@ func encodeActionConfig(cfg actionspec.ActionConfig, eachVal cty.Value) cty.Valu
 		"retry":               encodeRetryOverride(cfg.Retry),
 		"has_config":          cty.BoolVal(cfg.HasConfig),
 		"config_expr":         cty.StringVal(cfg.ConfigExpr),
+		"tolerations":         stringListVal(cfg.Tolerations),
+		"tolerations_expr":    cty.StringVal(cfg.TolerationsExpr),
 		"each":                eachVal,
 	})
 }
@@ -1110,6 +1112,8 @@ func encodeTrapConfig(cfg trapspec.TrapConfig, eachVal cty.Value) cty.Value {
 		"pr_number":                 prNumberVal,
 		"pr_number_expr":            cty.StringVal(cfg.PRNumberExpr),
 		"checks_fail_fast":          cty.BoolVal(cfg.ChecksFailFast),
+		"tolerations":               stringListVal(cfg.Tolerations),
+		"tolerations_expr":          cty.StringVal(cfg.TolerationsExpr),
 		"each":                      eachVal,
 	})
 }

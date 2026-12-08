@@ -1343,3 +1343,191 @@ func TestEvalTrapStepPublishedShapeUnchanged(t *testing.T) {
 	assert.Equal(t, "gate", published.GetAttr("name").AsString())
 	assert.Equal(t, "trap", published.GetAttr("kind").AsString())
 }
+
+func afterTolerationList(tokens ...string) cty.Value {
+	if len(tokens) == 0 {
+		return cty.ListValEmpty(cty.String)
+	}
+	vals := make([]cty.Value, len(tokens))
+	for i, token := range tokens {
+		vals[i] = cty.StringVal(token)
+	}
+	return cty.ListVal(vals)
+}
+
+func TestEvalAfterActionTolerationsStaticAndPredecessorDerived(t *testing.T) {
+	t.Parallel()
+
+	pushNode := afterActionNode("action.git_push.push", "git_push", "push", map[string]cty.Value{
+		"tolerations":      afterTolerationList("canary", "upgrading"),
+		"tolerations_expr": cty.StringVal(`["canary", "upgrading"]`),
+	})
+	prNode := afterActionNode("action.github_pr.open", "github_pr", "open", map[string]cty.Value{
+		"tolerations":      cty.ListValEmpty(cty.String),
+		"tolerations_expr": cty.StringVal(`action.git_push.push.tolerations`),
+	})
+	planned := afterChainPlan(t, nil, pushNode, prNode)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	static, err := applyeval.EvalAfterActionTolerations(ctx, planned,
+		applyeval.AfterStepSpec{Index: 0, Kind: "action", Address: "action.git_push.push"},
+		applyeval.CallerState{Kind: "worker", Name: "build"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"canary", "upgrading"}, static)
+
+	predecessors := []applyeval.AfterStepOutput{{
+		Step: applyeval.AfterStepSpec{Index: 0, Kind: "action", Address: "action.git_push.push"},
+		Output: cty.ObjectVal(map[string]cty.Value{
+			"tolerations": afterTolerationList("upgrading", "canary", "upgrading"),
+		}),
+	}}
+	dynamic, err := applyeval.EvalAfterActionTolerations(ctx, planned,
+		applyeval.AfterStepSpec{Index: 1, Kind: "action", Address: "action.github_pr.open"},
+		applyeval.CallerState{Kind: "worker", Name: "build"}, predecessors)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"canary", "upgrading"}, dynamic, "apply-time tolerations must be normalised")
+}
+
+func TestEvalAfterActionTolerationsRejectsInvalidApplyTimeToken(t *testing.T) {
+	t.Parallel()
+
+	node := afterActionNode("action.github_pr.open", "github_pr", "open", map[string]cty.Value{
+		"tolerations":      cty.ListValEmpty(cty.String),
+		"tolerations_expr": cty.StringVal(`action.git_push.push.tolerations`),
+	})
+	planned := afterChainPlan(t, nil,
+		afterActionNode("action.git_push.push", "git_push", "push", nil),
+		node,
+	)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	predecessors := []applyeval.AfterStepOutput{{
+		Step: applyeval.AfterStepSpec{Index: 0, Kind: "action", Address: "action.git_push.push"},
+		Output: cty.ObjectVal(map[string]cty.Value{
+			"tolerations": afterTolerationList("has space"),
+		}),
+	}}
+	_, err = applyeval.EvalAfterActionTolerations(ctx, planned,
+		applyeval.AfterStepSpec{Index: 1, Kind: "action", Address: "action.github_pr.open"},
+		applyeval.CallerState{Kind: "worker", Name: "build"}, predecessors)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "tolerations")
+}
+
+func TestEvalPollTrapTolerationsStaticAndCallerDerived(t *testing.T) {
+	t.Parallel()
+
+	probeNode := afterProbeTrapNode(map[string]cty.Value{
+		"tool":             cty.StringVal("checker"),
+		"tolerations":      afterTolerationList("canary"),
+		"tolerations_expr": cty.StringVal(`["canary"]`),
+	})
+	prNode := afterTrapNode("trap.github_pr.land", "github_pr", "land", map[string]cty.Value{
+		"tolerations":      cty.ListValEmpty(cty.String),
+		"tolerations_expr": cty.StringVal(`jsondecode(caller.result).probe_tolerations`),
+	})
+	planned := afterChainPlan(t, nil, probeNode, prNode)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	static, err := applyeval.EvalPollTrapTolerations(ctx, planned,
+		applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.probe.gate"},
+		applyeval.CallerState{Kind: "worker", Name: "build"}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"canary"}, static)
+
+	callerResult := `{"probe_tolerations": ["upgrading", "canary"]}`
+	dynamic, err := applyeval.EvalPollTrapTolerations(ctx, planned,
+		applyeval.AfterStepSpec{Index: 1, Kind: "trap", Address: "trap.github_pr.land"},
+		applyeval.CallerState{Kind: "worker", Name: "build", Result: &callerResult}, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"canary", "upgrading"}, dynamic)
+
+	_, err = applyeval.EvalPollTrapTolerations(ctx, planned,
+		applyeval.AfterStepSpec{Index: 1, Kind: "trap", Address: "trap.github_pr.land"},
+		applyeval.CallerState{Kind: "worker", Name: "build"}, nil)
+	require.Error(t, err, "an unknown caller result must fail closed at apply time")
+}
+
+func TestEvalPollTrapTolerationsRejectsNonListValue(t *testing.T) {
+	t.Parallel()
+
+	node := afterProbeTrapNode(map[string]cty.Value{
+		"tool":             cty.StringVal("checker"),
+		"tolerations":      cty.ListValEmpty(cty.String),
+		"tolerations_expr": cty.StringVal(`"canary"`),
+	})
+	planned := afterChainPlan(t, nil, node)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	_, err = applyeval.EvalPollTrapTolerations(ctx, planned,
+		applyeval.AfterStepSpec{Index: 0, Kind: "trap", Address: "trap.probe.gate"},
+		applyeval.CallerState{Kind: "worker", Name: "build"}, nil)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "must be a list of strings")
+}
+
+func TestEvalTolerationsAcrossBlueprintChain(t *testing.T) {
+	t.Parallel()
+
+	decideNode := afterActionNode("action.tool.decide_target", "tool", "decide_target", map[string]cty.Value{
+		"tolerations":      cty.ListValEmpty(cty.String),
+		"tolerations_expr": cty.StringVal(`[]`),
+	})
+	pushNode := afterActionNode("action.git_push.push_branch", "git_push", "push_branch", map[string]cty.Value{
+		"tolerations":      cty.ListValEmpty(cty.String),
+		"tolerations_expr": cty.StringVal(`action.tool.decide_target.target_taints`),
+	})
+	probeNode := afterTrapNode("trap.probe.smoke", "probe", "smoke", map[string]cty.Value{
+		"tolerations":      cty.ListValEmpty(cty.String),
+		"tolerations_expr": cty.StringVal(`jsondecode(caller.result).probe_tolerations`),
+	})
+	planned := afterChainPlan(t, nil, decideNode, pushNode, probeNode)
+	ctx, err := applyeval.BuildEvalContext(planned, applyeval.RuntimeState{})
+	require.NoError(t, err)
+
+	decidePredecessor := applyeval.AfterStepOutput{
+		Step: applyeval.AfterStepSpec{Index: 0, Kind: "action", Address: "action.tool.decide_target"},
+		Output: cty.ObjectVal(map[string]cty.Value{
+			"target_taints": cty.ListVal([]cty.Value{
+				cty.StringVal("upgrading"),
+				cty.StringVal("canary"),
+				cty.StringVal("upgrading"),
+			}),
+		}),
+	}
+	pushTolerations, err := applyeval.EvalAfterActionTolerations(ctx, planned,
+		applyeval.AfterStepSpec{Index: 1, Kind: "action", Address: "action.git_push.push_branch"},
+		applyeval.CallerState{Kind: "worker", Name: "build"}, []applyeval.AfterStepOutput{decidePredecessor})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"canary", "upgrading"}, pushTolerations)
+
+	pushPredecessor := applyeval.AfterStepOutput{
+		Step: applyeval.AfterStepSpec{Index: 1, Kind: "action", Address: "action.git_push.push_branch"},
+		Output: cty.ObjectVal(map[string]cty.Value{
+			"commit_sha": cty.StringVal("def456"),
+		}),
+	}
+	callerResult := `{"probe_tolerations": ["gpu", "canary"]}`
+	probeTolerations, err := applyeval.EvalPollTrapTolerations(ctx, planned,
+		applyeval.AfterStepSpec{Index: 2, Kind: "trap", Address: "trap.probe.smoke"},
+		applyeval.CallerState{Kind: "worker", Name: "build", Result: &callerResult},
+		[]applyeval.AfterStepOutput{decidePredecessor, pushPredecessor})
+	require.NoError(t, err)
+	assert.Equal(t, []string{"canary", "gpu"}, probeTolerations)
+
+	invalidPredecessor := applyeval.AfterStepOutput{
+		Step: applyeval.AfterStepSpec{Index: 0, Kind: "action", Address: "action.tool.decide_target"},
+		Output: cty.ObjectVal(map[string]cty.Value{
+			"target_taints": cty.ListVal([]cty.Value{cty.StringVal("bad taint!")}),
+		}),
+	}
+	_, err = applyeval.EvalAfterActionTolerations(ctx, planned,
+		applyeval.AfterStepSpec{Index: 1, Kind: "action", Address: "action.git_push.push_branch"},
+		applyeval.CallerState{Kind: "worker", Name: "build"}, []applyeval.AfterStepOutput{invalidPredecessor})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "invalid taint/toleration token")
+}
