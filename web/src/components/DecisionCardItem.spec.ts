@@ -630,6 +630,10 @@ function multiQuestionCard(overrides: Partial<DecisionCard> = {}): DecisionCard 
   return requestCard({
     card_id: 'dec-multi-1',
     context: 'Two downstream nodes are waiting on this schema decision.',
+    // A pure structured card declares no top-level `options`; the mixed fixture below covers the
+    // "both surfaces" case from Issue #28.
+    options: undefined,
+    recommended: undefined,
     questions: multiQuestions,
     ...overrides
   })
@@ -743,6 +747,138 @@ describe('DecisionCardItem structured multi-question form', () => {
     expect(summary.text()).toContain('note q1')
     expect(summary.text()).toContain('canary')
     expect(wrapper.find('[data-testid="decision-multi-form-dec-multi-1"]').exists()).toBe(false)
+  })
+})
+
+function mixedChoiceCard(overrides: Partial<DecisionCard> = {}): DecisionCard {
+  return requestCard({
+    card_id: 'dec-mixed-1',
+    question: 'Which storage layer should we adopt?',
+    options: ['s3', 'local'],
+    recommended: 's3',
+    questions: [
+      {
+        id: 'guards',
+        question: 'Which guards do we enable?',
+        options: ['csp', 'ticket'],
+        multi_select: true
+      },
+      { id: 'rollout', question: 'How should we roll it out?', options: ['canary', 'all'] }
+    ],
+    ...overrides
+  })
+}
+
+describe('DecisionCardItem mixed top-level options and structured questions', () => {
+  it('renders the top-level options selector plus every structured question', () => {
+    const wrapper = mount(DecisionCardItem, { props: { card: mixedChoiceCard() } })
+
+    expect(wrapper.find('[data-testid="decision-mixed-form-dec-mixed-1"]').exists()).toBe(true)
+
+    // Top-level choice surface, including the free-form escape hatch.
+    expect(wrapper.find('[data-testid="trap-option-dec-mixed-1-s3"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="trap-option-dec-mixed-1-local"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="decision-option-custom-dec-mixed-1"]').exists()).toBe(true)
+    expect(
+      (wrapper.find('[data-testid="trap-option-dec-mixed-1-s3"]').element as HTMLInputElement)
+        .checked
+    ).toBe(true)
+
+    // Structured questions stay visible instead of being hidden by the option list.
+    expect(wrapper.find('[data-testid="decision-multi-form-dec-mixed-1"]').exists()).toBe(true)
+    expect(
+      wrapper.find('[data-testid="question-option-dec-mixed-1-guards-csp"]').exists()
+    ).toBe(true)
+    expect(
+      wrapper.find('[data-testid="question-option-dec-mixed-1-rollout-canary"]').exists()
+    ).toBe(true)
+    expect(wrapper.text()).toContain('Which storage layer should we adopt?')
+    expect(wrapper.text()).toContain('Which guards do we enable?')
+    expect(wrapper.text()).toContain('How should we roll it out?')
+  })
+
+  it('requires the top-level choice and every question, then submits answer and answers together', async () => {
+    const wrapper = mount(DecisionCardItem, { props: { card: mixedChoiceCard() } })
+
+    const submit = wrapper.find('[data-testid="submit-decision-dec-mixed-1"]')
+    expect(submit.attributes('disabled')).toBeDefined()
+
+    await wrapper.find('[data-testid="question-option-dec-mixed-1-guards-csp"]').setValue(true)
+    await wrapper.find('[data-testid="question-option-dec-mixed-1-rollout-canary"]').setValue()
+    // Structured answers alone are still not enough: a mixed card needs its top-level answer too.
+    await wrapper.find('[data-testid="decision-option-custom-dec-mixed-1"]').setValue()
+    expect(submit.attributes('disabled')).toBeDefined()
+
+    await wrapper
+      .find('[data-testid="feedback-dec-mixed-1"]')
+      .setValue('keep encryption enabled')
+    expect(submit.attributes('disabled')).toBeUndefined()
+
+    await wrapper.find('[data-testid="trap-option-dec-mixed-1-local"]').setValue()
+    await wrapper.find('[data-testid="feedback-dec-mixed-1"]').setValue('mirror the bucket')
+    expect(submit.attributes('disabled')).toBeUndefined()
+    await submit.trigger('click')
+
+    const { cardId, payload } = emittedPayload(wrapper)
+    expect(cardId).toBe('dec-mixed-1')
+    expect(payload).toEqual({
+      run_id: 'run-custom',
+      node_addr: 'worker.a',
+      selected_option: 'local',
+      answer_text: 'mirror the bucket',
+      answers: {
+        guards: { selected_options: ['csp'] },
+        rollout: { selected_options: ['canary'] }
+      }
+    })
+  })
+
+  it('submits a pure custom top-level answer together with the structured answers', async () => {
+    const wrapper = mount(DecisionCardItem, { props: { card: mixedChoiceCard() } })
+
+    await wrapper.find('[data-testid="decision-option-custom-dec-mixed-1"]').setValue()
+    await wrapper.find('[data-testid="feedback-dec-mixed-1"]').setValue('  use a sharded cache  ')
+    await wrapper.find('[data-testid="question-option-dec-mixed-1-rollout-all"]').setValue()
+    await wrapper.find('[data-testid="question-note-dec-mixed-1-guards"]').setValue('audit log')
+
+    const submit = wrapper.find('[data-testid="submit-decision-dec-mixed-1"]')
+    expect(submit.attributes('disabled')).toBeUndefined()
+    await submit.trigger('click')
+
+    const { payload } = emittedPayload(wrapper)
+    expect(payload).toEqual({
+      run_id: 'run-custom',
+      node_addr: 'worker.a',
+      answer_text: 'use a sharded cache',
+      answers: {
+        guards: { text: 'audit log' },
+        rollout: { selected_options: ['all'] }
+      }
+    })
+  })
+
+  it('echoes both the top-level answer and the structured answers on an ANSWERED card', () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: {
+        card: mixedChoiceCard({
+          status: 'ANSWERED',
+          selected_option: 's3',
+          answer_text: 'keep versioning on',
+          answers: {
+            guards: { selected_options: ['csp'] },
+            rollout: { selected_options: ['canary'] }
+          }
+        })
+      }
+    })
+
+    const summary = wrapper.find('[data-testid="decision-answered-summary-dec-mixed-1"]')
+    expect(summary.text()).toContain('s3')
+    expect(summary.text()).toContain('keep versioning on')
+    const answers = wrapper.find('[data-testid="decision-answers-dec-mixed-1"]')
+    expect(answers.text()).toContain('csp')
+    expect(answers.text()).toContain('canary')
+    expect(wrapper.find('[data-testid="decision-mixed-form-dec-mixed-1"]').exists()).toBe(false)
   })
 })
 

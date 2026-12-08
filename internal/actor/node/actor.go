@@ -3617,21 +3617,18 @@ func formatDecisionInterjection(card DecisionCard) string {
 	}
 }
 
-// formatMultiQuestionInterjection renders exactly one fence so the woken session can never mistake
+// formatMultiQuestionInterjection renders exactly one fence so a woken session can never mistake
 // one card's answers for another's, and keeps the declared question order so the transcript matches
-// the card the operator saw. Unanswered questions are explicit instead of omitted.
+// the card the operator saw. Unanswered questions are explicit instead of omitted. A card may also
+// carry a legacy top-level answer (the `options` selector plus free text), which stays first inside
+// the same fence so a mixed card never loses half of what the human decided.
 func formatMultiQuestionInterjection(card DecisionCard) string {
-	blocks := make([]string, 0, len(card.Questions))
+	blocks := make([]string, 0, len(card.Questions)+1)
+	if topLevel := formatTopLevelDecisionAnswer(card); topLevel != "" {
+		blocks = append(blocks, topLevel)
+	}
 	for _, question := range card.Questions {
-		answer := card.Answers[question.ID]
-		parts := make([]string, 0, 2)
-		if len(answer.SelectedOptions) > 0 {
-			parts = append(parts, strings.Join(answer.SelectedOptions, ", "))
-		}
-		if text := strings.TrimSpace(answer.Text); text != "" {
-			parts = append(parts, text)
-		}
-		rendered := strings.Join(parts, " — ")
+		rendered := renderDecisionAnswer(card.Answers[question.ID])
 		if rendered == "" {
 			rendered = "(blank)"
 		}
@@ -3640,6 +3637,56 @@ func formatMultiQuestionInterjection(card DecisionCard) string {
 	}
 	return fmt.Sprintf("<human_decision_response card_id=%q>\n%s\n</human_decision_response>",
 		card.CardID, strings.Join(blocks, "\n\n"))
+}
+
+// formatTopLevelDecisionAnswer renders the card's legacy top-level answer (declared option id plus
+// free-form text) as one fenced block, or "" when the operator supplied none.
+func formatTopLevelDecisionAnswer(card DecisionCard) string {
+	selected := strings.TrimSpace(card.SelectedOption)
+	text := strings.TrimSpace(card.AnswerText)
+	if selected == "" && text == "" {
+		return ""
+	}
+	lines := make([]string, 0, 3)
+	if question := strings.TrimSpace(card.Question); question != "" {
+		lines = append(lines, "top_level_question: "+question)
+	}
+	if selected != "" {
+		lines = append(lines, "selected_option: "+selected)
+	}
+	if text != "" {
+		lines = append(lines, "answer: "+text)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// renderDecisionAnswer renders one structured answer as "<selections> — <note>".
+func renderDecisionAnswer(answer DecisionAnswer) string {
+	parts := make([]string, 0, 2)
+	if len(answer.SelectedOptions) > 0 {
+		parts = append(parts, strings.Join(answer.SelectedOptions, ", "))
+	}
+	if text := strings.TrimSpace(answer.Text); text != "" {
+		parts = append(parts, text)
+	}
+	return strings.Join(parts, " — ")
+}
+
+// formatStructuredAnswerSummary renders every structured answer in declared question order as one
+// compact line, so the authoritative diary entry never loses the questions a mixed card asked.
+func formatStructuredAnswerSummary(card DecisionCard) string {
+	if len(card.Answers) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(card.Questions))
+	for _, question := range card.Questions {
+		rendered := renderDecisionAnswer(card.Answers[question.ID])
+		if rendered == "" {
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s: %s", question.ID, rendered))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // validateDecisionAnswers enforces the structured multi-question answer contract and returns a
@@ -3787,11 +3834,21 @@ func (a *NodeActor) appendDecisionRequestEntryLocked(state *persistedNodeState, 
 	return entry
 }
 
-// appendDecisionResponseEntryLocked records an answered card as a decision_response entry.
+// appendDecisionResponseEntryLocked records an answered card as a decision_response entry. The text
+// carries the operator's free-form reply and, for a multi-question card, a digest of every
+// structured answer: the woken session renders this entry from the diary, so dropping the answers
+// here would leave the worker with an empty "Human Decision Reply".
 func (a *NodeActor) appendDecisionResponseEntryLocked(state *persistedNodeState, card DecisionCard, source session.CallerSource, now time.Time) *session.ConversationEntry {
-	text := card.AnswerText
-	if strings.TrimSpace(text) == "" {
-		text = card.SelectedOption
+	text := strings.TrimSpace(card.AnswerText)
+	if text == "" && len(card.Answers) == 0 {
+		text = strings.TrimSpace(card.SelectedOption)
+	}
+	if summary := formatStructuredAnswerSummary(card); summary != "" {
+		if text == "" {
+			text = summary
+		} else {
+			text += "; " + summary
+		}
 	}
 	// The card answer is also queued for the live session as a compatibility interjection keyed on
 	// decisionInterjectionID; tagging the entry with that key keeps the answer from being rendered a

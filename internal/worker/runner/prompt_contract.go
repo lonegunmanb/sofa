@@ -251,9 +251,15 @@ func formatBoardDecisionContext(entries []session.ConversationEntry) string {
 			}
 			fmt.Fprintf(&b, "- [seq %d, epoch %d] human message: %s\n", entry.TimelineSeq, entry.Epoch, text)
 		case session.ConversationKindDecisionResponse:
+			// A mixed card (top-level option + structured questions) carries the structured answers
+			// digest in Text, so the option must never shadow it.
 			answer := strings.TrimSpace(entry.SelectedOption)
-			if answer == "" {
-				answer = strings.TrimSpace(entry.Text)
+			text := strings.TrimSpace(entry.Text)
+			switch {
+			case answer == "":
+				answer = text
+			case text != "" && text != answer:
+				answer = answer + " — " + text
 			}
 			fmt.Fprintf(&b, "- [seq %d, epoch %d] human decision", entry.TimelineSeq, entry.Epoch)
 			if question := strings.TrimSpace(entry.Question); question != "" {
