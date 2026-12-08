@@ -88,7 +88,13 @@ func TestSmartRunner_CRLFNormalizedFingerprintAndAffectedGraph(t *testing.T) {
 	}
 
 	base := models(tlaA, tlaB)
-	lock := tlcrunner.UpdateLock(base, nil, "jar-sha")
+	// A committed ledger records a real TLC run, so every model carries a state
+	// count; UpdateLock with an empty result map would only build placeholders.
+	proven := map[string]tlcrunner.Result{}
+	for _, model := range base {
+		proven[model.Name] = tlcrunner.Result{Model: model.Name, ExitCode: 0, DistinctStates: 42}
+	}
+	lock := tlcrunner.UpdateLock(base, proven, "jar-sha")
 
 	// The serialised ledger must be sorted, timestamp free and byte stable.
 	raw, err := lock.Marshal()
@@ -404,5 +410,38 @@ func TestGeneratedGoChangesSelectTheAffectedModel(t *testing.T) {
 	}
 	if !affected["ABCluster"] {
 		t.Fatal("the compose model must inherit contagion from the changed actor")
+	}
+}
+
+// TestUnprovenLedgerRecordIsReverified proves a ledger record that carries no
+// TLC state count is not treated as a proof. Slice 129 commits the compose
+// model's fingerprint before the first containerised run exists, so the record
+// is only a placeholder: the first --update-lock run that reaches a real TLC
+// must verify it instead of skipping it on a matching fingerprint.
+func TestUnprovenLedgerRecordIsReverified(t *testing.T) {
+	all := models("---- MODULE A ----\n", "---- MODULE B ----\n")
+	lock := tlcrunner.UpdateLock(all, map[string]tlcrunner.Result{"A": {Model: "A", DistinctStates: 42}, "B": {Model: "B", DistinctStates: 43}}, "jar")
+	cluster := lock.Models["ABCluster"]
+	cluster.DistinctStates = 0
+	lock.Models["ABCluster"] = cluster
+	if lock.Models["A"].DistinctStates == 0 {
+		t.Fatal("only the placeholder record must lack a state count")
+	}
+
+	decisions := tlcrunner.SelectAffectedModels(all, tlcrunner.SelectOptions{Lock: lock, TLA2ToolsSHA256: "jar"})
+	for _, decision := range decisions {
+		switch decision.Name {
+		case "ABCluster":
+			if !decision.Verify {
+				t.Fatalf("a record without a state count must be re-verified, got %q", decision.Reason)
+			}
+			if !strings.Contains(decision.Reason, "no TLC state count") {
+				t.Fatalf("reason = %q, want it to name the missing state count", decision.Reason)
+			}
+		default:
+			if decision.Verify {
+				t.Fatalf("%s: an unproven sibling must not force a real TLC run, got %q", decision.Name, decision.Reason)
+			}
+		}
 	}
 }

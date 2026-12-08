@@ -305,6 +305,9 @@ func (p *parsedSpec) actorDirective() (map[string]string, error) {
 // collectFileDirectives reads //tla:model_set and //tla:bound directives.
 func (p *parsedSpec) collectFileDirectives(ir *ActorSpecIR) error {
 	for _, comment := range p.comments() {
+		if _, ok := directive(comment, "sofa:compose_only"); ok {
+			ir.ComposeOnly = true
+		}
 		if raw, ok := directive(comment, "tla:model_set"); ok {
 			set, err := p.parseModelSet(comment.List[0], raw)
 			if err != nil {
@@ -342,10 +345,22 @@ func (p *parsedSpec) parseModelSet(node ast.Node, raw string) (ModelSetIR, error
 	}
 	set := ModelSetIR{Name: strings.TrimSpace(name)}
 	set.Line, set.Col = p.lineCol(node.Pos())
+	values, err := parseModelSetLiteral(set.Name, value)
+	if err != nil {
+		return ModelSetIR{}, p.errorf(node, "%s", err)
+	}
+	set.Values = values
+	return set, nil
+}
+
+// parseModelSetLiteral parses the value half of a `//tla:model_set Name = {a, b}`
+// directive. It is shared with the cross-actor compose parser.
+func parseModelSetLiteral(name, value string) ([]string, error) {
 	value = strings.TrimSpace(value)
 	if !strings.HasPrefix(value, "{") || !strings.HasSuffix(value, "}") {
-		return ModelSetIR{}, p.errorf(node, "specgen: //tla:model_set %s value must be a {a, b} set literal", set.Name)
+		return nil, fmt.Errorf("specgen: //tla:model_set %s value must be a {a, b} set literal", name)
 	}
+	var values []string
 	for _, item := range strings.Split(value[1:len(value)-1], ",") {
 		item = strings.TrimSpace(item)
 		if item == "" {
@@ -354,12 +369,12 @@ func (p *parsedSpec) parseModelSet(node ast.Node, raw string) (ModelSetIR, error
 		if unquoted, err := strconv.Unquote(item); err == nil {
 			item = unquoted
 		}
-		set.Values = append(set.Values, item)
+		values = append(values, item)
 	}
-	if len(set.Values) == 0 {
-		return ModelSetIR{}, p.errorf(node, "specgen: //tla:model_set %s must declare at least one value", set.Name)
+	if len(values) == 0 {
+		return nil, fmt.Errorf("specgen: //tla:model_set %s must declare at least one value", name)
 	}
-	return set, nil
+	return values, nil
 }
 
 func (p *parsedSpec) parseModelBound(node ast.Node, raw string) (ModelBoundIR, error) {
@@ -369,15 +384,25 @@ func (p *parsedSpec) parseModelBound(node ast.Node, raw string) (ModelBoundIR, e
 	}
 	bound := ModelBoundIR{Name: strings.TrimSpace(name)}
 	bound.Line, bound.Col = p.lineCol(node.Pos())
-	if bound.Name == "" {
-		return ModelBoundIR{}, p.errorf(node, "specgen: //tla:bound requires a bound name")
-	}
-	number, err := strconv.Atoi(strings.TrimSpace(value))
-	if err != nil || number <= 0 {
-		return ModelBoundIR{}, p.errorf(node, "specgen: //tla:bound %s must be a positive integer", bound.Name)
+	number, err := parseModelBoundValue(bound.Name, value)
+	if err != nil {
+		return ModelBoundIR{}, p.errorf(node, "%s", err)
 	}
 	bound.Value = number
 	return bound, nil
+}
+
+// parseModelBoundValue parses the value half of a `//tla:bound Name = Int`
+// directive. It is shared with the cross-actor compose parser.
+func parseModelBoundValue(name, value string) (int, error) {
+	if name == "" {
+		return 0, fmt.Errorf("specgen: //tla:bound requires a bound name")
+	}
+	number, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil || number <= 0 {
+		return 0, fmt.Errorf("specgen: //tla:bound %s must be a positive integer", name)
+	}
+	return number, nil
 }
 
 // collectParams discovers the ctx/ctrl/domain/effects parameters and the ctrl

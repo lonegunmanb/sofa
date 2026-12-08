@@ -5,24 +5,71 @@
 # executable bit is present). Every internal invocation goes through `bash`, so
 # the gate works even when the checkout does not preserve file modes.
 #
-#   1. regenerates every <Module>.tla/.cfg from contracts/actors and, in CI mode,
-#      refuses to run when a workspace artifact drifted from the committed
-#      proofs.lock.json (a hand-edited generated file must not escape TLC);
+#   1. regenerates every <Module>.tla/.cfg from contracts/actors — every
+#      *_spec.go single-actor model *and* every *_compose.go cross-actor cluster —
+#      and, in the default (CI) mode, refuses to run when a workspace artifact
+#      drifted from the committed proofs.lock.json (a hand-edited generated file
+#      must not escape TLC);
 #   1b. compares each actor's generated *.gen.go with its production package in
 #      internal/actor/<name>/ as well, and records those paths in the ledger so a
 #      Go-only change still selects the affected model;
 #   2. verifies only the models whose fingerprint changed since the base ref
-#      (or all models with FORCE=1), then runs the //go:build formal negative
-#      controls against the real containerised tlc2.TLC.
+#      (or all models with --force), walking the //sofa:compose interaction graph
+#      so a MergeActor change also re-verifies the cluster it participates in,
+#      then runs the //go:build formal negative controls against the real
+#      containerised tlc2.TLC.
 #
-# Environment knobs:
-#   FORCE=1         re-verify every model regardless of the ledger
-#   BASE_REF=<ref>  diff against <ref> (for example origin/main) for CI
-#   UPDATE_LOCK=1   stamp a fresh proofs.lock.json after a passing run
+# Usage:
+#   bash scripts/verify-tla.sh                       # check-lock, incremental
+#   bash scripts/verify-tla.sh --ci --base-ref origin/main
+#   bash scripts/verify-tla.sh --update-lock         # stamp proofs.lock.json
+#   bash scripts/verify-tla.sh --force               # re-verify every model
+#
+# Flags may also be supplied through the FORCE=1 / BASE_REF=<ref> /
+# UPDATE_LOCK=1 environment knobs used by earlier slices.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${repo_root}"
+
+update_lock="${UPDATE_LOCK:-0}"
+force="${FORCE:-0}"
+base_ref="${BASE_REF:-}"
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ci)
+      # CI mode is the default; the flag exists so a workflow reads explicitly
+      # and so a future default change cannot silently start stamping the ledger.
+      update_lock="0"
+      shift
+      ;;
+    --update-lock)
+      update_lock="1"
+      shift
+      ;;
+    --force|--all)
+      force="1"
+      shift
+      ;;
+    --base-ref)
+      if [ $# -lt 2 ]; then
+        echo "ERROR: --base-ref needs a git ref" >&2
+        exit 2
+      fi
+      base_ref="$2"
+      shift 2
+      ;;
+    --base-ref=*)
+      base_ref="${1#--base-ref=}"
+      shift
+      ;;
+    *)
+      echo "ERROR: unknown argument $1" >&2
+      exit 2
+      ;;
+  esac
+done
 
 if [ ! -f "tools/tla/tla2tools.jar" ]; then
   echo "Pinned TLC jar missing; fetching it now" >&2
@@ -36,29 +83,33 @@ if ! command -v podman >/dev/null 2>&1 && ! command -v docker >/dev/null 2>&1; t
 fi
 
 args=(--verify --tla-out verification/tla/generated)
-if [ "${UPDATE_LOCK:-0}" = "1" ]; then
+if [ "${update_lock}" = "1" ]; then
   args+=(--update-lock)
 else
   args+=(--check-lock)
 fi
-if [ "${FORCE:-0}" = "1" ]; then
+if [ "${force}" = "1" ]; then
   args+=(--force)
 fi
-if [ -n "${BASE_REF:-}" ]; then
-  args+=(--base-ref "${BASE_REF}")
+if [ -n "${base_ref}" ]; then
+  args+=(--base-ref "${base_ref}")
 fi
 
 shopt -s nullglob
 specs=(contracts/actors/*_spec.go)
-if [ ${#specs[@]} -eq 0 ]; then
+composes=(contracts/actors/*_compose.go)
+if [ ${#specs[@]} -eq 0 ] && [ ${#composes[@]} -eq 0 ]; then
   echo "No actor specs under contracts/actors yet; skipping model generation" >&2
 else
-  # One invocation carries every actor: proofs.lock.json is a single shared
-  # ledger, so a per-actor loop would report every other actor's record as stale
-  # and fail as soon as a second model exists.
+  # One invocation carries every actor and every cluster: proofs.lock.json is a
+  # single shared ledger, so a per-file loop would report every other record as
+  # stale and fail as soon as a second model exists.
   spec_args=()
   for spec in "${specs[@]}"; do
     spec_args+=(--spec "${spec}")
+  done
+  for compose in "${composes[@]}"; do
+    spec_args+=(--compose "${compose}")
   done
   echo "Running: go run ./cmd/sofa-spec-gen ${spec_args[*]} ${args[*]}"
   go run ./cmd/sofa-spec-gen "${spec_args[@]}" "${args[@]}"

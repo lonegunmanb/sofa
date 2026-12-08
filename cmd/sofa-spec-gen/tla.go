@@ -38,7 +38,7 @@ type tlaOptions struct {
 // All models travel through one invocation on purpose: proofs.lock.json is a
 // single shared ledger, and CheckDrift only recognises a stale record when the
 // complete generated model set is in hand.
-func writeTLABackend(units []specUnit, goOutputs []goOutput, opts tlaOptions, check bool, stdout io.Writer) (bool, error) {
+func writeTLABackend(units []specUnit, composes []*specgen.ComposeUnit, goOutputs []goOutput, opts tlaOptions, check bool, stdout io.Writer) (bool, error) {
 	if check || (!opts.supplied && !opts.verify) {
 		return false, nil
 	}
@@ -52,7 +52,7 @@ func writeTLABackend(units []specUnit, goOutputs []goOutput, opts tlaOptions, ch
 	} else if !filepath.IsAbs(outDir) {
 		outDir = filepath.Join(root, outDir)
 	}
-	models, err := buildTLAModels(root, outDir, units, goOutputs)
+	models, err := buildTLAModels(root, outDir, units, composes, goOutputs)
 	if err != nil {
 		return false, err
 	}
@@ -88,11 +88,19 @@ func writeTLABackend(units []specUnit, goOutputs []goOutput, opts tlaOptions, ch
 	return true, verifyModels(root, outDir, models, opts, stdout)
 }
 
-// buildTLAModels renders one single-actor model per spec unit. Keeping it pure
-// lets the shared-ledger behaviour be tested without a container runtime.
-func buildTLAModels(root, outDir string, units []specUnit, goOutputs []goOutput) ([]tlcrunner.ModelArtifact, error) {
-	models := make([]tlcrunner.ModelArtifact, 0, len(units))
+// buildTLAModels renders one single-actor model per spec unit plus one compose
+// model per cluster declaration. Keeping it pure lets the shared-ledger
+// behaviour be tested without a container runtime.
+//
+// A `//sofa:compose_only` spec declares no standalone model: its state machine
+// is only meaningful inside the cluster that composes it, so rendering it alone
+// would verify a machine no Actor runs.
+func buildTLAModels(root, outDir string, units []specUnit, composes []*specgen.ComposeUnit, goOutputs []goOutput) ([]tlcrunner.ModelArtifact, error) {
+	models := make([]tlcrunner.ModelArtifact, 0, len(units)+len(composes))
 	for i, unit := range units {
+		if unit.ir.ComposeOnly {
+			continue
+		}
 		tlaBytes, cfgBytes, err := specgen.GenerateTLA(unit.ir)
 		if err != nil {
 			return nil, err
@@ -113,7 +121,52 @@ func buildTLAModels(root, outDir string, units []specUnit, goOutputs []goOutput)
 		}
 		models = append(models, model)
 	}
+	for _, compose := range composes {
+		tlaBytes, cfgBytes, err := specgen.GenerateCompose(compose)
+		if err != nil {
+			return nil, err
+		}
+		actors := make([]string, 0, len(compose.Participants))
+		sourceSpecs := []string{repoRelative(root, compose.File)}
+		for _, participant := range compose.Participants {
+			actors = append(actors, participant.Actor)
+			sourceSpecs = append(sourceSpecs, repoRelative(root, participant.Spec))
+		}
+		// The participant actor specs and the compose declaration are the cluster's
+		// inputs; the participants' *.gen.go are recorded too so a Go-only change to
+		// a composed Actor still selects the cluster.
+		models = append(models, tlcrunner.ModelArtifact{
+			Name:        compose.Name,
+			Kind:        "compose",
+			Actors:      actors,
+			SourceSpecs: sourceSpecs,
+			GoFiles:     composeGoFiles(root, units, goOutputs, compose),
+			TLAFile:     repoRelative(root, filepath.Join(outDir, compose.Name+".tla")),
+			CFGFile:     repoRelative(root, filepath.Join(outDir, compose.Name+".cfg")),
+			Dir:         outDir,
+			TLA:         tlaBytes,
+			CFG:         cfgBytes,
+		})
+	}
 	return models, nil
+}
+
+// composeGoFiles collects the generated Go backends of the cluster's
+// participants. An Actor whose package is not generated yet contributes nothing,
+// which is why the lookup is by Actor type instead of by position.
+func composeGoFiles(root string, units []specUnit, goOutputs []goOutput, compose *specgen.ComposeUnit) []string {
+	wanted := map[string]bool{}
+	for _, participant := range compose.Participants {
+		wanted[participant.Actor] = true
+	}
+	var files []string
+	for i, unit := range units {
+		if i >= len(goOutputs) || !wanted[actorName(unit.ir)] {
+			continue
+		}
+		files = append(files, goOutputs[i].rel...)
+	}
+	return files
 }
 
 // verifyModels runs the incremental TLC gate and optionally refreshes the

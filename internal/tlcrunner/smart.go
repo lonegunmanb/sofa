@@ -190,6 +190,12 @@ func SelectAffectedModels(models []ModelArtifact, opts SelectOptions) []Decision
 				decisions[i].Reason = "model is not recorded in proofs.lock.json"
 			case recorded.ArtifactSHA256 != model.Fingerprint():
 				decisions[i].Reason = "regenerated artifact fingerprint drifted"
+			case recorded.DistinctStates <= 0:
+				// A record without a positive state count is a placeholder, not a
+				// proof: it is committed so the fingerprint gate can run before the
+				// first containerised run exists, and the first --update-lock run
+				// must reach a real TLC to stamp the count.
+				decisions[i].Reason = "proofs.lock.json records no TLC state count yet"
 			case affected[model.Name]:
 				decisions[i].Reason = "touched actor in the interaction graph"
 			default:

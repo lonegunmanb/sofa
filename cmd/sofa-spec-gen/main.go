@@ -15,8 +15,11 @@
 //	go run ./cmd/sofa-spec-gen --spec A_spec.go --spec B_spec.go --tla-out verification/tla/generated
 //	go run ./cmd/sofa-spec-gen --spec A_spec.go --spec B_spec.go --verify --check-lock
 //
-// The --compose (slice 129) backend is still reserved so the CLI surface is
-// frozen before it lands.
+// Slice 129 adds the cross-actor compose backend, which closes two actor specs
+// into one joint state graph. --compose is repeatable and carries no --go-out:
+//
+//	go run ./cmd/sofa-spec-gen --compose contracts/actors/merge_registry_compose.go --tla-out verification/tla/generated
+//	go run ./cmd/sofa-spec-gen --verify --check-lock
 package main
 
 import (
@@ -49,8 +52,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	flags := flag.NewFlagSet("sofa-spec-gen", flag.ContinueOnError)
 	flags.SetOutput(stderr)
 
-	var specs stringList
+	specs := stringList{flag: "spec"}
 	flags.Var(&specs, "spec", "path to the Go actor spec file (or the spec directory); repeatable, one per actor")
+	composes := stringList{flag: "compose"}
+	flags.Var(&composes, "compose", "path to a //sofa:compose cluster declaration; repeatable, one per cluster")
 	check := flags.Bool("check", false, "parse and enforce [SPEC001]-[SPEC007] without writing any file")
 	goOut := flags.String("go-out", "", "directory to write the generated *.gen.go files into")
 	tlaOut := flags.String("tla-out", "", "directory to write <Module>.tla / <Module>.cfg into")
@@ -59,13 +64,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 	checkLock := flags.Bool("check-lock", false, "refuse to continue when generated artifacts drifted from proofs.lock.json")
 	baseRef := flags.String("base-ref", "", "git ref providing the baseline proofs.lock.json for incremental CI runs")
 	force := flags.Bool("force", false, "re-verify every model regardless of the committed fingerprint")
-	compose := flags.Bool("compose", false, "emit compose-mode verification artifacts (reserved for slice 129)")
-	// Registered so the CLI surface is frozen ahead of slice 129. The value is
-	// intentionally ignored: the guard keys on flag presence.
-	var _ = compose
-
 	flags.Usage = func() {
-		fmt.Fprintf(stderr, "usage: sofa-spec-gen --spec <file> [--spec <file>...] [--check] [--go-out <dir>] [--tla-out <dir>] [--verify] [--update-lock] [--check-lock] [--base-ref <ref>] [--force] [--compose]\n\n")
+		fmt.Fprintf(stderr, "usage: sofa-spec-gen [--spec <file>...] [--compose <file>...] [--check] [--go-out <dir>] [--tla-out <dir>] [--verify] [--update-lock] [--check-lock] [--base-ref <ref>] [--force]\n\n")
 		flags.PrintDefaults()
 	}
 
@@ -74,24 +74,36 @@ func run(args []string, stdout, stderr io.Writer) int {
 	}
 	supplied := map[string]bool{}
 	flags.Visit(func(f *flag.Flag) { supplied[f.Name] = true })
-	if len(specs) == 0 {
-		fmt.Fprintln(stderr, "sofa-spec-gen: --spec is required")
-		flags.Usage()
-		return exitUsage
+	if len(specs.values) == 0 && len(composes.values) == 0 {
+		if !*verify {
+			fmt.Fprintln(stderr, "sofa-spec-gen: --spec is required")
+			flags.Usage()
+			return exitUsage
+		}
+		// The verification gate is the one invocation that must cover the whole
+		// actor set, so a bare --verify discovers every declaration instead of
+		// silently verifying a subset.
+		if err := discoverContracts(&specs, &composes); err != nil {
+			fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
+			return exitUsage
+		}
 	}
 
 	// One --go-out directory holds one Go package, so an explicit directory only
 	// makes sense for a single spec. --verify resolves each actor's own package
 	// instead, which is why multi-spec invocations must not pass --go-out.
-	if supplied["go-out"] && len(specs) > 1 {
+	if supplied["go-out"] && len(specs.values) > 1 {
 		fmt.Fprintln(stderr, "sofa-spec-gen: --go-out requires a single --spec")
 		return exitUsage
 	}
-	// Reserved flags fail closed on presence, not on value: explicitly passing
-	// --compose=false must never be silently accepted.
-	switch {
-	case supplied["compose"]:
-		fmt.Fprintln(stderr, "sofa-spec-gen: --compose is not implemented yet (slice 129)")
+	// A cluster has no Go backend: it composes the already generated packages, so
+	// pairing --compose with --go-out would write nothing and mislead the caller.
+	if supplied["go-out"] && len(composes.values) > 0 {
+		fmt.Fprintln(stderr, "sofa-spec-gen: --go-out cannot be combined with --compose")
+		return exitUsage
+	}
+	if supplied["compose"] && len(composes.values) == 0 {
+		fmt.Fprintln(stderr, "sofa-spec-gen: --compose requires a non-empty path")
 		return exitUsage
 	}
 	// The ledger flags only make sense together with a real TLC run.
@@ -108,8 +120,8 @@ func run(args []string, stdout, stderr io.Writer) int {
 		return exitUsage
 	}
 
-	units := make([]specUnit, 0, len(specs))
-	for _, spec := range specs {
+	units := make([]specUnit, 0, len(specs.values))
+	for _, spec := range specs.values {
 		ir, issues, err := specgen.Check(spec)
 		if err != nil {
 			var issue specgen.Issue
@@ -128,6 +140,16 @@ func run(args []string, stdout, stderr io.Writer) int {
 			return exitFinding
 		}
 		units = append(units, specUnit{spec: spec, ir: ir})
+	}
+
+	composeUnits := make([]*specgen.ComposeUnit, 0, len(composes.values))
+	for _, path := range composes.values {
+		unit, err := specgen.ParseComposeFile(path)
+		if err != nil {
+			fmt.Fprintf(stderr, "sofa-spec-gen: %v\n", err)
+			return exitFinding
+		}
+		composeUnits = append(composeUnits, unit)
 	}
 
 	tlaOptions := tlaOptions{
@@ -158,7 +180,7 @@ func run(args []string, stdout, stderr io.Writer) int {
 		}
 	}
 
-	tlaWritten, genErr := writeTLABackend(units, goOutputs, tlaOptions, *check, stdout)
+	tlaWritten, genErr := writeTLABackend(units, composeUnits, goOutputs, tlaOptions, *check, stdout)
 	if genErr != nil {
 		var usage *usageError
 		if errors.As(genErr, &usage) {
@@ -183,6 +205,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintf(stdout, "%s: %s OK (%d action(s), %d ctrl field(s), %d Domain method(s), %d Effects method(s))\n",
 			unit.ir.Name, unit.ir.File, len(unit.ir.Actions), len(unit.ir.CtrlFields), len(unit.ir.DomainMethods), len(unit.ir.EffectsMethods))
 	}
+	for _, unit := range composeUnits {
+		fmt.Fprintf(stdout, "%s: %s OK (%d wire(s), %d outbox route(s), %d reply domain(s), %d participant(s))\n",
+			unit.Name, unit.File, len(unit.Wires), len(unit.Outboxes), len(unit.ReplyDomains), len(unit.Participants))
+	}
 	return exitOK
 }
 
@@ -192,16 +218,56 @@ type specUnit struct {
 	ir   *specgen.ActorSpecIR
 }
 
-// stringList is a repeatable string flag.
-type stringList []string
+// stringList is a repeatable string flag. flag carries the flag name so the
+// rejection message names the flag the caller actually passed.
+type stringList struct {
+	flag   string
+	values []string
+}
 
-func (l *stringList) String() string { return strings.Join(*l, ",") }
+func (l *stringList) String() string { return strings.Join(l.values, ",") }
 
 func (l *stringList) Set(value string) error {
 	if strings.TrimSpace(value) == "" {
-		return errors.New("--spec requires a non-empty path")
+		return fmt.Errorf("--%s requires a non-empty path", l.flag)
 	}
-	*l = append(*l, value)
+	l.values = append(l.values, value)
+	return nil
+}
+
+// discoverContracts lists every actor spec and cluster declaration under
+// contracts/actors. It backs the bare `--verify` invocation the CI gate and
+// scripts/verify-tla.* run.
+func discoverContracts(specs, composes *stringList) error {
+	root, err := tlcrunner.FindRepoRoot()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(root, "contracts", "actors")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return fmt.Errorf("discover contracts: %w", err)
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".go") {
+			continue
+		}
+		names = append(names, entry.Name())
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		path := filepath.Join(dir, name)
+		switch {
+		case strings.HasSuffix(name, "_spec.go"):
+			specs.values = append(specs.values, path)
+		case strings.HasSuffix(name, "_compose.go"):
+			composes.values = append(composes.values, path)
+		}
+	}
+	if len(specs.values) == 0 && len(composes.values) == 0 {
+		return fmt.Errorf("no actor spec or compose declaration found under %s", filepath.ToSlash(dir))
+	}
 	return nil
 }
 

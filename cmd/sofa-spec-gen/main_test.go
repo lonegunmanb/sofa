@@ -91,6 +91,7 @@ func TestRun(t *testing.T) {
 	validSpec := filepath.Join("..", "..", "internal", "specgen", "testdata", "valid")
 	invalidSpec := filepath.Join("..", "..", "internal", "specgen", "testdata", "invalid_self_callback")
 	tlaSpec := filepath.Join("..", "..", "internal", "specgen", "testdata", "tlaactor")
+	composeFixture := filepath.Join("..", "..", "contracts", "actors", "merge_registry_compose.go")
 
 	t.Run("missing spec is a usage error", func(t *testing.T) {
 		var stdout, stderr bytes.Buffer
@@ -233,24 +234,51 @@ func TestRun(t *testing.T) {
 		}
 	})
 
-	t.Run("reserved backends fail closed on presence, not value", func(t *testing.T) {
-		for _, tc := range []struct {
-			name string
-			args []string
-			want string
-		}{
-			{"compose true", []string{"--compose"}, "slice 129"},
-			{"compose false", []string{"--compose=false"}, "slice 129"},
-			{"compose explicit true", []string{"--compose=true"}, "slice 129"},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				var stdout, stderr bytes.Buffer
-				args := append([]string{"--spec", validSpec, "--check"}, tc.args...)
-				assert.Equal(t, exitUsage, run(args, &stdout, &stderr), "explicitly supplied reserved flag must fail closed")
-				assert.Contains(t, stderr.String(), tc.want)
-				assert.Empty(t, stdout.String())
-			})
-		}
+	t.Run("compose is rejected on empty value", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		assert.Equal(t, exitUsage, run([]string{"--spec", validSpec, "--compose="}, &stdout, &stderr))
+		assert.Contains(t, stderr.String(), "non-empty path")
+		assert.Empty(t, stdout.String())
+	})
+
+	t.Run("compose cannot be combined with go-out", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		args := []string{"--spec", validSpec, "--compose", composeFixture, "--go-out", t.TempDir()}
+		assert.Equal(t, exitUsage, run(args, &stdout, &stderr))
+		assert.Contains(t, stderr.String(), "--go-out cannot be combined with --compose")
+		assert.Empty(t, stdout.String())
+	})
+
+	t.Run("check accepts a compose declaration", func(t *testing.T) {
+		var stdout, stderr bytes.Buffer
+		assert.Equal(t, exitOK, run([]string{"--compose", composeFixture, "--check"}, &stdout, &stderr))
+		assert.Empty(t, stderr.String())
+		assert.Contains(t, stdout.String(), "MergeRegistryCluster: ")
+		assert.Contains(t, stdout.String(), "3 wire(s)")
+	})
+
+	t.Run("compose drift is a finding", func(t *testing.T) {
+		dir := t.TempDir()
+		path := filepath.Join(dir, "compose.go")
+		src := "package actors\n\n//sofa:compose name=Drifted specs=merge_spec.go\n"
+		assert.NoError(t, os.WriteFile(path, []byte(src), 0o644))
+		var stdout, stderr bytes.Buffer
+		assert.Equal(t, exitFinding, run([]string{"--compose", path, "--check"}, &stdout, &stderr))
+		assert.Contains(t, stderr.String(), "participant spec")
+		assert.Empty(t, stdout.String())
+	})
+
+	t.Run("tla-out writes the cluster model", func(t *testing.T) {
+		dir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+		assert.Equal(t, exitOK, run([]string{"--compose", composeFixture, "--tla-out", dir}, &stdout, &stderr))
+		assert.Empty(t, stderr.String())
+		tla, err := os.ReadFile(filepath.Join(dir, "MergeRegistryCluster.tla"))
+		assert.NoError(t, err)
+		assert.Contains(t, string(tla), "---- MODULE MergeRegistryCluster ----")
+		cfg, err := os.ReadFile(filepath.Join(dir, "MergeRegistryCluster.cfg"))
+		assert.NoError(t, err)
+		assert.Contains(t, string(cfg), "ClusterInv_InFlightClaimConsistent")
 	})
 
 	t.Run("absent reserved backends stay accepted", func(t *testing.T) {
@@ -324,7 +352,7 @@ func TestSharedLedgerIsCheckedInOneInvocation(t *testing.T) {
 		filepath.Join("..", "..", "internal", "specgen", "testdata", "tlarange"),
 	)
 
-	models, err := buildTLAModels(root, outDir, units, nil)
+	models, err := buildTLAModels(root, outDir, units, nil, nil)
 	require.NoError(t, err)
 	require.Len(t, models, 2)
 	assert.Equal(t, "RegistryActor", models[0].Name)
@@ -383,7 +411,7 @@ func TestGoBackendsCompareProductionPackages(t *testing.T) {
 		"internal/actor/tlarange/range_actor.gen.go",
 	}, outputs[0].rel, "every generated path is recorded")
 
-	models, err := buildTLAModels(root, filepath.Join(root, "verification", "tla", "generated"), units, outputs)
+	models, err := buildTLAModels(root, filepath.Join(root, "verification", "tla", "generated"), units, nil, outputs)
 	require.NoError(t, err)
 	assert.Equal(t, outputs[0].rel, models[0].GoFiles)
 	affected := tlcrunner.AffectedModelNames(models, tlcrunner.SelectOptions{
@@ -415,4 +443,41 @@ func TestResolveActorGoPackageRejectsAmbiguity(t *testing.T) {
 	_, err = resolveActorGoPackage(root, units[0].ir, files)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "more than one package")
+}
+
+// TestCommittedLedgerCoversTheComposeModel proves the cluster record committed
+// to verification/tla/generated/proofs.lock.json still describes the model this
+// invocation generates: same kind, same participant actors, same source specs,
+// same artifact fingerprint. Slice 129 cannot run a containerised TLC on this
+// host, so the record carries the real fingerprint with distinct_states = 0;
+// SelectAffectedModels treats that as "not yet proven" and re-verifies it, which
+// keeps the placeholder honest instead of letting it pose as a proof.
+func TestCommittedLedgerCoversTheComposeModel(t *testing.T) {
+	root, err := tlcrunner.FindRepoRoot()
+	require.NoError(t, err)
+	outDir := filepath.Join(root, "verification", "tla", "generated")
+	compose := filepath.Join(root, "contracts", "actors", "merge_registry_compose.go")
+
+	unit, err := specgen.ParseComposeFile(compose)
+	require.NoError(t, err)
+	models, err := buildTLAModels(root, outDir, nil, []*specgen.ComposeUnit{unit}, nil)
+	require.NoError(t, err)
+	require.Len(t, models, 1)
+	assert.Equal(t, "MergeRegistryCluster", models[0].Name)
+	assert.Equal(t, []string{"MergeActor", "ProcessRegistryActor"}, models[0].Actors)
+
+	lock, err := tlcrunner.LoadLock(filepath.Join(outDir, "proofs.lock.json"))
+	require.NoError(t, err)
+	recorded, ok := lock.Models["MergeRegistryCluster"]
+	require.True(t, ok, "the compose model must be recorded in the committed ledger")
+
+	assert.Equal(t, "compose", recorded.Kind)
+	assert.Equal(t, models[0].Actors, recorded.Actors)
+	assert.Equal(t, models[0].SourceSpecs, recorded.SourceSpecs)
+	assert.Equal(t, models[0].TLAFile, recorded.TLAFile)
+	assert.Equal(t, models[0].CFGFile, recorded.CFGFile)
+	assert.Equal(t, models[0].Fingerprint(), recorded.ArtifactSHA256,
+		"the committed fingerprint must match the regenerated model")
+	assert.Zero(t, recorded.DistinctStates,
+		"no containerised TLC ran on this host, so the record must stay unproven")
 }

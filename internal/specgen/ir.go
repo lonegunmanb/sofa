@@ -421,6 +421,13 @@ type ActorSpecIR struct {
 
 	ModelSets   []ModelSetIR   `json:"model_sets,omitempty"`
 	ModelBounds []ModelBoundIR `json:"model_bounds,omitempty"`
+	// ComposeOnly marks a participant spec that only exists to be composed
+	// into a cross-actor model by `--compose` (slice 129). The last-model
+	// veto of slice 127 (a MergeActor spec cannot be lowered by the shipped
+	// single-actor backends) is expressed here instead of an invented
+	// translation: the unit is still parsed and validated, but no
+	// single-actor Go/TLA+ artifact is produced for it.
+	ComposeOnly bool `json:"compose_only,omitempty"`
 
 	Enums   []EnumIR   `json:"enums,omitempty"`
 	Structs []StructIR `json:"structs,omitempty"`
