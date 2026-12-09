@@ -1095,6 +1095,7 @@ type runHarness struct {
 	events     *fakeEventPublisher
 	procLister *fakeProcessLister
 	actionDisp *fakeWorkerActionDispatcher
+	slotMgr    run.AfterSlotManager
 	clock      *testClock
 	opActor    *run.OperatorActor
 	runActor   *run.RunActor
@@ -1116,6 +1117,13 @@ func newRunHarness(t *testing.T, runID string) *runHarness {
 }
 
 func newRunHarnessWithDeps(t *testing.T, runID string, deps *sharedRunDeps) *runHarness {
+	t.Helper()
+	return newRunHarnessTunedWithDeps(t, runID, deps, nil)
+}
+
+// newRunHarnessTunedWithDeps is newRunHarnessWithDeps with a hook that can tweak the actor
+// options before the RunActor is built, which is how a test injects an after-slot manager.
+func newRunHarnessTunedWithDeps(t *testing.T, runID string, deps *sharedRunDeps, tune func(*run.RunOptions)) *runHarness {
 	t.Helper()
 	ctx := context.Background()
 	var bs *blob.LocalStore
@@ -1155,7 +1163,7 @@ func newRunHarnessWithDeps(t *testing.T, runID string, deps *sharedRunDeps) *run
 
 	bundleRoot := filepath.Join(t.TempDir(), "bundles")
 	runSM := newMemoryStateManager()
-	runActor := run.NewRunActor(run.RunOptions{
+	runOpts := run.RunOptions{
 		BlobStore:         bs,
 		BundleCacheRoot:   bundleRoot,
 		NodeController:    nodeCtrl,
@@ -1168,7 +1176,11 @@ func newRunHarnessWithDeps(t *testing.T, runID string, deps *sharedRunDeps) *run
 		ProcessLister:     procLister,
 		ActionDispatcher:  actionDisp,
 		Clock:             clock.Now,
-	})
+	}
+	if tune != nil {
+		tune(&runOpts)
+	}
+	runActor := run.NewRunActor(runOpts)
 	runActor.SetID(runID)
 	runActor.SetStateManager(runSM)
 	runActorRef = runActor
@@ -1185,6 +1197,7 @@ func newRunHarnessWithDeps(t *testing.T, runID string, deps *sharedRunDeps) *run
 		events:     events,
 		procLister: procLister,
 		actionDisp: actionDisp,
+		slotMgr:    runOpts.SlotManager,
 		clock:      clock,
 		opActor:    opActor,
 		runActor:   runActor,
@@ -1216,6 +1229,7 @@ func (h *runHarness) rebuildColdRunActor(t *testing.T) {
 		GitAdapter:        h.gitAdapter,
 		ProcessLister:     h.procLister,
 		ActionDispatcher:  h.actionDisp,
+		SlotManager:       h.slotMgr,
 		Clock:             h.clock.Now,
 	})
 	fresh.SetID(h.runID)

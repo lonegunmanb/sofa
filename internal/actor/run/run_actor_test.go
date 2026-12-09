@@ -520,6 +520,13 @@ go_tool "notify" {
 // boundary fake unchanged. It lives here so the shared run_test.go helpers stay untouched.
 func newRunHarnessWithNodeController(t *testing.T, runID string, wrap func(*fakeNodeController) run.NodeController) *runHarness {
 	t.Helper()
+	return newRunHarnessWithNodeControllerTuned(t, runID, wrap, nil)
+}
+
+// newRunHarnessWithNodeControllerTuned adds an options hook to
+// newRunHarnessWithNodeController so a test can inject an after-slot manager.
+func newRunHarnessWithNodeControllerTuned(t *testing.T, runID string, wrap func(*fakeNodeController) run.NodeController, tune func(*run.RunOptions)) *runHarness {
+	t.Helper()
 	ctx := context.Background()
 	bs, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
 	require.NoError(t, err)
@@ -555,7 +562,7 @@ func newRunHarnessWithNodeController(t *testing.T, runID string, wrap func(*fake
 	}
 
 	runSM := newMemoryStateManager()
-	runActor := run.NewRunActor(run.RunOptions{
+	runOpts := run.RunOptions{
 		BlobStore:         bs,
 		BundleCacheRoot:   bundleRoot,
 		NodeController:    nodeController,
@@ -568,7 +575,11 @@ func newRunHarnessWithNodeController(t *testing.T, runID string, wrap func(*fake
 		ProcessLister:     procLister,
 		ActionDispatcher:  actionDisp,
 		Clock:             clock.Now,
-	})
+	}
+	if tune != nil {
+		tune(&runOpts)
+	}
+	runActor := run.NewRunActor(runOpts)
 	runActor.SetID(runID)
 	runActor.SetStateManager(runSM)
 	runActorRef = runActor
@@ -585,6 +596,7 @@ func newRunHarnessWithNodeController(t *testing.T, runID string, wrap func(*fake
 		events:     events,
 		procLister: procLister,
 		actionDisp: actionDisp,
+		slotMgr:    runOpts.SlotManager,
 		clock:      clock,
 		opActor:    opActor,
 		runActor:   runActor,
@@ -657,9 +669,20 @@ func startAfterChainRun(t *testing.T, runID, body string) *runHarness {
 	return startAfterChainRunWithNodeController(t, runID, body, nil)
 }
 
+// startAfterChainRunTuned starts an after-chain fixture with a RunOptions hook.
+func startAfterChainRunTuned(t *testing.T, runID, body string, tune func(*run.RunOptions)) *runHarness {
+	t.Helper()
+	return startAfterChainRunWithNodeControllerTuned(t, runID, body, nil, tune)
+}
+
 func startAfterChainRunWithNodeController(t *testing.T, runID, body string, wrap func(*fakeNodeController) run.NodeController) *runHarness {
 	t.Helper()
-	h := newRunHarnessWithNodeController(t, runID, wrap)
+	return startAfterChainRunWithNodeControllerTuned(t, runID, body, wrap, nil)
+}
+
+func startAfterChainRunWithNodeControllerTuned(t *testing.T, runID, body string, wrap func(*fakeNodeController) run.NodeController, tune func(*run.RunOptions)) *runHarness {
+	t.Helper()
+	h := newRunHarnessWithNodeControllerTuned(t, runID, wrap, tune)
 	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
 		"main.sofa.hcl": afterRunRoots + body,
 	})

@@ -2721,6 +2721,10 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		RequestedDevices:   demand.Devices,
 		Constraints:        demand.Constraints,
 		Affinities:         demand.Affinities,
+		// Slice 146: the worker instance's dynamically evaluated tolerations ride the claim so a
+		// tainted pool admits exactly the nodes that tolerate it.
+		Tolerations: slices.Clone(spec.Worker.Tolerations),
+		TaskKind:    registry.TaskKindWorker,
 	})
 	if claimErr != nil || claimResp == nil || !claimResp.Granted {
 		reason := "no healthy worker with available capacity"
@@ -3148,6 +3152,7 @@ func isZeroWorkerConfig(w workerspec.Config) bool {
 		len(w.WritablePaths) == 0 &&
 		len(w.Artifacts) == 0 &&
 		len(w.Fallbacks) == 0 &&
+		len(w.Tolerations) == 0 &&
 		w.QC == nil
 }
 

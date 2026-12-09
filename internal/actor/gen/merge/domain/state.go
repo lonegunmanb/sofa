@@ -187,6 +187,7 @@ func cloneCandidate(t mergetypes.CandidateTicket) mergetypes.CandidateTicket {
 	out.Auth.SSHKeyRef = clonePtr(t.Auth.SSHKeyRef)
 	out.Gatekeepers = slices.Clone(t.Gatekeepers)
 	out.AllocatedDevices = slices.Clone(t.AllocatedDevices)
+	out.Tolerations = slices.Clone(t.Tolerations)
 	return out
 }
 

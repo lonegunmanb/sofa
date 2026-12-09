@@ -896,6 +896,7 @@ func newControlPlaneWiring(
 		ConfigManager:    run.NewDaprConfigManager(cpClientProvider),
 		ActionDispatcher: run.NewDaprWorkerActionDispatcher(cpClientProvider),
 		ProcessLister:    run.NewDaprProcessLister(cpClientProvider),
+		SlotManager:      run.NewDaprAfterSlotManager(cpClientProvider),
 		Callbacks:        &daprRunCallbackInvoker{provider: cpClientProvider},
 	}))
 	return relayBus, taskDispatcher, newDaprProbeDispatcher(cpClientProvider), nil

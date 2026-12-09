@@ -56,19 +56,22 @@ const runStateKey = "run_actor_v1"
 
 // RunOptions configures RunActor dependencies and defaults.
 type RunOptions struct {
-	ClientProvider       func() daprclient.Client
-	RelayPublisher       relay.Publisher
-	BlobStore            blob.Store
-	BundleCacheRoot      string
-	NodeController       NodeController
-	MergeController      MergeController
-	OperatorIndex        OperatorIndex
-	ConfigManager        ConfigManager
-	EventPublisher       EventPublisher
-	ReminderScheduler    ReminderScheduler
-	GitAdapter           git.Adapter
-	ProcessLister        ProcessLister
-	ActionDispatcher     WorkerActionDispatcher
+	ClientProvider    func() daprclient.Client
+	RelayPublisher    relay.Publisher
+	BlobStore         blob.Store
+	BundleCacheRoot   string
+	NodeController    NodeController
+	MergeController   MergeController
+	OperatorIndex     OperatorIndex
+	ConfigManager     ConfigManager
+	EventPublisher    EventPublisher
+	ReminderScheduler ReminderScheduler
+	GitAdapter        git.Adapter
+	ProcessLister     ProcessLister
+	ActionDispatcher  WorkerActionDispatcher
+	// SlotManager reserves the real worker slot of an `after` action step or polling trap attempt.
+	// A nil manager keeps the legacy least-loaded selection path.
+	SlotManager          AfterSlotManager
 	WorkerCleaner        WorkerBundleCleaner
 	WorkerCleanupTimeout time.Duration
 	PubSubName           string
@@ -257,6 +260,11 @@ type persistedRunState struct {
 	// step that is parked on it, so the answer resolves the right step after a cold start.
 	AwaitedStepCanon string `json:"awaited_step_canon,omitempty"`
 	AwaitedStepIndex int    `json:"awaited_step_index,omitempty"`
+	// AfterSlotLeases indexes the registry lease keys the after chain queued but has not been
+	// granted yet. It is the release ledger of every QUEUED_SLOT step: a pass that no longer sees
+	// the owning step parked releases the key, so a paused, reset or deleted chain never strands a
+	// reservation on a tainted worker.
+	AfterSlotLeases []string `json:"after_slot_leases,omitempty"`
 	// CreatedBy records the trusted caller identity minted by the server at StartRun.
 	CreatedBy session.CallerSource `json:"created_by,omitempty"`
 	// MCPLineageDepth is the agent self-replication depth of the Run.
@@ -326,6 +334,9 @@ func NewRunActor(opts RunOptions) *RunActor {
 	}
 	if opts.ReminderScheduler == nil && opts.ClientProvider != nil {
 		opts.ReminderScheduler = NewDaprReminderScheduler(opts.ClientProvider)
+	}
+	if opts.SlotManager == nil && opts.ClientProvider != nil {
+		opts.SlotManager = &daprAfterSlotManager{clientProvider: opts.ClientProvider}
 	}
 	if opts.GitAdapter == nil {
 		opts.GitAdapter = git.NewCLIAdapter(git.CLIAdapterOptions{})
@@ -1894,6 +1905,10 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 	var totalDispatched, totalEnqueued int
 	var lastSt persistedRunState
 
+	// A paused or terminal pass never plans, so the release ledger of its parked after steps is
+	// reconciled here instead of inside the planner.
+	a.releaseStaleAfterSlotLeases(ctx)
+
 	for {
 		a.mu.Lock()
 		st, exists, err := a.loadStateLocked(ctx)
@@ -1984,6 +1999,10 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			}
 		}
 		a.mu.Unlock()
+
+		// Queued reservations whose step is gone go back before any new dispatch competes for
+		// capacity; the call is outside the lock because it is a registry RPC.
+		a.releaseAfterSlotLeases(ctx, planResult.afterSlotReleases)
 
 		// The pending Git operations are durable now: hand them to the dispatcher so the slow
 		// remote work happens outside this turn and the callback resumes the node.
@@ -2373,6 +2392,7 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 					Epoch:        act.epoch,
 					StepIndex:    act.stepIndex,
 					Req:          act.req,
+					Tolerations:  act.tolerations,
 				})
 				continue
 			}
@@ -2456,7 +2476,10 @@ type reconcilePlanResult struct {
 	// gitTasks are the out-of-turn Git operations queued by this pass (async mode only). They are
 	// dispatched right after the actor lock is released; the durable intent lives in PendingGitOp.
 	gitTasks []gitTaskAction
-	mutated  bool
+	// afterSlotReleases are queued after-chain slot lease keys this pass proved stale. They are
+	// released right after the actor lock is released.
+	afterSlotReleases []string
+	mutated           bool
 	// persist forces a state write without waking the reconciler loop. Arming a trap step must
 	// survive a crash but must never spin `Reconcile`.
 	persist       bool
@@ -2581,6 +2604,9 @@ func (a *RunActor) planReconcileActionsLocked(
 	if err := a.planAfterStepDispatchesLocked(st, loaded, &res); err != nil {
 		return res, err
 	}
+	// Whatever reset, rerun or rework happened in this pass, a queued slot that no longer backs a
+	// parked step must go back to the registry.
+	a.reconcileAfterSlotLeasesLocked(st, &res)
 
 	// Evaluate top-level preserves & outputs when DAG nodes complete.
 	evalCtx, err := buildScopeEvalContext(st, rootPlan, nil, "")
@@ -3150,6 +3176,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		mat.MaxReworks = overridden.MaxReworks
 		mat.Sandbox = overridden.Sandbox
 		mat.Gatekeepers = overridden.Gatekeepers
+		mat.Tolerations = slices.Clone(overridden.Tolerations)
 	}
 	repoURL := strings.TrimSpace(mat.SourceURL)
 	if repoURL == "" {
@@ -3325,6 +3352,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 				RequiredArch:        st.RequiredArch,
 				Sandbox:             sandboxCfg,
 				Gatekeepers:         slices.Clone(mat.Gatekeepers),
+				Tolerations:         slices.Clone(mat.Tolerations),
 				PlanBlobKey:         st.PlanBlobKey,
 				PlanSHA256:          st.PlanSHA256,
 				BundlePath:          currentPlan.BundlePath(),
@@ -6951,6 +6979,10 @@ func areMergeBaseDepsSucceeded(
 	// falling back to excluding worker/dynamic_worker refs that appear in sources_expr.
 	basedExpr := readCtyStringAttr(mergeNode.Config, "upstream_expr")
 	sourcesExpr := readCtyStringAttr(mergeNode.Config, "sources_expr")
+	// Slice 146: a dynamically evaluated tolerations_expr may read an upstream candidate's output,
+	// so its blocks must settle before EvalMergeBase runs or the evaluation fails on an unknown value
+	// and the merge dispatches onto an untolerated worker.
+	tolDeps := collectExprBlockRefs(currentPlan, readCtyStringAttr(mergeNode.Config, "tolerations_expr"))
 	if strings.TrimSpace(basedExpr) != "" && strings.TrimSpace(sourcesExpr) != "" {
 		basedDeps := collectExprBlockRefs(currentPlan, basedExpr)
 		sourceDeps := collectExprBlockRefs(currentPlan, sourcesExpr)
@@ -6963,7 +6995,8 @@ func areMergeBaseDepsSucceeded(
 			// while NOT blocking on pure candidate-producing sources referenced in sources_expr!
 			_, inBased := basedDeps[dep]
 			_, inSources := sourceDeps[dep]
-			if inSources && !inBased && isMergeCandidateKind(depNode.Kind) {
+			_, inTol := tolDeps[dep]
+			if inSources && !inBased && !inTol && isMergeCandidateKind(depNode.Kind) {
 				continue
 			}
 			if !isLocalDepSucceeded(st, depNode, modulePrefix) {
@@ -6980,7 +7013,7 @@ func areMergeBaseDepsSucceeded(
 		if !ok {
 			continue
 		}
-		if isMergeCandidateKind(depNode.Kind) {
+		if _, inTol := tolDeps[dep]; !inTol && isMergeCandidateKind(depNode.Kind) {
 			continue
 		}
 		if !isLocalDepSucceeded(st, depNode, modulePrefix) {

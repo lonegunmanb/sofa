@@ -51,6 +51,8 @@ type trapPollAction struct {
 	token  time.Time
 	req    daemon.PollTrapRequest
 	reason string
+	// tolerations is the trap's dynamically evaluated toleration set (slice 146).
+	tolerations []string
 }
 
 // trapPollReminderAction (un)registers one periodic polling reminder outside the actor lock.
@@ -142,13 +144,18 @@ func (a *RunActor) armTrapPollStepLocked(
 	}
 	step.PollInFlight = true
 	step.PollStartedAt = now
+	tolerations, tolErr := a.evalPollTrapTolerationsLocked(st, loaded, canon, rec, index)
+	if tolErr != nil {
+		return tolErr
+	}
 	res.trapPolls = append(res.trapPolls, trapPollAction{
-		hostCanon: canon,
-		stepIndex: index,
-		epoch:     rec.CurrentEpoch,
-		token:     now,
-		req:       req,
-		reason:    "arm",
+		hostCanon:   canon,
+		stepIndex:   index,
+		epoch:       rec.CurrentEpoch,
+		token:       now,
+		req:         req,
+		reason:      "arm",
+		tolerations: tolerations,
 	})
 
 	interval := step.PollInterval
@@ -200,6 +207,42 @@ func (a *RunActor) evalPollTrapConfigLocked(
 	return cfg, scopePlan, nil
 }
 
+// evalPollTrapTolerationsLocked evaluates the trap's `tolerations` against the frozen plan archive
+// and the runtime outputs of the chain predecessors, so a dynamic toleration gates the probe claim.
+func (a *RunActor) evalPollTrapTolerationsLocked(
+	st *persistedRunState,
+	loaded *plan.LoadedArchive,
+	canon string,
+	rec *nodeStateRecord,
+	index int,
+) ([]string, error) {
+	step := rec.AfterSteps[index]
+	hostNode, scopePlan, parentPlans, prefix, ok := locateNodeScope(loaded.Plan, canon)
+	if !ok {
+		return nil, fmt.Errorf("run: after chain host %q is not present in the plan", canon)
+	}
+	if _, err := findTrapPlanNodeOrErr(loaded.Plan, canon, step.Address); err != nil {
+		return nil, err
+	}
+	hclCtx, err := buildScopeEvalContext(st, scopePlan, parentPlans, prefix)
+	if err != nil {
+		return nil, err
+	}
+	predecessors, err := predecessorOutputs(rec, index)
+	if err != nil {
+		return nil, err
+	}
+	tolerations, err := applyeval.EvalPollTrapTolerations(hclCtx, scopePlan, applyeval.AfterStepSpec{
+		Index:   step.Index,
+		Kind:    step.Kind,
+		Address: step.Address,
+	}, callerForHost(rec, hostNode, rec.DynamicKey), predecessors)
+	if err != nil {
+		return nil, fmt.Errorf("run: evaluate tolerations of trap %q: %w", step.Address, err)
+	}
+	return tolerations, nil
+}
+
 // trapPollExpectedHeadSHA is the commit a polling step is fenced on: the caller commit the trap
 // was armed against.
 func (a *RunActor) trapPollExpectedHeadSHA(loaded *plan.LoadedArchive, canon string, rec *nodeStateRecord) string {
@@ -247,13 +290,18 @@ func (a *RunActor) scheduleTrapPollIfDueLocked(
 	}
 	step.PollInFlight = true
 	step.PollStartedAt = now
+	tolerations, tolErr := a.evalPollTrapTolerationsLocked(st, loaded, canon, rec, index)
+	if tolErr != nil {
+		return tolErr
+	}
 	res.trapPolls = append(res.trapPolls, trapPollAction{
-		hostCanon: canon,
-		stepIndex: index,
-		epoch:     rec.CurrentEpoch,
-		token:     now,
-		req:       req,
-		reason:    "due",
+		hostCanon:   canon,
+		stepIndex:   index,
+		epoch:       rec.CurrentEpoch,
+		token:       now,
+		req:         req,
+		reason:      "due",
+		tolerations: tolerations,
 	})
 	res.persist = true
 	return nil
@@ -476,7 +524,8 @@ func (a *RunActor) failTrapPollTimeoutLocked(
 // through the fenced apply path. A missing worker or a transport error only clears the in-flight
 // marker: the periodic reminder retries and the outer timeout stays authoritative.
 func (a *RunActor) dispatchTrapPoll(ctx context.Context, act trapPollAction) {
-	stamped, resp, pollErr := pollTrapOnce(ctx, a.opts.ActionDispatcher, a.opts.ProcessLister, act.req)
+	stamped, resp, pollErr := pollTrapOnce(ctx, a.opts.ActionDispatcher, a.opts.ProcessLister, a.opts.SlotManager,
+		act.token, act.tolerations, act.req)
 	if pollErr != nil {
 		a.clearTrapPollInFlight(ctx, act)
 		return

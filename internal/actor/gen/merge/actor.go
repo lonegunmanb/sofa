@@ -293,6 +293,7 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *mergetypes.Enque
 		RequiredArch: strings.TrimSpace(req.RequiredArch),
 		Sandbox:      req.Sandbox,
 		Gatekeepers:  cloneGatekeepers(req.Gatekeepers),
+		Tolerations:  slices.Clone(req.Tolerations),
 		PlanBlobKey:  req.PlanBlobKey,
 		PlanSHA256:   req.PlanSHA256,
 		BundlePath:   req.BundlePath,
@@ -721,6 +722,7 @@ func cloneCandidateTicket(t mergetypes.CandidateTicket) mergetypes.CandidateTick
 		SSHKeyRef: cloneStrPtr(t.Auth.SSHKeyRef),
 	}
 	cp.Gatekeepers = cloneGatekeepers(t.Gatekeepers)
+	cp.Tolerations = slices.Clone(t.Tolerations)
 	return cp
 }
 

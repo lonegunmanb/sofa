@@ -123,6 +123,8 @@ func (e *mergeEffects) ClaimSlot(claimKey string) (MergeClaimOutcome, error) {
 		RequestedDevices:   demand.Devices,
 		Constraints:        demand.Constraints,
 		Affinities:         demand.Affinities,
+		Tolerations:        slices.Clone(candidate.Tolerations),
+		TaskKind:           registry.TaskKindMerge,
 	})
 	if claimErr != nil || resp == nil || !resp.Granted {
 		// Saturated keeps the head queued: the generated turn arms the durable
