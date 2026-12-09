@@ -1252,3 +1252,76 @@ func TestPreTurnInterjection_CountsTowardCheckpointEveryRounds(t *testing.T) {
 	assert.Contains(t, turn3BashBlocked.DenyReason, "sofa_checkpoint")
 	assert.Len(t, res.Diaries, 1)
 }
+
+// TestGate2_StuckCheckpointStillReachesHuman pins Issue #39: when the periodic checkpoint cannot be
+// persisted on the host, the Agent must still be able to ask the human operator for help instead of
+// dead-looping on sofa_checkpoint until the protocol attempts are exhausted.
+func TestGate2_StuckCheckpointStillReachesHuman(t *testing.T) {
+	ctx := context.Background()
+	hooks := &mockHooks{ckptErrs: []error{
+		errors.New("host-side checkpoint push failure"),
+		errors.New("host-side checkpoint push failure"),
+	}}
+
+	var (
+		firstBashAllowed runtime.PreToolUseOutput
+		blockedBash      runtime.PreToolUseOutput
+		blockedComplete  runtime.ToolOutput
+		decisionOut      runtime.ToolOutput
+	)
+
+	sess := newScriptedSession("s-stuck-ckpt", runtime.SessionConfig{},
+		// Turn 1: one business tool call -> roundsSinceCheckpoint = 1 -> checkpointPending.
+		func(ctx context.Context, s *scriptedSession, _ string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
+			out, err := callBuiltInTool(ctx, s.cfg, "tc-1", "bash", map[string]any{"command": "echo r1"}, true)
+			require.NoError(t, err)
+			firstBashAllowed = out
+			return runtime.TurnSummary{FinalContent: "r1 done"}, nil
+		},
+		// Turn 2: the checkpoint fails on the host, so bash and completion stay locked, but the
+		// Agent can still hand the decision to the human operator.
+		func(ctx context.Context, s *scriptedSession, _ string, _ func(runtime.Event)) (runtime.TurnSummary, error) {
+			ckptOut, err := callHostTool(ctx, s.cfg, "tc-2", "sofa_checkpoint", map[string]any{
+				"completed":  []string{"r1"},
+				"next_steps": []string{"ask the human"},
+			})
+			require.NoError(t, err)
+			require.Equal(t, runtime.HostToolResultFailure, ckptOut.ResultType)
+
+			blockedBash, err = callBuiltInTool(ctx, s.cfg, "tc-3", "bash", map[string]any{"command": "echo blocked"}, true)
+			require.NoError(t, err)
+			blockedComplete, err = callHostTool(ctx, s.cfg, "tc-4", "sofa_complete_work", map[string]any{"summary": "done"})
+			require.NoError(t, err)
+			decisionOut, err = callHostTool(ctx, s.cfg, "tc-5", "sofa_request_decision", map[string]any{
+				"question": "sofa_checkpoint keeps failing on the host; how should I proceed?",
+				"context":  "The host-side checkpoint push fails, so no further tools are usable",
+				"category": "architecture",
+				"options":  []string{"retry checkpoint", "skip checkpoint"},
+			})
+			require.NoError(t, err)
+			return runtime.TurnSummary{FinalContent: "escalated to human"}, nil
+		},
+	)
+	opener := &scriptedOpener{openFn: func(_ context.Context, cfg runtime.SessionConfig, _ int) (runtime.Session, error) {
+		sess.cfg = cfg
+		return sess, nil
+	}}
+
+	res, err := session.RunWorkPhase(ctx, session.WorkSessionConfig{
+		Opener:                opener,
+		Prompt:                "do work",
+		Hooks:                 hooks,
+		CheckpointEveryRounds: 1,
+		MaxProtocolAttempts:   2,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, session.OutcomeWaitingHuman, res.Outcome.Status)
+	assert.True(t, firstBashAllowed.Allow)
+	assert.False(t, blockedBash.Allow, "mutating tools must stay locked by the pending checkpoint")
+	assert.Contains(t, blockedBash.DenyReason, "sofa_checkpoint")
+	assert.NotContains(t, blockedComplete.TextResultForLLM, `"accepted":true`)
+	assert.Contains(t, blockedComplete.TextResultForLLM, "checkpoint required")
+	assert.Contains(t, decisionOut.TextResultForLLM, `"accepted":true`)
+	require.NotNil(t, res.Outcome.DecisionRequest)
+	assert.Contains(t, res.Outcome.DecisionRequest.Question, "sofa_checkpoint")
+}

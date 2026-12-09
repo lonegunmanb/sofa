@@ -521,9 +521,10 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 		}, nil
 	}
 
-	// Gate 2: checkpointPending locks all non-checkpoint tools.
+	// Gate 2: checkpointPending locks all non-checkpoint tools, except human-escalation tools so a
+	// stuck checkpoint can still reach the human operator instead of dead-looping.
 	g.checkCheckpointDueLocked(g.now())
-	if g.checkpointPending && input.ToolName != ToolSofaCheckpoint {
+	if g.checkpointPending && input.ToolName != ToolSofaCheckpoint && !isExemptFromCheckpointGate(input.ToolName) {
 		return runtime.PreToolUseOutput{
 			Allow:             false,
 			DenyReason:        "checkpoint required: call sofa_checkpoint with a structured diary entry before continuing",
@@ -655,9 +656,10 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 			return gateDenyFailure(appendContext("round already complete: finish your final response without calling additional tools", interjectionCtx)), nil
 		}
 
-		// Gate 2: checkpointPending blocks all host tools except sofa_checkpoint.
+		// Gate 2: checkpointPending blocks all host tools except sofa_checkpoint and the
+		// human-escalation tools that ask the operator for help when a checkpoint is stuck.
 		g.checkCheckpointDueLocked(g.now())
-		if g.checkpointPending && kind != HostToolCheckpoint {
+		if g.checkpointPending && kind != HostToolCheckpoint && !isExemptFromCheckpointGate(toolName) {
 			g.mu.Unlock()
 			return gateDenyFailure(appendContext("checkpoint required: call sofa_checkpoint with a structured diary entry before continuing", interjectionCtx)), nil
 		}
@@ -773,6 +775,20 @@ func (g *GateController) completeRound(outcome PhaseOutcome) {
 	g.hasOutcome = true
 	g.outcome = outcome
 	g.mu.Unlock()
+}
+
+// isExemptFromCheckpointGate reports whether toolName may run while Gate 2 (checkpointPending) is
+// still locking every other tool. The human-decision, pause, escalation, and board-reply tools stay
+// callable so an Agent whose checkpoint is stuck on a host-side issue can ask the human operator for
+// help immediately instead of dead-looping on sofa_checkpoint. Mutating, completion, and terminate
+// tools deliberately stay blocked.
+func isExemptFromCheckpointGate(toolName string) bool {
+	switch strings.TrimSpace(toolName) {
+	case ToolSofaRequestDecision, ToolSofaPauseForHuman, ToolSofaEscalate, ToolSofaPostMessage:
+		return true
+	default:
+		return false
+	}
 }
 
 func isHandoffKind(kind HostToolKind) bool {

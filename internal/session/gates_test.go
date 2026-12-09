@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/sofa/internal/harness/runtime"
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -629,5 +630,119 @@ func TestGate1_ReadOnlyBuiltInToolsAreCaseInsensitive(t *testing.T) {
 		out, ok := outs[name]
 		require.True(t, ok, "missing result for %s", name)
 		assert.Truef(t, out.Allow, "read-only built-in tool %q must stay allowed while human confirmation is pending", name)
+	}
+}
+
+// newCheckpointPendingProtocolTools trips Gate 2 with one business tool call (CheckpointToolCalls: 1)
+// and returns the real Work protocol handlers, so only an accepted sofa_checkpoint can unlock them.
+func newCheckpointPendingProtocolTools(t *testing.T) (*session.GateController, map[string]runtime.ToolHandler) {
+	t.Helper()
+	opts := session.WorkProtocolOptions{
+		AgentEscalatedFallbacks: []string{"replan"},
+		WritablePaths:           []string{"internal/**"},
+	}
+	gates := session.NewGateController(session.GateControllerConfig{
+		CheckpointToolCalls: 1,
+		CheckpointInterval:  time.Hour,
+		WritablePaths:       opts.WritablePaths,
+	})
+	_, handlers := session.WorkProtocolTools(gates, opts)
+
+	ctx := context.Background()
+	seed, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{HookCallID: "seed", ToolCallID: "seed", ToolName: "bash"})
+	require.NoError(t, err)
+	require.True(t, seed.Allow)
+	require.NoError(t, gates.PostToolUse(ctx, runtime.PostToolUseInput{
+		HookCallID: "seed",
+		ToolCallID: "seed",
+		ToolName:   "bash",
+		Succeeded:  true,
+	}))
+	require.True(t, gates.CheckpointPending(), "one business call must trip the CheckpointToolCalls=1 threshold")
+	return gates, handlers
+}
+
+// TestGate2_CheckpointPendingKeepsHumanEscalationToolsCallable pins Issue #39: while a periodic
+// checkpoint is pending, an Agent whose checkpoint is stuck on a host-side issue must still be able
+// to ask the human operator for help instead of dead-looping on sofa_checkpoint.
+func TestGate2_CheckpointPendingKeepsHumanEscalationToolsCallable(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("PreToolUse keeps mutating built-ins blocked and escalation tool names allowed", func(t *testing.T) {
+		gates, _ := newCheckpointPendingProtocolTools(t)
+		for i, name := range []string{"bash", "Bash", "edit", "write", "shell"} {
+			out, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+				HookCallID: fmt.Sprintf("bi-%d", i),
+				ToolCallID: fmt.Sprintf("bi-%d", i),
+				ToolName:   name,
+			})
+			require.NoError(t, err)
+			assert.Falsef(t, out.Allow, "built-in tool %q must stay blocked while a checkpoint is pending", name)
+			assert.Contains(t, out.DenyReason, session.ToolSofaCheckpoint)
+		}
+		for i, name := range []string{
+			session.ToolSofaRequestDecision,
+			session.ToolSofaPauseForHuman,
+			session.ToolSofaEscalate,
+			session.ToolSofaPostMessage,
+		} {
+			out, err := gates.PreToolUse(ctx, runtime.PreToolUseInput{
+				HookCallID: fmt.Sprintf("es-%d", i),
+				ToolCallID: fmt.Sprintf("es-%d", i),
+				ToolName:   name,
+			})
+			require.NoError(t, err)
+			assert.Truef(t, out.Allow, "escalation tool %q must not be denied by Gate 2", name)
+			assert.NotContains(t, out.DenyReason, "checkpoint required")
+		}
+	})
+
+	t.Run("sofa_complete_work stays blocked by Gate 2", func(t *testing.T) {
+		gates, handlers := newCheckpointPendingProtocolTools(t)
+		out, err := callHostTool(ctx, runtime.SessionConfig{ToolHandlers: handlers},
+			"ckpt-complete", session.ToolSofaCompleteWork, map[string]any{"summary": "done"})
+		require.NoError(t, err)
+		assert.NotContains(t, out.TextResultForLLM, `"accepted":true`)
+		assert.Contains(t, out.TextResultForLLM, session.ToolSofaCheckpoint)
+		assert.True(t, gates.CheckpointPending())
+		assert.False(t, gates.RoundComplete())
+	})
+
+	escalations := []struct {
+		name string
+		args map[string]any
+	}{
+		{
+			name: session.ToolSofaRequestDecision,
+			args: map[string]any{
+				"question":    "sofa_checkpoint keeps failing on the host; how should I proceed?",
+				"context":     "The checkpoint host-side git push is failing, so no further tools are usable",
+				"category":    "architecture",
+				"options":     []string{"retry checkpoint", "skip checkpoint"},
+				"recommended": "retry checkpoint",
+			},
+		},
+		{
+			name: session.ToolSofaPauseForHuman,
+			args: map[string]any{"reason": "checkpoint is stuck on a host-side failure; pausing for operator help"},
+		},
+		{
+			name: session.ToolSofaEscalate,
+			args: map[string]any{"fallback": "replan", "summary": "checkpoint cannot be persisted on this host"},
+		},
+		{
+			name: session.ToolSofaPostMessage,
+			args: map[string]any{"message": "sofa_checkpoint is failing on the host; escalating to you"},
+		},
+	}
+	for _, tc := range escalations {
+		t.Run(tc.name+" is allowed while a checkpoint is pending", func(t *testing.T) {
+			gates, handlers := newCheckpointPendingProtocolTools(t)
+			out, err := callHostTool(ctx, runtime.SessionConfig{ToolHandlers: handlers}, "escalate-"+tc.name, tc.name, tc.args)
+			require.NoError(t, err)
+			assert.NotContains(t, out.TextResultForLLM, "checkpoint required")
+			assert.Contains(t, out.TextResultForLLM, `"accepted":true`)
+			assert.True(t, gates.CheckpointPending(), "answering the human must not silently clear the pending checkpoint")
+		})
 	}
 }
