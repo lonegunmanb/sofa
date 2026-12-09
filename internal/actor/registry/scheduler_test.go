@@ -1382,7 +1382,7 @@ func TestSchedulerFunnelCountsFirstFailureOncePerWorker(t *testing.T) {
 		ActiveDrain:     1,
 	}, probe.Rejections, "each worker must count exactly once, in funnel order")
 	assert.Contains(t, probe.Reason,
-		"unhealthy_or_dead=1 host_disabled=1 constraint=1 cpu_memory=1 device=1 active_drain=1",
+		"unhealthy_or_dead=1 host_disabled=1 tainted=0 constraint=1 cpu_memory=1 device=1 active_drain=1",
 		"the funnel summary must report the ordered counters: %s", probe.Reason)
 }
 

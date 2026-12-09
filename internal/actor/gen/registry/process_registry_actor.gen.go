@@ -48,6 +48,7 @@ func cloneRegistryCtrl(in RegistryCtrl) RegistryCtrl {
 	out.WorkerMaxSlots = maps.Clone(in.WorkerMaxSlots)
 	out.WorkerSlots = maps.Clone(in.WorkerSlots)
 	out.ProbeNonce = maps.Clone(in.ProbeNonce)
+	out.WorkerTainted = maps.Clone(in.WorkerTainted)
 	out.ReadyWorkers = slices.Clone(in.ReadyWorkers)
 	out.SuspectWorkers = slices.Clone(in.SuspectWorkers)
 	out.ClaimHeld = maps.Clone(in.ClaimHeld)
@@ -179,17 +180,25 @@ func (a *ProcessRegistryActor) RegisterProcess(ctx context.Context, req *regtype
 			nextCtrl.ReadyWorkers = actorrt.SetInsert(nextCtrl.ReadyWorkers, req.ProcessID)
 			dirty = true
 		}
+		if req.MaxConcurrency <= 0 {
+			nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, req.ProcessID)
+			dirty = true
+		}
 		nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, req.ProcessID)
 		dirty = true
 	case RegisterRefreshed:
 		nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "HEALTHY")
 		dirty = true
 		if nextCtrl.WorkerSlots[req.ProcessID] <= req.MaxConcurrency {
-			nextCtrl.WorkerMaxSlots = actorrt.MapSet(nextCtrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
+			if 0 < req.MaxConcurrency {
+				nextCtrl.WorkerMaxSlots = actorrt.MapSet(nextCtrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
+				dirty = true
+			}
+		}
+		if 0 < req.MaxConcurrency {
+			nextCtrl.ReadyWorkers = actorrt.SetInsert(nextCtrl.ReadyWorkers, req.ProcessID)
 			dirty = true
 		}
-		nextCtrl.ReadyWorkers = actorrt.SetInsert(nextCtrl.ReadyWorkers, req.ProcessID)
-		dirty = true
 		nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, req.ProcessID)
 		dirty = true
 	case RegisterDeadRejected:
@@ -249,14 +258,16 @@ func (a *ProcessRegistryActor) Heartbeat(ctx context.Context, req *regtypes.Hear
 	outcome := sfOut2
 	switch outcome {
 	case HeartbeatAccepted:
-		nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "HEALTHY")
-		dirty = true
-		nextCtrl.ProbeNonce = actorrt.MapSet(nextCtrl.ProbeNonce, req.ProcessID, nextCtrl.ProbeNonce[req.ProcessID]+1)
-		dirty = true
-		nextCtrl.ReadyWorkers = actorrt.SetInsert(nextCtrl.ReadyWorkers, req.ProcessID)
-		dirty = true
-		nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, req.ProcessID)
-		dirty = true
+		if 0 < nextCtrl.WorkerMaxSlots[req.ProcessID] {
+			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "HEALTHY")
+			dirty = true
+			nextCtrl.ProbeNonce = actorrt.MapSet(nextCtrl.ProbeNonce, req.ProcessID, nextCtrl.ProbeNonce[req.ProcessID]+1)
+			dirty = true
+			nextCtrl.ReadyWorkers = actorrt.SetInsert(nextCtrl.ReadyWorkers, req.ProcessID)
+			dirty = true
+			nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, req.ProcessID)
+			dirty = true
+		}
 	case HeartbeatDead:
 		nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "DEAD")
 		dirty = true
@@ -314,14 +325,16 @@ func (a *ProcessRegistryActor) ReportSuspect(ctx context.Context, req *regtypes.
 	outcome := sfOut3
 	switch outcome {
 	case SuspectMarked:
-		nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "SUSPECT")
-		dirty = true
-		nextCtrl.ProbeNonce = actorrt.MapSet(nextCtrl.ProbeNonce, req.ProcessID, nextCtrl.ProbeNonce[req.ProcessID]+1)
-		dirty = true
-		nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, req.ProcessID)
-		dirty = true
-		nextCtrl.SuspectWorkers = actorrt.SetInsert(nextCtrl.SuspectWorkers, req.ProcessID)
-		dirty = true
+		if 0 < nextCtrl.WorkerMaxSlots[req.ProcessID] {
+			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, req.ProcessID, "SUSPECT")
+			dirty = true
+			nextCtrl.ProbeNonce = actorrt.MapSet(nextCtrl.ProbeNonce, req.ProcessID, nextCtrl.ProbeNonce[req.ProcessID]+1)
+			dirty = true
+			nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, req.ProcessID)
+			dirty = true
+			nextCtrl.SuspectWorkers = actorrt.SetInsert(nextCtrl.SuspectWorkers, req.ProcessID)
+			dirty = true
+		}
 	case SuspectIgnored:
 		nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, req.ProcessID)
 		dirty = true
@@ -499,6 +512,7 @@ func (a *ProcessRegistryActor) runClaimSlotOnce(ctx context.Context, req *regtyp
 		dirty = true
 		nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, "none")
 		dirty = true
+	case ClaimNoFit:
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -578,6 +592,60 @@ func (a *ProcessRegistryActor) ReleaseSlot(ctx context.Context, req *regtypes.Re
 	return sfResp5, nil
 }
 
+// UpdateTaints handles one UpdateTaints turn on this actor instance.
+func (a *ProcessRegistryActor) UpdateTaints(ctx context.Context, req *regtypes.UpdateTaintsReq) (*regtypes.UpdateTaintsResp, error) {
+	if req == nil {
+		return nil, errors.New("ProcessRegistryActor: UpdateTaints request is nil")
+	}
+	a.turnMu.Lock()
+	sm := a.GetStateManager()
+	env0, err := a.loadEnvelope(ctx)
+	if err != nil {
+		a.turnMu.Unlock()
+		return nil, err
+	}
+	prevCtrl := env0.Control
+	nextCtrl := cloneRegistryCtrl(prevCtrl)
+	nextDom := env0.Domain
+	nextOutbox := env0.Outbox
+	nextOutboxSeq := env0.NextOutboxSeq
+	dirty := false
+	sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr6 != nil {
+		a.turnMu.Unlock()
+		return nil, sfCloneErr6
+	}
+	sfDom6, sfOut6, sfResp6, sfErr6 := a.logic.UpdateTaints(prevCtrl, sfDomIn6, req)
+	if sfErr6 != nil {
+		a.turnMu.Unlock()
+		return nil, sfErr6
+	}
+	nextDom = sfDom6
+	dirty = true
+	outcome := sfOut6
+	switch outcome {
+	case TaintsApplied:
+		nextCtrl.WorkerTainted = actorrt.MapSet(nextCtrl.WorkerTainted, req.ProcessID, true)
+		dirty = true
+	case TaintsCleared:
+		nextCtrl.WorkerTainted = actorrt.MapSet(nextCtrl.WorkerTainted, req.ProcessID, false)
+		dirty = true
+	case TaintsUnchanged:
+	}
+	if dirty {
+		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		dirty = false
+	}
+	a.turnMu.Unlock()
+	if err := a.flushOutbox(ctx, sm); err != nil {
+		return nil, err
+	}
+	return sfResp6, nil
+}
+
 // ReportProbeResults coalesces re-entrant calls onto the running stack frame, then hands
 // control to a fresh turn in the same stack frame while a wake is pending.
 func (a *ProcessRegistryActor) ReportProbeResults(ctx context.Context, req *regtypes.ReportProbeResultsReq) (*regtypes.ReportProbeResultsResp, error) {
@@ -647,19 +715,19 @@ func (a *ProcessRegistryActor) runReportProbeResultsOnce(ctx context.Context, re
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
 	workerID := actorrt.SetPeek(nextCtrl.SuspectWorkers)
-	sfDomIn6, sfCloneErr6 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr6 != nil {
+	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr7 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr6
+		return nil, sfCloneErr7
 	}
-	sfDom6, sfOut6, sfResp6, sfErr6 := a.logic.AdjudicateProbe(prevCtrl, sfDomIn6, req)
-	if sfErr6 != nil {
+	sfDom7, sfOut7, sfResp7, sfErr7 := a.logic.AdjudicateProbe(prevCtrl, sfDomIn7, req)
+	if sfErr7 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr6
+		return nil, sfErr7
 	}
-	nextDom = sfDom6
+	nextDom = sfDom7
 	dirty = true
-	outcome := sfOut6
+	outcome := sfOut7
 	switch outcome {
 	case ProbeHealed:
 		nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, workerID, "HEALTHY")
@@ -704,7 +772,7 @@ func (a *ProcessRegistryActor) runReportProbeResultsOnce(ctx context.Context, re
 	if err := a.flushOutbox(ctx, sm); err != nil {
 		return nil, err
 	}
-	return sfResp6, nil
+	return sfResp7, nil
 }
 
 // LivenessSweep handles one LivenessSweep turn on this actor instance.
@@ -722,19 +790,19 @@ func (a *ProcessRegistryActor) LivenessSweep(ctx context.Context, req LivenessSw
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
-	if sfCloneErr7 != nil {
+	sfDomIn8, sfCloneErr8 := actorrt.CloneDomain(nextDom)
+	if sfCloneErr8 != nil {
 		a.turnMu.Unlock()
-		return nil, sfCloneErr7
+		return nil, sfCloneErr8
 	}
-	sfDom7, sfOut7, _, sfErr7 := a.logic.Sweep(prevCtrl, sfDomIn7, req)
-	if sfErr7 != nil {
+	sfDom8, sfOut8, _, sfErr8 := a.logic.Sweep(prevCtrl, sfDomIn8, req)
+	if sfErr8 != nil {
 		a.turnMu.Unlock()
-		return nil, sfErr7
+		return nil, sfErr8
 	}
-	nextDom = sfDom7
+	nextDom = sfDom8
 	dirty = true
-	outcome := sfOut7
+	outcome := sfOut8
 	switch outcome {
 	case SweepApplied:
 		nextCtrl.DrainPhase = "IDLE"

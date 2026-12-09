@@ -23,13 +23,13 @@ MessageSet == {}
 
 ReminderSet == [name : {"process-liveness-probe"}, epoch : 0..MaxEpoch]
 
-ProbeSet == [worker : Workers, nonce : 0..MaxWorkerMaxSlots]
+ProbeSet == [worker : Workers, nonce : 0..MaxProbeNonce]
 
 VARIABLES state, outbox, network, reminders, probes, sf_claim_slot_pc, sf_claim_slot_wake, sf_claim_slot_arg, sf_report_probe_results_pc, sf_report_probe_results_wake, sf_report_probe_results_arg
 
 vars == <<state, outbox, network, reminders, probes, sf_claim_slot_pc, sf_claim_slot_wake, sf_claim_slot_arg, sf_report_probe_results_pc, sf_report_probe_results_wake, sf_report_probe_results_arg>>
 
-StateSet == [worker_status : [Workers -> {"NONE", "HEALTHY", "SUSPECT", "DEAD"}], worker_max_slots : [Workers -> 0..MaxWorkerMaxSlots], worker_slots : [Workers -> 0..MaxWorkerSlots], probe_nonce : [Workers -> 0..MaxProbeNonce], ready_workers : SUBSET Workers, suspect_workers : SUBSET Workers, claim_held : [LeaseKeys -> BOOLEAN], claim_worker : [LeaseKeys -> {"none", "w1", "w2"}], drain_phase : {"IDLE", "RESERVED"}, drain_active : BOOLEAN, drain_holder : {"none", "c1", "c2"}, drain_epoch : 0..MaxDrainEpoch]
+StateSet == [worker_status : [Workers -> {"NONE", "HEALTHY", "SUSPECT", "DEAD"}], worker_max_slots : [Workers -> 0..MaxWorkerMaxSlots], worker_slots : [Workers -> 0..MaxWorkerSlots], probe_nonce : [Workers -> 0..MaxProbeNonce], worker_tainted : [Workers -> BOOLEAN], ready_workers : SUBSET Workers, suspect_workers : SUBSET Workers, claim_held : [LeaseKeys -> BOOLEAN], claim_worker : [LeaseKeys -> {"none", "w1", "w2"}], drain_phase : {"IDLE", "RESERVED"}, drain_active : BOOLEAN, drain_holder : {"none", "c1", "c2"}, drain_epoch : 0..MaxDrainEpoch]
 
 TypeOK ==
   /\ state \in StateSet
@@ -45,7 +45,7 @@ TypeOK ==
   /\ sf_report_probe_results_arg \in Workers \cup {"none"}
 
 Init ==
-  /\ state = [worker_status |-> [k \in Workers |-> "NONE"], worker_max_slots |-> [k \in Workers |-> 0], worker_slots |-> [k \in Workers |-> 0], probe_nonce |-> [k \in Workers |-> 0], ready_workers |-> {}, suspect_workers |-> {}, claim_held |-> [k \in LeaseKeys |-> FALSE], claim_worker |-> [k \in LeaseKeys |-> "none"], drain_phase |-> "IDLE", drain_active |-> FALSE, drain_holder |-> "none", drain_epoch |-> 0]
+  /\ state = [worker_status |-> [k \in Workers |-> "NONE"], worker_max_slots |-> [k \in Workers |-> 0], worker_slots |-> [k \in Workers |-> 0], probe_nonce |-> [k \in Workers |-> 0], worker_tainted |-> [k \in Workers |-> FALSE], ready_workers |-> {}, suspect_workers |-> {}, claim_held |-> [k \in LeaseKeys |-> FALSE], claim_worker |-> [k \in LeaseKeys |-> "none"], drain_phase |-> "IDLE", drain_active |-> FALSE, drain_holder |-> "none", drain_epoch |-> 0]
   /\ outbox = <<>>
   /\ network = {}
   /\ reminders = {}
@@ -59,9 +59,9 @@ Init ==
 
 CanonicalizeState(raw, nextProbes, nextReminders) ==
   [raw EXCEPT
-    !.worker_max_slots = [w \in Workers |->
+    !.probe_nonce = [w \in Workers |->
          IF raw.worker_status[w] \in {"NONE", "HEALTHY", "SUSPECT", "DEAD"} /\ ~(\E p \in nextProbes : p.worker = w)
-         THEN 0 ELSE raw.worker_max_slots[w]]
+         THEN 0 ELSE raw.probe_nonce[w]]
   ]
 
 RegisterProcess ==
@@ -69,8 +69,25 @@ RegisterProcess ==
      \E req_max_concurrency \in 0..MaxMaxConcurrency :
      /\ Cardinality({p \in probes : p.worker = req_process_id}) < MaxInFlightProbes
      /\ (0 < req_max_concurrency)
-     /\ state' = CanonicalizeState([state EXCEPT !.probe_nonce = [state.probe_nonce EXCEPT ![req_process_id] = ClampMaxProbeNonce(0)], !.ready_workers = (state.ready_workers \cup {req_process_id}), !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_max_slots = [state.worker_max_slots EXCEPT ![req_process_id] = ClampMaxWorkerMaxSlots(req_max_concurrency)], !.worker_slots = [state.worker_slots EXCEPT ![req_process_id] = ClampMaxWorkerSlots(0)], !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxWorkerMaxSlots(req_max_concurrency)]}), reminders)
-     /\ probes' = (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxWorkerMaxSlots(req_max_concurrency)]})
+     /\ (req_max_concurrency <= 0)
+     /\ state' = CanonicalizeState([state EXCEPT !.probe_nonce = [state.probe_nonce EXCEPT ![req_process_id] = ClampMaxProbeNonce(0)], !.ready_workers = ((state.ready_workers \cup {req_process_id}) \ {req_process_id}), !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_max_slots = [state.worker_max_slots EXCEPT ![req_process_id] = ClampMaxWorkerMaxSlots(req_max_concurrency)], !.worker_slots = [state.worker_slots EXCEPT ![req_process_id] = ClampMaxWorkerSlots(0)], !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce(0)]}), reminders)
+     /\ probes' = (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce(0)]})
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_claim_slot_pc
+     /\ UNCHANGED sf_claim_slot_wake
+     /\ UNCHANGED sf_claim_slot_arg
+     /\ UNCHANGED sf_report_probe_results_pc
+     /\ UNCHANGED sf_report_probe_results_wake
+     /\ UNCHANGED sf_report_probe_results_arg
+  \/ \E req_process_id \in ProcessIDs :
+     \E req_max_concurrency \in 0..MaxMaxConcurrency :
+     /\ Cardinality({p \in probes : p.worker = req_process_id}) < MaxInFlightProbes
+     /\ (0 < req_max_concurrency)
+     /\ ~((req_max_concurrency <= 0))
+     /\ state' = CanonicalizeState([state EXCEPT !.probe_nonce = [state.probe_nonce EXCEPT ![req_process_id] = ClampMaxProbeNonce(0)], !.ready_workers = (state.ready_workers \cup {req_process_id}), !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_max_slots = [state.worker_max_slots EXCEPT ![req_process_id] = ClampMaxWorkerMaxSlots(req_max_concurrency)], !.worker_slots = [state.worker_slots EXCEPT ![req_process_id] = ClampMaxWorkerSlots(0)], !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce(0)]}), reminders)
+     /\ probes' = (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce(0)]})
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
@@ -84,8 +101,25 @@ RegisterProcess ==
      \E req_max_concurrency \in 0..MaxMaxConcurrency :
      /\ Cardinality({p \in probes : p.worker = req_process_id}) < MaxInFlightProbes
      /\ ~((0 < req_max_concurrency))
-     /\ state' = CanonicalizeState([state EXCEPT !.probe_nonce = [state.probe_nonce EXCEPT ![req_process_id] = ClampMaxProbeNonce(0)], !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_max_slots = [state.worker_max_slots EXCEPT ![req_process_id] = ClampMaxWorkerMaxSlots(req_max_concurrency)], !.worker_slots = [state.worker_slots EXCEPT ![req_process_id] = ClampMaxWorkerSlots(0)], !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxWorkerMaxSlots(req_max_concurrency)]}), reminders)
-     /\ probes' = (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxWorkerMaxSlots(req_max_concurrency)]})
+     /\ (req_max_concurrency <= 0)
+     /\ state' = CanonicalizeState([state EXCEPT !.probe_nonce = [state.probe_nonce EXCEPT ![req_process_id] = ClampMaxProbeNonce(0)], !.ready_workers = (state.ready_workers \ {req_process_id}), !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_max_slots = [state.worker_max_slots EXCEPT ![req_process_id] = ClampMaxWorkerMaxSlots(req_max_concurrency)], !.worker_slots = [state.worker_slots EXCEPT ![req_process_id] = ClampMaxWorkerSlots(0)], !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce(0)]}), reminders)
+     /\ probes' = (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce(0)]})
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_claim_slot_pc
+     /\ UNCHANGED sf_claim_slot_wake
+     /\ UNCHANGED sf_claim_slot_arg
+     /\ UNCHANGED sf_report_probe_results_pc
+     /\ UNCHANGED sf_report_probe_results_wake
+     /\ UNCHANGED sf_report_probe_results_arg
+  \/ \E req_process_id \in ProcessIDs :
+     \E req_max_concurrency \in 0..MaxMaxConcurrency :
+     /\ Cardinality({p \in probes : p.worker = req_process_id}) < MaxInFlightProbes
+     /\ ~((0 < req_max_concurrency))
+     /\ ~((req_max_concurrency <= 0))
+     /\ state' = CanonicalizeState([state EXCEPT !.probe_nonce = [state.probe_nonce EXCEPT ![req_process_id] = ClampMaxProbeNonce(0)], !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_max_slots = [state.worker_max_slots EXCEPT ![req_process_id] = ClampMaxWorkerMaxSlots(req_max_concurrency)], !.worker_slots = [state.worker_slots EXCEPT ![req_process_id] = ClampMaxWorkerSlots(0)], !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce(0)]}), reminders)
+     /\ probes' = (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce(0)]})
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
@@ -98,9 +132,58 @@ RegisterProcess ==
   \/ \E req_process_id \in ProcessIDs :
      \E req_max_concurrency \in 0..MaxMaxConcurrency :
      /\ (state.worker_slots[req_process_id] <= req_max_concurrency)
-     /\ Cardinality({p \in probes : p.worker = req_process_id}) < MaxInFlightProbes
-     /\ state' = CanonicalizeState([state EXCEPT !.ready_workers = (state.ready_workers \cup {req_process_id}), !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_max_slots = [state.worker_max_slots EXCEPT ![req_process_id] = ClampMaxWorkerMaxSlots(req_max_concurrency)], !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxWorkerMaxSlots(req_max_concurrency)]}), reminders)
-     /\ probes' = (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxWorkerMaxSlots(req_max_concurrency)]})
+     /\ (0 < req_max_concurrency)
+     /\ (0 < req_max_concurrency)
+     /\ state' = CanonicalizeState([state EXCEPT !.ready_workers = (state.ready_workers \cup {req_process_id}), !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_max_slots = [state.worker_max_slots EXCEPT ![req_process_id] = ClampMaxWorkerMaxSlots(req_max_concurrency)], !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_claim_slot_pc
+     /\ UNCHANGED sf_claim_slot_wake
+     /\ UNCHANGED sf_claim_slot_arg
+     /\ UNCHANGED sf_report_probe_results_pc
+     /\ UNCHANGED sf_report_probe_results_wake
+     /\ UNCHANGED sf_report_probe_results_arg
+  \/ \E req_process_id \in ProcessIDs :
+     \E req_max_concurrency \in 0..MaxMaxConcurrency :
+     /\ (state.worker_slots[req_process_id] <= req_max_concurrency)
+     /\ (0 < req_max_concurrency)
+     /\ ~((0 < req_max_concurrency))
+     /\ state' = CanonicalizeState([state EXCEPT !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_max_slots = [state.worker_max_slots EXCEPT ![req_process_id] = ClampMaxWorkerMaxSlots(req_max_concurrency)], !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_claim_slot_pc
+     /\ UNCHANGED sf_claim_slot_wake
+     /\ UNCHANGED sf_claim_slot_arg
+     /\ UNCHANGED sf_report_probe_results_pc
+     /\ UNCHANGED sf_report_probe_results_wake
+     /\ UNCHANGED sf_report_probe_results_arg
+  \/ \E req_process_id \in ProcessIDs :
+     \E req_max_concurrency \in 0..MaxMaxConcurrency :
+     /\ (state.worker_slots[req_process_id] <= req_max_concurrency)
+     /\ ~((0 < req_max_concurrency))
+     /\ (0 < req_max_concurrency)
+     /\ state' = CanonicalizeState([state EXCEPT !.ready_workers = (state.ready_workers \cup {req_process_id}), !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_claim_slot_pc
+     /\ UNCHANGED sf_claim_slot_wake
+     /\ UNCHANGED sf_claim_slot_arg
+     /\ UNCHANGED sf_report_probe_results_pc
+     /\ UNCHANGED sf_report_probe_results_wake
+     /\ UNCHANGED sf_report_probe_results_arg
+  \/ \E req_process_id \in ProcessIDs :
+     \E req_max_concurrency \in 0..MaxMaxConcurrency :
+     /\ (state.worker_slots[req_process_id] <= req_max_concurrency)
+     /\ ~((0 < req_max_concurrency))
+     /\ ~((0 < req_max_concurrency))
+     /\ state' = CanonicalizeState([state EXCEPT !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], probes, reminders)
+     /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
@@ -113,7 +196,23 @@ RegisterProcess ==
   \/ \E req_process_id \in ProcessIDs :
      \E req_max_concurrency \in 0..MaxMaxConcurrency :
      /\ ~((state.worker_slots[req_process_id] <= req_max_concurrency))
+     /\ (0 < req_max_concurrency)
      /\ state' = CanonicalizeState([state EXCEPT !.ready_workers = (state.ready_workers \cup {req_process_id}), !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_claim_slot_pc
+     /\ UNCHANGED sf_claim_slot_wake
+     /\ UNCHANGED sf_claim_slot_arg
+     /\ UNCHANGED sf_report_probe_results_pc
+     /\ UNCHANGED sf_report_probe_results_wake
+     /\ UNCHANGED sf_report_probe_results_arg
+  \/ \E req_process_id \in ProcessIDs :
+     \E req_max_concurrency \in 0..MaxMaxConcurrency :
+     /\ ~((state.worker_slots[req_process_id] <= req_max_concurrency))
+     /\ ~((0 < req_max_concurrency))
+     /\ state' = CanonicalizeState([state EXCEPT !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
@@ -140,7 +239,22 @@ RegisterProcess ==
 
 Heartbeat ==
   \/ \E req_process_id \in ProcessIDs :
-     /\ state' = CanonicalizeState([state EXCEPT !.probe_nonce = [state.probe_nonce EXCEPT ![req_process_id] = ClampMaxProbeNonce((state.probe_nonce[req_process_id] + 1))], !.ready_workers = (state.ready_workers \cup {req_process_id}), !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], probes, reminders)
+     /\ (0 < state.worker_max_slots[req_process_id])
+     /\ Cardinality({p \in probes : p.worker = req_process_id}) < MaxInFlightProbes
+     /\ state' = CanonicalizeState([state EXCEPT !.probe_nonce = [state.probe_nonce EXCEPT ![req_process_id] = ClampMaxProbeNonce((state.probe_nonce[req_process_id] + 1))], !.ready_workers = (state.ready_workers \cup {req_process_id}), !.suspect_workers = (state.suspect_workers \ {req_process_id}), !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "HEALTHY"]], (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce((state.probe_nonce[req_process_id] + 1))]}), reminders)
+     /\ probes' = (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce((state.probe_nonce[req_process_id] + 1))]})
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_claim_slot_pc
+     /\ UNCHANGED sf_claim_slot_wake
+     /\ UNCHANGED sf_claim_slot_arg
+     /\ UNCHANGED sf_report_probe_results_pc
+     /\ UNCHANGED sf_report_probe_results_wake
+     /\ UNCHANGED sf_report_probe_results_arg
+  \/ \E req_process_id \in ProcessIDs :
+     /\ ~((0 < state.worker_max_slots[req_process_id]))
+     /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
@@ -166,7 +280,22 @@ Heartbeat ==
 
 ReportSuspect ==
   \/ \E req_process_id \in ProcessIDs :
-     /\ state' = CanonicalizeState([state EXCEPT !.probe_nonce = [state.probe_nonce EXCEPT ![req_process_id] = ClampMaxProbeNonce((state.probe_nonce[req_process_id] + 1))], !.ready_workers = (state.ready_workers \ {req_process_id}), !.suspect_workers = (state.suspect_workers \cup {req_process_id}), !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "SUSPECT"]], probes, reminders)
+     /\ (0 < state.worker_max_slots[req_process_id])
+     /\ Cardinality({p \in probes : p.worker = req_process_id}) < MaxInFlightProbes
+     /\ state' = CanonicalizeState([state EXCEPT !.probe_nonce = [state.probe_nonce EXCEPT ![req_process_id] = ClampMaxProbeNonce((state.probe_nonce[req_process_id] + 1))], !.ready_workers = (state.ready_workers \ {req_process_id}), !.suspect_workers = (state.suspect_workers \cup {req_process_id}), !.worker_status = [state.worker_status EXCEPT ![req_process_id] = "SUSPECT"]], (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce((state.probe_nonce[req_process_id] + 1))]}), reminders)
+     /\ probes' = (probes \cup {[worker |-> req_process_id, nonce |-> ClampMaxProbeNonce((state.probe_nonce[req_process_id] + 1))]})
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_claim_slot_pc
+     /\ UNCHANGED sf_claim_slot_wake
+     /\ UNCHANGED sf_claim_slot_arg
+     /\ UNCHANGED sf_report_probe_results_pc
+     /\ UNCHANGED sf_report_probe_results_wake
+     /\ UNCHANGED sf_report_probe_results_arg
+  \/ \E req_process_id \in ProcessIDs :
+     /\ ~((0 < state.worker_max_slots[req_process_id]))
+     /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
@@ -301,6 +430,19 @@ ClaimSlot_Resume ==
      /\ UNCHANGED sf_report_probe_results_pc
      /\ UNCHANGED sf_report_probe_results_wake
      /\ UNCHANGED sf_report_probe_results_arg
+  \/ \E req_lease_key \in LeaseKeys :
+     /\ sf_claim_slot_pc = "WAIT_1"
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ sf_claim_slot_pc' = "IDLE"
+     /\ UNCHANGED sf_claim_slot_wake
+     /\ UNCHANGED sf_claim_slot_arg
+     /\ UNCHANGED sf_report_probe_results_pc
+     /\ UNCHANGED sf_report_probe_results_wake
+     /\ UNCHANGED sf_report_probe_results_arg
 
 ReleaseSlot ==
   \/ \E req_lease_key \in LeaseKeys :
@@ -329,6 +471,44 @@ ReleaseSlot ==
      /\ UNCHANGED sf_report_probe_results_arg
   \/ \E req_lease_key \in LeaseKeys :
      /\ state' = CanonicalizeState([state EXCEPT !.claim_held = [state.claim_held EXCEPT ![req_lease_key] = FALSE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_claim_slot_pc
+     /\ UNCHANGED sf_claim_slot_wake
+     /\ UNCHANGED sf_claim_slot_arg
+     /\ UNCHANGED sf_report_probe_results_pc
+     /\ UNCHANGED sf_report_probe_results_wake
+     /\ UNCHANGED sf_report_probe_results_arg
+
+UpdateTaints ==
+  \/ \E req_process_id \in ProcessIDs :
+     /\ state' = CanonicalizeState([state EXCEPT !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = TRUE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_claim_slot_pc
+     /\ UNCHANGED sf_claim_slot_wake
+     /\ UNCHANGED sf_claim_slot_arg
+     /\ UNCHANGED sf_report_probe_results_pc
+     /\ UNCHANGED sf_report_probe_results_wake
+     /\ UNCHANGED sf_report_probe_results_arg
+  \/ \E req_process_id \in ProcessIDs :
+     /\ state' = CanonicalizeState([state EXCEPT !.worker_tainted = [state.worker_tainted EXCEPT ![req_process_id] = FALSE]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_claim_slot_pc
+     /\ UNCHANGED sf_claim_slot_wake
+     /\ UNCHANGED sf_claim_slot_arg
+     /\ UNCHANGED sf_report_probe_results_pc
+     /\ UNCHANGED sf_report_probe_results_wake
+     /\ UNCHANGED sf_report_probe_results_arg
+  \/ \E req_process_id \in ProcessIDs :
+     /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
      /\ reminders' = reminders
      /\ UNCHANGED outbox
@@ -498,6 +678,7 @@ Next ==
   \/ Stage0_ClaimSlot
   \/ ClaimSlot_Resume
   \/ ReleaseSlot
+  \/ UpdateTaints
   \/ Stage0_ReportProbeResults
   \/ ReportProbeResults_Resume
   \/ LivenessSweep
@@ -507,7 +688,7 @@ Next ==
   \/ RetryHeadOutbox
 
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Stage0_ClaimSlot) /\ WF_vars(ClaimSlot_Resume) /\ WF_vars(Stage0_ReportProbeResults) /\ WF_vars(ReportProbeResults_Resume) /\ WF_vars(RegisterProcess) /\ WF_vars(Heartbeat) /\ WF_vars(ReportSuspect) /\ WF_vars(ReleaseSlot) /\ WF_vars(LivenessSweep) /\ WF_vars(ListProcesses)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Stage0_ClaimSlot) /\ WF_vars(ClaimSlot_Resume) /\ WF_vars(Stage0_ReportProbeResults) /\ WF_vars(ReportProbeResults_Resume) /\ WF_vars(RegisterProcess) /\ WF_vars(Heartbeat) /\ WF_vars(ReportSuspect) /\ WF_vars(ReleaseSlot) /\ WF_vars(UpdateTaints) /\ WF_vars(LivenessSweep) /\ WF_vars(ListProcesses)
 
 Inv_NoOversubscription == (((("w1" \in state.ready_workers)) => ((state.worker_max_slots["w1"] > 0))) /\ ((("w2" \in state.ready_workers)) => ((state.worker_max_slots["w2"] > 0))))
 

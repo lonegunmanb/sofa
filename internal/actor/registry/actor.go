@@ -1313,6 +1313,7 @@ type ClientStub struct {
 	ClaimSlot       func(context.Context, *ClaimSlotReq) (*ClaimSlotResp, error)
 	ReleaseSlot     func(context.Context, *ReleaseSlotReq) (*ReleaseSlotResp, error)
 	ListProcesses   func(context.Context, *ListProcessesReq) (*ListProcessesResp, error)
+	UpdateTaints    func(context.Context, *UpdateTaintsReq) (*UpdateTaintsResp, error)
 }
 
 // Type implements actor.Client.

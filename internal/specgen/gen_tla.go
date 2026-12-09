@@ -567,11 +567,25 @@ func (g *tlaGen) recordFieldsOf(name string) []StructFieldIR {
 // status map. The spec source never names the probe channel, so the backend
 // synthesizes it from the shape of the bounded generation counters.
 func (g *tlaGen) discoverProbeChannel() error {
+	// The nonce is the generation fence itself, so an explicitly named `*Nonce`
+	// counter always wins over an earlier numeric map: picking the first numeric
+	// map would hand the probe channel an unrelated capacity field and let the
+	// environment-quiescence reduction zero it, breaking every read that depends
+	// on it.
 	for _, name := range g.ctrlOrder {
-		if c := g.ctrl[name]; c.Kind == "Map" && c.Numeric {
+		if c := g.ctrl[name]; c.Kind == "Map" && c.Numeric && strings.HasSuffix(c.GoName, "Nonce") {
 			g.probeNonce = c
 			g.probeKeySet = c.KeySet
 			break
+		}
+	}
+	if g.probeNonce == nil {
+		for _, name := range g.ctrlOrder {
+			if c := g.ctrl[name]; c.Kind == "Map" && c.Numeric {
+				g.probeNonce = c
+				g.probeKeySet = c.KeySet
+				break
+			}
 		}
 	}
 	if g.probeNonce == nil {

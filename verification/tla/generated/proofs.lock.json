@@ -41,7 +41,7 @@
       ],
       "tla_file": "verification/tla/generated/ProcessRegistry.tla",
       "cfg_file": "verification/tla/generated/ProcessRegistry.cfg",
-      "artifact_sha256": "3b9f2e5fafa150e078d814920b4aea6587c256a7041e9951187f81190a34eba5",
+      "artifact_sha256": "a4b7dbec8d77031bd428f1c4f9f303f9d6f28b3f68da93fd669087cc44432556",
       "distinct_states": 0
     }
   }

@@ -89,6 +89,9 @@ const (
 	ClaimQueued       ClaimOutcome = "queued"
 	ClaimDrainBlocked ClaimOutcome = "drain_blocked"
 	ClaimRejected     ClaimOutcome = "rejected"
+	// ClaimNoFit is the NoQueue short-probe verdict: the claim matched no worker
+	// and, because the caller opted out of queueing, nothing at all was written.
+	ClaimNoFit ClaimOutcome = "no_fit"
 )
 
 // ReleaseOutcome is the total release verdict enum.
@@ -111,6 +114,16 @@ const (
 	ProbeStale  ProbeOutcome = "stale"
 )
 
+// UpdateTaintsOutcome is the total taint mutation verdict enum.
+type UpdateTaintsOutcome string
+
+// UpdateTaintsOutcome values.
+const (
+	TaintsApplied   UpdateTaintsOutcome = "applied"
+	TaintsCleared   UpdateTaintsOutcome = "cleared"
+	TaintsUnchanged UpdateTaintsOutcome = "unchanged"
+)
+
 // SweepOutcome is the total liveness sweep verdict enum.
 type SweepOutcome string
 
@@ -128,6 +141,7 @@ type RegistryCtrl struct {
 	WorkerMaxSlots map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Dynamic per-worker slot capacity" json:"worker_max_slots,omitempty"`
 	WorkerSlots    map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Slots currently leased per worker" json:"worker_slots,omitempty"`
 	ProbeNonce     map[string]uint64 `tla:"kind=Map, elem=WorkerID, desc=Monotonic probe generation fence" json:"probe_nonce,omitempty"`
+	WorkerTainted  map[string]bool   `tla:"kind=Map, elem=WorkerID, desc=Whether a worker carries at least one taint" json:"worker_tainted,omitempty"`
 	ReadyWorkers   []string          `tla:"kind=Set, elem=Worker, desc=Workers selectable for a new claim" json:"ready_workers,omitempty"`
 	SuspectWorkers []string          `tla:"kind=Set, elem=Worker, desc=Workers awaiting a probe verdict" json:"suspect_workers,omitempty"`
 	ClaimHeld      map[string]bool   `tla:"kind=Map, elem=LeaseKey, desc=Whether a claim key is currently leased" json:"claim_held,omitempty"`
@@ -150,6 +164,7 @@ type RegistryDomain interface {
 	ClaimSlot(req *regtypes.ClaimSlotReq) ClaimOutcome
 	ReleaseSlot(req *regtypes.ReleaseSlotReq) ReleaseOutcome
 	AdjudicateProbe(req *regtypes.ReportProbeResultsReq) ProbeOutcome
+	UpdateTaints(req *regtypes.UpdateTaintsReq) UpdateTaintsOutcome
 	Sweep(epoch uint64) SweepOutcome
 	ProjectProcesses(req *regtypes.ListProcessesReq) *regtypes.ListProcessesResp
 }
@@ -168,16 +183,33 @@ func OnRegisterProcess(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain,
 		actorspec.MapSet(&ctrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
 		actorspec.MapSet(&ctrl.WorkerSlots, req.ProcessID, 0)
 		actorspec.MapSet(&ctrl.ProbeNonce, req.ProcessID, 0)
+		// WorkerTainted is zero-safe: an absent entry reads as untainted, so a fresh identity
+		// needs no projection write. The taint set itself lives in the domain, because a
+		// bounded []string model dimension would explode the TLC state space.
 		if 0 < req.MaxConcurrency {
 			actorspec.SetAdd(&ctrl.ReadyWorkers, req.ProcessID)
+		}
+		// A zero-capacity (re)registration must also withdraw a previously advertised
+		// capacity, otherwise a ready worker would keep a zero slot budget.
+		if req.MaxConcurrency <= 0 {
+			actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
 		}
 		actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
 	case RegisterRefreshed:
 		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "HEALTHY")
+		// A refresh may only advertise a positive capacity: lowering the stored
+		// capacity to zero would keep an already selectable worker leased out. The
+		// nesting keeps the model's conditional writes simple.
 		if ctrl.WorkerSlots[req.ProcessID] <= req.MaxConcurrency {
-			actorspec.MapSet(&ctrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
+			if 0 < req.MaxConcurrency {
+				actorspec.MapSet(&ctrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
+			}
 		}
-		actorspec.SetAdd(&ctrl.ReadyWorkers, req.ProcessID)
+		// A refresh preserves the stored taint set, so the projection is untouched, and
+		// a worker that advertises no capacity must never enter the selectable set.
+		if 0 < req.MaxConcurrency {
+			actorspec.SetAdd(&ctrl.ReadyWorkers, req.ProcessID)
+		}
 		actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
 	case RegisterDeadRejected:
 		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "DEAD")
@@ -197,10 +229,15 @@ func OnHeartbeat(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 	outcome := actorspec.Eval[HeartbeatOutcome](dom.Heartbeat(req))
 	switch outcome {
 	case HeartbeatAccepted:
-		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "HEALTHY")
-		actorspec.MapSet(&ctrl.ProbeNonce, req.ProcessID, ctrl.ProbeNonce[req.ProcessID]+1)
-		actorspec.SetAdd(&ctrl.ReadyWorkers, req.ProcessID)
-		actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
+		// A positive advertised capacity is the projection's witness that the identity is a
+		// registered record: the domain only reports accepted for a record it already stores,
+		// and a stored record always advertises at least one slot.
+		if 0 < ctrl.WorkerMaxSlots[req.ProcessID] {
+			actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "HEALTHY")
+			actorspec.MapSet(&ctrl.ProbeNonce, req.ProcessID, ctrl.ProbeNonce[req.ProcessID]+1)
+			actorspec.SetAdd(&ctrl.ReadyWorkers, req.ProcessID)
+			actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
+		}
 	case HeartbeatDead:
 		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "DEAD")
 		actorspec.MapSet(&ctrl.WorkerSlots, req.ProcessID, 0)
@@ -218,10 +255,14 @@ func OnReportSuspect(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, r
 	outcome := actorspec.Eval[SuspectOutcome](dom.Suspect(req))
 	switch outcome {
 	case SuspectMarked:
-		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "SUSPECT")
-		actorspec.MapSet(&ctrl.ProbeNonce, req.ProcessID, ctrl.ProbeNonce[req.ProcessID]+1)
-		actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
-		actorspec.SetAdd(&ctrl.SuspectWorkers, req.ProcessID)
+		// Only a registered identity can be demoted: an unknown process_id is Ignored, so
+		// suspect_workers never accepts a worker the registry cannot probe.
+		if 0 < ctrl.WorkerMaxSlots[req.ProcessID] {
+			actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "SUSPECT")
+			actorspec.MapSet(&ctrl.ProbeNonce, req.ProcessID, ctrl.ProbeNonce[req.ProcessID]+1)
+			actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
+			actorspec.SetAdd(&ctrl.SuspectWorkers, req.ProcessID)
+		}
 	case SuspectIgnored:
 		actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
 	}
@@ -267,6 +308,10 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 	case ClaimRejected:
 		actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, false)
 		actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, "none")
+	case ClaimNoFit:
+		// Deliberately empty: a NoQueue probe must not touch the projection, the
+		// pending queue or the drain reservation, which is what keeps a
+		// fully-tainted maintenance window free of StateStore write amplification.
 	}
 	return actorspec.DomainResp[*regtypes.ClaimSlotResp]()
 }
@@ -290,6 +335,25 @@ func OnReleaseSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req
 		actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, false)
 	}
 	return actorspec.DomainResp[*regtypes.ReleaseSlotResp]()
+}
+
+// UpdateTaints mutates one live worker's taint set. The rich set stays in the
+// domain; the projection keeps only the one-bit flag placement and drain
+// reasoning need, because a []string taint set would explode the TLC state
+// space. The invalid-input and DEAD/unknown sentinels are domain errors, so they
+// are never modelled as an s.Require firewall.
+//
+//sofa:rpc method=UpdateTaints req=*regtypes.UpdateTaintsReq resp=*regtypes.UpdateTaintsResp
+func OnUpdateTaints(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.UpdateTaintsReq) *regtypes.UpdateTaintsResp {
+	outcome := actorspec.Eval[UpdateTaintsOutcome](dom.UpdateTaints(req))
+	switch outcome {
+	case TaintsApplied:
+		actorspec.MapSet(&ctrl.WorkerTainted, req.ProcessID, true)
+	case TaintsCleared:
+		actorspec.MapSet(&ctrl.WorkerTainted, req.ProcessID, false)
+	case TaintsUnchanged:
+	}
+	return actorspec.DomainResp[*regtypes.UpdateTaintsResp]()
 }
 
 // ReportProbeResults applies the nonce-fenced probe verdicts computed out of

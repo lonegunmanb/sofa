@@ -13,6 +13,7 @@ import (
 	registrydomain "github.com/lonegunmanb/sofa/internal/actor/gen/registry/domain"
 	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/relay"
+	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/protocol"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 )
@@ -31,6 +32,13 @@ type registryEffects struct {
 	relayPublisher    relay.Publisher
 	probeDispatcher   func([]regtypes.ProbeTargetSnapshot)
 
+	// eventPublisher publishes the best-effort worker lifecycle events of this
+	// instance. A nil publisher keeps every event local: the drain and taint
+	// bookkeeping is still durable, only the notification is dropped.
+	eventPublisher  regtypes.WorkerEventPublisher
+	eventPubSubName string
+	eventTopic      string
+
 	clock func() time.Time
 	nowFn func() time.Time
 
@@ -46,6 +54,12 @@ type registryEffects struct {
 
 	reminderMu      sync.Mutex
 	reminderEnsured bool
+
+	// eventMu guards the events a committed turn staged for publication. The turn
+	// itself only appends here; the actual publish happens in AfterCommit, after
+	// the turn mutex is released, so a slow bus can never block placement.
+	eventMu       sync.Mutex
+	pendingEvents []regtypes.WorkerLifecycleEvent
 }
 
 // IsActorEffects marks the type as the transient boundary of the actor.
@@ -228,6 +242,72 @@ func (e *registryEffects) deliverOutbox(ctx context.Context, env protocol.Outbox
 		return protocol.AckRetryableError
 	}
 	return protocol.AckAccepted
+}
+
+// stageWorkerEvents appends the lifecycle events of the turn that is currently
+// committing. It runs under the turn mutex, so the order of the staged events is
+// exactly the order the domain produced them.
+func (e *registryEffects) stageWorkerEvents(events []regtypes.WorkerLifecycleEvent) {
+	if e == nil || len(events) == 0 {
+		return
+	}
+	e.eventMu.Lock()
+	defer e.eventMu.Unlock()
+	e.pendingEvents = append(e.pendingEvents, events...)
+}
+
+// takeWorkerEvents atomically claims the staged events, so a hook that runs
+// twice for the same commit can never republish a payload.
+func (e *registryEffects) takeWorkerEvents() []regtypes.WorkerLifecycleEvent {
+	if e == nil {
+		return nil
+	}
+	e.eventMu.Lock()
+	defer e.eventMu.Unlock()
+	events := e.pendingEvents
+	e.pendingEvents = nil
+	return events
+}
+
+// publishWorkerEvents is the post-commit hook of this actor: it drains the staged
+// events and hands each one to the publisher. It runs outside the turn mutex and
+// a publisher error is intentionally swallowed, because the turn it describes is
+// already durable and a lifecycle notification is never worth a rollback.
+func (e *registryEffects) publishWorkerEvents(ctx context.Context) {
+	if e == nil {
+		return
+	}
+	events := e.takeWorkerEvents()
+	if len(events) == 0 {
+		return
+	}
+	publisher := e.eventPublisher
+	if publisher == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = e.ctx()
+	}
+	for _, event := range events {
+		_ = publisher.PublishWorkerEvent(ctx, e.workerEventsPubSubName(), e.workerEventsTopic(), event)
+	}
+}
+
+// workerEventsPubSubName is the Dapr pubsub component the lifecycle events are
+// published to.
+func (e *registryEffects) workerEventsPubSubName() string {
+	if e == nil || e.eventPubSubName == "" {
+		return daprhost.PubSubComponentName
+	}
+	return e.eventPubSubName
+}
+
+// workerEventsTopic is the topic of the lifecycle event stream.
+func (e *registryEffects) workerEventsTopic() string {
+	if e == nil || e.eventTopic == "" {
+		return regtypes.DefaultWorkerEventsTopic
+	}
+	return e.eventTopic
 }
 
 // cloneProbeTargets deep-copies the SUSPECT snapshot handed out of the turn.

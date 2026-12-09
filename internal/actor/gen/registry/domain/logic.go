@@ -12,6 +12,7 @@ import (
 	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/devicehealth"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 )
 
@@ -65,6 +66,10 @@ func Register(st *State, req *regtypes.RegisterProcessReq, now time.Time) (Verdi
 		maxConc = WorkerMaxConcurrency
 	}
 	arch := strings.TrimSpace(req.Arch)
+	taints, err := normalizeTaintRequest(req.Taints)
+	if err != nil {
+		return RegisterDeadRejected, nil, fmt.Errorf("registry: invalid taint set: %w", err)
+	}
 
 	ensureMaps(st)
 	pruneDeadRecords(st, now)
@@ -74,6 +79,7 @@ func Register(st *State, req *regtypes.RegisterProcessReq, now time.Time) (Verdi
 		if existing.Status == regtypes.StatusDead {
 			return RegisterDeadRejected, nil, fmt.Errorf("registry: process_id %q %w", processID, ErrProcessDead)
 		}
+		prevStatus := existing.Status
 		existing.AppID = appID
 		existing.MaxConcurrency = maxConc
 		if arch != "" {
@@ -94,8 +100,11 @@ func Register(st *State, req *regtypes.RegisterProcessReq, now time.Time) (Verdi
 		existing.DeadAt = nil
 		st.Processes[processID] = existing
 		verdict = RegisterRefreshed
+		// A refresh is also a liveness proof: a self-healing worker that recovers
+		// by re-registering must be announced like any other recovery.
+		emitLivenessChanged(st, prevStatus, existing, 0, now)
 	} else {
-		st.Processes[processID] = regtypes.ProcessRecord{
+		record := regtypes.ProcessRecord{
 			ProcessID:              processID,
 			AppID:                  appID,
 			MaxConcurrency:         maxConc,
@@ -107,9 +116,16 @@ func Register(st *State, req *regtypes.RegisterProcessReq, now time.Time) (Verdi
 			Attributes:             cloneAttributes(req.Attributes),
 			Devices:                devicehealth.Clone(req.Devices),
 			AllowHostSandbox:       req.AllowHostSandbox,
+			Taints:                 taints,
 			Status:                 regtypes.StatusHealthy,
 			RegisteredAt:           now,
 			LastHeartbeatAt:        now,
+		}
+		st.Processes[processID] = record
+		// A worker that registers already fenced off enters the pool drained: it is
+		// idle and unusable for any claim that does not tolerate its taints.
+		if len(record.Taints) > 0 {
+			emitDrained(st, record, regtypes.WorkerDrainReasonTaintedWhileIdle, now)
 		}
 	}
 	return verdict, &regtypes.RegisterProcessResp{Registered: true, Status: regtypes.StatusHealthy}, nil
@@ -127,8 +143,17 @@ func Heartbeat(st *State, req *regtypes.HeartbeatReq, now time.Time) (Verdict, *
 	ensureMaps(st)
 	proc, exists := st.Processes[processID]
 	if !exists || proc.Status == regtypes.StatusDead {
-		return HeartbeatDead, &regtypes.HeartbeatResp{Status: regtypes.StatusDead, FenceRequired: true}, nil
+		resp := &regtypes.HeartbeatResp{Status: regtypes.StatusDead, FenceRequired: true}
+		// A retained DEAD record still owns an authoritative taint set: a worker
+		// that re-registers after a rotated restart must not lose the fence an
+		// operator put on it. Only a completely unknown id reports TaintsKnown=false.
+		if exists {
+			resp.Taints = cloneStrings(proc.Taints)
+			resp.TaintsKnown = true
+		}
+		return HeartbeatDead, resp, nil
 	}
+	prevStatus := proc.Status
 	proc.Status = regtypes.StatusHealthy
 	proc.LastHeartbeatAt = now
 	proc.ConsecutiveFailures = 0
@@ -140,11 +165,17 @@ func Heartbeat(st *State, req *regtypes.HeartbeatReq, now time.Time) (Verdict, *
 	proc.DeadAt = nil
 	proc.Devices = devicehealth.OverlayHealth(proc.Devices, req.Devices)
 	st.Processes[processID] = proc
-	return HeartbeatAccepted, &regtypes.HeartbeatResp{Status: regtypes.StatusHealthy, FenceRequired: false}, nil
+	emitLivenessChanged(st, prevStatus, proc, 0, now)
+	return HeartbeatAccepted, &regtypes.HeartbeatResp{
+		Status:        regtypes.StatusHealthy,
+		FenceRequired: false,
+		Taints:        cloneStrings(proc.Taints),
+		TaintsKnown:   true,
+	}, nil
 }
 
 // Suspect downgrades a HEALTHY worker to SUSPECT without purging its leases.
-func Suspect(st *State, req *regtypes.ReportSuspectReq, _ time.Time) (Verdict, *regtypes.ReportSuspectResp, error) {
+func Suspect(st *State, req *regtypes.ReportSuspectReq, now time.Time) (Verdict, *regtypes.ReportSuspectResp, error) {
 	if req == nil {
 		return SuspectIgnored, nil, errors.New("registry: report suspect request is nil")
 	}
@@ -166,8 +197,133 @@ func Suspect(st *State, req *regtypes.ReportSuspectReq, _ time.Time) (Verdict, *
 		}
 		st.Processes[processID] = proc
 		verdict = SuspectMarked
+		emitLivenessChanged(st, regtypes.StatusHealthy, proc, 0, now)
 	}
 	return verdict, &regtypes.ReportSuspectResp{Status: proc.Status}, nil
+}
+
+// normalizeTaintRequest trims the requested tokens, drops blank entries and then
+// applies the frozen grammar. A worker registration is a hot, partially trusted
+// path: a stray blank token from a flag parse must degrade to "no taint" instead
+// of failing an otherwise valid registration, while a genuinely malformed token
+// is still rejected.
+func normalizeTaintRequest(tokens []string) ([]string, error) {
+	if len(tokens) == 0 {
+		return nil, nil
+	}
+	cleaned := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		if trimmed := strings.TrimSpace(token); trimmed != "" {
+			cleaned = append(cleaned, trimmed)
+		}
+	}
+	return corespec.NormalizeTaintSet(cleaned)
+}
+
+// UpdateTaints replaces, unions or subtracts one live worker's taint set and
+// re-derives the head-of-line drain reservation from the new tolerance relation.
+//
+// Validation happens strictly before any mutation so a rejected request can
+// never leave a half-applied taint set behind.
+func UpdateTaints(st *State, pol Policy, req *regtypes.UpdateTaintsReq, now time.Time) (Verdict, *regtypes.UpdateTaintsResp, error) {
+	if req == nil {
+		return TaintsUnchanged, nil, errors.New("registry: update taints request is nil")
+	}
+	pol = pol.Normalized()
+	processID := strings.TrimSpace(req.ProcessID)
+	if processID == "" {
+		return TaintsUnchanged, nil, errors.New("registry: process_id is required for a taint update")
+	}
+	mode := regtypes.TaintUpdateMode(strings.TrimSpace(string(req.Mode)))
+	if mode == "" {
+		mode = regtypes.TaintUpdateModeSet
+	}
+	switch mode {
+	case regtypes.TaintUpdateModeSet, regtypes.TaintUpdateModeAdd, regtypes.TaintUpdateModeRemove:
+	default:
+		return TaintsUnchanged, nil, fmt.Errorf("registry: taint update mode %q is not one of set, add or remove", mode)
+	}
+
+	ensureMaps(st)
+	proc, exists := st.Processes[processID]
+	if !exists {
+		return TaintsUnchanged, nil, regtypes.ErrWorkerNotFound
+	}
+	if proc.Status == regtypes.StatusDead {
+		return TaintsUnchanged, nil, regtypes.ErrWorkerDead
+	}
+
+	set, err := normalizeTaintRequest(req.Taints)
+	if err != nil {
+		return TaintsUnchanged, nil, fmt.Errorf("registry: invalid taint set: %w", err)
+	}
+	add, err := normalizeTaintRequest(req.Add)
+	if err != nil {
+		return TaintsUnchanged, nil, fmt.Errorf("registry: invalid taint set: %w", err)
+	}
+	remove, err := normalizeTaintRequest(req.Remove)
+	if err != nil {
+		return TaintsUnchanged, nil, fmt.Errorf("registry: invalid taint set: %w", err)
+	}
+	for _, token := range add {
+		if slices.Contains(remove, token) {
+			return TaintsUnchanged, nil, fmt.Errorf("registry: taint %q cannot be added and removed in the same update", token)
+		}
+	}
+
+	previous := cloneStrings(proc.Taints)
+	base := previous
+	if mode == regtypes.TaintUpdateModeSet {
+		base = set
+	}
+	next := make([]string, 0, len(base)+len(add))
+	next = append(next, base...)
+	for _, token := range add {
+		if !slices.Contains(next, token) {
+			next = append(next, token)
+		}
+	}
+	if len(remove) > 0 {
+		kept := next[:0]
+		for _, token := range next {
+			if !slices.Contains(remove, token) {
+				kept = append(kept, token)
+			}
+		}
+		next = kept
+	}
+	next, err = corespec.NormalizeTaintSet(next)
+	if err != nil {
+		return TaintsUnchanged, nil, fmt.Errorf("registry: invalid taint set: %w", err)
+	}
+
+	verdict := TaintsUnchanged
+	if !slices.Equal(previous, next) {
+		introduced := hasIntroducedNewTaint(previous, next)
+		proc.Taints = next
+		st.Processes[processID] = proc
+		verdict = TaintsApplied
+		if introduced && proc.ActiveSlots == 0 {
+			emitDrained(st, proc, regtypes.WorkerDrainReasonTaintedWhileIdle, now)
+		}
+		if len(previous) > 0 && len(next) == 0 {
+			verdict = TaintsCleared
+			emitTaintsCleared(st, previous, proc, now)
+		}
+		// The tolerance relation changed, so the head-of-line reservation may now
+		// target a different worker (or none at all).
+		reconcileDrain(st, now, pol.SchedulerAlg)
+		if st.ActiveDrain == nil {
+			ensureDrainReservation(st, drainEligibleClaim(st, pol.SchedulerAlg), now, pol.SchedulerAlg)
+		}
+	}
+
+	return verdict, &regtypes.UpdateTaintsResp{
+		ProcessID: processID,
+		Taints:    cloneStrings(proc.Taints),
+		Tainted:   len(proc.Taints) > 0,
+		Updated:   verdict != TaintsUnchanged,
+	}, nil
 }
 
 // Claim idempotently returns an existing valid lease for LeaseKey or places the
@@ -242,7 +398,27 @@ func Claim(st *State, pol Policy, req *regtypes.ClaimSlotReq, now time.Time) (Ve
 		st.LeaseKeys[lease.LeaseKey] = lease.LeaseID
 		removePendingClaim(st, leaseKey)
 		clearDrainFor(st, leaseKey, "")
+		// Only a NEW grant is announced: the idempotent replay above returns before
+		// this point, so a repeated LeaseKey never duplicates task_started.
+		emitTaskStarted(st, lease, selected, req.TaskKind, now)
 		return ClaimGranted, leaseResponse(lease), nil
+	}
+
+	if req.NoQueue {
+		// A short out-of-turn probe (poll_trap) must be able to ask "is a slot free
+		// right now?" without reserving a worker, queueing a claim or writing state.
+		return ClaimNoFit, &regtypes.ClaimSlotResp{
+			Granted:         false,
+			LeaseKey:        leaseKey,
+			RunID:           req.RunID,
+			NodeAddr:        req.NodeAddr,
+			MilliCPU:        milliCPU,
+			MemoryBytes:     memoryBytes,
+			Pending:         false,
+			Rejections:      outcome.rejections,
+			PendingQueueLen: 0,
+			Reason:          "no_queue: no fit (" + outcome.rejections.Summary() + ")",
+		}, nil
 	}
 
 	claim := upsertPendingClaim(st, req, milliCPU, memoryBytes, now, outcome.rejections)
@@ -300,7 +476,16 @@ func Release(st *State, pol Policy, req *regtypes.ReleaseSlotReq, now time.Time)
 	if _, exists := st.Leases[leaseID]; !exists {
 		return ReleaseAlreadyEmpty, &regtypes.ReleaseSlotResp{Released: false}, nil
 	}
+	released, hasOwner := st.Leases[leaseID]
 	removeLease(st, leaseID)
+	if hasOwner {
+		if proc, ok := st.Processes[released.ProcessID]; ok && proc.ActiveSlots == 0 {
+			// A worker that just finished its last task is drained: idle and
+			// awaiting operator action. A worker that turns DEAD never reaches this
+			// branch, so a crash can never be mistaken for a clean drain.
+			emitDrained(st, proc, regtypes.WorkerDrainReasonTasksCompleted, now)
+		}
+	}
 	return ReleaseFreed, &regtypes.ReleaseSlotResp{Released: true}, nil
 }
 
@@ -357,6 +542,7 @@ func applyProbeOutcome(st *State, pol Policy, item regtypes.ProbeResultItem, req
 			proc.LastHeartbeatAt = probeTime
 		}
 		st.Processes[processID] = proc
+		emitLivenessChanged(st, regtypes.StatusSuspect, proc, 0, probeTime)
 		return true, false
 	}
 	proc.ConsecutiveFailures++
@@ -370,7 +556,10 @@ func applyProbeOutcome(st *State, pol Policy, item regtypes.ProbeResultItem, req
 		st.Processes[processID] = proc
 		clearDrainFor(st, "", processID)
 		reason := fmt.Sprintf("probe threshold exceeded (%d): %s", pol.DeadThreshold, item.ErrorMessage)
-		purgeProcessLeases(st, processID, reason, probeTime)
+		purged := purgeProcessLeases(st, processID, reason, probeTime)
+		// A crash is a liveness transition, never a drain: the worker did not go
+		// idle, it disappeared with its tasks still running.
+		emitLivenessChanged(st, regtypes.StatusSuspect, proc, len(purged), probeTime)
 		return true, true
 	}
 	st.Processes[processID] = proc
@@ -398,6 +587,7 @@ func Sweep(st *State, pol Policy, epoch uint64, now time.Time) (Verdict, bool) {
 			// on every transition that leaves HEALTHY so a later probe recovery
 			// cannot revive a stale drain.
 			clearDrainFor(st, "", pid)
+			emitLivenessChanged(st, regtypes.StatusHealthy, proc, 0, now)
 		}
 		if proc.Status != regtypes.StatusSuspect {
 			continue
@@ -458,6 +648,7 @@ func Project(st *State, pol Policy, now time.Time) *regtypes.ListProcessesResp {
 	for _, p := range working.Processes {
 		p.Attributes = cloneAttributes(p.Attributes)
 		p.Devices = devicehealth.Clone(p.Devices)
+		p.Taints = cloneStrings(p.Taints)
 		procs = append(procs, p)
 	}
 	sort.Slice(procs, func(i, j int) bool { return procs[i].ProcessID < procs[j].ProcessID })
@@ -628,6 +819,12 @@ func purgeProcessLeases(st *State, processID, reason string, now time.Time) []re
 	}
 	sort.Slice(purged, func(i, j int) bool { return purged[i].LeaseID < purged[j].LeaseID })
 	for _, lease := range purged {
+		if lease.OwnerActorType == regtypes.EphemeralSyncOwnerActorType {
+			// A short synchronous control-plane lease has no durable actor to
+			// notify: its owner already returned or will idempotently release the
+			// slot, so a dead-ack here would retry forever against a ghost.
+			continue
+		}
 		appendDeadAck(st, lease.OwnerActorType, lease.OwnerActorID, regtypes.WorkerDeadNotification{
 			LeaseID:   lease.LeaseID,
 			LeaseKey:  lease.LeaseKey,

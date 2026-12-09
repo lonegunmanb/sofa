@@ -58,6 +58,9 @@ const (
 	ClaimQueued       Verdict = "queued"
 	ClaimDrainBlocked Verdict = "drain_blocked"
 	ClaimRejected     Verdict = "rejected"
+	// ClaimNoFit is the NoQueue short-probe miss: the claim is refused without
+	// queueing, reserving or writing anything.
+	ClaimNoFit Verdict = "no_fit"
 )
 
 // Release verdicts.
@@ -72,6 +75,13 @@ const (
 	ProbeHealed Verdict = "healed"
 	ProbeFailed Verdict = "failed"
 	ProbeStale  Verdict = "stale"
+)
+
+// UpdateTaints verdicts.
+const (
+	TaintsApplied   Verdict = "applied"
+	TaintsCleared   Verdict = "cleared"
+	TaintsUnchanged Verdict = "unchanged"
 )
 
 // Sweep verdicts.
@@ -97,6 +107,12 @@ type State struct {
 	// The hand-written actor dispatches these probes out of turn and the next
 	// sweep overwrites them, so they are pure turn bookkeeping.
 	ProbeTargets []regtypes.ProbeTargetSnapshot `json:"probe_targets,omitempty"`
+	// NextEventSeq is the persisted, monotonic sequence of published worker
+	// lifecycle events, so a restart never reuses an EventID.
+	NextEventSeq uint64 `json:"next_event_seq,omitempty"`
+	// PendingEvents stages this turn's lifecycle payloads. It is never persisted:
+	// the actor publishes it after the commit releases the turn lock.
+	PendingEvents []regtypes.WorkerLifecycleEvent `json:"-"`
 }
 
 // NewState returns an empty registry domain.
@@ -120,10 +136,13 @@ func (s State) Clone() State {
 		PendingDeadAcks:   slices.Clone(s.PendingDeadAcks),
 		PublishedDeadAcks: slices.Clone(s.PublishedDeadAcks),
 		ProbeTargets:      slices.Clone(s.ProbeTargets),
+		NextEventSeq:      s.NextEventSeq,
+		PendingEvents:     slices.Clone(s.PendingEvents),
 	}
 	for id, proc := range s.Processes {
 		proc.Attributes = cloneAttributes(proc.Attributes)
 		proc.Devices = devicehealth.Clone(proc.Devices)
+		proc.Taints = cloneStrings(proc.Taints)
 		out.Processes[id] = proc
 	}
 	for id, lease := range s.Leases {

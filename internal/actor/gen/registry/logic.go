@@ -119,6 +119,7 @@ func (l *RegistryLogic) RegisterProcess(_ RegistryCtrl, dom RegistryDomain, req 
 	if err != nil {
 		return dom, RegisterDeadRejected, nil, err
 	}
+	l.stageEvents(&dom)
 	resp.HeartbeatIntervalMs = l.heartbeatInterval.Milliseconds()
 	switch verdict {
 	case registrydomain.RegisterAccepted:
@@ -136,6 +137,7 @@ func (l *RegistryLogic) Heartbeat(_ RegistryCtrl, dom RegistryDomain, req *regty
 	if err != nil {
 		return dom, HeartbeatDead, nil, err
 	}
+	l.stageEvents(&dom)
 	if verdict == registrydomain.HeartbeatAccepted {
 		return dom, HeartbeatAccepted, resp, nil
 	}
@@ -148,6 +150,7 @@ func (l *RegistryLogic) Suspect(_ RegistryCtrl, dom RegistryDomain, req *regtype
 	if err != nil {
 		return dom, SuspectIgnored, nil, err
 	}
+	l.stageEvents(&dom)
 	if verdict == registrydomain.SuspectMarked {
 		return dom, SuspectMarked, resp, nil
 	}
@@ -160,6 +163,7 @@ func (l *RegistryLogic) ClaimSlot(_ RegistryCtrl, dom RegistryDomain, req *regty
 	if err != nil {
 		return dom, ClaimRejected, nil, err
 	}
+	l.stageEvents(&dom)
 	switch verdict {
 	case registrydomain.ClaimGranted:
 		return dom, ClaimGranted, resp, nil
@@ -169,6 +173,10 @@ func (l *RegistryLogic) ClaimSlot(_ RegistryCtrl, dom RegistryDomain, req *regty
 		return dom, ClaimQueued, resp, nil
 	case registrydomain.ClaimDrainBlocked:
 		return dom, ClaimDrainBlocked, resp, nil
+	case registrydomain.ClaimNoFit:
+		// A NoQueue short probe that fit nowhere: nothing was queued, nothing was
+		// reserved and nothing was written.
+		return dom, ClaimNoFit, resp, nil
 	default:
 		return dom, ClaimRejected, resp, nil
 	}
@@ -180,6 +188,7 @@ func (l *RegistryLogic) ReleaseSlot(_ RegistryCtrl, dom RegistryDomain, req *reg
 	if err != nil {
 		return dom, ReleaseAlreadyEmpty, nil, err
 	}
+	l.stageEvents(&dom)
 	switch verdict {
 	case registrydomain.ReleaseFreed:
 		return dom, ReleaseFreed, resp, nil
@@ -196,6 +205,7 @@ func (l *RegistryLogic) AdjudicateProbe(_ RegistryCtrl, dom RegistryDomain, req 
 	if err != nil {
 		return dom, ProbeStale, nil, err
 	}
+	l.stageEvents(&dom)
 	switch verdict {
 	case registrydomain.ProbeHealed:
 		return dom, ProbeHealed, resp, nil
@@ -206,11 +216,41 @@ func (l *RegistryLogic) AdjudicateProbe(_ RegistryCtrl, dom RegistryDomain, req 
 	}
 }
 
+// UpdateTaints replaces, unions or subtracts one live worker's taint set.
+func (l *RegistryLogic) UpdateTaints(_ RegistryCtrl, dom RegistryDomain, req *regtypes.UpdateTaintsReq) (RegistryDomain, UpdateTaintsOutcome, *regtypes.UpdateTaintsResp, error) {
+	verdict, resp, err := registrydomain.UpdateTaints(&dom, l.Policy(), req, l.clock())
+	if err != nil {
+		// The not-found, DEAD and invalid-input sentinels are domain errors: they
+		// surface to the operator unchanged and never advance the projection.
+		return dom, TaintsUnchanged, nil, err
+	}
+	l.stageEvents(&dom)
+	switch verdict {
+	case registrydomain.TaintsApplied:
+		return dom, TaintsApplied, resp, nil
+	case registrydomain.TaintsCleared:
+		return dom, TaintsCleared, resp, nil
+	default:
+		return dom, TaintsUnchanged, resp, nil
+	}
+}
+
+// stageEvents hands the lifecycle events the domain staged during this turn to
+// the transient boundary. They are published only after the turn commits, so a
+// rejected or failed turn never announces anything.
+func (l *RegistryLogic) stageEvents(dom *RegistryDomain) {
+	if l == nil || l.effects == nil || dom == nil {
+		return
+	}
+	l.effects.stageWorkerEvents(registrydomain.DrainPendingEvents(dom))
+}
+
 // Sweep is the periodic liveness tick: it ages healthy workers into suspicion,
 // collects the probe targets the actor dispatches out of turn and expires the
 // queue and drain bookkeeping.
 func (l *RegistryLogic) Sweep(_ RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) (RegistryDomain, SweepOutcome, *LivenessSweepAck, error) {
 	verdict, hasTargets := registrydomain.Sweep(&dom, l.Policy(), req.Epoch, l.clock())
+	l.stageEvents(&dom)
 	if verdict == registrydomain.SweepApplied {
 		return dom, SweepApplied, &LivenessSweepAck{Swept: true}, nil
 	}

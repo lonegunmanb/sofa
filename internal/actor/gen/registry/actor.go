@@ -60,6 +60,15 @@ type Options struct {
 	// under. The generated effect signatures carry no context, so hosts that need
 	// request scoping (cancellation, deadlines, tracing) inject one here.
 	BaseContext func() context.Context
+	// EventPublisher receives the best-effort worker lifecycle events
+	// (task_started, drained, taints_cleared, liveness_changed) AFTER the turn
+	// that produced them has committed. A nil publisher keeps every event local:
+	// the durable taint and drain state is unaffected.
+	EventPublisher regtypes.WorkerEventPublisher
+	// PubSubName and WorkerEventsTopic override the pubsub component and topic the
+	// lifecycle events are published to.
+	PubSubName        string
+	WorkerEventsTopic string
 }
 
 // NewProcessRegistryActor constructs the generated ProcessRegistryActor state
@@ -117,6 +126,9 @@ func NewProcessRegistryActor(opts Options) *ProcessRegistryActor {
 		reminderName:      reminderName,
 		schedulerAlg:      opts.SchedulerAlg,
 		baseContext:       opts.BaseContext,
+		eventPublisher:    opts.EventPublisher,
+		eventPubSubName:   strings.TrimSpace(opts.PubSubName),
+		eventTopic:        strings.TrimSpace(opts.WorkerEventsTopic),
 	}
 	if deps.clientProvider != nil {
 		if deps.prober == nil {
@@ -152,6 +164,12 @@ func NewProcessRegistryActor(opts Options) *ProcessRegistryActor {
 		HasDaprClient:     deps.clientProvider != nil,
 		TransformOutgoing: deps.transformOutgoing,
 		Fallback:          actorrt.FallbackHandler{DeliverOutbox: deps.deliverOutbox},
+		// Lifecycle events are published only after the turn committed and the
+		// turn mutex is released, so a slow bus can never hold up placement.
+		AfterCommit: deps.publishWorkerEvents,
+		// A NoQueue short probe (or any turn that changed nothing) must not pay a
+		// StateStore round-trip: the runtime skips a byte-identical envelope.
+		SkipUnchangedSave: true,
 	}
 	a.rt = actorrt.NewRuntime[RegistryCtrl, RegistryDomain]("", cfg)
 	return a

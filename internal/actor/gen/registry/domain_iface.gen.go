@@ -12,6 +12,7 @@ type RegistryCtrl struct {
 	WorkerMaxSlots map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Dynamic per-worker slot capacity" json:"worker_max_slots,omitempty"`
 	WorkerSlots    map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Slots currently leased per worker" json:"worker_slots,omitempty"`
 	ProbeNonce     map[string]uint64 `tla:"kind=Map, elem=WorkerID, desc=Monotonic probe generation fence" json:"probe_nonce,omitempty"`
+	WorkerTainted  map[string]bool   `tla:"kind=Map, elem=WorkerID, desc=Whether a worker carries at least one taint" json:"worker_tainted,omitempty"`
 	ReadyWorkers   []string          `tla:"kind=Set, elem=Worker, desc=Workers selectable for a new claim" json:"ready_workers,omitempty"`
 	SuspectWorkers []string          `tla:"kind=Set, elem=Worker, desc=Workers awaiting a probe verdict" json:"suspect_workers,omitempty"`
 	ClaimHeld      map[string]bool   `tla:"kind=Map, elem=LeaseKey, desc=Whether a claim key is currently leased" json:"claim_held,omitempty"`
@@ -29,6 +30,7 @@ func defaultRegistryCtrl() RegistryCtrl {
 	out.WorkerMaxSlots = make(map[string]int)
 	out.WorkerSlots = make(map[string]int)
 	out.ProbeNonce = make(map[string]uint64)
+	out.WorkerTainted = make(map[string]bool)
 	out.ReadyWorkers = make([]string, 0)
 	out.SuspectWorkers = make([]string, 0)
 	out.ClaimHeld = make(map[string]bool)
@@ -72,6 +74,7 @@ const (
 	ClaimQueued       ClaimOutcome = "queued"
 	ClaimDrainBlocked ClaimOutcome = "drain_blocked"
 	ClaimRejected     ClaimOutcome = "rejected"
+	ClaimNoFit        ClaimOutcome = "no_fit"
 )
 
 // ReleaseOutcome is the generated spec-local outcome enum.
@@ -90,6 +93,15 @@ const (
 	ProbeHealed ProbeOutcome = "healed"
 	ProbeFailed ProbeOutcome = "failed"
 	ProbeStale  ProbeOutcome = "stale"
+)
+
+// UpdateTaintsOutcome is the generated spec-local outcome enum.
+type UpdateTaintsOutcome string
+
+const (
+	TaintsApplied   UpdateTaintsOutcome = "applied"
+	TaintsCleared   UpdateTaintsOutcome = "cleared"
+	TaintsUnchanged UpdateTaintsOutcome = "unchanged"
 )
 
 // SweepOutcome is the generated spec-local outcome enum.
@@ -114,6 +126,7 @@ type RegistryDomainLogic interface {
 	ClaimSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ClaimSlotReq) (RegistryDomain, ClaimOutcome, *regtypes.ClaimSlotResp, error)
 	ReleaseSlot(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReleaseSlotReq) (RegistryDomain, ReleaseOutcome, *regtypes.ReleaseSlotResp, error)
 	AdjudicateProbe(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ReportProbeResultsReq) (RegistryDomain, ProbeOutcome, *regtypes.ReportProbeResultsResp, error)
+	UpdateTaints(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.UpdateTaintsReq) (RegistryDomain, UpdateTaintsOutcome, *regtypes.UpdateTaintsResp, error)
 	Sweep(ctrl RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) (RegistryDomain, SweepOutcome, *LivenessSweepAck, error)
 	QueryProjectProcesses(ctrl RegistryCtrl, dom RegistryDomain, req *regtypes.ListProcessesReq) (*regtypes.ListProcessesResp, error)
 }

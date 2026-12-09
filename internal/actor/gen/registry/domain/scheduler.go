@@ -7,6 +7,7 @@ import (
 	"time"
 
 	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
+	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 )
 
@@ -156,6 +157,12 @@ func rankCandidates(state *State, alg wontonsched.ScoringStrategy, req *regtypes
 		case req.RequireHostSandbox && !proc.AllowHostSandbox:
 			outcome.rejections.HostDisabled++
 			continue
+		case !corespec.ToleratesAll(req.Tolerations, proc.Taints):
+			// The taint funnel sits between the capability firewall and every
+			// resource dimension, so an operator can fence a worker off the pool
+			// without inventing a fake shortage.
+			outcome.rejections.Tainted++
+			continue
 		}
 
 		constraintFailed := requiredArch != "" && !strings.EqualFold(strings.TrimSpace(proc.Arch), requiredArch)
@@ -298,6 +305,11 @@ func hostsClaimOnEmpty(proc regtypes.ProcessRecord, claim *regtypes.PendingClaim
 	if claim.RequireHostSandbox && !proc.AllowHostSandbox {
 		return false
 	}
+	// A reservation only makes sense on a worker the queued claim could actually
+	// run on, so the tolerance relation is re-checked here as well.
+	if !corespec.ToleratesAll(claim.Tolerations, proc.Taints) {
+		return false
+	}
 	if claim.RequiredArch != "" && !strings.EqualFold(strings.TrimSpace(proc.Arch), claim.RequiredArch) {
 		return false
 	}
@@ -389,6 +401,8 @@ func upsertPendingClaim(state *State, req *regtypes.ClaimSlotReq, milliCPU int64
 	claim.Affinities = cloneAffinities(req.Affinities)
 	claim.RequiredArch = strings.TrimSpace(req.RequiredArch)
 	claim.RequireHostSandbox = req.RequireHostSandbox
+	claim.Tolerations = cloneStrings(req.Tolerations)
+	claim.TaskKind = normalizeTaskKind(req.TaskKind)
 	claim.LastAttemptAt = now
 	claim.Attempts++
 	claim.LastRejections = rejections
@@ -614,6 +628,7 @@ func clonePendingQueue(in []regtypes.PendingClaim) []regtypes.PendingClaim {
 		out[i].RequestedDevices = cloneRequestedDevices(claim.RequestedDevices)
 		out[i].Constraints = cloneConstraints(claim.Constraints)
 		out[i].Affinities = cloneAffinities(claim.Affinities)
+		out[i].Tolerations = cloneStrings(claim.Tolerations)
 	}
 	return out
 }

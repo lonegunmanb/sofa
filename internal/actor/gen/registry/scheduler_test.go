@@ -44,32 +44,45 @@ func (c *fakeClock) Advance(d time.Duration) {
 }
 
 type schedulerRig struct {
-	actor *genregistry.ProcessRegistryActor
-	sm    *memoryStateManager
-	clock *fakeClock
-	probe *fakeProber
+	actor  *genregistry.ProcessRegistryActor
+	sm     *memoryStateManager
+	clock  *fakeClock
+	probe  *fakeProber
+	events *recordingEventPublisher
 }
 
 // newSchedulerRig builds an actor with a deterministic clock and an explicit strategy. An empty
 // strategy exercises the documented zero-value fallback.
 func newSchedulerRig(t *testing.T, alg wontonsched.ScoringStrategy) *schedulerRig {
 	t.Helper()
+	return newSchedulerRigWith(t, func(opts *genregistry.Options) { opts.SchedulerAlg = alg })
+}
+
+// newSchedulerRigWith builds the same deterministic rig with extra Options overrides.
+func newSchedulerRigWith(t *testing.T, mutate func(*genregistry.Options)) *schedulerRig {
+	t.Helper()
 	clock := newFakeClock()
 	probe := &fakeProber{}
-	sm := newMemoryStateManager()
-	a := genregistry.NewProcessRegistryActor(genregistry.Options{
+	events := &recordingEventPublisher{}
+	opts := genregistry.Options{
 		Prober:         probe,
 		DeadNotifier:   &fakeDeadNotifier{},
 		Clock:          clock.Now,
 		Now:            clock.Now,
-		SchedulerAlg:   alg,
+		SchedulerAlg:   wontonsched.ScoringSpread,
 		SuspectTimeout: 15 * time.Second,
 		ProbeInterval:  3 * time.Second,
 		DeadThreshold:  3,
-	})
+		EventPublisher: events,
+	}
+	if mutate != nil {
+		mutate(&opts)
+	}
+	sm := newMemoryStateManager()
+	a := genregistry.NewProcessRegistryActor(opts)
 	a.SetID(registry.GlobalActorID)
 	a.SetStateManager(sm)
-	return &schedulerRig{actor: a, sm: sm, clock: clock, probe: probe}
+	return &schedulerRig{actor: a, sm: sm, clock: clock, probe: probe, events: events}
 }
 
 func (r *schedulerRig) register(t *testing.T, req registry.RegisterProcessReq) {
@@ -105,6 +118,25 @@ func (r *schedulerRig) list(t *testing.T) *registry.ListProcessesResp {
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 	return resp
+}
+
+func (r *schedulerRig) updateTaints(t *testing.T, req registry.UpdateTaintsReq) *registry.UpdateTaintsResp {
+	t.Helper()
+	resp, err := r.actor.UpdateTaints(context.Background(), &req)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	return resp
+}
+
+func (r *schedulerRig) process(t *testing.T, processID string) registry.ProcessRecord {
+	t.Helper()
+	for _, proc := range r.list(t).Processes {
+		if proc.ProcessID == processID {
+			return proc
+		}
+	}
+	t.Fatalf("process %q not found", processID)
+	return registry.ProcessRecord{}
 }
 
 func defaultString(value, fallback string) string {
@@ -1385,7 +1417,7 @@ func TestSchedulerFunnelCountsFirstFailureOncePerWorker(t *testing.T) {
 		ActiveDrain:     1,
 	}, probe.Rejections, "each worker must count exactly once, in funnel order")
 	assert.Contains(t, probe.Reason,
-		"unhealthy_or_dead=1 host_disabled=1 constraint=1 cpu_memory=1 device=1 active_drain=1",
+		"unhealthy_or_dead=1 host_disabled=1 tainted=0 constraint=1 cpu_memory=1 device=1 active_drain=1",
 		"the funnel summary must report the ordered counters: %s", probe.Reason)
 }
 
@@ -1724,4 +1756,291 @@ func TestSchedulerLegacyLeasesChargeAccountingFloors(t *testing.T) {
 	assert.True(t, third.Pending)
 	assert.Greater(t, third.Rejections.CPUMemory, 0,
 		"the excess claim must be rejected by the cpu_memory dimension: %+v", third)
+}
+
+// TestSchedulerTaintFunnelAdmissionMatrix pins the seventh placement dimension: a worker whose taint
+// set is not a subset of the claim's tolerations can never host that claim.
+func TestSchedulerTaintFunnelAdmissionMatrix(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		tolerations []string
+		wantGranted bool
+	}{
+		{name: "no tolerations rejects the tainted worker"},
+		{name: "partial tolerations reject the tainted worker", tolerations: []string{"gpu"}},
+		{name: "a single tolerated taint rejects the tainted worker", tolerations: []string{"canary"}},
+		{name: "superset tolerations schedule onto the tainted worker", tolerations: []string{"canary", "gpu", "extra"}, wantGranted: true},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			rig := newSchedulerRig(t, wontonsched.ScoringSpread)
+			rig.register(t, registry.RegisterProcessReq{
+				ProcessID:              "w-tainted",
+				MaxConcurrency:         4,
+				Arch:                   "linux/amd64",
+				AllocatableMilliCPU:    8000,
+				AllocatableMemoryBytes: 16 * testGiB,
+				Taints:                 []string{"gpu", "canary"},
+			})
+
+			resp := rig.claim(t, registry.ClaimSlotReq{
+				LeaseKey:    "run-1/node.a/e1",
+				MilliCPU:    1000,
+				MemoryBytes: testGiB,
+				Tolerations: tc.tolerations,
+			})
+
+			if tc.wantGranted {
+				require.True(t, resp.Granted, "%+v", resp)
+				assert.Equal(t, "w-tainted", resp.ProcessID)
+				assert.Zero(t, resp.Rejections.Tainted, "%+v", resp.Rejections)
+				return
+			}
+			require.False(t, resp.Granted, "%+v", resp)
+			require.True(t, resp.Pending, "%+v", resp)
+			assert.Equal(t, 1, resp.Rejections.Tainted, "%+v", resp.Rejections)
+			assert.Contains(t, resp.Rejections.Summary(), "tainted=1")
+			assert.Contains(t, resp.Reason, "tainted=1")
+			assert.Nil(t, rig.list(t).ActiveDrain,
+				"a claim the tainted worker is not tolerated by must never reserve it")
+		})
+	}
+}
+
+// TestSchedulerTaintFunnelCountsEveryDimension proves the taint test sits between host_disabled and
+// the resource dimensions, so one claim reports the tainted worker AND the saturated clean worker.
+func TestSchedulerTaintFunnelCountsEveryDimension(t *testing.T) {
+	t.Parallel()
+
+	rig := newSchedulerRig(t, wontonsched.ScoringSpread)
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-clean",
+		MaxConcurrency:         1,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    1000,
+		AllocatableMemoryBytes: testGiB,
+	})
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-tainted",
+		MaxConcurrency:         1,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    1000,
+		AllocatableMemoryBytes: testGiB,
+		Taints:                 []string{"gpu", "canary"},
+	})
+
+	first := rig.claim(t, registry.ClaimSlotReq{LeaseKey: "run-1/a/e1", MilliCPU: 1000, MemoryBytes: testGiB})
+	require.True(t, first.Granted, "%+v", first)
+	assert.Equal(t, "w-clean", first.ProcessID, "the only tolerated worker must take the claim")
+
+	queued := rig.claim(t, registry.ClaimSlotReq{LeaseKey: "run-1/b/e1", MilliCPU: 1000, MemoryBytes: testGiB})
+	require.False(t, queued.Granted, "%+v", queued)
+	require.True(t, queued.Pending, "%+v", queued)
+	assert.Equal(t, 1, queued.Rejections.Tainted, "%+v", queued.Rejections)
+	assert.Equal(t, 1, queued.Rejections.CPUMemory, "%+v", queued.Rejections)
+	assert.Contains(t, queued.Rejections.Summary(), "tainted=1")
+}
+
+// TestSchedulerRegisterRefreshPreservesTaints proves a capacity refresh of the same live process_id
+// never clobbers the taint set an operator set through UpdateTaints.
+func TestSchedulerRegisterRefreshPreservesTaints(t *testing.T) {
+	t.Parallel()
+
+	rig := newSchedulerRig(t, wontonsched.ScoringSpread)
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-1",
+		MaxConcurrency:         4,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    8000,
+		AllocatableMemoryBytes: 16 * testGiB,
+		Taints:                 []string{"upgrade", "gpu", "upgrade", "  "},
+	})
+	assert.Equal(t, []string{"gpu", "upgrade"}, rig.process(t, "w-1").Taints,
+		"registration must persist the normalized taint set")
+
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-1",
+		MaxConcurrency:         8,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    16000,
+		AllocatableMemoryBytes: 32 * testGiB,
+	})
+	assert.Equal(t, []string{"gpu", "upgrade"}, rig.process(t, "w-1").Taints,
+		"a same-process capacity refresh must preserve the existing taints")
+	assert.Equal(t, 8, rig.process(t, "w-1").MaxConcurrency)
+
+	rejected := rig.claim(t, registry.ClaimSlotReq{LeaseKey: "run-1/node.a/e1", MilliCPU: 1000, MemoryBytes: testGiB})
+	require.False(t, rejected.Granted, "%+v", rejected)
+	assert.Equal(t, 1, rejected.Rejections.Tainted, "%+v", rejected.Rejections)
+}
+
+// TestSchedulerTaintWithdrawsAndRestoresDrainReservation proves the drain reservation follows the
+// tolerance relation in both directions.
+func TestSchedulerTaintWithdrawsAndRestoresDrainReservation(t *testing.T) {
+	t.Parallel()
+
+	rig := newSchedulerRig(t, wontonsched.ScoringSpread)
+	for _, id := range []string{"w-1", "w-2"} {
+		rig.register(t, registry.RegisterProcessReq{
+			ProcessID:              id,
+			MaxConcurrency:         1,
+			Arch:                   "linux/amd64",
+			AllocatableMilliCPU:    1000,
+			AllocatableMemoryBytes: testGiB,
+		})
+	}
+	for _, key := range []string{"run-1/a/e1", "run-1/b/e1"} {
+		resp := rig.claim(t, registry.ClaimSlotReq{LeaseKey: key, MilliCPU: 1000, MemoryBytes: testGiB})
+		require.True(t, resp.Granted, "%+v", resp)
+	}
+
+	head := rig.claim(t, registry.ClaimSlotReq{LeaseKey: "run-1/head/e1", MilliCPU: 1000, MemoryBytes: testGiB})
+	require.True(t, head.Pending, "%+v", head)
+	snapshot := rig.list(t)
+	require.NotNil(t, snapshot.ActiveDrain)
+	require.Equal(t, "run-1/head/e1", snapshot.ActiveDrain.LeaseKey)
+	reserved := snapshot.ActiveDrain.TargetProcessID
+	other := "w-1"
+	if reserved == "w-1" {
+		other = "w-2"
+	}
+
+	// ① Tainting the reserved target must withdraw/migrate the reservation.
+	tainted := rig.updateTaints(t, registry.UpdateTaintsReq{
+		ProcessID: reserved,
+		Mode:      registry.TaintUpdateModeSet,
+		Taints:    []string{"upgrading"},
+	})
+	assert.True(t, tainted.Tainted)
+	assert.Equal(t, []string{"upgrading"}, tainted.Taints)
+	snapshot = rig.list(t)
+	require.NotNil(t, snapshot.ActiveDrain, "the reservation must migrate to the remaining clean worker")
+	assert.Equal(t, other, snapshot.ActiveDrain.TargetProcessID)
+	assert.Equal(t, "run-1/head/e1", snapshot.ActiveDrain.LeaseKey)
+
+	// ② Tainting every worker leaves no satisfiable target at all.
+	rig.updateTaints(t, registry.UpdateTaintsReq{
+		ProcessID: other,
+		Mode:      registry.TaintUpdateModeSet,
+		Taints:    []string{"upgrading"},
+	})
+	snapshot = rig.list(t)
+	assert.Nil(t, snapshot.ActiveDrain, "no clean worker may keep a reservation")
+	require.Len(t, snapshot.PendingQueue, 1, "the head must stay queued")
+
+	// ③ Untainting a worker must re-establish the reservation in the SAME turn.
+	cleared := rig.updateTaints(t, registry.UpdateTaintsReq{
+		ProcessID: "w-1",
+		Mode:      registry.TaintUpdateModeRemove,
+		Remove:    []string{"upgrading"},
+	})
+	assert.False(t, cleared.Tainted)
+	assert.Empty(t, cleared.Taints)
+	snapshot = rig.list(t)
+	require.NotNil(t, snapshot.ActiveDrain, "untainting must immediately re-reserve for the queued head")
+	assert.Equal(t, "w-1", snapshot.ActiveDrain.TargetProcessID)
+	assert.Equal(t, "run-1/head/e1", snapshot.ActiveDrain.LeaseKey)
+	assert.Equal(t, int64(1000), snapshot.ActiveDrain.MilliCPU)
+}
+
+// TestSchedulerNoQueueProbeNeverQueuesOrPersists pins the poll-trap short-probe contract: a missed
+// NoQueue claim neither queues nor reserves, and changes no persisted state.
+func TestSchedulerNoQueueProbeNeverQueuesOrPersists(t *testing.T) {
+	t.Parallel()
+
+	rig := newSchedulerRig(t, wontonsched.ScoringSpread)
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-1",
+		MaxConcurrency:         1,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    1000,
+		AllocatableMemoryBytes: testGiB,
+	})
+	busy := rig.claim(t, registry.ClaimSlotReq{LeaseKey: "run-1/node.a/e1", MilliCPU: 1000, MemoryBytes: testGiB})
+	require.True(t, busy.Granted, "%+v", busy)
+	rig.list(t)
+	before := rig.sm.SaveCount()
+
+	probe := rig.claim(t, registry.ClaimSlotReq{
+		LeaseKey:    "run-1/node.b/poll",
+		RunID:       "run-1",
+		NodeAddr:    "node.b",
+		MilliCPU:    1000,
+		MemoryBytes: testGiB,
+		TaskKind:    registry.TaskKindTrapPoll,
+		NoQueue:     true,
+	})
+	require.False(t, probe.Granted, "%+v", probe)
+	assert.False(t, probe.Pending, "a NoQueue probe must never report a queue entry: %+v", probe)
+	assert.Zero(t, probe.PendingQueueLen)
+	assert.Equal(t, 1, probe.Rejections.CPUMemory, "%+v", probe.Rejections)
+	assert.Contains(t, probe.Reason, "no_queue")
+
+	snapshot := rig.list(t)
+	assert.Empty(t, snapshot.PendingQueue, "a NoQueue probe must never queue")
+	assert.Nil(t, snapshot.ActiveDrain, "a NoQueue probe must never reserve a worker")
+	assert.Equal(t, before, rig.sm.SaveCount(),
+		"a NoQueue probe that changed nothing must not write the state store")
+
+	queued := rig.claim(t, registry.ClaimSlotReq{LeaseKey: "run-1/node.a/head", MilliCPU: 1000, MemoryBytes: testGiB})
+	require.True(t, queued.Pending, "%+v", queued)
+	assert.Len(t, rig.list(t).PendingQueue, 1)
+	assert.Greater(t, rig.sm.SaveCount(), before, "a real queued claim must still persist")
+}
+
+// TestSchedulerEphemeralSyncOwnerSkipsDeadAcks proves a TaskDispatcher lease releases its slots when
+// the worker dies but never leaves a durable dead-ack behind for an owner without OnWorkerDead.
+func TestSchedulerEphemeralSyncOwnerSkipsDeadAcks(t *testing.T) {
+	t.Parallel()
+
+	rig := newSchedulerRigWith(t, func(opts *genregistry.Options) {
+		opts.DeadThreshold = 1
+	})
+	rig.register(t, registry.RegisterProcessReq{
+		ProcessID:              "w-1",
+		MaxConcurrency:         2,
+		Arch:                   "linux/amd64",
+		AllocatableMilliCPU:    2000,
+		AllocatableMemoryBytes: 2 * testGiB,
+	})
+
+	ephemeral := rig.claim(t, registry.ClaimSlotReq{
+		LeaseKey:       "run-1/node.a/dispatch",
+		OwnerActorType: registry.EphemeralSyncOwnerActorType,
+		OwnerActorID:   "run-1",
+		MilliCPU:       1000,
+		MemoryBytes:    testGiB,
+	})
+	require.True(t, ephemeral.Granted, "%+v", ephemeral)
+	durable := rig.claim(t, registry.ClaimSlotReq{
+		LeaseKey:       "run-1/node.a/e1",
+		OwnerActorType: registry.ActorType,
+		OwnerActorID:   "run-1::node.a",
+		MilliCPU:       1000,
+		MemoryBytes:    testGiB,
+	})
+	require.True(t, durable.Granted, "%+v", durable)
+
+	rig.probe.setErr("w-1", errors.New("connection refused"))
+	rig.clock.Advance(16 * time.Second)
+	rig.actor.ReminderCall(registry.DefaultReminderName, nil, "3s", "3s")
+
+	proc := rig.process(t, "w-1")
+	assert.Equal(t, registry.StatusDead, proc.Status)
+	assert.Zero(t, proc.ActiveSlots, "a DEAD worker must release every slot, including ephemeral ones")
+	assert.Empty(t, rig.list(t).Leases)
+
+	persisted := readPersistedPendingDeadAcks(t, rig.sm)
+	require.Len(t, persisted, 1, "only the durable owner may receive a dead-ack")
+	assert.Equal(t, registry.ActorType, persisted[0].OwnerActorType)
+	assert.Equal(t, durable.LeaseID, persisted[0].Notice.LeaseID)
+
+	assert.Empty(t, rig.events.byKind(registry.WorkerEventDrained),
+		"a DEAD purge must never publish drained")
 }
