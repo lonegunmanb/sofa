@@ -626,3 +626,58 @@ func TestWorkerRunnerNodeContainerTargetRoutesKataThroughNerdctl(t *testing.T) {
 	assert.Empty(t, h.engine.nodeContainers[0].PluginSocketDir,
 		"the node container must not mount a plugin socket directory")
 }
+
+// TestNodeContainerTargetRoleAndPluginPortForRole pins slice 155's role routing: an expert phase must
+// resolve to its own role directory and to its own loopback plugin port, so the expert harnesses can
+// run concurrently with the work/qc roles instead of colliding on port 19500.
+func TestNodeContainerTargetRoleAndPluginPortForRole(t *testing.T) {
+	t.Parallel()
+
+	target := &runner.NodeContainerTarget{
+		ContainerName:        "sofa-node-0123456789ab",
+		HostOS:               "darwin",
+		RuntimeBin:           "podman",
+		HostPluginPort:       49152,
+		ExtraHostPluginPorts: map[int]int{19501: 49161, 19502: 49162},
+	}
+
+	for _, tc := range []struct {
+		phase         string
+		wantRole      string
+		wantContainer int
+		wantHostPort  int
+		wantOK        bool
+	}{
+		{phase: "work", wantRole: "work", wantContainer: 19500, wantHostPort: 49152, wantOK: true},
+		{phase: "work-rework", wantRole: "work", wantContainer: 19500, wantHostPort: 49152, wantOK: true},
+		{phase: "gatekeeper", wantRole: "work", wantContainer: 19500, wantHostPort: 49152, wantOK: true},
+		{phase: "qc", wantRole: "qc", wantContainer: 19500, wantHostPort: 49152, wantOK: true},
+		{phase: "qc-rework", wantRole: "qc", wantContainer: 19500, wantHostPort: 49152, wantOK: true},
+		{phase: "expert1", wantRole: "expert1", wantContainer: 19501, wantHostPort: 49161, wantOK: true},
+		{phase: "expert1-review", wantRole: "expert1", wantContainer: 19501, wantHostPort: 49161, wantOK: true},
+		{phase: "expert2", wantRole: "expert2", wantContainer: 19502, wantHostPort: 49162, wantOK: true},
+	} {
+		tc := tc
+		t.Run(tc.phase, func(t *testing.T) {
+			t.Parallel()
+
+			role := target.Role(tc.phase)
+			assert.Equal(t, tc.wantRole, role)
+			containerPort, hostPort, ok := target.PluginPortForRole(role)
+			assert.Equal(t, tc.wantContainer, containerPort)
+			assert.Equal(t, tc.wantHostPort, hostPort)
+			assert.Equal(t, tc.wantOK, ok)
+		})
+	}
+
+	// A missing publication (linux unix-socket mode or an undiscovered expert port) is never "ok".
+	unixTarget := &runner.NodeContainerTarget{HostOS: "linux"}
+	containerPort, hostPort, ok := unixTarget.PluginPortForRole(sandboxruntime.NodeWorkRole)
+	assert.Equal(t, sandboxruntime.ContainerPluginPort, containerPort)
+	assert.Zero(t, hostPort)
+	assert.False(t, ok)
+	_, _, ok = unixTarget.PluginPortForRole(sandboxruntime.NodeExpert1Role)
+	assert.False(t, ok)
+	_, _, ok = unixTarget.PluginPortForRole("unknown-role")
+	assert.False(t, ok)
+}

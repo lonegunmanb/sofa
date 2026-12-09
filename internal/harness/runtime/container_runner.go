@@ -95,7 +95,7 @@ func newContainerRunner(
 	if cmd != nil {
 		srcEnv = cmd.Env
 	}
-	handshakeEnv := buildContainerHandshakeEnv(srcEnv, useTCP)
+	handshakeEnv := buildContainerHandshakeEnv(srcEnv, useTCP, sandboxruntime.ContainerPluginPort)
 	layout.HandshakeEnv = handshakeEnv
 
 	if !useTCP {
@@ -126,8 +126,9 @@ func newContainerRunner(
 
 // buildContainerHandshakeEnv rewrites the go-plugin handshake variables for the container: unix
 // socket mode pins the mounted plugin directory, TCP mode strips the socket variables and pins the
-// single published container port. useTCP is true for non-Linux hosts and isolated kernels.
-func buildContainerHandshakeEnv(cmdEnv []string, useTCP bool) []string {
+// published container port. useTCP is true for non-Linux hosts and isolated kernels; containerPort
+// is the loopback listener of the role (19500 for work/qc, 19501/19502 for duo_review experts).
+func buildContainerHandshakeEnv(cmdEnv []string, useTCP bool, containerPort int) []string {
 	var out []string
 	for _, entry := range cmdEnv {
 		key, _, ok := strings.Cut(entry, "=")
@@ -153,7 +154,7 @@ func buildContainerHandshakeEnv(cmdEnv []string, useTCP bool) []string {
 	}
 
 	if useTCP {
-		portStr := strconv.Itoa(sandboxruntime.ContainerPluginPort)
+		portStr := strconv.Itoa(containerPort)
 		out = append(out,
 			"PLUGIN_MIN_PORT="+portStr,
 			"PLUGIN_MAX_PORT="+portStr,

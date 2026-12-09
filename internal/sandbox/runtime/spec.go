@@ -34,9 +34,17 @@ const (
 	// ContainerPluginDir is the shared go-plugin socket directory mounted into node containers
 	// on Linux hosts so every Work/QC round can create a fresh socket without a restart.
 	ContainerPluginDir = "/.sofa/plugin"
-	// NodeWorkRole and NodeQCRole are the role directory names of the shared node container.
-	NodeWorkRole = "work"
-	NodeQCRole   = "qc"
+	// ContainerExpert1PluginPort and ContainerExpert2PluginPort are the extra loopback ports the
+	// expert1 and expert2 harnesses listen on inside a shared node container, so both experts can
+	// run concurrently with the work/qc roles instead of colliding on ContainerPluginPort.
+	ContainerExpert1PluginPort = 19501
+	ContainerExpert2PluginPort = 19502
+	// NodeWorkRole, NodeQCRole, NodeExpert1Role and NodeExpert2Role are the role directory names of
+	// the shared node container. The two expert roles exist only for duo_review arbitration.
+	NodeWorkRole    = "work"
+	NodeQCRole      = "qc"
+	NodeExpert1Role = "expert1"
+	NodeExpert2Role = "expert2"
 	// ContainerHarnessDir, ContainerSkillsDir, ContainerToolsDir and ContainerSessionStoreDir are
 	// the in-container roots of the per-role trees mounted into a shared node container.
 	ContainerHarnessDir      = "/.sofa/harness"
@@ -47,9 +55,14 @@ const (
 	// It is mounted writable but never part of the workspace, so a tool can hand a structured
 	// result back without it ever entering a commit or a QC diff.
 	ContainerToolIPCDir = "/.sofa/tool-ipc"
-	// NodeWorkToolIPCDir and NodeQCToolIPCDir are the per-role channels of a shared node container.
-	NodeWorkToolIPCDir = ContainerToolIPCDir + "/" + NodeWorkRole
-	NodeQCToolIPCDir   = ContainerToolIPCDir + "/" + NodeQCRole
+	// NodeWorkToolIPCDir, NodeQCToolIPCDir, NodeExpert1ToolIPCDir and NodeExpert2ToolIPCDir are the
+	// per-role channels of a shared node container. They are never role-shared.
+	NodeWorkToolIPCDir    = ContainerToolIPCDir + "/" + NodeWorkRole
+	NodeQCToolIPCDir      = ContainerToolIPCDir + "/" + NodeQCRole
+	NodeExpert1ToolIPCDir = ContainerToolIPCDir + "/" + NodeExpert1Role
+	NodeExpert2ToolIPCDir = ContainerToolIPCDir + "/" + NodeExpert2Role
+	// GatekeeperResultOutputLimit bounds the trailing output captured for a passed gatekeeper.
+	GatekeeperResultOutputLimit = 8 << 10
 )
 
 // NodeContainerBlockingScript is the long-lived PID 1 of a node container: it traps
@@ -85,6 +98,9 @@ type SessionMountLayout struct {
 	ContainerName     string
 	Detached          bool
 	PublishPluginPort bool
+	// ExtraPluginPorts are additional container ports published to a random loopback host port
+	// when PublishPluginPort is true (the expert1/expert2 harnesses of duo_review arbitration).
+	ExtraPluginPorts  []int
 	ForAgentSession   bool
 	Entrypoint        string
 	WorkingDir        string
@@ -148,6 +164,21 @@ type NodeContainerSpec struct {
 	Entrypoint           string
 	NestingStorageVolume string
 	AllocatedDevices     []sandboxspec.AllocatedDevice
+	// The Expert1*/Expert2* fields describe the optional duo_review arbitration roles. Every field
+	// is optional: when all of them are empty the container argv is unchanged.
+	Expert1HarnessDir      string
+	Expert1SkillsDir       string
+	Expert1ToolsDir        string
+	Expert1SessionStoreDir string
+	Expert1ToolIPCDir      string
+	Expert2HarnessDir      string
+	Expert2SkillsDir       string
+	Expert2ToolsDir        string
+	Expert2SessionStoreDir string
+	Expert2ToolIPCDir      string
+	// ExtraPluginPorts are the extra loopback ports published for the expert roles. They are only
+	// forwarded when the container publishes the plugin port at all.
+	ExtraPluginPorts []int
 }
 
 // NodeContainerHandle exposes the started node container plus the optional nesting sidecar.
@@ -155,6 +186,9 @@ type NodeContainerHandle struct {
 	ContainerName        string
 	HostPluginPort       int
 	SidecarContainerName string
+	// ExtraHostPluginPorts maps each extra container plugin port to the random host port the
+	// runtime published for it. It is empty when no extra port was requested.
+	ExtraHostPluginPorts map[int]int
 }
 
 // ExecResult captures the stdout, stderr, and exit code of a container exec invocation.
@@ -180,6 +214,17 @@ type GatekeeperRunSpec struct {
 	// AllocatedDevices drives both the container CDI flags and the host CUDA_VISIBLE_DEVICES
 	// overlay, so a gatekeeper can never see a card the worker was not leased.
 	AllocatedDevices []sandboxspec.AllocatedDevice
+	// Results, when non-nil, receives one entry per gatekeeper that passed, carrying its trailing
+	// output. It is a pointer so the frozen RunGatekeepers signature stays unchanged.
+	Results *[]GatekeeperRunResult
+}
+
+// GatekeeperRunResult captures the trailing output of one passed gatekeeper so a review round can
+// report what the gate actually printed without re-running it.
+type GatekeeperRunResult struct {
+	Name       string
+	ExitCode   int
+	OutputTail string
 }
 
 // GatekeeperFailure captures deterministic evidence when a gatekeeper command fails, times out,
@@ -540,6 +585,9 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 	// itself; only the shared-netns sidecar path owns that publication.
 	if layout.PublishPluginPort && (sidecarName == "" || iso != nil) {
 		args = append(args, "-p", pluginPortPublishFlag())
+		for _, extraPort := range layout.ExtraPluginPorts {
+			args = append(args, "-p", extraPluginPortPublishFlag(extraPort))
+		}
 	}
 	if ep := strings.TrimSpace(layout.Entrypoint); ep != "" {
 		args = append(args, "--entrypoint", ep)
@@ -852,4 +900,70 @@ func cleanBundleCommandArg(raw string) (string, bool) {
 // listener always binds the published loopback port and enforces mandatory per-session RSA-4096 mTLS.
 func pluginPortPublishFlag() string {
 	return fmt.Sprintf("127.0.0.1::%d", ContainerPluginPort)
+}
+
+// extraPluginPortPublishFlag returns the `-p` argument that publishes one extra container plugin
+// port to a random loopback host port. The expert roles always bind loopback: their listeners are
+// per-session mTLS endpoints that must never be reachable from another host.
+func extraPluginPortPublishFlag(port int) string {
+	return fmt.Sprintf("127.0.0.1::%d", port)
+}
+
+// normalizeExtraPluginPorts validates and copies the requested extra plugin ports. A port must be a
+// real TCP port and must not collide with the frozen container plugin port.
+func normalizeExtraPluginPorts(ports []int) ([]int, error) {
+	if len(ports) == 0 {
+		return nil, nil
+	}
+	out := make([]int, 0, len(ports))
+	seen := make(map[int]struct{}, len(ports))
+	for _, port := range ports {
+		if port <= 0 || port > 65535 {
+			return nil, fmt.Errorf("extra plugin port %d must be a valid TCP port", port)
+		}
+		if port == ContainerPluginPort {
+			return nil, fmt.Errorf("extra plugin port %d collides with the container plugin port", port)
+		}
+		if _, dup := seen[port]; dup {
+			return nil, fmt.Errorf("extra plugin port %d is requested more than once", port)
+		}
+		seen[port] = struct{}{}
+		out = append(out, port)
+	}
+	return out, nil
+}
+
+// parseHostPort extracts the host port of one published `runtime port` mapping.
+func parseHostPort(raw string) (int, error) {
+	_, port, err := NormalizePublishedLoopbackAddr(raw)
+	return port, err
+}
+
+// gatekeeperOutputTail joins the stdout and stderr of a passed gatekeeper and keeps only its last
+// GatekeeperResultOutputLimit bytes, so a chatty command cannot inflate a run checkpoint.
+func gatekeeperOutputTail(stdout, stderr string) string {
+	combined := stdout
+	if stderr != "" {
+		if combined != "" && !strings.HasSuffix(combined, "\n") {
+			combined += "\n"
+		}
+		combined += stderr
+	}
+	if len(combined) <= GatekeeperResultOutputLimit {
+		return combined
+	}
+	return combined[len(combined)-GatekeeperResultOutputLimit:]
+}
+
+// appendGatekeeperResult records the trailing output of one passed gatekeeper. A nil Results slice
+// keeps RunGatekeepers a pure pass/fail check.
+func appendGatekeeperResult(spec GatekeeperRunSpec, name string, exitCode int, stdout, stderr string) {
+	if spec.Results == nil {
+		return
+	}
+	*spec.Results = append(*spec.Results, GatekeeperRunResult{
+		Name:       name,
+		ExitCode:   exitCode,
+		OutputTail: gatekeeperOutputTail(stdout, stderr),
+	})
 }

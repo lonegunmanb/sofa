@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import type {
+  ArbitratorOpinion,
   DecisionAnswer,
   DecisionCard,
   DecisionQuestion,
@@ -74,13 +75,52 @@ const isTrap = computed(
   () => props.card.kind === 'trap_human' || props.card.kind === 'trap_pr_closed'
 )
 const isPRClosed = computed(() => props.card.kind === 'trap_pr_closed')
+const isArbitration = computed(() => props.card.kind === 'arbitration')
+const arbitration = computed(() => props.card.arbitration)
+
+// The context is optional on the persisted card, so the panel degrades instead of crashing when
+// an older card payload reaches the dashboard without it.
+const arbitrationExperts = computed<
+  Array<{ role: 'expert1' | 'expert2'; opinion: ArbitratorOpinion }>
+>(() => {
+  const ctx = arbitration.value
+  if (!ctx) return []
+  const entries: Array<{ role: 'expert1' | 'expert2'; opinion?: ArbitratorOpinion }> = [
+    { role: 'expert1', opinion: ctx.expert1 },
+    { role: 'expert2', opinion: ctx.expert2 }
+  ]
+  return entries.filter(
+    (entry): entry is { role: 'expert1' | 'expert2'; opinion: ArbitratorOpinion } =>
+      Boolean(entry.opinion)
+  )
+})
+
+const arbitrationStatusLabel = computed(() => {
+  if (arbitration.value?.is_override_confirm) {
+    return '2:1 override — QC overruled, human confirmation required'
+  }
+  if (arbitration.value?.split_reason === 'criteria_mismatch') {
+    return 'Expert split — failed-criteria mismatch'
+  }
+  return 'Expert split — verdict conflict'
+})
+
+const clarifyExpanded = ref(false)
+const arbitrationClarification = ref('')
+const arbitrationClarifyMissing = computed(() => !arbitrationClarification.value.trim())
 const feedbackRequired = computed(() => Boolean(selectedTrapOption.value?.require_feedback))
 const feedbackMissing = computed(() => feedbackRequired.value && !answerText.value.trim())
 
 // Trap routing depends on declared `trap_options[].id`, so the custom sentinel is strictly
 // limited to non-trap cards that actually declared options.
-const showCustomOption = computed(() => !isTrap.value && trapOptions.value.length > 0)
-const useCustomAnswer = computed(() => !isTrap.value && customSelected.value)
+const showCustomOption = computed(
+  () => !isTrap.value && !isArbitration.value && trapOptions.value.length > 0
+)
+// Arbitration rulings are a fixed, backend-validated option set: free text is only ever accepted
+// as the mandatory `clarify_and_rework` clarification, never as a routable custom option.
+const useCustomAnswer = computed(
+  () => !isTrap.value && !isArbitration.value && customSelected.value
+)
 const customAnswerMissing = computed(
   () => useCustomAnswer.value && !answerText.value.trim()
 )
@@ -491,6 +531,29 @@ function submitForm() {
   submitChoice()
 }
 
+function submitArbitration(
+  option: 'approve_e2' | 'adopt_expert1' | 'adopt_expert2'
+) {
+  if (props.submitting) return
+  emit('respond', props.card.card_id, {
+    run_id: props.card.run_id,
+    node_addr: props.card.node_addr,
+    selected_option: option,
+    answer_text: ''
+  })
+}
+
+function submitArbitrationClarification() {
+  const text = arbitrationClarification.value.trim()
+  if (props.submitting || !text) return
+  emit('respond', props.card.card_id, {
+    run_id: props.card.run_id,
+    node_addr: props.card.node_addr,
+    selected_option: 'clarify_and_rework',
+    answer_text: text
+  })
+}
+
 function submitChoice(optionId?: string) {
   if (props.submitting) return
   const selected = optionId ?? selectedOption.value
@@ -775,6 +838,171 @@ function submitChoice(optionId?: string) {
             @click="submitChoice(opt.id)"
           >
             {{ opt.label }}
+          </button>
+        </div>
+      </div>
+
+      <div v-else-if="isArbitration" class="arbitration-form" :data-testid="`arbitration-card-${card.card_id}`">
+        <div class="row arbitration-header">
+          <span class="badge arbitration-status" :data-testid="`arbitration-status-${card.card_id}`">
+            {{ arbitrationStatusLabel }}
+          </span>
+          <span v-if="arbitration" class="badge mono">round {{ arbitration.trigger_round }}</span>
+        </div>
+
+        <p
+          v-if="arbitration?.route_reason"
+          class="muted arbitration-reason"
+          :data-testid="`arbitration-route-reason-${card.card_id}`"
+        >
+          {{ arbitration.route_reason }}
+        </p>
+
+        <section class="arbitration-qc">
+          <div class="row">
+            <span class="badge">QC rejected e2</span>
+            <span v-if="arbitration?.failed_criteria?.length" class="muted">unmet criteria</span>
+          </div>
+          <p class="muted" :data-testid="`arbitration-qc-summary-${card.card_id}`">
+            {{ arbitration?.qc_summary }}
+          </p>
+          <div
+            v-if="arbitration?.failed_criteria?.length"
+            class="row criteria-row"
+            :data-testid="`arbitration-qc-criteria-${card.card_id}`"
+          >
+            <span
+              v-for="criterion in arbitration.failed_criteria"
+              :key="criterion"
+              class="badge mono"
+            >
+              {{ criterion }}
+            </span>
+          </div>
+        </section>
+
+        <div class="arbitration-experts">
+          <article
+            v-for="entry in arbitrationExperts"
+            :key="entry.role"
+            class="arbitration-expert"
+            :data-testid="`arbitration-expert-${card.card_id}-${entry.role}`"
+          >
+            <div class="row">
+              <span class="badge mono">{{ entry.role }}</span>
+              <span
+                class="badge"
+                :class="entry.opinion.verdict === 'overrule_qc' ? 'verdict-overrule' : 'verdict-uphold'"
+                :data-testid="`arbitration-verdict-${card.card_id}-${entry.role}`"
+              >
+                {{ entry.opinion.verdict }}
+              </span>
+            </div>
+
+            <div v-if="entry.opinion.failed_criteria?.length" class="row criteria-row">
+              <span
+                v-for="criterion in entry.opinion.failed_criteria"
+                :key="criterion"
+                class="badge mono"
+              >
+                {{ criterion }}
+              </span>
+            </div>
+
+            <ul
+              v-if="entry.opinion.evidence?.length"
+              class="arbitration-evidence"
+              :data-testid="`arbitration-evidence-${card.card_id}-${entry.role}`"
+            >
+              <li
+                v-for="(evidence, index) in entry.opinion.evidence"
+                :key="`${evidence.file}:${evidence.line}:${index}`"
+                class="mono"
+              >
+                {{ evidence.file }}:{{ evidence.line
+                }}<span v-if="evidence.quote" class="muted"> — {{ evidence.quote }}</span>
+              </li>
+            </ul>
+
+            <p v-if="entry.opinion.root_cause" class="arbitration-line">
+              <span class="muted">root cause</span>
+              <span>{{ entry.opinion.root_cause }}</span>
+            </p>
+            <p
+              v-if="entry.opinion.remediation_plan"
+              class="arbitration-line"
+              :data-testid="`arbitration-plan-${card.card_id}-${entry.role}`"
+            >
+              <span class="muted">plan</span>
+              <span>{{ entry.opinion.remediation_plan }}</span>
+            </p>
+            <p class="arbitration-line arbitration-summary">
+              <span class="muted">summary</span>
+              <span>{{ entry.opinion.summary }}</span>
+            </p>
+          </article>
+        </div>
+
+        <div class="row arbitration-actions">
+          <button
+            type="button"
+            class="primary"
+            :data-testid="`arbitration-action-${card.card_id}-approve_e2`"
+            :disabled="submitting"
+            @click="submitArbitration('approve_e2')"
+          >
+            Approve e2 as-is (skip work + QC)
+          </button>
+          <template v-if="!arbitration?.is_override_confirm">
+            <button
+              type="button"
+              :data-testid="`arbitration-action-${card.card_id}-adopt_expert1`"
+              :disabled="submitting"
+              @click="submitArbitration('adopt_expert1')"
+            >
+              Adopt expert1 plan (run e3)
+            </button>
+            <button
+              type="button"
+              :data-testid="`arbitration-action-${card.card_id}-adopt_expert2`"
+              :disabled="submitting"
+              @click="submitArbitration('adopt_expert2')"
+            >
+              Adopt expert2 plan (run e3)
+            </button>
+          </template>
+          <button
+            type="button"
+            :data-testid="`arbitration-action-${card.card_id}-clarify_and_rework`"
+            :disabled="submitting"
+            @click="clarifyExpanded = !clarifyExpanded"
+          >
+            Add clarification and rework (run e3)
+          </button>
+        </div>
+
+        <div v-if="clarifyExpanded" class="arbitration-clarify">
+          <textarea
+            v-model="arbitrationClarification"
+            rows="3"
+            :data-testid="`arbitration-answer-${card.card_id}`"
+            placeholder="Required: the exact plan the e3 rework and the fresh QC must follow..."
+          />
+          <p
+            v-if="arbitrationClarifyMissing"
+            class="hint"
+            :data-testid="`arbitration-answer-required-${card.card_id}`"
+          >
+            Enter a clarification before submitting.
+          </p>
+          <button
+            type="button"
+            class="primary"
+            :data-testid="`arbitration-submit-clarify-${card.card_id}`"
+            :disabled="submitting || arbitrationClarifyMissing"
+            @click="submitArbitrationClarification"
+          >
+            Submit clarification and rework
           </button>
         </div>
       </div>
@@ -1151,6 +1379,115 @@ function submitChoice(optionId?: string) {
   display: flex;
   flex-direction: column;
   gap: 0.55rem;
+}
+
+.arbitration-form {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.arbitration-header {
+  flex-wrap: wrap;
+}
+
+.arbitration-status {
+  background: #7c2d12;
+  border: 1px solid #ea580c;
+  color: #fed7aa;
+}
+
+.arbitration-reason {
+  margin: 0;
+}
+
+.arbitration-qc {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  border: 1px solid #7f1d1d;
+  border-radius: 8px;
+  padding: 0.65rem 0.8rem;
+  background: rgba(127, 29, 29, 0.18);
+}
+
+.arbitration-qc p {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.criteria-row {
+  flex-wrap: wrap;
+  gap: 0.35rem;
+}
+
+.arbitration-experts {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 0.7rem;
+}
+
+.arbitration-expert {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  border: 1px solid #334155;
+  border-radius: 8px;
+  padding: 0.65rem 0.8rem;
+  background: rgba(15, 23, 42, 0.55);
+  min-width: 0;
+}
+
+.verdict-overrule {
+  background: #14532d;
+  border: 1px solid #16a34a;
+  color: #bbf7d0;
+}
+
+.verdict-uphold {
+  background: #7f1d1d;
+  border: 1px solid #dc2626;
+  color: #fecaca;
+}
+
+.arbitration-evidence {
+  margin: 0;
+  padding-left: 1.1rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+}
+
+.arbitration-line {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.1rem;
+  overflow-wrap: anywhere;
+}
+
+.arbitration-summary {
+  border-top: 1px dashed #334155;
+  padding-top: 0.35rem;
+}
+
+.arbitration-actions {
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.arbitration-clarify {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  border: 1px solid #1e40af;
+  border-radius: 8px;
+  padding: 0.65rem 0.8rem;
+  background: rgba(30, 64, 175, 0.12);
+}
+
+.arbitration-clarify button {
+  align-self: flex-start;
 }
 
 .options-list {

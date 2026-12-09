@@ -1,0 +1,773 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+
+	"golang.org/x/sync/errgroup"
+
+	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
+	"github.com/lonegunmanb/sofa/internal/artifact"
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
+	"github.com/lonegunmanb/sofa/internal/git"
+	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
+	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
+	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
+	"github.com/lonegunmanb/sofa/internal/plan"
+	"github.com/lonegunmanb/sofa/internal/provider"
+	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/internal/session"
+	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
+	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
+	"github.com/zclconf/go-cty/cty"
+)
+
+// arbitrationDiffLimitBytes is the frozen hard cap of the final BaseSHA..HEAD diff fed to the fresh
+// QC session. The prompt formatter reports the truncation and points the auditor at git for the full
+// diff, so the model never receives an unbounded transcript.
+const arbitrationDiffLimitBytes = 64 * 1024
+
+// expertRolePaths is the role-scoped directory layout shared by the node container mounts, the host
+// session launcher and the expert sessions themselves.
+type expertRolePaths struct {
+	StoreDir   string
+	ToolsDir   string
+	SkillsDir  string
+	ToolIPCDir string
+}
+
+func expertRolePathsFor(execRoot, role string) expertRolePaths {
+	return expertRolePaths{
+		StoreDir:   filepath.Join(execRoot, role+"-session-store"),
+		ToolsDir:   filepath.Join(execRoot, "tools", role),
+		SkillsDir:  filepath.Join(execRoot, "skills", role),
+		ToolIPCDir: filepath.Join(execRoot, "tool-ipc", role),
+	}
+}
+
+// duoReviewConfig returns the configured duo_review snapshot, or nil for a node without an
+// arbitrator. It never synthesizes defaults: the plan-time decoder owns them.
+func duoReviewConfig(qc *workerspec.QCConfig) *arbitratorspec.DuoReviewConfig {
+	if qc == nil || qc.ArbitratorConfig == nil {
+		return nil
+	}
+	return qc.ArbitratorConfig.DuoReview
+}
+
+// duoReviewArbitrationParams is the complete, caller-assembled input of one concurrent expert
+// consultation. The helper never reads mutable Run state directly, so it stays independently
+// testable and cannot accidentally trigger twice.
+type duoReviewArbitrationParams struct {
+	Req               NodeExecutionRequest
+	Round             int
+	Criteria          map[string]string
+	Ledger            *session.QCLedger
+	QCSummary         string
+	ResultJSON        json.RawMessage
+	GatekeeperResults []sandboxruntime.GatekeeperRunResult
+	QCSandbox         sandboxspec.SandboxConfig
+	Platform          harnessinstaller.Platform
+	HostOS            string
+	LookupEnv         func(string) (string, bool)
+	HasWorkProvider   bool
+	WorkProvider      provider.Config
+	ExecRoot          string
+	BaseSHA           string
+	WorkspaceDir      string
+	ArtifactsDir      string
+	ImportsDir        string
+	NodeContainer     *NodeContainerTarget
+}
+
+// duoReviewArbitrationResult bundles the deterministic route with the durable payload.
+type duoReviewArbitrationResult struct {
+	Outcome  session.DuoReviewOutcome
+	Payload  *ArbitrationDecisionPayload
+	Expert1  session.ArbitratorOpinion
+	Expert2  session.ArbitratorOpinion
+	BaseSHA  string
+	HeadSHA  string
+	Diff     string
+	DiffTrim bool
+}
+
+type resolvedDuoReviewExpert struct {
+	Role            string
+	Config          arbitratorspec.ExpertConfig
+	Harness         harnessspec.HarnessConfig
+	Provider        provider.Config
+	HasProvider     bool
+	Model           string
+	Profile         string
+	ReasoningEffort string
+	Permission      string
+	Retry           provider.RetryPolicy
+	Bindings        []toolruntime.ToolBinding
+	GoTools         []plan.ToolSpec
+	Skills          preparedSessionSkills
+	Paths           expertRolePaths
+}
+
+// runDuoReviewArbitration runs both read-only experts concurrently. Guard capture, process reaping
+// and tamper verification all live OUTSIDE errgroup.Wait: a finishing expert must never reap the
+// sibling's processes, and two goroutines must never race on the same .git/index.
+func (r *WorkerRunner) runDuoReviewArbitration(ctx context.Context, p duoReviewArbitrationParams) (*duoReviewArbitrationResult, error) {
+	duo := duoReviewConfig(p.Req.Worker.QC)
+	if duo == nil {
+		return nil, errors.New("worker runner: duo_review arbitration is not configured")
+	}
+	if p.Ledger == nil {
+		return nil, errors.New("worker runner: duo_review arbitration requires a QC ledger")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	expert1, err := r.resolveDuoReviewExpert(p, sandboxruntime.NodeExpert1Role, duo.Expert1)
+	if err != nil {
+		return nil, err
+	}
+	expert2, err := r.resolveDuoReviewExpert(p, sandboxruntime.NodeExpert2Role, duo.Expert2)
+	if err != nil {
+		return nil, err
+	}
+
+	hostQC := map[string]*hostQCWorkspace{}
+	var containerQC *containerQCWorkspace
+	if sandboxspec.HostRuntime == p.QCSandbox.Runtime {
+		for _, resolved := range []resolvedDuoReviewExpert{expert1, expert2} {
+			clone, cloneErr := r.prepareHostQCWorkspace(ctx, p.ExecRoot, resolved.Role, p.WorkspaceDir, hostQCStateDirs{
+				ArtifactsDir: p.ArtifactsDir,
+				ImportsDir:   p.ImportsDir,
+			}, p.Round)
+			if cloneErr != nil {
+				return nil, fmt.Errorf("worker runner: prepare %s read-only workspace: %w", resolved.Role, cloneErr)
+			}
+			hostQC[resolved.Role] = clone
+		}
+	} else {
+		containerQC, err = captureContainerQCGuard(p.NodeContainer, p.WorkspaceDir, hostQCStateDirs{
+			ArtifactsDir: p.ArtifactsDir,
+			ImportsDir:   p.ImportsDir,
+		}, p.Round, qcWorkspaceRestorerFor(r.deps.GitAdapter))
+		if err != nil {
+			return nil, err
+		}
+		if strictErr := containerQC.captureStrictWorkspace(); strictErr != nil {
+			return nil, strictErr
+		}
+	}
+
+	gatekeeperSummary := formatGatekeeperPassSummary(p.GatekeeperResults)
+	issues := p.Ledger.OpenIssuesSnapshot()
+
+	group, groupCtx := errgroup.WithContext(ctx)
+	// Indexed slots keep the concurrent writes race-free without a mutex: each goroutine owns
+	// exactly one index and the slice is read only after Wait returns.
+	opinions := make([]session.ArbitratorOpinion, 2)
+	for i, resolved := range []resolvedDuoReviewExpert{expert1, expert2} {
+		i, resolved := i, resolved
+		group.Go(func() error {
+			var workDir string
+			if clone := hostQC[resolved.Role]; clone != nil {
+				workDir = clone.WorkspaceDir
+			}
+			opinion, runErr := r.runDuoReviewExpert(groupCtx, p, resolved, workDir, gatekeeperSummary, issues)
+			if runErr != nil {
+				return fmt.Errorf("%s: %w", resolved.Role, runErr)
+			}
+			opinions[i] = opinion
+			return nil
+		})
+	}
+	waitErr := group.Wait()
+
+	// Exactly once, after both experts are done: reap orphans and verify the shared workspace.
+	if p.NodeContainer != nil {
+		r.reapNodeContainerProcesses(p.Req)
+	}
+	if tamperErr := containerQC.verifyStrict(); tamperErr != nil {
+		return nil, fmt.Errorf("worker runner: duo_review expert isolation violation: %w", tamperErr)
+	}
+	for role, clone := range hostQC {
+		if tamperErr := clone.verifyIsolation(); tamperErr != nil {
+			return nil, fmt.Errorf("worker runner: %s isolation violation: %w", role, tamperErr)
+		}
+	}
+	if waitErr != nil {
+		return nil, waitErr
+	}
+
+	outcome, err := session.EvaluateDuoReview(session.DuoReviewInput{
+		GatekeepersPassed:             true,
+		RequireHumanConfirmOnOverride: duo.RequireHumanConfirmOnOverride,
+		Expert1:                       opinions[0],
+		Expert2:                       opinions[1],
+	})
+	if err != nil {
+		return nil, fmt.Errorf("worker runner: evaluate duo_review: %w", err)
+	}
+	payload := &ArbitrationDecisionPayload{
+		TriggerRound:      p.Round,
+		RouteReason:       outcome.Reason,
+		SplitReason:       outcome.SplitReason,
+		IsOverrideConfirm: outcome.Action == session.ArbitrationActionConfirmOverrideHuman,
+		FailedCriteria:    unionFailedCriteria(opinions[0], opinions[1]),
+		QCSummary:         p.QCSummary,
+		ResultJSON:        append(json.RawMessage(nil), p.ResultJSON...),
+	}
+	for i, role := range []string{sandboxruntime.NodeExpert1Role, sandboxruntime.NodeExpert2Role} {
+		op := opinions[i]
+		op.ExpertRole = role
+		if i == 0 {
+			payload.Expert1 = &op
+		} else {
+			payload.Expert2 = &op
+		}
+	}
+	result := &duoReviewArbitrationResult{
+		Outcome: outcome,
+		Payload: payload,
+		Expert1: opinions[0],
+		Expert2: opinions[1],
+	}
+	// The BaseSHA..HEAD diff is captured once, now, while the arbitrated workspace is still the
+	// final rework snapshot. The fresh QC prompt later consumes this snapshot instead of racing a
+	// second Git process after the pause/route decision.
+	if strings.TrimSpace(p.BaseSHA) != "" {
+		diff, headSHA, trimmed, diffErr := r.captureWorkspaceDiff(ctx, p.WorkspaceDir, p.BaseSHA, arbitrationDiffLimitBytes)
+		if diffErr != nil {
+			return nil, fmt.Errorf("worker runner: capture duo_review workspace diff: %w", diffErr)
+		}
+		result.BaseSHA = p.BaseSHA
+		result.HeadSHA = headSHA
+		result.Diff = diff
+		result.DiffTrim = trimmed
+	}
+	return result, nil
+}
+
+// runDuoReviewExpert opens one role-scoped read-only session and drives it to an accepted opinion.
+func (r *WorkerRunner) runDuoReviewExpert(ctx context.Context, p duoReviewArbitrationParams, expert resolvedDuoReviewExpert, hostWorkspaceDir, gatekeeperSummary string, issues []session.QCIssue) (session.ArbitratorOpinion, error) {
+	isHost := sandboxspec.HostRuntime == p.QCSandbox.Runtime
+	workspaceDir := hostWorkspaceDir
+	if workspaceDir == "" {
+		workspaceDir = p.WorkspaceDir
+	}
+	containerSkillsRoot := ""
+	if !isHost {
+		containerSkillsRoot = dirJoin(sandboxruntime.ContainerSkillsDir, expert.Role)
+	}
+	skills, err := prepareSessionSkills(sessionSkillsInput{
+		SkillDirectories:    expert.Config.SkillDirectories,
+		Skills:              expert.Config.Skills,
+		DisabledSkills:      expert.Config.DisabledSkills,
+		BundleDir:           p.Req.BundleDir,
+		WorkspaceDir:        workspaceDir,
+		ImportsDir:          p.ImportsDir,
+		SandboxMounts:       p.QCSandbox.Mounts,
+		StageRootDir:        expert.Paths.SkillsDir,
+		ContainerSkillsRoot: containerSkillsRoot,
+		HostMode:            isHost,
+	})
+	if err != nil {
+		return session.ArbitratorOpinion{}, err
+	}
+	expert.Skills = skills
+
+	var matProvider *harnessruntime.ProviderConfig
+	if expert.HasProvider {
+		mat, matErr := harnessruntime.MaterializeProviderConfig(expert.Provider, expert.Model, effectiveModelID(expert.Model, expert.Profile), p.LookupEnv)
+		if matErr != nil {
+			return session.ArbitratorOpinion{}, matErr
+		}
+		matProvider = &mat
+	}
+	matHarnessEnv, err := harnessruntime.MaterializeHarnessEnv(expert.Harness.EnvRefs, p.LookupEnv)
+	if err != nil {
+		return session.ArbitratorOpinion{}, err
+	}
+	harnessOpts, err := harnessruntime.MarshalHarnessOptions(expert.Harness.Options)
+	if err != nil {
+		return session.ArbitratorOpinion{}, err
+	}
+
+	layout := sandboxruntime.SessionMountLayout{
+		Sandbox:              p.QCSandbox,
+		HostOS:               p.HostOS,
+		ForAgentSession:      true,
+		Entrypoint:           "/.sofa/harness/sofa-harness-" + expert.Harness.Name,
+		WorkingDir:           ".",
+		HostWorkspaceDir:     workspaceDir,
+		ReadOnlyWorkspace:    true,
+		BundleDir:            p.Req.BundleDir,
+		SkillsDir:            expert.Skills.HostSkillsDir,
+		ImportsDir:           p.ImportsDir,
+		ArtifactsDir:         p.ArtifactsDir,
+		ReadOnlyArtifacts:    true,
+		ToolsDir:             expert.Paths.ToolsDir,
+		SessionStoreDir:      expert.Paths.StoreDir,
+		ToolIPCDir:           expert.Paths.ToolIPCDir,
+		NestingStorageVolume: "",
+		AllocatedDevices:     p.Req.AllocatedDevices,
+	}
+
+	sink, _ := newRoundPluginLogSink(p.Req, expert.Role, p.Round)
+	defer func() { _ = sink.Close() }()
+
+	handle, err := r.sessionLauncher().Launch(ctx, SessionLaunchRequest{
+		Phase:         expert.Role,
+		NodeContainer: p.NodeContainer,
+		Sandbox:       p.QCSandbox,
+		Harness:       expert.Harness,
+		MountLayout:   layout,
+		GoTools:       expert.GoTools,
+		Platform:      p.Platform,
+		ResolveOpts:   p.Req.PluginResolveOpts,
+		PluginLogger:  sink.Logger(),
+		PluginStderr:  sink.StderrWriter(),
+	})
+	if err != nil {
+		return session.ArbitratorOpinion{}, err
+	}
+	// The handle is closed on every path, but the shared container is reaped only after both
+	// experts finish, outside errgroup.Wait.
+	defer func() { _ = handle.Close() }()
+
+	var toolExec *toolruntime.Executor
+	if len(expert.Bindings) > 0 {
+		if scrubErr := toolruntime.ScrubToolIPCDir(expert.Paths.ToolIPCDir, isHost); scrubErr != nil {
+			return session.ArbitratorOpinion{}, scrubErr
+		}
+		containerIPCDir := ""
+		if isHost {
+			containerIPCDir = ""
+		} else if expert.Role == sandboxruntime.NodeExpert1Role {
+			containerIPCDir = sandboxruntime.NodeExpert1ToolIPCDir
+		} else {
+			containerIPCDir = sandboxruntime.NodeExpert2ToolIPCDir
+		}
+		toolExec = toolruntime.NewExecutor(toolruntime.ExecutorOptions{
+			WorkspaceDir:        workspaceDir,
+			ImportsDir:          p.ImportsDir,
+			BundleDir:           p.Req.BundleDir,
+			Exec:                r.toolExecForContainer(handle.ContainerID(), p.Req.AllocatedDevices),
+			LookupEnv:           p.LookupEnv,
+			HostMode:            isHost,
+			HostToolsDir:        expert.Paths.ToolsDir,
+			ContainerToolsDir:   dirJoin(sandboxruntime.ContainerToolsDir, expert.Role),
+			SkillDirs:           absoluteSkillDirs(expert.Skills.SkillDirectories),
+			HostToolIPCDir:      expert.Paths.ToolIPCDir,
+			ContainerToolIPCDir: containerIPCDir,
+			Redactor:            SecretRedactorFromContext(ctx),
+		})
+	}
+
+	workingDir := sandboxruntime.DefaultContainerWorkingDir
+	sessionStoreDir := dirJoin(sandboxruntime.ContainerSessionStoreDir, expert.Role)
+	if isHost {
+		workingDir = workspaceDir
+		sessionStoreDir = expert.Paths.StoreDir
+	}
+	prompt := session.FormatArbitratorExpertPrompt(session.ArbitratorExpertPromptInput{
+		ExpertRole:        expert.Role,
+		Round:             p.Round,
+		SpecPrompt:        firstNonBlank(p.Req.QCPrompt, resolveOptionalStringOrCty(p.Req.Prompt, p.Req.Worker.Prompt)),
+		Criteria:          p.Criteria,
+		GatekeeperSummary: gatekeeperSummary,
+		QCIssues:          issues,
+	})
+	baseSession := harnessruntime.SessionConfig{
+		Model:                 expert.Model,
+		Profile:               expert.Profile,
+		ReasoningEffort:       expert.ReasoningEffort,
+		SystemPrompt:          buildDuoReviewExpertSystemPrompt(expert.Role, workspaceDir, expert, isHost),
+		WorkingDirectory:      workingDir,
+		SessionStoreDirectory: sessionStoreDir,
+		PermissionMode:        expert.Permission,
+		Provider:              matProvider,
+		HarnessEnv:            matHarnessEnv,
+		HarnessOptionsJSON:    harnessOpts,
+		AvailableTools:        toToolFilter(expert.Config.AllowedTools),
+		ExcludedTools:         toToolFilter(expert.Config.DisallowedTools),
+		SkillDirectories:      expert.Skills.SkillDirectories,
+		Skills:                expert.Skills.Skills,
+		DisabledSkills:        expert.Skills.DisabledSkills,
+	}
+	result, err := session.RunArbitratorPhase(ctx, session.ArbitratorSessionConfig{
+		Opener:                handle.Opener(),
+		BaseSession:           baseSession,
+		Prompt:                prompt,
+		Criteria:              p.Criteria,
+		ExpertRole:            expert.Role,
+		ToolExecutor:          toolExec,
+		ToolBindings:          expert.Bindings,
+		MaxProtocolAttempts:   p.Req.Worker.MaxProtocolAttempts,
+		ToolCallQuota:         expert.Config.ToolCallQuota,
+		RetryPolicy:           expert.Retry,
+		StallTimeout:          p.Req.StallTimeout,
+		WatchdogCheckInterval: p.Req.WatchdogCheckInterval,
+		OnEvent:               p.Req.OnEvent,
+		SessionRole:           expert.Role,
+		Round:                 p.Round,
+		Model:                 expert.Model,
+		Sleep:                 p.Req.Sleep,
+		Jitter:                p.Req.Jitter,
+		Hooks:                 qcControlHooks{cp: r.deps.ControlPlane},
+	})
+	if err != nil {
+		return session.ArbitratorOpinion{}, err
+	}
+	return result.Opinion, nil
+}
+
+func (r *WorkerRunner) resolveDuoReviewExpert(p duoReviewArbitrationParams, role string, raw arbitratorspec.ExpertConfig) (resolvedDuoReviewExpert, error) {
+	expert := resolvedDuoReviewExpert{
+		Role:            role,
+		Config:          raw.Clone(),
+		Model:           strings.TrimSpace(raw.Model),
+		Profile:         strings.TrimSpace(raw.Profile),
+		ReasoningEffort: strings.TrimSpace(raw.ReasoningEffort),
+		Permission:      strings.TrimSpace(raw.Permission),
+		Paths:           expertRolePathsFor(p.ExecRoot, role),
+	}
+	if expert.Model == "" {
+		expert.Model = p.Req.Worker.Model
+	}
+	if expert.Profile == "" {
+		expert.Profile = p.Req.Worker.Profile
+	}
+	if expert.ReasoningEffort == "" {
+		expert.ReasoningEffort = p.Req.Worker.ReasoningEffort
+	}
+	if expert.Permission == "" {
+		expert.Permission = effectivePermission(p.Req.Worker.Permission)
+	}
+	harnessRef := raw.Harness
+	if extractBlockAddress(harnessRef) == "" {
+		name := strings.TrimSpace(raw.HarnessName)
+		if name == "" {
+			return expert, fmt.Errorf("worker runner: %s harness is required", role)
+		}
+		harnessRef = cty.ObjectVal(map[string]cty.Value{"address": cty.StringVal(name)})
+	}
+	harness, err := lookupHarness(p.Req.Harnesses, harnessRef, role+" harness")
+	if err != nil {
+		return expert, err
+	}
+	expert.Harness = harness
+
+	expert.Provider = p.WorkProvider
+	expert.HasProvider = p.HasWorkProvider
+	if raw.ModelProviderSet {
+		expert.Provider, expert.HasProvider, err = lookupOptionalProvider(p.Req.ModelProviders, raw.ModelProvider, role+" model_provider")
+		if err != nil {
+			return expert, err
+		}
+	} else if extractBlockAddress(raw.ModelProvider) != "" {
+		expert.Provider, expert.HasProvider, err = lookupOptionalProvider(p.Req.ModelProviders, raw.ModelProvider, role+" model_provider")
+		if err != nil {
+			return expert, err
+		}
+	}
+	expert.Retry, err = computeRetryPolicy(expert.HasProvider, expert.Provider, p.Req.Worker.Retry, &expert.Config.Retry)
+	if err != nil {
+		return expert, err
+	}
+	expert.Bindings, expert.GoTools, err = resolveToolBindings(raw.ToolIDs, "", nil, p.Req.Tools, p.Req.ToolEnvs)
+	if err != nil {
+		return expert, err
+	}
+	return expert, nil
+}
+
+func buildDuoReviewExpertSystemPrompt(role, workspaceDir string, expert resolvedDuoReviewExpert, host bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "You are %s, an independent read-only arbitration expert.\n\n", role)
+	b.WriteString("Audit the disputed QC verdict against the specification and criteria. You must never modify the workspace, artifacts, imports, or Git state. Read-only commands such as git diff, git log, and grep are allowed.\n\n")
+	b.WriteString("## Read-Only Audit Environment\n\n")
+	if host {
+		fmt.Fprintf(&b, "- Working directory: %s\n", workspaceDir)
+	} else {
+		fmt.Fprintf(&b, "- Working directory: %s\n", sandboxruntime.DefaultContainerWorkingDir)
+	}
+	fmt.Fprintf(&b, "- Harness: %s\n", expert.Harness.Name)
+	b.WriteString("- The workspace is a disposable read-only snapshot; any write fails the node.\n")
+	b.WriteString("- Finish by calling sofa_arbitrator_submit_opinion with your verdict, summary and required evidence.\n")
+	return b.String()
+}
+
+func formatGatekeeperPassSummary(results []sandboxruntime.GatekeeperRunResult) string {
+	if len(results) == 0 {
+		return ""
+	}
+	var b strings.Builder
+	for _, result := range results {
+		name := strings.TrimSpace(result.Name)
+		if name == "" {
+			name = "gatekeeper"
+		}
+		fmt.Fprintf(&b, "### %s (exit %d)\n\n", name, result.ExitCode)
+		if tail := strings.TrimSpace(result.OutputTail); tail != "" {
+			b.WriteString("```text\n")
+			b.WriteString(tail)
+			if !strings.HasSuffix(tail, "\n") {
+				b.WriteString("\n")
+			}
+			b.WriteString("```\n\n")
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+func unionFailedCriteria(opinions ...session.ArbitratorOpinion) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, opinion := range opinions {
+		for _, criterion := range opinion.FailedCriteria {
+			criterion = strings.TrimSpace(criterion)
+			if criterion == "" {
+				continue
+			}
+			if _, ok := seen[criterion]; ok {
+				continue
+			}
+			seen[criterion] = struct{}{}
+			out = append(out, criterion)
+		}
+	}
+	sortStrings(out)
+	return out
+}
+
+func sortStrings(values []string) {
+	for i := 1; i < len(values); i++ {
+		for j := i; j > 0 && values[j] < values[j-1]; j-- {
+			values[j], values[j-1] = values[j-1], values[j]
+		}
+	}
+}
+
+// workspaceGitDiffRunner is overridable so Tier 1 tests can drive the 64 KiB cap without a real
+// repository. Production always shells out to Git with a validated base/head pair.
+var workspaceGitDiffRunner = runWorkspaceGitDiff
+
+func runWorkspaceGitDiff(ctx context.Context, workspaceDir, baseSHA, headSHA string, limit int) (string, bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "-C", workspaceDir, "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff", baseSHA, headSHA, "--")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", false, err
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		return "", false, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(stdout, int64(limit+1)))
+	waitErr := cmd.Wait()
+	if readErr != nil {
+		return "", false, readErr
+	}
+	if waitErr != nil && len(raw) <= limit {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = waitErr.Error()
+		}
+		return "", false, fmt.Errorf("git diff: %s", msg)
+	}
+	if len(raw) > limit {
+		return string(raw[:limit+1]), true, nil
+	}
+	return string(raw), false, nil
+}
+
+// captureWorkspaceDiff validates the SHA pair, resolves HEAD when needed and returns at most
+// limit+1 bytes so the prompt formatter can report an accurate "truncated at N of M" footer.
+func (r *WorkerRunner) captureWorkspaceDiff(ctx context.Context, workspaceDir, baseSHA string, limit int) (string, string, bool, error) {
+	if limit <= 0 {
+		limit = arbitrationDiffLimitBytes
+	}
+	workspaceDir = strings.TrimSpace(workspaceDir)
+	baseSHA = strings.TrimSpace(baseSHA)
+	if workspaceDir == "" || !git.IsValidCommitSHA(baseSHA) {
+		return "", "", false, nil
+	}
+	headSHA, err := r.deps.GitAdapter.HeadSHA(ctx, workspaceDir)
+	if err != nil {
+		return "", "", false, fmt.Errorf("read workspace head for fresh QC diff: %w", err)
+	}
+	headSHA = strings.TrimSpace(headSHA)
+	if !git.IsValidCommitSHA(headSHA) {
+		return "", headSHA, false, nil
+	}
+	diff, truncated, err := workspaceGitDiffRunner(ctx, workspaceDir, baseSHA, headSHA, limit)
+	if err != nil {
+		// The diff is supporting evidence, not a gate: a workspace whose Git metadata is not
+		// readable by the host still gets a fresh audit, and the prompt tells the model to run
+		// `git diff BaseSHA..HEAD` itself.
+		return "", headSHA, false, nil
+	}
+	return diff, headSHA, truncated, nil
+}
+
+// arbitrationResumePlan returns the human-approved plan text carried by the directive.
+func (d *ArbitrationResumeDirective) arbitrationResumePlan() string {
+	if d == nil {
+		return ""
+	}
+	switch d.Action {
+	case ArbitrationDirectiveClarifyAndRework:
+		return strings.TrimSpace(d.HumanFeedback)
+	default:
+		return strings.TrimSpace(d.SelectedPlan)
+	}
+}
+
+// arbitrationResumeDecision renders the authoritative human decision line for both post-arbitration
+// prompts. It never derives anything from the QC ledger: the human ruling is the only new input.
+func arbitrationResumeDecision(d *ArbitrationResumeDirective) string {
+	if d == nil {
+		return ""
+	}
+	switch d.Action {
+	case ArbitrationDirectiveAdoptExpert1:
+		return "The human operator adopted the expert1 remediation plan."
+	case ArbitrationDirectiveAdoptExpert2:
+		return "The human operator adopted the expert2 remediation plan."
+	case ArbitrationDirectiveClarifyAndRework:
+		return "The human operator provided a clarification and requested a rework."
+	default:
+		return ""
+	}
+}
+
+// arbitrationSelectedRole reports which expert the human adopted, if any.
+func arbitrationSelectedRole(d *ArbitrationResumeDirective) string {
+	if d == nil {
+		return ""
+	}
+	switch d.Action {
+	case ArbitrationDirectiveAdoptExpert1:
+		return "expert1"
+	case ArbitrationDirectiveAdoptExpert2:
+		return "expert2"
+	default:
+		return ""
+	}
+}
+
+// arbitrationFreshQCHumanNotice returns the (decision, plan) pair injected into the stateless fresh
+// QC notice so the auditor judges the work against the human-approved plan instead of its own.
+func arbitrationFreshQCHumanNotice(d *ArbitrationResumeDirective) (string, string) {
+	decision := arbitrationResumeDecision(d)
+	if decision == "" {
+		return "", ""
+	}
+	return decision, d.arbitrationResumePlan()
+}
+
+// formatArbitrationResumeWorkPrompt builds the e3 Work prompt for an arbitration resume. The unmet
+// criteria come from the persisted ledger (RepairHint included in the issue struct but physically
+// dropped by the formatter), and the adopted plan is rendered as the winning expert plan.
+func formatArbitrationResumeWorkPrompt(
+	req NodeExecutionRequest,
+	criteria map[string]string,
+	ledger *session.QCLedger,
+	directive *ArbitrationResumeDirective,
+) string {
+	if directive == nil {
+		return ""
+	}
+	var expert1, expert2 *session.ArbitratorOpinion
+	plan := directive.arbitrationResumePlan()
+	switch arbitrationSelectedRole(directive) {
+	case "expert1":
+		expert1 = &session.ArbitratorOpinion{
+			ExpertRole:      "expert1",
+			Verdict:         session.ArbitratorVerdictUpholdQC,
+			RemediationPlan: plan,
+			Summary:         "Remediation plan adopted by the human operator.",
+		}
+	case "expert2":
+		expert2 = &session.ArbitratorOpinion{
+			ExpertRole:      "expert2",
+			Verdict:         session.ArbitratorVerdictUpholdQC,
+			RemediationPlan: plan,
+			Summary:         "Remediation plan adopted by the human operator.",
+		}
+	}
+	var unmet []session.QCIssue
+	if ledger != nil {
+		unmet = ledger.OpenBlockerIssuesSnapshot()
+	}
+	decision := arbitrationResumeDecision(directive)
+	clarification := ""
+	if directive.Action == ArbitrationDirectiveClarifyAndRework {
+		clarification = plan
+	}
+	return session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
+		SpecPrompt:         req.QCPrompt,
+		Criteria:           criteria,
+		UnmetIssues:        unmet,
+		Expert1:            expert1,
+		Expert2:            expert2,
+		HumanDecision:      decision,
+		HumanClarification: clarification,
+	})
+}
+
+// publishApprovedE2 is the approve_e2 fast path: the human approved the frozen e2 tree verbatim, so
+// the restored workspace is checkpointed, its artifacts are published and the work_branch is pushed
+// without creating a nesting workspace, staging imports, starting a container or running a session.
+func (r *WorkerRunner) publishApprovedE2(
+	ctx context.Context,
+	req NodeExecutionRequest,
+	ckptMgr *checkpoint.Manager,
+	artSvc *artifact.Service,
+	basedSource, baseSHA string,
+	restoredCheckpointSeq uint64,
+	workspaceDir, artifactsDir string,
+	artifactDecls []workerspec.Artifact,
+	resultJSON json.RawMessage,
+) (NodeOutcome, error) {
+	finalDiary := scrubDiaryInput(SecretRedactorFromContext(ctx), effectiveCheckpointDiary(nil, "verified worker completion", "publish work branch"))
+	finalRec, err := ckptMgr.SaveCheckpoint(ctx, req.Epoch, workspaceDir, artifactsDir, req.Worker.WritablePaths, finalDiary)
+	if err != nil {
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+	}
+	if finalRec.Seq <= restoredCheckpointSeq {
+		err := fmt.Errorf(
+			"worker runner: approve_e2 final checkpoint seq %d did not advance past the restored seq %d",
+			finalRec.Seq, restoredCheckpointSeq,
+		)
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+	}
+
+	var publishedArts []artifact.PublishedArtifact
+	if len(artifactDecls) > 0 {
+		validDecls, issues, valErr := artifact.Validate(artifactsDir, artifactDecls)
+		if valErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: valErr.Error()}, valErr
+		}
+		if len(issues) > 0 {
+			return NodeOutcome{Status: StatusFailed, FailureReason: formatArtifactIssuesPrompt(issues)}, nil
+		}
+		sort.Slice(validDecls, func(i, j int) bool { return validDecls[i].Name < validDecls[j].Name })
+		publishedArts, err = artSvc.Publish(ctx, req.RunID, artifactsDir, validDecls)
+		if err != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+		}
+	}
+	return r.publishWorkBranch(
+		ctx, req, basedSource, baseSHA, workspaceDir,
+		finalRec.FinalSHA, publishedArts, resultJSON,
+	)
+}

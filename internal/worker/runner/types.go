@@ -66,6 +66,45 @@ type NodeOutcome struct {
 	DecisionRequest   *session.DecisionRequest     `json:"decision_request,omitempty"`
 	PauseReason       string                       `json:"pause_reason,omitempty"`
 	FailureReason     string                       `json:"failure_reason,omitempty"`
+	// ArbitrationDecision carries the durable duo_review evidence when the node pauses for a human
+	// override confirmation or a split verdict. It is nil for every non-arbitrated outcome.
+	ArbitrationDecision *ArbitrationDecisionPayload `json:"arbitration_decision,omitempty"`
+}
+
+// ArbitrationDecisionPayload is the frozen DTO the control plane persists on a decision card. It
+// carries both expert opinions plus the exact e2 ResultJSON so a later epoch can publish the
+// approved work without rerunning the terminated session.
+type ArbitrationDecisionPayload struct {
+	TriggerRound      int                        `json:"trigger_round"`
+	RouteReason       string                     `json:"route_reason,omitempty"`
+	SplitReason       string                     `json:"split_reason,omitempty"`
+	IsOverrideConfirm bool                       `json:"is_override_confirm,omitempty"`
+	FailedCriteria    []string                   `json:"failed_criteria,omitempty"`
+	QCSummary         string                     `json:"qc_summary,omitempty"`
+	Expert1           *session.ArbitratorOpinion `json:"expert1,omitempty"`
+	Expert2           *session.ArbitratorOpinion `json:"expert2,omitempty"`
+	ResultJSON        json.RawMessage            `json:"result_json,omitempty"`
+}
+
+// ArbitrationDirectiveAction is the human ruling a duo_review arbitration card produced.
+type ArbitrationDirectiveAction string
+
+const (
+	ArbitrationDirectiveApproveE2        ArbitrationDirectiveAction = "approve_e2"
+	ArbitrationDirectiveAdoptExpert1     ArbitrationDirectiveAction = "adopt_expert1"
+	ArbitrationDirectiveAdoptExpert2     ArbitrationDirectiveAction = "adopt_expert2"
+	ArbitrationDirectiveClarifyAndRework ArbitrationDirectiveAction = "clarify_and_rework"
+)
+
+// ArbitrationResumeDirective is the durable human ruling the control plane forwards to the next
+// epoch of the paused node. It is written by NodeActor.SubmitDecision and consumed by the runner.
+type ArbitrationResumeDirective struct {
+	Action             ArbitrationDirectiveAction `json:"action"`
+	SelectedExpertRole string                     `json:"selected_expert_role,omitempty"` // "expert1" | "expert2"
+	SelectedPlan       string                     `json:"selected_plan,omitempty"`        // RemediationPlan snapshot of the adopted expert
+	HumanFeedback      string                     `json:"human_feedback,omitempty"`       // trimmed SubmitDecision.AnswerText
+	TriggerRound       int                        `json:"trigger_round"`
+	ResultJSON         json.RawMessage            `json:"result_json,omitempty"` // persisted e2 terminal tool output for approve_e2
 }
 
 // NodeControlPlane abstracts epoch-fenced control-plane state for a single worker execution.
@@ -149,12 +188,20 @@ type NodeContainerTarget struct {
 	// UseTCPPlugin forces the loopback TCP plugin transport on a Linux host, which an isolated
 	// kernel (Kata MicroVM, gVisor Sentry) requires because it cannot forward host AF_UNIX.
 	UseTCPPlugin bool
+	// ExtraHostPluginPorts maps each extra container plugin port (19501/19502) to the host port the
+	// runtime published for it. It is only populated for hosts that publish plugin ports.
+	ExtraHostPluginPorts map[int]int
 }
 
 // Role reports the harness role the container path belongs to: "work" for Work and Work
-// negotiation sessions, "qc" for read-only QC and QC negotiation sessions.
+// negotiation sessions, "qc" for read-only QC and QC negotiation sessions, and "expert1"/"expert2"
+// for the read-only expert reviews of duo_review arbitration.
 func (t *NodeContainerTarget) Role(phase string) string {
 	switch {
+	case strings.HasPrefix(phase, sandboxruntime.NodeExpert1Role):
+		return sandboxruntime.NodeExpert1Role
+	case strings.HasPrefix(phase, sandboxruntime.NodeExpert2Role):
+		return sandboxruntime.NodeExpert2Role
 	case strings.HasPrefix(phase, "qc"):
 		return sandboxruntime.NodeQCRole
 	default:
@@ -312,15 +359,19 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 			return nil, bErr
 		}
 		runtimeBin := backend.CLIBin
+		// Each role listens on its own container port, so work/qc and both experts can run at the
+		// same time without colliding on 19500.
+		containerPort, roleHostPort, _ := req.NodeContainer.PluginPortForRole(req.NodeContainer.Role(req.Phase))
 		opener, execErr := newExecContainerOpener(harnessruntime.ExecRunnerSpec{
-			RuntimeBin:      runtimeBin,
-			HostOS:          req.NodeContainer.HostOS,
-			ContainerName:   req.NodeContainer.ContainerName,
-			Entrypoint:      layout.Entrypoint,
-			WorkingDir:      execContainerWorkingDir(layout),
-			PluginSocketDir: req.NodeContainer.PluginSocketDir,
-			HostPluginPort:  req.NodeContainer.HostPluginPort,
-			UseTCPPlugin:    req.NodeContainer.UseTCPPlugin || backend.IsolatedKernel,
+			RuntimeBin:          runtimeBin,
+			HostOS:              req.NodeContainer.HostOS,
+			ContainerName:       req.NodeContainer.ContainerName,
+			Entrypoint:          layout.Entrypoint,
+			WorkingDir:          execContainerWorkingDir(layout),
+			PluginSocketDir:     req.NodeContainer.PluginSocketDir,
+			HostPluginPort:      roleHostPort,
+			ContainerPluginPort: containerPort,
+			UseTCPPlugin:        req.NodeContainer.UseTCPPlugin || backend.IsolatedKernel,
 		}, harnessruntime.OpenerOptions{
 			Logger:       req.PluginLogger,
 			SyncStderr:   req.PluginStderr,
@@ -402,6 +453,12 @@ type NodeExecutionRequest struct {
 	// AllocatedDevices are the concrete devices the control plane leased to this execution. They are
 	// forwarded verbatim to the sandbox boundaries; empty keeps the unconstrained behaviour.
 	AllocatedDevices []sandboxspec.AllocatedDevice
+
+	// ArbitrationDirective carries the human ruling for a paused duo_review arbitration, so the next
+	// epoch can approve e2, adopt an expert plan, or rework with the human clarification.
+	ArbitrationDirective *ArbitrationResumeDirective
+	// ArbitrationCompleted marks that the single duo_review arbitration already ran for this node.
+	ArbitrationCompleted bool
 }
 
 // WorkerRunnerDeps injects external boundaries into WorkerRunner.

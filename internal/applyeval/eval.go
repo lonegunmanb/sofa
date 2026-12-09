@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
+	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/config"
 	"github.com/lonegunmanb/sofa/internal/plan"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
@@ -60,7 +61,7 @@ func EvalReadyWorker(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOptio
 
 	deferredExpr := strings.TrimSpace(baseCfg.DeferredExpression)
 	if deferredExpr == "" {
-		if err := validateMaterializedWorker(&baseCfg, node.Address); err != nil {
+		if err := validateMaterializedWorker(&baseCfg, node.Address, ctx); err != nil {
 			return workerspec.Config{}, err
 		}
 		if baseCfg.SourceURL == "" {
@@ -81,7 +82,7 @@ func EvalReadyWorker(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOptio
 	if err != nil {
 		return workerspec.Config{}, err
 	}
-	if err := validateMaterializedWorker(&mat, node.Address); err != nil {
+	if err := validateMaterializedWorker(&mat, node.Address, ctx); err != nil {
 		return workerspec.Config{}, err
 	}
 	if mat.SourceURL == "" {
@@ -185,7 +186,7 @@ func materializeDynamicWorkerItem(
 	}
 
 	if deferredExpr == "" {
-		if err := validateMaterializedWorker(&cfg, scope); err != nil {
+		if err := validateMaterializedWorker(&cfg, scope, ctx); err != nil {
 			return workerspec.Config{}, err
 		}
 		if cfg.SourceURL == "" {
@@ -204,7 +205,7 @@ func materializeDynamicWorkerItem(
 	if err != nil {
 		return workerspec.Config{}, err
 	}
-	if err := validateMaterializedWorker(&mat, scope); err != nil {
+	if err := validateMaterializedWorker(&mat, scope, ctx); err != nil {
 		return workerspec.Config{}, err
 	}
 	if mat.SourceURL == "" {
@@ -1302,7 +1303,7 @@ func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Conf
 	return cfg, nil
 }
 
-func validateMaterializedWorker(cfg *workerspec.Config, scope string) error {
+func validateMaterializedWorker(cfg *workerspec.Config, scope string, ctx *hcl.EvalContext) error {
 	if cfg.Upstream == cty.NilVal && strings.TrimSpace(cfg.UpstreamExpr) == "" {
 		return fmt.Errorf("%s upstream is required", scope)
 	}
@@ -1331,6 +1332,14 @@ func validateMaterializedWorker(cfg *workerspec.Config, scope string) error {
 	}
 	if strings.TrimSpace(cfg.Model) == "" {
 		return fmt.Errorf("%s model must not be empty", scope)
+	}
+	if cfg.QC != nil && cfg.QC.ArbitratorAddr != "" && (cfg.QC.ArbitratorConfig == nil || cfg.QC.ArbitratorConfig.DuoReview == nil) {
+		if snapshot, ok := workerspec.LookupArbitratorConfig(ctx, cfg.QC.ArbitratorAddr); ok {
+			cfg.QC.ArbitratorConfig = snapshot
+		}
+	}
+	if err := workerspec.ValidateWorkerQCArbitrator(*cfg, nil); err != nil {
+		return err
 	}
 	if _, err := requireKnownNonBlankStringVal(cfg.SystemPrompt, scope+" system_prompt"); err != nil {
 		return err
@@ -1642,28 +1651,62 @@ func decodeQCFromPlanVal(val cty.Value, plannedQC *workerspec.QCConfig, scope st
 	if plannedQC != nil && len(plannedQC.SkillDirectories) > 0 {
 		skillDirs = slices.Clone(plannedQC.SkillDirectories)
 	}
+	negotiationSet := false
+	if hasAttr(val, "max_qc_negotiation_rounds_set") {
+		negotiationSet = readBoolAttr(val, "max_qc_negotiation_rounds_set", false)
+	} else if hasAttr(val, "max_qc_negotiation_rounds") {
+		negotiationSet = maxNegotiationRounds != workerspec.DefaultMaxQCNegotiationRounds
+	}
+	arbitratorVal := cty.NullVal(cty.EmptyObject)
+	arbitratorAddr := ""
+	if raw := attrOrNil(val, "arbitrator"); raw != cty.NilVal {
+		unmarkedArbitrator, _ := raw.UnmarkDeep()
+		if !unmarkedArbitrator.IsNull() {
+			addr, err := workerspec.ArbitratorReferenceAddress(raw)
+			if err != nil {
+				return nil, fmt.Errorf("%s: %w", scope, err)
+			}
+			arbitratorVal = raw
+			arbitratorAddr = addr
+		}
+	}
+	var arbitratorCfg *arbitratorspec.ArbitratorConfig
+	if raw := attrOrNil(val, "arbitrator_config"); raw != cty.NilVal {
+		unmarkedSnapshot, _ := raw.UnmarkDeep()
+		if !unmarkedSnapshot.IsNull() {
+			decoded, err := workerspec.DecodeArbitratorConfigValue(scope+" qc arbitrator", raw)
+			if err != nil {
+				return nil, err
+			}
+			arbitratorCfg = decoded
+		}
+	}
 	return &workerspec.QCConfig{
-		Criteria:                criteria,
-		Harness:                 defaultNullObject(attrOrNil(val, "harness")),
-		ModelProvider:           mp,
-		ModelProviderSet:        mpSet,
-		Model:                   readStringAttr(val, "model"),
-		Profile:                 readStringAttr(val, "profile"),
-		ReasoningEffort:         readStringAttr(val, "reasoning_effort"),
-		Permission:              readStringAttr(val, "permission"),
-		MaxQCRounds:             maxRounds,
-		MaxQCNegotiationRounds:  maxNegotiationRounds,
-		MaxGatekeeperReworks:    maxGKReworks,
-		MaxGatekeeperReworksSet: maxGKReworksSet,
-		Gatekeepers:             gatekeepers,
-		ToolIDs:                 readStringSliceAttr(val, "tool_ids"),
-		ToolCallQuota:           readOptionalIntMap(attrOrNil(val, "tool_call_quota")),
-		AllowedTools:            readOptionalStringSlice(attrOrNil(val, "allowed_tools")),
-		DisallowedTools:         readOptionalStringSlice(attrOrNil(val, "disallowed_tools")),
-		SkillDirectories:        skillDirs,
-		Skills:                  readStringSliceAttr(val, "skills"),
-		DisabledSkills:          readStringSliceAttr(val, "disabled_skills"),
-		Retry:                   decodeRetryOverrideFromPlanConfig(attrOrNil(val, "retry")),
+		Criteria:                  criteria,
+		Harness:                   defaultNullObject(attrOrNil(val, "harness")),
+		ModelProvider:             mp,
+		ModelProviderSet:          mpSet,
+		Model:                     readStringAttr(val, "model"),
+		Profile:                   readStringAttr(val, "profile"),
+		ReasoningEffort:           readStringAttr(val, "reasoning_effort"),
+		Permission:                readStringAttr(val, "permission"),
+		MaxQCRounds:               maxRounds,
+		MaxQCNegotiationRounds:    maxNegotiationRounds,
+		MaxQCNegotiationRoundsSet: negotiationSet,
+		MaxGatekeeperReworks:      maxGKReworks,
+		MaxGatekeeperReworksSet:   maxGKReworksSet,
+		Arbitrator:                arbitratorVal,
+		ArbitratorAddr:            arbitratorAddr,
+		ArbitratorConfig:          arbitratorCfg,
+		Gatekeepers:               gatekeepers,
+		ToolIDs:                   readStringSliceAttr(val, "tool_ids"),
+		ToolCallQuota:             readOptionalIntMap(attrOrNil(val, "tool_call_quota")),
+		AllowedTools:              readOptionalStringSlice(attrOrNil(val, "allowed_tools")),
+		DisallowedTools:           readOptionalStringSlice(attrOrNil(val, "disallowed_tools")),
+		SkillDirectories:          skillDirs,
+		Skills:                    readStringSliceAttr(val, "skills"),
+		DisabledSkills:            readStringSliceAttr(val, "disabled_skills"),
+		Retry:                     decodeRetryOverrideFromPlanConfig(attrOrNil(val, "retry")),
 	}, nil
 }
 

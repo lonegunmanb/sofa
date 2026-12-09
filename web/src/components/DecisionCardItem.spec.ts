@@ -68,6 +68,45 @@ function trapPRClosedCard(overrides: Partial<DecisionCard> = {}): DecisionCard {
   }
 }
 
+function arbitrationCard(overrides: Partial<DecisionCard> = {}): DecisionCard {
+  return {
+    card_id: 'dec-arb-1',
+    run_id: 'run-arb',
+    node_addr: 'worker.qc',
+    epoch: 3,
+    kind: 'arbitration',
+    status: 'PENDING',
+    question: 'duo_review split: expert1 overrules QC, expert2 upholds QC',
+    options: ['approve_e2', 'adopt_expert1', 'adopt_expert2', 'clarify_and_rework'],
+    arbitration: {
+      trigger_round: 2,
+      route_reason: 'expert1 and expert2 disagree on the QC verdict',
+      split_reason: 'verdict_conflict',
+      is_override_confirm: false,
+      failed_criteria: ['spec.layout'],
+      qc_summary: 'QC rejected e2 because the layout contract drifted',
+      expert1: {
+        expert_role: 'expert1',
+        verdict: 'overrule_qc',
+        evidence: [{ file: 'internal/foo.go', line: 42, quote: 'return focus' }],
+        root_cause: 'QC misread the layout contract',
+        remediation_plan: 'Ship e2 as-is',
+        summary: 'The layout already matches the frozen contract'
+      },
+      expert2: {
+        expert_role: 'expert2',
+        verdict: 'uphold_qc',
+        failed_criteria: ['spec.layout'],
+        remediation_plan: 'Align paddings with the frozen contract',
+        summary: 'The layout still drifts from the contract'
+      }
+    },
+    created_at: '2026-12-09T10:00:00Z',
+    updated_at: '2026-12-09T10:00:00Z',
+    ...overrides
+  }
+}
+
 function emittedPayload(wrapper: ReturnType<typeof mount>): {
   cardId: string
   payload: RespondDecisionPayload
@@ -1149,3 +1188,144 @@ describe('DecisionCardItem recommended quick-adopt', () => {
   })
 })
 
+
+describe('DecisionCardItem arbitration duplicate review card', () => {
+  it('renders the QC rejection, both expert verdicts and their file:line evidence', () => {
+    const wrapper = mount(DecisionCardItem, { props: { card: arbitrationCard() } })
+
+    const panel = wrapper.find('[data-testid="arbitration-card-dec-arb-1"]')
+    expect(panel.exists()).toBe(true)
+
+    const status = wrapper.find('[data-testid="arbitration-status-dec-arb-1"]')
+    expect(status.text().toLowerCase()).toContain('split')
+
+    expect(wrapper.find('[data-testid="arbitration-qc-summary-dec-arb-1"]').text()).toContain(
+      'QC rejected e2 because the layout contract drifted'
+    )
+    expect(wrapper.find('[data-testid="arbitration-qc-criteria-dec-arb-1"]').text()).toContain(
+      'spec.layout'
+    )
+
+    expect(wrapper.find('[data-testid="arbitration-verdict-dec-arb-1-expert1"]').text()).toContain(
+      'overrule_qc'
+    )
+    expect(wrapper.find('[data-testid="arbitration-verdict-dec-arb-1-expert2"]').text()).toContain(
+      'uphold_qc'
+    )
+    expect(wrapper.find('[data-testid="arbitration-evidence-dec-arb-1-expert1"]').text()).toContain(
+      'internal/foo.go:42'
+    )
+    expect(wrapper.find('[data-testid="arbitration-plan-dec-arb-1-expert2"]').text()).toContain(
+      'Align paddings with the frozen contract'
+    )
+  })
+
+  it('labels the 2:1 QC override confirmation instead of a split', () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: {
+        card: arbitrationCard({
+          arbitration: {
+            ...arbitrationCard().arbitration!,
+            split_reason: undefined,
+            is_override_confirm: true,
+            expert2: {
+              ...arbitrationCard().arbitration!.expert1!,
+              expert_role: 'expert2',
+              summary: 'Both experts overrule the QC rejection'
+            }
+          }
+        })
+      }
+    })
+
+    const status = wrapper.find('[data-testid="arbitration-status-dec-arb-1"]')
+    expect(status.text()).toContain('2:1')
+    expect(status.text().toLowerCase()).toContain('override')
+  })
+
+  it('submits approve_e2 and adopt_expert1 as distinct one-click rulings', async () => {
+    const approve = mount(DecisionCardItem, { props: { card: arbitrationCard() } })
+    await approve.find('[data-testid="arbitration-action-dec-arb-1-approve_e2"]').trigger('click')
+    expect(emittedPayload(approve).payload).toEqual({
+      run_id: 'run-arb',
+      node_addr: 'worker.qc',
+      selected_option: 'approve_e2',
+      answer_text: ''
+    })
+
+    const adopt = mount(DecisionCardItem, { props: { card: arbitrationCard() } })
+    await adopt.find('[data-testid="arbitration-action-dec-arb-1-adopt_expert1"]').trigger('click')
+    expect(emittedPayload(adopt).payload).toEqual({
+      run_id: 'run-arb',
+      node_addr: 'worker.qc',
+      selected_option: 'adopt_expert1',
+      answer_text: ''
+    })
+  })
+
+  it('requires an explicit clarification before submitting clarify_and_rework', async () => {
+    const wrapper = mount(DecisionCardItem, { props: { card: arbitrationCard() } })
+
+    await wrapper
+      .find('[data-testid="arbitration-action-dec-arb-1-clarify_and_rework"]')
+      .trigger('click')
+
+    const submit = wrapper.find('[data-testid="arbitration-submit-clarify-dec-arb-1"]')
+    expect(submit.exists()).toBe(true)
+    expect(submit.attributes('disabled')).toBeDefined()
+    expect(wrapper.find('[data-testid="arbitration-answer-required-dec-arb-1"]').exists()).toBe(
+      true
+    )
+    expect(wrapper.emitted('respond')).toBeFalsy()
+
+    await wrapper
+      .find('[data-testid="arbitration-answer-dec-arb-1"]')
+      .setValue('按方案 X 执行')
+    expect(submit.attributes('disabled')).toBeUndefined()
+    await submit.trigger('click')
+
+    expect(emittedPayload(wrapper).payload).toEqual({
+      run_id: 'run-arb',
+      node_addr: 'worker.qc',
+      selected_option: 'clarify_and_rework',
+      answer_text: '按方案 X 执行'
+    })
+  })
+
+  it('hides adopt actions on an override confirmation card', () => {
+    const wrapper = mount(DecisionCardItem, {
+      props: {
+        card: arbitrationCard({
+          options: ['approve_e2', 'clarify_and_rework'],
+          arbitration: {
+            ...arbitrationCard().arbitration!,
+            is_override_confirm: true
+          }
+        })
+      }
+    })
+
+    expect(wrapper.find('[data-testid="arbitration-action-dec-arb-1-approve_e2"]').exists()).toBe(
+      true
+    )
+    expect(
+      wrapper.find('[data-testid="arbitration-action-dec-arb-1-adopt_expert1"]').exists()
+    ).toBe(false)
+    expect(
+      wrapper.find('[data-testid="arbitration-action-dec-arb-1-adopt_expert2"]').exists()
+    ).toBe(false)
+    expect(
+      wrapper.find('[data-testid="arbitration-action-dec-arb-1-clarify_and_rework"]').exists()
+    ).toBe(true)
+  })
+
+  it('never offers the free-text Other (Custom answer) switch', () => {
+    const wrapper = mount(DecisionCardItem, { props: { card: arbitrationCard() } })
+
+    expect(wrapper.find('[data-testid="decision-option-custom-dec-arb-1"]').exists()).toBe(false)
+    expect(
+      wrapper.find('[data-testid="decision-option-custom-label-dec-arb-1"]').exists()
+    ).toBe(false)
+    expect(wrapper.find('[data-testid="submit-decision-dec-arb-1"]').exists()).toBe(false)
+  })
+})

@@ -83,6 +83,12 @@ type persistedNodeState struct {
 	// PendingReleaseKeys keeps registry claim keys whose release kept failing, so a cancelled
 	// queued node is retried on the next sweep instead of silently holding capacity to TTL.
 	PendingReleaseKeys []string `json:"pending_release_keys,omitempty"`
+	// PendingArbitrationDirective is the human duo_review ruling that must reach the next epoch.
+	// It is cleared on a new human pause, any terminal status, rerun and rework, and survives
+	// OnWorkerDead so a crashed retry replays the same human decision.
+	PendingArbitrationDirective *runner.ArbitrationResumeDirective `json:"pending_arbitration_directive,omitempty"`
+	// ArbitrationCompleted records that the single duo_review arbitration already ran for this node.
+	ArbitrationCompleted bool `json:"arbitration_completed,omitempty"`
 }
 
 func defaultNodeState(actorID string) persistedNodeState {
@@ -162,6 +168,7 @@ func (s persistedNodeState) clone() persistedNodeState {
 	out.PendingEventAcks = cloneNodeEventNotifications(s.PendingEventAcks)
 	out.PendingBranchRegs = slices.Clone(s.PendingBranchRegs)
 	out.ReusedFrom = cloneReusedNodeOrigin(s.ReusedFrom)
+	out.PendingArbitrationDirective = cloneArbitrationDirective(s.PendingArbitrationDirective)
 	return out
 }
 
@@ -1023,6 +1030,8 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	state.LastError = ""
 	now := a.clock()
 	invalidatePendingCardsLocked(&state, now, "superseded by rework")
+	state.PendingArbitrationDirective = nil
+	state.ArbitrationCompleted = false
 
 	if state.Dispatch == nil {
 		state.Dispatch = &DispatchSpec{
@@ -1240,6 +1249,8 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	}
 	now := a.clock()
 	invalidatePendingCardsLocked(&state, now, "reset for rerun")
+	state.PendingArbitrationDirective = nil
+	state.ArbitrationCompleted = false
 
 	if state.Dispatch != nil {
 		if req.ClearBaseSHA {
@@ -1420,6 +1431,11 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		DecisionCard: createdCard,
 		ErrorMessage: state.LastError,
 		OccurredAt:   now,
+	}
+	// A consumed directive must never leak into a later pause, terminal status or recovery; only an
+	// OnWorkerDead retry keeps it so the crashed epoch replays the same human ruling.
+	if state.Status == StatusWaitingHuman || state.Status == StatusFailed || isTerminalStatus(state.Status) {
+		state.PendingArbitrationDirective = nil
 	}
 	upsertPendingEventAck(&state, notify)
 	if err := a.saveStateLocked(ctx, state); err != nil {
@@ -1629,6 +1645,26 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 		a.mu.Unlock()
 		a.deliverPendingNodeEvents(ctx)
 		return resp, nil
+
+	case DecisionKindArbitration:
+		selected := strings.TrimSpace(req.SelectedOption)
+		answer := strings.TrimSpace(req.AnswerText)
+		directive, dirErr := buildArbitrationResumeDirective(card, selected, answer)
+		if dirErr != nil {
+			a.mu.Unlock()
+			return nil, dirErr
+		}
+		card.SelectedOption = selected
+		card.AnswerText = answer
+		card.Status = DecisionStatusAnswered
+		card.UpdatedAt = now
+		card.AnsweredAt = &now
+		state.DecisionCards[cardIdx] = card
+		a.appendDecisionResponseEntryLocked(&state, card, req.Source, now)
+		// The ruling is durable before the epoch bump below, so a crash between persistence and
+		// dispatch replays the same human decision instead of losing it.
+		state.PendingArbitrationDirective = directive
+		state.ArbitrationCompleted = true
 
 	case DecisionKindRequestDecision, DecisionKindPauseForHuman:
 		selected := strings.TrimSpace(req.SelectedOption)
@@ -2390,7 +2426,7 @@ func (a *NodeActor) EnqueueInterjection(ctx context.Context, req *EnqueueInterje
 	}
 	// 2. A pending trap card is the only legal way to resolve a human gate; chat must not bypass it.
 	if status == StatusWaitingHuman {
-		if card := pendingTrapCardLocked(&state); card != nil {
+		if card := pendingSubmitDecisionOnlyCardLocked(&state); card != nil {
 			a.mu.Unlock()
 			return nil, fmt.Errorf("%w: pending %s decision %q must be resolved with SubmitDecision",
 				ErrInvalidDecision, card.Kind, card.CardID)
@@ -2526,7 +2562,7 @@ func (a *NodeActor) PostBoardMessage(ctx context.Context, req *PostBoardMessageR
 	}
 	// A pending trap card is unanswerable by the agent: only SubmitDecision may clear the gate, so a
 	// board reply here would settle the message behind a gate that is still open.
-	if card := pendingTrapCardLocked(&state); card != nil {
+	if card := pendingSubmitDecisionOnlyCardLocked(&state); card != nil {
 		resp := &PostBoardMessageResp{
 			CurrentEpoch: state.CurrentEpoch,
 			ErrorCode:    errCodeInvalidState,
@@ -2890,7 +2926,8 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		return a.failDispatch(ctx, expectedEpoch, notifyRun, "node: worker dispatcher unavailable")
 	}
 
-	startReq := buildDaemonStartNodeRequest(spec, expectedEpoch, claimResp, resolvedEnv, secretKeys, a.presignedGetURLs(ctx, &state, spec))
+	startReq := buildDaemonStartNodeRequest(spec, expectedEpoch, claimResp, resolvedEnv, secretKeys,
+		a.presignedGetURLs(ctx, &state, spec), state.PendingArbitrationDirective, state.ArbitrationCompleted)
 	startResp, startErr := dispatcher.StartNode(ctx, claimResp.AppID, startReq)
 	if startErr != nil || !startResp.Accepted {
 		errMsg := "worker rejected start_node"
@@ -3304,7 +3341,7 @@ func workerCloneRef(spec *DispatchSpec) string {
 	return spec.BasedSource
 }
 
-func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string) daemon.StartNodeRequest {
+func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string, arbitrationDirective *runner.ArbitrationResumeDirective, arbitrationCompleted bool) daemon.StartNodeRequest {
 	auth := git.AuthConfig{
 		TokenRef:  cloneStrPtr(spec.TokenRef),
 		SSHKeyRef: cloneStrPtr(spec.SSHKeyRef),
@@ -3345,6 +3382,8 @@ func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *regist
 		StallTimeout:          spec.StallTimeout,
 		WatchdogCheckInterval: spec.WatchdogCheckInterval,
 		PresignedGetURLs:      presignedGetURLs,
+		ArbitrationDirective:  cloneArbitrationDirective(arbitrationDirective),
+		ArbitrationCompleted:  arbitrationCompleted,
 	}
 }
 
@@ -3375,6 +3414,30 @@ func buildDecisionCard(runID, nodeAddr string, epoch uint64, out runner.NodeOutc
 		UpdatedAt: now,
 	}
 	switch {
+	case out.ArbitrationDecision != nil:
+		arb := out.ArbitrationDecision
+		card.Kind = DecisionKindArbitration
+		card.Category = session.DecisionCategoryReleaseGate
+		card.Tags = []string{"qc", "duo-review"}
+		card.Arbitration = buildArbitrationDecisionContext(arb)
+		card.PauseReason = nonEmpty(out.PauseReason, "duo_review arbitration requires a human decision")
+		card.Context = arbitrationCardContext(card.Arbitration)
+		if arb.IsOverrideConfirm {
+			card.Question = "Duo-review experts agree that QC was wrong. Approve e2 as-is, or clarify and rework?"
+			card.Options = []string{
+				string(runner.ArbitrationDirectiveApproveE2),
+				string(runner.ArbitrationDirectiveClarifyAndRework),
+			}
+			card.Recommended = string(runner.ArbitrationDirectiveApproveE2)
+		} else {
+			card.Question = "Duo-review experts disagree. Approve e2, adopt one expert remediation plan, or clarify and rework?"
+			card.Options = []string{
+				string(runner.ArbitrationDirectiveApproveE2),
+				string(runner.ArbitrationDirectiveAdoptExpert1),
+				string(runner.ArbitrationDirectiveAdoptExpert2),
+				string(runner.ArbitrationDirectiveClarifyAndRework),
+			}
+		}
 	case out.DecisionRequest != nil:
 		req := out.DecisionRequest
 		card.Kind = DecisionKindRequestDecision
@@ -3405,6 +3468,116 @@ func buildDecisionCard(runID, nodeAddr string, epoch uint64, out runner.NodeOutc
 		card.PauseReason = nonEmpty(out.PauseReason, "paused for human input")
 	}
 	return card
+}
+
+// buildArbitrationDecisionContext deep-copies the runner payload into the persisted card context.
+func buildArbitrationDecisionContext(payload *runner.ArbitrationDecisionPayload) *ArbitrationDecisionContext {
+	if payload == nil {
+		return nil
+	}
+	return &ArbitrationDecisionContext{
+		TriggerRound:      payload.TriggerRound,
+		RouteReason:       payload.RouteReason,
+		SplitReason:       payload.SplitReason,
+		FailedCriteria:    slices.Clone(payload.FailedCriteria),
+		QCSummary:         payload.QCSummary,
+		Expert1:           cloneArbitratorOpinion(payload.Expert1),
+		Expert2:           cloneArbitratorOpinion(payload.Expert2),
+		IsOverrideConfirm: payload.IsOverrideConfirm,
+		ResultJSON:        append([]byte(nil), payload.ResultJSON...),
+	}
+}
+
+// arbitrationCardContext renders the objective arbitration evidence an operator needs to rule,
+// without any prompt, environment or secret material.
+func arbitrationCardContext(arb *ArbitrationDecisionContext) string {
+	if arb == nil {
+		return ""
+	}
+	parts := []string{fmt.Sprintf("duo_review round %d", arb.TriggerRound)}
+	if route := strings.TrimSpace(arb.RouteReason); route != "" {
+		parts = append(parts, "route="+route)
+	}
+	if split := strings.TrimSpace(arb.SplitReason); split != "" {
+		parts = append(parts, "split="+split)
+	}
+	if len(arb.FailedCriteria) > 0 {
+		parts = append(parts, "failed_criteria="+strings.Join(arb.FailedCriteria, ", "))
+	}
+	if summary := strings.TrimSpace(arb.QCSummary); summary != "" {
+		parts = append(parts, "QC: "+summary)
+	}
+	if opinion := formatArbitratorOpinion("expert1", arb.Expert1); opinion != "" {
+		parts = append(parts, opinion)
+	}
+	if opinion := formatArbitratorOpinion("expert2", arb.Expert2); opinion != "" {
+		parts = append(parts, opinion)
+	}
+	return strings.Join(parts, " · ")
+}
+
+func formatArbitratorOpinion(role string, opinion *session.ArbitratorOpinion) string {
+	if opinion == nil {
+		return ""
+	}
+	verdict := strings.TrimSpace(opinion.Verdict)
+	if verdict == "" {
+		verdict = "no_verdict"
+	}
+	text := fmt.Sprintf("%s verdict=%s", role, verdict)
+	if summary := strings.TrimSpace(opinion.Summary); summary != "" {
+		text += ": " + summary
+	}
+	if plan := strings.TrimSpace(opinion.RemediationPlan); plan != "" {
+		text += "; plan: " + plan
+	}
+	return text
+}
+
+// buildArbitrationResumeDirective validates one arbitration answer and renders the durable ruling
+// that must reach the next epoch. Every rejection wraps both ErrInvalidInput and ErrInvalidDecision
+// so the REST layer answers HTTP 400.
+func buildArbitrationResumeDirective(card DecisionCard, selected, answer string) (*runner.ArbitrationResumeDirective, error) {
+	if !slices.Contains(card.Options, selected) {
+		// The trailing "not a declared" detail is what the REST error mapper keys on to answer
+		// HTTP 400 instead of a 409 conflict for a malformed option.
+		return nil, fmt.Errorf("%w: %w: invalid arbitration option %q: selected_option is not a declared arbitration choice",
+			ErrInvalidInput, ErrInvalidDecision, selected)
+	}
+	arb := card.Arbitration
+	if arb == nil {
+		return nil, fmt.Errorf("%w: %w: arbitration card %q is missing its arbitration context",
+			ErrInvalidInput, ErrInvalidDecision, card.CardID)
+	}
+	directive := &runner.ArbitrationResumeDirective{
+		Action:        runner.ArbitrationDirectiveAction(selected),
+		HumanFeedback: answer,
+		TriggerRound:  arb.TriggerRound,
+	}
+	switch directive.Action {
+	case runner.ArbitrationDirectiveApproveE2:
+		directive.ResultJSON = append([]byte(nil), arb.ResultJSON...)
+	case runner.ArbitrationDirectiveAdoptExpert1:
+		if arb.Expert1 == nil {
+			return nil, fmt.Errorf("%w: %w: arbitration card %q is missing the expert1 opinion",
+				ErrInvalidInput, ErrInvalidDecision, card.CardID)
+		}
+		directive.SelectedExpertRole = "expert1"
+		directive.SelectedPlan = arb.Expert1.RemediationPlan
+	case runner.ArbitrationDirectiveAdoptExpert2:
+		if arb.Expert2 == nil {
+			return nil, fmt.Errorf("%w: %w: arbitration card %q is missing the expert2 opinion",
+				ErrInvalidInput, ErrInvalidDecision, card.CardID)
+		}
+		directive.SelectedExpertRole = "expert2"
+		directive.SelectedPlan = arb.Expert2.RemediationPlan
+	case runner.ArbitrationDirectiveClarifyAndRework:
+		if answer == "" {
+			return nil, fmt.Errorf("%w: %w: clarify_and_rework requires non-empty answer_text: answer_text is required",
+				ErrInvalidInput, ErrInvalidDecision)
+		}
+	}
+	return directive, nil
 }
 
 // decisionWidgetUpload carries the result of the pre-lock widget offload. cardID is always set for a
@@ -3665,6 +3838,10 @@ func answerPendingCardsWithMessageLocked(state *persistedNodeState, answer strin
 	for i := range state.DecisionCards {
 		card := &state.DecisionCards[i]
 		if card.Status != DecisionStatusPending {
+			continue
+		}
+		if isSubmitDecisionOnlyKind(card.Kind) {
+			// A trap or arbitration gate is only answerable through SubmitDecision.
 			continue
 		}
 		card.Status = DecisionStatusAnswered
@@ -3973,16 +4150,22 @@ func (a *NodeActor) appendDecisionResponseEntryLocked(state *persistedNodeState,
 	return entry
 }
 
-// isTrapDecisionKind reports whether a card kind must be resolved through SubmitDecision only.
+// isTrapDecisionKind reports whether a card kind is owned by the RunActor's trap chain.
 func isTrapDecisionKind(kind DecisionCardKind) bool {
 	return kind == DecisionKindTrapHuman || kind == DecisionKindTrapPRClosed
 }
 
-// pendingTrapCardLocked returns the still-PENDING trap card of this node, if any.
-func pendingTrapCardLocked(state *persistedNodeState) *DecisionCard {
+// isSubmitDecisionOnlyKind reports whether a card kind may only be resolved through SubmitDecision.
+// Free-form board chat must never answer a trap gate or a duo_review arbitration gate.
+func isSubmitDecisionOnlyKind(kind DecisionCardKind) bool {
+	return isTrapDecisionKind(kind) || kind == DecisionKindArbitration
+}
+
+// pendingSubmitDecisionOnlyCardLocked returns the still-PENDING card that requires SubmitDecision.
+func pendingSubmitDecisionOnlyCardLocked(state *persistedNodeState) *DecisionCard {
 	for i := range state.DecisionCards {
 		card := &state.DecisionCards[i]
-		if card.Status == DecisionStatusPending && isTrapDecisionKind(card.Kind) {
+		if card.Status == DecisionStatusPending && isSubmitDecisionOnlyKind(card.Kind) {
 			return card
 		}
 	}
@@ -4651,11 +4834,55 @@ func cloneDecisionCard(c DecisionCard) DecisionCard {
 	cp.Questions = cloneDecisionQuestions(c.Questions)
 	cp.Answers = cloneDecisionAnswers(c.Answers)
 	cp.Snapshot = cloneDecisionSnapshot(c.Snapshot)
+	cp.Arbitration = cloneArbitrationContext(c.Arbitration)
 	if c.AnsweredAt != nil {
 		t := *c.AnsweredAt
 		cp.AnsweredAt = &t
 	}
 	return cp
+}
+
+func cloneArbitrationContext(in *ArbitrationDecisionContext) *ArbitrationDecisionContext {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.FailedCriteria = slices.Clone(in.FailedCriteria)
+	out.ResultJSON = append([]byte(nil), in.ResultJSON...)
+	out.Expert1 = cloneArbitratorOpinion(in.Expert1)
+	out.Expert2 = cloneArbitratorOpinion(in.Expert2)
+	return &out
+}
+
+func cloneArbitratorOpinion(in *session.ArbitratorOpinion) *session.ArbitratorOpinion {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.FailedCriteria = slices.Clone(in.FailedCriteria)
+	out.Evidence = slices.Clone(in.Evidence)
+	return &out
+}
+
+func cloneArbitrationPayload(in *runner.ArbitrationDecisionPayload) *runner.ArbitrationDecisionPayload {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.FailedCriteria = slices.Clone(in.FailedCriteria)
+	out.ResultJSON = append([]byte(nil), in.ResultJSON...)
+	out.Expert1 = cloneArbitratorOpinion(in.Expert1)
+	out.Expert2 = cloneArbitratorOpinion(in.Expert2)
+	return &out
+}
+
+func cloneArbitrationDirective(in *runner.ArbitrationResumeDirective) *runner.ArbitrationResumeDirective {
+	if in == nil {
+		return nil
+	}
+	out := *in
+	out.ResultJSON = append([]byte(nil), in.ResultJSON...)
+	return &out
 }
 
 func cloneDecisionCards(src []DecisionCard) []DecisionCard {
@@ -4677,6 +4904,7 @@ func cloneNodeOutcome(o *runner.NodeOutcome) *runner.NodeOutcome {
 	cp.ResultJSON = append([]byte(nil), o.ResultJSON...)
 	cp.Artifacts = slices.Clone(o.Artifacts)
 	cp.FallbackArtifacts = slices.Clone(o.FallbackArtifacts)
+	cp.ArbitrationDecision = cloneArbitrationPayload(o.ArbitrationDecision)
 	if o.DecisionRequest != nil {
 		dr := o.DecisionRequest.Scrub(nil)
 		cp.DecisionRequest = &dr

@@ -68,6 +68,7 @@ type AvailableSymbols struct {
 	Tools          []string `json:"tools,omitempty"`
 	MCPTools       []string `json:"mcp_tools,omitempty"`
 	MCPResources   []string `json:"mcp_resources,omitempty"`
+	Arbitrators    []string `json:"arbitrators,omitempty"`
 	SelfAttrs      []string `json:"self_attrs,omitempty"`
 }
 
@@ -158,6 +159,8 @@ func SymbolsFromPlan(p *plan.Plan) AvailableSymbols {
 		case "mcp_server":
 			symbols.MCPTools = append(symbols.MCPTools, mcpServerSymbols(node, address, "tool_ids")...)
 			symbols.MCPResources = append(symbols.MCPResources, mcpServerSymbols(node, address, "resource_ids")...)
+		case "arbitrator":
+			symbols.Arbitrators = append(symbols.Arbitrators, address)
 		}
 	}
 
@@ -178,6 +181,7 @@ func SymbolsFromPlan(p *plan.Plan) AvailableSymbols {
 	symbols.Tools = uniqueSorted(symbols.Tools)
 	symbols.MCPTools = uniqueSorted(symbols.MCPTools)
 	symbols.MCPResources = uniqueSorted(symbols.MCPResources)
+	symbols.Arbitrators = uniqueSorted(symbols.Arbitrators)
 	return symbols
 }
 

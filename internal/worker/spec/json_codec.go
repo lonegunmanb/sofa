@@ -142,16 +142,22 @@ func (q QCConfig) MarshalJSON() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	arb, err := encodeCtyValue(q.Arbitrator)
+	if err != nil {
+		return nil, err
+	}
 	return json.Marshal(struct {
 		alias
 		Criteria      *wireCtyValue `json:"Criteria,omitempty"`
 		Harness       *wireCtyValue `json:"Harness,omitempty"`
 		ModelProvider *wireCtyValue `json:"ModelProvider,omitempty"`
+		Arbitrator    *wireCtyValue `json:"Arbitrator,omitempty"`
 	}{
 		alias:         alias(q),
 		Criteria:      crit,
 		Harness:       har,
 		ModelProvider: mp,
+		Arbitrator:    arb,
 	})
 }
 
@@ -163,6 +169,7 @@ func (q *QCConfig) UnmarshalJSON(data []byte) error {
 		Criteria      *wireCtyValue `json:"Criteria,omitempty"`
 		Harness       *wireCtyValue `json:"Harness,omitempty"`
 		ModelProvider *wireCtyValue `json:"ModelProvider,omitempty"`
+		Arbitrator    *wireCtyValue `json:"Arbitrator,omitempty"`
 	}
 	if err := json.Unmarshal(data, &wire); err != nil {
 		return err
@@ -176,6 +183,9 @@ func (q *QCConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	if q.ModelProvider, err = decodeCtyValue(wire.ModelProvider); err != nil {
+		return err
+	}
+	if q.Arbitrator, err = decodeCtyValue(wire.Arbitrator); err != nil {
 		return err
 	}
 	return nil

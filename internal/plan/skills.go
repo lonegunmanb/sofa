@@ -17,8 +17,8 @@ import (
 )
 
 // NormalizeSkillDirectories validates and normalizes all known skill_directories
-// entries on worker, dynamic_worker, serialized_worker, and qc configs across planned (and child modules),
-// without mutating the input Plan.
+// entries on worker, dynamic_worker, serialized_worker, qc, and arbitrator expert configs
+// across planned (and child modules), without mutating the input Plan.
 func NormalizeSkillDirectories(planned *Plan, source ArchiveSource) (*Plan, error) {
 	if planned == nil {
 		return nil, fmt.Errorf("plan is nil")
@@ -176,6 +176,14 @@ func (n *skillNormalizer) normalizePlan(p *Plan, defaultBundleBase, moduleSource
 			if changed {
 				node.Config = updatedCfg
 			}
+		case "arbitrator":
+			updatedCfg, changed, err := n.normalizeArbitratorConfig(node.Address, node.CanonicalAddress, node.Config, base, moduleSourceDir)
+			if err != nil {
+				return nil, err
+			}
+			if changed {
+				node.Config = updatedCfg
+			}
 		case "module":
 			if node.Module != nil && node.Module.Plan != nil {
 				childBase := node.Module.BundlePath
@@ -290,22 +298,121 @@ func (n *skillNormalizer) normalizeWorkerConfig(
 		qcVal := unmarked.GetAttr("qc")
 		if qcVal != cty.NilVal && qcVal.IsKnown() && !qcVal.IsNull() {
 			qcUnmarked, qcMarks := qcVal.Unmark()
-			if qcUnmarked.Type().IsObjectType() && qcUnmarked.Type().HasAttribute("skill_directories") {
-				updatedQCList, qcChanged, err := n.normalizeSkillDirList(displayAddr, qcUnmarked.GetAttr("skill_directories"), moduleBundlePath, moduleSourceDir)
-				if err != nil {
-					return cty.NilVal, false, err
+			if qcUnmarked.Type().IsObjectType() {
+				var qcAttrs map[string]cty.Value
+				if qcUnmarked.Type().HasAttribute("skill_directories") {
+					updatedQCList, qcChanged, err := n.normalizeSkillDirList(displayAddr, qcUnmarked.GetAttr("skill_directories"), moduleBundlePath, moduleSourceDir)
+					if err != nil {
+						return cty.NilVal, false, err
+					}
+					if qcChanged {
+						qcAttrs = qcUnmarked.AsValueMap()
+						qcAttrs["skill_directories"] = updatedQCList
+					}
 				}
-				if qcChanged {
+				// The inline duo-review snapshot carries its own copy of both experts' skill
+				// directories, which the remote sandbox must resolve exactly like the node's.
+				if qcUnmarked.Type().HasAttribute("arbitrator_config") {
+					arbitratorVal := qcUnmarked.GetAttr("arbitrator_config")
+					updatedArbitrator, arbitratorChanged, err := n.normalizeExpertSkillDirs(displayAddr+".arbitrator_config", arbitratorVal, moduleBundlePath, moduleSourceDir)
+					if err != nil {
+						return cty.NilVal, false, err
+					}
+					if arbitratorChanged {
+						if qcAttrs == nil {
+							qcAttrs = qcUnmarked.AsValueMap()
+						}
+						qcAttrs["arbitrator_config"] = updatedArbitrator
+					}
+				}
+				if qcAttrs != nil {
 					if attrs == nil {
 						attrs = unmarked.AsValueMap()
 					}
-					qcAttrs := qcUnmarked.AsValueMap()
-					qcAttrs["skill_directories"] = updatedQCList
 					attrs["qc"] = cty.ObjectVal(qcAttrs).WithMarks(qcMarks)
 					changed = true
 				}
 			}
 		}
+	}
+
+	if !changed {
+		return cfg, false, nil
+	}
+	return cty.ObjectVal(attrs).WithMarks(cfgMarks), true, nil
+}
+
+// normalizeArbitratorConfig normalizes skill_directories inside both expert blocks of an
+// arbitrator node, preserving list order and value marks.
+func (n *skillNormalizer) normalizeArbitratorConfig(
+	addr, canonicalAddr string,
+	cfg cty.Value,
+	moduleBundlePath, moduleSourceDir string,
+) (cty.Value, bool, error) {
+	if cfg == cty.NilVal || !cfg.IsKnown() || cfg.IsNull() {
+		return cfg, false, nil
+	}
+	unmarked, _ := cfg.Unmark()
+	if !unmarked.Type().IsObjectType() {
+		return cfg, false, nil
+	}
+
+	displayAddr := canonicalAddr
+	if displayAddr == "" {
+		displayAddr = addr
+	}
+
+	return n.normalizeExpertSkillDirs(displayAddr, cfg, moduleBundlePath, moduleSourceDir)
+}
+
+// normalizeExpertSkillDirs normalizes skill_directories of both inline expert snapshots in a
+// planned arbitrator config or in a worker's `qc.arbitrator_config`.
+func (n *skillNormalizer) normalizeExpertSkillDirs(
+	displayAddr string,
+	cfg cty.Value,
+	moduleBundlePath, moduleSourceDir string,
+) (cty.Value, bool, error) {
+	if cfg == cty.NilVal || !cfg.IsKnown() || cfg.IsNull() {
+		return cfg, false, nil
+	}
+	unmarked, cfgMarks := cfg.Unmark()
+	if !unmarked.Type().IsObjectType() {
+		return cfg, false, nil
+	}
+
+	var attrs map[string]cty.Value
+	changed := false
+	for _, expert := range []string{"expert1", "expert2"} {
+		if !unmarked.Type().HasAttribute(expert) {
+			continue
+		}
+		expertVal := unmarked.GetAttr(expert)
+		if expertVal == cty.NilVal || !expertVal.IsKnown() || expertVal.IsNull() {
+			continue
+		}
+		expertUnmarked, expertMarks := expertVal.Unmark()
+		if !expertUnmarked.Type().IsObjectType() || !expertUnmarked.Type().HasAttribute("skill_directories") {
+			continue
+		}
+		updatedList, listChanged, err := n.normalizeSkillDirList(
+			displayAddr+"."+expert,
+			expertUnmarked.GetAttr("skill_directories"),
+			moduleBundlePath,
+			moduleSourceDir,
+		)
+		if err != nil {
+			return cty.NilVal, false, err
+		}
+		if !listChanged {
+			continue
+		}
+		if attrs == nil {
+			attrs = unmarked.AsValueMap()
+		}
+		expertAttrs := expertUnmarked.AsValueMap()
+		expertAttrs["skill_directories"] = updatedList
+		attrs[expert] = cty.ObjectVal(expertAttrs).WithMarks(expertMarks)
+		changed = true
 	}
 
 	if !changed {

@@ -209,6 +209,11 @@ type StartNodeRequest struct {
 	// AllocatedDevices carries the accelerator devices leased to this execution. It only drives
 	// per-device CDI flags and host-level CUDA_VISIBLE_DEVICES isolation (slice 065).
 	AllocatedDevices []sandboxspec.AllocatedDevice `json:"allocated_devices,omitempty"`
+	// ArbitrationDirective carries the human ruling that unblocks a duo_review arbitration pause
+	// (slice 157); the runner consumes it in slice 158.
+	ArbitrationDirective *runner.ArbitrationResumeDirective `json:"arbitration_directive,omitempty"`
+	// ArbitrationCompleted marks that the single duo_review arbitration already ran for this node.
+	ArbitrationCompleted bool `json:"arbitration_completed,omitempty"`
 }
 
 // StartNodeResponse acknowledges asynchronous acceptance of a node task.
@@ -1054,30 +1059,32 @@ func (d *WorkerDaemon) runNodeTask(
 		}
 
 		execReq := runner.NodeExecutionRequest{
-			RunID:            req.RunID,
-			NodeAddr:         req.NodeAddr,
-			Epoch:            req.Epoch,
-			RepoURL:          req.RepoURL,
-			BasedSource:      req.BasedSource,
-			BaseSHA:          req.BaseSHA,
-			Auth:             req.Auth,
-			Worker:           req.Worker,
-			SystemPrompt:     req.SystemPrompt,
-			Prompt:           req.Prompt,
-			QCPrompt:         req.QCPrompt,
-			Sandboxes:        req.Sandboxes,
-			Harnesses:        req.Harnesses,
-			ModelProviders:   req.ModelProviders,
-			MCPServers:       req.MCPServers,
-			MCPResources:     req.MCPResources,
-			Tools:            req.Tools,
-			ToolEnvs:         req.ToolEnvs,
-			Imports:          req.Imports,
-			AllocatedDevices: req.AllocatedDevices,
-			BundleDir:        bundleDir,
-			TempRoot:         strings.TrimSpace(d.opts.TempDir),
-			HostOS:           runtime.GOOS,
-			TargetPlatform:   req.TargetPlatform,
+			RunID:                req.RunID,
+			NodeAddr:             req.NodeAddr,
+			Epoch:                req.Epoch,
+			RepoURL:              req.RepoURL,
+			BasedSource:          req.BasedSource,
+			BaseSHA:              req.BaseSHA,
+			Auth:                 req.Auth,
+			Worker:               req.Worker,
+			SystemPrompt:         req.SystemPrompt,
+			Prompt:               req.Prompt,
+			QCPrompt:             req.QCPrompt,
+			Sandboxes:            req.Sandboxes,
+			Harnesses:            req.Harnesses,
+			ModelProviders:       req.ModelProviders,
+			MCPServers:           req.MCPServers,
+			MCPResources:         req.MCPResources,
+			Tools:                req.Tools,
+			ToolEnvs:             req.ToolEnvs,
+			Imports:              req.Imports,
+			AllocatedDevices:     req.AllocatedDevices,
+			ArbitrationDirective: req.ArbitrationDirective,
+			ArbitrationCompleted: req.ArbitrationCompleted,
+			BundleDir:            bundleDir,
+			TempRoot:             strings.TrimSpace(d.opts.TempDir),
+			HostOS:               runtime.GOOS,
+			TargetPlatform:       req.TargetPlatform,
 			PluginResolveOpts: harnessinstaller.ResolveOptions{
 				PluginDir:          strings.TrimSpace(d.opts.PluginDir),
 				LockFile:           lockFile,

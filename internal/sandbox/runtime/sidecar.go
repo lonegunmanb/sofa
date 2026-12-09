@@ -319,9 +319,13 @@ func BuildSidecarRunArgs(layout SessionMountLayout, sidecarName, sockVol, tmpVol
 	}
 	args = append(args, "-e", "HOME=/tmp/sofa-home", "-e", "TMPDIR=/tmp")
 
-	// The sidecar owns the published plugin port because the primary container shares its netns.
+	// The sidecar owns every published plugin port because the primary container shares its netns,
+	// and each expert role needs its own loopback port to avoid a listener collision.
 	if layout.PublishPluginPort {
 		args = append(args, "-p", fmt.Sprintf("127.0.0.1::%d", ContainerPluginPort))
+		for _, extraPort := range layout.ExtraPluginPorts {
+			args = append(args, "-p", extraPluginPortPublishFlag(extraPort))
+		}
 	}
 
 	if nesting.Privileged {

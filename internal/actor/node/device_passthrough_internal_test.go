@@ -29,7 +29,7 @@ func TestBuildDaemonStartNodeRequestForwardsLeaseAllocation(t *testing.T) {
 	}
 	spec := &DispatchSpec{RunID: "run-1", NodeAddr: "node-1"}
 
-	req := buildDaemonStartNodeRequest(spec, 7, claim, nil, nil, nil)
+	req := buildDaemonStartNodeRequest(spec, 7, claim, nil, nil, nil, nil, false)
 
 	require.Equal(t, []sandboxspec.AllocatedDevice{nvidiaGPU("0"), nvidiaGPU("1")}, req.AllocatedDevices)
 	assert.Equal(t, uint64(7), req.Epoch)
@@ -45,7 +45,7 @@ func TestBuildDaemonStartNodeRequestFallsBackToDispatchAllocation(t *testing.T) 
 		AllocatedDevices: []sandboxspec.AllocatedDevice{nvidiaGPU("GPU-abc")},
 	}
 
-	req := buildDaemonStartNodeRequest(spec, 1, claim, nil, nil, nil)
+	req := buildDaemonStartNodeRequest(spec, 1, claim, nil, nil, nil, nil, false)
 
 	require.Equal(t, []sandboxspec.AllocatedDevice{nvidiaGPU("GPU-abc")}, req.AllocatedDevices)
 }
@@ -56,7 +56,7 @@ func TestBuildDaemonStartNodeRequestKeepsNoAllocationNil(t *testing.T) {
 	claim := &registry.ClaimSlotResp{Granted: true, LeaseID: "lease-1"}
 	spec := &DispatchSpec{RunID: "run-1", NodeAddr: "node-1"}
 
-	req := buildDaemonStartNodeRequest(spec, 1, claim, nil, nil, nil)
+	req := buildDaemonStartNodeRequest(spec, 1, claim, nil, nil, nil, nil, false)
 
 	assert.Nil(t, req.AllocatedDevices)
 }
@@ -71,7 +71,7 @@ func TestBuildDaemonStartNodeRequestCopiesAllocation(t *testing.T) {
 	}
 	spec := &DispatchSpec{RunID: "run-1", NodeAddr: "node-1"}
 
-	req := buildDaemonStartNodeRequest(spec, 1, claim, nil, nil, nil)
+	req := buildDaemonStartNodeRequest(spec, 1, claim, nil, nil, nil, nil, false)
 	claim.AllocatedDevices[0].ID = "9"
 
 	assert.Equal(t, "0", req.AllocatedDevices[0].ID)

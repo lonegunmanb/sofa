@@ -1394,6 +1394,7 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 		}, nil
 	}
 
+	appendGatekeeperResult(spec, gk.Name, exitCode, stdout, stderr)
 	return nil, nil
 }
 
@@ -1441,6 +1442,8 @@ func (e *PodmanEngine) execGatekeeper(ctx context.Context, spec GatekeeperRunSpe
 			Stderr:           result.Stderr,
 		}, nil
 	}
+
+	appendGatekeeperResult(spec, gk.Name, result.ExitCode, result.Stdout, result.Stderr)
 	return nil, nil
 }
 
@@ -1786,10 +1789,11 @@ func normalizeSlashPath(raw string) string {
 	return cleaned
 }
 
-// nodeContainerRoleMounts renders the both-role bind mounts of a shared node container: the work
-// and qc harness/skills/tools/session-store trees are mounted at distinct container paths so the
-// two roles never share state.
-func nodeContainerRoleMounts(spec NodeContainerSpec) []BindMount {
+// BuildNodeContainerMounts renders the role bind mounts of a shared node container: the work and qc
+// harness/skills/tools/session-store trees are mounted at distinct container paths so the two roles
+// never share state, and the optional expert1/expert2 trees of duo_review arbitration follow the
+// exact same shape when configured.
+func BuildNodeContainerMounts(spec NodeContainerSpec) []BindMount {
 	// An unconfigured tool-ipc root must not become a mount: the bind happens through the
 	// sanitized-clone path that legitimately drops every empty source.
 	mounts := []BindMount{
@@ -1803,6 +1807,16 @@ func nodeContainerRoleMounts(spec NodeContainerSpec) []BindMount {
 		{Source: spec.QCSessionStoreDir, Target: "/.sofa/session-store/" + NodeQCRole, ReadOnly: false},
 		{Source: spec.WorkToolIPCDir, Target: NodeWorkToolIPCDir, ReadOnly: false},
 		{Source: spec.QCToolIPCDir, Target: NodeQCToolIPCDir, ReadOnly: false},
+		{Source: spec.Expert1HarnessDir, Target: "/.sofa/harness/" + NodeExpert1Role, ReadOnly: true},
+		{Source: spec.Expert1SkillsDir, Target: "/.sofa/skills/" + NodeExpert1Role, ReadOnly: true},
+		{Source: spec.Expert1ToolsDir, Target: "/.sofa/tools/" + NodeExpert1Role, ReadOnly: true},
+		{Source: spec.Expert1SessionStoreDir, Target: "/.sofa/session-store/" + NodeExpert1Role, ReadOnly: false},
+		{Source: spec.Expert1ToolIPCDir, Target: NodeExpert1ToolIPCDir, ReadOnly: false},
+		{Source: spec.Expert2HarnessDir, Target: "/.sofa/harness/" + NodeExpert2Role, ReadOnly: true},
+		{Source: spec.Expert2SkillsDir, Target: "/.sofa/skills/" + NodeExpert2Role, ReadOnly: true},
+		{Source: spec.Expert2ToolsDir, Target: "/.sofa/tools/" + NodeExpert2Role, ReadOnly: true},
+		{Source: spec.Expert2SessionStoreDir, Target: "/.sofa/session-store/" + NodeExpert2Role, ReadOnly: false},
+		{Source: spec.Expert2ToolIPCDir, Target: NodeExpert2ToolIPCDir, ReadOnly: false},
 	}
 	out := mounts[:0]
 	for _, m := range mounts {
@@ -1838,6 +1852,13 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 			"node container plugin socket directory is required for host OS %q with runtime %q",
 			hostOS, spec.Sandbox.Runtime)
 	}
+	// Validated on both paths so a bogus extra port can never reach the runtime, but only
+	// forwarded when the container publishes ports at all: a linux unix-socket container binds the
+	// shared socket directory, where an extra TCP listener has no meaning.
+	extraPorts, err := normalizeExtraPluginPorts(spec.ExtraPluginPorts)
+	if err != nil {
+		return SessionMountLayout{}, err
+	}
 	layout := SessionMountLayout{
 		Sandbox:              spec.Sandbox,
 		HostOS:               hostOS,
@@ -1856,8 +1877,11 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 		ArtifactsDir:         spec.ArtifactsDir,
 		ReadOnlyArtifacts:    false,
 		NestingStorageVolume: spec.NestingStorageVolume,
-		RoleMounts:           nodeContainerRoleMounts(spec),
+		RoleMounts:           BuildNodeContainerMounts(spec),
 		AllocatedDevices:     spec.AllocatedDevices,
+	}
+	if publishPort {
+		layout.ExtraPluginPorts = extraPorts
 	}
 	// When the port is published the container cannot see the host socket directory, so the mount
 	// is dropped; every other runtime bind-mounts it and creates a fresh unix socket per round.
@@ -1966,6 +1990,21 @@ func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContaine
 			return NodeContainerHandle{}, claimErr
 		}
 		handle.HostPluginPort = port
+		if len(layout.ExtraPluginPorts) > 0 {
+			extraPorts := make(map[int]int, len(layout.ExtraPluginPorts))
+			for _, containerPort := range layout.ExtraPluginPorts {
+				extraAddr, extraErr := e.Port(ctx, name, containerPort)
+				if extraErr != nil {
+					return NodeContainerHandle{}, extraErr
+				}
+				hostPort, extraErr := parseHostPort(extraAddr)
+				if extraErr != nil {
+					return NodeContainerHandle{}, extraErr
+				}
+				extraPorts[containerPort] = hostPort
+			}
+			handle.ExtraHostPluginPorts = extraPorts
+		}
 	}
 	committed = true
 	return handle, nil

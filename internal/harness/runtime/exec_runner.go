@@ -39,8 +39,13 @@ type ExecRunnerSpec struct {
 	WorkingDir string
 	// PluginSocketDir is the host directory bind-mounted at /.sofa/plugin on Linux.
 	PluginSocketDir string
-	// HostPluginPort is the discovered host port published for 127.0.0.1:19500.
+	// HostPluginPort is the discovered host port published for ContainerPluginPort.
 	HostPluginPort int
+	// ContainerPluginPort is the loopback listener port inside the container. A zero value falls
+	// back to sandboxruntime.ContainerPluginPort (19500); the expert roles of duo_review
+	// arbitration use ContainerExpert1PluginPort (19501) and ContainerExpert2PluginPort (19502) so
+	// three harnesses can run concurrently without colliding.
+	ContainerPluginPort int
 	// UseTCPPlugin forces the loopback TCP plugin transport on a Linux host. It is set for
 	// isolated-kernel runtimes (Kata MicroVM, gVisor Sentry), which cannot forward a host
 	// AF_UNIX connect() across the kernel boundary.
@@ -61,6 +66,7 @@ type ExecContainerRunner struct {
 	useTCP        bool
 	hostSocketDir string
 	hostPort      int
+	containerPort int
 	entrypoint    string
 	args          []string
 	logger        hclog.Logger
@@ -102,6 +108,12 @@ func (s ExecRunnerSpec) normalize() (ExecRunnerSpec, error) {
 	if out.Entrypoint == "" {
 		return ExecRunnerSpec{}, errors.New("harness entrypoint is required for exec launch")
 	}
+	if out.ContainerPluginPort == 0 {
+		out.ContainerPluginPort = sandboxruntime.ContainerPluginPort
+	}
+	if out.ContainerPluginPort < 0 || out.ContainerPluginPort > 65535 {
+		return ExecRunnerSpec{}, fmt.Errorf("container plugin port %d must be a valid TCP port", s.ContainerPluginPort)
+	}
 	out.HostOS = strings.TrimSpace(s.HostOS)
 	if out.HostOS == "" {
 		out.HostOS = goruntime.GOOS
@@ -128,7 +140,7 @@ func newExecContainerRunner(logger hclog.Logger, cmd *exec.Cmd, spec ExecRunnerS
 	if cmd != nil {
 		srcEnv = cmd.Env
 	}
-	handshakeEnv := buildContainerHandshakeEnv(srcEnv, norm.tcpMode())
+	handshakeEnv := buildContainerHandshakeEnv(srcEnv, norm.tcpMode(), norm.ContainerPluginPort)
 	if !norm.tcpMode() && !hasEnvKey(handshakeEnv, "PLUGIN_UNIX_SOCKET_DIR") {
 		handshakeEnv = append(handshakeEnv, "PLUGIN_UNIX_SOCKET_DIR="+sandboxruntime.ContainerPluginDir)
 	}
@@ -147,6 +159,7 @@ func newExecContainerRunner(logger hclog.Logger, cmd *exec.Cmd, spec ExecRunnerS
 		useTCP:        norm.tcpMode(),
 		hostSocketDir: norm.PluginSocketDir,
 		hostPort:      norm.HostPluginPort,
+		containerPort: norm.ContainerPluginPort,
 		entrypoint:    norm.Entrypoint,
 		args:          args,
 		logger:        logger,
@@ -317,7 +330,7 @@ func (r *ExecContainerRunner) PluginToHost(pluginNet, pluginAddr string) (string
 		return pluginNet, pluginAddr, nil
 	}
 	host, port, err := net.SplitHostPort(strings.TrimSpace(pluginAddr))
-	_, expectedPort, _ := net.SplitHostPort(containerPluginTCPAddr())
+	_, expectedPort, _ := net.SplitHostPort(containerPluginTCPAddrFor(r.containerPort))
 	if err != nil || port != expectedPort {
 		return pluginNet, pluginAddr, nil
 	}
@@ -355,12 +368,15 @@ func (r *ExecContainerRunner) HostToPlugin(hostNet, hostAddr string) (string, st
 	if strings.TrimSpace(hostAddr) != "127.0.0.1:"+strconv.Itoa(r.hostPort) {
 		return hostNet, hostAddr, nil
 	}
-	return "tcp", containerPluginTCPAddr(), nil
+	return "tcp", containerPluginTCPAddrFor(r.containerPort), nil
 }
 
-// containerPluginTCPAddr is the single loopback listener address of a non-Linux node container.
-func containerPluginTCPAddr() string {
-	return "127.0.0.1:" + strconv.Itoa(sandboxruntime.ContainerPluginPort)
+// containerPluginTCPAddrFor renders the in-container loopback listener address of one plugin role.
+func containerPluginTCPAddrFor(containerPort int) string {
+	if containerPort <= 0 {
+		containerPort = sandboxruntime.ContainerPluginPort
+	}
+	return "127.0.0.1:" + strconv.Itoa(containerPort)
 }
 
 // containerPluginSocketRel extracts the socket file name of a container-side unix address that

@@ -211,6 +211,9 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
+	// A configured duo_review arbitrator changes the QC loop shape for the whole execution: the
+	// Worker<->QC negotiation is disabled, and two independent read-only experts may run once.
+	duo := duoReviewConfig(req.Worker.QC)
 
 	workIsHost := sandboxspec.HostRuntime == workSandbox.Runtime
 	qcIsHost := workIsHost
@@ -313,7 +316,15 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	toolIPCRoot := filepath.Join(execRoot, "tool-ipc")
 	workToolIPCDir := filepath.Join(toolIPCRoot, sandboxruntime.NodeWorkRole)
 	qcToolIPCDir := filepath.Join(toolIPCRoot, sandboxruntime.NodeQCRole)
+	var expert1Paths, expert2Paths expertRolePaths
 	execRootDirs := []string{workStoreDir, qcStoreDir, workToolsDir, qcToolsDir, toolIPCRoot, workToolIPCDir, qcToolIPCDir}
+	if duo != nil {
+		expert1Paths = expertRolePathsFor(execRoot, sandboxruntime.NodeExpert1Role)
+		expert2Paths = expertRolePathsFor(execRoot, sandboxruntime.NodeExpert2Role)
+		for _, paths := range []expertRolePaths{expert1Paths, expert2Paths} {
+			execRootDirs = append(execRootDirs, paths.StoreDir, paths.ToolsDir, paths.SkillsDir, paths.ToolIPCDir)
+		}
+	}
 	switch {
 	case !workIsHost:
 		// Container mode mounts one shared node container, so the role trees and the cross-round
@@ -334,7 +345,11 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	if !workIsHost {
 		// A non-root container user must be able to traverse into the channel root but never list
 		// it; the per-call directory is widened separately at call time.
-		for _, dir := range []string{toolIPCRoot, workToolIPCDir, qcToolIPCDir} {
+		ipcDirs := []string{toolIPCRoot, workToolIPCDir, qcToolIPCDir}
+		if duo != nil {
+			ipcDirs = append(ipcDirs, expert1Paths.ToolIPCDir, expert2Paths.ToolIPCDir)
+		}
+		for _, dir := range ipcDirs {
 			if chmodErr := os.Chmod(dir, 0o711); chmodErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: chmodErr.Error()}, fmt.Errorf("prepare tool ipc dir %q: %w", dir, chmodErr)
 			}
@@ -361,6 +376,9 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	}
 
 	artSvc := r.artifactService()
+	// The artifact declarations are needed by the approve_e2 fast path, which publishes before any
+	// container, nesting workspace or import staging exists.
+	artifactDecls := sortedArtifactDecls(req.Worker.Artifacts)
 	ckptMgr, err := checkpoint.NewManager(checkpoint.ManagerConfig{
 		RunID:       req.RunID,
 		NodeAddr:    req.NodeAddr,
@@ -398,6 +416,21 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	var recoveredQCPrompt string
 	var restoredCheckpointSeq uint64
 	recRes, recErr := ckptMgr.RecoverLatestAligned(ctx, req.Epoch, workspaceDir, artifactsDir)
+	directive := req.ArbitrationDirective
+	approveE2 := directive != nil && directive.Action == ArbitrationDirectiveApproveE2
+	if approveE2 {
+		// approve_e2 publishes the frozen e2 tree verbatim. Without a real aligned e2 checkpoint the
+		// ordinary ErrNoAlignedCheckpoint fallback would check out baseSHA and publish an empty tree
+		// as the approved work, so the directive is a hard failure instead.
+		if recErr != nil {
+			failErr := fmt.Errorf("worker runner: approve_e2 requires a restorable e2 checkpoint: %w", recErr)
+			return NodeOutcome{Status: StatusFailed, FailureReason: failErr.Error()}, failErr
+		}
+		if recRes.Record.Seq == 0 {
+			failErr := errors.New("worker runner: approve_e2 requires a restorable e2 checkpoint: restored checkpoint sequence is zero")
+			return NodeOutcome{Status: StatusFailed, FailureReason: failErr.Error()}, failErr
+		}
+	}
 	switch {
 	case recErr == nil:
 		// The watermark is the checkpoint recovery actually aligned the workspace to. It may be older
@@ -437,6 +470,32 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 			}
 			if len(qcLedger.OpenBlockerIssuesSnapshot()) > 0 {
 				recoveredQCPrompt = formatRecoveredQCPrompt(qcLedger)
+			}
+		}
+	}
+	// Arbitration is a once-per-execution decision. Both flags live in the persisted QC ledger so
+	// an e3 crash or an ordinary human pause can never rerun the experts.
+	arbitrationExecuted := req.ArbitrationCompleted || directive != nil || (qcLedger != nil && qcLedger.ArbitrationExecuted())
+	forceFreshNextQC := qcLedger != nil && qcLedger.PendingFreshQC()
+
+	// A human ruling that adopts an expert plan or supplies a clarification resumes directly at e3:
+	// the round watermark becomes the round the experts arbitrated, so the next QC increment is e3,
+	// and the Work prompt carries the human-selected plan instead of the stale QC remediation hints.
+	resumeRound := 0
+	resumeArbitrationWorkPrompt := ""
+	freshQCHumanDecision := ""
+	freshQCHumanPlan := ""
+	if directive != nil && !approveE2 {
+		resumeRound = directive.TriggerRound
+		resumeArbitrationWorkPrompt = formatArbitrationResumeWorkPrompt(req, qcCriteria, qcLedger, directive)
+		freshQCHumanDecision, freshQCHumanPlan = arbitrationFreshQCHumanNotice(directive)
+		if duo != nil {
+			forceFreshNextQC = duo.FreshQCAfterArbitration
+		}
+		if qcLedger != nil {
+			qcLedger.MarkArbitrationExecuted(forceFreshNextQC)
+			if persistErr := r.persistQCLedger(ctx, req.Epoch, qcLedger); persistErr != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: persistErr.Error()}, persistErr
 			}
 		}
 	}
@@ -482,6 +541,18 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	}
 
 	var nesting *nestingWorkspace
+	if approveE2 {
+		// Nothing below this point is needed: the human approved the frozen e2 tree, so no nesting
+		// workspace, import staging, container or session may be created before publishing it.
+		var approvedResult json.RawMessage
+		if directive.ResultJSON != nil {
+			approvedResult = append(json.RawMessage(nil), directive.ResultJSON...)
+		}
+		return r.publishApprovedE2(
+			ctx, req, ckptMgr, artSvc, basedSource, baseSHA, restoredCheckpointSeq,
+			workspaceDir, artifactsDir, artifactDecls, approvedResult,
+		)
+	}
 	if nestingActive {
 		nesting, err = newNestingWorkspace(ctx, execRoot, workspaceDir, r.deps.GitAdapter)
 		if err != nil {
@@ -553,12 +624,35 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	// QC round. Teardown is deferred immediately after a successful start and runs under its own
 	// timeout, so success, failure, cancellation and pause all release the container.
 	var nodeContainer *NodeContainerTarget
+	var expert1Resolved, expert2Resolved *resolvedDuoReviewExpert
+	if duo != nil {
+		e1, resolveErr := r.resolveDuoReviewExpert(duoReviewArbitrationParams{
+			Req:             req,
+			ExecRoot:        execRoot,
+			HasWorkProvider: hasWorkProvider,
+			WorkProvider:    workProvider,
+		}, sandboxruntime.NodeExpert1Role, duo.Expert1)
+		if resolveErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: resolveErr.Error()}, resolveErr
+		}
+		e2, resolveErr := r.resolveDuoReviewExpert(duoReviewArbitrationParams{
+			Req:             req,
+			ExecRoot:        execRoot,
+			HasWorkProvider: hasWorkProvider,
+			WorkProvider:    workProvider,
+		}, sandboxruntime.NodeExpert2Role, duo.Expert2)
+		if resolveErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: resolveErr.Error()}, resolveErr
+		}
+		expert1Resolved = &e1
+		expert2Resolved = &e2
+	}
 	if !workIsHost {
 		qcHarnessForNode, nodeHarnessErr := nodeQCHarnessForContainer(req, qcCriteria)
 		if nodeHarnessErr != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: nodeHarnessErr.Error()}, nodeHarnessErr
 		}
-		target, nodeErr := r.startNodeContainerForEpoch(ctx, nodeContainerStartParams{
+		startParams := nodeContainerStartParams{
 			Req:                  req,
 			Sandbox:              workSandbox,
 			Platform:             workPlatform,
@@ -580,7 +674,20 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 			WorkHarness:          workHarness,
 			QCHarness:            qcHarnessForNode,
 			NestingStorageVolume: workStoreVolume,
-		})
+		}
+		if duo != nil {
+			startParams.Expert1Harness = &expert1Resolved.Harness
+			startParams.Expert1SkillsDir = expert1Paths.SkillsDir
+			startParams.Expert1ToolsDir = expert1Paths.ToolsDir
+			startParams.Expert1StoreDir = expert1Paths.StoreDir
+			startParams.Expert1ToolIPCDir = expert1Paths.ToolIPCDir
+			startParams.Expert2Harness = &expert2Resolved.Harness
+			startParams.Expert2SkillsDir = expert2Paths.SkillsDir
+			startParams.Expert2ToolsDir = expert2Paths.ToolsDir
+			startParams.Expert2StoreDir = expert2Paths.StoreDir
+			startParams.Expert2ToolIPCDir = expert2Paths.ToolIPCDir
+		}
+		target, nodeErr := r.startNodeContainerForEpoch(ctx, startParams)
 		if nodeErr != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: nodeErr.Error()}, nodeErr
 		}
@@ -594,7 +701,6 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		}()
 	}
 
-	artifactDecls := sortedArtifactDecls(req.Worker.Artifacts)
 	workBindings, workGoTools, err := resolveToolBindings(req.Worker.ToolIDs, req.Worker.TerminateToolID, req.Worker.ToolUses, req.Tools, req.ToolEnvs)
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
@@ -648,12 +754,16 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		lastDiary         *session.DiaryInput
 		resultJSON        json.RawMessage
 		reworkPrompt      string
+		gatekeeperResults []sandboxruntime.GatekeeperRunResult
 		artifactReworks   int
 		gatekeeperReworks int
 		qcRound           int
 		workAttempt       int
 		gatekeeperAttempt int
 	)
+	// An arbitration resume continues after round TriggerRound, so the next QC round it reaches is
+	// TriggerRound+1 (the e3 round) and never re-opens e1/e2.
+	qcRound = resumeRound
 
 	// emitGatekeeper publishes a host-only gatekeeper lifecycle event attributed to the 1-based
 	// gatekeeper attempt so the log stream can attribute every line to its emitter.
@@ -705,6 +815,10 @@ workQCLoop:
 		if lastWorkSessionID != "" {
 			resumeID = lastWorkSessionID
 			turnPrompt = reworkPrompt
+		} else if resumeArbitrationWorkPrompt != "" {
+			// The human ruling replaces the QC remediation hints entirely: only the interleaved
+			// timeline is appended so a stale RepairHint can never leak into the e3 turn.
+			turnPrompt = appendPromptSection(resumeArbitrationWorkPrompt, diaryContext)
 		} else {
 			// The interleaved timeline is the single diary view: it replaces journalDiaryPrompt
 			// entirely, so HistorySummaryStyle text and the timeline can never both appear.
@@ -946,7 +1060,7 @@ workQCLoop:
 		// workspace in place and is guarded by containerQCWorkspace snapshots.
 		var hostQC *hostQCWorkspace
 		if qcIsHost && req.Worker.QC != nil && (len(req.Worker.QC.Gatekeepers) > 0 || len(qcCriteria) > 0) {
-			hostQC, err = r.prepareHostQCWorkspace(ctx, execRoot, workspaceDir, hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}, qcRound+1)
+			hostQC, err = r.prepareHostQCWorkspace(ctx, execRoot, sandboxruntime.NodeQCRole, workspaceDir, hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}, qcRound+1)
 			if err != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 			}
@@ -978,6 +1092,7 @@ workQCLoop:
 			// per command instead of once around the whole batch.
 			var gkFail *sandboxruntime.GatekeeperFailure
 			var gkErr error
+			var roundGatekeeperResults []sandboxruntime.GatekeeperRunResult
 			for _, gatekeeper := range req.Worker.QC.Gatekeepers {
 				// Container mode audits the shared node workspace in place, so the pre-command state
 				// is anchored here and restored as soon as that command returns.
@@ -999,6 +1114,7 @@ workQCLoop:
 					// starting short-lived containers, so they observe the same toolchain state as Work.
 					ExistingContainerName: nodeContainerName(nodeContainer),
 					AllocatedDevices:      req.AllocatedDevices,
+					Results:               &roundGatekeeperResults,
 				}, []workerspec.GatekeeperConfig{gatekeeper})
 				if nodeContainer != nil {
 					r.reapNodeContainerProcesses(req)
@@ -1049,6 +1165,8 @@ workQCLoop:
 					FailureReason: formatGatekeeperFailurePrompt(gkFail),
 				}, nil
 			}
+			// Only a fully passing batch becomes the "latest passing" summary experts and fresh QC see.
+			gatekeeperResults = roundGatekeeperResults
 			emitGatekeeper(harnessruntime.EventGatekeeperResult, gatekeeperAttempt, "gatekeeper passed")
 		}
 
@@ -1065,6 +1183,33 @@ workQCLoop:
 			refreshBoard()
 			qcRound++
 			qcLedger.SetCurrentRound(qcRound)
+			// The post-arbitration auditor is stateless: every earlier issue is superseded and the
+			// prompt carries the frozen final diff instead of a resumable QC session.
+			qcPromptOverride := ""
+			if forceFreshNextQC {
+				forceFreshNextQC = false
+				lastQCSessionID = ""
+				qcLedger.SupersedeAllOpenIssues(session.QCSupersededByArbitrationReason, qcRound)
+				if persistErr := r.persistQCLedger(ctx, req.Epoch, qcLedger); persistErr != nil {
+					return NodeOutcome{Status: StatusFailed, FailureReason: persistErr.Error()}, persistErr
+				}
+				freshBase := strings.TrimSpace(baseSHA)
+				diff, headSHA, _, diffErr := r.captureWorkspaceDiff(ctx, qcWorkspaceDir, freshBase, arbitrationDiffLimitBytes)
+				if diffErr != nil {
+					return NodeOutcome{Status: StatusFailed, FailureReason: diffErr.Error()}, diffErr
+				}
+				qcPromptOverride = session.FormatFreshQCArbitrationNotice(session.FreshQCArbitrationInput{
+					SpecPrompt:        req.QCPrompt,
+					Criteria:          qcCriteria,
+					GatekeeperSummary: formatGatekeeperPassSummary(gatekeeperResults),
+					BaseSHA:           freshBase,
+					HeadSHA:           headSHA,
+					Diff:              diff,
+					MaxDiffBytes:      arbitrationDiffLimitBytes,
+					HumanDecision:     freshQCHumanDecision,
+					HumanPlan:         freshQCHumanPlan,
+				})
+			}
 			containerQC, guardErr := captureContainerQCGuard(nodeContainer, workWorkspaceDir, hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}, qcRound, qcWorkspaceRestorerFor(r.deps.GitAdapter))
 			if guardErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: guardErr.Error()}, guardErr
@@ -1101,6 +1246,7 @@ workQCLoop:
 					lastQCHarness = harness
 					lastQCRetry = retry
 				},
+				PromptOverride: qcPromptOverride,
 			})
 			// Workspace writes are restored, never fatal: ignored caches survive while tracked edits
 			// and stray source files are reverted before the artifact/import comparison runs.
@@ -1123,9 +1269,78 @@ workQCLoop:
 			}
 			lastQCSessionID = qcRes.SessionID
 			if qcRes.Verdict.Decision == "revise" {
+				if duo != nil && qcRound == duo.TriggerAfterRound && !arbitrationExecuted {
+					arbitrationExecuted = true
+					arbRes, arbErr := r.runDuoReviewArbitration(ctx, duoReviewArbitrationParams{
+						Req:               req,
+						Round:             qcRound,
+						Criteria:          qcCriteria,
+						Ledger:            qcLedger,
+						QCSummary:         qcRes.Verdict.Summary,
+						ResultJSON:        resultJSON,
+						GatekeeperResults: gatekeeperResults,
+						QCSandbox:         qcSandbox,
+						Platform:          qcPlatform,
+						HostOS:            hostOS,
+						LookupEnv:         lookupEnv,
+						HasWorkProvider:   hasWorkProvider,
+						WorkProvider:      workProvider,
+						ExecRoot:          execRoot,
+						BaseSHA:           baseSHA,
+						WorkspaceDir:      qcWorkspaceDir,
+						ArtifactsDir:      qcArtifactsDir,
+						ImportsDir:        qcImportsDir,
+						NodeContainer:     nodeContainer,
+					})
+					if arbErr != nil {
+						return NodeOutcome{Status: StatusFailed, FailureReason: arbErr.Error()}, arbErr
+					}
+					switch arbRes.Outcome.Action {
+					case session.ArbitrationActionPassOverride:
+						// The experts overruled a false QC rejection: no rework and no fresh audit,
+						// only the final verified publish remains.
+						qcLedger.MarkArbitrationExecuted(false)
+						if persistErr := r.persistQCLedger(ctx, req.Epoch, qcLedger); persistErr != nil {
+							return NodeOutcome{Status: StatusFailed, FailureReason: persistErr.Error()}, persistErr
+						}
+						forceFreshNextQC = false
+						lastQCSessionID = ""
+						break workQCLoop
+					case session.ArbitrationActionProceedE3:
+						qcLedger.MarkArbitrationExecuted(duo.FreshQCAfterArbitration)
+						if persistErr := r.persistQCLedger(ctx, req.Epoch, qcLedger); persistErr != nil {
+							return NodeOutcome{Status: StatusFailed, FailureReason: persistErr.Error()}, persistErr
+						}
+						forceFreshNextQC = duo.FreshQCAfterArbitration
+						lastQCSessionID = ""
+						reworkPrompt = session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
+							SpecPrompt:  req.QCPrompt,
+							Criteria:    qcCriteria,
+							UnmetIssues: qcRes.OpenIssues,
+							Expert1:     &arbRes.Expert1,
+							Expert2:     &arbRes.Expert2,
+						})
+						continue
+					default:
+						// confirm_override_human and escalate_split_human both pause. The pause is
+						// the durable record, so no fresh-QC flag is set.
+						qcLedger.MarkArbitrationExecuted(false)
+						if persistErr := r.persistQCLedger(ctx, req.Epoch, qcLedger); persistErr != nil {
+							return NodeOutcome{Status: StatusFailed, FailureReason: persistErr.Error()}, persistErr
+						}
+						if _, ckptErr := saveCheckpoint(ctx, pauseCheckpointDiary(lastDiary, nil, arbRes.Outcome.Reason)); ckptErr != nil {
+							return NodeOutcome{Status: StatusFailed, FailureReason: ckptErr.Error()}, ckptErr
+						}
+						return NodeOutcome{
+							Status:              StatusWaitingHuman,
+							PauseReason:         arbRes.Outcome.Reason,
+							ArbitrationDecision: arbRes.Payload,
+						}, nil
+					}
+				}
 				if qcRound < req.Worker.QC.MaxQCRounds {
 					maxNegotiationRounds := req.Worker.QC.MaxQCNegotiationRounds
-					if maxNegotiationRounds > 0 {
+					if duo == nil && maxNegotiationRounds > 0 {
 						refreshBoard()
 						directPass, negotiatedRework, negErr := runQCNegotiationLoop(ctx, qcNegotiationLoopConfig{
 							Ledger:       qcLedger,
@@ -1989,6 +2204,9 @@ type qcRoundParams struct {
 	OnSessionConfig func(harnessruntime.SessionConfig)
 	// OnPrepared exposes the resolved QC harness and retry policy for later negotiation turns.
 	OnPrepared func(harnessspec.HarnessConfig, provider.RetryPolicy)
+	// PromptOverride replaces the regular round prompt. The fresh post-arbitration auditor uses it to
+	// receive the frozen BaseSHA..HEAD diff and the two expert opinions in one self-contained turn.
+	PromptOverride string
 }
 
 func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest, p qcRoundParams) (session.QCResult, error) {
@@ -2159,6 +2377,9 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		qcSessionStoreDir = p.SessionStoreDir
 	}
 	qcPrompt := buildQCPrompt(req.QCPrompt, p.Round, p.Criteria, p.Ledger)
+	if strings.TrimSpace(p.PromptOverride) != "" {
+		qcPrompt = p.PromptOverride
+	}
 	qcBaseSession := harnessruntime.SessionConfig{
 		Model:           qcModel,
 		Profile:         qcProfile,

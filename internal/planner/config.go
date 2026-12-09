@@ -14,6 +14,7 @@ import (
 	"github.com/lonegunmanb/go-defaults"
 	"github.com/lonegunmanb/golden"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
+	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/config"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcpspec "github.com/lonegunmanb/sofa/internal/mcp/spec"
@@ -83,6 +84,8 @@ func RegisterBlocks() {
 		golden.RegisterBlock(&modulespec.ModuleBlock{})
 		actionspec.Register()
 		trapspec.Register()
+		arbitratorspec.Register()
+		golden.RegisterBlock(&arbitratorspec.ArbitratorBlock{})
 	})
 }
 
@@ -322,6 +325,29 @@ func (c *SofaConfig) LookupRegisteredTool(id string) (workerspec.ModuleToolInfo,
 		}
 	}
 	return workerspec.ModuleToolInfo{}, false
+}
+
+// HasRegisteredTool reports whether id names a planned go_tool or external_tool block,
+// satisfying the arbitrator expert tool-registry contract.
+func (c *SofaConfig) HasRegisteredTool(id string) bool {
+	_, ok := c.LookupRegisteredTool(id)
+	return ok
+}
+
+// LookupArbitrator resolves a planned `arbitrator.<type>.<name>` address to its snapshot.
+func (c *SofaConfig) LookupArbitrator(addr string) (*arbitratorspec.ArbitratorConfig, bool) {
+	target := strings.TrimSpace(addr)
+	if target == "" {
+		return nil, false
+	}
+	for _, b := range golden.Blocks[*arbitratorspec.ArbitratorBlock](c) {
+		cfg := b.ArbitratorConfig()
+		if cfg.Address != target {
+			continue
+		}
+		return &cfg, true
+	}
+	return nil, false
 }
 
 func (c *SofaConfig) HasRegisteredMCPTool(id string) bool {

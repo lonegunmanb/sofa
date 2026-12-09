@@ -244,6 +244,12 @@ func applyModuleDefaults(
 				return nil, InheritedSingletons{}, err
 			}
 			result[index] = trap
+		case "arbitrator":
+			arbitrator, err := injectArbitratorModuleDefaults(block, resolver)
+			if err != nil {
+				return nil, InheritedSingletons{}, err
+			}
+			result[index] = arbitrator
 		case "module":
 			result[index] = injectModuleSingletonDeps(block, defaults, localSingletons)
 		}
@@ -503,6 +509,134 @@ func injectTrapModuleDefaults(block *golden.HclBlock, resolver moduleDefaultReso
 		hcl.TraverseRoot{Name: "sandbox", SrcRange: block.TypeRange},
 		hcl.TraverseAttr{Name: name, SrcRange: block.TypeRange},
 	}), nil
+}
+
+// injectArbitratorModuleDefaults binds the orthogonal harness and model_provider root
+// singletons to `expert1` / `expert2` blocks that omit them. The references are injected at
+// the AST level so Golden records a real topology edge and the experts can never be
+// evaluated before the singletons they inherit.
+func injectArbitratorModuleDefaults(block *golden.HclBlock, resolver moduleDefaultResolver) (*golden.HclBlock, error) {
+	consumerPrefix := "arbitrator." + block.Labels[0] + "." + block.Labels[1]
+	hasDynamicExpert := false
+	type expertInjection struct {
+		index      int
+		injections map[string]hcl.Traversal
+	}
+	var injections []expertInjection
+	for index, nested := range block.NestedBlocks() {
+		if nested.Type == "dynamic" {
+			if len(nested.Labels) == 1 && (nested.Labels[0] == "expert1" || nested.Labels[0] == "expert2") {
+				hasDynamicExpert = true
+			}
+			continue
+		}
+		if nested.Type != "expert1" && nested.Type != "expert2" {
+			continue
+		}
+		expertInjections, err := resolveMissingArbitratorExpertDefaultTraversals(
+			nested,
+			consumerPrefix+"."+nested.Type,
+			resolver,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if len(expertInjections) > 0 {
+			injections = append(injections, expertInjection{index: index, injections: expertInjections})
+		}
+	}
+	if hasDynamicExpert {
+		// `dynamic "expert1"` bodies are expression generated, so the singletons cannot be
+		// rewritten into them. Order the arbitrator after the module-local singletons it may
+		// inherit from instead, so they are always ready before Apply-time evaluation.
+		return addArbitratorSingletonDeps(block, resolver), nil
+	}
+	if len(injections) == 0 {
+		return block, nil
+	}
+	syntaxBlock := golden.CloneHclSyntaxBlock(block.Block)
+	writeBlock := cloneWriteBlock(block)
+	for _, injection := range injections {
+		syntaxExpert := syntaxBlock.Body.Blocks[injection.index]
+		writeExpert := writeBlock.Body().Blocks()[injection.index]
+		for attributeName, traversal := range injection.injections {
+			setSyntaxAndWriteTraversalAttr(syntaxExpert, writeExpert, attributeName, traversal)
+		}
+	}
+	return golden.NewHclBlock(syntaxBlock, writeBlock, block.ForEach), nil
+}
+
+func resolveMissingArbitratorExpertDefaultTraversals(
+	expert *golden.HclBlock,
+	consumerAddr string,
+	resolver moduleDefaultResolver,
+) (map[string]hcl.Traversal, error) {
+	injections := map[string]hcl.Traversal{}
+	canonical := resolver.canonicalAddr(consumerAddr)
+	if _, explicit := expert.Body.Attributes["harness"]; !explicit {
+		name, err := resolveDimensionDefault(
+			"harness",
+			resolver.local.Harnesses,
+			resolver.inherited.Harness,
+			resolver.moduleLabel,
+			canonical,
+			true,
+			false,
+		)
+		if err != nil {
+			return nil, err
+		}
+		injections["harness"] = hcl.Traversal{
+			hcl.TraverseRoot{Name: "harness", SrcRange: expert.TypeRange},
+			hcl.TraverseAttr{Name: name, SrcRange: expert.TypeRange},
+		}
+	}
+	if _, explicit := expert.Body.Attributes["model_provider"]; !explicit {
+		name, err := resolveDimensionDefault(
+			"model_provider",
+			resolver.local.ModelProviders,
+			resolver.inherited.ModelProvider,
+			resolver.moduleLabel,
+			canonical,
+			false,
+			true,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if name != "" {
+			injections["model_provider"] = hcl.Traversal{
+				hcl.TraverseRoot{Name: "model_provider", SrcRange: expert.TypeRange},
+				hcl.TraverseAttr{Name: name, SrcRange: expert.TypeRange},
+			}
+		}
+	}
+	return injections, nil
+}
+
+func addArbitratorSingletonDeps(block *golden.HclBlock, resolver moduleDefaultResolver) *golden.HclBlock {
+	candidates := make([]hcl.Traversal, 0, 2)
+	for _, dimension := range []struct {
+		kind  string
+		names []string
+	}{
+		{kind: "harness", names: resolver.local.Harnesses},
+		{kind: "model_provider", names: resolver.local.ModelProviders},
+	} {
+		if len(dimension.names) != 1 {
+			// Absence and ambiguity are reported per expert by the decoder, which keeps the
+			// exact `arbitrator "duo_review" "<name>" expertN ...` diagnostics.
+			continue
+		}
+		candidates = append(candidates, hcl.Traversal{
+			hcl.TraverseRoot{Name: dimension.kind, SrcRange: block.TypeRange},
+			hcl.TraverseAttr{Name: dimension.names[0], SrcRange: block.TypeRange},
+		})
+	}
+	if len(candidates) == 0 {
+		return block
+	}
+	return addDependsOnTraversals(block, candidates)
 }
 
 func injectModuleSingletonDeps(

@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
+	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/harness"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcpspec "github.com/lonegunmanb/sofa/internal/mcp/spec"
@@ -37,6 +38,13 @@ import (
 type trapPlannedBlock interface {
 	golden.Block
 	TrapConfig() trapspec.TrapConfig
+}
+
+// arbitratorPlannedBlock is the only trait the planner needs from a planned arbitrator
+// block, keeping the arbitrator spec package free of planner export concerns.
+type arbitratorPlannedBlock interface {
+	golden.Block
+	ArbitratorConfig() arbitratorspec.ArbitratorConfig
 }
 
 // ExportOptions configures conversion of a planned *SofaConfig into an immutable *plan.Plan.
@@ -110,6 +118,9 @@ func (c *SofaConfig) exportPlan(opts ExportOptions, deferredValidations map[stri
 			exportedAddrs[addr] = struct{}{}
 			nodeBlocks = append(nodeBlocks, b)
 		case trapPlannedBlock:
+			exportedAddrs[addr] = struct{}{}
+			nodeBlocks = append(nodeBlocks, b)
+		case arbitratorPlannedBlock:
 			exportedAddrs[addr] = struct{}{}
 			nodeBlocks = append(nodeBlocks, b)
 		}
@@ -378,6 +389,15 @@ func (c *SofaConfig) exportNode(
 			Kind:             "trap",
 			Dependencies:     deps,
 			Config:           encodeTrapConfig(b.TrapConfig(), blockEachValue(b)),
+			Origin:           origin,
+		}, nil
+	case arbitratorPlannedBlock:
+		return plan.NodeSpec{
+			Address:          addr,
+			CanonicalAddress: canonical,
+			Kind:             "arbitrator",
+			Dependencies:     deps,
+			Config:           encodeArbitratorConfig(b.ArbitratorConfig(), blockEachValue(b)),
 			Origin:           origin,
 		}, nil
 	default:
@@ -903,27 +923,30 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 			qcMP = cty.NullVal(cty.EmptyObject)
 		}
 		qcVal = cty.ObjectVal(map[string]cty.Value{
-			"criteria":                   criteria,
-			"harness":                    qcH,
-			"model_provider":             qcMP,
-			"model_provider_set":         cty.BoolVal(cfg.QC.ModelProviderSet),
-			"model":                      cty.StringVal(cfg.QC.Model),
-			"profile":                    cty.StringVal(cfg.QC.Profile),
-			"reasoning_effort":           cty.StringVal(cfg.QC.ReasoningEffort),
-			"permission":                 cty.StringVal(cfg.QC.Permission),
-			"max_qc_rounds":              cty.NumberIntVal(int64(cfg.QC.MaxQCRounds)),
-			"max_qc_negotiation_rounds":  cty.NumberIntVal(int64(cfg.QC.MaxQCNegotiationRounds)),
-			"max_gatekeeper_reworks":     cty.NumberIntVal(int64(cfg.QC.MaxGatekeeperReworks)),
-			"max_gatekeeper_reworks_set": cty.BoolVal(cfg.QC.MaxGatekeeperReworksSet),
-			"gatekeepers":                encodeGatekeepers(cfg.QC.Gatekeepers),
-			"tool_ids":                   stringListVal(cfg.QC.ToolIDs),
-			"tool_call_quota":            intMapVal(cfg.QC.ToolCallQuota),
-			"allowed_tools":              optionalStringListVal(cfg.QC.AllowedTools),
-			"disallowed_tools":           optionalStringListVal(cfg.QC.DisallowedTools),
-			"skill_directories":          stringListVal(cfg.QC.SkillDirectories),
-			"skills":                     stringListVal(cfg.QC.Skills),
-			"disabled_skills":            stringListVal(cfg.QC.DisabledSkills),
-			"retry":                      encodeRetryOverride(cfg.QC.Retry),
+			"criteria":                      criteria,
+			"harness":                       qcH,
+			"model_provider":                qcMP,
+			"model_provider_set":            cty.BoolVal(cfg.QC.ModelProviderSet),
+			"model":                         cty.StringVal(cfg.QC.Model),
+			"profile":                       cty.StringVal(cfg.QC.Profile),
+			"reasoning_effort":              cty.StringVal(cfg.QC.ReasoningEffort),
+			"permission":                    cty.StringVal(cfg.QC.Permission),
+			"max_qc_rounds":                 cty.NumberIntVal(int64(cfg.QC.MaxQCRounds)),
+			"max_qc_negotiation_rounds":     cty.NumberIntVal(int64(cfg.QC.MaxQCNegotiationRounds)),
+			"max_gatekeeper_reworks":        cty.NumberIntVal(int64(cfg.QC.MaxGatekeeperReworks)),
+			"max_gatekeeper_reworks_set":    cty.BoolVal(cfg.QC.MaxGatekeeperReworksSet),
+			"max_qc_negotiation_rounds_set": cty.BoolVal(cfg.QC.MaxQCNegotiationRoundsSet),
+			"arbitrator":                    encodeQCArbitratorRef(cfg.QC),
+			"arbitrator_config":             encodeQCArbitratorConfig(cfg.QC),
+			"gatekeepers":                   encodeGatekeepers(cfg.QC.Gatekeepers),
+			"tool_ids":                      stringListVal(cfg.QC.ToolIDs),
+			"tool_call_quota":               intMapVal(cfg.QC.ToolCallQuota),
+			"allowed_tools":                 optionalStringListVal(cfg.QC.AllowedTools),
+			"disallowed_tools":              optionalStringListVal(cfg.QC.DisallowedTools),
+			"skill_directories":             stringListVal(cfg.QC.SkillDirectories),
+			"skills":                        stringListVal(cfg.QC.Skills),
+			"disabled_skills":               stringListVal(cfg.QC.DisabledSkills),
+			"retry":                         encodeRetryOverride(cfg.QC.Retry),
 		})
 	}
 
@@ -1253,6 +1276,56 @@ func encodeRetryOverride(r providerspec.RetryOverride) cty.Value {
 	})
 }
 
+func encodeArbitratorConfig(cfg arbitratorspec.ArbitratorConfig, eachVal cty.Value) cty.Value {
+	if eachVal == cty.NilVal {
+		eachVal = cty.NullVal(cty.EmptyObject)
+	}
+	var duoReview arbitratorspec.DuoReviewConfig
+	if cfg.DuoReview != nil {
+		duoReview = *cfg.DuoReview
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"address":                           cty.StringVal(cfg.Address),
+		"type":                              cty.StringVal(cfg.Type),
+		"name":                              cty.StringVal(cfg.Name),
+		"trigger_after_round":               cty.NumberIntVal(int64(duoReview.TriggerAfterRound)),
+		"fresh_qc_after_arbitration":        cty.BoolVal(duoReview.FreshQCAfterArbitration),
+		"require_human_confirm_on_override": cty.BoolVal(duoReview.RequireHumanConfirmOnOverride),
+		"expert1":                           encodeExpertConfig(duoReview.Expert1),
+		"expert2":                           encodeExpertConfig(duoReview.Expert2),
+		"each":                              eachVal,
+	})
+}
+
+func encodeExpertConfig(cfg arbitratorspec.ExpertConfig) cty.Value {
+	harnessVal := cfg.Harness
+	if harnessVal == cty.NilVal {
+		harnessVal = cty.NullVal(cty.EmptyObject)
+	}
+	providerVal := cfg.ModelProvider
+	if providerVal == cty.NilVal {
+		providerVal = cty.NullVal(cty.EmptyObject)
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"harness":            harnessVal,
+		"harness_name":       cty.StringVal(cfg.HarnessName),
+		"model_provider":     providerVal,
+		"model_provider_set": cty.BoolVal(cfg.ModelProviderSet),
+		"model":              cty.StringVal(cfg.Model),
+		"profile":            cty.StringVal(cfg.Profile),
+		"reasoning_effort":   cty.StringVal(cfg.ReasoningEffort),
+		"permission":         cty.StringVal(cfg.Permission),
+		"tool_ids":           stringListVal(cfg.ToolIDs),
+		"tool_call_quota":    intMapVal(cfg.ToolCallQuota),
+		"allowed_tools":      optionalStringListVal(cfg.AllowedTools),
+		"disallowed_tools":   optionalStringListVal(cfg.DisallowedTools),
+		"skill_directories":  stringListVal(cfg.SkillDirectories),
+		"skills":             stringListVal(cfg.Skills),
+		"disabled_skills":    stringListVal(cfg.DisabledSkills),
+		"retry":              encodeRetryOverride(cfg.Retry),
+	})
+}
+
 func encodeConditions(conds []corespec.Condition) cty.Value {
 	condType := cty.Object(map[string]cty.Type{
 		"expression":    cty.String,
@@ -1369,4 +1442,25 @@ func savedExpressionSource(attribute *golden.HclAttribute) string {
 		}
 	}
 	return source
+}
+
+// encodeQCArbitratorRef exports the `arbitrator.<type>.<name>` reference object, keeping the
+// three-segment address available to diverge and to plan_refs credential extraction.
+func encodeQCArbitratorRef(qc *workerspec.QCConfig) cty.Value {
+	if qc == nil || qc.ArbitratorAddr == "" {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"address": cty.StringVal(qc.ArbitratorAddr),
+		"kind":    cty.StringVal(arbitratorspec.Kind),
+	})
+}
+
+// encodeQCArbitratorConfig exports the inline arbitrator snapshot so distributed workers and
+// applyeval never need the control-plane registry to validate the duo-review invariants.
+func encodeQCArbitratorConfig(qc *workerspec.QCConfig) cty.Value {
+	if qc == nil || qc.ArbitratorConfig == nil {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	return encodeArbitratorConfig(*qc.ArbitratorConfig, cty.NullVal(cty.EmptyObject))
 }

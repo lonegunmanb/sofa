@@ -440,6 +440,171 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 	}, nil
 }
 
+// ArbitratorSessionConfig configures one read-only duo-review expert arbitration session.
+type ArbitratorSessionConfig struct {
+	Opener      runtime.Opener
+	BaseSession runtime.SessionConfig
+	Prompt      string
+	Criteria    map[string]string
+	// ExpertRole is the host-assigned role ("expert1" or "expert2"); it always overrides the
+	// model-reported expert_role and defaults to "arbitrator" when empty.
+	ExpertRole            string
+	ToolExecutor          *toolruntime.Executor
+	ToolBindings          []toolruntime.ToolBinding
+	MCPResources          []toolruntime.MCPResourceSpec
+	MaxProtocolAttempts   int
+	MaxTurns              int
+	ToolCallQuota         map[string]int
+	RetryPolicy           provider.RetryPolicy
+	StallTimeout          time.Duration
+	WatchdogCheckInterval time.Duration
+	Hooks                 ControlHooks
+	OnEvent               func(runtime.Event)
+	SessionRole           string
+	Round                 int
+	Model                 string
+	Sleep                 func(ctx context.Context, d time.Duration) error
+	Jitter                func(d time.Duration) time.Duration
+	Now                   func() time.Time
+	SessionCloseTimeout   time.Duration
+}
+
+// ArbitratorResult summarizes the accepted expert opinion of one arbitration session.
+type ArbitratorResult struct {
+	SessionID      string
+	Opinion        ArbitratorOpinion
+	Outcome        PhaseOutcome
+	QuotaRemaining map[string]int
+}
+
+// RunArbitratorPhase executes one read-only expert arbitration session and drives it until
+// sofa_arbitrator_submit_opinion is accepted.
+func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (ArbitratorResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cfg.Opener == nil {
+		return ArbitratorResult{}, errors.New("arbitrator session opener is required")
+	}
+
+	criteria := cfg.Criteria
+	quota, err := NewQuotaTracker(cfg.ToolCallQuota)
+	if err != nil {
+		return ArbitratorResult{}, err
+	}
+	var (
+		eventMu   sync.Mutex
+		eventSink func(runtime.Event)
+	)
+	forwardEvent := func(ev runtime.Event) {
+		eventMu.Lock()
+		sink := eventSink
+		eventMu.Unlock()
+		if sink != nil {
+			sink(ev)
+		}
+	}
+	gates := NewGateController(GateControllerConfig{
+		Hooks:   cfg.Hooks,
+		Quota:   quota,
+		Now:     cfg.Now,
+		OnEvent: forwardEvent,
+		// Expert arbitration is read-only review input: it owns no board reply and cannot pause.
+		SuppressHumanBoardGate: true,
+	})
+
+	retryExec, err := buildRetryExecutor(cfg.RetryPolicy, cfg.Sleep, cfg.Jitter)
+	if err != nil {
+		return ArbitratorResult{}, err
+	}
+
+	role := cfg.ExpertRole
+	if role == "" {
+		role = "arbitrator"
+	}
+
+	var (
+		sessionMu     sync.RWMutex
+		activeSession runtime.Session
+	)
+	readMCP := func(rctx context.Context, serverName, uri string) ([]runtime.MCPResourceContent, error) {
+		sessionMu.RLock()
+		s := activeSession
+		sessionMu.RUnlock()
+		if s == nil {
+			return nil, errors.New("session is not open")
+		}
+		return s.ReadMCPResource(rctx, serverName, uri)
+	}
+
+	_, customSpecs, customHandlers, err := buildCustomAndMCPTools(gates, cfg.ToolExecutor, cfg.ToolBindings, cfg.MCPResources, cfg.ToolCallQuota, nil, readMCP)
+	if err != nil {
+		return ArbitratorResult{}, err
+	}
+
+	protoSpecs, protoHandlers, state := ArbitratorProtocolTools(gates, criteria, role)
+	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)
+
+	sess, _, err := retryExec.OpenWithRetry(ctx, cfg.Opener, sessionCfg, "")
+	if err != nil {
+		return ArbitratorResult{}, err
+	}
+	sessionMu.Lock()
+	activeSession = sess
+	sessionMu.Unlock()
+	emit := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model)
+	eventMu.Lock()
+	eventSink = emit
+	eventMu.Unlock()
+	defer closeSessionBounded(sess, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
+
+	maxProto := cfg.MaxProtocolAttempts
+	if maxProto <= 0 {
+		maxProto = workerspec.DefaultMaxProtocolAttempts
+	}
+	maxTurns := cfg.MaxTurns
+	if maxTurns <= 0 {
+		maxTurns = defaultMaxTurnsSafetyLimit
+	}
+
+	outcome, err := driveTurnLoop(ctx, turnLoopParams{
+		Session:             sess,
+		Gates:               gates,
+		RetryExec:           retryExec,
+		InitialPrompt:       cfg.Prompt,
+		MaxProtocolAttempts: maxProto,
+		MaxTurns:            maxTurns,
+		StallTimeout:        cfg.StallTimeout,
+		CheckInterval:       cfg.WatchdogCheckInterval,
+		OnEvent:             emit,
+		AllowHumanPause:     false,
+		ProtocolReminder:    arbitratorProtocolReminderPrompt(role),
+	})
+	result := ArbitratorResult{
+		SessionID:      sess.ID(),
+		Outcome:        outcome,
+		QuotaRemaining: quota.Snapshot(),
+	}
+	if opinion, ok := state.Opinion(); ok {
+		result.Opinion = opinion
+	}
+	if err != nil {
+		return result, err
+	}
+	if !state.TurnDone() {
+		return result, errors.New("arbitrator session ended without an accepted sofa_arbitrator_submit_opinion turn")
+	}
+	return result, nil
+}
+
+func arbitratorProtocolReminderPrompt(role string) string {
+	role = strings.TrimSpace(role)
+	if role == "" {
+		role = "arbitrator"
+	}
+	return fmt.Sprintf("Protocol reminder: as the read-only %s you must finish this turn by calling %s exactly once with a valid JSON opinion (verdict, summary, and the verdict-specific evidence or failed_criteria plus remediation_plan). Do not end the turn without it.", role, ArbitratorOpinionToolName)
+}
+
 // RunWorkNegotiationTurn resumes a Worker session inside the strict negotiation-only
 // tool gate and drives it until sofa_qc_respond_review is accepted.
 func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (NegotiationResult, error) {

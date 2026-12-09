@@ -248,6 +248,9 @@ func stripInternalExprFields(kind string, view any) {
 		delete(cfgMap, "input_expr")
 		delete(cfgMap, "source_expr")
 		delete(cfgMap, "pr_number_expr")
+	case "arbitrator":
+		// Arbitrator configs are declarative: every expert field is already resolved, so
+		// there is no plan-internal `*_expr` bookkeeping to hide.
 	}
 }
 

@@ -507,9 +507,21 @@ const workBranch = computed(
   () => detail.value?.outcome?.work_branch ?? detail.value?.summary?.work_branch ?? ''
 )
 const nodeStatus = computed(() => detail.value?.status ?? '')
-const boardDisabled = computed(
-  () => nodeStatus.value === 'SUCCEEDED' || nodeStatus.value === 'FALLBACK_TRIGGERED'
+const pendingArbitrationCard = computed(() =>
+  (detail.value?.decision_cards ?? []).find(
+    (card) => card.kind === 'arbitration' && card.status === 'PENDING'
+  )
 )
+const boardDisabledReason = computed(() => {
+  if (nodeStatus.value === 'SUCCEEDED' || nodeStatus.value === 'FALLBACK_TRIGGERED') {
+    return 'This node is finished; board messages are disabled.'
+  }
+  if (pendingArbitrationCard.value) {
+    return 'Answer the pending arbitration decision before posting a board message.'
+  }
+  return ''
+})
+const boardDisabled = computed(() => boardDisabledReason.value !== '')
 
 /** Cards still waiting on a human answer; Issue #18 runs project their trap gates in here too. */
 const pendingDecisionCount = computed(
@@ -1046,7 +1058,7 @@ async function copyWorkBranch() {
           {{ sending ? 'Sending…' : 'Send' }}
         </button>
       </div>
-      <p v-if="boardDisabled" class="muted">This node is finished; board messages are disabled.</p>
+      <p v-if="boardDisabled" class="muted">{{ boardDisabledReason }}</p>
       <p v-if="sendError" class="error-text">{{ sendError }}</p>
     </form>
 
