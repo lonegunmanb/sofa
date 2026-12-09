@@ -1,0 +1,165 @@
+package planner
+
+import (
+	"fmt"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func mountBudgetPaths(count int) []string {
+	paths := make([]string, 0, count)
+	for index := 0; index < count; index++ {
+		paths = append(paths, fmt.Sprintf("generated-dir-%02d/**", index))
+	}
+	return paths
+}
+
+func mountBudgetWritablePathsHCL(paths []string) string {
+	quoted := make([]string, 0, len(paths))
+	for _, path := range paths {
+		quoted = append(quoted, fmt.Sprintf("%q", path))
+	}
+	return "  writable_paths = [" + strings.Join(quoted, ", ") + "]"
+}
+
+// sandboxHCLForRuntime keeps every runtime's required attributes valid so each planner test
+// exercises the mount budget instead of unrelated sandbox schema rules.
+func sandboxHCLForRuntime(runtimeName string) string {
+	if runtimeName == "host" {
+		return `
+sandbox "env" {
+  runtime = "host"
+  network = "host"
+}
+`
+	}
+	network := "none"
+	if runtimeName == "katacontainer" {
+		network = "bridge"
+	}
+	return fmt.Sprintf(`
+sandbox "env" {
+  runtime = %q
+  image   = "ghcr.io/example/base:1"
+  network = %q
+}
+`, runtimeName, network)
+}
+
+func planWorkerWithRuntimeWritablePaths(t *testing.T, runtimeName string, paths []string) (*SofaConfig, error) {
+	t.Helper()
+	dir := t.TempDir()
+	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/project.git"
+  branch = "main"
+}
+`+sandboxHCLForRuntime(runtimeName)+`
+harness "local" {}
+
+worker "work" {
+  upstream      = { source = source.project, ref = "main" }
+  model         = "test-model"
+  system_prompt = "do work"
+`+mountBudgetWritablePathsHCL(paths)+`
+}
+`)
+	cfg := newTestPlanner(t, dir, nil)
+	initPlanner(t, cfg, dir)
+	return cfg, cfg.RunPlan()
+}
+
+func TestPlanRejectsOverBudgetNerdctlBackedWritablePaths(t *testing.T) {
+	t.Parallel()
+
+	for _, runtimeName := range []string{"nerdctl", "katacontainer"} {
+		runtimeName := runtimeName
+		t.Run(runtimeName, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := planWorkerWithRuntimeWritablePaths(t, runtimeName, mountBudgetPaths(20))
+			require.Error(t, err)
+
+			message := err.Error()
+			assert.Contains(t, message, runtimeName)
+			assert.Contains(t, message, "nerdctl/mounts")
+			assert.Contains(t, message, "4096")
+			assert.Contains(t, message, "writable_paths")
+			assert.Contains(t, message, `runtime = "docker"`)
+			assert.Contains(t, message, `runtime = "podman"`)
+		})
+	}
+}
+
+func TestPlanAllowsUnderBudgetNerdctlBackedWritablePaths(t *testing.T) {
+	t.Parallel()
+
+	// katacontainer's isolated-kernel sidecar mounts consume more of the label budget, so its
+	// conservative worst-case allowance is one writable_paths directory.
+	cases := map[string]int{"nerdctl": 2, "katacontainer": 1}
+	for _, runtimeName := range []string{"nerdctl", "katacontainer"} {
+		runtimeName, count := runtimeName, cases[runtimeName]
+		t.Run(runtimeName, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := planWorkerWithRuntimeWritablePaths(t, runtimeName, mountBudgetPaths(count))
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestPlanAllowsOverBudgetWritablePathsOnOtherRuntimes(t *testing.T) {
+	t.Parallel()
+
+	for _, runtimeName := range []string{"docker", "podman", "host"} {
+		runtimeName := runtimeName
+		t.Run(runtimeName, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := planWorkerWithRuntimeWritablePaths(t, runtimeName, mountBudgetPaths(20))
+			require.NoError(t, err)
+		})
+	}
+}
+
+func TestPlanRejectsOverBudgetDynamicWorkerWritablePaths(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/project.git"
+  branch = "main"
+}
+`+sandboxHCLForRuntime("nerdctl")+`
+harness "local" {}
+
+dynamic_worker "impl" {
+  workers = [{
+    name           = "impl"
+    upstream       = source.project
+    model          = "test-model"
+    system_prompt  = "do work"
+    writable_paths = [`+strings.Join(quoteAll(mountBudgetPaths(20)), ", ")+`]
+  }]
+}
+`)
+	cfg := newTestPlanner(t, dir, nil)
+	initPlanner(t, cfg, dir)
+	err := cfg.RunPlan()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "nerdctl/mounts")
+	assert.Contains(t, err.Error(), "dynamic_worker")
+}
+
+func quoteAll(values []string) []string {
+	quoted := make([]string, 0, len(values))
+	for _, value := range values {
+		quoted = append(quoted, fmt.Sprintf("%q", value))
+	}
+	return quoted
+}

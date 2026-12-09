@@ -20,10 +20,8 @@ func TestResolveContainerBackendMatrix(t *testing.T) {
 			assert.Equal(t, sandboxspec.PodmanRuntime, b.SandboxRuntime, raw)
 			assert.Equal(t, "podman", b.CLIBin, raw)
 			assert.Empty(t, b.OCIRuntime, raw)
-			assert.Empty(t, b.ExtraRunFlags, raw)
 			assert.True(t, b.SupportsRmTimeout, raw)
 			assert.True(t, b.DisablePodmanHTTPProxy, raw)
-			assert.False(t, b.RequiresDetachedExec, raw)
 			assert.False(t, b.IsolatedKernel, raw)
 		}
 	})
@@ -35,10 +33,8 @@ func TestResolveContainerBackendMatrix(t *testing.T) {
 		assert.Equal(t, sandboxspec.DockerRuntime, b.SandboxRuntime)
 		assert.Equal(t, "docker", b.CLIBin)
 		assert.Empty(t, b.OCIRuntime)
-		assert.Empty(t, b.ExtraRunFlags)
 		assert.False(t, b.SupportsRmTimeout, "docker rm rejects -t")
 		assert.False(t, b.DisablePodmanHTTPProxy)
-		assert.False(t, b.RequiresDetachedExec)
 		assert.False(t, b.IsolatedKernel)
 	})
 
@@ -49,10 +45,8 @@ func TestResolveContainerBackendMatrix(t *testing.T) {
 		assert.Equal(t, sandboxspec.NerdctlRuntime, b.SandboxRuntime)
 		assert.Equal(t, "nerdctl", b.CLIBin)
 		assert.Empty(t, b.OCIRuntime)
-		assert.Empty(t, b.ExtraRunFlags)
 		assert.False(t, b.SupportsRmTimeout)
 		assert.False(t, b.DisablePodmanHTTPProxy)
-		assert.False(t, b.RequiresDetachedExec)
 		assert.False(t, b.IsolatedKernel)
 	})
 
@@ -64,23 +58,7 @@ func TestResolveContainerBackendMatrix(t *testing.T) {
 		assert.Equal(t, "nerdctl", b.CLIBin)
 		assert.Equal(t, runtime.KataOCIRuntime, b.OCIRuntime)
 		assert.Equal(t, "io.containerd.kata.v2", b.OCIRuntime)
-		assert.Empty(t, b.ExtraRunFlags)
-		assert.False(t, b.RequiresDetachedExec, "kata keeps foreground run --rm")
 		assert.False(t, b.SupportsRmTimeout)
-		assert.False(t, b.DisablePodmanHTTPProxy)
-		assert.True(t, b.IsolatedKernel)
-	})
-
-	t.Run("gvisor rides nerdctl with log-driver none and detached exec", func(t *testing.T) {
-		t.Parallel()
-		b, err := runtime.ResolveContainerBackend(sandboxspec.GVisorRuntime, "")
-		require.NoError(t, err)
-		assert.Equal(t, sandboxspec.GVisorRuntime, b.SandboxRuntime)
-		assert.Equal(t, "nerdctl", b.CLIBin)
-		assert.Equal(t, runtime.GVisorOCIRuntime, b.OCIRuntime)
-		assert.Equal(t, "io.containerd.runsc.v1", b.OCIRuntime)
-		assert.Equal(t, []string{"--log-driver=none"}, b.ExtraRunFlags)
-		assert.True(t, b.RequiresDetachedExec)
 		assert.False(t, b.SupportsRmTimeout)
 		assert.False(t, b.DisablePodmanHTTPProxy)
 		assert.True(t, b.IsolatedKernel)
@@ -88,12 +66,10 @@ func TestResolveContainerBackendMatrix(t *testing.T) {
 
 	t.Run("explicit runtime bin overrides only the CLI binary", func(t *testing.T) {
 		t.Parallel()
-		b, err := runtime.ResolveContainerBackend(sandboxspec.GVisorRuntime, "/custom/nerdctl")
+		b, err := runtime.ResolveContainerBackend(sandboxspec.KataRuntime, "/custom/nerdctl")
 		require.NoError(t, err)
 		assert.Equal(t, "/custom/nerdctl", b.CLIBin)
-		assert.Equal(t, runtime.GVisorOCIRuntime, b.OCIRuntime)
-		assert.Equal(t, []string{"--log-driver=none"}, b.ExtraRunFlags)
-		assert.True(t, b.RequiresDetachedExec)
+		assert.Equal(t, runtime.KataOCIRuntime, b.OCIRuntime)
 		assert.True(t, b.IsolatedKernel)
 
 		kata, err := runtime.ResolveContainerBackend(" kataContainer ", "  ")
@@ -123,11 +99,10 @@ func TestRequiresTCPPluginTransport(t *testing.T) {
 		{"linux", "docker", false},
 		{"linux", "nerdctl", false},
 		{"linux", "katacontainer", true},
-		{"linux", "gvisor", true},
 		{"linux", " KataContainer ", true},
 		{"windows", "podman", true},
 		{"darwin", "docker", true},
-		{"darwin", "gvisor", true},
+		{"darwin", "katacontainer", true},
 	}
 	for _, tc := range cases {
 		assert.Equal(t, tc.want, runtime.RequiresTCPPluginTransport(tc.hostOS, tc.runtime),

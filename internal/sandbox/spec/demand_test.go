@@ -169,13 +169,6 @@ func TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints(t *te
 					ContainerNesting: &spec.ContainerNestingSpec{Runtime: "docker"},
 				},
 			},
-			{
-				name: "gvisor with nesting",
-				cfg: spec.SandboxConfig{
-					Runtime:          "gvisor",
-					ContainerNesting: &spec.ContainerNestingSpec{Runtime: "docker"},
-				},
-			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
@@ -239,14 +232,14 @@ func TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints(t *te
 
 		// A different runtime predicate is not a duplicate and keeps its user order.
 		demand = spec.SchedulerDemandFor(spec.SandboxConfig{
-			Runtime: "gvisor",
+			Runtime: "katacontainer",
 			Constraints: []spec.ConstraintSpec{{
 				Attribute: "runtime",
 				Operator:  "is_set",
 			}},
 		})
 		require.Equal(t, []wontonsched.Constraint{
-			{LTarget: "runtime", Operand: "set_contains", RTarget: "gvisor"},
+			{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"},
 			{LTarget: "runtime", Operand: "is_set", RTarget: ""},
 		}, demand.Constraints)
 	})

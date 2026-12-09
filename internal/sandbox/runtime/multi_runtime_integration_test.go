@@ -58,7 +58,7 @@ func requireMultiRuntimeCLI(t *testing.T, cliBin string) {
 	}
 }
 
-// requireIsolatedKernelRuntime skips unless the OCI runtime behind katacontainer/gvisor really runs
+// requireIsolatedKernelRuntime skips unless the OCI runtime behind katacontainer really runs
 // containers on this host, and returns the resolved backend so callers reuse the same CLI/runtime.
 func requireIsolatedKernelRuntime(t *testing.T, sandboxRuntime string) sandboxruntime.ContainerBackend {
 	t.Helper()
@@ -69,8 +69,7 @@ func requireIsolatedKernelRuntime(t *testing.T, sandboxRuntime string) sandboxru
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
-	probe := append([]string{"run", "--rm"}, backend.ExtraRunFlags...)
-	probe = append(probe, "--runtime", backend.OCIRuntime, multiRuntimeNodeImage, "true")
+	probe := []string{"run", "--rm", "--runtime", backend.OCIRuntime, multiRuntimeNodeImage, "true"}
 	if out, probeErr := multiRuntimeCLI(ctx, backend.CLIBin, probe...); probeErr != nil {
 		t.Skipf("%s OCI runtime %q is not ready on this host: %v (%s)",
 			backend.CLIBin, backend.OCIRuntime, probeErr, strings.TrimSpace(out))
@@ -178,7 +177,6 @@ func TestMultiRuntimeNodeContainerLifecycle(t *testing.T) {
 		sandboxspec.DockerRuntime,
 		sandboxspec.NerdctlRuntime,
 		sandboxspec.KataRuntime,
-		sandboxspec.GVisorRuntime,
 	} {
 		t.Run(sandboxRuntime, func(t *testing.T) {
 			backend, backendErr := sandboxruntime.ResolveContainerBackend(sandboxRuntime, "")
@@ -219,12 +217,6 @@ func TestMultiRuntimeNodeContainerLifecycle(t *testing.T) {
 				assert.NotEqual(t, hostRelease, guestRelease,
 					"runtime %q must execute inside its own guest kernel instead of the host kernel", sandboxRuntime)
 			}
-			if sandboxRuntime == sandboxspec.GVisorRuntime {
-				// The runsc Sentry advertises its synthetic 4.4.0 kernel; newer builds also print "gVisor".
-				assert.True(t,
-					strings.Contains(strings.ToLower(uname.Stdout), "gvisor") || strings.HasPrefix(guestRelease, "4.4.0"),
-					"gVisor must expose its Sentry kernel signature, got release %q", guestRelease)
-			}
 
 			addr, err := eng.Port(t.Context(), handle.ContainerName, sandboxruntime.ContainerPluginPort)
 			require.NoError(t, err)
@@ -264,13 +256,13 @@ func TestMultiRuntimeNodeContainerLifecycle(t *testing.T) {
 }
 
 // TestMultiRuntimeIsolatedKernelHarnessPluginRoundTrip cross-compiles the minimal
-// pkg/harnessplugin probe, mounts it into a real Kata/gVisor node container and completes one
+// pkg/harnessplugin probe, mounts it into a real Kata node container and completes one
 // GetCapabilities RPC over the RSA-4096 loopback TCP transport ("0.0.0.0:19500" is translated to
 // "127.0.0.1:<HostPluginPort>"), which a unix socket can never carry across a kernel boundary.
 func TestMultiRuntimeIsolatedKernelHarnessPluginRoundTrip(t *testing.T) {
 	arch := strings.TrimSpace(mustRunHostUnsafe(t, "go", "env", "GOARCH"))
 
-	for _, sandboxRuntime := range []string{sandboxspec.KataRuntime, sandboxspec.GVisorRuntime} {
+	for _, sandboxRuntime := range []string{sandboxspec.KataRuntime} {
 		t.Run(sandboxRuntime, func(t *testing.T) {
 			backend := requireIsolatedKernelRuntime(t, sandboxRuntime)
 			harnessDir := crossCompileCapProbePlugin(t, arch)
@@ -307,14 +299,12 @@ func TestMultiRuntimeIsolatedKernelHarnessPluginRoundTrip(t *testing.T) {
 
 // TestMultiRuntimeIsolatedKernelNestedDockerGrandchild proves the whole nested chain of an isolated
 // kernel: dedicated CNI bridge, RSA-4096 mTLS Docker sidecar on :2376, overlay2 storage on the Kata
-// 64G loop ext4 image (or volatile tmpfs under gVisor) and a real grandchild `docker run --rm`.
+// 64G loop ext4 image and a real grandchild `docker run --rm`.
 func TestMultiRuntimeIsolatedKernelNestedDockerGrandchild(t *testing.T) {
 	for _, tc := range []struct {
 		sandboxRuntime string
-		wantBacking    bool
 	}{
-		{sandboxRuntime: sandboxspec.KataRuntime, wantBacking: true},
-		{sandboxRuntime: sandboxspec.GVisorRuntime, wantBacking: false},
+		{sandboxRuntime: sandboxspec.KataRuntime},
 	} {
 		t.Run(tc.sandboxRuntime, func(t *testing.T) {
 			backend := requireIsolatedKernelRuntime(t, tc.sandboxRuntime)
@@ -327,41 +317,34 @@ func TestMultiRuntimeIsolatedKernelNestedDockerGrandchild(t *testing.T) {
 					Image:          sandboxspec.DefaultNestedIsolatedDockerImg,
 					StartupTimeout: "6m",
 				})
-			if tc.wantBacking {
-				// WorkerRunner always leases a named store volume during the Work phase; Kata turns it
-				// into a 64G sparse ext4 loop image instead of mounting virtiofs at /var/lib/docker.
-				spec.NestingStorageVolume = fmt.Sprintf("sofa-it-store-%d", time.Now().UnixNano())
-				require.NoError(t, eng.CreateVolume(t.Context(), spec.Sandbox, spec.NestingStorageVolume))
-				volume := spec.NestingStorageVolume
-				t.Cleanup(func() {
-					ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
-					defer cancel()
-					_ = eng.RemoveVolume(ctx, spec.Sandbox, volume)
-				})
-			}
+			// WorkerRunner always leases a named store volume during the Work phase; Kata turns it
+			// into a 64G sparse ext4 loop image instead of mounting virtiofs at /var/lib/docker.
+			spec.NestingStorageVolume = fmt.Sprintf("sofa-it-store-%d", time.Now().UnixNano())
+			require.NoError(t, eng.CreateVolume(t.Context(), spec.Sandbox, spec.NestingStorageVolume))
+			volume := spec.NestingStorageVolume
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				_ = eng.RemoveVolume(ctx, spec.Sandbox, volume)
+			})
 			handle := startMultiRuntimeNode(t, eng, spec)
 			require.NotEmpty(t, handle.SidecarContainerName, "an isolated-kernel node container always owns a DinD sidecar")
 
-			// 1. The sidecar really stores images on its own filesystem: 64G loop ext4 for Kata,
-			// volatile tmpfs for gVisor, never the virtiofs/gofer host mount.
+			// 1. The sidecar really stores images on its own filesystem: a 64G loop ext4 for Kata,
+			// never the virtiofs host mount.
 			mountType, err := eng.Exec(t.Context(), handle.SidecarContainerName, "/",
 				[]string{"stat", "-f", "-c", "%T", "/var/lib/docker"}, nil, nil)
 			require.NoError(t, err)
 			require.Zero(t, mountType.ExitCode, "stat /var/lib/docker failed: %s", mountType.Stderr)
-			if tc.wantBacking {
-				loopSize, err := eng.Exec(t.Context(), handle.SidecarContainerName, "/",
-					[]string{"stat", "-c", "%s", sandboxruntime.IsolatedNestingBackingImageForTest()}, nil, nil)
-				require.NoError(t, err)
-				require.Zero(t, loopSize.ExitCode,
-					"Kata must loop-mount the sparse docker.ext4 image: %s", loopSize.Stderr)
-				assert.Equal(t, "68719476736", strings.TrimSpace(loopSize.Stdout),
-					"the docker backing image must be a 64G sparse ext4 file")
-				assert.NotContains(t, strings.TrimSpace(mountType.Stdout), "tmpfs",
-					"a leased store volume must never silently degrade to volatile tmpfs")
-			} else {
-				assert.Equal(t, "tmpfs", strings.TrimSpace(mountType.Stdout),
-					"gVisor must use a volatile tmpfs because a gofer mount breaks overlay2")
-			}
+			loopSize, err := eng.Exec(t.Context(), handle.SidecarContainerName, "/",
+				[]string{"stat", "-c", "%s", sandboxruntime.IsolatedNestingBackingImageForTest()}, nil, nil)
+			require.NoError(t, err)
+			require.Zero(t, loopSize.ExitCode,
+				"Kata must loop-mount the sparse docker.ext4 image: %s", loopSize.Stderr)
+			assert.Equal(t, "68719476736", strings.TrimSpace(loopSize.Stdout),
+				"the docker backing image must be a 64G sparse ext4 file")
+			assert.NotContains(t, strings.TrimSpace(mountType.Stdout), "tmpfs",
+				"a leased store volume must never silently degrade to volatile tmpfs")
 
 			// 2. The main sandbox reaches the sidecar dockerd over RSA-4096 mutual TLS only.
 			driver, err := eng.Exec(t.Context(), handle.ContainerName, "/workspace",

@@ -10,8 +10,7 @@ import (
 )
 
 const (
-	KataOCIRuntime   = "io.containerd.kata.v2"
-	GVisorOCIRuntime = "io.containerd.runsc.v1"
+	KataOCIRuntime = "io.containerd.kata.v2"
 )
 
 // ContainerBackend is the exact CLI + OCI runtime combination that owns one sandbox runtime.
@@ -19,8 +18,6 @@ type ContainerBackend struct {
 	SandboxRuntime         string
 	CLIBin                 string
 	OCIRuntime             string
-	ExtraRunFlags          []string
-	RequiresDetachedExec   bool
 	SupportsRmTimeout      bool
 	DisablePodmanHTTPProxy bool
 	IsolatedKernel         bool
@@ -56,15 +53,6 @@ func ResolveContainerBackend(sandboxRuntime, explicitRuntimeBin string) (Contain
 			OCIRuntime:     KataOCIRuntime,
 			IsolatedKernel: true,
 		}
-	case sandboxspec.GVisorRuntime:
-		b = ContainerBackend{
-			SandboxRuntime:       sandboxspec.GVisorRuntime,
-			CLIBin:               "nerdctl",
-			OCIRuntime:           GVisorOCIRuntime,
-			ExtraRunFlags:        []string{"--log-driver=none"},
-			RequiresDetachedExec: true,
-			IsolatedKernel:       true,
-		}
 	case "kirk":
 		b = ContainerBackend{
 			SandboxRuntime: "kirk",
@@ -81,7 +69,7 @@ func ResolveContainerBackend(sandboxRuntime, explicitRuntimeBin string) (Contain
 
 // RequiresTCPPluginTransport reports whether go-plugin must use 127.0.0.1::<port> TCP + AutoMTLS
 // instead of a bind-mounted Unix domain socket. Non-Linux hosts and isolated-kernel Linux runtimes
-// (Kata MicroVM virtiofs, gVisor Sentry) cannot forward host AF_UNIX connect() across kernels.
+// (Kata MicroVM virtiofs) cannot forward host AF_UNIX connect() across kernels.
 func RequiresTCPPluginTransport(hostOS, sandboxRuntime string) bool {
 	h := strings.ToLower(strings.TrimSpace(hostOS))
 	return h != "linux" || sandboxspec.IsIsolatedKernelRuntime(sandboxRuntime)

@@ -18,14 +18,13 @@ import (
 
 var memoryPattern = regexp.MustCompile(`(?i)^[1-9][0-9]*(b|k|m|g|kb|mb|gb|kib|mib|gib)?$`)
 
-// Container sandbox runtimes. katacontainer and gvisor are both driven through
-// nerdctl but keep their own scheduler-visible name.
+// Container sandbox runtimes. katacontainer is driven through nerdctl but keeps
+// its own scheduler-visible name.
 const (
 	PodmanRuntime  = "podman"
 	DockerRuntime  = "docker"
 	NerdctlRuntime = "nerdctl"
 	KataRuntime    = "katacontainer"
-	GVisorRuntime  = "gvisor"
 	// HostRuntime is the sandbox runtime that executes workers directly on the host.
 	HostRuntime = "host"
 )
@@ -46,10 +45,10 @@ const (
 )
 
 // IsIsolatedKernelRuntime reports whether runtimeName runs workloads inside an isolated
-// guest VM kernel (Kata) or user-space kernel (gVisor) controlled via nerdctl.
+// guest VM kernel (Kata) controlled via nerdctl.
 func IsIsolatedKernelRuntime(runtimeName string) bool {
 	switch strings.ToLower(strings.TrimSpace(runtimeName)) {
-	case KataRuntime, GVisorRuntime:
+	case KataRuntime:
 		return true
 	default:
 		return false
@@ -143,9 +142,9 @@ func (c SandboxConfig) Validate() error {
 			return fmt.Errorf("sandbox with runtime %q only supports network = %q", c.Runtime, "host")
 		}
 		return c.validateScheduling()
-	case PodmanRuntime, DockerRuntime, NerdctlRuntime, KataRuntime, GVisorRuntime, "kirk":
+	case PodmanRuntime, DockerRuntime, NerdctlRuntime, KataRuntime, "kirk":
 	default:
-		return fmt.Errorf("sandbox runtime must be podman, docker, nerdctl, katacontainer, gvisor, kirk, or host")
+		return fmt.Errorf("sandbox runtime must be podman, docker, nerdctl, katacontainer, kirk, or host")
 	}
 	if c.Image == "" {
 		return fmt.Errorf("sandbox image is required")
@@ -388,9 +387,9 @@ func validateResources(resources *ResourcesSpec) error {
 // container_nesting is rejected with the nesting compatibility message.
 func (c SandboxConfig) validateContainerNesting() error {
 	switch c.Runtime {
-	case PodmanRuntime, DockerRuntime, NerdctlRuntime, KataRuntime, GVisorRuntime:
+	case PodmanRuntime, DockerRuntime, NerdctlRuntime, KataRuntime:
 	default:
-		return fmt.Errorf("sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got %q)", c.Runtime)
+		return fmt.Errorf("sandbox container_nesting is only supported with runtime podman, docker, nerdctl, or katacontainer (got %q)", c.Runtime)
 	}
 	nesting := c.ContainerNesting
 	// Nested engine resources only carry the sidecar CPU/memory quota.

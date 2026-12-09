@@ -979,7 +979,7 @@ func TestContainerRunnerPluginToHostParsesArrowPortMapping(t *testing.T) {
 	layout := sandboxruntime.SessionMountLayout{
 		// An isolated kernel on Linux still reaches the plugin through the published port.
 		Sandbox: sandboxspec.SandboxConfig{
-			Runtime: "gvisor",
+			Runtime: "katacontainer",
 			Image:   "alpine:latest",
 			Network: "bridge",
 		},

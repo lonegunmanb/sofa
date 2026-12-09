@@ -8,7 +8,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1880,16 +1879,14 @@ func TestPodmanEngineMultiRuntimeDispatch(t *testing.T) {
 		runtimeName     string
 		wantBin         string
 		wantOCIRuntime  string
-		wantLogDriver   bool
 		wantHTTPProxy   bool
 		wantPluginMount bool
 		wantPortPublish bool
 	}{
-		{sandboxspec.PodmanRuntime, "podman", "", false, true, true, false},
-		{sandboxspec.DockerRuntime, "docker", "", false, false, true, false},
-		{sandboxspec.NerdctlRuntime, "nerdctl", "", false, false, true, false},
-		{sandboxspec.KataRuntime, "nerdctl", runtime.KataOCIRuntime, false, false, false, true},
-		{sandboxspec.GVisorRuntime, "nerdctl", runtime.GVisorOCIRuntime, true, false, false, true},
+		{sandboxspec.PodmanRuntime, "podman", "", true, true, false},
+		{sandboxspec.DockerRuntime, "docker", "", false, true, false},
+		{sandboxspec.NerdctlRuntime, "nerdctl", "", false, true, false},
+		{sandboxspec.KataRuntime, "nerdctl", runtime.KataOCIRuntime, false, false, true},
 	}
 
 	for _, tc := range cases {
@@ -1922,7 +1919,6 @@ func TestPodmanEngineMultiRuntimeDispatch(t *testing.T) {
 			} else {
 				assertFlagPair(t, run.args, "--runtime", tc.wantOCIRuntime)
 			}
-			assert.Equal(t, tc.wantLogDriver, slices.Contains(run.args, "--log-driver=none"))
 			assert.Equal(t, tc.wantHTTPProxy, slices.Contains(run.args, "--http-proxy=false"))
 
 			pluginMounted := slices.ContainsFunc(collectFlagValues(run.args, "-v"), func(mount string) bool {
@@ -1930,11 +1926,7 @@ func TestPodmanEngineMultiRuntimeDispatch(t *testing.T) {
 			})
 			assert.Equal(t, tc.wantPluginMount, pluginMounted, "only runtimes sharing a bind-mounted UDS carry /.sofa/plugin")
 			if tc.wantPortPublish {
-				wantPublish := "127.0.0.1::19500"
-				if goruntime.GOOS == "windows" && tc.runtimeName == sandboxspec.GVisorRuntime {
-					wantPublish = "19500"
-				}
-				assertFlagPair(t, run.args, "-p", wantPublish)
+				assertFlagPair(t, run.args, "-p", "127.0.0.1::19500")
 				assert.Equal(t, 55001, handle.HostPluginPort)
 			} else {
 				assert.Empty(t, collectFlagValues(run.args, "-p"))
@@ -1961,130 +1953,6 @@ func TestPodmanEngineMultiRuntimeDispatch(t *testing.T) {
 			assert.Equal(t, wantRm, runner.calls[start].args, "docker/nerdctl rm must never receive -t")
 		})
 	}
-}
-
-func TestPodmanEngineGVisorStandaloneGatekeeperUsesDetachedExec(t *testing.T) {
-	t.Parallel()
-
-	gate := func(name string) workerspec.GatekeeperConfig {
-		return workerspec.GatekeeperConfig{
-			Name:           name,
-			Command:        []string{"/bin/sh", "-c", "echo gate"},
-			WorkingDir:     ".",
-			Timeout:        "20s",
-			ExpectExitCode: 0,
-		}
-	}
-	runSpec := func(t *testing.T, cfg sandboxspec.SandboxConfig) runtime.GatekeeperRunSpec {
-		t.Helper()
-		tmp := t.TempDir()
-		return runtime.GatekeeperRunSpec{
-			Sandbox:          cfg,
-			HostOS:           "linux",
-			HostWorkspaceDir: newFakeGitDir(t),
-			BundleDir:        filepath.Join(tmp, "bundle"),
-			ImportsDir:       filepath.Join(tmp, "imports"),
-			ArtifactsDir:     filepath.Join(tmp, "artifacts"),
-		}
-	}
-	runnerWith := func(exitCode int) *multiRuntimeRunner {
-		return &multiRuntimeRunner{handler: func(_ context.Context, _ string, args []string) (string, string, int, error) {
-			if len(args) == 0 {
-				return "", "", 0, nil
-			}
-			switch {
-			case args[0] == "exec" && args[len(args)-1] == "info":
-				return "", "", 0, nil
-			case args[0] == "exec":
-				return "gvisor-out\n", "gvisor-err\n", exitCode, nil
-			default:
-				return "", "", 0, nil
-			}
-		}}
-	}
-
-	t.Run("standalone gatekeeper runs detached, execs, then removes synchronously", func(t *testing.T) {
-		t.Parallel()
-
-		runner := runnerWith(0)
-		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
-		failure, err := engine.RunGatekeepers(t.Context(), runSpec(t, sandboxspec.SandboxConfig{
-			Runtime: sandboxspec.GVisorRuntime, Image: "alpine:latest", Network: "bridge",
-		}), []workerspec.GatekeeperConfig{gate("standalone")})
-		require.NoError(t, err)
-		require.Nil(t, failure)
-		require.Len(t, runner.calls, 3, "gVisor standalone must run, exec, then remove exactly once: %v", runner.calls)
-
-		run, execCall, rm := runner.calls[0], runner.calls[1], runner.calls[2]
-		assert.True(t, isContainerRunCall(run))
-		assert.Equal(t, "nerdctl", run.bin)
-		assert.Contains(t, run.args, "-d", "gVisor gatekeepers must run detached to keep stdout")
-		assert.Contains(t, run.args, "--log-driver=none")
-		assertFlagPair(t, run.args, "--runtime", runtime.GVisorOCIRuntime)
-		assertFlagPair(t, run.args, "--entrypoint", "/bin/sh")
-		assert.Contains(t, run.args, runtime.NodeContainerBlockingScriptForTest())
-
-		names := collectFlagValues(run.args, "--name")
-		require.Len(t, names, 1)
-
-		assert.Equal(t, "nerdctl", execCall.bin)
-		assert.Equal(t, "exec", execCall.args[0])
-		assert.Contains(t, execCall.args, names[0])
-		assert.Equal(t, []string{"/bin/sh", "-c", "echo gate"}, execCall.args[len(execCall.args)-3:])
-
-		assert.Equal(t, "nerdctl", rm.bin)
-		assert.Equal(t, []string{"rm", "-f", "-v", names[0]}, rm.args,
-			"the gVisor container is destroyed before the host worktree is reconciled")
-	})
-
-	t.Run("captured stdout and exit code survive the detached hop", func(t *testing.T) {
-		t.Parallel()
-
-		runner := runnerWith(3)
-		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
-		failure, err := engine.RunGatekeepers(t.Context(), runSpec(t, sandboxspec.SandboxConfig{
-			Runtime: sandboxspec.GVisorRuntime, Image: "alpine:latest", Network: "bridge",
-		}), []workerspec.GatekeeperConfig{gate("mismatch")})
-		require.NoError(t, err)
-		require.NotNil(t, failure)
-		assert.Equal(t, 3, failure.ExitCode, "the detached exec exit code must be reported verbatim")
-		assert.Equal(t, "gvisor-out\n", failure.Stdout)
-		assert.Equal(t, "gvisor-err\n", failure.Stderr)
-		require.Len(t, runner.calls, 3, "removal must still happen after a failing gate: %v", runner.calls)
-		assert.Equal(t, "rm", runner.calls[2].args[0])
-	})
-
-	t.Run("container nesting never falls back to foreground run", func(t *testing.T) {
-		t.Parallel()
-
-		// The unified isolated-kernel sidecar lands in slice 140. What slice 137 owns is the routing
-		// decision: configuring container_nesting must never downgrade a gVisor gatekeeper back to the
-		// foreground `run --rm` form that silently discards stdout.
-		cfg := nestingSandboxConfig(sandboxspec.GVisorRuntime, sandboxspec.DockerRuntime)
-		runner := runnerWith(0)
-		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
-		_, err := engine.RunGatekeepers(t.Context(), runSpec(t, cfg), []workerspec.GatekeeperConfig{gate("nested")})
-
-		for _, call := range runner.calls {
-			if !isContainerRunCall(call) {
-				continue
-			}
-			assert.Equal(t, "nerdctl", call.bin)
-			assert.Contains(t, call.args, "-d", "gVisor containers are always started detached: %v", call.args)
-			assert.NotContains(t, call.args, "--rm", "a foreground --rm run would discard gatekeeper stdout")
-			if slices.ContainsFunc(collectFlagValues(call.args, "--name"), func(name string) bool {
-				return strings.HasPrefix(name, "sofa-gk-")
-			}) {
-				assertFlagPair(t, call.args, "--runtime", runtime.GVisorOCIRuntime)
-				assert.Contains(t, call.args, "--log-driver=none")
-			}
-		}
-		if err != nil {
-			// Pre-140 the nested DinD sidecar rejects isolated-kernel runtimes; only that gap may surface.
-			assert.Contains(t, err.Error(), "sidecar", "unexpected failure: %v", err)
-			assert.NotContains(t, err.Error(), "run --rm")
-		}
-	})
 }
 
 func TestPodmanEngineCrossInstanceRemoveContainerNeverSilentlyLeaks(t *testing.T) {
@@ -2183,13 +2051,11 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name              string
-		sandboxRuntime    string
-		wantOCIRuntime    string
-		wantLogDriverNone bool
+		name           string
+		sandboxRuntime string
+		wantOCIRuntime string
 	}{
-		{"katacontainer", sandboxspec.KataRuntime, "io.containerd.kata.v2", false},
-		{"gvisor", sandboxspec.GVisorRuntime, "io.containerd.runsc.v1", true},
+		{"katacontainer", sandboxspec.KataRuntime, "io.containerd.kata.v2"},
 	}
 
 	for _, tc := range cases {
@@ -2253,7 +2119,6 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			assertFlagPair(t, sidecarArgs, "--security-opt", "seccomp=unconfined")
 			assert.NotContains(t, sidecarArgs, "--privileged", "hard red line: Kata/gVisor crash on privileged")
 			assert.NotContains(t, sidecarArgs, "/dev/fuse", "no host FUSE node may cross the kernel boundary")
-			assert.Equal(t, tc.wantLogDriverNone, slices.Contains(sidecarArgs, "--log-driver=none"))
 			assertFlagPair(t, sidecarArgs, "-e", "HOME=/tmp/sofa-home")
 			assertFlagPair(t, sidecarArgs, "-e", "TMPDIR=/tmp")
 			assert.Contains(t, sidecarArgs, sandboxspec.DefaultNestedIsolatedDockerImg)
@@ -2273,39 +2138,28 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			assert.Contains(t, script, "--tlscert=/.sofa/engine-tls-server/server-cert.pem")
 			assert.Contains(t, script, "--tlskey=/.sofa/engine-tls-server/server-key.pem")
 
-			if tc.sandboxRuntime == sandboxspec.GVisorRuntime {
-				assertFlagPair(t, sidecarArgs, "--tmpfs", "/var/lib/docker:exec")
-				assert.False(t, slices.ContainsFunc(mounts, func(m string) bool {
-					return strings.Contains(m, "sofa-work-store-abc")
-				}), "gVisor's gofer mount breaks overlay2, so the backing volume must be ignored")
-				assert.Contains(t, script, "exec dockerd --iptables=false --ip6tables=false")
-				assert.NotContains(t, script, "dind dockerd")
-				assert.NotContains(t, script, "mount -o remount,rw /proc/sys")
-				assert.NotContains(t, script, "truncate -s 64G")
-			} else {
-				assert.Contains(t, mounts, "sofa-work-store-abc:/.sofa/docker-backing:rw",
-					"the backing volume is mounted under /.sofa, never on /var/lib/docker")
-				assert.False(t, slices.ContainsFunc(mounts, func(m string) bool {
-					return strings.Contains(m, ":/var/lib/docker")
-				}), "virtiofs cannot host overlay2")
-				assert.NotContains(t, sidecarArgs, "--tmpfs")
-				assert.Contains(t, script, "mount -o remount,rw /proc/sys")
-				assert.Contains(t, script, "mount -o remount,rw /sys/fs/cgroup")
-				assert.Contains(t, script, "/sys/fs/cgroup/init")
-				assert.Contains(t, script, "cgroup.subtree_control")
-				assert.Contains(t, script, "mkdir -p /sys/fs/cgroup/init")
-				assert.Contains(t, script, "mknod -m 0660 /dev/loop-control c 10 237")
-				assert.Contains(t, script, `"/dev/loop$n"`)
-				assert.Contains(t, script, "truncate -s 64G")
-				assert.Contains(t, script, "mkfs.ext4 -F -q")
-				assert.Contains(t, script, "e2fsck -pf")
-				assert.Contains(t, script, "falling back to volatile tmpfs")
-				assert.Contains(t, script, "mount -t tmpfs -o exec tmpfs /var/lib/docker")
-				assert.Contains(t, script, "if command -v dind >/dev/null 2>&1")
-				assert.Contains(t, script, "exec dind dockerd")
-				assert.NotContains(t, script, "--iptables=false",
-					"Kata keeps the guest kernel's full bridge networking")
-			}
+			assert.Contains(t, mounts, "sofa-work-store-abc:/.sofa/docker-backing:rw",
+				"the backing volume is mounted under /.sofa, never on /var/lib/docker")
+			assert.False(t, slices.ContainsFunc(mounts, func(m string) bool {
+				return strings.Contains(m, ":/var/lib/docker")
+			}), "virtiofs cannot host overlay2")
+			assert.NotContains(t, sidecarArgs, "--tmpfs")
+			assert.Contains(t, script, "mount -o remount,rw /proc/sys")
+			assert.Contains(t, script, "mount -o remount,rw /sys/fs/cgroup")
+			assert.Contains(t, script, "/sys/fs/cgroup/init")
+			assert.Contains(t, script, "cgroup.subtree_control")
+			assert.Contains(t, script, "mkdir -p /sys/fs/cgroup/init")
+			assert.Contains(t, script, "mknod -m 0660 /dev/loop-control c 10 237")
+			assert.Contains(t, script, `"/dev/loop$n"`)
+			assert.Contains(t, script, "truncate -s 64G")
+			assert.Contains(t, script, "mkfs.ext4 -F -q")
+			assert.Contains(t, script, "e2fsck -pf")
+			assert.Contains(t, script, "falling back to volatile tmpfs")
+			assert.Contains(t, script, "mount -t tmpfs -o exec tmpfs /var/lib/docker")
+			assert.Contains(t, script, "if command -v dind >/dev/null 2>&1")
+			assert.Contains(t, script, "exec dind dockerd")
+			assert.NotContains(t, script, "--iptables=false",
+				"Kata keeps the guest kernel's full bridge networking")
 
 			// ⑤ inspect must read stdout only and ⑦ must probe before the primary container starts.
 			inspectIdx := runner.find(sidecarIdx, func(call multiRuntimeCall) bool {
@@ -2345,11 +2199,7 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			assert.False(t, slices.ContainsFunc(primaryArgs, func(a string) bool {
 				return strings.HasPrefix(a, "--network=container:")
 			}), "two MicroVMs cannot share one network namespace")
-			wantPublish := "127.0.0.1::19500"
-			if goruntime.GOOS == "windows" && tc.sandboxRuntime == sandboxspec.GVisorRuntime {
-				wantPublish = "19500"
-			}
-			assertFlagPair(t, primaryArgs, "-p", wantPublish)
+			assertFlagPair(t, primaryArgs, "-p", "127.0.0.1::19500")
 			assert.NotContains(t, primaryArgs, "--privileged")
 			assert.NotContains(t, primaryArgs, "--cap-add", "the primary sandbox stays zero-privilege")
 			// The primary sandbox itself still runs on the isolated kernel.
@@ -2486,7 +2336,7 @@ func TestBuildRunArgs_NerdctlDetachedOmitsRM(t *testing.T) {
 	ws := t.TempDir()
 	require.NoError(t, os.MkdirAll(filepath.Join(ws, ".git"), 0o755))
 
-	for _, rt := range []string{sandboxspec.NerdctlRuntime, sandboxspec.GVisorRuntime, sandboxspec.KataRuntime} {
+	for _, rt := range []string{sandboxspec.NerdctlRuntime, sandboxspec.KataRuntime} {
 		t.Run("detached_"+rt, func(t *testing.T) {
 			args, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
 				Sandbox: sandboxspec.SandboxConfig{
@@ -2617,10 +2467,10 @@ func TestStartNodeContainer_NerdctlPortAllocationIsConcurrencySafe(t *testing.T)
 
 	runtimes := []string{
 		sandboxspec.NerdctlRuntime,
-		sandboxspec.GVisorRuntime,
 		sandboxspec.KataRuntime,
 		sandboxspec.NerdctlRuntime,
-		sandboxspec.GVisorRuntime,
+		sandboxspec.KataRuntime,
+		sandboxspec.NerdctlRuntime,
 		sandboxspec.KataRuntime,
 	}
 
@@ -2644,7 +2494,7 @@ func TestStartNodeContainer_NerdctlPortAllocationIsConcurrencySafe(t *testing.T)
 	wg.Wait()
 
 	assert.Equal(t, 1, runner.maxConcurrent,
-		"concurrent nerdctl/gvisor/katacontainer port-publishing starts must be serialized to prevent nerdctl TOCTOU port collisions")
+		"concurrent nerdctl/katacontainer port-publishing starts must be serialized to prevent nerdctl TOCTOU port collisions")
 
 	seenPorts := make(map[int]string, len(runtimes))
 	for i := range runtimes {
@@ -2696,7 +2546,7 @@ func TestStartNodeContainer_RejectsCollidingPublishedPluginPortAndRollsBack(t *t
 
 	_, err = eng.StartNodeContainer(context.Background(), runtime.NodeContainerSpec{
 		ContainerName:     "sofa-node-second",
-		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.GVisorRuntime, Image: "alpine:latest", Network: "bridge"},
+		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Image: "alpine:latest", Network: "bridge"},
 		HostWorkspaceDir:  ws,
 		HostOS:            "windows",
 		PublishPluginPort: true,

@@ -543,7 +543,7 @@ func TestFormatBoardDecisionContextKeepsTopLevelAnswerTextAndDigest(t *testing.T
 }
 
 func TestBuildWorkRuntimeContractPromptContainerNestingIsolatedKernel(t *testing.T) {
-	for _, runtimeName := range []string{"katacontainer", "gvisor"} {
+	for _, runtimeName := range []string{"katacontainer"} {
 		t.Run(runtimeName, func(t *testing.T) {
 			prompt := buildWorkRuntimeContractPrompt(workRuntimeContractInput{
 				SandboxRuntime: runtimeName,
@@ -576,7 +576,7 @@ func TestBuildWorkRuntimeContractPromptContainerNestingIsolatedKernel(t *testing
 }
 
 func TestBuildQCRuntimeContractPromptContainerNestingIsolatedKernel(t *testing.T) {
-	for _, runtimeName := range []string{"katacontainer", "gvisor"} {
+	for _, runtimeName := range []string{"katacontainer"} {
 		t.Run(runtimeName, func(t *testing.T) {
 			prompt := buildQCSystemPrompt(qcRuntimeContractInput{
 				SandboxRuntime: runtimeName,

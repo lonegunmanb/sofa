@@ -43,11 +43,10 @@ func ParseNestedVirtMode(raw string) (NestedVirtMode, error) {
 // Linux kernel that actually hosts nerdctl/containerd (the host itself on Linux, or the Rancher
 // Desktop VM on Windows/macOS).
 type ContainerVMProbe struct {
-	Available     bool
-	HasKVM        bool
-	NestedVirt    bool
-	HasKataShim   bool
-	HasGVisorShim bool
+	Available   bool
+	HasKVM      bool
+	NestedVirt  bool
+	HasKataShim bool
 }
 
 // VirtReader is an optional companion interface to HostReader (mirroring IPReader). A reader
@@ -66,7 +65,7 @@ var linuxNestedParamPaths = []string{
 }
 
 // rdctlProbeScript mirrors probeLinuxContainerVM inside the Rancher Desktop VM: it exports the
-// kvm=/nested=/kata=/gvisor= capability lines and keeps the Apple Silicon /proc/cpuinfo nv|nv2
+// kvm=/nested=/kata= capability lines and keeps the Apple Silicon /proc/cpuinfo nv|nv2
 // fallback plus the kata-static /opt/kata/bin discovery.
 const rdctlProbeScript = `kvm=0; [ -c /dev/kvm ] && kvm=1; nv=0; saw=0; ` +
 	`for f in /sys/module/kvm_*/parameters/nested /sys/module/kvm/parameters/nested; do ` +
@@ -74,8 +73,7 @@ const rdctlProbeScript = `kvm=0; [ -c /dev/kvm ] && kvm=1; nv=0; saw=0; ` +
 	`if [ "$kvm" = "1" ] && [ "$saw" = "0" ]; then case "$(uname -m)" in aarch64|arm64) ` +
 	`awk -F: '/^Features[[:space:]]*:/ { for (i=1; i<=NF; i++) if ($i ~ /(^|[[:space:]])(nv|nv2)([[:space:]]|$)/) found=1 } END { exit(found ? 0 : 1) }' /proc/cpuinfo 2>/dev/null && nv=1 ;; esac; fi; ` +
 	`kata=0; (command -v containerd-shim-kata-v2 >/dev/null 2>&1 || command -v kata-runtime >/dev/null 2>&1 || [ -x /opt/kata/bin/containerd-shim-kata-v2 ] || [ -x /usr/local/bin/containerd-shim-kata-v2 ]) && kata=1; ` +
-	`gv=0; (command -v containerd-shim-runsc-v1 >/dev/null 2>&1 || command -v runsc >/dev/null 2>&1 || [ -x /usr/local/bin/containerd-shim-runsc-v1 ]) && gv=1; ` +
-	`printf "kvm=%d\nnested=%d\nkata=%d\ngvisor=%d\n" "$kvm" "$nv" "$kata" "$gv"`
+	`printf "kvm=%d\nnested=%d\nkata=%d\n" "$kvm" "$nv" "$kata"`
 
 // probeLinuxContainerVM inspects a Linux kernel through injected seams only, so the whole
 // Intel/AMD/ARM64 matrix is testable on every platform without CGo or a subprocess.
@@ -95,9 +93,6 @@ func probeLinuxContainerVM(
 	probe.HasKataShim = shimOnPath(lookPathFn, "containerd-shim-kata-v2", "kata-runtime") ||
 		isExecutableRegularFile(statFn, "/opt/kata/bin/containerd-shim-kata-v2") ||
 		isExecutableRegularFile(statFn, "/usr/local/bin/containerd-shim-kata-v2")
-
-	probe.HasGVisorShim = shimOnPath(lookPathFn, "containerd-shim-runsc-v1", "runsc") ||
-		isExecutableRegularFile(statFn, "/usr/local/bin/containerd-shim-runsc-v1")
 
 	// Fail closed: without a real KVM character device a node can never provide L2 KVM,
 	// whatever sysfs claims.
@@ -186,8 +181,6 @@ func parseRdctlVMProbeOutput(raw string) ContainerVMProbe {
 			probe.NestedVirt = enabled
 		case "kata":
 			probe.HasKataShim = enabled
-		case "gvisor":
-			probe.HasGVisorShim = enabled
 		}
 	}
 	return probe

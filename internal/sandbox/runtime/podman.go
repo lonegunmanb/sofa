@@ -118,7 +118,7 @@ type sidecarResources struct {
 	isolatedBridge bool
 }
 
-// PodmanEngine implements Engine against podman, docker, nerdctl, katacontainer, and gvisor
+// PodmanEngine implements Engine against podman, docker, nerdctl, and katacontainer
 // sandbox runtimes, resolving the owning CLI per call from the sandbox runtime.
 type PodmanEngine struct {
 	RuntimeBin string
@@ -146,7 +146,7 @@ type PodmanEngine struct {
 var globalContainerBackends sync.Map // map[string]ContainerBackend
 
 // nerdctlPortAllocMu serializes concurrent nerdctl port-publishing container starts (nerdctl,
-// gvisor, katacontainer) across the process. nerdctl's ephemeral `-p 127.0.0.1::19500` port
+// katacontainer) across the process. nerdctl's ephemeral `-p 127.0.0.1::19500` port
 // probe is not synchronized across concurrent CLI invocations and can assign the same host port
 // to two containers started simultaneously.
 var nerdctlPortAllocMu sync.Mutex
@@ -1292,15 +1292,11 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 	if err != nil {
 		return nil, err
 	}
-	// gVisor's containerd-shim-runsc-v1 loses stdout when a foreground `run --log-driver=none`
-	// exits, so such gatekeepers always start detached with a blocking keeper and then exec the
-	// command. The choice is intentionally independent of container_nesting.
-	detachedExec := backend.RequiresDetachedExec
 	layout := SessionMountLayout{
 		Sandbox:           spec.Sandbox,
 		HostOS:            spec.HostOS,
 		ContainerName:     containerName,
-		Detached:          detachedExec,
+		Detached:          false,
 		ForAgentSession:   false,
 		WorkingDir:        gk.WorkingDir,
 		HostWorkspaceDir:  spec.HostWorkspaceDir,
@@ -1315,30 +1311,22 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 		NestingStorageVolume: "",
 		AllocatedDevices:     spec.AllocatedDevices,
 	}
-	if detachedExec {
-		layout.SharedNodeContainer = true
-		layout.Entrypoint = "/bin/sh"
-		layout.Args = []string{"-c", NodeContainerBlockingScript}
-	} else {
-		layout.Entrypoint = cmd[0]
-		layout.Args = cmd[1:]
-	}
+	layout.Entrypoint = cmd[0]
+	layout.Args = cmd[1:]
 	runArgs, cleanup, err := e.prepareNestingRunArgs(ctx, layout)
 	if err != nil {
 		return nil, err
 	}
-	if !detachedExec {
-		defer func() {
-			if cleanupErr := cleanup(); cleanupErr != nil {
-				cleanupErr = fmt.Errorf("clean up nested sidecar for gatekeeper %q: %w", gk.Name, cleanupErr)
-				if err == nil {
-					err = cleanupErr
-				} else {
-					err = errors.Join(err, cleanupErr)
-				}
+	defer func() {
+		if cleanupErr := cleanup(); cleanupErr != nil {
+			cleanupErr = fmt.Errorf("clean up nested sidecar for gatekeeper %q: %w", gk.Name, cleanupErr)
+			if err == nil {
+				err = cleanupErr
+			} else {
+				err = errors.Join(err, cleanupErr)
 			}
-		}()
-	}
+		}
+	}()
 
 	var snap *workspaceSnapshot
 	if gk.RequireCleanTree {
@@ -1352,77 +1340,13 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 	var exitCode int
 	var runErr error
 	timedOut := false
-	detachedStarted := false
-	removed := false
-	// The detached container is torn down synchronously below; this only covers early returns.
-	defer func() {
-		if !detachedExec || !detachedStarted || removed {
-			return
-		}
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		removeErr := e.RemoveContainer(cleanupCtx, containerName)
-		cleanupCancel()
-		if removeErr != nil {
-			removeErr = fmt.Errorf("remove gatekeeper %q container: %w", gk.Name, removeErr)
-			if err == nil {
-				err = removeErr
-			} else {
-				err = errors.Join(err, removeErr)
-			}
-			return
-		}
-		if cleanupErr := cleanup(); cleanupErr != nil {
-			cleanupErr = fmt.Errorf("clean up nested sidecar for gatekeeper %q: %w", gk.Name, cleanupErr)
-			if err == nil {
-				err = cleanupErr
-			} else {
-				err = errors.Join(err, cleanupErr)
-			}
-		}
-	}()
 
 	gkCtx, cancel := context.WithTimeout(ctx, timeout)
-	if detachedExec {
-		if _, startStderr, _, startErr := e.cmdRunner().Run(gkCtx, backend.CLIBin, runArgs, nil); startErr != nil {
-			cancel()
-			e.forgetContainer(containerName)
-			if ctxErr := ctx.Err(); ctxErr != nil {
-				return nil, ctxErr
-			}
-			return nil, fmt.Errorf("start gatekeeper %q container: %w (%s)", gk.Name, startErr, strings.TrimSpace(startStderr))
-		}
-		detachedStarted = true
-		result, execErr := e.Exec(gkCtx, containerName, gk.WorkingDir, cmd, nil, nil)
-		stdout, stderr, exitCode, runErr = result.Stdout, result.Stderr, result.ExitCode, execErr
-		timedOut = errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
-		cancel()
-		// Kill the container (and any background writer it spawned) before the host worktree is
-		// reconciled, so reconciliation never races a live process still writing files.
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		removeErr := e.RemoveContainer(cleanupCtx, containerName)
-		cleanupCancel()
-		if removeErr != nil {
-			if snap != nil {
-				_, _ = snap.reconcileAndRestore(context.Background(), ga)
-				snap.cleanup()
-			}
-			return nil, fmt.Errorf("remove gatekeeper %q container: %w", gk.Name, removeErr)
-		}
-		removed = true
-		if cleanupErr := cleanup(); cleanupErr != nil {
-			if snap != nil {
-				_, _ = snap.reconcileAndRestore(context.Background(), ga)
-				snap.cleanup()
-			}
-			return nil, fmt.Errorf("clean up nested sidecar for gatekeeper %q: %w", gk.Name, cleanupErr)
-		}
-	} else {
-		stdout, stderr, exitCode, runErr = e.cmdRunner().Run(gkCtx, backend.CLIBin, runArgs, nil)
-		timedOut = errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
-		cancel()
-	}
+	stdout, stderr, exitCode, runErr = e.cmdRunner().Run(gkCtx, backend.CLIBin, runArgs, nil)
+	timedOut = errors.Is(gkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	cancel()
 
-	if !detachedExec && (timedOut || (runErr != nil && exitCode < 0)) {
+	if timedOut || (runErr != nil && exitCode < 0) {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = e.RemoveContainer(cleanupCtx, containerName)
 		cleanupCancel()
@@ -1968,7 +1892,7 @@ func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContaine
 	}
 
 	// Serialize nerdctl port-publishing starts until `Port()` confirms the host binding so two
-	// concurrent nerdctl/gvisor/katacontainer invocations never race on the same ephemeral port.
+	// concurrent nerdctl/katacontainer invocations never race on the same ephemeral port.
 	portLocked := false
 	unlockPort := func() {
 		if portLocked {

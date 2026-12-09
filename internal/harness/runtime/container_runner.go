@@ -10,7 +10,6 @@ import (
 	"path"
 	"path/filepath"
 	goruntime "runtime"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,18 +26,14 @@ const containerPluginUnixDir = "/.sofa/plugin"
 // ContainerRunner implements hashicorp/go-plugin's runner.Runner and runner.AddrTranslator
 // to execute an external AgentHarness plugin as the primary PID inside a Podman/OCI container.
 type ContainerRunner struct {
-	runtimeBin    string
-	containerName string
-	hostOS        string
-	hostTmpDir    string
-	runArgs       []string
-	// execArgs is the `<runtime> exec -i ...` argv used instead of runArgs when the backend cannot
-	// keep a foreground run's stdio (gVisor). detachedBeforeExec marks that two-phase mode.
-	execArgs           []string
-	detachedBeforeExec bool
-	useTCP             bool
-	supportsRmTimeout  bool
-	logger             hclog.Logger
+	runtimeBin        string
+	containerName     string
+	hostOS            string
+	hostTmpDir        string
+	runArgs           []string
+	useTCP            bool
+	supportsRmTimeout bool
+	logger            hclog.Logger
 
 	cmd        *exec.Cmd
 	stdout     io.ReadCloser
@@ -75,7 +70,7 @@ func newContainerRunner(
 	}
 
 	// A caller that forwards sandbox.runtime verbatim must not turn the virtual runtime name
-	// ("katacontainer"/"gvisor") into a container CLI binary.
+	// ("katacontainer") into a container CLI binary.
 	override := strings.TrimSpace(runtimeBin)
 	if strings.EqualFold(override, strings.TrimSpace(baseLayout.Sandbox.Runtime)) {
 		override = ""
@@ -111,67 +106,22 @@ func newContainerRunner(
 		layout.PublishPluginPort = true
 	}
 
-	detachedBeforeExec := backend.RequiresDetachedExec
-	var runArgs, execArgs []string
-	if detachedBeforeExec {
-		// gVisor loses the plugin handshake line when the runtime client owns the foreground
-		// stdio, so a detached keeper owns the container and the plugin runs through `exec -i`.
-		bgLayout := layout
-		bgLayout.Detached = true
-		bgLayout.SharedNodeContainer = true
-		bgLayout.HandshakeEnv = nil
-		bgLayout.Entrypoint = "/bin/sh"
-		bgLayout.Args = []string{"-c", sandboxruntime.NodeContainerBlockingScript}
-		runArgs, err = sandboxruntime.BuildRunArgs(bgLayout)
-		if err != nil {
-			return nil, err
-		}
-		execArgs, err = buildDetachedExecArgs(layout, handshakeEnv)
-		if err != nil {
-			return nil, err
-		}
-	} else {
-		runArgs, err = sandboxruntime.BuildRunArgs(layout)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	return &ContainerRunner{
-		runtimeBin:         backend.CLIBin,
-		containerName:      layout.ContainerName,
-		hostOS:             hostOS,
-		hostTmpDir:         tmpDir,
-		runArgs:            runArgs,
-		execArgs:           execArgs,
-		detachedBeforeExec: detachedBeforeExec,
-		useTCP:             useTCP,
-		supportsRmTimeout:  backend.SupportsRmTimeout,
-		logger:             logger,
-		waitDone:           make(chan struct{}),
-	}, nil
-}
-
-// buildDetachedExecArgs renders the `<runtime> exec -i` argv for a detached keeper container. The
-// go-plugin handshake variables and the layout Env entries are sorted so the argv is deterministic.
-func buildDetachedExecArgs(layout sandboxruntime.SessionMountLayout, handshakeEnv []string) ([]string, error) {
-	workDir, err := sandboxruntime.ResolveContainerWorkDir(layout.WorkingDir)
+	runArgs, err := sandboxruntime.BuildRunArgs(layout)
 	if err != nil {
 		return nil, err
 	}
-	envEntries := make([]string, 0, len(handshakeEnv)+len(layout.Env))
-	envEntries = append(envEntries, handshakeEnv...)
-	envEntries = append(envEntries, layout.Env...)
-	sort.Strings(envEntries)
-	args := []string{"exec", "-i", "-w", workDir}
-	for _, entry := range envEntries {
-		if strings.TrimSpace(entry) == "" {
-			continue
-		}
-		args = append(args, "-e", entry)
-	}
-	args = append(args, layout.ContainerName, layout.Entrypoint)
-	return append(args, layout.Args...), nil
+
+	return &ContainerRunner{
+		runtimeBin:        backend.CLIBin,
+		containerName:     layout.ContainerName,
+		hostOS:            hostOS,
+		hostTmpDir:        tmpDir,
+		runArgs:           runArgs,
+		useTCP:            useTCP,
+		supportsRmTimeout: backend.SupportsRmTimeout,
+		logger:            logger,
+		waitDone:          make(chan struct{}),
+	}, nil
 }
 
 // buildContainerHandshakeEnv rewrites the go-plugin handshake variables for the container: unix
@@ -220,44 +170,22 @@ func (r *ContainerRunner) Start(ctx context.Context) error {
 		}
 	}
 
-	if r.detachedBeforeExec {
-		// The keeper owns the container, so it must be reported as started before the plugin is
-		// exec'd into it; any later failure destroys it again.
-		bgCtx := context.Background()
-		if ctx != nil {
-			bgCtx = ctx
-		}
-		bgCtx, cancel := context.WithTimeout(bgCtx, 30*time.Second)
-		out, bgErr := exec.CommandContext(bgCtx, r.runtimeBin, r.runArgs...).CombinedOutput()
-		cancel()
-		if bgErr != nil {
-			return fmt.Errorf("start harness keeper container %q: %w (%s)", r.containerName, bgErr, strings.TrimSpace(string(out)))
-		}
-	}
-
 	// Do NOT use exec.CommandContext(ctx, ...) because go-plugin cancels startCtx immediately
 	// after Start returns; container shutdown is managed explicitly by Kill.
-	startArgs := r.runArgs
-	if r.detachedBeforeExec {
-		startArgs = r.execArgs
-	}
-	cmd := exec.Command(r.runtimeBin, startArgs...)
+	cmd := exec.Command(r.runtimeBin, r.runArgs...)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		r.removeDetachedKeeper()
 		return fmt.Errorf("attach container stdout pipe: %w", err)
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		_ = stdout.Close()
-		r.removeDetachedKeeper()
 		return fmt.Errorf("attach container stderr pipe: %w", err)
 	}
 
 	if err := cmd.Start(); err != nil {
 		_ = stdout.Close()
 		_ = stderr.Close()
-		r.removeDetachedKeeper()
 		return fmt.Errorf("start harness container %q: %w", r.containerName, err)
 	}
 
@@ -294,24 +222,11 @@ func (r *ContainerRunner) doWait() {
 	r.waitOnce.Do(func() {
 		defer close(r.waitDone)
 		r.waitErr = r.cmd.Wait()
-		r.removeDetachedKeeper()
 	})
 }
 
-// removeDetachedKeeper destroys the detached keeper container of a gVisor session. A foreground
-// run removes itself through `--rm`, so the call is a no-op for every other backend.
-func (r *ContainerRunner) removeDetachedKeeper() {
-	if !r.detachedBeforeExec {
-		return
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
-	_ = exec.CommandContext(ctx, r.runtimeBin, "rm", "-f", r.containerName).Run()
-}
-
 // Args returns the full argv (runtime binary first) of the container CLI invocation that launches
-// the harness: the `run` argv for a foreground backend and the keeper `run` argv for a detached
-// one. It never mutates the launcher.
+// the harness. It never mutates the launcher.
 func (r *ContainerRunner) Args() []string {
 	out := make([]string, 0, len(r.runArgs)+1)
 	out = append(out, r.runtimeBin)
@@ -326,7 +241,7 @@ func (r *ContainerRunner) Kill(ctx context.Context) error {
 	rmCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 
-	// `-t 2` is a Podman-only rm flag: docker and nerdctl (Kata, gVisor) reject it.
+	// `-t 2` is a Podman-only rm flag: docker and nerdctl (Kata) reject it.
 	rmArgs := []string{"rm", "-f", r.containerName}
 	if r.supportsRmTimeout {
 		rmArgs = []string{"rm", "-f", "-t", "2", r.containerName}

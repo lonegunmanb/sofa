@@ -85,7 +85,7 @@ preserve "reviewed" {
 
 ```hcl
 sandbox "go_env" {
-  runtime = "podman" # "podman" | "docker" | "nerdctl" | "katacontainer" | "gvisor" | "kirk" | "host"
+  runtime = "podman" # "podman" | "docker" | "nerdctl" | "katacontainer" | "kirk" | "host"
   image   = "ghcr.io/lonegunmanb/sofa-go:1.27"
   network = "bridge" # 默认 "bridge"；可配置 "bridge" | "none" | "host"
 
@@ -173,15 +173,15 @@ harness "claude" {
 | 宿主环境 | harness 子进程与宿主命令继承净化后的宿主环境：精确剔除 `APP_API_TOKEN`、`SOFA_API_TOKEN`、`SOFA_HARNESS_PLUGIN`、`PLUGIN_*`、`GIT_DIR`、`GIT_WORK_TREE`、`GIT_INDEX_FILE`、`GIT_TERMINAL_PROMPT`（键名大小写不敏感），再叠加显式 `env` / `env_refs` / `api_key_ref`；`PATH`、`SYSTEMROOT`、`USERPROFILE`、`HOME` 永不剔除 |
 | Windows 入口 | Windows 宿主插件按 `sofa-harness-<name>.exe` → `.cmd` → 裸名 顺序探测（必须为常规文件，拒绝符号链接）；安装布局为 `<plugin-dir>/sofa-harness-<name>/<os>_<arch>/`，容器路径仍为 `/.sofa/harness/<file>`，宿主路径为解析出的绝对路径 |
 
-`runtime` 为容器 runtime（`podman` / `docker` / `nerdctl` / `katacontainer` / `gvisor` / `kirk`）时，`image` 必填、非空且不含空白字符，`network` 默认 `"bridge"`。
+`runtime` 为容器 runtime（`podman` / `docker` / `nerdctl` / `katacontainer` / `kirk`）时，`image` 必填、非空且不含空白字符，`network` 默认 `"bridge"`。
 
-隔离内核 runtime（`katacontainer` / `gvisor`）额外强制 `network = "bridge"`：两者的主沙箱都运行在独立内核（Kata L1 MicroVM / gVisor Sentry）中，只有 `bridge` 才能承载 harness 插件所需的 `-p 127.0.0.1::19500` 回环端口转发，任何其它取值在 Plan 期报错：
+隔离内核 runtime（`katacontainer`）额外强制 `network = "bridge"`：主沙箱运行在独立内核（Kata L1 MicroVM）中，只有 `bridge` 才能承载 harness 插件所需的 `-p 127.0.0.1::19500` 回环端口转发，任何其它取值在 Plan 期报错：
 
 ```text
 sandbox with runtime "katacontainer" only supports network = "bridge" (got "none"): isolated-kernel runtimes require loopback port forwarding for harness plugins
 ```
 
-隔离内核 runtime 直接映射到 `nerdctl` 与对应 OCI runtime handler（`katacontainer` → `--runtime io.containerd.kata.v2`；`gvisor` → `--log-driver=none --runtime io.containerd.runsc.v1`），并且**永不**接受 `--privileged`（Kata 4.4.0 下 `--privileged` 注入宿主机全部 `/dev/*` 会触发 `containerd-shim-kata-v2` 的 VFIO `get_host_path` 崩溃）。
+隔离内核 runtime 直接映射到 `nerdctl` 与对应 OCI runtime handler（`katacontainer` → `--runtime io.containerd.kata.v2`），并且**永不**接受 `--privileged`（Kata 4.4.0 下 `--privileged` 注入宿主机全部 `/dev/*` 会触发 `containerd-shim-kata-v2` 的 VFIO `get_host_path` 崩溃）。
 
 ##### `sandbox { container_nesting { ... } }` 嵌套容器引擎契约
 
@@ -211,7 +211,7 @@ sandbox "go_env" {
 
 | 字段 | 省略时 | 说明 |
 | --- | --- | --- |
-| `runtime` | 隔离内核 runtime（`katacontainer` / `gvisor`）→ `"docker"`；外层 `runtime = "docker"` → `"docker"`；其余容器 runtime → `"podman"` | 内层仅允许 `"podman"` / `"docker"`，`nerdctl` 一律拒绝；隔离内核 runtime 只允许 `"docker"` |
+| `runtime` | 隔离内核 runtime（`katacontainer`）→ `"docker"`；外层 `runtime = "docker"` → `"docker"`；其余容器 runtime → `"podman"` | 内层仅允许 `"podman"` / `"docker"`，`nerdctl` 一律拒绝；隔离内核 runtime 只允许 `"docker"` |
 | `image` | 隔离内核 runtime → `docker:27-dind`；有效内层 runtime 为 `docker` → `docker:27-dind-rootless`；否则 `quay.io/podman/stable:v5.4` | 必须非空且不含任何 `unicode.IsSpace` 字符。隔离内核 runtime 使用带 `dind` 包装器的 `docker:27-dind`（需要 Guest 内 `losetup`/`iptables` 完整能力） |
 | `privileged` | `true` | 仅 UDS 路径的隔离 Sidecar 可 privileged；**隔离内核 runtime 一律忽略该字段**，Sidecar 固定 `--cap-add all --security-opt seccomp=unconfined` 且永不 `--privileged` |
 | `startup_timeout` | `"45s"` | `time.ParseDuration` 可解析且 `> 0`；隔离内核 runtime 用它推导 Sidecar 内部等待 mTLS 证书的轮询次数 |
@@ -223,10 +223,10 @@ sandbox "go_env" {
 | 外层 `runtime` | `container_nesting` | 结果 |
 | --- | --- | --- |
 | `podman` / `docker` / `nerdctl` | 允许 | 通过（UDS Sidecar 路径） |
-| `katacontainer` / `gvisor` | 允许，但内层 `runtime` 只能是 `"docker"` | 通过（专属 CNI 网桥 + RSA-4096 mTLS Sidecar 路径，见下节） |
-| `kirk` | 拒绝 | `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got "kirk")` |
-| `host` | 拒绝 | `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got "host")` |
-| `katacontainer` / `gvisor` + 内层 `podman` | 拒绝 | `sandbox with runtime "katacontainer" only supports container_nesting runtime "docker" (got "podman")` |
+| `katacontainer` | 允许，但内层 `runtime` 只能是 `"docker"` | 通过（专属 CNI 网桥 + RSA-4096 mTLS Sidecar 路径，见下节） |
+| `kirk` | 拒绝 | `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, or katacontainer (got "kirk")` |
+| `host` | 拒绝 | `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, or katacontainer (got "host")` |
+| `katacontainer` + 内层 `podman` | 拒绝 | `sandbox with runtime "katacontainer" only supports container_nesting runtime "docker" (got "podman")` |
 
 即使 `runtime = "host"` 在 `ExecuteDuringPlan` 中先走宿主直跑分支，声明 `container_nesting` 仍以同一条消息拒绝。其余精确报错：
 
@@ -249,11 +249,11 @@ sandbox "go_env" {
 
 ##### 隔离内核双沙箱契约：`sofa-net-<hash>` CNI 网桥与 RSA-4096 mTLS Sidecar（`:2376`）
 
-外层 `runtime = "katacontainer"` 或 `runtime = "gvisor"` 且声明 `container_nesting` 时，`katacontainer` 的两个平级 L1 MicroVM（非特权主 MicroVM + 独立 Docker Sidecar MicroVM）与 `gvisor` 的非特权主 Sentry + 独立 DinG Sidecar Sentry 收敛到**同一套**编排引擎（`internal/sandbox/runtime`）：
+外层 `runtime = "katacontainer"` 且声明 `container_nesting` 时，`katacontainer` 的两个平级 L1 MicroVM（非特权主 MicroVM + 独立 Docker Sidecar MicroVM）收敛到**同一套**编排引擎（`internal/sandbox/runtime`）：
 
 ```hcl
 sandbox "kata_nested" {
-  runtime = "katacontainer" # 或 "gvisor"
+  runtime = "katacontainer"
   image   = "ghcr.io/lonegunmanb/sofa-go:1.27"
   network = "bridge"        # 隔离内核 runtime 的唯一合法取值
 
@@ -268,17 +268,17 @@ sandbox "kata_nested" {
 | 项 | 冻结契约 |
 | --- | --- |
 | 网桥 | 每个主容器独占一个 CNI 网桥 `sofa-net-<hash>`（`<hash>` 为主容器名派生的短哈希），Sidecar 与主容器同网桥、**不同**网络命名空间；UDS 路径（`podman` / `docker` / `nerdctl`）完全不变 |
-| Sidecar 安全 | 只用 `--cap-add all --security-opt seccomp=unconfined`；`katacontainer` 与 `gvisor` 的主容器与 Sidecar 参数中**永不出现** `--privileged` 与 `/dev/fuse` |
-| Sidecar 存储 | gVisor 恒 `--tmpfs /var/lib/docker:exec`；Kata 无 `NestingStorageVolume` 时同样 `--tmpfs /var/lib/docker:exec`，有 `NestingStorageVolume` 时挂到 `/.sofa/docker-backing:rw` 并在 Guest 内用 64G 稀疏 `ext4` loop 镜像挂到 `/var/lib/docker`（`/dev/loop-control`+`/dev/loop0..7` 按需 `mknod`，脏日志先 `e2fsck -pf`，loop 失败向 `stderr` 告警后回退 `tmpfs`）。**绝不允许**把宿主机卷直挂到 `/var/lib/docker`：Kata 的 virtiofs 与 gVisor 的 gofer 都会让 `overlay2` 报 `EINVAL` |
+| Sidecar 安全 | 只用 `--cap-add all --security-opt seccomp=unconfined`；`katacontainer` 的主容器与 Sidecar 参数中**永不出现** `--privileged` 与 `/dev/fuse` |
+| Sidecar 存储 | Kata 无 `NestingStorageVolume` 时用 `--tmpfs /var/lib/docker:exec`，有 `NestingStorageVolume` 时挂到 `/.sofa/docker-backing:rw` 并在 Guest 内用 64G 稀疏 `ext4` loop 镜像挂到 `/var/lib/docker`（`/dev/loop-control`+`/dev/loop0..7` 按需 `mknod`，脏日志先 `e2fsck -pf`，loop 失败向 `stderr` 告警后回退 `tmpfs`）。**绝不允许**把宿主机卷直挂到 `/var/lib/docker`：Kata 的 virtiofs 会让 `overlay2` 报 `EINVAL` |
 | TLS 材料 | `internal/sandbox/runtime` 两阶段 RSA-4096 PKI：`PrepareSidecarTLSBundle` 先在宿主机 `0700` 目录一次性生成 CA/服务端/0600 探针凭据，Sidecar IP 探测到后 `ActivateServerCert(ip)` 只做 `< 2ms` 的服务端证书落盘与 `ready` 标记（全仓零 ECDSA P-256） |
-| dockerd | `--host=tcp://0.0.0.0:2376 --tlsverify`（`--tlscacert` / `--tlscert` / `--tlskey` 指向 `/.sofa/engine-tls-server`）；gVisor 额外 `--iptables=false --ip6tables=false`，Kata 保留 Guest 内完整桥接网络 |
+| dockerd | `--host=tcp://0.0.0.0:2376 --tlsverify`（`--tlscacert` / `--tlscert` / `--tlskey` 指向 `/.sofa/engine-tls-server`）；Kata 保留 Guest 内完整桥接网络 |
 | 主容器注入 | 零特权、`--network sofa-net-<hash>`、保留 `-p 127.0.0.1::19500`，并注入 `DOCKER_HOST=tcp://<sidecarIP>:2376`、`DOCKER_TLS_VERIFY=1`、`DOCKER_CERT_PATH=/.sofa/engine-tls`、`SOFA_NESTING_HOST=<sidecarIP>`、`TESTCONTAINERS_HOST_OVERRIDE=<sidecarIP>`、`TESTCONTAINERS_RYUK_DISABLED=true` |
 | 端口路由 | `Port(ctx, <main>, 19500)` 只查主容器（Sidecar 不持有插件端口） |
 | 清理 | 五步严格逆序：销毁主容器 → Sidecar 内 `chmod -R u+rwX,go+rX /workspace`（归还 UID 0 权限）后销毁 Sidecar → 删除 `sofa-tmp-*` 临时卷（过滤空卷名）→ `network rm sofa-net-<hash>` → 删除宿主机 `sofa-etls-*` PKI 目录；任一启动步骤失败都走同一条回滚，零残留 |
 
 `ContainerNesting != nil` 时，Work 与 QC 的系统提示词在运行时契约章节内自动注入确定性的嵌套引擎说明：预连接的 `unix:///.sofa/engine/engine.sock`（`podman` 模式 `CONTAINER_HOST` 与 `DOCKER_HOST` 同时指向；`docker` 模式仅 `DOCKER_HOST`）、`/workspace` 与 `/tmp` 与嵌套引擎共享、以及嵌套引擎内服务可在 `127.0.0.1:<port>` 直通；同时明确禁止 agent 自行启动常驻后台容器引擎守护进程。
 
-外层 `runtime` 为隔离内核 runtime（`katacontainer` / `gvisor`）时，Work 与 QC 提示词统一改为硬件/内核隔离 Sidecar 契约：预连接的 `DOCKER_HOST=tcp://$SOFA_NESTING_HOST:2376`、`DOCKER_TLS_VERIFY=1`、`DOCKER_CERT_PATH=/.sofa/engine-tls`、`TESTCONTAINERS_HOST_OVERRIDE=$SOFA_NESTING_HOST`，`/workspace` 与 `/tmp` 与嵌套引擎共享，嵌套引擎内服务需通过 `$SOFA_NESTING_HOST:<published_port>`（或内层容器 `--network=host` + `$SOFA_NESTING_HOST:<port>`）访问；提示词**不再**出现 `unix:///.sofa/engine/engine.sock`，因为 AF_UNIX `connect()` 无法跨越 Kata virtiofs 或 gVisor Sentry 边界。
+外层 `runtime` 为隔离内核 runtime（`katacontainer`）时，Work 与 QC 提示词统一改为硬件/内核隔离 Sidecar 契约：预连接的 `DOCKER_HOST=tcp://$SOFA_NESTING_HOST:2376`、`DOCKER_TLS_VERIFY=1`、`DOCKER_CERT_PATH=/.sofa/engine-tls`、`TESTCONTAINERS_HOST_OVERRIDE=$SOFA_NESTING_HOST`，`/workspace` 与 `/tmp` 与嵌套引擎共享，嵌套引擎内服务需通过 `$SOFA_NESTING_HOST:<published_port>`（或内层容器 `--network=host` + `$SOFA_NESTING_HOST:<port>`）访问；提示词**不再**出现 `unix:///.sofa/engine/engine.sock`，因为 AF_UNIX `connect()` 无法跨越 Kata virtiofs 边界。
 
 ##### `sandbox` 调度契约：`constraint` / `affinity` / `resources.device`
 

@@ -302,7 +302,7 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 		// mounts, so no per-session container is started and the plugin address is translated back
 		// from the container socket/TCP namespace.
 		// A caller that forwards sandbox.runtime verbatim must not turn the virtual runtime name
-		// ("katacontainer"/"gvisor") into a container CLI binary.
+		// ("katacontainer") into a container CLI binary.
 		rawBin := strings.TrimSpace(req.NodeContainer.RuntimeBin)
 		if strings.EqualFold(rawBin, strings.TrimSpace(req.Sandbox.Runtime)) {
 			rawBin = ""

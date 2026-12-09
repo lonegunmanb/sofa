@@ -7,8 +7,21 @@ import (
 	"strings"
 	"testing"
 
+	"sync"
+
 	"github.com/stretchr/testify/require"
 )
+
+// hostGitignoreTrustTestMu serializes tests that read or mutate the process-global host
+// gitignore trust registry; because every test runs with t.Parallel(), a reset in one test
+// would otherwise revoke the digests another test just recorded.
+var hostGitignoreTrustTestMu sync.Mutex
+
+func lockHostGitignoreTrust(t *testing.T) {
+	t.Helper()
+	hostGitignoreTrustTestMu.Lock()
+	t.Cleanup(hostGitignoreTrustTestMu.Unlock)
+}
 
 func gitignoreHook(tracked ...string) func(context.Context, string, []string, []string, ...string) (string, string, int, error) {
 	return func(_ context.Context, _ string, _, _ []string, args ...string) (string, string, int, error) {
@@ -26,6 +39,7 @@ func gitignoreHook(tracked ...string) func(context.Context, string, []string, []
 
 func TestReadGitignoreReturnsContentAndPatternsWithoutTrust(t *testing.T) {
 	t.Parallel()
+	lockHostGitignoreTrust(t)
 	resetHostGitignoreTrustForTests()
 	dir := t.TempDir()
 	content := "# keep this comment\nnode_modules/\n\n*.log\n"
@@ -42,6 +56,7 @@ func TestReadGitignoreReturnsContentAndPatternsWithoutTrust(t *testing.T) {
 
 func TestUpdateGitignoreAddPreservesExistingRulesAndRecordsTrust(t *testing.T) {
 	t.Parallel()
+	lockHostGitignoreTrust(t)
 	resetHostGitignoreTrustForTests()
 	dir := t.TempDir()
 	original := "# existing rules\nnode_modules/\n"
@@ -64,6 +79,7 @@ func TestUpdateGitignoreAddPreservesExistingRulesAndRecordsTrust(t *testing.T) {
 
 func TestUpdateGitignoreRemoveDeletesExactPatternOnly(t *testing.T) {
 	t.Parallel()
+	lockHostGitignoreTrust(t)
 	resetHostGitignoreTrustForTests()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, GitignoreFileName),
@@ -83,6 +99,7 @@ func TestUpdateGitignoreRemoveDeletesExactPatternOnly(t *testing.T) {
 
 func TestUpdateGitignoreWarnsWhenNewPatternMatchesTrackedFiles(t *testing.T) {
 	t.Parallel()
+	lockHostGitignoreTrust(t)
 	resetHostGitignoreTrustForTests()
 	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(filepath.Join(dir, GitignoreFileName), []byte("*.log\n"), 0o644))
@@ -113,6 +130,7 @@ func TestUpdateGitignoreWarnsWhenNewPatternMatchesTrackedFiles(t *testing.T) {
 
 func TestGitignoreTrustIsRevokedByDirectTampering(t *testing.T) {
 	t.Parallel()
+	lockHostGitignoreTrust(t)
 	resetHostGitignoreTrustForTests()
 	dir := t.TempDir()
 
@@ -132,6 +150,7 @@ func TestGitignoreTrustIsRevokedByDirectTampering(t *testing.T) {
 
 func TestFilterTrustedGitignoreKeepsUnrelatedUnauthorizedPaths(t *testing.T) {
 	t.Parallel()
+	lockHostGitignoreTrust(t)
 	resetHostGitignoreTrustForTests()
 	dir := t.TempDir()
 	adapter := NewCLIAdapter(CLIAdapterOptions{})
@@ -146,6 +165,7 @@ func TestFilterTrustedGitignoreKeepsUnrelatedUnauthorizedPaths(t *testing.T) {
 
 func TestUpdateGitignoreRejectsSymlinkAndBadPatterns(t *testing.T) {
 	t.Parallel()
+	lockHostGitignoreTrust(t)
 	resetHostGitignoreTrustForTests()
 	dir := t.TempDir()
 	target := filepath.Join(t.TempDir(), "outside.gitignore")

@@ -132,6 +132,8 @@ func (c *SofaConfig) PlanChildModule(req modulespec.ModulePlanRequest) (modulesp
 	childConfig.variableSourceURLs = c.resolveInputSourceURLs(req)
 	childConfig.parentConfig = c
 	childConfig.isChildModule = true
+	childConfig.hostOS = c.hostOS
+	childConfig.kataHostDirReader = c.kataHostDirReader
 
 	assigned := make(map[string]cty.Value, len(varDecls))
 	sensitiveVars := make(map[string]struct{})

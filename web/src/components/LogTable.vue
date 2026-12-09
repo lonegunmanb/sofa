@@ -9,8 +9,14 @@ const props = withDefaults(
     windowSize?: number
     /** Two-row block terminal for the 640px inline card; `false` keeps the resizable table. */
     compact?: boolean
+    /**
+     * Bumped by the parent after it replaces the whole row buffer (manual Refresh / full-archive
+     * load). The replacement remounts rows with fresh keys, which can reset `scrollTop` without
+     * changing the tail identity, so the table cannot detect it from the rows alone.
+     */
+    revision?: number
   }>(),
-  { active: true, windowSize: 300, compact: false }
+  { active: true, windowSize: 300, compact: false, revision: 0 }
 )
 
 const EXPAND_STEP = 500
@@ -76,6 +82,14 @@ let programmaticScroll = false
 // being inside the dead band does not re-arm follow: the operator must return to the tail (or click
 // `Latest`), otherwise the next append would yank the viewport back down.
 let upwardIntent = false
+// Set when the rendered row window slid or the whole buffer was replaced under an active follower.
+// Chrome's default scroll anchoring (disabled by `overflow-anchor: none`) may then pull `scrollTop`
+// up even though the operator never scrolled; one such shift must not be classified as a pause.
+let contentShifted = false
+// Explicit drag intent (touch gesture or a pointer press on the scrollbar) held until release; a
+// navigation key arms it for exactly one resulting `scroll` event.
+let dragIntent = false
+let keyIntent = false
 
 function scrollToBottom() {
   const el = viewerEl.value
@@ -98,6 +112,9 @@ function scrollToBottom() {
 // the operator scrolled away in the meantime.
 function runScheduledScroll() {
   frameId = null
+  // The shift has been handled by this frame (a pending browser `scroll` event reports the pinned
+  // offset), so a later user scroll must never inherit the passive-shift exemption.
+  contentShifted = false
   if (!props.active || !follow.value) return
   scrollToBottom()
 }
@@ -135,6 +152,15 @@ function onScroll() {
   const shrank = scrollHeight < lastScrollHeight
   const movedUp = scrollTop < lastScrollTop - FOLLOW_EPSILON
   const movedDown = scrollTop > lastScrollTop + FOLLOW_EPSILON
+  // Drag/touch/keyboard motion is genuine intent even while rows are sliding; a passive `scrollTop`
+  // shift caused by windowed eviction or a full-list replacement is not. The latch is consumed by
+  // this event so it cannot classify a later, unrelated shift.
+  const explicitIntent = dragIntent || keyIntent
+  keyIntent = false
+  const passiveShift = contentShifted
+  // Keep the exemption armed while the viewport still sits at the tail; consume it on the first
+  // event that reports a shifted position.
+  if (distanceFromBottom > FOLLOW_EPSILON) contentShifted = false
   const echo = programmaticScroll
   programmaticScroll = false
   // Our own write can be reported late, after the layout grew. Only a displacement close to the
@@ -147,8 +173,14 @@ function onScroll() {
   } else if (echoConsistent && follow.value) {
     // The layout shifted after our own jump: re-pin instead of treating the echo as a pause.
     scheduleScroll()
-  } else if (!shrank && distanceFromBottom > FOLLOW_THRESHOLD && (upwardIntent || movedUp)) {
-    // Only upward intent away from the tail is a user pause; a shrink or sub-pixel jitter is not.
+  } else if (
+    !shrank &&
+    (!passiveShift || explicitIntent) &&
+    distanceFromBottom > FOLLOW_THRESHOLD &&
+    (upwardIntent || movedUp)
+  ) {
+    // Only upward intent away from the tail is a user pause; a passive shift or sub-pixel jitter is
+    // not. A slide or replacement re-pins through the branches below instead.
     upwardIntent = true
     follow.value = false
     cancelScheduledScroll()
@@ -162,7 +194,8 @@ function onScroll() {
   } else if (distanceFromBottom <= FOLLOW_THRESHOLD) {
     follow.value = true
   } else if (follow.value && lastScrollHeight > 0) {
-    // The tail grew before the queued follow frame ran: this is a passive scroll, keep following.
+    // The tail grew or the window slid before the queued follow frame ran: this is a passive
+    // scroll, keep following.
     scheduleScroll()
   } else {
     follow.value = false
@@ -198,6 +231,55 @@ function jumpToLatest() {
   scheduleScroll()
 }
 
+function clearDragIntent() {
+  dragIntent = false
+  window.removeEventListener('pointerup', clearDragIntent)
+  window.removeEventListener('pointercancel', clearDragIntent)
+  window.removeEventListener('touchend', clearDragIntent)
+  window.removeEventListener('touchcancel', clearDragIntent)
+}
+
+// Only a press on the scrollbar gutter (or a touch gesture) is a drag; a plain press on a row is
+// text selection and must never turn a passive eviction shift into a scroll-away.
+function armDragIntent() {
+  dragIntent = true
+  window.addEventListener('pointerup', clearDragIntent)
+  window.addEventListener('pointercancel', clearDragIntent)
+  window.addEventListener('touchend', clearDragIntent)
+  window.addEventListener('touchcancel', clearDragIntent)
+}
+
+function onPointerDown(event: Event) {
+  if (!props.active) return
+  const el = viewerEl.value
+  if (!el) return
+  if ((event.target as HTMLElement | null)?.closest?.('button, .col-resizer')) return
+  const pointer = event as PointerEvent
+  const onScrollbar =
+    typeof pointer.offsetX === 'number' &&
+    pointer.offsetX >= el.clientWidth - 1 &&
+    el.scrollHeight > el.clientHeight + FOLLOW_EPSILON
+  if (onScrollbar) armDragIntent()
+}
+
+function onTouchStart() {
+  if (!props.active) return
+  armDragIntent()
+}
+
+const UP_KEYS = new Set(['ArrowUp', 'PageUp', 'Home'])
+const DOWN_KEYS = new Set(['ArrowDown', 'PageDown', 'End'])
+
+function onKeydown(event: Event) {
+  if (!props.active) return
+  const key = (event as KeyboardEvent).key
+  if (UP_KEYS.has(key)) {
+    keyIntent = true
+    return
+  }
+  if (DOWN_KEYS.has(key)) upwardIntent = false
+}
+
 // A growing delta or a capped buffer keeps the row count constant, so the follower tracks the
 // rendered tail identity/text length rather than `lines.length` alone.
 const tailSignature = computed(() => {
@@ -207,6 +289,50 @@ const tailSignature = computed(() => {
 })
 
 watch(tailSignature, scheduleScroll, { flush: 'post' })
+
+// The first key and row count expose a sliding window: once `windowSize` rows are filled, each
+// append evicts the oldest visible row, so the first key advances while the row count stays flat.
+// That (and a parent-reported full replacement) can move `scrollTop` without any user input.
+const windowSignature = computed(() => {
+  const rows = visibleLines.value
+  return `${rows.length}:${rows[0]?.key ?? ''}`
+})
+
+let lastWindowRows = 0
+let lastFirstKey: string | null = null
+
+watch(
+  windowSignature,
+  () => {
+    const rows = visibleLines.value
+    const firstKey = rows.length ? rows[0].key : null
+    const evicted =
+      firstKey !== null &&
+      lastFirstKey !== null &&
+      firstKey !== lastFirstKey &&
+      rows.length <= lastWindowRows
+    lastWindowRows = rows.length
+    lastFirstKey = firstKey
+    if (!evicted || !props.active || !follow.value) return
+    contentShifted = true
+    scheduleScroll()
+  },
+  { flush: 'post', immediate: true }
+)
+
+watch(
+  () => props.revision,
+  () => {
+    if (!props.active || !follow.value) return
+    contentShifted = true
+    scheduleScroll()
+  },
+  { flush: 'post' }
+)
+
+watch(follow, (value) => {
+  if (!value) contentShifted = false
+})
 
 let resizeObserver: ResizeObserver | null = null
 let observedContent: Element | null = null
@@ -308,6 +434,7 @@ onMounted(() => {
 onUnmounted(() => {
   disconnectResizeObserver()
   cancelScheduledScroll()
+  clearDragIntent()
   endResize()
 })
 </script>
@@ -318,8 +445,12 @@ onUnmounted(() => {
     class="log-viewer custom-scroll"
     :class="{ 'is-compact': compact }"
     data-testid="node-log-viewer"
+    tabindex="0"
     @scroll.passive="onScroll"
     @wheel.passive="onWheel"
+    @pointerdown="onPointerDown"
+    @touchstart.passive="onTouchStart"
+    @keydown="onKeydown"
   >
     <p v-if="displayLines.length === 0" class="log-empty muted">No log events yet.</p>
     <table v-else class="log-table">
@@ -392,6 +523,9 @@ onUnmounted(() => {
   max-height: var(--log-viewer-max-height, 420px);
   overflow-y: auto;
   overflow-x: auto;
+  /* Row eviction past `windowSize` removes nodes above the viewport; Chrome's scroll anchoring
+     would otherwise pull `scrollTop` upward and look like an operator scroll-away. */
+  overflow-anchor: none;
   font-size: 0.78rem;
   line-height: 1.45;
 }

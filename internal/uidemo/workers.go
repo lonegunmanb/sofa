@@ -136,7 +136,7 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 			"arch":            "amd64",
 			"hostname":        "gpu-h100-01",
 			"ip":              "10.24.8.11",
-			"runtime":         "docker,gvisor,katacontainer,nerdctl,podman",
+			"runtime":         "docker,katacontainer,nerdctl,podman",
 			"cpu.nested_virt": "true",
 			"meta.region":     "us-west-2",
 			"meta.pool":       "gpu-inference",

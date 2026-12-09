@@ -50,7 +50,7 @@ func TestDispatchSessionLauncherRoutesHostAndContainer(t *testing.T) {
 		assert.Equal(t, 0, container.calls, "host runtime must never reach the container launcher")
 	}
 
-	for _, runtime := range []string{"podman", "docker", "nerdctl", "katacontainer", "gvisor", "kirk", ""} {
+	for _, runtime := range []string{"podman", "docker", "nerdctl", "katacontainer", "kirk", ""} {
 		host := &recordingLauncher{}
 		container := &recordingLauncher{}
 		d := &DispatchSessionLauncher{Host: host, Container: container}

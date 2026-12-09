@@ -186,8 +186,8 @@ func resolveNestedVirtAttribute(mode NestedVirtMode, probe ContainerVMProbe) str
 }
 
 // detectRuntimes returns a sorted, de-duplicated runtime set discovered through LookPath. The
-// isolated-kernel runtimes are gated behind nerdctl because they are driven through it; Kata
-// additionally needs a real KVM device.
+// isolated-kernel katacontainer runtime is gated behind nerdctl because it is driven through it,
+// and additionally needs a real KVM device and the Kata shim.
 func detectRuntimes(reader HostReader, allowHostSandbox bool, vmProbe ContainerVMProbe) []string {
 	found := make([]string, 0, len(runtimeCandidates)+3)
 	for _, candidate := range runtimeCandidates {
@@ -197,9 +197,6 @@ func detectRuntimes(reader HostReader, allowHostSandbox bool, vmProbe ContainerV
 	}
 	if vmProbe.Available {
 		if _, ok := reader.LookPath("nerdctl"); ok {
-			if vmProbe.HasGVisorShim {
-				found = append(found, "gvisor")
-			}
 			if vmProbe.HasKataShim && vmProbe.HasKVM {
 				found = append(found, "katacontainer")
 			}
