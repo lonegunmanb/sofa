@@ -112,13 +112,21 @@ func (m *Manager) SaveCheckpoint(
 		return CheckpointRecord{}, err
 	}
 
-	// Pre-check: never commit or record checkpoints with unauthorized workspace modifications.
+	// Pre-check: never commit or record checkpoints with unauthorized workspace modifications or a
+	// workspace the pre-stage guard rejects. Both run before BeginCheckpoint, so a rejected
+	// workspace leaves zero PENDING checkpoint records behind.
 	changed, err := m.gitAdapter.StatusPaths(ctx, workspaceDir)
 	if err != nil {
 		return CheckpointRecord{}, fmt.Errorf("checkpoint pre-check status: %w", err)
 	}
-	if unauth := git.FindUnauthorizedPaths(changed, writablePaths); len(unauth) > 0 {
-		return CheckpointRecord{}, fmt.Errorf("checkpoint blocked: unauthorized workspace paths outside writable_paths: %s", strings.Join(unauth, ", "))
+	if limiter, ok := m.gitAdapter.(git.WorkspaceLimiter); ok && limiter != nil {
+		if guardErr := limiter.ValidateWorkspaceLimits(ctx, workspaceDir); guardErr != nil {
+			return CheckpointRecord{}, guardErr
+		}
+	}
+	unauthorized := git.FilterTrustedGitignore(git.FindUnauthorizedPaths(changed, writablePaths), workspaceDir)
+	if len(unauthorized) > 0 {
+		return CheckpointRecord{}, fmt.Errorf("checkpoint blocked: unauthorized workspace paths outside writable_paths: %s", strings.Join(unauthorized, ", "))
 	}
 
 	initialSHA, err := m.gitAdapter.HeadSHA(ctx, workspaceDir)

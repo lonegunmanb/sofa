@@ -36,7 +36,11 @@ type WorkSessionConfig struct {
 	// HostOS overrides runtime.GOOS when resolving the sofa_git_chmod host-platform gate in tests.
 	HostOS func() string
 	// GitExecutableMode records executable bits in the host Git index. Nil disables sofa_git_chmod.
-	GitExecutableMode     GitExecutableModeSetter
+	GitExecutableMode GitExecutableModeSetter
+	// GitignoreHost edits the workspace .gitignore on the host side. Nil disables sofa_gitignore.
+	GitignoreHost GitignoreHost
+	// GitignoreWorkspaceDir is the host-side workspace whose .gitignore may be edited.
+	GitignoreWorkspaceDir string
 	CheckpointEveryRounds int
 	CheckpointToolCalls   int
 	CheckpointInterval    time.Duration
@@ -247,6 +251,8 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		SessionRole:             cfg.SessionRole,
 		HostOS:                  cfg.HostOS,
 		GitExecutableMode:       cfg.GitExecutableMode,
+		GitignoreHost:           cfg.GitignoreHost,
+		GitignoreWorkspaceDir:   cfg.GitignoreWorkspaceDir,
 	})
 
 	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)

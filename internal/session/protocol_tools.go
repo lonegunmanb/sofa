@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/harness/runtime"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
 )
@@ -99,6 +100,10 @@ type WorkProtocolOptions struct {
 	HostOS func() string
 	// GitExecutableMode records executable bits in the host Git index. Nil disables sofa_git_chmod.
 	GitExecutableMode GitExecutableModeSetter
+	// GitignoreHost edits the workspace .gitignore on the host side. Nil disables sofa_gitignore.
+	GitignoreHost GitignoreHost
+	// GitignoreWorkspaceDir is the host-side workspace whose .gitignore the tool may read or edit.
+	GitignoreWorkspaceDir string
 }
 
 // WorkProtocolTools builds HostToolSpecs and gated ToolHandlers for a Work session.
@@ -162,6 +167,18 @@ func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runti
 			ParametersJSONSchema: gitChmodSchemaJSON(),
 		})
 		handlers[ToolSofaGitChmod] = gates.WrapHostTool(ToolSofaGitChmod, HostToolBusiness, "", gitChmodHandler(opts))
+	}
+
+	// The gitignore tool is the only sanctioned way for the Agent to change ignore rules. Because the
+	// host records the SHA-256 of every file it writes, `.gitignore` stays exempt from writable_paths
+	// only while the on-disk bytes still match; direct bash/edit tampering is still caught.
+	if gitignoreMountable(opts) {
+		specs = append(specs, runtime.HostToolSpec{
+			Name:                 ToolSofaGitignore,
+			Description:          "Read or update the workspace .gitignore without disturbing existing rules or comments. Use it instead of editing .gitignore directly so the change stays exempt from writable_paths.",
+			ParametersJSONSchema: gitignoreSchemaJSON(),
+		})
+		handlers[ToolSofaGitignore] = gates.WrapHostTool(ToolSofaGitignore, HostToolBusiness, "", gitignoreHandler(opts))
 	}
 
 	return specs, handlers
@@ -273,15 +290,17 @@ func WrapCustomTerminateHandler(gates *GateController, exec *toolruntime.Executo
 
 		unauth, valErr := gates.hooks.ValidateWorkspaceForHandoff(ctx)
 		if valErr != nil {
+			guidance := gates.RecordRemediableWorkspaceFailure(git.IsRemediableWorkspaceFailure(valErr)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
-				TextResultForLLM: valErr.Error(),
+				TextResultForLLM: appendRemediationGuidance(valErr.Error(), guidance),
 				HandlerError:     valErr.Error(),
 			}, nil
 		}
 		if len(unauth) > 0 {
 			gates.recordRejectedHandoff()
-			return modelProtocolRejection(formatUnauthorizedPathsMsg(unauth, writablePaths)), nil
+			guidance := gates.RecordRemediableWorkspaceFailure(true).Guidance()
+			return modelProtocolRejection(appendRemediationGuidance(formatUnauthorizedPathsMsg(unauth, writablePaths), guidance)), nil
 		}
 
 		gates.completeRound(PhaseOutcome{
@@ -308,20 +327,27 @@ func checkpointHandler(gates *GateController, writablePaths []string) runtime.To
 
 		unauth, err := gates.hooks.ValidateWorkspaceForHandoff(ctx)
 		if err != nil {
+			// Only workspace-limit rejections are Agent-fixable; a host-side failure (for example a
+			// rejected git push) must escalate to the human operator instead of granting grace calls.
+			guidance := gates.RecordRemediableWorkspaceFailure(git.IsRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
-				TextResultForLLM: fmt.Sprintf("workspace validation error: %v", err),
+				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("workspace validation error: %v", err), guidance),
 				HandlerError:     err.Error(),
 			}, nil
 		}
 		if len(unauth) > 0 {
-			return modelProtocolRejection(formatUnauthorizedPathsMsg(unauth, writablePaths)), nil
+			guidance := gates.RecordRemediableWorkspaceFailure(true).Guidance()
+			return modelProtocolRejection(appendRemediationGuidance(formatUnauthorizedPathsMsg(unauth, writablePaths), guidance)), nil
 		}
 
 		if err := gates.hooks.OnCheckpointRequested(ctx, diary); err != nil {
+			// A push/repository failure is not fixable from inside the workspace, so only a typed
+			// workspace-limit rejection raised through this path earns the remediation budget.
+			guidance := gates.RecordRemediableWorkspaceFailure(git.IsRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
-				TextResultForLLM: fmt.Sprintf("checkpoint failed: %v", err),
+				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("checkpoint failed: %v", err), guidance),
 				HandlerError:     err.Error(),
 			}, nil
 		}
@@ -347,15 +373,17 @@ func completeWorkHandler(gates *GateController, writablePaths []string) runtime.
 
 		unauth, err := gates.hooks.ValidateWorkspaceForHandoff(ctx)
 		if err != nil {
+			guidance := gates.RecordRemediableWorkspaceFailure(git.IsRemediableWorkspaceFailure(err)).Guidance()
 			return runtime.ToolOutput{
 				ResultType:       runtime.HostToolResultFailure,
-				TextResultForLLM: fmt.Sprintf("workspace validation error: %v", err),
+				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("workspace validation error: %v", err), guidance),
 				HandlerError:     err.Error(),
 			}, nil
 		}
 		if len(unauth) > 0 {
 			gates.recordRejectedHandoff()
-			return modelProtocolRejection(formatUnauthorizedPathsMsg(unauth, writablePaths)), nil
+			guidance := gates.RecordRemediableWorkspaceFailure(true).Guidance()
+			return modelProtocolRejection(appendRemediationGuidance(formatUnauthorizedPathsMsg(unauth, writablePaths), guidance)), nil
 		}
 
 		summary := strings.TrimSpace(req.Summary)

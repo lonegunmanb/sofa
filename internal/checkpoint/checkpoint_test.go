@@ -622,3 +622,84 @@ func TestFormatDiaryPromptContextChronological(t *testing.T) {
 	require.Contains(t, out, "completed second")
 	require.Empty(t, checkpoint.FormatDiaryPromptContext(nil))
 }
+
+// limitedFakeGitAdapter layers the optional pre-stage guard surface onto the shared fake adapter.
+type limitedFakeGitAdapter struct {
+	*fakeGitAdapter
+	limitErr  error
+	limitCall int
+}
+
+func (l *limitedFakeGitAdapter) ValidateWorkspaceLimits(_ context.Context, _ string) error {
+	l.limitCall++
+	return l.limitErr
+}
+
+func newLimitedTestManager(t *testing.T, ctx context.Context, limitErr error) (*checkpoint.Manager, *limitedFakeGitAdapter, *checkpoint.LocalNodeStateStore, *spyStateStore) {
+	t.Helper()
+	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	rawStore, err := checkpoint.NewLocalNodeStateStore(checkpoint.LocalNodeStateStoreOptions{InitialEpoch: 1})
+	require.NoError(t, err)
+	spyStore := &spyStateStore{inner: rawStore}
+	fakeGit := &limitedFakeGitAdapter{fakeGitAdapter: newFakeGitAdapter(testSHA0), limitErr: limitErr}
+	mgr, err := checkpoint.NewManager(checkpoint.ManagerConfig{
+		RunID:      "run-1",
+		NodeAddr:   "worker.impl",
+		RepoURL:    "https://github.com/acme/repo.git",
+		StateStore: spyStore,
+		GitAdapter: fakeGit,
+		BlobStore:  blobStore,
+	})
+	require.NoError(t, err)
+	return mgr, fakeGit, rawStore, spyStore
+}
+
+func TestSaveCheckpointGuardRejectionCreatesNoPendingRecord(t *testing.T) {
+	ctx := context.Background()
+	limitErr := &git.WorkspaceLimitError{
+		ChangedFiles:   1,
+		FileLimit:      git.MaxStagedFiles,
+		MaxFileBytes:   git.MaxStagedFileBytes,
+		OversizedCount: 1,
+		OversizedFiles: []git.OversizedWorkspaceFile{{Path: "build/huge.bin", Size: git.MaxStagedFileBytes + 1}},
+	}
+	mgr, fakeGit, rawStore, spyStore := newLimitedTestManager(t, ctx, limitErr)
+	fakeGit.statusPaths = []git.ChangedPath{{Path: "build/huge.bin"}}
+
+	_, err := mgr.SaveCheckpoint(ctx, 1, t.TempDir(), t.TempDir(), []string{"**"}, sampleDiary("guarded"))
+	require.Error(t, err)
+	require.Equal(t, 1, fakeGit.limitCall)
+	require.Contains(t, err.Error(), "build/huge.bin")
+	require.True(t, git.IsRemediableWorkspaceFailure(err), "the guard rejection must stay classified as Agent-fixable")
+
+	require.Equal(t, 0, spyStore.registerCalls)
+	require.Equal(t, 0, spyStore.beginCalls, "a guarded rejection must happen before BeginCheckpoint")
+	require.Equal(t, 0, fakeGit.commitCalls)
+
+	recs, listErr := rawStore.ListCheckpoints(ctx)
+	require.NoError(t, listErr)
+	require.Empty(t, recs, "a guarded rejection must leave zero PENDING checkpoint records")
+}
+
+func TestSaveCheckpointExemptsHostWrittenGitignoreOnly(t *testing.T) {
+	ctx := context.Background()
+	mgr, fakeGit, _, spyStore := newLimitedTestManager(t, ctx, nil)
+	wsDir := t.TempDir()
+
+	editor := git.NewCLIAdapter(git.CLIAdapterOptions{})
+	_, err := editor.UpdateGitignore(ctx, wsDir, git.GitignoreActionAdd, []string{"dist/"})
+	require.NoError(t, err)
+
+	fakeGit.statusPaths = []git.ChangedPath{{Path: git.GitignoreFileName}, {Path: "cmd/app.go"}}
+	_, err = mgr.SaveCheckpoint(ctx, 1, wsDir, t.TempDir(), []string{"cmd/**"}, sampleDiary("gitignore"))
+	require.NoError(t, err, "the host-written .gitignore must be exempt from writable_paths")
+	require.Equal(t, 1, spyStore.beginCalls)
+
+	// A direct Agent edit changes the bytes, so the exemption is revoked and the checkpoint is blocked.
+	require.NoError(t, os.WriteFile(filepath.Join(wsDir, git.GitignoreFileName), []byte("dist/\n!.env\n"), 0o644))
+	fakeGit.headSHA = testSHA0
+	_, err = mgr.SaveCheckpoint(ctx, 1, wsDir, t.TempDir(), []string{"cmd/**"}, sampleDiary("tampered"))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), git.GitignoreFileName)
+}

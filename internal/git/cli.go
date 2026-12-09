@@ -526,6 +526,11 @@ func normalizeWorkspaceRelPaths(paths []string) ([]string, error) {
 // recorded 100755 back to 100644, and on Windows the executable bit only ever lives in the index, so
 // the modes must be re-applied after every full stage to survive checkpoint and boundary commits.
 func (a *CLIAdapter) stageAllPreservingExecutableModes(ctx context.Context, workspaceDir string, env, secrets []string) error {
+	// The guard runs before `git add -A` so a runaway build output or generated corpus is rejected
+	// while the index is still untouched, instead of producing a giant commit that can never push.
+	if err := a.ValidateWorkspaceLimits(ctx, workspaceDir); err != nil {
+		return err
+	}
 	executable, err := a.indexExecutablePaths(ctx, workspaceDir, env, secrets)
 	if err != nil {
 		return err

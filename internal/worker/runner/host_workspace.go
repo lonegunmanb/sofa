@@ -47,6 +47,16 @@ func gitExecutableModeSetterFor(adapter git.Adapter) session.GitExecutableModeSe
 	return setter
 }
 
+// gitignoreEditorFor returns the optional .gitignore editing surface of adapter. Adapters without it
+// simply disable sofa_gitignore.
+func gitignoreEditorFor(adapter git.Adapter) session.GitignoreHost {
+	editor, ok := adapter.(session.GitignoreHost)
+	if !ok || editor == nil {
+		return nil
+	}
+	return editor
+}
+
 // ensureHostWorkspaceExclude writes the /.sofa/ exclude entry when the workspace already holds a
 // git repository. It is idempotent so the checkpoint-recovery path can call it safely.
 func ensureHostWorkspaceExclude(ctx context.Context, hg hostWorkspaceGit, workspaceDir string) error {

@@ -110,20 +110,23 @@ type GateController struct {
 	boardHooks             BoardMessageHooks
 	suppressHumanBoardGate bool
 
-	mu                           sync.Mutex
-	activeHostTools              int
-	hostIdleCh                   chan struct{}
-	lastActivityUnixNano         int64
-	mustPauseForHuman            bool
-	checkpointPending            bool
-	roundsSinceCheckpoint        int
-	businessToolsSinceCheckpoint int
-	lastCheckpointAt             time.Time
-	roundComplete                bool
-	unrepliedHumanMessages       int
-	hasOutcome                   bool
-	outcome                      PhaseOutcome
-	diaries                      []DiaryInput
+	mu                            sync.Mutex
+	activeHostTools               int
+	hostIdleCh                    chan struct{}
+	lastActivityUnixNano          int64
+	mustPauseForHuman             bool
+	checkpointPending             bool
+	roundsSinceCheckpoint         int
+	businessToolsSinceCheckpoint  int
+	lastCheckpointAt              time.Time
+	consecutiveRemediableFailures int
+	remediationGraceRemaining     int
+	remediationExhausted          bool
+	roundComplete                 bool
+	unrepliedHumanMessages        int
+	hasOutcome                    bool
+	outcome                       PhaseOutcome
+	diaries                       []DiaryInput
 
 	turnBusinessTools    int
 	turnCheckpointCalls  int
@@ -522,14 +525,19 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 	}
 
 	// Gate 2: checkpointPending locks all non-checkpoint tools, except human-escalation tools so a
-	// stuck checkpoint can still reach the human operator instead of dead-looping.
+	// stuck checkpoint can still reach the human operator instead of dead-looping, and except the
+	// bounded remediation grace budget granted after a remediable workspace rejection.
 	g.checkCheckpointDueLocked(g.now())
 	if g.checkpointPending && input.ToolName != ToolSofaCheckpoint && !isExemptFromCheckpointGate(input.ToolName) {
-		return runtime.PreToolUseOutput{
-			Allow:             false,
-			DenyReason:        "checkpoint required: call sofa_checkpoint with a structured diary entry before continuing",
-			AdditionalContext: additionalCtx,
-		}, nil
+		allowed, remaining := g.consumeRemediationGraceLocked()
+		if !allowed {
+			return runtime.PreToolUseOutput{
+				Allow:             false,
+				DenyReason:        g.checkpointGateDenialLocked(),
+				AdditionalContext: additionalCtx,
+			}, nil
+		}
+		additionalCtx = appendContext(additionalCtx, remediationGraceContextLocked(remaining))
 	}
 
 	// Gate 1: mustPauseForHuman locks mutating tools until sofa_pause_for_human is called.
@@ -656,12 +664,21 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 			return gateDenyFailure(appendContext("round already complete: finish your final response without calling additional tools", interjectionCtx)), nil
 		}
 
-		// Gate 2: checkpointPending blocks all host tools except sofa_checkpoint and the
-		// human-escalation tools that ask the operator for help when a checkpoint is stuck.
+		// Gate 2: checkpointPending blocks all host tools except sofa_checkpoint, the human-escalation
+		// tools that ask the operator for help when a checkpoint is stuck, and the bounded remediation
+		// grace budget. Completion/terminate kinds never consume grace: a handoff must pass validation.
 		g.checkCheckpointDueLocked(g.now())
 		if g.checkpointPending && kind != HostToolCheckpoint && !isExemptFromCheckpointGate(toolName) {
-			g.mu.Unlock()
-			return gateDenyFailure(appendContext("checkpoint required: call sofa_checkpoint with a structured diary entry before continuing", interjectionCtx)), nil
+			allowed := false
+			remaining := 0
+			if !isHandoffKind(kind) {
+				allowed, remaining = g.consumeRemediationGraceLocked()
+			}
+			if !allowed {
+				g.mu.Unlock()
+				return gateDenyFailure(appendContext(g.checkpointGateDenialLocked(), interjectionCtx)), nil
+			}
+			interjectionCtx = appendContext(interjectionCtx, remediationGraceContextLocked(remaining))
 		}
 
 		// Gate 1: mustPauseForHuman locks mutating/completion/decision/escalate tools.
@@ -729,6 +746,9 @@ func (g *GateController) recordRejectedHandoff() {
 func (g *GateController) completeCheckpoint(diary DiaryInput) {
 	g.mu.Lock()
 	g.checkpointPending = false
+	g.consecutiveRemediableFailures = 0
+	g.remediationGraceRemaining = 0
+	g.remediationExhausted = false
 	g.roundsSinceCheckpoint = 0
 	g.businessToolsSinceCheckpoint = 0
 	g.lastCheckpointAt = g.now()

@@ -907,7 +907,9 @@ workQCLoop:
 		if err != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 		}
-		if unauth := git.FindUnauthorizedPathsWithForbidden(changed, req.Worker.WritablePaths, forbiddenPrefixes); len(unauth) > 0 {
+		if unauth := git.FilterTrustedGitignore(
+			git.FindUnauthorizedPathsWithForbidden(changed, req.Worker.WritablePaths, forbiddenPrefixes),
+			workspaceDir); len(unauth) > 0 {
 			if rbErr := r.deps.GitAdapter.RevertPaths(ctx, workspaceDir, unauth); rbErr != nil {
 				return NodeOutcome{Status: StatusFailed, FailureReason: rbErr.Error()}, rbErr
 			}
@@ -1793,6 +1795,8 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		WritablePaths:              p.Req.Worker.WritablePaths,
 		HostWorkspaceDir:           hostGitWorkspaceDir,
 		GitExecutableMode:          gitExecutableModeSetterFor(r.deps.GitAdapter),
+		GitignoreHost:              gitignoreEditorFor(r.deps.GitAdapter),
+		GitignoreWorkspaceDir:      hostGitWorkspaceDir,
 		CheckpointEveryRounds:      p.Req.Worker.CheckpointRounds,
 		CheckpointToolCalls:        checkpointToolCallsOrDefault(p.Req.Worker.CheckpointToolCalls),
 		CheckpointInterval:         checkpointIntervalOrDefault(p.Req.Worker.CheckpointInterval),
@@ -2279,11 +2283,21 @@ func (h *workerControlHooks) ValidateWorkspaceForHandoff(ctx context.Context) ([
 			return nil, err
 		}
 	}
+	// Both sofa_checkpoint and sofa_complete_work pass through here, so the pre-stage limits are
+	// enforced on the same trusted state a checkpoint would commit. The guard runs before
+	// StatusPaths so an oversized workspace is reported as a remediable, typed error.
+	if limiter, ok := h.gitAdapter.(git.WorkspaceLimiter); ok && limiter != nil {
+		if guardErr := limiter.ValidateWorkspaceLimits(ctx, h.workspaceDir); guardErr != nil {
+			return nil, guardErr
+		}
+	}
 	changed, err := h.gitAdapter.StatusPaths(ctx, h.workspaceDir)
 	if err != nil {
 		return nil, err
 	}
-	unauth := git.FindUnauthorizedPathsWithForbidden(changed, h.writablePaths, h.forbiddenPrefixes)
+	unauth := git.FilterTrustedGitignore(
+		git.FindUnauthorizedPathsWithForbidden(changed, h.writablePaths, h.forbiddenPrefixes),
+		h.workspaceDir)
 	if len(unauth) > 0 && h.recoverUnauthorized != nil {
 		// Rejecting the tool call alone would leave the mirrored write in the trusted repo; the two
 		// trees are restored before the rejection reaches the model.
@@ -2335,7 +2349,9 @@ func (r *WorkerRunner) rollbackUnauthorizedState(ctx context.Context, n *nesting
 	if err != nil {
 		return err
 	}
-	unauth := git.FindUnauthorizedPathsWithForbidden(changed, writablePaths, forbiddenPrefixes)
+	unauth := git.FilterTrustedGitignore(
+		git.FindUnauthorizedPathsWithForbidden(changed, writablePaths, forbiddenPrefixes),
+		workspaceDir)
 	if len(unauth) == 0 {
 		return nil
 	}

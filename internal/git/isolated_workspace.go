@@ -207,6 +207,14 @@ func (a *CLIAdapter) SyncWorktreeFiles(ctx context.Context, srcWorktree, dstWork
 	if info, statErr := os.Stat(srcAbs); statErr != nil || !info.IsDir() {
 		return fmt.Errorf("git worktree mirror: source worktree %q does not exist", srcWorktree)
 	}
+	// A container_nesting Work directory is hostile input: mirroring a 5 GB build output into the
+	// trusted repo before the checkpoint guard sees it would already have copied the bytes. The guard
+	// rejects the source worktree before the first file is written to the destination.
+	if limiter, ok := any(a).(WorkspaceLimiter); ok && limiter != nil {
+		if guardErr := limiter.ValidateWorkspaceLimits(ctx, srcAbs); guardErr != nil {
+			return fmt.Errorf("git worktree mirror: %w", guardErr)
+		}
+	}
 	dstAbs, err := filepath.Abs(dstWorktree)
 	if err != nil {
 		return fmt.Errorf("git worktree mirror: resolve destination %q: %w", dstWorktree, err)
