@@ -898,7 +898,7 @@ func TestOpenSessionOverGRPCSerializesEmptyMCPToolsAsNonNilSlice(t *testing.T) {
 	assert.Empty(t, stdioSrv.Tools)
 }
 
-func TestResumeSessionClearsSDKAfterDisconnectSoRetryDoesNotDoubleDisconnect(t *testing.T) {
+func TestResumeSessionTransientErrorRetriesOnceAfterRebuild(t *testing.T) {
 	t.Parallel()
 
 	initialSess := &fakeSDKSession{id: "sess-retry-1"}
@@ -918,15 +918,206 @@ func TestResumeSessionClearsSDKAfterDisconnectSoRetryDoesNotDoubleDisconnect(t *
 	require.NoError(t, err)
 	require.Nil(t, openResp.GetError())
 
-	firstRes, err := client.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-retry-1"})
+	res, err := client.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-retry-1"})
 	require.NoError(t, err)
-	require.NotNil(t, firstRes.GetError())
-	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, firstRes.GetError().GetCategory())
+	require.Nil(t, res.GetError(), "a transient ResumeSession failure must be retried once and recovered")
+	assert.Equal(t, 1, initialSess.disconnectCalls, "retry after a transient ResumeSession error must not disconnect the initial session twice")
+	assert.Len(t, fc.resumeIDs, 2, "transient ResumeSession failures are retried exactly once")
+	assert.Equal(t, 1, fc.stopCalls, "stale client is stopped before the rebuild")
+	assert.Equal(t, 2, fc.startCalls, "a fresh client is started before the retry")
+}
 
-	secondRes, err := client.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-retry-1"})
+func TestResumeSessionDisconnectErrorStillClearsRetiredSDK(t *testing.T) {
+	t.Parallel()
+
+	initialSess := &fakeSDKSession{id: "sess-disc-err", disconnectErr: errors.New("failed to disconnect session: unknown error")}
+	resumedSess := &fakeSDKSession{id: "sess-disc-err"}
+	fc := &fakeSDKClient{session: initialSess, resumedSession: resumedSess}
+	srv := New(
+		WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+		WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
+	)
+
+	openResp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-disc-err", Model: "gpt-5"})
 	require.NoError(t, err)
-	require.Nil(t, secondRes.GetError())
-	assert.Equal(t, 1, initialSess.disconnectCalls, "retry after transient ResumeSession error must not disconnect initial session twice")
+	require.Nil(t, openResp.GetError())
+
+	res, err := srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-disc-err"})
+	require.NoError(t, err)
+	require.Nil(t, res.GetError(), "a failed Disconnect must be logged and ignored, not abort the resume")
+	assert.Equal(t, 1, initialSess.disconnectCalls)
+
+	// The retired handle was cleared, so a later resume must never touch it again.
+	res, err = srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-disc-err"})
+	require.NoError(t, err)
+	require.Nil(t, res.GetError())
+	assert.Equal(t, 1, initialSess.disconnectCalls, "the retired SDK handle must never be disconnected twice")
+	assert.Equal(t, 1, resumedSess.disconnectCalls, "the current handle is disconnected on each resume")
+}
+
+func TestResumeSessionDisconnectTimeoutStillClearsRetiredSDK(t *testing.T) {
+	t.Parallel()
+
+	disconnectBlock := make(chan struct{})
+	defer close(disconnectBlock)
+
+	initialSess := &fakeSDKSession{id: "sess-disc-timeout", disconnectBlock: disconnectBlock}
+	resumedSess := &fakeSDKSession{id: "sess-disc-timeout"}
+	fc := &fakeSDKClient{session: initialSess, resumedSession: resumedSess}
+	srv := New(
+		WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+		WithClientFactory(func(string, []string) (sdkClient, error) { return fc, nil }),
+		WithStopTimeout(50*time.Millisecond),
+	)
+
+	openResp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-disc-timeout", Model: "gpt-5"})
+	require.NoError(t, err)
+	require.Nil(t, openResp.GetError())
+
+	start := time.Now()
+	res, err := srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-disc-timeout"})
+	require.NoError(t, err)
+	require.Nil(t, res.GetError(), "a timed-out Disconnect must be logged and ignored, not deadlock resume")
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+
+	// The hung handle must have been dropped: a second resume neither blocks on it nor
+	// re-disconnects it.
+	start = time.Now()
+	res, err = srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-disc-timeout"})
+	require.NoError(t, err)
+	require.Nil(t, res.GetError())
+	assert.Less(t, time.Since(start), 500*time.Millisecond)
+	assert.Equal(t, 0, initialSess.disconnectCalls)
+	assert.Equal(t, 1, resumedSess.disconnectCalls)
+}
+
+func TestResumeSessionPermanentErrorDoesNotRebuildClient(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		cat  harnessv1.ErrorCategory
+	}{
+		{name: "authentication", err: errors.New("authentication failed"), cat: harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION},
+		{name: "authorization", err: errors.New("forbidden"), cat: harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION},
+		{name: "quota", err: errors.New("insufficient quota"), cat: harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA},
+		{name: "context limit", err: errors.New("context window exceeded"), cat: harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT},
+		{name: "unsupported", err: errors.New("unsupported capability"), cat: harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			fc := &fakeSDKClient{session: &fakeSDKSession{id: "sess-perm"}, resumeErr: tt.err}
+			factoryCalls := 0
+			srv := New(
+				WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+				WithClientFactory(func(string, []string) (sdkClient, error) {
+					factoryCalls++
+					return fc, nil
+				}),
+			)
+
+			openResp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-perm", Model: "gpt-5"})
+			require.NoError(t, err)
+			require.Nil(t, openResp.GetError())
+
+			res, err := srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-perm"})
+			require.NoError(t, err)
+			require.NotNil(t, res.GetError())
+			assert.Equal(t, tt.cat, res.GetError().GetCategory())
+			assert.Equal(t, 1, factoryCalls, "permanent failures must not rebuild the client")
+			assert.Equal(t, 0, fc.stopCalls)
+			assert.Len(t, fc.resumeIDs, 1)
+		})
+	}
+}
+
+func TestResumeSessionNotFoundIsNotRetriedOrRecreated(t *testing.T) {
+	t.Parallel()
+
+	fc := &fakeSDKClient{
+		session:   &fakeSDKSession{id: "sess-gone"},
+		resumeErr: errors.New("JSON-RPC Error -32603: Session not found: sess-gone"),
+	}
+	factoryCalls := 0
+	srv := New(
+		WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+		WithClientFactory(func(string, []string) (sdkClient, error) {
+			factoryCalls++
+			return fc, nil
+		}),
+	)
+
+	openResp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-gone", Model: "gpt-5"})
+	require.NoError(t, err)
+	require.Nil(t, openResp.GetError())
+
+	res, err := srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-gone"})
+	require.NoError(t, err)
+	require.NotNil(t, res.GetError())
+	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, res.GetError().GetCategory())
+	assert.Equal(t, 1, factoryCalls, "SESSION_NOT_FOUND must not rebuild the client")
+	assert.Len(t, fc.resumeIDs, 1, "SESSION_NOT_FOUND must not be retried")
+	assert.Len(t, fc.createConfigs, 1, "ResumeSession must never silently create a fresh session")
+	assert.Equal(t, 0, fc.stopCalls)
+}
+
+func TestResumeSessionRetryFailurePropagatesError(t *testing.T) {
+	t.Parallel()
+
+	stale := &fakeSDKClient{
+		session:   &fakeSDKSession{id: "sess-still-broken"},
+		resumeErr: errors.New("client not connected"),
+	}
+	fresh := &fakeSDKClient{resumeErr: errors.New("closed pipe")}
+	clients := []sdkClient{stale, fresh}
+	factoryCalls := 0
+	srv := New(
+		WithLookPath(func(string) (string, error) { return "/bin/copilot", nil }),
+		WithClientFactory(func(string, []string) (sdkClient, error) {
+			idx := factoryCalls
+			factoryCalls++
+			if idx < len(clients) {
+				return clients[idx], nil
+			}
+			return clients[len(clients)-1], nil
+		}),
+	)
+
+	openResp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{SessionId: "sess-still-broken", Model: "gpt-5"})
+	require.NoError(t, err)
+	require.Nil(t, openResp.GetError())
+
+	res, err := srv.ResumeSession(t.Context(), &harnessv1.ResumeSessionRequest{SessionId: "sess-still-broken"})
+	require.NoError(t, err)
+	require.NotNil(t, res.GetError())
+	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, res.GetError().GetCategory())
+	assert.Contains(t, res.GetError().GetMessage(), "closed pipe")
+	assert.Equal(t, 2, factoryCalls, "the client is rebuilt exactly once")
+	assert.Equal(t, 1, stale.stopCalls)
+	assert.Equal(t, 1, fresh.startCalls)
+}
+
+func TestClassifyErrorTreatsSDKPipeTeardownAsTransient(t *testing.T) {
+	t.Parallel()
+
+	for _, msg := range []string{
+		"failed to disconnect session: closed pipe",
+		"file already closed",
+		"client not connected",
+		"client is not running",
+		"process exited unexpectedly",
+		"unexpected EOF",
+		"read: eof",
+	} {
+		detail := classifyError(errors.New(msg))
+		require.NotNil(t, detail)
+		assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_TRANSIENT, detail.GetCategory(), msg)
+		assert.True(t, isResumeRebuildable(errors.New(msg)), msg)
+	}
 }
 
 func TestOpenSessionDuplicateSessionIDCleansUpDisplacedSession(t *testing.T) {
@@ -1126,6 +1317,8 @@ type fakeSDKClient struct {
 	createErr      error
 	resumeErr      error
 	resumeErrs     []error
+	startCalls     int
+	startErr       error
 	stopCalls      int
 	// stopBlock, when non-nil, makes Stop block until the channel is closed.
 	stopBlock chan struct{}
@@ -1133,7 +1326,13 @@ type fakeSDKClient struct {
 	stopErr error
 }
 
-func (c *fakeSDKClient) Start(context.Context) error { return nil }
+func (c *fakeSDKClient) Start(context.Context) error {
+	c.mu.Lock()
+	c.startCalls++
+	err := c.startErr
+	c.mu.Unlock()
+	return err
+}
 
 func (c *fakeSDKClient) Stop() error {
 	if c.stopBlock != nil {

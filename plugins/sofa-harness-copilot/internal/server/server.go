@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"maps"
 	"os"
 	"os/exec"
@@ -111,8 +112,15 @@ func New(opts ...Option) *Server {
 }
 
 type managedSession struct {
-	id            string
-	client        sdkClient
+	id string
+	// clientMu guards client so ResumeSession can swap in a freshly constructed client without
+	// racing concurrent RPCs (CloseSession, ReadMCPResource) that read it.
+	clientMu sync.RWMutex
+	client   sdkClient
+	// cliPath and childEnv are the metadata required to reconstruct the client after a transient
+	// SDK pipe/subprocess teardown.
+	cliPath       string
+	childEnv      []string
 	sdkMu         sync.RWMutex
 	sdk           sdkSession
 	resumeCfg     *sdk.ResumeSessionConfig
@@ -133,6 +141,18 @@ func (m *managedSession) replaceSDK(next sdkSession) {
 	m.sdkMu.Lock()
 	m.sdk = next
 	m.sdkMu.Unlock()
+}
+
+func (m *managedSession) currentClient() sdkClient {
+	m.clientMu.RLock()
+	defer m.clientMu.RUnlock()
+	return m.client
+}
+
+func (m *managedSession) replaceClient(next sdkClient) {
+	m.clientMu.Lock()
+	m.client = next
+	m.clientMu.Unlock()
 }
 
 func (m *managedSession) currentTurn() *activeTurn {
@@ -388,6 +408,8 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 	managed := &managedSession{
 		id:            sessionID,
 		client:        client,
+		cliPath:       cliPath,
+		childEnv:      slices.Clone(childEnv),
 		hostToolNames: hostToolNames,
 	}
 
@@ -675,7 +697,11 @@ func (s *Server) AbortTurn(ctx context.Context, req *harnessv1.AbortTurnRequest)
 	return &harnessv1.AbortTurnResponse{}, nil
 }
 
-// ResumeSession disconnects the current SDK session handle and reconnects the same session ID.
+// ResumeSession reconnects the stored session ID after retiring the current SDK handle. A
+// transient failure (e.g. "failed to disconnect session: unknown error" leaving a dead stdio
+// pipe behind) rebuilds the SDK client once and retries, so a poisoned handle never wedges the
+// session permanently. The session itself is never silently re-created here: a missing session
+// surfaces as ERROR_CATEGORY_SESSION_NOT_FOUND.
 func (s *Server) ResumeSession(ctx context.Context, req *harnessv1.ResumeSessionRequest) (*harnessv1.ResumeSessionResponse, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -692,18 +718,71 @@ func (s *Server) ResumeSession(ctx context.Context, req *harnessv1.ResumeSession
 	}
 
 	if cur := managed.currentSDK(); cur != nil {
-		if err := cur.Disconnect(); err != nil {
-			return &harnessv1.ResumeSessionResponse{Error: classifyError(err)}, nil
+		if err := boundedSDKCall("disconnect", s.sdkStopTimeout(), cur.Disconnect); err != nil {
+			log.Printf("copilot harness: warning: disconnect of session %q during resume failed (ignored): %v", managed.id, err)
 		}
+		// Drop the retired handle regardless of the disconnect outcome so a partially closed SDK
+		// session can never be reused by a later retry.
 		managed.replaceSDK(nil)
 	}
 
-	resumed, err := managed.client.ResumeSession(ctx, managed.id, cloneResumeSessionConfig(managed.resumeCfg))
-	if err != nil {
+	client := managed.currentClient()
+	if client == nil {
+		return &harnessv1.ResumeSessionResponse{Error: &harnessv1.ErrorDetail{
+			Category: harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
+			Message:  fmt.Sprintf("session %q has no sdk client", managed.id),
+		}}, nil
+	}
+
+	resumed, err := client.ResumeSession(ctx, managed.id, cloneResumeSessionConfig(managed.resumeCfg))
+	if err == nil {
+		managed.replaceSDK(resumed)
+		return &harnessv1.ResumeSessionResponse{}, nil
+	}
+	if !isResumeRebuildable(err) {
 		return &harnessv1.ResumeSessionResponse{Error: classifyError(err)}, nil
+	}
+
+	if stopErr := boundedSDKCall("stop", s.sdkStopTimeout(), client.Stop); stopErr != nil {
+		log.Printf("copilot harness: warning: stopping stale sdk client for session %q failed (ignored): %v", managed.id, stopErr)
+	}
+	fresh, buildErr := s.clientFactory(managed.cliPath, slices.Clone(managed.childEnv))
+	if buildErr != nil {
+		return &harnessv1.ResumeSessionResponse{Error: classifyError(buildErr)}, nil
+	}
+	if startErr := fresh.Start(ctx); startErr != nil {
+		_ = boundedSDKCall("stop", s.sdkStopTimeout(), fresh.Stop)
+		return &harnessv1.ResumeSessionResponse{Error: classifyError(startErr)}, nil
+	}
+	managed.replaceClient(fresh)
+
+	resumed, retryErr := fresh.ResumeSession(ctx, managed.id, cloneResumeSessionConfig(managed.resumeCfg))
+	if retryErr != nil {
+		return &harnessv1.ResumeSessionResponse{Error: classifyError(retryErr)}, nil
 	}
 	managed.replaceSDK(resumed)
 	return &harnessv1.ResumeSessionResponse{}, nil
+}
+
+// isResumeRebuildable reports whether a failed ResumeSession warrants rebuilding the SDK client.
+// Permanent failure categories and a genuinely missing session are final; everything else may be
+// caused by a dead stdio pipe or exited child process.
+func isResumeRebuildable(err error) bool {
+	detail := classifyError(err)
+	if detail == nil {
+		return false
+	}
+	switch detail.Category {
+	case harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHENTICATION,
+		harnessv1.ErrorCategory_ERROR_CATEGORY_AUTHORIZATION,
+		harnessv1.ErrorCategory_ERROR_CATEGORY_QUOTA,
+		harnessv1.ErrorCategory_ERROR_CATEGORY_CONTEXT_LIMIT,
+		harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+		harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND:
+		return false
+	default:
+		return true
+	}
 }
 
 // ReadMCPResource reads a declared resource from an attached MCP server.
@@ -776,8 +855,8 @@ func cleanupManagedSession(managed *managedSession, timeout time.Duration) error
 		}
 		managed.replaceSDK(nil)
 	}
-	if managed.client != nil {
-		if err := boundedSDKCall("stop", timeout, managed.client.Stop); err != nil {
+	if client := managed.currentClient(); client != nil {
+		if err := boundedSDKCall("stop", timeout, client.Stop); err != nil {
 			errs = append(errs, err)
 		}
 	}

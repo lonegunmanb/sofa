@@ -165,7 +165,7 @@ func (r *RetryExecutor) RunTurnWithRetryAndWatchdog(
 				return runtime.TurnSummary{}, fmt.Errorf("%w (%d/%d): %v", ErrStallRecoveryExhausted, stallRecoveries, r.Policy.LifecycleRetries, err)
 			}
 			stallRecoveries++
-			if resumeErr := sess.Resume(ctx); resumeErr != nil {
+			if resumeErr := r.resumeWithRetry(ctx, sess); resumeErr != nil {
 				return runtime.TurnSummary{}, fmt.Errorf("resume stalled session: %w", resumeErr)
 			}
 			currentPrompt = contPrompt
@@ -328,6 +328,34 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 	watchWg.Wait()
 
 	return res.summary, stalled.Load(), res.err
+}
+
+// resumeWithRetry reconnects a stalled session, retrying transient resume failures (a dead
+// plugin stdio pipe usually recovers once the harness client is rebuilt) up to
+// LifecycleRetries times. This budget is independent of stallRecoveries: a transient resume
+// failure is not the same failure mode as a turn that stalls again. Permanent categories and
+// ErrorCategorySessionNotFound are never retried.
+func (r *RetryExecutor) resumeWithRetry(ctx context.Context, sess runtime.Session) error {
+	if sess == nil {
+		return errors.New("session is nil")
+	}
+	attempt := 0
+	for {
+		err := sess.Resume(ctx)
+		if err == nil {
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if isCategory(err, runtime.ErrorCategorySessionNotFound) || isPermanentError(err) || !r.isOpenRetryable(err) || attempt >= r.Policy.LifecycleRetries {
+			return err
+		}
+		if sleepErr := r.sleepBackoff(ctx, attempt); sleepErr != nil {
+			return sleepErr
+		}
+		attempt++
+	}
 }
 
 func (r *RetryExecutor) sleepBackoff(ctx context.Context, attempt int) error {

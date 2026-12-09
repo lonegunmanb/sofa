@@ -159,6 +159,15 @@ func isTransientMessage(lowerMsg string) bool {
 		"connection refused",
 		"broken pipe",
 		"unexpected eof",
+		// SDK stdio pipe / child process teardown. copilot-sdk/go surfaces these as opaque
+		// errors such as "failed to disconnect session: unknown error"; they never become
+		// healthy again without rebuilding the client, so they must stay retryable.
+		"closed pipe",
+		"file already closed",
+		"client not connected",
+		"client is not running",
+		"process exited",
+		"eof",
 		"timeout",
 		"timed out",
 		"temporarily unavailable",
