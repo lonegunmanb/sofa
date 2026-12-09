@@ -53,6 +53,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// itWorkerEventPublisher mirrors the production cli adapter: the registry hands its post-commit
+// worker lifecycle events to the same PubSub component the server subscribes to.
+type itWorkerEventPublisher struct {
+	provider func() daprclient.Client
+}
+
+func (p *itWorkerEventPublisher) PublishWorkerEvent(ctx context.Context, pubSubName, topic string, event registry.WorkerLifecycleEvent) error {
+	c := p.provider()
+	if c == nil {
+		return nil
+	}
+	return c.PublishEvent(ctx, pubSubName, topic, event)
+}
+
 func reserveITPort(t *testing.T) int {
 	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -342,6 +356,7 @@ output "secret_note" {
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 				return genregistry.NewProcessRegistryActor(genregistry.Options{
 					ClientProvider: cpClientProvider,
+					EventPublisher: &itWorkerEventPublisher{provider: cpClientProvider},
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
@@ -1143,6 +1158,7 @@ merge "integrate" {
 					ClientProvider:  cpClientProvider,
 					RelayPublisher:  relayBus,
 					ProbeDispatcher: probeDispatcher.dispatch,
+					EventPublisher:  &itWorkerEventPublisher{provider: cpClientProvider},
 				})
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {

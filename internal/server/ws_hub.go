@@ -11,6 +11,7 @@ import (
 
 	"github.com/coder/websocket"
 	"github.com/dapr/go-sdk/service/common"
+	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
@@ -190,11 +191,15 @@ func (h *WSHub) Close() {
 	}
 }
 
-// HandlePubSubEvent normalizes raw Dapr PubSub payloads from sofa-events or sofa.run.events and fans them out.
+// HandlePubSubEvent normalizes raw Dapr PubSub payloads from sofa-events, sofa.run.events or
+// sofa.worker.events and fans them out.
 func (h *WSHub) HandlePubSubEvent(_ context.Context, topic string, rawData []byte) error {
 	trimmed := strings.TrimSpace(string(rawData))
 	if trimmed == "" {
 		return nil
+	}
+	if topic == registry.DefaultWorkerEventsTopic {
+		return h.handleWorkerLifecycleEvent(topic, trimmed)
 	}
 	var meta struct {
 		RunID     string     `json:"run_id"`
@@ -226,6 +231,34 @@ func (h *WSHub) HandlePubSubEvent(_ context.Context, topic string, rawData []byt
 		NodeAddr:  meta.NodeAddr,
 		Epoch:     meta.Epoch,
 		Timestamp: ts,
+		Payload:   json.RawMessage(trimmed),
+	})
+	return nil
+}
+
+// handleWorkerLifecycleEvent fans one sofa.worker.events payload out. The registry only ever emits
+// one of four kinds with a frozen shape, so the frame is projected explicitly instead of through the
+// polymorphic run/daemon decoder: a worker frame is never run-status shaped.
+func (h *WSHub) handleWorkerLifecycleEvent(topic, trimmed string) error {
+	var ev registry.WorkerLifecycleEvent
+	if err := json.Unmarshal([]byte(trimmed), &ev); err != nil {
+		return fmt.Errorf("server: decode worker lifecycle event on %q: %w", topic, err)
+	}
+	ts := ev.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	runID, nodeAddr := "", ""
+	// Only task_started carries a run scope, so only it may satisfy a ?run_id= subscription.
+	if ev.Kind == registry.WorkerEventTaskStarted {
+		runID, nodeAddr = ev.RunID, ev.NodeAddr
+	}
+	h.Publish(WSEvent{
+		Topic:     topic,
+		Type:      ev.Kind,
+		RunID:     runID,
+		NodeAddr:  nodeAddr,
+		Timestamp: ts.UTC(),
 		Payload:   json.RawMessage(trimmed),
 	})
 	return nil
@@ -267,6 +300,12 @@ func (s *Server) observeForEvents(ctx context.Context, topic string, rawData []b
 			obs.Timestamp = frame.Timestamp.UTC()
 		}
 		_ = s.mcpEvents.ObserveBoardMessage(ctx, obs)
+	case registry.DefaultWorkerEventsTopic:
+		var frame registry.WorkerLifecycleEvent
+		if err := json.Unmarshal(rawData, &frame); err != nil {
+			return
+		}
+		_ = s.mcpEvents.ObserveWorkerEvent(ctx, frame)
 	case run.DefaultRunEventsTopic:
 		obs, err := s.runObservation(ctx, rawData)
 		if err != nil {
@@ -355,16 +394,22 @@ type pubSubSubscription struct {
 	handle func(ctx context.Context, e *common.TopicEvent) (bool, error)
 }
 
-// registerPubSubHandlers subscribes the internal Dapr service to sofa-events, sofa.run.events and,
-// when a relay bus is configured, the actor outbox/wake topics. Every handler is mounted on the
-// internal callback service only.
-func (s *Server) registerPubSubHandlers(svc common.Service) error {
+// pubSubSubscriptions is the internal topic table: sofa-events, sofa.run.events, the Stage 9 Track E
+// worker lifecycle topic, and (when a relay bus is configured) the actor outbox/wake topics. It is a
+// separate function so the wiring is unit-testable without standing up a Dapr service.
+func (s *Server) pubSubSubscriptions() []pubSubSubscription {
 	subs := []pubSubSubscription{
 		{topic: daemon.EventsTopic, route: "/pubsub/sofa-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
 			return false, s.HandlePubSubEvent(ctx, daemon.EventsTopic, e.RawData)
 		}},
 		{topic: run.DefaultRunEventsTopic, route: "/pubsub/sofa-run-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
 			return false, s.HandlePubSubEvent(ctx, run.DefaultRunEventsTopic, e.RawData)
+		}},
+		// One handler serves both sinks: HandlePubSubEvent fans the frame out to /api/v1/ws and
+		// journals it through observeForEvents, so a WebSocket subscriber and a SEP-3415 poller see
+		// the same worker transition.
+		{topic: registry.DefaultWorkerEventsTopic, route: "/pubsub/sofa-worker-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
+			return false, s.HandlePubSubEvent(ctx, registry.DefaultWorkerEventsTopic, e.RawData)
 		}},
 	}
 	if s.cfg.RelayBus != nil {
@@ -373,6 +418,13 @@ func (s *Server) registerPubSubHandlers(svc common.Service) error {
 			pubSubSubscription{topic: protocol.TopicActorWake, route: "/pubsub/sofa-actor-wake", handle: s.cfg.RelayBus.HandleWakeEvent},
 		)
 	}
+	return subs
+}
+
+// registerPubSubHandlers subscribes the internal Dapr service to every pubSubSubscriptions entry.
+// Every handler is mounted on the internal callback service only.
+func (s *Server) registerPubSubHandlers(svc common.Service) error {
+	subs := s.pubSubSubscriptions()
 	for _, sub := range subs {
 		handler := sub.handle
 		if err := svc.AddTopicEventHandler(&common.Subscription{

@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
+	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 )
 
@@ -315,14 +317,14 @@ func TestSEP3415_PollStreamUmbrellaEventAndStopPublicDrain(t *testing.T) {
 		assert.Equal(t, false, events["listChanged"])
 	})
 
-	t.Run("events/list advertises the eight descriptors", func(t *testing.T) {
+	t.Run("events/list advertises the twelve descriptors", func(t *testing.T) {
 		env := decodeMCPBody(t, postMCP(t, url, eventsHeaders(nil), `{"jsonrpc":"2.0","id":1,"method":"events/list"}`))
 		result, ok := env["result"].(map[string]any)
 		require.True(t, ok, "events/list must succeed: %v", env)
 		assert.Equal(t, "complete", result["resultType"])
 		events, ok := result["events"].([]any)
 		require.True(t, ok)
-		require.Len(t, events, 8)
+		require.Len(t, events, 12)
 		names := make([]string, 0, len(events))
 		for _, raw := range events {
 			desc := raw.(map[string]any)
@@ -339,6 +341,10 @@ func TestSEP3415_PollStreamUmbrellaEventAndStopPublicDrain(t *testing.T) {
 			"sofa.node.board_replied",
 			"sofa.node.state_changed",
 			"sofa.cluster.capacity_alert",
+			"sofa.worker.task_started",
+			"sofa.worker.drained",
+			"sofa.worker.taints_cleared",
+			"sofa.worker.liveness_changed",
 			"sofa.control.event",
 		}, names)
 	})
@@ -474,4 +480,254 @@ func TestSEP3415_PollStreamUmbrellaEventAndStopPublicDrain(t *testing.T) {
 		assert.Contains(t, rest, "server_shutdown")
 		assert.Contains(t, rest, `"complete"`)
 	})
+}
+
+// ---------------------------------------------------------------------------
+// Slice 149: the four first-class worker lifecycle events
+// ---------------------------------------------------------------------------
+
+// workerLifecycleEvent builds the flat payload the generated ProcessRegistryActor publishes to
+// sofa.worker.events, including the deterministic event id the journal deduplicates on.
+func workerLifecycleEvent(kind, processID string, seq uint64) registry.WorkerLifecycleEvent {
+	prefixes := map[string]string{
+		registry.WorkerEventTaskStarted:     "evt_wtask",
+		registry.WorkerEventDrained:         "evt_wdrain",
+		registry.WorkerEventTaintsCleared:   "evt_wtclear",
+		registry.WorkerEventLivenessChanged: "evt_wlive",
+	}
+	return registry.WorkerLifecycleEvent{
+		EventID:   fmt.Sprintf("%s_%s_%d", prefixes[kind], processID, seq),
+		Seq:       seq,
+		Kind:      kind,
+		ProcessID: processID,
+		Hostname:  processID + "-host",
+		// The fixture server runs on the wall clock, and the journal drops anything older than its
+		// retention window, so a pinned date would make every record expire on read.
+		Timestamp:      time.Now().UTC(),
+		MaxConcurrency: 16,
+		Taints:         []string{},
+	}
+}
+
+func TestSEP3415WorkerLifecycleCatalogueFiltersAndPoll(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	f := newMCPFixture(t, nil)
+	url := f.endpoint()
+
+	descriptors := []struct {
+		name       string
+		properties []string
+	}{
+		{mcpserver.EventWorkerTaskStarted, []string{"process_id", "run_id", "task_kinds", "tainted_only"}},
+		{mcpserver.EventWorkerDrained, []string{"process_id", "reasons", "tainted_only"}},
+		{mcpserver.EventWorkerTaintsCleared, []string{"process_id"}},
+		{mcpserver.EventWorkerLivenessChanged, []string{"process_id", "target_statuses"}},
+	}
+	for _, tc := range descriptors {
+		desc := nodeDescriptor(t, url, tc.name)
+		assert.Equal(t, []any{"poll", "push", "webhook"}, desc["delivery"], tc.name)
+		schema, ok := desc["inputSchema"].(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, false, schema["additionalProperties"], tc.name)
+		properties, ok := schema["properties"].(map[string]any)
+		require.True(t, ok)
+		for _, key := range tc.properties {
+			assert.Contains(t, properties, key, "%s must document the %s filter", tc.name, key)
+		}
+	}
+
+	// wait-idle (slice 150) watches one worker on ONE cursor, so the aggregate schema has to carry
+	// the same worker filters the fine-grained descriptors do.
+	aggregate := nodeDescriptor(t, url, mcpserver.EventControlAggregate)
+	aggregateProps, ok := aggregate["inputSchema"].(map[string]any)["properties"].(map[string]any)
+	require.True(t, ok)
+	assert.Contains(t, aggregateProps, "process_id")
+	taintedOnly, ok := aggregateProps["tainted_only"].(map[string]any)
+	require.True(t, ok, "the aggregate must accept tainted_only")
+	assert.Equal(t, "boolean", taintedOnly["type"])
+
+	ing := f.srv.MCPEventIngestor()
+	require.NotNil(t, ing)
+
+	started := workerLifecycleEvent(registry.WorkerEventTaskStarted, "w1", 1)
+	started.ActiveSlots = 1
+	started.LeaseID = "lease-1"
+	started.LeaseKey = "lease-key-1"
+	started.TaskKind = registry.TaskKindMerge
+	started.RunID = "run_1"
+	started.NodeAddr = "node-a"
+	require.NoError(t, ing.ObserveWorkerEvent(ctx, started))
+
+	drainedTainted := workerLifecycleEvent(registry.WorkerEventDrained, "w1", 2)
+	drainedTainted.Reason = registry.WorkerDrainReasonTaintedWhileIdle
+	drainedTainted.Taints = []string{"maint"}
+	drainedTainted.Tainted = true
+	require.NoError(t, ing.ObserveWorkerEvent(ctx, drainedTainted))
+
+	drainedIdle := workerLifecycleEvent(registry.WorkerEventDrained, "w2", 3)
+	drainedIdle.Reason = registry.WorkerDrainReasonTasksCompleted
+	require.NoError(t, ing.ObserveWorkerEvent(ctx, drainedIdle))
+
+	cleared := workerLifecycleEvent(registry.WorkerEventTaintsCleared, "w1", 4)
+	cleared.PreviousTaints = []string{"maint"}
+	require.NoError(t, ing.ObserveWorkerEvent(ctx, cleared))
+
+	dead := workerLifecycleEvent(registry.WorkerEventLivenessChanged, "w1", 5)
+	dead.PrevStatus = "HEALTHY"
+	dead.Status = "DEAD"
+	dead.PurgedLeases = 2
+	require.NoError(t, ing.ObserveWorkerEvent(ctx, dead))
+
+	taintedDrains := pollAll(t, ing, mcpserver.EventWorkerDrained, map[string]any{"tainted_only": true})
+	require.Len(t, taintedDrains.Events, 1, "tainted_only must drop the untainted idle drain")
+	assert.Equal(t, "evt_wdrain_w1_2", taintedDrains.Events[0].EventID)
+	taintedData := eventData(t, taintedDrains.Events[0])
+	assert.Equal(t, "w1", taintedData["process_id"])
+	assert.Equal(t, "w1-host", taintedData["hostname"])
+	assert.Equal(t, registry.WorkerDrainReasonTaintedWhileIdle, taintedData["reason"])
+	assert.Equal(t, true, taintedData["tainted"])
+	assert.Equal(t, []any{"maint"}, taintedData["taints"])
+
+	assert.Len(t, pollAll(t, ing, mcpserver.EventWorkerDrained, nil).Events, 2)
+	completed := pollAll(t, ing, mcpserver.EventWorkerDrained, map[string]any{"reasons": []any{"tasks_completed"}})
+	require.Len(t, completed.Events, 1, "reasons must select the natural drain only")
+	assert.Equal(t, "w2", eventData(t, completed.Events[0])["process_id"])
+
+	taskStarted := pollAll(t, ing, mcpserver.EventWorkerTaskStarted, map[string]any{"run_id": "run_1"})
+	require.Len(t, taskStarted.Events, 1)
+	startedData := eventData(t, taskStarted.Events[0])
+	assert.Equal(t, registry.TaskKindMerge, startedData["task_kind"])
+	assert.Equal(t, "lease-1", startedData["lease_id"])
+	assert.Equal(t, "lease-key-1", startedData["lease_key"])
+	assert.Equal(t, "node-a", startedData["node_addr"])
+	assert.EqualValues(t, 1, startedData["active_slots"])
+	assert.Empty(t, pollAll(t, ing, mcpserver.EventWorkerTaskStarted, map[string]any{"task_kinds": []any{"worker"}}).Events,
+		"a task_kinds mismatch must be filtered")
+
+	clearedEvents := pollAll(t, ing, mcpserver.EventWorkerTaintsCleared, nil)
+	require.Len(t, clearedEvents.Events, 1)
+	assert.Contains(t, string(clearedEvents.Events[0].Data), `"taints":[]`,
+		"taints must always serialize as [] and never null")
+	assert.Equal(t, []any{"maint"}, eventData(t, clearedEvents.Events[0])["previous_taints"])
+	assert.Equal(t, false, eventData(t, clearedEvents.Events[0])["tainted"])
+
+	assert.Len(t, pollAll(t, ing, mcpserver.EventWorkerLivenessChanged, map[string]any{"target_statuses": []any{"DEAD"}}).Events, 1)
+	assert.Empty(t, pollAll(t, ing, mcpserver.EventWorkerLivenessChanged, map[string]any{"target_statuses": []any{"SUSPECT"}}).Events,
+		"a target_statuses mismatch must be filtered")
+
+	watchArgs := map[string]any{
+		"process_id": "w1",
+		"event_names": []any{
+			mcpserver.EventWorkerDrained,
+			mcpserver.EventWorkerTaintsCleared,
+			mcpserver.EventWorkerLivenessChanged,
+		},
+	}
+	aggregateEvents := pollAll(t, ing, mcpserver.EventControlAggregate, watchArgs)
+	assert.Equal(t, []string{
+		mcpserver.EventWorkerDrained,
+		mcpserver.EventWorkerTaintsCleared,
+		mcpserver.EventWorkerLivenessChanged,
+	}, eventNames(aggregateEvents.Events), "one cursor must replay w1's lifecycle in causal order")
+	assert.Len(t, pollAll(t, ing, mcpserver.EventControlAggregate, map[string]any{"tainted_only": true}).Events, 1,
+		"tainted_only must keep only the tainted drain across every event name")
+}
+
+func TestSEP3415WorkerLifecycleUmbrellaStreamAndIdempotentReplay(t *testing.T) {
+	t.Parallel()
+	f := newMCPFixture(t, nil)
+	url := f.endpoint()
+	ing := f.srv.MCPEventIngestor()
+	require.NotNil(t, ing)
+	ctx := context.Background()
+
+	body := `{"jsonrpc":"2.0","id":31,"method":"events/stream","params":{"name":"sofa.control.event",` +
+		`"cursor":null,"heartbeatMs":5000,"arguments":{"process_id":"w1",` +
+		`"event_names":["sofa.worker.drained","sofa.worker.taints_cleared","sofa.worker.liveness_changed"]}}}`
+	req, err := http.NewRequest(http.MethodPost, url, strings.NewReader(body))
+	require.NoError(t, err)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	req.Header.Set("Mcp-Name", "sofa.control.event")
+	req.Header.Set("Authorization", "Bearer "+mcpTestToken)
+	resp, err := (&http.Client{Timeout: 0}).Do(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+
+	reader := bufio.NewReader(resp.Body)
+	deadline := time.Now().Add(10 * time.Second)
+	require.Contains(t, readSSEData(t, reader, deadline), "notifications/events/active")
+
+	drained := workerLifecycleEvent(registry.WorkerEventDrained, "w1", 11)
+	drained.Reason = registry.WorkerDrainReasonTaintedWhileIdle
+	drained.Taints = []string{"maint"}
+	drained.Tainted = true
+	cleared := workerLifecycleEvent(registry.WorkerEventTaintsCleared, "w1", 12)
+	cleared.PreviousTaints = []string{"maint"}
+	dead := workerLifecycleEvent(registry.WorkerEventLivenessChanged, "w1", 13)
+	dead.PrevStatus = "HEALTHY"
+	dead.Status = "DEAD"
+	other := workerLifecycleEvent(registry.WorkerEventDrained, "w2", 14)
+	other.Reason = registry.WorkerDrainReasonTasksCompleted
+
+	feed := func(events ...registry.WorkerLifecycleEvent) {
+		t.Helper()
+		for _, event := range events {
+			require.NoError(t, ing.ObserveWorkerEvent(ctx, event))
+		}
+	}
+	feed(drained, other, cleared, dead)
+
+	var frames []struct {
+		Method string `json:"method"`
+		Params struct {
+			Name   string         `json:"name"`
+			Cursor string         `json:"cursor"`
+			Data   map[string]any `json:"data"`
+		} `json:"params"`
+	}
+	for len(frames) < 3 && time.Now().Before(deadline) {
+		raw := readSSEData(t, reader, deadline)
+		if !strings.Contains(raw, "notifications/events/event") {
+			continue
+		}
+		var msg struct {
+			Method string `json:"method"`
+			Params struct {
+				Name   string         `json:"name"`
+				Cursor string         `json:"cursor"`
+				Data   map[string]any `json:"data"`
+			} `json:"params"`
+		}
+		require.NoError(t, json.Unmarshal([]byte(raw), &msg))
+		frames = append(frames, msg)
+	}
+	require.Len(t, frames, 3, "the w2 drain must be filtered out of w1's stream")
+
+	wantNames := []string{
+		mcpserver.EventWorkerDrained,
+		mcpserver.EventWorkerTaintsCleared,
+		mcpserver.EventWorkerLivenessChanged,
+	}
+	lastSeq := uint64(0)
+	for index, frame := range frames {
+		assert.Equal(t, wantNames[index], frame.Params.Name, "frames must arrive in causal order")
+		assert.Equal(t, "w1", frame.Params.Data["process_id"])
+		assert.Equal(t, wantNames[index], frame.Params.Data["event_name"], "the aggregate frame must name its source event")
+		parts, err := mcpjournal.DecodeCursor(frame.Params.Cursor)
+		require.NoError(t, err, "every frame must carry a cursor")
+		assert.Greater(t, parts.Seq, lastSeq, "each frame must advance the cursor")
+		lastSeq = parts.Seq
+	}
+
+	// A redelivered (process_id, seq) pair is a journal duplicate: the mirror must not grow and a
+	// replay must still serve exactly one occurrence.
+	before := ing.MirrorSize()
+	feed(drained, cleared, dead)
+	assert.Equal(t, before, ing.MirrorSize(), "an identical (process_id, seq) must not append a second entry")
+	assert.Len(t, pollAll(t, ing, mcpserver.EventWorkerDrained, map[string]any{"process_id": "w1"}).Events, 1)
+
+	require.NoError(t, f.srv.StopPublic(context.Background()))
 }

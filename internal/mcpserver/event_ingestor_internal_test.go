@@ -384,3 +384,32 @@ func queueBlockedEvents(t *testing.T, ing *EventIngestor) []map[string]any {
 	}
 	return out
 }
+
+// TestObserveCapacityIgnoresTaintedFreeSlots covers the slice 149 blind spot: an idle worker that
+// is HEALTHY but tainted cannot accept an untolerated task, so its 16 free slots must not mask a
+// blocked global claim queue.
+func TestObserveCapacityIgnoresTaintedFreeSlots(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	ing := newIngestorOver(newSwitchableJournal(func() time.Time { return ingestorClock }))
+
+	resp := &registry.ListProcessesResp{
+		Processes: []registry.ProcessRecord{{
+			ProcessID:      "w-maint",
+			Status:         registry.StatusHealthy,
+			MaxConcurrency: 16,
+			ActiveSlots:    0,
+			Taints:         []string{"maint"},
+			Attributes:     map[string]string{"hostname": "maint-host"},
+		}},
+		PendingQueue: []registry.PendingClaim{{LeaseKey: "claim-1"}, {LeaseKey: "claim-2"}},
+	}
+	snapshot := capacityFromRegistry(resp)
+	require.Equal(t, []string{"maint"}, snapshot.Processes[0].Taints, "capacityFromRegistry must carry the taint set")
+
+	require.NoError(t, ing.ObserveCapacity(ctx, snapshot))
+	blocked := queueBlockedEvents(t, ing)
+	require.Len(t, blocked, 1, "a tainted idle worker must not hide the blocked queue")
+	assert.EqualValues(t, 2, blocked[0]["pending_queue_depth"])
+	assert.Equal(t, GlobalCapacityProcessID, blocked[0]["process_id"])
+}

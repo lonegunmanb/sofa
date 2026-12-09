@@ -19,16 +19,22 @@ import (
 
 // Event names exposed by the SEP-3415 catalogue.
 const (
-	EventRunStateChanged    = "sofa.run.state_changed"
-	EventDecisionRequested  = "sofa.decision.requested"
-	EventDecisionResolved   = "sofa.decision.resolved"
-	EventNodeAttention      = "sofa.node.attention_needed"
-	EventNodeBoardReplied   = "sofa.node.board_replied"
-	EventNodeStateChanged   = "sofa.node.state_changed"
-	EventClusterCapacity    = "sofa.cluster.capacity_alert"
-	EventControlAggregate   = "sofa.control.event"
-	DefaultCapacityInterval = 15 * time.Second
-	DefaultCapacityCooldown = 5 * time.Minute
+	EventRunStateChanged   = "sofa.run.state_changed"
+	EventDecisionRequested = "sofa.decision.requested"
+	EventDecisionResolved  = "sofa.decision.resolved"
+	EventNodeAttention     = "sofa.node.attention_needed"
+	EventNodeBoardReplied  = "sofa.node.board_replied"
+	EventNodeStateChanged  = "sofa.node.state_changed"
+	EventClusterCapacity   = "sofa.cluster.capacity_alert"
+	// The four first-class worker lifecycle events of Stage 9 Track E. They are published to
+	// registry.DefaultWorkerEventsTopic and projected here without touching the journal actor.
+	EventWorkerTaskStarted     = "sofa.worker.task_started"
+	EventWorkerDrained         = "sofa.worker.drained"
+	EventWorkerTaintsCleared   = "sofa.worker.taints_cleared"
+	EventWorkerLivenessChanged = "sofa.worker.liveness_changed"
+	EventControlAggregate      = "sofa.control.event"
+	DefaultCapacityInterval    = 15 * time.Second
+	DefaultCapacityCooldown    = 5 * time.Minute
 	// GlobalCapacityProcessID is the fixed process id used for cluster-wide queue blockage.
 	GlobalCapacityProcessID = "global"
 )
@@ -127,7 +133,10 @@ type ProcessObservation struct {
 	Status         string
 	ActiveSlots    int
 	MaxConcurrency int
-	UnhealthyGPUs  []string
+	// Taints is the worker's current taint set. A tainted worker cannot accept an untolerated
+	// task, so it must never contribute free slots to the cluster capacity projection.
+	Taints        []string
+	UnhealthyGPUs []string
 }
 
 // CapacitySnapshot is one registry read. PendingQueueDepth is the registry's single global claim
@@ -809,6 +818,85 @@ func (i *EventIngestor) ObserveBoardMessage(ctx context.Context, msg BoardMessag
 	}})
 }
 
+// workerEventProjection maps a registry lifecycle kind onto its SEP-3415 event name and the
+// deterministic event-id prefix the registry allocates for it.
+func workerEventProjection(kind string) (name, prefix string, ok bool) {
+	switch kind {
+	case registry.WorkerEventTaskStarted:
+		return EventWorkerTaskStarted, "evt_wtask", true
+	case registry.WorkerEventDrained:
+		return EventWorkerDrained, "evt_wdrain", true
+	case registry.WorkerEventTaintsCleared:
+		return EventWorkerTaintsCleared, "evt_wtclear", true
+	case registry.WorkerEventLivenessChanged:
+		return EventWorkerLivenessChanged, "evt_wlive", true
+	default:
+		return "", "", false
+	}
+}
+
+// ObserveWorkerEvent projects one sofa.worker.events payload onto the journal. The registry only
+// publishes after its turn commits, so an unknown kind or a missing process id is a no-op: the
+// journal is an observability sidecar and must never fail the PubSub delivery that carried it.
+func (i *EventIngestor) ObserveWorkerEvent(ctx context.Context, ev registry.WorkerLifecycleEvent) error {
+	name, prefix, ok := workerEventProjection(ev.Kind)
+	processID := strings.TrimSpace(ev.ProcessID)
+	if !ok || processID == "" {
+		return nil
+	}
+	i.mu.Lock()
+	defer i.mu.Unlock()
+
+	// The registry id is the dedup key of a redelivery. Rebuilding it from (kind, process, seq)
+	// keeps the journal contract intact for a producer that omitted it.
+	eventID := strings.TrimSpace(ev.EventID)
+	if eventID == "" {
+		eventID = fmt.Sprintf("%s_%s_%d", prefix, processID, ev.Seq)
+	}
+	ts := ev.Timestamp
+	if ts.IsZero() {
+		ts = i.now().UTC()
+	}
+	data := map[string]any{
+		"process_id":      processID,
+		"hostname":        ev.Hostname,
+		"active_slots":    ev.ActiveSlots,
+		"max_concurrency": ev.MaxConcurrency,
+		"taints":          nonNilStrings(ev.Taints),
+		"tainted":         ev.Tainted,
+	}
+	entry := mcpjournal.AppendEntry{
+		EventID:   eventID,
+		Name:      name,
+		Timestamp: ts.UTC(),
+	}
+	switch name {
+	case EventWorkerTaskStarted:
+		data["lease_id"] = ev.LeaseID
+		data["lease_key"] = ev.LeaseKey
+		data["task_kind"] = ev.TaskKind
+		data["run_id"] = ev.RunID
+		data["node_addr"] = ev.NodeAddr
+		// task_started is the only kind carrying a run scope, so it is the only one the
+		// ?run_id= WebSocket filter and the run_id argument filter may match.
+		entry.RunID = ev.RunID
+		entry.NodeAddr = ev.NodeAddr
+	case EventWorkerDrained:
+		data["reason"] = ev.Reason
+	case EventWorkerTaintsCleared:
+		data["previous_taints"] = nonNilStrings(ev.PreviousTaints)
+		data["taints"] = []string{}
+		data["tainted"] = false
+	case EventWorkerLivenessChanged:
+		data["prev_status"] = ev.PrevStatus
+		data["status"] = ev.Status
+		data["reason"] = ev.Reason
+		data["purged_leases"] = ev.PurgedLeases
+	}
+	entry.Data = mustJSON(data)
+	return i.appendLocked(ctx, []mcpjournal.AppendEntry{entry})
+}
+
 // ObserveCapacity compares one worker snapshot and emits cooldown-suppressed capacity alerts.
 func (i *EventIngestor) ObserveCapacity(ctx context.Context, snapshot CapacitySnapshot) error {
 	i.mu.Lock()
@@ -820,8 +908,12 @@ func (i *EventIngestor) ObserveCapacity(ctx context.Context, snapshot CapacitySn
 	freeSlots := 0
 	for _, proc := range snapshot.Processes {
 		if isHealthyProcess(proc.Status) {
-			if slots := proc.MaxConcurrency - proc.ActiveSlots; slots > 0 {
-				freeSlots += slots
+			// A tainted worker is alive but unschedulable for untolerated work, so counting its
+			// free slots would mask a blocked claim queue behind maintenance machines.
+			if len(proc.Taints) == 0 {
+				if slots := proc.MaxConcurrency - proc.ActiveSlots; slots > 0 {
+					freeSlots += slots
+				}
 			}
 			continue
 		}
@@ -912,6 +1004,7 @@ func capacityFromRegistry(resp *registry.ListProcessesResp) CapacitySnapshot {
 			Status:         string(proc.Status),
 			ActiveSlots:    proc.ActiveSlots,
 			MaxConcurrency: proc.MaxConcurrency,
+			Taints:         nonNilStrings(proc.Taints),
 		}
 		if proc.Attributes != nil {
 			obs.Hostname = proc.Attributes["hostname"]
@@ -1266,6 +1359,18 @@ func matchesEventFilter(entry mcpjournal.Entry, name string, args map[string]any
 			return false
 		}
 	}
+	if value, ok := stringArg(args, "process_id"); ok && value != "" {
+		if asString(data["process_id"]) != value {
+			return false
+		}
+	}
+	// tainted_only only constrains when it is literally true: false or absent means "no filter",
+	// which keeps taints_cleared (tainted == false) reachable for a wait-idle subscription.
+	if taintedOnly, ok := boolArg(args, "tainted_only"); ok && taintedOnly {
+		if !asBool(data["tainted"]) {
+			return false
+		}
+	}
 	switch entry.Name {
 	case EventRunStateChanged, EventNodeStateChanged:
 		if states := listArg(args, "target_states"); len(states) > 0 && !containsString(states, asString(data["status"])) {
@@ -1284,6 +1389,18 @@ func matchesEventFilter(entry mcpjournal.Entry, name string, args map[string]any
 		}
 	case EventClusterCapacity:
 		if kinds := listArg(args, "alert_kinds"); len(kinds) > 0 && !containsString(kinds, asString(data["alert_kind"])) {
+			return false
+		}
+	case EventWorkerTaskStarted:
+		if kinds := listArg(args, "task_kinds"); len(kinds) > 0 && !containsString(kinds, asString(data["task_kind"])) {
+			return false
+		}
+	case EventWorkerDrained:
+		if reasons := listArg(args, "reasons"); len(reasons) > 0 && !containsString(reasons, asString(data["reason"])) {
+			return false
+		}
+	case EventWorkerLivenessChanged:
+		if statuses := listArg(args, "target_statuses"); len(statuses) > 0 && !containsString(statuses, asString(data["status"])) {
 			return false
 		}
 	}
@@ -1321,6 +1438,15 @@ func stringArg(args map[string]any, key string) (string, bool) {
 	return value, ok
 }
 
+func boolArg(args map[string]any, key string) (bool, bool) {
+	raw, ok := args[key]
+	if !ok {
+		return false, false
+	}
+	value, ok := raw.(bool)
+	return value, ok
+}
+
 func listArg(args map[string]any, key string) []string {
 	raw, ok := args[key]
 	if !ok {
@@ -1354,6 +1480,11 @@ func containsString(values []string, target string) bool {
 func asString(value any) string {
 	text, _ := value.(string)
 	return text
+}
+
+func asBool(value any) bool {
+	flag, _ := value.(bool)
+	return flag
 }
 
 func asUint64(value any) uint64 {

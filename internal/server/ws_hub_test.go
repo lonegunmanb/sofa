@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -12,10 +13,14 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/dapr/go-sdk/service/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
+	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
+	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 )
 
@@ -209,4 +214,195 @@ func TestWebSocketTopicsQueryFilter(t *testing.T) {
 		require.FailNow(t, "filtered delta leaked to the client", ev.Topic+" "+ev.Type)
 	default:
 	}
+}
+
+// wsTestTimeout reports that no frame arrived inside the test's expect window.
+var wsTestTimeout = errors.New("ws test: timed out waiting for a frame")
+
+// dialWorkerWSTestClient dials /ws with the bearer subprotocol handshake and the given query.
+func dialWorkerWSTestClient(t *testing.T, baseURL, token, query string) *websocket.Conn {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	headers := http.Header{
+		"Sec-WebSocket-Protocol": []string{
+			WebSocketSubprotocol + ", " + WebSocketBearerPrefix + base64.RawURLEncoding.EncodeToString([]byte(token)),
+		},
+	}
+	conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(baseURL, "http")+"/ws"+query, &websocket.DialOptions{
+		HTTPHeader:   headers,
+		Subprotocols: []string{WebSocketSubprotocol},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close(websocket.StatusNormalClosure, "") })
+	return conn
+}
+
+// wsFrameReader consumes one connection in the background so a negative assertion never cancels a
+// read context, which would tear the connection down.
+type wsFrameReader struct {
+	frames chan WSEvent
+	errs   chan error
+}
+
+func startWSFrameReader(t *testing.T, conn *websocket.Conn) *wsFrameReader {
+	t.Helper()
+	reader := &wsFrameReader{frames: make(chan WSEvent, 16), errs: make(chan error, 1)}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	t.Cleanup(cancel)
+	go func() {
+		for {
+			_, data, err := conn.Read(ctx)
+			if err != nil {
+				reader.errs <- err
+				return
+			}
+			var ev WSEvent
+			if unmarshalErr := json.Unmarshal(data, &ev); unmarshalErr != nil {
+				reader.errs <- unmarshalErr
+				return
+			}
+			reader.frames <- ev
+		}
+	}()
+	return reader
+}
+
+func (r *wsFrameReader) next(timeout time.Duration) (WSEvent, error) {
+	select {
+	case ev := <-r.frames:
+		return ev, nil
+	case err := <-r.errs:
+		return WSEvent{}, err
+	case <-time.After(timeout):
+		return WSEvent{}, wsTestTimeout
+	}
+}
+
+// dialWorkerWS dials, starts the background reader and then pings. The successful pong proves the
+// server registered the hub subscriber, so the publish below cannot race the subscription.
+func dialWorkerWS(t *testing.T, baseURL, token, query string) *wsFrameReader {
+	t.Helper()
+	conn := dialWorkerWSTestClient(t, baseURL, token, query)
+	reader := startWSFrameReader(t, conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	require.NoError(t, conn.Ping(ctx), "the WebSocket must be subscribed before publishing")
+	return reader
+}
+
+// TestWorkerLifecycleEventsFanOutToWebSocketSubscribers pins the slice 149 fan-out contract: worker
+// lifecycle frames are topic- and run-scoped like every other control-plane event.
+func TestWorkerLifecycleEventsFanOutToWebSocketSubscribers(t *testing.T) {
+	const token = "worker-lifecycle-token"
+	srv := &Server{cfg: Config{APIToken: token}, hub: NewWSHub(defaultWSClientBuffer)}
+	defer srv.hub.Close()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", srv.handleWebSocket)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	global := dialWorkerWS(t, ts.URL, token, "?topics=sofa.worker.events")
+	other := dialWorkerWS(t, ts.URL, token, "?topics=sofa-events")
+	scoped := dialWorkerWS(t, ts.URL, token, "?topics=sofa.worker.events&run_id=run-1")
+
+	drained := []byte(`{"event_id":"evt_wdrain_w1_3","seq":3,"kind":"drained","process_id":"w1",` +
+		`"hostname":"w1-host","timestamp":"2026-07-28T10:00:00Z","active_slots":0,"max_concurrency":16,` +
+		`"taints":["maint"],"tainted":true,"reason":"tainted_while_idle"}`)
+	require.NoError(t, srv.HandlePubSubEvent(context.Background(), registry.DefaultWorkerEventsTopic, drained))
+
+	ev, err := global.next(10 * time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, registry.DefaultWorkerEventsTopic, ev.Topic)
+	assert.Equal(t, registry.WorkerEventDrained, ev.Type)
+	assert.Empty(t, ev.RunID, "a drained frame is cluster scoped")
+	assert.Contains(t, string(ev.Payload), "evt_wdrain_w1_3")
+	assert.Equal(t, "2026-07-28T10:00:00Z", ev.Timestamp.UTC().Format(time.RFC3339))
+
+	_, err = other.next(300 * time.Millisecond)
+	assert.ErrorIs(t, err, wsTestTimeout, "a sofa-events subscriber must not receive worker frames")
+	_, err = scoped.next(300 * time.Millisecond)
+	assert.ErrorIs(t, err, wsTestTimeout, "a run-scoped connection must not receive a cluster-level drained frame")
+
+	started := []byte(`{"event_id":"evt_wtask_w1_4","seq":4,"kind":"task_started","process_id":"w1",` +
+		`"run_id":"run-1","node_addr":"node-a","timestamp":"2026-07-28T10:00:01Z","active_slots":1,` +
+		`"max_concurrency":16,"taints":[],"tainted":false,"task_kind":"worker"}`)
+	require.NoError(t, srv.HandlePubSubEvent(context.Background(), registry.DefaultWorkerEventsTopic, started))
+
+	// The run-scoped connection only ever sees the run-scoped kind.
+	ev, err = scoped.next(10 * time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, registry.WorkerEventTaskStarted, ev.Type)
+	assert.Equal(t, "run-1", ev.RunID)
+	assert.Equal(t, "node-a", ev.NodeAddr)
+
+	ev, err = global.next(10 * time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, registry.WorkerEventTaskStarted, ev.Type)
+}
+
+// TestWorkerLifecycleFramesAreNeverDroppable pins the blueprint prohibition: the four lifecycle kinds
+// are low-frequency control-plane state transitions, so back-pressure must never silently discard
+// them the way it discards daemon streaming deltas.
+func TestWorkerLifecycleFramesAreNeverDroppable(t *testing.T) {
+	t.Parallel()
+	for _, kind := range []string{
+		registry.WorkerEventTaskStarted,
+		registry.WorkerEventDrained,
+		registry.WorkerEventTaintsCleared,
+		registry.WorkerEventLivenessChanged,
+	} {
+		assert.False(t, isDroppableStreamingFrame(WSEvent{Topic: registry.DefaultWorkerEventsTopic, Type: kind}), kind)
+	}
+}
+
+// TestPubSubSubscriptionsBridgeWorkerLifecycleTopic pins the Dapr subscription that turns
+// sofa.worker.events into both a WebSocket fan-out and a SEP-3415 journaled event.
+func TestPubSubSubscriptionsBridgeWorkerLifecycleTopic(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 7, 28, 10, 0, 0, 0, time.UTC)
+	journal := mcpjournal.NewMemoryJournal()
+	journal.SetClock(func() time.Time { return now })
+	ingestor := mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{
+		Journal: journal,
+		Now:     func() time.Time { return now },
+	})
+	srv := &Server{cfg: Config{}, hub: NewWSHub(defaultWSClientBuffer), mcpEvents: ingestor}
+	defer srv.hub.Close()
+
+	var worker *pubSubSubscription
+	for _, sub := range srv.pubSubSubscriptions() {
+		candidate := sub
+		if candidate.topic == registry.DefaultWorkerEventsTopic {
+			worker = &candidate
+		}
+	}
+	require.NotNil(t, worker, "the server must subscribe sofa.worker.events")
+	assert.Equal(t, "/pubsub/sofa-worker-events", worker.route)
+
+	_, frames, subscribed := srv.hub.subscribe("", map[string]struct{}{registry.DefaultWorkerEventsTopic: {}}, nil)
+	require.True(t, subscribed)
+
+	raw := []byte(`{"event_id":"evt_wtclear_w1_9","seq":9,"kind":"taints_cleared","process_id":"w1",` +
+		`"hostname":"w1-host","timestamp":"2026-07-28T10:00:00Z","active_slots":0,"max_concurrency":16,` +
+		`"taints":[],"tainted":false,"previous_taints":["maint"]}`)
+	retry, err := worker.handle(ctx, &common.TopicEvent{RawData: raw})
+	require.NoError(t, err)
+	assert.False(t, retry)
+
+	select {
+	case msg := <-frames:
+		var frame WSEvent
+		require.NoError(t, json.Unmarshal(msg, &frame))
+		assert.Equal(t, registry.DefaultWorkerEventsTopic, frame.Topic)
+		assert.Equal(t, registry.WorkerEventTaintsCleared, frame.Type)
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the worker subscription must fan the frame out to /api/v1/ws")
+	}
+
+	res := pollWorkerEvents(t, ingestor, mcpserver.EventWorkerTaintsCleared)
+	require.Len(t, res.Events, 1, "the same frame must be journaled for poll/stream/webhook subscribers")
+	assert.Equal(t, "evt_wtclear_w1_9", res.Events[0].EventID)
 }

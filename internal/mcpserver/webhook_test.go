@@ -24,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
+	"github.com/lonegunmanb/sofa/internal/actor/registry"
 )
 
 // webhookTestSecret is a valid Standard Webhooks secret (32 raw bytes, `whsec_` prefixed, standard
@@ -1615,4 +1616,79 @@ func TestSEP3415Webhook_RepeatedShutdownWaitsOnTheSameDrain(t *testing.T) {
 	thirdCtx, cancelThird := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancelThird()
 	require.NoError(t, disp.Shutdown(thirdCtx), "once the goroutines are gone the drain reports success")
+}
+
+// TestSEP3415Webhook_WorkerDrainedSubscriptionReceivesSignedCallback proves the drained lifecycle
+// event reaches a webhook subscriber through the existing 250ms poll loop, is filtered by the new
+// tainted_only argument, and is signed with the deterministic event id.
+func TestSEP3415Webhook_WorkerDrainedSubscriptionReceivesSignedCallback(t *testing.T) {
+	ctx := context.Background()
+	journal := mcpjournal.NewMemoryJournal()
+	ing := NewEventIngestor(EventIngestorOptions{Journal: journal})
+	secret := webhookTestSecret(t, 29)
+
+	disp := NewMCPWebhookDispatcher(MCPWebhookDispatcherOptions{
+		Ingestor:       ing,
+		DevMode:        true,
+		PollInterval:   10 * time.Millisecond,
+		RetryBase:      10 * time.Millisecond,
+		RequestTimeout: 5 * time.Second,
+	})
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = disp.Shutdown(shutCtx)
+	})
+
+	endpoint := newWebhookEndpoint(t, func(webhookCaptured) int { return http.StatusOK })
+	_, err := disp.Subscribe(ctx, WebhookSubscribeRequest{
+		Principal: DevPrincipal,
+		Name:      EventWorkerDrained,
+		Arguments: map[string]any{"process_id": "w1", "tainted_only": true},
+		URL:       endpoint.URL(),
+		Secret:    secret,
+		TTLMs:     int64Ptr(60_000),
+	})
+	require.NoError(t, err, "sofa.worker.drained must be a subscribable event name")
+
+	ts := time.Now().UTC()
+	require.NoError(t, ing.ObserveWorkerEvent(ctx, registry.WorkerLifecycleEvent{
+		EventID:        "evt_wdrain_w1_1",
+		Seq:            1,
+		Kind:           registry.WorkerEventDrained,
+		ProcessID:      "w1",
+		Hostname:       "w1-host",
+		Timestamp:      ts,
+		MaxConcurrency: 16,
+		Taints:         []string{"maint"},
+		Tainted:        true,
+		Reason:         registry.WorkerDrainReasonTaintedWhileIdle,
+	}))
+	// An untainted natural drain matches the process filter but not tainted_only.
+	require.NoError(t, ing.ObserveWorkerEvent(ctx, registry.WorkerLifecycleEvent{
+		EventID:        "evt_wdrain_w1_2",
+		Seq:            2,
+		Kind:           registry.WorkerEventDrained,
+		ProcessID:      "w1",
+		Hostname:       "w1-host",
+		Timestamp:      ts,
+		MaxConcurrency: 16,
+		Taints:         []string{},
+		Reason:         registry.WorkerDrainReasonTasksCompleted,
+	}))
+
+	require.Eventually(t, func() bool {
+		return len(endpoint.records()) >= 1
+	}, 5*time.Second, 10*time.Millisecond)
+
+	records := endpoint.records()
+	require.Len(t, records, 1, "only the tainted drain may be delivered")
+	record := records[0]
+	assert.Equal(t, EventWorkerDrained, record.Payload.Name)
+	assert.Equal(t, "evt_wdrain_w1_1", record.Payload.EventID)
+	assert.NotEmpty(t, record.MsgID, "the callback must carry a webhook-id")
+	assert.Equal(t, registry.WorkerDrainReasonTaintedWhileIdle, fmt.Sprint(record.Payload.Data["reason"]))
+	assert.Equal(t, "w1", fmt.Sprint(record.Payload.Data["process_id"]))
+	assert.True(t, verifyStandardWebhook(t, secret, record.MsgID, record.Timestamp, record.Body, record.Signature),
+		"the callback must be signed with the Standard Webhooks v1 scheme")
 }

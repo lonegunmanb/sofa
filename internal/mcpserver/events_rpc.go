@@ -50,7 +50,8 @@ type eventDescriptor struct {
 	Delivery    []string       `json:"delivery"`
 }
 
-// eventsCatalog is the frozen 6+1 catalogue from the Stage 8 design.
+// eventsCatalog is the SEP-3415 catalogue: the Stage 8 control-plane names, the cluster capacity
+// alert, the four Stage 9 Track E worker lifecycle events, and the aggregate stream last.
 func eventsCatalog() []eventDescriptor {
 	push := []string{"poll", "push", "webhook"}
 	filter := func(properties map[string]any) map[string]any {
@@ -62,6 +63,7 @@ func eventsCatalog() []eventDescriptor {
 	}
 	str := map[string]any{"type": "string"}
 	strList := map[string]any{"type": "array", "items": map[string]any{"type": "string"}}
+	boolean := map[string]any{"type": "boolean"}
 	return []eventDescriptor{
 		{
 			Name:        EventRunStateChanged,
@@ -133,6 +135,44 @@ func eventsCatalog() []eventDescriptor {
 			}),
 		},
 		{
+			Name:        EventWorkerTaskStarted,
+			Description: "A worker allocated a slot for a new task.",
+			Delivery:    push,
+			InputSchema: filter(map[string]any{
+				"process_id":   str,
+				"run_id":       str,
+				"task_kinds":   strList,
+				"tainted_only": boolean,
+			}),
+		},
+		{
+			Name:        EventWorkerDrained,
+			Description: "A worker drained its last task or was tainted while idle.",
+			Delivery:    push,
+			InputSchema: filter(map[string]any{
+				"process_id":   str,
+				"reasons":      strList,
+				"tainted_only": boolean,
+			}),
+		},
+		{
+			Name:        EventWorkerTaintsCleared,
+			Description: "Every taint was removed from a live worker.",
+			Delivery:    push,
+			InputSchema: filter(map[string]any{
+				"process_id": str,
+			}),
+		},
+		{
+			Name:        EventWorkerLivenessChanged,
+			Description: "A worker transitioned between HEALTHY, SUSPECT and DEAD.",
+			Delivery:    push,
+			InputSchema: filter(map[string]any{
+				"process_id":      str,
+				"target_statuses": strList,
+			}),
+		},
+		{
 			Name:        EventControlAggregate,
 			Description: "Every control-plane event on one shared cursor.",
 			Delivery:    push,
@@ -142,6 +182,8 @@ func eventsCatalog() []eventDescriptor {
 				"run_id":        str,
 				"node_addr":     str,
 				"target_states": strList,
+				"process_id":    str,
+				"tainted_only":  boolean,
 			}),
 		},
 	}

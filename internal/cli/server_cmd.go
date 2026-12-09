@@ -948,6 +948,9 @@ func registerControlPlaneActors(
 			SchedulerAlg:    wontonsched.ScoringStrategy(schedulerAlg),
 			RelayPublisher:  wiring.relayPublisher,
 			ProbeDispatcher: wiring.probeDispatcher,
+			// Without a publisher the actor keeps every worker lifecycle event local: the drain and
+			// taint bookkeeping stays durable but nothing reaches /api/v1/ws or SEP-3415.
+			EventPublisher: &daprWorkerEventPublisher{provider: cpClientProvider},
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
@@ -1122,6 +1125,24 @@ var _ daemon.LeaseLister = (*daprControlPlaneAdapter)(nil)
 func (a *daprControlPlaneAdapter) PublishEvent(ctx context.Context, pubsubName, topicName string, data any) error {
 	return a.provider().PublishEvent(ctx, pubsubName, topicName, data)
 }
+
+// daprWorkerEventPublisher bridges the generated ProcessRegistryActor's post-commit worker lifecycle
+// events onto the control-plane PubSub bus. It mirrors run.NewDaprEventPublisher so a single-node
+// --dev host and a distributed daprd deployment publish through the same component.
+type daprWorkerEventPublisher struct {
+	provider func() daprclient.Client
+}
+
+func (p *daprWorkerEventPublisher) PublishWorkerEvent(ctx context.Context, pubSubName, topic string, event registry.WorkerLifecycleEvent) error {
+	c, err := resolveDaprClient(p.provider, "publish worker lifecycle event to "+topic)
+	if err != nil {
+		return err
+	}
+	return c.PublishEvent(ctx, pubSubName, topic, event)
+}
+
+// The generated actor only ever holds the interface, so a signature drift must fail the build.
+var _ registry.WorkerEventPublisher = (*daprWorkerEventPublisher)(nil)
 
 func (a *daprControlPlaneAdapter) ReportNodeOutcome(ctx context.Context, report daemon.NodeOutcomeReport) error {
 	stub, err := node.NewClientStubForNode(report.RunID, report.NodeAddr, a.provider())
