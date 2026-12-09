@@ -259,14 +259,14 @@ const workersRuntimeCLIFixture = `{
       "app_id": "sofa-worker",
       "status": "HEALTHY",
       "allow_host_sandbox": false,
-      "supported_runtimes": ["gvisor", "katacontainer", "nerdctl"],
+      "supported_runtimes": ["docker", "katacontainer", "nerdctl"],
       "nested_virt": true,
       "attributes": {
         "os": "linux",
         "arch": "amd64",
         "hostname": "iso-1-host",
         "ip": "10.0.0.31",
-        "runtime": "gvisor,katacontainer,nerdctl",
+        "runtime": "docker,katacontainer,nerdctl",
         "cpu.nested_virt": "true"
       },
       "resources": {
@@ -327,7 +327,7 @@ func TestWorkersListRuntimesAndNestedVirt(t *testing.T) {
 	isoFields := strings.Fields(compactFields(lines[1]))
 	require.GreaterOrEqual(t, len(isoFields), 6)
 	assert.Equal(t, "iso-1", isoFields[0])
-	assert.Equal(t, "gvisor,katacontainer,nerdctl", isoFields[4])
+	assert.Equal(t, "docker,katacontainer,nerdctl", isoFields[4])
 	assert.Equal(t, "yes", isoFields[5])
 
 	cpuFields := strings.Fields(compactFields(lines[2]))
@@ -373,7 +373,7 @@ func TestWorkersListJSONPassesThroughRuntimeFields(t *testing.T) {
 	require.True(t, ok)
 	runtimes, ok := first["supported_runtimes"].([]any)
 	require.True(t, ok, "supported_runtimes must be a JSON array")
-	assert.Equal(t, []any{"gvisor", "katacontainer", "nerdctl"}, runtimes)
+	assert.Equal(t, []any{"docker", "katacontainer", "nerdctl"}, runtimes)
 	assert.Equal(t, true, first["nested_virt"])
 
 	second, ok := workers[1].(map[string]any)

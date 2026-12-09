@@ -75,7 +75,7 @@ func HasContainerRuntime(attributes map[string]string) bool {
 	// reports "docker,podman".
 	for _, candidate := range strings.Split(attributes["runtime"], ",") {
 		switch strings.ToLower(strings.TrimSpace(candidate)) {
-		case "docker", "gvisor", "katacontainer", "nerdctl", "podman":
+		case "docker", "katacontainer", "nerdctl", "podman":
 			return true
 		}
 	}

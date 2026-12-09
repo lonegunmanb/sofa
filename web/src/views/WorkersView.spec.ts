@@ -385,13 +385,13 @@ describe('WorkersView.vue — runtime capabilities and nested virtualization', (
     vi.restoreAllMocks()
   })
 
-  it('renders supported_runtimes (including katacontainer & gvisor) and nested virtualization badge', async () => {
+  it('renders supported_runtimes (including katacontainer) and nested virtualization badge', async () => {
     const { wrapper } = await mountView(
       fleetFixture([
         capabilityWorker({
           process_id: 'kata-1',
           allow_host_sandbox: false,
-          supported_runtimes: ['gvisor', 'katacontainer', 'nerdctl'],
+          supported_runtimes: ['katacontainer', 'nerdctl', 'podman'],
           nested_virt: true
         }),
         capabilityWorker({
@@ -423,7 +423,7 @@ describe('WorkersView.vue — runtime capabilities and nested virtualization', (
       ])
     )
 
-    expect(runtimePillText(wrapper, 'kata-1')).toEqual(['gvisor', 'katacontainer', 'nerdctl'])
+    expect(runtimePillText(wrapper, 'kata-1')).toEqual(['katacontainer', 'nerdctl', 'podman'])
     // `host` is folded into the trailing `host-sandbox` pill, never duplicated.
     expect(runtimePillText(wrapper, 'cpu-1')).toEqual(['docker', 'podman', 'host-sandbox'])
 
@@ -447,7 +447,7 @@ describe('WorkersView.vue — runtime capabilities and nested virtualization', (
       fleetFixture([
         capabilityWorker({
           process_id: 'kata-1',
-          supported_runtimes: ['gvisor', 'katacontainer', 'nerdctl'],
+          supported_runtimes: ['katacontainer', 'nerdctl', 'podman'],
           nested_virt: true
         }),
         capabilityWorker({
@@ -474,7 +474,7 @@ describe('WorkersView.vue — runtime capabilities and nested virtualization', (
       .findAll('option')
       .map((option) => option.text())
     expect(runtimeOptions).toContain('katacontainer')
-    expect(runtimeOptions).toContain('gvisor')
+    expect(runtimeOptions).not.toContain('gvisor')
 
     await wrapper.get('[data-testid="runtime-filter"]').setValue('katacontainer')
     expect(workerCardExists(wrapper, 'kata-1')).toBe(true)
@@ -485,7 +485,7 @@ describe('WorkersView.vue — runtime capabilities and nested virtualization', (
     expect(workerCardExists(wrapper, 'kata-1')).toBe(true)
     expect(workerCardExists(wrapper, 'cpu-1')).toBe(false)
 
-    await wrapper.get('[data-testid="keyword-filter"]').setValue('gvisor')
+    await wrapper.get('[data-testid="keyword-filter"]').setValue('katacontainer')
     expect(workerCardExists(wrapper, 'kata-1')).toBe(true)
     expect(workerCardExists(wrapper, 'cpu-1')).toBe(false)
   })

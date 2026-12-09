@@ -63,11 +63,11 @@ func SchedulerDemandFor(cfg SandboxConfig) SchedulerDemand {
 // implicitSystemConstraints injects the runtime placement predicate a container sandbox cannot
 // express in HCL. podman is intentionally absent: it stays the default of legacy stub tests whose
 // node attribute tables carry no "runtime" entry at all. cpu.nested_virt is NEVER injected, because
-// the two parallel L1 Kata MicroVMs and the gVisor Sentries run directly on the hypervisor.
+// the two parallel L1 Kata MicroVMs run directly on the hypervisor.
 func implicitSystemConstraints(cfg SandboxConfig) []wontonsched.Constraint {
 	rt := strings.TrimSpace(cfg.Runtime)
 	switch rt {
-	case DockerRuntime, NerdctlRuntime, KataRuntime, GVisorRuntime:
+	case DockerRuntime, NerdctlRuntime, KataRuntime:
 		return []wontonsched.Constraint{{
 			LTarget: AttrRuntime,
 			Operand: "set_contains",

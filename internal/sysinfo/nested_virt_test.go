@@ -108,7 +108,6 @@ func TestProbeLinuxVirtMatrix(t *testing.T) {
 		wantHasKVM bool
 		wantNested bool
 		wantKata   bool
-		wantGVisor bool
 	}{
 		{
 			name:       "intel nested enabled",
@@ -193,14 +192,6 @@ func TestProbeLinuxVirtMatrix(t *testing.T) {
 			wantKata:   false,
 		},
 		{
-			name:       "gvisor on path",
-			arch:       "amd64",
-			files:      map[string]fs.FileMode{"/dev/kvm": kvmDevice},
-			bins:       map[string]bool{"containerd-shim-runsc-v1": true},
-			wantHasKVM: true,
-			wantGVisor: true,
-		},
-		{
 			name:       "missing dev kvm fails closed",
 			arch:       "amd64",
 			files:      map[string]fs.FileMode{},
@@ -236,9 +227,6 @@ func TestProbeLinuxVirtMatrix(t *testing.T) {
 			if got.HasKataShim != tc.wantKata {
 				t.Fatalf("HasKataShim = %v, want %v", got.HasKataShim, tc.wantKata)
 			}
-			if got.HasGVisorShim != tc.wantGVisor {
-				t.Fatalf("HasGVisorShim = %v, want %v", got.HasGVisorShim, tc.wantGVisor)
-			}
 		})
 	}
 }
@@ -246,14 +234,14 @@ func TestProbeLinuxVirtMatrix(t *testing.T) {
 func TestParseRdctlVMProbeOutput(t *testing.T) {
 	t.Parallel()
 
-	got := parseRdctlVMProbeOutput("kvm=1\nnested=1\nkata=1\ngvisor=1\n")
-	if !got.Available || !got.HasKVM || !got.NestedVirt || !got.HasKataShim || !got.HasGVisorShim {
+	got := parseRdctlVMProbeOutput("kvm=1\nnested=1\nkata=1\n")
+	if !got.Available || !got.HasKVM || !got.NestedVirt || !got.HasKataShim {
 		t.Fatalf("full rdctl output = %+v, want every capability true", got)
 	}
 
 	for _, raw := range []string{"", "\n\n", "garbage", "kvm=maybe\nnested=\n"} {
 		if degraded := parseRdctlVMProbeOutput(raw); degraded.HasKVM || degraded.NestedVirt ||
-			degraded.HasKataShim || degraded.HasGVisorShim {
+			degraded.HasKataShim {
 			t.Fatalf("parseRdctlVMProbeOutput(%q) = %+v, want all false", raw, degraded)
 		}
 	}
@@ -277,15 +265,14 @@ func (f *virtReaderFake) ProbeContainerVM(context.Context) (ContainerVMProbe, er
 	return f.probe, f.err
 }
 
-func TestProbeEmitsNestedVirtAndDiscoversKataGVisor(t *testing.T) {
+func TestProbeEmitsNestedVirtAndDiscoversKata(t *testing.T) {
 	t.Parallel()
 
 	full := ContainerVMProbe{
-		Available:     true,
-		HasKVM:        true,
-		NestedVirt:    true,
-		HasKataShim:   true,
-		HasGVisorShim: true,
+		Available:   true,
+		HasKVM:      true,
+		NestedVirt:  true,
+		HasKataShim: true,
 	}
 	base := fakeReader{numCPU: 4, hostname: "virt-node", totalMem: 1 << 30, cpuModel: "Fake CPU"}
 
@@ -297,7 +284,7 @@ func TestProbeEmitsNestedVirtAndDiscoversKataGVisor(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Probe: %v", err)
 		}
-		if got, want := info.Attributes["runtime"], "gvisor,katacontainer,nerdctl"; got != want {
+		if got, want := info.Attributes["runtime"], "katacontainer,nerdctl"; got != want {
 			t.Fatalf("runtime = %q, want %q", got, want)
 		}
 		if got := info.Attributes["cpu.nested_virt"]; got != "true" {

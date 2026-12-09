@@ -406,7 +406,7 @@ func sidecarProbeArgs(sidecarName, runtimeName string) []string {
 }
 
 // ---------------------------------------------------------------------------
-// Slice 140 — isolated-kernel (Kata dual-MicroVM / gVisor DinG) engine sidecar
+// Slice 140 — isolated-kernel (Kata dual-MicroVM) engine sidecar
 // ---------------------------------------------------------------------------
 
 // nestingNetworkName returns the dedicated CNI bridge shared by the primary MicroVM/Sentry and its
@@ -418,16 +418,16 @@ func nestingNetworkName(mainContainerName string) string {
 
 // buildIsolatedSidecarScript renders the entrypoint of the isolated-kernel engine sidecar.
 //
-// Hard, hardware-verified constraints (Kata 4.4.0 / gVisor runsc):
+// Hard, hardware-verified constraints (Kata 4.4.0):
 //   - the sidecar never runs --privileged (a privileged Kata MicroVM crashes the shim in VFIO
 //     get_host_path), so the guest kernel is initialised by hand instead;
-//   - /var/lib/docker is never backed by a virtiofs (Kata) or gofer (gVisor) mount because overlay2
-//     rejects it with EINVAL. Kata therefore loop-mounts a sparse ext4 image from the backing
-//     volume and prefers a tmpfs fallback; gVisor always keeps a volatile tmpfs.
+//   - /var/lib/docker is never backed by a virtiofs mount because overlay2 rejects it with EINVAL.
+//     Kata therefore loop-mounts a sparse ext4 image from the backing volume and prefers a tmpfs
+//     fallback.
 //
 // waitTicks is derived from startup_timeout so the mTLS readiness wait tracks configuration
 // instead of a hard-coded 15s.
-func buildIsolatedSidecarScript(isGVisor, hasBackingVol, hasMirror bool, waitTicks int) string {
+func buildIsolatedSidecarScript(hasBackingVol, hasMirror bool, waitTicks int) string {
 	if waitTicks < 300 {
 		waitTicks = 300
 	}
@@ -467,36 +467,27 @@ func buildIsolatedSidecarScript(isGVisor, hasBackingVol, hasMirror bool, waitTic
 		" --tlskey=" + ContainerNestingTLSServerDir + "/" + sidecarTLSServerKey
 
 	steps := make([]string, 0, 4)
-	if !isGVisor {
-		steps = append(steps, prepKataKernel)
-		if hasBackingVol {
-			steps = append(steps, prepStorage)
-		}
+	steps = append(steps, prepKataKernel)
+	if hasBackingVol {
+		steps = append(steps, prepStorage)
 	}
 	steps = append(steps, waitTLS)
-	if isGVisor {
-		// The Sentry provides a full network stack, so the datapath iptables rules are redundant
-		// and only slow startup down.
-		steps = append(steps, "exec dockerd --iptables=false --ip6tables=false"+tlsFlags+mirrorFlag)
-	} else {
-		// The official dind wrapper finalises securityfs/AppArmor/FD state; a kata guest keeps the
-		// full bridge networking of its own Linux kernel, so no --iptables=false here.
-		steps = append(steps,
-			"if command -v dind >/dev/null 2>&1; then exec dind dockerd"+tlsFlags+mirrorFlag+"; fi",
-			"exec dockerd"+tlsFlags+mirrorFlag)
-	}
+	// The official dind wrapper finalises securityfs/AppArmor/FD state; a kata guest keeps the
+	// full bridge networking of its own Linux kernel.
+	steps = append(steps,
+		"if command -v dind >/dev/null 2>&1; then exec dind dockerd"+tlsFlags+mirrorFlag+"; fi",
+		"exec dockerd"+tlsFlags+mirrorFlag)
 	return strings.Join(steps, " && ")
 }
 
-// BuildIsolatedSidecarRunArgs renders the engine sidecar of an isolated-kernel sandbox
-// (katacontainer and gvisor share this one orchestrator).
+// BuildIsolatedSidecarRunArgs renders the engine sidecar of an isolated-kernel sandbox.
 func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, networkName, tmpVol, tlsServerHostDir string) ([]string, error) {
 	if err := layout.Sandbox.Validate(); err != nil {
 		return nil, err
 	}
 	runtimeName := strings.ToLower(strings.TrimSpace(layout.Sandbox.Runtime))
 	if !sandboxspec.IsIsolatedKernelRuntime(runtimeName) {
-		return nil, fmt.Errorf("isolated container nesting sidecar requires runtime katacontainer or gvisor (got %q)", layout.Sandbox.Runtime)
+		return nil, fmt.Errorf("isolated container nesting sidecar requires runtime katacontainer (got %q)", layout.Sandbox.Runtime)
 	}
 	backend, err := ResolveContainerBackend(runtimeName, "")
 	if err != nil {
@@ -549,7 +540,6 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 
 	args := []string{"run", "-d"}
 	// --runtime must precede --name so the OCI runtime selector scopes the whole command.
-	args = append(args, backend.ExtraRunFlags...)
 	args = append(args,
 		"--runtime", backend.OCIRuntime,
 		"--name", name,
@@ -575,7 +565,7 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 	)
 
 	store := strings.TrimSpace(layout.NestingStorageVolume)
-	if runtimeName != sandboxspec.GVisorRuntime && store != "" {
+	if store != "" {
 		storeVol, err := validateNestingName(store, "nesting storage volume")
 		if err != nil {
 			return nil, err
@@ -592,8 +582,7 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 	}
 
 	script := buildIsolatedSidecarScript(
-		runtimeName == sandboxspec.GVisorRuntime,
-		runtimeName != sandboxspec.GVisorRuntime && store != "",
+		store != "",
 		mirror != "",
 		int(timeout/(50*time.Millisecond)),
 	)

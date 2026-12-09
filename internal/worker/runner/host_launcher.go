@@ -139,7 +139,7 @@ func (d *DispatchSessionLauncher) Launch(ctx context.Context, req SessionLaunchR
 // isContainerSandboxRuntime reports whether a sandbox runtime value selects a container engine.
 func isContainerSandboxRuntime(runtimeName string) bool {
 	switch runtimeName {
-	case "", "podman", "docker", "nerdctl", "katacontainer", "gvisor", "kirk":
+	case "", "podman", "docker", "nerdctl", "katacontainer", "kirk":
 		return true
 	default:
 		return false

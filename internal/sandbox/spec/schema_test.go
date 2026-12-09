@@ -446,7 +446,7 @@ func TestSandboxBlockContainerNestingRejections(t *testing.T) {
 
   container_nesting {}
 }`,
-			want: `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got "kirk")`,
+			want: `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, or katacontainer (got "kirk")`,
 		},
 		{
 			name: "outer host runtime",
@@ -455,7 +455,7 @@ func TestSandboxBlockContainerNestingRejections(t *testing.T) {
 
   container_nesting {}
 }`,
-			want: `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got "host")`,
+			want: `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, or katacontainer (got "host")`,
 		},
 		{
 			name: "inner nerdctl runtime",
@@ -707,12 +707,12 @@ func TestSandboxConfigValidateContainerNesting(t *testing.T) {
 				c.Network = "host"
 				c.Image = ""
 			},
-			want: `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got "host")`,
+			want: `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, or katacontainer (got "host")`,
 		},
 		{
 			name:   "outer kirk runtime",
 			mutate: func(c *SandboxConfig) { c.Runtime = "kirk" },
-			want:   `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got "kirk")`,
+			want:   `sandbox container_nesting is only supported with runtime podman, docker, nerdctl, or katacontainer (got "kirk")`,
 		},
 		{
 			name:   "inner nerdctl runtime",
@@ -1423,12 +1423,38 @@ func TestCloneSandboxConfigDeepCopiesScheduling(t *testing.T) {
 	require.Equal(t, "H100", original.Resources.Devices[0].Affinities[0].Value)
 }
 
-// TestSandboxKataAndGVisorValidation pins blueprint 135: isolated-kernel runtimes
-// (katacontainer / gvisor) are first-class container sandboxes, but the Plan phase
+// TestSandboxRuntimeEnumRejectsGVisor pins Issue #44: `gvisor` was removed from the
+// supported runtime enum while every other documented runtime keeps decoding.
+func TestSandboxRuntimeEnumRejectsGVisor(t *testing.T) {
+	for _, runtimeName := range []string{"podman", "docker", "nerdctl", "katacontainer", "kirk"} {
+		block, err := decodeSandboxBlock(t, fmt.Sprintf(`sandbox "ok_env" {
+  runtime = %q
+  image   = "alpine:latest"
+}`, runtimeName))
+		require.NoError(t, err, runtimeName)
+		require.Equal(t, runtimeName, block.SandboxConfig().Runtime)
+	}
+
+	hostBlock, err := decodeSandboxBlock(t, `sandbox "host_env" {
+  runtime = "host"
+}`)
+	require.NoError(t, err)
+	require.Equal(t, "host", hostBlock.SandboxConfig().Runtime)
+
+	_, err = decodeSandboxBlock(t, `sandbox "gone_env" {
+  runtime = "gvisor"
+  image   = "alpine:latest"
+}`)
+	require.Error(t, err)
+	require.EqualError(t, err, "sandbox runtime must be podman, docker, nerdctl, katacontainer, kirk, or host")
+}
+
+// TestSandboxKataValidation pins blueprint 135: the isolated-kernel runtime
+// (katacontainer) is a first-class container sandbox, but the Plan phase
 // locks their network and nested-engine contract so Apply can never start a
 // sandbox that has no loopback path for harness plugins.
-func TestSandboxKataAndGVisorValidation(t *testing.T) {
-	isolatedRuntimes := []string{KataRuntime, GVisorRuntime}
+func TestSandboxKataValidation(t *testing.T) {
+	isolatedRuntimes := []string{KataRuntime}
 
 	t.Run("isolated kernel runtime decodes with default bridge network", func(t *testing.T) {
 		for _, runtimeName := range isolatedRuntimes {
