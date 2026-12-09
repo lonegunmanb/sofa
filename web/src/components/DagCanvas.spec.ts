@@ -1415,6 +1415,36 @@ describe('DagCanvas.vue — edge state classes, arrow markers and card density (
     expect(todo.classes()).toContain('card-status-PENDING')
     expect(todo.find('[data-testid="dag-node-summary"]').text()).toContain('worker.done')
   })
+
+  it('labels serialized_worker fan-out as 串行实例 and dynamic_worker as 并行实例 (issue #31)', () => {
+    const wrapper = mountCanvas({
+      nodes: [
+        node('serialized_worker.serial', {
+          kind: 'serialized_worker',
+          status: 'RUNNING',
+          dynamic_keys: ['alpha', 'beta', 'gamma']
+        }),
+        node('dynamic_worker.parallel', {
+          kind: 'dynamic_worker',
+          status: 'RUNNING',
+          dynamic_keys: ['one', 'two']
+        })
+      ]
+    })
+
+    const serialSummary = card(wrapper, 'serialized_worker.serial').find(
+      '[data-testid="dag-node-summary"]'
+    )
+    expect(serialSummary.text()).toContain('串行实例: 3')
+    expect(serialSummary.text()).not.toContain('并行实例')
+    expect(serialSummary.classes()).toContain('tone-muted')
+
+    const parallelSummary = card(wrapper, 'dynamic_worker.parallel').find(
+      '[data-testid="dag-node-summary"]'
+    )
+    expect(parallelSummary.text()).toContain('并行实例: 2')
+    expect(parallelSummary.text()).not.toContain('串行实例')
+  })
 })
 
 describe('DagCanvas module badges and expanded revisions (issue #17b)', () => {

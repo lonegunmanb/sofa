@@ -314,7 +314,8 @@ function summaryLineOf(item: DagLayoutNode): CardSummary {
     return { text: n.work_branch.replace(/^sofa\/work\/[^/]+\//, '⎇ '), tone: 'muted' }
   }
   if (n?.dynamic_keys?.length) {
-    return { text: `并行实例: ${n.dynamic_keys.length}`, tone: 'muted' }
+    const label = n.kind === 'serialized_worker' ? '串行实例' : '并行实例'
+    return { text: `${label}: ${n.dynamic_keys.length}`, tone: 'muted' }
   }
   if (item.deps.length > 0) return { text: `← ${item.deps.join(', ')}`, tone: 'muted' }
   return { text: item.modulePrefix || item.id, tone: 'muted' }
