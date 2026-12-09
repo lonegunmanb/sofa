@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
-import { listWorkers } from '../api/client'
+import { listWorkers, patchWorkerTaints, putWorkerTaints } from '../api/client'
 import type {
   DeviceView,
   LeaseView,
   PendingClaimView,
   PlacementRejectionsView,
+  WorkerTaintsResponse,
   WorkerView,
   WorkersResponse
 } from '../api/types'
@@ -22,7 +23,17 @@ const errorMessage = ref('')
 const loading = ref(true)
 const funnelCollapsed = ref(false)
 
+/** Taint filter state: '' | 'tainted' | 'untainted' | 'drained'. */
+const taintFilter = ref('')
+const addingTaintFor = ref('')
+const addTaintInput = ref('')
+const addTaintError = ref('')
+const taintActionInFlight = ref<Record<string, boolean>>({})
+const taintActionErrors = ref<Record<string, string>>({})
+
 const inFlight = ref(false)
+/** Raised when a write lands while a poll is running; consumed by that poll's `finally`. */
+let pendingReload = false
 const copiedIPWorkerId = ref('')
 let disposed = false
 let timer: number | undefined
@@ -64,6 +75,10 @@ async function load(): Promise<void> {
     inFlight.value = false
     if (!disposed) {
       loading.value = false
+    }
+    if (pendingReload && !disposed) {
+      pendingReload = false
+      void load()
     }
   }
 }
@@ -191,6 +206,148 @@ function metaPills(worker: WorkerView): { key: string; value: string }[] {
     .map((key) => ({ key: key.slice('meta.'.length), value: attrs[key] }))
 }
 
+const TAINT_TOKEN_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$/
+
+const TAINT_FILTER_OPTIONS = [
+  { value: '', label: 'All Taint States' },
+  { value: 'tainted', label: 'Tainted Only' },
+  { value: 'untainted', label: 'Untainted Only' },
+  { value: 'drained', label: 'Drained (Tainted & Idle)' }
+]
+
+/** Normalized ascending view of the server set; absent/duplicate/unsorted payloads stay safe. */
+function workerTaints(worker: WorkerView): string[] {
+  const raw = Array.isArray(worker.taints) ? worker.taints : []
+  return Array.from(new Set(raw.filter((token) => typeof token === 'string'))).sort()
+}
+
+function isDeadWorker(worker: WorkerView): boolean {
+  return worker.status === 'DEAD'
+}
+
+/** Live, tainted and already idle: safe to take offline. */
+function isDrainedWorker(worker: WorkerView): boolean {
+  return !isDeadWorker(worker) && worker.resources.active_slots === 0 && workerTaints(worker).length > 0
+}
+
+function isDrainingWorker(worker: WorkerView): boolean {
+  return !isDeadWorker(worker) && worker.resources.active_slots > 0 && workerTaints(worker).length > 0
+}
+
+function isTaintBusy(worker: WorkerView): boolean {
+  return taintActionInFlight.value[worker.process_id] === true
+}
+
+function taintActionError(worker: WorkerView): string {
+  return taintActionErrors.value[worker.process_id] ?? ''
+}
+
+function parseTaintTokens(raw: string): { tokens: string[]; error: string } {
+  const parts = raw.split(',')
+  if (parts.some((part) => part.trim() === '')) {
+    return { tokens: [], error: 'Taint names cannot contain empty segments.' }
+  }
+  const tokens = parts.map((part) => part.trim())
+  const invalid = tokens.find((token) => !TAINT_TOKEN_PATTERN.test(token))
+  if (invalid !== undefined) {
+    return {
+      tokens: [],
+      error: `Invalid taint name "${invalid}". Use letters, digits, ".", "_", ":", "/" or "-".`
+    }
+  }
+  return { tokens: Array.from(new Set(tokens)).sort(), error: '' }
+}
+
+/** Refresh the fleet now, or queue exactly one refresh behind the poll already in flight. */
+function requestReload(): void {
+  if (disposed) {
+    return
+  }
+  if (inFlight.value) {
+    pendingReload = true
+    return
+  }
+  void load()
+}
+
+async function mutateTaints(
+  worker: WorkerView,
+  write: () => Promise<WorkerTaintsResponse>,
+  onSuccess?: () => void
+): Promise<void> {
+  const processId = worker.process_id
+  if (isDeadWorker(worker) || taintActionInFlight.value[processId]) {
+    return
+  }
+  taintActionInFlight.value = { ...taintActionInFlight.value, [processId]: true }
+  taintActionErrors.value = { ...taintActionErrors.value, [processId]: '' }
+  try {
+    const resp = await write()
+    if (disposed) {
+      return
+    }
+    // Publish the authoritative response before any refresh: a poll that started earlier may
+    // still deliver the pre-write snapshot, so the card must never visibly roll back.
+    const target = fleet.value.workers.find((entry) => entry.process_id === processId)
+    if (target) {
+      target.taints = Array.isArray(resp.taints) ? [...resp.taints] : []
+    }
+    onSuccess?.()
+    requestReload()
+  } catch (err) {
+    if (!disposed) {
+      taintActionErrors.value = {
+        ...taintActionErrors.value,
+        [processId]: err instanceof Error ? err.message : 'failed to update taints'
+      }
+    }
+  } finally {
+    if (!disposed) {
+      taintActionInFlight.value = { ...taintActionInFlight.value, [processId]: false }
+    }
+  }
+}
+
+function openAddTaint(worker: WorkerView): void {
+  if (isDeadWorker(worker)) {
+    return
+  }
+  addingTaintFor.value = worker.process_id
+  addTaintInput.value = ''
+  addTaintError.value = ''
+}
+
+function cancelAddTaint(): void {
+  addingTaintFor.value = ''
+  addTaintInput.value = ''
+  addTaintError.value = ''
+}
+
+async function submitAddTaint(worker: WorkerView): Promise<void> {
+  if (isDeadWorker(worker) || isTaintBusy(worker)) {
+    return
+  }
+  const parsed = parseTaintTokens(addTaintInput.value)
+  if (parsed.error) {
+    addTaintError.value = parsed.error
+    return
+  }
+  addTaintError.value = ''
+  await mutateTaints(
+    worker,
+    () => patchWorkerTaints(worker.process_id, { add: parsed.tokens }),
+    () => cancelAddTaint()
+  )
+}
+
+async function removeTaint(worker: WorkerView, token: string): Promise<void> {
+  await mutateTaints(worker, () => patchWorkerTaints(worker.process_id, { remove: [token] }))
+}
+
+async function clearTaints(worker: WorkerView): Promise<void> {
+  await mutateTaints(worker, () => putWorkerTaints(worker.process_id, []))
+}
+
 const runtimeOptions = computed(() => {
   const seen = new Set<string>()
   for (const worker of fleet.value.workers) {
@@ -207,11 +364,22 @@ const runtimeOptions = computed(() => {
 const visibleWorkers = computed(() => {
   const needle = keyword.value.trim().toLowerCase()
   const runtime = runtimeFilter.value
+  const taintState = taintFilter.value
   return fleet.value.workers.filter((worker) => {
     if (runtime && !runtimePills(worker).includes(runtime)) {
       return false
     }
     if (nestedVirtOnly.value && !supportsNestedVirt(worker)) {
+      return false
+    }
+    const taints = workerTaints(worker)
+    if (taintState === 'tainted' && taints.length === 0) {
+      return false
+    }
+    if (taintState === 'untainted' && taints.length > 0) {
+      return false
+    }
+    if (taintState === 'drained' && !isDrainedWorker(worker)) {
       return false
     }
     if (!needle) {
@@ -228,6 +396,7 @@ const visibleWorkers = computed(() => {
       stringAttr(worker, 'runtime'),
       ...runtimePills(worker),
       supportsNestedVirt(worker) ? 'nested-virt nested_virt cpu.nested_virt' : '',
+      ...taints,
       ...metaPills(worker).map((pill) => `${pill.key} ${pill.value}`)
     ]
       .join(' ')
@@ -395,7 +564,8 @@ const REJECTION_LABELS: { key: keyof PlacementRejectionsView; label: string }[] 
   { key: 'constraint', label: '节点约束不匹配' },
   { key: 'cpu_memory', label: 'CPU/内存不足' },
   { key: 'device', label: '节点空闲显卡不足' },
-  { key: 'active_drain', label: '队首预留跳过' }
+  { key: 'active_drain', label: '队首预留跳过' },
+  { key: 'tainted', label: '污点不匹配' }
 ]
 
 function rejectionBadges(rejections: PlacementRejectionsView | undefined) {
@@ -407,6 +577,23 @@ function rejectionBadges(rejections: PlacementRejectionsView | undefined) {
     count: rejections[entry.key]
   }))
 }
+
+/** Aggregate of every queued claim's latest rejection funnel, tainted included. */
+const funnelSummary = computed(() => {
+  const totals: Record<string, number> = {}
+  for (const entry of REJECTION_LABELS) {
+    totals[entry.key] = 0
+  }
+  for (const claim of fleet.value.pending_claims ?? []) {
+    for (const entry of REJECTION_LABELS) {
+      totals[entry.key] += claim.last_rejections?.[entry.key] ?? 0
+    }
+  }
+  return REJECTION_LABELS.filter((entry) => totals[entry.key] > 0).map((entry) => ({
+    label: entry.label,
+    count: totals[entry.key]
+  }))
+})
 
 function goClaim(claim: PendingClaimView): void {
   navigateTo(runNodeHref(claim.run_id, claim.node_addr))
@@ -458,6 +645,14 @@ function formatDeviceMemory(bytes: number | undefined): string {
             </option>
           </select>
         </label>
+        <label class="control">
+          <span class="muted">Taints</span>
+          <select v-model="taintFilter" data-testid="taint-filter">
+            <option v-for="option in TAINT_FILTER_OPTIONS" :key="option.value" :value="option.value">
+              {{ option.label }}
+            </option>
+          </select>
+        </label>
         <label class="control toggle">
           <input v-model="nestedVirtOnly" type="checkbox" data-testid="nested-virt-filter" />
           <span>Nested Virt Only</span>
@@ -495,6 +690,15 @@ function formatDeviceMemory(bytes: number | undefined): string {
           {{ funnelCollapsed ? 'Expand' : 'Collapse' }}
         </button>
       </header>
+      <div v-if="funnelSummary.length" class="badges" data-testid="funnel-summary">
+        <span
+          v-for="badge in funnelSummary"
+          :key="badge.label"
+          data-testid="funnel-summary-badge"
+          class="badge warn"
+          >{{ badge.count }} {{ badge.label }}</span
+        >
+      </div>
       <div v-if="!funnelCollapsed" class="funnel-grid">
         <article v-for="claim in fleet.pending_claims" :key="claim.lease_key" class="funnel-item">
           <button type="button" class="link funnel-run" data-testid="funnel-run" @click="goClaim(claim)">
@@ -575,6 +779,107 @@ function formatDeviceMemory(bytes: number | undefined): string {
           <div v-if="metaPills(worker).length" class="pill-row" data-testid="meta-pills">
             <span v-for="pill in metaPills(worker)" :key="pill.key" class="pill meta-pill"
               >{{ pill.key }}: {{ pill.value }}</span
+            >
+          </div>
+        </div>
+
+        <div class="taints" data-testid="worker-taints">
+          <div class="taint-row">
+            <span
+              v-if="workerTaints(worker).length === 0"
+              class="taint-empty muted"
+              data-testid="worker-untainted"
+              >Untainted</span
+            >
+            <span v-for="token in workerTaints(worker)" :key="token" class="pill taint-pill">
+              <span class="taint-token">{{ token }}</span>
+              <button
+                v-if="!isDeadWorker(worker)"
+                type="button"
+                class="taint-remove"
+                :data-testid="`remove-taint-${token}`"
+                :disabled="isTaintBusy(worker)"
+                :title="`Remove taint ${token}`"
+                @click="removeTaint(worker, token)"
+              >
+                ×
+              </button>
+            </span>
+            <span
+              v-if="isDrainedWorker(worker)"
+              class="pill taint-drained"
+              data-testid="worker-drained-badge"
+              >Drained</span
+            >
+            <span
+              v-else-if="isDrainingWorker(worker)"
+              class="pill taint-draining"
+              data-testid="worker-draining-badge"
+              >Draining ({{ worker.resources.active_slots }} active)</span
+            >
+          </div>
+          <div v-if="!isDeadWorker(worker)" class="taint-actions">
+            <button
+              v-if="workerTaints(worker).length > 0"
+              type="button"
+              class="link taint-action"
+              data-testid="clear-worker-taints"
+              :disabled="isTaintBusy(worker)"
+              @click="clearTaints(worker)"
+            >
+              Clear Taints
+            </button>
+            <template v-if="addingTaintFor === worker.process_id">
+              <input
+                v-model="addTaintInput"
+                data-testid="add-taint-input"
+                class="taint-input"
+                type="text"
+                placeholder="upgrading, canary"
+                @keydown.enter.prevent="submitAddTaint(worker)"
+                @keydown.esc.prevent="cancelAddTaint"
+              />
+              <button
+                type="button"
+                class="link taint-action"
+                data-testid="submit-add-taint"
+                :disabled="isTaintBusy(worker)"
+                @click="submitAddTaint(worker)"
+              >
+                Add
+              </button>
+              <button
+                type="button"
+                class="link taint-action"
+                data-testid="cancel-add-taint"
+                @click="cancelAddTaint"
+              >
+                Cancel
+              </button>
+            </template>
+            <button
+              v-else
+              type="button"
+              class="link taint-action"
+              data-testid="open-add-taint"
+              :disabled="isTaintBusy(worker)"
+              @click="openAddTaint(worker)"
+            >
+              + Taint
+            </button>
+            <span
+              v-if="addTaintError && addingTaintFor === worker.process_id"
+              class="taint-error"
+              data-testid="taint-validation-error"
+              role="alert"
+              >{{ addTaintError }}</span
+            >
+            <span
+              v-if="taintActionError(worker)"
+              class="taint-error"
+              data-testid="taint-write-error"
+              role="alert"
+              >{{ taintActionError(worker) }}</span
             >
           </div>
         </div>
@@ -984,6 +1289,99 @@ function formatDeviceMemory(bytes: number | undefined): string {
 
 .virt-pill.is-disabled {
   opacity: 0.72;
+}
+
+.taints {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--warn);
+  border-radius: 6px;
+  background: var(--bg-2);
+}
+
+.taint-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.taint-empty {
+  font-size: 11px;
+}
+
+.taint-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  border-color: var(--warn);
+  color: var(--warn);
+  background: transparent;
+}
+
+.taint-remove {
+  margin: 0;
+  padding: 0 0 0 2px;
+  border: none;
+  background: none;
+  color: inherit;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+  opacity: 0.75;
+}
+
+.taint-remove:hover:not(:disabled) {
+  color: var(--danger);
+  opacity: 1;
+}
+
+.taint-remove:disabled {
+  cursor: not-allowed;
+  opacity: 0.35;
+}
+
+.taint-drained {
+  border-color: var(--ok);
+  color: var(--ok);
+  background: transparent;
+  font-weight: 600;
+}
+
+.taint-draining {
+  border-color: var(--warn);
+  color: var(--warn);
+  background: transparent;
+}
+
+.taint-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.taint-action {
+  font-size: 11px;
+}
+
+.taint-action:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+
+.taint-input {
+  min-width: 140px;
+  padding: 2px 6px;
+  font-size: 11px;
+}
+
+.taint-error {
+  color: var(--danger);
+  font-size: 10px;
 }
 
 .reserved {

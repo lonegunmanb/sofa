@@ -1448,3 +1448,110 @@ merge "default_merge" {
 		"merge.default_merge": "rebase",
 	}, got)
 }
+
+func TestExportPlanTolerationsRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	rootDir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(rootDir, "main.sofa.hcl"), []byte(`source "project" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+
+sandbox "go_env" {
+  runtime = "podman"
+  image   = "ghcr.io/example/go:1.27"
+}
+
+harness "local" {}
+
+worker "a" {
+  upstream      = source.project
+  sandbox       = sandbox.go_env
+  harness       = harness.local
+  model         = "gpt-5"
+  system_prompt = "A"
+  tolerations   = ["gpu", "canary", "gpu"]
+}
+
+dynamic_worker "d" {
+  workers = [
+    {
+      name          = "shard"
+      upstream      = source.project
+      sandbox       = sandbox.go_env
+      harness       = harness.local
+      model         = "gpt-5"
+      system_prompt = "S"
+      tolerations   = ["gpu"]
+    },
+  ]
+}
+
+merge "m" {
+  upstream    = worker.a
+  sources     = [worker.a]
+  tolerations = ["merge-node", "gpu", "merge-node"]
+}
+`), 0o600))
+
+	loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+	require.NoError(t, err)
+	require.False(t, diags.HasErrors(), diags.Error())
+
+	cfg := planner.NewSofaConfig(planner.ConfigArgs{
+		Context:   context.Background(),
+		Directory: rootDir,
+	})
+	require.NoError(t, cfg.Init(loaded.Blocks))
+	require.NoError(t, cfg.RunPlan())
+
+	exported, err := cfg.ExportPlan(planner.ExportOptions{})
+	require.NoError(t, err)
+
+	byAddr := map[string]plan.NodeSpec{}
+	for _, n := range exported.Nodes() {
+		byAddr[n.Address] = n
+	}
+
+	workerCfg := byAddr["worker.a"].Config
+	require.True(t, workerCfg.Type().HasAttribute("tolerations"))
+	require.Equal(t, []string{"canary", "gpu"}, stringListValues(workerCfg.GetAttr("tolerations")))
+
+	dynamicWorkers := byAddr["dynamic_worker.d"].Config.GetAttr("workers")
+	require.True(t, dynamicWorkers.IsKnown())
+	require.Equal(t, 1, dynamicWorkers.LengthInt())
+	shard := dynamicWorkers.Index(cty.NumberIntVal(0))
+	require.True(t, shard.Type().HasAttribute("tolerations"))
+	require.Equal(t, []string{"gpu"}, stringListValues(shard.GetAttr("tolerations")))
+
+	mergeCfg := byAddr["merge.m"].Config
+	require.True(t, mergeCfg.Type().HasAttribute("tolerations"))
+	require.Equal(t, []string{"gpu", "merge-node"}, stringListValues(mergeCfg.GetAttr("tolerations")))
+	require.Contains(t, mergeCfg.GetAttr("tolerations_expr").AsString(), "merge-node")
+
+	encoded, err := plan.Marshal(exported)
+	require.NoError(t, err)
+	restored, err := plan.Unmarshal(encoded)
+	require.NoError(t, err)
+
+	for _, n := range restored.Nodes() {
+		switch n.Address {
+		case "worker.a":
+			require.True(t, n.Config.Type().HasAttribute("tolerations"))
+			require.Equal(t, []string{"canary", "gpu"}, stringListValues(n.Config.GetAttr("tolerations")))
+		case "merge.m":
+			require.True(t, n.Config.Type().HasAttribute("tolerations"))
+			require.True(t, n.Config.Type().HasAttribute("tolerations_expr"))
+		}
+	}
+}
+
+func stringListValues(val cty.Value) []string {
+	out := make([]string, 0, val.LengthInt())
+	for it := val.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		out = append(out, elem.AsString())
+	}
+	return out
+}

@@ -643,3 +643,79 @@ func TestMCPWriteTools_VarsWriteNamesAreSorted(t *testing.T) {
 	}
 	assert.True(t, sort.StringsAreSorted(names), "names must be sorted, got %v", names)
 }
+
+// TestMCPWriteTools_UpdateWorkerTaints drives the twelfth write tool against the production port and
+// proves the worker capacity resource observes the same mutation through the shared response builder.
+func TestMCPWriteTools_UpdateWorkerTaints(t *testing.T) {
+	registryFake := newMutableWorkerRegistry(workerTaintFixture()...)
+	srv, _, _ := newTestServer(t, func(c *server.Config) {
+		c.Workers = registryFake
+	})
+	ts := newMCPTestServer(t, srv)
+	cs := connectReadOnlyMCP(t, ts, testToken)
+
+	added := callWriteTool(t, cs, "sofa_update_worker_taints", map[string]any{
+		"process_id": "idle-1",
+		"mode":       "add",
+		"taints":     []any{"b", "a"},
+	})
+	assert.Equal(t, "idle-1", added["process_id"])
+	assert.Equal(t, "HEALTHY", added["status"])
+	assert.Equal(t, []any{"a", "b", "upgrading"}, added["taints"])
+	assert.Equal(t, []any{"upgrading"}, added["previous_taints"])
+	assert.Equal(t, float64(0), added["active_slots"])
+	assert.Equal(t, float64(8), added["max_concurrency"])
+	assert.Equal(t, true, added["drained"])
+
+	res, err := cs.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: "sofa://workers/capacity"})
+	require.NoError(t, err)
+	require.Len(t, res.Contents, 1)
+	var capacity struct {
+		Workers []map[string]any `json:"workers"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(res.Contents[0].Text), &capacity))
+	var idle map[string]any
+	for _, worker := range capacity.Workers {
+		if worker["process_id"] == "idle-1" {
+			idle = worker
+		}
+	}
+	require.NotNil(t, idle, "worker capacity resource must include idle-1")
+	assert.Equal(t, []any{"a", "b", "upgrading"}, idle["taints"])
+
+	removed := callWriteTool(t, cs, "sofa_update_worker_taints", map[string]any{
+		"process_id": "idle-1",
+		"mode":       "remove",
+		"taints":     []any{"upgrading"},
+	})
+	assert.Equal(t, []any{"a", "b"}, removed["taints"])
+	assert.Equal(t, []any{"a", "b", "upgrading"}, removed["previous_taints"])
+
+	cleared := callWriteTool(t, cs, "sofa_update_worker_taints", map[string]any{
+		"process_id": "idle-1",
+		"mode":       "set",
+		"taints":     []any{},
+	})
+	assert.Equal(t, []any{}, cleared["taints"])
+	assert.Equal(t, false, cleared["drained"])
+
+	// Business outcomes are readable IsError results, never transport failures.
+	notFound := callWriteToolIsError(t, cs, "sofa_update_worker_taints", map[string]any{
+		"process_id": "ghost",
+		"mode":       "set",
+		"taints":     []any{"x"},
+	})
+	assert.Contains(t, strings.ToLower(notFound), "not found")
+	dead := callWriteToolIsError(t, cs, "sofa_update_worker_taints", map[string]any{
+		"process_id": "dead-1",
+		"mode":       "set",
+		"taints":     []any{"x"},
+	})
+	assert.Contains(t, strings.ToLower(dead), "dead")
+
+	rpcErr, _ := callWriteToolJSONRPC(t, cs, "sofa_update_worker_taints", map[string]any{
+		"process_id": "idle-1",
+		"mode":       "toggle",
+	})
+	assert.Equal(t, int64(jsonrpc.CodeInvalidParams), rpcErr.Code)
+}

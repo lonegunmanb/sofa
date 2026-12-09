@@ -11,6 +11,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 )
@@ -138,4 +139,47 @@ func TestRunObservationProjectsNodeTransitionFields(t *testing.T) {
 		WorkBranch:   "sofa/work/worker.alpha",
 		ErrorMessage: "qc rejected",
 	}, obs.Nodes[0], "the node projection must carry the transition payload fields")
+}
+
+// TestObserveForEventsProjectsWorkerLifecycleEvent proves the Dapr sofa.worker.events topic is
+// bridged into the SEP-3415 journal, and that an unknown kind is a no-op instead of a failure: the
+// journal is an observability sidecar, never a control-plane dependency.
+func TestObserveForEventsProjectsWorkerLifecycleEvent(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	now := time.Date(2026, 12, 6, 12, 0, 0, 0, time.UTC)
+	journal := mcpjournal.NewMemoryJournal()
+	journal.SetClock(func() time.Time { return now })
+	ingestor := mcpserver.NewEventIngestor(mcpserver.EventIngestorOptions{
+		Journal: journal,
+		Now:     func() time.Time { return now },
+	})
+	srv := &Server{cfg: Config{}, mcpEvents: ingestor}
+
+	raw := []byte(`{"event_id":"evt_wdrain_w1_7","seq":7,"kind":"drained","process_id":"w1",` +
+		`"hostname":"w1-host","timestamp":"2026-12-06T12:00:00Z","active_slots":0,"max_concurrency":16,` +
+		`"taints":["maint"],"tainted":true,"reason":"tainted_while_idle"}`)
+	srv.observeForEvents(ctx, registry.DefaultWorkerEventsTopic, raw)
+
+	res := pollWorkerEvents(t, ingestor, mcpserver.EventWorkerDrained)
+	require.Len(t, res.Events, 1, "the worker topic must reach the journal")
+	assert.Equal(t, "evt_wdrain_w1_7", res.Events[0].EventID)
+	assert.Contains(t, string(res.Events[0].Data), `"reason":"tainted_while_idle"`)
+
+	srv.observeForEvents(ctx, registry.DefaultWorkerEventsTopic, []byte(`{"kind":"who_knows","process_id":"w1","seq":8}`))
+	assert.Equal(t, 1, ingestor.MirrorSize(), "an unknown kind must never append a journal entry")
+}
+
+// pollWorkerEvents replays every retained occurrence of one worker lifecycle event.
+func pollWorkerEvents(t *testing.T, ingestor *mcpserver.EventIngestor, name string) *mcpserver.PollResult {
+	t.Helper()
+	ctx := context.Background()
+	boot, err := ingestor.Poll(ctx, mcpserver.PollRequest{Name: name, MaxEvents: 50})
+	require.NoError(t, err)
+	parts, err := mcpjournal.DecodeCursor(boot.Cursor)
+	require.NoError(t, err)
+	cursor := mcpjournal.EncodeCursor(parts.Epoch, 0)
+	res, err := ingestor.Poll(ctx, mcpserver.PollRequest{Name: name, Cursor: &cursor, MaxEvents: 50})
+	require.NoError(t, err)
+	return res
 }

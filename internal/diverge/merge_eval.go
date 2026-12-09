@@ -939,6 +939,7 @@ func buildSelfValue(kind, shortName string, worker *workerspec.Config, items []w
 		attrs["upstream"] = selfValueOrNull(mergeCfg.Upstream)
 		attrs["sandbox"] = selfValueOrNull(mergeCfg.Sandbox)
 		attrs["strategy"] = cty.StringVal(mergeCfg.Strategy)
+		attrs["tolerations"] = stringListValue(mergeCfg.Tolerations)
 		attrs["max_reworks"] = cty.NumberIntVal(int64(mergeCfg.MaxReworks))
 		attrs["sources"] = selfValueOrNull(mergeCfg.Sources)
 	}
@@ -973,6 +974,7 @@ func fillWorkerSelf(attrs map[string]cty.Value, cfg *workerspec.Config, name str
 	attrs["system_prompt"] = selfValueOrNull(cfg.SystemPrompt)
 	attrs["prompt"] = selfValueOrNull(cfg.Prompt)
 	attrs["writable_paths"] = stringListValue(cfg.WritablePaths)
+	attrs["tolerations"] = stringListValue(cfg.Tolerations)
 	attrs["tool_ids"] = stringListValue(cfg.ToolIDs)
 	attrs["mcp_tool_ids"] = stringListValue(cfg.MCPToolIDs)
 	attrs["mcp_resource_ids"] = stringListValue(cfg.MCPResourceIDs)

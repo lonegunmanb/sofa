@@ -961,6 +961,7 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 		"system_prompt":                   cfg.SystemPrompt,
 		"prompt":                          promptVal,
 		"writable_paths":                  stringListVal(cfg.WritablePaths),
+		"tolerations":                     stringListVal(cfg.Tolerations),
 		"checkpoint_every_rounds":         cty.NumberIntVal(int64(cfg.CheckpointRounds)),
 		"checkpoint_every_tool_calls":     cty.NumberIntVal(int64(cfg.CheckpointToolCalls)),
 		"checkpoint_interval_nanoseconds": cty.NumberIntVal(int64(cfg.CheckpointInterval)),
@@ -1044,6 +1045,8 @@ func encodeActionConfig(cfg actionspec.ActionConfig, eachVal cty.Value) cty.Valu
 		"retry":               encodeRetryOverride(cfg.Retry),
 		"has_config":          cty.BoolVal(cfg.HasConfig),
 		"config_expr":         cty.StringVal(cfg.ConfigExpr),
+		"tolerations":         stringListVal(cfg.Tolerations),
+		"tolerations_expr":    cty.StringVal(cfg.TolerationsExpr),
 		"each":                eachVal,
 	})
 }
@@ -1109,6 +1112,8 @@ func encodeTrapConfig(cfg trapspec.TrapConfig, eachVal cty.Value) cty.Value {
 		"pr_number":                 prNumberVal,
 		"pr_number_expr":            cty.StringVal(cfg.PRNumberExpr),
 		"checks_fail_fast":          cty.BoolVal(cfg.ChecksFailFast),
+		"tolerations":               stringListVal(cfg.Tolerations),
+		"tolerations_expr":          cty.StringVal(cfg.TolerationsExpr),
 		"each":                      eachVal,
 	})
 }
@@ -1181,6 +1186,8 @@ func encodeMergeConfig(cfg mergespec.Config, eachVal cty.Value) cty.Value {
 		"source_url":          cty.StringVal(cfg.SourceURL),
 		"sources":             cfg.Sources,
 		"sources_expr":        cty.StringVal(cfg.SourcesExpr),
+		"tolerations":         stringListVal(cfg.Tolerations),
+		"tolerations_expr":    cty.StringVal(cfg.TolerationsExpr),
 		"strategy":            cty.StringVal(cfg.Strategy),
 		"max_reworks":         cty.NumberIntVal(int64(cfg.MaxReworks)),
 		"sandbox":             sandboxVal,

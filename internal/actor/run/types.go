@@ -196,6 +196,15 @@ type AfterStepRecord struct {
 	LastObserved string `json:"last_observed,omitempty"`
 	// LastReworkSHA records the head SHA that already triggered a rework.
 	LastReworkSHA string `json:"last_rework_sha,omitempty"`
+	// DispatchInFlight reports whether a dispatched attempt of this step has not come back yet.
+	DispatchInFlight bool `json:"dispatch_in_flight,omitempty"`
+	// DispatchStartedAt is the token of the outstanding dispatch attempt. It lets a lost callback
+	// be detected instead of wedging the chain forever.
+	DispatchStartedAt time.Time `json:"dispatch_started_at,omitempty"`
+	// NextSlotRetryAt is the earliest time a QUEUED_SLOT step may re-claim a worker slot.
+	NextSlotRetryAt time.Time `json:"next_slot_retry_at,omitempty"`
+	// SlotLeaseKey is the deterministic registry lease key of the step's worker slot.
+	SlotLeaseKey string `json:"slot_lease_key,omitempty"`
 }
 
 // WirePathStep serializes one step of a cty.Path for lossless sensitivity mark transport.
@@ -662,6 +671,13 @@ type AfterStepResultNotification struct {
 	UpdatedBranch string     `json:"updated_branch,omitempty"`
 	UpdatedSHA    string     `json:"updated_sha,omitempty"`
 	ErrorMessage  string     `json:"error_message,omitempty"`
+	// SlotQueued reports that the registry refused the worker slot, so the step parked in
+	// QUEUED_SLOT instead of failing or running on a tainted worker.
+	SlotQueued bool `json:"slot_queued,omitempty"`
+	// RetryAfter is the registry's retry hint for a SlotQueued attempt.
+	RetryAfter time.Duration `json:"retry_after,omitempty"`
+	// RetryReason is the registry rejection funnel summary of a SlotQueued attempt.
+	RetryReason string `json:"retry_reason,omitempty"`
 }
 
 // OnAfterStepResultResp acknowledges an after step callback.
@@ -1092,6 +1108,14 @@ type RunReconciler interface {
 // ProcessLister enumerates registered worker processes from ProcessRegistryActor.
 type ProcessLister interface {
 	ListProcesses(ctx context.Context, req *registry.ListProcessesReq) (*registry.ListProcessesResp, error)
+}
+
+// AfterSlotManager is the ProcessRegistryActor boundary the after chain uses to reserve a real
+// worker slot for an `action` step or a polling trap attempt. A nil manager keeps the legacy
+// least-loaded worker selection, which is what an embedded deployment without Dapr uses.
+type AfterSlotManager interface {
+	ClaimSlot(ctx context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error)
+	ReleaseSlot(ctx context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error)
 }
 
 // WorkerBundleCleaner invokes worker-side run bundle cleanup ("cleanup_run").

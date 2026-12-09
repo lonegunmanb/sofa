@@ -1,6 +1,7 @@
 package spec
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/hcl/v2"
@@ -729,4 +730,137 @@ action "tool" "list_files" {
 		"go_tool.list": toolInfo(cty.EmptyObject, cty.String),
 	})
 	require.NoError(t, err)
+}
+
+func TestActionTolerationsStatic(t *testing.T) {
+	cases := []struct {
+		actionType string
+		name       string
+		source     string
+	}{
+		{
+			actionType: TypeTool,
+			name:       "list_files",
+			source: `
+action "tool" "list_files" {
+  tool        = "go_tool.list"
+  tolerations = ["upgrading", "canary", "upgrading"]
+}`,
+		},
+		{
+			actionType: TypeGitPush,
+			name:       "push",
+			source: `
+action "git_push" "push" {
+  tolerations = ["upgrading", "canary", "upgrading"]
+}`,
+		},
+		{
+			actionType: TypeGitHubPR,
+			name:       "open",
+			source: `
+action "github_pr" "open" {
+  tolerations = ["upgrading", "canary", "upgrading"]
+}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.actionType, func(t *testing.T) {
+			cfg := mustActionConfig(t, tc.source)
+			planned := cfg.MustActionConfig(t, tc.actionType, tc.name)
+			require.Equal(t, []string{"canary", "upgrading"}, planned.Tolerations)
+			require.Contains(t, planned.TolerationsExpr, "upgrading")
+		})
+	}
+}
+
+func TestActionTolerationsWithToolRegistry(t *testing.T) {
+	tools := map[string]workerspec.ModuleToolInfo{
+		"go_tool.list": toolInfo(cty.EmptyObject, cty.String),
+	}
+	cfg, err := initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool        = "go_tool.list"
+  tolerations = ["canary"]
+}
+`, tools)
+	require.NoError(t, err, "tolerations is a top-level action attribute even when a tool registry resolves the tool")
+	require.Equal(t, []string{"canary"}, cfg.MustActionConfig(t, TypeTool, "list_files").Tolerations)
+}
+
+func TestActionTolerationsDefersDynamicValues(t *testing.T) {
+	cfg := mustActionConfig(t, `
+action "git_push" "push" {
+  tolerations = jsondecode(caller.result).taints
+}`)
+	planned := cfg.MustActionConfig(t, TypeGitPush, "push")
+	require.Empty(t, planned.Tolerations, "a wholly unknown toleration set must not be frozen at plan time")
+	require.Equal(t, "jsondecode(caller.result).taints", planned.TolerationsExpr)
+
+	cfg = mustActionConfig(t, `
+action "git_push" "push" {
+  tolerations = [caller.result, "canary"]
+}`)
+	planned = cfg.MustActionConfig(t, TypeGitPush, "push")
+	require.Empty(t, planned.Tolerations, "a partially unknown toleration set must not be frozen at plan time")
+	require.Contains(t, planned.TolerationsExpr, "canary")
+}
+
+func TestActionTolerationsRejectsInvalidStaticValue(t *testing.T) {
+	_, err := initActionConfig(t, `
+action "git_push" "push" {
+  tolerations = ["has space"]
+}`)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "tolerations")
+	require.Contains(t, err.Error(), "has space")
+
+	_, err = initActionConfig(t, `
+action "git_push" "push" {
+  tolerations = "canary"
+}`)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "action git_push push tolerations must be a list of strings")
+
+	_, err = initActionConfig(t, `
+action "git_push" "push" {
+  tolerations = ["`+strings.Repeat("a", 200)+`"]
+}`)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "tolerations")
+}
+
+func TestActionTolerationsCloneIsDeep(t *testing.T) {
+	original := ActionConfig{Tolerations: []string{"canary"}, TolerationsExpr: "[\"canary\"]"}
+	cloned := original.Clone()
+	cloned.Tolerations[0] = "mutated"
+	require.Equal(t, []string{"canary"}, original.Tolerations)
+	require.Equal(t, "[\"canary\"]", original.TolerationsExpr)
+}
+
+func TestToolActionConfigTolerationsHint(t *testing.T) {
+	inputType := cty.Object(map[string]cty.Type{"path": cty.String})
+	_, err := initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool = "go_tool.list"
+  config {
+    tolerations = ["canary"]
+  }
+}
+`, map[string]workerspec.ModuleToolInfo{"go_tool.list": toolInfo(inputType, cty.String)})
+	require.Error(t, err)
+	require.Contains(t, err.Error(),
+		`unsupported attribute "tolerations" (move tolerations to the top level of the action block)`)
+
+	_, err = initActionConfigWithRegistry(t, `
+action "tool" "list_files" {
+  tool = "go_tool.list"
+  config {
+    tolerations = ["canary"]
+  }
+}
+`, map[string]workerspec.ModuleToolInfo{
+		"go_tool.list": toolInfo(cty.Object(map[string]cty.Type{"tolerations": cty.List(cty.String)}), cty.String),
+	})
+	require.NoError(t, err, "a tool that declares a tolerations input must keep working")
 }

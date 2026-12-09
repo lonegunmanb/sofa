@@ -5,7 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	mergespec "github.com/lonegunmanb/sofa/internal/merge/spec"
 	"github.com/stretchr/testify/require"
+	"github.com/zclconf/go-cty/cty"
 )
 
 func mergeWorkerForTest(t *testing.T, original, override string) ApplyHCLOverrideResult {
@@ -555,4 +557,45 @@ func lineColumnOf(t *testing.T, source, needle string) (int, int) {
 	}
 	t.Fatalf("needle %q not found", needle)
 	return 0, 0
+}
+
+func TestApplyMergeSelfTolerations(t *testing.T) {
+	source := strings.Replace(validWorkerHCL,
+		`  tool_ids      = ["tool_logs"]`,
+		"  tool_ids      = [\"tool_logs\"]\n  tolerations   = [\"gpu\", \"canary\"]", 1)
+	require.Contains(t, source, "tolerations")
+
+	out := mergeWorkerForTest(t, source, `tolerations = concat(self.tolerations, ["extra"])`)
+	require.Empty(t, out.Diagnostics, "%#v", out.Diagnostics)
+	require.NotNil(t, out.Worker)
+	require.Equal(t, []string{"canary", "extra", "gpu"}, out.Worker.Tolerations)
+}
+
+func TestApplyMergePartialTolerationsOverride(t *testing.T) {
+	source := strings.Replace(validWorkerHCL,
+		`  tool_ids      = ["tool_logs"]`,
+		"  tool_ids      = [\"tool_logs\"]\n  tolerations   = [\"gpu\"]", 1)
+
+	out := mergeWorkerForTest(t, source, `tolerations = ["canary"]`)
+	require.Empty(t, out.Diagnostics, "%#v", out.Diagnostics)
+	require.NotNil(t, out.Worker)
+	require.Equal(t, []string{"canary"}, out.Worker.Tolerations)
+}
+
+func TestBuildSelfValueExposesMergeTolerations(t *testing.T) {
+	self := buildSelfValue("merge", "m", nil, nil, &mergespec.Config{
+		Strategy:    "rebase",
+		Tolerations: []string{"gpu", "merge-node"},
+	}, cty.NilVal)
+	require.True(t, self.Type().HasAttribute("tolerations"))
+	require.Equal(t, []string{"gpu", "merge-node"}, stringSlice(self.GetAttr("tolerations")))
+}
+
+func stringSlice(val cty.Value) []string {
+	out := make([]string, 0, val.LengthInt())
+	for it := val.ElementIterator(); it.Next(); {
+		_, elem := it.Element()
+		out = append(out, elem.AsString())
+	}
+	return out
 }

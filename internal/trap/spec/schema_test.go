@@ -1313,3 +1313,86 @@ trap "github_pr" "merge" {
 }
 `, `trap "github_pr" merge source must reference a source block`)
 }
+
+func TestPollTrapTolerationsStatic(t *testing.T) {
+	cfg := mustTrapConfig(t, `
+trap "probe" "ci" {
+  tool        = "go_tool.check"
+  pass_on     = ["ok"]
+  tolerations = ["upgrading", "canary", "upgrading"]
+}
+`)
+	planned := cfg.MustTrapConfig(t, TypeProbe, "ci")
+	require.Equal(t, []string{"canary", "upgrading"}, planned.Tolerations)
+	require.Contains(t, planned.TolerationsExpr, "upgrading")
+
+	cfg = mustTrapConfig(t, `
+trap "github_pr" "land" {
+  source      = {
+    address = "source.project"
+    kind    = "source"
+  }
+  pr_number   = 7
+  pass_on     = ["merged"]
+  tolerations = ["linux", "gpu"]
+}
+`)
+	planned = cfg.MustTrapConfig(t, TypeGitHubPR, "land")
+	require.Equal(t, []string{"gpu", "linux"}, planned.Tolerations)
+	require.Contains(t, planned.TolerationsExpr, "linux")
+}
+
+func TestPollTrapTolerationsDefersDynamicValues(t *testing.T) {
+	cfg := mustTrapConfig(t, `
+trap "probe" "ci" {
+  tool        = "go_tool.check"
+  pass_on     = ["ok"]
+  tolerations = jsondecode(caller.result).probe_tolerations
+}
+`)
+	planned := cfg.MustTrapConfig(t, TypeProbe, "ci")
+	require.Empty(t, planned.Tolerations)
+	require.Equal(t, "jsondecode(caller.result).probe_tolerations", planned.TolerationsExpr)
+}
+
+func TestPollTrapTolerationsRejectInvalidStaticValue(t *testing.T) {
+	requireTrapError(t, `
+trap "probe" "ci" {
+  tool        = "go_tool.check"
+  pass_on     = ["ok"]
+  tolerations = ["has space"]
+}
+`, "tolerations")
+}
+
+func TestControlPlaneTrapsRejectTolerations(t *testing.T) {
+	requireTrapError(t, `
+trap "human" "review" {
+  prompt      = "ok?"
+  pass_on     = ["approved"]
+  tolerations = ["canary"]
+
+  option "approve" {
+    label = "Approve"
+  }
+
+  option "reject" {
+    label = "Reject"
+  }
+}
+`, `unsupported argument "tolerations" in trap "human" block: human traps run on the control plane without scheduling onto a worker`)
+
+	requireTrapError(t, `
+trap "timer" "wait" {
+  duration    = "1m"
+  tolerations = ["canary"]
+}
+`, `unsupported argument "tolerations" in trap "timer" block: timer traps run on the control plane without scheduling onto a worker`)
+}
+
+func TestTrapTolerationsCloneIsDeep(t *testing.T) {
+	original := TrapConfig{Tolerations: []string{"canary"}, TolerationsExpr: "[\"canary\"]"}
+	cloned := original.Clone()
+	cloned.Tolerations[0] = "mutated"
+	require.Equal(t, []string{"canary"}, original.Tolerations)
+}

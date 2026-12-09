@@ -12,6 +12,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
+	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -617,4 +618,51 @@ func mcpRunID(raw string) (string, error) {
 // as a real JSON-RPC `error` object.
 func invalidParamsError(message string) error {
 	return &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: message}
+}
+
+// MCPUpdateWorkerTaints mutates one worker's taint set through the same orchestration the REST
+// PUT/PATCH handlers use, so validation and the drained projection stay identical across surfaces.
+func (s *Server) MCPUpdateWorkerTaints(ctx context.Context, q mcpserver.UpdateWorkerTaintsQuery) (*mcpserver.WorkerTaintsResult, error) {
+	processID := strings.TrimSpace(q.ProcessID)
+	if processID == "" {
+		return nil, invalidParamsError("process_id is required")
+	}
+	mode := strings.ToLower(strings.TrimSpace(q.Mode))
+	if mode == "" {
+		mode = string(registry.TaintUpdateModeSet)
+	}
+	req := &registry.UpdateTaintsReq{ProcessID: processID}
+	switch mode {
+	case string(registry.TaintUpdateModeSet):
+		req.Mode = registry.TaintUpdateModeSet
+		req.Taints = q.Taints
+	case string(registry.TaintUpdateModeAdd):
+		if len(q.Taints) == 0 {
+			return nil, invalidParamsError("taints must not be empty when mode is add")
+		}
+		req.Mode = registry.TaintUpdateModeAdd
+		req.Add = q.Taints
+	case string(registry.TaintUpdateModeRemove):
+		if len(q.Taints) == 0 {
+			return nil, invalidParamsError("taints must not be empty when mode is remove")
+		}
+		req.Mode = registry.TaintUpdateModeRemove
+		req.Remove = q.Taints
+	default:
+		return nil, invalidParamsError(fmt.Sprintf("invalid mode %q: must be set, add or remove", q.Mode))
+	}
+
+	resp, apiErr := s.updateWorkerTaints(ctx, req)
+	if apiErr != nil {
+		return nil, mcpWriteError(apiErr)
+	}
+	return &mcpserver.WorkerTaintsResult{
+		ProcessID:      resp.ProcessID,
+		Status:         resp.Status,
+		Taints:         resp.Taints,
+		PreviousTaints: resp.PreviousTaints,
+		ActiveSlots:    resp.ActiveSlots,
+		MaxConcurrency: resp.MaxConcurrency,
+		Drained:        resp.Drained,
+	}, nil
 }

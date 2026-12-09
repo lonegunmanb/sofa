@@ -33,16 +33,40 @@ const (
 	eventNodeStateChanged  = "sofa.node.state_changed"
 	eventClusterCapacity   = "sofa.cluster.capacity_alert"
 	eventControlAggregate  = "sofa.control.event"
+
+	// Worker lifecycle events (slice 149). All four carry process_id, and the taint projection lets
+	// `--worker` and `--tainted-only` narrow the subscription server-side.
+	eventWorkerTaskStarted     = "sofa.worker.task_started"
+	eventWorkerDrained         = "sofa.worker.drained"
+	eventWorkerTaintsCleared   = "sofa.worker.taints_cleared"
+	eventWorkerLivenessChanged = "sofa.worker.liveness_changed"
 )
 
 func knownEventName(name string) bool {
 	switch name {
 	case eventRunStateChanged, eventDecisionRequested, eventDecisionResolved,
 		eventNodeAttention, eventNodeBoardReplied, eventNodeStateChanged,
-		eventClusterCapacity, eventControlAggregate:
+		eventClusterCapacity, eventControlAggregate,
+		eventWorkerTaskStarted, eventWorkerDrained, eventWorkerTaintsCleared, eventWorkerLivenessChanged:
 		return true
 	}
 	return false
+}
+
+// workerLifecycleEventNames is the subset whose payload can change a drain decision. The drain wait
+// subscribes to exactly these three.
+func workerLifecycleEventNames() []string {
+	return []string{eventWorkerDrained, eventWorkerTaintsCleared, eventWorkerLivenessChanged}
+}
+
+// workerEventNames is the whole worker-scoped catalogue accepted alongside `--worker`.
+func workerEventNames() []string {
+	return []string{
+		eventWorkerTaskStarted,
+		eventWorkerDrained,
+		eventWorkerTaintsCleared,
+		eventWorkerLivenessChanged,
+	}
 }
 
 type pollResult struct {
@@ -880,6 +904,8 @@ type watchOptions struct {
 	namespace    string
 	runID        string
 	nodeAddr     string
+	worker       string
+	taintedOnly  bool
 	targetStates []string
 	cursor       string
 	once         bool
@@ -911,6 +937,9 @@ func newEventsCommand(opts Options) *cobra.Command {
 	watchCmd.Flags().StringVar(&wo.namespace, "namespace", "", "filter by namespace")
 	watchCmd.Flags().StringVar(&wo.runID, "run", "", "filter by run_id")
 	watchCmd.Flags().StringVar(&wo.nodeAddr, "node", "", "filter by node address (node-scoped events only)")
+	watchCmd.Flags().StringVar(&wo.worker, "worker", "", "filter by worker process_id (worker events only)")
+	watchCmd.Flags().BoolVar(&wo.taintedOnly, "tainted-only", false,
+		"filter worker events down to workers that currently carry a taint")
 	watchCmd.Flags().StringArrayVar(&wo.targetStates, "target-state", nil,
 		"filter state changes by target status (run status, or node status for node transitions)")
 	watchCmd.Flags().StringVar(&wo.cursor, "cursor", "", "resume from a v1:<epoch>:<seq> cursor")
@@ -935,7 +964,11 @@ func runEventsWatch(command *cobra.Command, opts Options, cf clientFlags, wo wat
 	if err != nil {
 		return err
 	}
-	if err := validateWatchFilters(names, nodeAddr, targetStates); err != nil {
+	worker, err := workerFilter(command, wo.worker)
+	if err != nil {
+		return err
+	}
+	if err := validateWatchFilters(names, nodeAddr, worker, wo.taintedOnly, targetStates); err != nil {
 		return err
 	}
 	if nodeAddr != "" && len(names) == 0 {
@@ -965,7 +998,8 @@ func runEventsWatch(command *cobra.Command, opts Options, cf clientFlags, wo wat
 	}
 
 	name, arguments := eventSubscription(
-		names, strings.TrimSpace(wo.namespace), strings.TrimSpace(wo.runID), nodeAddr, targetStates)
+		names, strings.TrimSpace(wo.namespace), strings.TrimSpace(wo.runID), nodeAddr, worker,
+		wo.taintedOnly, targetStates)
 	events := newEventStreamClient(client)
 	emitted := 0
 	err = events.consume(ctx, name, arguments, strings.TrimSpace(wo.cursor), eventHandlers{
@@ -1054,9 +1088,25 @@ func nodeScopedEventNames() []string {
 	return []string{eventNodeStateChanged, eventNodeAttention, eventNodeBoardReplied}
 }
 
+// workerFilter validates --worker. An explicitly empty value is rejected for the same reason an empty
+// --node is: it would silently widen a filtered watch into an unfiltered one.
+func workerFilter(command *cobra.Command, raw string) (string, error) {
+	processID := strings.TrimSpace(raw)
+	if processID == "" && command.Flags().Changed("worker") {
+		return "", &usageError{err: errors.New("invalid --worker value: must not be empty")}
+	}
+	return processID, nil
+}
+
 // validateWatchFilters rejects filter combinations that cannot match anything. All of them are
 // detected before the first network call so a bad flag exits 2 instead of streaming nothing.
-func validateWatchFilters(names []string, nodeAddr string, targetStates []string) error {
+func validateWatchFilters(
+	names []string,
+	nodeAddr string,
+	worker string,
+	taintedOnly bool,
+	targetStates []string,
+) error {
 	if len(names) == 0 {
 		return nil
 	}
@@ -1069,6 +1119,22 @@ func validateWatchFilters(names []string, nodeAddr string, targetStates []string
 			return &usageError{err: fmt.Errorf(
 				"invalid --node with events %s: --node requires %s or a node-scoped event (%s)",
 				strings.Join(names, ","), eventControlAggregate, strings.Join(nodeScopedEventNames(), ", "))}
+		}
+	}
+	if worker != "" || taintedOnly {
+		// --worker and --tainted-only only match worker lifecycle occurrences, whose payload carries
+		// process_id (and, for the taint-aware ones, a taint projection). The aggregate can carry
+		// them too, so it stays accepted.
+		accepted := append([]string{eventControlAggregate}, workerEventNames()...)
+		if !selectionMatches(names, accepted) {
+			flag := "--worker"
+			if worker == "" {
+				flag = "--tainted-only"
+			}
+			return &usageError{err: fmt.Errorf(
+				"invalid %s with events %s: it requires %s or a worker event (%s)",
+				flag, strings.Join(names, ","), eventControlAggregate,
+				strings.Join(workerEventNames(), ", "))}
 		}
 	}
 	if len(targetStates) > 0 {
@@ -1105,7 +1171,12 @@ func containsEventName(names []string, target string) bool {
 // event subscribes directly, while the default, multiple names, or a status filter use the
 // aggregate sofa.control.event with an event_names filter. Every narrowing filter stays in the
 // subscription arguments, so the server (not the client handler) decides what matches.
-func eventSubscription(names []string, namespace, runID, nodeAddr string, targetStates []string) (string, map[string]any) {
+func eventSubscription(
+	names []string,
+	namespace, runID, nodeAddr, worker string,
+	taintedOnly bool,
+	targetStates []string,
+) (string, map[string]any) {
 	arguments := map[string]any{}
 	if namespace != "" {
 		arguments["namespace"] = namespace
@@ -1115,6 +1186,12 @@ func eventSubscription(names []string, namespace, runID, nodeAddr string, target
 	}
 	if nodeAddr != "" {
 		arguments["node_addr"] = nodeAddr
+	}
+	if worker != "" {
+		arguments["process_id"] = worker
+	}
+	if taintedOnly {
+		arguments["tainted_only"] = true
 	}
 
 	fine := make([]string, 0, len(names))

@@ -234,6 +234,9 @@ func buildIR(p *parsedSpec) (*ActorSpecIR, error) {
 	}
 	p.collectPredicates(ir)
 	p.collectImports(ir)
+	// Qualified structs resolve through the qualifier map, so they are collected
+	// after the imports the spec file declares.
+	p.collectQualifiedStructs(ir)
 	return ir, nil
 }
 
@@ -688,6 +691,111 @@ func (p *parsedSpec) collectStructs(ir *ActorSpecIR) {
 	}
 }
 
+// collectQualifiedStructs records the field shape of every request and response
+// struct an action binds through an imported package. A spec that points a
+// //sofa:rpc binding straight at a frozen production protocol type never
+// re-declares that type locally, so the TLA+ backend has to read the field list
+// from the imported package instead of assuming the spec file owns it.
+//
+// The rendered Go type keeps only the base shape (string, int64, []string, ...)
+// because that is exactly what the TLA+ backend inspects to pick a model set or
+// a bound; a field whose shape is another imported struct stays a named type the
+// backend fails closed on.
+func (p *parsedSpec) collectQualifiedStructs(ir *ActorSpecIR) {
+	index := make(map[string]bool, len(ir.Structs))
+	for _, s := range ir.Structs {
+		index[s.Name] = true
+	}
+	imported := map[string]*types.Package{}
+	if p.pkg.Types != nil {
+		for _, pkg := range p.pkg.Types.Imports() {
+			imported[pkg.Path()] = pkg
+		}
+	}
+	for _, action := range ir.Actions {
+		for _, binding := range []string{action.Req, action.Resp, action.CoalescedResp} {
+			// The backend looks the struct up under the exact directive text, so
+			// that is the name the field list is registered under.
+			binding = strings.TrimSpace(binding)
+			if binding == "" || index[binding] {
+				continue
+			}
+			var fields []StructFieldIR
+			var found bool
+			for _, name := range qualifiedStructCandidates(binding) {
+				if index[name] {
+					continue
+				}
+				if fields, found = qualifiedStructFields(ir, imported, name); found {
+					break
+				}
+			}
+			if !found {
+				continue
+			}
+			index[binding] = true
+			ir.Structs = append(ir.Structs, StructIR{Name: binding, Fields: fields})
+		}
+	}
+}
+
+// qualifiedStructCandidates lists the spellings a binding may be looked up under:
+// the raw directive text, the de-pointered form and, for a package-qualified
+// type, the bare type name.
+func qualifiedStructCandidates(binding string) []string {
+	binding = strings.TrimSpace(binding)
+	if binding == "" {
+		return nil
+	}
+	out := []string{binding}
+	trimmed := strings.TrimPrefix(binding, "*")
+	if trimmed != binding {
+		out = append(out, trimmed)
+	}
+	if _, name, ok := strings.Cut(trimmed, "."); ok {
+		out = append(out, name)
+	}
+	return out
+}
+
+// qualifiedStructFields resolves one package-qualified struct name through the
+// spec file's qualifier map and returns its field list.
+func qualifiedStructFields(ir *ActorSpecIR, imported map[string]*types.Package, name string) ([]StructFieldIR, bool) {
+	qualifier, typeName, ok := strings.Cut(name, ".")
+	if !ok {
+		return nil, false
+	}
+	path, ok := ir.Imports[qualifier]
+	if !ok {
+		return nil, false
+	}
+	pkg := imported[path]
+	if pkg == nil {
+		return nil, false
+	}
+	obj := pkg.Scope().Lookup(typeName)
+	if obj == nil {
+		return nil, false
+	}
+	named, ok := obj.Type().(*types.Named)
+	if !ok {
+		return nil, false
+	}
+	st, ok := named.Underlying().(*types.Struct)
+	if !ok {
+		return nil, false
+	}
+	fields := make([]StructFieldIR, 0, st.NumFields())
+	for i := 0; i < st.NumFields(); i++ {
+		field := st.Field(i)
+		fields = append(fields, StructFieldIR{
+			Name:   field.Name(),
+			GoType: types.TypeString(field.Type(), func(*types.Package) string { return "" }),
+		})
+	}
+	return fields, true
+}
+
 // findTypeSpec locates a type declaration in the file, then anywhere in the
 // package.
 func (p *parsedSpec) findTypeSpec(name string) *ast.TypeSpec {
@@ -1034,6 +1142,12 @@ func (p *parsedSpec) parseStmt(stmt ast.Stmt, ctx *lowerCtx) (StageIR, error) {
 	case *ast.ReturnStmt:
 		ret := ReturnIR{Line: line, Col: col}
 		for _, result := range s.Results {
+			if typeName, ok := p.domainRespType(result); ok {
+				ctx.action.DomainResp = true
+				if ctx.action.DomainRespType == "" {
+					ctx.action.DomainRespType = typeName
+				}
+			}
 			ret.Values = append(ret.Values, p.expr(result))
 		}
 		ctx.action.Returns = append(ctx.action.Returns, ret)
@@ -1097,6 +1211,9 @@ func (p *parsedSpec) parseAssignParts(targets, values []ast.Expr, operator strin
 			if op, field, ok := p.containerOp(call, ctx.roles); ok {
 				stage.ContainerOp = op
 				stage.Field = field
+				if op == OpSeqPrepend && len(stage.Values) == 1 && stage.Values[0].Kind == ExprCall {
+					p.normalizeSeqPrepend(stage.Values[0].Args, call, ctx.roles)
+				}
 			}
 		}
 	}
@@ -1233,6 +1350,9 @@ func (p *parsedSpec) parseCallStmt(call *ast.CallExpr, ctx *lowerCtx, line, col 
 		return StageIR{Kind: StageEffectsCall, Call: &record, Role: RoleEffects, Line: line, Col: col}
 	}
 	if op, field, ok := p.containerOp(call, ctx.roles); ok {
+		if op == OpSeqPrepend {
+			p.normalizeSeqPrepend(record.Args, call, ctx.roles)
+		}
 		return StageIR{Kind: StageContainerOp, Call: &record, ContainerOp: op, Field: field, Line: line, Col: col}
 	}
 	return StageIR{Kind: StageExpr, Call: &record, Line: line, Col: col}
@@ -1282,11 +1402,29 @@ func (p *parsedSpec) containerOp(call *ast.CallExpr, roles *declRoles) (string, 
 	if !known || len(call.Args) == 0 {
 		return "", "", false
 	}
-	field, ok := p.ctrlFieldOf(roles, call.Args[0])
-	if !ok {
-		return "", "", false
+	if field, ok := p.ctrlFieldOf(roles, call.Args[0]); ok {
+		return op, field, true
 	}
-	return op, field, true
+	// actorspec.SeqPrepend keeps its idiomatic item-first Go signature, so the
+	// mutated control sequence may be the second argument.
+	if op == OpSeqPrepend && len(call.Args) == 2 {
+		if field, ok := p.ctrlFieldOf(roles, call.Args[1]); ok {
+			return op, field, true
+		}
+	}
+	return "", "", false
+}
+
+// normalizeSeqPrepend reorders an item-first actorspec.SeqPrepend call into the
+// container-first argument order every container-write backend expects.
+func (p *parsedSpec) normalizeSeqPrepend(args []ExprIR, call *ast.CallExpr, roles *declRoles) {
+	if len(args) != 2 || len(call.Args) != 2 {
+		return
+	}
+	if _, ok := p.ctrlFieldOf(roles, call.Args[0]); ok {
+		return
+	}
+	args[0], args[1] = args[1], args[0]
 }
 
 var containerOpNames = map[string]string{
@@ -1296,6 +1434,7 @@ var containerOpNames = map[string]string{
 	"SeqAppend":  OpSeqAppend,
 	"SeqPrepend": OpSeqPrepend,
 	"SeqRemove":  OpSeqRemove,
+	"SeqTail":    OpSeqTail,
 }
 
 func (p *parsedSpec) callIR(call *ast.CallExpr, line, col int) CallIR {
@@ -1437,6 +1576,23 @@ func (p *parsedSpec) renderNode(node ast.Node) string {
 
 // typeString renders a Go type as written, without package paths for the spec
 // package itself.
+// importAlias reports the alias the spec file declares for an import path so
+// the generated code can keep reusing the spec's own qualifier spelling.
+func (p *parsedSpec) importAlias(path string) (string, bool) {
+	for _, spec := range p.file.Imports {
+		importPath, err := strconv.Unquote(spec.Path.Value)
+		if err != nil || importPath != path || spec.Name == nil {
+			continue
+		}
+		switch spec.Name.Name {
+		case "", "_", ".":
+			return "", false
+		}
+		return spec.Name.Name, true
+	}
+	return "", false
+}
+
 func (p *parsedSpec) typeString(node ast.Expr) string {
 	typ := p.info.TypeOf(node)
 	if typ == nil {
@@ -1445,6 +1601,12 @@ func (p *parsedSpec) typeString(node ast.Expr) string {
 	return types.TypeString(typ, func(pkg *types.Package) string {
 		if pkg == nil || (p.pkg.Types != nil && pkg.Path() == p.pkg.Types.Path()) {
 			return ""
+		}
+		// The generated code reuses the spec file's own import aliases, so a
+		// spec that aliases a package (regtypes ".../internal/actor/registry")
+		// keeps that alias through parsing, generation and the import block.
+		if alias, ok := p.importAlias(pkg.Path()); ok {
+			return alias
 		}
 		return pkg.Name()
 	})
@@ -1565,6 +1727,23 @@ func (p *parsedSpec) outcomeTypeName(call *ast.CallExpr) string {
 		}
 		return pkg.Name()
 	})
+}
+
+// domainRespType reports the TResp of an `actorspec.DomainResp[TResp]()` return
+// marker, which forwards the rich response the last Domain mutation produced.
+func (p *parsedSpec) domainRespType(e ast.Expr) (string, bool) {
+	call, ok := e.(*ast.CallExpr)
+	if !ok || len(call.Args) != 0 {
+		return "", false
+	}
+	ref, ok := p.resolveCall(call)
+	if !ok || ref.recv != nil || !p.isActorspecFunc(ref, "DomainResp") {
+		return "", false
+	}
+	if index, ok := call.Fun.(*ast.IndexExpr); ok {
+		return p.renderNode(index.Index), true
+	}
+	return "", true
 }
 
 // directive returns the payload of `//<name> ...` inside a comment group.

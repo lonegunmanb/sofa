@@ -807,3 +807,36 @@ func Eval() {
 		})
 	}
 }
+
+// TestHooksPurity_CutoverGenDomainPackage proves the purity gate also covers the
+// post-cutover domain package internal/actor/gen/<name>/domain that slices 129c
+// and 129d generate, so the migrated pure cores stay under HP001-HP005.
+func TestHooksPurity_CutoverGenDomainPackage(t *testing.T) {
+	const body = `
+import "sync"
+
+func Eval() {
+	var mu sync.Mutex
+	_ = mu
+}
+`
+	src := func(pkgName string) string { return "package " + pkgName + "\n" + body }
+
+	const (
+		genDomain    = "github.com/lonegunmanb/sofa/internal/actor/gen/merge/domain"
+		genNotDomain = "github.com/lonegunmanb/sofa/internal/actor/gen/merge/domainish"
+	)
+
+	got := runScratchAt(t, scratchOptions{pkgPath: genDomain, imp: importer.Default()}, src("domain"))
+	if len(got) != 1 {
+		t.Fatalf("diagnostics = %v, want 1 HP001 for %s", got, genDomain)
+	}
+	if !strings.HasPrefix(got[0].msg, "[HP001]") {
+		t.Fatalf("unexpected diagnostic %q", got[0].msg)
+	}
+
+	got = runScratchAt(t, scratchOptions{pkgPath: genNotDomain, imp: importer.Default()}, src("domainish"))
+	if len(got) != 0 {
+		t.Fatalf("diagnostics = %v, want none for %s", got, genNotDomain)
+	}
+}

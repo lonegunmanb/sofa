@@ -8,6 +8,7 @@ import (
 	"github.com/hashicorp/hcl/v2"
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/sofa/internal/plan"
+	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	trapspec "github.com/lonegunmanb/sofa/internal/trap/spec"
 	"github.com/zclconf/go-cty/cty"
 )
@@ -810,6 +811,69 @@ func evalPollTrapNumber(local *hcl.EvalContext, in PollTrapEvalInput, source str
 		return cty.NilVal, fmt.Errorf("applyeval: after step %q pr_number must evaluate to a number, got %s", in.Step.Address, valueTypeName(val))
 	}
 	return val, nil
+}
+
+// EvalAfterActionTolerations resolves the `tolerations` of one action after step. An
+// empty `tolerations_expr` returns the plan-time static list; otherwise the recorded
+// expression is re-evaluated against the caller and this chain's predecessors, and the
+// resulting token set must be wholly known and valid.
+func EvalAfterActionTolerations(
+	baseCtx *hcl.EvalContext,
+	currentPlan *plan.Plan,
+	step AfterStepSpec,
+	caller CallerState,
+	predecessors []AfterStepOutput,
+) ([]string, error) {
+	return evalAfterTolerations(baseCtx, currentPlan, step, caller, predecessors)
+}
+
+// EvalPollTrapTolerations resolves the `tolerations` of one polling trap after step with
+// the same static/deferred semantics as EvalAfterActionTolerations.
+func EvalPollTrapTolerations(
+	baseCtx *hcl.EvalContext,
+	currentPlan *plan.Plan,
+	step AfterStepSpec,
+	caller CallerState,
+	predecessors []AfterStepOutput,
+) ([]string, error) {
+	return evalAfterTolerations(baseCtx, currentPlan, step, caller, predecessors)
+}
+
+func evalAfterTolerations(
+	baseCtx *hcl.EvalContext,
+	currentPlan *plan.Plan,
+	step AfterStepSpec,
+	caller CallerState,
+	predecessors []AfterStepOutput,
+) ([]string, error) {
+	if baseCtx == nil {
+		return nil, fmt.Errorf("applyeval: eval context is nil")
+	}
+	if currentPlan == nil {
+		return nil, fmt.Errorf("applyeval: plan is nil")
+	}
+	node, err := findAfterNode(currentPlan, step)
+	if err != nil {
+		return nil, err
+	}
+	source := readStringAttr(node.Config, "tolerations_expr")
+	static := readStringSliceAttr(node.Config, "tolerations")
+	if strings.TrimSpace(source) == "" {
+		return static, nil
+	}
+	local, err := newAfterStepContext(baseCtx, step, caller, predecessors)
+	if err != nil {
+		return nil, err
+	}
+	val, err := evalAfterExpression(local, source, "tolerations", step)
+	if err != nil {
+		return nil, err
+	}
+	tokens, _, err := corespec.EvalTolerationsValue(val, step.Address+" tolerations", false)
+	if err != nil {
+		return nil, err
+	}
+	return tokens, nil
 }
 
 // readAttrValue returns one attribute value or cty.NilVal when present as unknown/null-free

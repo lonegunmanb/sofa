@@ -96,7 +96,11 @@ func validateToolActionConfig(cfg ActionConfig, info workerspec.ModuleToolInfo) 
 	for name, configType := range configAttributes {
 		inputType, ok := inputAttributes[name]
 		if !ok {
-			details[name] = fmt.Sprintf("unsupported attribute %q", name)
+			detail := fmt.Sprintf("unsupported attribute %q", name)
+			if name == "tolerations" {
+				detail += " (move tolerations to the top level of the action block)"
+			}
+			details[name] = detail
 			continue
 		}
 		if configType == cty.DynamicPseudoType {

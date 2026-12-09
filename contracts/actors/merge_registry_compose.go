@@ -1,6 +1,9 @@
 package actors
 
-import "github.com/lonegunmanb/sofa/internal/actorspec"
+import (
+	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/actorspec"
+)
 
 // Compose declaration for the M2b cross-actor cluster. The file is not an actor
 // spec: `sofa-spec-gen --compose` reads the `//sofa:compose` header, the
@@ -27,22 +30,25 @@ import "github.com/lonegunmanb/sofa/internal/actorspec"
 
 // RegistryActorBindings is the callee side of the cluster interaction graph.
 // Each method is a type-level anchor: the cluster generator resolves the
-// cross-actor call from the AST, so the bindings are never executed.
+// cross-actor call from the AST, so the bindings are never executed. They name
+// the frozen production protocol types of the shared registry package, so a
+// rename of ProcessRegistryActor's shared DTOs breaks this package at compile
+// time.
 type RegistryActorBindings struct{}
 
 // OnClaimSlot binds ProcessRegistryActor.OnClaimSlot.
-func (RegistryActorBindings) OnClaimSlot(req ClaimSlotRequest) ClaimSlotAck {
-	return ClaimSlotAck{}
+func (RegistryActorBindings) OnClaimSlot(req *regtypes.ClaimSlotReq) *regtypes.ClaimSlotResp {
+	return &regtypes.ClaimSlotResp{}
 }
 
 // OnReleaseSlot binds ProcessRegistryActor.OnReleaseSlot.
-func (RegistryActorBindings) OnReleaseSlot(req ReleaseSlotRequest) ReleaseSlotAck {
-	return ReleaseSlotAck{}
+func (RegistryActorBindings) OnReleaseSlot(req *regtypes.ReleaseSlotReq) *regtypes.ReleaseSlotResp {
+	return &regtypes.ReleaseSlotResp{}
 }
 
 // OnReportSuspect binds ProcessRegistryActor.OnReportSuspect.
-func (RegistryActorBindings) OnReportSuspect(req ReportSuspectRequest) ReportSuspectAck {
-	return ReportSuspectAck{}
+func (RegistryActorBindings) OnReportSuspect(req *regtypes.ReportSuspectReq) *regtypes.ReportSuspectResp {
+	return &regtypes.ReportSuspectResp{}
 }
 
 // ClusterEnv is the environment assumption the cluster liveness property needs:

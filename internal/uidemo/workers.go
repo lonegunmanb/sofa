@@ -2,15 +2,23 @@ package uidemo
 
 import (
 	"context"
+	"errors"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
+	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 )
 
-// DemoWorkers implements server.WorkerLister with a realistic heterogeneous cluster snapshot.
+// DemoWorkers implements server.WorkerLister and server.WorkerTaintUpdater with a realistic
+// heterogeneous cluster snapshot whose taint sets can be mutated from the dashboard.
 type DemoWorkers struct {
 	now func() time.Time
+
+	mu     sync.Mutex
+	taints map[string][]string
 }
 
 // NewDemoWorkers returns a WorkerLister seeded with CPU, GPU/MIG, draining, and pending-claim fixtures.
@@ -18,7 +26,95 @@ func NewDemoWorkers(now func() time.Time) *DemoWorkers {
 	if now == nil {
 		now = func() time.Time { return time.Now().UTC() }
 	}
-	return &DemoWorkers{now: now}
+	return &DemoWorkers{
+		now: now,
+		// One worker starts tainted so the dashboard can demonstrate the taint pills, the
+		// placement-rejection funnel and the clear-taint action without any setup.
+		taints: map[string][]string{
+			"worker-gpu-h100-01": {"canary"},
+		},
+	}
+}
+
+// UpdateTaints mirrors the ProcessRegistryActor domain semantics for the in-memory demo fleet.
+func (w *DemoWorkers) UpdateTaints(_ context.Context, req *registry.UpdateTaintsReq) (*registry.UpdateTaintsResp, error) {
+	if req == nil {
+		return nil, errors.New("uidemo: update taints request is nil")
+	}
+	processID := strings.TrimSpace(req.ProcessID)
+	if processID == "" {
+		return nil, errors.New("uidemo: process_id is required for a taint update")
+	}
+	if !isDemoWorker(processID) {
+		return nil, registry.ErrWorkerNotFound
+	}
+	mode := req.Mode
+	if mode == "" {
+		mode = registry.TaintUpdateModeSet
+	}
+	switch mode {
+	case registry.TaintUpdateModeSet, registry.TaintUpdateModeAdd, registry.TaintUpdateModeRemove:
+	default:
+		return nil, errors.New("uidemo: taint update mode must be set, add or remove")
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	previous := append([]string{}, w.taints[processID]...)
+	next := append([]string{}, req.Taints...)
+	if mode != registry.TaintUpdateModeSet {
+		next = append([]string{}, previous...)
+	}
+	next = append(next, req.Add...)
+	if len(req.Remove) > 0 {
+		kept := next[:0]
+		for _, token := range next {
+			drop := false
+			for _, removed := range req.Remove {
+				if token == removed {
+					drop = true
+					break
+				}
+			}
+			if !drop {
+				kept = append(kept, token)
+			}
+		}
+		next = kept
+	}
+	normalized, err := spec.NormalizeTaintSet(next)
+	if err != nil {
+		return nil, err
+	}
+	w.taints[processID] = normalized
+	taints := append([]string{}, normalized...)
+	return &registry.UpdateTaintsResp{
+		ProcessID: processID,
+		Taints:    taints,
+		Tainted:   len(taints) > 0,
+		Updated:   !sameDemoTaints(previous, taints),
+	}, nil
+}
+
+func isDemoWorker(processID string) bool {
+	switch processID {
+	case "worker-gpu-h100-01", "worker-cpu-build-02", "worker-arm64-mac-03":
+		return true
+	default:
+		return false
+	}
+}
+
+func sameDemoTaints(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
@@ -244,10 +340,18 @@ func (w *DemoWorkers) ListProcesses(_ context.Context, _ *registry.ListProcesses
 		},
 	}
 
-	return &registry.ListProcessesResp{
+	resp := &registry.ListProcessesResp{
 		Processes:    []registry.ProcessRecord{gpuNode, cpuNode, suspectNode},
 		Leases:       leases,
 		PendingQueue: pendingQueue,
 		ActiveDrain:  activeDrain,
-	}, nil
+	}
+	w.mu.Lock()
+	for i := range resp.Processes {
+		if tokens, ok := w.taints[resp.Processes[i].ProcessID]; ok {
+			resp.Processes[i].Taints = append([]string{}, tokens...)
+		}
+	}
+	w.mu.Unlock()
+	return resp, nil
 }

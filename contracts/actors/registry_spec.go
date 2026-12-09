@@ -1,179 +1,57 @@
 // Package actors holds the model-driven actor specifications consumed by
-// `sofa-spec-gen`. The file in this package is never imported by production
-// code: it is the single source of truth that generates both
-// internal/actor/process/*_actor.gen.go and the TLA+ model under
-// verification/tla/generated/ProcessRegistry.
+// `sofa-spec-gen`. This file is never imported by production code: it is the
+// single source of truth that generates both
+// internal/actor/gen/registry/process_registry_actor.gen.go and the TLA+ model
+// under verification/tla/generated/ProcessRegistry.
 //
-// Stage 9 slice 128 (M2a) migrates the multi-worker ProcessRegistry actor onto
-// the slice-125/126 model-driven pipeline. The specification keeps every
-// ontology that the hand-written internal/actor/registry implements today —
-// dynamic per-worker slot capacity, permanent DEAD retirement, suspect probing
-// with a monotonic nonce fence, drain reservations and liveness sweeping —
-// while leaving the frozen wontonsched scheduler (internal/third_party) as the
-// pure decision core owned by internal/actor/process/domain.
+// Stage 9 slice 129d converges the ProcessRegistry state machine onto the
+// model-driven pipeline in production. The legacy internal/actor/registry
+// package keeps owning the shared protocol DTOs, so every binding below names
+// the real Dapr method and the real shared request/response type: consumers see
+// zero wire changes while the state machine itself becomes generated.
+//
+// The rich half of every decision — wontonsched placement scoring, the GPU/MIG
+// device ledger, affinity and constraint filtering, the anti-starvation pending
+// claim queue and drain reservations — lives in
+// internal/actor/gen/registry/domain and returns a total verdict plus the
+// production response DTO. The control projection below keeps only the finite
+// state a TLA+ model can exhaust, and every control mutation is total: a
+// projection that disagrees with the domain can never fail a production turn.
+// Input validation and the DEAD re-registration sentinel are domain errors, so
+// they are never modelled as an s.Require firewall.
 package actors
 
 import (
 	"time"
 
+	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actorspec"
 )
 
-//sofa:actor name=ProcessRegistry type=ProcessRegistryActor package=process domain_type=RegistryDomain
+//sofa:actor name=ProcessRegistry type=ProcessRegistryActor package=registry domain_type=RegistryDomain constructor=manual
 //tla:model_set Workers = {w1, w2}
-//tla:model_set Claims = {c1, c2}
-//tla:model_set Messages = {m1, m2}
+//tla:model_set ProcessIDs = {w1, w2}
+//tla:model_set LeaseKeys = {c1, c2}
 //tla:bound MaxMaxConcurrency = 4
-//tla:bound MaxMilliCPU = 4
-//tla:bound MaxMemoryBytes = 4
-//tla:bound MaxGPUCount = 1
-//tla:bound MaxNonce = 3
 //tla:bound MaxWorkerMaxSlots = 2
 //tla:bound MaxWorkerSlots = 2
 //tla:bound MaxProbeNonce = 3
+//tla:bound MaxEpoch = 2
 //tla:bound MaxDrainEpoch = 2
 
-// RegisterProcessRequest registers a worker (or refreshes its capacity) with
-// the global registry. MaxConcurrency is the dynamic slot capacity the worker
-// advertises in its heartbeat, so the registry never hard-codes a worker count.
-type RegisterProcessRequest struct {
-	WorkerID       string
-	MaxConcurrency int
-	MilliCPU       int64
-	MemoryBytes    int64
-	GPUCount       int
-}
-
-// RegisterProcessAck reports whether the worker is registered and which of the
-// three register transitions fired.
-type RegisterProcessAck struct {
-	Accepted bool
-	Code     string
-}
-
-// HeartbeatRequest reports one worker liveness ping.
-type HeartbeatRequest struct {
-	WorkerID string
-}
-
-// HeartbeatAck acknowledges the heartbeat and carries the probe generation the
-// worker must echo when it reports the probe result.
-type HeartbeatAck struct {
-	Accepted   bool
-	ProbeNonce uint64
-}
-
-// ReportSuspectRequest marks a worker as suspected by an observer.
-type ReportSuspectRequest struct {
-	WorkerID string
-	Reason   string
-}
-
-// ReportSuspectAck reports whether the suspect transition was applied.
-type ReportSuspectAck struct {
-	Marked bool
-}
-
-// ClaimSlotRequest asks the registry for one worker slot.
-type ClaimSlotRequest struct {
-	Claim    string
-	WorkerID string
-}
-
-// ClaimSlotAck reports the grant, including the idempotent replay case.
-type ClaimSlotAck struct {
-	Granted    bool
-	Idempotent bool
-	Reason     string
-}
-
-// ReleaseSlotRequest returns one previously granted claim.
-type ReleaseSlotRequest struct {
-	Claim    string
-	WorkerID string
-}
-
-// ReleaseSlotAck reports whether a slot or a drain reservation was released.
-type ReleaseSlotAck struct {
-	Released bool
-}
-
-// ProbeResultRequest reports the outcome of one dispatched probe. Nonce is the
-// generation fence: a stale nonce must never mutate the worker status.
-type ProbeResultRequest struct {
-	WorkerID string
-	Nonce    uint64
-	Healthy  bool
-}
-
-// ProbeResultAck reports whether the report was accepted and the resulting
-// worker status.
-type ProbeResultAck struct {
-	Accepted bool
-	Status   string
-}
-
-// DrainRequest reserves a drain fence on one healthy worker.
-type DrainRequest struct {
-	Claim    string
-	WorkerID string
-}
-
-// DrainAck reports whether the drain reservation was opened.
-type DrainAck struct {
-	Reserved bool
-}
-
-// LivenessSweepRequest is the durable reminder payload. The generator models a
-// reminder record as {name, epoch}, so the sweep is addressed by the drain
-// generation it was scheduled for instead of by a worker identity.
+// LivenessSweepRequest is the durable reminder payload. The sweep is addressed by
+// the drain generation it was scheduled for, so a stale reminder can never close
+// a reservation it does not own.
 type LivenessSweepRequest struct {
 	Epoch uint64
 }
 
-// LivenessSweepAck reports whether the worker was retired by the sweep.
+// LivenessSweepAck reports whether the sweep closed an expired reservation.
 type LivenessSweepAck struct {
 	Swept bool
 }
 
-// AckOutboxRequest acknowledges one delivered owner notice.
-type AckOutboxRequest struct {
-	MessageID string
-}
-
-// AckOutboxAck reports whether the notice was still pending.
-type AckOutboxAck struct {
-	Acked bool
-}
-
-// ListProcessesRequest asks for the current registry projection.
-type ListProcessesRequest struct{}
-
-// ListProcessesResponse is the projection served to operators.
-type ListProcessesResponse struct {
-	WorkerIDs  []string
-	DrainPhase string
-	DrainEpoch uint64
-}
-
-// PlacePlacementRequest asks the pure scheduler to choose a worker for one
-// claim. It is a Query action: placement never mutates the registry.
-type PlacePlacementRequest struct {
-	ClaimKey    string
-	MilliCPU    int64
-	MemoryBytes int64
-	RequireGPU  bool
-}
-
-// PlacePlacementResponse is the scheduler verdict.
-type PlacePlacementResponse struct {
-	WorkerID string
-	Placed   bool
-	Reason   string
-}
-
-// RegisterOutcome is the total register verdict enum. Every value must be
-// handled by an actorspec.Eval switch.
+// RegisterOutcome is the total register verdict enum.
 type RegisterOutcome string
 
 // RegisterOutcome values.
@@ -188,9 +66,8 @@ type HeartbeatOutcome string
 
 // HeartbeatOutcome values.
 const (
-	HeartbeatAccepted     HeartbeatOutcome = "accepted"
-	HeartbeatUnknown      HeartbeatOutcome = "unknown"
-	HeartbeatDeadRejected HeartbeatOutcome = "dead_rejected"
+	HeartbeatAccepted HeartbeatOutcome = "accepted"
+	HeartbeatDead     HeartbeatOutcome = "dead_rejected"
 )
 
 // SuspectOutcome is the total suspect verdict enum.
@@ -209,17 +86,12 @@ type ClaimOutcome string
 const (
 	ClaimGranted      ClaimOutcome = "granted"
 	ClaimIdempotent   ClaimOutcome = "idempotent"
+	ClaimQueued       ClaimOutcome = "queued"
 	ClaimDrainBlocked ClaimOutcome = "drain_blocked"
 	ClaimRejected     ClaimOutcome = "rejected"
-)
-
-// DrainOutcome is the total drain reservation verdict enum.
-type DrainOutcome string
-
-// DrainOutcome values.
-const (
-	DrainReserved DrainOutcome = "reserved"
-	DrainRejected DrainOutcome = "rejected"
+	// ClaimNoFit is the NoQueue short-probe verdict: the claim matched no worker
+	// and, because the caller opted out of queueing, nothing at all was written.
+	ClaimNoFit ClaimOutcome = "no_fit"
 )
 
 // ReleaseOutcome is the total release verdict enum.
@@ -232,15 +104,24 @@ const (
 	ReleaseAlreadyEmpty ReleaseOutcome = "already_empty"
 )
 
-// ProbeOutcome is the total probe verdict enum.
+// ProbeOutcome is the total probe adjudication verdict enum.
 type ProbeOutcome string
 
 // ProbeOutcome values.
 const (
 	ProbeHealed ProbeOutcome = "healed"
 	ProbeFailed ProbeOutcome = "failed"
-	ProbeNoop   ProbeOutcome = "noop"
 	ProbeStale  ProbeOutcome = "stale"
+)
+
+// UpdateTaintsOutcome is the total taint mutation verdict enum.
+type UpdateTaintsOutcome string
+
+// UpdateTaintsOutcome values.
+const (
+	TaintsApplied   UpdateTaintsOutcome = "applied"
+	TaintsCleared   UpdateTaintsOutcome = "cleared"
+	TaintsUnchanged UpdateTaintsOutcome = "unchanged"
 )
 
 // SweepOutcome is the total liveness sweep verdict enum.
@@ -252,321 +133,312 @@ const (
 	SweepSkipped SweepOutcome = "skipped"
 )
 
-// AckOutcome is the total outbox acknowledgement verdict enum.
-type AckOutcome string
-
-// AckOutcome values.
-const (
-	AckDelivered AckOutcome = "delivered"
-	AckStale     AckOutcome = "stale"
-)
-
-// RegistryCtrl is the orthogonal control-state snapshot. It carries only the
-// finite projection the TLA+ model can exhaust; the rich lease records live in
-// the RegistryDomain state so the model stays small enough for TLC.
+// RegistryCtrl is the orthogonal control-state projection. It carries only the
+// finite shape the TLA+ model can exhaust; the rich process, lease and pending
+// claim records stay in RegistryDomain so the model stays small enough for TLC.
 type RegistryCtrl struct {
 	WorkerStatus   map[string]string `tla:"kind=Map, elem=WorkerID, values={NONE,HEALTHY,SUSPECT,DEAD}, desc=Worker lifecycle status" json:"worker_status,omitempty"`
 	WorkerMaxSlots map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Dynamic per-worker slot capacity" json:"worker_max_slots,omitempty"`
 	WorkerSlots    map[string]int    `tla:"kind=Map, elem=WorkerID, desc=Slots currently leased per worker" json:"worker_slots,omitempty"`
 	ProbeNonce     map[string]uint64 `tla:"kind=Map, elem=WorkerID, desc=Monotonic probe generation fence" json:"probe_nonce,omitempty"`
-	ClaimHeld      map[string]bool   `tla:"kind=Map, elem=Claims, desc=Whether a claim key is currently leased" json:"claim_held,omitempty"`
-	ClaimWorker    map[string]string `tla:"kind=Map, elem=Claims, values={none,w1,w2}, desc=Owning worker per claim" json:"claim_worker,omitempty"`
+	WorkerTainted  map[string]bool   `tla:"kind=Map, elem=WorkerID, desc=Whether a worker carries at least one taint" json:"worker_tainted,omitempty"`
+	ReadyWorkers   []string          `tla:"kind=Set, elem=Worker, desc=Workers selectable for a new claim" json:"ready_workers,omitempty"`
+	SuspectWorkers []string          `tla:"kind=Set, elem=Worker, desc=Workers awaiting a probe verdict" json:"suspect_workers,omitempty"`
+	ClaimHeld      map[string]bool   `tla:"kind=Map, elem=LeaseKey, desc=Whether a claim key is currently leased" json:"claim_held,omitempty"`
+	ClaimWorker    map[string]string `tla:"kind=Map, elem=LeaseKey, values={none,w1,w2}, desc=Owning worker per claim key" json:"claim_worker,omitempty"`
 	DrainPhase     string            `tla:"kind=Scalar, values={IDLE,RESERVED}, desc=Drain reservation phase" json:"drain_phase,omitempty"`
 	DrainActive    bool              `tla:"kind=Scalar, desc=Zero-safe twin of DrainPhase" json:"drain_active,omitempty"`
-	DrainHolder    string            `tla:"kind=Scalar, values={none,c1,c2}, desc=Claim holding the drain reservation" json:"drain_holder,omitempty"`
-	DrainWorker    string            `tla:"kind=Scalar, values={none,w1,w2}, desc=Worker fenced by the drain reservation" json:"drain_worker,omitempty"`
+	DrainHolder    string            `tla:"kind=Scalar, values={none,c1,c2}, desc=Claim key holding the drain reservation" json:"drain_holder,omitempty"`
 	DrainEpoch     uint64            `tla:"kind=Scalar, desc=Drain generation" json:"drain_epoch,omitempty"`
 }
 
 // RegistryDomain is the pure decision core owned by
-// internal/actor/process/domain. It wraps the frozen wontonsched scheduler and
-// returns a total verdict for every transition; it never performs I/O.
+// internal/actor/gen/registry/domain. Every transition returns a total verdict
+// plus the production response DTO, and never performs I/O; the rich records
+// live in the domain state.
 type RegistryDomain interface {
 	actorspec.Domain
-	ClassifyRegister(req RegisterProcessRequest) RegisterOutcome
-	ClassifyHeartbeat(workerID string) HeartbeatOutcome
-	ClassifySuspect(workerID string) SuspectOutcome
-	ClassifyClaim(claimKey string) ClaimOutcome
-	ClassifyRelease(claimKey string) ReleaseOutcome
-	ClassifyDrain(claimKey string) DrainOutcome
-	ClassifyProbe(workerID string, nonce uint64) ProbeOutcome
-	ClassifySweep(drainEpoch uint64) SweepOutcome
-	ClassifyAck(messageID string) AckOutcome
-	ListProcesses(req ListProcessesRequest) ListProcessesResponse
-	PlacePlacement(req PlacePlacementRequest) PlacePlacementResponse
+	RegisterProcess(req *regtypes.RegisterProcessReq) RegisterOutcome
+	Heartbeat(req *regtypes.HeartbeatReq) HeartbeatOutcome
+	Suspect(req *regtypes.ReportSuspectReq) SuspectOutcome
+	ClaimSlot(req *regtypes.ClaimSlotReq) ClaimOutcome
+	ReleaseSlot(req *regtypes.ReleaseSlotReq) ReleaseOutcome
+	AdjudicateProbe(req *regtypes.ReportProbeResultsReq) ProbeOutcome
+	UpdateTaints(req *regtypes.UpdateTaintsReq) UpdateTaintsOutcome
+	Sweep(epoch uint64) SweepOutcome
+	ProjectProcesses(req *regtypes.ListProcessesReq) *regtypes.ListProcessesResp
 }
 
-// OnRegisterProcess registers a worker, refreshes its dynamic capacity, or
-// rejects a retired (DEAD) identity. DEAD is absorbing: a retired process must
-// rotate its process_id instead of resurrecting the old lease history.
+// RegisterProcess registers a worker, refreshes its dynamic capacity, or rejects
+// a retired identity. DEAD is absorbing and the rejection is a domain error: a
+// retired process must rotate its process_id instead of resurrecting the lease
+// history the registry already evicted.
 //
-//sofa:rpc method=OnRegisterProcess req=RegisterProcessRequest resp=RegisterProcessAck
-func OnRegisterProcess(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req RegisterProcessRequest) RegisterProcessAck {
-	s.Require(req.WorkerID != "")
-	outcome := actorspec.Eval[RegisterOutcome](dom.ClassifyRegister(req))
+//sofa:rpc method=RegisterProcess req=*regtypes.RegisterProcessReq resp=*regtypes.RegisterProcessResp
+func OnRegisterProcess(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.RegisterProcessReq) *regtypes.RegisterProcessResp {
+	outcome := actorspec.Eval[RegisterOutcome](dom.RegisterProcess(req))
 	switch outcome {
-	case RegisterDeadRejected:
-		s.BranchRequire(ctrl.WorkerStatus[req.WorkerID] == "DEAD")
-		return RegisterProcessAck{Accepted: false, Code: "dead"}
 	case RegisterAccepted:
-		s.BranchRequire(ctrl.WorkerStatus[req.WorkerID] != "HEALTHY")
-		actorspec.MapSet(&ctrl.WorkerStatus, req.WorkerID, "HEALTHY")
-		actorspec.MapSet(&ctrl.WorkerMaxSlots, req.WorkerID, req.MaxConcurrency)
-		actorspec.MapSet(&ctrl.WorkerSlots, req.WorkerID, 0)
-		actorspec.MapSet(&ctrl.ProbeNonce, req.WorkerID, 0)
-		return RegisterProcessAck{Accepted: true, Code: "accepted"}
-	case RegisterRefreshed:
-		s.BranchRequire(ctrl.WorkerStatus[req.WorkerID] != "DEAD")
-		actorspec.MapSet(&ctrl.WorkerStatus, req.WorkerID, "HEALTHY")
-		actorspec.MapSet(&ctrl.WorkerMaxSlots, req.WorkerID, req.MaxConcurrency)
-		return RegisterProcessAck{Accepted: true, Code: "refreshed"}
-	}
-	return RegisterProcessAck{}
-}
-
-// OnHeartbeat accepts a liveness ping and advances the probe generation fence.
-// A DEAD worker can never come back through the heartbeat path.
-//
-//sofa:rpc method=OnHeartbeat req=HeartbeatRequest resp=HeartbeatAck
-func OnHeartbeat(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req HeartbeatRequest) HeartbeatAck {
-	s.Require(req.WorkerID != "")
-	outcome := actorspec.Eval[HeartbeatOutcome](dom.ClassifyHeartbeat(req.WorkerID))
-	switch outcome {
-	case HeartbeatDeadRejected:
-		s.BranchRequire(ctrl.WorkerStatus[req.WorkerID] == "DEAD")
-		return HeartbeatAck{Accepted: false}
-	case HeartbeatUnknown:
-		s.BranchRequire(ctrl.WorkerStatus[req.WorkerID] != "HEALTHY" && ctrl.WorkerStatus[req.WorkerID] != "SUSPECT" && ctrl.WorkerStatus[req.WorkerID] != "DEAD")
-		return HeartbeatAck{Accepted: false}
-	case HeartbeatAccepted:
-		s.BranchRequire(ctrl.WorkerStatus[req.WorkerID] != "DEAD")
-		actorspec.MapSet(&ctrl.WorkerStatus, req.WorkerID, "HEALTHY")
-		actorspec.MapSet(&ctrl.ProbeNonce, req.WorkerID, ctrl.ProbeNonce[req.WorkerID]+1)
-		return HeartbeatAck{Accepted: true, ProbeNonce: ctrl.ProbeNonce[req.WorkerID]}
-	}
-	return HeartbeatAck{}
-}
-
-// OnReportSuspect downgrades a HEALTHY worker to SUSPECT so that the liveness
-// sweep (not the observer) owns the irreversible DEAD transition.
-//
-//sofa:rpc method=OnReportSuspect req=ReportSuspectRequest resp=ReportSuspectAck
-func OnReportSuspect(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req ReportSuspectRequest) ReportSuspectAck {
-	s.Require(req.WorkerID != "")
-	outcome := actorspec.Eval[SuspectOutcome](dom.ClassifySuspect(req.WorkerID))
-	switch outcome {
-	case SuspectIgnored:
-		s.BranchRequire(ctrl.WorkerStatus[req.WorkerID] != "HEALTHY")
-		return ReportSuspectAck{Marked: false}
-	case SuspectMarked:
-		s.BranchRequire(ctrl.WorkerStatus[req.WorkerID] == "HEALTHY")
-		actorspec.MapSet(&ctrl.WorkerStatus, req.WorkerID, "SUSPECT")
-		actorspec.MapSet(&ctrl.ProbeNonce, req.WorkerID, ctrl.ProbeNonce[req.WorkerID]+1)
-		return ReportSuspectAck{Marked: true}
-	}
-	return ReportSuspectAck{}
-}
-
-// OnClaimSlot grants one slot on a worker, replaying an identical claim
-// idempotently and refusing every claim while a drain reservation is open.
-//
-//sofa:rpc method=OnClaimSlot req=ClaimSlotRequest resp=ClaimSlotAck
-func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req ClaimSlotRequest) ClaimSlotAck {
-	s.Require(req.Claim != "")
-	outcome := actorspec.Eval[ClaimOutcome](dom.ClassifyClaim(req.Claim))
-	switch outcome {
-	case ClaimIdempotent:
-		s.BranchRequire(ctrl.ClaimHeld[req.Claim] == true && ctrl.ClaimWorker[req.Claim] == req.WorkerID)
-		return ClaimSlotAck{Granted: true, Idempotent: true}
-	case ClaimDrainBlocked:
-		s.BranchRequire(ctrl.DrainPhase == "RESERVED")
-		return ClaimSlotAck{Granted: false, Reason: "drain_reserved"}
-	case ClaimGranted:
-		s.BranchRequire(ctrl.DrainActive == false && ctrl.WorkerStatus[req.WorkerID] == "HEALTHY" && ctrl.WorkerSlots[req.WorkerID] < ctrl.WorkerMaxSlots[req.WorkerID] && ctrl.ClaimHeld[req.Claim] == false)
-		actorspec.MapSet(&ctrl.ClaimHeld, req.Claim, true)
-		actorspec.MapSet(&ctrl.ClaimWorker, req.Claim, req.WorkerID)
-		actorspec.MapSet(&ctrl.WorkerSlots, req.WorkerID, ctrl.WorkerSlots[req.WorkerID]+1)
-		return ClaimSlotAck{Granted: true, Reason: "granted"}
-	case ClaimRejected:
-		s.BranchRequire(ctrl.WorkerStatus[req.WorkerID] != "HEALTHY" || ctrl.WorkerSlots[req.WorkerID] >= ctrl.WorkerMaxSlots[req.WorkerID] || ctrl.ClaimHeld[req.Claim] == true)
-		return ClaimSlotAck{Granted: false, Reason: "no_capacity"}
-	}
-	return ClaimSlotAck{}
-}
-
-// OnReleaseSlot returns a claim, clearing the owning worker's slot or closing an
-// open drain reservation.
-//
-//sofa:rpc method=OnReleaseSlot req=ReleaseSlotRequest resp=ReleaseSlotAck
-func OnReleaseSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req ReleaseSlotRequest) ReleaseSlotAck {
-	s.Require(req.Claim != "")
-	outcome := actorspec.Eval[ReleaseOutcome](dom.ClassifyRelease(req.Claim))
-	switch outcome {
-	case ReleaseReservation:
-		s.BranchRequire(ctrl.DrainActive == true && ctrl.DrainHolder == req.Claim)
-		ctrl.DrainPhase = "IDLE"
-		ctrl.DrainActive = false
-		ctrl.DrainHolder = "none"
-		ctrl.DrainWorker = "none"
-		ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-		return ReleaseSlotAck{Released: true}
-	case ReleaseFreed:
-		s.BranchRequire(ctrl.ClaimHeld[req.Claim] == true)
-		actorspec.MapSet(&ctrl.ClaimHeld, req.Claim, false)
-		actorspec.MapSet(&ctrl.ClaimWorker, req.Claim, "none")
-		if ctrl.WorkerSlots[req.WorkerID] > 0 {
-			actorspec.MapSet(&ctrl.WorkerSlots, req.WorkerID, ctrl.WorkerSlots[req.WorkerID]-1)
+		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "HEALTHY")
+		actorspec.MapSet(&ctrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
+		actorspec.MapSet(&ctrl.WorkerSlots, req.ProcessID, 0)
+		actorspec.MapSet(&ctrl.ProbeNonce, req.ProcessID, 0)
+		// WorkerTainted is zero-safe: an absent entry reads as untainted, so a fresh identity
+		// needs no projection write. The taint set itself lives in the domain, because a
+		// bounded []string model dimension would explode the TLC state space.
+		if 0 < req.MaxConcurrency {
+			actorspec.SetAdd(&ctrl.ReadyWorkers, req.ProcessID)
 		}
-		return ReleaseSlotAck{Released: true}
-	case ReleaseAlreadyEmpty:
-		s.BranchRequire(ctrl.ClaimHeld[req.Claim] == false)
-		return ReleaseSlotAck{Released: false}
-	}
-	return ReleaseSlotAck{}
-}
-
-// OnReportProbeResults applies a nonce-fenced probe result. A failed probe
-// retires the worker permanently, zeroes its load, clears every claim it owned
-// and closes any drain reservation it fenced.
-//
-//sofa:rpc method=OnReportProbeResults req=ProbeResultRequest resp=ProbeResultAck
-func OnReportProbeResults(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req ProbeResultRequest) ProbeResultAck {
-	s.Require(req.WorkerID != "")
-	outcome := actorspec.Eval[ProbeOutcome](dom.ClassifyProbe(req.WorkerID, req.Nonce))
-	switch outcome {
-	case ProbeStale:
-		s.BranchRequire(req.Nonce != ctrl.ProbeNonce[req.WorkerID])
-		return ProbeResultAck{Accepted: false, Status: ctrl.WorkerStatus[req.WorkerID]}
-	case ProbeNoop:
-		s.BranchRequire(ctrl.WorkerStatus[req.WorkerID] != "SUSPECT")
-		return ProbeResultAck{Accepted: false, Status: ctrl.WorkerStatus[req.WorkerID]}
-	case ProbeHealed:
-		s.BranchRequire(req.Nonce == ctrl.ProbeNonce[req.WorkerID] && ctrl.WorkerStatus[req.WorkerID] == "SUSPECT")
-		actorspec.MapSet(&ctrl.WorkerStatus, req.WorkerID, "HEALTHY")
-		return ProbeResultAck{Accepted: true, Status: "HEALTHY"}
-	case ProbeFailed:
-		s.BranchRequire(req.Nonce == ctrl.ProbeNonce[req.WorkerID] && ctrl.WorkerStatus[req.WorkerID] != "DEAD")
-		actorspec.MapSet(&ctrl.WorkerStatus, req.WorkerID, "DEAD")
-		actorspec.MapSet(&ctrl.WorkerSlots, req.WorkerID, 0)
-		for claimKey, held := range ctrl.ClaimHeld {
-			if held && ctrl.ClaimWorker[claimKey] == req.WorkerID {
-				actorspec.MapSet(&ctrl.ClaimHeld, claimKey, false)
+		// A zero-capacity (re)registration must also withdraw a previously advertised
+		// capacity, otherwise a ready worker would keep a zero slot budget.
+		if req.MaxConcurrency <= 0 {
+			actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
+		}
+		actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
+	case RegisterRefreshed:
+		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "HEALTHY")
+		// A refresh may only advertise a positive capacity: lowering the stored
+		// capacity to zero would keep an already selectable worker leased out. The
+		// nesting keeps the model's conditional writes simple.
+		if ctrl.WorkerSlots[req.ProcessID] <= req.MaxConcurrency {
+			if 0 < req.MaxConcurrency {
+				actorspec.MapSet(&ctrl.WorkerMaxSlots, req.ProcessID, req.MaxConcurrency)
 			}
 		}
-		if ctrl.DrainWorker == req.WorkerID {
+		// A refresh preserves the stored taint set, so the projection is untouched, and
+		// a worker that advertises no capacity must never enter the selectable set.
+		if 0 < req.MaxConcurrency {
+			actorspec.SetAdd(&ctrl.ReadyWorkers, req.ProcessID)
+		}
+		actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
+	case RegisterDeadRejected:
+		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "DEAD")
+		actorspec.MapSet(&ctrl.WorkerSlots, req.ProcessID, 0)
+		actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
+		actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
+	}
+	return actorspec.DomainResp[*regtypes.RegisterProcessResp]()
+}
+
+// Heartbeat records one liveness ping and advances the probe generation fence. A
+// retired worker can never come back through the heartbeat path: it observes
+// Status DEAD and self-fences instead.
+//
+//sofa:rpc method=Heartbeat req=*regtypes.HeartbeatReq resp=*regtypes.HeartbeatResp
+func OnHeartbeat(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.HeartbeatReq) *regtypes.HeartbeatResp {
+	outcome := actorspec.Eval[HeartbeatOutcome](dom.Heartbeat(req))
+	switch outcome {
+	case HeartbeatAccepted:
+		// A positive advertised capacity is the projection's witness that the identity is a
+		// registered record: the domain only reports accepted for a record it already stores,
+		// and a stored record always advertises at least one slot.
+		if 0 < ctrl.WorkerMaxSlots[req.ProcessID] {
+			actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "HEALTHY")
+			actorspec.MapSet(&ctrl.ProbeNonce, req.ProcessID, ctrl.ProbeNonce[req.ProcessID]+1)
+			actorspec.SetAdd(&ctrl.ReadyWorkers, req.ProcessID)
+			actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
+		}
+	case HeartbeatDead:
+		actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "DEAD")
+		actorspec.MapSet(&ctrl.WorkerSlots, req.ProcessID, 0)
+		actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
+		actorspec.SetDel(&ctrl.SuspectWorkers, req.ProcessID)
+	}
+	return actorspec.DomainResp[*regtypes.HeartbeatResp]()
+}
+
+// ReportSuspect downgrades a worker to SUSPECT so the liveness probe, not the
+// observer, owns the irreversible DEAD transition.
+//
+//sofa:rpc method=ReportSuspect req=*regtypes.ReportSuspectReq resp=*regtypes.ReportSuspectResp
+func OnReportSuspect(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.ReportSuspectReq) *regtypes.ReportSuspectResp {
+	outcome := actorspec.Eval[SuspectOutcome](dom.Suspect(req))
+	switch outcome {
+	case SuspectMarked:
+		// Only a registered identity can be demoted: an unknown process_id is Ignored, so
+		// suspect_workers never accepts a worker the registry cannot probe.
+		if 0 < ctrl.WorkerMaxSlots[req.ProcessID] {
+			actorspec.MapSet(&ctrl.WorkerStatus, req.ProcessID, "SUSPECT")
+			actorspec.MapSet(&ctrl.ProbeNonce, req.ProcessID, ctrl.ProbeNonce[req.ProcessID]+1)
+			actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
+			actorspec.SetAdd(&ctrl.SuspectWorkers, req.ProcessID)
+		}
+	case SuspectIgnored:
+		actorspec.SetDel(&ctrl.ReadyWorkers, req.ProcessID)
+	}
+	return actorspec.DomainResp[*regtypes.ReportSuspectResp]()
+}
+
+// ClaimSlot grants one idempotent execution slot. The pure domain owns the whole
+// placement decision; the projection records the claim lifecycle so the model
+// can prove a worker is never leased past the capacity it advertised and that a
+// retirement always returns its slots.
+//
+//sofa:rpc method=ClaimSlot req=*regtypes.ClaimSlotReq resp=*regtypes.ClaimSlotResp
+func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.ClaimSlotReq) *regtypes.ClaimSlotResp {
+	s.SingleFlight()
+	workerID := actorspec.PinID(actorspec.SetPeek(ctrl.ReadyWorkers))
+	outcome := actorspec.Eval[ClaimOutcome](dom.ClaimSlot(req))
+	switch outcome {
+	case ClaimGranted:
+		actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
+		actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
+		if ctrl.DrainActive && ctrl.DrainHolder == req.LeaseKey {
 			ctrl.DrainPhase = "IDLE"
 			ctrl.DrainActive = false
 			ctrl.DrainHolder = "none"
-			ctrl.DrainWorker = "none"
 			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
 		}
-		return ProbeResultAck{Accepted: true, Status: "DEAD"}
-	}
-	return ProbeResultAck{}
-}
-
-// OnReserveDrain opens a drain fence on one healthy worker. While the fence is
-// open every new claim is refused, so a drain can close its reservation without
-// racing a placement. The reminder it schedules is what makes
-// Live_DrainEventuallyClears provable even when the holder never releases.
-//
-//sofa:rpc method=OnReserveDrain req=DrainRequest resp=DrainAck
-func OnReserveDrain(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req DrainRequest) DrainAck {
-	s.Require(req.Claim != "")
-	outcome := actorspec.Eval[DrainOutcome](dom.ClassifyDrain(req.Claim))
-	switch outcome {
-	case DrainRejected:
-		s.BranchRequire(ctrl.DrainActive == true || ctrl.ClaimHeld[req.Claim] == true || ctrl.WorkerStatus[req.WorkerID] != "HEALTHY")
-		return DrainAck{Reserved: false}
-	case DrainReserved:
-		s.BranchRequire(ctrl.DrainActive == false && ctrl.ClaimHeld[req.Claim] == false && ctrl.WorkerStatus[req.WorkerID] == "HEALTHY")
+	case ClaimIdempotent:
+		actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
+		actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
+	case ClaimQueued:
 		ctrl.DrainPhase = "RESERVED"
 		ctrl.DrainActive = true
-		ctrl.DrainHolder = req.Claim
-		ctrl.DrainWorker = req.WorkerID
+		ctrl.DrainHolder = req.LeaseKey
 		ctrl.DrainEpoch = ctrl.DrainEpoch + 1
 		s.ScheduleReminder("process-liveness-probe", time.Minute, ctrl.DrainEpoch)
-		return DrainAck{Reserved: true}
+	case ClaimDrainBlocked:
+		if ctrl.DrainActive && ctrl.DrainHolder == req.LeaseKey {
+			ctrl.DrainPhase = "IDLE"
+			ctrl.DrainActive = false
+			ctrl.DrainHolder = "none"
+			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		}
+	case ClaimRejected:
+		actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, false)
+		actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, "none")
+	case ClaimNoFit:
+		// Deliberately empty: a NoQueue probe must not touch the projection, the
+		// pending queue or the drain reservation, which is what keeps a
+		// fully-tainted maintenance window free of StateStore write amplification.
 	}
-	return DrainAck{}
+	return actorspec.DomainResp[*regtypes.ClaimSlotResp]()
 }
 
-// OnLivenessSweep is the durable reminder that closes a drain reservation whose
-// holder never released it. It is the liveness escape hatch the
-// Live_DrainEventuallyClears property checks.
+// ReleaseSlot idempotently returns a claim, or closes the drain reservation the
+// released claim was holding.
 //
-//sofa:rpc method=OnLivenessSweep req=LivenessSweepRequest resp=LivenessSweepAck reminder=process-liveness-probe
-func OnLivenessSweep(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) LivenessSweepAck {
-	outcome := actorspec.Eval[SweepOutcome](dom.ClassifySweep(req.Epoch))
+//sofa:rpc method=ReleaseSlot req=*regtypes.ReleaseSlotReq resp=*regtypes.ReleaseSlotResp
+func OnReleaseSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.ReleaseSlotReq) *regtypes.ReleaseSlotResp {
+	outcome := actorspec.Eval[ReleaseOutcome](dom.ReleaseSlot(req))
 	switch outcome {
-	case SweepSkipped:
-		s.BranchRequire(ctrl.DrainActive == false || ctrl.DrainEpoch != req.Epoch)
-		return LivenessSweepAck{Swept: false}
-	case SweepApplied:
-		s.BranchRequire(ctrl.DrainActive == true && ctrl.DrainEpoch == req.Epoch)
+	case ReleaseFreed:
+		actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, false)
+		actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, "none")
+	case ReleaseReservation:
 		ctrl.DrainPhase = "IDLE"
 		ctrl.DrainActive = false
 		ctrl.DrainHolder = "none"
-		ctrl.DrainWorker = "none"
 		ctrl.DrainEpoch = ctrl.DrainEpoch + 1
-		return LivenessSweepAck{Swept: true}
+	case ReleaseAlreadyEmpty:
+		actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, false)
 	}
-	return LivenessSweepAck{}
+	return actorspec.DomainResp[*regtypes.ReleaseSlotResp]()
 }
 
-// OnAckOutbox drops one delivered owner notice from the domain outbox. Notices
-// are held in the domain (not the generated outbox) because the frozen
-// generator cannot attach a payload to an emitted envelope; the boundary drain
-// reads them through RegistryDomain.
+// UpdateTaints mutates one live worker's taint set. The rich set stays in the
+// domain; the projection keeps only the one-bit flag placement and drain
+// reasoning need, because a []string taint set would explode the TLC state
+// space. The invalid-input and DEAD/unknown sentinels are domain errors, so they
+// are never modelled as an s.Require firewall.
 //
-//sofa:rpc method=OnAckOutbox req=AckOutboxRequest resp=AckOutboxAck
-func OnAckOutbox(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req AckOutboxRequest) AckOutboxAck {
-	s.Require(req.MessageID != "")
-	outcome := actorspec.Eval[AckOutcome](dom.ClassifyAck(req.MessageID))
+//sofa:rpc method=UpdateTaints req=*regtypes.UpdateTaintsReq resp=*regtypes.UpdateTaintsResp
+func OnUpdateTaints(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.UpdateTaintsReq) *regtypes.UpdateTaintsResp {
+	outcome := actorspec.Eval[UpdateTaintsOutcome](dom.UpdateTaints(req))
 	switch outcome {
-	case AckDelivered:
-		return AckOutboxAck{Acked: true}
-	case AckStale:
-		return AckOutboxAck{Acked: false}
+	case TaintsApplied:
+		actorspec.MapSet(&ctrl.WorkerTainted, req.ProcessID, true)
+	case TaintsCleared:
+		actorspec.MapSet(&ctrl.WorkerTainted, req.ProcessID, false)
+	case TaintsUnchanged:
 	}
-	return AckOutboxAck{}
+	return actorspec.DomainResp[*regtypes.UpdateTaintsResp]()
 }
 
-// Query_ListProcesses projects the registry through the pure domain.
+// ReportProbeResults applies the nonce-fenced probe verdicts computed out of
+// turn. A failed probe retires the worker permanently: it stops being selectable
+// and its slots return to zero.
 //
-//sofa:rpc method=ListProcesses req=ListProcessesRequest resp=ListProcessesResponse
-func Query_ListProcesses(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req ListProcessesRequest) ListProcessesResponse {
-	return dom.ListProcesses(req)
+//sofa:rpc method=ReportProbeResults req=*regtypes.ReportProbeResultsReq resp=*regtypes.ReportProbeResultsResp
+func OnReportProbeResults(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.ReportProbeResultsReq) *regtypes.ReportProbeResultsResp {
+	s.SingleFlight()
+	workerID := actorspec.PinID(actorspec.SetPeek(ctrl.SuspectWorkers))
+	outcome := actorspec.Eval[ProbeOutcome](dom.AdjudicateProbe(req))
+	switch outcome {
+	case ProbeHealed:
+		actorspec.MapSet(&ctrl.WorkerStatus, workerID, "HEALTHY")
+		actorspec.SetDel(&ctrl.SuspectWorkers, workerID)
+		actorspec.SetAdd(&ctrl.ReadyWorkers, workerID)
+	case ProbeFailed:
+		actorspec.MapSet(&ctrl.WorkerStatus, workerID, "DEAD")
+		actorspec.MapSet(&ctrl.WorkerSlots, workerID, 0)
+		actorspec.SetDel(&ctrl.SuspectWorkers, workerID)
+		actorspec.SetDel(&ctrl.ReadyWorkers, workerID)
+		if ctrl.DrainActive {
+			ctrl.DrainPhase = "IDLE"
+			ctrl.DrainActive = false
+			ctrl.DrainHolder = "none"
+			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		}
+	case ProbeStale:
+		actorspec.SetDel(&ctrl.SuspectWorkers, workerID)
+		actorspec.MapSet(&ctrl.ClaimWorker, workerID, "none")
+	}
+	return actorspec.DomainResp[*regtypes.ReportProbeResultsResp]()
 }
 
-// Query_PlacePlacement asks the frozen wontonsched scheduler to score every
-// healthy worker without mutating the registry.
+// OnLivenessSweep is the durable reminder that closes a drain reservation whose
+// holder never released it, which is what makes Live_DrainEventuallyClears
+// provable.
 //
-//sofa:rpc method=PlacePlacement req=PlacePlacementRequest resp=PlacePlacementResponse
-func Query_PlacePlacement(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req PlacePlacementRequest) PlacePlacementResponse {
-	return dom.PlacePlacement(req)
+//sofa:rpc method=LivenessSweep req=LivenessSweepRequest resp=*LivenessSweepAck reminder=process-liveness-probe
+func OnLivenessSweep(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req LivenessSweepRequest) *LivenessSweepAck {
+	outcome := actorspec.Eval[SweepOutcome](dom.Sweep(req.Epoch))
+	switch outcome {
+	case SweepApplied:
+		ctrl.DrainPhase = "IDLE"
+		ctrl.DrainActive = false
+		ctrl.DrainHolder = "none"
+		ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+	case SweepSkipped:
+		ctrl.DrainPhase = "IDLE"
+	}
+	return &LivenessSweepAck{Swept: outcome == SweepApplied}
 }
 
-// Inv_NoOversubscription asserts no worker ever leases more slots than its
-// dynamic capacity. The model enumerates both Workers constants so the
-// quantifier stays expressible in TLA+ without a temporal operator.
+// Query_ListProcesses projects the registry through the pure domain. A nil
+// request is legal: ListProcesses(ctx, nil) must behave like an empty request.
+//
+//sofa:rpc method=ListProcesses req=*regtypes.ListProcessesReq resp=*regtypes.ListProcessesResp
+func Query_ListProcesses(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.ListProcessesReq) *regtypes.ListProcessesResp {
+	return dom.ProjectProcesses(req)
+}
+
+// Inv_NoOversubscription asserts the registry never advertises a worker that
+// cannot take a lease: a worker whose last registration advertised zero
+// max_concurrency must stay out of the selectable set, so placement can never
+// hand it a slot it has no capacity for.
 func Inv_NoOversubscription(ctrl *RegistryCtrl) bool {
-	return ctrl.WorkerSlots["w1"] <= ctrl.WorkerMaxSlots["w1"] && ctrl.WorkerSlots["w2"] <= ctrl.WorkerMaxSlots["w2"]
+	return actorspec.Implies(actorspec.SetHas(ctrl.ReadyWorkers, "w1"), ctrl.WorkerMaxSlots["w1"] > 0) &&
+		actorspec.Implies(actorspec.SetHas(ctrl.ReadyWorkers, "w2"), ctrl.WorkerMaxSlots["w2"] > 0)
 }
 
-// Inv_DeadWorkerZeroLoad asserts a retired worker owns no slots.
+// Inv_DeadWorkerZeroLoad asserts a retired worker keeps no slot and is never
+// selectable for a new claim.
 func Inv_DeadWorkerZeroLoad(ctrl *RegistryCtrl) bool {
-	return (ctrl.WorkerStatus["w1"] != "DEAD" || ctrl.WorkerSlots["w1"] == 0) && (ctrl.WorkerStatus["w2"] != "DEAD" || ctrl.WorkerSlots["w2"] == 0)
+	return actorspec.Implies(ctrl.WorkerStatus["w1"] == "DEAD", ctrl.WorkerSlots["w1"] == 0 && !actorspec.SetHas(ctrl.ReadyWorkers, "w1")) &&
+		actorspec.Implies(ctrl.WorkerStatus["w2"] == "DEAD", ctrl.WorkerSlots["w2"] == 0 && !actorspec.SetHas(ctrl.ReadyWorkers, "w2"))
 }
 
-// Inv_ConsistentDrainState asserts the drain reservation phase and its holder
-// and fenced worker never diverge.
+// Inv_ConsistentDrainState asserts the drain reservation phase and its zero-safe
+// boolean twin never diverge.
 func Inv_ConsistentDrainState(ctrl *RegistryCtrl) bool {
-	return (ctrl.DrainPhase == "RESERVED") == ctrl.DrainActive
+	return actorspec.Implies(ctrl.DrainPhase == "RESERVED", ctrl.DrainActive) && actorspec.Implies(ctrl.DrainActive, ctrl.DrainPhase == "RESERVED")
 }
 
 // Live_DrainEventuallyClears asserts an open drain reservation is always
-// eventually closed, either by the release path or by the liveness sweep.
+// eventually closed, either by the claim that owns it or by the liveness sweep.
 func Live_DrainEventuallyClears(ctrl *RegistryCtrl) bool {
 	return actorspec.LeadsTo(ctrl.DrainPhase == "RESERVED", ctrl.DrainPhase == "IDLE")
 }

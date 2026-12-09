@@ -31,8 +31,12 @@ const (
 	// settling. It is neither success (0) nor failure (1): a worker pipeline must be able to branch
 	// on "needs a human" without parsing text.
 	ExitWaitingHuman = 3
-	ExitTimeout      = 124
-	ExitInterrupt    = 130
+	// ExitTaintsCleared reports a drain wait that aborted because the worker's taint set was cleared
+	// (or was never set) underneath the caller. It is distinct from ExitFailure so a script can tell
+	// "the machine will never be taint-isolated" apart from a transient or transport failure.
+	ExitTaintsCleared = 3
+	ExitTimeout       = 124
+	ExitInterrupt     = 130
 )
 
 // Options injects working directory, plugin fetchers, UI handler, and environment lookups for offline testing.
@@ -74,6 +78,18 @@ type waitingHumanError struct {
 
 func (e *waitingHumanError) Error() string { return fmt.Sprintf("run %s is WAITING_HUMAN", e.runID) }
 
+// taintsClearedError marks a drain wait that aborted because the target worker no longer carries any
+// taint. It carries the settlement document already written to stdout so the operator sees it in the
+// error text too.
+type taintsClearedError struct {
+	processID string
+}
+
+func (e *taintsClearedError) Error() string {
+	return fmt.Sprintf(
+		"worker %s taints were cleared before it drained: no taint isolates it any more", e.processID)
+}
+
 // ExitCode maps CLI errors to standard process exit codes.
 func ExitCode(err error) int {
 	if err == nil {
@@ -82,6 +98,10 @@ func ExitCode(err error) int {
 	var usage *usageError
 	if errors.As(err, &usage) {
 		return ExitUsage
+	}
+	var taintsCleared *taintsClearedError
+	if errors.As(err, &taintsCleared) {
+		return ExitTaintsCleared
 	}
 	var timeout *timeoutError
 	if errors.As(err, &timeout) {

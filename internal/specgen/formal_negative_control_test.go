@@ -125,6 +125,20 @@ func TestFormal_BoundedRangeModelPassesSafetyAndLiveness(t *testing.T) {
 	}
 }
 
+// TestFormal_SetKindAndPinnedEvalModelPassesSafetyAndLiveness proves the
+// slice-129b primitives emit a module TLC can actually check: a `kind=Set` field
+// typed as SUBSET, initialised to `{}` and mutated with `\cup {v}` / `\ {v}`, a
+// `SetPeek` pin bound existentially over a non-empty set, two `PinID` slots in
+// one single-flight action, and the `Eval(eff)` disjunction over the outcome
+// enum. A `CHOOSE` without its cardinality guard or a SUBSET field initialised to
+// a scalar is text that only looks valid, which no shape assertion can see.
+func TestFormal_SetKindAndPinnedEvalModelPassesSafetyAndLiveness(t *testing.T) {
+	result := runFormal(t, "./testdata/tlasetactor")
+	if result.ExitCode != 0 {
+		t.Fatalf("TLC rejected the set-kind spec with exit code %d:\n%s%s", result.ExitCode, result.Stdout, result.Stderr)
+	}
+}
+
 // TestFormal_NegativeControlMissingEpochGuardCaughtByTLC proves that dropping
 // the `rem.Epoch == ctrl.Epoch` guard is caught as an invariant violation rather
 // than silently accepted.

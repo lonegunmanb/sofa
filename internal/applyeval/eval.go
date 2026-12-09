@@ -33,6 +33,7 @@ type MaterializedMerge struct {
 	MaxReworks   int
 	Sandbox      cty.Value
 	Gatekeepers  []workerspec.GatekeeperConfig
+	Tolerations  []string
 }
 
 // BoundModule captures a validated child module with runtime inputs materialized into its Plan.
@@ -461,6 +462,19 @@ func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption)
 		return MaterializedMerge{}, err
 	}
 
+	// Plans archived before this slice carry no tolerations attributes at all.
+	var tolerations []string
+	if tolExpr, tolFallback := readStringAttr(node.Config, "tolerations_expr"), attrOrNil(node.Config, "tolerations"); tolExpr != "" || tolFallback != cty.NilVal {
+		tolerationsVal, tErr := evalAttrOrFallback(evalCtx, tolExpr, tolFallback, node.Address+".tolerations")
+		if tErr != nil {
+			return MaterializedMerge{}, tErr
+		}
+		tolerations, _, tErr = corespec.EvalTolerationsValue(tolerationsVal, node.Address+" tolerations", false)
+		if tErr != nil {
+			return MaterializedMerge{}, tErr
+		}
+	}
+
 	sourceURL := readStringAttr(node.Config, "source_url")
 	if sourceURL == "" {
 		sourceURL = resolveApplySourceURL(ctx, evalOpts, node, readStringAttr(node.Config, "sources_expr"))
@@ -476,6 +490,7 @@ func EvalMergeBase(ctx *hcl.EvalContext, node plan.NodeSpec, opts ...EvalOption)
 		MaxReworks:   maxReworks,
 		Sandbox:      sandboxVal,
 		Gatekeepers:  gatekeepers,
+		Tolerations:  tolerations,
 	}, nil
 }
 
@@ -1039,6 +1054,7 @@ func decodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Conf
 		SystemPrompt:        attrOrNil(val, "system_prompt"),
 		Prompt:              optionalPromptValue(attrOrNil(val, "prompt")),
 		WritablePaths:       readStringSliceAttr(val, "writable_paths"),
+		Tolerations:         readStringSliceAttr(val, "tolerations"),
 		CheckpointRounds:    workerspec.DefaultCheckpointRounds,
 		CheckpointToolCalls: workerspec.DefaultCheckpointToolCalls,
 		CheckpointInterval:  workerspec.DefaultCheckpointInterval,
@@ -1132,6 +1148,13 @@ func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Conf
 		return workerspec.Config{}, err
 	} else if wp != nil {
 		cfg.WritablePaths = wp
+	}
+	if hasAttr(val, "tolerations") {
+		tokens, _, tErr := corespec.EvalTolerationsValue(val.GetAttr("tolerations"), scope+" tolerations", false)
+		if tErr != nil {
+			return workerspec.Config{}, tErr
+		}
+		cfg.Tolerations = tokens
 	}
 	if cr, set, err := optionalWholeIntVal(attrOrNil(val, "checkpoint_every_rounds"), scope+" checkpoint_every_rounds"); err != nil {
 		return workerspec.Config{}, err
@@ -1320,6 +1343,11 @@ func validateMaterializedWorker(cfg *workerspec.Config, scope string) error {
 			}
 		}
 	}
+	normalized, err := corespec.NormalizeTaintSet(cfg.Tolerations)
+	if err != nil {
+		return fmt.Errorf("%s tolerations: %w", scope, err)
+	}
+	cfg.Tolerations = normalized
 	for name, imp := range cfg.Imports {
 		if imp.Sources == cty.NilVal {
 			return fmt.Errorf("%s import_artifact %q sources must not be null", scope, name)

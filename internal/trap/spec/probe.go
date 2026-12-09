@@ -113,6 +113,10 @@ func decodeProbeTrap(block *golden.HclBlock, baseCtx *hcl.EvalContext, cfg *Trap
 	}
 	cfg.EnvRefs = envRefs
 
+	if err := decodePollTrapTolerations(block, ctx, scope, cfg); err != nil {
+		return err
+	}
+
 	interval := DefaultPollInterval
 	cfg.PollInterval = &interval
 	pollInterval, pollIntervalRaw, pollIntervalSet, err := optionalPositiveDuration(block, baseCtx, "poll_interval", scope)

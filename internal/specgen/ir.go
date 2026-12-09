@@ -323,6 +323,7 @@ const (
 	OpSeqAppend  = "seq_append"
 	OpSeqPrepend = "seq_prepend"
 	OpSeqRemove  = "seq_remove"
+	OpSeqTail    = "seq_tail"
 )
 
 // StageIR is one lowered statement of a spec action.
@@ -361,14 +362,19 @@ type StageIR struct {
 // ActionIR is one spec action function lowered into stages plus flat indexes
 // the backends can consume without walking the stage tree.
 type ActionIR struct {
-	FuncName       string        `json:"func_name"`
-	Method         string        `json:"method"`
-	Req            string        `json:"req"`
-	Resp           string        `json:"resp"`
-	CoalescedResp  string        `json:"coalesced_resp,omitempty"`
-	RetryReminder  string        `json:"retry_reminder,omitempty"`
-	Reminder       string        `json:"reminder,omitempty"`
-	SingleFlight   bool          `json:"single_flight"`
+	FuncName      string `json:"func_name"`
+	Method        string `json:"method"`
+	Req           string `json:"req"`
+	Resp          string `json:"resp"`
+	CoalescedResp string `json:"coalesced_resp,omitempty"`
+	RetryReminder string `json:"retry_reminder,omitempty"`
+	Reminder      string `json:"reminder,omitempty"`
+	SingleFlight  bool   `json:"single_flight"`
+	// DomainResp marks an action whose return statement forwards the rich
+	// response of a Domain mutation via actorspec.DomainResp[TResp]().
+	DomainResp bool `json:"domain_resp,omitempty"`
+	// DomainRespType is the TResp the spec named, e.g. *DispatchResponse.
+	DomainRespType string        `json:"domain_resp_type,omitempty"`
 	Params         []ParamIR     `json:"params,omitempty"`
 	Requires       []GuardIR     `json:"requires,omitempty"`
 	BranchRequires []GuardIR     `json:"branch_requires,omitempty"`

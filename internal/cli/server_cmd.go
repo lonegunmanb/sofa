@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -20,6 +21,8 @@ import (
 	daprclient "github.com/dapr/go-sdk/client"
 	"github.com/dapr/go-sdk/service/common"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
+	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
+	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/mcpjournal"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
@@ -106,6 +109,7 @@ func newServerCommand(opts Options) *cobra.Command {
 		advertiseIP    string
 		nestedVirt     string
 		schedulerAlg   string
+		taintFlags     []string
 		bf             blobStoreFlags
 	)
 
@@ -116,6 +120,13 @@ func newServerCommand(opts Options) *cobra.Command {
 		RunE: func(command *cobra.Command, _ []string) error {
 			ctx := command.Context()
 			lookup := lookupEnvFunc(opts)
+
+			// Taints belong to a WorkerDaemon; a control-plane-only server has none. Rejecting the
+			// explicit flag keeps a misplaced `sofa server --taint` a deterministic usage error
+			// instead of a silently ignored maintenance declaration.
+			if !dev && command.Flags().Changed("taint") {
+				return &usageError{err: errors.New("--taint is only supported with --dev (the co-located WorkerDaemon); start a control-plane-only server without it or run `sofa worker --taint`")}
+			}
 
 			// The advertised IP is a worker knob: it is resolved (and can fail) only when
 			// this process actually launches a worker. Resolving it before every other
@@ -143,6 +154,11 @@ func newServerCommand(opts Options) *cobra.Command {
 			resolvedSchedulerAlg, err := ResolveSchedulerAlg(schedulerAlg)
 			if err != nil {
 				return err
+			}
+
+			resolvedTaints, err := ResolveWorkerTaints(taintFlags, command.Flags().Changed("taint"), lookup)
+			if err != nil {
+				return &usageError{err: err}
 			}
 
 			resolvedToken := strings.TrimSpace(apiToken)
@@ -219,6 +235,7 @@ func newServerCommand(opts Options) *cobra.Command {
 					MCPMaxActiveRuns:         mcpMaxActive,
 					MCPAllowInsecureWebhooks: mcpAllowHTTP,
 					SchedulerAlg:             resolvedSchedulerAlg,
+					InitialTaints:            resolvedTaints,
 				})
 			}
 
@@ -273,6 +290,7 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().BoolVar(&disableGPU, "disable-gpu", false, "run the --dev worker as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
 	cmd.Flags().StringVar(&advertiseIP, "advertise-ip", "", "IP address the co-located --dev worker advertises to the UI (overrides auto-detection; env SOFA_WORKER_ADVERTISE_IP)")
 	cmd.Flags().StringVar(&nestedVirt, "nested-virt", "", "Host nested virtualization capability override for the co-located --dev worker (auto, true, or false; env SOFA_WORKER_NESTED_VIRT)")
+	cmd.Flags().StringSliceVar(&taintFlags, "taint", nil, "startup taint for the co-located --dev worker (repeatable or comma-separated; env SOFA_WORKER_TAINTS; requires --dev)")
 	cmd.Flags().DurationVar(&stallTimeout, "stall-timeout", server.DefaultStallTimeout, "harness stall watchdog threshold; 0 disables it (env: SOFA_STALL_TIMEOUT)")
 	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "worker scratch directory for --dev mode (defaults to <state-dir>/worker-tmp)")
 	cmd.Flags().StringVar(&apiToken, "api-token", "", "API Bearer token (env: SOFA_API_TOKEN)")
@@ -386,6 +404,9 @@ type devServerConfig struct {
 	// MCPAllowInsecureWebhooks permits plaintext http:// SEP-3415 webhook callback URLs.
 	MCPAllowInsecureWebhooks bool
 
+	// InitialTaints are the startup taints for the co-located --dev WorkerDaemon.
+	InitialTaints []string
+
 	PublicAddr     string
 	InternalAddr   string
 	APIToken       string
@@ -472,6 +493,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		AllowHostSandbox:       cfg.AllowHostSandbox,
 		MaxConcurrency:         maxConc,
 		Arch:                   platform.Key(),
+		InitialTaints:          slices.Clone(cfg.InitialTaints),
 		TotalMilliCPU:          cfg.TotalMilliCPU,
 		AllocatableMilliCPU:    cfg.AllocatableMilliCPU,
 		TotalMemoryBytes:       cfg.TotalMemoryBytes,
@@ -904,6 +926,7 @@ func newControlPlaneWiring(
 		ConfigManager:    run.NewDaprConfigManager(cpClientProvider),
 		ActionDispatcher: run.NewDaprWorkerActionDispatcher(cpClientProvider),
 		ProcessLister:    run.NewDaprProcessLister(cpClientProvider),
+		SlotManager:      run.NewDaprAfterSlotManager(cpClientProvider),
 		Callbacks:        &daprRunCallbackInvoker{provider: cpClientProvider},
 	}))
 	return relayBus, taskDispatcher, newDaprProbeDispatcher(cpClientProvider), nil
@@ -930,11 +953,14 @@ func registerControlPlaneActors(
 		return actorcfg.NewConfigActor(cpClientProvider)
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return registry.NewProcessRegistryActor(registry.Options{
+		return genregistry.NewProcessRegistryActor(genregistry.Options{
 			ClientProvider:  cpClientProvider,
 			SchedulerAlg:    wontonsched.ScoringStrategy(schedulerAlg),
 			RelayPublisher:  wiring.relayPublisher,
 			ProbeDispatcher: wiring.probeDispatcher,
+			// Without a publisher the actor keeps every worker lifecycle event local: the drain and
+			// taint bookkeeping stays durable but nothing reaches /api/v1/ws or SEP-3415.
+			EventPublisher: &daprWorkerEventPublisher{provider: cpClientProvider},
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
@@ -945,7 +971,7 @@ func registerControlPlaneActors(
 		})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return merge.NewMergeActor(merge.Options{
+		return genmerge.NewMergeActor(genmerge.Options{
 			ClientProvider: cpClientProvider,
 			BlobStore:      blobStore,
 			RelayPublisher: wiring.relayPublisher,
@@ -1109,6 +1135,24 @@ var _ daemon.LeaseLister = (*daprControlPlaneAdapter)(nil)
 func (a *daprControlPlaneAdapter) PublishEvent(ctx context.Context, pubsubName, topicName string, data any) error {
 	return a.provider().PublishEvent(ctx, pubsubName, topicName, data)
 }
+
+// daprWorkerEventPublisher bridges the generated ProcessRegistryActor's post-commit worker lifecycle
+// events onto the control-plane PubSub bus. It mirrors run.NewDaprEventPublisher so a single-node
+// --dev host and a distributed daprd deployment publish through the same component.
+type daprWorkerEventPublisher struct {
+	provider func() daprclient.Client
+}
+
+func (p *daprWorkerEventPublisher) PublishWorkerEvent(ctx context.Context, pubSubName, topic string, event registry.WorkerLifecycleEvent) error {
+	c, err := resolveDaprClient(p.provider, "publish worker lifecycle event to "+topic)
+	if err != nil {
+		return err
+	}
+	return c.PublishEvent(ctx, pubSubName, topic, event)
+}
+
+// The generated actor only ever holds the interface, so a signature drift must fail the build.
+var _ registry.WorkerEventPublisher = (*daprWorkerEventPublisher)(nil)
 
 func (a *daprControlPlaneAdapter) ReportNodeOutcome(ctx context.Context, report daemon.NodeOutcomeReport) error {
 	stub, err := node.NewClientStubForNode(report.RunID, report.NodeAddr, a.provider())

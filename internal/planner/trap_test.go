@@ -85,6 +85,8 @@ func trapConfigKeys() []string {
 		"pr_number",
 		"pr_number_expr",
 		"checks_fail_fast",
+		"tolerations",
+		"tolerations_expr",
 		"each",
 	}
 }
@@ -755,4 +757,39 @@ trap "probe" "gate" {
 	require.NoError(t, err)
 	require.Equal(t, map[string]string{"GITHUB_TOKEN": "SOFA_GITHUB_TOKEN"}, cfg.EnvRefs,
 		"poll trap config must carry every planner-exported env ref")
+}
+
+func TestPlanTrapExportsTolerations(t *testing.T) {
+	t.Parallel()
+
+	exported := exportActionPlan(t, `
+sandbox "dev" {
+  runtime = "podman"
+  image   = "img:dev"
+}
+
+trap "probe" "ci" {
+  tool        = "go_tool.list"
+  sandbox     = sandbox.dev
+  pass_on     = ["ok"]
+  tolerations = ["upgrading", "canary", "upgrading"]
+}
+
+trap "github_pr" "land" {
+  source      = { address = "source.project", kind = "source" }
+  pr_number   = 7
+  pass_on     = ["merged"]
+  tolerations = [trap.probe.ci.outcome]
+}
+`)
+	byAddr := actionNodesByAddress(t, exported)
+
+	probeNode := byAddr["trap.probe.ci"]
+	require.True(t, probeNode.Config.GetAttr("tolerations").Type().IsListType())
+	assert.Equal(t, []string{"canary", "upgrading"}, stringList(t, probeNode.Config.GetAttr("tolerations")))
+	assert.Contains(t, probeNode.Config.GetAttr("tolerations_expr").AsString(), "upgrading")
+
+	prNode := byAddr["trap.github_pr.land"]
+	assert.Empty(t, stringList(t, prNode.Config.GetAttr("tolerations")))
+	assert.Equal(t, "[trap.probe.ci.outcome]", prNode.Config.GetAttr("tolerations_expr").AsString())
 }

@@ -1,7 +1,9 @@
 package actorrt
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -36,6 +38,12 @@ type Config[TCtrl any, TDom any] struct {
 	// registers, re-arms and unregisters that reminder.
 	AckReminderName string
 	AckRetryPeriod  time.Duration
+	// ActorIDFunc lazily resolves the actor instance Dapr addressed. A generated
+	// Actor passes `a.ID` because the Dapr actor factory runs before SetID, so the
+	// constructor cannot know the instance id. It is only consulted while the
+	// runtime has no statically bound id, and it never writes runtime state, so
+	// concurrent turns resolve the same id without a race.
+	ActorIDFunc func() string
 	// ReminderScheduler registers the ack reminder. Nil keeps reminder calls inert.
 	ReminderScheduler ReminderScheduler
 	RelayPublisher    relay.Publisher
@@ -46,12 +54,32 @@ type Config[TCtrl any, TDom any] struct {
 	// from the freshest Control and Domain, e.g. same-epoch LatestTargetSHA.
 	TransformOutgoing func(ctrl TCtrl, dom TDom, env protocol.OutboxEnvelope) protocol.OutboxEnvelope
 	Fallback          FallbackHandler
+	// AfterCommit runs OUTSIDE the turn mutex after a turn's envelope has been
+	// durably committed and its outbox head settled. It is the only place a
+	// generated actor may publish a best-effort side effect (a lifecycle event,
+	// a projection notification): the commit already happened, so a failure here
+	// is logged and swallowed instead of rolling the turn back.
+	AfterCommit func(ctx context.Context)
+	// SkipUnchangedSave suppresses the StateStore write of a turn whose envelope
+	// is byte-identical to the last committed one. A short out-of-turn probe
+	// (poll_trap NoQueue claim, a no-op heartbeat) then costs zero writes, which
+	// is what keeps a fully-tainted maintenance window free of write
+	// amplification. The comparison is a JSON byte comparison, not a structural
+	// one, because both the in-memory and the Dapr state manager round-trip the
+	// envelope through JSON: only identical bytes reconstruct an identical state.
+	SkipUnchangedSave bool
 }
 
 // Runtime is the generated Actor's persistence, outbox and reminder adapter.
 type Runtime[TCtrl any, TDom any] struct {
 	actorID string
 	cfg     Config[TCtrl, TDom]
+
+	// saveMu guards lastSave, the encoded envelope of the last successful save.
+	// It is a separate mutex from the turn mutex: the baseline is only ever
+	// touched by SaveAtomic, which the generated turn already serialises.
+	saveMu   sync.Mutex
+	lastSave []byte
 }
 
 // NewRuntime builds a Runtime bound to one actor id and configuration.
@@ -68,14 +96,33 @@ func (r *Runtime[TCtrl, TDom]) ActorID() string { return r.actorID }
 // act on another actor's key.
 var ErrActorIDMismatch = errors.New("actorrt: actor id does not match the bound runtime")
 
-// boundActor validates a caller-supplied actor id and returns the bound id. An
-// empty argument means "the bound actor"; any other value must match it exactly
-// and is rejected before state or transport work begins.
-func (r *Runtime[TCtrl, TDom]) boundActor(actorID string) (string, error) {
-	if actorID != "" && actorID != r.actorID {
-		return "", fmt.Errorf("%w: bound %q, got %q", ErrActorIDMismatch, r.actorID, actorID)
+// resolveActorID validates a caller-supplied actor id and returns the effective
+// id every state write and reminder call must use. An empty argument means "the
+// actor this runtime serves".
+//
+// A statically bound id is authoritative: a mismatching argument is rejected and
+// ActorIDFunc is never consulted. Otherwise the id is resolved lazily from
+// ActorIDFunc, which is what makes a Dapr-constructed Actor work even though the
+// factory runs before SetID. The bound field is only ever read here, so two
+// concurrent turns resolving the same instance cannot race.
+func (r *Runtime[TCtrl, TDom]) resolveActorID(actorID string) (string, error) {
+	if r.actorID != "" {
+		if actorID != "" && actorID != r.actorID {
+			return "", fmt.Errorf("%w: bound %q, got %q", ErrActorIDMismatch, r.actorID, actorID)
+		}
+		return r.actorID, nil
 	}
-	return r.actorID, nil
+	live := ""
+	if r.cfg.ActorIDFunc != nil {
+		live = r.cfg.ActorIDFunc()
+	}
+	if actorID != "" && live != "" && actorID != live {
+		return "", fmt.Errorf("%w: resolved %q, got %q", ErrActorIDMismatch, live, actorID)
+	}
+	if actorID != "" {
+		return actorID, nil
+	}
+	return live, nil
 }
 
 // Config returns a copy of the runtime configuration.
@@ -101,7 +148,41 @@ func LoadEnvelope[TCtrl any, TDom any](ctx context.Context, sm actor.StateManage
 	if err := sm.Get(ctx, KeyActorEnvelope, &env); err != nil {
 		return env, err
 	}
+	// json:"payload" without omitempty round-trips an absent payload as the
+	// literal token null, which is non-empty bytes. Normalise it so callers can
+	// keep using len(Payload) == 0 to mean "no payload yet".
+	for i := range env.Outbox {
+		if string(env.Outbox[i].Payload) == "null" {
+			env.Outbox[i].Payload = nil
+		}
+	}
 	return env, nil
+}
+
+// LoadEnvelopeSeeded reads the single actor envelope like LoadEnvelope, but an
+// absent key yields the supplied initial control and domain values instead of a
+// zero envelope. Generated actors use it so their persisted control state starts
+// from the same defaults the TLA+ model seeds in Init.
+func LoadEnvelopeSeeded[TCtrl any, TDom any](
+	ctx context.Context,
+	sm actor.StateManagerContext,
+	initCtrl TCtrl,
+	initDom TDom,
+) (PersistedEnvelope[TCtrl, TDom], error) {
+	if sm == nil {
+		return PersistedEnvelope[TCtrl, TDom]{}, errors.New("actorrt: state manager is nil")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	present, err := sm.Contains(ctx, KeyActorEnvelope)
+	if err != nil {
+		return PersistedEnvelope[TCtrl, TDom]{}, err
+	}
+	if !present {
+		return PersistedEnvelope[TCtrl, TDom]{Control: initCtrl, Domain: initDom}, nil
+	}
+	return LoadEnvelope[TCtrl, TDom](ctx, sm)
 }
 
 // SaveAtomic commits Control + Domain + Outbox under the single envelope key in
@@ -137,9 +218,62 @@ func (r *Runtime[TCtrl, TDom]) LoadEnvelope(ctx context.Context, sm actor.StateM
 	return LoadEnvelope[TCtrl, TDom](ctx, sm)
 }
 
+// LoadEnvelopeSeeded reads the bound actor's envelope, seeding absent state.
+func (r *Runtime[TCtrl, TDom]) LoadEnvelopeSeeded(
+	ctx context.Context,
+	sm actor.StateManagerContext,
+	initCtrl TCtrl,
+	initDom TDom,
+) (PersistedEnvelope[TCtrl, TDom], error) {
+	return LoadEnvelopeSeeded[TCtrl, TDom](ctx, sm, initCtrl, initDom)
+}
+
 // SaveAtomic commits the envelope atomically for the bound actor identity.
+//
+// When SkipUnchangedSave is set, an envelope whose encoding matches the last
+// committed one is not written at all: the turn changed nothing a reader could
+// observe, so the StateStore round-trip is pure overhead.
 func (r *Runtime[TCtrl, TDom]) SaveAtomic(ctx context.Context, sm actor.StateManagerContext, env PersistedEnvelope[TCtrl, TDom]) error {
-	return SaveAtomic(ctx, sm, r.cfg.ActorType, r.actorID, env)
+	if !r.cfg.SkipUnchangedSave {
+		return SaveAtomic(ctx, sm, r.cfg.ActorType, r.actorID, env)
+	}
+	encoded, err := json.Marshal(env)
+	if err != nil {
+		// An envelope that cannot be encoded is exactly the case the real save
+		// must report, so it is not short-circuited here.
+		return SaveAtomic(ctx, sm, r.cfg.ActorType, r.actorID, env)
+	}
+	if r.savedEnvelopeEqual(encoded) {
+		return nil
+	}
+	if err := SaveAtomic(ctx, sm, r.cfg.ActorType, r.actorID, env); err != nil {
+		return err
+	}
+	r.saveMu.Lock()
+	r.lastSave = encoded
+	r.saveMu.Unlock()
+	return nil
+}
+
+// savedEnvelopeEqual reports whether encoded is byte-identical to the last
+// committed envelope. An unset baseline never matches, so the first turn of an
+// instance always writes.
+func (r *Runtime[TCtrl, TDom]) savedEnvelopeEqual(encoded []byte) bool {
+	r.saveMu.Lock()
+	defer r.saveMu.Unlock()
+	return len(r.lastSave) > 0 && bytes.Equal(r.lastSave, encoded)
+}
+
+// afterCommit runs the configured post-commit hook. It never fails a committed
+// turn: a dropped notification is always preferable to a rolled-back commit.
+func (r *Runtime[TCtrl, TDom]) afterCommit(ctx context.Context) {
+	if r.cfg.AfterCommit == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	r.cfg.AfterCommit(ctx)
 }
 
 // FlushHeadOutbox delivers only the durable queue head. initCtrl/initDom seed an
@@ -159,7 +293,8 @@ func (r *Runtime[TCtrl, TDom]) FlushHeadOutbox(
 	if mu == nil {
 		return errors.New("actorrt: turn mutex is required")
 	}
-	if _, err := r.boundActor(actorID); err != nil {
+	effectiveID, err := r.resolveActorID(actorID)
+	if err != nil {
 		return err
 	}
 
@@ -171,7 +306,10 @@ func (r *Runtime[TCtrl, TDom]) FlushHeadOutbox(
 	}
 	if len(env.Outbox) == 0 {
 		mu.Unlock()
-		r.unregisterAckReminder(ctx)
+		r.unregisterAckReminder(ctx, effectiveID)
+		// The turn committed and has nothing to deliver: this is still the point
+		// where post-commit side effects may run.
+		r.afterCommit(ctx)
 		return nil
 	}
 	head := env.Outbox[0]
@@ -180,20 +318,26 @@ func (r *Runtime[TCtrl, TDom]) FlushHeadOutbox(
 	}
 	mu.Unlock()
 
+	// An explicitly injected loopback is a stronger statement than "a Dapr client
+	// exists": a cross-package Dapr integration test injects its direct-dispatch
+	// function here, so it must be honoured before the HasDaprClient early return
+	// that expects the sidecar to own dispatch.
+	r.afterCommit(ctx)
+
 	switch {
 	case r.cfg.RelayPublisher != nil:
-		r.registerAckReminder(ctx)
+		r.registerAckReminder(ctx, effectiveID)
 		_ = r.cfg.RelayPublisher.PublishOutbox(ctx, head)
 		return nil
-	case r.cfg.HasDaprClient:
-		r.registerAckReminder(ctx)
-		return nil
 	case r.cfg.Fallback.DeliverOutbox != nil:
-		return r.drainFallback(ctx, mu, sm, head)
+		return r.drainFallback(ctx, mu, sm, head, effectiveID)
+	case r.cfg.HasDaprClient:
+		r.registerAckReminder(ctx, effectiveID)
+		return nil
 	default:
 		// No transport configured: keep the row durable and arm the retry timer so a
 		// later real publisher can pick it up.
-		r.registerAckReminder(ctx)
+		r.registerAckReminder(ctx, effectiveID)
 		return nil
 	}
 }
@@ -217,7 +361,8 @@ func (r *Runtime[TCtrl, TDom]) AckOutbox(
 	if mu == nil {
 		return nil, errors.New("actorrt: turn mutex is required")
 	}
-	if _, err := r.boundActor(actorID); err != nil {
+	effectiveID, err := r.resolveActorID(actorID)
+	if err != nil {
 		return nil, err
 	}
 
@@ -232,7 +377,7 @@ func (r *Runtime[TCtrl, TDom]) AckOutbox(
 		if len(env.Outbox) > 0 {
 			// A retryable verdict keeps the durable row but must re-arm the retry
 			// timer, otherwise a consumed reminder strands the head forever.
-			r.registerAckReminder(ctx)
+			r.registerAckReminder(ctx, effectiveID)
 		}
 		return &protocol.AckOutboxResp{Cleared: false, Empty: len(env.Outbox) == 0}, nil
 	}
@@ -247,8 +392,10 @@ func (r *Runtime[TCtrl, TDom]) AckOutbox(
 	wasHead := false
 	remaining := make([]protocol.OutboxEnvelope, 0, len(env.Outbox))
 	for index, item := range env.Outbox {
-		if item.MessageID == req.MessageID {
-			if !cleared && index == 0 {
+		// Exactly one row may settle per ack: a duplicated MessageID must never let
+		// a stale ack erase a row that was never delivered.
+		if !cleared && item.MessageID == req.MessageID {
+			if index == 0 {
 				wasHead = true
 			}
 			cleared = true
@@ -267,11 +414,11 @@ func (r *Runtime[TCtrl, TDom]) AckOutbox(
 	mu.Unlock()
 
 	if empty {
-		r.unregisterAckReminder(ctx)
+		r.unregisterAckReminder(ctx, effectiveID)
 		return &protocol.AckOutboxResp{Cleared: cleared, Empty: true}, nil
 	}
 	if cleared && wasHead {
-		if flushErr := r.FlushHeadOutbox(ctx, mu, sm, r.actorID, initCtrl, initDom); flushErr != nil {
+		if flushErr := r.FlushHeadOutbox(ctx, mu, sm, effectiveID, initCtrl, initDom); flushErr != nil {
 			return nil, flushErr
 		}
 	}
@@ -310,12 +457,13 @@ func (r *Runtime[TCtrl, TDom]) drainFallback(
 	mu *sync.Mutex,
 	sm actor.StateManagerContext,
 	head protocol.OutboxEnvelope,
+	effectiveID string,
 ) error {
 	for {
 		verdict := r.cfg.Fallback.DeliverOutbox(ctx, head)
 		directive := protocol.LookupOutboxTransition(r.cfg.Boundary, protocol.OutboxPendingAck, verdict)
 		if !directive.ClearOutboxItem {
-			r.registerAckReminder(ctx)
+			r.registerAckReminder(ctx, effectiveID)
 			return nil
 		}
 
@@ -348,7 +496,7 @@ func (r *Runtime[TCtrl, TDom]) drainFallback(
 		}
 		if len(remaining) == 0 {
 			mu.Unlock()
-			r.unregisterAckReminder(ctx)
+			r.unregisterAckReminder(ctx, effectiveID)
 			return nil
 		}
 		head = remaining[0]
@@ -366,23 +514,24 @@ func (r *Runtime[TCtrl, TDom]) ackRetryPeriod() time.Duration {
 	return protocol.DefaultOutboxRetryPeriod
 }
 
-// registerAckReminder arms the ack timer for the bound actor. An empty
-// AckReminderName disables both registration and cancellation (process-registry
-// style actors drive FlushHeadOutbox from their own periodic reminder).
-func (r *Runtime[TCtrl, TDom]) registerAckReminder(ctx context.Context) {
-	if r.cfg.AckReminderName == "" || r.cfg.ReminderScheduler == nil || r.actorID == "" {
+// registerAckReminder arms the ack timer for the effective actor instance. An
+// empty AckReminderName disables both registration and cancellation
+// (process-registry style actors drive FlushHeadOutbox from their own periodic
+// reminder), and an unresolved id keeps the runtime inert.
+func (r *Runtime[TCtrl, TDom]) registerAckReminder(ctx context.Context, actorID string) {
+	if r.cfg.AckReminderName == "" || r.cfg.ReminderScheduler == nil || actorID == "" {
 		return
 	}
 	period := r.ackRetryPeriod()
 	_ = r.cfg.ReminderScheduler.RegisterReminder(
-		ctx, r.cfg.ActorType, r.actorID, r.cfg.AckReminderName, period, period,
+		ctx, r.cfg.ActorType, actorID, r.cfg.AckReminderName, period, period,
 	)
 }
 
-// unregisterAckReminder cancels the bound actor's ack timer.
-func (r *Runtime[TCtrl, TDom]) unregisterAckReminder(ctx context.Context) {
-	if r.cfg.AckReminderName == "" || r.cfg.ReminderScheduler == nil || r.actorID == "" {
+// unregisterAckReminder cancels the effective actor instance's ack timer.
+func (r *Runtime[TCtrl, TDom]) unregisterAckReminder(ctx context.Context, actorID string) {
+	if r.cfg.AckReminderName == "" || r.cfg.ReminderScheduler == nil || actorID == "" {
 		return
 	}
-	_ = r.cfg.ReminderScheduler.UnregisterReminder(ctx, r.cfg.ActorType, r.actorID, r.cfg.AckReminderName)
+	_ = r.cfg.ReminderScheduler.UnregisterReminder(ctx, r.cfg.ActorType, actorID, r.cfg.AckReminderName)
 }

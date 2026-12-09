@@ -4,14 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	"github.com/stretchr/testify/require"
 )
@@ -82,6 +85,8 @@ func workersFixture() *registry.ListProcessesResp {
 				}},
 				AllowHostSandbox: true,
 				Status:           registry.StatusHealthy,
+				// Deliberately unsorted: the view contract requires ascending order.
+				Taints: []string{"upgrading", "canary"},
 			},
 			{
 				ProcessID:              "cpu-1",
@@ -152,7 +157,7 @@ func workersFixture() *registry.ListProcessesResp {
 			RequestedAt:        base,
 			LastAttemptAt:      base.Add(time.Minute),
 			Attempts:           3,
-			LastRejections:     registry.PlacementRejections{Constraint: 2, Device: 1, ActiveDrain: 1},
+			LastRejections:     registry.PlacementRejections{Constraint: 2, Device: 1, ActiveDrain: 1, Tainted: 4},
 		}},
 		ActiveDrain: &registry.DrainReservation{
 			LeaseKey:         "drain-run-2",
@@ -287,7 +292,7 @@ func TestListWorkersSnapshot(t *testing.T) {
 	require.Equal(t, "amd64", claim.RequiredArch)
 	require.True(t, claim.RequireHostSandbox)
 	require.Equal(t, 3, claim.Attempts)
-	require.Equal(t, server.PlacementRejectionsView{Constraint: 2, Device: 1, ActiveDrain: 1}, claim.LastRejections)
+	require.Equal(t, server.PlacementRejectionsView{Constraint: 2, Device: 1, ActiveDrain: 1, Tainted: 4}, claim.LastRejections)
 
 	require.NotNil(t, resp.ActiveDrain)
 	require.Equal(t, "cpu-1", resp.ActiveDrain.TargetProcessID)
@@ -374,4 +379,304 @@ func TestListWorkersEmptyFleet(t *testing.T) {
 		"pending_queue_depth": 0,
 		"pending_claims": []
 	}`, rec.Body.String())
+}
+
+// --------------------------------------------------------------------------- slice 148
+
+// mutableWorkerRegistry is a stateful stand-in for the ProcessRegistryActor boundary. It satisfies
+// both WorkerLister and WorkerTaintUpdater so the write handlers can be driven without Dapr.
+type mutableWorkerRegistry struct {
+	mu        sync.Mutex
+	processes map[string]registry.ProcessRecord
+	updates   int
+	listErr   error
+	updateErr error
+}
+
+func newMutableWorkerRegistry(records ...registry.ProcessRecord) *mutableWorkerRegistry {
+	m := &mutableWorkerRegistry{processes: make(map[string]registry.ProcessRecord, len(records))}
+	for _, record := range records {
+		m.processes[record.ProcessID] = record
+	}
+	return m
+}
+
+func (m *mutableWorkerRegistry) ListProcesses(context.Context, *registry.ListProcessesReq) (*registry.ListProcessesResp, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.listErr != nil {
+		return nil, m.listErr
+	}
+	resp := &registry.ListProcessesResp{}
+	for _, record := range m.processes {
+		record.Taints = append([]string{}, record.Taints...)
+		resp.Processes = append(resp.Processes, record)
+	}
+	return resp, nil
+}
+
+func (m *mutableWorkerRegistry) UpdateTaints(_ context.Context, req *registry.UpdateTaintsReq) (*registry.UpdateTaintsResp, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.updates++
+	if m.updateErr != nil {
+		return nil, m.updateErr
+	}
+	record, ok := m.processes[req.ProcessID]
+	if !ok {
+		return nil, registry.ErrWorkerNotFound
+	}
+	if record.Status == registry.StatusDead {
+		return nil, registry.ErrWorkerDead
+	}
+	previous := append([]string{}, record.Taints...)
+	next := append([]string{}, req.Taints...)
+	if req.Mode != registry.TaintUpdateModeSet {
+		next = append([]string{}, previous...)
+	}
+	next = append(next, req.Add...)
+	remove := make(map[string]struct{}, len(req.Remove))
+	for _, token := range req.Remove {
+		remove[token] = struct{}{}
+	}
+	kept := next[:0]
+	for _, token := range next {
+		if _, dropped := remove[token]; !dropped {
+			kept = append(kept, token)
+		}
+	}
+	normalized, err := spec.NormalizeTaintSet(kept)
+	if err != nil {
+		return nil, err
+	}
+	record.Taints = normalized
+	m.processes[req.ProcessID] = record
+	return &registry.UpdateTaintsResp{
+		ProcessID: req.ProcessID,
+		Taints:    append([]string{}, normalized...),
+		Tainted:   len(normalized) > 0,
+		Updated:   true,
+	}, nil
+}
+
+func workerTaintFixture() []registry.ProcessRecord {
+	return []registry.ProcessRecord{
+		{
+			ProcessID:      "gpu-1",
+			AppID:          "sofa-worker",
+			Status:         registry.StatusHealthy,
+			MaxConcurrency: 4,
+			ActiveSlots:    1,
+		},
+		{
+			ProcessID:      "idle-1",
+			AppID:          "sofa-worker",
+			Status:         registry.StatusHealthy,
+			MaxConcurrency: 8,
+			ActiveSlots:    0,
+			Taints:         []string{"upgrading"},
+		},
+		{
+			ProcessID:      "dead-1",
+			AppID:          "sofa-worker",
+			Status:         registry.StatusDead,
+			MaxConcurrency: 1,
+		},
+	}
+}
+
+func doWorkerRequest(t *testing.T, srv *server.Server, method, path, body, token, origin string) *httptest.ResponseRecorder {
+	t.Helper()
+	var reader *strings.Reader
+	if body == "" {
+		reader = strings.NewReader("")
+	} else {
+		reader = strings.NewReader(body)
+	}
+	req := httptest.NewRequest(method, path, reader)
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if origin != "" {
+		req.Header.Set("Origin", origin)
+	}
+	rec := httptest.NewRecorder()
+	srv.PublicHandler().ServeHTTP(rec, req)
+	return rec
+}
+
+func decodeWorkerTaints(t *testing.T, rec *httptest.ResponseRecorder) server.WorkerTaintsResponse {
+	t.Helper()
+	require.Equal(t, http.StatusOK, rec.Code, rec.Body.String())
+	var resp server.WorkerTaintsResponse
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &resp))
+	require.NotNil(t, resp.Taints)
+	return resp
+}
+
+func TestListWorkersTaintsProjection(t *testing.T) {
+	srv, _, _ := newTestServer(t, func(c *server.Config) {
+		c.Workers = &fakeWorkerLister{resp: workersFixture()}
+	})
+
+	rec := getWorkers(t, srv, "", "test-secret-token-123")
+	require.Equal(t, http.StatusOK, rec.Code)
+
+	var payload struct {
+		Workers []map[string]json.RawMessage `json:"workers"`
+	}
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &payload))
+
+	byID := map[string]map[string]json.RawMessage{}
+	for _, worker := range payload.Workers {
+		var id string
+		require.NoError(t, json.Unmarshal(worker["process_id"], &id))
+		byID[id] = worker
+	}
+
+	require.Equal(t, `["canary","upgrading"]`, string(byID["gpu-1"]["taints"]),
+		"taints must be normalized ascending")
+	require.Equal(t, "[]", string(byID["cpu-1"]["taints"]),
+		"an untainted worker must serialize taints as [] rather than null")
+}
+
+func TestPutWorkerTaints(t *testing.T) {
+	registryFake := newMutableWorkerRegistry(workerTaintFixture()...)
+	srv, _, _ := newTestServer(t, func(c *server.Config) {
+		c.Workers = registryFake
+	})
+	const path = "/api/v1/workers/gpu-1/taints"
+
+	t.Run("replace on a busy worker", func(t *testing.T) {
+		resp := decodeWorkerTaints(t, doWorkerRequest(t, srv, http.MethodPut, path,
+			`{"taints":["upgrading"]}`, "test-secret-token-123", ""))
+		require.Equal(t, "gpu-1", resp.ProcessID)
+		require.Equal(t, "HEALTHY", resp.Status)
+		require.Equal(t, []string{"upgrading"}, resp.Taints)
+		require.Empty(t, resp.PreviousTaints)
+		require.Equal(t, 1, resp.ActiveSlots)
+		require.Equal(t, 4, resp.MaxConcurrency)
+		require.False(t, resp.Drained, "a busy worker is not drained even when tainted")
+	})
+
+	t.Run("an idle worker is drained once tainted", func(t *testing.T) {
+		resp := decodeWorkerTaints(t, doWorkerRequest(t, srv, http.MethodPut,
+			"/api/v1/workers/idle-1/taints", `{"taints":["canary"]}`, "test-secret-token-123", ""))
+		require.Equal(t, []string{"canary"}, resp.Taints)
+		require.Equal(t, []string{"upgrading"}, resp.PreviousTaints)
+		require.True(t, resp.Drained)
+	})
+
+	t.Run("emptying the set clears the taints", func(t *testing.T) {
+		resp := decodeWorkerTaints(t, doWorkerRequest(t, srv, http.MethodPut,
+			"/api/v1/workers/idle-1/taints", `{"taints":[]}`, "test-secret-token-123", ""))
+		require.NotNil(t, resp.Taints)
+		require.Empty(t, resp.Taints)
+		require.Equal(t, []string{"canary"}, resp.PreviousTaints)
+		require.False(t, resp.Drained)
+	})
+
+	for name, body := range map[string]string{
+		"missing taints field": `{}`,
+		"null taints":          `{"taints":null}`,
+		"invalid token":        `{"taints":["bad taint"]}`,
+		"unknown field":        `{"taints":["ok"],"extra":1}`,
+		"malformed json":       `{`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := doWorkerRequest(t, srv, http.MethodPut, path, body, "test-secret-token-123", "")
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		})
+	}
+
+	t.Run("more than the 64-token limit", func(t *testing.T) {
+		tokens := make([]string, 0, 65)
+		for i := 0; i < 65; i++ {
+			tokens = append(tokens, fmt.Sprintf("t%d", i))
+		}
+		body, err := json.Marshal(map[string][]string{"taints": tokens})
+		require.NoError(t, err)
+		rec := doWorkerRequest(t, srv, http.MethodPut, path, string(body), "test-secret-token-123", "")
+		require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+	})
+
+	t.Run("unknown worker", func(t *testing.T) {
+		rec := doWorkerRequest(t, srv, http.MethodPut, "/api/v1/workers/ghost/taints",
+			`{"taints":["x"]}`, "test-secret-token-123", "")
+		require.Equal(t, http.StatusNotFound, rec.Code)
+	})
+
+	t.Run("dead worker", func(t *testing.T) {
+		rec := doWorkerRequest(t, srv, http.MethodPut, "/api/v1/workers/dead-1/taints",
+			`{"taints":["x"]}`, "test-secret-token-123", "")
+		require.Equal(t, http.StatusConflict, rec.Code)
+	})
+
+	t.Run("auth and origin gates", func(t *testing.T) {
+		require.Equal(t, http.StatusUnauthorized,
+			doWorkerRequest(t, srv, http.MethodPut, path, `{"taints":["x"]}`, "", "").Code)
+		require.Equal(t, http.StatusForbidden,
+			doWorkerRequest(t, srv, http.MethodPut, path, `{"taints":["x"]}`, "test-secret-token-123",
+				"https://evil.example").Code)
+	})
+}
+
+func TestPatchWorkerTaints(t *testing.T) {
+	registryFake := newMutableWorkerRegistry(workerTaintFixture()...)
+	srv, _, _ := newTestServer(t, func(c *server.Config) {
+		c.Workers = registryFake
+	})
+	path := "/api/v1/workers/idle-1/taints"
+
+	merged := decodeWorkerTaints(t, doWorkerRequest(t, srv, http.MethodPatch, path,
+		`{"add":["b","a"],"remove":["upgrading"]}`, "test-secret-token-123", ""))
+	require.Equal(t, []string{"a", "b"}, merged.Taints)
+	require.Equal(t, []string{"upgrading"}, merged.PreviousTaints)
+
+	before := registryFake.updates
+	noop := decodeWorkerTaints(t, doWorkerRequest(t, srv, http.MethodPatch, path, `{}`,
+		"test-secret-token-123", ""))
+	require.Equal(t, []string{"a", "b"}, noop.Taints)
+	require.Equal(t, before, registryFake.updates, "an empty patch must not call UpdateTaints")
+
+	for name, body := range map[string]string{
+		"add and remove the same token": `{"add":["a"],"remove":["a"]}`,
+		"invalid token":                 `{"add":["bad taint"]}`,
+		"unknown field":                 `{"taints":["x"]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := doWorkerRequest(t, srv, http.MethodPatch, path, body, "test-secret-token-123", "")
+			require.Equal(t, http.StatusBadRequest, rec.Code, rec.Body.String())
+		})
+	}
+
+	require.Equal(t, http.StatusNotFound, doWorkerRequest(t, srv, http.MethodPatch,
+		"/api/v1/workers/ghost/taints", `{"add":["a"]}`, "test-secret-token-123", "").Code)
+	require.Equal(t, http.StatusConflict, doWorkerRequest(t, srv, http.MethodPatch,
+		"/api/v1/workers/dead-1/taints", `{"add":["a"]}`, "test-secret-token-123", "").Code)
+	require.Equal(t, http.StatusUnauthorized, doWorkerRequest(t, srv, http.MethodPatch,
+		path, `{"add":["a"]}`, "", "").Code)
+	require.Equal(t, http.StatusForbidden, doWorkerRequest(t, srv, http.MethodPatch,
+		path, `{"add":["a"]}`, "test-secret-token-123", "https://evil.example").Code)
+}
+
+func TestWorkerTaintsWriteBoundaryUnavailable(t *testing.T) {
+	t.Run("registry not configured", func(t *testing.T) {
+		srv, _, _ := newTestServer(t, nil)
+		rec := doWorkerRequest(t, srv, http.MethodPut, "/api/v1/workers/gpu-1/taints",
+			`{"taints":["x"]}`, "test-secret-token-123", "")
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	})
+
+	t.Run("read-only lister", func(t *testing.T) {
+		srv, _, _ := newTestServer(t, func(c *server.Config) {
+			c.Workers = &fakeWorkerLister{resp: workersFixture()}
+		})
+		rec := doWorkerRequest(t, srv, http.MethodPut, "/api/v1/workers/gpu-1/taints",
+			`{"taints":["x"]}`, "test-secret-token-123", "")
+		require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	})
 }

@@ -1,0 +1,643 @@
+package domain
+
+import (
+	"math"
+	"sort"
+	"strings"
+	"time"
+
+	regtypes "github.com/lonegunmanb/sofa/internal/actor/registry"
+	corespec "github.com/lonegunmanb/sofa/internal/spec"
+	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
+)
+
+// NormalizeSchedulerAlg maps an unset or unknown strategy onto the package
+// default so a stale embedder config can never wedge placement.
+func NormalizeSchedulerAlg(alg wontonsched.ScoringStrategy) wontonsched.ScoringStrategy {
+	switch alg {
+	case wontonsched.ScoringBinPack, wontonsched.ScoringSpread:
+		return alg
+	default:
+		return DefaultSchedulerAlg
+	}
+}
+
+// resolveDemand applies the wontonsched floor to a claim whose caller reported
+// no demand.
+func resolveDemand(milliCPU int64, memoryBytes uint64) (int64, uint64) {
+	if milliCPU <= 0 {
+		milliCPU = wontonsched.DefaultFloorMilliCPU
+	}
+	if memoryBytes == 0 {
+		memoryBytes = uint64(wontonsched.DefaultFloorMemoryBytes)
+	}
+	return milliCPU, memoryBytes
+}
+
+// processCapacity resolves a worker's schedulable capacity. A worker that
+// reports no allocatable capacity still gets one floor-sized unit per
+// concurrency slot so it stays schedulable.
+func processCapacity(proc regtypes.ProcessRecord) wontonsched.ResourceTuple {
+	maxConc := proc.MaxConcurrency
+	if maxConc <= 0 {
+		maxConc = WorkerMaxConcurrency
+	}
+	cpu := proc.AllocatableMilliCPU
+	if cpu <= 0 {
+		cpu = int64(maxConc) * wontonsched.DefaultFloorMilliCPU
+	}
+	memory := proc.AllocatableMemoryBytes
+	if memory == 0 {
+		memory = uint64(maxConc) * uint64(wontonsched.DefaultFloorMemoryBytes)
+	}
+	return wontonsched.ResourceTuple{MilliCPU: cpu, MemoryBytes: toInt64Clamped(memory)}
+}
+
+func toInt64Clamped(value uint64) int64 {
+	if value > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(value)
+}
+
+// effectiveMaxConcurrency resolves the slot ceiling of one worker.
+func effectiveMaxConcurrency(proc regtypes.ProcessRecord) int {
+	if proc.MaxConcurrency <= 0 {
+		return WorkerMaxConcurrency
+	}
+	return proc.MaxConcurrency
+}
+
+// leaseUsage derives a process's live CPU, memory and device usage by summing
+// its active leases: leases are the single source of truth, so derived usage
+// can never drift.
+func leaseUsage(state *State, processID string) (wontonsched.ResourceTuple, []string) {
+	var used wontonsched.ResourceTuple
+	deviceIDs := make([]string, 0)
+	for _, lease := range state.Leases {
+		if lease.ProcessID != processID {
+			continue
+		}
+		leaseCPU, leaseMemory := resolveDemand(lease.MilliCPU, lease.MemoryBytes)
+		used.MilliCPU += leaseCPU
+		used.MemoryBytes += toInt64Clamped(leaseMemory)
+		deviceIDs = append(deviceIDs, lease.DeviceIDs...)
+	}
+	sort.Strings(deviceIDs)
+	return used, deviceIDs
+}
+
+// processAttributes exposes the label table constraints and affinities evaluate
+// against.
+func processAttributes(proc regtypes.ProcessRecord) map[string]string {
+	attrs := cloneAttributes(proc.Attributes)
+	if attrs == nil {
+		attrs = make(map[string]string, 2)
+	}
+	arch := strings.TrimSpace(proc.Arch)
+	if arch != "" {
+		if _, ok := attrs["arch"]; !ok {
+			attrs["arch"] = arch
+		}
+		if _, ok := attrs["os"]; !ok {
+			if idx := strings.IndexByte(arch, '/'); idx > 0 {
+				attrs["os"] = arch[:idx]
+			}
+		}
+	}
+	return attrs
+}
+
+func healthyGPUCount(devices []wontonsched.NodeDeviceGroup) int {
+	count := 0
+	for _, group := range devices {
+		for _, instance := range group.Instances {
+			if instance.Healthy {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+// placementOutcome is the result of evaluating every registered worker for one
+// claim.
+type placementOutcome struct {
+	process    regtypes.ProcessRecord
+	deviceIDs  []string
+	rejections regtypes.PlacementRejections
+	found      bool
+	score      float64
+}
+
+// rankCandidates walks every registered worker in deterministic process-ID
+// order and counts the FIRST failing dimension per worker. Survivors are scored
+// with wontonsched's strategy, affinity bonuses and the GPU soft-avoidance
+// penalty.
+func rankCandidates(state *State, alg wontonsched.ScoringStrategy, req *regtypes.ClaimSlotReq, milliCPU int64, memoryBytes uint64, requiredArch string) placementOutcome {
+	outcome := placementOutcome{}
+	ids := make([]string, 0, len(state.Processes))
+	for id := range state.Processes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	requestedGPU := len(req.RequestedDevices) > 0
+	demand := wontonsched.ResourceTuple{MilliCPU: milliCPU, MemoryBytes: toInt64Clamped(memoryBytes)}
+	resourceReq := wontonsched.ResourceRequest{ResourceTuple: demand, RequestsGPU: requestedGPU}
+
+	for _, id := range ids {
+		proc := state.Processes[id]
+		attrs := processAttributes(proc)
+
+		switch {
+		case proc.Status != regtypes.StatusHealthy:
+			outcome.rejections.UnhealthyOrDead++
+			continue
+		case req.RequireHostSandbox && !proc.AllowHostSandbox:
+			outcome.rejections.HostDisabled++
+			continue
+		case !corespec.ToleratesAll(req.Tolerations, proc.Taints):
+			// The taint funnel sits between the capability firewall and every
+			// resource dimension, so an operator can fence a worker off the pool
+			// without inventing a fake shortage.
+			outcome.rejections.Tainted++
+			continue
+		}
+
+		constraintFailed := requiredArch != "" && !strings.EqualFold(strings.TrimSpace(proc.Arch), requiredArch)
+		if !constraintFailed {
+			for _, c := range req.Constraints {
+				if !c.Evaluate(attrs) {
+					constraintFailed = true
+					break
+				}
+			}
+		}
+		if constraintFailed {
+			outcome.rejections.Constraint++
+			continue
+		}
+
+		maxConc := effectiveMaxConcurrency(proc)
+		capacity := processCapacity(proc)
+		used, allocatedIDs := leaseUsage(state, proc.ProcessID)
+		if proc.ActiveSlots >= maxConc || !wontonsched.AllocsFit(capacity, used, demand) {
+			outcome.rejections.CPUMemory++
+			continue
+		}
+
+		assignments, deviceOK := wontonsched.NewDeviceAccounter(proc.Devices, allocatedIDs).Assign(req.RequestedDevices)
+		if !deviceOK {
+			outcome.rejections.Device++
+			continue
+		}
+
+		if drainBlocks(state, proc, capacity, used, allocatedIDs, req, demand) {
+			outcome.rejections.ActiveDrain++
+			continue
+		}
+
+		node := wontonsched.NodeCandidate{
+			ID:              proc.ProcessID,
+			Allocatable:     capacity,
+			Used:            used,
+			HealthyGPUCount: healthyGPUCount(proc.Devices),
+		}
+		score, ok := wontonsched.ScoreCandidate(resourceReq, node, alg)
+		if !ok {
+			outcome.rejections.CPUMemory++
+			continue
+		}
+		score += affinityBonus(req.Affinities, attrs)
+
+		if !outcome.found || score > outcome.score ||
+			(score == outcome.score && proc.ProcessID < outcome.process.ProcessID) {
+			outcome.process = proc
+			outcome.deviceIDs = flattenAssignments(assignments)
+			outcome.score = score
+			outcome.found = true
+		}
+	}
+	return outcome
+}
+
+func flattenAssignments(assignments []wontonsched.DeviceAssignment) []string {
+	ids := make([]string, 0)
+	for _, assignment := range assignments {
+		ids = append(ids, assignment.DeviceIDs...)
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+func affinityBonus(affinities []wontonsched.Affinity, attrs map[string]string) float64 {
+	return staticAffinityScore(affinities, attrs) * 0.01
+}
+
+// staticAffinityScore sums an affinity set's static score for one worker. It is
+// the PRIMARY drain-target key, so it stays unnormalised.
+func staticAffinityScore(affinities []wontonsched.Affinity, attrs map[string]string) float64 {
+	var score float64
+	for _, affinity := range affinities {
+		score += affinity.Score(attrs)
+	}
+	return score
+}
+
+// drainBlocks simulates admitting the incoming claim and then honouring the
+// head-of-line reservation. A reservation only blocks admissions that would
+// make the head impossible.
+func drainBlocks(state *State, proc regtypes.ProcessRecord, capacity, used wontonsched.ResourceTuple, allocatedIDs []string, req *regtypes.ClaimSlotReq, demand wontonsched.ResourceTuple) bool {
+	reservation := state.ActiveDrain
+	if reservation == nil || reservation.TargetProcessID != proc.ProcessID {
+		return false
+	}
+	if reservation.LeaseKey == strings.TrimSpace(req.LeaseKey) {
+		return false
+	}
+	maxConc := effectiveMaxConcurrency(proc)
+	if proc.ActiveSlots+1 >= maxConc {
+		return true
+	}
+	postUsed := wontonsched.ResourceTuple{
+		MilliCPU:    used.MilliCPU + demand.MilliCPU,
+		MemoryBytes: used.MemoryBytes + demand.MemoryBytes,
+	}
+	reserved := wontonsched.ResourceTuple{
+		MilliCPU:    reservation.MilliCPU,
+		MemoryBytes: toInt64Clamped(reservation.MemoryBytes),
+	}
+	if !wontonsched.AllocsFit(capacity, postUsed, reserved) {
+		return true
+	}
+	postIDs := append(append([]string{}, allocatedIDs...), flattenAssignments(mustAssign(proc.Devices, allocatedIDs, req.RequestedDevices))...)
+	_, ok := wontonsched.NewDeviceAccounter(proc.Devices, postIDs).Assign(reservation.RequestedDevices)
+	return !ok
+}
+
+func mustAssign(groups []wontonsched.NodeDeviceGroup, allocatedIDs []string, requests []wontonsched.RequestedDevice) []wontonsched.DeviceAssignment {
+	assignments, ok := wontonsched.NewDeviceAccounter(groups, allocatedIDs).Assign(requests)
+	if !ok {
+		return nil
+	}
+	return assignments
+}
+
+// satisfiableOnEmpty reports whether one worker could ever satisfy the claim
+// with no leases active.
+func satisfiableOnEmpty(proc regtypes.ProcessRecord, milliCPU int64, memoryBytes uint64, devices []wontonsched.RequestedDevice) bool {
+	capacity := processCapacity(proc)
+	demand := wontonsched.ResourceTuple{MilliCPU: milliCPU, MemoryBytes: toInt64Clamped(memoryBytes)}
+	if !wontonsched.AllocsFit(capacity, wontonsched.ResourceTuple{}, demand) {
+		return false
+	}
+	_, ok := wontonsched.NewDeviceAccounter(proc.Devices, nil).Assign(devices)
+	return ok
+}
+
+// hostsClaimOnEmpty reports whether proc could host the queued claim on an
+// otherwise empty node.
+func hostsClaimOnEmpty(proc regtypes.ProcessRecord, claim *regtypes.PendingClaim) bool {
+	if proc.Status != regtypes.StatusHealthy {
+		return false
+	}
+	if claim.RequireHostSandbox && !proc.AllowHostSandbox {
+		return false
+	}
+	// A reservation only makes sense on a worker the queued claim could actually
+	// run on, so the tolerance relation is re-checked here as well.
+	if !corespec.ToleratesAll(claim.Tolerations, proc.Taints) {
+		return false
+	}
+	if claim.RequiredArch != "" && !strings.EqualFold(strings.TrimSpace(proc.Arch), claim.RequiredArch) {
+		return false
+	}
+	attrs := processAttributes(proc)
+	for _, c := range claim.Constraints {
+		if !c.Evaluate(attrs) {
+			return false
+		}
+	}
+	if proc.MaxConcurrency <= 0 {
+		return false
+	}
+	return satisfiableOnEmpty(proc, claim.MilliCPU, claim.MemoryBytes, claim.RequestedDevices)
+}
+
+// findDrainTarget picks the single worker that should be held for the queued
+// head, ranked by highest static affinity first, then wontonsched score, then
+// process ID.
+func findDrainTarget(state *State, alg wontonsched.ScoringStrategy, claim *regtypes.PendingClaim) (regtypes.ProcessRecord, bool) {
+	ids := make([]string, 0, len(state.Processes))
+	for id := range state.Processes {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+
+	var (
+		best         regtypes.ProcessRecord
+		bestAffinity float64
+		bestScore    float64
+		found        bool
+	)
+	demand := wontonsched.ResourceTuple{MilliCPU: claim.MilliCPU, MemoryBytes: toInt64Clamped(claim.MemoryBytes)}
+	resourceReq := wontonsched.ResourceRequest{ResourceTuple: demand, RequestsGPU: len(claim.RequestedDevices) > 0}
+
+	for _, id := range ids {
+		proc := state.Processes[id]
+		if !hostsClaimOnEmpty(proc, claim) {
+			continue
+		}
+		node := wontonsched.NodeCandidate{
+			ID:              proc.ProcessID,
+			Allocatable:     processCapacity(proc),
+			Used:            wontonsched.ResourceTuple{},
+			HealthyGPUCount: healthyGPUCount(proc.Devices),
+		}
+		score, ok := wontonsched.ScoreCandidate(resourceReq, node, alg)
+		if !ok {
+			continue
+		}
+		affinity := staticAffinityScore(claim.Affinities, processAttributes(proc))
+		if !found || affinity > bestAffinity ||
+			(affinity == bestAffinity && score > bestScore) ||
+			(affinity == bestAffinity && score == bestScore && proc.ProcessID < best.ProcessID) {
+			best = proc
+			bestAffinity = affinity
+			bestScore = score
+			found = true
+		}
+	}
+	return best, found
+}
+
+// upsertPendingClaim queues or refreshes a claim in place, preserving its
+// original arrival time so FIFO ordering stays stable across retries.
+func upsertPendingClaim(state *State, req *regtypes.ClaimSlotReq, milliCPU int64, memoryBytes uint64, now time.Time, rejections regtypes.PlacementRejections) *regtypes.PendingClaim {
+	key := strings.TrimSpace(req.LeaseKey)
+	var claim *regtypes.PendingClaim
+	for i := range state.PendingQueue {
+		if state.PendingQueue[i].LeaseKey == key {
+			claim = &state.PendingQueue[i]
+			break
+		}
+	}
+	if claim == nil {
+		state.PendingQueue = append(state.PendingQueue, regtypes.PendingClaim{
+			LeaseKey:    key,
+			RequestedAt: now,
+		})
+		claim = &state.PendingQueue[len(state.PendingQueue)-1]
+	}
+	claim.OwnerActorType = strings.TrimSpace(req.OwnerActorType)
+	claim.OwnerActorID = strings.TrimSpace(req.OwnerActorID)
+	claim.RunID = req.RunID
+	claim.NodeAddr = req.NodeAddr
+	claim.MilliCPU = milliCPU
+	claim.MemoryBytes = memoryBytes
+	claim.RequestedDevices = cloneRequestedDevices(req.RequestedDevices)
+	claim.Constraints = cloneConstraints(req.Constraints)
+	claim.Affinities = cloneAffinities(req.Affinities)
+	claim.RequiredArch = strings.TrimSpace(req.RequiredArch)
+	claim.RequireHostSandbox = req.RequireHostSandbox
+	claim.Tolerations = cloneStrings(req.Tolerations)
+	claim.TaskKind = normalizeTaskKind(req.TaskKind)
+	claim.LastAttemptAt = now
+	claim.Attempts++
+	claim.LastRejections = rejections
+	return claim
+}
+
+func cloneRequestedDevices(in []wontonsched.RequestedDevice) []wontonsched.RequestedDevice {
+	if in == nil {
+		return nil
+	}
+	out := make([]wontonsched.RequestedDevice, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneConstraints(in []wontonsched.Constraint) []wontonsched.Constraint {
+	if in == nil {
+		return nil
+	}
+	out := make([]wontonsched.Constraint, len(in))
+	copy(out, in)
+	return out
+}
+
+func cloneAffinities(in []wontonsched.Affinity) []wontonsched.Affinity {
+	if in == nil {
+		return nil
+	}
+	out := make([]wontonsched.Affinity, len(in))
+	copy(out, in)
+	return out
+}
+
+// pendingClaimsOldestFirst returns the queue pointers in FIFO order.
+func pendingClaimsOldestFirst(state *State) []*regtypes.PendingClaim {
+	ordered := make([]*regtypes.PendingClaim, 0, len(state.PendingQueue))
+	for i := range state.PendingQueue {
+		ordered = append(ordered, &state.PendingQueue[i])
+	}
+	sort.SliceStable(ordered, func(i, j int) bool {
+		if !ordered[i].RequestedAt.Equal(ordered[j].RequestedAt) {
+			return ordered[i].RequestedAt.Before(ordered[j].RequestedAt)
+		}
+		return ordered[i].LeaseKey < ordered[j].LeaseKey
+	})
+	return ordered
+}
+
+// drainEligibleClaim returns the head of the SATISFIABLE subset: the oldest
+// pending claim that some single healthy worker could host on empty capacity.
+func drainEligibleClaim(state *State, alg wontonsched.ScoringStrategy) *regtypes.PendingClaim {
+	for _, claim := range pendingClaimsOldestFirst(state) {
+		if _, ok := findDrainTarget(state, alg, claim); ok {
+			return claim
+		}
+	}
+	return nil
+}
+
+// pendingClaimByKey returns the queued claim for leaseKey, if any.
+func pendingClaimByKey(state *State, leaseKey string) *regtypes.PendingClaim {
+	for i := range state.PendingQueue {
+		if state.PendingQueue[i].LeaseKey == leaseKey {
+			return &state.PendingQueue[i]
+		}
+	}
+	return nil
+}
+
+// pendingClaimExists reports whether leaseKey currently has a queued claim.
+func pendingClaimExists(state *State, leaseKey string) bool {
+	return pendingClaimByKey(state, leaseKey) != nil
+}
+
+// removePendingClaim deletes a queued claim by lease key.
+func removePendingClaim(state *State, leaseKey string) {
+	for i := range state.PendingQueue {
+		if state.PendingQueue[i].LeaseKey == leaseKey {
+			state.PendingQueue = append(state.PendingQueue[:i], state.PendingQueue[i+1:]...)
+			return
+		}
+	}
+}
+
+// prunePendingClaims drops claims whose last attempt is older than the pending
+// TTL, then revalidates the reservation against the surviving queue.
+func prunePendingClaims(state *State, now time.Time, alg wontonsched.ScoringStrategy) {
+	kept := state.PendingQueue[:0]
+	for _, claim := range state.PendingQueue {
+		if now.Sub(claim.LastAttemptAt) > regtypes.DefaultPendingClaimTTL {
+			continue
+		}
+		kept = append(kept, claim)
+	}
+	state.PendingQueue = kept
+	reconcileDrain(state, now, alg)
+}
+
+// reconcileDrain keeps a reservation valid or retargets it atomically.
+func reconcileDrain(state *State, now time.Time, alg wontonsched.ScoringStrategy) {
+	reservation := state.ActiveDrain
+	if reservation == nil {
+		return
+	}
+	if now.Sub(reservation.ReservedAt) >= regtypes.DefaultDrainReservationTTL {
+		state.ActiveDrain = nil
+		return
+	}
+	claim := pendingClaimByKey(state, reservation.LeaseKey)
+	if claim == nil {
+		state.ActiveDrain = nil
+		return
+	}
+	if proc, ok := state.Processes[reservation.TargetProcessID]; ok && hostsClaimOnEmpty(proc, claim) {
+		return
+	}
+	ensureDrainReservation(state, claim, now, alg)
+}
+
+// ensureDrainReservation rebuilds the single head-of-line reservation from the
+// eligible claim's CURRENT demand.
+func ensureDrainReservation(state *State, claim *regtypes.PendingClaim, now time.Time, alg wontonsched.ScoringStrategy) {
+	if claim == nil {
+		state.ActiveDrain = nil
+		return
+	}
+	current := state.ActiveDrain
+	target, ok := regtypes.ProcessRecord{}, false
+	if current != nil && current.LeaseKey == claim.LeaseKey {
+		if proc, exists := state.Processes[current.TargetProcessID]; exists && hostsClaimOnEmpty(proc, claim) {
+			target, ok = proc, true
+		}
+	}
+	if !ok {
+		target, ok = findDrainTarget(state, alg, claim)
+	}
+	if !ok {
+		state.ActiveDrain = nil
+		return
+	}
+	if current == nil || current.LeaseKey != claim.LeaseKey || current.TargetProcessID != target.ProcessID {
+		current = &regtypes.DrainReservation{LeaseKey: claim.LeaseKey}
+		state.ActiveDrain = current
+	}
+	current.RunID = claim.RunID
+	current.NodeAddr = claim.NodeAddr
+	current.TargetProcessID = target.ProcessID
+	current.MilliCPU = claim.MilliCPU
+	current.MemoryBytes = claim.MemoryBytes
+	current.RequestedDevices = cloneRequestedDevices(claim.RequestedDevices)
+	current.ReservedAt = now
+}
+
+// clearDrainFor clears the reservation when it belongs to leaseKey or targets
+// processID.
+func clearDrainFor(state *State, leaseKey, processID string) bool {
+	reservation := state.ActiveDrain
+	if reservation == nil {
+		return false
+	}
+	if (leaseKey != "" && reservation.LeaseKey == leaseKey) ||
+		(processID != "" && reservation.TargetProcessID == processID) {
+		state.ActiveDrain = nil
+		return true
+	}
+	return false
+}
+
+// deadSince resolves when a DEAD record died, falling back to its last
+// heartbeat for legacy state that predates the DeadAt field.
+func deadSince(proc regtypes.ProcessRecord) time.Time {
+	if proc.DeadAt != nil {
+		return *proc.DeadAt
+	}
+	return proc.LastHeartbeatAt
+}
+
+// pruneDeadRecords enforces the bounded DEAD retention window and reports
+// whether any record was removed.
+func pruneDeadRecords(state *State, now time.Time) bool {
+	type deadRecord struct {
+		id     string
+		deadAt time.Time
+	}
+	dead := make([]deadRecord, 0)
+	pruned := false
+	for id, proc := range state.Processes {
+		if proc.Status != regtypes.StatusDead {
+			continue
+		}
+		since := deadSince(proc)
+		if now.Sub(since) > regtypes.DeadRecordRetention {
+			delete(state.Processes, id)
+			pruned = true
+			continue
+		}
+		dead = append(dead, deadRecord{id: id, deadAt: since})
+	}
+	if len(dead) <= regtypes.MaxDeadRecords {
+		return pruned
+	}
+	sort.Slice(dead, func(i, j int) bool {
+		if !dead[i].deadAt.Equal(dead[j].deadAt) {
+			return dead[i].deadAt.After(dead[j].deadAt)
+		}
+		return dead[i].id > dead[j].id
+	})
+	for _, record := range dead[regtypes.MaxDeadRecords:] {
+		delete(state.Processes, record.id)
+		pruned = true
+	}
+	return pruned
+}
+
+// clonePendingQueue deep-copies the queue so snapshots never alias state.
+func clonePendingQueue(in []regtypes.PendingClaim) []regtypes.PendingClaim {
+	if in == nil {
+		return nil
+	}
+	out := make([]regtypes.PendingClaim, len(in))
+	for i, claim := range in {
+		out[i] = claim
+		out[i].RequestedDevices = cloneRequestedDevices(claim.RequestedDevices)
+		out[i].Constraints = cloneConstraints(claim.Constraints)
+		out[i].Affinities = cloneAffinities(claim.Affinities)
+		out[i].Tolerations = cloneStrings(claim.Tolerations)
+	}
+	return out
+}
+
+func cloneDrainReservation(in *regtypes.DrainReservation) *regtypes.DrainReservation {
+	if in == nil {
+		return nil
+	}
+	copied := *in
+	copied.RequestedDevices = cloneRequestedDevices(in.RequestedDevices)
+	return &copied
+}

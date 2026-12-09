@@ -2,6 +2,19 @@
   "schema_version": 1,
   "tla2tools_sha256": "d532ba31aafe17afba1130f92410d9257454ff7393d1eb2fe032f0c07f352da5",
   "models": {
+    "Merge": {
+      "kind": "single",
+      "actors": [
+        "MergeActor"
+      ],
+      "source_specs": [
+        "contracts/actors/merge_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/Merge.tla",
+      "cfg_file": "verification/tla/generated/Merge.cfg",
+      "artifact_sha256": "d8a36735595f0f2ca03f1393386987265f054ce2ec59f5b4116406c59cd642ba",
+      "distinct_states": 0
+    },
     "MergeRegistryCluster": {
       "kind": "compose",
       "actors": [
@@ -28,8 +41,8 @@
       ],
       "tla_file": "verification/tla/generated/ProcessRegistry.tla",
       "cfg_file": "verification/tla/generated/ProcessRegistry.cfg",
-      "artifact_sha256": "551156527c783feb8a357727e3e47ede620f79441e09c2c03b6e8d8a84b0638e",
-      "distinct_states": 107364
+      "artifact_sha256": "a4b7dbec8d77031bd428f1c4f9f303f9d6f28b3f68da93fd669087cc44432556",
+      "distinct_states": 0
     }
   }
 }

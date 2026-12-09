@@ -13,23 +13,25 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/internal/spec"
 )
 
 // Tool names of the eleven control-plane write tools.
 const (
-	ToolMintPlanUpload   = "sofa_mint_plan_upload"
-	ToolForkRun          = "sofa_fork_run"
-	ToolPauseRun         = "sofa_pause_run"
-	ToolResumeRun        = "sofa_resume_run"
-	ToolDeleteRun        = "sofa_delete_run"
-	ToolRerunNode        = "sofa_rerun_node"
-	ToolDivergeNode      = "sofa_diverge_node"
-	ToolPostBoardMessage = "sofa_post_board_message"
-	ToolRespondDecision  = "sofa_respond_decision"
-	ToolUpsertVars       = "sofa_upsert_vars"
-	ToolDeleteVar        = "sofa_delete_var"
-	pauseModePlanned     = "planned"
-	pauseModeImmediate   = "immediate"
+	ToolMintPlanUpload     = "sofa_mint_plan_upload"
+	ToolForkRun            = "sofa_fork_run"
+	ToolPauseRun           = "sofa_pause_run"
+	ToolResumeRun          = "sofa_resume_run"
+	ToolDeleteRun          = "sofa_delete_run"
+	ToolRerunNode          = "sofa_rerun_node"
+	ToolDivergeNode        = "sofa_diverge_node"
+	ToolPostBoardMessage   = "sofa_post_board_message"
+	ToolRespondDecision    = "sofa_respond_decision"
+	ToolUpsertVars         = "sofa_upsert_vars"
+	ToolDeleteVar          = "sofa_delete_var"
+	ToolUpdateWorkerTaints = "sofa_update_worker_taints"
+	pauseModePlanned       = "planned"
+	pauseModeImmediate     = "immediate"
 )
 
 // registerWriteTools installs the eleven control-plane write tools. Every handler delegates to the
@@ -122,6 +124,15 @@ func registerWriteTools(server *mcp.Server, h *Handler) {
 			"that is sensitive in either scope is refused with JSON-RPC -32024.",
 		Annotations: destructiveAnnotations("Delete variable"),
 	}, h.deleteVarTool)
+
+	mcp.AddTool(server, &mcp.Tool{
+		Name:  ToolUpdateWorkerTaints,
+		Title: "Update worker taints",
+		Description: "Replace, add or remove a worker's scheduling taints. `mode` is `set` (default), " +
+			"`add` or `remove`; `set` with an empty list clears every taint. Tasks must tolerate a " +
+			"worker's taints, so a tainted idle worker stops receiving new work.",
+		Annotations: idempotentAnnotations("Update worker taints"),
+	}, h.updateWorkerTaintsTool)
 }
 
 // writeAnnotations marks a mutating tool. ReadOnlyHint must be false so a client never auto-approves it
@@ -538,4 +549,46 @@ func writableVarScope(rawScope, rawNamespace string) (string, string, error) {
 	default:
 		return "", "", invalidParams("invalid scope %q: expected %q or %q", rawScope, config.ScopeGlobal, config.ScopeNamespace)
 	}
+}
+
+// --------------------------------------------------------------------------- sofa_update_worker_taints
+
+type updateWorkerTaintsIn struct {
+	ProcessID string   `json:"process_id" jsonschema:"registered worker process id"`
+	Mode      string   `json:"mode,omitempty" jsonschema:"set (default) replaces, add unions, remove subtracts"`
+	Taints    []string `json:"taints,omitempty" jsonschema:"taint tokens; an empty list with mode set clears the worker"`
+}
+
+func (h *Handler) updateWorkerTaintsTool(ctx context.Context, request *mcp.CallToolRequest, in updateWorkerTaintsIn) (*mcp.CallToolResult, WorkerTaintsResult, error) {
+	processID, err := requiredID(in.ProcessID, "process_id")
+	if err != nil {
+		return nil, WorkerTaintsResult{}, err
+	}
+	mode := strings.ToLower(strings.TrimSpace(in.Mode))
+	if mode == "" {
+		mode = "set"
+	}
+	switch mode {
+	case "set", "add", "remove":
+	default:
+		return nil, WorkerTaintsResult{}, invalidParams("invalid mode %q: must be set, add or remove", in.Mode)
+	}
+	if mode != "set" && len(in.Taints) == 0 {
+		return nil, WorkerTaintsResult{}, invalidParams("taints must not be empty when mode is %s", mode)
+	}
+	for _, token := range in.Taints {
+		if err := spec.ValidateTaintToken(token); err != nil {
+			return nil, WorkerTaintsResult{}, invalidParams("%v", err)
+		}
+	}
+	result, err := h.svc.MCPUpdateWorkerTaints(ctx, UpdateWorkerTaintsQuery{
+		ProcessID: processID,
+		Mode:      mode,
+		Taints:    in.Taints,
+		Caller:    callerIdentity(request),
+	})
+	if err != nil {
+		return nil, WorkerTaintsResult{}, toJSONRPCError(err)
+	}
+	return nil, *result, nil
 }

@@ -510,3 +510,35 @@ serialized_worker "implement" {
 	_, err := decodeSerializedWorkerHCL(t, src, nil)
 	require.ErrorContains(t, err, `unsupported argument "sandbox" in qc block`)
 }
+
+func TestSerializedWorkerElementTolerationsAccepted(t *testing.T) {
+	src := fmt.Sprintf(`
+serialized_worker "s" {
+  upstream = source.repo
+  workers = [
+    %s,
+  ]
+}
+`, serializedWorkerElement("a", `tolerations = ["gpu"]`))
+
+	d, err := decodeSerializedWorkerHCL(t, src, nil)
+	require.NoError(t, err)
+	cfg := d.SerializedWorkerConfig()
+	require.Len(t, cfg.Items, 1)
+	require.Equal(t, []string{"gpu"}, cfg.Items[0].Config.Tolerations)
+}
+
+func TestSerializedWorkerRejectsTopLevelTolerations(t *testing.T) {
+	src := fmt.Sprintf(`
+serialized_worker "s" {
+  upstream    = source.repo
+  tolerations = ["gpu"]
+  workers = [
+    %s,
+  ]
+}
+`, serializedWorkerElement("a", ""))
+
+	_, err := decodeSerializedWorkerHCL(t, src, nil)
+	require.ErrorContains(t, err, `unsupported argument "tolerations" in serialized_worker block`)
+}

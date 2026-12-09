@@ -801,6 +801,8 @@ export interface WorkerView {
   active_leases: LeaseView[]
   devices: DeviceView[]
   reserved_for_drain?: ReservedForDrainView
+  /** Normalized ascending taint set. Absent on older servers, so it degrades to `[]`. */
+  taints?: string[]
 }
 
 export type WorkerStatus = 'HEALTHY' | 'SUSPECT' | 'DEAD'
@@ -812,6 +814,7 @@ export interface PlacementRejectionsView {
   cpu_memory: number
   device: number
   active_drain: number
+  tainted?: number
 }
 
 export interface PendingClaimView {
@@ -844,4 +847,15 @@ export interface WorkersResponse {
   pending_queue_depth: number
   pending_claims: PendingClaimView[]
   active_drain?: ActiveDrainView
+}
+
+/** Authoritative projection returned by `PUT` / `PATCH /api/v1/workers/{id}/taints`. */
+export interface WorkerTaintsResponse {
+  process_id: string
+  status: WorkerStatus
+  taints: string[]
+  previous_taints: string[]
+  active_slots: number
+  max_concurrency: number
+  drained: boolean
 }

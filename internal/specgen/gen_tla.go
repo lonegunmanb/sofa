@@ -52,10 +52,28 @@ type tlaAction struct {
 	Text string
 	// ArgDomain is the TLA+ domain of sf_<act>_arg.
 	ArgDomain string
+	// Args holds one pinned argument slot per actorspec.PinID. A single pin
+	// keeps the historical sf_<act>_arg name; two or more are numbered.
+	Args []tlaPin
 	// PCStates are the reachable values of sf_<act>_pc.
 	PCStates []string
 	// Liveness is the rendered liveness property, if any.
 	Liveness string
+}
+
+// tlaPin is one pinned single-flight argument slot.
+type tlaPin struct {
+	// Var is the TLA+ variable holding the slot.
+	Var string
+	// Pin is the translated pre-state expression of a plain PinID.
+	Pin string
+	// Peek is the snake name of the set field a SetPeek pin draws from. It is
+	// empty for a plain pin.
+	Peek string
+	// PeekVar is the existential binder that ranges over Peek.
+	PeekVar string
+	// Domain is the TLA+ domain of the pinned value, without the sentinel.
+	Domain string
 }
 
 // tlaGen accumulates generation state. Action bodies are rendered before the
@@ -90,6 +108,11 @@ type tlaGen struct {
 
 	usedClamp map[string]bool
 	helpers   []string
+
+	// pinCounts holds the number of actorspec.PinID slots of every
+	// single-flight action, so a wake target keeps the same variable names
+	// even before its own body is rendered.
+	pinCounts map[string]int
 
 	currentMethod string
 	noneLiteral   *bool
@@ -130,6 +153,7 @@ func newTLAGen(ir *ActorSpecIR) (*tlaGen, error) {
 		structs:     map[string]*StructIR{},
 		usedRecords: map[string]bool{},
 		usedClamp:   map[string]bool{},
+		pinCounts:   map[string]int{},
 	}
 	for i := range g.msgLiterals {
 		g.msgLiterals[i] = map[string]bool{}
@@ -157,7 +181,45 @@ func newTLAGen(ir *ActorSpecIR) (*tlaGen, error) {
 	if err := g.discoverReminderNames(); err != nil {
 		return nil, err
 	}
+	for i := range ir.Actions {
+		g.pinCounts[ir.Actions[i].Method] = countPins(&ir.Actions[i])
+	}
 	return g, nil
+}
+
+// countPins returns the number of actorspec.PinID slots of one action, i.e. the
+// pinned argument bindings before the single-flight cut point.
+func countPins(a *ActionIR) int {
+	n := 0
+	for i := range a.Stages {
+		if a.SingleFlight && isCutStage(a.Stages[i]) {
+			break
+		}
+		st := a.Stages[i]
+		if st.Kind != StageAssign || len(st.Targets) == 0 || len(st.Values) == 0 {
+			continue
+		}
+		val := st.Values[0]
+		if val.Kind == ExprCall && callName(val.X) == "PinID" && len(val.Args) == 1 {
+			n++
+		}
+	}
+	return n
+}
+
+// sfArgVars lists the argument slot variables of one single-flight action. A
+// single pin keeps the unnumbered name the earlier slices emitted; two or more
+// pins are numbered from one.
+func (g *tlaGen) sfArgVars(method, sfName string) []string {
+	n := g.pinCounts[method]
+	if n <= 1 {
+		return []string{sfName + "_arg"}
+	}
+	out := make([]string, n)
+	for i := range out {
+		out[i] = sfName + "_arg" + strconv.Itoa(i+1)
+	}
+	return out
 }
 
 // ---------------------------------------------------------------------------
@@ -176,7 +238,18 @@ func (g *tlaGen) resolveCtrl(f CtrlFieldIR) (*tlaCtrl, error) {
 		c.Bound = v
 		c.HasBound = true
 	}
+	kindHint := strings.ToLower(strings.TrimSpace(attrs["kind"]))
 	switch {
+	case strings.HasPrefix(f.GoType, "[]") && (kindHint == "set" || kindHint == "unordered_set"):
+		// An unordered set is modelled as a TLA+ set: every member is reachable in
+		// any order, so it carries no sequence length bound.
+		c.Kind = "Set"
+		elems, err := g.containerDomain(strings.TrimPrefix(f.GoType, "[]"), elemHint, f.Name)
+		if err != nil {
+			return nil, err
+		}
+		c.ElemSet = elems
+		c.KeySet = elems
 	case strings.HasPrefix(f.GoType, "[]"):
 		c.Kind = "Seq"
 		elems, err := g.containerDomain(strings.TrimPrefix(f.GoType, "[]"), elemHint, f.Name)
@@ -494,11 +567,25 @@ func (g *tlaGen) recordFieldsOf(name string) []StructFieldIR {
 // status map. The spec source never names the probe channel, so the backend
 // synthesizes it from the shape of the bounded generation counters.
 func (g *tlaGen) discoverProbeChannel() error {
+	// The nonce is the generation fence itself, so an explicitly named `*Nonce`
+	// counter always wins over an earlier numeric map: picking the first numeric
+	// map would hand the probe channel an unrelated capacity field and let the
+	// environment-quiescence reduction zero it, breaking every read that depends
+	// on it.
 	for _, name := range g.ctrlOrder {
-		if c := g.ctrl[name]; c.Kind == "Map" && c.Numeric {
+		if c := g.ctrl[name]; c.Kind == "Map" && c.Numeric && strings.HasSuffix(c.GoName, "Nonce") {
 			g.probeNonce = c
 			g.probeKeySet = c.KeySet
 			break
+		}
+	}
+	if g.probeNonce == nil {
+		for _, name := range g.ctrlOrder {
+			if c := g.ctrl[name]; c.Kind == "Map" && c.Numeric {
+				g.probeNonce = c
+				g.probeKeySet = c.KeySet
+				break
+			}
 		}
 	}
 	if g.probeNonce == nil {
@@ -1028,6 +1115,9 @@ func (g *tlaGen) translateCall(e *ExprIR, sc *tlaScope, p *tlaPath) (string, err
 		if err != nil {
 			return "", err
 		}
+		if c := g.ctrlFieldOfExpr(&e.Args[0], sc); c != nil && c.Kind == "Set" {
+			return "Cardinality(" + inner + ")", nil
+		}
 		return "Len(" + inner + ")", nil
 	}
 	if e.X != nil && e.X.Kind == ExprSelector && e.X.X != nil && e.X.X.Kind == ExprIdent {
@@ -1045,8 +1135,45 @@ func (g *tlaGen) translateCall(e *ExprIR, sc *tlaScope, p *tlaPath) (string, err
 			}
 			return op.render(args), nil
 		}
+		if op, ok := tlaSetOperators[e.X.Name]; ok && e.X.X.Name == "actorspec" {
+			if len(e.Args) != op.arity {
+				return "", fmt.Errorf("%s expects %d arguments", e.X.Name, op.arity)
+			}
+			args := make([]string, 0, len(e.Args))
+			for i := range e.Args {
+				text, err := g.translate(&e.Args[i], sc, p)
+				if err != nil {
+					return "", err
+				}
+				args = append(args, text)
+			}
+			return op.render(args), nil
+		}
 	}
 	return "", fmt.Errorf("call %q has no TLA+ translation", e.GoString())
+}
+
+// tlaSetOperators maps the unordered-set and container reader markers onto their
+// TLA+ spelling.
+var tlaSetOperators = map[string]struct {
+	arity  int
+	render func([]string) string
+}{
+	"SetHas":  {2, func(a []string) string { return "(" + a[1] + " \\in " + a[0] + ")" }},
+	"SetLen":  {1, func(a []string) string { return "Cardinality(" + a[0] + ")" }},
+	"SetPeek": {1, func(a []string) string { return "CHOOSE x \\in " + a[0] + " : TRUE" }},
+	"SeqHas":  {2, func(a []string) string { return "(\\E i \\in DOMAIN " + a[0] + " : " + a[0] + "[i] = " + a[1] + ")" }},
+	"SeqLen":  {1, func(a []string) string { return "Len(" + a[0] + ")" }},
+	"SeqHead": {1, func(a []string) string { return "Head(" + a[0] + ")" }},
+	"MapGet":  {2, func(a []string) string { return a[0] + "[" + a[1] + "]" }},
+}
+
+// ctrlFieldOfExpr resolves a bare ctrl field selector to its resolved shape.
+func (g *tlaGen) ctrlFieldOfExpr(e *ExprIR, sc *tlaScope) *tlaCtrl {
+	if e == nil || e.Kind != ExprSelector || e.X == nil || e.X.Kind != ExprIdent || e.X.Name != sc.ctrlParam {
+		return nil
+	}
+	return g.ctrl[e.Name]
 }
 
 // tlaPredicateOperators maps the actorspec temporal/logical predicate markers
@@ -1379,8 +1506,32 @@ func (g *tlaGen) applyContainerOp(c *tlaCtrl, op string, args []ExprIR, sc *tlaS
 		}
 		p.pending[c.GoName] = "SelectSeq(" + cur + ", LAMBDA x : x # " + val + ")"
 		return nil
+	case OpSeqTail:
+		if c.Kind != "Seq" {
+			return fmt.Errorf("SeqTail on non-sequence field %s", c.GoName)
+		}
+		if len(args) != 0 {
+			return fmt.Errorf("SeqTail on %s expects 0 arguments, got %d", c.GoName, len(args))
+		}
+		p.pending[c.GoName] = "Tail(" + cur + ")"
+		return nil
 	case OpSetAdd, OpSetDel:
-		return fmt.Errorf("set-valued ctrl field %s is not modelled by the TLA+ backend", c.GoName)
+		if c.Kind != "Set" {
+			return fmt.Errorf("%s on non-set field %s", op, c.GoName)
+		}
+		if len(args) != 1 {
+			return fmt.Errorf("%s on %s expects 1 argument, got %d", op, c.GoName, len(args))
+		}
+		val, err := g.translate(&args[0], sc, p)
+		if err != nil {
+			return err
+		}
+		if op == OpSetAdd {
+			p.pending[c.GoName] = "(" + cur + " \\cup {" + val + "})"
+			return nil
+		}
+		p.pending[c.GoName] = "(" + cur + " \\ {" + val + "})"
+		return nil
 	}
 	return fmt.Errorf("unsupported container operation %q on %s", op, c.GoName)
 }
@@ -1401,7 +1552,7 @@ func (g *tlaGen) ifStage(st StageIR, sc *tlaScope, paths []*tlaPath) ([]*tlaPath
 	for _, p := range paths {
 		thenP := p.clone()
 		elseP := p.clone()
-		if !isEffectsCallExpr(st.Expr) {
+		if !g.isEffectsCallExpr(st.Expr, sc) {
 			grd, err := g.translate(st.Expr, sc, p)
 			if err != nil {
 				return nil, err
@@ -1445,13 +1596,22 @@ func (g *tlaGen) switchStage(st StageIR, sc *tlaScope, paths []*tlaPath) ([]*tla
 }
 
 // isEffectsCallExpr reports whether the expression calls an effect, i.e. a
-// boundary method whose outcome is nondeterministic in the model.
-func isEffectsCallExpr(e *ExprIR) bool {
+// boundary method whose outcome is nondeterministic in the model. A pure
+// actorspec marker call such as actorspec.SetHas is never an effect, so its
+// truth value stays a real guard instead of forking both branches unguarded.
+func (g *tlaGen) isEffectsCallExpr(e *ExprIR, sc *tlaScope) bool {
 	if e == nil || e.Kind != ExprCall || e.X == nil || e.X.Kind != ExprSelector {
 		return false
 	}
 	base := e.X.X
-	return base != nil && base.Kind == ExprIdent
+	if base == nil || base.Kind != ExprIdent {
+		return false
+	}
+	if base.Name == "actorspec" {
+		return false
+	}
+	_ = sc
+	return true
 }
 
 // ---------------------------------------------------------------------------
@@ -1718,12 +1878,15 @@ func (g *tlaGen) emitStage(call *CallIR, sc *tlaScope, p *tlaPath) error {
 }
 
 func (g *tlaGen) messageRecord(call *CallIR, sc *tlaScope, p *tlaPath) (string, error) {
-	if call == nil || len(call.Args) != 4 {
-		return "", fmt.Errorf("s.Emit expects 4 arguments (kind, actor, subject, event)")
+	// The optional fifth argument is a transport-only correlation id: the
+	// abstract message record keeps its four-field shape so the model never
+	// carries runtime bookkeeping.
+	if call == nil || len(call.Args) < 4 || len(call.Args) > 5 {
+		return "", fmt.Errorf("s.Emit expects (kind, actor, subject, event[, correlationID])")
 	}
 	names := []string{"kind", "actor", "subject", "event"}
 	parts := make([]string, 4)
-	for i := range call.Args {
+	for i := range names {
 		val, err := g.translate(&call.Args[i], sc, p)
 		if err != nil {
 			return "", err
@@ -1780,6 +1943,16 @@ func (g *tlaGen) domainOf(e *ExprIR, sc *tlaScope, p *tlaPath) (string, error) {
 	case ExprSelector:
 		if e.X != nil && e.X.Kind == ExprIdent && sc.binders != nil && e.X.Name == sc.binders.reqParam {
 			return g.requestFieldDomain(sc.binders.reqType, e.Name)
+		}
+		return "", fmt.Errorf("cannot infer the domain of %q", e.GoString())
+	case ExprCall:
+		// A message subject read out of a control map inherits the map's declared
+		// value domain, e.g. actorspec.MapGet(ctrl.TicketRuns, ticketID).
+		if e.X != nil && e.X.Kind == ExprSelector && e.X.Name == "MapGet" &&
+			e.X.X != nil && e.X.X.Kind == ExprIdent && e.X.X.Name == "actorspec" && len(e.Args) == 2 {
+			if c := g.ctrlFieldOfExpr(&e.Args[0], sc); c != nil && c.Kind == "Map" {
+				return c.ValSet, nil
+			}
 		}
 		return "", fmt.Errorf("cannot infer the domain of %q", e.GoString())
 	}
@@ -1873,17 +2046,25 @@ func (g *tlaGen) renderAction(a *ActionIR) (tlaAction, error) {
 		rest = a.Stages
 	}
 
-	// Pre-flight: guards, pinned single-flight argument and hoisted locals.
+	// Pre-flight: guards, pinned single-flight arguments and hoisted locals.
 	var preGuards []string
-	pinExpr := ""
+	// livenessGuards keeps the subset of the pre guards that only mentions
+	// state, so the liveness property never references an environment binder.
+	var livenessGuards []string
+	argVars := g.sfArgVars(a.Method, out.SFName)
+	pinIdx := 0
 	for i := range pre {
 		switch pre[i].Kind {
 		case StageRequire, StageBranchRequire:
+			bound := len(sc.binders.order)
 			grd, err := g.translate(pre[i].Expr, sc, newTLAPath())
 			if err != nil {
 				return out, fmt.Errorf("action %s: %w", a.Method, err)
 			}
 			preGuards = append(preGuards, grd)
+			if len(sc.binders.order) == bound {
+				livenessGuards = append(livenessGuards, grd)
+			}
 		case StageAssign:
 			if len(pre[i].Targets) == 0 || len(pre[i].Values) == 0 || pre[i].Targets[0].Kind != ExprIdent {
 				continue
@@ -1891,18 +2072,17 @@ func (g *tlaGen) renderAction(a *ActionIR) (tlaAction, error) {
 			name := pre[i].Targets[0].Name
 			val := pre[i].Values[0]
 			if val.Kind == ExprCall && callName(val.X) == "PinID" && len(val.Args) == 1 {
-				inner, err := g.translate(&val.Args[0], sc, newTLAPath())
+				pin, err := g.buildPin(&val.Args[0], argVars, pinIdx, sc)
 				if err != nil {
 					return out, fmt.Errorf("action %s: %w", a.Method, err)
 				}
-				dom, err := g.pinnedArgDomain(&val.Args[0])
-				if err != nil {
-					return out, fmt.Errorf("action %s: %w", a.Method, err)
+				pinIdx++
+				out.Args = append(out.Args, pin)
+				if len(out.Args) == 1 {
+					out.ArgDomain = pin.Domain + ` \cup {"none"}`
 				}
-				pinExpr = inner
-				out.ArgDomain = dom + ` \cup {"none"}`
-				sc.locals[name] = out.SFName + "_arg"
-				sc.localDom[name] = dom
+				sc.locals[name] = pin.Var
+				sc.localDom[name] = pin.Domain
 				continue
 			}
 			if inner, err := g.translate(&val, sc, newTLAPath()); err == nil {
@@ -1941,6 +2121,22 @@ func (g *tlaGen) renderAction(a *ActionIR) (tlaAction, error) {
 	wakeVar := out.SFName + "_wake"
 	argVar := out.SFName + "_arg"
 
+	// pinLines primes every pinned argument slot. A SetPeek slot ranges
+	// existentially over the set members, so its binder has to be a fresh
+	// variable: priming an already bound identifier is illegal TLA+.
+	var pinLines []string
+	for i := range out.Args {
+		pin := out.Args[i]
+		if pin.Peek != "" {
+			pinLines = append(pinLines, "\\E "+pin.PeekVar+" \\in state."+pin.Peek+" : (Cardinality(state."+pin.Peek+") > 0 /\\ "+pin.Var+"' = "+pin.PeekVar+")")
+			continue
+		}
+		pinLines = append(pinLines, pin.Var+"' = "+primePriorPins(pin.Pin, out.Args, i))
+	}
+	if len(pinLines) == 0 {
+		pinLines = append(pinLines, argVar+"' = "+tlaInitialSFArg)
+	}
+
 	// Stage 0 pins the turn argument and parks the action at the single
 	// post-cut state. Modelling exactly one await point keeps the reachable
 	// graph small while still exposing every interleaving between the pin and
@@ -1961,8 +2157,8 @@ func (g *tlaGen) renderAction(a *ActionIR) (tlaAction, error) {
 		g.wakePrecondition(a, wakeVar),
 	}
 	stage0 = append(stage0, preGuards...)
+	stage0 = append(stage0, pinLines...)
 	stage0 = append(stage0,
-		argVar+"' = "+orDefault(pinExpr, tlaInitialSFArg),
 		wakeVar+"' = FALSE",
 		pcVar+`' = "WAIT_1"`,
 		"state' = CanonicalizeState(state, probes, "+nextReminders+")",
@@ -1991,7 +2187,7 @@ func (g *tlaGen) renderAction(a *ActionIR) (tlaAction, error) {
 	}
 	out.PCStates = []string{`"IDLE"`, `"WAIT_1"`}
 	out.Text = b.String()
-	out.Liveness = g.renderLiveness(a, out.SFName)
+	out.Liveness = g.renderLiveness(a, out.SFName, livenessGuards, out.Args)
 	return out, nil
 }
 
@@ -2001,11 +2197,15 @@ func (g *tlaGen) otherSFUnchanged(self string) []string {
 		if !other.SF || other.SFName == self {
 			continue
 		}
-		out = append(out, "UNCHANGED "+other.SFName+"_pc", "UNCHANGED "+other.SFName+"_wake", "UNCHANGED "+other.SFName+"_arg")
+		out = append(out, "UNCHANGED "+other.SFName+"_pc", "UNCHANGED "+other.SFName+"_wake")
+		for _, v := range g.sfArgVars(other.Method, other.SFName) {
+			out = append(out, "UNCHANGED "+v)
+		}
 	}
 	return out
 }
 
+// orDefault returns v when it is set, else the fallback.
 func orDefault(v, fallback string) string {
 	if v == "" {
 		return fallback
@@ -2023,16 +2223,39 @@ func (g *tlaGen) wakePrecondition(a *ActionIR, wakeVar string) string {
 	return "(" + wakeVar + ` = TRUE \/ (\E r \in reminders : r.name = ` + strconv.Quote(a.RetryReminder) + "))"
 }
 
-func (g *tlaGen) renderLiveness(a *ActionIR, sfName string) string {
-	trigger := "TRUE"
-	for _, name := range g.ctrlOrder {
-		if c := g.ctrl[name]; c.Kind == "Seq" {
-			trigger = "Len(state." + c.Snake + ") > 0"
-			break
+// renderLiveness states that a continuously enabled action eventually runs. The
+// antecedent is the action's own business precondition; it must never mention
+// the wake bit, otherwise a spec that forgot s.WakeSelf would still verify and
+// the negative-control test would go vacuous.
+func (g *tlaGen) renderLiveness(a *ActionIR, sfName string, preGuards []string, pins []tlaPin) string {
+	guards := append([]string(nil), preGuards...)
+	for i := range pins {
+		if pins[i].Peek == "" {
+			continue
+		}
+		nonEmpty := "Cardinality(state." + pins[i].Peek + ") > 0"
+		if !containsString(guards, nonEmpty) {
+			guards = append(guards, nonEmpty)
 		}
 	}
+	trigger := strings.Join(guards, " /\\ ")
+	if trigger == "" {
+		for _, name := range g.ctrlOrder {
+			if c := g.ctrl[name]; c.Kind == "Seq" {
+				trigger = "Len(state." + c.Snake + ") > 0"
+				break
+			}
+		}
+	}
+	if trigger == "" {
+		trigger = "TRUE"
+	}
+	// The action must either start, or lose its own business precondition
+	// because another RPC settled the outstanding work first (for example a
+	// queued merge ticket cancelled before the dispatch loop reached it).
+	// Without the second disjunct such a trace would be a false violation.
 	return "Live_" + strings.TrimPrefix(a.Method, "On") + "Progress ==\n" +
-		"  [](((" + trigger + ") /\\ " + sfName + `_pc = "IDLE") => <>(` + sfName + `_pc # "IDLE"))`
+		"  [](((" + trigger + ") /\\ " + sfName + `_pc = "IDLE") => <>(` + sfName + `_pc # "IDLE" \/ ~(` + trigger + ")))"
 }
 
 // sfTransition carries the single-flight continuation of one resume disjunct.
@@ -2096,7 +2319,9 @@ func (g *tlaGen) renderPath(p *tlaPath, sc *tlaScope, tr *sfTransition) (string,
 		} else {
 			body = append(body, "UNCHANGED "+sf.SFName+"_wake")
 		}
-		body = append(body, "UNCHANGED "+sf.SFName+"_arg")
+		for _, v := range g.sfArgVars(sf.Method, sf.SFName) {
+			body = append(body, "UNCHANGED "+v)
+		}
 	}
 	for _, other := range g.actions {
 		if !other.SF {
@@ -2105,17 +2330,16 @@ func (g *tlaGen) renderPath(p *tlaPath, sc *tlaScope, tr *sfTransition) (string,
 		if tr != nil && other.SFName == tr.action.SFName {
 			continue
 		}
-		if containsString(p.wakes, other.SFName+"_wake") {
-			body = append(body,
-				"UNCHANGED "+other.SFName+"_pc",
-				other.SFName+"_wake' = TRUE",
-				"UNCHANGED "+other.SFName+"_arg")
-			continue
+		woke := containsString(p.wakes, other.SFName+"_wake")
+		body = append(body, "UNCHANGED "+other.SFName+"_pc")
+		if woke {
+			body = append(body, other.SFName+"_wake' = TRUE")
+		} else {
+			body = append(body, "UNCHANGED "+other.SFName+"_wake")
 		}
-		body = append(body,
-			"UNCHANGED "+other.SFName+"_pc",
-			"UNCHANGED "+other.SFName+"_wake",
-			"UNCHANGED "+other.SFName+"_arg")
+		for _, v := range g.sfArgVars(other.Method, other.SFName) {
+			body = append(body, "UNCHANGED "+v)
+		}
 	}
 
 	var binders []string
@@ -2204,18 +2428,135 @@ func callName(e *ExprIR) string {
 
 // pinnedArgDomain resolves the domain of the value pinned by actorspec.PinID.
 func (g *tlaGen) pinnedArgDomain(e *ExprIR) (string, error) {
-	if e == nil || e.Kind != ExprIndex || e.X == nil {
-		return "", fmt.Errorf("actorspec.PinID must pin a ctrl sequence element")
+	if e == nil {
+		return "", fmt.Errorf("actorspec.PinID must pin a ctrl value")
 	}
-	field, ok := ctrlFieldOf(*e.X)
-	if !ok {
-		return "", fmt.Errorf("actorspec.PinID must pin a ctrl sequence element")
+	switch e.Kind {
+	case ExprIndex:
+		field, ok := ctrlFieldOf(*e.X)
+		if !ok {
+			break
+		}
+		if c := g.ctrl[field]; c != nil && c.Kind == "Seq" {
+			return c.ElemSet, nil
+		}
+	case ExprCall:
+		args := e.Args
+		switch callName(e.X) {
+		case "SeqHead":
+			if len(args) == 1 {
+				if field, ok := ctrlFieldOf(args[0]); ok {
+					if c := g.ctrl[field]; c != nil && c.Kind == "Seq" {
+						return c.ElemSet, nil
+					}
+				}
+			}
+		case "MapGet":
+			if len(args) == 2 {
+				if field, ok := ctrlFieldOf(args[0]); ok {
+					if c := g.ctrl[field]; c != nil && c.Kind == "Map" {
+						return c.ValSet, nil
+					}
+				}
+			}
+		case "SetPeek":
+			if len(args) == 1 {
+				if field, ok := ctrlFieldOf(args[0]); ok {
+					if c := g.ctrl[field]; c != nil && c.Kind == "Set" {
+						return c.ElemSet, nil
+					}
+				}
+			}
+		}
+	case ExprSelector:
+		if field, ok := ctrlFieldOf(*e); ok {
+			if c := g.ctrl[field]; c != nil && c.Kind == "Scalar" && len(c.Values) > 0 {
+				return g.literalSet(c.Values), nil
+			}
+		}
 	}
-	c := g.ctrl[field]
-	if c == nil || c.Kind != "Seq" {
-		return "", fmt.Errorf("actorspec.PinID must pin a ctrl sequence element")
+	return "", fmt.Errorf("actorspec.PinID must pin a ctrl sequence head, map value, set member or finite scalar")
+}
+
+// buildPin resolves one actorspec.PinID slot. A SetPeek pin is existential: the
+// pinned value is an arbitrary member of the set, so it is bound by a fresh
+// variable instead of being primed directly.
+func (g *tlaGen) buildPin(arg *ExprIR, argVars []string, idx int, sc *tlaScope) (tlaPin, error) {
+	if idx >= len(argVars) {
+		return tlaPin{}, fmt.Errorf("more actorspec.PinID bindings than argument slots")
 	}
-	return c.ElemSet, nil
+	pin := tlaPin{Var: argVars[idx]}
+	if arg != nil && arg.Kind == ExprCall && callName(arg.X) == "SetPeek" && len(arg.Args) == 1 {
+		field, ok := ctrlFieldOf(arg.Args[0])
+		if !ok {
+			return pin, fmt.Errorf("actorspec.SetPeek must read a ctrl set field")
+		}
+		c := g.ctrl[field]
+		if c == nil || c.Kind != "Set" {
+			return pin, fmt.Errorf("actorspec.SetPeek must read a kind=Set ctrl field")
+		}
+		pin.Peek = c.Snake
+		pin.PeekVar = "peek" + strconv.Itoa(idx+1)
+		pin.Domain = c.ElemSet
+		return pin, nil
+	}
+	inner, err := g.translate(arg, sc, newTLAPath())
+	if err != nil {
+		return pin, err
+	}
+	dom, err := g.pinnedArgDomain(arg)
+	if err != nil {
+		return pin, err
+	}
+	pin.Pin = inner
+	pin.Domain = dom
+	return pin, nil
+}
+
+// primePriorPins rewrites the expression of argument slot upTo so every
+// reference to an earlier slot reads the value that slot pins in the very same
+// Stage0 conjunct. A second actorspec.PinID derived from the first one (for
+// example a claim key read out of the map the first slot addresses) otherwise
+// reads the stale pre-state variable, which makes TLC apply a control map to the
+// previous turn's "none" marker and abort the model.
+func primePriorPins(expr string, pins []tlaPin, upTo int) string {
+	for i := 0; i < upTo && i < len(pins); i++ {
+		if pins[i].Peek != "" {
+			continue
+		}
+		expr = primeIdentifier(expr, pins[i].Var)
+	}
+	return expr
+}
+
+// primeIdentifier suffixes every standalone occurrence of name with a prime.
+func primeIdentifier(expr, name string) string {
+	if expr == "" || name == "" {
+		return expr
+	}
+	var b strings.Builder
+	for i := 0; i < len(expr); {
+		idx := strings.Index(expr[i:], name)
+		if idx < 0 {
+			b.WriteString(expr[i:])
+			break
+		}
+		start := i + idx
+		end := start + len(name)
+		b.WriteString(expr[i:start])
+		if (start > 0 && isIdentByte(expr[start-1])) || (end < len(expr) && isIdentByte(expr[end])) {
+			b.WriteString(name)
+		} else {
+			b.WriteString(name + "'")
+		}
+		i = end
+	}
+	return b.String()
+}
+
+// isIdentByte reports whether c can continue a TLA+ identifier.
+func isIdentByte(c byte) bool {
+	return c == '_' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 func tlaSortedKeys[V any](m map[string]V) []string {
@@ -2409,7 +2750,8 @@ func (g *tlaGen) stateVars() []string {
 	out := []string{"state", "outbox", "network", "reminders", "probes"}
 	for _, a := range g.actions {
 		if a.SF {
-			out = append(out, a.SFName+"_pc", a.SFName+"_wake", a.SFName+"_arg")
+			out = append(out, a.SFName+"_pc", a.SFName+"_wake")
+			out = append(out, g.sfArgVars(a.Method, a.SFName)...)
 		}
 	}
 	return out
@@ -2423,6 +2765,8 @@ func (g *tlaGen) stateFields() string {
 		switch c.Kind {
 		case "Seq":
 			dom = "Seq(" + c.ElemSet + ")"
+		case "Set":
+			dom = "SUBSET " + c.ElemSet
 		case "Map":
 			dom = "[" + c.KeySet + " -> " + c.ValSet + "]"
 		}
@@ -2455,13 +2799,25 @@ func (g *tlaGen) renderTypeOK() string {
 		lines = append(lines, "  /\\ probes = {}")
 	}
 	for _, a := range g.sfActions() {
-		lines = append(lines,
-			"  /\\ "+a.SFName+"_pc \\in "+pcDomain(a.PCStates),
-			"  /\\ "+a.SFName+"_wake \\in BOOLEAN",
-			"  /\\ "+a.SFName+"_arg \\in "+a.ArgDomain,
-		)
+		lines = append(lines, "  /\\ "+a.SFName+"_pc \\in "+pcDomain(a.PCStates))
+		lines = append(lines, "  /\\ "+a.SFName+"_wake \\in BOOLEAN")
+		lines = append(lines, g.typeOKArgLines(a)...)
 	}
 	return strings.Join(lines, "\n")
+}
+
+// typeOKArgLines types every pinned argument slot of one action.
+func (g *tlaGen) typeOKArgLines(a tlaAction) []string {
+	vars := g.sfArgVars(a.Method, a.SFName)
+	out := make([]string, len(vars))
+	for i, v := range vars {
+		dom := a.ArgDomain
+		if i < len(a.Args) {
+			dom = a.Args[i].Domain + ` \cup {"none"}`
+		}
+		out[i] = "  /\\ " + v + " \\in " + orDefault(dom, `{"none"}`)
+	}
+	return out
 }
 
 func pcDomain(states []string) string {
@@ -2478,6 +2834,8 @@ func (g *tlaGen) renderInit() string {
 		switch c.Kind {
 		case "Seq":
 			fields = append(fields, c.Snake+" |-> <<>>")
+		case "Set":
+			fields = append(fields, c.Snake+" |-> {}")
 		case "Map":
 			// StateSet types a map as the function set [Keys -> Vals]; the
 			// initial value is the constructor of the constant zero function.
@@ -2498,13 +2856,18 @@ func (g *tlaGen) renderInit() string {
 		lines = append(lines,
 			"  /\\ "+a.SFName+`_pc = "IDLE"`,
 			"  /\\ "+a.SFName+"_wake = FALSE",
-			"  /\\ "+a.SFName+"_arg = "+tlaInitialSFArg,
 		)
+		for _, v := range g.sfArgVars(a.Method, a.SFName) {
+			lines = append(lines, "  /\\ "+v+" = "+tlaInitialSFArg)
+		}
 	}
 	return strings.Join(lines, "\n")
 }
 
 func (g *tlaGen) zeroValue(c *tlaCtrl) string {
+	if c.Kind == "Set" {
+		return "{}"
+	}
 	if c.Kind == "Map" || c.StructName != "" {
 		if c.StructName != "" {
 			fields := g.recordFieldsOf(c.StructName)

@@ -114,16 +114,19 @@ type CandidateTicket struct {
 	RequiredArch    string                        `json:"required_arch,omitempty"`
 	Sandbox         sandboxspec.SandboxConfig     `json:"sandbox"`
 	Gatekeepers     []workerspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
-	PlanBlobKey     string                        `json:"plan_blob_key,omitempty"`
-	PlanSHA256      string                        `json:"plan_sha256,omitempty"`
-	BundlePath      string                        `json:"bundle_path,omitempty"`
-	ImportsDir      string                        `json:"imports_dir,omitempty"`
-	Status          TicketStatus                  `json:"status"`
-	Attempt         uint64                        `json:"attempt,omitempty"`
-	LeaseID         string                        `json:"lease_id,omitempty"`
-	LeaseKey        string                        `json:"lease_key,omitempty"`
-	WorkerProcessID string                        `json:"worker_process_id,omitempty"`
-	WorkerAppID     string                        `json:"worker_app_id,omitempty"`
+	// Tolerations is the merge node's dynamically evaluated toleration set (slice 146); it is
+	// persisted with the ticket so a queued candidate re-claims with the same placement intent.
+	Tolerations     []string     `json:"tolerations,omitempty"`
+	PlanBlobKey     string       `json:"plan_blob_key,omitempty"`
+	PlanSHA256      string       `json:"plan_sha256,omitempty"`
+	BundlePath      string       `json:"bundle_path,omitempty"`
+	ImportsDir      string       `json:"imports_dir,omitempty"`
+	Status          TicketStatus `json:"status"`
+	Attempt         uint64       `json:"attempt,omitempty"`
+	LeaseID         string       `json:"lease_id,omitempty"`
+	LeaseKey        string       `json:"lease_key,omitempty"`
+	WorkerProcessID string       `json:"worker_process_id,omitempty"`
+	WorkerAppID     string       `json:"worker_app_id,omitempty"`
 	// AllocatedDevices records the device IDs the registry scheduler granted for this ticket's
 	// lease (slice 066), so the dispatch payload forwards exactly what was assigned.
 	AllocatedDevices []string  `json:"allocated_devices,omitempty"`
@@ -240,10 +243,12 @@ type EnqueueCandidateReq struct {
 	RequiredArch    string                        `json:"required_arch,omitempty"`
 	Sandbox         sandboxspec.SandboxConfig     `json:"sandbox"`
 	Gatekeepers     []workerspec.GatekeeperConfig `json:"gatekeepers,omitempty"`
-	PlanBlobKey     string                        `json:"plan_blob_key,omitempty"`
-	PlanSHA256      string                        `json:"plan_sha256,omitempty"`
-	BundlePath      string                        `json:"bundle_path,omitempty"`
-	ImportsDir      string                        `json:"imports_dir,omitempty"`
+	// Tolerations is the merge node's dynamically evaluated toleration set (slice 146).
+	Tolerations []string `json:"tolerations,omitempty"`
+	PlanBlobKey string   `json:"plan_blob_key,omitempty"`
+	PlanSHA256  string   `json:"plan_sha256,omitempty"`
+	BundlePath  string   `json:"bundle_path,omitempty"`
+	ImportsDir  string   `json:"imports_dir,omitempty"`
 }
 
 // EnqueueCandidateResp confirms queue acceptance and reports deduplication status.

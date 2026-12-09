@@ -27,7 +27,7 @@ func (i Issue) String() string {
 // Error implements error so findings can be returned as a single value.
 func (i Issue) Error() string { return i.String() }
 
-// Validate enforces [SPEC001]-[SPEC007] over a parsed spec.
+// Validate enforces [SPEC001]-[SPEC008] over a parsed spec.
 func Validate(ir *ActorSpecIR) []Issue {
 	if ir == nil || ir.parsed == nil {
 		return nil
@@ -41,6 +41,7 @@ func Validate(ir *ActorSpecIR) []Issue {
 		v.checkStaleSnapshots(fn)
 		v.checkSelfCallbacks(fn)
 		v.checkModelBoundGuards(fn)
+		v.checkDomainResp(fn)
 	}
 	v.dedupeAndSort()
 	return v.issues
@@ -640,6 +641,10 @@ func (v *validator) bindSnapshot(target, value ast.Expr, roles *declRoles, st *s
 	switch {
 	case v.p.pinnedSnapshot(value):
 		delete(st.taint, obj)
+	case v.evalEffectsResult(roles, value):
+		// The outcome of an Eval-wrapped Effects call is produced after the cut
+		// point, so the generator reloads the envelope before binding it.
+		delete(st.taint, obj)
 	case v.p.readsCtrl(roles, value) || v.readsTaint(value, st):
 		if _, exists := st.taint[obj]; !exists {
 			st.taint[obj] = value.Pos()
@@ -685,6 +690,28 @@ func (p *parsedSpec) pinnedSnapshot(expr ast.Expr) bool {
 	}
 	ref, ok := p.resolveCall(call)
 	return ok && ref.recv == nil && p.isActorspecFunc(ref, "PinID")
+}
+
+// evalEffectsResult reports whether expr is actorspec.Eval wrapping an Effects
+// call: the value is produced across the cut, not snapshotted from ctrl.
+func (v *validator) evalEffectsResult(roles *declRoles, expr ast.Expr) bool {
+	for {
+		paren, ok := expr.(*ast.ParenExpr)
+		if !ok {
+			break
+		}
+		expr = paren.X
+	}
+	call, ok := expr.(*ast.CallExpr)
+	if !ok || len(call.Args) != 1 {
+		return false
+	}
+	ref, ok := v.p.resolveCall(call)
+	if !ok || ref.recv != nil || !v.p.isActorspecFunc(ref, "Eval") {
+		return false
+	}
+	inner, ok := call.Args[0].(*ast.CallExpr)
+	return ok && v.isEffectsCall(roles, inner)
 }
 
 func (v *validator) checkSnapshotUse(ident *ast.Ident, st *snapshotState) {
@@ -810,6 +837,58 @@ func (v *validator) checkModelBoundGuards(fn *ast.FuncDecl) {
 		}
 		return true
 	})
+}
+
+// ---------------------------------------------------------------------------
+// [SPEC008] actorspec.DomainResp must forward a Domain mutation response
+// ---------------------------------------------------------------------------
+
+// checkDomainResp rejects a rich-response return that forwards nothing: the
+// Go backend binds the value of the last Domain mutation, so a path that never
+// crossed one has no response to return.
+func (v *validator) checkDomainResp(fn *ast.FuncDecl) {
+	action, ok := v.actionFor(fn)
+	if !ok || !action.DomainResp {
+		return
+	}
+	roles := v.p.rolesFor(fn)
+	mutation := token.NoPos
+	resp := token.NoPos
+	extra := token.NoPos
+	ast.Inspect(fn.Body, func(n ast.Node) bool {
+		switch node := n.(type) {
+		case *ast.CallExpr:
+			ref, ok := v.p.resolveCall(node)
+			if !ok {
+				return true
+			}
+			if roles.isDomain(ref.recv) && !strings.HasPrefix(fn.Name.Name, "Query_") && mutation == token.NoPos {
+				mutation = node.Pos()
+			}
+			if ref.recv == nil && resp == token.NoPos && v.p.isActorspecFunc(ref, "DomainResp") {
+				resp = node.Pos()
+			}
+		case *ast.ReturnStmt:
+			if extra != token.NoPos || len(node.Results) != 1 {
+				return true
+			}
+			for _, result := range node.Results {
+				if _, isResp := v.p.domainRespType(result); isResp && len(node.Results) != 1 {
+					extra = node.Pos()
+				}
+			}
+		}
+		return true
+	})
+	if resp == token.NoPos {
+		return
+	}
+	if extra != token.NoPos {
+		v.report(extra, "SPEC008", "actorspec.DomainResp must be the only returned value of %s", fn.Name.Name)
+	}
+	if mutation == token.NoPos || resp < mutation || strings.HasPrefix(fn.Name.Name, "Query_") {
+		v.report(resp, "SPEC008", "actorspec.DomainResp in %s forwards no Domain mutation response; call a Domain mutation and return its response", fn.Name.Name)
+	}
 }
 
 func isModelBoundName(name string) bool {
