@@ -26,6 +26,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
+	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
 	mergetypes "github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
@@ -180,7 +181,7 @@ func startITControlPlane(
 		return config.NewConfigActor(clientProvider)
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return registry.NewProcessRegistryActor(registry.Options{ClientProvider: clientProvider})
+		return genregistry.NewProcessRegistryActor(genregistry.Options{ClientProvider: clientProvider})
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return genmerge.NewMergeActor(itMergeTestActorOptions(clientProvider, dispatcher, notifier))

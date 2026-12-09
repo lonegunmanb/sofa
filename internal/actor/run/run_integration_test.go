@@ -30,6 +30,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
+	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
@@ -395,7 +396,7 @@ output "final_branch" {
 				return actorcfg.NewConfigActor(cpClientProvider)
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-				return registry.NewProcessRegistryActor(registry.Options{
+				return genregistry.NewProcessRegistryActor(genregistry.Options{
 					ClientProvider: cpClientProvider,
 					SuspectTimeout: 500 * time.Millisecond,
 					ProbeInterval:  150 * time.Millisecond,
@@ -994,7 +995,7 @@ func startAfterChainITEnvWithOptions(
 		return actorcfg.NewConfigActor(cpClientProvider)
 	})
 	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return registry.NewProcessRegistryActor(registry.Options{
+		return genregistry.NewProcessRegistryActor(genregistry.Options{
 			ClientProvider: cpClientProvider,
 			SuspectTimeout: 500 * time.Millisecond,
 			ProbeInterval:  150 * time.Millisecond,

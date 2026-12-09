@@ -25,6 +25,7 @@ import (
 	daprhttp "github.com/dapr/go-sdk/service/http"
 	"github.com/go-chi/chi/v5"
 	"github.com/lonegunmanb/sofa/internal/actor/config"
+	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/blob"
@@ -290,7 +291,7 @@ func TestNodeActorAndRemoteControlPlane_RealDaprPauseAndCrossEpochResume(t *test
 		return config.NewConfigActor(cpClientProvider)
 	})
 	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return registry.NewProcessRegistryActor(registry.Options{ClientProvider: cpClientProvider})
+		return genregistry.NewProcessRegistryActor(genregistry.Options{ClientProvider: cpClientProvider})
 	})
 	cpSvc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return node.NewNodeActor(node.Options{

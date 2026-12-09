@@ -25,6 +25,7 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	daprhttp "github.com/dapr/go-sdk/service/http"
 	"github.com/go-chi/chi/v5"
+	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
@@ -94,7 +95,7 @@ func startControlPlaneCallbackServer(
 
 	svc := daprhttp.NewServiceWithMux(fmt.Sprintf("127.0.0.1:%d", port), router)
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-		return registry.NewProcessRegistryActor(registry.Options{
+		return genregistry.NewProcessRegistryActor(genregistry.Options{
 			ClientProvider: func() daprclient.Client {
 				c := clientRef.Load()
 				if c == nil {

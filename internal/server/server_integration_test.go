@@ -31,6 +31,7 @@ import (
 	"github.com/dapr/go-sdk/service/common"
 	actorcfg "github.com/lonegunmanb/sofa/internal/actor/config"
 	genmerge "github.com/lonegunmanb/sofa/internal/actor/gen/merge"
+	genregistry "github.com/lonegunmanb/sofa/internal/actor/gen/registry"
 	"github.com/lonegunmanb/sofa/internal/actor/merge"
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/registry"
@@ -339,7 +340,7 @@ output "secret_note" {
 				return actorcfg.NewConfigActor(cpClientProvider)
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-				return registry.NewProcessRegistryActor(registry.Options{
+				return genregistry.NewProcessRegistryActor(genregistry.Options{
 					ClientProvider: cpClientProvider,
 				})
 			})
@@ -1138,7 +1139,7 @@ merge "integrate" {
 				return actorcfg.NewConfigActor(cpClientProvider)
 			})
 			svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
-				return registry.NewProcessRegistryActor(registry.Options{
+				return genregistry.NewProcessRegistryActor(genregistry.Options{
 					ClientProvider:  cpClientProvider,
 					RelayPublisher:  relayBus,
 					ProbeDispatcher: probeDispatcher.dispatch,
