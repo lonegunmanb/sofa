@@ -7348,3 +7348,44 @@ func ctyAddress(t *testing.T, value cty.Value) string {
 	}
 	return address.AsString()
 }
+
+// nonExecKinds lists the declarative plan kinds a Run never schedules: they own no
+// nodeStateRecord and no NodeActor, and a dependency on one is always satisfied.
+var nonExecKinds = []string{"action", "trap", "arbitrator"}
+
+func TestRunActor_ArbitratorBlocksAreDeclarative(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-arbitrator-declarative", `
+arbitrator "duo_review" "board" {
+  expert1 {
+    model = "gpt-5"
+  }
+
+  expert2 {
+    model = "gemini-3"
+  }
+}
+
+worker "w1" {
+  upstream      = source.project
+  model         = "gpt-5"
+  system_prompt = "W1"
+  depends_on    = [arbitrator.duo_review.board]
+}
+`)
+
+	state := afterChainState(t, h)
+	for _, n := range state.Nodes {
+		for _, kind := range nonExecKinds {
+			assert.NotEqual(t, kind, n.Kind, "%s blocks must never own a host node record: %s", kind, n.CanonicalAddress)
+		}
+		assert.False(t, strings.HasPrefix(n.CanonicalAddress, "arbitrator."),
+			"arbitrator blocks must never own a host node record: %s", n.CanonicalAddress)
+	}
+	assert.Zero(t, h.nodeCtrl.snapshot(h.runID, "arbitrator.duo_review.board").startCalls,
+		"arbitrator blocks must never be dispatched to a NodeActor")
+	requireRunNodeStatus(t, h, "worker.w1", node.StatusRunning)
+
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+	assert.Equal(t, run.RunStatusSucceeded, afterChainState(t, h).Status)
+}

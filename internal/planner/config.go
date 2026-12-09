@@ -13,6 +13,7 @@ import (
 	"github.com/lonegunmanb/go-defaults"
 	"github.com/lonegunmanb/golden"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
+	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/config"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcpspec "github.com/lonegunmanb/sofa/internal/mcp/spec"
@@ -80,6 +81,8 @@ func RegisterBlocks() {
 		golden.RegisterBlock(&modulespec.ModuleBlock{})
 		actionspec.Register()
 		trapspec.Register()
+		arbitratorspec.Register()
+		golden.RegisterBlock(&arbitratorspec.ArbitratorBlock{})
 	})
 }
 
@@ -310,6 +313,13 @@ func (c *SofaConfig) LookupRegisteredTool(id string) (workerspec.ModuleToolInfo,
 		}
 	}
 	return workerspec.ModuleToolInfo{}, false
+}
+
+// HasRegisteredTool reports whether id names a planned go_tool or external_tool block,
+// satisfying the arbitrator expert tool-registry contract.
+func (c *SofaConfig) HasRegisteredTool(id string) bool {
+	_, ok := c.LookupRegisteredTool(id)
+	return ok
 }
 
 func (c *SofaConfig) HasRegisteredMCPTool(id string) bool {

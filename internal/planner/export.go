@@ -14,6 +14,7 @@ import (
 	"github.com/hashicorp/hcl/v2/hclsyntax"
 	"github.com/lonegunmanb/golden"
 	actionspec "github.com/lonegunmanb/sofa/internal/action/spec"
+	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/harness"
 	harnessspec "github.com/lonegunmanb/sofa/internal/harness/spec"
 	mcpspec "github.com/lonegunmanb/sofa/internal/mcp/spec"
@@ -37,6 +38,13 @@ import (
 type trapPlannedBlock interface {
 	golden.Block
 	TrapConfig() trapspec.TrapConfig
+}
+
+// arbitratorPlannedBlock is the only trait the planner needs from a planned arbitrator
+// block, keeping the arbitrator spec package free of planner export concerns.
+type arbitratorPlannedBlock interface {
+	golden.Block
+	ArbitratorConfig() arbitratorspec.ArbitratorConfig
 }
 
 // ExportOptions configures conversion of a planned *SofaConfig into an immutable *plan.Plan.
@@ -110,6 +118,9 @@ func (c *SofaConfig) exportPlan(opts ExportOptions, deferredValidations map[stri
 			exportedAddrs[addr] = struct{}{}
 			nodeBlocks = append(nodeBlocks, b)
 		case trapPlannedBlock:
+			exportedAddrs[addr] = struct{}{}
+			nodeBlocks = append(nodeBlocks, b)
+		case arbitratorPlannedBlock:
 			exportedAddrs[addr] = struct{}{}
 			nodeBlocks = append(nodeBlocks, b)
 		}
@@ -378,6 +389,15 @@ func (c *SofaConfig) exportNode(
 			Kind:             "trap",
 			Dependencies:     deps,
 			Config:           encodeTrapConfig(b.TrapConfig(), blockEachValue(b)),
+			Origin:           origin,
+		}, nil
+	case arbitratorPlannedBlock:
+		return plan.NodeSpec{
+			Address:          addr,
+			CanonicalAddress: canonical,
+			Kind:             "arbitrator",
+			Dependencies:     deps,
+			Config:           encodeArbitratorConfig(b.ArbitratorConfig(), blockEachValue(b)),
 			Origin:           origin,
 		}, nil
 	default:
@@ -1250,6 +1270,56 @@ func encodeRetryOverride(r providerspec.RetryOverride) cty.Value {
 		"interval_nanoseconds":     optionalDurationPtrVal(r.Interval),
 		"max_interval_nanoseconds": optionalDurationPtrVal(r.MaxInterval),
 		"error_message_regex":      stringListVal(r.ErrorMessageRegex),
+	})
+}
+
+func encodeArbitratorConfig(cfg arbitratorspec.ArbitratorConfig, eachVal cty.Value) cty.Value {
+	if eachVal == cty.NilVal {
+		eachVal = cty.NullVal(cty.EmptyObject)
+	}
+	var duoReview arbitratorspec.DuoReviewConfig
+	if cfg.DuoReview != nil {
+		duoReview = *cfg.DuoReview
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"address":                           cty.StringVal(cfg.Address),
+		"type":                              cty.StringVal(cfg.Type),
+		"name":                              cty.StringVal(cfg.Name),
+		"trigger_after_round":               cty.NumberIntVal(int64(duoReview.TriggerAfterRound)),
+		"fresh_qc_after_arbitration":        cty.BoolVal(duoReview.FreshQCAfterArbitration),
+		"require_human_confirm_on_override": cty.BoolVal(duoReview.RequireHumanConfirmOnOverride),
+		"expert1":                           encodeExpertConfig(duoReview.Expert1),
+		"expert2":                           encodeExpertConfig(duoReview.Expert2),
+		"each":                              eachVal,
+	})
+}
+
+func encodeExpertConfig(cfg arbitratorspec.ExpertConfig) cty.Value {
+	harnessVal := cfg.Harness
+	if harnessVal == cty.NilVal {
+		harnessVal = cty.NullVal(cty.EmptyObject)
+	}
+	providerVal := cfg.ModelProvider
+	if providerVal == cty.NilVal {
+		providerVal = cty.NullVal(cty.EmptyObject)
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"harness":            harnessVal,
+		"harness_name":       cty.StringVal(cfg.HarnessName),
+		"model_provider":     providerVal,
+		"model_provider_set": cty.BoolVal(cfg.ModelProviderSet),
+		"model":              cty.StringVal(cfg.Model),
+		"profile":            cty.StringVal(cfg.Profile),
+		"reasoning_effort":   cty.StringVal(cfg.ReasoningEffort),
+		"permission":         cty.StringVal(cfg.Permission),
+		"tool_ids":           stringListVal(cfg.ToolIDs),
+		"tool_call_quota":    intMapVal(cfg.ToolCallQuota),
+		"allowed_tools":      optionalStringListVal(cfg.AllowedTools),
+		"disallowed_tools":   optionalStringListVal(cfg.DisallowedTools),
+		"skill_directories":  stringListVal(cfg.SkillDirectories),
+		"skills":             stringListVal(cfg.Skills),
+		"disabled_skills":    stringListVal(cfg.DisabledSkills),
+		"retry":              encodeRetryOverride(cfg.Retry),
 	})
 }
 
