@@ -2636,6 +2636,7 @@ func TestStartNodeContainer_NerdctlPortAllocationIsConcurrencySafe(t *testing.T)
 				ContainerName:     fmt.Sprintf("sofa-node-conc-%d", idx),
 				Sandbox:           sandboxspec.SandboxConfig{Runtime: runtimeName, Image: "alpine:latest", Network: "bridge"},
 				HostWorkspaceDir:  ws,
+				HostOS:            "windows",
 				PublishPluginPort: true,
 			})
 		}(i, rt)
@@ -2666,6 +2667,7 @@ func TestStartNodeContainer_NerdctlPortAllocationIsConcurrencySafe(t *testing.T)
 		ContainerName:     "sofa-node-reuse",
 		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Image: "alpine:latest", Network: "bridge"},
 		HostWorkspaceDir:  ws,
+		HostOS:            "windows",
 		PublishPluginPort: true,
 	})
 	require.NoError(t, err)
@@ -2686,6 +2688,7 @@ func TestStartNodeContainer_RejectsCollidingPublishedPluginPortAndRollsBack(t *t
 		ContainerName:     "sofa-node-first",
 		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Image: "alpine:latest", Network: "bridge"},
 		HostWorkspaceDir:  ws,
+		HostOS:            "windows",
 		PublishPluginPort: true,
 	})
 	require.NoError(t, err)
@@ -2695,6 +2698,7 @@ func TestStartNodeContainer_RejectsCollidingPublishedPluginPortAndRollsBack(t *t
 		ContainerName:     "sofa-node-second",
 		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.GVisorRuntime, Image: "alpine:latest", Network: "bridge"},
 		HostWorkspaceDir:  ws,
+		HostOS:            "windows",
 		PublishPluginPort: true,
 	})
 	require.Error(t, err)

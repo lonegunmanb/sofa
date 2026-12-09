@@ -147,6 +147,11 @@ def test_generated_pair_is_a_24h_dual_use_certificate_authority():
     assert b"PRIVATE KEY" in key_pem
     constraints = cert.extensions.get_extension_for_class(x509.BasicConstraints).value
     assert constraints.ca is True
+    key_usage = cert.extensions.get_extension_for_class(x509.KeyUsage).value
+    assert key_usage.digital_signature is True
+    assert key_usage.key_encipherment is True
+    assert key_usage.key_cert_sign is True
+    assert key_usage.key_agreement is False
     usages = cert.extensions.get_extension_for_class(x509.ExtendedKeyUsage).value
     assert ExtendedKeyUsageOID.SERVER_AUTH in usages
     assert ExtendedKeyUsageOID.CLIENT_AUTH in usages

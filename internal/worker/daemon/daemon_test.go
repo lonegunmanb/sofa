@@ -2541,7 +2541,8 @@ func TestOneShotContainerRunnerGVisorUsesDetachedExec(t *testing.T) {
 
 	run := calls[0]
 	assert.Equal(t, "nerdctl", run.runtime)
-	assert.Equal(t, []string{"run", "--rm"}, run.args[0:2])
+	assert.Equal(t, []string{"run", "--log-driver=none"}, run.args[0:2])
+	assert.False(t, actionHasArg(run.args, "--rm"), "detached nerdctl containers must omit --rm")
 	assert.Equal(t, "io.containerd.runsc.v1", actionArgValue(run.args, "--runtime"))
 	assert.True(t, actionHasArg(run.args, "--log-driver=none"))
 	assert.True(t, actionHasArg(run.args, "-d"), "the keeper container must be detached")
