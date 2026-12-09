@@ -8,8 +8,8 @@ import (
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 )
 
-// mountBudgetWorker is one planned worker-like unit whose sandbox is known at Plan time.
-type mountBudgetWorker struct {
+// plannedSandboxWorker is one planned worker-like unit whose sandbox is known at Plan time.
+type plannedSandboxWorker struct {
 	blockType string
 	name      string
 	config    workerspec.Config
@@ -20,7 +20,7 @@ type mountBudgetWorker struct {
 // into the single nerdctl/mounts label, so a large writable_paths list only fails later, at
 // container creation during apply.
 func (c *SofaConfig) validateMountBudgets() error {
-	for _, worker := range c.plannedMountBudgetWorkers() {
+	for _, worker := range c.plannedSandboxWorkers() {
 		sandboxBlock, sandboxAddress, ok := c.boundSandboxBlock(worker.config)
 		if !ok {
 			continue
@@ -41,28 +41,28 @@ func (c *SofaConfig) validateMountBudgets() error {
 	return nil
 }
 
-// plannedMountBudgetWorkers enumerates every worker-like block in a deterministic order. Items
+// plannedSandboxWorkers enumerates every worker-like block in a deterministic order. Items
 // of a dynamic_worker or serialized_worker whose workers value is unknown at Plan time have no
 // evaluated config yet and are skipped.
-func (c *SofaConfig) plannedMountBudgetWorkers() []mountBudgetWorker {
+func (c *SofaConfig) plannedSandboxWorkers() []plannedSandboxWorker {
 	addresses := make([]string, 0, len(c.GetVertices()))
 	for address := range c.GetVertices() {
 		addresses = append(addresses, address)
 	}
 	sort.Strings(addresses)
 
-	workers := make([]mountBudgetWorker, 0, len(addresses))
+	workers := make([]plannedSandboxWorker, 0, len(addresses))
 	for _, address := range addresses {
 		switch block := c.GetVertices()[address].(type) {
 		case *workerspec.WorkerBlock:
-			workers = append(workers, mountBudgetWorker{
+			workers = append(workers, plannedSandboxWorker{
 				blockType: "worker",
 				name:      block.Name(),
 				config:    block.WorkerConfig(),
 			})
 		case *workerspec.DynamicWorkerBlock:
 			for _, item := range block.DynamicWorkerConfig().Items {
-				workers = append(workers, mountBudgetWorker{
+				workers = append(workers, plannedSandboxWorker{
 					blockType: "dynamic_worker",
 					name:      item.Name,
 					config:    item.Config,
@@ -70,7 +70,7 @@ func (c *SofaConfig) plannedMountBudgetWorkers() []mountBudgetWorker {
 			}
 		case *workerspec.SerializedWorkerBlock:
 			for _, item := range block.SerializedWorkerConfig().Items {
-				workers = append(workers, mountBudgetWorker{
+				workers = append(workers, plannedSandboxWorker{
 					blockType: "serialized_worker",
 					name:      item.Name,
 					config:    item.Config,

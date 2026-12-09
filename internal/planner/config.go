@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -53,6 +54,8 @@ type SofaConfig struct {
 	deferredValidations map[string][]specpkg.Condition
 	parentConfig        *SofaConfig
 	isChildModule       bool
+	hostOS              string
+	kataHostDirReader   sandboxspec.HostDirectoryReader
 }
 
 var registerBlocksOnce sync.Once
@@ -123,6 +126,7 @@ func NewSofaConfig(args ConfigArgs) *SofaConfig {
 		variableSourceURLs:  make(map[string][]string),
 		forEachModuleNames:  make(map[string]struct{}),
 		deferredValidations: make(map[string][]specpkg.Condition),
+		hostOS:              runtime.GOOS,
 	}
 }
 
@@ -182,6 +186,9 @@ func (c *SofaConfig) RunPlan() error {
 		return err
 	}
 	if err := c.validateMountBudgets(); err != nil {
+		return err
+	}
+	if err := c.validateKataWindowsHostMounts(); err != nil {
 		return err
 	}
 	return c.validateTrapReworkChains()
