@@ -88,7 +88,7 @@ func TestPlanRejectsKataWindowsHostMountOverEntryLimit(t *testing.T) {
 	message := err.Error()
 	assert.Contains(t, message, "sandbox.env")
 	assert.Contains(t, message, `"katacontainer"`)
-	assert.Contains(t, message, source)
+	assert.Contains(t, message, fmt.Sprintf("%q", source))
 	assert.Contains(t, message, "/go/pkg/mod")
 	assert.Contains(t, message, "500 direct entries")
 	assert.Contains(t, message, "readdir truncation")
