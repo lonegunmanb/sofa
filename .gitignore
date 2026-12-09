@@ -41,3 +41,6 @@ web/dist/
 # Editor/IDE
 .idea/
 # .vscode/
+
+# TLC state dumps
+verification/tla/generated/states/
