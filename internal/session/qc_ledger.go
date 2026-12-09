@@ -15,6 +15,10 @@ const (
 	QCSeveritySuggestion = "suggestion"
 )
 
+// QCSupersededByArbitrationReason is the resolution evidence recorded when arbitration archives
+// every open issue before a stateless fresh QC starts.
+const QCSupersededByArbitrationReason = "superseded_by_arbitration"
+
 // QCIssueInput describes a single issue opened by the QC agent without a model-chosen ID.
 type QCIssueInput struct {
 	Criterion  string `json:"criterion"`
@@ -57,9 +61,11 @@ type QCVerdict struct {
 }
 
 type qcLedgerSnapshot struct {
-	Criteria map[string]string `json:"criteria"`
-	NextSeq  int               `json:"next_seq"`
-	History  []QCIssue         `json:"history"`
+	Criteria            map[string]string `json:"criteria"`
+	NextSeq             int               `json:"next_seq"`
+	History             []QCIssue         `json:"history"`
+	ArbitrationExecuted bool              `json:"arbitration_executed,omitempty"`
+	PendingFreshQC      bool              `json:"pending_fresh_qc,omitempty"`
 }
 
 // QCLedger is a thread-safe host-owned cross-round QC issue ledger.
@@ -71,6 +77,9 @@ type QCLedger struct {
 	byID         map[string]int
 	openIDs      []string
 	currentRound int
+
+	arbitrationExecuted bool
+	pendingFreshQC      bool
 }
 
 // NewQCLedger constructs a QCLedger initialized with valid qc.criteria keys.
@@ -210,6 +219,68 @@ func (l *QCLedger) ResolveIssues(ids []string, resolutionEvidence string) ([]QCI
 	}
 	l.openIDs = remaining
 	return resolved, nil
+}
+
+// MarkArbitrationExecuted records that duo-review arbitration already ran for this node and
+// whether the next QC session must be a stateless fresh one. The lock survives checkpoints so a
+// resumed epoch never runs the experts twice.
+func (l *QCLedger) MarkArbitrationExecuted(pendingFreshQC bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInit()
+	l.arbitrationExecuted = true
+	l.pendingFreshQC = pendingFreshQC
+}
+
+// ArbitrationExecuted reports whether duo-review arbitration already ran.
+func (l *QCLedger) ArbitrationExecuted() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInit()
+	return l.arbitrationExecuted
+}
+
+// PendingFreshQC reports whether the next QC session must be a stateless fresh one.
+func (l *QCLedger) PendingFreshQC() bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInit()
+	return l.pendingFreshQC
+}
+
+// SupersedeAllOpenIssues archives every open issue as resolved by arbitration, records the
+// resolution evidence, clears the pending-fresh-QC marker, and returns the archived count.
+func (l *QCLedger) SupersedeAllOpenIssues(reason string, round int) int {
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = QCSupersededByArbitrationReason
+	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.ensureInit()
+
+	superseded := 0
+	for _, id := range l.openIDs {
+		idx, ok := l.byID[id]
+		if !ok {
+			continue
+		}
+		l.history[idx].Resolved = true
+		l.history[idx].ResolutionEvidence = reason
+		if round > 0 {
+			l.history[idx].NegotiationHistory = append(l.history[idx].NegotiationHistory, QCNegotiationEntry{
+				Round:     round,
+				Actor:     "arbitrator",
+				Action:    "supersede",
+				Rationale: reason,
+			})
+		}
+		superseded++
+	}
+	l.openIDs = nil
+	l.pendingFreshQC = false
+	return superseded
 }
 
 // SubmitVerdict enforces cross-round pass/revise ledger invariants before accepting a verdict.
@@ -414,9 +485,11 @@ func (l *QCLedger) Snapshot() ([]byte, error) {
 	l.ensureInit()
 
 	snap := qcLedgerSnapshot{
-		Criteria: maps.Clone(l.criteria),
-		NextSeq:  l.nextSeq,
-		History:  cloneQCIssues(l.history),
+		Criteria:            maps.Clone(l.criteria),
+		NextSeq:             l.nextSeq,
+		History:             cloneQCIssues(l.history),
+		ArbitrationExecuted: l.arbitrationExecuted,
+		PendingFreshQC:      l.pendingFreshQC,
 	}
 	return json.Marshal(snap)
 }
@@ -469,6 +542,8 @@ func (l *QCLedger) Restore(data []byte) error {
 	l.history = normalizedHistory
 	l.byID = byID
 	l.openIDs = openIDs
+	l.arbitrationExecuted = snap.ArbitrationExecuted
+	l.pendingFreshQC = snap.PendingFreshQC
 	return nil
 }
 
