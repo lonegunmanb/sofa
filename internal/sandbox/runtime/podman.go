@@ -134,14 +134,22 @@ type PodmanEngine struct {
 	// host with a shared /tmp never exposes an engine credential to another user.
 	tlsTempRoot string
 
-	mu       sync.Mutex
-	sidecars map[string]sidecarResources
+	mu                    sync.Mutex
+	sidecars              map[string]sidecarResources
+	pluginPortByContainer map[string]int
+	pluginPortOwner       map[int]string
 }
 
 // globalContainerBackends shares container ownership across every PodmanEngine in this process.
 // A cleanup engine (a daemon reaper, or a freshly constructed engine after a worker restart) can
 // therefore never guess the wrong CLI and silently leak a container it does not own.
 var globalContainerBackends sync.Map // map[string]ContainerBackend
+
+// nerdctlPortAllocMu serializes concurrent nerdctl port-publishing container starts (nerdctl,
+// gvisor, katacontainer) across the process. nerdctl's ephemeral `-p 127.0.0.1::19500` port
+// probe is not synchronized across concurrent CLI invocations and can assign the same host port
+// to two containers started simultaneously.
+var nerdctlPortAllocMu sync.Mutex
 
 // NewPodmanEngine constructs a PodmanEngine with defaults for RuntimeBin ("podman"),
 // GitAdapter (CLIAdapter), and Runner (os/exec).
@@ -244,6 +252,43 @@ func (e *PodmanEngine) forgetContainer(name string) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	delete(e.containers, name)
+	e.releasePluginPortLocked(name)
+}
+
+func (e *PodmanEngine) claimPluginPort(name string, port int) error {
+	if e == nil || port <= 0 {
+		return nil
+	}
+	name = strings.TrimSpace(name)
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.pluginPortByContainer == nil {
+		e.pluginPortByContainer = make(map[string]int)
+	}
+	if e.pluginPortOwner == nil {
+		e.pluginPortOwner = make(map[int]string)
+	}
+	if owner, exists := e.pluginPortOwner[port]; exists && owner != name {
+		return fmt.Errorf("published plugin port %d already owned by container %q", port, owner)
+	}
+	if prev, hadPrev := e.pluginPortByContainer[name]; hadPrev && prev != port {
+		delete(e.pluginPortOwner, prev)
+	}
+	e.pluginPortByContainer[name] = port
+	e.pluginPortOwner[port] = name
+	return nil
+}
+
+func (e *PodmanEngine) releasePluginPortLocked(name string) {
+	if e == nil {
+		return
+	}
+	if port, ok := e.pluginPortByContainer[name]; ok {
+		delete(e.pluginPortByContainer, name)
+		if e.pluginPortOwner[port] == name {
+			delete(e.pluginPortOwner, port)
+		}
+	}
 }
 
 func (e *PodmanEngine) lookupContainerBackend(name string) (ContainerBackend, bool) {
@@ -1917,6 +1962,26 @@ func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContaine
 		return NodeContainerHandle{}, err
 	}
 
+	backend, backendErr := e.backendForSandbox(spec.Sandbox)
+	if backendErr != nil {
+		return NodeContainerHandle{}, backendErr
+	}
+
+	// Serialize nerdctl port-publishing starts until `Port()` confirms the host binding so two
+	// concurrent nerdctl/gvisor/katacontainer invocations never race on the same ephemeral port.
+	portLocked := false
+	unlockPort := func() {
+		if portLocked {
+			portLocked = false
+			nerdctlPortAllocMu.Unlock()
+		}
+	}
+	if layout.PublishPluginPort && backend.CLIBin == "nerdctl" {
+		nerdctlPortAllocMu.Lock()
+		portLocked = true
+	}
+	defer unlockPort()
+
 	runArgs, cleanup, err := e.prepareNestingRunArgs(ctx, layout)
 	if err != nil {
 		return NodeContainerHandle{}, fmt.Errorf("prepare node container %q: %w", name, err)
@@ -1928,6 +1993,8 @@ func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContaine
 	started := false
 	committed := false
 	defer func() {
+		// Release the nerdctl port allocation lock before any rollback teardown.
+		unlockPort()
 		if committed {
 			return
 		}
@@ -1949,10 +2016,6 @@ func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContaine
 		}
 	}()
 
-	backend, backendErr := e.backendForSandbox(spec.Sandbox)
-	if backendErr != nil {
-		return NodeContainerHandle{}, backendErr
-	}
 	if _, stderr, _, runErr := e.cmdRunner().Run(ctx, backend.CLIBin, runArgs, nil); runErr != nil {
 		e.forgetContainer(name)
 		if ctxErr := ctx.Err(); ctxErr != nil {
@@ -1974,6 +2037,9 @@ func (e *PodmanEngine) StartNodeContainer(ctx context.Context, spec NodeContaine
 		_, port, portErr := NormalizePublishedLoopbackAddr(addr)
 		if portErr != nil {
 			return NodeContainerHandle{}, portErr
+		}
+		if claimErr := e.claimPluginPort(name, port); claimErr != nil {
+			return NodeContainerHandle{}, claimErr
 		}
 		handle.HostPluginPort = port
 	}

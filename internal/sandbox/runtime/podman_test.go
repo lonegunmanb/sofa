@@ -3,13 +3,16 @@ package runtime_test
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/sandbox/runtime"
@@ -2524,4 +2527,169 @@ func TestBuildRunArgs_NerdctlDetachedOmitsRM(t *testing.T) {
 		assert.NotContains(t, args, "-d")
 		assert.Contains(t, args, "--rm")
 	})
+}
+
+type concurrentPortFakeRunner struct {
+	mu            sync.Mutex
+	inFlightRuns  int
+	maxConcurrent int
+	nextPort      int
+	portByName    map[string]int
+	forcePort     int
+	removed       []string
+}
+
+func (r *concurrentPortFakeRunner) Run(ctx context.Context, bin string, args []string, _ io.Reader) (string, string, int, error) {
+	if len(args) == 0 {
+		return "", "", 0, nil
+	}
+	switch args[0] {
+	case "run":
+		name := ""
+		for i := 0; i < len(args)-1; i++ {
+			if args[i] == "--name" {
+				name = args[i+1]
+				break
+			}
+		}
+		r.mu.Lock()
+		r.inFlightRuns++
+		if r.inFlightRuns > r.maxConcurrent {
+			r.maxConcurrent = r.inFlightRuns
+		}
+		// Simulate nerdctl's non-atomic userspace port probe: read nextPort BEFORE sleeping,
+		// then commit after sleeping. Two overlapping runs read the same port!
+		chosen := r.nextPort
+		if r.forcePort > 0 {
+			chosen = r.forcePort
+		}
+		r.mu.Unlock()
+
+		time.Sleep(15 * time.Millisecond)
+
+		r.mu.Lock()
+		r.inFlightRuns--
+		r.portByName[name] = chosen
+		if r.forcePort == 0 && chosen == r.nextPort {
+			r.nextPort++
+		}
+		r.mu.Unlock()
+		return "cid-" + name + "\n", "", 0, nil
+	case "port":
+		name := ""
+		if len(args) >= 2 {
+			name = args[1]
+		}
+		r.mu.Lock()
+		p := r.portByName[name]
+		r.mu.Unlock()
+		return fmt.Sprintf("127.0.0.1:%d\n", p), "", 0, nil
+	case "rm":
+		r.mu.Lock()
+		if len(args) >= 2 {
+			r.removed = append(r.removed, args[len(args)-1])
+		}
+		r.mu.Unlock()
+		return "", "", 0, nil
+	default:
+		return "", "", 0, nil
+	}
+}
+
+func TestStartNodeContainer_NerdctlPortAllocationIsConcurrencySafe(t *testing.T) {
+	ws := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(ws, ".git"), 0o755))
+
+	runner := &concurrentPortFakeRunner{
+		nextPort:   49153,
+		portByName: make(map[string]int),
+	}
+	eng := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
+
+	runtimes := []string{
+		sandboxspec.NerdctlRuntime,
+		sandboxspec.GVisorRuntime,
+		sandboxspec.KataRuntime,
+		sandboxspec.NerdctlRuntime,
+		sandboxspec.GVisorRuntime,
+		sandboxspec.KataRuntime,
+	}
+
+	var wg sync.WaitGroup
+	handles := make([]runtime.NodeContainerHandle, len(runtimes))
+	errs := make([]error, len(runtimes))
+
+	for i, rt := range runtimes {
+		wg.Add(1)
+		go func(idx int, runtimeName string) {
+			defer wg.Done()
+			handles[idx], errs[idx] = eng.StartNodeContainer(context.Background(), runtime.NodeContainerSpec{
+				ContainerName:     fmt.Sprintf("sofa-node-conc-%d", idx),
+				Sandbox:           sandboxspec.SandboxConfig{Runtime: runtimeName, Image: "alpine:latest", Network: "bridge"},
+				HostWorkspaceDir:  ws,
+				PublishPluginPort: true,
+			})
+		}(i, rt)
+	}
+	wg.Wait()
+
+	assert.Equal(t, 1, runner.maxConcurrent,
+		"concurrent nerdctl/gvisor/katacontainer port-publishing starts must be serialized to prevent nerdctl TOCTOU port collisions")
+
+	seenPorts := make(map[int]string, len(runtimes))
+	for i := range runtimes {
+		require.NoError(t, errs[i], "worker %d must start cleanly", i)
+		require.Greater(t, handles[i].HostPluginPort, 0)
+		if prev, dup := seenPorts[handles[i].HostPluginPort]; dup {
+			t.Fatalf("port collision: %s and %s both got port %d", prev, handles[i].ContainerName, handles[i].HostPluginPort)
+		}
+		seenPorts[handles[i].HostPluginPort] = handles[i].ContainerName
+	}
+
+	// Stopping containers must release their claimed ports so subsequent containers can reuse them.
+	for _, h := range handles {
+		require.NoError(t, eng.StopNodeContainer(context.Background(), h.ContainerName))
+	}
+	runner.mu.Lock()
+	runner.nextPort = 49153
+	runner.mu.Unlock()
+	reused, err := eng.StartNodeContainer(context.Background(), runtime.NodeContainerSpec{
+		ContainerName:     "sofa-node-reuse",
+		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Image: "alpine:latest", Network: "bridge"},
+		HostWorkspaceDir:  ws,
+		PublishPluginPort: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 49153, reused.HostPluginPort)
+}
+
+func TestStartNodeContainer_RejectsCollidingPublishedPluginPortAndRollsBack(t *testing.T) {
+	ws := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(ws, ".git"), 0o755))
+
+	runner := &concurrentPortFakeRunner{
+		forcePort:  49153,
+		portByName: make(map[string]int),
+	}
+	eng := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
+
+	first, err := eng.StartNodeContainer(context.Background(), runtime.NodeContainerSpec{
+		ContainerName:     "sofa-node-first",
+		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Image: "alpine:latest", Network: "bridge"},
+		HostWorkspaceDir:  ws,
+		PublishPluginPort: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 49153, first.HostPluginPort)
+
+	_, err = eng.StartNodeContainer(context.Background(), runtime.NodeContainerSpec{
+		ContainerName:     "sofa-node-second",
+		Sandbox:           sandboxspec.SandboxConfig{Runtime: sandboxspec.GVisorRuntime, Image: "alpine:latest", Network: "bridge"},
+		HostWorkspaceDir:  ws,
+		PublishPluginPort: true,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "49153")
+	assert.Contains(t, err.Error(), "sofa-node-first")
+	assert.Contains(t, runner.removed, "sofa-node-second", "colliding container must be rolled back")
 }
