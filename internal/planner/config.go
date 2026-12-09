@@ -322,6 +322,22 @@ func (c *SofaConfig) HasRegisteredTool(id string) bool {
 	return ok
 }
 
+// LookupArbitrator resolves a planned `arbitrator.<type>.<name>` address to its snapshot.
+func (c *SofaConfig) LookupArbitrator(addr string) (*arbitratorspec.ArbitratorConfig, bool) {
+	target := strings.TrimSpace(addr)
+	if target == "" {
+		return nil, false
+	}
+	for _, b := range golden.Blocks[*arbitratorspec.ArbitratorBlock](c) {
+		cfg := b.ArbitratorConfig()
+		if cfg.Address != target {
+			continue
+		}
+		return &cfg, true
+	}
+	return nil, false
+}
+
 func (c *SofaConfig) HasRegisteredMCPTool(id string) bool {
 	for _, b := range golden.Blocks[*mcpspec.ServerBlock](c) {
 		for _, tool := range b.Tools {

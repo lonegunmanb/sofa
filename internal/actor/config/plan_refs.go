@@ -208,6 +208,8 @@ func (idx *planIndex) collectNodeRefs(entry indexedNode, dst map[string]struct{}
 		idx.collectSourceRefsForNode(entry, node.Config, dst)
 	case "action":
 		idx.collectActionRefs(entry, node.Config, dst)
+	case "arbitrator":
+		idx.collectArbitratorRefs(entry, node.Config, dst)
 	case "module":
 		if node.Module != nil && node.Module.Plan != nil {
 			for _, childNode := range node.Module.Plan.Nodes() {
@@ -288,7 +290,7 @@ func referencedBlockAddress(traversal hcl.Traversal) (string, bool) {
 		return "", false
 	}
 	switch root.Name {
-	case "action", "trap":
+	case "action", "trap", "arbitrator":
 		if len(traversal) < 3 {
 			return "", false
 		}
@@ -320,6 +322,8 @@ func (idx *planIndex) collectReferencedBlockRefs(target indexedNode, dst map[str
 		idx.collectSourceRefsForNode(target, target.node.Config, dst)
 	case "action":
 		idx.collectActionRefs(target, target.node.Config, dst)
+	case "arbitrator":
+		idx.collectArbitratorRefs(target, target.node.Config, dst)
 	default:
 		extractResourceNodeRefs(target.node, dst)
 	}
@@ -359,6 +363,18 @@ func (idx *planIndex) collectWorkerRefs(entry indexedNode, workerCfg cty.Value, 
 					extractResourceNodeRefs(target.node, dst)
 				}
 			}
+		}
+		// Duo-review experts are independent sessions with their own harness credentials and
+		// model-provider API keys: a worker that binds an arbitrator must authorize all three.
+		if arbitratorRef, ok := ctyObjectAttr(qcObj, "arbitrator"); ok {
+			if addr, ok := ctyStringAttr(arbitratorRef, "address"); ok {
+				if target, exists := idx.resolveRefAddr(entry, addr); exists {
+					idx.collectArbitratorRefs(target, target.node.Config, dst)
+				}
+			}
+		}
+		if arbitratorCfg, ok := ctyObjectAttr(qcObj, "arbitrator_config"); ok {
+			idx.collectArbitratorRefs(entry, arbitratorCfg, dst)
 		}
 	}
 
@@ -401,6 +417,42 @@ func (idx *planIndex) collectWorkerRefs(entry indexedNode, workerCfg cty.Value, 
 				case "source", "model_provider", "harness", "mcp_server", "external_tool":
 					extractResourceNodeRefs(depEntry.node, dst)
 				}
+			}
+		}
+	}
+}
+
+// collectArbitratorRefs surfaces both duo-review experts' independent harness env vars,
+// model-provider API keys and tool credentials.
+func (idx *planIndex) collectArbitratorRefs(entry indexedNode, arbitratorCfg cty.Value, dst map[string]struct{}) {
+	for _, expert := range []string{"expert1", "expert2"} {
+		expertObj, ok := ctyObjectAttr(arbitratorCfg, expert)
+		if !ok {
+			continue
+		}
+		idx.collectExpertRefs(entry, expertObj, dst)
+	}
+}
+
+// collectExpertRefs resolves one expert snapshot's resource references.
+func (idx *planIndex) collectExpertRefs(entry indexedNode, expertCfg cty.Value, dst map[string]struct{}) {
+	for _, attr := range []string{"harness", "model_provider"} {
+		refObj, ok := ctyObjectAttr(expertCfg, attr)
+		if !ok {
+			continue
+		}
+		addr, ok := ctyStringAttr(refObj, "address")
+		if !ok {
+			continue
+		}
+		if target, exists := idx.resolveRefAddr(entry, addr); exists {
+			extractResourceNodeRefs(target.node, dst)
+		}
+	}
+	for _, toolID := range ctyStringSliceAttr(expertCfg, "tool_ids") {
+		if ts, ok := idx.lookupToolSpec(entry.modulePlan, toolID); ok {
+			if target, exists := idx.resolveToolNode(entry, ts); exists {
+				extractResourceNodeRefs(target.node, dst)
 			}
 		}
 	}

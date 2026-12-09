@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2"
 	"github.com/lonegunmanb/golden"
+	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/provider"
 	corespec "github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/zclconf/go-cty/cty"
@@ -43,6 +44,7 @@ type ModuleRegistry interface {
 	LookupModuleOutputSourceURLs(moduleAddress, outputName string) ([]string, bool)
 	ResolveLocalExpr(name string) (hcl.Expression, bool)
 	ValidateWorkerFallbackTargets(workerAddress string, targets []string) error
+	LookupArbitrator(addr string) (*arbitratorspec.ArbitratorConfig, bool)
 }
 
 type ToolUse struct {
@@ -433,6 +435,9 @@ func (w *WorkerBlock) ExecuteDuringPlan() error {
 		return nil
 	}
 	if err := w.validateModuleToolsAndMCP(reg); err != nil {
+		return err
+	}
+	if err := w.validatePlannedQCArbitrator(reg); err != nil {
 		return err
 	}
 	sourceURL, err := w.resolveUpstreamSourceURL(reg)

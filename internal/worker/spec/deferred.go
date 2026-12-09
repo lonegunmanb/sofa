@@ -112,7 +112,16 @@ func writeDeferredQC(builder *strings.Builder, block *golden.HclBlock) {
 		fmt.Fprintf(builder, "max_qc_rounds = %d\n", DefaultMaxQCRounds)
 	}
 	if _, ok := block.Attributes()["max_qc_negotiation_rounds"]; !ok {
-		fmt.Fprintf(builder, "max_qc_negotiation_rounds = %d\n", DefaultMaxQCNegotiationRounds)
+		// A configured arbitrator forbids negotiation, so the apply-time decode must never
+		// observe a fabricated positive default; zero is the omitted-equivalent value.
+		rounds := DefaultMaxQCNegotiationRounds
+		if _, hasArbitrator := block.Attributes()["arbitrator"]; hasArbitrator {
+			rounds = 0
+		}
+		fmt.Fprintf(builder, "max_qc_negotiation_rounds = %d\n", rounds)
+		builder.WriteString("max_qc_negotiation_rounds_set = false\n")
+	} else {
+		builder.WriteString("max_qc_negotiation_rounds_set = true\n")
 	}
 	if _, ok := block.Attributes()["max_gatekeeper_reworks"]; !ok {
 		fmt.Fprintf(builder, "max_gatekeeper_reworks = %d\n", DefaultMaxGatekeeperReworks)

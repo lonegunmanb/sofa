@@ -923,27 +923,30 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 			qcMP = cty.NullVal(cty.EmptyObject)
 		}
 		qcVal = cty.ObjectVal(map[string]cty.Value{
-			"criteria":                   criteria,
-			"harness":                    qcH,
-			"model_provider":             qcMP,
-			"model_provider_set":         cty.BoolVal(cfg.QC.ModelProviderSet),
-			"model":                      cty.StringVal(cfg.QC.Model),
-			"profile":                    cty.StringVal(cfg.QC.Profile),
-			"reasoning_effort":           cty.StringVal(cfg.QC.ReasoningEffort),
-			"permission":                 cty.StringVal(cfg.QC.Permission),
-			"max_qc_rounds":              cty.NumberIntVal(int64(cfg.QC.MaxQCRounds)),
-			"max_qc_negotiation_rounds":  cty.NumberIntVal(int64(cfg.QC.MaxQCNegotiationRounds)),
-			"max_gatekeeper_reworks":     cty.NumberIntVal(int64(cfg.QC.MaxGatekeeperReworks)),
-			"max_gatekeeper_reworks_set": cty.BoolVal(cfg.QC.MaxGatekeeperReworksSet),
-			"gatekeepers":                encodeGatekeepers(cfg.QC.Gatekeepers),
-			"tool_ids":                   stringListVal(cfg.QC.ToolIDs),
-			"tool_call_quota":            intMapVal(cfg.QC.ToolCallQuota),
-			"allowed_tools":              optionalStringListVal(cfg.QC.AllowedTools),
-			"disallowed_tools":           optionalStringListVal(cfg.QC.DisallowedTools),
-			"skill_directories":          stringListVal(cfg.QC.SkillDirectories),
-			"skills":                     stringListVal(cfg.QC.Skills),
-			"disabled_skills":            stringListVal(cfg.QC.DisabledSkills),
-			"retry":                      encodeRetryOverride(cfg.QC.Retry),
+			"criteria":                      criteria,
+			"harness":                       qcH,
+			"model_provider":                qcMP,
+			"model_provider_set":            cty.BoolVal(cfg.QC.ModelProviderSet),
+			"model":                         cty.StringVal(cfg.QC.Model),
+			"profile":                       cty.StringVal(cfg.QC.Profile),
+			"reasoning_effort":              cty.StringVal(cfg.QC.ReasoningEffort),
+			"permission":                    cty.StringVal(cfg.QC.Permission),
+			"max_qc_rounds":                 cty.NumberIntVal(int64(cfg.QC.MaxQCRounds)),
+			"max_qc_negotiation_rounds":     cty.NumberIntVal(int64(cfg.QC.MaxQCNegotiationRounds)),
+			"max_gatekeeper_reworks":        cty.NumberIntVal(int64(cfg.QC.MaxGatekeeperReworks)),
+			"max_gatekeeper_reworks_set":    cty.BoolVal(cfg.QC.MaxGatekeeperReworksSet),
+			"max_qc_negotiation_rounds_set": cty.BoolVal(cfg.QC.MaxQCNegotiationRoundsSet),
+			"arbitrator":                    encodeQCArbitratorRef(cfg.QC),
+			"arbitrator_config":             encodeQCArbitratorConfig(cfg.QC),
+			"gatekeepers":                   encodeGatekeepers(cfg.QC.Gatekeepers),
+			"tool_ids":                      stringListVal(cfg.QC.ToolIDs),
+			"tool_call_quota":               intMapVal(cfg.QC.ToolCallQuota),
+			"allowed_tools":                 optionalStringListVal(cfg.QC.AllowedTools),
+			"disallowed_tools":              optionalStringListVal(cfg.QC.DisallowedTools),
+			"skill_directories":             stringListVal(cfg.QC.SkillDirectories),
+			"skills":                        stringListVal(cfg.QC.Skills),
+			"disabled_skills":               stringListVal(cfg.QC.DisabledSkills),
+			"retry":                         encodeRetryOverride(cfg.QC.Retry),
 		})
 	}
 
@@ -1439,4 +1442,25 @@ func savedExpressionSource(attribute *golden.HclAttribute) string {
 		}
 	}
 	return source
+}
+
+// encodeQCArbitratorRef exports the `arbitrator.<type>.<name>` reference object, keeping the
+// three-segment address available to diverge and to plan_refs credential extraction.
+func encodeQCArbitratorRef(qc *workerspec.QCConfig) cty.Value {
+	if qc == nil || qc.ArbitratorAddr == "" {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	return cty.ObjectVal(map[string]cty.Value{
+		"address": cty.StringVal(qc.ArbitratorAddr),
+		"kind":    cty.StringVal(arbitratorspec.Kind),
+	})
+}
+
+// encodeQCArbitratorConfig exports the inline arbitrator snapshot so distributed workers and
+// applyeval never need the control-plane registry to validate the duo-review invariants.
+func encodeQCArbitratorConfig(qc *workerspec.QCConfig) cty.Value {
+	if qc == nil || qc.ArbitratorConfig == nil {
+		return cty.NullVal(cty.EmptyObject)
+	}
+	return encodeArbitratorConfig(*qc.ArbitratorConfig, cty.NullVal(cty.EmptyObject))
 }

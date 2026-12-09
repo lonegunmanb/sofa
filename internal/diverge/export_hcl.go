@@ -49,6 +49,7 @@ var exportAttributeOrder = []string{
 
 var qcExportAttributeOrder = []string{
 	"criteria",
+	"arbitrator",
 	"harness",
 	"model_provider",
 	"model",
@@ -537,6 +538,12 @@ func writeShardQC(body *strings.Builder, cfg *workerspec.Config, presence *itemP
 			}
 			expression = string(hclwrite.TokensForValue(mustUnmarkDeep(qc.Criteria)).Bytes())
 			ok = true
+		case "arbitrator":
+			if strings.TrimSpace(qc.ArbitratorAddr) == "" {
+				continue
+			}
+			expression = qc.ArbitratorAddr
+			ok = true
 		case "harness":
 			expression, ok = ctyExpression(qc.Harness)
 		case "model_provider":
@@ -552,6 +559,11 @@ func writeShardQC(body *strings.Builder, cfg *workerspec.Config, presence *itemP
 		case "max_qc_rounds":
 			expression, ok = fmt.Sprintf("%d", qc.MaxQCRounds), true
 		case "max_qc_negotiation_rounds":
+			if qc.ArbitratorAddr != "" && qc.MaxQCNegotiationRounds == 0 {
+				// Zero is the arbitrator-forced value; omit it to keep the export byte-identical
+				// to the original `max_qc_negotiation_rounds`-free source.
+				continue
+			}
 			expression, ok = fmt.Sprintf("%d", qc.MaxQCNegotiationRounds), true
 		case "max_gatekeeper_reworks":
 			expression, ok = fmt.Sprintf("%d", qc.MaxGatekeeperReworks), true
