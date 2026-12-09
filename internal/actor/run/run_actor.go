@@ -5414,7 +5414,8 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 	st.ManualPaused = false
 	st.Status = RunStatusRunning
 	st.ErrorMessage = ""
-	for _, rec := range st.Nodes {
+	var waitingWorkers []string
+	for canon, rec := range st.Nodes {
 		for i := range rec.AfterSteps {
 			if rec.AfterSteps[i].Status == node.StatusRunning || rec.AfterSteps[i].Status == node.StatusQueuedSlot {
 				rec.AfterSteps[i].Status = node.StatusPending
@@ -5423,16 +5424,72 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 		if rec.Status == node.StatusPaused || rec.Status == node.StatusFailed {
 			rec.Status = node.StatusPending
 			rec.ErrorMessage = ""
+		} else if rec.Kind == "worker" && rec.Status == node.StatusWaitingHuman {
+			waitingWorkers = append(waitingWorkers, canon)
 		}
 		if (rec.Kind == "dynamic_worker" || rec.Kind == "serialized_worker") && rec.DynamicExpanded && rec.Status != node.StatusSucceeded {
 			updateDynamicAggregateStatus(&st, rec)
 		}
 	}
+	sort.Strings(waitingWorkers)
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
 	a.mu.Unlock()
+
+	// A WAITING_HUMAN worker whose decision cards were already answered while the run was paused
+	// (or stranded by a stale ManualPaused flag) has no pending human input left: transition it
+	// back to PENDING so Reconcile calls StartOrResume and clears ManualPaused without dropping
+	// checkpoints.
+	if a.opts.NodeController != nil && len(waitingWorkers) > 0 {
+		var answeredWaiting []string
+		for _, canon := range waitingWorkers {
+			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
+			ns, gErr := a.opts.NodeController.GetNodeState(stepCtx, st.RunID, canon)
+			cancelStep()
+			if gErr != nil || ns == nil {
+				continue
+			}
+			hasPending := false
+			for i := range ns.DecisionCards {
+				if ns.DecisionCards[i].Status == node.DecisionStatusPending {
+					hasPending = true
+					break
+				}
+			}
+			if !hasPending {
+				answeredWaiting = append(answeredWaiting, canon)
+			}
+		}
+		if len(answeredWaiting) > 0 {
+			a.mu.Lock()
+			cur, ok, lErr := a.loadStateLocked(ctx)
+			if lErr == nil && ok && !cur.ManualPaused {
+				mutated := false
+				for _, canon := range answeredWaiting {
+					rec := cur.Nodes[canon]
+					if rec == nil || rec.Status != node.StatusWaitingHuman {
+						continue
+					}
+					rec.Status = node.StatusPending
+					rec.ErrorMessage = ""
+					mutated = true
+					if rec.ParentDynamicAddr != "" {
+						if parent := cur.Nodes[rec.ParentDynamicAddr]; parent != nil && parent.DynamicExpanded && parent.Status != node.StatusSucceeded {
+							updateDynamicAggregateStatus(&cur, parent)
+						}
+					}
+				}
+				if mutated {
+					if sErr := a.saveStateLocked(ctx, cur); sErr == nil {
+						st = cur
+					}
+				}
+			}
+			a.mu.Unlock()
+		}
+	}
 
 	a.syncOperatorAndEvents(ctx, st)
 	if a.opts.ReminderScheduler != nil && a.ID() != "" {

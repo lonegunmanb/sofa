@@ -4813,3 +4813,50 @@ func TestNodeActor_AckRetryReminderSurvivesStateLoadFailure(t *testing.T) {
 	assert.Contains(t, rig.reminders.unregisteredNames(), node.DefaultEventAckReminderName,
 		"a confirmed-empty outbox must unregister the reminder")
 }
+
+func TestNodeActor_SubmitDecisionAutoResumesWhenRunResumedDespiteStaleManualPaused(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-stale-manual-paused"
+	nodeAddr := "worker.stale-pause"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	startResp, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+
+	// Planned pause sets ManualPaused=true while the worker is still running.
+	_, err = rig.actor.PauseNode(ctx, &node.PauseNodeReq{Mode: "planned", Reason: "planned pause"})
+	require.NoError(t, err)
+
+	// Before the pause drains, the worker parks in WAITING_HUMAN via sofa_pause_for_human.
+	outResp, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID:     runID,
+		NodeAddr:  nodeAddr,
+		Epoch:     1,
+		LeaseID:   startResp.LeaseID,
+		ProcessID: startResp.WorkerProcessID,
+		Outcome: runner.NodeOutcome{
+			Status:      runner.StatusWaitingHuman,
+			PauseReason: "Paused for operator",
+		},
+	})
+	require.NoError(t, err)
+	require.Equal(t, node.StatusWaitingHuman, outResp.Status)
+	require.NotNil(t, outResp.DecisionCard)
+
+	// Later the Run is resumed (RunPaused=false) and the operator answers the decision card.
+	// Stale ManualPaused on a WAITING_HUMAN node must NOT block auto-resume when RunPaused=false.
+	subResp, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID:     outResp.DecisionCard.CardID,
+		AnswerText: "Continue work",
+		RunPaused:  false,
+	})
+	require.NoError(t, err)
+	assert.True(t, subResp.Accepted)
+	assert.True(t, subResp.AutoResumed, "answering a WAITING_HUMAN card on an unpaused run must auto-resume")
+	assert.Equal(t, uint64(2), subResp.Epoch)
+	assert.Equal(t, node.StatusRunning, subResp.Status)
+
+	st, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.False(t, st.ManualPaused, "auto-resume must clear stale ManualPaused")
+}

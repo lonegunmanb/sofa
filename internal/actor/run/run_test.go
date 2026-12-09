@@ -7152,6 +7152,85 @@ func TestRunActor_StartRunRejectsNodeOverrideForUnknownNode(t *testing.T) {
 	assert.Contains(t, err.Error(), "worker.nope")
 }
 
+// TestRunActor_ResumeRunDispatchesAnsweredWaitingHumanWorker proves that when a WAITING_HUMAN
+// worker's decision card was already answered while paused, ResumeRun transitions it back to
+// RUNNING via StartOrResume, while leaving a worker with a still-PENDING card in WAITING_HUMAN.
+func TestRunActor_ResumeRunDispatchesAnsweredWaitingHumanWorker(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-resume-answered-waiting")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "repo" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+sandbox "dev" {
+  runtime = "podman"
+  image   = "golang:1.25"
+}
+harness "copilot" {}
+worker "answered" {
+  upstream      = source.repo
+  model         = "gpt-5"
+  system_prompt = "answered"
+}
+worker "still_pending" {
+  upstream      = source.repo
+  model         = "gpt-5"
+  system_prompt = "still pending"
+}
+`,
+	})
+
+	startResp, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted)
+
+	// Both workers park in WAITING_HUMAN.
+	for _, addr := range []string{"worker.answered", "worker.still_pending"} {
+		_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+			RunID:    h.runID,
+			NodeAddr: addr,
+			Epoch:    1,
+			Status:   node.StatusWaitingHuman,
+		})
+		require.NoError(t, err)
+	}
+
+	// Pause the run.
+	pauseResp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Mode: "immediate", Reason: "reboot"})
+	require.NoError(t, err)
+	require.Equal(t, run.RunStatusPaused, pauseResp.Status)
+
+	// Simulate operator answering worker.answered's decision card while paused (no auto-resume),
+	// while worker.still_pending still has a PENDING card.
+	h.nodeCtrl.mu.Lock()
+	h.nodeCtrl.getOrInit(h.runID, "worker.answered").status = node.StatusWaitingHuman
+	h.nodeCtrl.getOrInit(h.runID, "worker.answered").cards = []node.DecisionCard{
+		{CardID: "card-1", Status: node.DecisionStatusAnswered},
+	}
+	h.nodeCtrl.getOrInit(h.runID, "worker.still_pending").status = node.StatusWaitingHuman
+	h.nodeCtrl.getOrInit(h.runID, "worker.still_pending").cards = []node.DecisionCard{
+		{CardID: "card-2", Status: node.DecisionStatusPending},
+	}
+	h.nodeCtrl.mu.Unlock()
+
+	// ResumeRun must dispatch worker.answered (all cards answered) and keep worker.still_pending parked.
+	resumeResp, err := h.runClient.ResumeRun(h.ctx, &run.ResumeRunReq{})
+	require.NoError(t, err)
+	require.True(t, resumeResp.Resumed)
+
+	assert.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.answered").status,
+		"WAITING_HUMAN worker with all decision cards answered must be resumed")
+	assert.Equal(t, node.StatusWaitingHuman, h.nodeCtrl.snapshot(h.runID, "worker.still_pending").status,
+		"WAITING_HUMAN worker with a pending decision card must stay WAITING_HUMAN")
+}
+
 // ctyAddress reads the `address` attribute of a plan resource reference value.
 func ctyAddress(t *testing.T, value cty.Value) string {
 	t.Helper()

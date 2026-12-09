@@ -760,6 +760,7 @@ func (a *NodeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDea
 	state.CurrentEpoch++
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearLeaseLocked(&state)
+	state.ManualPaused = false
 	state.Status = StatusQueuedSlot
 	state.LastError = "worker dead: " + strings.TrimSpace(notice.Reason)
 	newEpoch := state.CurrentEpoch
@@ -1664,7 +1665,7 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 		return nil, fmt.Errorf("%w: unsupported card kind %q", ErrInvalidDecision, card.Kind)
 	}
 
-	isManuallyPaused := state.ManualPaused || state.Status == StatusPaused || req.RunPaused
+	isManuallyPaused := req.RunPaused || state.Status == StatusPaused || (state.ManualPaused && state.Status != StatusWaitingHuman)
 	answeredCard := cloneDecisionCard(card)
 
 	if isManuallyPaused {
@@ -1696,6 +1697,7 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 	state.CurrentEpoch++
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearLeaseLocked(&state)
+	state.ManualPaused = false
 	state.Status = StatusQueuedSlot
 	newEpoch := state.CurrentEpoch
 	notify := NodeEventNotification{
