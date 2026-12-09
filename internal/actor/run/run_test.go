@@ -7333,6 +7333,77 @@ merge "top" {
 		"upstream merge source must supply positive MergeEpoch as SourceEpoch, not zero CurrentEpoch")
 }
 
+// TestRunActor_SerializedWorkerMergeSourceUsesPositiveSourceEpoch proves that when a merge node
+// lists an upstream serialized_worker in its sources, RunActor supplies a positive SourceEpoch
+// (>= 1) rather than the coordinator's zero CurrentEpoch.
+func TestRunActor_SerializedWorkerMergeSourceUsesPositiveSourceEpoch(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-serialized-merge-source")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "repo" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+sandbox "dev" {
+  runtime = "podman"
+  image   = "golang:1.25"
+}
+harness "copilot" {}
+
+serialized_worker "chain" {
+  upstream = source.repo
+  workers = [
+    {
+      name          = "s1"
+      model         = "gpt-5"
+      system_prompt = "s1"
+      prompt        = "step 1"
+    }
+  ]
+}
+
+merge "top" {
+  upstream = source.repo
+  sources  = [serialized_worker.chain]
+  strategy = "rebase"
+}
+`,
+	})
+
+	startResp, err := h.runActor.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		Namespace:   "default",
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted)
+
+	// Complete the single slice serialized_worker.chain[s1] -> parent serialized_worker.chain becomes SUCCEEDED
+	// and RunActor must enqueue serialized_worker.chain into merge.top with SourceEpoch >= 1.
+	sliceAddr := "serialized_worker.chain[s1]"
+	h.completeNode(t, sliceAddr, git.WorkBranchName(h.runID, sliceAddr), shaW1, nil)
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "test"})
+	require.NoError(t, err)
+
+	h.mergeCtrl.mu.Lock()
+	var topReq *merge.EnqueueCandidateReq
+	for i := range h.mergeCtrl.enqueued {
+		req := h.mergeCtrl.enqueued[i]
+		if req.MergeNodeAddr == "merge.top" && req.SourceNodeAddr == "serialized_worker.chain" {
+			cp := req
+			topReq = &cp
+		}
+	}
+	h.mergeCtrl.mu.Unlock()
+
+	require.NotNil(t, topReq, "merge.top must enqueue upstream serialized_worker.chain")
+	assert.GreaterOrEqual(t, topReq.SourceEpoch, uint64(1),
+		"upstream serialized_worker source must supply positive SourceEpoch (>= 1), not zero CurrentEpoch")
+}
+
 // ctyAddress reads the `address` attribute of a plan resource reference value.
 func ctyAddress(t *testing.T, value cty.Value) string {
 	t.Helper()

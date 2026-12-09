@@ -3756,6 +3756,9 @@ func advanceSerializedMergeReworkLocked(
 	}
 	track.State = transition.NextState
 	setMergeCandidateState(mergeRec, source, track)
+	if srcRec.CurrentEpoch < targetEpoch {
+		srcRec.CurrentEpoch = targetEpoch
+	}
 	resetWorkerRecordForCascade(inst, true)
 	inst.WorkBranch = ""
 	updateDynamicAggregateStatus(st, srcRec)
@@ -7244,7 +7247,7 @@ func collectMergeCandidateSources(
 			// Its instances are never enumerated as separate merge sources.
 			out = append(out, mergeCandidateSource{
 				canonAddr:  rec.CanonicalAddress,
-				epoch:      rec.CurrentEpoch,
+				epoch:      mergeCandidateEpoch(rec),
 				workBranch: rec.WorkBranch,
 			})
 		}
@@ -7253,8 +7256,8 @@ func collectMergeCandidateSources(
 }
 
 // mergeCandidateEpoch returns the authoritative positive epoch of a merge source node.
-// Merge nodes advance MergeEpoch rather than CurrentEpoch, so a merge-of-merges source
-// must report MergeEpoch (defaulting to 1) instead of its zero CurrentEpoch.
+// Merge nodes advance MergeEpoch rather than CurrentEpoch, and serialized_worker coordinators
+// keep CurrentEpoch == 0 until reworked, so both must report a positive epoch (>= 1).
 func mergeCandidateEpoch(rec *nodeStateRecord) uint64 {
 	if rec == nil {
 		return 0
@@ -7262,6 +7265,12 @@ func mergeCandidateEpoch(rec *nodeStateRecord) uint64 {
 	if rec.Kind == "merge" {
 		if rec.MergeEpoch > 0 {
 			return rec.MergeEpoch
+		}
+		return 1
+	}
+	if rec.Kind == "serialized_worker" {
+		if rec.CurrentEpoch > 0 {
+			return rec.CurrentEpoch
 		}
 		return 1
 	}

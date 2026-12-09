@@ -483,7 +483,9 @@ serialized_worker "impl" {
 	// A merge rework has no NodeActor to talk to: the coordinator stays untouched and only the
 	// publishing slice is reset locally.
 	lastStartsBefore := h.nodeCtrl.snapshot(h.runID, serializedAddr("slice-1")).startCalls
-	deliverMergeOutcomeNotice(t, h, serializedParent, 0, runner.MergeStatusReworkSource,
+	assert.GreaterOrEqual(t, snap.SourceEpoch, uint64(1),
+		"serialized_worker merge source must enqueue with positive SourceEpoch")
+	deliverMergeOutcomeNotice(t, h, serializedParent, snap.SourceEpoch, runner.MergeStatusReworkSource,
 		"refs/heads/rework-result", "refs/heads/rework-notice", shaMerge, "", "conflict")
 	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, serializedParent).advanceCalls,
 		"a serialized merge source must never receive a NodeActor rework RPC")
