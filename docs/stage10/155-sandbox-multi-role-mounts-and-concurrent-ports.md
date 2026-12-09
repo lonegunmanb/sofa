@@ -17,7 +17,7 @@
      - 扩展 `internal/harness/runtime/exec_runner.go` 的 `ExecRunnerSpec` 增加 `ContainerPluginPort int`（零值默认回退 `19500`），使 `buildContainerHandshakeEnv` 按该端口注入 `PLUGIN_MIN_PORT`/`PLUGIN_MAX_PORT`，并同步更新 `PluginToHost` / `HostToPlugin` 按 `ContainerPluginPort` 执行双向地址重写；
      - 扩展 `internal/worker/runner/types.go` 的 `NodeContainerTarget.Role(phase)` 正确识别 `"expert1"` 与 `"expert2"`（不再全部落入 `"work"`），并使 `ContainerSessionLauncher.Launch` 按角色路由至 `/.sofa/harness/{expert1,expert2}` 及对应 `ContainerPluginPort`/`HostPluginPort`；
   5. 在 `internal/worker/runner/node_container.go` 扩展 `nodeContainerStartParams` 与 `NodeContainerTarget`，准备专家 Harness 目录并在非 Linux 宿主机自动附带 `ExtraPluginPorts: [19501, 19502]`；
-  6. 在 `internal/sandbox/runtime/spec.go`（及 `podman.go`/`host.go`）为 Gatekeeper 执行补充通过态输出摘要采集（例如 `GatekeeperRunResult{Name, ExitCode, OutputTail}`，每项尾部限 `8 KiB`），供分片 `156` 向专家与无记忆新 QC 提供“最近一次 Gatekeeper 真实输出”。
+  6. 在 `internal/sandbox/runtime/spec.go`（及 `podman.go`/`host.go`）为 Gatekeeper 执行补充通过态输出摘要采集：**严禁修改 `Engine.RunGatekeepers` 接口方法签名**（避免破坏全仓 12 处实现与调用点），改为在入参结构体 `GatekeeperRunSpec` 新增可选输出切片指针 **`Results *[]GatekeeperRunResult`**（`GatekeeperRunResult{Name, ExitCode, OutputTail}`，当 `spec.Results != nil` 时由 `PodmanEngine` 与 `HostEngine` 在每个 Gatekeeper 通过后追加尾部 `<= 8 KiB` 输出摘要，`DispatchEngine` 零改动自动透传）。
 - **严禁触碰的禁区**：
   - **严禁**在本分片修改 `WorkerRunner.Run` 的 QC 主循环逻辑（留在分片 `156`）；
   - **严禁**修改 `internal/actor/*`、`internal/session/*`、`web/*`；
@@ -29,7 +29,7 @@
 
 | 操作 | 相对路径 | 修改范围 |
 | :---: | :--- | :--- |
-| Modify | `internal/sandbox/runtime/spec.go` | 新增 `NodeExpert1Role`、`NodeExpert2Role`、`NodeExpert1ToolIPCDir`、`NodeExpert2ToolIPCDir`、`ContainerExpert1PluginPort = 19501`、`ContainerExpert2PluginPort = 19502`、`GatekeeperRunResult`；扩展 `NodeContainerSpec`（`Expert1*`/`Expert2*` 目录与 `ExtraPluginPorts []int`）、`NodeContainerHandle`（`ExtraHostPluginPorts map[int]int`）与 `BuildNodeContainerMounts` |
+| Modify | `internal/sandbox/runtime/spec.go` | 新增 `NodeExpert1Role`、`NodeExpert2Role`、`NodeExpert1ToolIPCDir`、`NodeExpert2ToolIPCDir`、`ContainerExpert1PluginPort = 19501`、`ContainerExpert2PluginPort = 19502`、`GatekeeperRunResult`；**保持 `Engine.RunGatekeepers` 签名不变**，在 `GatekeeperRunSpec` 新增 `Results *[]GatekeeperRunResult`；扩展 `NodeContainerSpec`（`Expert1*`/`Expert2*` 目录与 `ExtraPluginPorts []int`）、`NodeContainerHandle`（`ExtraHostPluginPorts map[int]int`）与 `BuildNodeContainerMounts` |
 | Modify | `internal/sandbox/runtime/podman.go`、`sidecar.go`、`host.go` | `podman.go` 与 `sidecar.go` 为 `ExtraPluginPorts` 追加 `-p 127.0.0.1::<p>` 并经 `e.Port` + `parseHostPort` 回填 `ExtraHostPluginPorts`；`podman.go` 与 `host.go` 在 Gatekeeper 通过时同步采集每项尾部 `<= 8 KiB` 输出摘要 |
 | Modify | `internal/harness/runtime/exec_runner.go`、`exec_runner_test.go` | `ExecRunnerSpec` 新增 `ContainerPluginPort int`（默认 `19500`）；`buildContainerHandshakeEnv` 注入对应 `PLUGIN_MIN_PORT`/`PLUGIN_MAX_PORT`；`PluginToHost` / `HostToPlugin` 按 `ContainerPluginPort` 转换 |
 | Modify | `internal/worker/runner/types.go`、`node_container.go` | `NodeContainerTarget` 新增 `ExtraHostPluginPorts`、`PluginPortForRole`；`NodeContainerTarget.Role(phase)` 识别 `"expert1"`/`"expert2"`；`ContainerSessionLauncher.Launch` 透传角色与 `ContainerPluginPort`/`HostPluginPort`；`startNodeContainerForEpoch` 准备专家 Harness 并下发 `ExtraPluginPorts` |

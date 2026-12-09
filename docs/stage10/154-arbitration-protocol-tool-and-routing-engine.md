@@ -14,7 +14,7 @@
      - **`FormatArbitratorExpertPrompt(...)`**：喂入 Spec（`prompt` + `criteria`）、最近一次 Gatekeeper 通过态真实输出摘要、原 QC 拒稿账本（不含另一位专家信息，确保独立诊断）与调用 `sofa_arbitrator_submit_opinion` 的硬指令；
      - **`FormatArbitrationReworkPrompt(...)`**：用于场景 1 或人类选择方案进入 `e3` 时构造 Work 提示词——**物理剥离全部 `QCIssue.RepairHint`**，只保留未达标条款清单（`ID`、`Criterion`、`Message`、`Path`、`Evidence`），并注入专家修复方案或人类澄清说明；
      - **`FormatFreshQCArbitrationNotice(...)`**：用于 `e3` 无记忆新 QC 验收——仅喂入 Spec + 最新 Gatekeeper 通过态摘要 + `BaseSHA..HEAD` 最终 Git Diff（带截断上限），并在存在人类拍板方案（`adopt_expert1` / `adopt_expert2` / `clarify_and_rework`）时**明确写入「人类已拍板按以下方案执行，请严格按人类方案验收」**。
-  4. 在 `internal/session/qc_ledger.go` 新增 **`SupersedeAllOpenIssues(reason string, round int) int`**，将账本中所有 `open` 状态 Issue 标记为已解决/已由仲裁替代（记录 `ResolutionEvidence = reason`），彻底消除 `e3` 无记忆新 QC 调用 `sofa_qc_submit_verdict(decision="pass")` 时因旧 Blocker 未关闭导致的死锁；
+  4. 在 `internal/session/qc_ledger.go` 新增 **`SupersedeAllOpenIssues(reason string, round int) int`**（将所有 `open` 状态 Issue 标记为已由仲裁替代并记录 `ResolutionEvidence = reason`，解除 `e3` 无记忆新 QC `pass` 死锁），并在跨 Epoch 持久化结构体 `qcLedgerSnapshot` 上新增 **`ArbitrationExecuted bool`** 与 **`PendingFreshQC bool`**（附带 `MarkArbitrationExecuted(pendingFreshQC bool)` / `ArbitrationExecuted() bool` / `PendingFreshQC() bool` 方法，`SupersedeAllOpenIssues` 执行后自动清零 `PendingFreshQC`），保证场景 1（`proceed_e3`）跨 Epoch 崩溃或普通暂停恢复后绝不二次触发双专家且不丢失无记忆新 QC 标记；
   5. 在 `internal/session/runner.go` 新增 `RunArbitratorPhase(...)`（与 `RunQCPhase` 对齐——不套用仅用于 Gate 1 冻结的 `isReadOnlyBuiltInTool`，而是靠只读系统提示词契约 + 工作区隔离克隆/篡改报错保障只读，允许专家调用只读检查命令与注册工具，并强制要求在 `max_protocol_attempts` 内调用 `sofa_arbitrator_submit_opinion` 提交合法结论）。
 - **严禁触碰的禁区**：
   - **严禁**修改 `QCIssue` 的 JSON 字段名或破坏现有 `sofa_qc_report_issue` / `sofa_qc_submit_verdict` 行为；
@@ -28,7 +28,7 @@
 | :---: | :--- | :--- |
 | Create | `internal/session/arbitration.go` | `ArbitratorEvidence`、`ArbitratorOpinion`、`ArbitrationAction`、`DuoReviewInput`、`DuoReviewOutcome`、`ValidateArbitratorOpinion`、`EvaluateDuoReview`、`ArbitratorOpinionToolName = "sofa_arbitrator_submit_opinion"` |
 | Create | `internal/session/arbitration_prompts.go` | `FormatArbitratorExpertPrompt`、`FormatArbitrationReworkPrompt`（物理剥离 `RepairHint`）、`FormatFreshQCArbitrationNotice`（无记忆新 QC + 人类拍板告知） |
-| Modify | `internal/session/qc_ledger.go` | 新增 `SupersedeAllOpenIssues(reason string, round int) int`，将所有未决 Issue 归档为已替代，解除无记忆新 QC 的 `pass` 裁决阻塞 |
+| Modify | `internal/session/qc_ledger.go` | 新增 `SupersedeAllOpenIssues(reason string, round int) int`，并在 `qcLedgerSnapshot` 持久化 `ArbitrationExecuted bool` 与 `PendingFreshQC bool`（附读写方法），保障场景 1 跨 Epoch 单次仲裁锁与无记忆新 QC 状态不丢失 |
 | Modify | `internal/session/protocol_tools.go` | 注册 `sofa_arbitrator_submit_opinion` 工具定义与参数 schema |
 | Modify | `internal/session/runner.go` | 新增 `RunArbitratorPhase`（与 `RunQCPhase` 对齐的只读协议会话 + 要求提交合法 `ArbitratorOpinion` + 协议重试上限保护） |
 | Create | `internal/session/arbitration_test.go` | 100% 分支覆盖的表驱动 Tier 1 单测（输入校验、路由表全部 6 条路径、`SupersedeAllOpenIssues` 后 `SubmitVerdict("pass")` 成功、剥离 `RepairHint` 断言、`FormatFreshQCArbitrationNotice` 断言、`RunArbitratorPhase` 协议重试测试） |

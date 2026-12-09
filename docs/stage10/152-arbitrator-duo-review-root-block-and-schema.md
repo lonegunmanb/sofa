@@ -15,7 +15,7 @@
      - `harness` 与 `model_provider` 遵循 `sofa` Root 单例正交 0 / 1 / >=2 推导规则（必须在 `internal/planner/defaults.go` 的 `applyModuleDefaults` 中为省略的 `expert1`/`expert2` AST 注入单例引用以建立 Golden DAG 拓扑依赖边，避免求值顺序竞态）；
      - 校验 `expert1` / `expert2` 的 `tool_ids` 均已通过 `LookupRegisteredTool` 注册，且 `allowed_tools`（非空时不含 `sofa_arbitrator_submit_opinion`）或 `disallowed_tools`（包含 `sofa_arbitrator_submit_opinion`）不会自锁终止协议工具；
   3. 在 `internal/planner/config.go` 的 `RegisterBlocks()` 注册 `&arbitratorspec.ArbitratorBlock{}`，在 `internal/plan/model.go` 的 `validNodeKinds` 注册 `"arbitrator"`，在 `internal/planner/export.go` 导出 `kind == "arbitrator"` 节点，并在 `internal/plan/skills.go` 接入 `arbitrator` 节点的 `skill_directories` 分类重写与外部 skill 打包；
-  4. 在 `internal/actor/run/run_actor.go` 的非执行态声明式资源白名单（`isLocalDepSucceeded`、`exprBlockAddr`、`seedPlanNodesRecursive`）及 `run_test.go`（`nonExecKinds`）中将 `"arbitrator"` 与 `"action"`/`"trap"` 并列登记，确保引用 `arbitrator.duo_review.<name>` 的 Worker 不会被 DAG 依赖永久卡在 `PENDING`。
+  4. 在 `internal/actor/run/run_actor.go` 的非执行态声明式资源白名单（`seedPlanNodesRecursive`、`reconcilePlanNodesLocked` 第 3048 行 `case "action", "trap":`、`exprBlockAddr`、`isLocalDepSucceeded` 共 4 处）及 `run_test.go`（`nonExecKinds`）中将 `"arbitrator"` 与 `"action"`/`"trap"` 并列登记，确保引用 `arbitrator.duo_review.<name>` 的 Worker 不会被 DAG 依赖永久卡在 `PENDING`。
 - **严禁触碰的禁区**：
   - **严禁**修改 `internal/worker/spec/qc.go`（`qc.arbitrator` 绑定在分片 `153` 完成）；
   - **严禁**修改 `RunActor` 除声明式资源白名单外的任何编排/调度状态机逻辑；严禁修改 `MergeActor`、`ProcessRegistryActor`、`NodeActor`、`MCPEventJournalActor`、`internal/session/*`、`internal/sandbox/*`、`internal/worker/runner/*`、`web/*`；
@@ -33,10 +33,10 @@
 | Create | `internal/arbitrator/spec/schema_test.go` | 完整表驱动单测（合法解码、默认值、缺 `expert1`/`expert2`、重复块、禁 `sandbox`、未注册类型、非法 `trigger_after_round`、单例 `harness`/`model_provider` 推导） |
 | Modify | `internal/planner/config.go` | `RegisterBlocks()` 新增 `golden.RegisterBlock(&arbitratorspec.ArbitratorBlock{})`，暴露 `LookupRegisteredTool` 等校验接口 |
 | Modify | `internal/planner/defaults.go` | `applyModuleDefaults` 为 `arbitrator` 块内 `expert1`/`expert2` 省略的 `harness`/`model_provider` 注入 AST 单例引用以建立 Golden DAG 依赖边 |
-| Modify | `internal/plan/model.go` | `validNodeKinds` 新增 `"arbitrator"`（同步检查 `internal/plan/display.go` 展示分类） |
+| Modify | `internal/plan/model.go`、`internal/plan/display.go` | `validNodeKinds` 新增 `"arbitrator"`，`display.go` 同步纳入非执行态资源展示分类 |
 | Modify | `internal/plan/skills.go` | `NormalizeSkillDirectories` / `normalizePlan` 覆盖 `kind == "arbitrator"` 节点的 `expert1`/`expert2` `skill_directories` 分类重写与外部目录打包 |
 | Modify | `internal/planner/export.go` | 将规划好的 `arbitrator` 块导出为 `.sofaplan` 节点（`kind = "arbitrator"`，完整配置键） |
-| Modify | `internal/actor/run/run_actor.go`、`run_test.go` | 仅白名单登记：`isLocalDepSucceeded`、`exprBlockAddr`、`seedPlanNodesRecursive` 与 `nonExecKinds` 纳入 `"arbitrator"`（与 `"action"`/`"trap"` 完全同级） |
+| Modify | `internal/actor/run/run_actor.go`、`run_test.go` | 仅白名单登记：`seedPlanNodesRecursive`、`reconcilePlanNodesLocked`（`case "action", "trap":`）、`exprBlockAddr`、`isLocalDepSucceeded`（共 4 处）与 `nonExecKinds` 纳入 `"arbitrator"`（与 `"action"`/`"trap"` 完全同级） |
 | Create | `internal/planner/arbitrator_test.go` | 端到端 Plan + `.sofaplan` 导出/反序列化往返测试（含 `for_each`、`depends_on`、`precondition`、`defaults.go` 单例边、`plan/skills.go` 外部技能打包、工具注册与白名单防自锁校验） |
 
 ---

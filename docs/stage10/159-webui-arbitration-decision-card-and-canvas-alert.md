@@ -17,8 +17,9 @@
        - 「直接放行 `e2` 通关」→ 提交 `{ selected_option: 'approve_e2' }`；
        - 非 `is_override_confirm` 时显示「采纳 `expert1` 方案跑 `e3`」（`adopt_expert1`）与「采纳 `expert2` 方案跑 `e3`」（`adopt_expert2`）；
        - 「补充人工澄清说明后重跑」（`clarify_and_rework`）：点击后展开必填文本域，空白时禁用提交按钮并提示输入澄清说明，提交 `{ selected_option: 'clarify_and_rework', answer_text: '...' }`；
-  3. 在 `web/src/components/DagCanvas.vue` 的 `dimClassOf` 中，对 `normalizedQuery.value` 非空（搜索态）分支同样检查 `isHot(item)`：使 `WAITING_HUMAN`（含 `arbitration` 决策）节点在常规、Spotlight 与**搜索框非空**状态下均保持 **100% 亮度常亮提醒（`'is-hot-live'`）**，绝不被搜索淡化隐藏；
-  4. 补全 Vitest + Vue Test Utils 单元测试（`DecisionCardItem.spec.ts`）。
+  3. 在 `web/src/components/DagCanvas.vue` 的 `dimClassOf` 中，对 `normalizedQuery.value` 非空（搜索态）分支**仅豁免 `statusOf(item) === 'WAITING_HUMAN'`**（返回 `'is-hot-live'`，**严禁**直接调用包含 `RUNNING`/`FAILED` 的 `isHot(item)`，否则会击穿存量单测 `DagCanvas.spec.ts:368-371`），使 `WAITING_HUMAN`（含 `arbitration` 决策）节点在常规、Spotlight 与搜索框非空状态下均保持 **100% 亮度常亮提醒**；
+  4. 在 `web/src/components/NodeInspectorDrawer.vue`（第 359 行附近）与 `NodeInlinePanel.vue` 中，将挂起的 `card.kind === 'arbitration'` 纳入底部看板自由聊天输入框的置灰禁用条件（与 `trap_human` / `trap_pr_closed` 对齐），防止操作员误发自由消息撞上后端 409；
+  5. 补全 Vitest + Vue Test Utils 单元测试（`DecisionCardItem.spec.ts` 与 `DagCanvas.spec.ts`）。
 - **严禁触碰的禁区**：
   - **严禁**修改任何 Go 后端代码或新增 HTTP API；
   - **严禁**破坏现有 `request_decision`、`pause_for_human`、`trap_human`、`trap_pr_closed` 卡片的渲染与既有测试。
@@ -31,9 +32,9 @@
 | :---: | :--- | :--- |
 | Modify | `web/src/api/types.ts` | 新增 `ArbitratorEvidence`、`ArbitratorOpinion`、`ArbitrationDecisionContext` 类型，`DecisionCard.kind` 联合类型加入 `'arbitration'`，新增可选字段 `arbitration?: ArbitrationDecisionContext` |
 | Modify | `web/src/components/DecisionCardItem.vue` | 新增 `card.kind === 'arbitration'` 渲染分支（三方分歧摘要、双专家 `file:line` 依据与方案、禁用 `useCustomAnswer`、三选一按钮与 `clarify_and_rework` 必填 `answer_text` 校验，复用既有 `respond` emit / API 调用） |
-| Modify | `web/src/components/NodeInlinePanel.vue`、`web/src/components/NodeInspectorDrawer.vue` | 确保内联画布展开面板与侧边抽屉均原地渲染 `arbitration` 卡片且不展示自由文本替代开关 |
-| Modify | `web/src/components/DagCanvas.vue` | `dimClassOf` 在 `normalizedQuery.value` 搜索分支中同样豁免 `isHot(item)`（返回 `'is-hot-live'`），保证 `WAITING_HUMAN` 仲裁节点在搜索态下仍保持 100% 亮度常亮 |
-| Modify | `web/src/components/DecisionCardItem.spec.ts`（及 `DagCanvas` 单测） | 新增仲裁卡片全量 Vitest 单测（分裂场景 4 按钮、2:1 高危确认 2 按钮、禁用 `useCustomAnswer`、`clarify_and_rework` 空文本拦截、正确 `{ selected_option, answer_text }` 载荷提交，以及 `DagCanvas` 搜索态 `WAITING_HUMAN` 100% 常亮断言） |
+| Modify | `web/src/components/NodeInlinePanel.vue`、`web/src/components/NodeInspectorDrawer.vue` | 确保内联画布展开面板与侧边抽屉均原地渲染 `arbitration` 卡片、不展示自由文本替代开关，并将挂起的 `card.kind === 'arbitration'` 纳入底部看板聊天输入框禁用判定 |
+| Modify | `web/src/components/DagCanvas.vue` | `dimClassOf` 在 `normalizedQuery.value` 搜索分支中**仅豁免 `statusOf(item) === 'WAITING_HUMAN'`**（返回 `'is-hot-live'`，保持 `RUNNING`/`FAILED` 仍返回 `'is-dimmed-search'` 以兼容 `DagCanvas.spec.ts:368`） |
+| Modify | `web/src/components/DecisionCardItem.spec.ts`、`web/src/components/DagCanvas.spec.ts` | 新增仲裁卡片全量 Vitest 单测（分裂场景 4 按钮、2:1 高危确认 2 按钮、禁用 `useCustomAnswer`、`clarify_and_rework` 空文本拦截、正确 `{ selected_option, answer_text }` 载荷提交），以及 `DagCanvas` 搜索态 `WAITING_HUMAN`（`worker.gate`）100% 常亮且存量 `worker.live`/`worker.bad` 仍保持 `'is-dimmed-search'` 的断言 |
 
 ---
 

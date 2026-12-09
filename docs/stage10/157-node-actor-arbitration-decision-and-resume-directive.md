@@ -32,7 +32,7 @@
 | 操作 | 相对路径 | 修改范围 |
 | :---: | :--- | :--- |
 | Modify | `internal/worker/runner/types.go` | 新增 `ArbitrationDirectiveAction` 常量（`approve_e2`、`adopt_expert1`、`adopt_expert2`、`clarify_and_rework`）、`ArbitrationResumeDirective` 结构体（含 `Action`、`SelectedExpertRole`、`SelectedPlan`、`HumanFeedback`、`TriggerRound`、`ResultJSON`），并在 `NodeExecutionRequest` 新增 `ArbitrationDirective *ArbitrationResumeDirective` 与 `ArbitrationCompleted bool` |
-| Modify | `internal/worker/daemon/types.go`（或对应 `StartNodeReq` 所在文件） | `StartNodeReq` 增加 `ArbitrationDirective *runner.ArbitrationResumeDirective` 与 `ArbitrationCompleted bool` 并在派发执行时透传给 `NodeExecutionRequest` |
+| Modify | `internal/worker/daemon/daemon.go` | `StartNodeReq` 增加 `ArbitrationDirective *runner.ArbitrationResumeDirective` 与 `ArbitrationCompleted bool` 并在派发执行时透传给 `NodeExecutionRequest` |
 | Modify | `internal/actor/node/actor.go`、`types.go` | 新增 `DecisionKindArbitration = "arbitration"`、`ArbitrationDecisionContext`、`DecisionCard.Arbitration`、`NodeState.PendingArbitrationDirective`、`NodeState.ArbitrationCompleted`；更新 `buildDecisionCard`、`SubmitDecision`（复用 `req.AnswerText` + 双包装 `ErrInvalidInput`/`ErrInvalidDecision`）、拦截看板自由发言代答、正确清理时机与 `StartNodeReq` 组装 |
 | Modify | `internal/actor/node/node_integration_test.go`（或新建 `arbitration_decision_test.go`） | 覆盖 `ReportNodeOutcome` 建卡、`SubmitDecision` 全部 4 种选项正反例（`AnswerText` 校验 + HTTP 400）、看板自由发言拦截、`e3` 途中新 `WAITING_HUMAN` 清空指令但保留 `ArbitrationCompleted`、`OnWorkerDead` 保留指令与 `StartNodeReq` 透传测试 |
 
@@ -84,7 +84,7 @@ type ArbitrationResumeDirective struct {
 2. 清理时机：
    - `ReportNodeOutcome` 进入新 `StatusWaitingHuman` 或任意终态（`isTerminalStatus(state.Status)`）时清零 `PendingArbitrationDirective`（`OnWorkerDead` 崩溃重派发时保留）；
    - `ResetForRerun` / `AdvanceForRework` 时同时清零 `PendingArbitrationDirective` 与 `ArbitrationCompleted`；
-3. 挂起期间若有普通 board 消息（`EnqueueInterjection`）到达，必须被拦截并要求通过 `SubmitDecision` 解决，严禁触发 `answerPendingCardsWithMessageLocked` 自动代答。
+3. 挂起期间若有普通 board 消息到达，必须在 `EnqueueInterjection` 与 `PostBoardMessage` 两条入口均拦截并要求通过 `SubmitDecision` 解决（严禁触发 `answerPendingCardsWithMessageLocked` 自动代答），同时保持 `SubmitDecision` 的 `case DecisionKindArbitration:` 走正常 `state.CurrentEpoch++` 重派发（绝不混入 `DecisionKindTrapHuman` 的零槽位分支）。
 
 ### 3.4 Step 1（Red）→ Step 2（Green）→ Step 3（Verify & Commit）
 

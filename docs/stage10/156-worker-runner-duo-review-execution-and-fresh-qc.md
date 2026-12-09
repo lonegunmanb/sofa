@@ -18,7 +18,7 @@
   4. 调用 `session.EvaluateDuoReview` 按 3 条路径执行：
      - **场景 2（`pass_override`）**：直接 `break workQCLoop`，进入 Step 3 发布 `SUCCEEDED`；
      - **场景 2 高危确认（`confirm_override_human`）** 与 **场景 3（`escalate_split_human`）**：先写入 `e2` 暂停 checkpoint（持久化当前未提交工作树与 `QCLedger` 快照），并在 `ArbitrationDecisionPayload` 中持久化当前 `e2` 的 `ResultJSON`（防止 `approve_e2` 跨 Epoch 丢失终止工具输出），再返回 `NodeOutcome{Status: StatusWaitingHuman, ArbitrationDecision: ...}`；
-     - **场景 1（`proceed_e3`）**：调用 `session.FormatArbitrationReworkPrompt`（物理剥离原 QC `RepairHint`，保留未达标条款并并列注入双专家修复方案）作为 `reworkPrompt` 进入 `e3`，并标记 `forceFreshNextQC = duo.FreshQCAfterArbitration`；
+     - **场景 1（`proceed_e3`）**：调用 `qcLedger.MarkArbitrationExecuted(duo.FreshQCAfterArbitration)` 并立即调用 `r.persistQCLedger` 持久化快照（保证 `e3` 途中若发生崩溃或普通人工暂停，新 Epoch 恢复时从 `QCLedger` 快照还原 `arbitrationExecuted` 与 `forceFreshNextQC`，绝不二次触发双专家）；调用 `session.FormatArbitrationReworkPrompt`（物理剥离原 QC `RepairHint`，保留未达标条款并并列注入双专家修复方案）作为 `reworkPrompt` 进入 `e3`，并标记 `forceFreshNextQC = duo.FreshQCAfterArbitration`；
   5. **无记忆新 QC（`forceFreshNextQC == true`）**：`e3` 完工且 Gatekeeper 通过后，先调用 **`qcLedger.SupersedeAllOpenIssues("superseded_by_arbitration", qcRound)` 并持久化快照**（解除旧 Blocker 对 `SubmitVerdict("pass")` 的死锁阻塞），随后运行 `runQCRound` 时强制传空 `SessionID`（新会话，不复用 `lastQCSessionID`）、喂入 Spec + 最新 Gatekeeper 输出摘要 + `BaseSHA..HEAD` 最终 Git Diff（硬上限 `64 KiB`，超限截断并附提示由工具查全量），达标即放行。
 - **严禁触碰的禁区**：
   - **严禁**在本分片修改 `internal/actor/node/*` 或 `web/*`（`NodeActor` 卡片持久化与恢复指令在分片 `157` 完成，`WorkerRunner` 恢复直通发布在分片 `158` 完成）；
@@ -47,6 +47,7 @@ if qcRes.Verdict.Decision == "revise" {
     if req.Worker.QC.ArbitratorConfig != nil && req.Worker.QC.ArbitratorConfig.DuoReview != nil {
         duo := req.Worker.QC.ArbitratorConfig.DuoReview
         // 1. 仅在 qcRound == TriggerAfterRound 且未触发过仲裁时介入（绝不进入协商循环）
+        // 注：启动期从 qcLedger.ArbitrationExecuted() 初始化 arbitrationExecuted，并从 qcLedger.PendingFreshQC() 初始化 forceFreshNextQC
         if qcRound == duo.TriggerAfterRound && !arbitrationExecuted {
             arbitrationExecuted = true
             arbRes, arbErr := r.runDuoReviewArbitration(ctx, ...)
