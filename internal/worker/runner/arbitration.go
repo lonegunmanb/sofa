@@ -9,11 +9,14 @@ import (
 	"io"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"golang.org/x/sync/errgroup"
 
 	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
+	"github.com/lonegunmanb/sofa/internal/artifact"
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/git"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
@@ -613,4 +616,158 @@ func (r *WorkerRunner) captureWorkspaceDiff(ctx context.Context, workspaceDir, b
 		return "", headSHA, false, nil
 	}
 	return diff, headSHA, truncated, nil
+}
+
+// arbitrationResumePlan returns the human-approved plan text carried by the directive.
+func (d *ArbitrationResumeDirective) arbitrationResumePlan() string {
+	if d == nil {
+		return ""
+	}
+	switch d.Action {
+	case ArbitrationDirectiveClarifyAndRework:
+		return strings.TrimSpace(d.HumanFeedback)
+	default:
+		return strings.TrimSpace(d.SelectedPlan)
+	}
+}
+
+// arbitrationResumeDecision renders the authoritative human decision line for both post-arbitration
+// prompts. It never derives anything from the QC ledger: the human ruling is the only new input.
+func arbitrationResumeDecision(d *ArbitrationResumeDirective) string {
+	if d == nil {
+		return ""
+	}
+	switch d.Action {
+	case ArbitrationDirectiveAdoptExpert1:
+		return "The human operator adopted the expert1 remediation plan."
+	case ArbitrationDirectiveAdoptExpert2:
+		return "The human operator adopted the expert2 remediation plan."
+	case ArbitrationDirectiveClarifyAndRework:
+		return "The human operator provided a clarification and requested a rework."
+	default:
+		return ""
+	}
+}
+
+// arbitrationSelectedRole reports which expert the human adopted, if any.
+func arbitrationSelectedRole(d *ArbitrationResumeDirective) string {
+	if d == nil {
+		return ""
+	}
+	switch d.Action {
+	case ArbitrationDirectiveAdoptExpert1:
+		return "expert1"
+	case ArbitrationDirectiveAdoptExpert2:
+		return "expert2"
+	default:
+		return ""
+	}
+}
+
+// arbitrationFreshQCHumanNotice returns the (decision, plan) pair injected into the stateless fresh
+// QC notice so the auditor judges the work against the human-approved plan instead of its own.
+func arbitrationFreshQCHumanNotice(d *ArbitrationResumeDirective) (string, string) {
+	decision := arbitrationResumeDecision(d)
+	if decision == "" {
+		return "", ""
+	}
+	return decision, d.arbitrationResumePlan()
+}
+
+// formatArbitrationResumeWorkPrompt builds the e3 Work prompt for an arbitration resume. The unmet
+// criteria come from the persisted ledger (RepairHint included in the issue struct but physically
+// dropped by the formatter), and the adopted plan is rendered as the winning expert plan.
+func formatArbitrationResumeWorkPrompt(
+	req NodeExecutionRequest,
+	criteria map[string]string,
+	ledger *session.QCLedger,
+	directive *ArbitrationResumeDirective,
+) string {
+	if directive == nil {
+		return ""
+	}
+	var expert1, expert2 *session.ArbitratorOpinion
+	plan := directive.arbitrationResumePlan()
+	switch arbitrationSelectedRole(directive) {
+	case "expert1":
+		expert1 = &session.ArbitratorOpinion{
+			ExpertRole:      "expert1",
+			Verdict:         session.ArbitratorVerdictUpholdQC,
+			RemediationPlan: plan,
+			Summary:         "Remediation plan adopted by the human operator.",
+		}
+	case "expert2":
+		expert2 = &session.ArbitratorOpinion{
+			ExpertRole:      "expert2",
+			Verdict:         session.ArbitratorVerdictUpholdQC,
+			RemediationPlan: plan,
+			Summary:         "Remediation plan adopted by the human operator.",
+		}
+	}
+	var unmet []session.QCIssue
+	if ledger != nil {
+		unmet = ledger.OpenBlockerIssuesSnapshot()
+	}
+	decision := arbitrationResumeDecision(directive)
+	clarification := ""
+	if directive.Action == ArbitrationDirectiveClarifyAndRework {
+		clarification = plan
+	}
+	return session.FormatArbitrationReworkPrompt(session.ArbitrationReworkPromptInput{
+		SpecPrompt:         req.QCPrompt,
+		Criteria:           criteria,
+		UnmetIssues:        unmet,
+		Expert1:            expert1,
+		Expert2:            expert2,
+		HumanDecision:      decision,
+		HumanClarification: clarification,
+	})
+}
+
+// publishApprovedE2 is the approve_e2 fast path: the human approved the frozen e2 tree verbatim, so
+// the restored workspace is checkpointed, its artifacts are published and the work_branch is pushed
+// without creating a nesting workspace, staging imports, starting a container or running a session.
+func (r *WorkerRunner) publishApprovedE2(
+	ctx context.Context,
+	req NodeExecutionRequest,
+	ckptMgr *checkpoint.Manager,
+	artSvc *artifact.Service,
+	basedSource, baseSHA string,
+	restoredCheckpointSeq uint64,
+	workspaceDir, artifactsDir string,
+	artifactDecls []workerspec.Artifact,
+	resultJSON json.RawMessage,
+) (NodeOutcome, error) {
+	finalDiary := scrubDiaryInput(SecretRedactorFromContext(ctx), effectiveCheckpointDiary(nil, "verified worker completion", "publish work branch"))
+	finalRec, err := ckptMgr.SaveCheckpoint(ctx, req.Epoch, workspaceDir, artifactsDir, req.Worker.WritablePaths, finalDiary)
+	if err != nil {
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+	}
+	if finalRec.Seq <= restoredCheckpointSeq {
+		err := fmt.Errorf(
+			"worker runner: approve_e2 final checkpoint seq %d did not advance past the restored seq %d",
+			finalRec.Seq, restoredCheckpointSeq,
+		)
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+	}
+
+	var publishedArts []artifact.PublishedArtifact
+	if len(artifactDecls) > 0 {
+		validDecls, issues, valErr := artifact.Validate(artifactsDir, artifactDecls)
+		if valErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: valErr.Error()}, valErr
+		}
+		if len(issues) > 0 {
+			return NodeOutcome{Status: StatusFailed, FailureReason: formatArtifactIssuesPrompt(issues)}, nil
+		}
+		sort.Slice(validDecls, func(i, j int) bool { return validDecls[i].Name < validDecls[j].Name })
+		publishedArts, err = artSvc.Publish(ctx, req.RunID, artifactsDir, validDecls)
+		if err != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+		}
+	}
+	return r.publishWorkBranch(
+		ctx, req, basedSource, baseSHA, workspaceDir,
+		finalRec.FinalSHA, publishedArts, resultJSON,
+	)
 }

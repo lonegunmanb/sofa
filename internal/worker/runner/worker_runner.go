@@ -376,6 +376,9 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	}
 
 	artSvc := r.artifactService()
+	// The artifact declarations are needed by the approve_e2 fast path, which publishes before any
+	// container, nesting workspace or import staging exists.
+	artifactDecls := sortedArtifactDecls(req.Worker.Artifacts)
 	ckptMgr, err := checkpoint.NewManager(checkpoint.ManagerConfig{
 		RunID:       req.RunID,
 		NodeAddr:    req.NodeAddr,
@@ -413,6 +416,21 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	var recoveredQCPrompt string
 	var restoredCheckpointSeq uint64
 	recRes, recErr := ckptMgr.RecoverLatestAligned(ctx, req.Epoch, workspaceDir, artifactsDir)
+	directive := req.ArbitrationDirective
+	approveE2 := directive != nil && directive.Action == ArbitrationDirectiveApproveE2
+	if approveE2 {
+		// approve_e2 publishes the frozen e2 tree verbatim. Without a real aligned e2 checkpoint the
+		// ordinary ErrNoAlignedCheckpoint fallback would check out baseSHA and publish an empty tree
+		// as the approved work, so the directive is a hard failure instead.
+		if recErr != nil {
+			failErr := fmt.Errorf("worker runner: approve_e2 requires a restorable e2 checkpoint: %w", recErr)
+			return NodeOutcome{Status: StatusFailed, FailureReason: failErr.Error()}, failErr
+		}
+		if recRes.Record.Seq == 0 {
+			failErr := errors.New("worker runner: approve_e2 requires a restorable e2 checkpoint: restored checkpoint sequence is zero")
+			return NodeOutcome{Status: StatusFailed, FailureReason: failErr.Error()}, failErr
+		}
+	}
 	switch {
 	case recErr == nil:
 		// The watermark is the checkpoint recovery actually aligned the workspace to. It may be older
@@ -457,8 +475,30 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	}
 	// Arbitration is a once-per-execution decision. Both flags live in the persisted QC ledger so
 	// an e3 crash or an ordinary human pause can never rerun the experts.
-	arbitrationExecuted := qcLedger != nil && qcLedger.ArbitrationExecuted()
+	arbitrationExecuted := req.ArbitrationCompleted || directive != nil || (qcLedger != nil && qcLedger.ArbitrationExecuted())
 	forceFreshNextQC := qcLedger != nil && qcLedger.PendingFreshQC()
+
+	// A human ruling that adopts an expert plan or supplies a clarification resumes directly at e3:
+	// the round watermark becomes the round the experts arbitrated, so the next QC increment is e3,
+	// and the Work prompt carries the human-selected plan instead of the stale QC remediation hints.
+	resumeRound := 0
+	resumeArbitrationWorkPrompt := ""
+	freshQCHumanDecision := ""
+	freshQCHumanPlan := ""
+	if directive != nil && !approveE2 {
+		resumeRound = directive.TriggerRound
+		resumeArbitrationWorkPrompt = formatArbitrationResumeWorkPrompt(req, qcCriteria, qcLedger, directive)
+		freshQCHumanDecision, freshQCHumanPlan = arbitrationFreshQCHumanNotice(directive)
+		if duo != nil {
+			forceFreshNextQC = duo.FreshQCAfterArbitration
+		}
+		if qcLedger != nil {
+			qcLedger.MarkArbitrationExecuted(forceFreshNextQC)
+			if persistErr := r.persistQCLedger(ctx, req.Epoch, qcLedger); persistErr != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: persistErr.Error()}, persistErr
+			}
+		}
+	}
 
 	// One bootstrap read is the single source of the persisted timeline: checkpoints, board
 	// conversation and the not-yet-drained interjections all arrive together, so the runner can
@@ -501,6 +541,18 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	}
 
 	var nesting *nestingWorkspace
+	if approveE2 {
+		// Nothing below this point is needed: the human approved the frozen e2 tree, so no nesting
+		// workspace, import staging, container or session may be created before publishing it.
+		var approvedResult json.RawMessage
+		if directive.ResultJSON != nil {
+			approvedResult = append(json.RawMessage(nil), directive.ResultJSON...)
+		}
+		return r.publishApprovedE2(
+			ctx, req, ckptMgr, artSvc, basedSource, baseSHA, restoredCheckpointSeq,
+			workspaceDir, artifactsDir, artifactDecls, approvedResult,
+		)
+	}
 	if nestingActive {
 		nesting, err = newNestingWorkspace(ctx, execRoot, workspaceDir, r.deps.GitAdapter)
 		if err != nil {
@@ -649,7 +701,6 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		}()
 	}
 
-	artifactDecls := sortedArtifactDecls(req.Worker.Artifacts)
 	workBindings, workGoTools, err := resolveToolBindings(req.Worker.ToolIDs, req.Worker.TerminateToolID, req.Worker.ToolUses, req.Tools, req.ToolEnvs)
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
@@ -710,6 +761,9 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 		workAttempt       int
 		gatekeeperAttempt int
 	)
+	// An arbitration resume continues after round TriggerRound, so the next QC round it reaches is
+	// TriggerRound+1 (the e3 round) and never re-opens e1/e2.
+	qcRound = resumeRound
 
 	// emitGatekeeper publishes a host-only gatekeeper lifecycle event attributed to the 1-based
 	// gatekeeper attempt so the log stream can attribute every line to its emitter.
@@ -761,6 +815,10 @@ workQCLoop:
 		if lastWorkSessionID != "" {
 			resumeID = lastWorkSessionID
 			turnPrompt = reworkPrompt
+		} else if resumeArbitrationWorkPrompt != "" {
+			// The human ruling replaces the QC remediation hints entirely: only the interleaved
+			// timeline is appended so a stale RepairHint can never leak into the e3 turn.
+			turnPrompt = appendPromptSection(resumeArbitrationWorkPrompt, diaryContext)
 		} else {
 			// The interleaved timeline is the single diary view: it replaces journalDiaryPrompt
 			// entirely, so HistorySummaryStyle text and the timeline can never both appear.
@@ -1148,6 +1206,8 @@ workQCLoop:
 					HeadSHA:           headSHA,
 					Diff:              diff,
 					MaxDiffBytes:      arbitrationDiffLimitBytes,
+					HumanDecision:     freshQCHumanDecision,
+					HumanPlan:         freshQCHumanPlan,
 				})
 			}
 			containerQC, guardErr := captureContainerQCGuard(nodeContainer, workWorkspaceDir, hostQCStateDirs{ArtifactsDir: artifactsDir, ImportsDir: importsDir}, qcRound, qcWorkspaceRestorerFor(r.deps.GitAdapter))
