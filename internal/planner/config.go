@@ -173,10 +173,15 @@ func (c *SofaConfig) Init(blocks []*golden.HclBlock) error {
 }
 
 // RunPlan delegates the golden plan walk and then validates the trap `rework` routing
-// rules. Trap blocks decode during the plan walk (CanExecutePrePlan is false), so their
-// rework targets are only readable once RunPlan has completed.
+// rules plus the nerdctl-backed mount-label budget. Trap blocks decode during the plan walk
+// (CanExecutePrePlan is false), so their rework targets are only readable once RunPlan has
+// completed; the mount budget needs the same fully planned state to resolve each worker's
+// sandbox reference.
 func (c *SofaConfig) RunPlan() error {
 	if err := c.BaseConfig.RunPlan(); err != nil {
+		return err
+	}
+	if err := c.validateMountBudgets(); err != nil {
 		return err
 	}
 	return c.validateTrapReworkChains()
