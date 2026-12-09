@@ -449,9 +449,11 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 		return nil, err
 	}
 
-	args := []string{
-		"run",
-		"--rm",
+	args := []string{"run"}
+	// nerdctl rejects combining -d with --rm ("flags -d and --rm cannot be specified together");
+	// detached containers are already explicitly removed via RemoveContainer on teardown.
+	if !(layout.Detached && backend.CLIBin == "nerdctl") {
+		args = append(args, "--rm")
 	}
 	// The OCI runtime selector and any runtime-specific flags precede every other option so podman
 	// keeps its historical argument order.

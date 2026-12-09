@@ -2468,3 +2468,60 @@ func recordedIsolatedArgs(runner *multiRuntimeRunner) [][]string {
 	}
 	return out
 }
+
+func TestBuildRunArgs_NerdctlDetachedOmitsRM(t *testing.T) {
+	t.Parallel()
+	ws := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(ws, ".git"), 0o755))
+
+	for _, rt := range []string{sandboxspec.NerdctlRuntime, sandboxspec.GVisorRuntime, sandboxspec.KataRuntime} {
+		t.Run("detached_"+rt, func(t *testing.T) {
+			args, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
+				Sandbox: sandboxspec.SandboxConfig{
+					Runtime: rt,
+					Image:   "alpine:latest",
+					Network: "bridge",
+				},
+				HostWorkspaceDir:    ws,
+				ContainerName:       "sofa-node-test",
+				Detached:            true,
+				SharedNodeContainer: true,
+			})
+			require.NoError(t, err)
+			assert.Contains(t, args, "-d")
+			assert.NotContains(t, args, "--rm", "nerdctl rejects combining -d and --rm")
+		})
+	}
+
+	t.Run("detached_docker_keeps_rm", func(t *testing.T) {
+		args, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
+			Sandbox: sandboxspec.SandboxConfig{
+				Runtime: sandboxspec.DockerRuntime,
+				Image:   "alpine:latest",
+				Network: "bridge",
+			},
+			HostWorkspaceDir:    ws,
+			ContainerName:       "sofa-node-docker",
+			Detached:            true,
+			SharedNodeContainer: true,
+		})
+		require.NoError(t, err)
+		assert.Contains(t, args, "-d")
+		assert.Contains(t, args, "--rm")
+	})
+
+	t.Run("foreground_nerdctl_keeps_rm", func(t *testing.T) {
+		args, err := runtime.BuildRunArgs(runtime.SessionMountLayout{
+			Sandbox: sandboxspec.SandboxConfig{
+				Runtime: sandboxspec.NerdctlRuntime,
+				Image:   "alpine:latest",
+				Network: "bridge",
+			},
+			HostWorkspaceDir: ws,
+			Detached:         false,
+		})
+		require.NoError(t, err)
+		assert.NotContains(t, args, "-d")
+		assert.Contains(t, args, "--rm")
+	})
+}
