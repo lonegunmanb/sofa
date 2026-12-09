@@ -362,6 +362,12 @@ const pendingTrapCard = computed(() =>
   )
 )
 
+// An arbitration card is a hard release gate: free board chat is answered with 409 by the actor,
+// so the input is disabled until the operator picks one of the structured rulings.
+const pendingArbitrationCard = computed(() =>
+  pendingDecisions.value.find((card) => card.kind === 'arbitration')
+)
+
 // Cards that already have an inline `decision_request` transcript row must not be rendered twice.
 const orphanPendingDecisions = computed(() => {
   const inlineCardIds = new Set<string>()
@@ -378,6 +384,9 @@ const boardPostDisabledReason = computed(() => {
   }
   if (pendingTrapCard.value) {
     return 'Answer the pending trap decision before posting a board message.'
+  }
+  if (pendingArbitrationCard.value) {
+    return 'Answer the pending arbitration decision before posting a board message.'
   }
   return ''
 })

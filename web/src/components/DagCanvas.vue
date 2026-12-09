@@ -215,6 +215,9 @@ function matchesSearch(item: DagLayoutNode): boolean {
 
 function dimClassOf(item: DagLayoutNode): string {
   if (normalizedQuery.value) {
+    // A human gate is a blocking release gate: it must stay at 100% brightness as a live alert even
+    // while the operator searches. Deliberately NOT `isHot(item)` — RUNNING/FAILED must stay dimmed.
+    if (statusOf(item) === 'WAITING_HUMAN') return 'is-hot-live'
     return matchesSearch(item) ? '' : 'is-dimmed-search'
   }
   if (!props.pathSpotlight || !props.focusedNodeAddr) {

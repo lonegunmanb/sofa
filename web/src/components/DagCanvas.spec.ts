@@ -370,6 +370,24 @@ describe('DagCanvas.vue — causal spotlight never dims live nodes (story 3)', (
       expect(card(wrapper, addr).classes()).not.toContain('is-dimmed-spotlight')
     }
   })
+
+  it('keeps a WAITING_HUMAN node hot in search state while RUNNING/FAILED stay dimmed', () => {
+    const wrapper = mountCanvas({
+      nodes: spotlightFixture(),
+      focusedNodeAddr: 'worker.mid',
+      searchQuery: 'merge'
+    })
+
+    const gate = card(wrapper, 'worker.gate').classes()
+    expect(gate).toContain('is-hot-live')
+    expect(gate).not.toContain('is-dimmed-search')
+
+    for (const addr of ['worker.live', 'worker.bad']) {
+      const classes = card(wrapper, addr).classes()
+      expect(classes).toContain('is-dimmed-search')
+      expect(classes).not.toContain('is-hot-live')
+    }
+  })
 })
 
 describe('DagCanvas.vue — minimap navigation, collapse, drag and focusNode (story 4)', () => {

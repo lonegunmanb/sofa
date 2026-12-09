@@ -25,6 +25,37 @@ export type DecisionCardKind =
   | 'pause_for_human'
   | 'trap_human'
   | 'trap_pr_closed'
+  | 'arbitration'
+
+/** One `file:line` citation backing an arbitration expert's claim (`session.ArbitratorEvidence`). */
+export interface ArbitratorEvidence {
+  file: string
+  line: number
+  quote?: string
+}
+
+/** One read-only expert conclusion of the `duo_review` arbitrator (`session.ArbitratorOpinion`). */
+export interface ArbitratorOpinion {
+  expert_role: 'expert1' | 'expert2'
+  verdict: 'overrule_qc' | 'uphold_qc'
+  failed_criteria?: string[]
+  evidence?: ArbitratorEvidence[]
+  root_cause?: string
+  remediation_plan?: string
+  summary: string
+}
+
+/** Durable trio of QC + both experts attached to a `kind: "arbitration"` card. */
+export interface ArbitrationDecisionContext {
+  trigger_round: number
+  route_reason: string
+  split_reason?: 'verdict_conflict' | 'criteria_mismatch'
+  is_override_confirm: boolean
+  failed_criteria?: string[]
+  qc_summary: string
+  expert1: ArbitratorOpinion
+  expert2: ArbitratorOpinion
+}
 
 /** One selectable answer of a `trap "human"` decision card (mirrors node.TrapOption). */
 export interface TrapOption {
@@ -285,6 +316,8 @@ export interface DecisionCard {
   epoch: number
   kind: DecisionCardKind
   status: DecisionCardStatus
+  /** Stage 10: duo_review evidence for `kind: "arbitration"` cards. */
+  arbitration?: ArbitrationDecisionContext
   question?: string
   context?: string
   options?: string[]
