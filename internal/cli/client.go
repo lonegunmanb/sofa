@@ -154,6 +154,76 @@ func (c *apiClient) listWorkers(includeDead bool, out any) error {
 	return c.doJSON(context.Background(), http.MethodGet, path, nil, out)
 }
 
+// workerTaintsResult mirrors the authoritative PUT/PATCH /api/v1/workers/{id}/taints projection. All
+// taint slices are non-nil on the wire, so the CLI never has to render a null set.
+type workerTaintsResult struct {
+	ProcessID      string   `json:"process_id"`
+	Status         string   `json:"status"`
+	Taints         []string `json:"taints"`
+	PreviousTaints []string `json:"previous_taints"`
+	ActiveSlots    int      `json:"active_slots"`
+	MaxConcurrency int      `json:"max_concurrency"`
+	Drained        bool     `json:"drained"`
+}
+
+// patchWorkerTaintsBody carries exactly one half of the incremental PATCH contract: `add` for a
+// taint and `remove` for an untaint. omitempty keeps the unused key off the wire so the server's
+// "empty patch is a no-op" rule can never be triggered by an accidental null list.
+type patchWorkerTaintsBody struct {
+	Add    []string `json:"add,omitempty"`
+	Remove []string `json:"remove,omitempty"`
+}
+
+// putWorkerTaints replaces the whole taint set (--replace, and `untaint --all` with an empty list).
+func (c *apiClient) putWorkerTaints(
+	ctx context.Context,
+	processID string,
+	taints []string,
+) (*workerTaintsResult, error) {
+	if taints == nil {
+		taints = []string{}
+	}
+	body := map[string][]string{"taints": taints}
+	var result workerTaintsResult
+	if err := c.doJSON(ctx, http.MethodPut, workerTaintsPath(processID), body, &result); err != nil {
+		return nil, err
+	}
+	return normalizeTaintResult(&result), nil
+}
+
+// patchWorkerTaints adds or removes named taints without touching the rest of the set.
+func (c *apiClient) patchWorkerTaints(
+	ctx context.Context,
+	processID string,
+	add, remove []string,
+) (*workerTaintsResult, error) {
+	var result workerTaintsResult
+	if err := c.doJSON(
+		ctx,
+		http.MethodPatch,
+		workerTaintsPath(processID),
+		patchWorkerTaintsBody{Add: add, Remove: remove},
+		&result,
+	); err != nil {
+		return nil, err
+	}
+	return normalizeTaintResult(&result), nil
+}
+
+func workerTaintsPath(processID string) string {
+	return "/api/v1/workers/" + url.PathEscape(processID) + "/taints"
+}
+
+func normalizeTaintResult(result *workerTaintsResult) *workerTaintsResult {
+	if result.Taints == nil {
+		result.Taints = []string{}
+	}
+	if result.PreviousTaints == nil {
+		result.PreviousTaints = []string{}
+	}
+	return result
+}
+
 func (c *apiClient) getBytes(ctx context.Context, path string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+path, nil)
 	if err != nil {

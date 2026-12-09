@@ -44,6 +44,7 @@ const workersCLIFixture = `{
         {"lease_key": "node-run-1", "run_id": "run-1", "node_addr": "worker.build", "milli_cpu": 1500, "memory_bytes": 1073741824}
       ],
       "devices": [],
+      "taints": ["upgrading", "canary"],
       "reserved_for_drain": {
         "lease_key": "drain-run-2",
         "run_id": "run-2",
@@ -80,7 +81,8 @@ const workersCLIFixture = `{
       "devices": [
         {"vendor": "nvidia", "type": "gpu", "model": "A100", "id": "GPU-aaaa", "memory_bytes": 42949672960, "is_mig": false, "healthy": true, "leased_by_key": "node-run-9", "run_id": "run-9", "node_addr": "worker.train"},
         {"vendor": "nvidia", "type": "gpu", "model": "A100", "id": "GPU-bbbb", "memory_bytes": 42949672960, "is_mig": false, "healthy": false, "health_desc": "ecc error"}
-      ]
+      ],
+      "taints": []
     }
   ],
   "pending_queue_depth": 1,
@@ -99,6 +101,7 @@ const workersCLIFixture = `{
       "last_rejections": {
         "unhealthy_or_dead": 0,
         "host_disabled": 0,
+        "tainted": 2,
         "constraint": 2,
         "cpu_memory": 0,
         "device": 1,
@@ -153,13 +156,15 @@ func TestWorkersListTable(t *testing.T) {
 
 	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
 	require.GreaterOrEqual(t, len(lines), 3)
-	assert.Equal(t, "PROCESS_ID HOST/OS IP STATUS CPU (USED/ALLOC) MEMORY (USED/ALLOC) GPUS (USED/HEALTHY/TOTAL) NOTES", compactFields(lines[0]))
+	assert.Equal(t, "PROCESS_ID HOST/OS IP STATUS TAINTS CPU (USED/ALLOC) MEMORY (USED/ALLOC) GPUS (USED/HEALTHY/TOTAL) NOTES", compactFields(lines[0]))
 
 	cpuRow := compactFields(lines[1])
 	assert.Contains(t, cpuRow, "cpu-1")
 	assert.Contains(t, cpuRow, "cpu-1-host/linux")
 	assert.Contains(t, cpuRow, "10.0.0.11")
 	assert.Contains(t, cpuRow, "HEALTHY")
+	// Taints render as an ascending comma-joined list to the right of STATUS.
+	assert.Contains(t, cpuRow, "HEALTHY canary,upgrading 3.5 / 16.0")
 	assert.Contains(t, cpuRow, "3.5 / 16.0")
 	assert.Contains(t, cpuRow, "3.0 / 16.0")
 	assert.Contains(t, cpuRow, "0/0/0")
@@ -192,7 +197,7 @@ func TestWorkersListPendingQueueFunnel(t *testing.T) {
 	assert.Contains(t, queue, "claim-run-3")
 	assert.Contains(t, queue, "run-3")
 	assert.Contains(t, queue, "worker.train")
-	assert.Contains(t, queue, "unhealthy_or_dead=0 host_disabled=0 constraint=2 cpu_memory=0 device=1 active_drain=1")
+	assert.Contains(t, queue, "unhealthy_or_dead=0 host_disabled=0 tainted=2 constraint=2 cpu_memory=0 device=1 active_drain=1")
 }
 
 func TestWorkersListJSON(t *testing.T) {

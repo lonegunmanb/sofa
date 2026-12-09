@@ -24,11 +24,15 @@ import (
 )
 
 const (
-	ExitSuccess   = 0
-	ExitFailure   = 1
-	ExitUsage     = 2
-	ExitTimeout   = 124
-	ExitInterrupt = 130
+	ExitSuccess = 0
+	ExitFailure = 1
+	ExitUsage   = 2
+	// ExitTaintsCleared reports a drain wait that aborted because the worker's taint set was cleared
+	// (or was never set) underneath the caller. It is distinct from ExitFailure so a script can tell
+	// "the machine will never be taint-isolated" apart from a transient or transport failure.
+	ExitTaintsCleared = 3
+	ExitTimeout       = 124
+	ExitInterrupt     = 130
 )
 
 // Options injects working directory, plugin fetchers, UI handler, and environment lookups for offline testing.
@@ -62,6 +66,18 @@ func (e *timeoutError) Error() string { return e.err.Error() }
 
 func (e *timeoutError) Unwrap() error { return e.err }
 
+// taintsClearedError marks a drain wait that aborted because the target worker no longer carries any
+// taint. It carries the settlement document already written to stdout so the operator sees it in the
+// error text too.
+type taintsClearedError struct {
+	processID string
+}
+
+func (e *taintsClearedError) Error() string {
+	return fmt.Sprintf(
+		"worker %s taints were cleared before it drained: no taint isolates it any more", e.processID)
+}
+
 // ExitCode maps CLI errors to standard process exit codes.
 func ExitCode(err error) int {
 	if err == nil {
@@ -70,6 +86,10 @@ func ExitCode(err error) int {
 	var usage *usageError
 	if errors.As(err, &usage) {
 		return ExitUsage
+	}
+	var taintsCleared *taintsClearedError
+	if errors.As(err, &taintsCleared) {
+		return ExitTaintsCleared
 	}
 	var timeout *timeoutError
 	if errors.As(err, &timeout) {
