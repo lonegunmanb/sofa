@@ -8,15 +8,18 @@
 
 1. **退出码扩展与防重复打印机制（`internal/cli/command.go`）**：
    - 新增常量 `ExitTimeout = 124`，定义专用错误类型 `type timeoutError struct { err error }` 并在 `ExitCode(err)` 中映射为 `ExitTimeout`（保持 `SIGINT` `context.Canceled -> ExitInterrupt = 130` 优先级不变）；
+   - 新增常量 `ExitWaitingHuman = 3` 与专用错误类型 `waitingHumanError`（issue #24）：Run 停在人工决策上时，结算后的快照已写入 `stdout`，退出码 `3` 只表达“需要人介入”，与成功 `0`、失败 `1`、用法错误 `2`、超时 `124`、中断 `130` 全部区分；`cli.Run` 对该哨兵错误**不得**再向 `stderr` 打印 `error:` 行；
    - 遵循 `cli.Run`（`command.go:99-110`）统一将非 nil `err` 写入 `stderr` 的约定：命令内部切勿在打印错误后再返回同文 `err` 造成 `stderr` 双重输出。
 2. **`sofa runs wait [run_id]`（线性化 Subscribe-Before-Snapshot 与语义退出码）**：
    - 挂载于 `sofa runs` 下（`ops_cmd.go`），复用 `bindClientFlags`（`--server` / `SOFA_SERVER_ADDR`、`--token` / `SOFA_API_TOKEN`），支持 `<run_id>` 位置参数或省略/传 `-` 时从非空管道 `stdin` 读取首行 `run_id`（兼容纯文本 ID 或 `{"run_id": "..."}` JSON）；
-   - 支持 `--output json|outputs`（默认 `json`）、`--reveal-sensitive`（仅透传给人类本机直调的 REST 快照 `?reveal_sensitive=true`）与 `--timeout <duration>`；
+   - 支持 `--output json|outputs`（默认 `json`）、`--reveal-sensitive`（仅透传给人类本机直调的 REST 快照 `?reveal_sensitive=true`）、`--timeout <duration>` 与 `--ignore-waiting-human`（默认 `false`，见下）；
+   - **`WAITING_HUMAN` 立即结算（issue #24）**：Run 停在人工决策上不再无限阻塞。启动快照即为 `WAITING_HUMAN`（此时不建流）、`sofa.run.state_changed` 事件携带 `status: "WAITING_HUMAN"`、`sofa.decision.requested` 事件（携带 `run_id`；卡片本身不作为权威状态，必须复核 Run 快照）、或心跳/截断/轮询回退触发的复核快照发现 `WAITING_HUMAN` 时，均先向 `stdout` 写入结算后的单行 JSON，再以 `ExitWaitingHuman = 3` 返回且不写 `stderr`；为消除两类事件（Run 投影与决策卡片）的到达顺序不确定，等待改用 `sofa.control.event` 聚合订阅并以 `event_names: ["sofa.run.state_changed", "sofa.decision.requested"]` 过滤，保持单一连续 `cursor`；
+   - `--ignore-waiting-human` 为 `true` 时忽略上述全部 `WAITING_HUMAN` 结算点（决策卡片事件也不再触发复核），继续等到 `SUCCEEDED` / `FAILED` / `DELETED` 或 `--timeout` 到期，与旧行为一致；
    - **四步无竞态协议**：
-     1. 调用 `/mcp` `events/poll`（`name: "sofa.run.state_changed"`, `arguments: {"run_id": runID}`, `cursor: null`）获取当前尾部 `cursor`；
-     2. 携带 `Cache-Control: no-cache` 请求 `GET /api/v1/runs/{run_id}`：若返回 `404` 说明启动时 `run_id` 不存在，不写 `stdout` 直接返回错误（退出码 `1`）；若已处于终态（`SUCCEEDED` / `FAILED` / `DELETED`），无需建流直接进入结算；
+     1. 调用 `/mcp` `events/poll`（`name: "sofa.control.event"`, `arguments: {"run_id": runID, "event_names": ["sofa.run.state_changed", "sofa.decision.requested"]}`, `cursor: null`）获取当前尾部 `cursor`；
+     2. 携带 `Cache-Control: no-cache` 请求 `GET /api/v1/runs/{run_id}`：若返回 `404` 说明启动时 `run_id` 不存在，不写 `stdout` 直接返回错误（退出码 `1`）；若已处于终态（`SUCCEEDED` / `FAILED` / `DELETED`）或 `WAITING_HUMAN`，无需建流直接进入结算；
      3. 否则从步骤 1 的 `cursor` 启动 `events/stream`（断线或流不可用时自动携最新 `cursor` 重连或回退 `events/poll`；每收到心跳或 `truncated: true` 时做一次 `no-cache` 状态复核）；
-     4. 观测到终态（或等待中途复核返回 `404` 视同已被 `DeleteRun` 清理）后，拉取最终 `no-cache` 快照（中途被删 `404` 时输出 `{"run_id": runID, "status": "DELETED"}` 或 `{}` outputs）：向 `stdout` 写入单行紧凑 JSON 并换行，`SUCCEEDED` 返回 `nil`（退出码 `0`），`FAILED` / `DELETED` 返回错误交由 `cli.Run` 写 `stderr`（退出码 `1`），超时返回 `&timeoutError{...}`（退出码 `124`）。
+     4. 观测到终态（或等待中途复核返回 `404` 视同已被 `DeleteRun` 清理）后，拉取最终 `no-cache` 快照（中途被删 `404` 时输出 `{"run_id": runID, "status": "DELETED"}` 或 `{}` outputs）：向 `stdout` 写入单行紧凑 JSON 并换行，`SUCCEEDED` 返回 `nil`（退出码 `0`），`FAILED` / `DELETED` 返回错误交由 `cli.Run` 写 `stderr`（退出码 `1`），`WAITING_HUMAN` 返回 `&waitingHumanError{...}`（退出码 `3`，不写 `stderr`），超时返回 `&timeoutError{...}`（退出码 `124`）。
 3. **`sofa events watch`（基于 `sofa.control.event` 的单游标 NDJSON 流与 `--once` 触发器）**：
    - 在 `command.go` 挂载顶层 `sofa events`（含 `watch` 子命令），复用 `bindClientFlags`；
    - 支持标志：`--event`（逗号分隔或多次指定，启动前严格校验属于 6 类细粒度事件或 `sofa.control.event`，非法名称立即返回 `&usageError{...}` 退出码 `2`）、`--namespace`、`--run`、`--target-state`、`--cursor <v1:...>`、`--once`（等价 `--count 1`）、`--count <N>`、`--timeout <duration>`；

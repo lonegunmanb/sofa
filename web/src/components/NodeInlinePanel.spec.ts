@@ -482,11 +482,64 @@ describe('NodeInlinePanel actions', () => {
       'run-1',
       'worker.a',
       'please retry the merge',
-      true
+      true,
+      'worker'
     )
     expect(
       (wrapper.find('[data-testid="inline-message-input"]').element as HTMLTextAreaElement).value
     ).toBe('')
+    wrapper.unmount()
+  })
+
+  it('defaults the interject target selector to worker', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const select = wrapper.find('[data-testid="inline-interject-target"]')
+    expect(select.exists()).toBe(true)
+    expect((select.element as HTMLSelectElement).value).toBe('worker')
+    wrapper.unmount()
+  })
+
+  it('forwards an explicit non-worker interject target', async () => {
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    await wrapper.find('[data-testid="inline-message-input"]').setValue('audit the guard')
+    await wrapper.find('[data-testid="inline-interject-target"]').setValue('qc')
+    await wrapper.find('form.interject-form').trigger('submit')
+    await flushPromises()
+
+    expect(apiMocks.postBoardMessage).toHaveBeenCalledWith(
+      'run-1',
+      'worker.a',
+      'audit the guard',
+      false,
+      'qc'
+    )
+    wrapper.unmount()
+  })
+
+  it('badges a human board message whose target is not worker', async () => {
+    apiMocks.getNode.mockResolvedValue(
+      nodeDetail({
+        conversation: [
+          conversationEntry({
+            id: 'c1',
+            timeline_seq: 1,
+            kind: 'human_message',
+            text: 'qc only instruction',
+            target: 'qc'
+          }),
+          conversationEntry({ id: 'c2', timeline_seq: 2, kind: 'human_message', text: 'plain' })
+        ]
+      })
+    )
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    expect(wrapper.find('[data-testid="inline-target-badge-qc"]').text()).toContain('qc only')
+    expect(wrapper.find('[data-testid="inline-target-badge-worker"]').exists()).toBe(false)
     wrapper.unmount()
   })
 

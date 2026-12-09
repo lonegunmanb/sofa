@@ -466,6 +466,133 @@ func (a *CLIAdapter) StatusPaths(ctx context.Context, workspaceDir string) ([]Ch
 	return parseStatusPorcelainZ([]byte(stdout))
 }
 
+// SetExecutableMode stages the given workspace-relative paths and records their executable bit in
+// the Git index. Host filesystems such as Windows cannot express the POSIX executable bit, so the
+// index mode is the only durable source of truth until a commit materializes it as 100755/100644.
+func (a *CLIAdapter) SetExecutableMode(ctx context.Context, workspaceDir string, paths []string, executable bool) error {
+	if strings.TrimSpace(workspaceDir) == "" {
+		return errors.New("workspace directory is required")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanPaths, err := normalizeWorkspaceRelPaths(paths)
+	if err != nil {
+		return err
+	}
+	if len(cleanPaths) == 0 {
+		return errors.New("at least one workspace path is required")
+	}
+	staged := append([]string{"add", "--"}, cleanPaths...)
+	if _, _, _, err := a.runGit(ctx, workspaceDir, nil, nil, staged...); err != nil {
+		return fmt.Errorf("git chmod stage paths: %w", err)
+	}
+	mode := "--chmod=-x"
+	if executable {
+		mode = "--chmod=+x"
+	}
+	chmodded := append([]string{"update-index", mode, "--"}, cleanPaths...)
+	if _, _, _, err := a.runGit(ctx, workspaceDir, nil, nil, chmodded...); err != nil {
+		return fmt.Errorf("git chmod update index: %w", err)
+	}
+	return nil
+}
+
+// SetExecutableMode satisfies ExecutableModeSetter.
+var _ ExecutableModeSetter = (*CLIAdapter)(nil)
+
+// normalizeWorkspaceRelPaths validates and de-duplicates caller-supplied workspace paths. Unlike
+// validateWorkspaceRelPath it refuses to normalize: anything that is not already canonical (`./x`,
+// `a//b`, `a/../b`) is rejected so a host tool cannot smuggle a path that later resolves elsewhere.
+func normalizeWorkspaceRelPaths(paths []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(paths))
+	clean := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		rel, err := validateStrictWorkspaceRelPath(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, dup := seen[rel]; dup {
+			continue
+		}
+		seen[rel] = struct{}{}
+		clean = append(clean, rel)
+	}
+	return clean, nil
+}
+
+// stageAllPreservingExecutableModes runs `git add -A` while keeping every executable bit already
+// recorded in the index. On POSIX hosts re-adding a file whose worktree mode is 0644 would reset a
+// recorded 100755 back to 100644, and on Windows the executable bit only ever lives in the index, so
+// the modes must be re-applied after every full stage to survive checkpoint and boundary commits.
+func (a *CLIAdapter) stageAllPreservingExecutableModes(ctx context.Context, workspaceDir string, env, secrets []string) error {
+	executable, err := a.indexExecutablePaths(ctx, workspaceDir, env, secrets)
+	if err != nil {
+		return err
+	}
+	if _, _, _, err := a.runGit(ctx, workspaceDir, env, secrets, "add", "-A"); err != nil {
+		return err
+	}
+	if len(executable) == 0 {
+		return nil
+	}
+	cached, err := a.indexCachedPaths(ctx, workspaceDir, env, secrets)
+	if err != nil {
+		return err
+	}
+	existing := executable[:0]
+	for _, rel := range executable {
+		if _, ok := cached[rel]; ok {
+			existing = append(existing, rel)
+		}
+	}
+	if len(existing) == 0 {
+		return nil
+	}
+	args := append([]string{"update-index", "--chmod=+x", "--"}, existing...)
+	_, _, _, err = a.runGit(ctx, workspaceDir, env, secrets, args...)
+	return err
+}
+
+// indexExecutablePaths lists the index paths currently recorded with mode 100755.
+func (a *CLIAdapter) indexExecutablePaths(ctx context.Context, workspaceDir string, env, secrets []string) ([]string, error) {
+	stdout, _, _, err := a.runGit(ctx, workspaceDir, env, secrets, "-c", "core.quotepath=false", "ls-files", "--stage", "-z")
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, entry := range strings.Split(stdout, "\x00") {
+		if entry == "" {
+			continue
+		}
+		meta, rel, ok := strings.Cut(entry, "\t")
+		if !ok {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) == 0 || fields[0] != "100755" {
+			continue
+		}
+		paths = append(paths, rel)
+	}
+	return paths, nil
+}
+
+// indexCachedPaths returns the set of paths currently present in the index.
+func (a *CLIAdapter) indexCachedPaths(ctx context.Context, workspaceDir string, env, secrets []string) (map[string]struct{}, error) {
+	stdout, _, _, err := a.runGit(ctx, workspaceDir, env, secrets, "-c", "core.quotepath=false", "ls-files", "--cached", "-z")
+	if err != nil {
+		return nil, err
+	}
+	cached := make(map[string]struct{})
+	for _, rel := range strings.Split(stdout, "\x00") {
+		if rel != "" {
+			cached[rel] = struct{}{}
+		}
+	}
+	return cached, nil
+}
+
 // CommitQCBoundary materializes the current worktree of workspaceDir as a local commit tagged with
 // the QC round, so the host owns a deterministic `git reset --hard` target for the exact pre-round
 // state, including uncommitted Work changes.
@@ -495,7 +622,7 @@ func (a *CLIAdapter) CommitQCBoundary(ctx context.Context, workspaceDir string, 
 	if len(changed) == 0 {
 		return QCBoundary{Anchor: preHead, PreHead: preHead}, nil
 	}
-	if _, _, _, addErr := a.runGit(ctx, workspaceDir, nil, nil, "add", "-A"); addErr != nil {
+	if addErr := a.stageAllPreservingExecutableModes(ctx, workspaceDir, nil, nil); addErr != nil {
 		return QCBoundary{}, fmt.Errorf("git qc boundary commit: stage worktree: %w", addErr)
 	}
 	// Deterministic -c identity overrides keep the boundary commit working on hosts without any
@@ -646,7 +773,7 @@ func (a *CLIAdapter) RevertPaths(ctx context.Context, workspaceDir string, paths
 	seen := make(map[string]struct{}, len(paths))
 	cleanPaths := make([]string, 0, len(paths))
 	for _, raw := range paths {
-		rel, err := validateWorkspaceRelPathForRevert(raw)
+		rel, err := validateWorkspaceRelPath(raw)
 		if err != nil {
 			return err
 		}
@@ -759,24 +886,49 @@ func removePathInRoot(root *os.Root, rel string) error {
 	return nil
 }
 
-func validateWorkspaceRelPathForRevert(raw string) (string, error) {
+// validateWorkspaceRelPath normalizes one workspace-relative POSIX path and rejects anything that
+// could escape the workspace or tamper with Git metadata.
+func validateWorkspaceRelPath(raw string) (string, error) {
 	if strings.TrimSpace(raw) == "" {
-		return "", errors.New("revert path must not be empty")
+		return "", errors.New("workspace path must not be empty")
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("workspace path %q must not contain NUL", raw)
 	}
 	if strings.Contains(raw, `\`) {
-		return "", fmt.Errorf("revert path %q must use '/' separators", raw)
+		return "", fmt.Errorf("workspace path %q must use '/' separators", raw)
 	}
 	if strings.HasPrefix(raw, "/") || (len(raw) >= 2 && isASCIIAlpha(raw[0]) && raw[1] == ':') {
-		return "", fmt.Errorf("revert path %q must be relative", raw)
+		return "", fmt.Errorf("workspace path %q must be relative", raw)
 	}
 	cleaned := path.Clean(raw)
 	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return "", fmt.Errorf("revert path %q escapes workspace", raw)
+		return "", fmt.Errorf("workspace path %q escapes workspace", raw)
 	}
-	if cleaned == ".git" || strings.HasPrefix(cleaned, ".git/") {
-		return "", fmt.Errorf("revert path %q must not target .git", raw)
+	first, _, _ := strings.Cut(cleaned, "/")
+	if strings.EqualFold(first, ".git") {
+		return "", fmt.Errorf("workspace path %q must not target .git", raw)
 	}
 	return cleaned, nil
+}
+
+func validateStrictWorkspaceRelPath(raw string) (string, error) {
+	rel, err := validateWorkspaceRelPath(raw)
+	if err != nil {
+		return "", err
+	}
+	if strings.ContainsRune(raw, ':') {
+		return "", fmt.Errorf("workspace path %q must not contain ':'", raw)
+	}
+	if rel != raw {
+		return "", fmt.Errorf("workspace path %q must be normalized", raw)
+	}
+	for _, segment := range strings.Split(rel, "/") {
+		if strings.EqualFold(segment, ".git") {
+			return "", fmt.Errorf("workspace path %q must not target .git", raw)
+		}
+	}
+	return rel, nil
 }
 
 func pruneEmptyParentsInRoot(root *os.Root, dir string) {
@@ -814,7 +966,7 @@ func (a *CLIAdapter) CommitAllAndPush(ctx context.Context, workspaceDir, repoURL
 	}
 	defer cleanup()
 
-	if _, _, _, err := a.runGit(ctx, workspaceDir, env, secrets, "add", "-A"); err != nil {
+	if err := a.stageAllPreservingExecutableModes(ctx, workspaceDir, env, secrets); err != nil {
 		return "", false, err
 	}
 

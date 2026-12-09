@@ -481,6 +481,10 @@ func (b *DemoBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr s
 	if req == nil || strings.TrimSpace(req.Message) == "" {
 		return nil, fmt.Errorf("%w: message is required", node.ErrInvalidInput)
 	}
+	target, err := session.NormalizeInterjectionTarget(req.Target)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", node.ErrInvalidInput, err)
+	}
 	b.mu.Lock()
 	st, ok := b.runs[runID]
 	if !ok {
@@ -505,6 +509,7 @@ func (b *DemoBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr s
 		Epoch:               ns.CurrentEpoch,
 		Kind:                session.ConversationKindHumanMessage,
 		Text:                strings.TrimSpace(req.Message),
+		Target:              target,
 		WaitForConfirmation: req.WaitForConfirmation,
 		CreatedAt:           now,
 	})
@@ -529,6 +534,7 @@ func (b *DemoBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr s
 	})
 	return &node.EnqueueInterjectionResp{
 		ID:                  humanID,
+		Target:              target,
 		WaitForConfirmation: req.WaitForConfirmation,
 		Status:              node.InterjectionStatusConfirmed,
 		QueuedCount:         0,

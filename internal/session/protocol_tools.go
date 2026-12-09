@@ -89,6 +89,16 @@ type WorkProtocolOptions struct {
 	HasCustomTerminate      bool
 	AgentEscalatedFallbacks []string
 	WritablePaths           []string
+	// HostWorkspaceDir is the host-side Git workspace root. It is non-empty only for host-mode
+	// sessions, where the Windows-only sofa_git_chmod tool can stage index modes.
+	HostWorkspaceDir string
+	// SessionRole is the phase role ("worker" for Work, "qc" for read-only QC). The executable-mode
+	// tool refuses to mount in a QC role.
+	SessionRole string
+	// HostOS overrides runtime.GOOS so host-platform gating is deterministic in unit tests.
+	HostOS func() string
+	// GitExecutableMode records executable bits in the host Git index. Nil disables sofa_git_chmod.
+	GitExecutableMode GitExecutableModeSetter
 }
 
 // WorkProtocolTools builds HostToolSpecs and gated ToolHandlers for a Work session.
@@ -140,6 +150,18 @@ func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runti
 			ParametersJSONSchema: escalateSchemaJSON(),
 		})
 		handlers[ToolSofaEscalate] = gates.WrapHostTool(ToolSofaEscalate, HostToolHandoff, "", escalateHandler(gates, opts.AgentEscalatedFallbacks))
+	}
+
+	// Windows filesystems cannot persist the POSIX executable bit, so the Agent records it through a
+	// host tool instead of editing `.git` or chmodding the index directly. This is a Work-only tool:
+	// a read-only QC role must never be able to mutate the index it is auditing.
+	if gitChmodMountable(opts) {
+		specs = append(specs, runtime.HostToolSpec{
+			Name:                 ToolSofaGitChmod,
+			Description:          "Record the Git executable bit (100755/100644) for workspace files on a Windows host without touching .git. Paths must stay inside the workspace and writable_paths.",
+			ParametersJSONSchema: gitChmodSchemaJSON(),
+		})
+		handlers[ToolSofaGitChmod] = gates.WrapHostTool(ToolSofaGitChmod, HostToolBusiness, "", gitChmodHandler(opts))
 	}
 
 	return specs, handlers

@@ -6,6 +6,7 @@ import (
 
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
+	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -500,4 +501,43 @@ func TestBuildWorkRuntimeContractPromptContainerNestingHostLayoutKeepsHostPaths(
 
 	layout := newPromptPathLayout("host", "/home/runner/work/sofa")
 	assert.Contains(t, prompt, "`"+layout.workingDir+"` and `/tmp` are shared with the nested engine")
+}
+
+// Issue #28: a mixed decision card answers a top-level option and structured questions at once. The
+// board-decision prompt section must render the top-level answer text too instead of dropping it
+// whenever `selected_option` is present.
+func TestFormatBoardDecisionContextKeepsTopLevelAnswerTextAndDigest(t *testing.T) {
+	entries := []session.ConversationEntry{
+		{
+			ID:             "conv-4#int=decision:card-mixed",
+			TimelineSeq:    4,
+			Kind:           session.ConversationKindDecisionResponse,
+			Question:       "Two decisions are needed before the migration can continue.",
+			SelectedOption: "proceed",
+			Text:           "ship it after the migration window; storage: s3; guards: csp, ticket",
+		},
+		{
+			ID:          "conv-5#int=decision:card-legacy",
+			TimelineSeq: 5,
+			Kind:        session.ConversationKindDecisionResponse,
+			Question:    "REST or gRPC?",
+			Text:        "REST",
+		},
+		{
+			ID:             "conv-6#int=decision:card-dup",
+			TimelineSeq:    6,
+			Kind:           session.ConversationKindDecisionResponse,
+			Question:       "Ship it?",
+			SelectedOption: "approve",
+			Text:           "approve",
+		},
+	}
+
+	got := formatBoardDecisionContext(entries)
+	require.NotEmpty(t, got)
+	assert.Contains(t, got,
+		`human decision on "Two decisions are needed before the migration can continue.": proceed — ship it after the migration window; storage: s3; guards: csp, ticket`)
+	assert.Contains(t, got, `human decision on "REST or gRPC?": REST`)
+	assert.Contains(t, got, `human decision on "Ship it?": approve`)
+	assert.NotContains(t, got, "approve — approve", "an equal option and text must never repeat")
 }

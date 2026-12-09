@@ -84,6 +84,12 @@ const useCustomAnswer = computed(() => !isTrap.value && customSelected.value)
 const customAnswerMissing = computed(
   () => useCustomAnswer.value && !answerText.value.trim()
 )
+// A mixed card still needs one routable top-level answer: either a declared option or custom text.
+const mixedTopLevelReady = computed(() => {
+  if (!hasMixedForm.value) return true
+  if (useCustomAnswer.value) return Boolean(answerText.value.trim())
+  return Boolean(selectedOption.value)
+})
 
 const answeredOptionLabel = computed(() => {
   const selected = props.card.selected_option
@@ -124,6 +130,18 @@ interface QuestionDraft {
 
 const questions = computed<DecisionQuestion[]>(() => props.card.questions ?? [])
 const hasStructuredQuestions = computed(() => questions.value.length > 0)
+
+// A card may declare BOTH a top-level choice (`options`) and structured `questions`. Rendering only
+// one of the two silently hides half of what the agent asked, so both surfaces stay visible and the
+// submission carries the top-level answer together with the structured answers map.
+const hasMixedForm = computed(
+  () => !isTrap.value && hasStructuredQuestions.value && trapOptions.value.length > 0
+)
+const showTopLevelChoice = computed(() => trapOptions.value.length > 0)
+// Structured-only cards keep their per-question notes and never grow an extra top-level note field.
+const showTopLevelNote = computed(
+  () => trapOptions.value.length > 0 || !hasStructuredQuestions.value
+)
 
 const questionDrafts = ref<Record<string, QuestionDraft>>({})
 
@@ -350,7 +368,10 @@ onUnmounted(() => {
 
 const canSubmit = computed(() => {
   if (props.submitting) return false
-  if (hasStructuredQuestions.value) return structuredComplete.value
+  if (hasStructuredQuestions.value) {
+    // Mixed cards additionally need a routable top-level answer; structured-only cards do not.
+    return structuredComplete.value && mixedTopLevelReady.value
+  }
   if (feedbackMissing.value) return false
   if (customAnswerMissing.value) return false
   if (isTrap.value) return Boolean(selectedOption.value)
@@ -399,22 +420,51 @@ function selectCustomOption() {
   selectedOption.value = ''
 }
 
-function submitStructured() {
-  if (props.submitting || !questions.value.length) return
+function collectStructuredAnswers(): Record<string, DecisionAnswer> | null {
   const answers: Record<string, DecisionAnswer> = {}
   for (const question of questions.value) {
     const draft = draftFor(question.id)
     const selected = [...draft.selected]
     const text = draft.text.trim()
-    if (!selected.length && !text) return
+    if (!selected.length && !text) return null
     const answer: DecisionAnswer = {}
     if (selected.length) answer.selected_options = selected
     if (text) answer.text = text
     answers[question.id] = answer
   }
+  return answers
+}
+
+// The legacy top-level answer is `selected_option` + `answer_text`. A custom answer travels as pure
+// text so it can never be mistaken for a declared option id.
+function topLevelAnswerPayload(): Pick<RespondDecisionPayload, 'selected_option' | 'answer_text'> {
+  if (useCustomAnswer.value) {
+    return { selected_option: undefined, answer_text: answerText.value.trim() }
+  }
+  return { selected_option: selectedOption.value || undefined, answer_text: answerText.value }
+}
+
+function submitStructured() {
+  if (props.submitting || !questions.value.length) return
+  const answers = collectStructuredAnswers()
+  if (!answers) return
   emit('respond', props.card.card_id, {
     run_id: props.card.run_id,
     node_addr: props.card.node_addr,
+    answers
+  })
+}
+
+// Mixed cards answer the top-level choice AND every structured question in one request.
+function submitMixed() {
+  if (props.submitting || !hasMixedForm.value) return
+  if (!mixedTopLevelReady.value) return
+  const answers = collectStructuredAnswers()
+  if (!answers) return
+  emit('respond', props.card.card_id, {
+    run_id: props.card.run_id,
+    node_addr: props.card.node_addr,
+    ...topLevelAnswerPayload(),
     answers
   })
 }
@@ -430,6 +480,10 @@ function adoptRecommended() {
 }
 
 function submitForm() {
+  if (hasMixedForm.value) {
+    submitMixed()
+    return
+  }
   if (hasStructuredQuestions.value) {
     submitStructured()
     return
@@ -726,84 +780,16 @@ function submitChoice(optionId?: string) {
       </div>
 
       <div
-        v-else-if="hasStructuredQuestions"
-        class="multi-form"
-        :data-testid="`decision-multi-form-${card.card_id}`"
+        v-else
+        class="decision-form"
+        :class="{ 'mixed-form': hasMixedForm }"
+        :data-testid="
+          hasMixedForm
+            ? `decision-mixed-form-${card.card_id}`
+            : `decision-form-${card.card_id}`
+        "
       >
-        <div
-          v-for="question in questions"
-          :key="question.id"
-          class="question-block"
-          :data-question-id="question.id"
-        >
-          <p class="question-text">{{ question.question }}</p>
-          <span v-if="question.multi_select" class="badge">multi-select</span>
-
-          <div v-if="question.options?.length" class="options-list">
-            <label
-              v-for="option in question.options"
-              :key="option"
-              class="row option-item"
-            >
-              <input
-                v-if="question.multi_select"
-                type="checkbox"
-                :checked="isQuestionSelected(question.id, option)"
-                :data-testid="`question-option-${card.card_id}-${question.id}-${option}`"
-                @change="toggleQuestionOption(question, option)"
-              />
-              <input
-                v-else
-                type="radio"
-                :name="`question-${card.card_id}-${question.id}`"
-                :checked="isQuestionSelected(question.id, option)"
-                :data-testid="`question-option-${card.card_id}-${question.id}-${option}`"
-                @change="toggleQuestionOption(question, option)"
-              />
-              <span class="mono">{{ option }}</span>
-              <span
-                v-if="optionHint(question, option)"
-                class="muted hint"
-                :data-testid="`question-hint-${card.card_id}-${question.id}-${option}`"
-              >
-                {{ optionHint(question, option) }}
-              </span>
-            </label>
-          </div>
-
-          <textarea
-            rows="2"
-            :value="draftFor(question.id).text"
-            :data-testid="`question-note-${card.card_id}-${question.id}`"
-            placeholder="Optional note for this question..."
-            @input="
-              setQuestionNote(question.id, ($event.target as HTMLTextAreaElement).value)
-            "
-          />
-        </div>
-
-        <div class="row submit-row">
-          <button
-            type="button"
-            class="primary"
-            :data-testid="`submit-decision-${card.card_id}`"
-            :disabled="!canSubmit"
-            @click="submitForm"
-          >
-            Submit Decision
-          </button>
-          <span
-            v-if="!structuredComplete"
-            class="muted"
-            :data-testid="`decision-multi-form-incomplete-${card.card_id}`"
-          >
-            Answer every question to enable submit.
-          </span>
-        </div>
-      </div>
-
-      <template v-else>
-        <div v-if="trapOptions.length" class="options-list">
+        <div v-if="showTopLevelChoice" class="options-list">
           <label v-for="opt in trapOptions" :key="opt.id" class="row option-item">
             <input
               v-model="selectedOption"
@@ -833,6 +819,7 @@ function submitChoice(optionId?: string) {
         </div>
 
         <textarea
+          v-if="showTopLevelNote"
           v-model="answerText"
           rows="2"
           :data-testid="`feedback-${card.card_id}`"
@@ -855,16 +842,88 @@ function submitChoice(optionId?: string) {
           Please enter your custom answer before submitting.
         </p>
 
-        <div class="row">
+        <div
+          v-if="hasStructuredQuestions"
+          class="multi-form"
+          :data-testid="`decision-multi-form-${card.card_id}`"
+        >
+          <div
+            v-for="question in questions"
+            :key="question.id"
+            class="question-block"
+            :data-question-id="question.id"
+          >
+            <p class="question-text">{{ question.question }}</p>
+            <span v-if="question.multi_select" class="badge">multi-select</span>
+
+            <div v-if="question.options?.length" class="options-list">
+              <label
+                v-for="option in question.options"
+                :key="option"
+                class="row option-item"
+              >
+                <input
+                  v-if="question.multi_select"
+                  type="checkbox"
+                  :checked="isQuestionSelected(question.id, option)"
+                  :data-testid="`question-option-${card.card_id}-${question.id}-${option}`"
+                  @change="toggleQuestionOption(question, option)"
+                />
+                <input
+                  v-else
+                  type="radio"
+                  :name="`question-${card.card_id}-${question.id}`"
+                  :checked="isQuestionSelected(question.id, option)"
+                  :data-testid="`question-option-${card.card_id}-${question.id}-${option}`"
+                  @change="toggleQuestionOption(question, option)"
+                />
+                <span class="mono">{{ option }}</span>
+                <span
+                  v-if="optionHint(question, option)"
+                  class="muted hint"
+                  :data-testid="`question-hint-${card.card_id}-${question.id}-${option}`"
+                >
+                  {{ optionHint(question, option) }}
+                </span>
+              </label>
+            </div>
+
+            <textarea
+              rows="2"
+              :value="draftFor(question.id).text"
+              :data-testid="`question-note-${card.card_id}-${question.id}`"
+              placeholder="Optional note for this question..."
+              @input="
+                setQuestionNote(question.id, ($event.target as HTMLTextAreaElement).value)
+              "
+            />
+          </div>
+        </div>
+
+        <div class="row submit-row">
           <button
             type="button"
             class="primary"
             :data-testid="`submit-decision-${card.card_id}`"
             :disabled="!canSubmit"
-            @click="submitChoice()"
+            @click="submitForm"
           >
             Submit Decision
           </button>
+          <span
+            v-if="hasStructuredQuestions && !structuredComplete"
+            class="muted"
+            :data-testid="`decision-multi-form-incomplete-${card.card_id}`"
+          >
+            Answer every question to enable submit.
+          </span>
+          <span
+            v-if="hasMixedForm && structuredComplete && !mixedTopLevelReady"
+            class="muted"
+            :data-testid="`decision-mixed-form-incomplete-${card.card_id}`"
+          >
+            Choose an option or enter a custom answer for the top-level question.
+          </span>
           <button
             v-if="showQuickAdopt"
             type="button"
@@ -883,7 +942,7 @@ function submitChoice(optionId?: string) {
         >
           {{ card.recommended_reason }}
         </p>
-      </template>
+      </div>
     </template>
 
     <div

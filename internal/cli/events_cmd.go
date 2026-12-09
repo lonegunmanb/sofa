@@ -646,7 +646,9 @@ func firstNonEmptyLine(reader io.Reader) string {
 	return ""
 }
 
-// runRunsWait implements the linearizable Subscribe-Before-Snapshot wait protocol.
+// runRunsWait implements the linearizable Subscribe-Before-Snapshot wait protocol. Unless
+// ignoreWaitingHuman is set, a run already parked in WAITING_HUMAN (or that transitions there) ends
+// the wait with ExitWaitingHuman after its settled snapshot is written to stdout.
 func runRunsWait(
 	command *cobra.Command,
 	opts Options,
@@ -654,6 +656,7 @@ func runRunsWait(
 	output string,
 	reveal bool,
 	timeout time.Duration,
+	ignoreWaitingHuman bool,
 ) error {
 	output = strings.ToLower(strings.TrimSpace(output))
 	if output == "" {
@@ -689,9 +692,14 @@ func runRunsWait(
 	}
 
 	events := newEventStreamClient(client)
-	subscription := map[string]any{"run_id": runID}
+	// A human intervention is announced twice - by the pending decision card and by the run status
+	// flip - and their order is not guaranteed, so both are observed on one contiguous aggregate
+	// cursor. The decision card alone is not authoritative: its event is reconciled against the
+	// run projection before it can settle the wait.
+	subscriptionName, subscription := eventSubscription(
+		[]string{eventRunStateChanged, eventDecisionRequested}, "", runID, "", nil)
 
-	tail, err := events.tail(ctx, eventRunStateChanged, subscription)
+	tail, err := events.tail(ctx, subscriptionName, subscription)
 	if err != nil {
 		return timeoutErr(err)
 	}
@@ -706,17 +714,22 @@ func runRunsWait(
 	if isTerminalRunStatus(detail.Status) {
 		return settleRunWait(command.OutOrStdout(), output, runID, detail, false)
 	}
+	if detail.Status == run.RunStatusWaitingHuman && !ignoreWaitingHuman {
+		// Already parked before the subscription opened: report the settled snapshot immediately
+		// instead of blocking for a transition that will never come.
+		return settleRunWait(command.OutOrStdout(), output, runID, detail, false)
+	}
 
 	var terminal *server.RunDetailResponse
 	// deleted marks a run that was removed while waiting: the blueprint prints a compact
 	// {run_id,status} object for it instead of a full (all-zero) RunDetailResponse.
 	deleted := false
-	// observed holds the status reported by the terminal event that ended the wait, used when the
-	// final read races with a projection that has not caught up yet.
+	// observed holds the status reported by the settling event, used when the final read races with
+	// a projection that has not caught up yet.
 	var observed run.RunStatus
 
-	// checkSnapshot re-reads the run with no-cache: a mid-wait 404 means DeleteRun removed it and a
-	// terminal status settles the wait even when the terminal event was lost.
+	// checkSnapshot re-reads the run with no-cache: a mid-wait 404 means DeleteRun removed it, and a
+	// terminal or WAITING_HUMAN status settles the wait even when the settling event was lost.
 	checkSnapshot := func() (bool, error) {
 		current, err := fetchRunSnapshot(ctx, client, runID, reveal)
 		if err != nil {
@@ -730,18 +743,33 @@ func runRunsWait(
 			terminal = current
 			return true, nil
 		}
+		if current.Status == run.RunStatusWaitingHuman && !ignoreWaitingHuman {
+			terminal = current
+			return true, nil
+		}
 		return false, nil
 	}
 
-	err = events.consume(ctx, eventRunStateChanged, subscription, tail, eventHandlers{
+	err = events.consume(ctx, subscriptionName, subscription, tail, eventHandlers{
 		onEvent: func(occurrence eventOccurrence) (bool, error) {
+			if occurrence.Name == eventDecisionRequested {
+				if ignoreWaitingHuman {
+					return false, nil
+				}
+				// The card is pending, but RunActor may not have published the status flip yet, so the
+				// run's own projection decides whether this is a human intervention to report.
+				return checkSnapshot()
+			}
 			var data struct {
 				Status run.RunStatus `json:"status"`
 			}
 			if json.Unmarshal(occurrence.Data, &data) != nil {
 				return false, nil
 			}
-			if !isTerminalRunStatus(data.Status) {
+			if !isTerminalRunStatus(data.Status) && data.Status != run.RunStatusWaitingHuman {
+				return false, nil
+			}
+			if data.Status == run.RunStatusWaitingHuman && ignoreWaitingHuman {
 				return false, nil
 			}
 			// The event settles the wait; the single final read below completes Outputs. Reading the
@@ -762,7 +790,7 @@ func runRunsWait(
 		if observed == "" {
 			return timeoutErr(context.DeadlineExceeded)
 		}
-		// Exactly one final no-cache read after the terminal event, so Outputs are the settled ones.
+		// Exactly one final no-cache read after the settling event, so Outputs are the settled ones.
 		final, readErr := fetchRunSnapshot(ctx, client, runID, reveal)
 		switch {
 		case readErr == nil:
@@ -838,6 +866,10 @@ func settleRunWait(
 		return fmt.Errorf("run %s FAILED", runID)
 	case run.RunStatusDeleted:
 		return fmt.Errorf("run %s was deleted", runID)
+	case run.RunStatusWaitingHuman:
+		// The settled snapshot is already on stdout; the exit code carries the "needs a human"
+		// outcome so it is never confused with a failure.
+		return &waitingHumanError{runID: runID}
 	default:
 		return fmt.Errorf("run %s ended in unexpected status %s", runID, status)
 	}

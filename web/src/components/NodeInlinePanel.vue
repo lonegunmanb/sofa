@@ -11,6 +11,7 @@ import {
 import type {
   ConversationEntry,
   DecisionCard,
+  InterjectTarget,
   LogEvent,
   NodeDetailResponse,
   PublishedArtifact,
@@ -118,6 +119,7 @@ const detailError = ref('')
 const logError = ref('')
 
 const draft = ref('')
+const interjectTarget = ref<InterjectTarget>('worker')
 const waitForConfirmation = ref(false)
 const sending = ref(false)
 const sendError = ref('')
@@ -577,6 +579,14 @@ function bubbleWaits(entry: ConversationEntry): boolean {
   return entry.kind === 'human_message' && Boolean(entry.wait_for_confirmation)
 }
 
+// Only a non-default delivery target is announced: a plain Worker interjection keeps the
+// pre-target board rendering.
+function bubbleTarget(entry: ConversationEntry): string {
+  if (entry.kind !== 'human_message') return ''
+  const target = (entry.target ?? '').trim().toLowerCase()
+  return target && target !== 'worker' ? target : ''
+}
+
 
 async function onRespond(cardId: string, payload: RespondDecisionPayload) {
   await respondDecision(cardId, payload)
@@ -592,7 +602,13 @@ async function submitInterject() {
   sending.value = true
   sendError.value = ''
   try {
-    await postBoardMessage(props.runId, props.nodeAddr, text, waitForConfirmation.value)
+    await postBoardMessage(
+      props.runId,
+      props.nodeAddr,
+      text,
+      waitForConfirmation.value,
+      interjectTarget.value
+    )
     draft.value = ''
     await loadDetail()
   } catch (err) {
@@ -933,6 +949,11 @@ async function copyWorkBranch() {
             <span class="bubble-meta mono">{{ bubbleMeta(row.entry) }}</span>
             <p>{{ bubbleText(row.entry) }}</p>
             <span v-if="bubbleWaits(row.entry)" class="badge">waits for confirmation</span>
+            <span
+              v-if="bubbleTarget(row.entry)"
+              class="badge target-badge"
+              :data-testid="`inline-target-badge-${bubbleTarget(row.entry)}`"
+            >{{ bubbleTarget(row.entry) }} only</span>
           </div>
         </template>
       </div>
@@ -981,6 +1002,11 @@ async function copyWorkBranch() {
               <span class="bubble-meta mono">{{ bubbleMeta(row.entry) }}</span>
               <p>{{ bubbleText(row.entry) }}</p>
               <span v-if="bubbleWaits(row.entry)" class="badge">waits for confirmation</span>
+              <span
+                v-if="bubbleTarget(row.entry)"
+                class="badge target-badge"
+                :data-testid="`inline-target-badge-${bubbleTarget(row.entry)}`"
+              >{{ bubbleTarget(row.entry) }} only</span>
             </div>
           </template>
         </div>
@@ -995,6 +1021,14 @@ async function copyWorkBranch() {
         placeholder="Interject on the node board…"
       />
       <div class="interject-actions">
+        <label class="field interject-target">
+          <span>Target</span>
+          <select v-model="interjectTarget" data-testid="inline-interject-target">
+            <option value="worker">Worker</option>
+            <option value="qc">QC</option>
+            <option value="both">Both</option>
+          </select>
+        </label>
         <label class="checkbox">
           <input
             v-model="waitForConfirmation"
@@ -1256,6 +1290,13 @@ async function copyWorkBranch() {
   overscroll-behavior: contain;
 }
 
+/* Children keep their intrinsic height and let the body scroll. Without this the flex algorithm
+   compresses the board stream (`min-height: 0`) and paints bubbles / decision cards over the
+   interject and rerun forms, so clicks land on the wrong control. */
+.inline-panel-body.custom-scroll > * {
+  flex-shrink: 0;
+}
+
 .inline-panel-logs-body {
   overflow: hidden;
 }
@@ -1307,6 +1348,7 @@ async function copyWorkBranch() {
 
 .inline-actions-bar {
   display: flex;
+  flex: 0 0 auto;
   flex-wrap: wrap;
   gap: 0.5rem;
   margin-bottom: 0.5rem;
@@ -1314,9 +1356,9 @@ async function copyWorkBranch() {
 
 .conversation-stream {
   display: flex;
+  flex: 0 0 auto;
   flex-direction: column;
   gap: 0.45rem;
-  min-height: 0;
 }
 
 .bubble {
@@ -1374,6 +1416,10 @@ async function copyWorkBranch() {
 .archived-section .conversation-stream {
   margin-top: 0.4rem;
   max-height: 220px;
+  /* Capped height needs its own scroller now that the stream never shrinks, otherwise the
+     archived bubbles would spill over the message/rerun forms below. */
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .rerun-form,

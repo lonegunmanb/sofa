@@ -5,6 +5,9 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+
+	"github.com/lonegunmanb/sofa/internal/git"
+	"github.com/lonegunmanb/sofa/internal/session"
 )
 
 // ErrHostWorkspaceGitUnsupported is returned when the injected git adapter cannot provide the
@@ -32,6 +35,16 @@ func hostWorkspaceGitFor(adapter any) (hostWorkspaceGit, error) {
 		return nil, ErrHostWorkspaceGitUnsupported
 	}
 	return hg, nil
+}
+
+// gitExecutableModeSetterFor returns the optional executable-mode surface of adapter. Adapters
+// without it (container fakes) simply disable the Windows-only sofa_git_chmod host tool.
+func gitExecutableModeSetterFor(adapter git.Adapter) session.GitExecutableModeSetter {
+	setter, ok := adapter.(session.GitExecutableModeSetter)
+	if !ok || setter == nil {
+		return nil
+	}
+	return setter
 }
 
 // ensureHostWorkspaceExclude writes the /.sofa/ exclude entry when the workspace already holds a

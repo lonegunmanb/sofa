@@ -355,6 +355,7 @@ export interface ConversationEntry {
   checkpoint_seq?: number
   kind: ConversationKind | string
   text?: string
+  target?: string
   wait_for_confirmation?: boolean
   card_id?: string
   decision_kind?: string
@@ -373,15 +374,21 @@ export interface BoardConversationResponse {
   pending_unreplied_human_count: number
 }
 
+/** Delivery target role of a human interjection (`worker` is the default). */
+export type InterjectTarget = 'worker' | 'qc' | 'both'
+
 /** `POST /api/v1/runs/{run_id}/nodes/{node_id}/messages` request body. */
 export interface BoardMessagePayload {
   message: string
+  /** Delivery target role: `worker` (default), `qc`, or `both`. */
+  target?: string
   wait_for_confirmation?: boolean
 }
 
 /** `POST /api/v1/runs/{run_id}/nodes/{node_id}/messages` response body (`node.EnqueueInterjectionResp`). */
 export interface BoardMessageResponse {
   id: string
+  target?: string
   wait_for_confirmation?: boolean
   status?: string
   queued_count?: number

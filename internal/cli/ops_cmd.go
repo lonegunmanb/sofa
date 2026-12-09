@@ -13,6 +13,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/server"
+	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/spf13/cobra"
 )
 
@@ -87,20 +88,25 @@ func newRunsCommand(opts Options) *cobra.Command {
 	var waitOutput string
 	var waitReveal bool
 	var waitTimeout time.Duration
+	var waitIgnoreWaitingHuman bool
 	waitCmd := &cobra.Command{
 		Use:   "wait [run_id]",
 		Short: "Block until a run reaches a terminal state and print its result",
 		Long: "Block until one run settles, using a cursor-anchored SEP-3415 stream and " +
-			"`Cache-Control: no-cache` snapshots. Reads run_id from stdin when omitted or `-`.",
+			"`Cache-Control: no-cache` snapshots. Reads run_id from stdin when omitted or `-`. " +
+			"A run that parks on a human decision prints its snapshot and exits with code 3 " +
+			"unless --ignore-waiting-human is set.",
 		Args: usageArgs(cobra.MaximumNArgs(1)),
 		RunE: func(command *cobra.Command, _ []string) error {
-			return runRunsWait(command, opts, waitCF, waitOutput, waitReveal, waitTimeout)
+			return runRunsWait(command, opts, waitCF, waitOutput, waitReveal, waitTimeout, waitIgnoreWaitingHuman)
 		},
 	}
 	bindClientFlags(waitCmd, &waitCF)
 	waitCmd.Flags().StringVar(&waitOutput, "output", "json", "output format: json or outputs")
 	waitCmd.Flags().BoolVar(&waitReveal, "reveal-sensitive", false, "reveal sensitive output values in the snapshot")
 	waitCmd.Flags().DurationVar(&waitTimeout, "timeout", 0, "maximum time to wait for a terminal state (0 = no limit)")
+	waitCmd.Flags().BoolVar(&waitIgnoreWaitingHuman, "ignore-waiting-human", false,
+		"keep waiting past WAITING_HUMAN until a terminal state")
 
 	runsCmd.AddCommand(listCmd, getCmd, waitCmd)
 	return runsCmd
@@ -308,6 +314,7 @@ func newInterjectCommand(opts Options) *cobra.Command {
 		cf      clientFlags
 		message string
 		wait    bool
+		target  string
 	)
 	cmd := &cobra.Command{
 		Use:     "interject <run_id> <node_id>",
@@ -317,6 +324,11 @@ func newInterjectCommand(opts Options) *cobra.Command {
 		RunE: func(command *cobra.Command, args []string) error {
 			if strings.TrimSpace(message) == "" {
 				return &usageError{err: errors.New("-m / --message is required")}
+			}
+			// An unknown role is a usage error, so it exits 2 before any request is sent.
+			normalizedTarget, err := session.NormalizeInterjectionTarget(target)
+			if err != nil {
+				return &usageError{err: err}
 			}
 			client, err := newAPIClient(cf, opts)
 			if err != nil {
@@ -338,6 +350,7 @@ func newInterjectCommand(opts Options) *cobra.Command {
 				fmt.Sprintf("/api/v1/runs/%s/nodes/%s/diary-messages", url.PathEscape(args[0]), url.PathEscape(args[1])),
 				node.EnqueueInterjectionReq{
 					Message:             message,
+					Target:              normalizedTarget,
 					WaitForConfirmation: wait,
 				},
 				&resp,
@@ -376,6 +389,12 @@ func newInterjectCommand(opts Options) *cobra.Command {
 	bindClientFlags(cmd, &cf)
 	cmd.Flags().StringVarP(&message, "message", "m", "", "interjection message")
 	cmd.Flags().BoolVar(&wait, "wait", false, "wait for human confirmation after agent responds")
+	cmd.Flags().StringVar(
+		&target,
+		"target",
+		"",
+		"consuming session role: worker (default), qc, or both",
+	)
 	return cmd
 }
 

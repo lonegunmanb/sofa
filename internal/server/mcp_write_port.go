@@ -334,6 +334,10 @@ func (s *Server) MCPPostBoardMessage(ctx context.Context, q mcpserver.BoardMessa
 	if message == "" {
 		return nil, invalidParamsError("message is required")
 	}
+	target, err := session.NormalizeInterjectionTarget(q.Target)
+	if err != nil {
+		return nil, invalidParamsError(err.Error())
+	}
 
 	runState, err := s.getRunStateWithRetryOnMiss(ctx, runID, func(st *run.GetRunStateResp) bool {
 		return findNodeSummary(st, nodeAddr) != nil
@@ -359,6 +363,7 @@ func (s *Server) MCPPostBoardMessage(ctx context.Context, q mcpserver.BoardMessa
 
 	resp, err := s.cfg.Backend.EnqueueInterjection(ctx, runID, canonical, &node.EnqueueInterjectionReq{
 		Message:             message,
+		Target:              target,
 		WaitForConfirmation: q.WaitForConfirmation,
 		RunPaused:           runState.ManualPaused,
 		Source:              callerSourceFromIdentity(q.Caller),
@@ -369,6 +374,7 @@ func (s *Server) MCPPostBoardMessage(ctx context.Context, q mcpserver.BoardMessa
 	result := &mcpserver.BoardMessageResult{}
 	if resp != nil {
 		result.ID = resp.ID
+		result.Target = resp.Target
 		result.Status = string(resp.Status)
 		result.Epoch = resp.Epoch
 		result.AutoResumed = resp.AutoResumed

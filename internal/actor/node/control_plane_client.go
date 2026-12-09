@@ -198,10 +198,16 @@ func (c *RemoteNodeControlPlane) ListCheckpoints(ctx context.Context) ([]checkpo
 
 // DrainInterjections atomically drains pending human interjections, translating stale epoch responses to ErrStaleEpoch.
 func (c *RemoteNodeControlPlane) DrainInterjections(ctx context.Context) ([]session.HumanInterjection, error) {
+	return c.DrainInterjectionsForRole(ctx, session.InterjectionTargetWorker)
+}
+
+// DrainInterjectionsForRole drains only the interjections aimed at one session role. A `both`
+// message is handed to each role exactly once and stays queued until every target drained it.
+func (c *RemoteNodeControlPlane) DrainInterjectionsForRole(ctx context.Context, role string) ([]session.HumanInterjection, error) {
 	if err := checkCtx(ctx); err != nil {
 		return nil, err
 	}
-	resp, err := c.stub.DrainInterjections(ensureCtx(ctx), &DrainInterjectionsReq{Epoch: c.epoch})
+	resp, err := c.stub.DrainInterjections(ensureCtx(ctx), &DrainInterjectionsReq{Epoch: c.epoch, Role: role})
 	if err != nil {
 		return nil, err
 	}

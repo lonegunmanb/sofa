@@ -4021,6 +4021,10 @@ func (stubNodeControlPlane) DrainInterjections(context.Context) ([]session.Human
 	return nil, nil
 }
 
+func (stubNodeControlPlane) DrainInterjectionsForRole(context.Context, string) ([]session.HumanInterjection, error) {
+	return nil, nil
+}
+
 func (stubNodeControlPlane) HasPendingInterjections(context.Context) (bool, error) { return false, nil }
 
 func (stubNodeControlPlane) SaveQCLedgerSnapshot(context.Context, uint64, []byte) error { return nil }

@@ -4035,6 +4035,87 @@ func TestSubmitDecisionValidatesMultiQuestionAnswers(t *testing.T) {
 	})
 }
 
+// Issue #28: a card may declare top-level `options` AND structured `questions` at the same time.
+// Submitting the legacy top-level answer together with the structured answers map must be accepted,
+// persisted, and rendered back into both the wake-up fence and the authoritative diary entry.
+func TestSubmitDecisionAcceptsMixedTopLevelAndStructuredAnswers(t *testing.T) {
+	ctx := context.Background()
+	runID := "run-mixed-answers"
+	nodeAddr := "worker.mixed-answers"
+	rig := newTestRig(t, runID, nodeAddr)
+	epoch, _ := startRunningNode(t, rig, runID, nodeAddr)
+
+	raised, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID: runID, NodeAddr: nodeAddr, Epoch: epoch,
+		Outcome: runner.NodeOutcome{
+			Status:          runner.StatusWaitingHuman,
+			DecisionRequest: multiQuestionRequest(),
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, raised.DecisionCard)
+	require.NotEmpty(t, raised.DecisionCard.Options, "the fixture declares top-level options")
+	require.NotEmpty(t, raised.DecisionCard.Questions, "the fixture also declares structured questions")
+	deckID := raised.DecisionCard.CardID
+
+	resp, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID:         deckID,
+		SelectedOption: "proceed",
+		AnswerText:     "ship it after the migration window",
+		Answers: map[string]node.DecisionAnswer{
+			"storage": {SelectedOptions: []string{"s3"}},
+			"guards":  {SelectedOptions: []string{"csp", "ticket"}, Text: "keep no-referrer"},
+		},
+	})
+	require.NoError(t, err, "a top-level answer plus a structured answers map must be accepted")
+	require.True(t, resp.Accepted)
+	require.NotNil(t, resp.Card)
+	assert.Equal(t, node.DecisionStatusAnswered, resp.Card.Status)
+	assert.Equal(t, "proceed", resp.Card.SelectedOption)
+	assert.Equal(t, "ship it after the migration window", resp.Card.AnswerText)
+	require.Len(t, resp.Card.Answers, 2)
+
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+
+	// 1) The wake-up fence keeps its single-fence contract while rendering both surfaces.
+	require.Len(t, state.PendingInterjections, 1)
+	fenced := state.PendingInterjections[0].Message
+	assert.Equal(t, 1, strings.Count(fenced, "<human_decision_response card_id=\""+deckID+"\">"))
+	assert.Equal(t, 1, strings.Count(fenced, "</human_decision_response>"))
+	assert.NotContains(t, fenced, "Human decision (")
+	assert.Contains(t, fenced, "top_level_question: Two decisions are needed before the migration can continue.")
+	assert.Contains(t, fenced, "selected_option: proceed")
+	assert.Contains(t, fenced, "answer: ship it after the migration window")
+	for _, want := range []string{
+		"question_id: storage",
+		"answer: s3",
+		"question_id: guards",
+		"answer: csp, ticket — keep no-referrer",
+	} {
+		assert.Contains(t, fenced, want)
+	}
+	topLevelIdx := strings.Index(fenced, "top_level_question:")
+	storageIdx := strings.Index(fenced, "question_id: storage")
+	require.GreaterOrEqual(t, topLevelIdx, 0)
+	require.GreaterOrEqual(t, storageIdx, 0)
+	assert.Less(t, topLevelIdx, storageIdx,
+		"the top-level answer must precede the structured question blocks")
+
+	// 2) The authoritative diary entry keeps the structured answers instead of dropping them.
+	var entry *session.ConversationEntry
+	for i := range state.Conversation {
+		if state.Conversation[i].Kind == session.ConversationKindDecisionResponse {
+			entry = &state.Conversation[i]
+		}
+	}
+	require.NotNil(t, entry, "SubmitDecision records the authoritative decision_response entry")
+	assert.Equal(t, "proceed", entry.SelectedOption)
+	assert.Contains(t, entry.Text, "ship it after the migration window")
+	assert.Contains(t, entry.Text, "storage: s3")
+	assert.Contains(t, entry.Text, "guards: csp, ticket — keep no-referrer")
+}
+
 // QC-001: the legacy top-level answer text is the operator's free-form reply and carries the
 // declared 16 KiB quota, so an oversized answer must never be persisted or re-injected.
 func TestSubmitDecisionRejectsOversizedAnswerText(t *testing.T) {

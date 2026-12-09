@@ -93,4 +93,13 @@ type QCWorkspaceRestorer interface {
 	RestoreWorkspaceToCommit(ctx context.Context, workspaceDir string, boundary QCBoundary) ([]string, error)
 }
 
+// ExecutableModeSetter is the narrow host-side surface for recording a Git executable bit on
+// filesystems that cannot persist the POSIX mode (Windows). It is deliberately not part of Adapter
+// so host-only fakes of Adapter stay untouched.
+type ExecutableModeSetter interface {
+	// SetExecutableMode stages the given workspace-relative paths and records `+x` or `-x` in the
+	// index so a later commit materializes mode 100755 or 100644.
+	SetExecutableMode(ctx context.Context, workspaceDir string, paths []string, executable bool) error
+}
+
 var _ QCWorkspaceRestorer = (*CLIAdapter)(nil)
