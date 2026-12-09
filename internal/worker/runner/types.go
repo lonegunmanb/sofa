@@ -86,6 +86,27 @@ type ArbitrationDecisionPayload struct {
 	ResultJSON        json.RawMessage            `json:"result_json,omitempty"`
 }
 
+// ArbitrationDirectiveAction is the human ruling a duo_review arbitration card produced.
+type ArbitrationDirectiveAction string
+
+const (
+	ArbitrationDirectiveApproveE2        ArbitrationDirectiveAction = "approve_e2"
+	ArbitrationDirectiveAdoptExpert1     ArbitrationDirectiveAction = "adopt_expert1"
+	ArbitrationDirectiveAdoptExpert2     ArbitrationDirectiveAction = "adopt_expert2"
+	ArbitrationDirectiveClarifyAndRework ArbitrationDirectiveAction = "clarify_and_rework"
+)
+
+// ArbitrationResumeDirective is the durable human ruling the control plane forwards to the next
+// epoch of the paused node. It is written by NodeActor.SubmitDecision and consumed by the runner.
+type ArbitrationResumeDirective struct {
+	Action             ArbitrationDirectiveAction `json:"action"`
+	SelectedExpertRole string                     `json:"selected_expert_role,omitempty"` // "expert1" | "expert2"
+	SelectedPlan       string                     `json:"selected_plan,omitempty"`        // RemediationPlan snapshot of the adopted expert
+	HumanFeedback      string                     `json:"human_feedback,omitempty"`       // trimmed SubmitDecision.AnswerText
+	TriggerRound       int                        `json:"trigger_round"`
+	ResultJSON         json.RawMessage            `json:"result_json,omitempty"` // persisted e2 terminal tool output for approve_e2
+}
+
 // NodeControlPlane abstracts epoch-fenced control-plane state for a single worker execution.
 type NodeControlPlane interface {
 	checkpoint.NodeStateStore
@@ -432,6 +453,12 @@ type NodeExecutionRequest struct {
 	// AllocatedDevices are the concrete devices the control plane leased to this execution. They are
 	// forwarded verbatim to the sandbox boundaries; empty keeps the unconstrained behaviour.
 	AllocatedDevices []sandboxspec.AllocatedDevice
+
+	// ArbitrationDirective carries the human ruling for a paused duo_review arbitration, so the next
+	// epoch can approve e2, adopt an expert plan, or rework with the human clarification.
+	ArbitrationDirective *ArbitrationResumeDirective
+	// ArbitrationCompleted marks that the single duo_review arbitration already ran for this node.
+	ArbitrationCompleted bool
 }
 
 // WorkerRunnerDeps injects external boundaries into WorkerRunner.

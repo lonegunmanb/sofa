@@ -178,7 +178,24 @@ const (
 	// DecisionKindTrapPRClosed is raised when a `trap "github_pr"` poll observes the PR closed
 	// without merge; the RunActor owns the card and offers continue_rework / abort_run.
 	DecisionKindTrapPRClosed DecisionCardKind = "trap_pr_closed"
+	// DecisionKindArbitration is raised by the duo_review arbitrator when the node pauses for a
+	// human override confirmation or a split-verdict ruling (Stage 10).
+	DecisionKindArbitration DecisionCardKind = "arbitration"
 )
+
+// ArbitrationDecisionContext is the durable duo_review evidence attached to an arbitration card so
+// the dashboard can render both expert opinions and the exact e2 result awaiting approval.
+type ArbitrationDecisionContext struct {
+	TriggerRound      int                        `json:"trigger_round"`
+	RouteReason       string                     `json:"route_reason,omitempty"`
+	SplitReason       string                     `json:"split_reason,omitempty"`
+	FailedCriteria    []string                   `json:"failed_criteria,omitempty"`
+	QCSummary         string                     `json:"qc_summary,omitempty"`
+	Expert1           *session.ArbitratorOpinion `json:"expert1,omitempty"`
+	Expert2           *session.ArbitratorOpinion `json:"expert2,omitempty"`
+	IsOverrideConfirm bool                       `json:"is_override_confirm,omitempty"`
+	ResultJSON        json.RawMessage            `json:"result_json,omitempty"`
+}
 
 // TrapOption is one selectable answer of a `trap "human"` decision card.
 type TrapOption struct {
@@ -258,9 +275,11 @@ type DecisionCard struct {
 	WidgetSHA256  string                   `json:"widget_sha256,omitempty"`
 	WidgetHTML    string                   `json:"widget_html,omitempty"`
 	Snapshot      *DecisionContextSnapshot `json:"snapshot,omitempty"`
-	CreatedAt     time.Time                `json:"created_at"`
-	UpdatedAt     time.Time                `json:"updated_at"`
-	AnsweredAt    *time.Time               `json:"answered_at,omitempty"`
+	// Arbitration carries the duo_review evidence for DecisionKindArbitration cards only.
+	Arbitration *ArbitrationDecisionContext `json:"arbitration,omitempty"`
+	CreatedAt   time.Time                   `json:"created_at"`
+	UpdatedAt   time.Time                   `json:"updated_at"`
+	AnsweredAt  *time.Time                  `json:"answered_at,omitempty"`
 }
 
 // InterjectionStatus tracks delivery and wait_for_confirmation acknowledgment for human interjections.
