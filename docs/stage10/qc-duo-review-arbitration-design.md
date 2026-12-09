@@ -134,14 +134,18 @@ arbitrator "duo_review" "default" {
 - `/.sofa/session-store/{expert1,expert2}`（读写 `:rw`）
 - `/.sofa/tool-ipc/{expert1,expert2}`（读写 `:rw`，`0711`）
 
-### 4.2 非 Linux 并发插件端口映射
+### 4.2 非 Linux 并发插件端口映射（贯通容器、Sidecar 与 `exec_runner` 全链路）
 
 - **Linux 宿主机**：`go-plugin` 走 `/.sofa/plugin` 挂载目录内的独立 Unix Socket 文件（每次会话随机命名），`expert1` 与 `expert2` 天然并发。
-- **Windows / macOS 宿主机**：当前 `NodeContainerSpec.PublishPluginPort` 仅映射单个容器端口 `ContainerPluginPort = 19500`。扩展 `NodeContainerSpec.ExtraPluginPorts []int`（配置了 `arbitrator` 时固定为 `[19501, 19502]`），容器启动时追加 `-p 127.0.0.1::19501 -p 127.0.0.1::19502`，并经 `inspectPublishedPort` 返回 `NodeContainerHandle.ExtraHostPluginPorts map[int]int`，供 `expert1`（`19501`）与 `expert2`（`19502`）真正并发拨号互不抢占。
+- **Windows / macOS 宿主机**：
+  1. 扩展 `NodeContainerSpec.ExtraPluginPorts []int`（配置 `arbitrator` 时固定 `[19501, 19502]`），常规容器在 `podman.go`、开启 `container_nesting` 时在 `sidecar.go` 同步追加 `-p 127.0.0.1::19501 -p 127.0.0.1::19502`，并通过 `e.Port(ctx, name, port)` + `parseHostPort` 回填 `NodeContainerHandle.ExtraHostPluginPorts map[int]int`；
+  2. 扩展 `ExecRunnerSpec.ContainerPluginPort int`（默认 `19500`），使 `buildContainerHandshakeEnv` 按角色注入 `PLUGIN_MIN_PORT`/`PLUGIN_MAX_PORT`（`19501` 或 `19502`），并同步更新 `PluginToHost`/`HostToPlugin` 的端口重写；
+  3. 扩展 `NodeContainerTarget.Role(phase)` 正确识别 `"expert1"` / `"expert2"`，使 `ContainerSessionLauncher.Launch` 路由至对应 `/.sofa/harness/{expert1,expert2}` 与端口。
 
-### 4.3 宿主模式（`runtime = "host"`）只读克隆隔离
+### 4.3 宿主模式（`runtime = "host"`）只读克隆隔离与并发屏障
 
-宿主模式下，为 `expert1` 与 `expert2` 各自独立创建浅克隆 `<execRoot>/expert1-workspace-r<n>` 与 `<execRoot>/expert2-workspace-r<n>`（完全复用 `prepareHostQCWorkspace` 的 `git clone --depth=1 --no-local` + 未提交变更同步 + artifacts/imports 复制 + 双重基线篡改检测），确保两个并发专家既不能改写主工作区，也不会互相干扰。
+- 宿主模式下，为 `expert1` 与 `expert2` 各自独立创建浅克隆 `<execRoot>/expert1-workspace-r<n>` 与 `<execRoot>/expert2-workspace-r<n>`（禁止共用 `qc-workspace-r%d`），沿用双重基线篡改检测；
+- 容器模式下，`captureContainerQCGuard` / `verify` 与 `reapNodeContainerProcesses` 必须在双专家 `errgroup.Wait()` 并发屏障外侧统一执行一次，避免先退出的一方误杀兄弟专家进程或竞态修改 Git 索引；专家态检测到任何工作区写入**一律返回 error**（不降级为 warning）。
 
 ---
 
@@ -149,7 +153,7 @@ arbitrator "duo_review" "default" {
 
 ### 5.1 工具契约：`sofa_arbitrator_submit_opinion`
 
-专家会话注册在只读门禁下（复用 `isReadOnlyBuiltInTool` 与只读工作区约束，禁止一切写文件/改代码操作），且必须通过 `sofa_arbitrator_submit_opinion` 终止回合：
+专家会话的只读保证与 `RunQCPhase` 对齐（提示词只读契约 + 只读工作区隔离克隆 / 快照篡改校验失败报错，**不套用**仅用于 Work Gate 1 冻结的 `isReadOnlyBuiltInTool`），允许专家运行只读检查命令（如 `git diff`/`git log`）与已注册的只读自定义工具，且必须通过 `sofa_arbitrator_submit_opinion` 终止回合：
 
 ```go
 type ArbitratorEvidence struct {
@@ -218,33 +222,29 @@ type DuoReviewOutcome struct {
 
 ### 6.1 `NodeActor` 新增 `DecisionKindArbitration`
 
-- `DecisionCard.Kind = "arbitration"`，随 `DecisionCard` 持久化 `Arbitration *ArbitrationDecisionContext`（含 `TriggerRound`、`RouteReason`、`SplitReason`、`FailedCriteria`、`QCSummary`、`Expert1`、`Expert2`、`IsOverrideConfirm`）。
+- `DecisionCard.Kind = "arbitration"`，`Category = "release-gate"`（复用既有宿主专属最高优分类），`Tags = ["qc", "duo-review"]`（符合 `DecisionTagPattern` 禁止下划线规则），随 `DecisionCard` 持久化 `Arbitration *ArbitrationDecisionContext`（含 `TriggerRound`、`RouteReason`、`SplitReason`、`FailedCriteria`、`QCSummary`、`Expert1`、`Expert2`、`IsOverrideConfirm`、`ResultJSON`）。
 - 可选动作 ID（固定枚举，前后端共用）：
   - `approve_e2` — 「直接放行 `e2` 通关」
   - `adopt_expert1` — 「采纳 `expert1` 方案跑 `e3`」（仅在 `IsOverrideConfirm == false` 时出现）
   - `adopt_expert2` — 「采纳 `expert2` 方案跑 `e3`」（仅在 `IsOverrideConfirm == false` 时出现）
-  - `clarify_and_rework` — 「补充人工澄清说明后重跑」（必填非空 `feedback`）
-- `SubmitDecision` 校验合法性后，在 `NodeState` 中落盘 `PendingArbitrationDirective *ArbitrationResumeDirective` 并按既有恢复路径拉起新 epoch，将其透传至 `StartNodeReq.ArbitrationDirective`。
+  - `clarify_and_rework` — 「补充人工澄清说明后重跑」（必填非空 `answer_text`）
+- 挂起期间拦截看板自由发言（`EnqueueInterjection`）自动代答，强制经 `SubmitDecision` 解决；校验通过后在 `NodeState` 持久化 `PendingArbitrationDirective` 与 `ArbitrationCompleted = true` 并拉起新 epoch 透传至 `StartNodeReq`。
 
 ### 6.2 `WorkerRunner` 恢复路径与无记忆新 QC
 
 | `ArbitrationResumeDirective.Action` | `WorkerRunner` 行为 | `e3` 无记忆新 QC 提示词 |
 | :--- | :--- | :--- |
-| `approve_e2` | **直通发布模式**：从 `e2` 暂停 checkpoint 恢复工作树，**跳过 Work 与 QC**，直接执行 Step 3（发布不可变 `artifacts` + 推送 `work_branch`）并收敛 `SUCCEEDED` | 不运行 QC |
-| `adopt_expert1` / `adopt_expert2` | 剥离原 QC 的 `RepairHint`，注入选定专家的 `RemediationPlan`（及可选人类备注）启动 `e3` Work | 强制新建无记忆 QC Session，并**显式写入人类已拍板采纳 `expert1`/`expert2` 的方案及方案正文，要求新 QC 严格按该方案验收** |
-| `clarify_and_rework` | 剥离原 QC 的 `RepairHint`，注入人类澄清说明启动 `e3` Work | 强制新建无记忆 QC Session，并**显式写入人类澄清说明，要求新 QC 严格按人类澄清标准验收** |
+| `approve_e2` | **轻量直通发布模式**：在拉起容器之前短路，从 `e2` 暂停 checkpoint 恢复工作树并还原 `ResultJSON`，**跳过容器启动、Work 与 QC**，直接执行 Step 3（发布不可变 `artifacts` + 推送 `work_branch`）并收敛 `SUCCEEDED` | 不运行 QC |
+| `adopt_expert1` / `adopt_expert2` | 剥离原 QC 的 `RepairHint`，注入选定专家的 `RemediationPlan`（及可选人类备注）启动 `e3` Work | 先 `QCLedger.SupersedeAllOpenIssues` 归档旧 Blocker，再建无记忆新 QC Session，并**显式写入人类已拍板采纳 `expert1`/`expert2` 的方案及方案正文，要求新 QC 严格按该方案验收** |
+| `clarify_and_rework` | 剥离原 QC 的 `RepairHint`，注入人类澄清说明启动 `e3` Work | 先 `QCLedger.SupersedeAllOpenIssues` 归档旧 Blocker，再建无记忆新 QC Session，并**显式写入人类澄清说明，要求新 QC 严格按人类澄清标准验收** |
 
 ---
 
 ## 7. Web UI 干预面板（`web/`）
 
-复用 `POST /api/v1/decisions/{id}/respond`（零新 HTTP 端点）：
-- 无极 DAG 画布对 `WAITING_HUMAN` 节点（含 `arbitration` 决策）保持 100% 亮度常亮高亮提醒；
-- `DecisionCardItem.vue` 与 `NodeInspectorDrawer.vue` 识别 `card.kind === 'arbitration'`，以结构化三栏/卡片展示：
-  - **原 QC 拒稿条款与摘要**
-  - **`expert1` 诊断**（`verdict` badge + `failed_criteria` + `file:line` 依据 + 修复方案摘要）
-  - **`expert2` 诊断**（同构）
-- 底部提供明确的一键按钮：
-  - 「直接放行 `e2` 通关」（提交 `selected_option = "approve_e2"`）
-  - 「采纳 `expert1` 方案跑 `e3`」 / 「采纳 `expert2` 方案跑 `e3`」（提交对应 option，可选备注）
-  - 「补充人工澄清说明后重跑」（展开必填文本框，提交 `selected_option = "clarify_and_rework"` + `feedback`）。
+复用 `POST /api/v1/decisions/{id}/respond`（零新 HTTP 端点，负载为 `{ selected_option, answer_text }`）：
+- 无极 DAG 画布（`DagCanvas.vue`）对 `WAITING_HUMAN` 节点在常规、Spotlight 与**搜索框非空**状态下均保持 100% 亮度常亮高亮提醒；
+- `DecisionCardItem.vue`、`NodeInlinePanel.vue`（对 `arbitration` 卡片禁用 `useCustomAnswer`）与 `NodeInspectorDrawer.vue` 识别 `card.kind === 'arbitration'`，以结构化三栏/卡片展示原 QC 拒稿条款、`expert1` 与 `expert2` 诊断，并在底部提供一键按钮：
+  - 「直接放行 `e2` 通关」（提交 `{ selected_option: "approve_e2" }`）
+  - 「采纳 `expert1` 方案跑 `e3`」 / 「采纳 `expert2` 方案跑 `e3`」（提交对应 `selected_option`，可选 `answer_text`）
+  - 「补充人工澄清说明后重跑」（展开必填文本框，提交 `{ selected_option: "clarify_and_rework", answer_text }`）。

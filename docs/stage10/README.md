@@ -5,7 +5,7 @@
 > - **100% 向后兼容红线**：当 `qc.arbitrator` 省略或为 `null` 时，所有既有 `worker` / `dynamic_worker` / `serialized_worker` 的 QC、协商、返工与 `fallback` 行为**必须与当前版本逐字节一致，零行为变化**。
 > - 在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写任何生产/测试代码之前，下游 Agent **必须逐字通读**本总纲、上位架构设计真源 [qc-duo-review-arbitration-design.md](./qc-duo-review-arbitration-design.md) 以及对应编号的保姆级分片蓝图（`152`–`159`），**严禁自由发挥、跳步合并切片或自创字段/报错文案**。
 > - **跨模块隔离与存量保护红线（违反任意一条立即阻断提交）**：
->   1. **零新增 Actor、零调度器改动**：不新增任何 Dapr Actor；严禁修改 `MergeActor`、`ProcessRegistryActor`、`RunActor`、`ConfigActor`、`MCPEventJournalActor` 与 `internal/third_party/wontonsched`；所有双专家只读会诊均在当前 `WorkerRunner` 所属宿主机/Sandbox 内并发执行，状态机挂起与人工恢复复用既有 `NodeActor` 的 `WAITING_HUMAN` + `DecisionCard` + `POST /api/v1/decisions/{id}/respond` 链路；
+>   1. **零新增 Actor、零调度器改动、Actor 改动严格收敛到声明式白名单**：不新增任何 Dapr Actor；严禁修改 `MergeActor`、`ProcessRegistryActor`、`MCPEventJournalActor` 与 `internal/third_party/wontonsched`；对 `RunActor`（仅 `run_actor.go` 非执行态声明式资源白名单登记 `"arbitrator"`，与 `"action"`/`"trap"` 同级）与 `ConfigActor`（仅 `plan_refs.go` 零信任引用收集扫描 `qc.arbitrator` / `qc.arbitrator_config` 以提取异构专家凭据）**仅允许上述白名单级最小改动**，严禁修改其调度/编排状态机；所有双专家只读会诊均在当前 `WorkerRunner` 所属宿主机/Sandbox 内并发执行，状态机挂起与人工恢复复用既有 `NodeActor` 的 `WAITING_HUMAN` + `DecisionCard` + `POST /api/v1/decisions/{id}/respond` 链路；
 >   2. **严禁重造 `golden` 原生能力**：`arbitrator` 块注册、解码、`for_each`、`depends_on`、`precondition`、`variable`/`locals` 全部委托 `github.com/lonegunmanb/golden`；
 >   3. **单切片严格按序交付**：必须按 `152 → 153 → 154 → 155 → 156 → 157 → 158 → 159` 拓扑顺序逐片实现、跑通 `gofmt` + `go vet ./...` + `go test ./... -count=1`（前端切片附加 Vitest），每完成一片立即独立 `git commit` & `git push`。
 
@@ -28,8 +28,8 @@
    - 直接复用 `internal/session.QCIssue` 既有字段边界：未达标判定由 `(Criterion, Code, Message, Path, Evidence)` 承载，修改建议由独立字段 `RepairHint` 承载；进入仲裁驱动的 `e3` 时，引擎**物理剥离**全部 `RepairHint`，只保留未达标条款清单并注入仲裁修复指令。
 5. **同容器 / 同宿主只读并发会诊与双端端口隔离**：
    - `NodeContainerSpec` 扩展 `NodeExpert1Role = "expert1"` 与 `NodeExpert2Role = "expert2"` 角色目录挂载（`HarnessDir`、`SessionStoreDir`、`ToolsDir`、`SkillsDir`、`ToolIPCDir`）；
-   - Linux 下 `go-plugin` 复用 `/.sofa/plugin` Unix Socket 天然并发；非 Linux（Windows/macOS）容器额外映射 `19501`（`expert1`）与 `19502`（`expert2`）两个插件端口，实现全平台真并发；
-   - 宿主模式（`runtime = "host"`）为 `expert1`、`expert2` 各自建立独立只读 git 浅克隆（`expert1-workspace` / `expert2-workspace`）并沿用双重基线篡改检测，容器模式沿用只读工作区与篡改校验。
+   - Linux 下 `go-plugin` 复用 `/.sofa/plugin` Unix Socket 天然并发；非 Linux（Windows/macOS）容器（含 `container_nesting` 的 `sidecar.go`）额外映射 `19501`（`expert1`）与 `19502`（`expert2`）两个插件端口，并通过 `ExecRunnerSpec.ContainerPluginPort` 贯通容器内 `PLUGIN_MIN_PORT`/`PLUGIN_MAX_PORT`、`PluginToHost`/`HostToPlugin` 与 `NodeContainerTarget.Role(phase)`，实现全平台真并发；
+   - 并发进程收割（`reapNodeContainerProcesses`）与容器态篡改守卫必须在双专家 `errgroup.Wait()` 屏障外侧统一执行一次，且专家态检测到写入一律返回 error（绝不降级为 warning）；宿主模式（`runtime = "host"`）为 `expert1`、`expert2` 各自建立独立只读 git 浅克隆（`expert1-workspace-r<n>` / `expert2-workspace-r<n>`）并沿用双重基线篡改检测。
 6. **专家结构化结论工具 `sofa_arbitrator_submit_opinion`**：
    - 每个专家在只读会话内独立审查 **Spec（`prompt` + `criteria`）+ `e2` 工作树 + 最近一次 Gatekeeper 真实输出 + 原 QC 拒稿账本**，禁止修改任何文件、禁止跨专家对话，必须调用 `sofa_arbitrator_submit_opinion` 提交结构化结论：
      - `verdict`: `"overrule_qc"` | `"uphold_qc"`
@@ -44,15 +44,15 @@
    - **场景 3（意见分裂，熔断喊人）**：以下任一情况立即挂起 `WAITING_HUMAN` 停止烧 Token：
      1. 一挺一反（`expert1.verdict != expert2.verdict`）；
      2. 两人均 `uphold_qc`，但归一化后的 `failed_criteria` 集合**不一致**（连哪条 Spec 没达标都未对齐）。
-8. **无记忆新 QC + 人类拍板方案同步告知**：
-   - 凡经仲裁（场景 1 自动进入，或场景 3 人类选择采纳某专家/补充澄清）进入 `e3` 并在 `fresh_qc_after_arbitration == true` 时，完工后必须启动**全新无状态 QC Session**（清空 `SessionID`，不继承 `e1`/`e2` 对话记忆），仅喂入 **Spec + 最新 Gatekeeper 结果 + 最终 Git Diff**；
+8. **无记忆新 QC + `QCLedger` 未决项归档 + 人类拍板方案同步告知**：
+   - 凡经仲裁（场景 1 自动进入，或场景 3 人类选择采纳某专家/补充澄清）进入 `e3` 并在 `fresh_qc_after_arbitration == true` 时，启动新 QC 前**必须先调用 `QCLedger.SupersedeAllOpenIssues("superseded_by_arbitration", qcRound)` 并持久化快照**（解除旧 Blocker 对 `sofa_qc_submit_verdict(decision="pass")` 的死锁阻塞），随后启动**全新无状态 QC Session**（清空 `SessionID`，不继承 `e1`/`e2` 对话记忆），仅喂入 **Spec + 最近一次 Gatekeeper 通过态摘要 + `BaseSHA..HEAD` 最终 Git Diff（带字节上限截断）**；
    - **关键约束**：若 `e3` 由人类拍板触发（采纳 `expert1`、采纳 `expert2` 或补充人工澄清说明），必须把**人类最终拍板的方案/澄清内容明确写入无记忆新 QC 的提示词**，要求新 QC **严格按照人类选定的方案验收**，防止新 QC 反向否决人类决议。
-9. **单次仲裁上限 + `approve_e2` 直通发布模式**：
-   - 同一节点一次执行（含因仲裁挂起恢复后的 `e3`）最多触发 **1 次** `duo_review`；若 `e3` 仍被无记忆新 QC 打回并耗尽 `max_qc_rounds`，直接走既有 `fallback(on = ["qc_exhausted"])` 或 `FAILED`，绝不二次拉起专家。
-   - 人类在 `WAITING_HUMAN` 选择 **「直接放行 `e2` 通关」**（`approve_e2`）后，节点唤醒进入**直通发布模式**：从 `e2` 暂停 checkpoint 恢复工作树，**跳过 Work 与 QC 会话**，直接完成 `artifact` 发布与 `work_branch` 推送并收敛为 `SUCCEEDED`。
-10. **复用既有 Decision API 与 Web UI 干预面板**：
-    - `NodeActor` 新增 `DecisionKindArbitration`，通过既有 `POST /api/v1/decisions/{id}/respond` 受理结构化选项（`approve_e2` / `adopt_expert1` / `adopt_expert2` / `clarify_and_rework`）；
-    - Vue 3 `DecisionCardItem.vue` 与 `NodeInspectorDrawer.vue` 原地展示三方分歧摘要（原 QC 拒稿条款 vs `expert1` vs `expert2` 结论与 `file:line` 依据）及一键拍板按钮，且 `WAITING_HUMAN` 节点在无极 DAG 画布保持 100% 亮度常亮提醒。
+9. **单次仲裁上限 + `approve_e2` 轻量直通发布模式**：
+   - `NodeState` 独立持久化 `ArbitrationCompleted bool`（仅在 `ResetForRerun`/`AdvanceForRework` 时清零）与 `PendingArbitrationDirective`（在收到新 `WAITING_HUMAN` 或终态时立即清零，崩溃重试时保留），确保即便 `e3` 途中再次人工暂停也不重放旧指令、不二次触发专家；若 `e3` 仍被无记忆新 QC 打回并耗尽 `max_qc_rounds`，直接走既有 `fallback(on = ["qc_exhausted"])` 或 `FAILED`。
+   - 人类在 `WAITING_HUMAN` 选择 **「直接放行 `e2` 通关」**（`approve_e2`）后，节点唤醒在**拉起容器前**短路进入**轻量直通发布模式**：从 `e2` 暂停 checkpoint 恢复工作树、还原持久化的 `e2` `ResultJSON`，**跳过容器启动、Work 与 QC 会话**，直接完成 `artifact` 发布与 `work_branch` 推送并收敛为 `SUCCEEDED`。
+10. **复用既有 Decision API（`answer_text` + `release-gate`）与 Web UI 干预面板**：
+    - `NodeActor` 新增 `DecisionKindArbitration`（`Category = "release-gate"`，`Tags = ["qc", "duo-review"]`），拦截看板自由发言自动代答，完全复用既有 `POST /api/v1/decisions/{id}/respond` 的 `selected_option` + `answer_text` 契约（零自创字段）；
+    - Vue 3 `DecisionCardItem.vue`、`NodeInlinePanel.vue`（禁用 `useCustomAnswer`）与 `NodeInspectorDrawer.vue` 原地展示三方分歧摘要及一键拍板按钮，且 `DagCanvas.vue` 对 `WAITING_HUMAN` 节点在常规、Spotlight 与**搜索框非空**状态下均保持 100% 亮度常亮提醒。
 
 ---
 
