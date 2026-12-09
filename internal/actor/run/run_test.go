@@ -7231,6 +7231,94 @@ worker "still_pending" {
 		"WAITING_HUMAN worker with a pending decision card must stay WAITING_HUMAN")
 }
 
+// TestRunActor_MergeOfMergesUsesPositiveSourceEpoch proves that when a merge node lists an
+// upstream merge node in its sources, RunActor passes the upstream merge's MergeEpoch (>= 1)
+// as SourceEpoch rather than its zero CurrentEpoch.
+func TestRunActor_MergeOfMergesUsesPositiveSourceEpoch(t *testing.T) {
+	t.Parallel()
+	h := newRunHarness(t, "run-merge-of-merges")
+
+	meta, _ := buildAndStoreSofaPlan(t, h.ctx, h.blobStore, h.runID, map[string]string{
+		"main.sofa.hcl": `
+source "repo" {
+  url    = "https://github.com/example/sofa.git"
+  branch = "main"
+}
+sandbox "dev" {
+  runtime = "podman"
+  image   = "golang:1.25"
+}
+harness "copilot" {}
+
+worker "w1" {
+  upstream      = source.repo
+  model         = "gpt-5"
+  system_prompt = "w1"
+}
+
+merge "sub" {
+  upstream = source.repo
+  sandbox  = sandbox.dev
+  sources  = [worker.w1]
+}
+
+merge "top" {
+  upstream = source.repo
+  sandbox  = sandbox.dev
+  sources  = [merge.sub]
+}
+`,
+	})
+
+	startResp, err := h.runClient.StartRun(h.ctx, &run.StartRunReq{
+		RunID:       h.runID,
+		PlanBlobKey: meta.Key,
+		PlanSHA256:  meta.SHA256,
+	})
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted)
+
+	// Complete worker.w1 -> enqueues into merge.sub.
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
+
+	// Complete merge.sub -> RunActor must now enqueue merge.sub into merge.top with SourceEpoch >= 1.
+	subTarget, err := merge.EffectiveTargetBranch(h.runID, "merge.sub")
+	require.NoError(t, err)
+	_, err = h.runActor.OnMergeCandidateResult(h.ctx, &merge.MergeCandidateNotification{
+		RunID:          h.runID,
+		MergeNodeAddr:  "merge.sub",
+		MergeEpoch:     1,
+		SourceNodeAddr: "worker.w1",
+		SourceEpoch:    1,
+		TargetBranch:   subTarget,
+		Result: runner.MergeCandidateResult{
+			Status:          runner.MergeStatusSucceeded,
+			TargetBranch:    subTarget,
+			MergedCommitSHA: shaW2,
+			LatestTargetSHA: shaW2,
+		},
+	})
+	require.NoError(t, err)
+	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "test"})
+	require.NoError(t, err)
+
+	// Inspect the EnqueueCandidate call sent for merge.top.
+	h.mergeCtrl.mu.Lock()
+	var topReq *merge.EnqueueCandidateReq
+	for i := range h.mergeCtrl.enqueued {
+		req := h.mergeCtrl.enqueued[i]
+		if req.MergeNodeAddr == "merge.top" && req.SourceNodeAddr == "merge.sub" {
+			cp := req
+			topReq = &cp
+		}
+	}
+	h.mergeCtrl.mu.Unlock()
+
+	require.NotNil(t, topReq, "merge.top must enqueue upstream merge.sub")
+	assert.GreaterOrEqual(t, topReq.SourceEpoch, uint64(1),
+		"upstream merge source must supply positive MergeEpoch as SourceEpoch, not zero CurrentEpoch")
+}
+
 // ctyAddress reads the `address` attribute of a plan resource reference value.
 func ctyAddress(t *testing.T, value cty.Value) string {
 	t.Helper()

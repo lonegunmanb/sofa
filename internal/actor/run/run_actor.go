@@ -5012,7 +5012,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	}
 
 	srcRec := st.Nodes[notice.SourceNodeAddr]
-	if notice.SourceEpoch > 0 && srcRec != nil && srcRec.CurrentEpoch > notice.SourceEpoch {
+	if notice.SourceEpoch > 0 && srcRec != nil && mergeCandidateEpoch(srcRec) > notice.SourceEpoch {
 		a.mu.Unlock()
 		accepted := notice.Result.Status == runner.MergeStatusReworkSource
 		return &OnMergeCandidateResultResp{Accepted: accepted, IgnoredStale: true, RunStatus: st.Status}, nil
@@ -5057,7 +5057,7 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 		a.mu.Unlock()
 		return &OnMergeCandidateResultResp{Accepted: false, IgnoredStale: true, RunStatus: st.Status}, nil
 	}
-	if notice.SourceEpoch > 0 && srcRec != nil && srcRec.CurrentEpoch > notice.SourceEpoch {
+	if notice.SourceEpoch > 0 && srcRec != nil && mergeCandidateEpoch(srcRec) > notice.SourceEpoch {
 		accepted := notice.Result.Status == runner.MergeStatusReworkSource
 		a.mu.Unlock()
 		return &OnMergeCandidateResultResp{Accepted: accepted, IgnoredStale: true, RunStatus: st.Status}, nil
@@ -7183,7 +7183,7 @@ func collectMergeCandidateSources(
 			if rec.Status == node.StatusSucceeded && rec.WorkBranch != "" {
 				out = append(out, mergeCandidateSource{
 					canonAddr:  rec.CanonicalAddress,
-					epoch:      rec.CurrentEpoch,
+					epoch:      mergeCandidateEpoch(rec),
 					workBranch: rec.WorkBranch,
 				})
 			}
@@ -7215,6 +7215,22 @@ func collectMergeCandidateSources(
 		}
 	}
 	return out
+}
+
+// mergeCandidateEpoch returns the authoritative positive epoch of a merge source node.
+// Merge nodes advance MergeEpoch rather than CurrentEpoch, so a merge-of-merges source
+// must report MergeEpoch (defaulting to 1) instead of its zero CurrentEpoch.
+func mergeCandidateEpoch(rec *nodeStateRecord) uint64 {
+	if rec == nil {
+		return 0
+	}
+	if rec.Kind == "merge" {
+		if rec.MergeEpoch > 0 {
+			return rec.MergeEpoch
+		}
+		return 1
+	}
+	return rec.CurrentEpoch
 }
 
 func areLocalDepsSucceeded(
