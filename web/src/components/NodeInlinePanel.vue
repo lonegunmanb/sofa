@@ -164,6 +164,9 @@ let detailGen = 0
 let logGen = 0
 let unmounted = false
 let boardRefreshTimer: ReturnType<typeof setTimeout> | null = null
+// Bumped after every full row-buffer replacement (`loadLogs`) so an active `LogTable` follower
+// re-pins even when the refreshed rows reuse the same keys/tail signature.
+const logRevision = ref(0)
 
 function isFormattedLine(item: LogEvent | FormattedLogLine): item is FormattedLogLine {
   return (
@@ -292,6 +295,7 @@ async function loadLogs(tail: boolean) {
     accumulator.push(eventLog)
     publishLogs()
     ingestLive()
+    logRevision.value += 1
     logError.value = ''
   } catch (err) {
     if (unmounted || gen !== logGen) return
@@ -802,6 +806,7 @@ async function copyWorkBranch() {
       <LogTable
         :lines="logs"
         :compact="true"
+        :revision="logRevision"
         :active="activeTab === 'logs' && active !== false && !fullscreen"
       />
     </section>
@@ -1075,7 +1080,7 @@ async function copyWorkBranch() {
             Close
           </button>
         </header>
-        <LogTable :lines="logs" :active="fullscreen" />
+        <LogTable :lines="logs" :revision="logRevision" :active="fullscreen" />
       </div>
     </Teleport>
 

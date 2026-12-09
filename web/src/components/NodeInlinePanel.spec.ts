@@ -1592,3 +1592,36 @@ describe('NodeInlinePanel waiting-human default tab (issue #19)', () => {
     wrapper.unmount()
   })
 })
+
+// Issue #41: a manual Refresh replaces every rendered row (fresh keys) while the tail signature can
+// stay identical, so the embedded table must be told to re-pin its active follower explicitly.
+describe('NodeInlinePanel log refresh pinning (issue #41)', () => {
+  it('re-pins the embedded viewer to the newest row after a manual Refresh', async () => {
+    apiMocks.getNode.mockResolvedValue(nodeDetail({ status: 'RUNNING', decision_cards: [] }))
+    const wrapper = mountPanel()
+    await flushPromises()
+
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+    Object.defineProperty(viewer, 'scrollHeight', { value: 1000, configurable: true })
+    Object.defineProperty(viewer, 'clientHeight', { value: 100, configurable: true })
+    viewer.scrollTop = 1000
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(wrapper.find('[data-testid="log-jump-latest"]').exists()).toBe(false)
+
+    // The replacement remounts the rows and drops the offset to the top before a follow frame ran.
+    // The refreshed payload is byte-identical, so the tail signature cannot reveal the replacement.
+    viewer.scrollTop = 0
+    await wrapper.find('[data-testid="inline-refresh"]').trigger('click')
+    await flushPromises()
+    await nextTick()
+    await new Promise((resolve) => setTimeout(resolve, 20))
+
+    expect(viewer.scrollTop).toBe(1000)
+    expect(wrapper.find('[data-testid="log-jump-latest"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('passes the full-replacement revision to both embedded and fullscreen tables', () => {
+    expect(panelSource).toContain(':revision="logRevision"')
+  })
+})

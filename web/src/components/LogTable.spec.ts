@@ -950,3 +950,102 @@ describe('LogTable follow engine hardening (issue #29)', () => {
     }
   })
 })
+
+// Issue #41: the compact inline terminal still dropped follow when the windowed rows slid past
+// `windowSize` (Chrome scroll anchoring pulling `scrollTop` up) and when a manual Refresh replaced
+// every row with fresh keys while the tail signature stayed identical.
+describe('LogTable compact sliding-window and refresh follow (issue #41)', () => {
+  it('disables browser scroll anchoring on the log viewer', () => {
+    const start = logTableSource.indexOf('.log-viewer {')
+    expect(start).toBeGreaterThanOrEqual(0)
+    const css = logTableSource.slice(start, logTableSource.indexOf('}', start))
+    expect(css).toContain('overflow-anchor: none')
+  })
+
+  it('keeps following when window eviction past windowSize pulls scrollTop up with H_new >= H_old', async () => {
+    const wrapper = mount(LogTable, {
+      props: { lines: [line(0), line(1), line(2)], active: true, windowSize: 3, compact: true },
+      attachTo: document.body
+    })
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+    const metrics = viewport(viewer, { scrollHeight: 1000, clientHeight: 100 })
+    viewer.scrollTop = 1000
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(false)
+
+    // A fourth line evicts line 0 from the three-row window; the row count stays flat while the
+    // first key advances, and the content grows (H_new = 1200 >= H_old = 1000).
+    await wrapper.setProps({ lines: [line(0), line(1), line(2), line(3)] })
+    await nextTick()
+
+    // Scroll anchoring pulls the offset up even though the operator never scrolled.
+    metrics.scrollHeight = 1200
+    viewer.scrollTop = 880
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(false)
+
+    await waitForFrame()
+    expect(viewer.scrollTop).toBe(1200)
+    expect(pill(wrapper).exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('treats an eviction shift as passive but still honours a real scroll-away afterwards', async () => {
+    const wrapper = mount(LogTable, {
+      props: { lines: [line(0), line(1), line(2)], active: true, windowSize: 3, compact: true },
+      attachTo: document.body
+    })
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+    const metrics = viewport(viewer, { scrollHeight: 1000, clientHeight: 100 })
+    viewer.scrollTop = 1000
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+
+    await wrapper.setProps({ lines: [line(0), line(1), line(2), line(3)] })
+    await nextTick()
+    metrics.scrollHeight = 1200
+    viewer.scrollTop = 880
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    await waitForFrame()
+    expect(viewer.scrollTop).toBe(1200)
+
+    // A second upward move with no content shift is genuine user intent and must pause follow.
+    viewer.scrollTop = 600
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(true)
+    wrapper.unmount()
+  })
+
+  it('re-pins to the latest line after a full replacement even when keys and tail signature match', async () => {
+    const rows = [line(0), line(1)]
+    const wrapper = mount(LogTable, {
+      props: { lines: rows, active: true, revision: 0 },
+      attachTo: document.body
+    })
+    const viewer = wrapper.find('[data-testid="node-log-viewer"]').element as HTMLElement
+    const metrics = viewport(viewer, { scrollHeight: 1000, clientHeight: 100 })
+    viewer.scrollTop = 1000
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(false)
+
+    // Refresh hands back an equivalent array (same keys, same tail) and remounts the rows, which
+    // resets the viewport to the top before any follow frame can observe the new tail.
+    await wrapper.setProps({ lines: [line(0), line(1)], revision: 1 })
+    await nextTick()
+    viewer.scrollTop = 0
+    await wrapper.find('[data-testid="node-log-viewer"]').trigger('scroll')
+    expect(pill(wrapper).exists()).toBe(false)
+
+    await waitForFrame()
+    expect(viewer.scrollTop).toBe(metrics.scrollHeight)
+    expect(pill(wrapper).exists()).toBe(false)
+
+    // Following continues for subsequent appends.
+    await wrapper.setProps({ lines: [line(0), line(1), line(2)], revision: 1 })
+    metrics.scrollHeight = 1300
+    await nextTick()
+    await waitForFrame()
+    expect(viewer.scrollTop).toBe(1300)
+    expect(pill(wrapper).exists()).toBe(false)
+    wrapper.unmount()
+  })
+})
