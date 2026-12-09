@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
 	"slices"
 	"strings"
 	"sync"
@@ -1929,7 +1930,11 @@ func TestPodmanEngineMultiRuntimeDispatch(t *testing.T) {
 			})
 			assert.Equal(t, tc.wantPluginMount, pluginMounted, "only runtimes sharing a bind-mounted UDS carry /.sofa/plugin")
 			if tc.wantPortPublish {
-				assertFlagPair(t, run.args, "-p", "127.0.0.1::19500")
+				wantPublish := "127.0.0.1::19500"
+				if goruntime.GOOS == "windows" && tc.runtimeName == sandboxspec.GVisorRuntime {
+					wantPublish = "19500"
+				}
+				assertFlagPair(t, run.args, "-p", wantPublish)
 				assert.Equal(t, 55001, handle.HostPluginPort)
 			} else {
 				assert.Empty(t, collectFlagValues(run.args, "-p"))
@@ -2340,7 +2345,11 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			assert.False(t, slices.ContainsFunc(primaryArgs, func(a string) bool {
 				return strings.HasPrefix(a, "--network=container:")
 			}), "two MicroVMs cannot share one network namespace")
-			assertFlagPair(t, primaryArgs, "-p", "127.0.0.1::19500")
+			wantPublish := "127.0.0.1::19500"
+			if goruntime.GOOS == "windows" && tc.sandboxRuntime == sandboxspec.GVisorRuntime {
+				wantPublish = "19500"
+			}
+			assertFlagPair(t, primaryArgs, "-p", wantPublish)
 			assert.NotContains(t, primaryArgs, "--privileged")
 			assert.NotContains(t, primaryArgs, "--cap-add", "the primary sandbox stays zero-privilege")
 			// The primary sandbox itself still runs on the isolated kernel.

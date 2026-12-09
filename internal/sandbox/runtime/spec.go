@@ -540,7 +540,7 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 	// An isolated-kernel primary keeps its own network namespace, so it publishes the plugin port
 	// itself; only the shared-netns sidecar path owns that publication.
 	if layout.PublishPluginPort && (sidecarName == "" || iso != nil) {
-		args = append(args, "-p", fmt.Sprintf("127.0.0.1::%d", ContainerPluginPort))
+		args = append(args, "-p", pluginPortPublishFlag(layout.Sandbox.Runtime, runtime.GOOS))
 	}
 	if ep := strings.TrimSpace(layout.Entrypoint); ep != "" {
 		args = append(args, "--entrypoint", ep)
@@ -847,4 +847,16 @@ func cleanBundleCommandArg(raw string) (string, bool) {
 		return cleaned, true
 	}
 	return "", false
+}
+
+// pluginPortPublishFlag returns the `-p` argument used to expose ContainerPluginPort.
+// On Windows + Rancher Desktop (WSL2), rancher-desktop-guestagent fails to rewrite CNI-DNAT
+// `-d 127.0.0.1/32` rules for gVisor (`runsc`), causing Windows-originated TCP connections to
+// reset. Omitting the `127.0.0.1:` prefix on Windows gVisor lets CNI portmap accept host-switch
+// traffic directly; the plugin listener still enforces mandatory per-session RSA-4096 mTLS.
+func pluginPortPublishFlag(sandboxRuntime, goos string) string {
+	if goos == "windows" && strings.EqualFold(strings.TrimSpace(sandboxRuntime), sandboxspec.GVisorRuntime) {
+		return strconv.Itoa(ContainerPluginPort)
+	}
+	return fmt.Sprintf("127.0.0.1::%d", ContainerPluginPort)
 }
