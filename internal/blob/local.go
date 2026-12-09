@@ -140,7 +140,7 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, expectedS
 	if err := os.MkdirAll(filepath.Dir(metaPath), 0o700); err != nil {
 		return ObjectMeta{}, fmt.Errorf("create metadata parent directory: %w", err)
 	}
-	if err := os.Rename(tmpDataPath, objPath); err != nil {
+	if err := renameFile(tmpDataPath, objPath); err != nil {
 		return ObjectMeta{}, fmt.Errorf("commit blob object %q: %w", key, err)
 	}
 	cleanupData = false
@@ -148,7 +148,7 @@ func (s *LocalStore) Put(ctx context.Context, key string, r io.Reader, expectedS
 		return ObjectMeta{}, fmt.Errorf("restrict blob object permissions: %w", err)
 	}
 
-	if err := os.Rename(tmpMetaPath, metaPath); err != nil {
+	if err := renameFile(tmpMetaPath, metaPath); err != nil {
 		return ObjectMeta{}, fmt.Errorf("commit blob metadata %q: %w", key, err)
 	}
 	cleanupMeta = false
@@ -180,7 +180,7 @@ func (s *LocalStore) Get(ctx context.Context, key string, expectedSHA256 string)
 		s.mu.RUnlock()
 		return nil, ObjectMeta{}, err
 	}
-	f, err := os.Open(objPath)
+	f, err := openBlobFile(objPath)
 	s.mu.RUnlock()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -341,11 +341,16 @@ func pruneEmptyParents(baseDir, dir string) {
 }
 
 func readMetaFile(key, metaPath string) (ObjectMeta, error) {
-	data, err := os.ReadFile(metaPath)
+	f, err := openBlobFile(metaPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return ObjectMeta{}, fmt.Errorf("%w: %s", ErrNotFound, key)
 		}
+		return ObjectMeta{}, fmt.Errorf("read blob metadata %q: %w", key, err)
+	}
+	data, readErr := io.ReadAll(f)
+	closeErr := f.Close()
+	if err := errors.Join(readErr, closeErr); err != nil {
 		return ObjectMeta{}, fmt.Errorf("read blob metadata %q: %w", key, err)
 	}
 	var meta ObjectMeta

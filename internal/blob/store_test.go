@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/lonegunmanb/sofa/internal/blob"
@@ -248,6 +249,134 @@ func TestLocalStoreMetaSidecarCollision(t *testing.T) {
 	assert.ErrorIs(t, err, blob.ErrNotFound)
 	_, err = store.Stat(ctx, "dir/item.meta.json")
 	assert.ErrorIs(t, err, blob.ErrNotFound)
+}
+
+// TestLocalStoreOverwriteWhileReaderOpen pins the Issue #36 Windows contract:
+// replacing an object must succeed while another caller still holds the previous
+// version open, and that caller must keep streaming the bytes it opened.
+func TestLocalStoreOverwriteWhileReaderOpen(t *testing.T) {
+	ctx := context.Background()
+	store, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+
+	key := "runs/race/open-reader.bin"
+	oldPayload := []byte("old-version-payload-that-must-stay-readable")
+	newPayload := []byte("new-version-payload-that-replaces-it")
+
+	oldDigest := sha256Of(oldPayload)
+	_, err = store.Put(ctx, key, bytes.NewReader(oldPayload), oldDigest)
+	require.NoError(t, err)
+
+	// Hold the old version open across the overwrite.
+	oldReader, oldMeta, err := store.Get(ctx, key, oldDigest)
+	require.NoError(t, err)
+	require.Equal(t, oldDigest, oldMeta.SHA256)
+
+	newDigest := sha256Of(newPayload)
+	_, err = store.Put(ctx, key, bytes.NewReader(newPayload), newDigest)
+	require.NoError(t, err, "Put must replace an object while a reader has it open")
+
+	oldBytes, err := io.ReadAll(oldReader)
+	require.NoError(t, err)
+	require.NoError(t, oldReader.Close())
+	assert.Equal(t, oldPayload, oldBytes, "open reader must keep the version it opened")
+
+	newReader, newMeta, err := store.Get(ctx, key, newDigest)
+	require.NoError(t, err)
+	assert.Equal(t, newDigest, newMeta.SHA256)
+	newBytes, err := io.ReadAll(newReader)
+	require.NoError(t, err)
+	require.NoError(t, newReader.Close())
+	assert.Equal(t, newPayload, newBytes)
+}
+
+// TestLocalStoreConcurrentPutGetSameKeyStress repeatedly overwrites one key while
+// concurrent readers open, verify, read and close it. It must finish with zero
+// errors on both Linux (inode replacement) and Windows (FILE_SHARE_DELETE
+// replacement), proving Get never observes a torn object/metadata pair.
+func TestLocalStoreConcurrentPutGetSameKeyStress(t *testing.T) {
+	ctx := context.Background()
+	store, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+
+	key := "runs/race/overwrite.bin"
+	seed := bytes.Repeat([]byte("seed-"), 256)
+	_, err = store.Put(ctx, key, bytes.NewReader(seed), sha256Of(seed))
+	require.NoError(t, err)
+
+	const (
+		writerCount = 4
+		readerCount = 4
+		writerIters = 60
+	)
+
+	var writers sync.WaitGroup
+	var readers sync.WaitGroup
+	stop := make(chan struct{})
+	errCh := make(chan error, writerCount*writerIters+readerCount)
+	var reads atomic.Int64
+
+	recordErr := func(err error) {
+		select {
+		case errCh <- err:
+		default:
+		}
+	}
+
+	for r := 0; r < readerCount; r++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+				}
+				rc, meta, getErr := store.Get(ctx, key, "")
+				if getErr != nil {
+					recordErr(fmt.Errorf("concurrent Get: %w", getErr))
+					return
+				}
+				data, readErr := io.ReadAll(rc)
+				closeErr := rc.Close()
+				if err := errors.Join(readErr, closeErr); err != nil {
+					recordErr(fmt.Errorf("concurrent read: %w", err))
+					return
+				}
+				if got := sha256Of(data); got != meta.SHA256 {
+					recordErr(fmt.Errorf("concurrent read digest mismatch: metadata %s, bytes %s", meta.SHA256, got))
+					return
+				}
+				reads.Add(1)
+			}
+		}()
+	}
+
+	for w := 0; w < writerCount; w++ {
+		writers.Add(1)
+		go func(id int) {
+			defer writers.Done()
+			for i := 0; i < writerIters; i++ {
+				repeat := 1 + i%8
+				payload := bytes.Repeat([]byte(fmt.Sprintf("writer-%d-iter-%d|", id, i)), repeat)
+				if _, putErr := store.Put(ctx, key, bytes.NewReader(payload), sha256Of(payload)); putErr != nil {
+					recordErr(fmt.Errorf("concurrent Put: %w", putErr))
+					return
+				}
+			}
+		}(w)
+	}
+
+	writers.Wait()
+	close(stop)
+	readers.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+	assert.Positive(t, reads.Load(), "readers must have observed at least one complete version")
 }
 
 func TestLocalStoreConcurrency(t *testing.T) {
