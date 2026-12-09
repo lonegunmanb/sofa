@@ -163,8 +163,8 @@ func TestWorkersListTable(t *testing.T) {
 	assert.Contains(t, cpuRow, "cpu-1-host/linux")
 	assert.Contains(t, cpuRow, "10.0.0.11")
 	assert.Contains(t, cpuRow, "HEALTHY")
-	// Taints render as an ascending comma-joined list to the right of STATUS.
-	assert.Contains(t, cpuRow, "HEALTHY canary,upgrading 3.5 / 16.0")
+	// Taints render as an ascending comma-joined list between NESTED_VIRT and CPU.
+	assert.Contains(t, cpuRow, "canary,upgrading 3.5 / 16.0")
 	assert.Contains(t, cpuRow, "3.5 / 16.0")
 	assert.Contains(t, cpuRow, "3.0 / 16.0")
 	assert.Contains(t, cpuRow, "0/0/0")

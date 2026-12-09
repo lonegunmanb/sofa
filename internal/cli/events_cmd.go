@@ -721,7 +721,7 @@ func runRunsWait(
 	// cursor. The decision card alone is not authoritative: its event is reconciled against the
 	// run projection before it can settle the wait.
 	subscriptionName, subscription := eventSubscription(
-		[]string{eventRunStateChanged, eventDecisionRequested}, "", runID, "", nil)
+		[]string{eventRunStateChanged, eventDecisionRequested}, "", runID, "", "", false, nil)
 
 	tail, err := events.tail(ctx, subscriptionName, subscription)
 	if err != nil {
