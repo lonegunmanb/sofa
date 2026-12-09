@@ -66,6 +66,7 @@ type Service interface {
 	MCPRespondDecision(ctx context.Context, q RespondDecisionQuery) (*DecisionResolutionView, error)
 	MCPUpsertVars(ctx context.Context, q UpsertVarsQuery) (*VarsWriteResult, error)
 	MCPDeleteVar(ctx context.Context, q DeleteVarQuery) (*VarsWriteResult, error)
+	MCPUpdateWorkerTaints(ctx context.Context, q UpdateWorkerTaintsQuery) (*WorkerTaintsResult, error)
 }
 
 // CallerIdentity is the trusted caller provenance derived from the MCP handshake. The server port
@@ -218,6 +219,26 @@ type VarsWriteResult struct {
 	Scope     string   `json:"scope"`
 	Namespace string   `json:"namespace,omitempty"`
 	Names     []string `json:"names"`
+}
+
+// UpdateWorkerTaintsQuery mutates one worker's taint set. Mode is one of set, add or remove; set
+// replaces (an empty list clears), add unions, remove subtracts.
+type UpdateWorkerTaintsQuery struct {
+	ProcessID string         `json:"process_id"`
+	Mode      string         `json:"mode"`
+	Taints    []string       `json:"taints"`
+	Caller    CallerIdentity `json:"caller,omitempty"`
+}
+
+// WorkerTaintsResult is the projection after one taint mutation. Taint slices are always non-nil.
+type WorkerTaintsResult struct {
+	ProcessID      string   `json:"process_id"`
+	Status         string   `json:"status"`
+	Taints         []string `json:"taints"`
+	PreviousTaints []string `json:"previous_taints"`
+	ActiveSlots    int      `json:"active_slots"`
+	MaxConcurrency int      `json:"max_concurrency"`
+	Drained        bool     `json:"drained"`
 }
 
 // RunListQuery filters the run list projection.

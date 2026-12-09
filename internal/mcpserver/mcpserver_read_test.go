@@ -1307,7 +1307,7 @@ func TestMCPReadTools_LogTailCapSensitiveMaskAndDecisionDeeplink(t *testing.T) {
 	cs := connectMCP(t, f, mcpTestToken)
 	ctx := context.Background()
 
-	t.Run("tool list is the seven read-only tools plus the eleven write tools", func(t *testing.T) {
+	t.Run("tool list is the seven read-only tools plus the twelve write tools", func(t *testing.T) {
 		res, err := cs.ListTools(ctx, nil)
 		require.NoError(t, err)
 		var readOnly, writable []string
@@ -1330,8 +1330,8 @@ func TestMCPReadTools_LogTailCapSensitiveMaskAndDecisionDeeplink(t *testing.T) {
 			"sofa_list_vars",
 			"sofa_query_node_logs",
 		}, readOnly)
-		// Slice 117 adds exactly eleven control-plane write tools; none of them may claim to be
-		// read-only, otherwise a client could auto-approve a mutation.
+		// Slice 117 added eleven control-plane write tools and slice 148 added the twelfth;
+		// none of them may claim to be read-only, otherwise a client could auto-approve a mutation.
 		assert.Equal(t, []string{
 			"sofa_delete_run",
 			"sofa_delete_var",
@@ -1343,6 +1343,7 @@ func TestMCPReadTools_LogTailCapSensitiveMaskAndDecisionDeeplink(t *testing.T) {
 			"sofa_rerun_node",
 			"sofa_respond_decision",
 			"sofa_resume_run",
+			"sofa_update_worker_taints",
 			"sofa_upsert_vars",
 		}, writable)
 	})

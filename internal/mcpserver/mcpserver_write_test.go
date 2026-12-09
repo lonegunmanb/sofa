@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http/httptest"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -40,6 +41,8 @@ type writeFakeService struct {
 	lastUpsert    mcpserver.UpsertVarsQuery
 	lastDelete    mcpserver.DeleteVarQuery
 	lastRunDelete mcpserver.RunLifecycleQuery
+	lastTaints    mcpserver.UpdateWorkerTaintsQuery
+	workerTaints  map[string][]string
 }
 
 // writeFakeReadService satisfies the ten read methods slice 116 needs. The write tests never read.
@@ -204,6 +207,99 @@ func (f *writeFakeService) MCPDeleteVar(_ context.Context, q mcpserver.DeleteVar
 	return &mcpserver.VarsWriteResult{Scope: q.Scope, Namespace: q.Namespace, Names: []string{q.Name}}, nil
 }
 
+func (f *writeFakeService) MCPUpdateWorkerTaints(_ context.Context, q mcpserver.UpdateWorkerTaintsQuery) (*mcpserver.WorkerTaintsResult, error) {
+	f.record(q)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.lastTaints = q
+	if f.workerTaints == nil {
+		f.workerTaints = map[string][]string{"gpu-1": {"upgrading"}}
+	}
+	previous := append([]string{}, f.workerTaints[q.ProcessID]...)
+	next := append([]string{}, q.Taints...)
+	switch q.Mode {
+	case "add":
+		next = append(previous, q.Taints...)
+	case "remove":
+		keep := make([]string, 0, len(previous))
+		for _, token := range previous {
+			if !containsToken(q.Taints, token) {
+				keep = append(keep, token)
+			}
+		}
+		next = keep
+	}
+	sort.Strings(next)
+	next = dedupeTokens(next)
+	f.workerTaints[q.ProcessID] = next
+	taints := append([]string{}, next...)
+	if taints == nil {
+		taints = []string{}
+	}
+	previousTaints := append([]string{}, previous...)
+	if previousTaints == nil {
+		previousTaints = []string{}
+	}
+	return &mcpserver.WorkerTaintsResult{
+		ProcessID:      q.ProcessID,
+		Status:         "IDLE",
+		Taints:         taints,
+		PreviousTaints: previousTaints,
+		ActiveSlots:    0,
+		MaxConcurrency: 2,
+		Drained:        len(taints) > 0,
+	}, nil
+}
+
+// MCPWorkerCapacity mirrors the production projection so the update tool and the resource stay
+// consistent inside the protocol-level tests.
+func (f *writeFakeService) MCPWorkerCapacity(context.Context) (json.RawMessage, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.workerTaints == nil {
+		f.workerTaints = map[string][]string{"gpu-1": {"upgrading"}}
+	}
+	ids := make([]string, 0, len(f.workerTaints))
+	for id := range f.workerTaints {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	workers := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		taints := append([]string{}, f.workerTaints[id]...)
+		if taints == nil {
+			taints = []string{}
+		}
+		workers = append(workers, map[string]any{
+			"process_id":  id,
+			"taints":      taints,
+			"tainted":     len(taints) > 0,
+			"status":      "IDLE",
+			"empty_slots": 2,
+		})
+	}
+	return json.Marshal(map[string]any{"workers": workers, "pending_claims": []any{}})
+}
+
+func containsToken(tokens []string, token string) bool {
+	for _, candidate := range tokens {
+		if candidate == token {
+			return true
+		}
+	}
+	return false
+}
+
+func dedupeTokens(tokens []string) []string {
+	out := make([]string, 0, len(tokens))
+	for _, token := range tokens {
+		if len(out) == 0 || out[len(out)-1] != token {
+			out = append(out, token)
+		}
+	}
+	return out
+}
+
 func (f *writeFakeService) record(q any) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -285,6 +381,7 @@ func TestMCPWriteTools_ProtocolSurface(t *testing.T) {
 		"sofa_respond_decision",
 		"sofa_upsert_vars",
 		"sofa_delete_var",
+		"sofa_update_worker_taints",
 	}
 	for _, name := range wantWrite {
 		tool, ok := byName[name]
@@ -313,6 +410,11 @@ func TestMCPWriteTools_ProtocolSurface(t *testing.T) {
 		require.True(t, byName[name].Annotations.DestructiveHint != nil && *byName[name].Annotations.DestructiveHint,
 			"tool %s must be destructive", name)
 	}
+
+	// Taint updates are idempotent (set/add/remove converge) and never destructive.
+	taintsTool := byName["sofa_update_worker_taints"]
+	assert.True(t, taintsTool.Annotations.IdempotentHint)
+	assert.Nil(t, taintsTool.Annotations.DestructiveHint)
 
 	// The diverge base_mode enum must never contain a value that does not exist in the domain.
 	schema, err := json.Marshal(byName["sofa_diverge_node"].InputSchema)
@@ -403,6 +505,78 @@ func TestMCPWriteTools_LifecycleToolsDelegateAllEleven(t *testing.T) {
 
 	// Every tool reached its port method; sofa_delete_run is called twice to cover no_wait.
 	assert.Equal(t, 12, svc.callCount())
+}
+
+// TestMCPWriteTools_UpdateWorkerTaints drives the twelfth write tool through every mode and proves
+// the worker capacity resource observes the same mutation.
+func TestMCPWriteTools_UpdateWorkerTaints(t *testing.T) {
+	svc := &writeFakeService{}
+	session := newWriteMCPFixture(t, svc)
+
+	added := callTool(t, session, "sofa_update_worker_taints", map[string]any{
+		"process_id": "gpu-1",
+		"mode":       "add",
+		"taints":     []any{"b", "a"},
+	})
+	assert.Equal(t, "gpu-1", added["process_id"])
+	assert.Equal(t, "IDLE", added["status"])
+	assert.Equal(t, []any{"a", "b", "upgrading"}, added["taints"])
+	assert.Equal(t, []any{"upgrading"}, added["previous_taints"])
+	assert.Equal(t, float64(2), added["max_concurrency"])
+	assert.Equal(t, true, added["drained"])
+	assert.Equal(t, "add", svc.lastTaints.Mode)
+	assert.Equal(t, "sofa-write-test", svc.lastTaints.Caller.ClientName)
+
+	res, err := session.ReadResource(context.Background(), &mcp.ReadResourceParams{URI: "sofa://workers/capacity"})
+	require.NoError(t, err)
+	require.Len(t, res.Contents, 1)
+	var capacity map[string]any
+	require.NoError(t, json.Unmarshal([]byte(res.Contents[0].Text), &capacity))
+	workers, ok := capacity["workers"].([]any)
+	require.True(t, ok)
+	require.Len(t, workers, 1)
+	assert.Equal(t, []any{"a", "b", "upgrading"}, workers[0].(map[string]any)["taints"])
+
+	removed := callTool(t, session, "sofa_update_worker_taints", map[string]any{
+		"process_id": "gpu-1",
+		"mode":       "remove",
+		"taints":     []any{"upgrading"},
+	})
+	assert.Equal(t, []any{"a", "b"}, removed["taints"])
+	assert.Equal(t, []any{"a", "b", "upgrading"}, removed["previous_taints"])
+
+	cleared := callTool(t, session, "sofa_update_worker_taints", map[string]any{
+		"process_id": "gpu-1",
+		"mode":       "set",
+		"taints":     []any{},
+	})
+	assert.Equal(t, []any{}, cleared["taints"])
+	assert.Equal(t, false, cleared["drained"])
+
+	set := callTool(t, session, "sofa_update_worker_taints", map[string]any{
+		"process_id": "gpu-1",
+		"mode":       "set",
+		"taints":     []any{"z", "y"},
+	})
+	assert.Equal(t, []any{"y", "z"}, set["taints"])
+
+	for name, args := range map[string]map[string]any{
+		"blank process id":    {"process_id": "  ", "mode": "set"},
+		"unknown mode":        {"process_id": "gpu-1", "mode": "toggle"},
+		"empty add taints":    {"process_id": "gpu-1", "mode": "add", "taints": []any{}},
+		"invalid taint token": {"process_id": "gpu-1", "mode": "add", "taints": []any{"bad token"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := session.CallTool(context.Background(), &mcp.CallToolParams{
+				Name:      "sofa_update_worker_taints",
+				Arguments: args,
+			})
+			require.Error(t, err)
+			var rpcErr *jsonrpc.Error
+			require.True(t, errors.As(err, &rpcErr), "expected a *jsonrpc.Error, got %T: %v", err, err)
+			assert.EqualValues(t, jsonrpc.CodeInvalidParams, rpcErr.Code)
+		})
+	}
 }
 
 // TestMCPWriteTools_ForbiddenAndFuseAreTopLevelJSONRPCErrors pins the protocol-level error contract.

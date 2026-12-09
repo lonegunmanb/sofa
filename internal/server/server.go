@@ -281,6 +281,8 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 			authed.Post("/runs/{run_id}/artifacts/{artifact_id}/preview-ticket", s.handleMintPreviewTicket)
 
 			authed.Get("/workers", s.handleListWorkers)
+			authed.Put("/workers/{process_id}/taints", s.handlePutWorkerTaints)
+			authed.Patch("/workers/{process_id}/taints", s.handlePatchWorkerTaints)
 
 			authed.Get("/decisions", s.handleListDecisions)
 			authed.Get("/decisions/{id}", s.handleGetDecision)
