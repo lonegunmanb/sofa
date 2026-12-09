@@ -4855,3 +4855,273 @@ func TestScrubDecisionRequestRedactsEveryField(t *testing.T) {
 	copied.Options[0] = "mutated"
 	assert.Contains(t, original.Options[0], secret)
 }
+
+// taintAwareRegistry mirrors the slice-145 ProcessRegistryActor taint contract closely enough
+// for daemon-level tests: a NEW process adopts RegisterProcessReq.Taints, a live process
+// capacity refresh preserves the stored taints, UpdateTaints mutates them, and Heartbeat echoes
+// the authoritative snapshot with TaintsKnown separating "empty" from "unknown".
+type taintAwareRegistry struct {
+	mu            sync.Mutex
+	procs         map[string]*taintAwareProcess
+	registrations []registry.RegisterProcessReq
+	registerHook  func(req registry.RegisterProcessReq) error
+	rejected      int
+}
+
+type taintAwareProcess struct {
+	status registry.ProcessStatus
+	taints []string
+}
+
+func newTaintAwareRegistry() *taintAwareRegistry {
+	return &taintAwareRegistry{procs: make(map[string]*taintAwareProcess)}
+}
+
+func (f *taintAwareRegistry) RegisterProcess(_ context.Context, req *registry.RegisterProcessReq) (*registry.RegisterProcessResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.registrations = append(f.registrations, *req)
+	if f.registerHook != nil {
+		if err := f.registerHook(*req); err != nil {
+			f.rejected++
+			return nil, err
+		}
+	}
+	rec, ok := f.procs[req.ProcessID]
+	if !ok {
+		f.procs[req.ProcessID] = &taintAwareProcess{
+			status: registry.StatusHealthy,
+			taints: slices.Clone(req.Taints),
+		}
+		return &registry.RegisterProcessResp{Registered: true, Status: registry.StatusHealthy}, nil
+	}
+	if rec.status == registry.StatusDead {
+		return &registry.RegisterProcessResp{Registered: false, Status: registry.StatusDead}, nil
+	}
+	// A same-process capacity refresh keeps the control-plane taint snapshot.
+	rec.status = registry.StatusHealthy
+	return &registry.RegisterProcessResp{Registered: true, Status: registry.StatusHealthy}, nil
+}
+
+func (f *taintAwareRegistry) Heartbeat(_ context.Context, req *registry.HeartbeatReq) (*registry.HeartbeatResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.procs[req.ProcessID]
+	if !ok {
+		return &registry.HeartbeatResp{
+			Status:        registry.StatusDead,
+			FenceRequired: true,
+			TaintsKnown:   false,
+		}, nil
+	}
+	if rec.status == registry.StatusDead {
+		return &registry.HeartbeatResp{
+			Status:        registry.StatusDead,
+			FenceRequired: true,
+			TaintsKnown:   true,
+			Taints:        slices.Clone(rec.taints),
+		}, nil
+	}
+	return &registry.HeartbeatResp{
+		Status:      registry.StatusHealthy,
+		TaintsKnown: true,
+		Taints:      slices.Clone(rec.taints),
+	}, nil
+}
+
+func (f *taintAwareRegistry) ReleaseSlot(_ context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error) {
+	return &registry.ReleaseSlotResp{Released: true}, nil
+}
+
+func (f *taintAwareRegistry) updateTaints(t *testing.T, pid string, taints []string) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.procs[pid]
+	require.True(t, ok, "updateTaints for unknown process %q", pid)
+	rec.taints = slices.Clone(taints)
+}
+
+func (f *taintAwareRegistry) markDead(t *testing.T, pid string) {
+	t.Helper()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.procs[pid]
+	require.True(t, ok, "markDead for unknown process %q", pid)
+	rec.status = registry.StatusDead
+}
+
+func (f *taintAwareRegistry) taints(pid string) []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	rec, ok := f.procs[pid]
+	if !ok {
+		return nil
+	}
+	return slices.Clone(rec.taints)
+}
+
+func (f *taintAwareRegistry) registrationsFor(pid string) []registry.RegisterProcessReq {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var out []registry.RegisterProcessReq
+	for _, req := range f.registrations {
+		if req.ProcessID == pid {
+			out = append(out, req)
+		}
+	}
+	return out
+}
+
+// TestWorkerDaemonStartupTaintsRegisterOnFirstHeartbeatWindow pins that InitialTaints are sent
+// atomically on the first RegisterProcess and that a genuine process restart (a brand-new
+// WorkerDaemon with no InitialTaints) never inherits the previous process's dynamic taints.
+func TestWorkerDaemonStartupTaintsRestartClearsDynamicTaints(t *testing.T) {
+	t.Parallel()
+
+	reg := newTaintAwareRegistry()
+	first, err := daemon.New(daemon.Options{
+		ProcessID:         "pid-boot-1",
+		DevMode:           true,
+		Registry:          reg,
+		HeartbeatInterval: time.Hour,
+	})
+	require.NoError(t, err)
+	require.NoError(t, first.Start(context.Background()))
+	assert.Empty(t, reg.taints("pid-boot-1"), "a worker started without taints must register none")
+	require.NoError(t, first.Stop(context.Background()))
+
+	// An operator taints the worker dynamically and only then the OS process is killed.
+	reg.updateTaints(t, "pid-boot-1", []string{"upgrading"})
+
+	// A real restart allocates a fresh process_id and declares no startup taints.
+	second, err := daemon.New(daemon.Options{
+		ProcessID:         "pid-boot-2",
+		DevMode:           true,
+		Registry:          reg,
+		HeartbeatInterval: time.Hour,
+	})
+	require.NoError(t, err)
+	require.NoError(t, second.Start(context.Background()))
+	t.Cleanup(func() { _ = second.Stop(context.Background()) })
+
+	assert.Empty(t, reg.taints("pid-boot-2"), "a restarted worker without --taint must never resurrect disk-persisted taints")
+	regs := reg.registrationsFor("pid-boot-2")
+	require.Len(t, regs, 1)
+	assert.Empty(t, regs[0].Taints)
+}
+
+// TestWorkerDaemonSelfFenceInheritsDynamicTaints covers the network-partition self-heal path:
+// a taint applied while the worker was unreachable (even after the control plane marked it DEAD)
+// must be carried onto the rotated process_id because the OS process never restarted.
+func TestWorkerDaemonSelfFenceInheritsDynamicTaints(t *testing.T) {
+	t.Parallel()
+
+	reg := newTaintAwareRegistry()
+	d, err := daemon.New(daemon.Options{
+		ProcessID:         "pid-live",
+		DevMode:           true,
+		Registry:          reg,
+		HeartbeatInterval: 5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	require.NoError(t, d.Start(context.Background()))
+	t.Cleanup(func() { _ = d.Stop(context.Background()) })
+
+	// The operator taints the worker during the partition; the DEAD heartbeat response is the
+	// first authoritative snapshot the daemon sees, and it must be synced BEFORE rotating.
+	reg.updateTaints(t, "pid-live", []string{"upgrading"})
+	reg.markDead(t, "pid-live")
+
+	require.Eventually(t, func() bool {
+		rotated := d.ProcessID()
+		return rotated != "pid-live" && len(reg.taints(rotated)) == 1
+	}, 3*time.Second, 5*time.Millisecond)
+
+	rotated := d.ProcessID()
+	assert.NotEqual(t, "pid-live", rotated)
+	assert.Equal(t, []string{"upgrading"}, reg.taints(rotated), "selfFenceAndRotate must preserve operator-applied taints")
+	regs := reg.registrationsFor(rotated)
+	require.NotEmpty(t, regs)
+	assert.Equal(t, []string{"upgrading"}, regs[len(regs)-1].Taints)
+}
+
+// TestWorkerDaemonSelfFencePreservesTaintsAcrossUnknownReRegistration covers the first
+// re-registration timing out: the next heartbeat for the rotated (unknown) process_id reports
+// TaintsKnown=false, which must NEVER clear the in-memory snapshot.
+func TestWorkerDaemonSelfFencePreservesTaintsAcrossUnknownReRegistration(t *testing.T) {
+	t.Parallel()
+
+	reg := newTaintAwareRegistry()
+	var failedOnce atomic.Bool
+	reg.registerHook = func(req registry.RegisterProcessReq) error {
+		if req.ProcessID != "pid-resilient" && failedOnce.CompareAndSwap(false, true) {
+			return errors.New("transient register timeout")
+		}
+		return nil
+	}
+
+	d, err := daemon.New(daemon.Options{
+		ProcessID:         "pid-resilient",
+		DevMode:           true,
+		Registry:          reg,
+		HeartbeatInterval: 5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	require.NoError(t, d.Start(context.Background()))
+	t.Cleanup(func() { _ = d.Stop(context.Background()) })
+
+	reg.updateTaints(t, "pid-resilient", []string{"upgrading"})
+	reg.markDead(t, "pid-resilient")
+
+	require.Eventually(t, func() bool {
+		reg.mu.Lock()
+		defer reg.mu.Unlock()
+		if reg.rejected == 0 {
+			return false
+		}
+		for pid, rec := range reg.procs {
+			if pid != "pid-resilient" && rec.status == registry.StatusHealthy && len(rec.taints) == 1 {
+				return true
+			}
+		}
+		return false
+	}, 3*time.Second, 5*time.Millisecond)
+
+	rotated := d.ProcessID()
+	assert.NotEqual(t, "pid-resilient", rotated)
+	assert.Equal(t, []string{"upgrading"}, reg.taints(rotated),
+		"a TaintsKnown=false heartbeat must not wipe the preserved taint snapshot")
+}
+
+// TestWorkerDaemonSelfFenceInheritsClearedStartupTaints pins the reverse direction: a boot taint
+// the operator removed at runtime must stay removed after a rotation.
+func TestWorkerDaemonSelfFenceInheritsClearedStartupTaints(t *testing.T) {
+	t.Parallel()
+
+	reg := newTaintAwareRegistry()
+	d, err := daemon.New(daemon.Options{
+		ProcessID:         "pid-boot-taint",
+		DevMode:           true,
+		InitialTaints:     []string{"boot-taint"},
+		Registry:          reg,
+		HeartbeatInterval: 5 * time.Millisecond,
+	})
+	require.NoError(t, err)
+	require.NoError(t, d.Start(context.Background()))
+	t.Cleanup(func() { _ = d.Stop(context.Background()) })
+
+	assert.Equal(t, []string{"boot-taint"}, reg.taints("pid-boot-taint"),
+		"startup taints must be registered atomically on the first RegisterProcess")
+
+	// The operator clears all taints while the worker is alive.
+	reg.updateTaints(t, "pid-boot-taint", []string{})
+	reg.markDead(t, "pid-boot-taint")
+
+	require.Eventually(t, func() bool {
+		return d.ProcessID() != "pid-boot-taint"
+	}, 3*time.Second, 5*time.Millisecond)
+
+	rotated := d.ProcessID()
+	assert.Empty(t, reg.taints(rotated), "a cleared boot taint must never resurrect after selfFenceAndRotate")
+}

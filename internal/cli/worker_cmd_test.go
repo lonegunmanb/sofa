@@ -1688,3 +1688,176 @@ func TestWorkerAdvertiseIPFlagRegistered(t *testing.T) {
 	require.NotNil(t, flag, "worker must register --advertise-ip")
 	assert.Contains(t, flag.Usage, "SOFA_WORKER_ADVERTISE_IP")
 }
+
+func TestResolveWorkerTaints(t *testing.T) {
+	t.Parallel()
+
+	envWith := func(value string) func(string) (string, bool) {
+		return func(key string) (string, bool) {
+			if key == EnvWorkerTaints {
+				return value, true
+			}
+			return "", false
+		}
+	}
+	unset := func(string) (string, bool) { return "", false }
+
+	cases := []struct {
+		name        string
+		flagValues  []string
+		flagChanged bool
+		lookup      func(string) (string, bool)
+		want        []string
+		wantErr     bool
+	}{
+		{name: "nothing declared", lookup: unset},
+		{name: "nil lookup", lookup: nil},
+		{name: "env normalized and deduped", lookup: envWith("b,a,b"), want: []string{"a", "b"}},
+		{name: "blank env is an empty set", lookup: envWith("   ")},
+		{name: "flag beats env", flagValues: []string{"c", "d,c"}, flagChanged: true, lookup: envWith("a"), want: []string{"c", "d"}},
+		{name: "comma separated flag", flagValues: []string{"b,a"}, flagChanged: true, lookup: unset, want: []string{"a", "b"}},
+		{name: "explicit empty flag fails closed", flagValues: []string{""}, flagChanged: true, lookup: envWith("a"), wantErr: true},
+		{name: "changed but empty list fails closed", flagValues: nil, flagChanged: true, lookup: unset, wantErr: true},
+		{name: "empty middle segment fails closed", flagValues: []string{"a,,b"}, flagChanged: true, lookup: unset, wantErr: true},
+		{name: "trailing comma fails closed", flagValues: []string{"a,"}, flagChanged: true, lookup: unset, wantErr: true},
+		{name: "invalid token fails closed", flagValues: []string{"bad taint"}, flagChanged: true, lookup: unset, wantErr: true},
+		{name: "env empty segment fails closed", lookup: envWith("a,,b"), wantErr: true},
+		{name: "env invalid token fails closed", lookup: envWith("gpu/ok,bad taint"), wantErr: true},
+		{name: "env tokens are trimmed", lookup: envWith(" gpu/ok , canary "), want: []string{"canary", "gpu/ok"}},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got, err := ResolveWorkerTaints(tc.flagValues, tc.flagChanged, tc.lookup)
+			if tc.wantErr {
+				require.Error(t, err, "a bad taint declaration must fail closed")
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestWorkerRegistrationCarriesStartupTaints(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv: func(key string) (string, bool) {
+			if key == EnvWorkerTaints {
+				return "env-taint", true
+			}
+			return "", false
+		},
+	},
+		"worker",
+		"--disable-gpu",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+		"--taint", "b",
+		"--taint", "a,b",
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Equal(t, []string{"a", "b"}, captured.InitialTaints, "an explicit --taint must beat SOFA_WORKER_TAINTS and normalize")
+}
+
+func TestWorkerStartupTaintsFromEnv(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv: func(key string) (string, bool) {
+			if key == EnvWorkerTaints {
+				return "canary,upgrading", true
+			}
+			return "", false
+		},
+	},
+		"worker",
+		"--disable-gpu",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Equal(t, []string{"canary", "upgrading"}, captured.InitialTaints)
+}
+
+func TestWorkerRejectsInvalidStartupTaintsBeforeDapr(t *testing.T) {
+	for _, args := range [][]string{
+		{"--taint", ""},
+		{"--taint", "a,,b"},
+		{"--taint", "a,"},
+		{"--taint", "bad taint"},
+	} {
+		args := append([]string{"--disable-gpu"}, args...)
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			err := runWorkerArgs(t, args...)
+			require.Error(t, err)
+			var usage *usageError
+			require.ErrorAs(t, err, &usage)
+			assert.NotContains(t, strings.ToLower(err.Error()), "dapr", "taint validation must fail before Dapr wiring")
+		})
+	}
+}
+
+// TestDevServerRegistrationCarriesStartupTaints lives here rather than in server_cmd_test.go
+// because proving the resolved set reaches the embedded WorkerDaemon needs the in-package
+// daemon.Options capture hook.
+func TestDevServerRegistrationCarriesStartupTaints(t *testing.T) {
+	captured := captureDaemonOptions(t)
+	reader := &cliFakeReader{
+		numCPU:   4,
+		hostname: "dev-node",
+		totalMem: 8 << 30,
+		cpuModel: "Dev CPU",
+	}
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: reader,
+	},
+		"server", "--dev",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", t.TempDir(),
+		"--blob-dir", t.TempDir(),
+		"--taint", "upgrading",
+		"--taint", "canary,upgrading",
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Equal(t, []string{"canary", "upgrading"}, captured.InitialTaints)
+}
+
+// TestDevServerStartupTaintsFromEnv pins the SOFA_WORKER_TAINTS fallback for the embedded worker.
+func TestDevServerStartupTaintsFromEnv(t *testing.T) {
+	captured := captureDaemonOptions(t)
+	reader := &cliFakeReader{
+		numCPU:   4,
+		hostname: "dev-node",
+		totalMem: 8 << 30,
+		cpuModel: "Dev CPU",
+	}
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv: func(key string) (string, bool) {
+			if key == EnvWorkerTaints {
+				return "gpu/draining,canary", true
+			}
+			return "", false
+		},
+		HostReader: reader,
+	},
+		"server", "--dev",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", t.TempDir(),
+		"--blob-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Equal(t, []string{"canary", "gpu/draining"}, captured.InitialTaints)
+}

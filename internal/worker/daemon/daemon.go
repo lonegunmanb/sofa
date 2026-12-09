@@ -328,6 +328,11 @@ type Options struct {
 	AllowHostSandbox bool
 	MaxConcurrency   int
 	Arch             string
+	// InitialTaints is the startup taint set declared by `sofa worker --taint` /
+	// SOFA_WORKER_TAINTS. It is a NEW process's literal initial value: the daemon never persists
+	// taints to disk, so a genuine restart without the flag is untainted by construction. A live
+	// process refreshes it from HeartbeatResp.Taints instead.
+	InitialTaints []string
 	// Host capacity and labels forwarded verbatim into every RegisterProcessReq.
 	TotalMilliCPU          int64
 	AllocatableMilliCPU    int64
@@ -440,14 +445,18 @@ type WorkerDaemon struct {
 	generation   uint64
 	generationCh chan struct{}
 	// devices is the latest GPU snapshot; guarded by mu and never mutated in place.
-	devices     []wontonsched.NodeDeviceGroup
-	nodeTasks   map[string]activeTask
-	mergeTasks  map[string]activeTask
-	nextTaskSeq uint64
-	liveTasks   map[uint64]liveRunTask
-	liveTaskCh  chan struct{}
-	stopCtx     context.Context
-	stopCancel  context.CancelFunc
+	devices []wontonsched.NodeDeviceGroup
+	// currentTaints is the authoritative taint snapshot for this live process, guarded by mu.
+	// It starts from Options.InitialTaints and is refreshed from every heartbeat whose
+	// TaintsKnown bit is set, so a selfFenceAndRotate inside the same OS process loses nothing.
+	currentTaints []string
+	nodeTasks     map[string]activeTask
+	mergeTasks    map[string]activeTask
+	nextTaskSeq   uint64
+	liveTasks     map[uint64]liveRunTask
+	liveTaskCh    chan struct{}
+	stopCtx       context.Context
+	stopCancel    context.CancelFunc
 
 	bundleSF     singleflight.Group
 	bundleLockMu sync.Mutex
@@ -556,6 +565,7 @@ func New(opts Options) (*WorkerDaemon, error) {
 		heartbeatInterval:    hb,
 		deviceHealthInterval: deviceHealth,
 		devices:              devicehealth.Clone(opts.Devices),
+		currentTaints:        slices.Clone(opts.InitialTaints),
 		processID:            pid,
 		appID:                appID,
 		generation:           1,
@@ -655,6 +665,7 @@ func (d *WorkerDaemon) Start(ctx context.Context) error {
 	}
 	pid := d.processID
 	appID := d.appID
+	initialTaints := slices.Clone(d.currentTaints)
 	d.mu.Unlock()
 
 	if _, err := d.opts.Registry.RegisterProcess(ctx, &registry.RegisterProcessReq{
@@ -669,6 +680,7 @@ func (d *WorkerDaemon) Start(ctx context.Context) error {
 		Devices:                d.snapshotDevices(),
 		Attributes:             d.opts.Attributes,
 		AllowHostSandbox:       d.opts.AllowHostSandbox,
+		Taints:                 initialTaints,
 	}); err != nil {
 		return fmt.Errorf("daemon: initial register process: %w", err)
 	}
@@ -744,6 +756,13 @@ func (d *WorkerDaemon) heartbeatLoop(ctx context.Context, done chan struct{}) {
 			hbCancel()
 			if err != nil {
 				continue
+			}
+			// Sync before fencing: the DEAD/FenceRequired response is exactly the heartbeat that
+			// carries the operator's latest taints, so rotating first would drop them.
+			if resp != nil && resp.TaintsKnown {
+				d.mu.Lock()
+				d.currentTaints = slices.Clone(resp.Taints)
+				d.mu.Unlock()
 			}
 			if resp != nil && (resp.FenceRequired || resp.Status == registry.StatusDead) {
 				d.selfFenceAndRotate(ctx, pid)
@@ -823,6 +842,7 @@ func (d *WorkerDaemon) selfFenceAndRotate(ctx context.Context, deadPID string) {
 		d.appID = d.opts.AppIDPrefix + newPID
 	}
 	newAppID := d.appID
+	inheritedTaints := slices.Clone(d.currentTaints)
 	d.mu.Unlock()
 
 	for _, fn := range cancels {
@@ -847,6 +867,7 @@ func (d *WorkerDaemon) selfFenceAndRotate(ctx context.Context, deadPID string) {
 		Devices:                d.snapshotDevices(),
 		Attributes:             d.opts.Attributes,
 		AllowHostSandbox:       d.opts.AllowHostSandbox,
+		Taints:                 inheritedTaints,
 	})
 	cancel()
 }

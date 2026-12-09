@@ -466,3 +466,56 @@ func TestServerRejectsUnknownSchedulerAlg(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, entries, "validation must fail before any daemon/state directory work")
 }
+
+func TestServerHelpExposesTaintFlag(t *testing.T) {
+	t.Parallel()
+
+	var outBuf, errBuf bytes.Buffer
+	code := cli.Run(t.Context(), []string{"server", "--help"}, strings.NewReader(""), &outBuf, &errBuf, cli.Options{
+		WorkingDir: t.TempDir(),
+		LookupEnv:  mapLookupEnv(map[string]string{}),
+	})
+	require.Equal(t, cli.ExitSuccess, code, errBuf.String())
+	assert.Contains(t, outBuf.String(), "--taint")
+	assert.Contains(t, outBuf.String(), "SOFA_WORKER_TAINTS")
+}
+
+// Slice 147: taints belong to a WorkerDaemon, so the control-plane-only server rejects an
+// explicit --taint as flag misuse instead of silently dropping the maintenance declaration.
+func TestServerWithoutDevRejectsStartupTaints(t *testing.T) {
+	t.Parallel()
+
+	workDir := t.TempDir()
+	var outBuf, errBuf bytes.Buffer
+	code := cli.Run(t.Context(), []string{"server", "--taint", "upgrading"}, strings.NewReader(""), &outBuf, &errBuf, cli.Options{
+		WorkingDir: workDir,
+		LookupEnv:  mapLookupEnv(map[string]string{}),
+	})
+	assert.Equal(t, cli.ExitUsage, code, "--taint without --dev must be flag misuse")
+	assert.Contains(t, errBuf.String(), "--dev")
+
+	entries, err := os.ReadDir(workDir)
+	require.NoError(t, err)
+	assert.Empty(t, entries, "--taint rejection must happen before any state directory work")
+}
+
+// Slice 147: the embedded --dev worker validates its taint set before any daemon work.
+func TestDevServerRejectsInvalidStartupTaintsBeforeStart(t *testing.T) {
+	t.Parallel()
+
+	for _, taint := range []string{"", "a,,b", "a,", "bad taint"} {
+		taint := taint
+		t.Run(taint, func(t *testing.T) {
+			t.Parallel()
+
+			workDir := t.TempDir()
+			var outBuf, errBuf bytes.Buffer
+			code := cli.Run(t.Context(), []string{"server", "--dev", "--taint", taint}, strings.NewReader(""), &outBuf, &errBuf, cli.Options{
+				WorkingDir: workDir,
+				LookupEnv:  mapLookupEnv(map[string]string{}),
+			})
+			assert.Equal(t, cli.ExitUsage, code, "a Fail-Closed taint declaration must be flag misuse")
+			assert.Contains(t, errBuf.String(), "taint")
+		})
+	}
+}

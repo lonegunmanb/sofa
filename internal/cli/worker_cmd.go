@@ -25,6 +25,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 	harnessinstaller "github.com/lonegunmanb/sofa/internal/harness/installer"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	"github.com/lonegunmanb/sofa/internal/spec"
 	"github.com/lonegunmanb/sofa/internal/sysinfo"
 	"github.com/lonegunmanb/sofa/internal/third_party/wontonsched"
 	toolruntime "github.com/lonegunmanb/sofa/internal/tool/runtime"
@@ -51,6 +52,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 		disableGPU     bool
 		allowHost      bool
 		advertiseIP    string
+		taintFlags     []string
 		bf             blobStoreFlags
 	)
 
@@ -67,6 +69,13 @@ func newWorkerCommand(opts Options) *cobra.Command {
 			resolvedAdvertiseIP, advErr := ResolveWorkerAdvertiseIP(advertiseIP, lookup)
 			if advErr != nil {
 				return &usageError{err: advErr}
+			}
+
+			// Startup taints are validated before Dapr, the BlobStore or the state dir are
+			// touched: an unset shell variable must never silently boot an untainted worker.
+			resolvedTaints, taintErr := ResolveWorkerTaints(taintFlags, command.Flags().Changed("taint"), lookup)
+			if taintErr != nil {
+				return &usageError{err: taintErr}
 			}
 
 			capacityFlags := hostCapacityFlags{
@@ -182,6 +191,7 @@ func newWorkerCommand(opts Options) *cobra.Command {
 				AllowHostSandbox:       allowHost,
 				MaxConcurrency:         maxConcurrency,
 				Arch:                   platform.Key(),
+				InitialTaints:          resolvedTaints,
 				TotalMilliCPU:          resolvedHost.Capacity.TotalMilliCPU,
 				AllocatableMilliCPU:    resolvedHost.Capacity.AllocatableMilliCPU,
 				TotalMemoryBytes:       resolvedHost.Capacity.TotalMemoryBytes,
@@ -308,12 +318,58 @@ func newWorkerCommand(opts Options) *cobra.Command {
 	cmd.Flags().BoolVar(&disableGPU, "disable-gpu", false, "run as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
 	cmd.Flags().BoolVar(&allowHost, "allow-host-sandbox", false, `accept "sandbox { runtime = \"host\" }" work on this machine (advertised as "host" in the runtime capability; the control plane must also allow it)`)
 	cmd.Flags().StringVar(&advertiseIP, "advertise-ip", "", "IP address advertised to the control plane and UI (overrides auto-detection; env SOFA_WORKER_ADVERTISE_IP)")
+	cmd.Flags().StringSliceVar(&taintFlags, "taint", nil, "startup taint for this worker (repeatable or comma-separated; env SOFA_WORKER_TAINTS)")
 	bindBlobStoreFlags(cmd, &bf)
 	return cmd
 }
 
 // EnvWorkerAdvertiseIP is the environment twin of --advertise-ip.
 const EnvWorkerAdvertiseIP = "SOFA_WORKER_ADVERTISE_IP"
+
+// EnvWorkerTaints is the environment twin of --taint.
+const EnvWorkerTaints = "SOFA_WORKER_TAINTS"
+
+// ResolveWorkerTaints applies the documented taint precedence: an explicit --taint (even an
+// empty one) beats SOFA_WORKER_TAINTS, which beats no taints at all. Parsing is Fail-Closed: an
+// explicitly declared set may never contain an empty token, because that turns a shell typo
+// (`--taint "$UNSET"`) into a silently untainted production worker. A blank environment value is
+// indistinguishable from unset and therefore means "no startup taints".
+func ResolveWorkerTaints(flagValues []string, flagChanged bool, lookup func(string) (string, bool)) ([]string, error) {
+	if flagChanged {
+		if len(flagValues) == 0 {
+			return nil, errors.New("--taint requires at least one taint token")
+		}
+		return parseWorkerTaintValues(flagValues, "--taint")
+	}
+	if lookup == nil {
+		return nil, nil
+	}
+	raw, ok := lookup(EnvWorkerTaints)
+	if !ok || strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	return parseWorkerTaintValues([]string{raw}, EnvWorkerTaints)
+}
+
+// parseWorkerTaintValues splits repeated and comma-separated declarations, rejecting every empty
+// segment before handing the tokens to the frozen taint grammar/limit validator.
+func parseWorkerTaintValues(raw []string, source string) ([]string, error) {
+	tokens := make([]string, 0, len(raw))
+	for _, value := range raw {
+		for _, part := range strings.Split(value, ",") {
+			token := strings.TrimSpace(part)
+			if token == "" {
+				return nil, fmt.Errorf("%s contains an empty taint token: refusing to start with an ambiguous taint set", source)
+			}
+			tokens = append(tokens, token)
+		}
+	}
+	normalized, err := spec.NormalizeTaintSet(tokens)
+	if err != nil {
+		return nil, fmt.Errorf("%s: %w", source, err)
+	}
+	return normalized, nil
+}
 
 // ResolveWorkerAdvertiseIP applies the documented precedence: an explicit flag beats the
 // environment, which beats auto-detection. Only an operator-supplied value is validated here;

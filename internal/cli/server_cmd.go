@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,6 +108,7 @@ func newServerCommand(opts Options) *cobra.Command {
 		mcpAllowHTTP   bool
 		advertiseIP    string
 		schedulerAlg   string
+		taintFlags     []string
 		bf             blobStoreFlags
 	)
 
@@ -117,6 +119,13 @@ func newServerCommand(opts Options) *cobra.Command {
 		RunE: func(command *cobra.Command, _ []string) error {
 			ctx := command.Context()
 			lookup := lookupEnvFunc(opts)
+
+			// Taints belong to a WorkerDaemon; a control-plane-only server has none. Rejecting the
+			// explicit flag keeps a misplaced `sofa server --taint` a deterministic usage error
+			// instead of a silently ignored maintenance declaration.
+			if !dev && command.Flags().Changed("taint") {
+				return &usageError{err: errors.New("--taint is only supported with --dev (the co-located WorkerDaemon); start a control-plane-only server without it or run `sofa worker --taint`")}
+			}
 
 			// The advertised IP is a worker knob: it is resolved (and can fail) only when
 			// this process actually launches a worker. Resolving it before every other
@@ -144,6 +153,11 @@ func newServerCommand(opts Options) *cobra.Command {
 			resolvedSchedulerAlg, err := ResolveSchedulerAlg(schedulerAlg)
 			if err != nil {
 				return err
+			}
+
+			resolvedTaints, err := ResolveWorkerTaints(taintFlags, command.Flags().Changed("taint"), lookup)
+			if err != nil {
+				return &usageError{err: err}
 			}
 
 			resolvedToken := strings.TrimSpace(apiToken)
@@ -215,6 +229,7 @@ func newServerCommand(opts Options) *cobra.Command {
 					MCPMaxActiveRuns:         mcpMaxActive,
 					MCPAllowInsecureWebhooks: mcpAllowHTTP,
 					SchedulerAlg:             resolvedSchedulerAlg,
+					InitialTaints:            resolvedTaints,
 				})
 			}
 
@@ -268,6 +283,7 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringSliceVar(&ignoredGPUIDs, "ignored-gpu-ids", nil, "GPU device UUIDs to skip for the --dev worker, comma-separated or repeated (case-insensitive)")
 	cmd.Flags().BoolVar(&disableGPU, "disable-gpu", false, "run the --dev worker as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
 	cmd.Flags().StringVar(&advertiseIP, "advertise-ip", "", "IP address the co-located --dev worker advertises to the UI (overrides auto-detection; env SOFA_WORKER_ADVERTISE_IP)")
+	cmd.Flags().StringSliceVar(&taintFlags, "taint", nil, "startup taint for the co-located --dev worker (repeatable or comma-separated; env SOFA_WORKER_TAINTS; requires --dev)")
 	cmd.Flags().DurationVar(&stallTimeout, "stall-timeout", server.DefaultStallTimeout, "harness stall watchdog threshold; 0 disables it (env: SOFA_STALL_TIMEOUT)")
 	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "worker scratch directory for --dev mode (defaults to <state-dir>/worker-tmp)")
 	cmd.Flags().StringVar(&apiToken, "api-token", "", "API Bearer token (env: SOFA_API_TOKEN)")
@@ -381,6 +397,9 @@ type devServerConfig struct {
 	// MCPAllowInsecureWebhooks permits plaintext http:// SEP-3415 webhook callback URLs.
 	MCPAllowInsecureWebhooks bool
 
+	// InitialTaints are the startup taints for the co-located --dev WorkerDaemon.
+	InitialTaints []string
+
 	PublicAddr     string
 	InternalAddr   string
 	APIToken       string
@@ -467,6 +486,7 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		AllowHostSandbox:       cfg.AllowHostSandbox,
 		MaxConcurrency:         maxConc,
 		Arch:                   platform.Key(),
+		InitialTaints:          slices.Clone(cfg.InitialTaints),
 		TotalMilliCPU:          cfg.TotalMilliCPU,
 		AllocatableMilliCPU:    cfg.AllocatableMilliCPU,
 		TotalMemoryBytes:       cfg.TotalMemoryBytes,
