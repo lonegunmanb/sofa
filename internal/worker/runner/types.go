@@ -66,6 +66,24 @@ type NodeOutcome struct {
 	DecisionRequest   *session.DecisionRequest     `json:"decision_request,omitempty"`
 	PauseReason       string                       `json:"pause_reason,omitempty"`
 	FailureReason     string                       `json:"failure_reason,omitempty"`
+	// ArbitrationDecision carries the durable duo_review evidence when the node pauses for a human
+	// override confirmation or a split verdict. It is nil for every non-arbitrated outcome.
+	ArbitrationDecision *ArbitrationDecisionPayload `json:"arbitration_decision,omitempty"`
+}
+
+// ArbitrationDecisionPayload is the frozen DTO the control plane persists on a decision card. It
+// carries both expert opinions plus the exact e2 ResultJSON so a later epoch can publish the
+// approved work without rerunning the terminated session.
+type ArbitrationDecisionPayload struct {
+	TriggerRound      int                        `json:"trigger_round"`
+	RouteReason       string                     `json:"route_reason,omitempty"`
+	SplitReason       string                     `json:"split_reason,omitempty"`
+	IsOverrideConfirm bool                       `json:"is_override_confirm,omitempty"`
+	FailedCriteria    []string                   `json:"failed_criteria,omitempty"`
+	QCSummary         string                     `json:"qc_summary,omitempty"`
+	Expert1           *session.ArbitratorOpinion `json:"expert1,omitempty"`
+	Expert2           *session.ArbitratorOpinion `json:"expert2,omitempty"`
+	ResultJSON        json.RawMessage            `json:"result_json,omitempty"`
 }
 
 // NodeControlPlane abstracts epoch-fenced control-plane state for a single worker execution.
