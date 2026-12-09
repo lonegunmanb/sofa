@@ -63,6 +63,7 @@ func workersFixture() *registry.ListProcessesResp {
 					"hostname":              "gpu-1-host",
 					"ip":                    "10.0.0.11",
 					"runtime":               "docker,podman",
+					"cpu.nested_virt":       "true",
 					"cpu.cores":             "8",
 					"memory.total":          "34359738368",
 					"meta.pool":             "gpu-ci",
@@ -93,10 +94,11 @@ func workersFixture() *registry.ListProcessesResp {
 				TotalMemoryBytes:       16 << 30,
 				AllocatableMemoryBytes: 16 << 30,
 				Attributes: map[string]string{
-					"os":       "linux",
-					"arch":     "amd64",
-					"hostname": "cpu-1-host",
-					"runtime":  "docker",
+					"os":              "linux",
+					"arch":            "amd64",
+					"hostname":        "cpu-1-host",
+					"runtime":         "docker",
+					"cpu.nested_virt": "false",
 				},
 				Status: registry.StatusHealthy,
 			},
@@ -267,6 +269,15 @@ func TestListWorkersSnapshot(t *testing.T) {
 		require.NotContains(t, gpu.Attributes, forbidden)
 	}
 
+	// supported_runtimes is a sorted, de-duplicated, host-aware runtime set.
+	require.Equal(t, []string{"docker", "host", "podman"}, gpu.SupportedRuntimes)
+	require.True(t, gpu.NestedVirt)
+	require.Equal(t, "true", gpu.Attributes["cpu.nested_virt"])
+
+	require.Equal(t, []string{"docker"}, cpu.SupportedRuntimes)
+	require.False(t, cpu.NestedVirt)
+	require.Equal(t, "false", cpu.Attributes["cpu.nested_virt"])
+
 	require.Equal(t, 1, resp.PendingQueueDepth)
 	require.Len(t, resp.PendingClaims, 1)
 	claim := resp.PendingClaims[0]
@@ -301,6 +312,17 @@ func TestListWorkersDeadFiltering(t *testing.T) {
 		all.Workers[0].ProcessID, all.Workers[1].ProcessID, all.Workers[2].ProcessID,
 	})
 	require.Equal(t, "DEAD", all.Workers[1].Status)
+
+	// A record without any runtime attribute advertises an empty, non-nil slice so the raw
+	// JSON carries `[]` and never `null`.
+	dead := findWorker(t, all, "dead-1")
+	require.NotNil(t, dead.SupportedRuntimes)
+	require.Empty(t, dead.SupportedRuntimes)
+	require.False(t, dead.NestedVirt)
+
+	rec := getWorkers(t, srv, "?include_dead=true", "test-secret-token-123")
+	require.Contains(t, rec.Body.String(), `"supported_runtimes":[]`)
+	require.NotContains(t, rec.Body.String(), `"supported_runtimes":null`)
 
 	// `1` is accepted as true, `false`/garbage as false.
 	require.Len(t, decodeWorkers(t, getWorkers(t, srv, "?include_dead=1", "test-secret-token-123")).Workers, 3)

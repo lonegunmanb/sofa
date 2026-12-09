@@ -153,7 +153,7 @@ func TestWorkersListTable(t *testing.T) {
 
 	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
 	require.GreaterOrEqual(t, len(lines), 3)
-	assert.Equal(t, "PROCESS_ID HOST/OS IP STATUS CPU (USED/ALLOC) MEMORY (USED/ALLOC) GPUS (USED/HEALTHY/TOTAL) NOTES", compactFields(lines[0]))
+	assert.Equal(t, "PROCESS_ID HOST/OS IP STATUS RUNTIMES NESTED_VIRT CPU (USED/ALLOC) MEMORY (USED/ALLOC) GPUS (USED/HEALTHY/TOTAL) NOTES", compactFields(lines[0]))
 
 	cpuRow := compactFields(lines[1])
 	assert.Contains(t, cpuRow, "cpu-1")
@@ -245,4 +245,133 @@ func TestWorkersListIPColumnMissingShowsDash(t *testing.T) {
 	cpuFields := strings.Fields(compactFields(lines[1]))
 	require.GreaterOrEqual(t, len(cpuFields), 3)
 	assert.Equal(t, "10.0.0.11", cpuFields[2])
+}
+
+const workersRuntimeCLIFixture = `{
+  "workers": [
+    {
+      "process_id": "iso-1",
+      "app_id": "sofa-worker",
+      "status": "HEALTHY",
+      "allow_host_sandbox": false,
+      "supported_runtimes": ["gvisor", "katacontainer", "nerdctl"],
+      "nested_virt": true,
+      "attributes": {
+        "os": "linux",
+        "arch": "amd64",
+        "hostname": "iso-1-host",
+        "ip": "10.0.0.31",
+        "runtime": "gvisor,katacontainer,nerdctl",
+        "cpu.nested_virt": "true"
+      },
+      "resources": {
+        "total_milli_cpu": 16000,
+        "allocatable_milli_cpu": 16000,
+        "used_milli_cpu": 0,
+        "total_memory_bytes": 34359738368,
+        "allocatable_memory_bytes": 34359738368,
+        "used_memory_bytes": 0,
+        "active_slots": 0,
+        "max_concurrency": 4
+      },
+      "active_leases": [],
+      "devices": []
+    },
+    {
+      "process_id": "cpu-2",
+      "app_id": "sofa-worker",
+      "status": "HEALTHY",
+      "allow_host_sandbox": false,
+      "supported_runtimes": ["docker"],
+      "nested_virt": false,
+      "attributes": {
+        "os": "linux",
+        "arch": "amd64",
+        "hostname": "cpu-2-host",
+        "ip": "10.0.0.32",
+        "runtime": "docker",
+        "cpu.nested_virt": "false"
+      },
+      "resources": {
+        "total_milli_cpu": 8000,
+        "allocatable_milli_cpu": 8000,
+        "used_milli_cpu": 0,
+        "total_memory_bytes": 17179869184,
+        "allocatable_memory_bytes": 17179869184,
+        "used_memory_bytes": 0,
+        "active_slots": 0,
+        "max_concurrency": 2
+      },
+      "active_leases": [],
+      "devices": []
+    }
+  ],
+  "pending_queue_depth": 0,
+  "pending_claims": []
+}`
+
+func TestWorkersListRuntimesAndNestedVirt(t *testing.T) {
+	ts, _ := newWorkersCLIServer(t, http.StatusOK, workersRuntimeCLIFixture)
+
+	code, stdout, stderr := runWorkersCLI(t, ts.URL)
+	require.Equal(t, cli.ExitSuccess, code, stderr)
+
+	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
+	require.GreaterOrEqual(t, len(lines), 3)
+
+	isoFields := strings.Fields(compactFields(lines[1]))
+	require.GreaterOrEqual(t, len(isoFields), 6)
+	assert.Equal(t, "iso-1", isoFields[0])
+	assert.Equal(t, "gvisor,katacontainer,nerdctl", isoFields[4])
+	assert.Equal(t, "yes", isoFields[5])
+
+	cpuFields := strings.Fields(compactFields(lines[2]))
+	require.GreaterOrEqual(t, len(cpuFields), 6)
+	assert.Equal(t, "cpu-2", cpuFields[0])
+	assert.Equal(t, "docker", cpuFields[4])
+	assert.Equal(t, "no", cpuFields[5])
+}
+
+func TestWorkersListRuntimesFallbackToLegacyAttributes(t *testing.T) {
+	// A pre-141 control plane omits both typed fields; the columns must still render.
+	ts, _ := newWorkersCLIServer(t, http.StatusOK, workersCLIFixture)
+
+	code, stdout, stderr := runWorkersCLI(t, ts.URL)
+	require.Equal(t, cli.ExitSuccess, code, stderr)
+
+	lines := strings.Split(strings.TrimRight(stdout, "\n"), "\n")
+	require.GreaterOrEqual(t, len(lines), 3)
+
+	cpuFields := strings.Fields(compactFields(lines[1]))
+	require.GreaterOrEqual(t, len(cpuFields), 6)
+	assert.Equal(t, "docker,podman,host", cpuFields[4])
+	assert.Equal(t, "no", cpuFields[5], "a worker without cpu.nested_virt renders no")
+
+	gpuFields := strings.Fields(compactFields(lines[2]))
+	require.GreaterOrEqual(t, len(gpuFields), 6)
+	assert.Equal(t, "docker", gpuFields[4])
+}
+
+func TestWorkersListJSONPassesThroughRuntimeFields(t *testing.T) {
+	ts, _ := newWorkersCLIServer(t, http.StatusOK, workersRuntimeCLIFixture)
+
+	code, stdout, stderr := runWorkersCLI(t, ts.URL, "--json")
+	require.Equal(t, cli.ExitSuccess, code, stderr)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal([]byte(stdout), &decoded))
+	workers, ok := decoded["workers"].([]any)
+	require.True(t, ok)
+	require.Len(t, workers, 2)
+
+	first, ok := workers[0].(map[string]any)
+	require.True(t, ok)
+	runtimes, ok := first["supported_runtimes"].([]any)
+	require.True(t, ok, "supported_runtimes must be a JSON array")
+	assert.Equal(t, []any{"gvisor", "katacontainer", "nerdctl"}, runtimes)
+	assert.Equal(t, true, first["nested_virt"])
+
+	second, ok := workers[1].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, false, second["nested_virt"])
 }

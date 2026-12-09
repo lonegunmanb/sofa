@@ -541,3 +541,68 @@ func TestFormatBoardDecisionContextKeepsTopLevelAnswerTextAndDigest(t *testing.T
 	assert.Contains(t, got, `human decision on "Ship it?": approve`)
 	assert.NotContains(t, got, "approve — approve", "an equal option and text must never repeat")
 }
+
+func TestBuildWorkRuntimeContractPromptContainerNestingIsolatedKernel(t *testing.T) {
+	for _, runtimeName := range []string{"katacontainer", "gvisor"} {
+		t.Run(runtimeName, func(t *testing.T) {
+			prompt := buildWorkRuntimeContractPrompt(workRuntimeContractInput{
+				SandboxRuntime: runtimeName,
+				WorkingDir:     "/workspace",
+				WritablePaths:  []string{"internal/**"},
+				TerminateTool:  "sofa_complete_work",
+				ContainerNesting: &sandboxspec.ContainerNestingSpec{
+					Runtime:        "docker",
+					Image:          sandboxspec.DefaultNestedIsolatedDockerImg,
+					StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+				},
+			})
+
+			layout := newPromptPathLayout(runtimeName, "/workspace")
+			assert.Contains(t, prompt, "### Nested Container Engine (container_nesting)")
+			assert.Contains(t, prompt, "hardware/kernel-isolated sidecar")
+			assert.Contains(t, prompt, "`DOCKER_TLS_VERIFY=1`")
+			assert.Contains(t, prompt, "`DOCKER_CERT_PATH=/.sofa/engine-tls`")
+			assert.Contains(t, prompt, "`SOFA_NESTING_HOST`")
+			assert.Contains(t, prompt, "`TESTCONTAINERS_HOST_OVERRIDE`")
+			assert.Contains(t, prompt, "`"+layout.workingDir+"` and `/tmp` are shared with the nested engine")
+			assert.NotContains(t, prompt, "unix:///.sofa/engine/engine.sock")
+			assert.NotContains(t, prompt, "CONTAINER_HOST")
+
+			assert.Less(t,
+				strings.Index(prompt, "### Nested Container Engine (container_nesting)"),
+				strings.Index(prompt, "### Protocol tools"))
+		})
+	}
+}
+
+func TestBuildQCRuntimeContractPromptContainerNestingIsolatedKernel(t *testing.T) {
+	for _, runtimeName := range []string{"katacontainer", "gvisor"} {
+		t.Run(runtimeName, func(t *testing.T) {
+			prompt := buildQCSystemPrompt(qcRuntimeContractInput{
+				SandboxRuntime: runtimeName,
+				WorkingDir:     "/workspace",
+				ContainerNesting: &sandboxspec.ContainerNestingSpec{
+					Runtime:        "docker",
+					Image:          sandboxspec.DefaultNestedIsolatedDockerImg,
+					StartupTimeout: sandboxspec.DefaultNestingStartupTimeout,
+				},
+			})
+
+			layout := newPromptPathLayout(runtimeName, "/workspace")
+			assert.Contains(t, prompt, "## Read-Only Audit Environment")
+			assert.Contains(t, prompt, "### Nested Container Engine (container_nesting)")
+			assert.Contains(t, prompt, "hardware/kernel-isolated sidecar")
+			assert.Contains(t, prompt, "`DOCKER_TLS_VERIFY=1`")
+			assert.Contains(t, prompt, "`DOCKER_CERT_PATH=/.sofa/engine-tls`")
+			assert.Contains(t, prompt, "`SOFA_NESTING_HOST`")
+			assert.Contains(t, prompt, "`TESTCONTAINERS_HOST_OVERRIDE`")
+			assert.Contains(t, prompt, "`"+layout.workingDir+"` and `/tmp` are shared with the nested engine")
+			assert.NotContains(t, prompt, "unix:///.sofa/engine/engine.sock")
+			assert.NotContains(t, prompt, "CONTAINER_HOST")
+
+			assert.Less(t,
+				strings.Index(prompt, "### Nested Container Engine (container_nesting)"),
+				strings.Index(prompt, "### QC protocol tools"))
+		})
+	}
+}

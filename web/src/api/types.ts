@@ -794,6 +794,8 @@ export interface WorkerView {
   app_id?: string
   status: WorkerStatus
   allow_host_sandbox: boolean
+  supported_runtimes?: string[]
+  nested_virt?: boolean
   attributes?: Record<string, string>
   resources: ResourceView
   active_leases: LeaseView[]

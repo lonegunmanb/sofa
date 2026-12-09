@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -33,6 +35,10 @@ const (
 	registryMirrorConfPath = "/etc/containers/registries.conf.d/99-sofa-mirror.conf"
 
 	containerNestingSocketURL = ContainerNestingSocketURI
+
+	// isolatedNestingBackingDir is where an isolated-kernel sidecar mounts the workspace backing
+	// volume before turning it into a loop-mounted ext4 image.
+	isolatedNestingBackingDir = "/.sofa/docker-backing"
 )
 
 // registryMirrorTOMLFormat renders a podman mirror without transport security options.
@@ -396,5 +402,218 @@ func sidecarProbeArgs(sidecarName, runtimeName string) []string {
 		"-e", "CONTAINER_HOST=" + ContainerNestingSocketURI,
 		"-e", "DOCKER_HOST=" + ContainerNestingSocketURI,
 		sidecarName, runtimeName, "info",
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Slice 140 — isolated-kernel (Kata dual-MicroVM / gVisor DinG) engine sidecar
+// ---------------------------------------------------------------------------
+
+// nestingNetworkName returns the dedicated CNI bridge shared by the primary MicroVM/Sentry and its
+// engine sidecar. A user-defined bridge is mandatory: the default bridge cannot resolve the
+// sidecar by name and cannot isolate two sibling kernels from the host's other containers.
+func nestingNetworkName(mainContainerName string) string {
+	return "sofa-net-" + nestingSuffix(mainContainerName)
+}
+
+// buildIsolatedSidecarScript renders the entrypoint of the isolated-kernel engine sidecar.
+//
+// Hard, hardware-verified constraints (Kata 4.4.0 / gVisor runsc):
+//   - the sidecar never runs --privileged (a privileged Kata MicroVM crashes the shim in VFIO
+//     get_host_path), so the guest kernel is initialised by hand instead;
+//   - /var/lib/docker is never backed by a virtiofs (Kata) or gofer (gVisor) mount because overlay2
+//     rejects it with EINVAL. Kata therefore loop-mounts a sparse ext4 image from the backing
+//     volume and prefers a tmpfs fallback; gVisor always keeps a volatile tmpfs.
+//
+// waitTicks is derived from startup_timeout so the mTLS readiness wait tracks configuration
+// instead of a hard-coded 15s.
+func buildIsolatedSidecarScript(isGVisor, hasBackingVol, hasMirror bool, waitTicks int) string {
+	if waitTicks < 300 {
+		waitTicks = 300
+	}
+	waitTLS := fmt.Sprintf(
+		`chmod 0777 /tmp && i=0 && while [ ! -s %s/%s ]; do i=$((i+1)); if [ "$i" -ge %d ]; then echo "sofa: timed out waiting for sidecar mTLS bundle" >&2; exit 1; fi; sleep 0.05; done`,
+		ContainerNestingTLSServerDir, sidecarTLSReadyFile, waitTicks,
+	)
+	// A kata guest without --privileged boots with /proc/sys, /sys and /sys/fs/cgroup read-only,
+	// and moby#43093 wedges dockerd on a non-empty root cgroup.
+	prepKataKernel := `mount -o remount,rw /proc/sys 2>/dev/null || true; ` +
+		`mount -o remount,rw /sys 2>/dev/null || true; ` +
+		`mount -o remount,rw /sys/fs/cgroup 2>/dev/null || true; ` +
+		`if [ -f /sys/fs/cgroup/cgroup.controllers ]; then ` +
+		`mkdir -p /sys/fs/cgroup/init && ` +
+		`xargs -rn1 < /sys/fs/cgroup/cgroup.procs > /sys/fs/cgroup/init/cgroup.procs 2>/dev/null || true; ` +
+		`sed -e 's/ / +/g' -e 's/^/+/' < /sys/fs/cgroup/cgroup.controllers > /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true; ` +
+		`fi`
+	// A non-privileged kata guest has no loop devices at all, so they are re-created before the
+	// sparse 64G image is minted. A stale image left behind by a SIGKILL is repaired first.
+	prepStorage := `mkdir -p /var/lib/docker && (` +
+		`[ -e /dev/loop-control ] || mknod -m 0660 /dev/loop-control c 10 237 2>/dev/null || true; ` +
+		`for n in 0 1 2 3 4 5 6 7; do [ -b "/dev/loop$n" ] || mknod -m 0660 "/dev/loop$n" b 7 "$n" 2>/dev/null || true; done; ` +
+		`img=/.sofa/docker-backing/docker.ext4; ` +
+		`if [ ! -f "$img" ]; then truncate -s 64G "$img" && mkfs.ext4 -F -q "$img"; ` +
+		`else e2fsck -pf "$img" >/dev/null 2>&1 || [ "$?" -le 2 ]; fi && ` +
+		`mount -o loop "$img" /var/lib/docker` +
+		`) || { echo "sofa: warning: failed to loop-mount /.sofa/docker-backing/docker.ext4; falling back to volatile tmpfs for /var/lib/docker" >&2; mount -t tmpfs -o exec tmpfs /var/lib/docker; }`
+
+	mirrorFlag := ""
+	if hasMirror {
+		mirrorFlag = ` --registry-mirror="$1"`
+	}
+	tlsFlags := " --host=tcp://0.0.0.0:" + strconv.Itoa(ContainerNestingTCPPort) +
+		" --tlsverify" +
+		" --tlscacert=" + ContainerNestingTLSServerDir + "/" + sidecarTLSCAFile +
+		" --tlscert=" + ContainerNestingTLSServerDir + "/" + sidecarTLSServerCert +
+		" --tlskey=" + ContainerNestingTLSServerDir + "/" + sidecarTLSServerKey
+
+	steps := make([]string, 0, 4)
+	if !isGVisor {
+		steps = append(steps, prepKataKernel)
+		if hasBackingVol {
+			steps = append(steps, prepStorage)
+		}
+	}
+	steps = append(steps, waitTLS)
+	if isGVisor {
+		// The Sentry provides a full network stack, so the datapath iptables rules are redundant
+		// and only slow startup down.
+		steps = append(steps, "exec dockerd --iptables=false --ip6tables=false"+tlsFlags+mirrorFlag)
+	} else {
+		// The official dind wrapper finalises securityfs/AppArmor/FD state; a kata guest keeps the
+		// full bridge networking of its own Linux kernel, so no --iptables=false here.
+		steps = append(steps,
+			"if command -v dind >/dev/null 2>&1; then exec dind dockerd"+tlsFlags+mirrorFlag+"; fi",
+			"exec dockerd"+tlsFlags+mirrorFlag)
+	}
+	return strings.Join(steps, " && ")
+}
+
+// BuildIsolatedSidecarRunArgs renders the engine sidecar of an isolated-kernel sandbox
+// (katacontainer and gvisor share this one orchestrator).
+func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, networkName, tmpVol, tlsServerHostDir string) ([]string, error) {
+	if err := layout.Sandbox.Validate(); err != nil {
+		return nil, err
+	}
+	runtimeName := strings.ToLower(strings.TrimSpace(layout.Sandbox.Runtime))
+	if !sandboxspec.IsIsolatedKernelRuntime(runtimeName) {
+		return nil, fmt.Errorf("isolated container nesting sidecar requires runtime katacontainer or gvisor (got %q)", layout.Sandbox.Runtime)
+	}
+	backend, err := ResolveContainerBackend(runtimeName, "")
+	if err != nil {
+		return nil, err
+	}
+	nesting := layout.Sandbox.ContainerNesting
+	nestedRuntime, err := validateNestingSpec(nesting)
+	if err != nil {
+		return nil, err
+	}
+	if nestedRuntime != nestedEngineDocker {
+		return nil, fmt.Errorf("isolated-kernel container nesting requires the docker engine (got %q)", nesting.Runtime)
+	}
+	image, err := validateNestingImage(nesting.Image)
+	if err != nil {
+		return nil, err
+	}
+	mirror, err := normalizeRegistryMirror(nesting.RegistryMirror)
+	if err != nil {
+		return nil, err
+	}
+	timeout, err := parseNestingStartupTimeout(nesting.StartupTimeout)
+	if err != nil {
+		return nil, err
+	}
+	name, err := validateNestingName(sidecarName, "sidecar")
+	if err != nil {
+		return nil, err
+	}
+	network, err := validateNestingName(networkName, "network")
+	if err != nil {
+		return nil, err
+	}
+	tmp, err := validateNestingName(tmpVol, "temporary volume")
+	if err != nil {
+		return nil, err
+	}
+	tlsServerDir := strings.TrimSpace(tlsServerHostDir)
+	if tlsServerDir == "" {
+		return nil, errors.New("isolated container nesting sidecar requires the sidecar TLS server directory")
+	}
+	absTLSServerDir, err := filepath.Abs(tlsServerDir)
+	if err != nil {
+		return nil, fmt.Errorf("resolve sidecar TLS server directory %q: %w", tlsServerDir, err)
+	}
+	workspaceMounts, err := ComputeWorkspaceMounts(layout.HostWorkspaceDir, layout.ReadOnlyWorkspace, layout.WritablePaths)
+	if err != nil {
+		return nil, err
+	}
+
+	args := []string{"run", "-d"}
+	// --runtime must precede --name so the OCI runtime selector scopes the whole command.
+	args = append(args, backend.ExtraRunFlags...)
+	args = append(args,
+		"--runtime", backend.OCIRuntime,
+		"--name", name,
+		"--network", network,
+		"-e", "HOME=/tmp/sofa-home",
+		"-e", "TMPDIR=/tmp",
+		// A privileged Kata MicroVM crashes the shim; these two flags grant the guest kernel
+		// everything dockerd needs without inheriting the host device view.
+		"--cap-add", "all",
+		"--security-opt", "seccomp=unconfined",
+	)
+	if nesting.Resources != nil {
+		if strings.TrimSpace(nesting.Resources.CPUs) != "" {
+			args = append(args, "--cpus", strings.TrimSpace(nesting.Resources.CPUs))
+		}
+		if strings.TrimSpace(nesting.Resources.Memory) != "" {
+			args = append(args, "--memory", strings.TrimSpace(nesting.Resources.Memory))
+		}
+	}
+	args = append(args,
+		"-v", BindMount{Source: absTLSServerDir, Target: ContainerNestingTLSServerDir, ReadOnly: true}.FlagValue(),
+		"-v", BindMount{Source: tmp, Target: "/tmp", ReadOnly: false}.FlagValue(),
+	)
+
+	store := strings.TrimSpace(layout.NestingStorageVolume)
+	if runtimeName != sandboxspec.GVisorRuntime && store != "" {
+		storeVol, err := validateNestingName(store, "nesting storage volume")
+		if err != nil {
+			return nil, err
+		}
+		// The backing volume is a virtiofs mount, which cannot host overlay2; the script turns it
+		// into a loop-mounted ext4 image instead of mounting it on /var/lib/docker.
+		args = append(args, "-v", BindMount{Source: storeVol, Target: isolatedNestingBackingDir, ReadOnly: false}.FlagValue())
+	} else {
+		args = append(args, "--tmpfs", "/var/lib/docker:exec")
+	}
+
+	for _, wm := range workspaceMounts {
+		args = append(args, "-v", wm.FlagValue())
+	}
+
+	script := buildIsolatedSidecarScript(
+		runtimeName == sandboxspec.GVisorRuntime,
+		runtimeName != sandboxspec.GVisorRuntime && store != "",
+		mirror != "",
+		int(timeout/(50*time.Millisecond)),
+	)
+	args = append(args, "--entrypoint", "/bin/sh", image, "-euc", script, "sh", mirror)
+	return args, nil
+}
+
+// isolatedSidecarProbeArgs renders the readiness probe for an isolated-kernel engine sidecar. The
+// sidecar runs as UID 0 in its own kernel, so it can read the 0600 probe credentials staged by
+// PrepareSidecarTLSBundle.
+func isolatedSidecarProbeArgs(sidecarName string) []string {
+	return []string{
+		"exec",
+		sidecarName,
+		"docker",
+		"--host=tcp://127.0.0.1:" + strconv.Itoa(ContainerNestingTCPPort),
+		"--tlsverify",
+		"--tlscacert=" + ContainerNestingTLSServerDir + "/" + sidecarTLSCAFile,
+		"--tlscert=" + ContainerNestingTLSServerDir + "/" + sidecarTLSProbeCert,
+		"--tlskey=" + ContainerNestingTLSServerDir + "/" + sidecarTLSProbeKey,
+		"info",
 	}
 }

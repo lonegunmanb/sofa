@@ -27,6 +27,9 @@ const (
 	// nestedEngineSocketPath is the isolated nested container engine endpoint the
 	// isolation sidecar pre-connects before a Work or QC session starts.
 	nestedEngineSocketPath = "unix:///.sofa/engine/engine.sock"
+	// nestedEngineTCPPort mirrors runtime.ContainerNestingTCPPort, the mutual-TLS
+	// port served by the dedicated isolated-kernel DinD sidecar.
+	nestedEngineTCPPort = 2376
 )
 
 // qcAuditSystemPrompt is the domain-level QC instruction rendered against the
@@ -163,7 +166,7 @@ func buildWorkRuntimeContractPrompt(in workRuntimeContractInput) string {
 			"appear to match an allowed glob.\n")
 	}
 
-	if section := renderContainerNestingSection(layout, in.ContainerNesting); section != "" {
+	if section := renderContainerNestingSection(in.SandboxRuntime, layout, in.ContainerNesting); section != "" {
 		b.WriteString("\n")
 		b.WriteString(section)
 	}
@@ -409,7 +412,7 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 	b.WriteString("- Do not modify any workspace or artifact file and never run Git write commands. " +
 		"Use `git status` and `git diff` to inspect the delivered changes.\n")
 
-	if section := renderContainerNestingSection(layout, in.ContainerNesting); section != "" {
+	if section := renderContainerNestingSection(in.SandboxRuntime, layout, in.ContainerNesting); section != "" {
 		b.WriteString("\n")
 		b.WriteString(section)
 	}
@@ -439,7 +442,7 @@ func buildQCRuntimeContractPrompt(in qcRuntimeContractInput) string {
 // renderContainerNestingSection renders the deterministic nested-engine contract
 // shared by the Work and QC prompts. A nil contract renders nothing so prompts
 // stay byte-identical for sandboxes without container_nesting.
-func renderContainerNestingSection(layout promptPathLayout, nesting *sandboxspec.ContainerNestingSpec) string {
+func renderContainerNestingSection(sandboxRuntime string, layout promptPathLayout, nesting *sandboxspec.ContainerNestingSpec) string {
 	if nesting == nil {
 		return ""
 	}
@@ -448,6 +451,21 @@ func renderContainerNestingSection(layout promptPathLayout, nesting *sandboxspec
 	fmt.Fprintf(&b, "- An isolated nested container engine (runtime `%s`, image `%s`) is pre-connected; "+
 		"do NOT start a long-running background engine daemon yourself.\n",
 		strings.TrimSpace(nesting.Runtime), strings.TrimSpace(nesting.Image))
+	if sandboxspec.IsIsolatedKernelRuntime(strings.TrimSpace(sandboxRuntime)) {
+		b.WriteString("- The nested engine runs inside a dedicated hardware/kernel-isolated sidecar and is reached " +
+			"over mutual TLS; the primary sandbox never hosts the daemon and must not start one.\n")
+		fmt.Fprintf(&b, "- `DOCKER_HOST=tcp://$SOFA_NESTING_HOST:%d`, `DOCKER_TLS_VERIFY=1` and "+
+			"`DOCKER_CERT_PATH=/.sofa/engine-tls` are pre-set; the `docker` CLI is usable.\n",
+			nestedEngineTCPPort)
+		b.WriteString("- `SOFA_NESTING_HOST` and `TESTCONTAINERS_HOST_OVERRIDE` point at the sidecar, so " +
+			"testcontainers and direct clients resolve published nested ports there.\n")
+		fmt.Fprintf(&b, "- `%s` and `/tmp` are shared with the nested engine, so paths under them resolve "+
+			"identically inside nested containers.\n", layout.workingDir)
+		b.WriteString("- To reach a published nested container port from the primary sandbox use " +
+			"`$SOFA_NESTING_HOST:<port>`, or publish from `--network=host` inside the nested container " +
+			"and dial `$SOFA_NESTING_HOST:<port>`.\n")
+		return b.String()
+	}
 	if strings.TrimSpace(nesting.Runtime) == "docker" {
 		fmt.Fprintf(&b, "- `DOCKER_HOST=%s` is pre-set; the `docker` CLI is usable.\n", nestedEngineSocketPath)
 	} else {

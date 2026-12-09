@@ -104,6 +104,7 @@ func newServerCommand(opts Options) *cobra.Command {
 		mcpMaxActive   int
 		mcpAllowHTTP   bool
 		advertiseIP    string
+		nestedVirt     string
 		schedulerAlg   string
 		bf             blobStoreFlags
 	)
@@ -170,6 +171,10 @@ func newServerCommand(opts Options) *cobra.Command {
 				// Worker capacity belongs to the co-located WorkerDaemon only. A
 				// control-plane-only server launches no worker, so it must never probe
 				// hardware or validate worker reserve/label flags.
+				resolvedNestedVirt, nvErr := ResolveWorkerNestedVirt(nestedVirt, lookup)
+				if nvErr != nil {
+					return &usageError{err: nvErr}
+				}
 				capacityFlags := hostCapacityFlags{
 					MemoryReserve: memoryReserve,
 					CPUReserve:    cpuReserve,
@@ -181,6 +186,7 @@ func newServerCommand(opts Options) *cobra.Command {
 					CDIDegrade:       true,
 					AllowHostSandbox: resolvedAllowHostSandbox,
 					AdvertiseIP:      resolvedAdvertiseIP,
+					NestedVirtMode:   resolvedNestedVirt,
 					Reader:           opts.HostReader,
 				}
 				resolvedHost, err := resolveHostCapacity(ctx, capacityFlags)
@@ -259,13 +265,14 @@ func newServerCommand(opts Options) *cobra.Command {
 	cmd.Flags().StringVar(&stateDir, "state-dir", "", "persistent state directory (defaults to ~/.sofa/dev-state in --dev mode)")
 	cmd.Flags().IntVar(&maxConcurrency, "max-concurrency", 2, "maximum concurrent node tasks for co-located --dev worker")
 	cmd.Flags().StringVar(&pluginDir, "plugin-dir", "", "local harness plugin discovery directory")
-	cmd.Flags().StringVar(&runtimeBin, "runtime-bin", "podman", "container runtime CLI binary (podman, docker, nerdctl)")
+	cmd.Flags().StringVar(&runtimeBin, "runtime-bin", "", "explicit container runtime CLI binary override (defaults to dynamic dispatch per sandbox.runtime)")
 	cmd.Flags().StringVar(&memoryReserve, "memory-reserve", "", "memory reserved for the host; auto: min(1GiB, 10% of total RAM)")
 	cmd.Flags().StringVar(&cpuReserve, "cpu-reserve", "0", "cpu cores reserved for the host (decimal, e.g. 0.5)")
 	cmd.Flags().StringArrayVar(&metaFlags, "meta", nil, "node label key=value (repeatable)")
 	cmd.Flags().StringSliceVar(&ignoredGPUIDs, "ignored-gpu-ids", nil, "GPU device UUIDs to skip for the --dev worker, comma-separated or repeated (case-insensitive)")
 	cmd.Flags().BoolVar(&disableGPU, "disable-gpu", false, "run the --dev worker as a CPU-only node: skip GPU probing and the NVIDIA CDI startup check")
 	cmd.Flags().StringVar(&advertiseIP, "advertise-ip", "", "IP address the co-located --dev worker advertises to the UI (overrides auto-detection; env SOFA_WORKER_ADVERTISE_IP)")
+	cmd.Flags().StringVar(&nestedVirt, "nested-virt", "", "Host nested virtualization capability override for the co-located --dev worker (auto, true, or false; env SOFA_WORKER_NESTED_VIRT)")
 	cmd.Flags().DurationVar(&stallTimeout, "stall-timeout", server.DefaultStallTimeout, "harness stall watchdog threshold; 0 disables it (env: SOFA_STALL_TIMEOUT)")
 	cmd.Flags().StringVar(&tempDir, "temp-dir", "", "worker scratch directory for --dev mode (defaults to <state-dir>/worker-tmp)")
 	cmd.Flags().StringVar(&apiToken, "api-token", "", "API Bearer token (env: SOFA_API_TOKEN)")
@@ -427,11 +434,11 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 		maxConc = registry.DefaultDevMaxConcurrency
 	}
 	runtimeBin := strings.TrimSpace(cfg.RuntimeBin)
-	if runtimeBin == "" {
-		runtimeBin = "podman"
-	}
 
-	containerEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: runtimeBin})
+	containerEng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
+		RuntimeBin:  runtimeBin,
+		TLSTempRoot: DevWorkerTempDir(absStateDir, cfg.TempDir),
+	})
 	eng := devSandboxEngine(containerEng)
 	// Prefer the container runtime's platform (unchanged container behaviour); fall back to the
 	// real host platform so host-only dev workflows never require Podman.
@@ -491,8 +498,9 @@ func runDevServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg dev
 			nodeEng := sandboxruntime.NewDispatchEngine(sandboxruntime.DispatchEngineOptions{
 				Host: sandboxruntime.NewHostEngine(sandboxruntime.HostEngineOptions{GitAdapter: gitAdapter}),
 				Container: sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
-					RuntimeBin: runtimeBin,
-					GitAdapter: gitAdapter,
+					RuntimeBin:  runtimeBin,
+					GitAdapter:  gitAdapter,
+					TLSTempRoot: DevWorkerTempDir(absStateDir, cfg.TempDir),
 				}),
 			})
 			installer := harnessinstaller.NewInstaller()
@@ -673,6 +681,7 @@ type distributedServerConfig struct {
 func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options, cfg distributedServerConfig) error {
 	defaultBlobDir := ""
 	bundleCacheRoot := ""
+	tlsTempRoot := os.TempDir()
 	if strings.TrimSpace(cfg.StateDir) != "" {
 		absState, err := filepath.Abs(cfg.StateDir)
 		if err != nil {
@@ -683,6 +692,7 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 		}
 		defaultBlobDir = filepath.Join(absState, "blobs")
 		bundleCacheRoot = filepath.Join(absState, "bundle-cache")
+		tlsTempRoot = DevWorkerTempDir(absState, "")
 	}
 
 	blobStore, err := openBlobStore(ctx, cfg.BlobFlags, defaultBlobDir)
@@ -718,10 +728,10 @@ func runDistributedServer(ctx context.Context, cmd *cobra.Command, opts Options,
 	}
 
 	runtimeBin := strings.TrimSpace(cfg.RuntimeBin)
-	if runtimeBin == "" {
-		runtimeBin = "podman"
-	}
-	eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: runtimeBin})
+	eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{
+		RuntimeBin:  runtimeBin,
+		TLSTempRoot: tlsTempRoot,
+	})
 	platform := detectTargetPlatformBestEffort(ctx, eng)
 
 	gitAdapter := git.NewCLIAdapter(git.CLIAdapterOptions{LookupEnv: lookupEnvFunc(opts)})

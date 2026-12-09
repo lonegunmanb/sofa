@@ -17,6 +17,7 @@ const fleet = ref<WorkersResponse>({ workers: [], pending_queue_depth: 0, pendin
 const includeDead = ref(false)
 const keyword = ref('')
 const runtimeFilter = ref('')
+const nestedVirtOnly = ref(false)
 const errorMessage = ref('')
 const loading = ref(true)
 const funnelCollapsed = ref(false)
@@ -156,20 +157,30 @@ async function copyWorkerIP(worker: WorkerView): Promise<void> {
 }
 
 function runtimeTokens(worker: WorkerView): string[] {
-  const raw = stringAttr(worker, 'runtime')
-  const tokens = raw
-    .split(/[,;]/)
+  // An explicit empty array is the backend's answer, so only a missing field falls back to
+  // the pre-141 legacy attribute.
+  const source = Array.isArray(worker.supported_runtimes)
+    ? worker.supported_runtimes
+    : stringAttr(worker, 'runtime').split(/[,;]/)
+  const tokens = source
     .map((token) => token.trim())
-    .filter(Boolean)
+    .filter((token) => Boolean(token) && !(worker.allow_host_sandbox && token === 'host'))
   return Array.from(new Set(tokens)).sort()
 }
 
 function runtimePills(worker: WorkerView): string[] {
   const pills = runtimeTokens(worker)
-  if (worker.allow_host_sandbox) {
+  if (worker.allow_host_sandbox && !pills.includes('host-sandbox')) {
     pills.push('host-sandbox')
   }
   return pills
+}
+
+function supportsNestedVirt(worker: WorkerView): boolean {
+  if (typeof worker.nested_virt === 'boolean') {
+    return worker.nested_virt
+  }
+  return stringAttr(worker, 'cpu.nested_virt').trim().toLowerCase() === 'true'
 }
 
 function metaPills(worker: WorkerView): { key: string; value: string }[] {
@@ -200,6 +211,9 @@ const visibleWorkers = computed(() => {
     if (runtime && !runtimePills(worker).includes(runtime)) {
       return false
     }
+    if (nestedVirtOnly.value && !supportsNestedVirt(worker)) {
+      return false
+    }
     if (!needle) {
       return true
     }
@@ -212,6 +226,8 @@ const visibleWorkers = computed(() => {
       stringAttr(worker, 'hostname'),
       stringAttr(worker, 'ip'),
       stringAttr(worker, 'runtime'),
+      ...runtimePills(worker),
+      supportsNestedVirt(worker) ? 'nested-virt nested_virt cpu.nested_virt' : '',
       ...metaPills(worker).map((pill) => `${pill.key} ${pill.value}`)
     ]
       .join(' ')
@@ -443,6 +459,10 @@ function formatDeviceMemory(bytes: number | undefined): string {
           </select>
         </label>
         <label class="control toggle">
+          <input v-model="nestedVirtOnly" type="checkbox" data-testid="nested-virt-filter" />
+          <span>Nested Virt Only</span>
+        </label>
+        <label class="control toggle">
           <input v-model="includeDead" type="checkbox" data-testid="include-dead" />
           <span>Include Dead</span>
         </label>
@@ -544,6 +564,13 @@ function formatDeviceMemory(bytes: number | undefined): string {
             <span v-for="pill in runtimePills(worker)" :key="pill" class="pill runtime-pill">{{
               pill
             }}</span>
+            <span
+              data-testid="nested-virt-badge"
+              class="pill virt-pill"
+              :class="supportsNestedVirt(worker) ? 'is-enabled' : 'is-disabled'"
+            >
+              {{ supportsNestedVirt(worker) ? 'Nested Virt: On' : 'Nested Virt: Off' }}
+            </span>
           </div>
           <div v-if="metaPills(worker).length" class="pill-row" data-testid="meta-pills">
             <span v-for="pill in metaPills(worker)" :key="pill.key" class="pill meta-pill"
@@ -947,6 +974,16 @@ function formatDeviceMemory(bytes: number | undefined): string {
 
 .meta-pill {
   color: var(--text-2);
+}
+
+.virt-pill.is-enabled {
+  border-color: var(--ok, #2ea043);
+  color: var(--ok, #2ea043);
+  font-weight: 600;
+}
+
+.virt-pill.is-disabled {
+  opacity: 0.72;
 }
 
 .reserved {

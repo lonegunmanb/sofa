@@ -3194,10 +3194,11 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 		ctx = context.Background()
 	}
 
-	runtimeBin := strings.TrimSpace(req.Sandbox.Runtime)
-	if runtimeBin == "" {
-		runtimeBin = "podman"
+	backend, err := sandboxruntime.ResolveContainerBackend(req.Sandbox.Runtime, "")
+	if err != nil {
+		return actionruntime.ContainerRunResult{}, fmt.Errorf("action tool container runner: %w", err)
 	}
+	runtimeBin := backend.CLIBin
 	containerName := "sofa-action-" + uuid.NewString()[:12]
 
 	env := make([]string, 0, len(req.Env))
@@ -3206,7 +3207,7 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 	}
 	slices.Sort(env)
 
-	args, err := sandboxruntime.BuildRunArgs(sandboxruntime.SessionMountLayout{
+	layout := sandboxruntime.SessionMountLayout{
 		Sandbox:          req.Sandbox,
 		HostOS:           runtime.GOOS,
 		ContainerName:    containerName,
@@ -3220,14 +3221,20 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 		ToolIPCDir:       req.ToolIPCDir,
 		Env:              env,
 		AllocatedDevices: r.AllocatedDevices,
-	})
-	if err != nil {
-		return actionruntime.ContainerRunResult{}, fmt.Errorf("action tool container runner: build arguments: %w", err)
 	}
 
 	execFn := r.Exec
 	if execFn == nil {
 		execFn = defaultActionContainerExec
+	}
+
+	if backend.RequiresDetachedExec {
+		return r.runDetached(ctx, execFn, runtimeBin, layout, req)
+	}
+
+	args, err := sandboxruntime.BuildRunArgs(layout)
+	if err != nil {
+		return actionruntime.ContainerRunResult{}, fmt.Errorf("action tool container runner: build arguments: %w", err)
 	}
 
 	stdout, stderr, exitCode, execErr := execFn(ctx, runtimeBin, args, nil, req.Stdin)
@@ -3241,12 +3248,64 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 	return actionruntime.ContainerRunResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
 }
 
+// runDetached drives a runtime that cannot give the tool process the container's stdio directly
+// (gVisor's Sentry drops the `run -i` streams): it starts a long-lived keeper container and issues
+// the real command through `exec -i`, which does preserve stdin/stdout/stderr and the exit code.
+func (r *OneShotContainerRunner) runDetached(ctx context.Context, execFn ActionContainerExecFunc, runtimeBin string, layout sandboxruntime.SessionMountLayout, req actionruntime.ContainerRunRequest) (actionruntime.ContainerRunResult, error) {
+	workDir, err := sandboxruntime.ResolveContainerWorkDir(req.WorkingDir)
+	if err != nil {
+		return actionruntime.ContainerRunResult{}, fmt.Errorf("action tool container runner: %w", err)
+	}
+
+	// The keeper becomes PID 1 and must simply stay alive, so it gets no --init and no env: the
+	// per-call entries are forwarded to `exec` instead, where they cannot leak across calls.
+	keeper := layout
+	keeper.Entrypoint = "/bin/sh"
+	keeper.Args = []string{"-c", sandboxruntime.NodeContainerBlockingScript}
+	keeper.Env = nil
+	keeper.Detached = true
+	keeper.SharedNodeContainer = true
+
+	bgArgs, err := sandboxruntime.BuildRunArgs(keeper)
+	if err != nil {
+		return actionruntime.ContainerRunResult{}, fmt.Errorf("action tool container runner: build keeper arguments: %w", err)
+	}
+	bgStdout, bgStderr, bgExit, bgErr := execFn(ctx, runtimeBin, bgArgs, nil, nil)
+	if bgErr != nil {
+		r.removeContainer(execFn, runtimeBin, layout.ContainerName)
+		return actionruntime.ContainerRunResult{},
+			fmt.Errorf("action tool container runner: start keeper container with %s: %w", runtimeBin, bgErr)
+	}
+	if bgExit != 0 {
+		r.removeContainer(execFn, runtimeBin, layout.ContainerName)
+		return actionruntime.ContainerRunResult{},
+			fmt.Errorf("action tool container runner: start keeper container with %s: exit code %d: %s%s",
+				runtimeBin, bgExit, strings.TrimSpace(bgStdout), strings.TrimSpace(bgStderr))
+	}
+	defer r.removeContainer(execFn, runtimeBin, layout.ContainerName)
+
+	execArgs := make([]string, 0, 8+2*len(layout.Env)+len(req.Command))
+	execArgs = append(execArgs, "exec", "-i", "-w", workDir)
+	for _, entry := range layout.Env {
+		execArgs = append(execArgs, "-e", entry)
+	}
+	execArgs = append(execArgs, layout.ContainerName)
+	execArgs = append(execArgs, req.Command...)
+
+	stdout, stderr, exitCode, execErr := execFn(ctx, runtimeBin, execArgs, nil, req.Stdin)
+	if execErr != nil {
+		return actionruntime.ContainerRunResult{},
+			fmt.Errorf("action tool container runner: exec %s: %w", runtimeBin, execErr)
+	}
+	return actionruntime.ContainerRunResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
+}
+
 // removeContainer is a best-effort cleanup for cancellation and spawn failures. It never
 // overrides the original error.
 func (r *OneShotContainerRunner) removeContainer(execFn ActionContainerExecFunc, runtimeBin, containerName string) {
 	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(context.Background()), 5*time.Second)
 	defer cancel()
-	_, _, _, _ = execFn(cleanupCtx, runtimeBin, []string{"rm", "-f", containerName}, nil, nil)
+	_, _, _, _ = execFn(cleanupCtx, runtimeBin, []string{"rm", "-f", "-v", containerName}, nil, nil)
 }
 
 func defaultActionContainerExec(ctx context.Context, runtimeBin string, args []string, env []string, stdin []byte) (string, string, int, error) {

@@ -4,7 +4,7 @@ Note: hashicorp/go-plugin's AutoMTLS client generates ECDSA P-521 client
 certificates, whereas grpcio's bundled BoringSSL rejects P-521 signature
 algorithms (NO_COMMON_SIGNATURE_ALGORITHMS). Hosting the TLS 1.2/1.3 ALPN h2
 mTLS listener on Python's stdlib OpenSSL (`ssl.SSLContext`) and forwarding
-loopback traffic over an internal ECDSA P-256 mTLS connection to `grpc.aio.server()`
+loopback traffic over an internal RSA-4096 mTLS connection to `grpc.aio.server()`
 preserves strict end-to-end AutoMTLS with unmodified hashicorp/go-plugin clients
 and leaves zero plaintext ports inside the container.
 """
@@ -26,7 +26,7 @@ from typing import TextIO
 import grpc
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import ExtendedKeyUsageOID, NameOID
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
 
@@ -167,8 +167,8 @@ def _build_openssl_client_context(
     return ctx
 
 
-def _generate_p256_cert_pair(common_name: str = "localhost") -> tuple[bytes, bytes, bytes]:
-    key = ec.generate_private_key(ec.SECP256R1())
+def _generate_rsa4096_cert_pair(common_name: str = "localhost") -> tuple[bytes, bytes, bytes]:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=4096)
     now = datetime.datetime.now(datetime.timezone.utc)
     subject = issuer = x509.Name(
         [
@@ -197,7 +197,6 @@ def _generate_p256_cert_pair(common_name: str = "localhost") -> tuple[bytes, byt
             x509.KeyUsage(
                 digital_signature=True,
                 key_encipherment=True,
-                key_agreement=True,
                 key_cert_sign=True,
                 content_commitment=False,
                 data_encipherment=False,
@@ -227,7 +226,7 @@ def _generate_p256_cert_pair(common_name: str = "localhost") -> tuple[bytes, byt
 def _generate_server_credentials(
     client_cert_pem: bytes,
 ) -> tuple[grpc.ServerCredentials, ssl.SSLContext, str]:
-    server_cert_pem, server_key_pem, server_cert_der = _generate_p256_cert_pair("localhost")
+    server_cert_pem, server_key_pem, server_cert_der = _generate_rsa4096_cert_pair("localhost")
     # hashicorp/go-plugin decodes with base64.RawStdEncoding (unpadded standard base64).
     cert_b64 = base64.b64encode(server_cert_der).decode("ascii").rstrip("=")
 
@@ -362,9 +361,9 @@ async def start_grpc_server(
         ]
     )
 
-    # Enforce strict ECDSA P-256 mTLS on the internal loopback port too (zero plaintext ports).
-    in_srv_cert, in_srv_key, _ = _generate_p256_cert_pair("localhost")
-    in_cli_cert, in_cli_key, _ = _generate_p256_cert_pair("sofa-internal-proxy")
+    # Enforce strict RSA-4096 mTLS on the internal loopback port too (zero plaintext ports).
+    in_srv_cert, in_srv_key, _ = _generate_rsa4096_cert_pair("localhost")
+    in_cli_cert, in_cli_key, _ = _generate_rsa4096_cert_pair("sofa-internal-proxy")
     internal_server_creds = grpc.ssl_server_credentials(
         [(in_srv_key, in_srv_cert)],
         root_certificates=in_cli_cert,

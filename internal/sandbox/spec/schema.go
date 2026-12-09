@@ -18,16 +18,43 @@ import (
 
 var memoryPattern = regexp.MustCompile(`(?i)^[1-9][0-9]*(b|k|m|g|kb|mb|gb|kib|mib|gib)?$`)
 
-// HostRuntime is the sandbox runtime that executes workers directly on the host.
-const HostRuntime = "host"
+// Container sandbox runtimes. katacontainer and gvisor are both driven through
+// nerdctl but keep their own scheduler-visible name.
+const (
+	PodmanRuntime  = "podman"
+	DockerRuntime  = "docker"
+	NerdctlRuntime = "nerdctl"
+	KataRuntime    = "katacontainer"
+	GVisorRuntime  = "gvisor"
+	// HostRuntime is the sandbox runtime that executes workers directly on the host.
+	HostRuntime = "host"
+)
 
 // Defaults applied to an omitted container_nesting field. They keep the nested
 // engine contract deterministic across plans.
 const (
-	DefaultNestedPodmanImage     = "quay.io/podman/stable:v5.4"
-	DefaultNestedDockerImage     = "docker:27-dind-rootless"
-	DefaultNestingStartupTimeout = "45s"
+	DefaultNestedPodmanImage       = "quay.io/podman/stable:v5.4"
+	DefaultNestedDockerImage       = "docker:27-dind-rootless"
+	DefaultNestedIsolatedDockerImg = "docker:27-dind"
+	DefaultNestingStartupTimeout   = "45s"
 )
+
+// Scheduling attributes that carry a well-known meaning for the runtime demand.
+const (
+	AttrRuntime       = "runtime"
+	AttrCPUNestedVirt = "cpu.nested_virt"
+)
+
+// IsIsolatedKernelRuntime reports whether runtimeName runs workloads inside an isolated
+// guest VM kernel (Kata) or user-space kernel (gVisor) controlled via nerdctl.
+func IsIsolatedKernelRuntime(runtimeName string) bool {
+	switch strings.ToLower(strings.TrimSpace(runtimeName)) {
+	case KataRuntime, GVisorRuntime:
+		return true
+	default:
+		return false
+	}
+}
 
 type MountSpec struct {
 	Source   string
@@ -116,9 +143,9 @@ func (c SandboxConfig) Validate() error {
 			return fmt.Errorf("sandbox with runtime %q only supports network = %q", c.Runtime, "host")
 		}
 		return c.validateScheduling()
-	case "podman", "docker", "nerdctl", "kirk":
+	case PodmanRuntime, DockerRuntime, NerdctlRuntime, KataRuntime, GVisorRuntime, "kirk":
 	default:
-		return fmt.Errorf("sandbox runtime must be podman, docker, nerdctl, kirk, or host")
+		return fmt.Errorf("sandbox runtime must be podman, docker, nerdctl, katacontainer, gvisor, kirk, or host")
 	}
 	if c.Image == "" {
 		return fmt.Errorf("sandbox image is required")
@@ -130,6 +157,12 @@ func (c SandboxConfig) Validate() error {
 	case "none", "bridge", "host":
 	default:
 		return fmt.Errorf("sandbox network must be none, bridge, or host")
+	}
+	if IsIsolatedKernelRuntime(c.Runtime) && c.Network != "bridge" {
+		return fmt.Errorf(
+			"sandbox with runtime %q only supports network = %q (got %q): isolated-kernel runtimes require loopback port forwarding for harness plugins",
+			c.Runtime, "bridge", c.Network,
+		)
 	}
 	targets := map[string]struct{}{}
 	for _, mount := range c.Mounts {
@@ -184,13 +217,14 @@ func (c SandboxConfig) validateScheduling() error {
 // "meta.<key>" attribute with a non-empty key.
 var (
 	nodeConstraintAttributes = map[string]struct{}{
-		"os":           {},
-		"arch":         {},
-		"hostname":     {},
-		"cpu.model":    {},
-		"cpu.cores":    {},
-		"memory.total": {},
-		"runtime":      {},
+		"os":              {},
+		"arch":            {},
+		"hostname":        {},
+		"cpu.model":       {},
+		"cpu.cores":       {},
+		AttrCPUNestedVirt: {},
+		"memory.total":    {},
+		AttrRuntime:       {},
 	}
 	deviceConstraintAttributes = map[string]struct{}{
 		"vendor": {},
@@ -354,9 +388,9 @@ func validateResources(resources *ResourcesSpec) error {
 // container_nesting is rejected with the nesting compatibility message.
 func (c SandboxConfig) validateContainerNesting() error {
 	switch c.Runtime {
-	case "podman", "docker", "nerdctl":
+	case PodmanRuntime, DockerRuntime, NerdctlRuntime, KataRuntime, GVisorRuntime:
 	default:
-		return fmt.Errorf("sandbox container_nesting is only supported with runtime podman, docker, or nerdctl (got %q)", c.Runtime)
+		return fmt.Errorf("sandbox container_nesting is only supported with runtime podman, docker, nerdctl, katacontainer, or gvisor (got %q)", c.Runtime)
 	}
 	nesting := c.ContainerNesting
 	// Nested engine resources only carry the sidecar CPU/memory quota.
@@ -364,9 +398,12 @@ func (c SandboxConfig) validateContainerNesting() error {
 		return fmt.Errorf("sandbox container_nesting resources must not declare device blocks")
 	}
 	switch nesting.Runtime {
-	case "podman", "docker":
+	case PodmanRuntime, DockerRuntime:
 	default:
 		return fmt.Errorf("sandbox container_nesting runtime must be podman or docker")
+	}
+	if IsIsolatedKernelRuntime(c.Runtime) && nesting.Runtime != DockerRuntime {
+		return fmt.Errorf("sandbox with runtime %q only supports container_nesting runtime %q (got %q)", c.Runtime, DockerRuntime, nesting.Runtime)
 	}
 	if nesting.Image == "" {
 		return fmt.Errorf("sandbox container_nesting image is required")
@@ -504,17 +541,21 @@ func containerNestingSpec(b *SandboxBlock) (*ContainerNestingSpec, error) {
 		return nil, fmt.Errorf("sandbox container_nesting must have at most one resources block")
 	}
 
-	runtimeName := "podman"
-	if b.Runtime == "docker" {
-		runtimeName = "docker"
+	runtimeName := PodmanRuntime
+	if b.Runtime == DockerRuntime || IsIsolatedKernelRuntime(b.Runtime) {
+		runtimeName = DockerRuntime
 	}
 	if nesting.Runtime != nil {
 		runtimeName = *nesting.Runtime
 	}
 
 	image := DefaultNestedPodmanImage
-	if runtimeName == "docker" {
-		image = DefaultNestedDockerImage
+	if runtimeName == DockerRuntime {
+		if IsIsolatedKernelRuntime(b.Runtime) {
+			image = DefaultNestedIsolatedDockerImg
+		} else {
+			image = DefaultNestedDockerImage
+		}
 	}
 	if nesting.Image != nil {
 		image = *nesting.Image

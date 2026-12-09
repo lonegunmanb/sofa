@@ -14,7 +14,7 @@ from pathlib import Path
 
 SRC = Path(__file__).resolve().parents[1] / "src"
 
-from sofa_harness_claude.handshake import _generate_p256_cert_pair  # noqa: E402
+from sofa_harness_claude.handshake import _generate_rsa4096_cert_pair  # noqa: E402
 
 
 def test_importing_the_package_exposes_the_generated_proto_modules() -> None:
@@ -51,7 +51,7 @@ def test_handshake_survives_the_ambient_env_scrub() -> None:
         probe.bind(("127.0.0.1", 0))
         free_port = probe.getsockname()[1]
 
-    client_cert_pem = _generate_p256_cert_pair("client")[0].decode("utf-8")
+    client_cert_pem = _generate_rsa4096_cert_pair("client")[0].decode("utf-8")
     proc = subprocess.Popen(
         [sys.executable, "-m", "sofa_harness_claude"],
         cwd=str(SRC),

@@ -1688,3 +1688,211 @@ func TestWorkerAdvertiseIPFlagRegistered(t *testing.T) {
 	require.NotNil(t, flag, "worker must register --advertise-ip")
 	assert.Contains(t, flag.Usage, "SOFA_WORKER_ADVERTISE_IP")
 }
+
+func TestResolveWorkerNestedVirt(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		flag    string
+		env     map[string]string
+		want    sysinfo.NestedVirtMode
+		wantErr string
+	}{
+		{name: "flag true", flag: "true", want: sysinfo.NestedVirtTrue},
+		{name: "flag wins over env", flag: "true", env: map[string]string{EnvWorkerNestedVirt: "false"}, want: sysinfo.NestedVirtTrue},
+		{name: "env false", env: map[string]string{EnvWorkerNestedVirt: "false"}, want: sysinfo.NestedVirtFalse},
+		{name: "env auto uppercase", env: map[string]string{EnvWorkerNestedVirt: "AUTO"}, want: sysinfo.NestedVirtAuto},
+		{name: "both empty", want: sysinfo.NestedVirtAuto},
+		{name: "blank flag falls back to env", flag: "   ", env: map[string]string{EnvWorkerNestedVirt: "false"}, want: sysinfo.NestedVirtFalse},
+		{name: "invalid flag", flag: "invalid", wantErr: "--nested-virt"},
+		{name: "invalid env", env: map[string]string{EnvWorkerNestedVirt: "bogus"}, wantErr: EnvWorkerNestedVirt},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			lookup := func(key string) (string, bool) {
+				value, ok := tc.env[key]
+				return value, ok
+			}
+			got, err := ResolveWorkerNestedVirt(tc.flag, lookup)
+			if tc.wantErr != "" {
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), tc.wantErr)
+				assert.Empty(t, got)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("nil lookup is safe", func(t *testing.T) {
+		t.Parallel()
+		got, err := ResolveWorkerNestedVirt("", nil)
+		require.NoError(t, err)
+		assert.Equal(t, sysinfo.NestedVirtAuto, got)
+
+		got, err = ResolveWorkerNestedVirt("false", nil)
+		require.NoError(t, err)
+		assert.Equal(t, sysinfo.NestedVirtFalse, got)
+	})
+}
+
+func TestWorkerRejectsInvalidNestedVirt(t *testing.T) {
+	code, stderr := runCLIExitCodeForTest(t, Options{
+		LookupEnv: func(string) (string, bool) { return "", false },
+	}, "worker", "--nested-virt=invalid")
+
+	assert.Equal(t, ExitUsage, code)
+	assert.Contains(t, stderr, "nested-virt")
+	// The invalid value must fail before any Dapr / connection work is attempted.
+	assert.NotContains(t, strings.ToLower(stderr), "dapr")
+	assert.NotContains(t, stderr, "connect")
+}
+
+func TestWorkerRejectsInvalidNestedVirtEnv(t *testing.T) {
+	code, stderr := runCLIExitCodeForTest(t, Options{
+		LookupEnv: func(key string) (string, bool) {
+			if key == EnvWorkerNestedVirt {
+				return "yes", true
+			}
+			return "", false
+		},
+	}, "worker")
+
+	assert.Equal(t, ExitUsage, code)
+	assert.Contains(t, stderr, EnvWorkerNestedVirt)
+	assert.NotContains(t, strings.ToLower(stderr), "dapr")
+}
+
+func TestWorkerNestedVirtFeedsRegistration(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	reader := &cliFakeReader{
+		numCPU:   8,
+		hostname: "nv-node",
+		totalMem: 16 << 30,
+		cpuModel: "Fake CPU",
+	}
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: reader,
+	},
+		"worker",
+		"--disable-gpu",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+		"--nested-virt", "true",
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Equal(t, "true", captured.Attributes["cpu.nested_virt"])
+}
+
+func TestWorkerNestedVirtEnvFeedsRegistration(t *testing.T) {
+	port := startWorkerLoopbackGRPC(t)
+	captured := captureDaemonOptions(t)
+	reader := &cliFakeReader{
+		numCPU:   8,
+		hostname: "nv-node",
+		totalMem: 16 << 30,
+		cpuModel: "Fake CPU",
+	}
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv: func(key string) (string, bool) {
+			if key == EnvWorkerNestedVirt {
+				return "false", true
+			}
+			return "", false
+		},
+		HostReader: reader,
+	},
+		"worker",
+		"--disable-gpu",
+		"--dapr-grpc-port", port,
+		"--state-dir", t.TempDir(),
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Equal(t, "false", captured.Attributes["cpu.nested_virt"])
+}
+
+func TestDevServerNestedVirtFeedsRegistration(t *testing.T) {
+	captured := captureDaemonOptions(t)
+	reader := &cliFakeReader{
+		numCPU:   8,
+		hostname: "dev-node",
+		totalMem: 32 << 30,
+		cpuModel: "Dev CPU",
+	}
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv:  func(string) (string, bool) { return "", false },
+		HostReader: reader,
+	},
+		"server", "--dev",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", t.TempDir(),
+		"--blob-dir", t.TempDir(),
+		"--nested-virt", "true",
+	)
+	require.ErrorIs(t, err, errDaemonCaptureStop)
+	assert.Equal(t, "true", captured.Attributes["cpu.nested_virt"])
+}
+
+func TestDevServerRejectsInvalidNestedVirt(t *testing.T) {
+	code, stderr := runCLIExitCodeForTest(t, Options{
+		LookupEnv: func(string) (string, bool) { return "", false },
+	}, "server", "--dev",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", t.TempDir(),
+		"--blob-dir", t.TempDir(),
+		"--nested-virt=invalid",
+	)
+
+	assert.Equal(t, ExitUsage, code)
+	assert.Contains(t, stderr, "nested-virt")
+	assert.NotContains(t, strings.ToLower(stderr), "dapr")
+}
+
+func TestControlPlaneServerIgnoresInvalidNestedVirt(t *testing.T) {
+	notADir := filepath.Join(t.TempDir(), "state-file")
+	require.NoError(t, os.WriteFile(notADir, []byte("x"), 0o600))
+
+	_, err := runCLIForTest(t, Options{
+		LookupEnv: func(key string) (string, bool) {
+			if key == EnvWorkerNestedVirt {
+				return "bogus", true
+			}
+			return "", false
+		},
+		HostReader: &cliFakeReader{numCPU: 4, totalMem: 8 << 30},
+	},
+		"server",
+		"--listen", "127.0.0.1:0",
+		"--internal-listen", "127.0.0.1:0",
+		"--api-token", "test-token",
+		"--state-dir", notADir,
+		"--nested-virt", "invalid",
+	)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "state-dir")
+	assert.NotContains(t, err.Error(), "nested-virt")
+	assert.NotContains(t, err.Error(), EnvWorkerNestedVirt)
+}
+
+func TestWorkerNestedVirtFlagRegistered(t *testing.T) {
+	cmd := newWorkerCommand(Options{})
+	flag := cmd.Flags().Lookup("nested-virt")
+	require.NotNil(t, flag, "worker must register --nested-virt")
+	assert.Contains(t, flag.Usage, "SOFA_WORKER_NESTED_VIRT")
+
+	serverCmd := newServerCommand(Options{})
+	require.NotNil(t, serverCmd.Flags().Lookup("nested-virt"), "server must register --nested-virt")
+}

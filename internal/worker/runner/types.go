@@ -146,6 +146,9 @@ type NodeContainerTarget struct {
 	PluginSocketDir string
 	// HostPluginPort is the published loopback plugin port (non-Linux hosts).
 	HostPluginPort int
+	// UseTCPPlugin forces the loopback TCP plugin transport on a Linux host, which an isolated
+	// kernel (Kata MicroVM, gVisor Sentry) requires because it cannot forward host AF_UNIX.
+	UseTCPPlugin bool
 }
 
 // Role reports the harness role the container path belongs to: "work" for Work and Work
@@ -298,10 +301,17 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 		// Slice 057: exec the role entrypoint into the shared node container. The container owns the
 		// mounts, so no per-session container is started and the plugin address is translated back
 		// from the container socket/TCP namespace.
-		runtimeBin := strings.TrimSpace(req.NodeContainer.RuntimeBin)
-		if runtimeBin == "" {
-			runtimeBin = req.Sandbox.Runtime
+		// A caller that forwards sandbox.runtime verbatim must not turn the virtual runtime name
+		// ("katacontainer"/"gvisor") into a container CLI binary.
+		rawBin := strings.TrimSpace(req.NodeContainer.RuntimeBin)
+		if strings.EqualFold(rawBin, strings.TrimSpace(req.Sandbox.Runtime)) {
+			rawBin = ""
 		}
+		backend, bErr := sandboxruntime.ResolveContainerBackend(req.Sandbox.Runtime, rawBin)
+		if bErr != nil {
+			return nil, bErr
+		}
+		runtimeBin := backend.CLIBin
 		opener, execErr := newExecContainerOpener(harnessruntime.ExecRunnerSpec{
 			RuntimeBin:      runtimeBin,
 			HostOS:          req.NodeContainer.HostOS,
@@ -310,6 +320,7 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 			WorkingDir:      execContainerWorkingDir(layout),
 			PluginSocketDir: req.NodeContainer.PluginSocketDir,
 			HostPluginPort:  req.NodeContainer.HostPluginPort,
+			UseTCPPlugin:    req.NodeContainer.UseTCPPlugin || backend.IsolatedKernel,
 		}, harnessruntime.OpenerOptions{
 			Logger:       req.PluginLogger,
 			SyncStderr:   req.PluginStderr,
@@ -321,10 +332,14 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 		}
 		return &containerSessionHandle{opener: opener}, nil
 	}
+	backend, bErr := sandboxruntime.ResolveContainerBackend(req.Sandbox.Runtime, "")
+	if bErr != nil {
+		return nil, bErr
+	}
 	opener, err := newContainerOpener(layout, harnessruntime.OpenerOptions{
 		Logger:       req.PluginLogger,
 		SyncStderr:   req.PluginStderr,
-		RuntimeBin:   req.Sandbox.Runtime,
+		RuntimeBin:   backend.CLIBin,
 		StartTimeout: timeout,
 	})
 	if err != nil {

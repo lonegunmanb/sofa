@@ -37,6 +37,8 @@ type ProbeOptions struct {
 	AllowHostSandbox bool
 	// AdvertiseIP overrides automatic host IP detection when non-empty.
 	AdvertiseIP string
+	// NestedVirtMode overrides the auto-detected cpu.nested_virt capability.
+	NestedVirtMode NestedVirtMode
 }
 
 // HostInfo is the probed hardware plus its attribute dictionary.
@@ -138,7 +140,20 @@ func Probe(ctx context.Context, opts ProbeOptions) (HostInfo, error) {
 		attrs["memory.total"] = strconv.FormatUint(totalMemory, 10)
 	}
 
-	if runtimeSet := detectRuntimes(reader, opts.AllowHostSandbox); len(runtimeSet) > 0 {
+	var vmProbe ContainerVMProbe
+	if virtReader, ok := reader.(VirtReader); ok {
+		probed, vmErr := virtReader.ProbeContainerVM(ctx)
+		if vmErr != nil {
+			// Virtualization probing is an enhancement: a failure degrades to false and
+			// never blocks worker startup.
+			info.Warnings = append(info.Warnings, fmt.Sprintf("container vm: %v", vmErr))
+		} else {
+			vmProbe = probed
+		}
+	}
+	attrs["cpu.nested_virt"] = resolveNestedVirtAttribute(opts.NestedVirtMode, vmProbe)
+
+	if runtimeSet := detectRuntimes(reader, opts.AllowHostSandbox, vmProbe); len(runtimeSet) > 0 {
 		attrs["runtime"] = strings.Join(runtimeSet, ",")
 	}
 
@@ -154,12 +169,40 @@ func Probe(ctx context.Context, opts ProbeOptions) (HostInfo, error) {
 	return info, memoryErr
 }
 
-// detectRuntimes returns a sorted, de-duplicated runtime set discovered through LookPath.
-func detectRuntimes(reader HostReader, allowHostSandbox bool) []string {
-	found := make([]string, 0, len(runtimeCandidates)+1)
+// resolveNestedVirtAttribute applies the operator mode override, or the auto result when the
+// reader could not probe the host.
+func resolveNestedVirtAttribute(mode NestedVirtMode, probe ContainerVMProbe) string {
+	switch mode {
+	case NestedVirtTrue:
+		return "true"
+	case NestedVirtFalse:
+		return "false"
+	default:
+		if probe.Available && probe.HasKVM && probe.NestedVirt {
+			return "true"
+		}
+		return "false"
+	}
+}
+
+// detectRuntimes returns a sorted, de-duplicated runtime set discovered through LookPath. The
+// isolated-kernel runtimes are gated behind nerdctl because they are driven through it; Kata
+// additionally needs a real KVM device.
+func detectRuntimes(reader HostReader, allowHostSandbox bool, vmProbe ContainerVMProbe) []string {
+	found := make([]string, 0, len(runtimeCandidates)+3)
 	for _, candidate := range runtimeCandidates {
 		if _, ok := reader.LookPath(candidate); ok {
 			found = append(found, candidate)
+		}
+	}
+	if vmProbe.Available {
+		if _, ok := reader.LookPath("nerdctl"); ok {
+			if vmProbe.HasGVisorShim {
+				found = append(found, "gvisor")
+			}
+			if vmProbe.HasKataShim && vmProbe.HasKVM {
+				found = append(found, "katacontainer")
+			}
 		}
 	}
 	if allowHostSandbox {

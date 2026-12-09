@@ -11,6 +11,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/blob"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
+	sandboxspec "github.com/lonegunmanb/sofa/internal/sandbox/spec"
 	"github.com/lonegunmanb/sofa/internal/session"
 	"github.com/lonegunmanb/sofa/internal/worker/runner"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
@@ -590,4 +591,38 @@ func TestWorkerRunnerContainerQCNegotiationWorkspaceWritesAreRestored(t *testing
 	assert.Equal(t, []string{
 		"worker runner: container qc round 1 restored workspace changes: negotiation_scratch.go",
 	}, warnings, "only the negotiation write must surface a restore warning")
+}
+
+// TestWorkerRunnerNodeContainerTargetRoutesKataThroughNerdctl pins slice 138: an isolated-kernel
+// sandbox never becomes the runtime binary name, and the loopback TCP plugin transport is enabled
+// even on Linux, because a Kata MicroVM cannot forward host AF_UNIX connects.
+func TestWorkerRunnerNodeContainerTargetRoutesKataThroughNerdctl(t *testing.T) {
+	h := newNestingHarness(t, nestingOptions{})
+	sandboxes := h.request.Sandboxes
+	sandboxes["sandbox.work"] = sandboxspec.SandboxConfig{Runtime: "katacontainer", Image: "golang:1.27", Network: "bridge"}
+	sandboxes["sandbox.qc"] = sandboxspec.SandboxConfig{Runtime: "katacontainer", Image: "alpine:latest", Network: "bridge"}
+	h.request.Sandboxes = sandboxes
+	h.request.HostOS = "linux"
+	h.request.Worker.QC.Gatekeepers = nil
+
+	outcome, err := h.run(t)
+	require.NoError(t, err)
+	require.Equal(t, runner.StatusSucceeded, outcome.Status, outcome.FailureReason)
+	require.NotEmpty(t, h.launcher.requests)
+
+	for i, req := range h.launcher.requests {
+		require.NotNilf(t, req.NodeContainer, "session %d (%s) must exec into the shared container", i, req.Phase)
+		assert.Equal(t, "nerdctl", req.NodeContainer.RuntimeBin,
+			"session %d (%s) must dispatch katacontainer through nerdctl", i, req.Phase)
+		assert.True(t, req.NodeContainer.UseTCPPlugin,
+			"session %d (%s) must use the loopback TCP plugin transport", i, req.Phase)
+		assert.Empty(t, req.NodeContainer.PluginSocketDir,
+			"session %d (%s) must not rely on a unix socket mount", i, req.Phase)
+	}
+
+	require.Len(t, h.engine.nodeContainers, 1)
+	assert.True(t, h.engine.nodeContainers[0].PublishPluginPort,
+		"the node container must publish the loopback plugin port")
+	assert.Empty(t, h.engine.nodeContainers[0].PluginSocketDir,
+		"the node container must not mount a plugin socket directory")
 }
