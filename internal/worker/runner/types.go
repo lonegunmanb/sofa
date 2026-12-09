@@ -149,12 +149,20 @@ type NodeContainerTarget struct {
 	// UseTCPPlugin forces the loopback TCP plugin transport on a Linux host, which an isolated
 	// kernel (Kata MicroVM, gVisor Sentry) requires because it cannot forward host AF_UNIX.
 	UseTCPPlugin bool
+	// ExtraHostPluginPorts maps each extra container plugin port (19501/19502) to the host port the
+	// runtime published for it. It is only populated for hosts that publish plugin ports.
+	ExtraHostPluginPorts map[int]int
 }
 
 // Role reports the harness role the container path belongs to: "work" for Work and Work
-// negotiation sessions, "qc" for read-only QC and QC negotiation sessions.
+// negotiation sessions, "qc" for read-only QC and QC negotiation sessions, and "expert1"/"expert2"
+// for the read-only expert reviews of duo_review arbitration.
 func (t *NodeContainerTarget) Role(phase string) string {
 	switch {
+	case strings.HasPrefix(phase, sandboxruntime.NodeExpert1Role):
+		return sandboxruntime.NodeExpert1Role
+	case strings.HasPrefix(phase, sandboxruntime.NodeExpert2Role):
+		return sandboxruntime.NodeExpert2Role
 	case strings.HasPrefix(phase, "qc"):
 		return sandboxruntime.NodeQCRole
 	default:
@@ -312,15 +320,19 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 			return nil, bErr
 		}
 		runtimeBin := backend.CLIBin
+		// Each role listens on its own container port, so work/qc and both experts can run at the
+		// same time without colliding on 19500.
+		containerPort, roleHostPort, _ := req.NodeContainer.PluginPortForRole(req.NodeContainer.Role(req.Phase))
 		opener, execErr := newExecContainerOpener(harnessruntime.ExecRunnerSpec{
-			RuntimeBin:      runtimeBin,
-			HostOS:          req.NodeContainer.HostOS,
-			ContainerName:   req.NodeContainer.ContainerName,
-			Entrypoint:      layout.Entrypoint,
-			WorkingDir:      execContainerWorkingDir(layout),
-			PluginSocketDir: req.NodeContainer.PluginSocketDir,
-			HostPluginPort:  req.NodeContainer.HostPluginPort,
-			UseTCPPlugin:    req.NodeContainer.UseTCPPlugin || backend.IsolatedKernel,
+			RuntimeBin:          runtimeBin,
+			HostOS:              req.NodeContainer.HostOS,
+			ContainerName:       req.NodeContainer.ContainerName,
+			Entrypoint:          layout.Entrypoint,
+			WorkingDir:          execContainerWorkingDir(layout),
+			PluginSocketDir:     req.NodeContainer.PluginSocketDir,
+			HostPluginPort:      roleHostPort,
+			ContainerPluginPort: containerPort,
+			UseTCPPlugin:        req.NodeContainer.UseTCPPlugin || backend.IsolatedKernel,
 		}, harnessruntime.OpenerOptions{
 			Logger:       req.PluginLogger,
 			SyncStderr:   req.PluginStderr,

@@ -463,3 +463,77 @@ func hostEnvValue(env []string, key string) string {
 	}
 	return ""
 }
+
+// TestContainerSessionLauncherRoutesExpertRolePorts pins slice 155's end-to-end role routing: an
+// expert phase must exec the expert entrypoint with the expert container listener port and the host
+// port published for it, so expert1/expert2 never reuse the work/qc port 19500.
+func TestContainerSessionLauncherRoutesExpertRolePorts(t *testing.T) {
+	pluginDir := t.TempDir()
+	const harnessName = "expertrolehelper"
+	exeName := "sofa-harness-" + harnessName
+	if goruntime.GOOS == "windows" {
+		exeName += ".exe"
+	}
+	pluginSubDir := filepath.Join(pluginDir, "sofa-harness-"+harnessName)
+	require.NoError(t, os.MkdirAll(pluginSubDir, 0o700))
+	copyTestExecutable(t, filepath.Join(pluginSubDir, exeName))
+
+	target := &NodeContainerTarget{
+		ContainerName:        "sofa-node-0123456789ab",
+		HostOS:               "darwin",
+		RuntimeBin:           "podman",
+		HostPluginPort:       49152,
+		ExtraHostPluginPorts: map[int]int{19501: 49161, 19502: 49162},
+	}
+	for _, tc := range []struct {
+		phase         string
+		wantEntry     string
+		wantContainer int
+		wantHost      int
+	}{
+		{phase: "expert1", wantEntry: "/.sofa/harness/expert1/", wantContainer: 19501, wantHost: 49161},
+		{phase: "expert2", wantEntry: "/.sofa/harness/expert2/", wantContainer: 19502, wantHost: 49162},
+		{phase: "qc-rework", wantEntry: "/.sofa/harness/qc/", wantContainer: sandboxruntime.ContainerPluginPort, wantHost: 49152},
+	} {
+		tc := tc
+		t.Run(tc.phase, func(t *testing.T) {
+			var observed harnessruntime.ExecRunnerSpec
+			execCalls := 0
+			prevExec := newExecContainerOpener
+			newExecContainerOpener = func(spec harnessruntime.ExecRunnerSpec, _ harnessruntime.OpenerOptions) (*harnessruntime.GRPCClientOpener, error) {
+				execCalls++
+				observed = spec
+				return nil, errors.New("exec opener seam: stop before touching the node container")
+			}
+			t.Cleanup(func() { newExecContainerOpener = prevExec })
+
+			prevOpener := newContainerOpener
+			newContainerOpener = func(sandboxruntime.SessionMountLayout, harnessruntime.OpenerOptions) (*harnessruntime.GRPCClientOpener, error) {
+				return nil, errors.New("a node container session must never start a per-session container")
+			}
+			t.Cleanup(func() { newContainerOpener = prevOpener })
+
+			launcher := &ContainerSessionLauncher{Installer: harnessinstaller.NewInstaller(), StartTimeout: 5 * time.Second}
+			handle, err := launcher.Launch(context.Background(), SessionLaunchRequest{
+				Phase:   tc.phase,
+				Harness: harnessspec.HarnessConfig{Name: harnessName},
+				Platform: harnessinstaller.Platform{
+					OS:   goruntime.GOOS,
+					Arch: normalizeHostArch(goruntime.GOARCH),
+				},
+				ResolveOpts: harnessinstaller.ResolveOptions{
+					PluginDir:   pluginDir,
+					UserHomeDir: t.TempDir(),
+					WorkingDir:  t.TempDir(),
+				},
+				NodeContainer: target,
+			})
+			assert.Nil(t, handle)
+			require.Error(t, err)
+			require.Equal(t, 1, execCalls)
+			assert.Contains(t, observed.Entrypoint, tc.wantEntry)
+			assert.Equal(t, tc.wantContainer, observed.ContainerPluginPort)
+			assert.Equal(t, tc.wantHost, observed.HostPluginPort)
+		})
+	}
+}

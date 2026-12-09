@@ -2706,3 +2706,295 @@ func TestStartNodeContainer_RejectsCollidingPublishedPluginPortAndRollsBack(t *t
 	assert.Contains(t, err.Error(), "sofa-node-first")
 	assert.Contains(t, runner.removed, "sofa-node-second", "colliding container must be rolled back")
 }
+
+// ---------------------------------------------------------------------------
+// Slice 155 — expert role mounts, concurrent plugin ports and gatekeeper results
+// ---------------------------------------------------------------------------
+
+// TestNodeContainerExpertRoleMounts pins the byte-for-byte compatibility of an unconfigured node
+// container plus the symmetric expert1/expert2 mount tree required by duo_review arbitration.
+func TestNodeContainerExpertRoleMounts(t *testing.T) {
+	t.Parallel()
+
+	withIPC := func(spec runtime.NodeContainerSpec) runtime.NodeContainerSpec {
+		root := t.TempDir()
+		spec.WorkToolIPCDir = filepath.Join(root, "ipc-work")
+		spec.QCToolIPCDir = filepath.Join(root, "ipc-qc")
+		return spec
+	}
+	base, err := runtime.NodeContainerLayout(withIPC(nodeContainerSpecForTest(t, "linux")))
+	require.NoError(t, err)
+	require.Len(t, base.RoleMounts, 10, "a node container without experts keeps exactly the work/qc mounts")
+
+	type expertDirs struct {
+		harness, skills, tools, store, ipc string
+	}
+	newDirs := func(t *testing.T) expertDirs {
+		t.Helper()
+		root := t.TempDir()
+		return expertDirs{
+			harness: filepath.Join(root, "harness"),
+			skills:  filepath.Join(root, "skills"),
+			tools:   filepath.Join(root, "tools"),
+			store:   filepath.Join(root, "store"),
+			ipc:     filepath.Join(root, "ipc"),
+		}
+	}
+	e1, e2 := newDirs(t), newDirs(t)
+
+	spec := withIPC(nodeContainerSpecForTest(t, "linux"))
+	spec.Expert1HarnessDir = e1.harness
+	spec.Expert1SkillsDir = e1.skills
+	spec.Expert1ToolsDir = e1.tools
+	spec.Expert1SessionStoreDir = e1.store
+	spec.Expert1ToolIPCDir = e1.ipc
+	spec.Expert2HarnessDir = e2.harness
+	spec.Expert2SkillsDir = e2.skills
+	spec.Expert2ToolsDir = e2.tools
+	spec.Expert2SessionStoreDir = e2.store
+	spec.Expert2ToolIPCDir = e2.ipc
+
+	layout, err := runtime.NodeContainerLayout(spec)
+	require.NoError(t, err)
+	require.Len(t, layout.RoleMounts, 20, "each expert adds five mounts after the work/qc pairs")
+
+	expertMounts := layout.RoleMounts[10:]
+	want := []runtime.BindMount{
+		{Source: e1.harness, Target: "/.sofa/harness/expert1", ReadOnly: true},
+		{Source: e1.skills, Target: "/.sofa/skills/expert1", ReadOnly: true},
+		{Source: e1.tools, Target: "/.sofa/tools/expert1", ReadOnly: true},
+		{Source: e1.store, Target: "/.sofa/session-store/expert1", ReadOnly: false},
+		{Source: e1.ipc, Target: "/.sofa/tool-ipc/expert1", ReadOnly: false},
+		{Source: e2.harness, Target: "/.sofa/harness/expert2", ReadOnly: true},
+		{Source: e2.skills, Target: "/.sofa/skills/expert2", ReadOnly: true},
+		{Source: e2.tools, Target: "/.sofa/tools/expert2", ReadOnly: true},
+		{Source: e2.store, Target: "/.sofa/session-store/expert2", ReadOnly: false},
+		{Source: e2.ipc, Target: "/.sofa/tool-ipc/expert2", ReadOnly: false},
+	}
+	require.Equal(t, want, expertMounts)
+
+	// The role directory names are part of the frozen contract with the harness entrypoint.
+	assert.Equal(t, "expert1", runtime.NodeExpert1Role)
+	assert.Equal(t, "expert2", runtime.NodeExpert2Role)
+	assert.Equal(t, "/.sofa/tool-ipc/expert1", runtime.NodeExpert1ToolIPCDir)
+	assert.Equal(t, "/.sofa/tool-ipc/expert2", runtime.NodeExpert2ToolIPCDir)
+
+	runArgs, err := runtime.BuildRunArgs(layout)
+	require.NoError(t, err)
+	volumes := collectFlagValues(runArgs, "-v")
+	for _, m := range want {
+		assert.Contains(t, volumes, m.FlagValue(), "the expert mount must reach the container argv")
+	}
+}
+
+// TestPodmanEngineStartNodeContainerExpertPluginPorts pins the concurrent loopback publication of
+// the expert plugin ports on non-Linux hosts, both for a regular container and for the shared-netns
+// nesting sidecar that owns the publication.
+func TestPodmanEngineStartNodeContainerExpertPluginPorts(t *testing.T) {
+	t.Parallel()
+
+	hostPort := func(port string) string {
+		switch port {
+		case "19500":
+			return "127.0.0.1:49152"
+		case "19501":
+			return "127.0.0.1:49161"
+		case "19502":
+			return "[::1]:49162"
+		default:
+			return ""
+		}
+	}
+	newRunner := func() *scriptedCmdRunner {
+		return &scriptedCmdRunner{handler: func(_ context.Context, _ string, args []string, _ io.Reader) (string, string, int, error) {
+			switch {
+			case len(args) > 0 && args[0] == "port" && len(args) >= 3:
+				if mapping := hostPort(args[2]); mapping != "" {
+					return mapping + "\n", "", 0, nil
+				}
+				return "", "no such published port", 1, nil
+			case len(args) > 0 && args[0] == "run":
+				return "c0ffee\n", "", 0, nil
+			}
+			return "", "", 0, nil
+		}}
+	}
+	expertSpec := func(t *testing.T, hostOS string) runtime.NodeContainerSpec {
+		t.Helper()
+		spec := nodeContainerSpecForTest(t, hostOS)
+		spec.PublishPluginPort = true
+		root := t.TempDir()
+		spec.Expert1HarnessDir = filepath.Join(root, "h1")
+		spec.Expert2HarnessDir = filepath.Join(root, "h2")
+		spec.ExtraPluginPorts = []int{runtime.ContainerExpert1PluginPort, runtime.ContainerExpert2PluginPort}
+		return spec
+	}
+
+	t.Run("regular container publishes every expert port", func(t *testing.T) {
+		t.Parallel()
+
+		runner := newRunner()
+		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+		handle, err := engine.StartNodeContainer(context.Background(), expertSpec(t, "darwin"))
+		require.NoError(t, err)
+
+		require.Len(t, runner.recorded, 4, "one run plus one port query per published port")
+		published := collectFlagValues(runner.recorded[0].args, "-p")
+		assert.Equal(t, []string{"127.0.0.1::19500", "127.0.0.1::19501", "127.0.0.1::19502"}, published)
+		assert.Equal(t, 49152, handle.HostPluginPort)
+		require.Equal(t, map[int]int{19501: 49161, 19502: 49162}, handle.ExtraHostPluginPorts)
+	})
+
+	t.Run("no expert ports keeps the single plugin port", func(t *testing.T) {
+		t.Parallel()
+
+		spec := nodeContainerSpecForTest(t, "darwin")
+		spec.PublishPluginPort = true
+		runner := newRunner()
+		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+		handle, err := engine.StartNodeContainer(context.Background(), spec)
+		require.NoError(t, err)
+
+		require.Len(t, runner.recorded, 2)
+		assert.Equal(t, []string{"127.0.0.1::19500"}, collectFlagValues(runner.recorded[0].args, "-p"))
+		assert.Equal(t, 49152, handle.HostPluginPort)
+		assert.Empty(t, handle.ExtraHostPluginPorts)
+	})
+
+	t.Run("nesting sidecar owns the expert port publication", func(t *testing.T) {
+		t.Parallel()
+
+		spec := expertSpec(t, "darwin")
+		spec.Sandbox = nestingSandboxConfig("podman", "podman")
+		spec.Sandbox.ContainerNesting.StartupTimeout = "5s"
+		spec.NestingStorageVolume = "sofa-store-work"
+		runner := newRunner()
+		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+		handle, err := engine.StartNodeContainer(context.Background(), spec)
+		require.NoError(t, err)
+
+		var sidecarArgs, mainArgs []string
+		for _, rec := range runner.recorded {
+			if len(rec.args) == 0 || rec.args[0] != "run" {
+				continue
+			}
+			if sidecarArgs == nil {
+				sidecarArgs = rec.args
+				continue
+			}
+			mainArgs = rec.args
+		}
+		require.NotNil(t, mainArgs)
+		assert.ElementsMatch(t,
+			[]string{"127.0.0.1::19500", "127.0.0.1::19501", "127.0.0.1::19502"},
+			collectFlagValues(sidecarArgs, "-p"),
+			"the shared-netns sidecar publishes every plugin port because the primary shares its netns")
+		assert.Empty(t, collectFlagValues(mainArgs, "-p"), "the primary must never publish a port of its own")
+		require.Equal(t, map[int]int{19501: 49161, 19502: 49162}, handle.ExtraHostPluginPorts)
+	})
+
+	t.Run("invalid extra port is rejected before any container starts", func(t *testing.T) {
+		t.Parallel()
+
+		for _, port := range []int{0, -1, 70000, runtime.ContainerPluginPort} {
+			spec := expertSpec(t, "darwin")
+			spec.ExtraPluginPorts = []int{port}
+			runner := newRunner()
+			engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+			_, err := engine.StartNodeContainer(context.Background(), spec)
+			require.Error(t, err, "extra plugin port %d must be rejected", port)
+			assert.Contains(t, err.Error(), "plugin port")
+			assert.Empty(t, runner.recorded, "a rejected spec must never reach the container runtime")
+		}
+	})
+}
+
+// TestPodmanEngineRunGatekeepersCapturesPassOutputTails pins the optional pass-state output capture:
+// only a passed gatekeeper records a tail, and the tail never exceeds 8 KiB.
+func TestPodmanEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
+	t.Parallel()
+
+	longOutput := strings.Repeat("0123456789", 900) // 9000 bytes, above the 8 KiB cap
+	spec := func(results *[]runtime.GatekeeperRunResult) runtime.GatekeeperRunSpec {
+		return runtime.GatekeeperRunSpec{
+			Sandbox:          sandboxspec.SandboxConfig{Runtime: "podman", Image: "alpine:latest", Network: "bridge"},
+			HostWorkspaceDir: newFakeGitDir(t),
+			HostOS:           "linux",
+			Results:          results,
+		}
+	}
+
+	t.Run("passing exec gatekeeper records its output tail", func(t *testing.T) {
+		t.Parallel()
+
+		runner := &scriptedCmdRunner{handler: func(_ context.Context, _ string, _ []string, _ io.Reader) (string, string, int, error) {
+			return "all good\n", "warning: slow\n", 0, nil
+		}}
+		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+		runSpec := spec(&[]runtime.GatekeeperRunResult{})
+		runSpec.ExistingContainerName = "sofa-node-1-abcdef"
+		failure, err := engine.RunGatekeepers(context.Background(), runSpec, []workerspec.GatekeeperConfig{{
+			Name: "unit", Command: []string{"sh", "-c", "true"}, Timeout: "30s", ExpectExitCode: 0,
+		}})
+		require.NoError(t, err)
+		require.Nil(t, failure)
+		require.Len(t, *runSpec.Results, 1)
+		assert.Equal(t, runtime.GatekeeperRunResult{
+			Name:       "unit",
+			ExitCode:   0,
+			OutputTail: "all good\nwarning: slow\n",
+		}, (*runSpec.Results)[0])
+	})
+
+	t.Run("standalone gatekeeper tail is capped at 8 KiB", func(t *testing.T) {
+		t.Parallel()
+
+		runner := &scriptedCmdRunner{handler: func(_ context.Context, _ string, args []string, _ io.Reader) (string, string, int, error) {
+			if len(args) > 0 && args[0] == "run" {
+				return longOutput, "", 0, nil
+			}
+			return "", "", 0, nil
+		}}
+		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+		runSpec := spec(&[]runtime.GatekeeperRunResult{})
+		failure, err := engine.RunGatekeepers(context.Background(), runSpec, []workerspec.GatekeeperConfig{{
+			Name: "lint", Command: []string{"sh", "-c", "true"}, Timeout: "30s", ExpectExitCode: 0,
+		}})
+		require.NoError(t, err)
+		require.Nil(t, failure)
+		require.Len(t, *runSpec.Results, 1)
+		tail := (*runSpec.Results)[0].OutputTail
+		assert.Len(t, tail, 8<<10)
+		assert.Equal(t, longOutput[len(longOutput)-(8<<10):], tail)
+	})
+
+	t.Run("failing gatekeeper and nil results stay silent", func(t *testing.T) {
+		t.Parallel()
+
+		runner := &scriptedCmdRunner{handler: func(_ context.Context, _ string, _ []string, _ io.Reader) (string, string, int, error) {
+			return "", "boom", 2, nil
+		}}
+		engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner})
+		results := []runtime.GatekeeperRunResult{}
+		runSpec := spec(&results)
+		runSpec.ExistingContainerName = "sofa-node-1-abcdef"
+		failure, err := engine.RunGatekeepers(context.Background(), runSpec, []workerspec.GatekeeperConfig{{
+			Name: "unit", Command: []string{"sh", "-c", "false"}, Timeout: "30s", ExpectExitCode: 0,
+		}})
+		require.NoError(t, err)
+		require.NotNil(t, failure)
+		assert.Empty(t, results, "a failed gatekeeper is reported through GatekeeperFailure, not Results")
+
+		nilSpec := spec(nil)
+		nilSpec.ExistingContainerName = "sofa-node-1-abcdef"
+		runner2 := &scriptedCmdRunner{handler: func(_ context.Context, _ string, _ []string, _ io.Reader) (string, string, int, error) {
+			return "fine\n", "", 0, nil
+		}}
+		engine2 := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{RuntimeBin: "podman", Runner: runner2})
+		failure, err = engine2.RunGatekeepers(context.Background(), nilSpec, []workerspec.GatekeeperConfig{{
+			Name: "unit", Command: []string{"sh", "-c", "true"}, Timeout: "30s", ExpectExitCode: 0,
+		}})
+		require.NoError(t, err)
+		require.Nil(t, failure)
+	})
+}

@@ -618,3 +618,64 @@ func TestHostEngineGatekeeperChildSeesLeaseDeviceEnv(t *testing.T) {
 		})
 	}
 }
+
+// TestHostEngineRunGatekeepersCapturesPassOutputTails pins slice 155's optional pass-state output
+// capture on the host engine: a passed gatekeeper records its trailing stdout+stderr, capped at
+// 8 KiB, and a failed one only reports through GatekeeperFailure.
+func TestHostEngineRunGatekeepersCapturesPassOutputTails(t *testing.T) {
+	t.Parallel()
+	requireHostShell(t)
+
+	eng := hostTestEngine([]string{"PATH=" + os.Getenv("PATH")})
+	ws := t.TempDir()
+	hostSpec := func(results *[]runtime.GatekeeperRunResult) runtime.GatekeeperRunSpec {
+		return runtime.GatekeeperRunSpec{
+			Sandbox:          sandboxspec.SandboxConfig{Runtime: sandboxspec.HostRuntime, Network: "host"},
+			HostWorkspaceDir: ws,
+			Results:          results,
+		}
+	}
+
+	results := []runtime.GatekeeperRunResult{}
+	failure, err := eng.RunGatekeepers(t.Context(), hostSpec(&results), []workerspec.GatekeeperConfig{{
+		Name:           "unit",
+		Command:        []string{"sh", "-c", "echo host-out; echo host-err >&2; exit 0"},
+		WorkingDir:     ".",
+		Timeout:        "20s",
+		ExpectExitCode: 0,
+	}})
+	require.NoError(t, err)
+	require.Nil(t, failure)
+	require.Len(t, results, 1)
+	assert.Equal(t, "unit", results[0].Name)
+	assert.Equal(t, 0, results[0].ExitCode)
+	assert.Equal(t, "host-out\nhost-err\n", results[0].OutputTail)
+
+	// The tail is bounded so a chatty gatekeeper cannot inflate a run checkpoint.
+	results = []runtime.GatekeeperRunResult{}
+	failure, err = eng.RunGatekeepers(t.Context(), hostSpec(&results), []workerspec.GatekeeperConfig{{
+		Name:           "chatty",
+		Command:        []string{"sh", "-c", "i=0; while [ $i -lt 300 ]; do echo 0123456789012345678901234567890123456789; i=$((i+1)); done"},
+		WorkingDir:     ".",
+		Timeout:        "20s",
+		ExpectExitCode: 0,
+	}})
+	require.NoError(t, err)
+	require.Nil(t, failure)
+	require.Len(t, results, 1)
+	assert.LessOrEqual(t, len(results[0].OutputTail), 8<<10)
+	assert.True(t, strings.HasSuffix(results[0].OutputTail, "0123456789\n"))
+
+	// A failing gatekeeper is reported through GatekeeperFailure only.
+	results = []runtime.GatekeeperRunResult{}
+	failure, err = eng.RunGatekeepers(t.Context(), hostSpec(&results), []workerspec.GatekeeperConfig{{
+		Name:           "broken",
+		Command:        []string{"sh", "-c", "exit 4"},
+		WorkingDir:     ".",
+		Timeout:        "20s",
+		ExpectExitCode: 0,
+	}})
+	require.NoError(t, err)
+	require.NotNil(t, failure)
+	assert.Empty(t, results)
+}

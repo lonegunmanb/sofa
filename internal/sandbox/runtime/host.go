@@ -456,6 +456,8 @@ func (e *HostEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec,
 				Stderr:           stderr,
 			}, nil
 		}
+
+		appendGatekeeperResult(spec, gk.Name, exitCode, stdout, stderr)
 	}
 
 	return nil, nil

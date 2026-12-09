@@ -73,6 +73,42 @@ type nodeContainerStartParams struct {
 	QCHarness *harnessspec.HarnessConfig
 	// NestingStorageVolume is the caller-owned work image store handed to the nesting sidecar.
 	NestingStorageVolume string
+	// Expert1Harness and Expert2Harness configure the optional duo_review arbitration reviewers.
+	// They are nil unless the node runs an `arbitrator "duo_review"` block, and every Expert*Dir
+	// below is only mounted when it is non-empty.
+	Expert1Harness    *harnessspec.HarnessConfig
+	Expert1SkillsDir  string
+	Expert1ToolsDir   string
+	Expert1StoreDir   string
+	Expert1ToolIPCDir string
+	Expert2Harness    *harnessspec.HarnessConfig
+	Expert2SkillsDir  string
+	Expert2ToolsDir   string
+	Expert2StoreDir   string
+	Expert2ToolIPCDir string
+}
+
+// PluginPortForRole reports the container-side plugin listener of one harness role and the host
+// port published for it. ok is false when the role has no published host port, which is normal for
+// a Linux unix-socket container and fatal for a TCP-only host.
+func (t *NodeContainerTarget) PluginPortForRole(role string) (containerPort int, hostPort int, ok bool) {
+	if t == nil {
+		return 0, 0, false
+	}
+	switch role {
+	case sandboxruntime.NodeExpert1Role:
+		containerPort = sandboxruntime.ContainerExpert1PluginPort
+		hostPort = t.ExtraHostPluginPorts[containerPort]
+	case sandboxruntime.NodeExpert2Role:
+		containerPort = sandboxruntime.ContainerExpert2PluginPort
+		hostPort = t.ExtraHostPluginPorts[containerPort]
+	case sandboxruntime.NodeWorkRole, sandboxruntime.NodeQCRole:
+		containerPort = sandboxruntime.ContainerPluginPort
+		hostPort = t.HostPluginPort
+	default:
+		return 0, 0, false
+	}
+	return containerPort, hostPort, hostPort > 0
 }
 
 // nodeContainerTimeout bounds the container start so a wedged runtime cannot hang the node.
@@ -111,6 +147,17 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		return nil, backendErr
 	}
 
+	expert1HarnessDir, err := r.prepareExpertNodeRole(ctx, p, p.Expert1Harness, sandboxruntime.NodeExpert1Role,
+		p.Expert1SkillsDir, p.Expert1ToolsDir, p.Expert1StoreDir, p.Expert1ToolIPCDir)
+	if err != nil {
+		return nil, err
+	}
+	expert2HarnessDir, err := r.prepareExpertNodeRole(ctx, p, p.Expert2Harness, sandboxruntime.NodeExpert2Role,
+		p.Expert2SkillsDir, p.Expert2ToolsDir, p.Expert2StoreDir, p.Expert2ToolIPCDir)
+	if err != nil {
+		return nil, err
+	}
+
 	spec := sandboxruntime.NodeContainerSpec{
 		Sandbox:              p.Sandbox,
 		HostOS:               p.HostOS,
@@ -134,6 +181,24 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		PublishPluginPort:    publishPluginPort,
 		NestingStorageVolume: p.NestingStorageVolume,
 		AllocatedDevices:     p.Req.AllocatedDevices,
+
+		Expert1HarnessDir:      expert1HarnessDir,
+		Expert1SkillsDir:       p.Expert1SkillsDir,
+		Expert1ToolsDir:        p.Expert1ToolsDir,
+		Expert1SessionStoreDir: p.Expert1StoreDir,
+		Expert1ToolIPCDir:      p.Expert1ToolIPCDir,
+		Expert2HarnessDir:      expert2HarnessDir,
+		Expert2SkillsDir:       p.Expert2SkillsDir,
+		Expert2ToolsDir:        p.Expert2ToolsDir,
+		Expert2SessionStoreDir: p.Expert2StoreDir,
+		Expert2ToolIPCDir:      p.Expert2ToolIPCDir,
+	}
+	if publishPluginPort && (p.Expert1Harness != nil || p.Expert2Harness != nil) {
+		// The experts run concurrently with work/qc, so each needs its own loopback port.
+		spec.ExtraPluginPorts = []int{
+			sandboxruntime.ContainerExpert1PluginPort,
+			sandboxruntime.ContainerExpert2PluginPort,
+		}
 	}
 
 	startCtx, cancel := context.WithTimeout(ctx, nodeContainerTimeout)
@@ -162,7 +227,37 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		PluginSocketDir: dialSocketDir,
 		HostPluginPort:  handle.HostPluginPort,
 		UseTCPPlugin:    publishPluginPort,
+
+		ExtraHostPluginPorts: handle.ExtraHostPluginPorts,
 	}, nil
+}
+
+// prepareExpertNodeRole prepares the optional harness of one duo_review expert and makes sure its
+// role trees exist, because a read-only bind mount cannot be created by the container runtime. The
+// tool-ipc root is widened to 0711 so a non-root container user can traverse it without being able
+// to enumerate the other roles' results.
+func (r *WorkerRunner) prepareExpertNodeRole(ctx context.Context, p nodeContainerStartParams, cfg *harnessspec.HarnessConfig, role string, skillsDir, toolsDir, storeDir, toolIPCDir string) (string, error) {
+	if cfg == nil {
+		return "", nil
+	}
+	harnessDir, err := prepareNodeHarnessDir(ctx, *cfg, p.Platform, p.Req.PluginResolveOpts)
+	if err != nil {
+		return "", err
+	}
+	for _, dir := range []string{skillsDir, toolsDir, storeDir, toolIPCDir} {
+		if strings.TrimSpace(dir) == "" {
+			continue
+		}
+		if mkErr := os.MkdirAll(dir, 0o700); mkErr != nil {
+			return "", fmt.Errorf("worker runner: create %s role dir %q: %w", role, dir, mkErr)
+		}
+	}
+	if strings.TrimSpace(toolIPCDir) != "" {
+		if chmodErr := os.Chmod(toolIPCDir, 0o711); chmodErr != nil {
+			return "", fmt.Errorf("worker runner: prepare %s tool ipc dir %q: %w", role, toolIPCDir, chmodErr)
+		}
+	}
+	return harnessDir, nil
 }
 
 // shortNodePluginSocketDir returns a short, private host pathname that resolves to the epoch-owned
