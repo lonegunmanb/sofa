@@ -931,3 +931,307 @@ describe('WorkersView.vue — worker host identity', () => {
     expect(button.text()).toBe('Copied')
   })
 })
+
+function taintWorker(
+  processId: string,
+  options: { status?: string; taints?: string[]; activeSlots?: number } = {}
+) {
+  const activeSlots = options.activeSlots ?? 0
+  return {
+    process_id: processId,
+    app_id: 'sofa-worker',
+    status: options.status ?? 'HEALTHY',
+    allow_host_sandbox: false,
+    attributes: {
+      os: 'linux',
+      arch: 'amd64',
+      hostname: `${processId}-host`,
+      ip: '10.0.0.21',
+      runtime: 'docker'
+    },
+    resources: {
+      total_milli_cpu: 8000,
+      allocatable_milli_cpu: 8000,
+      used_milli_cpu: 0,
+      total_memory_bytes: 8 * GiB,
+      allocatable_memory_bytes: 8 * GiB,
+      used_memory_bytes: 0,
+      active_slots: activeSlots,
+      max_concurrency: 4
+    },
+    active_leases: [],
+    devices: [],
+    taints: options.taints ?? []
+  }
+}
+
+function taintFleet(workers: ReturnType<typeof taintWorker>[], pendingClaims: unknown[] = []) {
+  return {
+    workers,
+    pending_queue_depth: pendingClaims.length,
+    pending_claims: pendingClaims
+  }
+}
+
+function taintedClaim(tainted: number) {
+  return {
+    lease_key: 'claim-tainted',
+    run_id: 'run-tainted',
+    node_addr: 'worker.tainted',
+    milli_cpu: 1000,
+    memory_bytes: GiB,
+    requested_gpu_count: 0,
+    require_host_sandbox: false,
+    requested_at: '2026-01-01T00:00:00Z',
+    attempts: 1,
+    last_rejections: {
+      unhealthy_or_dead: 0,
+      host_disabled: 0,
+      constraint: 0,
+      cpu_memory: 0,
+      device: 0,
+      active_drain: 0,
+      tainted
+    }
+  }
+}
+
+describe('WorkersView.vue — worker taints', () => {
+  beforeEach(() => {
+    stubHoverCapability(true)
+    window.history.replaceState({}, '', '/')
+  })
+  afterEach(() => {
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
+    vi.restoreAllMocks()
+  })
+
+  it('renders worker taints, Draining vs Drained badge, and read-only DEAD taints', async () => {
+    const { wrapper } = await mountView(
+      taintFleet([
+        taintWorker('w-draining', { taints: ['upgrading'], activeSlots: 2 }),
+        taintWorker('w-drained', { taints: ['upgrading'], activeSlots: 0 }),
+        taintWorker('w-dead', { status: 'DEAD', taints: ['upgrading'], activeSlots: 0 })
+      ])
+    )
+
+    const draining = card(wrapper, 'w-draining')
+    const drainingRegion = draining.get('[data-testid="worker-taints"]')
+    const drainingPill = drainingRegion.get('.taint-pill')
+    expect(drainingPill.text()).toContain('upgrading')
+    expect(drainingRegion.find('.runtime-pill').exists()).toBe(false)
+    expect(draining.get('[data-testid="worker-draining-badge"]').text()).toBe('Draining (2 active)')
+    expect(draining.find('[data-testid="worker-drained-badge"]').exists()).toBe(false)
+
+    const drained = card(wrapper, 'w-drained')
+    expect(drained.get('[data-testid="worker-taints"]').text()).toContain('upgrading')
+    expect(drained.get('[data-testid="worker-drained-badge"]').text()).toBe('Drained')
+    expect(drained.text()).not.toContain('Draining')
+
+    const dead = card(wrapper, 'w-dead')
+    expect(dead.get('[data-testid="worker-taints"]').findAll('.taint-pill')).toHaveLength(1)
+    expect(dead.find('[data-testid="open-add-taint"]').exists()).toBe(false)
+    expect(dead.find('[data-testid="remove-taint-upgrading"]').exists()).toBe(false)
+    expect(dead.find('[data-testid="clear-worker-taints"]').exists()).toBe(false)
+    expect(dead.find('[data-testid="worker-drained-badge"]').exists()).toBe(false)
+  })
+
+  it('adds, removes, validates and clears taints', async () => {
+    let currentTaints: string[] = []
+    let patchCalls = 0
+    let putCalls = 0
+    const snapshot = () =>
+      jsonResponse({
+        process_id: 'gpu-1',
+        status: 'HEALTHY',
+        taints: [...currentTaints],
+        previous_taints: [],
+        active_slots: 0,
+        max_concurrency: 4,
+        drained: currentTaints.length > 0
+      })
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'GET') {
+        return jsonResponse(taintFleet([taintWorker('gpu-1', { taints: [...currentTaints] })]))
+      }
+      const body = JSON.parse(String(init?.body ?? '{}')) as {
+        add?: string[]
+        remove?: string[]
+        taints?: string[]
+      }
+      if (method === 'PATCH') {
+        patchCalls += 1
+        const add = body.add ?? []
+        const remove = body.remove ?? []
+        currentTaints = Array.from(
+          new Set([...currentTaints.filter((token) => !remove.includes(token)), ...add])
+        ).sort()
+        return snapshot()
+      }
+      if (method === 'PUT') {
+        putCalls += 1
+        currentTaints = [...(body.taints ?? [])].sort()
+        return snapshot()
+      }
+      return jsonResponse({ error: 'unexpected request' }, 404)
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(WorkersView)
+    mounted.push(wrapper)
+    await flushPromises()
+
+    expect(card(wrapper, 'gpu-1').get('[data-testid="worker-taints"]').text()).toContain('Untainted')
+
+    await card(wrapper, 'gpu-1').get('[data-testid="open-add-taint"]').trigger('click')
+    const input = () => card(wrapper, 'gpu-1').get('[data-testid="add-taint-input"]')
+
+    await input().setValue('bad taint!')
+    await card(wrapper, 'gpu-1').get('[data-testid="submit-add-taint"]').trigger('click')
+    await flushPromises()
+    expect(patchCalls).toBe(0)
+    expect(card(wrapper, 'gpu-1').get('[data-testid="taint-validation-error"]').text()).toContain(
+      'Invalid taint name'
+    )
+
+    await input().setValue('a,,b')
+    await card(wrapper, 'gpu-1').get('[data-testid="submit-add-taint"]').trigger('click')
+    await flushPromises()
+    expect(patchCalls).toBe(0)
+    expect(card(wrapper, 'gpu-1').get('[data-testid="taint-validation-error"]').text()).toContain(
+      'empty segment'
+    )
+
+    await input().trigger('keydown', { key: 'Escape' })
+    await nextTick()
+    expect(card(wrapper, 'gpu-1').find('[data-testid="add-taint-input"]').exists()).toBe(false)
+
+    await card(wrapper, 'gpu-1').get('[data-testid="open-add-taint"]').trigger('click')
+    await input().setValue('upgrading, canary, upgrading')
+    await input().trigger('keydown', { key: 'Enter' })
+    await flushPromises()
+    expect(patchCalls).toBe(1)
+    const addCall = fetchMock.mock.calls.find(([, init]) => init?.method === 'PATCH')
+    expect(addCall?.[0]).toBe('/api/v1/workers/gpu-1/taints')
+    expect(JSON.parse(String(addCall?.[1]?.body))).toEqual({ add: ['canary', 'upgrading'] })
+    expect(card(wrapper, 'gpu-1').get('[data-testid="worker-taints"]').text()).toContain('canary')
+
+    await card(wrapper, 'gpu-1').get('[data-testid="remove-taint-canary"]').trigger('click')
+    await flushPromises()
+    expect(patchCalls).toBe(2)
+    const removeCall = fetchMock.mock.calls.filter(([, init]) => init?.method === 'PATCH')[1]
+    expect(JSON.parse(String(removeCall?.[1]?.body))).toEqual({ remove: ['canary'] })
+
+    await card(wrapper, 'gpu-1').get('[data-testid="clear-worker-taints"]').trigger('click')
+    await flushPromises()
+    expect(putCalls).toBe(1)
+    const putCall = fetchMock.mock.calls.find(([, init]) => init?.method === 'PUT')
+    expect(putCall?.[0]).toBe('/api/v1/workers/gpu-1/taints')
+    expect(JSON.parse(String(putCall?.[1]?.body))).toEqual({ taints: [] })
+    expect(card(wrapper, 'gpu-1').get('[data-testid="worker-taints"]').text()).toContain('Untainted')
+  })
+
+  it('survives an in-flight poll without reverting optimistic taints', async () => {
+    vi.useFakeTimers()
+    let getCalls = 0
+    let releaseStale!: (value: Response) => void
+    const stale = new Promise<Response>((resolve) => {
+      releaseStale = resolve
+    })
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      const method = (init?.method ?? 'GET').toUpperCase()
+      if (method === 'PATCH') {
+        return jsonResponse({
+          process_id: 'gpu-1',
+          status: 'HEALTHY',
+          taints: ['upgrading'],
+          previous_taints: [],
+          active_slots: 0,
+          max_concurrency: 4,
+          drained: true
+        })
+      }
+      getCalls += 1
+      if (getCalls === 1) {
+        return jsonResponse(taintFleet([taintWorker('gpu-1')]))
+      }
+      if (getCalls === 2) {
+        return stale
+      }
+      return jsonResponse(taintFleet([taintWorker('gpu-1', { taints: ['upgrading'] })]))
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const wrapper = mount(WorkersView)
+    mounted.push(wrapper)
+    await settle()
+    expect(getCalls).toBe(1)
+
+    // The 5s poll starts and is left hanging, so `inFlight` stays true with a stale payload.
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(getCalls).toBe(2)
+
+    await card(wrapper, 'gpu-1').get('[data-testid="open-add-taint"]').trigger('click')
+    await card(wrapper, 'gpu-1').get('[data-testid="add-taint-input"]').setValue('upgrading')
+    await card(wrapper, 'gpu-1').get('[data-testid="submit-add-taint"]').trigger('click')
+    await settle()
+    expect(fetchMock.mock.calls.some(([, init]) => init?.method === 'PATCH')).toBe(true)
+    expect(card(wrapper, 'gpu-1').get('[data-testid="worker-taints"]').text()).toContain('upgrading')
+
+    // Releasing the stale poll (empty taints) must trigger the queued re-fetch, never a rollback.
+    releaseStale(jsonResponse(taintFleet([taintWorker('gpu-1')])))
+    await settle()
+    await vi.advanceTimersByTimeAsync(0)
+    await settle()
+
+    expect(getCalls).toBe(3)
+    const region = card(wrapper, 'gpu-1').get('[data-testid="worker-taints"]')
+    expect(region.text()).toContain('upgrading')
+    expect(region.text()).not.toContain('Untainted')
+  })
+
+  it('filters fleet by taint status (tainted / untainted / drained) and displays tainted rejection funnel', async () => {
+    const { wrapper } = await mountView(
+      taintFleet(
+        [
+          taintWorker('w-tainted', { taints: ['upgrading'], activeSlots: 1 }),
+          taintWorker('w-drained', { taints: ['upgrading'], activeSlots: 0 }),
+          taintWorker('w-clean', { taints: [], activeSlots: 2 })
+        ],
+        [taintedClaim(2)]
+      )
+    )
+
+    const funnel = wrapper.get('[data-testid="placement-funnel"]')
+    const summaryBadges = funnel
+      .findAll('[data-testid="funnel-summary-badge"]')
+      .map((badge) => badge.text())
+    expect(summaryBadges).toContain('2 污点不匹配')
+    const claimBadges = funnel
+      .findAll('[data-testid="rejection-badge"]')
+      .map((badge) => badge.text())
+    expect(claimBadges).toContain('2 污点不匹配')
+
+    const visibleIds = () =>
+      wrapper
+        .findAll('[data-testid^="worker-card-"]')
+        .map((node) => node.attributes('data-testid'))
+    const filter = wrapper.get('[data-testid="taint-filter"]')
+    expect((filter.element as HTMLSelectElement).options).toHaveLength(4)
+
+    await filter.setValue('tainted')
+    expect(visibleIds()).toEqual(['worker-card-w-tainted', 'worker-card-w-drained'])
+
+    await filter.setValue('untainted')
+    expect(visibleIds()).toEqual(['worker-card-w-clean'])
+
+    await filter.setValue('drained')
+    expect(visibleIds()).toEqual(['worker-card-w-drained'])
+
+    await filter.setValue('')
+    expect(visibleIds()).toHaveLength(3)
+
+    await wrapper.get('[data-testid="keyword-filter"]').setValue('upgrading')
+    expect(visibleIds()).toEqual(['worker-card-w-tainted', 'worker-card-w-drained'])
+  })
+})

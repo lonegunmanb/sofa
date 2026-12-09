@@ -23,6 +23,7 @@ import type {
   VarScope,
   VarUpsertEntry,
   WSEvent,
+  WorkerTaintsResponse,
   WorkersResponse
 } from './types'
 
@@ -155,6 +156,34 @@ export async function listWorkers(includeDead = false): Promise<WorkersResponse>
     pending_claims: data?.pending_claims ?? [],
     active_drain: data?.active_drain
   }
+}
+
+/** Add and/or remove taints atomically on one worker. An empty patch is a server-side no-op. */
+export async function patchWorkerTaints(
+  processId: string,
+  patch: { add?: string[]; remove?: string[] }
+): Promise<WorkerTaintsResponse> {
+  return apiJSON<WorkerTaintsResponse>(
+    `/api/v1/workers/${encodeURIComponent(processId)}/taints`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(patch)
+    }
+  )
+}
+
+/** Replace the whole taint set; `[]` clears every taint on the worker. */
+export async function putWorkerTaints(
+  processId: string,
+  taints: string[]
+): Promise<WorkerTaintsResponse> {
+  return apiJSON<WorkerTaintsResponse>(
+    `/api/v1/workers/${encodeURIComponent(processId)}/taints`,
+    {
+      method: 'PUT',
+      body: JSON.stringify({ taints })
+    }
+  )
 }
 
 export async function getNodeHCL(
