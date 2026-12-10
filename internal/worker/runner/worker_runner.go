@@ -569,6 +569,22 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	// The previous baseline is read-only evidence for the resumed agent. Extract it before the
 	// shared node container starts so the read-only bind mount exists at / .sofa/prev_epoch.
 	req.PreviousEpochReference = r.preparePreviousEpochReference(ctx, req, execRoot)
+	// Track 3b: only a clean-baseline rework (no aligned current-baseline checkpoint) is eligible for
+	// deterministic migration. A recoverable checkpoint always wins over replaying the old diff.
+	var migrationContext string
+	if recErr != nil && errors.Is(recErr, checkpoint.ErrNoAlignedCheckpoint) && strings.TrimSpace(baseSHA) != "" {
+		migration, migrationErr := r.resolveMigrationStart(
+			ctx, req, workspaceDir, baseSHA,
+			git.CheckpointBranchName(req.RunID, req.NodeAddr, req.Epoch),
+			forbiddenPrefixes,
+		)
+		if migrationErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: migrationErr.Error()}, migrationErr
+		}
+		if migration.Conflicted {
+			migrationContext = formatMigrationConflictPrompt(migration)
+		}
+	}
 	if nestingActive {
 		nesting, err = newNestingWorkspace(ctx, execRoot, workspaceDir, r.deps.GitAdapter)
 		if err != nil {
@@ -838,8 +854,9 @@ workQCLoop:
 			turnPrompt = appendPromptSection(resumeArbitrationWorkPrompt, diaryContext)
 		} else {
 			// The interleaved timeline is the single diary view: it replaces journalDiaryPrompt
-			// entirely, so HistorySummaryStyle text and the timeline can never both appear.
-			turnPrompt = appendPromptSection(appendPromptSection(initialPrompt, recoveredQCPrompt), diaryContext)
+			// entirely, so HistorySummaryStyle text and the timeline can never both appear. A
+			// migration-conflict notice is appended once, for the first clean-baseline turn.
+			turnPrompt = appendPromptSection(appendPromptSection(appendPromptSection(initialPrompt, recoveredQCPrompt), diaryContext), migrationContext)
 		}
 		effectiveSysPrompt = composeWorkSystemPrompt(effectiveSysPrompt, "", buildWorkRuntimeContractPrompt(workRuntimeContractInput{
 			SandboxRuntime:   workSandbox.Runtime,

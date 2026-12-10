@@ -583,6 +583,8 @@ func newDirectStub(actorID string, a *node.NodeActor) *node.ClientStub {
 		ReportNodeOutcome:        a.ReportNodeOutcome,
 		SubmitDecision:           a.SubmitDecision,
 		GetState:                 a.GetState,
+		BindMigrationStart:       a.BindMigrationStart,
+		GetMigrationStart:        a.GetMigrationStart,
 		RegisterCheckpointBranch: a.RegisterCheckpointBranch,
 		RegisterWorkBranch:       a.RegisterWorkBranch,
 		BeginCheckpoint:          a.BeginCheckpoint,

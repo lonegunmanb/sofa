@@ -162,6 +162,17 @@ type NodeControlPlane interface {
 	PostBoardMessage(ctx context.Context, text string) (BoardPostResult, error)
 }
 
+// MigrationStartBinder is the optional control-plane surface for the atomic baseline-migration
+// binding. It is deliberately not part of NodeControlPlane so older control-plane implementations
+// (and their fakes) keep working without a migration binding.
+type MigrationStartBinder interface {
+	// BindMigrationStart atomically binds the epoch's migration start SHA and registers the epoch
+	// checkpoint branch with that base. A repeated bind returns the first writer's SHA.
+	BindMigrationStart(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) (string, error)
+	// GetMigrationStart returns the migration start bound to epoch, if any.
+	GetMigrationStart(ctx context.Context, epoch uint64) (string, bool, error)
+}
+
 // SessionBootstrap is the single-shot Turn-1 payload: it can never be assembled from two
 // independent reads, because the pending interjections it carries are drained atomically.
 type SessionBootstrap struct {
@@ -598,6 +609,10 @@ type persistedControlPlaneState struct {
 	// CheckpointTimelineSeqs maps a checkpoint Seq to the TimelineSeq it occupies, so standalone
 	// recovery interleaves checkpoints with board messages exactly like the Dapr actor.
 	CheckpointTimelineSeqs map[uint64]uint64 `json:"checkpoint_timeline_seqs,omitempty"`
+	// MigrationStartSHA/Epoch record the atomic first-writer-wins baseline migration start so a
+	// restarted standalone control plane reads the same immutable R1 the original bind produced.
+	MigrationStartSHA   string `json:"migration_start_sha,omitempty"`
+	MigrationStartEpoch uint64 `json:"migration_start_epoch,omitempty"`
 }
 
 // LocalNodeControlPlane is a thread-safe in-memory and optional JSON-backed Stage 2 NodeControlPlane
@@ -617,6 +632,8 @@ type LocalNodeControlPlane struct {
 	pendingUnrepliedCount  int
 	interjectionDelivered  map[string][]string
 	checkpointTimelineSeqs map[uint64]uint64
+	migrationStartSHA      string
+	migrationStartEpoch    uint64
 }
 
 var _ NodeControlPlane = (*LocalNodeControlPlane)(nil)
@@ -675,6 +692,8 @@ func NewLocalNodeControlPlane(opts LocalNodeControlPlaneOptions) (*LocalNodeCont
 			if loaded.CheckpointTimelineSeqs != nil {
 				cp.checkpointTimelineSeqs = loaded.CheckpointTimelineSeqs
 			}
+			cp.migrationStartSHA = loaded.MigrationStartSHA
+			cp.migrationStartEpoch = loaded.MigrationStartEpoch
 			if loaded.RegisteredWorkBranches != nil {
 				cp.registeredWorkBranches = loaded.RegisteredWorkBranches
 			}
@@ -796,6 +815,8 @@ type controlPlaneStateSnapshot struct {
 	qcLedgerSnapshot       []byte
 	registeredWorkBranches map[string]registeredWorkBranchEntry
 	interjectionDelivered  map[string][]string
+	migrationStartSHA      string
+	migrationStartEpoch    uint64
 }
 
 // snapshotLocked deep-copies the mutable state so in-place appends cannot corrupt the snapshot.
@@ -817,6 +838,8 @@ func (c *LocalNodeControlPlane) snapshotLocked() controlPlaneStateSnapshot {
 		qcLedgerSnapshot:       append([]byte(nil), c.qcLedgerSnapshot...),
 		registeredWorkBranches: branches,
 		interjectionDelivered:  delivered,
+		migrationStartSHA:      c.migrationStartSHA,
+		migrationStartEpoch:    c.migrationStartEpoch,
 	}
 }
 
@@ -829,6 +852,8 @@ func (c *LocalNodeControlPlane) restoreLocked(snap controlPlaneStateSnapshot) {
 	c.qcLedgerSnapshot = snap.qcLedgerSnapshot
 	c.registeredWorkBranches = snap.registeredWorkBranches
 	c.interjectionDelivered = snap.interjectionDelivered
+	c.migrationStartSHA = snap.migrationStartSHA
+	c.migrationStartEpoch = snap.migrationStartEpoch
 }
 
 // commitLocked persists the staged state and rolls the entire mutation back when the write fails, so
@@ -952,6 +977,61 @@ func (c *LocalNodeControlPlane) RegisterWorkBranch(ctx context.Context, epoch ui
 	c.registeredWorkBranches = nextBranches
 	return c.commitLocked(snap, "registered work branch")
 }
+
+// BindMigrationStart atomically binds the epoch's deterministic migration start in the standalone
+// control plane and registers the epoch checkpoint branch with the same base. Repeated binds return
+// the first writer's SHA without rewriting state.
+func (c *LocalNodeControlPlane) BindMigrationStart(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) (string, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if strings.TrimSpace(repoURL) == "" {
+		return "", errors.New("repository url is required")
+	}
+	cleanBranch, err := git.NormalizeBranchName(branch)
+	if err != nil {
+		return "", err
+	}
+	if !git.IsValidCommitSHA(baseSHA) {
+		return "", fmt.Errorf("%w: %q", git.ErrInvalidBaseSHA, baseSHA)
+	}
+	baseSHA = strings.ToLower(baseSHA)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if epoch != c.CurrentEpoch() {
+		return "", checkpoint.ErrStaleEpoch
+	}
+	if c.migrationStartSHA != "" && c.migrationStartEpoch == epoch {
+		return c.migrationStartSHA, nil
+	}
+	// The embedded store owns the durable branch ledger and epoch fence.
+	if err := c.LocalNodeStateStore.RegisterCheckpointBranch(ctx, epoch, repoURL, cleanBranch, baseSHA); err != nil {
+		return "", err
+	}
+	snap := c.snapshotLocked()
+	c.migrationStartSHA = baseSHA
+	c.migrationStartEpoch = epoch
+	if err := c.commitLocked(snap, "bound migration start"); err != nil {
+		return "", err
+	}
+	return baseSHA, nil
+}
+
+// GetMigrationStart returns the migration start bound to epoch, if any.
+func (c *LocalNodeControlPlane) GetMigrationStart(ctx context.Context, epoch uint64) (string, bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", false, ctx.Err()
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.migrationStartSHA != "" && c.migrationStartEpoch == epoch {
+		return c.migrationStartSHA, true, nil
+	}
+	return "", false, nil
+}
+
+var _ MigrationStartBinder = (*LocalNodeControlPlane)(nil)
 
 // BootstrapSessionContext returns checkpoints, conversation and the drained pending interjections
 // in one call so the local (non-Dapr) path has the exact same single-delivery guarantee as the
@@ -1261,6 +1341,8 @@ func (c *LocalNodeControlPlane) persistLocked() error {
 		PendingUnrepliedCount:  c.pendingUnrepliedCount,
 		InterjectionDelivered:  c.interjectionDelivered,
 		CheckpointTimelineSeqs: c.checkpointTimelineSeqs,
+		MigrationStartSHA:      c.migrationStartSHA,
+		MigrationStartEpoch:    c.migrationStartEpoch,
 	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode control-plane state: %w", err)

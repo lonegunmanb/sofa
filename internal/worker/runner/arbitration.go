@@ -748,11 +748,15 @@ func (r *WorkerRunner) verifyApproveE2Checkpoint(ctx context.Context, req NodeEx
 		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d is %s, not %s", rec.Seq, rec.Status, checkpoint.StatusComplete)
 	}
 
+	recBaseSHA := strings.TrimSpace(rec.BaseSHA)
 	currentBaseSHA := strings.TrimSpace(req.BaseSHA)
 	if currentBaseSHA == "" {
-		currentBaseSHA = strings.TrimSpace(rec.BaseSHA)
+		currentBaseSHA = recBaseSHA
 	}
-	if strings.TrimSpace(rec.BaseSHA) != currentBaseSHA {
+	// A node that started from a deterministic migration binds the checkpoint branch with R1 as its
+	// pinned base, so the approved pause checkpoint legitimately records R1 instead of the clean M1
+	// dispatch base.
+	if recBaseSHA != currentBaseSHA && !r.migrationStartMatchesApproveE2Base(ctx, req, recBaseSHA) {
 		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d base_sha %q does not match current base %q",
 			rec.Seq, rec.BaseSHA, currentBaseSHA)
 	}
@@ -783,6 +787,23 @@ func (r *WorkerRunner) verifyApproveE2Checkpoint(ctx context.Context, req NodeEx
 		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 remote branch %q does not contain final SHA %s", rec.Branch, rec.FinalSHA)
 	}
 	return rec, nil
+}
+
+// migrationStartMatchesApproveE2Base reports whether recBaseSHA is the epoch's atomically bound
+// migration start, which is the checkpoint branch's pinned base for a migrated execution.
+func (r *WorkerRunner) migrationStartMatchesApproveE2Base(ctx context.Context, req NodeExecutionRequest, recBaseSHA string) bool {
+	if strings.TrimSpace(recBaseSHA) == "" {
+		return false
+	}
+	binder, ok := r.deps.ControlPlane.(MigrationStartBinder)
+	if !ok {
+		return false
+	}
+	bound, has, err := binder.GetMigrationStart(ctx, req.Epoch)
+	if err != nil || !has {
+		return false
+	}
+	return bound == recBaseSHA
 }
 
 // publishApprovedE2 is the approve_e2 fast path: the human approved the frozen e2 tree verbatim, so

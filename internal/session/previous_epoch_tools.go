@@ -38,7 +38,10 @@ const (
 // WorkspaceDir is a full Git checkout of SourceFinalSHA and ArtifactsDir is the restored staging
 // tree. Nothing in this descriptor is ever resumed as the active workspace.
 type PreviousEpochReference struct {
-	Seq            uint64 `json:"seq"`
+	Seq uint64 `json:"seq"`
+	// SourceBranch is the superseded epoch's checkpoint branch. It is where the deterministic
+	// migration fetches SourceFinalSHA from on a fresh machine.
+	SourceBranch   string `json:"source_branch,omitempty"`
 	SourceBaseSHA  string `json:"source_base_sha"`
 	SourceFinalSHA string `json:"source_final_sha"`
 	WorkspaceDir   string `json:"workspace_dir"`

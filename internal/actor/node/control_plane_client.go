@@ -47,6 +47,69 @@ func NewRemoteNodeControlPlaneForNode(client daprclient.Client, runID, canonical
 	return NewRemoteNodeControlPlane(stub, epoch)
 }
 
+// BindMigrationStart atomically binds the epoch's deterministic migration start and registers the
+// epoch checkpoint branch with that base. A repeated binding returns the first writer's SHA.
+func (c *RemoteNodeControlPlane) BindMigrationStart(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) (string, error) {
+	if err := checkCtx(ctx); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(repoURL) == "" {
+		return "", errors.New("repository url is required")
+	}
+	if _, err := git.NormalizeBranchName(branch); err != nil {
+		return "", err
+	}
+	if !git.IsValidCommitSHA(baseSHA) {
+		return "", fmt.Errorf("%w: %q", git.ErrInvalidBaseSHA, baseSHA)
+	}
+	resp, err := c.stub.BindMigrationStart(ensureCtx(ctx), &BindMigrationStartReq{
+		Epoch:   epoch,
+		RepoURL: repoURL,
+		Branch:  branch,
+		BaseSHA: baseSHA,
+	})
+	if err != nil {
+		return "", err
+	}
+	if resp == nil {
+		return "", errors.New("node: nil bind migration start response")
+	}
+	if resp.StaleEpoch || resp.ErrorCode == errCodeStaleEpoch {
+		return "", checkpoint.ErrStaleEpoch
+	}
+	if resp.ErrorCode != "" {
+		return "", mapErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	}
+	if !resp.OK {
+		return "", errors.New("node: bind migration start rejected")
+	}
+	return resp.BaseSHA, nil
+}
+
+// GetMigrationStart returns the migration start bound to epoch, if any.
+func (c *RemoteNodeControlPlane) GetMigrationStart(ctx context.Context, epoch uint64) (string, bool, error) {
+	if err := checkCtx(ctx); err != nil {
+		return "", false, err
+	}
+	resp, err := c.stub.GetMigrationStart(ensureCtx(ctx), &GetMigrationStartReq{Epoch: epoch})
+	if err != nil {
+		return "", false, err
+	}
+	if resp == nil {
+		return "", false, errors.New("node: nil get migration start response")
+	}
+	if resp.StaleEpoch || resp.ErrorCode == errCodeStaleEpoch {
+		return "", false, checkpoint.ErrStaleEpoch
+	}
+	if resp.ErrorCode != "" {
+		return "", false, mapErrorCode(resp.ErrorCode, resp.ErrorMessage)
+	}
+	if !resp.Bound {
+		return "", false, nil
+	}
+	return resp.BaseSHA, true, nil
+}
+
 // RegisterCheckpointBranch verifies epoch fencing and registers the epoch checkpoint branch before push.
 func (c *RemoteNodeControlPlane) RegisterCheckpointBranch(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) error {
 	if err := checkCtx(ctx); err != nil {

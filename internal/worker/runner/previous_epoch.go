@@ -68,6 +68,7 @@ func (r *WorkerRunner) preparePreviousEpochReference(ctx context.Context, req No
 		}
 		return &session.PreviousEpochReference{
 			Seq:            rec.Seq,
+			SourceBranch:   rec.Branch,
 			SourceBaseSHA:  sourceBase,
 			SourceFinalSHA: rec.FinalSHA,
 			WorkspaceDir:   filepath.Join(destRoot, "workspace"),

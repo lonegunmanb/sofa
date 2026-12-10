@@ -265,10 +265,9 @@ func (m *Manager) RecoverLatestAligned(
 		}
 
 		newBranch := git.CheckpointBranchName(m.runID, m.nodeAddr, newEpoch)
-		if err := m.stateStore.RegisterCheckpointBranch(ctx, newEpoch, m.repoURL, newBranch, rec.FinalSHA); err != nil {
+		if err := m.fenceRecoveryBranch(ctx, newEpoch, rec, newBranch); err != nil {
 			return RecoveryResult{}, err
 		}
-		m.markEpochBranchRegistered(newEpoch, newBranch)
 
 		if err := m.gitAdapter.PrepareWorkspace(ctx, m.repoURL, rec.Branch, rec.FinalSHA, destWorkspaceDir, m.auth); err != nil {
 			return RecoveryResult{}, fmt.Errorf("recovery prepare workspace: %w", err)
@@ -353,10 +352,9 @@ func (m *Manager) RecoverCheckpointExact(
 	}
 
 	newBranch := git.CheckpointBranchName(m.runID, m.nodeAddr, newEpoch)
-	if err := m.stateStore.RegisterCheckpointBranch(ctx, newEpoch, m.repoURL, newBranch, rec.FinalSHA); err != nil {
+	if err := m.fenceRecoveryBranch(ctx, newEpoch, *rec, newBranch); err != nil {
 		return RecoveryResult{}, err
 	}
-	m.markEpochBranchRegistered(newEpoch, newBranch)
 
 	if err := m.gitAdapter.PrepareWorkspace(ctx, m.repoURL, rec.Branch, rec.FinalSHA, destWorkspaceDir, m.auth); err != nil {
 		return RecoveryResult{}, fmt.Errorf("recovery prepare exact workspace: %w", err)
@@ -449,6 +447,48 @@ func (m *Manager) verifyArtifactBlob(ctx context.Context, key, expectedSHA256 st
 	_, copyErr := io.Copy(io.Discard, rc)
 	closeErr := rc.Close()
 	return errors.Join(copyErr, closeErr)
+}
+
+// fenceRecoveryBranch enforces the Track 3b branch fences before a recovered workspace is
+// prepared.
+//
+// Same-epoch recovery (rec.Branch == newBranch) must not re-register the epoch branch: the atomic
+// migration-start binding already registered it with the pinned start as its base, and a second
+// registration at the checkpoint SHA would conflict. The remote branch tip must equal the recorded
+// checkpoint SHA, so a crashed process that pushed an unrecorded commit P2 fails before the agent
+// starts.
+//
+// Cross-epoch recovery may restore an ancestor C1 from the superseded branch, but the new target
+// branch is probed independently: it must be absent or already exactly at C1. Only then is it
+// registered and initialized at C1.
+func (m *Manager) fenceRecoveryBranch(ctx context.Context, newEpoch uint64, rec CheckpointRecord, newBranch string) error {
+	if rec.Branch == newBranch {
+		tip, _, err := m.gitAdapter.BranchContainsSHA(ctx, m.repoURL, newBranch, rec.FinalSHA, m.auth)
+		if err != nil {
+			return fmt.Errorf("recovery probe same-epoch branch %q: %w", newBranch, err)
+		}
+		if tip != rec.FinalSHA {
+			if tip == "" {
+				return fmt.Errorf("checkpoint: same-epoch recovery refused: remote branch %q is missing; recorded checkpoint tip is %s", newBranch, rec.FinalSHA)
+			}
+			return fmt.Errorf("checkpoint: same-epoch recovery refused: remote branch %q tip %s does not match recorded checkpoint tip %s", newBranch, tip, rec.FinalSHA)
+		}
+		m.markEpochBranchRegistered(newEpoch, newBranch)
+		return nil
+	}
+
+	tip, _, err := m.gitAdapter.BranchContainsSHA(ctx, m.repoURL, newBranch, rec.FinalSHA, m.auth)
+	if err != nil {
+		return fmt.Errorf("recovery probe cross-epoch branch %q: %w", newBranch, err)
+	}
+	if tip != "" && tip != rec.FinalSHA {
+		return fmt.Errorf("checkpoint: cross-epoch recovery refused: new branch %q already points at %s; expected absent or %s", newBranch, tip, rec.FinalSHA)
+	}
+	if err := m.stateStore.RegisterCheckpointBranch(ctx, newEpoch, m.repoURL, newBranch, rec.FinalSHA); err != nil {
+		return err
+	}
+	m.markEpochBranchRegistered(newEpoch, newBranch)
+	return nil
 }
 
 func (m *Manager) ensureEpochBranchRegistered(ctx context.Context, epoch uint64, ckptBranch, initialSHA string) error {

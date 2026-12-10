@@ -66,10 +66,15 @@ type persistedNodeState struct {
 	WorkerAppID     string `json:"worker_app_id,omitempty"`
 	// AllocatedDevices records the device IDs the registry scheduler granted for the active
 	// lease, so the dispatch payload and post-mortem state agree on what was assigned.
-	AllocatedDevices  []string                      `json:"allocated_devices,omitempty"`
-	Dispatch          *DispatchSpec                 `json:"dispatch,omitempty"`
-	NextCheckpointSeq uint64                        `json:"next_checkpoint_seq"`
-	Checkpoints       []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
+	AllocatedDevices []string      `json:"allocated_devices,omitempty"`
+	Dispatch         *DispatchSpec `json:"dispatch,omitempty"`
+	// MigrationStartSHA is the deterministic baseline-migration start R1 bound for
+	// MigrationStartEpoch. The binding is first-writer-wins and only valid for that exact epoch, so a
+	// later epoch is unbound without an explicit reset. Empty means no migration start is bound.
+	MigrationStartSHA   string                        `json:"migration_start_sha,omitempty"`
+	MigrationStartEpoch uint64                        `json:"migration_start_epoch,omitempty"`
+	NextCheckpointSeq   uint64                        `json:"next_checkpoint_seq"`
+	Checkpoints         []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
 	// PreviousBaselineCheckpoints preserves the completion checkpoints of the baseline a rework
 	// replaced. They are never resumed automatically; the worker may inspect them read-only through
 	// the previous-epoch reference. The slice is bounded so repeated reworks cannot grow node state
@@ -208,6 +213,14 @@ func appendPreviousBaselineCheckpointsLocked(state *persistedNodeState, moved []
 		deduped = deduped[len(deduped)-maxPreviousBaselineCheckpoints:]
 	}
 	state.PreviousBaselineCheckpoints = deduped
+}
+
+// clearMigrationBindingLocked drops the epoch-scoped migration start. Epoch scoping already makes
+// an old binding invisible, but clearing it on rework/reset keeps the persisted document honest and
+// guarantees a rerun can never resurrect a superseded R1.
+func clearMigrationBindingLocked(state *persistedNodeState) {
+	state.MigrationStartSHA = ""
+	state.MigrationStartEpoch = 0
 }
 
 func (s persistedNodeState) clone() persistedNodeState {
@@ -1195,6 +1208,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 
 	state.CurrentEpoch++
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
+	clearMigrationBindingLocked(&state)
 	clearLeaseLocked(&state)
 	state.Status = StatusPending
 	state.ManualPaused = false
@@ -1387,6 +1401,7 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 
 	state.CurrentEpoch++
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
+	clearMigrationBindingLocked(&state)
 	clearLeaseLocked(&state)
 	state.Status = StatusPending
 	state.ManualPaused = false
@@ -2084,6 +2099,141 @@ func cloneAfterStepRecords(in []AfterStepRecord) []AfterStepRecord {
 		}
 	}
 	return out
+}
+
+// BindMigrationStart atomically binds the epoch's deterministic migration start R1 and registers
+// the epoch checkpoint branch with BaseSHA=R1 in one persisted state update. The durable branch
+// outbox row is enqueued in that same update, so a crash can never observe a bound start without
+// the corresponding ledger registration.
+//
+// The operation is first-writer-wins: a retried binding for the same epoch returns the already
+// persisted SHA without rewriting state or appending a second registration row.
+func (a *NodeActor) BindMigrationStart(ctx context.Context, req *BindMigrationStartReq) (*BindMigrationStartResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return nil, errors.New("node: bind migration start request is nil")
+	}
+	if req.Epoch == 0 {
+		return &BindMigrationStartResp{ErrorCode: errCodeInvalidInput, ErrorMessage: "epoch must be greater than 0"}, nil
+	}
+	repoURL := strings.TrimSpace(req.RepoURL)
+	if repoURL == "" {
+		return &BindMigrationStartResp{ErrorCode: errCodeInvalidInput, ErrorMessage: "repository url is required"}, nil
+	}
+	cleanBranch, err := git.NormalizeBranchName(req.Branch)
+	if err != nil {
+		return &BindMigrationStartResp{ErrorCode: errCodeInvalidInput, ErrorMessage: err.Error()}, nil
+	}
+	if !git.IsValidCommitSHA(req.BaseSHA) {
+		return &BindMigrationStartResp{ErrorCode: errCodeInvalidBaseSHA, ErrorMessage: req.BaseSHA}, nil
+	}
+	baseSHA := strings.ToLower(req.BaseSHA)
+
+	a.mu.Lock()
+	resp, queueWasEmpty, err := a.bindMigrationStartLocked(ctx, req, repoURL, cleanBranch, baseSHA)
+	a.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	// Only a newly queued head is published: republishing an in-flight head would duplicate a
+	// delivery the ack path already owns.
+	if queueWasEmpty && resp.OK {
+		a.deliverPendingNodeEvents(ctx)
+	}
+	return resp, nil
+}
+
+// bindMigrationStartLocked is the single-turn critical section. Callers must hold a.mu.
+func (a *NodeActor) bindMigrationStartLocked(ctx context.Context, req *BindMigrationStartReq, repoURL, cleanBranch, baseSHA string) (*BindMigrationStartResp, bool, error) {
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if req.Epoch != state.CurrentEpoch {
+		return &BindMigrationStartResp{
+			OK:           false,
+			StaleEpoch:   true,
+			CurrentEpoch: state.CurrentEpoch,
+			ErrorCode:    errCodeStaleEpoch,
+			ErrorMessage: checkpoint.ErrStaleEpoch.Error(),
+		}, false, nil
+	}
+	expectedBranch := git.CheckpointBranchName(state.RunID, state.NodeAddr, req.Epoch)
+	if cleanBranch != expectedBranch {
+		return &BindMigrationStartResp{
+			OK:           false,
+			CurrentEpoch: state.CurrentEpoch,
+			ErrorCode:    errCodeBranchOwnershipConflict,
+			ErrorMessage: fmt.Sprintf("branch %q is not the managed checkpoint branch %q of node %q", cleanBranch, expectedBranch, state.NodeAddr),
+		}, false, nil
+	}
+	// First writer wins: an already-bound epoch is an immutable read of the winner's SHA.
+	if state.MigrationStartSHA != "" && state.MigrationStartEpoch == req.Epoch {
+		return &BindMigrationStartResp{OK: true, CurrentEpoch: state.CurrentEpoch, BaseSHA: state.MigrationStartSHA}, false, nil
+	}
+	if fenced := a.validateLocalManagedBranch(state, repoURL, cleanBranch, baseSHA, git.KindCheckpointBranch, req.Epoch); fenced != nil {
+		return &BindMigrationStartResp{
+			OK:           false,
+			StaleEpoch:   fenced.StaleEpoch,
+			CurrentEpoch: fenced.CurrentEpoch,
+			ErrorCode:    fenced.ErrorCode,
+			ErrorMessage: fenced.ErrorMessage,
+		}, false, nil
+	}
+
+	state.MigrationStartSHA = baseSHA
+	state.MigrationStartEpoch = req.Epoch
+	if err := a.recordRegisteredBranchLocked(&state, repoURL, cleanBranch, baseSHA, git.KindCheckpointBranch, req.Epoch); err != nil {
+		return nil, false, err
+	}
+	queueWasEmpty := len(state.PendingBranchRegs) == 0
+	appendPendingBranchReg(&state, RegisterManagedBranchReq{
+		RunID:    state.RunID,
+		NodeAddr: state.NodeAddr,
+		Epoch:    req.Epoch,
+		RepoURL:  repoURL,
+		Branch:   cleanBranch,
+		BaseSHA:  baseSHA,
+		Kind:     git.KindCheckpointBranch,
+	})
+	stampRegisteredBranchSnapshot(&state)
+	currentEpoch := state.CurrentEpoch
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		return nil, false, err
+	}
+	return &BindMigrationStartResp{OK: true, CurrentEpoch: currentEpoch, BaseSHA: baseSHA}, queueWasEmpty, nil
+}
+
+// GetMigrationStart returns the migration start bound to req.Epoch. A binding for a different epoch
+// is invisible, which is what makes a new execution epoch start unbound without an explicit reset.
+func (a *NodeActor) GetMigrationStart(ctx context.Context, req *GetMigrationStartReq) (*GetMigrationStartResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return nil, errors.New("node: get migration start request is nil")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if req.Epoch != state.CurrentEpoch {
+		return &GetMigrationStartResp{
+			OK:           false,
+			StaleEpoch:   true,
+			CurrentEpoch: state.CurrentEpoch,
+			ErrorCode:    errCodeStaleEpoch,
+			ErrorMessage: checkpoint.ErrStaleEpoch.Error(),
+		}, nil
+	}
+	if state.MigrationStartSHA != "" && state.MigrationStartEpoch == req.Epoch {
+		return &GetMigrationStartResp{OK: true, CurrentEpoch: state.CurrentEpoch, Bound: true, BaseSHA: state.MigrationStartSHA}, nil
+	}
+	return &GetMigrationStartResp{OK: true, CurrentEpoch: state.CurrentEpoch}, nil
 }
 
 // RegisterCheckpointBranch enforces epoch fencing and registers an e<epoch> checkpoint branch via RunNotifier before push.
@@ -5811,6 +5961,8 @@ type ClientStub struct {
 	ReportNodeOutcome        func(context.Context, *daemon.NodeOutcomeReport) (*ReportNodeOutcomeResp, error)
 	SubmitDecision           func(context.Context, *SubmitDecisionReq) (*SubmitDecisionResp, error)
 	GetState                 func(context.Context, *GetNodeStateReq) (*GetNodeStateResp, error)
+	BindMigrationStart       func(context.Context, *BindMigrationStartReq) (*BindMigrationStartResp, error)
+	GetMigrationStart        func(context.Context, *GetMigrationStartReq) (*GetMigrationStartResp, error)
 	RegisterCheckpointBranch func(context.Context, *RegisterCheckpointBranchReq) (*EpochFencedResp, error)
 	RegisterWorkBranch       func(context.Context, *RegisterWorkBranchReq) (*EpochFencedResp, error)
 	BeginCheckpoint          func(context.Context, *BeginCheckpointReq) (*BeginCheckpointResp, error)
