@@ -257,10 +257,16 @@ type abortNodeCall struct {
 	Req   daemon.AbortNodeRequest
 }
 
+type pauseNodeCall struct {
+	AppID string
+	Req   daemon.PauseNodeRequest
+}
+
 type fakeWorkerDispatcher struct {
 	mu          sync.Mutex
 	startCalls  []startNodeCall
 	abortCalls  []abortNodeCall
+	pauseCalls  []pauseNodeCall
 	startErrs   []error
 	startResult *daemon.StartNodeResponse
 }
@@ -287,6 +293,13 @@ func (f *fakeWorkerDispatcher) AbortNode(_ context.Context, appID string, req da
 	defer f.mu.Unlock()
 	f.abortCalls = append(f.abortCalls, abortNodeCall{AppID: appID, Req: req})
 	return daemon.AbortNodeResponse{Aborted: true}, nil
+}
+
+func (f *fakeWorkerDispatcher) PauseNode(_ context.Context, appID string, req daemon.PauseNodeRequest) (daemon.PauseNodeResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.pauseCalls = append(f.pauseCalls, pauseNodeCall{AppID: appID, Req: req})
+	return daemon.PauseNodeResponse{Accepted: true}, nil
 }
 
 type fakeRunNotifier struct {

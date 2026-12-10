@@ -324,6 +324,7 @@ type SlotManager interface {
 type WorkerDispatcher interface {
 	StartNode(ctx context.Context, appID string, req daemon.StartNodeRequest) (daemon.StartNodeResponse, error)
 	AbortNode(ctx context.Context, appID string, req daemon.AbortNodeRequest) (daemon.AbortNodeResponse, error)
+	PauseNode(ctx context.Context, appID string, req daemon.PauseNodeRequest) (daemon.PauseNodeResponse, error)
 }
 
 // RegisterManagedBranchReq notifies RunActor to record a managed branch in the Run Git ledger before remote push.

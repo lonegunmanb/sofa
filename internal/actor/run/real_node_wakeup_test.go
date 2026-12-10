@@ -49,6 +49,9 @@ func (d *noopNodeWorkerDispatcher) StartNode(context.Context, string, daemon.Sta
 func (d *noopNodeWorkerDispatcher) AbortNode(context.Context, string, daemon.AbortNodeRequest) (daemon.AbortNodeResponse, error) {
 	return daemon.AbortNodeResponse{Aborted: true}, nil
 }
+func (d *noopNodeWorkerDispatcher) PauseNode(context.Context, string, daemon.PauseNodeRequest) (daemon.PauseNodeResponse, error) {
+	return daemon.PauseNodeResponse{Accepted: true}, nil
+}
 
 type noopNodeRunNotifier struct{}
 

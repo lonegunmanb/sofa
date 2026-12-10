@@ -5253,6 +5253,29 @@ func (d *daprWorkerDispatcher) AbortNode(ctx context.Context, appID string, req 
 	return resp, nil
 }
 
+func (d *daprWorkerDispatcher) PauseNode(ctx context.Context, appID string, req daemon.PauseNodeRequest) (daemon.PauseNodeResponse, error) {
+	c := d.clientProvider()
+	if c == nil {
+		return daemon.PauseNodeResponse{}, errors.New("node: dapr client unavailable for Worker pause_node")
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return daemon.PauseNodeResponse{}, err
+	}
+	raw, err := c.InvokeMethodWithContent(ctx, appID, "pause_node", "POST", &daprclient.DataContent{
+		ContentType: "application/json",
+		Data:        payload,
+	})
+	if err != nil {
+		return daemon.PauseNodeResponse{}, err
+	}
+	var resp daemon.PauseNodeResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return daemon.PauseNodeResponse{}, fmt.Errorf("decode pause_node response: %w", err)
+	}
+	return resp, nil
+}
+
 type daprRunNotifier struct {
 	clientProvider func() daprclient.Client
 }
