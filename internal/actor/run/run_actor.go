@@ -1864,6 +1864,16 @@ type cancelMergeAction struct {
 	req          *merge.CancelByRunReq
 }
 
+// pausingTickActions are the RPCs one PAUSING reconcile tick wants to perform after a.mu is
+// released. A tick either re-asks the in-flight workers to hand in (resend) or force-terminates
+// them because the pause grace window expired (force).
+type pausingTickActions struct {
+	force       bool
+	resendNodes []string
+	forceNodes  []string
+	forceMerges []cancelMergeAction
+}
+
 type fallbackAdvanceAction struct {
 	runID           string
 	triggerNodeAddr string
@@ -2050,6 +2060,12 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		// Queued reservations whose step is gone go back before any new dispatch competes for
 		// capacity; the call is outside the lock because it is a registry RPC.
 		a.releaseAfterSlotLeases(ctx, planResult.afterSlotReleases)
+
+		// Design D9: the PAUSING tick re-sends the cooperative pause (or force-terminates the
+		// stragglers of an expired grace window). Every Node/Merge RPC stays outside a.mu.
+		if tick := planResult.pausingTick; tick.force || len(tick.resendNodes) > 0 {
+			st = a.executePausingTickActions(ctx, st, tick)
+		}
 
 		// The pending Git operations are durable now: hand them to the dispatcher so the slow
 		// remote work happens outside this turn and the callback resumes the node.
@@ -2528,7 +2544,10 @@ type reconcilePlanResult struct {
 	// afterSlotReleases are queued after-chain slot lease keys this pass proved stale. They are
 	// released right after the actor lock is released.
 	afterSlotReleases []string
-	mutated           bool
+	// pausingTick carries the PAUSING resend / grace-expiry intents of this pass. They are executed
+	// right after the actor lock is released, never inside the planning pass.
+	pausingTick pausingTickActions
+	mutated     bool
 	// persist forces a state write without waking the reconciler loop. Arming a trap step must
 	// survive a crash but must never spin `Reconcile`.
 	persist       bool
@@ -2637,6 +2656,15 @@ func (a *RunActor) planReconcileActionsLocked(
 			st.Status = RunStatusPaused
 			res.mutated = true
 			res.statusChanged = true
+		}
+		if st.Status == RunStatusPausing {
+			// Design D9: the reconcile reminder is the only clock. Re-ask every in-flight worker on
+			// each tick, or force-terminate the stragglers once the pause grace window expired.
+			res.pausingTick = a.pausingTickActionsLocked(st)
+			if res.pausingTick.force {
+				res.mutated = true
+				res.statusChanged = true
+			}
 		}
 		if st.Status == RunStatusPaused && st.ResumeQueued {
 			// The settle observed inside this very pass hands the run over to the queued resume, so
@@ -5615,6 +5643,75 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 		RunID:  st.RunID,
 		Status: st.Status,
 	}, nil
+}
+
+// pausingTickActionsLocked computes the PAUSING tick intents. It is a pure calculation that issues
+// no RPC and is called with a.mu held: the resend covers daemon restarts, lost packets and a failed
+// initial PauseNode RPC, while an expired PauseGraceDeadline forces the stragglers and converges the
+// run in the same save (design D9).
+func (a *RunActor) pausingTickActionsLocked(st *persistedRunState) pausingTickActions {
+	var tick pausingTickActions
+	if st == nil || st.Status != RunStatusPausing {
+		return tick
+	}
+	var active []string
+	for canon, rec := range st.Nodes {
+		// A host whose own work already finished and is only projected as RUNNING because its
+		// `after` chain is outstanding holds no worker execution: never re-ask or kill it.
+		if rec.Kind == "worker" && isNodeSlotActive(rec.Status) && !hasIncompleteAfterChain(rec) {
+			active = append(active, canon)
+		}
+	}
+	sort.Strings(active)
+
+	expired := !st.PauseGraceDeadline.IsZero() && !a.opts.Clock().Before(st.PauseGraceDeadline)
+	if !expired {
+		tick.resendNodes = active
+		return tick
+	}
+
+	tick.force = true
+	tick.forceNodes = active
+	for canon, rec := range st.Nodes {
+		// Queued merge tickets are never cancelled by a cooperative pause (design D10); only the
+		// forced grace-expiry path reproduces the Pause Immediate cancellation.
+		if rec.Kind == "merge" && rec.RepoURL != "" && rec.TargetBranch != "" {
+			tick.forceMerges = append(tick.forceMerges, cancelMergeAction{
+				repoURL:      rec.RepoURL,
+				targetBranch: rec.TargetBranch,
+				req: &merge.CancelByRunReq{
+					RunID:         st.RunID,
+					MergeNodeAddr: canon,
+					Reason:        "pause:grace_expired",
+				},
+			})
+		}
+	}
+	st.PauseGraceDeadline = time.Time{}
+	st.Status = RunStatusPaused
+	return tick
+}
+
+// executePausingTickActions runs the tick outside a.mu. A forced tick reloads the state it just
+// mutated: updateNodeEpochFromRPC writes storage only, so the planner snapshot would otherwise
+// publish a PAUSED run whose node records still look alive.
+func (a *RunActor) executePausingTickActions(ctx context.Context, st persistedRunState, tick pausingTickActions) persistedRunState {
+	if tick.force {
+		a.pauseWorkers(ctx, st.RunID, tick.forceNodes, true, "pause_grace_expired")
+		if len(tick.forceMerges) > 0 && a.opts.MergeController != nil {
+			a.forcePauseMerges(ctx, tick.forceMerges)
+		}
+		a.mu.Lock()
+		cur, ok, err := a.loadStateLocked(ctx)
+		a.mu.Unlock()
+		if err != nil || !ok {
+			return st
+		}
+		a.syncOperatorAndEvents(ctx, cur)
+		return cur
+	}
+	a.pauseWorkers(ctx, st.RunID, tick.resendNodes, false, "pause_resend")
+	return st
 }
 
 // pauseWorkers asks every collected worker host to hand in its work. The RPC is idempotent, so a
