@@ -5,7 +5,9 @@ capability-scoped loopback proxy (header injection, SSE relay, redirect safety).
 from __future__ import annotations
 
 import asyncio
+import stat
 import time
+from pathlib import Path
 
 import httpx
 import pytest
@@ -362,3 +364,54 @@ async def test_proxy_forwards_upstream_error_status_and_body():
     finally:
         await proxy.aclose()
         await _stop(server, task)
+
+
+def test_session_config_dir_is_role_shared_not_per_session(tmp_path):
+    """A forking process must be able to locate the source transcript.
+
+    Per-session CLAUDE_CONFIG_DIR subdirectories made a cross-process fork
+    impossible, so provider/env sessions now share one role-scoped directory
+    with owner-only permissions.
+    """
+    store = tmp_path / "store"
+    first = resolve_auth(
+        open_params(
+            provider=provider_config(bearer="sk-ant-one"),
+            session_store_directory=str(store),
+            session_id="11111111-1111-4111-8111-111111111111",
+        ),
+        is_container_fn=ALWAYS_CONTAINER,
+        environ={},
+    )
+    second = resolve_auth(
+        open_params(
+            provider=provider_config(bearer="sk-ant-two"),
+            session_store_directory=str(store),
+            session_id="22222222-2222-4222-8222-222222222222",
+        ),
+        is_container_fn=ALWAYS_CONTAINER,
+        environ={},
+    )
+    assert first.claude_config_dir == second.claude_config_dir
+    assert Path(first.claude_config_dir) == store / "claude-config"
+    mode = stat.S_IMODE(Path(first.claude_config_dir).stat().st_mode)
+    assert mode == 0o700, oct(mode)
+    assert not (store / "claude-config" / "11111111-1111-4111-8111-111111111111").exists()
+
+
+def test_env_mode_shares_the_same_config_dir_as_provider_mode(tmp_path):
+    store = tmp_path / "store"
+    provider = resolve_auth(
+        open_params(provider=provider_config(bearer="sk-ant-one"), session_store_directory=str(store)),
+        is_container_fn=ALWAYS_CONTAINER,
+        environ={},
+    )
+    env = resolve_auth(
+        open_params(
+            harness_env={"ANTHROPIC_AUTH_TOKEN": "sk-ant-env"},
+            session_store_directory=str(store),
+        ),
+        is_container_fn=ALWAYS_CONTAINER,
+        environ={},
+    )
+    assert provider.claude_config_dir == env.claude_config_dir

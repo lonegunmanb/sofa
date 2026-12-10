@@ -131,6 +131,7 @@ func (s *Server) GetCapabilities(context.Context, *harnessv1.GetCapabilitiesRequ
 		ProtocolVersion:        protocolVer,
 		SupportedProviderTypes: []string{"openai", "azure"},
 		SupportsSessionResume:  true,
+		SupportsSessionFork:    true,
 		SupportsMcpServers:     true,
 		SupportsMcpResources:   false,
 		SupportsSkills:         true,
@@ -179,8 +180,22 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 	}
 
 	resumeID := strings.TrimSpace(req.GetResumeSessionId())
+	forkID := strings.TrimSpace(req.GetForkFromSessionId())
+	if resumeID != "" && forkID != "" {
+		// Resuming the source and forking it in one call would let the sidecar
+		// append to the very transcript the fork must leave untouched.
+		return &harnessv1.OpenSessionResponse{Error: errorDetail(
+			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 400,
+			"resume_session_id and fork_from_session_id are mutually exclusive")}, nil
+	}
 	storeRoot := sessionStoreRoot(req.GetSessionStoreDirectory())
-	sessDir, home, findErr := locateSession(storeRoot, resumeID, auth)
+	var sessDir, home string
+	var findErr *harnessv1.ErrorDetail
+	if forkID != "" {
+		sessDir, home, findErr = locateForkSession(storeRoot, forkID, auth)
+	} else {
+		sessDir, home, findErr = locateSession(storeRoot, resumeID, auth)
+	}
 	if findErr != nil {
 		return &harnessv1.OpenSessionResponse{Error: findErr}, nil
 	}
@@ -219,11 +234,15 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 		TrustedProject: cwd,
 		MCPServers:     req.GetMcpServers(),
 	}
+	if auth.Mode == authModeProvider {
+		cfg.Provider = &auth.Provider
+	}
 	appArgs := []string{"app-server"}
-	if auth.CodexHome != "" {
-		// Host login: the operator's CODEX_HOME is reused read-only so keyring
-		// and auth.json keep working, so session settings travel as -c flags
-		// and pre-existing mcp_servers tables are disabled, never rewritten.
+	if auth.CodexHome != "" || forkID != "" {
+		// Host login and native forks reuse a CODEX_HOME that sofa does not own
+		// (the operator's ~/.codex, or the source session's directory that a
+		// fork must leave byte-identical), so session settings travel as -c
+		// flags and pre-existing mcp_servers tables are disabled, never rewritten.
 		appArgs = cfg.overrideArgs(rogueMCPNames(filepath.Join(home, "config.toml")))
 	} else if err := writeConfig(home, cfg); err != nil {
 		sess.cleanup()
@@ -295,6 +314,36 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 			threadID = resumeID
 		}
 		resumed = true
+	} else if forkID != "" {
+		var forked appserver.ThreadStartResult
+		forkParams := appserver.ThreadForkParams{
+			ThreadID:              forkID,
+			Model:                 model,
+			ModelProvider:         auth.ProviderName,
+			Cwd:                   cwd,
+			DeveloperInstructions: req.GetSystemPrompt(),
+			ApprovalPolicy:        "never",
+			Sandbox:               sandboxMode,
+		}
+		if err := client.Call(initCtx, "thread/fork", forkParams, &forked); err != nil {
+			sess.cleanup()
+			detail := classifyCodexError(err)
+			if detail.Category == harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL {
+				detail = errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
+					"fork codex thread %q: %s", forkID, detail.Message)
+			}
+			return &harnessv1.OpenSessionResponse{Error: detail}, nil
+		}
+		threadID = forked.Thread.ID
+		if threadID == "" {
+			sess.cleanup()
+			return &harnessv1.OpenSessionResponse{Error: errorDetail(
+				harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "codex returned an empty fork thread id")}, nil
+		}
+		// codex builds that ignore developerInstructions on thread/fork would
+		// otherwise run the fork without its read-only system prompt, so it is
+		// injected into the first turn instead.
+		sess.pendingSystemPrompt = strings.TrimSpace(req.GetSystemPrompt())
 	} else {
 		var started appserver.ThreadStartResult
 		startParams := appserver.ThreadStartParams{
@@ -447,6 +496,9 @@ type session struct {
 
 	hostTools []*harnessv1.HostToolSpec
 
+	// pendingSystemPrompt is prepended to the first turn input of a native fork.
+	pendingSystemPrompt string
+
 	sendMu sync.Mutex
 	stream harnessv1.AgentHarness_RunTurnServer
 	router *turnRouter
@@ -584,9 +636,14 @@ func (s *session) runTurn(ctx context.Context, start *harnessv1.StartTurnRequest
 		return result
 	}
 
+	prompt := start.GetPrompt()
+	if s.pendingSystemPrompt != "" {
+		prompt = "<system_instructions>\n" + s.pendingSystemPrompt + "\n</system_instructions>\n\n" + prompt
+		s.pendingSystemPrompt = ""
+	}
 	params := appserver.TurnStartParams{
 		ThreadID:       s.id,
-		Input:          []appserver.TextUserInput{{Type: "text", Text: start.GetPrompt()}},
+		Input:          []appserver.TextUserInput{{Type: "text", Text: prompt}},
 		Model:          s.model,
 		Effort:         s.effort,
 		ApprovalPolicy: "never",
@@ -1179,6 +1236,36 @@ func locateSession(storeRoot, resumeID string, auth authResolution) (string, str
 		home = filepath.Join(dir, "codex-home")
 	}
 	return dir, home, nil
+}
+
+// locateForkSession returns a fresh state directory for a native fork of
+// forkFromID, plus the CODEX_HOME the fork must read the source thread from.
+//
+// The fork never reuses the source session directory: its own thread record,
+// bridge socket and config stay isolated, and CloseSession therefore cannot
+// delete the source. The source CODEX_HOME is reused read-only (see
+// overrideArgs), never rewritten.
+func locateForkSession(storeRoot, forkFromID string, auth authResolution) (string, string, *harnessv1.ErrorDetail) {
+	sessionsDir := filepath.Join(storeRoot, "sessions")
+	if err := os.MkdirAll(sessionsDir, 0o700); err != nil {
+		return "", "", errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500,
+			"create session store %q: %v", sessionsDir, err)
+	}
+	sourceHome := auth.CodexHome
+	if sourceHome == "" {
+		dir, ok := findThreadDir(sessionsDir, forkFromID)
+		if !ok {
+			return "", "", errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_SESSION_NOT_FOUND, 404,
+				"no local state for codex thread %q", forkFromID)
+		}
+		sourceHome = filepath.Join(dir, "codex-home")
+	}
+	dir := filepath.Join(sessionsDir, newSessionToken())
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", "", errorDetail(harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500,
+			"create session dir %q: %v", dir, err)
+	}
+	return dir, sourceHome, nil
 }
 
 // threadRecord is the durable thread-to-directory mapping.

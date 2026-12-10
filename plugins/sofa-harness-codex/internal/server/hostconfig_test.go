@@ -190,3 +190,67 @@ func newHostModeTestServer(t *testing.T) *Server {
 		WithClock(func() time.Time { return time.Unix(1700000000, 0) }),
 	)
 }
+
+// TestOverrideArgsRenderStructuredProviderFields proves the fork path can hand
+// every provider setting to codex as `-c` flags without rewriting the source
+// CODEX_HOME/config.toml. The values must come from the structured provider
+// resolution, never from re-parsing the rendered TOML table.
+func TestOverrideArgsRenderStructuredProviderFields(t *testing.T) {
+	req := &harnessv1.OpenSessionRequest{
+		Provider: &harnessv1.ProviderConfig{
+			Type:    "openai",
+			BaseUrl: "https://api.example.test/v1",
+			WireApi: "responses",
+			Headers: map[string]string{"x-extra": "1"},
+			Auth:    &harnessv1.ProviderConfig_ApiKey{ApiKey: "sk-test-only-not-a-real-key"},
+		},
+	}
+	auth, detail := resolveAuth(req, sessionOptions{ModelCatalog: "https://catalog.example.test/models.json"}, true)
+	if detail != nil {
+		t.Fatalf("resolveAuth: %v", detail)
+	}
+	if auth.Provider.Name != "sofa" {
+		t.Fatalf("provider name = %q", auth.Provider.Name)
+	}
+	if auth.Provider.BaseURL != "https://api.example.test/v1" || auth.Provider.WireAPI != "responses" {
+		t.Fatalf("provider structured fields lost: %+v", auth.Provider)
+	}
+	if auth.Provider.EnvKey == "" || auth.Provider.EnvKey == "sk-test-only-not-a-real-key" {
+		t.Fatalf("provider env key must name the env var, never the secret: %q", auth.Provider.EnvKey)
+	}
+
+	cfg := codexConfig{
+		Executable:   "/bin/sofa-harness-codex",
+		SocketPath:   "/run/sessions/fork/run",
+		ProviderName: auth.ProviderName,
+		Provider:     &auth.Provider,
+		Model:        "gpt-5.6",
+		SandboxMode:  "read-only",
+	}
+	joined := strings.Join(cfg.overrideArgs(nil), "\n")
+	for _, want := range []string{
+		`model_provider="sofa"`,
+		`model_providers.sofa.name="sofa"`,
+		`model_providers.sofa.base_url="https://api.example.test/v1"`,
+		`model_providers.sofa.wire_api="responses"`,
+		`model_providers.sofa.env_key="` + auth.Provider.EnvKey + `"`,
+		`model_providers.sofa.http_headers={ x-extra = "1" }`,
+		`model_providers.sofa.requires_openai_auth=false`,
+		`model_providers.sofa.model_catalog_url="https://catalog.example.test/models.json"`,
+		`sandbox_mode="read-only"`,
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("provider override missing %q in:\n%s", want, joined)
+		}
+	}
+	if strings.Contains(joined, "sk-test-only-not-a-real-key") {
+		t.Fatalf("provider secret leaked into codex argv:\n%s", joined)
+	}
+
+	// A host-login resolution has no provider table, so no provider overrides.
+	hostCfg := codexConfig{Executable: "/bin/sofa-harness-codex", SocketPath: "/run/sessions/x/run"}
+	hostArgs := strings.Join(hostCfg.overrideArgs(nil), "\n")
+	if strings.Contains(hostArgs, "model_providers.") || strings.Contains(hostArgs, "model_provider=") {
+		t.Fatalf("host login must not emit provider overrides:\n%s", hostArgs)
+	}
+}

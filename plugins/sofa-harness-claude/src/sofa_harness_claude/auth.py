@@ -280,10 +280,16 @@ def resolve_auth(
 
 
 def _session_config_dir(params: SessionOpenParams, child_env: dict[str, str]) -> str:
+    """Return the role-shared CLAUDE_CONFIG_DIR for provider/env sessions.
+
+    The directory is deliberately *not* keyed by session id: a native fork runs
+    in a second process and must locate the source `<uuid>.jsonl` under
+    `projects/**`. The `session_store_directory` already isolates the role
+    (work vs qc) and the container, so one directory per role is the narrowest
+    shared scope that still keeps sessions of other roles unreadable.
+    """
     root = params.session_store_directory or child_env.get("TMPDIR") or "/tmp"
-    session_id = (params.session_id or params.resume_session_id or "default").strip() or "default"
-    safe = "".join(ch for ch in session_id if ch.isalnum() or ch in "-_.") or "default"
-    config_dir = Path(root) / "claude-config" / safe
+    config_dir = Path(root) / "claude-config"
     config_dir.mkdir(parents=True, exist_ok=True)
     try:
         config_dir.chmod(0o700)

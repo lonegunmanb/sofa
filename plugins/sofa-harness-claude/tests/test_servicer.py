@@ -99,6 +99,7 @@ async def test_capabilities_declare_anthropic_and_no_mcp_resources():
     assert caps.protocol_version == 1
     assert list(caps.supported_provider_types) == ["anthropic"]
     assert caps.supports_session_resume is True
+    assert caps.supports_session_fork is True
     assert caps.supports_mcp_servers is True
     assert caps.supports_mcp_resources is False
     assert caps.supports_skills is True
@@ -448,3 +449,54 @@ def _managed(session: ScriptedFakeSession):
         backend_session=session,
         host_tool_names={"sofa_complete_work"},
     )
+
+
+@pytest.mark.asyncio
+async def test_open_session_forwards_the_native_fork_source():
+    backend = ScriptedFakeBackend()
+    servicer = AgentHarnessServicer(backend=backend)
+
+    response = await servicer.OpenSession(
+        harness_pb2.OpenSessionRequest(fork_from_session_id="2f1c9a3e-1111-4111-8111-aaaaaaaaaaaa"),
+        None,
+    )
+
+    assert response.error.category == harness_pb2.ERROR_CATEGORY_UNSPECIFIED
+    assert backend.last_params is not None
+    assert backend.last_params.fork_from_session_id == "2f1c9a3e-1111-4111-8111-aaaaaaaaaaaa"
+    assert backend.last_params.resume_session_id == ""
+
+
+@pytest.mark.asyncio
+async def test_open_session_rejects_resume_and_fork_together():
+    backend = ScriptedFakeBackend()
+    servicer = AgentHarnessServicer(backend=backend)
+
+    response = await servicer.OpenSession(
+        harness_pb2.OpenSessionRequest(
+            resume_session_id="11111111-1111-4111-8111-111111111111",
+            fork_from_session_id="22222222-2222-4222-8222-222222222222",
+        ),
+        None,
+    )
+
+    assert response.error.category == harness_pb2.ERROR_CATEGORY_INTERNAL
+    assert response.error.http_status_code == 400
+    assert response.session_id == ""
+    assert backend.last_params is None, "mutual exclusion must be rejected before opening a session"
+
+
+@pytest.mark.asyncio
+async def test_open_session_maps_a_session_not_found_fork_to_404():
+    from sofa_harness_claude.backend import SessionNotFoundError
+
+    backend = ScriptedFakeBackend(open_error=SessionNotFoundError("no transcript for fork source"))
+    servicer = AgentHarnessServicer(backend=backend)
+
+    response = await servicer.OpenSession(
+        harness_pb2.OpenSessionRequest(fork_from_session_id="33333333-3333-4333-8333-333333333333"),
+        None,
+    )
+
+    assert response.error.category == harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND
+    assert response.error.http_status_code == 404

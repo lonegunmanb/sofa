@@ -16,6 +16,9 @@ type codexConfig struct {
 	SocketPath string
 	// ProviderTable is the [model_providers.<name>] block, empty for host login.
 	ProviderTable string
+	// Provider is the structured form of ProviderTable, used when the operator's
+	// CODEX_HOME must stay untouched and settings travel as -c flags instead.
+	Provider *providerSpec
 	// ProviderName selects the provider table.
 	ProviderName string
 	// Model is the default model recorded in the config.
@@ -51,9 +54,9 @@ func (c codexConfig) render() string {
 	b.WriteString("approval_policy = \"never\"\n")
 	b.WriteString("hide_agent_reasoning = false\n")
 	b.WriteString("\n[features]\nhooks = true\n")
-	if c.ProviderTable != "" {
+	if table := c.providerTable(); table != "" {
 		b.WriteString("\n")
-		b.WriteString(c.ProviderTable)
+		b.WriteString(table)
 	}
 
 	b.WriteString("\n[mcp_servers.sofa]\n")
@@ -115,6 +118,15 @@ func (c codexConfig) render() string {
 		b.WriteString("onFailure = \"block\"\n")
 	}
 	return b.String()
+}
+
+// providerTable returns the [model_providers.<name>] body to embed, preferring
+// the structured spec so render() and overrideArgs() can never disagree.
+func (c codexConfig) providerTable() string {
+	if c.Provider != nil {
+		return c.Provider.render()
+	}
+	return c.ProviderTable
 }
 
 // writeConfig persists config.toml with owner-only permissions.
@@ -208,6 +220,12 @@ func (c codexConfig) overrideArgs(rogueNames []string) []string {
 
 	if c.Model != "" {
 		override("model", tomlString(c.Model))
+	}
+	if c.ProviderName != "" {
+		override("model_provider", tomlString(c.ProviderName))
+	}
+	if c.Provider != nil {
+		c.Provider.overrides(override)
 	}
 	if c.SandboxMode != "" {
 		override("sandbox_mode", tomlString(c.SandboxMode))

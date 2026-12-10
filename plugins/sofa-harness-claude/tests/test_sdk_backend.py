@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
+import uuid
 
 import pytest
 from conftest import open_params, provider_config
 from sofa.harness.v1 import harness_pb2
 
 from sofa_harness_claude.auth import resolve_auth
+from sofa_harness_claude.backend import SessionNotFoundError
 from sofa_harness_claude.sdk_backend import (
     _schema_from_spec,
     HOST_MCP_SERVER_NAME,
@@ -348,3 +351,211 @@ def test_bundler_uv_commands_survive_a_slow_mirror(monkeypatch):
     monkeypatch.setenv("UV_HTTP_TIMEOUT", "42")
     bundler._run(["uv", "pip", "install", "sofa-harness-claude"])
     assert captured[1][1]["env"]["UV_HTTP_TIMEOUT"] == "42"
+
+
+# ---- native session fork (slice 169) -------------------------------------
+
+SRC_SESSION_ID = "2f1c9a3e-1111-4111-8111-aaaaaaaaaaaa"
+
+
+class _FakeProxy:
+    """Stand-in for AuthProxy that never opens a listener."""
+
+    def __init__(self, config) -> None:
+        self.config = config
+        self.started = 0
+        self.closed = False
+
+    async def start(self) -> str:
+        self.started += 1
+        return "http://127.0.0.1:9/s/cap"
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+class _FakeClient:
+    def __init__(self, options, *, fail_connect: bool = False) -> None:
+        self.options = options
+        self.connected = False
+        self.disconnected = False
+        self._fail_connect = fail_connect
+
+    async def connect(self) -> None:
+        if self._fail_connect:
+            raise RuntimeError("fork handshake failed")
+        self.connected = True
+
+    async def disconnect(self) -> None:
+        self.disconnected = True
+
+
+class _ClientRecorder:
+    def __init__(self, *, fail_connect: bool = False) -> None:
+        self.options: list = []
+        self.clients: list[_FakeClient] = []
+        self._fail_connect = fail_connect
+
+    def __call__(self, options):
+        self.options.append(options)
+        client = _FakeClient(options, fail_connect=self._fail_connect)
+        self.clients.append(client)
+        return client
+
+
+def _session_store(tmp_path, *, cwd="/tmp/sofa-claude-work", transcript: str | None = None):
+    store = tmp_path / "store"
+    projects = store / "claude-config" / "projects" / "-tmp-sofa-claude-work"
+    projects.mkdir(parents=True, exist_ok=True)
+    if transcript is not None:
+        (projects / f"{SRC_SESSION_ID}.jsonl").write_text(transcript, encoding="utf-8")
+    return store
+
+
+def _fork_backend(recorder, proxies):
+    from sofa_harness_claude.sdk_backend import ClaudeAgentBackend
+
+    def proxy_factory(config):
+        proxy = _FakeProxy(config)
+        proxies.append(proxy)
+        return proxy
+
+    return ClaudeAgentBackend(
+        is_container_fn=ALWAYS_CONTAINER,
+        client_factory=recorder,
+        proxy_factory=proxy_factory,
+    )
+
+
+def _fork_params(store, **overrides):
+    return open_params(
+        provider=provider_config(bearer="sk-ant-secret"),
+        session_store_directory=str(store),
+        fork_from_session_id=SRC_SESSION_ID,
+        **overrides,
+    )
+
+
+@pytest.mark.asyncio
+async def test_main_session_uses_a_canonical_uuid_v4(tmp_path):
+    recorder = _ClientRecorder()
+    backend = _fork_backend(recorder, [])
+    params = open_params(
+        provider=provider_config(bearer="sk-ant-secret"),
+        session_store_directory=str(tmp_path / "store"),
+    )
+
+    session_id, resumed, session = await backend.open_session(params)
+
+    assert resumed is False
+    assert uuid.UUID(session_id).version == 4
+    assert str(uuid.UUID(session_id)) == session_id
+    assert recorder.options == [], "an ordinary session must stay lazy"
+    assert session.runtime.options.session_id == session_id
+    assert session.runtime.options.resume is None
+    assert not session.runtime.options.fork_session
+    # session_id/resume/fork_session are first-class SDK fields, never extra_args.
+    assert not session.runtime.options.extra_args
+
+
+@pytest.mark.asyncio
+async def test_host_supplied_uuid_is_reused_and_a_non_uuid_is_replaced(tmp_path):
+    recorder = _ClientRecorder()
+    backend = _fork_backend(recorder, [])
+
+    supplied = "11111111-1111-4111-8111-111111111111"
+    got, _, session = await backend.open_session(
+        open_params(
+            provider=provider_config(bearer="sk-ant-secret"),
+            session_store_directory=str(tmp_path / "store"),
+            session_id=supplied,
+        )
+    )
+    assert got == supplied
+    assert session.runtime.options.session_id == supplied
+
+    replaced, _, _ = await backend.open_session(
+        open_params(
+            provider=provider_config(bearer="sk-ant-secret"),
+            session_store_directory=str(tmp_path / "store"),
+            session_id="sess-claude-deadbeef",
+        )
+    )
+    assert replaced != "sess-claude-deadbeef"
+    assert uuid.UUID(replaced).version == 4
+
+
+@pytest.mark.asyncio
+async def test_fork_allocates_a_new_uuid_and_connects_before_returning(tmp_path):
+    record = {"type": "user", "cwd": os.path.realpath("/tmp/sofa-claude-work"), "content": "hi"}
+    store = _session_store(tmp_path, transcript=json.dumps(record) + "\n")
+
+    recorder = _ClientRecorder()
+    proxies: list[_FakeProxy] = []
+    backend = _fork_backend(recorder, proxies)
+
+    new_id, resumed, session = await backend.open_session(
+        _fork_params(store, session_id=SRC_SESSION_ID)
+    )
+
+    assert resumed is False
+    assert new_id != SRC_SESSION_ID
+    assert uuid.UUID(new_id).version == 4
+    assert len(recorder.options) == 1, "a fork must complete its handshake inside open_session"
+    options = recorder.options[0]
+    assert options.resume == SRC_SESSION_ID
+    assert options.fork_session is True
+    assert options.session_id == new_id
+    assert session._client is recorder.clients[0]
+    assert recorder.clients[0].connected is True
+    assert proxies and proxies[0].started == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "transcript",
+    [None, "\n\n", "not-json\n"],
+    ids=["missing", "blank", "undecodable"],
+)
+async def test_fork_without_a_usable_transcript_is_session_not_found(tmp_path, transcript):
+    store = _session_store(tmp_path, transcript=transcript)
+    recorder = _ClientRecorder()
+    proxies: list[_FakeProxy] = []
+    backend = _fork_backend(recorder, proxies)
+
+    with pytest.raises(SessionNotFoundError):
+        await backend.open_session(_fork_params(store))
+
+    assert recorder.options == []
+    assert proxies and proxies[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_fork_rejects_a_transcript_from_a_different_working_directory(tmp_path):
+    record = {"type": "user", "cwd": "/somewhere/else", "content": "hi"}
+    store = _session_store(tmp_path, transcript=json.dumps(record) + "\n")
+    recorder = _ClientRecorder()
+    proxies: list[_FakeProxy] = []
+    backend = _fork_backend(recorder, proxies)
+
+    with pytest.raises(SessionNotFoundError):
+        await backend.open_session(_fork_params(store))
+    assert proxies and proxies[0].closed is True
+
+
+@pytest.mark.asyncio
+async def test_fork_handshake_failure_is_session_not_found_and_closes_the_proxy(tmp_path):
+    record = {"type": "user", "cwd": os.path.realpath("/tmp/sofa-claude-work")}
+    store = _session_store(tmp_path, transcript=json.dumps(record) + "\n")
+    recorder = _ClientRecorder(fail_connect=True)
+    proxies: list[_FakeProxy] = []
+    backend = _fork_backend(recorder, proxies)
+
+    with pytest.raises(SessionNotFoundError):
+        await backend.open_session(_fork_params(store))
+
+    assert proxy_closed(proxies), "a failed fork must close the temporary proxy"
+
+
+def proxy_closed(proxies: list[_FakeProxy]) -> bool:
+    return bool(proxies) and all(proxy.closed for proxy in proxies)
