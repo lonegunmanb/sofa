@@ -47,6 +47,9 @@ type registeredBranchEntry struct {
 	Epoch   uint64 `json:"epoch"`
 }
 
+// maxPreviousBaselineCheckpoints bounds the read-only previous-baseline history kept on a node.
+const maxPreviousBaselineCheckpoints = 5
+
 type persistedNodeState struct {
 	RunID        string     `json:"run_id,omitempty"`
 	NodeAddr     string     `json:"node_addr,omitempty"`
@@ -63,10 +66,15 @@ type persistedNodeState struct {
 	WorkerAppID     string `json:"worker_app_id,omitempty"`
 	// AllocatedDevices records the device IDs the registry scheduler granted for the active
 	// lease, so the dispatch payload and post-mortem state agree on what was assigned.
-	AllocatedDevices             []string                         `json:"allocated_devices,omitempty"`
-	Dispatch                     *DispatchSpec                    `json:"dispatch,omitempty"`
-	NextCheckpointSeq            uint64                           `json:"next_checkpoint_seq"`
-	Checkpoints                  []checkpoint.CheckpointRecord    `json:"checkpoints,omitempty"`
+	AllocatedDevices  []string                      `json:"allocated_devices,omitempty"`
+	Dispatch          *DispatchSpec                 `json:"dispatch,omitempty"`
+	NextCheckpointSeq uint64                        `json:"next_checkpoint_seq"`
+	Checkpoints       []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
+	// PreviousBaselineCheckpoints preserves the completion checkpoints of the baseline a rework
+	// replaced. They are never resumed automatically; the worker may inspect them read-only through
+	// the previous-epoch reference. The slice is bounded so repeated reworks cannot grow node state
+	// without limit.
+	PreviousBaselineCheckpoints  []checkpoint.CheckpointRecord    `json:"previous_baseline_checkpoints,omitempty"`
 	RegisteredCheckpointBranches map[string]registeredBranchEntry `json:"registered_checkpoint_branches,omitempty"`
 	RegisteredWorkBranches       map[string]registeredBranchEntry `json:"registered_work_branches,omitempty"`
 	PendingInterjections         []session.HumanInterjection      `json:"pending_interjections,omitempty"`
@@ -116,8 +124,8 @@ func (s *persistedNodeState) ensureDefaults(actorID string) {
 	if s.Status == "" {
 		s.Status = StatusPending
 	}
-	if s.NextCheckpointSeq == 0 {
-		s.NextCheckpointSeq = uint64(len(s.Checkpoints) + 1)
+	if next := highestCheckpointSeq(s) + 1; s.NextCheckpointSeq < next {
+		s.NextCheckpointSeq = next
 	}
 	if s.RunID == "" || s.NodeAddr == "" {
 		if runID, nodeAddr, err := DecodeNodeActorID(actorID); err == nil {
@@ -146,9 +154,11 @@ func (s *persistedNodeState) ensureDefaults(actorID string) {
 // board conversation.
 func highestTimelineSeq(s *persistedNodeState) uint64 {
 	var highest uint64
-	for i := range s.Checkpoints {
-		if s.Checkpoints[i].TimelineSeq > highest {
-			highest = s.Checkpoints[i].TimelineSeq
+	for _, records := range [][]checkpoint.CheckpointRecord{s.Checkpoints, s.PreviousBaselineCheckpoints} {
+		for i := range records {
+			if records[i].TimelineSeq > highest {
+				highest = records[i].TimelineSeq
+			}
 		}
 	}
 	for i := range s.Conversation {
@@ -159,10 +169,52 @@ func highestTimelineSeq(s *persistedNodeState) uint64 {
 	return highest
 }
 
+// highestCheckpointSeq returns the largest checkpoint Seq persisted in either the current or the
+// previous-baseline slice, so a rework can never reuse an object-store key.
+func highestCheckpointSeq(s *persistedNodeState) uint64 {
+	var highest uint64
+	for _, records := range [][]checkpoint.CheckpointRecord{s.Checkpoints, s.PreviousBaselineCheckpoints} {
+		for i := range records {
+			if records[i].Seq > highest {
+				highest = records[i].Seq
+			}
+		}
+	}
+	return highest
+}
+
+// appendPreviousBaselineCheckpointsLocked appends moved records, deduplicates by Seq, keeps the
+// slice in ascending Seq order and trims the oldest entries beyond the bounded history.
+func appendPreviousBaselineCheckpointsLocked(state *persistedNodeState, moved []checkpoint.CheckpointRecord) {
+	if len(moved) == 0 {
+		return
+	}
+	merged := make([]checkpoint.CheckpointRecord, 0, len(state.PreviousBaselineCheckpoints)+len(moved))
+	merged = append(merged, state.PreviousBaselineCheckpoints...)
+	merged = append(merged, moved...)
+	seen := make(map[uint64]struct{}, len(merged))
+	deduped := merged[:0]
+	for i := range merged {
+		if _, ok := seen[merged[i].Seq]; ok {
+			continue
+		}
+		seen[merged[i].Seq] = struct{}{}
+		deduped = append(deduped, merged[i].Clone())
+	}
+	slices.SortFunc(deduped, func(a, b checkpoint.CheckpointRecord) int {
+		return int(a.Seq) - int(b.Seq)
+	})
+	if len(deduped) > maxPreviousBaselineCheckpoints {
+		deduped = deduped[len(deduped)-maxPreviousBaselineCheckpoints:]
+	}
+	state.PreviousBaselineCheckpoints = deduped
+}
+
 func (s persistedNodeState) clone() persistedNodeState {
 	out := s
 	out.Dispatch = cloneDispatchSpec(s.Dispatch)
 	out.Checkpoints = cloneCheckpointRecords(s.Checkpoints)
+	out.PreviousBaselineCheckpoints = cloneCheckpointRecords(s.PreviousBaselineCheckpoints)
 	out.RegisteredCheckpointBranches = maps.Clone(s.RegisteredCheckpointBranches)
 	out.RegisteredWorkBranches = maps.Clone(s.RegisteredWorkBranches)
 	out.PendingInterjections = slices.Clone(s.PendingInterjections)
@@ -1056,10 +1108,18 @@ func applyReworkBaselineLocked(state *persistedNodeState, req *AdvanceForReworkR
 		dispatch.BaseAnchorRef = ""
 	}
 
-	if req.ClearCheckpoints || baseChanged {
+	if req.ClearCheckpoints {
+		if len(state.Checkpoints) > 0 || len(state.PreviousBaselineCheckpoints) > 0 || len(state.QCLedgerSnapshot) > 0 {
+			changed = true
+		}
+		state.Checkpoints = nil
+		state.PreviousBaselineCheckpoints = nil
+		state.QCLedgerSnapshot = nil
+	} else if baseChanged {
 		if len(state.Checkpoints) > 0 || len(state.QCLedgerSnapshot) > 0 {
 			changed = true
 		}
+		appendPreviousBaselineCheckpointsLocked(state, state.Checkpoints)
 		state.Checkpoints = nil
 		state.QCLedgerSnapshot = nil
 	} else if len(state.QCLedgerSnapshot) > 0 {
@@ -1332,6 +1392,7 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	state.ManualPaused = false
 	state.PausePending = false
 	state.Checkpoints = nil
+	state.PreviousBaselineCheckpoints = nil
 	state.QCLedgerSnapshot = nil
 	state.Outcome = nil
 	state.LastError = ""
@@ -3097,16 +3158,29 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 	}
 
 	startReq := buildDaemonStartNodeRequest(spec, expectedEpoch, claimResp, resolvedEnv, secretKeys,
-		a.presignedGetURLs(ctx, &state, spec), state.PendingArbitrationDirective, state.ArbitrationCompleted)
+		a.presignedGetURLs(ctx, &state, spec), state.PendingArbitrationDirective, state.ArbitrationCompleted, state.PreviousBaselineCheckpoints)
 	startResp, startErr := dispatcher.StartNode(ctx, claimResp.AppID, startReq)
-	if startErr != nil || !startResp.Accepted {
+	started := startErr == nil && startResp.Accepted
+	if !started {
 		errMsg := "worker rejected start_node"
 		if startErr != nil {
 			errMsg = startErr.Error()
 		}
 		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
 		_, _ = slotMgr.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: claimResp.ProcessID, Reason: errMsg})
-		return a.enterQueuedSlot(ctx, expectedEpoch, errMsg, leaseKey, slotMgr, remSched, notifyRun, actorID, remName, retryInterval)
+		return a.handleStartNodeFailure(ctx, startFailure{
+			expectedEpoch: expectedEpoch,
+			claim:         claimResp,
+			errMsg:        errMsg,
+			unknownRPC:    startErr != nil,
+			notifyRun:     notifyRun,
+			slotMgr:       slotMgr,
+			remSched:      remSched,
+			dispatcher:    dispatcher,
+			actorID:       actorID,
+			remName:       remName,
+			retryInterval: retryInterval,
+		})
 	}
 
 	if remSched != nil && actorID != "" {
@@ -3125,6 +3199,128 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		WorkerAppID:     claimResp.AppID,
 	}, nil
 }
+
+// startFailure carries the already-released StartNode failure into the guarded fallback.
+type startFailure struct {
+	expectedEpoch uint64
+	claim         *registry.ClaimSlotResp
+	errMsg        string
+	unknownRPC    bool
+	notifyRun     bool
+	slotMgr       SlotManager
+	remSched      ReminderScheduler
+	dispatcher    WorkerDispatcher
+	actorID       string
+	remName       string
+	retryInterval time.Duration
+}
+
+// handleStartNodeFailure re-locks after StartNode fails and may only fall back when the exact
+// execution attempt that issued the RPC still owns the node. The caller has already released the
+// claim and reported the suspect process, so a mismatched persisted state must stay untouched.
+func (a *NodeActor) handleStartNodeFailure(ctx context.Context, failure startFailure) (*StartOrResumeResp, error) {
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	claim := failure.claim
+	if claim == nil {
+		a.mu.Unlock()
+		return &StartOrResumeResp{Accepted: false, Epoch: state.CurrentEpoch, Status: state.Status}, nil
+	}
+	if state.CurrentEpoch != failure.expectedEpoch ||
+		state.Status != StatusRunning ||
+		state.LeaseID != claim.LeaseID {
+		// A concurrent outcome, pause, reset, rework or newer dispatch already owns the node. Never
+		// rewrite that newer state (and never schedule a retry for the superseded attempt).
+		resp := &StartOrResumeResp{
+			Accepted:        false,
+			Epoch:           state.CurrentEpoch,
+			Status:          state.Status,
+			LeaseID:         state.LeaseID,
+			WorkerProcessID: state.WorkerProcessID,
+			WorkerAppID:     state.WorkerAppID,
+		}
+		a.mu.Unlock()
+		return resp, nil
+	}
+
+	if state.PausePending && !isTerminalStatus(state.Status) {
+		// The pause intent wins over both the queued fallback and the epoch bump: no daemon task
+		// exists for this attempt, so there is nothing to abort.
+		a.pauseNodeFromPendingLocked(&state)
+		if saveErr := a.saveStateLocked(ctx, state); saveErr != nil {
+			a.mu.Unlock()
+			return nil, saveErr
+		}
+		resp := &StartOrResumeResp{
+			Accepted: false,
+			Epoch:    state.CurrentEpoch,
+			Status:   state.Status,
+		}
+		a.mu.Unlock()
+		a.deliverPendingNodeEvents(ctx)
+		return resp, nil
+	}
+
+	abortEpoch := failure.expectedEpoch
+	abortAppID := claim.AppID
+	needAbort := failure.unknownRPC
+	if failure.unknownRPC {
+		// The RPC may have reached a live daemon: fence it immediately even though the node is
+		// falling back to QUEUED_SLOT, then abort the old epoch after releasing the actor lock.
+		state.CurrentEpoch++
+		prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
+	}
+	clearLeaseLocked(&state)
+	state.Status = StatusQueuedSlot
+	state.LastError = failure.errMsg
+	if failure.notifyRun {
+		upsertPendingEventAck(&state, NodeEventNotification{
+			RunID:        state.RunID,
+			NodeAddr:     state.NodeAddr,
+			Epoch:        state.CurrentEpoch,
+			Status:       StatusQueuedSlot,
+			ErrorMessage: failure.errMsg,
+			OccurredAt:   a.clock(),
+		})
+	}
+	resp := &StartOrResumeResp{
+		Accepted:     true,
+		Epoch:        state.CurrentEpoch,
+		Status:       StatusQueuedSlot,
+		ErrorMessage: failure.errMsg,
+	}
+	saveErr := a.saveStateLocked(ctx, state)
+	a.mu.Unlock()
+
+	// An unknown RPC outcome may have left the old-epoch daemon alive. Abort is best effort and must
+	// not be skipped just because the fallback state could not be persisted.
+	if needAbort && failure.dispatcher != nil {
+		_, _ = failure.dispatcher.AbortNode(ctx, abortAppID, daemon.AbortNodeRequest{
+			RunID:    respEpochRunID(state),
+			NodeAddr: respNodeAddr(state),
+			Epoch:    abortEpoch,
+		})
+	}
+	if saveErr != nil {
+		return nil, saveErr
+	}
+	if failure.remSched != nil && failure.actorID != "" {
+		_ = failure.remSched.RegisterSlotRetryReminder(ctx, ActorType, failure.actorID, failure.remName, failure.retryInterval, failure.retryInterval)
+	}
+	if failure.notifyRun {
+		a.deliverPendingNodeEvents(ctx)
+	}
+	return resp, nil
+}
+
+// respEpochRunID and respNodeAddr read run/node identity from a persisted state snapshot. They are
+// tiny helpers so the off-lock abort request never captures the mutable state value by reference.
+func respEpochRunID(state persistedNodeState) string { return state.RunID }
+func respNodeAddr(state persistedNodeState) string   { return state.NodeAddr }
 
 func (a *NodeActor) enterQueuedSlot(
 	ctx context.Context,
@@ -3550,49 +3746,50 @@ func workerCloneRef(spec *DispatchSpec) string {
 	return spec.BasedSource
 }
 
-func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string, arbitrationDirective *runner.ArbitrationResumeDirective, arbitrationCompleted bool) daemon.StartNodeRequest {
+func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string, arbitrationDirective *runner.ArbitrationResumeDirective, arbitrationCompleted bool, previousBaselineCheckpoints []checkpoint.CheckpointRecord) daemon.StartNodeRequest {
 	auth := git.AuthConfig{
 		TokenRef:  cloneStrPtr(spec.TokenRef),
 		SSHKeyRef: cloneStrPtr(spec.SSHKeyRef),
 	}
 	return daemon.StartNodeRequest{
-		AllocatedDevices:      resolveAllocatedDevices(spec, claim),
-		ProcessID:             claim.ProcessID,
-		LeaseID:               claim.LeaseID,
-		LeaseKey:              claim.LeaseKey,
-		RunID:                 spec.RunID,
-		NodeAddr:              spec.NodeAddr,
-		Epoch:                 epoch,
-		RepoURL:               spec.RepoURL,
-		BasedSource:           workerCloneRef(spec),
-		BaseSHA:               spec.BaseSHA,
-		Auth:                  auth,
-		Worker:                spec.Worker,
-		SystemPrompt:          spec.SystemPrompt,
-		Prompt:                spec.Prompt,
-		QCPrompt:              spec.QCPrompt,
-		Sandboxes:             maps.Clone(spec.Sandboxes),
-		Harnesses:             maps.Clone(spec.Harnesses),
-		ModelProviders:        maps.Clone(spec.ModelProviders),
-		MCPServers:            slices.Clone(spec.MCPServers),
-		MCPResources:          slices.Clone(spec.MCPResources),
-		Tools:                 maps.Clone(spec.Tools),
-		ToolEnvs:              maps.Clone(spec.ToolEnvs),
-		Imports:               slices.Clone(spec.Imports),
-		ResolvedEnv:           maps.Clone(resolvedEnv),
-		SecretKeys:            slices.Clone(secretKeys),
-		PlanBlobKey:           spec.PlanBlobKey,
-		PlanSHA256:            spec.PlanSHA256,
-		SecretValues:          slices.Clone(spec.SensitiveVarValues),
-		BundlePath:            spec.BundlePath,
-		TargetPlatform:        spec.TargetPlatform,
-		MaxGatekeeperReworks:  spec.MaxGatekeeperReworks,
-		MaxArtifactReworks:    spec.MaxArtifactReworks,
-		StallTimeout:          spec.StallTimeout,
-		WatchdogCheckInterval: spec.WatchdogCheckInterval,
-		PresignedGetURLs:      presignedGetURLs,
-		ArbitrationDirective:  cloneArbitrationDirective(arbitrationDirective),
-		ArbitrationCompleted:  arbitrationCompleted,
+		AllocatedDevices:            resolveAllocatedDevices(spec, claim),
+		ProcessID:                   claim.ProcessID,
+		LeaseID:                     claim.LeaseID,
+		LeaseKey:                    claim.LeaseKey,
+		RunID:                       spec.RunID,
+		NodeAddr:                    spec.NodeAddr,
+		Epoch:                       epoch,
+		RepoURL:                     spec.RepoURL,
+		BasedSource:                 workerCloneRef(spec),
+		BaseSHA:                     spec.BaseSHA,
+		Auth:                        auth,
+		Worker:                      spec.Worker,
+		SystemPrompt:                spec.SystemPrompt,
+		Prompt:                      spec.Prompt,
+		QCPrompt:                    spec.QCPrompt,
+		Sandboxes:                   maps.Clone(spec.Sandboxes),
+		Harnesses:                   maps.Clone(spec.Harnesses),
+		ModelProviders:              maps.Clone(spec.ModelProviders),
+		MCPServers:                  slices.Clone(spec.MCPServers),
+		MCPResources:                slices.Clone(spec.MCPResources),
+		Tools:                       maps.Clone(spec.Tools),
+		ToolEnvs:                    maps.Clone(spec.ToolEnvs),
+		Imports:                     slices.Clone(spec.Imports),
+		ResolvedEnv:                 maps.Clone(resolvedEnv),
+		SecretKeys:                  slices.Clone(secretKeys),
+		PlanBlobKey:                 spec.PlanBlobKey,
+		PlanSHA256:                  spec.PlanSHA256,
+		SecretValues:                slices.Clone(spec.SensitiveVarValues),
+		BundlePath:                  spec.BundlePath,
+		TargetPlatform:              spec.TargetPlatform,
+		MaxGatekeeperReworks:        spec.MaxGatekeeperReworks,
+		MaxArtifactReworks:          spec.MaxArtifactReworks,
+		StallTimeout:                spec.StallTimeout,
+		WatchdogCheckInterval:       spec.WatchdogCheckInterval,
+		PresignedGetURLs:            presignedGetURLs,
+		ArbitrationDirective:        cloneArbitrationDirective(arbitrationDirective),
+		ArbitrationCompleted:        arbitrationCompleted,
+		PreviousBaselineCheckpoints: cloneCheckpointRecords(previousBaselineCheckpoints),
 	}
 }
 
@@ -4834,32 +5031,35 @@ func isActiveExecutionStatus(status NodeStatus) bool {
 // keys recorded in persisted state, filtered to the canonical
 // runs/<run>/checkpoints/<node>/seq-NNNNNN-e<E>-artifacts.zip shape and deduped.
 func historicalCheckpointBlobKeys(state *persistedNodeState) []string {
-	if state == nil || len(state.Checkpoints) == 0 {
+	if state == nil || (len(state.Checkpoints) == 0 && len(state.PreviousBaselineCheckpoints) == 0) {
 		return nil
 	}
 	checkpointPrefix := "runs/" + sanitizeRunSegment(state.RunID) + "/checkpoints/" + sanitizeNodeSegment(state.NodeAddr) + "/"
-	keys := make([]string, 0, len(state.Checkpoints))
-	seen := make(map[string]struct{}, len(state.Checkpoints))
-	for _, rec := range state.Checkpoints {
-		if rec.ArtifactsSnapshot == nil {
-			continue
+	total := len(state.Checkpoints) + len(state.PreviousBaselineCheckpoints)
+	keys := make([]string, 0, total)
+	seen := make(map[string]struct{}, total)
+	for _, records := range [][]checkpoint.CheckpointRecord{state.Checkpoints, state.PreviousBaselineCheckpoints} {
+		for _, rec := range records {
+			if rec.ArtifactsSnapshot == nil {
+				continue
+			}
+			key := rec.ArtifactsSnapshot.Key
+			if key == "" {
+				continue
+			}
+			name, ok := strings.CutPrefix(key, checkpointPrefix)
+			if !ok {
+				continue
+			}
+			if _, ok := checkpointObjectEpoch(name); !ok {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			keys = append(keys, key)
 		}
-		key := rec.ArtifactsSnapshot.Key
-		if key == "" {
-			continue
-		}
-		name, ok := strings.CutPrefix(key, checkpointPrefix)
-		if !ok {
-			continue
-		}
-		if _, ok := checkpointObjectEpoch(name); !ok {
-			continue
-		}
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		keys = append(keys, key)
 	}
 	return keys
 }

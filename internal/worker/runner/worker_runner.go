@@ -566,6 +566,9 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 			workspaceDir, artifactsDir, artifactDecls, approvedResult,
 		)
 	}
+	// The previous baseline is read-only evidence for the resumed agent. Extract it before the
+	// shared node container starts so the read-only bind mount exists at / .sofa/prev_epoch.
+	req.PreviousEpochReference = r.preparePreviousEpochReference(ctx, req, execRoot)
 	if nestingActive {
 		nesting, err = newNestingWorkspace(ctx, execRoot, workspaceDir, r.deps.GitAdapter)
 		if err != nil {
@@ -684,6 +687,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 			QCToolIPCDir:         qcToolIPCDir,
 			PluginSocketDir:      pluginSocketDir,
 			PluginSocketDialDir:  pluginSocketDialDir,
+			PreviousEpochDir:     previousEpochHostDir(req.PreviousEpochReference),
 			WorkHarness:          workHarness,
 			QCHarness:            qcHarnessForNode,
 			NestingStorageVolume: workStoreVolume,
@@ -2068,6 +2072,7 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		GitExecutableMode:     gitExecutableModeSetterFor(r.deps.GitAdapter),
 		GitignoreHost:         gitignoreEditorFor(r.deps.GitAdapter),
 		GitignoreWorkspaceDir: hostGitWorkspaceDir,
+		PreviousEpoch:         p.Req.PreviousEpochReference,
 		CheckpointEveryRounds: p.Req.Worker.CheckpointRounds,
 		CheckpointToolCalls:   checkpointToolCallsOrDefault(p.Req.Worker.CheckpointToolCalls),
 		CheckpointInterval:    checkpointIntervalOrDefault(p.Req.Worker.CheckpointInterval),

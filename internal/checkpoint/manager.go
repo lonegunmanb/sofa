@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"sort"
 	"strings"
@@ -184,13 +185,8 @@ func (m *Manager) SaveCheckpoint(
 	}
 
 	if artifactsSnap != nil {
-		st, err := m.blobStore.Stat(ctx, artifactsSnap.Key)
-		if err != nil {
+		if err := m.verifyArtifactBlob(ctx, artifactsSnap.Key, artifactsSnap.SHA256); err != nil {
 			return CheckpointRecord{}, fmt.Errorf("checkpoint verify artifact blob %q: %w", artifactsSnap.Key, err)
-		}
-		if st.SHA256 != artifactsSnap.SHA256 {
-			return CheckpointRecord{}, fmt.Errorf("%w: checkpoint artifact snapshot %q expected %s, got %s",
-				blob.ErrDigestMismatch, artifactsSnap.Key, artifactsSnap.SHA256, st.SHA256)
 		}
 	}
 
@@ -257,15 +253,14 @@ func (m *Manager) RecoverLatestAligned(
 		}
 
 		if rec.ArtifactsSnapshot != nil {
-			st, statErr := m.blobStore.Stat(ctx, rec.ArtifactsSnapshot.Key)
-			if errors.Is(statErr, blob.ErrNotFound) {
+			readErr := m.verifyArtifactBlob(ctx, rec.ArtifactsSnapshot.Key, rec.ArtifactsSnapshot.SHA256)
+			if errors.Is(readErr, blob.ErrNotFound) || errors.Is(readErr, blob.ErrDigestMismatch) {
+				// A missing or corrupted snapshot is a fallback signal, never a license to restore
+				// the wrong tree. Unauthorized keys and transport failures stay hard errors.
 				continue
 			}
-			if statErr != nil {
-				return RecoveryResult{}, fmt.Errorf("recovery stat artifact blob %q: %w", rec.ArtifactsSnapshot.Key, statErr)
-			}
-			if st.SHA256 != rec.ArtifactsSnapshot.SHA256 {
-				continue
+			if readErr != nil {
+				return RecoveryResult{}, fmt.Errorf("recovery read artifact blob %q: %w", rec.ArtifactsSnapshot.Key, readErr)
 			}
 		}
 
@@ -435,6 +430,25 @@ func FormatDiaryPromptContext(records []CheckpointRecord) string {
 		writeDiarySection(&b, "Next Steps", rec.Diary.NextSteps)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// verifyArtifactBlob streams the object through Get and drains it so the presigned store performs
+// its end-to-end SHA-256 verification. It deliberately avoids Stat/HEAD: a zero-credential store
+// built from presigned_get_urls has no HeadURLMinter, but the GET capability is all recovery needs.
+func (m *Manager) verifyArtifactBlob(ctx context.Context, key, expectedSHA256 string) error {
+	if strings.TrimSpace(key) == "" {
+		return fmt.Errorf("%w: artifact blob key is empty", blob.ErrInvalidKey)
+	}
+	if !blob.IsValidSHA256Hex(expectedSHA256) {
+		return fmt.Errorf("%w: invalid snapshot sha256 %q", blob.ErrDigestMismatch, expectedSHA256)
+	}
+	rc, _, err := m.blobStore.Get(ctx, key, expectedSHA256)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(io.Discard, rc)
+	closeErr := rc.Close()
+	return errors.Join(copyErr, closeErr)
 }
 
 func (m *Manager) ensureEpochBranchRegistered(ctx context.Context, epoch uint64, ckptBranch, initialSHA string) error {

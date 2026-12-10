@@ -32,6 +32,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/blob/presigned"
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/devicehealth"
 	"github.com/lonegunmanb/sofa/internal/git"
@@ -214,6 +215,9 @@ type StartNodeRequest struct {
 	ArbitrationDirective *runner.ArbitrationResumeDirective `json:"arbitration_directive,omitempty"`
 	// ArbitrationCompleted marks that the single duo_review arbitration already ran for this node.
 	ArbitrationCompleted bool `json:"arbitration_completed,omitempty"`
+	// PreviousBaselineCheckpoints carries the read-only baseline a rework replaced, so the worker can
+	// expose its workspace, diff and staged artifacts without resuming them.
+	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord `json:"previous_baseline_checkpoints,omitempty"`
 }
 
 // StartNodeResponse acknowledges asynchronous acceptance of a node task.

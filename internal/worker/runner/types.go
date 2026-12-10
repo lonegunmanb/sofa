@@ -494,6 +494,12 @@ type NodeExecutionRequest struct {
 	ArbitrationDirective *ArbitrationResumeDirective
 	// ArbitrationCompleted marks that the single duo_review arbitration already ran for this node.
 	ArbitrationCompleted bool
+	// PreviousBaselineCheckpoints is the read-only baseline a rework replaced. It is never resumed
+	// automatically; the runner extracts the newest restorable candidate into a read-only reference.
+	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord
+	// PreviousEpochReference is filled by Run after extraction so every Work session can mount the
+	// read-only previous-baseline protocol tools. It is nil when no candidate could be restored.
+	PreviousEpochReference *session.PreviousEpochReference
 
 	// PauseRequested is the pull-based cooperative-pause signal handed to the Work session. It is nil
 	// when the controller has no pause channel, and it is never serialized because functions cannot be.

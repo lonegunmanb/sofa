@@ -105,12 +105,21 @@ type WorkProtocolOptions struct {
 	GitignoreHost GitignoreHost
 	// GitignoreWorkspaceDir is the host-side workspace whose .gitignore the tool may read or edit.
 	GitignoreWorkspaceDir string
+	// PreviousEpoch, when non-nil, mounts the read-only previous-baseline inspection tools.
+	PreviousEpoch *PreviousEpochReference
 }
 
 // WorkProtocolTools builds HostToolSpecs and gated ToolHandlers for a Work session.
 func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runtime.HostToolSpec, map[string]runtime.ToolHandler) {
-	specs := make([]runtime.HostToolSpec, 0, 6)
-	handlers := make(map[string]runtime.ToolHandler, 6)
+	specs := make([]runtime.HostToolSpec, 0, 10)
+	handlers := make(map[string]runtime.ToolHandler, 10)
+
+	if prevSpecs, prevHandlers := PreviousEpochProtocolTools(gates, opts.PreviousEpoch); len(prevSpecs) > 0 {
+		specs = append(specs, prevSpecs...)
+		for name, handler := range prevHandlers {
+			handlers[name] = handler
+		}
+	}
 
 	specs = append(specs, runtime.HostToolSpec{
 		Name:                 ToolSofaCheckpoint,
