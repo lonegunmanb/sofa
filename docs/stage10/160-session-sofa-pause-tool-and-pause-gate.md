@@ -23,9 +23,9 @@
 
 | 操作 | 相对路径 | 修改范围 |
 | :---: | :--- | :--- |
-| Modify | `internal/session/gates.go` | `OutcomePaused` 常量；`GateControllerConfig.PauseRequested`；`GateController.pauseRequested` 字段；`PauseRequested()` 访问器；两个门控点；`completePause` 辅助 |
+| Modify | `internal/session/gates.go` | `OutcomePaused` 常量；`GateControllerConfig.PauseRequested`；`isAllowedDuringHumanPause` 放行 `sofa_pause`；`GateController.pauseRequested` 字段；`PauseRequested()` 访问器；两个门控点；`completePause` 辅助 |
 | Modify | `internal/session/protocol_tools.go` | `ToolSofaPause` 常量；在 `WorkProtocolTools` 注册 `sofa_pause`（`HostToolHandoff`）；`pauseHandler`；`pauseSchemaJSON`（复用 `checkpointSchemaJSON()` 结构） |
-| Modify | `internal/session/remediation.go` | 新增 `pauseRequestedDenialReason` 常量（紧邻 `checkpointRequiredDenialReason`） |
+| Modify | `internal/session/remediation.go` | 新增 `pauseRequestedDenialReason`、`pauseEscalationGuidance`、`pauseRemediationGraceDenialReason` 常量与 `pauseGateDenialLocked()`；`RecordRemediableWorkspaceFailure` 授额条件加 `\|\| g.PauseRequested()`；`Guidance()` 在暂停被请求时引导重试 `sofa_pause` |
 | Modify | `internal/session/runner.go` | `WorkSessionConfig.PauseRequested`；`RunWorkPhase` 构造 `GateController` 时透传；`driveTurnLoop` 暂停提醒提示词 |
 | Create | `internal/session/pause_gate_test.go` | 全部新增 Tier 1 单测（见 §3.5） |
 
@@ -48,7 +48,7 @@ ToolSofaPause = "sofa_pause" // 与 ToolSofaCheckpoint 并列
 const pauseRequestedDenialReason = "pause requested: call sofa_pause with a structured diary entry (completed, next_steps) to hand control back to the controller before continuing"
 
 // 提示词文件（与 checkpointReminderPrompt 同文件）
-const pauseReminderPrompt = "The run controller has requested a pause. Do not call any other tool. Call sofa_pause now with a structured diary entry (completed and next_steps) so your progress is saved and control returns to the controller."
+const pauseReminderPrompt = "The run controller has requested a pause. Do not call any other tool. Call sofa_pause now with a structured diary entry (completed and next_steps) so your progress is saved and control returns to the controller. If you have not started yet, pass an empty completed array and describe your planned first steps in next_steps."
 ```
 
 `sofa_pause` 的 `HostToolSpec.Description` 逐字：`"Hand control back to the run controller after it requested a pause: persist a structured progress diary and workspace checkpoint, then stop."`
@@ -64,24 +64,40 @@ const pauseReminderPrompt = "The run controller has requested a pause. Do not ca
    }
    ```
    注意：**不要**在持有 `g.mu` 时依赖它做长耗时操作；`pauseRequested()` 是原子读，可以在锁内调用。
-3. **门控点 A — `PreToolUse`**（`gates.go` 约 L527–541 的 Gate 2 之后、Gate 1 `mustPauseForHuman` 之前）插入：
+3. **门控点 A — `PreToolUse`**（Gate 2 之后、Gate 1 `mustPauseForHuman` 之前）。注意 `PreToolUse`（约 L513–514）用 `g.mu.Lock(); defer g.mu.Unlock()` 持锁，**示例中不得出现手动 `Unlock()`**（否则 `unlock of unlocked mutex`），直接 `return`：
    ```go
    // Gate 2b: pause requested locks every tool except sofa_pause and the human-escalation tools.
    if g.PauseRequested() && input.ToolName != ToolSofaPause && !isExemptFromCheckpointGate(input.ToolName) {
-       g.mu.Unlock() // 仅当该处实际持锁时才需要；以该函数既有的返回方式为准，照抄 Gate 2 deny 分支的写法
-       return runtime.PreToolUseOutput{Allow: false, DenyReason: pauseRequestedDenialReason, AdditionalContext: additionalCtx}, nil
+       allowed, remaining := g.consumeRemediationGraceLocked()
+       if !allowed {
+           return runtime.PreToolUseOutput{Allow: false, DenyReason: g.pauseGateDenialLocked(), AdditionalContext: additionalCtx}, nil
+       }
+       additionalCtx = appendContext(additionalCtx, remediationGraceContextLocked(remaining))
    }
    ```
-   > 上面的解锁/返回方式必须**逐行照抄紧邻的 Gate 2 deny 分支**（它如何处理 `g.mu`、`additionalCtx`），不要自己发明。
-4. **门控点 B — `WrapHostTool`**（约 L667–682 的 Gate 2 之后）插入。`sofa_pause` 的 kind 是 `HostToolHandoff`，**不要**新增 kind，判断一律用工具名 `toolName != ToolSofaPause`：
+4. **门控点 B — `WrapHostTool`**（Gate 2 之后）。`sofa_pause` 的 kind 是 `HostToolHandoff`，**不要**新增 kind，判断一律用工具名。`WrapHostTool` 的每个 `return` 前都**手动** `g.mu.Unlock()`，照抄紧邻 Gate 2 的写法；handoff 类不得消耗整改额度：
    ```go
    if g.PauseRequested() && toolName != ToolSofaPause && !isExemptFromCheckpointGate(toolName) {
-       g.mu.Unlock()
-       return gateDenyFailure(appendContext(pauseRequestedDenialReason, interjectionCtx)), nil
+       allowed, remaining := false, 0
+       if !isHandoffKind(kind) { allowed, remaining = g.consumeRemediationGraceLocked() }
+       if !allowed {
+           g.mu.Unlock()
+           return gateDenyFailure(appendContext(g.pauseGateDenialLocked(), interjectionCtx)), nil
+       }
+       interjectionCtx = appendContext(interjectionCtx, remediationGraceContextLocked(remaining))
    }
    ```
-   （`g.mu.Unlock()` 与返回写法同样照抄 Gate 2 的 `!allowed` 分支。）
-5. **顺序与互斥要求**：暂停门控排在 `checkpointPending` Gate 2 **之后**、`mustPauseForHuman` Gate 1 **之前**。若不处理，检查点 pending 且暂停被请求时，Gate 2 会先拒绝并要求模型调用 `sofa_checkpoint`，而该调用又会被暂停门控拒绝，两个门控互相驱赶、模型无所适从。因此**必须在两处 Gate 2 加前置短路**：暂停被请求时跳过 Gate 2，即把条件改为 `if !g.PauseRequested() && g.checkpointPending && ...`（两个门控点各改一处）。这样暂停被请求时，模型读到的拒绝文案永远是 `pauseRequestedDenialReason`。
+5. **顺序与互斥要求**：暂停门控排在 `checkpointPending` Gate 2 **之后**、`mustPauseForHuman` Gate 1 **之前**。**必须在两处 Gate 2 加前置短路**：暂停被请求时跳过 Gate 2，即把条件改为 `if !g.PauseRequested() && g.checkpointPending && ...`（两个门控点各改一处），否则 Gate 2 会要求模型调 `sofa_checkpoint`，而该调用又被暂停门控拒绝，两个门控互相驱赶。
+6. **整改额度与暂停互通（`remediation.go`，必须，否则工作树校验失败时必死锁）**：
+   - `RecordRemediableWorkspaceFailure`（约 L82–95）里 `if g.checkpointPending {`（授予 `RemediationGraceCalls`=10 额度的条件）改为 `if g.checkpointPending || g.PauseRequested() {`，并同步更新其上方说明「only granted while Gate 2 is pending」的注释；
+   - 新增 `func (g *GateController) pauseGateDenialLocked() string`（紧邻 `checkpointGateDenialLocked`，约 L116–124）：`remediationExhausted` → `"pause requested: " + pauseEscalationGuidance`；否则 `consecutiveRemediableFailures > 0 && remediationGraceRemaining == 0` → `pauseRemediationGraceDenialReason`；否则 `pauseRequestedDenialReason`；
+   - `Guidance()`（约 L53–58）里硬编码了「call sofa_checkpoint again」「Gate 2 granted」：暂停被请求时必须改成「call sofa_pause again」「Pause gate granted」（对 `Guidance` 的输出做 `strings.ReplaceAll` 或给它加 `retryTool string` 参数均可，以实际签名为准），保证模型不会被引导去调用已被拒绝的 `sofa_checkpoint`；
+   - 新增常量（逐字）：
+     ```go
+     const pauseEscalationGuidance = "stop retrying sofa_pause: the workspace problem was rejected more times than the remediation budget allows, or it cannot be fixed from inside the workspace (for example a rejected git push). Call sofa_request_decision with the concrete blocker so the human operator can decide how to proceed."
+     const pauseRemediationGraceDenialReason = "remediation grace exhausted: call sofa_pause again after fixing the workspace, or call sofa_request_decision if the blocker cannot be fixed from inside the workspace"
+     ```
+7. **`isAllowedDuringHumanPause`（`gates.go` 约 L822–828）必须放行 `sofa_pause`**：在 `return toolName == ToolSofaPauseForHuman || toolName == ToolSofaCheckpoint || ...` 里追加 `|| toolName == ToolSofaPause`。否则存在 `WaitForConfirmation` 人类插话（`mustPauseForHuman == true`）时，`driveTurnLoop` 强推暂停提醒而 Gate 1 又拒绝 `sofa_pause`，形成死锁。
 
 ### 3.3 `sofa_pause` 处理器 `pauseHandler`
 
@@ -96,13 +112,16 @@ const pauseReminderPrompt = "The run controller has requested a pause. Do not ca
    specs = append(specs, runtime.HostToolSpec{Name: ToolSofaPause, Description: "...(§3.1 逐字)...", ParametersJSONSchema: checkpointSchemaJSON()})
    handlers[ToolSofaPause] = gates.WrapHostTool(ToolSofaPause, HostToolHandoff, "", pauseHandler(gates, opts.WritablePaths))
    ```
-   变量名以该函数实际使用的为准。`HostToolHandoff` 保证它受「并发工具屏障」与「未回复人类留言硬门禁」约束（后者由豁免的 `sofa_post_message` 解开）。
+    变量名以该函数实际使用的为准。`HostToolHandoff` 使它受「并发工具屏障」（`isHandoffKind`）约束，且 Gate 2b 对它不授予整改额度（与 Gate 2 对 handoff 类的处理一致）。它**不**受「未回复人类留言」硬门禁约束——该门禁只拦 `isCompletionKind`（`HostToolCompleteWork` / `HostToolCustomTerminate`），**不要修改 `isCompletionKind`**，否则存在未读留言时将无法快速交卷让位。
 6. 注册 `sofa_pause` 会使「工具清单」类测试的期望值变化：执行 `Select-String -Path internal -Recurse -Pattern 'sofa_pause_for_human' -Include *_test.go` 找出枚举工具名的断言并**补上 `sofa_pause`**，不得删除断言。
 
 ### 3.4 `runner.go` 改动
 
 1. `WorkSessionConfig` 增加 `PauseRequested func() bool`；`RunWorkPhase`（约 L209–212 构造 `GateControllerConfig` 处）透传 `PauseRequested: cfg.PauseRequested`。其余 3 处 `NewGateController`（QC / 协商 / 仲裁，约 L348、L507、L621、L691）**不得**设置该字段。
-2. `driveTurnLoop`（约 L761–825）：在选择下一轮提示词的位置，**最先**判断 `if p.Gates.PauseRequested() { prompt = pauseReminderPrompt }`，排在 `CheckpointPending` 与 `MustPauseForHuman` 分支之前；同时第一轮开始前（`DrainTurnInterjections` 之后）同样判断一次，保证「暂停请求先于会话启动」时首轮提示词就是暂停提醒。
+2. `driveTurnLoop`（约 L761–825）：
+   - **提示词选择**：在 `switch` 中**最先**新增分支 `case p.Gates.PauseRequested():`（排在 `CheckpointPending` 与 `MustPauseForHuman` 分支之前），`nextPrompt = pauseReminderPrompt`。
+   - **`protocolAttempts` 计数（必须）**：与既有分支一致，在 `runOneTurn` 之前快照 `wasPauseRequested := p.Gates.PauseRequested()`；该分支内 `if wasPauseRequested { protocolAttempts++ }`（本轮开始时就已被请求暂停却仍未交卷）。暂停是本轮中途才被请求的，不计数。否则不配合的模型会空转到 `defaultMaxTurnsSafetyLimit`（1000）。
+   - **首轮不得抹掉任务规范**：第一轮开始前（`DrainTurnInterjections` 之后）若暂停已被请求，首轮提示词 = 原 `InitialPrompt` + 空行 + `pauseReminderPrompt`（用该文件现有的提示词拼接辅助函数，如 `appendPromptSection`；以代码为准），**不要**整段替换 `InitialPrompt`。`DiaryInput.Validate`（`diary.go`）要求 `completed` 与 `next_steps` 至少一项非空，所以 `pauseReminderPrompt` 末句要求「尚未开工时 `completed` 传空数组、在 `next_steps` 写计划的第一步」。
 3. 轮末 `if out, ok := p.Gates.Outcome(); ok { return out, nil }` 已能返回 `OutcomePaused`，无需改动；但要确认后续对 `PhaseOutcome.Status` 做 `switch` 的代码（`Select-String -Path internal -Recurse -Pattern 'OutcomeWaitingHuman'`）是否有 `default: error` 分支——**只记录不修改**（`internal/worker/**` 属于分片 `161`），并把发现写进提交说明。
 
 ### 3.5 TDD 测试清单（`internal/session/pause_gate_test.go`，`package session_test`，风格对齐 `checkpoint_threshold_test.go` / `gates_test.go`）
@@ -121,7 +140,13 @@ const pauseReminderPrompt = "The run controller has requested a pause. Do not ca
 | `TestSofaPause_ValidatesDiary` | 缺 `next_steps` → 失败且 `Outcome()` 无 |
 | `TestSofaPause_WorkspaceValidationFailureIsRemediable` | `ValidateWorkspaceForHandoff` 返回错误 → 失败，且与 `sofa_checkpoint` 一样累加可整改失败计数、`Outcome()` 无 |
 | `TestSofaPause_AfterOutcomeFurtherToolsDenied` | `OutcomePaused` 之后任意工具走既有 Gate 3（`round already complete`） |
-| `TestDriveTurnLoop_UsesPauseReminderPrompt` | 用 `session_test.go` 里现成的脚本化 fake runtime 写：`PauseRequested` 为真时第一轮提示词等于 `pauseReminderPrompt`；fake 在该轮调用 `sofa_pause` 后 `RunWorkPhase` 返回 `OutcomePaused` |
+| `TestDriveTurnLoop_UsesPauseReminderPrompt` | 用 `session_test.go` 里现成的脚本化 fake runtime 写：暂停在第 1 轮结束后才被请求 → 第 2 轮提示词等于 `pauseReminderPrompt`；fake 在该轮调用 `sofa_pause` 后 `RunWorkPhase` 返回 `OutcomePaused` |
+| `TestQCGatesIgnorePauseRequested` | `RunQCPhase`（或其构造的 gates）在 `WorkSessionConfig.PauseRequested` 为真时仍正常放行业务工具（D4） |
+| `TestPauseGate_RemediationGrantedWhenPauseRequested` | `checkpointPending=false`、暂停被请求：`sofa_pause` 因 `ValidateWorkspaceForHandoff` 失败 → 授予 `RemediationGraceCalls`(10) 额度；随后 `PreToolUse("bash")` 放行并消耗额度、`sofa_gitignore` host 工具放行；额度用尽后被拒，文案等于 `pauseRemediationGraceDenialReason`；整改提示文案包含 `sofa_pause` 且**不含** `call sofa_checkpoint again` |
+| `TestPauseGate_RemediationExhaustedEscalates` | 连续 4 次可整改失败后 `remediationExhausted`：业务工具被拒，文案包含 `Call sofa_request_decision`；`sofa_request_decision` 仍可调用 |
+| `TestSofaPause_AllowedWhileMustPauseForHuman` | 通过带 `WaitForConfirmation` 的人类插话（照抄既有 Gate 1 测试的构造）使 `mustPauseForHuman` 为真，且暂停被请求：`sofa_pause` 成功并得到 `OutcomePaused`，不返回 `human confirmation required` |
+| `TestDriveTurnLoop_PauseReminderCountsProtocolAttempts` | 脚本化 runtime 忽略所有提醒且不调用任何工具，`MaxProtocolAttempts=2`、暂停已被请求 → 3 轮内返回 `ErrProtocolAttemptsExhausted`（而不是跑到 `defaultMaxTurnsSafetyLimit`） |
+| `TestDriveTurnLoop_FirstTurnKeepsInitialPrompt` | 暂停先于会话启动：首轮提示词同时包含原 `InitialPrompt` 与 `pauseReminderPrompt` |
 | `TestQCGatesIgnorePauseRequested` | `RunQCPhase`（或其构造的 gates）在 `WorkSessionConfig.PauseRequested` 为真时仍正常放行业务工具（D4） |
 
 > 辅助函数（如脚本化 runtime）先在 `session_test.go` / `negotiation_test.go` 里找现成的并复用；`pause_gate_test.go` 里只写测试，不重复造 helper。

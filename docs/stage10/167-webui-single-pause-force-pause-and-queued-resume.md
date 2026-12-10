@@ -43,35 +43,41 @@ export async function pauseRun(runId: string, options?: { graceSeconds?: number;
   if (options?.graceSeconds !== undefined) {
     body.grace_seconds = options.graceSeconds
   }
-  // 以该文件现有 POST 辅助函数的写法为准（沿用它的错误处理与 headers），不要自己写 fetch。
-  await postJSON(`/api/v1/runs/${encodeURIComponent(runId)}/pause`, body)
+  if (options?.immediate !== undefined) {
+    body.immediate = options.immediate
+  }
+  // 沿用现有 apiJSON 的错误处理与 headers（不要自己写 fetch）；URL 编码方式以现有代码为准。
+  await apiJSON(`/api/v1/runs/${encodeURIComponent(runId)}/pause`, { method: 'POST', body: JSON.stringify(body) })
 }
 
 export async function resumeRun(runId: string): Promise<{ queued: boolean }> {
-  const resp = await postJSON<{ queued?: boolean }>(`/api/v1/runs/${encodeURIComponent(runId)}/resume`)
+  const resp = await apiJSON<{ queued?: boolean }>(`/api/v1/runs/${encodeURIComponent(runId)}/resume`, { method: 'POST' })
   return { queued: resp?.queued === true }
 }
 ```
 
-> `postJSON` 仅为示意：必须使用 `client.ts` 里现有 `pauseRun`/`resumeRun` 当前使用的请求函数及其泛型写法，保持原有 URL 编码方式（原代码是 `${id}`；若原代码已做编码则沿用原做法，**不要**引入重复编码）。`pauseRun` 不再发送任何 `mode`，也不再有 query string。
+> 注意：`client.ts` 里**没有** `postJSON`，现有请求函数是 `async function apiJSON<T>(path: string, init: RequestInit = {}): Promise<T>`（约 L104）。上面的 `postJSON` 只是示意，实现必须改用 `apiJSON`，写法照抄现有 `pauseRun`/`resumeRun`：`await apiJSON(path, { method: 'POST', body: JSON.stringify(body) })`；`resumeRun` 改为 `return apiJSON<ResumeRunResp>(path, { method: 'POST' })` 并把响应映射成 `{ queued }`。保持原有 URL 拼接方式（原代码是 `${id}`，若原本已 `encodeURIComponent` 则沿用，不要重复编码）。`pauseRun` 不再发送任何 `mode`，也不再有 query string。
 
 ### 3.2 `RunsView.vue`
 
-1. `quickAction(runId, action)` 的 `action` 类型由 `'planned'|'immediate'|'resume'|'delete'` 改为 `'pause'|'pause-immediate'|'resume'|'delete'`；分支：
+1. `quickAction(runId, action)`（约 L79–94）的 `action` 类型由 `'planned'|'immediate'|'resume'|'delete'` 改为 `'pause'|'pause-immediate'|'resume'|'delete'`；分支：
    - `'pause'` → `await pauseRun(runId)`；
    - `'pause-immediate'` → `await pauseRun(runId, { immediate: true })`；
-   - `'resume'` → `const { queued } = await resumeRun(runId)`，若 `queued` 为真，用该文件现有的提示机制（错误/信息条或 toast，**沿用现有的**，不要新建组件）显示 `Resume queued: the run will resume automatically once it is paused`；
+   - `'resume'` → `const res = await resumeRun(runId)`（**不要解构**，原因同 §3.3），随后 `await loadRuns()`，**最后**再 `if (res?.queued) { noticeMessage.value = 'Resume queued: the run will resume automatically once it is paused' }`；
    - `'delete'` 保持不变。
-2. 行内按钮：删除 `Immediate`（danger）按钮，保留 `Pause`（class `warn`）；`Pause` 在 run 状态为 `RUNNING`（以及原有显示条件）时显示，**`PAUSING` / `PAUSED` 时不显示**（沿用该处现有条件的写法，在其基础上排除 `PAUSING`）。
-3. 新增 `Pause Immediate`（class `danger`）：显示条件为原 `Pause` 按钮的显示条件**或**状态为 `PAUSING`；点击调用 `quickAction(run.run_id, 'pause-immediate')`。
-4. 溢出菜单：删除 `Pause (Planned)` 与 `Pause (Immediate)` 两项，改为单项 `Pause`（`'pause'`）；再加一项 `Pause Immediate`（`'pause-immediate'`），显示条件同上。
+2. 新增独立的 `noticeMessage` ref 与 `<p v-if="noticeMessage" class="notice-banner">`，理由与样式要求同 §3.3 第 4 点（`loadRuns()` 约 L38 会清 `errorMessage`，WebSocket 刷新 `scheduleLoadRuns` 也会触发）。`quickAction` 开头把 `noticeMessage` 清空。
+3. 行内按钮（行循环变量是 `r`，约 L172–178）：**现有按钮没有 `v-if`**。删除 `Immediate`（danger）按钮；`Pause`（class `warn`）加 `v-if="['PENDING', 'RUNNING', 'WAITING_HUMAN'].includes(r.status)"`；新增 `Pause Immediate`（class `danger`，点击 `quickAction(r.run_id, 'pause-immediate')`）加 `v-if="['PENDING', 'RUNNING', 'WAITING_HUMAN', 'PAUSING'].includes(r.status)"`。`Resume`、`Delete` 不加条件、保持不变。
+4. 溢出菜单（约 L199–205，容器已有 `v-if="openActionMenu === r.run_id"`，菜单项自身无条件）：删除 `Pause (Planned)` 与 `Pause (Immediate)` 两项，改为 `Pause`（`'pause'`）与 `Pause Immediate`（`'pause-immediate'`），两者的 `v-if` 谓词同上。
 5. 状态筛选下拉里的 `PAUSING` / `PAUSED` 选项保持不变。
 
 ### 3.3 `RunDetailView.vue`
 
 1. `handlePause(mode)` → `handlePause()` 与 `handlePauseImmediate()`：前者 `await pauseRun(props.runId)`，后者 `await pauseRun(props.runId, { immediate: true })`；错误兜底文案沿用 `'Pause failed'`（两者同一文案）。
-2. 两处按钮组（约 L797–800 与 L830–833）：把 `Pause (Planned)` / `Pause (Immediate)` 换成单一 `Pause`；并新增 `Pause Immediate`。显示条件沿用原按钮的 `v-if`：`Pause` 在其上排除 `PAUSING`；`Pause Immediate` 在原条件之外再允许 `PAUSING`。
-3. 现有 resume 处理函数：读取 `resumeRun` 的返回值，`queued` 为真时显示 §3.2 同一条提示文案（沿用本组件现有的提示/错误状态变量）。
+2. 两处按钮组（约 L797–800 与 L830–833）：把 `Pause (Planned)` / `Pause (Immediate)` 换成 `Pause` 与 `Pause Immediate`。**现有按钮没有任何 `v-if`**（对任何状态都显示），所以显示条件是新增的，谓词逐字：
+   - `Pause`：`v-if="['PENDING', 'RUNNING', 'WAITING_HUMAN'].includes(run.status)"`（`run` 为该组件里持有当前 run 的响应式对象，变量名以代码为准）；
+   - `Pause Immediate`：`v-if="['PENDING', 'RUNNING', 'WAITING_HUMAN', 'PAUSING'].includes(run.status)"`。
+3. 现有 `handleResume`（约 L706–714）：`const res = await resumeRun(props.runId)`，**必须写成** `if (res?.queued) { noticeMessage.value = 'Resume queued: the run will resume automatically once it is paused' }`（不要解构 `res`：既有 spec 里 `resumeRun: vi.fn()` 默认返回 `undefined`，解构会抛 `TypeError`）。该提示放在 `await loadRun()` **之后**赋值。
+4. 新增独立的 `const noticeMessage = ref('')`（**不要**复用 `errorMessage`：`loadRun()` 开头会执行 `errorMessage.value = ''`（约 L265），且每次 WebSocket/路由刷新都会再次调用它，提示会瞬间被抹掉；同时 `errorMessage` 渲染在红色 `.error-banner` 里，不适合信息提示）。在 `errorMessage` 横幅（约 L841）旁新增 `<p v-if="noticeMessage" class="notice-banner">{{ noticeMessage }}</p>`，并给 `.notice-banner` 一个与 `.error-banner` 相近但非红色的样式（沿用同文件/`style.css` 里现有的 CSS 变量，不新增依赖）。`noticeMessage` 在用户下一次点击 `Pause` / `Pause Immediate` / `Resume` 时先清空。
 
 ### 3.4 前端 TDD 测试清单（Vitest）
 
@@ -85,9 +91,11 @@ export async function resumeRun(runId: string): Promise<{ queued: boolean }> {
 | `hides Pause but keeps Pause Immediate for a PAUSING run` | 无独立的 `Pause` 按钮，有 `Pause Immediate` |
 | `Pause click calls pauseRun without grace` | `pauseRun` 被调用，参数为 `(runId)`（`mock.calls[0]` 长度 1） |
 | `Pause Immediate click calls pauseRun with immediate` | `pauseRun` 被调用，参数 `(runId, { immediate: true })` |
-| `Resume shows queued notice` | `resumeRun` mock 返回 `{ queued: true }` → 页面出现 `Resume queued: the run will resume automatically once it is paused` |
+| `Resume shows queued notice that survives a reload` | `resumeRun` mock 返回 `{ queued: true }`，`getRuns` 之类列表 API 再被调用一次（模拟 WebSocket 刷新）→ 页面仍显示 `Resume queued: the run will resume automatically once it is paused`，且它**不在** `.error-banner` 里 |
+| `Resume with undefined response does not throw` | `resumeRun` 默认 `vi.fn()` 返回 `undefined` → 不出现错误横幅 |
+| `Pause buttons are gated by status` | `PAUSED` 与 `SUCCEEDED` 行：没有 `Pause`、没有 `Pause Immediate`；`PENDING`/`WAITING_HUMAN` 行有 `Pause` 与 `Pause Immediate` |
 
-**`web/src/views/RunDetailView.spec.ts`**（追加用例）：同样三类断言：`RUNNING` 出现 `Pause` 与 `Pause Immediate`、`PAUSING` 只剩 `Pause Immediate`、`handlePauseImmediate` 调用 `pauseRun(runId, { immediate: true })`；并保证既有用例全部通过（`pauseRun: vi.fn()` 的 mock 不变）。
+**`web/src/views/RunDetailView.spec.ts`**（追加用例）：`RUNNING` 出现 `Pause` 与 `Pause Immediate`；`PAUSING` 只剩 `Pause Immediate`；`PAUSED`/`SUCCEEDED` 两个按钮都不出现；`handlePauseImmediate` 调用 `pauseRun(runId, { immediate: true })`；`resumeRun` 返回 `{ queued: true }` 时出现提示且**在随后的 `loadRun()` 重新执行后提示仍在**。既有用例全部要通过：既有 spec 里 `resumeRun: vi.fn()` 返回 `undefined`，实现用 `res?.queued` 不会抛错，所以这两个 spec 里的 mock 不需要改（需要断言提示的新用例自己 `mockResolvedValue({ queued: true })`）。
 
 **`web/src/api/client.spec.ts`**（若不存在则新建，使用 `vi.stubGlobal('fetch', ...)`）：
 
@@ -95,6 +103,7 @@ export async function resumeRun(runId: string): Promise<{ queued: boolean }> {
 | :--- | :--- |
 | `pauseRun without grace sends an empty body and no query` | 请求 URL 以 `/pause` 结尾、无 `?`，`body === '{}'` |
 | `pauseRun with grace sends grace_seconds` | `pauseRun(id, { graceSeconds: 30 })` → `body === '{"grace_seconds":30}'` |
+| `pauseRun immediate sends immediate` | `pauseRun(id, { immediate: true })` → `body === '{"immediate":true}'`（漏掉 `immediate` 字段会让 `Pause Immediate` 按钮退化成普通 Pause） |
 | `resumeRun maps queued` | 响应 `{"queued":true}` → 返回 `{queued:true}`；缺省 → `{queued:false}` |
 
 ### 3.5 构建与嵌入产物同步

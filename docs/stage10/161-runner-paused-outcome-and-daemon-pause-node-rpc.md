@@ -91,10 +91,12 @@ PauseRequested: pauseFlag.Load,
      ```go
      case session.OutcomePaused:
          // sofa_pause already persisted the checkpoint through OnCheckpointRequested.
-         r.persistQCLedger(...) // 参数与 OutcomeWaitingHuman 分支里的调用逐字一致
+         if err := r.persistQCLedger(ctx, req.Epoch, qcLedger); err != nil {
+             return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+         }
          return NodeOutcome{Status: StatusPaused}, nil
      ```
-     **不要**再调用 `saveCheckpoint`（`sofa_pause` 的处理器已经通过 `OnCheckpointRequested` 保存过）。`persistQCLedger` 保持与 `WaitingHuman` 分支相同，保证跨 Epoch 的 QC 账本不丢。
+     **不要**再调用 `saveCheckpoint`（`sofa_pause` 的处理器已经通过 `OnCheckpointRequested` 保存过）。`persistQCLedger` 与 `OutcomeWaitingHuman` 分支（`worker_runner.go` 约 L976–978）一样**必须检查错误**：失败时返回 `NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err`，保证跨 Epoch 的 QC 账本不丢。
    - 其他对 `session.OutcomeStatus` 的 `switch`（含 duo_review 路径）：执行 `Select-String -Path internal/worker -Recurse -Pattern 'OutcomeWaitingHuman'`，逐处确认 `OutcomePaused` 不会落入 `default` 的错误分支；Work 阶段之外不可能出现 `OutcomePaused`，若有 `default: return error`，保持不变即可。
 
 ### 3.5 `daprWorkerDispatcher.PauseNode`

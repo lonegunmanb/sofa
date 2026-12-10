@@ -1,6 +1,6 @@
-# 分片 164：`PAUSING` 期间 `ResumeRun` 排队（`ResumeQueued`）与 `trap` 轮询暂停/恢复补轮询
+# 分片 164：`PAUSING` 期间 `ResumeRun` 排队（`ResumeQueued`）、恢复归约函数与 `trap` 轮询暂停/恢复
 
-> **上位规范**：必须完整通读 [README.md](./README.md) Track B 章节与 [cooperative-pause-design.md](./cooperative-pause-design.md)（D11、D12、§4 状态图）。
+> **上位规范**：必须完整通读 [README.md](./README.md) Track B 章节与 [cooperative-pause-design.md](./cooperative-pause-design.md)（D11、D12、D14、D15、§4 状态图）。
 > **前置依赖**：`163`。
 
 ---
@@ -9,12 +9,13 @@
 
 - **唯一目标**：
   1. `persistedRunState.ResumeQueued bool`、`ResumeRunResp.Queued bool`；
-  2. `ResumeRun` 在 run 为 `PAUSING` 时只排队，不立即恢复；
-  3. run 到达 `PAUSED` 的瞬间自动执行排队的恢复（复用 `ResumeRun` 本体，不复制其逻辑）；
-  4. `PauseRun` 清除 `ResumeQueued`；
-  5. `trap` 轮询 reminder 在暂停期间触发时跳过且**不注销**，resume 后立即补一次轮询。
+  2. 把 `ResumeRun` 的「纯状态变更」抽成 `applyResumeReducerLocked`（`ResumeRun` 与排队恢复共用），并在其中完成：清 `ManualPaused/ErrorMessage/ResumeQueued/PauseGraceDeadline/PausedAt`、重置节点与 after 步骤（**不重置仍在途的 `RUNNING` after 步骤**）、`trap` 轮询补轮询与 `ArmedAt` 顺延；
+  3. `ResumeRun` 在 run 为 `PAUSING` 时只排队；
+  4. run 到达 `PAUSED` 后，由 **Reconcile turn** 内的归约自动应用排队恢复（**绝不**在 `OnNodeEvent` / `OnAfterStepResult` 回调里同步调用 `ResumeRun`）；
+  5. `PauseRun` 清除 `ResumeQueued`；
+  6. `trap` 轮询 reminder 在暂停期间触发时跳过且不注销（终态/`DELETING` 仍须注销）。
 - **严禁触碰的禁区**：
-  - 严禁在 `ResumeRun` 之外复制其节点重置逻辑；
+  - 严禁用 `defer a.maybeApplyQueuedResume(...)` 或任何方式在 `OnNodeEvent`、`OnAfterStepResult`、`ReminderCall` 回调栈内同步调 `ResumeRun` / `Reconcile` / Node RPC：Dapr 模式下 `NodeActor.ReminderCall` 持 `NodeActor` turn lock 同步调 `RunActor.OnNodeEvent`，回调里再打回同一 `NodeActor` 会死锁（见 `run_actor.go` 约 L4688–4699「Async reducers never run Node/Merge/Reconcile RPCs on this turn」约定与 `after_chain.go` 约 L883–888）；只允许 `wakeReconcileAsync`；
   - 严禁改 `hasInFlightExecution` 与三处 `PAUSING→PAUSED` 收敛点的判定条件；
   - 严禁修改 timer 型 trap（`isTrapTimerReminderName`）的行为，只处理 `probe` / `github_pr` 轮询 reminder；
   - 严禁修改 `internal/actor/{node,merge,registry}/**`（超出本分片范围；若确需修改 `contracts/actors/**` 等，按设计文档 §6.1 处理）。
@@ -25,9 +26,10 @@
 
 | 操作 | 相对路径 | 修改范围 |
 | :---: | :--- | :--- |
-| Modify | `internal/actor/run/types.go` | `ResumeRunResp`（约 L756 附近，紧邻 `ResumeRunReq`）新增 `Queued bool \`json:"queued,omitempty"\`` |
-| Modify | `internal/actor/run/run_actor.go` | `persistedRunState.ResumeQueued`；`ResumeRun`（约 L5426）；`PauseRun`；新增 `maybeApplyQueuedResume`；`ReminderCall`（约 L379–418）；包含三处收敛点的公开方法加 `defer` |
-| Modify | `internal/actor/run/after_chain_poll.go` | 如需要：resume 时把 ARMED 轮询步骤的 `PollLastAt` 置零（§3.4） |
+| Modify | `internal/actor/run/types.go` | `ResumeRunResp` 新增 `Queued bool \`json:"queued,omitempty"\`` |
+| Modify | `internal/actor/run/run_actor.go` | `persistedRunState.ResumeQueued`；`ResumeRun`（约 L5426–5540）拆出 `applyResumeReducerLocked` 与 `wakeAnsweredWaitingWorkers`；`PauseRun` 清 `ResumeQueued`；`Reconcile` 循环顶部的排队恢复归约；`OnNodeEvent` 的 `shouldReconcile`（约 L4448）；`ReminderCall`（约 L379–418） |
+| Modify | `internal/actor/run/after_chain.go` | 约 L857–861 / L883–888：确认暂停收敛后在 `ResumeQueued` 时唤醒 reconcile |
+| Modify | `internal/actor/run/after_chain_poll.go` | 仅在需要时：新增 `isTrapPollStep` 之类的判定辅助 |
 | Create | `internal/actor/run/pause_resume_queue_test.go` | 全部新增 Tier 1 单测 |
 
 ---
@@ -38,15 +40,31 @@
 
 ```go
 // ResumeRunResp 追加：
-Queued bool `json:"queued,omitempty"` // true: the run was still PAUSING, resume was queued and applies once it is PAUSED
+Queued bool `json:"queued,omitempty"` // true: the run was still PAUSING; the resume applies automatically once it is PAUSED
 
-// persistedRunState 在 PauseGraceDeadline 之后追加：
+// persistedRunState 在 PausedAt 之后追加：
 ResumeQueued bool `json:"resume_queued,omitempty"`
 ```
 
-### 3.2 `ResumeRun` 的排队分支
+### 3.2 `applyResumeReducerLocked`（纯函数式状态变更，持锁调用，**不得发 RPC**）
 
-在既有「拒绝 `Deleted/Deleting/Succeeded`」判断之后、`st.ManualPaused = false` 之前插入：
+签名：`func (a *RunActor) applyResumeReducerLocked(st *persistedRunState) (waitingWorkers []string)`。把现有 `ResumeRun` 里 `st.ManualPaused = false` 起到 `sort.Strings(waitingWorkers)` 之间的**状态变更**原样搬进来（旧 L5447–5467），并做下列增补：
+
+1. 开头：`st.ManualPaused = false; st.Status = RunStatusRunning; st.ErrorMessage = ""`，并清零：`st.ResumeQueued = false`（**与 `Status = RUNNING` 在同一次保存里原子完成**，不得先落盘清标志再恢复）、`st.PauseGraceDeadline = time.Time{}`。`st.PausedAt` 在循环结束后清零（循环里要用它）。
+2. after 步骤重置循环（旧 L5452–5456，把 `RUNNING`/`QUEUED_SLOT` 步骤置 `PENDING`）改为：
+   - `QUEUED_SLOT` → `PENDING`（排队租约已在暂停时释放）；
+   - `RUNNING` → **仅当 `!a.afterDispatchStillInFlight(step, a.opts.Clock())` 才置 `PENDING`**；仍在途的 `RUNNING` 步骤保持 `RUNNING`，等其原回调结算。否则强制暂停（`Immediate` / grace 到期，`action` 不可中止）后 Resume 会并发启动同一 `action` 的第二个实例，且第一次的迟到结果会被当成第二次的结果接受（after 结果只按 epoch + 步骤状态做 fencing，没有 attempt token）。
+3. `trap` 轮询步骤（`ARMED` 且为 `probe` / `github_pr` 轮询型；判定方式照 `after_chain_poll.go` 约 L407–441 `rearmTrapPollReminderLocked` / `after_chain.go` 约 L992–1003 对轮询步骤的识别）：
+   - `step.PollLastAt = time.Time{}`（resume 后立即补一次轮询）；
+   - `delete(st.TrapPollReminders, canon)`（`after_chain_poll.go` 约 L429 在 `existing.Equal(want)` 时会跳过注册；零值 `PollLastAt` 对应 `due = 0`，若时钟没动则 `want == existing` 导致不重新登记）；
+   - 若 `!st.PausedAt.IsZero()`：`shift := a.opts.Clock().Sub(st.PausedAt)`，`shift > 0` 时 `step.ArmedAt = step.ArmedAt.Add(shift)`——暂停时长不计入 trap `timeout`（`checkTrapPollTimeoutLocked` 在 `after_chain.go` 约 L994 先于 `scheduleTrapPollIfDueLocked` 执行，不顺延会在 Resume 后第一次 reconcile 就把整个 run 判 `FAILED (timeout)`）。
+4. 其余（`PAUSED|FAILED` 节点 → `PENDING`、`WAITING_HUMAN` worker 收集、动态/串行聚合刷新）原样保留。
+
+`ResumeRun` 本体改为：加锁 → 既有拒绝检查 →（§3.3 排队分支）→ `waitingWorkers := a.applyResumeReducerLocked(&st)` → `sort.Strings(waitingWorkers)` → 保存、解锁 → `a.wakeAnsweredWaitingWorkers(ctx, st.RunID, waitingWorkers)`（把旧 L5474–5525 的 `GetNodeState` 判断「已答复的 `WAITING_HUMAN` worker 是否唤醒」整块搬成该私有方法，该方法**会发 RPC**，只能在解锁后、且只在允许 RPC 的 turn 里调用）→ 原有 `EnsureReconcileReminder` 与 `a.Reconcile(Reason:"resume")`。
+
+### 3.3 `ResumeRun` 的排队分支
+
+在既有「拒绝 `Deleted/Deleting/Succeeded`」之后、调用归约函数之前插入：
 
 ```go
 if st.Status == RunStatusPausing {
@@ -58,70 +76,68 @@ if st.Status == RunStatusPausing {
 }
 ```
 
-（加解锁与返回字段写法以该函数既有早退分支为准。）`ResumeRunResp` 现有字段名以 `types.go` 为准（`RunID`、`Status`、`ErrorCode`、`ErrorMessage`）。
+（加解锁与返回字段写法以该函数既有早退分支为准；**这个分支不得清 `PauseGraceDeadline`**——超时强杀必须在 `PAUSING` 期间继续有效。）
 
-### 3.3 自动执行排队恢复：`maybeApplyQueuedResume`
+### 3.4 自动应用排队恢复（只在 Reconcile turn 内做）
 
-不要在三处收敛点里内联恢复逻辑（它们都持有 `a.mu` 且会触发 RPC）。统一用「**方法返回后补偿**」：
+1. **`Reconcile` 循环顶部**（约 L1916 `loadStateLocked` 之后、对 `PAUSED` 的早返回 L1926/L1977 **之前**）插入：
+   ```go
+   if st.Status == RunStatusPaused && st.ResumeQueued {
+       waitingWorkers := a.applyResumeReducerLocked(&st)
+       // 保存、解锁（照抄该循环里其他「改状态后继续」的写法），然后：
+       a.wakeAnsweredWaitingWorkers(ctx, st.RunID, waitingWorkers)
+       // 继续循环：下一轮从 RUNNING 状态正常规划调度
+   }
+   ```
+2. **同一次 `Reconcile` 内 paused 分支把状态置 `PAUSED`**（约 L2589–2593）且 `st.ResumeQueued` 为真时：让本次 `Reconcile` 再循环一次（照抄该函数里「需要再跑一遍」的既有写法，如设置 `reconcileWake`），下一轮循环顶部的检查会完成恢复。
+3. **节点事件收敛点**（`OnNodeEvent` 的 `case node.StatusPaused`，约 L4443–4448）：现有 `shouldReconcile = !st.ManualPaused` 不会唤醒已暂停的 run。改为 `shouldReconcile = !st.ManualPaused || (st.Status == RunStatusPaused && st.ResumeQueued)`。异步模式下它只会 `wakeReconcileAsync`（既有约定，不要改成同步 Reconcile）。
+4. **after 链收敛点**（`after_chain.go` 约 L857–861，最后一个在途步骤结算使 run 进入 `PAUSED`）：确认其后的唤醒（约 L883–888 `wakeReconcileAsync(ctx,"after_step")` 或同步尾部 Reconcile）在 `ResumeQueued` 为真时**一定会触发**；若该唤醒有「`ManualPaused` 时不触发」的条件分支，补上 `|| st.ResumeQueued`。
+5. 另外 `ReminderCall` 在 run 已 `PAUSED` 时会注销 reconcile reminder（约 L408），这没问题：排队恢复靠上面 3、4 的唤醒，不依赖 reminder。
 
-```go
-// maybeApplyQueuedResume turns a queued resume into a real one once the run settled into PAUSED.
-// It must be called without a.mu held.
-func (a *RunActor) maybeApplyQueuedResume(ctx context.Context) {
-    a.mu.Lock()
-    st, exists, err := a.loadStateLocked(ctx)
-    if err != nil || !exists || !st.ResumeQueued || st.Status != RunStatusPaused {
-        a.mu.Unlock()
-        return
-    }
-    st.ResumeQueued = false
-    if err := a.saveStateLocked(ctx, st); err != nil {
-        a.mu.Unlock()
-        return
-    }
-    a.mu.Unlock()
-    _, _ = a.ResumeRun(ctx, &ResumeRunReq{})
-}
-```
-
-接线：执行 `Select-String -Path internal/actor/run/run_actor.go,internal/actor/run/after_chain.go -Pattern 'RunStatusPaused'`，找出三处 `PAUSING→PAUSED` 收敛点所在的**公开方法**：
-- reconcile paused 分支（约 L2559–2595）所在的 `Reconcile`；
-- 节点事件 `case node.StatusPaused`（约 L4443–4448）所在的 `OnNodeEvent`（以真实方法名为准）；
-- `after_chain.go` 约 L857–861 所在的 `OnAfterStepResult`（以真实方法名为准）。
-
-在这三个方法**函数体第一行**加：`defer a.maybeApplyQueuedResume(ctx)`。因为这些方法内部以 `a.mu.Lock()` + 显式 `Unlock()`（或 `defer Unlock`，注册在我们的 defer 之后，LIFO 先执行）收尾，`maybeApplyQueuedResume` 总在锁释放后运行；**实现者必须读这三个方法确认**这一点，若某方法用 `defer a.mu.Unlock()` 且注册**早于**我们的 defer，则把我们的 defer 提前到它之前。另外：`ReminderCall` 里收敛后也会调 `Reconcile`，无需单独加。
-
-### 3.4 `PauseRun` 清除排队恢复
+### 3.5 `PauseRun` 清除排队恢复
 
 在 `163` §3.2 第 4 步 `st.ManualPaused = true` 之后追加 `st.ResumeQueued = false`（用户重新点了暂停，取消之前排队的恢复）。
 
-### 3.5 `trap` 轮询暂停与恢复补轮询
+### 3.6 `trap` 轮询 reminder 的暂停跳过（`ReminderCall` 约 L379–418）
 
-1. 先执行 `Select-String -Path internal/actor/run/*.go -Pattern 'func isTrap.*ReminderName|isTrapTimerReminderName|trapPollReminder'` 找到判断「这是 trap 轮询 reminder」的现成函数（调研报告确认存在 `isTrapTimerReminderName`，轮询 reminder 的识别函数以代码为准；**找不到就按 `prepareTrapPollReminder`（约 L476–498）里识别轮询 reminder 名字的方式写一个 `isTrapPollReminderName`**）。
-2. `ReminderCall`（约 L379–418）：在「`PAUSED` 时注销 reminder」逻辑（约 L408）**之前**插入：
-   ```go
-   if isTrapPollReminder && (st.ManualPaused || st.Status == RunStatusPausing || st.Status == RunStatusPaused) {
-       return // suspended while the run is paused; keep the reminder registered
-   }
-   ```
-   （`st` 为该方法已加载的运行状态变量名，以实际为准；该方法已有的返回约定——例如是否需要先 `a.mu.Unlock()`——必须照抄相邻分支。）并确认约 L408 的注销逻辑对**轮询 reminder 已不再生效**（上面提前返回即可保证），对 reconcile reminder 与 timer trap reminder **保持原行为**。
-3. 恢复补轮询：在 `ResumeRun` 现有对 `rec.AfterSteps` 的循环里（约 L5452–5456，把 `RUNNING/QUEUED_SLOT` 步骤置 `PENDING` 的地方），对处于 `ARMED` 且为 `probe` / `github_pr` 轮询型的步骤把 `step.PollLastAt = time.Time{}`（具体字段名以 `rearmTrapPollReminderLocked`，`after_chain_poll.go` 约 L407–441 读取的为准）。`ResumeRun` 末尾已调 `a.Reconcile(Reason:"resume")`，其会经 `after_chain.go` 约 L1002 的 `rearmTrapPollReminderLocked` 重新登记 reminder；由于 `PollLastAt` 为零值，到期时间应 ≤ 当前时钟，即立刻轮询。
+现有结构：L408 `if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting { a.unregisterReminder(...); return }`，L412 之后才处理轮询。改为**两步，顺序固定**：
 
-### 3.6 TDD 测试清单（`internal/actor/run/pause_resume_queue_test.go`）
+```go
+// 1) 终态 / 删除态一律注销（ManualPaused 在这些状态下可能仍为 true，绝不能让它挡住注销）；
+//    PAUSED 时只注销非轮询 reminder（reconcile reminder 等），保持旧行为。
+if isTerminalRunStatus(st.Status) || st.Status == RunStatusDeleting || (st.Status == RunStatusPaused && !pollReminder) {
+    a.unregisterReminder(ctx, reminderName, pollReminder)
+    return
+}
+// 2) 轮询 reminder 在暂停期间触发：跳过，不注销（resume 后补轮询）。
+if pollReminder && (st.ManualPaused || st.Status == RunStatusPausing || st.Status == RunStatusPaused) {
+    return
+}
+```
+
+（变量名 `pollReminder`、`st`、`unregisterReminder` 以该方法实际为准；`isTrapPollReminderName`/`isTrapTimerReminderName` 等判定函数先 `Select-String` 找现成的，没有就按 `prepareTrapPollReminder`（约 L476–498）识别轮询 reminder 名字的方式写一个。timer 型 trap reminder 行为不变。）
+
+### 3.7 TDD 测试清单（`internal/actor/run/pause_resume_queue_test.go`）
 
 | 测试名 | 断言 |
 | :--- | :--- |
-| `TestResumeRun_DuringPausingIsQueued` | RUNNING worker → `PauseRun{}` → `PAUSING`；`ResumeRun` → 响应 `Queued==true`、`Status==PAUSING`；节点与 run 状态均无变化（无新派发）；`GetRun`/状态投影里 `ResumeQueued` 为真（直接读持久化状态） |
-| `TestResumeRun_QueuedResumeAppliesWhenRunSettlesPaused` | 接上例：向 run 投递该节点 `node.StatusPaused` 事件 → 事件处理返回后 run 为 `RUNNING`（不是 `PAUSED`）、`ResumeQueued==false`、该节点重置为 `PENDING` 并被重新调度（fake `NodeController.StartOrResume`/等价调用被记录） |
-| `TestResumeRun_QueuedResumeAppliesViaReconcileSettle` | 在途 worker 以 `SUCCEEDED` 结束使 reconcile paused 分支收敛 → 同样自动恢复 |
-| `TestResumeRun_QueuedResumeAppliesViaAfterChainSettle` | 最后一个 `after` action 步骤结算（`after_chain.go` 收敛点）→ 自动恢复 |
+| `TestResumeRun_DuringPausingIsQueued` | RUNNING worker → `PauseRun{}` → `PAUSING`；`ResumeRun` → `Queued==true`、`Status==PAUSING`；无新派发；持久化状态 `ResumeQueued==true`；**`PauseGraceDeadline` 未被清除**（先用 `GraceSeconds:30` 暂停） |
+| `TestResumeRun_QueuedResumeAppliesInReconcileAfterNodeHandIn` | 接上例：向 run 投递该节点 `node.StatusPaused` 事件（同步模式）→ 随后（事件处理内的 reconcile 或显式 `Reconcile`）run 为 `RUNNING`、`ResumeQueued==false`、`PauseGraceDeadline` 与 `PausedAt` 为零值、节点重置为 `PENDING` 并被重新调度；**期间从未出现 `PAUSED` 状态的对外事件**（检查 `syncOperatorAndEvents`/事件记录不含 `PAUSED`，或至少最终状态为 `RUNNING`） |
+| `TestResumeRun_QueuedResumeNotAppliedInsideNodeEventCallback`（异步模式，`RelayPublisher`/`ClientProvider` 非空的 harness） | `OnNodeEvent(PAUSED)` 返回时 fake `NodeController` **零** `StartOrResume`/`PauseNode` 调用，且 fake wake 记录到一次 `wakeReconcileAsync`；随后显式 `Reconcile` 才完成恢复并出现 `StartOrResume` |
+| `TestResumeRun_QueuedResumeAppliesViaReconcileSettle` | 在途 worker 以 `SUCCEEDED` 结束使 reconcile paused 分支收敛 → 同一次 `Reconcile` 内再循环并恢复 |
+| `TestResumeRun_QueuedResumeAppliesViaAfterChainSettle` | 最后一个 `after` action 步骤结算（`after_chain.go` 收敛点）→ 触发唤醒，恢复发生在随后的 Reconcile |
 | `TestPauseRun_ClearsQueuedResume` | `PAUSING` 中先 `ResumeRun` 排队，再 `PauseRun{}` → `ResumeQueued==false`；节点 `PAUSED` 后 run 为 `PAUSED`（不自动恢复） |
-| `TestResumeRun_WhenPausedStillResumesImmediately` | `PAUSED` 时 `ResumeRun` → `Queued==false`、`RUNNING`（回归） |
-| `TestTrapPoll_ReminderSkippedWhilePausedAndNotUnregistered` | ARMED 轮询 trap 的 reminder 在 run `PAUSING`、`PAUSED`、`ManualPaused` 三种情况下触发：不产生轮询调用，fake `ReminderScheduler` 无 `Unregister` 记录 |
+| `TestResumeRun_WhenPausedStillResumesImmediately` | `PAUSED` 时 `ResumeRun` → `Queued==false`、`RUNNING` |
+| `TestResumeRun_ClearsDeadlineAndPausedAt` | `GraceSeconds:30` 暂停 → 节点交卷 → `PAUSED` → `ResumeRun` → `PauseGraceDeadline`/`PausedAt` 为零；再 `PauseRun{}`（无 grace）后推进 `Clock` 一小时再 `Reconcile` → **没有** `Force==true` 的 `PauseNode`（回归：过期截止时间不得误杀下一轮暂停） |
+| `TestResumeRun_DoesNotRestartInFlightAfterAction` | 有 `RUNNING` 且 `DispatchInFlight==true` 的 after action 步骤，`PauseRun{Immediate:true}` 后 `ResumeRun` → 该步骤仍为 `RUNNING`，fake after 派发器**没有**第二次派发；该步骤的回调到达后正常结算 |
+| `TestResumeRun_QueuedSlotAfterStepIsResetToPending` | `QUEUED_SLOT` 的 after 步骤在 Resume 后为 `PENDING`（回归） |
+| `TestTrapPoll_ReminderSkippedWhilePausedAndNotUnregistered` | `ARMED` 轮询 trap 的 reminder 在 run `PAUSING`、`PAUSED`、`ManualPaused` 三种情况下触发：不产生轮询调用，fake `ReminderScheduler` 无 `Unregister` 记录 |
+| `TestTrapPoll_ReminderUnregisteredWhenRunTerminalOrDeleting` | run 为 `SUCCEEDED`/`FAILED`/`DELETING` 且 `ManualPaused==true` 时轮询 reminder 触发 → 被注销（回归：暂停跳过不得挡住注销） |
 | `TestTrapPoll_ReconcileReminderStillUnregisteredWhenPaused` | `PAUSED` 时 reconcile reminder 仍被注销（旧行为不变） |
-| `TestTrapPoll_ResumePollsImmediately` | 暂停期间推进 `Clock`；`ResumeRun` 后轮询 reminder 的到期时间 ≤ 当前时钟（用 fake `ReminderScheduler` 记录的 `due`） |
+| `TestTrapPoll_ResumePollsImmediately` | `Clock` 冻结时：暂停前已登记过 reminder（`TrapPollReminders[canon]` 非空），`ResumeRun` 后该标记被删除并重新登记，登记的到期时间 ≤ 当前时钟 |
+| `TestTrapPoll_PausedDurationNotCountedTowardsTimeout` | trap `timeout=10m`，`ArmedAt=t0`；`t0+5m` 暂停、`t0+30m` Resume → Resume 后第一次 `Reconcile` 不判 `FAILED(timeout)`；`ArmedAt` 被顺延 25 分钟 |
 
-### 3.7 验证与提交
+### 3.8 验证与提交
 
 ```powershell
 gofmt -w internal/actor/run

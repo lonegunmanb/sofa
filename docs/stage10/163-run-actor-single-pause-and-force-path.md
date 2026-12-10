@@ -10,7 +10,7 @@
 - **唯一目标**：
   1. `run.PauseRunReq` 删除 `Mode`，新增 `GraceSeconds *int` 与 `Immediate bool`（对外名称：**Pause** / **Pause Immediate**，见设计 D13）；
   2. `RunActor.PauseRun` 改为单一语义：协作式暂停；`Immediate == true` 时走**强制路径**（旧 `immediate` 的完整行为）；
-  3. `persistedRunState` 新增 `PauseGraceDeadline time.Time`（本分片只写入、不在 reconcile 里读取，读取在 `165`）；
+  3. `persistedRunState` 新增 `PauseGraceDeadline time.Time` 与 `PausedAt time.Time`（本分片只写入：`PauseGraceDeadline` 的读取在 `165`，`PausedAt` 的读取在 `164`）；
   4. 迁移所有引用 `PauseRunReq.Mode` 的 `internal/actor/run` 生产代码与测试。
 - **严禁触碰的禁区**：
   - 严禁实现 `ResumeQueued`（`164`）、reconcile 内的重发与到期强制（`165`）；
@@ -53,6 +53,7 @@ type PauseRunReq struct {
 
 ```go
 PauseGraceDeadline time.Time `json:"pause_grace_deadline,omitempty"`
+PausedAt           time.Time `json:"paused_at,omitempty"`
 ```
 
 ### 3.2 `PauseRun` 新流程（逐步，保持与旧代码相同的加锁/解锁节奏）
@@ -66,11 +67,12 @@ PauseGraceDeadline time.Time `json:"pause_grace_deadline,omitempty"`
 3. 加锁、`loadStateLocked`、`!exists` / `Deleting` / 终态的拒绝逻辑**原样保留**。
 4. `st.ManualPaused = true`。
 5. `force := req.Immediate`。
-6. 设置截止时间：
-   - `req.GraceSeconds == nil`：保持 `st.PauseGraceDeadline` 不变（首次暂停即零值，表示无超时；已有截止时间则不被无参数的重复暂停清除）；
+6. 截止时间与「暂停会话」（设计 D14）。在加载状态后立即记录 `prev := st.Status`，然后：
+   - `force`：`st.PauseGraceDeadline = time.Time{}`；
    - `*req.GraceSeconds > 0`：`st.PauseGraceDeadline = a.opts.Clock().Add(time.Duration(*req.GraceSeconds) * time.Second)`（重复调用以**最新一次**为准）；
-   - `force`：`st.PauseGraceDeadline = time.Time{}`。
-7. 收集 `toPause`：与旧代码相同——`rec.Kind == "worker" && isNodeSlotActive(rec.Status)` 的规范地址，排序。
+   - `req.GraceSeconds == nil`：`if prev != RunStatusPausing { st.PauseGraceDeadline = time.Time{} }`——新一轮暂停必须清掉任何残留截止时间；已处于 `PAUSING` 的重入调用保持原截止时间不变。
+   - `if prev != RunStatusPausing && prev != RunStatusPaused { st.PausedAt = a.opts.Clock() }`（新一轮暂停会话的开始时间，`164` 用它把暂停时长从 trap `timeout` 中扣除）。
+7. 收集 `toPause`：与旧代码相同——`rec.Kind == "worker" && isNodeSlotActive(rec.Status)` 的规范地址，排序；**并追加 `&& !hasIncompleteAfterChain(rec)`**（与 `hasInFlightExecution` 约 L7354 对齐）。自身已 `SUCCEEDED`、仅因 after 链未完而在 run 记录里投影为 `RUNNING` 的宿主节点不需要暂停，对它发 `PauseNode` 只会给已结束节点写一次无意义的 `ManualPaused`。
 8. **merge 节点只在 `force` 时收集** `toCancel`（旧代码 `mode == "immediate"` 条件改成 `force`；`Reason` 改为 `"pause:force"`）。
 9. 状态决定：
    ```go
@@ -83,7 +85,9 @@ PauseGraceDeadline time.Time `json:"pause_grace_deadline,omitempty"`
 10. 保存、解锁。
 11. 对 `toPause` 逐个调用 `a.opts.NodeController.PauseNode(ctx, st.RunID, canon, &node.PauseNodeReq{Force: force, Reason: req.Reason})`，成功后 `a.updateNodeEpochFromRPC(ctx, canon, resp.Epoch, resp.Status)`（与旧代码一致，错误忽略）。
 12. `force` 时对 `toCancel` 执行旧代码的 `CancelByRun` + 清理非 `MERGED` 的 `EnqueuedSources` / `MergeCandidates` 逻辑（**整体平移**成私有函数 `forcePauseMerges(ctx, toCancel)` 供 `165` 复用，函数内不得改变旧行为）。
-13. 重新加锁读取最新状态；`force` 时再次把 `Status` 置 `RunStatusPaused` 并保存（旧代码 `immediate` 末尾行为）；非强制则**不**改状态（交由节点事件 / reconcile 收敛）。
+13. 重新加锁读取最新状态 `cur`：
+    - `force`：把 `cur.Status` 置 `RunStatusPaused`、`cur.PauseGraceDeadline = time.Time{}` 并保存（旧代码 `immediate` 末尾行为）；
+    - 非强制：`if cur.Status == RunStatusPausing && !hasInFlightExecution(&cur) { cur.Status = RunStatusPaused; cur.PauseGraceDeadline = time.Time{}; save }`。原因：`NodeActor.PauseNode` 对 `QUEUED_SLOT`/`PENDING` 同步转 `PAUSED` 但**不发事件**，`updateNodeEpochFromRPC` 只改节点记录不改 run 状态；不在此处收敛，run 要等下一个 5 秒 reconcile tick 才会 `PAUSED`。
 14. `a.syncOperatorAndEvents(ctx, st)`；返回 `&PauseRunResp{Paused: st.Status == RunStatusPaused || st.Status == RunStatusPausing, RunID: st.RunID, Status: st.Status}`。
 
 > **幂等要求**：run 已是 `PAUSING` / `PAUSED` 时再次调用不得报错；仍会执行第 4–14 步（这使得「再次 Pause 并带 `grace_seconds`」可更新截止时间，「再次 Pause Immediate」可把协作式暂停升级为强制）。`PAUSED` 状态再调用时 `toPause` 为空，等价空操作。
@@ -123,10 +127,15 @@ PauseGraceDeadline time.Time `json:"pause_grace_deadline,omitempty"`
 
 ### 3.7 其他包的最小编译适配（只让编译通过，语义留给 `166`）
 
-执行 `Select-String -Path internal,cmd -Recurse -Include *.go -Pattern 'PauseRunReq\{'` 找全部构造点（调研发现：`internal/server/mcp_write_port.go` 约 L185–210、`internal/server/handlers.go` 约 L990–1016 与 `daprBackend.PauseRun`、`internal/uidemo/backend.go`、及各自测试）。对每处：
+先执行 `Select-String -Path internal,cmd -Recurse -Include *.go -Pattern 'PauseRunReq|\.Mode\b'` 找全部构造点**与字段读写点**（字段读写比字面量更容易漏）。调研确认的清单：
 
-- 构造 `run.PauseRunReq{Mode: mode}` → `run.PauseRunReq{Immediate: mode == "immediate"}`（这是**过渡适配**，`166` 会删掉整个 `mode`）；
-- 测试里依赖 `Mode` 的断言保持字符串比较不变（它们比较的是 REST/MCP 层收到的 `mode` 文本，那一层本分片不动）。
+- `internal/server/handlers.go` `handlePauseRun`（约 L989–1020）：它目前 `var req run.PauseRunReq` 后读写 `req.Mode`（L1000–1010）。`run.PauseRunReq.Mode` 删除后必须改成：声明局部结构 `var body struct{ Mode string `json:"mode"`; Reason string `json:"reason"` }` 解码请求体与 `?mode=` 查询参数，保持原有 mode 默认值与校验文案不变，最后构造 `run.PauseRunReq{Reason: body.Reason, Immediate: mode == "immediate"}`（**过渡适配**，`166` 会重写整个处理器）；
+- `internal/server/mcp_write_port.go` 约 L198：`&run.PauseRunReq{Mode: mode}` → `&run.PauseRunReq{Immediate: mode == "immediate"}`；
+- `internal/server/server_test.go` `memBackend.PauseRun`（约 L215–237，L223–224 读 `req.Mode`、L228 `if mode == "immediate"`）：改为 `mode := "planned"; if req != nil && req.Immediate { mode = "immediate" }`，其余记录格式 `runID+":"+mode` 不变，使 L1112–1127 的既有断言（`run-sens:immediate`、`run-sens:planned`）继续成立；
+- `internal/uidemo/backend.go`（约 L205，`_ *run.PauseRunReq`，不读字段）、`internal/server/state_cache*.go`（只透传）无需改；
+- `internal/actor/run/run_actor.go` 约 L5305–5312 的 `req.Mode` 读取由 §3.2 重写覆盖。
+
+测试里依赖 `Mode` 的断言保持字符串比较不变（它们比较的是 REST/MCP 层收到的 `mode` 文本，那一层本分片不动）。
 
 ### 3.8 TDD 测试清单（`internal/actor/run/pause_single_test.go`；harness 复用 `run_test.go` / `real_node_wakeup_test.go` 的 `newHarness`/`runClient`/fake `NodeController`、`MergeController`）
 
@@ -140,6 +149,10 @@ PauseGraceDeadline time.Time `json:"pause_grace_deadline,omitempty"`
 | `TestPauseRun_NonForceDoesNotCancelMergeTickets` | 有 `Enqueued` 候选的 merge 节点 + `PauseRun{}` → `CancelByRun` 零调用，run 为 `PAUSING` |
 | `TestPauseRun_PositiveGraceStoresDeadline` | `GraceSeconds=30` + 注入 `Clock` → `PauseGraceDeadline == now+30s`；再次 `PauseRun{}`（无参数）不清除；再次 `GraceSeconds=60` 覆盖为 `now'+60s` |
 | `TestPauseRun_InvalidGraceAndImmediateRejected` | `GraceSeconds=-1` 与 `GraceSeconds=0` → `ErrCodeInvalidInput`，文案 `invalid grace_seconds %d (must be > 0)`；`Immediate:true` 且 `GraceSeconds=30` → `ErrCodeInvalidInput`，文案 `immediate and grace_seconds are mutually exclusive`；状态均不变 |
+| `TestPauseRun_FreshPauseClearsStaleDeadline` | 构造 `PauseGraceDeadline` 为过去时间且 run 为 `RUNNING`（模拟上一轮暂停残留）→ `PauseRun{}`（无 grace）后 `PauseGraceDeadline` 为零值 |
+| `TestPauseRun_ReenteringPausingKeepsDeadline` | `PauseRun{GraceSeconds: 30}` 后（run 为 `PAUSING`）再 `PauseRun{}` → 截止时间不变 |
+| `TestPauseRun_SkipsHostsWithIncompleteAfterChain` | 自身已 `SUCCEEDED` 但 after 链未完、在 run 记录里仍为 `RUNNING` 的 worker 宿主 → `NodeController.PauseNode` 零调用 |
+| `TestPauseRun_NonForceSettlesWhenOnlyQueuedNodesRemain` | 仅有 `QUEUED_SLOT` worker 的 run，`PauseRun{}` 返回体与持久化状态均为 `PAUSED`（不依赖后续 reconcile tick） |
 | `TestPauseRun_IsIdempotent` | 连续两次 `PauseRun{}`：状态相同、无错误 |
 | `TestPauseRun_NodeHandInSettlesRunPaused` | `PauseRun{}` 后向 run 投递该节点的 `node.StatusPaused` 事件 → `PAUSED`（验证既有收敛点仍工作） |
 | `TestPauseRun_RejectsDeletingAndTerminal` | 保留旧拒绝行为（`ErrCodeConflict`） |

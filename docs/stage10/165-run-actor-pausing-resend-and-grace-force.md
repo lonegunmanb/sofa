@@ -9,7 +9,7 @@
 
 - **唯一目标**：在 `RunActor` reconcile 的 paused 分支（约 `run_actor.go` L2559–2595）内，仅当 `st.Status == RunStatusPausing` 时：
   1. 若 `PauseGraceDeadline` 非零且已到期（`!now.Before(deadline)`）：**强制终止**——对仍在途的 worker 节点调用 `PauseNode{Force:true, Reason:"pause_grace_expired"}`，对 merge 节点执行 `forcePauseMerges`（`CancelByRun` `Reason:"pause:grace_expired"`），随后把 run 置 `PAUSED` 并清空 `PauseGraceDeadline`；
-  2. 否则：对每个 `Kind=="worker"` 且记录状态为 `RUNNING` 的节点**重发**协作式暂停请求（`PauseNode{Reason:"pause_resend"}`，非强制，幂等），以覆盖 daemon 重启、网络丢包。
+  2. 否则：对每个 `Kind=="worker"` 且 `isNodeSlotActive(rec.Status) && !hasIncompleteAfterChain(rec)`（即 `QUEUED_SLOT` 或 `RUNNING`，且自身不是「已成功、仅 after 链未完」的宿主）的节点**重发**暂停请求（`PauseNode{Reason:"pause_resend"}`，非强制，幂等），以覆盖 daemon 重启、网络丢包、首次 RPC 失败（`PauseRun` 忽略 RPC 错误）。
 - **严禁触碰的禁区**：
   - 严禁在 `NodeActor` 新增 reminder 或在 `RunActor` 新增独立定时器；仅复用既有 reconcile reminder（`DefaultReconcileInterval = 5s`，超时精度即一个周期，已写入设计 D9）；
   - 严禁在持有 `a.mu` 时发起 `NodeController` / `MergeController` RPC；
@@ -39,7 +39,7 @@
 // pausingTickActions are the RPCs one PAUSING reconcile tick wants to perform after a.mu is released.
 type pausingTickActions struct {
     force       bool                // grace expired: force-terminate stragglers
-    resendNodes []string            // canonical addresses of RUNNING workers to re-ask (non-force)
+    resendNodes []string            // canonical addresses of in-flight workers (QUEUED_SLOT or RUNNING, no incomplete after chain) to re-ask (non-force)
     forceNodes  []string            // canonical addresses of in-flight workers to force
     forceMerges []cancelMergeAction // merge nodes whose tickets must be cancelled
 }
@@ -52,16 +52,19 @@ if st.Status != RunStatusPausing            -> 返回零值
 now := a.opts.Clock()
 if !st.PauseGraceDeadline.IsZero() && !now.Before(st.PauseGraceDeadline):
     force = true
-    forceNodes = 排序后的所有 (Kind=="worker" && isNodeSlotActive(rec.Status)) 规范地址
+    forceNodes = 排序后的所有 (Kind=="worker" && isNodeSlotActive(rec.Status) && !hasIncompleteAfterChain(rec)) 规范地址
     forceMerges = 与 163 PauseRun 强制路径完全相同的 merge 收集逻辑（RepoURL/TargetBranch 非空；
                   req.Reason = "pause:grace_expired"）
     st.PauseGraceDeadline = time.Time{}      // 只强制一次
     st.Status = RunStatusPaused              // 强制路径下立即收敛；与 163 的 force 行为一致
 else:
-    resendNodes = 排序后的所有 (Kind=="worker" && rec.Status == node.StatusRunning) 规范地址
+    resendNodes = 排序后的所有 (Kind=="worker" && isNodeSlotActive(rec.Status) && !hasIncompleteAfterChain(rec)) 规范地址   # 含 QUEUED_SLOT：首次 PauseNode RPC 失败的排队节点必须能被补发
 ```
 
-`Status = RunStatusPaused` 必须与本次 reconcile 其余的保存流程一致（该分支后面会 `saveStateLocked`；以现有流程为准，保证落盘）。
+**落盘与位置（必须）**：
+- 计算必须放在 paused 分支里 `allDAGNodesSucceeded`（→`SUCCEEDED`）判断与 `if !hasInFlightExecution(st) && st.Status != RunStatusPaused { st.Status = RunStatusPaused }` **之后**，且仅当 `st.Status` 仍为 `RunStatusPausing` 时才执行；
+- 强制路径把 `st.Status` 置 `RunStatusPaused`、清 `PauseGraceDeadline` 时必须同步 `res.mutated = true; res.statusChanged = true`（照抄约 L2590–2592 既有写法）：`Reconcile`（约 L1993–2002）只在 `planResult.mutated || planResult.statusChanged || ...` 为真时才 `saveStateLocked`，漏置会让改动随本地快照丢失；
+- `pausingTickActions` 存进 `reconcilePlanResult` 的新字段（如 `res.pausingTick`），在保存、解锁之后执行（紧邻 `releaseAfterSlotLeases`，约 L2007），**不得**在规划函数里（持 `a.mu`）发 RPC。
 
 ### 3.4 `executePausingTickActions`（解锁后调用）
 
@@ -77,18 +80,22 @@ for _, canon := range a.resendNodes {
 }
 ```
 
-（变量名按实现调整；`runID` 取自状态。）执行完强制路径后需 `a.syncOperatorAndEvents(ctx, st)`（与 `PauseRun` 末尾一致），确保 UI/事件看到 `PAUSED`。
+（变量名按实现调整；`runID` 取自状态。）执行完强制路径后**必须重新持锁 `loadStateLocked` 取最新状态 `cur` 再 `a.syncOperatorAndEvents(ctx, cur)`**：`Reconcile`（约 L2018）已用规划后的内存快照 `st`（`Status=PAUSED`，但节点记录仍是强杀前的 `RUNNING`）发布过一次；`updateNodeEpochFromRPC` 只改存储、不改那份本地快照，所以不重新加载就会让前端投影与持久化状态不一致。
 
 ### 3.5 与 `164` 的衔接
 
-强制路径把 run 置为 `PAUSED` 后，若 `ResumeQueued` 为真，则 `164` 的 `defer a.maybeApplyQueuedResume(ctx)`（挂在 `Reconcile` 上）自动恢复；本分片**不需要**额外代码，但必须用测试固定（§3.6 最后一条）。
+强制路径把 run 置为 `PAUSED` 后，若 `ResumeQueued` 为真，则由 `164` §3.4 第 2 点（paused 分支置 `PAUSED` 且 `ResumeQueued` 时让本次 `Reconcile` 再循环一次，循环顶部的归约完成恢复）自动恢复；本分片**不新增**恢复代码，但必须用 `TestPausingTick_ForcedPauseAppliesQueuedResume` 固定该衔接（**不得**在本分片里调用 `ResumeRun`，也不得使用 `defer`）。
 
 ### 3.6 TDD 测试清单（`internal/actor/run/pause_grace_test.go`；用可注入的 `Clock` 与 fake `NodeController`/`MergeController`，harness 同 `163`）
 
 | 测试名 | 断言 |
 | :--- | :--- |
 | `TestPausingTick_ResendsToRunningWorkersEveryReconcile` | RUNNING worker → `PauseRun{}`；连续 3 次 `Reconcile` → fake `PauseNode` 累计 `1(初次) + 3` 次且全部 `Force==false`、末 3 次 `Reason=="pause_resend"`；run 仍 `PAUSING` |
-| `TestPausingTick_DoesNotResendToNonRunningNodes` | `QUEUED_SLOT`/`PAUSED`/`WAITING_HUMAN` 节点不被重发 |
+| `TestPausingTick_DoesNotResendToSettledNodes` | `PAUSED` / `WAITING_HUMAN` / `SUCCEEDED` 节点不被重发；**`QUEUED_SLOT` 与 `RUNNING` 会被重发** |
+| `TestPausingTick_ResendsToQueuedSlotNodeAfterFailedFirstRpc` | `PauseRun{}` 时 fake `NodeController.PauseNode` 对 `QUEUED_SLOT` 节点返回错误（被忽略）→ run 为 `PAUSING`；下一次 `Reconcile` 重发成功（节点转 `PAUSED`）→ 再下一次 `Reconcile` run 收敛为 `PAUSED`（回归：不得永久卡在 `PAUSING`） |
+| `TestPausingTick_SkipsHostsWithIncompleteAfterChain` | 自身 `SUCCEEDED`、after 链未完（run 记录仍为 `RUNNING`）的宿主节点：不重发，强制到期时也不对其发 `Force` |
+| `TestPausingTick_ForcePublishesReloadedState` | 强制到期的 `Reconcile` 结束后，最后一次 `syncOperatorAndEvents` 收到的状态里节点记录已反映 `PAUSED`/新 epoch（用 fake operator/事件记录断言，而不是规划前的旧快照） |
+| `TestPausingTick_StaleDeadlineDoesNotForceNextPause` | 见 `164` 同名回归测试，这里再从 `Reconcile` 侧断言一次：上一轮暂停的过期截止时间不会让新一轮无 grace 的 `PauseRun{}` 被强杀 |
 | `TestPausingTick_NoDeadlineNeverForces` | `PauseRun{}`（无 grace）后把 `Clock` 推进 24 小时再 `Reconcile` → 从未出现 `Force==true`，run 仍 `PAUSING` |
 | `TestPausingTick_GraceNotExpiredDoesNotForce` | `GraceSeconds=30`，推进 29 秒 → 仅重发，无 `Force` |
 | `TestPausingTick_GraceExpiredForcesWorkersAndCancelsMerges` | `GraceSeconds=30`，推进 30 秒后 `Reconcile` → RUNNING worker 收到 `Force==true`、`Reason=="pause_grace_expired"`；有 `Enqueued` 候选的 merge 节点触发 `CancelByRun`（`Reason=="pause:grace_expired"`）；非 `MERGED` 的 `EnqueuedSources`/`MergeCandidates` 被清理；run 为 `PAUSED`；`PauseGraceDeadline` 已清零 |

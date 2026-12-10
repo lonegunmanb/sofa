@@ -46,7 +46,7 @@
 `POST /api/v1/runs/{run_id}/pause`
 
 - 请求体（可选，`Content-Length == 0` 视为 `{}`）：`{"reason": "<string>", "grace_seconds": <int>, "immediate": <bool>}`，三字段均可选。
-- 也接受查询参数 `?grace_seconds=<int>` 与 `?immediate=<bool>`；同时给出时**查询参数优先**。
+- 也接受查询参数 `?grace_seconds=<int>` 与 `?immediate=<bool>`；**先合并再校验**：同名参数 query 覆盖 body；合并后的 `immediate == true` 且 `grace_seconds` 存在 → 400 互斥错误；`immediate=false` 与 `grace_seconds` 同时给出**不冲突**。
 - 校验与错误（HTTP 400，`writeJSONError`，文案逐字）：
   | 条件 | 文案 |
   | :--- | :--- |
@@ -67,15 +67,15 @@
       RunID        string `json:"run_id"`
       GraceSeconds *int   `json:"grace_seconds,omitempty" jsonschema:"optional: force-terminate sessions that have not handed in their work after this many seconds (must be > 0); omit for no timeout"`
       Immediate    bool   `json:"immediate,omitempty" jsonschema:"force-terminate right away without waiting for sessions to hand in; mutually exclusive with grace_seconds"`
-      NoWait       bool   `json:"no_wait,omitempty"`
+      // （此处没有 NoWait）
   }
   ```
-  （`NoWait` 的 `jsonschema` 标签以 `runLifecycleIn.NoWait` 现有写法为准）
+  （注意：`NoWait` **不属于** `pauseRunIn`——它在 `tools_write.go` 里只被 `sofa_delete_run` 使用。`runLifecycleIn` 删掉 `Mode` 后继续供 resume/delete 使用，它们的 schema 也会随之不再暴露 `mode`。）
 - 工具描述逐字：`Pause a run. Running sessions are asked to hand in their work (sofa_pause) before the run settles into PAUSED. Optional grace_seconds (positive) forces termination after the timeout; immediate=true terminates right away without waiting. The two options are mutually exclusive.`
 - `pauseRunTool`：`GraceSeconds != nil && *GraceSeconds <= 0` → `invalidParams("invalid grace_seconds %d (must be > 0)", *GraceSeconds)`；`Immediate && GraceSeconds != nil` → `invalidParams("immediate and grace_seconds are mutually exclusive")`；否则 `h.svc.MCPPauseRun(ctx, RunLifecycleQuery{RunID, GraceSeconds, Immediate, Caller})`。**删除**对 `mode` 的所有解析。
-- 传入未知字段 `mode`：MCP SDK 对未知字段的行为以现有框架为准；**必须有测试**证明传 `mode` 得到错误（若框架默认忽略未知字段，则给 `pauseRunIn` 加一个 `Mode *string \`json:"mode,omitempty"\`` 仅用于检测，检测到即返回 `invalidParams("pause mode is no longer supported; use grace_seconds")`，且该字段不出现在 schema 文档里：使用 `jsonschema:"-"` 标签）。
+- 旧客户端传入 `mode`：`github.com/google/jsonschema-go`（v0.4.3）对 struct 推断出的输入 schema 带 `additionalProperties:false`，MCP SDK（`modelcontextprotocol/go-sdk` v1.8.0）会在调用前校验入参，未知属性 `mode` 自然被拒绝并返回校验错误。**不需要**自己检测 `mode`。注意：该库把 `jsonschema` tag 的全文当作 `description`，**没有** `jsonschema:"-"` 这种隐藏语法（写了会让字段以描述 `-` 暴露在 schema 里）；要隐藏字段只能用 `json:"-"`。因此**不要**给 `pauseRunIn` 加任何用于检测 `mode` 的字段。
 - `server/mcp_write_port.go` 的 `MCPPauseRun`：去掉 mode 校验与默认值，直接 `Backend.PauseRun(ctx, runID, &run.PauseRunReq{GraceSeconds: q.GraceSeconds, Immediate: q.Immediate})`（`Reason` 留空）。`MCPResumeRun` 把 `resp.Queued` 带进 `RunLifecycleResult.Queued`。
-- 删除 `163` 里为编译而做的过渡适配（把 `mode=="immediate"` 转成 `intPtr(0)` 的那段）。
+- 删除 `163` §3.7 为编译而做的过渡适配（`mcp_write_port.go` 里的 `Immediate: mode == "immediate"` 以及 `handlers.go` 里解码 `mode` 的局部结构），按本节重写。
 
 ### 3.3 CLI
 
@@ -108,7 +108,7 @@
 | `server_test.go` 约 L1112–1127 | 原用 `?mode=immediate` 与 `{"mode":"planned"}`，改为 `?immediate=true` 与 `{"reason":"maintenance"}`，期望 `pauseCalls == []string{"run-sens:immediate","run-sens:none"}` |
 | `internal/server/mcp_write_tools_test.go` 约 L415–437 | `sofa_pause_run` 入参去掉 `mode`；断言 `backend.pauseCalls` 长度仍为 1 |
 | `internal/server/state_cache_test.go` 约 L107–112、L309 | `&run.PauseRunReq{}` 保持，无需改动；若有 `Mode` 引用则删除 |
-| `internal/mcpserver/mcpserver_write_test.go` 约 L117、L445、L647 | L445 `"mode":"immediate"` → `"immediate":true`；L647 「未知 pause mode 不得回退 planned」改为「传 `mode` 返回错误 `pause mode is no longer supported; use grace_seconds or immediate`」 |
+| `internal/mcpserver/mcpserver_write_test.go` 约 L117、L445、L647 | L445 `"mode":"immediate"` → `"immediate":true`；L647 「未知 pause mode 不得回退 planned」改为「传 `mode` 必须返回错误（不断言文案）」 |
 | `internal/cli/cli_apply_test.go` 约 L254–369、L486–527、L610–611 | `TestApplyForegroundCancelSendsImmediatePauseAndReturns130` 改名 `TestApplyForegroundCancelSendsPauseAndReturns130`：不再断言 `pauseMode == "immediate"`，改为断言收到 `/pause` 请求、**没有** `mode` 查询参数、请求体不含 `immediate`、退出码 130；L610 `cli.Run(... "pause","--mode","immediate" ...)` 改为 `"pause","--immediate"`，并断言请求体 `immediate == true` |
 | `internal/uidemo/demo_test.go` 约 L362 | `POST /pause` 空体保持有效 |
 
@@ -140,7 +140,7 @@
 | `TestPauseCommand_ModeFlagRemoved` | `--mode planned` → cobra 报 `unknown flag: --mode` |
 | `TestResumeCommand_PrintsQueuedNotice` | 服务器返回 `queued:true` → 输出含 `Resume queued:` |
 
-**`mcpserver`**：`TestPauseRunTool_GraceAndImmediatePassedThrough`（缺省、`grace_seconds=30`、`immediate=true` 三种）、`TestPauseRunTool_InvalidGraceRejected`（`0`、`-1`）、`TestPauseRunTool_ImmediateAndGraceMutuallyExclusive`、`TestPauseRunTool_ModeRejected`。
+**`mcpserver`**：`TestPauseRunTool_GraceAndImmediatePassedThrough`（缺省、`grace_seconds=30`、`immediate=true` 三种）、`TestPauseRunTool_InvalidGraceRejected`（`0`、`-1`）、`TestPauseRunTool_ImmediateAndGraceMutuallyExclusive`、`TestPauseRunTool_LegacyModeRejected`（传 `mode` 必须返回错误；错误来自 SDK 对类型化入参的 schema 校验，**不断言具体文案**）。
 
 ### 3.8 验证与提交
 
@@ -149,7 +149,7 @@ gofmt -w internal
 go vet ./...
 go test ./internal/server/... ./internal/mcpserver/... ./internal/cli/... ./internal/uidemo/... -count=1
 go test ./... -count=1
-Select-String -Path internal,docs\architecture-contract.md,README.md,readme-en.md -Recurse -Pattern 'pause.*mode|--mode|"immediate"' -Include *.go,*.md | Where-Object { $_.Path -notmatch 'stage[0-9]+|specs' }
+Select-String -Path internal,web\src,docs\architecture-contract.md,README.md,readme-en.md -Recurse -CaseSensitive -Pattern 'Pause \((Planned|Immediate)\)|pauseModePlanned|pauseModeImmediate|\?mode=|pause\s+--mode|PauseRunReq\{[^}]*Mode:|"mode":\s*"(planned|immediate)"' -Include *.go,*.md,*.ts,*.vue | Where-Object { $_.Path -notmatch 'stage[0-9]+|specs' }
 git diff --name-only HEAD | Select-String -Pattern 'contracts/actors|internal/actor/gen/(merge|registry)|verification/tla|wontonsched'
 ```
 
