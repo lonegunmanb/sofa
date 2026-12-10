@@ -108,7 +108,7 @@ func newRunsCommand(opts Options) *cobra.Command {
 	waitCmd.Flags().BoolVar(&waitIgnoreWaitingHuman, "ignore-waiting-human", false,
 		"keep waiting past WAITING_HUMAN until a terminal state")
 
-	runsCmd.AddCommand(listCmd, getCmd, waitCmd)
+	runsCmd.AddCommand(listCmd, getCmd, waitCmd, newRunsAskCommand(opts))
 	return runsCmd
 }
 

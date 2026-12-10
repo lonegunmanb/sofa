@@ -55,8 +55,12 @@ func envOrDefault(lookup func(string) (string, bool), key, fallback string) stri
 
 // APIError represents a structured HTTP error response from the sofa server.
 type APIError struct {
-	StatusCode  int
-	Message     string
+	StatusCode int
+	Message    string
+	// Code is the machine-readable rejection code (for example `SIDECAR_BUSY` or
+	// `UNSUPPORTED_CAPABILITY`) so the CLI can map a rejection to a frozen exit code without parsing
+	// the human-readable message.
+	Code        string
 	MissingKeys []string
 	// Diagnostics carries the positional HCL validation detail of a 422 diverge rejection so the CLI
 	// can render `line:column` instead of an opaque error string.
@@ -68,7 +72,13 @@ func (e *APIError) Error() string {
 		return fmt.Sprintf("server error (%d): %s (missing_keys: %s)", e.StatusCode, e.Message, strings.Join(e.MissingKeys, ", "))
 	}
 	if e.Message != "" {
+		if e.Code != "" {
+			return fmt.Sprintf("server error (%d): %s [%s]", e.StatusCode, e.Message, e.Code)
+		}
 		return fmt.Sprintf("server error (%d): %s", e.StatusCode, e.Message)
+	}
+	if e.Code != "" {
+		return fmt.Sprintf("server error (%d): %s", e.StatusCode, e.Code)
 	}
 	return fmt.Sprintf("server error (%d)", e.StatusCode)
 }
@@ -346,11 +356,13 @@ func decodeHTTPError(resp *http.Response) error {
 	apiErr := &APIError{StatusCode: resp.StatusCode}
 	var parsed struct {
 		Error       string              `json:"error"`
+		Code        string              `json:"code"`
 		MissingKeys []string            `json:"missing_keys"`
 		Diagnostics []run.HclDiagnostic `json:"diagnostics"`
 	}
-	if json.Unmarshal(raw, &parsed) == nil && (parsed.Error != "" || len(parsed.MissingKeys) > 0 || len(parsed.Diagnostics) > 0) {
+	if json.Unmarshal(raw, &parsed) == nil && (parsed.Error != "" || parsed.Code != "" || len(parsed.MissingKeys) > 0 || len(parsed.Diagnostics) > 0) {
 		apiErr.Message = parsed.Error
+		apiErr.Code = parsed.Code
 		apiErr.MissingKeys = parsed.MissingKeys
 		apiErr.Diagnostics = parsed.Diagnostics
 		return apiErr
