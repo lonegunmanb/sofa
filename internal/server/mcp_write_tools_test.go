@@ -416,8 +416,8 @@ func TestMCPWriteTools_FullLifecycleDivergeAndAllFourDecisionKinds(t *testing.T)
 		seedLifecycleNodes(backend, mintedRunID)
 
 		paused := callWriteTool(t, cs, "sofa_pause_run", map[string]any{
-			"run_id": mintedRunID,
-			"mode":   "immediate",
+			"run_id":    mintedRunID,
+			"immediate": true,
 		})
 		assert.Equal(t, string(run.RunStatusPaused), paused["status"])
 

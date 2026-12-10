@@ -172,28 +172,38 @@ func newLogsCommand(opts Options) *cobra.Command {
 
 func newPauseCommand(opts Options) *cobra.Command {
 	var (
-		cf   clientFlags
-		mode string
+		cf        clientFlags
+		grace     time.Duration
+		immediate bool
 	)
 	cmd := &cobra.Command{
 		Use:   "pause <run_id>",
-		Short: "Pause an active run (planned or immediate)",
+		Short: "Pause an active run (sessions hand in their work, then the run settles into PAUSED)",
 		Args:  usageArgs(cobra.ExactArgs(1)),
 		RunE: func(command *cobra.Command, args []string) error {
-			m := strings.ToLower(strings.TrimSpace(mode))
-			if m != "planned" && m != "immediate" {
-				return &usageError{err: fmt.Errorf("invalid --mode %q (expected planned or immediate)", mode)}
+			graceSet := command.Flags().Changed("grace")
+			if immediate && graceSet {
+				return &usageError{err: fmt.Errorf("--immediate and --grace are mutually exclusive")}
+			}
+			if graceSet && (grace <= 0 || int64(grace.Seconds()) <= 0) {
+				return &usageError{err: fmt.Errorf("invalid --grace %s (must be > 0)", grace)}
 			}
 			client, err := newAPIClient(cf, opts)
 			if err != nil {
 				return err
 			}
+			body := map[string]any{}
+			if graceSet {
+				body["grace_seconds"] = int(grace.Seconds())
+			} else if immediate {
+				body["immediate"] = true
+			}
 			var resp run.PauseRunResp
 			if err := client.doJSON(
 				command.Context(),
 				http.MethodPost,
-				fmt.Sprintf("/api/v1/runs/%s/pause?mode=%s", url.PathEscape(args[0]), url.QueryEscape(m)),
-				map[string]string{"mode": m},
+				fmt.Sprintf("/api/v1/runs/%s/pause", url.PathEscape(args[0])),
+				body,
 				&resp,
 			); err != nil {
 				return err
@@ -203,7 +213,8 @@ func newPauseCommand(opts Options) *cobra.Command {
 		},
 	}
 	bindClientFlags(cmd, &cf)
-	cmd.Flags().StringVar(&mode, "mode", "planned", "pause mode: planned or immediate")
+	cmd.Flags().DurationVar(&grace, "grace", 0, "force-terminate sessions that have not handed in after this duration (must be > 0); omit for no timeout")
+	cmd.Flags().BoolVar(&immediate, "immediate", false, "do not wait for sessions to hand in; force-terminate right away")
 	return cmd
 }
 
@@ -223,6 +234,9 @@ func newResumeCommand(opts Options) *cobra.Command {
 				return err
 			}
 			_, _ = fmt.Fprintf(command.OutOrStdout(), "Run %s status=%s (resumed=%v)\n", resp.RunID, resp.Status, resp.Resumed)
+			if resp.Queued {
+				_, _ = fmt.Fprintf(command.OutOrStdout(), "Resume queued: run %s is still pausing and will resume automatically once paused\n", resp.RunID)
+			}
 			return nil
 		},
 	}

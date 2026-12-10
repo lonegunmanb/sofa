@@ -426,8 +426,8 @@ func followRunInForeground(ctx context.Context, client *apiClient, runID string,
 			pErr := client.doJSON(
 				pauseCtx,
 				http.MethodPost,
-				"/api/v1/runs/"+url.PathEscape(runID)+"/pause?mode=immediate",
-				map[string]string{"mode": "immediate"},
+				"/api/v1/runs/"+url.PathEscape(runID)+"/pause",
+				map[string]any{},
 				&pauseResp,
 			)
 			if pErr != nil {
@@ -435,7 +435,7 @@ func followRunInForeground(ctx context.Context, client *apiClient, runID string,
 					_, _ = fmt.Fprintf(stderr, "warning: failed to pause run %s on interrupt: %v\n", runID, pErr)
 				}
 			} else {
-				_, _ = fmt.Fprintf(stdout, "\nInterrupted: paused run %s immediately (status=%s)\n", runID, pauseResp.Status)
+				_, _ = fmt.Fprintf(stdout, "\nInterrupted: pause requested for run %s (status=%s); it settles once active sessions hand in their work\n", runID, pauseResp.Status)
 			}
 			return fmt.Errorf("interrupted run %s: %w", runID, context.Canceled)
 

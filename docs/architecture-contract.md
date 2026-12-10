@@ -133,7 +133,7 @@ CLI、Vue 3 看板与外部系统（如 `The Machine`）共用同一套 API：
 - **任务生命周期**：
   - `POST /api/v1/runs`：上传自包含 `.sofaplan` 包提交执行（`apply`），返回 `run_id`（无服务端远程建 Plan 接口）。
   - `GET /api/v1/runs` / `GET /api/v1/runs/{run_id}`：查询任务列表、DAG 拓扑状态、分支与输出。
-  - `POST /api/v1/runs/{run_id}/pause`：支持 `mode = "planned"`（当前运行中工序继续，不派发新节点）与 `mode = "immediate"`（递增在途节点 `epoch` 立即停止容器并舍弃未保存进度）。
+  - `POST /api/v1/runs/{run_id}/pause`：协作式暂停（**Pause**）。run 进入 `PAUSING` 且不再派发新节点；运行中的 session 被要求调用 `sofa_pause` 交卷，交卷后节点进入 `PAUSED` 并释放槽位租约；全部静止后 run 进入 `PAUSED`。可选 `grace_seconds`（正整数）：省略表示不强制终止，给出则超时后强制终止并回退到上一个检查点。`immediate: true`（**Pause Immediate**）：不等交卷，立即强制终止，与 `grace_seconds` 互斥。`PAUSING` 期间的 `POST …/resume` 会排队，并在 run 进入 `PAUSED` 后自动执行。
   - `POST /api/v1/runs/{run_id}/resume`：解除手动暂停，或让报错/中断节点从最近完整检查点继续。
   - `POST /api/v1/runs/{run_id}/fork`：基于原 `.sofaplan` 源码包与合并后的三级 `Input Variables` 离线重编译生成新 `.sofaplan` 并从头拉起全新 `run_id`。
   - `DELETE /api/v1/runs/{run_id}`：停止并隔离残留执行，按登记账本清理本 Run 创建的中间 Git 分支（`sofa/base/*`、`sofa/work/*`、`sofa/ckpt/*`）与临时 Artifacts（保留 `source` 与 `preserve` 匹配分支）。可选 `?no_wait=true`（`sofa delete --no-wait`）先把 Run 持久化为 `DELETING` 并在脱离请求上下文的限时上下文（`context.WithoutCancel` + 5s 步超时）上注册确定性 Dapr delete reminder 后立即返回，清理同样在脱离请求上下文的后台继续；注册失败不会中断清理，而是以非致命的 `warning` 字段回传（CLI 打印到 stderr）；无论同步还是异步，删除成功都会注销 delete/reconcile reminder 并发布 `DELETED` 状态事件（`sofa events watch` 可见）。`sofa delete --timeout <duration>` 可覆盖默认 30s 的 HTTP 客户端超时。

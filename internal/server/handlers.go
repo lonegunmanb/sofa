@@ -989,33 +989,62 @@ func renderCtyValue(val cty.Value, reveal bool) (any, error) {
 
 func (s *Server) handlePauseRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
-	// Transitional wire shim: the REST contract still carries `mode` until slice 166 replaces it with
-	// `grace_seconds` / `immediate`, while the RunActor already exposes the single pause semantics.
+	const unsupportedMode = "pause mode is no longer supported; use grace_seconds or immediate"
+	query := r.URL.Query()
+	if query.Has("mode") {
+		writeJSONError(w, http.StatusBadRequest, unsupportedMode)
+		return
+	}
+
 	var body struct {
-		Mode   string `json:"mode"`
-		Reason string `json:"reason"`
+		Reason       string `json:"reason"`
+		GraceSeconds *int   `json:"grace_seconds"`
+		Immediate    bool   `json:"immediate"`
 	}
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
-			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
+		decoder := json.NewDecoder(r.Body)
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			message := fmt.Sprintf("invalid json body: %v", err)
+			if strings.Contains(err.Error(), `unknown field "mode"`) {
+				message = unsupportedMode
+			}
+			writeJSONError(w, http.StatusBadRequest, message)
 			return
 		}
 	}
-	if qMode := strings.TrimSpace(r.URL.Query().Get("mode")); qMode != "" {
-		body.Mode = qMode
+
+	if query.Has("grace_seconds") {
+		raw := query.Get("grace_seconds")
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid grace_seconds %q", raw))
+			return
+		}
+		body.GraceSeconds = &parsed
 	}
-	if strings.TrimSpace(body.Mode) == "" {
-		body.Mode = "planned"
+	if query.Has("immediate") {
+		raw := query.Get("immediate")
+		parsed, err := strconv.ParseBool(raw)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid immediate %q", raw))
+			return
+		}
+		body.Immediate = parsed
 	}
-	mode := strings.ToLower(strings.TrimSpace(body.Mode))
-	if mode != "planned" && mode != "immediate" {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid pause mode %q", body.Mode))
+	if body.GraceSeconds != nil && *body.GraceSeconds <= 0 {
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid grace_seconds %d (must be > 0)", *body.GraceSeconds))
+		return
+	}
+	if body.Immediate && body.GraceSeconds != nil {
+		writeJSONError(w, http.StatusBadRequest, "immediate and grace_seconds are mutually exclusive")
 		return
 	}
 
 	resp, err := s.cfg.Backend.PauseRun(r.Context(), runID, &run.PauseRunReq{
-		Reason:    body.Reason,
-		Immediate: mode == "immediate",
+		Reason:       body.Reason,
+		GraceSeconds: body.GraceSeconds,
+		Immediate:    body.Immediate,
 	})
 	if err != nil {
 		decodeRunBackendError(w, err)

@@ -106,18 +106,21 @@ type ForkRunResult struct {
 	PlanSHA256 string        `json:"plan_sha256,omitempty"`
 }
 
-// RunLifecycleQuery addresses one pause/resume/delete operation. Mode is only meaningful for pause.
+// RunLifecycleQuery addresses one pause/resume/delete operation. GraceSeconds and Immediate are only
+// meaningful for pause; NoWait is only meaningful for delete.
 type RunLifecycleQuery struct {
-	RunID  string         `json:"run_id"`
-	Mode   string         `json:"mode,omitempty"`
-	NoWait bool           `json:"no_wait,omitempty"`
-	Caller CallerIdentity `json:"caller,omitempty"`
+	RunID        string         `json:"run_id"`
+	GraceSeconds *int           `json:"grace_seconds,omitempty"`
+	Immediate    bool           `json:"immediate,omitempty"`
+	NoWait       bool           `json:"no_wait,omitempty"`
+	Caller       CallerIdentity `json:"caller,omitempty"`
 }
 
 // RunLifecycleResult reports the resulting run status.
 type RunLifecycleResult struct {
 	RunID  string        `json:"run_id"`
 	Status run.RunStatus `json:"status,omitempty"`
+	Queued bool          `json:"queued,omitempty"`
 }
 
 // RerunNodeQuery selects one node to re-execute.

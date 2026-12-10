@@ -442,7 +442,7 @@ func TestMCPWriteTools_LifecycleToolsDelegateAllEleven(t *testing.T) {
 	assert.JSONEq(t, `"debug"`, string(svc.lastFork.Vars["log_level"]))
 	assert.Equal(t, "sofa-write-test", svc.lastFork.Caller.ClientName)
 
-	paused := callTool(t, session, "sofa_pause_run", map[string]any{"run_id": "run-1", "mode": "immediate"})
+	paused := callTool(t, session, "sofa_pause_run", map[string]any{"run_id": "run-1", "immediate": true})
 	assert.Equal(t, "PAUSING", paused["status"])
 
 	resumed := callTool(t, session, "sofa_resume_run", map[string]any{"run_id": "run-1"})
@@ -644,15 +644,8 @@ func TestMCPWriteTools_BoardMessageGuidanceAndInputValidation(t *testing.T) {
 	})
 	assert.Contains(t, toolResultText(res), "sofa_respond_decision")
 
-	// An unknown pause mode must never silently fall back to "planned".
-	_, err := session.CallTool(context.Background(), &mcp.CallToolParams{
-		Name:      "sofa_pause_run",
-		Arguments: map[string]any{"run_id": "run-1", "mode": "sometime"},
-	})
-	require.Error(t, err)
-	var rpcErr *jsonrpc.Error
-	require.True(t, errors.As(err, &rpcErr))
-	assert.EqualValues(t, jsonrpc.CodeInvalidParams, rpcErr.Code)
+	// The removed `mode` field must be rejected by the typed tool schema, before any handler fallback.
+	callToolExpectIsError(t, session, "sofa_pause_run", map[string]any{"run_id": "run-1", "mode": "sometime"})
 }
 
 // TestMCPWriteTools_NamespaceAndScopeAreForced proves the caller cannot smuggle a namespace into a
