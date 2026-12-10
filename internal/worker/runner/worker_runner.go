@@ -940,6 +940,7 @@ workQCLoop:
 			ContainerToolsDir:          workContainerToolsDir,
 			SkillDirs:                  absoluteSkillDirs(workSkills.SkillDirectories),
 			ToolIPCDir:                 workToolIPCDir,
+			ExecRoot:                   execRoot,
 			Round:                      workAttempt,
 			CheckpointFn: func(cctx context.Context, d session.DiaryInput) error {
 				_, saveErr := saveCheckpoint(cctx, d)
@@ -1550,7 +1551,9 @@ type workAttemptParams struct {
 	ContainerToolsDir string
 	SkillDirs         []string
 	// ToolIPCDir is the host root of the Work role's out-of-band tool result channel.
-	ToolIPCDir   string
+	ToolIPCDir string
+	// ExecRoot is the node execution root, used for sidecar-local derived directories.
+	ExecRoot     string
 	Round        int
 	CheckpointFn func(context.Context, session.DiaryInput) error
 }
@@ -2028,7 +2031,17 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		Sleep:                      p.Req.Sleep,
 		Jitter:                     p.Req.Jitter,
 		InitialUnrepliedHumanCount: p.InitialUnrepliedHumanCount,
-		BoardHooks:                 boardHooks{p.ControlPlane},
+		OnSessionOpened: liveSessionRegistration{
+			Registry:    p.Req.LiveSessions,
+			Role:        SidecarRoleWork,
+			Layout:      p.MountLayout,
+			Base:        p.BaseSession,
+			Harness:     p.Harness,
+			Platform:    p.Platform,
+			ResolveOpts: p.Req.PluginResolveOpts,
+			ExecRoot:    p.ExecRoot,
+		}.callback(),
+		BoardHooks: boardHooks{p.ControlPlane},
 		Hooks: &workerControlHooks{
 			cp:                  r.deps.ControlPlane,
 			gitAdapter:          r.deps.GitAdapter,
@@ -2424,11 +2437,21 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		WatchdogCheckInterval: req.WatchdogCheckInterval,
 		OnEvent:               req.OnEvent,
 		SessionRole:           "qc",
-		Round:                 p.Round,
-		Model:                 qcModel,
-		Sleep:                 req.Sleep,
-		Jitter:                req.Jitter,
-		Hooks:                 qcControlHooks{cp: r.deps.ControlPlane},
+		OnSessionOpened: liveSessionRegistration{
+			Registry:    req.LiveSessions,
+			Role:        SidecarRoleQC,
+			Layout:      qcLayout,
+			Base:        qcBaseSession,
+			Harness:     qcHarness,
+			Platform:    p.Platform,
+			ResolveOpts: req.PluginResolveOpts,
+			ExecRoot:    p.ExecRoot,
+		}.callback(),
+		Round:  p.Round,
+		Model:  qcModel,
+		Sleep:  req.Sleep,
+		Jitter: req.Jitter,
+		Hooks:  qcControlHooks{cp: r.deps.ControlPlane},
 	})
 
 	closed = true

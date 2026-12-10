@@ -70,6 +70,27 @@ type WorkSessionConfig struct {
 	// SessionCloseTimeout bounds the deferred session Close at the end of the phase.
 	// Values <= 0 fall back to defaultSessionCloseTimeout.
 	SessionCloseTimeout time.Duration
+	// OnSessionOpened fires once the harness session is open and before the first RunTurn, so a
+	// caller can register live session metadata (Stage 11 sidecar ask) while the session is in use.
+	// It receives the plugin capabilities probed through cfg.Opener; a failing probe reports zero
+	// capabilities (never a fork-capable session) and never fails the phase. Nil disables the hook.
+	OnSessionOpened func(sessionID string, caps runtime.Capabilities)
+}
+
+// notifySessionOpened probes the freshly opened session's capabilities and hands them to the
+// optional hook. Probing is fail-closed: a probe error reports zero capabilities so a caller can
+// never offer a native session fork the plugin does not actually support.
+func notifySessionOpened(ctx context.Context, hook func(string, runtime.Capabilities), opener runtime.Opener, sessionID string) {
+	if hook == nil {
+		return
+	}
+	var caps runtime.Capabilities
+	if opener != nil {
+		if probed, err := opener.Capabilities(ctx); err == nil {
+			caps = probed
+		}
+	}
+	hook(sessionID, caps)
 }
 
 // WorkResult summarizes the completed Work phase outcome, diaries, and quota state.
@@ -110,6 +131,9 @@ type QCSessionConfig struct {
 	// SessionCloseTimeout bounds the deferred session Close at the end of the phase.
 	// Values <= 0 fall back to defaultSessionCloseTimeout.
 	SessionCloseTimeout time.Duration
+	// OnSessionOpened fires once the QC harness session is open and before the first RunTurn, so a
+	// caller can register the live QC session metadata. See WorkSessionConfig.OnSessionOpened.
+	OnSessionOpened func(sessionID string, caps runtime.Capabilities)
 }
 
 // QCResult summarizes the completed QC phase verdict and ledger state.
@@ -264,6 +288,7 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 	sessionMu.Lock()
 	activeSession = sess
 	sessionMu.Unlock()
+	notifySessionOpened(ctx, cfg.OnSessionOpened, cfg.Opener, sess.ID())
 	emit := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model)
 	eventMu.Lock()
 	eventSink = emit
@@ -394,6 +419,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 	sessionMu.Lock()
 	activeSession = sess
 	sessionMu.Unlock()
+	notifySessionOpened(ctx, cfg.OnSessionOpened, cfg.Opener, sess.ID())
 	emit := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model)
 	qcEventMu.Lock()
 	qcEventSink = emit

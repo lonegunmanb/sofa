@@ -459,6 +459,11 @@ type NodeExecutionRequest struct {
 	ArbitrationDirective *ArbitrationResumeDirective
 	// ArbitrationCompleted marks that the single duo_review arbitration already ran for this node.
 	ArbitrationCompleted bool
+
+	// LiveSessions, when non-nil, receives the live Work and QC harness session records of this
+	// execution so a read-only sidecar ask can natively fork them. duo_review expert sessions are
+	// never registered.
+	LiveSessions *LiveSessionRegistry
 }
 
 // WorkerRunnerDeps injects external boundaries into WorkerRunner.

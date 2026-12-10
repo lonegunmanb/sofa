@@ -827,6 +827,13 @@ func isAllowedDuringHumanPause(toolName string, kind HostToolKind) bool {
 		toolName == ToolSofaPostMessage || toolName == "sofa_read_mcp_resource"
 }
 
+// IsReadOnlyBuiltInTool reports whether toolName is a built-in, side-effect-free inspection tool
+// (file reads, glob, grep, directory listing). Host read-only sidecar sessions (Stage 11) use it as
+// a hard allowlist so every other built-in, including Bash and sub-agent tools, is denied.
+func IsReadOnlyBuiltInTool(toolName string) bool {
+	return isReadOnlyBuiltInTool(toolName)
+}
+
 func isReadOnlyBuiltInTool(toolName string) bool {
 	// Harnesses disagree on casing for the same built-in tool (Claude Code reports
 	// Read/Grep/Glob/LS/NotebookRead, Copilot reports lowercase names), so normalize
