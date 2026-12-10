@@ -70,3 +70,28 @@
 | **`157`** | [157-node-actor-arbitration-decision-and-resume-directive.md](./157-node-actor-arbitration-decision-and-resume-directive.md) | `internal/actor/node` + `daemon` + `runner/types.go`：`DecisionKindArbitration`、`ArbitrationDecisionContext`、`SubmitDecision` 选项校验（`approve_e2`/`adopt_expert1`/`adopt_expert2`/`clarify_and_rework`）、`NodeState` 持久化 `ArbitrationResumeDirective` 及唤醒时透传至 `StartNodeReq` | `154`, `156` |
 | **`158`** | [158-worker-runner-arbitration-resume-and-fast-publish.md](./158-worker-runner-arbitration-resume-and-fast-publish.md) | `internal/worker/runner` 恢复执行：`approve_e2` 跳过 Work/QC 直通发布（artifacts + `work_branch`）、`adopt_expert1`/`adopt_expert2`/`clarify_and_rework` 注入 `e3` Work **并同步告知无记忆新 QC 按人类方案验收**、单次仲裁上限防重入验证 | `156`, `157` |
 | **`159`** | [159-webui-arbitration-decision-card-and-canvas-alert.md](./159-webui-arbitration-decision-card-and-canvas-alert.md) | `web/` 前端：`DecisionCardItem.vue` 与 `NodeInspectorDrawer.vue` 渲染 `arbitration` 三方分歧摘要、三选一拍板交互（复用 `POST /api/v1/decisions/{id}/respond`）、无极画布 `WAITING_HUMAN` 100% 亮度常亮提醒与 Vitest 全量单测 | `157` |
+
+
+---
+
+# Track B：协作式单一暂停（`sofa_pause`，切片 `160`–`167`）
+
+> **面向下游开发与 QC Agent 的强制阅读说明（NON-NEGOTIABLE）**：
+> - Track B 把 `RunActor.PauseRun` 的 `planned` / `immediate` 两种模式合并为**一种协作式暂停**：run 进入 `PAUSING` 且不再派发新任务；运行中的 session 所有工具调用被门控拒绝并被要求调用新的 typed tool **`sofa_pause`** 主动交卷（与强制检查点同构）；节点交卷后进入 `PAUSED` 并**释放槽位租约**；全部静止后 run 进入 `PAUSED`。对外两个入口：**Pause**（可选正整数 `grace_seconds`：省略 = 永不强杀，给出 = 超时强杀）与 **Pause Immediate**（`immediate = true`：不等交卷，立即强制，与 `grace_seconds` 互斥）。`mode` 全链路删除，不留兼容。
+> - 在为任一切片执行 `/speckit-specify`、`/speckit-plan`、`/speckit-tasks` 或编写任何生产/测试代码之前，下游 Agent **必须逐字通读**本章、设计真源 [cooperative-pause-design.md](./cooperative-pause-design.md) 以及对应编号的保姆级分片蓝图（`160`–`167`），**严禁自由发挥、跳步合并切片或自创字段/报错文案**。
+> - **形式化证明基线**：按当前设计，Track B 预期不需要修改 `contracts/actors/**`、`internal/actor/gen/{merge,registry}/**`、`verification/tla/**`，`proofs.lock.json` 预期不变，但这**不是硬性禁令**：评估后认为必需或更好时允许修改，前提是重新生成并重跑 TLC 证明、更新 `proofs.lock.json`，且该改动单独成片提交（细则见设计文档 §6.1）。每个切片提交前运行各蓝图末尾的 `git diff --name-only HEAD | Select-String ...` 评估是否触及。`internal/third_party/wontonsched/**` 不在本 Track 范围内。
+> - 每完成一个切片：`gofmt` + `go vet ./...` + `go test ./... -count=1`（`167` 附加 Vitest 与前端构建）全绿后立即独立 `git commit` & `git push`，`git status` 干净后才能开始下一片。
+> - 范围外（不得顺手实现）：`action` 零权重占槽位、引擎按优先级自动抢占、取消排队中的 merge 票据。
+
+## Track B 切片索引（严格按序，共 8 个）
+
+| 切片编号 | 蓝图文档 | 核心交付范围（严格单领域闭环） | 前置依赖 |
+| :---: | :--- | :--- | :---: |
+| **`160`** | [160-session-sofa-pause-tool-and-pause-gate.md](./160-session-sofa-pause-tool-and-pause-gate.md) | `internal/session`：`sofa_pause` typed tool、`pauseRequested` 双点门控（豁免集合同 `isExemptFromCheckpointGate`）、`OutcomePaused`、暂停提醒提示词、仅 Work 阶段接线 | 无 |
+| **`161`** | [161-runner-paused-outcome-and-daemon-pause-node-rpc.md](./161-runner-paused-outcome-and-daemon-pause-node-rpc.md) | `runner.StatusPaused` 与 `PauseRequested` 贯通；worker daemon 新 RPC `pause_node`（独立于 `abort_node`）；`WorkerDispatcher.PauseNode` 接口与替身 | `160` |
+| **`162`** | [162-node-actor-cooperative-pause-state-machine.md](./162-node-actor-cooperative-pause-state-machine.md) | `NodeActor`：`PauseNodeReq{Force}`、`PausePending`、`ReportNodeOutcome` 的 `StatusPaused`、`OnWorkerDead` / resume 清理 | `161` |
+| **`163`** | [163-run-actor-single-pause-and-force-path.md](./163-run-actor-single-pause-and-force-path.md) | `RunActor.PauseRun` 单一语义、`PauseRunReq{GraceSeconds, Immediate}`、Pause Immediate 强制路径、`PauseGraceDeadline` | `162` |
+| **`164`** | [164-run-actor-queued-resume-and-trap-poll-suspend.md](./164-run-actor-queued-resume-and-trap-poll-suspend.md) | `PAUSING` 期间 `ResumeRun` 排队（`ResumeQueued` / `Queued`）与自动应用；`trap` 轮询暂停与恢复补轮询 | `163` |
+| **`165`** | [165-run-actor-pausing-resend-and-grace-force.md](./165-run-actor-pausing-resend-and-grace-force.md) | reconcile 期间重发暂停请求；`pause_grace` 到期强制终止（节点 `Force` + merge `CancelByRun`） | `163`, `164` |
+| **`166`** | [166-api-mcp-cli-remove-pause-mode-add-grace.md](./166-api-mcp-cli-remove-pause-mode-add-grace.md) | REST / MCP / CLI 删除 `mode`、新增 `grace_seconds` / `--grace` 与 `immediate` / `--immediate`；Ctrl+C 协作式暂停；契约文档同步 | `165` |
+| **`167`** | [167-webui-single-pause-force-pause-and-queued-resume.md](./167-webui-single-pause-force-pause-and-queued-resume.md) | Web UI `Pause` 与 `Pause Immediate` 按钮、排队恢复提示、嵌入 `dist` 同步 | `166` |
