@@ -39,6 +39,10 @@ message GetCapabilitiesResponse {
   bool supports_mcp_servers = 6;
   bool supports_mcp_resources = 7;
   bool supports_skills = 8;
+  // Native session fork support: when true, OpenSession accepts fork_from_session_id.
+  // When false, OpenSession MUST reject a non-empty fork_from_session_id with
+  // ERROR_CATEGORY_UNSUPPORTED_CAPABILITY (HTTP 422) instead of degrading to transcript replay.
+  bool supports_session_fork = 9;
 }
 
 // ---------------------------------------------------------------------------
@@ -78,6 +82,10 @@ message OpenSessionRequest {
 
   // Credential-materialized MCP server list.
   repeated MCPServerConfig mcp_servers = 19;
+
+  // Optional source session ID to fork natively. Mutually exclusive with resume_session_id;
+  // when both are non-empty the host and plugin MUST reject the request as a parameter error.
+  string fork_from_session_id = 20;
 }
 
 message ProviderConfig {

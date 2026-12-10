@@ -34,6 +34,7 @@ class SessionOpenParams:
     disabled_skills: list[str]
     mcp_servers: list[harness_pb2.MCPServerConfig]
     provider: harness_pb2.ProviderConfig | None = None
+    fork_from_session_id: str = ""
 
     @property
     def is_read_only(self) -> bool:
@@ -94,6 +95,10 @@ class UnsupportedCapabilityError(RuntimeError):
     """Raised when a request asks for a capability this plugin does not provide."""
 
 
+class SessionNotFoundError(RuntimeError):
+    """Raised when a resume/fork source session cannot be located."""
+
+
 def first_non_empty(*values: str | None) -> str:
     for value in values:
         if value and value.strip():
@@ -140,6 +145,13 @@ def classify_exception(exc: BaseException, *, aborted: bool = False) -> harness_
         return harness_pb2.ErrorDetail(
             category=harness_pb2.ERROR_CATEGORY_AUTHENTICATION,
             http_status_code=status_code or 401,
+            message=msg,
+        )
+
+    if isinstance(exc, SessionNotFoundError):
+        return harness_pb2.ErrorDetail(
+            category=harness_pb2.ERROR_CATEGORY_SESSION_NOT_FOUND,
+            http_status_code=status_code or 404,
             message=msg,
         )
 

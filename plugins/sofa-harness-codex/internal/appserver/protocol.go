@@ -101,6 +101,18 @@ type ThreadResumeParams struct {
 	Sandbox        string `json:"sandbox,omitempty"`
 }
 
+// ThreadForkParams is the thread/fork request payload. The fork source is the
+// thread id; the response shape matches thread/start and thread/resume.
+type ThreadForkParams struct {
+	ThreadID              string `json:"threadId"`
+	Model                 string `json:"model,omitempty"`
+	ModelProvider         string `json:"modelProvider,omitempty"`
+	Cwd                   string `json:"cwd,omitempty"`
+	ApprovalPolicy        string `json:"approvalPolicy,omitempty"`
+	Sandbox               string `json:"sandbox,omitempty"`
+	DeveloperInstructions string `json:"developerInstructions,omitempty"`
+}
+
 // TurnStartParams is the turn/start request payload.
 type TurnStartParams struct {
 	ThreadID       string          `json:"threadId"`

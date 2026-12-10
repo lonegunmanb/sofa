@@ -134,11 +134,21 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             supports_mcp_servers=True,
             supports_mcp_resources=False,
             supports_skills=True,
+            supports_session_fork=False,
         )
 
     async def OpenSession(
         self, request: harness_pb2.OpenSessionRequest, context: Any
     ) -> harness_pb2.OpenSessionResponse:
+        if request.fork_from_session_id.strip():
+            return harness_pb2.OpenSessionResponse(
+                error=harness_pb2.ErrorDetail(
+                    category=harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+                    http_status_code=422,
+                    message="agy harness does not support native session fork",
+                )
+            )
+
         if request.HasField("provider") and request.provider.type.strip():
             return harness_pb2.OpenSessionResponse(
                 error=harness_pb2.ErrorDetail(

@@ -103,6 +103,10 @@ message GetCapabilitiesResponse {
   bool supports_mcp_servers = 6;
   bool supports_mcp_resources = 7;
   bool supports_skills = 8;
+  // 原生会话 fork 能力声明（Stage 11）：true 表示 OpenSession 接受 fork_from_session_id 并从既有会话
+  // 原生存出只读子会话；false 表示插件必须对非空 fork_from_session_id 返回
+  // ERROR_CATEGORY_UNSUPPORTED_CAPABILITY（HTTP 422），绝不允许降级为"重放对话历史"的伪 fork。
+  bool supports_session_fork = 9;
 }
 
 // ---------------------------------------------------------------------------
@@ -111,7 +115,7 @@ message GetCapabilitiesResponse {
 
 message OpenSessionRequest {
   string session_id = 1;                  // 宿主机生成的会话唯一 ID（新建时使用）
-  string resume_session_id = 2;           // 非空时优先尝试恢复已有会话（对齐 r42 ResumeSessionID）
+  string resume_session_id = 2;           // 非空时优先尝试恢复已有会话（对齐 r42 ResumeSessionID）；与 fork_from_session_id 互斥
 
   string model = 3;                       // 必填：模型标识
   string profile = 4;                     // 可选：为空时默认等于 model（对齐 r42 Profile）
@@ -142,6 +146,10 @@ message OpenSessionRequest {
 
   // 已具象化凭据的 MCP Server 列表
   repeated MCPServerConfig mcp_servers = 19;
+
+  // 原生会话 fork 来源（Stage 11）：非空时从该底层会话 ID 原生存出子会话，且与 resume_session_id
+  // 互斥——宿主机在发起 RPC 之前即拒绝同时设置两者的配置。插件端不自行猜测优先级。
+  string fork_from_session_id = 20;
 }
 
 message ProviderConfig {
@@ -471,6 +479,35 @@ type Opener interface {
     Open(ctx context.Context, cfg SessionConfig) (Session, error)
 }
 ```
+
+---
+
+## 5.1 原生会话 fork 能力（Stage 11 冻结）
+
+`GetCapabilitiesResponse.supports_session_fork` 与 `OpenSessionRequest.fork_from_session_id` 构成只读
+Sidecar Ask 的协议底座，宿主机 `internal/harness/runtime` 提供两个语义化入口：
+
+- `Capabilities.SupportsSessionFork`：插件声明原生 fork 能力。
+- `SessionConfig.ForkFromSessionID`：宿主机请求从既有会话原生存子会话。
+
+强制约定：
+
+1. **互斥校验前置**：`GRPCClientOpener.Open` 在发起 RPC 之前即拒绝同时设置（含纯空白）
+   `ResumeSessionID` 与 `ForkFromSessionID` 的配置，插件永不自行决定优先级。
+2. **只读语义**：fork 出的子会话只用于只读提问，绝不写回父会话的 transcript 或工作分支。
+3. **不降级**：`supports_session_fork = false` 的插件收到非空 `fork_from_session_id` 时必须返回
+   `ErrorDetail{category = ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, http_status_code = 422}` 且不得创建
+   或恢复任何底层会话；严禁用"把历史对话塞进 system prompt"的方式伪装 fork。
+4. **错误映射**：宿主机用 `runtime.IsUnsupportedCapability(err)`（→ 422）与
+   `runtime.IsSessionNotFound(err)`（→ 404）判定结构化错误类别，不依赖错误字符串匹配，并原样保留
+   `HarnessError.Category` 与 `HTTPStatusCode`。
+
+| 插件 | `supports_session_fork` | 非空 `fork_from_session_id` 行为 |
+| --- | --- | --- |
+| `sofa-harness-copilot` | `false` | `ERROR_CATEGORY_UNSUPPORTED_CAPABILITY` / 422，不创建会话 |
+| `sofa-harness-agy` | `false` | `ERROR_CATEGORY_UNSUPPORTED_CAPABILITY` / 422，不创建会话 |
+| `sofa-harness-claude` | `true`（Stage 11 `169`） | `options.session_id` + 原生 fork 握手 |
+| `sofa-harness-codex` | `true`（Stage 11 `169`） | `thread/fork` 原生存子线程 |
 
 ---
 

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import uuid
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
 from sofa.harness.v1 import harness_pb2
@@ -20,6 +22,7 @@ from sofa_harness_claude.auth import (
 from sofa_harness_claude.backend import (
     AgentSession,
     AuthenticationError,
+    SessionNotFoundError,
     SessionOpenParams,
     TurnCallbacks,
     TurnOutcome,
@@ -120,11 +123,106 @@ def _load_sdk() -> Any:
     return claude_agent_sdk
 
 
+def canonical_session_id(value: str) -> str:
+    """Return the canonical RFC 4122 form of `value`, or "" when it is not a UUID.
+
+    The Claude CLI persists one `<session-id>.jsonl` per conversation and derives
+    the file name from the id verbatim, so the harness must agree with the SDK on
+    exactly one spelling. Op-gradient ids such as `sess-claude-<hex>` are rejected
+    here and replaced downstream.
+    """
+    candidate = (value or "").strip()
+    if not candidate:
+        return ""
+    try:
+        parsed = uuid.UUID(candidate)
+    except (TypeError, ValueError):
+        return ""
+    return str(parsed)
+
+
+def resolve_source_session_id(params: SessionOpenParams) -> str:
+    """Return the session id `resume` must point at (resume or native fork)."""
+    return (
+        (params.resume_session_id or "").strip()
+        or canonical_session_id(params.fork_from_session_id)
+        or ""
+    )
+
+
+def validate_fork_transcript(
+    config_dir: str, fork_from_session_id: str, working_directory: str
+) -> str:
+    """Prove the fork source exists, holds a real transcript, and matches cwd.
+
+    The sidecar forks from a *different process* than the one that created the
+    source session, so nothing can be assumed about `params`. A missing, empty or
+    undecodable transcript, or one recorded for another working directory, is a
+    SESSION_NOT_FOUND the host degrades into a full replay.
+    """
+    source_id = canonical_session_id(fork_from_session_id) or (fork_from_session_id or "").strip()
+    root = Path(config_dir or "") / "projects"
+    transcript: Path | None = None
+    if root.is_dir():
+        for candidate in sorted(root.glob(f"**/{source_id}.jsonl")):
+            try:
+                if candidate.is_file() and candidate.stat().st_size > 0:
+                    transcript = candidate
+                    break
+            except OSError:
+                continue
+    if transcript is None:
+        raise SessionNotFoundError(
+            f"no claude session transcript for fork source {source_id} under {root}"
+        )
+
+    recorded_cwd = _transcript_cwd(transcript)
+    if recorded_cwd:
+        want = os.path.normcase(os.path.realpath(working_directory)) if working_directory else ""
+        got = os.path.normcase(os.path.realpath(recorded_cwd))
+        if not want or got != want:
+            raise SessionNotFoundError(
+                f"claude session {source_id} was recorded in {recorded_cwd!r}, not {working_directory!r}"
+            )
+    return str(transcript)
+
+
+def _transcript_cwd(transcript: Path) -> str:
+    """Return the first `cwd` recorded in the transcript, or "" when absent."""
+    parsed_any = False
+    try:
+        with transcript.open("r", encoding="utf-8", errors="replace") as handle:
+            for raw in handle:
+                line = raw.strip()
+                if not line:
+                    continue
+                try:
+                    record = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                parsed_any = True
+                if isinstance(record, dict) and "cwd" in record:
+                    cwd = record.get("cwd")
+                    return cwd.strip() if isinstance(cwd, str) else ""
+    except OSError as exc:
+        raise SessionNotFoundError(
+            f"cannot read claude session transcript {transcript.name}: {exc}"
+        ) from exc
+    if not parsed_any:
+        raise SessionNotFoundError(
+            f"claude session transcript {transcript.name} holds no decodable records"
+        )
+    return ""
+
+
 def build_claude_runtime(
     params: SessionOpenParams,
     resolution: AuthResolution,
     proxy_base_url: str,
     scrubber: Scrubber | None = None,
+    *,
+    session_id: str = "",
+    fork_session: bool = False,
 ) -> ClaudeRuntime:
     """Construct real ClaudeAgentOptions from the resolved credential plan."""
     sdk = _load_sdk()
@@ -160,7 +258,12 @@ def build_claude_runtime(
         allowed_tools=allowed_tools,
         disallowed_tools=select_disallowed_tools(params),
         max_turns=int(params.harness_options.get("max_turns") or 0) or None,
-        resume=params.resume_session_id or None,
+        # session_id/resume/fork_session are first-class SDK fields; driving them
+        # through extra_args would bypass the SDK's own validation and produce a
+        # session the CLI cannot persist under the id the host recorded.
+        session_id=session_id or None,
+        resume=resolve_source_session_id(params) or None,
+        fork_session=fork_session,
     )
     if selected is not None:
         options.tools = selected
@@ -284,19 +387,40 @@ class ClaudeAgentBackend:
         for secret in resolution.secrets:
             self._scrubber.register(secret)
 
+        fork_from = (params.fork_from_session_id or "").strip()
+        host_session_id = canonical_session_id(params.session_id)
+        fork_source = canonical_session_id(fork_from) or fork_from
+        # A fork must never hand back the source id, so a host-supplied id that
+        # collides with the source (or is not a UUID at all) is replaced.
+        session_id = (
+            host_session_id
+            if host_session_id and host_session_id != fork_source
+            else str(uuid.uuid4())
+        )
+
         proxy: AuthProxy | None = None
         base_url = ""
         try:
             if resolution.proxy is not None:
                 proxy = self._proxy_factory(resolution.proxy)
                 base_url = await proxy.start()
-            runtime = build_claude_runtime(params, resolution, base_url, scrubber=self._scrubber)
+            if fork_from:
+                validate_fork_transcript(
+                    resolution.claude_config_dir, fork_source, params.working_directory
+                )
+            runtime = build_claude_runtime(
+                params,
+                resolution,
+                base_url,
+                scrubber=self._scrubber,
+                session_id=session_id,
+                fork_session=bool(fork_from),
+            )
         except BaseException:
             if proxy is not None:
                 await proxy.aclose()
             raise
 
-        session_id = params.session_id or f"sess-claude-{uuid.uuid4().hex[:16]}"
         session = ClaudeAgentSession(
             session_id=session_id,
             params=params,
@@ -305,6 +429,20 @@ class ClaudeAgentBackend:
             client_factory=self._client_factory,
             scrubber=self._scrubber,
         )
+        if fork_from:
+            # A fork only succeeds once the SDK accepted resume+fork_session, so
+            # the handshake is part of open_session: a failure here must be
+            # reported as SESSION_NOT_FOUND so the host can replay in full.
+            try:
+                await session._ensure_client()
+            except asyncio.CancelledError:
+                await session.close()
+                raise
+            except BaseException as exc:
+                await session.close()
+                raise SessionNotFoundError(
+                    f"cannot fork claude session {fork_source}: {exc}"
+                ) from exc
         return session_id, bool(params.resume_session_id), session
 
 

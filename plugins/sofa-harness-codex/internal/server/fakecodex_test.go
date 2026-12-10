@@ -25,6 +25,14 @@ const fakeTurnEnv = "SOFA_FAKE_TURN"
 // -c override payload a session hands to codex.
 const fakeArgvEnv = "SOFA_FAKE_ARGV"
 
+// fakeTurnInputEnv, when set, append-dumps every turn/start payload so tests can
+// pin the input items a session sends, including injected system instructions.
+const fakeTurnInputEnv = "SOFA_FAKE_TURN_INPUT"
+
+// fakeForkEnv, when set, makes thread/fork fail with the given message so the
+// harness SESSION_NOT_FOUND mapping can be exercised.
+const fakeForkEnv = "SOFA_FAKE_FORK_ERROR"
+
 // TestMain lets the test binary double as a stand-in codex app server so the
 // harness can be exercised end to end without the real codex binary.
 func TestMain(m *testing.M) {
@@ -89,7 +97,30 @@ func runFakeAppServer() {
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{
 						"thread": map[string]any{"id": params.ThreadID},
 					}})
+				case "thread/fork":
+					var params struct {
+						ThreadID string `json:"threadId"`
+					}
+					_ = json.Unmarshal(frame.Params, &params)
+					if failure := os.Getenv(fakeForkEnv); failure != "" {
+						writeFrame(map[string]any{"id": frame.ID, "error": map[string]any{
+							"code": -32600, "message": failure}})
+						continue
+					}
+					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{
+						"thread":        map[string]any{"id": "thread-fork-" + params.ThreadID},
+						"model":         "fake-model",
+						"modelProvider": "sofa",
+						"cwd":           "/tmp",
+					}})
 				case "turn/start":
+					if path := os.Getenv(fakeTurnInputEnv); path != "" {
+						fh, openErr := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+						if openErr == nil {
+							_, _ = fh.Write(append(frame.Params, '\n'))
+							_ = fh.Close()
+						}
+					}
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{
 						"turn": map[string]any{"id": "turn-fake", "status": "inProgress"},
 					}})

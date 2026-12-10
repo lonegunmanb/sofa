@@ -93,6 +93,77 @@ type authResolution struct {
 	ProviderConfigToml string
 	// HostLogin indicates codex's own ~/.codex/auth.json session is in use.
 	HostLogin bool
+	// Provider is the structured form of ProviderConfigToml. The rendered TOML
+	// cannot be reverse-parsed, and host-login sessions reuse the operator's
+	// CODEX_HOME read-only, so the individual fields must survive.
+	Provider providerSpec
+}
+
+// providerSpec is the structured [model_providers.<name>] table.
+type providerSpec struct {
+	// Name is the model_providers key and the table's display name.
+	Name string
+	// WireAPI is the codex wire protocol; codex supports "responses" only.
+	WireAPI string
+	// BaseURL is the provider endpoint.
+	BaseURL string
+	// EnvKey names the environment variable carrying the API key, if any.
+	EnvKey string
+	// AuthHeaderEnv names the environment variable carrying the Authorization
+	// header value, if any.
+	AuthHeaderEnv string
+	// Headers are additional provider request headers.
+	Headers map[string]string
+	// ModelCatalogURL overrides the provider's model catalog endpoint.
+	ModelCatalogURL string
+}
+
+// fields renders the table body in codex's expected key order.
+func (p providerSpec) fields() []string {
+	fields := make([]string, 0, 7)
+	if p.EnvKey != "" {
+		fields = append(fields, "env_key = "+tomlString(p.EnvKey))
+	}
+	if p.AuthHeaderEnv != "" {
+		fields = append(fields, "env_http_headers = { authorization = "+tomlString(p.AuthHeaderEnv)+" }")
+	}
+	if len(p.Headers) > 0 {
+		fields = append(fields, "http_headers = "+tomlInlineTable(p.Headers))
+	}
+	fields = append(fields,
+		"requires_openai_auth = false",
+		"wire_api = "+tomlString(p.WireAPI),
+		"base_url = "+tomlString(p.BaseURL),
+	)
+	if p.ModelCatalogURL != "" {
+		fields = append(fields, "model_catalog_url = "+tomlString(p.ModelCatalogURL))
+	}
+	return fields
+}
+
+// render produces the TOML table written into a sofa-owned CODEX_HOME.
+func (p providerSpec) render() string { return renderProviderTable(p.Name, p.fields()) }
+
+// overrides emits the table as `-c` key/value pairs. Only env var *names* and
+// header names travel here, never the credential itself.
+func (p providerSpec) overrides(override func(key, value string)) {
+	prefix := "model_providers." + tomlKey(p.Name)
+	override(prefix+".name", tomlString(p.Name))
+	if p.EnvKey != "" {
+		override(prefix+".env_key", tomlString(p.EnvKey))
+	}
+	if p.AuthHeaderEnv != "" {
+		override(prefix+".env_http_headers", "{ authorization = "+tomlString(p.AuthHeaderEnv)+" }")
+	}
+	if len(p.Headers) > 0 {
+		override(prefix+".http_headers", tomlInlineTable(p.Headers))
+	}
+	override(prefix+".requires_openai_auth", "false")
+	override(prefix+".wire_api", tomlString(p.WireAPI))
+	override(prefix+".base_url", tomlString(p.BaseURL))
+	if p.ModelCatalogURL != "" {
+		override(prefix+".model_catalog_url", tomlString(p.ModelCatalogURL))
+	}
 }
 
 // containerDetector reports whether the plugin is running inside a sofa sandbox
@@ -199,18 +270,23 @@ func resolveAuth(req *harnessv1.OpenSessionRequest, opts sessionOptions, contain
 	res.ProviderName = providerName
 	res.CodexHome = strings.TrimSpace(opts.CodexHome)
 
-	var authFields []string
+	spec := providerSpec{
+		Name:    providerName,
+		WireAPI: wireAPI,
+		BaseURL: strings.TrimSpace(provider.GetBaseUrl()),
+	}
+
 	apiKey := strings.TrimSpace(provider.GetApiKey())
-	bearer := strings.TrimSpace(provider.GetBearerToken())
+	token := strings.TrimSpace(provider.GetBearerToken())
 	switch {
-	case apiKey != "" && bearer != "":
+	case apiKey != "" && token != "":
 		return res, invalidArgument("model_provider must set exactly one of api_key or bearer_token")
 	case apiKey != "":
 		extra[providerKeyEnv] = apiKey
-		authFields = append(authFields, "env_key = "+tomlString(providerKeyEnv))
-	case bearer != "":
-		extra[providerAuthHeaderEnv] = "Bearer " + bearer
-		authFields = append(authFields, "env_http_headers = { authorization = "+tomlString(providerAuthHeaderEnv)+" }")
+		spec.EnvKey = providerKeyEnv
+	case token != "":
+		extra[providerAuthHeaderEnv] = "Bearer " + token
+		spec.AuthHeaderEnv = providerAuthHeaderEnv
 	default:
 		return res, authFailure(401, "model_provider requires api_key or bearer_token")
 	}
@@ -231,19 +307,15 @@ func resolveAuth(req *harnessv1.OpenSessionRequest, opts sessionOptions, contain
 		}
 		headers[key] = value
 	}
-	if len(headers) > 0 {
-		authFields = append(authFields, "http_headers = "+tomlInlineTable(headers))
-	}
-	authFields = append(authFields, "requires_openai_auth = false")
-	authFields = append(authFields, "wire_api = "+tomlString(wireAPI))
-	authFields = append(authFields, "base_url = "+tomlString(strings.TrimSpace(provider.GetBaseUrl())))
+	spec.Headers = headers
 	if catalog := strings.TrimSpace(opts.ModelCatalog); catalog != "" {
-		authFields = append(authFields, "model_catalog_url = "+tomlString(catalog))
+		spec.ModelCatalogURL = catalog
 	}
 
 	res.Mode = authModeProvider
 	res.ExtraEnv = extra
-	res.ProviderConfigToml = renderProviderTable(providerName, authFields)
+	res.Provider = spec
+	res.ProviderConfigToml = renderProviderTable(providerName, spec.fields())
 	return res, nil
 }
 

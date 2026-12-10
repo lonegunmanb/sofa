@@ -153,6 +153,7 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
             protocol_version=1,
             supported_provider_types=["anthropic"],
             supports_session_resume=True,
+            supports_session_fork=True,
             supports_mcp_servers=True,
             supports_mcp_resources=False,
             supports_skills=True,
@@ -175,9 +176,25 @@ class AgentHarnessServicer(harness_pb2_grpc.AgentHarnessServicer):
                     )
                 )
 
+        resume_session_id = (request.resume_session_id or "").strip()
+        fork_from_session_id = (request.fork_from_session_id or "").strip()
+        if resume_session_id and fork_from_session_id:
+            # Resuming the source and forking it in the same call would mutate the
+            # source transcript, which the sidecar contract forbids.
+            return harness_pb2.OpenSessionResponse(
+                error=harness_pb2.ErrorDetail(
+                    category=harness_pb2.ERROR_CATEGORY_INTERNAL,
+                    http_status_code=400,
+                    message=self._scrub(
+                        "resume_session_id and fork_from_session_id are mutually exclusive"
+                    ),
+                )
+            )
+
         params = SessionOpenParams(
             session_id=request.session_id,
-            resume_session_id=request.resume_session_id,
+            resume_session_id=resume_session_id,
+            fork_from_session_id=fork_from_session_id,
             model=request.model,
             profile=request.profile,
             reasoning_effort=request.reasoning_effort,

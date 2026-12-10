@@ -248,6 +248,7 @@ func (o *GRPCClientOpener) Capabilities(ctx context.Context) (Capabilities, erro
 		SupportsMCPServers:     resp.GetSupportsMcpServers(),
 		SupportsMCPResources:   resp.GetSupportsMcpResources(),
 		SupportsSkills:         resp.GetSupportsSkills(),
+		SupportsSessionFork:    resp.GetSupportsSessionFork(),
 	}, nil
 }
 
@@ -255,6 +256,12 @@ func (o *GRPCClientOpener) Capabilities(ctx context.Context) (Capabilities, erro
 func (o *GRPCClientOpener) Open(ctx context.Context, cfg SessionConfig) (Session, error) {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if strings.TrimSpace(cfg.ResumeSessionID) != "" && strings.TrimSpace(cfg.ForkFromSessionID) != "" {
+		return nil, fmt.Errorf(
+			"fork_from_session_id %q is mutually exclusive with resume_session_id %q",
+			cfg.ForkFromSessionID, cfg.ResumeSessionID,
+		)
 	}
 	req := toProtoOpenSessionRequest(cfg)
 	resp, err := o.rpcClient.OpenSession(ctx, req)
@@ -812,6 +819,7 @@ func toProtoOpenSessionRequest(cfg SessionConfig) *harnessv1.OpenSessionRequest 
 	req := &harnessv1.OpenSessionRequest{
 		SessionId:             cfg.SessionID,
 		ResumeSessionId:       cfg.ResumeSessionID,
+		ForkFromSessionId:     cfg.ForkFromSessionID,
 		Model:                 cfg.Model,
 		Profile:               cfg.Profile,
 		ReasoningEffort:       cfg.ReasoningEffort,
@@ -981,6 +989,30 @@ func fromProtoError(ed *harnessv1.ErrorDetail) *HarnessError {
 		HTTPStatusCode: ed.GetHttpStatusCode(),
 		Message:        ed.GetMessage(),
 	}
+}
+
+// IsUnsupportedCapability reports whether err carries the structured
+// ERROR_CATEGORY_UNSUPPORTED_CAPABILITY harness error. It unwraps, so callers never need to match
+// error strings when mapping unsupported features to HTTP 422.
+func IsUnsupportedCapability(err error) bool {
+	return hasErrorCategory(err, ErrorCategoryUnsupportedCapability)
+}
+
+// IsSessionNotFound reports whether err carries the structured
+// ERROR_CATEGORY_SESSION_NOT_FOUND harness error, for mapping to HTTP 404.
+func IsSessionNotFound(err error) bool {
+	return hasErrorCategory(err, ErrorCategorySessionNotFound)
+}
+
+func hasErrorCategory(err error, category ErrorCategory) bool {
+	if err == nil {
+		return false
+	}
+	var harnessErr *HarnessError
+	if !errors.As(err, &harnessErr) || harnessErr == nil {
+		return false
+	}
+	return harnessErr.Category == category
 }
 
 func fromProtoErrorCategory(c harnessv1.ErrorCategory) ErrorCategory {
