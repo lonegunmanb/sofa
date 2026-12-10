@@ -59,6 +59,11 @@ BUILTIN_TOOL_NAMES = (
 # Tools force-denied for read-only (QC) sessions; Agent/Task are included so a
 # sub-agent can never regain write access behind the parent's back.
 READ_ONLY_DENIED_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Agent", "Task")
+# Host tools are always eagerly loaded, so the CLI's synthetic tool-discovery
+# helper must never be offered: models that see it sometimes answer with raw
+# <tool_use> XML instead of a structured tool call. Denying it also removes it
+# from the model's context.
+ALWAYS_DENIED_TOOLS = ("ToolSearch",)
 WRITE_TOOL_NAMES = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookWrite"})
 
 
@@ -87,6 +92,7 @@ def select_tools(params: SessionOpenParams) -> list[str] | None:
 
 def select_disallowed_tools(params: SessionOpenParams) -> list[str]:
     denied = set(params.excluded_tools)
+    denied.update(ALWAYS_DENIED_TOOLS)
     if params.is_read_only:
         denied.update(READ_ONLY_DENIED_TOOLS)
     return sorted(denied)

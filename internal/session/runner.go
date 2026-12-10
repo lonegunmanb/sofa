@@ -279,6 +279,11 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		maxTurns = defaultMaxTurnsSafetyLimit
 	}
 
+	terminalTool := ToolSofaCompleteWork
+	if hasTerminate {
+		terminalTool = customTerminateToolName(cfg.ToolBindings)
+	}
+
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             sess,
 		Gates:               gates,
@@ -292,6 +297,7 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		AllowHumanPause:     true,
 		HasCustomTerminate:  hasTerminate,
 		IsQC:                false,
+		NativeTerminalTool:  terminalTool,
 	})
 	if err != nil {
 		return WorkResult{
@@ -415,6 +421,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 		OnEvent:             emit,
 		AllowHumanPause:     false,
 		IsQC:                true,
+		NativeTerminalTool:  ToolSofaQCSubmitVerdict,
 	})
 	if err != nil {
 		return QCResult{
@@ -579,6 +586,7 @@ func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (Arbit
 		OnEvent:             emit,
 		AllowHumanPause:     false,
 		ProtocolReminder:    arbitratorProtocolReminderPrompt(role),
+		NativeTerminalTool:  ArbitratorOpinionToolName,
 	})
 	result := ArbitratorResult{
 		SessionID:      sess.ID(),
@@ -664,6 +672,7 @@ func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (Neg
 		CheckInterval:       cfg.WatchdogCheckInterval,
 		OnEvent:             emit,
 		ProtocolReminder:    workNegotiationReminderPrompt(),
+		NativeTerminalTool:  ToolSofaQCRespondReview,
 	})
 	result := negotiationResultFromState(sess.ID(), outcome, state)
 	if err != nil {
@@ -731,6 +740,7 @@ func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (Negotia
 		CheckInterval:       cfg.WatchdogCheckInterval,
 		OnEvent:             emit,
 		ProtocolReminder:    qcNegotiationReminderPrompt(cfg.DisputedIssueIDs),
+		NativeTerminalTool:  ToolSofaQCResolveDisputes,
 	})
 	result := negotiationResultFromState(sess.ID(), outcome, state)
 	if err != nil {
@@ -756,6 +766,9 @@ type turnLoopParams struct {
 	HasCustomTerminate  bool
 	IsQC                bool
 	ProtocolReminder    string
+	// NativeTerminalTool names the phase's native terminal tool so the
+	// pseudo-XML corrective nudge can point at the real call.
+	NativeTerminalTool string
 }
 
 func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) {
@@ -763,6 +776,21 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 	nextPrompt := p.InitialPrompt
 	protocolAttempts := 0
 	turns := 0
+
+	// Collect the assistant's plain text so a model that prints pseudo tool-call
+	// XML (or mentions ToolSearch) instead of calling a native tool can be nudged
+	// before it burns the whole max_protocol_attempts budget.
+	var turnText strings.Builder
+	forwardEvent := p.OnEvent
+	p.OnEvent = func(ev runtime.Event) {
+		switch ev.Kind {
+		case runtime.EventAssistantMessage, runtime.EventAssistantMessageDelta:
+			turnText.WriteString(ev.Text)
+		}
+		if forwardEvent != nil {
+			forwardEvent(ev)
+		}
+	}
 
 	for turns < p.MaxTurns {
 		// Pre-turn interjections are merged into the single first prompt so a human message before the
@@ -781,7 +809,9 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 		wasCheckpointPending := p.Gates.CheckpointPending()
 		wasMustPause := p.Gates.MustPauseForHuman()
 
-		if err := runOneTurn(ctx, p, nextPrompt); err != nil {
+		turnText.Reset()
+		summary, err := runOneTurn(ctx, p, nextPrompt)
+		if err != nil {
 			return PhaseOutcome{}, err
 		}
 		turns++
@@ -791,6 +821,7 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 		}
 
 		acc := p.Gates.EndTurn()
+		pseudoTrigger := detectPseudoToolCall(turnAssistantText(summary.FinalContent, turnText.String()))
 
 		switch {
 		case p.Gates.CheckpointPending():
@@ -814,6 +845,13 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 			} else {
 				nextPrompt = workContinuationPrompt(p.HasCustomTerminate, acc.RejectedHandoffs > 0)
 			}
+		}
+
+		// A turn that emitted no structured tool call but printed pseudo tool-call
+		// syntax gets a targeted correction instead of the generic continuation
+		// reminder, while still consuming a protocol attempt.
+		if pseudoTrigger != pseudoToolCallNone && acc.BusinessToolCalls == 0 && acc.CheckpointCalls == 0 {
+			nextPrompt = pseudoToolCallNudgePrompt(pseudoTrigger, p.NativeTerminalTool)
 		}
 
 		if protocolAttempts > p.MaxProtocolAttempts {
@@ -916,15 +954,14 @@ func emitSessionWarning(onEvent func(runtime.Event), role string, round int, mod
 	})
 }
 
-func runOneTurn(ctx context.Context, p turnLoopParams, prompt string) error {
+func runOneTurn(ctx context.Context, p turnLoopParams, prompt string) (runtime.TurnSummary, error) {
 	p.Gates.BeginTurn()
-	_, err := p.RetryExec.RunTurnWithRetryAndWatchdog(ctx, p.Session, prompt, WatchdogTurnOptions{
+	return p.RetryExec.RunTurnWithRetryAndWatchdog(ctx, p.Session, prompt, WatchdogTurnOptions{
 		Gates:         p.Gates,
 		StallTimeout:  p.StallTimeout,
 		CheckInterval: p.CheckInterval,
 		OnEvent:       p.OnEvent,
 	})
-	return err
 }
 
 func buildRetryExecutor(policy provider.RetryPolicy, sleep func(context.Context, time.Duration) error, jitter func(time.Duration) time.Duration) (*RetryExecutor, error) {
@@ -1032,6 +1069,17 @@ func assembleSessionConfig(
 	cfg.PreToolUseHook = gates.PreToolUse
 	cfg.PostToolUseHook = gates.PostToolUse
 	return cfg
+}
+
+func customTerminateToolName(bindings []toolruntime.ToolBinding) string {
+	for _, b := range bindings {
+		if b.Terminate {
+			if name := b.EffectiveName(); name != "" {
+				return name
+			}
+		}
+	}
+	return ToolSofaCompleteWork
 }
 
 func collectAgentEscalatedFallbacks(fallbacks []workerspec.FallbackConfig) []string {

@@ -127,7 +127,12 @@ def test_read_only_session_denies_write_and_subagent_tools():
     denied = select_disallowed_tools(open_params(permission_mode="read_only"))
     for tool in ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Agent", "Task"):
         assert tool in denied, f"{tool} must be denied in QC"
-    assert select_disallowed_tools(open_params(permission_mode="default")) == []
+    assert select_disallowed_tools(open_params(permission_mode="default")) == ["ToolSearch"]
+
+
+def test_tool_search_is_denied_in_every_mode():
+    for mode in ("default", "read_only", "plan"):
+        assert "ToolSearch" in select_disallowed_tools(open_params(permission_mode=mode))
 
 
 def test_explicit_empty_allow_list_stays_empty():

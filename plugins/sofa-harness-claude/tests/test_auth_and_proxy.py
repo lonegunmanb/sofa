@@ -148,6 +148,25 @@ def test_inherited_anthropic_env_is_scrubbed():
     assert "ANTHROPIC_AUTH_TOKEN" not in resolution.child_env
 
 
+def test_child_env_pins_eager_tool_loading():
+    resolution = resolve_auth(
+        open_params(provider=provider_config(bearer="sk-x")),
+        is_container_fn=ALWAYS_CONTAINER,
+        environ={},
+    )
+    assert resolution.child_env["ENABLE_TOOL_SEARCH"] == "false"
+
+    overridden = resolve_auth(
+        open_params(
+            provider=provider_config(bearer="sk-x"),
+            harness_env={"ENABLE_TOOL_SEARCH": "auto:5"},
+        ),
+        is_container_fn=ALWAYS_CONTAINER,
+        environ={},
+    )
+    assert overridden.child_env["ENABLE_TOOL_SEARCH"] == "auto:5"
+
+
 @pytest.mark.parametrize("raw", ["", "auto", "host", "AUTO", " Host "])
 def test_parse_auth_mode_accepts_known_values(raw):
     assert parse_auth_mode({"auth_mode": raw}) in {"", "auto", "host"}
