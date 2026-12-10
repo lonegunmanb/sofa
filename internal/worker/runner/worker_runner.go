@@ -3065,17 +3065,17 @@ func formatGatekeeperFailurePrompt(f *sandboxruntime.GatekeeperFailure) string {
 		return ""
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Gatekeeper %q failed:\n", f.Name)
-	fmt.Fprintf(&b, "- command: %s\n", strings.Join(f.Command, " "))
+	fmt.Fprintf(&b, "Gatekeeper %q failed:\n", sandboxruntime.SanitizeProcessOutput(f.Name))
+	fmt.Fprintf(&b, "- command: %s\n", sandboxruntime.SanitizeProcessOutput(strings.Join(f.Command, " ")))
 	fmt.Fprintf(&b, "- exit_code: %d (expected %d, timed_out=%v)\n", f.ExitCode, f.ExpectedExitCode, f.TimedOut)
 	if len(f.DirtyFiles) > 0 {
-		fmt.Fprintf(&b, "- dirty_files: %s\n", strings.Join(f.DirtyFiles, ", "))
+		fmt.Fprintf(&b, "- dirty_files: %s\n", sandboxruntime.SanitizeProcessOutput(strings.Join(f.DirtyFiles, ", ")))
 	}
-	if strings.TrimSpace(f.Stdout) != "" {
-		fmt.Fprintf(&b, "- stdout:\n%s\n", strings.TrimSpace(f.Stdout))
+	if stdout := sandboxruntime.SanitizeProcessOutput(f.Stdout); strings.TrimSpace(stdout) != "" {
+		fmt.Fprintf(&b, "- stdout:\n%s\n", strings.TrimSpace(stdout))
 	}
-	if strings.TrimSpace(f.Stderr) != "" {
-		fmt.Fprintf(&b, "- stderr:\n%s\n", strings.TrimSpace(f.Stderr))
+	if stderr := sandboxruntime.SanitizeProcessOutput(f.Stderr); strings.TrimSpace(stderr) != "" {
+		fmt.Fprintf(&b, "- stderr:\n%s\n", strings.TrimSpace(stderr))
 	}
 	return strings.TrimSpace(b.String())
 }

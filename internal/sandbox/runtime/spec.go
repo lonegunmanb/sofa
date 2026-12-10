@@ -962,8 +962,8 @@ func appendGatekeeperResult(spec GatekeeperRunSpec, name string, exitCode int, s
 		return
 	}
 	*spec.Results = append(*spec.Results, GatekeeperRunResult{
-		Name:       name,
+		Name:       SanitizeProcessOutput(name),
 		ExitCode:   exitCode,
-		OutputTail: gatekeeperOutputTail(stdout, stderr),
+		OutputTail: SanitizeProcessOutput(gatekeeperOutputTail(stdout, stderr)),
 	})
 }

@@ -1064,16 +1064,16 @@ func (e *PodmanEngine) ExecStream(ctx context.Context, containerName, workDir st
 	if stdoutStream == nil && stderrStream == nil {
 		stdout, stderr, exitCode, runErr := e.cmdRunner().Run(ctx, cliBin, args, stdin)
 		if runErr == nil {
-			return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
+			return newExecResult(stdout, stderr, exitCode), nil
 		}
 		if ctx.Err() != nil {
-			return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, ctx.Err()
+			return newExecResult(stdout, stderr, exitCode), ctx.Err()
 		}
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) || exitCode >= 0 {
-			return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: exitCode}, nil
+			return newExecResult(stdout, stderr, exitCode), nil
 		}
-		return ExecResult{Stdout: stdout, Stderr: stderr, ExitCode: -1}, fmt.Errorf("container exec %q: %w", containerName, runErr)
+		return newExecResult(stdout, stderr, -1), fmt.Errorf("container exec %q: %w", containerName, runErr)
 	}
 
 	stdoutBuf := NewCappedBuffer(DefaultMaxCapturedStdioBytes + 1)
@@ -1098,7 +1098,7 @@ func (e *PodmanEngine) ExecStream(ctx context.Context, containerName, workDir st
 		exitCode, runErr = bufferedExit, bufferedErr
 	}
 
-	result := ExecResult{Stdout: stdoutBuf.String(), Stderr: stderrBuf.String(), ExitCode: exitCode}
+	result := newExecResult(stdoutBuf.String(), stderrBuf.String(), exitCode)
 	if runErr == nil {
 		return result, nil
 	}
@@ -1382,7 +1382,7 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 	}
 
 	if timedOut || exitCode != gk.ExpectExitCode || len(dirtyFiles) > 0 {
-		return &GatekeeperFailure{
+		return newGatekeeperFailure(GatekeeperFailure{
 			Name:             gk.Name,
 			Command:          slices.Clone(cmd),
 			ExitCode:         exitCode,
@@ -1391,7 +1391,7 @@ func (e *PodmanEngine) runGatekeeper(ctx context.Context, spec GatekeeperRunSpec
 			DirtyFiles:       dirtyFiles,
 			Stdout:           stdout,
 			Stderr:           stderr,
-		}, nil
+		}), nil
 	}
 
 	appendGatekeeperResult(spec, gk.Name, exitCode, stdout, stderr)
@@ -1432,7 +1432,7 @@ func (e *PodmanEngine) execGatekeeper(ctx context.Context, spec GatekeeperRunSpe
 	}
 
 	if timedOut || result.ExitCode != gk.ExpectExitCode {
-		return &GatekeeperFailure{
+		return newGatekeeperFailure(GatekeeperFailure{
 			Name:             gk.Name,
 			Command:          slices.Clone(cmd),
 			ExitCode:         result.ExitCode,
@@ -1440,7 +1440,7 @@ func (e *PodmanEngine) execGatekeeper(ctx context.Context, spec GatekeeperRunSpe
 			TimedOut:         timedOut,
 			Stdout:           result.Stdout,
 			Stderr:           result.Stderr,
-		}, nil
+		}), nil
 	}
 
 	appendGatekeeperResult(spec, gk.Name, result.ExitCode, result.Stdout, result.Stderr)
