@@ -21,10 +21,10 @@ import (
 )
 
 const (
-	// DefaultMaxSingleFileBytes limits each unpacked plugin ZIP entry to 128 MiB.
-	DefaultMaxSingleFileBytes int64 = 128 << 20
-	// DefaultMaxTotalBytes limits total uncompressed plugin ZIP bytes to 512 MiB.
-	DefaultMaxTotalBytes int64 = 512 << 20
+	// DefaultMaxSingleFileBytes limits each unpacked plugin ZIP entry to 512 MiB.
+	DefaultMaxSingleFileBytes int64 = 512 << 20
+	// DefaultMaxTotalBytes limits total uncompressed plugin ZIP bytes to 1 GiB.
+	DefaultMaxTotalBytes int64 = 1 << 30
 	// DefaultMaxEntries limits total entries in a plugin ZIP archive.
 	DefaultMaxEntries = 20000
 

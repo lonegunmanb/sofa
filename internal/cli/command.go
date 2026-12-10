@@ -20,6 +20,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/project"
 	"github.com/lonegunmanb/sofa/internal/sysinfo"
 	"github.com/lonegunmanb/sofa/internal/variableschema"
+	"github.com/lonegunmanb/sofa/internal/version"
 	"github.com/spf13/cobra"
 )
 
@@ -168,6 +169,7 @@ func NewCommand(opts Options) *cobra.Command {
 	root := &cobra.Command{
 		Use:           "sofa",
 		Short:         "Plan and package software factory workflows",
+		Version:       version.Version,
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(command *cobra.Command, _ []string) error {
@@ -198,6 +200,7 @@ func NewCommand(opts Options) *cobra.Command {
 		newDecisionsCommand(opts),
 		newWorkersCommand(opts),
 		newMCPCommand(opts),
+		newVersionCommand(),
 	)
 	return root
 }
