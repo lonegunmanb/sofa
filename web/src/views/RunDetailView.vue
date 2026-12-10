@@ -43,6 +43,7 @@ const EMPTY_LOGS: LogEvent[] = []
 const run = shallowRef<RunDetailResponse | null>(null)
 const loading = ref(false)
 const errorMessage = ref('')
+const noticeMessage = ref('')
 /** Async delete acknowledgement in flight: the Delete buttons are disabled and show `Deleting…`. */
 const deleting = ref(false)
 const revealSensitive = ref(false)
@@ -694,11 +695,24 @@ watch(
  * Run actions
  * ------------------------------------------------------------------------------------------- */
 
-async function handlePause(mode: 'planned' | 'immediate') {
+async function handlePause() {
   errorMessage.value = ''
+  noticeMessage.value = ''
   mobileMenuOpen.value = false
   try {
-    await pauseRun(props.runId, mode)
+    await pauseRun(props.runId)
+    await loadRun()
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : 'Pause failed'
+  }
+}
+
+async function handlePauseImmediate() {
+  errorMessage.value = ''
+  noticeMessage.value = ''
+  mobileMenuOpen.value = false
+  try {
+    await pauseRun(props.runId, { immediate: true })
     await loadRun()
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Pause failed'
@@ -707,10 +721,15 @@ async function handlePause(mode: 'planned' | 'immediate') {
 
 async function handleResume() {
   errorMessage.value = ''
+  noticeMessage.value = ''
   mobileMenuOpen.value = false
   try {
-    await resumeRun(props.runId)
+    // Keep the raw response: existing tests stub `resumeRun` with `undefined`.
+    const res = await resumeRun(props.runId)
     await loadRun()
+    if (res?.queued) {
+      noticeMessage.value = 'Resume queued: the run will resume automatically once it is paused'
+    }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Resume failed'
   }
@@ -819,9 +838,21 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
         <button type="button" data-testid="side-drawer-toggle" @click="toggleSideDrawer">
           Variables / Outputs
         </button>
-        <button type="button" class="warn" @click="handlePause('planned')">Pause (Planned)</button>
-        <button type="button" class="danger" @click="handlePause('immediate')">
-          Pause (Immediate)
+        <button
+          v-if="run && ['PENDING', 'RUNNING', 'WAITING_HUMAN'].includes(run.status)"
+          type="button"
+          class="warn"
+          @click="handlePause"
+        >
+          Pause
+        </button>
+        <button
+          v-if="run && ['PENDING', 'RUNNING', 'WAITING_HUMAN', 'PAUSING'].includes(run.status)"
+          type="button"
+          class="danger"
+          @click="handlePauseImmediate"
+        >
+          Pause Immediate
         </button>
         <button type="button" class="primary" @click="handleResume">Resume</button>
         <button
@@ -861,9 +892,21 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
             <button type="button" data-testid="side-drawer-toggle-mobile" @click="toggleSideDrawer(); mobileMenuOpen = false">
               Variables / Outputs
             </button>
-            <button type="button" class="warn" @click="handlePause('planned')">Pause (Planned)</button>
-            <button type="button" class="danger" @click="handlePause('immediate')">
-              Pause (Immediate)
+            <button
+              v-if="run && ['PENDING', 'RUNNING', 'WAITING_HUMAN'].includes(run.status)"
+              type="button"
+              class="warn"
+              @click="handlePause"
+            >
+              Pause
+            </button>
+            <button
+              v-if="run && ['PENDING', 'RUNNING', 'WAITING_HUMAN', 'PAUSING'].includes(run.status)"
+              type="button"
+              class="danger"
+              @click="handlePauseImmediate"
+            >
+              Pause Immediate
             </button>
             <button type="button" class="primary" @click="handleResume">Resume</button>
             <button
@@ -882,6 +925,7 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
     </header>
 
     <p v-if="errorMessage" class="error-banner">{{ errorMessage }}</p>
+    <p v-if="noticeMessage" class="notice-banner">{{ noticeMessage }}</p>
 
     <div v-if="hotNodes.length" class="beacon-rail" data-testid="beacon-rail">
       <button
@@ -1092,6 +1136,15 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
   border: 1px solid var(--danger);
   border-radius: 8px;
   color: #fca5a5;
+}
+
+.notice-banner {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  color: var(--accent);
+  background: rgba(56, 189, 248, 0.08);
 }
 
 .beacon-rail {

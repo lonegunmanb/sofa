@@ -68,6 +68,13 @@ function rowButton(wrapper: ReturnType<typeof mount>, label: string) {
   return btn
 }
 
+
+function rowButtonAt(wrapper: ReturnType<typeof mount>, rowIndex: number, label: string) {
+  const row = wrapper.findAll('tbody tr')[rowIndex]
+  if (!row) throw new Error(`row ${rowIndex} not found`)
+  return row.findAll('button').find((b) => b.text() === label) ?? null
+}
+
 describe('RunsView delete run', () => {
   it('disables the row immediately and flips it to DELETING once acknowledged', async () => {
     const pending = deferred<unknown>()
@@ -80,7 +87,7 @@ describe('RunsView delete run', () => {
     const inFlight = rowButton(wrapper, 'Deleting…')
     expect(inFlight.attributes('disabled')).toBeDefined()
     expect(rowButton(wrapper, 'Pause').attributes('disabled')).toBeDefined()
-    expect(rowButton(wrapper, 'Immediate').attributes('disabled')).toBeDefined()
+    expect(rowButton(wrapper, 'Pause Immediate').attributes('disabled')).toBeDefined()
     expect(rowButton(wrapper, 'Resume').attributes('disabled')).toBeDefined()
     expect(apiMocks.deleteRun).toHaveBeenCalledWith('run-1')
     expect(wrapper.text()).not.toContain('DELETING')
@@ -158,5 +165,112 @@ describe('RunsView delete run', () => {
     pending.resolve({ deleted: false, status: 'DELETING' })
     await flushPromises()
     expect(wrapper.find('.status-DELETING').text()).toBe('DELETING')
+  })
+})
+
+
+describe('RunsView pause and resume', () => {
+  it('renders Pause and Pause Immediate for a RUNNING run', async () => {
+    const wrapper = await mountView([runSummary({ status: 'RUNNING' })])
+
+    expect(wrapper.text()).toContain('Pause')
+    expect(wrapper.text()).toContain('Pause Immediate')
+    expect(wrapper.text()).not.toContain('Planned')
+    expect(wrapper.text()).not.toContain(['Pause', '(Immediate)'].join(' '))
+    expect(rowButtonAt(wrapper, 0, 'Pause')).not.toBeNull()
+    expect(rowButtonAt(wrapper, 0, 'Pause Immediate')).not.toBeNull()
+    wrapper.unmount()
+  })
+
+  it('hides Pause but keeps Pause Immediate for a PAUSING run', async () => {
+    const wrapper = await mountView([runSummary({ status: 'PAUSING' })])
+
+    expect(rowButtonAt(wrapper, 0, 'Pause')).toBeNull()
+    expect(rowButtonAt(wrapper, 0, 'Pause Immediate')).not.toBeNull()
+    wrapper.unmount()
+  })
+
+  it('Pause click calls pauseRun without grace', async () => {
+    const wrapper = await mountView([runSummary({ status: 'RUNNING' })])
+
+    await rowButtonAt(wrapper, 0, 'Pause')!.trigger('click')
+    await flushPromises()
+
+    expect(apiMocks.pauseRun).toHaveBeenCalledTimes(1)
+    expect(apiMocks.pauseRun.mock.calls[0]).toHaveLength(1)
+    expect(apiMocks.pauseRun).toHaveBeenCalledWith('run-1')
+    wrapper.unmount()
+  })
+
+  it('Pause Immediate click calls pauseRun with immediate', async () => {
+    const wrapper = await mountView([runSummary({ status: 'RUNNING' })])
+
+    await rowButtonAt(wrapper, 0, 'Pause Immediate')!.trigger('click')
+    await flushPromises()
+
+    expect(apiMocks.pauseRun).toHaveBeenCalledWith('run-1', { immediate: true })
+    wrapper.unmount()
+  })
+
+  it('Resume shows queued notice that survives a reload', async () => {
+    apiMocks.resumeRun.mockResolvedValue({ queued: true })
+    const wrapper = await mountView([runSummary({ status: 'PAUSING' })])
+
+    await rowButtonAt(wrapper, 0, 'Resume')!.trigger('click')
+    await flushPromises()
+
+    const notice = wrapper.find('.notice-banner')
+    expect(notice.text()).toBe('Resume queued: the run will resume automatically once it is paused')
+
+    // A WebSocket burst schedules another list reload; the informational notice must survive it.
+    const handler = apiMocks.connectWS.mock.calls[0][1] as (ev: {
+      topic: string
+      timestamp: string
+      payload: Record<string, unknown>
+    }) => void
+    handler({ topic: 'sofa.run.events', timestamp: '2026-12-10T00:00:00Z', payload: {} })
+    await new Promise((resolve) => setTimeout(resolve, 400))
+    await flushPromises()
+
+    expect(apiMocks.listRuns.mock.calls.length).toBeGreaterThanOrEqual(3)
+    expect(wrapper.find('.notice-banner').text()).toBe(
+      'Resume queued: the run will resume automatically once it is paused'
+    )
+    expect(wrapper.find('.error-banner').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('Resume with undefined response does not throw', async () => {
+    apiMocks.resumeRun.mockReturnValue(undefined)
+    const wrapper = await mountView([runSummary({ status: 'PAUSING' })])
+
+    await rowButtonAt(wrapper, 0, 'Resume')!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.error-banner').exists()).toBe(false)
+    expect(wrapper.find('.notice-banner').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('Pause buttons are gated by status', async () => {
+    const wrapper = await mountView([
+      runSummary({ run_id: 'run-pending', status: 'PENDING' }),
+      runSummary({ run_id: 'run-waiting', status: 'WAITING_HUMAN' }),
+      runSummary({ run_id: 'run-paused', status: 'PAUSED' }),
+      runSummary({ run_id: 'run-succeeded', status: 'SUCCEEDED' }),
+      runSummary({ run_id: 'run-pausing', status: 'PAUSING' })
+    ])
+
+    expect(rowButtonAt(wrapper, 0, 'Pause')).not.toBeNull()
+    expect(rowButtonAt(wrapper, 0, 'Pause Immediate')).not.toBeNull()
+    expect(rowButtonAt(wrapper, 1, 'Pause')).not.toBeNull()
+    expect(rowButtonAt(wrapper, 1, 'Pause Immediate')).not.toBeNull()
+    expect(rowButtonAt(wrapper, 2, 'Pause')).toBeNull()
+    expect(rowButtonAt(wrapper, 2, 'Pause Immediate')).toBeNull()
+    expect(rowButtonAt(wrapper, 3, 'Pause')).toBeNull()
+    expect(rowButtonAt(wrapper, 3, 'Pause Immediate')).toBeNull()
+    expect(rowButtonAt(wrapper, 4, 'Pause')).toBeNull()
+    expect(rowButtonAt(wrapper, 4, 'Pause Immediate')).not.toBeNull()
+    wrapper.unmount()
   })
 })

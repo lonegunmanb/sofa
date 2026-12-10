@@ -128,17 +128,31 @@ export async function getRun(runId: string, revealSensitive = false): Promise<Ru
   return apiJSON<RunDetailResponse>(`/api/v1/runs/${encodeURIComponent(runId)}${q}`)
 }
 
-export async function pauseRun(runId: string, mode: 'planned' | 'immediate'): Promise<void> {
-  await apiJSON(`/api/v1/runs/${encodeURIComponent(runId)}/pause?mode=${mode}`, {
+/** Cooperative pause by default; `immediate` upgrades it to a forced termination. */
+export async function pauseRun(
+  runId: string,
+  options?: { graceSeconds?: number; immediate?: boolean }
+): Promise<void> {
+  const body: Record<string, number | boolean> = {}
+  if (options?.graceSeconds !== undefined) {
+    body.grace_seconds = options.graceSeconds
+  }
+  if (options?.immediate !== undefined) {
+    body.immediate = options.immediate
+  }
+  await apiJSON(`/api/v1/runs/${encodeURIComponent(runId)}/pause`, {
     method: 'POST',
-    body: JSON.stringify({ mode })
+    body: JSON.stringify(body)
   })
 }
 
-export async function resumeRun(runId: string): Promise<void> {
-  await apiJSON(`/api/v1/runs/${encodeURIComponent(runId)}/resume`, {
-    method: 'POST'
-  })
+/** `queued` means the run is still `PAUSING` and will resume once it settles. */
+export async function resumeRun(runId: string): Promise<{ queued: boolean }> {
+  const resp = await apiJSON<{ queued?: boolean }>(
+    `/api/v1/runs/${encodeURIComponent(runId)}/resume`,
+    { method: 'POST' }
+  )
+  return { queued: resp?.queued === true }
 }
 
 /**
