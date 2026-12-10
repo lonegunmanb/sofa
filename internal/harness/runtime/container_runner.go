@@ -75,7 +75,7 @@ func newContainerRunner(
 	if strings.EqualFold(override, strings.TrimSpace(baseLayout.Sandbox.Runtime)) {
 		override = ""
 	}
-	backend, err := sandboxruntime.ResolveContainerBackend(baseLayout.Sandbox.Runtime, override)
+	backend, err := sandboxruntime.ResolveSandboxBackend(baseLayout.Sandbox, override)
 	if err != nil {
 		return nil, err
 	}

@@ -23,6 +23,36 @@ type ContainerBackend struct {
 	IsolatedKernel         bool
 }
 
+// ResolveSandboxBackend maps a whole `sandbox` configuration onto the container CLI and OCI runtime
+// that must serve it. Unlike ResolveContainerBackend it also honors the optional driver attribute of
+// an isolated-kernel sandbox, so `runtime = "katacontainer", driver = "docker"` drives Kata through
+// the Docker CLI while keeping the identical OCI runtime and isolation flags.
+func ResolveSandboxBackend(cfg sandboxspec.SandboxConfig, explicitRuntimeBin string) (ContainerBackend, error) {
+	b, err := ResolveContainerBackend(cfg.Runtime, explicitRuntimeBin)
+	if err != nil {
+		return ContainerBackend{}, err
+	}
+	if !sandboxspec.IsIsolatedKernelRuntime(cfg.Runtime) {
+		return b, nil
+	}
+	switch driver := cfg.EffectiveKataDriver(); driver {
+	case "", sandboxspec.KataNerdctlDriver:
+		return b, nil
+	case sandboxspec.KataDockerDriver:
+		// An explicit runtime-bin override keeps its precedence over the driver, matching the
+		// ResolveContainerBackend contract.
+		if override := strings.TrimSpace(explicitRuntimeBin); override == "" {
+			b.CLIBin = sandboxspec.KataDockerDriver
+		}
+		return b, nil
+	default:
+		return ContainerBackend{}, fmt.Errorf(
+			"unsupported sandbox driver %q for runtime %q: want %q or %q",
+			driver, cfg.Runtime, sandboxspec.KataNerdctlDriver, sandboxspec.KataDockerDriver,
+		)
+	}
+}
+
 // ResolveContainerBackend maps a `sandbox.runtime` value onto the container CLI and OCI runtime
 // that must serve it. explicitRuntimeBin overrides only CLIBin so flag semantics stay predictable.
 func ResolveContainerBackend(sandboxRuntime, explicitRuntimeBin string) (ContainerBackend, error) {

@@ -163,3 +163,69 @@ func quoteAll(values []string) []string {
 	}
 	return quoted
 }
+
+// katacontainerSandboxHCLWithDriver renders a valid Kata sandbox that pins the optional driver, so
+// planner tests can assert the Issue #40 mount budget follows the effective CLI.
+func katacontainerSandboxHCLWithDriver(driver string) string {
+	driverLine := ""
+	if driver != "" {
+		driverLine = fmt.Sprintf("\n  driver  = %q", driver)
+	}
+	return fmt.Sprintf(`
+sandbox "env" {
+  runtime = "katacontainer"
+  image   = "ghcr.io/example/base:1"
+  network = "bridge"%s
+}
+`, driverLine)
+}
+
+func planWorkerWithKataDriverWritablePaths(t *testing.T, driver string, paths []string) (*SofaConfig, error) {
+	t.Helper()
+	dir := t.TempDir()
+	writePlannerFile(t, filepath.Join(dir, "workflow.sofa.hcl"), `
+source "project" {
+  url    = "https://github.com/example/project.git"
+  branch = "main"
+}
+`+katacontainerSandboxHCLWithDriver(driver)+`
+harness "local" {}
+
+worker "work" {
+  upstream      = { source = source.project, ref = "main" }
+  model         = "test-model"
+  system_prompt = "do work"
+`+mountBudgetWritablePathsHCL(paths)+`
+}
+`)
+	cfg := newTestPlanner(t, dir, nil)
+	initPlanner(t, cfg, dir)
+	return cfg, cfg.RunPlan()
+}
+
+// TestPlanKataDockerDriverSkipsNerdctlMountBudget pins Issue #48 x Issue #40: a docker-driven Kata
+// sandbox does not store mounts in the containerd `nerdctl/mounts` label, so the 4 KiB budget must
+// never reject it.
+func TestPlanKataDockerDriverSkipsNerdctlMountBudget(t *testing.T) {
+	t.Parallel()
+
+	_, err := planWorkerWithKataDriverWritablePaths(t, "docker", mountBudgetPaths(20))
+	require.NoError(t, err)
+}
+
+// TestPlanKataNerdctlDriverEnforcesMountBudget keeps the Issue #40 gate for the default and explicit
+// nerdctl driver.
+func TestPlanKataNerdctlDriverEnforcesMountBudget(t *testing.T) {
+	t.Parallel()
+
+	for _, driver := range []string{"", "nerdctl"} {
+		driver := driver
+		t.Run("driver="+driver, func(t *testing.T) {
+			t.Parallel()
+
+			_, err := planWorkerWithKataDriverWritablePaths(t, driver, mountBudgetPaths(20))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "nerdctl/mounts")
+		})
+	}
+}

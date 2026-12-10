@@ -153,32 +153,45 @@ func TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints(t *te
 			"podman must not gain an implicit constraint: stub tests carry no runtime attribute")
 	})
 
-	t.Run("container runtimes inject exactly one runtime constraint", func(t *testing.T) {
+	t.Run("docker and nerdctl inject exactly one runtime constraint", func(t *testing.T) {
+		t.Parallel()
+		for _, rt := range []string{"docker", "nerdctl"} {
+			demand := spec.SchedulerDemandFor(spec.SandboxConfig{Runtime: rt})
+			require.Equal(t, []wontonsched.Constraint{{
+				LTarget: "runtime",
+				Operand: "set_contains",
+				RTarget: rt,
+			}}, demand.Constraints)
+		}
+	})
+
+	t.Run("katacontainer injects runtime plus the effective driver", func(t *testing.T) {
 		t.Parallel()
 		cases := []struct {
 			name string
 			cfg  spec.SandboxConfig
+			want string
 		}{
-			{name: "docker", cfg: spec.SandboxConfig{Runtime: "docker"}},
-			{name: "nerdctl", cfg: spec.SandboxConfig{Runtime: "nerdctl"}},
-			{name: "katacontainer", cfg: spec.SandboxConfig{Runtime: "katacontainer"}},
+			{name: "default driver", cfg: spec.SandboxConfig{Runtime: "katacontainer"}, want: "nerdctl"},
+			{name: "explicit nerdctl", cfg: spec.SandboxConfig{Runtime: "katacontainer", Driver: "nerdctl"}, want: "nerdctl"},
+			{name: "explicit docker", cfg: spec.SandboxConfig{Runtime: "katacontainer", Driver: "docker"}, want: "docker"},
 			{
 				name: "katacontainer with nesting",
 				cfg: spec.SandboxConfig{
 					Runtime:          "katacontainer",
 					ContainerNesting: &spec.ContainerNestingSpec{Runtime: "docker"},
 				},
+				want: "nerdctl",
 			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
 				demand := spec.SchedulerDemandFor(tc.cfg)
-				require.Equal(t, []wontonsched.Constraint{{
-					LTarget: "runtime",
-					Operand: "set_contains",
-					RTarget: tc.cfg.Runtime,
-				}}, demand.Constraints, "isolated kernels must never auto-lock cpu.nested_virt")
+				require.Equal(t, []wontonsched.Constraint{
+					{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"},
+					{LTarget: spec.AttrKataDriver, Operand: "set_contains", RTarget: tc.want},
+				}, demand.Constraints, "isolated kernels must never auto-lock cpu.nested_virt")
 			})
 		}
 	})
@@ -195,11 +208,12 @@ func TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints(t *te
 		})
 		require.Equal(t, []wontonsched.Constraint{
 			{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"},
+			{LTarget: spec.AttrKataDriver, Operand: "set_contains", RTarget: "nerdctl"},
 			{LTarget: "cpu.nested_virt", Operand: "=", RTarget: "true"},
 		}, demand.Constraints)
 
 		runtimeConstraint := demand.Constraints[0]
-		nestedVirtConstraint := demand.Constraints[1]
+		nestedVirtConstraint := demand.Constraints[2]
 		assert.True(t, runtimeConstraint.Evaluate(map[string]string{
 			"runtime":         "katacontainer,nerdctl",
 			"cpu.nested_virt": "false",
@@ -224,11 +238,10 @@ func TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints(t *te
 				Value:     "katacontainer",
 			}},
 		})
-		require.Equal(t, []wontonsched.Constraint{{
-			LTarget: "runtime",
-			Operand: "set_contains",
-			RTarget: "katacontainer",
-		}}, demand.Constraints)
+		require.Equal(t, []wontonsched.Constraint{
+			{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"},
+			{LTarget: spec.AttrKataDriver, Operand: "set_contains", RTarget: "nerdctl"},
+		}, demand.Constraints)
 
 		// A different runtime predicate is not a duplicate and keeps its user order.
 		demand = spec.SchedulerDemandFor(spec.SandboxConfig{
@@ -240,7 +253,38 @@ func TestSchedulerDemandForImplicitRuntimeAndExplicitNestedVirtConstraints(t *te
 		})
 		require.Equal(t, []wontonsched.Constraint{
 			{LTarget: "runtime", Operand: "set_contains", RTarget: "katacontainer"},
+			{LTarget: spec.AttrKataDriver, Operand: "set_contains", RTarget: "nerdctl"},
 			{LTarget: "runtime", Operand: "is_set", RTarget: ""},
 		}, demand.Constraints)
 	})
+}
+
+// TestSchedulerDemandForKataDriverNeverCrossSchedules pins the driver-aware placement contract:
+// a docker-driven Kata sandbox can never run on a nerdctl-only worker and vice versa.
+func TestSchedulerDemandForKataDriverNeverCrossSchedules(t *testing.T) {
+	t.Parallel()
+
+	matches := func(cfg spec.SandboxConfig, attrs map[string]string) bool {
+		for _, c := range spec.SchedulerDemandFor(cfg).Constraints {
+			if !c.Evaluate(attrs) {
+				return false
+			}
+		}
+		return true
+	}
+
+	docker := spec.SandboxConfig{Runtime: "katacontainer", Driver: "docker"}
+	nerdctl := spec.SandboxConfig{Runtime: "katacontainer"}
+
+	dockerOnly := map[string]string{"runtime": "docker,katacontainer", "kata.driver": "docker"}
+	nerdctlOnly := map[string]string{"runtime": "katacontainer,nerdctl", "kata.driver": "nerdctl"}
+	both := map[string]string{"runtime": "docker,katacontainer,nerdctl", "kata.driver": "docker,nerdctl"}
+
+	assert.True(t, matches(docker, dockerOnly), "docker driver must accept a docker-only worker")
+	assert.True(t, matches(docker, both), "docker driver must accept a dual-driver worker")
+	assert.False(t, matches(docker, nerdctlOnly), "docker driver must reject a nerdctl-only worker")
+
+	assert.True(t, matches(nerdctl, nerdctlOnly), "the default nerdctl driver must keep matching nerdctl workers")
+	assert.True(t, matches(nerdctl, both))
+	assert.False(t, matches(nerdctl, dockerOnly), "the default nerdctl driver must reject a docker-only worker")
 }

@@ -1876,22 +1876,25 @@ func TestPodmanEngineMultiRuntimeDispatch(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
+		name            string
 		runtimeName     string
+		driver          string
 		wantBin         string
 		wantOCIRuntime  string
 		wantHTTPProxy   bool
 		wantPluginMount bool
 		wantPortPublish bool
 	}{
-		{sandboxspec.PodmanRuntime, "podman", "", true, true, false},
-		{sandboxspec.DockerRuntime, "docker", "", false, true, false},
-		{sandboxspec.NerdctlRuntime, "nerdctl", "", false, true, false},
-		{sandboxspec.KataRuntime, "nerdctl", runtime.KataOCIRuntime, false, false, true},
+		{sandboxspec.PodmanRuntime, sandboxspec.PodmanRuntime, "", "podman", "", true, true, false},
+		{sandboxspec.DockerRuntime, sandboxspec.DockerRuntime, "", "docker", "", false, true, false},
+		{sandboxspec.NerdctlRuntime, sandboxspec.NerdctlRuntime, "", "nerdctl", "", false, true, false},
+		{sandboxspec.KataRuntime, sandboxspec.KataRuntime, "", "nerdctl", runtime.KataOCIRuntime, false, false, true},
+		{sandboxspec.KataRuntime + "-docker-driver", sandboxspec.KataRuntime, sandboxspec.KataDockerDriver, "docker", runtime.KataOCIRuntime, false, false, true},
 	}
 
 	for _, tc := range cases {
 		tc := tc
-		t.Run(tc.runtimeName, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			runner := &multiRuntimeRunner{handler: func(_ context.Context, _ string, args []string) (string, string, int, error) {
@@ -1903,8 +1906,8 @@ func TestPodmanEngineMultiRuntimeDispatch(t *testing.T) {
 			engine := runtime.NewPodmanEngine(runtime.PodmanEngineOptions{Runner: runner})
 
 			spec := nodeContainerSpecForTest(t, "linux")
-			spec.Sandbox = sandboxspec.SandboxConfig{Runtime: tc.runtimeName, Image: "alpine:latest", Network: "bridge"}
-			spec.ContainerName = "sofa-mr-" + tc.runtimeName
+			spec.Sandbox = sandboxspec.SandboxConfig{Runtime: tc.runtimeName, Driver: tc.driver, Image: "alpine:latest", Network: "bridge"}
+			spec.ContainerName = "sofa-mr-" + tc.name
 			spec.PublishPluginPort = true
 
 			handle, err := engine.StartNodeContainer(t.Context(), spec)
@@ -2053,9 +2056,12 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 	cases := []struct {
 		name           string
 		sandboxRuntime string
+		driver         string
 		wantOCIRuntime string
+		wantBin        string
 	}{
-		{"katacontainer", sandboxspec.KataRuntime, "io.containerd.kata.v2"},
+		{"katacontainer", sandboxspec.KataRuntime, "", "io.containerd.kata.v2", "nerdctl"},
+		{"katacontainer-docker-driver", sandboxspec.KataRuntime, sandboxspec.KataDockerDriver, "io.containerd.kata.v2", "docker"},
 	}
 
 	for _, tc := range cases {
@@ -2065,6 +2071,7 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			ws := newFakeGitDir(t)
 			mainName := "sofa-worker-iso-" + tc.name
 			cfg := nestingSandboxConfig(tc.sandboxRuntime, "docker")
+			cfg.Driver = tc.driver
 			cfg.ContainerNesting.Image = sandboxspec.DefaultNestedIsolatedDockerImg
 			// A config that still claims privileged must be neutralised: the isolated kernel has a
 			// hard, hardware-verified red line against --privileged.
@@ -2084,7 +2091,7 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 				return len(call.args) >= 3 && call.args[0] == "network" && call.args[1] == "create"
 			})
 			require.NotEqual(t, -1, networkIdx, "the dedicated bridge must be created: %v", runner.calls)
-			assert.Equal(t, "nerdctl", runner.calls[networkIdx].bin)
+			assert.Equal(t, tc.wantBin, runner.calls[networkIdx].bin)
 			netName := runner.calls[networkIdx].args[2]
 			require.Regexp(t, `^sofa-net-[0-9a-f]{12}$`, netName)
 			suffix := strings.TrimPrefix(netName, "sofa-net-")
@@ -2110,7 +2117,7 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 
 			sidecarCall := runner.calls[sidecarIdx]
 			sidecarArgs := sidecarCall.args
-			assert.Equal(t, "nerdctl", sidecarCall.bin, "only nerdctl can start an isolated-kernel sidecar")
+			assert.Equal(t, tc.wantBin, sidecarCall.bin, "the sidecar must use the sandbox driver CLI")
 			assert.Contains(t, sidecarArgs, "-d")
 			assertFlagPair(t, sidecarArgs, "--name", sidecarName)
 			assertFlagPair(t, sidecarArgs, "--network", netName)
@@ -2193,7 +2200,7 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			})
 			require.NotEqual(t, -1, primaryIdx, "the primary container starts only after the probe")
 			primaryCall := runner.calls[primaryIdx]
-			assert.Equal(t, "nerdctl", primaryCall.bin)
+			assert.Equal(t, tc.wantBin, primaryCall.bin)
 			primaryArgs := primaryCall.args
 			assertFlagPair(t, primaryArgs, "--network", netName)
 			assert.False(t, slices.ContainsFunc(primaryArgs, func(a string) bool {
@@ -2255,7 +2262,7 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			})
 			assert.Equal(t, []string{"exec", sidecarName, "chmod", "-R", "u+rwX,go+rX", "/workspace"},
 				teardown[chmodIdx].args, "the rootful sidecar must hand /workspace back to the worker")
-			assert.Equal(t, "nerdctl", teardown[chmodIdx].bin)
+			assert.Equal(t, tc.wantBin, teardown[chmodIdx].bin)
 			sidecarRmIdx := findIn(func(call multiRuntimeCall) bool {
 				return len(call.args) >= 2 && call.args[0] == "rm" && call.args[len(call.args)-1] == sidecarName
 			})
@@ -2271,7 +2278,7 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			assert.Less(t, chmodIdx, sidecarRmIdx, "the permission hand-back precedes sidecar removal")
 			assert.Less(t, sidecarRmIdx, volumeRmIdx, "temporary volumes are removed after the sidecar")
 			assert.Less(t, volumeRmIdx, networkRmIdx, "the bridge is removed after its consumers")
-			assert.Equal(t, "nerdctl", teardown[networkRmIdx].bin)
+			assert.Equal(t, tc.wantBin, teardown[networkRmIdx].bin)
 
 			entries, err := os.ReadDir(tlsRoot)
 			require.NoError(t, err)
@@ -2284,6 +2291,7 @@ func TestIsolatedKernelContainerNestingLifecycleAndRollback(t *testing.T) {
 			ws := newFakeGitDir(t)
 			mainName := "sofa-worker-iso-fail-" + tc.name
 			cfg := nestingSandboxConfig(tc.sandboxRuntime, "docker")
+			cfg.Driver = tc.driver
 			cfg.ContainerNesting.Image = sandboxspec.DefaultNestedIsolatedDockerImg
 			layout := nestingLayout(cfg, ws, mainName)
 			layout.NestingStorageVolume = "sofa-work-store-abc"

@@ -1555,3 +1555,72 @@ func stringListValues(val cty.Value) []string {
 	}
 	return out
 }
+
+// TestExportPlanKataSandboxDriverRoundTrip pins Issue #48: the optional kata `driver` attribute is
+// normalized during planning and preserved verbatim through `.sofaplan` serialization.
+func TestExportPlanKataSandboxDriverRoundTrip(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name   string
+		driver string
+		want   string
+	}{
+		{name: "omitted driver stays empty so workers default to nerdctl", driver: "", want: ""},
+		{name: "nerdctl driver persists", driver: "nerdctl", want: "nerdctl"},
+		{name: "docker driver is normalized and persists", driver: "  Docker ", want: "docker"},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			driverLine := ""
+			if tc.driver != "" {
+				driverLine = "\n  driver  = " + strconvQuote(tc.driver)
+			}
+			rootDir := t.TempDir()
+			writeExportHCL(t, filepath.Join(rootDir, "main.sofa.hcl"), `
+sandbox "kata_env" {
+  runtime = "katacontainer"
+  image   = "ghcr.io/example/go:1.27"
+  network = "bridge"`+driverLine+`
+}
+`)
+
+			loaded, diags, err := config.LoadDirectoryContext(context.Background(), rootDir)
+			require.NoError(t, err)
+			require.False(t, diags.HasErrors(), diags.Error())
+
+			cfg := planner.NewSofaConfig(planner.ConfigArgs{Context: context.Background(), Directory: rootDir})
+			require.NoError(t, cfg.Init(loaded.Blocks))
+			require.NoError(t, cfg.RunPlan())
+
+			exported, err := cfg.ExportPlan(planner.ExportOptions{})
+			require.NoError(t, err)
+			encoded, err := plan.Marshal(exported)
+			require.NoError(t, err)
+			restored, err := plan.Unmarshal(encoded)
+			require.NoError(t, err)
+
+			var sandboxConfig cty.Value
+			found := false
+			for _, n := range restored.Nodes() {
+				if n.Kind == "sandbox" && n.Address == "sandbox.kata_env" {
+					sandboxConfig = n.Config
+					found = true
+					break
+				}
+			}
+			require.True(t, found, "sandbox.kata_env must be present in the restored plan")
+			driver := sandboxConfig.GetAttr("driver")
+			require.True(t, driver.Type().Equals(cty.String))
+			require.Equal(t, tc.want, driver.AsString())
+		})
+	}
+}
+
+func strconvQuote(raw string) string {
+	return `"` + raw + `"`
+}

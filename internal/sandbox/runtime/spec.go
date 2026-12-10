@@ -473,7 +473,7 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 	if hostOS == "" {
 		hostOS = runtime.GOOS
 	}
-	backend, err := ResolveContainerBackend(layout.Sandbox.Runtime, "")
+	backend, err := ResolveSandboxBackend(layout.Sandbox, "")
 	if err != nil {
 		return nil, err
 	}

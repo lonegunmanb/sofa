@@ -8260,6 +8260,7 @@ func decodeSandboxFromPlanConfig(val cty.Value) (sandboxspec.SandboxConfig, erro
 		Runtime: readCtyStringAttr(val, "runtime"),
 		Image:   readCtyStringAttr(val, "image"),
 		Network: readCtyStringAttr(val, "network"),
+		Driver:  readCtyStringAttr(val, "driver"),
 	}
 	if cfg.Network == "" {
 		cfg.Network = "none"

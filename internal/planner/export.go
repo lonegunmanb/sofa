@@ -539,6 +539,7 @@ func encodeSandboxConfig(cfg sandboxspec.SandboxConfig) cty.Value {
 		"runtime":           cty.StringVal(cfg.Runtime),
 		"image":             cty.StringVal(cfg.Image),
 		"network":           cty.StringVal(cfg.Network),
+		"driver":            cty.StringVal(cfg.Driver),
 		"mounts":            mountsVal,
 		"resources":         encodeResourcesSpec(cfg.Resources),
 		"constraints":       encodeConstraintSpecs(cfg.Constraints),

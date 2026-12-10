@@ -493,7 +493,7 @@ func BuildIsolatedSidecarRunArgs(layout SessionMountLayout, sidecarName, network
 	if !sandboxspec.IsIsolatedKernelRuntime(runtimeName) {
 		return nil, fmt.Errorf("isolated container nesting sidecar requires runtime katacontainer (got %q)", layout.Sandbox.Runtime)
 	}
-	backend, err := ResolveContainerBackend(runtimeName, "")
+	backend, err := ResolveSandboxBackend(layout.Sandbox, "")
 	if err != nil {
 		return nil, err
 	}

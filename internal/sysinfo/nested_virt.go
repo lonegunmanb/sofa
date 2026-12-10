@@ -3,6 +3,7 @@ package sysinfo
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io/fs"
 	"os"
@@ -47,6 +48,17 @@ type ContainerVMProbe struct {
 	HasKVM      bool
 	NestedVirt  bool
 	HasKataShim bool
+	// DockerKataRegistered reports that the Docker daemon explicitly registers a Kata OCI runtime
+	// in daemon.json. Docker Engine 23+ also invokes io.containerd.kata.v2 straight from PATH
+	// without any registration, so this is only one of the independent Docker+Kata signals.
+	DockerKataRegistered bool
+}
+
+// DockerRuntimeReader is an optional companion interface to HostReader that reports whether the
+// Docker daemon itself registers a Kata OCI runtime. A reader that cannot answer it returns false,
+// so injected fakes stay deterministic and never spawn a subprocess.
+type DockerRuntimeReader interface {
+	DockerKataRuntimeRegistered(ctx context.Context) (bool, error)
 }
 
 // VirtReader is an optional companion interface to HostReader (mirroring IPReader). A reader
@@ -212,4 +224,53 @@ func (r defaultHostReader) ProbeContainerVM(ctx context.Context) (ContainerVMPro
 		return ContainerVMProbe{}, fmt.Errorf("rdctl probe: %w", err)
 	}
 	return parseRdctlVMProbeOutput(stdoutBuf.String()), nil
+}
+
+// dockerRuntimesProbeTimeout bounds `docker info` so an unreachable daemon can never delay worker
+// startup.
+const dockerRuntimesProbeTimeout = 3 * time.Second
+
+// DockerKataRuntimeRegistered asks the Docker daemon for its registered OCI runtimes and reports
+// whether one of them is Kata. A missing docker CLI, an unreachable daemon, or a non-zero exit all
+// degrade to false: Docker Engine 23+ can still run Kata from PATH without a daemon.json entry, and
+// that path is covered by the shim + KVM probe.
+func (r defaultHostReader) DockerKataRuntimeRegistered(ctx context.Context) (bool, error) {
+	dockerBin, ok := r.LookPath("docker")
+	if !ok {
+		return false, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, dockerRuntimesProbeTimeout)
+	defer cancel()
+
+	var stdoutBuf bytes.Buffer
+	cmd := exec.CommandContext(probeCtx, dockerBin, "info", "--format", "{{json .Runtimes}}")
+	cmd.Stdout = &stdoutBuf
+	cmd.WaitDelay = 2 * time.Second
+	if err := cmd.Run(); err != nil {
+		return false, nil
+	}
+	return parseDockerRuntimesKataRuntime(stdoutBuf.String()), nil
+}
+
+// parseDockerRuntimesKataRuntime reads the JSON object `docker info --format '{{json .Runtimes}}'`
+// prints ({"runc":{...},"io.containerd.kata.v2":{...}}) and reports whether any registered runtime
+// name mentions Kata. Malformed or empty output degrades to false.
+func parseDockerRuntimesKataRuntime(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	if !strings.HasPrefix(trimmed, "{") {
+		return false
+	}
+	var runtimes map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &runtimes); err != nil {
+		return false
+	}
+	for name := range runtimes {
+		if strings.Contains(strings.ToLower(name), "kata") {
+			return true
+		}
+	}
+	return false
 }

@@ -211,7 +211,7 @@ func (e *PodmanEngine) effectiveExplicitBin() string {
 
 // backendForSandbox resolves the CLI + OCI runtime that must serve cfg.
 func (e *PodmanEngine) backendForSandbox(cfg sandboxspec.SandboxConfig) (ContainerBackend, error) {
-	return ResolveContainerBackend(cfg.Runtime, e.effectiveExplicitBin())
+	return ResolveSandboxBackend(cfg, e.effectiveExplicitBin())
 }
 
 // containerBin returns the CLI that owns containerName, falling back to the engine default when
