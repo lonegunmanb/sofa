@@ -97,6 +97,9 @@ type PodmanEngineOptions struct {
 	RuntimeBin string
 	GitAdapter git.Adapter
 	Runner     CommandRunner
+	// Sleep waits for a retry delay while honoring ctx cancellation. Nil uses a context-aware
+	// timer; Tier 1 tests inject a recorder so port-inspect retries never really sleep.
+	Sleep func(ctx context.Context, delay time.Duration) error
 	// TLSTempRoot is the directory under which the two-phase container_nesting sidecar PKI
 	// stages its 0600 private keys. Empty defers to the process default temp directory.
 	TLSTempRoot string
@@ -134,6 +137,7 @@ type PodmanEngine struct {
 	// host with a shared /tmp never exposes an engine credential to another user.
 	tlsTempRoot string
 
+	sleep                 func(ctx context.Context, delay time.Duration) error
 	mu                    sync.Mutex
 	sidecars              map[string]sidecarResources
 	pluginPortByContainer map[string]int
@@ -167,10 +171,15 @@ func NewPodmanEngine(opts PodmanEngineOptions) *PodmanEngine {
 	if runner == nil {
 		runner = execCommandRunner{}
 	}
+	sleep := opts.Sleep
+	if sleep == nil {
+		sleep = sleepWithContext
+	}
 	return &PodmanEngine{
 		RuntimeBin:  bin,
 		GitAdapter:  ga,
 		runner:      runner,
+		sleep:       sleep,
 		explicitBin: explicit,
 		tlsTempRoot: strings.TrimSpace(opts.TLSTempRoot),
 	}
@@ -1195,9 +1204,135 @@ func (e *PodmanEngine) RemoveContainer(ctx context.Context, containerName string
 	return e.releaseSidecarResources(ctx, name, res)
 }
 
+const (
+	defaultPortRetryMaxAttempts    = 4
+	defaultPortRetryInitialBackoff = 200 * time.Millisecond
+	defaultPortRetryMaxBackoff     = 2 * time.Second
+)
+
+// nonRetryablePortErrorPatterns are deterministic port-inspection rejections. They always win over
+// a transient phrase in the same output so an absent container or invalid port never consumes the
+// retry budget and masks the real caller error.
+var nonRetryablePortErrorPatterns = []string{
+	"no such container",
+	"container not found",
+	"no container with name or id",
+	"invalid container port",
+	"invalid port",
+}
+
+// transientPortErrorPatterns is the explicit allowlist of CLI/WSL failures worth retrying right
+// after `run -d`. Unknown failures fail fast rather than being blanket-retried.
+var transientPortErrorPatterns = []string{
+	"exit status 0xffffffff",
+	"exit status 4294967295",
+	"exit status -1",
+	"0xffffffff",
+	"4294967295",
+	"wsl proxy",
+	"wsl relay",
+	"wsl: proxy",
+	"wsl: relay",
+	"proxyconnect",
+	"relay failure",
+	"connection reset by peer",
+	"broken pipe",
+	"temporarily unavailable",
+}
+
+type portRetryOptions struct {
+	maxAttempts    int
+	initialBackoff time.Duration
+	maxBackoff     time.Duration
+	sleep          func(context.Context, time.Duration) error
+}
+
+func (e *PodmanEngine) portRetryConfig() portRetryOptions {
+	opts := portRetryOptions{
+		maxAttempts:    defaultPortRetryMaxAttempts,
+		initialBackoff: defaultPortRetryInitialBackoff,
+		maxBackoff:     defaultPortRetryMaxBackoff,
+		sleep:          sleepWithContext,
+	}
+	if e != nil && e.sleep != nil {
+		opts.sleep = e.sleep
+	}
+	return opts
+}
+
+func sleepWithContext(ctx context.Context, delay time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if delay <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(delay)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func portRetryBackoff(initial, maximum time.Duration, attempt int) time.Duration {
+	if initial <= 0 {
+		return 0
+	}
+	if maximum < initial {
+		maximum = initial
+	}
+	delay := initial
+	for i := 1; i < attempt; i++ {
+		if delay >= maximum || delay > maximum/2 {
+			return maximum
+		}
+		delay *= 2
+	}
+	if delay > maximum {
+		return maximum
+	}
+	return delay
+}
+
+func isTransientPortFailure(err error, stderr string, exitCode int) bool {
+	if err == nil {
+		return false
+	}
+	text := strings.ToLower(err.Error() + "\n" + stderr)
+	for _, pattern := range nonRetryablePortErrorPatterns {
+		if strings.Contains(text, pattern) {
+			return false
+		}
+	}
+	if strings.Contains(text, "wsl") && (strings.Contains(text, "proxy") || strings.Contains(text, "relay")) {
+		return true
+	}
+	for _, pattern := range transientPortErrorPatterns {
+		if strings.Contains(text, pattern) {
+			return true
+		}
+	}
+	return exitCode == -1 || uint32(exitCode) == 0xffffffff
+}
+
+func portAttemptError(containerPort int, target, stderr string, exitCode int, err error) error {
+	if err != nil {
+		return fmt.Errorf("inspect port %d on container %q: %w (%s)", containerPort, target, err, strings.TrimSpace(stderr))
+	}
+	return fmt.Errorf("inspect port %d on container %q: container runtime exited with code %d (%s)", containerPort, target, exitCode, strings.TrimSpace(stderr))
+}
+
 // Port queries the published host address (e.g. "127.0.0.1:49152") for containerPort.
 // For a container backed by a nested engine sidecar the query is redirected to the sidecar,
-// which owns the port publication for the shared network namespace.
+// which owns the port publication for the shared network namespace. The first query runs
+// immediately after `run -d`, so transient CLI/WSL failures and an unready empty publication are
+// retried with bounded exponential backoff; deterministic errors and ctx cancellation fail fast.
 func (e *PodmanEngine) Port(ctx context.Context, containerName string, containerPort int) (string, error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1208,15 +1343,48 @@ func (e *PodmanEngine) Port(ctx context.Context, containerName string, container
 	if res, ok := e.lookupSidecar(containerName); ok && !res.isolatedBridge && strings.TrimSpace(res.sidecarName) != "" {
 		target = res.sidecarName
 	}
-	stdout, stderr, _, err := e.cmdRunner().Run(ctx, e.containerBin(target), []string{"port", target, fmt.Sprintf("%d", containerPort)}, nil)
-	if err != nil {
-		return "", fmt.Errorf("inspect port %d on container %q: %w (%s)", containerPort, target, err, strings.TrimSpace(stderr))
+	opts := e.portRetryConfig()
+	for attempt := 1; attempt <= opts.maxAttempts; attempt++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		stdout, stderr, exitCode, err := e.cmdRunner().Run(ctx, e.containerBin(target), []string{"port", target, fmt.Sprintf("%d", containerPort)}, nil)
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", ctxErr
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
+
+		var attemptErr error
+		retryable := false
+		if err == nil && exitCode == 0 {
+			addr, _, normalizeErr := NormalizePublishedLoopbackAddr(stdout)
+			if normalizeErr == nil {
+				return addr, nil
+			}
+			attemptErr = fmt.Errorf("inspect port %d on container %q: %w", containerPort, target, normalizeErr)
+			retryable = strings.TrimSpace(stdout) == ""
+		} else {
+			attemptErr = portAttemptError(containerPort, target, stderr, exitCode, err)
+			retryable = isTransientPortFailure(err, stderr, exitCode)
+		}
+
+		if !retryable {
+			return "", attemptErr
+		}
+		if attempt >= opts.maxAttempts {
+			return "", fmt.Errorf("inspect port %d on container %q failed after %d attempts: %w", containerPort, target, attempt, attemptErr)
+		}
+
+		if sleepErr := opts.sleep(ctx, portRetryBackoff(opts.initialBackoff, opts.maxBackoff, attempt)); sleepErr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return "", ctxErr
+			}
+			return "", sleepErr
+		}
 	}
-	addr, _, err := NormalizePublishedLoopbackAddr(stdout)
-	if err != nil {
-		return "", fmt.Errorf("inspect port %d on container %q: %w", containerPort, target, err)
-	}
-	return addr, nil
+	return "", fmt.Errorf("inspect port %d on container %q: retry loop exhausted", containerPort, target)
 }
 
 // RunGatekeepers sequentially executes each gatekeeper in an isolated short-lived container.
