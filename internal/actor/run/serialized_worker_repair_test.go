@@ -222,7 +222,7 @@ func TestRunActor_SerializedWorkerPlannedPauseSettlesBetweenSlices(t *testing.T)
 	t.Parallel()
 	h := startSerializedWorkerRun(t, "run-ser-pause", "slice-0", "slice-1")
 
-	pause, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Mode: "planned", Reason: "test"})
+	pause, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Reason: "test"})
 	require.NoError(t, err)
 	require.Equal(t, run.RunStatusPausing, pause.Status, "an active slice keeps the run PAUSING")
 

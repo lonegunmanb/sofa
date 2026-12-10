@@ -222,7 +222,7 @@ func TestRunActor_DeletingRunRejectsRestartPaths(t *testing.T) {
 		assert.Equal(t, run.ErrCodeConflict, resume.ErrorCode)
 		assert.Equal(t, run.RunStatusDeleting, resume.Status)
 
-		pause, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Mode: "planned"})
+		pause, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{})
 		require.NoError(t, err)
 		assert.Equal(t, run.ErrCodeConflict, pause.ErrorCode)
 

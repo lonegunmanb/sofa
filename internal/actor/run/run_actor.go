@@ -218,6 +218,8 @@ type persistedRunState struct {
 	Namespace             string                                `json:"namespace"`
 	Status                RunStatus                             `json:"status"`
 	ManualPaused          bool                                  `json:"manual_paused"`
+	PauseGraceDeadline    time.Time                             `json:"pause_grace_deadline,omitempty"`
+	PausedAt              time.Time                             `json:"paused_at,omitempty"`
 	ErrorMessage          string                                `json:"error_message,omitempty"`
 	PlanBlobKey           string                                `json:"plan_blob_key,omitempty"`
 	PlanSHA256            string                                `json:"plan_sha256,omitempty"`
@@ -5418,18 +5420,26 @@ func (a *RunActor) scheduleReconcileReminder(ctx context.Context) {
 	)
 }
 
-// PauseRun handles mode="planned" (PAUSING until active workers finish) and mode="immediate" (abort active workers).
+// PauseRun transitions the Run into PAUSING (running sessions are asked to hand in their work) or
+// straight into PAUSED when nothing is in flight. Immediate skips the cooperative hand-in and
+// force-terminates every in-flight worker, reproducing the former `immediate` pause.
 func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunResp, error) {
 	if req == nil {
-		req = &PauseRunReq{Mode: "planned"}
+		req = &PauseRunReq{}
 	}
-	mode := strings.ToLower(strings.TrimSpace(req.Mode))
-	if mode == "" {
-		mode = "planned"
+	if req.Immediate && req.GraceSeconds != nil {
+		return &PauseRunResp{
+			ErrorCode:    ErrCodeInvalidInput,
+			ErrorMessage: "immediate and grace_seconds are mutually exclusive",
+		}, nil
 	}
-	if mode != "planned" && mode != "immediate" {
-		return &PauseRunResp{ErrorCode: ErrCodeInvalidInput, ErrorMessage: fmt.Sprintf("invalid pause mode %q", req.Mode)}, nil
+	if req.GraceSeconds != nil && *req.GraceSeconds <= 0 {
+		return &PauseRunResp{
+			ErrorCode:    ErrCodeInvalidInput,
+			ErrorMessage: fmt.Sprintf("invalid grace_seconds %d (must be > 0)", *req.GraceSeconds),
+		}, nil
 	}
+	force := req.Immediate
 
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
@@ -5460,28 +5470,46 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 		}, nil
 	}
 
+	prev := st.Status
 	st.ManualPaused = true
+	// The grace deadline belongs to ONE pause session (design D14): a fresh session clears any stale
+	// deadline, a re-entrant pause keeps it unless the caller supplies a new value, and the forced
+	// path never leaves a deadline behind.
+	switch {
+	case force:
+		st.PauseGraceDeadline = time.Time{}
+	case req.GraceSeconds != nil:
+		st.PauseGraceDeadline = a.opts.Clock().Add(time.Duration(*req.GraceSeconds) * time.Second)
+	case prev != RunStatusPausing:
+		st.PauseGraceDeadline = time.Time{}
+	}
+	if prev != RunStatusPausing && prev != RunStatusPaused {
+		st.PausedAt = a.opts.Clock()
+	}
+
 	var toPause []string
 	var toCancel []cancelMergeAction
 	for canon, rec := range st.Nodes {
-		if rec.Kind == "worker" && isNodeSlotActive(rec.Status) {
+		// A host whose own work already finished is only projected as RUNNING because its `after`
+		// chain is outstanding; it holds no worker execution, so pausing it is meaningless.
+		if rec.Kind == "worker" && isNodeSlotActive(rec.Status) && !hasIncompleteAfterChain(rec) {
 			toPause = append(toPause, canon)
 		}
-		if mode == "immediate" && rec.Kind == "merge" && rec.RepoURL != "" && rec.TargetBranch != "" {
+		if force && rec.Kind == "merge" && rec.RepoURL != "" && rec.TargetBranch != "" {
 			toCancel = append(toCancel, cancelMergeAction{
 				repoURL:      rec.RepoURL,
 				targetBranch: rec.TargetBranch,
 				req: &merge.CancelByRunReq{
 					RunID:         st.RunID,
 					MergeNodeAddr: canon,
-					Reason:        "pause:immediate",
+					Reason:        "pause:force",
 				},
 			})
 		}
 	}
 	sort.Strings(toPause)
 
-	if mode == "immediate" || !hasInFlightExecution(&st) {
+	if force || !hasInFlightExecution(&st) {
 		st.Status = RunStatusPaused
 	} else {
 		st.Status = RunStatusPausing
@@ -5492,40 +5520,24 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	}
 	a.mu.Unlock()
 
-	for _, canon := range toPause {
-		resp, pErr := a.opts.NodeController.PauseNode(ctx, st.RunID, canon, &node.PauseNodeReq{
-			Force:  mode == "immediate",
-			Reason: req.Reason,
-		})
-		if pErr == nil && resp != nil {
-			a.updateNodeEpochFromRPC(ctx, canon, resp.Epoch, resp.Status)
-		}
-	}
-	for _, cm := range toCancel {
-		_, _ = a.opts.MergeController.CancelByRun(ctx, cm.repoURL, cm.targetBranch, cm.req)
-		if cm.req.MergeNodeAddr != "" {
-			a.mu.Lock()
-			cur, ok, lErr := a.loadStateLocked(ctx)
-			if lErr == nil && ok {
-				if mRec := cur.Nodes[cm.req.MergeNodeAddr]; mRec != nil {
-					for src, status := range mRec.EnqueuedSources {
-						if status != "MERGED" {
-							delete(mRec.EnqueuedSources, src)
-							delete(mRec.MergeCandidates, src)
-						}
-					}
-					_ = a.saveStateLocked(ctx, cur)
-				}
-			}
-			a.mu.Unlock()
-		}
+	a.pauseWorkers(ctx, st.RunID, toPause, force, req.Reason)
+	if force {
+		a.forcePauseMerges(ctx, toCancel)
 	}
 
+	// Re-read the authoritative state: NodeActor.PauseNode settles QUEUED_SLOT/PENDING nodes without
+	// emitting an event, so a pause whose only in-flight work was queued must converge here instead of
+	// waiting for the next reconcile tick.
 	a.mu.Lock()
 	cur, ok, _ := a.loadStateLocked(ctx)
 	if ok {
-		if mode == "immediate" {
+		if force {
 			cur.Status = RunStatusPaused
+			cur.PauseGraceDeadline = time.Time{}
+			_ = a.saveStateLocked(ctx, cur)
+		} else if cur.Status == RunStatusPausing && !hasInFlightExecution(&cur) {
+			cur.Status = RunStatusPaused
+			cur.PauseGraceDeadline = time.Time{}
 			_ = a.saveStateLocked(ctx, cur)
 		}
 		st = cur
@@ -5538,6 +5550,50 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 		RunID:  st.RunID,
 		Status: st.Status,
 	}, nil
+}
+
+// pauseWorkers asks every collected worker host to hand in its work. The RPC is idempotent, so a
+// repeated pause re-sends it, and a forced pause aborts the container instead. Node-side errors are
+// deliberately ignored: the run state already carries the pause intent and reconcile re-drives it.
+func (a *RunActor) pauseWorkers(ctx context.Context, runID string, toPause []string, force bool, reason string) {
+	if a.opts.NodeController == nil {
+		return
+	}
+	for _, canon := range toPause {
+		resp, pErr := a.opts.NodeController.PauseNode(ctx, runID, canon, &node.PauseNodeReq{
+			Force:  force,
+			Reason: reason,
+		})
+		if pErr == nil && resp != nil {
+			a.updateNodeEpochFromRPC(ctx, canon, resp.Epoch, resp.Status)
+		}
+	}
+}
+
+// forcePauseMerges reproduces the forced-termination half of a pause for merge hosts: it cancels
+// every ticket the MergeActor still holds for the run and drops the candidates that never merged.
+// It is shared with the grace-expiry path of slice 165.
+func (a *RunActor) forcePauseMerges(ctx context.Context, toCancel []cancelMergeAction) {
+	for _, cm := range toCancel {
+		_, _ = a.opts.MergeController.CancelByRun(ctx, cm.repoURL, cm.targetBranch, cm.req)
+		if cm.req.MergeNodeAddr == "" {
+			continue
+		}
+		a.mu.Lock()
+		cur, ok, lErr := a.loadStateLocked(ctx)
+		if lErr == nil && ok {
+			if mRec := cur.Nodes[cm.req.MergeNodeAddr]; mRec != nil {
+				for src, status := range mRec.EnqueuedSources {
+					if status != "MERGED" {
+						delete(mRec.EnqueuedSources, src)
+						delete(mRec.MergeCandidates, src)
+					}
+				}
+				_ = a.saveStateLocked(ctx, cur)
+			}
+		}
+		a.mu.Unlock()
+	}
 }
 
 // ResumeRun clears manual pause, resets paused/failed workers back to PENDING (leaving checkpoints intact),

@@ -738,10 +738,15 @@ type TrapPollResultResp struct {
 	ErrorMessage string    `json:"error_message,omitempty"`
 }
 
-// PauseRunReq transitions a Run into PAUSING ("planned") or PAUSED ("immediate").
+// PauseRunReq transitions a Run into PAUSING (running sessions are asked to hand in their work)
+// or PAUSED (nothing in flight). GraceSeconds is optional and must be positive: nil means no forced
+// termination, a positive value forces termination of stragglers after that many seconds.
+// Immediate skips the cooperative hand-in and force-terminates right away; it is mutually exclusive
+// with GraceSeconds.
 type PauseRunReq struct {
-	Mode   string `json:"mode,omitempty"`
-	Reason string `json:"reason,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+	GraceSeconds *int   `json:"grace_seconds,omitempty"`
+	Immediate    bool   `json:"immediate,omitempty"`
 }
 
 // PauseRunResp reports the Run status after PauseRun.

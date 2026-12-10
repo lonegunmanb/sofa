@@ -281,7 +281,7 @@ func TestRunActor_WakeFailedNodeHonoursManualPause(t *testing.T) {
 		return ctrl
 	})
 
-	_, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Mode: "planned", Reason: "operator hold"})
+	_, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Reason: "operator hold"})
 	require.NoError(t, err)
 	failRunNode(t, h, nodeAddr, rig.epoch)
 	require.True(t, afterChainState(t, h).ManualPaused)

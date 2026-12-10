@@ -1036,7 +1036,7 @@ worker "w1" {
 	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 	<-blocking
 
-	pause, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Mode: "planned", Reason: "test"})
+	pause, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Reason: "test"})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPausing, pause.Status,
 		"a RUNNING after step must keep the run PAUSING")
@@ -1101,7 +1101,7 @@ worker "w1" {
 	require.Len(t, host.AfterSteps, 1)
 	require.Equal(t, node.StatusRunning, host.AfterSteps[0].Status)
 
-	pause, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Mode: "immediate", Reason: "test"})
+	pause, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Immediate: true, Reason: "test"})
 	require.NoError(t, err)
 	require.Equal(t, run.RunStatusPaused, pause.Status)
 
