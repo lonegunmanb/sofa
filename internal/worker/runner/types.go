@@ -354,7 +354,7 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 		if strings.EqualFold(rawBin, strings.TrimSpace(req.Sandbox.Runtime)) {
 			rawBin = ""
 		}
-		backend, bErr := sandboxruntime.ResolveContainerBackend(req.Sandbox.Runtime, rawBin)
+		backend, bErr := sandboxruntime.ResolveSandboxBackend(req.Sandbox, rawBin)
 		if bErr != nil {
 			return nil, bErr
 		}
@@ -383,7 +383,7 @@ func (l *ContainerSessionLauncher) Launch(ctx context.Context, req SessionLaunch
 		}
 		return &containerSessionHandle{opener: opener}, nil
 	}
-	backend, bErr := sandboxruntime.ResolveContainerBackend(req.Sandbox.Runtime, "")
+	backend, bErr := sandboxruntime.ResolveSandboxBackend(req.Sandbox, "")
 	if bErr != nil {
 		return nil, bErr
 	}

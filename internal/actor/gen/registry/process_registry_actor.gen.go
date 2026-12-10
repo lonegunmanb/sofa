@@ -30,12 +30,6 @@ type ProcessRegistryActor struct {
 	logic RegistryDomainLogic
 
 	turnMu sync.Mutex
-
-	sfMu                         sync.Mutex
-	sfRunning_ClaimSlot          bool
-	sfWake_ClaimSlot             bool
-	sfRunning_ReportProbeResults bool
-	sfWake_ReportProbeResults    bool
 }
 
 var _ actor.ServerContext = (*ProcessRegistryActor)(nil)
@@ -353,58 +347,8 @@ func (a *ProcessRegistryActor) ReportSuspect(ctx context.Context, req *regtypes.
 	return sfResp3, nil
 }
 
-// ClaimSlot coalesces re-entrant calls onto the running stack frame, then hands
-// control to a fresh turn in the same stack frame while a wake is pending.
+// ClaimSlot handles one ClaimSlot turn on this actor instance.
 func (a *ProcessRegistryActor) ClaimSlot(ctx context.Context, req *regtypes.ClaimSlotReq) (*regtypes.ClaimSlotResp, error) {
-	a.sfMu.Lock()
-	if a.sfRunning_ClaimSlot {
-		// A turn is already running: coalesce instead of queueing a nested turn
-		// and ask the running frame to re-read the state once more.
-		a.sfWake_ClaimSlot = true
-		a.sfMu.Unlock()
-		return *new(*regtypes.ClaimSlotResp), nil
-	}
-	a.sfRunning_ClaimSlot = true
-	a.sfMu.Unlock()
-
-	var lastResp *regtypes.ClaimSlotResp
-	var hasLastResp bool
-	for {
-		a.sfMu.Lock()
-		a.sfWake_ClaimSlot = false
-		a.sfMu.Unlock()
-
-		resp, err := a.runClaimSlotOnce(ctx, req)
-		if err != nil {
-			a.sfMu.Lock()
-			a.sfRunning_ClaimSlot = false
-			a.sfMu.Unlock()
-			if hasLastResp && errors.Is(err, actorrt.ErrGuardRejected) {
-				// A wake raised by the previous turn asked for one more pass, but the
-				// guard now reports that turn as already satisfied. The state it wanted
-				// to advance is durably committed, so this frame keeps the response it
-				// already produced instead of failing a turn that succeeded.
-				return lastResp, nil
-			}
-			return nil, err
-		}
-		lastResp = resp
-		hasLastResp = true
-
-		a.sfMu.Lock()
-		woken := a.sfWake_ClaimSlot
-		if !woken {
-			a.sfRunning_ClaimSlot = false
-		}
-		a.sfMu.Unlock()
-		if !woken {
-			return resp, nil
-		}
-	}
-}
-
-// runClaimSlotOnce executes exactly one ClaimSlot turn on this stack frame.
-func (a *ProcessRegistryActor) runClaimSlotOnce(ctx context.Context, req *regtypes.ClaimSlotReq) (*regtypes.ClaimSlotResp, error) {
 	if req == nil {
 		return nil, errors.New("ProcessRegistryActor: ClaimSlot request is nil")
 	}
@@ -421,7 +365,6 @@ func (a *ProcessRegistryActor) runClaimSlotOnce(ctx context.Context, req *regtyp
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	workerID := actorrt.SetPeek(nextCtrl.ReadyWorkers)
 	sfDomIn4, sfCloneErr4 := actorrt.CloneDomain(nextDom)
 	if sfCloneErr4 != nil {
 		a.turnMu.Unlock()
@@ -437,10 +380,13 @@ func (a *ProcessRegistryActor) runClaimSlotOnce(ctx context.Context, req *regtyp
 	outcome := sfOut4
 	switch outcome {
 	case ClaimGranted:
-		nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, true)
-		dirty = true
-		nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
-		dirty = true
+		if actorrt.SetLen(nextCtrl.ReadyWorkers) > 0 {
+			workerID := actorrt.SetPeek(nextCtrl.ReadyWorkers)
+			nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, true)
+			dirty = true
+			nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
+			dirty = true
+		}
 		sfBool1 := prevCtrl.DrainActive
 		if sfBool1 {
 			sfBool1 = prevCtrl.DrainHolder == req.LeaseKey
@@ -456,10 +402,30 @@ func (a *ProcessRegistryActor) runClaimSlotOnce(ctx context.Context, req *regtyp
 			dirty = true
 		}
 	case ClaimIdempotent:
-		nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, true)
-		dirty = true
-		nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
-		dirty = true
+		if nextCtrl.ClaimHeld[req.LeaseKey] {
+			sfBool2 := nextCtrl.DrainActive
+			if sfBool2 {
+				sfBool2 = nextCtrl.DrainHolder == req.LeaseKey
+			}
+			if sfBool2 {
+				nextCtrl.DrainPhase = "IDLE"
+				dirty = true
+				nextCtrl.DrainActive = false
+				dirty = true
+				nextCtrl.DrainHolder = "none"
+				dirty = true
+				nextCtrl.DrainEpoch = nextCtrl.DrainEpoch + 1
+				dirty = true
+			}
+		} else {
+			if actorrt.SetLen(nextCtrl.ReadyWorkers) > 0 {
+				workerID := actorrt.SetPeek(nextCtrl.ReadyWorkers)
+				nextCtrl.ClaimHeld = actorrt.MapSet(nextCtrl.ClaimHeld, req.LeaseKey, true)
+				dirty = true
+				nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, req.LeaseKey, workerID)
+				dirty = true
+			}
+		}
 	case ClaimQueued:
 		nextCtrl.DrainPhase = "RESERVED"
 		dirty = true
@@ -481,23 +447,23 @@ func (a *ProcessRegistryActor) runClaimSlotOnce(ctx context.Context, req *regtyp
 			return nil, reminderErr
 		}
 		a.turnMu.Lock()
-		env2, err := a.loadEnvelope(ctx)
+		env3, err := a.loadEnvelope(ctx)
 		if err != nil {
 			a.turnMu.Unlock()
 			return nil, err
 		}
-		prevCtrl = env2.Control
+		prevCtrl = env3.Control
 		nextCtrl = cloneRegistryCtrl(prevCtrl)
-		nextDom = env2.Domain
-		nextOutbox = env2.Outbox
-		nextOutboxSeq = env2.NextOutboxSeq
+		nextDom = env3.Domain
+		nextOutbox = env3.Outbox
+		nextOutboxSeq = env3.NextOutboxSeq
 		dirty = false
 	case ClaimDrainBlocked:
-		sfBool3 := prevCtrl.DrainActive
-		if sfBool3 {
-			sfBool3 = prevCtrl.DrainHolder == req.LeaseKey
+		sfBool4 := prevCtrl.DrainActive
+		if sfBool4 {
+			sfBool4 = prevCtrl.DrainHolder == req.LeaseKey
 		}
-		if sfBool3 {
+		if sfBool4 {
 			nextCtrl.DrainPhase = "IDLE"
 			dirty = true
 			nextCtrl.DrainActive = false
@@ -646,58 +612,8 @@ func (a *ProcessRegistryActor) UpdateTaints(ctx context.Context, req *regtypes.U
 	return sfResp6, nil
 }
 
-// ReportProbeResults coalesces re-entrant calls onto the running stack frame, then hands
-// control to a fresh turn in the same stack frame while a wake is pending.
+// ReportProbeResults handles one ReportProbeResults turn on this actor instance.
 func (a *ProcessRegistryActor) ReportProbeResults(ctx context.Context, req *regtypes.ReportProbeResultsReq) (*regtypes.ReportProbeResultsResp, error) {
-	a.sfMu.Lock()
-	if a.sfRunning_ReportProbeResults {
-		// A turn is already running: coalesce instead of queueing a nested turn
-		// and ask the running frame to re-read the state once more.
-		a.sfWake_ReportProbeResults = true
-		a.sfMu.Unlock()
-		return *new(*regtypes.ReportProbeResultsResp), nil
-	}
-	a.sfRunning_ReportProbeResults = true
-	a.sfMu.Unlock()
-
-	var lastResp *regtypes.ReportProbeResultsResp
-	var hasLastResp bool
-	for {
-		a.sfMu.Lock()
-		a.sfWake_ReportProbeResults = false
-		a.sfMu.Unlock()
-
-		resp, err := a.runReportProbeResultsOnce(ctx, req)
-		if err != nil {
-			a.sfMu.Lock()
-			a.sfRunning_ReportProbeResults = false
-			a.sfMu.Unlock()
-			if hasLastResp && errors.Is(err, actorrt.ErrGuardRejected) {
-				// A wake raised by the previous turn asked for one more pass, but the
-				// guard now reports that turn as already satisfied. The state it wanted
-				// to advance is durably committed, so this frame keeps the response it
-				// already produced instead of failing a turn that succeeded.
-				return lastResp, nil
-			}
-			return nil, err
-		}
-		lastResp = resp
-		hasLastResp = true
-
-		a.sfMu.Lock()
-		woken := a.sfWake_ReportProbeResults
-		if !woken {
-			a.sfRunning_ReportProbeResults = false
-		}
-		a.sfMu.Unlock()
-		if !woken {
-			return resp, nil
-		}
-	}
-}
-
-// runReportProbeResultsOnce executes exactly one ReportProbeResults turn on this stack frame.
-func (a *ProcessRegistryActor) runReportProbeResultsOnce(ctx context.Context, req *regtypes.ReportProbeResultsReq) (*regtypes.ReportProbeResultsResp, error) {
 	if req == nil {
 		return nil, errors.New("ProcessRegistryActor: ReportProbeResults request is nil")
 	}
@@ -714,7 +630,6 @@ func (a *ProcessRegistryActor) runReportProbeResultsOnce(ctx context.Context, re
 	nextOutbox := env0.Outbox
 	nextOutboxSeq := env0.NextOutboxSeq
 	dirty := false
-	workerID := actorrt.SetPeek(nextCtrl.SuspectWorkers)
 	sfDomIn7, sfCloneErr7 := actorrt.CloneDomain(nextDom)
 	if sfCloneErr7 != nil {
 		a.turnMu.Unlock()
@@ -730,36 +645,40 @@ func (a *ProcessRegistryActor) runReportProbeResultsOnce(ctx context.Context, re
 	outcome := sfOut7
 	switch outcome {
 	case ProbeHealed:
-		nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, workerID, "HEALTHY")
-		dirty = true
-		nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, workerID)
-		dirty = true
-		nextCtrl.ReadyWorkers = actorrt.SetInsert(nextCtrl.ReadyWorkers, workerID)
-		dirty = true
+		if actorrt.SetLen(nextCtrl.SuspectWorkers) > 0 {
+			workerID := actorrt.SetPeek(nextCtrl.SuspectWorkers)
+			if 0 < nextCtrl.WorkerMaxSlots[workerID] {
+				nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, workerID, "HEALTHY")
+				dirty = true
+				nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, workerID)
+				dirty = true
+				nextCtrl.ReadyWorkers = actorrt.SetInsert(nextCtrl.ReadyWorkers, workerID)
+				dirty = true
+			}
+		}
 	case ProbeFailed:
-		nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, workerID, "DEAD")
-		dirty = true
-		nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, workerID, 0)
-		dirty = true
-		nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, workerID)
-		dirty = true
-		nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, workerID)
-		dirty = true
-		if prevCtrl.DrainActive {
-			nextCtrl.DrainPhase = "IDLE"
+		if actorrt.SetLen(nextCtrl.SuspectWorkers) > 0 {
+			workerID := actorrt.SetPeek(nextCtrl.SuspectWorkers)
+			nextCtrl.WorkerStatus = actorrt.MapSet(nextCtrl.WorkerStatus, workerID, "DEAD")
 			dirty = true
-			nextCtrl.DrainActive = false
+			nextCtrl.WorkerSlots = actorrt.MapSet(nextCtrl.WorkerSlots, workerID, 0)
 			dirty = true
-			nextCtrl.DrainHolder = "none"
+			nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, workerID)
 			dirty = true
-			nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+			nextCtrl.ReadyWorkers = actorrt.SetRemove(nextCtrl.ReadyWorkers, workerID)
 			dirty = true
+			if prevCtrl.DrainActive {
+				nextCtrl.DrainPhase = "IDLE"
+				dirty = true
+				nextCtrl.DrainActive = false
+				dirty = true
+				nextCtrl.DrainHolder = "none"
+				dirty = true
+				nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
+				dirty = true
+			}
 		}
 	case ProbeStale:
-		nextCtrl.SuspectWorkers = actorrt.SetRemove(nextCtrl.SuspectWorkers, workerID)
-		dirty = true
-		nextCtrl.ClaimWorker = actorrt.MapSet(nextCtrl.ClaimWorker, workerID, "none")
-		dirty = true
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -814,8 +733,6 @@ func (a *ProcessRegistryActor) LivenessSweep(ctx context.Context, req LivenessSw
 		nextCtrl.DrainEpoch = prevCtrl.DrainEpoch + 1
 		dirty = true
 	case SweepSkipped:
-		nextCtrl.DrainPhase = "IDLE"
-		dirty = true
 	}
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {

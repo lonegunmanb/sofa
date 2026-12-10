@@ -473,7 +473,7 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 	if hostOS == "" {
 		hostOS = runtime.GOOS
 	}
-	backend, err := ResolveContainerBackend(layout.Sandbox.Runtime, "")
+	backend, err := ResolveSandboxBackend(layout.Sandbox, "")
 	if err != nil {
 		return nil, err
 	}
@@ -962,8 +962,8 @@ func appendGatekeeperResult(spec GatekeeperRunSpec, name string, exitCode int, s
 		return
 	}
 	*spec.Results = append(*spec.Results, GatekeeperRunResult{
-		Name:       name,
+		Name:       SanitizeProcessOutput(name),
 		ExitCode:   exitCode,
-		OutputTail: gatekeeperOutputTail(stdout, stderr),
+		OutputTail: SanitizeProcessOutput(gatekeeperOutputTail(stdout, stderr)),
 	})
 }

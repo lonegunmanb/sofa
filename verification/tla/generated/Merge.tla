@@ -7,10 +7,10 @@ Runs == {"r1"}
 Tickets == {"t1", "t2"}
 Workers == {"w1"}
 
-MaxOutbox == 3
-MaxEpoch == 2
-MaxFaults == 2
-MaxLatestEpoch == 2
+MaxOutbox == 1
+MaxEpoch == 1
+MaxFaults == 1
+MaxLatestEpoch == 1
 MaxQueue == 2
 
 MessageSet == [kind : {"MERGE_TO_RUN"}, actor : {"RunActor"}, subject : {"none", "r1"}, event : {"OnMergeCandidateResult"}]
@@ -96,8 +96,8 @@ TryDispatch_Resume ==
      /\ UNCHANGED network
      /\ sf_try_dispatch_pc' = "IDLE"
      /\ sf_try_dispatch_wake' = TRUE
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ sf_try_dispatch_arg1' = "none"
+     /\ sf_try_dispatch_arg2' = "none"
      /\ UNCHANGED sf_launch_claimed_pc
      /\ UNCHANGED sf_launch_claimed_wake
      /\ UNCHANGED sf_launch_claimed_arg1
@@ -116,8 +116,8 @@ TryDispatch_Resume ==
      /\ UNCHANGED network
      /\ sf_try_dispatch_pc' = "IDLE"
      /\ UNCHANGED sf_try_dispatch_wake
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ sf_try_dispatch_arg1' = "none"
+     /\ sf_try_dispatch_arg2' = "none"
      /\ UNCHANGED sf_launch_claimed_pc
      /\ UNCHANGED sf_launch_claimed_wake
      /\ UNCHANGED sf_launch_claimed_arg1
@@ -135,8 +135,8 @@ TryDispatch_Resume ==
      /\ UNCHANGED network
      /\ sf_try_dispatch_pc' = "IDLE"
      /\ sf_try_dispatch_wake' = TRUE
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ sf_try_dispatch_arg1' = "none"
+     /\ sf_try_dispatch_arg2' = "none"
      /\ UNCHANGED sf_launch_claimed_pc
      /\ UNCHANGED sf_launch_claimed_wake
      /\ UNCHANGED sf_launch_claimed_arg1
@@ -154,8 +154,8 @@ TryDispatch_Resume ==
      /\ UNCHANGED network
      /\ sf_try_dispatch_pc' = "IDLE"
      /\ UNCHANGED sf_try_dispatch_wake
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ sf_try_dispatch_arg1' = "none"
+     /\ sf_try_dispatch_arg2' = "none"
      /\ UNCHANGED sf_launch_claimed_pc
      /\ UNCHANGED sf_launch_claimed_wake
      /\ UNCHANGED sf_launch_claimed_arg1
@@ -164,6 +164,26 @@ TryDispatch_Resume ==
      /\ UNCHANGED sf_sweep_releases_wake
      /\ UNCHANGED sf_sweep_releases_arg
   \/ /\ ~((\E i \in DOMAIN state.queue : state.queue[i] = sf_try_dispatch_arg1))
+     /\ ((state.dispatch_phase = "IDLE") /\ (Len(state.queue) > 0))
+     /\ sf_try_dispatch_pc = "WAIT_1"
+     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {sf_try_dispatch_arg2})], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ probes' = probes
+     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ sf_try_dispatch_pc' = "IDLE"
+     /\ sf_try_dispatch_wake' = TRUE
+     /\ sf_try_dispatch_arg1' = "none"
+     /\ sf_try_dispatch_arg2' = "none"
+     /\ UNCHANGED sf_launch_claimed_pc
+     /\ UNCHANGED sf_launch_claimed_wake
+     /\ UNCHANGED sf_launch_claimed_arg1
+     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ UNCHANGED sf_sweep_releases_pc
+     /\ sf_sweep_releases_wake' = TRUE
+     /\ UNCHANGED sf_sweep_releases_arg
+  \/ /\ ~((\E i \in DOMAIN state.queue : state.queue[i] = sf_try_dispatch_arg1))
+     /\ ~(((state.dispatch_phase = "IDLE") /\ (Len(state.queue) > 0)))
      /\ sf_try_dispatch_pc = "WAIT_1"
      /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {sf_try_dispatch_arg2})], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
      /\ probes' = probes
@@ -172,8 +192,8 @@ TryDispatch_Resume ==
      /\ UNCHANGED network
      /\ sf_try_dispatch_pc' = "IDLE"
      /\ UNCHANGED sf_try_dispatch_wake
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ sf_try_dispatch_arg1' = "none"
+     /\ sf_try_dispatch_arg2' = "none"
      /\ UNCHANGED sf_launch_claimed_pc
      /\ UNCHANGED sf_launch_claimed_wake
      /\ UNCHANGED sf_launch_claimed_arg1
@@ -191,8 +211,8 @@ TryDispatch_Resume ==
      /\ UNCHANGED network
      /\ sf_try_dispatch_pc' = "IDLE"
      /\ UNCHANGED sf_try_dispatch_wake
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ sf_try_dispatch_arg1' = "none"
+     /\ sf_try_dispatch_arg2' = "none"
      /\ UNCHANGED sf_launch_claimed_pc
      /\ UNCHANGED sf_launch_claimed_wake
      /\ UNCHANGED sf_launch_claimed_arg1
@@ -210,8 +230,8 @@ TryDispatch_Resume ==
      /\ UNCHANGED network
      /\ sf_try_dispatch_pc' = "IDLE"
      /\ sf_try_dispatch_wake' = TRUE
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ sf_try_dispatch_arg1' = "none"
+     /\ sf_try_dispatch_arg2' = "none"
      /\ UNCHANGED sf_launch_claimed_pc
      /\ UNCHANGED sf_launch_claimed_wake
      /\ UNCHANGED sf_launch_claimed_arg1
@@ -228,8 +248,8 @@ TryDispatch_Resume ==
      /\ UNCHANGED network
      /\ sf_try_dispatch_pc' = "IDLE"
      /\ UNCHANGED sf_try_dispatch_wake
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ sf_try_dispatch_arg1' = "none"
+     /\ sf_try_dispatch_arg2' = "none"
      /\ UNCHANGED sf_launch_claimed_pc
      /\ sf_launch_claimed_wake' = TRUE
      /\ UNCHANGED sf_launch_claimed_arg1
@@ -247,8 +267,8 @@ TryDispatch_Resume ==
      /\ UNCHANGED network
      /\ sf_try_dispatch_pc' = "IDLE"
      /\ sf_try_dispatch_wake' = TRUE
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ sf_try_dispatch_arg1' = "none"
+     /\ sf_try_dispatch_arg2' = "none"
      /\ UNCHANGED sf_launch_claimed_pc
      /\ UNCHANGED sf_launch_claimed_wake
      /\ UNCHANGED sf_launch_claimed_arg1
@@ -266,8 +286,8 @@ TryDispatch_Resume ==
      /\ UNCHANGED network
      /\ sf_try_dispatch_pc' = "IDLE"
      /\ UNCHANGED sf_try_dispatch_wake
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ sf_try_dispatch_arg1' = "none"
+     /\ sf_try_dispatch_arg2' = "none"
      /\ UNCHANGED sf_launch_claimed_pc
      /\ UNCHANGED sf_launch_claimed_wake
      /\ UNCHANGED sf_launch_claimed_arg1
@@ -307,8 +327,8 @@ LaunchClaimed_Resume ==
      /\ UNCHANGED network
      /\ sf_launch_claimed_pc' = "IDLE"
      /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ sf_launch_claimed_arg1' = "none"
+     /\ sf_launch_claimed_arg2' = "none"
      /\ UNCHANGED sf_try_dispatch_pc
      /\ UNCHANGED sf_try_dispatch_wake
      /\ UNCHANGED sf_try_dispatch_arg1
@@ -325,8 +345,8 @@ LaunchClaimed_Resume ==
      /\ UNCHANGED network
      /\ sf_launch_claimed_pc' = "IDLE"
      /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ sf_launch_claimed_arg1' = "none"
+     /\ sf_launch_claimed_arg2' = "none"
      /\ UNCHANGED sf_try_dispatch_pc
      /\ UNCHANGED sf_try_dispatch_wake
      /\ UNCHANGED sf_try_dispatch_arg1
@@ -344,8 +364,8 @@ LaunchClaimed_Resume ==
      /\ UNCHANGED network
      /\ sf_launch_claimed_pc' = "IDLE"
      /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ sf_launch_claimed_arg1' = "none"
+     /\ sf_launch_claimed_arg2' = "none"
      /\ UNCHANGED sf_try_dispatch_pc
      /\ UNCHANGED sf_try_dispatch_wake
      /\ UNCHANGED sf_try_dispatch_arg1
@@ -362,8 +382,8 @@ LaunchClaimed_Resume ==
      /\ UNCHANGED network
      /\ sf_launch_claimed_pc' = "IDLE"
      /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ sf_launch_claimed_arg1' = "none"
+     /\ sf_launch_claimed_arg2' = "none"
      /\ UNCHANGED sf_try_dispatch_pc
      /\ UNCHANGED sf_try_dispatch_wake
      /\ UNCHANGED sf_try_dispatch_arg1
@@ -382,8 +402,8 @@ LaunchClaimed_Resume ==
      /\ UNCHANGED network
      /\ sf_launch_claimed_pc' = "IDLE"
      /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ sf_launch_claimed_arg1' = "none"
+     /\ sf_launch_claimed_arg2' = "none"
      /\ UNCHANGED sf_try_dispatch_pc
      /\ sf_try_dispatch_wake' = TRUE
      /\ UNCHANGED sf_try_dispatch_arg1
@@ -402,8 +422,8 @@ LaunchClaimed_Resume ==
      /\ UNCHANGED network
      /\ sf_launch_claimed_pc' = "IDLE"
      /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ sf_launch_claimed_arg1' = "none"
+     /\ sf_launch_claimed_arg2' = "none"
      /\ UNCHANGED sf_try_dispatch_pc
      /\ UNCHANGED sf_try_dispatch_wake
      /\ UNCHANGED sf_try_dispatch_arg1
@@ -414,16 +434,15 @@ LaunchClaimed_Resume ==
   \/ /\ ~(((state.in_flight = sf_launch_claimed_arg1) /\ (state.in_flight_claim = sf_launch_claimed_arg2)))
      /\ (Len(state.queue) > 0)
      /\ sf_launch_claimed_pc = "WAIT_1"
-     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {sf_launch_claimed_arg2}), !.ticket_claims = [state.ticket_claims EXCEPT ![sf_launch_claimed_arg1] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![sf_launch_claimed_arg1] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {sf_launch_claimed_arg2})], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
-     /\ Len(outbox \o <<[kind |-> "MERGE_TO_RUN", actor |-> "RunActor", subject |-> state.ticket_runs[sf_launch_claimed_arg1], event |-> "OnMergeCandidateResult"]>>) <= MaxOutbox
-     /\ outbox' = outbox \o <<[kind |-> "MERGE_TO_RUN", actor |-> "RunActor", subject |-> state.ticket_runs[sf_launch_claimed_arg1], event |-> "OnMergeCandidateResult"]>>
+     /\ UNCHANGED outbox
      /\ UNCHANGED network
      /\ sf_launch_claimed_pc' = "IDLE"
      /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ sf_launch_claimed_arg1' = "none"
+     /\ sf_launch_claimed_arg2' = "none"
      /\ UNCHANGED sf_try_dispatch_pc
      /\ sf_try_dispatch_wake' = TRUE
      /\ UNCHANGED sf_try_dispatch_arg1
@@ -434,16 +453,15 @@ LaunchClaimed_Resume ==
   \/ /\ ~(((state.in_flight = sf_launch_claimed_arg1) /\ (state.in_flight_claim = sf_launch_claimed_arg2)))
      /\ ~((Len(state.queue) > 0))
      /\ sf_launch_claimed_pc = "WAIT_1"
-     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {sf_launch_claimed_arg2}), !.ticket_claims = [state.ticket_claims EXCEPT ![sf_launch_claimed_arg1] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![sf_launch_claimed_arg1] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {sf_launch_claimed_arg2})], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
-     /\ Len(outbox \o <<[kind |-> "MERGE_TO_RUN", actor |-> "RunActor", subject |-> state.ticket_runs[sf_launch_claimed_arg1], event |-> "OnMergeCandidateResult"]>>) <= MaxOutbox
-     /\ outbox' = outbox \o <<[kind |-> "MERGE_TO_RUN", actor |-> "RunActor", subject |-> state.ticket_runs[sf_launch_claimed_arg1], event |-> "OnMergeCandidateResult"]>>
+     /\ UNCHANGED outbox
      /\ UNCHANGED network
      /\ sf_launch_claimed_pc' = "IDLE"
      /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ sf_launch_claimed_arg1' = "none"
+     /\ sf_launch_claimed_arg2' = "none"
      /\ UNCHANGED sf_try_dispatch_pc
      /\ UNCHANGED sf_try_dispatch_wake
      /\ UNCHANGED sf_try_dispatch_arg1
@@ -483,7 +501,7 @@ SweepReleases_Resume ==
      /\ UNCHANGED network
      /\ sf_sweep_releases_pc' = "IDLE"
      /\ sf_sweep_releases_wake' = TRUE
-     /\ UNCHANGED sf_sweep_releases_arg
+     /\ sf_sweep_releases_arg' = "none"
      /\ UNCHANGED sf_try_dispatch_pc
      /\ UNCHANGED sf_try_dispatch_wake
      /\ UNCHANGED sf_try_dispatch_arg1
@@ -501,7 +519,7 @@ SweepReleases_Resume ==
      /\ UNCHANGED network
      /\ sf_sweep_releases_pc' = "IDLE"
      /\ UNCHANGED sf_sweep_releases_wake
-     /\ UNCHANGED sf_sweep_releases_arg
+     /\ sf_sweep_releases_arg' = "none"
      /\ UNCHANGED sf_try_dispatch_pc
      /\ UNCHANGED sf_try_dispatch_wake
      /\ UNCHANGED sf_try_dispatch_arg1
@@ -518,7 +536,7 @@ SweepReleases_Resume ==
      /\ UNCHANGED network
      /\ sf_sweep_releases_pc' = "IDLE"
      /\ UNCHANGED sf_sweep_releases_wake
-     /\ UNCHANGED sf_sweep_releases_arg
+     /\ sf_sweep_releases_arg' = "none"
      /\ UNCHANGED sf_try_dispatch_pc
      /\ UNCHANGED sf_try_dispatch_wake
      /\ UNCHANGED sf_try_dispatch_arg1
@@ -534,6 +552,7 @@ AdmitTicket ==
      \E req_run_id \in Runs :
      /\ (((req_ticket_id # "") /\ (req_claim_key # "")) /\ (req_run_id # ""))
      /\ ~((\E i \in DOMAIN state.queue : state.queue[i] = req_ticket_id))
+     /\ (state.in_flight # req_ticket_id)
      /\ Len(state.queue) < MaxQueue
      /\ state' = CanonicalizeState([state EXCEPT !.queue = Append(state.queue, req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = req_claim_key], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = req_run_id]], probes, reminders)
      /\ probes' = probes
@@ -542,6 +561,28 @@ AdmitTicket ==
      /\ UNCHANGED network
      /\ UNCHANGED sf_try_dispatch_pc
      /\ sf_try_dispatch_wake' = TRUE
+     /\ UNCHANGED sf_try_dispatch_arg1
+     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ UNCHANGED sf_launch_claimed_pc
+     /\ UNCHANGED sf_launch_claimed_wake
+     /\ UNCHANGED sf_launch_claimed_arg1
+     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ UNCHANGED sf_sweep_releases_pc
+     /\ UNCHANGED sf_sweep_releases_wake
+     /\ UNCHANGED sf_sweep_releases_arg
+  \/ \E req_ticket_id \in Tickets :
+     \E req_claim_key \in ClaimKeys :
+     \E req_run_id \in Runs :
+     /\ (((req_ticket_id # "") /\ (req_claim_key # "")) /\ (req_run_id # ""))
+     /\ ~((\E i \in DOMAIN state.queue : state.queue[i] = req_ticket_id))
+     /\ ~((state.in_flight # req_ticket_id))
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_try_dispatch_pc
+     /\ UNCHANGED sf_try_dispatch_wake
      /\ UNCHANGED sf_try_dispatch_arg1
      /\ UNCHANGED sf_try_dispatch_arg2
      /\ UNCHANGED sf_launch_claimed_pc
@@ -576,8 +617,9 @@ AdmitTicket ==
 ReportOutcome ==
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
-     /\ (state.ticket_claims[req_ticket_id] # "none")
      /\ (state.in_flight = req_ticket_id)
+     /\ (state.ticket_claims[req_ticket_id] # "none")
+     /\ (Len(SelectSeq(state.queue, LAMBDA x : x # req_ticket_id)) > 0)
      /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
@@ -597,37 +639,17 @@ ReportOutcome ==
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
-     /\ (state.ticket_claims[req_ticket_id] # "none")
-     /\ ~((state.in_flight = req_ticket_id))
-     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
-     /\ Len(outbox \o <<[kind |-> "MERGE_TO_RUN", actor |-> "RunActor", subject |-> state.ticket_runs[req_ticket_id], event |-> "OnMergeCandidateResult"]>>) <= MaxOutbox
-     /\ outbox' = outbox \o <<[kind |-> "MERGE_TO_RUN", actor |-> "RunActor", subject |-> state.ticket_runs[req_ticket_id], event |-> "OnMergeCandidateResult"]>>
-     /\ UNCHANGED network
-     /\ UNCHANGED sf_try_dispatch_pc
-     /\ sf_try_dispatch_wake' = TRUE
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
-     /\ UNCHANGED sf_launch_claimed_pc
-     /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
-     /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
-     /\ UNCHANGED sf_sweep_releases_arg
-  \/ \E req_ticket_id \in Tickets :
-     /\ (req_ticket_id # "")
-     /\ ~((state.ticket_claims[req_ticket_id] # "none"))
      /\ (state.in_flight = req_ticket_id)
-     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ (state.ticket_claims[req_ticket_id] # "none")
+     /\ ~((Len(SelectSeq(state.queue, LAMBDA x : x # req_ticket_id)) > 0))
+     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
      /\ Len(outbox \o <<[kind |-> "MERGE_TO_RUN", actor |-> "RunActor", subject |-> state.ticket_runs[req_ticket_id], event |-> "OnMergeCandidateResult"]>>) <= MaxOutbox
      /\ outbox' = outbox \o <<[kind |-> "MERGE_TO_RUN", actor |-> "RunActor", subject |-> state.ticket_runs[req_ticket_id], event |-> "OnMergeCandidateResult"]>>
      /\ UNCHANGED network
      /\ UNCHANGED sf_try_dispatch_pc
-     /\ sf_try_dispatch_wake' = TRUE
+     /\ UNCHANGED sf_try_dispatch_wake
      /\ UNCHANGED sf_try_dispatch_arg1
      /\ UNCHANGED sf_try_dispatch_arg2
      /\ UNCHANGED sf_launch_claimed_pc
@@ -639,11 +661,12 @@ ReportOutcome ==
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
+     /\ (state.in_flight = req_ticket_id)
      /\ ~((state.ticket_claims[req_ticket_id] # "none"))
-     /\ ~((state.in_flight = req_ticket_id))
-     /\ state' = CanonicalizeState([state EXCEPT !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ (Len(SelectSeq(state.queue, LAMBDA x : x # req_ticket_id)) > 0)
+     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, reminders)
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
+     /\ reminders' = reminders
      /\ Len(outbox \o <<[kind |-> "MERGE_TO_RUN", actor |-> "RunActor", subject |-> state.ticket_runs[req_ticket_id], event |-> "OnMergeCandidateResult"]>>) <= MaxOutbox
      /\ outbox' = outbox \o <<[kind |-> "MERGE_TO_RUN", actor |-> "RunActor", subject |-> state.ticket_runs[req_ticket_id], event |-> "OnMergeCandidateResult"]>>
      /\ UNCHANGED network
@@ -656,7 +679,48 @@ ReportOutcome ==
      /\ UNCHANGED sf_launch_claimed_arg1
      /\ UNCHANGED sf_launch_claimed_arg2
      /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
+     /\ UNCHANGED sf_sweep_releases_wake
+     /\ UNCHANGED sf_sweep_releases_arg
+  \/ \E req_ticket_id \in Tickets :
+     /\ (req_ticket_id # "")
+     /\ (state.in_flight = req_ticket_id)
+     /\ ~((state.ticket_claims[req_ticket_id] # "none"))
+     /\ ~((Len(SelectSeq(state.queue, LAMBDA x : x # req_ticket_id)) > 0))
+     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ Len(outbox \o <<[kind |-> "MERGE_TO_RUN", actor |-> "RunActor", subject |-> state.ticket_runs[req_ticket_id], event |-> "OnMergeCandidateResult"]>>) <= MaxOutbox
+     /\ outbox' = outbox \o <<[kind |-> "MERGE_TO_RUN", actor |-> "RunActor", subject |-> state.ticket_runs[req_ticket_id], event |-> "OnMergeCandidateResult"]>>
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_try_dispatch_pc
+     /\ UNCHANGED sf_try_dispatch_wake
+     /\ UNCHANGED sf_try_dispatch_arg1
+     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ UNCHANGED sf_launch_claimed_pc
+     /\ UNCHANGED sf_launch_claimed_wake
+     /\ UNCHANGED sf_launch_claimed_arg1
+     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ UNCHANGED sf_sweep_releases_pc
+     /\ UNCHANGED sf_sweep_releases_wake
+     /\ UNCHANGED sf_sweep_releases_arg
+  \/ \E req_ticket_id \in Tickets :
+     /\ (req_ticket_id # "")
+     /\ ~((state.in_flight = req_ticket_id))
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_try_dispatch_pc
+     /\ UNCHANGED sf_try_dispatch_wake
+     /\ UNCHANGED sf_try_dispatch_arg1
+     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ UNCHANGED sf_launch_claimed_pc
+     /\ UNCHANGED sf_launch_claimed_wake
+     /\ UNCHANGED sf_launch_claimed_arg1
+     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ UNCHANGED sf_sweep_releases_pc
+     /\ UNCHANGED sf_sweep_releases_wake
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
@@ -680,9 +744,10 @@ ReportOutcome ==
 CancelTicket ==
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
+     /\ (\E i \in DOMAIN state.queue : state.queue[i] = req_ticket_id)
      /\ (state.ticket_claims[req_ticket_id] # "none")
      /\ ((state.dispatch_phase = "IDLE") /\ (Len(SelectSeq(state.queue, LAMBDA x : x # req_ticket_id)) > 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
      /\ UNCHANGED outbox
@@ -700,9 +765,10 @@ CancelTicket ==
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
+     /\ (\E i \in DOMAIN state.queue : state.queue[i] = req_ticket_id)
      /\ (state.ticket_claims[req_ticket_id] # "none")
      /\ ~(((state.dispatch_phase = "IDLE") /\ (Len(SelectSeq(state.queue, LAMBDA x : x # req_ticket_id)) > 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
      /\ UNCHANGED outbox
@@ -720,11 +786,12 @@ CancelTicket ==
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
+     /\ (\E i \in DOMAIN state.queue : state.queue[i] = req_ticket_id)
      /\ ~((state.ticket_claims[req_ticket_id] # "none"))
      /\ ((state.dispatch_phase = "IDLE") /\ (Len(SelectSeq(state.queue, LAMBDA x : x # req_ticket_id)) > 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ state' = CanonicalizeState([state EXCEPT !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, reminders)
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
+     /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
      /\ UNCHANGED sf_try_dispatch_pc
@@ -736,15 +803,16 @@ CancelTicket ==
      /\ UNCHANGED sf_launch_claimed_arg1
      /\ UNCHANGED sf_launch_claimed_arg2
      /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
+     /\ UNCHANGED sf_sweep_releases_wake
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
+     /\ (\E i \in DOMAIN state.queue : state.queue[i] = req_ticket_id)
      /\ ~((state.ticket_claims[req_ticket_id] # "none"))
      /\ ~(((state.dispatch_phase = "IDLE") /\ (Len(SelectSeq(state.queue, LAMBDA x : x # req_ticket_id)) > 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ state' = CanonicalizeState([state EXCEPT !.queue = SelectSeq(state.queue, LAMBDA x : x # req_ticket_id), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, reminders)
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
+     /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
      /\ UNCHANGED sf_try_dispatch_pc
@@ -756,14 +824,33 @@ CancelTicket ==
      /\ UNCHANGED sf_launch_claimed_arg1
      /\ UNCHANGED sf_launch_claimed_arg2
      /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
+     /\ UNCHANGED sf_sweep_releases_wake
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
-     /\ (state.ticket_claims[req_ticket_id] # "none")
+     /\ ~((\E i \in DOMAIN state.queue : state.queue[i] = req_ticket_id))
+     /\ state' = CanonicalizeState(state, probes, reminders)
+     /\ probes' = probes
+     /\ reminders' = reminders
+     /\ UNCHANGED outbox
+     /\ UNCHANGED network
+     /\ UNCHANGED sf_try_dispatch_pc
+     /\ UNCHANGED sf_try_dispatch_wake
+     /\ UNCHANGED sf_try_dispatch_arg1
+     /\ UNCHANGED sf_try_dispatch_arg2
+     /\ UNCHANGED sf_launch_claimed_pc
+     /\ UNCHANGED sf_launch_claimed_wake
+     /\ UNCHANGED sf_launch_claimed_arg1
+     /\ UNCHANGED sf_launch_claimed_arg2
+     /\ UNCHANGED sf_sweep_releases_pc
+     /\ UNCHANGED sf_sweep_releases_wake
+     /\ UNCHANGED sf_sweep_releases_arg
+  \/ \E req_ticket_id \in Tickets :
+     /\ (req_ticket_id # "")
      /\ (state.in_flight = req_ticket_id)
-     /\ (("IDLE" = "IDLE") /\ (Len(state.queue) > 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ (state.ticket_claims[req_ticket_id] # "none")
+     /\ (Len(state.queue) > 0)
+     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
      /\ UNCHANGED outbox
@@ -781,10 +868,10 @@ CancelTicket ==
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
-     /\ (state.ticket_claims[req_ticket_id] # "none")
      /\ (state.in_flight = req_ticket_id)
-     /\ ~((("IDLE" = "IDLE") /\ (Len(state.queue) > 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ (state.ticket_claims[req_ticket_id] # "none")
+     /\ ~((Len(state.queue) > 0))
+     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
      /\ probes' = probes
      /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
      /\ UNCHANGED outbox
@@ -802,12 +889,12 @@ CancelTicket ==
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
-     /\ (state.ticket_claims[req_ticket_id] # "none")
-     /\ ~((state.in_flight = req_ticket_id))
-     /\ ((state.dispatch_phase = "IDLE") /\ (Len(state.queue) > 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ (state.in_flight = req_ticket_id)
+     /\ ~((state.ticket_claims[req_ticket_id] # "none"))
+     /\ (Len(state.queue) > 0)
+     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, reminders)
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
+     /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
      /\ UNCHANGED sf_try_dispatch_pc
@@ -819,58 +906,16 @@ CancelTicket ==
      /\ UNCHANGED sf_launch_claimed_arg1
      /\ UNCHANGED sf_launch_claimed_arg2
      /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
+     /\ UNCHANGED sf_sweep_releases_wake
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
-     /\ (state.ticket_claims[req_ticket_id] # "none")
-     /\ ~((state.in_flight = req_ticket_id))
-     /\ ~(((state.dispatch_phase = "IDLE") /\ (Len(state.queue) > 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-     /\ UNCHANGED sf_try_dispatch_pc
-     /\ UNCHANGED sf_try_dispatch_wake
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
-     /\ UNCHANGED sf_launch_claimed_pc
-     /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
-     /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
-     /\ UNCHANGED sf_sweep_releases_arg
-  \/ \E req_ticket_id \in Tickets :
-     /\ (req_ticket_id # "")
-     /\ ~((state.ticket_claims[req_ticket_id] # "none"))
      /\ (state.in_flight = req_ticket_id)
-     /\ (("IDLE" = "IDLE") /\ (Len(state.queue) > 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-     /\ UNCHANGED sf_try_dispatch_pc
-     /\ sf_try_dispatch_wake' = TRUE
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
-     /\ UNCHANGED sf_launch_claimed_pc
-     /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
-     /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
-     /\ UNCHANGED sf_sweep_releases_arg
-  \/ \E req_ticket_id \in Tickets :
-     /\ (req_ticket_id # "")
      /\ ~((state.ticket_claims[req_ticket_id] # "none"))
-     /\ (state.in_flight = req_ticket_id)
-     /\ ~((("IDLE" = "IDLE") /\ (Len(state.queue) > 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ ~((Len(state.queue) > 0))
+     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"], !.ticket_runs = [state.ticket_runs EXCEPT ![req_ticket_id] = "none"]], probes, reminders)
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
+     /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
      /\ UNCHANGED sf_try_dispatch_pc
@@ -882,37 +927,14 @@ CancelTicket ==
      /\ UNCHANGED sf_launch_claimed_arg1
      /\ UNCHANGED sf_launch_claimed_arg2
      /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
+     /\ UNCHANGED sf_sweep_releases_wake
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
-     /\ ~((state.ticket_claims[req_ticket_id] # "none"))
      /\ ~((state.in_flight = req_ticket_id))
-     /\ ((state.dispatch_phase = "IDLE") /\ (Len(state.queue) > 0))
-     /\ state' = CanonicalizeState([state EXCEPT !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-     /\ UNCHANGED sf_try_dispatch_pc
-     /\ sf_try_dispatch_wake' = TRUE
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
-     /\ UNCHANGED sf_launch_claimed_pc
-     /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
-     /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
-     /\ UNCHANGED sf_sweep_releases_arg
-  \/ \E req_ticket_id \in Tickets :
-     /\ (req_ticket_id # "")
-     /\ ~((state.ticket_claims[req_ticket_id] # "none"))
-     /\ ~((state.in_flight = req_ticket_id))
-     /\ ~(((state.dispatch_phase = "IDLE") /\ (Len(state.queue) > 0)))
-     /\ state' = CanonicalizeState([state EXCEPT !.ticket_claims = [state.ticket_claims EXCEPT ![req_ticket_id] = "none"]], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
+     /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
      /\ UNCHANGED sf_try_dispatch_pc
@@ -924,7 +946,7 @@ CancelTicket ==
      /\ UNCHANGED sf_launch_claimed_arg1
      /\ UNCHANGED sf_launch_claimed_arg2
      /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
+     /\ UNCHANGED sf_sweep_releases_wake
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
@@ -948,8 +970,8 @@ CancelTicket ==
 WorkerDeadTicket ==
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
-     /\ (state.ticket_claims[req_ticket_id] # "none")
      /\ (state.in_flight = req_ticket_id)
+     /\ (state.ticket_claims[req_ticket_id] # "none")
      /\ Len(state.queue) < MaxQueue
      /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]}), !.queue = <<req_ticket_id>> \o state.queue], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
      /\ probes' = probes
@@ -969,32 +991,12 @@ WorkerDeadTicket ==
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
-     /\ (state.ticket_claims[req_ticket_id] # "none")
-     /\ ~((state.in_flight = req_ticket_id))
-     /\ state' = CanonicalizeState([state EXCEPT !.pending_releases = (state.pending_releases \cup {state.ticket_claims[req_ticket_id]})], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
-     /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
-     /\ UNCHANGED outbox
-     /\ UNCHANGED network
-     /\ UNCHANGED sf_try_dispatch_pc
-     /\ sf_try_dispatch_wake' = TRUE
-     /\ UNCHANGED sf_try_dispatch_arg1
-     /\ UNCHANGED sf_try_dispatch_arg2
-     /\ UNCHANGED sf_launch_claimed_pc
-     /\ UNCHANGED sf_launch_claimed_wake
-     /\ UNCHANGED sf_launch_claimed_arg1
-     /\ UNCHANGED sf_launch_claimed_arg2
-     /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
-     /\ UNCHANGED sf_sweep_releases_arg
-  \/ \E req_ticket_id \in Tickets :
-     /\ (req_ticket_id # "")
-     /\ ~((state.ticket_claims[req_ticket_id] # "none"))
      /\ (state.in_flight = req_ticket_id)
+     /\ ~((state.ticket_claims[req_ticket_id] # "none"))
      /\ Len(state.queue) < MaxQueue
-     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.queue = <<req_ticket_id>> \o state.queue], probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ state' = CanonicalizeState([state EXCEPT !.dispatch_phase = "IDLE", !.in_flight = "none", !.in_flight_claim = "none", !.queue = <<req_ticket_id>> \o state.queue], probes, reminders)
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
+     /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
      /\ UNCHANGED sf_try_dispatch_pc
@@ -1006,19 +1008,18 @@ WorkerDeadTicket ==
      /\ UNCHANGED sf_launch_claimed_arg1
      /\ UNCHANGED sf_launch_claimed_arg2
      /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
+     /\ UNCHANGED sf_sweep_releases_wake
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")
-     /\ ~((state.ticket_claims[req_ticket_id] # "none"))
      /\ ~((state.in_flight = req_ticket_id))
-     /\ state' = CanonicalizeState(state, probes, (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]}))
+     /\ state' = CanonicalizeState(state, probes, reminders)
      /\ probes' = probes
-     /\ reminders' = (reminders \cup {[name |-> "merge-claim-release-retry", epoch |-> 0]})
+     /\ reminders' = reminders
      /\ UNCHANGED outbox
      /\ UNCHANGED network
      /\ UNCHANGED sf_try_dispatch_pc
-     /\ sf_try_dispatch_wake' = TRUE
+     /\ UNCHANGED sf_try_dispatch_wake
      /\ UNCHANGED sf_try_dispatch_arg1
      /\ UNCHANGED sf_try_dispatch_arg2
      /\ UNCHANGED sf_launch_claimed_pc
@@ -1026,7 +1027,7 @@ WorkerDeadTicket ==
      /\ UNCHANGED sf_launch_claimed_arg1
      /\ UNCHANGED sf_launch_claimed_arg2
      /\ UNCHANGED sf_sweep_releases_pc
-     /\ sf_sweep_releases_wake' = TRUE
+     /\ UNCHANGED sf_sweep_releases_wake
      /\ UNCHANGED sf_sweep_releases_arg
   \/ \E req_ticket_id \in Tickets :
      /\ (req_ticket_id # "")

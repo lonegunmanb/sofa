@@ -18,8 +18,8 @@ import (
 
 var memoryPattern = regexp.MustCompile(`(?i)^[1-9][0-9]*(b|k|m|g|kb|mb|gb|kib|mib|gib)?$`)
 
-// Container sandbox runtimes. katacontainer is driven through nerdctl but keeps
-// its own scheduler-visible name.
+// Container sandbox runtimes. katacontainer is driven through nerdctl by default, but the optional
+// `driver` attribute can select the Docker CLI instead; both keep its own scheduler-visible name.
 const (
 	PodmanRuntime  = "podman"
 	DockerRuntime  = "docker"
@@ -27,6 +27,13 @@ const (
 	KataRuntime    = "katacontainer"
 	// HostRuntime is the sandbox runtime that executes workers directly on the host.
 	HostRuntime = "host"
+)
+
+// Sandbox driver values. Only katacontainer accepts a driver and both values select the CLI that
+// owns the Kata OCI runtime; an omitted driver keeps the historical nerdctl behaviour.
+const (
+	KataNerdctlDriver = "nerdctl"
+	KataDockerDriver  = "docker"
 )
 
 // Defaults applied to an omitted container_nesting field. They keep the nested
@@ -42,6 +49,10 @@ const (
 const (
 	AttrRuntime       = "runtime"
 	AttrCPUNestedVirt = "cpu.nested_virt"
+	// AttrKataDriver is the worker capability attribute advertising which CLIs can drive the Kata
+	// OCI runtime ("docker", "nerdctl", or both). A katacontainer sandbox constrains it to the
+	// effective driver so a docker-driven task can never land on a nerdctl-only worker.
+	AttrKataDriver = "kata.driver"
 )
 
 // IsIsolatedKernelRuntime reports whether runtimeName runs workloads inside an isolated
@@ -114,9 +125,12 @@ type ContainerNestingSpec struct {
 }
 
 type SandboxConfig struct {
-	Runtime          string
-	Image            string
-	Network          string
+	Runtime string
+	Image   string
+	Network string
+	// Driver optionally selects the CLI that drives an isolated-kernel runtime. It is only valid
+	// for runtime = "katacontainer" and defaults to KataNerdctlDriver when empty.
+	Driver           string
 	Mounts           []MountSpec
 	Constraints      []ConstraintSpec `json:"constraints,omitempty"`
 	Affinities       []AffinitySpec   `json:"affinities,omitempty"`
@@ -124,7 +138,23 @@ type SandboxConfig struct {
 	ContainerNesting *ContainerNestingSpec `json:"ContainerNesting,omitempty"`
 }
 
+// EffectiveKataDriver returns the normalized CLI that drives this sandbox, or "" for every
+// non-isolated-kernel runtime. An omitted driver keeps the historical nerdctl behaviour.
+func (c SandboxConfig) EffectiveKataDriver() string {
+	if !IsIsolatedKernelRuntime(c.Runtime) {
+		return ""
+	}
+	driver := strings.ToLower(strings.TrimSpace(c.Driver))
+	if driver == "" {
+		return KataNerdctlDriver
+	}
+	return driver
+}
+
 func (c SandboxConfig) Validate() error {
+	if err := c.validateDriver(); err != nil {
+		return err
+	}
 	if c.ContainerNesting != nil {
 		if err := c.validateContainerNesting(); err != nil {
 			return err
@@ -190,6 +220,41 @@ func (c SandboxConfig) Validate() error {
 	return c.validateScheduling()
 }
 
+// isKnownSandboxRuntime reports whether runtimeName is part of the frozen runtime set. An unknown
+// runtime is rejected later with the canonical runtime diagnostic.
+func isKnownSandboxRuntime(runtimeName string) bool {
+	switch runtimeName {
+	case PodmanRuntime, DockerRuntime, NerdctlRuntime, KataRuntime, HostRuntime, "kirk":
+		return true
+	default:
+		return false
+	}
+}
+
+// validateDriver enforces the optional driver contract: an isolated-kernel sandbox accepts ""
+// (the historical nerdctl default), "nerdctl" or "docker", while every other runtime rejects the
+// attribute outright because their CLI is implied by the runtime itself.
+func (c SandboxConfig) validateDriver() error {
+	if !isKnownSandboxRuntime(c.Runtime) {
+		return nil
+	}
+	driver := strings.ToLower(strings.TrimSpace(c.Driver))
+	if IsIsolatedKernelRuntime(c.Runtime) {
+		switch driver {
+		case "", KataNerdctlDriver, KataDockerDriver:
+			return nil
+		default:
+			return fmt.Errorf("sandbox driver must be %q or %q for runtime = %q (got %q)",
+				KataNerdctlDriver, KataDockerDriver, c.Runtime, driver)
+		}
+	}
+	if driver != "" {
+		return fmt.Errorf("sandbox attribute driver is only supported when runtime = %q (got runtime = %q)",
+			KataRuntime, c.Runtime)
+	}
+	return nil
+}
+
 // validateScheduling is the single source of truth for resources plus the
 // constraint/affinity/device contract. Container and host sandboxes share it.
 func (c SandboxConfig) validateScheduling() error {
@@ -224,6 +289,7 @@ var (
 		AttrCPUNestedVirt: {},
 		"memory.total":    {},
 		AttrRuntime:       {},
+		AttrKataDriver:    {},
 	}
 	deviceConstraintAttributes = map[string]struct{}{
 		"vendor": {},
@@ -488,6 +554,7 @@ type SandboxBlock struct {
 	Runtime          string                  `hcl:"runtime"`
 	Image            *string                 `hcl:"image,optional"`
 	Network          *string                 `hcl:"network,optional"`
+	Driver           *string                 `hcl:"driver,optional"`
 	MountBlocks      []MountBlock            `hcl:"mount,block"`
 	ConstraintBlocks []ConstraintBlock       `hcl:"constraint,block"`
 	AffinityBlocks   []AffinityBlock         `hcl:"affinity,block"`
@@ -523,6 +590,15 @@ func (b *SandboxBlock) network() string {
 		return *b.Network
 	}
 	return b.defaultNetwork()
+}
+
+// driver returns the normalized sandbox driver, or the empty string when the attribute is absent or
+// blank. Normalization keeps the planned value canonical regardless of source formatting.
+func (b *SandboxBlock) driver() string {
+	if b.Driver == nil {
+		return ""
+	}
+	return strings.ToLower(strings.TrimSpace(*b.Driver))
 }
 
 // containerNestingSpec resolves the optional container_nesting block into the
@@ -703,6 +779,7 @@ func (b *SandboxBlock) ExecuteDuringPlan() error {
 		Runtime:          b.Runtime,
 		Image:            b.image(),
 		Network:          network,
+		Driver:           b.driver(),
 		Mounts:           mounts,
 		Constraints:      constraintSpecs(b.ConstraintBlocks),
 		Affinities:       affinitySpecs(b.AffinityBlocks),
@@ -763,7 +840,7 @@ func (b *SandboxBlock) SandboxConfig() SandboxConfig {
 	}
 	return SandboxConfig{
 		Runtime: b.Runtime, Image: b.image(),
-		Network: network, Mounts: mounts,
+		Network: network, Driver: b.driver(), Mounts: mounts,
 		Constraints:      constraintSpecs(b.ConstraintBlocks),
 		Affinities:       affinitySpecs(b.AffinityBlocks),
 		Resources:        resourcesSpec(b.ResourceBlocks),

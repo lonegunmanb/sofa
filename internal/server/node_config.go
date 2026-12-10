@@ -159,6 +159,7 @@ func decodeSandboxNodeConfig(val cty.Value) (sandboxspec.SandboxConfig, bool) {
 		Runtime: planStringAttr(unmarked, "runtime"),
 		Image:   planStringAttr(unmarked, "image"),
 		Network: planStringAttr(unmarked, "network"),
+		Driver:  planStringAttr(unmarked, "driver"),
 	}
 	if cfg.Network == "" {
 		cfg.Network = "none"

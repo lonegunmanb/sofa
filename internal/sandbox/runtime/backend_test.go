@@ -86,6 +86,73 @@ func TestResolveContainerBackendMatrix(t *testing.T) {
 	})
 }
 
+// TestResolveSandboxBackendKataDriver pins Issue #48: a katacontainer sandbox resolves its CLI from
+// the optional driver attribute while keeping the identical Kata OCI runtime + isolated-kernel flags.
+func TestResolveSandboxBackendKataDriver(t *testing.T) {
+	t.Parallel()
+
+	t.Run("omitted driver keeps the nerdctl default", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []string{"", "nerdctl", "  NERDCTL ", "Nerdctl"} {
+			b, err := runtime.ResolveSandboxBackend(sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Driver: raw}, "")
+			require.NoError(t, err, raw)
+			assert.Equal(t, "nerdctl", b.CLIBin, raw)
+			assert.Equal(t, runtime.KataOCIRuntime, b.OCIRuntime, raw)
+			assert.True(t, b.IsolatedKernel, raw)
+			assert.False(t, b.SupportsRmTimeout, raw)
+			assert.False(t, b.DisablePodmanHTTPProxy, raw)
+		}
+	})
+
+	t.Run("docker driver switches only the CLI binary", func(t *testing.T) {
+		t.Parallel()
+		for _, raw := range []string{"docker", "  Docker ", "DOCKER"} {
+			b, err := runtime.ResolveSandboxBackend(sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Driver: raw}, "")
+			require.NoError(t, err, raw)
+			assert.Equal(t, sandboxspec.KataRuntime, b.SandboxRuntime, raw)
+			assert.Equal(t, "docker", b.CLIBin, raw)
+			assert.Equal(t, "io.containerd.kata.v2", b.OCIRuntime, raw)
+			assert.True(t, b.IsolatedKernel, raw)
+			assert.False(t, b.SupportsRmTimeout, raw)
+			assert.False(t, b.DisablePodmanHTTPProxy, raw)
+		}
+	})
+
+	t.Run("an explicit runtime bin wins over the driver", func(t *testing.T) {
+		t.Parallel()
+		b, err := runtime.ResolveSandboxBackend(sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Driver: "docker"}, "/usr/local/bin/nerdctl")
+		require.NoError(t, err)
+		assert.Equal(t, "/usr/local/bin/nerdctl", b.CLIBin)
+		assert.Equal(t, runtime.KataOCIRuntime, b.OCIRuntime)
+		assert.True(t, b.IsolatedKernel)
+	})
+
+	t.Run("driver is ignored by non-kata runtimes", func(t *testing.T) {
+		t.Parallel()
+		cases := map[string]string{
+			"":         "podman",
+			"podman":   "podman",
+			"docker":   "docker",
+			"nerdctl":  "nerdctl",
+			" PodMan ": "podman",
+		}
+		for raw, want := range cases {
+			b, err := runtime.ResolveSandboxBackend(sandboxspec.SandboxConfig{Runtime: raw, Driver: "docker"}, "")
+			require.NoError(t, err, raw)
+			assert.Equal(t, want, b.CLIBin, raw)
+			assert.Empty(t, b.OCIRuntime, raw)
+			assert.False(t, b.IsolatedKernel, raw)
+		}
+	})
+
+	t.Run("an unsupported driver is rejected", func(t *testing.T) {
+		t.Parallel()
+		_, err := runtime.ResolveSandboxBackend(sandboxspec.SandboxConfig{Runtime: sandboxspec.KataRuntime, Driver: "podman"}, "")
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "driver")
+	})
+}
+
 func TestRequiresTCPPluginTransport(t *testing.T) {
 	t.Parallel()
 

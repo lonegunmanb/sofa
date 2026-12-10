@@ -3222,7 +3222,7 @@ func (r *OneShotContainerRunner) RunOnce(ctx context.Context, req actionruntime.
 		ctx = context.Background()
 	}
 
-	backend, err := sandboxruntime.ResolveContainerBackend(req.Sandbox.Runtime, "")
+	backend, err := sandboxruntime.ResolveSandboxBackend(req.Sandbox, "")
 	if err != nil {
 		return actionruntime.ContainerRunResult{}, fmt.Errorf("action tool container runner: %w", err)
 	}

@@ -238,7 +238,7 @@ func (e *HostEngine) ExecStream(ctx context.Context, containerName, workDir stri
 	cmd.Stderr = stderrWriter
 
 	runErr := cmd.Run()
-	result := ExecResult{Stdout: stdoutBuf.String(), Stderr: stderrBuf.String()}
+	result := newExecResult(stdoutBuf.String(), stderrBuf.String(), 0)
 	if runErr == nil {
 		return result, nil
 	}
@@ -445,7 +445,7 @@ func (e *HostEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec,
 		}
 
 		if timedOut || exitCode != gk.ExpectExitCode || len(dirtyFiles) > 0 {
-			return &GatekeeperFailure{
+			return newGatekeeperFailure(GatekeeperFailure{
 				Name:             gk.Name,
 				Command:          slices.Clone(cmd),
 				ExitCode:         exitCode,
@@ -454,7 +454,7 @@ func (e *HostEngine) RunGatekeepers(ctx context.Context, spec GatekeeperRunSpec,
 				DirtyFiles:       dirtyFiles,
 				Stdout:           stdout,
 				Stderr:           stderr,
-			}, nil
+			}), nil
 		}
 
 		appendGatekeeperResult(spec, gk.Name, exitCode, stdout, stderr)

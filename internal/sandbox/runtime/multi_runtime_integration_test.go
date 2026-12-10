@@ -62,7 +62,15 @@ func requireMultiRuntimeCLI(t *testing.T, cliBin string) {
 // containers on this host, and returns the resolved backend so callers reuse the same CLI/runtime.
 func requireIsolatedKernelRuntime(t *testing.T, sandboxRuntime string) sandboxruntime.ContainerBackend {
 	t.Helper()
-	backend, err := sandboxruntime.ResolveContainerBackend(sandboxRuntime, "")
+	return requireIsolatedKernelRuntimeFor(t, sandboxspec.SandboxConfig{Runtime: sandboxRuntime})
+}
+
+// requireIsolatedKernelRuntimeFor is requireIsolatedKernelRuntime for a full sandbox config, so a
+// driver-selected backend (`driver = "docker"` vs the default nerdctl) is probed exactly as the
+// worker will use it.
+func requireIsolatedKernelRuntimeFor(t *testing.T, cfg sandboxspec.SandboxConfig) sandboxruntime.ContainerBackend {
+	t.Helper()
+	backend, err := sandboxruntime.ResolveSandboxBackend(cfg, "")
 	require.NoError(t, err)
 	requireMultiRuntimeCLI(t, backend.CLIBin)
 	requireMultiRuntimeImage(t, backend.CLIBin, multiRuntimeNodeImage)
@@ -173,24 +181,35 @@ func startMultiRuntimeNode(t *testing.T, eng *sandboxruntime.PodmanEngine, spec 
 func TestMultiRuntimeNodeContainerLifecycle(t *testing.T) {
 	hostRelease := strings.TrimSpace(mustRunHostUnsafe(t, "uname", "-r"))
 
-	for _, sandboxRuntime := range []string{
-		sandboxspec.DockerRuntime,
-		sandboxspec.NerdctlRuntime,
-		sandboxspec.KataRuntime,
+	for _, tc := range []struct {
+		name   string
+		driver string
+	}{
+		{name: sandboxspec.DockerRuntime},
+		{name: sandboxspec.NerdctlRuntime},
+		{name: sandboxspec.KataRuntime},
+		{name: sandboxspec.KataRuntime + "-" + sandboxspec.KataDockerDriver, driver: sandboxspec.KataDockerDriver},
 	} {
-		t.Run(sandboxRuntime, func(t *testing.T) {
-			backend, backendErr := sandboxruntime.ResolveContainerBackend(sandboxRuntime, "")
+		sandboxRuntime := strings.TrimSuffix(tc.name, "-"+sandboxspec.KataDockerDriver)
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := sandboxspec.SandboxConfig{Runtime: sandboxRuntime, Driver: tc.driver}
+			backend, backendErr := sandboxruntime.ResolveSandboxBackend(cfg, "")
 			require.NoError(t, backendErr)
 			if sandboxspec.IsIsolatedKernelRuntime(sandboxRuntime) {
-				backend = requireIsolatedKernelRuntime(t, sandboxRuntime)
+				backend = requireIsolatedKernelRuntimeFor(t, cfg)
 			} else {
 				requireMultiRuntimeCLI(t, backend.CLIBin)
 				requireMultiRuntimeImage(t, backend.CLIBin, multiRuntimeNodeImage)
 			}
+			if tc.driver != "" {
+				assert.Equal(t, tc.driver, backend.CLIBin,
+					"the isolated-kernel CLI must follow the sandbox driver")
+			}
 			baseline := multiRuntimeInventory(t, backend.CLIBin)
 
 			eng := sandboxruntime.NewPodmanEngine(sandboxruntime.PodmanEngineOptions{RuntimeBin: backend.CLIBin})
-			spec := newMultiRuntimeNodeSpec(t, sandboxRuntime, multiRuntimeContainerName(sandboxRuntime), nil)
+			spec := newMultiRuntimeNodeSpec(t, sandboxRuntime, multiRuntimeContainerName(tc.name), nil)
+			spec.Sandbox.Driver = tc.driver
 			handle := startMultiRuntimeNode(t, eng, spec)
 			assert.Equal(t, spec.ContainerName, handle.ContainerName)
 			require.NotZero(t, handle.HostPluginPort, "the live node container publishes 127.0.0.1:<port> for the plugin channel")

@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/lonegunmanb/sofa/internal/git"
+	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/session"
 )
 
@@ -107,4 +108,11 @@ func (g *HostQCGuardForTest) Verify() error {
 // can assert that caller provenance survives a drained-but-unpersisted message.
 func MergePendingInterjectionsForTest(entries []session.ConversationEntry, pending []session.HumanInterjection, nextSeq uint64) []session.ConversationEntry {
 	return mergePendingInterjections(entries, pending, nextSeq)
+}
+
+// FormatGatekeeperFailurePromptForTest exposes the deterministic gatekeeper rework prompt so the
+// external test package can assert it only ever contains valid UTF-8. Test-only: this file is not
+// part of the production API.
+func FormatGatekeeperFailurePromptForTest(f *sandboxruntime.GatekeeperFailure) string {
+	return formatGatekeeperFailurePrompt(f)
 }

@@ -86,6 +86,7 @@ preserve "reviewed" {
 ```hcl
 sandbox "go_env" {
   runtime = "podman" # "podman" | "docker" | "nerdctl" | "katacontainer" | "kirk" | "host"
+  driver  = "nerdctl" # 仅 runtime = "katacontainer" 可配置："nerdctl"（默认） | "docker"
   image   = "ghcr.io/lonegunmanb/sofa-go:1.27"
   network = "bridge" # 默认 "bridge"；可配置 "bridge" | "none" | "host"
 
@@ -181,7 +182,28 @@ harness "claude" {
 sandbox with runtime "katacontainer" only supports network = "bridge" (got "none"): isolated-kernel runtimes require loopback port forwarding for harness plugins
 ```
 
-隔离内核 runtime 直接映射到 `nerdctl` 与对应 OCI runtime handler（`katacontainer` → `--runtime io.containerd.kata.v2`），并且**永不**接受 `--privileged`（Kata 4.4.0 下 `--privileged` 注入宿主机全部 `/dev/*` 会触发 `containerd-shim-kata-v2` 的 VFIO `get_host_path` 崩溃）。
+隔离内核 runtime 直接映射到对应 OCI runtime handler（`katacontainer` → `--runtime io.containerd.kata.v2`），并且**永不**接受 `--privileged`（Kata 4.4.0 下 `--privileged` 注入宿主机全部 `/dev/*` 会触发 `containerd-shim-kata-v2` 的 VFIO `get_host_path` 崩溃）。
+
+##### `sandbox { driver = "nerdctl" | "docker" }` 隔离内核容器驱动选择
+
+可选属性 `driver` 只对 `runtime = "katacontainer"` 生效，用于选择实际调用哪个容器 CLI 启动 Kata L1 MicroVM：
+
+| `runtime` | `driver` | 生效 CLI（`CLIBin`） | 判定 |
+| --- | --- | --- | --- |
+| `katacontainer` | 省略 / `""` / `"nerdctl"` | `nerdctl` | 通过（向后兼容，默认行为不变） |
+| `katacontainer` | `"docker"` | `docker` | 通过（Docker Engine 23+ 从 `PATH` 解析 `containerd-shim-kata-v2`） |
+| `katacontainer` | 其它任意值 | — | Plan 期拒绝：`sandbox driver must be "nerdctl" or "docker" for runtime = "katacontainer" (got "<value>")` |
+| `podman` / `docker` / `nerdctl` / `kirk` / `host` | 非空 | — | Plan 期拒绝：`sandbox attribute driver is only supported when runtime = "katacontainer" (got runtime = "<runtime>")` |
+
+`driver` 取值在解码后做 `trim` + 小写归一化，全空白字符串等同于省略（默认 `nerdctl`）。两种驱动都保持 `OCIRuntime = "io.containerd.kata.v2"` 与 `IsolatedKernel = true`，因此 `container_nesting` 的 `sofa-net-<hash>` CNI 网桥、RSA-4096 mTLS Sidecar、`docker.ext4` loop 挂载与 `-p 127.0.0.1::19500` 插件端口发布行为完全一致；唯一差异是 `CLIBin`，以及 `nerdctlPortAllocMu` 只在 `CLIBin == "nerdctl"` 时参与端口分配互斥。
+
+`driver` 会随 `.sofaplan` 序列化（节点 `sandbox` 配置的 `driver` 键）被 `applyeval` 与 `sofa diverge` 的 HCL 导出原样保留；旧计划缺失该键时按 `""` 解码并回落到 `nerdctl`。
+
+**调度契约**：worker 除广播 `runtime` 集合外，还广播 `kata.driver` 集合（升序去重、逗号连接，如 `docker` / `nerdctl` / `docker,nerdctl`）。`SchedulerDemandFor` 对 `katacontainer` 沙箱隐式注入两条约束——`{runtime, set_contains, katacontainer}` 与 `{kata.driver, set_contains, <生效 driver>}`——保证 `driver = "docker"` 的任务绝不会被调度到仅支持 `nerdctl` 的 worker（反之亦然）。非隔离内核 runtime 不注入 `kata.driver`。
+
+**探测契约**：Docker + Kata 能力**不再**只依赖 `docker info` 的 `.Runtimes` 注册表（Docker Engine 23+ 会直接从 `PATH` 调用 `io.containerd.kata-v2` 而无需 `daemon.json` 注册）。`internal/sysinfo` 独立探测两条链路：`nerdctl` CLI + 宿主机/VM 内 `containerd-shim-kata-v2` + `/dev/kvm`（与 `internal/sysinfo/nested_virt.go` 一致）判定 `nerdctl` 驱动；`docker` CLI + 上述 shim/KVM 证据，或 `docker info` 中显式的 Kata runtime 注册（`daemon.json`），判定 `docker` 驱动。两条链路互不依赖。
+
+**Mount 预算**：Issue #40 的 `nerdctl/mounts` label 4,096 字节上限只在该沙箱生效驱动为 `nerdctl` 时校验；`driver = "docker"` 时跳过（Docker 不使用该 label 序列化 mount）。
 
 ##### `sandbox { container_nesting { ... } }` 嵌套容器引擎契约
 
@@ -330,7 +352,7 @@ sandbox "gpu_env" {
 | `device` 标签 | **恰好 1 个**（`device "<name>"`）；`dynamic "device"` **不支持**——`golden` 原生展开会丢弃块标签，导致解码报错 `Missing  for device; All device blocks must have 1 labels ().`，请改用静态带标签 `device` 块 |
 | `device` 嵌套块 | 仅 `constraint` / `affinity`（同样无标签）；不允许再嵌套 `device` |
 | `operator` | 省略或空白 → `"="`；支持 `=` / `!=` / `>` / `>=` / `<` / `<=` / `regexp` / `set_contains` / `version` / `is_set` / `is_not_set` |
-| 节点属性白名单 | `os` / `arch` / `hostname` / `cpu.model` / `cpu.cores` / `cpu.nested_virt` / `memory.total` / `runtime` / `meta.<非空键>`。`cpu.nested_virt` 是节点侧调度谓词：`SchedulerDemandFor` **绝不**为隔离内核 runtime 隐式注入该约束（Kata 双 L1 MicroVM 与 gVisor Sentry 直接跑在 hypervisor 上），需要嵌套虚拟化的任务必须显式声明 `constraint { attribute = "cpu.nested_virt" ... }`；节点未广播该属性时约束不成立。`runtime` 为升序去重、逗号连接的集合（如 `docker,podman`）；`host` 只在 worker 被授权宿主执行时出现（`--allow-host-sandbox` 或 `sofa server --dev` 的内置 worker），因此 `constraint { runtime = "host" }` 天然只在被授权机器上成立 |
+| 节点属性白名单 | `os` / `arch` / `hostname` / `cpu.model` / `cpu.cores` / `cpu.nested_virt` / `memory.total` / `runtime` / `kata.driver` / `meta.<非空键>`。`cpu.nested_virt` 是节点侧调度谓词：`SchedulerDemandFor` **绝不**为隔离内核 runtime 隐式注入该约束（Kata 双 L1 MicroVM 与 gVisor Sentry 直接跑在 hypervisor 上），需要嵌套虚拟化的任务必须显式声明 `constraint { attribute = "cpu.nested_virt" ... }`；节点未广播该属性时约束不成立。`runtime` 为升序去重、逗号连接的集合（如 `docker,podman`）；`kata.driver` 同样是升序去重、逗号连接的集合（如 `docker` / `nerdctl` / `docker,nerdctl`），只有具备对应驱动能力的 worker 才会广播，节点未广播该属性时 `kata.driver` 约束不成立（因此 Kata 任务不会被调度到无 Kata 驱动的节点）；`host` 只在 worker 被授权宿主执行时出现（`--allow-host-sandbox` 或 `sofa server --dev` 的内置 worker），因此 `constraint { runtime = "host" }` 天然只在被授权机器上成立 |
 | 设备属性白名单 | `vendor` / `type` / `model` / `memory` / `is_mig` |
 | `weight` | 必填，非 0 且位于 `[-100, 100]` |
 | `count` | 可省略，默认 `1`；必须 `>= 1` |

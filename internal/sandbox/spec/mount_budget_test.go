@@ -172,3 +172,43 @@ func TestMountBudgetExceededErrorMentionsMountCount(t *testing.T) {
 	require.Error(t, err)
 	assert.True(t, strings.Contains(err.Error(), "mount"), err.Error())
 }
+
+// TestNerdctlMountBudgetKataDriverGating pins Issue #48: only the nerdctl-driven Kata sandbox
+// stores mounts in containerd's nerdctl/mounts label, so a docker-driven Kata sandbox must never
+// fail the 4096-byte budget check.
+func TestNerdctlMountBudgetKataDriverGating(t *testing.T) {
+	t.Parallel()
+
+	t.Run("docker driver skips the label budget", func(t *testing.T) {
+		t.Parallel()
+
+		assert.False(t, NerdctlMountBudgetAppliesForDriver(KataRuntime, KataDockerDriver))
+		assert.False(t, NerdctlMountBudgetAppliesForDriver(KataRuntime, " Docker "))
+		budget := NerdctlMountBudgetForDriver(KataRuntime, KataDockerDriver, nil, mountBudgetWritablePaths(20), 0)
+		assert.Zero(t, budget.LabelBytes)
+		assert.Zero(t, budget.MountCount)
+		require.NoError(t, ValidateNerdctlMountBudgetForDriver(KataRuntime, KataDockerDriver, nil, mountBudgetWritablePaths(20), 0))
+	})
+
+	t.Run("nerdctl and omitted drivers keep the label budget", func(t *testing.T) {
+		t.Parallel()
+
+		for _, driver := range []string{"", KataNerdctlDriver, "NERDCTL"} {
+			assert.True(t, NerdctlMountBudgetAppliesForDriver(KataRuntime, driver), driver)
+			err := ValidateNerdctlMountBudgetForDriver(KataRuntime, driver, nil, mountBudgetWritablePaths(20), 0)
+			require.Error(t, err, driver)
+			var exceeded *MountBudgetExceededError
+			require.True(t, errors.As(err, &exceeded), driver)
+			assert.Equal(t, KataRuntime, exceeded.Runtime)
+		}
+	})
+
+	t.Run("a non-empty driver never changes other runtimes", func(t *testing.T) {
+		t.Parallel()
+
+		assert.True(t, NerdctlMountBudgetAppliesForDriver(NerdctlRuntime, KataDockerDriver))
+		assert.False(t, NerdctlMountBudgetAppliesForDriver(DockerRuntime, KataDockerDriver))
+		assert.False(t, NerdctlMountBudgetAppliesForDriver(PodmanRuntime, ""))
+		assert.False(t, NerdctlMountBudgetAppliesForDriver(HostRuntime, KataDockerDriver))
+	})
+}

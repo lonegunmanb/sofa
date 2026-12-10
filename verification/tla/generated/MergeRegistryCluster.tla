@@ -11,6 +11,14 @@ MaxQueue == 2
 
 \* Declared reply domains: ClaimSlot in {"Granted", "Saturated"}, ReleaseSlot in {"Freed", "Failed"}, ReportSuspect in {"Marked"}
 
+VARIABLES queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
+          registry_outbox, worker_status, claim_held, claim_worker,
+          rpc_inflight, fault_budget, quiet
+
+vars == <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
+          registry_outbox, worker_status, claim_held, claim_worker,
+          rpc_inflight, fault_budget, quiet>>
+
 NONE == "none"
 
 Ops == {"ClaimSlot", "ReleaseSlot", "ReportSuspect"}
@@ -39,14 +47,6 @@ RPCReply(op, c, w, r) == [op |-> op, claim |-> c, worker |-> w, phase |-> "RESP"
 \* still on the wire.
 ClaimHandshakes == { q \in rpc_inflight : q.op = "ClaimSlot" }
 ReleasePackets(c) == { q \in rpc_inflight : q.op = "ReleaseSlot" /\ q.claim = c }
-
-VARIABLES queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-          registry_outbox, worker_status, claim_held, claim_worker,
-          rpc_inflight, fault_budget, quiet
-
-vars == <<queue, in_flight, in_flight_claim, pending_releases, merge_outbox,
-          registry_outbox, worker_status, claim_held, claim_worker,
-          rpc_inflight, fault_budget, quiet>>
 
 TypeOK ==
     /\ queue \in Seq(Tickets)

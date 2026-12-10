@@ -142,7 +142,7 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 	if !publishPluginPort {
 		pluginSocketDir = p.PluginSocketDir
 	}
-	backend, backendErr := sandboxruntime.ResolveContainerBackend(p.Sandbox.Runtime, "")
+	backend, backendErr := sandboxruntime.ResolveSandboxBackend(p.Sandbox, "")
 	if backendErr != nil {
 		return nil, backendErr
 	}

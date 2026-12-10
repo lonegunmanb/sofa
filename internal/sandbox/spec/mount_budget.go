@@ -71,9 +71,21 @@ func (e *MountBudgetExceededError) Error() string {
 
 // NerdctlMountBudgetApplies reports whether the runtime stores its mounts in containerd's
 // nerdctl/mounts label. katacontainer is driven through nerdctl with the io.containerd.kata.v2
-// runtime, so it shares the limit; kirk, docker, podman, and host do not.
+// runtime by default, so it shares the limit; kirk, docker, podman, and host do not.
 func NerdctlMountBudgetApplies(runtimeName string) bool {
-	return runtimeName == NerdctlRuntime || runtimeName == KataRuntime
+	return NerdctlMountBudgetAppliesForDriver(runtimeName, "")
+}
+
+// NerdctlMountBudgetAppliesForDriver is the driver-aware variant: a katacontainer sandbox driven
+// through the docker CLI never touches containerd's nerdctl/mounts label, so it is unrestricted.
+func NerdctlMountBudgetAppliesForDriver(runtimeName, driver string) bool {
+	if runtimeName == NerdctlRuntime {
+		return true
+	}
+	if !IsIsolatedKernelRuntime(runtimeName) {
+		return false
+	}
+	return strings.ToLower(strings.TrimSpace(driver)) != KataDockerDriver
 }
 
 // NerdctlMountBudget estimates the serialized nerdctl/mounts label of the shared node container.
@@ -84,7 +96,13 @@ func NerdctlMountBudgetApplies(runtimeName string) bool {
 //
 // Non-nerdctl-backed runtimes have no such label and return the zero MountBudget.
 func NerdctlMountBudget(runtimeName string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int) MountBudget {
-	if !NerdctlMountBudgetApplies(runtimeName) {
+	return NerdctlMountBudgetForDriver(runtimeName, "", sandboxMounts, writablePaths, hostPathBytes)
+}
+
+// NerdctlMountBudgetForDriver is the driver-aware variant used by the planner, where an isolated
+// kernel sandbox driven through the docker CLI has no nerdctl/mounts label at all.
+func NerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int) MountBudget {
+	if !NerdctlMountBudgetAppliesForDriver(runtimeName, driver) {
 		return MountBudget{}
 	}
 	if hostPathBytes <= 0 {
@@ -139,10 +157,17 @@ func NerdctlMountBudget(runtimeName string, sandboxMounts []MountSpec, writableP
 // nerdctl/mounts label and the estimate exceeds ContainerdMountLabelByteLimit. Every other
 // runtime is deliberately unrestricted.
 func ValidateNerdctlMountBudget(runtimeName string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int) error {
-	if !NerdctlMountBudgetApplies(runtimeName) {
+	return ValidateNerdctlMountBudgetForDriver(runtimeName, "", sandboxMounts, writablePaths, hostPathBytes)
+}
+
+// ValidateNerdctlMountBudgetForDriver is the driver-aware variant used by the planner: only the
+// effective nerdctl CLI (the isolated-kernel default, or an explicit driver = "nerdctl") stores
+// mounts in the nerdctl/mounts label.
+func ValidateNerdctlMountBudgetForDriver(runtimeName, driver string, sandboxMounts []MountSpec, writablePaths []string, hostPathBytes int) error {
+	if !NerdctlMountBudgetAppliesForDriver(runtimeName, driver) {
 		return nil
 	}
-	budget := NerdctlMountBudget(runtimeName, sandboxMounts, writablePaths, hostPathBytes)
+	budget := NerdctlMountBudgetForDriver(runtimeName, driver, sandboxMounts, writablePaths, hostPathBytes)
 	if !budget.Exceeded() {
 		return nil
 	}

@@ -221,6 +221,12 @@ def resolve_auth(
     child_env = scrub_inherited_env(environ)
     child_env["CLAUDE_CODE_DISABLE_AUTO_MEMORY"] = "1"
     child_env["ENABLE_CLAUDEAI_MCP_SERVERS"] = "false"
+    # Tool search defers MCP tool schemas behind a synthetic `ToolSearch`
+    # helper, which models occasionally imitate by printing raw <tool_use>
+    # XML instead of calling the native API. sofa exposes its host tools
+    # eagerly, so pin the standard (non-deferred) tool mode; harness_env can
+    # still override this below.
+    child_env["ENABLE_TOOL_SEARCH"] = "false"
 
     # Non-sensitive harness_env entries are inherited by the child; credential
     # keys never are, in any mode. CLAUDE_CONFIG_DIR is re-honoured below for the

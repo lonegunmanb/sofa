@@ -26,8 +26,9 @@ func (c *SofaConfig) validateMountBudgets() error {
 			continue
 		}
 		sandbox := sandboxBlock.SandboxConfig()
-		if err := sandboxspec.ValidateNerdctlMountBudget(
+		if err := sandboxspec.ValidateNerdctlMountBudgetForDriver(
 			sandbox.Runtime,
+			sandbox.Driver,
 			sandbox.Mounts,
 			worker.config.WritablePaths,
 			0,

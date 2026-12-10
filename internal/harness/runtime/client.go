@@ -326,6 +326,9 @@ func (s *GRPCSession) RunTurn(ctx context.Context, prompt string, onEvent func(E
 
 	var sendMu sync.Mutex
 	sendFrame := func(frame *harnessv1.HostTurnFrame) error {
+		// The frame is send-only, so normalizing it here is safe and covers every host message of
+		// the turn in one place.
+		sanitizeHostTurnFrame(frame)
 		sendMu.Lock()
 		defer sendMu.Unlock()
 		return stream.Send(frame)

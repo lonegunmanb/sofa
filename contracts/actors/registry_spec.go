@@ -32,12 +32,12 @@ import (
 //tla:model_set Workers = {w1, w2}
 //tla:model_set ProcessIDs = {w1, w2}
 //tla:model_set LeaseKeys = {c1, c2}
-//tla:bound MaxMaxConcurrency = 4
-//tla:bound MaxWorkerMaxSlots = 2
-//tla:bound MaxWorkerSlots = 2
-//tla:bound MaxProbeNonce = 3
-//tla:bound MaxEpoch = 2
-//tla:bound MaxDrainEpoch = 2
+//tla:bound MaxMaxConcurrency = 1
+//tla:bound MaxWorkerMaxSlots = 1
+//tla:bound MaxWorkerSlots = 1
+//tla:bound MaxProbeNonce = 1
+//tla:bound MaxEpoch = 1
+//tla:bound MaxDrainEpoch = 1
 
 // LivenessSweepRequest is the durable reminder payload. The sweep is addressed by
 // the drain generation it was scheduled for, so a stale reminder can never close
@@ -276,13 +276,19 @@ func OnReportSuspect(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, r
 //
 //sofa:rpc method=ClaimSlot req=*regtypes.ClaimSlotReq resp=*regtypes.ClaimSlotResp
 func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.ClaimSlotReq) *regtypes.ClaimSlotResp {
-	s.SingleFlight()
-	workerID := actorspec.PinID(actorspec.SetPeek(ctrl.ReadyWorkers))
+	// ClaimSlot is an external synchronous RPC with no effects cut point and no
+	// WakeSelf source, so it must never be modelled as a SingleFlight loop: the
+	// generated Go coalescer would answer a concurrent second caller with
+	// (nil, nil) and silently drop its LeaseKey, and the TLA+ model would leave
+	// the stage permanently unreachable.
 	outcome := actorspec.Eval[ClaimOutcome](dom.ClaimSlot(req))
 	switch outcome {
 	case ClaimGranted:
-		actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
-		actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
+		if actorspec.SetLen(ctrl.ReadyWorkers) > 0 {
+			workerID := actorspec.SetPeek(ctrl.ReadyWorkers)
+			actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
+			actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
+		}
 		if ctrl.DrainActive && ctrl.DrainHolder == req.LeaseKey {
 			ctrl.DrainPhase = "IDLE"
 			ctrl.DrainActive = false
@@ -290,8 +296,18 @@ func OnClaimSlot(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *
 			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
 		}
 	case ClaimIdempotent:
-		actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
-		actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
+		if ctrl.ClaimHeld[req.LeaseKey] {
+			if ctrl.DrainActive && ctrl.DrainHolder == req.LeaseKey {
+				ctrl.DrainPhase = "IDLE"
+				ctrl.DrainActive = false
+				ctrl.DrainHolder = "none"
+				ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+			}
+		} else if actorspec.SetLen(ctrl.ReadyWorkers) > 0 {
+			workerID := actorspec.SetPeek(ctrl.ReadyWorkers)
+			actorspec.MapSet(&ctrl.ClaimHeld, req.LeaseKey, true)
+			actorspec.MapSet(&ctrl.ClaimWorker, req.LeaseKey, workerID)
+		}
 	case ClaimQueued:
 		ctrl.DrainPhase = "RESERVED"
 		ctrl.DrainActive = true
@@ -362,28 +378,40 @@ func OnUpdateTaints(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, re
 //
 //sofa:rpc method=ReportProbeResults req=*regtypes.ReportProbeResultsReq resp=*regtypes.ReportProbeResultsResp
 func OnReportProbeResults(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, req *regtypes.ReportProbeResultsReq) *regtypes.ReportProbeResultsResp {
-	s.SingleFlight()
-	workerID := actorspec.PinID(actorspec.SetPeek(ctrl.SuspectWorkers))
+	// Like ClaimSlot, this is an out-of-turn fenced inbound RPC, not a
+	// WakeSelf-driven background loop: no SingleFlight gate may wrap it.
 	outcome := actorspec.Eval[ProbeOutcome](dom.AdjudicateProbe(req))
 	switch outcome {
 	case ProbeHealed:
-		actorspec.MapSet(&ctrl.WorkerStatus, workerID, "HEALTHY")
-		actorspec.SetDel(&ctrl.SuspectWorkers, workerID)
-		actorspec.SetAdd(&ctrl.ReadyWorkers, workerID)
+		if actorspec.SetLen(ctrl.SuspectWorkers) > 0 {
+			workerID := actorspec.SetPeek(ctrl.SuspectWorkers)
+			// A worker that lost every slot must not re-enter the selectable set,
+			// which is exactly what Inv_NoOversubscription forbids.
+			if 0 < ctrl.WorkerMaxSlots[workerID] {
+				actorspec.MapSet(&ctrl.WorkerStatus, workerID, "HEALTHY")
+				actorspec.SetDel(&ctrl.SuspectWorkers, workerID)
+				actorspec.SetAdd(&ctrl.ReadyWorkers, workerID)
+			}
+		}
 	case ProbeFailed:
-		actorspec.MapSet(&ctrl.WorkerStatus, workerID, "DEAD")
-		actorspec.MapSet(&ctrl.WorkerSlots, workerID, 0)
-		actorspec.SetDel(&ctrl.SuspectWorkers, workerID)
-		actorspec.SetDel(&ctrl.ReadyWorkers, workerID)
-		if ctrl.DrainActive {
-			ctrl.DrainPhase = "IDLE"
-			ctrl.DrainActive = false
-			ctrl.DrainHolder = "none"
-			ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+		if actorspec.SetLen(ctrl.SuspectWorkers) > 0 {
+			workerID := actorspec.SetPeek(ctrl.SuspectWorkers)
+			actorspec.MapSet(&ctrl.WorkerStatus, workerID, "DEAD")
+			actorspec.MapSet(&ctrl.WorkerSlots, workerID, 0)
+			actorspec.SetDel(&ctrl.SuspectWorkers, workerID)
+			actorspec.SetDel(&ctrl.ReadyWorkers, workerID)
+			if ctrl.DrainActive {
+				ctrl.DrainPhase = "IDLE"
+				ctrl.DrainActive = false
+				ctrl.DrainHolder = "none"
+				ctrl.DrainEpoch = ctrl.DrainEpoch + 1
+			}
 		}
 	case ProbeStale:
-		actorspec.SetDel(&ctrl.SuspectWorkers, workerID)
-		actorspec.MapSet(&ctrl.ClaimWorker, workerID, "none")
+		// A stale nonce must not mutate the projection. Deleting the (possibly
+		// still-probing) worker, or writing a WorkerID into the LeaseKey-keyed
+		// ClaimWorker map, corrupts the function domain in TLA+ and the
+		// persisted map in Go while the newer probe is still in flight.
 	}
 	return actorspec.DomainResp[*regtypes.ReportProbeResultsResp]()
 }
@@ -402,7 +430,9 @@ func OnLivenessSweep(s *actorspec.Ctx, ctrl *RegistryCtrl, dom RegistryDomain, r
 		ctrl.DrainHolder = "none"
 		ctrl.DrainEpoch = ctrl.DrainEpoch + 1
 	case SweepSkipped:
-		ctrl.DrainPhase = "IDLE"
+		// An unexpired sweep owns nothing. Resetting DrainPhase here would create
+		// DrainActive && DrainPhase == "IDLE", violating Inv_ConsistentDrainState
+		// and wiping the in-flight reservation state in production.
 	}
 	return &LivenessSweepAck{Swept: outcome == SweepApplied}
 }

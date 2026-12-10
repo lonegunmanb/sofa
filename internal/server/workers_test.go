@@ -66,6 +66,7 @@ func workersFixture() *registry.ListProcessesResp {
 					"hostname":              "gpu-1-host",
 					"ip":                    "10.0.0.11",
 					"runtime":               "docker,podman",
+					"kata.driver":           "docker,nerdctl",
 					"cpu.nested_virt":       "true",
 					"cpu.cores":             "8",
 					"memory.total":          "34359738368",
@@ -268,6 +269,7 @@ func TestListWorkersSnapshot(t *testing.T) {
 
 	// attributes allow-list: ip + runtime + meta.* survive, credentials and unrelated keys do not.
 	require.Equal(t, "docker,podman", gpu.Attributes["runtime"])
+	require.Equal(t, "docker,nerdctl", gpu.Attributes["kata.driver"])
 	require.Equal(t, "gpu-ci", gpu.Attributes["meta.pool"])
 	require.Equal(t, "10.0.0.11", gpu.Attributes["ip"])
 	for _, forbidden := range []string{"env.SECRET_TOKEN", "AWS_SECRET_ACCESS_KEY", "cpu.cores", "memory.total"} {

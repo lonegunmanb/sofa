@@ -1009,7 +1009,7 @@ func fillWorkerSelf(attrs map[string]cty.Value, cfg *workerspec.Config, name str
 	attrs["permission"] = cty.StringVal(cfg.Permission)
 	attrs["system_prompt"] = selfValueOrNull(cfg.SystemPrompt)
 	attrs["prompt"] = selfValueOrNull(cfg.Prompt)
-	attrs["writable_paths"] = stringListValue(cfg.WritablePaths)
+	attrs["writable_paths"] = optionalStringListValue(cfg.WritablePaths)
 	attrs["tolerations"] = stringListValue(cfg.Tolerations)
 	attrs["tool_ids"] = stringListValue(cfg.ToolIDs)
 	attrs["mcp_tool_ids"] = stringListValue(cfg.MCPToolIDs)
@@ -1206,6 +1206,15 @@ func stringListValue(values []string) cty.Value {
 		result = append(result, cty.StringVal(value))
 	}
 	return cty.ListVal(result)
+}
+
+// optionalStringListValue preserves the nil-vs-empty tri-state: nil becomes a typed null,
+// while an explicit empty slice stays an empty list.
+func optionalStringListValue(values []string) cty.Value {
+	if values == nil {
+		return cty.NullVal(cty.List(cty.String))
+	}
+	return stringListValue(values)
 }
 
 func intMapValue(values map[string]int) cty.Value {

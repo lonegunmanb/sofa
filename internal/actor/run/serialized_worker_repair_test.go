@@ -669,3 +669,147 @@ serialized_worker "impl" {
 		return parent.Status == node.StatusPending && len(parent.Slices) == 0
 	}, 5*time.Second, 2*time.Millisecond, "a slice fallback must restart the whole rolling chain")
 }
+
+// mergeReworkChainHCL is the two-slice serialized chain consumed by a merge host, used by the
+// merge-rework epoch slice.
+const mergeReworkChainHCL = `
+merge "integrate" {
+  upstream = source.project
+  sources  = [serialized_worker.impl]
+}
+
+serialized_worker "impl" {
+  upstream = source.project
+  workers = [
+    {
+      name          = "slice-0"
+      model         = "gpt-5"
+      system_prompt = "Slice 0"
+      prompt        = "Run 0"
+    },
+    {
+      name          = "slice-1"
+      model         = "gpt-5"
+      system_prompt = "Slice 1"
+      prompt        = "Run 1"
+    },
+  ]
+}
+`
+
+const (
+	mergeReworkCkptSHA1 = "aaaa111111111111111111111111111111111111"
+	mergeReworkCkptSHA2 = "bbbb222222222222222222222222222222222222"
+	mergeReworkRepoURL  = "https://github.com/example/sofa.git"
+)
+
+// startMergeReworkChain drives a two-slice serialized chain into one enqueued merge candidate and
+// returns that candidate's SourceEpoch.
+func startMergeReworkChain(t *testing.T, h *runHarness) uint64 {
+	t.Helper()
+	h.completeNode(t, serializedAddr("slice-0"), git.WorkBranchName(h.runID, serializedAddr("slice-0")), shaW1, nil)
+	awaitAfterNode(t, h, serializedAddr("slice-1"), node.StatusRunning)
+	h.completeNode(t, serializedAddr("slice-1"), git.WorkBranchName(h.runID, serializedAddr("slice-1")), shaW2, nil)
+	require.Eventually(t, func() bool { return len(h.mergeCtrl.enqueuedSnapshots()) == 1 },
+		5*time.Second, 2*time.Millisecond, "the completed chain must enqueue exactly one merge candidate")
+	return h.mergeCtrl.enqueuedSnapshots()[0].SourceEpoch
+}
+
+// registerCheckpoint registers a checkpoint branch through the RunActor ledger, exactly like a
+// NodeActor does in production.
+func registerCheckpoint(t *testing.T, h *runHarness, nodeAddr string, epoch uint64, baseSHA string) *run.RegisterManagedBranchResp {
+	t.Helper()
+	resp, err := h.runActor.RegisterManagedBranch(h.ctx, &run.RegisterManagedBranchReq{
+		RunID:    h.runID,
+		NodeAddr: nodeAddr,
+		Epoch:    epoch,
+		RepoURL:  mergeReworkRepoURL,
+		Branch:   git.CheckpointBranchName(h.runID, nodeAddr, epoch),
+		BaseSHA:  baseSHA,
+		Kind:     git.KindCheckpointBranch,
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+	return resp
+}
+
+// TestRunActor_SerializedWorkerMergeReworkAdvancesPublishingSliceEpoch covers issue #50: a merge
+// rework targeting a serialized_worker must advance the publishing slice (and its NodeActor) to the
+// next epoch instead of resetting it back to epoch 1, where its checkpoint branch would collide
+// with the already-registered sofa/ckpt/.../e1 ledger entry.
+func TestRunActor_SerializedWorkerMergeReworkAdvancesPublishingSliceEpoch(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-ser-merge-rework-epoch", mergeReworkChainHCL)
+	sliceAddr := serializedAddr("slice-1")
+
+	srcEpoch := startMergeReworkChain(t, h)
+	require.Equal(t, uint64(1), srcEpoch, "the first chain completion enqueues at epoch 1")
+
+	// The first attempt published its checkpoint branch at epoch 1.
+	require.True(t, registerCheckpoint(t, h, sliceAddr, 1, mergeReworkCkptSHA1).OK,
+		"the first attempt's checkpoint must register at epoch 1")
+
+	deliverMergeOutcomeNotice(t, h, serializedParent, srcEpoch, runner.MergeStatusReworkSource,
+		"refs/heads/rework-result", "refs/heads/rework-notice", shaMerge, "", "conflict")
+
+	// The publishing slice advances to epoch 2, and its NodeActor is advanced in lockstep.
+	require.Eventually(t, func() bool {
+		return afterChainNode(t, h, sliceAddr).CurrentEpoch == 2
+	}, 5*time.Second, 2*time.Millisecond, "the publishing slice must advance to epoch 2")
+	advances := h.nodeCtrl.snapshot(h.runID, sliceAddr).advanceCalls
+	require.Len(t, advances, 1, "the publishing slice must be advanced exactly once")
+	assert.Equal(t, uint64(2), advances[0].ExpectedEpoch)
+	assert.True(t, advances[0].ClearCheckpoints, "checkpoints are rebuilt by the new attempt")
+	assert.Empty(t, h.nodeCtrl.snapshot(h.runID, serializedParent).advanceCalls,
+		"the pure serialized coordinator has no NodeActor to advance")
+
+	// The reworked attempt publishes e2 instead of replaying e1.
+	require.True(t, registerCheckpoint(t, h, sliceAddr, 2, mergeReworkCkptSHA2).OK,
+		"the reworked attempt must register sofa/ckpt/.../e2 without a ledger conflict")
+	stale := registerCheckpoint(t, h, sliceAddr, 1, mergeReworkCkptSHA2)
+	require.False(t, stale.OK, "re-registering e1 from a reworked attempt is exactly the issue #50 collision")
+	assert.Contains(t, stale.ErrorMessage, "already registered at epoch 1",
+		"an epoch-1 rework would collide with the already-registered e1 ledger entry")
+
+	ckpt1 := git.CheckpointBranchName(h.runID, sliceAddr, 1)
+	ckpt2 := git.CheckpointBranchName(h.runID, sliceAddr, 2)
+	entries := afterChainState(t, h).Ledger.Entries
+	var e1, e2 *git.BranchEntry
+	for i := range entries {
+		switch entries[i].Branch {
+		case ckpt1:
+			e1 = &entries[i]
+		case ckpt2:
+			e2 = &entries[i]
+		}
+	}
+	require.NotNil(t, e1, "the epoch 1 checkpoint stays in the ledger for cleanup")
+	require.NotNil(t, e2, "the reworked epoch 2 checkpoint is registered")
+	assert.Equal(t, uint64(1), e1.Epoch)
+	assert.Equal(t, uint64(2), e2.Epoch)
+	assert.Equal(t, mergeReworkCkptSHA2, e2.BaseSHA)
+}
+
+// TestRunActor_SerializedWorkerMergeReworkReenqueuesWithAdvancedEpoch proves the re-published chain
+// is admitted into MergeActor under the advanced SourceEpoch, so the merge retries the new attempt
+// instead of deduplicating against the epoch 1 ticket.
+func TestRunActor_SerializedWorkerMergeReworkReenqueuesWithAdvancedEpoch(t *testing.T) {
+	t.Parallel()
+	h := startAfterChainRun(t, "run-ser-merge-rework-reenqueue", mergeReworkChainHCL)
+	sliceAddr := serializedAddr("slice-1")
+
+	srcEpoch := startMergeReworkChain(t, h)
+	deliverMergeOutcomeNotice(t, h, serializedParent, srcEpoch, runner.MergeStatusReworkSource,
+		"refs/heads/rework-result", "refs/heads/rework-notice", shaMerge, "", "conflict")
+	awaitAfterNode(t, h, sliceAddr, node.StatusRunning)
+	require.Equal(t, uint64(2), afterChainNode(t, h, sliceAddr).CurrentEpoch)
+
+	h.completeNode(t, sliceAddr, git.WorkBranchName(h.runID, sliceAddr), shaW2, nil)
+	require.Eventually(t, func() bool { return len(h.mergeCtrl.enqueuedSnapshots()) == 2 },
+		5*time.Second, 2*time.Millisecond, "the reworked chain must re-enqueue into MergeActor")
+	reworked := h.mergeCtrl.enqueuedSnapshots()[1]
+	assert.Equal(t, uint64(2), reworked.SourceEpoch,
+		"the re-published chain must be enqueued under the advanced SourceEpoch")
+	assert.Equal(t, serializedParent, reworked.SourceNodeAddr)
+	assert.Equal(t, git.WorkBranchName(h.runID, sliceAddr), reworked.CandidateBranch)
+}

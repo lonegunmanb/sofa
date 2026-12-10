@@ -354,7 +354,7 @@ func shardAttributeExpression(attribute string, cfg *workerspec.Config, item *wo
 		}
 		return ctyStringExpression(itemAttribute(item, attribute))
 	case "writable_paths":
-		return stringListExpression(cfg.WritablePaths, presence.has(attribute))
+		return optionalStringListExpression(cfg.WritablePaths, presence.has(attribute))
 	case "tolerations":
 		return stringListExpression(cfg.Tolerations, presence.has(attribute))
 	case "tool_ids":
@@ -466,6 +466,19 @@ func stringListExpression(values []string, declared bool) (string, bool) {
 		quoted = append(quoted, strconv.Quote(value))
 	}
 	return "[" + strings.Join(quoted, ", ") + "]", true
+}
+
+// optionalStringListExpression preserves the nil-vs-empty tri-state: a nil value renders null
+// when the attribute was present and is omitted when it was absent, while an explicit empty
+// slice renders [].
+func optionalStringListExpression(values []string, declared bool) (string, bool) {
+	if values == nil {
+		if !declared {
+			return "", false
+		}
+		return "null", true
+	}
+	return stringListExpression(values, declared)
 }
 
 func ctyStringExpression(value cty.Value) (string, bool) {

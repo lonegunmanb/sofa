@@ -287,12 +287,15 @@ func TestProbeEmitsNestedVirtAndDiscoversKata(t *testing.T) {
 		if got, want := info.Attributes["runtime"], "katacontainer,nerdctl"; got != want {
 			t.Fatalf("runtime = %q, want %q", got, want)
 		}
+		if got, want := info.Attributes["kata.driver"], "nerdctl"; got != want {
+			t.Fatalf("kata.driver = %q, want %q", got, want)
+		}
 		if got := info.Attributes["cpu.nested_virt"]; got != "true" {
 			t.Fatalf("cpu.nested_virt = %q, want true", got)
 		}
 	})
 
-	t.Run("without nerdctl isolated kernels stay hidden", func(t *testing.T) {
+	t.Run("docker plus shims advertises docker-driven isolated kernels", func(t *testing.T) {
 		t.Parallel()
 		reader := &virtReaderFake{fakeReader: base, probe: full}
 		reader.lookPath = map[string]bool{"docker": true}
@@ -300,8 +303,76 @@ func TestProbeEmitsNestedVirtAndDiscoversKata(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Probe: %v", err)
 		}
-		if got, want := info.Attributes["runtime"], "docker"; got != want {
+		if got, want := info.Attributes["runtime"], "docker,katacontainer"; got != want {
 			t.Fatalf("runtime = %q, want %q", got, want)
+		}
+		if got, want := info.Attributes["kata.driver"], "docker"; got != want {
+			t.Fatalf("kata.driver = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("both CLIs advertise both kata drivers", func(t *testing.T) {
+		t.Parallel()
+		reader := &virtReaderFake{fakeReader: base, probe: full}
+		reader.lookPath = map[string]bool{"docker": true, "nerdctl": true}
+		info, err := Probe(context.Background(), ProbeOptions{Reader: reader})
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if got, want := info.Attributes["runtime"], "docker,katacontainer,nerdctl"; got != want {
+			t.Fatalf("runtime = %q, want %q", got, want)
+		}
+		if got, want := info.Attributes["kata.driver"], "docker,nerdctl"; got != want {
+			t.Fatalf("kata.driver = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("a daemon.json kata registration is enough without the shim probe", func(t *testing.T) {
+		t.Parallel()
+		reader := &virtReaderFake{
+			fakeReader: fakeReader{
+				numCPU: 4, hostname: "virt-node", totalMem: 1 << 30, cpuModel: "Fake CPU",
+				lookPath: map[string]bool{"docker": true},
+			},
+			probe: ContainerVMProbe{
+				Available:   true,
+				HasKVM:      true,
+				NestedVirt:  true,
+				HasKataShim: false,
+
+				DockerKataRegistered: true,
+			},
+		}
+		info, err := Probe(context.Background(), ProbeOptions{Reader: reader})
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if got, want := info.Attributes["runtime"], "docker,katacontainer"; got != want {
+			t.Fatalf("runtime = %q, want %q", got, want)
+		}
+		if got, want := info.Attributes["kata.driver"], "docker"; got != want {
+			t.Fatalf("kata.driver = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("no kata capability omits the driver attribute", func(t *testing.T) {
+		t.Parallel()
+		reader := &virtReaderFake{
+			fakeReader: fakeReader{
+				numCPU: 4, hostname: "virt-node", totalMem: 1 << 30, cpuModel: "Fake CPU",
+				lookPath: map[string]bool{"docker": true, "nerdctl": true},
+			},
+			probe: ContainerVMProbe{Available: true, HasKVM: true, NestedVirt: true},
+		}
+		info, err := Probe(context.Background(), ProbeOptions{Reader: reader})
+		if err != nil {
+			t.Fatalf("Probe: %v", err)
+		}
+		if got, want := info.Attributes["runtime"], "docker,nerdctl"; got != want {
+			t.Fatalf("runtime = %q, want %q", got, want)
+		}
+		if got, ok := info.Attributes["kata.driver"]; ok {
+			t.Fatalf("kata.driver = %q, want the attribute to be omitted", got)
 		}
 	})
 
@@ -365,4 +436,29 @@ func TestProbeNestedVirtWarningAndOverride(t *testing.T) {
 			t.Fatalf("cpu.nested_virt = %q, want true", got)
 		}
 	})
+}
+
+// TestParseDockerRuntimesKataRuntime pins Issue #48's Docker Engine 23+ detection: Docker invokes
+// io.containerd.kata.v2 straight from PATH without a daemon.json entry, so an explicit registration
+// is only one of two independent signals.
+func TestParseDockerRuntimesKataRuntime(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{`{"runc":{},"io.containerd.kata.v2":{}}`, true},
+		{`{"io.containerd.kata-v2":{}}`, true},
+		{`{"runc":{},"io.containerd.runsc.v1":{}}`, false},
+		{`{"runc":{}}`, false},
+		{``, false},
+		{`garbage`, false},
+		{`null`, false},
+	}
+	for _, tc := range cases {
+		if got := parseDockerRuntimesKataRuntime(tc.raw); got != tc.want {
+			t.Fatalf("parseDockerRuntimesKataRuntime(%q) = %v, want %v", tc.raw, got, tc.want)
+		}
+	}
 }

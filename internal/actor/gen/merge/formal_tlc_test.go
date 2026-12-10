@@ -153,7 +153,7 @@ func TestFormal_MergeLedgerMatchesCommittedArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load %s: %v", lockPath, err)
 	}
-	if err := tlcrunner.CheckDrift(models, lock, lockPath); err != nil {
+	if err := tlcrunner.CheckModelDrift(models, lock, lockPath); err != nil {
 		t.Fatalf("proofs.lock.json is stale: %v", err)
 	}
 	if got := lock.Models["Merge"].DistinctStates; got <= 0 {

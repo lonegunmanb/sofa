@@ -2277,13 +2277,15 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 
 		for _, advance := range planResult.reworkAdvances {
 			if isSerializedMergeSource(&st, advance.sourceCanon) {
-				a.mu.Lock()
-				cur, ok, loadErr := a.loadStateLocked(ctx)
-				if loadErr == nil && ok && advanceSerializedMergeReworkLocked(&cur, advance.mergeCanonAddr, advance.sourceCanon, advance.targetEpoch) {
-					_ = a.saveStateLocked(ctx, cur)
-					a.reconcileWake = true
+				// The coordinator has no NodeActor: only its publishing slice is advanced, so the
+				// RPC targets the slice while the persistent state still belongs to the run.
+				if a.advanceSerializedMergeRework(ctx, st.RunID, advance.mergeCanonAddr, advance.sourceCanon, advance.targetEpoch) {
+					a.mu.Lock()
+					if cur, ok, loadErr := a.loadStateLocked(ctx); loadErr == nil && ok {
+						lastSt = cur
+					}
+					a.mu.Unlock()
 				}
-				a.mu.Unlock()
 				continue
 			}
 			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
@@ -3722,24 +3724,85 @@ func applyMergeSourceEpochAdvancedLocked(
 	return true
 }
 
-// advanceSerializedMergeReworkLocked reworks a serialized_worker merge source entirely locally.
-// The coordinator owns no NodeActor, no epoch and no dispatch state, so no AdvanceForRework RPC may
-// ever be sent to it. A serialized slice re-derives its own content on its fixed predecessor
-// baseline, so the merge's rework tip never rebases the chain: only the publishing (last) slice is
-// reset, and every earlier slice stays exactly as published (§3.3).
-func advanceSerializedMergeReworkLocked(
+// serializedMergeReworkPlan captures the publishing slice a serialized_worker merge rework must
+// advance before the local chain reset. The coordinator owns no NodeActor, no epoch and no
+// dispatch state, so no AdvanceForRework RPC is ever sent to it: the publishing (last) slice is the
+// only instance with an epoch to advance.
+type serializedMergeReworkPlan struct {
+	mergeAddr string
+	source    string
+	sliceAddr string
+	// expectedEpoch is the publishing slice's next epoch. It must be strictly greater than the
+	// already published epoch, whose `sofa/ckpt/.../eN` branch is registered in the Run ledger.
+	expectedEpoch uint64
+	targetEpoch   uint64
+	reason        string
+}
+
+// planSerializedMergeReworkLocked validates the rework track and derives the publishing slice's
+// next epoch. It never mutates state: the NodeActor RPC must land before any local transition, so
+// a failed advance simply retries on the next pass instead of losing the rework intent.
+func planSerializedMergeReworkLocked(
 	st *persistedRunState,
 	mergeAddr string,
 	source string,
 	targetEpoch uint64,
-) bool {
+) (serializedMergeReworkPlan, bool) {
 	mergeRec := st.Nodes[mergeAddr]
 	srcRec := st.Nodes[source]
 	if mergeRec == nil || srcRec == nil || srcRec.Kind != "serialized_worker" || targetEpoch == 0 {
-		return false
+		return serializedMergeReworkPlan{}, false
 	}
 	ensureMergeCandidateTracking(mergeRec)
 	track, ok := mergeRec.MergeCandidates[source]
+	if !ok || track.State != protocol.MergeTrackReworkAdvancing {
+		return serializedMergeReworkPlan{}, false
+	}
+	transition := protocol.LookupMergeTransition(track.State, protocol.MergeEvSourceEpochAdvanced, true)
+	if !transition.AllowSourceDispatch {
+		return serializedMergeReworkPlan{}, false
+	}
+	if len(srcRec.DynamicKeys) == 0 {
+		return serializedMergeReworkPlan{}, false
+	}
+	sliceAddr := dynamicInstanceCanon(srcRec.CanonicalAddress, srcRec.DynamicKeys[len(srcRec.DynamicKeys)-1])
+	inst := st.Nodes[sliceAddr]
+	if inst == nil {
+		return serializedMergeReworkPlan{}, false
+	}
+	// The publishing slice published its checkpoint branch under the current epoch. Re-running at
+	// that same epoch would try to register `sofa/ckpt/.../eN` with a new commit and collide with
+	// the ledger entry already recorded for it, so the slice must move to a fresh epoch first.
+	expectedEpoch := inst.CurrentEpoch + 1
+	if inst.CurrentEpoch == 0 {
+		expectedEpoch = 1
+	}
+	return serializedMergeReworkPlan{
+		mergeAddr:     mergeAddr,
+		source:        source,
+		sliceAddr:     sliceAddr,
+		expectedEpoch: expectedEpoch,
+		targetEpoch:   targetEpoch,
+		reason:        track.ReworkReason,
+	}, true
+}
+
+// applySerializedMergeReworkLocked folds a confirmed publishing-slice epoch advance back into the
+// merge track, the coordinator epoch and the local chain. Only the publishing (last) slice is
+// reset: every earlier slice stays exactly as published (§3.3).
+func applySerializedMergeReworkLocked(
+	st *persistedRunState,
+	plan serializedMergeReworkPlan,
+	reportedEpoch uint64,
+) bool {
+	mergeRec := st.Nodes[plan.mergeAddr]
+	srcRec := st.Nodes[plan.source]
+	inst := st.Nodes[plan.sliceAddr]
+	if mergeRec == nil || srcRec == nil || inst == nil || srcRec.Kind != "serialized_worker" {
+		return false
+	}
+	ensureMergeCandidateTracking(mergeRec)
+	track, ok := mergeRec.MergeCandidates[plan.source]
 	if !ok || track.State != protocol.MergeTrackReworkAdvancing {
 		return false
 	}
@@ -3747,21 +3810,76 @@ func advanceSerializedMergeReworkLocked(
 	if !transition.AllowSourceDispatch {
 		return false
 	}
-	if len(srcRec.DynamicKeys) == 0 {
-		return false
-	}
-	inst := st.Nodes[dynamicInstanceCanon(srcRec.CanonicalAddress, srcRec.DynamicKeys[len(srcRec.DynamicKeys)-1])]
-	if inst == nil {
+	if reportedEpoch < plan.expectedEpoch {
+		// The NodeActor did not reach the epoch the checkpoint branch needs: leave the track
+		// untouched so the advance is retried instead of colliding on the published epoch.
 		return false
 	}
 	track.State = transition.NextState
-	setMergeCandidateState(mergeRec, source, track)
-	if srcRec.CurrentEpoch < targetEpoch {
-		srcRec.CurrentEpoch = targetEpoch
+	setMergeCandidateState(mergeRec, plan.source, track)
+	if reportedEpoch > inst.CurrentEpoch {
+		inst.CurrentEpoch = reportedEpoch
+	}
+	// A positive coordinator epoch is what the re-published serialized_worker branch is enqueued
+	// into MergeActor under; without it the reworked chain would look untouched.
+	if plan.targetEpoch > srcRec.CurrentEpoch {
+		srcRec.CurrentEpoch = plan.targetEpoch
 	}
 	resetWorkerRecordForCascade(inst, true)
 	inst.WorkBranch = ""
 	updateDynamicAggregateStatus(st, srcRec)
+	return true
+}
+
+// advanceSerializedMergeRework advances the publishing slice of a serialized_worker merge source
+// on its own NodeActor, then resets the local chain. Advancing the slice epoch is what makes the
+// rework attempt register `sofa/ckpt/.../e(n+1)` instead of colliding with the `eN` ledger entry
+// the slice already published. The RPC runs with the actor mutex released.
+func (a *RunActor) advanceSerializedMergeRework(
+	ctx context.Context,
+	runID string,
+	mergeAddr string,
+	source string,
+	targetEpoch uint64,
+) bool {
+	if a.opts.NodeController == nil {
+		return false
+	}
+	a.mu.Lock()
+	st, ok, err := a.loadStateLocked(ctx)
+	var plan serializedMergeReworkPlan
+	if err == nil && ok {
+		plan, ok = planSerializedMergeReworkLocked(&st, mergeAddr, source, targetEpoch)
+	}
+	a.mu.Unlock()
+	if !ok {
+		return false
+	}
+
+	stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+	resp, rpcErr := a.opts.NodeController.AdvanceForRework(stepCtx, runID, plan.sliceAddr, &node.AdvanceForReworkReq{
+		Reason:           plan.reason,
+		ExpectedEpoch:    plan.expectedEpoch,
+		ClearCheckpoints: true,
+	})
+	cancelStep()
+	if rpcErr != nil || resp == nil {
+		return false
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	st, ok, err = a.loadStateLocked(ctx)
+	if err != nil || !ok {
+		return false
+	}
+	if !applySerializedMergeReworkLocked(&st, plan, resp.Epoch) {
+		return false
+	}
+	if saveErr := a.saveStateLocked(ctx, st); saveErr != nil {
+		return false
+	}
+	a.reconcileWake = true
 	return true
 }
 
@@ -5245,10 +5363,11 @@ func (a *RunActor) OnMergeCandidateResult(ctx context.Context, notice *merge.Mer
 	}
 
 	if advanceAction != nil && isSerializedMergeSource(&st, advanceAction.sourceCanon) {
+		// The coordinator owns no NodeActor, so the rework advance targets its publishing slice
+		// (handled inside advanceSerializedMergeRework) instead of the coordinator address.
+		a.advanceSerializedMergeRework(ctx, st.RunID, advanceAction.mergeCanonAddr, advanceAction.sourceCanon, advanceAction.targetEpoch)
 		a.mu.Lock()
-		cur, ok, loadErr := a.loadStateLocked(ctx)
-		if loadErr == nil && ok && advanceSerializedMergeReworkLocked(&cur, advanceAction.mergeCanonAddr, advanceAction.sourceCanon, advanceAction.targetEpoch) {
-			_ = a.saveStateLocked(ctx, cur)
+		if cur, ok, loadErr := a.loadStateLocked(ctx); loadErr == nil && ok {
 			st = cur
 		}
 		a.mu.Unlock()
@@ -8141,6 +8260,7 @@ func decodeSandboxFromPlanConfig(val cty.Value) (sandboxspec.SandboxConfig, erro
 		Runtime: readCtyStringAttr(val, "runtime"),
 		Image:   readCtyStringAttr(val, "image"),
 		Network: readCtyStringAttr(val, "network"),
+		Driver:  readCtyStringAttr(val, "driver"),
 	}
 	if cfg.Network == "" {
 		cfg.Network = "none"

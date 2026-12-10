@@ -151,10 +151,23 @@ func Probe(ctx context.Context, opts ProbeOptions) (HostInfo, error) {
 			vmProbe = probed
 		}
 	}
+	// The Docker daemon's registered runtimes are a second, independent Kata signal: Engine 23+
+	// invokes io.containerd.kata.v2 from PATH without any daemon.json entry.
+	if dockerReader, ok := reader.(DockerRuntimeReader); ok {
+		if registered, dockerErr := dockerReader.DockerKataRuntimeRegistered(ctx); dockerErr != nil {
+			info.Warnings = append(info.Warnings, fmt.Sprintf("docker runtimes: %v", dockerErr))
+		} else if registered {
+			vmProbe.DockerKataRegistered = true
+		}
+	}
 	attrs["cpu.nested_virt"] = resolveNestedVirtAttribute(opts.NestedVirtMode, vmProbe)
 
-	if runtimeSet := detectRuntimes(reader, opts.AllowHostSandbox, vmProbe); len(runtimeSet) > 0 {
+	runtimeSet, kataDrivers := detectRuntimes(reader, opts.AllowHostSandbox, vmProbe)
+	if len(runtimeSet) > 0 {
 		attrs["runtime"] = strings.Join(runtimeSet, ",")
+	}
+	if len(kataDrivers) > 0 {
+		attrs[attrKataDriver] = strings.Join(kataDrivers, ",")
 	}
 
 	metaKeys := make([]string, 0, len(opts.Meta))
@@ -185,28 +198,41 @@ func resolveNestedVirtAttribute(mode NestedVirtMode, probe ContainerVMProbe) str
 	}
 }
 
-// detectRuntimes returns a sorted, de-duplicated runtime set discovered through LookPath. The
-// isolated-kernel katacontainer runtime is gated behind nerdctl because it is driven through it,
-// and additionally needs a real KVM device and the Kata shim.
-func detectRuntimes(reader HostReader, allowHostSandbox bool, vmProbe ContainerVMProbe) []string {
+// attrKataDriver is the worker capability attribute listing every CLI that can drive the Kata OCI
+// runtime. It mirrors sandboxspec.AttrKataDriver without coupling sysinfo to the sandbox spec.
+const attrKataDriver = "kata.driver"
+
+// detectRuntimes returns a sorted, de-duplicated runtime set discovered through LookPath plus the
+// Kata CLIs capable of driving an isolated kernel on this host.
+//
+// Kata is never assumed to be nerdctl-only: Docker Engine 23+ invokes io.containerd.kata.v2 from
+// PATH without a daemon.json entry, so a docker CLI combined with the Kata shim and /dev/kvm is an
+// equally valid driver, and an explicit daemon.json registration covers the remaining case. A host
+// with both CLIs advertises both drivers so the scheduler can match either sandbox.driver value.
+func detectRuntimes(reader HostReader, allowHostSandbox bool, vmProbe ContainerVMProbe) (runtimes, kataDrivers []string) {
 	found := make([]string, 0, len(runtimeCandidates)+3)
 	for _, candidate := range runtimeCandidates {
 		if _, ok := reader.LookPath(candidate); ok {
 			found = append(found, candidate)
 		}
 	}
-	if vmProbe.Available {
-		if _, ok := reader.LookPath("nerdctl"); ok {
-			if vmProbe.HasKataShim && vmProbe.HasKVM {
-				found = append(found, "katacontainer")
-			}
-		}
+	kataCapable := vmProbe.Available && vmProbe.HasKataShim && vmProbe.HasKVM
+	if _, ok := reader.LookPath("nerdctl"); ok && kataCapable {
+		kataDrivers = append(kataDrivers, "nerdctl")
+	}
+	_, hasDockerCLI := reader.LookPath("docker")
+	if hasDockerCLI && (kataCapable || vmProbe.DockerKataRegistered) {
+		kataDrivers = append(kataDrivers, "docker")
+	}
+	if len(kataDrivers) > 0 {
+		found = append(found, "katacontainer")
 	}
 	if allowHostSandbox {
 		found = append(found, "host")
 	}
 	sort.Strings(found)
-	return found
+	sort.Strings(kataDrivers)
+	return found, kataDrivers
 }
 
 var metaKeyPattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
