@@ -873,7 +873,7 @@ func (a *RunActor) OnAfterStepResult(ctx context.Context, notice *AfterStepResul
 	// The mirror runs after the unlock: RecordAfterSteps re-enters the host NodeActor, which can
 	// synchronously call back into this RunActor, so it must never hold a.mu.
 	a.recordAfterStepsMirror(ctx, mirrorRunID, mirrorCanon, mirrorReq)
-	if statusChanged {
+	if statusChanged && !(st.Status == RunStatusPaused && st.ResumeQueued) {
 		a.syncOperatorAndEvents(ctx, st)
 	} else {
 		// The run-level projection still moved (a step settled) without a status transition.

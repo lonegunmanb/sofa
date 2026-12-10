@@ -768,6 +768,9 @@ type ResumeRunResp struct {
 	Status       RunStatus `json:"status"`
 	ErrorCode    string    `json:"error_code,omitempty"`
 	ErrorMessage string    `json:"error_message,omitempty"`
+	// Queued is true when the run was still PAUSING: the resume intent is persisted and applies
+	// automatically once the run reaches PAUSED.
+	Queued bool `json:"queued,omitempty"`
 }
 
 // RerunNodeReq requests an epoch++ rerun cascade starting at NodeAddr. Reason and
