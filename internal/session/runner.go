@@ -60,6 +60,9 @@ type WorkSessionConfig struct {
 	// messages remain unanswered, so a restarted epoch cannot silently skip them.
 	InitialUnrepliedHumanCount int
 	OnEvent                    func(runtime.Event)
+	// OnSessionOpened reports each successfully opened session, including a replacement opened
+	// after corrupted conversation history is discarded.
+	OnSessionOpened func(sessionID string, caps runtime.Capabilities)
 	// SessionRole/Round/Model attribute every forwarded event to its emitting session. Zero values
 	// preserve legacy unattributed events.
 	SessionRole string
@@ -98,6 +101,9 @@ type QCSessionConfig struct {
 	WatchdogCheckInterval time.Duration
 	Hooks                 ControlHooks
 	OnEvent               func(runtime.Event)
+	// OnSessionOpened reports each successfully opened session, including a replacement opened
+	// after corrupted conversation history is discarded.
+	OnSessionOpened func(sessionID string, caps runtime.Capabilities)
 	// SessionRole/Round/Model attribute every forwarded event to its emitting session. Zero values
 	// preserve legacy unattributed events.
 	SessionRole string
@@ -225,8 +231,9 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 	}
 
 	var (
-		sessionMu     sync.RWMutex
-		activeSession runtime.Session
+		sessionMu       sync.RWMutex
+		activeSession   runtime.Session
+		activeSessionID string
 	)
 	readMCP := func(rctx context.Context, serverName, uri string) ([]runtime.MCPResourceContent, error) {
 		sessionMu.RLock()
@@ -263,12 +270,52 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 	}
 	sessionMu.Lock()
 	activeSession = sess
+	activeSessionID = sess.ID()
 	sessionMu.Unlock()
-	emit := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model)
+	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
+	emit := func(ev runtime.Event) {
+		sessionMu.RLock()
+		sessionID := activeSessionID
+		sessionMu.RUnlock()
+		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sessionID, cfg.Model); stamped != nil {
+			stamped(ev)
+		}
+	}
 	eventMu.Lock()
 	eventSink = emit
 	eventMu.Unlock()
-	defer closeSessionBounded(sess, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
+	closeCurrent := func(current runtime.Session) {
+		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
+	}
+	defer func() {
+		sessionMu.RLock()
+		current := activeSession
+		sessionMu.RUnlock()
+		closeCurrent(current)
+	}()
+	recovery := newSessionRecovery(
+		cfg.Opener,
+		sessionCfg,
+		cfg.DiarySummary,
+		retryExec,
+		gates,
+		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "",
+		emit,
+		cfg.OnSessionOpened,
+	)
+	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
+		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
+		if recovered {
+			sessionMu.Lock()
+			activeSession = fresh
+			activeSessionID = ""
+			if fresh != nil {
+				activeSessionID = fresh.ID()
+			}
+			sessionMu.Unlock()
+		}
+		return fresh, recovered, recoverErr
+	}
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
@@ -286,6 +333,7 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             sess,
+		RecoverSession:      recoverSession,
 		Gates:               gates,
 		RetryExec:           retryExec,
 		InitialPrompt:       cfg.Prompt,
@@ -300,15 +348,21 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		NativeTerminalTool:  terminalTool,
 	})
 	if err != nil {
+		sessionMu.RLock()
+		sessionID := activeSessionID
+		sessionMu.RUnlock()
 		return WorkResult{
-			SessionID:      sess.ID(),
+			SessionID:      sessionID,
 			Diaries:        gates.Diaries(),
 			QuotaRemaining: quota.Snapshot(),
 		}, err
 	}
 
+	sessionMu.RLock()
+	sessionID := activeSessionID
+	sessionMu.RUnlock()
 	return WorkResult{
-		SessionID:      sess.ID(),
+		SessionID:      sessionID,
 		Outcome:        outcome,
 		Diaries:        gates.Diaries(),
 		QuotaRemaining: quota.Snapshot(),
@@ -366,8 +420,9 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 	}
 
 	var (
-		sessionMu     sync.RWMutex
-		activeSession runtime.Session
+		sessionMu       sync.RWMutex
+		activeSession   runtime.Session
+		activeSessionID string
 	)
 	readMCP := func(rctx context.Context, serverName, uri string) ([]runtime.MCPResourceContent, error) {
 		sessionMu.RLock()
@@ -393,12 +448,52 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 	}
 	sessionMu.Lock()
 	activeSession = sess
+	activeSessionID = sess.ID()
 	sessionMu.Unlock()
-	emit := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sess.ID(), cfg.Model)
+	notifySessionOpened(ctx, cfg.Opener, cfg.OnSessionOpened, sess.ID())
+	emit := func(ev runtime.Event) {
+		sessionMu.RLock()
+		sessionID := activeSessionID
+		sessionMu.RUnlock()
+		if stamped := stampSessionEvent(cfg.OnEvent, cfg.SessionRole, cfg.Round, sessionID, cfg.Model); stamped != nil {
+			stamped(ev)
+		}
+	}
 	qcEventMu.Lock()
 	qcEventSink = emit
 	qcEventMu.Unlock()
-	defer closeSessionBounded(sess, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
+	closeCurrent := func(current runtime.Session) {
+		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
+	}
+	defer func() {
+		sessionMu.RLock()
+		current := activeSession
+		sessionMu.RUnlock()
+		closeCurrent(current)
+	}()
+	recovery := newSessionRecovery(
+		cfg.Opener,
+		sessionCfg,
+		"",
+		retryExec,
+		gates,
+		strings.TrimSpace(cfg.BaseSession.ResumeSessionID) != "",
+		emit,
+		cfg.OnSessionOpened,
+	)
+	recoverSession := func(rctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error) {
+		fresh, recovered, recoverErr := recovery.recover(rctx, current, cause, completedTurns, closeCurrent)
+		if recovered {
+			sessionMu.Lock()
+			activeSession = fresh
+			activeSessionID = ""
+			if fresh != nil {
+				activeSessionID = fresh.ID()
+			}
+			sessionMu.Unlock()
+		}
+		return fresh, recovered, recoverErr
+	}
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
@@ -411,6 +506,7 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             sess,
+		RecoverSession:      recoverSession,
 		Gates:               gates,
 		RetryExec:           retryExec,
 		InitialPrompt:       cfg.Prompt,
@@ -424,8 +520,11 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 		NativeTerminalTool:  ToolSofaQCSubmitVerdict,
 	})
 	if err != nil {
+		sessionMu.RLock()
+		sessionID := activeSessionID
+		sessionMu.RUnlock()
 		return QCResult{
-			SessionID:      sess.ID(),
+			SessionID:      sessionID,
 			OpenIssues:     ledger.OpenIssuesSnapshot(),
 			AllIssues:      ledger.AllIssues(),
 			QuotaRemaining: quota.Snapshot(),
@@ -437,8 +536,11 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 		verdict = *outcome.QCVerdict
 	}
 
+	sessionMu.RLock()
+	sessionID := activeSessionID
+	sessionMu.RUnlock()
 	return QCResult{
-		SessionID:      sess.ID(),
+		SessionID:      sessionID,
 		Verdict:        verdict,
 		OpenIssues:     ledger.OpenIssuesSnapshot(),
 		AllIssues:      ledger.AllIssues(),
@@ -754,6 +856,7 @@ func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (Negotia
 
 type turnLoopParams struct {
 	Session             runtime.Session
+	RecoverSession      func(ctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error)
 	Gates               *GateController
 	RetryExec           *RetryExecutor
 	InitialPrompt       string
@@ -812,6 +915,16 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 		turnText.Reset()
 		summary, err := runOneTurn(ctx, p, nextPrompt)
 		if err != nil {
+			if p.RecoverSession != nil {
+				next, recovered, recoverErr := p.RecoverSession(ctx, p.Session, err, turns)
+				if recoverErr != nil {
+					return PhaseOutcome{}, recoverErr
+				}
+				if recovered {
+					p.Session = next
+					continue
+				}
+			}
 			return PhaseOutcome{}, err
 		}
 		turns++
