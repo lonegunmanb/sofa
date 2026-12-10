@@ -14,11 +14,12 @@
      - 同步跟踪当前活跃角色 `ActiveRole`；**Stage 10 `duo_review` 仲裁专家会话（`expert1`/`expert2`）严禁登记到 `LiveSessionRegistry`，且不得覆盖 `ActiveRole = "qc"`**；
      - 暴露只读查询方法 `Snapshot()` 与 `Resolve(role string) (LiveSessionRecord, error)`（`role == ""` 取当前活跃角色；指定 `work`/`qc` 时按角色查找，找不到返回 `ErrSidecarSessionNotFound`）。
   3. 新增 **`SidecarExecutor`** 与 **`SidecarSession`** 抽象：
-     - **容器模式**：调用 `sandboxruntime` 启动**独立的轻量只读旁路容器**（严禁修改 `NodeContainerSpec`）：
-       - `/workspace` 以 `:ro` 只读挂载 `rec.HostWorkspaceDir`；
-       - `/.sofa/artifacts`、`/.sofa/imports`、`/.sofa/bundle`、`/.sofa/harness` 全部 `:ro` 只读挂载；
+     - **容器模式**：直接复用既有 `ContainerSessionLauncher`（`SessionLaunchRequest.NodeContainer = nil` 独立单会话容器路径，底层经 `harnessruntime.NewContainerOpener` 启动轻量只读旁路容器，严禁修改 `NodeContainerSpec`）：
+       - 构造旁路 `Sandbox` 副本时**显式令 `ContainerNesting = nil`**，且 `SessionMountLayout.AllocatedDevices = nil`、`NestingStorageVolume = ""`（只读旁路绝不拉起第二个 DinD 嵌套引擎 sidecar，亦不争抢主容器租用的物理 GPU CDI 设备）；
+       - `/workspace` 以 `:ro` 只读挂载 `rec.HostWorkspaceDir`（`ReadOnlyWorkspace = true`）；
+       - `/.sofa/artifacts`（`ReadOnlyArtifacts = true`）、`/.sofa/imports`、`/.sofa/bundle`、`/.sofa/harness` 全部 `:ro` 只读挂载；
        - `/.sofa/session-store` 挂载 `rec.HostSessionStoreDir`（`:rw`），且传给旁路容器的 `OpenSessionRequest.SessionStoreDirectory` **固定为 `"/.sofa/session-store"`**（**不是**共享容器的 `/.sofa/session-store/work`）、`WorkingDirectory` **固定为 `"/workspace"`**；
-       - 使用独立插件通道（Linux 独立 UDS；非 Linux 独立随机回环端口 `-p 127.0.0.1::19500`）；
+       - 插件通信通道直接委托 `harnessruntime.NewContainerRunnerFunc` 按 `sandboxruntime.RequiresTCPPluginTransport(hostOS, sandbox.Runtime)` 自动选择（常规 Linux 容器走独立临时目录 UDS；非 Linux 宿主机及 Linux `katacontainer` 隔离内核自动走独立随机回环端口 `-p 127.0.0.1::19500`）；
      - **Host 模式（`sandbox.runtime == "host"`）**：在宿主机拉起旁路插件进程，子进程 `baseEnv` 额外注入 **`GIT_OPTIONAL_LOCKS=0`**（防止只读 `git status`/`git diff` 生成 `.git/index.lock` 触发 `hostQC.verifyIsolation()` 误报篡改），传 `SessionStoreDirectory = rec.HostSessionStoreDir` 与 `WorkingDirectory = rec.WorkingDirectory`，`PreToolUseHook` 按 `rec.HarnessName` 分支执行双保险拦截：
        - 对 **`claude`**（及其他具备内置只读文件工具的 Harness）：严格执行 `session.IsReadOnlyBuiltInTool(toolName)` 白名单硬拦截，拒绝一切写工具、`Bash` 与子 Agent 工具；
        - 对 **`codex`**：显式硬拦截 `apply_patch` / `fileChange` 及一切非 `shell`/`Bash` 写工具，放行 `shell`/`Bash` 交由 Codex 自身 `PermissionMode = "read_only"`（原生 `sandbox = "read-only"` OS 沙箱）实施内核级只读隔离；

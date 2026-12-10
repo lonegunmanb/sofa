@@ -55,7 +55,7 @@
 - 旁路会话**固定继承被 fork 源会话的 `(harness, model, profile, reasoning_effort, model_provider, harness_env, harness_options)`**，不新增 HCL 配置块、不支持单次请求覆盖模型，保证 100% 兼容原生 fork 并最大化命中 Prompt Cache。
 
 ### D7. 强只读隔离：容器模式独立只读容器 + 宿主机双保险
-- **容器模式（`docker` / `podman` / `nerdctl` / `katacontainer` / `gvisor`）**：
+- **容器模式（`docker` / `podman` / `nerdctl` / `katacontainer`）**：
   - 不复用主节点共享容器（不改动 `NodeContainerSpec` 与主容器端口），而是为旁路会话启动一个**独立的轻量只读容器**（随首次 fork 按需启动，Re-fork / 空闲超时 / Epoch 结束时销毁）：
     - `/workspace`：**`:ro` 只读挂载**（内核级禁写，保证 Codex 只读 shell / `git diff` 与 Claude `Read`/`Grep`/`Glob` 均绝对无法篡改工作区）；
     - `/.sofa/artifacts`、`.sofa/imports`、`/.sofa/bundle`、`/.sofa/harness`：**`:ro` 只读挂载**；

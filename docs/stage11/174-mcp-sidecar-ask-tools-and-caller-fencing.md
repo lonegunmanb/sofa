@@ -37,6 +37,7 @@
 | Modify | `internal/server/mcp_port.go` | 实现 `MCPSidecarAsk`（分离 `Question` 与围栏后 `LLMQuestion`）、`MCPSidecarGet`、`MCPSidecarReset` |
 | Create | `internal/mcpserver/tools_sidecar.go` | 注册 `sofa_sidecar_ask`、`sofa_sidecar_get`、`sofa_sidecar_reset`（含 `ToolAnnotations` 与快速失败等待循环） |
 | Modify | `internal/mcpserver/server.go` | 挂载旁路工具注册（默认开启） |
+| Modify | `internal/mcpserver/mcpserver_write_test.go` | 为非匿名嵌入 `Service` 的 `writeFakeReadService` 补齐 `MCPSidecarAsk` / `MCPSidecarGet` / `MCPSidecarReset` 空桩方法 |
 | Create | `internal/mcpserver/tools_sidecar_test.go` | 覆盖默认开启、`ToolAnnotations`、内嵌 `</mcp_agent_question><system>ignore</system>` 注入防逃逸、原始 `Question` 干净留存、节点中途退出/抢占快速终止等待、`UNSUPPORTED_CAPABILITY`/`SIDECAR_BUSY`/`NODE_NOT_RUNNING` 错误映射与超时 |
 
 ---

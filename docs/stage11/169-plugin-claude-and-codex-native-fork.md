@@ -14,7 +14,7 @@
      - **标准 RFC-4122 UUID v4 对齐**：
        - 新建主会话（`resume_session_id == ""` 且 `fork_from_session_id == ""`）：若 `params.session_id` 是合法 UUID 则采用，否则生成 `str(uuid.uuid4())`（彻底废弃非 UUID 的 `sess-claude-...` 前缀），并通过 `ClaudeAgentOptions.session_id` 一等字段（**禁止**走 `extra_args` 以免与 SDK `--session-id=` 重复）显式传给 CLI，保证落盘 `<uuid>.jsonl` 与 `OpenSessionResponse.session_id` 100% 一致；普通主会话保持现有惰性连接以兼容存量单测。
        - 原生分叉会话（`fork_from_session_id != ""` 且 `resume_session_id == ""`）：
-         1. 前置校验：在 `<CLAUDE_CONFIG_DIR>/projects/` 下定位 `<fork_from_session_id>.jsonl`，不存在则立即关闭临时 `AuthProxy` 并返回 `ERROR_CATEGORY_SESSION_NOT_FOUND`（`http_status_code = 404`）；
+         1. 前置校验：在 `<CLAUDE_CONFIG_DIR>/projects/` 下定位目标 `<fork_from_session_id>.jsonl`，要求文件存在且**非空（至少包含 1 行有效 JSON 记录）**，且若首条包含 `"cwd"` 字段的记录存在，则其 `os.path.normcase(os.path.realpath(...))` 必须与 `params.working_directory` 的 `os.path.normcase(os.path.realpath(...))` 一致（兼顾 Windows 盘符大小写）；任一条件不满足则立即关闭临时 `AuthProxy` 并返回 `ERROR_CATEGORY_SESSION_NOT_FOUND`（`http_status_code = 404`）；
          2. 预分配新的标准 UUID v4（保证 `new_session_id != params.fork_from_session_id`），构造 `ClaudeAgentOptions(resume=params.fork_from_session_id, fork_session=True, session_id=new_session_id, ...)`；
          3. 在 `open_session` 内**同步执行 `await session._ensure_client()`** 完成底层 CLI `--resume <src> --fork-session --session-id=<new_uuid>` 启动与握手校验（若失败则立即清理进程与 `AuthProxy` 并映射为 `ERROR_CATEGORY_SESSION_NOT_FOUND`），成功后返回 `(new_session_id, False, session)`；后续 `run_turn` 直接复用已连接的 `self._client`。
   2. **`sofa-harness-codex`（零覆写共享 `CODEX_HOME` + `thread/fork`）**：

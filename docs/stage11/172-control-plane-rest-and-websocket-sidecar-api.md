@@ -11,7 +11,10 @@
   1. **能力与历史唯一真源（解耦主日志）**：**不修改** `daemon.LogEvent` 与 `SessionRuntimeStatus`；前端与外部调用方在节点 `RUNNING` 期间统一通过 **`GET /api/v1/runs/{run_id}/nodes/{node_id}/sidecar-ask`** 实时查询各角色 `supports_session_fork` 状态、当前活跃旁路会话及内存问答历史（零 `BlobStore` 刷盘延迟）。
   2. **`Backend` / `CachingBackend` 接线**：
      - 在 `internal/server/handlers.go` 的 `Backend` 接口新增 `SidecarAsk`、`SidecarGet`、`SidecarReset`（入参包含 `workerAppID` 与对应 `daemon.Sidecar*Request`）；
-     - `daprBackend` 复用 `b.client()` 调用 `daemon.InvokeSidecarAsk/Get/Reset`；`CachingBackend`（`internal/server/state_cache.go`）无缓存直通转发。
+     - `daprBackend` 复用 `b.client()` 调用 `daemon.InvokeSidecarAsk/Get/Reset`；`CachingBackend`（`internal/server/state_cache.go`）无缓存直通转发；
+     - 同步为全仓未采用接口匿名嵌入的两个存量 `Backend` 实现补齐 `SidecarAsk` / `SidecarGet` / `SidecarReset` 方法（确保本片独立跑通全仓 `go vet ./...` 与 `go test ./... -count=1`）：
+       - `internal/uidemo/backend.go` 的 `*DemoBackend`（`SidecarGet` 返回 `running: false, supported: false`；`SidecarAsk` 返回 `&daemon.SidecarRPCError{Code: daemon.SidecarErrUnsupported, Message: "sidecar ask is not available in uidemo"}`；`SidecarReset` 返回 `closed: false`）；
+       - `internal/server/server_test.go` 的 `*memBackend`（支持测试注入回调或默认返回 `NODE_NOT_RUNNING` / 空状态）。
   3. **REST 端点**（挂在既有 `authed` 路由组下，复用 `SOFA_API_TOKEN`/`--dev` 鉴权）：
      - 统一前置校验顺序：
        1. 校验 `run_id` 与 `node_id` 存在（分别返回 `404 RUN_NOT_FOUND` / `404 NODE_NOT_FOUND`）；
@@ -42,10 +45,11 @@
 
 | 操作 | 相对路径 | 修改范围 |
 | :---: | :--- | :--- |
-| Create | `internal/server/sidecar_handlers.go` | `handleSidecarAsk`、`handleSidecarGet`、`handleSidecarReset`、非 `worker` 拦截、`writeCodedJSONError` 错误码映射 |
+| Create | `internal/server/sidecar_handlers.go` | `handleSidecarAsk`、`handleSidecarGet`、`handleSidecarReset`、非 `worker` 拦截、`*daemon.SidecarRPCError` → HTTP `400/404/409/422` 与传输错误 → `503 WORKER_UNAVAILABLE` 映射 |
 | Modify | `internal/server/handlers.go`、`state_cache.go`、`server.go` | `Backend` 接口与 `daprBackend` / `CachingBackend` 新增 `SidecarAsk`/`SidecarGet`/`SidecarReset`；注册 3 条 REST 路由 |
+| Modify | `internal/server/server_test.go`、`internal/uidemo/backend.go` | 为非匿名嵌入的 `*memBackend` 与 `*DemoBackend` 补齐 3 个 `Backend` 接口方法，保证全仓编译与存量测试通过 |
 | Modify | `internal/server/ws_hub.go` | `pubSubSubscriptions()` 订阅 `daemon.SidecarEventsTopic`；`HandlePubSubEvent` 映射 `WSEvent.Type = ev.Kind`；`isDroppableStreamingFrame` 放行旁路 delta；确认 `observeForEvents` 忽略旁路主题 |
-| Create | `internal/server/sidecar_handlers_test.go` | 覆盖 `202`/`400`/`404`/`409`/`422`/`503`、非 `worker` 节点拦截、`GET` 能力与历史、`DELETE` 幂等、`WSHub` 隔离与慢客户端背压不断连测试 |
+| Create | `internal/server/sidecar_handlers_test.go` | 覆盖 `202`/`400`/`404`/`409`/`422`/`503`（区分 `*SidecarRPCError` 与 Dapr 传输不可达）、非 `worker` 节点拦截、`GET` 能力与历史、`DELETE` 幂等、`WSHub` 隔离与慢客户端背压不断连测试 |
 
 ---
 
