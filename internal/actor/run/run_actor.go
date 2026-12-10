@@ -5494,7 +5494,7 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 
 	for _, canon := range toPause {
 		resp, pErr := a.opts.NodeController.PauseNode(ctx, st.RunID, canon, &node.PauseNodeReq{
-			Mode:   mode,
+			Force:  mode == "immediate",
 			Reason: req.Reason,
 		})
 		if pErr == nil && resp != nil {
@@ -6219,7 +6219,7 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 	if a.opts.NodeController != nil {
 		for _, canon := range toPause {
 			pResp, pauseErr := a.opts.NodeController.PauseNode(ctx, runID, canon, &node.PauseNodeReq{
-				Mode:   "immediate",
+				Force:  true,
 				Reason: "delete_run",
 			})
 			if pauseErr == nil && pResp != nil {

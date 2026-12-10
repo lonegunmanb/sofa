@@ -314,7 +314,7 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 		{RepoURL: repo, Branch: ckptBranch, BaseSHA: sha1, Kind: git.KindCheckpointBranch, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
 		{RepoURL: repo, Branch: workBranch, BaseSHA: sha1, Kind: git.KindWorkBranch, OwnerNode: nodeAddr, Epoch: 1, Registered: true},
 	}
-	pauseResp, err := actor.PauseNode(ctx, &node.PauseNodeReq{Mode: "immediate", Reason: "fence check"})
+	pauseResp, err := actor.PauseNode(ctx, &node.PauseNodeReq{Force: true, Reason: "fence check"})
 	require.NoError(t, err)
 	assert.Equal(t, wantSnapshot, pauseResp.RegisteredBranches,
 		"the pause response must expose the branches the node registered locally")

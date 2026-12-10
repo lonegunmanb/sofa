@@ -557,10 +557,11 @@ type OnWorkerDeadResp struct {
 	Status  NodeStatus `json:"status"`
 }
 
-// PauseNodeReq requests planned or immediate node pause.
+// PauseNodeReq asks the node to pause. Force aborts a running worker immediately (epoch bump,
+// lease release); without Force a RUNNING node is asked to hand in its work cooperatively.
 type PauseNodeReq struct {
-	Mode   string `json:"mode"`
 	Reason string `json:"reason,omitempty"`
+	Force  bool   `json:"force,omitempty"`
 }
 
 // PauseNodeResp reports the resulting paused state and whether an active worker was aborted.
@@ -569,6 +570,9 @@ type PauseNodeResp struct {
 	Epoch         uint64     `json:"epoch"`
 	Status        NodeStatus `json:"status"`
 	AbortedWorker bool       `json:"aborted_worker,omitempty"`
+	// PausePending reports that a RUNNING node accepted a cooperative pause request and will hand
+	// in its work; the node stays RUNNING until the worker reports runner.StatusPaused.
+	PausePending bool `json:"pause_pending,omitempty"`
 	// RegisteredBranches lets DeleteRun recover registrations that never reached the Run ledger.
 	RegisteredBranches []git.BranchEntry `json:"registered_branches,omitempty"`
 }

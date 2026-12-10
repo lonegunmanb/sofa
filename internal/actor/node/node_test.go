@@ -212,25 +212,34 @@ type fakeSlotManager struct {
 	releaseCalls   []registry.ReleaseSlotReq
 	suspectCalls   []registry.ReportSuspectReq
 	nextLeaseSeq   int
+	// claimHook runs after a claim has been recorded and before the response is returned, outside
+	// the fake's mutex, so a test can inject an interleaved RPC into the dispatch window.
+	claimHook func()
 }
 
 func (f *fakeSlotManager) ClaimSlot(_ context.Context, req *registry.ClaimSlotReq) (*registry.ClaimSlotResp, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.claimCalls = append(f.claimCalls, *req)
+	hook := f.claimHook
+	var resp registry.ClaimSlotResp
 	if len(f.claimResponses) > 0 {
-		resp := f.claimResponses[0]
+		resp = f.claimResponses[0]
 		f.claimResponses = f.claimResponses[1:]
-		return &resp, nil
+	} else {
+		f.nextLeaseSeq++
+		resp = registry.ClaimSlotResp{
+			Granted:   true,
+			LeaseID:   fmt.Sprintf("lease-%d", f.nextLeaseSeq),
+			LeaseKey:  req.LeaseKey,
+			ProcessID: fmt.Sprintf("proc-%d", f.nextLeaseSeq),
+			AppID:     fmt.Sprintf("sofa-worker-proc-%d", f.nextLeaseSeq),
+		}
 	}
-	f.nextLeaseSeq++
-	return &registry.ClaimSlotResp{
-		Granted:   true,
-		LeaseID:   fmt.Sprintf("lease-%d", f.nextLeaseSeq),
-		LeaseKey:  req.LeaseKey,
-		ProcessID: fmt.Sprintf("proc-%d", f.nextLeaseSeq),
-		AppID:     fmt.Sprintf("sofa-worker-proc-%d", f.nextLeaseSeq),
-	}, nil
+	f.mu.Unlock()
+	if hook != nil {
+		hook()
+	}
+	return &resp, nil
 }
 
 func (f *fakeSlotManager) ReleaseSlot(_ context.Context, req *registry.ReleaseSlotReq) (*registry.ReleaseSlotResp, error) {
@@ -269,21 +278,35 @@ type fakeWorkerDispatcher struct {
 	pauseCalls  []pauseNodeCall
 	startErrs   []error
 	startResult *daemon.StartNodeResponse
+	// startEntered and startRelease let a test park StartNode so another RPC can be interleaved
+	// between the RUNNING commit and the daemon start.
+	startEntered chan struct{}
+	startRelease chan struct{}
 }
 
 func (f *fakeWorkerDispatcher) StartNode(_ context.Context, appID string, req daemon.StartNodeRequest) (daemon.StartNodeResponse, error) {
 	f.mu.Lock()
-	defer f.mu.Unlock()
 	f.startCalls = append(f.startCalls, startNodeCall{AppID: appID, Req: req})
+	var startErr error
 	if len(f.startErrs) > 0 {
-		err := f.startErrs[0]
+		startErr = f.startErrs[0]
 		f.startErrs = f.startErrs[1:]
-		if err != nil {
-			return daemon.StartNodeResponse{}, err
-		}
 	}
-	if f.startResult != nil {
-		return *f.startResult, nil
+	result := f.startResult
+	entered, release := f.startEntered, f.startRelease
+	f.mu.Unlock()
+
+	if entered != nil {
+		entered <- struct{}{}
+	}
+	if release != nil {
+		<-release
+	}
+	if startErr != nil {
+		return daemon.StartNodeResponse{}, startErr
+	}
+	if result != nil {
+		return *result, nil
 	}
 	return daemon.StartNodeResponse{Accepted: true, ProcessID: req.ProcessID}, nil
 }
@@ -718,7 +741,7 @@ func TestNodeActor_EpochFencingAcrossAllControlPlaneRPCs(t *testing.T) {
 	assert.Equal(t, node.StatusRunning, startResp.Status)
 
 	// Pause immediately and resume -> advances authoritative epoch from 1 to 2.
-	pauseResp, err := rig.actor.PauseNode(ctx, &node.PauseNodeReq{Mode: "immediate", Reason: "preempt"})
+	pauseResp, err := rig.actor.PauseNode(ctx, &node.PauseNodeReq{Force: true, Reason: "preempt"})
 	require.NoError(t, err)
 	assert.Equal(t, uint64(2), pauseResp.Epoch)
 	assert.Equal(t, node.StatusPaused, pauseResp.Status)
@@ -1231,7 +1254,7 @@ func TestNodeActor_SubmitDecisionManualPauseGuardAndPauseForHuman(t *testing.T) 
 	assert.Equal(t, node.DecisionKindPauseForHuman, outResp.DecisionCard.Kind)
 
 	// Manually pause the node (or Run) before human submits decision.
-	_, err = rig.actor.PauseNode(ctx, &node.PauseNodeReq{Mode: "planned", Reason: "run paused"})
+	_, err = rig.actor.PauseNode(ctx, &node.PauseNodeReq{Reason: "run paused"})
 	require.NoError(t, err)
 
 	startCallsBefore := len(rig.workers.startCalls)
@@ -2177,7 +2200,7 @@ func TestNodeActor_MintScopedBlobURLDeniedWhileManuallyPaused(t *testing.T) {
 
 	start, err := rig.actor.StartOrResume(ctx, presignDispatchReq(runID, nodeAddr))
 	require.NoError(t, err)
-	pauseResp, err := rig.actor.PauseNode(ctx, &node.PauseNodeReq{Mode: "immediate", Reason: "maintenance"})
+	pauseResp, err := rig.actor.PauseNode(ctx, &node.PauseNodeReq{Force: true, Reason: "maintenance"})
 	require.NoError(t, err)
 	require.True(t, pauseResp.AbortedWorker)
 
@@ -2246,7 +2269,7 @@ func TestNodeActor_MintScopedBlobURLRejectsUnownedObjectsAtCurrentEpoch(t *testi
 
 	start, err := rig.actor.StartOrResume(ctx, presignDispatchReq(runID, nodeAddr))
 	require.NoError(t, err)
-	_, err = rig.actor.PauseNode(ctx, &node.PauseNodeReq{Mode: "immediate", Reason: "promote epoch"})
+	_, err = rig.actor.PauseNode(ctx, &node.PauseNodeReq{Force: true, Reason: "promote epoch"})
 	require.NoError(t, err)
 	resume, err := rig.actor.StartOrResume(ctx, presignDispatchReq(runID, nodeAddr))
 	require.NoError(t, err)
@@ -4917,8 +4940,9 @@ func TestNodeActor_SubmitDecisionAutoResumesWhenRunResumedDespiteStaleManualPaus
 	startResp, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
 	require.NoError(t, err)
 
-	// Planned pause sets ManualPaused=true while the worker is still running.
-	_, err = rig.actor.PauseNode(ctx, &node.PauseNodeReq{Mode: "planned", Reason: "planned pause"})
+	// Slice 162: a non-forced pause of a RUNNING node records a pending cooperative pause and keeps
+	// ManualPaused=false, so only a genuinely stale ManualPaused is exercised below.
+	_, err = rig.actor.PauseNode(ctx, &node.PauseNodeReq{Reason: "planned pause"})
 	require.NoError(t, err)
 
 	// Before the pause drains, the worker parks in WAITING_HUMAN via sofa_pause_for_human.
@@ -4938,7 +4962,7 @@ func TestNodeActor_SubmitDecisionAutoResumesWhenRunResumedDespiteStaleManualPaus
 	require.NotNil(t, outResp.DecisionCard)
 
 	// Later the Run is resumed (RunPaused=false) and the operator answers the decision card.
-	// Stale ManualPaused on a WAITING_HUMAN node must NOT block auto-resume when RunPaused=false.
+	// A stale ManualPaused on a WAITING_HUMAN node must NOT block auto-resume when RunPaused=false.
 	subResp, err := rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
 		CardID:     outResp.DecisionCard.CardID,
 		AnswerText: "Continue work",

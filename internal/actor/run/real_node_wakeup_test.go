@@ -325,7 +325,7 @@ func TestRunActor_WakeFailedNodeHonoursNodeLevelPause(t *testing.T) {
 	failRunNode(t, h, nodeAddr, rig.epoch)
 	awaitRunStatus(t, h, run.RunStatusFailed)
 
-	paused, err := rig.actor.PauseNode(h.ctx, &node.PauseNodeReq{Mode: "planned", Reason: "operator inspecting the node"})
+	paused, err := rig.actor.PauseNode(h.ctx, &node.PauseNodeReq{Reason: "operator inspecting the node"})
 	require.NoError(t, err)
 	require.True(t, paused.Paused)
 	require.False(t, afterChainState(t, h).ManualPaused, "the Run itself stays unpaused")
@@ -486,7 +486,7 @@ func TestRunActor_BoardMessageLeavesTheRunUntouchedWhenTheNodeRefusesTheWake(t *
 	require.Equal(t, node.StatusFailed, outcome.Status)
 
 	// The operator paused the node itself, so the message is recorded without a wake.
-	_, err = realNode.PauseNode(h.ctx, &node.PauseNodeReq{Mode: "planned", Reason: "operator hold"})
+	_, err = realNode.PauseNode(h.ctx, &node.PauseNodeReq{Reason: "operator hold"})
 	require.NoError(t, err)
 	before := mustRunDocument(t, h)
 

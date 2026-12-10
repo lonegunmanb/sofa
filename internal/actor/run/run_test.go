@@ -269,19 +269,35 @@ func (f *fakeNodeController) PauseNode(_ context.Context, runID, canonicalNodeAd
 	defer f.mu.Unlock()
 	rec := f.getOrInit(runID, canonicalNodeAddr)
 	rec.pauseCalls = append(rec.pauseCalls, *req)
-	if req.Mode == "immediate" {
+	if req.Force {
 		if rec.status == node.StatusRunning || rec.status == node.StatusQueuedSlot {
 			rec.epoch++
 		}
 		rec.status = node.StatusPaused
-	} else if rec.status == node.StatusQueuedSlot || rec.status == node.StatusPending {
+		return &node.PauseNodeResp{
+			Paused:        true,
+			Epoch:         rec.epoch,
+			Status:        rec.status,
+			AbortedWorker: true,
+		}, nil
+	}
+	if rec.status == node.StatusRunning {
+		// Slice 162: a non-forced pause on a RUNNING node keeps the worker alive and reports a
+		// pending cooperative pause instead of flipping the node to PAUSED.
+		return &node.PauseNodeResp{
+			Paused:       false,
+			PausePending: true,
+			Epoch:        rec.epoch,
+			Status:       rec.status,
+		}, nil
+	}
+	if rec.status == node.StatusQueuedSlot || rec.status == node.StatusPending {
 		rec.status = node.StatusPaused
 	}
 	return &node.PauseNodeResp{
-		Paused:        true,
-		Epoch:         rec.epoch,
-		Status:        rec.status,
-		AbortedWorker: req.Mode == "immediate",
+		Paused: true,
+		Epoch:  rec.epoch,
+		Status: rec.status,
 	}, nil
 }
 
