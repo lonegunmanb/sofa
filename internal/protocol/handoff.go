@@ -36,6 +36,12 @@ const (
 	// BoundaryRegistryToOwner carries ProcessRegistryActor loss notices to the
 	// NodeActor/MergeActor that owns the dead worker.
 	BoundaryRegistryToOwner HandoffBoundary = "REGISTRY_TO_OWNER"
+	// BoundaryPublicationToMerge carries a confirmed publication version to the
+	// MergeActor handoff.
+	BoundaryPublicationToMerge HandoffBoundary = "PUBLICATION_TO_MERGE"
+	// BoundaryPublicationToDownstream releases the confirmed publication version
+	// to the downstream run.
+	BoundaryPublicationToDownstream HandoffBoundary = "PUBLICATION_TO_DOWNSTREAM"
 )
 
 // AckVerdict is the receiver's decision for one delivered item.
