@@ -817,3 +817,40 @@ async def test_google_antigravity_fallback_temp_stage_root_cleaned_up_on_close(t
     assert ag_temp_root is not None and os.path.isdir(ag_temp_root)
     await ag_sess.close()
     assert not os.path.exists(ag_temp_root)
+
+
+async def test_get_capabilities_reports_no_session_fork() -> None:
+    servicer = AgentHarnessServicer()
+    resp = await servicer.GetCapabilities(harness_pb2.GetCapabilitiesRequest(), _DummyContext())
+    assert resp.supports_session_fork is False
+
+
+async def test_open_session_rejects_fork_when_unsupported() -> None:
+    backend = ScriptedFakeBackend()
+    servicer = AgentHarnessServicer(backend=backend)
+
+    resp = await servicer.OpenSession(
+        harness_pb2.OpenSessionRequest(
+            session_id="sidecar-session",
+            model="gemini-2.5-pro",
+            fork_from_session_id="source-session",
+        ),
+        _DummyContext(),
+    )
+
+    assert resp.error.category == harness_pb2.ERROR_CATEGORY_UNSUPPORTED_CAPABILITY
+    assert resp.error.http_status_code == 422
+    assert "agy harness does not support native session fork" in resp.error.message
+    assert resp.session_id == ""
+    assert backend._sessions == {}
+
+
+async def test_mutual_exclusion_proto_round_trip() -> None:
+    req = harness_pb2.OpenSessionRequest(
+        session_id="s",
+        resume_session_id="r",
+        fork_from_session_id="f",
+    )
+    parsed = harness_pb2.OpenSessionRequest.FromString(req.SerializeToString())
+    assert parsed.fork_from_session_id == "f"
+    assert parsed.resume_session_id == "r"

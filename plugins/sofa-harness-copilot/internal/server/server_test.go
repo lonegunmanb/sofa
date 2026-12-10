@@ -1675,3 +1675,33 @@ func TestCloseSessionDisconnectErrorStillStopsClient(t *testing.T) {
 	assert.Contains(t, resp.GetError().GetMessage(), "disconnect boom")
 	assert.Equal(t, 1, fc.stopCalls, "the client must still be stopped after a failed Disconnect")
 }
+
+func TestGetCapabilitiesReportsNoSessionFork(t *testing.T) {
+	t.Parallel()
+	srv := New()
+	caps, err := srv.GetCapabilities(t.Context(), &harnessv1.GetCapabilitiesRequest{})
+	require.NoError(t, err)
+	assert.False(t, caps.GetSupportsSessionFork(), "copilot has no native session fork support")
+}
+
+func TestOpenSessionRejectsForkWhenUnsupported(t *testing.T) {
+	t.Parallel()
+	srv := New()
+
+	resp, err := srv.OpenSession(t.Context(), &harnessv1.OpenSessionRequest{
+		SessionId:         "sidecar-session",
+		Model:             "gpt-5",
+		ForkFromSessionId: "source-session",
+	})
+	require.NoError(t, err)
+	require.NotNil(t, resp.GetError())
+	assert.Equal(t, harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, resp.GetError().GetCategory())
+	assert.Equal(t, int32(422), resp.GetError().GetHttpStatusCode())
+	assert.Contains(t, resp.GetError().GetMessage(), "copilot harness does not support native session fork")
+	assert.Empty(t, resp.GetSessionId())
+
+	srv.mu.RLock()
+	sessionCount := len(srv.sessions)
+	srv.mu.RUnlock()
+	assert.Zero(t, sessionCount, "unsupported fork must not create a session")
+}

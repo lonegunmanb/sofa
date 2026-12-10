@@ -319,6 +319,7 @@ func (s *Server) GetCapabilities(_ context.Context, _ *harnessv1.GetCapabilities
 		SupportsMcpServers:     true,
 		SupportsMcpResources:   true,
 		SupportsSkills:         true,
+		SupportsSessionFork:    false,
 	}, nil
 }
 
@@ -333,6 +334,17 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 				Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL,
 				HttpStatusCode: 400,
 				Message:        "open session request is required",
+			},
+		}, nil
+	}
+
+	// Copilot has no native session fork support; reject honestly instead of replaying a transcript.
+	if strings.TrimSpace(req.GetForkFromSessionId()) != "" {
+		return &harnessv1.OpenSessionResponse{
+			Error: &harnessv1.ErrorDetail{
+				Category:       harnessv1.ErrorCategory_ERROR_CATEGORY_UNSUPPORTED_CAPABILITY,
+				HttpStatusCode: 422,
+				Message:        "copilot harness does not support native session fork",
 			},
 		}, nil
 	}

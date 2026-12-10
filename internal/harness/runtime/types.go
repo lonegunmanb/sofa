@@ -43,12 +43,18 @@ type Capabilities struct {
 	SupportsMCPServers     bool
 	SupportsMCPResources   bool
 	SupportsSkills         bool
+	// SupportsSessionFork reports native session fork capability. False means OpenSession must
+	// reject a non-empty ForkFromSessionID instead of degrading to transcript replay.
+	SupportsSessionFork bool
 }
 
 // SessionConfig configures an OpenSession call with materialized credentials and host hooks.
 type SessionConfig struct {
-	SessionID             string
-	ResumeSessionID       string
+	SessionID       string
+	ResumeSessionID string
+	// ForkFromSessionID natively forks an existing session. It is mutually exclusive with
+	// ResumeSessionID; Open rejects a config that sets both.
+	ForkFromSessionID     string
 	Model                 string
 	Profile               string
 	ReasoningEffort       string
