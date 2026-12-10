@@ -4,12 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math/rand/v2"
 	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 
 	"github.com/lonegunmanb/sofa/internal/harness/runtime"
 	"github.com/lonegunmanb/sofa/internal/provider"
@@ -30,6 +34,8 @@ const (
 	defaultAbortGracePeriod = 2 * time.Second
 	// maxAbortTimeout caps the Abort RPC regardless of the configured grace period.
 	maxAbortTimeout = 5 * time.Second
+	// transportCloseTimeout bounds Close on a dead transport before it is discarded.
+	transportCloseTimeout = 2 * time.Second
 )
 
 // WatchdogTurnOptions configures RunTurnWithRetryAndWatchdog.
@@ -43,6 +49,13 @@ type WatchdogTurnOptions struct {
 	AbortGracePeriod   time.Duration
 	ContinuationPrompt string
 	OnEvent            func(runtime.Event)
+	// Reopen recreates a dead transport through the harness Opener, resuming the latest session ID.
+	// It is nil for callers that cannot reopen, in which case transport failures fall back to the
+	// legacy same-handle retry policy.
+	Reopen func(ctx context.Context, resumeSessionID string) (runtime.Session, error)
+	// CloseSession closes the dead handle before reopening. Callers should bound it; nil uses a
+	// 2s bounded Close.
+	CloseSession func(runtime.Session)
 }
 
 // RetryExecutor applies provider.RetryPolicy to Opener.Open and Session.RunTurn,
@@ -144,9 +157,11 @@ func (r *RetryExecutor) RunTurnWithRetryAndWatchdog(
 	currentPrompt := prompt
 	modelAttempt := 0
 	stallRecoveries := 0
+	transportReopens := 0
+	currentSession := sess
 
 	for {
-		summary, stalled, err := r.runSingleTurnWithWatchdog(ctx, sess, currentPrompt, opts)
+		summary, stalled, err := r.runSingleTurnWithWatchdog(ctx, currentSession, currentPrompt, opts)
 		if opts.Gates != nil {
 			opts.Gates.AbortTurnCleanup(stalled || err != nil)
 		}
@@ -165,9 +180,11 @@ func (r *RetryExecutor) RunTurnWithRetryAndWatchdog(
 				return runtime.TurnSummary{}, fmt.Errorf("%w (%d/%d): %v", ErrStallRecoveryExhausted, stallRecoveries, r.Policy.LifecycleRetries, err)
 			}
 			stallRecoveries++
-			if resumeErr := r.resumeWithRetry(ctx, sess); resumeErr != nil {
+			resumed, resumeErr := r.resumeWithRetry(ctx, currentSession, opts)
+			if resumeErr != nil {
 				return runtime.TurnSummary{}, fmt.Errorf("resume stalled session: %w", resumeErr)
 			}
+			currentSession = resumed
 			currentPrompt = contPrompt
 			continue
 		}
@@ -176,7 +193,23 @@ func (r *RetryExecutor) RunTurnWithRetryAndWatchdog(
 			return summary, nil
 		}
 
-		if isPermanentError(err) || !r.isModelCallRetryable(err) || modelAttempt >= r.Policy.ModelCallRetries {
+		if isPermanentError(err) {
+			return runtime.TurnSummary{}, err
+		}
+		if isTransientTransportError(err) && opts.Reopen != nil {
+			if modelAttempt >= r.Policy.ModelCallRetries {
+				return runtime.TurnSummary{}, err
+			}
+			reopened, reopenErr := r.reopenDeadSession(ctx, opts, currentSession, err, &transportReopens)
+			if reopenErr != nil {
+				return runtime.TurnSummary{}, reopenErr
+			}
+			currentSession = reopened
+			modelAttempt++
+			currentPrompt = contPrompt
+			continue
+		}
+		if !r.isModelCallRetryable(err) || modelAttempt >= r.Policy.ModelCallRetries {
 			return runtime.TurnSummary{}, err
 		}
 		if sleepErr := r.sleepBackoff(ctx, modelAttempt); sleepErr != nil {
@@ -335,27 +368,110 @@ func (r *RetryExecutor) runSingleTurnWithWatchdog(
 // LifecycleRetries times. This budget is independent of stallRecoveries: a transient resume
 // failure is not the same failure mode as a turn that stalls again. Permanent categories and
 // ErrorCategorySessionNotFound are never retried.
-func (r *RetryExecutor) resumeWithRetry(ctx context.Context, sess runtime.Session) error {
+func (r *RetryExecutor) resumeWithRetry(ctx context.Context, sess runtime.Session, opts WatchdogTurnOptions) (runtime.Session, error) {
 	if sess == nil {
-		return errors.New("session is nil")
+		return nil, errors.New("session is nil")
 	}
+	current := sess
 	attempt := 0
 	for {
-		err := sess.Resume(ctx)
+		err := current.Resume(ctx)
 		if err == nil {
-			return nil
+			return current, nil
 		}
 		if ctx.Err() != nil {
-			return ctx.Err()
+			return nil, ctx.Err()
 		}
-		if isCategory(err, runtime.ErrorCategorySessionNotFound) || isPermanentError(err) || !r.isOpenRetryable(err) || attempt >= r.Policy.LifecycleRetries {
-			return err
+		if isCategory(err, runtime.ErrorCategorySessionNotFound) || isPermanentError(err) {
+			return nil, err
+		}
+		if isTransientTransportError(err) && opts.Reopen != nil {
+			reopened, reopenErr := r.reopenDeadSession(ctx, opts, current, err, &attempt)
+			if reopenErr != nil {
+				return nil, reopenErr
+			}
+			return reopened, nil
+		}
+		if !r.isOpenRetryable(err) || attempt >= r.Policy.LifecycleRetries {
+			return nil, err
 		}
 		if sleepErr := r.sleepBackoff(ctx, attempt); sleepErr != nil {
-			return sleepErr
+			return nil, sleepErr
 		}
 		attempt++
 	}
+}
+
+// reopenDeadSession closes a dead handle, backs off, and reopens through the caller's Opener using
+// the latest session ID as ResumeSessionID. attempts is shared with the caller so Resume failures
+// and reopen failures consume one global LifecycleRetries budget.
+func (r *RetryExecutor) reopenDeadSession(
+	ctx context.Context,
+	opts WatchdogTurnOptions,
+	dead runtime.Session,
+	cause error,
+	attempts *int,
+) (runtime.Session, error) {
+	if opts.Reopen == nil {
+		return nil, fmt.Errorf("reopen session after transient transport failure: %w", cause)
+	}
+	resumeSessionID := ""
+	if dead != nil {
+		resumeSessionID = dead.ID()
+	}
+	r.closeDeadSession(dead, opts)
+	r.emitTransportReopenWarning(opts, resumeSessionID, cause, *attempts)
+
+	for {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if *attempts >= r.Policy.LifecycleRetries {
+			return nil, fmt.Errorf("reopen session after transient transport failure (%d/%d): %w", *attempts, r.Policy.LifecycleRetries, cause)
+		}
+		if sleepErr := r.sleepBackoff(ctx, *attempts); sleepErr != nil {
+			return nil, sleepErr
+		}
+		*attempts++
+
+		fresh, err := opts.Reopen(ctx, resumeSessionID)
+		if err == nil {
+			if fresh == nil {
+				return nil, errors.New("reopen session returned a nil session")
+			}
+			return fresh, nil
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if isPermanentError(err) || !r.isOpenRetryable(err) {
+			return nil, fmt.Errorf("reopen session after transient transport failure: %w", err)
+		}
+		cause = err
+	}
+}
+
+func (r *RetryExecutor) closeDeadSession(sess runtime.Session, opts WatchdogTurnOptions) {
+	if sess == nil {
+		return
+	}
+	if opts.CloseSession != nil {
+		opts.CloseSession(sess)
+		return
+	}
+	closeSessionBounded(sess, transportCloseTimeout, opts.OnEvent, "", 0, "")
+}
+
+func (r *RetryExecutor) emitTransportReopenWarning(opts WatchdogTurnOptions, sessionID string, cause error, attempt int) {
+	if opts.OnEvent == nil || cause == nil {
+		return
+	}
+	opts.OnEvent(runtime.Event{
+		Kind:         runtime.EventSessionWarning,
+		SessionID:    sessionID,
+		Text:         fmt.Sprintf("harness transport disconnected; reopening session to resume (attempt %d/%d): %v", attempt+1, r.Policy.LifecycleRetries, cause),
+		ErrorMessage: cause.Error(),
+	})
 }
 
 func (r *RetryExecutor) sleepBackoff(ctx context.Context, attempt int) error {
@@ -403,6 +519,12 @@ func (r *RetryExecutor) backoffDelay(attempt int) time.Duration {
 }
 
 func (r *RetryExecutor) isModelCallRetryable(err error) bool {
+	if err == nil || isPermanentError(err) {
+		return false
+	}
+	if isTransientTransportError(err) {
+		return true
+	}
 	if isCategory(err, runtime.ErrorCategoryTransient) || isCategory(err, runtime.ErrorCategoryRateLimit) {
 		return true
 	}
@@ -410,6 +532,15 @@ func (r *RetryExecutor) isModelCallRetryable(err error) bool {
 }
 
 func (r *RetryExecutor) isOpenRetryable(err error) bool {
+	if err == nil || isPermanentError(err) {
+		return false
+	}
+	if isTransientTransportError(err) {
+		return true
+	}
+	if isAuthenticationHandshakeMessage(err) {
+		return false
+	}
 	if isCategory(err, runtime.ErrorCategoryTransient) || isCategory(err, runtime.ErrorCategoryRateLimit) {
 		return true
 	}
@@ -434,7 +565,54 @@ func isCategory(err error, cat runtime.ErrorCategory) bool {
 	return errors.As(err, &he) && he.Category == cat
 }
 
+var transientTransportSubstrings = []string{
+	"error reading from server: eof",
+	"transport is closing",
+	"connection reset by peer",
+	"broken pipe",
+	"forcibly closed by the remote host",
+}
+
+const authenticationHandshakeFailed = "authentication handshake failed"
+
+// isTransientTransportError recognizes only transport-layer disconnects. A plugin-declared
+// authentication failure is never a transport retry, even when its message mentions a handshake.
+func isTransientTransportError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var he *runtime.HarnessError
+	if errors.As(err, &he) && he.Category == runtime.ErrorCategoryAuthentication {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	if status.Code(err) == codes.Unavailable {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	for _, pattern := range transientTransportSubstrings {
+		if strings.Contains(msg, pattern) {
+			return true
+		}
+	}
+	// A bare authentication handshake message is not enough: it must carry the transport error
+	// above (Unavailable / EOF / known disconnect substring) to be retryable.
+	return false
+}
+
+func isAuthenticationHandshakeMessage(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), authenticationHandshakeFailed)
+}
+
 func isPermanentError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if status.Code(err) == codes.InvalidArgument {
+		return true
+	}
 	var he *runtime.HarnessError
 	if !errors.As(err, &he) {
 		return false
