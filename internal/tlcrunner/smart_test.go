@@ -289,7 +289,7 @@ func TestRunnerVerifyBuildsDeterministicContainerCommand(t *testing.T) {
 	// model and jar stay read-only; only the metadata scratch is writable.
 	readOnlyWelded := map[string]bool{
 		filepath.Join(root, "tools", "tla", "tla2tools.jar") + ":" + tlcrunner.JarMountPath + ":ro": true,
-		genDir + ":" + tlcrunner.WorkDirMountPath + ":ro":                                          true,
+		genDir + ":" + tlcrunner.WorkDirMountPath + ":ro":                                           true,
 	}
 	writableMeta := false
 	for i := 0; i < len(rec.args)-1; i++ {

@@ -258,6 +258,10 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 		// never holds a bearer token and can never pass envs/secrets alongside the archive.
 		api.Post("/runs/upload-tickets/{ticket}", s.handleRedeemUploadTicket)
 
+		// Build metadata is public, like /healthz: it carries no tenant data and lets operators
+		// verify which binary a deployment is actually running.
+		api.Get("/version", s.handleVersion)
+
 		// All remaining /api/v1/* endpoints strictly enforce Bearer auth when APIToken is set.
 		api.Group(func(authed chi.Router) {
 			authed.Use(bearerAuthMiddleware(s.cfg.APIToken))
