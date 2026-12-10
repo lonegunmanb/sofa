@@ -51,23 +51,36 @@ func startBroker(sess *session, dir string) (*broker, error) {
 		return nil, fmt.Errorf("create bridge dir: %w", err)
 	}
 	path := filepath.Join(dir, "control.sock")
-	// The kernel limits unix socket paths to 108 bytes, so fall back to a
-	// short-lived directory when the session store path is deep.
+	// The kernel limits unix socket paths to 108 bytes, and host-mounted filesystems
+	// (e.g. Windows/WSL2 9p or virtiofs session stores) often reject AF_UNIX bind().
+	// Fall back to a short-lived local temp directory in either case.
 	var tempDir string
-	if len(path) > maxUnixSocketPath {
-		short, err := os.MkdirTemp("", "sofa-codex-")
-		if err != nil {
-			return nil, fmt.Errorf("create short socket dir: %w", err)
+	var ln net.Listener
+	var err error
+	if len(path) <= maxUnixSocketPath {
+		ln, err = net.Listen("unix", path)
+	}
+	if ln == nil {
+		short, mkErr := os.MkdirTemp("", "sofa-codex-")
+		if mkErr != nil {
+			if err != nil {
+				return nil, fmt.Errorf("listen control socket: %w (fallback temp dir: %v)", err, mkErr)
+			}
+			return nil, fmt.Errorf("create short socket dir: %w", mkErr)
 		}
 		tempDir = short
 		path = filepath.Join(short, "c.sock")
-	}
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		return nil, fmt.Errorf("listen control socket: %w", err)
+		ln, err = net.Listen("unix", path)
+		if err != nil {
+			_ = os.RemoveAll(tempDir)
+			return nil, fmt.Errorf("listen control socket: %w", err)
+		}
 	}
 	if err := os.Chmod(path, 0o600); err != nil {
 		_ = ln.Close()
+		if tempDir != "" {
+			_ = os.RemoveAll(tempDir)
+		}
 		return nil, fmt.Errorf("chmod control socket: %w", err)
 	}
 	b := &broker{path: path, ln: ln, sess: sess, tempDir: tempDir}
