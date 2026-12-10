@@ -169,6 +169,46 @@ async def test_read_only_session_blocks_write_tools_before_the_host():
 
 
 @pytest.mark.asyncio
+async def test_read_only_pre_hook_never_registers_a_doomed_write_tool():
+    """A read-only deny must happen before callbacks.pre_tool_use so inFlightNonHost never grows."""
+    params, runtime = _runtime(permission_mode="read_only")
+    session = ClaudeAgentSession("sess-read-only", params, runtime)
+    from conftest import RecordingCallbacks
+
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    for tool_name in ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", "Agent", "Task"):
+        hook = await session._on_pre_tool_use(
+            {"tool_name": tool_name, "tool_input": {"path": "/x"}}, f"call-{tool_name}", None
+        )
+        assert hook["hookSpecificOutput"]["permissionDecision"] == "deny"
+
+    assert callbacks.pre_calls == [], "read-only denials must never reach the host pre-tool gate"
+    assert callbacks.post_calls == [], "a call that never registered has nothing to release"
+
+
+@pytest.mark.asyncio
+async def test_can_use_tool_denial_releases_a_call_registered_by_pre_tool_use():
+    """When PreToolUse registered a host reservation, a later can_use_tool deny must release it."""
+    params, runtime = _runtime()
+    session = ClaudeAgentSession("sess-release", params, runtime)
+    from conftest import RecordingCallbacks
+
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    hook = await session._on_pre_tool_use(
+        {"tool_name": "Bash", "tool_input": {"command": "ls"}}, "tool-1", None
+    )
+    assert hook["hookSpecificOutput"]["permissionDecision"] == "allow"
+    assert callbacks.pre_calls == [("Bash", {"command": "ls"})]
+
+    session._params.permission_mode = "read_only"
+    permission = await session._allow_after_pre_hook("Bash", {"command": "ls"}, None)
+    assert permission.behavior == "deny"
+    assert callbacks.post_calls == [("Bash", False, "read-only QC session blocks write tools")]
+
+
+@pytest.mark.asyncio
 async def test_pre_tool_use_forwards_host_decision_with_deny_reason():
     _, runtime = _runtime()
     params = open_params(provider=provider_config(bearer="sk-ant-secret"))

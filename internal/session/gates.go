@@ -562,7 +562,7 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 		_, quotaReserved = g.quota.Remaining(input.ToolName)
 	}
 
-	key := correlationKey(input.ToolCallID, input.HookCallID)
+	key := correlationKey(input.ToolCallID)
 	if key != "" {
 		g.inFlightNonHost[key] = nonHostReservation{
 			toolName:      input.ToolName,
@@ -587,7 +587,7 @@ func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUs
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	key := correlationKey(input.ToolCallID, input.HookCallID)
+	key := correlationKey(input.ToolCallID)
 	var res nonHostReservation
 	found := false
 	if key != "" {
@@ -602,8 +602,10 @@ func (g *GateController) PostToolUse(_ context.Context, input runtime.PostToolUs
 		} else {
 			g.anonByTool[input.ToolName] = cnt - 1
 		}
-		_, limited := g.quota.Remaining(input.ToolName)
-		res = nonHostReservation{toolName: input.ToolName, quotaReserved: limited}
+		if g.quota != nil {
+			_, limited := g.quota.Remaining(input.ToolName)
+			res = nonHostReservation{toolName: input.ToolName, quotaReserved: limited}
+		}
 	}
 
 	if !found {
@@ -970,12 +972,13 @@ func pathWithinRoot(resolvedRoot, resolved string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-func correlationKey(toolCallID, hookCallID string) string {
+// correlationKey identifies a non-host tool reservation across PreToolUse and PostToolUse. Only a
+// stable harness ToolCallID may be used: the per-RPC HookCallID differs between the pre and post
+// hooks (hk-pre-* vs hk-post-*), so keying by it would leak inFlightNonHost forever. Empty IDs fall
+// back to the per-tool anonymous counter.
+func correlationKey(toolCallID string) string {
 	if strings.TrimSpace(toolCallID) != "" {
 		return "tc:" + toolCallID
-	}
-	if strings.TrimSpace(hookCallID) != "" {
-		return "hc:" + hookCallID
 	}
 	return ""
 }
