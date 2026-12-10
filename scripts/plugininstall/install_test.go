@@ -3,6 +3,7 @@ package plugininstall
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -201,11 +202,13 @@ func TestVerifyRegularEntrypointRejectsSymlinksAndNonExecutables(t *testing.T) {
 	if err := VerifyRegularEntrypoint(dir, "linked"); err == nil {
 		t.Fatal("VerifyRegularEntrypoint accepted a symlink entrypoint")
 	}
-	if err := os.WriteFile(filepath.Join(dir, "plain"), []byte("#!/bin/sh\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := VerifyRegularEntrypoint(dir, "plain"); err == nil {
-		t.Fatal("VerifyRegularEntrypoint accepted a non-executable entrypoint")
+	if runtime.GOOS != "windows" {
+		if err := os.WriteFile(filepath.Join(dir, "plain"), []byte("#!/bin/sh\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := VerifyRegularEntrypoint(dir, "plain"); err == nil {
+			t.Fatal("VerifyRegularEntrypoint accepted a non-executable entrypoint")
+		}
 	}
 	if err := VerifyRegularEntrypoint(dir, "missing"); err == nil {
 		t.Fatal("VerifyRegularEntrypoint accepted a missing entrypoint")

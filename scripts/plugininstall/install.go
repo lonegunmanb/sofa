@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -150,7 +151,7 @@ func VerifyRegularEntrypoint(dir, name string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("entrypoint %q must be a regular file", path)
 	}
-	if info.Mode().Perm()&0o111 == 0 {
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o111 == 0 {
 		return fmt.Errorf("entrypoint %q is not executable", path)
 	}
 	return nil

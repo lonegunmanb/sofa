@@ -240,7 +240,15 @@ func extractCodexBinary(archivePath, dest, targetOS, arch string) error {
 
 func isCodexMember(name string) bool {
 	base := path.Base(strings.ReplaceAll(name, "\\", "/"))
-	return base == "codex" || base == "codex.exe"
+	if base == "codex" || base == "codex.exe" {
+		return true
+	}
+	// Official openai/codex release archives ship the executable named with its Rust target triple
+	// (e.g. "codex-x86_64-unknown-linux-musl" or "codex-x86_64-pc-windows-msvc.exe").
+	if strings.HasPrefix(base, "codex-") && !strings.HasSuffix(base, ".tar.gz") && !strings.HasSuffix(base, ".zip") && !strings.HasSuffix(base, ".sha256") && !strings.HasSuffix(base, ".sig") {
+		return true
+	}
+	return false
 }
 
 func extractFromTarGz(archivePath, dest string) error {
