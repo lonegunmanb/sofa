@@ -8,7 +8,7 @@ import {
   resumeRun,
   type WSConnectionHandle
 } from '../api/client'
-import type { RunStatus, RunSummary } from '../api/types'
+import type { DeleteRunResponse, RunStatus, RunSummary } from '../api/types'
 import { navigateTo } from '../router'
 
 const RUN_EVENT_TOPICS = ['sofa.run.events']
@@ -22,9 +22,32 @@ const errorMessage = ref('')
 const statusFilter = ref<RunStatus | ''>('')
 const namespaceFilter = ref('')
 const openActionMenu = ref('')
+// A run stays here from click until the async acknowledgement lands, so the row's buttons are
+// disabled and labelled `Deleting…` without waiting for any server round trip.
+const deletingRunIds = ref<Set<string>>(new Set())
 
 let wsHandle: WSConnectionHandle | null = null
 let refreshTimer: ReturnType<typeof setTimeout> | null = null
+
+function isDeleting(runId: string): boolean {
+  return deletingRunIds.value.has(runId)
+}
+
+function setDeleting(runId: string, deleting: boolean) {
+  // A fresh Set keeps the ref reactive; Vue cannot observe `Set.add` on the same instance.
+  const next = new Set(deletingRunIds.value)
+  if (deleting) {
+    next.add(runId)
+  } else {
+    next.delete(runId)
+  }
+  deletingRunIds.value = next
+}
+
+/** A run is not actionable while its delete is in flight or already acknowledged as `DELETING`. */
+function isRunLocked(run: RunSummary): boolean {
+  return isDeleting(run.run_id) || run.status === 'DELETING'
+}
 
 function clearRefreshTimer() {
   if (refreshTimer === null) return
@@ -50,6 +73,9 @@ async function loadRuns() {
 }
 
 function scheduleLoadRuns() {
+  // A WS frame that lands mid-delete describes the pre-ack projection; refreshing now would flash
+  // the row back to its old status. The next frame after the ack refreshes normally.
+  if (deletingRunIds.value.size > 0) return
   if (refreshTimer !== null) return
   refreshTimer = setTimeout(() => {
     refreshTimer = null
@@ -79,17 +105,56 @@ onUnmounted(() => {
 async function quickAction(runId: string, action: 'planned' | 'immediate' | 'resume' | 'delete') {
   openActionMenu.value = ''
   errorMessage.value = ''
+  if (action === 'delete') {
+    await deleteRunRow(runId)
+    return
+  }
   try {
     if (action === 'planned' || action === 'immediate') {
       await pauseRun(runId, action)
-    } else if (action === 'resume') {
-      await resumeRun(runId)
     } else {
-      await deleteRun(runId)
+      await resumeRun(runId)
     }
     await loadRuns()
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Action failed'
+  }
+}
+
+/**
+ * Apply the `{ deleted, status }` acknowledgement locally. `deleted === true` means the server
+ * finished cleanup inline (the row can go); otherwise the run is `DELETING` and the WebSocket
+ * `sofa.run.events` stream will carry the final `DELETED` transition.
+ */
+function applyDeleteAck(runId: string, ack: DeleteRunResponse | undefined) {
+  if (!ack || typeof ack !== 'object') {
+    // Defensive: an older server answers 204/void, so fall back to a plain list refresh.
+    void loadRuns()
+    return
+  }
+  if (ack.deleted === true) {
+    runs.value = runs.value.filter((r) => r.run_id !== runId)
+    return
+  }
+  const nextStatus: RunStatus = ack.status ?? 'DELETING'
+  runs.value = runs.value.map((r) => (r.run_id === runId ? { ...r, status: nextStatus } : r))
+  if (ack.error_code || ack.error_message) {
+    errorMessage.value = ack.error_message || ack.error_code || ''
+  } else if (ack.warning) {
+    // Degraded but successful acknowledgement: cleanup is running, only the retry reminder failed.
+    errorMessage.value = `Warning: ${ack.warning}`
+  }
+}
+
+async function deleteRunRow(runId: string) {
+  setDeleting(runId, true)
+  try {
+    const ack = await deleteRun(runId)
+    applyDeleteAck(runId, ack)
+  } catch (err) {
+    errorMessage.value = err instanceof Error ? err.message : 'Delete failed'
+  } finally {
+    setDeleting(runId, false)
   }
 }
 
@@ -161,7 +226,14 @@ function compactTime(value: string | undefined): string {
               </td>
               <td class="namespace-cell"><span class="badge">{{ r.namespace }}</span></td>
               <td class="status-cell">
-                <span class="badge" :class="`status-${r.status}`">{{ r.status }}</span>
+                <span
+                  v-if="isDeleting(r.run_id) && r.status !== 'DELETING'"
+                  class="badge status-DELETING"
+                  data-testid="run-status-deleting"
+                >
+                  Deleting…
+                </span>
+                <span v-else class="badge" :class="`status-${r.status}`">{{ r.status }}</span>
               </td>
               <td class="mono muted updated-cell">{{ compactTime(r.updated_at) }}</td>
               <td class="actions-cell">
@@ -169,15 +241,38 @@ function compactTime(value: string | undefined): string {
                   <button type="button" class="primary" @click="inspect(r.run_id)">
                     Inspect
                   </button>
-                  <button type="button" class="warn" @click="quickAction(r.run_id, 'planned')">
+                  <button
+                    type="button"
+                    class="warn"
+                    :disabled="isRunLocked(r)"
+                    @click="quickAction(r.run_id, 'planned')"
+                  >
                     Pause
                   </button>
-                  <button type="button" class="danger" @click="quickAction(r.run_id, 'immediate')">
+                  <button
+                    type="button"
+                    class="danger"
+                    :disabled="isRunLocked(r)"
+                    @click="quickAction(r.run_id, 'immediate')"
+                  >
                     Immediate
                   </button>
-                  <button type="button" @click="quickAction(r.run_id, 'resume')">Resume</button>
-                  <button type="button" class="danger" @click="quickAction(r.run_id, 'delete')">
-                    Delete
+                  <button
+                    type="button"
+                    :disabled="isRunLocked(r)"
+                    @click="quickAction(r.run_id, 'resume')"
+                  >
+                    Resume
+                  </button>
+                  <button
+                    type="button"
+                    class="danger"
+                    data-testid="run-delete"
+                    :disabled="isRunLocked(r)"
+                    :aria-busy="isDeleting(r.run_id)"
+                    @click="quickAction(r.run_id, 'delete')"
+                  >
+                    {{ isRunLocked(r) ? 'Deleting…' : 'Delete' }}
                   </button>
                 </div>
               </td>
@@ -196,15 +291,36 @@ function compactTime(value: string | undefined): string {
                     class="row-menu-list"
                     data-testid="run-row-menu"
                   >
-                    <button type="button" class="warn" @click="quickAction(r.run_id, 'planned')">
+                    <button
+                      type="button"
+                      class="warn"
+                      :disabled="isRunLocked(r)"
+                      @click="quickAction(r.run_id, 'planned')"
+                    >
                       Pause (Planned)
                     </button>
-                    <button type="button" class="danger" @click="quickAction(r.run_id, 'immediate')">
+                    <button
+                      type="button"
+                      class="danger"
+                      :disabled="isRunLocked(r)"
+                      @click="quickAction(r.run_id, 'immediate')"
+                    >
                       Pause (Immediate)
                     </button>
-                    <button type="button" @click="quickAction(r.run_id, 'resume')">Resume</button>
-                    <button type="button" class="danger" @click="quickAction(r.run_id, 'delete')">
-                      Delete
+                    <button
+                      type="button"
+                      :disabled="isRunLocked(r)"
+                      @click="quickAction(r.run_id, 'resume')"
+                    >
+                      Resume
+                    </button>
+                    <button
+                      type="button"
+                      class="danger"
+                      :disabled="isRunLocked(r)"
+                      @click="quickAction(r.run_id, 'delete')"
+                    >
+                      {{ isRunLocked(r) ? 'Deleting…' : 'Delete' }}
                     </button>
                   </div>
                 </div>

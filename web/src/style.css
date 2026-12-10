@@ -253,6 +253,19 @@ pre,
   color: #d8b4fe;
 }
 
+/* Pending async cleanup: unmistakably "not done yet" without looking like a hard failure. */
+.badge.status-DELETING {
+  border-color: var(--warn);
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.badge.status-DELETED {
+  border-color: var(--danger);
+  color: #fca5a5;
+  opacity: 0.75;
+}
+
 .row {
   display: flex;
   align-items: center;

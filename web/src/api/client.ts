@@ -6,6 +6,7 @@ import type {
   DecisionCard,
   DecisionCardStatus,
   DecisionCategory,
+  DeleteRunResponse,
   DivergeRunRequest,
   DivergeRunResponse,
   EnvEntry,
@@ -140,10 +141,16 @@ export async function resumeRun(runId: string): Promise<void> {
   })
 }
 
-export async function deleteRun(runId: string): Promise<void> {
-  await apiJSON(`/api/v1/runs/${encodeURIComponent(runId)}`, {
-    method: 'DELETE'
-  })
+/**
+ * Async delete: marks the run `DELETING` and returns immediately while branch/blob cleanup keeps
+ * running in the background (same contract as `sofa delete --no-wait` and the MCP `no_wait` flag).
+ * The synchronous form blocks for the whole cleanup and is what made the UI look frozen.
+ */
+export async function deleteRun(runId: string): Promise<DeleteRunResponse> {
+  return apiJSON<DeleteRunResponse>(
+    `/api/v1/runs/${encodeURIComponent(runId)}?no_wait=true`,
+    { method: 'DELETE' }
+  )
 }
 
 /** Fetch the HCL that produced one node. Rejects with `ApiError(404)` when the node has no

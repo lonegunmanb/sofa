@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, apiRequest, divergeNode, getNodeHCL, listWorkers } from './client'
+import { ApiError, apiRequest, deleteRun, divergeNode, getNodeHCL, listWorkers } from './client'
 
 function jsonResponse(body: unknown, status: number): Response {
   return {
@@ -122,6 +122,38 @@ describe('getNodeHCL / divergeNode', () => {
     expect(fetchMock.mock.calls[0][0]).toBe(
       '/api/v1/runs/run%2F1/nodes/dynamic_worker.s%5B%2201%22%5D/diverge'
     )
+  })
+})
+
+describe('deleteRun', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('DELETEs with no_wait=true and returns the acknowledgement payload', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        jsonResponse({ deleted: false, status: 'DELETING' }, 200)
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    const resp = await deleteRun('run/with space')
+
+    expect(fetchMock.mock.calls[0][0]).toBe('/api/v1/runs/run%2Fwith%20space?no_wait=true')
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('DELETE')
+    expect(resp).toEqual({ deleted: false, status: 'DELETING' })
+  })
+
+  it('returns deleted=true when the server finished cleanup synchronously', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => jsonResponse({ deleted: true, status: 'DELETED' }, 200))
+    )
+
+    const resp = await deleteRun('run-1')
+
+    expect(resp.deleted).toBe(true)
+    expect(resp.status).toBe('DELETED')
   })
 })
 

@@ -43,6 +43,8 @@ const EMPTY_LOGS: LogEvent[] = []
 const run = shallowRef<RunDetailResponse | null>(null)
 const loading = ref(false)
 const errorMessage = ref('')
+/** Async delete acknowledgement in flight: the Delete buttons are disabled and show `Deleting…`. */
+const deleting = ref(false)
 const revealSensitive = ref(false)
 const wsStatus = ref<'connecting' | 'open' | 'closed' | 'error'>('closed')
 
@@ -717,11 +719,34 @@ async function handleResume() {
 async function handleDelete() {
   errorMessage.value = ''
   mobileMenuOpen.value = false
+  if (deleting.value) return
+  deleting.value = true
   try {
-    await deleteRun(props.runId)
-    emit('deleted')
+    const ack = await deleteRun(props.runId)
+    if (!ack || typeof ack !== 'object') {
+      // Pre-`no_wait` server answered with an empty body: cleanup already finished.
+      emit('deleted')
+      return
+    }
+    if (ack.error_code || ack.error_message) {
+      errorMessage.value = ack.error_message || ack.error_code || ''
+      return
+    }
+    if (ack.warning) {
+      errorMessage.value = `Warning: ${ack.warning}`
+    }
+    if (ack.deleted === true) {
+      emit('deleted')
+      return
+    }
+    // Async delete: flip the badge now, the WS stream carries the final DELETED transition.
+    if (run.value) {
+      run.value = { ...run.value, status: ack.status ?? 'DELETING' }
+    }
   } catch (err) {
     errorMessage.value = err instanceof Error ? err.message : 'Delete failed'
+  } finally {
+    deleting.value = false
   }
 }
 
@@ -799,7 +824,16 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
           Pause (Immediate)
         </button>
         <button type="button" class="primary" @click="handleResume">Resume</button>
-        <button type="button" class="danger" @click="handleDelete">Delete</button>
+        <button
+          type="button"
+          class="danger"
+          data-testid="run-delete"
+          :disabled="deleting"
+          :aria-busy="deleting"
+          @click="handleDelete"
+        >
+          {{ deleting ? 'Deleting…' : 'Delete' }}
+        </button>
       </div>
 
       <div v-else class="row workspace-controls">
@@ -832,7 +866,16 @@ const sheetLogs = computed(() => logsFor(sheetNodeAddr.value))
               Pause (Immediate)
             </button>
             <button type="button" class="primary" @click="handleResume">Resume</button>
-            <button type="button" class="danger" @click="handleDelete">Delete</button>
+            <button
+              type="button"
+              class="danger"
+              data-testid="run-delete-mobile"
+              :disabled="deleting"
+              :aria-busy="deleting"
+              @click="handleDelete"
+            >
+              {{ deleting ? 'Deleting…' : 'Delete' }}
+            </button>
           </div>
         </div>
       </div>

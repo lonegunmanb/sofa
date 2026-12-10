@@ -6,6 +6,8 @@ export type RunStatus =
   | 'PAUSED'
   | 'SUCCEEDED'
   | 'FAILED'
+  /** Async (`?no_wait=true`) delete acknowledged; branch/blob cleanup is still running. */
+  | 'DELETING'
   | 'DELETED'
 
 export type NodeStatus =
@@ -110,6 +112,18 @@ export interface RunSummary {
   error_message?: string
   created_at: string
   updated_at: string
+}
+
+/** `DELETE /api/v1/runs/{run_id}` acknowledgement (mirrors `run.DeleteRunResp`). */
+export interface DeleteRunResponse {
+  /** `true` when cleanup already finished synchronously; `false` means the run is `DELETING`. */
+  deleted: boolean
+  status: RunStatus
+  deleted_branches?: Array<{ repo_url?: string; branch?: string }>
+  error_code?: string
+  error_message?: string
+  /** Degraded acknowledgement: the delete runs, but one supporting mechanism failed to arm. */
+  warning?: string
 }
 
 export interface PublishedArtifact {
