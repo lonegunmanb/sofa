@@ -77,6 +77,11 @@ type Backend interface {
 	UpsertVars(ctx context.Context, req *config.UpsertVarsReq) (*config.UpsertVarsResp, error)
 	DeleteVar(ctx context.Context, req *config.DeleteVarReq) (*config.DeleteVarResp, error)
 	ResolveVarsForPlan(ctx context.Context, req *config.ResolveVarsForPlanReq) (*config.ResolveVarsForPlanResp, error)
+	// SidecarAsk/SidecarGet/SidecarReset are the read-only sidecar boundary: they target the worker
+	// daemon that leases the node, so workerAppID always comes from the NodeActor lease.
+	SidecarAsk(ctx context.Context, workerAppID string, req daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error)
+	SidecarGet(ctx context.Context, workerAppID string, req daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error)
+	SidecarReset(ctx context.Context, workerAppID string, req daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error)
 }
 
 type daprBackend struct {
@@ -238,6 +243,30 @@ func (b *daprBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr s
 		return resp, translateNodeError(err)
 	}
 	return resp, nil
+}
+
+func (b *daprBackend) SidecarAsk(ctx context.Context, workerAppID string, req daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error) {
+	c, err := b.client()
+	if err != nil {
+		return daemon.SidecarAskResponse{}, err
+	}
+	return daemon.InvokeSidecarAsk(ctx, c, workerAppID, req)
+}
+
+func (b *daprBackend) SidecarGet(ctx context.Context, workerAppID string, req daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error) {
+	c, err := b.client()
+	if err != nil {
+		return daemon.SidecarGetResponse{}, err
+	}
+	return daemon.InvokeSidecarGet(ctx, c, workerAppID, req)
+}
+
+func (b *daprBackend) SidecarReset(ctx context.Context, workerAppID string, req daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error) {
+	c, err := b.client()
+	if err != nil {
+		return daemon.SidecarResetResponse{}, err
+	}
+	return daemon.InvokeSidecarReset(ctx, c, workerAppID, req)
 }
 
 func (b *daprBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string, req *node.SubmitDecisionReq) (*node.SubmitDecisionResp, error) {

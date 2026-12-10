@@ -464,6 +464,11 @@ type NodeExecutionRequest struct {
 	// PauseRequested is the pull-based cooperative-pause signal handed to the Work session. It is nil
 	// when the controller has no pause channel, and it is never serialized because functions cannot be.
 	PauseRequested func() bool `json:"-"`
+
+	// LiveSessions, when non-nil, receives the live Work and QC harness session records of this
+	// execution so a read-only sidecar ask can natively fork them. duo_review expert sessions are
+	// never registered.
+	LiveSessions *LiveSessionRegistry
 }
 
 // WorkerRunnerDeps injects external boundaries into WorkerRunner.

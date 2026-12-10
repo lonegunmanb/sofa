@@ -279,6 +279,12 @@ func (s *Server) buildPublicRouter() *chi.Mux {
 			authed.Post("/runs/{run_id}/nodes/{node_id}/diary-messages", s.handlePostBoardMessage)
 			authed.Post("/runs/{run_id}/nodes/{node_id}/interject", s.handlePostBoardMessage)
 
+			// Read-only sidecar conversation: the worker daemon that leases the node is the single
+			// source of truth for fork capability and in-memory turn history.
+			authed.Post("/runs/{run_id}/nodes/{node_id}/sidecar-ask", s.handleSidecarAsk)
+			authed.Get("/runs/{run_id}/nodes/{node_id}/sidecar-ask", s.handleSidecarGet)
+			authed.Delete("/runs/{run_id}/nodes/{node_id}/sidecar-ask", s.handleSidecarReset)
+
 			authed.Post("/runs/{run_id}/artifacts/{artifact_id}/preview-ticket", s.handleMintPreviewTicket)
 
 			authed.Get("/workers", s.handleListWorkers)

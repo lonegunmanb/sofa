@@ -477,6 +477,31 @@ func (b *DemoBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*
 	return cloneJSON(ns)
 }
 
+// SidecarGet reports the demo backend's lack of a forkable harness session. uidemo simulates node
+// state, so it can never own a live harness worker session to fork from.
+func (b *DemoBackend) SidecarGet(_ context.Context, _ string, _ daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error) {
+	return daemon.SidecarGetResponse{
+		Running:   false,
+		Supported: false,
+		Roles:     []daemon.SidecarSessionStatus{},
+		Turns:     []daemon.SidecarTurnRecord{},
+	}, nil
+}
+
+// SidecarAsk rejects the request with the frozen UNSUPPORTED_CAPABILITY business code so the UI
+// renders the same "harness cannot fork" state it shows for a real capability rejection.
+func (b *DemoBackend) SidecarAsk(_ context.Context, _ string, _ daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error) {
+	return daemon.SidecarAskResponse{}, &daemon.SidecarRPCError{
+		Code:    daemon.SidecarErrorUnsupported,
+		Message: "sidecar ask is not available in uidemo",
+	}
+}
+
+// SidecarReset is the idempotent no-op of a node without a live sidecar session.
+func (b *DemoBackend) SidecarReset(_ context.Context, _ string, _ daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error) {
+	return daemon.SidecarResetResponse{Closed: false}, nil
+}
+
 func (b *DemoBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {
 	if req == nil || strings.TrimSpace(req.Message) == "" {
 		return nil, fmt.Errorf("%w: message is required", node.ErrInvalidInput)
