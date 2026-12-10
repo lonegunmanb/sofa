@@ -276,8 +276,8 @@ func TestRunnerVerifyBuildsDeterministicContainerCommand(t *testing.T) {
 		"-workers " + tlcrunner.DefaultWorkers,
 		"-lncheck final",
 		"-metadir " + tlcrunner.MetaDirMountPath,
-		"-config " + filepath.Join(genDir, "Model.cfg"),
-		"-deadlock " + filepath.Join(genDir, "Model.tla"),
+		"-config " + tlcrunner.WorkDirMountPath + "/Model.cfg",
+		"-deadlock " + tlcrunner.WorkDirMountPath + "/Model.tla",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("container command is missing %q:\n%s", want, joined)
@@ -289,7 +289,7 @@ func TestRunnerVerifyBuildsDeterministicContainerCommand(t *testing.T) {
 	// model and jar stay read-only; only the metadata scratch is writable.
 	readOnlyWelded := map[string]bool{
 		filepath.Join(root, "tools", "tla", "tla2tools.jar") + ":" + tlcrunner.JarMountPath + ":ro": true,
-		genDir + ":" + genDir + ":ro": true,
+		genDir + ":" + tlcrunner.WorkDirMountPath + ":ro":                                          true,
 	}
 	writableMeta := false
 	for i := 0; i < len(rec.args)-1; i++ {

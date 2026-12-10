@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -41,6 +42,11 @@ const (
 	// DefaultWorkers selects the TLC worker count handed to tlc2.TLC via
 	// -workers. Without it TLC silently explores the graph single-threaded.
 	DefaultWorkers = "auto"
+	// WorkDirMountPath is the fixed POSIX in-container directory where the
+	// model's .tla and .cfg directory is mounted read-only. Using a fixed POSIX
+	// path instead of echoing the host path avoids invalid Windows drive-letter
+	// volume specs (e.g. C:\...:C:\...:ro).
+	WorkDirMountPath = "/work"
 	// MetaDirMountPath is the writable in-container scratch directory handed to
 	// TLC via -metadir. TLC derives its metadata directory from the spec's
 	// parent path (default <spec-dir>/states) and creates it eagerly, so the
@@ -209,12 +215,14 @@ func (r *Runner) Verify(ctx context.Context, model ModelArtifact) (Result, error
 		return res, fmt.Errorf("tlcrunner: create TLC metadata scratch dir: %w", err)
 	}
 	defer os.RemoveAll(metaDir)
+	ctrCfgPath := path.Join(WorkDirMountPath, filepath.Base(cfgPath))
+	ctrTlaPath := path.Join(WorkDirMountPath, filepath.Base(tlaPath))
 	args := []string{
 		"run", "--rm",
 		"-v", jar + ":" + JarMountPath + ":ro",
-		"-v", workDir + ":" + workDir + ":ro",
+		"-v", workDir + ":" + WorkDirMountPath + ":ro",
 		"-v", metaDir + ":" + MetaDirMountPath,
-		"-w", workDir,
+		"-w", WorkDirMountPath,
 		image,
 		"java", "-Xmx" + maxHeap, "-XX:+UseParallelGC", "-cp", JarMountPath, "tlc2.TLC",
 		"-workers", workers,
@@ -223,9 +231,9 @@ func (r *Runner) Verify(ctx context.Context, model ModelArtifact) (Result, error
 		// while the BFS frontier is still expanding, with no completeness loss.
 		"-lncheck", "final",
 		"-metadir", MetaDirMountPath,
-		"-config", cfgPath,
+		"-config", ctrCfgPath,
 		"-deadlock",
-		tlaPath,
+		ctrTlaPath,
 	}
 	stdout, stderr, code, runErr := cmd.Run(ctx, workDir, runtime.Path, args...)
 	res.ExitCode = code

@@ -495,7 +495,10 @@ func generatedFileDrift(dir string, files map[string][]byte, strict bool) ([]str
 		if err != nil {
 			return nil, err
 		}
-		if !bytes.Equal(got, files[name]) {
+		if !bytes.Equal(
+			bytes.ReplaceAll(got, []byte("\r\n"), []byte("\n")),
+			bytes.ReplaceAll(files[name], []byte("\r\n"), []byte("\n")),
+		) {
 			problems = append(problems, filepath.ToSlash(filepath.Join(dir, name)))
 		}
 	}
