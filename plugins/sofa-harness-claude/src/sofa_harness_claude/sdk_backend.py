@@ -328,6 +328,7 @@ class ClaudeAgentSession:
         self._scrubber = scrubber or default_scrubber
         self._client: Any | None = None
         self._callbacks: TurnCallbacks | None = None
+        self._registered_tool_calls: dict[str, list[str]] = {}
         self._turn_lock = asyncio.Lock()
         self._closed = False
         self._bridge = runtime.bridge
@@ -337,15 +338,18 @@ class ClaudeAgentSession:
         tool_name = str(input_data.get("tool_name") or "")
         if self._should_skip_hook(tool_name):
             return {}
-        callbacks = self._callbacks
-        if callbacks is None:
-            return {}
 
         if self._params.is_read_only and self._blocks_read_only(tool_name):
             return _deny_hook(tool_name, "read-only QC session blocks write and sub-agent tools")
 
+        callbacks = self._callbacks
+        if callbacks is None:
+            return {}
+
         arguments = json.dumps(input_data.get("tool_input") or {}).encode("utf-8")
         decision = await callbacks.pre_tool_use(tool_use_id or "", restore_host_tool_name(tool_name), arguments)
+        if decision.allow:
+            self._remember_registered_tool_call(tool_name, tool_use_id or "")
         specific: dict[str, Any] = {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny" if not decision.allow else "allow",
@@ -365,6 +369,7 @@ class ClaudeAgentSession:
         tool_name = str(input_data.get("tool_name") or "")
         if self._should_skip_hook(tool_name):
             return {}
+        self._forget_registered_tool_call(tool_name, tool_use_id or "")
         await self._report_tool_use(tool_name, tool_use_id, succeeded=True, error_message="")
         return {}
 
@@ -372,9 +377,39 @@ class ClaudeAgentSession:
         tool_name = str(input_data.get("tool_name") or "")
         if self._should_skip_hook(tool_name):
             return {}
+        self._forget_registered_tool_call(tool_name, tool_use_id or "")
         error = str(input_data.get("error") or input_data.get("tool_response") or "tool failed")
         await self._report_tool_use(tool_name, tool_use_id, succeeded=False, error_message=error)
         return {}
+
+    def _remember_registered_tool_call(self, tool_name: str, tool_use_id: str) -> None:
+        self._registered_tool_calls.setdefault(tool_name, []).append(tool_use_id)
+
+    def _pop_registered_tool_call(self, tool_name: str) -> str | None:
+        tool_use_ids = self._registered_tool_calls.get(tool_name)
+        if not tool_use_ids:
+            return None
+        tool_use_id = tool_use_ids.pop()
+        if not tool_use_ids:
+            del self._registered_tool_calls[tool_name]
+        return tool_use_id
+
+    def _forget_registered_tool_call(self, tool_name: str, tool_use_id: str) -> None:
+        tool_use_ids = self._registered_tool_calls.get(tool_name)
+        if not tool_use_ids:
+            return
+        try:
+            tool_use_ids.remove(tool_use_id)
+        except ValueError:
+            return
+        if not tool_use_ids:
+            del self._registered_tool_calls[tool_name]
+
+    async def _release_registered_tool_call(self, tool_name: str, reason: str) -> None:
+        tool_use_id = self._pop_registered_tool_call(tool_name)
+        if tool_use_id is None:
+            return
+        await self._report_tool_use(tool_name, tool_use_id, succeeded=False, error_message=reason)
 
     async def _report_tool_use(
         self, tool_name: str, tool_use_id: str | None, *, succeeded: bool, error_message: str
@@ -390,6 +425,7 @@ class ClaudeAgentSession:
         """can_use_tool gate; the PreToolUse hook already asked the sofa host."""
         sdk = _load_sdk()
         if self._params.is_read_only and self._blocks_read_only(tool_name):
+            await self._release_registered_tool_call(tool_name, "read-only QC session blocks write tools")
             return sdk.PermissionResultDeny(message="read-only QC session blocks write tools", interrupt=False)
         return sdk.PermissionResultAllow(updated_input=input_data)
 
@@ -454,6 +490,7 @@ class ClaudeAgentSession:
                 return await self._consume(client, callbacks)
             finally:
                 self._callbacks = None
+                self._registered_tool_calls.clear()
                 if self._bridge is not None:
                     self._bridge.bind(None)
 
