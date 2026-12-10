@@ -397,6 +397,10 @@ type Options struct {
 	EventsTopic      string
 	OnFence          func(ctx context.Context, deadProcessID string)
 
+	// SidecarManager owns the per-node read-only sidecar sessions. Nil builds a default manager
+	// from PubSub/PubSubName so sidecar asks work without extra CLI wiring.
+	SidecarManager *SidecarManager
+
 	// ActionHostEngine isolates `action "tool"` host execution. It must stay a concrete
 	// *sandboxruntime.HostEngine so the tool handler can sanitize BaseEnv; SandboxEngine is
 	// never used for actions.
@@ -548,6 +552,12 @@ func New(opts Options) (*WorkerDaemon, error) {
 	if topic == "" {
 		topic = EventsTopic
 	}
+	if opts.SidecarManager == nil {
+		opts.SidecarManager = NewSidecarManager(SidecarManagerOptions{
+			PubSub:     opts.PubSub,
+			PubSubName: pubsubName,
+		})
+	}
 
 	if opts.NodeExecutor == nil && opts.NodeRunnerDepsProvider != nil {
 		opts.NodeExecutor = &RunnerNodeExecutor{
@@ -628,7 +638,7 @@ func (d *WorkerDaemon) ActiveTaskCount() int {
 }
 
 // RegisterHandlers mounts ping, start_node, abort_node, run_merge_candidate, abort_merge,
-// cleanup_run, and execute_action onto svc.
+// cleanup_run, execute_action, poll_trap and the three read-only sidecar routes onto svc.
 func (d *WorkerDaemon) RegisterHandlers(svc common.Service) error {
 	if svc == nil {
 		return errors.New("daemon: Dapr service is required")
@@ -642,6 +652,9 @@ func (d *WorkerDaemon) RegisterHandlers(svc common.Service) error {
 		"cleanup_run":         d.handleCleanupRunInvocation,
 		"execute_action":      d.handleExecuteActionInvocation,
 		"poll_trap":           d.handlePollTrapInvocation,
+		SidecarAskMethod:      d.handleSidecarAskInvocation,
+		SidecarGetMethod:      d.handleSidecarGetInvocation,
+		SidecarResetMethod:    d.handleSidecarResetInvocation,
 	}
 	for route, handler := range routes {
 		if err := svc.AddServiceInvocationHandler(route, handler); err != nil {
@@ -734,6 +747,10 @@ func (d *WorkerDaemon) Stop(_ context.Context) error {
 		<-done
 	}
 	d.wg.Wait()
+	// No sidecar may survive the daemon that owns it.
+	if d.opts.SidecarManager != nil {
+		d.opts.SidecarManager.CleanupAll()
+	}
 	return nil
 }
 
@@ -852,6 +869,10 @@ func (d *WorkerDaemon) selfFenceAndRotate(ctx context.Context, deadPID string) {
 
 	for _, fn := range cancels {
 		fn()
+	}
+	// Self-fencing abandons this process generation, so every sidecar session it owns must go too.
+	if d.opts.SidecarManager != nil {
+		d.opts.SidecarManager.CleanupAll()
 	}
 	if d.opts.OnFence != nil {
 		fenceCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -1008,6 +1029,20 @@ func (d *WorkerDaemon) runNodeTask(
 	logKey := NodeLogBlobKey(req.RunID, req.NodeAddr, req.Epoch)
 	// Known secrets must never reach the stream, the JSONL archive, or the outcome report.
 	redactor := buildRequestRedactor(req.SecretKeys, req.ResolvedEnv, req.Auth, req.ModelProviders, req.SecretValues)
+	// The live session registry exposes the forkable Work/QC sessions of this node execution to
+	// read-only sidecar asks, and the sidecar slot is torn down with the task on every exit path.
+	liveSessions := runner.NewLiveSessionRegistry()
+	if d.opts.SidecarManager != nil {
+		d.opts.SidecarManager.RegisterNode(SidecarNodeRegistration{
+			RunID:    req.RunID,
+			NodeAddr: req.NodeAddr,
+			Epoch:    int64(req.Epoch),
+			Context:  ctx,
+			Sessions: liveSessions,
+			Redactor: redactor,
+		})
+		defer d.opts.SidecarManager.CleanupNode(req.RunID, req.NodeAddr, int64(req.Epoch))
+	}
 	// Zero-credential mode resolves the store per task from the presigned URLs and the
 	// node-minted URL minter; the global store (when configured) wins unchanged.
 	taskStore, taskStoreErr := d.taskBlobStore(ctx, req.RunID, req.NodeAddr, req.Epoch, req.PresignedGetURLs)
@@ -1085,6 +1120,7 @@ func (d *WorkerDaemon) runNodeTask(
 			TempRoot:             strings.TrimSpace(d.opts.TempDir),
 			HostOS:               runtime.GOOS,
 			TargetPlatform:       req.TargetPlatform,
+			LiveSessions:         liveSessions,
 			PluginResolveOpts: harnessinstaller.ResolveOptions{
 				PluginDir:          strings.TrimSpace(d.opts.PluginDir),
 				LockFile:           lockFile,
@@ -1179,8 +1215,133 @@ func (d *WorkerDaemon) handleAbortNodeInvocation(_ context.Context, in *common.I
 
 	if exists {
 		t.cancel()
+		// A sidecar must never outlive the node execution that owns it, so abort tears it down
+		// synchronously instead of waiting for the node goroutine's deferred cleanup.
+		if d.opts.SidecarManager != nil {
+			d.opts.SidecarManager.CleanupNode(req.RunID, req.NodeAddr, int64(req.Epoch))
+		}
 	}
 	return marshalInvocationContent(AbortNodeResponse{Aborted: exists})
+}
+
+// handleSidecarAskInvocation accepts one operator question for a running node. Business rejections
+// travel inside the response envelope so Dapr never wraps them into an opaque internal error.
+func (d *WorkerDaemon) handleSidecarAskInvocation(ctx context.Context, in *common.InvocationEvent) (*common.Content, error) {
+	if in == nil || len(in.Data) == 0 {
+		return nil, errors.New("daemon: sidecar_ask payload is required")
+	}
+	var req SidecarAskRequest
+	if err := json.Unmarshal(in.Data, &req); err != nil {
+		return nil, fmt.Errorf("daemon: decode sidecar_ask request: %w", err)
+	}
+	if err := validateSidecarIdentity(req.RunID, req.NodeAddr); err != nil {
+		return marshalInvocationContent(sidecarAskEnvelope(err))
+	}
+	if strings.TrimSpace(req.Question) == "" && strings.TrimSpace(req.LLMQuestion) == "" {
+		return marshalInvocationContent(sidecarAskEnvelope(newSidecarError(
+			SidecarErrorInvalidArgument, ErrSidecarInvalidArgument, "question is required")))
+	}
+
+	resp, err := d.opts.SidecarManager.Ask(ctx, SidecarAskRequest{
+		RunID:       strings.TrimSpace(req.RunID),
+		NodeAddr:    strings.TrimSpace(req.NodeAddr),
+		Epoch:       req.Epoch,
+		Question:    req.Question,
+		LLMQuestion: req.LLMQuestion,
+		SessionRole: req.SessionRole,
+		Reset:       req.Reset,
+	})
+	if err != nil {
+		return marshalInvocationContent(sidecarAskEnvelope(err))
+	}
+	return marshalInvocationContent(resp)
+}
+
+// handleSidecarGetInvocation projects the sidecar state of one node execution.
+func (d *WorkerDaemon) handleSidecarGetInvocation(ctx context.Context, in *common.InvocationEvent) (*common.Content, error) {
+	if in == nil || len(in.Data) == 0 {
+		return nil, errors.New("daemon: sidecar_get payload is required")
+	}
+	var req SidecarGetRequest
+	if err := json.Unmarshal(in.Data, &req); err != nil {
+		return nil, fmt.Errorf("daemon: decode sidecar_get request: %w", err)
+	}
+	if err := validateSidecarIdentity(req.RunID, req.NodeAddr); err != nil {
+		return marshalInvocationContent(sidecarGetEnvelope(err))
+	}
+	resp, err := d.opts.SidecarManager.Get(ctx, SidecarGetRequest{
+		RunID:    strings.TrimSpace(req.RunID),
+		NodeAddr: strings.TrimSpace(req.NodeAddr),
+		Epoch:    req.Epoch,
+	})
+	if err != nil {
+		return marshalInvocationContent(sidecarGetEnvelope(err))
+	}
+	return marshalInvocationContent(resp)
+}
+
+// handleSidecarResetInvocation tears the node's live sidecar session down.
+func (d *WorkerDaemon) handleSidecarResetInvocation(ctx context.Context, in *common.InvocationEvent) (*common.Content, error) {
+	if in == nil || len(in.Data) == 0 {
+		return nil, errors.New("daemon: sidecar_reset payload is required")
+	}
+	var req SidecarResetRequest
+	if err := json.Unmarshal(in.Data, &req); err != nil {
+		return nil, fmt.Errorf("daemon: decode sidecar_reset request: %w", err)
+	}
+	if err := validateSidecarIdentity(req.RunID, req.NodeAddr); err != nil {
+		return marshalInvocationContent(sidecarResetEnvelope(err))
+	}
+	resp, err := d.opts.SidecarManager.Reset(ctx, SidecarResetRequest{
+		RunID:    strings.TrimSpace(req.RunID),
+		NodeAddr: strings.TrimSpace(req.NodeAddr),
+		Epoch:    req.Epoch,
+	})
+	if err != nil {
+		return marshalInvocationContent(sidecarResetEnvelope(err))
+	}
+	return marshalInvocationContent(resp)
+}
+
+// validateSidecarIdentity rejects a request that cannot name a node execution.
+func validateSidecarIdentity(runID, nodeAddr string) error {
+	if strings.TrimSpace(runID) == "" || strings.TrimSpace(nodeAddr) == "" {
+		return newSidecarError(SidecarErrorInvalidArgument, ErrSidecarInvalidArgument,
+			"run_id and node_addr are required")
+	}
+	return nil
+}
+
+// sidecarAskEnvelope renders a business rejection through the ask response envelope.
+func sidecarAskEnvelope(err error) SidecarAskResponse {
+	code, message := sidecarEnvelope(err)
+	return SidecarAskResponse{ErrorCode: code, Error: message}
+}
+
+// sidecarGetEnvelope renders a business rejection through the get response envelope. Roles stays a
+// non-nil empty slice so the client never has to nil-check it.
+func sidecarGetEnvelope(err error) SidecarGetResponse {
+	code, message := sidecarEnvelope(err)
+	return SidecarGetResponse{Roles: []SidecarSessionStatus{}, ErrorCode: code, Error: message}
+}
+
+// sidecarResetEnvelope renders a business rejection through the reset response envelope.
+func sidecarResetEnvelope(err error) SidecarResetResponse {
+	code, message := sidecarEnvelope(err)
+	return SidecarResetResponse{ErrorCode: code, Error: message}
+}
+
+// sidecarEnvelope maps an error onto its (code, message) envelope pair. An unclassified error still
+// gets a code so the control plane never has to interpret a bare 500.
+func sidecarEnvelope(err error) (string, string) {
+	if err == nil {
+		return "", ""
+	}
+	code, ok := SidecarErrorCode(err)
+	if !ok {
+		code = SidecarErrorInternal
+	}
+	return code, err.Error()
 }
 
 func (d *WorkerDaemon) handleAbortMergeInvocation(_ context.Context, in *common.InvocationEvent) (*common.Content, error) {
