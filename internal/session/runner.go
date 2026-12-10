@@ -316,6 +316,12 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		}
 		return fresh, recovered, recoverErr
 	}
+	reopenSession := newSessionReopener(retryExec, cfg.Opener, sessionCfg, cfg.DiarySummary, cfg.OnSessionOpened, func(fresh runtime.Session) {
+		sessionMu.Lock()
+		activeSession = fresh
+		activeSessionID = fresh.ID()
+		sessionMu.Unlock()
+	})
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
@@ -334,6 +340,8 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             sess,
 		RecoverSession:      recoverSession,
+		ReopenSession:       reopenSession,
+		CloseSession:        closeCurrent,
 		Gates:               gates,
 		RetryExec:           retryExec,
 		InitialPrompt:       cfg.Prompt,
@@ -494,6 +502,12 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 		}
 		return fresh, recovered, recoverErr
 	}
+	reopenSession := newSessionReopener(retryExec, cfg.Opener, sessionCfg, "", cfg.OnSessionOpened, func(fresh runtime.Session) {
+		sessionMu.Lock()
+		activeSession = fresh
+		activeSessionID = fresh.ID()
+		sessionMu.Unlock()
+	})
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
@@ -507,6 +521,8 @@ func RunQCPhase(ctx context.Context, cfg QCSessionConfig) (QCResult, error) {
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             sess,
 		RecoverSession:      recoverSession,
+		ReopenSession:       reopenSession,
+		CloseSession:        closeCurrent,
 		Gates:               gates,
 		RetryExec:           retryExec,
 		InitialPrompt:       cfg.Prompt,
@@ -665,7 +681,20 @@ func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (Arbit
 	eventMu.Lock()
 	eventSink = emit
 	eventMu.Unlock()
-	defer closeSessionBounded(sess, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
+	closeCurrent := func(current runtime.Session) {
+		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, cfg.SessionRole, cfg.Round, cfg.Model)
+	}
+	defer func() {
+		sessionMu.RLock()
+		current := activeSession
+		sessionMu.RUnlock()
+		closeCurrent(current)
+	}()
+	reopenSession := newSessionReopener(retryExec, cfg.Opener, sessionCfg, "", nil, func(fresh runtime.Session) {
+		sessionMu.Lock()
+		activeSession = fresh
+		sessionMu.Unlock()
+	})
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
@@ -678,6 +707,8 @@ func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (Arbit
 
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             sess,
+		ReopenSession:       reopenSession,
+		CloseSession:        closeCurrent,
 		Gates:               gates,
 		RetryExec:           retryExec,
 		InitialPrompt:       cfg.Prompt,
@@ -690,8 +721,11 @@ func RunArbitratorPhase(ctx context.Context, cfg ArbitratorSessionConfig) (Arbit
 		ProtocolReminder:    arbitratorProtocolReminderPrompt(role),
 		NativeTerminalTool:  ArbitratorOpinionToolName,
 	})
+	sessionMu.RLock()
+	activeSessionID := activeSession.ID()
+	sessionMu.RUnlock()
 	result := ArbitratorResult{
-		SessionID:      sess.ID(),
+		SessionID:      activeSessionID,
 		Outcome:        outcome,
 		QuotaRemaining: quota.Snapshot(),
 	}
@@ -752,8 +786,32 @@ func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (Neg
 	if role == "" {
 		role = "worker-negotiation"
 	}
-	emit := stampSessionEvent(cfg.OnEvent, role, cfg.NegotiationRound, sess.ID(), cfg.Model)
-	defer closeSessionBounded(sess, cfg.SessionCloseTimeout, emit, role, cfg.NegotiationRound, cfg.Model)
+	var (
+		activeMu      sync.Mutex
+		activeSession = sess
+	)
+	emit := func(ev runtime.Event) {
+		activeMu.Lock()
+		sessionID := activeSession.ID()
+		activeMu.Unlock()
+		if stamped := stampSessionEvent(cfg.OnEvent, role, cfg.NegotiationRound, sessionID, cfg.Model); stamped != nil {
+			stamped(ev)
+		}
+	}
+	closeCurrent := func(current runtime.Session) {
+		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, role, cfg.NegotiationRound, cfg.Model)
+	}
+	defer func() {
+		activeMu.Lock()
+		current := activeSession
+		activeMu.Unlock()
+		closeCurrent(current)
+	}()
+	reopenSession := newSessionReopener(retryExec, cfg.Opener, sessionCfg, "", nil, func(fresh runtime.Session) {
+		activeMu.Lock()
+		activeSession = fresh
+		activeMu.Unlock()
+	})
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
@@ -765,6 +823,8 @@ func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (Neg
 	}
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             sess,
+		ReopenSession:       reopenSession,
+		CloseSession:        closeCurrent,
 		Gates:               gates,
 		RetryExec:           retryExec,
 		InitialPrompt:       cfg.Prompt,
@@ -776,7 +836,10 @@ func RunWorkNegotiationTurn(ctx context.Context, cfg WorkNegotiationConfig) (Neg
 		ProtocolReminder:    workNegotiationReminderPrompt(),
 		NativeTerminalTool:  ToolSofaQCRespondReview,
 	})
-	result := negotiationResultFromState(sess.ID(), outcome, state)
+	activeMu.Lock()
+	activeSessionID := activeSession.ID()
+	activeMu.Unlock()
+	result := negotiationResultFromState(activeSessionID, outcome, state)
 	if err != nil {
 		return result, err
 	}
@@ -820,8 +883,32 @@ func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (Negotia
 	if role == "" {
 		role = "qc-negotiation"
 	}
-	emit := stampSessionEvent(cfg.OnEvent, role, cfg.NegotiationRound, sess.ID(), cfg.Model)
-	defer closeSessionBounded(sess, cfg.SessionCloseTimeout, emit, role, cfg.NegotiationRound, cfg.Model)
+	var (
+		activeMu      sync.Mutex
+		activeSession = sess
+	)
+	emit := func(ev runtime.Event) {
+		activeMu.Lock()
+		sessionID := activeSession.ID()
+		activeMu.Unlock()
+		if stamped := stampSessionEvent(cfg.OnEvent, role, cfg.NegotiationRound, sessionID, cfg.Model); stamped != nil {
+			stamped(ev)
+		}
+	}
+	closeCurrent := func(current runtime.Session) {
+		closeSessionBounded(current, cfg.SessionCloseTimeout, emit, role, cfg.NegotiationRound, cfg.Model)
+	}
+	defer func() {
+		activeMu.Lock()
+		current := activeSession
+		activeMu.Unlock()
+		closeCurrent(current)
+	}()
+	reopenSession := newSessionReopener(retryExec, cfg.Opener, sessionCfg, "", nil, func(fresh runtime.Session) {
+		activeMu.Lock()
+		activeSession = fresh
+		activeMu.Unlock()
+	})
 
 	maxProto := cfg.MaxProtocolAttempts
 	if maxProto <= 0 {
@@ -833,6 +920,8 @@ func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (Negotia
 	}
 	outcome, err := driveTurnLoop(ctx, turnLoopParams{
 		Session:             sess,
+		ReopenSession:       reopenSession,
+		CloseSession:        closeCurrent,
 		Gates:               gates,
 		RetryExec:           retryExec,
 		InitialPrompt:       cfg.Prompt,
@@ -857,6 +946,8 @@ func RunQCNegotiationTurn(ctx context.Context, cfg QCNegotiationConfig) (Negotia
 type turnLoopParams struct {
 	Session             runtime.Session
 	RecoverSession      func(ctx context.Context, current runtime.Session, cause error, completedTurns int) (runtime.Session, bool, error)
+	ReopenSession       func(ctx context.Context, resumeSessionID string) (runtime.Session, error)
+	CloseSession        func(runtime.Session)
 	Gates               *GateController
 	RetryExec           *RetryExecutor
 	InitialPrompt       string
@@ -1074,7 +1165,38 @@ func runOneTurn(ctx context.Context, p turnLoopParams, prompt string) (runtime.T
 		StallTimeout:  p.StallTimeout,
 		CheckInterval: p.CheckInterval,
 		OnEvent:       p.OnEvent,
+		Reopen:        p.ReopenSession,
+		CloseSession:  p.CloseSession,
 	})
+}
+
+// newSessionReopener reopens a dead harness session through the phase Opener. The latest session ID
+// is passed as ResumeSessionID; a changed ID updates the caller's active pointer and reports
+// OnSessionOpened.
+func newSessionReopener(
+	retryExec *RetryExecutor,
+	opener runtime.Opener,
+	base runtime.SessionConfig,
+	diarySummary string,
+	onSessionOpened func(sessionID string, caps runtime.Capabilities),
+	setActive func(runtime.Session),
+) func(ctx context.Context, resumeSessionID string) (runtime.Session, error) {
+	return func(ctx context.Context, resumeSessionID string) (runtime.Session, error) {
+		cfg := base
+		cfg.SessionID = ""
+		cfg.ResumeSessionID = resumeSessionID
+		fresh, _, err := retryExec.OpenWithRetry(ctx, opener, cfg, diarySummary)
+		if err != nil {
+			return nil, err
+		}
+		if setActive != nil {
+			setActive(fresh)
+		}
+		if fresh.ID() != resumeSessionID {
+			notifySessionOpened(ctx, opener, onSessionOpened, fresh.ID())
+		}
+		return fresh, nil
+	}
 }
 
 func buildRetryExecutor(policy provider.RetryPolicy, sleep func(context.Context, time.Duration) error, jitter func(time.Duration) time.Duration) (*RetryExecutor, error) {
