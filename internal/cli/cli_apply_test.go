@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -251,7 +252,7 @@ worker "build" {
 	assert.Equal(t, map[string]string{"MY_SECRET_KEY": "super-secret-from-env"}, gotSecrets)
 }
 
-func TestApplyForegroundCancelSendsImmediatePauseAndReturns130(t *testing.T) {
+func TestApplyForegroundCancelSendsPauseAndReturns130(t *testing.T) {
 	t.Parallel()
 
 	workspace := t.TempDir()
@@ -274,7 +275,7 @@ worker "build" {
 
 	wsConnected := make(chan struct{})
 	var pauseCalled atomic.Bool
-	var pauseMode atomic.Value
+	var pauseObserved atomic.Value
 	var pauseHadValidCtx atomic.Bool
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -323,15 +324,14 @@ worker "build" {
 			}
 			<-r.Context().Done()
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/runs/run-fg-cancel/pause":
-			mode := r.URL.Query().Get("mode")
-			if mode == "" {
-				var body struct {
-					Mode string `json:"mode"`
-				}
-				_ = json.NewDecoder(r.Body).Decode(&body)
-				mode = body.Mode
+			body := map[string]any{}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+				require.NoError(t, err)
 			}
-			pauseMode.Store(mode)
+			pauseObserved.Store(struct {
+				RawQuery string
+				Body     map[string]any
+			}{RawQuery: r.URL.RawQuery, Body: body})
 			pauseCalled.Store(true)
 			pauseHadValidCtx.Store(r.Context().Err() == nil)
 			w.Header().Set("Content-Type", "application/json")
@@ -365,9 +365,16 @@ worker "build" {
 
 	assert.Equal(t, cli.ExitInterrupt, code)
 	assert.True(t, pauseCalled.Load(), "cancelling foreground apply must call POST /pause")
-	assert.Equal(t, "immediate", pauseMode.Load())
+	observed := pauseObserved.Load().(struct {
+		RawQuery string
+		Body     map[string]any
+	})
+	assert.Empty(t, observed.RawQuery)
+	assert.Empty(t, observed.Body)
+	assert.NotContains(t, observed.Body, "immediate")
 	assert.True(t, pauseHadValidCtx.Load())
 	assert.Contains(t, outBuf.String(), "streaming worker log line")
+	assert.Contains(t, outBuf.String(), "Interrupted: pause requested for run run-fg-cancel")
 }
 
 func TestSecretAndEnvSubcommandsNeverLeakPlaintext(t *testing.T) {
@@ -483,7 +490,7 @@ func TestOpsAndDecisionsRespondAutoPopulatesCardMetadata(t *testing.T) {
 		mu              sync.Mutex
 		gotRespondBody  map[string]any
 		gotInterject    node.EnqueueInterjectionReq
-		gotPauseMode    string
+		gotPauseBody    map[string]any
 		gotRevealQuery  string
 		gotLogEpoch     string
 		gotRerunCalled  bool
@@ -517,12 +524,10 @@ func TestOpsAndDecisionsRespondAutoPopulatesCardMetadata(t *testing.T) {
 			w.Header().Set("Content-Type", "application/x-ndjson")
 			_, _ = io.WriteString(w, `{"kind":"assistant_message","text":"hello log"}`+"\n")
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/runs/run-1/pause":
-			var body struct {
-				Mode string `json:"mode"`
-			}
+			body := map[string]any{}
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			mu.Lock()
-			gotPauseMode = body.Mode
+			gotPauseBody = body
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(run.PauseRunResp{Paused: true, RunID: "run-1", Status: run.RunStatusPaused})
 		case r.Method == http.MethodPost && r.URL.Path == "/api/v1/runs/run-1/resume":
@@ -607,8 +612,9 @@ func TestOpsAndDecisionsRespondAutoPopulatesCardMetadata(t *testing.T) {
 	assert.Equal(t, "2", gotLogEpoch)
 	assert.Contains(t, outBuf.String(), "hello log")
 
-	require.Equal(t, cli.ExitSuccess, cli.Run(t.Context(), []string{"pause", "--mode", "immediate", "run-1"}, strings.NewReader(""), &outBuf, &errBuf, opts), errBuf.String())
-	assert.Equal(t, "immediate", gotPauseMode)
+	require.Equal(t, cli.ExitSuccess, cli.Run(t.Context(), []string{"pause", "--immediate", "run-1"}, strings.NewReader(""), &outBuf, &errBuf, opts), errBuf.String())
+	assert.Equal(t, map[string]any{"immediate": true}, gotPauseBody)
+	assert.NotContains(t, gotPauseBody, "mode")
 
 	require.Equal(t, cli.ExitSuccess, cli.Run(t.Context(), []string{"resume", "run-1"}, strings.NewReader(""), &outBuf, &errBuf, opts), errBuf.String())
 	assert.True(t, gotResumeCalled)

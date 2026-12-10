@@ -44,6 +44,8 @@ afterEach(() => {
   apiMocks.connectWS.mockClear()
   apiMocks.getNodeHCL.mockReset()
   apiMocks.divergeNode.mockReset()
+  apiMocks.pauseRun.mockReset()
+  apiMocks.resumeRun.mockReset()
   routerMocks.navigateTo.mockReset()
 })
 
@@ -639,6 +641,90 @@ describe('RunDetailView run header and live run events (issue #17)', () => {
     // A frame without `node_addr`/`prior_status`/`epoch` is not a contract node_status frame, so an
     // absent `error` cannot be read as "cleared" without wiping a real failure summary.
     expect(wrapper.find('[data-node-addr="worker.a"]').text()).toContain('smoke test exploded')
+    wrapper.unmount()
+  })
+})
+
+
+describe('RunDetailView pause and resume', () => {
+  function actionButton(wrapper: ReturnType<typeof mount>, label: string) {
+    return wrapper.findAll('button').find((b) => b.text() === label) ?? null
+  }
+
+  async function mountStatus(status: RunDetailResponse['status']) {
+    apiMocks.getRun.mockResolvedValue(runDetail({ status }))
+    const wrapper = mount(RunDetailView, { props: { runId: 'run-1' } })
+    await flushPromises()
+    return wrapper
+  }
+
+  it('shows Pause and Pause Immediate for RUNNING', async () => {
+    const wrapper = await mountStatus('RUNNING')
+
+    expect(actionButton(wrapper, 'Pause')).not.toBeNull()
+    expect(actionButton(wrapper, 'Pause Immediate')).not.toBeNull()
+    expect(wrapper.text()).not.toContain(['Pause', '(Planned)'].join(' '))
+    expect(wrapper.text()).not.toContain(['Pause', '(Immediate)'].join(' '))
+    wrapper.unmount()
+  })
+
+  it('leaves only Pause Immediate for PAUSING', async () => {
+    const wrapper = await mountStatus('PAUSING')
+
+    expect(actionButton(wrapper, 'Pause')).toBeNull()
+    expect(actionButton(wrapper, 'Pause Immediate')).not.toBeNull()
+    wrapper.unmount()
+  })
+
+  it('hides both pause buttons for PAUSED and SUCCEEDED', async () => {
+    for (const status of ['PAUSED', 'SUCCEEDED'] as const) {
+      const wrapper = await mountStatus(status)
+      expect(actionButton(wrapper, 'Pause')).toBeNull()
+      expect(actionButton(wrapper, 'Pause Immediate')).toBeNull()
+      wrapper.unmount()
+    }
+  })
+
+  it('handlePauseImmediate calls pauseRun with immediate', async () => {
+    apiMocks.pauseRun.mockResolvedValue(undefined)
+    const wrapper = await mountStatus('RUNNING')
+
+    await actionButton(wrapper, 'Pause Immediate')!.trigger('click')
+    await flushPromises()
+
+    expect(apiMocks.pauseRun).toHaveBeenCalledWith('run-1', { immediate: true })
+    wrapper.unmount()
+  })
+
+  it('keeps the queued resume notice after loadRun re-executes', async () => {
+    apiMocks.resumeRun.mockResolvedValue({ queued: true })
+    const wrapper = await mountStatus('PAUSING')
+
+    await actionButton(wrapper, 'Resume')!.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.find('.notice-banner').text()).toBe(
+      'Resume queued: the run will resume automatically once it is paused'
+    )
+
+    // A run-level WebSocket frame schedules the debounced full snapshot reload.
+    const call = apiMocks.connectWS.mock.calls.at(-1) as unknown as [
+      string,
+      { onEvent: (ev: unknown) => void }
+    ]
+    call[1].onEvent({
+      topic: 'sofa.run.events',
+      timestamp: '2026-12-10T00:00:00Z',
+      payload: { kind: 'run_status', status: 'PAUSING' }
+    })
+    await new Promise((resolve) => setTimeout(resolve, 250))
+    await flushPromises()
+
+    expect(apiMocks.getRun.mock.calls.length).toBeGreaterThanOrEqual(3)
+    expect(wrapper.find('.notice-banner').text()).toBe(
+      'Resume queued: the run will resume automatically once it is paused'
+    )
+    expect(wrapper.find('.error-banner').exists()).toBe(false)
     wrapper.unmount()
   })
 })

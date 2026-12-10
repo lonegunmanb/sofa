@@ -1,5 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { ApiError, apiRequest, deleteRun, divergeNode, getNodeHCL, listWorkers } from './client'
+import {
+  ApiError,
+  apiRequest,
+  deleteRun,
+  divergeNode,
+  getNodeHCL,
+  listWorkers,
+  pauseRun,
+  resumeRun
+} from './client'
 
 function jsonResponse(body: unknown, status: number): Response {
   return {
@@ -190,5 +199,66 @@ describe('listWorkers', () => {
     expect(data.workers).toHaveLength(1)
     expect(data.workers[0].process_id).toBe('dead-1')
     expect(data.pending_claims).toEqual([])
+  })
+})
+
+
+describe('pauseRun / resumeRun', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('pauseRun without grace sends an empty body and no query', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse({}, 200)
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await pauseRun('run-1')
+
+    const url = String(fetchMock.mock.calls[0][0])
+    expect(url.endsWith('/pause')).toBe(true)
+    expect(url).not.toContain('?')
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('POST')
+    expect(fetchMock.mock.calls[0][1]?.body).toBe('{}')
+  })
+
+  it('pauseRun with grace sends grace_seconds', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse({}, 200)
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await pauseRun('run-1', { graceSeconds: 30 })
+
+    expect(fetchMock.mock.calls[0][1]?.body).toBe('{"grace_seconds":30}')
+  })
+
+  it('pauseRun immediate sends immediate', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse({}, 200)
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await pauseRun('run-1', { immediate: true })
+
+    expect(fetchMock.mock.calls[0][1]?.body).toBe('{"immediate":true}')
+  })
+
+  it('resumeRun maps queued', async () => {
+    const fetchMock = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) =>
+        jsonResponse({ queued: true }, 200)
+    )
+    vi.stubGlobal('fetch', fetchMock)
+
+    await expect(resumeRun('run-1')).resolves.toEqual({ queued: true })
+    expect(fetchMock.mock.calls[0][1]?.method).toBe('POST')
+
+    const emptyFetch = vi.fn(
+      async (_input: RequestInfo | URL, _init?: RequestInit) => jsonResponse({}, 200)
+    )
+    vi.stubGlobal('fetch', emptyFetch)
+    await expect(resumeRun('run-1')).resolves.toEqual({ queued: false })
   })
 })

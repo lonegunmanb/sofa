@@ -62,6 +62,7 @@ type memBackend struct {
 	startCalls   []run.StartRunReq
 	pauseCalls   []string
 	resumeCalls  []string
+	resumeQueued bool
 	deleteCalls  []string
 	// deleteNoWaitCalls records the async flag forwarded by the REST/MCP surface.
 	deleteNoWaitCalls []bool
@@ -230,13 +231,17 @@ func (b *memBackend) PauseRun(_ context.Context, runID string, req *run.PauseRun
 	if !ok {
 		return nil, run.ErrRunNotFound
 	}
-	mode := "planned"
-	if req != nil && req.Immediate {
-		mode = "immediate"
+	label := "none"
+	if req != nil {
+		if req.Immediate {
+			label = "immediate"
+		} else if req.GraceSeconds != nil {
+			label = strconv.Itoa(*req.GraceSeconds)
+		}
 	}
-	b.pauseCalls = append(b.pauseCalls, runID+":"+mode)
+	b.pauseCalls = append(b.pauseCalls, runID+":"+label)
 	st.ManualPaused = true
-	if mode == "immediate" {
+	if label == "immediate" {
 		st.Status = run.RunStatusPaused
 	} else {
 		st.Status = run.RunStatusPausing
@@ -262,7 +267,7 @@ func (b *memBackend) ResumeRun(_ context.Context, runID string) (*run.ResumeRunR
 		sum.Status = st.Status
 		b.runSummaries[runID] = sum
 	}
-	return &run.ResumeRunResp{Resumed: true, RunID: runID, Status: st.Status}, nil
+	return &run.ResumeRunResp{Resumed: true, RunID: runID, Status: st.Status, Queued: b.resumeQueued}, nil
 }
 
 func (b *memBackend) DeleteRun(_ context.Context, runID string, noWait bool) (*run.DeleteRunResp, error) {
@@ -1164,22 +1169,22 @@ func TestRuns_SensitiveOutputMaskingAndLifecycle(t *testing.T) {
 	revBundle := revealed.Outputs["bundle"].Value.(map[string]any)
 	assert.Equal(t, "tok-999", revBundle["api_token"])
 
-	// Pause via query (?mode=immediate) and JSON ({"mode":"planned"}), Resume, and Delete
-	pReq1, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs/run-sens/pause?mode=immediate", nil)
+	// Pause via query (?immediate=true) and JSON ({"reason":"maintenance"}), Resume, and Delete
+	pReq1, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs/run-sens/pause?immediate=true", nil)
 	pReq1.Header.Set("Authorization", "Bearer test-secret-token-123")
 	pResp1, err := http.DefaultClient.Do(pReq1)
 	require.NoError(t, err)
 	_ = pResp1.Body.Close()
 	assert.Equal(t, http.StatusOK, pResp1.StatusCode)
 
-	pReq2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs/run-sens/pause", strings.NewReader(`{"mode":"planned"}`))
+	pReq2, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs/run-sens/pause", strings.NewReader(`{"reason":"maintenance"}`))
 	pReq2.Header.Set("Authorization", "Bearer test-secret-token-123")
 	pReq2.Header.Set("Content-Type", "application/json")
 	pResp2, err := http.DefaultClient.Do(pReq2)
 	require.NoError(t, err)
 	_ = pResp2.Body.Close()
 	assert.Equal(t, http.StatusOK, pResp2.StatusCode)
-	assert.Equal(t, []string{"run-sens:immediate", "run-sens:planned"}, backend.pauseCalls)
+	assert.Equal(t, []string{"run-sens:immediate", "run-sens:none"}, backend.pauseCalls)
 
 	rReq, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/runs/run-sens/resume", nil)
 	rReq.Header.Set("Authorization", "Bearer test-secret-token-123")

@@ -30,8 +30,6 @@ const (
 	ToolUpsertVars         = "sofa_upsert_vars"
 	ToolDeleteVar          = "sofa_delete_var"
 	ToolUpdateWorkerTaints = "sofa_update_worker_taints"
-	pauseModePlanned       = "planned"
-	pauseModeImmediate     = "immediate"
 )
 
 // registerWriteTools installs the eleven control-plane write tools. Every handler delegates to the
@@ -57,7 +55,7 @@ func registerWriteTools(server *mcp.Server, h *Handler) {
 	mcp.AddTool(server, &mcp.Tool{
 		Name:        ToolPauseRun,
 		Title:       "Pause run",
-		Description: "Pause a run. `mode` is `planned` (default, after the current step) or `immediate`.",
+		Description: "Pause a run. Running sessions are asked to hand in their work (sofa_pause) before the run settles into PAUSED. Optional grace_seconds (positive) forces termination after the timeout; immediate=true terminates right away without waiting. The two options are mutually exclusive.",
 		Annotations: idempotentAnnotations("Pause run"),
 	}, h.pauseRunTool)
 
@@ -255,24 +253,32 @@ func encodeVariableOverrides(in map[string]any) (map[string]json.RawMessage, err
 
 type runLifecycleIn struct {
 	RunID  string `json:"run_id" jsonschema:"run id"`
-	Mode   string `json:"mode,omitempty" jsonschema:"pause mode: planned (default) or immediate"`
 	NoWait bool   `json:"no_wait,omitempty" jsonschema:"return immediately after marking the run DELETING; cleanup continues in the background"`
 }
 
-func (h *Handler) pauseRunTool(ctx context.Context, request *mcp.CallToolRequest, in runLifecycleIn) (*mcp.CallToolResult, RunLifecycleResult, error) {
+type pauseRunIn struct {
+	RunID        string `json:"run_id" jsonschema:"run id"`
+	GraceSeconds *int   `json:"grace_seconds,omitempty" jsonschema:"optional: force-terminate sessions that have not handed in their work after this many seconds (must be > 0); omit for no timeout"`
+	Immediate    bool   `json:"immediate,omitempty" jsonschema:"force-terminate right away without waiting for sessions to hand in; mutually exclusive with grace_seconds"`
+}
+
+func (h *Handler) pauseRunTool(ctx context.Context, request *mcp.CallToolRequest, in pauseRunIn) (*mcp.CallToolResult, RunLifecycleResult, error) {
 	runID, err := requiredID(in.RunID, "run_id")
 	if err != nil {
 		return nil, RunLifecycleResult{}, err
 	}
-	mode := strings.ToLower(strings.TrimSpace(in.Mode))
-	switch mode {
-	case "":
-		mode = pauseModePlanned
-	case pauseModePlanned, pauseModeImmediate:
-	default:
-		return nil, RunLifecycleResult{}, invalidParams("invalid pause mode %q: expected %q or %q", in.Mode, pauseModePlanned, pauseModeImmediate)
+	if in.GraceSeconds != nil && *in.GraceSeconds <= 0 {
+		return nil, RunLifecycleResult{}, invalidParams("invalid grace_seconds %d (must be > 0)", *in.GraceSeconds)
 	}
-	result, err := h.svc.MCPPauseRun(ctx, RunLifecycleQuery{RunID: runID, Mode: mode, Caller: callerIdentity(request)})
+	if in.Immediate && in.GraceSeconds != nil {
+		return nil, RunLifecycleResult{}, invalidParams("immediate and grace_seconds are mutually exclusive")
+	}
+	result, err := h.svc.MCPPauseRun(ctx, RunLifecycleQuery{
+		RunID:        runID,
+		GraceSeconds: in.GraceSeconds,
+		Immediate:    in.Immediate,
+		Caller:       callerIdentity(request),
+	})
 	if err != nil {
 		return nil, RunLifecycleResult{}, toJSONRPCError(err)
 	}

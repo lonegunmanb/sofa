@@ -19,6 +19,7 @@ const REFRESH_DEBOUNCE_MS = 300
 const runs = ref<RunSummary[]>([])
 const loading = ref(false)
 const errorMessage = ref('')
+const noticeMessage = ref('')
 const statusFilter = ref<RunStatus | ''>('')
 const namespaceFilter = ref('')
 const openActionMenu = ref('')
@@ -102,18 +103,32 @@ onUnmounted(() => {
   wsHandle = null
 })
 
-async function quickAction(runId: string, action: 'planned' | 'immediate' | 'resume' | 'delete') {
+async function quickAction(
+  runId: string,
+  action: 'pause' | 'pause-immediate' | 'resume' | 'delete'
+) {
   openActionMenu.value = ''
   errorMessage.value = ''
+  noticeMessage.value = ''
   if (action === 'delete') {
     await deleteRunRow(runId)
     return
   }
   try {
-    if (action === 'planned' || action === 'immediate') {
-      await pauseRun(runId, action)
+    if (action === 'resume') {
+      // Keep the raw response: existing tests stub `resumeRun` with `undefined`.
+      const res = await resumeRun(runId)
+      await loadRuns()
+      if (res?.queued) {
+        noticeMessage.value =
+          'Resume queued: the run will resume automatically once it is paused'
+      }
+      return
+    }
+    if (action === 'pause') {
+      await pauseRun(runId)
     } else {
-      await resumeRun(runId)
+      await pauseRun(runId, { immediate: true })
     }
     await loadRuns()
   } catch (err) {
@@ -198,6 +213,7 @@ function compactTime(value: string | undefined): string {
     </div>
 
     <p v-if="errorMessage" class="card error-banner">{{ errorMessage }}</p>
+    <p v-if="noticeMessage" class="notice-banner">{{ noticeMessage }}</p>
 
     <div class="card">
       <div v-if="runs.length === 0 && !loading" class="muted">
@@ -242,20 +258,24 @@ function compactTime(value: string | undefined): string {
                     Inspect
                   </button>
                   <button
+                    v-if="['PENDING', 'RUNNING', 'WAITING_HUMAN'].includes(r.status)"
                     type="button"
                     class="warn"
                     :disabled="isRunLocked(r)"
-                    @click="quickAction(r.run_id, 'planned')"
+                    @click="quickAction(r.run_id, 'pause')"
                   >
                     Pause
                   </button>
                   <button
+                    v-if="
+                      ['PENDING', 'RUNNING', 'WAITING_HUMAN', 'PAUSING'].includes(r.status)
+                    "
                     type="button"
                     class="danger"
                     :disabled="isRunLocked(r)"
-                    @click="quickAction(r.run_id, 'immediate')"
+                    @click="quickAction(r.run_id, 'pause-immediate')"
                   >
-                    Immediate
+                    Pause Immediate
                   </button>
                   <button
                     type="button"
@@ -292,20 +312,24 @@ function compactTime(value: string | undefined): string {
                     data-testid="run-row-menu"
                   >
                     <button
+                      v-if="['PENDING', 'RUNNING', 'WAITING_HUMAN'].includes(r.status)"
                       type="button"
                       class="warn"
                       :disabled="isRunLocked(r)"
-                      @click="quickAction(r.run_id, 'planned')"
+                      @click="quickAction(r.run_id, 'pause')"
                     >
-                      Pause (Planned)
+                      Pause
                     </button>
                     <button
+                      v-if="
+                        ['PENDING', 'RUNNING', 'WAITING_HUMAN', 'PAUSING'].includes(r.status)
+                      "
                       type="button"
                       class="danger"
                       :disabled="isRunLocked(r)"
-                      @click="quickAction(r.run_id, 'immediate')"
+                      @click="quickAction(r.run_id, 'pause-immediate')"
                     >
-                      Pause (Immediate)
+                      Pause Immediate
                     </button>
                     <button
                       type="button"
@@ -343,6 +367,15 @@ function compactTime(value: string | undefined): string {
 .error-banner {
   border-color: var(--danger);
   color: #fca5a5;
+}
+
+.notice-banner {
+  margin: 0;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--accent);
+  border-radius: 8px;
+  color: var(--accent);
+  background: rgba(56, 189, 248, 0.08);
 }
 
 /* Narrow-viewport-only affordances stay out of the desktop table. */

@@ -182,20 +182,16 @@ func (s *Server) MCPForkRun(ctx context.Context, q mcpserver.ForkRunQuery) (*mcp
 
 // --------------------------------------------------------------------------- run lifecycle
 
-// MCPPauseRun requests a planned or immediate pause.
+// MCPPauseRun requests a cooperative pause, optionally bounded by a grace period, or an immediate pause.
 func (s *Server) MCPPauseRun(ctx context.Context, q mcpserver.RunLifecycleQuery) (*mcpserver.RunLifecycleResult, error) {
 	runID, err := mcpRunID(q.RunID)
 	if err != nil {
 		return nil, err
 	}
-	mode := strings.ToLower(strings.TrimSpace(q.Mode))
-	if mode == "" {
-		mode = "planned"
-	}
-	if mode != "planned" && mode != "immediate" {
-		return nil, invalidParamsError(fmt.Sprintf("invalid pause mode %q", q.Mode))
-	}
-	resp, err := s.cfg.Backend.PauseRun(ctx, runID, &run.PauseRunReq{Immediate: mode == "immediate"})
+	resp, err := s.cfg.Backend.PauseRun(ctx, runID, &run.PauseRunReq{
+		GraceSeconds: q.GraceSeconds,
+		Immediate:    q.Immediate,
+	})
 	if err != nil {
 		return nil, mcpBackendError(err)
 	}
@@ -222,6 +218,7 @@ func (s *Server) MCPResumeRun(ctx context.Context, q mcpserver.RunLifecycleQuery
 	result := &mcpserver.RunLifecycleResult{RunID: runID}
 	if resp != nil {
 		result.Status = resp.Status
+		result.Queued = resp.Queued
 	}
 	return result, nil
 }

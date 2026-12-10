@@ -114,8 +114,8 @@ Humans may request additional experiments from a decision card. When the Agent f
 
 - **Single-machine mode:** State may be saved in a designated folder while preserving the same workflow and recovery semantics.
 - **Distributed mode:** Uses Dapr Actors and Dapr state and messaging capabilities where possible.
-- **Plan pause:** The current worker continues, but no new DAG node is started.
-- **Immediate pause:** Stop the current execution and discard unsaved progress.
+- **Pause:** No new node is started. Running sessions are asked to hand in their work (checkpoint) and release their execution slot; pass a grace period to force-terminate sessions that do not.
+- **Pause Immediate:** Do not wait for sessions to hand in; force-terminate running work right away (progress since the last checkpoint is discarded).
 - **Manual rerun:** May target running or errored nodes; old execution must be isolated and affected downstream results handled.
 - **Delete task:** Stop and isolate residual execution, clean up task-owned resources, and retain `source` branches and branches declared by `preserve`.
 
