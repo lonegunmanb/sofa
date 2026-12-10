@@ -9,22 +9,24 @@
 
 - **唯一目标**：
   1. 定义独立 PubSub 主题常量 `SidecarEventsTopic = "sofa.node.sidecar"` 与结构化事件 DTO `SidecarEvent`（`run_id`、`node_addr`、`epoch`、`sidecar_session_id`、`source_role`、`source_session_id`、`turn_id`、`kind`、`text`、`tool_call_id`、`tool_name`、`error`、`timestamp`）：
-     - `kind` 枚举：`sidecar.turn_started`、`sidecar.delta`、`sidecar.reasoning_delta`、`sidecar.tool_start`、`sidecar.tool_complete`、`sidecar.turn_completed`、`sidecar.turn_failed`、`sidecar.session_closed`；
-     - 所有 `text` / `error` 在入内存与发布 PubSub 前均经过 `redact.Redactor` 脱敏。
-  2. 新增 **`SidecarManager`**（归属 `WorkerDaemon`，按 `(run_id, node_addr, epoch)` 索引）：
-     - **每节点单旁路会话**：同一 `(run_id, node_addr, epoch)` 至多维护 1 个活跃 `SidecarSession`；
-     - **串行防重入**：正在执行 `RunTurn` 时收到新提问立即返回 `ErrSidecarBusy`；
-     - **切角色与重置**：目标 `session_role` 与当前旁路会话源角色不同，或请求携带 `reset: true` 时，先安全 `Close` 旧会话并清空内存历史，再按新目标重新 fork；
-     - **异步执行**：`Ask(...)` 完成状态校验、能力校验与（必要时的）fork 握手后，在后台 goroutine 跑 `RunTurn` 并**立即返回** `{turn_id, sidecar_session_id, source_role, source_session_id}`；
-     - **内存历史**：保留当前活跃旁路会话的 `[]SidecarTurnRecord`（含 `turn_id`、`question`、`status`、`answer`、`tool_events`、`error`、`started_at`、`completed_at`），供 `Get(...)` 返回；
-     - **自动回收**：空闲计时器（默认 `10m`，可注入测试时钟/短超时）到期自动 `Close` 并发布 `sidecar.session_closed`；主节点 Epoch 结束或 `WorkerDaemon` 关闭时强制调用 `CleanupNode(runID, nodeAddr, epoch)` 清理。
-  3. 在 `WorkerDaemon` 注册 3 个 Dapr Service Invocation 处理器：
+     - `kind` 枚举：`sidecar.turn_started`、`sidecar.delta`、`sidecar.reasoning_delta`、`sidecar.tool_start`、`sidecar.tool_complete`、`sidecar.turn_completed`（**必须在 `Text` 字段携带本轮完整脱敏后的最终 `answer` 全文**，供背压丢帧兜底）、`sidecar.turn_failed`、`sidecar.session_closed`；
+     - **流式滑窗脱敏**：消费 `harnessruntime.Event` 时，针对 `sidecar.delta` 与 `sidecar.reasoning_delta` 严禁逐块调无状态 `Redactor.Scrub`；必须按流通道维护 `pending []byte` 尾缓冲并调用 `Redactor.ScrubStreamChunk(buf, maxHoldback)`，在 turn 结束/失败收尾时将残余 `pending` 经 `Redactor.Scrub` 一次性 flush；
+     - **`turn_id` 唯一关联**：`SidecarManager.Ask` 预生成 `sidecarTurnID := "sturn-" + uuid.NewString()`，在 `202` 响应、`SidecarTurnRecord.TurnID` 与所有 `SidecarEvent.TurnID` 中全程使用该值（忽略 `GRPCSession.RunTurn` 内部自建的 `TurnSummary.TurnID`）。
+  2. 新增 **`SidecarManager`**（归属 `WorkerDaemon`，按 `(run_id, node_addr, epoch)` 索引，每节点槽位自带独立生命周期串行锁 **`opMu`**）：
+     - **每节点单旁路会话 + 前置占位防并发双容器**：`Ask` 在释放主锁执行耗时的容器启动与 `OpenSession` 同步握手之前，必须先占位 `busy` 与 `turnCancel`；
+     - **同角色防重入 vs 一步抢占重置**：
+       - 同角色普通追问（`reset == false` 且解析后的目标 `session_role` 与当前活跃旁路一致）遇 `busy` 立即返回 `ErrSidecarBusy`（`SIDECAR_BUSY`）；
+       - **`POST` 携带 `reset: true`**、**`POST` 切换到不同 `session_role`** 以及 **`DELETE`（`Reset`）** 在节点槽位 `opMu` 下执行**一步抢占**（防双抢占并发踩踏，且绑定有界握手/清理超时如 `30s`）：立即 `turnCancel()` 取消在途握手或 `RunTurn`、等待旧实例 `Close` 完成并发布 `sidecar.session_closed`、清空内存 `turns`，随后对 `Ask` 立即从目标源会话最新状态重新 fork；
+     - **双超时保护**：每次后台 `RunTurn` 强制使用 `context.WithTimeout(nodeExecCtx, m.turnTimeout)`（默认 `DefaultSidecarTurnTimeout = 10 * time.Minute`，可配置/注入），超时自动取消、标记 `failed`、发布 `sidecar.turn_failed` 并释放 `busy`；轮次结束后启动空闲计时器（默认 `10m`，可配置），到期自动 `Close` 并发布 `sidecar.session_closed`；
+     - **原始问题与 LLM 围栏分离**：`SidecarAskRequest` 携带原始 `Question`（经脱敏存入 `SidecarTurnRecord.Question`）与可选 `LLMQuestion`（非空时作为实际传给 `SidecarSession.RunTurn` 的 prompt，供 `174` MCP 围栏与原始展示解耦）；
+     - **4 路径全量清理**：`runNodeTask` 的 `defer CleanupNode`、`handleAbortNodeInvocation`、`WorkerDaemon.selfFenceAndRotate`（清理全部在跑旁路容器防止跨代僵尸容器）与 `WorkerDaemon.Stop`。
+  3. 在 `WorkerDaemon` 中将 `reg := runner.NewLiveSessionRegistry()` 接入 `nodeTask`、`SidecarManager.RegisterNode(...)` 及 `execReq.LiveSessions = reg`（经 `RunnerNodeExecutor.ExecuteNode` 传入 `WorkerRunner.Run`），并注册 3 个 Dapr Service Invocation 服务端处理器：
      - `sidecar_ask` → `SidecarAskRequest` / `SidecarAskResponse`
      - `sidecar_get` → `SidecarGetRequest` / `SidecarGetResponse`
      - `sidecar_reset` → `SidecarResetRequest` / `SidecarResetResponse`
-  4. 同步扩展控制面调用侧接口（如 `WorkerDispatcher` / Dapr client 封装）以支持调用上述 3 个 RPC。
+  4. 新增纯客户端调用封装 **`internal/worker/daemon/sidecar_client.go`**（`InvokeSidecarAsk` / `InvokeSidecarGet` / `InvokeSidecarReset`，直接基于 `daprclient.Client`），供 `172` 的 `internal/server` 调用，**零触碰禁区 `internal/actor/**`**。
 - **严禁触碰的禁区**：
-  - 严禁向 `nodeLogPipeline`、BlobStore 主日志、`sofa.events` 或 `NodeActor` 写入任何旁路事件；
+  - 严禁向 `nodeLogPipeline`、BlobStore 主日志、`sofa-events`（`daemon.EventsTopic`）或 `NodeActor` 写入任何旁路事件；
   - 严禁修改 `internal/actor/**`、`internal/server/**`（留给 `172`）、`internal/cli/**`、`internal/mcpserver/**`、`web/**`。
 
 ---
@@ -33,19 +35,18 @@
 
 | 操作 | 相对路径 | 修改范围 |
 | :---: | :--- | :--- |
-| Create | `internal/worker/daemon/sidecar_types.go` | `SidecarEventsTopic`、`SidecarEvent`、`SidecarTurnRecord`、3 组 RPC Request/Response DTO 与结构化错误码常量（`NODE_NOT_RUNNING`、`SESSION_NOT_FOUND`、`UNSUPPORTED_CAPABILITY`、`SIDECAR_BUSY`） |
-| Create | `internal/worker/daemon/sidecar_manager.go` | `SidecarManager`（单会话约束、串行锁、异步 `RunTurn`、脱敏、PubSub 发布、内存历史、空闲回收、`CleanupNode`） |
-| Modify | `internal/worker/daemon/daemon.go` | `nodeTask` 挂接 `LiveSessionRegistry`；注册 `sidecar_ask` / `sidecar_get` / `sidecar_reset` 处理器；节点退出/abort/daemon 停止时调用 `SidecarManager.CleanupNode` |
-| Modify | `internal/worker/daemon/dispatcher.go`（或现有 `WorkerDispatcher` 所在文件） | 增加 `SidecarAsk` / `SidecarGet` / `SidecarReset` 接口与 Dapr invocation 实现 |
+| Create | `internal/worker/daemon/sidecar_types.go` | `SidecarEventsTopic`、`SidecarEvent`、`SidecarTurnRecord`、3 组 RPC Request/Response DTO（含 `Question` / `LLMQuestion`）与结构化错误码常量（`NODE_NOT_RUNNING`、`SESSION_NOT_FOUND`、`UNSUPPORTED_CAPABILITY`、`SIDECAR_BUSY`） |
+| Create | `internal/worker/daemon/sidecar_manager.go` | `SidecarManager`（`opMu` 串行锁、前置 `busy` 占位、一步抢占重置、单轮硬超时 + 空闲回收、`ScrubStreamChunk` 滑窗脱敏、`sofa.node.sidecar` 发布、`CleanupNode` / `CleanupAll`） |
+| Create | `internal/worker/daemon/sidecar_client.go` | `InvokeSidecarAsk` / `InvokeSidecarGet` / `InvokeSidecarReset` Dapr Service Invocation 客户端封装 |
+| Modify | `internal/worker/daemon/daemon.go` | `nodeTask` 挂接 `LiveSessionRegistry` 与 `execReq.LiveSessions`；注册 `sidecar_ask`/`sidecar_get`/`sidecar_reset`；在 `runNodeTask` defer、`handleAbortNodeInvocation`、`selfFenceAndRotate` 与 `Stop` 全路径回收旁路 |
 | Create | `internal/worker/daemon/sidecar_manager_test.go` | 覆盖全部关键路径的 Tier 1 单测（见 §3） |
 
 ---
 
 ## 3. 必测场景与验收标准
 
-1. **单会话 + 多轮追问**：第 1 次提问触发 1 次 `Open(ForkFromSessionID)`；第 2 次同角色提问复用同一个 `SidecarSession`，`Get` 返回 2 条完整 turn 记录。
-2. **串行防重入**：Turn 1 阻塞中并发发第 2 次 `Ask` → 立即返回 `SIDECAR_BUSY`，不启动新会话。
-3. **切角色 / `reset: true`**：先关闭旧会话并发布 `sidecar.session_closed`，再从新角色重新 fork，活跃会话数始终 `<= 1`。
-4. **空闲超时与 Epoch 结束回收**：空闲到期自动 `Close`；节点退出时 `CleanupNode` 立即取消在途 turn 并 `Close` 容器。
-5. **脱敏与零主线污染**：旁路输出中的密钥被 `Redactor` 脱敏；断言 `EventsTopic`（`sofa.events`）收到 0 条旁路事件，所有旁路事件只发往 `sofa.node.sidecar`。
-6. **测试验证**：`gofmt` + `go vet ./...` + `go test ./internal/worker/... -count=1` + 全仓 `go test ./... -count=1` 全绿。
+1. **单会话 + 多轮追问**：第 1 次提问触发 1 次 `Open(ForkFromSessionID)`；第 2 次同角色提问复用同一个 `SidecarSession`，`Get` 返回 2 条完整 turn 记录且 `turn_id` 与所有事件一致。
+2. **同角色防重入 vs 一步抢占**：Turn 1 在途（含首次握手窗口）时，同角色普通 `Ask` 返回 `SIDECAR_BUSY`；而 `reset: true`、切换 `session_role` 或 `Reset`（`DELETE`）均立即取消旧轮次、关闭旧容器、发布 `sidecar.session_closed` 并（对 `Ask`）立刻启动新 fork，双抢占并发时受 `opMu` 串行化不拉起双容器。
+3. **双超时与 4 路径回收**：单轮硬超时自动标记 `failed` 并释放 `busy`；空闲超时自动 `Close`；节点退出、`abort_node`、`selfFenceAndRotate` 与 `Stop` 均立即清理旁路容器。
+4. **跨 chunk 滑窗脱敏与零主线污染**：跨两个 delta chunk 切开的密钥被 `ScrubStreamChunk` 完整脱敏；`sidecar.turn_completed.Text` 携带完整脱敏后 `answer`；断言 `daemon.EventsTopic`（`"sofa-events"`）收到 0 条旁路事件，所有旁路事件只发往 `"sofa.node.sidecar"`。
+5. **测试验证**：`gofmt` + `go vet ./...` + `go test ./internal/worker/... -count=1` + 全仓 `go test ./... -count=1` 全绿。

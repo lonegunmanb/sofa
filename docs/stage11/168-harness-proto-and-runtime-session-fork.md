@@ -53,7 +53,8 @@
    ```
 2. **互斥校验**：`internal/harness/runtime.Client.Open` 在发 RPC 前检查：若 `strings.TrimSpace(cfg.ResumeSessionID) != "" && strings.TrimSpace(cfg.ForkFromSessionID) != ""`，直接返回明确错误（不发网络请求）。
 3. **不支持错误映射**：`copilot` 与 `agy` 收到非空 `fork_from_session_id` 时返回 `ErrorDetail{Category: ERROR_CATEGORY_UNSUPPORTED_CAPABILITY, HttpStatusCode: 422, Message: "<harness> harness does not support native session fork"}`，绝不创建新 session。
-4. **测试验证**：
+4. **结构化错误码无损保留**：`internal/harness/runtime/client.go` 在 `Open` 收到非空 `resp.Error` 时构造的 `*PluginError` 必须完整保留 `Category`（包含 `ERROR_CATEGORY_UNSUPPORTED_CAPABILITY` 与 `ERROR_CATEGORY_SESSION_NOT_FOUND`）及 `HttpStatusCode`，并导出辅助判定函数 `IsUnsupportedCapability(err error) bool` 与 `IsSessionNotFound(err error) bool`，供 `170`/`171` 精确映射为 HTTP `422` 与 `404` 而无需字符串匹配。
+5. **测试验证**：
    - `gofmt -l .`、`go vet ./...`、`go test ./internal/harness/... ./pkg/harnessplugin/...` 全绿；
    - `cd plugins/sofa-harness-copilot && go test ./... -count=1` 全绿；
    - `cd plugins/sofa-harness-agy && uv run pytest` 全绿；

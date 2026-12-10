@@ -33,7 +33,7 @@
 真机并发实验确认：
 - **Claude**：跨进程 `fork_session=True` 要求旁路进程能读取源会话的 `.jsonl`（位于 `<CLAUDE_CONFIG_DIR>/projects/<cwd-hash>/<source_session_id>.jsonl`），并向同目录写入 `<new_session_id>.jsonl`；且旁路与源会话的 `working_directory`（容器内均为 `/workspace`）必须完全一致。
   - 因此 `sofa-harness-claude` 须将 Provider/Env 模式下的 `CLAUDE_CONFIG_DIR` 从 per-session 子目录收敛为**按角色共享的 `<session_store_directory>/claude-config`**（Host 登录模式沿用宿主机 `~/.claude`）。
-- **Codex**：跨进程 `thread/fork` 要求旁路 `codex app-server` 读取源 thread 所在的 `CODEX_HOME`（Provider/Env 模式下位于 `session_store_directory` 下的源会话 home；Host 登录模式沿用宿主机 `CODEX_HOME`），`thread/fork` 会生成独立新 `threadId` 而不破坏源 thread。
+- **Codex**：跨进程 `thread/fork` 要求旁路 `codex app-server` 读取源 thread 所在的 `CODEX_HOME`（Provider/Env 模式下位于 `session_store_directory` 下的源会话 `codex-home`；Host 登录模式沿用宿主机 `CODEX_HOME`）。**严禁对共享的源 `CODEX_HOME/config.toml` 调用 `writeConfig` 覆写**；旁路会话必须在独立新建的 `sessions/<new_token>` 目录启动自身桥接 Socket，并通过 `codex app-server -c key=value` 命令行覆盖参数（由结构化 Provider 字段直接渲染，严禁反解析 TOML 字符串）注入只读 `sandbox_mode="read-only"`、Provider 表与旁路专属 Hook/MCP Socket 路径，关闭时仅清理旁路自身 `sessions/<new_token>` 目录。
 
 ### D3. 生命周期严格限定在节点 `RUNNING` 期间
 - 仅在节点处于 `RUNNING` 态且对应 Worker 进程活跃执行该 `(run_id, node_addr, epoch)` 时允许旁路提问。
@@ -46,9 +46,10 @@
 ### D5. 每节点单旁路会话 + 串行防重入 + 自动回收
 - 每个活跃 `(run_id, node_addr, epoch)` 在 Worker 上**同一时刻至多维护 1 个活跃旁路会话**：
   - **多轮追问**：首次提问触发原生 fork 建立旁路会话；后续同一 `session_role` 的提问复用该旁路会话顺序执行 `RunTurn`。
-  - **串行防重入**：当前旁路会话已有 `RunTurn` 在跑时，新的 `POST` 提问立即返回 `409 Conflict`（`SIDECAR_BUSY`），绝不排队阻塞也不并发拉起第二个进程。
-  - **切换角色或显式重置（Re-fork）**：当请求指定了与当前旁路不同的 `session_role`，或调用 `DELETE` / 携带 `reset: true` 时，先安全 `CloseSession` 并销毁旧旁路容器，再从目标源会话最新状态重新 fork。
-  - **自动回收**：空闲超时（默认 `10m`，可配置）或主节点 Epoch 结束 / Worker 关闭时，自动 `CloseSession` 并移除旁路容器，彻底防止僵尸进程与内存泄漏。
+  - **同角色防重入 vs 一步抢占重置**：当旁路会话已有 `RunTurn` 在途（或正在执行首次容器启动 / `OpenSession` 握手）时：
+    - 若新 `POST` 请求**未携带 `reset: true`** 且目标 `session_role`（解析默认值后）与当前旁路会话源角色**相同**，立即返回 `409 Conflict`（`SIDECAR_BUSY`），绝不排队也不并发拉起第二个进程；
+    - 若请求为 **`POST` 携带 `reset: true`**、**`POST` 切换到不同 `session_role`** 或 **`DELETE .../sidecar-ask`**，则在每节点生命周期串行锁（`opMu`）下执行**一步抢占**：立即 `cancel` 在途 `RunTurn` context、安全 `CloseSession` 并销毁旧旁路容器、发布 `sidecar.session_closed` 事件、清空内存历史，随后（对 `POST`）立即从目标源会话最新状态重新 fork。
+  - **双超时与全路径自动回收**：单轮 `RunTurn` 强制受 `DefaultSidecarTurnTimeout`（默认 `10m`，可配置）有界超时保护；轮次结束后空闲超时（默认 `10m`，可配置）、主节点 Epoch 结束、Generation Fence 旋转（`selfFenceAndRotate`）或 Worker 关闭时，自动 `CloseSession` 并移除旁路容器，彻底防止僵尸进程与内存泄漏。
 
 ### D6. 固定复用源会话的模型与 Provider
 - 旁路会话**固定继承被 fork 源会话的 `(harness, model, profile, reasoning_effort, model_provider, harness_env, harness_options)`**，不新增 HCL 配置块、不支持单次请求覆盖模型，保证 100% 兼容原生 fork 并最大化命中 Prompt Cache。
@@ -72,7 +73,7 @@
   - `GET /api/v1/runs/{run_id}/nodes/{node_id}/sidecar-ask` → 查询节点旁路能力状态（各角色是否 `supports_session_fork`）、当前活跃旁路会话元数据及 Worker 内存保留的完整问答历史（供前端刷新恢复与 CLI/MCP 轮询）。
   - `DELETE /api/v1/runs/{run_id}/nodes/{node_id}/sidecar-ask` → 主动关闭并回收当前旁路会话（用于显式 Reset / Re-fork）。
 - **WebSocket 流式推送**：
-  - 新增独立 PubSub / WebSocket 主题 **`sofa.node.sidecar`**（与主日志 `sofa.events` 物理隔离）；
+  - 新增独立 PubSub / WebSocket 主题 **`sofa.node.sidecar`**（与主日志 `sofa-events` / `daemon.EventsTopic` 物理隔离）；
   - 推送事件类型：`sidecar.turn_started`、`sidecar.delta`、`sidecar.reasoning_delta`、`sidecar.tool_start`、`sidecar.tool_complete`、`sidecar.turn_completed`、`sidecar.turn_failed`、`sidecar.session_closed`；
   - 所有旁路文本与工具输出同样经过 `internal/redact.Redactor` 脱敏后再发布与入内存；
   - **绝对红线**：严禁向 `nodeLogPipeline`、BlobStore 主日志、`NodeActor.TimelineSeq` 或 `diary-messages` 写入任何旁路事件。
@@ -87,7 +88,7 @@
 1. **零新增 Actor、零状态机与调度器侵入**：
    - 严禁新增 Dapr Actor；
    - 严禁修改 `RunActor`、`MergeActor`、`ProcessRegistryActor`、`MCPEventJournalActor`、`contracts/actors/**`、`internal/actor/gen/**`、`verification/tla/**` 与 `internal/third_party/wontonsched/**`；
-   - 对 `NodeActor` 仅允许读取其已有运行态定位信息（`Status == RUNNING`、`ActiveWorkerAppID`、`ActiveEpoch`）以路由控制面请求，不修改节点状态迁移机。
+   - 对 `NodeActor` 仅允许读取其已有运行态定位信息（`Status == RUNNING`、`WorkerAppID`、`CurrentEpoch`）以路由控制面请求，不修改节点状态迁移机。
 2. **零主容器改动**：
    - 不修改 `NodeContainerSpec` 既有字段与主节点共享容器启动参数；旁路容器完全按需独立启停。
 3. **零 UI 范围越界**：
@@ -103,6 +104,6 @@
 | `169` | `claude` & `codex` 原生 Fork 实现 | `claude` 角色共享 `CLAUDE_CONFIG_DIR` + `fork_session=True`；`codex` 跨进程 `thread/fork` + 单元/集成测试 | `168` |
 | `170` | Worker 活跃会话登记与独立只读旁路执行器 | `LiveSessionRegistry` + `SidecarExecutor`（独立 `:ro` 旁路容器 & Host 只读执行） | `168` |
 | `171` | WorkerDaemon 单旁路会话管理器与 RPC | `SidecarManager`（单会话、串行锁、内存历史、空闲超时、脱敏、`sofa.node.sidecar` PubSub）+ 3 个 Dapr RPC | `170` |
-| `172` | 控制面 REST + WebSocket 旁路契约 | `POST/GET/DELETE /api/v1/runs/{run_id}/nodes/{node_id}/sidecar-ask` + `WSHub` `sofa.node.sidecar` 透传 + `supports_session_fork` 运行时投影 | `171` |
+| `172` | 控制面 REST + WebSocket 旁路契约 | `POST/GET/DELETE /api/v1/runs/{run_id}/nodes/{node_id}/sidecar-ask`（实时返回各角色 `supports_session_fork` 与会话历史）+ `WSHub` `sofa.node.sidecar` 透传与流式背压保护（零侵入 `LogEvent`/`SessionRuntimeStatus`） | `171` |
 | `173` | CLI `sofa runs ask` 流式命令 | Subscribe-Before-Send 流式交互、`--role`/`--reset`/`--json` 与退出码契约 | `172` |
 | `174` | MCP 旁路提问工具集 | 默认开启 `sofa_sidecar_ask` / `sofa_sidecar_get` / `sofa_sidecar_reset` + `CallerSource` 提示词围栏 | `172` |
