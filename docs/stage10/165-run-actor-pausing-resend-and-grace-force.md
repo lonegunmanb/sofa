@@ -84,7 +84,7 @@ for _, canon := range a.resendNodes {
 
 ### 3.5 与 `164` 的衔接
 
-强制路径把 run 置为 `PAUSED` 后，若 `ResumeQueued` 为真，则由 `164` §3.4 第 2 点（paused 分支置 `PAUSED` 且 `ResumeQueued` 时让本次 `Reconcile` 再循环一次，循环顶部的归约完成恢复）自动恢复；本分片**不新增**恢复代码，但必须用 `TestPausingTick_ForcedPauseAppliesQueuedResume` 固定该衔接（**不得**在本分片里调用 `ResumeRun`，也不得使用 `defer`）。
+强制路径把 run 置为 `PAUSED` 后，若 `ResumeQueued` 为真，则由 `164` §3.4 第 2 点（paused 分支最末尾 `return res, nil` 之前统一检查 `st.Status == RunStatusPaused && st.ResumeQueued` 并置 `a.reconcileWake = true`，从而让本次 `Reconcile` 再循环一次并由顶部归约完成恢复）自动恢复；本分片**不新增**恢复代码，但必须用 `TestPausingTick_ForcedPauseAppliesQueuedResume` 固定该衔接（**不得**在本分片里调用 `ResumeRun`，也不得使用 `defer`）。
 
 ### 3.6 TDD 测试清单（`internal/actor/run/pause_grace_test.go`；用可注入的 `Clock` 与 fake `NodeController`/`MergeController`，harness 同 `163`）
 

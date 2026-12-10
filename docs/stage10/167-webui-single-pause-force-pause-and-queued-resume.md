@@ -73,9 +73,9 @@ export async function resumeRun(runId: string): Promise<{ queued: boolean }> {
 ### 3.3 `RunDetailView.vue`
 
 1. `handlePause(mode)` → `handlePause()` 与 `handlePauseImmediate()`：前者 `await pauseRun(props.runId)`，后者 `await pauseRun(props.runId, { immediate: true })`；错误兜底文案沿用 `'Pause failed'`（两者同一文案）。
-2. 两处按钮组（约 L797–800 与 L830–833）：把 `Pause (Planned)` / `Pause (Immediate)` 换成 `Pause` 与 `Pause Immediate`。**现有按钮没有任何 `v-if`**（对任何状态都显示），所以显示条件是新增的，谓词逐字：
-   - `Pause`：`v-if="['PENDING', 'RUNNING', 'WAITING_HUMAN'].includes(run.status)"`（`run` 为该组件里持有当前 run 的响应式对象，变量名以代码为准）；
-   - `Pause Immediate`：`v-if="['PENDING', 'RUNNING', 'WAITING_HUMAN', 'PAUSING'].includes(run.status)"`。
+2. 两处按钮组（约 L797–800 与 L830–833）：把 `Pause (Planned)` / `Pause (Immediate)` 换成 `Pause` 与 `Pause Immediate`。**现有按钮没有任何 `v-if`**，且外层 `<header class="workspace-bar">` **没有 `v-if="run"`**（`run` 初始为 `null`，所以 L757 写了 `<span v-if="run">`）。必须带 `run &&` 判空守卫，谓词逐字：
+   - `Pause`：`v-if="run && ['PENDING', 'RUNNING', 'WAITING_HUMAN'].includes(run.status)"`（`run` 为该组件里持有当前 run 的响应式对象，变量名以代码为准）；
+   - `Pause Immediate`：`v-if="run && ['PENDING', 'RUNNING', 'WAITING_HUMAN', 'PAUSING'].includes(run.status)"`。
 3. 现有 `handleResume`（约 L706–714）：`const res = await resumeRun(props.runId)`，**必须写成** `if (res?.queued) { noticeMessage.value = 'Resume queued: the run will resume automatically once it is paused' }`（不要解构 `res`：既有 spec 里 `resumeRun: vi.fn()` 默认返回 `undefined`，解构会抛 `TypeError`）。该提示放在 `await loadRun()` **之后**赋值。
 4. 新增独立的 `const noticeMessage = ref('')`（**不要**复用 `errorMessage`：`loadRun()` 开头会执行 `errorMessage.value = ''`（约 L265），且每次 WebSocket/路由刷新都会再次调用它，提示会瞬间被抹掉；同时 `errorMessage` 渲染在红色 `.error-banner` 里，不适合信息提示）。在 `errorMessage` 横幅（约 L841）旁新增 `<p v-if="noticeMessage" class="notice-banner">{{ noticeMessage }}</p>`，并给 `.notice-banner` 一个与 `.error-banner` 相近但非红色的样式（沿用同文件/`style.css` 里现有的 CSS 变量，不新增依赖）。`noticeMessage` 在用户下一次点击 `Pause` / `Pause Immediate` / `Resume` 时先清空。
 
@@ -120,7 +120,7 @@ cd web; npx vitest run; npm run build; cd ..
 gofmt -l internal
 go vet ./...
 go test ./... -count=1
-Select-String -Path web\src -Recurse -Pattern "Pause \(Planned\)|Pause \(Immediate\)|'planned'|'immediate'" -Include *.vue,*.ts
+Select-String -Path web\src -Recurse -Pattern "Pause \(Planned\)|Pause \(Immediate\)|'planned'|\?mode=" -Include *.vue,*.ts
 git diff --name-only HEAD | Select-String -Pattern 'contracts/actors|internal/actor/gen/(merge|registry)|verification/tla|wontonsched'
 ```
 

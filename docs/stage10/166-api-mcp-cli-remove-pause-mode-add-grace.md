@@ -73,7 +73,7 @@
   （注意：`NoWait` **不属于** `pauseRunIn`——它在 `tools_write.go` 里只被 `sofa_delete_run` 使用。`runLifecycleIn` 删掉 `Mode` 后继续供 resume/delete 使用，它们的 schema 也会随之不再暴露 `mode`。）
 - 工具描述逐字：`Pause a run. Running sessions are asked to hand in their work (sofa_pause) before the run settles into PAUSED. Optional grace_seconds (positive) forces termination after the timeout; immediate=true terminates right away without waiting. The two options are mutually exclusive.`
 - `pauseRunTool`：`GraceSeconds != nil && *GraceSeconds <= 0` → `invalidParams("invalid grace_seconds %d (must be > 0)", *GraceSeconds)`；`Immediate && GraceSeconds != nil` → `invalidParams("immediate and grace_seconds are mutually exclusive")`；否则 `h.svc.MCPPauseRun(ctx, RunLifecycleQuery{RunID, GraceSeconds, Immediate, Caller})`。**删除**对 `mode` 的所有解析。
-- 旧客户端传入 `mode`：`github.com/google/jsonschema-go`（v0.4.3）对 struct 推断出的输入 schema 带 `additionalProperties:false`，MCP SDK（`modelcontextprotocol/go-sdk` v1.8.0）会在调用前校验入参，未知属性 `mode` 自然被拒绝并返回校验错误。**不需要**自己检测 `mode`。注意：该库把 `jsonschema` tag 的全文当作 `description`，**没有** `jsonschema:"-"` 这种隐藏语法（写了会让字段以描述 `-` 暴露在 schema 里）；要隐藏字段只能用 `json:"-"`。因此**不要**给 `pauseRunIn` 加任何用于检测 `mode` 的字段。
+- 旧客户端传入 `mode`：`github.com/google/jsonschema-go`（v0.4.3）对 struct 推断出的输入 schema 带 `additionalProperties:false`，MCP SDK（`modelcontextprotocol/go-sdk` v1.8.0，`mcp/server.go` 约 L402–407）会在调用前校验入参，未知属性 `mode` 自然被拒绝并**返回工具级错误结果 `CallToolResult{IsError: true}` 且 Go `err == nil`**（不再是旧代码 `invalidParams` 触发的 `*jsonrpc.Error`）。**不需要**自己检测 `mode`。注意：该库把 `jsonschema` tag 的全文当作 `description`，**没有** `jsonschema:"-"` 这种隐藏语法（写了会让字段以描述 `-` 暴露在 schema 里）；要隐藏字段只能用 `json:"-"`。因此**不要**给 `pauseRunIn` 加任何用于检测 `mode` 的字段。
 - `server/mcp_write_port.go` 的 `MCPPauseRun`：去掉 mode 校验与默认值，直接 `Backend.PauseRun(ctx, runID, &run.PauseRunReq{GraceSeconds: q.GraceSeconds, Immediate: q.Immediate})`（`Reason` 留空）。`MCPResumeRun` 把 `resp.Queued` 带进 `RunLifecycleResult.Queued`。
 - 删除 `163` §3.7 为编译而做的过渡适配（`mcp_write_port.go` 里的 `Immediate: mode == "immediate"` 以及 `handlers.go` 里解码 `mode` 的局部结构），按本节重写。
 
@@ -108,7 +108,7 @@
 | `server_test.go` 约 L1112–1127 | 原用 `?mode=immediate` 与 `{"mode":"planned"}`，改为 `?immediate=true` 与 `{"reason":"maintenance"}`，期望 `pauseCalls == []string{"run-sens:immediate","run-sens:none"}` |
 | `internal/server/mcp_write_tools_test.go` 约 L415–437 | `sofa_pause_run` 入参去掉 `mode`；断言 `backend.pauseCalls` 长度仍为 1 |
 | `internal/server/state_cache_test.go` 约 L107–112、L309 | `&run.PauseRunReq{}` 保持，无需改动；若有 `Mode` 引用则删除 |
-| `internal/mcpserver/mcpserver_write_test.go` 约 L117、L445、L647 | L445 `"mode":"immediate"` → `"immediate":true`；L647 「未知 pause mode 不得回退 planned」改为「传 `mode` 必须返回错误（不断言文案）」 |
+| `internal/mcpserver/mcpserver_write_test.go` 约 L117、L445、L647 | L445 `"mode":"immediate"` → `"immediate":true`；L647–655 原用 `session.CallTool` + `require.Error(t, err)` 断言 `*jsonrpc.Error`，必须改为使用同文件约 L640 现成的 `callToolExpectIsError(t, session, "sofa_pause_run", map[string]any{"run_id": "run-1", "mode": "sometime"})`（SDK schema 拦截返回 `IsError: true, err == nil`） |
 | `internal/cli/cli_apply_test.go` 约 L254–369、L486–527、L610–611 | `TestApplyForegroundCancelSendsImmediatePauseAndReturns130` 改名 `TestApplyForegroundCancelSendsPauseAndReturns130`：不再断言 `pauseMode == "immediate"`，改为断言收到 `/pause` 请求、**没有** `mode` 查询参数、请求体不含 `immediate`、退出码 130；L610 `cli.Run(... "pause","--mode","immediate" ...)` 改为 `"pause","--immediate"`，并断言请求体 `immediate == true` |
 | `internal/uidemo/demo_test.go` 约 L362 | `POST /pause` 空体保持有效 |
 
@@ -140,7 +140,7 @@
 | `TestPauseCommand_ModeFlagRemoved` | `--mode planned` → cobra 报 `unknown flag: --mode` |
 | `TestResumeCommand_PrintsQueuedNotice` | 服务器返回 `queued:true` → 输出含 `Resume queued:` |
 
-**`mcpserver`**：`TestPauseRunTool_GraceAndImmediatePassedThrough`（缺省、`grace_seconds=30`、`immediate=true` 三种）、`TestPauseRunTool_InvalidGraceRejected`（`0`、`-1`）、`TestPauseRunTool_ImmediateAndGraceMutuallyExclusive`、`TestPauseRunTool_LegacyModeRejected`（传 `mode` 必须返回错误；错误来自 SDK 对类型化入参的 schema 校验，**不断言具体文案**）。
+**`mcpserver`**：`TestPauseRunTool_GraceAndImmediatePassedThrough`（缺省、`grace_seconds=30`、`immediate=true` 三种）、`TestPauseRunTool_InvalidGraceRejected`（`0`、`-1`）、`TestPauseRunTool_ImmediateAndGraceMutuallyExclusive`、`TestPauseRunTool_LegacyModeRejected`（传 `mode` 必须经 `callToolExpectIsError` 断言返回 `IsError: true, err == nil`，**不断言具体文案**）。
 
 ### 3.8 验证与提交
 
