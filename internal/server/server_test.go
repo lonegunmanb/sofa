@@ -99,6 +99,17 @@ type memBackend struct {
 	runStateErr map[string]error
 	// listRunsErr injects a registry failure so the unscoped decision fan-out contract is provable.
 	listRunsErr error
+	// sidecarAskResp / sidecarGetResp / sidecarResetResp inject the worker daemon answers of the
+	// read-only sidecar boundary; the matching Err fields inject business or transport failures.
+	sidecarAskResp   *daemon.SidecarAskResponse
+	sidecarAskErr    error
+	sidecarGetResp   *daemon.SidecarGetResponse
+	sidecarGetErr    error
+	sidecarResetResp *daemon.SidecarResetResponse
+	sidecarResetErr  error
+	// sidecarWorkerAppIDs records the lease-derived worker app id each sidecar call addressed.
+	sidecarWorkerAppIDs []string
+	sidecarAskCalls     []daemon.SidecarAskRequest
 }
 
 type secretRecord struct {
@@ -367,6 +378,50 @@ func (b *memBackend) GetNodeState(_ context.Context, runID, nodeAddr string) (*n
 	}
 	cp := *n
 	return &cp, nil
+}
+
+// SidecarAsk defaults to a NODE_NOT_RUNNING business rejection: without an injected worker answer
+// there is no live sidecar to serve a turn.
+func (b *memBackend) SidecarAsk(_ context.Context, workerAppID string, req daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.sidecarWorkerAppIDs = append(b.sidecarWorkerAppIDs, workerAppID)
+	b.sidecarAskCalls = append(b.sidecarAskCalls, req)
+	if b.sidecarAskErr != nil {
+		return daemon.SidecarAskResponse{}, b.sidecarAskErr
+	}
+	if b.sidecarAskResp == nil {
+		return daemon.SidecarAskResponse{}, &daemon.SidecarRPCError{Code: daemon.SidecarErrorNodeNotRunning}
+	}
+	return *b.sidecarAskResp, nil
+}
+
+// SidecarGet defaults to the optimistic-empty projection.
+func (b *memBackend) SidecarGet(_ context.Context, workerAppID string, _ daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.sidecarWorkerAppIDs = append(b.sidecarWorkerAppIDs, workerAppID)
+	if b.sidecarGetErr != nil {
+		return daemon.SidecarGetResponse{}, b.sidecarGetErr
+	}
+	if b.sidecarGetResp == nil {
+		return daemon.SidecarGetResponse{Roles: []daemon.SidecarSessionStatus{}}, nil
+	}
+	return *b.sidecarGetResp, nil
+}
+
+// SidecarReset defaults to the idempotent closed:false answer.
+func (b *memBackend) SidecarReset(_ context.Context, workerAppID string, _ daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.sidecarWorkerAppIDs = append(b.sidecarWorkerAppIDs, workerAppID)
+	if b.sidecarResetErr != nil {
+		return daemon.SidecarResetResponse{}, b.sidecarResetErr
+	}
+	if b.sidecarResetResp == nil {
+		return daemon.SidecarResetResponse{Closed: false}, nil
+	}
+	return *b.sidecarResetResp, nil
 }
 
 func (b *memBackend) EnqueueInterjection(_ context.Context, runID, nodeAddr string, req *node.EnqueueInterjectionReq) (*node.EnqueueInterjectionResp, error) {

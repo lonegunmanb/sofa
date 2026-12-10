@@ -12,6 +12,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/actor/node"
 	"github.com/lonegunmanb/sofa/internal/actor/run"
 	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/internal/worker/daemon"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -431,4 +432,32 @@ func (c *CachingBackend) ResolveVarsForPlan(ctx context.Context, req *config.Res
 		return nil, err
 	}
 	return inner.ResolveVarsForPlan(ctx, req)
+}
+
+// SidecarAsk forwards one read-only sidecar turn to the owning worker daemon. Sidecar state is live
+// in-memory worker state, so it must never be cached or coalesced here.
+func (c *CachingBackend) SidecarAsk(ctx context.Context, workerAppID string, req daemon.SidecarAskRequest) (daemon.SidecarAskResponse, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return daemon.SidecarAskResponse{}, err
+	}
+	return inner.SidecarAsk(ctx, workerAppID, req)
+}
+
+// SidecarGet forwards the live sidecar projection read to the owning worker daemon.
+func (c *CachingBackend) SidecarGet(ctx context.Context, workerAppID string, req daemon.SidecarGetRequest) (daemon.SidecarGetResponse, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return daemon.SidecarGetResponse{}, err
+	}
+	return inner.SidecarGet(ctx, workerAppID, req)
+}
+
+// SidecarReset forwards the sidecar teardown to the owning worker daemon.
+func (c *CachingBackend) SidecarReset(ctx context.Context, workerAppID string, req daemon.SidecarResetRequest) (daemon.SidecarResetResponse, error) {
+	inner, err := c.innerOrErr()
+	if err != nil {
+		return daemon.SidecarResetResponse{}, err
+	}
+	return inner.SidecarReset(ctx, workerAppID, req)
 }

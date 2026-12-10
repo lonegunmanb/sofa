@@ -162,10 +162,16 @@ func (c *wsClient) wantsTopic(topic string) bool {
 // dropped under backpressure because they are individually replaceable by the next frame or the
 // node-log REST tail.
 func isDroppableStreamingFrame(ev WSEvent) bool {
-	if ev.Topic != daemon.EventsTopic {
+	switch ev.Topic {
+	case daemon.SidecarEventsTopic:
+		// Only the incremental sidecar frames are disposable: the control frames carry the turn
+		// lifecycle and the final scrubbed answer, so they must never be dropped.
+		return ev.Type == daemon.SidecarEventDelta || ev.Type == daemon.SidecarEventReasoningDelta
+	case daemon.EventsTopic:
+		return strings.HasSuffix(ev.Type, "_delta") || ev.Type == "tool_shell_output"
+	default:
 		return false
 	}
-	return strings.HasSuffix(ev.Type, "_delta") || ev.Type == "tool_shell_output"
 }
 
 // Close closes all active subscriber streams.
@@ -200,6 +206,9 @@ func (h *WSHub) HandlePubSubEvent(_ context.Context, topic string, rawData []byt
 	}
 	if topic == registry.DefaultWorkerEventsTopic {
 		return h.handleWorkerLifecycleEvent(topic, trimmed)
+	}
+	if topic == daemon.SidecarEventsTopic {
+		return h.handleSidecarEvent(topic, trimmed)
 	}
 	var meta struct {
 		RunID     string     `json:"run_id"`
@@ -264,6 +273,34 @@ func (h *WSHub) handleWorkerLifecycleEvent(topic, trimmed string) error {
 	return nil
 }
 
+// handleSidecarEvent fans one sofa.node.sidecar payload out. Sidecar traffic is delta-granular and
+// lives on its own topic, so it is projected explicitly: SidecarEvent.Kind becomes the WSEvent type
+// and the run scope is always the emitting node's run.
+func (h *WSHub) handleSidecarEvent(topic, trimmed string) error {
+	var ev daemon.SidecarEvent
+	if err := json.Unmarshal([]byte(trimmed), &ev); err != nil {
+		return fmt.Errorf("server: decode sidecar event on %q: %w", topic, err)
+	}
+	ts := ev.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	var epoch uint64
+	if ev.Epoch > 0 {
+		epoch = uint64(ev.Epoch)
+	}
+	h.Publish(WSEvent{
+		Topic:     topic,
+		Type:      ev.Kind,
+		RunID:     ev.RunID,
+		NodeAddr:  ev.NodeAddr,
+		Epoch:     epoch,
+		Timestamp: ts.UTC(),
+		Payload:   json.RawMessage(trimmed),
+	})
+	return nil
+}
+
 // observeForEvents maps one raw pubsub frame onto the ingestor's projections. It is deliberately
 // best-effort: the journal is an observability sidecar, not a control-plane dependency, so a decode
 // or actor error is swallowed instead of redelivering the whole topic message.
@@ -272,6 +309,10 @@ func (s *Server) observeForEvents(ctx context.Context, topic string, rawData []b
 		return
 	}
 	switch topic {
+	case daemon.SidecarEventsTopic:
+		// The read-only sidecar conversation is live, delta-granular and never archived, so it must
+		// never append to the SEP-3415 journal.
+		return
 	case daemonEventsTopicName:
 		var frame struct {
 			Kind                string     `json:"kind"`
@@ -410,6 +451,11 @@ func (s *Server) pubSubSubscriptions() []pubSubSubscription {
 		// the same worker transition.
 		{topic: registry.DefaultWorkerEventsTopic, route: "/pubsub/sofa-worker-events", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
 			return false, s.HandlePubSubEvent(ctx, registry.DefaultWorkerEventsTopic, e.RawData)
+		}},
+		// The read-only sidecar conversation rides its own topic: it is delta-granular, lossy by
+		// design and never shares the node log topic.
+		{topic: daemon.SidecarEventsTopic, route: "/pubsub/sofa-node-sidecar", handle: func(ctx context.Context, e *common.TopicEvent) (bool, error) {
+			return false, s.HandlePubSubEvent(ctx, daemon.SidecarEventsTopic, e.RawData)
 		}},
 	}
 	if s.cfg.RelayBus != nil {
