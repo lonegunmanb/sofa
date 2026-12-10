@@ -88,6 +88,18 @@ func (writeFakeReadService) MCPWorkerCapacity(context.Context) (json.RawMessage,
 	return nil, nil
 }
 
+func (writeFakeReadService) MCPSidecarAsk(context.Context, mcpserver.SidecarAskQuery) (*mcpserver.SidecarAskResult, error) {
+	return nil, nil
+}
+
+func (writeFakeReadService) MCPSidecarGet(context.Context, mcpserver.SidecarGetQuery) (*mcpserver.SidecarStatusView, error) {
+	return nil, nil
+}
+
+func (writeFakeReadService) MCPSidecarReset(context.Context, mcpserver.SidecarResetQuery) (*mcpserver.SidecarResetResult, error) {
+	return nil, nil
+}
+
 func (f *writeFakeService) MCPMintPlanUpload(_ context.Context, q mcpserver.MintUploadQuery) (*mcpserver.MintUploadResult, error) {
 	f.record(q)
 	if f.fuse != nil {

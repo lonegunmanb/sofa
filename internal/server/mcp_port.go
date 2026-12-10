@@ -16,6 +16,8 @@ import (
 	"github.com/lonegunmanb/sofa/internal/git"
 	"github.com/lonegunmanb/sofa/internal/mcpserver"
 	"github.com/lonegunmanb/sofa/internal/session"
+	"github.com/lonegunmanb/sofa/internal/worker/daemon"
+	"github.com/lonegunmanb/sofa/internal/worker/runner"
 )
 
 // This file is the MCP port: it projects the control plane onto the read-only `mcpserver.Service`
@@ -458,4 +460,184 @@ func degradedWorkerCapacity(reason string) json.RawMessage {
 		return json.RawMessage(`{"workers":[],"pending_claims":[],"unavailable":true}`)
 	}
 	return payload
+}
+
+// --------------------------------------------------------------------------- sidecar ports
+
+// MCPSidecarAsk opens one read-only sidecar turn on the worker that owns the node.
+//
+// Question and LLMQuestion stay separate end to end: the raw question is what the REST GET and
+// sofa_sidecar_get display, while LLMQuestion is the fenced prompt the worker hands to RunTurn. A
+// sidecar fork can never mutate main-line node state, so no MCP fuse gates this call.
+func (s *Server) MCPSidecarAsk(ctx context.Context, q mcpserver.SidecarAskQuery) (*mcpserver.SidecarAskResult, error) {
+	question := strings.TrimSpace(q.Question)
+	if question == "" {
+		return nil, invalidParamsError("question is required")
+	}
+	role := strings.ToLower(strings.TrimSpace(q.SessionRole))
+	if role != "" && role != runner.SidecarRoleWork && role != runner.SidecarRoleQC {
+		return nil, invalidParamsError(fmt.Sprintf("session_role must be empty, %q or %q", runner.SidecarRoleWork, runner.SidecarRoleQC))
+	}
+	if s.cfg.Backend == nil {
+		return nil, mcpSidecarError(codeWorkerUnavailable, errMCPBackendUnavailable.Error())
+	}
+
+	res := s.resolveSidecarTarget(ctx, q.RunID, q.NodeAddr)
+	if res.code != "" {
+		return nil, mcpSidecarError(res.code, res.msg)
+	}
+	if !res.servable {
+		if res.nonWorker {
+			return nil, mcpSidecarError(codeUnsupportedCapability, "sidecar ask is only available on a worker node")
+		}
+		return nil, mcpSidecarError(codeNodeNotRunning,
+			"node is not running with a live worker lease, so it cannot serve a sidecar turn")
+	}
+
+	resp, err := s.cfg.Backend.SidecarAsk(ctx, res.target.workerAppID, daemon.SidecarAskRequest{
+		RunID:       res.target.runID,
+		NodeAddr:    res.target.nodeAddr,
+		Epoch:       res.target.epoch,
+		Question:    question,
+		LLMQuestion: strings.TrimSpace(q.LLMQuestion),
+		SessionRole: role,
+		Reset:       q.Reset,
+	})
+	if err != nil {
+		return nil, mcpSidecarBackendError(err)
+	}
+	return &mcpserver.SidecarAskResult{
+		TurnID:           resp.TurnID,
+		SidecarSessionID: resp.SidecarSessionID,
+		SourceRole:       resp.SourceRole,
+		SourceSessionID:  resp.SourceSessionID,
+	}, nil
+}
+
+// MCPSidecarGet projects the live capability and in-memory history of one node's sidecar. A node
+// that exists but cannot serve a sidecar answers the optimistic-empty projection, exactly like the
+// REST GET, so a caller learns the capability is absent instead of receiving an error.
+func (s *Server) MCPSidecarGet(ctx context.Context, q mcpserver.SidecarGetQuery) (*mcpserver.SidecarStatusView, error) {
+	if s.cfg.Backend == nil {
+		return nil, mcpSidecarError(codeWorkerUnavailable, errMCPBackendUnavailable.Error())
+	}
+	res := s.resolveSidecarTarget(ctx, q.RunID, q.NodeAddr)
+	if res.code != "" {
+		return nil, mcpSidecarError(res.code, res.msg)
+	}
+	if !res.servable {
+		return &mcpserver.SidecarStatusView{
+			RunID:    strings.TrimSpace(q.RunID),
+			NodeAddr: strings.TrimSpace(q.NodeAddr),
+			Roles:    []mcpserver.SidecarRoleView{},
+			Turns:    []mcpserver.SidecarTurnView{},
+		}, nil
+	}
+
+	resp, err := s.cfg.Backend.SidecarGet(ctx, res.target.workerAppID, daemon.SidecarGetRequest{
+		RunID:    res.target.runID,
+		NodeAddr: res.target.nodeAddr,
+		Epoch:    res.target.epoch,
+	})
+	if err != nil {
+		return nil, mcpSidecarBackendError(err)
+	}
+	return toMCPSidecarStatusView(res.target, resp), nil
+}
+
+// MCPSidecarReset tears one node's live sidecar session down. It is idempotent: a dead node, a
+// non-worker node and a node without a live sidecar all answer {closed: false}.
+func (s *Server) MCPSidecarReset(ctx context.Context, q mcpserver.SidecarResetQuery) (*mcpserver.SidecarResetResult, error) {
+	if s.cfg.Backend == nil {
+		return nil, mcpSidecarError(codeWorkerUnavailable, errMCPBackendUnavailable.Error())
+	}
+	res := s.resolveSidecarTarget(ctx, q.RunID, q.NodeAddr)
+	if res.code != "" {
+		return nil, mcpSidecarError(res.code, res.msg)
+	}
+	if !res.servable {
+		return &mcpserver.SidecarResetResult{Closed: false}, nil
+	}
+
+	resp, err := s.cfg.Backend.SidecarReset(ctx, res.target.workerAppID, daemon.SidecarResetRequest{
+		RunID:    res.target.runID,
+		NodeAddr: res.target.nodeAddr,
+		Epoch:    res.target.epoch,
+	})
+	if err != nil {
+		return nil, mcpSidecarBackendError(err)
+	}
+	return &mcpserver.SidecarResetResult{Closed: resp.Closed}, nil
+}
+
+// toMCPSidecarStatusView converts the worker DTO into the package-local MCP projection. Slices are
+// normalized to non-nil so an MCP client can always iterate them.
+func toMCPSidecarStatusView(target *sidecarTarget, resp daemon.SidecarGetResponse) *mcpserver.SidecarStatusView {
+	view := &mcpserver.SidecarStatusView{
+		RunID:      target.runID,
+		NodeAddr:   target.nodeAddr,
+		Running:    resp.Running,
+		Supported:  resp.Supported,
+		SessionID:  resp.SessionID,
+		ActiveRole: resp.ActiveRole,
+		Roles:      make([]mcpserver.SidecarRoleView, 0, len(resp.Roles)),
+		Turns:      make([]mcpserver.SidecarTurnView, 0, len(resp.Turns)),
+	}
+	for _, role := range resp.Roles {
+		view.Roles = append(view.Roles, mcpserver.SidecarRoleView{
+			SessionID:           role.SessionID,
+			Role:                role.Role,
+			SupportsSessionFork: role.SupportsSessionFork,
+			Active:              role.Active,
+		})
+	}
+	for _, turn := range resp.Turns {
+		view.Turns = append(view.Turns, mcpserver.SidecarTurnView{
+			TurnID:           turn.TurnID,
+			SidecarSessionID: turn.SidecarSessionID,
+			SourceRole:       turn.SourceRole,
+			SourceSessionID:  turn.SourceSessionID,
+			Question:         turn.Question,
+			Answer:           turn.Answer,
+			Status:           turn.Status,
+			Error:            turn.Error,
+		})
+	}
+	return view
+}
+
+// mcpSidecarError wraps a frozen REST sidecar code into the structured MCP rejection the tool layer
+// converts into JSON-RPC -32026 with the code in `data.code`.
+func mcpSidecarError(code, message string) error {
+	return mcpserver.NewSidecarError(code, message)
+}
+
+// mcpSidecarBackendError maps a worker rejection onto the frozen REST codes. A *SidecarRPCError is a
+// business rejection carried inside a successful RPC; anything else is a transport failure.
+func mcpSidecarBackendError(err error) error {
+	if err == nil {
+		return nil
+	}
+	var rpcErr *daemon.SidecarRPCError
+	if !errors.As(err, &rpcErr) {
+		return mcpSidecarError(codeWorkerUnavailable, err.Error())
+	}
+	msg := strings.TrimSpace(rpcErr.Message)
+	if msg == "" {
+		msg = rpcErr.Error()
+	}
+	code := codeWorkerUnavailable
+	switch rpcErr.Code {
+	case daemon.SidecarErrorInvalidArgument:
+		code = codeInvalidArgument
+	case daemon.SidecarErrorSessionNotFound:
+		code = codeSessionNotFound
+	case daemon.SidecarErrorNodeNotRunning:
+		code = codeNodeNotRunning
+	case daemon.SidecarErrorBusy:
+		code = codeSidecarBusy
+	case daemon.SidecarErrorUnsupported:
+		code = codeUnsupportedCapability
+	}
+	return mcpSidecarError(code, msg)
 }

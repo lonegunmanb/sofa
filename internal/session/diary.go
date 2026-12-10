@@ -211,6 +211,25 @@ func FormatInterjectionForLLM(item HumanInterjection) string {
 	return message
 }
 
+// sidecarClosingTag matches every case-insensitive prefix of the sidecar question fence's closing
+// tag so a hostile MCP payload cannot terminate the fence early.
+var sidecarClosingTag = regexp.MustCompile(`(?i)</mcp_agent_`)
+
+// FormatSidecarQuestionForLLM returns the prompt body of one sidecar question. MCP-authored
+// questions are wrapped in a provenance fence whose embedded closing-tag sequences are neutered;
+// human questions stay raw. The raw text is the only form ever persisted or returned to callers.
+func FormatSidecarQuestionForLLM(question string, source CallerSource) string {
+	question = strings.TrimSpace(question)
+	if source.EffectiveKind() != CallerKindMCP {
+		return question
+	}
+	escaped := sidecarClosingTag.ReplaceAllStringFunc(question, func(match string) string {
+		return `<\` + match[1:]
+	})
+	return fmt.Sprintf("<mcp_agent_question client=%q>\n%s\n</mcp_agent_question>",
+		SanitizeClientName(source.ClientName), escaped)
+}
+
 // Decision protocol quotas. They are exported so the dashboard, the decision command center, and
 // the node-side validators all enforce one ceiling instead of drifting apart.
 const (

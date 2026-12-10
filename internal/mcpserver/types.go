@@ -12,6 +12,7 @@ package mcpserver
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
 	"github.com/lonegunmanb/sofa/internal/actor/config"
@@ -67,6 +68,10 @@ type Service interface {
 	MCPUpsertVars(ctx context.Context, q UpsertVarsQuery) (*VarsWriteResult, error)
 	MCPDeleteVar(ctx context.Context, q DeleteVarQuery) (*VarsWriteResult, error)
 	MCPUpdateWorkerTaints(ctx context.Context, q UpdateWorkerTaintsQuery) (*WorkerTaintsResult, error)
+
+	MCPSidecarAsk(ctx context.Context, q SidecarAskQuery) (*SidecarAskResult, error)
+	MCPSidecarGet(ctx context.Context, q SidecarGetQuery) (*SidecarStatusView, error)
+	MCPSidecarReset(ctx context.Context, q SidecarResetQuery) (*SidecarResetResult, error)
 }
 
 // CallerIdentity is the trusted caller provenance derived from the MCP handshake. The server port
@@ -374,4 +379,103 @@ type ArtifactProjection struct {
 	RunID    string
 	NodeAddr string
 	Artifact artifact.PublishedArtifact
+}
+
+// --------------------------------------------------------------------------- sidecar ports
+
+// SidecarAskQuery asks the control plane to open one read-only sidecar turn on a worker node.
+//
+// Question stays verbatim: it is what the operator typed and what the dashboard, the REST GET and
+// sofa_sidecar_get must display. LLMQuestion is the fenced prompt the worker hands to RunTurn, so a
+// fence can never leak into the persisted record.
+type SidecarAskQuery struct {
+	RunID       string         `json:"run_id"`
+	NodeAddr    string         `json:"node_addr"`
+	Question    string         `json:"question"`
+	LLMQuestion string         `json:"llm_question,omitempty"`
+	SessionRole string         `json:"session_role,omitempty"`
+	Reset       bool           `json:"reset,omitempty"`
+	Caller      CallerIdentity `json:"caller,omitempty"`
+}
+
+// SidecarAskResult acknowledges one accepted sidecar turn.
+type SidecarAskResult struct {
+	TurnID           string `json:"turn_id"`
+	SidecarSessionID string `json:"sidecar_session_id,omitempty"`
+	SourceRole       string `json:"source_role,omitempty"`
+	SourceSessionID  string `json:"source_session_id,omitempty"`
+}
+
+// SidecarGetQuery reads the live sidecar projection of one node execution.
+type SidecarGetQuery struct {
+	RunID    string `json:"run_id"`
+	NodeAddr string `json:"node_addr"`
+}
+
+// SidecarRoleView is one forkable live harness session of the node.
+type SidecarRoleView struct {
+	SessionID           string `json:"session_id"`
+	Role                string `json:"role"`
+	SupportsSessionFork bool   `json:"supports_session_fork"`
+	Active              bool   `json:"active"`
+}
+
+// SidecarTurnView is the in-memory record of one sidecar turn. Question is always the raw
+// operator text, never the fenced prompt.
+type SidecarTurnView struct {
+	TurnID           string `json:"turn_id"`
+	SidecarSessionID string `json:"sidecar_session_id,omitempty"`
+	SourceRole       string `json:"source_role,omitempty"`
+	SourceSessionID  string `json:"source_session_id,omitempty"`
+	Question         string `json:"question,omitempty"`
+	Answer           string `json:"answer,omitempty"`
+	Status           string `json:"status"`
+	Error            string `json:"error,omitempty"`
+}
+
+// SidecarStatusView is the read-only projection of one node's sidecar state. Roles and Turns are
+// always non-nil so a client can iterate them without a nil check.
+type SidecarStatusView struct {
+	RunID      string            `json:"run_id,omitempty"`
+	NodeAddr   string            `json:"node_addr,omitempty"`
+	Running    bool              `json:"running"`
+	Supported  bool              `json:"supported"`
+	SessionID  string            `json:"session_id,omitempty"`
+	ActiveRole string            `json:"active_role,omitempty"`
+	Roles      []SidecarRoleView `json:"roles"`
+	Turns      []SidecarTurnView `json:"turns"`
+}
+
+// SidecarResetQuery tears the live sidecar session of one node execution down.
+type SidecarResetQuery struct {
+	RunID    string `json:"run_id"`
+	NodeAddr string `json:"node_addr"`
+}
+
+// SidecarResetResult reports whether a live sidecar session was torn down.
+type SidecarResetResult struct {
+	Closed bool `json:"closed"`
+}
+
+// SidecarError is a structured sidecar rejection carrying one frozen code. The MCP layer surfaces it
+// as a JSON-RPC error whose message is the code and whose data carries the same code, so a client
+// branches on one string on both the REST and MCP surfaces.
+type SidecarError struct {
+	Code    string `json:"code"`
+	Message string `json:"error,omitempty"`
+}
+
+// NewSidecarError builds a structured sidecar rejection.
+func NewSidecarError(code, message string) *SidecarError {
+	return &SidecarError{Code: code, Message: message}
+}
+
+func (e *SidecarError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if strings.TrimSpace(e.Message) == "" {
+		return e.Code
+	}
+	return e.Code + ": " + e.Message
 }

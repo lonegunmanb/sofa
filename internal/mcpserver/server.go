@@ -158,6 +158,7 @@ func New(cfg Config) (*Handler, error) {
 	registerResources(server, h)
 	registerReadTools(server, h)
 	registerWriteTools(server, h)
+	registerSidecarTools(server, h)
 	server.AddReceivingMiddleware(protocolErrorMiddleware)
 
 	h.httpHandler = mcp.NewStreamableHTTPHandler(
