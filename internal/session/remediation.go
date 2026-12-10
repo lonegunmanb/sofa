@@ -31,6 +31,22 @@ const remediationEscalationGuidance = "stop retrying sofa_checkpoint: the worksp
 const remediationGraceDenialReason = "remediation grace exhausted: call sofa_checkpoint again after " +
 	"fixing the workspace, or call " + ToolSofaRequestDecision + " if the blocker cannot be fixed from inside the workspace"
 
+// pauseEscalationGuidance instructs the Agent to stop retrying sofa_pause and ask the human operator.
+const pauseEscalationGuidance = "stop retrying " + ToolSofaPause + ": the workspace problem was rejected " +
+	"more times than the remediation budget allows, or it cannot be fixed from inside the workspace " +
+	"(for example a rejected git push). Call " + ToolSofaRequestDecision +
+	" with the concrete blocker so the human operator can decide how to proceed."
+
+// pauseRequestedDenialReason is the Gate 2b denial while the controller is waiting for the Agent to
+// hand in its progress through sofa_pause.
+const pauseRequestedDenialReason = "pause requested: call " + ToolSofaPause + " with a structured diary " +
+	"entry (completed, next_steps) to hand control back to the controller before continuing"
+
+// pauseRemediationGraceDenialReason is the Gate 2b denial once the pause grace budget is consumed.
+const pauseRemediationGraceDenialReason = "remediation grace exhausted: call " + ToolSofaPause + " again " +
+	"after fixing the workspace, or call " + ToolSofaRequestDecision +
+	" if the blocker cannot be fixed from inside the workspace"
+
 // RemediationOutcome reports how Gate 2 accounted one workspace rejection.
 type RemediationOutcome struct {
 	// Remediable is false when the failure cannot be fixed from inside the workspace.
@@ -43,19 +59,36 @@ type RemediationOutcome struct {
 	GraceCallsRemaining int
 	// Escalate is true when the Agent must call sofa_request_decision instead of retrying.
 	Escalate bool
+	// PauseRequested reports whether the rejection happened while the controller was waiting for a
+	// pause hand-off, which changes the tool the Agent is told to retry.
+	PauseRequested bool
 }
 
 // Guidance returns the host instruction appended to the rejected checkpoint/complete tool result.
 func (o RemediationOutcome) Guidance() string {
 	if o.Escalate {
+		if o.PauseRequested {
+			return pauseEscalationGuidance
+		}
 		return remediationEscalationGuidance
 	}
 	if o.GraceCallsGranted > 0 {
+		if o.PauseRequested {
+			return fmt.Sprintf("Pause gate granted a remediation grace budget of %d non-pause tool calls "+
+				"(remediable rejection %d of %d before escalation). Fix the workspace — delete generated output or "+
+				"add ignore rules with %s — then call %s again. %s and the board tools stay available.",
+				o.GraceCallsGranted, o.ConsecutiveFailures, maxConsecutiveRemediableWorkspaceFailures,
+				ToolSofaGitignore, ToolSofaPause, ToolSofaRequestDecision)
+		}
 		return fmt.Sprintf("Gate 2 granted a remediation grace budget of %d non-checkpoint tool calls "+
 			"(remediable rejection %d of %d before escalation). Fix the workspace — delete generated output or "+
 			"add ignore rules with %s — then call %s again. %s and terminate tools stay blocked.",
 			o.GraceCallsGranted, o.ConsecutiveFailures, maxConsecutiveRemediableWorkspaceFailures,
 			ToolSofaGitignore, ToolSofaCheckpoint, ToolSofaCompleteWork)
+	}
+	if o.PauseRequested {
+		return fmt.Sprintf("remediation needed: fix the workspace, then call %s again. %s stays blocked until the "+
+			"workspace passes validation.", ToolSofaPause, ToolSofaCompleteWork)
 	}
 	return fmt.Sprintf("remediation needed: fix the workspace, then call %s again. %s stays blocked until the "+
 		"workspace passes validation.", ToolSofaCheckpoint, ToolSofaCompleteWork)
@@ -70,7 +103,7 @@ func (g *GateController) RecordRemediableWorkspaceFailure(remediable bool) Remed
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	out := RemediationOutcome{Remediable: remediable}
+	out := RemediationOutcome{Remediable: remediable, PauseRequested: g.PauseRequested()}
 	if !remediable {
 		g.remediationGraceRemaining = 0
 		g.remediationExhausted = true
@@ -87,7 +120,9 @@ func (g *GateController) RecordRemediableWorkspaceFailure(remediable bool) Remed
 		out.Escalate = true
 		return out
 	}
-	if g.checkpointPending {
+	// The grace budget is only meaningful while a gate is actually locking the repair tools, which is
+	// the case for both the pending checkpoint (Gate 2) and the requested pause (Gate 2b).
+	if g.checkpointPending || out.PauseRequested {
 		g.remediationGraceRemaining = RemediationGraceCalls
 		out.GraceCallsGranted = RemediationGraceCalls
 	}
@@ -105,8 +140,13 @@ func (g *GateController) consumeRemediationGraceLocked() (bool, int) {
 	return true, g.remediationGraceRemaining
 }
 
-// remediationGraceContextLocked renders the grace notice appended to an allowed tool's context.
-func remediationGraceContextLocked(remaining int) string {
+// remediationGraceContextLocked renders the grace notice appended to an allowed tool's context,
+// naming the retry tool of whichever gate granted the budget.
+func (g *GateController) remediationGraceContextLocked(remaining int) string {
+	if g.PauseRequested() {
+		return fmt.Sprintf("remediation grace: %d of %d non-pause calls remain before Pause gate re-locks; "+
+			"fix the workspace and call %s", remaining, RemediationGraceCalls, ToolSofaPause)
+	}
 	return fmt.Sprintf("remediation grace: %d of %d non-checkpoint calls remain before Gate 2 re-locks; "+
 		"fix the workspace and call %s", remaining, RemediationGraceCalls, ToolSofaCheckpoint)
 }
@@ -121,6 +161,19 @@ func (g *GateController) checkpointGateDenialLocked() string {
 		return remediationGraceDenialReason
 	}
 	return checkpointRequiredDenialReason
+}
+
+// pauseGateDenialLocked renders the Gate 2b denial reason, switching to the escalation instruction
+// once the remediation budget is exhausted. The two gates share one budget because they lock the same
+// tools for the same reason: the Agent must hand in a validated diary before it continues.
+func (g *GateController) pauseGateDenialLocked() string {
+	if g.remediationExhausted {
+		return "pause requested: " + pauseEscalationGuidance
+	}
+	if g.consecutiveRemediableFailures > 0 && g.remediationGraceRemaining == 0 {
+		return pauseRemediationGraceDenialReason
+	}
+	return pauseRequestedDenialReason
 }
 
 // checkpointRequiredDenialReason is the original Gate 2 denial used when no remediation has failed.

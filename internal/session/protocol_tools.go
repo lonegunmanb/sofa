@@ -17,6 +17,7 @@ import (
 
 const (
 	ToolSofaCheckpoint      = "sofa_checkpoint"
+	ToolSofaPause           = "sofa_pause"
 	ToolSofaCompleteWork    = "sofa_complete_work"
 	ToolSofaRequestDecision = "sofa_request_decision"
 	ToolSofaPauseForHuman   = "sofa_pause_for_human"
@@ -117,6 +118,13 @@ func WorkProtocolTools(gates *GateController, opts WorkProtocolOptions) ([]runti
 		ParametersJSONSchema: checkpointSchemaJSON(),
 	})
 	handlers[ToolSofaCheckpoint] = gates.WrapHostTool(ToolSofaCheckpoint, HostToolCheckpoint, "", checkpointHandler(gates, opts.WritablePaths))
+
+	specs = append(specs, runtime.HostToolSpec{
+		Name:                 ToolSofaPause,
+		Description:          "Hand control back to the run controller after it requested a pause: persist a structured progress diary and workspace checkpoint, then stop.",
+		ParametersJSONSchema: checkpointSchemaJSON(),
+	})
+	handlers[ToolSofaPause] = gates.WrapHostTool(ToolSofaPause, HostToolHandoff, "", pauseHandler(gates, opts.WritablePaths))
 
 	if !opts.HasCustomTerminate {
 		specs = append(specs, runtime.HostToolSpec{
@@ -444,6 +452,57 @@ func checkpointHandler(gates *GateController, writablePaths []string) runtime.To
 		}
 
 		gates.completeCheckpoint(diary)
+		return modelAcceptedJSON(map[string]any{"accepted": true}), nil
+	}
+}
+
+// pauseHandler implements the cooperative pause hand-off. It is the pause-gate escape hatch, so it
+// must persist exactly what sofa_checkpoint would (the same workspace validation, the same diary
+// accounting) but it only runs while the controller is actually waiting for the pause; otherwise it
+// would let the Agent abandon a run it was never asked to abandon.
+func pauseHandler(gates *GateController, writablePaths []string) runtime.ToolHandler {
+	return func(ctx context.Context, call runtime.ToolInvocation) (runtime.ToolOutput, error) {
+		if !gates.PauseRequested() {
+			return modelProtocolRejection(fmt.Sprintf("%s is only available after the controller requested a pause", ToolSofaPause)), nil
+		}
+
+		var diary DiaryInput
+		if err := decodeStrictJSONObject(call.ArgumentsJSON, &diary); err != nil {
+			return modelProtocolRejection(fmt.Sprintf("invalid %s arguments: %v", ToolSofaPause, err)), nil
+		}
+		if diary.Completed == nil || diary.NextSteps == nil {
+			return modelProtocolRejection(fmt.Sprintf("%s requires both completed and next_steps arrays", ToolSofaPause)), nil
+		}
+		if err := diary.Validate(); err != nil {
+			return modelProtocolRejection(err.Error()), nil
+		}
+
+		unauth, err := gates.hooks.ValidateWorkspaceForHandoff(ctx)
+		if err != nil {
+			// The pause gate grants the same bounded repair budget as Gate 2, so a workspace-limit
+			// rejection stays Agent-fixable while a host-side failure escalates to the human operator.
+			guidance := gates.RecordRemediableWorkspaceFailure(git.IsRemediableWorkspaceFailure(err)).Guidance()
+			return runtime.ToolOutput{
+				ResultType:       runtime.HostToolResultFailure,
+				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("workspace validation error: %v", err), guidance),
+				HandlerError:     err.Error(),
+			}, nil
+		}
+		if len(unauth) > 0 {
+			guidance := gates.RecordRemediableWorkspaceFailure(true).Guidance()
+			return modelProtocolRejection(appendRemediationGuidance(formatUnauthorizedPathsMsg(unauth, writablePaths), guidance)), nil
+		}
+
+		if err := gates.hooks.OnCheckpointRequested(ctx, diary); err != nil {
+			guidance := gates.RecordRemediableWorkspaceFailure(git.IsRemediableWorkspaceFailure(err)).Guidance()
+			return runtime.ToolOutput{
+				ResultType:       runtime.HostToolResultFailure,
+				TextResultForLLM: appendRemediationGuidance(fmt.Sprintf("checkpoint failed: %v", err), guidance),
+				HandlerError:     err.Error(),
+			}, nil
+		}
+
+		gates.completePause(diary)
 		return modelAcceptedJSON(map[string]any{"accepted": true}), nil
 	}
 }
