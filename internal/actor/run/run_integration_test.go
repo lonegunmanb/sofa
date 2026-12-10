@@ -1405,7 +1405,7 @@ worker "step1" {
 		t.Fatalf("first after step was never dispatched across daprd")
 	}
 
-	pauseResp, err := env.runClient.PauseRun(ctx, &run.PauseRunReq{Mode: "planned", Reason: "integration"})
+	pauseResp, err := env.runClient.PauseRun(ctx, &run.PauseRunReq{Reason: "integration"})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPausing, pauseResp.Status,
 		"an in-flight after step must hold the run in PAUSING")

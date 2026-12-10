@@ -214,10 +214,16 @@ type nodeStateRecord struct {
 }
 
 type persistedRunState struct {
-	RunID                 string                                `json:"run_id"`
-	Namespace             string                                `json:"namespace"`
-	Status                RunStatus                             `json:"status"`
-	ManualPaused          bool                                  `json:"manual_paused"`
+	RunID              string    `json:"run_id"`
+	Namespace          string    `json:"namespace"`
+	Status             RunStatus `json:"status"`
+	ManualPaused       bool      `json:"manual_paused"`
+	PauseGraceDeadline time.Time `json:"pause_grace_deadline,omitempty"`
+	PausedAt           time.Time `json:"paused_at,omitempty"`
+	// ResumeQueued records a ResumeRun that arrived while the run was still PAUSING. The resume is
+	// applied by the reconcile turn that observes the settle into PAUSED, so a cooperative hand-in
+	// is never raced by an immediate restart.
+	ResumeQueued          bool                                  `json:"resume_queued,omitempty"`
 	ErrorMessage          string                                `json:"error_message,omitempty"`
 	PlanBlobKey           string                                `json:"plan_blob_key,omitempty"`
 	PlanSHA256            string                                `json:"plan_sha256,omitempty"`
@@ -405,8 +411,13 @@ func (a *RunActor) ReminderCall(reminderName string, _ []byte, _, _ string) {
 		a.unregisterDeleteReminder(ctx)
 		return
 	}
-	if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
+	if isTerminalRunStatus(st.Status) || st.Status == RunStatusDeleting || (st.Status == RunStatusPaused && !pollReminder) {
 		a.unregisterReminder(ctx, reminderName, pollReminder)
+		return
+	}
+	if pollReminder && (st.ManualPaused || st.Status == RunStatusPausing || st.Status == RunStatusPaused) {
+		// A paused run does not poll, but the reminder must stay registered: unregistering it would
+		// make the resume re-arm a new name and lose the step's poll chain.
 		return
 	}
 	if pollReminder && !a.prepareTrapPollReminder(ctx, st, reminderName) {
@@ -1853,6 +1864,16 @@ type cancelMergeAction struct {
 	req          *merge.CancelByRunReq
 }
 
+// pausingTickActions are the RPCs one PAUSING reconcile tick wants to perform after a.mu is
+// released. A tick either re-asks the in-flight workers to hand in (resend) or force-terminates
+// them because the pause grace window expired (force).
+type pausingTickActions struct {
+	force       bool
+	resendNodes []string
+	forceNodes  []string
+	forceMerges []cancelMergeAction
+}
+
 type fallbackAdvanceAction struct {
 	runID           string
 	triggerNodeAddr string
@@ -1922,6 +1943,40 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			return &ReconcileResp{RunID: a.runIDFallback(""), ErrorCode: ErrCodeNotFound, ErrorMessage: "run not found"}, nil
 		}
 		lastSt = st
+
+		if st.Status == RunStatusPaused && st.ResumeQueued {
+			// A ResumeRun that arrived while the run was still PAUSING is applied here, in an owned
+			// reconcile turn: the settle that parked the run and the resume can never interleave, and
+			// the pass continues so the rewound work is dispatched immediately.
+			a.mu.Lock()
+			cur, ok, lErr := a.loadStateLocked(ctx)
+			if lErr != nil {
+				a.mu.Unlock()
+				return nil, lErr
+			}
+			if !ok || cur.Status != RunStatusPaused || !cur.ResumeQueued {
+				a.mu.Unlock()
+				continue
+			}
+			waitingWorkers := a.applyResumeReducerLocked(&cur)
+			if sErr := a.saveStateLocked(ctx, cur); sErr != nil {
+				a.mu.Unlock()
+				return nil, sErr
+			}
+			a.mu.Unlock()
+			a.wakeAnsweredWaitingWorkers(ctx, cur.RunID, waitingWorkers)
+
+			a.mu.Lock()
+			if latest, latestOK, latestErr := a.loadStateLocked(ctx); latestErr == nil && latestOK {
+				cur = latest
+			}
+			a.mu.Unlock()
+			a.syncOperatorAndEvents(ctx, cur)
+			if a.opts.ReminderScheduler != nil && a.ID() != "" {
+				_ = a.opts.ReminderScheduler.EnsureReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder, a.opts.ReconcileInterval, a.opts.ReconcileInterval)
+			}
+			continue
+		}
 
 		if isTerminalRunStatus(st.Status) || st.Status == RunStatusPaused || st.Status == RunStatusDeleting {
 			if a.isAsyncMode() && isTerminalRunStatus(st.Status) {
@@ -2005,6 +2060,12 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 		// Queued reservations whose step is gone go back before any new dispatch competes for
 		// capacity; the call is outside the lock because it is a registry RPC.
 		a.releaseAfterSlotLeases(ctx, planResult.afterSlotReleases)
+
+		// Design D9: the PAUSING tick re-sends the cooperative pause (or force-terminates the
+		// stragglers of an expired grace window). Every Node/Merge RPC stays outside a.mu.
+		if tick := planResult.pausingTick; tick.force || len(tick.resendNodes) > 0 {
+			st = a.executePausingTickActions(ctx, st, tick)
+		}
 
 		// The pending Git operations are durable now: hand them to the dispatcher so the slow
 		// remote work happens outside this turn and the callback resumes the node.
@@ -2483,7 +2544,10 @@ type reconcilePlanResult struct {
 	// afterSlotReleases are queued after-chain slot lease keys this pass proved stale. They are
 	// released right after the actor lock is released.
 	afterSlotReleases []string
-	mutated           bool
+	// pausingTick carries the PAUSING resend / grace-expiry intents of this pass. They are executed
+	// right after the actor lock is released, never inside the planning pass.
+	pausingTick pausingTickActions
+	mutated     bool
 	// persist forces a state write without waking the reconciler loop. Arming a trap step must
 	// survive a crash but must never spin `Reconcile`.
 	persist       bool
@@ -2592,6 +2656,20 @@ func (a *RunActor) planReconcileActionsLocked(
 			st.Status = RunStatusPaused
 			res.mutated = true
 			res.statusChanged = true
+		}
+		if st.Status == RunStatusPausing {
+			// Design D9: the reconcile reminder is the only clock. Re-ask every in-flight worker on
+			// each tick, or force-terminate the stragglers once the pause grace window expired.
+			res.pausingTick = a.pausingTickActionsLocked(st)
+			if res.pausingTick.force {
+				res.mutated = true
+				res.statusChanged = true
+			}
+		}
+		if st.Status == RunStatusPaused && st.ResumeQueued {
+			// The settle observed inside this very pass hands the run over to the queued resume, so
+			// the caller replays the loop instead of returning a PAUSED the operator already undid.
+			a.reconcileWake = true
 		}
 		return res, nil
 	}
@@ -4563,7 +4641,9 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			if (st.ManualPaused || st.Status == RunStatusPausing) && !hasInFlightExecution(&st) {
 				st.Status = RunStatusPaused
 			}
-			shouldReconcile = !st.ManualPaused
+			// A queued resume makes the settle reactive again: the reconcile turn must observe the
+			// PAUSED state and apply the resume instead of leaving the run parked.
+			shouldReconcile = !st.ManualPaused || (st.Status == RunStatusPaused && st.ResumeQueued)
 
 		case node.StatusSucceeded:
 			rec.Status = node.StatusSucceeded
@@ -4787,7 +4867,7 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 	}
 	a.mu.Unlock()
 
-	if statusChanged {
+	if statusChanged && !(st.Status == RunStatusPaused && st.ResumeQueued) {
 		a.syncOperatorAndEvents(ctx, st)
 	}
 	if nodeEventChanged != nil {
@@ -5418,18 +5498,26 @@ func (a *RunActor) scheduleReconcileReminder(ctx context.Context) {
 	)
 }
 
-// PauseRun handles mode="planned" (PAUSING until active workers finish) and mode="immediate" (abort active workers).
+// PauseRun transitions the Run into PAUSING (running sessions are asked to hand in their work) or
+// straight into PAUSED when nothing is in flight. Immediate skips the cooperative hand-in and
+// force-terminates every in-flight worker, reproducing the former `immediate` pause.
 func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunResp, error) {
 	if req == nil {
-		req = &PauseRunReq{Mode: "planned"}
+		req = &PauseRunReq{}
 	}
-	mode := strings.ToLower(strings.TrimSpace(req.Mode))
-	if mode == "" {
-		mode = "planned"
+	if req.Immediate && req.GraceSeconds != nil {
+		return &PauseRunResp{
+			ErrorCode:    ErrCodeInvalidInput,
+			ErrorMessage: "immediate and grace_seconds are mutually exclusive",
+		}, nil
 	}
-	if mode != "planned" && mode != "immediate" {
-		return &PauseRunResp{ErrorCode: ErrCodeInvalidInput, ErrorMessage: fmt.Sprintf("invalid pause mode %q", req.Mode)}, nil
+	if req.GraceSeconds != nil && *req.GraceSeconds <= 0 {
+		return &PauseRunResp{
+			ErrorCode:    ErrCodeInvalidInput,
+			ErrorMessage: fmt.Sprintf("invalid grace_seconds %d (must be > 0)", *req.GraceSeconds),
+		}, nil
 	}
+	force := req.Immediate
 
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
@@ -5460,28 +5548,49 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 		}, nil
 	}
 
+	prev := st.Status
 	st.ManualPaused = true
+	// An operator pause cancels a resume that was still queued: the last intent wins, so a stop
+	// that races a resume must leave the run parked instead of resurrecting it.
+	st.ResumeQueued = false
+	// The grace deadline belongs to ONE pause session (design D14): a fresh session clears any stale
+	// deadline, a re-entrant pause keeps it unless the caller supplies a new value, and the forced
+	// path never leaves a deadline behind.
+	switch {
+	case force:
+		st.PauseGraceDeadline = time.Time{}
+	case req.GraceSeconds != nil:
+		st.PauseGraceDeadline = a.opts.Clock().Add(time.Duration(*req.GraceSeconds) * time.Second)
+	case prev != RunStatusPausing:
+		st.PauseGraceDeadline = time.Time{}
+	}
+	if prev != RunStatusPausing && prev != RunStatusPaused {
+		st.PausedAt = a.opts.Clock()
+	}
+
 	var toPause []string
 	var toCancel []cancelMergeAction
 	for canon, rec := range st.Nodes {
-		if rec.Kind == "worker" && isNodeSlotActive(rec.Status) {
+		// A host whose own work already finished is only projected as RUNNING because its `after`
+		// chain is outstanding; it holds no worker execution, so pausing it is meaningless.
+		if rec.Kind == "worker" && isNodeSlotActive(rec.Status) && !hasIncompleteAfterChain(rec) {
 			toPause = append(toPause, canon)
 		}
-		if mode == "immediate" && rec.Kind == "merge" && rec.RepoURL != "" && rec.TargetBranch != "" {
+		if force && rec.Kind == "merge" && rec.RepoURL != "" && rec.TargetBranch != "" {
 			toCancel = append(toCancel, cancelMergeAction{
 				repoURL:      rec.RepoURL,
 				targetBranch: rec.TargetBranch,
 				req: &merge.CancelByRunReq{
 					RunID:         st.RunID,
 					MergeNodeAddr: canon,
-					Reason:        "pause:immediate",
+					Reason:        "pause:force",
 				},
 			})
 		}
 	}
 	sort.Strings(toPause)
 
-	if mode == "immediate" || !hasInFlightExecution(&st) {
+	if force || !hasInFlightExecution(&st) {
 		st.Status = RunStatusPaused
 	} else {
 		st.Status = RunStatusPausing
@@ -5492,47 +5601,43 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	}
 	a.mu.Unlock()
 
-	for _, canon := range toPause {
-		resp, pErr := a.opts.NodeController.PauseNode(ctx, st.RunID, canon, &node.PauseNodeReq{
-			Mode:   mode,
-			Reason: req.Reason,
-		})
-		if pErr == nil && resp != nil {
-			a.updateNodeEpochFromRPC(ctx, canon, resp.Epoch, resp.Status)
-		}
-	}
-	for _, cm := range toCancel {
-		_, _ = a.opts.MergeController.CancelByRun(ctx, cm.repoURL, cm.targetBranch, cm.req)
-		if cm.req.MergeNodeAddr != "" {
-			a.mu.Lock()
-			cur, ok, lErr := a.loadStateLocked(ctx)
-			if lErr == nil && ok {
-				if mRec := cur.Nodes[cm.req.MergeNodeAddr]; mRec != nil {
-					for src, status := range mRec.EnqueuedSources {
-						if status != "MERGED" {
-							delete(mRec.EnqueuedSources, src)
-							delete(mRec.MergeCandidates, src)
-						}
-					}
-					_ = a.saveStateLocked(ctx, cur)
-				}
-			}
-			a.mu.Unlock()
-		}
+	a.pauseWorkers(ctx, st.RunID, toPause, force, req.Reason)
+	if force {
+		a.forcePauseMerges(ctx, toCancel)
 	}
 
+	// Re-read the authoritative state: NodeActor.PauseNode settles QUEUED_SLOT/PENDING nodes without
+	// emitting an event, so a pause whose only in-flight work was queued must converge here instead of
+	// waiting for the next reconcile tick.
+	var needWake bool
 	a.mu.Lock()
 	cur, ok, _ := a.loadStateLocked(ctx)
 	if ok {
-		if mode == "immediate" {
+		if force {
 			cur.Status = RunStatusPaused
+			cur.PauseGraceDeadline = time.Time{}
+			_ = a.saveStateLocked(ctx, cur)
+		} else if cur.Status == RunStatusPausing && !hasInFlightExecution(&cur) {
+			cur.Status = RunStatusPaused
+			cur.PauseGraceDeadline = time.Time{}
 			_ = a.saveStateLocked(ctx, cur)
 		}
 		st = cur
+		needWake = cur.Status == RunStatusPaused && cur.ResumeQueued
 	}
 	a.mu.Unlock()
 
-	a.syncOperatorAndEvents(ctx, st)
+	if needWake {
+		// The settle this call performed must be consumed by the reconciler: it never runs on the
+		// caller's stack, so the PAUSING -> PAUSED -> RUNNING sequence stays inside reconcile turns.
+		if a.isAsyncMode() {
+			a.wakeReconcileAsync(ctx, "pause_settle")
+		} else {
+			_, _ = a.Reconcile(ctx, &ReconcileReq{Reason: "pause_settle"})
+		}
+	} else {
+		a.syncOperatorAndEvents(ctx, st)
+	}
 	return &PauseRunResp{
 		Paused: st.Status == RunStatusPaused || st.Status == RunStatusPausing,
 		RunID:  st.RunID,
@@ -5540,8 +5645,122 @@ func (a *RunActor) PauseRun(ctx context.Context, req *PauseRunReq) (*PauseRunRes
 	}, nil
 }
 
+// pausingTickActionsLocked computes the PAUSING tick intents. It is a pure calculation that issues
+// no RPC and is called with a.mu held: the resend covers daemon restarts, lost packets and a failed
+// initial PauseNode RPC, while an expired PauseGraceDeadline forces the stragglers and converges the
+// run in the same save (design D9).
+func (a *RunActor) pausingTickActionsLocked(st *persistedRunState) pausingTickActions {
+	var tick pausingTickActions
+	if st == nil || st.Status != RunStatusPausing {
+		return tick
+	}
+	var active []string
+	for canon, rec := range st.Nodes {
+		// A host whose own work already finished and is only projected as RUNNING because its
+		// `after` chain is outstanding holds no worker execution: never re-ask or kill it.
+		if rec.Kind == "worker" && isNodeSlotActive(rec.Status) && !hasIncompleteAfterChain(rec) {
+			active = append(active, canon)
+		}
+	}
+	sort.Strings(active)
+
+	expired := !st.PauseGraceDeadline.IsZero() && !a.opts.Clock().Before(st.PauseGraceDeadline)
+	if !expired {
+		tick.resendNodes = active
+		return tick
+	}
+
+	tick.force = true
+	tick.forceNodes = active
+	for canon, rec := range st.Nodes {
+		// Queued merge tickets are never cancelled by a cooperative pause (design D10); only the
+		// forced grace-expiry path reproduces the Pause Immediate cancellation.
+		if rec.Kind == "merge" && rec.RepoURL != "" && rec.TargetBranch != "" {
+			tick.forceMerges = append(tick.forceMerges, cancelMergeAction{
+				repoURL:      rec.RepoURL,
+				targetBranch: rec.TargetBranch,
+				req: &merge.CancelByRunReq{
+					RunID:         st.RunID,
+					MergeNodeAddr: canon,
+					Reason:        "pause:grace_expired",
+				},
+			})
+		}
+	}
+	st.PauseGraceDeadline = time.Time{}
+	st.Status = RunStatusPaused
+	return tick
+}
+
+// executePausingTickActions runs the tick outside a.mu. A forced tick reloads the state it just
+// mutated: updateNodeEpochFromRPC writes storage only, so the planner snapshot would otherwise
+// publish a PAUSED run whose node records still look alive.
+func (a *RunActor) executePausingTickActions(ctx context.Context, st persistedRunState, tick pausingTickActions) persistedRunState {
+	if tick.force {
+		a.pauseWorkers(ctx, st.RunID, tick.forceNodes, true, "pause_grace_expired")
+		if len(tick.forceMerges) > 0 && a.opts.MergeController != nil {
+			a.forcePauseMerges(ctx, tick.forceMerges)
+		}
+		a.mu.Lock()
+		cur, ok, err := a.loadStateLocked(ctx)
+		a.mu.Unlock()
+		if err != nil || !ok {
+			return st
+		}
+		a.syncOperatorAndEvents(ctx, cur)
+		return cur
+	}
+	a.pauseWorkers(ctx, st.RunID, tick.resendNodes, false, "pause_resend")
+	return st
+}
+
+// pauseWorkers asks every collected worker host to hand in its work. The RPC is idempotent, so a
+// repeated pause re-sends it, and a forced pause aborts the container instead. Node-side errors are
+// deliberately ignored: the run state already carries the pause intent and reconcile re-drives it.
+func (a *RunActor) pauseWorkers(ctx context.Context, runID string, toPause []string, force bool, reason string) {
+	if a.opts.NodeController == nil {
+		return
+	}
+	for _, canon := range toPause {
+		resp, pErr := a.opts.NodeController.PauseNode(ctx, runID, canon, &node.PauseNodeReq{
+			Force:  force,
+			Reason: reason,
+		})
+		if pErr == nil && resp != nil {
+			a.updateNodeEpochFromRPC(ctx, canon, resp.Epoch, resp.Status)
+		}
+	}
+}
+
+// forcePauseMerges reproduces the forced-termination half of a pause for merge hosts: it cancels
+// every ticket the MergeActor still holds for the run and drops the candidates that never merged.
+// It is shared with the grace-expiry path of slice 165.
+func (a *RunActor) forcePauseMerges(ctx context.Context, toCancel []cancelMergeAction) {
+	for _, cm := range toCancel {
+		_, _ = a.opts.MergeController.CancelByRun(ctx, cm.repoURL, cm.targetBranch, cm.req)
+		if cm.req.MergeNodeAddr == "" {
+			continue
+		}
+		a.mu.Lock()
+		cur, ok, lErr := a.loadStateLocked(ctx)
+		if lErr == nil && ok {
+			if mRec := cur.Nodes[cm.req.MergeNodeAddr]; mRec != nil {
+				for src, status := range mRec.EnqueuedSources {
+					if status != "MERGED" {
+						delete(mRec.EnqueuedSources, src)
+						delete(mRec.MergeCandidates, src)
+					}
+				}
+				_ = a.saveStateLocked(ctx, cur)
+			}
+		}
+		a.mu.Unlock()
+	}
+}
+
 // ResumeRun clears manual pause, resets paused/failed workers back to PENDING (leaving checkpoints intact),
-// and triggers reconciliation.
+// and triggers reconciliation. A run that is still PAUSING cannot be resumed on this turn: the queued
+// intent is persisted instead and applied by the reconcile pass that observes the settle into PAUSED.
 func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunResp, error) {
 	a.mu.Lock()
 	st, exists, err := a.loadStateLocked(ctx)
@@ -5562,86 +5781,36 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 			ErrorMessage: fmt.Sprintf("cannot resume run in state %s", st.Status),
 		}, nil
 	}
-
-	st.ManualPaused = false
-	st.Status = RunStatusRunning
-	st.ErrorMessage = ""
-	var waitingWorkers []string
-	for canon, rec := range st.Nodes {
-		for i := range rec.AfterSteps {
-			if rec.AfterSteps[i].Status == node.StatusRunning || rec.AfterSteps[i].Status == node.StatusQueuedSlot {
-				rec.AfterSteps[i].Status = node.StatusPending
-			}
+	if st.Status == RunStatusPausing {
+		// The grace deadline stays armed: a straggler that never hands in must still be terminated
+		// by the deadline pass, and only then does the queued resume become applicable.
+		st.ResumeQueued = true
+		if sErr := a.saveStateLocked(ctx, st); sErr != nil {
+			a.mu.Unlock()
+			return nil, sErr
 		}
-		if rec.Status == node.StatusPaused || rec.Status == node.StatusFailed {
-			rec.Status = node.StatusPending
-			rec.ErrorMessage = ""
-		} else if rec.Kind == "worker" && rec.Status == node.StatusWaitingHuman {
-			waitingWorkers = append(waitingWorkers, canon)
-		}
-		if (rec.Kind == "dynamic_worker" || rec.Kind == "serialized_worker") && rec.DynamicExpanded && rec.Status != node.StatusSucceeded {
-			updateDynamicAggregateStatus(&st, rec)
-		}
+		a.mu.Unlock()
+		a.syncOperatorAndEvents(ctx, st)
+		return &ResumeRunResp{
+			Queued: true,
+			RunID:  st.RunID,
+			Status: st.Status,
+		}, nil
 	}
-	sort.Strings(waitingWorkers)
+
+	waitingWorkers := a.applyResumeReducerLocked(&st)
 	if err := a.saveStateLocked(ctx, st); err != nil {
 		a.mu.Unlock()
 		return nil, err
 	}
 	a.mu.Unlock()
 
-	// A WAITING_HUMAN worker whose decision cards were already answered while the run was paused
-	// (or stranded by a stale ManualPaused flag) has no pending human input left: transition it
-	// back to PENDING so Reconcile calls StartOrResume and clears ManualPaused without dropping
-	// checkpoints.
-	if a.opts.NodeController != nil && len(waitingWorkers) > 0 {
-		var answeredWaiting []string
-		for _, canon := range waitingWorkers {
-			stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
-			ns, gErr := a.opts.NodeController.GetNodeState(stepCtx, st.RunID, canon)
-			cancelStep()
-			if gErr != nil || ns == nil {
-				continue
-			}
-			hasPending := false
-			for i := range ns.DecisionCards {
-				if ns.DecisionCards[i].Status == node.DecisionStatusPending {
-					hasPending = true
-					break
-				}
-			}
-			if !hasPending {
-				answeredWaiting = append(answeredWaiting, canon)
-			}
-		}
-		if len(answeredWaiting) > 0 {
-			a.mu.Lock()
-			cur, ok, lErr := a.loadStateLocked(ctx)
-			if lErr == nil && ok && !cur.ManualPaused {
-				mutated := false
-				for _, canon := range answeredWaiting {
-					rec := cur.Nodes[canon]
-					if rec == nil || rec.Status != node.StatusWaitingHuman {
-						continue
-					}
-					rec.Status = node.StatusPending
-					rec.ErrorMessage = ""
-					mutated = true
-					if rec.ParentDynamicAddr != "" {
-						if parent := cur.Nodes[rec.ParentDynamicAddr]; parent != nil && parent.DynamicExpanded && parent.Status != node.StatusSucceeded {
-							updateDynamicAggregateStatus(&cur, parent)
-						}
-					}
-				}
-				if mutated {
-					if sErr := a.saveStateLocked(ctx, cur); sErr == nil {
-						st = cur
-					}
-				}
-			}
-			a.mu.Unlock()
-		}
+	a.wakeAnsweredWaitingWorkers(ctx, st.RunID, waitingWorkers)
+	a.mu.Lock()
+	if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
+		st = cur
 	}
+	a.mu.Unlock()
 
 	a.syncOperatorAndEvents(ctx, st)
 	if a.opts.ReminderScheduler != nil && a.ID() != "" {
@@ -5656,6 +5825,132 @@ func (a *RunActor) ResumeRun(ctx context.Context, _ *ResumeRunReq) (*ResumeRunRe
 		RunID:   st.RunID,
 		Status:  recResp.Status,
 	}, nil
+}
+
+// applyResumeReducerLocked is the pure state transition of a resume: it clears the pause intent and
+// rewinds everything the pause stopped, without any Actor RPC. The caller holds a.mu, saves the
+// returned state and then dispatches outside the lock.
+//
+// It returns the WAITING_HUMAN workers whose decision cards were already answered while the run was
+// paused; those have no pending human input left and must be handed back to the scheduler.
+func (a *RunActor) applyResumeReducerLocked(st *persistedRunState) []string {
+	now := a.opts.Clock()
+	st.ManualPaused = false
+	st.Status = RunStatusRunning
+	st.ErrorMessage = ""
+	st.ResumeQueued = false
+	st.PauseGraceDeadline = time.Time{}
+
+	var waitingWorkers []string
+	for canon, rec := range st.Nodes {
+		if rec == nil {
+			continue
+		}
+		for i := range rec.AfterSteps {
+			step := &rec.AfterSteps[i]
+			switch step.Status {
+			case node.StatusQueuedSlot:
+				// The slot lease is released by the pause, so a resume starts a fresh attempt instead
+				// of waiting for a retry deadline that belongs to the cancelled queue round. A queued
+				// step never dispatched, so no attempt token may survive either.
+				step.Status = node.StatusPending
+				step.NextSlotRetryAt = time.Time{}
+				step.DispatchInFlight = false
+				step.DispatchStartedAt = time.Time{}
+			case node.StatusRunning:
+				if !a.afterDispatchStillInFlight(*step, now) {
+					step.Status = node.StatusPending
+				}
+			}
+			if step.Status == node.StatusArmed && isTrapPollStep(*step) {
+				// A paused run must not poll: drop the cadence marker and arm the very next
+				// reconcile pass with a due poll instead of one full interval later.
+				step.PollLastAt = time.Time{}
+				delete(st.TrapPollReminders, canon)
+				if !st.PausedAt.IsZero() {
+					if shift := now.Sub(st.PausedAt); shift > 0 {
+						// The trap timeout is wall-clock based, so the parked window must be shifted
+						// out of both ends: otherwise a resume would either cancel the trap (negative
+						// remaining) or silently extend its deadline.
+						if !step.ArmedAt.IsZero() {
+							step.ArmedAt = step.ArmedAt.Add(shift)
+						}
+						if step.DeadlineAt != nil {
+							shifted := step.DeadlineAt.Add(shift)
+							step.DeadlineAt = &shifted
+						}
+					}
+				}
+			}
+		}
+		if rec.Status == node.StatusPaused || rec.Status == node.StatusFailed {
+			rec.Status = node.StatusPending
+			rec.ErrorMessage = ""
+		} else if rec.Kind == "worker" && rec.Status == node.StatusWaitingHuman {
+			waitingWorkers = append(waitingWorkers, canon)
+		}
+		if (rec.Kind == "dynamic_worker" || rec.Kind == "serialized_worker") && rec.DynamicExpanded && rec.Status != node.StatusSucceeded {
+			updateDynamicAggregateStatus(st, rec)
+		}
+	}
+	sort.Strings(waitingWorkers)
+	st.PausedAt = time.Time{}
+	return waitingWorkers
+}
+
+// wakeAnsweredWaitingWorkers hands the WAITING_HUMAN workers of a resume whose cards were already
+// answered back to the scheduler. Clearing the pause flag alone would strand them forever, because
+// nothing else re-drives a parked worker that has no pending human input left.
+func (a *RunActor) wakeAnsweredWaitingWorkers(ctx context.Context, runID string, waitingWorkers []string) {
+	if a.opts.NodeController == nil || len(waitingWorkers) == 0 {
+		return
+	}
+	var answeredWaiting []string
+	for _, canon := range waitingWorkers {
+		stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultFastActorRPCTimeout)
+		ns, gErr := a.opts.NodeController.GetNodeState(stepCtx, runID, canon)
+		cancelStep()
+		if gErr != nil || ns == nil {
+			continue
+		}
+		hasPending := false
+		for i := range ns.DecisionCards {
+			if ns.DecisionCards[i].Status == node.DecisionStatusPending {
+				hasPending = true
+				break
+			}
+		}
+		if !hasPending {
+			answeredWaiting = append(answeredWaiting, canon)
+		}
+	}
+	if len(answeredWaiting) == 0 {
+		return
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	cur, ok, lErr := a.loadStateLocked(ctx)
+	if lErr != nil || !ok || cur.ManualPaused {
+		return
+	}
+	mutated := false
+	for _, canon := range answeredWaiting {
+		rec := cur.Nodes[canon]
+		if rec == nil || rec.Status != node.StatusWaitingHuman {
+			continue
+		}
+		rec.Status = node.StatusPending
+		rec.ErrorMessage = ""
+		mutated = true
+		if rec.ParentDynamicAddr != "" {
+			if parent := cur.Nodes[rec.ParentDynamicAddr]; parent != nil && parent.DynamicExpanded && parent.Status != node.StatusSucceeded {
+				updateDynamicAggregateStatus(&cur, parent)
+			}
+		}
+	}
+	if mutated {
+		_ = a.saveStateLocked(ctx, cur)
+	}
 }
 
 // RerunNode cascades epoch++ resets across NodeAddr and its transitive downstream subgraph.
@@ -6219,7 +6514,7 @@ func (a *RunActor) finishDelete(ctx context.Context) (*DeleteRunResp, error) {
 	if a.opts.NodeController != nil {
 		for _, canon := range toPause {
 			pResp, pauseErr := a.opts.NodeController.PauseNode(ctx, runID, canon, &node.PauseNodeReq{
-				Mode:   "immediate",
+				Force:  true,
 				Reason: "delete_run",
 			})
 			if pauseErr == nil && pResp != nil {

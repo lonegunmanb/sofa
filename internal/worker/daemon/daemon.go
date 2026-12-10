@@ -235,6 +235,18 @@ type AbortNodeResponse struct {
 	Aborted bool `json:"aborted"`
 }
 
+// PauseNodeRequest asks a running node task to hand in its work cooperatively.
+type PauseNodeRequest struct {
+	RunID    string `json:"run_id"`
+	NodeAddr string `json:"node_addr"`
+	Epoch    uint64 `json:"epoch"`
+}
+
+// PauseNodeResponse reports whether a live task for the exact epoch was found.
+type PauseNodeResponse struct {
+	Accepted bool `json:"accepted"`
+}
+
 // AbortMergeRequest cancels an in-flight merge candidate execution identified by RequestID.
 type AbortMergeRequest struct {
 	RequestID string `json:"request_id"`
@@ -421,6 +433,9 @@ type activeTask struct {
 	cancel     context.CancelFunc
 	generation uint64
 	aborted    *atomic.Bool
+	// pauseRequested is the cooperative-pause flag observed through
+	// runner.NodeExecutionRequest.PauseRequested. It is only allocated for node tasks.
+	pauseRequested *atomic.Bool
 }
 
 type liveRunTask struct {
@@ -627,8 +642,8 @@ func (d *WorkerDaemon) ActiveTaskCount() int {
 	return len(d.nodeTasks) + len(d.mergeTasks)
 }
 
-// RegisterHandlers mounts ping, start_node, abort_node, run_merge_candidate, abort_merge,
-// cleanup_run, and execute_action onto svc.
+// RegisterHandlers mounts ping, start_node, abort_node, pause_node, run_merge_candidate,
+// abort_merge, cleanup_run, and execute_action onto svc.
 func (d *WorkerDaemon) RegisterHandlers(svc common.Service) error {
 	if svc == nil {
 		return errors.New("daemon: Dapr service is required")
@@ -637,6 +652,7 @@ func (d *WorkerDaemon) RegisterHandlers(svc common.Service) error {
 		"ping":                d.handlePingInvocation,
 		"start_node":          d.handleStartNodeInvocation,
 		"abort_node":          d.handleAbortNodeInvocation,
+		"pause_node":          d.handlePauseNodeInvocation,
 		"run_merge_candidate": d.handleRunMergeInvocation,
 		"abort_merge":         d.handleAbortMergeInvocation,
 		"cleanup_run":         d.handleCleanupRunInvocation,
@@ -977,12 +993,13 @@ func (d *WorkerDaemon) handleStartNodeInvocation(_ context.Context, in *common.I
 	}
 	taskCtx, cancel := context.WithCancel(context.Background())
 	abortedFlag := &atomic.Bool{}
-	d.nodeTasks[key] = activeTask{runID: req.RunID, cancel: cancel, generation: gen, aborted: abortedFlag}
+	pauseFlag := &atomic.Bool{}
+	d.nodeTasks[key] = activeTask{runID: req.RunID, cancel: cancel, generation: gen, aborted: abortedFlag, pauseRequested: pauseFlag}
 	seq := d.registerLiveTaskLocked(req.RunID, gen, abortedFlag)
 	d.wg.Add(1)
 	d.mu.Unlock()
 
-	go d.runNodeTask(taskCtx, cancel, key, seq, pid, gen, abortedFlag, req)
+	go d.runNodeTask(taskCtx, cancel, key, seq, pid, gen, abortedFlag, pauseFlag, req)
 
 	return marshalInvocationContent(StartNodeResponse{
 		Accepted:  true,
@@ -998,6 +1015,7 @@ func (d *WorkerDaemon) runNodeTask(
 	processID string,
 	generation uint64,
 	abortedFlag *atomic.Bool,
+	pauseFlag *atomic.Bool,
 	req StartNodeRequest,
 ) {
 	defer d.wg.Done()
@@ -1081,6 +1099,7 @@ func (d *WorkerDaemon) runNodeTask(
 			AllocatedDevices:     req.AllocatedDevices,
 			ArbitrationDirective: req.ArbitrationDirective,
 			ArbitrationCompleted: req.ArbitrationCompleted,
+			PauseRequested:       pauseFlag.Load,
 			BundleDir:            bundleDir,
 			TempRoot:             strings.TrimSpace(d.opts.TempDir),
 			HostOS:               runtime.GOOS,
@@ -1181,6 +1200,31 @@ func (d *WorkerDaemon) handleAbortNodeInvocation(_ context.Context, in *common.I
 		t.cancel()
 	}
 	return marshalInvocationContent(AbortNodeResponse{Aborted: exists})
+}
+
+func (d *WorkerDaemon) handlePauseNodeInvocation(_ context.Context, in *common.InvocationEvent) (*common.Content, error) {
+	if in == nil || len(in.Data) == 0 {
+		return nil, errors.New("daemon: pause_node payload is required")
+	}
+	var req PauseNodeRequest
+	if err := json.Unmarshal(in.Data, &req); err != nil {
+		return nil, fmt.Errorf("daemon: decode pause_node request: %w", err)
+	}
+	if strings.TrimSpace(req.RunID) == "" || strings.TrimSpace(req.NodeAddr) == "" || req.Epoch == 0 {
+		return nil, errors.New("daemon: run_id, node_addr, and epoch > 0 are required")
+	}
+
+	key := nodeTaskKey(req.RunID, req.NodeAddr, req.Epoch)
+	d.mu.Lock()
+	t, exists := d.nodeTasks[key]
+	if exists && t.pauseRequested != nil {
+		t.pauseRequested.Store(true)
+	}
+	d.mu.Unlock()
+
+	// A cooperative pause never cancels the task, never marks it aborted, and never removes it from
+	// nodeTasks: the session hands in its work and reports the paused outcome itself.
+	return marshalInvocationContent(PauseNodeResponse{Accepted: exists})
 }
 
 func (d *WorkerDaemon) handleAbortMergeInvocation(_ context.Context, in *common.InvocationEvent) (*common.Content, error) {

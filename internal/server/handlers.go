@@ -989,27 +989,34 @@ func renderCtyValue(val cty.Value, reveal bool) (any, error) {
 
 func (s *Server) handlePauseRun(w http.ResponseWriter, r *http.Request) {
 	runID := chi.URLParam(r, "run_id")
-	var req run.PauseRunReq
+	// Transitional wire shim: the REST contract still carries `mode` until slice 166 replaces it with
+	// `grace_seconds` / `immediate`, while the RunActor already exposes the single pause semantics.
+	var body struct {
+		Mode   string `json:"mode"`
+		Reason string `json:"reason"`
+	}
 	if r.Body != nil && r.ContentLength != 0 {
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 			writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid json body: %v", err))
 			return
 		}
 	}
 	if qMode := strings.TrimSpace(r.URL.Query().Get("mode")); qMode != "" {
-		req.Mode = qMode
+		body.Mode = qMode
 	}
-	if strings.TrimSpace(req.Mode) == "" {
-		req.Mode = "planned"
+	if strings.TrimSpace(body.Mode) == "" {
+		body.Mode = "planned"
 	}
-	mode := strings.ToLower(strings.TrimSpace(req.Mode))
+	mode := strings.ToLower(strings.TrimSpace(body.Mode))
 	if mode != "planned" && mode != "immediate" {
-		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid pause mode %q", req.Mode))
+		writeJSONError(w, http.StatusBadRequest, fmt.Sprintf("invalid pause mode %q", body.Mode))
 		return
 	}
-	req.Mode = mode
 
-	resp, err := s.cfg.Backend.PauseRun(r.Context(), runID, &req)
+	resp, err := s.cfg.Backend.PauseRun(r.Context(), runID, &run.PauseRunReq{
+		Reason:    body.Reason,
+		Immediate: mode == "immediate",
+	})
 	if err != nil {
 		decodeRunBackendError(w, err)
 		return

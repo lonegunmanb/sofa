@@ -265,7 +265,7 @@ func TestRunActor_AfterActionQueuedLeaseIsReleasedOnImmediatePause(t *testing.T)
 	summary := awaitAfterStepStatus(t, h, "worker.w1", 0, node.StatusQueuedSlot)
 	require.Len(t, summary.AfterSteps, 1)
 
-	_, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Mode: "immediate"})
+	_, err := h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Immediate: true})
 	require.NoError(t, err)
 	_, err = h.runActor.Reconcile(h.ctx, &run.ReconcileReq{Reason: "pause_immediate_release"})
 	require.NoError(t, err)

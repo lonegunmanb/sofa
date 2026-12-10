@@ -269,19 +269,35 @@ func (f *fakeNodeController) PauseNode(_ context.Context, runID, canonicalNodeAd
 	defer f.mu.Unlock()
 	rec := f.getOrInit(runID, canonicalNodeAddr)
 	rec.pauseCalls = append(rec.pauseCalls, *req)
-	if req.Mode == "immediate" {
+	if req.Force {
 		if rec.status == node.StatusRunning || rec.status == node.StatusQueuedSlot {
 			rec.epoch++
 		}
 		rec.status = node.StatusPaused
-	} else if rec.status == node.StatusQueuedSlot || rec.status == node.StatusPending {
+		return &node.PauseNodeResp{
+			Paused:        true,
+			Epoch:         rec.epoch,
+			Status:        rec.status,
+			AbortedWorker: true,
+		}, nil
+	}
+	if rec.status == node.StatusRunning {
+		// Slice 162: a non-forced pause on a RUNNING node keeps the worker alive and reports a
+		// pending cooperative pause instead of flipping the node to PAUSED.
+		return &node.PauseNodeResp{
+			Paused:       false,
+			PausePending: true,
+			Epoch:        rec.epoch,
+			Status:       rec.status,
+		}, nil
+	}
+	if rec.status == node.StatusQueuedSlot || rec.status == node.StatusPending {
 		rec.status = node.StatusPaused
 	}
 	return &node.PauseNodeResp{
-		Paused:        true,
-		Epoch:         rec.epoch,
-		Status:        rec.status,
-		AbortedWorker: req.Mode == "immediate",
+		Paused: true,
+		Epoch:  rec.epoch,
+		Status: rec.status,
 	}, nil
 }
 
@@ -2279,7 +2295,7 @@ merge "local_int" {
 	assert.Equal(t, uint64(2), enq[1].SourceEpoch)
 }
 
-func TestRunActor_PausePlannedImmediateResumeAndDeferredDeleteCleanup(t *testing.T) {
+func TestRunActor_PauseAndPauseImmediateResumeAndDeferredDeleteCleanup(t *testing.T) {
 	t.Parallel()
 	h := newRunHarness(t, "run-pause-del-001")
 
@@ -2321,10 +2337,29 @@ preserve "keep_w1" {
 	})
 	require.NoError(t, err)
 
-	// Planned pause while w1 is RUNNING -> Run enters PAUSING; w1 completes -> Run enters PAUSED without starting w2!
-	pResp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Mode: "planned"})
+	// A cooperative pause while w1 is RUNNING -> Run enters PAUSING; w1 hands its work in (PAUSED)
+	// -> Run enters PAUSED without ever starting w2!
+	pResp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPausing, pResp.Status)
+	w1PauseCalls := h.nodeCtrl.snapshot(h.runID, "worker.w1").pauseCalls
+	require.Len(t, w1PauseCalls, 1)
+	assert.False(t, w1PauseCalls[0].Force, "a plain Pause must ask the worker to hand in, not abort it")
+
+	_, err = h.runActor.OnNodeEvent(h.ctx, &node.NodeEventNotification{
+		RunID:      h.runID,
+		NodeAddr:   "worker.w1",
+		Epoch:      h.nodeCtrl.snapshot(h.runID, "worker.w1").epoch,
+		Status:     node.StatusPaused,
+		OccurredAt: time.Now().UTC(),
+	})
+	require.NoError(t, err)
+	handInState, err := h.runClient.GetRunState(h.ctx, &run.GetRunStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, run.RunStatusPaused, handInState.Status,
+		"w1 was the only worker in flight, so its hand-in settles the Run")
+	assert.Equal(t, node.StatusPending, h.nodeCtrl.snapshot(h.runID, "worker.w2").status,
+		"the downstream worker must never start while the Run is paused")
 
 	w1Branch := git.WorkBranchName(h.runID, "worker.w1")
 	ckpt1 := git.CheckpointBranchName(h.runID, "worker.w1", 1)
@@ -2351,7 +2386,7 @@ preserve "keep_w1" {
 	require.NoError(t, err)
 	assert.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, "worker.w2").status)
 
-	immResp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Mode: "immediate"})
+	immResp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Immediate: true})
 	require.NoError(t, err)
 	assert.Equal(t, run.RunStatusPaused, immResp.Status)
 	assert.Equal(t, uint64(2), h.nodeCtrl.snapshot(h.runID, "worker.w2").epoch)
@@ -4169,7 +4204,7 @@ merge "integrate" {
 	// Freeze dispatch before planting the merge-conflict pair: the liveness reconcile that follows a
 	// rework notification re-derives BasedSource from the upstream ref, which is exactly the tearing
 	// this slice must not depend on (that is slice 101's dispatch-time concern).
-	_, err = h.runActor.PauseRun(h.ctx, &run.PauseRunReq{Mode: "planned"})
+	_, err = h.runActor.PauseRun(h.ctx, &run.PauseRunReq{})
 	require.NoError(t, err)
 
 	// A merge conflict pins the (mergeBranch, shaMerge) pair on the reworked source.
@@ -7217,7 +7252,7 @@ worker "still_pending" {
 	}
 
 	// Pause the run.
-	pauseResp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Mode: "immediate", Reason: "reboot"})
+	pauseResp, err := h.runClient.PauseRun(h.ctx, &run.PauseRunReq{Immediate: true, Reason: "reboot"})
 	require.NoError(t, err)
 	require.Equal(t, run.RunStatusPaused, pauseResp.Status)
 

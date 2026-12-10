@@ -47,15 +47,19 @@ type registeredBranchEntry struct {
 }
 
 type persistedNodeState struct {
-	RunID           string     `json:"run_id,omitempty"`
-	NodeAddr        string     `json:"node_addr,omitempty"`
-	CurrentEpoch    uint64     `json:"current_epoch"`
-	Status          NodeStatus `json:"status"`
-	ManualPaused    bool       `json:"manual_paused,omitempty"`
-	LeaseID         string     `json:"lease_id,omitempty"`
-	LeaseKey        string     `json:"lease_key,omitempty"`
-	WorkerProcessID string     `json:"worker_process_id,omitempty"`
-	WorkerAppID     string     `json:"worker_app_id,omitempty"`
+	RunID        string     `json:"run_id,omitempty"`
+	NodeAddr     string     `json:"node_addr,omitempty"`
+	CurrentEpoch uint64     `json:"current_epoch"`
+	Status       NodeStatus `json:"status"`
+	ManualPaused bool       `json:"manual_paused,omitempty"`
+	// PausePending records that a cooperative pause request reached a RUNNING node which has not
+	// handed in yet. It deliberately does not set ManualPaused, so a pausing session keeps its
+	// lease, checkpoint and blob-URL rights until the worker reports runner.StatusPaused.
+	PausePending    bool   `json:"pause_pending,omitempty"`
+	LeaseID         string `json:"lease_id,omitempty"`
+	LeaseKey        string `json:"lease_key,omitempty"`
+	WorkerProcessID string `json:"worker_process_id,omitempty"`
+	WorkerAppID     string `json:"worker_app_id,omitempty"`
 	// AllocatedDevices records the device IDs the registry scheduler granted for the active
 	// lease, so the dispatch payload and post-mortem state agree on what was assigned.
 	AllocatedDevices             []string                         `json:"allocated_devices,omitempty"`
@@ -668,6 +672,7 @@ func (a *NodeActor) StartOrResume(ctx context.Context, req *StartOrResumeReq) (*
 		clearLeaseLocked(&state)
 	}
 	state.ManualPaused = false
+	state.PausePending = false
 	state.LastError = ""
 	state.Status = StatusQueuedSlot
 	targetEpoch := state.CurrentEpoch
@@ -764,10 +769,50 @@ func (a *NodeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDea
 		return resp, nil
 	}
 
+	// A cooperative pause that has not handed in yet must never be requeued: the worker may come
+	// back or die, and either way the human asked for the node to stop, so settle it as PAUSED.
+	if state.PausePending {
+		releaseLease := state.LeaseID
+		releaseKey := state.LeaseKey
+		state.CurrentEpoch++
+		prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
+		clearLeaseLocked(&state)
+		state.Status = StatusPaused
+		state.ManualPaused = true
+		state.PausePending = false
+		if reason := strings.TrimSpace(notice.Reason); reason != "" {
+			state.LastError = "worker dead: " + reason
+		}
+		newEpoch := state.CurrentEpoch
+		upsertPendingEventAck(&state, NodeEventNotification{
+			RunID:        state.RunID,
+			NodeAddr:     state.NodeAddr,
+			Epoch:        newEpoch,
+			Status:       StatusPaused,
+			ErrorMessage: state.LastError,
+			OccurredAt:   a.clock(),
+		})
+		if err := a.saveStateLocked(ctx, state); err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+		slotMgr := a.slotManager
+		a.mu.Unlock()
+
+		a.releaseSlotClaim(ctx, slotMgr, releaseLease, releaseKey)
+		a.deliverPendingNodeEvents(ctx)
+		return &OnWorkerDeadResp{
+			Handled: true,
+			Epoch:   newEpoch,
+			Status:  StatusPaused,
+		}, nil
+	}
+
 	state.CurrentEpoch++
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearLeaseLocked(&state)
 	state.ManualPaused = false
+	state.PausePending = false
 	state.Status = StatusQueuedSlot
 	state.LastError = "worker dead: " + strings.TrimSpace(notice.Reason)
 	newEpoch := state.CurrentEpoch
@@ -815,20 +860,15 @@ func (a *NodeActor) OnWorkerDead(ctx context.Context, notice *registry.WorkerDea
 	}, nil
 }
 
-// PauseNode applies planned or immediate pause semantics; immediate pause increments epoch and aborts any active worker.
+// PauseNode applies cooperative pause semantics. A forced pause increments the epoch and aborts
+// any active worker immediately; a cooperative pause asks a RUNNING worker to hand in its work and
+// leaves the node RUNNING until the worker reports runner.StatusPaused.
 func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNodeResp, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if req == nil {
 		return nil, errors.New("node: pause request is nil")
-	}
-	mode := strings.ToLower(strings.TrimSpace(req.Mode))
-	if mode == "" {
-		mode = "planned"
-	}
-	if mode != "planned" && mode != "immediate" {
-		return nil, fmt.Errorf("node: unsupported pause mode %q", req.Mode)
 	}
 
 	var (
@@ -839,6 +879,10 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 		releaseKey   string
 		stopReminder bool
 		notifyEvent  *NodeEventNotification
+		sendPauseRPC bool
+		pauseAppID   string
+		pauseReq     daemon.PauseNodeRequest
+		pending      bool
 	)
 
 	a.mu.Lock()
@@ -850,6 +894,7 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 
 	state.ManualPaused = true
 	if isTerminalStatus(state.Status) {
+		state.PausePending = false
 		resp := &PauseNodeResp{
 			Paused:             true,
 			Epoch:              state.CurrentEpoch,
@@ -864,7 +909,7 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 		return resp, nil
 	}
 
-	if mode == "immediate" {
+	if req.Force {
 		if state.Status == StatusRunning || state.Status == StatusQueuedSlot {
 			prevEpoch := state.CurrentEpoch
 			if state.Status == StatusRunning && state.WorkerAppID != "" {
@@ -883,6 +928,7 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 			clearLeaseLocked(&state)
 		}
 		state.Status = StatusPaused
+		state.PausePending = false
 		if reason := strings.TrimSpace(req.Reason); reason != "" {
 			state.LastError = reason
 		}
@@ -897,8 +943,25 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 		prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 		upsertPendingEventAck(&state, *notifyEvent)
 	} else {
-		// planned pause: let RUNNING node finish its current execution, halt queued or pending work.
-		if state.Status == StatusQueuedSlot || state.Status == StatusPending {
+		switch state.Status {
+		case StatusRunning:
+			// Cooperative pause: keep RUNNING and the lease so the session can still checkpoint and
+			// upload logs while it unwinds. ManualPaused must stay false (design D7), otherwise every
+			// lease-fenced RPC would be rejected before the worker can hand in.
+			state.ManualPaused = false
+			state.PausePending = true
+			pending = true
+			if state.WorkerAppID != "" {
+				sendPauseRPC = true
+				pauseAppID = state.WorkerAppID
+				pauseReq = daemon.PauseNodeRequest{
+					RunID:    state.RunID,
+					NodeAddr: state.NodeAddr,
+					Epoch:    state.CurrentEpoch,
+				}
+			}
+		case StatusQueuedSlot, StatusPending:
+			// planned pause: halt queued or pending work.
 			stopReminder = state.Status == StatusQueuedSlot
 			if state.LeaseID == "" && state.LeaseKey != "" {
 				// A queued attempt owns a registry pending claim, not a lease: cancel the claim so
@@ -907,6 +970,10 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 				state.LeaseKey = ""
 			}
 			state.Status = StatusPaused
+			state.PausePending = false
+		default:
+			// WAITING_HUMAN / FAILED / ARMED / PAUSED: flag only, so the RunActor never auto-wakes it.
+			state.PausePending = false
 		}
 	}
 
@@ -915,10 +982,11 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 		return nil, err
 	}
 	resp := &PauseNodeResp{
-		Paused:             true,
+		Paused:             !pending,
 		Epoch:              state.CurrentEpoch,
 		Status:             state.Status,
 		AbortedWorker:      needAbort,
+		PausePending:       pending,
 		RegisteredBranches: collectRegisteredBranchesLocked(&state),
 	}
 	dispatcher := a.workerDispatcher
@@ -939,6 +1007,11 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 	}
 	if notifyEvent != nil {
 		a.deliverPendingNodeEvents(ctx)
+	}
+	// Best effort, exactly like AbortNode: the RunActor reconcile loop resends the request if this
+	// RPC is lost, and an error here must never fail a pause the state machine already recorded.
+	if sendPauseRPC && dispatcher != nil {
+		_, _ = dispatcher.PauseNode(ctx, pauseAppID, pauseReq)
 	}
 
 	return resp, nil
@@ -1026,6 +1099,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	clearLeaseLocked(&state)
 	state.Status = StatusPending
 	state.ManualPaused = false
+	state.PausePending = false
 	state.Outcome = nil
 	state.LastError = ""
 	now := a.clock()
@@ -1239,6 +1313,7 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 	clearLeaseLocked(&state)
 	state.Status = StatusPending
 	state.ManualPaused = false
+	state.PausePending = false
 	state.Checkpoints = nil
 	state.QCLedgerSnapshot = nil
 	state.Outcome = nil
@@ -1379,6 +1454,27 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		return resp, nil
 	}
 
+	// A hand-in that arrives after the node already left RUNNING must never fall through to the
+	// default branch (which would mark the node FAILED): the pause intent is already satisfied.
+	if req.Outcome.Status == runner.StatusPaused && state.Status != StatusRunning {
+		_ = a.saveStateLocked(ctx, state)
+		resp := &ReportNodeOutcomeResp{
+			Accepted:     false,
+			CurrentEpoch: state.CurrentEpoch,
+			Status:       state.Status,
+		}
+		slotMgr := a.slotManager
+		a.mu.Unlock()
+		a.discardDecisionWidget(ctx, widget)
+		if (releaseLease != "" || releaseKey != "") && slotMgr != nil {
+			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{
+				LeaseID:  releaseLease,
+				LeaseKey: releaseKey,
+			})
+		}
+		return resp, nil
+	}
+
 	now := a.clock()
 	var createdCard *DecisionCard
 
@@ -1386,12 +1482,22 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 	case runner.StatusSucceeded:
 		state.Status = StatusSucceeded
 		state.ManualPaused = false
+		state.PausePending = false
 		state.Outcome = cloneNodeOutcome(&req.Outcome)
 		state.LastError = ""
 		invalidatePendingCardsLocked(&state, now, "node succeeded")
 
+	case runner.StatusPaused:
+		// A cooperative hand-in: the worker stopped of its own accord, so the epoch is kept and the
+		// lease is released right below like any other completion.
+		state.Status = StatusPaused
+		state.ManualPaused = true
+		state.PausePending = false
+		state.LastError = ""
+
 	case runner.StatusWaitingHuman:
 		state.Status = StatusWaitingHuman
+		state.PausePending = false
 		state.Outcome = cloneNodeOutcome(&req.Outcome)
 		state.LastError = ""
 		invalidatePendingCardsLocked(&state, now, "superseded by new human pause")
@@ -1412,12 +1518,14 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 	case runner.StatusFallbackTriggered:
 		state.Status = StatusFallbackTriggered
 		state.ManualPaused = false
+		state.PausePending = false
 		state.Outcome = cloneNodeOutcome(&req.Outcome)
 		state.LastError = strings.TrimSpace(req.Outcome.FallbackReason)
 		invalidatePendingCardsLocked(&state, now, "fallback triggered")
 
 	default:
 		state.Status = StatusFailed
+		state.PausePending = false
 		state.Outcome = cloneNodeOutcome(&req.Outcome)
 		state.LastError = nonEmpty(req.Outcome.FailureReason, req.ErrMessage)
 	}
@@ -1433,8 +1541,11 @@ func (a *NodeActor) ReportNodeOutcome(ctx context.Context, req *daemon.NodeOutco
 		OccurredAt:   now,
 	}
 	// A consumed directive must never leak into a later pause, terminal status or recovery; only an
-	// OnWorkerDead retry keeps it so the crashed epoch replays the same human ruling.
-	if state.Status == StatusWaitingHuman || state.Status == StatusFailed || isTerminalStatus(state.Status) {
+	// OnWorkerDead retry keeps it so the crashed epoch replays the same human ruling. A cooperative
+	// hand-in settles the same way a human pause does: the runner already persisted that it executed
+	// the ruling, so replaying it on resume would rewind qcRound and supersede freshly opened issues.
+	if state.Status == StatusWaitingHuman || state.Status == StatusFailed || state.Status == StatusPaused ||
+		isTerminalStatus(state.Status) {
 		state.PendingArbitrationDirective = nil
 	}
 	upsertPendingEventAck(&state, notify)
@@ -1734,6 +1845,7 @@ func (a *NodeActor) SubmitDecision(ctx context.Context, req *SubmitDecisionReq) 
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
 	clearLeaseLocked(&state)
 	state.ManualPaused = false
+	state.PausePending = false
 	state.Status = StatusQueuedSlot
 	newEpoch := state.CurrentEpoch
 	notify := NodeEventNotification{
@@ -2505,6 +2617,7 @@ func (a *NodeActor) prepareHumanWakeLocked(state *persistedNodeState, now time.T
 	clearLeaseLocked(state)
 	state.Status = StatusQueuedSlot
 	state.ManualPaused = false
+	state.PausePending = false
 	state.Outcome = nil
 	state.LastError = ""
 	upsertPendingEventAck(state, NodeEventNotification{
@@ -2778,6 +2891,26 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		a.mu.Unlock()
 		return nil, err
 	}
+	if state.CurrentEpoch == expectedEpoch && state.PausePending && !isTerminalStatus(state.Status) {
+		// No daemon task exists yet for this attempt, so a pending cooperative pause is settled here
+		// without an abort RPC and without touching the epoch.
+		a.pauseNodeFromPendingLocked(&state)
+		if saveErr := a.saveStateLocked(ctx, state); saveErr != nil {
+			a.mu.Unlock()
+			return nil, saveErr
+		}
+		resp := &StartOrResumeResp{
+			Accepted:        false,
+			Epoch:           state.CurrentEpoch,
+			Status:          state.Status,
+			LeaseID:         state.LeaseID,
+			WorkerProcessID: state.WorkerProcessID,
+			WorkerAppID:     state.WorkerAppID,
+		}
+		a.mu.Unlock()
+		a.deliverPendingNodeEvents(ctx)
+		return resp, nil
+	}
 	if state.CurrentEpoch != expectedEpoch || state.ManualPaused || state.Dispatch == nil || isTerminalStatus(state.Status) {
 		resp := &StartOrResumeResp{
 			Accepted:        false,
@@ -2887,6 +3020,25 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
 		return nil, err
 	}
+	if state.CurrentEpoch == expectedEpoch && state.PausePending && !isTerminalStatus(state.Status) {
+		// The pause landed while the slot claim was in flight, so drop the freshly granted lease
+		// instead of starting a worker the human already asked to stop.
+		a.pauseNodeFromPendingLocked(&state)
+		if saveErr := a.saveStateLocked(ctx, state); saveErr != nil {
+			a.mu.Unlock()
+			_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
+			return nil, saveErr
+		}
+		resp := &StartOrResumeResp{
+			Accepted: false,
+			Epoch:    state.CurrentEpoch,
+			Status:   state.Status,
+		}
+		a.mu.Unlock()
+		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
+		a.deliverPendingNodeEvents(ctx)
+		return resp, nil
+	}
 	if state.CurrentEpoch != expectedEpoch || state.ManualPaused || isTerminalStatus(state.Status) {
 		resp := &StartOrResumeResp{
 			Accepted: false,
@@ -2973,6 +3125,25 @@ func (a *NodeActor) enterQueuedSlot(
 		a.mu.Unlock()
 		return nil, err
 	}
+	if state.CurrentEpoch == expectedEpoch && state.PausePending && !isTerminalStatus(state.Status) {
+		// A cooperative pause landed while StartNode was failing, so the pause intent must win over
+		// the queued-slot fallback: keeping the node QUEUED_SLOT would silently drop the request and
+		// restart a container the human just asked to stop.
+		a.pauseNodeFromPendingLocked(&state)
+		if saveErr := a.saveStateLocked(ctx, state); saveErr != nil {
+			a.mu.Unlock()
+			return nil, saveErr
+		}
+		resp := &StartOrResumeResp{
+			Accepted: false,
+			Epoch:    state.CurrentEpoch,
+			Status:   state.Status,
+		}
+		a.mu.Unlock()
+		a.releaseSlotClaim(ctx, slotMgr, "", pendingKey)
+		a.deliverPendingNodeEvents(ctx)
+		return resp, nil
+	}
 	if state.CurrentEpoch != expectedEpoch || state.ManualPaused || isTerminalStatus(state.Status) ||
 		state.Status == StatusPaused {
 		// The attempt was cancelled, fenced by a newer epoch, or already finished while ClaimSlot
@@ -3022,6 +3193,26 @@ func (a *NodeActor) enterQueuedSlot(
 		Status:       StatusQueuedSlot,
 		ErrorMessage: reason,
 	}, nil
+}
+
+// pauseNodeFromPendingLocked settles a pending cooperative pause as PAUSED. It is only reached from
+// the dispatch path, before any daemon task exists for this attempt, so it never aborts a worker and
+// never bumps the epoch: the pause intent belongs to the epoch that asked for it.
+func (a *NodeActor) pauseNodeFromPendingLocked(state *persistedNodeState) NodeEventNotification {
+	clearLeaseLocked(state)
+	state.Status = StatusPaused
+	state.ManualPaused = true
+	state.PausePending = false
+	ev := NodeEventNotification{
+		RunID:        state.RunID,
+		NodeAddr:     state.NodeAddr,
+		Epoch:        state.CurrentEpoch,
+		Status:       StatusPaused,
+		ErrorMessage: state.LastError,
+		OccurredAt:   a.clock(),
+	}
+	upsertPendingEventAck(state, ev)
+	return ev
 }
 
 func (a *NodeActor) failDispatch(ctx context.Context, expectedEpoch uint64, notifyRun bool, reason string) (*StartOrResumeResp, error) {
@@ -5249,6 +5440,29 @@ func (d *daprWorkerDispatcher) AbortNode(ctx context.Context, appID string, req 
 	var resp daemon.AbortNodeResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return daemon.AbortNodeResponse{}, fmt.Errorf("decode abort_node response: %w", err)
+	}
+	return resp, nil
+}
+
+func (d *daprWorkerDispatcher) PauseNode(ctx context.Context, appID string, req daemon.PauseNodeRequest) (daemon.PauseNodeResponse, error) {
+	c := d.clientProvider()
+	if c == nil {
+		return daemon.PauseNodeResponse{}, errors.New("node: dapr client unavailable for Worker pause_node")
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return daemon.PauseNodeResponse{}, err
+	}
+	raw, err := c.InvokeMethodWithContent(ctx, appID, "pause_node", "POST", &daprclient.DataContent{
+		ContentType: "application/json",
+		Data:        payload,
+	})
+	if err != nil {
+		return daemon.PauseNodeResponse{}, err
+	}
+	var resp daemon.PauseNodeResponse
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		return daemon.PauseNodeResponse{}, fmt.Errorf("decode pause_node response: %w", err)
 	}
 	return resp, nil
 }

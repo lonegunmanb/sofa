@@ -220,8 +220,8 @@ func (b *memBackend) PauseRun(_ context.Context, runID string, req *run.PauseRun
 		return nil, run.ErrRunNotFound
 	}
 	mode := "planned"
-	if req != nil && req.Mode != "" {
-		mode = req.Mode
+	if req != nil && req.Immediate {
+		mode = "immediate"
 	}
 	b.pauseCalls = append(b.pauseCalls, runID+":"+mode)
 	st.ManualPaused = true

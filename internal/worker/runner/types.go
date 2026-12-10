@@ -48,6 +48,7 @@ type OutcomeStatus string
 const (
 	StatusSucceeded         OutcomeStatus = "succeeded"
 	StatusWaitingHuman      OutcomeStatus = "waiting_human"
+	StatusPaused            OutcomeStatus = "paused"
 	StatusFallbackTriggered OutcomeStatus = "fallback_triggered"
 	StatusFailed            OutcomeStatus = "failed"
 )
@@ -459,6 +460,10 @@ type NodeExecutionRequest struct {
 	ArbitrationDirective *ArbitrationResumeDirective
 	// ArbitrationCompleted marks that the single duo_review arbitration already ran for this node.
 	ArbitrationCompleted bool
+
+	// PauseRequested is the pull-based cooperative-pause signal handed to the Work session. It is nil
+	// when the controller has no pause channel, and it is never serialized because functions cannot be.
+	PauseRequested func() bool `json:"-"`
 }
 
 // WorkerRunnerDeps injects external boundaries into WorkerRunner.

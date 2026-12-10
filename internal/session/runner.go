@@ -59,7 +59,11 @@ type WorkSessionConfig struct {
 	// InitialUnrepliedHumanCount seeds the hard gate that blocks completion while human board
 	// messages remain unanswered, so a restarted epoch cannot silently skip them.
 	InitialUnrepliedHumanCount int
-	OnEvent                    func(runtime.Event)
+	// PauseRequested reports whether the run controller is waiting for this session to hand its
+	// progress back through sofa_pause. It is polled, so the controller can request a pause while a
+	// turn is already in flight.
+	PauseRequested func() bool
+	OnEvent        func(runtime.Event)
 	// OnSessionOpened reports each successfully opened session, including a replacement opened
 	// after corrupted conversation history is discarded.
 	OnSessionOpened func(sessionID string, caps runtime.Capabilities)
@@ -222,6 +226,7 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		WritablePaths:              cfg.WritablePaths,
 		InitialUnrepliedHumanCount: cfg.InitialUnrepliedHumanCount,
 		BoardHooks:                 cfg.BoardHooks,
+		PauseRequested:             cfg.PauseRequested,
 		OnEvent:                    forwardEvent,
 	})
 
@@ -997,11 +1002,17 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 			if len(drained) > 0 {
 				nextPrompt = mergePreTurnInterjections(p.InitialPrompt, drained, p.Gates.MustPauseForHuman(), p.IsQC)
 			}
+			// A pause requested before the first turn still needs the task prompt, so the reminder is
+			// appended instead of replacing it.
+			if p.Gates.PauseRequested() {
+				nextPrompt = appendPromptSection(nextPrompt, pauseReminderPrompt)
+			}
 			scheduledSent = true
 		}
 
 		wasCheckpointPending := p.Gates.CheckpointPending()
 		wasMustPause := p.Gates.MustPauseForHuman()
+		wasPauseRequested := p.Gates.PauseRequested()
 
 		turnText.Reset()
 		summary, err := runOneTurn(ctx, p, nextPrompt)
@@ -1028,6 +1039,13 @@ func driveTurnLoop(ctx context.Context, p turnLoopParams) (PhaseOutcome, error) 
 		pseudoTrigger := detectPseudoToolCall(turnAssistantText(summary.FinalContent, turnText.String()))
 
 		switch {
+		case p.Gates.PauseRequested():
+			// The reminder is a protocol instruction, so repeating it without a hand-off burns the
+			// protocol budget instead of looping until the max-turn ceiling.
+			if wasPauseRequested {
+				protocolAttempts++
+			}
+			nextPrompt = pauseReminderPrompt
 		case p.Gates.CheckpointPending():
 			if wasCheckpointPending && acc.CheckpointCalls == 0 {
 				protocolAttempts++
@@ -1363,6 +1381,25 @@ func mergePreTurnInterjections(initialPrompt string, items []HumanInterjection, 
 		b.WriteString("\nRespond to each message with sofa_post_message before completing work.")
 	}
 	return b.String()
+}
+
+// pauseReminderPrompt is the single instruction repeated while the controller waits for the pause
+// hand-off. It forbids every other tool so the Agent cannot keep editing the workspace with tools the
+// pause gate would deny anyway.
+const pauseReminderPrompt = "The run controller has requested a pause. Do not call any other tool. " +
+	"Call " + ToolSofaPause + " now with a structured diary entry (completed and next_steps) so your progress " +
+	"is saved and control returns to the controller. If you have not started yet, pass an empty completed " +
+	"array and describe your planned first steps in next_steps."
+
+// appendPromptSection appends a protocol instruction to a prompt without dropping the original task.
+func appendPromptSection(prompt, section string) string {
+	if strings.TrimSpace(section) == "" {
+		return prompt
+	}
+	if strings.TrimSpace(prompt) == "" {
+		return section
+	}
+	return prompt + "\n\n" + section
 }
 
 func checkpointReminderPrompt() string {

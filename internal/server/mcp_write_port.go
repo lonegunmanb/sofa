@@ -195,7 +195,7 @@ func (s *Server) MCPPauseRun(ctx context.Context, q mcpserver.RunLifecycleQuery)
 	if mode != "planned" && mode != "immediate" {
 		return nil, invalidParamsError(fmt.Sprintf("invalid pause mode %q", q.Mode))
 	}
-	resp, err := s.cfg.Backend.PauseRun(ctx, runID, &run.PauseRunReq{Mode: mode})
+	resp, err := s.cfg.Backend.PauseRun(ctx, runID, &run.PauseRunReq{Immediate: mode == "immediate"})
 	if err != nil {
 		return nil, mcpBackendError(err)
 	}

@@ -25,6 +25,7 @@ const (
 	OutcomeWaitingHuman   OutcomeStatus = "waiting_human"
 	OutcomeAgentEscalated OutcomeStatus = "agent_escalated"
 	OutcomeQCCompleted    OutcomeStatus = "qc_completed"
+	OutcomePaused         OutcomeStatus = "paused"
 )
 
 // PhaseOutcome records the structured handoff/completion result emitted by a protocol or terminate tool.
@@ -88,6 +89,9 @@ type GateControllerConfig struct {
 	// SuppressHumanBoardGate keeps drained interjections out of the reply gate. A QC session has no
 	// board-reply tool and must never park for a human, so its guidance is review input only.
 	SuppressHumanBoardGate bool
+	// PauseRequested is the pull-based cooperative-pause signal. The controller asks it before every
+	// tool call, so the run controller never has to push a signal into an in-flight session.
+	PauseRequested func() bool
 }
 
 type nonHostReservation struct {
@@ -109,6 +113,7 @@ type GateController struct {
 	onEvent                func(runtime.Event)
 	boardHooks             BoardMessageHooks
 	suppressHumanBoardGate bool
+	pauseRequested         func() bool
 
 	mu                            sync.Mutex
 	activeHostTools               int
@@ -174,6 +179,7 @@ func NewGateController(cfg GateControllerConfig) *GateController {
 		lastCheckpointAt:       initialNow,
 		unrepliedHumanMessages: cfg.InitialUnrepliedHumanCount,
 		suppressHumanBoardGate: cfg.SuppressHumanBoardGate,
+		pauseRequested:         cfg.PauseRequested,
 		inFlightNonHost:        make(map[string]nonHostReservation),
 		anonByTool:             make(map[string]int),
 	}
@@ -382,6 +388,13 @@ func (g *GateController) MustPauseForHuman() bool {
 	return g.mustPauseForHuman
 }
 
+// PauseRequested reports whether the controller asked this session to hand in its work. The puller is
+// an immutable field, so this method never takes the gate mutex and stays safe to call while a gate
+// holds it.
+func (g *GateController) PauseRequested() bool {
+	return g.pauseRequested != nil && g.pauseRequested()
+}
+
 // RoundComplete reports whether an accepted handoff or termination tool completed the phase.
 func (g *GateController) RoundComplete() bool {
 	g.mu.Lock()
@@ -526,9 +539,11 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 
 	// Gate 2: checkpointPending locks all non-checkpoint tools, except human-escalation tools so a
 	// stuck checkpoint can still reach the human operator instead of dead-looping, and except the
-	// bounded remediation grace budget granted after a remediable workspace rejection.
+	// bounded remediation grace budget granted after a remediable workspace rejection. Gate 2 is
+	// pre-empted while a pause is requested: the pause gate below would otherwise deny the very
+	// sofa_checkpoint Gate 2 asks for and the two gates would chase each other.
 	g.checkCheckpointDueLocked(g.now())
-	if g.checkpointPending && input.ToolName != ToolSofaCheckpoint && !isExemptFromCheckpointGate(input.ToolName) {
+	if !g.PauseRequested() && g.checkpointPending && input.ToolName != ToolSofaCheckpoint && !isExemptFromCheckpointGate(input.ToolName) {
 		allowed, remaining := g.consumeRemediationGraceLocked()
 		if !allowed {
 			return runtime.PreToolUseOutput{
@@ -537,7 +552,20 @@ func (g *GateController) PreToolUse(ctx context.Context, input runtime.PreToolUs
 				AdditionalContext: additionalCtx,
 			}, nil
 		}
-		additionalCtx = appendContext(additionalCtx, remediationGraceContextLocked(remaining))
+		additionalCtx = appendContext(additionalCtx, g.remediationGraceContextLocked(remaining))
+	}
+
+	// Gate 2b: a requested pause locks every tool except sofa_pause and the human-escalation tools.
+	if g.PauseRequested() && input.ToolName != ToolSofaPause && !isExemptFromCheckpointGate(input.ToolName) {
+		allowed, remaining := g.consumeRemediationGraceLocked()
+		if !allowed {
+			return runtime.PreToolUseOutput{
+				Allow:             false,
+				DenyReason:        g.pauseGateDenialLocked(),
+				AdditionalContext: additionalCtx,
+			}, nil
+		}
+		additionalCtx = appendContext(additionalCtx, g.remediationGraceContextLocked(remaining))
 	}
 
 	// Gate 1: mustPauseForHuman locks mutating tools until sofa_pause_for_human is called.
@@ -669,8 +697,9 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 		// Gate 2: checkpointPending blocks all host tools except sofa_checkpoint, the human-escalation
 		// tools that ask the operator for help when a checkpoint is stuck, and the bounded remediation
 		// grace budget. Completion/terminate kinds never consume grace: a handoff must pass validation.
+		// A requested pause pre-empts Gate 2 so the pause gate below is the only gate that fires.
 		g.checkCheckpointDueLocked(g.now())
-		if g.checkpointPending && kind != HostToolCheckpoint && !isExemptFromCheckpointGate(toolName) {
+		if !g.PauseRequested() && g.checkpointPending && kind != HostToolCheckpoint && !isExemptFromCheckpointGate(toolName) {
 			allowed := false
 			remaining := 0
 			if !isHandoffKind(kind) {
@@ -680,7 +709,22 @@ func (g *GateController) WrapHostTool(toolName string, kind HostToolKind, quotaK
 				g.mu.Unlock()
 				return gateDenyFailure(appendContext(g.checkpointGateDenialLocked(), interjectionCtx)), nil
 			}
-			interjectionCtx = appendContext(interjectionCtx, remediationGraceContextLocked(remaining))
+			interjectionCtx = appendContext(interjectionCtx, g.remediationGraceContextLocked(remaining))
+		}
+
+		// Gate 2b: a requested pause locks every host tool except sofa_pause and the human-escalation
+		// tools. Handoff kinds never consume grace: a handoff must pass validation.
+		if g.PauseRequested() && toolName != ToolSofaPause && !isExemptFromCheckpointGate(toolName) {
+			allowed := false
+			remaining := 0
+			if !isHandoffKind(kind) {
+				allowed, remaining = g.consumeRemediationGraceLocked()
+			}
+			if !allowed {
+				g.mu.Unlock()
+				return gateDenyFailure(appendContext(g.pauseGateDenialLocked(), interjectionCtx)), nil
+			}
+			interjectionCtx = appendContext(interjectionCtx, g.remediationGraceContextLocked(remaining))
 		}
 
 		// Gate 1: mustPauseForHuman locks mutating/completion/decision/escalate tools.
@@ -747,17 +791,37 @@ func (g *GateController) recordRejectedHandoff() {
 
 func (g *GateController) completeCheckpoint(diary DiaryInput) {
 	g.mu.Lock()
-	g.checkpointPending = false
 	g.consecutiveRemediableFailures = 0
 	g.remediationGraceRemaining = 0
 	g.remediationExhausted = false
+	g.resetCheckpointCountersLocked(diary)
+	g.mu.Unlock()
+}
+
+// resetCheckpointCountersLocked clears the periodic checkpoint accounting after a diary has been
+// accepted. It is shared by the periodic checkpoint and the cooperative pause so the two hand-off
+// paths cannot drift apart. Callers must hold g.mu.
+func (g *GateController) resetCheckpointCountersLocked(diary DiaryInput) {
+	g.checkpointPending = false
 	g.roundsSinceCheckpoint = 0
 	g.businessToolsSinceCheckpoint = 0
 	g.lastCheckpointAt = g.now()
 	g.turnBusinessTools = 0
 	g.turnCheckpointCalls++
 	g.diaries = append(g.diaries, diary)
+}
+
+// completePause ends the Work session after the Agent answered a controller pause request with
+// sofa_pause: the accepted diary is treated exactly like a checkpoint, then the phase completes with
+// OutcomePaused so the controller regains control and can release the node's slot claim.
+func (g *GateController) completePause(diary DiaryInput) {
+	g.mu.Lock()
+	g.resetCheckpointCountersLocked(diary)
 	g.mu.Unlock()
+	g.completeRound(PhaseOutcome{
+		Status:  OutcomePaused,
+		Summary: "paused at controller request",
+	})
 }
 
 func (g *GateController) usesLegacyRoundThresholdLocked() bool {
@@ -826,7 +890,7 @@ func isAllowedDuringHumanPause(toolName string, kind HostToolKind) bool {
 		return true
 	}
 	return toolName == ToolSofaPauseForHuman || toolName == ToolSofaCheckpoint ||
-		toolName == ToolSofaPostMessage || toolName == "sofa_read_mcp_resource"
+		toolName == ToolSofaPause || toolName == ToolSofaPostMessage || toolName == "sofa_read_mcp_resource"
 }
 
 func isReadOnlyBuiltInTool(toolName string) bool {

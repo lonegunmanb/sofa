@@ -987,6 +987,14 @@ workQCLoop:
 				PauseReason:     workRes.Outcome.PauseReason,
 			}, nil
 
+		case session.OutcomePaused:
+			// sofa_pause already persisted the checkpoint through OnCheckpointRequested, so the
+			// runner must not save a second one before handing control back to the controller.
+			if err := r.persistQCLedger(ctx, req.Epoch, qcLedger); err != nil {
+				return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
+			}
+			return NodeOutcome{Status: StatusPaused}, nil
+
 		case session.OutcomeAgentEscalated:
 			escName := ""
 			if workRes.Outcome.Escalation != nil {
@@ -2037,6 +2045,7 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		OnSessionOpened:            p.OnSessionOpened,
 		SessionRole:                "worker",
 		Round:                      p.Round,
+		PauseRequested:             p.Req.PauseRequested,
 		Model:                      p.Req.Worker.Model,
 		Sleep:                      p.Req.Sleep,
 		Jitter:                     p.Req.Jitter,
