@@ -19,9 +19,10 @@ import (
 
 // CLIAdapterOptions configures a CLIAdapter.
 type CLIAdapterOptions struct {
-	GitBin    string
-	LookupEnv func(string) (string, bool)
-	Ledger    *Ledger
+	GitBin      string
+	LookupEnv   func(string) (string, bool)
+	Ledger      *Ledger
+	RemoteRetry RemoteRetryOptions
 }
 
 // CLIAdapter implements Adapter by invoking the host git CLI without persisting credentials.
@@ -29,6 +30,8 @@ type CLIAdapter struct {
 	GitBin    string
 	LookupEnv func(string) (string, bool)
 	Ledger    *Ledger
+	// remoteRetry bounds retries for remote-network operations (ls-remote, fetch, push).
+	remoteRetry RemoteRetryOptions
 	// runGitHook is a package-internal test seam: when set it observes/replaces every git
 	// invocation, letting unit tests assert exact command shapes without spawning git.
 	runGitHook func(ctx context.Context, workDir string, env, secrets []string, args ...string) (string, string, int, error)
@@ -45,9 +48,10 @@ func NewCLIAdapter(opts CLIAdapterOptions) *CLIAdapter {
 		lookup = os.LookupEnv
 	}
 	return &CLIAdapter{
-		GitBin:    gitBin,
-		LookupEnv: lookup,
-		Ledger:    opts.Ledger,
+		GitBin:      gitBin,
+		LookupEnv:   lookup,
+		Ledger:      opts.Ledger,
+		remoteRetry: opts.RemoteRetry,
 	}
 }
 
@@ -340,7 +344,7 @@ func (a *CLIAdapter) initIsolatedRepo(ctx context.Context, dir string, env []str
 
 func (a *CLIAdapter) lsRemoteBranchSHA(ctx context.Context, repoURL, branch string, env []string, secrets []string) (string, error) {
 	fullRef := fullBranchRef(branch)
-	stdout, _, _, err := a.runGit(ctx, "", env, secrets, "ls-remote", repoURL, fullRef)
+	stdout, _, _, err := a.runRemoteGit(ctx, "", env, secrets, "ls-remote", repoURL, fullRef)
 	if err != nil {
 		return "", err
 	}
@@ -416,7 +420,7 @@ func (a *CLIAdapter) PrepareWorkspace(ctx context.Context, repoURL, fetchBranch,
 	}
 
 	refspec := "+" + fullBranchRef(cleanBranch) + ":refs/remotes/sofa/base"
-	if _, _, _, err := a.runGit(ctx, destDir, env, secrets, "fetch", "--no-tags", cleanURL, refspec); err != nil {
+	if _, _, _, err := a.runRemoteGit(ctx, destDir, env, secrets, "fetch", "--no-tags", cleanURL, refspec); err != nil {
 		return err
 	}
 
@@ -1003,7 +1007,7 @@ func (a *CLIAdapter) CommitAllAndPush(ctx context.Context, workspaceDir, repoURL
 	}
 
 	refspec := "HEAD:" + fullBranchRef(cleanBranch)
-	if _, _, _, err := a.runGit(ctx, workspaceDir, env, secrets, "push", cleanURL, refspec); err != nil {
+	if _, _, _, err := a.runRemoteGit(ctx, workspaceDir, env, secrets, "push", cleanURL, refspec); err != nil {
 		return "", false, err
 	}
 	return newSHA, committed, nil
@@ -1049,7 +1053,7 @@ func (a *CLIAdapter) PushCommit(ctx context.Context, workspaceDir, repoURL, remo
 		args = append(args, fmt.Sprintf("--force-with-lease=%s:%s", fullRef, expectedOldRemoteSHA))
 	}
 	args = append(args, cleanURL, refspec)
-	_, _, _, err = a.runGit(ctx, workspaceDir, env, secrets, args...)
+	_, _, _, err = a.runRemoteGit(ctx, workspaceDir, env, secrets, args...)
 	return err
 }
 
@@ -1202,7 +1206,7 @@ func (a *CLIAdapter) AnchorBranchesAtCommits(ctx context.Context, repoURL string
 	fetchArgs := make([]string, 0, len(uniqueSHAs)+3)
 	fetchArgs = append(fetchArgs, "fetch", "--depth=1", cleanURL)
 	fetchArgs = append(fetchArgs, uniqueSHAs...)
-	if _, _, _, err := a.runGit(ctx, dir, env, secrets, fetchArgs...); err != nil {
+	if _, _, _, err := a.runRemoteGit(ctx, dir, env, secrets, fetchArgs...); err != nil {
 		return err
 	}
 
@@ -1229,7 +1233,7 @@ func (a *CLIAdapter) AnchorBranchesAtCommits(ctx context.Context, repoURL string
 	for _, pair := range pending {
 		pushArgs = append(pushArgs, pair.sha+":"+fullBranchRef(pair.branch))
 	}
-	_, _, _, err = a.runGit(ctx, dir, env, secrets, pushArgs...)
+	_, _, _, err = a.runRemoteGit(ctx, dir, env, secrets, pushArgs...)
 	return err
 }
 
@@ -1251,7 +1255,7 @@ func (a *CLIAdapter) lsRemoteBranchTips(ctx context.Context, cleanURL string, br
 		wanted[fullRef] = branch
 		args = append(args, fullRef)
 	}
-	stdout, _, _, err := a.runGit(ctx, "", env, secrets, args...)
+	stdout, _, _, err := a.runRemoteGit(ctx, "", env, secrets, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -1312,7 +1316,7 @@ func (a *CLIAdapter) BranchContainsSHA(ctx context.Context, repoURL, remoteBranc
 	}
 
 	refspec := "+" + fullBranchRef(cleanBranch) + ":refs/remotes/sofa/check"
-	if _, _, _, err := a.runGit(ctx, tmpDir, env, secrets, "fetch", "--no-tags", cleanURL, refspec); err != nil {
+	if _, _, _, err := a.runRemoteGit(ctx, tmpDir, env, secrets, "fetch", "--no-tags", cleanURL, refspec); err != nil {
 		return "", false, err
 	}
 	fetchedHeadOut, _, _, err := a.runGit(ctx, tmpDir, env, secrets, "rev-parse", "refs/remotes/sofa/check")
@@ -1461,7 +1465,7 @@ func (a *CLIAdapter) DeleteRemoteBranch(ctx context.Context, repoURL, remoteBran
 	}
 
 	refspec := ":" + fullBranchRef(cleanBranch)
-	_, _, _, err = a.runGit(ctx, "", env, secrets, "push", cleanURL, refspec)
+	_, _, _, err = a.runRemoteGit(ctx, "", env, secrets, "push", cleanURL, refspec)
 	return err
 }
 
@@ -1531,7 +1535,7 @@ func (a *CLIAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBran
 
 func (a *CLIAdapter) fetchIsolatedRef(ctx context.Context, workDir, repoURL, branch, destRef string, env, secrets []string) (string, error) {
 	refspec := "+" + fullBranchRef(branch) + ":" + destRef
-	if _, _, _, err := a.runGit(ctx, workDir, env, secrets, "fetch", "--no-tags", repoURL, refspec); err != nil {
+	if _, _, _, err := a.runRemoteGit(ctx, workDir, env, secrets, "fetch", "--no-tags", repoURL, refspec); err != nil {
 		return "", err
 	}
 	out, _, _, err := a.runGit(ctx, workDir, env, secrets, "rev-parse", destRef)
