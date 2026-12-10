@@ -33,7 +33,7 @@ import (
 const defaultCodexCLIVersion = "rust-v0.174.0"
 
 // maxCodexAssetBytes bounds a single decompressed archive member.
-const maxCodexAssetBytes = 256 << 20
+const maxCodexAssetBytes = 512 << 20
 
 // codexAssetSHA256 pins the exact SHA-256 of every official archive for
 // defaultCodexCLIVersion, keyed by "<os>/<arch>". The digests come from the
@@ -276,7 +276,7 @@ func extractFromTarGz(archivePath, dest string) error {
 		if header.Typeflag != tar.TypeReg || !isCodexMember(header.Name) {
 			continue
 		}
-		return writeBounded(io.LimitReader(reader, maxCodexAssetBytes), dest)
+		return writeBounded(reader, maxCodexAssetBytes, dest)
 	}
 	return fmt.Errorf("archive %q contains no codex binary", archivePath)
 }
@@ -296,19 +296,19 @@ func extractFromZip(archivePath, dest string) error {
 		if err != nil {
 			return fmt.Errorf("open %q in %q: %w", entry.Name, archivePath, err)
 		}
-		writeErr := writeBounded(io.LimitReader(body, maxCodexAssetBytes), dest)
+		writeErr := writeBounded(body, maxCodexAssetBytes, dest)
 		_ = body.Close()
 		return writeErr
 	}
 	return fmt.Errorf("archive %q contains no codex binary", archivePath)
 }
 
-func writeBounded(src io.Reader, dest string) error {
+func writeBounded(src io.Reader, limit int64, dest string) error {
 	out, err := os.OpenFile(dest, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
 	if err != nil {
 		return fmt.Errorf("create %q: %w", dest, err)
 	}
-	written, copyErr := io.Copy(out, src)
+	written, copyErr := io.Copy(out, io.LimitReader(src, limit+1))
 	closeErr := out.Close()
 	if copyErr != nil {
 		return fmt.Errorf("extract to %q: %w", dest, copyErr)
@@ -318,6 +318,10 @@ func writeBounded(src io.Reader, dest string) error {
 	}
 	if written == 0 {
 		return fmt.Errorf("extracted %q is empty", dest)
+	}
+	if written > limit {
+		_ = os.Remove(dest)
+		return fmt.Errorf("extracted %q exceeds max size %d bytes", dest, limit)
 	}
 	return os.Chmod(dest, 0o755)
 }
