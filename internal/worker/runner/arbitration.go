@@ -724,6 +724,67 @@ func formatArbitrationResumeWorkPrompt(
 	})
 }
 
+// verifyApproveE2Checkpoint locates the exact record the card fingerprinted and enforces the
+// base/final/remote-branch/artifact invariants before any workspace or artifact mutation. It never
+// falls back to another Seq.
+func (r *WorkerRunner) verifyApproveE2Checkpoint(ctx context.Context, req NodeExecutionRequest, directive *ArbitrationResumeDirective) (checkpoint.CheckpointRecord, error) {
+	records, err := r.deps.ControlPlane.ListCheckpoints(ctx)
+	if err != nil {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: list checkpoints for approve_e2: %w", err)
+	}
+	var rec checkpoint.CheckpointRecord
+	found := false
+	for _, candidate := range records {
+		if candidate.Seq == directive.CheckpointSeq {
+			rec = candidate
+			found = true
+			break
+		}
+	}
+	if !found {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d is missing", directive.CheckpointSeq)
+	}
+	if rec.Status != checkpoint.StatusComplete {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d is %s, not %s", rec.Seq, rec.Status, checkpoint.StatusComplete)
+	}
+
+	currentBaseSHA := strings.TrimSpace(req.BaseSHA)
+	if currentBaseSHA == "" {
+		currentBaseSHA = strings.TrimSpace(rec.BaseSHA)
+	}
+	if strings.TrimSpace(rec.BaseSHA) != currentBaseSHA {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d base_sha %q does not match current base %q",
+			rec.Seq, rec.BaseSHA, currentBaseSHA)
+	}
+	if rec.FinalSHA != directive.FinalSHA {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d final_sha %q does not match fingerprint %q",
+			rec.Seq, rec.FinalSHA, directive.FinalSHA)
+	}
+
+	if !directive.HasArtifacts {
+		if rec.ArtifactsSnapshot != nil {
+			return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d unexpectedly carries an artifacts snapshot", rec.Seq)
+		}
+	} else {
+		if rec.ArtifactsSnapshot == nil {
+			return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d is missing its artifacts snapshot", rec.Seq)
+		}
+		if rec.ArtifactsSnapshot.SHA256 != directive.ArtifactsSHA256 {
+			return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d artifacts_sha256 %q does not match fingerprint %q",
+				rec.Seq, rec.ArtifactsSnapshot.SHA256, directive.ArtifactsSHA256)
+		}
+	}
+
+	_, contains, err := r.deps.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, rec.Branch, rec.FinalSHA, req.Auth)
+	if err != nil {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: verify approve_e2 remote branch %q: %w", rec.Branch, err)
+	}
+	if !contains {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 remote branch %q does not contain final SHA %s", rec.Branch, rec.FinalSHA)
+	}
+	return rec, nil
+}
+
 // publishApprovedE2 is the approve_e2 fast path: the human approved the frozen e2 tree verbatim, so
 // the restored workspace is checkpointed, its artifacts are published and the work_branch is pushed
 // without creating a nesting workspace, staging imports, starting a container or running a session.

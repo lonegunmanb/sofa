@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -306,6 +307,109 @@ func (m *Manager) RecoverLatestAligned(
 	}
 
 	return RecoveryResult{}, ErrNoAlignedCheckpoint
+}
+
+// RecoverCheckpointExact restores one specific complete checkpoint record and never falls back to
+// an older or newer Seq. approve_e2 uses it so a lost artifact blob fails the run instead of
+// silently publishing the previous checkpoint's tree.
+func (m *Manager) RecoverCheckpointExact(
+	ctx context.Context,
+	newEpoch, seq uint64,
+	destWorkspaceDir string,
+	destArtifactsDir string,
+) (RecoveryResult, error) {
+	if err := checkContext(ctx); err != nil {
+		return RecoveryResult{}, err
+	}
+	if newEpoch == 0 {
+		return RecoveryResult{}, errors.New("checkpoint: new_epoch must be greater than 0")
+	}
+	if seq == 0 {
+		return RecoveryResult{}, errors.New("checkpoint: seq must be greater than 0")
+	}
+	if strings.TrimSpace(destWorkspaceDir) == "" {
+		return RecoveryResult{}, errors.New("checkpoint: dest_workspace_dir is required")
+	}
+
+	records, err := m.stateStore.ListCheckpoints(ctx)
+	if err != nil {
+		return RecoveryResult{}, err
+	}
+	var rec *CheckpointRecord
+	for i := range records {
+		if records[i].Seq == seq {
+			rec = &records[i]
+			break
+		}
+	}
+	if rec == nil {
+		return RecoveryResult{}, fmt.Errorf("checkpoint: exact record seq %d not found", seq)
+	}
+	if rec.Status != StatusComplete || !git.IsValidCommitSHA(rec.FinalSHA) {
+		return RecoveryResult{}, fmt.Errorf("checkpoint: exact record seq %d is not complete (status %s, final_sha %q)", seq, rec.Status, rec.FinalSHA)
+	}
+
+	_, contains, err := m.gitAdapter.BranchContainsSHA(ctx, m.repoURL, rec.Branch, rec.FinalSHA, m.auth)
+	if err != nil {
+		return RecoveryResult{}, fmt.Errorf("recovery verify exact record branch %q: %w", rec.Branch, err)
+	}
+	if !contains {
+		return RecoveryResult{}, fmt.Errorf("checkpoint: exact record seq %d remote branch %q does not contain %s", seq, rec.Branch, rec.FinalSHA)
+	}
+
+	newBranch := git.CheckpointBranchName(m.runID, m.nodeAddr, newEpoch)
+	if err := m.stateStore.RegisterCheckpointBranch(ctx, newEpoch, m.repoURL, newBranch, rec.FinalSHA); err != nil {
+		return RecoveryResult{}, err
+	}
+	m.markEpochBranchRegistered(newEpoch, newBranch)
+
+	if err := m.gitAdapter.PrepareWorkspace(ctx, m.repoURL, rec.Branch, rec.FinalSHA, destWorkspaceDir, m.auth); err != nil {
+		return RecoveryResult{}, fmt.Errorf("recovery prepare exact workspace: %w", err)
+	}
+
+	if rec.ArtifactsSnapshot != nil {
+		if strings.TrimSpace(destArtifactsDir) == "" {
+			return RecoveryResult{}, errors.New("checkpoint: dest_artifacts_dir is required to restore snapshot")
+		}
+		if err := resetStagingDir(destArtifactsDir); err != nil {
+			return RecoveryResult{}, err
+		}
+		if err := m.artifactSvc.RestoreStagingDir(ctx, *rec.ArtifactsSnapshot, destArtifactsDir); err != nil {
+			return RecoveryResult{}, fmt.Errorf("recovery restore exact artifacts: %w", err)
+		}
+	} else if strings.TrimSpace(destArtifactsDir) != "" {
+		// HasArtifacts=false must not leak a stale staging tree into the approved publication.
+		if err := resetStagingDir(destArtifactsDir); err != nil {
+			return RecoveryResult{}, err
+		}
+	}
+
+	ordered := cloneRecordSlice(records)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Seq < ordered[j].Seq })
+	var chronological []CheckpointRecord
+	for _, cand := range ordered {
+		if cand.Seq <= rec.Seq && cand.Status == StatusComplete {
+			chronological = append(chronological, cand.Clone())
+		}
+	}
+
+	return RecoveryResult{
+		Record:               rec.Clone(),
+		NewCheckpointBranch:  newBranch,
+		ChronologicalDiaries: chronological,
+		DiaryPromptContext:   FormatDiaryPromptContext(chronological),
+	}, nil
+}
+
+// resetStagingDir clears and recreates a local artifact staging directory.
+func resetStagingDir(dir string) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("checkpoint: clear staging directory %q: %w", dir, err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("checkpoint: create staging directory %q: %w", dir, err)
+	}
+	return nil
 }
 
 // FormatDiaryPromptContext renders chronological checkpoint records (Seq, Epoch, FinalSHA, and

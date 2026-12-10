@@ -415,19 +415,32 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	var diaryContext string
 	var recoveredQCPrompt string
 	var restoredCheckpointSeq uint64
-	recRes, recErr := ckptMgr.RecoverLatestAligned(ctx, req.Epoch, workspaceDir, artifactsDir)
+	var recRes checkpoint.RecoveryResult
+	var recErr error
 	directive := req.ArbitrationDirective
 	approveE2 := directive != nil && directive.Action == ArbitrationDirectiveApproveE2
 	if approveE2 {
-		// approve_e2 publishes the frozen e2 tree verbatim. Without a real aligned e2 checkpoint the
-		// ordinary ErrNoAlignedCheckpoint fallback would check out baseSHA and publish an empty tree
-		// as the approved work, so the directive is a hard failure instead.
+		// approve_e2 publishes the frozen e2 tree verbatim. It must be bound to the exact pause
+		// checkpoint persisted on the card; missing/malformed fingerprints and any restore failure
+		// are hard failures, and RecoverLatestAligned's older-checkpoint fallback is forbidden.
+		if fpErr := directive.ValidateApproveE2Fingerprint(); fpErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: fpErr.Error()}, fpErr
+		}
+		if _, verifyErr := r.verifyApproveE2Checkpoint(ctx, req, directive); verifyErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: verifyErr.Error()}, verifyErr
+		}
+		recRes, recErr = ckptMgr.RecoverCheckpointExact(ctx, req.Epoch, directive.CheckpointSeq, workspaceDir, artifactsDir)
+	} else {
+		recRes, recErr = ckptMgr.RecoverLatestAligned(ctx, req.Epoch, workspaceDir, artifactsDir)
+	}
+	if approveE2 {
 		if recErr != nil {
-			failErr := fmt.Errorf("worker runner: approve_e2 requires a restorable e2 checkpoint: %w", recErr)
+			failErr := fmt.Errorf("worker runner: approve_e2 requires the exact restorable e2 checkpoint: %w", recErr)
 			return NodeOutcome{Status: StatusFailed, FailureReason: failErr.Error()}, failErr
 		}
-		if recRes.Record.Seq == 0 {
-			failErr := errors.New("worker runner: approve_e2 requires a restorable e2 checkpoint: restored checkpoint sequence is zero")
+		if recRes.Record.Seq == 0 || recRes.Record.Seq != directive.CheckpointSeq {
+			failErr := fmt.Errorf("worker runner: approve_e2 requires the exact restorable e2 checkpoint: restored sequence %d does not match bound sequence %d",
+				recRes.Record.Seq, directive.CheckpointSeq)
 			return NodeOutcome{Status: StatusFailed, FailureReason: failErr.Error()}, failErr
 		}
 	}
@@ -1347,8 +1360,17 @@ workQCLoop:
 						if persistErr := r.persistQCLedger(ctx, req.Epoch, qcLedger); persistErr != nil {
 							return NodeOutcome{Status: StatusFailed, FailureReason: persistErr.Error()}, persistErr
 						}
-						if _, ckptErr := saveCheckpoint(ctx, pauseCheckpointDiary(lastDiary, nil, arbRes.Outcome.Reason)); ckptErr != nil {
+						pauseRec, ckptErr := saveCheckpoint(ctx, pauseCheckpointDiary(lastDiary, nil, arbRes.Outcome.Reason))
+						if ckptErr != nil {
 							return NodeOutcome{Status: StatusFailed, FailureReason: ckptErr.Error()}, ckptErr
+						}
+						if arbRes.Payload != nil {
+							arbRes.Payload.CheckpointSeq = pauseRec.Seq
+							arbRes.Payload.FinalSHA = pauseRec.FinalSHA
+							arbRes.Payload.HasArtifacts = pauseRec.ArtifactsSnapshot != nil
+							if pauseRec.ArtifactsSnapshot != nil {
+								arbRes.Payload.ArtifactsSHA256 = pauseRec.ArtifactsSnapshot.SHA256
+							}
 						}
 						return NodeOutcome{
 							Status:              StatusWaitingHuman,

@@ -2286,6 +2286,7 @@ func (a *NodeActor) BeginCheckpoint(ctx context.Context, req *BeginCheckpointReq
 		TimelineSeq: timelineSeq,
 		Epoch:       req.Epoch,
 		Branch:      cleanBranch,
+		BaseSHA:     checkpointBranchBaseSHA(state.RegisteredCheckpointBranches, req.Epoch, cleanBranch),
 		InitialSHA:  req.InitialSHA,
 		Diary:       cloneDiaryInput(req.Diary),
 		Status:      checkpoint.StatusPending,
@@ -3693,6 +3694,10 @@ func buildArbitrationDecisionContext(payload *runner.ArbitrationDecisionPayload)
 		Expert2:           cloneArbitratorOpinion(payload.Expert2),
 		IsOverrideConfirm: payload.IsOverrideConfirm,
 		ResultJSON:        append([]byte(nil), payload.ResultJSON...),
+		CheckpointSeq:     payload.CheckpointSeq,
+		FinalSHA:          payload.FinalSHA,
+		HasArtifacts:      payload.HasArtifacts,
+		ArtifactsSHA256:   payload.ArtifactsSHA256,
 	}
 }
 
@@ -3765,6 +3770,14 @@ func buildArbitrationResumeDirective(card DecisionCard, selected, answer string)
 	switch directive.Action {
 	case runner.ArbitrationDirectiveApproveE2:
 		directive.ResultJSON = append([]byte(nil), arb.ResultJSON...)
+		directive.CheckpointSeq = arb.CheckpointSeq
+		directive.FinalSHA = arb.FinalSHA
+		directive.HasArtifacts = arb.HasArtifacts
+		directive.ArtifactsSHA256 = arb.ArtifactsSHA256
+		if err := directive.ValidateApproveE2Fingerprint(); err != nil {
+			return nil, fmt.Errorf("%w: %w: arbitration card %q cannot approve e2: %v",
+				ErrInvalidInput, ErrInvalidDecision, card.CardID, err)
+		}
 	case runner.ArbitrationDirectiveAdoptExpert1:
 		if arb.Expert1 == nil {
 			return nil, fmt.Errorf("%w: %w: arbitration card %q is missing the expert1 opinion",
@@ -4997,6 +5010,17 @@ func cloneDiaryInput(d session.DiaryInput) session.DiaryInput {
 		OpenQuestions: slices.Clone(d.OpenQuestions),
 		NextSteps:     slices.Clone(d.NextSteps),
 	}
+}
+
+// checkpointBranchBaseSHA mirrors the local store helper: the record carries the stable base of
+// the epoch checkpoint branch, not the advancing InitialSHA.
+func checkpointBranchBaseSHA(branches map[string]registeredBranchEntry, epoch uint64, branch string) string {
+	for _, entry := range branches {
+		if entry.Epoch == epoch && entry.Branch == branch {
+			return entry.BaseSHA
+		}
+	}
+	return ""
 }
 
 func cloneCheckpointRecords(src []checkpoint.CheckpointRecord) []checkpoint.CheckpointRecord {

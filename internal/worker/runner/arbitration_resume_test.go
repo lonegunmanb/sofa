@@ -149,6 +149,28 @@ func runArbitrationResumeIn(
 	})
 }
 
+// approveE2DirectiveForLatestCheckpoint builds the exact checkpoint fingerprint an arbitration card
+// would carry for the newest persisted record.
+func approveE2DirectiveForLatestCheckpoint(t *testing.T, cp *runner.LocalNodeControlPlane, resultJSON json.RawMessage) *runner.ArbitrationResumeDirective {
+	t.Helper()
+	records, err := cp.ListCheckpoints(context.Background())
+	require.NoError(t, err)
+	require.NotEmpty(t, records)
+	rec := records[0]
+	directive := &runner.ArbitrationResumeDirective{
+		Action:        runner.ArbitrationDirectiveApproveE2,
+		TriggerRound:  2,
+		CheckpointSeq: rec.Seq,
+		FinalSHA:      rec.FinalSHA,
+		ResultJSON:    resultJSON,
+	}
+	if rec.ArtifactsSnapshot != nil {
+		directive.HasArtifacts = true
+		directive.ArtifactsSHA256 = rec.ArtifactsSnapshot.SHA256
+	}
+	return directive
+}
+
 // TestWorkerRunnerApproveE2PublishesRestoredE2WithoutAnySession asserts the approve_e2 fast path:
 // the frozen e2 tree is checkpointed, its artifacts are published and the work_branch is pushed
 // without a single Work/QC/expert session launch.
@@ -169,11 +191,8 @@ func TestWorkerRunnerApproveE2PublishesRestoredE2WithoutAnySession(t *testing.T)
 			NonEmpty:    true,
 		},
 	}
-	outcome, err := runArbitrationResume(t, cp, fakeGit, blobStore, launcher, worker, &runner.ArbitrationResumeDirective{
-		Action:       runner.ArbitrationDirectiveApproveE2,
-		TriggerRound: 2,
-		ResultJSON:   json.RawMessage(`{"approved":true}`),
-	}, "")
+	outcome, err := runArbitrationResume(t, cp, fakeGit, blobStore, launcher, worker,
+		approveE2DirectiveForLatestCheckpoint(t, cp, json.RawMessage(`{"approved":true}`)), "")
 	require.NoError(t, err)
 	require.Equal(t, runner.StatusSucceeded, outcome.Status)
 	assert.Equal(t, git.WorkBranchName(resumeRunID, resumeNodeAddr), outcome.WorkBranch)
@@ -199,11 +218,7 @@ func TestWorkerRunnerApproveE2StartsNoNodeContainer(t *testing.T) {
 	worker := duoWorkerConfig(2, 3, true, false, false)
 	worker.Sandbox = baseSandboxRef("work")
 	outcome, err := runArbitrationResumeIn(t, cp, fakeGit, blobStore, launcher, engine, worker,
-		&runner.ArbitrationResumeDirective{
-			Action:       runner.ArbitrationDirectiveApproveE2,
-			TriggerRound: 2,
-			ResultJSON:   json.RawMessage(`{"ok":true}`),
-		}, "", testSandboxes(), testHarnesses())
+		approveE2DirectiveForLatestCheckpoint(t, cp, json.RawMessage(`{"ok":true}`)), "", testSandboxes(), testHarnesses())
 	require.NoError(t, err)
 	require.Equal(t, runner.StatusSucceeded, outcome.Status)
 	assert.Empty(t, engine.nodeContainers, "approve_e2 must not start the shared node container")
@@ -224,12 +239,14 @@ func TestWorkerRunnerApproveE2WithoutAlignedCheckpointFails(t *testing.T) {
 	launcher := newDuoLauncher(map[string]duoPhaseScript{})
 	worker := duoWorkerConfig(2, 3, true, false, false)
 	outcome, runErr := runArbitrationResume(t, cp, fakeGit, blobStore, launcher, worker, &runner.ArbitrationResumeDirective{
-		Action:       runner.ArbitrationDirectiveApproveE2,
-		TriggerRound: 2,
+		Action:        runner.ArbitrationDirectiveApproveE2,
+		TriggerRound:  2,
+		CheckpointSeq: 1,
+		FinalSHA:      shaCkpt1,
 	}, shaBase)
 	require.Error(t, runErr)
 	require.Equal(t, runner.StatusFailed, outcome.Status)
-	assert.Contains(t, outcome.FailureReason, "restorable e2 checkpoint")
+	assert.Contains(t, outcome.FailureReason, "checkpoint seq 1 is missing")
 	assert.Empty(t, launcher.phases())
 	assert.Empty(t, fakeGit.pushedCommits)
 }

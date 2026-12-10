@@ -195,6 +195,11 @@ type ArbitrationDecisionContext struct {
 	Expert2           *session.ArbitratorOpinion `json:"expert2,omitempty"`
 	IsOverrideConfirm bool                       `json:"is_override_confirm,omitempty"`
 	ResultJSON        json.RawMessage            `json:"result_json,omitempty"`
+	// The exact arbitration pause checkpoint fingerprint carried into approve_e2.
+	CheckpointSeq   uint64 `json:"checkpoint_seq,omitempty"`
+	FinalSHA        string `json:"final_sha,omitempty"`
+	HasArtifacts    bool   `json:"has_artifacts,omitempty"`
+	ArtifactsSHA256 string `json:"artifacts_sha256,omitempty"`
 }
 
 // TrapOption is one selectable answer of a `trap "human"` decision card.
