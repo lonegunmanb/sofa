@@ -984,7 +984,7 @@ func encodeWorkerConfig(cfg workerspec.Config, eachVal cty.Value) cty.Value {
 		"reasoning_effort":                cty.StringVal(cfg.ReasoningEffort),
 		"system_prompt":                   cfg.SystemPrompt,
 		"prompt":                          promptVal,
-		"writable_paths":                  stringListVal(cfg.WritablePaths),
+		"writable_paths":                  optionalStringListVal(cfg.WritablePaths),
 		"tolerations":                     stringListVal(cfg.Tolerations),
 		"checkpoint_every_rounds":         cty.NumberIntVal(int64(cfg.CheckpointRounds)),
 		"checkpoint_every_tool_calls":     cty.NumberIntVal(int64(cfg.CheckpointToolCalls)),

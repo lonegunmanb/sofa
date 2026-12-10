@@ -1054,7 +1054,7 @@ func decodeWorkerConfigFromPlanVal(val cty.Value, scope string) (workerspec.Conf
 		ReasoningEffort:     readStringAttr(val, "reasoning_effort"),
 		SystemPrompt:        attrOrNil(val, "system_prompt"),
 		Prompt:              optionalPromptValue(attrOrNil(val, "prompt")),
-		WritablePaths:       readStringSliceAttr(val, "writable_paths"),
+		WritablePaths:       readOptionalStringSlice(attrOrNil(val, "writable_paths")),
 		Tolerations:         readStringSliceAttr(val, "tolerations"),
 		CheckpointRounds:    workerspec.DefaultCheckpointRounds,
 		CheckpointToolCalls: workerspec.DefaultCheckpointToolCalls,
@@ -1145,9 +1145,11 @@ func decodeWorkerConfigFromDeferredObject(val cty.Value, planned workerspec.Conf
 	} else if set {
 		cfg.ReasoningEffort = e
 	}
-	if wp, err := decodeOptionalStringSliceVal(attrOrNil(val, "writable_paths"), scope+" writable_paths"); err != nil {
-		return workerspec.Config{}, err
-	} else if wp != nil {
+	if hasAttr(val, "writable_paths") {
+		wp, err := decodeOptionalStringSliceVal(attrOrNil(val, "writable_paths"), scope+" writable_paths")
+		if err != nil {
+			return workerspec.Config{}, err
+		}
 		cfg.WritablePaths = wp
 	}
 	if hasAttr(val, "tolerations") {
