@@ -2320,7 +2320,15 @@ func (g *tlaGen) renderPath(p *tlaPath, sc *tlaScope, tr *sfTransition) (string,
 			body = append(body, "UNCHANGED "+sf.SFName+"_wake")
 		}
 		for _, v := range g.sfArgVars(sf.Method, sf.SFName) {
-			body = append(body, "UNCHANGED "+v)
+			if tr.pcNext == `"IDLE"` {
+				// Returning to IDLE must clear the pinned argument slots. Leaving
+				// stale PinID values in an idle SingleFlight multiplies the
+				// reachable state space by the cartesian product of every idle
+				// argument domain, which is what blew Merge.tla past its budget.
+				body = append(body, v+"' = "+tlaInitialSFArg)
+			} else {
+				body = append(body, "UNCHANGED "+v)
+			}
 		}
 	}
 	for _, other := range g.actions {
@@ -2603,11 +2611,20 @@ func (g *tlaGen) renderModule() (string, string, error) {
 		b.WriteString("\n")
 	}
 
-	b.WriteString("MaxOutbox == " + strconv.Itoa(tlaMaxOutboxDepth) + "\n")
+	maxOutbox := tlaMaxOutboxDepth
+	// A spec may tighten the outbox depth with `//tla:bound MaxOutbox = N`. The
+	// default stays 3 so specs that never declare it keep the historical shape.
+	if v, ok := g.bounds["MaxOutbox"]; ok {
+		maxOutbox = v
+	}
+	b.WriteString("MaxOutbox == " + strconv.Itoa(maxOutbox) + "\n")
 	if g.probeNonce != nil {
 		b.WriteString("MaxInFlightProbes == " + strconv.Itoa(tlaMaxInFlightProbes) + "\n")
 	}
 	for _, name := range tlaSortedKeys(g.bounds) {
+		if name == "MaxOutbox" {
+			continue
+		}
 		b.WriteString(name + " == " + strconv.Itoa(g.bounds[name]) + "\n")
 	}
 	b.WriteString("\n")
@@ -3038,8 +3055,19 @@ func (g *tlaGen) renderSpec() string {
 	// A liveness claim needs per-action weak fairness: `WF_vars(Next)` alone is
 	// satisfied by any run that keeps taking some other action, so a stalled
 	// state would silently refute every `~>` property the spec asserts.
-	for _, a := range g.actions {
-		if a.SF {
+	//
+	// Only controlled actions get it. SingleFlight stages are covered by the
+	// Stage0_/Resume pair above, and an external inbound RPC must stay
+	// unconstrained: attaching WF_vars to e.g. ReleaseSlot would assume the
+	// outside world always releases a slot and make the drain liveness property
+	// vacuously true, while the per-state ENABLED evaluation of a
+	// parameterised RPC costs roughly an order of magnitude in TLC runtime.
+	// A durable reminder-driven action (a.Reminder != "") is the one
+	// non-SingleFlight family whose scheduling the actor itself controls, so it
+	// is the only one that legitimately earns fairness.
+	for i := range g.ir.Actions {
+		a := &g.ir.Actions[i]
+		if a.SingleFlight || a.Reminder == "" {
 			continue
 		}
 		line += " /\\ WF_vars(" + a.Method + ")"

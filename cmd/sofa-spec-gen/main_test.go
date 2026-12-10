@@ -448,10 +448,9 @@ func TestResolveActorGoPackageRejectsAmbiguity(t *testing.T) {
 // TestCommittedLedgerCoversTheComposeModel proves the cluster record committed
 // to verification/tla/generated/proofs.lock.json still describes the model this
 // invocation generates: same kind, same participant actors, same source specs,
-// same artifact fingerprint. Slice 129 cannot run a containerised TLC on this
-// host, so the record carries the real fingerprint with distinct_states = 0;
-// SelectAffectedModels treats that as "not yet proven" and re-verifies it, which
-// keeps the placeholder honest instead of letting it pose as a proof.
+// same artifact fingerprint. The record carries a proven distinct-state count
+// from a real TLC run, so SelectAffectedModels treats it as already verified and
+// only re-runs it when the fingerprint drifts.
 func TestCommittedLedgerCoversTheComposeModel(t *testing.T) {
 	root, err := tlcrunner.FindRepoRoot()
 	require.NoError(t, err)
@@ -478,8 +477,8 @@ func TestCommittedLedgerCoversTheComposeModel(t *testing.T) {
 	assert.Equal(t, models[0].CFGFile, recorded.CFGFile)
 	assert.Equal(t, models[0].Fingerprint(), recorded.ArtifactSHA256,
 		"the committed fingerprint must match the regenerated model")
-	assert.Zero(t, recorded.DistinctStates,
-		"no containerised TLC ran on this host, so the record must stay unproven")
+	assert.Positive(t, recorded.DistinctStates,
+		"the committed record must carry a real TLC distinct-state count")
 }
 
 // writeGeneratedFiles materialises a spec's whole generated set, so a package
@@ -524,9 +523,9 @@ func TestResolveActorGoPackageFindsGenTree(t *testing.T) {
 // MergeActor out of //sofa:compose_only is reflected in the shared ledger: the
 // single-actor model must be recorded with the fingerprint this invocation
 // regenerates, so --verify --check-lock gates it instead of reporting the model
-// as missing. Like the cluster record, it stays unproven on an authoring host
-// without a container runtime: distinct_states = 0 is the documented
-// placeholder SelectAffectedModels re-verifies, never a claim of a proof.
+// as missing. Like the cluster record, it carries a proven distinct-state count
+// from a real TLC run, so SelectAffectedModels treats it as already verified and
+// only re-runs it when the fingerprint drifts.
 func TestCommittedLedgerCoversTheMergeSingleModel(t *testing.T) {
 	root, err := tlcrunner.FindRepoRoot()
 	require.NoError(t, err)
@@ -551,8 +550,8 @@ func TestCommittedLedgerCoversTheMergeSingleModel(t *testing.T) {
 	assert.Equal(t, models[0].CFGFile, recorded.CFGFile)
 	assert.Equal(t, models[0].Fingerprint(), recorded.ArtifactSHA256,
 		"the committed fingerprint must match the regenerated model")
-	assert.Zero(t, recorded.DistinctStates,
-		"no containerised TLC ran on this host, so the record must stay unproven")
+	assert.Positive(t, recorded.DistinctStates,
+		"the committed record must carry a real TLC distinct-state count")
 }
 
 // TestResolveActorGoPackageIgnoresForeignInterfaceFile covers the regression

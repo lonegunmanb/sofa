@@ -34,6 +34,13 @@ const (
 	LockRelPath = GeneratedRelDir + "/proofs.lock.json"
 	// DefaultImage is the pinned runtime image used to run tlc2.TLC.
 	DefaultImage = "eclipse-temurin:21-jre-alpine"
+	// DefaultMaxHeap caps the JVM heap handed to tlc2.TLC via -Xmx. The default
+	// container heap is too small for the million-state safety graphs and the
+	// liveness SCC pass, so an explicit cap avoids GC thrash and OOM kills.
+	DefaultMaxHeap = "4g"
+	// DefaultWorkers selects the TLC worker count handed to tlc2.TLC via
+	// -workers. Without it TLC silently explores the graph single-threaded.
+	DefaultWorkers = "auto"
 	// MetaDirMountPath is the writable in-container scratch directory handed to
 	// TLC via -metadir. TLC derives its metadata directory from the spec's
 	// parent path (default <spec-dir>/states) and creates it eagerly, so the
@@ -135,8 +142,12 @@ func DetectRuntime(look func(string) (string, error)) (ContainerRuntime, error) 
 type Runner struct {
 	RepoRoot string
 	Image    string
-	Runtime  ContainerRuntime
-	Cmd      CommandRunner
+	// MaxHeap overrides DefaultMaxHeap when non-empty.
+	MaxHeap string
+	// Workers overrides DefaultWorkers when non-empty.
+	Workers string
+	Runtime ContainerRuntime
+	Cmd     CommandRunner
 }
 
 // Result captures the outcome of one TLC invocation.
@@ -181,6 +192,14 @@ func (r *Runner) Verify(ctx context.Context, model ModelArtifact) (Result, error
 	if image == "" {
 		image = DefaultImage
 	}
+	maxHeap := strings.TrimSpace(r.MaxHeap)
+	if maxHeap == "" {
+		maxHeap = DefaultMaxHeap
+	}
+	workers := strings.TrimSpace(r.Workers)
+	if workers == "" {
+		workers = DefaultWorkers
+	}
 	// TLC eagerly creates its metadata directory next to the spec, which is
 	// mounted read-only, so it needs an explicit writable -metadir. The host
 	// scratch directory is mounted at a fixed in-container path and removed
@@ -197,7 +216,12 @@ func (r *Runner) Verify(ctx context.Context, model ModelArtifact) (Result, error
 		"-v", metaDir + ":" + MetaDirMountPath,
 		"-w", workDir,
 		image,
-		"java", "-XX:+UseParallelGC", "-cp", JarMountPath, "tlc2.TLC",
+		"java", "-Xmx" + maxHeap, "-XX:+UseParallelGC", "-cp", JarMountPath, "tlc2.TLC",
+		"-workers", workers,
+		// Defer the liveness check until the reachable graph is complete:
+		// building the behavior graph once beats periodically rebuilding it
+		// while the BFS frontier is still expanding, with no completeness loss.
+		"-lncheck", "final",
 		"-metadir", MetaDirMountPath,
 		"-config", cfgPath,
 		"-deadlock",

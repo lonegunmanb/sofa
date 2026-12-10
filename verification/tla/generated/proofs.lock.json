@@ -12,8 +12,8 @@
       ],
       "tla_file": "verification/tla/generated/Merge.tla",
       "cfg_file": "verification/tla/generated/Merge.cfg",
-      "artifact_sha256": "d8a36735595f0f2ca03f1393386987265f054ce2ec59f5b4116406c59cd642ba",
-      "distinct_states": 0
+      "artifact_sha256": "c905e9f99147ba05d3984469f97e4dab1cdb3a6f60a124d7bd9052e07ade725a",
+      "distinct_states": 86952
     },
     "MergeRegistryCluster": {
       "kind": "compose",
@@ -28,8 +28,8 @@
       ],
       "tla_file": "verification/tla/generated/MergeRegistryCluster.tla",
       "cfg_file": "verification/tla/generated/MergeRegistryCluster.cfg",
-      "artifact_sha256": "da8c4c0122d317c356918d7fbaebf1a771b5783dc029eb22510c0b55527154c3",
-      "distinct_states": 0
+      "artifact_sha256": "4278ef0eab24d91d7d374b92231261a10a91e33e7bf678bce06b0184e2b1ea80",
+      "distinct_states": 546
     },
     "ProcessRegistry": {
       "kind": "single",
@@ -41,8 +41,8 @@
       ],
       "tla_file": "verification/tla/generated/ProcessRegistry.tla",
       "cfg_file": "verification/tla/generated/ProcessRegistry.cfg",
-      "artifact_sha256": "a4b7dbec8d77031bd428f1c4f9f303f9d6f28b3f68da93fd669087cc44432556",
-      "distinct_states": 0
+      "artifact_sha256": "2de41010039fa3885493236def45c5c93f3334e2022af44c441aa01488091939",
+      "distinct_states": 85140
     }
   }
 }

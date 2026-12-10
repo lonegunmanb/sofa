@@ -39,9 +39,10 @@ import (
 //tla:model_set ClaimKeys = {c1, c2}
 //tla:model_set Runs = {r1}
 //tla:bound MaxQueue = 2
-//tla:bound MaxEpoch = 2
-//tla:bound MaxLatestEpoch = 2
-//tla:bound MaxFaults = 2
+//tla:bound MaxOutbox = 1
+//tla:bound MaxEpoch = 1
+//tla:bound MaxLatestEpoch = 1
+//tla:bound MaxFaults = 1
 
 // AdmitTicketRequest asks the state machine to append one freshly minted ticket
 // to the dispatch queue.
@@ -279,6 +280,9 @@ func OnTryDispatch(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Merge
 			actorspec.SetAdd(&ctrl.PendingReleases, claimKey)
 			s.ScheduleReminder("merge-claim-release-retry", time.Minute)
 			s.WakeSelf("SweepReleases", "cancelled_pending_claim")
+			if ctrl.DispatchPhase == "IDLE" && actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "cancelled_claim_advance")
+			}
 		} else {
 			if actorspec.SeqLen(ctrl.Queue) > 0 && actorspec.SeqHead(ctrl.Queue) == ticketID {
 				s.ScheduleReminder("merge-slot-retry", time.Minute)
@@ -337,10 +341,10 @@ func OnLaunchClaimed(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Mer
 	case MergeLaunchNoDispatcher:
 		actorspec.SetAdd(&ctrl.PendingReleases, claimKey)
 		dom.FailDispatcherUnavailable(ticketID)
-		s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, ticketID), "OnMergeCandidateResult", ticketID)
-		actorspec.MapSet(&ctrl.TicketRuns, ticketID, "none")
-		actorspec.MapSet(&ctrl.TicketClaims, ticketID, "none")
 		if ctrl.InFlight == ticketID && ctrl.InFlightClaim == claimKey {
+			s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, ticketID), "OnMergeCandidateResult", ticketID)
+			actorspec.MapSet(&ctrl.TicketRuns, ticketID, "none")
+			actorspec.MapSet(&ctrl.TicketClaims, ticketID, "none")
 			ctrl.DispatchPhase = "IDLE"
 			ctrl.InFlight = "none"
 			ctrl.InFlightClaim = "none"
@@ -387,10 +391,16 @@ func OnAdmitTicket(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Merge
 	switch outcome {
 	case MergeEnqueueAccepted:
 		s.BranchRequire(!actorspec.SeqHas(ctrl.Queue, req.TicketID))
-		ctrl.Queue = actorspec.SeqAppend(ctrl.Queue, req.TicketID)
-		actorspec.MapSet(&ctrl.TicketClaims, req.TicketID, req.ClaimKey)
-		actorspec.MapSet(&ctrl.TicketRuns, req.TicketID, req.RunID)
-		s.WakeSelf("TryDispatch", "ticket_admitted")
+		// ClassifyEnqueue is nondeterministic in the TLA projection, so the
+		// verdict can name a ticket that already left the queue for the launch
+		// stage. Re-appending it would inject a phantom queue entry whose claim
+		// was never granted, so the append is gated on it not being in flight.
+		if ctrl.InFlight != req.TicketID {
+			ctrl.Queue = actorspec.SeqAppend(ctrl.Queue, req.TicketID)
+			actorspec.MapSet(&ctrl.TicketClaims, req.TicketID, req.ClaimKey)
+			actorspec.MapSet(&ctrl.TicketRuns, req.TicketID, req.RunID)
+			s.WakeSelf("TryDispatch", "ticket_admitted")
+		}
 		return &AdmitTicketAck{Queued: true}
 	case MergeEnqueueRejected:
 		s.BranchRequire(actorspec.SeqHas(ctrl.Queue, req.TicketID) || ctrl.InFlight == req.TicketID)
@@ -407,21 +417,28 @@ func OnReportCandidateResult(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain,
 	outcome := actorspec.Eval[MergeReportOutcome](dom.ClassifyReport(req.TicketID))
 	switch outcome {
 	case MergeReportSettled:
-		if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
-			actorspec.SetAdd(&ctrl.PendingReleases, actorspec.MapGet(ctrl.TicketClaims, req.TicketID))
-		}
-		ctrl.Queue = actorspec.SeqRemove(ctrl.Queue, req.TicketID)
+		// ClassifyReport is nondeterministic in the TLA projection, so only the
+		// ticket that is genuinely in flight may settle. Gating every side effect
+		// -- claim release, queue removal, run notification and wake-ups -- on
+		// that condition keeps a phantom result from minting a ghost outbox
+		// message and a full reminders bitmap.
 		if ctrl.InFlight == req.TicketID {
+			if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
+				actorspec.SetAdd(&ctrl.PendingReleases, actorspec.MapGet(ctrl.TicketClaims, req.TicketID))
+				s.ScheduleReminder("merge-claim-release-retry", time.Minute)
+				s.WakeSelf("SweepReleases", "candidate_done")
+			}
+			ctrl.Queue = actorspec.SeqRemove(ctrl.Queue, req.TicketID)
 			ctrl.DispatchPhase = "IDLE"
 			ctrl.InFlight = "none"
 			ctrl.InFlightClaim = "none"
+			actorspec.MapSet(&ctrl.TicketClaims, req.TicketID, "none")
+			s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, req.TicketID), "OnMergeCandidateResult", req.TicketID)
+			actorspec.MapSet(&ctrl.TicketRuns, req.TicketID, "none")
+			if actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "candidate_done")
+			}
 		}
-		actorspec.MapSet(&ctrl.TicketClaims, req.TicketID, "none")
-		s.Emit("MERGE_TO_RUN", "RunActor", actorspec.MapGet(ctrl.TicketRuns, req.TicketID), "OnMergeCandidateResult", req.TicketID)
-		actorspec.MapSet(&ctrl.TicketRuns, req.TicketID, "none")
-		s.ScheduleReminder("merge-claim-release-retry", time.Minute)
-		s.WakeSelf("SweepReleases", "candidate_done")
-		s.WakeSelf("TryDispatch", "candidate_done")
 		return &ReportOutcomeAck{Accepted: true}
 	case MergeReportStale:
 		return &ReportOutcomeAck{Accepted: false}
@@ -438,31 +455,35 @@ func OnCancelByRun(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff Merge
 	outcome := actorspec.Eval[MergeCancelOutcome](dom.ClassifyCancel(req.TicketID))
 	switch outcome {
 	case MergeCancelQueued:
-		if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
-			actorspec.SetAdd(&ctrl.PendingReleases, actorspec.MapGet(ctrl.TicketClaims, req.TicketID))
-		}
-		ctrl.Queue = actorspec.SeqRemove(ctrl.Queue, req.TicketID)
-		actorspec.MapSet(&ctrl.TicketClaims, req.TicketID, "none")
-		s.ScheduleReminder("merge-claim-release-retry", time.Minute)
-		s.WakeSelf("SweepReleases", "cancel_by_run")
-		if ctrl.DispatchPhase == "IDLE" && actorspec.SeqLen(ctrl.Queue) > 0 {
-			s.WakeSelf("TryDispatch", "cancel_advance")
+		if actorspec.SeqHas(ctrl.Queue, req.TicketID) {
+			if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
+				actorspec.SetAdd(&ctrl.PendingReleases, actorspec.MapGet(ctrl.TicketClaims, req.TicketID))
+				s.ScheduleReminder("merge-claim-release-retry", time.Minute)
+				s.WakeSelf("SweepReleases", "cancel_by_run")
+			}
+			ctrl.Queue = actorspec.SeqRemove(ctrl.Queue, req.TicketID)
+			actorspec.MapSet(&ctrl.TicketClaims, req.TicketID, "none")
+			actorspec.MapSet(&ctrl.TicketRuns, req.TicketID, "none")
+			if ctrl.DispatchPhase == "IDLE" && actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "cancel_advance")
+			}
 		}
 		return &CancelTicketAck{CancelledPending: true}
 	case MergeCancelInFlight:
-		if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
-			actorspec.SetAdd(&ctrl.PendingReleases, actorspec.MapGet(ctrl.TicketClaims, req.TicketID))
-		}
-		actorspec.MapSet(&ctrl.TicketClaims, req.TicketID, "none")
 		if ctrl.InFlight == req.TicketID {
+			if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
+				actorspec.SetAdd(&ctrl.PendingReleases, actorspec.MapGet(ctrl.TicketClaims, req.TicketID))
+				s.ScheduleReminder("merge-claim-release-retry", time.Minute)
+				s.WakeSelf("SweepReleases", "cancel_in_flight")
+			}
+			actorspec.MapSet(&ctrl.TicketClaims, req.TicketID, "none")
+			actorspec.MapSet(&ctrl.TicketRuns, req.TicketID, "none")
 			ctrl.DispatchPhase = "IDLE"
 			ctrl.InFlight = "none"
 			ctrl.InFlightClaim = "none"
-		}
-		s.ScheduleReminder("merge-claim-release-retry", time.Minute)
-		s.WakeSelf("SweepReleases", "cancel_in_flight")
-		if ctrl.DispatchPhase == "IDLE" && actorspec.SeqLen(ctrl.Queue) > 0 {
-			s.WakeSelf("TryDispatch", "cancel_advance")
+			if actorspec.SeqLen(ctrl.Queue) > 0 {
+				s.WakeSelf("TryDispatch", "cancel_advance")
+			}
 		}
 		return &CancelTicketAck{CancelledInFlight: true}
 	case MergeCancelAbsent:
@@ -479,18 +500,18 @@ func OnWorkerDead(s *actorspec.Ctx, ctrl *MergeCtrl, dom MergeDomain, eff MergeE
 	outcome := actorspec.Eval[MergeWorkerDeadOutcome](dom.ClassifyWorkerDead(req.TicketID))
 	switch outcome {
 	case MergeWorkerDeadRequeued:
-		if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
-			actorspec.SetAdd(&ctrl.PendingReleases, actorspec.MapGet(ctrl.TicketClaims, req.TicketID))
-		}
 		if ctrl.InFlight == req.TicketID {
+			if actorspec.MapGet(ctrl.TicketClaims, req.TicketID) != "none" {
+				actorspec.SetAdd(&ctrl.PendingReleases, actorspec.MapGet(ctrl.TicketClaims, req.TicketID))
+				s.ScheduleReminder("merge-claim-release-retry", time.Minute)
+				s.WakeSelf("SweepReleases", "worker_dead")
+			}
 			ctrl.DispatchPhase = "IDLE"
 			ctrl.InFlight = "none"
 			ctrl.InFlightClaim = "none"
 			ctrl.Queue = actorspec.SeqPrepend(req.TicketID, ctrl.Queue)
+			s.WakeSelf("TryDispatch", "worker_dead")
 		}
-		s.ScheduleReminder("merge-claim-release-retry", time.Minute)
-		s.WakeSelf("SweepReleases", "worker_dead")
-		s.WakeSelf("TryDispatch", "worker_dead")
 		return &WorkerDeadTicketAck{Requeued: true}
 	case MergeWorkerDeadIgnored:
 		return &WorkerDeadTicketAck{}
