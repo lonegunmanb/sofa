@@ -39,4 +39,4 @@ checksum:
 
 release:
   extra_files:
-    - glob: dist/plugins/*.zip
+    - glob: release-plugins/*.zip

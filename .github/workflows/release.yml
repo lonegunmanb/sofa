@@ -20,23 +20,23 @@ jobs:
       matrix:
         include:
           - { plugin: copilot, os: linux, arch: amd64, runner: ubuntu-latest }
-          - { plugin: copilot, os: linux, arch: arm64, runner: ubuntu-24.04-arm }
-          - { plugin: copilot, os: darwin, arch: amd64, runner: macos-13 }
-          - { plugin: copilot, os: darwin, arch: arm64, runner: macos-latest }
-          - { plugin: copilot, os: windows, arch: amd64, runner: windows-latest }
-          - { plugin: copilot, os: windows, arch: arm64, runner: windows-11-arm }
+          - { plugin: copilot, os: linux, arch: arm64, runner: ubuntu-latest }
+          - { plugin: copilot, os: darwin, arch: amd64, runner: ubuntu-latest }
+          - { plugin: copilot, os: darwin, arch: arm64, runner: ubuntu-latest }
+          - { plugin: copilot, os: windows, arch: amd64, runner: ubuntu-latest }
+          - { plugin: copilot, os: windows, arch: arm64, runner: ubuntu-latest }
           - { plugin: codex, os: linux, arch: amd64, runner: ubuntu-latest }
-          - { plugin: codex, os: linux, arch: arm64, runner: ubuntu-24.04-arm }
-          - { plugin: codex, os: darwin, arch: amd64, runner: macos-13 }
-          - { plugin: codex, os: darwin, arch: arm64, runner: macos-latest }
-          - { plugin: codex, os: windows, arch: amd64, runner: windows-latest }
-          - { plugin: codex, os: windows, arch: arm64, runner: windows-11-arm }
+          - { plugin: codex, os: linux, arch: arm64, runner: ubuntu-latest }
+          - { plugin: codex, os: darwin, arch: amd64, runner: ubuntu-latest }
+          - { plugin: codex, os: darwin, arch: arm64, runner: ubuntu-latest }
+          - { plugin: codex, os: windows, arch: amd64, runner: ubuntu-latest }
+          - { plugin: codex, os: windows, arch: arm64, runner: ubuntu-latest }
           - { plugin: claude, os: linux, arch: amd64, runner: ubuntu-latest }
-          - { plugin: claude, os: linux, arch: arm64, runner: ubuntu-24.04-arm }
-          - { plugin: claude, os: darwin, arch: amd64, runner: macos-13 }
-          - { plugin: claude, os: darwin, arch: arm64, runner: macos-latest }
-          - { plugin: claude, os: windows, arch: amd64, runner: windows-latest }
-          - { plugin: claude, os: windows, arch: arm64, runner: windows-11-arm }
+          - { plugin: claude, os: linux, arch: arm64, runner: ubuntu-latest }
+          - { plugin: claude, os: darwin, arch: amd64, runner: ubuntu-latest }
+          - { plugin: claude, os: darwin, arch: arm64, runner: ubuntu-latest }
+          - { plugin: claude, os: windows, arch: amd64, runner: ubuntu-latest }
+          - { plugin: claude, os: windows, arch: arm64, runner: ubuntu-latest }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -65,7 +65,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: plugins-*
-          path: dist/plugins
+          path: release-plugins
           merge-multiple: true
       - uses: actions/setup-go@v5
         with:

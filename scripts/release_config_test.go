@@ -145,7 +145,7 @@ func TestGoReleaserConfig(t *testing.T) {
 	}
 	release := object(t, doc["release"], "release")
 	extras := list(t, release["extra_files"], "release.extra_files")
-	if got := str(t, object(t, extras[0], "extra_files[0]")["glob"], "extra_files[0].glob"); got != "dist/plugins/*.zip" {
+	if got := str(t, object(t, extras[0], "extra_files[0]")["glob"], "extra_files[0].glob"); got != "release-plugins/*.zip" {
 		t.Fatalf("extra_files glob = %q", got)
 	}
 }
