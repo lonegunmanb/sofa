@@ -945,6 +945,11 @@ workQCLoop:
 				_, saveErr := saveCheckpoint(cctx, d)
 				return saveErr
 			},
+			OnSessionOpened: func(sessionID string, _ harnessruntime.Capabilities) {
+				if sessionID != "" {
+					lastWorkSessionID = sessionID
+				}
+			},
 		})
 		if workErr != nil {
 			if rbErr := r.rollbackUnauthorizedState(ctx, nesting, workspaceDir, req.Worker.WritablePaths, forbiddenPrefixes); rbErr != nil {
@@ -1247,6 +1252,11 @@ workQCLoop:
 					lastQCRetry = retry
 				},
 				PromptOverride: qcPromptOverride,
+				OnSessionOpened: func(sessionID string, _ harnessruntime.Capabilities) {
+					if sessionID != "" {
+						lastQCSessionID = sessionID
+					}
+				},
 			})
 			// Workspace writes are restored, never fatal: ignored caches survive while tracked edits
 			// and stray source files are reverted before the artifact/import comparison runs.
@@ -1553,6 +1563,8 @@ type workAttemptParams struct {
 	ToolIPCDir   string
 	Round        int
 	CheckpointFn func(context.Context, session.DiaryInput) error
+	// OnSessionOpened persists a replacement session ID before the phase returns.
+	OnSessionOpened func(string, harnessruntime.Capabilities)
 }
 
 type workNegotiationParams struct {
@@ -2022,6 +2034,7 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		StallTimeout:               p.Req.StallTimeout,
 		WatchdogCheckInterval:      p.Req.WatchdogCheckInterval,
 		OnEvent:                    p.Req.OnEvent,
+		OnSessionOpened:            p.OnSessionOpened,
 		SessionRole:                "worker",
 		Round:                      p.Round,
 		Model:                      p.Req.Worker.Model,
@@ -2207,6 +2220,8 @@ type qcRoundParams struct {
 	// PromptOverride replaces the regular round prompt. The fresh post-arbitration auditor uses it to
 	// receive the frozen BaseSHA..HEAD diff and the two expert opinions in one self-contained turn.
 	PromptOverride string
+	// OnSessionOpened persists a replacement session ID before the phase returns.
+	OnSessionOpened func(string, harnessruntime.Capabilities)
 }
 
 func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest, p qcRoundParams) (session.QCResult, error) {
@@ -2423,6 +2438,7 @@ func (r *WorkerRunner) runQCRound(ctx context.Context, req NodeExecutionRequest,
 		StallTimeout:          req.StallTimeout,
 		WatchdogCheckInterval: req.WatchdogCheckInterval,
 		OnEvent:               req.OnEvent,
+		OnSessionOpened:       p.OnSessionOpened,
 		SessionRole:           "qc",
 		Round:                 p.Round,
 		Model:                 qcModel,

@@ -77,6 +77,7 @@ type scriptedSession struct {
 	abortCount atomic.Int32
 	resumeCnt  atomic.Int32
 	closed     atomic.Bool
+	closeCount atomic.Int32
 	abortedCh  chan struct{}
 	mu         sync.Mutex
 }
@@ -133,6 +134,7 @@ func (s *scriptedSession) ReadMCPResource(_ context.Context, serverName, uri str
 
 func (s *scriptedSession) Close(_ context.Context) error {
 	s.closed.Store(true)
+	s.closeCount.Add(1)
 	return nil
 }
 
