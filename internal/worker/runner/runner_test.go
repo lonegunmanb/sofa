@@ -4094,6 +4094,66 @@ func TestWorkerRunnerQCExhaustionRecoveryRestoresLedgerAndFreshQuota(t *testing.
 	assert.Empty(t, restored.OpenBlockerIssuesSnapshot(), "the resolved blocker must be closed in the persisted ledger")
 }
 
+// TestWorkerRunnerFailsClosedOnCorruptQCLedgerSnapshot proves the runner never starts an agent
+// turn from a QC ledger it cannot validate: a rework that preserves a corrupt snapshot must fail
+// the node instead of silently dropping prior blockers.
+func TestWorkerRunnerFailsClosedOnCorruptQCLedgerSnapshot(t *testing.T) {
+	ctx := context.Background()
+	const (
+		runID    = "run-corrupt-qc-runner"
+		nodeAddr = "worker.impl"
+		repoURL  = "https://github.com/acme/corrupt-qc.git"
+	)
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+		InitialEpoch: 1,
+		Ledger:       git.NewLedger(git.SourceRef{URL: repoURL, Branch: "main"}),
+		OwnerNode:    nodeAddr,
+	})
+	require.NoError(t, err)
+	corrupt := []byte(`{"criteria":`)
+	require.NoError(t, cp.SaveQCLedgerSnapshot(ctx, 1, corrupt))
+
+	fakeGit := newFakeGitAdapter(shaBase)
+	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	launcher := &scriptedSessionLauncher{}
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane:    cp,
+		GitAdapter:      fakeGit,
+		BlobStore:       blobStore,
+		SandboxEngine:   &mockSandboxEngine{},
+		SessionLauncher: launcher,
+	})
+	require.NoError(t, err)
+
+	out, err := r.Run(ctx, runner.NodeExecutionRequest{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		Epoch:       1,
+		RepoURL:     repoURL,
+		BasedSource: "main",
+		Sandboxes:   testSandboxes(),
+		Harnesses:   testHarnesses(),
+		TempRoot:    filepath.Join(t.TempDir(), "tmp"),
+		Worker: workerspec.Config{
+			Sandbox:      baseSandboxRef("work"),
+			Harness:      baseHarnessRef("copilot"),
+			Model:        "gpt-5",
+			SystemPrompt: cty.StringVal("Implement the frozen blueprint."),
+			Prompt:       cty.StringVal("Implement the feature."),
+			QC: &workerspec.QCConfig{
+				Criteria:    cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
+				Harness:     baseHarnessRef("antigravity"),
+				MaxQCRounds: 1,
+			},
+		},
+	})
+	require.Error(t, err)
+	assert.Equal(t, runner.StatusFailed, out.Status)
+	assert.Contains(t, err.Error(), "unmarshal qc ledger snapshot")
+	assert.Empty(t, launcher.requests, "a corrupt QC ledger must fail before any session launches")
+}
+
 func TestExecuteMergeCandidateStrategyPassthrough(t *testing.T) {
 	ctx := context.Background()
 	repoURL := "https://github.com/acme/repo.git"

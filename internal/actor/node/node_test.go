@@ -665,6 +665,23 @@ func newTestRigWithStore(t *testing.T, runID, nodeAddr string, store blob.Store)
 	}
 }
 
+// freshActor rebuilds a NodeActor over the same StateManager so a test can prove a value was
+// actually persisted rather than merely cached on the live actor.
+func (r *testRig) freshActor() *node.NodeActor {
+	a := node.NewNodeActor(node.Options{
+		ConfigResolver:    r.cfg,
+		SlotManager:       r.slots,
+		WorkerDispatcher:  r.workers,
+		RunNotifier:       r.runNotify,
+		ReminderScheduler: r.reminders,
+		SlotRetryInterval: 50 * time.Millisecond,
+		BlobStore:         r.store,
+	})
+	a.SetID(r.actorID)
+	a.SetStateManager(r.sm)
+	return a
+}
+
 func (r *testRig) newDaprModeActor() *node.NodeActor {
 	a := node.NewNodeActor(node.Options{
 		ClientProvider:    func() daprclient.Client { return nil },
@@ -1416,13 +1433,318 @@ func TestNodeActor_AdvanceForReworkExpectedEpochBehindCurrentIsNoOp(t *testing.T
 	assert.Equal(t, before.Dispatch.BasedSource, after.Dispatch.BasedSource)
 }
 
+// qcLedgerSnapshotView decodes the persisted QC ledger JSON without importing the unexported
+// session snapshot shape.
+type qcLedgerSnapshotView struct {
+	Criteria            map[string]string `json:"criteria"`
+	NextSeq             int               `json:"next_seq"`
+	History             []session.QCIssue `json:"history"`
+	ArbitrationExecuted bool              `json:"arbitration_executed"`
+	PendingFreshQC      bool              `json:"pending_fresh_qc"`
+}
+
+func decodeQCLedgerSnapshot(t *testing.T, raw []byte) qcLedgerSnapshotView {
+	t.Helper()
+	var view qcLedgerSnapshotView
+	require.NoError(t, json.Unmarshal(raw, &view))
+	return view
+}
+
+func arbitrationLedgerSnapshot(t *testing.T) []byte {
+	t.Helper()
+	ledger, err := session.NewQCLedger(map[string]string{"quality": "Implementation quality"})
+	require.NoError(t, err)
+	ledger.SetCurrentRound(2)
+	_, err = ledger.OpenIssues([]session.QCIssueInput{{
+		Criterion: "quality",
+		Code:      "missing_guard",
+		Message:   "The empty-input path is unguarded.",
+		Severity:  session.QCSeverityBlocker,
+	}})
+	require.NoError(t, err)
+	ledger.MarkArbitrationExecuted(true)
+	snapshot, err := ledger.Snapshot()
+	require.NoError(t, err)
+	return snapshot
+}
+
+func seedCompletedCheckpoint(t *testing.T, rig *testRig, epoch uint64, runID, nodeAddr string, artifactKey string) {
+	t.Helper()
+	ctx := context.Background()
+	seq, err := rig.actor.BeginCheckpoint(ctx, &node.BeginCheckpointReq{
+		Epoch:      epoch,
+		Branch:     git.CheckpointBranchName(runID, nodeAddr, epoch),
+		InitialSHA: sha1,
+		Diary: session.DiaryInput{
+			Completed: []string{"kept the prior implementation"},
+			NextSteps: []string{"resume from the checkpoint"},
+		},
+	})
+	require.NoError(t, err)
+	require.False(t, seq.StaleEpoch)
+	_, err = rig.actor.CompleteCheckpoint(ctx, &node.CompleteCheckpointReq{
+		Epoch:    epoch,
+		Seq:      seq.Seq,
+		FinalSHA: sha2,
+		ArtifactsSnapshot: &blob.ObjectMeta{
+			Key:       artifactKey,
+			SHA256:    strings.Repeat("a", 64),
+			SizeBytes: 42,
+		},
+	})
+	require.NoError(t, err)
+}
+
+func TestNodeActor_AdvanceForReworkSameBaseRefRenamePreservesCheckpoints(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	runID := "run-same-base-ref"
+	nodeAddr := "worker.feature"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	start, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	require.Equal(t, uint64(1), start.Epoch)
+
+	artifactKey := "runs/" + runID + "/checkpoints/" + nodeAddr + "/seq-000001-e1-artifacts.zip"
+	seedCompletedCheckpoint(t, rig, 1, runID, nodeAddr, artifactKey)
+	_, err = rig.actor.SaveQCLedgerSnapshot(ctx, &node.SaveQCLedgerSnapshotReq{
+		Epoch:    1,
+		Snapshot: arbitrationLedgerSnapshot(t),
+	})
+	require.NoError(t, err)
+
+	mergeSource := "sofa/work/" + git.RunBranchSegment(runID) + "/merge_integrate"
+	req := &node.AdvanceForReworkReq{
+		BaseSHA:       sha1,
+		BasedSource:   mergeSource,
+		Reason:        "merge conflict against the managed integration branch",
+		ExpectedEpoch: 2,
+	}
+	first, err := rig.actor.AdvanceForRework(ctx, req)
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), first.Epoch)
+	require.Equal(t, node.StatusPending, first.Status)
+
+	assertPreservedReworkState := func(stage string) {
+		t.Helper()
+		committed := readCommittedNodeState(t, rig)
+		require.Equal(t, uint64(2), committed.CurrentEpoch, stage)
+		require.Len(t, committed.Checkpoints, 1, stage)
+		assert.Equal(t, sha2, committed.Checkpoints[0].FinalSHA, stage)
+		require.NotNil(t, committed.Checkpoints[0].ArtifactsSnapshot, stage)
+		assert.Equal(t, artifactKey, committed.Checkpoints[0].ArtifactsSnapshot.Key, stage)
+		assert.Equal(t, sha1, committed.Dispatch.BaseSHA, stage)
+		assert.Equal(t, mergeSource, committed.Dispatch.BasedSource, stage)
+
+		view := decodeQCLedgerSnapshot(t, committed.QCLedgerSnapshot)
+		require.Len(t, view.History, 1, stage)
+		assert.Equal(t, "QC-001", view.History[0].ID, stage)
+		assert.Equal(t, 2, view.NextSeq, stage)
+		assert.False(t, view.ArbitrationExecuted, stage)
+		assert.False(t, view.PendingFreshQC, stage)
+	}
+	assertPreservedReworkState("first advance")
+
+	retry, err := rig.actor.AdvanceForRework(ctx, req)
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), retry.Epoch, "the pending retry must not advance the epoch again")
+	assert.Equal(t, node.StatusPending, retry.Status)
+	assertPreservedReworkState("idempotent pending retry")
+
+	// A worker resumed from the persisted StateManager must still see the prior checkpoint and its
+	// staged artifact snapshot, not a fresh empty workspace.
+	resumed, err := rig.freshActor().StartOrResume(ctx, &node.StartOrResumeReq{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		Namespace:   "default",
+		RepoURL:     "https://example.com/repo.git",
+		BasedSource: mergeSource,
+		BaseSHA:     sha1,
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), resumed.Epoch)
+	require.Equal(t, node.StatusRunning, resumed.Status)
+
+	boot, err := rig.freshActor().BootstrapSessionContext(ctx, &node.BootstrapSessionContextReq{Epoch: 2})
+	require.NoError(t, err)
+	require.True(t, boot.OK)
+	require.Len(t, boot.Checkpoints, 1)
+	assert.Equal(t, uint64(1), boot.RestoredCheckpointSeq)
+	assert.Equal(t, sha2, boot.Checkpoints[0].FinalSHA)
+	require.NotNil(t, boot.Checkpoints[0].ArtifactsSnapshot)
+	assert.Equal(t, artifactKey, boot.Checkpoints[0].ArtifactsSnapshot.Key)
+
+	require.NotEmpty(t, rig.workers.startCalls)
+	lastStart := rig.workers.startCalls[len(rig.workers.startCalls)-1].Req
+	assert.Equal(t, sha1, lastStart.BaseSHA)
+	assert.Equal(t, mergeSource, lastStart.BasedSource)
+}
+
+func TestNodeActor_AdvanceForReworkIdempotentClearCheckpointsPersists(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	runID := "run-idempotent-clear"
+	nodeAddr := "worker.feature"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	_, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	seedCompletedCheckpoint(t, rig, 1, runID, nodeAddr, "runs/"+runID+"/checkpoints/keep.zip")
+	_, err = rig.actor.SaveQCLedgerSnapshot(ctx, &node.SaveQCLedgerSnapshotReq{
+		Epoch:    1,
+		Snapshot: arbitrationLedgerSnapshot(t),
+	})
+	require.NoError(t, err)
+
+	first, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{
+		Reason:        "rework without a base change",
+		ExpectedEpoch: 2,
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), first.Epoch)
+	require.Len(t, readCommittedNodeState(t, rig).Checkpoints, 1, "a ref-only/no-op rework must preserve checkpoints")
+
+	savesBefore := rig.sm.SaveCount()
+	retry, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{
+		ExpectedEpoch:    2,
+		ClearCheckpoints: true,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), retry.Epoch)
+	assert.Equal(t, savesBefore+1, rig.sm.SaveCount(), "the idempotent ClearCheckpoints branch must persist its change")
+
+	committed := readCommittedNodeState(t, rig)
+	assert.Empty(t, committed.Checkpoints)
+	assert.Empty(t, committed.QCLedgerSnapshot)
+
+	fresh := rig.freshActor()
+	state, err := fresh.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Empty(t, state.Checkpoints, "a fresh actor must observe the persisted empty checkpoint list")
+	snapshot, err := fresh.LoadQCLedgerSnapshot(ctx, &node.LoadQCLedgerSnapshotReq{})
+	require.NoError(t, err)
+	assert.Empty(t, snapshot.Snapshot, "a fresh actor must observe the persisted empty QC snapshot")
+}
+
+func TestNodeActor_AdvanceForReworkCorruptQCSnapshotIsPreserved(t *testing.T) {
+	t.Parallel()
+	corruptCases := []struct {
+		name     string
+		snapshot []byte
+	}{
+		{name: "invalid json", snapshot: []byte(`{"criteria":`)},
+		{name: "duplicate issue id", snapshot: []byte(`{
+			"criteria": {"quality": "Implementation quality"},
+			"next_seq": 3,
+			"history": [
+				{"id": "QC-001", "criterion": "quality", "code": "one", "message": "first", "severity": "blocker"},
+				{"id": "QC-001", "criterion": "quality", "code": "two", "message": "duplicate", "severity": "blocker"}
+			]
+		}`)},
+	}
+	for _, tc := range corruptCases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			runID := "run-corrupt-qc-" + strings.ReplaceAll(tc.name, " ", "-")
+			nodeAddr := "worker.feature"
+			rig := newTestRig(t, runID, nodeAddr)
+
+			_, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+			require.NoError(t, err)
+			seedCompletedCheckpoint(t, rig, 1, runID, nodeAddr, "runs/"+runID+"/checkpoints/keep.zip")
+			// Save bypasses validation deliberately so the actor sees exactly the corrupt bytes.
+			_, err = rig.actor.SaveQCLedgerSnapshot(ctx, &node.SaveQCLedgerSnapshotReq{
+				Epoch:    1,
+				Snapshot: tc.snapshot,
+			})
+			require.NoError(t, err)
+
+			req := &node.AdvanceForReworkReq{
+				BaseSHA:       sha1,
+				BasedSource:   "sofa/work/" + git.RunBranchSegment(runID) + "/merge_integrate",
+				Reason:        "same-base rework with a corrupt QC ledger",
+				ExpectedEpoch: 2,
+			}
+			first, err := rig.actor.AdvanceForRework(ctx, req)
+			require.NoError(t, err, "a corrupt QC snapshot must never fail the rework RPC")
+			require.Equal(t, uint64(2), first.Epoch)
+			assert.Equal(t, tc.snapshot, readCommittedNodeState(t, rig).QCLedgerSnapshot,
+				"the corrupt snapshot bytes must stay untouched")
+			require.Len(t, readCommittedNodeState(t, rig).Checkpoints, 1)
+
+			retry, err := rig.actor.AdvanceForRework(ctx, req)
+			require.NoError(t, err)
+			assert.Equal(t, uint64(2), retry.Epoch, "the idempotent retry must not double-increment the epoch")
+			assert.Equal(t, tc.snapshot, readCommittedNodeState(t, rig).QCLedgerSnapshot,
+				"the retry must not rewrite the corrupt snapshot")
+		})
+	}
+}
+
+func TestNodeActor_AdvanceForReworkRealBaseChangeClearsStateAndIgnoresStaleEpoch(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	runID := "run-real-base-change"
+	nodeAddr := "worker.feature"
+	rig := newTestRig(t, runID, nodeAddr)
+
+	startReq := baseStartReq(runID, nodeAddr)
+	startReq.BaseAnchorRef = git.BaseBranchName(runID, nodeAddr)
+	_, err := rig.actor.StartOrResume(ctx, startReq)
+	require.NoError(t, err)
+	seedCompletedCheckpoint(t, rig, 1, runID, nodeAddr, "runs/"+runID+"/checkpoints/stale.zip")
+	_, err = rig.actor.SaveQCLedgerSnapshot(ctx, &node.SaveQCLedgerSnapshotReq{
+		Epoch:    1,
+		Snapshot: arbitrationLedgerSnapshot(t),
+	})
+	require.NoError(t, err)
+
+	resp, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{
+		BaseSHA:       sha2,
+		BasedSource:   "merge/target",
+		Reason:        "the integration tip moved",
+		ExpectedEpoch: 2,
+	})
+	require.NoError(t, err)
+	require.Equal(t, uint64(2), resp.Epoch)
+
+	afterBaseChange := readCommittedNodeState(t, rig)
+	assert.Empty(t, afterBaseChange.Checkpoints, "a real base change must drop stale checkpoints")
+	assert.Empty(t, afterBaseChange.QCLedgerSnapshot, "a real base change must drop the stale QC ledger")
+	assert.Equal(t, sha2, afterBaseChange.Dispatch.BaseSHA)
+	assert.Equal(t, "merge/target", afterBaseChange.Dispatch.BasedSource)
+	assert.Empty(t, afterBaseChange.Dispatch.BaseAnchorRef,
+		"the cached anchor belongs to the previous base and must not survive")
+
+	stale, err := rig.actor.AdvanceForRework(ctx, &node.AdvanceForReworkReq{
+		ExpectedEpoch: 1,
+		BaseSHA:       sha3,
+		BasedSource:   "must/not/apply",
+		Reason:        "legacy duplicate",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, uint64(2), stale.Epoch)
+	assert.Equal(t, node.StatusPending, stale.Status)
+
+	afterStale := readCommittedNodeState(t, rig)
+	assert.Equal(t, afterBaseChange.CurrentEpoch, afterStale.CurrentEpoch)
+	assert.Equal(t, afterBaseChange.Dispatch.BaseSHA, afterStale.Dispatch.BaseSHA)
+	assert.Equal(t, afterBaseChange.Dispatch.BasedSource, afterStale.Dispatch.BasedSource)
+	assert.Equal(t, afterBaseChange.Dispatch.BaseAnchorRef, afterStale.Dispatch.BaseAnchorRef)
+	assert.Equal(t, afterBaseChange.Checkpoints, afterStale.Checkpoints)
+	assert.Equal(t, afterBaseChange.QCLedgerSnapshot, afterStale.QCLedgerSnapshot)
+}
+
 // committedNodeState is the subset of the committed node_actor_v1 document these reset tests
 // assert: the pinned dispatch pair and the execution epoch.
 type committedNodeState struct {
-	Dispatch             *node.DispatchSpec           `json:"dispatch"`
-	CurrentEpoch         uint64                       `json:"current_epoch"`
-	PendingInterjections []session.HumanInterjection  `json:"pending_interjections,omitempty"`
-	PendingEventAcks     []node.NodeEventNotification `json:"pending_event_acks,omitempty"`
+	Dispatch             *node.DispatchSpec            `json:"dispatch"`
+	CurrentEpoch         uint64                        `json:"current_epoch"`
+	Checkpoints          []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
+	QCLedgerSnapshot     []byte                        `json:"qc_ledger_snapshot,omitempty"`
+	PendingInterjections []session.HumanInterjection   `json:"pending_interjections,omitempty"`
+	PendingEventAcks     []node.NodeEventNotification  `json:"pending_event_acks,omitempty"`
 }
 
 // readCommittedNodeState decodes one snapshot of the committed (not staged) node_actor_v1 JSON, so

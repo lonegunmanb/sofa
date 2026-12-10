@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -1017,6 +1018,64 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 	return resp, nil
 }
 
+// applyReworkBaselineLocked reconciles the requested base pair with the persisted dispatch snapshot.
+// A ref-only move (same non-empty BaseSHA) preserves checkpoints and only rewinds the QC ledger's
+// one-shot arbitration flags; a real base change wipes checkpoints, the QC snapshot and the cached
+// base anchor. It returns whether anything changed and whether the baseline really moved, so the
+// idempotent ExpectedEpoch branch can persist explicit ClearCheckpoints without advancing state.
+func applyReworkBaselineLocked(state *persistedNodeState, req *AdvanceForReworkReq) (changed, baseChanged bool) {
+	if state.Dispatch == nil {
+		state.Dispatch = &DispatchSpec{
+			RunID:    state.RunID,
+			NodeAddr: state.NodeAddr,
+		}
+	}
+	dispatch := state.Dispatch
+	reqSHA := strings.TrimSpace(req.BaseSHA)
+	reqSource := strings.TrimSpace(req.BasedSource)
+	dispatchSHA := strings.TrimSpace(dispatch.BaseSHA)
+	dispatchSource := strings.TrimSpace(dispatch.BasedSource)
+
+	if dispatchSHA != "" && (reqSHA == "" || reqSHA == dispatchSHA) {
+		// The pinned commit did not move. A managed merge branch may still replace the upstream ref
+		// name, but the worker's prior code and staged artifacts stay valid.
+		if reqSource != "" && reqSource != dispatchSource {
+			dispatch.BasedSource = reqSource
+			changed = true
+		}
+	} else if reqSHA != "" || (dispatchSHA == "" && reqSource != "" && reqSource != dispatchSource) {
+		baseChanged = true
+		changed = true
+		if reqSHA != "" {
+			dispatch.BaseSHA = reqSHA
+		}
+		if reqSource != "" {
+			dispatch.BasedSource = reqSource
+		}
+		// The anchor serves the previous base; a new base or an unpinned ref change must not keep it.
+		dispatch.BaseAnchorRef = ""
+	}
+
+	if req.ClearCheckpoints || baseChanged {
+		if len(state.Checkpoints) > 0 || len(state.QCLedgerSnapshot) > 0 {
+			changed = true
+		}
+		state.Checkpoints = nil
+		state.QCLedgerSnapshot = nil
+	} else if len(state.QCLedgerSnapshot) > 0 {
+		cleared, err := session.ClearQCLedgerArbitrationState(state.QCLedgerSnapshot)
+		if err == nil {
+			if !bytes.Equal(cleared, state.QCLedgerSnapshot) {
+				state.QCLedgerSnapshot = cleared
+				changed = true
+			}
+		}
+		// Corrupt snapshots stay byte-identical. Re-validating them is the worker's fail-closed
+		// boundary, not an AdvanceForRework RPC error.
+	}
+	return changed, baseChanged
+}
+
 // AdvanceForRework fences prior epochs, aborts any active worker, updates BaseSHA/BasedSource,
 // clears pending publication/approval, and injects the rework reason as a high-priority interjection.
 func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkReq) (*AdvanceForReworkResp, error) {
@@ -1045,27 +1104,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	if req.ExpectedEpoch > 0 && state.CurrentEpoch >= req.ExpectedEpoch {
 		changed := false
 		if state.CurrentEpoch == req.ExpectedEpoch && state.Status == StatusPending {
-			if state.Dispatch == nil {
-				state.Dispatch = &DispatchSpec{
-					RunID:    state.RunID,
-					NodeAddr: state.NodeAddr,
-				}
-			}
-			baseChanged := false
-			if sha := strings.TrimSpace(req.BaseSHA); sha != "" && sha != state.Dispatch.BaseSHA {
-				state.Dispatch.BaseSHA = sha
-				baseChanged = true
-				changed = true
-			}
-			if src := strings.TrimSpace(req.BasedSource); src != "" && src != state.Dispatch.BasedSource {
-				state.Dispatch.BasedSource = src
-				baseChanged = true
-				changed = true
-			}
-			if req.ClearCheckpoints || baseChanged {
-				state.Checkpoints = nil
-				state.QCLedgerSnapshot = nil
-			}
+			changed, _ = applyReworkBaselineLocked(&state, req)
 		}
 		if changed {
 			if err := a.saveStateLocked(ctx, state); err != nil {
@@ -1107,29 +1146,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	state.PendingArbitrationDirective = nil
 	state.ArbitrationCompleted = false
 
-	if state.Dispatch == nil {
-		state.Dispatch = &DispatchSpec{
-			RunID:    state.RunID,
-			NodeAddr: state.NodeAddr,
-		}
-	}
-	baseChanged := false
-	if sha := strings.TrimSpace(req.BaseSHA); sha != "" {
-		if sha != state.Dispatch.BaseSHA {
-			baseChanged = true
-		}
-		state.Dispatch.BaseSHA = sha
-	}
-	if src := strings.TrimSpace(req.BasedSource); src != "" {
-		if src != state.Dispatch.BasedSource {
-			baseChanged = true
-		}
-		state.Dispatch.BasedSource = src
-	}
-	if req.ClearCheckpoints || baseChanged {
-		state.Checkpoints = nil
-		state.QCLedgerSnapshot = nil
-	}
+	_, _ = applyReworkBaselineLocked(&state, req)
 
 	if reason := strings.TrimSpace(req.Reason); reason != "" {
 		rec := appendInterjectionLocked(&state, "", "[Rework Required] "+reason, session.InterjectionTargetWorker, false, session.CallerSource{}, now)
