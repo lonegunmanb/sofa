@@ -103,6 +103,8 @@ type CandidateTicket struct {
 	BaseSHA         string `json:"base_sha,omitempty"`
 	TargetBranch    string `json:"target_branch"`
 	CandidateBranch string `json:"candidate_branch"`
+	// CandidateCommitSHA is the confirmed publication version Merge must integrate.
+	CandidateCommitSHA string `json:"candidate_commit_sha,omitempty"`
 	// Strategy is the normalized integration strategy (rebase, merge, squash).
 	Strategy        string                        `json:"strategy,omitempty"`
 	Namespace       string                        `json:"namespace,omitempty"`
@@ -232,6 +234,9 @@ type EnqueueCandidateReq struct {
 	BaseSHA             string `json:"base_sha,omitempty"`
 	BranchPreRegistered bool   `json:"branch_pre_registered,omitempty"`
 	CandidateBranch     string `json:"candidate_branch"`
+	// CandidateCommitSHA is the exact commit the Publication state machine confirmed for this
+	// candidate branch. Merge must fetch the branch and reject a different tip.
+	CandidateCommitSHA string `json:"candidate_commit_sha,omitempty"`
 	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.
 	Strategy        string                        `json:"strategy,omitempty"`
 	Namespace       string                        `json:"namespace,omitempty"`

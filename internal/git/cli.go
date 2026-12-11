@@ -1482,6 +1482,18 @@ func (a *CLIAdapter) RebaseCandidate(ctx context.Context, repoURL, targetBranch,
 // candidate with the requested strategy, either returning a clean integrated HEAD (RebasedSHA) or
 // rolling the worktree back and reporting the conflicting files.
 func (a *CLIAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error) {
+	return a.integrateCandidate(ctx, repoURL, targetBranch, candidateBranch, "", strategy, workDir, auth)
+}
+
+// IntegrateCandidateAt verifies the fetched candidate SHA equals expectedCandidateSHA and then
+// integrates that same fetched commit object. A mismatch aborts before any rebase/merge/squash.
+func (a *CLIAdapter) IntegrateCandidateAt(ctx context.Context, repoURL, targetBranch, candidateBranch, expectedCandidateSHA string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error) {
+	return a.integrateCandidate(ctx, repoURL, targetBranch, candidateBranch, expectedCandidateSHA, strategy, workDir, auth)
+}
+
+var _ ExpectedVersionIntegrator = (*CLIAdapter)(nil)
+
+func (a *CLIAdapter) integrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, expectedCandidateSHA string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error) {
 	cleanURL, err := validateRepoURLForCLI(repoURL)
 	if err != nil {
 		return RebaseOutcome{}, err
@@ -1521,6 +1533,10 @@ func (a *CLIAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBran
 	candidateSHA, err := a.fetchIsolatedRef(ctx, workDir, cleanURL, cleanCandidate, "refs/remotes/sofa/candidate", env, secrets)
 	if err != nil {
 		return RebaseOutcome{}, err
+	}
+	expected := strings.TrimSpace(expectedCandidateSHA)
+	if expected != "" && !strings.EqualFold(expected, candidateSHA) {
+		return RebaseOutcome{}, &CandidateVersionMismatchError{Expected: expected, Actual: candidateSHA}
 	}
 
 	switch normalized {

@@ -500,6 +500,9 @@ type MergeCandidateRequest struct {
 	BasedSource     string
 	BaseSHA         string
 	CandidateBranch string
+	// CandidateCommitSHA is the publication-confirmed commit. When set, Merge verifies the
+	// fetched branch tip equals it and integrates that exact object.
+	CandidateCommitSHA string
 	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.
 	Strategy      string
 	Auth          git.AuthConfig

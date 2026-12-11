@@ -2,6 +2,7 @@ package git
 
 import (
 	"context"
+	"fmt"
 	"strings"
 )
 
@@ -43,6 +44,27 @@ func NormalizeMergeStrategy(raw string) MergeStrategy {
 }
 
 // Adapter defines host Git operations without persistent credentials or shared bare caches.
+// ExpectedVersionIntegrator is the narrow production extension that lets Merge
+// verify the fetched candidate commit before integrating it. It is deliberately
+// separate from Adapter so existing host-only fakes stay source compatible.
+type ExpectedVersionIntegrator interface {
+	// IntegrateCandidateAt fetches candidateBranch once, rejects a fetched SHA
+	// that differs from expectedCandidateSHA, and integrates the fetched object.
+	// An empty expectedCandidateSHA keeps the legacy unverified behaviour.
+	IntegrateCandidateAt(ctx context.Context, repoURL, targetBranch, candidateBranch, expectedCandidateSHA string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error)
+}
+
+// CandidateVersionMismatchError reports a fetched candidate that is not the
+// publication-confirmed commit.
+type CandidateVersionMismatchError struct {
+	Expected string
+	Actual   string
+}
+
+func (e *CandidateVersionMismatchError) Error() string {
+	return fmt.Sprintf("candidate version mismatch: expected %s, actual %s", e.Expected, e.Actual)
+}
+
 type Adapter interface {
 	ResolveBranchSHA(ctx context.Context, repoURL, branch string, auth AuthConfig) (string, error)
 	PrepareWorkspace(ctx context.Context, repoURL, fetchBranch, pinSHA, destDir string, auth AuthConfig) error

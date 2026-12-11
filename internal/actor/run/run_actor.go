@@ -83,6 +83,9 @@ type RunOptions struct {
 	// resolution, `sofa/base` anchor publication, `after` step execution and trap polling) out of
 	// the actor lock. A nil TaskDispatcher keeps every legacy synchronous path.
 	TaskDispatcher TaskDispatcher
+	// PublicationFactory, when set, routes worker branch publication through the generated
+	// Publication state machine. A nil factory keeps the legacy immediate-release behaviour.
+	PublicationFactory PublicationControllerFactory
 }
 
 type sourceRecord struct {
@@ -211,6 +214,15 @@ type nodeStateRecord struct {
 	// "canonicalHost|trapAddress|reworkName" and the counters are deliberately NEVER cleared by
 	// rerun/reset/cascade, otherwise an operator rerun would reset the rework budget.
 	TrapReworkCounts map[string]int `json:"trap_rework_counts,omitempty"`
+	// PublicationPending is the durable outstanding publication of this node's work branch.
+	PublicationPending *publicationPendingRecord `json:"publication_pending,omitempty"`
+	// PublicationConfirmedSHA is the exact commit SHA the generated Publication state machine
+	// confirmed. Merge and downstream gates require it to equal CommitSHA.
+	PublicationConfirmedSHA string `json:"publication_confirmed_sha,omitempty"`
+	// PublicationMergeReleased / PublicationDownstreamReleased are the two durable release
+	// halves the generated actor emits after confirmation. Both are idempotent.
+	PublicationMergeReleased      bool `json:"publication_merge_released,omitempty"`
+	PublicationDownstreamReleased bool `json:"publication_downstream_released,omitempty"`
 }
 
 type persistedRunState struct {
@@ -247,9 +259,13 @@ type persistedRunState struct {
 	// SeedsApplied marks the one-time NodeActor seeding phase of a diverged Run as finished. It is
 	// persisted before any other post-seed work, so a retried StartRun resumes a half-initialized
 	// Run instead of reporting acceptance for a Run whose seeded snapshots were never installed.
-	SeedsApplied       bool                       `json:"seeds_applied,omitempty"`
-	EvaluatedPreserves map[string]git.PreserveRef `json:"evaluated_preserves,omitempty"`
-	Outputs            map[string]EvaluatedOutput `json:"outputs,omitempty"`
+	SeedsApplied bool `json:"seeds_applied,omitempty"`
+	// PublicationRequired mirrors whether this RunActor was constructed with a
+	// PublicationFactory. It is a control-plane hint for the dependency gates and is
+	// refreshed on every load so a cold actor cannot inherit a stale value.
+	PublicationRequired bool                       `json:"publication_required,omitempty"`
+	EvaluatedPreserves  map[string]git.PreserveRef `json:"evaluated_preserves,omitempty"`
+	Outputs             map[string]EvaluatedOutput `json:"outputs,omitempty"`
 	// TrapDecisions holds `trap "human"` cards raised by hosts without a NodeActor (merge hosts).
 	TrapDecisions []node.DecisionCard `json:"trap_decisions,omitempty"`
 	// TrapTimerReminders maps a registered step reminder name to the suspended timer step it
@@ -547,6 +563,7 @@ func (a *RunActor) loadStateLocked(ctx context.Context) (persistedRunState, bool
 	if st.Sources == nil {
 		st.Sources = make(map[string]sourceRecord)
 	}
+	st.PublicationRequired = a.opts.PublicationFactory != nil
 	if st.PublishedArtifacts == nil {
 		st.PublishedArtifacts = make(map[string]artifact.PublishedArtifact)
 	}
@@ -1927,6 +1944,10 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 
 	var totalDispatched, totalEnqueued int
 	var lastSt persistedRunState
+
+	// Drive every durable publication before planning so a restart that lost the
+	// in-memory callbacks can still release this pass.
+	a.advancePendingPublications(ctx)
 
 	// A paused or terminal pass never plans, so the release ledger of its parked after steps is
 	// reconciled here instead of inside the planner.
@@ -3424,6 +3445,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 				BaseSHA:             rec.BaseSHA,
 				BranchPreRegistered: rec.BaseSHA != "" && repoURL != "",
 				CandidateBranch:     cand.workBranch,
+				CandidateCommitSHA:  cand.commitSHA,
 				Strategy:            string(git.NormalizeMergeStrategy(mat.Strategy)),
 				Namespace:           st.Namespace,
 				RunOverrides:        maps.Clone(st.RunOverrides),
@@ -4681,6 +4703,9 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 					updateDynamicAggregateStatus(&st, dynRec)
 				}
 			}
+			if a.armPublicationForSuccess(&st, rec) {
+				shouldReconcile = true
+			}
 			shouldReconcile = true
 
 		case node.StatusFailed:
@@ -4866,6 +4891,10 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 		return nil, err
 	}
 	a.mu.Unlock()
+
+	if a.publicationEnabled() {
+		a.advancePendingPublications(ctx)
+	}
 
 	if statusChanged && !(st.Status == RunStatusPaused && st.ResumeQueued) {
 		a.syncOperatorAndEvents(ctx, st)
@@ -7369,7 +7398,7 @@ func toSerializedWorkerRuntimeResult(
 			known = append(known, false)
 			continue
 		}
-		published := inst.Status == node.StatusSucceeded && inst.WorkBranch != ""
+		published := inst.Status == node.StatusSucceeded && inst.WorkBranch != "" && publicationReleasedForDownstream(st, inst)
 		if published {
 			workers[k] = toWorkerRuntimeResult(fmt.Sprintf("%s[%s]", n.Address, k), k, inst)
 		}
@@ -7583,6 +7612,7 @@ type mergeCandidateSource struct {
 	canonAddr  string
 	epoch      uint64
 	workBranch string
+	commitSHA  string
 }
 
 func collectMergeCandidateSources(
@@ -7622,11 +7652,12 @@ func collectMergeCandidateSources(
 			continue
 		}
 		if rec.Kind == "worker" {
-			if rec.Status == node.StatusSucceeded && rec.WorkBranch != "" {
+			if rec.Status == node.StatusSucceeded && rec.WorkBranch != "" && publicationReleasedForMerge(st, rec) {
 				out = append(out, mergeCandidateSource{
 					canonAddr:  rec.CanonicalAddress,
 					epoch:      rec.CurrentEpoch,
 					workBranch: rec.WorkBranch,
+					commitSHA:  publicationCandidateSHA(rec),
 				})
 			}
 			continue
@@ -7637,6 +7668,7 @@ func collectMergeCandidateSources(
 					canonAddr:  rec.CanonicalAddress,
 					epoch:      mergeCandidateEpoch(rec),
 					workBranch: rec.WorkBranch,
+					commitSHA:  rec.CommitSHA,
 				})
 			}
 			continue
@@ -7644,17 +7676,18 @@ func collectMergeCandidateSources(
 		if rec.Kind == "dynamic_worker" && rec.DynamicExpanded {
 			for _, k := range rec.DynamicKeys {
 				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
-				if inst != nil && inst.Status == node.StatusSucceeded && inst.WorkBranch != "" {
+				if inst != nil && inst.Status == node.StatusSucceeded && inst.WorkBranch != "" && publicationReleasedForMerge(st, inst) {
 					out = append(out, mergeCandidateSource{
 						canonAddr:  inst.CanonicalAddress,
 						epoch:      inst.CurrentEpoch,
 						workBranch: inst.WorkBranch,
+						commitSHA:  publicationCandidateSHA(inst),
 					})
 				}
 			}
 		}
 		if rec.Kind == "serialized_worker" && rec.Status == node.StatusSucceeded &&
-			rec.WorkBranch != "" && rec.CommitSHA != "" {
+			rec.WorkBranch != "" && rec.CommitSHA != "" && publicationReleasedForMerge(st, rec) {
 			// FR-16: only a complete published pair can feed a merge. An empty-chain pass-through
 			// has no commit at all, so it is never a merge source.
 			// A serialized_worker chain owns exactly ONE published branch: the last slice's.
@@ -7663,6 +7696,7 @@ func collectMergeCandidateSources(
 				canonAddr:  rec.CanonicalAddress,
 				epoch:      mergeCandidateEpoch(rec),
 				workBranch: rec.WorkBranch,
+				commitSHA:  publicationCandidateSHA(rec),
 			})
 		}
 	}
@@ -7719,7 +7753,7 @@ func isLocalDepSucceeded(st *persistedRunState, depNode plan.NodeSpec, modulePre
 		return true
 	default:
 		rec := st.Nodes[canonicalForNode(depNode, modulePrefix)]
-		return rec != nil && rec.Status == node.StatusSucceeded
+		return rec != nil && rec.Status == node.StatusSucceeded && publicationReleasedForDownstream(st, rec)
 	}
 }
 
@@ -7735,6 +7769,9 @@ func areModuleChildrenSucceeded(st *persistedRunState, childPlan *plan.Plan, mod
 			if rec == nil || rec.Status != node.StatusSucceeded {
 				return false
 			}
+			if !publicationReleasedForDownstream(st, rec) {
+				return false
+			}
 		}
 	}
 	return true
@@ -7748,6 +7785,9 @@ func allDAGNodesSucceeded(st *persistedRunState) bool {
 		// Trap after steps gate their host instead, through the host's after chain.
 		case "worker", "dynamic_worker", "serialized_worker", "merge", "module":
 			if rec.Status != node.StatusSucceeded {
+				return false
+			}
+			if !publicationReleasedForDownstream(st, rec) {
 				return false
 			}
 		}

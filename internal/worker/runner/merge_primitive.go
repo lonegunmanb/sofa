@@ -37,6 +37,10 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 	if strings.TrimSpace(req.CandidateBranch) == "" {
 		return MergeCandidateResult{}, errors.New("merge candidate: candidate_branch is required")
 	}
+	expectedCandidateSHA := strings.TrimSpace(req.CandidateCommitSHA)
+	if expectedCandidateSHA != "" && !git.IsValidCommitSHA(expectedCandidateSHA) {
+		return MergeCandidateResult{}, fmt.Errorf("merge candidate: candidate_commit_sha %q is invalid", req.CandidateCommitSHA)
+	}
 	if req.GitAdapter == nil {
 		return MergeCandidateResult{}, errors.New("merge candidate: git_adapter is required")
 	}
@@ -130,9 +134,31 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 	}()
 
 	strategy := git.NormalizeMergeStrategy(req.Strategy)
-	rebaseOut, err := req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, strategy, tempWorkDir, req.Auth)
-	if err != nil {
-		return MergeCandidateResult{}, fmt.Errorf("integrate candidate %q onto %q with strategy %q: %w", req.CandidateBranch, targetBranch, strategy, err)
+	var rebaseOut git.RebaseOutcome
+	var integrationErr error
+	if expectedCandidateSHA != "" {
+		if integrator, ok := req.GitAdapter.(git.ExpectedVersionIntegrator); ok {
+			rebaseOut, integrationErr = integrator.IntegrateCandidateAt(ctx, req.RepoURL, targetBranch, req.CandidateBranch, expectedCandidateSHA, strategy, tempWorkDir, req.Auth)
+		} else {
+			var head string
+			var contains bool
+			head, contains, integrationErr = req.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, req.CandidateBranch, expectedCandidateSHA, req.Auth)
+			if integrationErr == nil && (!contains || !strings.EqualFold(head, expectedCandidateSHA)) {
+				return MergeCandidateResult{}, fmt.Errorf("merge candidate version mismatch: expected %s, actual %s", expectedCandidateSHA, head)
+			}
+			if integrationErr == nil {
+				rebaseOut, integrationErr = req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, strategy, tempWorkDir, req.Auth)
+			}
+		}
+	} else {
+		rebaseOut, integrationErr = req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, strategy, tempWorkDir, req.Auth)
+	}
+	if integrationErr != nil {
+		var mismatch *git.CandidateVersionMismatchError
+		if errors.As(integrationErr, &mismatch) {
+			return MergeCandidateResult{}, fmt.Errorf("merge candidate version mismatch: expected %s, actual %s", mismatch.Expected, mismatch.Actual)
+		}
+		return MergeCandidateResult{}, fmt.Errorf("integrate candidate %q onto %q with strategy %q: %w", req.CandidateBranch, targetBranch, strategy, integrationErr)
 	}
 	if rebaseOut.Conflicted {
 		return MergeCandidateResult{

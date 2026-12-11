@@ -272,6 +272,8 @@ type RunMergeCandidateRequest struct {
 	BasedSource     string `json:"based_source,omitempty"`
 	BaseSHA         string `json:"base_sha,omitempty"`
 	CandidateBranch string `json:"candidate_branch"`
+	// CandidateCommitSHA is the exact published commit Merge must integrate.
+	CandidateCommitSHA string `json:"candidate_commit_sha,omitempty"`
 	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.
 	Strategy    string            `json:"strategy,omitempty"`
 	Auth        git.AuthConfig    `json:"auth,omitempty"`
@@ -1513,24 +1515,25 @@ func (d *WorkerDaemon) runMergeTask(
 		}
 
 		mergeReq := runner.MergeCandidateRequest{
-			RunID:            req.RunID,
-			MergeNodeAddr:    req.MergeNodeAddr,
-			Epoch:            req.Epoch,
-			RepoURL:          req.RepoURL,
-			BasedSource:      req.BasedSource,
-			BaseSHA:          req.BaseSHA,
-			CandidateBranch:  req.CandidateBranch,
-			Strategy:         string(git.NormalizeMergeStrategy(req.Strategy)),
-			Auth:             req.Auth,
-			Sandbox:          req.Sandbox,
-			Gatekeepers:      req.Gatekeepers,
-			GitAdapter:       gitAdapter,
-			SandboxEngine:    d.opts.SandboxEngine,
-			BundleDir:        bundleDir,
-			ImportsDir:       req.ImportsDir,
-			HostOS:           runtime.GOOS,
-			TempRoot:         strings.TrimSpace(d.opts.TempDir),
-			AllocatedDevices: cloneAllocatedDevices(req.AllocatedDevices),
+			RunID:              req.RunID,
+			MergeNodeAddr:      req.MergeNodeAddr,
+			Epoch:              req.Epoch,
+			RepoURL:            req.RepoURL,
+			BasedSource:        req.BasedSource,
+			BaseSHA:            req.BaseSHA,
+			CandidateBranch:    req.CandidateBranch,
+			CandidateCommitSHA: req.CandidateCommitSHA,
+			Strategy:           string(git.NormalizeMergeStrategy(req.Strategy)),
+			Auth:               req.Auth,
+			Sandbox:            req.Sandbox,
+			Gatekeepers:        req.Gatekeepers,
+			GitAdapter:         gitAdapter,
+			SandboxEngine:      d.opts.SandboxEngine,
+			BundleDir:          bundleDir,
+			ImportsDir:         req.ImportsDir,
+			HostOS:             runtime.GOOS,
+			TempRoot:           strings.TrimSpace(d.opts.TempDir),
+			AllocatedDevices:   cloneAllocatedDevices(req.AllocatedDevices),
 		}
 
 		res, execErr = d.opts.MergeExecutor.ExecuteMergeCandidate(ctx, mergeReq)

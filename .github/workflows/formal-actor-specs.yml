@@ -56,7 +56,12 @@ jobs:
   formal:
     name: Smart differential TLC
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The publication model explores a large finite graph (remote observations,
+    # ABA re-points and restarts) and the positive control intentionally runs it
+    # twice in this job: once through `--verify` and once through the formal
+    # tests. Keep enough headroom for both exhaustive runs plus the smaller
+    # Merge/Registry models.
+    timeout-minutes: 120
     env:
       BASE_REF: origin/${{ github.base_ref || 'main' }}
     steps:
@@ -86,13 +91,15 @@ jobs:
       # Stage 2 (differential): re-verify only the models whose fingerprint moved
       # since the base ref, expanded along the //sofa:compose interaction graph -
       # a MergeActor change re-checks MergeRegistryCluster and skips the
-      # untouched ProcessRegistry single-actor model, while a pure domain/ edit
-      # selects nothing and finishes immediately.
+      # untouched ProcessRegistry single-actor model, while a Publication change
+      # re-checks the publication handoff model. A pure domain/ edit selects
+      # nothing and finishes immediately.
       - name: Verify affected models
         run: >-
           go run ./cmd/sofa-spec-gen
           --spec contracts/actors/merge_spec.go
           --spec contracts/actors/registry_spec.go
+          --spec contracts/actors/publication_spec.go
           --compose contracts/actors/merge_registry_compose.go
           --verify
           --tla-out verification/tla/generated
