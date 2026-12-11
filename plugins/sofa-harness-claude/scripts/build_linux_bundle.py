@@ -240,7 +240,7 @@ def copy_interpreter(source: Path, destination: Path) -> None:
             if relative.parts[:2] == ("lib", "pkgconfig"):
                 continue
             resolved = path.resolve()
-            if resolved.is_dir():
+            if not resolved.exists() or resolved.is_dir():
                 continue
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(resolved, target)
