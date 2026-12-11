@@ -230,6 +230,19 @@ func TestResolveBinary_Precedence(t *testing.T) {
 	// 6. Error when missing everywhere.
 	_, err = resolveBinary("", "daprd", emptyHome, lookPathErr)
 	require.Error(t, err)
+
+	// 7. Bundled binary alongside sofa executable wins over ~/.dapr/bin and PATH, while explicit wins over execDir.
+	execDir := t.TempDir()
+	execBin := filepath.Join(execDir, binName("daprd"))
+	require.NoError(t, os.WriteFile(execBin, []byte("bundled"), 0o700))
+
+	got, err = resolveBinaryWithExecDir("", "daprd", execDir, homeDir, lookPathOK)
+	require.NoError(t, err)
+	assert.Equal(t, execBin, got)
+
+	got, err = resolveBinaryWithExecDir(explicitBin, "daprd", execDir, homeDir, lookPathOK)
+	require.NoError(t, err)
+	assert.Equal(t, explicitBin, got)
 }
 
 func TestNewManager_ValidationAndTokens(t *testing.T) {

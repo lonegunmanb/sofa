@@ -33,6 +33,9 @@ archives:
       - goos: windows
         formats:
           - zip
+    files:
+      - src: "release-dapr/{{ .Os }}_{{ .Arch }}/*"
+        strip_parent: true
 
 checksum:
   name_template: checksums.txt

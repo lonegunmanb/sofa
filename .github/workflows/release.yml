@@ -75,6 +75,10 @@ jobs:
           node-version: '22'
       - name: Install web dependencies
         run: npm --prefix web ci
+      - name: Fetch pinned Dapr binaries (daprd + scheduler)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: go run ./scripts/fetch-dapr-bins.go -out release-dapr
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@v6
         with:

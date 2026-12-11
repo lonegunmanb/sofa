@@ -103,7 +103,11 @@ func NewManager(opts Options) (*Manager, error) {
 	}
 
 	homeDir, _ := os.UserHomeDir()
-	daprdBin, err := resolveBinary(opts.DaprdBin, "daprd", homeDir, exec.LookPath)
+	execDir := ""
+	if exePath, exeErr := os.Executable(); exeErr == nil && strings.TrimSpace(exePath) != "" {
+		execDir = filepath.Dir(exePath)
+	}
+	daprdBin, err := resolveBinaryWithExecDir(opts.DaprdBin, "daprd", execDir, homeDir, exec.LookPath)
 	if err != nil {
 		return nil, fmt.Errorf("daprhost: resolve daprd binary: %w", err)
 	}
@@ -111,7 +115,7 @@ func NewManager(opts Options) (*Manager, error) {
 	externalSched := strings.TrimSpace(opts.ExternalSchedulerAddr)
 	var schedulerBin string
 	if externalSched == "" {
-		schedulerBin, err = resolveBinary(opts.SchedulerBin, "scheduler", homeDir, exec.LookPath)
+		schedulerBin, err = resolveBinaryWithExecDir(opts.SchedulerBin, "scheduler", execDir, homeDir, exec.LookPath)
 		if err != nil {
 			return nil, fmt.Errorf("daprhost: resolve scheduler binary: %w", err)
 		}
@@ -558,6 +562,10 @@ func (m *Manager) withReadinessDeadline(ctx context.Context) (context.Context, c
 }
 
 func resolveBinary(explicit, name, homeDir string, lookPath func(string) (string, error)) (string, error) {
+	return resolveBinaryWithExecDir(explicit, name, "", homeDir, lookPath)
+}
+
+func resolveBinaryWithExecDir(explicit, name, execDir, homeDir string, lookPath func(string) (string, error)) (string, error) {
 	if explicit = strings.TrimSpace(explicit); explicit != "" {
 		info, err := os.Stat(explicit)
 		if err != nil {
@@ -569,11 +577,21 @@ func resolveBinary(explicit, name, homeDir string, lookPath func(string) (string
 		return filepath.Abs(explicit)
 	}
 
-	if strings.TrimSpace(homeDir) != "" {
-		candidates := []string{name}
-		if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
-			candidates = []string{name + ".exe", name}
+	candidates := []string{name}
+	if runtime.GOOS == "windows" && !strings.HasSuffix(strings.ToLower(name), ".exe") {
+		candidates = []string{name + ".exe", name}
+	}
+
+	if strings.TrimSpace(execDir) != "" {
+		for _, cand := range candidates {
+			p := filepath.Join(execDir, cand)
+			if info, err := os.Stat(p); err == nil && !info.IsDir() {
+				return p, nil
+			}
 		}
+	}
+
+	if strings.TrimSpace(homeDir) != "" {
 		for _, cand := range candidates {
 			p := filepath.Join(homeDir, ".dapr", "bin", cand)
 			if info, err := os.Stat(p); err == nil && !info.IsDir() {
@@ -584,7 +602,7 @@ func resolveBinary(explicit, name, homeDir string, lookPath func(string) (string
 
 	resolved, err := lookPath(name)
 	if err != nil {
-		return "", fmt.Errorf("%s not found in ~/.dapr/bin or PATH: %w", name, err)
+		return "", fmt.Errorf("%s not found alongside sofa binary, in ~/.dapr/bin, or in PATH: %w", name, err)
 	}
 	return resolved, nil
 }
