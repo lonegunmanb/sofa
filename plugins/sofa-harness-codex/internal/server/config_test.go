@@ -3,6 +3,7 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -207,8 +208,12 @@ func TestTrustedHookConfigMatchesCodex0174DeclarationHashes(t *testing.T) {
 	}
 
 	overrideStates := cfg.trustedHookConfig(home, true)["hooks.state"].(map[string]any)
+	prefix := "/<session-flags>/config.toml:"
+	if runtime.GOOS == "windows" {
+		prefix = `C:\<session-flags>\config.toml:`
+	}
 	for key := range overrideStates {
-		if !strings.HasPrefix(key, "/<session-flags>/config.toml:") {
+		if !strings.HasPrefix(key, prefix) {
 			t.Fatalf("session-flags hook key = %q", key)
 		}
 	}

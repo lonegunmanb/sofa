@@ -71,6 +71,13 @@ func RunHookBridge(socket string, in io.Reader, out io.Writer) error {
 			if err := json.Unmarshal(resp.UpdatedArgs, &updated); err == nil {
 				specific["updatedInput"] = updated
 			}
+		} else if resp.Allow {
+			// codex 0.174 accepts PreToolUse "allow" only as an input rewrite.
+			// Echo unchanged input to express a plain pass-through.
+			var unchanged any
+			if err := json.Unmarshal(input.ToolInput, &unchanged); err == nil {
+				specific["updatedInput"] = unchanged
+			}
 		}
 		return writeJSONLine(out, map[string]any{"hookSpecificOutput": specific})
 	case "PostToolUse":
