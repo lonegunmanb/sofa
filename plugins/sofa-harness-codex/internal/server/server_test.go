@@ -442,6 +442,7 @@ func TestPreToolUseGateRoundTrip(t *testing.T) {
 	}}
 	done := make(chan error, 1)
 	go func() { done <- srv.RunTurn(stream) }()
+	waitForTurnRouter(t, sess)
 
 	conn, err := net.Dial("unix", sess.broker.Path())
 	if err != nil {
@@ -510,6 +511,18 @@ func TestFailedShellReportsPostToolUseFailure(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatalf("RunTurn: %v", err)
 	}
+}
+
+func waitForTurnRouter(t *testing.T, sess *session) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if sess.currentRouter() != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("turn router was not installed")
 }
 
 // TestPreToolUseSkipsHostTools proves host tools never traverse agent gates.
