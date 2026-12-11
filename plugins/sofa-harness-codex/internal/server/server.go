@@ -205,16 +205,18 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 	}
 
 	sess := &session{
-		server:    s,
-		dir:       sessDir,
-		home:      home,
-		codexBin:  codexBin,
-		execPath:  execPath,
-		cwd:       cwd,
-		hostTools: filterHostTools(req.GetHostTools(), req.GetAvailableTools(), req.GetExcludedTools()),
-		readOnly:  sandboxMode == "read-only",
-		sandbox:   sandboxMode,
-		toolNames: map[string]string{},
+		server:       s,
+		dir:          sessDir,
+		home:         home,
+		codexBin:     codexBin,
+		execPath:     execPath,
+		cwd:          cwd,
+		hostTools:    filterHostTools(req.GetHostTools(), req.GetAvailableTools(), req.GetExcludedTools()),
+		readOnly:     sandboxMode == "read-only",
+		sandbox:      sandboxMode,
+		toolNames:    map[string]string{},
+		hookPosted:   map[string]bool{},
+		hookDeclined: map[string]bool{},
 	}
 	if br, brokerErr := startBroker(sess, filepath.Join(sessDir, "run")); brokerErr != nil {
 		_ = os.RemoveAll(sessDir)
@@ -238,7 +240,8 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 		cfg.Provider = &auth.Provider
 	}
 	appArgs := []string{"app-server"}
-	if auth.CodexHome != "" || forkID != "" {
+	useOverrideArgs := auth.CodexHome != "" || forkID != ""
+	if useOverrideArgs {
 		// Host login and native forks reuse a CODEX_HOME that sofa does not own
 		// (the operator's ~/.codex, or the source session's directory that a
 		// fork must leave byte-identical), so session settings travel as -c
@@ -249,6 +252,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 		return &harnessv1.OpenSessionResponse{Error: errorDetail(
 			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "write codex config: %v", err)}, nil
 	}
+	sess.hookConfig = cfg.trustedHookConfig(home, useOverrideArgs)
 
 	env := mergeEnv(sanitizeChildEnv(os.Environ()), auth.ExtraEnv)
 	env = mergeEnv(env, map[string]string{"CODEX_HOME": home, "RUST_LOG": "error", "RUST_BACKTRACE": "0"})
@@ -299,6 +303,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 			Cwd:            cwd,
 			ApprovalPolicy: "never",
 			Sandbox:        sandboxMode,
+			Config:         sess.hookConfig,
 		}
 		if err := client.Call(initCtx, "thread/resume", resumeParams, &resumedThread); err != nil {
 			sess.cleanup()
@@ -324,6 +329,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 			DeveloperInstructions: req.GetSystemPrompt(),
 			ApprovalPolicy:        "never",
 			Sandbox:               sandboxMode,
+			Config:                sess.hookConfig,
 		}
 		if err := client.Call(initCtx, "thread/fork", forkParams, &forked); err != nil {
 			sess.cleanup()
@@ -353,6 +359,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 			DeveloperInstructions: req.GetSystemPrompt(),
 			ApprovalPolicy:        "never",
 			Sandbox:               sandboxMode,
+			Config:                sess.hookConfig,
 		}
 		if err := client.Call(initCtx, "thread/start", startParams, &started); err != nil {
 			sess.cleanup()
@@ -509,11 +516,16 @@ type session struct {
 	turnDone chan appserver.TurnCompleted
 	turnErrs chan appserver.ErrorNotification
 
-	eventsMu  sync.Mutex
-	finalText strings.Builder
-	msgID     string
-	toolNames map[string]string
-	stateMu   sync.Mutex
+	eventsMu          sync.Mutex
+	finalText         strings.Builder
+	msgID             string
+	toolNames         map[string]string
+	hookConfig        map[string]any
+	hookPosted        map[string]bool
+	hookDeclined      map[string]bool
+	hookSeen          map[string]bool
+	hookMissingWarned map[string]bool
+	stateMu           sync.Mutex
 }
 
 // beginTurn installs the streaming state for one turn.
@@ -532,6 +544,10 @@ func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router 
 	s.mu().Lock()
 	s.router = router
 	s.turnID = turnID
+	s.hookPosted = map[string]bool{}
+	s.hookDeclined = map[string]bool{}
+	s.hookSeen = map[string]bool{}
+	s.hookMissingWarned = map[string]bool{}
 	s.mu().Unlock()
 }
 
@@ -766,6 +782,7 @@ func (s *session) handleItem(started bool, item appserver.ThreadItem) {
 		}
 		return
 	}
+	s.warnIfHookMissing(toolName, item.ID)
 	if started {
 		s.stateMu.Lock()
 		s.toolNames[item.ID] = toolName
@@ -787,10 +804,21 @@ func (s *session) handleItem(started bool, item appserver.ThreadItem) {
 		e.ToolCallId = item.ID
 		e.ToolName = toolName
 		e.ResultJson = item.Output
-		if item.Status == "failed" {
-			e.ErrorMessage = "tool execution failed"
+		if unsuccessfulToolStatus(item.Status) {
+			e.ErrorMessage = "tool execution " + item.Status
 		}
 	})
+	if !started && unsuccessfulToolStatus(item.Status) && s.shouldReportFailedTool(item.ID) {
+		succeeded := false
+		s.afterToolAsync(controlRequest{
+			Op:        opPostToolUse,
+			Tool:      toolName,
+			CallID:    item.ID,
+			HookID:    item.ID,
+			Succeeded: &succeeded,
+			Error:     "codex tool execution " + item.Status,
+		})
+	}
 }
 
 // finishTurn builds the final result for a completed turn.
@@ -953,6 +981,12 @@ func (s *session) gateTool(ctx context.Context, req controlRequest) controlRespo
 
 	select {
 	case decision := <-ch:
+		s.stateMu.Lock()
+		s.hookSeen[req.CallID] = true
+		if !decision.GetAllow() {
+			s.hookDeclined[req.CallID] = true
+		}
+		s.stateMu.Unlock()
 		return controlResponse{
 			Allow:       decision.GetAllow(),
 			Reason:      decision.GetDenyReason(),
@@ -969,13 +1003,38 @@ func (s *session) gateTool(ctx context.Context, req controlRequest) controlRespo
 
 // afterTool reports a completed tool execution to the host.
 func (s *session) afterTool(_ context.Context, req controlRequest) controlResponse {
-	name := strings.TrimSpace(req.Tool)
-	if name == "" || isHostTool(name) || s.findHostTool(name) != nil {
+	router, waitCh, hookID, ok := s.beginAfterTool(req)
+	if !ok {
 		return controlResponse{OK: true}
 	}
+	defer router.dropAck(hookID)
+	s.waitPostToolAck(router, waitCh)
+	return controlResponse{OK: true}
+}
+
+// afterToolAsync publishes the PostToolUse frame before returning, but waits
+// for the host acknowledgement in a goroutine so app-server notifications are
+// never held behind a slow host.
+func (s *session) afterToolAsync(req controlRequest) {
+	router, waitCh, hookID, ok := s.beginAfterTool(req)
+	if !ok {
+		return
+	}
+	go func() {
+		defer router.dropAck(hookID)
+		s.waitPostToolAck(router, waitCh)
+	}()
+}
+
+func (s *session) beginAfterTool(req controlRequest) (*turnRouter, chan struct{}, string, bool) {
+	name := strings.TrimSpace(req.Tool)
+	if name == "" || isHostTool(name) || s.findHostTool(name) != nil {
+		return nil, nil, "", false
+	}
+	s.markHookPosted(req.CallID)
 	router := s.currentRouter()
 	if router == nil {
-		return controlResponse{OK: true}
+		return nil, nil, "", false
 	}
 	hookID := strings.TrimSpace(req.HookID)
 	if hookID == "" {
@@ -985,6 +1044,7 @@ func (s *session) afterTool(_ context.Context, req controlRequest) controlRespon
 	if req.Succeeded != nil {
 		succeeded = *req.Succeeded
 	}
+	waitCh := router.registerAck(hookID)
 	_ = s.send(&harnessv1.PluginTurnFrame{Payload: &harnessv1.PluginTurnFrame_PostToolUse{
 		PostToolUse: &harnessv1.PostToolUseRequest{
 			HookCallId:   hookID,
@@ -994,14 +1054,63 @@ func (s *session) afterTool(_ context.Context, req controlRequest) controlRespon
 			ErrorMessage: req.Error,
 		},
 	}})
-	waitCh := router.registerAck(hookID)
-	defer router.dropAck(hookID)
+	return router, waitCh, hookID, true
+}
+
+func (s *session) waitPostToolAck(router *turnRouter, waitCh chan struct{}) {
 	select {
 	case <-waitCh:
 	case <-time.After(30 * time.Second):
 	case <-router.closedCh():
 	}
-	return controlResponse{OK: true}
+}
+
+func (s *session) markHookPosted(callID string) {
+	if callID == "" {
+		return
+	}
+	s.stateMu.Lock()
+	s.hookPosted[callID] = true
+	s.stateMu.Unlock()
+}
+
+func (s *session) shouldReportFailedTool(callID string) bool {
+	if callID == "" {
+		return false
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.hookPosted[callID] || s.hookDeclined[callID] {
+		return false
+	}
+	s.hookPosted[callID] = true
+	return true
+}
+
+func (s *session) warnIfHookMissing(toolName, callID string) {
+	if callID == "" || isHostTool(toolName) || s.findHostTool(toolName) != nil {
+		return
+	}
+	s.stateMu.Lock()
+	if s.hookSeen[callID] || s.hookMissingWarned[callID] {
+		s.stateMu.Unlock()
+		return
+	}
+	s.hookMissingWarned[callID] = true
+	s.stateMu.Unlock()
+	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
+		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
+		e.Text = fmt.Sprintf("codex tool %q (%s) was observed without a PreToolUse hook; sofa gates may have been bypassed", toolName, callID)
+	})
+}
+
+func unsuccessfulToolStatus(status string) bool {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "failed", "declined", "cancelled", "canceled":
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *session) currentRouter() *turnRouter {

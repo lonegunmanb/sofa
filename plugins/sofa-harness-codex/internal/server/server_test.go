@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/lonegunmanb/sofa-harness-codex/internal/appserver"
 	"github.com/lonegunmanb/sofa-harness-codex/internal/serverproto"
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
 )
@@ -170,6 +171,65 @@ func TestOpenSessionResumeExistingThread(t *testing.T) {
 	}
 	if second.GetSessionId() != first.GetSessionId() {
 		t.Fatalf("resumed session id = %q, want %q", second.GetSessionId(), first.GetSessionId())
+	}
+}
+
+func TestOpenSessionTrustsConfiguredHooksForEveryThreadLifecycle(t *testing.T) {
+	t.Setenv(fakeThreadParamsEnv, filepath.Join(t.TempDir(), "thread-params.jsonl"))
+	srv := newTestServer(t)
+	req := testProviderRequest(t)
+
+	first := openTestSession(t, srv, req)
+	if first.GetError() != nil {
+		t.Fatalf("create session: %v", first.GetError())
+	}
+
+	resume := testProviderRequest(t)
+	resume.SessionStoreDirectory = req.SessionStoreDirectory
+	resume.ResumeSessionId = first.GetSessionId()
+	if resp := openTestSession(t, srv, resume); resp.GetError() != nil {
+		t.Fatalf("resume session: %v", resp.GetError())
+	}
+
+	fork := testProviderRequest(t)
+	fork.SessionStoreDirectory = req.SessionStoreDirectory
+	fork.ForkFromSessionId = first.GetSessionId()
+	if resp := openTestSession(t, srv, fork); resp.GetError() != nil {
+		t.Fatalf("fork session: %v", resp.GetError())
+	}
+
+	payload, err := os.ReadFile(os.Getenv(fakeThreadParamsEnv))
+	if err != nil {
+		t.Fatalf("read thread params: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(payload)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("thread lifecycle frames = %d, want 3: %s", len(lines), payload)
+	}
+	for _, line := range lines {
+		var frame struct {
+			Method string `json:"method"`
+			Params struct {
+				Config map[string]any `json:"config"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal([]byte(line), &frame); err != nil {
+			t.Fatalf("decode thread params %q: %v", line, err)
+		}
+		states, ok := frame.Params.Config["hooks.state"].(map[string]any)
+		if !ok || len(states) != 2 {
+			t.Fatalf("%s config = %+v, want two trusted hook states", frame.Method, frame.Params.Config)
+		}
+		for key, raw := range states {
+			state, ok := raw.(map[string]any)
+			hash, hasHash := state["trusted_hash"].(string)
+			if !ok || !hasHash || !strings.HasPrefix(hash, "sha256:") {
+				t.Fatalf("%s state %q = %+v, want trusted_hash", frame.Method, key, raw)
+			}
+		}
+		if _, bypassed := frame.Params.Config["bypass_hook_trust"]; bypassed {
+			t.Fatalf("%s must trust only sofa hooks, not bypass hook trust globally", frame.Method)
+		}
 	}
 }
 
@@ -383,6 +443,7 @@ func TestPreToolUseGateRoundTrip(t *testing.T) {
 	}}
 	done := make(chan error, 1)
 	go func() { done <- srv.RunTurn(stream) }()
+	waitForTurnRouter(t, sess)
 
 	conn, err := net.Dial("unix", sess.broker.Path())
 	if err != nil {
@@ -422,6 +483,105 @@ func TestPreToolUseGateRoundTrip(t *testing.T) {
 	<-done
 }
 
+func TestUnsuccessfulShellReportsPostToolUseFailure(t *testing.T) {
+	for _, status := range []string{"failed", "declined", "cancelled", "canceled"} {
+		t.Run(status, func(t *testing.T) {
+			t.Setenv(fakeTurnEnv, "failed-shell")
+			t.Setenv(fakeTerminalStatusEnv, status)
+			srv := newTestServer(t)
+			opened := openTestSession(t, srv, testProviderRequest(t))
+			if opened.GetError() != nil {
+				t.Fatalf("OpenSession: %v", opened.GetError())
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			stream := newFakeStream(ctx)
+			stream.in <- &harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_StartTurn{
+				StartTurn: &harnessv1.StartTurnRequest{SessionId: opened.GetSessionId(), TurnId: "turn-1", Prompt: "run false"},
+			}}
+			done := make(chan error, 1)
+			go func() { done <- srv.RunTurn(stream) }()
+
+			frame := stream.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+				return f.GetPostToolUse() != nil
+			})
+			post := frame.GetPostToolUse()
+			if post.GetToolCallId() != "item-failed" || post.GetSucceeded() {
+				t.Fatalf("post tool use = %+v, want failed item-failed", post)
+			}
+			stream.in <- &harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
+				PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: post.GetHookCallId()},
+			}}
+			if err := <-done; err != nil {
+				t.Fatalf("RunTurn: %v", err)
+			}
+		})
+	}
+}
+
+func waitForTurnRouter(t *testing.T, sess *session) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if sess.currentRouter() != nil {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("turn router was not installed")
+}
+
+func TestAfterToolRegistersAckBeforeSending(t *testing.T) {
+	router := newTurnRouter()
+	defer router.close()
+	base := newFakeStream(context.Background())
+	stream := &immediateAckStream{fakeStream: base, router: router}
+	sess := &session{
+		stream:     stream,
+		router:     router,
+		hookPosted: map[string]bool{},
+	}
+
+	done := make(chan controlResponse, 1)
+	go func() {
+		done <- sess.afterTool(context.Background(), controlRequest{
+			Op: "post_tool_use", Tool: "shell", CallID: "call-fast", HookID: "hook-fast",
+		})
+	}()
+	select {
+	case resp := <-done:
+		if resp.Error != "" {
+			t.Fatalf("afterTool: %s", resp.Error)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("afterTool missed an ACK delivered during Send")
+	}
+}
+
+func TestHandleItemWarnsWhenPreToolHookWasNotObserved(t *testing.T) {
+	stream := newFakeStream(context.Background())
+	sess := &session{
+		server:            newTestServer(t),
+		id:                "thread-warning",
+		stream:            stream,
+		toolNames:         map[string]string{},
+		hookSeen:          map[string]bool{},
+		hookMissingWarned: map[string]bool{},
+		hookPosted:        map[string]bool{},
+		hookDeclined:      map[string]bool{},
+	}
+	sess.handleItem(true, appserver.ThreadItem{
+		ID: "item-no-hook", Type: "commandExecution", Status: "inProgress",
+	})
+	frame := stream.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+		event := f.GetEvent()
+		return event != nil && event.GetKind() == harnessv1.SessionEventKind_SESSION_EVENT_KIND_SESSION_WARNING
+	})
+	if text := frame.GetEvent().GetText(); !strings.Contains(text, "without a PreToolUse hook") {
+		t.Fatalf("warning = %q", text)
+	}
+}
+
 // TestPreToolUseSkipsHostTools proves host tools never traverse agent gates.
 func TestPreToolUseSkipsHostTools(t *testing.T) {
 	t.Setenv(fakeTurnEnv, "slow")
@@ -459,6 +619,23 @@ func TestPreToolUseSkipsHostTools(t *testing.T) {
 		}
 	}
 	<-done
+}
+
+type immediateAckStream struct {
+	*fakeStream
+	router *turnRouter
+}
+
+func (s *immediateAckStream) Send(frame *harnessv1.PluginTurnFrame) error {
+	if err := s.fakeStream.Send(frame); err != nil {
+		return err
+	}
+	if post := frame.GetPostToolUse(); post != nil {
+		s.router.deliver(&harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
+			PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: post.GetHookCallId()},
+		}})
+	}
+	return nil
 }
 
 // readControl reads one control reply from conn.

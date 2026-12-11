@@ -1,8 +1,12 @@
 package server
 
 import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	harnessv1 "github.com/lonegunmanb/sofa/pkg/harnessplugin/v1"
@@ -105,7 +109,7 @@ func (c codexConfig) render() string {
 		b.WriteString("]\ntrust_level = \"trusted\"\n")
 	}
 
-	hookCommand := quoteShellArg(c.Executable) + " --hook-bridge --socket " + quoteShellArg(c.SocketPath)
+	hookCommand := c.hookCommand()
 	for _, event := range []string{"PreToolUse", "PostToolUse"} {
 		b.WriteString("\n[[hooks.")
 		b.WriteString(event)
@@ -136,6 +140,65 @@ func writeConfig(home string, cfg codexConfig) error {
 	}
 	path := filepath.Join(home, "config.toml")
 	return os.WriteFile(path, []byte(cfg.render()), 0o600)
+}
+
+// trustedHookConfig trusts only the two sofa-owned hooks for one codex thread.
+// Codex 0.174 discovers config.toml hooks correctly, but enabled user hooks do
+// not run until their declaration hash is persisted in hooks.state.
+func (c codexConfig) trustedHookConfig(home string, sessionFlags bool) map[string]any {
+	var source string
+	if sessionFlags {
+		if runtime.GOOS == "windows" {
+			source = `C:\<session-flags>\config.toml`
+		} else {
+			source = "/<session-flags>/config.toml"
+		}
+	} else {
+		resolvedHome := filepath.Clean(home)
+		if resolved, err := filepath.EvalSymlinks(home); err == nil {
+			resolvedHome = resolved
+		} else if absolute, err := filepath.Abs(home); err == nil {
+			resolvedHome = absolute
+		}
+		source = filepath.Join(resolvedHome, "config.toml")
+	}
+	states := make(map[string]any, 2)
+	for _, event := range []string{"pre_tool_use", "post_tool_use"} {
+		states[source+":"+event+":0:0"] = map[string]any{
+			"trusted_hash": hookTrustHash(event, c.hookCommand()),
+		}
+	}
+	return map[string]any{"hooks.state": states}
+}
+
+func (c codexConfig) hookCommand() string {
+	return quoteShellArg(c.Executable) + " --hook-bridge --socket " + quoteShellArg(c.SocketPath)
+}
+
+func hookTrustHash(event, command string) string {
+	// This identity is codex-version-coupled: it mirrors Codex 0.174's
+	// NormalizedHookIdentity and HookHandlerConfig serialization. When the
+	// bundled Codex version changes, update this algorithm only with a matching
+	// real-binary hooks/list verification and declaration-hash regression.
+	identity := map[string]any{
+		"event_name": event,
+		"matcher":    ".*",
+		"hooks": []any{map[string]any{
+			"type":      "command",
+			"command":   command,
+			"timeout":   600,
+			"async":     false,
+			"onFailure": "block",
+		}},
+	}
+	var encoded strings.Builder
+	encoder := json.NewEncoder(&encoded)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(identity); err != nil {
+		return ""
+	}
+	payload := strings.TrimSuffix(encoded.String(), "\n")
+	return fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(payload)))
 }
 
 // headerTable renders non-empty headers as a TOML inline table, sanitizing
@@ -283,7 +346,7 @@ func (c codexConfig) overrideArgs(rogueNames []string) []string {
 		override("projects."+tomlString(c.TrustedProject)+".trust_level", `"trusted"`)
 	}
 
-	hookCommand := quoteShellArg(c.Executable) + " --hook-bridge --socket " + quoteShellArg(c.SocketPath)
+	hookCommand := c.hookCommand()
 	for _, event := range []string{"PreToolUse", "PostToolUse"} {
 		table := "[{matcher=" + tomlString(".*") +
 			",hooks=[{type=" + tomlString("command") +

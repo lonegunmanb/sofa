@@ -3,6 +3,7 @@ package server
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -178,6 +179,72 @@ func TestRenderConfigOmitsProviderTableForHostLogin(t *testing.T) {
 	}
 	if !strings.Contains(body, "[mcp_servers.sofa]") || !strings.Contains(body, "[[hooks.PreToolUse]]") {
 		t.Fatalf("bridges must always be wired:\n%s", body)
+	}
+}
+
+func TestTrustedHookConfigMatchesCodex0174DeclarationHashes(t *testing.T) {
+	t.Parallel()
+	cfg := codexConfig{
+		Executable: "/opt/plugin",
+		SocketPath: "/run/c.sock",
+	}
+	home := "/home/sofa"
+	states, ok := cfg.trustedHookConfig(home, false)["hooks.state"].(map[string]any)
+	if !ok {
+		t.Fatal("missing hooks.state")
+	}
+	want := map[string]string{
+		"/home/sofa/config.toml:pre_tool_use:0:0":  "sha256:2886104a72bfbace86de208c86830c900edcbd772062e0ebb4ba7d1bca0802d1",
+		"/home/sofa/config.toml:post_tool_use:0:0": "sha256:557d12b2256890ad688cf158c17db222922ff17ab2db4ff1aabecbee9ed412d2",
+	}
+	if len(states) != len(want) {
+		t.Fatalf("states = %+v", states)
+	}
+	for key, hash := range want {
+		state, ok := states[key].(map[string]any)
+		if !ok || state["trusted_hash"] != hash {
+			t.Fatalf("state %q = %+v, want %s", key, state, hash)
+		}
+	}
+
+	overrideStates := cfg.trustedHookConfig(home, true)["hooks.state"].(map[string]any)
+	prefix := "/<session-flags>/config.toml:"
+	if runtime.GOOS == "windows" {
+		prefix = `C:\<session-flags>\config.toml:`
+	}
+	for key := range overrideStates {
+		if !strings.HasPrefix(key, prefix) {
+			t.Fatalf("session-flags hook key = %q", key)
+		}
+	}
+}
+
+func TestTrustedHookConfigCanonicalizesSymlinkHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires privileges on Windows")
+	}
+	realHome := filepath.Join(t.TempDir(), "real-home")
+	if err := os.Mkdir(realHome, 0o700); err != nil {
+		t.Fatalf("mkdir real home: %v", err)
+	}
+	symlinkHome := filepath.Join(t.TempDir(), "linked-home")
+	if err := os.Symlink(realHome, symlinkHome); err != nil {
+		t.Fatalf("symlink home: %v", err)
+	}
+	resolvedHome, err := filepath.EvalSymlinks(symlinkHome)
+	if err != nil {
+		t.Fatalf("resolve symlink home: %v", err)
+	}
+
+	cfg := codexConfig{Executable: "/opt/plugin", SocketPath: "/run/c.sock"}
+	states := cfg.trustedHookConfig(symlinkHome, false)["hooks.state"].(map[string]any)
+	for key := range states {
+		if !strings.HasPrefix(key, filepath.Join(resolvedHome, "config.toml")+":") {
+			t.Fatalf("hook state key %q does not use canonical home %q", key, resolvedHome)
+		}
+		if strings.HasPrefix(key, filepath.Join(symlinkHome, "config.toml")+":") {
+			t.Fatalf("hook state key retained symlink path %q", key)
+		}
 	}
 }
 
