@@ -43,7 +43,9 @@ PYTHON_PLATFORMS = {
     ("darwin", "amd64"): "x86_64-apple-darwin",
     ("darwin", "arm64"): "aarch64-apple-darwin",
     ("windows", "amd64"): "x86_64-pc-windows-msvc",
-    ("windows", "arm64"): "aarch64-pc-windows-msvc",
+    # PyPI does not publish win_arm64 wheels for grpcio / claude-agent-sdk;
+    # Windows on ARM executes x64 CPython + bundled claude.exe transparently.
+    ("windows", "arm64"): "x86_64-pc-windows-msvc",
 }
 
 # `uv python install` target requests for cross-platform standalone CPython downloads.
@@ -53,7 +55,7 @@ UV_PYTHON_TARGETS = {
     ("darwin", "amd64"): f"cpython-{PYTHON_VERSION}-macos-x86_64-none",
     ("darwin", "arm64"): f"cpython-{PYTHON_VERSION}-macos-aarch64-none",
     ("windows", "amd64"): f"cpython-{PYTHON_VERSION}-windows-x86_64-none",
-    ("windows", "arm64"): f"cpython-{PYTHON_VERSION}-windows-aarch64-none",
+    ("windows", "arm64"): f"cpython-{PYTHON_VERSION}-windows-x86_64-none",
 }
 
 RUNNER_SOURCE = '''"""Bundle-local entrypoint: vendor site-packages onto sys.path."""
@@ -285,6 +287,10 @@ def install_site_packages(out: Path, target_os: str, target_arch: str, include_s
             PYTHON_VERSION,
             "--python-platform",
             python_platform(target_os, target_arch),
+            "--only-binary",
+            ":all:",
+            "--no-binary",
+            PACKAGE_NAME,
             str(PLUGIN_ROOT),
         ]
     )
