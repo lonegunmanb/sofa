@@ -181,6 +181,39 @@ func TestRenderConfigOmitsProviderTableForHostLogin(t *testing.T) {
 	}
 }
 
+func TestTrustedHookConfigMatchesCodex0174DeclarationHashes(t *testing.T) {
+	t.Parallel()
+	cfg := codexConfig{
+		Executable: "/opt/plugin",
+		SocketPath: "/run/c.sock",
+	}
+	home := "/home/sofa"
+	states, ok := cfg.trustedHookConfig(home, false)["hooks.state"].(map[string]any)
+	if !ok {
+		t.Fatal("missing hooks.state")
+	}
+	want := map[string]string{
+		"/home/sofa/config.toml:pre_tool_use:0:0":  "sha256:2886104a72bfbace86de208c86830c900edcbd772062e0ebb4ba7d1bca0802d1",
+		"/home/sofa/config.toml:post_tool_use:0:0": "sha256:557d12b2256890ad688cf158c17db222922ff17ab2db4ff1aabecbee9ed412d2",
+	}
+	if len(states) != len(want) {
+		t.Fatalf("states = %+v", states)
+	}
+	for key, hash := range want {
+		state, ok := states[key].(map[string]any)
+		if !ok || state["trusted_hash"] != hash {
+			t.Fatalf("state %q = %+v, want %s", key, state, hash)
+		}
+	}
+
+	overrideStates := cfg.trustedHookConfig(home, true)["hooks.state"].(map[string]any)
+	for key := range overrideStates {
+		if !strings.HasPrefix(key, "/<session-flags>/config.toml:") {
+			t.Fatalf("session-flags hook key = %q", key)
+		}
+	}
+}
+
 func TestWriteConfigIsPrivate(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()

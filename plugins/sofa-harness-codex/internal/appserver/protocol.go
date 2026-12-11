@@ -93,24 +93,26 @@ type ThreadStartParams struct {
 
 // ThreadResumeParams is the thread/resume request payload.
 type ThreadResumeParams struct {
-	ThreadID       string `json:"threadId"`
-	Model          string `json:"model,omitempty"`
-	ModelProvider  string `json:"modelProvider,omitempty"`
-	Cwd            string `json:"cwd,omitempty"`
-	ApprovalPolicy string `json:"approvalPolicy,omitempty"`
-	Sandbox        string `json:"sandbox,omitempty"`
+	ThreadID       string         `json:"threadId"`
+	Model          string         `json:"model,omitempty"`
+	ModelProvider  string         `json:"modelProvider,omitempty"`
+	Cwd            string         `json:"cwd,omitempty"`
+	ApprovalPolicy string         `json:"approvalPolicy,omitempty"`
+	Sandbox        string         `json:"sandbox,omitempty"`
+	Config         map[string]any `json:"config,omitempty"`
 }
 
 // ThreadForkParams is the thread/fork request payload. The fork source is the
 // thread id; the response shape matches thread/start and thread/resume.
 type ThreadForkParams struct {
-	ThreadID              string `json:"threadId"`
-	Model                 string `json:"model,omitempty"`
-	ModelProvider         string `json:"modelProvider,omitempty"`
-	Cwd                   string `json:"cwd,omitempty"`
-	ApprovalPolicy        string `json:"approvalPolicy,omitempty"`
-	Sandbox               string `json:"sandbox,omitempty"`
-	DeveloperInstructions string `json:"developerInstructions,omitempty"`
+	ThreadID              string         `json:"threadId"`
+	Model                 string         `json:"model,omitempty"`
+	ModelProvider         string         `json:"modelProvider,omitempty"`
+	Cwd                   string         `json:"cwd,omitempty"`
+	ApprovalPolicy        string         `json:"approvalPolicy,omitempty"`
+	Sandbox               string         `json:"sandbox,omitempty"`
+	DeveloperInstructions string         `json:"developerInstructions,omitempty"`
+	Config                map[string]any `json:"config,omitempty"`
 }
 
 // TurnStartParams is the turn/start request payload.
