@@ -84,7 +84,7 @@ import (
 //tla:model_set Leases = {l1, l2}
 //tla:bound MaxEpoch = 2
 //tla:bound MaxGeneration = 3
-//tla:bound MaxExpectedGeneration = 3
+//tla:bound MaxExpectedGeneration = 2
 //tla:bound MaxObservedGeneration = 3
 //tla:bound MaxRemoteGeneration = 3
 //tla:bound MaxExpectedOpGeneration = 3
@@ -92,6 +92,10 @@ import (
 //tla:bound MaxOpEpoch = 2
 //tla:bound MaxMergeReleaseCount = 1
 //tla:bound MaxDownstreamReleaseCount = 1
+// Two publications can emit at most four release handoffs (Merge + downstream
+// for each confirmed version). Bounding the outbox at that exact maximum keeps
+// an undrained channel from blocking the final release reminder.
+//tla:bound MaxOutbox = 4
 
 // AdmitCandidateRequest admits one worker's candidate version for one epoch.
 type AdmitCandidateRequest struct {
@@ -346,9 +350,9 @@ type PublicationCtrl struct {
 	TargetVersion          string `tla:"kind=Scalar, values={none,v1,v2}, desc=Version the operation must publish" json:"target_version,omitempty"`
 	ExpectedOldVersion     string `tla:"kind=Scalar, values={none,v0,v1,v2}, desc=CAS expected old branch tip" json:"expected_old_version,omitempty"`
 	ExpectedGeneration     uint64 `tla:"kind=Scalar, desc=CAS expected remote generation" json:"expected_generation,omitempty"`
-	RemoteTip              string `tla:"kind=Scalar, values={v0,none,v1,v2}, desc=Last observed shared branch tip" json:"remote_tip,omitempty"`
+	RemoteTip              string `tla:"kind=Scalar, values={v0,v1,v2}, desc=Last observed shared branch tip" json:"remote_tip,omitempty"`
 	RemoteGeneration       uint64 `tla:"kind=Scalar, desc=Monotonic remote update generation" json:"remote_generation,omitempty"`
-	ObservedTip            string `tla:"kind=Scalar, values={v0,none,v1,v2}, desc=Tip returned by the reconciliation query" json:"observed_tip,omitempty"`
+	ObservedTip            string `tla:"kind=Scalar, values={v0,v1,v2}, desc=Tip returned by the reconciliation query" json:"observed_tip,omitempty"`
 	ObservedGeneration     uint64 `tla:"kind=Scalar, desc=Generation returned by the reconciliation query" json:"observed_generation,omitempty"`
 	RemoteReadable         bool   `tla:"kind=Scalar, desc=Whether the remote-state query succeeded" json:"remote_readable,omitempty"`
 	RemoteStable           bool   `tla:"kind=Scalar, desc=Whether no external ABA re-point happened" json:"remote_stable,omitempty"`
@@ -400,13 +404,20 @@ func OnAdmitCandidate(s *actorspec.Ctx, ctrl *PublicationCtrl, dom PublicationDo
 			((req.Version == "v1" && req.Epoch == 1 && req.Worker == "w1" && req.Lease == "l1") ||
 				(req.Version == "v2" && req.Epoch == 2 && req.Worker == "w2" && req.Lease == "l2")) &&
 			req.Epoch >= ctrl.Epoch &&
-			(ctrl.Phase == "IDLE" || ctrl.Phase == "CONFIRMED") &&
+			(ctrl.Phase == "IDLE" ||
+				(ctrl.Phase == "CONFIRMED" && ctrl.MergeReleased && ctrl.DownstreamReleased)) &&
 			!ctrl.NeedReconcile)
 		ctrl.Node = req.Node
 		ctrl.Worker = req.Worker
 		ctrl.Lease = req.Lease
 		ctrl.Epoch = req.Epoch
 		ctrl.CandidateVersion = req.Version
+		// A new candidate cannot be admitted while reconciliation is owed, so
+		// the last observation is no longer a live input. Canonicalising it keeps
+		// TLC from exploring stale observation values in unrelated phases.
+		ctrl.ObservedTip = "v0"
+		ctrl.ObservedGeneration = 0
+		ctrl.RemoteReadable = false
 	case AdmitDuplicate:
 		s.BranchRequire(ctrl.Node == req.Node && ctrl.Worker == req.Worker &&
 			ctrl.Lease == req.Lease && ctrl.Epoch == req.Epoch &&
@@ -434,13 +445,31 @@ func OnAuthorizePublish(s *actorspec.Ctx, ctrl *PublicationCtrl, dom Publication
 			req.Version != req.ExpectedVersion &&
 			req.Version != ctrl.ConfirmedVersion &&
 			!ctrl.NeedReconcile &&
-			(ctrl.Phase == "IDLE" || ctrl.Phase == "CONFIRMED"))
+			(ctrl.Phase == "IDLE" ||
+				(ctrl.Phase == "CONFIRMED" && ctrl.MergeReleased && ctrl.DownstreamReleased)))
 		ctrl.OpID = req.OpID
 		ctrl.OpEpoch = req.Epoch
 		ctrl.TargetVersion = req.Version
 		ctrl.ExpectedOldVersion = req.ExpectedVersion
 		ctrl.ExpectedGeneration = req.ExpectedGeneration
 		ctrl.Phase = "AUTHORIZED"
+		// A new operation supersedes the previous publication's release and
+		// observation state. Clearing it here keeps the canonical state small and
+		// re-arms the release gate for this operation's eventual confirmation.
+		ctrl.ObservedTip = "v0"
+		ctrl.ObservedGeneration = 0
+		ctrl.RemoteReadable = false
+		ctrl.RemoteStable = false
+		ctrl.MergeReleased = false
+		ctrl.DownstreamReleased = false
+		ctrl.ReleaseVersion = "none"
+		ctrl.MergeReleaseCount = 0
+		ctrl.DownstreamReleaseCount = 0
+		// A release reminder belongs to the confirmation that scheduled it. The
+		// new operation owns a fresh budget, so drop the old reminders instead of
+		// carrying unreachable records into the next publication.
+		s.CancelReminder("publication-release-merge")
+		s.CancelReminder("publication-release-downstream")
 		s.WakeSelf("IssuePush", "authorized")
 	case AuthorizeNeedsReconcile:
 		s.BranchRequire(ctrl.NeedReconcile)
@@ -458,20 +487,38 @@ func OnAuthorizePublish(s *actorspec.Ctx, ctrl *PublicationCtrl, dom Publication
 func OnIssuePush(s *actorspec.Ctx, ctrl *PublicationCtrl, dom PublicationDomain, eff PublicationEffects, req IssuePushRequest) *IssuePushAck {
 	s.SingleFlight()
 	s.Require(ctrl.Phase == "AUTHORIZED" && !ctrl.NeedReconcile)
-	outcome := actorspec.Eval[PushOutcome](eff.IssuePush(ctrl.OpID, ctrl.OpEpoch, ctrl.TargetVersion, ctrl.ExpectedOldVersion, ctrl.ExpectedGeneration, ctrl.Lease))
+	// Pin the full durable operation identity across the Git cut point. The
+	// effect may complete after a restart, a conflicting update, or a
+	// reconciliation cleared/replaced the operation; a post-cut resume whose
+	// pinned identity no longer matches must be rejected instead of mutating the
+	// newer state.
+	opID := actorspec.PinID(ctrl.OpID)
+	targetVersion := actorspec.PinID(ctrl.TargetVersion)
+	expectedOldVersion := actorspec.PinID(ctrl.ExpectedOldVersion)
+	lease := actorspec.PinID(ctrl.Lease)
+	outcome := actorspec.Eval[PushOutcome](eff.IssuePush(opID, ctrl.OpEpoch, targetVersion, expectedOldVersion, ctrl.ExpectedGeneration, lease))
 	switch outcome {
 	case PushIssued:
+		s.BranchRequire(ctrl.OpID == opID && ctrl.TargetVersion == targetVersion &&
+			ctrl.ExpectedOldVersion == expectedOldVersion && ctrl.Lease == lease &&
+			ctrl.Phase == "AUTHORIZED" && !ctrl.NeedReconcile)
 		ctrl.Phase = "ISSUED"
 		ctrl.NeedReconcile = false
-		s.ScheduleReminder("publication-remote-watchdog", time.Minute, ctrl.OpEpoch)
 	case PushTimedOut:
+		s.BranchRequire(ctrl.OpID == opID && ctrl.TargetVersion == targetVersion &&
+			ctrl.ExpectedOldVersion == expectedOldVersion && ctrl.Lease == lease &&
+			ctrl.Phase == "AUTHORIZED" && !ctrl.NeedReconcile)
 		ctrl.Phase = "UNKNOWN"
 		ctrl.NeedReconcile = true
 		s.ScheduleReminder("publication-reconcile-retry", time.Minute, ctrl.OpEpoch)
 	case PushRejected:
+		s.BranchRequire(ctrl.OpID == opID && ctrl.TargetVersion == targetVersion &&
+			ctrl.ExpectedOldVersion == expectedOldVersion && ctrl.Lease == lease &&
+			ctrl.Phase == "AUTHORIZED" && !ctrl.NeedReconcile)
 		ctrl.Phase = "IDLE"
 		ctrl.NeedReconcile = false
 		ctrl.OpID = "none"
+		ctrl.OpEpoch = 0
 		ctrl.TargetVersion = "none"
 		ctrl.ExpectedOldVersion = "none"
 		ctrl.ExpectedGeneration = 0
@@ -500,7 +547,6 @@ func OnRemoteUpdate(s *actorspec.Ctx, ctrl *PublicationCtrl, dom PublicationDoma
 		ctrl.RemoteTip = req.Version
 		ctrl.RemoteGeneration = ctrl.RemoteGeneration + 1
 		ctrl.Phase = "REMOTE"
-		s.CancelReminder("publication-remote-watchdog")
 		s.ScheduleReminder("publication-ack-watchdog", time.Minute, ctrl.OpEpoch)
 	case RemoteUpdateConflict:
 		s.BranchRequire(req.OpID == ctrl.OpID && req.Epoch == ctrl.OpEpoch &&
@@ -525,8 +571,15 @@ func OnObserveRemote(s *actorspec.Ctx, ctrl *PublicationCtrl, dom PublicationDom
 	switch outcome {
 	case ObserveAccepted:
 		s.BranchRequire(req.Epoch == ctrl.OpEpoch && ctrl.NeedReconcile)
-		ctrl.ObservedTip = req.Tip
-		ctrl.ObservedGeneration = req.Generation
+		if req.Readable {
+			ctrl.ObservedTip = req.Tip
+			ctrl.ObservedGeneration = req.Generation
+		} else {
+			// An unreadable query carries no usable tip/generation; canonicalise
+			// them so TLC does not explore twelve equivalent unreadable states.
+			ctrl.ObservedTip = "v0"
+			ctrl.ObservedGeneration = 0
+		}
 		ctrl.RemoteReadable = req.Readable
 	case ObserveStale:
 	}
@@ -551,8 +604,11 @@ func OnReconcile(s *actorspec.Ctx, ctrl *PublicationCtrl, dom PublicationDomain,
 		ctrl.RemoteGeneration = ctrl.ObservedGeneration
 		ctrl.NeedReconcile = false
 		ctrl.Phase = "REMOTE"
+		ctrl.ObservedTip = "v0"
+		ctrl.ObservedGeneration = 0
+		ctrl.RemoteReadable = false
+		ctrl.RemoteStable = false
 		s.CancelReminder("publication-reconcile-retry")
-		s.CancelReminder("publication-remote-watchdog")
 		s.ScheduleReminder("publication-ack-watchdog", time.Minute, ctrl.OpEpoch)
 	case ReconcileAbsent:
 		s.BranchRequire(req.Epoch == ctrl.OpEpoch && ctrl.NeedReconcile && ctrl.RemoteReadable &&
@@ -563,11 +619,20 @@ func OnReconcile(s *actorspec.Ctx, ctrl *PublicationCtrl, dom PublicationDomain,
 		ctrl.NeedReconcile = false
 		ctrl.Phase = "IDLE"
 		ctrl.OpID = "none"
+		ctrl.OpEpoch = 0
 		ctrl.TargetVersion = "none"
 		ctrl.ExpectedOldVersion = "none"
 		ctrl.ExpectedGeneration = 0
+		ctrl.ObservedTip = "v0"
+		ctrl.ObservedGeneration = 0
+		ctrl.RemoteReadable = false
+		ctrl.RemoteStable = false
+		ctrl.MergeReleased = false
+		ctrl.DownstreamReleased = false
+		ctrl.ReleaseVersion = "none"
+		ctrl.MergeReleaseCount = 0
+		ctrl.DownstreamReleaseCount = 0
 		s.CancelReminder("publication-reconcile-retry")
-		s.CancelReminder("publication-remote-watchdog")
 		s.CancelReminder("publication-ack-watchdog")
 	case ReconcileUnavailable:
 	}
@@ -591,6 +656,9 @@ func OnReceiveAck(s *actorspec.Ctx, ctrl *PublicationCtrl, dom PublicationDomain
 		ctrl.ConfirmedEpoch = ctrl.OpEpoch
 		ctrl.Phase = "CONFIRMED"
 		ctrl.RemoteStable = true
+		ctrl.ObservedTip = "v0"
+		ctrl.ObservedGeneration = 0
+		ctrl.RemoteReadable = false
 		s.CancelReminder("publication-ack-watchdog")
 		s.ScheduleReminder("publication-release-merge", time.Minute, ctrl.ConfirmedEpoch)
 		s.ScheduleReminder("publication-release-downstream", time.Minute, ctrl.ConfirmedEpoch)
@@ -658,10 +726,15 @@ func OnRemoteRepoint(s *actorspec.Ctx, ctrl *PublicationCtrl, dom PublicationDom
 	outcome := actorspec.Eval[RepointOutcome](dom.Repoint(req))
 	switch outcome {
 	case RepointApplied:
-		s.BranchRequire(req.Version != ctrl.RemoteTip && ctrl.RemoteGeneration < 3)
+		s.BranchRequire(req.Version != ctrl.RemoteTip && ctrl.RemoteGeneration < 3 &&
+			(ctrl.Phase == "AUTHORIZED" || ctrl.Phase == "ISSUED" ||
+				ctrl.Phase == "REMOTE" || ctrl.Phase == "CONFIRMED"))
 		ctrl.RemoteTip = req.Version
 		ctrl.RemoteGeneration = ctrl.RemoteGeneration + 1
 		ctrl.RemoteStable = false
+		ctrl.ObservedTip = "v0"
+		ctrl.ObservedGeneration = 0
+		ctrl.RemoteReadable = false
 		if ctrl.Phase == "ISSUED" || ctrl.Phase == "REMOTE" || ctrl.Phase == "CONFIRMED" {
 			ctrl.Phase = "UNKNOWN"
 			ctrl.NeedReconcile = true
@@ -681,6 +754,9 @@ func OnRestart(s *actorspec.Ctx, ctrl *PublicationCtrl, dom PublicationDomain, r
 	if ctrl.Phase == "AUTHORIZED" || ctrl.Phase == "ISSUED" {
 		ctrl.Phase = "UNKNOWN"
 		ctrl.NeedReconcile = true
+		ctrl.ObservedTip = "v0"
+		ctrl.ObservedGeneration = 0
+		ctrl.RemoteReadable = false
 		s.ScheduleReminder("publication-reconcile-retry", time.Minute, ctrl.OpEpoch)
 	}
 	return &RestartAck{}

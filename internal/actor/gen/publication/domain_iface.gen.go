@@ -14,9 +14,9 @@ type PublicationCtrl struct {
 	TargetVersion          string `tla:"kind=Scalar, values={none,v1,v2}, desc=Version the operation must publish" json:"target_version,omitempty"`
 	ExpectedOldVersion     string `tla:"kind=Scalar, values={none,v0,v1,v2}, desc=CAS expected old branch tip" json:"expected_old_version,omitempty"`
 	ExpectedGeneration     uint64 `tla:"kind=Scalar, desc=CAS expected remote generation" json:"expected_generation,omitempty"`
-	RemoteTip              string `tla:"kind=Scalar, values={v0,none,v1,v2}, desc=Last observed shared branch tip" json:"remote_tip,omitempty"`
+	RemoteTip              string `tla:"kind=Scalar, values={v0,v1,v2}, desc=Last observed shared branch tip" json:"remote_tip,omitempty"`
 	RemoteGeneration       uint64 `tla:"kind=Scalar, desc=Monotonic remote update generation" json:"remote_generation,omitempty"`
-	ObservedTip            string `tla:"kind=Scalar, values={v0,none,v1,v2}, desc=Tip returned by the reconciliation query" json:"observed_tip,omitempty"`
+	ObservedTip            string `tla:"kind=Scalar, values={v0,v1,v2}, desc=Tip returned by the reconciliation query" json:"observed_tip,omitempty"`
 	ObservedGeneration     uint64 `tla:"kind=Scalar, desc=Generation returned by the reconciliation query" json:"observed_generation,omitempty"`
 	RemoteReadable         bool   `tla:"kind=Scalar, desc=Whether the remote-state query succeeded" json:"remote_readable,omitempty"`
 	RemoteStable           bool   `tla:"kind=Scalar, desc=Whether no external ABA re-point happened" json:"remote_stable,omitempty"`

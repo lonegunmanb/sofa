@@ -237,15 +237,23 @@ func (a *PublicationActor) AdmitCandidate(ctx context.Context, req AdmitCandidat
 		if sfBool10 {
 			sfBool11 := prevCtrl.Phase == "IDLE"
 			if !sfBool11 {
-				sfBool11 = prevCtrl.Phase == "CONFIRMED"
+				sfBool12 := prevCtrl.Phase == "CONFIRMED"
+				if sfBool12 {
+					sfBool12 = prevCtrl.MergeReleased
+				}
+				sfBool13 := sfBool12
+				if sfBool13 {
+					sfBool13 = prevCtrl.DownstreamReleased
+				}
+				sfBool11 = sfBool13
 			}
 			sfBool10 = sfBool11
 		}
-		sfBool12 := sfBool10
-		if sfBool12 {
-			sfBool12 = !(prevCtrl.NeedReconcile)
+		sfBool14 := sfBool10
+		if sfBool14 {
+			sfBool14 = !(prevCtrl.NeedReconcile)
 		}
-		if !(sfBool12) {
+		if !(sfBool14) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -261,24 +269,30 @@ func (a *PublicationActor) AdmitCandidate(ctx context.Context, req AdmitCandidat
 		dirty = true
 		nextCtrl.CandidateVersion = req.Version
 		dirty = true
+		nextCtrl.ObservedTip = "v0"
+		dirty = true
+		nextCtrl.ObservedGeneration = 0
+		dirty = true
+		nextCtrl.RemoteReadable = false
+		dirty = true
 	case AdmitDuplicate:
-		sfBool13 := nextCtrl.Node == req.Node
-		if sfBool13 {
-			sfBool13 = nextCtrl.Worker == req.Worker
-		}
-		sfBool14 := sfBool13
-		if sfBool14 {
-			sfBool14 = nextCtrl.Lease == req.Lease
-		}
-		sfBool15 := sfBool14
+		sfBool15 := nextCtrl.Node == req.Node
 		if sfBool15 {
-			sfBool15 = nextCtrl.Epoch == req.Epoch
+			sfBool15 = nextCtrl.Worker == req.Worker
 		}
 		sfBool16 := sfBool15
 		if sfBool16 {
-			sfBool16 = nextCtrl.CandidateVersion == req.Version
+			sfBool16 = nextCtrl.Lease == req.Lease
 		}
-		if !(sfBool16) {
+		sfBool17 := sfBool16
+		if sfBool17 {
+			sfBool17 = nextCtrl.Epoch == req.Epoch
+		}
+		sfBool18 := sfBool17
+		if sfBool18 {
+			sfBool18 = nextCtrl.CandidateVersion == req.Version
+		}
+		if !(sfBool18) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -371,7 +385,15 @@ func (a *PublicationActor) AuthorizePublish(ctx context.Context, req AuthorizePu
 		if sfBool10 {
 			sfBool11 := prevCtrl.Phase == "IDLE"
 			if !sfBool11 {
-				sfBool11 = prevCtrl.Phase == "CONFIRMED"
+				sfBool12 := prevCtrl.Phase == "CONFIRMED"
+				if sfBool12 {
+					sfBool12 = prevCtrl.MergeReleased
+				}
+				sfBool13 := sfBool12
+				if sfBool13 {
+					sfBool13 = prevCtrl.DownstreamReleased
+				}
+				sfBool11 = sfBool13
 			}
 			sfBool10 = sfBool11
 		}
@@ -393,6 +415,70 @@ func (a *PublicationActor) AuthorizePublish(ctx context.Context, req AuthorizePu
 		dirty = true
 		nextCtrl.Phase = "AUTHORIZED"
 		dirty = true
+		nextCtrl.ObservedTip = "v0"
+		dirty = true
+		nextCtrl.ObservedGeneration = 0
+		dirty = true
+		nextCtrl.RemoteReadable = false
+		dirty = true
+		nextCtrl.RemoteStable = false
+		dirty = true
+		nextCtrl.MergeReleased = false
+		dirty = true
+		nextCtrl.DownstreamReleased = false
+		dirty = true
+		nextCtrl.ReleaseVersion = "none"
+		dirty = true
+		nextCtrl.MergeReleaseCount = 0
+		dirty = true
+		nextCtrl.DownstreamReleaseCount = 0
+		dirty = true
+		if dirty {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			dirty = false
+		}
+		a.turnMu.Unlock()
+		if reminderErr := a.cancelReminder(ctx, "publication-release-merge"); reminderErr != nil {
+			return nil, reminderErr
+		}
+		a.turnMu.Lock()
+		env14, err := a.loadEnvelope(ctx)
+		if err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		prevCtrl = env14.Control
+		nextCtrl = clonePublicationCtrl(prevCtrl)
+		nextDom = env14.Domain
+		nextOutbox = env14.Outbox
+		nextOutboxSeq = env14.NextOutboxSeq
+		dirty = false
+		if dirty {
+			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
+				a.turnMu.Unlock()
+				return nil, err
+			}
+			dirty = false
+		}
+		a.turnMu.Unlock()
+		if reminderErr := a.cancelReminder(ctx, "publication-release-downstream"); reminderErr != nil {
+			return nil, reminderErr
+		}
+		a.turnMu.Lock()
+		env15, err := a.loadEnvelope(ctx)
+		if err != nil {
+			a.turnMu.Unlock()
+			return nil, err
+		}
+		prevCtrl = env15.Control
+		nextCtrl = clonePublicationCtrl(prevCtrl)
+		nextDom = env15.Domain
+		nextOutbox = env15.Outbox
+		nextOutboxSeq = env15.NextOutboxSeq
+		dirty = false
 		if dirty {
 			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
@@ -409,16 +495,16 @@ func (a *PublicationActor) AuthorizePublish(ctx context.Context, req AuthorizePu
 			a.loopMu.Unlock()
 		}
 		a.turnMu.Lock()
-		env12, err := a.loadEnvelope(ctx)
+		env16, err := a.loadEnvelope(ctx)
 		if err != nil {
 			a.turnMu.Unlock()
 			return nil, err
 		}
-		prevCtrl = env12.Control
+		prevCtrl = env16.Control
 		nextCtrl = clonePublicationCtrl(prevCtrl)
-		nextDom = env12.Domain
-		nextOutbox = env12.Outbox
-		nextOutboxSeq = env12.NextOutboxSeq
+		nextDom = env16.Domain
+		nextOutbox = env16.Outbox
+		nextOutboxSeq = env16.NextOutboxSeq
 		dirty = false
 	case AuthorizeNeedsReconcile:
 		if !(prevCtrl.NeedReconcile) {
@@ -519,6 +605,10 @@ func (a *PublicationActor) runIssuePushOnce(ctx context.Context, req IssuePushRe
 		a.turnMu.Unlock()
 		return nil, actorrt.ErrGuardRejected
 	}
+	opID := prevCtrl.OpID
+	targetVersion := prevCtrl.TargetVersion
+	expectedOldVersion := prevCtrl.ExpectedOldVersion
+	lease := prevCtrl.Lease
 	if dirty {
 		if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 			a.turnMu.Unlock()
@@ -527,7 +617,7 @@ func (a *PublicationActor) runIssuePushOnce(ctx context.Context, req IssuePushRe
 		dirty = false
 	}
 	a.turnMu.Unlock()
-	sfEval1, sfEvalErr1 := a.fx.IssuePush(prevCtrl.OpID, prevCtrl.OpEpoch, prevCtrl.TargetVersion, prevCtrl.ExpectedOldVersion, prevCtrl.ExpectedGeneration, prevCtrl.Lease)
+	sfEval1, sfEvalErr1 := a.fx.IssuePush(opID, prevCtrl.OpEpoch, targetVersion, expectedOldVersion, prevCtrl.ExpectedGeneration, lease)
 	if sfEvalErr1 != nil {
 		return nil, sfEvalErr1
 	}
@@ -546,34 +636,63 @@ func (a *PublicationActor) runIssuePushOnce(ctx context.Context, req IssuePushRe
 	outcome := sfEval1
 	switch outcome {
 	case PushIssued:
+		sfBool3 := prevCtrl.OpID == opID
+		if sfBool3 {
+			sfBool3 = prevCtrl.TargetVersion == targetVersion
+		}
+		sfBool4 := sfBool3
+		if sfBool4 {
+			sfBool4 = prevCtrl.ExpectedOldVersion == expectedOldVersion
+		}
+		sfBool5 := sfBool4
+		if sfBool5 {
+			sfBool5 = prevCtrl.Lease == lease
+		}
+		sfBool6 := sfBool5
+		if sfBool6 {
+			sfBool6 = prevCtrl.Phase == "AUTHORIZED"
+		}
+		sfBool7 := sfBool6
+		if sfBool7 {
+			sfBool7 = !(prevCtrl.NeedReconcile)
+		}
+		if !(sfBool7) {
+			a.turnMu.Unlock()
+			// Firewall: discard every staged byte so the rejected branch leaves no residue.
+			sm.Flush(ctx)
+			return nil, actorrt.ErrBranchContractViolation
+		}
 		nextCtrl.Phase = "ISSUED"
 		dirty = true
 		nextCtrl.NeedReconcile = false
 		dirty = true
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
-		if reminderErr := a.armReminder(ctx, "publication-remote-watchdog", time.Minute); reminderErr != nil {
-			return nil, reminderErr
-		}
-		a.turnMu.Lock()
-		env3, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env3.Control
-		nextCtrl = clonePublicationCtrl(prevCtrl)
-		nextDom = env3.Domain
-		nextOutbox = env3.Outbox
-		nextOutboxSeq = env3.NextOutboxSeq
-		dirty = false
 	case PushTimedOut:
+		sfBool8 := prevCtrl.OpID == opID
+		if sfBool8 {
+			sfBool8 = prevCtrl.TargetVersion == targetVersion
+		}
+		sfBool9 := sfBool8
+		if sfBool9 {
+			sfBool9 = prevCtrl.ExpectedOldVersion == expectedOldVersion
+		}
+		sfBool10 := sfBool9
+		if sfBool10 {
+			sfBool10 = prevCtrl.Lease == lease
+		}
+		sfBool11 := sfBool10
+		if sfBool11 {
+			sfBool11 = nextCtrl.Phase == "AUTHORIZED"
+		}
+		sfBool12 := sfBool11
+		if sfBool12 {
+			sfBool12 = !(nextCtrl.NeedReconcile)
+		}
+		if !(sfBool12) {
+			a.turnMu.Unlock()
+			// Firewall: discard every staged byte so the rejected branch leaves no residue.
+			sm.Flush(ctx)
+			return nil, actorrt.ErrBranchContractViolation
+		}
 		nextCtrl.Phase = "UNKNOWN"
 		dirty = true
 		nextCtrl.NeedReconcile = true
@@ -590,23 +709,51 @@ func (a *PublicationActor) runIssuePushOnce(ctx context.Context, req IssuePushRe
 			return nil, reminderErr
 		}
 		a.turnMu.Lock()
-		env4, err := a.loadEnvelope(ctx)
+		env13, err := a.loadEnvelope(ctx)
 		if err != nil {
 			a.turnMu.Unlock()
 			return nil, err
 		}
-		prevCtrl = env4.Control
+		prevCtrl = env13.Control
 		nextCtrl = clonePublicationCtrl(prevCtrl)
-		nextDom = env4.Domain
-		nextOutbox = env4.Outbox
-		nextOutboxSeq = env4.NextOutboxSeq
+		nextDom = env13.Domain
+		nextOutbox = env13.Outbox
+		nextOutboxSeq = env13.NextOutboxSeq
 		dirty = false
 	case PushRejected:
+		sfBool14 := prevCtrl.OpID == opID
+		if sfBool14 {
+			sfBool14 = prevCtrl.TargetVersion == targetVersion
+		}
+		sfBool15 := sfBool14
+		if sfBool15 {
+			sfBool15 = prevCtrl.ExpectedOldVersion == expectedOldVersion
+		}
+		sfBool16 := sfBool15
+		if sfBool16 {
+			sfBool16 = prevCtrl.Lease == lease
+		}
+		sfBool17 := sfBool16
+		if sfBool17 {
+			sfBool17 = prevCtrl.Phase == "AUTHORIZED"
+		}
+		sfBool18 := sfBool17
+		if sfBool18 {
+			sfBool18 = !(prevCtrl.NeedReconcile)
+		}
+		if !(sfBool18) {
+			a.turnMu.Unlock()
+			// Firewall: discard every staged byte so the rejected branch leaves no residue.
+			sm.Flush(ctx)
+			return nil, actorrt.ErrBranchContractViolation
+		}
 		nextCtrl.Phase = "IDLE"
 		dirty = true
 		nextCtrl.NeedReconcile = false
 		dirty = true
 		nextCtrl.OpID = "none"
+		dirty = true
+		nextCtrl.OpEpoch = 0
 		dirty = true
 		nextCtrl.TargetVersion = "none"
 		dirty = true
@@ -724,7 +871,7 @@ func (a *PublicationActor) RemoteUpdate(ctx context.Context, req RemoteUpdateReq
 			dirty = false
 		}
 		a.turnMu.Unlock()
-		if reminderErr := a.cancelReminder(ctx, "publication-remote-watchdog"); reminderErr != nil {
+		if reminderErr := a.armReminder(ctx, "publication-ack-watchdog", time.Minute); reminderErr != nil {
 			return nil, reminderErr
 		}
 		a.turnMu.Lock()
@@ -739,59 +886,36 @@ func (a *PublicationActor) RemoteUpdate(ctx context.Context, req RemoteUpdateReq
 		nextOutbox = env12.Outbox
 		nextOutboxSeq = env12.NextOutboxSeq
 		dirty = false
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
-		if reminderErr := a.armReminder(ctx, "publication-ack-watchdog", time.Minute); reminderErr != nil {
-			return nil, reminderErr
-		}
-		a.turnMu.Lock()
-		env13, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env13.Control
-		nextCtrl = clonePublicationCtrl(prevCtrl)
-		nextDom = env13.Domain
-		nextOutbox = env13.Outbox
-		nextOutboxSeq = env13.NextOutboxSeq
-		dirty = false
 	case RemoteUpdateConflict:
-		sfBool14 := req.OpID == prevCtrl.OpID
+		sfBool13 := req.OpID == prevCtrl.OpID
+		if sfBool13 {
+			sfBool13 = req.Epoch == prevCtrl.OpEpoch
+		}
+		sfBool14 := sfBool13
 		if sfBool14 {
-			sfBool14 = req.Epoch == prevCtrl.OpEpoch
+			sfBool14 = req.Version == prevCtrl.TargetVersion
 		}
 		sfBool15 := sfBool14
 		if sfBool15 {
-			sfBool15 = req.Version == prevCtrl.TargetVersion
+			sfBool15 = req.Lease == prevCtrl.Lease
 		}
 		sfBool16 := sfBool15
 		if sfBool16 {
-			sfBool16 = req.Lease == prevCtrl.Lease
+			sfBool16 = prevCtrl.Phase == "ISSUED"
 		}
 		sfBool17 := sfBool16
 		if sfBool17 {
-			sfBool17 = prevCtrl.Phase == "ISSUED"
+			sfBool17 = !(prevCtrl.NeedReconcile)
 		}
 		sfBool18 := sfBool17
 		if sfBool18 {
-			sfBool18 = !(prevCtrl.NeedReconcile)
-		}
-		sfBool19 := sfBool18
-		if sfBool19 {
-			sfBool20 := prevCtrl.RemoteTip != prevCtrl.ExpectedOldVersion
-			if !sfBool20 {
-				sfBool20 = prevCtrl.RemoteGeneration != prevCtrl.ExpectedGeneration
+			sfBool19 := prevCtrl.RemoteTip != prevCtrl.ExpectedOldVersion
+			if !sfBool19 {
+				sfBool19 = prevCtrl.RemoteGeneration != prevCtrl.ExpectedGeneration
 			}
-			sfBool19 = sfBool20
+			sfBool18 = sfBool19
 		}
-		if !(sfBool19) {
+		if !(sfBool18) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -813,16 +937,16 @@ func (a *PublicationActor) RemoteUpdate(ctx context.Context, req RemoteUpdateReq
 			return nil, reminderErr
 		}
 		a.turnMu.Lock()
-		env21, err := a.loadEnvelope(ctx)
+		env20, err := a.loadEnvelope(ctx)
 		if err != nil {
 			a.turnMu.Unlock()
 			return nil, err
 		}
-		prevCtrl = env21.Control
+		prevCtrl = env20.Control
 		nextCtrl = clonePublicationCtrl(prevCtrl)
-		nextDom = env21.Domain
-		nextOutbox = env21.Outbox
-		nextOutboxSeq = env21.NextOutboxSeq
+		nextDom = env20.Domain
+		nextOutbox = env20.Outbox
+		nextOutboxSeq = env20.NextOutboxSeq
 		dirty = false
 	case RemoteUpdateStale:
 	}
@@ -881,10 +1005,17 @@ func (a *PublicationActor) ObserveRemote(ctx context.Context, req ObserveRemoteR
 			sm.Flush(ctx)
 			return nil, actorrt.ErrBranchContractViolation
 		}
-		nextCtrl.ObservedTip = req.Tip
-		dirty = true
-		nextCtrl.ObservedGeneration = req.Generation
-		dirty = true
+		if req.Readable {
+			nextCtrl.ObservedTip = req.Tip
+			dirty = true
+			nextCtrl.ObservedGeneration = req.Generation
+			dirty = true
+		} else {
+			nextCtrl.ObservedTip = "v0"
+			dirty = true
+			nextCtrl.ObservedGeneration = 0
+			dirty = true
+		}
 		nextCtrl.RemoteReadable = req.Readable
 		dirty = true
 	case ObserveStale:
@@ -968,6 +1099,14 @@ func (a *PublicationActor) Reconcile(ctx context.Context, req ReconcileRequest) 
 		dirty = true
 		nextCtrl.Phase = "REMOTE"
 		dirty = true
+		nextCtrl.ObservedTip = "v0"
+		dirty = true
+		nextCtrl.ObservedGeneration = 0
+		dirty = true
+		nextCtrl.RemoteReadable = false
+		dirty = true
+		nextCtrl.RemoteStable = false
+		dirty = true
 		if dirty {
 			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
 				a.turnMu.Unlock()
@@ -999,7 +1138,7 @@ func (a *PublicationActor) Reconcile(ctx context.Context, req ReconcileRequest) 
 			dirty = false
 		}
 		a.turnMu.Unlock()
-		if reminderErr := a.cancelReminder(ctx, "publication-remote-watchdog"); reminderErr != nil {
+		if reminderErr := a.armReminder(ctx, "publication-ack-watchdog", time.Minute); reminderErr != nil {
 			return nil, reminderErr
 		}
 		a.turnMu.Lock()
@@ -1014,51 +1153,28 @@ func (a *PublicationActor) Reconcile(ctx context.Context, req ReconcileRequest) 
 		nextOutbox = env7.Outbox
 		nextOutboxSeq = env7.NextOutboxSeq
 		dirty = false
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
-		if reminderErr := a.armReminder(ctx, "publication-ack-watchdog", time.Minute); reminderErr != nil {
-			return nil, reminderErr
-		}
-		a.turnMu.Lock()
-		env8, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env8.Control
-		nextCtrl = clonePublicationCtrl(prevCtrl)
-		nextDom = env8.Domain
-		nextOutbox = env8.Outbox
-		nextOutboxSeq = env8.NextOutboxSeq
-		dirty = false
 	case ReconcileAbsent:
-		sfBool9 := req.Epoch == prevCtrl.OpEpoch
+		sfBool8 := req.Epoch == prevCtrl.OpEpoch
+		if sfBool8 {
+			sfBool8 = prevCtrl.NeedReconcile
+		}
+		sfBool9 := sfBool8
 		if sfBool9 {
-			sfBool9 = prevCtrl.NeedReconcile
+			sfBool9 = prevCtrl.RemoteReadable
 		}
 		sfBool10 := sfBool9
 		if sfBool10 {
-			sfBool10 = prevCtrl.RemoteReadable
-		}
-		sfBool11 := sfBool10
-		if sfBool11 {
-			sfBool12 := prevCtrl.ObservedTip == prevCtrl.TargetVersion
-			if sfBool12 {
-				sfBool12 = prevCtrl.ObservedGeneration == prevCtrl.ExpectedGeneration+1
+			sfBool11 := prevCtrl.ObservedTip == prevCtrl.TargetVersion
+			if sfBool11 {
+				sfBool11 = prevCtrl.ObservedGeneration == prevCtrl.ExpectedGeneration+1
 			}
-			sfBool11 = !(sfBool12)
+			sfBool10 = !(sfBool11)
 		}
-		sfBool13 := sfBool11
-		if sfBool13 {
-			sfBool13 = prevCtrl.ObservedGeneration <= 3
+		sfBool12 := sfBool10
+		if sfBool12 {
+			sfBool12 = prevCtrl.ObservedGeneration <= 3
 		}
-		if !(sfBool13) {
+		if !(sfBool12) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -1074,11 +1190,31 @@ func (a *PublicationActor) Reconcile(ctx context.Context, req ReconcileRequest) 
 		dirty = true
 		nextCtrl.OpID = "none"
 		dirty = true
+		nextCtrl.OpEpoch = 0
+		dirty = true
 		nextCtrl.TargetVersion = "none"
 		dirty = true
 		nextCtrl.ExpectedOldVersion = "none"
 		dirty = true
 		nextCtrl.ExpectedGeneration = 0
+		dirty = true
+		nextCtrl.ObservedTip = "v0"
+		dirty = true
+		nextCtrl.ObservedGeneration = 0
+		dirty = true
+		nextCtrl.RemoteReadable = false
+		dirty = true
+		nextCtrl.RemoteStable = false
+		dirty = true
+		nextCtrl.MergeReleased = false
+		dirty = true
+		nextCtrl.DownstreamReleased = false
+		dirty = true
+		nextCtrl.ReleaseVersion = "none"
+		dirty = true
+		nextCtrl.MergeReleaseCount = 0
+		dirty = true
+		nextCtrl.DownstreamReleaseCount = 0
 		dirty = true
 		if dirty {
 			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1092,39 +1228,16 @@ func (a *PublicationActor) Reconcile(ctx context.Context, req ReconcileRequest) 
 			return nil, reminderErr
 		}
 		a.turnMu.Lock()
-		env14, err := a.loadEnvelope(ctx)
+		env13, err := a.loadEnvelope(ctx)
 		if err != nil {
 			a.turnMu.Unlock()
 			return nil, err
 		}
-		prevCtrl = env14.Control
+		prevCtrl = env13.Control
 		nextCtrl = clonePublicationCtrl(prevCtrl)
-		nextDom = env14.Domain
-		nextOutbox = env14.Outbox
-		nextOutboxSeq = env14.NextOutboxSeq
-		dirty = false
-		if dirty {
-			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
-				a.turnMu.Unlock()
-				return nil, err
-			}
-			dirty = false
-		}
-		a.turnMu.Unlock()
-		if reminderErr := a.cancelReminder(ctx, "publication-remote-watchdog"); reminderErr != nil {
-			return nil, reminderErr
-		}
-		a.turnMu.Lock()
-		env15, err := a.loadEnvelope(ctx)
-		if err != nil {
-			a.turnMu.Unlock()
-			return nil, err
-		}
-		prevCtrl = env15.Control
-		nextCtrl = clonePublicationCtrl(prevCtrl)
-		nextDom = env15.Domain
-		nextOutbox = env15.Outbox
-		nextOutboxSeq = env15.NextOutboxSeq
+		nextDom = env13.Domain
+		nextOutbox = env13.Outbox
+		nextOutboxSeq = env13.NextOutboxSeq
 		dirty = false
 		if dirty {
 			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1138,16 +1251,16 @@ func (a *PublicationActor) Reconcile(ctx context.Context, req ReconcileRequest) 
 			return nil, reminderErr
 		}
 		a.turnMu.Lock()
-		env16, err := a.loadEnvelope(ctx)
+		env14, err := a.loadEnvelope(ctx)
 		if err != nil {
 			a.turnMu.Unlock()
 			return nil, err
 		}
-		prevCtrl = env16.Control
+		prevCtrl = env14.Control
 		nextCtrl = clonePublicationCtrl(prevCtrl)
-		nextDom = env16.Domain
-		nextOutbox = env16.Outbox
-		nextOutboxSeq = env16.NextOutboxSeq
+		nextDom = env14.Domain
+		nextOutbox = env14.Outbox
+		nextOutboxSeq = env14.NextOutboxSeq
 		dirty = false
 	case ReconcileUnavailable:
 	}
@@ -1229,6 +1342,12 @@ func (a *PublicationActor) ReceiveAck(ctx context.Context, req ReceiveAckRequest
 		nextCtrl.Phase = "CONFIRMED"
 		dirty = true
 		nextCtrl.RemoteStable = true
+		dirty = true
+		nextCtrl.ObservedTip = "v0"
+		dirty = true
+		nextCtrl.ObservedGeneration = 0
+		dirty = true
+		nextCtrl.RemoteReadable = false
 		dirty = true
 		if dirty {
 			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {
@@ -1678,7 +1797,23 @@ func (a *PublicationActor) RemoteRepoint(ctx context.Context, req RemoteRepointR
 		if sfBool1 {
 			sfBool1 = prevCtrl.RemoteGeneration < 3
 		}
-		if !(sfBool1) {
+		sfBool2 := sfBool1
+		if sfBool2 {
+			sfBool3 := prevCtrl.Phase == "AUTHORIZED"
+			if !sfBool3 {
+				sfBool3 = prevCtrl.Phase == "ISSUED"
+			}
+			sfBool4 := sfBool3
+			if !sfBool4 {
+				sfBool4 = prevCtrl.Phase == "REMOTE"
+			}
+			sfBool5 := sfBool4
+			if !sfBool5 {
+				sfBool5 = prevCtrl.Phase == "CONFIRMED"
+			}
+			sfBool2 = sfBool5
+		}
+		if !(sfBool2) {
 			a.turnMu.Unlock()
 			// Firewall: discard every staged byte so the rejected branch leaves no residue.
 			sm.Flush(ctx)
@@ -1690,15 +1825,21 @@ func (a *PublicationActor) RemoteRepoint(ctx context.Context, req RemoteRepointR
 		dirty = true
 		nextCtrl.RemoteStable = false
 		dirty = true
-		sfBool2 := prevCtrl.Phase == "ISSUED"
-		if !sfBool2 {
-			sfBool2 = prevCtrl.Phase == "REMOTE"
+		nextCtrl.ObservedTip = "v0"
+		dirty = true
+		nextCtrl.ObservedGeneration = 0
+		dirty = true
+		nextCtrl.RemoteReadable = false
+		dirty = true
+		sfBool6 := prevCtrl.Phase == "ISSUED"
+		if !sfBool6 {
+			sfBool6 = prevCtrl.Phase == "REMOTE"
 		}
-		sfBool3 := sfBool2
-		if !sfBool3 {
-			sfBool3 = prevCtrl.Phase == "CONFIRMED"
+		sfBool7 := sfBool6
+		if !sfBool7 {
+			sfBool7 = prevCtrl.Phase == "CONFIRMED"
 		}
-		if sfBool3 {
+		if sfBool7 {
 			nextCtrl.Phase = "UNKNOWN"
 			dirty = true
 			nextCtrl.NeedReconcile = true
@@ -1715,16 +1856,16 @@ func (a *PublicationActor) RemoteRepoint(ctx context.Context, req RemoteRepointR
 				return nil, reminderErr
 			}
 			a.turnMu.Lock()
-			env4, err := a.loadEnvelope(ctx)
+			env8, err := a.loadEnvelope(ctx)
 			if err != nil {
 				a.turnMu.Unlock()
 				return nil, err
 			}
-			prevCtrl = env4.Control
+			prevCtrl = env8.Control
 			nextCtrl = clonePublicationCtrl(prevCtrl)
-			nextDom = env4.Domain
-			nextOutbox = env4.Outbox
-			nextOutboxSeq = env4.NextOutboxSeq
+			nextDom = env8.Domain
+			nextOutbox = env8.Outbox
+			nextOutboxSeq = env8.NextOutboxSeq
 			dirty = false
 		}
 	case RepointStale:
@@ -1767,6 +1908,12 @@ func (a *PublicationActor) Restart(ctx context.Context, req RestartRequest) (*Re
 		nextCtrl.Phase = "UNKNOWN"
 		dirty = true
 		nextCtrl.NeedReconcile = true
+		dirty = true
+		nextCtrl.ObservedTip = "v0"
+		dirty = true
+		nextCtrl.ObservedGeneration = 0
+		dirty = true
+		nextCtrl.RemoteReadable = false
 		dirty = true
 		if dirty {
 			if err := a.saveEnvelope(ctx, sm, nextCtrl, nextDom, nextOutbox, nextOutboxSeq); err != nil {

@@ -148,7 +148,8 @@ func TestPublicationActor_HappyPathConfirmsAndReleasesConfirmedVersion(t *testin
 
 	env := mustEnvelope(t, h)
 	assert.Equal(t, "ISSUED", env.Control.Phase)
-	assert.Equal(t, []string{"publication-remote-watchdog"}, h.ReminderScheduler().RegisteredFor(publication.ActorType, "n1"))
+	assert.Empty(t, h.ReminderScheduler().RegisteredFor(publication.ActorType, "n1"),
+		"the next durable reminder is armed only when the remote update is observed")
 
 	update, err := a.RemoteUpdate(ctx, remoteUpdateV1("o1"))
 	require.NoError(t, err)
