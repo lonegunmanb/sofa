@@ -44,3 +44,7 @@ web/dist/
 
 # TLC state dumps
 verification/tla/generated/states/
+
+# Release staging directories (populated by CI before GoReleaser runs)
+release-dapr/
+release-plugins/
