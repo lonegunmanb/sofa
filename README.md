@@ -4,7 +4,65 @@
 
 **SOftware FActory**是一个面向软件生产的系统：使用声明式 HCL 定义流程，以 Dapr Actor 维护一个分布式控制面，支持人工决策，并能从跨机器持久化的检查点恢复。它既可以独立接受人类任务，也可以作为 The Machine 制造软件工具的执行能力。
 
-> **设计状态：** 本 README 描述当前设计概要，不代表所有能力已经实现。具体 HCL 字段、API 路径和状态机细节仍需在实现规范中冻结。
+> **运行状态说明：** `sofa` 已在单机模式（`sofa server --dev`）下完成多轮真实自举开发与验证。**集群 / 分布式模式目前尚未经过测试，暂不建议用于生产环境。**
+
+## 快速开始（单机版 / Release 离线可用）
+
+从 [GitHub Releases](https://github.com/lonegunmanb/sofa/releases) 下载对应平台的压缩包即可在单机（包括离线 / 内网环境）直接运行，**无需单独安装 Dapr**。
+
+### 1. 下载并解压主程序包
+
+下载对应系统的 `sofa_<version>_<os>_<arch>.tar.gz`（Windows 为 `.zip`）并解压到任意目录。压缩包根目录已内置：
+
+- `sofa`（或 `sofa.exe`，已内嵌 WebUI）
+- `daprd`（或 `daprd.exe`）
+- `scheduler`（或 `scheduler.exe`）
+
+`sofa server --dev` 启动时会优先自动查找可执行文件同级目录下的 `daprd` 与 `scheduler`。可先验证版本：
+
+```bash
+./sofa version
+```
+
+### 2. 下载并放置 Harness 插件
+
+按需从同一 Release 下载自包含插件包（`sofa-harness-copilot`、`sofa-harness-codex`、`sofa-harness-claude`），解压到插件目录 `~/.sofa/plugins/sofa-harness-<name>/<os>_<arch>/`（也可通过环境变量 `SOFA_PLUGIN_DIR` 指定自定义目录）：
+
+```bash
+# 示例：Linux/macOS（请按实际架构替换 linux_amd64 / linux_arm64 / darwin_arm64）
+mkdir -p ~/.sofa/plugins/sofa-harness-codex/linux_amd64
+unzip sofa-harness-codex_linux_amd64.zip -d ~/.sofa/plugins/sofa-harness-codex/linux_amd64
+```
+
+> **架构选择注意：**
+> - 使用 **`sandbox.runtime = "host"`** 时，解压**宿主机架构**的插件包（如 Apple Silicon Mac 用 `darwin_arm64`，Windows 用 `windows_amd64`）。
+> - 使用 **容器沙箱**（`podman` / `docker` / `nerdctl` / `katacontainer`）时，插件在 Linux 容器内部运行，需要解压**容器架构**的插件包（`linux_amd64` 或 `linux_arm64`）。
+
+### 3. 启动单机控制面
+
+```bash
+# Linux / macOS
+./sofa server --dev --max-concurrency 4
+
+# Windows (PowerShell)
+.\sofa.exe server --dev --max-concurrency 4 --disable-gpu
+```
+
+启动后在浏览器打开 `http://127.0.0.1:8080` 即可进入 WebUI 看板（查看 DAG、实时日志、人工决策中心和 Worker 状态）。
+
+### 4. 提交一个工作流
+
+在包含 `*.sofa.hcl` 的工作流目录中执行：
+
+```bash
+./sofa init .
+./sofa plan --out run.sofaplan
+./sofa apply --server http://127.0.0.1:8080 --detach run.sofaplan
+```
+
+> **离线 / 空气隔离环境提示：** 除上述 `sofa` 主包与对应架构插件包外，离网机器只需具备本机 `git`、所选容器运行时及离线基础镜像（仅使用 `runtime = "host"` 时不需要容器运行时），并在配置中将 `model_provider.endpoint` 指向内网模型网关、`source.url` 指向内网 Git 仓库即可工作；HCL 中 `harness "<name>" {}` 不配置 `source` 时不会访问 GitHub。
+
+> **关于集群 / 分布式模式：** 本项目底层基于 Dapr Actor 设计了分布式拓扑，但**集群模式目前尚未经过实际测试**，文档中涉及跨机器部署的说明当前仅反映架构设计，生产使用请以单机 `--dev` 模式为准。
 
 ## 设计目标
 
@@ -20,7 +78,7 @@
 
 引用关系和显式依赖共同生成 DAG Plan。配置依赖必须无环；实际执行可通过显式声明的 fallback 携带失败报告和其他材料返回前序工序，形成受控返工循环。
 
-顶层 `source` 块声明代码来源。可以另写零个或多个 `preserve` 块，每个块用 `url` 和 `branch` 指定清理时要保留的分支。例如，保留下文实现工序的工作分支：
+顶层 `source` 块声明代码来源。可以另写零个或多个带标签的 `preserve` 块，指定清理时要保留的上游节点分支。例如，保留实现工序的工作分支：
 
 ```hcl
 source "project" {
@@ -28,9 +86,8 @@ source "project" {
   branch = var.source_branch
 }
 
-preserve {
-  url    = var.repository_url
-  branch = worker.implement.work_branch
+preserve "final_branch" {
+  upstream = worker.implement
 }
 ```
 
@@ -38,17 +95,19 @@ preserve {
 
 Run 结束时（无论成功或出错）或任务被删除时，运行时根据登记记录清理本次 Run 创建的中间分支。`source` 分支及匹配任一 `preserve` 的分支不清理；未登记为本次 Run 资源的其他分支不在清理范围内。
 
-## 分布式执行
+## 控制面架构与分布式设计
 
-分布式模式以 Dapr Actor 为基础。一个 workflow 的不同 DAG 节点可以调度到不同机器：
+控制面以 Dapr Actor 为基础（单机 `--dev` 模式通过内置 `daprd` + `scheduler` 运行同一套 Actor 拓扑；**跨机器集群模式目前尚未经过测试**）：
 
 | 组件 | 职责 |
 | --- | --- |
-| 全局固定身份的 Operator Actor | 管理 Run、推进 DAG、调度节点、核对执行状态并恢复 |
-| DAG 节点 Actor | 管理工序执行、Work／QC Session、检查点和结果 |
-| 合并 Actor | 对指定目标分支串行集成、处理冲突并重新测试 |
-| ProcessRegistryActor | 登记工作进程、启动身份、服务地址和存活状态 |
-| 工作进程服务 | 在宿主机启动或停止容器，并报告本机执行情况 |
+| OperatorActor | 管理全局 Run 注册表与生命周期入口 |
+| RunActor | 推进单个 Run 的 DAG 调度、依赖门禁、`after` 链、工作分支提升与状态核对 |
+| NodeActor | 管理单个工序节点、Work／QC Session、检查点、日记对话与人工决策 |
+| MergeActor | 基于模型驱动代码生成与 TLA+ 验证，对目标分支串行集成、处理冲突并重新测试 |
+| PublicationActor | 基于模型驱动代码生成与 TLA+ 验证，管理工作分支发布确认与下游／合并交接 |
+| ProcessRegistryActor | 基于模型驱动代码生成与 TLA+ 验证，登记 Worker 进程、资源容量、Taints 与存活状态 |
+| WorkerDaemon | 在宿主机调度沙箱容器、运行 Agent Harness 插件并回报执行状态与日志流 |
 
 节点完成后会通知 Operator，由 Operator 找出下一批可执行节点。通知不能是唯一的推进依据：Actor 持久状态与 reminder 需要支持恢复和状态核对。Operator 的调度操作应保持短调用，不能被长时间运行的 Agent 工作阻塞。
 
@@ -58,15 +117,27 @@ Run 结束时（无论成功或出错）或任务被删除时，运行时根据�
 
 ## 工序、Session 与隔离
 
-一个 `worker` 可以描述小任务，也可以承载一个 spec 的完整开发过程。其配置参考 [r42 的静态研究工序（`static_research`）](https://github.com/lonegunmanb/r42#example)：可选择模型提供方（`model_provider`）和模型（`model`），设置重试策略（`retry`）、思考强度（`reasoning_effort`）、可用工具（`tools`）及 MCP 提供方（`mcp_providers`）。
+一个 `worker` 可以描述小任务，也可以承载一个 spec 的完整开发过程。其配置参考 [r42](https://github.com/lonegunmanb/r42#example)：可正交组合 `sandbox`、`harness`、`model_provider` 与 `model`，设置重试策略（`retry`）、思考强度（`reasoning_effort`）、可写路径（`writable_paths`）、自定义工具（`go_tool` / `external_tool`）、MCP Server（`mcp_server`）以及 `tolerations` 调度容忍度。
 
-同一 `worker` 可配置 Work Session 和独立 QC Session。两者由同一节点 Actor 管理，在同一机器上的独立容器中运行，并挂载同一个项目工作卷。QC 检查期间冻结待审候选，避免审查过程中代码继续变化。
+支持的 Agent Harness 插件（均通过 `hashicorp/go-plugin` gRPC 边界与引擎隔离）：`copilot`、`codex`、`claude`、`agy`。
 
-节点只有通过配置的质检与确定性门禁才能发布成功结果。报告中写“通过”不能替代真实命令退出码、测试记录和代码版本校验。
+同一 `worker` 可配置 Work Session、独立只读 QC Session，以及可选的 `arbitrator "duo_review"` 双专家仲裁协议（在多轮 QC 僵持时并发引入两名独立只读专家裁决或升级人工决策）。同一 epoch 内的 Work 与 QC 共享沙箱容器（通过 `exec` 与只读工作区边界隔离），QC 审查期间冻结待审候选，避免审查过程中代码继续变化。
 
-通过 `sandbox` 配置镜像、运行时、挂载和入口；容器运行时可适配 Docker、Podman、Kirk 和 nerdctl，当前示例使用 Podman。工厂程序及 Agent 运行时挂入容器，由 entrypoint 读取分配的任务。项目工作区按 Session 配置可读写范围；内置文件工具和 shell 命令受相同限制。
+节点只有通过配置的质检与确定性门禁（`gatekeeper`）才能发布成功结果。报告中写“通过”不能替代真实命令退出码、测试记录和代码版本校验。
 
-除明确共享的项目卷和只读运行时材料外，其他文件系统必须隔离、各自私有，不要求预先枚举第三方工具会使用的临时目录、缓存目录或用户目录。不同节点使用独立的项目工作副本，通过 Git 和 Artifacts 交接。
+通过 `sandbox` 配置镜像、运行时、网络、资源限额（`resources`）和挂载（`mount`）；当前支持的运行时包括：
+
+- `podman`（默认容器运行时）
+- `docker`
+- `nerdctl`
+- `katacontainer`（独立 MicroVM 内核隔离，支持 `driver = "nerdctl"` 或 `driver = "docker"`）
+- `host`（宿主机直接执行，需开启 `--allow-host-sandbox`，`--dev` 模式默认开启）
+
+Agent Harness 插件以只读方式挂入容器；项目工作区按 Session 配置 `writable_paths` 限制，内置文件工具与受控宿主工具遵循相同边界。
+
+除明确共享的项目卷和只读运行时材料外，其他文件系统相互隔离。不同节点使用独立的项目工作副本，通过 Git 和 Artifacts 交接。
+
+此外，运行中的节点支持通过 `sofa runs ask`（或 REST/MCP `sidecar-ask`）基于原生 Session Fork 进行**只读旁路提问**，在不打断主任务的前提下查询 Agent 的当前上下文与思路。
 
 ## 检查点与恢复
 
@@ -106,14 +177,14 @@ Run 结束时（无论成功或出错）或任务被删除时，运行时根据�
 
 ## API、看板与任务生命周期
 
-单机与分布式模式提供一致的管理接口，看板、CLI 和外部系统共用 API。HTML 看板用于查看流程列表与 DAG 状态、节点详情、日志、输出、检查点和重跑操作，并集中展示人工决策卡片，包括上下文、材料预览、讨论记录和最终决定。
+单机与分布式模式提供一致的管理接口，看板、CLI、MCP Server（`/mcp` 与 SEP-3415 事件流，支持 `sofa runs wait` / `sofa events watch`）及外部系统共用同一套控制面 API。HTML 看板用于查看流程列表与无限画布 DAG 状态、节点详情、实时日志、输入变量与输出、检查点、节点分叉（`diverge`）和重跑操作，并集中展示人工决策中心（包含上下文、隔离沙箱材料预览、讨论记录和最终决定）。
 
 人类可以在决策卡片中要求补充实验；Agent 完成后更新材料并再次等待。回答先可靠保存，再由 Operator 推进。Run 被手动暂停时，提交回答不会自动解除暂停。Agent 生成的 HTML 原型和其他材料必须隔离展示，不能获得看板身份或代替人类提交决定。
 
 `apply` 始终表示提交任务；提交后通过 CLI、API 或看板管理：
 
-- **单机模式：** 可将状态保存在指定文件夹，同时保持相同的流程与恢复语义。
-- **分布式模式：** 基于 Dapr Actor，并尽量使用 Dapr 的状态与消息能力。
+- **单机模式（已实测）：** 通过 `sofa server --dev` 启动内置 `daprd` + `scheduler` + 本地 WorkerDaemon，状态保存在本地状态目录，提供完整的流程与恢复语义。
+- **分布式 / 集群模式（尚未经过测试）：** 基于 Dapr Actor、共享状态存储与消息总线，当前尚未完成多机实测验证。
 - **暂停：** 不启动新的 DAG 节点。运行中的 Session 被要求交卷（保存检查点）并释放执行槽位；可给出 grace 期限，超时后强制终止未交卷的 Session。
 - **立即暂停：** 不等 Session 交卷，立即强制终止正在执行的工作（自上一个检查点以来的进度会被舍弃）。
 - **手动重跑：** 可针对运行中或报错节点；必须隔离旧执行，并处理受影响的下游结果。
@@ -123,7 +194,7 @@ Run 结束时（无论成功或出错）或任务被删除时，运行时根据�
 
 下面把 Anil Bapat 的[规格驱动开发工作流](https://www.linkedin.com/pulse/spec-driven-development-smarter-way-build-ai-anil-bapat-ern7c/)映射为四个 `worker`。以“用户可以关闭邮件通知”为例，先确认用户可观察的行为，再决定如何实现。
 
-以下是 HCL 风格的设计示例，字段尚未定稿。规格和任务清单随 Git 提交交接；设计文档不进仓库，作为 Artifact 交接。前三道工序各自等待人类审查当前文档，下游只读取获批版本。`upstream` 指向代码生产块（`source` / `worker` / `merge`）或显式的 `{ source = source.<name>, ref = "<分支或标签>" }`，它决定新工作分支的基线；`import_artifact` 则按上游产物版本导入文件；示例中的 `import_artifact.design.path` 是文件在**消费方**的路径。
+下面是简化的概念示例（完整可运行配置请见下节 `examples/copilot-agy-self-host`）。规格和任务清单随 Git 提交交接；设计文档不进仓库，作为 Artifact 交接。前三道工序各自等待人类审查当前文档，下游只读取获批版本。`upstream` 指向代码生产块（`source` / `worker` / `merge`）或显式的 `{ source = source.<name>, ref = "<分支或标签>" }`，它决定新工作分支的基线；`import_artifact` 则按上游产物版本导入文件；示例中的 `import_artifact.design.path` 是文件在**消费方**的路径。
 
 ```hcl
 worker "specify" {

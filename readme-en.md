@@ -4,7 +4,65 @@
 
 **SOftware FActory** is a system for software production. It uses declarative HCL to define workflows, Dapr Actors to maintain a distributed control plane, human decisions for approvals, and persistent checkpoints for recovery across machines. It can accept human tasks directly or provide the execution capability used by The Machine to build software tools.
 
-> **Design status:** This README describes the current design overview. It does not mean every capability is implemented. Concrete HCL fields, API paths, and state-machine details must be finalized in implementation specifications.
+> **Status notice:** `sofa` is actively tested and self-hosted in **single-machine mode (`sofa server --dev`)**. **Cluster / distributed mode has not been tested yet and is not recommended for production use.**
+
+## Quick Start (Single-Machine / Offline-Ready Release)
+
+Download a prebuilt archive from [GitHub Releases](https://github.com/lonegunmanb/sofa/releases) to run `sofa` on a single machine (including air-gapped / offline environments) **without installing Dapr separately**.
+
+### 1. Download and extract the main archive
+
+Download `sofa_<version>_<os>_<arch>.tar.gz` (or `.zip` on Windows) and extract it into any directory. The archive already bundles:
+
+- `sofa` (or `sofa.exe`, with the WebUI embedded)
+- `daprd` (or `daprd.exe`)
+- `scheduler` (or `scheduler.exe`)
+
+`sofa server --dev` automatically discovers `daprd` and `scheduler` placed alongside the `sofa` binary. Verify the installation:
+
+```bash
+./sofa version
+```
+
+### 2. Download and install harness plugins
+
+Download the self-contained harness plugin archives you need from the same release (`sofa-harness-copilot`, `sofa-harness-codex`, `sofa-harness-claude`) and extract them to `~/.sofa/plugins/sofa-harness-<name>/<os>_<arch>/` (or set `SOFA_PLUGIN_DIR`):
+
+```bash
+# Example on Linux/macOS (replace linux_amd64 with your target linux_arm64 / darwin_arm64)
+mkdir -p ~/.sofa/plugins/sofa-harness-codex/linux_amd64
+unzip sofa-harness-codex_linux_amd64.zip -d ~/.sofa/plugins/sofa-harness-codex/linux_amd64
+```
+
+> **Picking the right plugin architecture:**
+> - For **`sandbox.runtime = "host"`**, install the **host** architecture archive (e.g., `darwin_arm64` on Apple Silicon, `windows_amd64` on Windows).
+> - For **container sandboxes** (`podman`, `docker`, `nerdctl`, `katacontainer`), plugins execute inside the Linux container, so install the **container** architecture archive (`linux_amd64` or `linux_arm64`).
+
+### 3. Start the single-machine control plane
+
+```bash
+# Linux / macOS
+./sofa server --dev --max-concurrency 4
+
+# Windows (PowerShell)
+.\sofa.exe server --dev --max-concurrency 4 --disable-gpu
+```
+
+Open `http://127.0.0.1:8080` in your browser to access the WebUI dashboard (DAG view, live logs, Decision Command Center, and worker status).
+
+### 4. Submit a workflow
+
+Inside a directory containing `*.sofa.hcl` files:
+
+```bash
+./sofa init .
+./sofa plan --out run.sofaplan
+./sofa apply --server http://127.0.0.1:8080 --detach run.sofaplan
+```
+
+> **Air-gapped / offline environments:** Once the `sofa` archive and matching plugin archives are copied over, the offline host only needs `git`, your chosen container runtime + offline base images (not needed for `runtime = "host"`), an internal model gateway (`model_provider.endpoint`), and an internal Git repository (`source.url`). When `harness "<name>" {}` omits `source`, `sofa` resolves plugins strictly from local disk without contacting GitHub.
+
+> **Cluster / distributed mode disclaimer:** While the control plane is architected on Dapr Actors for distributed execution, **cluster / multi-machine mode has not been tested yet**. Sections below describing multi-machine scheduling reflect the architecture design; use single-machine `--dev` mode for now.
 
 ## Design Goals
 
@@ -20,7 +78,7 @@ A directory is a workflow. HCL files in the directory share configuration scope;
 
 References and explicit dependencies together generate a DAG plan. Configuration dependencies must be acyclic. Runtime execution can return failure reports and other materials to a predecessor through an explicitly declared fallback, enabling controlled rework cycles.
 
-The top-level `source` block declares a code source. You may add zero or more `preserve` blocks, each specifying a branch to preserve during cleanup with `url` and `branch`. For example, preserve the implementation worker's work branch:
+The top-level `source` block declares a code source. You may add zero or more labeled `preserve` blocks to retain upstream branches during cleanup. For example, preserve the implementation worker's work branch:
 
 ```hcl
 source "project" {
@@ -28,9 +86,8 @@ source "project" {
   branch = var.source_branch
 }
 
-preserve {
-  url    = var.repository_url
-  branch = worker.implement.work_branch
+preserve "final_branch" {
+  upstream = worker.implement
 }
 ```
 
@@ -38,17 +95,19 @@ Every `worker` must use `upstream` to select its upstream reference. It may refe
 
 When a Run ends, whether successfully or with an error, or when a task is deleted, the runtime cleans up intermediate branches created for that Run according to the registry. `source` branches and branches matching a `preserve` block are retained; branches not registered as Run resources are outside the cleanup scope.
 
-## Distributed Execution
+## Control-Plane Architecture and Distributed Design
 
-Distributed mode is built on Dapr Actors. Different DAG nodes in a workflow may be scheduled on different machines:
+The control plane is built on Dapr Actors (single-machine `--dev` mode runs the same Actor topology via bundled `daprd` + `scheduler`; **multi-machine cluster mode is currently untested**):
 
 | Component | Responsibility |
 | --- | --- |
-| Globally fixed identity Operator Actor | Manage Runs, advance the DAG, schedule nodes, reconcile execution state, and recover |
-| DAG Node Actor | Manage worker execution, Work/QC Sessions, checkpoints, and results |
-| Merge Actor | Serialize integration onto a target branch, handle conflicts, and rerun tests |
-| ProcessRegistryActor | Register worker processes, startup identity, service address, and liveness |
-| Worker process service | Start or stop containers on a host and report local execution status |
+| OperatorActor | Manage the global Run registry and lifecycle entry points |
+| RunActor | Drive per-Run DAG scheduling, dependency gates, `after` chains, work-branch promotion, and reconciliation |
+| NodeActor | Manage per-node execution, Work/QC Sessions, checkpoints, diary conversations, and human decisions |
+| MergeActor | Model-driven & TLA+-verified actor that serially integrates onto target branches, handles conflicts, and reruns gates |
+| PublicationActor | Model-driven & TLA+-verified actor that confirms work-branch publication before releasing Merge/downstream nodes |
+| ProcessRegistryActor | Model-driven & TLA+-verified actor that tracks worker processes, resource capacity, taints, and liveness |
+| WorkerDaemon | Launch/manage sandbox containers on a host, run Agent Harness plugins, and stream logs and status |
 
 After a node completes, it notifies the Operator, which discovers the next batch of runnable nodes. Notifications are not the only source of progression: Actor persistent state and reminders must support recovery and state reconciliation. Operator scheduling operations must remain short and must not be blocked by long-running Agent work.
 
@@ -58,15 +117,27 @@ Kubernetes is not required. Manual startup of Dapr sidecars is also supported.
 
 ## Workers, Sessions, and Isolation
 
-A `worker` can describe a small task or an entire development process for a specification. Its configuration follows [r42's static research worker, `static_research`](https://github.com/lonegunmanb/r42#example): it can choose a model provider (`model_provider`) and model (`model`), configure retries (`retry`), reasoning effort (`reasoning_effort`), available tools (`tools`), and MCP providers (`mcp_providers`).
+A `worker` can describe a small task or an entire specification-driven implementation flow. Following [r42](https://github.com/lonegunmanb/r42#example), it orthogonally composes `sandbox`, `harness`, `model_provider`, and `model`, with configurable retries (`retry`), reasoning effort (`reasoning_effort`), writable paths (`writable_paths`), custom tools (`go_tool` / `external_tool`), MCP servers (`mcp_server`), and scheduling `tolerations`.
 
-A `worker` may configure a Work Session and a separate QC Session. Both are managed by the same Node Actor and run in separate containers on the same machine with the same project work volume mounted. The candidate is frozen during QC so that code cannot change while it is being reviewed.
+Supported Agent Harness plugins (all isolated behind a `hashicorp/go-plugin` gRPC boundary): `copilot`, `codex`, `claude`, and `agy`.
 
-A node may publish a successful result only after passing configured quality checks and deterministic gates. A report that says "passed" does not replace real command exit codes, test records, and code-version verification.
+A `worker` may configure a Work Session, an independent read-only QC Session, and an optional `arbitrator "duo_review"` dual-expert arbitration protocol (concurrently invoking two independent read-only experts when QC deadlocks, or escalating to a human decision). Work and QC within the same epoch share one sandbox container (isolated via `exec` and read-only workspace boundaries); the candidate is frozen during QC so code cannot change while being reviewed.
 
-The `sandbox` block configures the image, runtime, mounts, and entrypoint. Container runtimes may be adapted for Docker, Podman, Kirk, and nerdctl; the current examples use Podman. The factory program and Agent runtime are mounted into the container, and the entrypoint reads the assigned task. Project workspace access follows each Session's readable and writable path configuration. Built-in file tools and shell commands are subject to the same restrictions.
+A node may publish a successful result only after passing configured quality checks and deterministic `gatekeeper` commands. A report claiming "passed" never substitutes for real exit codes, test records, and commit verification.
 
-Apart from explicitly shared project volumes and read-only runtime materials, the rest of the filesystem must be isolated and private. It is not necessary to pre-enumerate every temporary, cache, or user directory that third-party tools may use. Different nodes use separate project work copies and exchange changes through Git and Artifacts.
+The `sandbox` block configures the image, runtime, network, resource limits (`resources`), and mounts (`mount`). Supported runtimes:
+
+- `podman` (default container runtime)
+- `docker`
+- `nerdctl`
+- `katacontainer` (isolated MicroVM kernel; supports `driver = "nerdctl"` or `driver = "docker"`)
+- `host` (direct host execution; requires `--allow-host-sandbox`, enabled by default in `--dev` mode)
+
+Agent Harness plugins are mounted read-only into the container. Project workspace access is enforced via `writable_paths` across built-in file tools and host-managed tools.
+
+Apart from explicitly shared project volumes and read-only runtime materials, the rest of the filesystem stays isolated. Different nodes use separate project work copies and exchange changes through Git and Artifacts.
+
+Running nodes also support **read-only sidecar queries** via `sofa runs ask` (or REST/MCP `sidecar-ask`) powered by native session fork, allowing operators to inspect an active Agent's reasoning and context without interrupting the main session.
 
 ## Checkpoints and Recovery
 
@@ -106,14 +177,14 @@ Waiting for a human is a normal execution state. Questions and materials are bou
 
 ## API, Dashboard, and Task Lifecycle
 
-Single-machine and distributed modes expose a consistent management interface shared by the dashboard, CLI, and external systems. The HTML dashboard displays workflow lists and DAG status, node details, logs, outputs, checkpoints, and rerun operations. It centrally presents human decision cards containing context, material previews, discussion history, and final decisions.
+Single-machine and distributed modes expose a consistent management interface shared by the dashboard, CLI, MCP Server (`/mcp` with SEP-3415 event streams, `sofa runs wait`, and `sofa events watch`), and external systems. The HTML dashboard displays workflow lists, an interactive DAG canvas, node details, live logs, variables/outputs, checkpoints, node divergence (`diverge`), and rerun controls, alongside the Decision Command Center with isolated artifact previews, discussion threads, and final approvals.
 
 Humans may request additional experiments from a decision card. When the Agent finishes, it updates the materials and waits again. Answers are saved reliably before the Operator advances. If a Run is manually paused, submitting an answer does not automatically release the pause. Agent-generated HTML prototypes and other materials must be displayed in isolation and must not obtain dashboard identity or submit decisions on behalf of a human.
 
 `apply` always means submit a task. Management operations then use the CLI, API, or dashboard:
 
-- **Single-machine mode:** State may be saved in a designated folder while preserving the same workflow and recovery semantics.
-- **Distributed mode:** Uses Dapr Actors and Dapr state and messaging capabilities where possible.
+- **Single-machine mode (tested):** `sofa server --dev` launches bundled `daprd`, `scheduler`, and a local WorkerDaemon with local persistent state and full recovery semantics.
+- **Distributed / cluster mode (untested):** Designed on Dapr Actors, shared state stores, and pub/sub; multi-machine deployment has not been tested yet.
 - **Pause:** No new node is started. Running sessions are asked to hand in their work (checkpoint) and release their execution slot; pass a grace period to force-terminate sessions that do not.
 - **Pause Immediate:** Do not wait for sessions to hand in; force-terminate running work right away (progress since the last checkpoint is discarded).
 - **Manual rerun:** May target running or errored nodes; old execution must be isolated and affected downstream results handled.
@@ -123,7 +194,7 @@ Humans may request additional experiments from a decision card. When the Agent f
 
 The following maps Anil Bapat's [specification-driven development workflow](https://www.linkedin.com/pulse/spec-driven-development-smarter-way-build-ai-anil-bapat-ern7c/) to four `worker` blocks. For the requirement "the user can disable email notifications," the workflow first confirms observable behavior, then decides how to implement it.
 
-The HCL below is a design example; fields are not final. Specifications and task lists are transferred through Git commits. Design documents are not added to the repository and are transferred as Artifacts. Each of the first three stages waits for human review of the current document, and downstream nodes read only approved versions. `upstream` points at a code-producing block (`source` / `worker` / `merge`) or an explicit `{ source = source.<name>, ref = "<branch_or_tag>" }` and selects the baseline for a new work branch, while `import_artifact` imports a file at the upstream Artifact version. In this example, `import_artifact.design.path` is the file path **at the consumer**.
+The HCL below is a simplified conceptual illustration (see `examples/copilot-agy-self-host` below for a complete runnable configuration). Specifications and task lists are transferred through Git commits. Design documents are not added to the repository and are transferred as Artifacts. Each of the first three stages waits for human review of the current document, and downstream nodes read only approved versions. `upstream` points at a code-producing block (`source` / `worker` / `merge`) or an explicit `{ source = source.<name>, ref = "<branch_or_tag>" }` and selects the baseline for a new work branch, while `import_artifact` imports a file at the upstream Artifact version. In this example, `import_artifact.design.path` is the file path **at the consumer**.
 
 ```hcl
 worker "specify" {
