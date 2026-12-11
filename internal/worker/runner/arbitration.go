@@ -724,6 +724,88 @@ func formatArbitrationResumeWorkPrompt(
 	})
 }
 
+// verifyApproveE2Checkpoint locates the exact record the card fingerprinted and enforces the
+// base/final/remote-branch/artifact invariants before any workspace or artifact mutation. It never
+// falls back to another Seq.
+func (r *WorkerRunner) verifyApproveE2Checkpoint(ctx context.Context, req NodeExecutionRequest, directive *ArbitrationResumeDirective) (checkpoint.CheckpointRecord, error) {
+	records, err := r.deps.ControlPlane.ListCheckpoints(ctx)
+	if err != nil {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: list checkpoints for approve_e2: %w", err)
+	}
+	var rec checkpoint.CheckpointRecord
+	found := false
+	for _, candidate := range records {
+		if candidate.Seq == directive.CheckpointSeq {
+			rec = candidate
+			found = true
+			break
+		}
+	}
+	if !found {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d is missing", directive.CheckpointSeq)
+	}
+	if rec.Status != checkpoint.StatusComplete {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d is %s, not %s", rec.Seq, rec.Status, checkpoint.StatusComplete)
+	}
+
+	recBaseSHA := strings.TrimSpace(rec.BaseSHA)
+	currentBaseSHA := strings.TrimSpace(req.BaseSHA)
+	if currentBaseSHA == "" {
+		currentBaseSHA = recBaseSHA
+	}
+	// A node that started from a deterministic migration binds the checkpoint branch with R1 as its
+	// pinned base, so the approved pause checkpoint legitimately records R1 instead of the clean M1
+	// dispatch base.
+	if recBaseSHA != currentBaseSHA && !r.migrationStartMatchesApproveE2Base(ctx, req, recBaseSHA) {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d base_sha %q does not match current base %q",
+			rec.Seq, rec.BaseSHA, currentBaseSHA)
+	}
+	if rec.FinalSHA != directive.FinalSHA {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d final_sha %q does not match fingerprint %q",
+			rec.Seq, rec.FinalSHA, directive.FinalSHA)
+	}
+
+	if !directive.HasArtifacts {
+		if rec.ArtifactsSnapshot != nil {
+			return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d unexpectedly carries an artifacts snapshot", rec.Seq)
+		}
+	} else {
+		if rec.ArtifactsSnapshot == nil {
+			return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d is missing its artifacts snapshot", rec.Seq)
+		}
+		if rec.ArtifactsSnapshot.SHA256 != directive.ArtifactsSHA256 {
+			return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 checkpoint seq %d artifacts_sha256 %q does not match fingerprint %q",
+				rec.Seq, rec.ArtifactsSnapshot.SHA256, directive.ArtifactsSHA256)
+		}
+	}
+
+	_, contains, err := r.deps.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, rec.Branch, rec.FinalSHA, req.Auth)
+	if err != nil {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: verify approve_e2 remote branch %q: %w", rec.Branch, err)
+	}
+	if !contains {
+		return checkpoint.CheckpointRecord{}, fmt.Errorf("worker runner: approve_e2 remote branch %q does not contain final SHA %s", rec.Branch, rec.FinalSHA)
+	}
+	return rec, nil
+}
+
+// migrationStartMatchesApproveE2Base reports whether recBaseSHA is the epoch's atomically bound
+// migration start, which is the checkpoint branch's pinned base for a migrated execution.
+func (r *WorkerRunner) migrationStartMatchesApproveE2Base(ctx context.Context, req NodeExecutionRequest, recBaseSHA string) bool {
+	if strings.TrimSpace(recBaseSHA) == "" {
+		return false
+	}
+	binder, ok := r.deps.ControlPlane.(MigrationStartBinder)
+	if !ok {
+		return false
+	}
+	bound, has, err := binder.GetMigrationStart(ctx, req.Epoch)
+	if err != nil || !has {
+		return false
+	}
+	return bound == recBaseSHA
+}
+
 // publishApprovedE2 is the approve_e2 fast path: the human approved the frozen e2 tree verbatim, so
 // the restored workspace is checkpointed, its artifacts are published and the work_branch is pushed
 // without creating a nesting workspace, staging imports, starting a container or running a session.

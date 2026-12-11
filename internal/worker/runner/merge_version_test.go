@@ -56,7 +56,7 @@ func (m *mismatchIntegrator) DeleteRemoteBranch(context.Context, string, string,
 func (m *mismatchIntegrator) RebaseCandidate(context.Context, string, string, string, string, git.AuthConfig) (git.RebaseOutcome, error) {
 	return git.RebaseOutcome{}, nil
 }
-func (m *mismatchIntegrator) IntegrateCandidate(context.Context, string, string, string, git.MergeStrategy, string, git.AuthConfig) (git.RebaseOutcome, error) {
+func (m *mismatchIntegrator) IntegrateCandidate(context.Context, string, string, string, string, git.MergeStrategy, string, git.AuthConfig) (git.RebaseOutcome, error) {
 	return git.RebaseOutcome{}, errors.New("unverified integration must not run")
 }
 func (m *mismatchIntegrator) IntegrateCandidateAt(_ context.Context, _, _, _, expected string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {

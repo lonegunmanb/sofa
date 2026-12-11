@@ -32,6 +32,7 @@ import (
 	"github.com/lonegunmanb/sofa/internal/artifact"
 	"github.com/lonegunmanb/sofa/internal/blob"
 	"github.com/lonegunmanb/sofa/internal/blob/presigned"
+	"github.com/lonegunmanb/sofa/internal/checkpoint"
 	"github.com/lonegunmanb/sofa/internal/daprhost"
 	"github.com/lonegunmanb/sofa/internal/devicehealth"
 	"github.com/lonegunmanb/sofa/internal/git"
@@ -214,6 +215,9 @@ type StartNodeRequest struct {
 	ArbitrationDirective *runner.ArbitrationResumeDirective `json:"arbitration_directive,omitempty"`
 	// ArbitrationCompleted marks that the single duo_review arbitration already ran for this node.
 	ArbitrationCompleted bool `json:"arbitration_completed,omitempty"`
+	// PreviousBaselineCheckpoints carries the read-only baseline a rework replaced, so the worker can
+	// expose its workspace, diff and staged artifacts without resuming them.
+	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord `json:"previous_baseline_checkpoints,omitempty"`
 }
 
 // StartNodeResponse acknowledges asynchronous acceptance of a node task.
@@ -269,9 +273,9 @@ type RunMergeCandidateRequest struct {
 	Epoch         uint64 `json:"epoch"`
 	RepoURL       string `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource     string `json:"based_source,omitempty"`
-	BaseSHA         string `json:"base_sha,omitempty"`
-	CandidateBranch string `json:"candidate_branch"`
+	BasedSource        string `json:"based_source,omitempty"`
+	BaseSHA            string `json:"base_sha,omitempty"`
+	CandidateBranch    string `json:"candidate_branch"`
 	// CandidateCommitSHA is the exact published commit Merge must integrate.
 	CandidateCommitSHA string `json:"candidate_commit_sha,omitempty"`
 	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.

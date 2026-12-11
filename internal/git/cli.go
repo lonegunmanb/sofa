@@ -1475,14 +1475,19 @@ func (a *CLIAdapter) DeleteRemoteBranch(ctx context.Context, repoURL, remoteBran
 // It is the backwards-compatible entry point for the default "rebase" strategy; callers that need
 // merge or squash semantics use IntegrateCandidate.
 func (a *CLIAdapter) RebaseCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, workDir string, auth AuthConfig) (RebaseOutcome, error) {
-	return a.IntegrateCandidate(ctx, repoURL, targetBranch, candidateBranch, StrategyRebase, workDir, auth)
+	return a.IntegrateCandidate(ctx, repoURL, targetBranch, candidateBranch, "", StrategyRebase, workDir, auth)
 }
 
 // IntegrateCandidate fetches targetBranch and candidateBranch into workDir and integrates the
 // candidate with the requested strategy, either returning a clean integrated HEAD (RebasedSHA) or
 // rolling the worktree back and reporting the conflicting files.
-func (a *CLIAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error) {
-	return a.integrateCandidate(ctx, repoURL, targetBranch, candidateBranch, "", strategy, workDir, auth)
+//
+// When candidateCommitSHA is non-empty it is the control-plane-approved / publication-confirmed
+// commit of the candidate. The fetched ref is resolved once and MUST match it; every strategy then
+// integrates that fetched commit, so a concurrent candidate advance can never substitute a
+// different tree between the verification and the integration.
+func (a *CLIAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, candidateCommitSHA string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error) {
+	return a.integrateCandidate(ctx, repoURL, targetBranch, candidateBranch, candidateCommitSHA, strategy, workDir, auth)
 }
 
 // IntegrateCandidateAt verifies the fetched candidate SHA equals expectedCandidateSHA and then
@@ -1493,7 +1498,7 @@ func (a *CLIAdapter) IntegrateCandidateAt(ctx context.Context, repoURL, targetBr
 
 var _ ExpectedVersionIntegrator = (*CLIAdapter)(nil)
 
-func (a *CLIAdapter) integrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, expectedCandidateSHA string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error) {
+func (a *CLIAdapter) integrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, candidateCommitSHA string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error) {
 	cleanURL, err := validateRepoURLForCLI(repoURL)
 	if err != nil {
 		return RebaseOutcome{}, err
@@ -1534,9 +1539,8 @@ func (a *CLIAdapter) integrateCandidate(ctx context.Context, repoURL, targetBran
 	if err != nil {
 		return RebaseOutcome{}, err
 	}
-	expected := strings.TrimSpace(expectedCandidateSHA)
-	if expected != "" && !strings.EqualFold(expected, candidateSHA) {
-		return RebaseOutcome{}, &CandidateVersionMismatchError{Expected: expected, Actual: candidateSHA}
+	if err := verifyCandidateSHA(candidateSHA, candidateCommitSHA); err != nil {
+		return RebaseOutcome{}, err
 	}
 
 	switch normalized {
@@ -1545,8 +1549,24 @@ func (a *CLIAdapter) integrateCandidate(ctx context.Context, repoURL, targetBran
 	case StrategySquash:
 		return a.integrateSquash(ctx, workDir, targetSHA, candidateSHA, cleanTarget, cleanCandidate, env, secrets)
 	default:
-		return a.integrateRebase(ctx, workDir, targetSHA, env, secrets)
+		return a.integrateRebase(ctx, workDir, targetSHA, candidateSHA, env, secrets)
 	}
+}
+
+// verifyCandidateSHA rejects a fetched candidate that differs from the commit the control plane
+// approved. An empty approved SHA keeps the backwards-compatible unverified path.
+func verifyCandidateSHA(fetchedSHA, approvedSHA string) error {
+	approvedSHA = strings.TrimSpace(approvedSHA)
+	if approvedSHA == "" {
+		return nil
+	}
+	if !IsValidCommitSHA(approvedSHA) {
+		return fmt.Errorf("%w: candidate_commit_sha %q", ErrInvalidBaseSHA, approvedSHA)
+	}
+	if !strings.EqualFold(fetchedSHA, approvedSHA) {
+		return &CandidateVersionMismatchError{Expected: approvedSHA, Actual: fetchedSHA}
+	}
+	return nil
 }
 
 func (a *CLIAdapter) fetchIsolatedRef(ctx context.Context, workDir, repoURL, branch, destRef string, env, secrets []string) (string, error) {
@@ -1561,8 +1581,8 @@ func (a *CLIAdapter) fetchIsolatedRef(ctx context.Context, workDir, repoURL, bra
 	return strings.TrimSpace(out), nil
 }
 
-func (a *CLIAdapter) integrateRebase(ctx context.Context, workDir, targetSHA string, env, secrets []string) (RebaseOutcome, error) {
-	if _, _, _, err := a.runGit(ctx, workDir, env, secrets, "checkout", "-B", "candidate", "refs/remotes/sofa/candidate"); err != nil {
+func (a *CLIAdapter) integrateRebase(ctx context.Context, workDir, targetSHA, candidateSHA string, env, secrets []string) (RebaseOutcome, error) {
+	if _, _, _, err := a.runGit(ctx, workDir, env, secrets, "checkout", "-B", "candidate", candidateSHA); err != nil {
 		return RebaseOutcome{}, err
 	}
 

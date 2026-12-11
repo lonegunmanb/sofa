@@ -142,13 +142,16 @@ type nodeStateRecord struct {
 	CurrentEpoch uint64          `json:"current_epoch"`
 	MergeEpoch   uint64          `json:"merge_epoch,omitempty"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource string                       `json:"based_source,omitempty"`
-	BaseSHA     string                       `json:"base_sha,omitempty"`
-	RepoURL     string                       `json:"repo_url,omitempty"`
-	WorkBranch  string                       `json:"work_branch,omitempty"`
-	CommitSHA   string                       `json:"commit_sha,omitempty"`
-	Result      *string                      `json:"result,omitempty"`
-	Artifacts   []artifact.PublishedArtifact `json:"artifacts,omitempty"`
+	BasedSource string `json:"based_source,omitempty"`
+	BaseSHA     string `json:"base_sha,omitempty"`
+	RepoURL     string `json:"repo_url,omitempty"`
+	WorkBranch  string `json:"work_branch,omitempty"`
+	// CandidateBranch is the epoch-scoped ref a worker pushed. WorkBranch stays the shared
+	// `sofa/work/<run>/<node>` downstream consumers clone once promotion publishes it.
+	CandidateBranch string                       `json:"candidate_branch,omitempty"`
+	CommitSHA       string                       `json:"commit_sha,omitempty"`
+	Result          *string                      `json:"result,omitempty"`
+	Artifacts       []artifact.PublishedArtifact `json:"artifacts,omitempty"`
 	// ExternalMergedBranch/ExternalMergedSHA record a CONFIRMED external merge (a `github_pr`
 	// trap that reported the pull request merged upstream). They are tracked separately from a
 	// generic after-step (branch, sha) update because only a confirmed merge makes the published
@@ -266,6 +269,10 @@ type persistedRunState struct {
 	PublicationRequired bool                       `json:"publication_required,omitempty"`
 	EvaluatedPreserves  map[string]git.PreserveRef `json:"evaluated_preserves,omitempty"`
 	Outputs             map[string]EvaluatedOutput `json:"outputs,omitempty"`
+	// WorkPromotions tracks the shared `sofa/work/<run>/<node>` publication per (repo, ref). It is
+	// deliberately keyed independently of any node epoch: a rework must never erase an in-flight or
+	// unreconciled promotion of the previous epoch.
+	WorkPromotions map[string]workPromotionRecord `json:"work_promotions,omitempty"`
 	// TrapDecisions holds `trap "human"` cards raised by hosts without a NodeActor (merge hosts).
 	TrapDecisions []node.DecisionCard `json:"trap_decisions,omitempty"`
 	// TrapTimerReminders maps a registered step reminder name to the suspended timer step it
@@ -1343,6 +1350,11 @@ func applyRunSeeds(st *persistedRunState, req *StartRunReq) error {
 		rec.BaseSHA = spec.BaseSHA
 		rec.RepoURL = spec.RepoURL
 		rec.WorkBranch = spec.WorkBranch
+		if rec.Kind == "worker" && strings.TrimSpace(spec.WorkBranch) != "" && rec.CandidateBranch == "" {
+			// A reused node was seeded from an already-published pair on the shared work ref; it
+			// owns no epoch-scoped candidate, so merge sources must fetch the confirmed work ref.
+			rec.CandidateBranch = spec.WorkBranch
+		}
 		rec.CommitSHA = spec.CommitSHA
 		rec.Result = spec.Result
 		rec.Artifacts = slices.Clone(spec.Artifacts)
@@ -1422,6 +1434,8 @@ func validateSeededLedgerEntryRun(runID string, entry git.BranchEntry) error {
 		prefix = "sofa/ckpt/" + runSeg + "/"
 	case git.KindWorkBranch, git.KindMergeBranch:
 		prefix = "sofa/work/" + runSeg + "/"
+	case git.KindCandidateBranch:
+		prefix = "sofa/candidate/" + runSeg + "/"
 	default:
 		return fmt.Errorf("seeded ledger entry %q has unsupported kind %q", branch, entry.Kind)
 	}
@@ -1875,6 +1889,15 @@ type mergeReworkAdvanceAction struct {
 	reason         string
 }
 
+// mergeRecoverAction asks a target MergeActor to reconcile a cold snapshot. The
+// RunActor collects it under its own lock but executes it outside, so the
+// cross-actor RPC never extends the critical section.
+type mergeRecoverAction struct {
+	repoURL        string
+	targetBranch   string
+	mergeCanonAddr string
+}
+
 type cancelMergeAction struct {
 	repoURL      string
 	targetBranch string
@@ -2077,6 +2100,53 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			}
 		}
 		a.mu.Unlock()
+
+		// The shared work ref is the promotion barrier: publish (or reconcile) it before any
+		// after-chain trap/action or downstream consumer can observe the epoch's commit.
+		if aErr := a.publishWorkPromotions(ctx, planResult.promotions, planResult.promotionReconciles); aErr != nil {
+			a.mu.Lock()
+			failed := st
+			if cur, ok, lErr := a.loadStateLocked(ctx); lErr == nil && ok {
+				cur.Status = RunStatusFailed
+				cur.ErrorMessage = aErr.Error()
+				_ = a.saveStateLocked(ctx, cur)
+				failed = cur
+			}
+			a.mu.Unlock()
+			if a.opts.ReminderScheduler != nil && a.ID() != "" {
+				_ = a.opts.ReminderScheduler.UnregisterReconcileReminder(ctx, RunActorType, a.ID(), a.opts.ReconcileReminder)
+			}
+			a.syncOperatorAndEvents(ctx, failed)
+			return &ReconcileResp{
+				RunID:           failed.RunID,
+				Status:          failed.Status,
+				DispatchedNodes: totalDispatched,
+				EnqueuedMerges:  totalEnqueued,
+				ErrorMessage:    failed.ErrorMessage,
+			}, nil
+		}
+
+		// A cold Run reconciliation heals every non-terminal merge target before any new work
+		// competes for the same slot. These are cross-actor RPCs and therefore never run inside
+		// the Run lock; a temporary failure is retried by the next reconcile reminder.
+		if a.opts.MergeController != nil && len(planResult.mergeRecoveries) > 0 {
+			reason := "run-reconcile"
+			if req != nil && strings.TrimSpace(req.Reason) != "" {
+				reason = req.Reason
+			}
+			for _, recovery := range planResult.mergeRecoveries {
+				stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+				_, recErr := a.opts.MergeController.Recover(stepCtx, recovery.repoURL, recovery.targetBranch, &merge.RecoverReq{Reason: reason})
+				cancelStep()
+				if recErr != nil {
+					slog.Warn("run: merge cold recovery failed",
+						"run_id", st.RunID,
+						"merge_node", recovery.mergeCanonAddr,
+						"target_branch", recovery.targetBranch,
+						"error", recErr)
+				}
+			}
+		}
 
 		// Queued reservations whose step is gone go back before any new dispatch competes for
 		// capacity; the call is outside the lock because it is a registry RPC.
@@ -2543,6 +2613,7 @@ func (a *RunActor) startOrResumeNode(ctx context.Context, runID string, act disp
 type reconcilePlanResult struct {
 	dispatches       []dispatchNodeAction
 	enqueues         []enqueueMergeAction
+	mergeRecoveries  []mergeRecoverAction
 	reworkAdvances   []mergeReworkAdvanceAction
 	fallbackAdvances []fallbackAdvanceAction
 	afterDispatches  []afterStepDispatch
@@ -2562,6 +2633,11 @@ type reconcilePlanResult struct {
 	// gitTasks are the out-of-turn Git operations queued by this pass (async mode only). They are
 	// dispatched right after the actor lock is released; the durable intent lives in PendingGitOp.
 	gitTasks []gitTaskAction
+	// promotions are the synchronous shared-work-ref publications of this pass, executed after the
+	// actor lock is released and before any gated consumer may dispatch.
+	promotions []workPromotionAction
+	// promotionReconciles are the synchronous lost-callback `ls-remote` checks of this pass.
+	promotionReconciles []workPromotionReconcileAction
 	// afterSlotReleases are queued after-chain slot lease keys this pass proved stale. They are
 	// released right after the actor lock is released.
 	afterSlotReleases []string
@@ -2576,6 +2652,29 @@ type reconcilePlanResult struct {
 	// topology holds the graph expansions discovered while planning. They are published only
 	// after the actor mutex is released so no bus call ever runs inside the critical section.
 	topology []topologySnapshot
+}
+
+// addMergeRecovery records one target MergeActor cold-snapshot reconciliation,
+// deduplicated by repository and effective target branch.
+func (r *reconcilePlanResult) addMergeRecovery(repoURL, targetBranch, mergeCanonAddr string) {
+	if r == nil {
+		return
+	}
+	repoURL = strings.TrimSpace(repoURL)
+	targetBranch = strings.TrimSpace(targetBranch)
+	if repoURL == "" || targetBranch == "" {
+		return
+	}
+	for _, existing := range r.mergeRecoveries {
+		if existing.repoURL == repoURL && existing.targetBranch == targetBranch {
+			return
+		}
+	}
+	r.mergeRecoveries = append(r.mergeRecoveries, mergeRecoverAction{
+		repoURL:        repoURL,
+		targetBranch:   targetBranch,
+		mergeCanonAddr: mergeCanonAddr,
+	})
 }
 
 // addTopologyNode records one expanded instance under its reason so the reconciler can publish a
@@ -2641,6 +2740,9 @@ func (a *RunActor) planReconcileActionsLocked(
 	res.fallbackAdvances = collectFallbackAdvanceActions(st)
 	if len(res.fallbackAdvances) > 0 {
 		res.mutated = true
+	}
+	if err := a.planWorkPromotionsLocked(st, &res); err != nil {
+		return res, err
 	}
 
 	// Check for PAUSING -> PAUSED before scheduling any new work.
@@ -3147,6 +3249,11 @@ func (a *RunActor) reconcilePlanScopeLocked(
 				mat := *readyConfig
 				locked, baselineOK := serializedSliceBaseline(st, rec, idx)
 				if !baselineOK {
+					if serializedPredecessorAwaitingPromotion(st, rec, idx) {
+						// The predecessor has published its pair but the shared work ref is not yet
+						// confirmed: park the chain without failing it.
+						break
+					}
 					// Never fall back to the original upstream: an unpublished predecessor pair
 					// means the rolling chain cannot be continued correctly.
 					return fmt.Errorf(
@@ -3444,7 +3551,7 @@ func (a *RunActor) reconcileMergeNodeLocked(
 				BasedSource:         mergeBaseSource,
 				BaseSHA:             rec.BaseSHA,
 				BranchPreRegistered: rec.BaseSHA != "" && repoURL != "",
-				CandidateBranch:     cand.workBranch,
+				CandidateBranch:     cand.candidateBranch,
 				CandidateCommitSHA:  cand.commitSHA,
 				Strategy:            string(git.NormalizeMergeStrategy(mat.Strategy)),
 				Namespace:           st.Namespace,
@@ -3481,6 +3588,10 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		}
 	}
 
+	if mergeRecoveryNeeded(rec) {
+		res.addMergeRecovery(repoURL, effectiveTarget, rec.CanonicalAddress)
+	}
+
 	for source, track := range rec.MergeCandidates {
 		if track.State != protocol.MergeTrackReworkAdvancing || track.TargetSourceEpoch == 0 {
 			continue
@@ -3495,6 +3606,23 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		})
 	}
 	return nil
+}
+
+// mergeRecoveryNeeded reports whether a merge node still owns an in-flight
+// candidate track. A cold control-plane restart has no guarantee that any
+// reminder, enqueue or worker report will ever touch that track again, so the
+// RunActor proactively drives MergeActor.Recover once per reconcile pass.
+func mergeRecoveryNeeded(rec *nodeStateRecord) bool {
+	if rec == nil {
+		return false
+	}
+	for _, track := range rec.MergeCandidates {
+		switch track.State {
+		case protocol.MergeTrackEnqueuing, protocol.MergeTrackEnqueued, protocol.MergeTrackReworkAdvancing:
+			return true
+		}
+	}
+	return false
 }
 
 func mergeEventForTicketStatus(status merge.TicketStatus) protocol.MergeEvent {
@@ -4672,7 +4800,18 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 			rec.ErrorMessage = ""
 			if notice.Outcome != nil {
 				if notice.Outcome.WorkBranch != "" {
-					rec.WorkBranch = notice.Outcome.WorkBranch
+					shared := git.WorkBranchName(st.RunID, rec.CanonicalAddress)
+					if notice.Outcome.WorkBranch == shared || strings.HasPrefix(notice.Outcome.WorkBranch, "sofa/work/") {
+						// Legacy/non-worker outcomes already report the shared ref; it stays the
+						// downstream branch and no candidate namespace applies.
+						rec.WorkBranch = notice.Outcome.WorkBranch
+					} else {
+						// Workers publish an epoch-scoped candidate. Downstream HCL, `after` chains,
+						// `diverge` and merges keep using the shared work ref, which is only valid
+						// once the promotion barrier confirms the same commit on it.
+						rec.CandidateBranch = notice.Outcome.WorkBranch
+						rec.WorkBranch = shared
+					}
 				}
 				if notice.Outcome.CommitSHA != "" {
 					rec.CommitSHA = notice.Outcome.CommitSHA
@@ -4695,7 +4834,8 @@ func (a *RunActor) OnNodeEvent(ctx context.Context, notice *node.NodeEventNotifi
 				st.ErrorMessage = fmt.Sprintf("node %s after chain: %s", notice.NodeAddr, chainErr.Error())
 				break
 			} else if hasChain {
-				// The host keeps the slot (RUNNING) until every after step succeeds.
+				// The host keeps the slot (RUNNING) until every after step succeeds. Step execution
+				// itself stays gated on the work promotion barrier.
 				rec.Status = node.StatusRunning
 			}
 			if rec.ParentDynamicAddr != "" {
@@ -7609,10 +7749,30 @@ func exprBlockAddr(tr hcl.Traversal) (string, bool) {
 }
 
 type mergeCandidateSource struct {
-	canonAddr  string
-	epoch      uint64
-	workBranch string
-	commitSHA  string
+	canonAddr       string
+	epoch           uint64
+	workBranch      string
+	candidateBranch string
+	commitSHA       string
+}
+
+// candidateBranchForSource returns the ref MergeActor must fetch for one candidate. A worker owns
+// an epoch-scoped candidate; a merge source already publishes directly to its shared work ref.
+func candidateBranchForSource(st *persistedRunState, rec *nodeStateRecord) string {
+	if rec == nil {
+		return ""
+	}
+	if strings.TrimSpace(rec.CandidateBranch) != "" {
+		return rec.CandidateBranch
+	}
+	if rec.Kind == "worker" {
+		epoch := rec.CurrentEpoch
+		if epoch == 0 {
+			epoch = 1
+		}
+		return git.CandidateBranchName(st.RunID, rec.CanonicalAddress, epoch)
+	}
+	return rec.WorkBranch
 }
 
 func collectMergeCandidateSources(
@@ -7652,12 +7812,13 @@ func collectMergeCandidateSources(
 			continue
 		}
 		if rec.Kind == "worker" {
-			if rec.Status == node.StatusSucceeded && rec.WorkBranch != "" && publicationReleasedForMerge(st, rec) {
+			if rec.Status == node.StatusSucceeded && rec.WorkBranch != "" && publicationReleasedForMerge(st, rec) && workPromotionPublished(st, rec) {
 				out = append(out, mergeCandidateSource{
-					canonAddr:  rec.CanonicalAddress,
-					epoch:      rec.CurrentEpoch,
-					workBranch: rec.WorkBranch,
-					commitSHA:  publicationCandidateSHA(rec),
+					canonAddr:       rec.CanonicalAddress,
+					epoch:           rec.CurrentEpoch,
+					workBranch:      rec.WorkBranch,
+					candidateBranch: candidateBranchForSource(st, rec),
+					commitSHA:       publicationCandidateSHA(rec),
 				})
 			}
 			continue
@@ -7665,10 +7826,11 @@ func collectMergeCandidateSources(
 		if rec.Kind == "merge" {
 			if rec.Status == node.StatusSucceeded && rec.WorkBranch != "" {
 				out = append(out, mergeCandidateSource{
-					canonAddr:  rec.CanonicalAddress,
-					epoch:      mergeCandidateEpoch(rec),
-					workBranch: rec.WorkBranch,
-					commitSHA:  rec.CommitSHA,
+					canonAddr:       rec.CanonicalAddress,
+					epoch:           mergeCandidateEpoch(rec),
+					workBranch:      rec.WorkBranch,
+					candidateBranch: rec.WorkBranch,
+					commitSHA:       rec.CommitSHA,
 				})
 			}
 			continue
@@ -7676,27 +7838,34 @@ func collectMergeCandidateSources(
 		if rec.Kind == "dynamic_worker" && rec.DynamicExpanded {
 			for _, k := range rec.DynamicKeys {
 				inst := st.Nodes[dynamicInstanceCanon(canon, k)]
-				if inst != nil && inst.Status == node.StatusSucceeded && inst.WorkBranch != "" && publicationReleasedForMerge(st, inst) {
+				if inst != nil && inst.Status == node.StatusSucceeded && inst.WorkBranch != "" && publicationReleasedForMerge(st, inst) && workPromotionPublished(st, inst) {
 					out = append(out, mergeCandidateSource{
-						canonAddr:  inst.CanonicalAddress,
-						epoch:      inst.CurrentEpoch,
-						workBranch: inst.WorkBranch,
-						commitSHA:  publicationCandidateSHA(inst),
+						canonAddr:       inst.CanonicalAddress,
+						epoch:           inst.CurrentEpoch,
+						workBranch:      inst.WorkBranch,
+						candidateBranch: candidateBranchForSource(st, inst),
+						commitSHA:       publicationCandidateSHA(inst),
 					})
 				}
 			}
 		}
 		if rec.Kind == "serialized_worker" && rec.Status == node.StatusSucceeded &&
-			rec.WorkBranch != "" && rec.CommitSHA != "" && publicationReleasedForMerge(st, rec) {
+			rec.WorkBranch != "" && rec.CommitSHA != "" && publicationReleasedForMerge(st, rec) && workPromotionPublished(st, rec) {
+			candBranch := rec.CandidateBranch
+			if candBranch == "" && len(rec.DynamicKeys) > 0 {
+				last := st.Nodes[dynamicInstanceCanon(rec.CanonicalAddress, rec.DynamicKeys[len(rec.DynamicKeys)-1])]
+				candBranch = candidateBranchForSource(st, last)
+			}
 			// FR-16: only a complete published pair can feed a merge. An empty-chain pass-through
 			// has no commit at all, so it is never a merge source.
 			// A serialized_worker chain owns exactly ONE published branch: the last slice's.
 			// Its instances are never enumerated as separate merge sources.
 			out = append(out, mergeCandidateSource{
-				canonAddr:  rec.CanonicalAddress,
-				epoch:      mergeCandidateEpoch(rec),
-				workBranch: rec.WorkBranch,
-				commitSHA:  publicationCandidateSHA(rec),
+				canonAddr:       rec.CanonicalAddress,
+				epoch:           mergeCandidateEpoch(rec),
+				workBranch:      rec.WorkBranch,
+				candidateBranch: candBranch,
+				commitSHA:       publicationCandidateSHA(rec),
 			})
 		}
 	}
@@ -7753,7 +7922,7 @@ func isLocalDepSucceeded(st *persistedRunState, depNode plan.NodeSpec, modulePre
 		return true
 	default:
 		rec := st.Nodes[canonicalForNode(depNode, modulePrefix)]
-		return rec != nil && rec.Status == node.StatusSucceeded && publicationReleasedForDownstream(st, rec)
+		return rec != nil && rec.Status == node.StatusSucceeded && publicationReleasedForDownstream(st, rec) && workPromotionPublished(st, rec)
 	}
 }
 
@@ -7766,7 +7935,7 @@ func areModuleChildrenSucceeded(st *persistedRunState, childPlan *plan.Plan, mod
 		switch n.Kind {
 		case "worker", "dynamic_worker", "serialized_worker", "merge", "module":
 			rec := st.Nodes[canon]
-			if rec == nil || rec.Status != node.StatusSucceeded {
+			if rec == nil || rec.Status != node.StatusSucceeded || !workPromotionPublished(st, rec) {
 				return false
 			}
 			if !publicationReleasedForDownstream(st, rec) {
@@ -7787,7 +7956,7 @@ func allDAGNodesSucceeded(st *persistedRunState) bool {
 			if rec.Status != node.StatusSucceeded {
 				return false
 			}
-			if !publicationReleasedForDownstream(st, rec) {
+			if !publicationReleasedForDownstream(st, rec) || !workPromotionPublished(st, rec) {
 				return false
 			}
 		}
@@ -7890,11 +8059,27 @@ func serializedSliceBaseline(st *persistedRunState, parent *nodeStateRecord, idx
 	if prev == nil || prev.CommitSHA == "" || prev.WorkBranch == "" || prev.RepoURL == "" {
 		return workerDispatchBaseline{}, false
 	}
+	if !workPromotionPublished(st, prev) {
+		return workerDispatchBaseline{}, false
+	}
 	return workerDispatchBaseline{repoURL: prev.RepoURL, ref: prev.WorkBranch, sha: prev.CommitSHA}, true
 }
 
 // applySerializedFinalPair publishes the rolling chain result on the coordinator: the last
 // slice's pair, which equals the initial triple for an empty workers list.
+// serializedPredecessorAwaitingPromotion distinguishes "the shared work ref is not promoted yet"
+// from "the predecessor never published a pair". Only the former may park the chain.
+func serializedPredecessorAwaitingPromotion(st *persistedRunState, parent *nodeStateRecord, idx int) bool {
+	if st == nil || parent == nil || idx <= 0 || idx >= len(parent.DynamicKeys) {
+		return false
+	}
+	prev := st.Nodes[dynamicInstanceCanon(parent.CanonicalAddress, parent.DynamicKeys[idx-1])]
+	if prev == nil || prev.CommitSHA == "" || prev.WorkBranch == "" || prev.RepoURL == "" {
+		return false
+	}
+	return !workPromotionPublished(st, prev)
+}
+
 func applySerializedFinalPair(st *persistedRunState, rec *nodeStateRecord) {
 	if len(rec.DynamicKeys) == 0 {
 		rec.RepoURL = rec.InitialRepoURL
@@ -7910,6 +8095,7 @@ func applySerializedFinalPair(st *persistedRunState, rec *nodeStateRecord) {
 		rec.RepoURL = last.RepoURL
 	}
 	rec.WorkBranch = last.WorkBranch
+	rec.CandidateBranch = last.CandidateBranch
 	rec.CommitSHA = last.CommitSHA
 }
 

@@ -2044,6 +2044,7 @@ func NodeContainerLayout(spec NodeContainerSpec) (SessionMountLayout, error) {
 		ImportsDir:           spec.ImportsDir,
 		ArtifactsDir:         spec.ArtifactsDir,
 		ReadOnlyArtifacts:    false,
+		PreviousEpochDir:     spec.PreviousEpochDir,
 		NestingStorageVolume: spec.NestingStorageVolume,
 		RoleMounts:           BuildNodeContainerMounts(spec),
 		AllocatedDevices:     spec.AllocatedDevices,

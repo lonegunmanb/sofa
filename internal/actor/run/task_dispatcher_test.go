@@ -109,12 +109,16 @@ func (m *probeStateManager) seed(t *testing.T, stateName string, value any) {
 // paths the dispatcher actually calls.
 type probeGitAdapter struct {
 	git.Adapter
-	mu        sync.Mutex
-	resolved  []string
-	anchored  []string
-	auths     []git.AuthConfig
-	resolveFn func(repoURL, ref string) (string, error)
-	anchorErr error
+	mu         sync.Mutex
+	resolved   []string
+	anchored   []string
+	auths      []git.AuthConfig
+	resolveFn  func(repoURL, ref string) (string, error)
+	anchorErr  error
+	branchTips map[string]string
+	anchorGate chan struct{}
+	active     int
+	maxActive  int
 }
 
 func (p *probeGitAdapter) ResolveBranchSHA(_ context.Context, repoURL, ref string, auth git.AuthConfig) (string, error) {
@@ -132,8 +136,26 @@ func (p *probeGitAdapter) AnchorBranchAtCommit(_ context.Context, repoURL, baseS
 	p.mu.Lock()
 	p.anchored = append(p.anchored, baseSHA+"->"+targetBranch)
 	p.auths = append(p.auths, auth)
+	p.active++
+	if p.active > p.maxActive {
+		p.maxActive = p.active
+	}
+	gate := p.anchorGate
+	p.mu.Unlock()
+	if gate != nil {
+		<-gate
+	}
+	p.mu.Lock()
+	p.active--
 	p.mu.Unlock()
 	return p.anchorErr
+}
+
+func (p *probeGitAdapter) BranchContainsSHA(_ context.Context, repoURL, remoteBranch, targetSHA string, _ git.AuthConfig) (string, bool, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	tip := p.branchTips[remoteBranch]
+	return tip, tip != "" && tip == targetSHA, nil
 }
 
 type probeConfigManager struct {
@@ -639,4 +661,88 @@ func (f callbackFunc) InvokeOnAfterStepResult(_ context.Context, _ string, _ *Af
 
 func (f callbackFunc) InvokeOnTrapPollResult(_ context.Context, _ string, _ *TrapPollResultReq) (*TrapPollResultResp, error) {
 	return &TrapPollResultResp{Accepted: true}, nil
+}
+
+// TestDefaultTaskDispatcherSerializesGitOpsPerRef proves the dispatcher refuses to run two
+// publications of the same (repoURL, targetRef) concurrently while unrelated refs may proceed in
+// parallel. The per-ref lock is what turns a slow/duplicate promotion into an ordered state machine.
+func TestDefaultTaskDispatcherSerializesGitOpsPerRef(t *testing.T) {
+	t.Parallel()
+	const (
+		repo = "https://example.com/serial.git"
+		ref  = "sofa/work/run-serial/worker_a"
+		shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		shaB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+
+	t.Run("same ref is serialized", func(t *testing.T) {
+		gate := make(chan struct{})
+		adapter := &probeGitAdapter{anchorGate: gate}
+		d := NewDefaultTaskDispatcher(TaskDispatcherOptions{GitAdapter: adapter})
+		req := GitTaskRequest{RunID: "run-serial", NodeAddr: "worker.a", Kind: GitOpPublishWorkPromotion, RepoURL: repo, Ref: ref, BaseSHA: shaA}
+		d.DispatchGitOp(context.Background(), req)
+		require.Eventually(t, func() bool {
+			adapter.mu.Lock()
+			defer adapter.mu.Unlock()
+			return adapter.active == 1
+		}, time.Second, time.Millisecond)
+		d.DispatchGitOp(context.Background(), req)
+		time.Sleep(20 * time.Millisecond)
+		adapter.mu.Lock()
+		assert.Equal(t, 1, adapter.maxActive, "a second publication of the same ref must wait")
+		adapter.mu.Unlock()
+		close(gate)
+		d.Wait()
+		adapter.mu.Lock()
+		assert.Equal(t, 1, adapter.maxActive)
+		assert.Len(t, adapter.anchored, 2)
+		adapter.mu.Unlock()
+	})
+
+	t.Run("different refs run in parallel", func(t *testing.T) {
+		gate := make(chan struct{})
+		adapter := &probeGitAdapter{anchorGate: gate}
+		d := NewDefaultTaskDispatcher(TaskDispatcherOptions{GitAdapter: adapter})
+		reqA := GitTaskRequest{RunID: "run-serial", NodeAddr: "worker.a", Kind: GitOpPublishWorkPromotion, RepoURL: repo, Ref: ref, BaseSHA: shaA}
+		reqB := GitTaskRequest{RunID: "run-serial", NodeAddr: "worker.b", Kind: GitOpPublishWorkPromotion, RepoURL: repo, Ref: ref + "_b", BaseSHA: shaB}
+		d.DispatchGitOp(context.Background(), reqA)
+		d.DispatchGitOp(context.Background(), reqB)
+		require.Eventually(t, func() bool {
+			adapter.mu.Lock()
+			defer adapter.mu.Unlock()
+			return adapter.active == 2
+		}, time.Second, time.Millisecond, "independent refs must not share a lock")
+		close(gate)
+		d.Wait()
+	})
+}
+
+// TestDefaultTaskDispatcherReconcileWorkPromotionUsesLSRemote proves GitOpReconcileWorkPromotion
+// resolves the remote tip through the Git adapter and reports it as ResolvedSHA, which is the fact
+// the RunActor folds back into PromotedSHA before the next publication.
+func TestDefaultTaskDispatcherReconcileWorkPromotionUsesLSRemote(t *testing.T) {
+	t.Parallel()
+	const (
+		repo = "https://example.com/reconcile.git"
+		ref  = "sofa/work/run-reconcile/worker_a"
+		shaA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		tip  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	adapter := &probeGitAdapter{branchTips: map[string]string{ref: tip}}
+	var got *GitTaskResultReq
+	d := NewDefaultTaskDispatcher(TaskDispatcherOptions{
+		GitAdapter: adapter,
+		Callbacks: callbackFunc(func(_ context.Context, _ string, req *GitTaskResultReq) (*GitTaskResultResp, error) {
+			got = req
+			return &GitTaskResultResp{Accepted: true}, nil
+		}),
+	})
+	d.runGitOp(context.Background(), GitTaskRequest{
+		RunID: "run-reconcile", NodeAddr: "worker.a", Kind: GitOpReconcileWorkPromotion,
+		RepoURL: repo, Ref: ref, BaseSHA: shaA,
+	})
+	require.NotNil(t, got)
+	assert.Empty(t, got.ErrorMessage)
+	assert.Equal(t, tip, got.ResolvedSHA, "reconciliation must report the remote tip")
+	assert.Equal(t, GitOpReconcileWorkPromotion, got.Kind)
 }

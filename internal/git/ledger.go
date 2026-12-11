@@ -23,6 +23,10 @@ const (
 	KindWorkBranch       BranchKind = "work_branch"
 	KindCheckpointBranch BranchKind = "checkpoint_branch"
 	KindMergeBranch      BranchKind = "merge_branch"
+	// KindCandidateBranch is a per-epoch worker publication. Candidate refs live in an independent
+	// `sofa/candidate/` namespace so they can never share a path prefix (and therefore a Git
+	// directory/file lock) with the shared `sofa/work/<run>/<node>` ref.
+	KindCandidateBranch BranchKind = "candidate_branch"
 	// KindBaseBranch anchors an already published commit so a diverged Run keeps it reachable
 	// after the Run that produced it is deleted and its work/checkpoint refs are gone.
 	KindBaseBranch BranchKind = "base_branch"
@@ -30,7 +34,7 @@ const (
 
 // managedAnchorBranchPrefixes lists the branch namespaces a base anchor may write, also used by
 // the CLI batch anchor path. Source branches must never be reachable through an anchor.
-var managedAnchorBranchPrefixes = []string{"sofa/base/", "sofa/work/", "sofa/ckpt/"}
+var managedAnchorBranchPrefixes = []string{"sofa/base/", "sofa/work/", "sofa/ckpt/", "sofa/candidate/"}
 
 var (
 	// ErrUnregisteredBranch is returned when a remote branch operation targets an unregistered branch.
@@ -156,6 +160,19 @@ func IsValidCommitSHA(sha string) bool {
 // WorkBranchName returns the deterministic managed work branch name for a node.
 func WorkBranchName(runID, canonicalNodeAddr string) string {
 	return "sofa/work/" + sanitizeRefSegment(runID) + "/" + sanitizeNodeKey(canonicalNodeAddr)
+}
+
+// CandidateBranchName returns the deterministic per-epoch candidate branch a worker publishes.
+// It deliberately lives outside `sofa/work/` so `sofa/work/<run>/<node>` and its epoch children can
+// never collide: Git refuses to hold both a ref and a directory of refs at the same path (D/F lock).
+func CandidateBranchName(runID, canonicalNodeAddr string, epoch uint64) string {
+	return "sofa/candidate/" + sanitizeRefSegment(runID) + "/" + sanitizeNodeKey(canonicalNodeAddr) +
+		"/e" + strconv.FormatUint(epoch, 10)
+}
+
+// IsCandidateBranch reports whether branch is inside the managed candidate namespace.
+func IsCandidateBranch(branch string) bool {
+	return strings.HasPrefix(canonicalBranchForMatch(branch), "sofa/candidate/")
 }
 
 // CheckpointBranchName returns the deterministic epoch-scoped checkpoint branch name for a node.
@@ -603,7 +620,8 @@ func (l *Ledger) Restore(snap LedgerSnapshot) error {
 }
 
 func isValidBranchKind(kind BranchKind) bool {
-	return kind == KindWorkBranch || kind == KindCheckpointBranch || kind == KindMergeBranch || kind == KindBaseBranch
+	return kind == KindWorkBranch || kind == KindCheckpointBranch || kind == KindMergeBranch ||
+		kind == KindBaseBranch || kind == KindCandidateBranch
 }
 
 // isManagedAnchorBranch reports whether branch is inside a namespace sofa owns.

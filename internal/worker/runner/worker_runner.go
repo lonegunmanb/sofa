@@ -415,19 +415,32 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 	var diaryContext string
 	var recoveredQCPrompt string
 	var restoredCheckpointSeq uint64
-	recRes, recErr := ckptMgr.RecoverLatestAligned(ctx, req.Epoch, workspaceDir, artifactsDir)
+	var recRes checkpoint.RecoveryResult
+	var recErr error
 	directive := req.ArbitrationDirective
 	approveE2 := directive != nil && directive.Action == ArbitrationDirectiveApproveE2
 	if approveE2 {
-		// approve_e2 publishes the frozen e2 tree verbatim. Without a real aligned e2 checkpoint the
-		// ordinary ErrNoAlignedCheckpoint fallback would check out baseSHA and publish an empty tree
-		// as the approved work, so the directive is a hard failure instead.
+		// approve_e2 publishes the frozen e2 tree verbatim. It must be bound to the exact pause
+		// checkpoint persisted on the card; missing/malformed fingerprints and any restore failure
+		// are hard failures, and RecoverLatestAligned's older-checkpoint fallback is forbidden.
+		if fpErr := directive.ValidateApproveE2Fingerprint(); fpErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: fpErr.Error()}, fpErr
+		}
+		if _, verifyErr := r.verifyApproveE2Checkpoint(ctx, req, directive); verifyErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: verifyErr.Error()}, verifyErr
+		}
+		recRes, recErr = ckptMgr.RecoverCheckpointExact(ctx, req.Epoch, directive.CheckpointSeq, workspaceDir, artifactsDir)
+	} else {
+		recRes, recErr = ckptMgr.RecoverLatestAligned(ctx, req.Epoch, workspaceDir, artifactsDir)
+	}
+	if approveE2 {
 		if recErr != nil {
-			failErr := fmt.Errorf("worker runner: approve_e2 requires a restorable e2 checkpoint: %w", recErr)
+			failErr := fmt.Errorf("worker runner: approve_e2 requires the exact restorable e2 checkpoint: %w", recErr)
 			return NodeOutcome{Status: StatusFailed, FailureReason: failErr.Error()}, failErr
 		}
-		if recRes.Record.Seq == 0 {
-			failErr := errors.New("worker runner: approve_e2 requires a restorable e2 checkpoint: restored checkpoint sequence is zero")
+		if recRes.Record.Seq == 0 || recRes.Record.Seq != directive.CheckpointSeq {
+			failErr := fmt.Errorf("worker runner: approve_e2 requires the exact restorable e2 checkpoint: restored sequence %d does not match bound sequence %d",
+				recRes.Record.Seq, directive.CheckpointSeq)
 			return NodeOutcome{Status: StatusFailed, FailureReason: failErr.Error()}, failErr
 		}
 	}
@@ -553,6 +566,25 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 			workspaceDir, artifactsDir, artifactDecls, approvedResult,
 		)
 	}
+	// The previous baseline is read-only evidence for the resumed agent. Extract it before the
+	// shared node container starts so the read-only bind mount exists at / .sofa/prev_epoch.
+	req.PreviousEpochReference = r.preparePreviousEpochReference(ctx, req, execRoot)
+	// Track 3b: only a clean-baseline rework (no aligned current-baseline checkpoint) is eligible for
+	// deterministic migration. A recoverable checkpoint always wins over replaying the old diff.
+	var migrationContext string
+	if recErr != nil && errors.Is(recErr, checkpoint.ErrNoAlignedCheckpoint) && strings.TrimSpace(baseSHA) != "" {
+		migration, migrationErr := r.resolveMigrationStart(
+			ctx, req, workspaceDir, baseSHA,
+			git.CheckpointBranchName(req.RunID, req.NodeAddr, req.Epoch),
+			forbiddenPrefixes,
+		)
+		if migrationErr != nil {
+			return NodeOutcome{Status: StatusFailed, FailureReason: migrationErr.Error()}, migrationErr
+		}
+		if migration.Conflicted {
+			migrationContext = formatMigrationConflictPrompt(migration)
+		}
+	}
 	if nestingActive {
 		nesting, err = newNestingWorkspace(ctx, execRoot, workspaceDir, r.deps.GitAdapter)
 		if err != nil {
@@ -671,6 +703,7 @@ func (r *WorkerRunner) Run(ctx context.Context, req NodeExecutionRequest) (resul
 			QCToolIPCDir:         qcToolIPCDir,
 			PluginSocketDir:      pluginSocketDir,
 			PluginSocketDialDir:  pluginSocketDialDir,
+			PreviousEpochDir:     previousEpochHostDir(req.PreviousEpochReference),
 			WorkHarness:          workHarness,
 			QCHarness:            qcHarnessForNode,
 			NestingStorageVolume: workStoreVolume,
@@ -821,8 +854,9 @@ workQCLoop:
 			turnPrompt = appendPromptSection(resumeArbitrationWorkPrompt, diaryContext)
 		} else {
 			// The interleaved timeline is the single diary view: it replaces journalDiaryPrompt
-			// entirely, so HistorySummaryStyle text and the timeline can never both appear.
-			turnPrompt = appendPromptSection(appendPromptSection(initialPrompt, recoveredQCPrompt), diaryContext)
+			// entirely, so HistorySummaryStyle text and the timeline can never both appear. A
+			// migration-conflict notice is appended once, for the first clean-baseline turn.
+			turnPrompt = appendPromptSection(appendPromptSection(appendPromptSection(initialPrompt, recoveredQCPrompt), diaryContext), migrationContext)
 		}
 		effectiveSysPrompt = composeWorkSystemPrompt(effectiveSysPrompt, "", buildWorkRuntimeContractPrompt(workRuntimeContractInput{
 			SandboxRuntime:   workSandbox.Runtime,
@@ -1347,8 +1381,17 @@ workQCLoop:
 						if persistErr := r.persistQCLedger(ctx, req.Epoch, qcLedger); persistErr != nil {
 							return NodeOutcome{Status: StatusFailed, FailureReason: persistErr.Error()}, persistErr
 						}
-						if _, ckptErr := saveCheckpoint(ctx, pauseCheckpointDiary(lastDiary, nil, arbRes.Outcome.Reason)); ckptErr != nil {
+						pauseRec, ckptErr := saveCheckpoint(ctx, pauseCheckpointDiary(lastDiary, nil, arbRes.Outcome.Reason))
+						if ckptErr != nil {
 							return NodeOutcome{Status: StatusFailed, FailureReason: ckptErr.Error()}, ckptErr
+						}
+						if arbRes.Payload != nil {
+							arbRes.Payload.CheckpointSeq = pauseRec.Seq
+							arbRes.Payload.FinalSHA = pauseRec.FinalSHA
+							arbRes.Payload.HasArtifacts = pauseRec.ArtifactsSnapshot != nil
+							if pauseRec.ArtifactsSnapshot != nil {
+								arbRes.Payload.ArtifactsSHA256 = pauseRec.ArtifactsSnapshot.SHA256
+							}
 						}
 						return NodeOutcome{
 							Status:              StatusWaitingHuman,
@@ -1504,28 +1547,37 @@ func (r *WorkerRunner) publishWorkBranch(
 		}
 	}
 
-	workBranch := git.WorkBranchName(req.RunID, req.NodeAddr)
+	candidateBranch := git.CandidateBranchName(req.RunID, req.NodeAddr, req.Epoch)
 	// Squash before branch registration/push so only the single squashed commit is published.
 	squashMsg := formatSquashCommitMessage(req.RunID, req.NodeAddr, req.Epoch, baseSHA, finalCommitSHA)
 	publishSHA, _, err := r.deps.GitAdapter.SquashCommitsSinceBase(ctx, workspaceDir, baseSHA, finalCommitSHA, squashMsg)
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
-	if err := r.deps.ControlPlane.RegisterWorkBranch(ctx, req.Epoch, req.RepoURL, workBranch, baseSHA); err != nil {
+	if err := r.deps.ControlPlane.RegisterWorkBranch(ctx, req.Epoch, req.RepoURL, candidateBranch, baseSHA); err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
-	existingTip, _, err := r.deps.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, workBranch, publishSHA, req.Auth)
+	// A worker only ever writes its own epoch-scoped candidate ref. The ref is create-only: an
+	// absent tip is pushed with no lease, an identical tip is an idempotent no-op, and a different
+	// tip is a hard conflict - a candidate ref is never moved by a worker.
+	existingTip, _, err := r.deps.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, candidateBranch, publishSHA, req.Auth)
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
-	if existingTip != publishSHA {
-		if err := r.deps.GitAdapter.PushCommit(ctx, workspaceDir, req.RepoURL, workBranch, publishSHA, existingTip, req.Auth); err != nil {
+	switch existingTip {
+	case "":
+		if err := r.deps.GitAdapter.PushCommit(ctx, workspaceDir, req.RepoURL, candidateBranch, publishSHA, "", req.Auth); err != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 		}
+	case publishSHA:
+		// Idempotent replay: the candidate already serves exactly the squashed commit.
+	default:
+		err := fmt.Errorf("candidate branch %q already exists at %s; refusing to move it to %s", candidateBranch, existingTip, publishSHA)
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
 	return NodeOutcome{
 		Status:     StatusSucceeded,
-		WorkBranch: workBranch,
+		WorkBranch: candidateBranch,
 		CommitSHA:  publishSHA,
 		ResultJSON: append([]byte(nil), resultJSON...),
 		Artifacts:  slices.Clone(publishedArts),
@@ -2046,6 +2098,7 @@ func (r *WorkerRunner) runWorkAttempt(ctx context.Context, p workAttemptParams) 
 		GitExecutableMode:     gitExecutableModeSetterFor(r.deps.GitAdapter),
 		GitignoreHost:         gitignoreEditorFor(r.deps.GitAdapter),
 		GitignoreWorkspaceDir: hostGitWorkspaceDir,
+		PreviousEpoch:         p.Req.PreviousEpochReference,
 		CheckpointEveryRounds: p.Req.Worker.CheckpointRounds,
 		CheckpointToolCalls:   checkpointToolCallsOrDefault(p.Req.Worker.CheckpointToolCalls),
 		CheckpointInterval:    checkpointIntervalOrDefault(p.Req.Worker.CheckpointInterval),

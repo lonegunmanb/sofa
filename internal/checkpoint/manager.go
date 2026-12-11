@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -183,13 +185,8 @@ func (m *Manager) SaveCheckpoint(
 	}
 
 	if artifactsSnap != nil {
-		st, err := m.blobStore.Stat(ctx, artifactsSnap.Key)
-		if err != nil {
+		if err := m.verifyArtifactBlob(ctx, artifactsSnap.Key, artifactsSnap.SHA256); err != nil {
 			return CheckpointRecord{}, fmt.Errorf("checkpoint verify artifact blob %q: %w", artifactsSnap.Key, err)
-		}
-		if st.SHA256 != artifactsSnap.SHA256 {
-			return CheckpointRecord{}, fmt.Errorf("%w: checkpoint artifact snapshot %q expected %s, got %s",
-				blob.ErrDigestMismatch, artifactsSnap.Key, artifactsSnap.SHA256, st.SHA256)
 		}
 	}
 
@@ -256,23 +253,21 @@ func (m *Manager) RecoverLatestAligned(
 		}
 
 		if rec.ArtifactsSnapshot != nil {
-			st, statErr := m.blobStore.Stat(ctx, rec.ArtifactsSnapshot.Key)
-			if errors.Is(statErr, blob.ErrNotFound) {
+			readErr := m.verifyArtifactBlob(ctx, rec.ArtifactsSnapshot.Key, rec.ArtifactsSnapshot.SHA256)
+			if errors.Is(readErr, blob.ErrNotFound) || errors.Is(readErr, blob.ErrDigestMismatch) {
+				// A missing or corrupted snapshot is a fallback signal, never a license to restore
+				// the wrong tree. Unauthorized keys and transport failures stay hard errors.
 				continue
 			}
-			if statErr != nil {
-				return RecoveryResult{}, fmt.Errorf("recovery stat artifact blob %q: %w", rec.ArtifactsSnapshot.Key, statErr)
-			}
-			if st.SHA256 != rec.ArtifactsSnapshot.SHA256 {
-				continue
+			if readErr != nil {
+				return RecoveryResult{}, fmt.Errorf("recovery read artifact blob %q: %w", rec.ArtifactsSnapshot.Key, readErr)
 			}
 		}
 
 		newBranch := git.CheckpointBranchName(m.runID, m.nodeAddr, newEpoch)
-		if err := m.stateStore.RegisterCheckpointBranch(ctx, newEpoch, m.repoURL, newBranch, rec.FinalSHA); err != nil {
+		if err := m.fenceRecoveryBranch(ctx, newEpoch, rec, newBranch); err != nil {
 			return RecoveryResult{}, err
 		}
-		m.markEpochBranchRegistered(newEpoch, newBranch)
 
 		if err := m.gitAdapter.PrepareWorkspace(ctx, m.repoURL, rec.Branch, rec.FinalSHA, destWorkspaceDir, m.auth); err != nil {
 			return RecoveryResult{}, fmt.Errorf("recovery prepare workspace: %w", err)
@@ -308,6 +303,108 @@ func (m *Manager) RecoverLatestAligned(
 	return RecoveryResult{}, ErrNoAlignedCheckpoint
 }
 
+// RecoverCheckpointExact restores one specific complete checkpoint record and never falls back to
+// an older or newer Seq. approve_e2 uses it so a lost artifact blob fails the run instead of
+// silently publishing the previous checkpoint's tree.
+func (m *Manager) RecoverCheckpointExact(
+	ctx context.Context,
+	newEpoch, seq uint64,
+	destWorkspaceDir string,
+	destArtifactsDir string,
+) (RecoveryResult, error) {
+	if err := checkContext(ctx); err != nil {
+		return RecoveryResult{}, err
+	}
+	if newEpoch == 0 {
+		return RecoveryResult{}, errors.New("checkpoint: new_epoch must be greater than 0")
+	}
+	if seq == 0 {
+		return RecoveryResult{}, errors.New("checkpoint: seq must be greater than 0")
+	}
+	if strings.TrimSpace(destWorkspaceDir) == "" {
+		return RecoveryResult{}, errors.New("checkpoint: dest_workspace_dir is required")
+	}
+
+	records, err := m.stateStore.ListCheckpoints(ctx)
+	if err != nil {
+		return RecoveryResult{}, err
+	}
+	var rec *CheckpointRecord
+	for i := range records {
+		if records[i].Seq == seq {
+			rec = &records[i]
+			break
+		}
+	}
+	if rec == nil {
+		return RecoveryResult{}, fmt.Errorf("checkpoint: exact record seq %d not found", seq)
+	}
+	if rec.Status != StatusComplete || !git.IsValidCommitSHA(rec.FinalSHA) {
+		return RecoveryResult{}, fmt.Errorf("checkpoint: exact record seq %d is not complete (status %s, final_sha %q)", seq, rec.Status, rec.FinalSHA)
+	}
+
+	_, contains, err := m.gitAdapter.BranchContainsSHA(ctx, m.repoURL, rec.Branch, rec.FinalSHA, m.auth)
+	if err != nil {
+		return RecoveryResult{}, fmt.Errorf("recovery verify exact record branch %q: %w", rec.Branch, err)
+	}
+	if !contains {
+		return RecoveryResult{}, fmt.Errorf("checkpoint: exact record seq %d remote branch %q does not contain %s", seq, rec.Branch, rec.FinalSHA)
+	}
+
+	newBranch := git.CheckpointBranchName(m.runID, m.nodeAddr, newEpoch)
+	if err := m.fenceRecoveryBranch(ctx, newEpoch, *rec, newBranch); err != nil {
+		return RecoveryResult{}, err
+	}
+
+	if err := m.gitAdapter.PrepareWorkspace(ctx, m.repoURL, rec.Branch, rec.FinalSHA, destWorkspaceDir, m.auth); err != nil {
+		return RecoveryResult{}, fmt.Errorf("recovery prepare exact workspace: %w", err)
+	}
+
+	if rec.ArtifactsSnapshot != nil {
+		if strings.TrimSpace(destArtifactsDir) == "" {
+			return RecoveryResult{}, errors.New("checkpoint: dest_artifacts_dir is required to restore snapshot")
+		}
+		if err := resetStagingDir(destArtifactsDir); err != nil {
+			return RecoveryResult{}, err
+		}
+		if err := m.artifactSvc.RestoreStagingDir(ctx, *rec.ArtifactsSnapshot, destArtifactsDir); err != nil {
+			return RecoveryResult{}, fmt.Errorf("recovery restore exact artifacts: %w", err)
+		}
+	} else if strings.TrimSpace(destArtifactsDir) != "" {
+		// HasArtifacts=false must not leak a stale staging tree into the approved publication.
+		if err := resetStagingDir(destArtifactsDir); err != nil {
+			return RecoveryResult{}, err
+		}
+	}
+
+	ordered := cloneRecordSlice(records)
+	sort.Slice(ordered, func(i, j int) bool { return ordered[i].Seq < ordered[j].Seq })
+	var chronological []CheckpointRecord
+	for _, cand := range ordered {
+		if cand.Seq <= rec.Seq && cand.Status == StatusComplete {
+			chronological = append(chronological, cand.Clone())
+		}
+	}
+
+	return RecoveryResult{
+		Record:               rec.Clone(),
+		NewCheckpointBranch:  newBranch,
+		ChronologicalDiaries: chronological,
+		DiaryPromptContext:   FormatDiaryPromptContext(chronological),
+	}, nil
+}
+
+// resetStagingDir clears and recreates a local artifact staging directory.
+func resetStagingDir(dir string) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("checkpoint: clear staging directory %q: %w", dir, err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("checkpoint: create staging directory %q: %w", dir, err)
+	}
+	return nil
+}
+
 // FormatDiaryPromptContext renders chronological checkpoint records (Seq, Epoch, FinalSHA, and
 // structured diary sections) into prompt context for resumed/recovered agent sessions.
 func FormatDiaryPromptContext(records []CheckpointRecord) string {
@@ -331,6 +428,67 @@ func FormatDiaryPromptContext(records []CheckpointRecord) string {
 		writeDiarySection(&b, "Next Steps", rec.Diary.NextSteps)
 	}
 	return strings.TrimSpace(b.String())
+}
+
+// verifyArtifactBlob streams the object through Get and drains it so the presigned store performs
+// its end-to-end SHA-256 verification. It deliberately avoids Stat/HEAD: a zero-credential store
+// built from presigned_get_urls has no HeadURLMinter, but the GET capability is all recovery needs.
+func (m *Manager) verifyArtifactBlob(ctx context.Context, key, expectedSHA256 string) error {
+	if strings.TrimSpace(key) == "" {
+		return fmt.Errorf("%w: artifact blob key is empty", blob.ErrInvalidKey)
+	}
+	if !blob.IsValidSHA256Hex(expectedSHA256) {
+		return fmt.Errorf("%w: invalid snapshot sha256 %q", blob.ErrDigestMismatch, expectedSHA256)
+	}
+	rc, _, err := m.blobStore.Get(ctx, key, expectedSHA256)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(io.Discard, rc)
+	closeErr := rc.Close()
+	return errors.Join(copyErr, closeErr)
+}
+
+// fenceRecoveryBranch enforces the Track 3b branch fences before a recovered workspace is
+// prepared.
+//
+// Same-epoch recovery (rec.Branch == newBranch) must not re-register the epoch branch: the atomic
+// migration-start binding already registered it with the pinned start as its base, and a second
+// registration at the checkpoint SHA would conflict. The remote branch tip must equal the recorded
+// checkpoint SHA, so a crashed process that pushed an unrecorded commit P2 fails before the agent
+// starts.
+//
+// Cross-epoch recovery may restore an ancestor C1 from the superseded branch, but the new target
+// branch is probed independently: it must be absent or already exactly at C1. Only then is it
+// registered and initialized at C1.
+func (m *Manager) fenceRecoveryBranch(ctx context.Context, newEpoch uint64, rec CheckpointRecord, newBranch string) error {
+	if rec.Branch == newBranch {
+		tip, _, err := m.gitAdapter.BranchContainsSHA(ctx, m.repoURL, newBranch, rec.FinalSHA, m.auth)
+		if err != nil {
+			return fmt.Errorf("recovery probe same-epoch branch %q: %w", newBranch, err)
+		}
+		if tip != rec.FinalSHA {
+			if tip == "" {
+				return fmt.Errorf("checkpoint: same-epoch recovery refused: remote branch %q is missing; recorded checkpoint tip is %s", newBranch, rec.FinalSHA)
+			}
+			return fmt.Errorf("checkpoint: same-epoch recovery refused: remote branch %q tip %s does not match recorded checkpoint tip %s", newBranch, tip, rec.FinalSHA)
+		}
+		m.markEpochBranchRegistered(newEpoch, newBranch)
+		return nil
+	}
+
+	tip, _, err := m.gitAdapter.BranchContainsSHA(ctx, m.repoURL, newBranch, rec.FinalSHA, m.auth)
+	if err != nil {
+		return fmt.Errorf("recovery probe cross-epoch branch %q: %w", newBranch, err)
+	}
+	if tip != "" && tip != rec.FinalSHA {
+		return fmt.Errorf("checkpoint: cross-epoch recovery refused: new branch %q already points at %s; expected absent or %s", newBranch, tip, rec.FinalSHA)
+	}
+	if err := m.stateStore.RegisterCheckpointBranch(ctx, newEpoch, m.repoURL, newBranch, rec.FinalSHA); err != nil {
+		return err
+	}
+	m.markEpochBranchRegistered(newEpoch, newBranch)
+	return nil
 }
 
 func (m *Manager) ensureEpochBranchRegistered(ctx context.Context, epoch uint64, ckptBranch, initialSHA string) error {

@@ -281,7 +281,26 @@ func (s State) dropTicket(ticketID string) State {
 }
 
 func (s State) appendNotice(candidate mergetypes.CandidateTicket, errMsg string, occurredAt int64) State {
-	notice := Notice{
+	return s.appendNoticeValue(noticeForCandidate(candidate, errMsg, occurredAt))
+}
+
+func (s State) appendNoticeValue(notice Notice) State {
+	for i := range s.Notices {
+		if s.Notices[i].RequestID == notice.RequestID {
+			s.Notices[i] = notice
+			return s
+		}
+	}
+	s.Notices = append(s.Notices, notice)
+	if len(s.Notices) > maxRetainedNotices {
+		s.Notices = s.Notices[len(s.Notices)-maxRetainedNotices:]
+	}
+	return s
+}
+
+// noticeForCandidate builds the notice a terminal ticket owes RunActor.
+func noticeForCandidate(candidate mergetypes.CandidateTicket, errMsg string, occurredAt int64) Notice {
+	return Notice{
 		RequestID:       candidate.RequestID,
 		RunID:           candidate.RunID,
 		MergeNodeAddr:   candidate.MergeNodeAddr,
@@ -294,17 +313,6 @@ func (s State) appendNotice(candidate mergetypes.CandidateTicket, errMsg string,
 		ErrorMessage:    errMsg,
 		OccurredAt:      occurredAt,
 	}
-	for i := range s.Notices {
-		if s.Notices[i].RequestID == notice.RequestID {
-			s.Notices[i] = notice
-			return s
-		}
-	}
-	s.Notices = append(s.Notices, notice)
-	if len(s.Notices) > maxRetainedNotices {
-		s.Notices = s.Notices[len(s.Notices)-maxRetainedNotices:]
-	}
-	return s
 }
 
 func resultOf(candidate mergetypes.CandidateTicket, errMsg string) runner.MergeCandidateResult {

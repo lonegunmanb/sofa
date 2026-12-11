@@ -31,9 +31,12 @@ type CheckpointRecord struct {
 	// TimelineSeq is a node-wide monotonic position shared by checkpoints and node board
 	// conversation entries, so a replayed timeline is strictly ordered. It is unrelated to Seq,
 	// which stays the 1-based per-node checkpoint ordinal.
-	TimelineSeq       uint64             `json:"timeline_seq,omitempty"`
-	Epoch             uint64             `json:"epoch"`
-	Branch            string             `json:"branch"`
+	TimelineSeq uint64 `json:"timeline_seq,omitempty"`
+	Epoch       uint64 `json:"epoch"`
+	Branch      string `json:"branch"`
+	// BaseSHA is the pinned base of the checkpoint branch this record belongs to. Unlike InitialSHA,
+	// which advances with every checkpoint, BaseSHA stays stable across the epoch branch.
+	BaseSHA           string             `json:"base_sha,omitempty"`
 	InitialSHA        string             `json:"initial_sha"`
 	FinalSHA          string             `json:"final_sha"`
 	ArtifactsSnapshot *blob.ObjectMeta   `json:"artifacts_snapshot,omitempty"`

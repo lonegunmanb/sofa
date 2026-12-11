@@ -67,7 +67,10 @@ type nodeContainerStartParams struct {
 	// PluginSocketDialDir is the short host pathname the go-plugin client dials. It resolves to
 	// PluginSocketDir but stays inside the Linux unix-socket pathname limit.
 	PluginSocketDialDir string
-	WorkHarness         harnessspec.HarnessConfig
+	// PreviousEpochDir is the host root bind-mounted read-only at /.sofa/prev_epoch. Empty keeps the
+	// container argv unchanged.
+	PreviousEpochDir string
+	WorkHarness      harnessspec.HarnessConfig
 	// QCHarness is only prepared when a read-only QC session actually runs; otherwise the Work
 	// harness tree is mounted for both roles.
 	QCHarness *harnessspec.HarnessConfig
@@ -178,6 +181,7 @@ func (r *WorkerRunner) startNodeContainerForEpoch(ctx context.Context, p nodeCon
 		WorkHarnessDir:       workHarnessDir,
 		QCHarnessDir:         qcHarnessDir,
 		PluginSocketDir:      pluginSocketDir,
+		PreviousEpochDir:     p.PreviousEpochDir,
 		PublishPluginPort:    publishPluginPort,
 		NestingStorageVolume: p.NestingStorageVolume,
 		AllocatedDevices:     p.Req.AllocatedDevices,

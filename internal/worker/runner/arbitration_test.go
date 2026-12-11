@@ -17,6 +17,7 @@ import (
 
 	arbitratorspec "github.com/lonegunmanb/sofa/internal/arbitrator/spec"
 	"github.com/lonegunmanb/sofa/internal/blob"
+	"github.com/lonegunmanb/sofa/internal/git"
 	harnessruntime "github.com/lonegunmanb/sofa/internal/harness/runtime"
 	sandboxruntime "github.com/lonegunmanb/sofa/internal/sandbox/runtime"
 	"github.com/lonegunmanb/sofa/internal/session"
@@ -439,6 +440,10 @@ func TestWorkerRunnerDuoReviewOverrideRequiresHumanPauses(t *testing.T) {
 	assert.Equal(t, 1, outcome.ArbitrationDecision.TriggerRound)
 	require.NotNil(t, outcome.ArbitrationDecision.Expert1)
 	require.NotNil(t, outcome.ArbitrationDecision.Expert2)
+	assert.NotZero(t, outcome.ArbitrationDecision.CheckpointSeq, "the pause checkpoint Seq must be fingerprinted")
+	assert.True(t, git.IsValidCommitSHA(outcome.ArbitrationDecision.FinalSHA), "the pause checkpoint final SHA must be fingerprinted")
+	assert.False(t, outcome.ArbitrationDecision.HasArtifacts)
+	assert.Empty(t, outcome.ArbitrationDecision.ArtifactsSHA256)
 }
 
 // Test 5: uphold/uphold with equal criteria enters e3 with a RepairHint-free arbitration prompt,
@@ -524,6 +529,8 @@ func TestWorkerRunnerDuoReviewSplitPauses(t *testing.T) {
 			require.NotNil(t, outcome.ArbitrationDecision)
 			assert.Equal(t, tc.splitCause, outcome.ArbitrationDecision.SplitReason)
 			assert.False(t, outcome.ArbitrationDecision.IsOverrideConfirm)
+			assert.NotZero(t, outcome.ArbitrationDecision.CheckpointSeq)
+			assert.True(t, git.IsValidCommitSHA(outcome.ArbitrationDecision.FinalSHA))
 		})
 	}
 }

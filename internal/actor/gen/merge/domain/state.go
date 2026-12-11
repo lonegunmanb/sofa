@@ -169,6 +169,48 @@ func (s State) Notice(ticketID string) (Notice, bool) {
 	return Notice{}, false
 }
 
+// NoticeFor returns the notice owed for ticketID, reconstructing it from the
+// terminal history when the retained ring no longer holds it. Cancelled tickets
+// never owe a notice.
+func (s State) NoticeFor(ticketID string) (Notice, bool) {
+	if notice, ok := s.Notice(ticketID); ok {
+		return notice, true
+	}
+	for i := len(s.History) - 1; i >= 0; i-- {
+		h := s.History[i]
+		if h.RequestID != ticketID {
+			continue
+		}
+		switch h.Status {
+		case mergetypes.TicketStatusCompleted, mergetypes.TicketStatusReworkRequired, mergetypes.TicketStatusFailed:
+			occurredAt := int64(0)
+			if !h.UpdatedAt.IsZero() {
+				occurredAt = h.UpdatedAt.UnixNano()
+			}
+			return noticeForCandidate(h, h.ErrorMessage, occurredAt), true
+		default:
+			return Notice{}, false
+		}
+	}
+	return Notice{}, false
+}
+
+// EnsureNotice records the reconstructed notice of a terminal ticket when the
+// retained ring no longer holds it. It is idempotent and reports whether the
+// domain changed.
+func (s State) EnsureNotice(ticketID string) (State, bool) {
+	if _, ok := s.Notice(ticketID); ok {
+		return s, false
+	}
+	notice, ok := s.NoticeFor(ticketID)
+	if !ok {
+		return s, false
+	}
+	next := s.Clone()
+	next.appendNoticeValue(notice)
+	return next, true
+}
+
 func (s State) queueOrder() []string {
 	out := make([]string, 0, len(s.Queue)+1)
 	if s.InFlight != "" {

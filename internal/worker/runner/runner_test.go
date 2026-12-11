@@ -407,7 +407,7 @@ func (f *fakeGitAdapter) DeleteRemoteBranch(_ context.Context, _, remoteBranch s
 	return nil
 }
 
-func (f *fakeGitAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch string, strategy git.MergeStrategy, workDir string, auth git.AuthConfig) (git.RebaseOutcome, error) {
+func (f *fakeGitAdapter) IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, candidateCommitSHA string, strategy git.MergeStrategy, workDir string, auth git.AuthConfig) (git.RebaseOutcome, error) {
 	f.mu.Lock()
 	f.integrateStrategies = append(f.integrateStrategies, git.NormalizeMergeStrategy(string(strategy)))
 	onIntegrate := f.onIntegrate
@@ -987,7 +987,7 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 	})
 	require.NoError(t, err)
 	require.Equal(t, runner.StatusSucceeded, outcome.Status)
-	require.Equal(t, git.WorkBranchName(runID, nodeAddr), outcome.WorkBranch)
+	require.Equal(t, git.CandidateBranchName(runID, nodeAddr, 1), outcome.WorkBranch)
 	require.Equal(t, shaCkpt1, outcome.CommitSHA)
 	require.Len(t, outcome.Artifacts, 1)
 	require.Equal(t, "report", outcome.Artifacts[0].Name)
@@ -1512,13 +1512,13 @@ func TestWorkerRunnerPublishesWithoutHumanApprovalGate(t *testing.T) {
 	require.NotEqual(t, runner.StatusWaitingHuman, out.Status)
 	require.Empty(t, out.FallbackReason)
 	require.Empty(t, out.FallbackName)
-	require.Equal(t, git.WorkBranchName(runID, nodeAddr), out.WorkBranch)
+	require.Equal(t, git.CandidateBranchName(runID, nodeAddr, 1), out.WorkBranch)
 	require.Equal(t, shaSquashed, out.CommitSHA)
 	require.Equal(t, 1, launchCount)
 
 	require.Len(t, fakeGit.pushedCommits, 1)
 	require.Equal(t, shaSquashed, fakeGit.pushedCommits[0].sha)
-	require.Equal(t, git.WorkBranchName(runID, nodeAddr), fakeGit.pushedCommits[0].branch)
+	require.Equal(t, git.CandidateBranchName(runID, nodeAddr, 1), fakeGit.pushedCommits[0].branch)
 
 	squashCalls := fakeGit.squashSnapshot()
 	require.Len(t, squashCalls, 1)
@@ -1625,7 +1625,7 @@ func TestWorkerRunner_PublishSquashesCheckpointsBeforePush(t *testing.T) {
 	require.Equal(t, "sofa: worker.impl\n\nRun-ID: run-squash\nNode: worker.impl\nEpoch: 1\nBase-SHA: "+shaBase+"\nSource-Head-SHA: "+shaCkpt3+"\n", calls[0].message)
 
 	require.Len(t, fakeGit.pushedCommits, 1)
-	require.Equal(t, git.WorkBranchName(runID, nodeAddr), fakeGit.pushedCommits[0].branch)
+	require.Equal(t, git.CandidateBranchName(runID, nodeAddr, 1), fakeGit.pushedCommits[0].branch)
 	require.Equal(t, shaSquashed, fakeGit.pushedCommits[0].sha)
 	require.NotEqual(t, shaCkpt3, fakeGit.pushedCommits[0].sha)
 }
@@ -1670,9 +1670,9 @@ func TestWorkerRunner_PublishFailsClosedWhenSquashErrors(t *testing.T) {
 	require.Contains(t, out.FailureReason, "commit-tree failed")
 	require.Len(t, fakeGit.squashSnapshot(), 1)
 	require.Empty(t, fakeGit.pushedCommits)
-	require.Empty(t, fakeGit.branchTips[git.WorkBranchName(runID, nodeAddr)])
+	require.Empty(t, fakeGit.branchTips[git.CandidateBranchName(runID, nodeAddr, 1)])
 	for _, entry := range ledger.Entries() {
-		require.NotEqual(t, git.WorkBranchName(runID, nodeAddr), entry.Branch, "work_branch must not be registered when the squash fails")
+		require.NotEqual(t, git.CandidateBranchName(runID, nodeAddr, 1), entry.Branch, "work_branch must not be registered when the squash fails")
 	}
 }
 
@@ -2231,7 +2231,12 @@ func TestWorkerRunnerQCProviderProfileAndCrossEpochDivergedPush(t *testing.T) {
 	require.Equal(t, runner.StatusSucceeded, out2.Status)
 	require.Equal(t, shaCkpt3, out2.CommitSHA)
 	require.Len(t, fakeGit.pushedCommits, 2)
-	require.Equal(t, shaCkpt1, fakeGit.pushedCommits[1].leaseSHA)
+	require.Equal(t, git.CandidateBranchName(runID, nodeAddr, 1), fakeGit.pushedCommits[0].branch)
+	require.Equal(t, git.CandidateBranchName(runID, nodeAddr, 2), fakeGit.pushedCommits[1].branch)
+	require.NotEqual(t, fakeGit.pushedCommits[0].branch, fakeGit.pushedCommits[1].branch,
+		"each epoch publishes its own independent candidate ref")
+	assert.Empty(t, fakeGit.pushedCommits[1].leaseSHA,
+		"a diverged epoch creates its own candidate ref with an empty lease")
 	require.Equal(t, shaCkpt3, fakeGit.pushedCommits[1].sha)
 }
 
@@ -4094,6 +4099,66 @@ func TestWorkerRunnerQCExhaustionRecoveryRestoresLedgerAndFreshQuota(t *testing.
 	assert.Empty(t, restored.OpenBlockerIssuesSnapshot(), "the resolved blocker must be closed in the persisted ledger")
 }
 
+// TestWorkerRunnerFailsClosedOnCorruptQCLedgerSnapshot proves the runner never starts an agent
+// turn from a QC ledger it cannot validate: a rework that preserves a corrupt snapshot must fail
+// the node instead of silently dropping prior blockers.
+func TestWorkerRunnerFailsClosedOnCorruptQCLedgerSnapshot(t *testing.T) {
+	ctx := context.Background()
+	const (
+		runID    = "run-corrupt-qc-runner"
+		nodeAddr = "worker.impl"
+		repoURL  = "https://github.com/acme/corrupt-qc.git"
+	)
+	cp, err := runner.NewLocalNodeControlPlane(runner.LocalNodeControlPlaneOptions{
+		InitialEpoch: 1,
+		Ledger:       git.NewLedger(git.SourceRef{URL: repoURL, Branch: "main"}),
+		OwnerNode:    nodeAddr,
+	})
+	require.NoError(t, err)
+	corrupt := []byte(`{"criteria":`)
+	require.NoError(t, cp.SaveQCLedgerSnapshot(ctx, 1, corrupt))
+
+	fakeGit := newFakeGitAdapter(shaBase)
+	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
+	require.NoError(t, err)
+	launcher := &scriptedSessionLauncher{}
+	r, err := runner.NewWorkerRunner(runner.WorkerRunnerDeps{
+		ControlPlane:    cp,
+		GitAdapter:      fakeGit,
+		BlobStore:       blobStore,
+		SandboxEngine:   &mockSandboxEngine{},
+		SessionLauncher: launcher,
+	})
+	require.NoError(t, err)
+
+	out, err := r.Run(ctx, runner.NodeExecutionRequest{
+		RunID:       runID,
+		NodeAddr:    nodeAddr,
+		Epoch:       1,
+		RepoURL:     repoURL,
+		BasedSource: "main",
+		Sandboxes:   testSandboxes(),
+		Harnesses:   testHarnesses(),
+		TempRoot:    filepath.Join(t.TempDir(), "tmp"),
+		Worker: workerspec.Config{
+			Sandbox:      baseSandboxRef("work"),
+			Harness:      baseHarnessRef("copilot"),
+			Model:        "gpt-5",
+			SystemPrompt: cty.StringVal("Implement the frozen blueprint."),
+			Prompt:       cty.StringVal("Implement the feature."),
+			QC: &workerspec.QCConfig{
+				Criteria:    cty.MapVal(map[string]cty.Value{"quality": cty.StringVal("must pass")}),
+				Harness:     baseHarnessRef("antigravity"),
+				MaxQCRounds: 1,
+			},
+		},
+	})
+	require.Error(t, err)
+	assert.Equal(t, runner.StatusFailed, out.Status)
+	assert.Contains(t, err.Error(), "unmarshal qc ledger snapshot")
+	assert.Empty(t, launcher.requests, "a corrupt QC ledger must fail before any session launches")
+}
+
 func TestExecuteMergeCandidateStrategyPassthrough(t *testing.T) {
 	ctx := context.Background()
 	repoURL := "https://github.com/acme/repo.git"
@@ -4366,4 +4431,54 @@ func drainedIDs(items []session.HumanInterjection) []string {
 		ids = append(ids, item.ID)
 	}
 	return ids
+}
+
+func TestWorkerRunner_PublishCandidateIsCreateOnlyAndIdempotent(t *testing.T) {
+	const runID, nodeAddr = "run-candidate", "worker.impl"
+	candidate := git.CandidateBranchName(runID, nodeAddr, 1)
+
+	t.Run("create only", func(t *testing.T) {
+		rig := newCheckpointingPublishRig(t, nodeAddr)
+		rig.fake.nextCommitSHAs = []string{shaCkpt1, shaCkpt2, shaCkpt3}
+		rig.fake.squashSHA = shaSquashed
+		rig.fake.squashed = true
+
+		out, err := rig.r.Run(context.Background(), newPublishRequest(runID, nodeAddr))
+		require.NoError(t, err, out.FailureReason)
+		require.Equal(t, candidate, out.WorkBranch)
+		require.Len(t, rig.fake.pushedCommits, 1)
+		require.Equal(t, candidate, rig.fake.pushedCommits[0].branch)
+		require.Empty(t, rig.fake.pushedCommits[0].leaseSHA, "an absent candidate must be created without a lease")
+		require.Empty(t, rig.fake.branchTips[git.WorkBranchName(runID, nodeAddr)],
+			"workers must never write the shared work ref")
+	})
+
+	t.Run("same sha is a no-op", func(t *testing.T) {
+		rig := newCheckpointingPublishRig(t, nodeAddr)
+		rig.fake.nextCommitSHAs = []string{shaCkpt1, shaCkpt2, shaCkpt3}
+		rig.fake.squashSHA = shaSquashed
+		rig.fake.squashed = true
+		rig.fake.branchTips[candidate] = shaSquashed
+		rig.fake.branchContains[candidate] = map[string]bool{shaSquashed: true}
+
+		out, err := rig.r.Run(context.Background(), newPublishRequest(runID, nodeAddr))
+		require.NoError(t, err, out.FailureReason)
+		require.Equal(t, shaSquashed, out.CommitSHA)
+		require.Empty(t, rig.fake.pushedCommits, "an identical candidate tip must not be re-pushed")
+	})
+
+	t.Run("different tip is rejected without moving the ref", func(t *testing.T) {
+		rig := newCheckpointingPublishRig(t, nodeAddr)
+		rig.fake.nextCommitSHAs = []string{shaCkpt1, shaCkpt2, shaCkpt3}
+		rig.fake.squashSHA = shaSquashed
+		rig.fake.squashed = true
+		rig.fake.branchTips[candidate] = shaBase
+
+		out, err := rig.r.Run(context.Background(), newPublishRequest(runID, nodeAddr))
+		require.Error(t, err)
+		require.Equal(t, runner.StatusFailed, out.Status)
+		require.Contains(t, out.FailureReason, "refusing to move")
+		require.Empty(t, rig.fake.pushedCommits)
+		require.Equal(t, shaBase, rig.fake.branchTips[candidate])
+	})
 }

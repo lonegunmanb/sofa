@@ -421,11 +421,18 @@ type fakeMergeController struct {
 	mu            sync.Mutex
 	enqueued      []merge.EnqueueCandidateReq
 	cancelCalls   []merge.CancelByRunReq
+	recoverCalls  []mergeRecoverCall
 	targetStates  map[string]*merge.GetMergeStateResp
 	enqueueHook   func(req merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error, bool)
 	enqueueCalls  int
 	getStateCalls int
 	getStateHook  func()
+}
+
+type mergeRecoverCall struct {
+	repoURL      string
+	targetBranch string
+	req          merge.RecoverReq
 }
 
 func newFakeMergeController() *fakeMergeController {
@@ -488,6 +495,13 @@ func (f *fakeMergeController) CancelByRun(_ context.Context, _, _ string, req *m
 	return &merge.CancelByRunResp{CancelledPending: 1}, nil
 }
 
+func (f *fakeMergeController) Recover(_ context.Context, repoURL, effectiveTargetBranch string, req *merge.RecoverReq) (*merge.RecoverResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.recoverCalls = append(f.recoverCalls, mergeRecoverCall{repoURL: repoURL, targetBranch: effectiveTargetBranch, req: *req})
+	return &merge.RecoverResp{Repaired: true}, nil
+}
+
 func (f *fakeMergeController) GetMergeState(_ context.Context, repoURL, effectiveTargetBranch string) (*merge.GetMergeStateResp, error) {
 	f.mu.Lock()
 	f.getStateCalls++
@@ -535,6 +549,12 @@ func (f *fakeMergeController) cancelSnapshots() []merge.CancelByRunReq {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.cancelCalls)
+}
+
+func (f *fakeMergeController) recoverSnapshots() []mergeRecoverCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.recoverCalls)
 }
 
 type fakeGitAdapter struct {
@@ -702,7 +722,7 @@ func (g *fakeGitAdapter) RebaseCandidate(_ context.Context, _, _, _, _ string, _
 	return git.RebaseOutcome{}, nil
 }
 
-func (g *fakeGitAdapter) IntegrateCandidate(_ context.Context, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
+func (g *fakeGitAdapter) IntegrateCandidate(_ context.Context, _, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
 	return git.RebaseOutcome{}, nil
 }
 
@@ -1522,7 +1542,8 @@ output "merged_branch" {
 	enq := h.mergeCtrl.enqueuedSnapshots()
 	require.Len(t, enq, 1, "k1 must stream into MergeActor immediately before k2/k3 finish")
 	assert.Equal(t, k1Addr, enq[0].SourceNodeAddr)
-	assert.Equal(t, k1Branch, enq[0].CandidateBranch)
+	assert.Equal(t, git.CandidateBranchName(h.runID, k1Addr, 1), enq[0].CandidateBranch)
+	assert.Equal(t, shaW1, enq[0].CandidateCommitSHA)
 	assert.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, k3Addr).status, "slot freed by k1 must dispatch k3")
 
 	// Complete k2 and k3 -> both stream into MergeActor.
@@ -1665,7 +1686,8 @@ output "integrated" {
 	for _, e := range enq {
 		byMerge[e.MergeNodeAddr] = e
 		assert.Equal(t, "worker.b", e.SourceNodeAddr)
-		assert.Equal(t, bBranch, e.CandidateBranch)
+		assert.Equal(t, git.CandidateBranchName(h.runID, "worker.b", 1), e.CandidateBranch)
+		assert.Equal(t, shaW2, e.CandidateCommitSHA)
 		assert.Equal(t, git.BaseBranchName(h.runID, e.MergeNodeAddr), e.BasedSource,
 			"the merge base must be the merge node's durable anti-GC anchor, never the candidate branch")
 		assert.Equal(t, shaW1, e.BaseSHA, "the merge base SHA must be pinned")

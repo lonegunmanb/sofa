@@ -85,6 +85,12 @@ type ArbitrationDecisionPayload struct {
 	Expert1           *session.ArbitratorOpinion `json:"expert1,omitempty"`
 	Expert2           *session.ArbitratorOpinion `json:"expert2,omitempty"`
 	ResultJSON        json.RawMessage            `json:"result_json,omitempty"`
+	// CheckpointSeq/FinalSHA/HasArtifacts/ArtifactsSHA256 bind an approve_e2 ruling to the exact
+	// arbitration pause checkpoint. They are immutable evidence, never re-derived on resume.
+	CheckpointSeq   uint64 `json:"checkpoint_seq,omitempty"`
+	FinalSHA        string `json:"final_sha,omitempty"`
+	HasArtifacts    bool   `json:"has_artifacts,omitempty"`
+	ArtifactsSHA256 string `json:"artifacts_sha256,omitempty"`
 }
 
 // ArbitrationDirectiveAction is the human ruling a duo_review arbitration card produced.
@@ -106,6 +112,34 @@ type ArbitrationResumeDirective struct {
 	HumanFeedback      string                     `json:"human_feedback,omitempty"`       // trimmed SubmitDecision.AnswerText
 	TriggerRound       int                        `json:"trigger_round"`
 	ResultJSON         json.RawMessage            `json:"result_json,omitempty"` // persisted e2 terminal tool output for approve_e2
+	// The exact arbitration pause checkpoint fingerprint. approve_e2 must restore only this record
+	// and must never fall back to an older checkpoint.
+	CheckpointSeq   uint64 `json:"checkpoint_seq,omitempty"`
+	FinalSHA        string `json:"final_sha,omitempty"`
+	HasArtifacts    bool   `json:"has_artifacts,omitempty"`
+	ArtifactsSHA256 string `json:"artifacts_sha256,omitempty"`
+}
+
+// ValidateApproveE2Fingerprint rejects a directive that cannot bind approve_e2 to an exact
+// checkpoint. A legacy card without the fingerprint, or a malformed one, must fail instead of
+// silently backfilling from the latest checkpoint.
+func (d *ArbitrationResumeDirective) ValidateApproveE2Fingerprint() error {
+	if d == nil || d.Action != ArbitrationDirectiveApproveE2 {
+		return nil
+	}
+	if d.CheckpointSeq == 0 {
+		return errors.New("worker runner: approve_e2 fingerprint is missing checkpoint_seq")
+	}
+	if !git.IsValidCommitSHA(d.FinalSHA) {
+		return fmt.Errorf("worker runner: approve_e2 fingerprint has invalid final_sha %q", d.FinalSHA)
+	}
+	if !d.HasArtifacts && d.ArtifactsSHA256 != "" {
+		return fmt.Errorf("worker runner: approve_e2 fingerprint has artifacts_sha256 %q but has_artifacts is false", d.ArtifactsSHA256)
+	}
+	if d.HasArtifacts && !blob.IsValidSHA256Hex(d.ArtifactsSHA256) {
+		return fmt.Errorf("worker runner: approve_e2 fingerprint has malformed artifacts_sha256 %q", d.ArtifactsSHA256)
+	}
+	return nil
 }
 
 // NodeControlPlane abstracts epoch-fenced control-plane state for a single worker execution.
@@ -126,6 +160,17 @@ type NodeControlPlane interface {
 	ListConversation(ctx context.Context, afterSeq uint64) ([]session.ConversationEntry, int, error)
 	// PostBoardMessage appends a human board message and reports whether it woke the node.
 	PostBoardMessage(ctx context.Context, text string) (BoardPostResult, error)
+}
+
+// MigrationStartBinder is the optional control-plane surface for the atomic baseline-migration
+// binding. It is deliberately not part of NodeControlPlane so older control-plane implementations
+// (and their fakes) keep working without a migration binding.
+type MigrationStartBinder interface {
+	// BindMigrationStart atomically binds the epoch's migration start SHA and registers the epoch
+	// checkpoint branch with that base. A repeated bind returns the first writer's SHA.
+	BindMigrationStart(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) (string, error)
+	// GetMigrationStart returns the migration start bound to epoch, if any.
+	GetMigrationStart(ctx context.Context, epoch uint64) (string, bool, error)
 }
 
 // SessionBootstrap is the single-shot Turn-1 payload: it can never be assembled from two
@@ -460,6 +505,12 @@ type NodeExecutionRequest struct {
 	ArbitrationDirective *ArbitrationResumeDirective
 	// ArbitrationCompleted marks that the single duo_review arbitration already ran for this node.
 	ArbitrationCompleted bool
+	// PreviousBaselineCheckpoints is the read-only baseline a rework replaced. It is never resumed
+	// automatically; the runner extracts the newest restorable candidate into a read-only reference.
+	PreviousBaselineCheckpoints []checkpoint.CheckpointRecord
+	// PreviousEpochReference is filled by Run after extraction so every Work session can mount the
+	// read-only previous-baseline protocol tools. It is nil when no candidate could be restored.
+	PreviousEpochReference *session.PreviousEpochReference
 
 	// PauseRequested is the pull-based cooperative-pause signal handed to the Work session. It is nil
 	// when the controller has no pause channel, and it is never serialized because functions cannot be.
@@ -500,8 +551,9 @@ type MergeCandidateRequest struct {
 	BasedSource     string
 	BaseSHA         string
 	CandidateBranch string
-	// CandidateCommitSHA is the publication-confirmed commit. When set, Merge verifies the
-	// fetched branch tip equals it and integrates that exact object.
+	// CandidateCommitSHA is the publication-confirmed / control-plane-approved commit of
+	// CandidateBranch. When set, Merge verifies the fetched branch tip equals it before any
+	// integration work happens and integrates that exact object.
 	CandidateCommitSHA string
 	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.
 	Strategy      string
@@ -561,6 +613,10 @@ type persistedControlPlaneState struct {
 	// CheckpointTimelineSeqs maps a checkpoint Seq to the TimelineSeq it occupies, so standalone
 	// recovery interleaves checkpoints with board messages exactly like the Dapr actor.
 	CheckpointTimelineSeqs map[uint64]uint64 `json:"checkpoint_timeline_seqs,omitempty"`
+	// MigrationStartSHA/Epoch record the atomic first-writer-wins baseline migration start so a
+	// restarted standalone control plane reads the same immutable R1 the original bind produced.
+	MigrationStartSHA   string `json:"migration_start_sha,omitempty"`
+	MigrationStartEpoch uint64 `json:"migration_start_epoch,omitempty"`
 }
 
 // LocalNodeControlPlane is a thread-safe in-memory and optional JSON-backed Stage 2 NodeControlPlane
@@ -580,6 +636,8 @@ type LocalNodeControlPlane struct {
 	pendingUnrepliedCount  int
 	interjectionDelivered  map[string][]string
 	checkpointTimelineSeqs map[uint64]uint64
+	migrationStartSHA      string
+	migrationStartEpoch    uint64
 }
 
 var _ NodeControlPlane = (*LocalNodeControlPlane)(nil)
@@ -638,6 +696,8 @@ func NewLocalNodeControlPlane(opts LocalNodeControlPlaneOptions) (*LocalNodeCont
 			if loaded.CheckpointTimelineSeqs != nil {
 				cp.checkpointTimelineSeqs = loaded.CheckpointTimelineSeqs
 			}
+			cp.migrationStartSHA = loaded.MigrationStartSHA
+			cp.migrationStartEpoch = loaded.MigrationStartEpoch
 			if loaded.RegisteredWorkBranches != nil {
 				cp.registeredWorkBranches = loaded.RegisteredWorkBranches
 			}
@@ -759,6 +819,8 @@ type controlPlaneStateSnapshot struct {
 	qcLedgerSnapshot       []byte
 	registeredWorkBranches map[string]registeredWorkBranchEntry
 	interjectionDelivered  map[string][]string
+	migrationStartSHA      string
+	migrationStartEpoch    uint64
 }
 
 // snapshotLocked deep-copies the mutable state so in-place appends cannot corrupt the snapshot.
@@ -780,6 +842,8 @@ func (c *LocalNodeControlPlane) snapshotLocked() controlPlaneStateSnapshot {
 		qcLedgerSnapshot:       append([]byte(nil), c.qcLedgerSnapshot...),
 		registeredWorkBranches: branches,
 		interjectionDelivered:  delivered,
+		migrationStartSHA:      c.migrationStartSHA,
+		migrationStartEpoch:    c.migrationStartEpoch,
 	}
 }
 
@@ -792,6 +856,8 @@ func (c *LocalNodeControlPlane) restoreLocked(snap controlPlaneStateSnapshot) {
 	c.qcLedgerSnapshot = snap.qcLedgerSnapshot
 	c.registeredWorkBranches = snap.registeredWorkBranches
 	c.interjectionDelivered = snap.interjectionDelivered
+	c.migrationStartSHA = snap.migrationStartSHA
+	c.migrationStartEpoch = snap.migrationStartEpoch
 }
 
 // commitLocked persists the staged state and rolls the entire mutation back when the write fails, so
@@ -896,7 +962,11 @@ func (c *LocalNodeControlPlane) RegisterWorkBranch(ctx context.Context, epoch ui
 		}
 	}
 	if c.ledger != nil {
-		if err := c.ledger.Register(repoURL, cleanBranch, baseSHA, git.KindWorkBranch, c.ownerNode, epoch); err != nil {
+		kind := git.KindWorkBranch
+		if git.IsCandidateBranch(cleanBranch) {
+			kind = git.KindCandidateBranch
+		}
+		if err := c.ledger.Register(repoURL, cleanBranch, baseSHA, kind, c.ownerNode, epoch); err != nil {
 			return err
 		}
 	}
@@ -915,6 +985,61 @@ func (c *LocalNodeControlPlane) RegisterWorkBranch(ctx context.Context, epoch ui
 	c.registeredWorkBranches = nextBranches
 	return c.commitLocked(snap, "registered work branch")
 }
+
+// BindMigrationStart atomically binds the epoch's deterministic migration start in the standalone
+// control plane and registers the epoch checkpoint branch with the same base. Repeated binds return
+// the first writer's SHA without rewriting state.
+func (c *LocalNodeControlPlane) BindMigrationStart(ctx context.Context, epoch uint64, repoURL, branch, baseSHA string) (string, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	if strings.TrimSpace(repoURL) == "" {
+		return "", errors.New("repository url is required")
+	}
+	cleanBranch, err := git.NormalizeBranchName(branch)
+	if err != nil {
+		return "", err
+	}
+	if !git.IsValidCommitSHA(baseSHA) {
+		return "", fmt.Errorf("%w: %q", git.ErrInvalidBaseSHA, baseSHA)
+	}
+	baseSHA = strings.ToLower(baseSHA)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if epoch != c.CurrentEpoch() {
+		return "", checkpoint.ErrStaleEpoch
+	}
+	if c.migrationStartSHA != "" && c.migrationStartEpoch == epoch {
+		return c.migrationStartSHA, nil
+	}
+	// The embedded store owns the durable branch ledger and epoch fence.
+	if err := c.LocalNodeStateStore.RegisterCheckpointBranch(ctx, epoch, repoURL, cleanBranch, baseSHA); err != nil {
+		return "", err
+	}
+	snap := c.snapshotLocked()
+	c.migrationStartSHA = baseSHA
+	c.migrationStartEpoch = epoch
+	if err := c.commitLocked(snap, "bound migration start"); err != nil {
+		return "", err
+	}
+	return baseSHA, nil
+}
+
+// GetMigrationStart returns the migration start bound to epoch, if any.
+func (c *LocalNodeControlPlane) GetMigrationStart(ctx context.Context, epoch uint64) (string, bool, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return "", false, ctx.Err()
+	}
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.migrationStartSHA != "" && c.migrationStartEpoch == epoch {
+		return c.migrationStartSHA, true, nil
+	}
+	return "", false, nil
+}
+
+var _ MigrationStartBinder = (*LocalNodeControlPlane)(nil)
 
 // BootstrapSessionContext returns checkpoints, conversation and the drained pending interjections
 // in one call so the local (non-Dapr) path has the exact same single-delivery guarantee as the
@@ -1224,6 +1349,8 @@ func (c *LocalNodeControlPlane) persistLocked() error {
 		PendingUnrepliedCount:  c.pendingUnrepliedCount,
 		InterjectionDelivered:  c.interjectionDelivered,
 		CheckpointTimelineSeqs: c.checkpointTimelineSeqs,
+		MigrationStartSHA:      c.migrationStartSHA,
+		MigrationStartEpoch:    c.migrationStartEpoch,
 	}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("encode control-plane state: %w", err)

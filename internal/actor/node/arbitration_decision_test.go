@@ -40,7 +40,11 @@ func arbitrationDecisionFixture(override bool) *runner.ArbitrationDecisionPayloa
 			RemediationPlan: "ship e2 unchanged",
 			Summary:         "QC is wrong",
 		},
-		ResultJSON: json.RawMessage(`{"status":"e2","summary":"work complete"}`),
+		ResultJSON:      json.RawMessage(`{"status":"e2","summary":"work complete"}`),
+		CheckpointSeq:   2,
+		FinalSHA:        strings.Repeat("6", 40),
+		HasArtifacts:    true,
+		ArtifactsSHA256: strings.Repeat("a", 64),
 	}
 	if override {
 		payload.RouteReason = string(session.ArbitrationActionConfirmOverrideHuman)
@@ -137,6 +141,11 @@ func TestNodeActor_ReportNodeOutcomeBuildsArbitrationCard(t *testing.T) {
 			assert.NotEmpty(t, card.Context)
 			assert.Contains(t, card.Context, "round 2")
 			assert.NotEmpty(t, card.PauseReason)
+			require.NotNil(t, card.Arbitration)
+			assert.Equal(t, uint64(2), card.Arbitration.CheckpointSeq)
+			assert.Equal(t, strings.Repeat("6", 40), card.Arbitration.FinalSHA)
+			assert.True(t, card.Arbitration.HasArtifacts)
+			assert.Equal(t, strings.Repeat("a", 64), card.Arbitration.ArtifactsSHA256)
 
 			require.NotNil(t, card.Arbitration)
 			payload := arbitrationDecisionFixture(tc.override)
@@ -357,7 +366,61 @@ func TestNodeActor_SubmitDecisionArbitrationApproveE2PersistsResultJSON(t *testi
 	require.NotNil(t, req.ArbitrationDirective)
 	assert.Equal(t, runner.ArbitrationDirectiveApproveE2, req.ArbitrationDirective.Action)
 	assert.JSONEq(t, string(arbitrationDecisionFixture(true).ResultJSON), string(req.ArbitrationDirective.ResultJSON))
+	assert.Equal(t, uint64(2), req.ArbitrationDirective.CheckpointSeq)
+	assert.Equal(t, strings.Repeat("6", 40), req.ArbitrationDirective.FinalSHA)
+	assert.True(t, req.ArbitrationDirective.HasArtifacts)
+	assert.Equal(t, strings.Repeat("a", 64), req.ArbitrationDirective.ArtifactsSHA256)
 	assert.True(t, req.ArbitrationCompleted)
+}
+
+// TestNodeActor_ApproveE2RejectsLegacyCardMissingFingerprint proves a card persisted before the
+// strict checkpoint binding existed cannot approve e2: SubmitDecision rejects it before any epoch
+// bump or dispatch.
+func TestNodeActor_ApproveE2RejectsLegacyCardMissingFingerprint(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	runID := "run-arb-legacy"
+	nodeAddr := "worker.arb"
+	rig := newTestRig(t, runID, nodeAddr)
+	start, err := rig.actor.StartOrResume(ctx, baseStartReq(runID, nodeAddr))
+	require.NoError(t, err)
+	state, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+
+	legacy := arbitrationDecisionFixture(true)
+	legacy.CheckpointSeq = 0
+	legacy.FinalSHA = ""
+	legacy.HasArtifacts = false
+	legacy.ArtifactsSHA256 = ""
+	outcome, err := rig.actor.ReportNodeOutcome(ctx, &daemon.NodeOutcomeReport{
+		RunID:     runID,
+		NodeAddr:  nodeAddr,
+		Epoch:     start.Epoch,
+		LeaseID:   state.LeaseID,
+		ProcessID: state.WorkerProcessID,
+		Outcome: runner.NodeOutcome{
+			Status:              runner.StatusWaitingHuman,
+			PauseReason:         "legacy arbitration pause",
+			ArbitrationDecision: legacy,
+		},
+	})
+	require.NoError(t, err)
+	require.NotNil(t, outcome.DecisionCard)
+
+	_, err = rig.actor.SubmitDecision(ctx, &node.SubmitDecisionReq{
+		CardID:         outcome.DecisionCard.CardID,
+		SelectedOption: "approve_e2",
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "fingerprint")
+
+	after, err := rig.actor.GetState(ctx, &node.GetNodeStateReq{})
+	require.NoError(t, err)
+	assert.Equal(t, node.StatusWaitingHuman, after.Status)
+	assert.Equal(t, start.Epoch, after.CurrentEpoch, "a rejected legacy directive must not bump the epoch")
+	require.Len(t, after.DecisionCards, 1)
+	assert.Equal(t, node.DecisionStatusPending, after.DecisionCards[0].Status)
 }
 
 // TestNodeActor_ArbitrationPendingBlocksBoardChat proves free-form board chat can never answer the

@@ -209,6 +209,10 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 	if err != nil {
 		return nil, fmt.Errorf("merge: invalid candidate_branch: %w", err)
 	}
+	candidateCommitSHA := strings.TrimSpace(req.CandidateCommitSHA)
+	if candidateCommitSHA != "" && !git.IsValidCommitSHA(candidateCommitSHA) {
+		return nil, fmt.Errorf("merge: invalid candidate_commit_sha %q", candidateCommitSHA)
+	}
 
 	targetBranch, err := EffectiveTargetBranch(runID, mergeAddr)
 	if err != nil {
@@ -255,23 +259,24 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *EnqueueCandidate
 
 	now := a.clock()
 	ticket := CandidateTicket{
-		RequestID:       uuid.NewString(),
-		RunID:           runID,
-		MergeNodeAddr:   mergeAddr,
-		MergeEpoch:      mergeEpoch,
-		SourceNodeAddr:  sourceAddr,
-		SourceEpoch:     req.SourceEpoch,
-		RepoURL:         repoURL,
-		BasedSource:     strings.TrimSpace(req.BasedSource),
-		BaseSHA:         strings.TrimSpace(req.BaseSHA),
-		TargetBranch:    targetBranch,
-		CandidateBranch: cleanCandidate,
-		Strategy:        string(git.NormalizeMergeStrategy(req.Strategy)),
-		Namespace:       strings.TrimSpace(req.Namespace),
-		RunOverrides:    maps.Clone(req.RunOverrides),
-		RequiredEnvKeys: slices.Clone(req.RequiredEnvKeys),
-		TokenRef:        tokenRef,
-		SSHKeyRef:       sshKeyRef,
+		RequestID:          uuid.NewString(),
+		RunID:              runID,
+		MergeNodeAddr:      mergeAddr,
+		MergeEpoch:         mergeEpoch,
+		SourceNodeAddr:     sourceAddr,
+		SourceEpoch:        req.SourceEpoch,
+		RepoURL:            repoURL,
+		BasedSource:        strings.TrimSpace(req.BasedSource),
+		BaseSHA:            strings.TrimSpace(req.BaseSHA),
+		TargetBranch:       targetBranch,
+		CandidateBranch:    cleanCandidate,
+		CandidateCommitSHA: candidateCommitSHA,
+		Strategy:           string(git.NormalizeMergeStrategy(req.Strategy)),
+		Namespace:          strings.TrimSpace(req.Namespace),
+		RunOverrides:       maps.Clone(req.RunOverrides),
+		RequiredEnvKeys:    slices.Clone(req.RequiredEnvKeys),
+		TokenRef:           tokenRef,
+		SSHKeyRef:          sshKeyRef,
 		Auth: git.AuthConfig{
 			TokenRef:  cloneStrPtr(tokenRef),
 			SSHKeyRef: cloneStrPtr(sshKeyRef),
@@ -1605,19 +1610,20 @@ func collectRequiredKeys(t CandidateTicket) []string {
 
 func buildRunMergeCandidateRequest(actorID string, t CandidateTicket, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string) daemon.RunMergeCandidateRequest {
 	return daemon.RunMergeCandidateRequest{
-		ProcessID:       claim.ProcessID,
-		MergeActorID:    actorID,
-		RequestID:       t.RequestID,
-		LeaseID:         claim.LeaseID,
-		LeaseKey:        claim.LeaseKey,
-		RunID:           t.RunID,
-		MergeNodeAddr:   t.MergeNodeAddr,
-		Epoch:           t.MergeEpoch,
-		RepoURL:         t.RepoURL,
-		BasedSource:     t.BasedSource,
-		BaseSHA:         t.BaseSHA,
-		CandidateBranch: t.CandidateBranch,
-		Strategy:        string(git.NormalizeMergeStrategy(t.Strategy)),
+		ProcessID:          claim.ProcessID,
+		MergeActorID:       actorID,
+		RequestID:          t.RequestID,
+		LeaseID:            claim.LeaseID,
+		LeaseKey:           claim.LeaseKey,
+		RunID:              t.RunID,
+		MergeNodeAddr:      t.MergeNodeAddr,
+		Epoch:              t.MergeEpoch,
+		RepoURL:            t.RepoURL,
+		BasedSource:        t.BasedSource,
+		BaseSHA:            t.BaseSHA,
+		CandidateBranch:    t.CandidateBranch,
+		CandidateCommitSHA: t.CandidateCommitSHA,
+		Strategy:           string(git.NormalizeMergeStrategy(t.Strategy)),
 		Auth: git.AuthConfig{
 			TokenRef:  cloneStrPtr(t.TokenRef),
 			SSHKeyRef: cloneStrPtr(t.SSHKeyRef),
@@ -1879,6 +1885,7 @@ type ClientStub struct {
 	CancelByRun           func(context.Context, *CancelByRunReq) (*CancelByRunResp, error)
 	OnWorkerDead          func(context.Context, *registry.WorkerDeadNotification) (*OnWorkerDeadResp, error)
 	GetState              func(context.Context, *GetMergeStateReq) (*GetMergeStateResp, error)
+	Recover               func(context.Context, *RecoverReq) (*RecoverResp, error)
 }
 
 // Type implements actor.Client.

@@ -147,11 +147,11 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 				return MergeCandidateResult{}, fmt.Errorf("merge candidate version mismatch: expected %s, actual %s", expectedCandidateSHA, head)
 			}
 			if integrationErr == nil {
-				rebaseOut, integrationErr = req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, strategy, tempWorkDir, req.Auth)
+				rebaseOut, integrationErr = req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, expectedCandidateSHA, strategy, tempWorkDir, req.Auth)
 			}
 		}
 	} else {
-		rebaseOut, integrationErr = req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, strategy, tempWorkDir, req.Auth)
+		rebaseOut, integrationErr = req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, req.CandidateCommitSHA, strategy, tempWorkDir, req.Auth)
 	}
 	if integrationErr != nil {
 		var mismatch *git.CandidateVersionMismatchError

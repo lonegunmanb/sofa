@@ -105,7 +105,7 @@ func (g *controllableGit) DeleteRemoteBranch(context.Context, string, string, gi
 func (g *controllableGit) RebaseCandidate(context.Context, string, string, string, string, git.AuthConfig) (git.RebaseOutcome, error) {
 	return git.RebaseOutcome{}, nil
 }
-func (g *controllableGit) IntegrateCandidate(context.Context, string, string, string, git.MergeStrategy, string, git.AuthConfig) (git.RebaseOutcome, error) {
+func (g *controllableGit) IntegrateCandidate(context.Context, string, string, string, string, git.MergeStrategy, string, git.AuthConfig) (git.RebaseOutcome, error) {
 	return git.RebaseOutcome{}, nil
 }
 

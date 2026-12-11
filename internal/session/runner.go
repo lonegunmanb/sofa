@@ -41,6 +41,8 @@ type WorkSessionConfig struct {
 	GitignoreHost GitignoreHost
 	// GitignoreWorkspaceDir is the host-side workspace whose .gitignore may be edited.
 	GitignoreWorkspaceDir string
+	// PreviousEpoch mounts the read-only previous-baseline inspection tools when non-nil.
+	PreviousEpoch         *PreviousEpochReference
 	CheckpointEveryRounds int
 	CheckpointToolCalls   int
 	CheckpointInterval    time.Duration
@@ -265,6 +267,7 @@ func RunWorkPhase(ctx context.Context, cfg WorkSessionConfig) (WorkResult, error
 		GitExecutableMode:       cfg.GitExecutableMode,
 		GitignoreHost:           cfg.GitignoreHost,
 		GitignoreWorkspaceDir:   cfg.GitignoreWorkspaceDir,
+		PreviousEpoch:           cfg.PreviousEpoch,
 	})
 
 	sessionCfg := assembleSessionConfig(cfg.BaseSession, gates, protoSpecs, protoHandlers, customSpecs, customHandlers)

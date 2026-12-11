@@ -129,6 +129,10 @@ func (a *RunActor) armTrapPollStepLocked(
 	step.PollReminderName = TrapPollReminderName(canon, index, rec.CurrentEpoch)
 	step.Status = node.StatusArmed
 	step.ErrorMessage = ""
+	// Anchor the poll cadence at the arm instant. The immediate t=0 poll is already in flight, so
+	// without this anchor a re-plan racing the arm would compute a zero cadence and register an
+	// immediate re-poll; a resume clears it to request exactly that immediate poll.
+	step.PollLastAt = now
 	step.PollInFlight = false
 	res.persist = true
 

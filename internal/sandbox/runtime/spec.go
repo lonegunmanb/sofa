@@ -55,6 +55,9 @@ const (
 	// It is mounted writable but never part of the workspace, so a tool can hand a structured
 	// result back without it ever entering a commit or a QC diff.
 	ContainerToolIPCDir = "/.sofa/tool-ipc"
+	// ContainerPreviousEpochDir is the read-only previous-baseline reference root mounted into a
+	// shared node container. It contains workspace/ and artifacts/ for the rework's prior attempt.
+	ContainerPreviousEpochDir = "/.sofa/prev_epoch"
 	// NodeWorkToolIPCDir, NodeQCToolIPCDir, NodeExpert1ToolIPCDir and NodeExpert2ToolIPCDir are the
 	// per-role channels of a shared node container. They are never role-shared.
 	NodeWorkToolIPCDir    = ContainerToolIPCDir + "/" + NodeWorkRole
@@ -117,6 +120,9 @@ type SessionMountLayout struct {
 	HarnessDir        string
 	SessionStoreDir   string
 	PluginSocketDir   string
+	// PreviousEpochDir is the host root of the read-only previous-baseline reference. It is mounted
+	// at ContainerPreviousEpochDir when non-empty.
+	PreviousEpochDir string
 	// ToolIPCDir is the host directory mounted at ContainerToolIPCDir: the workspace-external
 	// per-call result channel. It is deliberately excluded from ReadOnlyWorkspace handling.
 	ToolIPCDir           string
@@ -156,6 +162,7 @@ type NodeContainerSpec struct {
 	WorkHarnessDir      string
 	QCHarnessDir        string
 	PluginSocketDir     string
+	PreviousEpochDir    string
 	// WorkToolIPCDir and QCToolIPCDir are the per-role out-of-band tool result roots. They are
 	// never role-shared: a work call must not be able to read a qc result directory.
 	WorkToolIPCDir       string
@@ -632,6 +639,7 @@ func buildRunArgsWithNesting(layout SessionMountLayout, sidecarName string, iso 
 		{layout.SkillsDir, "/.sofa/skills", true},
 		{layout.ImportsDir, "/.sofa/imports", true},
 		{layout.ArtifactsDir, "/.sofa/artifacts", artifactsRO},
+		{layout.PreviousEpochDir, ContainerPreviousEpochDir, true},
 		{layout.ToolsDir, "/.sofa/tools", true},
 		{layout.ToolIPCDir, ContainerToolIPCDir, false},
 		{layout.HarnessDir, "/.sofa/harness", true},

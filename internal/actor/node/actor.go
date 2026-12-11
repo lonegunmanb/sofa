@@ -1,6 +1,7 @@
 package node
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -46,6 +47,9 @@ type registeredBranchEntry struct {
 	Epoch   uint64 `json:"epoch"`
 }
 
+// maxPreviousBaselineCheckpoints bounds the read-only previous-baseline history kept on a node.
+const maxPreviousBaselineCheckpoints = 5
+
 type persistedNodeState struct {
 	RunID        string     `json:"run_id,omitempty"`
 	NodeAddr     string     `json:"node_addr,omitempty"`
@@ -62,10 +66,20 @@ type persistedNodeState struct {
 	WorkerAppID     string `json:"worker_app_id,omitempty"`
 	// AllocatedDevices records the device IDs the registry scheduler granted for the active
 	// lease, so the dispatch payload and post-mortem state agree on what was assigned.
-	AllocatedDevices             []string                         `json:"allocated_devices,omitempty"`
-	Dispatch                     *DispatchSpec                    `json:"dispatch,omitempty"`
-	NextCheckpointSeq            uint64                           `json:"next_checkpoint_seq"`
-	Checkpoints                  []checkpoint.CheckpointRecord    `json:"checkpoints,omitempty"`
+	AllocatedDevices []string      `json:"allocated_devices,omitempty"`
+	Dispatch         *DispatchSpec `json:"dispatch,omitempty"`
+	// MigrationStartSHA is the deterministic baseline-migration start R1 bound for
+	// MigrationStartEpoch. The binding is first-writer-wins and only valid for that exact epoch, so a
+	// later epoch is unbound without an explicit reset. Empty means no migration start is bound.
+	MigrationStartSHA   string                        `json:"migration_start_sha,omitempty"`
+	MigrationStartEpoch uint64                        `json:"migration_start_epoch,omitempty"`
+	NextCheckpointSeq   uint64                        `json:"next_checkpoint_seq"`
+	Checkpoints         []checkpoint.CheckpointRecord `json:"checkpoints,omitempty"`
+	// PreviousBaselineCheckpoints preserves the completion checkpoints of the baseline a rework
+	// replaced. They are never resumed automatically; the worker may inspect them read-only through
+	// the previous-epoch reference. The slice is bounded so repeated reworks cannot grow node state
+	// without limit.
+	PreviousBaselineCheckpoints  []checkpoint.CheckpointRecord    `json:"previous_baseline_checkpoints,omitempty"`
 	RegisteredCheckpointBranches map[string]registeredBranchEntry `json:"registered_checkpoint_branches,omitempty"`
 	RegisteredWorkBranches       map[string]registeredBranchEntry `json:"registered_work_branches,omitempty"`
 	PendingInterjections         []session.HumanInterjection      `json:"pending_interjections,omitempty"`
@@ -115,8 +129,8 @@ func (s *persistedNodeState) ensureDefaults(actorID string) {
 	if s.Status == "" {
 		s.Status = StatusPending
 	}
-	if s.NextCheckpointSeq == 0 {
-		s.NextCheckpointSeq = uint64(len(s.Checkpoints) + 1)
+	if next := highestCheckpointSeq(s) + 1; s.NextCheckpointSeq < next {
+		s.NextCheckpointSeq = next
 	}
 	if s.RunID == "" || s.NodeAddr == "" {
 		if runID, nodeAddr, err := DecodeNodeActorID(actorID); err == nil {
@@ -145,9 +159,11 @@ func (s *persistedNodeState) ensureDefaults(actorID string) {
 // board conversation.
 func highestTimelineSeq(s *persistedNodeState) uint64 {
 	var highest uint64
-	for i := range s.Checkpoints {
-		if s.Checkpoints[i].TimelineSeq > highest {
-			highest = s.Checkpoints[i].TimelineSeq
+	for _, records := range [][]checkpoint.CheckpointRecord{s.Checkpoints, s.PreviousBaselineCheckpoints} {
+		for i := range records {
+			if records[i].TimelineSeq > highest {
+				highest = records[i].TimelineSeq
+			}
 		}
 	}
 	for i := range s.Conversation {
@@ -158,10 +174,60 @@ func highestTimelineSeq(s *persistedNodeState) uint64 {
 	return highest
 }
 
+// highestCheckpointSeq returns the largest checkpoint Seq persisted in either the current or the
+// previous-baseline slice, so a rework can never reuse an object-store key.
+func highestCheckpointSeq(s *persistedNodeState) uint64 {
+	var highest uint64
+	for _, records := range [][]checkpoint.CheckpointRecord{s.Checkpoints, s.PreviousBaselineCheckpoints} {
+		for i := range records {
+			if records[i].Seq > highest {
+				highest = records[i].Seq
+			}
+		}
+	}
+	return highest
+}
+
+// appendPreviousBaselineCheckpointsLocked appends moved records, deduplicates by Seq, keeps the
+// slice in ascending Seq order and trims the oldest entries beyond the bounded history.
+func appendPreviousBaselineCheckpointsLocked(state *persistedNodeState, moved []checkpoint.CheckpointRecord) {
+	if len(moved) == 0 {
+		return
+	}
+	merged := make([]checkpoint.CheckpointRecord, 0, len(state.PreviousBaselineCheckpoints)+len(moved))
+	merged = append(merged, state.PreviousBaselineCheckpoints...)
+	merged = append(merged, moved...)
+	seen := make(map[uint64]struct{}, len(merged))
+	deduped := merged[:0]
+	for i := range merged {
+		if _, ok := seen[merged[i].Seq]; ok {
+			continue
+		}
+		seen[merged[i].Seq] = struct{}{}
+		deduped = append(deduped, merged[i].Clone())
+	}
+	slices.SortFunc(deduped, func(a, b checkpoint.CheckpointRecord) int {
+		return int(a.Seq) - int(b.Seq)
+	})
+	if len(deduped) > maxPreviousBaselineCheckpoints {
+		deduped = deduped[len(deduped)-maxPreviousBaselineCheckpoints:]
+	}
+	state.PreviousBaselineCheckpoints = deduped
+}
+
+// clearMigrationBindingLocked drops the epoch-scoped migration start. Epoch scoping already makes
+// an old binding invisible, but clearing it on rework/reset keeps the persisted document honest and
+// guarantees a rerun can never resurrect a superseded R1.
+func clearMigrationBindingLocked(state *persistedNodeState) {
+	state.MigrationStartSHA = ""
+	state.MigrationStartEpoch = 0
+}
+
 func (s persistedNodeState) clone() persistedNodeState {
 	out := s
 	out.Dispatch = cloneDispatchSpec(s.Dispatch)
 	out.Checkpoints = cloneCheckpointRecords(s.Checkpoints)
+	out.PreviousBaselineCheckpoints = cloneCheckpointRecords(s.PreviousBaselineCheckpoints)
 	out.RegisteredCheckpointBranches = maps.Clone(s.RegisteredCheckpointBranches)
 	out.RegisteredWorkBranches = maps.Clone(s.RegisteredWorkBranches)
 	out.PendingInterjections = slices.Clone(s.PendingInterjections)
@@ -1017,6 +1083,72 @@ func (a *NodeActor) PauseNode(ctx context.Context, req *PauseNodeReq) (*PauseNod
 	return resp, nil
 }
 
+// applyReworkBaselineLocked reconciles the requested base pair with the persisted dispatch snapshot.
+// A ref-only move (same non-empty BaseSHA) preserves checkpoints and only rewinds the QC ledger's
+// one-shot arbitration flags; a real base change wipes checkpoints, the QC snapshot and the cached
+// base anchor. It returns whether anything changed and whether the baseline really moved, so the
+// idempotent ExpectedEpoch branch can persist explicit ClearCheckpoints without advancing state.
+func applyReworkBaselineLocked(state *persistedNodeState, req *AdvanceForReworkReq) (changed, baseChanged bool) {
+	if state.Dispatch == nil {
+		state.Dispatch = &DispatchSpec{
+			RunID:    state.RunID,
+			NodeAddr: state.NodeAddr,
+		}
+	}
+	dispatch := state.Dispatch
+	reqSHA := strings.TrimSpace(req.BaseSHA)
+	reqSource := strings.TrimSpace(req.BasedSource)
+	dispatchSHA := strings.TrimSpace(dispatch.BaseSHA)
+	dispatchSource := strings.TrimSpace(dispatch.BasedSource)
+
+	if dispatchSHA != "" && (reqSHA == "" || reqSHA == dispatchSHA) {
+		// The pinned commit did not move. A managed merge branch may still replace the upstream ref
+		// name, but the worker's prior code and staged artifacts stay valid.
+		if reqSource != "" && reqSource != dispatchSource {
+			dispatch.BasedSource = reqSource
+			changed = true
+		}
+	} else if reqSHA != "" || (dispatchSHA == "" && reqSource != "" && reqSource != dispatchSource) {
+		baseChanged = true
+		changed = true
+		if reqSHA != "" {
+			dispatch.BaseSHA = reqSHA
+		}
+		if reqSource != "" {
+			dispatch.BasedSource = reqSource
+		}
+		// The anchor serves the previous base; a new base or an unpinned ref change must not keep it.
+		dispatch.BaseAnchorRef = ""
+	}
+
+	if req.ClearCheckpoints {
+		if len(state.Checkpoints) > 0 || len(state.PreviousBaselineCheckpoints) > 0 || len(state.QCLedgerSnapshot) > 0 {
+			changed = true
+		}
+		state.Checkpoints = nil
+		state.PreviousBaselineCheckpoints = nil
+		state.QCLedgerSnapshot = nil
+	} else if baseChanged {
+		if len(state.Checkpoints) > 0 || len(state.QCLedgerSnapshot) > 0 {
+			changed = true
+		}
+		appendPreviousBaselineCheckpointsLocked(state, state.Checkpoints)
+		state.Checkpoints = nil
+		state.QCLedgerSnapshot = nil
+	} else if len(state.QCLedgerSnapshot) > 0 {
+		cleared, err := session.ClearQCLedgerArbitrationState(state.QCLedgerSnapshot)
+		if err == nil {
+			if !bytes.Equal(cleared, state.QCLedgerSnapshot) {
+				state.QCLedgerSnapshot = cleared
+				changed = true
+			}
+		}
+		// Corrupt snapshots stay byte-identical. Re-validating them is the worker's fail-closed
+		// boundary, not an AdvanceForRework RPC error.
+	}
+	return changed, baseChanged
+}
+
 // AdvanceForRework fences prior epochs, aborts any active worker, updates BaseSHA/BasedSource,
 // clears pending publication/approval, and injects the rework reason as a high-priority interjection.
 func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkReq) (*AdvanceForReworkResp, error) {
@@ -1045,27 +1177,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	if req.ExpectedEpoch > 0 && state.CurrentEpoch >= req.ExpectedEpoch {
 		changed := false
 		if state.CurrentEpoch == req.ExpectedEpoch && state.Status == StatusPending {
-			if state.Dispatch == nil {
-				state.Dispatch = &DispatchSpec{
-					RunID:    state.RunID,
-					NodeAddr: state.NodeAddr,
-				}
-			}
-			baseChanged := false
-			if sha := strings.TrimSpace(req.BaseSHA); sha != "" && sha != state.Dispatch.BaseSHA {
-				state.Dispatch.BaseSHA = sha
-				baseChanged = true
-				changed = true
-			}
-			if src := strings.TrimSpace(req.BasedSource); src != "" && src != state.Dispatch.BasedSource {
-				state.Dispatch.BasedSource = src
-				baseChanged = true
-				changed = true
-			}
-			if req.ClearCheckpoints || baseChanged {
-				state.Checkpoints = nil
-				state.QCLedgerSnapshot = nil
-			}
+			changed, _ = applyReworkBaselineLocked(&state, req)
 		}
 		if changed {
 			if err := a.saveStateLocked(ctx, state); err != nil {
@@ -1096,6 +1208,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 
 	state.CurrentEpoch++
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
+	clearMigrationBindingLocked(&state)
 	clearLeaseLocked(&state)
 	state.Status = StatusPending
 	state.ManualPaused = false
@@ -1107,29 +1220,7 @@ func (a *NodeActor) AdvanceForRework(ctx context.Context, req *AdvanceForReworkR
 	state.PendingArbitrationDirective = nil
 	state.ArbitrationCompleted = false
 
-	if state.Dispatch == nil {
-		state.Dispatch = &DispatchSpec{
-			RunID:    state.RunID,
-			NodeAddr: state.NodeAddr,
-		}
-	}
-	baseChanged := false
-	if sha := strings.TrimSpace(req.BaseSHA); sha != "" {
-		if sha != state.Dispatch.BaseSHA {
-			baseChanged = true
-		}
-		state.Dispatch.BaseSHA = sha
-	}
-	if src := strings.TrimSpace(req.BasedSource); src != "" {
-		if src != state.Dispatch.BasedSource {
-			baseChanged = true
-		}
-		state.Dispatch.BasedSource = src
-	}
-	if req.ClearCheckpoints || baseChanged {
-		state.Checkpoints = nil
-		state.QCLedgerSnapshot = nil
-	}
+	_, _ = applyReworkBaselineLocked(&state, req)
 
 	if reason := strings.TrimSpace(req.Reason); reason != "" {
 		rec := appendInterjectionLocked(&state, "", "[Rework Required] "+reason, session.InterjectionTargetWorker, false, session.CallerSource{}, now)
@@ -1310,11 +1401,13 @@ func (a *NodeActor) ResetForRerun(ctx context.Context, req *ResetForRerunReq) (*
 
 	state.CurrentEpoch++
 	prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
+	clearMigrationBindingLocked(&state)
 	clearLeaseLocked(&state)
 	state.Status = StatusPending
 	state.ManualPaused = false
 	state.PausePending = false
 	state.Checkpoints = nil
+	state.PreviousBaselineCheckpoints = nil
 	state.QCLedgerSnapshot = nil
 	state.Outcome = nil
 	state.LastError = ""
@@ -2008,14 +2101,155 @@ func cloneAfterStepRecords(in []AfterStepRecord) []AfterStepRecord {
 	return out
 }
 
+// BindMigrationStart atomically binds the epoch's deterministic migration start R1 and registers
+// the epoch checkpoint branch with BaseSHA=R1 in one persisted state update. The durable branch
+// outbox row is enqueued in that same update, so a crash can never observe a bound start without
+// the corresponding ledger registration.
+//
+// The operation is first-writer-wins: a retried binding for the same epoch returns the already
+// persisted SHA without rewriting state or appending a second registration row.
+func (a *NodeActor) BindMigrationStart(ctx context.Context, req *BindMigrationStartReq) (*BindMigrationStartResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return nil, errors.New("node: bind migration start request is nil")
+	}
+	if req.Epoch == 0 {
+		return &BindMigrationStartResp{ErrorCode: errCodeInvalidInput, ErrorMessage: "epoch must be greater than 0"}, nil
+	}
+	repoURL := strings.TrimSpace(req.RepoURL)
+	if repoURL == "" {
+		return &BindMigrationStartResp{ErrorCode: errCodeInvalidInput, ErrorMessage: "repository url is required"}, nil
+	}
+	cleanBranch, err := git.NormalizeBranchName(req.Branch)
+	if err != nil {
+		return &BindMigrationStartResp{ErrorCode: errCodeInvalidInput, ErrorMessage: err.Error()}, nil
+	}
+	if !git.IsValidCommitSHA(req.BaseSHA) {
+		return &BindMigrationStartResp{ErrorCode: errCodeInvalidBaseSHA, ErrorMessage: req.BaseSHA}, nil
+	}
+	baseSHA := strings.ToLower(req.BaseSHA)
+
+	a.mu.Lock()
+	resp, queueWasEmpty, err := a.bindMigrationStartLocked(ctx, req, repoURL, cleanBranch, baseSHA)
+	a.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	// Only a newly queued head is published: republishing an in-flight head would duplicate a
+	// delivery the ack path already owns.
+	if queueWasEmpty && resp.OK {
+		a.deliverPendingNodeEvents(ctx)
+	}
+	return resp, nil
+}
+
+// bindMigrationStartLocked is the single-turn critical section. Callers must hold a.mu.
+func (a *NodeActor) bindMigrationStartLocked(ctx context.Context, req *BindMigrationStartReq, repoURL, cleanBranch, baseSHA string) (*BindMigrationStartResp, bool, error) {
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return nil, false, err
+	}
+	if req.Epoch != state.CurrentEpoch {
+		return &BindMigrationStartResp{
+			OK:           false,
+			StaleEpoch:   true,
+			CurrentEpoch: state.CurrentEpoch,
+			ErrorCode:    errCodeStaleEpoch,
+			ErrorMessage: checkpoint.ErrStaleEpoch.Error(),
+		}, false, nil
+	}
+	expectedBranch := git.CheckpointBranchName(state.RunID, state.NodeAddr, req.Epoch)
+	if cleanBranch != expectedBranch {
+		return &BindMigrationStartResp{
+			OK:           false,
+			CurrentEpoch: state.CurrentEpoch,
+			ErrorCode:    errCodeBranchOwnershipConflict,
+			ErrorMessage: fmt.Sprintf("branch %q is not the managed checkpoint branch %q of node %q", cleanBranch, expectedBranch, state.NodeAddr),
+		}, false, nil
+	}
+	// First writer wins: an already-bound epoch is an immutable read of the winner's SHA.
+	if state.MigrationStartSHA != "" && state.MigrationStartEpoch == req.Epoch {
+		return &BindMigrationStartResp{OK: true, CurrentEpoch: state.CurrentEpoch, BaseSHA: state.MigrationStartSHA}, false, nil
+	}
+	if fenced := a.validateLocalManagedBranch(state, repoURL, cleanBranch, baseSHA, git.KindCheckpointBranch, req.Epoch); fenced != nil {
+		return &BindMigrationStartResp{
+			OK:           false,
+			StaleEpoch:   fenced.StaleEpoch,
+			CurrentEpoch: fenced.CurrentEpoch,
+			ErrorCode:    fenced.ErrorCode,
+			ErrorMessage: fenced.ErrorMessage,
+		}, false, nil
+	}
+
+	state.MigrationStartSHA = baseSHA
+	state.MigrationStartEpoch = req.Epoch
+	if err := a.recordRegisteredBranchLocked(&state, repoURL, cleanBranch, baseSHA, git.KindCheckpointBranch, req.Epoch); err != nil {
+		return nil, false, err
+	}
+	queueWasEmpty := len(state.PendingBranchRegs) == 0
+	appendPendingBranchReg(&state, RegisterManagedBranchReq{
+		RunID:    state.RunID,
+		NodeAddr: state.NodeAddr,
+		Epoch:    req.Epoch,
+		RepoURL:  repoURL,
+		Branch:   cleanBranch,
+		BaseSHA:  baseSHA,
+		Kind:     git.KindCheckpointBranch,
+	})
+	stampRegisteredBranchSnapshot(&state)
+	currentEpoch := state.CurrentEpoch
+	if err := a.saveStateLocked(ctx, state); err != nil {
+		return nil, false, err
+	}
+	return &BindMigrationStartResp{OK: true, CurrentEpoch: currentEpoch, BaseSHA: baseSHA}, queueWasEmpty, nil
+}
+
+// GetMigrationStart returns the migration start bound to req.Epoch. A binding for a different epoch
+// is invisible, which is what makes a new execution epoch start unbound without an explicit reset.
+func (a *NodeActor) GetMigrationStart(ctx context.Context, req *GetMigrationStartReq) (*GetMigrationStartResp, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if req == nil {
+		return nil, errors.New("node: get migration start request is nil")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if req.Epoch != state.CurrentEpoch {
+		return &GetMigrationStartResp{
+			OK:           false,
+			StaleEpoch:   true,
+			CurrentEpoch: state.CurrentEpoch,
+			ErrorCode:    errCodeStaleEpoch,
+			ErrorMessage: checkpoint.ErrStaleEpoch.Error(),
+		}, nil
+	}
+	if state.MigrationStartSHA != "" && state.MigrationStartEpoch == req.Epoch {
+		return &GetMigrationStartResp{OK: true, CurrentEpoch: state.CurrentEpoch, Bound: true, BaseSHA: state.MigrationStartSHA}, nil
+	}
+	return &GetMigrationStartResp{OK: true, CurrentEpoch: state.CurrentEpoch}, nil
+}
+
 // RegisterCheckpointBranch enforces epoch fencing and registers an e<epoch> checkpoint branch via RunNotifier before push.
 func (a *NodeActor) RegisterCheckpointBranch(ctx context.Context, req *RegisterCheckpointBranchReq) (*EpochFencedResp, error) {
 	return a.registerManagedBranch(ctx, req.Epoch, req.RepoURL, req.Branch, req.BaseSHA, git.KindCheckpointBranch)
 }
 
-// RegisterWorkBranch enforces epoch fencing and registers the node's final work_branch via RunNotifier before push.
+// RegisterWorkBranch enforces epoch fencing and registers the node's final branch via RunNotifier
+// before push. A `sofa/candidate/` ref is a per-epoch candidate publication; everything else keeps
+// the historical shared work-branch kind.
 func (a *NodeActor) RegisterWorkBranch(ctx context.Context, req *RegisterWorkBranchReq) (*EpochFencedResp, error) {
-	return a.registerManagedBranch(ctx, req.Epoch, req.RepoURL, req.Branch, req.BaseSHA, git.KindWorkBranch)
+	kind := git.KindWorkBranch
+	if git.IsCandidateBranch(req.Branch) {
+		kind = git.KindCandidateBranch
+	}
+	return a.registerManagedBranch(ctx, req.Epoch, req.RepoURL, req.Branch, req.BaseSHA, kind)
 }
 
 func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, repoURL, branch, baseSHA string, kind git.BranchKind) (*EpochFencedResp, error) {
@@ -2046,6 +2280,10 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 	}
 	if reqEpoch != state.CurrentEpoch {
 		resp := staleEpochResp(state.CurrentEpoch)
+		a.mu.Unlock()
+		return resp, nil
+	}
+	if resp := validateOwnedManagedBranchName(state.RunID, state.NodeAddr, cleanBranch, kind, reqEpoch); resp != nil {
 		a.mu.Unlock()
 		return resp, nil
 	}
@@ -2174,6 +2412,32 @@ func (a *NodeActor) asyncBranchOutbox() bool {
 	return a.relayPublisher != nil || a.clientProvider != nil
 }
 
+// validateOwnedManagedBranchName enforces the exact deterministic name of a node-owned work or
+// candidate branch. It is shared by the inline and async registration paths so neither can accept a
+// hand-built prefix or another node's ref.
+func validateOwnedManagedBranchName(runID, nodeAddr, cleanBranch string, kind git.BranchKind, epoch uint64) *EpochFencedResp {
+	var expected string
+	switch kind {
+	case git.KindWorkBranch:
+		// A non-managed branch keeps the historical path: the Run notifier decides whether it is a
+		// protected source or a plain ownership conflict, so the protected-source verdict is not
+		// masked by the exact-name rule.
+		if !strings.HasPrefix(cleanBranch, "sofa/work/") {
+			return nil
+		}
+		expected = git.WorkBranchName(runID, nodeAddr)
+	case git.KindCandidateBranch:
+		expected = git.CandidateBranchName(runID, nodeAddr, epoch)
+	default:
+		return nil
+	}
+	if cleanBranch != expected {
+		return errorResp(errCodeBranchOwnershipConflict, fmt.Sprintf("branch %q is not the managed branch %q of node %q",
+			cleanBranch, expected, nodeAddr))
+	}
+	return nil
+}
+
 // validateLocalManagedBranch applies the epoch fence, the protected-source/base-SHA fencing and the
 // exact managed-branch ownership rule of the Run ledger inside the node's own turn. It returns nil
 // when the registration is legal.
@@ -2185,6 +2449,8 @@ func (a *NodeActor) validateLocalManagedBranch(state persistedNodeState, repoURL
 	switch kind {
 	case git.KindWorkBranch:
 		expected = git.WorkBranchName(state.RunID, state.NodeAddr)
+	case git.KindCandidateBranch:
+		expected = git.CandidateBranchName(state.RunID, state.NodeAddr, reqEpoch)
 	case git.KindCheckpointBranch:
 		expected = git.CheckpointBranchName(state.RunID, state.NodeAddr, reqEpoch)
 	default:
@@ -2269,6 +2535,7 @@ func (a *NodeActor) BeginCheckpoint(ctx context.Context, req *BeginCheckpointReq
 		TimelineSeq: timelineSeq,
 		Epoch:       req.Epoch,
 		Branch:      cleanBranch,
+		BaseSHA:     checkpointBranchBaseSHA(state.RegisteredCheckpointBranches, req.Epoch, cleanBranch),
 		InitialSHA:  req.InitialSHA,
 		Diary:       cloneDiaryInput(req.Diary),
 		Status:      checkpoint.StatusPending,
@@ -3079,16 +3346,29 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 	}
 
 	startReq := buildDaemonStartNodeRequest(spec, expectedEpoch, claimResp, resolvedEnv, secretKeys,
-		a.presignedGetURLs(ctx, &state, spec), state.PendingArbitrationDirective, state.ArbitrationCompleted)
+		a.presignedGetURLs(ctx, &state, spec), state.PendingArbitrationDirective, state.ArbitrationCompleted, state.PreviousBaselineCheckpoints)
 	startResp, startErr := dispatcher.StartNode(ctx, claimResp.AppID, startReq)
-	if startErr != nil || !startResp.Accepted {
+	started := startErr == nil && startResp.Accepted
+	if !started {
 		errMsg := "worker rejected start_node"
 		if startErr != nil {
 			errMsg = startErr.Error()
 		}
 		_, _ = slotMgr.ReleaseSlot(ctx, &registry.ReleaseSlotReq{LeaseID: claimResp.LeaseID, LeaseKey: claimResp.LeaseKey})
 		_, _ = slotMgr.ReportSuspect(ctx, &registry.ReportSuspectReq{ProcessID: claimResp.ProcessID, Reason: errMsg})
-		return a.enterQueuedSlot(ctx, expectedEpoch, errMsg, leaseKey, slotMgr, remSched, notifyRun, actorID, remName, retryInterval)
+		return a.handleStartNodeFailure(ctx, startFailure{
+			expectedEpoch: expectedEpoch,
+			claim:         claimResp,
+			errMsg:        errMsg,
+			unknownRPC:    startErr != nil,
+			notifyRun:     notifyRun,
+			slotMgr:       slotMgr,
+			remSched:      remSched,
+			dispatcher:    dispatcher,
+			actorID:       actorID,
+			remName:       remName,
+			retryInterval: retryInterval,
+		})
 	}
 
 	if remSched != nil && actorID != "" {
@@ -3107,6 +3387,128 @@ func (a *NodeActor) dispatchCurrentEpoch(ctx context.Context, expectedEpoch uint
 		WorkerAppID:     claimResp.AppID,
 	}, nil
 }
+
+// startFailure carries the already-released StartNode failure into the guarded fallback.
+type startFailure struct {
+	expectedEpoch uint64
+	claim         *registry.ClaimSlotResp
+	errMsg        string
+	unknownRPC    bool
+	notifyRun     bool
+	slotMgr       SlotManager
+	remSched      ReminderScheduler
+	dispatcher    WorkerDispatcher
+	actorID       string
+	remName       string
+	retryInterval time.Duration
+}
+
+// handleStartNodeFailure re-locks after StartNode fails and may only fall back when the exact
+// execution attempt that issued the RPC still owns the node. The caller has already released the
+// claim and reported the suspect process, so a mismatched persisted state must stay untouched.
+func (a *NodeActor) handleStartNodeFailure(ctx context.Context, failure startFailure) (*StartOrResumeResp, error) {
+	a.mu.Lock()
+	state, err := a.loadStateLocked(ctx)
+	if err != nil {
+		a.mu.Unlock()
+		return nil, err
+	}
+	claim := failure.claim
+	if claim == nil {
+		a.mu.Unlock()
+		return &StartOrResumeResp{Accepted: false, Epoch: state.CurrentEpoch, Status: state.Status}, nil
+	}
+	if state.CurrentEpoch != failure.expectedEpoch ||
+		state.Status != StatusRunning ||
+		state.LeaseID != claim.LeaseID {
+		// A concurrent outcome, pause, reset, rework or newer dispatch already owns the node. Never
+		// rewrite that newer state (and never schedule a retry for the superseded attempt).
+		resp := &StartOrResumeResp{
+			Accepted:        false,
+			Epoch:           state.CurrentEpoch,
+			Status:          state.Status,
+			LeaseID:         state.LeaseID,
+			WorkerProcessID: state.WorkerProcessID,
+			WorkerAppID:     state.WorkerAppID,
+		}
+		a.mu.Unlock()
+		return resp, nil
+	}
+
+	if state.PausePending && !isTerminalStatus(state.Status) {
+		// The pause intent wins over both the queued fallback and the epoch bump: no daemon task
+		// exists for this attempt, so there is nothing to abort.
+		a.pauseNodeFromPendingLocked(&state)
+		if saveErr := a.saveStateLocked(ctx, state); saveErr != nil {
+			a.mu.Unlock()
+			return nil, saveErr
+		}
+		resp := &StartOrResumeResp{
+			Accepted: false,
+			Epoch:    state.CurrentEpoch,
+			Status:   state.Status,
+		}
+		a.mu.Unlock()
+		a.deliverPendingNodeEvents(ctx)
+		return resp, nil
+	}
+
+	abortEpoch := failure.expectedEpoch
+	abortAppID := claim.AppID
+	needAbort := failure.unknownRPC
+	if failure.unknownRPC {
+		// The RPC may have reached a live daemon: fence it immediately even though the node is
+		// falling back to QUEUED_SLOT, then abort the old epoch after releasing the actor lock.
+		state.CurrentEpoch++
+		prunePendingIntermediateEventsBelowEpoch(&state, state.CurrentEpoch)
+	}
+	clearLeaseLocked(&state)
+	state.Status = StatusQueuedSlot
+	state.LastError = failure.errMsg
+	if failure.notifyRun {
+		upsertPendingEventAck(&state, NodeEventNotification{
+			RunID:        state.RunID,
+			NodeAddr:     state.NodeAddr,
+			Epoch:        state.CurrentEpoch,
+			Status:       StatusQueuedSlot,
+			ErrorMessage: failure.errMsg,
+			OccurredAt:   a.clock(),
+		})
+	}
+	resp := &StartOrResumeResp{
+		Accepted:     true,
+		Epoch:        state.CurrentEpoch,
+		Status:       StatusQueuedSlot,
+		ErrorMessage: failure.errMsg,
+	}
+	saveErr := a.saveStateLocked(ctx, state)
+	a.mu.Unlock()
+
+	// An unknown RPC outcome may have left the old-epoch daemon alive. Abort is best effort and must
+	// not be skipped just because the fallback state could not be persisted.
+	if needAbort && failure.dispatcher != nil {
+		_, _ = failure.dispatcher.AbortNode(ctx, abortAppID, daemon.AbortNodeRequest{
+			RunID:    respEpochRunID(state),
+			NodeAddr: respNodeAddr(state),
+			Epoch:    abortEpoch,
+		})
+	}
+	if saveErr != nil {
+		return nil, saveErr
+	}
+	if failure.remSched != nil && failure.actorID != "" {
+		_ = failure.remSched.RegisterSlotRetryReminder(ctx, ActorType, failure.actorID, failure.remName, failure.retryInterval, failure.retryInterval)
+	}
+	if failure.notifyRun {
+		a.deliverPendingNodeEvents(ctx)
+	}
+	return resp, nil
+}
+
+// respEpochRunID and respNodeAddr read run/node identity from a persisted state snapshot. They are
+// tiny helpers so the off-lock abort request never captures the mutable state value by reference.
+func respEpochRunID(state persistedNodeState) string { return state.RunID }
+func respNodeAddr(state persistedNodeState) string   { return state.NodeAddr }
 
 func (a *NodeActor) enterQueuedSlot(
 	ctx context.Context,
@@ -3532,49 +3934,50 @@ func workerCloneRef(spec *DispatchSpec) string {
 	return spec.BasedSource
 }
 
-func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string, arbitrationDirective *runner.ArbitrationResumeDirective, arbitrationCompleted bool) daemon.StartNodeRequest {
+func buildDaemonStartNodeRequest(spec *DispatchSpec, epoch uint64, claim *registry.ClaimSlotResp, resolvedEnv map[string]string, secretKeys []string, presignedGetURLs map[string]string, arbitrationDirective *runner.ArbitrationResumeDirective, arbitrationCompleted bool, previousBaselineCheckpoints []checkpoint.CheckpointRecord) daemon.StartNodeRequest {
 	auth := git.AuthConfig{
 		TokenRef:  cloneStrPtr(spec.TokenRef),
 		SSHKeyRef: cloneStrPtr(spec.SSHKeyRef),
 	}
 	return daemon.StartNodeRequest{
-		AllocatedDevices:      resolveAllocatedDevices(spec, claim),
-		ProcessID:             claim.ProcessID,
-		LeaseID:               claim.LeaseID,
-		LeaseKey:              claim.LeaseKey,
-		RunID:                 spec.RunID,
-		NodeAddr:              spec.NodeAddr,
-		Epoch:                 epoch,
-		RepoURL:               spec.RepoURL,
-		BasedSource:           workerCloneRef(spec),
-		BaseSHA:               spec.BaseSHA,
-		Auth:                  auth,
-		Worker:                spec.Worker,
-		SystemPrompt:          spec.SystemPrompt,
-		Prompt:                spec.Prompt,
-		QCPrompt:              spec.QCPrompt,
-		Sandboxes:             maps.Clone(spec.Sandboxes),
-		Harnesses:             maps.Clone(spec.Harnesses),
-		ModelProviders:        maps.Clone(spec.ModelProviders),
-		MCPServers:            slices.Clone(spec.MCPServers),
-		MCPResources:          slices.Clone(spec.MCPResources),
-		Tools:                 maps.Clone(spec.Tools),
-		ToolEnvs:              maps.Clone(spec.ToolEnvs),
-		Imports:               slices.Clone(spec.Imports),
-		ResolvedEnv:           maps.Clone(resolvedEnv),
-		SecretKeys:            slices.Clone(secretKeys),
-		PlanBlobKey:           spec.PlanBlobKey,
-		PlanSHA256:            spec.PlanSHA256,
-		SecretValues:          slices.Clone(spec.SensitiveVarValues),
-		BundlePath:            spec.BundlePath,
-		TargetPlatform:        spec.TargetPlatform,
-		MaxGatekeeperReworks:  spec.MaxGatekeeperReworks,
-		MaxArtifactReworks:    spec.MaxArtifactReworks,
-		StallTimeout:          spec.StallTimeout,
-		WatchdogCheckInterval: spec.WatchdogCheckInterval,
-		PresignedGetURLs:      presignedGetURLs,
-		ArbitrationDirective:  cloneArbitrationDirective(arbitrationDirective),
-		ArbitrationCompleted:  arbitrationCompleted,
+		AllocatedDevices:            resolveAllocatedDevices(spec, claim),
+		ProcessID:                   claim.ProcessID,
+		LeaseID:                     claim.LeaseID,
+		LeaseKey:                    claim.LeaseKey,
+		RunID:                       spec.RunID,
+		NodeAddr:                    spec.NodeAddr,
+		Epoch:                       epoch,
+		RepoURL:                     spec.RepoURL,
+		BasedSource:                 workerCloneRef(spec),
+		BaseSHA:                     spec.BaseSHA,
+		Auth:                        auth,
+		Worker:                      spec.Worker,
+		SystemPrompt:                spec.SystemPrompt,
+		Prompt:                      spec.Prompt,
+		QCPrompt:                    spec.QCPrompt,
+		Sandboxes:                   maps.Clone(spec.Sandboxes),
+		Harnesses:                   maps.Clone(spec.Harnesses),
+		ModelProviders:              maps.Clone(spec.ModelProviders),
+		MCPServers:                  slices.Clone(spec.MCPServers),
+		MCPResources:                slices.Clone(spec.MCPResources),
+		Tools:                       maps.Clone(spec.Tools),
+		ToolEnvs:                    maps.Clone(spec.ToolEnvs),
+		Imports:                     slices.Clone(spec.Imports),
+		ResolvedEnv:                 maps.Clone(resolvedEnv),
+		SecretKeys:                  slices.Clone(secretKeys),
+		PlanBlobKey:                 spec.PlanBlobKey,
+		PlanSHA256:                  spec.PlanSHA256,
+		SecretValues:                slices.Clone(spec.SensitiveVarValues),
+		BundlePath:                  spec.BundlePath,
+		TargetPlatform:              spec.TargetPlatform,
+		MaxGatekeeperReworks:        spec.MaxGatekeeperReworks,
+		MaxArtifactReworks:          spec.MaxArtifactReworks,
+		StallTimeout:                spec.StallTimeout,
+		WatchdogCheckInterval:       spec.WatchdogCheckInterval,
+		PresignedGetURLs:            presignedGetURLs,
+		ArbitrationDirective:        cloneArbitrationDirective(arbitrationDirective),
+		ArbitrationCompleted:        arbitrationCompleted,
+		PreviousBaselineCheckpoints: cloneCheckpointRecords(previousBaselineCheckpoints),
 	}
 }
 
@@ -3676,6 +4079,10 @@ func buildArbitrationDecisionContext(payload *runner.ArbitrationDecisionPayload)
 		Expert2:           cloneArbitratorOpinion(payload.Expert2),
 		IsOverrideConfirm: payload.IsOverrideConfirm,
 		ResultJSON:        append([]byte(nil), payload.ResultJSON...),
+		CheckpointSeq:     payload.CheckpointSeq,
+		FinalSHA:          payload.FinalSHA,
+		HasArtifacts:      payload.HasArtifacts,
+		ArtifactsSHA256:   payload.ArtifactsSHA256,
 	}
 }
 
@@ -3748,6 +4155,14 @@ func buildArbitrationResumeDirective(card DecisionCard, selected, answer string)
 	switch directive.Action {
 	case runner.ArbitrationDirectiveApproveE2:
 		directive.ResultJSON = append([]byte(nil), arb.ResultJSON...)
+		directive.CheckpointSeq = arb.CheckpointSeq
+		directive.FinalSHA = arb.FinalSHA
+		directive.HasArtifacts = arb.HasArtifacts
+		directive.ArtifactsSHA256 = arb.ArtifactsSHA256
+		if err := directive.ValidateApproveE2Fingerprint(); err != nil {
+			return nil, fmt.Errorf("%w: %w: arbitration card %q cannot approve e2: %v",
+				ErrInvalidInput, ErrInvalidDecision, card.CardID, err)
+		}
 	case runner.ArbitrationDirectiveAdoptExpert1:
 		if arb.Expert1 == nil {
 			return nil, fmt.Errorf("%w: %w: arbitration card %q is missing the expert1 opinion",
@@ -4804,32 +5219,35 @@ func isActiveExecutionStatus(status NodeStatus) bool {
 // keys recorded in persisted state, filtered to the canonical
 // runs/<run>/checkpoints/<node>/seq-NNNNNN-e<E>-artifacts.zip shape and deduped.
 func historicalCheckpointBlobKeys(state *persistedNodeState) []string {
-	if state == nil || len(state.Checkpoints) == 0 {
+	if state == nil || (len(state.Checkpoints) == 0 && len(state.PreviousBaselineCheckpoints) == 0) {
 		return nil
 	}
 	checkpointPrefix := "runs/" + sanitizeRunSegment(state.RunID) + "/checkpoints/" + sanitizeNodeSegment(state.NodeAddr) + "/"
-	keys := make([]string, 0, len(state.Checkpoints))
-	seen := make(map[string]struct{}, len(state.Checkpoints))
-	for _, rec := range state.Checkpoints {
-		if rec.ArtifactsSnapshot == nil {
-			continue
+	total := len(state.Checkpoints) + len(state.PreviousBaselineCheckpoints)
+	keys := make([]string, 0, total)
+	seen := make(map[string]struct{}, total)
+	for _, records := range [][]checkpoint.CheckpointRecord{state.Checkpoints, state.PreviousBaselineCheckpoints} {
+		for _, rec := range records {
+			if rec.ArtifactsSnapshot == nil {
+				continue
+			}
+			key := rec.ArtifactsSnapshot.Key
+			if key == "" {
+				continue
+			}
+			name, ok := strings.CutPrefix(key, checkpointPrefix)
+			if !ok {
+				continue
+			}
+			if _, ok := checkpointObjectEpoch(name); !ok {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			keys = append(keys, key)
 		}
-		key := rec.ArtifactsSnapshot.Key
-		if key == "" {
-			continue
-		}
-		name, ok := strings.CutPrefix(key, checkpointPrefix)
-		if !ok {
-			continue
-		}
-		if _, ok := checkpointObjectEpoch(name); !ok {
-			continue
-		}
-		if _, dup := seen[key]; dup {
-			continue
-		}
-		seen[key] = struct{}{}
-		keys = append(keys, key)
 	}
 	return keys
 }
@@ -4980,6 +5398,17 @@ func cloneDiaryInput(d session.DiaryInput) session.DiaryInput {
 		OpenQuestions: slices.Clone(d.OpenQuestions),
 		NextSteps:     slices.Clone(d.NextSteps),
 	}
+}
+
+// checkpointBranchBaseSHA mirrors the local store helper: the record carries the stable base of
+// the epoch checkpoint branch, not the advancing InitialSHA.
+func checkpointBranchBaseSHA(branches map[string]registeredBranchEntry, epoch uint64, branch string) string {
+	for _, entry := range branches {
+		if entry.Epoch == epoch && entry.Branch == branch {
+			return entry.BaseSHA
+		}
+	}
+	return ""
 }
 
 func cloneCheckpointRecords(src []checkpoint.CheckpointRecord) []checkpoint.CheckpointRecord {
@@ -5303,7 +5732,21 @@ func collectRegisteredBranchesLocked(state *persistedNodeState) []git.BranchEntr
 		}
 	}
 	appendEntries(state.RegisteredCheckpointBranches, git.KindCheckpointBranch)
-	appendEntries(state.RegisteredWorkBranches, git.KindWorkBranch)
+	for _, entry := range state.RegisteredWorkBranches {
+		kind := git.KindWorkBranch
+		if git.IsCandidateBranch(entry.Branch) {
+			kind = git.KindCandidateBranch
+		}
+		out = append(out, git.BranchEntry{
+			RepoURL:    entry.RepoURL,
+			Branch:     entry.Branch,
+			BaseSHA:    entry.BaseSHA,
+			Kind:       kind,
+			OwnerNode:  state.NodeAddr,
+			Epoch:      entry.Epoch,
+			Registered: true,
+		})
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].RepoURL != out[j].RepoURL {
 			return out[i].RepoURL < out[j].RepoURL
@@ -5570,6 +6013,8 @@ type ClientStub struct {
 	ReportNodeOutcome        func(context.Context, *daemon.NodeOutcomeReport) (*ReportNodeOutcomeResp, error)
 	SubmitDecision           func(context.Context, *SubmitDecisionReq) (*SubmitDecisionResp, error)
 	GetState                 func(context.Context, *GetNodeStateReq) (*GetNodeStateResp, error)
+	BindMigrationStart       func(context.Context, *BindMigrationStartReq) (*BindMigrationStartResp, error)
+	GetMigrationStart        func(context.Context, *GetMigrationStartReq) (*GetMigrationStartResp, error)
 	RegisterCheckpointBranch func(context.Context, *RegisterCheckpointBranchReq) (*EpochFencedResp, error)
 	RegisterWorkBranch       func(context.Context, *RegisterWorkBranchReq) (*EpochFencedResp, error)
 	BeginCheckpoint          func(context.Context, *BeginCheckpointReq) (*BeginCheckpointResp, error)

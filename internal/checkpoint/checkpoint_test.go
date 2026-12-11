@@ -33,6 +33,7 @@ type fakeGitAdapter struct {
 	commitErr          error
 	onCommitAllAndPush func(remoteBranch string)
 	branchContains     map[string]map[string]bool // branch -> sha -> contained
+	branchTips         map[string]string          // branch -> reported remote tip
 	prepareCalls       []prepareCall
 	commitCalls        int
 }
@@ -48,6 +49,7 @@ func newFakeGitAdapter(initialHead string) *fakeGitAdapter {
 	return &fakeGitAdapter{
 		headSHA:        initialHead,
 		branchContains: make(map[string]map[string]bool),
+		branchTips:     make(map[string]string),
 	}
 }
 
@@ -135,9 +137,13 @@ func (f *fakeGitAdapter) BranchContainsSHA(_ context.Context, _, remoteBranch, t
 	defer f.mu.Unlock()
 	shas := f.branchContains[remoteBranch]
 	if shas == nil || !shas[targetSHA] {
-		return "", false, nil
+		return f.branchTips[remoteBranch], false, nil
 	}
-	return targetSHA, true, nil
+	tip := f.branchTips[remoteBranch]
+	if tip == "" {
+		tip = targetSHA
+	}
+	return tip, true, nil
 }
 
 func (f *fakeGitAdapter) SquashCommitsSinceBase(_ context.Context, _, baseSHA, headSHA, _ string) (string, bool, error) {
@@ -155,7 +161,7 @@ func (f *fakeGitAdapter) RebaseCandidate(_ context.Context, _, _, _, _ string, _
 	return git.RebaseOutcome{}, nil
 }
 
-func (f *fakeGitAdapter) IntegrateCandidate(_ context.Context, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
+func (f *fakeGitAdapter) IntegrateCandidate(_ context.Context, _, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
 	return git.RebaseOutcome{}, nil
 }
 

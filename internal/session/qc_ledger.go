@@ -547,6 +547,31 @@ func (l *QCLedger) Restore(data []byte) error {
 	return nil
 }
 
+// ClearQCLedgerArbitrationState validates a persisted snapshot with Restore and returns the same
+// ledger with only the one-shot arbitration flags reset. Issue history and next_seq are preserved,
+// so a same-base rework keeps prior blockers and the monotonic QC-### sequence intact. The raw
+// bytes are never mutated; callers keep the original snapshot when validation fails.
+func ClearQCLedgerArbitrationState(raw []byte) ([]byte, error) {
+	if len(raw) == 0 {
+		return raw, nil
+	}
+	var ledger QCLedger
+	if err := ledger.Restore(raw); err != nil {
+		return nil, err
+	}
+	var snap qcLedgerSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return nil, fmt.Errorf("unmarshal qc ledger snapshot: %w", err)
+	}
+	snap.ArbitrationExecuted = false
+	snap.PendingFreshQC = false
+	cleared, err := json.Marshal(snap)
+	if err != nil {
+		return nil, fmt.Errorf("marshal qc ledger snapshot: %w", err)
+	}
+	return cleared, nil
+}
+
 func (l *QCLedger) ensureInit() {
 	if l.byID == nil {
 		l.byID = make(map[string]int)

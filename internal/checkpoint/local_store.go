@@ -221,6 +221,7 @@ func (s *LocalNodeStateStore) BeginCheckpoint(ctx context.Context, reqEpoch uint
 		Seq:        seq,
 		Epoch:      reqEpoch,
 		Branch:     cleanBranch,
+		BaseSHA:    checkpointBranchBaseSHA(s.registeredBranches, reqEpoch, cleanBranch),
 		InitialSHA: initialSHA,
 		Diary:      cloneDiaryInput(diary),
 		Status:     StatusPending,
@@ -346,6 +347,18 @@ func (s *LocalNodeStateStore) ListCheckpoints(ctx context.Context) ([]Checkpoint
 
 func branchRegistrationKey(repoURL, cleanBranch string) string {
 	return git.NormalizeRepoURL(repoURL) + "\x00" + cleanBranch
+}
+
+// checkpointBranchBaseSHA returns the registered pinned base of the epoch checkpoint branch. The
+// registration happens before BeginCheckpoint, so a record can carry the stable branch base even
+// though InitialSHA advances checkpoint to checkpoint.
+func checkpointBranchBaseSHA(branches map[string]registeredBranchEntry, epoch uint64, branch string) string {
+	for _, entry := range branches {
+		if entry.Epoch == epoch && entry.Branch == branch {
+			return entry.BaseSHA
+		}
+	}
+	return ""
 }
 
 func findRecordIndex(records []CheckpointRecord, seq uint64) (int, error) {

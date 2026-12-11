@@ -62,7 +62,7 @@ type CandidateVersionMismatchError struct {
 }
 
 func (e *CandidateVersionMismatchError) Error() string {
-	return fmt.Sprintf("candidate version mismatch: expected %s, actual %s", e.Expected, e.Actual)
+	return fmt.Sprintf("candidate commit mismatch: expected %s, actual %s", e.Expected, e.Actual)
 }
 
 type Adapter interface {
@@ -77,7 +77,7 @@ type Adapter interface {
 	SquashCommitsSinceBase(ctx context.Context, workspaceDir, baseSHA, headSHA, message string) (squashedSHA string, squashed bool, err error)
 	DeleteRemoteBranch(ctx context.Context, repoURL, remoteBranch string, auth AuthConfig) error
 	RebaseCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, workDir string, auth AuthConfig) (RebaseOutcome, error)
-	IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error)
+	IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, candidateCommitSHA string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error)
 }
 
 // QCBoundary is the pre-round restore anchor of one audited container QC window.

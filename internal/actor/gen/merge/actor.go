@@ -230,6 +230,10 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *mergetypes.Enque
 	if err != nil {
 		return nil, fmt.Errorf("merge: invalid candidate_branch: %w", err)
 	}
+	candidateCommitSHA := strings.TrimSpace(req.CandidateCommitSHA)
+	if candidateCommitSHA != "" && !git.IsValidCommitSHA(candidateCommitSHA) {
+		return nil, fmt.Errorf("merge: invalid candidate_commit_sha %q", candidateCommitSHA)
+	}
 	targetBranch, err := mergetypes.EffectiveTargetBranch(runID, mergeAddr)
 	if err != nil {
 		return nil, err
@@ -280,7 +284,7 @@ func (a *MergeActor) EnqueueCandidate(ctx context.Context, req *mergetypes.Enque
 		BaseSHA:            strings.TrimSpace(req.BaseSHA),
 		TargetBranch:       targetBranch,
 		CandidateBranch:    cleanCandidate,
-		CandidateCommitSHA: strings.TrimSpace(req.CandidateCommitSHA),
+		CandidateCommitSHA: candidateCommitSHA,
 		Strategy:           string(git.NormalizeMergeStrategy(req.Strategy)),
 		Namespace:          strings.TrimSpace(req.Namespace),
 		RunOverrides:       maps.Clone(req.RunOverrides),
@@ -956,6 +960,7 @@ type ClientStub struct {
 	CancelByRun           func(context.Context, *mergetypes.CancelByRunReq) (*mergetypes.CancelByRunResp, error)
 	OnWorkerDead          func(context.Context, *registry.WorkerDeadNotification) (*mergetypes.OnWorkerDeadResp, error)
 	GetState              func(context.Context, *mergetypes.GetMergeStateReq) (*mergetypes.GetMergeStateResp, error)
+	Recover               func(context.Context, *mergetypes.RecoverReq) (*mergetypes.RecoverResp, error)
 }
 
 // Type implements actor.Client.
@@ -991,4 +996,9 @@ func ActorIDForTarget(repoURL, effectiveTargetBranch string) (string, error) {
 // TargetBranchForNode resolves the managed target branch of a merge node.
 func TargetBranchForNode(runID, mergeNodeCanonicalAddr string) (string, error) {
 	return mergetypes.EffectiveTargetBranch(runID, mergeNodeCanonicalAddr)
+}
+
+// ClaimKey exposes the deterministic registry claim key of one merge attempt.
+func ClaimKey(actorID, ticketID string, attempt uint64) string {
+	return mergedomain.ClaimKey(actorID, ticketID, attempt)
 }

@@ -195,6 +195,11 @@ type TaskDispatcherOptions struct {
 type DefaultTaskDispatcher struct {
 	opts TaskDispatcherOptions
 	wg   sync.WaitGroup
+	// refLocks serializes every Git push/promote execution per (normalized repo URL, target ref).
+	// Two promotions of the same shared work ref must never overlap, even when they belong to
+	// different nodes/epochs or arrive through different wake paths.
+	refMu    sync.Mutex
+	refLocks map[string]*sync.Mutex
 }
 
 // NewDefaultTaskDispatcher constructs a dispatcher bound to the given adapters.
@@ -202,7 +207,24 @@ func NewDefaultTaskDispatcher(opts TaskDispatcherOptions) *DefaultTaskDispatcher
 	if opts.Clock == nil {
 		opts.Clock = func() time.Time { return time.Now().UTC() }
 	}
-	return &DefaultTaskDispatcher{opts: opts}
+	return &DefaultTaskDispatcher{opts: opts, refLocks: make(map[string]*sync.Mutex)}
+}
+
+// lockRef takes the per-(repo, ref) execution lock and returns its release function.
+func (d *DefaultTaskDispatcher) lockRef(repoURL, ref string) func() {
+	if d == nil {
+		return func() {}
+	}
+	key := git.NormalizeRepoURL(repoURL) + "\x00" + strings.TrimPrefix(ref, "refs/heads/")
+	d.refMu.Lock()
+	mu := d.refLocks[key]
+	if mu == nil {
+		mu = &sync.Mutex{}
+		d.refLocks[key] = mu
+	}
+	d.refMu.Unlock()
+	mu.Lock()
+	return mu.Unlock
 }
 
 // Wait blocks until every dispatched task has reported its outcome. Production never waits; a test
@@ -306,6 +328,11 @@ func (d *DefaultTaskDispatcher) runGitOp(ctx context.Context, req GitTaskRequest
 	stepCtx, cancel := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
 	defer cancel()
 	switch req.Kind {
+	case GitOpPublishWorkPromotion, GitOpReconcileWorkPromotion, GitOpPublishAnchor:
+		release := d.lockRef(req.RepoURL, req.Ref)
+		defer release()
+	}
+	switch req.Kind {
 	case GitOpResolveRef, GitOpResolveInitialRef:
 		if d.opts.GitAdapter == nil {
 			out.ErrorMessage = "git adapter is not configured"
@@ -321,16 +348,28 @@ func (d *DefaultTaskDispatcher) runGitOp(ctx context.Context, req GitTaskRequest
 			return
 		}
 		out.ResolvedSHA = strings.TrimSpace(sha)
-	case GitOpPublishAnchor:
+	case GitOpPublishAnchor, GitOpPublishWorkPromotion:
 		anchorer, ok := d.opts.GitAdapter.(anchorCapableGit)
 		if !ok {
-			out.ErrorMessage = fmt.Sprintf("git adapter %T cannot publish base anchors", d.opts.GitAdapter)
+			out.ErrorMessage = fmt.Sprintf("git adapter %T cannot publish anchors or promotions", d.opts.GitAdapter)
 			return
 		}
 		if err := anchorer.AnchorBranchAtCommit(stepCtx, req.RepoURL, req.BaseSHA, req.Ref, req.ExpectedOldSHA, auth); err != nil {
-			out.ErrorMessage = fmt.Sprintf("anchor %s at %s: %v", req.BaseSHA, req.Ref, err)
+			out.ErrorMessage = fmt.Sprintf("publish %s at %s: %v", req.BaseSHA, req.Ref, err)
 			return
 		}
+	case GitOpReconcileWorkPromotion:
+		promoter, ok := d.opts.GitAdapter.(promotionCapableGit)
+		if !ok {
+			out.ErrorMessage = fmt.Sprintf("git adapter %T cannot reconcile work promotions", d.opts.GitAdapter)
+			return
+		}
+		tip, _, err := promoter.BranchContainsSHA(stepCtx, req.RepoURL, req.Ref, req.BaseSHA, auth)
+		if err != nil {
+			out.ErrorMessage = fmt.Sprintf("reconcile %s: %v", req.Ref, err)
+			return
+		}
+		out.ResolvedSHA = tip
 	default:
 		out.ErrorMessage = fmt.Sprintf("unsupported git op kind %q", req.Kind)
 	}
@@ -483,8 +522,11 @@ func (a *RunActor) OnGitTaskResult(ctx context.Context, req *GitTaskResultReq) (
 		return stale(st.Status)
 	}
 	op := *rec.PendingGitOp
+	// Work promotions are ref-scoped and deliberately outlive a node epoch bump: a rework must not
+	// invalidate the answer to a push that is already in flight. The unique token still fences every
+	// other operation.
 	if strings.TrimSpace(op.Token) == "" || op.Token != req.Token || op.Kind != req.Kind ||
-		op.NodeEpoch != rec.CurrentEpoch ||
+		(op.NodeEpoch != rec.CurrentEpoch && !isWorkPromotionKind(op.Kind)) ||
 		(req.Ref != "" && req.Ref != op.Ref) ||
 		(req.BaseSHA != "" && req.BaseSHA != op.BaseSHA) {
 		a.mu.Unlock()
@@ -493,6 +535,25 @@ func (a *RunActor) OnGitTaskResult(ctx context.Context, req *GitTaskResultReq) (
 	rec.PendingGitOp = nil
 
 	if req.ErrorMessage != "" {
+		if isWorkPromotionKind(req.Kind) {
+			// A failed/lost promotion never fails the run: the ref-scoped record keeps the desired
+			// commit, drops the in-flight flag, and the next pass reconciles and retries.
+			key := workPromotionKey(op.RepoURL, op.Ref)
+			if promo, ok := st.WorkPromotions[key]; ok {
+				promo.InFlightSHA = ""
+				promo.LastError = req.ErrorMessage
+				st.WorkPromotions[key] = promo
+			}
+			if err := a.saveStateLocked(ctx, st); err != nil {
+				a.mu.Unlock()
+				return nil, err
+			}
+			nodeStatus := rec.Status
+			runStatus := st.Status
+			a.mu.Unlock()
+			a.wakeReconcileAsync(ctx, "work_promotion_retry")
+			return &GitTaskResultResp{Accepted: true, RunStatus: runStatus, NodeStatus: nodeStatus}, nil
+		}
 		rec.Status = node.StatusFailed
 		rec.ErrorMessage = req.ErrorMessage
 		st.Status = RunStatusFailed
@@ -520,6 +581,22 @@ func (a *RunActor) OnGitTaskResult(ctx context.Context, req *GitTaskResultReq) (
 			rec.BaseAnchorPublished = true
 			// The lease is consumed by the confirmed push: the next move must be authorised afresh.
 			rec.BaseAnchorExpectedOldSHA = ""
+		}
+	case GitOpPublishWorkPromotion:
+		key := workPromotionKey(op.RepoURL, op.Ref)
+		if promo, ok := st.WorkPromotions[key]; ok && promo.InFlightSHA == op.BaseSHA {
+			promo.PromotedSHA = op.BaseSHA
+			promo.InFlightSHA = ""
+			promo.LastError = ""
+			st.WorkPromotions[key] = promo
+		}
+	case GitOpReconcileWorkPromotion:
+		key := workPromotionKey(op.RepoURL, op.Ref)
+		if promo, ok := st.WorkPromotions[key]; ok {
+			// The remote tip is authoritative after a lost callback.
+			promo.PromotedSHA = strings.TrimSpace(req.ResolvedSHA)
+			promo.InFlightSHA = ""
+			st.WorkPromotions[key] = promo
 		}
 	}
 	if err := a.saveStateLocked(ctx, st); err != nil {

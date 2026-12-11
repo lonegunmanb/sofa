@@ -103,7 +103,9 @@ type CandidateTicket struct {
 	BaseSHA         string `json:"base_sha,omitempty"`
 	TargetBranch    string `json:"target_branch"`
 	CandidateBranch string `json:"candidate_branch"`
-	// CandidateCommitSHA is the confirmed publication version Merge must integrate.
+	// CandidateCommitSHA is the publication-confirmed / control-plane-approved commit of
+	// CandidateBranch. Merge execution verifies the fetched ref against it before any
+	// rebase/merge/squash.
 	CandidateCommitSHA string `json:"candidate_commit_sha,omitempty"`
 	// Strategy is the normalized integration strategy (rebase, merge, squash).
 	Strategy        string                        `json:"strategy,omitempty"`
@@ -234,9 +236,9 @@ type EnqueueCandidateReq struct {
 	BaseSHA             string `json:"base_sha,omitempty"`
 	BranchPreRegistered bool   `json:"branch_pre_registered,omitempty"`
 	CandidateBranch     string `json:"candidate_branch"`
-	// CandidateCommitSHA is the exact commit the Publication state machine confirmed for this
-	// candidate branch. Merge must fetch the branch and reject a different tip.
-	CandidateCommitSHA string `json:"candidate_commit_sha,omitempty"`
+	// CandidateCommitSHA is the exact commit confirmed/approved for this candidate branch.
+	// Merge must fetch the branch and reject a different tip.
+	CandidateCommitSHA  string `json:"candidate_commit_sha,omitempty"`
 	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.
 	Strategy        string                        `json:"strategy,omitempty"`
 	Namespace       string                        `json:"namespace,omitempty"`
@@ -312,6 +314,19 @@ type GetMergeStateResp struct {
 	InFlight        *CandidateTicket  `json:"in_flight,omitempty"`
 	Queue           []CandidateTicket `json:"queue,omitempty"`
 	History         []CandidateTicket `json:"history,omitempty"`
+}
+
+// RecoverReq asks a MergeActor to reconcile a cold snapshot with its domain state.
+type RecoverReq struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// RecoverResp reports the repairs a cold-snapshot reconciliation applied.
+type RecoverResp struct {
+	Repaired        bool `json:"repaired"`
+	ReleasedClaims  int  `json:"released_claims,omitempty"`
+	RequeuedTickets int  `json:"requeued_tickets,omitempty"`
+	RestoredNotices int  `json:"restored_notices,omitempty"`
 }
 
 const mergeOutboxMessageIDPrefix = "merge-to-run:"

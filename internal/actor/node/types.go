@@ -195,6 +195,11 @@ type ArbitrationDecisionContext struct {
 	Expert2           *session.ArbitratorOpinion `json:"expert2,omitempty"`
 	IsOverrideConfirm bool                       `json:"is_override_confirm,omitempty"`
 	ResultJSON        json.RawMessage            `json:"result_json,omitempty"`
+	// The exact arbitration pause checkpoint fingerprint carried into approve_e2.
+	CheckpointSeq   uint64 `json:"checkpoint_seq,omitempty"`
+	FinalSHA        string `json:"final_sha,omitempty"`
+	HasArtifacts    bool   `json:"has_artifacts,omitempty"`
+	ArtifactsSHA256 string `json:"artifacts_sha256,omitempty"`
 }
 
 // TrapOption is one selectable answer of a `trap "human"` decision card.
@@ -792,6 +797,41 @@ type RegisterCheckpointBranchReq struct {
 	RepoURL string `json:"repo_url"`
 	Branch  string `json:"branch"`
 	BaseSHA string `json:"base_sha"`
+}
+
+// BindMigrationStartReq asks NodeActor to atomically bind the epoch's deterministic migration
+// start SHA and register the epoch checkpoint branch with BaseSHA=the same start.
+type BindMigrationStartReq struct {
+	Epoch   uint64 `json:"epoch"`
+	RepoURL string `json:"repo_url"`
+	Branch  string `json:"branch"`
+	BaseSHA string `json:"base_sha"`
+}
+
+// BindMigrationStartResp reports the first-writer-wins migration start for the epoch.
+type BindMigrationStartResp struct {
+	OK           bool   `json:"ok"`
+	StaleEpoch   bool   `json:"stale_epoch,omitempty"`
+	CurrentEpoch uint64 `json:"current_epoch,omitempty"`
+	BaseSHA      string `json:"base_sha,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	ErrorMessage string `json:"error_message,omitempty"`
+}
+
+// GetMigrationStartReq queries the migration start bound to one epoch.
+type GetMigrationStartReq struct {
+	Epoch uint64 `json:"epoch"`
+}
+
+// GetMigrationStartResp reports whether the epoch has a bound migration start.
+type GetMigrationStartResp struct {
+	OK           bool   `json:"ok"`
+	StaleEpoch   bool   `json:"stale_epoch,omitempty"`
+	CurrentEpoch uint64 `json:"current_epoch,omitempty"`
+	Bound        bool   `json:"bound,omitempty"`
+	BaseSHA      string `json:"base_sha,omitempty"`
+	ErrorCode    string `json:"error_code,omitempty"`
+	ErrorMessage string `json:"error_message,omitempty"`
 }
 
 // RegisterWorkBranchReq registers a final work branch before push.
