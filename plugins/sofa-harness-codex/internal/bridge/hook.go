@@ -57,8 +57,8 @@ func RunHookBridge(socket string, in io.Reader, out io.Writer) error {
 			return callErr
 		}
 		specific := map[string]any{"hookEventName": "PreToolUse"}
-		if context := strings.TrimSpace(resp.Context); context != "" {
-			specific["additionalContext"] = context
+		if resp.Context != "" {
+			specific["additionalContext"] = resp.Context
 		}
 		if !resp.Allow {
 			reason := strings.TrimSpace(resp.Reason)
