@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/blob"
+	"github.com/lonegunmanb/sofa/nib/blob"
 )
 
 const testDigestHeader = "X-Amz-Meta-Sofa-Sha256"

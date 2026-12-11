@@ -10,7 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	v4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/lonegunmanb/sofa/internal/blob"
+	"github.com/lonegunmanb/sofa/nib/blob"
 )
 
 // maxPresignTTL is the SigV4 limit for X-Amz-Expires (7 days).
