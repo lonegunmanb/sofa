@@ -111,3 +111,36 @@ def test_install_site_packages_pins_bundled_python_version(tmp_path: Path, monke
         assert "--python-version" in cmd, f"missing --python-version in {cmd}"
         idx = cmd.index("--python-version")
         assert cmd[idx + 1] == mod.PYTHON_VERSION, f"expected {mod.PYTHON_VERSION}, got {cmd}"
+
+
+def test_provision_interpreter_cross_builds_via_uv_install_dir(tmp_path: Path, monkeypatch) -> None:
+    import importlib.util
+
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "build_linux_bundle.py"
+    spec = importlib.util.spec_from_file_location("build_linux_bundle", script_path)
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    recorded: list[list[str]] = []
+    monkeypatch.setattr(mod, "_uv", lambda: "uv")
+    monkeypatch.setattr(mod.tempfile, "gettempdir", lambda: str(tmp_path))
+
+    def fake_run(cmd: list[str]) -> None:
+        recorded.append(list(cmd))
+        install_dir = Path(cmd[cmd.index("--install-dir") + 1])
+        py_tree = install_dir / f"cpython-{mod.PYTHON_VERSION}.16-macos-aarch64-none"
+        (py_tree / "bin").mkdir(parents=True, exist_ok=True)
+        (py_tree / "bin" / "python3").write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(mod, "_run", fake_run)
+
+    # Pick a target guaranteed to differ from the current host OS.
+    target_os = "darwin" if sys.platform != "darwin" else "linux"
+    result = mod.provision_interpreter(target_os, "arm64", None)
+    assert result.is_dir()
+    assert (result / "bin").is_dir()
+    assert len(recorded) == 1
+    cmd = recorded[0]
+    assert cmd[:4] == ["uv", "python", "install", "--no-bin"]
+    assert mod.uv_python_request(target_os, "arm64") in cmd

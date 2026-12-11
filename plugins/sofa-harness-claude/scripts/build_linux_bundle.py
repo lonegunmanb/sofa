@@ -23,6 +23,7 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -43,6 +44,16 @@ PYTHON_PLATFORMS = {
     ("darwin", "arm64"): "aarch64-apple-darwin",
     ("windows", "amd64"): "x86_64-pc-windows-msvc",
     ("windows", "arm64"): "aarch64-pc-windows-msvc",
+}
+
+# `uv python install` target requests for cross-platform standalone CPython downloads.
+UV_PYTHON_TARGETS = {
+    ("linux", "amd64"): f"cpython-{PYTHON_VERSION}-linux-x86_64-gnu",
+    ("linux", "arm64"): f"cpython-{PYTHON_VERSION}-linux-aarch64-gnu",
+    ("darwin", "amd64"): f"cpython-{PYTHON_VERSION}-macos-x86_64-none",
+    ("darwin", "arm64"): f"cpython-{PYTHON_VERSION}-macos-aarch64-none",
+    ("windows", "amd64"): f"cpython-{PYTHON_VERSION}-windows-x86_64-none",
+    ("windows", "arm64"): f"cpython-{PYTHON_VERSION}-windows-aarch64-none",
 }
 
 RUNNER_SOURCE = '''"""Bundle-local entrypoint: vendor site-packages onto sys.path."""
@@ -158,25 +169,52 @@ def _uv_env() -> dict[str, str]:
     return env
 
 
+def uv_python_request(target_os: str, target_arch: str) -> str:
+    try:
+        return UV_PYTHON_TARGETS[(target_os, target_arch)]
+    except KeyError:
+        raise BundleError(f"unsupported target {target_os}/{target_arch}") from None
+
+
+def _is_standalone_python_dir(path: Path) -> bool:
+    return (path / "bin").is_dir() or (path / "python.exe").exists()
+
+
 def provision_interpreter(target_os: str, target_arch: str, python_root: Path | None) -> Path:
     """Return a standalone CPython tree for the target platform."""
     if python_root is not None:
         python_root = Path(python_root)
-        if not (python_root / "bin").is_dir() and not (python_root / "python.exe").exists():
+        if not _is_standalone_python_dir(python_root):
             raise BundleError(f"--python-root {python_root} is not a standalone CPython tree")
         return python_root
 
+    uv = _uv()
     host_os = {"linux": "linux", "darwin": "darwin", "win32": "windows"}.get(sys.platform, sys.platform)
     host_arch = "arm64" if platform.machine().lower() in {"arm64", "aarch64"} else "amd64"
     if (target_os, target_arch) != (host_os, host_arch):
-        raise BundleError(
-            f"cross-building {target_os}/{target_arch} from {host_os}/{host_arch} requires "
-            "--python-root pointing at a standalone CPython for the target platform "
-            "(uv python install only provisions the host platform)"
+        request = uv_python_request(target_os, target_arch)
+        install_dir = Path(tempfile.gettempdir()) / "sofa-claude-python" / f"{target_os}_{target_arch}"
+        install_dir.mkdir(parents=True, exist_ok=True)
+        _run([uv, "python", "install", "--no-bin", "--install-dir", str(install_dir), request])
+        candidates = sorted(
+            (
+                entry
+                for entry in install_dir.iterdir()
+                if entry.is_dir()
+                and not entry.is_symlink()
+                and entry.name.startswith(f"cpython-{PYTHON_VERSION}.")
+                and _is_standalone_python_dir(entry)
+            ),
+            reverse=True,
         )
+        if not candidates:
+            raise BundleError(
+                f"uv python install succeeded for {request} in {install_dir}, "
+                "but no standalone CPython directory was found"
+            )
+        return candidates[0]
 
-    uv = _uv()
-    _run([uv, "python", "install", PYTHON_VERSION])
+    _run([uv, "python", "install", "--no-bin", PYTHON_VERSION])
     probe = subprocess.run(
         [uv, "python", "find", PYTHON_VERSION],
         check=True,
