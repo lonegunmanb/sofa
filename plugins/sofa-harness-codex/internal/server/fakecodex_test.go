@@ -33,6 +33,10 @@ const fakeTurnInputEnv = "SOFA_FAKE_TURN_INPUT"
 // thread/fork payloads so tests can pin codex's hook trust configuration.
 const fakeThreadParamsEnv = "SOFA_FAKE_THREAD_PARAMS"
 
+// fakeEnvDumpEnv, when set, dumps the child process environment to that path so
+// tests can pin the variables a session forwards to codex.
+const fakeEnvDumpEnv = "SOFA_FAKE_ENV_DUMP"
+
 // fakeForkEnv, when set, makes thread/fork fail with the given message so the
 // harness SESSION_NOT_FOUND mapping can be exercised.
 const fakeForkEnv = "SOFA_FAKE_FORK_ERROR"
@@ -55,6 +59,9 @@ func TestMain(m *testing.M) {
 func runFakeAppServer() {
 	if path := os.Getenv(fakeArgvEnv); path != "" {
 		_ = os.WriteFile(path, []byte(strings.Join(os.Args, "\n")), 0o600)
+	}
+	if path := os.Getenv(fakeEnvDumpEnv); path != "" {
+		_ = os.WriteFile(path, []byte(strings.Join(os.Environ(), "\n")), 0o600)
 	}
 	in := bufio.NewReader(os.Stdin)
 	out := bufio.NewWriter(os.Stdout)

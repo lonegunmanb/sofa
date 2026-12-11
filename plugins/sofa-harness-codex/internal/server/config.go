@@ -36,6 +36,42 @@ type codexConfig struct {
 	MCPServers []*harnessv1.MCPServerConfig
 }
 
+// codexShellEnvInherit keeps codex's shell environment broad enough that
+// forwarded non-credential harness_env entries (HTTP_PROXY/HTTPS_PROXY/NO_PROXY
+// and custom variables) are visible to codex child shells. Credentials never
+// reach the codex process at all (sanitizeChildEnv/forwardHarnessEnv), so the
+// broad inherit is safe; the excludes below are the second line of defence.
+const codexShellEnvInherit = "all"
+
+// codexShellEnvExcludes lists the variables that must never be visible to a
+// codex child shell. Only names and globs travel here, never a value, so no
+// secret can leak through config.toml or a `-c` command line. SOFA_TOOL_* is
+// deliberately absent: the out-of-band tool IPC channel depends on it.
+var codexShellEnvExcludes = []string{
+	"SOFA_CODEX_PROVIDER_API_KEY",
+	"SOFA_CODEX_PROVIDER_AUTHORIZATION",
+	"SOFA_MCP_BRIDGE_TOKEN",
+	"CODEX_HOME",
+	"OPENAI_API_KEY",
+	"OPENAI_BASE_URL",
+	"AZURE_OPENAI_API_KEY",
+	"CODEX_API_KEY",
+	"*_KEY",
+	"*_TOKEN",
+	"*_SECRET",
+}
+
+// shellEnvironmentPolicy renders the [shell_environment_policy] table shared by
+// render() and overrideArgs().
+func shellEnvironmentPolicy() string {
+	var b strings.Builder
+	b.WriteString("[shell_environment_policy]\n")
+	b.WriteString("inherit = " + tomlString(codexShellEnvInherit) + "\n")
+	b.WriteString("ignore_default_excludes = false\n")
+	b.WriteString("exclude = " + tomlStringArray(codexShellEnvExcludes) + "\n")
+	return b.String()
+}
+
 // render produces the config.toml body.
 func (c codexConfig) render() string {
 	var b strings.Builder
@@ -57,6 +93,8 @@ func (c codexConfig) render() string {
 	}
 	b.WriteString("approval_policy = \"never\"\n")
 	b.WriteString("hide_agent_reasoning = false\n")
+	b.WriteString("\n")
+	b.WriteString(shellEnvironmentPolicy())
 	b.WriteString("\n[features]\nhooks = true\n")
 	if table := c.providerTable(); table != "" {
 		b.WriteString("\n")
@@ -296,6 +334,9 @@ func (c codexConfig) overrideArgs(rogueNames []string) []string {
 	override("approval_policy", `"never"`)
 	override("hide_agent_reasoning", "false")
 	override("features.hooks", "true")
+	override("shell_environment_policy.inherit", tomlString(codexShellEnvInherit))
+	override("shell_environment_policy.ignore_default_excludes", "false")
+	override("shell_environment_policy.exclude", tomlStringArray(codexShellEnvExcludes))
 
 	override("mcp_servers.sofa.command", tomlString(c.Executable))
 	override("mcp_servers.sofa.args", tomlStringArray([]string{"--mcp-stdio-bridge", "--socket", c.SocketPath}))

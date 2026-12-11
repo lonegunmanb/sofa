@@ -78,6 +78,45 @@ func isScrubbedEnvKey(key string) bool {
 	return false
 }
 
+// forwardHarnessEnv keeps the harness_env entries that may be handed to the
+// codex child process. Credential-bearing keys are owned by resolveAuth and
+// CODEX_HOME selects the codex state directory, so neither may travel here; the
+// remaining entries (HTTP_PROXY/HTTPS_PROXY/NO_PROXY and custom non-sensitive
+// flags) let codex reach the operator's egress proxy just like the claude
+// harness does with its non-sensitive harness_env inheritance.
+func forwardHarnessEnv(env map[string]string) map[string]string {
+	if len(env) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(env))
+	for key, value := range env {
+		trimmed := strings.TrimSpace(key)
+		if trimmed == "" || strings.ContainsAny(trimmed, "=\x00") {
+			continue
+		}
+		if isScrubbedEnvKey(trimmed) || isAuthGovernedEnvKey(trimmed) || strings.ContainsRune(value, 0) {
+			continue
+		}
+		out[trimmed] = value
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// authGovernedEnvKeys lists the variables whose value resolveAuth and the
+// session locator decide, never harness_env.
+var authGovernedEnvKeys = map[string]struct{}{
+	"CODEX_HOME": {},
+}
+
+// isAuthGovernedEnvKey reports whether resolveAuth exclusively owns key.
+func isAuthGovernedEnvKey(key string) bool {
+	_, governed := authGovernedEnvKeys[strings.ToUpper(strings.TrimSpace(key))]
+	return governed
+}
+
 // mergeEnv overlays extra variables onto a sanitized base environment.
 func mergeEnv(base []string, extra map[string]string) []string {
 	merged := make(map[string]string, len(base)+len(extra))
