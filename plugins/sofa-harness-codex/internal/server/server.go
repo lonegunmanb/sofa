@@ -214,6 +214,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 		hostTools:    filterHostTools(req.GetHostTools(), req.GetAvailableTools(), req.GetExcludedTools()),
 		readOnly:     sandboxMode == "read-only",
 		sandbox:      sandboxMode,
+		scrubber:     scrubberForSession(req, auth),
 		toolNames:    map[string]string{},
 		hookPosted:   map[string]bool{},
 		hookDeclined: map[string]bool{},
@@ -516,16 +517,18 @@ type session struct {
 	turnDone chan appserver.TurnCompleted
 	turnErrs chan appserver.ErrorNotification
 
-	eventsMu          sync.Mutex
-	finalText         strings.Builder
-	msgID             string
-	toolNames         map[string]string
-	hookConfig        map[string]any
-	hookPosted        map[string]bool
-	hookDeclined      map[string]bool
-	hookSeen          map[string]bool
-	hookMissingWarned map[string]bool
-	stateMu           sync.Mutex
+	eventsMu           sync.Mutex
+	finalText          strings.Builder
+	msgID              string
+	scrubber           *secretScrubber
+	toolNames          map[string]string
+	toolOutputStreamed map[string]bool
+	hookConfig         map[string]any
+	hookPosted         map[string]bool
+	hookDeclined       map[string]bool
+	hookSeen           map[string]bool
+	hookMissingWarned  map[string]bool
+	stateMu            sync.Mutex
 }
 
 // beginTurn installs the streaming state for one turn.
@@ -548,6 +551,7 @@ func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router 
 	s.hookDeclined = map[string]bool{}
 	s.hookSeen = map[string]bool{}
 	s.hookMissingWarned = map[string]bool{}
+	s.toolOutputStreamed = map[string]bool{}
 	s.mu().Unlock()
 }
 
@@ -735,6 +739,24 @@ func (s *session) handleNotification(note appserver.Notification) {
 			e.MessageId = delta.ItemID
 			e.Text = delta.Delta
 		})
+	case "item/commandExecution/outputDelta", "execCommandOutputDelta",
+		"item/fileChange/outputDelta", "applyPatchOutputDelta":
+		var delta appserver.ToolOutputDelta
+		if err := json.Unmarshal(note.Params, &delta); err != nil {
+			return
+		}
+		text := delta.TextDelta()
+		if text == "" || delta.ItemID == "" {
+			return
+		}
+		toolName := s.toolNameFor(delta.ItemID, outputDeltaToolName(note.Method))
+		s.markToolOutputStreamed(delta.ItemID)
+		_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
+			e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT
+			e.ToolCallId = delta.ItemID
+			e.ToolName = toolName
+			e.Text = s.scrubText(text)
+		})
 	case "item/started", "item/completed":
 		var payload appserver.ItemNotification
 		if err := json.Unmarshal(note.Params, &payload); err != nil {
@@ -788,27 +810,72 @@ func (s *session) handleItem(started bool, item appserver.ThreadItem) {
 		s.toolNames[item.ID] = toolName
 		s.stateMu.Unlock()
 		args := item.Arguments
-		if len(args) == 0 && len(item.Command) > 0 {
-			args = item.Command
+		text := ""
+		switch item.Type {
+		case "commandExecution":
+			args, text = commandExecutionObservability(item)
+		case "fileChange":
+			args, text = fileChangeObservability(item)
+		case "mcpToolCall":
+			if summary := mcpArgumentsSummary(item.Arguments); summary != "" {
+				text = "arguments: " + summary
+			}
 		}
+		args = s.scrubBytes(args)
+		text = s.scrubText(text)
 		_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
 			e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_START
 			e.ToolCallId = item.ID
 			e.ToolName = toolName
 			e.ArgumentsJson = args
+			e.Text = text
 		})
 		return
+	}
+
+	if (item.Type == "commandExecution" || item.Type == "fileChange") && !s.toolOutputWasStreamed(item.ID) {
+		if aggregate := aggregatedToolOutput(item); aggregate != "" {
+			s.markToolOutputStreamed(item.ID)
+			text := s.scrubText(aggregate)
+			_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
+				e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT
+				e.ToolCallId = item.ID
+				e.ToolName = toolName
+				e.Text = text
+			})
+		}
+	}
+
+	failed, failure := toolFailure(item)
+	text := ""
+	switch item.Type {
+	case "commandExecution":
+		if code := commandExitCode(item); code != nil {
+			text = fmt.Sprintf("exit code %d", *code)
+		} else if failed {
+			text = failure
+		}
+	case "fileChange":
+		_, text = fileChangeObservability(item)
+		if failed {
+			text = strings.TrimSpace(text + " - " + failure)
+		}
+	case "mcpToolCall":
+		if failed {
+			text = failure
+		}
 	}
 	_ = s.emitEvent(func(e *harnessv1.SessionEvent) {
 		e.Kind = harnessv1.SessionEventKind_SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
 		e.ToolCallId = item.ID
 		e.ToolName = toolName
-		e.ResultJson = item.Output
-		if unsuccessfulToolStatus(item.Status) {
-			e.ErrorMessage = "tool execution " + item.Status
+		e.ResultJson = s.scrubBytes(completionResultJSON(item))
+		e.Text = s.scrubText(text)
+		if failed {
+			e.ErrorMessage = s.scrubText(failure)
 		}
 	})
-	if !started && unsuccessfulToolStatus(item.Status) && s.shouldReportFailedTool(item.ID) {
+	if failed && s.shouldReportFailedTool(item.ID) {
 		succeeded := false
 		s.afterToolAsync(controlRequest{
 			Op:        opPostToolUse,
@@ -816,7 +883,7 @@ func (s *session) handleItem(started bool, item appserver.ThreadItem) {
 			CallID:    item.ID,
 			HookID:    item.ID,
 			Succeeded: &succeeded,
-			Error:     "codex tool execution " + item.Status,
+			Error:     s.scrubText(failure),
 		})
 	}
 }

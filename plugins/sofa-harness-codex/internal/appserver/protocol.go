@@ -174,17 +174,46 @@ type Turn struct {
 
 // ThreadItem is the subset of codex thread items the harness consumes.
 type ThreadItem struct {
-	ID        string          `json:"id"`
-	Type      string          `json:"type"`
-	Text      string          `json:"text,omitempty"`
-	Command   json.RawMessage `json:"command,omitempty"`
-	Changes   json.RawMessage `json:"changes,omitempty"`
-	Server    string          `json:"server,omitempty"`
-	Tool      string          `json:"tool,omitempty"`
-	Status    string          `json:"status,omitempty"`
-	Arguments json.RawMessage `json:"arguments,omitempty"`
-	Output    json.RawMessage `json:"output,omitempty"`
-	Query     string          `json:"query,omitempty"`
+	ID               string          `json:"id"`
+	Type             string          `json:"type"`
+	Text             string          `json:"text,omitempty"`
+	Command          json.RawMessage `json:"command,omitempty"`
+	Cwd              string          `json:"cwd,omitempty"`
+	Changes          json.RawMessage `json:"changes,omitempty"`
+	Server           string          `json:"server,omitempty"`
+	Tool             string          `json:"tool,omitempty"`
+	Status           string          `json:"status,omitempty"`
+	Arguments        json.RawMessage `json:"arguments,omitempty"`
+	Output           json.RawMessage `json:"output,omitempty"`
+	ExitCode         *int            `json:"exitCode,omitempty"`
+	AggregatedOutput *string         `json:"aggregatedOutput,omitempty"`
+	ErrMsg           string          `json:"errMsg,omitempty"`
+	Error            json.RawMessage `json:"error,omitempty"`
+	Query            string          `json:"query,omitempty"`
+}
+
+// ToolOutputDelta is the item/{commandExecution,fileChange}/outputDelta
+// notification payload. Codex has used both delta and chunk field names while
+// the app-server protocol evolved, so the struct accepts either and callers use
+// TextDelta to pick the first non-empty value.
+type ToolOutputDelta struct {
+	ThreadID string `json:"threadId"`
+	TurnID   string `json:"turnId"`
+	ItemID   string `json:"itemId"`
+	Delta    string `json:"delta,omitempty"`
+	Chunk    string `json:"chunk,omitempty"`
+	Text     string `json:"text,omitempty"`
+	Output   string `json:"output,omitempty"`
+}
+
+// TextDelta returns the first non-empty output fragment in the payload.
+func (d ToolOutputDelta) TextDelta() string {
+	for _, text := range []string{d.Delta, d.Chunk, d.Text, d.Output} {
+		if text != "" {
+			return text
+		}
+	}
+	return ""
 }
 
 // AgentMessageDelta is the item/agentMessage/delta notification payload.
