@@ -43,6 +43,19 @@
       "cfg_file": "verification/tla/generated/ProcessRegistry.cfg",
       "artifact_sha256": "2de41010039fa3885493236def45c5c93f3334e2022af44c441aa01488091939",
       "distinct_states": 85140
+    },
+    "Publication": {
+      "kind": "single",
+      "actors": [
+        "PublicationActor"
+      ],
+      "source_specs": [
+        "contracts/actors/publication_spec.go"
+      ],
+      "tla_file": "verification/tla/generated/Publication.tla",
+      "cfg_file": "verification/tla/generated/Publication.cfg",
+      "artifact_sha256": "73c266435188b3091e8b4c1de6fd9a867dec6be9e23b7fa4627e2b18ab3850d3",
+      "distinct_states": 1161057
     }
   }
 }
