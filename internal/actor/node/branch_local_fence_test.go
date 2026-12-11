@@ -333,3 +333,81 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 	require.NotEqual(t, -1, firstEvent)
 	assert.Less(t, firstBranch, firstEvent, "branch registration must reach the RunActor before the node event")
 }
+
+// TestNodeActor_AsyncCandidateBindingRegistersExactCandidateKind covers the slice-108b local fence:
+// an async node registers its own candidate ref without an upward RPC, stamps the candidate kind on
+// the snapshot, rejects a foreign candidate leaf/epoch locally, and converges the Run ledger kind.
+func TestNodeActor_AsyncCandidateBindingRegistersExactCandidateKind(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	const (
+		runID    = "run-108b-candidate"
+		nodeAddr = "worker.fence.candidate"
+		repo     = "https://example.com/fenced-candidate.git"
+	)
+	rig := newTestRig(t, runID, nodeAddr)
+	runStub := &branchLedgerRunStub{runID: runID, ledger: git.NewLedger(git.SourceRef{URL: repo, Branch: "main"})}
+	invoker := &branchFenceInvoker{
+		actorID:    rig.actorID,
+		runID:      runID,
+		run:        runStub,
+		branchGate: make(chan struct{}),
+	}
+	bus, err := relay.NewInMemoryBus(relay.NewTurnLockedInvoker(invoker))
+	require.NoError(t, err)
+	defer bus.Close()
+	actor := node.NewNodeActor(node.Options{
+		ConfigResolver:    rig.cfg,
+		SlotManager:       rig.slots,
+		WorkerDispatcher:  rig.workers,
+		RunNotifier:       rig.runNotify,
+		ReminderScheduler: rig.reminders,
+		RelayPublisher:    bus,
+	})
+	actor.SetID(rig.actorID)
+	actor.SetStateManager(rig.sm)
+	invoker.setActor(actor)
+
+	startReq := baseStartReq(runID, nodeAddr)
+	startReq.RepoURL = repo
+	startReq.ProtectedSources = []git.SourceRef{{URL: repo, Branch: "main"}}
+	startResp, err := actor.StartOrResume(ctx, startReq)
+	require.NoError(t, err)
+	require.True(t, startResp.Accepted)
+	waitBusIdle(t, bus)
+
+	live := readLiveNodeState(t, actor)
+	candidate := git.CandidateBranchName(runID, nodeAddr, live.CurrentEpoch)
+	resp, err := actor.RegisterWorkBranch(ctx, &node.RegisterWorkBranchReq{
+		Epoch: live.CurrentEpoch, RepoURL: repo, Branch: candidate, BaseSHA: sha1,
+	})
+	require.NoError(t, err)
+	require.True(t, resp.OK, "own candidate branch must register locally: %+v", resp)
+
+	mismatched, err := actor.RegisterWorkBranch(ctx, &node.RegisterWorkBranchReq{
+		Epoch: live.CurrentEpoch, RepoURL: repo, Branch: git.CandidateBranchName(runID, "worker.someone.else", live.CurrentEpoch), BaseSHA: sha1,
+	})
+	require.NoError(t, err)
+	assert.False(t, mismatched.OK)
+	assert.Equal(t, "BRANCH_OWNERSHIP_CONFLICT", mismatched.ErrorCode)
+
+	stale, err := actor.RegisterWorkBranch(ctx, &node.RegisterWorkBranchReq{
+		Epoch: live.CurrentEpoch + 1, RepoURL: repo, Branch: git.CandidateBranchName(runID, nodeAddr, live.CurrentEpoch+1), BaseSHA: sha1,
+	})
+	require.NoError(t, err)
+	assert.False(t, stale.OK)
+	assert.Equal(t, "STALE_EPOCH", stale.ErrorCode)
+
+	close(invoker.branchGate)
+	waitBusIdle(t, bus)
+	entry, ok := runStub.lookup(repo, candidate)
+	require.True(t, ok)
+	assert.Equal(t, git.KindCandidateBranch, entry.Kind)
+	assert.Equal(t, nodeAddr, entry.OwnerNode)
+
+	pauseResp, err := actor.PauseNode(ctx, &node.PauseNodeReq{Force: true, Reason: "candidate snapshot"})
+	require.NoError(t, err)
+	require.Len(t, pauseResp.RegisteredBranches, 1)
+	assert.Equal(t, candidate, pauseResp.RegisteredBranches[0].Branch)
+	assert.Equal(t, git.KindCandidateBranch, pauseResp.RegisteredBranches[0].Kind)
+}

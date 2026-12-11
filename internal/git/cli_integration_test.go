@@ -730,7 +730,7 @@ func TestCLIAdapterIntegrateCandidateIntegration(t *testing.T) {
 
 	t.Run("rebase keeps linear single-parent history", func(t *testing.T) {
 		workDir := filepath.Join(t.TempDir(), "integrate-rebase")
-		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", StrategyRebase, workDir, AuthConfig{})
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", "", StrategyRebase, workDir, AuthConfig{})
 		require.NoError(t, err)
 		require.False(t, out.Conflicted)
 		require.Equal(t, targetSHA, out.TargetSHA)
@@ -743,9 +743,28 @@ func TestCLIAdapterIntegrateCandidateIntegration(t *testing.T) {
 		require.Equal(t, targetSHA, parents[1])
 	})
 
+	t.Run("approved candidate sha mismatch is rejected before integration", func(t *testing.T) {
+		workDir := filepath.Join(t.TempDir(), "integrate-mismatch")
+		wrong := strings.Repeat("f", 40)
+		_, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", wrong, StrategyRebase, workDir, AuthConfig{})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "candidate commit mismatch")
+	})
+
+	t.Run("approved candidate sha integrates the verified commit", func(t *testing.T) {
+		workDir := filepath.Join(t.TempDir(), "integrate-approved")
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", cleanCandidateSHA, StrategyMerge, workDir, AuthConfig{})
+		require.NoError(t, err)
+		require.False(t, out.Conflicted)
+		parents := strings.Fields(runTestGit(t, workDir, "rev-list", "--parents", "-n", "1", "HEAD"))
+		require.Len(t, parents, 3)
+		require.Equal(t, cleanCandidateSHA, parents[2],
+			"the integration must use the fetched, verified candidate commit")
+	})
+
 	t.Run("merge produces a two-parent merge commit", func(t *testing.T) {
 		workDir := filepath.Join(t.TempDir(), "integrate-merge")
-		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", StrategyMerge, workDir, AuthConfig{})
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", "", StrategyMerge, workDir, AuthConfig{})
 		require.NoError(t, err)
 		require.False(t, out.Conflicted)
 		require.Equal(t, targetSHA, out.TargetSHA)
@@ -762,7 +781,7 @@ func TestCLIAdapterIntegrateCandidateIntegration(t *testing.T) {
 
 	t.Run("merge of an already-contained candidate is an explicit no-op", func(t *testing.T) {
 		workDir := filepath.Join(t.TempDir(), "integrate-merge-noop")
-		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_contained", StrategyMerge, workDir, AuthConfig{})
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_contained", "", StrategyMerge, workDir, AuthConfig{})
 		require.NoError(t, err)
 		require.False(t, out.Conflicted)
 		require.Equal(t, targetSHA, out.TargetSHA)
@@ -777,7 +796,7 @@ func TestCLIAdapterIntegrateCandidateIntegration(t *testing.T) {
 
 	t.Run("merge conflict reports files and leaves a clean worktree", func(t *testing.T) {
 		workDir := filepath.Join(t.TempDir(), "integrate-merge-conflict")
-		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_conflict", StrategyMerge, workDir, AuthConfig{})
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_conflict", "", StrategyMerge, workDir, AuthConfig{})
 		require.NoError(t, err)
 		require.True(t, out.Conflicted)
 		require.Equal(t, targetSHA, out.TargetSHA)
@@ -791,7 +810,7 @@ func TestCLIAdapterIntegrateCandidateIntegration(t *testing.T) {
 
 	t.Run("squash collapses candidate commits into one single-parent commit", func(t *testing.T) {
 		workDir := filepath.Join(t.TempDir(), "integrate-squash")
-		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_multi", StrategySquash, workDir, AuthConfig{})
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_multi", "", StrategySquash, workDir, AuthConfig{})
 		require.NoError(t, err)
 		require.False(t, out.Conflicted)
 		require.Equal(t, targetSHA, out.TargetSHA)
@@ -829,7 +848,7 @@ func TestCLIAdapterIntegrateCandidateIntegration(t *testing.T) {
 			runTestGit(t, workDir, "log", "-1", "--format=%ct"))
 
 		repeatDir := filepath.Join(t.TempDir(), "integrate-squash-repeat")
-		repeatOut, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_multi", StrategySquash, repeatDir, AuthConfig{})
+		repeatOut, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_multi", "", StrategySquash, repeatDir, AuthConfig{})
 		require.NoError(t, err)
 		require.False(t, repeatOut.Conflicted)
 		require.Equal(t, out.RebasedSHA, repeatOut.RebasedSHA,
@@ -838,7 +857,7 @@ func TestCLIAdapterIntegrateCandidateIntegration(t *testing.T) {
 
 	t.Run("squash of an already-contained candidate is a no-op", func(t *testing.T) {
 		workDir := filepath.Join(t.TempDir(), "integrate-squash-noop")
-		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_contained", StrategySquash, workDir, AuthConfig{})
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_contained", "", StrategySquash, workDir, AuthConfig{})
 		require.NoError(t, err)
 		require.False(t, out.Conflicted)
 		require.Equal(t, targetSHA, out.TargetSHA)
@@ -851,7 +870,7 @@ func TestCLIAdapterIntegrateCandidateIntegration(t *testing.T) {
 
 	t.Run("squash conflict reports files and leaves a clean worktree", func(t *testing.T) {
 		workDir := filepath.Join(t.TempDir(), "integrate-squash-conflict")
-		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_conflict", StrategySquash, workDir, AuthConfig{})
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_conflict", "", StrategySquash, workDir, AuthConfig{})
 		require.NoError(t, err)
 		require.True(t, out.Conflicted)
 		require.Equal(t, targetSHA, out.TargetSHA)
@@ -873,7 +892,7 @@ func TestCLIAdapterIntegrateCandidateIntegration(t *testing.T) {
 		t.Setenv("HOME", home)
 
 		workDir := filepath.Join(t.TempDir(), "integrate-merge-commit-failure")
-		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", StrategyMerge, workDir, AuthConfig{})
+		out, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", "", StrategyMerge, workDir, AuthConfig{})
 		require.Error(t, err, "a failed merge commit finalization must propagate the Git error")
 		require.Contains(t, err.Error(), "git merge")
 		require.False(t, out.Conflicted)
@@ -886,7 +905,7 @@ func TestCLIAdapterIntegrateCandidateIntegration(t *testing.T) {
 
 	t.Run("unknown strategy is rejected", func(t *testing.T) {
 		workDir := filepath.Join(t.TempDir(), "integrate-unknown")
-		_, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", MergeStrategy("fast-forward"), workDir, AuthConfig{})
+		_, err := adapter.IntegrateCandidate(ctx, bareDir, "main", "feat_clean", "", MergeStrategy("fast-forward"), workDir, AuthConfig{})
 		require.ErrorContains(t, err, "unsupported merge strategy")
 	})
 }

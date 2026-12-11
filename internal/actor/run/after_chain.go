@@ -969,6 +969,12 @@ func (a *RunActor) planAfterStepDispatchesLocked(st *persistedRunState, loaded *
 		if rec == nil || !afterStepHostKind(rec.Kind) || len(rec.AfterSteps) == 0 || !rec.AfterChainArmed {
 			continue
 		}
+		if a.opts.TaskDispatcher != nil && !workPromotionPublished(st, rec) {
+			// Async after steps execute on a detached goroutine that can outlive this pass, so they
+			// must wait for the promotion callback. In synchronous mode the promotion publication
+			// runs before the planned after-step fan-out below, so planning may proceed.
+			continue
+		}
 		if err := a.planAfterStepsForHostLocked(st, loaded, canon, rec, res); err != nil {
 			return err
 		}

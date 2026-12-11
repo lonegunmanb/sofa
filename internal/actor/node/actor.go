@@ -2241,9 +2241,15 @@ func (a *NodeActor) RegisterCheckpointBranch(ctx context.Context, req *RegisterC
 	return a.registerManagedBranch(ctx, req.Epoch, req.RepoURL, req.Branch, req.BaseSHA, git.KindCheckpointBranch)
 }
 
-// RegisterWorkBranch enforces epoch fencing and registers the node's final work_branch via RunNotifier before push.
+// RegisterWorkBranch enforces epoch fencing and registers the node's final branch via RunNotifier
+// before push. A `sofa/candidate/` ref is a per-epoch candidate publication; everything else keeps
+// the historical shared work-branch kind.
 func (a *NodeActor) RegisterWorkBranch(ctx context.Context, req *RegisterWorkBranchReq) (*EpochFencedResp, error) {
-	return a.registerManagedBranch(ctx, req.Epoch, req.RepoURL, req.Branch, req.BaseSHA, git.KindWorkBranch)
+	kind := git.KindWorkBranch
+	if git.IsCandidateBranch(req.Branch) {
+		kind = git.KindCandidateBranch
+	}
+	return a.registerManagedBranch(ctx, req.Epoch, req.RepoURL, req.Branch, req.BaseSHA, kind)
 }
 
 func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, repoURL, branch, baseSHA string, kind git.BranchKind) (*EpochFencedResp, error) {
@@ -2274,6 +2280,10 @@ func (a *NodeActor) registerManagedBranch(ctx context.Context, reqEpoch uint64, 
 	}
 	if reqEpoch != state.CurrentEpoch {
 		resp := staleEpochResp(state.CurrentEpoch)
+		a.mu.Unlock()
+		return resp, nil
+	}
+	if resp := validateOwnedManagedBranchName(state.RunID, state.NodeAddr, cleanBranch, kind, reqEpoch); resp != nil {
 		a.mu.Unlock()
 		return resp, nil
 	}
@@ -2402,6 +2412,32 @@ func (a *NodeActor) asyncBranchOutbox() bool {
 	return a.relayPublisher != nil || a.clientProvider != nil
 }
 
+// validateOwnedManagedBranchName enforces the exact deterministic name of a node-owned work or
+// candidate branch. It is shared by the inline and async registration paths so neither can accept a
+// hand-built prefix or another node's ref.
+func validateOwnedManagedBranchName(runID, nodeAddr, cleanBranch string, kind git.BranchKind, epoch uint64) *EpochFencedResp {
+	var expected string
+	switch kind {
+	case git.KindWorkBranch:
+		// A non-managed branch keeps the historical path: the Run notifier decides whether it is a
+		// protected source or a plain ownership conflict, so the protected-source verdict is not
+		// masked by the exact-name rule.
+		if !strings.HasPrefix(cleanBranch, "sofa/work/") {
+			return nil
+		}
+		expected = git.WorkBranchName(runID, nodeAddr)
+	case git.KindCandidateBranch:
+		expected = git.CandidateBranchName(runID, nodeAddr, epoch)
+	default:
+		return nil
+	}
+	if cleanBranch != expected {
+		return errorResp(errCodeBranchOwnershipConflict, fmt.Sprintf("branch %q is not the managed branch %q of node %q",
+			cleanBranch, expected, nodeAddr))
+	}
+	return nil
+}
+
 // validateLocalManagedBranch applies the epoch fence, the protected-source/base-SHA fencing and the
 // exact managed-branch ownership rule of the Run ledger inside the node's own turn. It returns nil
 // when the registration is legal.
@@ -2413,6 +2449,8 @@ func (a *NodeActor) validateLocalManagedBranch(state persistedNodeState, repoURL
 	switch kind {
 	case git.KindWorkBranch:
 		expected = git.WorkBranchName(state.RunID, state.NodeAddr)
+	case git.KindCandidateBranch:
+		expected = git.CandidateBranchName(state.RunID, state.NodeAddr, reqEpoch)
 	case git.KindCheckpointBranch:
 		expected = git.CheckpointBranchName(state.RunID, state.NodeAddr, reqEpoch)
 	default:
@@ -5694,7 +5732,21 @@ func collectRegisteredBranchesLocked(state *persistedNodeState) []git.BranchEntr
 		}
 	}
 	appendEntries(state.RegisteredCheckpointBranches, git.KindCheckpointBranch)
-	appendEntries(state.RegisteredWorkBranches, git.KindWorkBranch)
+	for _, entry := range state.RegisteredWorkBranches {
+		kind := git.KindWorkBranch
+		if git.IsCandidateBranch(entry.Branch) {
+			kind = git.KindCandidateBranch
+		}
+		out = append(out, git.BranchEntry{
+			RepoURL:    entry.RepoURL,
+			Branch:     entry.Branch,
+			BaseSHA:    entry.BaseSHA,
+			Kind:       kind,
+			OwnerNode:  state.NodeAddr,
+			Epoch:      entry.Epoch,
+			Registered: true,
+		})
+	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].RepoURL != out[j].RepoURL {
 			return out[i].RepoURL < out[j].RepoURL

@@ -710,7 +710,7 @@ func (g *fakeGitAdapter) RebaseCandidate(_ context.Context, _, _, _, _ string, _
 	return git.RebaseOutcome{}, nil
 }
 
-func (g *fakeGitAdapter) IntegrateCandidate(_ context.Context, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
+func (g *fakeGitAdapter) IntegrateCandidate(_ context.Context, _, _, _, _ string, _ git.MergeStrategy, _ string, _ git.AuthConfig) (git.RebaseOutcome, error) {
 	return git.RebaseOutcome{}, nil
 }
 
@@ -1526,7 +1526,8 @@ output "merged_branch" {
 	enq := h.mergeCtrl.enqueuedSnapshots()
 	require.Len(t, enq, 1, "k1 must stream into MergeActor immediately before k2/k3 finish")
 	assert.Equal(t, k1Addr, enq[0].SourceNodeAddr)
-	assert.Equal(t, k1Branch, enq[0].CandidateBranch)
+	assert.Equal(t, git.CandidateBranchName(h.runID, k1Addr, 1), enq[0].CandidateBranch)
+	assert.Equal(t, shaW1, enq[0].CandidateCommitSHA)
 	assert.Equal(t, node.StatusRunning, h.nodeCtrl.snapshot(h.runID, k3Addr).status, "slot freed by k1 must dispatch k3")
 
 	// Complete k2 and k3 -> both stream into MergeActor.
@@ -1669,7 +1670,8 @@ output "integrated" {
 	for _, e := range enq {
 		byMerge[e.MergeNodeAddr] = e
 		assert.Equal(t, "worker.b", e.SourceNodeAddr)
-		assert.Equal(t, bBranch, e.CandidateBranch)
+		assert.Equal(t, git.CandidateBranchName(h.runID, "worker.b", 1), e.CandidateBranch)
+		assert.Equal(t, shaW2, e.CandidateCommitSHA)
 		assert.Equal(t, git.BaseBranchName(h.runID, e.MergeNodeAddr), e.BasedSource,
 			"the merge base must be the merge node's durable anti-GC anchor, never the candidate branch")
 		assert.Equal(t, shaW1, e.BaseSHA, "the merge base SHA must be pinned")

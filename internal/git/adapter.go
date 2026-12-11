@@ -55,7 +55,7 @@ type Adapter interface {
 	SquashCommitsSinceBase(ctx context.Context, workspaceDir, baseSHA, headSHA, message string) (squashedSHA string, squashed bool, err error)
 	DeleteRemoteBranch(ctx context.Context, repoURL, remoteBranch string, auth AuthConfig) error
 	RebaseCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, workDir string, auth AuthConfig) (RebaseOutcome, error)
-	IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error)
+	IntegrateCandidate(ctx context.Context, repoURL, targetBranch, candidateBranch, candidateCommitSHA string, strategy MergeStrategy, workDir string, auth AuthConfig) (RebaseOutcome, error)
 }
 
 // QCBoundary is the pre-round restore anchor of one audited container QC window.

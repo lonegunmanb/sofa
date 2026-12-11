@@ -551,6 +551,9 @@ type MergeCandidateRequest struct {
 	BasedSource     string
 	BaseSHA         string
 	CandidateBranch string
+	// CandidateCommitSHA is the control-plane-approved commit of CandidateBranch. When set it is
+	// verified against the fetched ref before any integration work happens.
+	CandidateCommitSHA string
 	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.
 	Strategy      string
 	Auth          git.AuthConfig
@@ -958,7 +961,11 @@ func (c *LocalNodeControlPlane) RegisterWorkBranch(ctx context.Context, epoch ui
 		}
 	}
 	if c.ledger != nil {
-		if err := c.ledger.Register(repoURL, cleanBranch, baseSHA, git.KindWorkBranch, c.ownerNode, epoch); err != nil {
+		kind := git.KindWorkBranch
+		if git.IsCandidateBranch(cleanBranch) {
+			kind = git.KindCandidateBranch
+		}
+		if err := c.ledger.Register(repoURL, cleanBranch, baseSHA, kind, c.ownerNode, epoch); err != nil {
 			return err
 		}
 	}

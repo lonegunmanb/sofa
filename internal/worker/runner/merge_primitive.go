@@ -130,7 +130,7 @@ func ExecuteMergeCandidate(ctx context.Context, req MergeCandidateRequest) (Merg
 	}()
 
 	strategy := git.NormalizeMergeStrategy(req.Strategy)
-	rebaseOut, err := req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, strategy, tempWorkDir, req.Auth)
+	rebaseOut, err := req.GitAdapter.IntegrateCandidate(ctx, req.RepoURL, targetBranch, req.CandidateBranch, req.CandidateCommitSHA, strategy, tempWorkDir, req.Auth)
 	if err != nil {
 		return MergeCandidateResult{}, fmt.Errorf("integrate candidate %q onto %q with strategy %q: %w", req.CandidateBranch, targetBranch, strategy, err)
 	}

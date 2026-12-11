@@ -477,7 +477,7 @@ serialized_worker "impl" {
 		5*time.Second, 2*time.Millisecond, "the completed chain must enqueue exactly one merge candidate")
 	snap := h.mergeCtrl.enqueuedSnapshots()[0]
 	assert.Equal(t, serializedParent, snap.SourceNodeAddr, "the chain feeds the merge as one source")
-	assert.Equal(t, git.WorkBranchName(h.runID, serializedAddr("slice-1")), snap.CandidateBranch,
+	assert.Equal(t, git.CandidateBranchName(h.runID, serializedAddr("slice-1"), 1), snap.CandidateBranch,
 		"the merge consumes the LAST slice's published branch")
 
 	// A merge rework has no NodeActor to talk to: the coordinator stays untouched and only the
@@ -811,5 +811,5 @@ func TestRunActor_SerializedWorkerMergeReworkReenqueuesWithAdvancedEpoch(t *test
 	assert.Equal(t, uint64(2), reworked.SourceEpoch,
 		"the re-published chain must be enqueued under the advanced SourceEpoch")
 	assert.Equal(t, serializedParent, reworked.SourceNodeAddr)
-	assert.Equal(t, git.WorkBranchName(h.runID, sliceAddr), reworked.CandidateBranch)
+	assert.Equal(t, git.CandidateBranchName(h.runID, sliceAddr, 2), reworked.CandidateBranch)
 }

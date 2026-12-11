@@ -1547,28 +1547,37 @@ func (r *WorkerRunner) publishWorkBranch(
 		}
 	}
 
-	workBranch := git.WorkBranchName(req.RunID, req.NodeAddr)
+	candidateBranch := git.CandidateBranchName(req.RunID, req.NodeAddr, req.Epoch)
 	// Squash before branch registration/push so only the single squashed commit is published.
 	squashMsg := formatSquashCommitMessage(req.RunID, req.NodeAddr, req.Epoch, baseSHA, finalCommitSHA)
 	publishSHA, _, err := r.deps.GitAdapter.SquashCommitsSinceBase(ctx, workspaceDir, baseSHA, finalCommitSHA, squashMsg)
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
-	if err := r.deps.ControlPlane.RegisterWorkBranch(ctx, req.Epoch, req.RepoURL, workBranch, baseSHA); err != nil {
+	if err := r.deps.ControlPlane.RegisterWorkBranch(ctx, req.Epoch, req.RepoURL, candidateBranch, baseSHA); err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
-	existingTip, _, err := r.deps.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, workBranch, publishSHA, req.Auth)
+	// A worker only ever writes its own epoch-scoped candidate ref. The ref is create-only: an
+	// absent tip is pushed with no lease, an identical tip is an idempotent no-op, and a different
+	// tip is a hard conflict - a candidate ref is never moved by a worker.
+	existingTip, _, err := r.deps.GitAdapter.BranchContainsSHA(ctx, req.RepoURL, candidateBranch, publishSHA, req.Auth)
 	if err != nil {
 		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
-	if existingTip != publishSHA {
-		if err := r.deps.GitAdapter.PushCommit(ctx, workspaceDir, req.RepoURL, workBranch, publishSHA, existingTip, req.Auth); err != nil {
+	switch existingTip {
+	case "":
+		if err := r.deps.GitAdapter.PushCommit(ctx, workspaceDir, req.RepoURL, candidateBranch, publishSHA, "", req.Auth); err != nil {
 			return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 		}
+	case publishSHA:
+		// Idempotent replay: the candidate already serves exactly the squashed commit.
+	default:
+		err := fmt.Errorf("candidate branch %q already exists at %s; refusing to move it to %s", candidateBranch, existingTip, publishSHA)
+		return NodeOutcome{Status: StatusFailed, FailureReason: err.Error()}, err
 	}
 	return NodeOutcome{
 		Status:     StatusSucceeded,
-		WorkBranch: workBranch,
+		WorkBranch: candidateBranch,
 		CommitSHA:  publishSHA,
 		ResultJSON: append([]byte(nil), resultJSON...),
 		Artifacts:  slices.Clone(publishedArts),

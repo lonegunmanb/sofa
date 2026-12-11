@@ -73,15 +73,20 @@ type captureTaskDispatcher struct {
 	mu         sync.Mutex
 	invoker    run.RunCallbackInvoker
 	autoAnchor bool
-	git        []run.GitTaskRequest
-	afters     []run.AfterStepTaskRequest
-	polls      []run.TrapPollTaskRequest
+	// holdWorkPromotions keeps work promotion/reconcile ops suspended so a test can drive the
+	// ref-scoped state machine (lost callback, ls-remote convergence) explicitly.
+	holdWorkPromotions bool
+	git                []run.GitTaskRequest
+	afters             []run.AfterStepTaskRequest
+	polls              []run.TrapPollTaskRequest
 }
 
 func (d *captureTaskDispatcher) DispatchGitOp(ctx context.Context, req run.GitTaskRequest) {
 	d.mu.Lock()
 	d.git = append(d.git, req)
-	auto := d.autoAnchor && req.Kind == run.GitOpPublishAnchor
+	auto := d.autoAnchor && (req.Kind == run.GitOpPublishAnchor ||
+		(!d.holdWorkPromotions &&
+			(req.Kind == run.GitOpPublishWorkPromotion || req.Kind == run.GitOpReconcileWorkPromotion)))
 	invoker := d.invoker
 	d.mu.Unlock()
 	if !auto || invoker == nil {
