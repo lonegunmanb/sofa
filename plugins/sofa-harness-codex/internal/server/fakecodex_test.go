@@ -29,6 +29,10 @@ const fakeArgvEnv = "SOFA_FAKE_ARGV"
 // pin the input items a session sends, including injected system instructions.
 const fakeTurnInputEnv = "SOFA_FAKE_TURN_INPUT"
 
+// fakeThreadParamsEnv, when set, append-dumps thread/start, thread/resume, and
+// thread/fork payloads so tests can pin codex's hook trust configuration.
+const fakeThreadParamsEnv = "SOFA_FAKE_THREAD_PARAMS"
+
 // fakeForkEnv, when set, makes thread/fork fail with the given message so the
 // harness SESSION_NOT_FOUND mapping can be exercised.
 const fakeForkEnv = "SOFA_FAKE_FORK_ERROR"
@@ -63,6 +67,21 @@ func runFakeAppServer() {
 	notify := func(method string, params any) {
 		writeFrame(map[string]any{"method": method, "params": params})
 	}
+	recordThreadParams := func(method string, params json.RawMessage) {
+		path := os.Getenv(fakeThreadParamsEnv)
+		if path == "" {
+			return
+		}
+		fh, openErr := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if openErr != nil {
+			return
+		}
+		_ = json.NewEncoder(fh).Encode(map[string]any{
+			"method": method,
+			"params": json.RawMessage(params),
+		})
+		_ = fh.Close()
+	}
 	for {
 		line, err := in.ReadBytes('\n')
 		trimmed := strings.TrimSpace(string(line))
@@ -77,6 +96,7 @@ func runFakeAppServer() {
 				case "initialize":
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{"userAgent": "fake-codex/0"}})
 				case "thread/start":
+					recordThreadParams(frame.Method, frame.Params)
 					writeFrame(map[string]any{"id": frame.ID, "result": map[string]any{
 						"thread":         map[string]any{"id": "thread-fake"},
 						"model":          "fake-model",
@@ -85,6 +105,7 @@ func runFakeAppServer() {
 						"approvalPolicy": "never",
 					}})
 				case "thread/resume":
+					recordThreadParams(frame.Method, frame.Params)
 					var params struct {
 						ThreadID string `json:"threadId"`
 					}
@@ -98,6 +119,7 @@ func runFakeAppServer() {
 						"thread": map[string]any{"id": params.ThreadID},
 					}})
 				case "thread/fork":
+					recordThreadParams(frame.Method, frame.Params)
 					var params struct {
 						ThreadID string `json:"threadId"`
 					}
@@ -154,6 +176,23 @@ func scriptTurn(notify func(string, any)) {
 		return
 	case "slow":
 		time.Sleep(1500 * time.Millisecond)
+		notify("turn/completed", map[string]any{
+			"threadId": "thread-fake",
+			"turn":     map[string]any{"id": "turn-fake", "status": "completed"},
+		})
+		return
+	case "failed-shell":
+		notify("item/started", map[string]any{
+			"threadId": "thread-fake", "turnId": "turn-fake",
+			"item": map[string]any{"id": "item-failed", "type": "commandExecution",
+				"command": json.RawMessage(`["false"]`), "status": "inProgress"},
+		})
+		notify("item/completed", map[string]any{
+			"threadId": "thread-fake", "turnId": "turn-fake",
+			"item": map[string]any{"id": "item-failed", "type": "commandExecution",
+				"command": json.RawMessage(`["false"]`), "status": "failed",
+				"output": json.RawMessage(`{"exitCode":1}`)},
+		})
 		notify("turn/completed", map[string]any{
 			"threadId": "thread-fake",
 			"turn":     map[string]any{"id": "turn-fake", "status": "completed"},

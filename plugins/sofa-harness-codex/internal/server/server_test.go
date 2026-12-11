@@ -173,6 +173,65 @@ func TestOpenSessionResumeExistingThread(t *testing.T) {
 	}
 }
 
+func TestOpenSessionTrustsConfiguredHooksForEveryThreadLifecycle(t *testing.T) {
+	t.Setenv(fakeThreadParamsEnv, filepath.Join(t.TempDir(), "thread-params.jsonl"))
+	srv := newTestServer(t)
+	req := testProviderRequest(t)
+
+	first := openTestSession(t, srv, req)
+	if first.GetError() != nil {
+		t.Fatalf("create session: %v", first.GetError())
+	}
+
+	resume := testProviderRequest(t)
+	resume.SessionStoreDirectory = req.SessionStoreDirectory
+	resume.ResumeSessionId = first.GetSessionId()
+	if resp := openTestSession(t, srv, resume); resp.GetError() != nil {
+		t.Fatalf("resume session: %v", resp.GetError())
+	}
+
+	fork := testProviderRequest(t)
+	fork.SessionStoreDirectory = req.SessionStoreDirectory
+	fork.ForkFromSessionId = first.GetSessionId()
+	if resp := openTestSession(t, srv, fork); resp.GetError() != nil {
+		t.Fatalf("fork session: %v", resp.GetError())
+	}
+
+	payload, err := os.ReadFile(os.Getenv(fakeThreadParamsEnv))
+	if err != nil {
+		t.Fatalf("read thread params: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(payload)), "\n")
+	if len(lines) != 3 {
+		t.Fatalf("thread lifecycle frames = %d, want 3: %s", len(lines), payload)
+	}
+	for _, line := range lines {
+		var frame struct {
+			Method string `json:"method"`
+			Params struct {
+				Config map[string]any `json:"config"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal([]byte(line), &frame); err != nil {
+			t.Fatalf("decode thread params %q: %v", line, err)
+		}
+		states, ok := frame.Params.Config["hooks.state"].(map[string]any)
+		if !ok || len(states) != 2 {
+			t.Fatalf("%s config = %+v, want two trusted hook states", frame.Method, frame.Params.Config)
+		}
+		for key, raw := range states {
+			state, ok := raw.(map[string]any)
+			hash, hasHash := state["trusted_hash"].(string)
+			if !ok || !hasHash || !strings.HasPrefix(hash, "sha256:") {
+				t.Fatalf("%s state %q = %+v, want trusted_hash", frame.Method, key, raw)
+			}
+		}
+		if _, bypassed := frame.Params.Config["bypass_hook_trust"]; bypassed {
+			t.Fatalf("%s must trust only sofa hooks, not bypass hook trust globally", frame.Method)
+		}
+	}
+}
+
 // TestOpenSessionOutlivesTheRequestContext guards a regression where the app
 // server child was spawned with the gRPC request context, so the runtime killed
 // codex the moment OpenSession returned and every later turn/start failed with
@@ -420,6 +479,37 @@ func TestPreToolUseGateRoundTrip(t *testing.T) {
 		t.Fatalf("deny reason = %q", response.Reason)
 	}
 	<-done
+}
+
+func TestFailedShellReportsPostToolUseFailure(t *testing.T) {
+	t.Setenv(fakeTurnEnv, "failed-shell")
+	srv := newTestServer(t)
+	opened := openTestSession(t, srv, testProviderRequest(t))
+	if opened.GetError() != nil {
+		t.Fatalf("OpenSession: %v", opened.GetError())
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	stream := newFakeStream(ctx)
+	stream.in <- &harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_StartTurn{
+		StartTurn: &harnessv1.StartTurnRequest{SessionId: opened.GetSessionId(), TurnId: "turn-1", Prompt: "run false"},
+	}}
+	done := make(chan error, 1)
+	go func() { done <- srv.RunTurn(stream) }()
+
+	frame := stream.waitFrame(t, func(f *harnessv1.PluginTurnFrame) bool {
+		return f.GetPostToolUse() != nil
+	})
+	post := frame.GetPostToolUse()
+	if post.GetToolCallId() != "item-failed" || post.GetSucceeded() {
+		t.Fatalf("post tool use = %+v, want failed item-failed", post)
+	}
+	stream.in <- &harnessv1.HostTurnFrame{Payload: &harnessv1.HostTurnFrame_PostToolUseAck{
+		PostToolUseAck: &harnessv1.PostToolUseAck{HookCallId: post.GetHookCallId()},
+	}}
+	if err := <-done; err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
 }
 
 // TestPreToolUseSkipsHostTools proves host tools never traverse agent gates.

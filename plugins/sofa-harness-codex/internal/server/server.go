@@ -205,16 +205,18 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 	}
 
 	sess := &session{
-		server:    s,
-		dir:       sessDir,
-		home:      home,
-		codexBin:  codexBin,
-		execPath:  execPath,
-		cwd:       cwd,
-		hostTools: filterHostTools(req.GetHostTools(), req.GetAvailableTools(), req.GetExcludedTools()),
-		readOnly:  sandboxMode == "read-only",
-		sandbox:   sandboxMode,
-		toolNames: map[string]string{},
+		server:       s,
+		dir:          sessDir,
+		home:         home,
+		codexBin:     codexBin,
+		execPath:     execPath,
+		cwd:          cwd,
+		hostTools:    filterHostTools(req.GetHostTools(), req.GetAvailableTools(), req.GetExcludedTools()),
+		readOnly:     sandboxMode == "read-only",
+		sandbox:      sandboxMode,
+		toolNames:    map[string]string{},
+		hookPosted:   map[string]bool{},
+		hookDeclined: map[string]bool{},
 	}
 	if br, brokerErr := startBroker(sess, filepath.Join(sessDir, "run")); brokerErr != nil {
 		_ = os.RemoveAll(sessDir)
@@ -238,7 +240,8 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 		cfg.Provider = &auth.Provider
 	}
 	appArgs := []string{"app-server"}
-	if auth.CodexHome != "" || forkID != "" {
+	useOverrideArgs := auth.CodexHome != "" || forkID != ""
+	if useOverrideArgs {
 		// Host login and native forks reuse a CODEX_HOME that sofa does not own
 		// (the operator's ~/.codex, or the source session's directory that a
 		// fork must leave byte-identical), so session settings travel as -c
@@ -249,6 +252,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 		return &harnessv1.OpenSessionResponse{Error: errorDetail(
 			harnessv1.ErrorCategory_ERROR_CATEGORY_INTERNAL, 500, "write codex config: %v", err)}, nil
 	}
+	sess.hookConfig = cfg.trustedHookConfig(home, useOverrideArgs)
 
 	env := mergeEnv(sanitizeChildEnv(os.Environ()), auth.ExtraEnv)
 	env = mergeEnv(env, map[string]string{"CODEX_HOME": home, "RUST_LOG": "error", "RUST_BACKTRACE": "0"})
@@ -299,6 +303,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 			Cwd:            cwd,
 			ApprovalPolicy: "never",
 			Sandbox:        sandboxMode,
+			Config:         sess.hookConfig,
 		}
 		if err := client.Call(initCtx, "thread/resume", resumeParams, &resumedThread); err != nil {
 			sess.cleanup()
@@ -324,6 +329,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 			DeveloperInstructions: req.GetSystemPrompt(),
 			ApprovalPolicy:        "never",
 			Sandbox:               sandboxMode,
+			Config:                sess.hookConfig,
 		}
 		if err := client.Call(initCtx, "thread/fork", forkParams, &forked); err != nil {
 			sess.cleanup()
@@ -353,6 +359,7 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 			DeveloperInstructions: req.GetSystemPrompt(),
 			ApprovalPolicy:        "never",
 			Sandbox:               sandboxMode,
+			Config:                sess.hookConfig,
 		}
 		if err := client.Call(initCtx, "thread/start", startParams, &started); err != nil {
 			sess.cleanup()
@@ -509,11 +516,14 @@ type session struct {
 	turnDone chan appserver.TurnCompleted
 	turnErrs chan appserver.ErrorNotification
 
-	eventsMu  sync.Mutex
-	finalText strings.Builder
-	msgID     string
-	toolNames map[string]string
-	stateMu   sync.Mutex
+	eventsMu     sync.Mutex
+	finalText    strings.Builder
+	msgID        string
+	toolNames    map[string]string
+	hookConfig   map[string]any
+	hookPosted   map[string]bool
+	hookDeclined map[string]bool
+	stateMu      sync.Mutex
 }
 
 // beginTurn installs the streaming state for one turn.
@@ -532,6 +542,8 @@ func (s *session) beginTurn(stream harnessv1.AgentHarness_RunTurnServer, router 
 	s.mu().Lock()
 	s.router = router
 	s.turnID = turnID
+	s.hookPosted = map[string]bool{}
+	s.hookDeclined = map[string]bool{}
 	s.mu().Unlock()
 }
 
@@ -791,6 +803,17 @@ func (s *session) handleItem(started bool, item appserver.ThreadItem) {
 			e.ErrorMessage = "tool execution failed"
 		}
 	})
+	if !started && item.Status == "failed" && s.shouldReportFailedTool(item.ID) {
+		succeeded := false
+		_ = s.afterTool(context.Background(), controlRequest{
+			Op:        opPostToolUse,
+			Tool:      toolName,
+			CallID:    item.ID,
+			HookID:    item.ID,
+			Succeeded: &succeeded,
+			Error:     "codex tool execution failed",
+		})
+	}
 }
 
 // finishTurn builds the final result for a completed turn.
@@ -953,6 +976,11 @@ func (s *session) gateTool(ctx context.Context, req controlRequest) controlRespo
 
 	select {
 	case decision := <-ch:
+		if !decision.GetAllow() {
+			s.stateMu.Lock()
+			s.hookDeclined[req.CallID] = true
+			s.stateMu.Unlock()
+		}
 		return controlResponse{
 			Allow:       decision.GetAllow(),
 			Reason:      decision.GetDenyReason(),
@@ -973,6 +1001,7 @@ func (s *session) afterTool(_ context.Context, req controlRequest) controlRespon
 	if name == "" || isHostTool(name) || s.findHostTool(name) != nil {
 		return controlResponse{OK: true}
 	}
+	s.markHookPosted(req.CallID)
 	router := s.currentRouter()
 	if router == nil {
 		return controlResponse{OK: true}
@@ -1002,6 +1031,28 @@ func (s *session) afterTool(_ context.Context, req controlRequest) controlRespon
 	case <-router.closedCh():
 	}
 	return controlResponse{OK: true}
+}
+
+func (s *session) markHookPosted(callID string) {
+	if callID == "" {
+		return
+	}
+	s.stateMu.Lock()
+	s.hookPosted[callID] = true
+	s.stateMu.Unlock()
+}
+
+func (s *session) shouldReportFailedTool(callID string) bool {
+	if callID == "" {
+		return false
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.hookPosted[callID] || s.hookDeclined[callID] {
+		return false
+	}
+	s.hookPosted[callID] = true
+	return true
 }
 
 func (s *session) currentRouter() *turnRouter {
