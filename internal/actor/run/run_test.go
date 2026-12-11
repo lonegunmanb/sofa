@@ -421,11 +421,18 @@ type fakeMergeController struct {
 	mu            sync.Mutex
 	enqueued      []merge.EnqueueCandidateReq
 	cancelCalls   []merge.CancelByRunReq
+	recoverCalls  []mergeRecoverCall
 	targetStates  map[string]*merge.GetMergeStateResp
 	enqueueHook   func(req merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error, bool)
 	enqueueCalls  int
 	getStateCalls int
 	getStateHook  func()
+}
+
+type mergeRecoverCall struct {
+	repoURL      string
+	targetBranch string
+	req          merge.RecoverReq
 }
 
 func newFakeMergeController() *fakeMergeController {
@@ -488,6 +495,13 @@ func (f *fakeMergeController) CancelByRun(_ context.Context, _, _ string, req *m
 	return &merge.CancelByRunResp{CancelledPending: 1}, nil
 }
 
+func (f *fakeMergeController) Recover(_ context.Context, repoURL, effectiveTargetBranch string, req *merge.RecoverReq) (*merge.RecoverResp, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.recoverCalls = append(f.recoverCalls, mergeRecoverCall{repoURL: repoURL, targetBranch: effectiveTargetBranch, req: *req})
+	return &merge.RecoverResp{Repaired: true}, nil
+}
+
 func (f *fakeMergeController) GetMergeState(_ context.Context, repoURL, effectiveTargetBranch string) (*merge.GetMergeStateResp, error) {
 	f.mu.Lock()
 	f.getStateCalls++
@@ -535,6 +549,12 @@ func (f *fakeMergeController) cancelSnapshots() []merge.CancelByRunReq {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return slices.Clone(f.cancelCalls)
+}
+
+func (f *fakeMergeController) recoverSnapshots() []mergeRecoverCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.Clone(f.recoverCalls)
 }
 
 type fakeGitAdapter struct {

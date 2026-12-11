@@ -1879,6 +1879,7 @@ type ClientStub struct {
 	CancelByRun           func(context.Context, *CancelByRunReq) (*CancelByRunResp, error)
 	OnWorkerDead          func(context.Context, *registry.WorkerDeadNotification) (*OnWorkerDeadResp, error)
 	GetState              func(context.Context, *GetMergeStateReq) (*GetMergeStateResp, error)
+	Recover               func(context.Context, *RecoverReq) (*RecoverResp, error)
 }
 
 // Type implements actor.Client.

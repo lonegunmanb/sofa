@@ -1858,6 +1858,15 @@ type mergeReworkAdvanceAction struct {
 	reason         string
 }
 
+// mergeRecoverAction asks a target MergeActor to reconcile a cold snapshot. The
+// RunActor collects it under its own lock but executes it outside, so the
+// cross-actor RPC never extends the critical section.
+type mergeRecoverAction struct {
+	repoURL        string
+	targetBranch   string
+	mergeCanonAddr string
+}
+
 type cancelMergeAction struct {
 	repoURL      string
 	targetBranch string
@@ -2056,6 +2065,28 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 			}
 		}
 		a.mu.Unlock()
+
+		// A cold Run reconciliation heals every non-terminal merge target before any new work
+		// competes for the same slot. These are cross-actor RPCs and therefore never run inside
+		// the Run lock; a temporary failure is retried by the next reconcile reminder.
+		if a.opts.MergeController != nil && len(planResult.mergeRecoveries) > 0 {
+			reason := "run-reconcile"
+			if req != nil && strings.TrimSpace(req.Reason) != "" {
+				reason = req.Reason
+			}
+			for _, recovery := range planResult.mergeRecoveries {
+				stepCtx, cancelStep := protocol.NewStepContext(ctx, protocol.DefaultStepRPCTimeout)
+				_, recErr := a.opts.MergeController.Recover(stepCtx, recovery.repoURL, recovery.targetBranch, &merge.RecoverReq{Reason: reason})
+				cancelStep()
+				if recErr != nil {
+					slog.Warn("run: merge cold recovery failed",
+						"run_id", st.RunID,
+						"merge_node", recovery.mergeCanonAddr,
+						"target_branch", recovery.targetBranch,
+						"error", recErr)
+				}
+			}
+		}
 
 		// Queued reservations whose step is gone go back before any new dispatch competes for
 		// capacity; the call is outside the lock because it is a registry RPC.
@@ -2522,6 +2553,7 @@ func (a *RunActor) startOrResumeNode(ctx context.Context, runID string, act disp
 type reconcilePlanResult struct {
 	dispatches       []dispatchNodeAction
 	enqueues         []enqueueMergeAction
+	mergeRecoveries  []mergeRecoverAction
 	reworkAdvances   []mergeReworkAdvanceAction
 	fallbackAdvances []fallbackAdvanceAction
 	afterDispatches  []afterStepDispatch
@@ -2555,6 +2587,29 @@ type reconcilePlanResult struct {
 	// topology holds the graph expansions discovered while planning. They are published only
 	// after the actor mutex is released so no bus call ever runs inside the critical section.
 	topology []topologySnapshot
+}
+
+// addMergeRecovery records one target MergeActor cold-snapshot reconciliation,
+// deduplicated by repository and effective target branch.
+func (r *reconcilePlanResult) addMergeRecovery(repoURL, targetBranch, mergeCanonAddr string) {
+	if r == nil {
+		return
+	}
+	repoURL = strings.TrimSpace(repoURL)
+	targetBranch = strings.TrimSpace(targetBranch)
+	if repoURL == "" || targetBranch == "" {
+		return
+	}
+	for _, existing := range r.mergeRecoveries {
+		if existing.repoURL == repoURL && existing.targetBranch == targetBranch {
+			return
+		}
+	}
+	r.mergeRecoveries = append(r.mergeRecoveries, mergeRecoverAction{
+		repoURL:        repoURL,
+		targetBranch:   targetBranch,
+		mergeCanonAddr: mergeCanonAddr,
+	})
 }
 
 // addTopologyNode records one expanded instance under its reason so the reconciler can publish a
@@ -3459,6 +3514,10 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		}
 	}
 
+	if mergeRecoveryNeeded(rec) {
+		res.addMergeRecovery(repoURL, effectiveTarget, rec.CanonicalAddress)
+	}
+
 	for source, track := range rec.MergeCandidates {
 		if track.State != protocol.MergeTrackReworkAdvancing || track.TargetSourceEpoch == 0 {
 			continue
@@ -3473,6 +3532,23 @@ func (a *RunActor) reconcileMergeNodeLocked(
 		})
 	}
 	return nil
+}
+
+// mergeRecoveryNeeded reports whether a merge node still owns an in-flight
+// candidate track. A cold control-plane restart has no guarantee that any
+// reminder, enqueue or worker report will ever touch that track again, so the
+// RunActor proactively drives MergeActor.Recover once per reconcile pass.
+func mergeRecoveryNeeded(rec *nodeStateRecord) bool {
+	if rec == nil {
+		return false
+	}
+	for _, track := range rec.MergeCandidates {
+		switch track.State {
+		case protocol.MergeTrackEnqueuing, protocol.MergeTrackEnqueued, protocol.MergeTrackReworkAdvancing:
+			return true
+		}
+	}
+	return false
 }
 
 func mergeEventForTicketStatus(status merge.TicketStatus) protocol.MergeEvent {

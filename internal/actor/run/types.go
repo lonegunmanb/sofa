@@ -1073,6 +1073,8 @@ type MergeController interface {
 	EnqueueCandidate(ctx context.Context, repoURL, effectiveTargetBranch string, req *merge.EnqueueCandidateReq) (*merge.EnqueueCandidateResp, error)
 	CancelByRun(ctx context.Context, repoURL, effectiveTargetBranch string, req *merge.CancelByRunReq) (*merge.CancelByRunResp, error)
 	GetMergeState(ctx context.Context, repoURL, effectiveTargetBranch string) (*merge.GetMergeStateResp, error)
+	// Recover reconciles a cold MergeActor snapshot during Run startup reconciliation.
+	Recover(ctx context.Context, repoURL, effectiveTargetBranch string, req *merge.RecoverReq) (*merge.RecoverResp, error)
 }
 
 // OperatorIndex updates the global OperatorActor index on Run transitions and deletion.
@@ -1554,6 +1556,14 @@ func (m *daprMergeController) GetMergeState(ctx context.Context, repoURL, effect
 		return nil, err
 	}
 	return stub.GetState(ctx, &merge.GetMergeStateReq{})
+}
+
+func (m *daprMergeController) Recover(ctx context.Context, repoURL, effectiveTargetBranch string, req *merge.RecoverReq) (*merge.RecoverResp, error) {
+	stub, err := m.stub(repoURL, effectiveTargetBranch)
+	if err != nil {
+		return nil, err
+	}
+	return stub.Recover(ctx, req)
 }
 
 type daprOperatorIndex struct {

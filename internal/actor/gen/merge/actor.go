@@ -954,6 +954,7 @@ type ClientStub struct {
 	CancelByRun           func(context.Context, *mergetypes.CancelByRunReq) (*mergetypes.CancelByRunResp, error)
 	OnWorkerDead          func(context.Context, *registry.WorkerDeadNotification) (*mergetypes.OnWorkerDeadResp, error)
 	GetState              func(context.Context, *mergetypes.GetMergeStateReq) (*mergetypes.GetMergeStateResp, error)
+	Recover               func(context.Context, *mergetypes.RecoverReq) (*mergetypes.RecoverResp, error)
 }
 
 // Type implements actor.Client.
@@ -989,4 +990,9 @@ func ActorIDForTarget(repoURL, effectiveTargetBranch string) (string, error) {
 // TargetBranchForNode resolves the managed target branch of a merge node.
 func TargetBranchForNode(runID, mergeNodeCanonicalAddr string) (string, error) {
 	return mergetypes.EffectiveTargetBranch(runID, mergeNodeCanonicalAddr)
+}
+
+// ClaimKey exposes the deterministic registry claim key of one merge attempt.
+func ClaimKey(actorID, ticketID string, attempt uint64) string {
+	return mergedomain.ClaimKey(actorID, ticketID, attempt)
 }

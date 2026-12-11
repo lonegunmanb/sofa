@@ -309,6 +309,19 @@ type GetMergeStateResp struct {
 	History         []CandidateTicket `json:"history,omitempty"`
 }
 
+// RecoverReq asks a MergeActor to reconcile a cold snapshot with its domain state.
+type RecoverReq struct {
+	Reason string `json:"reason,omitempty"`
+}
+
+// RecoverResp reports the repairs a cold-snapshot reconciliation applied.
+type RecoverResp struct {
+	Repaired        bool `json:"repaired"`
+	ReleasedClaims  int  `json:"released_claims,omitempty"`
+	RequeuedTickets int  `json:"requeued_tickets,omitempty"`
+	RestoredNotices int  `json:"restored_notices,omitempty"`
+}
+
 const mergeOutboxMessageIDPrefix = "merge-to-run:"
 
 // mergeOutboxMessageID derives the deterministic sender-side identity of one durable
