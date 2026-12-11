@@ -558,6 +558,9 @@ type fakeGitAdapter struct {
 	deleteGate     chan struct{}
 	deleteAttempts int
 	deleteFailures int
+	// readErr makes BranchContainsSHA fail, modelling an unreadable remote during
+	// a publication confirmation window.
+	readErr error
 }
 
 func newFakeGitAdapter() *fakeGitAdapter {
@@ -599,8 +602,17 @@ func (g *fakeGitAdapter) PushCommit(_ context.Context, _, _, remoteBranch, commi
 func (g *fakeGitAdapter) BranchContainsSHA(_ context.Context, repoURL, remoteBranch, targetSHA string, _ git.AuthConfig) (string, bool, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if g.readErr != nil {
+		return "", false, g.readErr
+	}
 	sha := g.branchSHAs[repoURL+"\x00"+remoteBranch]
 	return sha, sha != "" && sha == targetSHA, nil
+}
+
+func (g *fakeGitAdapter) setReadErr(err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.readErr = err
 }
 func (g *fakeGitAdapter) SquashCommitsSinceBase(_ context.Context, _, baseSHA, headSHA, _ string) (string, bool, error) {
 	if baseSHA == headSHA {
@@ -1100,23 +1112,24 @@ func buildAndStoreSofaPlan(
 }
 
 type runHarness struct {
-	ctx        context.Context
-	runID      string
-	blobStore  *blob.LocalStore
-	nodeCtrl   *fakeNodeController
-	mergeCtrl  *fakeMergeController
-	gitAdapter *fakeGitAdapter
-	cfgMgr     *fakeConfigManager
-	remSched   *fakeReminderScheduler
-	events     *fakeEventPublisher
-	procLister *fakeProcessLister
-	actionDisp *fakeWorkerActionDispatcher
-	slotMgr    run.AfterSlotManager
-	clock      *testClock
-	opActor    *run.OperatorActor
-	runActor   *run.RunActor
-	runSM      *memoryStateManager
-	runClient  run.RunClient
+	ctx                context.Context
+	runID              string
+	blobStore          *blob.LocalStore
+	nodeCtrl           *fakeNodeController
+	mergeCtrl          *fakeMergeController
+	gitAdapter         *fakeGitAdapter
+	cfgMgr             *fakeConfigManager
+	remSched           *fakeReminderScheduler
+	events             *fakeEventPublisher
+	procLister         *fakeProcessLister
+	actionDisp         *fakeWorkerActionDispatcher
+	slotMgr            run.AfterSlotManager
+	clock              *testClock
+	opActor            *run.OperatorActor
+	runActor           *run.RunActor
+	runSM              *memoryStateManager
+	runClient          run.RunClient
+	publicationFactory run.PublicationControllerFactory
 }
 
 // sharedRunDeps lets several RunActors act on the same remote repository and blob store, which is
@@ -1202,23 +1215,24 @@ func newRunHarnessTunedWithDeps(t *testing.T, runID string, deps *sharedRunDeps,
 	runActorRef = runActor
 
 	return &runHarness{
-		ctx:        ctx,
-		runID:      runID,
-		blobStore:  bs,
-		nodeCtrl:   nodeCtrl,
-		mergeCtrl:  mergeCtrl,
-		gitAdapter: gitAdapter,
-		cfgMgr:     cfgMgr,
-		remSched:   remSched,
-		events:     events,
-		procLister: procLister,
-		actionDisp: actionDisp,
-		slotMgr:    runOpts.SlotManager,
-		clock:      clock,
-		opActor:    opActor,
-		runActor:   runActor,
-		runSM:      runSM,
-		runClient:  run.NewDirectRunClient(runActor),
+		ctx:                ctx,
+		runID:              runID,
+		blobStore:          bs,
+		nodeCtrl:           nodeCtrl,
+		mergeCtrl:          mergeCtrl,
+		gitAdapter:         gitAdapter,
+		cfgMgr:             cfgMgr,
+		remSched:           remSched,
+		events:             events,
+		procLister:         procLister,
+		actionDisp:         actionDisp,
+		slotMgr:            runOpts.SlotManager,
+		clock:              clock,
+		opActor:            opActor,
+		runActor:           runActor,
+		runSM:              runSM,
+		runClient:          run.NewDirectRunClient(runActor),
+		publicationFactory: runOpts.PublicationFactory,
 	}
 }
 
@@ -1234,19 +1248,20 @@ func (h *runHarness) rebuildColdRunActor(t *testing.T) {
 	t.Helper()
 	// Simulate cold actor activation using the exact same persisted Actor state & BlobStore (new BundleCacheRoot!).
 	fresh := run.NewRunActor(run.RunOptions{
-		BlobStore:         h.blobStore,
-		BundleCacheRoot:   filepath.Join(t.TempDir(), "cold-bundles"),
-		NodeController:    h.nodeCtrl,
-		MergeController:   h.mergeCtrl,
-		OperatorIndex:     &operatorAdapter{op: h.opActor},
-		ConfigManager:     h.cfgMgr,
-		EventPublisher:    h.events,
-		ReminderScheduler: h.remSched,
-		GitAdapter:        h.gitAdapter,
-		ProcessLister:     h.procLister,
-		ActionDispatcher:  h.actionDisp,
-		SlotManager:       h.slotMgr,
-		Clock:             h.clock.Now,
+		BlobStore:          h.blobStore,
+		BundleCacheRoot:    filepath.Join(t.TempDir(), "cold-bundles"),
+		NodeController:     h.nodeCtrl,
+		MergeController:    h.mergeCtrl,
+		OperatorIndex:      &operatorAdapter{op: h.opActor},
+		ConfigManager:      h.cfgMgr,
+		EventPublisher:     h.events,
+		ReminderScheduler:  h.remSched,
+		GitAdapter:         h.gitAdapter,
+		ProcessLister:      h.procLister,
+		ActionDispatcher:   h.actionDisp,
+		SlotManager:        h.slotMgr,
+		Clock:              h.clock.Now,
+		PublicationFactory: h.publicationFactory,
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
@@ -1273,19 +1288,20 @@ func (h *runHarness) pumpReconcile(t *testing.T) {
 func (h *runHarness) useDaprRelayMode(t *testing.T) {
 	t.Helper()
 	fresh := run.NewRunActor(run.RunOptions{
-		ClientProvider:    func() daprclient.Client { return nil },
-		BlobStore:         h.blobStore,
-		BundleCacheRoot:   filepath.Join(t.TempDir(), "dapr-relay-bundles"),
-		NodeController:    h.nodeCtrl,
-		MergeController:   h.mergeCtrl,
-		OperatorIndex:     &operatorAdapter{op: h.opActor},
-		ConfigManager:     h.cfgMgr,
-		EventPublisher:    h.events,
-		ReminderScheduler: h.remSched,
-		GitAdapter:        h.gitAdapter,
-		ProcessLister:     h.procLister,
-		ActionDispatcher:  h.actionDisp,
-		Clock:             h.clock.Now,
+		ClientProvider:     func() daprclient.Client { return nil },
+		BlobStore:          h.blobStore,
+		BundleCacheRoot:    filepath.Join(t.TempDir(), "dapr-relay-bundles"),
+		NodeController:     h.nodeCtrl,
+		MergeController:    h.mergeCtrl,
+		OperatorIndex:      &operatorAdapter{op: h.opActor},
+		ConfigManager:      h.cfgMgr,
+		EventPublisher:     h.events,
+		ReminderScheduler:  h.remSched,
+		GitAdapter:         h.gitAdapter,
+		ProcessLister:      h.procLister,
+		ActionDispatcher:   h.actionDisp,
+		Clock:              h.clock.Now,
+		PublicationFactory: h.publicationFactory,
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)
@@ -4987,18 +5003,19 @@ func (b *blockingGitAdapter) ResolveBranchSHA(ctx context.Context, repoURL, bran
 func (h *runHarness) rebindGitAdapter(t *testing.T, adapter git.Adapter) {
 	t.Helper()
 	fresh := run.NewRunActor(run.RunOptions{
-		BlobStore:         h.blobStore,
-		BundleCacheRoot:   filepath.Join(t.TempDir(), "rebound-bundles"),
-		NodeController:    h.nodeCtrl,
-		MergeController:   h.mergeCtrl,
-		OperatorIndex:     &operatorAdapter{op: h.opActor},
-		ConfigManager:     h.cfgMgr,
-		EventPublisher:    h.events,
-		ReminderScheduler: h.remSched,
-		GitAdapter:        adapter,
-		ProcessLister:     h.procLister,
-		ActionDispatcher:  h.actionDisp,
-		Clock:             h.clock.Now,
+		BlobStore:          h.blobStore,
+		BundleCacheRoot:    filepath.Join(t.TempDir(), "rebound-bundles"),
+		NodeController:     h.nodeCtrl,
+		MergeController:    h.mergeCtrl,
+		OperatorIndex:      &operatorAdapter{op: h.opActor},
+		ConfigManager:      h.cfgMgr,
+		EventPublisher:     h.events,
+		ReminderScheduler:  h.remSched,
+		GitAdapter:         adapter,
+		ProcessLister:      h.procLister,
+		ActionDispatcher:   h.actionDisp,
+		Clock:              h.clock.Now,
+		PublicationFactory: h.publicationFactory,
 	})
 	fresh.SetID(h.runID)
 	fresh.SetStateManager(h.runSM)

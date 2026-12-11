@@ -990,12 +990,13 @@ func registerControlPlaneActors(
 	})
 	svc.RegisterActorImplFactoryContext(func() actor.ServerContext {
 		return run.NewRunActor(run.RunOptions{
-			ClientProvider:  cpClientProvider,
-			RelayPublisher:  wiring.relayPublisher,
-			BlobStore:       blobStore,
-			BundleCacheRoot: bundleCacheRoot,
-			GitAdapter:      gitAdapter,
-			TaskDispatcher:  wiring.taskDispatcher,
+			ClientProvider:     cpClientProvider,
+			RelayPublisher:     wiring.relayPublisher,
+			BlobStore:          blobStore,
+			BundleCacheRoot:    bundleCacheRoot,
+			GitAdapter:         gitAdapter,
+			TaskDispatcher:     wiring.taskDispatcher,
+			PublicationFactory: run.NewPublicationControllerFactory(gitAdapter),
 		})
 	})
 }
