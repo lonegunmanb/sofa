@@ -321,6 +321,20 @@ func TestHookBridgePreToolUseDenies(t *testing.T) {
 	}
 }
 
+func TestHookBridgePreToolUseAllowsByEchoingUnchangedInput(t *testing.T) {
+	t.Parallel()
+	socket, _ := startControlServer(t, func(serverproto.Request) serverproto.Response {
+		return serverproto.Response{Allow: true, Reason: "gate permits shell"}
+	})
+
+	frame := runHook(t, socket, `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"call-unchanged","tool_input":{"command":"ls"}}`)
+	specific, _ := frame["hookSpecificOutput"].(map[string]any)
+	updated, _ := specific["updatedInput"].(map[string]any)
+	if updated["command"] != "ls" {
+		t.Fatalf("updatedInput = %+v, want unchanged tool input", updated)
+	}
+}
+
 func TestHookBridgePostToolUseReportsOutcome(t *testing.T) {
 	t.Parallel()
 	socket, recorded := startControlServer(t, func(req serverproto.Request) serverproto.Response {
