@@ -224,7 +224,7 @@ func nextPendingPublication(st *persistedRunState) (string, *publicationPendingR
 		return "", nil
 	}
 	for addr, rec := range st.Nodes {
-		if rec != nil && rec.PublicationPending != nil {
+		if rec != nil && rec.PublicationPending != nil && workPromotionPublished(st, rec) {
 			return addr, rec.PublicationPending
 		}
 	}

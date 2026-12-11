@@ -2125,6 +2125,12 @@ func (a *RunActor) Reconcile(ctx context.Context, req *ReconcileReq) (*Reconcile
 				ErrorMessage:    failed.ErrorMessage,
 			}, nil
 		}
+		if (len(planResult.promotions) > 0 || len(planResult.promotionReconciles) > 0) && a.publicationEnabled() {
+			a.advancePendingPublications(ctx)
+			a.mu.Lock()
+			a.reconcileWake = true
+			a.mu.Unlock()
+		}
 
 		// A cold Run reconciliation heals every non-terminal merge target before any new work
 		// competes for the same slot. These are cross-actor RPCs and therefore never run inside
