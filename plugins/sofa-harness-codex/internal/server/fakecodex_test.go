@@ -37,6 +37,9 @@ const fakeThreadParamsEnv = "SOFA_FAKE_THREAD_PARAMS"
 // harness SESSION_NOT_FOUND mapping can be exercised.
 const fakeForkEnv = "SOFA_FAKE_FORK_ERROR"
 
+// fakeTerminalStatusEnv selects a terminal commandExecution status.
+const fakeTerminalStatusEnv = "SOFA_FAKE_TERMINAL_STATUS"
+
 // TestMain lets the test binary double as a stand-in codex app server so the
 // harness can be exercised end to end without the real codex binary.
 func TestMain(m *testing.M) {
@@ -182,6 +185,10 @@ func scriptTurn(notify func(string, any)) {
 		})
 		return
 	case "failed-shell":
+		status := strings.TrimSpace(os.Getenv(fakeTerminalStatusEnv))
+		if status == "" {
+			status = "failed"
+		}
 		notify("item/started", map[string]any{
 			"threadId": "thread-fake", "turnId": "turn-fake",
 			"item": map[string]any{"id": "item-failed", "type": "commandExecution",
@@ -190,7 +197,7 @@ func scriptTurn(notify func(string, any)) {
 		notify("item/completed", map[string]any{
 			"threadId": "thread-fake", "turnId": "turn-fake",
 			"item": map[string]any{"id": "item-failed", "type": "commandExecution",
-				"command": json.RawMessage(`["false"]`), "status": "failed",
+				"command": json.RawMessage(`["false"]`), "status": status,
 				"output": json.RawMessage(`{"exitCode":1}`)},
 		})
 		notify("turn/completed", map[string]any{

@@ -176,6 +176,10 @@ func (c codexConfig) hookCommand() string {
 }
 
 func hookTrustHash(event, command string) string {
+	// This identity is codex-version-coupled: it mirrors Codex 0.174's
+	// NormalizedHookIdentity and HookHandlerConfig serialization. When the
+	// bundled Codex version changes, update this algorithm only with a matching
+	// real-binary hooks/list verification and declaration-hash regression.
 	identity := map[string]any{
 		"event_name": event,
 		"matcher":    ".*",
