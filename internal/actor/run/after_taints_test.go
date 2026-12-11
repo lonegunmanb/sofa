@@ -131,8 +131,6 @@ func TestRunActor_AfterActionClaimsSlotWithTolerationsAndReleasesIt(t *testing.T
 	h := startAfterChainRunTuned(t, "run-after-slot", afterSlotRoots, func(o *run.RunOptions) {
 		o.SlotManager = slots
 	})
-	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
-
 	release, calls := blockActionDispatches(h)
 	defer func() {
 		select {
@@ -141,6 +139,7 @@ func TestRunActor_AfterActionClaimsSlotWithTolerationsAndReleasesIt(t *testing.T
 			close(release)
 		}
 	}()
+	h.completeNode(t, "worker.w1", git.WorkBranchName(h.runID, "worker.w1"), shaW1, nil)
 	select {
 	case <-calls:
 	case <-time.After(5 * time.Second):
