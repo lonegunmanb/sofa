@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -69,6 +70,18 @@ READ_ONLY_DENIED_TOOLS = ("Write", "Edit", "MultiEdit", "NotebookEdit", "Bash", 
 ALWAYS_DENIED_TOOLS = ("ToolSearch",)
 WRITE_TOOL_NAMES = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit", "NotebookWrite"})
 
+# Tool-observability budgets: the host projects only SessionEvent.text into its log stream, so
+# summaries must stay readable without letting a large tool argument or result blow up the log.
+TOOL_ARGUMENT_SUMMARY_MAX_CHARS = 400
+TOOL_RESULT_SUMMARY_MAX_CHARS = 2000
+TOOL_SHELL_OUTPUT_MAX_CHARS = 8000
+TOOL_ARGUMENTS_JSON_MAX_BYTES = 64 * 1024
+
+_FILE_PATH_TOOL_NAMES = frozenset(
+    {"Read", "Edit", "MultiEdit", "Write", "NotebookRead", "NotebookEdit"}
+)
+_PATTERN_TOOL_NAMES = frozenset({"Grep", "Glob"})
+
 
 class SDKUnavailableError(RuntimeError):
     """Raised when claude-agent-sdk is not importable in the plugin runtime."""
@@ -111,6 +124,110 @@ def restore_host_tool_name(tool_name: str) -> str:
     if tool_name.startswith(HOST_TOOL_PREFIX):
         return tool_name[len(HOST_TOOL_PREFIX) :]
     return tool_name
+
+
+def _truncate(text: str, limit: int) -> str:
+    if limit <= 0 or len(text) <= limit:
+        return text
+    if limit <= 3:
+        return text[:limit]
+    return text[: limit - 3] + "..."
+
+
+def _one_line(text: str) -> str:
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def _compact_json(value: Any) -> str:
+    try:
+        return json.dumps(value, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def _first_string(arguments: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        value = arguments.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def tool_argument_summary(tool_name: str, arguments: Any) -> str:
+    """Render a one-line, human-readable summary of a tool call's arguments."""
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        return _truncate(_one_line(_compact_json(arguments)), TOOL_ARGUMENT_SUMMARY_MAX_CHARS)
+
+    display = restore_host_tool_name(tool_name or "")
+    summary = ""
+    if display in {"Bash", "BashOutput", "KillBash"}:
+        summary = _first_string(arguments, ("command", "shell_id"))
+    elif display in _FILE_PATH_TOOL_NAMES:
+        summary = _first_string(arguments, ("file_path", "notebook_path", "path"))
+    elif display in _PATTERN_TOOL_NAMES:
+        summary = _first_string(arguments, ("pattern", "glob", "path"))
+    elif display == "LS":
+        summary = _first_string(arguments, ("path",))
+    elif display == "WebFetch":
+        summary = _first_string(arguments, ("url", "prompt"))
+    elif display == "WebSearch":
+        summary = _first_string(arguments, ("query",))
+    elif display in {"Task", "Agent"}:
+        summary = _first_string(arguments, ("description", "subagent_type", "prompt"))
+
+    if not summary:
+        summary = _compact_json(arguments)
+    return _truncate(_one_line(summary), TOOL_ARGUMENT_SUMMARY_MAX_CHARS)
+
+
+def tool_result_content_text(value: Any) -> str:
+    """Flatten a tool result payload (str, dict, or content-block list) into plain text."""
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (bytes, bytearray)):
+        return bytes(value).decode("utf-8", errors="replace")
+    if isinstance(value, dict):
+        for key in ("text", "stdout", "stderr", "content"):
+            item = value.get(key)
+            if isinstance(item, str):
+                return item
+        return _compact_json(value)
+    if isinstance(value, (list, tuple)):
+        parts = [tool_result_content_text(item) for item in value]
+        return "\n".join(part for part in parts if part)
+    return str(value)
+
+
+def bash_shell_output(value: Any) -> str:
+    """Extract combined stdout/stderr text from a Bash tool result payload."""
+    if isinstance(value, dict):
+        chunks = [
+            value[key]
+            for key in ("stdout", "stderr")
+            if isinstance(value.get(key), str) and value.get(key)
+        ]
+        if chunks:
+            return "\n".join(chunks)
+    return tool_result_content_text(value)
+
+
+def tool_result_summary(tool_name: str, value: Any) -> str:
+    display = restore_host_tool_name(tool_name or "")
+    text = bash_shell_output(value) if display == "Bash" else tool_result_content_text(value)
+    # Bound before whitespace normalization so a huge payload is never re-scanned.
+    limit = TOOL_RESULT_SUMMARY_MAX_CHARS * 4
+    if len(text) > limit:
+        text = text[:limit]
+    return _truncate(_one_line(text), TOOL_RESULT_SUMMARY_MAX_CHARS)
+
+
+def _is_sdk_instance(message: Any, sdk: Any, class_name: str) -> bool:
+    cls = getattr(sdk, class_name, None)
+    return cls is not None and isinstance(message, cls)
 
 
 def _load_sdk() -> Any:
@@ -343,6 +460,9 @@ class HostToolBridge:
     def __init__(self) -> None:
         self.callbacks: TurnCallbacks | None = None
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        # The session observes in-process MCP calls so host tools show up in the
+        # same tool-observability stream as built-in tools.
+        self.observer: Any | None = None
 
     def bind(self, callbacks: TurnCallbacks | None) -> None:
         self.callbacks = callbacks
@@ -352,13 +472,26 @@ class HostToolBridge:
             callbacks = self.callbacks
             if callbacks is None:
                 return {"content": [{"type": "text", "text": "no active sofa turn"}], "is_error": True}
-            self.calls.append((tool_name, dict(args or {})))
+            observer = self.observer
+            payload = dict(args or {})
+            # MCP handlers receive no tool_use_id; claim the id the CLI already
+            # announced for this tool so start/complete share one correlation key.
+            call_id = observer._claim_pending_tool_use(tool_name) if observer is not None else ""
+            if observer is not None:
+                await observer._emit_tool_start(call_id, tool_name, payload)
+            self.calls.append((tool_name, payload))
             response = await callbacks.invoke_host_tool(
-                "", tool_name, json.dumps(args or {}).encode("utf-8")
+                call_id, tool_name, json.dumps(args or {}).encode("utf-8")
             )
             text = response.text_result_for_llm or ""
             if response.handler_error:
+                if observer is not None:
+                    await observer._emit_tool_complete(
+                        call_id, tool_name, None, succeeded=False, error_message=response.handler_error
+                    )
                 return {"content": [{"type": "text", "text": response.handler_error}], "is_error": True}
+            if observer is not None:
+                await observer._emit_tool_complete(call_id, tool_name, text, succeeded=True)
             return {"content": [{"type": "text", "text": text}], "is_error": False}
 
         return handler
@@ -470,6 +603,15 @@ class ClaudeAgentSession:
         self._turn_lock = asyncio.Lock()
         self._closed = False
         self._bridge = runtime.bridge
+        if self._bridge is not None:
+            self._bridge.observer = self
+        # Per-turn tool-observability bookkeeping, reset in run_turn.
+        self._emitted_tool_starts: set[str] = set()
+        self._emitted_tool_completes: set[str] = set()
+        self._emitted_shell_outputs: set[str] = set()
+        self._tool_names_by_id: dict[str, str] = {}
+        self._pending_tool_use_ids: list[tuple[str, str]] = []
+        self._last_tool_use_id_by_name: dict[str, str] = {}
 
     # ---- hooks -----------------------------------------------------------
     async def _on_pre_tool_use(self, input_data: dict[str, Any], tool_use_id: str | None, _context: Any) -> dict[str, Any]:
@@ -488,6 +630,7 @@ class ClaudeAgentSession:
         decision = await callbacks.pre_tool_use(tool_use_id or "", restore_host_tool_name(tool_name), arguments)
         if decision.allow:
             self._remember_registered_tool_call(tool_name, tool_use_id or "")
+            await self._emit_tool_start(tool_use_id or "", tool_name, input_data.get("tool_input"))
         specific: dict[str, Any] = {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny" if not decision.allow else "allow",
@@ -508,6 +651,9 @@ class ClaudeAgentSession:
         if self._should_skip_hook(tool_name):
             return {}
         self._forget_registered_tool_call(tool_name, tool_use_id or "")
+        await self._emit_tool_complete(
+            tool_use_id or "", tool_name, input_data.get("tool_response"), succeeded=True
+        )
         await self._report_tool_use(tool_name, tool_use_id, succeeded=True, error_message="")
         return {}
 
@@ -517,6 +663,9 @@ class ClaudeAgentSession:
             return {}
         self._forget_registered_tool_call(tool_name, tool_use_id or "")
         error = str(input_data.get("error") or input_data.get("tool_response") or "tool failed")
+        await self._emit_tool_complete(
+            tool_use_id or "", tool_name, None, succeeded=False, error_message=error
+        )
         await self._report_tool_use(tool_name, tool_use_id, succeeded=False, error_message=error)
         return {}
 
@@ -557,6 +706,133 @@ class ClaudeAgentSession:
             return
         await callbacks.post_tool_use(
             tool_use_id or "", restore_host_tool_name(tool_name), succeeded, self._scrubber.scrub(error_message)
+        )
+
+    # ---- tool observability ------------------------------------------------
+    def _reset_tool_observability(self) -> None:
+        self._emitted_tool_starts.clear()
+        self._emitted_tool_completes.clear()
+        self._emitted_shell_outputs.clear()
+        self._tool_names_by_id.clear()
+        self._pending_tool_use_ids.clear()
+        self._last_tool_use_id_by_name.clear()
+
+    def _remember_pending_tool_use(self, tool_use_id: str, tool_name: str) -> None:
+        if tool_use_id and tool_name:
+            self._pending_tool_use_ids.append((tool_use_id, tool_name))
+            self._last_tool_use_id_by_name[tool_name] = tool_use_id
+
+    def _claim_pending_tool_use(self, tool_name: str) -> str:
+        """Return the id the CLI announced for `tool_name`, consuming the pending entry."""
+        wanted = restore_host_tool_name(tool_name or "")
+        if not wanted:
+            return ""
+        for index, (tool_use_id, name) in enumerate(self._pending_tool_use_ids):
+            if restore_host_tool_name(name) == wanted:
+                del self._pending_tool_use_ids[index]
+                return tool_use_id
+        # The CLI may re-invoke a tool for the same announced id after the first
+        # invocation completed; fall back so the retry still dedupes.
+        return self._last_tool_use_id_by_name.get(wanted, "")
+
+    def _drop_pending_tool_use(self, tool_use_id: str) -> None:
+        if not tool_use_id:
+            return
+        self._pending_tool_use_ids = [
+            (candidate, name)
+            for candidate, name in self._pending_tool_use_ids
+            if candidate != tool_use_id
+        ]
+
+    def _display_tool_name(self, tool_name: str, tool_use_id: str) -> str:
+        base = restore_host_tool_name(tool_name or "")
+        if base:
+            return base
+        return self._tool_names_by_id.get(tool_use_id, "")
+
+    def _arguments_json(self, arguments: Any, summary: str) -> bytes:
+        payload = arguments if arguments is not None else {}
+        try:
+            raw = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+        except (TypeError, ValueError):
+            raw = json.dumps({"summary": summary}, ensure_ascii=False)
+        scrubbed = self._scrubber.scrub_bytes(raw.encode("utf-8"))
+        if len(scrubbed) > TOOL_ARGUMENTS_JSON_MAX_BYTES:
+            return self._scrubber.scrub_bytes(
+                json.dumps({"summary": summary, "truncated": True}, ensure_ascii=False).encode("utf-8")
+            )
+        return scrubbed
+
+    async def _emit_tool_start(self, tool_use_id: str, tool_name: str, arguments: Any) -> None:
+        callbacks = self._callbacks
+        if callbacks is None:
+            return
+        call_id = str(tool_use_id or "")
+        if call_id and call_id in self._emitted_tool_starts:
+            return
+        name = self._display_tool_name(tool_name, call_id)
+        if call_id:
+            self._emitted_tool_starts.add(call_id)
+            if name:
+                self._tool_names_by_id[call_id] = name
+                self._last_tool_use_id_by_name[name] = call_id
+        summary = tool_argument_summary(name, arguments)
+        await callbacks.emit_event(
+            _tool_event(
+                harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_START,
+                tool_call_id=call_id,
+                tool_name=name,
+                text=self._scrubber.scrub(summary),
+                arguments_json=self._arguments_json(arguments, summary),
+            )
+        )
+
+    async def _emit_tool_complete(
+        self,
+        tool_use_id: str,
+        tool_name: str,
+        result: Any,
+        *,
+        succeeded: bool,
+        error_message: str = "",
+    ) -> None:
+        callbacks = self._callbacks
+        if callbacks is None:
+            return
+        call_id = str(tool_use_id or "")
+        if call_id and call_id in self._emitted_tool_completes:
+            return
+        name = self._display_tool_name(tool_name, call_id)
+        if call_id:
+            self._emitted_tool_completes.add(call_id)
+        self._drop_pending_tool_use(call_id)
+        summary = tool_result_summary(name, result) if succeeded else ""
+        await callbacks.emit_event(
+            _tool_event(
+                harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE,
+                tool_call_id=call_id,
+                tool_name=name,
+                text=_truncate(self._scrubber.scrub(summary), TOOL_RESULT_SUMMARY_MAX_CHARS),
+                error_message=self._scrubber.scrub(str(error_message or "")),
+            )
+        )
+        if name != "Bash" or not succeeded:
+            return
+        output = bash_shell_output(result)
+        if not output:
+            return
+        shell_key = call_id or "bash"
+        if shell_key in self._emitted_shell_outputs:
+            return
+        self._emitted_shell_outputs.add(shell_key)
+        await callbacks.emit_event(
+            _tool_event(
+                harness_pb2.SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT,
+                tool_call_id=call_id,
+                tool_name=name,
+                # Scrub first, then bound: redaction may lengthen the payload.
+                text=_truncate(self._scrubber.scrub(output), TOOL_SHELL_OUTPUT_MAX_CHARS),
+            )
         )
 
     async def _allow_after_pre_hook(self, tool_name: str, input_data: dict[str, Any], _context: Any) -> Any:
@@ -620,6 +896,7 @@ class ClaudeAgentSession:
             raise RuntimeError("session is closed")
         async with self._turn_lock:
             self._callbacks = callbacks
+            self._reset_tool_observability()
             if self._bridge is not None:
                 self._bridge.bind(callbacks)
             try:
@@ -629,6 +906,7 @@ class ClaudeAgentSession:
             finally:
                 self._callbacks = None
                 self._registered_tool_calls.clear()
+                self._reset_tool_observability()
                 if self._bridge is not None:
                     self._bridge.bind(None)
 
@@ -654,8 +932,17 @@ class ClaudeAgentSession:
                                 text=self._scrubber.scrub(getattr(block, "thinking", "") or ""),
                             )
                         )
+                    elif _is_sdk_instance(block, sdk, "ToolUseBlock"):
+                        block_id = str(getattr(block, "id", "") or "")
+                        block_name = str(getattr(block, "name", "") or "")
+                        self._remember_pending_tool_use(block_id, restore_host_tool_name(block_name))
+                        await self._emit_tool_start(
+                            block_id, block_name, getattr(block, "input", {}) or {}
+                        )
                 if getattr(message, "usage", None):
                     usage = message.usage
+            elif _is_sdk_instance(message, sdk, "UserMessage"):
+                await self._consume_user_message(message)
             elif isinstance(message, sdk.ResultMessage):
                 if getattr(message, "usage", None):
                     usage = message.usage
@@ -667,6 +954,33 @@ class ClaudeAgentSession:
             await callbacks.emit_event(_usage_event(self._scrubber, usage))
         final = self._scrubber.scrub("".join(text_parts))
         return TurnOutcome(assistant_message_id=message_id, final_content=final)
+
+    async def _consume_user_message(self, message: Any) -> None:
+        sdk = _load_sdk()
+        tool_result_cls = getattr(sdk, "ToolResultBlock", None)
+        content = getattr(message, "content", None)
+        if tool_result_cls is None or not isinstance(content, (list, tuple)):
+            return
+        for block in content:
+            if not isinstance(block, tool_result_cls):
+                continue
+            tool_use_id = str(getattr(block, "tool_use_id", "") or "")
+            value = getattr(block, "content", None)
+            if getattr(block, "is_error", False):
+                await self._emit_tool_complete(
+                    tool_use_id,
+                    self._tool_names_by_id.get(tool_use_id, ""),
+                    None,
+                    succeeded=False,
+                    error_message=tool_result_content_text(value) or "tool failed",
+                )
+            else:
+                await self._emit_tool_complete(
+                    tool_use_id,
+                    self._tool_names_by_id.get(tool_use_id, ""),
+                    value,
+                    succeeded=True,
+                )
 
     async def _emit_stream_event(self, message: Any, callbacks: TurnCallbacks) -> None:
         event = getattr(message, "event", None) or {}
@@ -743,6 +1057,26 @@ def _event(kind: int, *, message_id: str = "", text: str = "") -> harness_pb2.Se
         kind=kind,
         message_id=message_id,
         text=text,
+    )
+
+
+def _tool_event(
+    kind: int,
+    *,
+    tool_call_id: str = "",
+    tool_name: str = "",
+    text: str = "",
+    arguments_json: bytes = b"",
+    error_message: str = "",
+) -> harness_pb2.SessionEvent:
+    return harness_pb2.SessionEvent(
+        event_id=f"evt-{uuid.uuid4().hex[:16]}",
+        kind=kind,
+        tool_call_id=tool_call_id,
+        tool_name=tool_name,
+        text=text,
+        arguments_json=arguments_json,
+        error_message=error_message,
     )
 
 

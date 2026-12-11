@@ -8,7 +8,7 @@ import subprocess
 import uuid
 
 import pytest
-from conftest import open_params, provider_config
+from conftest import RecordingCallbacks, open_params, provider_config
 from sofa.harness.v1 import harness_pb2
 
 from sofa_harness_claude.auth import resolve_auth
@@ -280,6 +280,294 @@ async def test_post_tool_use_failure_reports_error_to_host():
 def test_restore_host_tool_name_strips_the_sdk_prefix():
     assert restore_host_tool_name("mcp__sofa__sofa_request_decision") == "sofa_request_decision"
     assert restore_host_tool_name("Bash") == "Bash"
+
+
+# --------------------------------------------------------------- tool observability
+def _assistant(*blocks) -> object:
+    import claude_agent_sdk as sdk
+
+    return sdk.AssistantMessage(content=list(blocks), model="claude-test")
+
+
+def _tool_use(tool_use_id: str, name: str, tool_input: dict) -> object:
+    import claude_agent_sdk as sdk
+
+    return sdk.ToolUseBlock(id=tool_use_id, name=name, input=tool_input)
+
+
+def _tool_result(tool_use_id: str, content, *, is_error: bool = False) -> object:
+    import claude_agent_sdk as sdk
+
+    return sdk.ToolResultBlock(tool_use_id=tool_use_id, content=content, is_error=is_error)
+
+
+class _StreamClient:
+    """Minimal receive_response iterator over pre-built SDK messages."""
+
+    def __init__(self, *messages: object) -> None:
+        self.messages = list(messages)
+
+    async def receive_response(self):
+        for message in self.messages:
+            yield message
+
+
+def _tool_session(*, host_tools=(), harness_options=None, scrubber=None):
+    params = open_params(
+        provider=provider_config(bearer="sk-ant-secret"),
+        host_tools=list(host_tools),
+        harness_options=harness_options or {},
+    )
+    resolution = resolve_auth(params, is_container_fn=ALWAYS_CONTAINER, environ={})
+    runtime = build_claude_runtime(params, resolution, "http://127.0.0.1:1/s/cap", scrubber=scrubber)
+    from sofa_harness_claude.scrub import Scrubber
+
+    session = ClaudeAgentSession("sess-tool", params, runtime, scrubber=scrubber or Scrubber())
+    return session
+
+
+def _events(callbacks, kind: int):
+    return [event for event in callbacks.events if event.kind == kind]
+
+
+KIND_TOOL_START = harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_START
+KIND_TOOL_COMPLETE = harness_pb2.SESSION_EVENT_KIND_TOOL_EXECUTION_COMPLETE
+KIND_SHELL_OUTPUT = harness_pb2.SESSION_EVENT_KIND_TOOL_SHELL_OUTPUT
+
+
+@pytest.mark.asyncio
+async def test_bash_tool_emits_start_complete_and_shell_output():
+    session = _tool_session()
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    message = _assistant(_tool_use("toolu_bash", "Bash", {"command": "ls -la"}))
+    await session._consume(
+        _StreamClient(
+            message,
+            _user_message(_tool_result("toolu_bash", "total 0\nfile.txt\n")),
+        ),
+        callbacks,
+    )
+
+    starts = _events(callbacks, KIND_TOOL_START)
+    completes = _events(callbacks, KIND_TOOL_COMPLETE)
+    shells = _events(callbacks, KIND_SHELL_OUTPUT)
+    assert len(starts) == 1
+    assert starts[0].tool_call_id == "toolu_bash"
+    assert starts[0].tool_name == "Bash"
+    assert starts[0].text == "ls -la"
+    assert json.loads(starts[0].arguments_json) == {"command": "ls -la"}
+    assert len(completes) == 1
+    assert completes[0].tool_call_id == "toolu_bash"
+    assert completes[0].tool_name == "Bash"
+    assert "file.txt" in completes[0].text
+    assert completes[0].error_message == ""
+    assert len(shells) == 1
+    assert shells[0].tool_call_id == "toolu_bash"
+    assert shells[0].tool_name == "Bash"
+    assert "file.txt" in shells[0].text
+
+
+def _user_message(*blocks) -> object:
+    import claude_agent_sdk as sdk
+
+    return sdk.UserMessage(content=list(blocks))
+
+
+@pytest.mark.asyncio
+async def test_read_tool_start_summarizes_the_file_path_and_truncates_results():
+    from sofa_harness_claude.sdk_backend import TOOL_RESULT_SUMMARY_MAX_CHARS
+
+    session = _tool_session()
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    big = "x" * (TOOL_RESULT_SUMMARY_MAX_CHARS * 4)
+    await session._consume(
+        _StreamClient(
+            _assistant(_tool_use("toolu_read", "Read", {"file_path": "/tmp/a.txt"})),
+            _user_message(_tool_result("toolu_read", big)),
+        ),
+        callbacks,
+    )
+
+    starts = _events(callbacks, KIND_TOOL_START)
+    completes = _events(callbacks, KIND_TOOL_COMPLETE)
+    assert starts[0].text == "/tmp/a.txt"
+    assert len(starts) == 1 and len(completes) == 1
+    assert completes[0].text.startswith("xxx")
+    assert len(completes[0].text) <= TOOL_RESULT_SUMMARY_MAX_CHARS
+    assert _events(callbacks, KIND_SHELL_OUTPUT) == []
+
+
+@pytest.mark.asyncio
+async def test_bash_shell_output_is_not_duplicated_when_the_hook_already_completed():
+    session = _tool_session()
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    await session._consume(_StreamClient(_assistant(_tool_use("toolu_hook", "Bash", {"command": "echo hi"}))), callbacks)
+    # Hook path observes the same tool_use_id (start and complete) ...
+    await session._on_pre_tool_use({"tool_name": "Bash", "tool_input": {"command": "echo hi"}}, "toolu_hook", None)
+    await session._on_post_tool_use(
+        {"tool_name": "Bash", "tool_input": {"command": "echo hi"}, "tool_response": {"stdout": "hi\n"}},
+        "toolu_hook",
+        None,
+    )
+    # ... and the later message-stream ToolResultBlock must be deduped.
+    await session._consume(_StreamClient(_user_message(_tool_result("toolu_hook", "hi\n"))), callbacks)
+
+    assert len(_events(callbacks, KIND_TOOL_START)) == 1
+    assert len(_events(callbacks, KIND_TOOL_COMPLETE)) == 1
+    assert len(_events(callbacks, KIND_SHELL_OUTPUT)) == 1
+
+
+@pytest.mark.asyncio
+async def test_post_tool_use_failure_emits_complete_with_error_message():
+    session = _tool_session()
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    await session._on_pre_tool_use({"tool_name": "Read", "tool_input": {"file_path": "/tmp/x"}}, "toolu_fail", None)
+    await session._on_post_tool_use_failure(
+        {"tool_name": "Read", "error": "cannot read sk-ant-api03-REALSECRETVALUE00"}, "toolu_fail", None
+    )
+
+    completes = _events(callbacks, KIND_TOOL_COMPLETE)
+    assert len(completes) == 1
+    assert completes[0].tool_name == "Read"
+    assert completes[0].error_message == "cannot read [REDACTED]"
+    assert completes[0].text == ""
+    assert _events(callbacks, KIND_SHELL_OUTPUT) == []
+
+
+@pytest.mark.asyncio
+async def test_host_mcp_tool_emits_restored_start_and_complete_once():
+    host = _host_tool("sofa_checkpoint")
+    session = _tool_session(host_tools=[host])
+    callbacks = RecordingCallbacks(host_result='{"ok":true}')
+    session._callbacks = callbacks
+    session._bridge.bind(callbacks)
+    # The CLI first streams the assistant ToolUseBlock ...
+    await session._consume(
+        _StreamClient(_assistant(_tool_use("toolu_host", "mcp__sofa__sofa_checkpoint", {"completed": ["a"]}))),
+        callbacks,
+    )
+    # ... then invokes the in-process MCP handler, which has no tool_use_id of its own.
+    handler = session._bridge.make_handler("sofa_checkpoint")
+    result = await handler({"completed": ["a"]})
+    assert result["is_error"] is False
+    # ... and the tool result block arrives afterwards.
+    await session._consume(_StreamClient(_user_message(_tool_result("toolu_host", '{"ok":true}'))), callbacks)
+
+    starts = _events(callbacks, KIND_TOOL_START)
+    completes = _events(callbacks, KIND_TOOL_COMPLETE)
+    assert len(starts) == 1
+    assert starts[0].tool_call_id == "toolu_host"
+    assert starts[0].tool_name == "sofa_checkpoint"
+    assert "completed" in starts[0].text
+    assert len(completes) == 1
+    assert completes[0].tool_call_id == "toolu_host"
+    assert completes[0].tool_name == "sofa_checkpoint"
+    assert completes[0].error_message == ""
+    assert _events(callbacks, KIND_SHELL_OUTPUT) == []
+
+
+@pytest.mark.asyncio
+async def test_host_mcp_tool_failure_carries_handler_error():
+    host = _host_tool()
+    session = _tool_session(host_tools=[host])
+    callbacks = RecordingCallbacks()
+    callbacks._host_result = ""
+
+    async def failing_host_tool(tool_call_id, tool_name, arguments_json):
+        import json as _json
+
+        callbacks.host_calls.append((tool_name, _json.loads(arguments_json or b"{}")))
+        return harness_pb2.InvokeHostToolResponse(handler_error="handler exploded")
+
+    callbacks.invoke_host_tool = failing_host_tool  # type: ignore[method-assign]
+    session._callbacks = callbacks
+    session._bridge.bind(callbacks)
+    await session._consume(
+        _StreamClient(_assistant(_tool_use("toolu_host_fail", "mcp__sofa__sofa_complete_work", {"summary": "s"}))),
+        callbacks,
+    )
+    handler = session._bridge.make_handler("sofa_complete_work")
+    result = await handler({"summary": "s"})
+    assert result["is_error"] is True
+
+    starts = _events(callbacks, KIND_TOOL_START)
+    completes = _events(callbacks, KIND_TOOL_COMPLETE)
+    assert len(starts) == 1 and len(completes) == 1
+    assert completes[0].tool_call_id == "toolu_host_fail"
+    assert completes[0].error_message == "handler exploded"
+    assert _events(callbacks, KIND_SHELL_OUTPUT) == []
+
+
+@pytest.mark.asyncio
+async def test_tool_events_scrub_commands_arguments_and_output():
+    from sofa_harness_claude.scrub import Scrubber
+
+    scrubber = Scrubber()
+    scrubber.register("sup3rsecretvalue")
+    session = _tool_session(scrubber=scrubber)
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    await session._consume(
+        _StreamClient(
+            _assistant(_tool_use("toolu_secret", "Bash", {"command": "echo sup3rsecretvalue"})),
+            _user_message(_tool_result("toolu_secret", "sup3rsecretvalue\n")),
+        ),
+        callbacks,
+    )
+
+    start = _events(callbacks, KIND_TOOL_START)[0]
+    complete = _events(callbacks, KIND_TOOL_COMPLETE)[0]
+    shell = _events(callbacks, KIND_SHELL_OUTPUT)[0]
+    assert "sup3rsecretvalue" not in start.text
+    assert "[REDACTED]" in start.text
+    assert "sup3rsecretvalue" not in start.arguments_json.decode()
+    assert "sup3rsecretvalue" not in complete.text
+    assert "sup3rsecretvalue" not in shell.text
+
+
+@pytest.mark.asyncio
+async def test_bash_shell_output_is_truncated():
+    from sofa_harness_claude.sdk_backend import TOOL_SHELL_OUTPUT_MAX_CHARS
+
+    session = _tool_session()
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    output = "y" * (TOOL_SHELL_OUTPUT_MAX_CHARS * 3)
+    await session._consume(
+        _StreamClient(
+            _assistant(_tool_use("toolu_long", "Bash", {"command": "cat big"})),
+            _user_message(_tool_result("toolu_long", output)),
+        ),
+        callbacks,
+    )
+    shell = _events(callbacks, KIND_SHELL_OUTPUT)[0]
+    assert len(shell.text) <= TOOL_SHELL_OUTPUT_MAX_CHARS
+
+
+@pytest.mark.asyncio
+async def test_host_mcp_retry_reuses_the_announced_tool_use_id():
+    host = _host_tool("sofa_checkpoint")
+    session = _tool_session(host_tools=[host])
+    callbacks = RecordingCallbacks()
+    session._callbacks = callbacks
+    session._bridge.bind(callbacks)
+    await session._consume(
+        _StreamClient(_assistant(_tool_use("toolu_retry", "mcp__sofa__sofa_checkpoint", {"completed": ["a"]}))),
+        callbacks,
+    )
+    handler = session._bridge.make_handler("sofa_checkpoint")
+    await handler({"completed": ["a"]})
+    await handler({"completed": ["a"]})  # CLI-level retry of the same tool call
+
+    starts = _events(callbacks, KIND_TOOL_START)
+    completes = _events(callbacks, KIND_TOOL_COMPLETE)
+    assert len(starts) == 1 and len(completes) == 1
+    assert starts[0].tool_call_id == "toolu_retry"
+    assert completes[0].tool_call_id == "toolu_retry"
 
 
 # ------------------------------------------------------------------------- bundler
