@@ -273,9 +273,9 @@ type RunMergeCandidateRequest struct {
 	Epoch         uint64 `json:"epoch"`
 	RepoURL       string `json:"repo_url"`
 	// BasedSource carries the resolved upstream ref (ResolvedUpstream.Ref); the legacy HCL attribute was removed in 045.
-	BasedSource        string `json:"based_source,omitempty"`
-	BaseSHA            string `json:"base_sha,omitempty"`
-	CandidateBranch    string `json:"candidate_branch"`
+	BasedSource     string `json:"based_source,omitempty"`
+	BaseSHA         string `json:"base_sha,omitempty"`
+	CandidateBranch string `json:"candidate_branch"`
 	// CandidateCommitSHA is the exact published commit Merge must integrate.
 	CandidateCommitSHA string `json:"candidate_commit_sha,omitempty"`
 	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.

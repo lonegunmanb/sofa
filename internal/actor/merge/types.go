@@ -238,7 +238,7 @@ type EnqueueCandidateReq struct {
 	CandidateBranch     string `json:"candidate_branch"`
 	// CandidateCommitSHA is the exact commit confirmed/approved for this candidate branch.
 	// Merge must fetch the branch and reject a different tip.
-	CandidateCommitSHA  string `json:"candidate_commit_sha,omitempty"`
+	CandidateCommitSHA string `json:"candidate_commit_sha,omitempty"`
 	// Strategy selects the integration strategy (rebase, merge, squash); empty normalizes to rebase.
 	Strategy        string                        `json:"strategy,omitempty"`
 	Namespace       string                        `json:"namespace,omitempty"`
