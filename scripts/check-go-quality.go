@@ -1,9 +1,10 @@
 //go:build ignore
 
-// Command check-go-quality runs a portable gofmt check, go vet ./..., and
-// go test ./... -count=1 across Windows, macOS, and Linux (both host and
-// container sandboxes) without requiring POSIX sh or tripping on Windows
-// core.autocrlf CRLF checkouts or .sofa* runtime directories.
+// Command check-go-quality runs a portable gofmt check, go vet ./...,
+// nibboundary (when nib/ contains Go files), and go test ./... -count=1 across
+// Windows, macOS, and Linux (both host and container sandboxes) without
+// requiring POSIX sh or tripping on Windows core.autocrlf CRLF checkouts or
+// .sofa* runtime directories.
 //
 // The module-source policy (see specs/096-quality-gate-module-proxy-fallback) is
 // implemented in internal/gatequality so that it is covered by `go test ./...`;
@@ -156,6 +157,34 @@ func envOr(env []string, key string) string {
 	return "<unset>"
 }
 
+func hasGoFiles(dir string) (bool, error) {
+	info, err := os.Stat(dir)
+	if os.IsNotExist(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if !info.IsDir() {
+		return false, nil
+	}
+	found := false
+	err = filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if strings.HasSuffix(d.Name(), ".go") && d.Type().IsRegular() {
+			found = true
+			return fs.SkipAll
+		}
+		return nil
+	})
+	return found, err
+}
+
 func run() error {
 	env := resolveModuleEnv(sanitizedEnv())
 
@@ -174,6 +203,20 @@ func run() error {
 	vetCmd.Stderr = os.Stderr
 	if err := vetCmd.Run(); err != nil {
 		return fmt.Errorf("go vet ./...: %w", err)
+	}
+
+	hasNib, err := hasGoFiles("nib")
+	if err != nil {
+		return fmt.Errorf("inspect nib directory: %w", err)
+	}
+	if hasNib {
+		nibCmd := exec.Command("go", "run", "./cmd/nibboundary", "./nib/...")
+		nibCmd.Env = env
+		nibCmd.Stdout = os.Stdout
+		nibCmd.Stderr = os.Stderr
+		if err := nibCmd.Run(); err != nil {
+			return fmt.Errorf("nibboundary ./nib/...: %w", err)
+		}
 	}
 
 	// -p 1 stops packages competing for CPU: the actor intake latency budgets
