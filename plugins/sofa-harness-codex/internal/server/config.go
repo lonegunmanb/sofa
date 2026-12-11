@@ -146,7 +146,13 @@ func writeConfig(home string, cfg codexConfig) error {
 // Codex 0.174 discovers config.toml hooks correctly, but enabled user hooks do
 // not run until their declaration hash is persisted in hooks.state.
 func (c codexConfig) trustedHookConfig(home string, sessionFlags bool) map[string]any {
-	source := filepath.Join(home, "config.toml")
+	resolvedHome := filepath.Clean(home)
+	if resolved, err := filepath.EvalSymlinks(home); err == nil {
+		resolvedHome = resolved
+	} else if absolute, err := filepath.Abs(home); err == nil {
+		resolvedHome = absolute
+	}
+	source := filepath.Join(resolvedHome, "config.toml")
 	if sessionFlags {
 		if runtime.GOOS == "windows" {
 			source = `C:\<session-flags>\config.toml`

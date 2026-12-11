@@ -219,6 +219,35 @@ func TestTrustedHookConfigMatchesCodex0174DeclarationHashes(t *testing.T) {
 	}
 }
 
+func TestTrustedHookConfigCanonicalizesSymlinkHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation requires privileges on Windows")
+	}
+	realHome := filepath.Join(t.TempDir(), "real-home")
+	if err := os.Mkdir(realHome, 0o700); err != nil {
+		t.Fatalf("mkdir real home: %v", err)
+	}
+	symlinkHome := filepath.Join(t.TempDir(), "linked-home")
+	if err := os.Symlink(realHome, symlinkHome); err != nil {
+		t.Fatalf("symlink home: %v", err)
+	}
+	resolvedHome, err := filepath.EvalSymlinks(symlinkHome)
+	if err != nil {
+		t.Fatalf("resolve symlink home: %v", err)
+	}
+
+	cfg := codexConfig{Executable: "/opt/plugin", SocketPath: "/run/c.sock"}
+	states := cfg.trustedHookConfig(symlinkHome, false)["hooks.state"].(map[string]any)
+	for key := range states {
+		if !strings.HasPrefix(key, filepath.Join(resolvedHome, "config.toml")+":") {
+			t.Fatalf("hook state key %q does not use canonical home %q", key, resolvedHome)
+		}
+		if strings.HasPrefix(key, filepath.Join(symlinkHome, "config.toml")+":") {
+			t.Fatalf("hook state key retained symlink path %q", key)
+		}
+	}
+}
+
 func TestWriteConfigIsPrivate(t *testing.T) {
 	t.Parallel()
 	home := t.TempDir()
