@@ -255,7 +255,12 @@ func (s *Server) OpenSession(ctx context.Context, req *harnessv1.OpenSessionRequ
 	}
 	sess.hookConfig = cfg.trustedHookConfig(home, useOverrideArgs)
 
-	env := mergeEnv(sanitizeChildEnv(os.Environ()), auth.ExtraEnv)
+	// Non-credential harness_env entries (HTTP_PROXY/HTTPS_PROXY/NO_PROXY, custom
+	// flags) must reach the codex child so its tools egress through the operator's
+	// proxy. auth.ExtraEnv and CODEX_HOME are merged afterwards so resolveAuth
+	// always owns the credential and the codex state directory.
+	env := mergeEnv(sanitizeChildEnv(os.Environ()), forwardHarnessEnv(req.GetHarnessEnv()))
+	env = mergeEnv(env, auth.ExtraEnv)
 	env = mergeEnv(env, map[string]string{"CODEX_HOME": home, "RUST_LOG": "error", "RUST_BACKTRACE": "0"})
 
 	client, startErr := appserver.Start(ctx, appserver.Options{
