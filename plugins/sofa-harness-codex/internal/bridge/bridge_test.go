@@ -321,17 +321,43 @@ func TestHookBridgePreToolUseDenies(t *testing.T) {
 	}
 }
 
-func TestHookBridgePreToolUseAllowsByEchoingUnchangedInput(t *testing.T) {
+func TestHookBridgePreToolUseDeniesWithEmptyReasonFallback(t *testing.T) {
 	t.Parallel()
 	socket, _ := startControlServer(t, func(serverproto.Request) serverproto.Response {
-		return serverproto.Response{Allow: true, Reason: "gate permits shell"}
+		return serverproto.Response{Allow: false, Reason: "  ", Context: "pause required"}
+	})
+
+	frame := runHook(t, socket, `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"call-empty-reason","tool_input":{"command":"ls"}}`)
+	specific, _ := frame["hookSpecificOutput"].(map[string]any)
+	if specific["permissionDecision"] != "deny" {
+		t.Fatalf("permissionDecision = %v, want deny", specific["permissionDecision"])
+	}
+	if specific["permissionDecisionReason"] != "denied by sofa gate" {
+		t.Fatalf("permissionDecisionReason = %v", specific["permissionDecisionReason"])
+	}
+	if specific["additionalContext"] != "pause required" {
+		t.Fatalf("additionalContext = %v", specific["additionalContext"])
+	}
+	if _, ok := specific["updatedInput"]; ok {
+		t.Fatalf("deny unexpectedly supplied updatedInput: %+v", specific)
+	}
+}
+
+func TestHookBridgePreToolUseAllowsWithoutDecisionOrRewrite(t *testing.T) {
+	t.Parallel()
+	socket, _ := startControlServer(t, func(serverproto.Request) serverproto.Response {
+		return serverproto.Response{Allow: true, Reason: "ignored for ordinary allow", Context: "remember"}
 	})
 
 	frame := runHook(t, socket, `{"hook_event_name":"PreToolUse","tool_name":"Bash","tool_use_id":"call-unchanged","tool_input":{"command":"ls"}}`)
 	specific, _ := frame["hookSpecificOutput"].(map[string]any)
-	updated, _ := specific["updatedInput"].(map[string]any)
-	if updated["command"] != "ls" {
-		t.Fatalf("updatedInput = %+v, want unchanged tool input", updated)
+	for _, key := range []string{"permissionDecision", "permissionDecisionReason", "updatedInput"} {
+		if _, ok := specific[key]; ok {
+			t.Fatalf("ordinary allow unexpectedly supplied %s: %+v", key, specific)
+		}
+	}
+	if specific["additionalContext"] != "remember" {
+		t.Fatalf("additionalContext = %v", specific["additionalContext"])
 	}
 }
 

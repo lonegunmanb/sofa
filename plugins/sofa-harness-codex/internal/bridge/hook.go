@@ -56,27 +56,26 @@ func RunHookBridge(socket string, in io.Reader, out io.Writer) error {
 		if callErr != nil {
 			return callErr
 		}
-		specific := map[string]any{
-			"hookEventName":      "PreToolUse",
-			"permissionDecision": decisionWord(resp.Allow),
+		specific := map[string]any{"hookEventName": "PreToolUse"}
+		if context := strings.TrimSpace(resp.Context); context != "" {
+			specific["additionalContext"] = context
 		}
-		if resp.Reason != "" {
-			specific["permissionDecisionReason"] = resp.Reason
-		}
-		if resp.Context != "" {
-			specific["additionalContext"] = resp.Context
-		}
-		if len(resp.UpdatedArgs) > 0 && string(resp.UpdatedArgs) != "null" {
-			var updated any
-			if err := json.Unmarshal(resp.UpdatedArgs, &updated); err == nil {
-				specific["updatedInput"] = updated
+		if !resp.Allow {
+			reason := strings.TrimSpace(resp.Reason)
+			if reason == "" {
+				reason = "denied by sofa gate"
 			}
-		} else if resp.Allow {
-			// codex 0.174 accepts PreToolUse "allow" only as an input rewrite.
-			// Echo unchanged input to express a plain pass-through.
-			var unchanged any
-			if err := json.Unmarshal(input.ToolInput, &unchanged); err == nil {
-				specific["updatedInput"] = unchanged
+			specific["permissionDecision"] = "deny"
+			specific["permissionDecisionReason"] = reason
+		} else if len(resp.UpdatedArgs) > 0 && string(resp.UpdatedArgs) != "null" {
+			var updated any
+			if err := json.Unmarshal(resp.UpdatedArgs, &updated); err != nil {
+				return fmt.Errorf("decode modified tool input: %w", err)
+			}
+			specific["permissionDecision"] = "allow"
+			specific["updatedInput"] = updated
+			if reason := strings.TrimSpace(resp.Reason); reason != "" {
+				specific["permissionDecisionReason"] = reason
 			}
 		}
 		return writeJSONLine(out, map[string]any{"hookSpecificOutput": specific})
@@ -96,14 +95,6 @@ func RunHookBridge(socket string, in io.Reader, out io.Writer) error {
 	default:
 		return writeJSONLine(out, map[string]any{})
 	}
-}
-
-// decisionWord maps a boolean decision onto codex's permission decision enum.
-func decisionWord(allow bool) string {
-	if allow {
-		return "allow"
-	}
-	return "deny"
 }
 
 func writeJSONLine(out io.Writer, value any) error {
