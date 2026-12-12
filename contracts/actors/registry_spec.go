@@ -25,8 +25,8 @@ package actors
 import (
 	"time"
 
-	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/internal/actorspec"
+	regtypes "github.com/lonegunmanb/sofa/nib/actor/registry"
 )
 
 //sofa:actor name=ProcessRegistry type=ProcessRegistryActor package=registry domain_type=RegistryDomain constructor=manual

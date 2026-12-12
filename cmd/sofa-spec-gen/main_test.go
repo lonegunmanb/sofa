@@ -628,3 +628,35 @@ func TestResolveActorGoPackageFindsNibGenTree(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "more than one package")
 }
+
+// TestCommittedRegistryActorResolvesToNibPackage proves Stage 12's extraction is
+// wired into the real drift gate: the committed registry actor must resolve to
+// nib/actor/gen/registry, and the committed generated files must already be the
+// nib-import rendering, so --verify --check-lock never falls back to the empty
+// "actor has no generated package" state and silently stops gating it.
+func TestCommittedRegistryActorResolvesToNibPackage(t *testing.T) {
+	root, err := tlcrunner.FindRepoRoot()
+	require.NoError(t, err)
+	spec := filepath.Join(root, "contracts", "actors", "registry_spec.go")
+	units := parseUnits(t, spec)
+
+	dir, err := resolveActorGoPackage(root, units[0].ir, mustGenerate(t, units[0]))
+	require.NoError(t, err)
+	assert.Equal(t, filepath.Join(root, "nib", "actor", "gen", "registry"), dir,
+		"the extracted registry actor must stay under the drift gate")
+
+	outputs, err := buildGoBackends(root, units, "", false, true)
+	require.NoError(t, err, "the committed generated files must match the spec")
+	require.Len(t, outputs, 1)
+	assert.Equal(t, dir, outputs[0].dir)
+	assert.Contains(t, outputs[0].rel, "nib/actor/gen/registry/process_registry_actor.gen.go")
+}
+
+// mustGenerate renders one unit with the default options, which is enough to
+// discover the generated file names a resolution needs.
+func mustGenerate(t *testing.T, unit specUnit) map[string][]byte {
+	t.Helper()
+	files, err := specgen.GenerateGo(unit.ir, specgen.GoGenOptions{Package: unit.ir.Package})
+	require.NoError(t, err)
+	return files
+}

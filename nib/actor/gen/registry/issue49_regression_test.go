@@ -6,8 +6,8 @@ import (
 	"sync"
 	"testing"
 
-	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	"github.com/lonegunmanb/sofa/nib/actorrt"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/stretchr/testify/assert"

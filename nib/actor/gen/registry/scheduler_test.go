@@ -10,8 +10,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	genregistry "github.com/lonegunmanb/sofa/nib/actor/gen/registry"
+	"github.com/lonegunmanb/sofa/nib/actor/registry"
 	wontonsched "github.com/lonegunmanb/sofa/nib/sched"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
