@@ -835,7 +835,7 @@ func (c *LocalNodeControlPlane) BindMigrationStart(ctx context.Context, epoch ui
 		return c.migrationStartSHA, nil
 	}
 	// The embedded store owns the durable branch ledger and epoch fence.
-	if err := c.LocalNodeStateStore.RegisterCheckpointBranch(ctx, epoch, repoURL, cleanBranch, baseSHA); err != nil {
+	if err := c.RegisterCheckpointBranch(ctx, epoch, repoURL, cleanBranch, baseSHA); err != nil {
 		return "", err
 	}
 	snap := c.snapshotLocked()

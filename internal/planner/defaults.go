@@ -108,11 +108,6 @@ func (d RootDefaults) ResolveDefaultModelProvider(consumerAddr string) (*string,
 	}
 }
 
-func applyRootDefaults(blocks []*golden.HclBlock) ([]*golden.HclBlock, error) {
-	result, _, err := applyModuleDefaults(blocks, "", "root module", InheritedSingletons{})
-	return result, err
-}
-
 func applyModuleDefaults(
 	blocks []*golden.HclBlock,
 	modulePrefix string,
@@ -858,11 +853,11 @@ func upstreamURLTraversal(expr hcl.Expression, srcRange hcl.Range) (hcl.Traversa
 }
 
 func cloneWriteBlock(block *golden.HclBlock) *hclwrite.Block {
-	labels := append([]string(nil), block.Block.Labels...)
+	labels := append([]string(nil), block.Labels...)
 	if len(labels) > 0 && labels[0] == "" {
 		labels = labels[1:]
 	}
-	writeBlock := hclwrite.NewBlock(block.Block.Type, labels)
+	writeBlock := hclwrite.NewBlock(block.Type, labels)
 	for name, attribute := range block.Attributes() {
 		writeBlock.Body().SetAttributeRaw(name, attribute.ExprTokens())
 	}

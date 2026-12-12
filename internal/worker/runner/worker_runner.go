@@ -1,3 +1,4 @@
+// Package runner executes worker nodes through Work, QC, and publication phases.
 package runner
 
 import (
@@ -19,7 +20,6 @@ import (
 	"github.com/lonegunmanb/sofa/internal/session"
 	workerspec "github.com/lonegunmanb/sofa/internal/worker/spec"
 	"github.com/lonegunmanb/sofa/nib/artifact"
-	"github.com/lonegunmanb/sofa/nib/blob"
 	harnessinstaller "github.com/lonegunmanb/sofa/nib/harness/installer"
 	harnessruntime "github.com/lonegunmanb/sofa/nib/harness/runtime"
 	harnessspec "github.com/lonegunmanb/sofa/nib/harness/spec"
@@ -834,7 +834,7 @@ workQCLoop:
 		refreshBoard()
 		workAttempt++
 		effectiveSysPrompt := systemPrompt
-		turnPrompt := initialPrompt
+		var turnPrompt string
 		resumeID := ""
 		if lastWorkSessionID != "" {
 			resumeID = lastWorkSessionID
@@ -1347,7 +1347,6 @@ workQCLoop:
 						if persistErr := r.persistQCLedger(ctx, req.Epoch, qcLedger); persistErr != nil {
 							return NodeOutcome{Status: StatusFailed, FailureReason: persistErr.Error()}, persistErr
 						}
-						forceFreshNextQC = false
 						lastQCSessionID = ""
 						break workQCLoop
 					case session.ArbitrationActionProceedE3:
@@ -2672,7 +2671,7 @@ func (r *WorkerRunner) rollbackUnauthorizedState(ctx context.Context, n *nesting
 		return nil
 	}
 	if _, err := os.Stat(workspaceDir); err != nil {
-		return nil
+		return nil //nolint:nilerr // a missing workspace has no unauthorized state to roll back
 	}
 	changed, err := r.deps.GitAdapter.StatusPaths(ctx, workspaceDir)
 	if err != nil {
@@ -2755,22 +2754,6 @@ func (r *WorkerRunner) publishFallbackArtifacts(
 		return validDecls[i].Name < validDecls[j].Name
 	})
 	return artSvc.Publish(ctx, runID, artifactsDir, validDecls)
-}
-
-func verifyPendingArtifactsInBlobStore(ctx context.Context, store blob.Store, arts []artifact.PublishedArtifact) (bool, error) {
-	for _, art := range arts {
-		meta, err := store.Stat(ctx, art.BlobKey)
-		if errors.Is(err, blob.ErrNotFound) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		if meta.SHA256 != art.SHA256 {
-			return false, nil
-		}
-	}
-	return true, nil
 }
 
 func firstNonBlank(values ...string) string {

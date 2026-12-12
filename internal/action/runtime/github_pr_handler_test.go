@@ -248,12 +248,6 @@ func (r *githubPRTestRecorder) all() []githubPRTestRecordedRequest {
 	return append([]githubPRTestRecordedRequest{}, r.requests...)
 }
 
-func (r *githubPRTestRecorder) count() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return len(r.requests)
-}
-
 func githubPRTestStartServer(
 	t *testing.T,
 	respond func(w http.ResponseWriter, r *http.Request, body []byte),
@@ -405,24 +399,6 @@ func (s *githubPRTestPullServer) firstBody(method string) map[string]any {
 		return decoded
 	}
 	return nil
-}
-
-func (s *githubPRTestPullServer) addExistingPull(number int, title, body string) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if number >= s.nextNumber {
-		s.nextNumber = number + 1
-	}
-	s.pulls = append(s.pulls, map[string]any{
-		"number":   number,
-		"html_url": fmt.Sprintf("https://github.com/acme/widgets/pull/%d", number),
-		"title":    title,
-		"body":     body,
-		"draft":    false,
-		"state":    "open",
-		"head":     map[string]any{"sha": githubPRTestSHA},
-		"base":     map[string]any{"ref": "main"},
-	})
 }
 
 func githubPRTestHandlerWith(t *testing.T, opts GitHubPRHandlerOptions) *githubPRHandler {

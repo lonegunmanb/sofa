@@ -44,7 +44,7 @@ func (g *ContainerQCGuardForTest) Verify() error {
 // Restore runs the non-fatal workspace restore and reports its outcome.
 func (g *ContainerQCGuardForTest) Restore(ctx context.Context, round int, warn func(kind, text string)) QCRestoreOutcomeForTest {
 	outcome := g.guard.restoreWorkspace(ctx, round, warn)
-	return QCRestoreOutcomeForTest{Restored: outcome.Restored, Failed: outcome.Failed}
+	return QCRestoreOutcomeForTest(outcome)
 }
 
 // QCRestoreOutcomeForTest is the observable result of one container QC window restore.

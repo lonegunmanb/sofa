@@ -1,3 +1,4 @@
+// Package applyeval evaluates HCL expressions and after-chain references at apply time.
 package applyeval
 
 import (

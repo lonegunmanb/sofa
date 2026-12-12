@@ -321,8 +321,8 @@ func TestPluginLogSinkCloseDoesNotDropPartialWrite(t *testing.T) {
 	go func() { closeDone <- sink.Close() }()
 
 	select {
-	case <-closeDone:
-		t.Fatal("Close must wait for the in-flight write instead of closing the file mid-payload")
+	case err := <-closeDone:
+		t.Fatalf("Close must wait for the in-flight write instead of closing the file mid-payload: %v", err)
 	case <-time.After(100 * time.Millisecond):
 	}
 

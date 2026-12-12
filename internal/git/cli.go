@@ -1601,7 +1601,7 @@ func (a *CLIAdapter) integrateRebase(ctx context.Context, workDir, targetSHA, ca
 
 	conflictFiles, collectErr := a.collectUnmergedPaths(ctx, workDir, env, secrets)
 	if collectErr != nil {
-		return RebaseOutcome{}, fmt.Errorf("collect rebase conflict files: %w (original: %v)", collectErr, rebaseErr)
+		return RebaseOutcome{}, fmt.Errorf("collect rebase conflict files: %w (original: %w)", collectErr, rebaseErr)
 	}
 	// Unmerged index paths are the only proof of a real conflict. An in-progress rebase with a
 	// clean index means the replay failed for a non-conflict reason, so the workspace is cleaned
@@ -1611,7 +1611,7 @@ func (a *CLIAdapter) integrateRebase(ctx context.Context, workDir, targetSHA, ca
 			return RebaseOutcome{}, rebaseErr
 		}
 		if _, _, _, abortErr := a.runGit(ctx, workDir, env, secrets, "rebase", "--abort"); abortErr != nil {
-			return RebaseOutcome{}, fmt.Errorf("rebase cleanup failed: %w (original: %v)", abortErr, rebaseErr)
+			return RebaseOutcome{}, fmt.Errorf("rebase cleanup failed: %w (original: %w)", abortErr, rebaseErr)
 		}
 		if err := a.assertCleanWorktree(ctx, workDir, env, secrets); err != nil {
 			return RebaseOutcome{}, err
@@ -1619,7 +1619,7 @@ func (a *CLIAdapter) integrateRebase(ctx context.Context, workDir, targetSHA, ca
 		return RebaseOutcome{}, rebaseErr
 	}
 	if _, _, _, abortErr := a.runGit(ctx, workDir, env, secrets, "rebase", "--abort"); abortErr != nil {
-		return RebaseOutcome{}, fmt.Errorf("rebase conflict abort failed: %w (original: %v)", abortErr, rebaseErr)
+		return RebaseOutcome{}, fmt.Errorf("rebase conflict abort failed: %w (original: %w)", abortErr, rebaseErr)
 	}
 	if err := a.assertCleanWorktree(ctx, workDir, env, secrets); err != nil {
 		return RebaseOutcome{}, err
@@ -1641,7 +1641,7 @@ func (a *CLIAdapter) integrateMerge(ctx context.Context, workDir, targetSHA, can
 	if mergeErr != nil {
 		conflictFiles, collectErr := a.collectUnmergedPaths(ctx, workDir, env, secrets)
 		if collectErr != nil {
-			return RebaseOutcome{}, fmt.Errorf("collect merge conflict files: %w (original: %v)", collectErr, mergeErr)
+			return RebaseOutcome{}, fmt.Errorf("collect merge conflict files: %w (original: %w)", collectErr, mergeErr)
 		}
 		// MERGE_HEAD only proves a merge is in progress; it does not prove the index has unmerged
 		// entries. A clean-index failure (commit hook, identity, IO) must surface as an error, not
@@ -1649,7 +1649,7 @@ func (a *CLIAdapter) integrateMerge(ctx context.Context, workDir, targetSHA, can
 		if len(conflictFiles) == 0 {
 			if isMergeInProgress(workDir) {
 				if _, _, _, abortErr := a.runGit(ctx, workDir, env, secrets, "merge", "--abort"); abortErr != nil {
-					return RebaseOutcome{}, fmt.Errorf("merge cleanup failed: %w (original: %v)", abortErr, mergeErr)
+					return RebaseOutcome{}, fmt.Errorf("merge cleanup failed: %w (original: %w)", abortErr, mergeErr)
 				}
 				if err := a.assertCleanWorktree(ctx, workDir, env, secrets); err != nil {
 					return RebaseOutcome{}, err
@@ -1658,7 +1658,7 @@ func (a *CLIAdapter) integrateMerge(ctx context.Context, workDir, targetSHA, can
 			return RebaseOutcome{}, mergeErr
 		}
 		if _, _, _, abortErr := a.runGit(ctx, workDir, env, secrets, "merge", "--abort"); abortErr != nil {
-			return RebaseOutcome{}, fmt.Errorf("merge conflict abort failed: %w (original: %v)", abortErr, mergeErr)
+			return RebaseOutcome{}, fmt.Errorf("merge conflict abort failed: %w (original: %w)", abortErr, mergeErr)
 		}
 		if err := a.assertCleanWorktree(ctx, workDir, env, secrets); err != nil {
 			return RebaseOutcome{}, err
@@ -1712,11 +1712,11 @@ func (a *CLIAdapter) integrateSquash(ctx context.Context, workDir, targetSHA, ca
 	if squashErr != nil {
 		conflictFiles, collectErr := a.collectUnmergedPaths(ctx, workDir, env, secrets)
 		if collectErr != nil {
-			return RebaseOutcome{}, fmt.Errorf("collect squash conflict files: %w (original: %v)", collectErr, squashErr)
+			return RebaseOutcome{}, fmt.Errorf("collect squash conflict files: %w (original: %w)", collectErr, squashErr)
 		}
 		if len(conflictFiles) > 0 {
 			if _, _, _, resetErr := a.runGit(ctx, workDir, env, secrets, "reset", "--merge"); resetErr != nil {
-				return RebaseOutcome{}, fmt.Errorf("squash conflict reset failed: %w (original: %v)", resetErr, squashErr)
+				return RebaseOutcome{}, fmt.Errorf("squash conflict reset failed: %w (original: %w)", resetErr, squashErr)
 			}
 			if err := a.assertCleanWorktree(ctx, workDir, env, secrets); err != nil {
 				return RebaseOutcome{}, err

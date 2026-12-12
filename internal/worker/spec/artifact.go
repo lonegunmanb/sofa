@@ -41,15 +41,23 @@ var artifactValueType = cty.Object(map[string]cty.Type{
 	"non_empty":   cty.Bool,
 })
 
+// Artifact is a deprecated alias for nibartifact.Artifact.
+//
 // Deprecated: use nib/artifact.ArtifactSpec instead.
 type Artifact = nibartifact.Artifact
 
+// ArtifactSpec is a deprecated alias for nibartifact.ArtifactSpec.
+//
 // Deprecated: use nib/artifact.ArtifactSpec instead.
 type ArtifactSpec = nibartifact.ArtifactSpec
 
+// ImportArtifact is a deprecated alias for nibartifact.ImportArtifact.
+//
 // Deprecated: use nib/artifact.ImportSpec instead.
 type ImportArtifact = nibartifact.ImportArtifact
 
+// ImportSpec is a deprecated alias for nibartifact.ImportSpec.
+//
 // Deprecated: use nib/artifact.ImportSpec instead.
 type ImportSpec = nibartifact.ImportSpec
 

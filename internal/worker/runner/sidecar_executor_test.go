@@ -389,7 +389,7 @@ func TestSidecarSessionCloseIsIdempotent(t *testing.T) {
 
 	require.NoError(t, sidecar.Close(context.Background()))
 	require.NoError(t, sidecar.Close(context.Background()))
-	require.NoError(t, sidecar.Close(nil))
+	require.NoError(t, sidecar.Close(context.Background()))
 
 	assert.Equal(t, 1, opener.sess.closeCalls(), "the forked harness session must close exactly once")
 	assert.Equal(t, 1, container.closeCount(), "the standalone sidecar container must be removed exactly once")

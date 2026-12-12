@@ -1492,9 +1492,7 @@ func decodeImportsFromPlanMap(val cty.Value, stripContainerPrefix bool) (map[str
 		relPath := readStringAttr(elem, "path")
 		if stripContainerPrefix {
 			prefix := workerspec.ContainerImportsRoot + "/"
-			if strings.HasPrefix(relPath, prefix) {
-				relPath = strings.TrimPrefix(relPath, prefix)
-			}
+			relPath = strings.TrimPrefix(relPath, prefix)
 			if relPath == "" {
 				relPath = name
 			}

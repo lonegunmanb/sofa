@@ -613,7 +613,7 @@ func (r *WorkerRunner) captureWorkspaceDiff(ctx context.Context, workspaceDir, b
 		// The diff is supporting evidence, not a gate: a workspace whose Git metadata is not
 		// readable by the host still gets a fresh audit, and the prompt tells the model to run
 		// `git diff BaseSHA..HEAD` itself.
-		return "", headSHA, false, nil
+		return "", headSHA, false, nil //nolint:nilerr // diff is supporting evidence; unreadable Git degrades to a prompt-only audit
 	}
 	return diff, headSHA, truncated, nil
 }

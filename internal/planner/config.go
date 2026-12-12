@@ -1,3 +1,4 @@
+// Package planner normalizes HCL blocks, defaults, and plan export metadata.
 package planner
 
 import (

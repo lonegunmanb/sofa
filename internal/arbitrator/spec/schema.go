@@ -148,7 +148,7 @@ func (b *ArbitratorBlock) BaseValues() map[string]cty.Value {
 // Type returns the first label, so `arbitrator.duo_review.<name>` keeps three segments.
 func (b *ArbitratorBlock) Type() string {
 	if b.BaseBlock != nil {
-		if block := b.BaseBlock.HclBlock(); block != nil && len(block.Labels) > 0 {
+		if block := b.HclBlock(); block != nil && len(block.Labels) > 0 {
 			if arbType := block.Labels[0]; arbType != "" {
 				return arbType
 			}

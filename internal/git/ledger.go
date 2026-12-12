@@ -1,3 +1,4 @@
+// Package git provides Git adapters, managed branch ledgers, and workspace guards.
 package git
 
 import (
@@ -9,6 +10,8 @@ import (
 // substrate and live in nib/gitx. Every symbol below stays here as a deprecated alias bound to the
 // sofa brand namespaces so the existing call sites keep compiling byte-for-byte.
 
+// BranchKind is a deprecated alias for gitx.BranchKind.
+//
 // Deprecated: use gitx.BranchKind instead.
 type BranchKind = gitx.BranchKind
 
@@ -40,21 +43,33 @@ var managedAnchorBranchPrefixes = gitx.ManagedAnchorBranchPrefixes(sofaNamespace
 
 func sofaNamespaces() gitx.Namespaces { return gitx.NamespacesFor(brand.DefaultSofa()) }
 
+// SourceRef is a deprecated alias for gitx.SourceRef.
+//
 // Deprecated: use gitx.SourceRef instead.
 type SourceRef = gitx.SourceRef
 
+// PreserveRef is a deprecated alias for gitx.PreserveRef.
+//
 // Deprecated: use gitx.PreserveRef instead.
 type PreserveRef = gitx.PreserveRef
 
+// BranchTarget is a deprecated alias for gitx.BranchTarget.
+//
 // Deprecated: use gitx.BranchTarget instead.
 type BranchTarget = gitx.BranchTarget
 
+// BranchEntry is a deprecated alias for gitx.BranchEntry.
+//
 // Deprecated: use gitx.BranchEntry instead.
 type BranchEntry = gitx.BranchEntry
 
+// LedgerSnapshot is a deprecated alias for gitx.LedgerSnapshot.
+//
 // Deprecated: use gitx.LedgerSnapshot instead.
 type LedgerSnapshot = gitx.LedgerSnapshot
 
+// Ledger is a deprecated alias for gitx.Ledger.
+//
 // Deprecated: use gitx.Ledger instead.
 type Ledger = gitx.Ledger
 

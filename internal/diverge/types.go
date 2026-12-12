@@ -1,3 +1,4 @@
+// Package diverge implements self-contained node branching and Terraform-style HCL overrides.
 package diverge
 
 import (

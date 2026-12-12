@@ -1,3 +1,4 @@
+// Package checkpoint defines checkpoint records and local checkpoint persistence.
 package checkpoint
 
 import (
@@ -8,6 +9,8 @@ import (
 	nibcheckpoint "github.com/lonegunmanb/sofa/nib/checkpoint"
 )
 
+// Status is a deprecated alias for nibcheckpoint.Status.
+//
 // Deprecated: use nib/checkpoint.Status instead.
 type Status = nibcheckpoint.Status
 
@@ -25,9 +28,13 @@ var (
 	ErrNoAlignedCheckpoint = nibcheckpoint.ErrNoAlignedCheckpoint
 )
 
+// CheckpointRecord is a deprecated alias for nibcheckpoint.CheckpointRecord.
+//
 // Deprecated: use nib/checkpoint.CheckpointRecord instead.
 type CheckpointRecord = nibcheckpoint.CheckpointRecord
 
+// CheckpointEnvelope is a deprecated alias for nibcheckpoint.CheckpointEnvelope.
+//
 // Deprecated: use nib/checkpoint.CheckpointEnvelope instead.
 type CheckpointEnvelope = nibcheckpoint.CheckpointEnvelope
 

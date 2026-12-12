@@ -6,7 +6,6 @@ import (
 	"strings"
 )
 
-// Adapter defines host Git operations without persistent credentials or shared bare caches.
 // ExpectedVersionIntegrator is the narrow production extension that lets Merge
 // verify the fetched candidate commit before integrating it. It is deliberately
 // separate from Adapter so existing host-only fakes stay source compatible.

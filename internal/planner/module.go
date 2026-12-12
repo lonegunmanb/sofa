@@ -585,7 +585,7 @@ func stripVariableValidations(blocks []*golden.HclBlock, vars map[string]struct{
 				}
 				syntaxBlock.Body.Blocks = keptSyntax
 
-				writeBlock := hclwrite.NewBlock(block.Block.Type, append([]string(nil), block.Block.Labels[1:]...))
+				writeBlock := hclwrite.NewBlock(block.Type, append([]string(nil), block.Labels[1:]...))
 				for name, attr := range block.Attributes() {
 					writeBlock.Body().SetAttributeRaw(name, attr.ExprTokens())
 				}

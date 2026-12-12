@@ -389,13 +389,13 @@ func TestNormalizeBranchNameAndPrefixBypassPrevention(t *testing.T) {
 	require.ErrorIs(t, err, ErrUnregisteredBranch)
 
 	adapter := NewCLIAdapter(CLIAdapterOptions{Ledger: ledger})
-	err = adapter.DeleteRemoteBranch(nil, repo, "main", AuthConfig{})
+	err = adapter.DeleteRemoteBranch(context.Background(), repo, "main", AuthConfig{})
 	require.ErrorIs(t, err, ErrProtectedSourceBranch)
-	err = adapter.DeleteRemoteBranch(nil, repo, "refs/heads/main", AuthConfig{})
+	err = adapter.DeleteRemoteBranch(context.Background(), repo, "refs/heads/main", AuthConfig{})
 	require.ErrorIs(t, err, ErrProtectedSourceBranch)
-	_, _, err = adapter.CommitAllAndPush(nil, t.TempDir(), repo, "HEAD", "msg", AuthConfig{})
+	_, _, err = adapter.CommitAllAndPush(context.Background(), t.TempDir(), repo, "HEAD", "msg", AuthConfig{})
 	require.Error(t, err)
-	_, _, err = adapter.CommitAllAndPush(nil, t.TempDir(), repo, "refs/tags/v1", "msg", AuthConfig{})
+	_, _, err = adapter.CommitAllAndPush(context.Background(), t.TempDir(), repo, "refs/tags/v1", "msg", AuthConfig{})
 	require.Error(t, err)
 
 	// PlanCleanup preserves refs/heads/main and refs/heads/<work2>.

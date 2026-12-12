@@ -1,3 +1,4 @@
+// Package spec defines the merge action HCL schema.
 package spec
 
 import (

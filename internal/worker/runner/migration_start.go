@@ -59,16 +59,17 @@ func (r *WorkerRunner) resolveMigrationStart(ctx context.Context, req NodeExecut
 		winner = cand.StartSHA
 	}
 	info := migrationStartInfo{StartSHA: winner}
-	if winner == cand.StartSHA {
+	switch winner {
+	case cand.StartSHA:
 		info.Migrated = cand.Migrated
 		info.Conflicted = cand.Conflicted
 		info.ConflictFiles = cand.ConflictFiles
-	} else if winner == baseSHA {
+	case baseSHA:
 		// Another process bound the clean target (a conflict fallback). Preserve the conflict list
 		// when the local deterministic replay agrees on that fallback.
 		info.Conflicted = cand.Conflicted && cand.StartSHA == baseSHA
 		info.ConflictFiles = cand.ConflictFiles
-	} else {
+	default:
 		// Another process bound a different R1. Identical inputs must agree, so fetch the winner
 		// rather than silently rewriting it with the local candidate.
 		available, aerr := starter.EnsureMigrationCommit(ctx, workspaceDir, req.RepoURL, ckptBranch, winner, req.Auth)

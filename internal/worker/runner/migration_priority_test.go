@@ -160,7 +160,6 @@ func TestRunFailsCleanlyWhenBoundMigrationStartAndSourceAreUnavailable(t *testin
 func TestRunInjectsMigrationConflictContextIntoFirstWorkPrompt(t *testing.T) {
 	ctx := context.Background()
 	const runID, nodeAddr = "run-conflict", "worker.impl"
-	const repoURL = "https://github.com/acme/repo.git"
 
 	blobStore, err := blob.NewLocalStore(filepath.Join(t.TempDir(), "blobs"))
 	require.NoError(t, err)

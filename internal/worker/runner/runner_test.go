@@ -1009,13 +1009,14 @@ func TestWorkerRunnerReworkLoopFreezeAndQCOverrides(t *testing.T) {
 
 	// Verify QC mount isolation and orthogonal overrides (including explicit model_provider = null).
 	for _, req := range launcher.requests {
-		if req.Phase == "work" {
+		switch req.Phase {
+		case "work":
 			assert.False(t, req.MountLayout.ReadOnlyWorkspace)
 			assert.False(t, req.MountLayout.ReadOnlyArtifacts)
 			assert.Equal(t, []string{"allowed/**"}, req.MountLayout.WritablePaths)
 			assert.Equal(t, "golang:1.27", req.Sandbox.Image)
 			assert.Equal(t, "copilot", req.Harness.Name)
-		} else if req.Phase == "qc" {
+		case "qc":
 			assert.True(t, req.MountLayout.ReadOnlyWorkspace)
 			assert.True(t, req.MountLayout.ReadOnlyArtifacts)
 			assert.Nil(t, req.MountLayout.WritablePaths)
@@ -3795,10 +3796,9 @@ func (d *bootstrapOverrideControlPlane) BootstrapSessionContext(ctx context.Cont
 }
 
 type recoveryScenarioResult struct {
-	outcome  runner.NodeOutcome
-	err      error
-	prompt   string
-	branches []string
+	outcome runner.NodeOutcome
+	err     error
+	prompt  string
 }
 
 // runRecoveryScenario drives one real WorkerRunner epoch over the shared bootstrap timeline.

@@ -1055,7 +1055,7 @@ func TestContainerQCGuardDetectsProtectedRootMutations(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, os.Chmod(artifactsDir, 0o700))
 		require.EqualError(t, guard.Verify(),
-			"worker runner: qc workspace tampered during read-only QC round 1: artifacts: .")
+			"worker runner: qc workspace tampered during read-only QC round 1: artifacts")
 		require.NoError(t, os.Chmod(artifactsDir, 0o755))
 	})
 
@@ -1064,7 +1064,7 @@ func TestContainerQCGuardDetectsProtectedRootMutations(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, os.Remove(importsDir))
 		require.EqualError(t, guard.Verify(),
-			"worker runner: qc workspace tampered during read-only QC round 2: imports: .")
+			"worker runner: qc workspace tampered during read-only QC round 2: imports")
 		require.NoError(t, os.Mkdir(importsDir, 0o755))
 	})
 
@@ -1074,7 +1074,7 @@ func TestContainerQCGuardDetectsProtectedRootMutations(t *testing.T) {
 		require.NoError(t, os.Remove(artifactsDir))
 		require.NoError(t, os.WriteFile(artifactsDir, []byte("forged"), 0o644))
 		require.EqualError(t, guard.Verify(),
-			"worker runner: qc workspace tampered during read-only QC round 3: artifacts: .")
+			"worker runner: qc workspace tampered during read-only QC round 3: artifacts")
 		require.NoError(t, os.Remove(artifactsDir))
 		require.NoError(t, os.Mkdir(artifactsDir, 0o755))
 	})
