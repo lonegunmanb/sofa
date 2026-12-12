@@ -49,3 +49,29 @@ RUN set -eux; \
     go version; \
     gopls version; \
     golangci-lint --version
+
+# 4. Install Python plugin dev/test & lint toolchain (venv, pytest, ruff, plugin deps)
+#    so Python harness workers never run apt-get or pip install inside sandboxes.
+RUN set -eux; \
+    export DEBIAN_FRONTEND=noninteractive; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends python3-venv python3-pip; \
+    rm -rf /var/lib/apt/lists/*; \
+    python3 -m venv /opt/sofa-pyvenv; \
+    /opt/sofa-pyvenv/bin/pip install --no-cache-dir --upgrade pip; \
+    /opt/sofa-pyvenv/bin/pip install --no-cache-dir \
+      "pytest>=8.3.0" \
+      "pytest-asyncio>=0.25.0" \
+      "httpx>=0.27.0" \
+      "grpcio>=1.70.0" \
+      "grpcio-health-checking>=1.70.0" \
+      "protobuf>=7.36.2" \
+      "cryptography>=44.0.0" \
+      "claude-agent-sdk>=0.2.0" \
+      "google-antigravity>=0.1.24" \
+      "ruff"; \
+    ln -sf /opt/sofa-pyvenv/bin/pytest /usr/local/bin/pytest; \
+    ln -sf /opt/sofa-pyvenv/bin/ruff /usr/local/bin/ruff; \
+    chmod -R a+rX /opt/sofa-pyvenv; \
+    pytest --version; \
+    ruff --version
