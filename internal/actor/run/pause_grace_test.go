@@ -118,10 +118,10 @@ type pauseGraceReentrantNodeController struct {
 }
 
 func (f *pauseGraceReentrantNodeController) PauseNode(ctx context.Context, runID, addr string, req *node.PauseNodeReq) (*node.PauseNodeResp, error) {
-	done := make(chan error, 1)
+	done := make(chan struct{}, 1)
 	go func() {
-		_, err := f.actor().GetRunState(ctx, &run.GetRunStateReq{})
-		done <- err
+		_, _ = f.actor().GetRunState(ctx, &run.GetRunStateReq{})
+		done <- struct{}{}
 	}()
 	select {
 	case <-done:

@@ -1,3 +1,4 @@
+// Package runtime wires the sandbox runtime engines to their host adapters.
 package runtime
 
 import (

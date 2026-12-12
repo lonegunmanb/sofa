@@ -1,3 +1,4 @@
+// Package session provides the agent session runtime, QC ledger, and arbitration helpers.
 package session
 
 import (
@@ -8,6 +9,8 @@ import (
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
 
+// ArbitratorOpinionToolName is the MCP tool used to submit an expert opinion.
+//
 // Deprecated: use nib/session.ArbitratorOpinionToolName instead.
 const ArbitratorOpinionToolName = nibsession.ArbitratorOpinionToolName
 
@@ -18,12 +21,18 @@ const (
 	ArbitratorVerdictUpholdQC = nibsession.ArbitratorVerdictUpholdQC
 )
 
+// ArbitratorEvidence is the evidence payload attached to an expert opinion.
+//
 // Deprecated: use nib/session.ArbitratorEvidence instead.
 type ArbitratorEvidence = nibsession.ArbitratorEvidence
 
+// ArbitratorOpinion is a validated expert opinion submitted during duo review.
+//
 // Deprecated: use nib/session.ArbitratorOpinion instead.
 type ArbitratorOpinion = nibsession.ArbitratorOpinion
 
+// ValidateArbitratorOpinion validates an expert opinion payload.
+//
 // Deprecated: use nib/session.ValidateArbitratorOpinion instead.
 var ValidateArbitratorOpinion = nibsession.ValidateArbitratorOpinion
 

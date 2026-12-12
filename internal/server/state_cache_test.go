@@ -68,12 +68,6 @@ func (f *fakeRunBackend) countCall(runID string) int {
 	return f.calls[runID]
 }
 
-func (f *fakeRunBackend) writeCount(name string) int {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	return f.writes[name]
-}
-
 func (f *fakeRunBackend) recordWrite(name string) {
 	f.mu.Lock()
 	f.writes[name]++

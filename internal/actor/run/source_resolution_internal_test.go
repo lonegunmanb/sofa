@@ -96,9 +96,8 @@ func planSelfHostShippedExample(t *testing.T, repoURL string, extraVars map[stri
 // source declares: run overrides win, then stored scopes (which this fixture intentionally
 // leaves empty), and anything left over is reported as missing.
 type selfHostResolveConfigManager struct {
-	calls   int
-	keys    []string
-	missing []string
+	calls int
+	keys  []string
 }
 
 func (m *selfHostResolveConfigManager) ResolveForNode(

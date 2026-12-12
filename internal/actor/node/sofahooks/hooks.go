@@ -31,7 +31,7 @@ var (
 )
 
 // ValidateStart vets a node start request: revision fields must be pushable commit SHAs.
-func (h *Hooks) ValidateStart(_ context.Context, req node.StartNodeRequest) error {
+func (h *Hooks) ValidateStart(ctx context.Context, req node.StartNodeRequest) error {
 	if req.CommitSHA != "" && !git.IsValidCommitSHA(req.CommitSHA) {
 		return node.NewDomainError(node.ErrorCodeInvalidRevision,
 			fmt.Errorf("%w: commit_sha %q", node.ErrInvalidRevision, req.CommitSHA))
@@ -41,7 +41,7 @@ func (h *Hooks) ValidateStart(_ context.Context, req node.StartNodeRequest) erro
 			fmt.Errorf("%w: base_sha %q", node.ErrInvalidRevision, req.BaseSHA))
 	}
 	if req.Ref != nil {
-		return h.ValidateRefRegistration(nil, *req.Ref)
+		return h.ValidateRefRegistration(ctx, *req.Ref)
 	}
 	return nil
 }

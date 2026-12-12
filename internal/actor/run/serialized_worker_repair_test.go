@@ -15,14 +15,6 @@ import (
 	"github.com/lonegunmanb/sofa/nib/worker/daemon"
 )
 
-// startSerializedHCLRun starts a run whose whole plan body is supplied by the test.
-func startSerializedHCLRun(t *testing.T, runID, hclBody string) *runHarness {
-	t.Helper()
-	h := newRunHarness(t, runID)
-	startSerializedHCLRunOn(t, h, hclBody)
-	return h
-}
-
 // startSerializedHCLRunOn starts a prepared harness, so callers can seed adapter state first.
 func startSerializedHCLRunOn(t *testing.T, h *runHarness, hclBody string) {
 	t.Helper()

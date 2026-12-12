@@ -114,13 +114,13 @@ func TestSchedulerDemandForMapsDevicesConstraintsAndAffinities(t *testing.T) {
 	assert.Equal(t, "a100", demand.Devices[0].Constraints[0].RTarget)
 	require.Len(t, demand.Devices[0].Affinities, 1)
 	assert.Equal(t, -50, demand.Devices[0].Affinities[0].Weight)
-	assert.Equal(t, "!=", demand.Devices[0].Affinities[0].Constraint.Operand)
+	assert.Equal(t, "!=", demand.Devices[0].Affinities[0].Operand)
 
 	require.Len(t, demand.Constraints, 1)
 	assert.Equal(t, "linux", demand.Constraints[0].RTarget)
 	require.Len(t, demand.Affinities, 1)
 	assert.Equal(t, 100, demand.Affinities[0].Weight)
-	assert.Equal(t, "=", demand.Affinities[0].Constraint.Operand,
+	assert.Equal(t, "=", demand.Affinities[0].Operand,
 		"an omitted affinity operator must default to equality")
 }
 

@@ -17,9 +17,13 @@ import (
 
 const ToolSofaGitChmod = "sofa_git_chmod"
 
+// GitExecutableModeSetter flips executable bits in a host Git workspace.
+//
 // Deprecated: use nib/session.GitExecutableModeSetter instead.
 type GitExecutableModeSetter = nibsession.GitExecutableModeSetter
 
+// GitignoreHost inspects host .gitignore files for the git-chmod tool.
+//
 // Deprecated: use nib/session.GitignoreHost instead.
 type GitignoreHost = nibsession.GitignoreHost
 

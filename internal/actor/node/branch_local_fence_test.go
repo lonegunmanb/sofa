@@ -288,7 +288,7 @@ func TestNodeActor_AsyncRegisterBranchEnforcesProtectedSourcesAndPrefixWithoutUp
 	waitBusIdle(t, bus)
 
 	bomb.mu.Lock()
-	inlineBranches := len(bomb.fakeRunNotifier.branches)
+	inlineBranches := len(bomb.branches)
 	bomb.mu.Unlock()
 	assert.Zero(t, inlineBranches, "async mode must never register a branch through RunNotifier")
 

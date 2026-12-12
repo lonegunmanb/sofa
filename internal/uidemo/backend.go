@@ -508,7 +508,7 @@ func (b *DemoBackend) EnqueueInterjection(ctx context.Context, runID, nodeAddr s
 	}
 	target, err := session.NormalizeInterjectionTarget(req.Target)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %v", node.ErrInvalidInput, err)
+		return nil, fmt.Errorf("%w: %w", node.ErrInvalidInput, err)
 	}
 	b.mu.Lock()
 	st, ok := b.runs[runID]
@@ -581,7 +581,7 @@ func (b *DemoBackend) SubmitDecision(ctx context.Context, runID, nodeAddr string
 	now := b.now()
 	var updated *node.DecisionCard
 	var epoch uint64 = 1
-	var nextNodeStatus node.NodeStatus = node.StatusRunning
+	nextNodeStatus := node.StatusRunning
 
 	// 1. Check NodeActor-owned decision cards first.
 	if ns, ok := b.nodes[nodeKey(runID, nodeAddr)]; ok {

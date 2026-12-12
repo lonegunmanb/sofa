@@ -1,3 +1,4 @@
+// Package project manages sofa project markers and workspace metadata.
 package project
 
 import (
@@ -283,6 +284,7 @@ func configurationSourceChanged(state, sourceKey string) (bool, error) {
 	}
 	var previous marker
 	if json.Unmarshal(encoded, &previous) != nil {
+		//nolint:nilerr // a corrupt marker is reported as changed so initialization re-resolves it.
 		return true, nil
 	}
 	return previous.SourceKey != sourceKey, nil

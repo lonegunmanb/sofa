@@ -1,3 +1,4 @@
+// Package merge implements the merge actor that coordinates run-level branch merges.
 package merge
 
 import (

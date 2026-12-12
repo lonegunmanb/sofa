@@ -38,13 +38,6 @@ func callRequestDecision(t *testing.T, decision runtime.ToolHandler, id string, 
 	return out
 }
 
-func acceptedDecision(t *testing.T, out runtime.ToolOutput) map[string]any {
-	t.Helper()
-	var payload map[string]any
-	require.NoError(t, json.Unmarshal([]byte(out.TextResultForLLM), &payload), out.TextResultForLLM)
-	return payload
-}
-
 // TestRequestDecisionRequiresContext pins FR-3: the Agent must always explain the decision, and a
 // token context ("ok", "TODO", "n/a") is not an explanation.
 func TestRequestDecisionRequiresContext(t *testing.T) {

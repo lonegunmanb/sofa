@@ -509,9 +509,10 @@ func TestInterjectCommandAliases(t *testing.T) {
 			var post *capturedHTTPRequest
 			gets := 0
 			for i := range *captured {
-				if (*captured)[i].method == http.MethodPost {
+				switch (*captured)[i].method {
+				case http.MethodPost:
 					post = &(*captured)[i]
-				} else if (*captured)[i].method == http.MethodGet {
+				case http.MethodGet:
 					gets++
 				}
 			}

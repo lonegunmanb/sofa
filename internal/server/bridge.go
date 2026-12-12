@@ -1,11 +1,10 @@
+// Package server implements the sofa control-plane REST and WebSocket surface.
 package server
 
 import (
 	"github.com/lonegunmanb/sofa/nib/actor/run"
-	"github.com/lonegunmanb/sofa/nib/mcpserver"
 	"github.com/lonegunmanb/sofa/nib/plan"
 	nibserver "github.com/lonegunmanb/sofa/nib/server"
-	"github.com/lonegunmanb/sofa/nib/session"
 )
 
 // The shell owns the canonical transport primitives; the domain handlers below reuse them through
@@ -13,10 +12,6 @@ import (
 type (
 	// apiError is a transport-neutral HTTP-shaped failure of a shared orchestration entry.
 	apiError = nibserver.APIError
-	// decisionCardView is the projected decision card payload.
-	decisionCardView = nibserver.DecisionCardView
-	// sidecarTarget is the resolved (run, node, role) target of a sidecar conversation.
-	sidecarTarget = nibserver.SidecarTarget
 	// sensitiveVarWriteError marks a write that would expose a variable the caller may not read.
 	sensitiveVarWriteError = nibserver.SensitiveVarWriteError
 )
@@ -61,23 +56,9 @@ func errorPayload(msg string) map[string]any { return nibserver.ErrorPayload(msg
 func mcpQuotaPayload(err error) map[string]any { return nibserver.MCPQuotaPayload(err) }
 
 var (
-	// invalidParamsError builds a JSON-RPC invalid-params error.
-	invalidParamsError = nibserver.InvalidParamsError
-	// mcpBackendError maps an actor failure onto the MCP error contract.
-	mcpBackendError = nibserver.MCPBackendError
-	// mcpWriteError maps a shared orchestration failure onto the MCP error contract.
-	mcpWriteError = nibserver.MCPWriteError
-	// mcpRunID validates and trims a MCP `run_id` argument.
-	mcpRunID = nibserver.MCPRunID
-
 	// hostSandboxRejection is the frozen admission message for a refused host sandbox.
 	hostSandboxRejection = nibserver.HostSandboxRejection
 )
-
-// callerSourceFromIdentity maps the MCP caller identity onto the session provenance source.
-func callerSourceFromIdentity(identity mcpserver.CallerIdentity) session.CallerSource {
-	return nibserver.CallerSourceFromIdentity(identity)
-}
 
 // ErrInvalidUploadTicket re-exports the shell's upload-ticket rejection sentinel.
 var ErrInvalidUploadTicket = nibserver.ErrInvalidUploadTicket

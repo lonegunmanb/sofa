@@ -287,7 +287,7 @@ func TestExecOutputStreamsContextRoundTrip(t *testing.T) {
 	out, errOut := runtime.ExecOutputStreamsFromContext(context.Background())
 	assert.Nil(t, out)
 	assert.Nil(t, errOut)
-	assert.NotNil(t, runtime.WithExecOutputStreams(nil, nil, nil))
+	assert.NotNil(t, runtime.WithExecOutputStreams(context.TODO(), nil, nil))
 }
 
 // TestSafeStreamWriterSwallowsFailingWriter proves a broken live consumer can never kill the tool
