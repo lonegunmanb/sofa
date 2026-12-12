@@ -732,7 +732,7 @@ worker "step1" {
 func (b *memBackend) UpsertVars2(ctx context.Context, scope config.Scope, ns, runID string, entries []config.VarInput) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	normalized := ns
+	var normalized string
 	if scope == config.ScopeNamespace {
 		normalized = config.NormalizeNamespace(ns)
 	} else {

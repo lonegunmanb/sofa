@@ -22,7 +22,6 @@ type fakeAfterSlotManager struct {
 	mu         sync.Mutex
 	blocked    bool
 	retryAfter time.Duration
-	blockedErr string
 	seq        int
 	active     map[string]string
 	claimCalls []registry.ClaimSlotReq

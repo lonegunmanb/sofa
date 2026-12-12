@@ -65,7 +65,7 @@ func TestExecOutputStreamsRoundTripThroughContext(t *testing.T) {
 	assert.Nil(t, errOut)
 
 	assert.NotPanics(t, func() {
-		_ = runtime.WithExecOutputStreams(nil, stdout, stderr)
+		_ = runtime.WithExecOutputStreams(context.TODO(), stdout, stderr)
 	})
 }
 

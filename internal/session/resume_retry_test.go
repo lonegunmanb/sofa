@@ -81,7 +81,7 @@ func (s *stallResumeSession) ResumeCalls() int {
 	return s.resumeCalls
 }
 
-func runStalledTurn(t *testing.T, retries int, sess *stallResumeSession) (runtime.TurnSummary, error, []time.Duration) {
+func runStalledTurn(t *testing.T, retries int, sess *stallResumeSession) (runtime.TurnSummary, []time.Duration, error) {
 	t.Helper()
 
 	exec, err := session.NewRetryExecutor(provider.RetryPolicy{
@@ -103,7 +103,7 @@ func runStalledTurn(t *testing.T, retries int, sess *stallResumeSession) (runtim
 		StallTimeout:  20 * time.Millisecond,
 		CheckInterval: 3 * time.Millisecond,
 	})
-	return summary, err, sleeps
+	return summary, sleeps, err
 }
 
 func TestStallResumeRetriesTransientResumeFailureThenContinues(t *testing.T) {
@@ -113,7 +113,7 @@ func TestStallResumeRetriesTransientResumeFailureThenContinues(t *testing.T) {
 		&runtime.HarnessError{Category: runtime.ErrorCategoryTransient, Message: "failed to disconnect session: closed pipe"},
 		nil,
 	)
-	summary, err, sleeps := runStalledTurn(t, 2, sess)
+	summary, sleeps, err := runStalledTurn(t, 2, sess)
 
 	require.NoError(t, err)
 	assert.Equal(t, "recovered", summary.FinalContent)
@@ -129,7 +129,7 @@ func TestStallResumeDoesNotRetrySessionNotFound(t *testing.T) {
 		&runtime.HarnessError{Category: runtime.ErrorCategorySessionNotFound, Message: "session not found"},
 		nil,
 	)
-	_, err, sleeps := runStalledTurn(t, 2, sess)
+	_, sleeps, err := runStalledTurn(t, 2, sess)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "resume stalled session")
@@ -144,7 +144,7 @@ func TestStallResumeDoesNotRetryPermanentErrors(t *testing.T) {
 		&runtime.HarnessError{Category: runtime.ErrorCategoryAuthentication, HTTPStatusCode: 401, Message: "bad token"},
 		nil,
 	)
-	_, err, sleeps := runStalledTurn(t, 2, sess)
+	_, sleeps, err := runStalledTurn(t, 2, sess)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "resume stalled session")
@@ -157,7 +157,7 @@ func TestStallResumeExhaustsLifecycleRetries(t *testing.T) {
 
 	transient := &runtime.HarnessError{Category: runtime.ErrorCategoryTransient, Message: "client is not running"}
 	sess := newStallResumeSession(transient, transient, transient)
-	_, err, sleeps := runStalledTurn(t, 1, sess)
+	_, sleeps, err := runStalledTurn(t, 1, sess)
 
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "resume stalled session")
@@ -172,7 +172,7 @@ func TestStallResumeUsesIndependentBudgetFromStallRecoveries(t *testing.T) {
 	// still gets its own full LifecycleRetries of resume attempts.
 	transient := errors.New("process exited unexpectedly")
 	sess := newStallResumeSession(transient, transient, nil)
-	summary, err, _ := runStalledTurn(t, 2, sess)
+	summary, _, err := runStalledTurn(t, 2, sess)
 
 	require.NoError(t, err)
 	assert.Equal(t, "recovered", summary.FinalContent)

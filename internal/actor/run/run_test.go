@@ -858,8 +858,8 @@ type fakeReminderScheduler struct {
 	failDeleteEnsure error
 }
 
-// periodicReminderUnavailable is the injected scheduler outage of the periodic reminder fake.
-var periodicReminderUnavailable = errors.New("dapr scheduler unavailable")
+// errPeriodicReminderUnavailable is the injected scheduler outage of the periodic reminder fake.
+var errPeriodicReminderUnavailable = errors.New("dapr scheduler unavailable")
 
 // periodicReminderCall is one recorded EnsurePeriodicStepReminder invocation.
 type periodicReminderCall struct {
@@ -976,7 +976,7 @@ func (r *fakeReminderScheduler) EnsurePeriodicStepReminder(_ context.Context, ac
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.failPeriodic {
-		return periodicReminderUnavailable
+		return errPeriodicReminderUnavailable
 	}
 	r.registered[actorType+"/"+actorID+"/"+reminderName] = true
 	r.dueTimes = append(r.dueTimes, dueTime)
@@ -1056,13 +1056,6 @@ func (r *fakeReminderScheduler) deleteReminderCtxErrors() []error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return slices.Clone(r.deleteEnsureCtxErrs)
-}
-
-// stepReminderSnapshot returns the step reminder names registered so far.
-func (r *fakeReminderScheduler) stepReminderSnapshot() []string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return slices.Clone(r.stepReminders)
 }
 
 type fakeEventPublisher struct {
@@ -3587,7 +3580,7 @@ func captureDecodedRunStates(t *testing.T, sm *memoryStateManager) func() []map[
 			return
 		}
 		typ := reflect.TypeOf(reply)
-		if typ == nil || typ.Kind() != reflect.Ptr || typ.Elem().Name() != "persistedRunState" {
+		if typ == nil || typ.Kind() != reflect.Pointer || typ.Elem().Name() != "persistedRunState" {
 			return
 		}
 		raw, err := json.Marshal(reply)
@@ -4004,7 +3997,7 @@ func TestRunActor_MergeReworkFallbackErrorLeavesStateUntouched(t *testing.T) {
 			return
 		}
 		typ := reflect.TypeOf(reply)
-		if typ == nil || typ.Kind() != reflect.Ptr || typ.Elem().Name() != "persistedRunState" {
+		if typ == nil || typ.Kind() != reflect.Pointer || typ.Elem().Name() != "persistedRunState" {
 			return
 		}
 		raw, mErr := json.Marshal(reply)
@@ -6101,8 +6094,10 @@ func TestRunActor_SeededDivergedRunSurvivesParentRunDeletion(t *testing.T) {
 	parentArtifactKey := "runs/run-1/artifacts/art-plan-1"
 	childArtifactKey := "runs/run-2/artifacts/art-plan-1"
 	_, err := hParent.blobStore.Put(hParent.ctx, parentArtifactKey, strings.NewReader("parent-plan-bytes"), "")
+	require.NoError(t, err)
 	// The fork copies the reused artifact under the child's own prefix before the child starts.
 	_, err = hChild.blobStore.Put(hChild.ctx, childArtifactKey, strings.NewReader("parent-plan-bytes"), "")
+	require.NoError(t, err)
 	hParent.gitAdapter.setBranchSHA(divergeRepoURL, parentPlanBranch, shaW1)
 	hParent.gitAdapter.setBranchSHA(divergeRepoURL, parentAnchor, shaBase)
 	hParent.gitAdapter.setBranchSHA(divergeRepoURL, parentCkpt, shaW1)

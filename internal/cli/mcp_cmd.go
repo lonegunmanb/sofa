@@ -252,6 +252,7 @@ func (l *localAuthoringTools) init(ctx context.Context, args localAuthoringArgs)
 		AttestationVerifier: l.opts.AttestationVerifier,
 		LookupEnv:           l.opts.LookupEnv,
 	}); err != nil {
+		//nolint:nilerr // the tool reports failures in-band via the IsError payload.
 		return mcpserver.LocalToolResult{
 			Payload: map[string]any{"ok": false, "dir": dir, "error": err.Error()},
 			IsError: true,
@@ -460,8 +461,8 @@ func (l *localAuthoringTools) resolveUploadURL(raw string) (string, error) {
 	if strings.HasPrefix(trimmed, "/") {
 		return base.ResolveReference(&url.URL{Path: trimmed}).String(), nil
 	}
-	authority, err := url.Parse("//" + trimmed)
-	if err != nil || authority.Host == "" {
+	authority, _ := url.Parse("//" + trimmed)
+	if authority == nil || authority.Host == "" {
 		return base.ResolveReference(&url.URL{Path: trimmed}).String(), nil
 	}
 	resolved := *base

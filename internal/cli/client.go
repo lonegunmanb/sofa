@@ -336,7 +336,7 @@ func (c *apiClient) dialWS(ctx context.Context, path string) (*websocket.Conn, e
 	}
 	hdr := make(http.Header)
 	c.applyAuth(hdr)
-	conn, _, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{
+	conn, _, err := websocket.Dial(ctx, u.String(), &websocket.DialOptions{ //nolint:bodyclose // coder/websocket manages the handshake response body (nil on success).
 		HTTPHeader: hdr,
 	})
 	if err != nil {

@@ -12,9 +12,13 @@ import (
 	nibsession "github.com/lonegunmanb/sofa/nib/session"
 )
 
+// QCSeverityBlocker is the QC issue severity for blocking findings.
+//
 // Deprecated: use nib/session.QCSeverityBlocker instead.
 const QCSeverityBlocker = nibsession.QCSeverityBlocker
 
+// QCSeveritySuggestion is the QC issue severity for non-blocking suggestions.
+//
 // Deprecated: use nib/session.QCSeveritySuggestion instead.
 const QCSeveritySuggestion = nibsession.QCSeveritySuggestion
 
@@ -22,15 +26,23 @@ const QCSeveritySuggestion = nibsession.QCSeveritySuggestion
 // every open issue before a stateless fresh QC starts.
 const QCSupersededByArbitrationReason = "superseded_by_arbitration"
 
+// QCIssueInput is the caller-supplied shape of a QC issue.
+//
 // Deprecated: use nib/session.QCIssueInput instead.
 type QCIssueInput = nibsession.QCIssueInput
 
+// QCNegotiationEntry is one round of QC negotiation history.
+//
 // Deprecated: use nib/session.QCNegotiationEntry instead.
 type QCNegotiationEntry = nibsession.QCNegotiationEntry
 
+// QCIssue is a single tracked QC finding.
+//
 // Deprecated: use nib/session.QCIssue instead.
 type QCIssue = nibsession.QCIssue
 
+// QCVerdict is the overall QC verdict for a round.
+//
 // Deprecated: use nib/session.QCVerdict instead.
 type QCVerdict = nibsession.QCVerdict
 

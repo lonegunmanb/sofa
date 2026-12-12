@@ -569,7 +569,7 @@ func TestCLIMCPStdio_LocalAuthoringOfflineValidatePlanTicketApplyAndSymlinkGuard
 	live, err := net.Listen("tcp", addr)
 	require.NoError(t, err)
 	httpServer := httptest.NewUnstartedServer(srv.PublicHandler())
-	httpServer.Listener.Close()
+	require.NoError(t, httpServer.Listener.Close())
 	httpServer.Listener = live
 	httpServer.Start()
 	t.Cleanup(func() {

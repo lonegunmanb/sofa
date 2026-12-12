@@ -9,6 +9,7 @@
 package gatequality
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -186,7 +187,7 @@ func (p HTTPProbe) Reachable(endpoint string) bool {
 	if client == nil {
 		client = &http.Client{Timeout: timeout}
 	}
-	request, err := http.NewRequest(http.MethodGet, strings.TrimSuffix(endpoint, "/")+ProbePath, nil)
+	request, err := http.NewRequestWithContext(context.Background(), http.MethodGet, strings.TrimSuffix(endpoint, "/")+ProbePath, nil)
 	if err != nil {
 		return false
 	}

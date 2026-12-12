@@ -316,7 +316,7 @@ func mergeNoticesFromOutbox(rows []protocol.OutboxEnvelope) ([]MergeCandidateNot
 		}
 		var notice MergeCandidateNotification
 		if err := json.Unmarshal(row.Payload, &notice); err != nil {
-			return nil, fmt.Errorf("%w: row %d (message id %q): %v",
+			return nil, fmt.Errorf("%w: row %d (message id %q): %w",
 				ErrCorruptMergeOutbox, i, row.MessageID, err)
 		}
 		notices = append(notices, notice)

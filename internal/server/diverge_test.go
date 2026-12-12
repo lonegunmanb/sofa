@@ -150,12 +150,6 @@ func (f *fakeBranchAnchorer) snapshot() []anchorCall {
 	return append([]anchorCall(nil), f.calls...)
 }
 
-func (f *fakeBranchAnchorer) setErr(err error) {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.err = err
-}
-
 // newDivergeTestServer builds a server whose BlobStore is wrapped by countingBlobStore and whose
 // BranchAnchorer is a fake, so cache hits and push fan-out are both directly observable.
 func newDivergeTestServer(t *testing.T, modify func(*server.Config)) (*server.Server, *memBackend, *countingBlobStore, *fakeBranchAnchorer) {

@@ -804,6 +804,7 @@ func waitWorkerIdleWithClient(
 					Status string `json:"status"`
 				}
 				if json.Unmarshal(occurrence.Data, &data) != nil {
+					//nolint:nilerr // a malformed worker event payload cannot settle the wait and is ignored.
 					return false, nil
 				}
 				if !strings.EqualFold(strings.TrimSpace(data.Status), "DEAD") {

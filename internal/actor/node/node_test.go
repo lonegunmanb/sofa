@@ -3978,12 +3978,6 @@ func (s *capturingBlobStore) putKeys() []string {
 	return append([]string(nil), s.puts...)
 }
 
-func (s *capturingBlobStore) bytes(key string) []byte {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return append([]byte(nil), s.objects[key]...)
-}
-
 const bigWidgetHTML = "<html><body><h1>layout a</h1><p>presigned, zero-credential, no static key</p></body></html>"
 
 func TestReportNodeOutcomeOffloadsWidgetToBlobStore(t *testing.T) {
@@ -4741,16 +4735,6 @@ func (p *recordingRelayPublisher) lastOutboxID() string {
 		return ""
 	}
 	return p.outbox[len(p.outbox)-1].MessageID
-}
-
-func (p *recordingRelayPublisher) wakeMethods() []string {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-	methods := make([]string, 0, len(p.wakes))
-	for _, wake := range p.wakes {
-		methods = append(methods, wake.TargetMethod)
-	}
-	return methods
 }
 
 // newRelayModeActor builds a NodeActor wired to an async relay publisher, which is the only switch

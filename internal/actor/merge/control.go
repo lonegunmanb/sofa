@@ -1,10 +1,6 @@
 package merge
 
-import (
-	"slices"
-
-	"github.com/lonegunmanb/sofa/internal/actor/merge/domain"
-)
+import "slices"
 
 // mergeNoTicket is the sentinel a string control slot carries when it is empty,
 // so the control projection stays a total function with no nullable fields.
@@ -73,20 +69,4 @@ func mergeCtrlFromState(state persistedMergeState) mergeCtrl {
 		}
 	}
 	return ctrl
-}
-
-// headClaimKey is the deterministic claim key of the queue head when it is not
-// yet in flight, used by the anti-starvation wake predicate.
-func headClaimKey(actorID string, state persistedMergeState) string {
-	if len(state.Queue) == 0 {
-		return mergeNoTicket
-	}
-	return domain.NextClaimKey(nonEmpty(actorID, "merge"), state.Queue[0].RequestID, state.Queue[0].Attempt)
-}
-
-// needsWake reports whether the queue head still has work pending. It is the
-// WakeSelf anti-starvation predicate: a coalesced wake that finds nothing to do
-// must not clear a queue that is still non-empty.
-func needsWake(state persistedMergeState) bool {
-	return len(state.Queue) > 0 && state.InFlight == nil
 }

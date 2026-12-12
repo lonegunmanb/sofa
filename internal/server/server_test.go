@@ -3315,7 +3315,7 @@ func TestListDecisionsUnscopedFanOutSkipsFailedRun(t *testing.T) {
 	// The run-scoped path must still surface the backend failure instead of hiding it.
 	resp, err = http.DefaultClient.Do(authJSONRequest(t, ts, "/api/v1/decisions?run_id=run-fanout-1&status=PENDING"))
 	require.NoError(t, err)
-	raw, err = io.ReadAll(resp.Body)
+	_, err = io.ReadAll(resp.Body)
 	require.NoError(t, err)
 	_ = resp.Body.Close()
 	assert.NotEqual(t, http.StatusOK, resp.StatusCode, "a run-scoped failure must not look like an empty list")

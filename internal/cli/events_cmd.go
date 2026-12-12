@@ -788,6 +788,7 @@ func runRunsWait(
 				Status run.RunStatus `json:"status"`
 			}
 			if json.Unmarshal(occurrence.Data, &data) != nil {
+				//nolint:nilerr // a malformed event payload cannot settle the wait and is ignored.
 				return false, nil
 			}
 			if !isTerminalRunStatus(data.Status) && data.Status != run.RunStatusWaitingHuman {

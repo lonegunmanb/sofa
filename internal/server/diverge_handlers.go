@@ -412,7 +412,7 @@ func writeNodeHCLFailure(w http.ResponseWriter, err error) {
 		return
 	}
 	switch {
-	case failure.kind == errNodeHCLUnavailable:
+	case errors.Is(failure.kind, errNodeHCLUnavailable):
 		writeJSONError(w, http.StatusServiceUnavailable, failure.message)
 	case failure.backendErr != nil:
 		decodeRunBackendError(w, failure.backendErr)

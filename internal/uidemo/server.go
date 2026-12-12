@@ -1,3 +1,4 @@
+// Package uidemo serves the local UI demo backend.
 package uidemo
 
 import (
