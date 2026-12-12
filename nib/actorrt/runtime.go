@@ -11,8 +11,8 @@ import (
 
 	"github.com/dapr/go-sdk/actor"
 
-	"github.com/lonegunmanb/sofa/internal/actor/relay"
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/actor/relay"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 // ReminderScheduler is the reminder adapter a migrated Actor injects. A nil

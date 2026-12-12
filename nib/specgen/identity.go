@@ -117,7 +117,7 @@ func (p *parsedSpec) resolveCall(call *ast.CallExpr) (callRef, bool) {
 // isActorspecFunc reports whether a call invokes `actorspec.<name>` (any name
 // when name is empty).
 func (p *parsedSpec) isActorspecFunc(ref callRef, name string) bool {
-	if ref.pkg == nil || ref.pkg.Path() != actorspecImportPath {
+	if ref.pkg == nil || !isActorspecImportPath(ref.pkg.Path()) {
 		return false
 	}
 	return name == "" || ref.method == name

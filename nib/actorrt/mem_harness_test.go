@@ -8,7 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actorrt"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
 )
 
 func TestMemStateManager_FailedSaveKeepsStagedVisibleUntilFlush(t *testing.T) {

@@ -9,7 +9,7 @@ import (
 	"slices"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 // KeyActorEnvelope is the single Dapr state key that holds the whole

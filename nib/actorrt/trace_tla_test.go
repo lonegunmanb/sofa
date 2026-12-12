@@ -12,7 +12,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 
-	"github.com/lonegunmanb/sofa/internal/actorrt"
+	"github.com/lonegunmanb/sofa/nib/actorrt"
 )
 
 func TestWithTLATrace_EmitsNDJSONTransitions(t *testing.T) {

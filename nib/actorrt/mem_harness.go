@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/lonegunmanb/sofa/internal/protocol"
+	"github.com/lonegunmanb/sofa/nib/protocol"
 )
 
 // memBacking is the durable half of the harness. It is shared across
